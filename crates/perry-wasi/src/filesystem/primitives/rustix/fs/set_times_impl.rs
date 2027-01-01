@@ -2,7 +2,7 @@
 //! This module consists of helper types and functions for dealing
 //! with setting the file times.
 
-use crate::filesystem::primitives::{open, OpenOptions};
+use crate::filesystem::primitives::{OpenOptions, open};
 use rustix::io::Errno;
 use std::path::Path;
 use std::time::SystemTime;
@@ -24,7 +24,7 @@ pub(crate) fn set_times_impl(
     // Try `futimens` with a normal handle. Normal handles need some kind of
     // access, so first try write.
     match open(start, path, OpenOptions::new().write(true)) {
-        Ok(file) => return fs::File::from(file).set_times(times),
+        Ok(file) => return file.set_times(times),
         Err(err) => match Errno::from_io_error(&err) {
             Some(Errno::ACCESS) | Some(Errno::ISDIR) => (),
             _ => return Err(err),
@@ -33,7 +33,7 @@ pub(crate) fn set_times_impl(
 
     // Next try read.
     match open(start, path, OpenOptions::new().read(true)) {
-        Ok(file) => return fs::File::from(file).set_times(times),
+        Ok(file) => return file.set_times(times),
         Err(err) => match Errno::from_io_error(&err) {
             Some(Errno::ACCESS) => (),
             _ => return Err(err),

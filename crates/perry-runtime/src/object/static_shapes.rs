@@ -29,6 +29,8 @@
 
 use super::shapes;
 use crate::array::ArrayHeader;
+use crate::object::shapes::LaneFacts;
+use crate::object::shapes::LayoutFacts;
 
 /// Seed (or find) the birth shape of a class's instances under the static id
 /// `requested`. `live` is the class's birth live bound (`>= key_count` for a
@@ -67,130 +69,10 @@ pub extern "C" fn js_object_shape_id_for_class_keys_static(
 pub use crate::codegen_abi::ConstFnStaticEntry;
 use crate::codegen_abi::{LayoutWord, ShapeId};
 
-/// Seed the FINAL shape of a class with private elements (#11791) under the
-/// static id `requested`: the class's birth keys (`keys`, `key_count`, the
-/// keys global's canonical list) followed by the private fields' storage keys
-/// (`private_packed`, NUL-terminated names in the order construction claims
-/// them) as `ENTRY_PRIVATE` entries, the birth live bound `live`, the rep
-/// (`F64` lanes of numeric fields, private ones included) and the sorted
-/// brand list `brands`. Construction reaches these facts by its ordinary
-/// transitions (each claim is a canonical keys edge, each brand a brand
-/// transition, each lane the key-add rule), so a completed instance carries
-/// this id. Only facts are minted here; no object is stamped.
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub extern "C" fn js_object_final_shape_id_for_class_keys_static_private(
-    keys: u64,
-    key_count: u32,
-    live: u32,
-    class_id: u32,
-    requested: u32,
-    rep: u64,
-    private_packed: *const u8,
-    private_len: u32,
-    brands: *const u64,
-    brand_count: u32,
-) -> u32 {
-    if private_packed.is_null() && private_len != 0 || brands.is_null() && brand_count != 0 {
-        return 0;
-    }
-    let names: Vec<Vec<u8>> = if private_len == 0 {
-        Vec::new()
-    } else {
-        // SAFETY: compiler-owned rodata of `private_len` bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(private_packed, private_len as usize) };
-        crate::object::packed_key_names(bytes)
-            .into_iter()
-            .map(|name| name.to_vec())
-            .collect()
-    };
-    let mut brand_list: Vec<u64> = if brand_count == 0 {
-        Vec::new()
-    } else {
-        // SAFETY: compiler-owned rodata of `brand_count` words.
-        unsafe { std::slice::from_raw_parts(brands, brand_count as usize) }.to_vec()
-    };
-    crate::cold_sort::sort_by(&mut brand_list, |a, b| a.cmp(b));
-    brand_list.dedup();
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let proof = super::canonical_keys::SharedLayout::shape_cache_entry();
-    // The receiver's first claim extends the canonical form of its birth list
-    // (`ensure_key_in_keys_array_inner`); so does this.
-    // `list` is the canonical handle once this agent's trie answered for
-    // the list (its node travels to the minted record); `None` keeps the
-    // caller's keys word unchanged.
-    let (mut list_root, mut count, mut list) = if names.is_empty() {
-        (
-            scope.root_raw_mut_ptr(keys as usize as *mut ArrayHeader),
-            key_count,
-            None,
-        )
-    } else {
-        let base = unsafe {
-            super::canonical_keys::canonicalize(
-                &proof,
-                keys as usize as *mut ArrayHeader,
-                key_count,
-            )
-        };
-        (
-            scope.root_raw_mut_ptr(base.as_ptr()),
-            base.len(),
-            Some(base),
-        )
-    };
-    for name in &names {
-        let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-        let key = scope.root_string_ptr(key);
-        let parent = list.expect("a nonempty name list canonicalized its base");
-        let next = list_root.with_mut_ptr::<ArrayHeader, _>(|arr| {
-            key.with_const_ptr::<crate::StringHeader, _>(|key| unsafe {
-                super::canonical_keys::extend_key_with_entry(
-                    &proof,
-                    parent.rooted_at(arr),
-                    key,
-                    super::key_attrs::PRIVATE_FIELD_ENTRY,
-                )
-            })
-        });
-        count = next.len();
-        list = Some(next);
-        list_root = scope.root_raw_mut_ptr(next.as_ptr());
-    }
-    let id = list_root.with_const_ptr::<ArrayHeader, _>(|arr| {
-        let summary = unsafe { super::key_attrs::keys_summary_checked(arr, count) };
-        let shape_keys: shapes::ShapeKeys = match list {
-            Some(list) => list.rooted_at(arr.cast_mut()).into(),
-            None => arr.into(),
-        };
-        shapes::publish_shape_result(shapes::shape_descriptor_intern_with_special(
-            shape_keys,
-            count,
-            live.max(count),
-            0,
-            shapes::ShapeObjectKind::Ordinary,
-            0,
-            shapes::class_proto_id(class_id),
-            summary,
-            rep,
-            &[],
-            &brand_list,
-            Some(ShapeId(requested)).filter(|id| id.0 != 0),
-            0,
-        ))
-    });
-    // SAFETY: `id` was resolved from this agent's live slab record above.
-    unsafe { shapes::note_external_carrier_of_word((id).0) };
-    let id = shapes::shape_record_for_word(id).map_or(0, |r| r.identity().0);
-    note_static_request("class-private", requested, id);
-    id
-}
-
 /// Mint final class/literal facts without stamping an object. Class
 /// registration seeds these facts separately from its Any/F64 allocation
 /// shape, after all prototype registrations; `requested == 0` requests a dynamic id.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub extern "C" fn js_object_final_shape_id_for_class_keys_static_constfn(
     keys: u64,
     key_count: u32,
@@ -223,7 +105,6 @@ pub extern "C" fn js_object_final_shape_id_for_class_keys_static_constfn(
 /// object handle because minting/setup may move it. Keys, body infos and the
 /// requested id are compiler-owned permanent-image facts.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub extern "C" fn js_object_finalize_constfn_static(
     object: u64,
     requested: u32,
@@ -241,31 +122,52 @@ pub extern "C" fn js_object_finalize_constfn_static(
         requested,
         packed,
         packed_len,
-        count,
-        live,
-        class_id,
-        rep,
-        entries,
-        entry_count,
+        ConstFnLayout {
+            count,
+            live,
+            class_id,
+            rep,
+        },
+        ConstFnEntries {
+            entries,
+            entry_count,
+        },
         false,
     )
+}
+
+/// The counts, class and lanes of a layout with constant methods.
+pub(crate) struct ConstFnLayout {
+    pub(crate) count: u32,
+    pub(crate) live: u32,
+    pub(crate) class_id: u32,
+    pub(crate) rep: u64,
+}
+
+/// The constant methods the image lists.
+pub(crate) struct ConstFnEntries {
+    pub(crate) entries: *const ConstFnStaticEntry,
+    pub(crate) entry_count: u32,
 }
 
 /// Thread reconstruction has completed all stores before this call. Unlike a
 /// compiled allocation, its ordinary base rep may be Any; every F64 lane is
 /// therefore validated from the current receiver before publishing final facts.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_constfn_static(
     object: u64,
     requested: u32,
     packed: *const u8,
     packed_len: u32,
-    count: u32,
-    live: u32,
-    class_id: u32,
-    rep: u64,
-    entries: *const ConstFnStaticEntry,
-    entry_count: u32,
+    ConstFnLayout {
+        count,
+        live,
+        class_id,
+        rep,
+    }: ConstFnLayout,
+    ConstFnEntries {
+        entries,
+        entry_count,
+    }: ConstFnEntries,
     rebuilt: bool,
 ) -> u64 {
     let scope = crate::gc::RuntimeHandleScope::new();
@@ -302,10 +204,12 @@ pub(crate) fn finalize_constfn_static(
         finalized_constfn_facts(
             obj,
             packed,
-            count,
-            live,
-            class_id,
-            rep,
+            ConstFnLayout {
+                count,
+                live,
+                class_id,
+                rep,
+            },
             infos,
             rebuilt,
             existing.as_ref().map(|(_, record)| record),
@@ -354,18 +258,27 @@ pub(crate) fn finalize_constfn_static(
     // Reload and revalidate after the mint; no closure address spans it.
     if let Some(current) = unsafe {
         finalized_constfn_facts(
-            obj, packed, count, live, class_id, rep, infos, rebuilt, None,
+            obj,
+            packed,
+            ConstFnLayout {
+                count,
+                live,
+                class_id,
+                rep,
+            },
+            infos,
+            rebuilt,
+            None,
         )
-    } {
-        if let Ok(id) = minted {
-            // Still check the complete record here, including learned
-            // deprecation, before publication.
-            if shapes::shape_descriptor_for_word(id)
-                .is_some_and(|d| final_record_names_receiver(&d, &current, count, live, rep, infos))
-            {
-                unsafe { shapes::stamp_object_shape_id_with_carrier_note(obj, id) };
-                note_static_request("finalized-constfn", requested.unwrap_or(0), id.0);
-            }
+    } && let Ok(id) = minted
+    {
+        // Still check the complete record here, including learned
+        // deprecation, before publication.
+        if shapes::shape_descriptor_for_word(id)
+            .is_some_and(|d| final_record_names_receiver(&d, &current, count, live, rep, infos))
+        {
+            unsafe { shapes::stamp_object_shape_id_with_carrier_note(obj, id) };
+            note_static_request("finalized-constfn", requested.unwrap_or(0), id.0);
         }
     }
     obj as usize as u64
@@ -406,10 +319,12 @@ fn final_record_names_receiver(
 unsafe fn finalized_constfn_facts(
     obj: *mut super::ObjectHeader,
     packed: &[u8],
-    count: u32,
-    live: u32,
-    class_id: u32,
-    rep: u64,
+    ConstFnLayout {
+        count,
+        live,
+        class_id,
+        rep,
+    }: ConstFnLayout,
     infos: &[shapes::ConstFnSlotInfo],
     rebuilt: bool,
     expected: Option<&shapes::ShapeDescriptor>,
@@ -640,6 +555,14 @@ fn print_static_request(path: &str, requested: u32, got: u32) {
 ///   per link, the same for every image linked into the binary.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_shape_run_static_seed() {
+    if let Some(seed) = crate::object_value_doors::object_door!(SHAPE_SEED, run_static_seed) {
+        seed();
+    }
+}
+
+/// The body of [`js_shape_run_static_seed`]: a program without objects reads
+/// no shape record.
+pub(crate) fn run_static_seed() {
     if !crate::state::state().shapes.claim_static_seed() {
         return;
     }
@@ -740,7 +663,7 @@ crate::perry_thread_local! {
 /// worker's realm copy reads a cell's word.
 #[cfg(debug_assertions)]
 pub(crate) fn debug_assert_static_row_born(word: u32) {
-    use crate::codegen_abi::{LayoutWord, LAYOUT_TAG, NATIVE_LAYOUT_ROWS};
+    use crate::codegen_abi::{LAYOUT_TAG, LayoutWord, NATIVE_LAYOUT_ROWS};
     let word = LayoutWord(word);
     if word.0 & LAYOUT_TAG == 0 || word.band() != 0 {
         return;
@@ -817,12 +740,12 @@ fn install_image_seeds(
                         shapes.band_facts_adoptable(band)
                             && super::canonical_keys::band::adopt_static_band(band, nodes.len())
                     });
-                    if let (true, Some(band)) = (adopted, band) {
-                        if !shapes.adopt_band_facts(band) {
-                            super::canonical_keys::broken_seed_image(
-                                "the band's exact-facts index was refused after its trie was adopted",
-                            );
-                        }
+                    if let (true, Some(band)) = (adopted, band)
+                        && !shapes.adopt_band_facts(band)
+                    {
+                        super::canonical_keys::broken_seed_image(
+                            "the band's exact-facts index was refused after its trie was adopted",
+                        );
                     }
                     if adopted && verify {
                         if let Some(what) =
@@ -1165,7 +1088,7 @@ unsafe fn verify_seed_link(
         seed.list as *mut ArrayHeader,
     );
     let same = computed.is_some_and(|c| {
-        c.node() == imaged.node() && c.view().arr() as usize == imaged.view().arr() as usize
+        c.node() == imaged.node() && std::ptr::eq(c.view().arr(), imaged.view().arr())
     });
     if !same || super::canonical_keys::trie_minted() != minted {
         super::canonical_keys::broken_seed_image("the computed link of a seed differs");
@@ -1183,10 +1106,12 @@ fn install_seed(
         publish_layout_facts(
             "class",
             std::ptr::null::<ArrayHeader>().into(),
-            0,
-            seed.live,
-            proto,
-            seed.rep,
+            PublishedFacts {
+                count: 0,
+                live: seed.live,
+                proto,
+                rep: seed.rep,
+            },
             &[],
             seed.request,
         );
@@ -1266,8 +1191,10 @@ fn install_seed(
                 count,
                 seed.live,
                 seed.rep,
-                seed.constfn,
-                seed.constfn_count,
+                ConstFnEntries {
+                    entries: seed.constfn,
+                    entry_count: seed.constfn_count,
+                },
             );
         }
         return;
@@ -1278,7 +1205,7 @@ fn install_seed(
     // its key sequence in this agent. The seeds are linked before any other
     // list of the agent, and the driver emits one cell per key sequence, so a
     // linked seed always finds its own cell; anything else is a broken image.
-    if keys.arr() as usize != seed.list as usize {
+    if !std::ptr::eq(keys.arr().cast(), seed.list) {
         seed_list_not_canonical();
     }
     // R-CLASS-KEY-CELL: a list-only row (a class content's key list; no
@@ -1292,10 +1219,12 @@ fn install_seed(
         publish_layout_facts(
             path,
             keys.into(),
-            count,
-            seed.live,
-            proto,
-            seed.rep,
+            PublishedFacts {
+                count,
+                live: seed.live,
+                proto,
+                rep: seed.rep,
+            },
             &[],
             seed.request,
         );
@@ -1307,8 +1236,10 @@ fn install_seed(
             0,
             seed.request,
             seed.rep,
-            seed.constfn,
-            seed.constfn_count,
+            ConstFnEntries {
+                entries: seed.constfn,
+                entry_count: seed.constfn_count,
+            },
         );
     }
 }
@@ -1344,7 +1275,7 @@ pub(crate) unsafe fn canonical_keys_for_names(names: &[&[u8]]) -> super::ObjectK
 /// The agent's shape table exists; collection is suppressed.
 pub(crate) unsafe fn function_family_keys(constructing: bool) -> Option<super::ObjectKeys> {
     use super::key_attrs::{ENTRY_NON_CONFIGURABLE, ENTRY_NON_ENUMERABLE, ENTRY_NON_WRITABLE};
-    use super::layout_desc::{layout_key_off, PerryLayoutKey, StaticAtom};
+    use super::layout_desc::{PerryLayoutKey, StaticAtom, layout_key_off};
     use perry_abi::FUNCTION_FAMILY_KEYS as KEYS;
     // `length` and `name`: non-writable, non-enumerable; a constructing
     // family's `prototype`: writable, non-enumerable, non-configurable
@@ -1371,12 +1302,11 @@ pub(crate) unsafe fn function_family_keys(constructing: bool) -> Option<super::O
     // R-STATIC-BAND S3 (R-FAMILY-CELLS): the program's image cell of this
     // list, linked without allocating; a program without one (or a cell the
     // link refuses) builds the list.
-    if let Some(cell) = program_family_list(constructing) {
-        if let Some(linked) =
+    if let Some(cell) = program_family_list(constructing)
+        && let Some(linked) =
             super::canonical_keys::static_seed::link_image_list(&shared, keys, cell)
-        {
-            return Some(linked.view());
-        }
+    {
+        return Some(linked.view());
     }
     super::canonical_keys::static_seed::from_static_layout(&shared, keys, false).map(|c| c.view())
 }
@@ -1492,14 +1422,23 @@ fn census_layout_request(
     word
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The counts, prototype and lanes of a published layout.
+pub(crate) struct PublishedFacts {
+    pub(crate) count: u32,
+    pub(crate) live: u32,
+    pub(crate) proto: u64,
+    pub(crate) rep: u64,
+}
+
 fn publish_layout_facts(
     path: &str,
     list: shapes::ShapeKeys,
-    count: u32,
-    live: u32,
-    proto: u64,
-    rep: u64,
+    PublishedFacts {
+        count,
+        live,
+        proto,
+        rep,
+    }: PublishedFacts,
     infos: &[shapes::ConstFnSlotInfo],
     request: *mut crate::codegen_abi::PerryStaticLayoutRequestV1,
 ) -> u32 {
@@ -1516,16 +1455,20 @@ fn publish_layout_facts(
     let request = unsafe { resolve_layout_request(request, proto) };
     let word = shapes::publish_shape_result(shapes::intern_static_layout(
         list,
-        count,
-        live,
-        0,
-        shapes::ShapeObjectKind::Ordinary,
-        0,
-        proto,
-        summary,
-        rep,
-        infos,
-        &[],
+        LayoutFacts {
+            logical_key_count: count,
+            live_inline_slot_count: live,
+            semantic_generation: 0,
+            object_kind: shapes::ShapeObjectKind::Ordinary,
+            hole_count: 0,
+            proto_id: proto,
+        },
+        LaneFacts {
+            summary,
+            rep,
+            infos,
+            brands: &[],
+        },
         request,
         0,
     ));
@@ -1570,10 +1513,12 @@ pub extern "C" fn js_object_layout_for_class_keys_static(
     publish_layout_facts(
         "class",
         list,
-        key_count,
-        live.max(key_count),
-        shapes::class_proto_id(class_id),
-        rep,
+        PublishedFacts {
+            count: key_count,
+            live: live.max(key_count),
+            proto: shapes::class_proto_id(class_id),
+            rep,
+        },
         &[],
         request,
     )
@@ -1606,16 +1551,17 @@ pub(crate) fn seed_plain_by_names(
     publish_layout_facts(
         "seed",
         keys.into(),
-        count,
-        live,
-        shapes::PROTO_ID_DEFAULT,
-        rep,
+        PublishedFacts {
+            count,
+            live,
+            proto: shapes::PROTO_ID_DEFAULT,
+            rep,
+        },
         &[],
         request,
     )
 }
 /// [`seed_plain_by_names`] for a completed ConstFn content.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn seed_plain_constfn_by_names(
     request: *mut crate::codegen_abi::PerryStaticLayoutRequestV1,
     packed: *const u8,
@@ -1623,8 +1569,10 @@ pub(crate) fn seed_plain_constfn_by_names(
     count: u32,
     live: u32,
     rep: u64,
-    entries: *const ConstFnStaticEntry,
-    entry_count: u32,
+    ConstFnEntries {
+        entries,
+        entry_count,
+    }: ConstFnEntries,
 ) -> u32 {
     if count == 0 || packed.is_null() || packed_len == 0 {
         invalid_constfn_static_seed();
@@ -1648,12 +1596,13 @@ pub(crate) fn seed_plain_constfn_by_names(
         0,
         request,
         rep,
-        entries,
-        entry_count,
+        ConstFnEntries {
+            entries,
+            entry_count,
+        },
     )
 }
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub extern "C" fn js_object_final_layout_for_class_keys_static_constfn(
     keys: u64,
     key_count: u32,
@@ -1671,14 +1620,15 @@ pub extern "C" fn js_object_final_layout_for_class_keys_static_constfn(
         class_id,
         request,
         rep,
-        entries,
-        entry_count,
+        ConstFnEntries {
+            entries,
+            entry_count,
+        },
     )
 }
 
 /// [`js_object_final_layout_for_class_keys_static_constfn`] for a holder that
 /// may carry the list's trie node (a linked seed list).
-#[allow(clippy::too_many_arguments)]
 fn final_layout_constfn(
     list: shapes::ShapeKeys,
     key_count: u32,
@@ -1686,8 +1636,10 @@ fn final_layout_constfn(
     class_id: u32,
     request: *mut crate::codegen_abi::PerryStaticLayoutRequestV1,
     rep: u64,
-    entries: *const ConstFnStaticEntry,
-    entry_count: u32,
+    ConstFnEntries {
+        entries,
+        entry_count,
+    }: ConstFnEntries,
 ) -> u32 {
     let keys = list.arr() as usize as u64;
     let infos = checked_constfn_static_entries(entries, entry_count);
@@ -1702,17 +1654,18 @@ fn final_layout_constfn(
     publish_layout_facts(
         "class-constfn",
         list,
-        key_count,
-        live.max(key_count),
-        shapes::class_proto_id(class_id),
-        rep,
+        PublishedFacts {
+            count: key_count,
+            live: live.max(key_count),
+            proto: shapes::class_proto_id(class_id),
+            rep,
+        },
         &infos,
         request,
     )
 }
 
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub extern "C" fn js_object_final_layout_for_class_keys_static_private(
     keys: u64,
     key_count: u32,
@@ -1800,16 +1753,20 @@ pub extern "C" fn js_object_final_layout_for_class_keys_static_private(
         };
         shapes::publish_shape_result(shapes::intern_static_layout(
             shape_keys,
-            count,
-            live.max(count),
-            0,
-            shapes::ShapeObjectKind::Ordinary,
-            0,
-            shapes::class_proto_id(class_id),
-            summary,
-            rep,
-            &[],
-            &brand_list,
+            LayoutFacts {
+                logical_key_count: count,
+                live_inline_slot_count: live.max(count),
+                semantic_generation: 0,
+                object_kind: shapes::ShapeObjectKind::Ordinary,
+                hole_count: 0,
+                proto_id: shapes::class_proto_id(class_id),
+            },
+            LaneFacts {
+                summary,
+                rep,
+                infos: &[],
+                brands: &brand_list,
+            },
             requested,
             0,
         ))

@@ -9,7 +9,7 @@
 //! specialized and generic clones behind a dispatcher. Every clone that
 //! converts is checked — a clone that kept the bare tower is the regression.
 
-use crate::{compile_module, CompileOptions};
+use crate::{CompileOptions, compile_module};
 use perry_hir::types::Type;
 use perry_hir::{BinaryOp, CompareOp, Expr, Function, Module, Param, Stmt, UnaryOp};
 
@@ -29,6 +29,7 @@ fn number_param() -> Param {
         default: None,
         decorators: Vec::new(),
         is_rest: false,
+        optional: false,
         arguments_object: None,
     }
 }
@@ -404,6 +405,8 @@ fn polling_loop_bodies(with_continue: bool, as_for: bool) -> Vec<String> {
 
 #[test]
 fn a_loop_polls_once_per_iteration_also_with_continue() {
+    // Loop polls exist only in the shadow lowering.
+    let _shadow = crate::codegen::helpers::NativeRootsPin::shadow();
     for as_for in [false, true] {
         for with_continue in [false, true] {
             let bodies = polling_loop_bodies(with_continue, as_for);

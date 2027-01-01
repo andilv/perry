@@ -1,11 +1,11 @@
 //! Emission pins for the hit-path audit's array, typed-array and class-field
 //! access changes. Each test names the removed out-of-line work and the
 //! fallback that must remain; the behavioural half of each change is a
-//! `tests/fixtures/programs/test_gap_*` fixture compared against node.
+//! `tests/parity/language/` case compared against node.
 
 use super::class_field_barrier_tests::block_body;
 use crate::testing::root_slots::function_slice;
-use crate::{compile_module, CompileOptions};
+use crate::{CompileOptions, compile_module};
 use perry_hir::types::Type;
 use perry_hir::{Class, ClassField, Expr, Function, Module, Param, Stmt};
 
@@ -18,6 +18,7 @@ fn param(id: u32, ty: Type) -> Param {
         default: None,
         decorators: vec![],
         is_rest: false,
+        optional: false,
         arguments_object: None,
     }
 }
@@ -363,6 +364,39 @@ fn plain_double_array_literal_skips_notes_and_marking() {
     assert!(normalize.contains("@js_array_mark_numeric_f64_layout("));
 }
 
+/// A literal past the inline limit: elements that are doubles by construction
+/// need no marking call, the raw-f64 bit is set beside the stores. One element
+/// that is a number only by its declaration keeps the call.
+#[cfg(not(feature = "native-frontend-host"))]
+#[test]
+fn proven_long_number_literal_sets_the_layout_bit_without_marking() {
+    let literal = |first: Expr| {
+        let mut elements = vec![first];
+        elements.extend((1..18).map(|i| Expr::Number(f64::from(i) + 0.5)));
+        probe_ir(&module(
+            "long_numeric_literal",
+            vec![param(1, Type::Number)],
+            vec![Stmt::Return(Some(Expr::Array(elements, None)), 0)],
+        ))
+    };
+    let call = "call i32 @js_array_mark_numeric_f64_layout(";
+    let flag = format!(", {}", perry_abi::GC_ARRAY_RAW_F64_LAYOUT);
+    let sets_flag = |ir: &str| {
+        ir.lines()
+            .any(|line| line.contains("= or i16 ") && line.trim_end().ends_with(&flag))
+    };
+
+    let proven = literal(Expr::NumberCoerce(Box::new(Expr::LocalGet(1))));
+    assert!(proven.contains("@js_array_alloc_literal("), "{proven}");
+    assert!(!proven.contains(call), "{proven}");
+    assert!(sets_flag(&proven), "{proven}");
+
+    let declared = literal(Expr::LocalGet(1));
+    assert!(declared.contains("@js_array_alloc_literal("), "{declared}");
+    assert!(declared.contains(call), "{declared}");
+    assert!(!sets_flag(&declared), "{declared}");
+}
+
 fn point_class() -> Class {
     Class {
         id: 101,
@@ -448,4 +482,48 @@ fn class_field_read_is_the_shape_site_read() {
             && !ir.contains("perry_class_guard_shape_"),
         "neither the per-access latch nor a poisonable expectation may come back:\n{ir}"
     );
+}
+
+/// `const u: K = ["12"]` with the literal's elements in locals: `u`'s own slot
+/// is never written, so no declaration-selected read may test it as an array.
+#[test]
+fn an_annotated_array_literal_is_read_from_its_element_slots() {
+    for class in ["Int32Array", "Uint8Array", "Float64Array"] {
+        for op in [perry_hir::BinaryOp::BitXor, perry_hir::BinaryOp::Sub] {
+            let ir = probe_ir(&module(
+                "ta_literal",
+                vec![param(1, Type::Any)],
+                vec![
+                    Stmt::Let {
+                        lexical: true,
+                        byte_offset: 0,
+                        id: 2,
+                        name: "u".into(),
+                        ty: named(class),
+                        mutable: false,
+                        init: Some(Expr::Array(vec![Expr::String("12".into())], None)),
+                    },
+                    Stmt::Return(
+                        Some(Expr::Binary {
+                            byte_offset: 0,
+                            op,
+                            left: Box::new(Expr::LocalGet(1)),
+                            right: Box::new(Expr::IndexGet {
+                                object: Box::new(Expr::LocalGet(2)),
+                                index: Box::new(Expr::Integer(0)),
+                                element_offset: 0,
+                                byte_offset: 0,
+                                byte_end: 0,
+                            }),
+                        }),
+                        0,
+                    ),
+                ],
+            ));
+            assert!(
+                !ir.contains("cta.get") && !ir.contains("bytes.header"),
+                "{class} {op:?} reads an array through the unwritten slot:\n{ir}"
+            );
+        }
+    }
 }

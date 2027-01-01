@@ -68,9 +68,7 @@ pub(crate) use test_accessors::{
 };
 #[cfg(test)]
 pub(in crate::gc) use test_accessors::{test_reset_trace_slot_reads, test_trace_slot_reads};
-#[cfg(any(test, debug_assertions))]
-pub(crate) use transfer::assert_no_record_to_move;
-pub(crate) use transfer::{layout_transfer, layout_transfer_moves_a_record};
+pub(crate) use transfer::layout_transfer;
 
 // NaN-boxing tag constants (duplicated from value.rs to avoid circular deps)
 
@@ -90,54 +88,6 @@ pub(super) unsafe fn set_layout_state(header: *mut GcHeader, state: u16) {
 }
 
 #[inline]
-pub(super) fn copied_survival_age(reserved: u16, flags: u8) -> u8 {
-    if flags & GC_FLAG_TENURED != 0 {
-        return GC_COPY_PROMOTION_SURVIVALS;
-    }
-    let encoded = ((reserved & GC_COPY_SURVIVAL_AGE_MASK) >> GC_COPY_SURVIVAL_AGE_SHIFT) as u8;
-    if encoded != 0 {
-        return encoded;
-    }
-    if flags & GC_FLAG_HAS_SURVIVED != 0 {
-        1
-    } else {
-        0
-    }
-}
-
-#[inline]
-pub(super) fn reserved_with_copied_survival_age(reserved: u16, age: u8) -> u16 {
-    // Only TENURED headers encode age >= 4; copied_survival_age reads their
-    // age from TENURED before inspecting this word.
-    let capped = age.min(GC_COPY_YOUNG_AGE_MAX) as u16;
-    (reserved & !GC_COPY_SURVIVAL_AGE_MASK) | (capped << GC_COPY_SURVIVAL_AGE_SHIFT)
-}
-
-/// Stamp a header the way `move_young`'s promoting arm stamps its to-space
-/// copy — except that whole-block promotion (#7742) has no copy, so the SAME
-/// header is aged in place.
-///
-/// Both halves matter. `GC_FLAG_TENURED` upholds the `Old ⟹ TENURED`
-/// invariant the generated write barrier's fast path is gated on (#7511):
-/// without it, a store into a promoted object would skip the remembering call
-/// entirely and its young child would be swept alive. Clearing
-/// `GC_FLAG_HAS_SURVIVED` and pinning the survival age to
-/// `GC_COPY_PROMOTION_SURVIVALS` keeps `copied_survival_age` reading the same
-/// value it would have read off an evacuated copy, so nothing downstream can
-/// tell a promoted-in-place object from a promoted-by-copy one.
-///
-/// # Safety
-/// `header` must point at a live `GcHeader` inside a block that is being
-/// promoted to old-gen this cycle.
-#[inline]
-pub(crate) unsafe fn stamp_header_promoted_in_place(header: *mut GcHeader) {
-    let flags = (*header).gc_flags;
-    (*header).gc_flags = (flags | GC_FLAG_TENURED) & !GC_FLAG_HAS_SURVIVED;
-    (*header)._reserved =
-        reserved_with_copied_survival_age((*header)._reserved, GC_COPY_PROMOTION_SURVIVALS);
-}
-
-#[inline]
 pub(super) fn strip_nanbox_user_ptr(bits: u64) -> usize {
     if (bits >> 48) >= 0x7FF8 {
         (bits & POINTER_MASK) as usize
@@ -149,8 +99,8 @@ pub(super) fn strip_nanbox_user_ptr(bits: u64) -> usize {
 #[inline]
 pub(crate) fn layout_pointer_bearing_bits(bits: u64) -> bool {
     let tag = bits & TAG_MASK;
-    if tag == POINTER_TAG || tag == STRING_TAG || tag == BIGINT_TAG {
-        return bits & POINTER_MASK != 0;
+    if crate::value::is_heap_ref_bits(bits) {
+        return crate::value::heap_ref_addr(bits) != 0;
     }
     if tag >= 0x7FF8_0000_0000_0000 {
         return false;
@@ -412,9 +362,6 @@ unsafe fn layout_all_pointer_array_append(
 pub(crate) fn layout_note_slot(parent_user: usize, slot_index: usize, value_bits: u64) {
     #[cfg(test)]
     crate::object::TEST_LAYOUT_NOTE_SLOT_CALLS.with(|calls| calls.set(calls.get() + 1));
-    if slot_index > 16_000_000 {
-        return;
-    }
     unsafe {
         let Some(header) = layout_header_for_user(parent_user) else {
             return;
@@ -569,9 +516,6 @@ pub(crate) fn layout_note_slot_aware(
         return;
     }
     if value_is_pointer && old_is_pointer {
-        if slot_index > 16_000_000 {
-            return;
-        }
         unsafe {
             let Some(header) = layout_header_for_user(parent_user) else {
                 return;

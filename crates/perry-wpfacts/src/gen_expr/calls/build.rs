@@ -1,7 +1,7 @@
 //! A call site and its argument lists (spread lists included).
 
-use crate::model::*;
 use crate::r#gen::{Fx, Gen};
+use crate::model::*;
 use perry_hir::{CallArg, Expr};
 
 /// One item of an argument list: a plain argument, a spread, or a hole of
@@ -33,6 +33,7 @@ impl<'a> Gen<'a> {
             [s] => self.spread_pos_of.get(s).copied(),
             _ => None,
         };
+        let own_to = self.forin_self_own_to(id, &args, &spread);
         self.m.calls.push(CallSite {
             arg_list: if spread.is_empty() {
                 crate::model::ArgList::Complete
@@ -53,14 +54,15 @@ impl<'a> Gen<'a> {
             site: id,
             region: self.region(),
             fwd_of: None,
+            own_to,
         });
         self.m
             .call_place
             .insert(id, (self.m.cur_fn, self.loop_depth));
-        if let Some((f, m)) = self.m.clause {
-            if self.m.cur_fn == f {
-                self.m.call_reach.insert(id, m);
-            }
+        if let Some((f, m)) = self.m.clause
+            && self.m.cur_fn == f
+        {
+            self.m.call_reach.insert(id, m);
         }
         (id, ret)
     }
@@ -86,6 +88,7 @@ impl<'a> Gen<'a> {
     ) -> NodeId {
         let (call, ret) = self.new_call(this, args, spread);
         self.m.cons(callee, Cons::Call { call });
+        self.m.idx_self.last_call = Some(call);
         ret
     }
 

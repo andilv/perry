@@ -12,8 +12,8 @@
 //! (`Function.prototype.bind` / Array / Object.prototype "may be
 //! written"). `PERRY_FACTS_SPAWN=0` (sabotage `spawn`) is the control.
 use super::*;
-use crate::model::prim;
 use crate::FactsConfig;
+use crate::model::prim;
 
 /// Each import form a program names the functions by: the named import
 /// (`node:` and bare), a namespace import's member, the module object
@@ -201,7 +201,7 @@ fn spawn_sync_result_fields_have_their_kinds() {
     );
     let qo = site(&pf, "qo");
     assert!(
-        !qo.top && qo.receivers.iter().all(|r| r.contains("Buffer.prototype")),
+        !qo.top && qo.receivers.iter().all(|r| r.starts_with("obj:Buffer@")),
         "{qo:?}"
     );
     let qa = site(&pf, "qa");
@@ -236,7 +236,7 @@ fn exec_file_callback_params_have_their_kinds() {
         ));
         let qo = site(&pf, "qo");
         assert!(
-            !qo.top && qo.receivers.iter().all(|r| r.contains("Buffer.prototype")),
+            !qo.top && qo.receivers.iter().all(|r| r.starts_with("obj:Buffer@")),
             "{call}: {qo:?}\n{}",
             pf.dump_text()
         );

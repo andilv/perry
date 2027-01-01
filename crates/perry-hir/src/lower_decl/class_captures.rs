@@ -55,10 +55,10 @@ fn stamp_self_constructions(ctx: &mut LoweringContext, class_name: &str, body: &
             byte_offset,
             ..
         } = expr
+            && cn == class_name
+            && *byte_offset != 0
         {
-            if cn == class_name && *byte_offset != 0 {
-                return Some(*byte_offset);
-            }
+            return Some(*byte_offset);
         }
         if let Expr::Closure { body, .. } = expr {
             return body
@@ -121,16 +121,12 @@ fn stamp_self_constructions(ctx: &mut LoweringContext, class_name: &str, body: &
 /// Every expression of `stmt`, descending nested statements.
 fn closure_free_exprs_of_stmt(stmt: &Stmt, f: &mut dyn FnMut(&Expr)) {
     match stmt {
-        Stmt::Let { init, .. } => {
-            if let Some(e) = init {
-                f(e);
-            }
+        Stmt::Let { init: Some(e), .. } => {
+            f(e);
         }
         Stmt::Expr(e) | Stmt::Throw(e) => f(e),
-        Stmt::Return(e, _) => {
-            if let Some(e) = e {
-                f(e);
-            }
+        Stmt::Return(Some(e), _) => {
+            f(e);
         }
         Stmt::If {
             condition,
@@ -195,6 +191,16 @@ fn closure_free_exprs_of_stmt(stmt: &Stmt, f: &mut dyn FnMut(&Expr)) {
             }
         }
         _ => {}
+    }
+}
+
+/// The capture rebinds put ahead of `function`'s body, `own_len` statements
+/// long before them, run when a generator is called and not at its first
+/// `next()`: its parameters read them, and they belong to that call.
+fn run_captures_at_call(ctx: &mut LoweringContext, function: &Function, own_len: usize) {
+    let added = function.body.len().saturating_sub(own_len);
+    if function.is_generator && added > 0 {
+        *ctx.gen_param_prologue_len.entry(function.id).or_default() += added;
     }
 }
 
@@ -367,6 +373,7 @@ pub(super) fn default_constructor(
             default: None,
             decorators: Vec::new(),
             is_rest: true,
+            optional: false,
             arguments_object: None,
         }];
         let body = vec![Stmt::Expr(Expr::SuperCallSpread(vec![CallArg::Spread(
@@ -396,32 +403,52 @@ pub(super) fn default_constructor(
     }
 }
 
+/// Where a class stands and what it extends.
+pub struct ClassHeritage<'a> {
+    /// Source offset of the class construct; a synthesized default
+    /// constructor stands there.
+    pub class_offset: u32,
+    pub extends_name: Option<&'a str>,
+    pub has_heritage: bool,
+}
+
+/// The members of a class whose bodies can read a captured local.
+pub struct ClassMembers<'a> {
+    pub fields: &'a mut Vec<ClassField>,
+    pub methods: &'a mut [Function],
+    pub getters: &'a mut [(String, Function)],
+    pub setters: &'a mut [(String, Function)],
+    pub computed_members: &'a mut [ClassComputedMember],
+    pub constructor: &'a mut Option<Function>,
+    pub static_methods: &'a mut [Function],
+    /// Ids of the static accessors, which live in `getters`/`setters` beside
+    /// the instance ones. A static accessor has no instance to read
+    /// `this.__perry_cap_*` from, so it must not take the instance rewrite.
+    pub static_accessor_fn_ids: &'a [crate::types::FuncId],
+}
+
 pub fn synthesize_class_captures(
     ctx: &mut LoweringContext,
     name: &str,
-    // Source offset of the class construct; a synthesized default
-    // constructor stands there.
-    class_offset: u32,
-    extends_name: Option<&str>,
-    has_heritage: bool,
-    fields: &mut Vec<ClassField>,
-    methods: &mut Vec<Function>,
-    getters: &mut Vec<(String, Function)>,
-    setters: &mut Vec<(String, Function)>,
-    computed_members: &mut Vec<ClassComputedMember>,
-    constructor: &mut Option<Function>,
-    static_methods: &mut Vec<Function>,
-    // #10835: ids of the getters/setters that are STATIC. They live in the
-    // `getters`/`setters` vectors alongside instance accessors, so without
-    // this they take the instance rewrite (`this.__perry_cap_*`) — which a
-    // static accessor has no instance to satisfy, leaving the reference to
-    // fall through to the enclosing local that lowering promoted to a
-    // module-level global. One slot, overwritten by every evaluation of the
-    // enclosing factory.
-    static_accessor_fn_ids: &[crate::types::FuncId],
-    // How often the definition can evaluate (see `CaptureDefinition`).
+    heritage: ClassHeritage<'_>,
+    members: ClassMembers<'_>, // How often the definition can evaluate (see `CaptureDefinition`).
     definition: CaptureDefinition,
 ) {
+    let ClassHeritage {
+        class_offset,
+        extends_name,
+        has_heritage,
+    } = heritage;
+    let ClassMembers {
+        fields,
+        methods,
+        getters,
+        setters,
+        computed_members,
+        constructor,
+        static_methods,
+        static_accessor_fn_ids,
+    } = members;
     let cap_salt = ctx.cap_salt();
     let module_level_ids = ctx.module_level_ids.clone();
     let outer_scope_ids: std::collections::HashSet<LocalId> =
@@ -510,12 +537,12 @@ pub fn synthesize_class_captures(
     // is not in scope here belongs to a same-named class of another function
     // (`const C = make(1); class Child extends C {}` at module scope finds
     // the class `C` declared inside `make`), which this class cannot forward.
-    if let Some(pname) = extends_name {
-        if let Some(parent_caps) = ctx.lookup_class_captures(pname) {
-            for id in parent_caps {
-                if outer_scope_ids.contains(id) {
-                    union_captures.insert(*id);
-                }
+    if let Some(pname) = extends_name
+        && let Some(parent_caps) = ctx.lookup_class_captures(pname)
+    {
+        for id in parent_caps {
+            if outer_scope_ids.contains(id) {
+                union_captures.insert(*id);
             }
         }
     }
@@ -568,12 +595,12 @@ pub fn synthesize_class_captures(
     // store them itself.
     let mut inherited_cap_field_names: std::collections::HashSet<String> =
         std::collections::HashSet::new();
-    if let Some(pname) = extends_name {
-        if let Some(parent_fields) = ctx.lookup_class_field_names(pname) {
-            for f in parent_fields {
-                if crate::cap_fields::is_cap_field_name(f) {
-                    inherited_cap_field_names.insert(f.clone());
-                }
+    if let Some(pname) = extends_name
+        && let Some(parent_fields) = ctx.lookup_class_field_names(pname)
+    {
+        for f in parent_fields {
+            if crate::cap_fields::is_cap_field_name(f) {
+                inherited_cap_field_names.insert(f.clone());
             }
         }
     }
@@ -761,18 +788,29 @@ pub fn synthesize_class_captures(
                 append_self_new_args_stmt(stmt, name, &cap_args);
             }
         };
-    // In the class environment an unused rebind is pure per-call cost (see
-    // `prune_unused_capture_rebinds`); the instance path keeps its rebinds.
+    // An unused rebind is pure per-call cost (see
+    // `prune_unused_capture_rebinds`). The instance path keeps all of them or
+    // none: the last read ends what a borrowed call armed
+    // (`object/class_registry/borrowed_method.rs`).
     let prune = |body: &mut Vec<Stmt>| {
+        let rebinds = captures_vec.len();
         if env_mode {
-            prune_unused_capture_rebinds(body, captures_vec.len());
+            prune_unused_capture_rebinds(body, rebinds);
+        } else {
+            let mut used = body.clone();
+            prune_unused_capture_rebinds(&mut used, rebinds);
+            if used.len() + rebinds == body.len() {
+                *body = used;
+            }
         }
     };
 
     for m in methods.iter_mut() {
+        let own_len = m.body.len();
         let id_map = rewrite_method_body(ctx, &mut m.body);
         append_self_sites(&mut m.body, &id_map);
         prune(&mut m.body);
+        run_captures_at_call(ctx, m, own_len);
         if guarded {
             stamp_self_constructions(ctx, name, &mut m.body);
         }
@@ -803,9 +841,11 @@ pub fn synthesize_class_captures(
         .iter_mut()
         .filter(|member| !member.is_static)
     {
+        let own_len = member.function.body.len();
         let id_map = rewrite_method_body(ctx, &mut member.function.body);
         append_self_sites(&mut member.function.body, &id_map);
         prune(&mut member.function.body);
+        run_captures_at_call(ctx, &member.function, own_len);
         if guarded {
             stamp_self_constructions(ctx, name, &mut member.function.body);
         }
@@ -864,11 +904,13 @@ pub fn synthesize_class_captures(
                 }),
             });
         }
+        let own_len = sm.body.len();
         remap_static(&mut sm.body, &id_map);
         prologue.append(&mut sm.body);
         sm.body = prologue;
         append_self_sites(&mut sm.body, &id_map);
         prune(&mut sm.body);
+        run_captures_at_call(ctx, sm, own_len);
         if guarded {
             stamp_self_constructions(ctx, name, &mut sm.body);
         }
@@ -961,11 +1003,13 @@ pub fn synthesize_class_captures(
                 }),
             });
         }
+        let own_len = member.function.body.len();
         remap_static(&mut member.function.body, &id_map);
         prologue.append(&mut member.function.body);
         member.function.body = prologue;
         append_self_sites(&mut member.function.body, &id_map);
         prune(&mut member.function.body);
+        run_captures_at_call(ctx, &member.function, own_len);
         if guarded {
             stamp_self_constructions(ctx, name, &mut member.function.body);
         }
@@ -1027,6 +1071,7 @@ pub fn synthesize_class_captures(
             default: None,
             decorators: Vec::new(),
             is_rest: false,
+            optional: false,
             arguments_object: None,
         });
         // param = js_param_or_class_capture_value(param, class_id, slot)
@@ -1429,22 +1474,21 @@ pub(crate) fn append_new_args_expr(
         cap_args_appended,
         ..
     } = expr
+        && cn == class_name
     {
-        if cn == class_name {
-            let already = skip_if_present
-                && args.len() >= cap_args.len()
-                && args[args.len() - cap_args.len()..]
-                    .iter()
-                    .zip(cap_args.iter())
-                    .all(|(a, (_, fresh))| matches!(a, Expr::LocalGet(id) if id == fresh));
-            if !already {
-                for (_, fresh) in cap_args {
-                    args.push(Expr::LocalGet(*fresh));
-                }
+        let already = skip_if_present
+            && args.len() >= cap_args.len()
+            && args[args.len() - cap_args.len()..]
+                .iter()
+                .zip(cap_args.iter())
+                .all(|(a, (_, fresh))| matches!(a, Expr::LocalGet(id) if id == fresh));
+        if !already {
+            for (_, fresh) in cap_args {
+                args.push(Expr::LocalGet(*fresh));
             }
-            if !cap_args.is_empty() {
-                *cap_args_appended = cap_args.len() as u32;
-            }
+        }
+        if !cap_args.is_empty() {
+            *cap_args_appended = cap_args.len() as u32;
         }
     }
     if let Expr::Closure { body, captures, .. } = expr {

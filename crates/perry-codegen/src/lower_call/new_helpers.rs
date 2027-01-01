@@ -190,6 +190,15 @@ pub(crate) fn exotic_builtin_base_in_chain<'c>(
     })
 }
 
+/// The builtin class that `class` extends. A name that the program declares or
+/// imports a class under is that class (#17966).
+pub(crate) fn builtin_parent_name<'c>(ctx: &FnCtx<'_>, class: &'c Class) -> Option<&'c str> {
+    class
+        .extends_name
+        .as_deref()
+        .filter(|name| class.extends.is_none() && !ctx.classes.contains_key(*name))
+}
+
 /// The non-class name the ctor-less `extends_name` walk from `class` ends at,
 /// or `None` when an ancestor owns construction (see
 /// [`native_instance_base_in_chain`]).
@@ -591,8 +600,7 @@ fn expr_has_super_form(expr: &Expr, spread: bool) -> bool {
 /// True when a closure (arrow) created in the ctor body contains a
 /// `super(...)` call. Such an arrow can run DURING construction (e.g.
 /// stored on an iterator and invoked from its `return()` while the ctor's
-/// for-of is still iterating), so the static no-super throw must not fire —
-/// unless the body also dereferences `this` directly (see the call site).
+/// for-of is still iterating), so the static no-super throw must not fire.
 /// Refs class/subclass/derived-class-return-override-{for-of,finally-super}-arrow.
 pub(crate) fn ctor_body_closure_calls_super(body: &[perry_hir::Stmt]) -> bool {
     ctor_body_any(body, &expr_calls_super_incl_closures, NO_STMT_PRED)
@@ -612,6 +620,121 @@ fn expr_calls_super_incl_closures(expr: &Expr) -> bool {
         }
     });
     found
+}
+
+/// Does an arrow of this constructor body call `super(...)`?
+fn ctor_body_arrow_calls_super(body: &[perry_hir::Stmt]) -> bool {
+    fn in_arrow(expr: &Expr) -> bool {
+        if let Expr::Closure { body, .. } = expr {
+            return ctor_body_closure_calls_super(body);
+        }
+        let mut found = false;
+        perry_hir::walker::walk_expr_children(expr, &mut |child| found |= in_arrow(child));
+        found
+    }
+    ctor_body_any(body, &in_arrow, NO_STMT_PRED)
+}
+
+/// Does a `super(...)` statement stand in this list with only declarations and
+/// expression statements before it?
+fn completes_after_super(body: &[perry_hir::Stmt]) -> bool {
+    use perry_hir::Stmt;
+    fn starts_with_super(expr: &Expr) -> bool {
+        match expr {
+            Expr::SuperCall(..) | Expr::SuperCallSpread(_) => true,
+            Expr::Sequence(steps) => steps.first().is_some_and(starts_with_super),
+            _ => false,
+        }
+    }
+    for stmt in body {
+        match stmt {
+            Stmt::Expr(e) | Stmt::Let { init: Some(e), .. } if starts_with_super(e) => return true,
+            Stmt::Expr(_)
+            | Stmt::Let { .. }
+            | Stmt::PreallocateBoxes(_)
+            | Stmt::PreallocateTdzBoxes(_) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// A derived constructor that completes without an object returns its `this`,
+/// which nothing has initialized when no `super()` ran. `binding` is the cell
+/// `super()` sets, `raw` the completion value. A constructor that cannot
+/// complete before its `super()` keeps its unchecked return.
+pub(crate) fn check_derived_completion(
+    ctx: &mut FnCtx<'_>,
+    class: &perry_hir::Class,
+    binding: Option<crate::expr::this_super_call::SuperBinding>,
+    raw: &str,
+) {
+    let (Some(binding), Some(ctor)) = (binding, &class.constructor) else {
+        return;
+    };
+    if completes_after_super(&ctor.body) {
+        return;
+    }
+    let throw_idx = ctx.new_block("derived.return.uninitialized");
+    let done_idx = ctx.new_block("derived.return.done");
+    let throw_label = ctx.block_label(throw_idx);
+    let done_label = ctx.block_label(done_idx);
+    let blk = ctx.block();
+    let bits = blk.bitcast_double_to_i64(raw);
+    let no_value = blk.icmp_eq(crate::types::I64, &bits, crate::nanbox::TAG_UNDEFINED_I64);
+    let bound = blk.load(crate::types::I1, &binding.called);
+    let unbound = blk.xor(crate::types::I1, &bound, "true");
+    let throws = blk.and(crate::types::I1, &no_value, &unbound);
+    blk.cond_br(&throws, &throw_label, &done_label);
+    ctx.current_block = throw_idx;
+    ctx.block()
+        .call(DOUBLE, "js_throw_reference_error_this_before_super", &[]);
+    ctx.block().unreachable();
+    ctx.current_block = done_idx;
+}
+
+/// `this[key] = value` evaluates `this` before the key and the value. The
+/// stores lower their receiver after them, which only shows when one of the
+/// two runs the `super()` that initializes `this`.
+pub(crate) fn check_stored_this(ctx: &mut FnCtx<'_>, expr: &Expr) {
+    let (object, operands) = match expr {
+        Expr::PropertySet { object, value, .. } => (object, [value, value]),
+        Expr::IndexSet {
+            object,
+            index,
+            value,
+            ..
+        } => (object, [index, value]),
+        Expr::PutValueSet {
+            target, key, value, ..
+        } => (target, [key, value]),
+        _ => return,
+    };
+    let plain = |e: &Expr| {
+        matches!(
+            e,
+            Expr::Number(_)
+                | Expr::Integer(_)
+                | Expr::String(_)
+                | Expr::Bool(_)
+                | Expr::Null
+                | Expr::Undefined
+                | Expr::LocalGet(_)
+        )
+    };
+    if !matches!(object.as_ref(), Expr::This) || operands.iter().all(|e| plain(e)) {
+        return;
+    }
+    let runs_super = operands.iter().any(|e| expr_calls_super(e))
+        || ctx
+            .class_stack
+            .last()
+            .and_then(|name| ctx.classes.get(name).copied())
+            .and_then(|class| class.constructor.as_ref())
+            .is_some_and(|ctor| ctor_body_arrow_calls_super(&ctor.body));
+    if runs_super {
+        crate::expr::this_super_call::check_derived_this_initialized(ctx);
+    }
 }
 
 /// True when the closure `func_id` sits in this constructor body with the
@@ -649,31 +772,6 @@ fn expr_contains_lexical_arrow(expr: &Expr, target: perry_hir::types::FuncId) ->
     let mut found = false;
     perry_hir::walker::walk_expr_children(expr, &mut |child| {
         if !found && expr_contains_lexical_arrow(child, target) {
-            found = true;
-        }
-    });
-    found
-}
-
-/// True when the ctor body dereferences `this` OUTSIDE nested closures.
-/// Combined with `ctor_body_closure_calls_super`: a direct `this` access in
-/// a no-direct-super derived ctor throws ReferenceError per spec before any
-/// closure could run `super()`, so the static entry throw stays correct
-/// (test262 class/elements/privatefieldset-evaluation-order-1).
-pub(crate) fn ctor_body_uses_this(body: &[perry_hir::Stmt]) -> bool {
-    ctor_body_any(body, &expr_uses_this_direct, NO_STMT_PRED)
-}
-
-fn expr_uses_this_direct(expr: &Expr) -> bool {
-    if matches!(expr, Expr::This) {
-        return true;
-    }
-    if matches!(expr, Expr::Closure { .. }) {
-        return false;
-    }
-    let mut found = false;
-    perry_hir::walker::walk_expr_children(expr, &mut |child| {
-        if !found && expr_uses_this_direct(child) {
             found = true;
         }
     });
@@ -726,6 +824,40 @@ pub(crate) fn ctor_body_has_value_return(body: &[perry_hir::Stmt]) -> bool {
         &|_| false,
         &|s| matches!(s, perry_hir::Stmt::Return(Some(e), _) if !matches!(e, Expr::Undefined)),
     )
+}
+
+/// The imported class whose constructor function `new class` must call although
+/// a class of this module above it has a constructor body: `class A extends P`
+/// in a module that this module, the one of `P`, imports. The class nearest to
+/// `class` counts; a local constructor below it runs first and calls it.
+pub(crate) fn imported_ctor_below_local_parent(ctx: &FnCtx<'_>, class: &Class) -> Option<String> {
+    let parent = |class: &Class| {
+        let name = class.extends_name.as_deref()?;
+        ctx.classes.get(name).copied()
+    };
+    let mut owner = class;
+    for _ in 0..64 {
+        if owner.constructor.is_some() {
+            return None;
+        }
+        if owner.is_imported_stub()
+            && ctx
+                .imported_class_ctors
+                .get(&owner.name)
+                .is_some_and(|ctor| ctor.stops_constructor_walk())
+        {
+            break;
+        }
+        owner = parent(owner)?;
+    }
+    let mut above = owner;
+    for _ in 0..64 {
+        above = parent(above)?;
+        if !above.is_imported_stub() {
+            return Some(owner.name.clone());
+        }
+    }
+    None
 }
 
 /// #8648: can `new <leaf>(…)` complete with a `this` other than the instance
@@ -805,33 +937,31 @@ pub(crate) fn ctor_chain_has_value_return(
     false
 }
 
+/// The node:stream base `class` inherits through constructor-less parents. A
+/// parent resolved to a program class (`Class::extends`) is that class,
+/// whatever its name.
 pub(super) fn node_stream_parent_kind(
     ctx: &FnCtx<'_>,
     class: &perry_hir::Class,
 ) -> Option<&'static str> {
-    let mut cur = class.extends_name.as_deref();
-    let mut depth = 0usize;
-    while let Some(name) = cur {
-        match name {
-            "Readable" => return Some("readable"),
-            "Duplex" => return Some("duplex"),
-            "Transform" => return Some("transform"),
-            "PassThrough" => return Some("passthrough"),
-            _ => {}
+    let mut cur = class;
+    for _ in 0..=32 {
+        let name = cur.extends_name.as_deref()?;
+        if cur.extends.is_none() {
+            match name {
+                "Readable" => return Some("readable"),
+                "Duplex" => return Some("duplex"),
+                "Transform" => return Some("transform"),
+                "PassThrough" => return Some("passthrough"),
+                _ => {}
+            }
         }
         if ctx.imported_class_ctors.contains_key(name) {
             return None;
         }
-        let Some(parent) = ctx.classes.get(name).copied() else {
+        cur = ctx.classes.get(name).copied()?;
+        if cur.constructor.is_some() {
             return None;
-        };
-        if parent.constructor.is_some() {
-            return None;
-        }
-        cur = parent.extends_name.as_deref();
-        depth += 1;
-        if depth > 32 {
-            break;
         }
     }
     None
@@ -865,10 +995,10 @@ pub(super) fn collect_decl_local_ids(
                 collect_decl_local_ids(body, out)
             }
             Stmt::For { init, body, .. } => {
-                if let Some(init_stmt) = init {
-                    if let Stmt::Let { id, .. } = init_stmt.as_ref() {
-                        out.insert(*id);
-                    }
+                if let Some(init_stmt) = init
+                    && let Stmt::Let { id, .. } = init_stmt.as_ref()
+                {
+                    out.insert(*id);
                 }
                 collect_decl_local_ids(body, out);
             }
@@ -905,10 +1035,10 @@ pub(crate) fn effective_constructor_param_count(ctx: &FnCtx<'_>, class: &Class) 
     }
     let mut parent = class.extends_name.as_deref();
     while let Some(pname) = parent {
-        if let Some(ctor) = ctx.imported_class_ctors.get(pname) {
-            if ctor.stops_constructor_walk() {
-                return ctor.param_count;
-            }
+        if let Some(ctor) = ctx.imported_class_ctors.get(pname)
+            && ctor.stops_constructor_walk()
+        {
+            return ctor.param_count;
         }
         match ctx.classes.get(pname).copied() {
             Some(pc) => {
@@ -951,23 +1081,26 @@ pub(crate) fn ctor_chain_uses_new_target(ctx: &FnCtx<'_>, class: &Class) -> bool
                 .as_ref()
                 .is_some_and(|f| ctor_body_uses_new_target(&f.body))
     };
-    if reads(class) {
+    if class.id == 0 || reads(class) {
         return true;
     }
-    let mut parent = class.extends_name.as_deref();
+    let mut child = class;
     let mut depth = 0;
-    while let Some(parent_name) = parent {
+    while let Some(parent_name) = child.extends_name.as_deref() {
         depth += 1;
         if depth > 64 {
             return true;
         }
+        let Some(parent_id) = child.extends else {
+            return true;
+        };
         let Some(pc) = ctx.classes.get(parent_name).copied() else {
             return true;
         };
-        if reads(pc) {
+        if pc.id != parent_id || reads(pc) {
             return true;
         }
-        parent = pc.extends_name.as_deref();
+        child = pc;
     }
     false
 }
@@ -991,17 +1124,31 @@ pub(crate) fn ctor_chain_uses_new_target(ctx: &FnCtx<'_>, class: &Class) -> bool
 /// where the synthesized object-literal constructor's only `ret` is the
 /// `TAG_UNDEFINED` constant.
 ///
+/// The second compare is for a derived constructor compiled as a function,
+/// which returns its `this`: the runtime's answer for `this` is `this`, and
+/// rebinding the private brand from `this` to itself changes nothing (#17663).
+///
 /// The slow arm is byte-for-byte the previous emission, so derived-constructor
 /// `TypeError`s, `return new Promise(…)`, arguments objects and arrays all keep
 /// the runtime's answer. Skipping the call cannot lose a relocation either:
 /// `js_ctor_return_override` is in `root_reload`'s no-reload set, so no live
 /// value's address depends on having made it.
+///
+/// The enclosing body's run of family stores ends here
+/// (`InlineCtorReturn::this_replaced`). A lowering that replaces `this` after
+/// field stores of the same body must go through this function.
 pub(crate) fn emit_ctor_return_override(
     ctx: &mut FnCtx<'_>,
     obj_box: &str,
     ctor_ret: &str,
     is_derived: bool,
 ) -> String {
+    // The run's check proved the `this` from before the constructor that has
+    // just completed. That one may have returned another object.
+    ctx.this_run.left = None;
+    if let Some(body) = ctx.inline_ctor_return.last_mut() {
+        body.this_replaced = true;
+    }
     let override_idx = ctx.new_block("ctor_ret.override");
     let merge_idx = ctx.new_block("ctor_ret.merge");
     let override_label = ctx.block_label(override_idx);
@@ -1011,7 +1158,10 @@ pub(crate) fn emit_ctor_return_override(
         let blk = ctx.block();
         let bits = blk.bitcast_double_to_i64(ctor_ret);
         let is_undef = blk.icmp_eq(crate::types::I64, &bits, crate::nanbox::TAG_UNDEFINED_I64);
-        blk.cond_br(&is_undef, &merge_label, &override_label);
+        let this_bits = blk.bitcast_double_to_i64(obj_box);
+        let is_this = blk.icmp_eq(crate::types::I64, &bits, &this_bits);
+        let keeps = blk.or(crate::types::I1, &is_undef, &is_this);
+        blk.cond_br(&keeps, &merge_label, &override_label);
     }
     ctx.current_block = override_idx;
     let is_derived_lit = if is_derived { "1" } else { "0" };

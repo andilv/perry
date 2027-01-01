@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::r#gen::StepSlot;
+use crate::r#gen::glue::Descriptor;
 
 impl<'a> Gen<'a> {
     /// The other half of a fold HIR chose by the receiver's bare NAME
@@ -136,7 +137,7 @@ impl<'a> Gen<'a> {
                     None => self.prim_node(prim::UNDEF),
                 };
                 if !self.name_folds {
-                    self.to_sink(h, "FinalizationRegistry held value");
+                    self.send_to_sink(h, "FinalizationRegistry held value");
                     return self.prim_node(prim::UNDEF);
                 }
                 let out = self.tmp("finreg-register");
@@ -213,7 +214,17 @@ impl<'a> Gen<'a> {
                     None => (self.expr(fx, d), [None, None]),
                 };
                 match self.for_in_key_of(mi, k).filter(|_| key.is_none()) {
-                    Some(kp) => self.define_keyed(fx, on, kp, dn, r, accessor, own),
+                    Some(kp) => self.define_keyed(
+                        fx,
+                        on,
+                        kp,
+                        Descriptor {
+                            desc: dn,
+                            r,
+                            accessor,
+                            own,
+                        },
+                    ),
                     None => {
                         let hidden = !accessor && self.non_enumerable_literal(mi, d);
                         // A Symbol key (`Symbol.x`, `Symbol.for("s")`):
@@ -223,16 +234,27 @@ impl<'a> Gen<'a> {
                             fx,
                             on,
                             key,
-                            dn,
-                            r,
-                            accessor,
-                            own,
+                            Descriptor {
+                                desc: dn,
+                                r,
+                                accessor,
+                                own,
+                            },
                             Some((kn, sym)),
                             hidden,
                         );
                     }
                 }
-                on
+                // Rule R-REFLECT-DEFINE-BOOL: `Object.defineProperty`
+                // returns its target (ECMA-262 20.1.2.4 step 6);
+                // `Reflect.defineProperty` returns the Boolean of
+                // [[DefineOwnProperty]] (28.1.3 step 4), never the target.
+                match e {
+                    Expr::ReflectDefineProperty { .. } if !self.m.reflect_define_sabotage => {
+                        self.prim_node(prim::BOOL)
+                    }
+                    _ => on,
+                }
             }
             Expr::ObjectDefineProperties(o, props) => {
                 let on = self.expr(fx, o);
@@ -267,7 +289,7 @@ impl<'a> Gen<'a> {
             | Expr::ReflectGetOwnPropertyDescriptor { target: o, key: k } => {
                 let on = self.expr(fx, o);
                 let kn = self.expr(fx, k);
-                self.to_property_key(kn);
+                self.convert_to_property_key(kn);
                 // A for-in run's key is the one property described.
                 let key = self.for_in_key_of(mi, k).unwrap_or(kn);
                 let d = self.descriptor_of(mi, on, key);
@@ -352,10 +374,12 @@ impl<'a> Gen<'a> {
                             fx,
                             n,
                             None,
-                            descs,
-                            r,
-                            false,
-                            [None, None],
+                            Descriptor {
+                                desc: descs,
+                                r,
+                                accessor: false,
+                                own: [None, None],
+                            },
                             None,
                             false,
                         );
@@ -667,10 +691,11 @@ impl<'a> Gen<'a> {
                     }
                     // The birth input is `size`, the first operand
                     // (`fill` and `encoding` only fill the bytes).
-                    if owner && i == 0 {
-                        if let TokKind::Obj(tm, _) = self.m.toks[t as usize] {
-                            self.m.ta_birth_input.insert(tm, v);
-                        }
+                    if owner
+                        && i == 0
+                        && let TokKind::Obj(tm, _) = self.m.toks[t as usize]
+                    {
+                        self.m.ta_birth_input.insert(tm, v);
                     }
                     let r = self.m.reason("typed-array source");
                     let ext = self.sync_region();
@@ -703,7 +728,10 @@ impl<'a> Gen<'a> {
                     let _ = it;
                     vs.push(v);
                 }
-                let (t, n) = self.bobj_view(mi, "TypedArray");
+                // Each makes a Buffer (lib/buffer.js `new FastBuffer(..)`:
+                // `Buffer.from(ab, off, len)`, `slice`, `concat`), as the
+                // calls of the same statics by value do (`buffer_statics`).
+                let (t, n) = self.bobj_view(mi, "Buffer");
                 // Its buffer (`VIEWED_BUFFER`): `Buffer.from(ab, ...)` views
                 // ab, a Buffer slice its receiver's, a concatenation may
                 // view the pool (lib/buffer.js `allocUnsafe`).
@@ -760,7 +788,24 @@ impl<'a> Gen<'a> {
                         reason: rb,
                     },
                 );
-                self.m.top_val("structuredClone/transfer result")
+                // The result stays unknown (a transferred object, a host
+                // object), and the realm's own families a clone can be are
+                // named beside it: a read of `constructor` names the built-in.
+                let out = self.m.top_val("structuredClone/transfer result");
+                for x in self.message_clone_tree(mi) {
+                    self.m.add_tok(out, x);
+                }
+                for what in [
+                    "BoxedNumber",
+                    "BoxedString",
+                    "BoxedBoolean",
+                    "BoxedBigInt",
+                    "DataView",
+                ] {
+                    let (x, _) = self.bobj(mi, what);
+                    self.m.add_tok(out, x);
+                }
+                out
             }
             Expr::LinkGeneratorPrototype {
                 obj,
@@ -774,21 +819,20 @@ impl<'a> Gen<'a> {
                 // The fixed resume boundary writes the public next value
                 // into the step record's third capture before entering its
                 // body. Lowering therefore omits the corresponding body store.
-                if *fixed_state {
-                    if let Expr::Closure {
+                if *fixed_state
+                    && let Expr::Closure {
                         params, captures, ..
                     } = &**obj
-                    {
-                        let value = if params.len() == 1 {
-                            params.first()
-                        } else {
-                            params.get(1)
-                        };
-                        if let (Some(value), Some(&sent)) = (value, captures.get(2)) {
-                            let value = self.local(mi, value.id);
-                            let sent = self.local(mi, sent);
-                            self.m.edge(value, sent);
-                        }
+                {
+                    let value = if params.len() == 1 {
+                        params.first()
+                    } else {
+                        params.get(1)
+                    };
+                    if let (Some(value), Some(&sent)) = (value, captures.get(2)) {
+                        let value = self.local(mi, value.id);
+                        let sent = self.local(mi, sent);
+                        self.m.edge(value, sent);
                     }
                 }
                 // The generator object is its step closure. Its [[Prototype]]
@@ -810,7 +854,7 @@ impl<'a> Gen<'a> {
                     let p = r#gen.m.tok(TokKind::Proto(tm));
                     let gt = r#gen.m.funcs[g as usize].token;
                     let pa = r#gen.m.atom("prototype");
-                    let gf = r#gen.m.field(gt, pa);
+                    let gf = r#gen.m.field_r(gt, pa);
                     r#gen.m.add_tok(gf, p);
                     // Every token of `g` (one per closure context, made later by
                     // `closure_tok`) feeds its own `prototype` field here.
@@ -960,7 +1004,9 @@ impl<'a> Gen<'a> {
             }
             Expr::CurrentStepClosure => {
                 let t = self.m.funcs[fx.f as usize].token;
-                self.tok_node(t)
+                let n = self.tok_node(t);
+                self.m.active_fn.entry(fx.f).or_default().push(n);
+                n
             }
             Expr::AsyncFirstCall { step_closure } => {
                 let s = self.expr(fx, step_closure);
@@ -1039,8 +1085,14 @@ impl<'a> Gen<'a> {
             | Expr::ReflectHasOwnMetadata { .. }
             | Expr::ReflectGetMetadataKeys { .. }
             | Expr::ReflectGetOwnMetadataKeys { .. }
-            | Expr::ReflectDeleteMetadata { .. }
-            | Expr::WorkerNew { is_eval: true, .. } => {
+            | Expr::ReflectDeleteMetadata { .. } => {
+                let name = variant_name(e);
+                self.fail_closed(fx, e, &name)
+            }
+            // The construct itself has no model; what its Worker reports is
+            // read as any other's.
+            Expr::WorkerNew { is_eval: true, .. } => {
+                crate::builtins::worker_reports(&mut GenWorker(self));
                 let name = variant_name(e);
                 self.fail_closed(fx, e, &name)
             }
@@ -1110,6 +1162,9 @@ impl<'a> Gen<'a> {
                     }
                     if let Some(mk) = crate::builtins::regex_tail::global_class(pattern, flags) {
                         self.m.regexp_class_of.insert(tm, mk);
+                    }
+                    if !flags.contains('d') {
+                        self.m.regexp_no_indices.insert(tm);
                     }
                 }
                 if let (&TokKind::Obj(tm, _), Some(tail)) = (
@@ -1409,7 +1464,7 @@ impl<'a> Gen<'a> {
     /// a program that stores no handler births none of their families.
     pub(crate) fn runtime_global_handlers(&mut self) {
         let names = perry_realm_table::RUNTIME_GLOBAL_READS;
-        if self.m.unit_mode || self.modules.is_empty() || names.is_empty() {
+        if self.modules.is_empty() || names.is_empty() {
             return;
         }
         let ev = self.m.node_l("runtime-message-event");
@@ -1600,7 +1655,8 @@ impl<'a> Gen<'a> {
             .collect();
         let callee = self.tok_node(t);
         let (call, ret) = self.new_call(ThisArg::Undef, a, vec![]);
-        self.m.cons(callee, Cons::Call { call });
+        let at = self.callee_gate(fx, callee);
+        self.m.cons(at, Cons::Call { call });
         Some(ret)
     }
 }

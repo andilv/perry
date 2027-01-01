@@ -55,7 +55,7 @@ use perry_hir::types::FuncId;
 use perry_hir::{Expr, Stmt};
 use perry_transform::effects::Fate;
 
-use super::{fate_why, kind, ModuleCensus};
+use super::{ModuleCensus, fate_why, kind};
 use crate::codegen::ElisionFacts;
 use crate::expr::wpfacts_access::{facts_read, facts_static};
 use crate::lower_call::proven_call::{field_call_bodies, value_call_bodies};
@@ -82,23 +82,23 @@ pub(super) fn resolve(
         Expr::PropertyGet {
             object, property, ..
         } => {
-            if let Expr::LocalGet(id) = object.as_ref() {
-                if let Some(&cid) = facts.local_classes.get(id) {
-                    if !facts_static(facts, cid, property) {
-                        return Err("static-unproven");
-                    }
-                    return statics
-                        .get(&cid)
-                        .and_then(|m| m.get(property.as_str()))
-                        .map(|f| ("static-method", vec![*f]))
-                        .ok_or("static-not-declared");
+            if let Expr::LocalGet(id) = object.as_ref()
+                && let Some(&cid) = facts.local_classes.get(id)
+            {
+                if !facts_static(facts, cid, property) {
+                    return Err("static-unproven");
                 }
+                return statics
+                    .get(&cid)
+                    .and_then(|m| m.get(property.as_str()))
+                    .map(|f| ("static-method", vec![*f]))
+                    .ok_or("static-not-declared");
             }
             let recv = match object.as_ref() {
                 Expr::LocalGet(id) => facts.locals.get(id),
                 Expr::This => this_fn.and_then(|f| facts.this_of.get(&f)),
                 Expr::ExternFuncRef { .. } | Expr::NativeModuleRef(_) => {
-                    return Err("other-module")
+                    return Err("other-module");
                 }
                 _ => return Err("receiver-expression"),
             }
@@ -143,10 +143,9 @@ pub(super) fn call_side(
     if let Expr::PropertyGet {
         object, property, ..
     } = callee
+        && matches!(object.as_ref(), Expr::GlobalGet(_))
     {
-        if matches!(object.as_ref(), Expr::GlobalGet(_)) {
-            return format!("builtin:global.{property}");
-        }
+        return format!("builtin:global.{property}");
     }
     match resolve(&m.facts, &m.statics, this_fn, callee) {
         Ok((how, bodies)) => format!("compiled:{how}:{}", fate_over(m, &bodies, i)),

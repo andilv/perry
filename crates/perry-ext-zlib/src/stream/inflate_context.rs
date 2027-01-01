@@ -4,10 +4,10 @@
 //! owns its aligned window/tables through the existing BufferOwner hook;
 //! moving this Rust handle never moves the C stream or retains input bytes.
 
-use super::allocation::{out_of_memory, Placed};
+use super::allocation::{Placed, out_of_memory};
 use super::zsys as z;
 use perry_ffi::native_payload::buffer::BufferOwner;
-use std::ffi::{c_void, CStr};
+use std::ffi::{CStr, c_void};
 use std::io::{self, ErrorKind};
 
 unsafe extern "C" {
@@ -99,7 +99,7 @@ impl Context {
             None,
         );
         let status =
-            unsafe { z::zng_inflateInit2(&mut *context.0, if zlib_header { 15 } else { -15 }) };
+            unsafe { z::inflate_init2(&mut *context.0, if zlib_header { 15 } else { -15 }) };
         if status != z::Z_OK {
             return Err(context.error(status));
         }
@@ -127,7 +127,9 @@ impl Context {
                 let len = u32::try_from(dictionary.len())
                     .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "dictionary too large"));
                 let applied = match len {
-                    Ok(len) => unsafe { z::inflateSetDictionary(stream, dictionary.as_ptr(), len) },
+                    Ok(len) => unsafe {
+                        z::inflate_set_dictionary(stream, dictionary.as_ptr(), len)
+                    },
                     Err(_) => z::Z_DATA_ERROR,
                 };
                 if applied == z::Z_OK {
@@ -179,7 +181,7 @@ impl Drop for Context {
     fn drop(&mut self) {
         // Runs before Placed releases the stream, hook and owner. A failed
         // init leaves a null state, which inflateEnd accepts as an error.
-        unsafe { z::inflateEnd(&mut *self.0) };
+        unsafe { z::inflate_end(&mut *self.0) };
     }
 }
 

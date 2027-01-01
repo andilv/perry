@@ -4,7 +4,7 @@
 //! class brand is in the shape's brand list, so construction moves every
 //! instance of such a class off its birth ShapeId: each field initializer
 //! claims its entry (appended after the birth keys, into an inline slot the
-//! layout reserves for it, `private_field_slot_count_in`), and a class with
+//! layout reserves for it, `unlisted_field_slot_count_in`), and a class with
 //! private methods or accessors adds its brand. When the construction is
 //! deterministic, every completed instance carries the same facts:
 //!
@@ -30,6 +30,7 @@
 //! own (its key order is not the declaration order).
 
 use super::{BirthShape, ModuleBirth};
+use crate::layout_ordinals::StaticWord;
 use perry_hir::{Class, Expr, Module};
 use std::collections::HashMap;
 
@@ -206,7 +207,7 @@ pub(crate) fn emit_final_constants(
 pub(crate) fn class_static_private_final(
     ctx: &crate::expr::FnCtx<'_>,
     class_name: &str,
-) -> Option<(u32, BirthShape)> {
+) -> Option<(StaticWord, BirthShape)> {
     let class = ctx.classes.get(class_name).copied()?;
     let keys_global = ctx.class_keys_globals.get(class_name)?;
     let birth = super::static_shape_ids::static_birth_content(keys_global)?;
@@ -232,7 +233,7 @@ pub(crate) fn static_private_field_slot(
     ctx: &crate::expr::FnCtx<'_>,
     class_name: &str,
     storage_key: &str,
-) -> Option<(u32, u32, bool)> {
+) -> Option<(StaticWord, u32, bool)> {
     let (id, shape) = class_static_private_final(ctx, class_name)?;
     let index = shape
         .private

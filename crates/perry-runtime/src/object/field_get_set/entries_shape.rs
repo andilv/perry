@@ -16,15 +16,7 @@ pub(super) fn js_object_entries_shape(obj: *const ObjectHeader) -> *mut ArrayHea
     if let Some(result) = registered_buffer_enum(strip_nanbox_addr(obj), MapSetEnum::Entries) {
         return result;
     }
-    let stripped = {
-        let bits = obj as u64;
-        let top16 = bits >> 48;
-        if top16 == 0x7FFD || top16 >= 0x7FF8 {
-            (bits & 0x0000_FFFF_FFFF_FFFF) as *const ObjectHeader
-        } else {
-            obj
-        }
-    };
+    let stripped = crate::value::addr_class::word_payload_addr(obj as u64) as *const ObjectHeader;
     // Map/Set receiver → no own enumerable properties; see the matching
     // guard in `js_object_keys` for the rationale.
     if crate::map::is_registered_map(stripped as usize)
@@ -32,9 +24,7 @@ pub(super) fn js_object_entries_shape(obj: *const ObjectHeader) -> *mut ArrayHea
     {
         return map_set_exotic_enum(stripped, MapSetEnum::Entries);
     }
-    if let Some(addr) =
-        crate::typedarray_props::typed_array_addr_from_value(f64::from_bits(obj as u64))
-    {
+    if let Some(addr) = crate::typedarray_props::typed_array_addr_from_word(obj as u64) {
         return unsafe {
             crate::typedarray_props::typed_array_own_enumerable_entries(
                 addr as *const crate::typedarray_hook_slots::TypedArrayHeader,
@@ -85,10 +75,10 @@ pub(super) fn js_object_entries_shape(obj: *const ObjectHeader) -> *mut ArrayHea
         ) {
             return result;
         }
-        if (*obj).class_id == NATIVE_MODULE_CLASS_ID {
-            if let Some(result) = native_module_enum(obj, MapSetEnum::Entries) {
-                return result;
-            }
+        if (*obj).class_id == NATIVE_MODULE_CLASS_ID
+            && let Some(result) = native_module_enum(obj, MapSetEnum::Entries)
+        {
+            return result;
         }
         let keys_view = crate::object::object_keys(obj);
         let keys = keys_view.arr();
@@ -284,8 +274,10 @@ pub(super) enum ArrayEnum {
 /// elements ascending (the store's, then the far ones a sparse Array keeps in
 /// its named layout), then the enumerable named keys in insertion order; each
 /// value by `Get`. No slot past the store is read, and the length of the Array
-/// does not limit the answer. The receiver, the result and each pair under
-/// construction are rooted: a getter and every allocation here can collect.
+/// does not limit the answer. Whether a key is enumerable is asked when the
+/// loop reaches it, because an earlier getter may have changed it. The
+/// receiver, the result and each pair under construction are rooted: a getter
+/// and every allocation here can collect.
 ///
 /// # Safety
 /// `arr` is a live, forwarding-resolved plain Array.
@@ -293,7 +285,7 @@ pub(super) unsafe fn array_own_enumerable(
     arr: *const crate::array::ArrayHeader,
     mode: ArrayEnum,
 ) -> *mut crate::array::ArrayHeader {
-    use crate::array::{clean_arr_ptr, ArrayHeader};
+    use crate::array::{ArrayHeader, clean_arr_ptr};
     let scope = crate::gc::RuntimeHandleScope::new();
     let source = scope.root_raw_const_ptr(arr);
     let result = scope.root_raw_mut_ptr(crate::array::js_array_alloc(0));
@@ -329,27 +321,45 @@ pub(super) unsafe fn array_own_enumerable(
         let pair = crate::array::js_array_push_f64(pair, value_h.get_nanbox_f64());
         push(crate::value::js_nanbox_pointer(pair as i64));
     };
+    let hidden = |live: *const ArrayHeader, key: &str| {
+        super::super::get_property_attrs(live as usize, key).is_some_and(|a| !a.enumerable())
+    };
+    // Asked once: the answer can cost a walk over the named keys. Without
+    // element attributes no element is an accessor, so no code runs here that
+    // could add one.
+    let with_attributes = source.with_const_ptr::<ArrayHeader, _>(|source_ptr| {
+        crate::array::array_has_element_descriptors(source_ptr)
+    });
     let mut index = 0u32;
     loop {
-        let live = source.with_const_ptr::<ArrayHeader, _>(|source_ptr| clean_arr_ptr(source_ptr));
+        let live = source.with_const_ptr::<ArrayHeader, _>(clean_arr_ptr);
         if index >= dense.min((*live).length).min((*live).capacity) {
             break;
         }
         let slot = *(crate::array::array_elements_ptr(live) as *const u64).add(index as usize);
-        if slot != crate::value::TAG_HOLE {
+        // A slot holds an element whatever its attributes are; those are with
+        // its key in the named layout.
+        let key = index.to_string();
+        if slot != crate::value::TAG_HOLE && !(with_attributes && hidden(live, &key)) {
             // `Get` only when the value is wanted: a getter runs for
             // values / entries, never for keys.
-            let value = if mode == ArrayEnum::Keys {
-                0.0
-            } else {
+            let value = if with_attributes
+                && mode != ArrayEnum::Keys
+                && super::super::get_accessor_descriptor(live as usize, &key).is_some()
+            {
                 f64::from_bits(crate::array::js_array_get(live, index).bits())
+            } else {
+                f64::from_bits(slot)
             };
-            emit(&index.to_string(), value);
+            emit(&key, value);
         }
         index += 1;
     }
     for name in far.iter().chain(named.iter()) {
-        let live = source.with_const_ptr::<ArrayHeader, _>(|source_ptr| clean_arr_ptr(source_ptr));
+        let live = source.with_const_ptr::<ArrayHeader, _>(clean_arr_ptr);
+        if hidden(live, name) {
+            continue;
+        }
         if let Some(value) = crate::array::array_named_property_get_by_name(live, name) {
             emit(name, value);
         } else if mode == ArrayEnum::Keys && crate::object::canonical_array_index(name).is_none() {

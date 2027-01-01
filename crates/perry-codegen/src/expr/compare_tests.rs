@@ -78,6 +78,42 @@ fn cmp_ir(name: &str, op: CompareOp, lhs: Expr, rhs: Expr) -> String {
 const JS_EQ_CALL: &str = "call i64 @js_eq(";
 const JS_LOOSE_EQ_CALL: &str = "call i64 @js_loose_eq(";
 
+/// `is_bigint_expr` accepts a declared type, so the cells are read only behind
+/// a test of both tags, and every other pair takes the general comparison.
+#[test]
+fn bigint_comparison_tests_both_tags_before_it_reads_a_cell() {
+    for (op, general) in [
+        (CompareOp::Lt, "call double @js_rel_lt("),
+        (CompareOp::Ge, "call double @js_rel_ge("),
+        (CompareOp::Eq, JS_EQ_CALL),
+        (CompareOp::Ne, JS_EQ_CALL),
+        (CompareOp::LooseEq, JS_LOOSE_EQ_CALL),
+    ] {
+        let big = |id| Expr::BigIntCoerce(Box::new(Expr::LocalGet(id)));
+        let ir = cmp_ir("bigint_tags", op, big(X), big(Y));
+        let cells = ir.find("call i32 @js_bigint_cmp(").expect("BigInt arm");
+        let tags = ir[..cells].matches(", 32762").count();
+        assert_eq!(tags, 2, "both BigInt tags must be tested first:\n{ir}");
+        assert!(ir.contains(general), "no general arm {general}:\n{ir}");
+    }
+}
+
+/// A Number and an inline string are no cell: the handle is `0` for them.
+#[test]
+fn declared_only_receiver_is_unboxed_by_its_tag() {
+    let is_buffer = Expr::BufferIsBuffer(Box::new(Expr::LocalGet(X)));
+    let ir = cmp_ir("cell_or_zero", CompareOp::Eq, is_buffer, Expr::Bool(true));
+    let call = ir
+        .find("call i32 @js_buffer_is_node_buffer(")
+        .expect("call");
+    let before = &ir[..call];
+    let select = before.rfind("select i1").expect("tag-selected handle");
+    assert!(
+        before[select..].contains("i64 0") && before.contains(", 32762"),
+        "the payload must depend on the tag:\n{ir}"
+    );
+}
+
 #[test]
 fn dynamic_relations_admit_unboxed_numbers_with_one_sign_closed_guard_per_operand() {
     for (op, helper, pred) in [
@@ -723,8 +759,8 @@ fn local_typeof_strict_ne_literal_uses_the_integer_classifier() {
     );
 }
 
-/// `"string"` is decided by the value's tag and, for a heap string, the
-/// KeyObject brand in its flags word, so no form needs a classifier call.
+/// `"string"` is decided by the value's tag bits alone (the classifier's own
+/// first arms), so the reversed literal form needs no classifier call at all.
 #[test]
 fn reversed_local_typeof_strict_eq_is_decided_inline() {
     let ir = cmp_ir(
@@ -736,11 +772,6 @@ fn reversed_local_typeof_strict_eq_is_decided_inline() {
     assert!(!ir.contains("call i32 @js_value_typeof_tag("), "{ir}");
     assert!(!ir.contains("call i64 @js_value_typeof("), "{ir}");
     assert!(!ir.contains("call i32 @js_string_equals("), "{ir}");
-    let heap = ir
-        .split_once("\ntypeof.str.heap")
-        .unwrap_or_else(|| panic!("no heap-string arm:\n{ir}"))
-        .1;
-    assert!(heap.contains(", 96"), "KeyObject brand not tested:\n{ir}");
 }
 
 #[test]
@@ -1134,8 +1165,20 @@ fn strict_eq_between_any_locals_calls_js_eq_only_for_content_or_forwarding_pairs
     }
     let term = tag.lines().last().unwrap();
     assert!(
-        term.contains("anyeq.slow") && term.contains("anyeq.false"),
-        "the tag test must split helper pairs from inline-false pairs:\n{tag}"
+        term.contains("anyeq.slow") && term.contains("anyeq.bit47"),
+        "the tag test must split helper pairs from the rest:\n{tag}"
+    );
+    // Two growing strings share the inline tag: asked only after that no.
+    assert!(
+        !tag.contains(crate::nanbox::GROWING_STRING_TOP17_I64),
+        "{tag}"
+    );
+    let growing = block_text(&ir, "anyeq.growing").join("\n");
+    assert!(
+        growing.contains(crate::nanbox::GROWING_STRING_TOP17_I64)
+            && growing.contains("anyeq.slow")
+            && growing.contains("anyeq.false"),
+        "{growing}"
     );
     assert_eq!(ir.matches(JS_EQ_CALL).count(), 1, "{ir}");
 }

@@ -276,10 +276,10 @@ impl HirTypeEnv {
             let mut parents = Vec::new();
             if let Some(parent_name) = &class.extends_name {
                 parents.push(parent_name.clone());
-            } else if let Some(parent_id) = class.extends {
-                if let Some(parent_name) = class_names_by_id.get(&parent_id) {
-                    parents.push(parent_name.clone());
-                }
+            } else if let Some(parent_id) = class.extends
+                && let Some(parent_name) = class_names_by_id.get(&parent_id)
+            {
+                parents.push(parent_name.clone());
             }
             if !parents.is_empty() {
                 env.type_extends.insert(class.name.clone(), parents);
@@ -368,12 +368,6 @@ impl HirTypeEnv {
     /// Register or override a global type.
     pub fn insert_global(&mut self, id: GlobalId, ty: Type) {
         self.globals.insert(id, ty);
-    }
-
-    /// Builder-style global registration for tests and staged callers.
-    pub fn with_global(mut self, id: GlobalId, ty: Type) -> Self {
-        self.insert_global(id, ty);
-        self
     }
 
     /// Register or override a function return type.
@@ -755,10 +749,10 @@ pub fn infer_expr_type<F: HirTypeFacts + ?Sized>(expr: &Expr, env: &F) -> Type {
                     }
                 }
                 Type::Object(object) => {
-                    if let Expr::String(name) = index.as_ref() {
-                        if let Some(property) = object.properties.get(name) {
-                            return property.ty.clone();
-                        }
+                    if let Expr::String(name) = index.as_ref()
+                        && let Some(property) = object.properties.get(name)
+                    {
+                        return property.ty.clone();
                     }
                     member_types(
                         object
@@ -913,8 +907,6 @@ pub fn infer_expr_type<F: HirTypeFacts + ?Sized>(expr: &Expr, env: &F) -> Type {
         Expr::MapValues(map) => {
             Type::Array(Box::new(generic_type_arg_from_expr(map, "Map", 1, env)))
         }
-        Expr::MapEntryKeyAt { map, .. } => generic_type_arg_from_expr(map, "Map", 0, env),
-        Expr::MapEntryValueAt { map, .. } => generic_type_arg_from_expr(map, "Map", 1, env),
         Expr::SetNew => generic_type("Set"),
         Expr::SetNewFromArray(values) => set_type(array_element_type_from_expr(values, env)),
         Expr::SetAdd { set_id, .. } => env
@@ -928,7 +920,6 @@ pub fn infer_expr_type<F: HirTypeFacts + ?Sized>(expr: &Expr, env: &F) -> Type {
         Expr::SetValues(set) => {
             Type::Array(Box::new(generic_type_arg_from_expr(set, "Set", 0, env)))
         }
-        Expr::SetValueAt { set, .. } => generic_type_arg_from_expr(set, "Set", 0, env),
         Expr::IteratorFrom(_) | Expr::GetIterator(_) | Expr::GetAsyncIterator(_) => {
             Type::Object(ObjectType::default())
         }
@@ -1236,7 +1227,8 @@ pub fn infer_expr_type<F: HirTypeFacts + ?Sized>(expr: &Expr, env: &F) -> Type {
 
         Expr::SymbolKeyFor(_) => Type::Union(vec![Type::String, Type::Void]),
         Expr::StringCodePointAt { .. } => Type::Union(vec![Type::Number, Type::Void]),
-        Expr::EnvGet(_) | Expr::EnvGetDynamic(_) => Type::Union(vec![Type::String, Type::Void]),
+        // `process.env` can name an object of the program, with any value in it.
+        Expr::EnvGet(_) | Expr::EnvGetDynamic(_) => Type::Any,
         Expr::UrlParse(_) | Expr::UrlParseWithBase { .. } => {
             Type::Union(vec![Type::Named("URL".to_string()), Type::Null])
         }
@@ -1897,8 +1889,10 @@ fn object_type_from_entries<F: HirTypeFacts + ?Sized>(
     entries: &[(String, Expr)],
     env: &F,
 ) -> ObjectType {
-    let mut object = ObjectType::default();
-    object.property_order = Some(entries.iter().map(|(name, _)| name.clone()).collect());
+    let mut object = ObjectType {
+        property_order: Some(entries.iter().map(|(name, _)| name.clone()).collect()),
+        ..Default::default()
+    };
     for (name, value) in entries {
         object.properties.insert(
             name.clone(),
@@ -1932,11 +1926,7 @@ fn unify_types(types: impl IntoIterator<Item = Type>) -> Type {
 }
 
 fn same_type_or_any(left: Type, right: Type) -> Type {
-    if left == right {
-        left
-    } else {
-        Type::Any
-    }
+    if left == right { left } else { Type::Any }
 }
 
 #[cfg(test)]

@@ -26,6 +26,30 @@ pub fn is_global_intrinsic_value_name(name: &str) -> bool {
     is_builtin_global_value_name(name)
 }
 
+/// May a module mean a built-in class by the bare `name`: a global, or a node
+/// class that lowering names by its export whatever its local binding is
+/// (`lower_decl::class_decl::canonical_native_parent_name`)? Codegen looks both
+/// up by that name, so a class the module never named must not be found under
+/// it (#17836).
+pub fn may_name_builtin_class(name: &str) -> bool {
+    is_global_intrinsic_value_name(name)
+        || matches!(
+            name,
+            "Readable"
+                | "Writable"
+                | "Duplex"
+                | "Transform"
+                | "PassThrough"
+                | "EventEmitter"
+                | "EventEmitterAsyncResource"
+                | "AsyncLocalStorage"
+                | "AsyncResource"
+                | "ReadableStream"
+                | "WritableStream"
+                | "TransformStream"
+        )
+}
+
 mod uses_this;
 pub(crate) use uses_this::{closure_uses_new_target, closure_uses_this, uses_this_stmt};
 
@@ -33,10 +57,10 @@ pub mod fn_infer;
 #[cfg(test)]
 mod fn_infer_tests;
 mod numeric_order;
-pub use numeric_order::{numeric_order_with, pure_numeric_order, NumericCallable, NumericOrder};
+pub use numeric_order::{NumericCallable, NumericOrder, numeric_order_with, pure_numeric_order};
 mod value_types;
 pub(crate) use value_types::coalesce_type;
-pub use value_types::{infer_expr_type, infer_refinable_expr_type, HirTypeEnv, HirTypeFacts};
+pub use value_types::{HirTypeEnv, HirTypeFacts, infer_expr_type, infer_refinable_expr_type};
 
 /// Whether a function BODY reads the dynamic `this` binding — directly via
 /// `Expr::This`, or through a nested arrow that captures it. Plain
@@ -545,10 +569,10 @@ pub fn substitute_lexical_this_in_expr(expr: &mut Expr, replacement: &Expr) {
                     },
                     _ => None,
                 };
-                if let Some(id) = local {
-                    if !captures.contains(id) {
-                        captures.push(*id);
-                    }
+                if let Some(id) = local
+                    && !captures.contains(id)
+                {
+                    captures.push(*id);
                 }
             }
         }
@@ -731,10 +755,8 @@ fn remap_local_ids_in_stmt_propagating(
     fp: &std::collections::HashMap<LocalId, CaptureWriteTarget>,
 ) {
     match stmt {
-        Stmt::Let { init, .. } => {
-            if let Some(e) = init {
-                remap_with_propagation(e, map, fp);
-            }
+        Stmt::Let { init: Some(e), .. } => {
+            remap_with_propagation(e, map, fp);
         }
         Stmt::Expr(e) => remap_with_propagation(e, map, fp),
         Stmt::Return(Some(e), _) => remap_with_propagation(e, map, fp),
@@ -880,10 +902,8 @@ fn remap_with_propagation(
 
 fn remap_local_ids_in_stmt(stmt: &mut Stmt, map: &std::collections::HashMap<LocalId, LocalId>) {
     match stmt {
-        Stmt::Let { init, .. } => {
-            if let Some(e) = init {
-                remap_local_ids_in_expr(e, map);
-            }
+        Stmt::Let { init: Some(e), .. } => {
+            remap_local_ids_in_expr(e, map);
         }
         Stmt::Expr(e) => remap_local_ids_in_expr(e, map),
         Stmt::Return(Some(e), _) => remap_local_ids_in_expr(e, map),

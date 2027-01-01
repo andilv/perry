@@ -1,10 +1,13 @@
 use crate::closure::{
-    js_closure_alloc, js_closure_get_capture_f64, js_closure_set_capture_f64, ClosureHeader,
+    ClosureHeader, js_closure_alloc, js_closure_get_capture_f64, js_closure_set_capture_f64,
 };
+use crate::object::native_this_alias::on_client_request;
+use crate::object::property_ops::primitive_base::{PrimitiveBase, put_on_primitive};
 use crate::value::JSValue;
 
 #[path = "node_stream_event_emitter_shape.rs"]
 mod shape;
+pub(crate) use shape::own_plain_value;
 #[cfg(test)]
 pub(super) use shape::shape_method;
 use shape::*;
@@ -26,13 +29,13 @@ pub extern "C" fn js_node_stream_method_set_max_listeners(stream_handle: i64, va
 mod max_listeners;
 use max_listeners::set_stream_max_listeners;
 use max_listeners::stream_max_listeners;
-pub(crate) use max_listeners::validate_max_listeners;
+pub use max_listeners::validate_max_listeners;
 
 pub(super) extern "C" fn ns_get_max_listeners(
     closure: *const ClosureHeader,
     this: crate::closure::JsThis,
 ) -> f64 {
-    stream_max_listeners(super::emitter_this_value(closure, this))
+    stream_max_listeners(super::emitter_receiver(closure, this, "_maxListeners"))
 }
 
 #[unsafe(no_mangle)]
@@ -72,6 +75,9 @@ pub(super) extern "C" fn ns_on2(
     event: f64,
     cb: f64,
 ) -> f64 {
+    if let Some(result) = on_client_request(this.as_f64(), "on", &[event, cb]) {
+        return result;
+    }
     let scope = crate::gc::RuntimeHandleScope::new();
     let stream = scope.root_nanbox_f64(super::emitter_this_value(closure, this));
     register_listener(stream.get_nanbox_f64(), event, cb, false);
@@ -90,20 +96,34 @@ pub(super) extern "C" fn ns_readable_on(
     let stream = scope.root_nanbox_f64(super::emitter_this_value(closure, this));
     let proto = super::stream_prototype_value("Stream");
     let on = scope.root_nanbox_f64(crate::runtime_state_key!(b"on").read_value(proto));
-    let call = crate::runtime_state_key!(b"call").read_value(on.get_nanbox_f64());
-    let args = [
-        stream.get_nanbox_f64(),
-        event.get_nanbox_f64(),
-        cb.get_nanbox_f64(),
-    ];
-    let result = scope.root_nanbox_f64(unsafe {
-        crate::closure::native_call_value_this(
-            call,
-            crate::closure::JsThis::from_f64(on.get_nanbox_f64()),
-            args.as_ptr(),
-            args.len(),
+    // SAFETY: `on` is a live value.
+    let direct = unsafe { crate::object::call_enters(on.get_nanbox_f64(), ns_on2 as *const u8) };
+    let result = if direct {
+        // node's `Stream.prototype.on.call(this, ev, fn)` with neither part
+        // replaced: its own function, entered with this receiver.
+        ns_on2(
+            crate::value::JSValue::from_bits(on.get_nanbox_u64()).as_pointer(),
+            crate::closure::JsThis::from_f64(stream.get_nanbox_f64()),
+            event.get_nanbox_f64(),
+            cb.get_nanbox_f64(),
         )
-    });
+    } else {
+        let call = crate::runtime_state_key!(b"call").read_value(on.get_nanbox_f64());
+        let args = [
+            stream.get_nanbox_f64(),
+            event.get_nanbox_f64(),
+            cb.get_nanbox_f64(),
+        ];
+        unsafe {
+            crate::closure::native_call_value_this(
+                call,
+                crate::closure::JsThis::from_f64(on.get_nanbox_f64()),
+                args.as_ptr(),
+                args.len(),
+            )
+        }
+    };
+    let result = scope.root_nanbox_f64(result);
     listener_added(stream.get_nanbox_f64(), event.get_nanbox_f64());
     result.get_nanbox_f64()
 }
@@ -114,6 +134,9 @@ pub(super) extern "C" fn ns_once2(
     event: f64,
     cb: f64,
 ) -> f64 {
+    if let Some(result) = on_client_request(this.as_f64(), "once", &[event, cb]) {
+        return result;
+    }
     let stream = super::emitter_this_value(closure, this);
     register_once(stream, event, cb, crate::runtime_state_key!(b"on"))
 }
@@ -124,6 +147,9 @@ pub(super) extern "C" fn ns_prepend_listener2(
     event: f64,
     cb: f64,
 ) -> f64 {
+    if let Some(result) = on_client_request(this.as_f64(), "prependListener", &[event, cb]) {
+        return result;
+    }
     let stream = super::emitter_this_value(closure, this);
     register_listener(stream, event, cb, true);
     stream
@@ -135,6 +161,9 @@ pub(super) extern "C" fn ns_prepend_once_listener2(
     event: f64,
     cb: f64,
 ) -> f64 {
+    if let Some(result) = on_client_request(this.as_f64(), "prependOnceListener", &[event, cb]) {
+        return result;
+    }
     let stream = super::emitter_this_value(closure, this);
     register_once(
         stream,
@@ -150,7 +179,10 @@ pub(super) extern "C" fn ns_remove_listener2(
     event: f64,
     cb: f64,
 ) -> f64 {
-    let stream = super::emitter_this_value(closure, this);
+    if let Some(result) = on_client_request(this.as_f64(), "removeListener", &[event, cb]) {
+        return result;
+    }
+    let stream = super::emitter_receiver(closure, this, "_events");
     remove_stream_listener_for_event(stream, event, cb);
     stream
 }
@@ -252,7 +284,10 @@ pub(super) extern "C" fn ns_listener_count(
     event: f64,
     listener: f64,
 ) -> f64 {
-    let stream = super::emitter_this_value(closure, this);
+    if let Some(result) = on_client_request(this.as_f64(), "listenerCount", &[event, listener]) {
+        return result;
+    }
+    let stream = super::emitter_receiver(closure, this, "_events");
     let listener_value = JSValue::from_bits(listener.to_bits());
     if listener_value.is_undefined() || listener_value.is_null() {
         return stream_listener_count_for_event(stream, event) as f64;
@@ -297,11 +332,54 @@ pub unsafe extern "C" fn js_node_stream_listener_count_fast(
         .map_or(-1, |list| listener_list_len(list) as i64)
 }
 
+/// Write the first `room` listeners of `event` to `out` as they are stored, a
+/// `once` one as its wrapper, and return how many there are.
+/// # Safety
+/// `event` is readable for `len` bytes, `out` is writable for `room` values,
+/// and `emitter` is live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn js_node_stream_listeners(
+    emitter: f64,
+    event: *const u8,
+    len: usize,
+    out: *mut f64,
+    room: usize,
+) -> usize {
+    let name = std::slice::from_raw_parts(event, len);
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let emitter = scope.root_nanbox_f64(emitter);
+    let event = JSValue::try_short_string(name)
+        .map_or_else(|| name_key(name), |event| f64::from_bits(event.bits()));
+    let put = |at: usize, listener: f64| {
+        if at < room {
+            // GC_STORE_AUDIT(STACK): `out` is a buffer of the caller, never a heap cell.
+            out.add(at).write(listener);
+        }
+    };
+    match listeners_of_fast(emitter.get_nanbox_f64(), event) {
+        Some(list) if is_undefined(list) => 0,
+        Some(list) if is_callable_value(list) => {
+            put(0, list);
+            1
+        }
+        _ => {
+            let stored = stored_listeners(emitter.get_nanbox_f64(), event);
+            for (at, listener) in stored.iter().enumerate() {
+                put(at, *listener);
+            }
+            stored.len()
+        }
+    }
+}
+
 pub(super) extern "C" fn ns_event_names(
     closure: *const ClosureHeader,
     this: crate::closure::JsThis,
 ) -> f64 {
-    let stream = super::emitter_this_value(closure, this);
+    if let Some(result) = on_client_request(this.as_f64(), "eventNames", &[]) {
+        return result;
+    }
+    let stream = super::emitter_receiver(closure, this, "_eventsCount");
     f64::from_bits(JSValue::pointer(stream_event_names_array(stream) as *const u8).bits())
 }
 
@@ -315,7 +393,10 @@ pub(super) extern "C" fn ns_listeners(
     this: crate::closure::JsThis,
     event: f64,
 ) -> f64 {
-    let stream = super::emitter_this_value(closure, this);
+    if let Some(result) = on_client_request(this.as_f64(), "listeners", &[event]) {
+        return result;
+    }
+    let stream = super::emitter_receiver(closure, this, "_events");
     f64::from_bits(
         JSValue::pointer(stream_listeners_array_for_event(stream, event, false) as *const u8)
             .bits(),
@@ -327,7 +408,10 @@ pub(super) extern "C" fn ns_raw_listeners(
     this: crate::closure::JsThis,
     event: f64,
 ) -> f64 {
-    let stream = super::emitter_this_value(closure, this);
+    if let Some(result) = on_client_request(this.as_f64(), "rawListeners", &[event]) {
+        return result;
+    }
+    let stream = super::emitter_receiver(closure, this, "_events");
     f64::from_bits(
         JSValue::pointer(stream_listeners_array_for_event(stream, event, true) as *const u8).bits(),
     )
@@ -382,29 +466,7 @@ fn is_undefined(value: f64) -> bool {
     value.to_bits() == super::TAG_UNDEFINED
 }
 
-/// The bytes of a string value (heap or inline), handed to `f`; `None` for
-/// any other value (a symbol, a number to be coerced).
-fn with_string_bytes<R>(key: f64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    let value = JSValue::from_bits(key.to_bits());
-    if value.is_string() {
-        let ptr = value.as_string_ptr();
-        if ptr.is_null() {
-            return None;
-        }
-        // SAFETY: a string value's pointer names a live string header whose
-        // payload follows it.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(crate::string::string_data(ptr), (*ptr).byte_len as usize)
-        };
-        return Some(f(bytes));
-    }
-    if value.is_short_string() {
-        let mut buf = [0u8; crate::value::SHORT_STRING_MAX_LEN];
-        let n = value.short_string_to_buf(&mut buf);
-        return Some(f(&buf[..n]));
-    }
-    None
-}
+use crate::string::with_string_bytes;
 
 /// `target[name]` answered by the shapes: an ordinary data property on the
 /// chain, or a definite miss at a null `[[Prototype]]`. `None` when the
@@ -514,36 +576,21 @@ fn set_named(target: f64, name: crate::runtime_state_key::NamedStateKey, value: 
     name.write_value(target, value);
 }
 
-/// `target` when it is a live, unforwarded ordinary object.
-fn live_object(target: f64) -> Option<*const crate::object::ObjectHeader> {
-    let jsval = JSValue::from_bits(target.to_bits());
-    if !jsval.is_pointer() {
-        return None;
-    }
-    let addr = jsval.as_pointer::<u8>() as usize;
-    // SAFETY: the tracked-header read validates the address first.
-    let header = unsafe { crate::value::addr_class::try_read_tracked_gc_header(addr)?.as_ref() };
-    if crate::gc_type_is_not_object!(header.obj_type)
-        || header.gc_flags & crate::gc::GC_FLAG_FORWARDED != 0
-    {
-        return None;
-    }
-    Some(addr as *const crate::object::ObjectHeader)
-}
-
-/// `target`'s OWN data property `name`, from its shape's key list alone (any
-/// class): `Some(Some((object, slot, live inline bound)))` present,
+/// `obj`'s OWN data property `name`, from its shape's key list alone (any
+/// class): `Some(Some((slot, live inline bound)))` present,
 /// `Some(None)` absent, `None` when the shape cannot answer (an exotic or
 /// dictionary receiver, a possible own accessor for the key).
-fn own_data_slot(
-    target: f64,
+///
+/// # Safety
+/// `obj` and `flags` come from `ordinary_object` with no intervening safepoint.
+unsafe fn own_data_slot(
+    obj: *const crate::object::ObjectHeader,
+    flags: u16,
     name: &[u8],
-) -> Option<Option<(*const crate::object::ObjectHeader, u32, u32)>> {
-    let obj = live_object(target)?;
+) -> Option<Option<(u32, u32)>> {
     let addr = obj as usize;
 
     unsafe {
-        let header = crate::value::addr_class::try_read_tracked_gc_header(addr)?.as_ref();
         // On a node instance layout (born on it, or on its keys under a
         // derived chain): its index names the key's slot, its keys are plain
         // data, and a slot holding the hole is an absent key.
@@ -559,7 +606,7 @@ fn own_data_slot(
             return Some(found.and_then(|slot| {
                 (crate::object::field_get_set::object_field_at_with_live(obj, slot, live).bits()
                     != crate::value::TAG_HOLE)
-                    .then_some((obj, slot, live))
+                    .then_some((slot, live))
             }));
         }
         // An overflow holds every present own key with its attributes
@@ -590,12 +637,12 @@ fn own_data_slot(
             return Some(
                 (crate::object::field_get_set::object_field_at_with_live(obj, slot, live).bits()
                     != crate::value::TAG_HOLE)
-                    .then_some((obj, slot, live)),
+                    .then_some((slot, live)),
             );
         }
         // A descriptor for THIS key (an attribute or an accessor) is the
         // descriptor tables' to answer; other keys' descriptors do not matter.
-        if header._reserved & crate::gc::OBJ_FLAG_HAS_DESCRIPTORS != 0
+        if flags & crate::gc::OBJ_FLAG_HAS_DESCRIPTORS != 0
             && !(crate::object::key_attrs::attrs_live_in_keys(addr)
                 && crate::object::key_attrs::object_key_entry(obj, name) == 0)
         {
@@ -627,7 +674,7 @@ fn own_data_slot(
                 )
                 .bits()
                     != crate::value::TAG_HOLE)
-                    .then_some((obj, slot, shape.live_inline_slot_count))
+                    .then_some((slot, shape.live_inline_slot_count))
             }));
         }
         let keys = shape.keys as usize as *const crate::array::ArrayHeader;
@@ -642,7 +689,7 @@ fn own_data_slot(
             return Some(None);
         };
         let slot = crate::object::key_attrs::key_storage_slot(keys, slot);
-        Some(Some((obj, slot, shape.live_inline_slot_count)))
+        Some(Some((slot, shape.live_inline_slot_count)))
     }
 }
 
@@ -668,11 +715,7 @@ fn is_array_value(value: f64) -> bool {
 
 fn number_of(value: f64) -> f64 {
     let js = JSValue::from_bits(value.to_bits());
-    if js.is_number() {
-        value
-    } else {
-        f64::NAN
-    }
+    if js.is_number() { value } else { f64::NAN }
 }
 
 /// `{ __proto__: null }`, node's empty `_events`, born with its first
@@ -720,7 +763,10 @@ pub extern "C" fn js_node_http_response_enter_shape_mode(response: f64) {
 
 /// Read the same symbol that a program can obtain from an emitter.
 pub(super) fn keeps_removed_keys(target: f64) -> bool {
-    use crate::object::runtime_layouts::{runtime_symbol_value, NP_SYMBOL_SHAPE_MODE};
+    use crate::object::runtime_layouts::{NP_SYMBOL_SHAPE_MODE, runtime_symbol_value};
+    if let Some(mode) = layout_shape_mode(target) {
+        return crate::value::js_is_truthy(mode) != 0;
+    }
     let scope = crate::gc::RuntimeHandleScope::new();
     let target = scope.root_nanbox_f64(target);
     let key = runtime_symbol_value(&NP_SYMBOL_SHAPE_MODE);
@@ -730,7 +776,7 @@ pub(super) fn keeps_removed_keys(target: f64) -> bool {
 
 pub(crate) fn set_shape_mode(target: f64, on: bool) {
     use crate::object::runtime_layouts::{
-        emitter_slot, runtime_symbol_value, EVENT_EMITTER, NP_SYMBOL_SHAPE_MODE,
+        EVENT_EMITTER, NP_SYMBOL_SHAPE_MODE, emitter_slot, runtime_symbol_value,
     };
     use crate::object::slot_value::{Bool, LayoutKey, SlotValue};
     let value: <EVENT_EMITTER::NP_SYMBOL_SHAPE_MODE as LayoutKey>::Value = Bool(on);
@@ -897,7 +943,7 @@ pub(crate) fn install_event_emitter_prototype_state(proto: f64) {
 /// for `this.emit('newListener', …)`, `this.removeListener(…)` and
 /// `this.removeAllListeners(…)`, so a subclass override sees those calls.
 /// `None` when the receiver has no callable `name`.
-fn call_method(
+pub(super) fn call_method(
     target: f64,
     name: crate::runtime_state_key::NamedStateKey,
     args: &[f64],
@@ -921,10 +967,10 @@ fn call_method(
 }
 
 fn emit_via_method(target: f64, args: &[f64]) {
-    if call_method(target, crate::runtime_state_key!(b"emit"), args).is_none() {
-        if let Some((event, rest)) = args.split_first() {
-            let _ = emit_stream_event(target, *event, rest);
-        }
+    if call_method(target, crate::runtime_state_key!(b"emit"), args).is_none()
+        && let Some((event, rest)) = args.split_first()
+    {
+        let _ = emit_stream_event(target, *event, rest);
     }
 }
 
@@ -984,14 +1030,18 @@ unsafe extern "C" fn ns_once_wrapper(
         std::slice::from_raw_parts(args, argc)
     };
     let arg_handles = RootedArgs::new(&scope, args);
-    let removal = [event.get_nanbox_f64(), wrapper.get_nanbox_f64()];
-    if call_method(
+    let method = get_named(
         target.get_nanbox_f64(),
         crate::runtime_state_key!(b"removeListener"),
-        &removal,
-    )
-    .is_none()
-    {
+    );
+    if is_callable_value(method) {
+        call_registration(
+            method,
+            target.get_nanbox_f64(),
+            event.get_nanbox_f64(),
+            wrapper.get_nanbox_f64(),
+        );
+    } else {
         remove_stream_listener_for_event(
             target.get_nanbox_f64(),
             event.get_nanbox_f64(),
@@ -1004,13 +1054,39 @@ unsafe extern "C" fn ns_once_wrapper(
         return undefined_value();
     }
     arg_handles.with_live(|live_args| {
-        crate::closure::native_call_value_this(
+        call_listener_args(
+            target.get_nanbox_f64(),
             listener.get_nanbox_f64(),
-            crate::closure::JsThis::from_f64(target.get_nanbox_f64()),
-            live_args.as_ptr(),
-            live_args.len(),
+            live_args,
         )
     })
+}
+
+/// `method.call(target, event, listener)` for a method that adds or removes a
+/// listener. The emitter's own bodies are entered as they are.
+fn call_registration(method: f64, target: f64, event: f64, listener: f64) -> f64 {
+    type Body = extern "C" fn(*const ClosureHeader, crate::closure::JsThis, f64, f64) -> f64;
+    const OWN: [Body; 5] = [
+        ns_on2,
+        ns_off2,
+        ns_remove_listener2,
+        ns_readable_on,
+        ns_prepend_listener2,
+    ];
+    let this = crate::closure::JsThis::from_f64(target);
+    // SAFETY: a live value.
+    let own = |body: &Body| unsafe { crate::object::enters_body(method, *body as *const u8) };
+    if let Some(body) = OWN.into_iter().find(own) {
+        return body(
+            JSValue::from_bits(method.to_bits()).as_pointer(),
+            this,
+            event,
+            listener,
+        );
+    }
+    let args = [event, listener];
+    // SAFETY: live arguments.
+    unsafe { crate::closure::native_call_value_this(method, this, args.as_ptr(), args.len()) }
 }
 
 /// node's `_onceWrap(target, type, listener)`.
@@ -1020,10 +1096,18 @@ fn once_wrap(target: f64, event: f64, listener: f64) -> f64 {
     let event = scope.root_nanbox_f64(event);
     let listener = scope.root_nanbox_f64(listener);
     let wrapper = js_closure_alloc(crate::fn_info!(native_args ns_once_wrapper, 0), 4);
-    js_closure_set_capture_f64(wrapper, 0, target.get_nanbox_f64());
-    js_closure_set_capture_f64(wrapper, 1, event.get_nanbox_f64());
-    js_closure_set_capture_f64(wrapper, 2, listener.get_nanbox_f64());
-    js_closure_set_capture_f64(wrapper, 3, f64::from_bits(super::TAG_FALSE));
+    // SAFETY: a fresh closure of four captures; the roots are read after its birth.
+    unsafe {
+        crate::closure::closure_install_boxed_captures(
+            wrapper,
+            &[
+                target.get_nanbox_u64(),
+                event.get_nanbox_u64(),
+                listener.get_nanbox_u64(),
+                super::TAG_FALSE,
+            ],
+        );
+    }
     let wrapper = scope.root_nanbox_f64(super::box_pointer(wrapper as *const u8));
     // `.listener` is observable through rawListeners(): node's `function
     // wrapper` with `wrapper.listener = listener`. The bag is born whole on
@@ -1031,14 +1115,14 @@ fn once_wrap(target: f64, event: f64, listener: f64) -> f64 {
     // is re-stamped for it, so a read whose site saw a bag-less listener in
     // the same list still finds the wrapper's `listener`.
     use crate::object::runtime_layouts as rl;
-    use crate::object::slot_value::{init_key, Arg, Num, Str};
+    use crate::object::slot_value::{Arg, Num, Str, init_key, init_leaf_key};
     use rl::STREAM_ONCE_WRAPPER as layout;
     // The listener and wrapper handles span the allocation. Each typed
     // initialization uses the same nonallocating field-store funnel.
     let bag = unsafe {
         let bag = crate::object::layout_desc::perry_alloc_layout(layout::desc());
-        init_key::<layout::SE_ATOM_LENGTH>(bag, Num(0.0));
-        init_key::<layout::SE_ATOM_NAME>(bag, Str::new(rl::SE_ATOM_WRAPPER.string));
+        init_leaf_key::<layout::SE_ATOM_LENGTH>(bag, Num(0.0));
+        init_leaf_key::<layout::SE_ATOM_NAME>(bag, Str::new(rl::SE_ATOM_WRAPPER.string));
         init_key::<layout::SE_ATOM_LISTENER>(bag, Arg::of(listener.get_nanbox_f64()));
         bag
     };
@@ -1060,25 +1144,29 @@ fn register_once(
     if !is_callable_value(cb) {
         throw_invalid_listener_type(cb);
     }
+    let name = std::str::from_utf8(key.bytes).unwrap_or_default();
+    super::throw_if_nullish(stream, name);
     let scope = crate::gc::RuntimeHandleScope::new();
     let target = scope.root_nanbox_f64(stream);
     let event = scope.root_nanbox_f64(event);
     let cb = scope.root_nanbox_f64(cb);
     let method = scope.root_nanbox_f64(get_named(target.get_nanbox_f64(), key));
+    if !is_callable_value(method.get_nanbox_f64()) {
+        crate::node_submodules::diagnostics::throw_type_error_no_code(
+            format!("this.{name} is not a function").as_bytes(),
+        );
+    }
     let wrapper = once_wrap(
         target.get_nanbox_f64(),
         event.get_nanbox_f64(),
         cb.get_nanbox_f64(),
     );
-    let args = [event.get_nanbox_f64(), wrapper];
-    unsafe {
-        crate::closure::native_call_value_this(
-            method.get_nanbox_f64(),
-            crate::closure::JsThis::from_f64(target.get_nanbox_f64()),
-            args.as_ptr(),
-            args.len(),
-        );
-    }
+    call_registration(
+        method.get_nanbox_f64(),
+        target.get_nanbox_f64(),
+        event.get_nanbox_f64(),
+        wrapper,
+    );
     target.get_nanbox_f64()
 }
 
@@ -1087,6 +1175,11 @@ fn register_listener(stream: f64, event: f64, cb: f64, prepend: bool) {
         throw_invalid_listener_type(cb);
     }
     if add_listener_fast(stream, event, cb, prepend) {
+        return;
+    }
+    super::throw_if_nullish(stream, "_events");
+    if let Some(kind) = PrimitiveBase::of(stream) {
+        put_on_primitive(kind, stream, name_key(EVENTS_KEY), undefined_value(), 1);
         return;
     }
     let scope = crate::gc::RuntimeHandleScope::new();
@@ -1251,7 +1344,7 @@ pub(super) fn new_listener_pair(first: f64, second: f64) -> f64 {
     pair = crate::array::js_array_push_f64(pair, first.get_nanbox_f64());
     pair = crate::array::js_array_push_f64(pair, second.get_nanbox_f64());
     let pair = scope.root_nanbox_f64(super::box_pointer(pair as *const u8));
-    set_key(pair.get_nanbox_f64(), k_emitting(), 0.0);
+    listener_array::start_count(&pair);
     pair.get_nanbox_f64()
 }
 
@@ -1266,7 +1359,7 @@ fn ensure_mutable_listener_array(events: f64, event: f64, handler: f64) -> f64 {
     let events = scope.root_nanbox_f64(events);
     let event = scope.root_nanbox_f64(event);
     let handler = scope.root_nanbox_f64(handler);
-    let emitting = get_key(handler.get_nanbox_f64(), k_emitting());
+    let emitting = listener_array::emitting(handler.get_nanbox_f64());
     if crate::value::js_is_truthy(crate::builtins::js_rel_gt(emitting, 0.0)) == 0 {
         return handler.get_nanbox_f64();
     }
@@ -1299,7 +1392,7 @@ fn array_clone(arr: f64) -> f64 {
     let len = get_named(arr.get_nanbox_f64(), crate::runtime_state_key!(b"length"));
     let n = number_of(len);
     if n.fract() == 0.0 && (2.0..=6.0).contains(&n) {
-        let mut items = Vec::with_capacity(n as usize);
+        let mut items = crate::gc::RootedSlice::with_capacity(n as usize);
         for i in 0..n as u32 {
             items.push(
                 scope.root_nanbox_f64(crate::object::js_object_get_index_polymorphic(
@@ -1381,7 +1474,7 @@ fn is_plain_array_head(value: f64) -> bool {
 /// (a moved array head) at `new`, the same array.
 fn heal_moved_list(events: f64, event: f64, old: f64, new: f64) {
     let _ = with_string_bytes(event, |bytes| {
-        let Some(map) = live_object(events) else {
+        let Some((map, flags)) = ordinary_object(events) else {
             return;
         };
         // An overflow holds every present own key with its attributes
@@ -1404,23 +1497,26 @@ fn heal_moved_list(events: f64, event: f64, old: f64, new: f64) {
                 if crate::object::key_attrs::entry_is_plain_writable_data(attrs)
                     && crate::object::overflow::get_from(table, map, entry) == Some(old.to_bits())
                 {
-                    let _ =
-                        crate::object::overflow::store_index(map as *mut _, entry, new.to_bits());
+                    let _ = crate::object::overflow::store_index(map, entry, new.to_bits());
                 }
                 return;
             }
         }
-        let Some(Some((obj, slot, live))) = own_data_slot(events, bytes) else {
+        // SAFETY: no call since validating the map can collect.
+        let Some(Some((slot, live))) = (unsafe { own_data_slot(map, flags, bytes) }) else {
             return;
         };
         // SAFETY: `own_data_slot` resolved `slot` on the live map.
         let held =
-            unsafe { crate::object::field_get_set::object_field_at_with_live(obj, slot, live) };
+            unsafe { crate::object::field_get_set::object_field_at_with_live(map, slot, live) };
         if held.bits() == old.to_bits() {
+            if slot >= live {
+                // Past the inline slots: the value was read from the spill.
+                crate::object::overflow_set(map as usize, slot as usize, new.to_bits());
+                return;
+            }
             // SAFETY: the same slot; the store funnel runs the barrier.
-            unsafe {
-                crate::object::store_object_field_slot(obj as *mut _, slot as usize, new.to_bits())
-            };
+            unsafe { crate::object::store_object_field_slot(map, slot as usize, new.to_bits()) };
         }
     });
 }
@@ -1444,10 +1540,7 @@ fn check_listener_limit(target: f64, event: f64, list: f64) {
     if crate::value::js_is_truthy(crate::builtins::js_rel_gt(max.get_nanbox_f64(), 0.0)) == 0 {
         return;
     }
-    let len = scope.root_nanbox_f64(get_named(
-        list.get_nanbox_f64(),
-        crate::runtime_state_key!(b"length"),
-    ));
+    let len = scope.root_nanbox_f64(listener_array::length(list.get_nanbox_f64()));
     if crate::value::js_is_truthy(crate::builtins::js_rel_gt(
         len.get_nanbox_f64(),
         max.get_nanbox_f64(),
@@ -1455,7 +1548,7 @@ fn check_listener_limit(target: f64, event: f64, list: f64) {
     {
         return;
     }
-    if crate::value::js_is_truthy(get_named(
+    if crate::value::js_is_truthy(listener_array::extra(
         list.get_nanbox_f64(),
         crate::runtime_state_key!(b"warned"),
     )) != 0
@@ -1535,10 +1628,8 @@ fn warn_listener_limit(target: f64, event: f64, list: f64, max: f64) {
 }
 
 /// node's `inspect(target, { depth: -1 })`, which is the constructor name in
-/// brackets and nothing else. Perry's `util.inspect` has no negative-depth
-/// mode (`builtins/console.rs`'s `decode_dir_depth_option` clamps any negative
-/// `depth` to 0, so it renders the object instead), so the value node's
-/// `getConstructorName` would find is read here directly.
+/// brackets and nothing else: the value node's `getConstructorName` would find,
+/// read directly.
 fn emitter_inspect_label(target: f64) -> String {
     let constructor = get_key(target, name_key(b"constructor"));
     if !is_callable_value(constructor) {
@@ -1645,6 +1736,17 @@ fn emit_remove_listener_if_watched(target: f64, events: f64, event: f64, listene
 
 /// node's `removeListener(type, listener)`. True when a listener was removed.
 pub(super) fn remove_stream_listener_for_event(stream: f64, event: f64, cb: f64) -> bool {
+    if !super::string_value_eq(event, b"readable") {
+        return remove_listener(stream, event, cb);
+    }
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let stream = scope.root_nanbox_f64(stream);
+    let removed = remove_listener(stream.get_nanbox_f64(), event, cb);
+    super::readable_from_iterator::readable_listener_removed(stream.get_nanbox_f64());
+    removed
+}
+
+fn remove_listener(stream: f64, event: f64, cb: f64) -> bool {
     if !is_callable_value(cb) {
         throw_invalid_listener_type(cb);
     }
@@ -1668,7 +1770,7 @@ pub(super) fn remove_stream_listener_for_event(stream: f64, event: f64, cb: f64)
     }
     let original = crate::runtime_state_key!(b"listener");
     if list.get_nanbox_u64() == cb.get_nanbox_u64()
-        || get_named(list.get_nanbox_f64(), original).to_bits() == cb.get_nanbox_u64()
+        || listener_array::extra(list.get_nanbox_f64(), original).to_bits() == cb.get_nanbox_u64()
     {
         adjust_events_count(target.get_nanbox_f64(), CountChange::SubtractOne);
         if keeps_removed_keys(target.get_nanbox_f64()) {
@@ -1717,14 +1819,13 @@ pub(super) fn remove_stream_listener_for_event(stream: f64, event: f64, cb: f64)
         event.get_nanbox_f64(),
         list.get_nanbox_f64(),
     ));
-    let length = crate::runtime_state_key!(b"length");
-    let len = get_named(list.get_nanbox_f64(), length);
+    let len = listener_array::length(list.get_nanbox_f64());
     let mut position = unsafe { crate::value::js_dynamic_sub(len, 1.0) };
     loop {
-        if !(position >= 0.0) {
+        if position.is_nan() || position < 0.0 {
             return false;
         }
-        let item = crate::value::js_dyn_index_get(list.get_nanbox_f64(), position);
+        let item = listener_array::item(list.get_nanbox_f64(), position);
         if item.to_bits() == cb.get_nanbox_u64()
             || get_named(item, original).to_bits() == cb.get_nanbox_u64()
         {
@@ -1732,32 +1833,25 @@ pub(super) fn remove_stream_listener_for_event(stream: f64, event: f64, cb: f64)
         }
         position -= 1.0;
     }
-    let method = if position == 0.0 {
-        crate::runtime_state_key!(b"shift")
-    } else {
+    let first = position == 0.0;
+    if !first {
         // Node's spliceOne reads the length on every iteration and calls
         // the receiver's pop after shifting the remaining entries.
-        while crate::builtins::js_rel_lt(position + 1.0, get_named(list.get_nanbox_f64(), length))
-            .to_bits()
+        while crate::builtins::js_rel_lt(
+            position + 1.0,
+            listener_array::length(list.get_nanbox_f64()),
+        )
+        .to_bits()
             == crate::value::TAG_TRUE
         {
-            let next = crate::value::js_dyn_index_get(list.get_nanbox_f64(), position + 1.0);
+            let next = listener_array::item(list.get_nanbox_f64(), position + 1.0);
             crate::value::js_dyn_index_set_strict(list.get_nanbox_f64(), position, next, 1);
             position += 1.0;
         }
-        crate::runtime_state_key!(b"pop")
-    };
-    let method = get_named(list.get_nanbox_f64(), method);
-    unsafe {
-        crate::closure::native_call_value_this(
-            method,
-            crate::closure::JsThis::from_f64(list.get_nanbox_f64()),
-            std::ptr::null(),
-            0,
-        );
     }
-    if get_named(list.get_nanbox_f64(), length) == 1.0 {
-        let survivor = crate::value::js_dyn_index_get(list.get_nanbox_f64(), 0.0);
+    listener_array::remove_end(list.get_nanbox_f64(), first);
+    if listener_array::length(list.get_nanbox_f64()) == 1.0 {
+        let survivor = listener_array::item(list.get_nanbox_f64(), 0.0);
         set_key(events.get_nanbox_f64(), event.get_nanbox_f64(), survivor);
     }
     emit_remove_listener_if_watched(
@@ -1769,11 +1863,29 @@ pub(super) fn remove_stream_listener_for_event(stream: f64, event: f64, cb: f64)
     true
 }
 
+/// On a Readable's preset map, removing `data` still clears shape mode.
+/// The count cannot prove either lookup: `_events` is public and the
+/// `removeListener` lookup also observes the map's prototype chain.
+pub(super) fn data_removal_only_clears_shape_mode(events: f64) -> bool {
+    lacks_meta_event(events, b"removeListener")
+        && own_get(events, 0, b"data").is_some_and(is_undefined)
+}
+
 /// node's `removeAllListeners([type])`: `all` is `arguments.length === 0`, the
 /// only case that drains every event. With a `type` the name is used as given —
 /// coerced by the `_events` lookup like node's `events[type]` — so an explicit
 /// `undefined` removes the `"undefined"` key, not the whole emitter.
 pub(super) fn remove_all_stream_listeners(stream: f64, event: f64, all: bool) {
+    let readable = all || super::string_value_eq(event, b"readable");
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let stream = scope.root_nanbox_f64(stream);
+    remove_all_listeners(stream.get_nanbox_f64(), event, all);
+    if readable {
+        super::readable_from_iterator::readable_listener_removed(stream.get_nanbox_f64());
+    }
+}
+
+fn remove_all_listeners(stream: f64, event: f64, all: bool) {
     let scope = crate::gc::RuntimeHandleScope::new();
     let target = scope.root_nanbox_f64(stream);
     let event = scope.root_nanbox_f64(event);
@@ -1871,15 +1983,15 @@ fn remove_all_via_method(target: f64, event: f64) {
 }
 
 /// The listener (functions or once wrappers) stored for `event`, in order.
-fn stored_listeners(target: f64, event: f64) -> Vec<f64> {
+fn stored_listeners(target: f64, event: f64) -> crate::gc::HeldValues {
     let scope = crate::gc::RuntimeHandleScope::new();
     let event = scope.root_nanbox_f64(event);
     let Some(events) = events_of(target) else {
-        return Vec::new();
+        return crate::gc::HeldValues::new();
     };
     let list = get_key(events, event.get_nanbox_f64());
     if is_undefined(list) {
-        return Vec::new();
+        return crate::gc::HeldValues::new();
     }
     if is_array_value(list) {
         let arr = super::raw_ptr_from_value(list) as *const crate::array::ArrayHeader;
@@ -1889,9 +2001,9 @@ fn stored_listeners(target: f64, event: f64) -> Vec<f64> {
             .collect();
     }
     if is_callable_value(list) {
-        return vec![list];
+        return std::iter::once(list).collect();
     }
-    Vec::new()
+    crate::gc::HeldValues::new()
 }
 
 pub(super) fn stream_listener_count_for_event(stream: f64, event: f64) -> usize {
@@ -1964,7 +2076,7 @@ fn stream_listeners_array_for_event(
     let scope = crate::gc::RuntimeHandleScope::new();
     let stored = stored_listeners(stream, event);
     let stored = scope.root_nanbox_f64_slice(&stored);
-    let mut values = Vec::with_capacity(stored.len());
+    let mut values = crate::gc::RootedSlice::with_capacity(stored.len());
     for handle in &stored {
         let listener = handle.get_nanbox_f64();
         // Rooted as it is read: the next read can collect.
@@ -1984,17 +2096,24 @@ fn stream_listeners_array_for_event(
 }
 
 pub(super) fn call_listener_args(stream: f64, listener: f64, args: &[f64]) -> f64 {
+    // SAFETY: the caller's live arguments.
+    if let Some(result) = unsafe {
+        crate::closure::call_direct_body(listener, crate::closure::JsThis::from_f64(stream), args)
+    } {
+        return result;
+    }
+    let this = crate::closure::JsThis::from_f64(stream);
+    // SAFETY: a live value; the wrapper's body takes the arguments as they are.
+    unsafe {
+        if crate::object::enters_body(listener, ns_once_wrapper as *const u8) {
+            let wrapper = JSValue::from_bits(listener.to_bits()).as_pointer();
+            return ns_once_wrapper(wrapper, this, args.as_ptr(), args.len());
+        }
+    }
     if !is_callable_value(listener) {
         return f64::from_bits(super::TAG_UNDEFINED);
     }
-    unsafe {
-        crate::closure::native_call_value_this(
-            listener,
-            crate::closure::JsThis::from_f64(stream),
-            args.as_ptr(),
-            args.len(),
-        )
-    }
+    unsafe { crate::closure::native_call_value_this(listener, this, args.as_ptr(), args.len()) }
 }
 
 /// node's `emitUnhandledRejectionOrErr`: a captured listener rejection goes to
@@ -2076,7 +2195,6 @@ fn layout_symbol_set(
         let Some(layout) = super::instance_birth::instance_layout(obj) else {
             return false;
         };
-        let obj = obj as *mut crate::object::ObjectHeader;
         sym::store_own_data(obj, symbol, value.to_bits(), false)
             || sym::listed_slot(obj, symbol).is_some_and(|slot| {
                 super::instance_birth::create_absent(obj, (*layout).layout_id, slot, value)
@@ -2088,7 +2206,7 @@ fn write_capture(
     target: f64,
     value: <crate::object::runtime_layouts::EVENT_EMITTER::NP_SYMBOL_K_CAPTURE as crate::object::slot_value::LayoutKey>::Value,
 ) {
-    use crate::object::runtime_layouts::{emitter_slot, runtime_symbol_value, NP_SYMBOL_K_CAPTURE};
+    use crate::object::runtime_layouts::{NP_SYMBOL_K_CAPTURE, emitter_slot, runtime_symbol_value};
     use crate::object::slot_value::SlotValue;
     let value = value.bits();
     if create_emitter_slot(target, emitter_slot::CAPTURE, value)
@@ -2163,7 +2281,7 @@ pub(crate) fn init_event_emitter_capture(target: f64, options: f64) {
 }
 
 fn capture_rejections_enabled(target: f64) -> bool {
-    use crate::object::runtime_layouts::{runtime_symbol_value, NP_SYMBOL_K_CAPTURE};
+    use crate::object::runtime_layouts::{NP_SYMBOL_K_CAPTURE, runtime_symbol_value};
     let scope = crate::gc::RuntimeHandleScope::new();
     let target = scope.root_nanbox_f64(target);
     let key = runtime_symbol_value(&NP_SYMBOL_K_CAPTURE);
@@ -2225,24 +2343,26 @@ pub(super) fn emit_stream_event_from_array(
     } else {
         crate::array::js_array_length(args_arr)
     };
-    let mut args = Vec::with_capacity(len as usize);
-    for i in 0..len {
-        args.push(crate::array::js_array_get_f64(args_arr, i));
+    let mut args = [undefined_value(); 4];
+    if len as usize > args.len() {
+        let args: crate::gc::HeldValues = (0..len)
+            .map(|i| crate::array::js_array_get_f64(args_arr, i))
+            .collect();
+        return emit_stream_event(stream, event, &args);
     }
-    emit_stream_event(stream, event, &args)
+    for i in 0..len {
+        args[i as usize] = crate::array::js_array_get_f64(args_arr, i);
+    }
+    emit_stream_event(stream, event, &args[..len as usize])
 }
 
-/// #9493: whether `stream` has a listener for `event` in THIS registry. The
-/// fs-stream bridge asks before forwarding an `'error'` its own registry has
-/// already delivered, so the unhandled-error throw below fires only when
-/// neither registry had a listener.
-pub(super) fn has_stream_listeners(stream: f64, event: f64) -> bool {
-    stream_listener_count_for_event(stream, event) > 0
-}
+#[path = "node_stream_event_emitter/fresh_init.rs"]
+mod fresh_init;
+pub(crate) use fresh_init::{init_fresh_emitter, init_newborn_emitter};
 
 #[path = "node_stream_event_emitter/listener_array.rs"]
 mod listener_array;
 
 #[path = "node_stream_event_emitter/emit.rs"]
 mod emit;
-pub(crate) use emit::{emit_stream_event, emit_stream_event_rooted, RootedArgs};
+pub(crate) use emit::{RootedArgs, emit_stream_event, emit_stream_event_rooted};

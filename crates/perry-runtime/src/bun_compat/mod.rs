@@ -38,15 +38,15 @@ mod width_tables;
 mod wyhash;
 
 use crate::closure::{
-    js_closure_alloc, js_closure_get_capture_f64, js_closure_set_capture_f64, ClosureHeader,
-    JsFunctionInfo,
+    ClosureHeader, JsFunctionInfo, js_closure_alloc, js_closure_get_capture_f64,
+    js_closure_set_capture_f64,
 };
 use crate::node_submodules::fs_promises::string_header_to_string;
 use crate::object::{
     js_object_alloc, js_object_get_field_by_name_f64, js_object_set_field_by_name,
 };
-use crate::string::{js_string_from_bytes, StringHeader};
-use crate::value::{js_jsvalue_to_string, JSValue};
+use crate::string::{StringHeader, js_string_from_bytes};
+use crate::value::{JSValue, js_jsvalue_to_string};
 use std::io::Write;
 
 pub use ant::{js_bun_ant_get_peer_pid, js_bun_ant_get_peer_uid, js_bun_ant_memory_pressure_level};
@@ -255,13 +255,8 @@ pub extern "C" fn js_bun_string_width(input: f64, options: f64) -> f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn js_bun_hash(input: f64, seed: f64) -> f64 {
     let seed = hash_seed(seed);
-    let bytes = match payload_bytes(input) {
-        Ok(bytes) => bytes,
-        // Unreadable BunFile input — hash the empty payload rather than
-        // throwing from a sync context (Bun.hash only accepts in-memory
-        // payloads in practice).
-        Err(_) => Vec::new(),
-    };
+    // An unreadable `BunFile` hashes as an empty payload: a sync call does not throw.
+    let bytes = payload_bytes(input).unwrap_or_default();
     let h = wyhash(seed, &bytes);
     let ptr = crate::bigint_hooks::js_bigint_from_u64(h);
     crate::value::js_nanbox_bigint(ptr as i64)
@@ -339,6 +334,10 @@ pub struct BunFileBody {
     pub bytes: Result<Vec<u8>, i32>,
     /// The type Bun gives the file's extension.
     pub mime: &'static str,
+}
+
+pub fn is_bun_file(value: f64) -> bool {
+    branded_payload(value, BUN_FILE_PATH_KEY).is_some()
 }
 
 /// `None` for any value that is not a `Bun.file(...)`.
@@ -545,10 +544,10 @@ pub extern "C" fn js_bun_write(dest: f64, data: f64) -> f64 {
         return promise_rejected(f64::from_bits(JSValue::pointer(err as *const u8).bits()));
     };
 
-    if let Some(parent) = std::path::Path::new(&path).parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = crate::agent_state::fs::create_dir_all(parent);
-        }
+    if let Some(parent) = std::path::Path::new(&path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = crate::agent_state::fs::create_dir_all(parent);
     }
     match crate::agent_state::fs::write(&path, &bytes) {
         Ok(()) => promise_value(bytes.len() as f64),

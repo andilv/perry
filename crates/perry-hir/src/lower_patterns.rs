@@ -5,11 +5,11 @@
 
 use crate::ir::*;
 use crate::lower::{
-    lower_expr, private_storage_property, wrap_private_guard, LoweringContext, PRIV_OP_READ,
+    LoweringContext, PRIV_OP_READ, lower_expr, private_storage_property, wrap_private_guard,
 };
 use crate::lower_types::*;
 use crate::types::{LocalId, Type};
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use swc_common::Spanned;
 use swc_ecma_ast as ast;
 
@@ -124,14 +124,14 @@ fn unescape_hex_escape(
     // High surrogate: try to pair with an immediately following `\uDC00–DFFF`.
     if (0xD800..=0xDBFF).contains(&code) {
         let mut lookahead = chars.clone();
-        if lookahead.next() == Some('\\') && lookahead.next() == Some('u') {
-            if let Some(low) = hex_fixed(&mut lookahead, 4) {
-                if (0xDC00..=0xDFFF).contains(&low) {
-                    *chars = lookahead;
-                    let combined = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
-                    return char::from_u32(combined).map(String::from);
-                }
-            }
+        if lookahead.next() == Some('\\')
+            && lookahead.next() == Some('u')
+            && let Some(low) = hex_fixed(&mut lookahead, 4)
+            && (0xDC00..=0xDFFF).contains(&low)
+        {
+            *chars = lookahead;
+            let combined = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+            return char::from_u32(combined).map(String::from);
         }
     }
 
@@ -201,9 +201,12 @@ pub(crate) fn lower_assign_target_to_expr(
     match target {
         ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(ident)) => {
             let name = ident.id.sym.to_string();
-            if let Some(id) = ctx.lookup_local(&name) {
+            let in_with = !ctx.active_with_envs_for_ident(&name).is_empty();
+            if let Some(id) = ctx.lookup_local(&name).filter(|_| !in_with) {
                 Ok(Expr::LocalGet(id))
             } else {
+                // Inside `with` its object is asked for the name first.
+                //
                 // Unresolved / global compound-assignment target. The current
                 // value is obtained via GetValue on the reference, so the read
                 // must follow the same resolution as a bare identifier read:
@@ -221,15 +224,14 @@ pub(crate) fn lower_assign_target_to_expr(
                 let obj_name = obj_ident.sym.to_string();
                 if ctx.lookup_class(&obj_name).is_some()
                     && ctx.static_field_access_targets_template(&obj_name, &obj_name)
+                    && let ast::MemberProp::Ident(prop_ident) = &member.prop
                 {
-                    if let ast::MemberProp::Ident(prop_ident) = &member.prop {
-                        let field_name = prop_ident.sym.to_string();
-                        if ctx.has_static_field(&obj_name, &field_name) {
-                            return Ok(Expr::StaticFieldGet {
-                                class_name: obj_name,
-                                field_name,
-                            });
-                        }
+                    let field_name = prop_ident.sym.to_string();
+                    if ctx.has_static_field(&obj_name, &field_name) {
+                        return Ok(Expr::StaticFieldGet {
+                            class_name: obj_name,
+                            field_name,
+                        });
                     }
                 }
             }
@@ -415,7 +417,7 @@ pub(crate) fn get_pat_type(pat: &ast::Pat, ctx: &LoweringContext) -> Type {
 ///   let b = param.b;
 /// Delegates to the recursive `lower_pattern_binding` helper so that nested
 /// patterns, defaults, rest, and computed keys all work consistently.
-pub(crate) fn generate_param_destructuring_stmts(
+fn generate_param_destructuring_stmts(
     ctx: &mut LoweringContext,
     pat: &ast::Pat,
     param_id: LocalId,
@@ -456,6 +458,69 @@ pub(crate) fn generate_param_destructuring_stmts(
         }
         _ => Ok(Vec::new()),
     }
+}
+
+pub(crate) struct DestructuredParams {
+    /// The names an earlier default reads: boxes to allocate first.
+    pub(crate) forward: Vec<LocalId>,
+    /// The bindings a parameter makes, by the parameter's id: those of its
+    /// pattern, or the plain parameter itself when it is in `forward`.
+    pub(crate) bindings: Vec<(LocalId, Vec<Stmt>)>,
+}
+
+/// Lower the default and the pattern of each parameter, in parameter order: a
+/// default reads the names of the patterns before it (10.2.11, one
+/// IteratorBindingInitialization over all parameters). `pats` are the patterns
+/// of `params`, which may end in a synthesized parameter without one. Call it
+/// with every parameter in scope and before the body is lowered, and put the
+/// result in front of the body with `prepend_param_prologue`.
+pub(crate) fn lower_param_bindings<'a>(
+    ctx: &mut LoweringContext,
+    params: &mut [Param],
+    pats: impl IntoIterator<Item = &'a ast::Pat>,
+) -> Result<DestructuredParams> {
+    let pats: Vec<&ast::Pat> = pats.into_iter().collect();
+    let forward = crate::lower_decl::pre_register_forward_params(ctx, &pats);
+    // A store by a default can run before the name is bound.
+    ctx.switch_case_tdz_ids.extend(&forward);
+    let mut bindings = Vec::new();
+    let mut closure_reads = std::collections::HashSet::new();
+    for pat in &pats {
+        crate::lower_decl::cic_pat(pat, &mut closure_reads);
+    }
+    for (param, pat) in params.iter_mut().zip(pats) {
+        param.optional = matches!(pat, ast::Pat::Ident(ident) if ident.optional);
+        param.default = get_param_default(ctx, pat)?;
+        if forward.contains(&param.id) {
+            // The argument arrives in a local of its own, and the binding
+            // leaves its dead zone when it receives the value.
+            let argument = ctx.fresh_local();
+            let binding = Stmt::Let {
+                lexical: true,
+                byte_offset: param.byte_offset,
+                id: std::mem::replace(&mut param.id, argument),
+                name: param.name.clone(),
+                ty: param.ty.clone(),
+                mutable: true,
+                init: Some(Expr::LocalGet(argument)),
+            };
+            bindings.push((argument, vec![binding]));
+            continue;
+        }
+        let stmts = generate_param_destructuring_stmts(ctx, pat, param.id)?;
+        if !stmts.is_empty() {
+            bindings.push((param.id, stmts));
+        }
+    }
+    for id in &forward {
+        ctx.switch_case_tdz_ids.remove(id);
+    }
+    let read = closure_reads
+        .iter()
+        .filter_map(|name| ctx.lookup_local(name));
+    let read: Vec<LocalId> = read.collect();
+    ctx.closure_read_params.extend(read);
+    Ok(DestructuredParams { forward, bindings })
 }
 
 /// Check if a pattern is a destructuring pattern (array or object)
@@ -960,10 +1025,10 @@ fn expr_reads_name_before_assignment(expr: &ast::Expr, name: &str, assigned: &mu
             cons_reads || alt_reads
         }
         ast::Expr::Call(call) => {
-            if let ast::Callee::Expr(callee) = &call.callee {
-                if expr_reads_name_before_assignment(callee, name, assigned) {
-                    return true;
-                }
+            if let ast::Callee::Expr(callee) = &call.callee
+                && expr_reads_name_before_assignment(callee, name, assigned)
+            {
+                return true;
             }
             call.args
                 .iter()
@@ -1052,12 +1117,11 @@ pub(crate) fn predeclare_implicit_assignment_targets(
         // The assignment resolves to the module var via the global-slot path; no
         // hoist Let is needed. A closure-local shadow (`function(){ var x; … }`)
         // has its own non-module id and is unaffected.
-        if ctx.scope_depth > 0 {
-            if let Some(id) = ctx.lookup_local(&name) {
-                if ctx.module_level_ids.contains(&id) {
-                    continue;
-                }
-            }
+        if ctx.scope_depth > 0
+            && let Some(id) = ctx.lookup_local(&name)
+            && ctx.module_level_ids.contains(&id)
+        {
+            continue;
         }
         let mut assigned = false;
         if !ctx.pre_registered_module_var_decls.contains(&name)
@@ -1186,76 +1250,6 @@ fn pat_ident_name(pat: &ast::Pat) -> Option<String> {
     }
 }
 
-/// Pre-scan for `http.createServer((req, res) => ...)` and
-/// `createServer((req, res) => ...)` (named import from node:http).
-/// Issue #577 mirror of `pre_scan_fastify_handler_params`. Returns
-/// the (request_local, response_local) names so the caller can
-/// register them as `("http", "IncomingMessage")` and
-/// `("http", "ServerResponse")` native instances BEFORE the arrow
-/// body is lowered — that way `req.method` / `res.end(...)` inside
-/// the handler dispatch through NATIVE_MODULE_TABLE.
-///
-/// Returns `None` for any other call shape.
-pub(crate) fn pre_scan_node_http_create_server_params(
-    ctx: &crate::lower::LoweringContext,
-    call: &ast::CallExpr,
-) -> Option<(String, String)> {
-    use ast::Callee;
-    let callee_expr = match &call.callee {
-        Callee::Expr(e) => e,
-        _ => return None,
-    };
-
-    let (module_name, method_name) = match callee_expr.as_ref() {
-        ast::Expr::Member(member) => {
-            let obj_ident = match member.obj.as_ref() {
-                ast::Expr::Ident(i) => i,
-                _ => return None,
-            };
-            let obj_name = obj_ident.sym.to_string();
-            let (module, _) = ctx.lookup_native_module(&obj_name)?;
-            let method = match &member.prop {
-                ast::MemberProp::Ident(i) => i.sym.to_string(),
-                _ => return None,
-            };
-            (module.to_string(), method)
-        }
-        ast::Expr::Ident(ident) => {
-            let func_name = ident.sym.to_string();
-            let (module, method_opt) = ctx.lookup_native_module(&func_name)?;
-            let method = method_opt?.to_string();
-            (module.to_string(), method)
-        }
-        _ => return None,
-    };
-
-    let _matched = match (module_name.as_str(), method_name.as_str()) {
-        ("http", "createServer") => true,
-        ("https", "createServer") => true,
-        ("http2", "createSecureServer") => true,
-        _ => return None,
-    };
-
-    let handler_arg = call.args.last()?;
-    if handler_arg.spread.is_some() {
-        return None;
-    }
-    let arrow = match handler_arg.expr.as_ref() {
-        ast::Expr::Arrow(a) => a,
-        _ => return None,
-    };
-    let req_name = arrow.params.first().and_then(pat_ident_name)?;
-    let res_name = arrow
-        .params
-        .get(1)
-        .and_then(pat_ident_name)
-        .unwrap_or_default();
-    if res_name.is_empty() {
-        return None;
-    }
-    Some((req_name, res_name))
-}
-
 /// Pre-scan for `http.get(url, (res) => …)` / `http.request(opts, (res) =>
 /// …)` / `https.get` / `https.request`. Issue #1124 followup — the
 /// `data` / `end` listeners on the IncomingMessage that arrives at the
@@ -1265,9 +1259,6 @@ pub(crate) fn pre_scan_node_http_create_server_params(
 /// `js_native_call_method` → small-handle dispatch → no IncomingMessage
 /// `on` arm → listener never registered → `'end'` never fired and the
 /// (post-#1124-followup) Buffer body never flowed to the user.
-///
-/// Mirrors `pre_scan_node_http_create_server_params` shape but for the
-/// CLIENT factory + single-param `(res)` arrow shape.
 ///
 /// Returns `Some(res_local_name)` when the pattern matches.
 pub(crate) fn pre_scan_node_http_client_callback_params(
@@ -1440,7 +1431,7 @@ pub(crate) fn is_rest_param(pat: &ast::Pat) -> bool {
 
 /// Extract default value from a parameter pattern (if any)
 /// For optional parameters (x?: Type), we provide Expr::Undefined as the default
-pub(crate) fn get_param_default(ctx: &mut LoweringContext, pat: &ast::Pat) -> Result<Option<Expr>> {
+fn get_param_default(ctx: &mut LoweringContext, pat: &ast::Pat) -> Result<Option<Expr>> {
     match pat {
         ast::Pat::Ident(ident) => {
             // Check if this is an optional parameter (x?: Type)
@@ -1457,7 +1448,19 @@ pub(crate) fn get_param_default(ctx: &mut LoweringContext, pat: &ast::Pat) -> Re
             // bindings it captured (`f(x, C = class{ get(){return x} }) {
             // x = 2 }`). Each function lowering region now owns and drains its
             // suffix after assembling the complete parameter/body prologue.
-            Ok(Some(lower_expr(ctx, &assign.right)?))
+            // An anonymous function or class gets the parameter's name (ECMA-262
+            // IteratorBindingInitialization, SingleNameBinding: NamedEvaluation).
+            let name = match assign.left.as_ref() {
+                ast::Pat::Ident(ident) => Some(ident.id.sym.to_string()),
+                _ => None,
+            };
+            Ok(Some(
+                crate::lower::expr_assign::lower_rhs_with_assignment_name(
+                    ctx,
+                    &assign.right,
+                    name,
+                )?,
+            ))
         }
         _ => Ok(None),
     }

@@ -386,11 +386,10 @@ fn shared_environment_descriptors_remain_live_after_moving_collection() {
         let env = scope.root_nanbox_f64(js_process_env());
         let before = env.get_nanbox_f64().to_bits();
         crate::gc::gc_collect_minor();
-        assert_ne!(
-            before,
-            env.get_nanbox_f64().to_bits(),
-            "The tested environment must actually move"
-        );
+        assert!(
+ crate::gc::kept_in_place(before, env.get_nanbox_f64().to_bits()),
+ "page heap: the value must name the same cell after the call, and a collection must have reached it"
+);
         let shared = WorkerProcessState::capture_shared();
         std::thread::spawn(move || {
             shared.install();
@@ -535,4 +534,22 @@ fn shared_environment_spread_observes_native_membership_values_and_order() {
             "{\"SECOND\":\"second\",\"ADDED\":\"added\",\"FIRST\":\"renewed\"}"
         );
     });
+}
+
+/// The process environment holds C strings: the value ends at its first NUL,
+/// in the environment and in the object's field alike.
+#[test]
+fn an_environment_value_ends_at_its_first_nul() {
+    const KEY: &str = "PERRY_ENV_VALUE_WITH_NUL_TEST";
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let env = scope.root_nanbox_f64(js_process_env());
+    for (text, kept) in [("before\0after", "before"), ("\0", ""), ("日圓\0", "日圓")] {
+        let value = js_string_from_bytes(text.as_ptr(), text.len() as u32);
+        let value = scope.root_nanbox_f64(crate::value::js_nanbox_string(value as i64));
+        let key = js_string_from_bytes(KEY.as_ptr(), KEY.len() as u32);
+        js_setenv(key, value.get_nanbox_f64());
+        assert_eq!(super::environment::get(KEY).as_deref(), Some(kept));
+        assert_env_descriptor(env.get_nanbox_f64(), KEY, Some(kept));
+    }
+    super::environment::remove(KEY);
 }

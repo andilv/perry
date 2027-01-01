@@ -9,7 +9,7 @@ use super::{
     bool_value, boxed_str, is_string_value, is_undefined_or_null, key_ptr, object_field,
     payload_bytes, promise_rejected, promise_value, value_to_string,
 };
-use crate::closure::{js_closure_alloc, ClosureHeader};
+use crate::closure::{ClosureHeader, js_closure_alloc};
 use crate::gc::{RootedValues, RuntimeHandle, RuntimeHandleScope};
 use crate::object::{js_object_alloc, js_object_set_field_by_name};
 use crate::string::js_string_from_bytes;
@@ -26,8 +26,8 @@ fn undefined() -> f64 {
 
 fn error_value(message: &str) -> crate::error::CoreError {
     let message = js_string_from_bytes(message.as_ptr(), message.len() as u32);
-    let error = crate::error::CoreError::error(message);
-    error
+
+    crate::error::CoreError::error(message)
 }
 use crate::builtin_value_support::syntax_error;
 
@@ -159,7 +159,7 @@ pub(crate) fn toml_parse_result_impl(
         Err(error) => {
             return Err(DataError::Core(syntax_error(&format!(
                 "Failed to parse TOML: {error}"
-            ))))
+            ))));
         }
     };
     let json = match serde_json::to_string(&parsed) {
@@ -167,7 +167,7 @@ pub(crate) fn toml_parse_result_impl(
         Err(error) => {
             return Err(DataError::Core(syntax_error(&format!(
                 "Failed to convert TOML value: {error}"
-            ))))
+            ))));
         }
     };
     let source = js_string_from_bytes(json.as_ptr(), json.len() as u32);
@@ -600,7 +600,12 @@ extern "C" fn xxhash64_closure(
     crate::value::js_nanbox_bigint(bigint as i64)
 }
 
+/// Every read of the export comes here, so a member it has stays as it is.
 pub(crate) fn decorate_bun_hash_impl(value: f64) -> f64 {
+    let raw = JSValue::from_bits(value.to_bits()).as_pointer::<u8>() as usize;
+    if crate::closure::closure_get_own_dynamic_prop(raw, "xxHash64").is_some() {
+        return value;
+    }
     let scope = RuntimeHandleScope::new();
     let hash = scope.root_nanbox_f64(value);
     let xxhash = scope.root_nanbox_f64(closure2(

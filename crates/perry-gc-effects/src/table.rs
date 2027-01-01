@@ -3,7 +3,7 @@ use crate::{
     graph::{crate_of, temp_label},
     instructions::rx,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 #[cfg(feature = "analyzer")]
 use std::collections::HashSet;
 use std::{
@@ -98,14 +98,13 @@ pub struct Entry {
     pub throws: bool,
     pub throw_class: ThrowClass,
     pub passes: std::collections::BTreeSet<PassSource>,
+    /// A call can reach the birth of a native payload cell before it reaches a
+    /// point that runs owed foreign releases (`native_births.rs`).
+    pub births_native: bool,
 }
 impl Entry {
     pub fn throws_name(&self) -> &'static str {
-        if self.throws {
-            "yes"
-        } else {
-            "no"
-        }
+        if self.throws { "yes" } else { "no" }
     }
 }
 impl Entry {
@@ -116,7 +115,11 @@ impl Entry {
             throws,
             throw_class: ThrowClass::Open,
             passes: Default::default(),
+            births_native: false,
         }
+    }
+    pub fn births_native_name(&self) -> &'static str {
+        if self.births_native { "yes" } else { "no" }
     }
     pub fn passes_text(&self) -> String {
         if self.passes.is_empty() {
@@ -146,10 +149,9 @@ pub(crate) fn native_stems(root: &Path) -> Result<HashSet<String>> {
                 && p.path()
                     .extension()
                     .is_some_and(|x| ["c", "cc", "cpp", "S"].iter().any(|y| x == *y))
+                && let Some(stem) = p.path().file_stem()
             {
-                if let Some(stem) = p.path().file_stem() {
-                    stems.insert(stem.to_string_lossy().into_owned());
-                }
+                stems.insert(stem.to_string_lossy().into_owned());
             }
         }
     }
@@ -226,7 +228,7 @@ pub fn parse_table(text: &str, label: &str) -> Result<Table> {
             continue;
         }
         let parts: Vec<_> = line.split('\t').collect();
-        if ![3, 5].contains(&parts.len()) || !["no", "yes"].contains(&parts[2]) {
+        if ![3, 6].contains(&parts.len()) || !["no", "yes"].contains(&parts[2]) {
             bail!("{label}:{}: malformed table row {line:?}", n + 1);
         }
         let class = parts[1]
@@ -238,12 +240,12 @@ pub fn parse_table(text: &str, label: &str) -> Result<Table> {
                 Entry {
                     class,
                     throws: parts[2] == "yes",
-                    throw_class: if parts.len() == 5 {
+                    throw_class: if parts.len() == 6 {
                         parts[3].parse()?
                     } else {
                         ThrowClass::Open
                     },
-                    passes: if parts.len() == 5 && parts[4] != "-" {
+                    passes: if parts.len() == 6 && parts[4] != "-" {
                         parts[4]
                             .split(',')
                             .map(|p| {
@@ -260,6 +262,11 @@ pub fn parse_table(text: &str, label: &str) -> Result<Table> {
                             .collect::<Result<_>>()?
                     } else {
                         Default::default()
+                    },
+                    births_native: match parts.get(5) {
+                        None | Some(&"no") => false,
+                        Some(&"yes") => true,
+                        Some(other) => bail!("{label}:{}: births_native {other:?}", n + 1),
                     },
                 },
             )
@@ -283,11 +290,12 @@ pub(crate) fn table_text(table: &Table, target: &str, archives: &[PathBuf]) -> S
         );
     for (name, row) in table {
         text.push_str(&format!(
-            "{name}\t{}\t{}\t{}\t{}\n",
+            "{name}\t{}\t{}\t{}\t{}\t{}\n",
             row.class,
             row.throws_name(),
             row.throw_class,
-            row.passes_text()
+            row.passes_text(),
+            row.births_native_name()
         ));
     }
     text

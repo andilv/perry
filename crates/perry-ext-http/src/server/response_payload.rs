@@ -2,7 +2,12 @@
 //! in their payload. The hidden JS state owns sockets and callback arrays.
 use super::response::ResponseState;
 use super::types::{PTR_MASK, TAG_TRUE, TAG_UNDEFINED};
-use perry_ffi::{native_payload as payload, native_stream, JsValue, TransientRootScope};
+use perry_ffi::{JsValue, TransientRootScope, native_payload as payload, native_stream};
+/// Response state tied to its connection.
+impl perry_ffi::native_stream::Payload for ResponseState {
+    const RELEASE: perry_ffi::native_stream::ReleaseKind =
+        perry_ffi::native_stream::ReleaseKind::Foreign;
+}
 static VTABLE: native_stream::PayloadVTable = native_stream::payload_vtable::<ResponseState>(None);
 static FAMILY: payload::PayloadFamily = payload::PayloadFamily::new::<ResponseState>(
     perry_ffi::native_class_ids::HTTP_SERVER_RESPONSE,
@@ -25,6 +30,7 @@ unsafe extern "C" {
     fn js_node_http_response_mark_destroyed(response: f64, closed: bool);
     fn js_node_http_response_clear_send_date(response: f64);
     fn js_node_http_response_set_max_requests_per_socket(response: f64, n: f64);
+    fn js_node_http_response_set_should_keep_alive(response: f64, keep: bool);
 }
 fn value(handle: i64) -> f64 {
     f64::from_bits(perry_ffi::JsValue::from_object_ptr(handle as usize as *mut u8).bits())
@@ -33,8 +39,11 @@ fn value(handle: i64) -> f64 {
 /// a direct `new ServerResponse(req)` or the `this` of
 /// `ServerResponse.call(this, req)` / `super(req)`.
 pub(crate) fn is_response(handle: i64) -> bool {
+    super::response_lean::is_lean(handle) || has_native_response(handle)
+}
+pub(super) fn has_native_response(handle: i64) -> bool {
     (handle as usize) >= perry_ffi::RECEIVER_HANDLE_FLOOR
-        && (super::response_lean::is_lean(handle) || payload::has_attached(value(handle), &VTABLE))
+        && payload::has_attached(value(handle), &VTABLE)
 }
 /// Attach a native state to a response born without one.
 pub(crate) fn attach_state(handle: i64, state: ResponseState) -> bool {
@@ -142,10 +151,6 @@ fn retained_bytes(s: &ResponseState) -> usize {
         + s.header_order.capacity() * std::mem::size_of::<String>()
         + s.header_order.iter().map(String::capacity).sum::<usize>()
         + s.trailers
-            .iter()
-            .map(|(k, v)| k.capacity() + v.capacity())
-            .sum::<usize>()
-        + s.raw_trailer_names
             .iter()
             .map(|(k, v)| k.capacity() + v.capacity())
             .sum::<usize>()
@@ -360,6 +365,13 @@ pub(crate) fn mark_destroyed(handle: i64) {
         unsafe { js_node_http_response_mark_destroyed(value(handle), false) };
     }
 }
+/// [`mark_destroyed`] with the `'close'` latch set, for a response no program
+/// holds: there is nobody to emit it to.
+pub(crate) fn mark_closed(handle: i64) {
+    if is_response(handle) {
+        unsafe { js_node_http_response_mark_destroyed(value(handle), true) };
+    }
+}
 /// `this.sendDate = false` (node's `removeHeader('date')`).
 pub(crate) fn clear_send_date(handle: i64) {
     if is_response(handle) {
@@ -370,6 +382,12 @@ pub(crate) fn clear_send_date(handle: i64) {
 pub(crate) fn set_max_requests_per_socket(handle: i64, n: f64) {
     if is_response(handle) {
         unsafe { js_node_http_response_set_max_requests_per_socket(value(handle), n) };
+    }
+}
+/// `res.shouldKeepAlive = keep`.
+pub(crate) fn set_should_keep_alive(handle: i64, keep: bool) {
+    if is_response(handle) {
+        unsafe { js_node_http_response_set_should_keep_alive(value(handle), keep) };
     }
 }
 pub(crate) fn truthy(v: f64) -> bool {
@@ -406,29 +424,57 @@ pub(crate) fn emit_close(handle: i64) {
 pub(crate) fn emit_finish(handle: i64) {
     emit(handle, "finish");
 }
-/// node's `resOnFinish`, which the server registers as each response's first
-/// `'finish'` listener: an unread request body is dumped.
-extern "C" fn res_on_finish(
-    closure: *const perry_ffi::RawClosureHeader,
-    _this: perry_ffi::JsThis,
-) -> f64 {
-    let owner = unsafe { perry_ffi::closure_capture_f64(closure.cast(), 0) };
-    if let Some(req) = field((owner.to_bits() & PTR_MASK) as i64, b"req") {
-        let req = (req.to_bits() & PTR_MASK) as i64;
-        if super::request_payload::is_request(req) {
-            super::request_payload::dump_unread(req);
+fn dump_response_request(owner: f64) -> f64 {
+    if JsValue::from_bits(owner.to_bits()).is_pointer() {
+        let handle = (owner.to_bits() & PTR_MASK) as i64;
+        if let Some(req) = field(handle, b"req") {
+            let request = (req.to_bits() & PTR_MASK) as i64;
+            if JsValue::from_bits(req.to_bits()).is_pointer()
+                && super::request_payload::is_request(request)
+            {
+                let roots = TransientRootScope::enter();
+                let response = roots.root_nanbox(owner);
+                super::request_payload::dump_unread(request);
+                super::turnloop_serve::inactivity::finished(response.get());
+            }
         }
     }
     f64::from_bits(TAG_UNDEFINED)
 }
+
+extern "C" fn res_on_finish(
+    closure: *const perry_ffi::RawClosureHeader,
+    _this: perry_ffi::JsThis,
+) -> f64 {
+    dump_response_request(unsafe { perry_ffi::closure_capture_f64(closure, 0) })
+}
+
+extern "C" fn shared_finish(
+    _closure: *const perry_ffi::RawClosureHeader,
+    this: perry_ffi::JsThis,
+) -> f64 {
+    dump_response_request(this.as_f64())
+}
+
+pub(super) fn shared_res_on_finish_listener() -> f64 {
+    let listener = perry_ffi::alloc_closure(perry_ffi::js_function_info!(shared_finish, 0), 0);
+    f64::from_bits(JsValue::from_object_ptr(listener).bits())
+}
+
 /// `res.on('finish', resOnFinish)`, as node's server does before the program
 /// sees the response.
-pub(crate) fn listen_res_on_finish(handle: i64) {
+pub(crate) fn listen_res_on_finish(handle: i64, listener: Option<f64>) {
     let roots = TransientRootScope::enter();
     let owner = roots.root_nanbox(value(handle));
-    let listener = perry_ffi::alloc_closure(perry_ffi::js_function_info!(res_on_finish, 0), 1);
-    unsafe { perry_ffi::set_closure_capture_f64(listener, 0, owner.get()) };
-    let listener = roots.root_nanbox(f64::from_bits(JsValue::from_object_ptr(listener).bits()));
+    let listener = roots.root_nanbox(match listener {
+        Some(listener) => listener,
+        None => {
+            let listener =
+                perry_ffi::alloc_closure(perry_ffi::js_function_info!(res_on_finish, 0), 1);
+            unsafe { perry_ffi::set_closure_capture_f64(listener, 0, owner.get()) };
+            f64::from_bits(JsValue::from_object_ptr(listener).bits())
+        }
+    });
     unsafe extern "C" {
         fn js_node_http_response_first_finish_listener(response: f64, listener: f64) -> bool;
     }
@@ -451,28 +497,36 @@ pub(crate) fn emit(handle: i64, event: &str) {
 }
 /// The fields a program may have written, read into the native state before
 /// the head is rendered (node reads them in `_implicitHeader` and
-/// `_storeHeader`).
-pub(crate) fn sync_head_fields(handle: i64) {
+/// `_storeHeader`). Returns a `statusCode` that `writeHead` refuses.
+pub(crate) fn sync_head_fields(handle: i64) -> Option<f64> {
     if !is_response(handle) {
-        return;
+        return None;
     }
     let roots = TransientRootScope::enter();
     let owner = roots.root_nanbox(value(handle));
     let get = |name: &'static [u8]| unsafe { perry_ffi::runtime_get(owner.get(), name) };
-    let code = JsValue::from_bits(get(b"statusCode").to_bits()).to_number();
+    let status = roots.root_nanbox(get(b"statusCode"));
+    let code = super::response::status_code(status.get());
+    if let Some(code) = code
+        && !JsValue::from_bits(status.get().to_bits()).is_number()
+    {
+        // node's `this.statusCode = statusCode`: a later read converts nothing.
+        unsafe { perry_ffi::runtime_set(owner.get(), b"statusCode", f64::from(code)) };
+    }
     let message = JsValue::from_bits(get(b"statusMessage").to_bits()).to_owned_string();
     let send_date = truthy(get(b"sendDate"));
     let strict = truthy(get(b"strictContentLength"));
+    let keep_alive = truthy(get(b"shouldKeepAlive"));
     if let Some(s) = unsafe { state((owner.get().to_bits() & PTR_MASK) as i64) } {
-        if code.is_finite() && code > 0.0 && !s.header_committed {
-            s.status_code = code as u16;
-        }
         if !s.header_committed {
+            s.status_code = code.unwrap_or(s.status_code);
             s.status_message = message;
         }
         s.send_date = send_date;
         s.strict_content_length = strict;
+        s.should_keep_alive = Some(keep_alive);
     }
+    code.is_none().then(|| status.get())
 }
 /// Explicit writeHead supplies the status and reads its current message in
 /// write_head_fields. Only the rendering options need synchronizing here.
@@ -484,9 +538,11 @@ pub(crate) fn sync_head_options(handle: i64) {
     let owner = roots.root_nanbox(value(handle));
     let send_date = truthy(unsafe { perry_ffi::runtime_get(owner.get(), b"sendDate") });
     let strict = truthy(unsafe { perry_ffi::runtime_get(owner.get(), b"strictContentLength") });
+    let keep_alive = truthy(unsafe { perry_ffi::runtime_get(owner.get(), b"shouldKeepAlive") });
     if let Some(s) = unsafe { state((owner.get().to_bits() & PTR_MASK) as i64) } {
         s.send_date = send_date;
         s.strict_content_length = strict;
+        s.should_keep_alive = Some(keep_alive);
     }
 }
 /// node's `writeHead(statusCode[, reason])` field writes: `statusMessage`
@@ -511,9 +567,22 @@ pub(crate) fn write_head_fields(handle: i64, code: u16, reason: Option<String>) 
     let message_value = roots.root_nanbox(string_value(&message));
     let h = (owner.get().to_bits() & PTR_MASK) as i64;
     unsafe { js_node_http_response_set_status(owner.get(), code as f64, message_value.get()) };
+    let valid = super::response::header_values::header_value_bytes_valid(message.as_bytes());
     if let Some(s) = unsafe { state(h) } {
         s.status_code = code;
         s.status_message = Some(message);
+        if !valid {
+            // No head is committed: each later attempt throws again, as in Node.
+            s.header_committed = false;
+            s.committed_headers = None;
+        }
+    }
+    if !valid {
+        perry_ffi::throw_with_code(
+            "Invalid character in statusMessage",
+            "ERR_INVALID_CHAR",
+            perry_ffi::ErrorKind::TypeError,
+        );
     }
 }
 /// `this._header = head`: the head the response renders (node's
@@ -523,8 +592,9 @@ pub(crate) fn set_header_text(handle: i64, head: &[u8]) {
         return;
     }
     let roots = TransientRootScope::enter();
+    let owner = roots.root_nanbox(value(handle));
     let text = roots.root_nanbox(string_value(&String::from_utf8_lossy(head)));
-    unsafe { js_node_http_response_store_header(value(handle), text.get()) };
+    unsafe { js_node_http_response_store_header(owner.get(), text.get()) };
 }
 /// The fields node's `end` and first `_send` write.
 pub(crate) fn mark_ended(handle: i64) {
@@ -563,12 +633,13 @@ extern "C" fn socket_close_relay(
     run_end_callbacks((owner.get().to_bits() & PTR_MASK) as i64);
     f64::from_bits(TAG_UNDEFINED)
 }
-fn run_end_callbacks(handle: i64) {
+/// Whether every callback returned; a throw skips the ones after it.
+fn run_end_callbacks(handle: i64) -> bool {
     let roots = TransientRootScope::enter();
     let cbs = roots.root_addrs(&callbacks(handle, Key::EndCallbacks, true));
-    for cb in &cbs {
-        super::response_end::call_closure0(cb.get());
-    }
+    let undefined = f64::from_bits(TAG_UNDEFINED);
+    cbs.iter()
+        .all(|cb| super::response_end::call_program(undefined, cb.get(), || []))
 }
 /// node's `assignSocket`: the socket's `close` becomes the response's
 /// (`onServerResponseClose`).
@@ -603,8 +674,9 @@ extern "C" fn flushed(
     if error.is_undefined() || error.is_null() {
         set(h(), Key::WritableFinished, f64::from_bits(TAG_TRUE));
     }
-    run_end_callbacks(h());
-    emit_finish(h());
+    if run_end_callbacks(h()) {
+        emit_finish(h());
+    }
     f64::from_bits(TAG_UNDEFINED)
 }
 /// The heap response's final socket write: node finishes (the queued write

@@ -63,12 +63,7 @@ use crate::types::{DOUBLE, I1, I32, I64};
 
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_FACTS_INT64_LOCALS").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_FACTS_INT64_LOCALS"))
 }
 
 /// The storage of a local held as an integer (`FnCtx::i64_local_slots`).
@@ -165,9 +160,7 @@ pub(crate) fn is_slot(ctx: &FnCtx<'_>, id: u32) -> bool {
 
 /// The interval of i64-slot local `id`: every value it holds, at every read.
 pub(crate) fn range(ctx: &FnCtx<'_>, id: u32) -> Option<IntRange> {
-    if number_slot(ctx, id).is_none() {
-        return None;
-    }
+    number_slot(ctx, id)?;
     facts_range(ctx, id)
 }
 
@@ -427,6 +420,43 @@ pub(crate) fn store_int(
     true
 }
 
+/// A counter that [`narrow`] moved: its i64 slot, and the i32 slot it has now.
+pub(crate) struct Narrowed {
+    wide: IntSlot,
+    slot: String,
+}
+
+/// Hold counter `id` in an i32 slot instead of its i64 slot, for a loop copy
+/// whose proof keeps the counter inside int32. [`widen`] ends it on the normal
+/// exit and before the slow copy. A `return` or a jump to an outer label leaves
+/// the i64 slot stale: the counter must be the loop's own `let`, dead there.
+/// `None` when the local has no i64 slot.
+pub(crate) fn narrow(ctx: &mut FnCtx<'_>, id: u32) -> Option<Narrowed> {
+    let low = load_low32(ctx, id)?;
+    let ptr = ctx.func.alloca_entry(I32);
+    ctx.block().store(I32, &low, &ptr);
+    ctx.i32_counter_slots.insert(id, ptr.clone());
+    ctx.local_slot_reps.insert(id, SlotRep::I32);
+    let wide = ctx.i64_local_slots.remove(&id)?;
+    Some(Narrowed { wide, slot: ptr })
+}
+
+/// Give counter `id` its i64 slot back and store the value of its i32 slot
+/// there. Nothing for a counter that [`narrow`] did not move. A check build ends
+/// the current block here: go on in the one this leaves.
+pub(crate) fn widen(ctx: &mut FnCtx<'_>, id: u32, narrowed: Option<&Narrowed>) {
+    let Some(Narrowed { wide, slot }) = narrowed else {
+        return;
+    };
+    ctx.i32_counter_slots.remove(&id);
+    ctx.i64_local_slots.insert(id, wide.clone());
+    ctx.local_slot_reps.insert(id, SlotRep::I64);
+    if !ctx.block().is_terminated() {
+        let value = ctx.block().load(I32, slot);
+        store_int(ctx, id, I32, &value);
+    }
+}
+
 /// `id = value` for a local with an i64 slot: the assignment's Number, or
 /// `None` when the local has no such slot. An exact integer chain is
 /// computed and stored as an i64; check mode takes the double path, which
@@ -462,11 +492,12 @@ pub(crate) fn lower_set(
     }
     let native = !matches!(value, Expr::Undefined) && !crate::verify_facts::enabled();
     // R-U32-LANE: `x >>> k` is the unsigned value of its i32 chain.
-    if native && slot.u32 {
-        if let Some(bits) = super::i32_fast_path::lower_ushr_u32(ctx, value)? {
-            ctx.block().store(I32, &bits, &slot.ptr);
-            return Ok(Some(number_of_u32(ctx, &bits)));
-        }
+    if native
+        && slot.u32
+        && let Some(bits) = super::i32_fast_path::lower_ushr_u32(ctx, value)?
+    {
+        ctx.block().store(I32, &bits, &slot.ptr);
+        return Ok(Some(number_of_u32(ctx, &bits)));
     }
     if native && exact::int_bits(ctx, value).is_some() {
         let k = exact::lower(ctx, value, exact::Width::I64)?;

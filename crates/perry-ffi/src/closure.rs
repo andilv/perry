@@ -3,7 +3,7 @@
 //! Many wrappers need to call back into TypeScript-side
 //! functions:
 //!
-//! - `db.transaction(fn)` (better-sqlite3) — wrap user code in
+//! - `db.transaction(fn)` (a database) — wrap user code in
 //!   BEGIN/COMMIT;
 //! - `events.on('change', listener)` (events) — invoke listeners
 //!   with an event object;
@@ -31,9 +31,7 @@
 //!
 //! When wrappers need to construct a *new* closure that captures
 //! state (e.g. db.transaction's BEGIN/COMMIT wrapper), they use
-//! [`alloc_closure_with_captures`] + the per-slot setters. See
-//! the better-sqlite3 wrapper's transaction support for a
-//! reference example (added under #466 Phase 5 followup).
+//! [`alloc_closure_with_captures`] + the per-slot setters.
 
 use crate::ClosureHeader;
 
@@ -130,7 +128,7 @@ unsafe extern "C" {
 /// count, and facts such as a rest parameter or `.length`. Build one with
 /// [`js_function_info!`](crate::js_function_info) — the only safe
 /// constructor takes the body's typed pointer.
-pub use perry_abi::{JsFunctionInfo, FN_ARROW, FN_BUILTIN, FN_NON_CONSTRUCTOR, FN_STRICT};
+pub use perry_abi::{FN_ARROW, FN_BUILTIN, FN_NON_CONSTRUCTOR, FN_STRICT, JsFunctionInfo};
 
 /// A `&'static JsFunctionInfo` for the native body `body` declaring `n` JS
 /// parameters — checked: the cast to [`JsBody0`]..[`JsBody16`] fails to
@@ -237,6 +235,84 @@ pub unsafe fn call_value(func: f64, this: JsThis, args: &[f64]) -> f64 {
     unsafe { js_native_call_value(func, this, args.as_ptr(), args.len()) }
 }
 
+/// The callback of `destroy(error, callback)` of a native stream. Node calls it
+/// at once: with the error or `null`, and with no argument when the stream was
+/// destroyed before.
+pub fn call_destroy_callback(callback: f64, was_destroyed: bool, error: f64) {
+    if unsafe { js_value_is_closure(callback.to_bits() as i64) } == 0 {
+        return;
+    }
+    let given = crate::JsValue::from_bits(error.to_bits());
+    let error = if given.is_undefined() {
+        f64::from_bits(crate::JsValue::NULL.bits())
+    } else {
+        error
+    };
+    let args = [error];
+    let args = if was_destroyed { &[] } else { &args[..] };
+    let undefined = f64::from_bits(crate::JsValue::UNDEFINED.bits());
+    // SAFETY: the classifier above proved a callable value.
+    unsafe { call_value(callback, JsThis::from_f64(undefined), args) };
+}
+
+unsafe extern "C" {
+    fn js_value_is_closure(value: i64) -> i32;
+    /// perry-runtime's runtime trap (`exception::js_trap_call`): pushes a
+    /// handler entry, runs `body(ctx)` under the landing-pad shim, pops the
+    /// entry. 0 = returned, 1 = a JS throw landed (value in the exception
+    /// slot, not yet cleared). Nounwind on purpose: nothing unwinds out of it,
+    /// and a `"C-unwind"` declaration would plant terminate pads in callers.
+    fn js_trap_call(
+        body: unsafe extern "C-unwind" fn(*mut core::ffi::c_void),
+        ctx: *mut core::ffi::c_void,
+    ) -> std::ffi::c_int;
+    fn js_get_exception() -> f64;
+    fn js_clear_exception();
+}
+
+/// Run `f` and catch a JS exception that leaves it: `Err` is the thrown value,
+/// not rooted. The throw runs no destructors of the frames it skips, so `f`
+/// owns nothing that needs one while it runs JS.
+pub fn catch_throw<R>(f: impl FnOnce() -> R) -> Result<R, f64> {
+    trap(f).ok_or_else(|| unsafe {
+        let exception = js_get_exception();
+        js_clear_exception();
+        exception
+    })
+}
+
+/// Run `f` under the runtime's trap; `None` when a JS throw landed.
+fn trap<R, F: FnOnce() -> R>(f: F) -> Option<R> {
+    struct Ctx<F, R> {
+        f: Option<F>,
+        ret: Option<R>,
+    }
+    unsafe extern "C-unwind" fn invoke<F: FnOnce() -> R, R>(raw: *mut core::ffi::c_void) {
+        let ctx = unsafe { &mut *(raw as *mut Ctx<F, R>) };
+        let f = ctx.f.take().expect("trap shim invoked body twice");
+        ctx.ret = Some(f());
+    }
+    let mut ctx = Ctx {
+        f: Some(f),
+        ret: None,
+    };
+    let rc = unsafe {
+        js_trap_call(
+            invoke::<F, R>,
+            &mut ctx as *mut Ctx<_, R> as *mut core::ffi::c_void,
+        )
+    };
+    if rc == 0 {
+        Some(
+            ctx.ret
+                .take()
+                .expect("trap shim returned without a body result"),
+        )
+    } else {
+        None
+    }
+}
+
 /// Opaque handle to a JS closure (a `*const ClosureHeader`).
 ///
 /// Wrapper authors receive a `*const ClosureHeader` from their
@@ -292,30 +368,76 @@ impl JsClosure {
         unsafe { js_closure_call0(self.0, this) }
     }
 
-    /// Invoke with one argument. See [`Self::call0`].
+    /// Invoke with one argument.
+    ///
+    /// # Safety
+    ///
+    /// The contract of [`Self::call0`], and `arg0` is the NaN-boxed bits of
+    /// a live value: the callee may collect, so a heap value among them must
+    /// also be rooted by the caller if it is read after the call.
     pub unsafe fn call1(self, this: JsThis, arg0: f64) -> f64 {
         unsafe { js_closure_call1(self.0, this, arg0) }
     }
 
-    /// Invoke with two arguments. See [`Self::call0`].
+    /// Invoke with two arguments.
+    ///
+    /// # Safety
+    ///
+    /// The contract of [`Self::call0`], and every argument is the NaN-boxed bits of
+    /// a live value: the callee may collect, so a heap value among them must
+    /// also be rooted by the caller if it is read after the call.
     pub unsafe fn call2(self, this: JsThis, arg0: f64, arg1: f64) -> f64 {
         unsafe { js_closure_call2(self.0, this, arg0, arg1) }
     }
 
-    /// Invoke with three arguments. See [`Self::call0`].
+    /// Invoke with three arguments.
+    ///
+    /// # Safety
+    ///
+    /// The contract of [`Self::call0`], and every argument is the NaN-boxed bits of
+    /// a live value: the callee may collect, so a heap value among them must
+    /// also be rooted by the caller if it is read after the call.
     pub unsafe fn call3(self, this: JsThis, arg0: f64, arg1: f64, arg2: f64) -> f64 {
         unsafe { js_closure_call3(self.0, this, arg0, arg1, arg2) }
     }
 
-    /// Invoke with four arguments. See [`Self::call0`].
+    /// Invoke with four arguments.
+    ///
+    /// # Safety
+    ///
+    /// The contract of [`Self::call0`], and every argument is the NaN-boxed bits of
+    /// a live value: the callee may collect, so a heap value among them must
+    /// also be rooted by the caller if it is read after the call.
     pub unsafe fn call4(self, this: JsThis, arg0: f64, arg1: f64, arg2: f64, arg3: f64) -> f64 {
         unsafe { js_closure_call4(self.0, this, arg0, arg1, arg2, arg3) }
     }
 
-    /// Invoke with any number of arguments. See [`Self::call0`].
+    /// Invoke with any number of arguments.
+    ///
+    /// # Safety
+    ///
+    /// The contract of [`Self::call0`], and every value of `args` is the NaN-boxed bits of
+    /// a live value: the callee may collect, so a heap value among them must
+    /// also be rooted by the caller if it is read after the call.
     pub unsafe fn call_slice(self, this: JsThis, args: &[f64]) -> f64 {
         unsafe { js_closure_call_array(self.0 as i64, this, args.as_ptr(), args.len() as i64) }
     }
+}
+
+/// Own the source declaration of a native body-info expression.
+/// The build producer consumes the realm facts; runtime code receives the
+/// original initializer, preserving its static identity and ABI.
+#[macro_export]
+macro_rules! realm_decl {
+    (info_expr $expression:expr_2021; realm { $($facts:tt)* }) => {
+        $expression
+    };
+    (info $info:item realm { $($facts:tt)* }) => {
+        $info
+    };
+    // A declaration with nothing to emit (an effects-only block above a
+    // body): read by the realm-table build only.
+    ($($facts:tt)*) => {};
 }
 
 #[cfg(test)]
@@ -339,20 +461,4 @@ mod tests {
         unsafe { set_closure_capture_f64(closure, 0, 42.0) };
         assert_eq!(unsafe { closure_capture_f64(closure, 0) }, 42.0);
     }
-}
-
-/// Own the source declaration of a native body-info expression.
-/// The build producer consumes the realm facts; runtime code receives the
-/// original initializer, preserving its static identity and ABI.
-#[macro_export]
-macro_rules! realm_decl {
-    (info_expr $expression:expr_2021; realm { $($facts:tt)* }) => {
-        $expression
-    };
-    (info $info:item realm { $($facts:tt)* }) => {
-        $info
-    };
-    // A declaration with nothing to emit (an effects-only block above a
-    // body): read by the realm-table build only.
-    ($($facts:tt)*) => {};
 }

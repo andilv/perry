@@ -2,13 +2,13 @@
 //! incremental mark's live birth color) takes the existing collecting helper.
 //! No managed pointer crosses that helper except through its original ABI.
 use crate::expr::FnCtx;
-use crate::types::{I1, I32, I64, I8, PTR};
+use crate::types::{I1, I8, I32, I64, PTR};
 
 /// Keep the existing allocator on targets without a little-endian header
 /// image and for cells outside the nursery's small-object contract. The
 /// emitted fast path writes the target's header words (wasm32: 4-byte
 /// pointers, the arena cell's i32 words).
-pub(super) fn eligible(target: &str, size: u64) -> bool {
+pub(crate) fn eligible(target: &str, size: u64) -> bool {
     let arch = target.split('-').next().unwrap_or_default();
     // Packed header words use the shipped little-endian LP64 ABIs and the
     // wasm32 WASI lowering. Other targets keep the runtime's field-wise
@@ -33,11 +33,19 @@ fn allocate(
     initialize: impl FnOnce(&mut FnCtx<'_>, &str) -> String,
     slow: impl FnOnce(&mut FnCtx<'_>) -> String,
 ) -> (String, Option<String>) {
+    if crate::verify_facts::in_cold_body() {
+        return (slow(ctx), None);
+    }
     let arena = crate::target_layout::inline_arena_layout(ctx.target_triple);
-    let state = crate::expr::load_inline_arena_state(ctx);
+    let class_state = crate::expr::class_arena_state(ctx, size);
+    let state = match &class_state {
+        Some(state) => state.clone(),
+        None => crate::expr::load_inline_arena_state(ctx),
+    };
+    let bump = crate::expr::arena_bump_bytes(size);
     let blk = ctx.block();
     let (offset_ptr, offset) = super::arena_load(blk, &arena, &state, arena.offset);
-    let next = blk.add(I64, &offset, &size.to_string());
+    let next = blk.add(I64, &offset, &bump.to_string());
     let (_, limit) = super::arena_load(blk, &arena, &state, arena.limit);
     // The runtime's canonical bump bound is zero during allocate-black.
     // Only descriptor admission remains a separate condition.
@@ -47,6 +55,7 @@ fn allocate(
         limit
     };
     let fits = blk.icmp_ule(I64, &next, &limit);
+    let entry_pred = blk.label.clone();
     let fast = ctx.new_block("fixed_birth.fast");
     let refused = ctx.new_cold_block("fixed_birth.runtime");
     let merge = ctx.new_block("fixed_birth.ready");
@@ -54,7 +63,43 @@ fn allocate(
     let refused_label = ctx.block_label(refused);
     let merge_label = ctx.block_label(merge);
     ctx.block().cond_br(&fits, &fast_label, &refused_label);
+    // With a class state the refused arm asks for the
+    // next run (non-collecting) and tries the emitted arm once more; only a
+    // state that stays closed (a trigger is due, the budget is spent, the
+    // descriptor is not admitted) takes the runtime birth.
+    let mut retry: Option<(String, String, String)> = None;
+    if let Some(class_state) = &class_state {
+        ctx.current_block = refused;
+        ctx.block()
+            .call_void("js_pheap_refill", &[(PTR, class_state)]);
+        let blk = ctx.block();
+        let (_, offset2) = super::arena_load(blk, &arena, &state, arena.offset);
+        let next2 = blk.add(I64, &offset2, &bump.to_string());
+        let (_, limit2) = super::arena_load(blk, &arena, &state, arena.limit);
+        let limit2 = if let Some(admitted) = admitted {
+            blk.select(I1, admitted, I64, &limit2, "0")
+        } else {
+            limit2
+        };
+        let fits2 = blk.icmp_ule(I64, &next2, &limit2);
+        let retry_pred = blk.label.clone();
+        let runtime = ctx.new_cold_block("fixed_birth.runtime_birth");
+        let runtime_label = ctx.block_label(runtime);
+        ctx.block().cond_br(&fits2, &fast_label, &runtime_label);
+        retry = Some((offset2, next2, retry_pred));
+        ctx.current_block = runtime;
+    }
+    let runtime_block = ctx.current_block;
     ctx.current_block = fast;
+    let (offset, next) = match &retry {
+        Some((offset2, next2, retry_pred)) => {
+            let blk = ctx.block();
+            let o = blk.phi(I64, &[(&offset, &entry_pred), (offset2, retry_pred)]);
+            let n = blk.phi(I64, &[(&next, &entry_pred), (next2, retry_pred)]);
+            (o, n)
+        }
+        None => (offset, next),
+    };
     let blk = ctx.block();
     // The existing nursery cursor, no new allocator state.
     super::arena_store(blk, &arena, &next, &offset_ptr);
@@ -63,7 +108,11 @@ fn allocate(
     let fast_value = initialize(ctx, &raw);
     let fast_pred = ctx.block().label.clone();
     ctx.block().br(&merge_label);
-    ctx.current_block = refused;
+    ctx.current_block = if class_state.is_some() {
+        runtime_block
+    } else {
+        refused
+    };
     let slow_value = slow(ctx);
     let slow_pred = ctx.block().label.clone();
     ctx.block().br(&merge_label);
@@ -99,7 +148,20 @@ pub(crate) fn closure(
         size,
         None,
         false,
-        |ctx, raw| closure_image(ctx, raw, size, true, info, header, words, own_slots),
+        |ctx, raw| {
+            closure_image(
+                ctx,
+                raw,
+                ClosureImageHead {
+                    size,
+                    arena: true,
+                    info,
+                    header,
+                },
+                words,
+                own_slots,
+            )
+        },
         slow,
     )
     .0
@@ -151,7 +213,7 @@ pub(crate) fn closure_frame(
     rooted: bool,
 ) -> String {
     let size = closure_size(ctx, words.len());
-    let slot = if rooted && !unrooted_sabotage() {
+    let slot = if rooted {
         assert!(
             words.len() as u64 <= FRAME_CAPTURE_WORDS,
             "frame closure capture cap"
@@ -160,16 +222,18 @@ pub(crate) fn closure_frame(
     } else {
         ctx.func.alloca_entry_bytes_aligned(size as u32, 8)
     };
-    closure_image(ctx, &slot, size, false, info, header, words, 0)
-}
-
-/// The negative control of the S2 fixtures (`PERRY_FACTS_SABOTAGE=frame-unrooted`,
-/// compile time only): a pointer-capturing frame closure takes the plain slot,
-/// so no statepoint lists its words. A fixture whose captured young object a
-/// moving minor relocates must then fail; that proves it sees the roots.
-fn unrooted_sabotage() -> bool {
-    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *S.get_or_init(|| std::env::var("PERRY_FACTS_SABOTAGE").is_ok_and(|v| v == "frame-unrooted"))
+    closure_image(
+        ctx,
+        &slot,
+        ClosureImageHead {
+            size,
+            arena: false,
+            info,
+            header,
+        },
+        words,
+        0,
+    )
 }
 
 /// The most capture words a frame closure holds: wpfacts `frame_closures`
@@ -214,17 +278,27 @@ const _: () = assert!(
     "a frame closure header word decodes as a root"
 );
 
+/// The head of a closure's image.
+#[derive(Clone, Copy)]
+pub(crate) struct ClosureImageHead<'a> {
+    pub(crate) size: u64,
+    pub(crate) arena: bool,
+    pub(crate) info: &'a str,
+    pub(crate) header: &'a str,
+}
+
 /// Writes a closure cell's whole image at `raw` (its GcHeader word) and
 /// returns the user address as an `i64`: the heap birth's (`arena`: the
 /// nursery cell) and the frame birth's.
-#[allow(clippy::too_many_arguments)]
 fn closure_image(
     ctx: &mut FnCtx<'_>,
     raw: &str,
-    size: u64,
-    arena: bool,
-    info: &str,
-    header: &str,
+    ClosureImageHead {
+        size,
+        arena,
+        info,
+        header,
+    }: ClosureImageHead<'_>,
     words: &[String],
     own_slots: usize,
 ) -> String {
@@ -319,9 +393,9 @@ pub(crate) fn layout_with(
     // ambiguous descriptor keeps the original checked admission.
     let template = desc
         .strip_prefix('@')
-        .and_then(|symbol| crate::layout_ordinals::current_plan().descriptor_template_word(symbol));
+        .and_then(crate::layout_ordinals::descriptor_template_word);
     let (id, registered) = if let Some(word) = template {
-        ((word as i32).to_string(), None)
+        (word.signed(), None)
     } else {
         let id_ptr = ctx.block().gep(
             I8,

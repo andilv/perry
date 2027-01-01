@@ -20,7 +20,7 @@
 
 use std::sync::atomic::Ordering;
 
-use crate::value::{POINTER_MASK, POINTER_TAG, STRING_TAG, TAG_MASK};
+use crate::value::{POINTER_MASK, POINTER_TAG};
 
 /// Info addresses of the builtins declared pure, sorted.
 static DECLARED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
@@ -123,15 +123,12 @@ unsafe fn check_name(entry: &str, recv: f64, name: &[u8]) {
 
 /// [`check_name`] for a key atom: a symbol key trips.
 unsafe fn check_key(entry: &str, recv: f64, key_bits: u64) {
-    if key_bits & TAG_MASK != STRING_TAG {
+    // Property lookup can collect while the name is still needed for diagnostics.
+    let Some(name) = crate::string::with_string_bytes(f64::from_bits(key_bits), <[u8]>::to_vec)
+    else {
         trip(entry, "a symbol-keyed dispatch".to_owned());
-    }
-    let key = (key_bits & POINTER_MASK) as *const crate::StringHeader;
-    // SAFETY: a live interned key atom.
-    let name = unsafe {
-        std::slice::from_raw_parts(crate::string::string_data(key), (*key).byte_len as usize)
     };
-    unsafe { check_name(entry, recv, name) }
+    unsafe { check_name(entry, recv, &name) }
 }
 
 /// [`check_name`] for a static dispatch id.
@@ -147,10 +144,10 @@ unsafe fn check_id(entry: &str, recv: f64, method_id: i64) {
 /// A value an entry hands back: a function value must be [`admitted`] (the
 /// program may call it later with no runtime entry in between).
 fn check_value(entry: &str, v: f64) {
-    if closure_info(v).is_some() {
-        if let Err(why) = admitted(v) {
-            trip(entry, format!("read {why}"));
-        }
+    if closure_info(v).is_some()
+        && let Err(why) = admitted(v)
+    {
+        trip(entry, format!("read {why}"));
     }
 }
 
@@ -207,19 +204,23 @@ macro_rules! gate {
     };
 }
 
-macro_rules! bm1 {
-    ($entry:ident / $wrap:ident / $real:ident) => {
-        gate!("C-unwind" fn $entry / $wrap / $real (site: u64, recv: f64, key: u64, method_id: i64, a0: f64, text: *const std::ffi::c_char) -> f64, call {
+macro_rules! bm {
+    ($entry:ident / $wrap:ident / $real:ident ($($a:ident),+)) => {
+        gate!("C-unwind" fn $entry / $wrap / $real (site: u64, recv: f64, key: u64, method_id: i64, $($a: f64),+, text: *const std::ffi::c_char) -> f64, call {
             if on() {
-                let [r, x] = rooted([recv, a0], |[r, _]| check_key(stringify!($entry), r, key));
-                return call(site, r, key, method_id, x, text);
+                let [r, $($a),+] = rooted([recv, $($a),+], |[r, ..]| check_key(stringify!($entry), r, key));
+                return call(site, r, key, method_id, $($a),+, text);
             }
         });
     };
 }
 
-bm1!(js_bm_push1 / __wrap_js_bm_push1 / __real_js_bm_push1);
-bm1!(js_bm_filter1 / __wrap_js_bm_filter1 / __real_js_bm_filter1);
+bm!(js_bm_push1 / __wrap_js_bm_push1 / __real_js_bm_push1(a0));
+bm!(js_bm_push2 / __wrap_js_bm_push2 / __real_js_bm_push2(a0, a1));
+bm!(js_bm_push3 / __wrap_js_bm_push3 / __real_js_bm_push3(a0, a1, a2));
+bm!(js_bm_push4 / __wrap_js_bm_push4 / __real_js_bm_push4(a0, a1, a2, a3));
+bm!(js_bm_push5 / __wrap_js_bm_push5 / __real_js_bm_push5(a0, a1, a2, a3, a4));
+bm!(js_bm_filter1 / __wrap_js_bm_filter1 / __real_js_bm_filter1(a0));
 
 gate!("C-unwind" fn js_bm_lookup / __wrap_js_bm_lookup / __real_js_bm_lookup (dir: *const u8, recv: f64, key: u64, hash: u64, method_id: i64, families: u64) -> f64, call {
     if on() {

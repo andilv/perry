@@ -4,6 +4,7 @@
 //! visibility and are re-exported from `lower/mod.rs` so the existing
 //! `expr_*` submodules and the rest of the crate keep compiling unchanged.
 
+use super::lowering_context::{NativeInstanceTag, TagOwner};
 use crate::types::{FuncId, LocalId, Type, TypeParam};
 use std::collections::{HashMap, HashSet};
 
@@ -75,6 +76,88 @@ impl LoweringContext {
         self.immutable_locals.insert(id);
     }
 
+    /// The bindings of a loop head `left`: a `const` head is immutable in the
+    /// body, whatever its pattern.
+    pub(crate) fn mark_head_immutable(
+        &mut self,
+        left: &swc_ecma_ast::ForHead,
+        bindings: &[(String, LocalId)],
+    ) {
+        if matches!(left, swc_ecma_ast::ForHead::VarDecl(decl)
+            if decl.kind == swc_ecma_ast::VarDeclKind::Const)
+        {
+            self.immutable_locals
+                .extend(bindings.iter().map(|(_, id)| *id));
+        }
+    }
+
+    /// `id` is the cell of a `let` or `const` that code before its declaration
+    /// can reach: seeded with the dead-zone sentinel, and a `const` from the
+    /// start, so a closure lowered before the declaration cannot assign it.
+    pub(crate) fn mark_forward_lexical(
+        &mut self,
+        id: LocalId,
+        kind: swc_ecma_ast::VarDeclKind,
+        span_lo: u32,
+    ) {
+        self.var_hoisted_ids.insert(id);
+        self.tdz_forward_ids.insert(id);
+        if self.early_reached_decls.contains(&span_lo) {
+            self.early_store_ids.insert(id);
+        }
+        if kind == swc_ecma_ast::VarDeclKind::Const {
+            self.mark_local_immutable(id);
+        }
+    }
+
+    /// `value` as a store into `name`'s local `id` receives it: behind a
+    /// dead-zone check when the store can run before the declaration. Code of
+    /// the function that owns the binding stands after the declaration, except
+    /// in a `switch` that entered at a later case.
+    pub(crate) fn guard_store(
+        &self,
+        id: LocalId,
+        name: &str,
+        value: Expr,
+        byte_offset: u32,
+    ) -> Expr {
+        let early = self.switch_case_tdz_ids.contains(&id)
+            || (self.early_store_ids.contains(&id)
+                && self.lookup_local_in_current_scope(name) != Some(id));
+        if early {
+            crate::tdz_check::check_then(id, name, value, byte_offset)
+        } else {
+            value
+        }
+    }
+
+    /// `access`, what a call or a `new` through `name`'s local `id` lowers to
+    /// when the builtin the local holds is known, behind the read of the local
+    /// it leaves out: the callee is read before the arguments are evaluated
+    /// (ECMA-262 13.3.6.1, 13.3.5.1.1), and throws in its dead zone. Only a
+    /// read that can run before the declaration is kept, as in
+    /// [`Self::guard_store`]; `module_tdz` drops the checks of a module-level
+    /// binding from the functions that cannot.
+    pub(crate) fn guard_builtin_alias(
+        &self,
+        id: LocalId,
+        name: &str,
+        access: Expr,
+        byte_offset: u32,
+    ) -> Expr {
+        let nested = self.lookup_local_in_current_scope(name) != Some(id);
+        let read = if self.switch_case_tdz_ids.contains(&id)
+            || (nested && self.early_store_ids.contains(&id))
+        {
+            Expr::LocalGet(id)
+        } else if nested && self.module_lexical_ids.contains(&id) {
+            crate::tdz_check::check(id, name, byte_offset)
+        } else {
+            return access;
+        };
+        Expr::Sequence(vec![read, access])
+    }
+
     pub(crate) fn is_local_immutable(&self, id: LocalId) -> bool {
         self.immutable_locals.contains(&id)
     }
@@ -98,6 +181,17 @@ impl LoweringContext {
 
     pub(crate) fn exit_strict_mode(&mut self) {
         self.strict_mode_stack.pop();
+    }
+
+    /// Run `lower` as class code: all parts of a class are strict (11.2.2),
+    /// its field initializers and computed names too.
+    pub(crate) fn in_class_code<T>(&mut self, lower: impl FnOnce(&mut Self) -> T) -> T {
+        let outer_strict = std::mem::replace(&mut self.current_strict, true);
+        self.enter_strict_mode(true);
+        let lowered = lower(self);
+        self.exit_strict_mode();
+        self.current_strict = outer_strict;
+        lowered
     }
 
     /// If `ast_arg` is a bare `Boolean`, `Number`, or `String` identifier, wrap the
@@ -132,6 +226,7 @@ impl LoweringContext {
                         default: None,
                         decorators: Vec::new(),
                         is_rest: false,
+                        optional: false,
                         arguments_object: None,
                     }],
                     return_type: Type::Any,
@@ -152,10 +247,10 @@ impl LoweringContext {
         cb
     }
 
-    pub(crate) fn fresh_class(&mut self) -> ClassId {
-        let id = self.next_class_id;
-        self.next_class_id += 1;
-        id
+    /// The id of a new class registered as `name`. A name spelled with a
+    /// number of its own takes one under the name without the number.
+    pub(crate) fn fresh_class(&mut self, name: &str) -> ClassId {
+        self.class_ids.fresh(name)
     }
 
     pub(crate) fn fresh_enum(&mut self) -> EnumId {
@@ -164,8 +259,24 @@ impl LoweringContext {
         id
     }
 
+    /// The class `name` denotes here: the one this scope declares when it is
+    /// registered under a scope-local key (`class_renames`), else the one
+    /// registered as `name`.
     pub(crate) fn lookup_class(&self, name: &str) -> Option<ClassId> {
-        self.classes_index.get(name).map(|&idx| self.classes[idx].1)
+        self.class_rename(name)
+            .and_then(|(key, _)| self.classes_index.get(key))
+            .or_else(|| self.classes_index.get(name))
+            .map(|&idx| self.classes[idx].1)
+    }
+
+    /// `name` is a module-level class or function declaration whose binding
+    /// some code assigns (13.15.2). Its value lives in a mutable module local
+    /// seeded with the declaration, and an export of the name is an export of
+    /// that binding (16.2.1.6.3 ResolveExport, 9.1.1.5.1 GetBindingValue):
+    /// importers read the local, never the declaration.
+    pub(crate) fn declaration_binding_is_written(&self, name: &str) -> bool {
+        self.assigned_bindings.module.contains(name)
+            && (self.module_class_decl_names.contains(name) || self.lookup_func(name).is_some())
     }
 
     /// A renamed class normally resolves statically. A per-evaluation or
@@ -176,19 +287,28 @@ impl LoweringContext {
             // from a closure lowered before the declaration.
             return self.assigned_bindings.module.contains(name)
                 && self.module_class_decl_names.contains(name)
-                && !self.class_renames.contains_key(name);
+                && self.class_rename(name).is_none();
         }
-        !self.class_renames.contains_key(name)
+        self.class_rename(name).is_none()
             || self
                 .per_evaluation_class_decls
                 .contains(&self.resolve_class_name(name))
     }
 
+    /// The `class_renames` entry in force for `name`. A class body's entry for the
+    /// class's own name ends where a nearer local takes the name
+    /// (`class C { m() { const C = Other; class D extends C {} } }`).
+    fn class_rename(&self, name: &str) -> Option<&(String, u32)> {
+        self.class_renames.get(name).filter(|(key, _)| {
+            self.nearest_class_inner_binding(name)
+                .is_none_or(|(class, shadowed)| !shadowed || class != Some(key.as_str()))
+        })
+    }
+
     /// Apply any active scope-local class-name alias (see `class_renames`).
     /// Identity for non-aliased names, so non-colliding classes are unaffected.
     pub(crate) fn resolve_class_name(&self, name: &str) -> String {
-        self.class_renames
-            .get(name)
+        self.class_rename(name)
             .map(|(registration_key, _)| registration_key.clone())
             .unwrap_or_else(|| name.to_string())
     }
@@ -199,17 +319,17 @@ impl LoweringContext {
     /// caller can restore exactly what it replaced — and `None` when no rename
     /// was needed.
     ///
-    /// #9466: the "already renamed" guard is per SCOPE, not per name: `class_renames`
+    /// #9466: the "already renamed" guard is per DECLARATION, not per name: `class_renames`
     /// inherits every enclosing body's aliases, so a name-keyed guard would register a
     /// NESTED body's class under the OUTER body's key.
-    /// Keying on `scope_key` (the declaring scope's source span) gives one alias per
-    /// scope, so a scope scanned twice (a function body: Phase-1.5, then `lower_block_stmt`)
+    /// Keying on the declared identifier's offset gives one alias per
+    /// scope, so a scope scanned twice (a function body: Phase-1.5, then `lower_block_stmt_scoped`)
     /// mints exactly once — while letting each nested scope mint its own.
     pub(crate) fn mint_class_rename(
         &mut self,
-        name: &str,
-        scope_key: u32,
+        ident: &swc_ecma_ast::Ident,
     ) -> Option<Option<(String, u32)>> {
+        let (name, declaration) = (ident.sym.as_str(), ident.span.lo.0);
         // A class that shadows a global built-in constructor (`function f() {
         // class MessageChannel {} }`) is scope-local too: registered under its
         // plain name, it captured every `new MessageChannel()` of the module,
@@ -219,8 +339,10 @@ impl LoweringContext {
         // is known to codegen by its binding name, so a scoped class kept
         // under that plain name took the import's constructor, fields and
         // methods (and the import took the scoped class's layout).
+        // A use of the name outside of the class's scope found the class too.
         if self.lookup_class(name).is_none()
-            && self.lookup_imported_func(name).is_none()
+            && !self.class_decls_named_outside.contains(&declaration)
+            && !self.names_import(name)
             && !super::expr_new_builtins::is_reified_global_builtin_constructor(name)
         {
             return None;
@@ -228,7 +350,7 @@ impl LoweringContext {
         if self
             .class_renames
             .get(name)
-            .is_some_and(|(_, key)| *key == scope_key)
+            .is_some_and(|(_, at)| *at == declaration)
         {
             return None;
         }
@@ -236,14 +358,26 @@ impl LoweringContext {
         self.next_class_rename_id += 1;
         Some(
             self.class_renames
-                .insert(name.to_string(), (unique, scope_key)),
+                .insert(name.to_string(), (unique, declaration)),
         )
     }
 
     /// Single-name entry point for the function-body Phase-1.5 class scans,
     /// which snapshot and restore the whole `class_renames` map themselves.
-    pub(crate) fn maybe_rename_colliding_class(&mut self, name: &str, scope_key: u32) {
-        let _ = self.mint_class_rename(name, scope_key);
+    pub(crate) fn maybe_rename_colliding_class(&mut self, ident: &swc_ecma_ast::Ident) {
+        let _ = self.mint_class_rename(ident);
+    }
+
+    /// Does the local `name` hold the renamed class `name` denotes here, whose
+    /// declaration an earlier closure forward-captured and is not lowered yet?
+    /// That cell keeps the source name, and reading it early throws.
+    pub(crate) fn renamed_class_has_forward_cell(&self, name: &str) -> bool {
+        self.class_renames
+            .get(name)
+            .is_some_and(|(_, declaration)| {
+                let cell = self.lexical_forward_decls.get(declaration).copied();
+                cell.is_some() && cell == self.lookup_local(name)
+            })
     }
 
     /// Is `name` a user-declared `interface`? Interfaces are not classes, so
@@ -304,6 +438,7 @@ impl LoweringContext {
         if let Some(fields) = self.class_field_names.get(class_name) {
             return Some(ClassFieldNames::Registered(fields));
         }
+        self.asked_classes.note(class_name);
         self.imported_class_fields
             .as_ref()?
             .get(class_name)
@@ -332,6 +467,7 @@ impl LoweringContext {
         if let Some(accessors) = self.class_accessor_names.get(class_name) {
             return Some(accessors);
         }
+        self.asked_classes.note(class_name);
         self.imported_class_accessors.as_ref()?.get(class_name)
     }
 
@@ -379,7 +515,10 @@ impl LoweringContext {
     ) -> Option<&Type> {
         let fields = match self.class_field_types.get(class_name) {
             Some(fields) => fields,
-            None => self.imported_class_fields.as_ref()?.get(class_name)?,
+            None => {
+                self.asked_classes.note(class_name);
+                self.imported_class_fields.as_ref()?.get(class_name)?
+            }
         };
         fields
             .iter()
@@ -476,11 +615,7 @@ impl LoweringContext {
                 _ => break,
             }
         }
-        if cur != name {
-            Some(cur)
-        } else {
-            None
-        }
+        if cur != name { Some(cur) } else { None }
     }
 
     pub(crate) fn register_class_statics(
@@ -509,6 +644,14 @@ impl LoweringContext {
     /// innermost class (current, then enclosing) whose own name is `name`,
     /// unless a local declared inside that class scope shadows it.
     pub(crate) fn resolve_class_inner_binding(&self, name: &str) -> Option<String> {
+        self.nearest_class_inner_binding(name)
+            .filter(|(_, shadowed)| !shadowed)
+            .and_then(|(class, _)| class.map(str::to_string))
+    }
+
+    /// The registration key of the innermost class whose own name is `name`, and
+    /// whether a local declared inside that class shadows the name here.
+    fn nearest_class_inner_binding(&self, name: &str) -> Option<(Option<&str>, bool)> {
         let current = (
             self.current_class_inner_name.as_deref(),
             self.current_class.as_deref(),
@@ -526,10 +669,7 @@ impl LoweringContext {
             .local_decl_scope_depth(name)
             .zip(class_depth)
             .is_some_and(|(local_depth, class_depth)| local_depth > class_depth);
-        if shadowed_by_nearer_local {
-            return None;
-        }
-        class.map(str::to_string)
+        Some((class, shadowed_by_nearer_local))
     }
 
     /// Enter a class scope: the class being lowered so far (if it has an inner
@@ -545,7 +685,23 @@ impl LoweringContext {
             self.enclosing_class_inner_names
                 .push((inner.clone(), class.clone(), depth));
         }
+        if let Some(entered) = self.current_class.clone() {
+            self.note_in_class_bodies(&entered);
+        }
         len
+    }
+
+    /// Notes `member`, a class or the id of a function that becomes one of the
+    /// module, as written in the body of each class whose own name it can see.
+    pub(crate) fn note_in_class_bodies(&mut self, member: &str) {
+        let enclosing = self.enclosing_class_inner_names.iter();
+        let current = self.current_class_inner_name.as_ref();
+        let current = current.and(self.current_class.as_ref());
+        let classes = enclosing.map(|(_, class, _)| class).chain(current);
+        let classes: Vec<String> = classes.cloned().collect();
+        if !classes.is_empty() {
+            self.class_bodies.insert(member.to_string(), classes);
+        }
     }
 
     /// The compiler-private self-binding local `name` resolves to while a
@@ -567,13 +723,19 @@ impl LoweringContext {
     /// `StaticFieldSet` / `StaticFieldGet`? Not when `ident` is a per-evaluation class's
     /// self-binding, and not for a class declaration lowered per evaluation at
     /// all: that class's statics are own properties of each evaluated class
-    /// object, which is what every read of the binding sees.
+    /// object, which is what every read of the binding sees. Nor when `ident` is
+    /// a local not known to hold the class: the binding of a class expression
+    /// is in its dead zone while the class's body runs its static elements.
     pub(crate) fn static_field_access_targets_template(
         &self,
         ident: &str,
         resolved_class: &str,
     ) -> bool {
-        self.resolve_class_self_binding(ident).is_none()
+        let holds_class = self.lookup_local(ident).is_none_or(|local| {
+            self.inferred_class_bindings.class_key_for(local, ident) == Some(resolved_class)
+        });
+        holds_class
+            && self.resolve_class_self_binding(ident).is_none()
             && !self.per_evaluation_class_decls.contains(resolved_class)
     }
 
@@ -610,6 +772,22 @@ impl LoweringContext {
             .iter()
             .find(|(n, _, _)| n == name)
             .map(|(_, id, members)| (*id, members.as_slice()))
+    }
+
+    /// The enum a reference to `name` reads. The enum table is flat: a nearer
+    /// parameter or local hides the enum, and once a block's enum leaves scope
+    /// with its local, an import of the same name is the binding again.
+    /// `perry/ui` enums are themselves imports.
+    pub(crate) fn enum_in_scope(&self, name: &str) -> Option<(EnumId, &[(String, EnumValue)])> {
+        let found = self.lookup_enum(name)?;
+        let is_the_binding = match self.lookup_local(name) {
+            Some(id) => self.enum_locals.contains(&id),
+            None => {
+                !self.import_declaration_names.contains(name)
+                    || matches!(self.lookup_native_module(name), Some(("perry/ui", _)))
+            }
+        };
+        is_the_binding.then_some(found)
     }
 
     pub(crate) fn lookup_enum_member(
@@ -680,12 +858,10 @@ impl LoweringContext {
             .catch_param_scopes
             .iter()
             .any(|scope| scope.contains(name))
+            && let Some(id) = self.lookup_local(name)
+            && !self.var_hoisted_ids.contains(&id)
         {
-            if let Some(id) = self.lookup_local(name) {
-                if !self.var_hoisted_ids.contains(&id) {
-                    return id;
-                }
-            }
+            return id;
         }
         self.var_binding(name, ty)
     }
@@ -729,6 +905,9 @@ impl LoweringContext {
     pub(crate) fn record_local_source_span(&mut self, id: LocalId, span: swc_common::Span) {
         if span.lo.0 == 0 || span.hi.0 <= span.lo.0 {
             return;
+        }
+        if self.assigned_bindings.mixed_at.contains(&span.lo.0) {
+            self.mixed_class_locals.insert(id);
         }
         self.local_source_spans
             .entry(id)
@@ -779,6 +958,13 @@ impl LoweringContext {
         self.proxy_local_ids.insert(id);
     }
 
+    /// Record that `id` is initialized with `new Map(..)`, if `init` is one.
+    pub(crate) fn note_new_map_local(&mut self, id: LocalId, init: Option<&swc_ecma_ast::Expr>) {
+        if let Some(ty) = init.and_then(|e| super::for_head::new_map_type(self, e)) {
+            self.new_map_locals.insert(id, ty);
+        }
+    }
+
     /// Is a bare `name` at THIS point in the lowering a proxy receiver?
     ///
     /// #7775: the answer is keyed on the resolved binding, not the spelling.
@@ -794,10 +980,11 @@ impl LoweringContext {
     /// and is still scope-blind. That arm is kept because dropping it would
     /// regress genuine proxies reached through those paths.
     pub(crate) fn is_proxy_local(&self, name: &str) -> bool {
-        match self.lookup_local(name) {
-            Some(id) => self.proxy_local_ids.contains(&id),
-            None => self.proxy_locals.contains(name),
+        if self.lookup_local(name).is_none() {
+            return self.proxy_locals.contains(name);
         }
+        self.single_class_local(name)
+            .is_some_and(|id| self.proxy_local_ids.contains(&id))
     }
 
     /// Like `lookup_local`, but only searches locals defined in the CURRENT
@@ -909,9 +1096,9 @@ impl LoweringContext {
     }
 
     pub(crate) fn active_with_envs_for_ident(&self, name: &str) -> Vec<LocalId> {
-        // A sloppy implicit global minted by a with-set fallback is pushed
-        // where the assignment was lowered, but it is a global binding: the
-        // object environments still come first for it.
+        // A sloppy implicit global is pushed where the assignment was lowered,
+        // but it is a global binding: the object environments still come first
+        // for it.
         let nearest_local_index = self.lookup_local_index(name).filter(|_| {
             !self
                 .lookup_local(name)
@@ -930,8 +1117,18 @@ impl LoweringContext {
     pub(crate) fn shadows_unqualified_global(&self, name: &str) -> bool {
         self.lookup_local(name).is_some()
             || self.lookup_func(name).is_some()
-            || self.lookup_imported_func(name).is_some()
+            || self.imported_functions_index.contains_key(name)
+            || self.class_rename(name).is_some()
             || self.lookup_class(name).is_some()
+    }
+
+    /// Is the local `local` typed as the builtin class `class`? A type holds
+    /// only a name, and a class, import or function that binds the name in the
+    /// program is what the name means.
+    pub(crate) fn local_is_builtin_instance(&self, local: &str, class: &str) -> bool {
+        matches!(self.lookup_local_type(local), Some(Type::Named(name)) if name == class)
+            && !self.shadows_unqualified_global(class)
+            && !self.holds_mixed_classes(local)
     }
 
     pub(crate) fn lookup_local_type(&self, name: &str) -> Option<&Type> {
@@ -1074,7 +1271,7 @@ impl LoweringContext {
             h = h.wrapping_mul(0x100000001b3);
         }
         let class_name = format!("__AnonShape_{:016x}", h);
-        let class_id = self.fresh_class();
+        let class_id = self.fresh_class(&class_name);
 
         // Fields have `init: None` — each literal's values are passed as
         // positional constructor args, so the class stays shape-only (no
@@ -1083,7 +1280,7 @@ impl LoweringContext {
         let fields: Vec<ClassField> = field_shapes
             .iter()
             .map(|(name, ty)| ClassField {
-                byte_offset: byte_offset,
+                byte_offset,
                 origin: crate::ClassFieldOrigin::Definition,
                 name: name.clone(),
                 key_expr: None,
@@ -1106,13 +1303,14 @@ impl LoweringContext {
         for (name, ty) in field_shapes {
             let param_id = self.fresh_local();
             ctor_params.push(Param {
-                byte_offset: byte_offset,
+                byte_offset,
                 id: param_id,
                 name: name.clone(),
                 ty: ty.clone(),
                 default: None,
                 decorators: Vec::new(),
                 is_rest: false,
+                optional: false,
                 arguments_object: None,
             });
             ctor_body.push(Stmt::Expr(Expr::PropertySet {
@@ -1124,7 +1322,7 @@ impl LoweringContext {
             }));
         }
         let constructor = Function {
-            byte_offset: byte_offset,
+            byte_offset,
             id: self.fresh_func(),
             name: "constructor".to_string(),
             type_params: Vec::new(),
@@ -1211,11 +1409,11 @@ impl LoweringContext {
             crate::DECLARED_KEYS_OBJECT_CLASS_PREFIX
         };
         let class_name = format!("{prefix}{h:016x}");
-        let class_id = self.fresh_class();
+        let class_id = self.fresh_class(&class_name);
         let fields: Vec<ClassField> = keys
             .iter()
             .map(|name| ClassField {
-                byte_offset: byte_offset,
+                byte_offset,
                 origin: crate::ClassFieldOrigin::Declared,
                 name: name.clone(),
                 key_expr: None,
@@ -1266,21 +1464,17 @@ impl LoweringContext {
             .map(|(name, _)| name.as_str())
     }
 
-    pub(crate) fn lookup_func_defaults(
-        &self,
-        func_id: FuncId,
-    ) -> Option<(&[Option<Expr>], &[LocalId], Option<usize>, bool)> {
-        self.func_defaults
-            .iter()
-            .find(|(id, _, _, _, _)| *id == func_id)
-            .map(|(_, defaults, param_ids, rest_idx, has_synth_args)| {
-                (
-                    defaults.as_slice(),
-                    param_ids.as_slice(),
-                    *rest_idx,
-                    *has_synth_args,
-                )
-            })
+    pub(crate) fn record_func_defaults(&mut self, func: FuncId, params: &[Param]) {
+        self.func_defaults.push(FuncDefaults {
+            func,
+            defaults: params.iter().map(|p| p.default.clone()).collect(),
+            rest_idx: params.iter().position(|p| p.is_rest),
+            has_synthetic_arguments: params.last().is_some_and(|p| p.arguments_object.is_some()),
+        });
+    }
+
+    pub(crate) fn lookup_func_defaults(&self, func_id: FuncId) -> Option<&FuncDefaults> {
+        self.func_defaults.iter().find(|f| f.func == func_id)
     }
 
     /// True when `name` reads the global `WebSocket` (Perry's native client,
@@ -1298,6 +1492,7 @@ impl LoweringContext {
     pub(crate) fn lookup_imported_func(&self, name: &str) -> Option<&str> {
         self.imported_functions_index
             .get(name)
+            .filter(|_| !self.import_is_shadowed(name))
             .map(|&idx| self.imported_functions[idx].1.as_str())
     }
 
@@ -1326,15 +1521,26 @@ impl LoweringContext {
         self.builtin_named_imports
             .iter()
             .find(|(local, _, _)| local == name)
+            .filter(|_| !self.import_is_shadowed(name))
             .map(|(_, module, exported)| (module.as_str(), exported.as_str()))
     }
 
+    /// Every overload of `name` adds its types to the first one's, which are
+    /// those a call is lowered by.
     pub(crate) fn register_extern_func_types(
         &mut self,
         name: String,
         param_types: Vec<Type>,
         return_type: Type,
     ) {
+        if let Some((_, first, _)) = self.extern_func_types.iter_mut().find(|f| f.0 == name) {
+            for (at, first) in first.iter_mut().enumerate() {
+                let other = param_types.get(at).cloned().unwrap_or(Type::Void);
+                if *first != other {
+                    *first = Type::Union(vec![first.clone(), other]);
+                }
+            }
+        }
         self.extern_func_types
             .push((name, param_types, return_type));
     }
@@ -1369,6 +1575,28 @@ impl LoweringContext {
             .push((local_name, module_name, method_name));
     }
 
+    /// `name` is bound by an import (or a native `require`) somewhere in the
+    /// module, whether or not a nearer binding hides it here. A class that
+    /// takes such a name needs its own registration key: codegen and the class
+    /// table know the import by that name.
+    pub(crate) fn names_import(&self, name: &str) -> bool {
+        self.import_declaration_names.contains(name)
+            || self.imported_functions_index.contains_key(name)
+            || self.native_modules_index.contains_key(name)
+    }
+
+    /// A declaration nearer than the module scope hides the import `name`. An
+    /// `import` binds at module scope, where redeclaring it is an early error,
+    /// so any class, function or local in scope is the nearer one. A `require`
+    /// binding has its own scope, which `module_shadow_stack` tracks.
+    fn import_is_shadowed(&self, name: &str) -> bool {
+        self.import_declaration_names.contains(name)
+            && (self.class_rename(name).is_some()
+                || self.resolve_class_inner_binding(name).is_some()
+                || self.lookup_func(name).is_some()
+                || self.lookup_local(name).is_some())
+    }
+
     pub(crate) fn lookup_native_module(&self, name: &str) -> Option<(&str, Option<&str>)> {
         // #wall5: a local binding (function parameter / `const`) named the same
         // as a registered native module (`url`, `util`, `path`, …) SHADOWS that
@@ -1382,10 +1610,27 @@ impl LoweringContext {
         if self.module_shadow_stack.iter().any(|n| n == name) {
             return None;
         }
-        self.native_modules_index.get(name).map(|&idx| {
+        let index = self.native_modules_index.get(name);
+        let visible = index.filter(|_| !self.import_is_shadowed(name));
+        visible.map(|&idx| {
             let (_, m, method) = &self.native_modules[idx];
             (m.as_str(), method.as_ref().map(|s| s.as_str()))
         })
+    }
+
+    /// The `node:crypto` constructor `name` was imported as, when its instances
+    /// are native handles whose members resolve at run time. Tagging one as a
+    /// typed native instance sends its calls to table rows that do not exist.
+    pub(crate) fn crypto_handle_constructor(&self, name: &str) -> Option<&str> {
+        match self.lookup_native_module(name) {
+            Some(("crypto" | "node:crypto", Some(export)))
+                if perry_dispatch::native_callable_exports::CRYPTO_HANDLE_CONSTRUCTORS
+                    .contains(&export) =>
+            {
+                Some(export)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn register_native_profile_type_alias(
@@ -1399,11 +1644,11 @@ impl LoweringContext {
             "u8" | "byte" => "PerryU8",
             "u16" => "PerryU16",
             "u32" => "PerryU32",
-            "u64" => "PerryU64",
+            "u64" => "PerryBigU64",
             "usize" => "PerryUSize",
             "isize" => "PerryISize",
             "i32" => "PerryI32",
-            "i64" => "PerryI64",
+            "i64" => "PerryBigI64",
             "f32" => "PerryF32",
             "f64" => "PerryF64",
             "pod" => "PerryPod",
@@ -1427,7 +1672,10 @@ impl LoweringContext {
     /// `truncate_module_shadow` at scope exit. Parallel to
     /// `shadow_native_instance_if_present`.
     pub(crate) fn shadow_native_module_if_present(&mut self, name: &str) {
-        if self.native_modules_index.contains_key(name) {
+        // `import_is_shadowed` resolves an `import` against the live scopes.
+        if self.native_modules_index.contains_key(name)
+            && !self.import_declaration_names.contains(name)
+        {
             self.module_shadow_stack.push(name.to_string());
         }
     }
@@ -1446,13 +1694,14 @@ impl LoweringContext {
     pub(crate) fn lookup_builtin_module_alias(&self, name: &str) -> Option<&str> {
         self.builtin_module_aliases_index
             .get(name)
+            .filter(|_| !self.import_is_shadowed(name))
             .map(|&idx| self.builtin_module_aliases[idx].1.as_str())
     }
 
     /// Does `name` denote `module` as a builtin namespace at this point?
     ///
     /// Canonical names such as `fs` and `path` are accepted for the historical
-    /// implicit-namespace lowering when no ordinary local shadows them. Imports
+    /// implicit-namespace lowering when no ordinary binding shadows them. Imports
     /// may use any registered alias; the native-module shadow stack records
     /// when an inner local masks one of those aliases.
     ///
@@ -1468,26 +1717,36 @@ impl LoweringContext {
     pub(crate) fn is_builtin_module_namespace(&self, name: &str, module: &str) -> bool {
         let alias_matches = self.lookup_builtin_module_alias(name) == Some(module)
             && !self.module_shadow_stack.iter().any(|shadow| shadow == name);
-        alias_matches
-            || (name == module
-                && self.lookup_local(name).is_none()
-                && self.lookup_imported_func(name).is_none())
+        alias_matches || (name == module && !self.shadows_unqualified_global(name))
     }
 
-    /// #1750: record `const w = <root>.win32` / `.posix` so that later
-    /// `w.<method>(...)` calls dispatch like `path.<sub>.<method>(...)`. The
-    /// root identifier is stored unresolved (imports aren't processed yet at
-    /// pre-scan time); the `path` check happens when the call is lowered.
-    pub(crate) fn register_subns_path_alias(&mut self, local: String, root: String, sub: String) {
-        self.subns_path_aliases.insert(local, (root, sub));
-    }
-
-    /// Look up a local recorded by `register_subns_path_alias`, returning
-    /// `(root_identifier_name, sub_namespace)`.
+    /// The `path` sub-namespace `name` was declared as (`const w = path.win32`):
+    /// `(root identifier name, sub-namespace)`. The root is stored unresolved,
+    /// because the pre-scan runs before the imports are registered (#1750).
     pub(crate) fn lookup_subns_path_alias(&self, name: &str) -> Option<(&str, &str)> {
         self.subns_path_aliases
-            .get(name)
+            .get(&self.declaration_position(name)?)
             .map(|(root, sub)| (root.as_str(), sub.as_str()))
+    }
+
+    /// `name` denotes a binding declared `= new WeakRef(...)`.
+    pub(crate) fn is_weakref_local(&self, name: &str) -> bool {
+        self.declaration_position(name)
+            .is_some_and(|at| self.weakref_locals.contains(&at))
+    }
+
+    /// `name` denotes a binding declared `= new FinalizationRegistry(...)`.
+    pub(crate) fn is_finreg_local(&self, name: &str) -> bool {
+        self.declaration_position(name)
+            .is_some_and(|at| self.finreg_locals.contains(&at))
+    }
+
+    /// Where the binding `name` denotes here is declared. A fact the pre-scan
+    /// of the module finds about a declarator is stored by this position,
+    /// because a name alone can denote another binding.
+    fn declaration_position(&self, name: &str) -> Option<u32> {
+        let id = self.single_class_local(name)?;
+        self.local_source_spans.get(&id).map(|span| span.start)
     }
 
     /// Register `local_name` as a native instance of `module_name`/`class_name`.
@@ -1507,9 +1766,6 @@ impl LoweringContext {
             return false;
         }
 
-        if crate::is_bs3_owner(&module_name) {
-            return false;
-        }
         nativeinst_registry_diag("register", &local_name, &module_name, &class_name);
         // #5137: if the user opted this package into `perry.compilePackages`,
         // its real npm source is being compiled and the binding resolves to
@@ -1535,53 +1791,75 @@ impl LoweringContext {
             return false;
         }
         // Push the new index onto this name's shadow stack (innermost last).
-        let idx = self.native_instances.len();
-        self.native_instances_index
-            .entry(local_name.clone())
-            .or_default()
-            .push(idx);
-        self.native_instances
-            .push((local_name, module_name, class_name));
+        self.push_native_instance_tag(local_name, module_name, class_name);
         true
     }
 
-    /// Shadow any prior native-instance tag for `local_name` by pushing a
-    /// tombstone (empty module). `native_instances` is module-global and
-    /// last-match-wins, so without this a fresh binding of a name that an
-    /// unrelated `new FormData()`/`new Response()`/etc. earlier registered
-    /// (e.g. a minified bundle reusing the local `i`) would inherit the stale
-    /// native tag — routing a plain `i.exports` read through FormData's native
-    /// method dispatch (→ 0) instead of an ordinary property read. A real
-    /// native binding re-registers AFTER this tombstone, so last-match-wins
-    /// keeps the correct tag. (Next.js app-page-turbo `require` fix.)
-    pub(crate) fn shadow_native_instance(&mut self, local_name: String) {
-        self.native_instances
-            .push((local_name, String::new(), String::new()));
+    fn push_native_instance_tag(&mut self, name: String, module: String, class: String) {
+        let owner = self.tag_owner(&name);
+        self.native_instances_index
+            .entry(name.clone())
+            .or_default()
+            .push(self.native_instances.len());
+        self.native_instances.push(NativeInstanceTag {
+            name,
+            module,
+            class,
+            owner,
+        });
     }
 
-    /// Tombstone a stale native-instance tag for `name` ONLY if one is currently
-    /// live, so a fresh binding (var-decl OR function parameter) of that name
-    /// shadows it. A function PARAMETER named the same as a leaked native
-    /// instance (e.g. a minified `function(e){…}` whose `e` collides with an
-    /// earlier `e = new Response()` in another factory) must NOT route
-    /// `e.<method>` through the stale native dispatch — that folds named reads to
-    /// 0 (the same class as the Fragment `i.exports` wall, but for params: in
-    /// the Next.js app-page bundle superstruct's `enums(e){ e.map(…).join() }`
-    /// saw `e.map`/`e.length`/`e.constructor` all read 0 while `e[0]` and
-    /// `Array.prototype.map.call(e)` worked → `(number).join is not a function`).
+    pub(super) fn tag_owner(&self, name: &str) -> TagOwner {
+        self.lookup_local(name)
+            .map_or(TagOwner::Global, TagOwner::Local)
+    }
+
+    /// The local `name` denotes here, when a fact about one of its values holds
+    /// for all of them. Each table of such facts is read through this.
+    pub(crate) fn single_class_local(&self, name: &str) -> Option<LocalId> {
+        self.lookup_local(name)
+            .filter(|id| !self.mixed_class_locals.contains(id))
+    }
+
+    /// The variable `name` denotes here can hold values of other classes than
+    /// the one a tag names.
+    pub(crate) fn holds_mixed_classes(&self, name: &str) -> bool {
+        match self.lookup_local(name) {
+            Some(id) => self.mixed_class_locals.contains(&id),
+            None => self.assigned_bindings.mixed_globals.contains(name),
+        }
+    }
+
+    /// Give the tags of `name` pushed since `mark` to the binding `id`. A
+    /// declarator tags its name before the binding exists, when the name still
+    /// denotes an outer one.
+    pub(crate) fn bind_native_instance_tags(&mut self, mark: usize, name: &str, id: LocalId) {
+        for tag in self.native_instances.iter_mut().skip(mark) {
+            if tag.name == name {
+                tag.owner = TagOwner::Local(id);
+            }
+        }
+    }
+
+    /// Drop the native-instance tag of the binding `local_name` denotes, by a
+    /// tombstone (empty module): `var i = new FormData()` followed by
+    /// `var i = {}` writes the same binding, which a later read must not route
+    /// through FormData's methods.
+    pub(crate) fn shadow_native_instance(&mut self, local_name: String) {
+        self.push_native_instance_tag(local_name, String::new(), String::new());
+    }
+
+    /// For a binding of `name` that was just made or written: claims the tag a
+    /// pre-scan left for this callback parameter, and otherwise drops the tag an
+    /// earlier declarator of the same `var` left.
     pub(crate) fn shadow_native_instance_if_present(&mut self, name: &str) {
-        // A pre-scan registered this exact param name as a native instance for
-        // the callback now being lowered (e.g. `res` for a request handler).
-        // That tag is the FRESH, intended one — the
-        // param IS the native instance — so its own param binding must NOT
-        // tombstone it. One-shot: consume the protection so a later, unrelated
-        // param of the same name still shadows a genuinely stale tag.
-        // Consume only when this binding is at the depth the pre-scan anchored
-        // the protection to (the callback's own param scope). A same-named
-        // binding at any other depth must NOT consume it; `exit_scope` drops a
-        // never-consumed entry when the callback scope unwinds.
+        // `exit_scope` drops a protection whose parameter never came.
         if self.prescan_protected_native_params.get(name).copied() == Some(self.scope_depth) {
             self.prescan_protected_native_params.remove(name);
+            let owner = self.tag_owner(name);
+            if let Some(tag) = self.last_native_instance_tag_mut(name) {
+                tag.owner = owner;
+            }
             return;
         }
         if self.lookup_native_instance(name).is_some() {
@@ -1589,17 +1867,33 @@ impl LoweringContext {
         }
     }
 
-    /// Mark `name` as a pre-scan-designated native-instance param so the very
-    /// next `shadow_native_instance_if_present(name)` (the callback's own param
-    /// binding) skips tombstoning it. The pre-scan runs in the CALLER's scope,
-    /// one level above the callback, so anchor to `scope_depth + 1` (the
-    /// callback's param scope): the consume matches at exactly that depth, and a
-    /// never-consumed entry is dropped when the callback scope exits — it can't
-    /// linger into the caller scope and shadow a later, unrelated same-named
-    /// binding. See `prescan_protected_native_params`.
+    /// Keep the tag a pre-scan just pushed for the callback parameter `name`
+    /// until that parameter claims it (`shadow_native_instance_if_present`).
+    /// Until then it belongs to no binding, so an outer `name` in the other
+    /// arguments of the call does not read it. The pre-scan runs in the
+    /// caller's scope, one level above the parameter's.
     pub(crate) fn protect_native_param(&mut self, name: String) {
+        if let Some(tag) = self.last_native_instance_tag_mut(&name) {
+            tag.owner = TagOwner::PendingParam;
+        }
         self.prescan_protected_native_params
             .insert(name, self.scope_depth + 1);
+    }
+
+    fn last_native_instance_tag_mut(&mut self, name: &str) -> Option<&mut NativeInstanceTag> {
+        let &idx = self.native_instances_index.get(name)?.last()?;
+        self.native_instances.get_mut(idx)
+    }
+
+    /// The tag of the binding `id`, if its last declarator left one.
+    pub(crate) fn native_instance_tag_of(&self, id: LocalId) -> Option<&NativeInstanceTag> {
+        if self.mixed_class_locals.contains(&id) {
+            return None;
+        }
+        self.native_instances
+            .iter()
+            .rfind(|tag| tag.owner == TagOwner::Local(id))
+            .filter(|tag| !tag.module.is_empty())
     }
 
     /// Truncate `native_instances` back to `mark`, keeping the
@@ -1635,10 +1929,10 @@ impl LoweringContext {
     /// (resolution requires an actual perry/ui import).
     pub(crate) fn resolve_perry_ui_widget_type(&self, type_name: &str) -> Option<String> {
         // Value import: `import { Canvas } from "perry/ui"`.
-        if let Some(("perry/ui", Some(widget))) = self.lookup_native_module(type_name) {
-            if perry_ui_handle_widget(widget) {
-                return Some(widget.to_string());
-            }
+        if let Some(("perry/ui", Some(widget))) = self.lookup_native_module(type_name)
+            && perry_ui_handle_widget(widget)
+        {
+            return Some(widget.to_string());
         }
         // Type-only import, possibly aliased: `import { type Canvas as CanvasType }`.
         self.ui_widget_type_aliases.get(type_name).cloned()
@@ -1653,51 +1947,31 @@ impl LoweringContext {
             matches!((module, class), ("module", "Module") | ("repl", _))
         }
 
-        // Tombstone shadowing (see `shadow_native_instance`): if the most
-        // recent `native_instances` entry for `name` is a tombstone (empty
-        // module), this binding deliberately shadows any older native tag of
-        // the same name — resolve to no native instance so the read/call
-        // lowers as an ordinary property access.
-        if let Some((_, module, _)) = self
-            .native_instances
-            .iter()
-            .rev()
-            .find(|(n, _, _)| n == name)
-        {
-            if module.is_empty() {
-                return None;
-            }
+        // A tag belongs to the binding it was made for, never to the spelling:
+        // a sibling block, a loop head or a parameter can reuse the name for an
+        // object of another class.
+        if self.holds_mixed_classes(name) {
+            return None;
         }
-
-        // Issue #1132 — walk the scoped instances back-to-front so a
-        // later (inner-scope) registration shadows an earlier
-        // (outer-scope) one with the same name. `native_instances` is
-        // a push-only Vec ordered by registration; an inner arrow
-        // callback that re-binds a name already tagged by an outer
-        // callback (the classic `createServer((req, res) => httpGet(…,
-        // (res) => …))` shape) pushes its tag AFTER the outer one, so
-        // last-match-wins is the correct lexical-shadowing direction.
-        // (Pre-fix this was `.iter().find()` — first-match — so the
-        // inner `res` always resolved to the outer `("http",
-        // "ServerResponse")` tag and `res.on('data')` misrouted
-        // through ServerResponse dispatch instead of IncomingMessage.)
-        //
-        // Indexed (#5271): `native_instances_index[name]` is the shadow stack
-        // of indices for this name, innermost (last) on top — so the top index
-        // is exactly the entry the old `.rev().find()` would have selected.
-        // The `exposes_plain_object_fields` filter is then applied to THAT
-        // entry only (matching `.find().filter()`, which never falls through to
-        // an earlier match when the top one is filtered out).
-        self.native_instances_index
-            .get(name)
-            .and_then(|stack| stack.last())
-            .map(|&idx| &self.native_instances[idx])
+        let binding = self.lookup_local(name);
+        let owner = self.tag_owner(name);
+        let tag = self.native_instances_index.get(name).and_then(|stack| {
+            stack
+                .iter()
+                .rev()
+                .map(|&idx| &self.native_instances[idx])
+                .find(|tag| tag.owner == owner)
+        });
+        if tag.is_some_and(|tag| tag.module.is_empty()) {
+            return None;
+        }
+        tag
             // `node:repl` constructors allocate real heap objects/errors with
             // bound methods; routing them through handle-dispatch native
             // getters turns ordinary fields like `Recoverable.err` into
             // zero-arg FFI calls.
-            .filter(|(_, module, class)| !exposes_plain_object_fields(module, class))
-            .map(|(_, module, class)| (module.as_str(), class.as_str()))
+            .filter(|tag| !exposes_plain_object_fields(&tag.module, &tag.class))
+            .map(|tag| (tag.module.as_str(), tag.class.as_str()))
             .or_else(|| {
                 // #9847/#9858: assignment-derived native tags use the
                 // RESOLVED binding, not the spelling. Consulted before the
@@ -1713,24 +1987,17 @@ impl LoweringContext {
                 if self.local_id_native_instances.is_empty() {
                     return None;
                 }
-                let id = self.lookup_local(name)?;
                 self.local_id_native_instances
-                    .get(&id)
+                    .get(&binding?)
                     .filter(|(module, class)| !exposes_plain_object_fields(module, class))
                     .map(|(module, class)| (module.as_str(), class.as_str()))
             })
             .or_else(|| {
-                // Check module-level instances (survive scope exits).
-                // Same last-match-wins rule for consistency — the index stores
-                // the LAST pushed entry per name.
-                //
-                // #9847 KNOWN HOLE, stated plainly (the same one #7775 left for
-                // proxies): a receiver that resolves to NO local — a bare
-                // global, or a module-level binding referenced from a function
-                // body lowered before that binding was pre-registered — is
-                // still answered by spelling alone. That arm is kept because
-                // dropping it would regress the genuine cross-function handles
-                // that reach the lowering only through a name.
+                // A name that resolves to no local: an undeclared global a
+                // function assigned a handle to.
+                if binding.is_some() {
+                    return None;
+                }
                 self.module_native_instances_index
                     .get(name)
                     .map(|&idx| &self.module_native_instances[idx])
@@ -1763,12 +2030,14 @@ impl LoweringContext {
         self.func_return_native_instances.push(entry);
     }
 
-    /// Push a module-level native instance (module-scoped, never truncated)
-    /// and update its perf index. `lookup_native_instance`'s fallback arm
-    /// scans these in reverse (last-match-wins), so the index stores the LAST
-    /// pushed entry per name (overwrite).
+    /// Tag `entry.0` for the whole module, past the scope exits that drop a
+    /// scoped tag: by its binding, or by its name when it has none.
     pub(crate) fn push_module_native_instance(&mut self, entry: (String, String, String)) {
         nativeinst_registry_diag("push_module", &entry.0, &entry.1, &entry.2);
+        if let Some(id) = self.lookup_local(&entry.0) {
+            self.register_local_id_native_instance(id, entry.1, entry.2);
+            return;
+        }
         let idx = self.module_native_instances.len();
         self.module_native_instances_index
             .insert(entry.0.clone(), idx);
@@ -1933,6 +2202,15 @@ impl LoweringContext {
             }
         }
         self.functions.truncate(mark);
+    }
+
+    /// Whether the code being lowered runs at most once: module code outside
+    /// every function, class, block and loop. `false` says nothing.
+    pub(crate) fn runs_once(&self) -> bool {
+        self.scope_depth == 0
+            && self.inside_block_scope == 0
+            && self.current_class_scope_depth.is_none()
+            && !self.in_module_loop
     }
 
     /// Enter a nested block scope for `{ ... }`, `if`/`else`, loop body, etc.

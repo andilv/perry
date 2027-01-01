@@ -5,10 +5,10 @@ use crate::regex::perex_owner::{BuildError, GcProgram, HeapSubject};
 use perex::binding::{
     BoundProgram, BoundResources, BoundSubject, ImmutableProgram, ImmutableSubject, Subject,
 };
-use perex::compiler::{prepare, CompileError, Node, Range};
+use perex::compiler::{CompileError, Node, Range, prepare};
 use perex::executor::{Frame, Progress, Scratch, Search, Undo};
 use perex::input::Input;
-use perex::{span::Span, Budget};
+use perex::{Budget, span::Span};
 
 fn compile<'a>(scope: &'a RuntimeHandleScope, pattern: &str, flags: &str) -> GcProgram<'a> {
     let mut nodes = vec![Node::default(); 256];
@@ -34,7 +34,6 @@ fn perex_program_survives_only_through_a_moving_regexp_edge() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     register_runtime_handle_root_scanner_for_tests();
     crate::gc::register_realm_prototype_scanners_for_tests();
     let scope = RuntimeHandleScope::new();
@@ -62,19 +61,22 @@ fn perex_program_survives_only_through_a_moving_regexp_edge() {
     }
     // No independent program root survives here. Omitting the RegExp edge
     // from the layout visitor must make this test fail.
-    let cycles = copying_minor_cycles();
+    let cycles = crate::gc::collections_run();
     gc_collect_minor();
-    assert!(copying_minor_cycles() > cycles);
-    assert_ne!(
-        receiver_before,
-        handle_address::<crate::regex::RegExpHeader>(&receiver)
+    assert!(crate::gc::collections_run() > cycles);
+    assert!(
+        crate::gc::kept_in_place(
+            receiver_before,
+            handle_address::<crate::regex::RegExpHeader>(&receiver)
+        ),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
     );
     let program_after = receiver.with_const_ptr::<crate::regex::RegExpHeader, _>(|r| unsafe {
         (*crate::regex::regexp_data_ptr(r)).perex_program as usize
     });
-    assert_ne!(
-        program_before, program_after,
-        "the program itself must move"
+    assert!(
+        crate::gc::kept_in_place(program_before, program_after),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
     );
     assert!(heap_objects().contains(&program_after));
     let program = unsafe { GcProgram::from_receiver(&scope, &receiver).unwrap() };
@@ -90,7 +92,6 @@ fn perex_search_reborrows_relocated_original_wtf8_during_every_pause() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     register_runtime_handle_root_scanner_for_tests();
     let scope = RuntimeHandleScope::new();
     let program = bound_program(compile(&scope, r"(?<letter>a)(😀|\ud800)", "u"));
@@ -106,10 +107,7 @@ fn perex_search_reborrows_relocated_original_wtf8_during_every_pause() {
             let Subject::Wtf8(view) = subject else {
                 panic!("must borrow original bytes")
             };
-            assert_eq!(
-                view.as_ptr(),
-                crate::string::string_data(subject_ptr) as *const u8
-            );
+            assert_eq!(view.as_ptr(), crate::string::string_data(subject_ptr));
             assert_eq!(view, bytes);
         })
         .unwrap();
@@ -134,7 +132,7 @@ fn perex_search_reborrows_relocated_original_wtf8_during_every_pause() {
         Budget::new(100_000),
     )
     .unwrap();
-    let cycles = copying_minor_cycles();
+    let cycles = crate::gc::collections_run();
     let mut pauses = 0;
     loop {
         match search.advance(1).unwrap() {
@@ -155,10 +153,13 @@ fn perex_search_reborrows_relocated_original_wtf8_during_every_pause() {
             Progress::NoMatch => panic!("match vanished after relocation"),
         }
     }
-    assert!(pauses > 1 && copying_minor_cycles() > cycles);
-    assert_ne!(
-        program_before,
-        program.with_view(|p| p.words().as_ptr() as usize).unwrap()
+    assert!(pauses > 1 && crate::gc::collections_run() > cycles);
+    assert!(
+        crate::gc::kept_in_place(
+            program_before,
+            program.with_view(|p| p.words().as_ptr() as usize).unwrap()
+        ),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
     );
     assert_eq!(search.capture_count(), 3);
     assert_eq!(search.capture(0).unwrap(), Span::new(7, 9));
@@ -177,16 +178,19 @@ fn perex_search_reborrows_relocated_original_wtf8_during_every_pause() {
             );
         })
         .unwrap();
-    drop(search);
     subject
         .into_storage()
         .with_subject(|subject| {
             let Subject::Wtf8(view) = subject else {
                 panic!("must retain original byte representation")
             };
-            assert_ne!(
+            assert_eq!(
                 view.as_ptr() as usize,
                 crate::string::string_data(subject_ptr) as usize
+            );
+            assert!(
+                collection_reached(subject_ptr as usize),
+                "the collections at the pauses reached the rooted subject"
             );
             assert_eq!(view, bytes);
         })
@@ -198,7 +202,6 @@ fn perex_unreferenced_program_is_reclaimed_without_a_native_owner_or_cache() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     register_runtime_handle_root_scanner_for_tests();
     crate::gc::register_realm_prototype_scanners_for_tests();
     let address;
@@ -217,9 +220,9 @@ fn perex_unreferenced_program_is_reclaimed_without_a_native_owner_or_cache() {
         assert!(heap_objects().contains(&address));
         assert!(crate::arena::pointer_in_nursery(address));
     }
-    let cycles = copying_minor_cycles();
+    let cycles = crate::gc::collections_run();
     gc_collect_minor();
-    assert!(copying_minor_cycles() > cycles);
+    assert!(crate::gc::collections_run() > cycles);
     assert!(
         !heap_objects().contains(&address),
         "the last owner's death must reclaim the program"
@@ -251,14 +254,12 @@ fn perex_failed_emission_does_not_replace_a_live_receiver_program() {
             &mut nodes,
             &mut ranges,
             &mut budget,
+        ) && matches!(
+            GcProgram::emit(&scope, plan, 1 << 20),
+            Err(BuildError::Compile(CompileError::WorkLimit))
         ) {
-            if matches!(
-                GcProgram::emit(&scope, plan, 1 << 20),
-                Err(BuildError::Compile(CompileError::WorkLimit))
-            ) {
-                witnessed_limit = true;
-                break;
-            }
+            witnessed_limit = true;
+            break;
         };
     }
     assert!(
@@ -292,7 +293,6 @@ fn perex_window_reads_original_allocation_after_collection_during_search() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     register_runtime_handle_root_scanner_for_tests();
     let scope = RuntimeHandleScope::new();
     let text = "x😀y".as_bytes();
@@ -301,7 +301,7 @@ fn perex_window_reads_original_allocation_after_collection_during_search() {
         text.len() as u32,
     ));
     let original = handle_address::<crate::StringHeader>(&input);
-    let owner = unsafe { HeapSubject::window(input, 1, 5).unwrap() };
+    let owner = unsafe { HeapSubject::window(input.dup(), 1, 5).unwrap() };
     owner
         .with_subject(|view| {
             let Subject::Wtf8(bytes) = view else {
@@ -326,9 +326,11 @@ fn perex_window_reads_original_allocation_after_collection_during_search() {
         &subject,
         0,
         crate::regex::perex_runtime::CaptureMode::All,
-        &mut budget,
-        &memory,
-        1,
+        crate::regex::perex_runtime::SearchLimits {
+            budget: &mut budget,
+            memory: &memory,
+            quantum: 1,
+        },
         &mut || {
             polls += 1;
             gc_collect_minor();
@@ -338,7 +340,10 @@ fn perex_window_reads_original_allocation_after_collection_during_search() {
     .unwrap()
     .unwrap();
     assert!(polls > 1);
-    assert_ne!(original, handle_address::<crate::StringHeader>(&input));
+    assert!(
+        crate::gc::kept_in_place(original, handle_address::<crate::StringHeader>(&input)),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
     assert_eq!(found.full, Span::new(0, 2).unwrap());
     drop(found);
     assert_eq!(memory.live_bytes(), 0);
@@ -370,7 +375,7 @@ fn perex_window_rejects_invalid_bounds_and_partial_byte_sequences() {
         bytes.len() as u32,
     ));
     for (start, end) in [(4, 3), (0, 7), (2, 5), (1, 4)] {
-        let owner = unsafe { HeapSubject::window(input, start, end).unwrap() };
+        let owner = unsafe { HeapSubject::window(input.dup(), start, end).unwrap() };
         assert!(
             BoundSubject::new(owner).is_err(),
             "invalid byte window {start}..{end}"

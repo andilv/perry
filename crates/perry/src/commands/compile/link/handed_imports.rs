@@ -86,10 +86,10 @@ impl<'a> Member<'a> {
             if split && symbol.kind() != SymbolKind::Section {
                 starts.entry(si).or_default().push(offset);
             }
-            if symbol.is_global() {
-                if let Ok(name) = symbol.name() {
-                    globals.push((name, si, offset));
-                }
+            if symbol.is_global()
+                && let Ok(name) = symbol.name()
+            {
+                globals.push((name, si, offset));
             }
         }
         for starts in starts.values_mut() {
@@ -312,7 +312,6 @@ struct RuntimeArchive<'a> {
 }
 
 struct RuntimeMember<'a> {
-    archive: usize,
     member: Member<'a>,
     globals: HashMap<&'a str, (SectionIndex, u64)>,
     /// The units where the walk stops: the definitions of the runtime's
@@ -439,7 +438,6 @@ impl<'a> Runtime<'a> {
                         }
                     }
                     self.members.push(RuntimeMember {
-                        archive: ai,
                         member,
                         globals: by_name,
                         stops,
@@ -458,7 +456,7 @@ impl<'a> Runtime<'a> {
                     return Err(format!(
                         "is storage the runtime allocates (`{name}` has no section in {})",
                         self.archives[ai].path.display()
-                    ))
+                    ));
                 }
             }
         }
@@ -501,13 +499,13 @@ impl<'a> Runtime<'a> {
             None => {}
         }
         let macho = is_macho(&m.member.file);
-        if let Ok(section) = m.member.file.section_by_index(si) {
-            if is_storage(&section) {
-                return Err(format!(
-                    "refers to storage of the runtime (section `{}`)",
-                    section.name().unwrap_or("?")
-                ));
-            }
+        if let Ok(section) = m.member.file.section_by_index(si)
+            && is_storage(&section)
+        {
+            return Err(format!(
+                "refers to storage of the runtime (section `{}`)",
+                section.name().unwrap_or("?")
+            ));
         }
         for r in m.member.refs(si, unit) {
             match r {
@@ -520,7 +518,7 @@ impl<'a> Runtime<'a> {
                     return Err(format!(
                         "refers to storage of the runtime (`{}`)",
                         c_name(macho, name)
-                    ))
+                    ));
                 }
                 Ref::Undefined(name) => {
                     let name = c_name(macho, name);

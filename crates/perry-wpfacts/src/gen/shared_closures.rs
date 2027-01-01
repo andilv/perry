@@ -11,11 +11,7 @@ impl<'a> Gen<'a> {
         self.shared_closures.bodies = self
             .modules
             .iter()
-            .enumerate()
-            .map(|(mi, (_, module))| match self.unit_view(mi) {
-                Some(v) => v.closure_bodies.clone(),
-                None => perry_hir::emitted_closures(module).into_iter().collect(),
-            })
+            .map(|(_, module)| perry_hir::emitted_closures(module).into_iter().collect())
             .collect();
     }
 
@@ -73,6 +69,43 @@ impl<'a> Gen<'a> {
             let src = self.local(mi, src);
             let dst = self.local(mi, dst);
             self.m.edge(src, dst);
+        }
+    }
+
+    /// A closure keeps the environment it was created in (ECMA-262 10.2.3
+    /// OrdinaryFunctionCreate), so a capture it writes is the creation
+    /// frame's own binding (9.1.1.1.5 SetMutableBinding): what the one
+    /// emitted body `f` stores, that binding holds. A capture the body only
+    /// reads stays one-way: each specialization keeps its own values.
+    pub(crate) fn feed_capture_writes(
+        &mut self,
+        mi: u32,
+        creation: &Expr,
+        canonical: &Expr,
+        f: FnIdx,
+    ) {
+        let (
+            Expr::Closure { captures: from, .. },
+            Expr::Closure {
+                captures: into,
+                mutable_captures: written,
+                ..
+            },
+        ) = (creation, canonical)
+        else {
+            unreachable!()
+        };
+        for (&src, &dst) in from.iter().zip(into) {
+            if src == dst || !written.contains(&dst) || self.m.shared_capture_sabotage {
+                continue;
+            }
+            let src = self.local(mi, src);
+            let dst = self.local(mi, dst);
+            self.m.edge(dst, src);
+            // `f` never names `src`: mark it captured here, as `local` does
+            // for a variable read across frames.
+            self.m.captures.insert((src, f));
+            self.m.rest_front_watch(src, NO_FN);
         }
     }
 }

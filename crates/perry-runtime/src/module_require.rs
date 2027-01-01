@@ -5,15 +5,20 @@
 //! compiler-side CJS wrapper and future `Module._*` work.
 
 mod data_import;
+mod file_address;
 
 use crate::closure::{
-    js_closure_alloc, js_closure_get_capture_f64, js_closure_set_capture_f64, ClosureHeader,
+    ClosureHeader, js_closure_alloc, js_closure_get_capture_f64, js_closure_get_capture_ptr,
+    js_closure_set_capture_f64, js_closure_set_capture_ptr,
 };
 use crate::object::{js_object_alloc, js_object_get_field_by_name, js_object_set_field_by_name};
 use crate::string::js_string_from_bytes;
-use crate::value::{js_nanbox_pointer, JSValue, TAG_FALSE, TAG_NULL, TAG_TRUE, TAG_UNDEFINED};
+use crate::value::{JSValue, TAG_FALSE, TAG_NULL, TAG_TRUE, TAG_UNDEFINED, js_nanbox_pointer};
 
 mod import_meta_resolve;
+mod import_namespace;
+use import_namespace::builtin_import_namespace;
+pub(crate) use import_namespace::sync_builtin_import_namespaces;
 
 #[cfg(test)]
 mod dynamic_import_tests;
@@ -88,38 +93,15 @@ pub extern "C" fn js_cjs_install(cache: f64, main: f64) -> f64 {
 }
 
 /// GC root scanner for [`CJS_MAIN_MODULE`]: a raw heap pointer cached outside
-/// any shadow frame, so a moving collection must mark and rewrite it like any
-/// other mutable root. Registered in `gc::gc_init` beside
+/// any shadow frame, so a collection must mark it like any other mutable
+/// root. Registered in `gc::gc_init` beside
 /// `scan_module_path_roots_mut`.
 pub fn scan_cjs_main_module_root_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
     CJS_MAIN_MODULE.with(|slot| {
         if let Some(bits) = slot.borrow_mut().as_mut() {
-            let rewritten = visitor.visit_nanbox_u64_slot(bits);
-            // #10735: `visit_nanbox_u64_slot` returns true only when it
-            // actually rewrote the slot (the cached object moved this
-            // cycle). A diagnostic-only counter distinguishing "the
-            // placeholder happened never to move" from "it moved and the
-            // cache followed it" -- the load-bearing question for this
-            // holder's identity guarantee, not visible from the generic
-            // per-cycle counters.
-            if rewritten && crate::gc::diagnostic_hooks::enabled() {
-                CJS_MAIN_MODULE_REWRITES.with(|c| c.set(c.get() + 1));
-                eprintln!(
-                    "[cjs-main-module] rewritten: new_bits={:#018x} total_rewrites={}",
-                    *bits,
-                    CJS_MAIN_MODULE_REWRITES.with(std::cell::Cell::get)
-                );
-            }
+            visitor.visit_nanbox_u64_slot(bits);
         }
     });
-}
-
-crate::perry_thread_local! {
-    /// Diagnostic-only (`PERRY_GC_DIAG=1`) count of how many times
-    /// [`scan_cjs_main_module_root_mut`] actually rewrote the cached
-    /// placeholder's bits (i.e. the object moved while cached). Never
-    /// read for behaviour.
-    static CJS_MAIN_MODULE_REWRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -154,16 +136,10 @@ mod cjs_main_module_tests {
 
 /// Test-only accessors used from `gc::tests::cjs_main_module` (a sibling
 /// module tree that cannot see `cjs_main_module_tests`'s items, and needs
-/// its own file to reach the `CopyingNurseryTestGuard` apparatus a real
-/// forced-evacuation witness test requires -- see that file for why).
+/// its own file to reach `CopyingNurseryTestGuard` -- see that file for why).
 #[cfg(test)]
 pub(crate) fn test_cjs_main_module_bits() -> Option<u64> {
     CJS_MAIN_MODULE.with(|s| *s.borrow())
-}
-
-#[cfg(test)]
-pub(crate) fn test_cjs_main_module_rewrite_count() -> u64 {
-    CJS_MAIN_MODULE_REWRITES.with(std::cell::Cell::get)
 }
 
 fn null() -> f64 {
@@ -258,7 +234,8 @@ fn validate_create_require_base(filename_or_url: f64) {
             throw_invalid_value("filename", filename_or_url);
         };
         let s = String::from_utf8_lossy(bytes);
-        if s.starts_with("file:") || std::path::Path::new(s.as_ref()).is_absolute() {
+        // As `path.isAbsolute`: on Windows a path without a drive counts too.
+        if s.starts_with("file:") || std::path::Path::new(s.as_ref()).has_root() {
             return;
         }
         throw_invalid_value("filename", filename_or_url);
@@ -336,17 +313,16 @@ fn require_base_filename(closure: *const ClosureHeader) -> String {
 // host realpath/symlink behavior when a file exists, and normalize only absent
 // absolute candidates before consulting the registry (#11448).
 fn resolve_file_candidate(path: &std::path::Path) -> Option<std::path::PathBuf> {
-    if path.extension().and_then(|ext| ext.to_str()) == Some("node") {
-        if let Some(payload) =
+    if path.extension().and_then(|ext| ext.to_str()) == Some("node")
+        && let Some(payload) =
             crate::node_api_host::hooks::resolve_addon_request(&path.to_string_lossy())
-        {
-            return Some(payload);
-        }
+    {
+        return Some(payload);
     }
     if path.is_file() {
-        return Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+        return Some(crate::fs::real_path(path).unwrap_or_else(|_| path.to_path_buf()));
     }
-    if !path.is_absolute() {
+    if !path.has_root() {
         return None;
     }
     let mut normalized = std::path::PathBuf::new();
@@ -358,6 +334,10 @@ fn resolve_file_candidate(path: &std::path::Path) -> Option<std::path::PathBuf> 
             }
             component => normalized.push(component.as_os_str()),
         }
+    }
+    if cfg!(windows) && !path.is_absolute() {
+        // A root without a drive is the one of `--source-root`, baked with `/`.
+        normalized = normalized.to_string_lossy().replace('\\', "/").into();
     }
     MODULE_PATH_REGISTRY
         .with(|registry| registry.contains_registered(&normalized.to_string_lossy()))
@@ -378,10 +358,11 @@ fn resolve_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
                 component => normalized.push(component.as_os_str()),
             }
         }
-        let key = normalized.to_string_lossy();
+        // A virtual path has `/` on every system.
+        let key = normalized.to_string_lossy().replace('\\', "/");
         return (crate::embedded::is_virtual_path(&key)
             && crate::embedded::lookup_text_module(&key).is_some())
-        .then_some(normalized);
+        .then(|| std::path::PathBuf::from(key));
     }
     if let Some(found) = resolve_file_candidate(path) {
         return Some(found);
@@ -395,16 +376,13 @@ fn resolve_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
             return Some(found);
         }
     }
-    if path.is_dir() {
-        if let Ok(text) = std::fs::read_to_string(path.join("package.json")) {
-            if let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(main) = manifest.get("main").and_then(|v| v.as_str()) {
-                    if let Some(found) = resolve_file(&path.join(main)) {
-                        return Some(found);
-                    }
-                }
-            }
-        }
+    if path.is_dir()
+        && let Ok(text) = std::fs::read_to_string(path.join("package.json"))
+        && let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(main) = manifest.get("main").and_then(|v| v.as_str())
+        && let Some(found) = resolve_file(&path.join(main))
+    {
+        return Some(found);
     }
     // A compiled directory index has no host directory after relocation.
     for ext in ["js", "json", "node", "cjs"] {
@@ -429,12 +407,64 @@ fn package_parts(specifier: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// A request naming a file from the directory of the module that asks. On
+/// Windows Node also takes a backslash after the dots.
+fn is_relative_request(specifier: &str) -> bool {
+    let rest = specifier.strip_prefix("..").or(specifier.strip_prefix('.'));
+    rest.is_some_and(|rest| rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\')))
+}
+
 /// A request naming a file by absolute path (`/x`, or `C:\x` on Windows).
 fn is_absolute_request(specifier: &str) -> bool {
     specifier.starts_with('/') || std::path::Path::new(specifier).is_absolute()
 }
 
+crate::perry_thread_local! {
+    /// The file each request resolved to, by the directory of the module that
+    /// asked. Node keeps the same answers (lib/internal/modules/cjs/loader.js,
+    /// `Module._pathCache`): only a request that found a file, for the life of
+    /// the thread, whatever happens to the file or to `require.cache`.
+    static RESOLVED_REQUESTS: std::cell::RefCell<ResolvedRequests> =
+        std::cell::RefCell::new(ResolvedRequests::new());
+}
+type ResolvedRequests = std::collections::HashMap<
+    std::path::PathBuf,
+    std::collections::HashMap<String, std::path::PathBuf>,
+>;
+
+/// The file `specifier` names for a module in `base`. It is looked up on disk
+/// at the first request only.
 fn resolve_request(
+    base: &std::path::Path,
+    specifier: &str,
+) -> Result<std::path::PathBuf, ResolveError> {
+    // An absolute path names the same file for every module.
+    let dir = if is_absolute_request(specifier) {
+        std::path::Path::new("")
+    } else {
+        base
+    };
+    let known = RESOLVED_REQUESTS.with(|known| {
+        known
+            .borrow()
+            .get(dir)
+            .and_then(|by| by.get(specifier).cloned())
+    });
+    if let Some(path) = known {
+        return Ok(path);
+    }
+    let path = find_request(base, specifier)?;
+    RESOLVED_REQUESTS.with(|known| {
+        known
+            .borrow_mut()
+            .entry(dir.to_path_buf())
+            .or_default()
+            .insert(specifier.to_owned(), path.clone());
+    });
+    Ok(path)
+}
+
+fn find_request(
     base: &std::path::Path,
     specifier: &str,
 ) -> Result<std::path::PathBuf, ResolveError> {
@@ -444,7 +474,7 @@ fn resolve_request(
     if is_absolute_request(specifier) {
         return resolve_file(std::path::Path::new(specifier)).ok_or(ResolveError::NotFound);
     }
-    if specifier.starts_with("./") || specifier.starts_with("../") {
+    if is_relative_request(specifier) {
         return resolve_file(&base.join(specifier)).ok_or(ResolveError::NotFound);
     }
     if let Some(payload) = crate::node_api_host::hooks::resolve_addon_request(specifier) {
@@ -456,29 +486,40 @@ fn resolve_request(
         if !package_dir.is_dir() {
             continue;
         }
-        if let Ok(text) = std::fs::read_to_string(package_dir.join("package.json")) {
-            if let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(exports) = package_exports::manifest_exports(&text) {
-                    let key = subpath
-                        .map(|s| format!("./{s}"))
-                        .unwrap_or_else(|| ".".into());
-                    let target = package_exports::resolve_require(&exports, &key)
-                        .ok_or(ResolveError::NotExported)?;
-                    return resolve_file(&package_dir.join(target)).ok_or(ResolveError::NotFound);
-                }
-                if let Some(subpath) = subpath {
-                    return resolve_file(&package_dir.join(subpath)).ok_or(ResolveError::NotFound);
-                }
-                if let Some(main) = manifest.get("main").and_then(|v| v.as_str()) {
-                    if let Some(found) = resolve_file(&package_dir.join(main)) {
-                        return Ok(found);
-                    }
-                }
+        if let Ok(text) = std::fs::read_to_string(package_dir.join("package.json"))
+            && let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&text)
+        {
+            if let Some(exports) = package_exports::manifest_exports(&text) {
+                let key = subpath
+                    .map(|s| format!("./{s}"))
+                    .unwrap_or_else(|| ".".into());
+                let target = package_exports::resolve_require(&exports, &key)
+                    .ok_or(ResolveError::NotExported)?;
+                return resolve_file(&package_dir.join(target)).ok_or(ResolveError::NotFound);
+            }
+            if let Some(subpath) = subpath {
+                return resolve_file(&package_dir.join(subpath)).ok_or(ResolveError::NotFound);
+            }
+            if let Some(main) = manifest.get("main").and_then(|v| v.as_str())
+                && let Some(found) = resolve_file(&package_dir.join(main))
+            {
+                return Ok(found);
             }
         }
         return resolve_file(&package_dir).ok_or(ResolveError::NotFound);
     }
-    Err(ResolveError::NotFound)
+    addon_package_module(base, specifier).ok_or(ResolveError::NotFound)
+}
+
+/// The module of an addon package whose directory is not on this machine. The
+/// nearest copy wins, as on disk; an isolated store (pnpm) keeps the package
+/// outside every directory above `base`, and there the only copy is the one.
+fn addon_package_module(base: &std::path::Path, specifier: &str) -> Option<std::path::PathBuf> {
+    let module = crate::node_api_host::hooks::module_of_request(specifier)?;
+    let tail = std::path::Path::new("node_modules").join(module);
+    base.ancestors()
+        .find_map(|ancestor| resolve_file_candidate(&ancestor.join(&tail)))
+        .or_else(|| MODULE_PATH_REGISTRY.with(|registry| registry.only_path_ending(&tail)))
 }
 
 fn object_ptr(value: f64) -> *mut crate::object::ObjectHeader {
@@ -552,9 +593,7 @@ fn cjs_record_exports(value: f64) -> Option<f64> {
 }
 
 fn cjs_record_field(value: f64, name: &str) -> Option<f64> {
-    if cjs_record_exports(value).is_none() {
-        return None;
-    }
+    cjs_record_exports(value)?;
     let scope = crate::gc::RuntimeHandleScope::new();
     let record_handle = scope.root_nanbox_f64(value);
     let key = js_string_from_bytes(name.as_ptr(), name.len() as u32);
@@ -701,7 +740,9 @@ fn require_path(path: &std::path::Path, parent_filename: &str) -> f64 {
         link_parent(cache_handle.get_nanbox_f64(), record, parent_filename);
         return exports.get_nanbox_f64();
     }
+    let mut ran = false;
     let mut registered = registered_path_module_value(&filename).unwrap_or_else(|| {
+        ran = true;
         PENDING_REQUIRE_PARENT.with(|pending| {
             *pending.borrow_mut() = Some(parent_filename.to_string());
         });
@@ -714,17 +755,16 @@ fn require_path(path: &std::path::Path, parent_filename: &str) -> f64 {
         run_custom_extension(path, record, &filename);
         return exports;
     }
-    if cjs_record_field(registered, "loaded").is_some_and(|loaded| {
+    // Not when this call ran the body: that run removed its own entry.
+    let loaded = cjs_record_field(registered, "loaded").is_some_and(|loaded| {
         JSValue::from_bits(loaded.to_bits()).is_bool()
             && JSValue::from_bits(loaded.to_bits()).as_bool()
-    }) {
+    });
+    if loaded && !ran {
         if let Some(factory) = path_module_factory(&filename) {
-            let factory_handle = scope.root_nanbox_f64(factory);
-            crate::closure::js_closure_call0(
-                crate::value::js_nanbox_get_pointer(factory_handle.get_nanbox_f64())
-                    as *const ClosureHeader,
-                crate::closure::plain_call_receiver(),
-            );
+            if let Err(error) = failed_evaluation::rerun(&module_lookup_key(&filename), factory) {
+                crate::exception::rethrow_caught(error)
+            }
             if let Some((record, cached)) = cached_record(cache_handle.get_nanbox_f64(), &filename)
             {
                 link_parent(cache_handle.get_nanbox_f64(), record, parent_filename);
@@ -808,7 +848,7 @@ fn run_custom_extension(path: &std::path::Path, record: f64, filename: &str) {
                         "Module._extensions[extension] is not a function",
                     );
                 }
-                let filename_value = string_value(&filename);
+                let filename_value = string_value(filename);
                 crate::closure::js_closure_call2(
                     handler_ptr as *mut ClosureHeader,
                     crate::closure::plain_call_receiver(),
@@ -876,7 +916,7 @@ pub(crate) extern "C" fn resolve_paths_thunk(
         return null();
     }
     let base = require_base_dir(closure);
-    let paths: Vec<_> = if specifier.starts_with("./") || specifier.starts_with("../") {
+    let paths: Vec<_> = if is_relative_request(&specifier) {
         vec![base.to_string_lossy().into_owned()]
     } else {
         base.ancestors()
@@ -913,7 +953,7 @@ fn make_require(base: f64, main_value: f64) -> f64 {
         base_handle.get_nanbox_f64(),
     );
     let (_, resolve_value) = named_closure(
-        crate::fn_info!(#[realm(realm_decl! { "%RequireResolve%", provider = closure, effects = { stores(fresh); returns(prim(str)) } })] export crate::module_require::resolve_thunk, 2; with_declared(2), with_length(2)),
+        crate::fn_info!(#[realm(realm_decl! { "%RequireResolve%", provider = closure, members = { paths, attrs = writable | enumerable | configurable; }, effects = { stores(fresh); returns(prim(str)) } })] export crate::module_require::resolve_thunk, 2; with_declared(2), with_length(2)),
         2,
         "resolve",
     );
@@ -980,7 +1020,7 @@ pub extern "C" fn js_module_create_require(filename_or_url: f64) -> f64 {
 /// require is the one of a file named `noop.js` inside it, so its base
 /// directory is that directory, not its parent.
 fn directory_base_as_file(base: String) -> String {
-    if base.ends_with('/') {
+    if base.ends_with(std::path::is_separator) {
         format!("{base}noop.js")
     } else {
         base
@@ -1027,10 +1067,10 @@ mod package_exports;
 mod path_registry;
 pub(crate) use path_registry::path_registry_census;
 pub use path_registry::{
-    adopt_path_init_image, current_path_init_image, PathInitImage, PathModuleRow,
+    PathInitImage, PathModuleRow, adopt_path_init_image, current_path_init_image,
 };
 
-use path_registry::{ModuleRef, PathModuleRequireError, MODULE_PATH_REGISTRY};
+use path_registry::{MODULE_PATH_REGISTRY, ModuleRef, PathModuleRequireError};
 
 crate::perry_thread_local! {
     static PENDING_REQUIRE_PARENT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -1065,13 +1105,13 @@ fn canonicalize_module_path(path: &str) -> String {
     let resolved = if normal {
         canonical_or_literal_suffix(candidate)
     } else {
-        std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf())
+        crate::fs::real_path(candidate).unwrap_or_else(|_| candidate.to_path_buf())
     };
     resolved.to_string_lossy().into_owned()
 }
 
 fn canonical_or_literal_suffix(path: &std::path::Path) -> std::path::PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| match (path.parent(), path.file_name()) {
+    crate::fs::real_path(path).unwrap_or_else(|_| match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) if parent != path => {
             canonical_or_literal_suffix(parent).join(name)
         }
@@ -1102,7 +1142,7 @@ fn module_lookup_key(path: &str) -> String {
 ///
 /// The path is the module's KEY, baked verbatim. The compiler canonicalized it
 /// when it collected the module (`ctx.native_modules` is keyed by
-/// `std::fs::canonicalize` of each source path), and the CommonJS wrapper's
+/// the canonical form of each source path), and the CommonJS wrapper's
 /// partial/final publications and `__filename` carry the same string, so every
 /// compiler-emitted spelling of a module is its one key. The table therefore
 /// never touches the filesystem: canonicalizing 6,877 OpenCode paths again at
@@ -1126,7 +1166,7 @@ pub unsafe extern "C" fn js_register_path_module_table(rows: *const PathModuleRo
 /// Run-time registration of one path -> initializer mapping for a path no
 /// program table holds. A second, different initializer for a path is
 /// rejected (an alias can never create a second module initialization).
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn register_path_init_for_test(key: &str, init_addr: usize) -> bool {
     MODULE_PATH_REGISTRY.with(|registry| registry.register_init(key.to_owned(), init_addr))
 }
@@ -1208,6 +1248,8 @@ pub unsafe extern "C" fn js_run_module_init_catching(init_addr: i64) {
     if crate::snap_census::skip_body() {
         return;
     }
+    #[cfg(feature = "pheap-audit")]
+    crate::pheap::audit::held::entering();
     let init_fn: extern "C" fn() = std::mem::transmute::<usize, _>(init_addr as usize);
     let boundary = MODULE_PATH_REGISTRY.with(|r| r.begin_module_boundary());
     let outcome = crate::exception::catch_thrown(|| {
@@ -1219,8 +1261,7 @@ pub unsafe extern "C" fn js_run_module_init_catching(init_addr: i64) {
             MODULE_PATH_REGISTRY.with(|r| r.finish_module_boundary(boundary, None));
         }
         Err(error) => {
-            MODULE_PATH_REGISTRY.with(|r| r.finish_module_boundary(boundary, Some(error)));
-            crate::exception::rethrow_caught(error)
+            crate::exception::rethrow_caught(failed_evaluation::abandon_body(boundary, error))
         }
     }
 }
@@ -1228,6 +1269,12 @@ pub unsafe extern "C" fn js_run_module_init_catching(init_addr: i64) {
 /// Record numbers of module evaluations, process-wide so a guard that exists
 /// once per thread (a worker program) still names a distinct record.
 static MODULE_INIT_SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+crate::perry_thread_local! {
+    /// How many modules this thread has started. The sequence above also counts
+    /// those of other threads.
+    static MODULES_STARTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 
 /// The evaluation record number kept beside a module's guard byte, assigned on
 /// the guard's first evaluation. It follows the program's evaluation order; the
@@ -1245,6 +1292,7 @@ unsafe fn module_init_record_number(guard_addr: i64) -> u32 {
         return number;
     }
     let number = MODULE_INIT_SEQUENCE.fetch_add(1, Relaxed) + 1;
+    MODULES_STARTED.with(|started| started.set(started.get() + 1));
     slot.store(number, Relaxed);
     number
 }
@@ -1277,7 +1325,8 @@ pub unsafe extern "C" fn js_run_module_init_guarded(init_addr: i64, guard_addr: 
             // reaches the same record and rethrows its rooted failure.
             *(guard_addr as *mut u8) = 0;
             match error {
-                PathModuleRequireError::Initializer(error) => {
+                PathModuleRequireError::Initializer(error)
+                | PathModuleRequireError::FailedBefore(error) => {
                     crate::exception::rethrow_caught(error);
                 }
                 PathModuleRequireError::OwnershipConflict => {
@@ -1288,6 +1337,22 @@ pub unsafe extern "C" fn js_run_module_init_guarded(init_addr: i64, guard_addr: 
                 }
             }
         }
+    }
+}
+
+/// A worker's `reload()`: the next call of its entry module's initializer
+/// evaluates that module again. A worker thread evaluates its entry first, so
+/// the entry is the first record; the modules it imports stay evaluated. (A
+/// program with a top-level await has no guards: `js_async_module_entry`.)
+///
+/// # Safety
+/// Only on the thread of the worker, whose guards are thread-local, with no
+/// module body of it running.
+pub unsafe fn forget_worker_entry_evaluation() {
+    if let Some(guard) =
+        MODULE_PATH_REGISTRY.with(path_registry::PathModuleRegistry::forget_first_guarded_init)
+    {
+        *(guard as *mut u8) = 0;
     }
 }
 
@@ -1310,15 +1375,14 @@ fn directory_module_candidates(key: &str) -> Vec<String> {
         return Vec::new();
     }
     let mut candidates = Vec::new();
-    if let Ok(manifest) = std::fs::read_to_string(dir.join("package.json")) {
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&manifest) {
-            if let Some(main) = parsed.get("main").and_then(|m| m.as_str()) {
-                let main_path = dir.join(main);
-                candidates.push(main_path.to_string_lossy().into_owned());
-                if main_path.extension().is_none() {
-                    candidates.push(format!("{}.js", main_path.to_string_lossy()));
-                }
-            }
+    if let Ok(manifest) = std::fs::read_to_string(dir.join("package.json"))
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&manifest)
+        && let Some(main) = parsed.get("main").and_then(|m| m.as_str())
+    {
+        let main_path = dir.join(main);
+        candidates.push(main_path.to_string_lossy().into_owned());
+        if main_path.extension().is_none() {
+            candidates.push(format!("{}.js", main_path.to_string_lossy()));
         }
     }
     candidates.push(dir.join("index.js").to_string_lossy().into_owned());
@@ -1328,6 +1392,8 @@ fn directory_module_candidates(key: &str) -> Vec<String> {
 fn run_path_initializer(addr: usize) -> Result<(), crate::exception::Caught> {
     // SAFETY: `addr` came from codegen's `ptrtoint` of an `extern "C" fn()`
     // module initializer and was accepted once for this canonical path.
+    #[cfg(feature = "pheap-audit")]
+    crate::pheap::audit::held::entering();
     let init_fn: extern "C" fn() = unsafe { std::mem::transmute::<usize, _>(addr) };
     crate::snap_census::init_enter(addr);
     let outcome = crate::exception::catch_thrown(|| {
@@ -1340,7 +1406,10 @@ fn run_path_initializer(addr: usize) -> Result<(), crate::exception::Caught> {
 }
 
 fn require_path_key(key: &str) -> Result<Option<u64>, PathModuleRequireError> {
-    MODULE_PATH_REGISTRY.with(|r| r.require_with(key, &run_path_initializer))
+    match MODULE_PATH_REGISTRY.with(|r| r.require_with(key, &run_path_initializer)) {
+        Err(PathModuleRequireError::FailedBefore(error)) => failed_evaluation::retry(key, error),
+        outcome => outcome,
+    }
 }
 
 /// Codegen FFI: resolve a runtime `require(absolutePath.js)` to an AOT module.
@@ -1353,7 +1422,10 @@ pub extern "C" fn js_require_path_module(path_value: f64) -> f64 {
     let key = module_lookup_key(&path);
     match require_path_key(&key) {
         Ok(Some(bits)) => return path_module_exports(bits),
-        Err(PathModuleRequireError::Initializer(error)) => crate::exception::rethrow_caught(error),
+        Err(
+            PathModuleRequireError::Initializer(error)
+            | PathModuleRequireError::FailedBefore(error),
+        ) => crate::exception::rethrow_caught(error),
         Err(PathModuleRequireError::OwnershipConflict) => {
             crate::fs::validate::throw_error_with_code(
                 "Perry rejected a cross-owner path-module initialization cycle",
@@ -1366,9 +1438,10 @@ pub extern "C" fn js_require_path_module(path_value: f64) -> f64 {
         let candidate = module_lookup_key(&candidate);
         match require_path_key(&candidate) {
             Ok(Some(bits)) => return path_module_exports(bits),
-            Err(PathModuleRequireError::Initializer(error)) => {
-                crate::exception::rethrow_caught(error)
-            }
+            Err(
+                PathModuleRequireError::Initializer(error)
+                | PathModuleRequireError::FailedBefore(error),
+            ) => crate::exception::rethrow_caught(error),
             Err(PathModuleRequireError::OwnershipConflict) => {
                 crate::fs::validate::throw_error_with_code(
                     "Perry rejected a cross-owner path-module initialization cycle",
@@ -1433,7 +1506,7 @@ pub extern "C" fn js_require_resolve_node_modules(from_dir: f64, specifier: f64)
     let from = value_to_string(from_dir, "from");
     let spec = value_to_string(specifier, "specifier");
     if crate::node_api_host::hooks::installed() {
-        let request = if spec.starts_with("./") || spec.starts_with("../") {
+        let request = if is_relative_request(&spec) {
             std::path::Path::new(&from)
                 .join(&spec)
                 .to_string_lossy()
@@ -1445,7 +1518,7 @@ pub extern "C" fn js_require_resolve_node_modules(from_dir: f64, specifier: f64)
             return string_value(&payload.to_string_lossy());
         }
     }
-    if spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../") {
+    if spec == "." || spec == ".." || is_relative_request(&spec) {
         // Resolve from this CJS module, not the process cwd or the shared
         // createRequire instance. Reuse extension/directory lookup and realpath
         // handling so a resolve-only request has the same file identity.
@@ -1466,18 +1539,17 @@ pub extern "C" fn js_require_resolve_node_modules(from_dir: f64, specifier: f64)
         if base.is_file() {
             candidates.push(base.clone());
         } else if base.is_dir() {
-            if let Ok(manifest) = std::fs::read_to_string(base.join("package.json")) {
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&manifest) {
-                    if let Some(main) = parsed.get("main").and_then(|m| m.as_str()) {
-                        let main_path = base.join(main);
-                        candidates.push(main_path.clone());
-                        if main_path.extension().is_none() {
-                            candidates.push(std::path::PathBuf::from(format!(
-                                "{}.js",
-                                main_path.to_string_lossy()
-                            )));
-                        }
-                    }
+            if let Ok(manifest) = std::fs::read_to_string(base.join("package.json"))
+                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&manifest)
+                && let Some(main) = parsed.get("main").and_then(|m| m.as_str())
+            {
+                let main_path = base.join(main);
+                candidates.push(main_path.clone());
+                if main_path.extension().is_none() {
+                    candidates.push(std::path::PathBuf::from(format!(
+                        "{}.js",
+                        main_path.to_string_lossy()
+                    )));
                 }
             }
             candidates.push(base.join("index.js"));
@@ -1511,7 +1583,11 @@ pub extern "C" fn js_require_resolve_node_modules(from_dir: f64, specifier: f64)
         }
         match dir.parent() {
             Some(parent) => dir = parent,
-            None => return f64::from_bits(TAG_UNDEFINED),
+            None => {
+                return addon_package_module(std::path::Path::new(&from), &spec)
+                    .map(|path| string_value(&path.to_string_lossy()))
+                    .unwrap_or_else(undefined);
+            }
         }
     }
 }
@@ -1535,30 +1611,6 @@ pub extern "C" fn js_require_json_disk(specifier: f64) -> f64 {
     let parsed = unsafe { crate::json::js_json_parse(text_ptr) };
     f64::from_bits(parsed.bits())
 }
-/// Ambient `require` for compiled external / `compilePackages` modules (Tier 1 of
-/// #5389, fixes #5373). These modules carry no CJS ambient `require` binding, so a
-/// bare or computed `require(expr)` would otherwise lower to
-/// `js_global_get_or_throw_unresolved` and throw `ReferenceError: require is not
-/// defined`. This returns the same `createRequire`-backed closure as
-/// `js_module_create_require`, but takes no base argument (it is produced where a
-/// bare `require` identifier appears, not from an explicit `createRequire(base)`).
-/// Builtins resolve by string; unresolved package/file specifiers throw Node's
-/// `MODULE_NOT_FOUND` error code.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_module_ambient_require() -> f64 {
-    let base = crate::agent_state::cwd()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join("__perry_ambient.cjs")
-        .to_string_lossy()
-        .into_owned();
-    make_require(string_value(&base), undefined())
-}
-
-/// Keepalive anchor for the auto-optimize whole-program build (generated-code-only
-/// callee; see project_auto_optimize_keepalive_3320).
-#[cfg(feature = "keepalive-anchors")]
-#[used(compiler)]
-static KEEP_JS_MODULE_AMBIENT_REQUIRE: extern "C" fn() -> f64 = js_module_ambient_require;
 
 /// Synchronous ambient `require(spec)` resolution for the #5389 Tier 2 codegen
 /// fallthrough. When a computed `require(expr)` in a compiled external module did
@@ -1586,8 +1638,8 @@ static KEEP_JS_MODULE_AMBIENT_REQUIRE_APPLY: extern "C" fn(f64) -> f64 =
 /// #6660 (pi wall #8): shared runtime fallback for a dynamic `import(spec)`
 /// whose specifier did not match a compiled-module target at the dispatch
 /// site. The `import()` analog of `js_module_ambient_require_apply` (#5389
-/// Tier 2): builtins (`node:fs/promises`, `os`, …) resolve by string to the
-/// same namespace `require(spec)` / `process.getBuiltinModule(spec)` produce,
+/// Tier 2): builtins (`node:fs/promises`, `os`, …) resolve by string to a
+/// module namespace whose `default` is the value `require(spec)` gives,
 /// wrapped in a resolved promise; anything else becomes a promise rejected
 /// with a descriptive `Error` (`code: 'ERR_MODULE_NOT_FOUND'`, Node's dynamic
 /// import failure family) — never a rejection with literal `undefined`, which
@@ -1634,7 +1686,7 @@ fn dynamic_import_fallback_promise(spec: f64, options: f64, deferred_note: Optio
     }
     if let Some(module_name) = supported_require_builtin(&spec_str) {
         let scope = crate::gc::RuntimeHandleScope::new();
-        let ns_handle = scope.root_nanbox_f64(require_builtin_value(module_name));
+        let ns_handle = scope.root_nanbox_f64(builtin_import_namespace(module_name));
         let promise = crate::promise::js_promise_resolved(ns_handle.get_nanbox_f64());
         return js_nanbox_pointer(promise as i64);
     }
@@ -1775,6 +1827,61 @@ pub extern "C" fn js_module_dynamic_import_not_found(spec: f64) -> f64 {
 static KEEP_JS_MODULE_DYNAMIC_IMPORT_NOT_FOUND: extern "C" fn(f64) -> f64 =
     js_module_dynamic_import_not_found;
 
+/// Codegen entry for the match arm of an `import()` of a compiled module in a
+/// program without top-level await. The evaluation is a promise job, as in
+/// `async_module::js_async_module_import`: the code after the call runs first,
+/// and a module that imports itself is done before its importer hears of it.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_module_dynamic_import_evaluate(init: i64, namespace: i64) -> f64 {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let result = scope.root_nanbox_f64(js_nanbox_pointer(crate::promise::js_promise_new() as i64));
+    let job = js_closure_alloc(&IMPORT_JOB, 3);
+    js_closure_set_capture_ptr(job, 0, init);
+    js_closure_set_capture_ptr(job, 1, namespace);
+    js_closure_set_capture_f64(job, 2, result.get_nanbox_f64());
+    crate::async_module::queue_import_evaluation(job);
+    result.get_nanbox_f64()
+}
+
+static IMPORT_JOB: crate::closure::JsFunctionInfo = crate::closure::JsFunctionInfo::of(
+    dynamic_import_job as crate::codegen_abi::JsBody1<ClosureHeader>,
+)
+.with_declared(1)
+.with_flags(crate::closure::FN_NON_CONSTRUCTOR);
+
+/// Runs the target's `__init` and settles the promise with its namespace, or
+/// rejects it with the evaluation error (the init guard caches that error, so a
+/// later import rejects with the same value).
+extern "C" fn dynamic_import_job(
+    job: *const ClosureHeader,
+    _this: crate::closure::JsThis,
+    _value: f64,
+) -> f64 {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let result = scope.root_nanbox_f64(js_closure_get_capture_f64(job, 2));
+    let namespace = js_closure_get_capture_ptr(job, 1) as *const f64;
+    // NOT-A-JS-BODY: the compiler's own `void ()` module initializer, which
+    // takes no callee and no receiver.
+    #[cfg(feature = "pheap-audit")]
+    crate::pheap::audit::held::entering();
+    let target = js_closure_get_capture_ptr(job, 0);
+    let init: extern "C" fn() = unsafe { std::mem::transmute(target as usize) };
+    let started = || MODULES_STARTED.with(std::cell::Cell::get);
+    let before = started();
+    let outcome = crate::exception::catch_thrown(init)
+        .map(|()| unsafe { *namespace })
+        .map_err(|caught| caught.value());
+    let jobs = crate::async_module::import_settle_jobs(target, started() != before);
+    crate::async_module::settle_import_after(jobs, target, result.get_nanbox_f64(), outcome);
+    undefined()
+}
+
+/// Keepalive anchor (same pattern as the ambient-require anchors above).
+#[cfg(feature = "keepalive-anchors")]
+#[used(compiler)]
+static KEEP_JS_MODULE_DYNAMIC_IMPORT_EVALUATE: extern "C" fn(i64, i64) -> f64 =
+    js_module_dynamic_import_evaluate;
+
 /// Codegen entry for #5230 *deferred* dynamic-import sites (runtime-computed
 /// specifier under the default non-strict policy). Same builtin-or-reject
 /// fallback, adding the compile-time deferral message (which names the site's
@@ -1825,6 +1932,7 @@ mod builtin_allowlist_parity_tests {
 #[path = "module_require/init_guard_tests.rs"]
 mod init_guard_tests;
 
+mod failed_evaluation;
 pub(crate) mod file_url_text;
 
 /// The SNAP census check run: evaluate the module whose initializer is

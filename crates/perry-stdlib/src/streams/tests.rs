@@ -1,5 +1,11 @@
+use super::byob::{
+    js_readable_stream_controller_byob_request, js_readable_stream_get_byob_reader,
+    js_reader_read_with_view,
+};
+use super::subclass::js_readable_stream_subclass_init;
 use super::transform::{
-    decode_utf8_lossy_prefix, split_utf8_prefix, transform_write, web_compression_codec,
+    decode_utf8_lossy_prefix, encode_text_chunk, new_native_transform, split_utf8_prefix,
+    web_compression_codec,
 };
 use super::*;
 
@@ -22,11 +28,14 @@ fn alloc_closed_readable() -> usize {
     id
 }
 
-/// A closed writable stream (the band ids recycle through `idalloc`).
-fn alloc_closed_writable() -> usize {
-    let id = alloc_writable(0, 0, 0, 1.0);
-    with_ws(WsRef(id), |s| s.state = WritableState::Closed).unwrap();
-    id
+/// A write of a writer that holds the lock of `writable`.
+pub(super) unsafe fn write_chunk(writable: usize, chunk: f64) -> *mut Promise {
+    writable_stream_write(writable, 0, chunk)
+}
+
+/// Run the microtasks that two settled `start()` algorithms queue.
+fn settle_starts() {
+    js_promise_run_microtasks();
 }
 
 #[test]
@@ -47,60 +56,99 @@ fn stream_ids_live_outside_pointer_tag_small_handle_band() {
     );
 }
 
-#[test]
-fn terminal_stream_ids_recycle_after_quarantine_eviction() {
-    let _serial = serial_guard();
-    idalloc::test_reset_pools();
-    idalloc::set_quarantine_limit_for_test(2);
-    let ids: Vec<usize> = (0..3)
-        .map(|_| {
-            let id = alloc_closed_writable();
-            idalloc::retire_writable_terminal(id);
-            id
-        })
-        .collect();
-    idalloc::set_quarantine_limit_for_test(idalloc::DEFAULT_QUARANTINE);
-    // The third retire overflowed the quarantine of 2: the oldest id lost its
-    // registry entry (eviction really cleans up)…
-    assert!(
-        !ws_exists(WsRef(ids[0])),
-        "evicted id must leave the registry"
-    );
-    assert!(
-        ws_exists(WsRef(ids[2])),
-        "quarantined id keeps its registry entry"
-    );
-    // …and the allocator hands it back, oldest first, before any fresh id.
-    let reused = next_stream_id();
-    assert_eq!(reused, ids[0], "evicted id recycles FIFO");
-    assert!((STREAM_HANDLE_ID_START..STREAM_HANDLE_ID_END).contains(&reused));
-    // With the free list drained the allocator is back on fresh ids.
-    let fresh = alloc_writable(0, 0, 0, 1.0);
-    assert_ne!(fresh, reused);
+/// Full traces: the first after the last access of a record keeps it. The ids
+/// in the test's own frames do not count.
+fn collect_twice() {
+    perry_runtime::gc::testing::collect_rooted_only(2);
 }
 
+/// A dropped stream goes, open or closed, with its writer and its transform;
+/// whatever a value still names keeps its id, a closed stream too.
 #[test]
-fn retire_is_idempotent_per_id() {
+fn an_id_lives_as_long_as_something_names_it() {
     let _serial = serial_guard();
-    idalloc::test_reset_pools();
-    idalloc::set_quarantine_limit_for_test(idalloc::DEFAULT_QUARANTINE);
-    let id = alloc_closed_writable();
-    idalloc::retire_writable_terminal(id);
-    idalloc::retire_writable_terminal(id);
-    assert_eq!(
-        idalloc::test_pool_occurrences(id),
-        1,
-        "an id may sit in the pools at most once — twice means double-alloc"
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let transform = || unsafe {
+        let undefined = f64::from_bits(TAG_UNDEFINED);
+        stream_id(js_transform_stream_new(
+            undefined, undefined, undefined, undefined, undefined,
+        ))
+    };
+    let locked = || {
+        let stream = alloc_writable(0, 0, 0, 1.0);
+        let Ok(writer) = writable::acquire_writer(WsRef(stream)) else {
+            panic!("a new stream is not locked");
+        };
+        (stream, writer)
+    };
+    let dropped = alloc_writable(0, 0, 0, 1.0);
+    let (dropped_locked, dropped_writer) = locked();
+    let dropped_transform = TsRef(transform());
+    let dropped_side = with_ts(dropped_transform, |t| t.writable_handle).unwrap();
+
+    let closed = alloc_writable(0, 0, 0, 1.0);
+    with_ws(WsRef(closed), |s| s.state = WritableState::Closed).unwrap();
+    let (held_locked, held_writer) = locked();
+    let held_transform = TsRef(transform());
+    let held_side = with_ts(held_transform, |t| t.writable_handle).unwrap();
+    let held_controller = alloc_writable(0, 0, 0, 1.0);
+    // The writer names its stream, the writable side its transform, and a
+    // controller is a word of its own.
+    let _held = scope.root_nanbox_f64_slice(&[
+        stream_value(closed),
+        held_writer.value(),
+        stream_value(held_side),
+        state::writable_controller_value(held_controller),
+    ]);
+
+    settle_starts();
+    perry_runtime::gc::js_gc_collect();
+    assert!(ws_exists(WsRef(dropped)), "a Rust frame may still hold it");
+    collect_twice();
+    for stream in [dropped, dropped_locked, dropped_side] {
+        assert!(!ws_exists(WsRef(stream)), "nothing names {stream:#x}");
+    }
+    assert!(!writer_exists(dropped_writer));
+    assert!(!ts_exists(dropped_transform));
+    for stream in [closed, held_locked, held_side, held_controller] {
+        assert!(ws_exists(WsRef(stream)), "{stream:#x} is named");
+    }
+    assert!(writer_exists(held_writer));
+    assert!(ts_exists(held_transform));
+    let reused: Vec<usize> = (0..5).map(|_| next_stream_id()).collect();
+    assert!(
+        reused.contains(&dropped) && !reused.contains(&closed),
+        "only a released id is given out again"
     );
 }
 
+/// The trace that releases an id deletes the weak entries keyed by it, and
+/// what a stream holds stays: a queued Response is named by nothing else.
 #[test]
-fn live_stream_ids_never_enter_the_pool() {
+fn a_weak_entry_goes_with_its_stream() {
+    use perry_runtime::weakref::{js_weakmap_get, js_weakmap_new, js_weakmap_set};
     let _serial = serial_guard();
-    idalloc::test_reset_pools();
-    let id = alloc_writable(0, 0, 0, 1.0);
-    idalloc::retire_writable_terminal(id); // Writable → not terminal
-    assert_eq!(idalloc::test_pool_occurrences(id), 0);
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let map = js_weakmap_new();
+    let map = perry_runtime::value::js_nanbox_pointer(map as i64);
+    let stream = || stream_value(alloc_writable(0, 0, 0, 1.0));
+    let (dropped, held, queued) = (stream(), stream(), stream());
+    let kept = scope.root_nanbox_f64_slice(&[map, held]);
+    let map = &kept[0];
+    for (key, value) in [(dropped, 1.0), (held, 2.0), (queued, 3.0)] {
+        js_weakmap_set(map.get_nanbox_f64(), key, value);
+    }
+    let holder = stream_id(held);
+    with_ws(WsRef(holder), |s| {
+        s.write_queue
+            .push_back((queued.to_bits(), std::ptr::null_mut(), 1.0))
+    });
+    collect_twice();
+    collect_twice();
+    let entry = |key: f64| js_weakmap_get(map.get_nanbox_f64(), key).to_bits();
+    assert_eq!(entry(dropped), TAG_UNDEFINED);
+    assert_eq!(entry(held), 2.0f64.to_bits());
+    assert_eq!(entry(queued), 3.0f64.to_bits());
 }
 
 /// #12862: a keep-alive fetch whose small body is fully queued and closed
@@ -119,7 +167,7 @@ fn whole_body_collected_after_close_resolves() {
         unsafe {
             native_enqueue(id, b"0123456789abcdef");
             js_readable_stream_controller_close(id.controller_value());
-            collect_body(id, body, String::new(), byte_count);
+            collect_body(id, body, String::new(), upload_chunk, byte_count);
         }
         assert_eq!(js_promise_state(body), 1, "the body promise resolves");
         assert_eq!(js_promise_value(body), 16.0, "with the whole queued body");
@@ -163,12 +211,6 @@ fn delivering_native_bodies(count: usize) -> Vec<usize> {
         .collect()
 }
 
-#[inline(never)]
-fn scrub_stack() -> u64 {
-    let words = std::hint::black_box([0u64; 512]);
-    words.iter().sum()
-}
-
 /// GC objects: an unreferenced ReadableStream is reclaimed by the collector
 /// (its payload drops), and a dropped fetch body paused at capacity tells its
 /// producer so (`alive` turns false; the engine then aborts the exchange). A
@@ -179,18 +221,15 @@ fn unreferenced_paused_native_body_is_reclaimed_and_reports_dead() {
     let dropped = std::rc::Rc::new(std::cell::Cell::new(0u32));
     let paused = paused_native_bodies(32, native::NATIVE_BODY_WINDOW, &dropped);
     let delivering = delivering_native_bodies(8);
-    scrub_stack();
-    perry_runtime::gc::js_gc_collect();
-    perry_runtime::gc::js_gc_collect();
+    perry_runtime::gc::testing::collect_rooted_only(2);
     let dead = paused.iter().filter(|&&ctx| !native_alive(ctx)).count();
     assert_eq!(
         dropped.get() as usize,
         dead,
         "every reclaimed body counts its death on the producer's cell"
     );
-    // A stray conservative stack word may pin one; reclaim is the rule.
     assert!(
-        dead >= 24,
+        dead == 32,
         "only {dead} of 32 dropped paused bodies were reclaimed"
     );
     assert!(
@@ -215,13 +254,11 @@ fn dropped_native_body_paused_below_the_pause_credit_is_reclaimed() {
     let _serial = serial_guard();
     let dropped = std::rc::Rc::new(std::cell::Cell::new(0u32));
     let paused = paused_native_bodies(32, native::NATIVE_BODY_WINDOW - 4096, &dropped);
-    scrub_stack();
-    perry_runtime::gc::js_gc_collect();
-    perry_runtime::gc::js_gc_collect();
+    perry_runtime::gc::testing::collect_rooted_only(2);
     let dead = paused.iter().filter(|&&ctx| !native_alive(ctx)).count();
     assert_eq!(dropped.get() as usize, dead);
     assert!(
-        dead >= 24,
+        dead == 32,
         "only {dead} of 32 dropped bodies paused at 4096 bytes of credit were reclaimed"
     );
     for ctx in paused {
@@ -289,17 +326,32 @@ fn transform_root_scanner_writes_relocated_pointers_back() {
         }
     }
 
-    // The transform bookkeeping of a writable (deferred close) is traced with
-    // its record, and a moving visitor's rewrite lands in the record (a
-    // readable's lives in its object's slots).
-    let mut writable =
-        WritableStreamData::new(0, 0, 0, 0, 1.0, std::ptr::null_mut(), std::ptr::null_mut());
-    writable.transform_pending_close = Some(0x3100 as *mut Promise);
+    // Everything a writable's queue holds is traced with its record, and a
+    // moving visitor's rewrite lands in the record (a readable's lives in its
+    // object's slots).
+    let mut writable = WritableStreamData::new(0, 0, 0, 0, 1.0);
+    writable
+        .write_queue
+        .push_back((0x7ffd_0000_0000_1100, 0x2100 as *mut Promise, 1.0));
+    writable.in_flight = 0x3100 as *mut Promise;
+    writable.close_request = 0x4100 as *mut Promise;
+    writable.pending_abort = Some(PendingAbort {
+        promise: 0x5100 as *mut Promise,
+        reason: 0x7ffd_0000_0000_6100,
+        was_already_erroring: false,
+    });
+    writable.write_reactions = [0x7100, 0x8100];
     writable.trace(&mut RelocatingVisitor);
     assert_eq!(
-        writable.transform_pending_close,
-        Some(0x4100 as *mut Promise)
+        writable.write_queue[0],
+        (0x7ffd_0000_0000_2100, 0x3100 as *mut Promise, 1.0)
     );
+    assert_eq!(writable.in_flight, 0x4100 as *mut Promise);
+    assert_eq!(writable.close_request, 0x5100 as *mut Promise);
+    let abort = writable.pending_abort.unwrap();
+    assert_eq!(abort.promise, 0x6100 as *mut Promise);
+    assert_eq!(abort.reason, 0x7ffd_0000_0000_7100);
+    assert_eq!(writable.write_reactions, [0x8100, 0x9100]);
 }
 
 #[test]
@@ -340,6 +392,43 @@ fn lossy_decode_keeps_an_incomplete_tail_behind_an_invalid_byte() {
     assert!(truncated.is_empty());
 }
 
+/// WTF-8 text in chunks: a pair split over two is one character, and every
+/// surrogate left alone one U+FFFD.
+#[test]
+fn text_encoder_keeps_a_high_surrogate_for_the_next_chunk() {
+    const HIGH: &[u8] = b"\xED\xA0\xBD";
+    const LOW: &[u8] = b"\xED\xB8\x80";
+    let encode = |chunks: &[&[u8]]| {
+        let mut high = None;
+        let encoded = chunks
+            .iter()
+            .map(|chunk| encode_text_chunk(&mut high, chunk));
+        let text: Vec<String> = encoded.map(|out| String::from_utf8(out).unwrap()).collect();
+        (text.join("|"), high)
+    };
+    let high = Some(0xD83D);
+    for (chunks, text, left) in [
+        (
+            &[&[b"a", HIGH].concat()[..], &[LOW, b"b"].concat()] as &[&[u8]],
+            "a|\u{1F600}b",
+            None,
+        ),
+        (&[HIGH, b"", LOW], "||\u{1F600}", None),
+        (&[HIGH, HIGH, LOW], "|\u{FFFD}|\u{1F600}", None),
+        (&[HIGH, b"b"], "|\u{FFFD}b", None),
+        (&[LOW, HIGH], "\u{FFFD}|", high),
+        (&[HIGH, &[LOW, HIGH].concat()], "|\u{1F600}", high),
+        (
+            &[&[b"x", LOW, HIGH, b"y"].concat()],
+            "x\u{FFFD}\u{FFFD}y",
+            None,
+        ),
+        (&["\u{D55C}\u{1F600}".as_bytes()], "\u{D55C}\u{1F600}", None),
+    ] {
+        assert_eq!(encode(chunks), (text.to_string(), left), "{chunks:?}");
+    }
+}
+
 #[test]
 fn transform_terminate_closes_readable_and_errors_writable() {
     let _serial = serial_guard();
@@ -352,6 +441,8 @@ fn transform_terminate_closes_readable_and_errors_writable() {
     assert!(unsafe { dispatch_stream_method(readable, "terminate", &[]) }.is_none());
     let controller = controller_value(stream_id(readable));
     assert!(unsafe { dispatch_stream_method(controller, "terminate", &[]) }.is_some());
+    // The writable errors once its start() has settled.
+    settle_starts();
     assert!(matches!(
         rs_rec(RsRef(stream_id(readable))).as_deref().unwrap().state,
         ReadableState::Closed
@@ -412,7 +503,7 @@ fn pipe_through_rejects_locked_endpoints_before_starting() {
 }
 
 #[test]
-fn buffered_tee_demand_skips_only_the_cold_source_hop() {
+fn a_first_tee_demand_queues_one_job() {
     let _serial = serial_guard();
     // Keep this assertion about jobs scheduled by the calls below, not work
     // left behind by an earlier stream test on the same worker thread.
@@ -436,11 +527,11 @@ fn buffered_tee_demand_skips_only_the_cold_source_hop() {
 
     assert_eq!(
         buffered_jobs, 1,
-        "a pre-buffered source needs only the fanout reaction job"
+        "a pre-buffered source needs only the delivery job"
     );
     assert_eq!(
-        empty_jobs, 2,
-        "an empty cold source must retain the Flight-calibrated demand hop"
+        empty_jobs, 1,
+        "an empty cold source is pulled from the demand hop, not in a second job"
     );
 
     state::test_remove(&[buffered, empty]);
@@ -463,12 +554,11 @@ extern "C" fn next_recording_this(
     f64::from_bits(TAG_UNDEFINED)
 }
 
-/// An async-iterable source's `next()` is a METHOD call: the iterator is its
-/// receiver. The body reads `this` only from its receiver parameter, so this
-/// fails if `call_iterator_next` makes a plain call (the body would see
-/// `undefined`).
+/// `ReadableStream.from()` calls `next()` on a pull, with the iterator as its
+/// receiver.
 #[test]
 fn iterator_next_is_called_with_the_iterator_as_its_receiver() {
+    let _serial = serial_guard();
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let next = scope.root_raw_mut_ptr(js_closure_alloc(
         perry_runtime::fn_info!(next_recording_this, 0; with_declared(0)),
@@ -479,7 +569,7 @@ fn iterator_next_is_called_with_the_iterator_as_its_receiver() {
         0,
         NEXT_NOT_CALLED,
     );
-    let iterator_obj = scope.root_raw_mut_ptr(js_object_alloc(0, 1));
+    let iterator_obj = scope.root_raw_mut_ptr(js_object_alloc(0, 2));
     let key = js_string_from_bytes(b"next".as_ptr(), 4);
     let next_value = f64::from_bits(
         JSValue::pointer(next.get_raw_mut_ptr::<ClosureHeader>() as *const u8).bits(),
@@ -493,8 +583,21 @@ fn iterator_next_is_called_with_the_iterator_as_its_receiver() {
         JSValue::object_ptr(iterator_obj.get_raw_mut_ptr::<ObjectHeader>() as *mut u8).bits(),
     ));
 
-    let result = unsafe { call_iterator_next(iterator.get_nanbox_f64()) };
-    assert!(result.is_some());
+    unsafe {
+        let self_iterator = js_closure_alloc(
+            perry_runtime::fn_info!(returns_this, 0; with_declared(0)),
+            0,
+        );
+        let symbol = perry_runtime::symbol::well_known_symbol("asyncIterator");
+        perry_runtime::symbol::js_object_set_symbol_property(
+            iterator.get_nanbox_f64(),
+            f64::from_bits(JSValue::pointer(symbol as *const u8).bits()),
+            f64::from_bits(JSValue::pointer(self_iterator as *const u8).bits()),
+        );
+        let stream = js_readable_stream_from_iterable(iterator.get_nanbox_f64());
+        js_reader_read(js_readable_stream_get_reader(stream));
+    }
+    js_promise_run_microtasks();
     let seen = perry_runtime::closure::js_closure_get_capture_f64(
         next.get_raw_mut_ptr::<ClosureHeader>(),
         0,
@@ -504,6 +607,13 @@ fn iterator_next_is_called_with_the_iterator_as_its_receiver() {
         iterator.get_nanbox_f64().to_bits(),
         "next() must see the iterator as `this`"
     );
+}
+
+extern "C" fn returns_this(
+    _closure: *const ClosureHeader,
+    this: perry_runtime::closure::JsThis,
+) -> f64 {
+    this.as_f64()
 }
 
 extern "C" fn collecting_pair_getter(
@@ -522,12 +632,13 @@ extern "C" fn collecting_pair_getter(
         1,
         calls + 1.0,
     );
-    perry_runtime::gc::gc_collect_minor();
+    perry_runtime::gc::testing::rooted_only(perry_runtime::gc::gc_collect_minor);
     getter.with_const_ptr::<ClosureHeader, _>(|closure| {
         perry_runtime::closure::js_closure_set_capture_f64(
             closure as *mut ClosureHeader,
             2,
-            (receiver.get_nanbox_f64().to_bits() != receiver_before) as u8 as f64,
+            perry_runtime::gc::testing::kept(receiver.get_nanbox_f64(), receiver_before) as u8
+                as f64,
         );
     });
     endpoint
@@ -539,14 +650,14 @@ fn pipe_through_pair_survives_a_moving_getter() {
     // Rust unit tests bypass the generated program's startup. Register the
     // handle/accessor roots before the getters deliberately collect.
     perry_runtime::gc::gc_init();
-    struct RestoreGc(i32);
+    struct RestoreGc;
     impl Drop for RestoreGc {
         fn drop(&mut self) {
             perry_runtime::gc::js_gc_write_barriers_emitted(0);
-            perry_runtime::gc::js_gc_force_evacuation_test_override(self.0);
         }
     }
-    let _restore = RestoreGc(perry_runtime::gc::js_gc_force_evacuation_test_override(1));
+    let _restore = RestoreGc;
+    perry_runtime::gc::testing::poison();
     perry_runtime::gc::js_gc_write_barriers_emitted(1);
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     unsafe {
@@ -628,10 +739,9 @@ fn pipe_through_pair_survives_a_moving_getter() {
             ),
         );
         assert_eq!(output.to_bits(), readable.get_nanbox_f64().to_bits());
-        assert_ne!(
-            pair.get_raw_mut_ptr::<ObjectHeader>(),
-            pair_before,
-            "the getters must have moved the transform pair"
+        assert!(
+            perry_runtime::gc::testing::kept(pair.get_raw_mut_ptr::<ObjectHeader>(), pair_before),
+            "the getters' collections must have reached the transform pair"
         );
         for getter in [getter, writer_getter] {
             getter.with_mut_ptr::<ClosureHeader, _>(|closure| {
@@ -643,7 +753,7 @@ fn pipe_through_pair_survives_a_moving_getter() {
                 assert_eq!(
                     perry_runtime::closure::js_closure_get_capture_f64(closure, 2),
                     1.0,
-                    "each endpoint getter must move its receiver"
+                    "each endpoint getter's collection must reach its receiver"
                 );
             });
         }
@@ -950,6 +1060,7 @@ fn writable_close_clears_after_the_close_algorithm_and_abort_keeps_closed() {
         1.0,
         counting_closure1(),
     );
+    with_ws(WsRef(id), |s| s.started = true);
     let calls = algorithm_calls();
     let close = unsafe { js_writable_stream_close(stream_value(id)) };
     assert_eq!(algorithm_calls(), calls + 1, "close algorithm runs once");
@@ -1012,7 +1123,7 @@ fn transform_flush_clears_the_transformer() {
     let transform_id = stream_id(stream);
     let writable = stream_id(unsafe { js_transform_stream_writable(stream) });
     let calls = algorithm_calls();
-    let close = unsafe { transform_close(writable) };
+    let close = unsafe { js_writable_stream_close(stream_value(writable)) };
     js_promise_run_microtasks();
     assert_eq!(algorithm_calls(), calls + 1, "flush runs once");
     assert_eq!(perry_runtime::promise::js_promise_state(close), 1);
@@ -1057,14 +1168,14 @@ extern "C" fn collecting_sink_algorithm(
 fn writable_requests_settle_across_a_moving_sink() {
     let _serial = serial_guard();
     perry_runtime::gc::gc_init();
-    struct RestoreGc(i32);
+    struct RestoreGc;
     impl Drop for RestoreGc {
         fn drop(&mut self) {
             perry_runtime::gc::js_gc_write_barriers_emitted(0);
-            perry_runtime::gc::js_gc_force_evacuation_test_override(self.0);
         }
     }
-    let _restore = RestoreGc(perry_runtime::gc::js_gc_force_evacuation_test_override(1));
+    let _restore = RestoreGc;
+    perry_runtime::gc::testing::poison();
     perry_runtime::gc::js_gc_write_barriers_emitted(1);
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     unsafe {
@@ -1136,7 +1247,7 @@ extern "C" fn to_string_writing_inner(
     let writable_id = perry_runtime::closure::js_closure_get_capture_f64(closure, 0) as usize;
     let inner = js_string_from_bytes(b"inner".as_ptr(), 5);
     unsafe {
-        transform_write(
+        write_chunk(
             writable_id,
             f64::from_bits(JSValue::string_ptr(inner).bits()),
         )
@@ -1153,13 +1264,7 @@ fn text_encoder_nested_write_during_coercion_is_encoded() {
     let _serial = serial_guard();
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let handle = scope.root_nanbox_f64(unsafe {
-        super::transform::alloc_transform_stream(
-            0,
-            0,
-            0,
-            Some(NativeTransformKind::TextEncoder),
-            1.0,
-        )
+        new_native_transform(NativeTransformKind::TextEncoder { high: None })
     });
     let readable_id = stream_id(unsafe { js_transform_stream_readable(handle.get_nanbox_f64()) });
     let writable_id = stream_id(unsafe { js_transform_stream_writable(handle.get_nanbox_f64()) });
@@ -1184,16 +1289,10 @@ fn text_encoder_nested_write_during_coercion_is_encoded() {
     let chunk = f64::from_bits(
         JSValue::object_ptr(chunk_obj.get_raw_mut_ptr::<ObjectHeader>() as *mut u8).bits(),
     );
-    unsafe { transform_write(writable_id, chunk) };
-    // The nested write queues behind the outer one and runs on read demand.
-    unsafe { super::transform::transform_release_writes(readable_id) };
-    perry_runtime::promise::js_promise_run_microtasks();
-
-    assert_eq!(
-        with_ws(WsRef(writable_id), |s| s.transform_pending_writes),
-        Some(0),
-        "the nested write ran"
-    );
+    with_rs(RsRef(readable_id), |s| s.high_water_mark = 4.0);
+    unsafe { write_chunk(writable_id, chunk) };
+    // The nested write queues behind the outer one.
+    js_promise_run_microtasks();
     let texts = with_rs(RsRef(readable_id), |s| {
         let mut texts = Vec::new();
         while let Some(popped) = s.pop_chunk() {
@@ -1258,19 +1357,23 @@ fn byob_request_survives_a_rejected_response() {
         let (_, _, ctrl) = byte_stream_with_parked_read(1);
         let request = js_readable_stream_controller_byob_request(ctrl);
         let stream = state::byob_request_stream(request);
-        assert!(perry_runtime::exception::catch_js_throw(|| {
-            byob::byob_request_respond(stream, 2.0)
-        })
-        .is_err());
+        assert!(
+            perry_runtime::exception::catch_js_throw(|| {
+                byob::byob_request_respond(request, 2.0)
+            })
+            .is_err()
+        );
         assert_eq!(
             js_readable_stream_controller_byob_request(ctrl).to_bits(),
             request.to_bits()
         );
         let empty = f64::from_bits(alloc_uint8array_from_bytes(&[]));
-        assert!(perry_runtime::exception::catch_js_throw(|| {
-            byob::byob_request_respond_with_new_view(stream, empty)
-        })
-        .is_err());
+        assert!(
+            perry_runtime::exception::catch_js_throw(|| {
+                byob::byob_request_respond_with_new_view(stream, empty)
+            })
+            .is_err()
+        );
         assert_eq!(
             js_readable_stream_controller_byob_request(ctrl).to_bits(),
             request.to_bits()
@@ -1286,7 +1389,7 @@ fn answered_byob_request_cannot_answer_the_next_read() {
     unsafe {
         let (id, reader, ctrl) = byte_stream_with_parked_read(1);
         let first = js_readable_stream_controller_byob_request(ctrl);
-        byob::byob_request_respond(state::byob_request_stream(first), 1.0);
+        byob::byob_request_respond(first, 1.0);
         let view = f64::from_bits(alloc_uint8array_from_bytes(&[0]));
         js_reader_read_with_view(reader, view);
         let second = js_readable_stream_controller_byob_request(ctrl);
@@ -1294,6 +1397,63 @@ fn answered_byob_request_cannot_answer_the_next_read() {
         assert_eq!(state::byob_request_stream(first), 0);
         assert_eq!(state::byob_request_stream(second), id);
         assert_eq!(byob::byob_request_view(first).to_bits(), TAG_NULL);
+    }
+}
+
+/// `byobRequest` offers a buffer for a default read of a stream with an
+/// `autoAllocateChunkSize`, and the bytes the source puts there are the read.
+#[test]
+fn a_default_read_takes_the_bytes_of_an_auto_allocated_buffer() {
+    let _serial = serial_guard();
+    unsafe {
+        let id = alloc_readable_with_type(0, 0, 0, 0.0, true);
+        with_rs(RsRef(id), |s| s.auto_allocate = 4.0);
+        let ctrl = objects::slot(state::object_at(id).unwrap(), objects::rs::CONTROLLER);
+        let request = || js_readable_stream_controller_byob_request(ctrl);
+        // No read waits: no buffer.
+        assert_eq!(request().to_bits(), TAG_NULL);
+        let reader = js_readable_stream_get_reader(stream_value(id));
+        let read = js_reader_read(reader);
+        let offered = request();
+        assert_eq!(offered.to_bits(), request().to_bits());
+        let view = byob::byob_request_view(offered);
+        assert_eq!(byob::chunk_byte_length(view.to_bits()), 4.0);
+        assert!(!byob::has_pending(id));
+        byob::byob_request_respond(offered, 1.0);
+        assert_eq!(js_promise_state(read), 1);
+        assert_eq!(state::byob_request_stream(offered), 0);
+        // The chunk of an `enqueue` is the read, and ends the request.
+        let read = js_reader_read(reader);
+        let offered = request();
+        let chunk = f64::from_bits(alloc_uint8array_from_bytes(&[1, 2, 3, 4, 5]));
+        js_readable_stream_controller_enqueue(ctrl, chunk);
+        assert_eq!(js_promise_state(read), 1);
+        assert_eq!(state::byob_request_stream(offered), 0);
+        assert_eq!(request().to_bits(), TAG_NULL);
+    }
+}
+
+/// No buffer has 2**40 bytes: `releaseLock()` and `close()` go on without one,
+/// and the waiting read settles.
+#[test]
+fn an_auto_allocated_buffer_that_cannot_be_made_stops_no_release_or_close() {
+    let _serial = serial_guard();
+    unsafe {
+        let id = alloc_readable_with_type(0, 0, 0, 0.0, true);
+        with_rs(RsRef(id), |s| s.auto_allocate = 1_099_511_627_776.0);
+        let ctrl = objects::slot(state::object_at(id).unwrap(), objects::rs::CONTROLLER);
+        let reader = js_readable_stream_get_reader(stream_value(id));
+        let read = js_reader_read(reader);
+        js_reader_release_lock(reader);
+        assert_eq!(js_promise_state(read), 2);
+        assert!(with_rs(RsRef(id), |s| s.reader_handle().is_none()).unwrap());
+        assert_eq!(
+            js_readable_stream_controller_byob_request(ctrl).to_bits(),
+            TAG_NULL
+        );
+        let read = js_reader_read(js_readable_stream_get_reader(stream_value(id)));
+        controller::program_controller_close(ctrl);
+        assert_eq!(js_promise_state(read), 1);
     }
 }
 
@@ -1305,7 +1465,7 @@ fn invalidated_byob_request_throws_from_method_dispatch() {
     unsafe {
         let (_, _, ctrl) = byte_stream_with_parked_read(1);
         let request = js_readable_stream_controller_byob_request(ctrl);
-        byob::byob_request_respond(state::byob_request_stream(request), 1.0);
+        byob::byob_request_respond(request, 1.0);
         let view = f64::from_bits(alloc_uint8array_from_bytes(&[0]));
         let message = |call: &dyn Fn() -> f64| {
             let thrown = perry_runtime::exception::catch_js_throw(call).expect_err("throws");
@@ -1323,12 +1483,87 @@ fn invalidated_byob_request_throws_from_method_dispatch() {
         );
         let stream = state::byob_request_stream(request);
         assert_eq!(
-            message(&|| byob::byob_request_respond(stream, 1.0)),
+            message(&|| byob::byob_request_respond(request, 1.0)),
             invalidated
         );
         assert_eq!(
             message(&|| byob::byob_request_respond_with_new_view(stream, view)),
             invalidated
         );
+    }
+}
+
+/// A body that ends inside an element of a parked read closes from native code,
+/// where no JS frame can catch: the stream errors and nothing throws.
+#[test]
+fn native_close_inside_an_element_errors_without_throwing() {
+    let _serial = serial_guard();
+    unsafe {
+        let id = alloc_readable_with_type(0, 0, 0, 0.0, true);
+        let reader = js_readable_stream_get_byob_reader(stream_value(id));
+        let view = perry_runtime::typedarray_hook_slots::typed_array_alloc(
+            perry_runtime::typedarray::KIND_UINT16,
+            1,
+        );
+        let read =
+            js_reader_read_with_view(reader, f64::from_bits(JSValue::pointer(view.cast()).bits()));
+        let byte = f64::from_bits(alloc_uint8array_from_bytes(&[1]));
+        js_readable_stream_controller_enqueue(controller_value(id), byte);
+        let closed = perry_runtime::exception::catch_js_throw(|| {
+            js_readable_stream_controller_close(controller_value(id))
+        });
+        assert!(closed.is_ok());
+        assert_eq!(perry_runtime::promise::js_promise_state(read), 2);
+        let errored = with_rs(RsRef(id), |s| s.state == ReadableState::Errored);
+        assert_eq!(errored, Some(true));
+    }
+}
+
+/// Records how many write() calls run at once: each stays pending until the
+/// test settles its promise, held in capture 0.
+extern "C" fn pending_write(
+    closure: *const ClosureHeader,
+    _this: perry_runtime::closure::JsThis,
+    _chunk: f64,
+    _controller: f64,
+) -> f64 {
+    let calls = perry_runtime::closure::js_closure_get_capture_f64(closure, 1);
+    perry_runtime::closure::js_closure_set_capture_f64(
+        closure as *mut ClosureHeader,
+        1,
+        calls + 1.0,
+    );
+    f64::from_bits(js_closure_get_capture_ptr(closure, 0) as u64)
+}
+
+#[test]
+fn one_write_is_in_flight_and_the_rest_wait_in_the_queue() {
+    let _serial = serial_guard();
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let gate = scope.root_raw_mut_ptr(js_promise_new());
+    let write = scope.root_raw_mut_ptr(js_closure_alloc(
+        perry_runtime::fn_info!(pending_write, 2; with_declared(2)),
+        2,
+    ));
+    let write_ptr = || write.get_raw_mut_ptr::<ClosureHeader>();
+    js_closure_set_capture_ptr(
+        write_ptr(),
+        0,
+        box_promise(gate.get_raw_mut_ptr()).to_bits() as i64,
+    );
+    perry_runtime::closure::js_closure_set_capture_f64(write_ptr(), 1, 0.0);
+    let calls = || perry_runtime::closure::js_closure_get_capture_f64(write_ptr(), 1);
+    let id = alloc_writable(write_ptr() as i64, 0, 0, 1.0);
+    let writes =
+        [1.0, 2.0, 3.0].map(|chunk| scope.root_raw_mut_ptr(unsafe { write_chunk(id, chunk) }));
+    js_promise_run_microtasks();
+    assert_eq!(calls(), 1.0, "the second write waits for the first");
+    assert_eq!(with_ws(WsRef(id), |s| s.write_queue.len()), Some(2));
+    assert_eq!(js_promise_state(writes[0].get_raw_mut_ptr()), 0);
+    js_promise_resolve(gate.get_raw_mut_ptr(), f64::from_bits(TAG_UNDEFINED));
+    js_promise_run_microtasks();
+    assert_eq!(calls(), 3.0);
+    for write in &writes {
+        assert_eq!(js_promise_state(write.get_raw_mut_ptr()), 1);
     }
 }

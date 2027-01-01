@@ -26,6 +26,7 @@ pub(crate) fn pool(m: &mut Model, name: &'static str) -> NodeId {
     m.host_pools.push((name, n));
     // The runtime realm's own pool (`node:<module>:<what>`) has no births.
     if perry_hir::realm_manifest::runtime_pool(name) {
+        crate::builtins::realm_reaches_pools(m);
         return n;
     }
     for b in table().births.iter().filter(|b| b.pools.contains(&name)) {
@@ -184,7 +185,8 @@ pub(crate) fn global_load(m: &mut Model, n: &str, dst: NodeId) -> bool {
             }
         }
         V::Accessor { get: None, .. } => m.add_prim(dst, crate::model::prim::UNDEF),
-        V::Any | V::Other => unknown(m, dst, e.name),
+        V::Primitive => m.add_prim(dst, crate::model::prim::ALL),
+        V::Function | V::Any | V::Other => unknown(m, dst, e.name),
     }
     true
 }

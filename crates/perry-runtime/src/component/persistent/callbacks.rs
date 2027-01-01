@@ -1,4 +1,5 @@
 use super::*;
+use crate::component::callback::ImportCall;
 use crate::gc::RuntimeHandle;
 
 pub(super) struct Batch<'a> {
@@ -10,9 +11,10 @@ pub(super) struct Batch<'a> {
 impl<'a> Batch<'a> {
     pub fn new(scope: &'a RuntimeHandleScope, component: f64, cleanup: bool) -> Self {
         let component = scope.root_nanbox_f64(component);
+        let frames = callback::FrameBatch::new(scope, component.get_nanbox_f64());
         Self {
             component,
-            frames: callback::FrameBatch::new(scope, component.get_nanbox_f64()),
+            frames,
             cleanup,
             first_exception: std::cell::Cell::new(None),
         }
@@ -126,12 +128,14 @@ pub(super) unsafe extern "C" fn invoke(
             callback::invoke_for(
                 frame,
                 Some(origin),
-                interface,
-                interface_len,
-                function,
-                function_len,
-                args,
-                args_len,
+                ImportCall {
+                    interface,
+                    interface_len,
+                    function,
+                    function_len,
+                    args,
+                    args_len,
+                },
                 out,
             )
         },

@@ -27,7 +27,7 @@
 //! into the runtime still needs its own), no call safepoints. Complete
 //! executables proven to have no Worker agents omit this pass entirely.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use inkwell::memory_buffer::MemoryBuffer;
 use inkwell::module::Module;
 use inkwell::passes::PassBuilderOptions;
@@ -79,6 +79,10 @@ pub(super) fn place(module: &Module<'_>, tm: &TargetMachine) -> Result<()> {
     // no thread executing this image can acquire a termination handle.
     // Absence of the proof stays conservative, including reusable libraries.
     if module.get_global_metadata_size("perry.no_workers") != 0 {
+        return Ok(());
+    }
+    // A native file runs like C: nothing interrupts it before it returns.
+    if module.get_global_metadata_size(crate::native_mode::MARKER) != 0 {
         return Ok(());
     }
     let ctx = module.get_context();
@@ -153,9 +157,9 @@ fn require_unwind_tables(module: &Module<'_>) {
 mod tests {
     use super::super::{global_init, parse_ir_text};
     use super::*;
+    use inkwell::OptimizationLevel;
     use inkwell::context::Context;
     use inkwell::targets::{CodeModel, RelocMode, Target, TargetTriple};
-    use inkwell::OptimizationLevel;
 
     /// A call-free loop in a function with no GC strategy, after O3: the
     /// shape #12633 could not stop.
@@ -287,6 +291,13 @@ entry:
         assert!(!ir.contains("PERRY_LOOP_INTERRUPT_ARMED"), "{ir}");
         assert!(!ir.contains("js_loop_interrupt"), "{ir}");
         assert!(!ir.contains("gc.safepoint_poll"), "{ir}");
+    }
+
+    #[test]
+    fn a_native_file_gets_no_polls() {
+        let marker = crate::native_mode::MARKER;
+        let ir = polled(&format!("{SPIN}\n!{marker} = !{{!0}}\n!0 = !{{}}\n"));
+        assert!(!ir.contains("PERRY_LOOP_INTERRUPT_ARMED"), "{ir}");
     }
 
     #[test]

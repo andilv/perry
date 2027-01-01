@@ -1,7 +1,7 @@
 //! `ErrorHeader` layout regressions.
 //!
 //! Split out of `error.rs` to keep that file under the 2,000-line CI
-//! cap (`scripts/check_file_size.sh`). Included from there with
+//! cap (`scripts/check/check_file_size.sh`). Included from there with
 //! `#[cfg(test)] #[path = "error_header_tests.rs"] mod header_unification_tests;`,
 //! so `use super::*` still resolves against `error.rs`.
 
@@ -61,28 +61,30 @@ fn an_error_born_in_a_dead_closure_slot_does_not_inherit_its_shape() {
         "the fixture needs a closure the exact size of an ErrorHeader"
     );
     unsafe {
-        // Several dead slots, not one: `alloc_error` allocates its name and
-        // frame strings first, and one of those may take a same-size slot.
-        let dead: Vec<*mut u8> = (0..8)
+        // Whole pages of them: closures and errors take their cells from
+        // different pages, and a page changes its use only when it is free.
+        let dead: Vec<*mut u8> = (0..4096)
             .map(|_| js_closure_alloc(std::ptr::null(), 6) as *mut u8)
             .collect();
-        {
-            let mut free_list = crate::gc::hot_arena_free_list().borrow_mut();
-            for &slot in &dead {
-                let header = crate::value::addr_class::try_read_gc_header(slot as usize)
-                    .expect("an arena closure carries a GC header");
-                free_list.insert(0, (slot, header.size as usize));
+        // Nothing roots them: a full that reads no stack word frees them all.
+        let cycles = crate::gc::testing::collections();
+        crate::gc::testing::rooted_only(|| crate::gc::js_gc_collect());
+        assert!(crate::gc::testing::collections() > cycles);
+        assert!(
+            dead.iter()
+                .all(|&slot| crate::pheap::cell_of(slot as usize).is_none()),
+            "premise: the full freed the dead closures"
+        );
+        // The heap hands a freed slot out again when its run comes round.
+        let dead: std::collections::HashSet<*mut u8> = dead.into_iter().collect();
+        let mut err = js_error_new();
+        for _ in 0..200_000 {
+            if dead.contains(&(err as *mut u8)) {
+                break;
             }
+            err = js_error_new();
         }
-        crate::gc::hot_arena_free_list_nonempty().set(true);
 
-        let err = js_error_new();
-
-        {
-            let mut free_list = crate::gc::hot_arena_free_list().borrow_mut();
-            free_list.retain(|(slot, _)| !dead.contains(slot));
-            crate::gc::hot_arena_free_list_nonempty().set(!free_list.is_empty());
-        }
         assert!(
             dead.contains(&(err as *mut u8)),
             "the Error must reuse a dead closure's slot, or this test proves nothing"
@@ -123,6 +125,68 @@ fn a_set_of_an_error_message_keeps_it_non_enumerable() {
         assert_eq!(keys, vec![String::from("code")]);
         let attrs = crate::object::get_property_attrs(addr, "message").expect("message attributes");
         assert!(attrs.writable() && !attrs.enumerable() && attrs.configurable());
+    }
+}
+
+/// The own keys of an Error are in [[OwnPropertyKeys]] order (ECMA-262
+/// 10.1.11.1): array indices ascending, then the other strings, builtin ones
+/// first. A copy takes the symbol keys too (7.3.25 CopyDataProperties).
+#[test]
+fn an_errors_keys_are_ordered_and_a_copy_takes_its_symbols() {
+    let _lock = crate::gc::global_side_table_test_lock();
+    unsafe {
+        let _live = crate::gc::GcSuppressScope::new();
+        let err = js_error_new_with_message(crate::string::js_string_from_bytes(b"m".as_ptr(), 1));
+        let addr = err as usize;
+        let kind = crate::object::exotic_expando::ExoticKind::Error;
+        let value = crate::value::js_nanbox_pointer(err as i64);
+        for key in ["b", "10", "2"] {
+            assert!(crate::object::exotic_expando::exotic_set_property(
+                addr, kind, key, 1.0, value
+            ));
+        }
+        crate::symbol::js_object_set_symbol_property(
+            value,
+            crate::symbol::js_symbol_new_empty(),
+            5.0,
+        );
+        let keys = crate::object::exotic_expando::exotic_own_keys(kind, addr, true);
+        assert_eq!(keys, ["2", "10", "b"]);
+
+        let names = crate::value::js_nanbox_get_pointer(
+            crate::object::js_object_get_own_property_names(value),
+        ) as *const crate::array::ArrayHeader;
+        let names: Vec<String> = (0..crate::array::js_array_length(names))
+            .map(|i| {
+                let mut short = [0u8; crate::value::SHORT_STRING_MAX_LEN];
+                let name = crate::array::js_array_get(names, i);
+                let bytes = crate::string::js_string_key_bytes(name, &mut short).unwrap();
+                String::from_utf8(bytes.to_vec()).unwrap()
+            })
+            .collect();
+        assert_eq!(names, ["2", "10", "stack", "message", "b"]);
+
+        let copy = crate::object::js_object_literal_spread(
+            crate::value::js_nanbox_pointer(crate::object::js_object_alloc(0, 0) as i64),
+            value,
+        );
+        let symbols = crate::symbol::js_object_get_own_property_symbols(copy);
+        assert_eq!(
+            crate::array::js_array_length(symbols as *const crate::array::ArrayHeader),
+            1
+        );
+
+        // A getter takes the copy through the descriptor of each key.
+        crate::object::descriptor_state::set_accessor_descriptor(
+            addr,
+            "g".to_string(),
+            crate::object::descriptor_state::AccessorDescriptor { get: 0, set: 0 },
+        );
+        crate::object::js_object_literal_spread(
+            crate::value::js_nanbox_pointer(crate::object::js_object_alloc(0, 0) as i64),
+            value,
+        );
+        assert!((*err).stack.is_null(), "a copy does not format the trace");
     }
 }
 

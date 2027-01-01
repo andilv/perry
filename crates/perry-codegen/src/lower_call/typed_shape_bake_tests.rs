@@ -2,7 +2,7 @@
 //! allocation writes one header image with no object layout-state bits, for
 //! both pointer-free and pointer-bearing classes.
 
-use crate::{compile_module, AppMetadata, CompileOptions, ImportedClass};
+use crate::{AppMetadata, CompileOptions, ImportedClass, compile_module};
 use perry_hir::types::Type;
 use perry_hir::{
     BinaryOp, Class, ClassField, CompareOp, Expr, Function, Module, ModuleInitKind, Param, Stmt,
@@ -63,7 +63,7 @@ fn ir_opts() -> CompileOptions {
         constructor_param_counts: Default::default(),
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
-        imported_enums: Vec::new(),
+        imported_enums: Default::default(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -78,7 +78,7 @@ fn ir_opts() -> CompileOptions {
         program_has_worker: false,
         program_has_thread_agents: false,
         needs_stdlib: false,
-        program_is_synchronous: false,
+        program_is_synchronous: true,
         needs_ui: false,
         needs_geisterhand: false,
         geisterhand_port: 7676,
@@ -95,14 +95,15 @@ fn ir_opts() -> CompileOptions {
         dynamic_import_path_to_prefix: std::collections::HashMap::new(),
         deferred_module_prefixes: Default::default(),
         module_init_deps: Vec::new(),
-        module_deferred_init_deps: Vec::new(),
+        module_requests: Vec::new(),
         module_deferred_readiness: Vec::new(),
         program_has_tla: false,
         program_may_register_loader_hooks: false,
-        performance_now_is_clock: false,
-        process_stdio_unlinked: false,
+        performance_now_is_clock: false.into(),
+        process_stdio_unlinked: false.into(),
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
+        is_import_call_target: false,
         namespace_adopts_cjs_exports: false,
         debug_locations: false,
         module_source: None,
@@ -146,6 +147,7 @@ fn two_field_ctor(f0: &str, f1: &str, f1_ty: Type) -> Function {
                 default: None,
                 decorators: Vec::new(),
                 is_rest: false,
+                optional: false,
                 arguments_object: None,
             },
             Param {
@@ -156,6 +158,7 @@ fn two_field_ctor(f0: &str, f1: &str, f1_ty: Type) -> Function {
                 default: None,
                 decorators: Vec::new(),
                 is_rest: false,
+                optional: false,
                 arguments_object: None,
             },
         ],
@@ -312,6 +315,7 @@ fn loop_new_module_with(name: &str, f1_ty: Type, first: Expr, second: Expr) -> M
             default: None,
             decorators: Vec::new(),
             is_rest: false,
+            optional: false,
             arguments_object: None,
         }],
         return_type: Type::Number,
@@ -474,6 +478,7 @@ fn imported_remote() -> ImportedClass {
         has_own_constructor: true,
         constructor_has_rest: false,
         constructor_has_synthetic_arguments: false,
+        constructor_reads_new_target: true,
         has_instance_fields: true,
         method_names: vec!["read".to_string()],
         proven_this_method_names: Vec::new(),
@@ -494,7 +499,9 @@ fn imported_remote() -> ImportedClass {
         getter_return_types: Vec::new(),
         setter_names: Vec::new(),
         parent_name: None,
+        parent_is_global: false,
         field_names: vec!["child".to_string()],
+        unlisted_fields: Vec::new(),
         field_types: vec![Type::Union(vec![
             Type::Named("Remote".to_string()),
             Type::Null,

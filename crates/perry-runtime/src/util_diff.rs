@@ -12,6 +12,8 @@ struct DiffToken {
 
 struct DiffInput {
     tokens: Vec<DiffToken>,
+    /// The strings of the tokens: they may be new, and the list given may be a temporary.
+    _held: crate::gc::HeldValues,
     source: Option<String>,
 }
 
@@ -50,27 +52,32 @@ fn string_value_from_unit(unit: u16) -> f64 {
 }
 
 fn invalid_arg(name: &str, value: f64) -> ! {
-    let message = format!(
-        "The \"{}\" argument must be of type string. Received {}",
-        name,
-        crate::fs::validate::describe_received(value)
-    );
-    crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE")
+    crate::fs::validate::throw_received_type_error(
+        &format!(
+            "The \"{}\" argument must be of type string. Received ",
+            name
+        ),
+        value,
+    )
 }
 
 fn collect_input(value: f64, name: &str) -> DiffInput {
     let js_value = JSValue::from_bits(value.to_bits());
     if js_value.is_any_string() {
         let text = read_js_string(value).unwrap_or_default();
-        let tokens = text
-            .encode_utf16()
-            .map(|unit| DiffToken {
+        let mut tokens = Vec::new();
+        let mut held = crate::gc::HeldValues::new();
+        for unit in text.encode_utf16() {
+            let value = string_value_from_unit(unit);
+            held.push(value);
+            tokens.push(DiffToken {
                 key: vec![unit],
-                value: string_value_from_unit(unit),
-            })
-            .collect();
+                value,
+            });
+        }
         return DiffInput {
             tokens,
+            _held: held,
             source: Some(text),
         };
     }
@@ -78,11 +85,13 @@ fn collect_input(value: f64, name: &str) -> DiffInput {
     if let Some(arr) = array_ptr_from_value(value) {
         let len = js_array_length(arr);
         let mut tokens = Vec::with_capacity(len as usize);
+        let mut held = crate::gc::HeldValues::new();
         for i in 0..len {
             let element = js_array_get_f64(arr, i);
             let Some(text) = read_js_string(element) else {
                 invalid_arg(&format!("{}[{}]", name, i), element);
             };
+            held.push(element);
             tokens.push(DiffToken {
                 key: text.encode_utf16().collect(),
                 value: element,
@@ -90,6 +99,7 @@ fn collect_input(value: f64, name: &str) -> DiffInput {
         }
         return DiffInput {
             tokens,
+            _held: held,
             source: None,
         };
     }
@@ -158,3 +168,7 @@ pub extern "C" fn js_util_diff(actual: f64, expected: f64) -> f64 {
     }
     diff_to_array(&actual_input.tokens, &expected_input.tokens)
 }
+
+#[cfg(test)]
+#[path = "util_diff_birth_tests.rs"]
+mod birth_tests;

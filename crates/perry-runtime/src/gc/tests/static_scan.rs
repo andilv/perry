@@ -9,8 +9,8 @@
 use super::super::*;
 use super::support::*;
 use crate::gc::static_scan::sabotage;
-use crate::object::layout_desc::{perry_alloc_layout, PerryLayoutDesc, PerryLayoutKey};
-use crate::object::{js_register_class_declaration, ClassDeclaration};
+use crate::object::layout_desc::{PerryLayoutDesc, PerryLayoutKey, perry_alloc_layout};
+use crate::object::{ClassDeclaration, js_register_class_declaration};
 
 const CLASS: u32 = 60_291;
 const FIELDS: usize = 3;
@@ -122,9 +122,9 @@ fn collect_over_a_family_object(cycle: Cycle, sabotaged: bool) -> Result<(u32, b
         let intact = children.iter().enumerate().all(|(i, (old, bytes))| {
             let word = unsafe { *fields_after.add(i) };
             let now = (word & POINTER_MASK) as usize;
-            // A minor evacuates the child; a full mark leaves it where it is.
+            // No collection moves a child; it must be the same cell, reached.
             // Either way the word must name a live string with the same bytes.
-            (matches!(cycle, Cycle::FullMark) || now != *old) && string_bytes(now) == *bytes
+            now == *old && collection_reached(now) && string_bytes(now) == *bytes
         });
         (hits, intact)
     })
@@ -147,7 +147,7 @@ fn a_minor_scans_a_family_object_through_its_static_plan_and_moves_every_child()
     );
     assert!(
         intact,
-        "every field's young child must be evacuated and rewritten"
+        "every field's young child must be reached through the plan"
     );
 }
 
@@ -175,7 +175,7 @@ fn a_plan_that_drops_a_slot_is_refused_by_the_generic_walk_cross_check() {
 
 #[test]
 fn the_descriptor_plan_is_the_pointer_slots_of_the_representation() {
-    use crate::codegen_abi::{layout_gc_plan, LAYOUT_GC_PLAN_MAX_SLOTS, LAYOUT_GC_PLAN_STATIC};
+    use crate::codegen_abi::{LAYOUT_GC_PLAN_MAX_SLOTS, LAYOUT_GC_PLAN_STATIC, layout_gc_plan};
     // Slot 1 is an F64 lane and slot 3 a deprecated F64 lane: neither is scanned.
     let rep = (0b01u64 << 2) | (0b10u64 << 6);
     assert_eq!(layout_gc_plan(5, rep), LAYOUT_GC_PLAN_STATIC | 0b10101);

@@ -193,7 +193,7 @@ fn drift<T: SortWord>(
     }
     // Powersort node depth of the boundary between two runs: the first bit
     // in which the scaled midpoints of the runs differ.
-    let scale = ((1u64 << 62) + len as u64 - 1) / len as u64;
+    let scale = (1u64 << 62).div_ceil(len as u64);
     let depth = |left: usize, mid: usize, right: usize| {
         let x = (left + mid) as u64;
         let y = (mid + right) as u64;
@@ -203,7 +203,7 @@ fn drift<T: SortWord>(
         (len - len / 2).min(64)
     } else {
         // 2^(ceil(log2 n) / 2), then one Newton step towards sqrt(n).
-        let shift = (1 + (len | 1).ilog2()) / 2;
+        let shift = (len | 1).ilog2().div_ceil(2);
         ((1 << shift) + (len >> shift)) / 2
     };
     // Depths on the stack strictly increase and are below 64, so 66 entries
@@ -374,11 +374,7 @@ fn choose_pivot<T: SortWord>(v: &[T], le: &mut impl FnMut(T, T) -> bool) -> usiz
         let y = !le(v[c], v[a]);
         if x == y {
             let z = !le(v[c], v[b]);
-            if z ^ x {
-                c
-            } else {
-                b
-            }
+            if z ^ x { c } else { b }
         } else {
             a
         }
@@ -910,12 +906,8 @@ mod tests {
                 })
                 .collect();
             check(&few);
-            check(&(0..n).map(|i| (i % 257) as i32).collect::<Vec<_>>());
-            check(
-                &(0..n)
-                    .map(|i| ((i * 7919) % 1000) as i32)
-                    .collect::<Vec<_>>(),
-            );
+            check(&(0..n).map(|i| i % 257).collect::<Vec<_>>());
+            check(&(0..n).map(|i| (i * 7919) % 1000).collect::<Vec<_>>());
         }
     }
 
@@ -950,7 +942,7 @@ mod tests {
         for round in 0..20 {
             for &len in &lengths {
                 let base = -((values.len() + round * 13) as i32);
-                values.extend((0..len).map(|i| base + i as i32));
+                values.extend((0..len).map(|i| base + i));
             }
         }
         assert!(check(&values) < values.len() * 30);
@@ -984,14 +976,18 @@ mod tests {
                         _ => calls % 2 == 0,
                     }
                 });
-                assert!(order[..17]
-                    .iter()
-                    .chain(&order[17 + n..])
-                    .all(|x| *x == GUARD));
-                assert!(scratch[..17]
-                    .iter()
-                    .chain(&scratch[17 + n..])
-                    .all(|x| *x == GUARD));
+                assert!(
+                    order[..17]
+                        .iter()
+                        .chain(&order[17 + n..])
+                        .all(|x| *x == GUARD)
+                );
+                assert!(
+                    scratch[..17]
+                        .iter()
+                        .chain(&scratch[17 + n..])
+                        .all(|x| *x == GUARD)
+                );
                 order[17..17 + n].sort_unstable();
                 assert_eq!(order[17..17 + n], (0..n as u32).collect::<Vec<_>>());
             }

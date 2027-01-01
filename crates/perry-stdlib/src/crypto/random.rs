@@ -1,6 +1,6 @@
 use super::*;
 
-use perry_runtime::validators::{validate_integer, validate_string};
+use perry_runtime::validators::{throw_invalid_arg_type, validate_function, validate_string};
 
 /// The `crypto.randomBytes` size check (perry-runtime
 /// `random_bytes_size`), shared by the hex form.
@@ -20,40 +20,15 @@ pub extern "C" fn js_crypto_random_bytes_buffer(
 /// `crypto.randomBytes(size, callback)`, the callback form (perry-runtime
 /// `random_bytes_async`: the callback is scheduled, never called inline).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_crypto_random_bytes_async(size: f64, callback_bits: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_crypto_random_bytes_async(size: f64, callback_bits: f64) -> f64 {
     perry_runtime::object::native_module_crypto_random::random_bytes_async(size, callback_bits)
 }
 
 /// Generate random bytes and return as hex string
 /// crypto.randomBytes(size).toString('hex') -> string
 #[unsafe(no_mangle)]
-#[allow(unexpected_cfgs)] // `perry_gc_instruments` is check-cfg-declared only by perry-runtime's build script
 pub extern "C" fn js_crypto_random_bytes_hex(size: f64) -> *mut StringHeader {
-    perry_runtime::census_inputs! {
-        return perry_runtime::snap_census::input_call(
-            "random.crypto.hex",
-            &format!("{:?}", (size,)),
-            || {
-                perry_runtime::effect!(host_read, random);
-                let size = validate_random_bytes_size(size);
-
-                let mut bytes = vec![0u8; size];
-                rand::rng().fill_bytes(&mut bytes);
-                perry_runtime::census_inputs! {
-                perry_runtime::snap_census::record_input_value("crypto.random.bytes", &bytes); }
-                let hex_str = perry_hex::encode(&bytes);
-
-                js_string_from_bytes(hex_str.as_ptr(), hex_str.len() as u32)
-            },
-        );
-    }
-
-    // On the linux instrumented cohort the census arm above returns, leaving
-    // this tail unreachable there; on every other configuration it is the only
-    // live path. Both states are intentional.
-    #[allow(unreachable_code)]
-    #[cfg(not(all(perry_gc_instruments, target_os = "linux", target_arch = "x86_64")))]
-    {
+    perry_runtime::census_input_call!("random.crypto.hex", (size,), || {
         perry_runtime::effect!(host_read, random);
         let size = validate_random_bytes_size(size);
 
@@ -61,10 +36,10 @@ pub extern "C" fn js_crypto_random_bytes_hex(size: f64) -> *mut StringHeader {
         rand::rng().fill_bytes(&mut bytes);
         perry_runtime::census_inputs! {
         perry_runtime::snap_census::record_input_value("crypto.random.bytes", &bytes); }
-        let hex_str = perry_hex::encode(&bytes);
+        let hex_str = perry_codec::hex::encode(&bytes);
 
         js_string_from_bytes(hex_str.as_ptr(), hex_str.len() as u32)
-    }
+    })
 }
 
 /// Generate a random UUID v4 using crypto-secure random
@@ -74,38 +49,8 @@ pub extern "C" fn js_crypto_random_bytes_hex(size: f64) -> *mut StringHeader {
 /// `getrandom` per 128 UUIDs, like Node) unless the caller passes
 /// `{ disableEntropyCache: true }`, which draws fresh OS entropy.
 #[unsafe(no_mangle)]
-#[allow(unexpected_cfgs)] // `perry_gc_instruments` is check-cfg-declared only by perry-runtime's build script
-pub unsafe extern "C" fn js_crypto_random_uuid(options_bits: f64) -> *mut StringHeader {
-    perry_runtime::census_inputs! {
-        return perry_runtime::snap_census::input_call(
-            "random.crypto.uuid",
-            &format!("{:?}", (options_bits,)),
-            || {
-                perry_runtime::effect!(host_read, random);
-                let uuid = if validate_random_uuid_options(options_bits) {
-                    super::uuid::v4_uncached()
-                } else {
-                    super::uuid::v4()
-                };
-                // The bytes directly: `as_str` would re-validate 36 known-ASCII bytes as
-                // UTF-8 on every UUID only for the string constructor to copy them.
-                let uuid_bytes = uuid.as_bytes();
-                perry_runtime::census_inputs! {
-                perry_runtime::snap_census::record_input_value(
-                    "crypto.random.uuid",
-                    &uuid_bytes.to_vec(),
-                ); }
-                js_string_from_bytes(uuid_bytes.as_ptr(), uuid_bytes.len() as u32)
-            },
-        );
-    }
-
-    // On the linux instrumented cohort the census arm above returns, leaving
-    // this tail unreachable there; on every other configuration it is the only
-    // live path. Both states are intentional.
-    #[allow(unreachable_code)]
-    #[cfg(not(all(perry_gc_instruments, target_os = "linux", target_arch = "x86_64")))]
-    {
+pub(crate) unsafe extern "C" fn js_crypto_random_uuid(options_bits: f64) -> *mut StringHeader {
+    perry_runtime::census_input_call!("random.crypto.uuid", (options_bits,), || {
         perry_runtime::effect!(host_read, random);
         let uuid = if validate_random_uuid_options(options_bits) {
             super::uuid::v4_uncached()
@@ -118,7 +63,7 @@ pub unsafe extern "C" fn js_crypto_random_uuid(options_bits: f64) -> *mut String
         perry_runtime::census_inputs! {
         perry_runtime::snap_census::record_input_value("crypto.random.uuid", &uuid_bytes.to_vec()); }
         js_string_from_bytes(uuid_bytes.as_ptr(), uuid_bytes.len() as u32)
-    }
+    })
 }
 
 /// Generate an RFC 9562 version 7 UUID — a 48-bit millisecond Unix
@@ -128,39 +73,15 @@ pub unsafe extern "C" fn js_crypto_random_uuid(options_bits: f64) -> *mut String
 /// optional `options` object (Node's `{ disableEntropyCache }`) is
 /// accepted for shape parity but does not change the generated value.
 #[unsafe(no_mangle)]
-#[allow(unexpected_cfgs)] // `perry_gc_instruments` is check-cfg-declared only by perry-runtime's build script
 pub extern "C" fn js_crypto_random_uuidv7() -> *mut StringHeader {
-    perry_runtime::census_inputs! {
-        return perry_runtime::snap_census::input_call(
-            "random.crypto.uuidv7",
-            &format!("{:?}", ()),
-            || {
-                perry_runtime::effect!(host_read, random);
-                let uuid = super::uuid::v7();
-                let uuid_bytes = uuid.as_bytes();
-                perry_runtime::census_inputs! {
-                perry_runtime::snap_census::record_input_value(
-                    "crypto.random.uuid",
-                    &uuid_bytes.to_vec(),
-                ); }
-                js_string_from_bytes(uuid_bytes.as_ptr(), uuid_bytes.len() as u32)
-            },
-        );
-    }
-
-    // On the linux instrumented cohort the census arm above returns, leaving
-    // this tail unreachable there; on every other configuration it is the only
-    // live path. Both states are intentional.
-    #[allow(unreachable_code)]
-    #[cfg(not(all(perry_gc_instruments, target_os = "linux", target_arch = "x86_64")))]
-    {
+    perry_runtime::census_input_call!("random.crypto.uuidv7", (), || {
         perry_runtime::effect!(host_read, random);
         let uuid = super::uuid::v7();
         let uuid_bytes = uuid.as_bytes();
         perry_runtime::census_inputs! {
         perry_runtime::snap_census::record_input_value("crypto.random.uuid", &uuid_bytes.to_vec()); }
         js_string_from_bytes(uuid_bytes.as_ptr(), uuid_bytes.len() as u32)
-    }
+    })
 }
 
 /// Validates `randomUUID`'s options bag and returns `disableEntropyCache`.
@@ -170,28 +91,25 @@ unsafe fn validate_random_uuid_options(options_bits: f64) -> bool {
         return false;
     }
     if !value.is_pointer() {
-        let message = format!(
-            "The \"options\" argument must be of type object. Received {}",
-            perry_runtime::fs::validate::describe_received(options_bits)
+        perry_runtime::fs::validate::throw_received_type_error(
+            "The \"options\" argument must be of type object. Received ",
+            options_bits,
         );
-        perry_runtime::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE");
     }
     let ptr = value.as_pointer::<u8>();
     if ptr.is_null() || (ptr as usize) < perry_runtime::gc::GC_HEADER_SIZE + 0x1000 {
-        let message = format!(
-            "The \"options\" argument must be of type object. Received {}",
-            perry_runtime::fs::validate::describe_received(options_bits)
+        perry_runtime::fs::validate::throw_received_type_error(
+            "The \"options\" argument must be of type object. Received ",
+            options_bits,
         );
-        perry_runtime::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE");
     }
     let header =
         &*(ptr.sub(perry_runtime::gc::GC_HEADER_SIZE) as *const perry_runtime::gc::GcHeader);
     if perry_runtime::gc_type_is_array!(header.obj_type) {
-        let message = format!(
-            "The \"options\" argument must be of type object. Received {}",
-            perry_runtime::fs::validate::describe_received(options_bits)
+        perry_runtime::fs::validate::throw_received_type_error(
+            "The \"options\" argument must be of type object. Received ",
+            options_bits,
         );
-        perry_runtime::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE");
     }
     if perry_runtime::gc_type_is_not_object!(header.obj_type) {
         return false;
@@ -202,11 +120,10 @@ unsafe fn validate_random_uuid_options(options_bits: f64) -> bool {
         return false;
     }
     if !field.is_bool() {
-        let message = format!(
-            "The \"options.disableEntropyCache\" property must be of type boolean. Received {}",
-            perry_runtime::fs::validate::describe_received(f64::from_bits(field.bits()))
+        perry_runtime::fs::validate::throw_received_type_error(
+            "The \"options.disableEntropyCache\" property must be of type boolean. Received ",
+            f64::from_bits(field.bits()),
         );
-        perry_runtime::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE");
     }
     field.as_bool()
 }
@@ -214,79 +131,19 @@ unsafe fn validate_random_uuid_options(options_bits: f64) -> bool {
 const RANDOM_INT_MAX_RANGE: i64 = (1i64 << 48) - 1;
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
-/// Issue #2013 — validate one of `randomInt`'s integer arguments
-/// (min/max). Non-number → ERR_INVALID_ARG_TYPE; non-finite /
-/// fractional / unsafe integer → ERR_OUT_OF_RANGE. Mirrors
-/// `validate_random_bytes_size` but with the wider int bound Node
-/// accepts for randomInt's `min`/`max`.
+/// One of `randomInt`'s bounds: node takes a safe integer and nothing else
+/// (`Number.isSafeInteger`, no conversion).
 fn validate_random_int_arg(value: f64, arg_name: &str) -> i64 {
-    let jv = JSValue::from_bits(value.to_bits());
-    if !jv.is_number() {
-        let message = format!(
-            "The \"{}\" argument must be of type number. Received {}",
-            arg_name,
-            perry_runtime::fs::validate::describe_received(value)
-        );
-        perry_runtime::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE");
+    let is_number = JSValue::from_bits(value.to_bits()).is_number();
+    if !is_number || value.fract() != 0.0 || value.abs() > MAX_SAFE_INTEGER {
+        throw_invalid_arg_type(arg_name, "a safe integer", value);
     }
-    let n = value;
-    if !n.is_finite() || n.fract() != 0.0 {
-        let message = format!(
-            "The \"{}\" argument must be a safe integer. Received {}",
-            arg_name,
-            perry_runtime::fs::validate::describe_received(value)
-        );
-        perry_runtime::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE");
-    }
-    if !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n) {
-        let message = format!(
-            "The value of \"{}\" is out of range. It must be a safe integer type number. Received {}",
-            arg_name, n
-        );
-        perry_runtime::fs::validate::throw_range_error_with_code(&message);
-    }
-    n as i64
+    value as i64
 }
 
-/// `crypto.randomInt(max)` / `crypto.randomInt(min, max)` synchronous form.
-/// Returns a uniformly distributed integer in `[min, max)`.
-#[unsafe(no_mangle)]
-#[allow(unexpected_cfgs)] // `perry_gc_instruments` is check-cfg-declared only by perry-runtime's build script
-pub extern "C" fn js_crypto_random_int(min_bits: f64, max_bits: f64) -> f64 {
-    perry_runtime::census_inputs! {
-        return perry_runtime::snap_census::input_call(
-            "random.crypto.int",
-            &format!("{:?}", (min_bits, max_bits,)),
-            || {
-                perry_runtime::effect!(host_read, random);
-                let min = validate_random_int_arg(min_bits, "min");
-                let max = validate_random_int_arg(max_bits, "max");
-                if max <= min {
-                    let message = format!(
-            "The value of \"max\" is out of range. It must be greater than the value of \"min\" ({}). Received {}",
-            min, max
-        );
-                    perry_runtime::fs::validate::throw_range_error_with_code(&message);
-                }
-                let range = max as i128 - min as i128;
-                if range > RANDOM_INT_MAX_RANGE as i128 {
-                    let message = format!(
-                        "The value of \"max - min\" is out of range. It must be <= {}. Received {}",
-                        RANDOM_INT_MAX_RANGE, range
-                    );
-                    perry_runtime::fs::validate::throw_range_error_with_code(&message);
-                }
-                rand::rng().random_range(min..max) as f64
-            },
-        );
-    }
-
-    // On the linux instrumented cohort the census arm above returns, leaving
-    // this tail unreachable there; on every other configuration it is the only
-    // live path. Both states are intentional.
-    #[allow(unreachable_code)]
-    #[cfg(not(all(perry_gc_instruments, target_os = "linux", target_arch = "x86_64")))]
-    {
+/// A uniformly distributed integer in `[min, max)`.
+fn random_int(min_bits: f64, max_bits: f64) -> f64 {
+    perry_runtime::census_input_call!("random.crypto.int", (min_bits, max_bits,), || {
         perry_runtime::effect!(host_read, random);
         let min = validate_random_int_arg(min_bits, "min");
         let max = validate_random_int_arg(max_bits, "max");
@@ -306,32 +163,34 @@ pub extern "C" fn js_crypto_random_int(min_bits: f64, max_bits: f64) -> f64 {
             perry_runtime::fs::validate::throw_range_error_with_code(&message);
         }
         rand::rng().random_range(min..max) as f64
-    }
+    })
 }
 
 /// One-shot `crypto.hash(alg, data, encoding = "hex")` uses the same
 /// native state, byte consumer and output encoder as Hash and local chains.
 /// It has no observable Hash object, so no temporary JS object or prototype
 /// dispatch is needed. Root arguments across output allocation and coercion.
-unsafe fn crypto_hash_one_shot(alg_ptr: i64, data: f64, encoding: Option<f64>) -> f64 {
+unsafe fn crypto_hash_one_shot(alg_ptr: i64, data: f64, encoding: f64) -> f64 {
     use super::hash_handles::{
         hash_digest_value, new_hash_state_or_throw, update_hash_state, with_hash_update_bytes,
     };
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    perry_runtime::validators::validate_string_or_buffer_view(
+        data,
+        "input",
+        "of type string or an instance of Buffer, TypedArray, or DataView",
+    );
     let data = scope.root_nanbox_f64(data);
-    let encoding = encoding.map(|value| scope.root_nanbox_f64(value));
+    // Reading the options can run a getter and collect.
+    let algorithm = scope.root_string_ptr(alg_ptr as *const StringHeader);
+    let encoding = super::hash_chain::DigestEncoding::from_hash_options(encoding);
     let undefined = f64::from_bits(JSValue::undefined().bits());
-    let (mut state, output_len) = new_hash_state_or_throw(alg_ptr, undefined);
+    let (mut state, output_len) = algorithm
+        .with_const_ptr(|ptr: *const StringHeader| new_hash_state_or_throw(ptr as i64, undefined));
     with_hash_update_bytes(&[data.get_nanbox_f64()], |bytes| {
         update_hash_state(&mut state, bytes)
     });
-    let encoding = match encoding {
-        Some(handle) => handle.get_nanbox_f64(),
-        None => {
-            f64::from_bits(JSValue::string_ptr(js_string_from_bytes(b"hex".as_ptr(), 3)).bits())
-        }
-    };
-    hash_digest_value(Some(state), output_len, Some(encoding))
+    hash_digest_value(Some(state), output_len, encoding)
 }
 
 /// #1577: dispatcher for captured-then-called `crypto.*` methods
@@ -346,7 +205,7 @@ unsafe fn crypto_hash_one_shot(alg_ptr: i64, data: f64, encoding: Option<f64>) -
 /// `method_ptr`/`args_ptr` must be valid for their stated lengths (the runtime
 /// passes the live method name and call-arg buffer).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_crypto_native_dispatch(
+pub(crate) unsafe extern "C" fn js_crypto_native_dispatch(
     method_ptr: *const u8,
     method_len: usize,
     args_ptr: *const f64,
@@ -367,15 +226,6 @@ pub unsafe extern "C" fn js_crypto_native_dispatch(
     };
     // SSO-safe StringHeader pointer (matches `unbox_to_i64` on the direct path).
     let str_ptr = |n: usize| -> i64 { perry_runtime::js_get_string_pointer_unified(arg(n)) as i64 };
-    // A buffer-or-string arg's raw pointer (bytes_from_ptr handles both).
-    let bytes_ptr = |n: usize| -> i64 {
-        let v = arg(n);
-        if JSValue::from_bits(v.to_bits()).is_any_string() {
-            perry_runtime::js_get_string_pointer_unified(v) as i64
-        } else {
-            perry_runtime::js_nanbox_get_pointer(v)
-        }
-    };
     let pointer_value = |ptr: *mut u8| -> f64 {
         if ptr.is_null() {
             undefined
@@ -394,15 +244,19 @@ pub unsafe extern "C" fn js_crypto_native_dispatch(
             undefined
         }
         "createECDH" | "ECDH" => js_crypto_create_ecdh(arg(0)),
+        "X509Certificate" => js_crypto_x509_new(arg(0)),
+        "KeyObject" => super::mac::throw_key_object_construct(arg(0), arg(1)),
         "convertKey" => js_crypto_ecdh_convert_key(arg(0), arg(1), arg(2), arg(3), arg(4)),
-        "createHash" => js_crypto_create_hash_options(str_ptr(0), arg(1)),
+        "createHash" | "Hash" => {
+            validate_string(arg(0), "algorithm");
+            js_crypto_create_hash_options(str_ptr(0), arg(1))
+        }
         // #11617: one-shot `crypto.hash(alg, data, enc = "hex")` reached
         // through a namespace value. The static lowering expands it to
         // `createHash(alg).update(data).digest(enc)`; do the same here.
         "hash" => {
-            let encoding = (args_len >= 3 && !JSValue::from_bits(arg(2).to_bits()).is_undefined())
-                .then(|| arg(2));
-            crypto_hash_one_shot(str_ptr(0), arg(1), encoding)
+            validate_string(arg(0), "algorithm");
+            crypto_hash_one_shot(str_ptr(0), arg(1), arg(2))
         }
         "createSign" | "Sign" => js_crypto_create_sign(arg(0)),
         "createVerify" | "Verify" => js_crypto_create_verify(arg(0)),
@@ -418,9 +272,11 @@ pub unsafe extern "C" fn js_crypto_native_dispatch(
         "publicDecrypt" => pointer_value(js_crypto_public_decrypt(arg(0), arg(1)) as *mut u8),
         "privateEncrypt" => pointer_value(js_crypto_private_encrypt(arg(0), arg(1)) as *mut u8),
         "privateDecrypt" => pointer_value(js_crypto_private_decrypt(arg(0), arg(1)) as *mut u8),
-        "createHmac" => js_crypto_create_hmac(str_ptr(0), bytes_ptr(1)),
-        "createCipheriv" => js_crypto_create_cipheriv(arg(0), arg(1), arg(2), arg(3)),
-        "createDecipheriv" => js_crypto_create_decipheriv(arg(0), arg(1), arg(2), arg(3)),
+        "createHmac" | "Hmac" => js_crypto_create_hmac_options(arg(0), arg(1), arg(2)),
+        "createCipheriv" | "Cipheriv" => js_crypto_create_cipheriv(arg(0), arg(1), arg(2), arg(3)),
+        "createDecipheriv" | "Decipheriv" => {
+            js_crypto_create_decipheriv(arg(0), arg(1), arg(2), arg(3))
+        }
         "createDiffieHellman" | "DiffieHellman" => {
             js_crypto_create_diffie_hellman(arg(0), arg(1), arg(2), arg(3))
         }
@@ -439,11 +295,11 @@ pub unsafe extern "C" fn js_crypto_native_dispatch(
         "randomBytes" => perry_runtime::object::native_module_crypto_random::random_bytes_call(
             arg(0),
             arg(1),
-            args_len as usize,
+            args_len,
         ),
-        "generateKeyPair" => js_crypto_generate_key_pair_async(str_ptr(0), arg(1), arg(2)),
+        "generateKeyPair" => js_crypto_generate_key_pair_async(arg(0), arg(1), arg(2)),
         "generateKeyPairSync" => {
-            let pair = js_crypto_generate_key_pair_sync_named(str_ptr(0), arg(1));
+            let pair = js_crypto_generate_key_pair_sync_named(arg(0), arg(1));
             pointer_value(pair as *mut u8)
         }
         "generateKey" => js_crypto_generate_key_async(str_ptr(0), arg(1), arg(2)),
@@ -462,12 +318,8 @@ pub unsafe extern "C" fn js_crypto_native_dispatch(
         // `secretOrPrivateKey.type` ("Cannot read properties of undefined").
         // The runtime helpers throw on invalid material, matching Node.
         "createSecretKey" => pointer_value(js_crypto_create_secret_key(arg(0), arg(1)) as *mut u8),
-        "createPrivateKey" => {
-            f64::from_bits(JSValue::string_ptr(js_crypto_create_private_key_value(arg(0))).bits())
-        }
-        "createPublicKey" => {
-            f64::from_bits(JSValue::string_ptr(js_crypto_create_public_key_value(arg(0))).bits())
-        }
+        "createPrivateKey" => js_crypto_create_private_key_value(arg(0)),
+        "createPublicKey" => js_crypto_create_public_key_value(arg(0)),
         "generatePrime" => js_crypto_generate_prime_async(arg(0), arg(1), arg(2)),
         "generatePrimeSync" => js_crypto_generate_prime_sync(arg(0), arg(1)),
         "checkPrime" => js_crypto_check_prime_async(arg(0), arg(1), arg(2)),
@@ -489,21 +341,10 @@ pub unsafe extern "C" fn js_crypto_native_dispatch(
         "getFips" => 0.0,
         "setFips" => undefined,
         "secureHeapUsed" => pointer_value(js_crypto_secure_heap_used() as *mut u8),
-        "hkdf" => js_crypto_hkdf_async_alg(
-            str_ptr(0),
-            bytes_ptr(1),
-            bytes_ptr(2),
-            bytes_ptr(3),
-            arg(4),
-            arg(5),
+        "hkdf" => js_crypto_hkdf_async_alg(arg(0), arg(1), arg(2), arg(3), arg(4), arg(5)),
+        "hkdfSync" => pointer_value(
+            js_crypto_hkdf_bytes_alg(arg(0), arg(1), arg(2), arg(3), arg(4)) as *mut u8,
         ),
-        "hkdfSync" => pointer_value(js_crypto_hkdf_bytes_alg(
-            str_ptr(0),
-            bytes_ptr(1),
-            bytes_ptr(2),
-            bytes_ptr(3),
-            arg(4),
-        ) as *mut u8),
         // `crypto.pbkdf2(password, salt, iterations, keylen, digest, callback)`
         // reached as a VALUE — a named import (`import { pbkdf2 } from
         // "crypto"`) or `util.promisify(crypto.pbkdf2)`. The direct
@@ -518,38 +359,18 @@ pub unsafe extern "C" fn js_crypto_native_dispatch(
             // The callback is always the final argument; the digest is the
             // arg immediately before it when present (>= 6 args).
             let (digest, callback) = if args_len >= 6 {
-                (str_ptr(4), arg(5))
+                (arg(4), arg(5))
             } else {
-                // No digest supplied (rare) — pass a null digest pointer
-                // (the runtime defaults to SHA-256) and take the last arg
-                // as the callback.
-                (0i64, arg(args_len.saturating_sub(1)))
+                // No digest supplied (rare) — pass undefined (the runtime
+                // defaults to SHA-256) and take the last arg as the callback.
+                (undefined, arg(args_len.saturating_sub(1)))
             };
-            js_crypto_pbkdf2_async_alg(bytes_ptr(0), bytes_ptr(1), arg(2), arg(3), digest, callback)
+            js_crypto_pbkdf2_async_alg(arg(0), arg(1), arg(2), arg(3), digest, callback)
         }
-        // #13619: `pbkdf2Sync` reached as a VALUE — `import { pbkdf2Sync }
-        // from "node:crypto"` in a program that also imports `node:module`, a
-        // detached reference, or `util.promisify`. The direct call site is
-        // lowered to `js_crypto_pbkdf2_bytes` with codegen-emitted validation;
-        // here the arguments arrive raw, so run the same checks first and
-        // derive from the numbers `validate_integer` returns — codegen hands
-        // some registers over INT32-tagged, where casting the boxed bits would
-        // read NaN and derive with zero rounds. Node rejects a missing digest
-        // instead of defaulting to SHA-256, so the fifth argument is always
-        // validated rather than defaulted here.
         "pbkdf2Sync" => {
-            let iterations = validate_integer(arg(2), "iterations", 1.0, i32::MAX as f64);
-            let keylen = validate_integer(arg(3), "keylen", 0.0, i32::MAX as f64);
-            validate_string(arg(4), "digest");
-            pointer_value(js_crypto_pbkdf2_bytes(
-                bytes_ptr(0),
-                bytes_ptr(1),
-                iterations,
-                keylen,
-                str_ptr(4),
-            ) as *mut u8)
+            pointer_value(js_crypto_pbkdf2_bytes(arg(0), arg(1), arg(2), arg(3), arg(4)) as *mut u8)
         }
-        // #13619: the same for argon2. The algorithm is validated as a string
+        // #13619: argon2 reached as a VALUE. The algorithm is validated as a string
         // first: `str_ptr` on an object returns the object pointer, which
         // `bytes_from_ptr` would then read as a `StringHeader`.
         "argon2Sync" => {
@@ -563,28 +384,14 @@ pub unsafe extern "C" fn js_crypto_native_dispatch(
         "scrypt" => {
             let options = if args_len >= 5 { arg(3) } else { undefined };
             let callback = if args_len >= 5 { arg(4) } else { arg(3) };
-            js_crypto_scrypt_async(bytes_ptr(0), bytes_ptr(1), arg(2), options, callback)
+            js_crypto_scrypt_async(arg(0), arg(1), arg(2), options, callback)
         }
         "scryptSync" => {
             let options = if args_len >= 4 { arg(3) } else { undefined };
-            pointer_value(
-                js_crypto_scrypt_bytes(bytes_ptr(0), bytes_ptr(1), arg(2), options) as *mut u8,
-            )
+            pointer_value(js_crypto_scrypt_bytes(arg(0), arg(1), arg(2), options) as *mut u8)
         }
-        // Node callback forms are randomInt(max, callback) and
-        // randomInt(min, max, callback); both complete asynchronously.
-        "randomInt" if args_len >= 3 => js_crypto_random_int_async(arg(0), arg(1), arg(2)),
-        "randomInt"
-            if args_len == 2
-                && perry_runtime::closure::is_closure_ptr(
-                    perry_runtime::value::js_nanbox_get_pointer(arg(1)) as usize,
-                ) =>
-        {
-            js_crypto_random_int_async(0.0, arg(0), arg(1))
-        }
-        // Node: randomInt(max) → [0,max); randomInt(min,max) → [min,max).
-        "randomInt" if args_len >= 2 => js_crypto_random_int(arg(0), arg(1)),
-        "randomInt" => js_crypto_random_int(0.0, arg(0)),
+        "randomInt" => js_crypto_random_int_call(arg(0), arg(1), arg(2)),
+        "randomFill" => js_crypto_random_fill_async(arg(0), arg(1), arg(2), arg(3)),
         "timingSafeEqual" => js_crypto_timing_safe_equal(arg(0), arg(1)),
         "Certificate.verifySpkac" => js_crypto_certificate_verify_spkac(arg(0)),
         "Certificate.exportPublicKey" => js_crypto_certificate_export_public_key(arg(0)),
@@ -593,22 +400,30 @@ pub unsafe extern "C" fn js_crypto_native_dispatch(
     }
 }
 
-/// `crypto.randomInt(min, max, callback)` callback form. The random value is
-/// generated through the synchronous helper and delivered as `(err, n)`.
+/// `crypto.randomInt([min, ]max[, callback])` with the arguments where the
+/// program put them: node drops `min` when the second argument is undefined or
+/// a function. Without a callback the result is the integer; with one it is
+/// undefined, and the callback gets `(undefined, n)` later.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_crypto_random_int_async(
-    min_bits: f64,
-    max_bits: f64,
-    callback_bits: f64,
+pub(crate) unsafe extern "C" fn js_crypto_random_int_call(
+    min: f64,
+    max: f64,
+    callback: f64,
 ) -> f64 {
-    let n = js_crypto_random_int(min_bits, max_bits);
-    schedule_node_style_callback2(
-        callback_bits,
-        f64::from_bits(JSValue::null().bits()),
-        n,
-        "RANDOMBYTESREQUEST",
-    );
-    f64::from_bits(JSValue::undefined().bits())
+    let is_undefined = |value: f64| JSValue::from_bits(value.to_bits()).is_undefined();
+    let (min, max, callback) = if is_undefined(max) || js_is_function(max) {
+        (0.0, min, max)
+    } else {
+        (min, max, callback)
+    };
+    if is_undefined(callback) {
+        return random_int(min, max);
+    }
+    validate_function(callback, "callback");
+    let n = random_int(min, max);
+    let undefined = f64::from_bits(JSValue::undefined().bits());
+    schedule_plain_callback2(callback, undefined, n, "RANDOMBYTESREQUEST");
+    undefined
 }
 
 /// `crypto.randomFillSync(buffer, offset?, size?)` — fills the given
@@ -631,19 +446,9 @@ pub extern "C" fn js_crypto_random_fill_sync(
     size_bits: f64,
 ) -> f64 {
     let raw = raw_addr_from_value(buf_bits);
-    let elem_size =
-        if let Some(kind) = perry_runtime::typedarray_hook_slots::lookup_typed_array_kind(raw) {
-            perry_runtime::typedarray_hook_slots::elem_size_for_kind(kind).max(1)
-        } else if perry_runtime::buffer::is_registered_buffer(raw) {
-            1
-        } else {
-            throw_invalid_random_fill_buffer(buf_bits);
-        };
+    let elem_size = random_fill_element_size(buf_bits);
     let value = f64::from_bits(JSValue::pointer(raw as *const u8).bits());
-    let byte_len = perry_runtime::buffer::bytes::no_gc(|scope| {
-        perry_runtime::buffer::bytes::bytes(value, scope).map(<[u8]>::len)
-    })
-    .unwrap_or_else(|_| throw_invalid_random_fill_buffer(buf_bits));
+    let byte_len = random_fill_byte_len(buf_bits);
     let (start_elem, count_elem) =
         validate_random_fill_range(byte_len / elem_size, offset_bits, size_bits);
     let start = start_elem.saturating_mul(elem_size);
@@ -678,21 +483,36 @@ pub extern "C" fn js_crypto_random_fill_sync(
     buf_bits
 }
 
-fn raw_addr_from_value(value: f64) -> usize {
-    let bits = value.to_bits();
-    if (bits >> 48) >= 0x7FF8 {
-        (bits & 0x0000_FFFF_FFFF_FFFF) as usize
+fn random_fill_byte_len(buf: f64) -> usize {
+    let value = f64::from_bits(JSValue::pointer(raw_addr_from_value(buf) as *const u8).bits());
+    perry_runtime::buffer::bytes::no_gc(|scope| {
+        perry_runtime::buffer::bytes::bytes(value, scope).map(<[u8]>::len)
+    })
+    .unwrap_or_else(|_| throw_invalid_random_fill_buffer(buf))
+}
+
+/// The element size of `randomFill`'s target; a TypeError when it holds no bytes.
+fn random_fill_element_size(buf: f64) -> usize {
+    let raw = raw_addr_from_value(buf);
+    if let Some(kind) = perry_runtime::typedarray_hook_slots::lookup_typed_array_kind(raw) {
+        perry_runtime::typedarray_hook_slots::elem_size_for_kind(kind).max(1)
+    } else if perry_runtime::buffer::is_registered_buffer(raw) {
+        1
     } else {
-        bits as usize
+        throw_invalid_random_fill_buffer(buf)
     }
 }
 
+fn raw_addr_from_value(value: f64) -> usize {
+    perry_runtime::buffer::object_address(value)
+        .unwrap_or_else(|| throw_invalid_random_fill_buffer(value))
+}
+
 fn throw_invalid_random_fill_buffer(value: f64) -> ! {
-    let message = format!(
-        "The \"buf\" argument must be an instance of Buffer, TypedArray, DataView, or ArrayBuffer. Received {}",
-        perry_runtime::fs::validate::describe_received(value)
-    );
-    perry_runtime::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE")
+    perry_runtime::fs::validate::throw_received_type_error(
+        "The \"buf\" argument must be an instance of ArrayBuffer or ArrayBufferView. Received ",
+        value,
+    )
 }
 
 fn random_fill_number_arg(value: f64, name: &str) -> Option<f64> {
@@ -701,12 +521,13 @@ fn random_fill_number_arg(value: f64, name: &str) -> Option<f64> {
         return None;
     }
     if !js.is_number() {
-        let message = format!(
-            "The \"{}\" argument must be of type number. Received {}",
-            name,
-            perry_runtime::fs::validate::describe_received(value)
+        perry_runtime::fs::validate::throw_received_type_error(
+            &format!(
+                "The \"{}\" argument must be of type number. Received ",
+                name
+            ),
+            value,
         );
-        perry_runtime::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE");
     }
     Some(value)
 }
@@ -745,39 +566,46 @@ fn validate_random_fill_range(total: usize, offset_bits: f64, size_bits: f64) ->
     (offset, size)
 }
 
-/// `crypto.randomFill(buffer[, offset][, size], callback)` — async callback
-/// form. Fills in-place using the same implementation as `randomFillSync`,
-/// then invokes `(err, buffer)`.
+/// `crypto.randomFill(buffer[, offset][, size], callback)` with the arguments
+/// where the program put them: node takes the callback from the first of them
+/// that is a function. Fills in place as `randomFillSync` does and schedules
+/// `callback(null, buffer)`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_crypto_random_fill_async(
-    buf_bits: f64,
-    offset_bits: f64,
-    size_bits: f64,
-    callback_bits: f64,
+pub(crate) unsafe extern "C" fn js_crypto_random_fill_async(
+    buf: f64,
+    offset: f64,
+    size: f64,
+    callback: f64,
 ) -> f64 {
-    let value = js_crypto_random_fill_sync(buf_bits, offset_bits, size_bits);
-    schedule_node_style_callback2(
-        callback_bits,
+    let undefined = f64::from_bits(JSValue::undefined().bits());
+    random_fill_element_size(buf);
+    let (offset, size, callback) = if js_is_function(offset) {
+        (0.0, undefined, offset)
+    } else if js_is_function(size) {
+        (offset, undefined, size)
+    } else {
+        validate_function(callback, "callback");
+        (offset, size, callback)
+    };
+    // Only `randomFillSync` has a default for an offset given as undefined.
+    if JSValue::from_bits(offset.to_bits()).is_undefined() {
+        throw_invalid_arg_type("offset", "of type number", offset);
+    }
+    let value = js_crypto_random_fill_sync(buf, offset, size);
+    let elements = random_fill_byte_len(value) / random_fill_element_size(value);
+    // Node makes no request for zero elements.
+    let schedule = if validate_random_fill_range(elements, offset, size).1 == 0 {
+        schedule_plain_callback2
+    } else {
+        schedule_node_style_callback2
+    };
+    schedule(
+        callback,
         f64::from_bits(JSValue::null().bits()),
         value,
         "RANDOMBYTESREQUEST",
     );
-    f64::from_bits(JSValue::undefined().bits())
-}
-
-/// Best-effort extract a non-negative integer from a NaN-boxed `f64`.
-/// `undefined`, `null`, NaN, negatives → `None` (caller picks default).
-pub(super) fn nanboxed_to_usize(bits: f64) -> Option<usize> {
-    let raw = bits.to_bits();
-    // Undefined / null / false / true sentinels.
-    if matches!(raw, 0x7FFC_0000_0000_0001 | 0x7FFC_0000_0000_0002) {
-        return None;
-    }
-    // Otherwise treat as plain f64.
-    if bits.is_nan() || bits.is_sign_negative() || bits.is_infinite() {
-        return None;
-    }
-    Some(bits as usize)
+    undefined
 }
 
 #[cfg(test)]
@@ -853,7 +681,7 @@ mod tests {
 
     #[test]
     fn crypto_native_dispatch_hash_digests_with_default_and_explicit_encoding() {
-        unsafe { crate::common::js_stdlib_init_dispatch() };
+        crate::common::js_stdlib_init_dispatch();
         let method = b"hash";
         let digest = |args: &[f64]| -> String {
             let result = unsafe {

@@ -31,7 +31,7 @@ unsafe fn rooted_property_key_get(raw: u64, idx: f64) -> f64 {
     let key_h = scope.root_nanbox_f64(key);
     let key = key_h.get_nanbox_f64();
     let recv_bits =
-        crate::value::js_nanbox_pointer(recv.get_raw_const_ptr::<ObjectHeader>() as i64);
+        recv.with_const_ptr(|p: *const ObjectHeader| crate::value::js_nanbox_pointer(p as i64));
     if crate::symbol::js_is_symbol(key) != 0 {
         return crate::symbol::js_object_get_symbol_property(recv_bits, key);
     }
@@ -60,10 +60,16 @@ unsafe fn rooted_property_key_set(raw: u64, idx: f64, value: f64) {
     let value_handle = scope.root_nanbox_f64(value);
     let key = crate::object::js_to_property_key(idx);
     let key_h = scope.root_nanbox_f64(key);
+    // The built-in-member guard: `idx` is a run-time key.
+    crate::builtin_write_guard::checked_set(
+        recv.with_const_ptr(|p: *const ObjectHeader| crate::value::js_nanbox_pointer(p as i64)),
+        key_h.get_nanbox_f64(),
+        value_handle.get_nanbox_f64(),
+    );
     let key = key_h.get_nanbox_f64();
     let value = value_handle.get_nanbox_f64();
     let recv_bits =
-        crate::value::js_nanbox_pointer(recv.get_raw_const_ptr::<ObjectHeader>() as i64);
+        recv.with_const_ptr(|p: *const ObjectHeader| crate::value::js_nanbox_pointer(p as i64));
     if crate::symbol::js_is_symbol(key) != 0 {
         crate::symbol::js_object_set_symbol_property(recv_bits, key, value);
         return;
@@ -131,14 +137,13 @@ pub extern "C" fn js_object_get_index_polymorphic(obj_handle: i64, idx: f64) -> 
     // ahead of the receiver ladder's frame.
     let bits = obj_handle as u64;
     let tag = bits >> 48;
-    if tag == 0x7FFD || tag == 0 {
-        if let Some(obj) = super::field_get_set::runtime_read_site::object_receiver(f64::from_bits(
+    if (tag == 0x7FFD || tag == 0)
+        && let Some(obj) = super::field_get_set::runtime_read_site::object_receiver(f64::from_bits(
             crate::value::POINTER_TAG | (bits & crate::value::POINTER_MASK),
-        )) {
-            if let Some(value) = unsafe { crate::array::plain_elements::get_number_key(obj, idx) } {
-                return value;
-            }
-        }
+        ))
+        && let Some(value) = unsafe { crate::array::plain_elements::get_number_key(obj, idx) }
+    {
+        return value;
     }
     get_index_polymorphic_rest(obj_handle, idx)
 }
@@ -156,8 +161,8 @@ fn get_index_polymorphic_rest(obj_handle: i64, idx: f64) -> f64 {
         // path. Class refs must NOT be rejected as primitives: route them
         // through `js_dyn_index_get`, which has the dedicated class-ref arm
         // (static methods / CLASS_DYNAMIC_PROPS / ToString key). (#6945)
-        // BIGINT (0x7FFA) and the undefined/null/bool tags (0x7FFC) remain
-        // primitives — indexing them yields `undefined` per JS. Treating an
+        // A Number, Boolean or BigInt reads its constructor's prototype there
+        // too; undefined and null answer `undefined`. Treating an
         // INT32 *number* payload as a pointer would SIGSEGV (Next.js
         // app-page-turbo: 0xf000f indexed inside a class `get`); only a
         // *registered* class-id takes the class-ref arm.
@@ -185,14 +190,18 @@ fn get_index_polymorphic_rest(obj_handle: i64, idx: f64) -> f64 {
                     idx,
                 );
             }
-            _ => return f64::from_bits(crate::value::TAG_UNDEFINED),
+            _ => {
+                let receiver = crate::JSValue::from_bits(obj_handle as u64);
+                if receiver.is_undefined() || receiver.is_null() {
+                    return f64::from_bits(crate::value::TAG_UNDEFINED);
+                }
+                return crate::value::js_dyn_index_get(f64::from_bits(receiver.bits()), idx);
+            }
         }
     } else if (obj_handle as u64) >> 48 != 0 {
-        // A Number: codegen hands a receiver that is no heap pointer over
-        // with its own bits (`classref_preserving_handle`), and a positive
-        // double has top bits below the NaN-box band. No heap address has
-        // them, so its low 48 bits are no object; a Number has no own index.
-        return f64::from_bits(crate::value::TAG_UNDEFINED);
+        // A Number, whose top bits no heap address has: it has no own index,
+        // and inherits from `Number.prototype`.
+        return crate::value::js_dyn_index_get(f64::from_bits(obj_handle as u64), idx);
     } else {
         obj_handle as u64
     };
@@ -206,10 +215,10 @@ fn get_index_polymorphic_rest(obj_handle: i64, idx: f64) -> f64 {
     )) {
         let flags =
             unsafe { (*crate::gc::header_from_trusted_user_ptr(obj as *const u8))._reserved };
-        if flags & crate::gc::OBJ_FLAG_ARGUMENTS == 0 {
-            if let Ok(value) = integer_key_probe(obj as u64, idx) {
-                return value;
-            }
+        if flags & crate::gc::OBJ_FLAG_ARGUMENTS == 0
+            && let Ok(value) = integer_key_probe(obj as u64, idx)
+        {
+            return value;
         }
     }
     // Array.from's array-like fallback can receive a Proxy record. Its id is
@@ -219,10 +228,10 @@ fn get_index_polymorphic_rest(obj_handle: i64, idx: f64) -> f64 {
     // inline-storage Uint8Array) answers an in-bounds integer index with its
     // byte, before the receiver-classification ladder below re-derives the
     // same fact from the buffer registries. A miss changes nothing.
-    if let Some(index) = numeric_key_i32_index(idx) {
-        if let Some(byte) = crate::buffer::admitted_u8_read(raw as usize, index) {
-            return byte as f64;
-        }
+    if let Some(index) = numeric_key_i32_index(idx)
+        && let Some(byte) = crate::buffer::admitted_u8_read(raw as usize, index)
+    {
+        return byte as f64;
     }
     if crate::value::addr_class::is_handle_band(raw as usize) {
         if let Some(proxy) =
@@ -233,31 +242,31 @@ fn get_index_polymorphic_rest(obj_handle: i64, idx: f64) -> f64 {
         return f64::from_bits(crate::value::TAG_UNDEFINED);
     }
     // Symbols share GC_TYPE_STRING storage for tracing, but they are primitive
-    // values, not String exotic objects. A numeric property access boxes the
-    // Symbol transiently and therefore observes no indexed property.
+    // values, not String exotic objects: an index is read off the prototype.
     if crate::symbol::is_registered_symbol(raw as usize) {
-        return f64::from_bits(crate::value::TAG_UNDEFINED);
+        return crate::value::js_dyn_index_get(
+            f64::from_bits(crate::value::POINTER_TAG | raw),
+            idx,
+        );
     }
     // #5525 fast path: cached typed-array kind lookup + inline load, ahead of
     // the thread-local `typed_array_get_numeric_index` registry dispatch.
     // `typed_array_fast_index_get` returns `Some(value)` for an in-bounds read
     // or `Some(undefined)` for an in-range OOB index, `None` for the BigInt /
     // non-canonical-key cases the slow path still owns.
-    if let Some(kind) = crate::typedarray_hook_slots::lookup_typed_array_kind(raw as usize) {
-        if let Some(value) =
+    if let Some(kind) = crate::typedarray_hook_slots::lookup_typed_array_kind(raw as usize)
+        && let Some(value) =
             crate::typedarray_hook_slots::typed_array_fast_index_get(raw as usize, kind, idx)
-        {
-            return value;
-        }
+    {
+        return value;
     }
     // A Node `Buffer` takes its own arm below, which also answers method and
     // expando names.
-    if !crate::buffer::is_node_buffer(raw as usize) {
-        if let Some(value) =
+    if !crate::buffer::is_node_buffer(raw as usize)
+        && let Some(value) =
             unsafe { crate::typedarray_props::typed_array_get_numeric_index(raw as usize, idx) }
-        {
-            return value;
-        }
+    {
+        return value;
     }
     // #8149: `ArrayBuffer` / `SharedArrayBuffer` / `DataView` share the buffer
     // registry with `Buffer`/`Uint8Array` but have NO integer-indexed own
@@ -266,11 +275,10 @@ fn get_index_polymorphic_rest(obj_handle: i64, idx: f64) -> f64 {
     // property there (`js_object_set_index_polymorphic`), so read that first.
     if crate::buffer::is_registered_buffer(raw as usize)
         && crate::buffer::is_non_indexed_buffer_view(raw as usize)
+        && let Some(key) = crate::buffer::canonical_index_key(idx)
     {
-        if let Some(key) = crate::buffer::canonical_index_key(idx) {
-            return crate::buffer::buffer_read_own_prop(raw as usize, &key)
-                .unwrap_or_else(|| crate::buffer::buffer_inherited_get(raw as usize, &key));
-        }
+        return crate::buffer::buffer_read_own_prop(raw as usize, &key)
+            .unwrap_or_else(|| crate::buffer::buffer_inherited_get(raw as usize, &key));
     }
     if crate::buffer::is_registered_buffer(raw as usize) {
         let Some(index) = numeric_key_i32_index(idx) else {
@@ -284,12 +292,12 @@ fn get_index_polymorphic_rest(obj_handle: i64, idx: f64) -> f64 {
             // [ERR_OUT_OF_RANGE] at the MySQL handshake).
             // #BUFNS: an ArrayBuffer / SharedArrayBuffer / DataView reads
             // own, then its [[Prototype]] chain, never the Buffer table.
-            if crate::buffer::is_non_indexed_buffer_view(raw as usize) {
-                if let Some(name) = buffer_key_name(idx) {
-                    let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-                    let v = crate::object::view_get(raw as *const crate::object::ObjectHeader, key);
-                    return f64::from_bits(v.bits());
-                }
+            if crate::buffer::is_non_indexed_buffer_view(raw as usize)
+                && let Some(name) = buffer_key_name(idx)
+            {
+                let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
+                let v = crate::object::view_get(raw as *const crate::object::ObjectHeader, key);
+                return f64::from_bits(v.bits());
             }
             let mut short = [0u8; crate::value::SHORT_STRING_MAX_LEN];
             if let Some(bytes) = unsafe {
@@ -319,20 +327,7 @@ fn get_index_polymorphic_rest(obj_handle: i64, idx: f64) -> f64 {
                         raw as usize,
                         name.as_bytes(),
                     );
-                    if !inherited.is_undefined() || !crate::buffer::is_key_cell(raw as usize) {
-                        return f64::from_bits(inherited.bits());
-                    }
-                    // The bound closure keeps the name POINTER and re-reads it at
-                    // call time, so it must not borrow from `bytes` (stack/GC).
-                    if let Some(method) =
-                        crate::object::buffer_dispatch::buffer_method_name_static(name)
-                    {
-                        return crate::object::js_class_method_bind(
-                            crate::value::js_nanbox_pointer(raw as i64),
-                            method.as_ptr(),
-                            method.len(),
-                        );
-                    }
+                    return f64::from_bits(inherited.bits());
                 } else {
                     let name = String::from_utf8_lossy(bytes);
                     if let Some(v) = crate::buffer::buffer_read_own_prop(raw as usize, &name) {
@@ -384,12 +379,10 @@ fn get_index_polymorphic_rest(obj_handle: i64, idx: f64) -> f64 {
     if let Some(index) = (header_flags & crate::gc::OBJ_FLAG_ARGUMENTS != 0)
         .then(|| numeric_key_u32_index(idx))
         .flatten()
-    {
-        if let Some(value) =
+        && let Some(value) =
             unsafe { arguments_object_get_index(raw as *const ObjectHeader, index) }
-        {
-            return value;
-        }
+    {
+        return value;
     }
 
     if crate::gc_type_is_array!(gc_type) || gc_type == crate::gc::GC_TYPE_LAZY_ARRAY {
@@ -468,21 +461,19 @@ fn get_index_polymorphic_rest(obj_handle: i64, idx: f64) -> f64 {
 /// bad-args contract of `js_array_set_f64` / `js_object_set_field_by_name`.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_object_set_index_polymorphic(obj_handle: i64, idx: f64, value: f64) {
+    // The receiver is a raw address (codegen has unboxed it) or a whole value.
+    // A value that names no object takes the ordinary [[Set]] of its kind.
+    let raw = crate::value::addr_class::receiver_addr(obj_handle as u64) as u64;
+    if raw == 0 {
+        if obj_handle != 0 {
+            crate::value::js_dyn_index_set(f64::from_bits(obj_handle as u64), idx, value);
+        }
+        return;
+    }
     // `Object.prototype[i] = v` makes the index visible through every array's
     // hole/OOB reads — flip the global flag (cheap compare; see
     // `note_object_prototype_index_write`).
-    crate::array::note_object_prototype_index_write(
-        (obj_handle as u64 & 0x0000_FFFF_FFFF_FFFF) as usize,
-    );
-    // Strip NaN-box tags defensively. Codegen calls this with the lower-48
-    // bits already extracted via `unbox_to_i64`, but match the convention
-    // of every other entry-point so a stray un-stripped caller (or a JIT
-    // that forgets the mask) still works.
-    let raw = if (obj_handle as u64) >> 48 >= 0x7FF8 {
-        (obj_handle as u64) & 0x0000_FFFF_FFFF_FFFF
-    } else {
-        obj_handle as u64
-    };
+    crate::array::note_object_prototype_index_write(raw as usize);
     // Resolve ids only at this legacy raw-receiver boundary.
     if let Some(proxy) = crate::array::array_ptr_as_proxy(raw as *const crate::array::ArrayHeader) {
         crate::proxy_hooks::proxy_set(proxy, idx, value);
@@ -522,20 +513,20 @@ pub extern "C" fn js_object_set_index_polymorphic(obj_handle: i64, idx: f64, val
     // profile. `typed_array_fast_index_set` returns `true` when it fully handled
     // the write (in-bounds store or spec-correct OOB-canonical drop), `false`
     // for the BigInt / non-canonical-key cases the slow dispatch still owns.
-    if let Some(kind) = crate::typedarray_hook_slots::lookup_typed_array_kind(raw as usize) {
-        if crate::typedarray_hook_slots::typed_array_fast_index_set(raw as usize, kind, idx, value)
-        {
-            return;
-        }
+    if let Some(kind) = crate::typedarray_hook_slots::lookup_typed_array_kind(raw as usize)
+        && crate::typedarray_hook_slots::typed_array_fast_index_set(raw as usize, kind, idx, value)
+    {
+        return;
     }
     if unsafe { crate::typedarray_props::typed_array_set_numeric_index(raw as usize, idx, value) } {
         return;
     }
 
-    if let Some(index) = numeric_key_u32_index(idx) {
-        if unsafe { arguments_object_set_index(raw as *mut ObjectHeader, index, value) }.is_some() {
-            return;
-        }
+    if let Some(index) = numeric_key_u32_index(idx)
+        && unsafe { arguments_object_set_index(raw as *mut ObjectHeader, index, value, 0) }
+            .is_some()
+    {
+        return;
     }
 
     // #8149: an index STORE on an `ArrayBuffer` / `SharedArrayBuffer` /
@@ -545,11 +536,10 @@ pub extern "C" fn js_object_set_index_polymorphic(obj_handle: i64, idx: f64, val
     // unconditionally.
     if crate::buffer::is_registered_buffer(raw as usize)
         && crate::buffer::is_non_indexed_buffer_view(raw as usize)
+        && let Some(key) = crate::buffer::canonical_index_key(idx)
     {
-        if let Some(key) = crate::buffer::canonical_index_key(idx) {
-            crate::buffer::buffer_set_own_prop(raw as usize, &key, value);
-            return;
-        }
+        super::property_ops::set::set_buffer_index_property(raw as usize, &key, value, true);
+        return;
     }
     if crate::buffer::is_registered_buffer(raw as usize) {
         if let Some(index) = numeric_key_i32_index(idx) {
@@ -595,14 +585,11 @@ pub extern "C" fn js_object_set_index_polymorphic(obj_handle: i64, idx: f64, val
         return;
     }
 
-    // Read GC type byte (offset 0 of GcHeader, which lives at obj-8).
-    let gc_type = unsafe {
-        let gc_header_addr = raw.wrapping_sub(crate::gc::GC_HEADER_SIZE as u64) as usize;
-        if gc_header_addr < 0x1000 {
-            return;
-        }
-        *(gc_header_addr as *const u8)
+    let Some(header) = (unsafe { crate::value::addr_class::try_read_gc_header(raw as usize) })
+    else {
+        return;
     };
+    let gc_type = header.obj_type;
 
     if crate::gc_type_is_array!(gc_type) {
         if let Some(index) = numeric_key_u32_index(idx) {
@@ -629,16 +616,16 @@ pub extern "C" fn js_object_set_index_polymorphic(obj_handle: i64, idx: f64, val
         // the dense/elements store takes it without minting a key string
         // (the keyed path below allocates one per store — on the wolf-ecs
         // `packed[sparse[x]] = last` that was an allocation per swap).
-        if let Some(index) = numeric_key_u32_index(idx) {
-            if crate::array::array_subclass_fast_index_set(boxed, index, value) {
-                return;
-            }
+        if let Some(index) = numeric_key_u32_index(idx)
+            && crate::array::array_subclass_fast_index_set(boxed, index, value)
+        {
+            return;
         }
         // An element of a plain object's index store: its own data property.
-        if let Some(obj) = super::field_get_set::runtime_read_site::object_receiver(boxed) {
-            if unsafe { crate::array::plain_elements::set_existing_number_key(obj, idx, value) } {
-                return;
-            }
+        if let Some(obj) = super::field_get_set::runtime_read_site::object_receiver(boxed)
+            && unsafe { crate::array::plain_elements::set_existing_number_key(obj, idx, value) }
+        {
+            return;
         }
         // Array-subclass post-step below must observe their evacuated values.
         let scope = crate::gc::RuntimeHandleScope::new();

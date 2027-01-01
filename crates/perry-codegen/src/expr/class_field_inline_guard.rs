@@ -13,7 +13,7 @@
 //! The exact ShapeId carries the raw-f64 lane rep, so a representation change
 //! must move to a different ShapeId before a check against it can pass again.
 
-use crate::types::{I1, I16, I32, I64, I8};
+use crate::types::{I1, I8, I16, I32, I64};
 
 use super::FnCtx;
 
@@ -180,16 +180,46 @@ pub(crate) fn class_birth_slot_is_f64(ctx: &FnCtx<'_>, class_name: &str, field_i
 /// field to the instance's shape, so no finished instance carries the birth
 /// ShapeId either.
 pub(crate) fn class_instances_grow_past_layout(ctx: &FnCtx<'_>, class_name: &str) -> bool {
-    let grows = |name: &str| {
-        ctx.classes.get(name).copied().is_some_and(|class| {
-            crate::lower_call::new_alloc::constructor_added_key_count(ctx, class) > 0
-                || class_completes_off_guarded_shapes(ctx, name, class)
-        })
+    class_constructors_add_keys(ctx, class_name)
+        || class_instances_carry_private_elements(ctx, class_name)
+        || class_instances_carry_computed_fields(ctx, class_name)
+}
+
+/// Do instances of `class_name` (or of any subclass) hold a field with a
+/// computed key? The birth layout lists the named fields only, so no finished
+/// instance carries its ShapeId, and a named field after the computed one is
+/// one slot further on.
+fn class_instances_carry_computed_fields(ctx: &FnCtx<'_>, class_name: &str) -> bool {
+    let carries = |name: &str| {
+        let mut current = ctx.classes.get(name).copied();
+        for _ in 0..MAX_SUBCLASS_DEPTH {
+            let Some(class) = current else { break };
+            if class.fields.iter().any(|field| field.key_expr.is_some()) {
+                return true;
+            }
+            current = class
+                .extends_name
+                .as_deref()
+                .and_then(|parent| ctx.classes.get(parent).copied());
+        }
+        false
     };
-    grows(class_name)
+    carries(class_name)
         || transitive_subclasses(ctx, class_name)
             .into_iter()
-            .any(grows)
+            .any(carries)
+}
+
+/// The constructor-key half of [`class_instances_grow_past_layout`].
+pub(crate) fn class_constructors_add_keys(ctx: &FnCtx<'_>, class_name: &str) -> bool {
+    let adds = |name: &str| {
+        ctx.class_hierarchy.constructor_adds_keys(name, || {
+            ctx.classes.get(name).copied().is_some_and(|class| {
+                crate::lower_call::new_alloc::constructor_added_key_count(ctx, class) > 0
+            })
+        })
+    };
+    adds(class_name) || transitive_subclasses(ctx, class_name).into_iter().any(adds)
 }
 
 /// Constructor-store hints reserve capacity, but their keys follow execution
@@ -521,7 +551,7 @@ pub(crate) fn emit_proven_shape_recheck(
 /// read gives: a class instance carries every declared field as an OWN
 /// data property from birth (the canonical keys array), and an own data property shadows
 /// any prototype accessor (scenario 3 of
-/// `tests/parity/language/class/test_gap_5654_class_field_inline_descriptor.ts`; the generic
+/// `tests/parity/language/class/class-field-inline-descriptor.ts`; the generic
 /// IC, which has no switch, gives the same answer for the same ShapeId
 /// and slot). The other three are diagnostics that only decide whether the
 /// guard CALL observes the access.
@@ -535,7 +565,7 @@ pub(crate) fn emit_proven_shape_recheck(
 ///   number }`, `class BoolPt { x: boolean; y: number }` and `class SubPt
 ///   extends Pt {}` instances all carry `Pt`'s ShapeId, each with its own
 ///   class id (scenario 1 of
-///   `tests/parity/language/class/test_gap_class_field_read_guard_shape_authority.ts`).
+///   `tests/parity/language/class/class-field-read-guard-shape-authority.ts`).
 /// * **raw-f64 sites: exact ShapeId birth rep.** The compared id carries
 ///   the F64 lane fact; a contradictory store moves to a sibling id.
 ///
@@ -544,7 +574,6 @@ pub(crate) fn emit_proven_shape_recheck(
 /// emits the unchanged miss call there). Returns `(guardcall_label,
 /// obj_handle)`: the handle is derived from the range check's subtraction and
 /// is the one the fast block must address the slot through.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_class_field_read_precheck(
     ctx: &mut FnCtx,
     obj_bits: &str,

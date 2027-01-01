@@ -2,7 +2,7 @@
 //! lazy-array header's access/flip policy.
 //!
 //! Split out of `json_tape.rs` so that file stays under the 2,000-line
-//! CI cap (`scripts/check_file_size.sh`). Declared from there with
+//! CI cap (`scripts/check/check_file_size.sh`). Declared from there with
 //! `#[cfg(test)] #[path = "json_tape_tests.rs"] mod tests;`, so
 //! `use super::*` still names the tape module's private items.
 
@@ -351,8 +351,9 @@ fn disowned_tape_reads_as_empty() {
         assert!(LazyArrayHeader::tape_slice(lazy).is_empty());
         assert!(LazyArrayHeader::blob_bytes(lazy).is_empty());
         let scope = crate::gc::RuntimeHandleScope::new();
+        let lazy_root = scope.root_raw_mut_ptr(lazy);
         let source = TapeSource::Lazy {
-            hdr_handle: scope.root_raw_mut_ptr(lazy),
+            hdr_handle: &lazy_root,
         };
         assert_eq!(source.len(), 0, "a disowned tape has no length");
         assert!(
@@ -400,8 +401,7 @@ fn force_materialize_lazy_array_cache_downgrades_for_pointer_values() {
 
     unsafe {
         let cached = crate::string::js_string_from_bytes(b"cached".as_ptr(), 6);
-        crate::json_tape::lazy_slot(lazy, 1)
-            .write(JSValue::string_ptr(cached as *mut crate::StringHeader).bits());
+        crate::json_tape::lazy_slot(lazy, 1).write(JSValue::string_ptr(cached).bits());
         (*lazy).cached_count += 1;
     }
 
@@ -811,12 +811,14 @@ fn raw_tape_callback_can_release_source_after_scanning() {
 fn owned_tape_callback_transfers_storage_and_recovers_after_large_invalid_input() {
     let mut invalid = vec![b'['; 100_000];
     invalid.push(b'?');
-    assert!(unsafe {
-        with_built_tape_mut_raw::<()>(invalid.as_ptr(), invalid.len(), |_| {
-            panic!("invalid input must not produce an owned tape")
-        })
-    }
-    .is_none());
+    assert!(
+        unsafe {
+            with_built_tape_mut_raw::<()>(invalid.as_ptr(), invalid.len(), |_| {
+                panic!("invalid input must not produce an owned tape")
+            })
+        }
+        .is_none()
+    );
     let input = br#"[1,{"a":"owned"},true]"#.to_vec();
     let data = input.as_ptr();
     let len = input.len();
@@ -886,19 +888,23 @@ fn json_tape_depth_capture_counts_structural_and_empty_containers() {
 #[test]
 fn json_tape_depth_capture_refuses_budget_and_resets_after_failure() {
     let input = vec![b'['; crate::json::MAX_ITERATIVE_NESTING_DEPTH + 1];
-    assert!(unsafe {
-        with_built_tape_depth_raw::<()>(input.as_ptr(), input.len(), |_, _| {
-            panic!("an over-budget prefix cannot reach materialization")
-        })
-    }
-    .is_none());
-    for input in [b"[01]".as_slice(), b"[{\"x\":]}", b"[0] trailing"] {
-        assert!(unsafe {
+    assert!(
+        unsafe {
             with_built_tape_depth_raw::<()>(input.as_ptr(), input.len(), |_, _| {
-                panic!("invalid grammar cannot reach materialization")
+                panic!("an over-budget prefix cannot reach materialization")
             })
         }
-        .is_none());
+        .is_none()
+    );
+    for input in [b"[01]".as_slice(), b"[{\"x\":]}", b"[0] trailing"] {
+        assert!(
+            unsafe {
+                with_built_tape_depth_raw::<()>(input.as_ptr(), input.len(), |_, _| {
+                    panic!("invalid grammar cannot reach materialization")
+                })
+            }
+            .is_none()
+        );
     }
     assert_eq!(
         unsafe { with_built_tape_depth_raw(b"[[]]".as_ptr(), 4, |_, depth| depth) },
@@ -958,5 +964,26 @@ fn lazy_array_carries_no_raw_f64_bits_and_the_leaf_array_notes_never_materialize
             String::from_utf8_lossy(input)
         );
         assert_eq!(unsafe { js_array_live_head(arr as i64) }, arr as i64);
+    }
+}
+
+/// The names of a document that is read element by element are ordinary strings.
+#[test]
+fn lazy_element_keys_do_not_enter_permanent_storage() {
+    let long = "n".repeat(crate::object::CACHED_KEY_MAX_BYTES as usize + 1);
+    let input = format!(r#"[{{"{long}":1,"tape_\u0061":2,"tape_b":3}},4,5,6]"#);
+    let text = crate::string::js_string_from_bytes(input.as_ptr(), input.len() as u32);
+    let lazy = with_built_tape(input.as_bytes(), |tape| unsafe {
+        alloc_lazy_array(tape, 0, count_array_length(tape, 0), text)
+    })
+    .expect("valid JSON should build a tape");
+    let permanent = crate::arena::longlived_in_use_bytes();
+    let value = unsafe { lazy_get_rooted_impl(lazy, 0) };
+    assert!(crate::arena::longlived_in_use_bytes() < permanent + long.len());
+    let object = value.as_pointer::<crate::ObjectHeader>();
+    for (name, expected) in [(long.as_str(), 1.0), ("tape_a", 2.0), ("tape_b", 3.0)] {
+        let key = crate::string::js_string_from_str(name);
+        let field = crate::object::js_object_get_field_by_name(object, key);
+        assert_eq!(f64::from_bits(field.bits()), expected);
     }
 }

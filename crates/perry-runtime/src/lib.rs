@@ -24,7 +24,9 @@
 // intrinsics `llvm.addressofreturnaddress` / `llvm.sponentry`; there is no
 // stable spelling, and inline asm cannot name the CFA on every target.
 #![feature(link_llvm_intrinsics)]
-#![feature(cfg_sanitize, sanitize)]
+#![feature(cfg_sanitize)]
+// `sanitize(address = "off")` is only spelled in an AddressSanitizer build.
+#![cfg_attr(sanitize = "address", feature(sanitize))]
 #![allow(internal_features)]
 #![allow(incomplete_features)]
 // WASI (#11377): `std::os::wasi::fs::symlink_path` for `fs.symlink`.
@@ -45,16 +47,22 @@ include!(concat!(env!("OUT_DIR"), "/realm-metadata.rs"));
 // a corruption suspect; use the system allocator (libsystem_malloc, solid on
 // watchOS) on 32-bit. Keep mimalloc's speed on 64-bit.
 // `alloc-mimalloc` (default-on) can be dropped by a size-optimized rebuild
-// (`PERRY_SIZE_OPT`), trading the faster allocator for ~140 KB of binary.
+// that trades the faster allocator for ~140 KB of binary.
 #[cfg(all(
     target_pointer_width = "64",
     feature = "alloc-mimalloc",
     not(feature = "alloc-census"),
+    not(feature = "pheap-audit"),
     // AddressSanitizer only sees blocks of the system allocator.
     not(sanitize = "address")
 ))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+// `pheap-audit` builds list every block (`pheap::audit`).
+#[cfg(feature = "pheap-audit")]
+#[global_allocator]
+static GLOBAL: pheap::audit::AuditAlloc<mimalloc::MiMalloc> =
+    pheap::audit::AuditAlloc(mimalloc::MiMalloc);
 #[cfg(all(
     not(all(target_pointer_width = "64", feature = "alloc-mimalloc")),
     not(wasm_discard),
@@ -113,7 +121,7 @@ macro_rules! cteval {
 /// iteration callback), where the runner link's `--wrap` gate does not
 /// reach; the funnel is where such a callee would run. Only the runner's
 /// runtime (`PERRY_RUNTIME_CTEVAL_RUNNER=1`, `cfg(perry_cteval_runner)`,
-/// `scripts/build_cteval_runtime.sh`) checks: in every other build this
+/// `scripts/build/cteval_runtime.sh`) checks: in every other build this
 /// expands to nothing, so a program's runtime has no trace of it.
 macro_rules! cteval_callee {
     ($funnel:literal, $info:expr_2021) => {
@@ -126,15 +134,16 @@ macro_rules! cteval_callee {
 // scope for every module below it. See its module docs for #7672.
 #[macro_use]
 pub mod per_test_global;
+// Before every module that declares a thread-local.
+#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+#[macro_use]
+mod single_thread_local;
 /// The realm declaration guard, for this crate's tests and for test crates
 /// that link providers of its hooks.
 #[cfg(any(test, feature = "declaration-guard"))]
 pub mod declaration_guard;
 #[cfg(test)]
 pub(crate) mod test_isolation;
-
-#[macro_use]
-mod wasm_image;
 
 pub mod abi_trampoline;
 pub mod agent;
@@ -160,6 +169,8 @@ pub mod alloc_census;
     not(feature = "alloc-census")
 ))]
 mod alloc_tls_tests;
+#[cfg(test)]
+mod receiver_kind_tests;
 /// An embedder's dump of the Rust-heap allocation census (`PERRY_ALLOC_CENSUS`):
 /// under an external GC host, Perry's own GC census (which dumps it) never runs.
 /// Returns 1 when the census is compiled in (it then appends one document if
@@ -200,6 +211,7 @@ pub mod buffer;
 mod build_stamp;
 pub(crate) mod dyn_eval_hooks;
 pub mod feature_hooks;
+pub mod pheap;
 /// The layout facts generated code bakes in (`perry-abi`).
 pub use perry_abi as codegen_abi;
 /// The array-type predicates, defined once in `perry_abi::array_type`.
@@ -221,6 +233,7 @@ pub mod clone_markers;
 pub mod closure;
 pub mod cluster;
 pub mod cluster_sched;
+pub(crate) mod collection_hook_slots;
 pub mod collection_iter;
 pub mod collection_iter_object;
 pub mod collection_receiver;
@@ -280,6 +293,8 @@ pub mod iter_result;
 pub mod iterator_helpers;
 pub mod layout_slot;
 pub mod loop_interrupt;
+#[cfg(target_vendor = "apple")]
+mod macho_function_end;
 pub mod macos_bundle;
 pub mod map;
 pub mod math;
@@ -290,10 +305,13 @@ pub mod module_require;
 pub mod native_abi;
 pub mod native_arena;
 pub mod native_handle;
+pub mod native_object;
 #[cfg(feature = "native-host-wasm")]
 pub(crate) mod native_wasm_v2;
 #[cfg(all(test, feature = "native-host-wasm"))]
 extern crate perry_wasm_host_native;
+pub mod crypto_key;
+pub mod key_object;
 pub mod native_payload;
 pub mod native_payload_abi;
 pub mod native_payload_buffer;
@@ -342,6 +360,7 @@ pub use node_submodules::{
 #[cfg(feature = "external-gc")]
 pub mod frontend_module;
 pub mod object;
+pub(crate) mod object_value_doors;
 pub mod os;
 pub mod path;
 pub mod perf_histogram;
@@ -374,6 +393,7 @@ pub mod temporal;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod text;
+mod text_rule;
 pub mod timer;
 /// #7469: one `_tlv_get_addr` for the whole allocation hot path.
 #[doc(hidden)]
@@ -545,13 +565,13 @@ pub use bigint::BigIntHeader;
 pub use buffer::BufferHeader;
 pub use closure::{ClosureHeader, JsThis};
 pub use map::MapHeader;
-pub use object::header::meta_form_alloc_bytes;
 pub use object::ObjectHeader;
-pub use object::{object_live_slot_count, perry_object_header_abi_revision};
+pub use object::header::meta_form_alloc_bytes;
+pub use object::perry_object_header_abi_revision;
 pub use promise::Promise;
 pub use regex::RegExpHeader;
 pub use set::SetHeader;
-pub use string::{perry_string_header_abi_revision, OwnedStringBytes, StringHeader};
+pub use string::{OwnedStringBytes, StringHeader, perry_string_header_abi_revision};
 pub use value::JSValue;
 
 // Re-export closure module for stdlib to use js_closure_call* functions
@@ -597,8 +617,8 @@ pub use value::{
 // js_stdlib_process_pending without a hard link dependency on perry-stdlib.
 pub(crate) mod stdlib_pump {
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
     static STDLIB_PUMP_FN: AtomicPtr<()> = AtomicPtr::new(null_mut());
     /// Optional deadline provider for stdlib-owned one-shot work. The callback
@@ -709,7 +729,7 @@ pub(crate) mod stdlib_pump {
         }
     }
 
-    #[cfg(any(test, target_os = "wasi"))]
+    #[cfg(any(target_os = "wasi", all(test, not(windows))))]
     pub(crate) fn pump_depth_restore_depth(keep: usize) {
         let emptied = PUMP_DEPTH.with(|depth| {
             let mut depth = depth.borrow_mut();
@@ -760,6 +780,11 @@ pub(crate) mod stdlib_pump {
                 func();
             }
         }
+        // #4911: deliver this agent's queued UDP datagrams as `'message'`
+        // events. Lives in perry-runtime so node:dgram works without
+        // perry-stdlib linked. Zero-cost (one relaxed load) when no sockets
+        // are bound.
+        crate::module_hooks::dgram_pump();
     }
 
     // #9591: the has-active counterpart of `RUNTIME_PUMP_FNS` — armed slots
@@ -820,10 +845,10 @@ pub(crate) mod stdlib_pump {
     /// point runs (e.g. `js_node_http_create_server`).
     #[unsafe(no_mangle)]
     pub extern "C" fn js_register_aux_pump(f: extern "C" fn() -> i32) {
-        if let Ok(mut pumps) = AUX_PUMPS.lock() {
-            if !pumps.contains(&f) {
-                pumps.push(f);
-            }
+        if let Ok(mut pumps) = AUX_PUMPS.lock()
+            && !pumps.contains(&f)
+        {
+            pumps.push(f);
         }
     }
 
@@ -841,16 +866,16 @@ pub(crate) mod stdlib_pump {
     #[unsafe(no_mangle)]
     pub extern "C" fn js_register_agent_aux_pump(f: extern "C" fn() -> i32) {
         js_register_aux_pump(f);
-        if let Ok(mut pumps) = AUX_AGENT_PUMPS.lock() {
-            if !pumps.contains(&f) {
-                pumps.push(f);
-            }
+        if let Ok(mut pumps) = AUX_AGENT_PUMPS.lock()
+            && !pumps.contains(&f)
+        {
+            pumps.push(f);
         }
     }
 
     /// Run the per-agent pumps on this thread: a worker's loop calls this to
     /// deliver its own events. That is the runtime reactors (its child
-    /// processes, ptys and fs watchers — each delivers only what this agent
+    /// processes, ptys, fs watchers and UDP sockets — each delivers only what this agent
     /// created) and the per-agent auxiliary pumps (zlib streams, …).
     #[unsafe(no_mangle)]
     pub extern "C" fn js_run_agent_pumps() -> i32 {
@@ -869,10 +894,10 @@ pub(crate) mod stdlib_pump {
     /// pointer.
     #[unsafe(no_mangle)]
     pub extern "C" fn js_register_aux_tick_begin(f: extern "C" fn()) {
-        if let Ok(mut hooks) = AUX_TICK_BEGIN_HOOKS.lock() {
-            if !hooks.contains(&f) {
-                hooks.push(f);
-            }
+        if let Ok(mut hooks) = AUX_TICK_BEGIN_HOOKS.lock()
+            && !hooks.contains(&f)
+        {
+            hooks.push(f);
         }
     }
 
@@ -910,11 +935,11 @@ pub(crate) mod stdlib_pump {
     /// ext crate reports live handles (e.g. a listening HTTP server).
     #[unsafe(no_mangle)]
     pub extern "C" fn js_register_aux_has_active(f: extern "C" fn() -> i32) {
-        if let Ok(mut fns) = AUX_HAS_ACTIVE.lock() {
-            if !fns.contains(&f) {
-                fns.push(f);
-                AUX_HAS_ACTIVE_LEN.store(fns.len(), Ordering::Release);
-            }
+        if let Ok(mut fns) = AUX_HAS_ACTIVE.lock()
+            && !fns.contains(&f)
+        {
+            fns.push(f);
+            AUX_HAS_ACTIVE_LEN.store(fns.len(), Ordering::Release);
         }
     }
 
@@ -1014,10 +1039,6 @@ pub(crate) mod stdlib_pump {
         // first live handle appears (see `register_runtime_pump`) — a program
         // that never spawns links neither reactor.
         run_runtime_pumps();
-        // #4911: deliver queued UDP datagrams as `'message'` events. Lives in
-        // perry-runtime so node:dgram works without perry-stdlib linked.
-        // Zero-cost (one relaxed load) when no sockets are bound.
-        crate::module_hooks::dgram_pump();
         crate::process::js_process_ipc_drain();
         let f = STDLIB_PUMP_FN.load(Ordering::Acquire);
         if !f.is_null() {
@@ -1446,10 +1467,7 @@ mod init_guard {
 
     // Support up to 2048 modules (256 bytes). Each bit = one module.
     const GUARD_BYTES: usize = 256;
-    static INIT_GUARD: [AtomicU8; GUARD_BYTES] = {
-        const ZERO: AtomicU8 = AtomicU8::new(0);
-        [ZERO; GUARD_BYTES]
-    };
+    static INIT_GUARD: [AtomicU8; GUARD_BYTES] = [const { AtomicU8::new(0) }; GUARD_BYTES];
 
     /// Check and set the init guard for a module. Returns 1 if already set (skip init),
     /// 0 if not set (proceed with init). The guard is set atomically.
@@ -1462,11 +1480,7 @@ mod init_guard {
         }
         let mask = 1u8 << bit_idx;
         let prev = INIT_GUARD[byte_idx].fetch_or(mask, Ordering::SeqCst);
-        if prev & mask != 0 {
-            1
-        } else {
-            0
-        }
+        if prev & mask != 0 { 1 } else { 0 }
     }
 }
 
@@ -1528,7 +1542,7 @@ mod date_layout;
 mod perf_clock;
 mod perf_hook_slots;
 
-mod event_emitter_error;
+pub mod event_emitter_error;
 mod os_hook_slots;
 mod process_startup;
 
@@ -1566,6 +1580,7 @@ mod diagnostic_report_roots;
 mod dyn_eval_hook_roots;
 mod interp_proto_guard;
 
+pub(crate) mod builtin_write_guard;
 mod family_never;
 pub(crate) mod proto_key_guard;
 

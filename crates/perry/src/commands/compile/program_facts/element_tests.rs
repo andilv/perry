@@ -1,6 +1,45 @@
-//! Product-mode element identity cannot introduce verdict sites or elisions.
+//! Projection of element and array proofs into codegen.
 use super::*;
 use perry_hir::{Expr, Stmt};
+
+#[test]
+fn array_projection_uses_the_control_of_the_analyzed_program() {
+    use perry_wpfacts::{ArrRep, BindingFacts, ElemRep, ModuleBindings, ProgramFacts, Rep};
+
+    let mut facts = ProgramFacts::default();
+    facts.module_paths.push("array.ts".into());
+    let mut bindings = ModuleBindings::default();
+    for (id, elem) in [(7, ElemRep::I32), (8, ElemRep::Boxed)] {
+        bindings.locals.push((
+            id,
+            BindingFacts {
+                rep: Rep::Arr(ArrRep {
+                    elem,
+                    noptr: elem == ElemRep::I32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ));
+    }
+    facts.bindings.push(bindings);
+
+    for (control, at_rest, noptr) in [
+        (None, false, false),
+        (Some("restrep"), true, false),
+        (Some("noptr"), false, true),
+        (None, false, false),
+    ] {
+        facts.sabotage = control.map(str::to_owned);
+        let out = elision_for(&facts, "array.ts", &|_, _, _, _, _| None);
+        let array = |id| match out.local_reps.get(&id) {
+            Some(perry_codegen::FactsRep::Arr(rep)) => *rep,
+            _ => panic!("missing array {id}"),
+        };
+        assert_eq!((array(7).at_rest, array(7).noptr), (at_rest, true));
+        assert_eq!((array(8).at_rest, array(8).noptr), (false, noptr));
+    }
+}
 
 fn clear_element_identity(expr: &mut Expr) {
     match expr {
@@ -98,21 +137,21 @@ fn take_element_keyed(
 ) -> (perry_codegen::ElisionFacts, std::collections::BTreeSet<u32>) {
     use std::mem::take;
     let mut keys = std::collections::BTreeSet::new();
-    keys.extend(take(&mut e.element_reads).into_keys());
-    keys.extend(take(&mut e.number_element_reads).into_keys());
-    keys.extend(take(&mut e.int32_element_reads));
-    keys.extend(take(&mut e.element_floors).into_keys());
-    keys.extend(take(&mut e.element_keys).into_keys());
-    keys.extend(take(&mut e.key_signs).into_keys());
-    keys.extend(take(&mut e.wide_keys).into_keys());
-    keys.extend(take(&mut e.inbounds_stores));
-    keys.extend(take(&mut e.inbounds_reads).into_keys());
-    keys.extend(take(&mut e.rest_reads).into_keys());
-    keys.extend(take(&mut e.rest_writes).into_keys());
-    keys.extend(take(&mut e.quiet_elements));
-    keys.extend(take(&mut e.quiet_ta_store_keys));
-    keys.extend(take(&mut e.numeric_ta_store_keys));
-    keys.extend(take(&mut e.ta_elements).into_keys());
-    keys.extend(take(&mut e.primitive_elements));
+    keys.extend(take(e.element_reads.rows_mut()).into_keys());
+    keys.extend(take(e.number_element_reads.rows_mut()).into_keys());
+    keys.extend(take(&mut e.int32_element_reads).iter().copied());
+    keys.extend(take(e.element_floors.rows_mut()).into_keys());
+    keys.extend(take(e.element_keys.rows_mut()).into_keys());
+    keys.extend(take(e.key_signs.rows_mut()).into_keys());
+    keys.extend(take(e.wide_keys.rows_mut()).into_keys());
+    keys.extend(take(&mut e.inbounds_stores).iter().copied());
+    keys.extend(take(e.inbounds_reads.rows_mut()).into_keys());
+    keys.extend(take(e.rest_reads.rows_mut()).into_keys());
+    keys.extend(take(e.rest_writes.rows_mut()).into_keys());
+    keys.extend(take(&mut e.quiet_elements).iter().copied());
+    keys.extend(take(&mut e.quiet_ta_store_keys).iter().copied());
+    keys.extend(take(&mut e.numeric_ta_store_keys).iter().copied());
+    keys.extend(take(e.ta_elements.rows_mut()).into_keys());
+    keys.extend(take(&mut e.primitive_elements).iter().copied());
     (e, keys)
 }

@@ -1,5 +1,5 @@
 use super::*;
-use perry_base64::Engine;
+use perry_codec::base64::Engine;
 
 #[test]
 fn secure_context_factory_and_constructor_share_registered_prototype() {
@@ -19,10 +19,13 @@ fn secure_context_factory_and_constructor_share_registered_prototype() {
         constructor.get_nanbox_f64().to_bits()
     );
     for create in [
-        js_tls_create_secure_context as extern "C" fn(f64) -> f64,
-        js_tls_secure_context_new,
+        (|| js_tls_create_secure_context(f64::from_bits(TAG_UNDEFINED))) as fn() -> f64,
+        || {
+            let none = f64::from_bits(TAG_UNDEFINED);
+            js_tls_secure_context_new(none, none, none, none)
+        },
     ] {
-        let context = scope.root_nanbox_f64(create(f64::from_bits(TAG_UNDEFINED)));
+        let context = scope.root_nanbox_f64(create());
         assert!(is_secure_context_instance(context.get_nanbox_f64()));
         assert_eq!(
             crate::object::js_object_get_prototype_of(context.get_nanbox_f64()).to_bits(),
@@ -62,16 +65,44 @@ fn secure_context_factory_and_constructor_share_registered_prototype() {
 }
 
 #[test]
+fn a_secure_context_keeps_its_options_out_of_sight() {
+    crate::gc::gc_init();
+    crate::object::static_shapes::js_shape_run_static_seed();
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let options = scope.root_raw_mut_ptr(crate::object::js_object_alloc(0, 0));
+    unsafe { set_rooted_object_field(&options, "ca", string_array(&["one", "two"])) };
+    let options = options.with_mut_ptr(|options: *mut ObjectHeader| ptr_value(options));
+    let context = scope.root_nanbox_f64(js_tls_create_secure_context(options));
+    let object = |value| object_ptr(value).unwrap();
+    let ca = get_field(object(context.get_nanbox_f64()), "ca");
+    assert_eq!(ca.to_bits(), TAG_UNDEFINED);
+    let heir = scope.root_nanbox_f64(crate::object::js_object_create(context.get_nanbox_f64()));
+    for value in [&context, &heir] {
+        assert!(js_tls_is_secure_context(value.get_nanbox_f64()));
+        let fields = scope.root_nanbox_f64(js_tls_secure_context_fields(value.get_nanbox_f64()));
+        let ca = get_field(object(fields.get_nanbox_f64()), "ca");
+        let ca = scope.root_raw_mut_ptr(array_ptr(ca).unwrap());
+        let texts = [0, 1].map(|index| {
+            let get = |ca: *mut ArrayHeader| crate::array::js_array_get_f64(ca, index);
+            value_to_utf8(ca.with_mut_ptr(get)).unwrap()
+        });
+        assert_eq!(texts, ["one", "two"]);
+        let keys = crate::object::js_object_keys_value(fields.get_nanbox_f64());
+        assert_eq!(crate::array::js_array_length(keys), 0);
+    }
+}
+
+#[test]
 fn certificate_raw_output_preserves_der() {
     crate::gc::gc_init();
     let encoded: String = roots::bundled_certificates()[0]
         .lines()
         .filter(|line| !line.starts_with("-----"))
         .collect();
-    let der = perry_base64::engine::general_purpose::STANDARD
+    let der = perry_codec::base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .unwrap();
-    let cert = unsafe { tls_legacy_certificate_object(&der, false) };
+    let cert = certificate::certificate_object(&der);
     let raw = get_field(
         JSValue::from_bits(cert.to_bits())
             .as_pointer::<ObjectHeader>()

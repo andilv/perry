@@ -1,6 +1,7 @@
 //! The exhaustive remainder of `Expr`, part: proxy and reflect, then the variants `gen_expr::expr` models.
 
 use super::*;
+use crate::gen_expr::properties::stores::StoreOwner;
 
 impl<'a> Gen<'a> {
     /// ToPropertyKey (ECMA-262 7.1.19) of the key value `key`: the one place
@@ -10,7 +11,7 @@ impl<'a> Gen<'a> {
     /// key operands). An object key runs its `@@toPrimitive`, else
     /// OrdinaryToPrimitive( hint string ): `toString`, then `valueOf`
     /// (7.1.1), with `this` = the key; `Protocol::ToPrimitive` names them.
-    pub(crate) fn to_property_key(&mut self, key: NodeId) {
+    pub(crate) fn convert_to_property_key(&mut self, key: NodeId) {
         let r = self.m.reason("ToPropertyKey");
         let ext = self.sync_region();
         self.m.cons(
@@ -64,7 +65,7 @@ impl<'a> Gen<'a> {
                     // `Model::proxy_key_arg`), not any String or Symbol.
                     other => {
                         let k = self.expr(fx, other);
-                        self.to_property_key(k);
+                        self.convert_to_property_key(k);
                         let c = match self.read_key(mi, other) {
                             Key::Named(a) => Cons::Load {
                                 key: Key::Named(a),
@@ -93,12 +94,22 @@ impl<'a> Gen<'a> {
                     Expr::String(s) => Key::Named(self.m.atom(s)),
                     other => {
                         let kn = self.expr(fx, other);
-                        self.to_property_key(kn);
+                        self.convert_to_property_key(kn);
                         Key::any()
                     }
                 };
                 let v = self.expr(fx, value);
-                self.store(fx, o, k, v, "proxy.set".to_string(), None, false);
+                self.store(
+                    fx,
+                    o,
+                    k,
+                    v,
+                    "proxy.set".to_string(),
+                    StoreOwner {
+                        owner: None,
+                        birth: false,
+                    },
+                );
                 self.raise_on(o);
                 v
             }
@@ -108,7 +119,7 @@ impl<'a> Gen<'a> {
                     Expr::String(s) => (Key::Named(self.m.atom(s)), NO_NODE),
                     other => {
                         let kn = self.expr(fx, other);
-                        self.to_property_key(kn);
+                        self.convert_to_property_key(kn);
                         (Key::any(), kn)
                     }
                 };
@@ -128,7 +139,7 @@ impl<'a> Gen<'a> {
                     }
                     other => {
                         let kn = self.expr(fx, other);
-                        self.to_property_key(kn);
+                        self.convert_to_property_key(kn);
                         self.m.cons(
                             o,
                             Cons::Hard {
@@ -158,7 +169,8 @@ impl<'a> Gen<'a> {
                 let c = self.expr(fx, proxy);
                 let a = self.evaluate_all(fx, args);
                 let (call, ret) = self.new_call(ThisArg::Undef, a, vec![]);
-                self.m.cons(c, Cons::New { call });
+                let at = self.callee_gate(fx, c);
+                self.m.cons(at, Cons::New { call });
                 ret
             }
             Expr::ProxyRevocable { target, handler } => {
@@ -175,7 +187,7 @@ impl<'a> Gen<'a> {
                 );
                 self.m.cons(t, Cons::TopSink { reason: r });
                 let h = self.expr(fx, handler);
-                self.to_sink(h, "E9 Proxy handler");
+                self.send_to_sink(h, "E9 Proxy handler");
                 self.m.top_val("E9 Proxy value")
             }
             Expr::ReflectGet {
@@ -200,7 +212,9 @@ impl<'a> Gen<'a> {
                 // target's chain (`this`) and a Proxy's get trap (its
                 // `receiver` argument), runs with it below (`Cons::SuperFrom`;
                 // an unknown chain escapes it there).
-                let rv = self.expr(fx, receiver);
+                let rv = receiver
+                    .as_ref()
+                    .map_or(t, |receiver| self.expr(fx, receiver));
                 let key = match key.as_ref() {
                     Expr::String(s) => Key::Named(self.m.atom(s)),
                     _ => Key::any(),
@@ -276,13 +290,43 @@ impl<'a> Gen<'a> {
                     },
                 );
                 let v = self.expr(fx, value);
-                let rv = self.expr(fx, receiver);
+                let rv = receiver
+                    .as_ref()
+                    .map_or(t, |receiver| self.expr(fx, receiver));
                 let key = match key.as_ref() {
                     Expr::String(s) => Key::Named(self.m.atom(s)),
                     _ => Key::any(),
                 };
-                self.store(fx, t, key, v, "Reflect.set".into(), None, false);
-                self.store(fx, rv, key, v, "Reflect.set receiver".into(), None, false);
+                self.store(
+                    fx,
+                    t,
+                    key,
+                    v,
+                    "Reflect.set".into(),
+                    StoreOwner {
+                        owner: None,
+                        birth: false,
+                    },
+                );
+                // 10.1.9.2 step 2: what target.[[Set]] writes on the receiver
+                // is a definition, which no setter of the receiver's chain
+                // intercepts.
+                if rv != t {
+                    let desc = "Reflect.set receiver".into();
+                    let site = self.store_site(fx.module, fx.f, desc, None, false);
+                    // The solve is online: the flag precedes the constraint.
+                    self.m.stores[site as usize].reflect_receiver = true;
+                    let (src, region) = (v, self.region());
+                    self.m.cons(
+                        rv,
+                        Cons::Store {
+                            key,
+                            src,
+                            site,
+                            region,
+                        },
+                    );
+                }
                 // 28.1.12: target.[[Set]](key, v, receiver); a setter found on
                 // target's chain runs with this = receiver (10.1.9.2 step 7).
                 self.m.cons(
@@ -298,7 +342,7 @@ impl<'a> Gen<'a> {
             Expr::ReflectDelete { target, key } => {
                 let t = self.expr(fx, target);
                 let k = self.expr(fx, key);
-                self.to_property_key(k);
+                self.convert_to_property_key(k);
                 let r = self.m.reason("E7 Reflect.deleteProperty");
                 self.m.cons(
                     t,
@@ -381,7 +425,7 @@ impl<'a> Gen<'a> {
                 if let Some(o) = options {
                     let o = self.expr(fx, o);
                     let thrown = self.tmp("import options throw");
-                    let region = std::mem::replace(&mut self.m.gen_region, Some(thrown));
+                    let region = self.m.gen_region.replace(thrown);
                     let with = self.m.atom("with");
                     let attributes = self.load(o, Key::Named(with));
                     let _ = self.own_values(attributes);
@@ -398,14 +442,14 @@ impl<'a> Gen<'a> {
                     self.dynimport_seen.insert((mi, p.clone()));
                 }
                 let imports = self.imports_of(mi as usize);
-                let mut outside = false;
+
                 for p in paths {
                     let loads = imports
                         .iter()
                         .find(|i| &i.source == p && (i.is_dynamic || i.is_dynamic_target))
                         .and_then(|i| i.resolved_path.as_ref())
                         .and_then(|r| self.path_index.get(r).copied());
-                    outside |= loads.is_none();
+
                     // The site loads its target: its body runs.
                     if let Some(t) = loads.filter(|t| self.dynamic_only.contains(t)) {
                         let f = self.init_fn_of[&t];
@@ -451,14 +495,6 @@ impl<'a> Gen<'a> {
                 // (ERR_MODULE_NOT_FOUND; also an invalid options TypeError,
                 // a loader's read or parse error). Per unit a path whose
                 // module is another unit's resolves to that unit's value.
-                if self.m.unit_mode && outside {
-                    crate::family_reach::top_origin(
-                        &mut self.m,
-                        None,
-                        std::panic::Location::caller(),
-                    );
-                    self.m.add_tok(out, TOP);
-                }
                 let spec = self.tmp("dynimport specifier");
                 self.m.edge(a, spec);
                 let hooked = self.m.import_hook_url;

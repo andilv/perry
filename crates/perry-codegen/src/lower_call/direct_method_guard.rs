@@ -9,7 +9,15 @@ use super::method_override::{
     POINTER_TAG_HI16,
 };
 use crate::expr::FnCtx;
-use crate::types::{I1, I32, I64, I8};
+use crate::types::{I1, I8, I32, I64};
+
+/// What the guard expects of the receiver.
+#[derive(Clone, Copy)]
+pub(crate) struct ExpectedShape<'a> {
+    pub(crate) expected_class_id: &'a str,
+    pub(crate) expected_shape_id: &'a str,
+    pub(crate) holder_ok: &'a str,
+}
 
 /// Emit the single-arm equivalent of the runtime `js_method_direct_shape_guard`
 /// inline: the holder shape proof, a pointer gate, then the exact
@@ -17,9 +25,11 @@ use crate::types::{I1, I32, I64, I8};
 pub(crate) fn emit_inline_direct_method_shape_guard(
     ctx: &mut FnCtx<'_>,
     recv_box: &str,
-    expected_class_id: &str,
-    expected_shape_id: &str,
-    holder_ok: &str,
+    ExpectedShape {
+        expected_class_id,
+        expected_shape_id,
+        holder_ok,
+    }: ExpectedShape<'_>,
     fast_label: &str,
     fallback_label: &str,
     // `true` at sites whose receiver may arrive in the internal raw-address
@@ -168,9 +178,6 @@ pub(crate) fn family_method_word_holed(
     // Runtime construction also adopts a family's layout after validating
     // the registered parent. The exact receiver word is the proof, regardless
     // of which allocation path produced it.
-    if !crate::layout_desc::layouts_enabled(true, ctx.target_triple) {
-        return None;
-    }
     let fam = ctx.program_layouts.families.get(&class_id)?;
     let hole = match fam.keys.iter().position(|(k, _)| k == property) {
         None => None,
@@ -204,9 +211,6 @@ pub(crate) fn emit_late_slot_word(ctx: &mut FnCtx<'_>, recv_box: &str, slot: u32
 /// `None` without layouts or a family. 0 when the runtime could not register
 /// the layout (then no birth uses it): compare it against 0 before use.
 pub(crate) fn family_layout_id(ctx: &mut FnCtx<'_>, class_id: u32) -> Option<String> {
-    if !crate::layout_desc::layouts_enabled(true, ctx.target_triple) {
-        return None;
-    }
     ctx.program_layouts.families.get(&class_id)?;
     let desc = crate::layout_desc::note_family_desc_use(class_id);
     let offset = crate::layout_desc::DESC_LAYOUT_ID_OFFSET.to_string();
@@ -286,8 +290,8 @@ pub(super) fn family_clone_word(
 /// so it wins over a same-named prototype method. The direct-method guards
 /// prove the receiver's class/shape and prototype stability, but that is not
 /// enough to skip ordinary own-property lookup when the expected shape itself
-/// contains the method name. Computed fields are conservatively treated as a
-/// possible shadow because their runtime key is not available here.
+/// contains the method name. A computed key that may be a string is treated as
+/// a possible shadow because its runtime value is not available here.
 pub(super) fn class_chain_may_declare_method_field(
     ctx: &FnCtx<'_>,
     class_name: &str,
@@ -305,11 +309,9 @@ pub(super) fn class_chain_may_declare_method_field(
         let Some(class) = ctx.classes.get(&name).copied() else {
             return true;
         };
-        if class
-            .fields
-            .iter()
-            .any(|field| field.key_expr.is_some() || (!field.is_private && field.name == property))
-        {
+        if class.fields.iter().any(|field| {
+            field.may_define_any_name() || (!field.is_private && field.name == property)
+        }) {
             return true;
         }
         current = class.extends_name.clone();

@@ -45,6 +45,7 @@ fn param(id: u32, name: &str, ty: Type) -> Param {
         default: None,
         decorators: vec![],
         is_rest: false,
+        optional: false,
         arguments_object: None,
     }
 }
@@ -127,7 +128,7 @@ fn def<'a>(ll: &'a str, reg: &str) -> Option<&'a str> {
 
 fn regs(line: &str) -> Vec<&str> {
     let rhs = line.split_once(" = ").map_or(line, |(_, r)| r);
-    rhs.split(|c: char| c == ' ' || c == ',')
+    rhs.split([' ', ','])
         .filter(|t| t.starts_with('%'))
         .collect()
 }

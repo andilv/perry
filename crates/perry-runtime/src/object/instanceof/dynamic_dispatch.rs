@@ -19,6 +19,23 @@ enum RhsKind {
     NonCallable,
 }
 
+/// Whether `value` is a function of the program other than a class.
+pub(super) fn is_program_function(value: f64) -> bool {
+    matches!(InstanceofRhs::classify(value).kind, RhsKind::Ordinary)
+}
+
+/// Whether the constructor `value` has a `prototype` of its own that is data:
+/// reading it runs no code of the program. Neither runs nor allocates.
+pub(super) fn owns_data_prototype(value: f64) -> bool {
+    let rhs = InstanceofRhs::classify(value);
+    matches!(rhs.kind, RhsKind::Class(_) | RhsKind::ClassObject)
+        || rhs.closure.is_some_and(|(closure, _)| {
+            unsafe { crate::closure::shape::closure_own_prototype_by_shape(closure) }
+                .flatten()
+                .is_some()
+        })
+}
+
 /// The info word is the authority for a function's dispatch kind. Keep the
 /// admitted cell beside that fact; an own-hook getter may move the cell, but
 /// cannot change its body identity.
@@ -83,7 +100,16 @@ impl InstanceofRhs {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_instanceof_dynamic(value: f64, mut type_ref: f64) -> f64 {
+pub extern "C" fn js_instanceof_dynamic(value: f64, type_ref: f64) -> f64 {
+    instanceof_dynamic::<true>(value, type_ref)
+}
+
+/// `value instanceof type_ref`. Without `ASK_HOOK` it is OrdinaryHasInstance:
+/// `type_ref`'s own `@@hasInstance` is not consulted. That hook may be the
+/// caller (`Function.prototype[Symbol.hasInstance].call(this, value)`), and
+/// asking it again would never end.
+#[inline(always)]
+pub(super) fn instanceof_dynamic<const ASK_HOOK: bool>(value: f64, mut type_ref: f64) -> f64 {
     const TAG_FALSE: u64 = 0x7FFC_0000_0000_0003;
     // A typed array against the realm's typed-array constructor, answered from
     // structure before any other classification (none of which concerns them).
@@ -101,11 +127,29 @@ pub extern "C" fn js_instanceof_dynamic(value: f64, mut type_ref: f64) -> f64 {
     if matches!(rhs.kind, RhsKind::Proxy) {
         return super::proxy_rhs::proxy_instanceof(value, type_ref);
     }
-    // The realm's typed-array constructor whose `@@hasInstance` is the default
-    // one: OrdinaryHasInstance from structure, before every probe below (none
-    // of which concerns this constructor).
-    if let (RhsKind::Native, Some((closure, info))) = (rhs.kind, rhs.closure) {
-        if let Some(matched) = unsafe { typed_array_constructor_instanceof(value, closure, info) } {
+    // An ordinary compiled function on its intrinsic chain owns no
+    // `@@hasInstance`, and no brand or native constructor probe below concerns
+    // it: OrdinaryHasInstance is the answer, from the shapes when they state
+    // the chain. A primitive and a Proxy have their own exits below, and with
+    // the hook already asked the terminal exit is the shorter one.
+    if matches!(rhs.kind, RhsKind::Ordinary)
+        && crate::value::addr_class::pointer_value_header(value.to_bits())
+            .is_some_and(|header| !crate::proxy_hooks::is_proxy_header(header))
+        && (ASK_HOOK || terminal_prototype_id(value).is_none())
+    {
+        use crate::object::class_registry::OrdinaryInstanceof;
+        let matched = match crate::object::class_registry::ordinary_compiled_function_has_instance(
+            value, type_ref,
+        ) {
+            Some(OrdinaryInstanceof::Instance) => Some(true),
+            Some(OrdinaryInstanceof::NotInstance) => Some(false),
+            Some(OrdinaryInstanceof::PrototypeWalk(from)) => {
+                let from = crate::value::js_nanbox_pointer(from as i64);
+                Some(ordinary_has_instance_prototype_walk(from, type_ref))
+            }
+            None => None,
+        };
+        if let Some(matched) = matched {
             return f64::from_bits(if matched {
                 crate::value::TAG_TRUE
             } else {
@@ -113,21 +157,19 @@ pub extern "C" fn js_instanceof_dynamic(value: f64, mut type_ref: f64) -> f64 {
             });
         }
     }
-    // `proxy instanceof C` uses the proxy's `[[GetPrototypeOf]]`, which (absent a
-    // trap) forwards to the target — so it is equivalent to `target instanceof
-    // C`. The proxy itself is a small registered id with no class chain, so
-    // without this it always returned false. Unwrap nested proxies (drizzle
-    // aliases columns as `new Proxy(column, …)` and its `is(value, type)` brand
-    // check relies on `value instanceof type`). Bounded to guard a cycle.
+    // The realm's typed-array constructor whose `@@hasInstance` is the default
+    // one: OrdinaryHasInstance from structure, before every probe below (none
+    // of which concerns this constructor).
+    if let (RhsKind::Native, Some((closure, info))) = (rhs.kind, rhs.closure)
+        && let Some(matched) = unsafe { typed_array_constructor_instanceof(value, closure, info) }
+    {
+        return f64::from_bits(if matched {
+            crate::value::TAG_TRUE
+        } else {
+            TAG_FALSE
+        });
+    }
     let mut value = value;
-    let lhs_non_proxy = {
-        let mut depth = 0;
-        while depth < 16 && crate::proxy_hooks::proxy_is_proxy(value) != 0 {
-            value = crate::proxy_hooks::proxy_target(value);
-            depth += 1;
-        }
-        depth < 16
-    };
     // Spec step (InstanceofOperator): an OWN user-defined `@@hasInstance`
     // overrides even native constructor brand checks. The native generic hook
     // lives on Function.prototype, so the own-property gate distinguishes an
@@ -136,17 +178,18 @@ pub extern "C" fn js_instanceof_dynamic(value: f64, mut type_ref: f64) -> f64 {
     // its intrinsic one: a linked function's `@@hasInstance` is GetMethod's
     // full [[Get]] over its chain (the intrinsic thunk, reached, answers the
     // same ordinary walk).
-    let linked = rhs.closure.is_some_and(|(closure, _)| unsafe {
-        linked_chain_may_hook(
-            closure,
-            crate::symbol::well_known_symbol("hasInstance") as usize,
-        )
-    });
+    let linked = ASK_HOOK
+        && rhs.closure.is_some_and(|(closure, _)| unsafe {
+            linked_chain_may_hook(
+                closure,
+                crate::symbol::well_known_symbol("hasInstance") as usize,
+            )
+        });
     let symbols_absent = !linked
         && rhs.closure.is_some_and(|(closure, _)| unsafe {
             crate::closure::props::proves_no_symbols(closure as usize)
         });
-    if !symbols_absent {
+    if ASK_HOOK && !symbols_absent {
         let hi_sym = crate::symbol::well_known_symbol("hasInstance");
         if !hi_sym.is_null() {
             let hi_f64 = f64::from_bits(crate::value::JSValue::pointer(hi_sym as *const u8).bits());
@@ -174,6 +217,18 @@ pub extern "C" fn js_instanceof_dynamic(value: f64, mut type_ref: f64) -> f64 {
                 }
                 rhs.refresh_after_getter(type_ref);
             }
+        }
+    }
+    // `proxy instanceof C` asks the Proxy for its prototype. What still has a
+    // hook to ask below (a class's lifted method, a bound function's target)
+    // gets the Proxy itself, and a right-hand side that is not callable throws
+    // before the Proxy is touched.
+    let lhs_non_proxy = crate::proxy_hooks::proxy_is_proxy(value) == 0;
+    if !lhs_non_proxy {
+        match rhs.kind {
+            RhsKind::Bound | RhsKind::NonCallable => {}
+            RhsKind::Class(_) if ASK_HOOK => {}
+            _ => return super::proxy_lhs::constructor_has_instance(value, type_ref),
         }
     }
     // #6558 sibling: `mod instanceof WebAssembly.Module` for the wasm-host
@@ -207,24 +262,19 @@ pub extern "C" fn js_instanceof_dynamic(value: f64, mut type_ref: f64) -> f64 {
             f64::from_bits(TAG_FALSE)
         };
     }
-    // Asymmetric KeyObjects use marked heap strings, not ObjectHeader values.
-    // Recognize only this native constructor before ordinary primitive checks;
+    // A secret KeyObject is a byte cell. Recognize only this native constructor;
     // user-defined @@hasInstance above still has first refusal.
-    if matches!(rhs.kind, RhsKind::Native) {
-        if let Some((module, method)) = unsafe { bound_native_callable_module_and_method(type_ref) }
-        {
-            if module == "crypto" && method == "KeyObject" {
-                let matched = crate::string::asymmetric_key_meta(value).is_some() || {
-                    let addr = value_addr(value);
-                    addr != 0 && crate::buffer::is_secret_key(addr)
-                };
-                return f64::from_bits(if matched {
-                    crate::value::TAG_TRUE
-                } else {
-                    TAG_FALSE
-                });
-            }
-        }
+    if matches!(rhs.kind, RhsKind::Native)
+        && let Some((module, method)) = unsafe { bound_native_callable_module_and_method(type_ref) }
+        && module == "crypto"
+        && method == "KeyObject"
+    {
+        let matched = crate::key_object::is_key_object(value);
+        return f64::from_bits(if matched {
+            crate::value::TAG_TRUE
+        } else {
+            TAG_FALSE
+        });
     }
     // Hooks precede OrdinaryHasInstance. A class must still consult its
     // lifted/static hooks before using this primitive fact.
@@ -239,15 +289,13 @@ pub extern "C" fn js_instanceof_dynamic(value: f64, mut type_ref: f64) -> f64 {
             if let Some(terminal) = terminal_prototype_id(value) {
                 if let Some(Some(prototype)) =
                     unsafe { crate::closure::shape::closure_own_prototype_by_shape(closure) }
+                    && let Some(matches) = terminal_prototype_matches_id(terminal, prototype, value)
                 {
-                    if let Some(matches) = terminal_prototype_matches_id(terminal, prototype, value)
-                    {
-                        return f64::from_bits(if matches {
-                            crate::value::TAG_TRUE
-                        } else {
-                            TAG_FALSE
-                        });
-                    }
+                    return f64::from_bits(if matches {
+                        crate::value::TAG_TRUE
+                    } else {
+                        TAG_FALSE
+                    });
                 }
                 return f64::from_bits(if ordinary_has_instance_prototype_walk(value, type_ref) {
                     crate::value::TAG_TRUE
@@ -260,6 +308,8 @@ pub extern "C" fn js_instanceof_dynamic(value: f64, mut type_ref: f64) -> f64 {
     if matches!(rhs.kind, RhsKind::Bound) {
         let (closure, _) = rhs.closure.unwrap();
         let target = crate::closure::js_closure_get_capture_f64(closure, 0);
+        // OrdinaryHasInstance step 2 is InstanceofOperator on the target: its
+        // hook is asked in either form.
         return js_instanceof_dynamic(value, target);
     }
     // Class identity comes from the constructor function object. Numeric
@@ -269,7 +319,8 @@ pub extern "C" fn js_instanceof_dynamic(value: f64, mut type_ref: f64) -> f64 {
         // declaration whose later evaluations share its template id. A value
         // with an individually recorded prototype chain (an instance of a
         // later evaluation) answers by its actual chain.
-        if crate::object::class_value::class_value_is_first_evaluation(class_id)
+        if lhs_non_proxy
+            && crate::object::class_value::class_value_is_first_evaluation(class_id)
             && super::prototype_chain::has_recorded_prototype(value_addr(value))
         {
             return f64::from_bits(if ordinary_has_instance_prototype_walk(value, type_ref) {
@@ -277,6 +328,15 @@ pub extern "C" fn js_instanceof_dynamic(value: f64, mut type_ref: f64) -> f64 {
             } else {
                 TAG_FALSE
             });
+        }
+        if !ASK_HOOK {
+            return super::static_dispatch::class_ordinary_has_instance(
+                value,
+                class_id,
+                type_ref,
+                primitive,
+                lhs_non_proxy,
+            );
         }
         // A class function object had its `@@hasInstance` resolved above on
         // its actual chain (`linked_chain_may_hook`, then the complete read).
@@ -375,8 +435,7 @@ pub extern "C" fn js_instanceof_dynamic(value: f64, mut type_ref: f64) -> f64 {
                 is_native_module_namespace_value(value, "crypto.subtle")
             }
             Some(BuiltinInstanceIdentity::CryptoKey) => {
-                let addr = value_addr(value);
-                addr != 0 && crate::buffer::crypto_key_meta(addr).is_some()
+                crate::crypto_key::crypto_key_meta(value).is_some()
             }
             None => false,
         };
@@ -388,43 +447,8 @@ pub extern "C" fn js_instanceof_dynamic(value: f64, mut type_ref: f64) -> f64 {
             });
         }
     }
-    // Intrinsics and class values have completed their own dispatch. Only
-    // remaining function values need the compiled-function ancestry probe;
-    // ordinary native constructor checks no longer pay its failed validation.
-    // #10507: `x instanceof F` for an ordinary compiled function `F`: one
-    // shape compare when `x`'s ShapeId names `F.prototype`, else, for an
-    // object of no compiled class, OrdinaryHasInstance's prototype walk.
-    if matches!(rhs.kind, RhsKind::Ordinary) {
-        use crate::object::class_registry::OrdinaryInstanceof;
-        match crate::object::class_registry::ordinary_compiled_function_has_instance(
-            value, type_ref,
-        ) {
-            Some(OrdinaryInstanceof::Instance) => return f64::from_bits(crate::value::TAG_TRUE),
-            Some(OrdinaryInstanceof::PrototypeWalk) => {
-                return f64::from_bits(if ordinary_has_instance_prototype_walk(value, type_ref) {
-                    crate::value::TAG_TRUE
-                } else {
-                    crate::value::TAG_FALSE
-                });
-            }
-            None => {}
-        }
-    }
     if primitive && !matches!(rhs.kind, RhsKind::NonCallable) {
         return f64::from_bits(TAG_FALSE);
-    }
-    // Native http(s).Agent handles have no heap prototype chain. After any own
-    // override above has had first refusal, retain their native brand check.
-    if let Some((module, method)) = unsafe { bound_native_callable_module_and_method(type_ref) } {
-        if matches!(module.as_str(), "http" | "https") && method == "Agent" {
-            let matched = small_native_handle_id(value)
-                .zip(crate::object::http_agent_handle_probe())
-                .is_some_and(|(handle, probe)| unsafe { probe(handle) });
-            if matched || ordinary_has_instance_prototype_walk(value, type_ref) {
-                return f64::from_bits(crate::value::TAG_TRUE);
-            }
-            return f64::from_bits(TAG_FALSE);
-        }
     }
     // Legacy HTTP handles still use the registry brand check.
     if let Some((module, "Server")) = unsafe { bound_native_callable_module_and_method(type_ref) }
@@ -601,17 +625,18 @@ pub extern "C" fn js_instanceof_dynamic(value: f64, mut type_ref: f64) -> f64 {
         }
         // #2689: `net.Stream` is an alias for `net.Socket`; both should match
         // a live socket handle via the runtime probe.
-        if module == "net" && matches!(method.as_str(), "Socket" | "Stream") {
-            if let Some(handle) = small_native_handle_id(value) {
-                let net_socket = crate::object::net_socket_handle_probe()
-                    .map(|probe| unsafe { probe(handle) })
-                    .unwrap_or(false);
-                let tls_socket = crate::object::tls_handle_kind_probe()
-                    .map(|probe| unsafe { probe(handle) == 2 })
-                    .unwrap_or(false);
-                if net_socket || tls_socket {
-                    return f64::from_bits(crate::value::TAG_TRUE);
-                }
+        if module == "net"
+            && matches!(method.as_str(), "Socket" | "Stream")
+            && let Some(handle) = small_native_handle_id(value)
+        {
+            let net_socket = crate::object::net_socket_handle_probe()
+                .map(|probe| unsafe { probe(handle) })
+                .unwrap_or(false);
+            let tls_socket = crate::object::tls_handle_kind_probe()
+                .map(|probe| unsafe { probe(handle) == 2 })
+                .unwrap_or(false);
+            if net_socket || tls_socket {
+                return f64::from_bits(crate::value::TAG_TRUE);
             }
         }
         if module == "console"
@@ -684,57 +709,7 @@ pub extern "C" fn js_instanceof_dynamic(value: f64, mut type_ref: f64) -> f64 {
             f64::from_bits(TAG_FALSE)
         };
     }
-    js_instanceof_dynamic_tail(value, type_ref)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn subclass_instanceof_uses_the_evaluated_parent_prototype() {
-        let _lock = crate::gc::global_side_table_test_lock();
-        const PARENT: u32 = 0x6B4B;
-        const CHILD: u32 = 0x6B4C;
-        unsafe {
-            crate::object::js_register_class_id(PARENT);
-            crate::object::js_register_class_id(CHILD);
-        }
-        let scope = crate::gc::RuntimeHandleScope::new();
-        let parent = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(
-            crate::object::js_class_evaluation_object(PARENT, 6, 0, std::ptr::null()),
-        ));
-        let other = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(
-            crate::object::js_class_evaluation_object(PARENT, 6, 0, std::ptr::null()),
-        ));
-        // Both values name the same code template, but distinct evaluations.
-        assert_eq!(
-            crate::object::class_registry::dynamic_value_class_id(parent.get_nanbox_f64()),
-            PARENT
-        );
-        assert_eq!(
-            crate::object::class_registry::dynamic_value_class_id(other.get_nanbox_f64()),
-            PARENT
-        );
-        crate::object::js_register_class_parent_dynamic(CHILD, parent.get_nanbox_f64());
-        let instance = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(
-            crate::object::js_object_alloc(CHILD, 0) as i64,
-        ));
-        assert!(
-            crate::object::prototype_chain::object_static_prototype(value_addr(
-                instance.get_nanbox_f64()
-            ))
-            .is_none()
-        );
-        assert_eq!(
-            js_instanceof_dynamic(instance.get_nanbox_f64(), parent.get_nanbox_f64()).to_bits(),
-            crate::value::TAG_TRUE
-        );
-        assert_eq!(
-            js_instanceof_dynamic(instance.get_nanbox_f64(), other.get_nanbox_f64()).to_bits(),
-            crate::value::TAG_FALSE
-        );
-    }
+    js_instanceof_dynamic_tail::<ASK_HOOK>(value, type_ref)
 }
 
 /// `value instanceof C` for `C` the realm's typed-array constructor `closure`
@@ -860,7 +835,10 @@ unsafe fn linked_chain_may_hook(
     hi_sym: usize,
 ) -> bool {
     let Some(mut bits) = crate::closure::closure_static_prototype(closure as usize) else {
-        return false;
+        // A lazy family's constructor gets its link at the family's birth, so
+        // an unborn `Uint8Array` does not name `%TypedArray%` yet. The full
+        // read births it.
+        return crate::object::global_this::is_unborn_lazy_constructor(closure as usize);
     };
     // `%Function.prototype%` itself, by identity (no by-name realm lookup).
     let fp = crate::value::js_nanbox_pointer(crate::array::intrinsic_prototype_addr(
@@ -942,4 +920,54 @@ unsafe fn class_hop_may_hook(hop: *const crate::closure::ClosureHeader, hi_sym: 
     let hi_f64 = f64::from_bits(crate::value::JSValue::pointer(hi_sym as *const u8).bits());
     crate::symbol::class_static_symbol_lookup(class_id, hi_f64).is_some()
         || crate::object::lookup_has_instance_hook(class_id).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subclass_instanceof_uses_the_evaluated_parent_prototype() {
+        let _lock = crate::gc::global_side_table_test_lock();
+        const PARENT: u32 = 0x6B4B;
+        const CHILD: u32 = 0x6B4C;
+        unsafe {
+            crate::object::js_register_class_id(PARENT);
+            crate::object::js_register_class_id(CHILD);
+        }
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let parent = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(
+            crate::object::js_class_evaluation_object(PARENT, 6, 0, std::ptr::null()),
+        ));
+        let other = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(
+            crate::object::js_class_evaluation_object(PARENT, 6, 0, std::ptr::null()),
+        ));
+        // Both values name the same code template, but distinct evaluations.
+        assert_eq!(
+            crate::object::class_registry::dynamic_value_class_id(parent.get_nanbox_f64()),
+            PARENT
+        );
+        assert_eq!(
+            crate::object::class_registry::dynamic_value_class_id(other.get_nanbox_f64()),
+            PARENT
+        );
+        crate::object::js_register_class_parent_dynamic(CHILD, parent.get_nanbox_f64());
+        let instance = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(
+            crate::object::js_object_alloc(CHILD, 0) as i64,
+        ));
+        assert!(
+            crate::object::prototype_chain::object_static_prototype(value_addr(
+                instance.get_nanbox_f64()
+            ))
+            .is_none()
+        );
+        assert_eq!(
+            js_instanceof_dynamic(instance.get_nanbox_f64(), parent.get_nanbox_f64()).to_bits(),
+            crate::value::TAG_TRUE
+        );
+        assert_eq!(
+            js_instanceof_dynamic(instance.get_nanbox_f64(), other.get_nanbox_f64()).to_bits(),
+            crate::value::TAG_FALSE
+        );
+    }
 }

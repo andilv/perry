@@ -1,0 +1,125 @@
+{
+  "_readme": [
+    "Regression bands for the GC ratchet, one set per profile.",
+    "allowance = max(|baseline| * pct/100, abs). direction 'increase': only growth is a regression; 'either': any drift beyond the band.",
+    "'shared_ci' runs on a GitHub-hosted runner: retention transfers from the baseline host, memory and time do not. 'pinned_host' is for a re-run on the baseline host, where memory and time are gated.",
+    "'probe_overrides' takes one (probe, metric) cell out of the gating family. It may only set gating to false, and needs evidence: at least 21 runs and a non-zero spread."
+  ],
+  "shared_ci": {
+    "heap_used_bytes": {
+      "pct": 2.0,
+      "abs": 65536,
+      "direction": "increase",
+      "gating": true,
+      "rationale": "Live bytes after the probe's own gc(). Gated: growth means more is retained from the same allocation sequence. The margin absorbs small incidental changes such as a new runtime global."
+    },
+    "heap_total_bytes": {
+      "pct": 2.0,
+      "abs": 1048576,
+      "direction": "increase",
+      "gating": false,
+      "rationale": "Committed heap. NOT GATED until a page-heap baseline shows the spread on the gating runner; printed as drift."
+    },
+    "young_cycles": {
+      "pct": 5.0,
+      "abs": 1,
+      "direction": "either",
+      "gating": false,
+      "rationale": "Young collections of one run. NOT GATED until a page-heap baseline shows the spread on the gating runner; printed as drift."
+    },
+    "full_cycles": {
+      "pct": 5.0,
+      "abs": 1,
+      "direction": "either",
+      "gating": false,
+      "rationale": "Full collections of one run. NOT GATED until a page-heap baseline shows the spread on the gating runner; printed as drift."
+    },
+    "freed_bytes": {
+      "pct": 5.0,
+      "abs": 1048576,
+      "direction": "either",
+      "gating": false,
+      "rationale": "Bytes freed, summed over the run's collections. NOT GATED until a page-heap baseline shows the spread on the gating runner; printed as drift. Floor 1 MiB."
+    },
+    "rss_bytes": {
+      "pct": 15.0,
+      "abs": 8388608,
+      "direction": "increase",
+      "gating": false,
+      "rationale": "Resident memory after gc(). Depends on the host allocator, so it is compared on the baseline host."
+    },
+    "peak_rss_bytes": {
+      "pct": 15.0,
+      "abs": 8388608,
+      "direction": "increase",
+      "gating": false,
+      "rationale": "Peak resident memory of the run. Depends on the host allocator, so it is compared on the baseline host."
+    },
+    "wall_ms": {
+      "pct": 30.0,
+      "abs": 100,
+      "direction": "increase",
+      "gating": false,
+      "rationale": "Wall time. Comparable only on a quiet baseline host."
+    }
+  },
+  "pinned_host": {
+    "heap_used_bytes": {
+      "pct": 2.0,
+      "abs": 65536,
+      "direction": "increase",
+      "gating": true,
+      "rationale": "Live bytes after the probe's own gc(). Gated: growth means more is retained from the same allocation sequence. The margin absorbs small incidental changes such as a new runtime global."
+    },
+    "heap_total_bytes": {
+      "pct": 2.0,
+      "abs": 1048576,
+      "direction": "increase",
+      "gating": false,
+      "rationale": "Committed heap. NOT GATED until a page-heap baseline shows the spread on the gating runner; printed as drift."
+    },
+    "young_cycles": {
+      "pct": 5.0,
+      "abs": 1,
+      "direction": "either",
+      "gating": false,
+      "rationale": "Young collections of one run. NOT GATED until a page-heap baseline shows the spread on the gating runner; printed as drift."
+    },
+    "full_cycles": {
+      "pct": 5.0,
+      "abs": 1,
+      "direction": "either",
+      "gating": false,
+      "rationale": "Full collections of one run. NOT GATED until a page-heap baseline shows the spread on the gating runner; printed as drift."
+    },
+    "freed_bytes": {
+      "pct": 5.0,
+      "abs": 1048576,
+      "direction": "either",
+      "gating": false,
+      "rationale": "Bytes freed, summed over the run's collections. NOT GATED until a page-heap baseline shows the spread on the gating runner; printed as drift. Floor 1 MiB."
+    },
+    "rss_bytes": {
+      "pct": 3.0,
+      "abs": 524288,
+      "direction": "increase",
+      "gating": true,
+      "rationale": "Resident memory after gc(). Depends on the host allocator, so it is compared on the baseline host."
+    },
+    "peak_rss_bytes": {
+      "pct": 3.0,
+      "abs": 524288,
+      "direction": "increase",
+      "gating": true,
+      "rationale": "Peak resident memory of the run. Depends on the host allocator, so it is compared on the baseline host."
+    },
+    "wall_ms": {
+      "pct": 10.0,
+      "abs": 15,
+      "direction": "increase",
+      "gating": true,
+      "rationale": "Wall time. Comparable only on a quiet baseline host."
+    }
+  },
+  "probe_overrides": {}
+}

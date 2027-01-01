@@ -30,7 +30,7 @@
 //! for run-once classes as well.
 
 use std::collections::{HashMap, HashSet};
-use swc_common::{Globals, Mark, SyntaxContext, GLOBALS};
+use swc_common::{GLOBALS, Globals, Mark, SyntaxContext};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMutWith, VisitWith};
 
@@ -107,10 +107,10 @@ impl Visit for Gate {
         n.visit_children_with(self);
     }
     fn visit_call_expr(&mut self, n: &ast::CallExpr) {
-        if let ast::Callee::Expr(e) = &n.callee {
-            if matches!(&**e, ast::Expr::Ident(i) if &*i.sym == "eval") {
-                self.poisoned = true;
-            }
+        if let ast::Callee::Expr(e) = &n.callee
+            && matches!(&**e, ast::Expr::Ident(i) if &*i.sym == "eval")
+        {
+            self.poisoned = true;
         }
         n.visit_children_with(self);
     }

@@ -84,6 +84,7 @@ fn param(id: u32, name: &str, ty: Type) -> Param {
         default: None,
         decorators: Vec::new(),
         is_rest: false,
+        optional: false,
         arguments_object: None,
     }
 }
@@ -431,6 +432,7 @@ fn a_proven_owner_binding_selects_the_inline_element_arm_without_owner_tests() {
                 min_len: 0,
                 exact_len: None,
                 fixed_len: None,
+                entry_born: true,
                 allocations: vec!["birth:a".into()],
                 named: false,
             },
@@ -472,6 +474,8 @@ mod ta_site;
 
 #[path = "ta_int_tests.rs"]
 mod ta_int;
+#[path = "ta_key_tests.rs"]
+mod ta_key;
 
 #[path = "ta_kind_update_tests.rs"]
 mod ta_kind_update;

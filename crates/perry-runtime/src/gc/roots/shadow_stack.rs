@@ -23,10 +23,10 @@
 use std::cell::UnsafeCell;
 use std::sync::atomic::Ordering;
 
-pub(crate) use super::shadow_layout::{ShadowEntry, SLOT_ACTIVE, SLOT_PTR_MASK};
 use super::shadow_layout::{
-    ShadowStackState, SHADOW_STACK_GROW_RESERVE, SHADOW_STACK_HEADER_SLOTS,
+    SHADOW_STACK_GROW_RESERVE, SHADOW_STACK_HEADER_SLOTS, ShadowStackState,
 };
+pub(crate) use super::shadow_layout::{SLOT_ACTIVE, SLOT_PTR_MASK, ShadowEntry};
 
 impl ShadowStackState {
     /// The live entries as a slice. Empty (and never dereferencing a null
@@ -67,7 +67,6 @@ impl ShadowStackState {
 // because every thread-local `fill` resolves is const-initialized (no
 // initializer runs inside it) and `publish_stack_limit` touches raw
 // thread-locals only.
-#[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
 crate::perry_thread_local! {
     /// This thread's shadow stack. See the note above this declaration.
     pub(crate) static SHADOW: UnsafeCell<ShadowStackState> = const {
@@ -79,59 +78,6 @@ crate::perry_thread_local! {
         })
     };
 }
-
-/// Single-threaded wasm (no `atomics`): the program has exactly one thread,
-/// so the state is one exported static rather than a thread-local. Generated
-/// code addresses it by symbol and pushes and pops frames inline
-/// (`perry-codegen`'s `wasm32::shadow_frame`), taking `js_shadow_frame_enter` /
-/// `js_shadow_frame_pop` only to grow the buffer or to report a bad handle.
-/// [`SHADOW`] keeps the `thread_local!` access API, so every runtime path below
-/// is the same code on every target.
-#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
-#[repr(transparent)]
-pub struct ShadowStateCell(UnsafeCell<ShadowStackState>);
-
-// SAFETY: a wasm module without `atomics` cannot run a second thread.
-#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
-unsafe impl Sync for ShadowStateCell {}
-
-/// The shadow-stack state generated code reads and writes inline on
-/// single-threaded wasm. Part of the codegen contract: its layout is
-/// [`ShadowStackState`]'s.
-#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
-#[unsafe(no_mangle)]
-pub static PERRY_SHADOW_STATE: ShadowStateCell =
-    ShadowStateCell(UnsafeCell::new(ShadowStackState {
-        ptr: std::ptr::null_mut(),
-        len: 0,
-        cap: 0,
-        frame_top: usize::MAX,
-    }));
-
-/// [`SHADOW`] on single-threaded wasm: `thread_local!`'s access API over
-/// [`PERRY_SHADOW_STATE`].
-#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
-pub(crate) struct ShadowKey;
-
-#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
-impl ShadowKey {
-    #[inline(always)]
-    pub(crate) fn with<R>(&'static self, f: impl FnOnce(&UnsafeCell<ShadowStackState>) -> R) -> R {
-        f(&PERRY_SHADOW_STATE.0)
-    }
-
-    /// Never fails: the static outlives every caller.
-    #[inline(always)]
-    pub(crate) fn try_with<R>(
-        &'static self,
-        f: impl FnOnce(&UnsafeCell<ShadowStackState>) -> R,
-    ) -> Result<R, std::convert::Infallible> {
-        Ok(self.with(f))
-    }
-}
-
-#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
-pub(crate) static SHADOW: ShadowKey = ShadowKey;
 
 /// Frees the shadow buffer at thread exit.
 ///
@@ -463,7 +409,7 @@ crate::cteval!(pure);
 /// A slot may hold a heap reference either **NaN-boxed** (`POINTER_TAG` /
 /// `STRING_TAG` / `BIGINT_TAG`, what all shipped codegen emits — "tagged at
 /// rest") or **bare** (the untagged user address, what the
-/// representation-selection RFC §5.6 unboxed pointer reps are designed to
+/// `internals/representation.md` §13 unboxed pointer reps are designed to
 /// store). Both are marked and both are rewritten, because both mark
 /// (`mark_mutable_root_bits`) and rewrite (`try_rewrite_value`) decode
 /// through `gc::root_words::decode_root_word`. If you ever add a third
@@ -560,11 +506,7 @@ pub extern "C" fn js_shadow_slot_get(idx: u32) -> u64 {
             return 0;
         }
         let bound = entry.bound_ptr();
-        if bound.is_null() {
-            entry.value
-        } else {
-            *bound
-        }
+        if bound.is_null() { entry.value } else { *bound }
     })
 }
 

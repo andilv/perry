@@ -5,9 +5,8 @@
 use std::sync::OnceLock;
 
 use super::policy::{
-    GC_COPY_PROMOTION_HANDOFF_MIN_BYTES, GC_MOVING_DEFER_SLACK_BYTES,
-    GC_OLD_GEN_RECLAIM_GROWTH_BYTES, GC_OLD_GEN_RECLAIM_THRESHOLD_BYTES,
-    GC_SUPPRESSED_TINY_PARSE_FULL_GC_IN_USE_TRIGGER_BYTES,
+    GC_MOVING_DEFER_SLACK_BYTES, GC_OLD_GEN_RECLAIM_GROWTH_BYTES,
+    GC_OLD_GEN_RECLAIM_THRESHOLD_BYTES, GC_SUPPRESSED_TINY_PARSE_FULL_GC_IN_USE_TRIGGER_BYTES,
     GC_SUPPRESSED_TINY_PARSE_IN_USE_TRIGGER_BYTES, GC_TRIGGER_ABSOLUTE_CEILING,
 };
 
@@ -41,12 +40,11 @@ pub(crate) fn gc_heap_budget_bytes() -> Option<usize> {
         // The heap budget is the collector's own sizing (first asked by an
         // allocation slow path, outside any collection).
         crate::snap_funnel!(Gc);
-        if let Ok(v) = std::env::var("PERRY_GC_HEAP_LIMIT") {
-            if let Ok(mb) = v.trim().parse::<u64>() {
-                if mb > 0 {
-                    return Some((mb as usize).saturating_mul(1024 * 1024));
-                }
-            }
+        if let Ok(v) = std::env::var("PERRY_GC_HEAP_LIMIT")
+            && let Ok(mb) = v.trim().parse::<u64>()
+            && mb > 0
+        {
+            return Some((mb as usize).saturating_mul(1024 * 1024));
         }
         let mut budget: Option<usize> = None;
         let mut consider = |candidate: f64| {
@@ -144,11 +142,7 @@ pub(crate) fn gc_block_pool_cap_bytes() -> usize {
     })
 }
 
-/// Unconstrained-process block-pool allowance. Named rather than inline because
-/// `docs/src/internals/garbage-collector.md` documents it and
-/// `scripts/check_gc_doc_claims.py` re-derives the documented number from this
-/// definition — an inline literal is a number the page can drift away from
-/// without anything noticing.
+/// Block-pool allowance of a process without a memory budget.
 pub(super) const BLOCK_POOL_CAP_DEFAULT_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) fn gc_block_pool_cap_with_budget(budget: Option<usize>) -> usize {
@@ -170,13 +164,6 @@ budget_scaled_accessor!(
     GC_OLD_GEN_RECLAIM_GROWTH_BYTES,
     1,
     12,
-    2 * 1024 * 1024
-);
-budget_scaled_accessor!(
-    gc_copy_promotion_handoff_min_dyn_bytes,
-    GC_COPY_PROMOTION_HANDOFF_MIN_BYTES,
-    1,
-    16,
     2 * 1024 * 1024
 );
 budget_scaled_accessor!(
@@ -213,29 +200,3 @@ budget_scaled_accessor!(
     16,
     1024 * 1024
 );
-
-/// RSS evacuation-pressure thresholds (192/256 MB by default, above the entire
-/// process budget of every small device, so they are scaled down there).
-pub(crate) fn gc_rss_pressure_dyn_bytes() -> u64 {
-    static CACHED: OnceLock<u64> = OnceLock::new();
-    *crate::once_init::get_or_init(&CACHED, || {
-        budget_scaled(
-            super::oldgen::RSS_PRESSURE_BYTES as usize,
-            1,
-            2,
-            16 * 1024 * 1024,
-        ) as u64
-    })
-}
-
-pub(crate) fn gc_rss_hard_pressure_dyn_bytes() -> u64 {
-    static CACHED: OnceLock<u64> = OnceLock::new();
-    *crate::once_init::get_or_init(&CACHED, || {
-        budget_scaled(
-            super::oldgen::RSS_HARD_PRESSURE_BYTES as usize,
-            2,
-            3,
-            24 * 1024 * 1024,
-        ) as u64
-    })
-}

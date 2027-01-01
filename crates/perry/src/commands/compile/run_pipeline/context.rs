@@ -32,7 +32,12 @@ pub(super) fn create(
     let mut ctx = CompilationContext::new(project_root.clone());
     ctx.macro_import_stack = args.macro_import_stack.clone();
     ctx.bun_platform = args.platform == JavaScriptPlatform::Bun;
-    ctx.native_browser_code_type = args.native_browser_code_type.map(|goal| goal.hir());
+    // `true` here would give every program the names.
+    ctx.import_meta_bun_names = ctx.bun_platform;
+    ctx.native_browser_code_type = args
+        .native_host
+        .native_browser_code_type
+        .map(|goal| goal.hir());
     // #10281: the package `exports` / `imports` resolvers rank `bun` above
     // `node` for this target, so a package shipping both entries resolves the
     // one the bun binary would run.
@@ -58,7 +63,7 @@ pub(super) fn create(
         None => None,
     };
     let bunfs_text_modules = embed::bunfs_text_modules(ctx.bunfs_root.as_deref())?;
-    let explain_lowering = if args.explain_lowering {
+    let explain_lowering = if args.compiler.explain_lowering {
         Some(lowering_report::ExplainLoweringRun::prepare(
             &ctx.cache_root,
         )?)
@@ -86,11 +91,17 @@ pub(super) fn create(
     // mapping whenever a later consumer needs original-source line numbers.
     // Text opt reports use the mapping for declaration snippets but do not
     // otherwise enable debug locations or symbols.
+    ctx.native_debug = args.checks.native_debug;
+    ctx.native_sanitize = args.checks.native_sanitize.as_deref().and_then(|name| {
+        let all = perry_codegen::native_mode::Sanitizer::ALL;
+        all.into_iter().find(|sanitizer| sanitizer.name() == name)
+    });
     ctx.debug_symbols = args.debug_symbols
         || opt_report_format == Some(OptReportFormat::Text)
-        || args.emit_types.is_some()
+        || args.compiler.emit_types.is_some()
         || perry_codegen::fallback_diag::enabled();
-    ctx.inline_functions = args.emit_types.is_none();
+    ctx.inline_functions = args.compiler.emit_types.is_none();
+    ctx.copied_frames_named = perry_codegen::copied_frames_named(args.target.as_deref());
 
     ctx.expression_defines = super::super::defines::load(&project_root, &args.define)?;
     ctx.parsed_defines = perry_parser::defines::Defines::parse(&ctx.expression_defines)?;

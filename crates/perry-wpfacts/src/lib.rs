@@ -56,10 +56,12 @@ mod laps;
 mod ledger;
 pub mod list_caps;
 mod member_ops;
+mod method_identity;
 mod method_sites;
 pub mod model;
 mod named_lengths;
 pub mod native_effects;
+mod owner_writes;
 mod provenance;
 pub mod pts;
 mod push_fills;
@@ -68,7 +70,6 @@ mod reach;
 pub mod records;
 mod rest_elems;
 mod rest_fields;
-mod rooted;
 mod shadow_writes;
 mod site_reps;
 mod ta_elements;
@@ -80,29 +81,31 @@ pub use shadow_writes::{ShadowLists, ShadowWrites};
 mod int_webs;
 pub mod signatures;
 mod solve;
+mod stored;
 mod summary;
 #[cfg(test)]
 mod tests;
 mod toint_uses;
 pub mod topstop;
+pub use gen_cjs::forget_disk;
 pub use int_webs::IntCosts;
 mod trunc_locals;
-mod units;
 pub mod unknown_seeds;
 mod unksrc;
+mod value_kinds;
 mod zero_sign;
 
 pub use bindings::{
     ArrRep, BindingFacts, BodyRef, ElemRep, ElementRead, Enc, ModuleBindings, RecRep, Rep,
 };
-pub use derive::dispatch::{elide_enabled, MethodCallCertificate};
+pub use derive::dispatch::{MethodCallCertificate, elide_enabled};
 pub use derive::native_calls::{
     function_member_calls_of, has_own_calls_of, has_own_methods_of, native_member_calls_of,
     pure_reads_of, url_getter_reads_of,
 };
 pub use derive::{
     Access, ClassTarget, DispatchObligation, ElementFacts, ElementKey, ElementOp, FieldFacts,
-    KindFact, ReceiverValue, SiteFacts, TemplateFacts, Verdict,
+    KindFact, KnownRead, ReceiverValue, SiteFacts, TemplateFacts, Verdict, known_reads_of,
 };
 pub use family_reach::{FamilyReach, FamilyVerdict, NativeDispatch};
 pub use field_read_calls::{FieldReadCall, FieldReadDefault};
@@ -126,6 +129,17 @@ pub use native_abi::NativeExterns;
 pub use perry_api_manifest::{
     NativeParam, NativePayload, NativeRejection, NativeResult, NativeSignature,
 };
+
+/// How far an analysis is, for a thread that shows it. The number of steps has
+/// no known end: it depends on what the solver finds.
+#[derive(Debug, Default)]
+pub struct Progress {
+    /// Of the whole facts phase, the activation pass included. Rises while the
+    /// solver works.
+    pub steps: std::sync::atomic::AtomicU64,
+    /// The solver is done; what follows reads its result.
+    pub solved: std::sync::atomic::AtomicBool,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct FactsConfig {
@@ -212,8 +226,7 @@ pub struct FactsConfig {
     /// OPTIMISTIC rule, default off, measurement only (owner 2026-11-12;
     /// `PERRY_FACTS_OPTIMISTIC_JSON_KEY=1`): `Model::json_key_optimistic`.
     pub optimistic_json_key: bool,
-    /// DECISIONS 217: `--allow-computed-proto-writes`
-    /// (`PERRY_ALLOW_COMPUTED_PROTO_WRITES=1`). On: a [[Set]] whose key is
+    /// DECISIONS 217: `--allow-computed-proto-writes`. On: a [[Set]] whose key is
     /// computed or copied may name `"__proto__"` where the key's values say so
     /// (the Node treatment, no runtime guard). Off (default): only the source
     /// literal `__proto__` stores under it; codegen guards the rest.
@@ -242,16 +255,20 @@ pub struct FactsConfig {
     pub budget_secs: Option<u64>,
     /// Per-constraint-kind time profile in the report.
     pub profile: bool,
-    /// Explicit limit on points-to entries (and nodes = entries / 8) of the
-    /// solve, default none (owner 2026-12-12): the analysis runs to its
-    /// fixpoint. Past a set limit the analysis stops and claims nothing, and
-    /// [`ProgramFacts::bound_error`] / [`Activation::bound_error`] name it:
-    /// the compile fails. `None` or `Some(0)`: no limit.
+    /// Optional points-to limit. The node limit is one eighth of this value.
+    /// On exhaustion the compiler continues without facts and
+    /// [`ProgramFacts::bound_error`] names the limit. Zero disables it.
     pub max_pts: Option<u64>,
-    /// Explicit deterministic solve-work limit (token propagations along
-    /// edges and into constraints), default none; past a set limit the
-    /// compile fails like `max_pts`. `None` or `Some(0)`: no limit.
+    /// Optional deterministic limit on token propagations along edges and
+    /// into constraints. Exhaustion and zero behave as for `max_pts`.
     pub max_work: Option<u64>,
+    /// The caller sets this flag, from another thread, to stop the analysis
+    /// for a reason of its own (the compiler: memory). The analysis reads it
+    /// where it reads its limits and in its long loops, drops its graph and
+    /// claims nothing, as past a limit. Once set it stays set until the
+    /// analysis has returned.
+    pub stop: Option<&'static std::sync::atomic::AtomicBool>,
+    pub progress: Option<&'static Progress>,
     /// The driver knows the program can run interpreted code (a deferred
     /// `new Function`/`eval` site or `node:vm`). Not a kill (decision 150):
     /// interpreted code is the ⊤ summary node; see
@@ -272,23 +289,6 @@ pub struct FactsConfig {
     /// The driver's resolution of every `export … from "src"` source: a
     /// re-export has no import of its source to resolve it by.
     pub export_sources: ExportSources,
-    /// The modules are one unit of a larger program: every other unit is
-    /// unknown compiled code (`Gen::unit_boundary`).
-    pub unit: bool,
-    /// Decision 32: threads for the per-unit driver's dependency levels
-    /// (0 and 1 solve on the calling thread). The facts are the same at
-    /// every count.
-    pub jobs: usize,
-    /// Per-unit inputs/outputs digests in the dump (`# uio` / `# uout`):
-    /// what an edit changes, unit by unit (design §13.3).
-    pub unit_io: bool,
-    /// The per-unit driver prints a census line per dependency level and
-    /// per round (`PERRY_FACTS_REPORT=1`): what each holds, and the RSS.
-    pub report: bool,
-    /// Dump only (per-unit driver): the file the units' diagnostic records are
-    /// written to as each unit is captured at the fixpoint, instead of being
-    /// held for the dump (`ProgramFacts::diag_stream`).
-    pub diag_sidecar: Option<std::path::PathBuf>,
     /// Dump only (with `diagnostics`): the birth census records (`birth-*`
     /// lines: arrivals, escapes, the reads and writes of intrinsic keys and
     /// the receiver of a missed intrinsic method call). The compiler sets it
@@ -304,9 +304,7 @@ pub struct FactsConfig {
 }
 
 impl FactsConfig {
-    /// The solve's explicit (points-to, work, node) limits; 0 is none, and
-    /// none is the default (owner 2026-12-12: the precise analysis finishes
-    /// or the compile fails; there is no cheaper mode to switch to).
+    /// Points-to, work and node limits. Zero means unlimited.
     pub(crate) fn solve_bounds(&self) -> (u64, u64, usize) {
         let max_pts = self.max_pts.unwrap_or(0);
         let max_work = self.max_work.unwrap_or(0);
@@ -342,6 +340,19 @@ pub struct Stats {
     /// Calls the solver made (a builtin calling back, a bound target, a
     /// protocol step: `Model::solver_call`).
     pub solver_calls: u64,
+    /// Rule R-SHARED-RELAY: store relays made, and store applications that
+    /// were one edge into a relay.
+    pub store_relays: u64,
+    pub store_relay_uses: u64,
+    /// Rule R-SHARED-RELAY for reads: relays made, and applications of a
+    /// read whose own-field edges were one edge out of a relay.
+    pub load_relays: u64,
+    pub load_relay_uses: u64,
+    /// Of those, by an application that covered a part of its set.
+    pub load_relay_part_uses: u64,
+    /// Rule KEY-REPLAY: replays of a computed read's key rule that took the
+    /// key node's kept answer.
+    pub key_replays: u64,
     /// Closure contexts made (design §14.2).
     pub contexts: u64,
     /// Rule REQLIT: summary runs of one Number literal.
@@ -353,14 +364,11 @@ pub struct Stats {
     pub phase_work: u64,
     /// The solve hit its budget: no facts were claimed.
     pub aborted: bool,
-    /// The solve passed its work bound and finished widened
-    /// (`Model::widened`): the facts no later arrival touched.
+    /// Legacy report field. An exhausted budget aborts the solve.
     pub widened: bool,
-    /// The widened solve stopped at `WIDENED_WORK` times the bound
-    /// (`aborted` is set too: no facts).
+    /// Legacy report field retained for readers of solver statistics.
     pub widened_stop: bool,
     /// Contract checks run after the solve (§11.2): none past a limit.
-    pub checks: u64,
     pub top_calls: u64,
     /// Rule G2 filters (`Cons::FieldTruthy`): rules, and the rules whose
     /// result left out at least one object token of their host.
@@ -416,10 +424,6 @@ impl BodyReach {
 pub struct ProgramFacts {
     /// Dump-only JSON records, scoped by emitting analysis-unit identity.
     pub diagnostics: Vec<(String, Vec<String>)>,
-    /// Dump-only: where the per-unit diagnostic records went when they were
-    /// streamed (`FactsConfig::diag_sidecar`): the file and, in unit order,
-    /// each unit's (offset, length).
-    pub diag_stream: Option<(std::path::PathBuf, Vec<(u64, u64)>)>,
     /// Dump-only: the addresses of the HIR sites the analyses recorded
     /// (`ledger::census` compares them with the HIR).
     pub(crate) diagnostic_sites: Vec<(usize, String, &'static str, u32)>,
@@ -432,12 +436,9 @@ pub struct ProgramFacts {
     /// activation pass left inactive (`Act::missed`); must be 0. Above 0 the
     /// body reach is incomplete and the solve claims nothing (`stats.aborted`).
     pub activation_missed: Option<usize>,
-    /// Precise solves over a supplied activation set (0 per unit and
-    /// when the facts compute activation themselves).
+    /// Precise solves over a supplied activation set, zero for inferred activation.
     pub activation_rounds: usize,
-    /// The solve stopped at an explicit limit (`FactsConfig::max_work`,
-    /// `max_pts`): the one-line error the compile fails with. No fact is
-    /// claimed (`stats.aborted`).
+    /// Diagnostic for an explicit solve limit. No facts are claimed (`stats.aborted`).
     pub bound_error: Option<String>,
     /// Diagnostic-only export of the activation pass's seen body classifications.
     pub verification_bodies: Option<std::collections::BTreeMap<(String, u32, String), bool>>,
@@ -446,7 +447,7 @@ pub struct ProgramFacts {
     pub body_reach: BodyReach,
     /// Per runtime family, whether the program may ever create or observe a
     /// value of it (`family_reach`). `None`: not computed
-    /// (`PERRY_FACTS_FAMILY_REACH=0`, a per-unit run): every family is live.
+    /// (`PERRY_FACTS_FAMILY_REACH=0`), so every family is live.
     /// Nothing reads it yet but the dump.
     pub family_reach: Option<FamilyReach>,
     /// DESIGN-native-dispatch PR 1: whether every route into the runtime's
@@ -465,8 +466,7 @@ pub struct ProgramFacts {
     /// the `records` ledger.
     pub record_arrays: Vec<records::RecordArray>,
     pub sites: Vec<SiteFacts>,
-    /// Computed member sites in a whole-program solve. Per-unit facts do
-    /// not publish values whose token/template ids belong to separate solves.
+    /// Computed member sites in the program.
     pub elements: Vec<ElementFacts>,
     pub stats: Stats,
     /// Interpreted code can run (decision 150), and why: a report, never a
@@ -489,6 +489,10 @@ pub struct ProgramFacts {
     /// (`Model::array_iteration_writes`); `None`: compiled code never
     /// changes it. Interpreted code writes none (owner rule 2026-11-29).
     pub array_iteration_written: Option<String>,
+    /// Interpreted code may run (`Model::interp_reachable`), and may give an
+    /// Array it holds an own `@@iterator` or another prototype: the claim
+    /// above is then one of the Arrays of [`BindingFacts::unheld_arrays`].
+    pub arrays_may_be_held: bool,
     /// GUARDS1: compiled code may write a typed view's metadata accessors
     /// (`length`, `byteLength`, `byteOffset`, `buffer`) on a typed-array or
     /// Buffer prototype or change such a prototype's [[Prototype]], and why
@@ -530,7 +534,7 @@ pub struct ProgramFacts {
     pub tok_names: Vec<String>,
     /// Receiver facts per binding, per module (slice 2: codegen elision).
     pub bindings: Vec<ModuleBindings>,
-    /// No solved native-prototype/global write in any contributing unit.
+    /// No solved native-prototype/global write in the program.
     pub indexed_metadata_unwritten: bool,
     /// GUARDS3: per class id, what a program write may give its instances
     /// or its prototype (`shadow_writes`): the shadow-test proof codegen
@@ -540,10 +544,12 @@ pub struct ProgramFacts {
     /// includes by its `*_top`/`*_num` bits (`ShadowWrites::inst_named`,
     /// `proto_named`), held once. Empty when the solve aborted.
     pub shadow_lists: ShadowLists,
-    module_digests: Vec<u64>,
     /// FRAMECL S0: the closure literals passed as arguments, judged by the
     /// whole-program parameter fates (`frame_closures`). Census only.
     pub frame_closures: frame_closures::FrameClosures,
+    /// The literal methods whose function object the program never reads, as
+    /// `(module, func_id)` (`method_identity`).
+    pub unread_methods: std::collections::BTreeSet<(u32, u32)>,
 }
 
 /// Run the analysis over every module (paths must be the keys the caller
@@ -559,7 +565,7 @@ pub fn compute_with(
     cfg: &FactsConfig,
     given: Option<Activation>,
 ) -> ProgramFacts {
-    let mut pf = compute_act(modules, cfg, None, None, Some(given));
+    let mut pf = compute_act(modules, cfg, given);
     pf.frame_closures = frame_closures::solve(&pf, modules);
     if cfg.diagnostics {
         let mut sorted: Vec<(&str, &Module)> =
@@ -590,8 +596,54 @@ enum Hold {
     /// which then runs again `Seeded`.
     Once,
     /// Held from the seed, for the first hold's unknown code when its site
-    /// named it (`Model::hold_why`).
-    Seeded(Option<String>),
+    /// named it (`Model::hold_why`), and with what the stopped solve had
+    /// derived about interpreted code in force from the seed.
+    Seeded(Option<String>, InterpCause),
+    /// Rule R-HOLD-FIRST: held from the seed with the interpreter's effects
+    /// in force and no site named (`Model::dyn_eval` unset), before any
+    /// unheld solve. A provenance or ledger run (they trace the first hold
+    /// of the unheld solve) takes it as `Once`.
+    First,
+}
+
+/// Rule R-HOLD-CAUSE: what the solve that stopped at its first hold had
+/// derived about interpreted code. The hold came through it whenever
+/// `Model::interp_runs` is set (`builtins::interpreted_code_runs` sets it
+/// before it holds the realm). The stopped solve derived that from fewer
+/// values than the seeded one has, and every rule is monotone, so it holds
+/// in the seeded solve too: the seed states it. A seeded solve that had to
+/// find the site again could miss it (the Function constructor, held from
+/// the seed, is dropped beside an unknown callee) and publish facts solved
+/// as if no interpreted code ran. Negative control `holdcause`: the seeded
+/// solve starts without it.
+#[derive(Clone, PartialEq, Eq)]
+enum InterpCause {
+    /// The hold did not come through interpreted code.
+    None,
+    /// Interpreted code runs; no site named itself.
+    Runs,
+    /// Interpreted code runs at this site (`Model::dyn_eval`).
+    Site(String),
+}
+
+impl InterpCause {
+    fn of(m: &mut model::Model, cfg: &FactsConfig) -> Self {
+        if !m.interp_runs || sabotage_names(cfg, "holdcause") {
+            return Self::None;
+        }
+        match m.dyn_eval.take() {
+            Some(why) => Self::Site(why),
+            None => Self::Runs,
+        }
+    }
+}
+
+/// The control `name` is in `PERRY_FACTS_SABOTAGE`, read as a comma list:
+/// a control whose claim two rules answer switches both off.
+fn sabotage_names(cfg: &FactsConfig, name: &str) -> bool {
+    cfg.sabotage
+        .as_deref()
+        .is_some_and(|s| s.split(',').any(|x| x == name))
 }
 
 /// Generation and the summaries for one analysis of `sorted` (with `act`,
@@ -600,32 +652,43 @@ enum Hold {
 fn generate<'a>(
     sorted: &[(&'a str, &'a Module)],
     cfg: &FactsConfig,
-    published: Option<&'a units::Published>,
-    view: Option<&'a decl_units::UnitView>,
     act: Option<model::Act>,
     hold: Hold,
     t0: std::time::Instant,
     work_before: u64,
-) -> (r#gen::Gen<'a>, f64, std::time::Instant) {
+) -> (Box<r#gen::Gen<'a>>, f64, std::time::Instant) {
     let loud = act.as_ref().is_none_or(|a| a.fixed || a.inert);
     // Node IDs name the final observed model. Never apply its diagnostic
     // suppression selector to intermediate liveness models with other IDs.
     let birth_census = cfg.diagnostics && loud && cfg.birth_census;
-    let mut g = r#gen::Gen::new_observed(
+    let mut g = Box::new(r#gen::Gen::new_observed(
         sorted.to_vec(),
         cfg.relations && loud,
         cfg.explain && loud,
         birth_census,
-        false,
-    );
+    ));
     g.m.cjs_compiled =
         cjs_fresh_key::compiled_names(sorted, cfg.sabotage.as_deref() == Some("cjsfreshkey"));
     g.m.json_names = json_names::text_names(sorted);
     // DECISIONS 225: a body is walked once its function can run.
     g.m.act = act;
-    match hold {
-        Hold::Once => g.m.restart_on_hold = !cfg.unit && loud && g.m.prov.is_none(),
-        Hold::Seeded(why) => {
+    if sabotage_names(cfg, "sitetoken") {
+        g.m.source_text_off = true;
+        g.m.source_text_bits.clear();
+    }
+    let hold = match hold {
+        Hold::First if g.m.prov.is_some() || g.m.ledger.is_some() => Hold::Once,
+        h => h,
+    };
+    match &hold {
+        Hold::First => {
+            let r =
+                g.m.reason("an intrinsic of the realm: unknown code holds the realm");
+            g.m.hold_realm(r);
+            g.m.held_first = true;
+        }
+        Hold::Once => g.m.restart_on_hold = loud && g.m.prov.is_none(),
+        Hold::Seeded(why, _) => {
             let r = match why {
                 Some(w) => g.m.reason(&format!(
                     "an intrinsic of the realm: unknown code holds the realm ({w})"
@@ -641,30 +704,29 @@ fn generate<'a>(
     if cfg.diagnostics && loud {
         g.diagnostic = Some(Default::default());
         g.m.diagnostic.get_or_insert_with(Default::default);
-        if cfg.birth_census && g.m.diagnostic.as_ref().unwrap().census.is_none() {
-            g.m.diagnostic.as_mut().unwrap().census = Some(crate::diagnostics::BirthCensus {
-                suppress: (std::env::var("PERRY_FACTS_ONLY").ok().as_deref() == Some("1"))
-                    .then(|| std::env::var("PERRY_FACTS_SUPPRESS_BIRTH").ok())
-                    .flatten(),
-                ..Default::default()
-            });
-        }
     }
     g.export_sources = cfg.export_sources.clone();
+    g.default_ns_sabotage = cfg.sabotage.as_deref() == Some("defaultns");
     g.roots = cfg.roots.clone();
     g.dynimport_sabotage = cfg.sabotage.as_deref() == Some("dynimport");
+    g.import_parent_written_sabotage = cfg.sabotage.as_deref() == Some("importparentwritten");
+    g.value_parent_two_sabotage = cfg.sabotage.as_deref() == Some("valueparenttwo");
+    g.import_parent_star_sabotage = cfg.sabotage.as_deref() == Some("importparentstar");
+    g.dead_arm_call_sabotage = cfg.sabotage.as_deref() == Some("deadarmcall");
     g.chain_call_sabotage = cfg.sabotage.as_deref() == Some("chaincall");
     g.native_export_sabotage = cfg.sabotage.as_deref() == Some("nativeexport");
     g.ns_var_early_sabotage = cfg.sabotage.as_deref() == Some("nsvarearly");
     g.ext_result_sabotage = cfg.sabotage.as_deref() == Some("extresult");
     g.ext_bytes_sabotage = cfg.sabotage.as_deref() == Some("extbytes");
     g.ui_row_sabotage = cfg.sabotage.as_deref() == Some("uirow");
+    g.step_reason_sabotage = cfg.sabotage.as_deref() == Some("stepreason");
     g.ui_stack_sabotage = cfg.sabotage.as_deref() == Some("uistack");
     g.ui_shape_sabotage = cfg.sabotage.as_deref() == Some("uishape");
     g.m.ext_callee_sabotage = cfg.sabotage.as_deref() == Some("extcallee");
     g.m.nb_truthy_sabotage = cfg.sabotage.as_deref() == Some("nbtruthy");
     g.m.px_iter_self_sabotage = cfg.sabotage.as_deref() == Some("px_iter_self");
     g.m.px_key_num_sabotage = cfg.sabotage.as_deref() == Some("px_key_num");
+    g.m.px_arm_sabotage = cfg.sabotage.as_deref() == Some("px_arm");
     g.m.px_native_this_sabotage = cfg.sabotage.as_deref() == Some("px_native_this");
     g.sitew_sabotage = cfg.sabotage.as_deref() == Some("sitew-accessor");
     g.exportskey_sabotage = cfg.sabotage.as_deref() == Some("exportskey-guard");
@@ -675,10 +737,28 @@ fn generate<'a>(
             }
         }
     }
+    g.m.run_own_sabotage = match cfg.sabotage.as_deref() {
+        Some("runown-once") => crate::model::RunOwnSabotage::Once,
+        Some("runown-first") => crate::model::RunOwnSabotage::First,
+        Some("runown-written") => crate::model::RunOwnSabotage::Written,
+        Some("runown-record") => crate::model::RunOwnSabotage::Record,
+        Some("runown-other") => crate::model::RunOwnSabotage::Other,
+        _ => crate::model::RunOwnSabotage::None,
+    };
     g.m.range_sabotage = cfg.sabotage.as_deref() == Some("range");
     g.m.rerun_sabotage = cfg.sabotage.as_deref() == Some("rerunlists");
+    g.m.guard_once_sabotage = match cfg.sabotage.as_deref() {
+        Some("guardonce-test") => crate::model::guard::GuardOnceSabotage::Test,
+        Some("guardonce-attach-fired") => crate::model::guard::GuardOnceSabotage::AttachFired,
+        Some("guardsplit-drop") => crate::model::guard::GuardOnceSabotage::SplitDrop,
+        Some("guardsplit-plain") => crate::model::guard::GuardOnceSabotage::SplitPlain,
+        Some("guardattach-stale") => crate::model::guard::GuardOnceSabotage::AttachStale,
+        _ => crate::model::guard::GuardOnceSabotage::None,
+    };
     g.m.eq_presence_sabotage = cfg.sabotage.as_deref() == Some("eqpresence");
     g.m.absent_key_sabotage = cfg.sabotage.as_deref() == Some("absentkey");
+    g.m.escrows_sabotage = cfg.sabotage.as_deref() == Some("escrows");
+    g.m.escrow_top_sabotage = cfg.sabotage.as_deref() == Some("escrowtop");
     g.m.prim_eq_sabotage = cfg.sabotage.as_deref() == Some("primeq");
     g.m.prim_eq_sym_sabotage = cfg.sabotage.as_deref() == Some("primeqsym");
     g.m.switch_total_sabotage = cfg.sabotage.as_deref() == Some("switchtotal");
@@ -688,31 +768,140 @@ fn generate<'a>(
     g.m.wl_order = cfg.wl_order.unwrap_or_else(crate::model::WlOrder::from_env);
     g.m.arr_len_sabotage = cfg.sabotage.as_deref() == Some("arrlen");
     g.m.seal_name_sabotage = cfg.sabotage.as_deref() == Some("sealname");
-    g.m.protodef_sabotage = cfg.sabotage.as_deref() == Some("protodef");
+    g.m.held_state_sabotage = cfg.sabotage.as_deref() == Some("heldstate");
+    g.m.held_pool_sabotage = cfg.sabotage.as_deref() == Some("heldpool");
+    g.m.thrown_call_sabotage = cfg.sabotage.as_deref() == Some("throwncall");
+    g.m.protodef_sabotage = sabotage_names(cfg, "protodef");
     g.m.work_sabotage = cfg.sabotage.as_deref() == Some("work");
+    g.m.proxy_fwd_sabotage = cfg.sabotage.as_deref() == Some("proxyfwd");
+    g.m.sets.stale_id_sabotage = matches!(
+        cfg.sabotage.as_deref(),
+        Some("submemo-stale" | "offered-stale")
+    );
+    g.m.sets.offered_off = std::env::var("PERRY_FACTS_OFFERED").as_deref() == Ok("0");
+    g.m.offered_node_sabotage = cfg.sabotage.as_deref() == Some("offered-other-node");
+    g.m.offered_epoch_sabotage = cfg.sabotage.as_deref() == Some("offered-epoch");
+    g.m.offered_pop_sabotage = cfg.sabotage.as_deref() == Some("offered-pop-late");
+    g.m.esc_pop_sabotage = match cfg.sabotage.as_deref() {
+        Some("esc-pop-mark") => 1,
+        Some("esc-pop-top") => 2,
+        _ => 0,
+    };
+    g.m.copy_edge_sabotage = match cfg.sabotage.as_deref() {
+        Some("copyedge-foreign") => crate::model::CopyEdgeSabotage::Foreign,
+        Some("copyedge-late") => crate::model::CopyEdgeSabotage::Late,
+        Some("copyedge-woken") => crate::model::CopyEdgeSabotage::Woken,
+        Some("submemo-dropped") => crate::model::CopyEdgeSabotage::Dropped,
+        Some("submemo-size") => crate::model::CopyEdgeSabotage::Size,
+        _ => crate::model::CopyEdgeSabotage::None,
+    };
     g.m.assign_pairs_sabotage = cfg.sabotage.as_deref() == Some("assignpairs");
+    g.m.proto_may_sabotage = cfg.sabotage.as_deref() == Some("protomay");
     g.m.assign_key_sabotage = cfg.sabotage.as_deref() == Some("assignkey");
+    g.m.shared_capture_sabotage = cfg.sabotage.as_deref() == Some("sharedcapture");
     g.m.elem_undef = !cfg.no_elem_undef;
     g.m.elem_undef_sabotage = cfg.sabotage.as_deref() == Some("arrundef");
     g.m.copy_len_sabotage = cfg.sabotage.as_deref() == Some("copylen");
+    g.m.rest_len_sabotage = cfg.sabotage.as_deref() == Some("restlen");
+    g.m.str_finite_sabotage = cfg.sabotage.as_deref() == Some("strfinite");
+    g.m.replace_sabotage = ["replrecv", "replentry"]
+        .into_iter()
+        .find(|s| cfg.sabotage.as_deref() == Some(*s));
+    g.m.split_const_sabotage = cfg.sabotage.as_deref() == Some("splitconst");
+    g.m.text_sabotage = [
+        "htmltag",
+        "htmlrun",
+        "textthis",
+        "normkeep",
+        "keyprogtext",
+        "keyprogleaf",
+    ]
+    .into_iter()
+    .find(|s| cfg.sabotage.as_deref() == Some(*s));
+    g.m.idx_self.sabotage = cfg.sabotage.as_deref() == Some("idxself");
+    g.m.rest_spread_sabotage = match cfg.sabotage.as_deref() {
+        Some("restspread") => 1,
+        Some("restspread-other") => 2,
+        Some("restspread-any") => 3,
+        Some("restspread-swap") => 4,
+        _ => 0,
+    };
+    g.m.index_copy_sabotage = match cfg.sabotage.as_deref() {
+        Some("slicepos") => 1,
+        Some("slicepos-next") => 2,
+        Some("slicepos-spreads") => 3,
+        _ => 0,
+    };
+    g.m.born_iter_sabotage = cfg.sabotage.as_deref() == Some("borniter");
+    g.m.iter_own_sabotage = cfg.sabotage.as_deref() == Some("iterown");
     g.m.numkey_sabotage = cfg.sabotage.as_deref() == Some("numkey");
+    g.m.passed_this_sabotage = cfg.sabotage.as_deref() == Some("passedthis");
+    g.m.fnproto_noenum_sabotage = match cfg.sabotage.as_deref() {
+        Some("fnprotoarrow") => 1,
+        Some("fnprotorecv") => 2,
+        _ => 0,
+    };
     g.m.globget_sabotage = cfg.sabotage.as_deref() == Some("globget");
+    g.m.ns_own_acc_sabotage = cfg.sabotage.as_deref() == Some("nsownacc");
+    g.m.retown_sabotage = cfg.sabotage.as_deref() == Some("retown");
+    g.m.retmeet_sabotage = cfg.sabotage.as_deref() == Some("retmeet");
+    g.m.stopown_sabotage = cfg.sabotage.as_deref() == Some("stopown");
+    g.m.stopvisit_sabotage = cfg.sabotage.as_deref() == Some("stopvisit");
+    g.m.forininst_sabotage = cfg.sabotage.as_deref() == Some("forininst");
+    g.m.enum_member_sabotage = cfg.sabotage.as_deref() == Some("forinmember");
+    g.m.enum_keys_sabotage = cfg.sabotage.as_deref() == Some("forinkeys");
+    g.m.enumdefine_sabotage = cfg.sabotage.as_deref() == Some("enumdefine");
+    g.m.namesdefine_sabotage = cfg.sabotage.as_deref() == Some("namesdefine");
     g.m.nsinherit_sabotage = cfg.sabotage.as_deref() == Some("nsinherit");
     g.m.defcls_sabotage = cfg.sabotage.as_deref() == Some("defcls");
+    g.m.no_inst_proto_sabotage = cfg.sabotage.as_deref() == Some("noinstproto");
+    g.m.no_concat_get_sabotage = cfg.sabotage.as_deref() == Some("noconcatget");
     g.m.late_accessor_sabotage = cfg.sabotage.as_deref() == Some("lateaccessor");
     g.m.late_symbol_sabotage = cfg.sabotage.as_deref() == Some("latesymbol");
     g.m.late_define_sabotage = cfg.sabotage.as_deref() == Some("latedefine");
     g.m.del_definite_sabotage = cfg.sabotage.as_deref() == Some("delkeydefinite");
+    g.m.literal_layout_sabotage = cfg.sabotage.as_deref() == Some("litlayout");
     g.m.numkey_wrong = cfg.sabotage.as_deref() == Some("numkey-wrong");
     g.m.mapkeys_sabotage = cfg.sabotage.as_deref() == Some("mapkeys");
+    g.var_map_sabotage =
+        ["varmap1", "varmap2", "varmap3", "varmap4"].map(|name| sabotage_names(cfg, name));
+    g.m.acc_replay_sabotage = sabotage_names(cfg, "accreplay");
+    g.m.nogetter_sabotage = cfg.sabotage.as_deref() == Some("nogetter");
+    g.m.store_relay_sabotage = match cfg.sabotage.as_deref() {
+        Some("storerelay") => 1,
+        Some("storerelay-nogrow") => 2,
+        Some("storerelay-nojoin") => 3,
+        Some("storerelay-early") => 4,
+        Some("storerelay-anyobj") => 5,
+        Some("storerelay-noregion") => 6,
+        Some("storerelay-nosite") => 7,
+        Some("storerelay-held") => 8,
+        _ => 0,
+    };
+    g.m.load_relay_sabotage = match cfg.sabotage.as_deref() {
+        Some("loadrelay") => 1,
+        Some("loadrelay-noconfirm") => 2,
+        Some("loadrelay-nocheck") => 3,
+        Some("loadrelay-nolate") => 4,
+        Some("loadrelay-noclause") => 5,
+        Some("loadrelay-held") => 6,
+        _ => 0,
+    };
     g.m.desckey_sabotage = cfg.sabotage.as_deref() == Some("desckey");
     g.m.desckey_wrong = cfg.sabotage.as_deref() == Some("desckey-wrong");
+    g.m.desc_obj_sabotage = cfg.sabotage.as_deref() == Some("descobj");
     g.m.accrecv_sabotage = cfg.sabotage.as_deref() == Some("accrecv");
     g.m.thiscallable_sabotage = cfg.sabotage.as_deref() == Some("thiscallable");
+    g.m.gencallee_sabotage = cfg.sabotage.as_deref() == Some("gencallee");
+    g.m.gencall_sabotage = cfg.sabotage.as_deref() == Some("gencall");
     g.m.effectread_sabotage = cfg.sabotage.as_deref() == Some("effectread");
     g.m.concat_sabotage = cfg.sabotage.as_deref() == Some("concat");
     g.m.key_concat_sabotage = cfg.sabotage.as_deref() == Some("keyconcat");
+    g.m.sum_const_sabotage = ["sumconst", "sumconst-drop"]
+        .into_iter()
+        .find(|s| cfg.sabotage.as_deref() == Some(s));
     g.m.pfx_head_sabotage = cfg.sabotage.as_deref() == Some("pfxhead");
+    g.m.one_mask_sabotage = cfg.sabotage.as_deref() == Some("onemask");
     g.m.mapkeys_wrong = cfg.sabotage.as_deref() == Some("mapkeys-wrong");
     g.m.dv_kind_sabotage = cfg.sabotage.as_deref() == Some("dvkind");
     g.m.symfor_sabotage = cfg.sabotage.as_deref() == Some("symfor");
@@ -736,8 +925,15 @@ fn generate<'a>(
         || std::env::var("PERRY_FACTS_SPAWN").is_ok_and(|v| v == "0");
     g.m.fnbirth_off = cfg.sabotage.as_deref() == Some("fnbirth")
         || std::env::var("PERRY_FACTS_FNBIRTH").is_ok_and(|v| v == "0");
+    g.m.worker_report_off = cfg.sabotage.as_deref() == Some("workerreport");
+    g.m.env_run_off = cfg.sabotage.as_deref() == Some("envrun");
+    g.m.arm_copy_off = cfg.sabotage.as_deref() == Some("armcopy");
+    g.m.gate_callee_off = cfg.sabotage.as_deref() == Some("gatecallee")
+        || std::env::var("PERRY_FACTS_GATE_CALLEE").is_ok_and(|v| v == "0");
     g.m.argsrun_off = cfg.sabotage.as_deref() == Some("argsrun")
         || std::env::var("PERRY_FACTS_ARGSRUN").is_ok_and(|v| v == "0");
+    g.m.argsfn_off = cfg.sabotage.as_deref() == Some("argsfn")
+        || std::env::var("PERRY_FACTS_ARGSFN").is_ok_and(|v| v == "0");
     g.m.argskey_off = cfg.sabotage.as_deref() == Some("argskey")
         || std::env::var("PERRY_FACTS_ARGSKEY").is_ok_and(|v| v == "0");
     g.m.constsrc_off = cfg.sabotage.as_deref() == Some("constsrc")
@@ -755,8 +951,42 @@ fn generate<'a>(
         Some("obsall" | "obsbirth" | "sharedalone")
     ) || std::env::var("PERRY_FACTS_OBS_ALL").is_ok_and(|v| v == "0");
     g.m.mixed_key_sabotage = cfg.sabotage.as_deref() == Some("mixedkey");
+    g.m.key_union_sabotage = match cfg.sabotage.as_deref() {
+        Some("keyunion-each") => 1,
+        Some("keyunion-drop") => 2,
+        _ => 0,
+    };
+    g.m.key_object_sabotage = cfg.sabotage.as_deref() == Some("keyobject");
+    g.m.define_key_sabotage = match cfg.sabotage.as_deref() {
+        Some("defkey-throws") => 1,
+        Some("defkey-never") => 2,
+        Some("defkey-original") => 3,
+        Some("defkey-noname") => 4,
+        Some("defkey-nowiden") => 5,
+        Some("defkey-nosetter") => 6,
+        Some("defkey-onerule") => 7,
+        Some("defkey-realm") => 8,
+        _ => 0,
+    };
+    g.m.key_replay_sabotage = match cfg.sabotage.as_deref() {
+        Some("keyreplay") => 1,
+        Some("keyreplay-nogeneral") => 2,
+        Some("keyreplay-noroute") => 3,
+        Some("keyreplay-noopen") => 4,
+        Some("keyreplay-stale") => 5,
+        _ => 0,
+    };
     g.m.acc_bfn_sabotage = cfg.sabotage.as_deref() == Some("accbfn");
     g.m.groups_arg_sabotage = cfg.sabotage.as_deref() == Some("groupsarg");
+    g.m.args_iterator_sabotage = cfg.sabotage.as_deref() == Some("argsiterator");
+    g.m.match_indices_sabotage = cfg.sabotage.as_deref() == Some("nomatchindices");
+    g.m.new_target_adder_sabotage = cfg.sabotage.as_deref() == Some("nonewtargetadder");
+    g.m.birth_proto_sabotage = cfg.sabotage.as_deref() == Some("nobirthproto");
+    g.m.ta_member_sabotage = cfg
+        .sabotage
+        .as_deref()
+        .and_then(|s| s.strip_prefix("tamember:"))
+        .map(str::to_string);
     g.m.copy_holes_sabotage = cfg.sabotage.as_deref() == Some("copyholes");
     g.m.number_call_sabotage = cfg.sabotage.as_deref() == Some("numbercall");
     g.m.const_numbers = !cfg.no_const_numbers;
@@ -766,13 +996,29 @@ fn generate<'a>(
     g.m.ta_slice_off = !ta_slice::enabled();
     g.m.ta_proto_sabotage = cfg.sabotage.as_deref() == Some("taproto");
     g.m.ta_slice_sabotage = cfg.sabotage.as_deref() == Some("sliceowner");
+    g.m.view_species_sabotage = cfg.sabotage.as_deref() == Some("viewspecies");
+    g.m.ns_tag_sabotage = sabotage_names(cfg, "nstag");
+    g.m.null_end_sabotage = sabotage_names(cfg, "nullend");
+    g.m.plain_proto_sabotage = cfg
+        .sabotage
+        .as_deref()
+        .and_then(|s| s.strip_prefix("protoeq:"))
+        .map(str::to_string);
+    g.m.ta_len_chain_sabotage = sabotage_names(cfg, "talenchain");
+    g.m.reflect_define_sabotage = sabotage_names(cfg, "reflectdefine");
+    g.m.desc_class_proto_sabotage = sabotage_names(cfg, "descclassproto");
+    g.m.static_callee_sabotage = sabotage_names(cfg, "staticcallee");
+    g.m.ns_default_name_sabotage = sabotage_names(cfg, "nsdefaultname");
+    g.m.err_proto_sabotage = sabotage_names(cfg, "errproto");
+    g.m.holder_written_sabotage = sabotage_names(cfg, "holderwritten");
+    g.m.held_arrival_sabotage = sabotage_names(cfg, "heldarrival");
+    g.m.species_realm_sabotage = sabotage_names(cfg, "speciesrealm");
+    g.m.ta_source_off = cfg.sabotage.as_deref() == Some("tasource");
     g.m.ta_from_sabotage = cfg.sabotage.as_deref() == Some("tafrom");
-    g.m.bytes_operand_off = matches!(
-        std::env::var("PERRY_FACTS_BYTES_OPERAND").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    );
+    g.m.bytes_operand_off = !perry_hir::fact_flags::switch_on("PERRY_FACTS_BYTES_OPERAND");
     g.m.bytes_operand_sabotage = cfg.sabotage.as_deref() == Some("bytesoperand");
     g.m.ta_birth_len_sabotage = cfg.sabotage.as_deref() == Some("tabirthlen");
+    g.m.owner_props_sabotage = cfg.sabotage.as_deref() == Some("ownermeta");
     g.m.abuf_len_off = std::env::var("PERRY_FACTS_ABUF_LEN").is_ok_and(|v| v == "0");
     g.m.abuf_view_sabotage = cfg.sabotage.as_deref() == Some("abufview");
     g.m.arr_cap_sabotage = matches!(cfg.sabotage.as_deref(), Some("arrcap" | "densebirth"));
@@ -799,6 +1045,13 @@ fn generate<'a>(
     g.m.fill_births = fill_births::enabled();
     g.m.push_fills = push_fills::enabled();
     g.m.push_fill_sabotage = cfg.sabotage.as_deref() == Some("restpush");
+    g.m.recv_chain_sabotage = if sabotage_names(cfg, "recvchain-gen") {
+        1
+    } else if sabotage_names(cfg, "recvchain-solved") {
+        2
+    } else {
+        0
+    };
     g.m.rest_elem_sabotage = cfg.sabotage.as_deref() == Some("restelem");
     g.m.rest_fields = rest_fields::enabled();
     g.m.key_sign = element_keys::sign_enabled();
@@ -809,34 +1062,45 @@ fn generate<'a>(
     g.m.inbounds_sabotage = cfg.sabotage.as_deref() == Some("inbounds");
     r#gen::in_bounds::configure_read(&mut g.m, cfg.sabotage.as_deref());
     g.m.no_hole_sabotage = cfg.sabotage.as_deref() == Some("nohole");
+    g.m.no_absent_sabotage = cfg.sabotage.as_deref() == Some("noabsent");
+    g.m.slice_hole_sabotage = cfg.sabotage.as_deref() == Some("slicehole");
     g.m.verify_named_delete = cfg.verify_facts;
+    g.verify_values = cfg.verify_facts;
     g.m.named_delete_sabotage = cfg.verify_facts && cfg.sabotage.as_deref() == Some("nameddelete");
     g.m.path_copy_sabotage = cfg.sabotage.as_deref() == Some("pathcopy");
     g.m.forin_own_get_sabotage = cfg.sabotage.as_deref() == Some("forinownget");
+    g.m.forin_self_sabotage = match cfg.sabotage.as_deref() {
+        Some("forinself") => 1,
+        Some("forinself-drop") => 2,
+        _ => 0,
+    };
     g.m.assign_index_sabotage = cfg.sabotage.as_deref() == Some("assignindex");
     g.m.forin_meet_sabotage = cfg.sabotage.as_deref() == Some("forinmeet");
     g.m.json_wild_parent_sabotage = cfg.sabotage.as_deref() == Some("jsonwildparent");
     g.m.json_name_text_sabotage = cfg.sabotage.as_deref() == Some("jsonnametext");
     g.m.iter_record_sabotage = cfg.sabotage.as_deref() == Some("iterrecord");
+    g.m.json_own_sabotage = cfg.sabotage.as_deref() == Some("jsonown");
     g.m.using_dispose_sabotage = cfg.sabotage.as_deref() == Some("usingdispose");
     g.m.declined_sabotage = cfg.sabotage.as_deref() == Some("declined");
     g.m.feed_core_error_own(cfg.sabotage.as_deref() == Some("ceown"));
     g.m.chan_sabotage = cfg.sabotage.as_deref() == Some("nochan");
+    g.m.proto_recv_sabotage = cfg.sabotage.as_deref() == Some("protorecv");
     g.m.slice_birth_sabotage = cfg.sabotage.as_deref() == Some("slicebirth");
     g.m.wide_key_sabotage = cfg.sabotage.as_deref() == Some("widekey");
-    g.m.held_lengths = held_lengths::enabled() && !cfg.unit;
+    g.m.held_lengths = held_lengths::enabled();
     g.m.instance_nodes = bindings::instance_nodes_enabled()
         && !matches!(cfg.sabotage.as_deref(), Some("instlit" | "sharedalone"));
-    g.m.named_lengths = named_lengths::enabled() && !cfg.unit;
+    g.m.named_lengths = named_lengths::enabled();
     g.m.map_values = solve::map_vals::enabled();
     g.m.map_values_sabotage = cfg.sabotage.as_deref() == Some("mapvals");
     g.m.map_get_key_sabotage = cfg.sabotage.as_deref() == Some("mapgetkey");
+    g.m.map_obj_keys = g.m.map_values && solve::map_vals::object_keys();
+    g.m.key_sabotage = summary::KeySabotage::named(cfg.sabotage.as_deref());
     booleans::configure(&mut g.m, cfg.sabotage.as_deref());
     g.m.rest_lane_sabotage = cfg.sabotage.as_deref() == Some("restlane");
     g.m.exact_rules = !cfg.no_exact_rules;
     g.m.exact_rule_sabotage = cfg.sabotage.as_deref() == Some("exactrule");
-    g.m.zero_sign =
-        !cfg.no_zero_sign && !cfg.no_int_ranges && !cfg.unit && demand::at_rest_demand();
+    g.m.zero_sign = !cfg.no_zero_sign && !cfg.no_int_ranges && demand::at_rest_demand();
     g.m.zero_sign_sabotage = cfg.sabotage.as_deref() == Some("zerosign");
     g.m.zero_sign_top_sabotage = cfg.sabotage.as_deref() == Some("zerosign-top");
     g.m.zero_sign_nz_sabotage = cfg.sabotage.as_deref() == Some("zerosign-nz");
@@ -858,6 +1122,7 @@ fn generate<'a>(
     g.cell_guard_on = std::env::var("PERRY_FACTS_CELL_GUARD").as_deref() != Ok("0");
     g.cell_guard_sabotage = cfg.sabotage.as_deref() == Some("cellguard");
     g.and_join_sabotage = cfg.sabotage.as_deref() == Some("andjoin");
+    g.lit_eq_sabotage = cfg.sabotage.as_deref() == Some("liteq");
     g.g1_sabotage = cfg.sabotage.as_deref() == Some("g1true");
     g.elem_guard_sabotage = cfg.sabotage.as_deref() == Some("elemguard");
     g.sum_guard_on =
@@ -891,20 +1156,7 @@ fn generate<'a>(
     }
     g.m.json_positions = !cfg.no_json_positions;
     g.m.node_addons = cfg.node_addons;
-    g.name_folds = reach::name_folds() && cfg.sabotage.as_deref() != Some("noreachfolds");
-    g.m.reach_new_target =
-        reach::new_target() && cfg.sabotage.as_deref() != Some("noreachnewtarget");
-    g.m.reach_step_done = reach::step_done() && cfg.sabotage.as_deref() != Some("noreachstepdone");
-    g.m.reach_gen_members =
-        reach::gen_members() && cfg.sabotage.as_deref() != Some("noreachgenmembers");
-    g.m.reach_thenable = reach::thenable() && cfg.sabotage.as_deref() != Some("noreachthenable");
-    g.m.reach_iter_close =
-        reach::iter_close() && cfg.sabotage.as_deref() != Some("noreachiterclose");
-    g.m.reach_spread_args =
-        reach::spread_args() && cfg.sabotage.as_deref() != Some("noreachspreadargs");
-    reach::configure(&mut g.m, cfg.sabotage.as_deref());
-    g.unit_in = published;
-    g.view = view;
+    reach::configure(&mut g, cfg.sabotage.as_deref());
     let interp = cfg.dynamic_code.clone().unwrap_or_else(|| "-".into());
     let dynamic_reach = cfg.dynamic_code_reach.globals as u8;
     g.m.rel(|| format!("dynamicreach {dynamic_reach}"));
@@ -921,15 +1173,12 @@ fn generate<'a>(
     if let Some(secs) = cfg.budget_secs {
         g.m.budget = Some((t0, std::time::Duration::from_secs(secs)));
     }
-    g.m.unit_mode = cfg.unit;
-    g.m.family_reach.on = !cfg.unit && family_reach::enabled();
+    g.m.family_reach.on = family_reach::enabled();
     (g.m.max_pts, g.m.max_work, g.m.max_nodes) = cfg.solve_bounds();
     g.m.work_before = work_before;
+    g.m.stop = cfg.stop;
+    g.m.progress = cfg.progress;
     g.m.gen_budget = true;
-    g.m.interp_free = cfg.dynamic_code.is_none()
-        && !cfg.dynamic_code_reach.globals
-        && cfg.dynamic_code_reach.lexical_modules.is_empty()
-        && cfg.dynamic_code_reach.sites.is_empty();
     // Interpreted code reads and writes any global (E20; the prototype-write
     // guard does not cover it) and catches what compiled code throws. Code
     // runs only in a body that runs (DECISIONS 225): an eval-like source
@@ -937,65 +1186,26 @@ fn generate<'a>(
     // a `node:vm` function or of what may be the Function constructor:
     // DECISIONS 235). A computed `import(...)` loads compiled modules (the
     // driver resolves the specifier set) except a `data:` URL, which runs
-    // interpreted at no site: from the start. Per unit another unit's solve
-    // can be any of those, so the link decision stands for it.
-    g.m.interp_linked = cfg.dynamic_code.is_some() || cfg.dynamic_code_reach.globals;
+    // interpreted at no site, from the start.
+    g.m.interp_linked =
+        cfg.dynamic_code.is_some() || cfg.dynamic_code_reach.globals || cfg.data_url_import;
     g.m.dyn_src = dyn_src_on() && cfg.sabotage.as_deref() != Some("dynsrc");
-    if cfg.data_url_import || (cfg.unit && cfg.dynamic_code.is_some()) {
-        g.m.interp_linked = true;
-    }
     // Rule THROW-EXTENT (`Model::extent_region`): with the interpreter
     // linked, the program's catches read CAUGHT, which `thrown` feeds; the
-    // throws attributed to a region stay out of `thrown`. Per unit another
-    // unit's catch reads the published `thrown` cell: off.
-    if g.m.interp_linked
-        && !cfg.unit
-        && throw_extent_on()
-        && cfg.sabotage.as_deref() != Some("throwext")
-    {
+    // throws attributed to a region stay out of `thrown`.
+    if g.m.interp_linked && throw_extent_on() && cfg.sabotage.as_deref() != Some("throwext") {
         let c = g.m.node_l("CAUGHT");
         let t = g.m.thrown;
         g.m.edge(t, c);
         g.m.caught = c;
     }
-    if cfg.data_url_import || (cfg.unit && cfg.dynamic_code.is_some()) {
+    if cfg.data_url_import {
         builtins::interpreted_code_runs(&mut g.m);
     }
     g.register_all();
     g.link_exports();
     g.walk_all();
     g.feed_parent_values();
-    if cfg.unit {
-        // The closed contracts first (decision 19): publishing a closed
-        // function is no escape only once its contract is known.
-        g.closed_params();
-        g.published_receivers();
-        g.published_args();
-        g.published_ctors();
-        g.hold_binding_writes();
-        g.unit_boundary(published);
-        // DECISIONS 241: this unit's contract functions read what every
-        // unit stored on their own properties.
-        if published.is_some_and(|p| !p.fn_stores.is_empty()) {
-            let mut fs: Vec<model::FnIdx> =
-                g.m.contract_fns
-                    .iter()
-                    .copied()
-                    .filter(|&f| g.m.funcs[f as usize].func_id != u32::MAX)
-                    .collect();
-            fs.sort_unstable();
-            for f in fs {
-                let name = fn_contract_name(&g, f).0;
-                g.read_fn_stores(0, f, &name);
-            }
-        }
-        // The other units' writes of the shared objects (`model::SharedWrite`).
-        if let Some(p) = published {
-            for w in &p.shared {
-                g.m.replay_shared(w);
-            }
-        }
-    }
     let gen_ms = t0.elapsed().as_secs_f64() * 1000.0;
     if cfg.profile {
         let pass = if loud { "" } else { "activation pass " };
@@ -1008,9 +1218,10 @@ fn generate<'a>(
         g.m.rel(|| format!("readsite {m0} {o} {k} {r} {c}"));
     }
     g.m.prof_mark(crate::model::NO_NODE, "generation");
-    if !loud {
+    if !loud || cfg.sabotage.as_deref() == Some("onerun") {
         // The activation pass: one body for every call of each function,
         // the sound coarser analysis, enough to say which bodies can run.
+        // (`onerun` is no wrong fact: a test sees a shared run with it.)
         for f in g.m.funcs.iter_mut() {
             f.no_summary = true;
         }
@@ -1064,6 +1275,21 @@ fn generate<'a>(
     }
     if (cfg.profile || cfg.explain) && loud {
         eprintln!("perry: wpfacts {}", g.m.sum.stats);
+    }
+    // R-HOLD-CAUSE, R-HOLD-FIRST: interpreted code runs from the first step
+    // of the solve. Stated here, after generation, it meets what a site met
+    // in the solve meets: every global and field generation made. The place
+    // decides no fact: a global made later is handed over as it is made
+    // (`builtins::global_field` under `global_in_top`), and a store of a
+    // global solved after this statement still takes the global's field
+    // (`Model::store_into`), so the facts are those of stating it before
+    // generation.
+    match &hold {
+        Hold::Seeded(_, InterpCause::Site(why)) => builtins::set_dyn_eval(&mut g.m, why),
+        Hold::Seeded(_, InterpCause::Runs) | Hold::First => {
+            builtins::interpreted_code_runs(&mut g.m)
+        }
+        _ => {}
     }
     (g, gen_ms, t1)
 }
@@ -1190,12 +1416,15 @@ pub fn activation(modules: &[(String, &Module)], cfg: &FactsConfig) -> Activatio
     }
 }
 
+/// The set the activation pass found and the bodies it walked.
+type ActivationRun = (model::Act, crate::pts::FxHashSet<(u32, String)>);
+
 fn activation_pass<'a>(
     sorted: &[(&'a str, &'a Module)],
     cfg: &FactsConfig,
     t0: std::time::Instant,
     work: &mut u64,
-) -> Result<Option<(model::Act, crate::pts::FxHashSet<(u32, String)>)>, String> {
+) -> Result<Option<ActivationRun>, String> {
     let sabotage = cfg
         .sabotage
         .as_deref()
@@ -1205,7 +1434,7 @@ fn activation_pass<'a>(
         sabotage,
         ..Default::default()
     };
-    let (mut g, _, _) = generate(sorted, cfg, None, None, Some(act), Hold::Midway, t0, 0);
+    let (mut g, _, _) = generate(sorted, cfg, Some(act), Hold::Midway, t0, 0);
     crate::diagnostics::keysnap_plan(&mut g);
     g.m.solve();
     while !g.m.aborted && g.walk_activated() {
@@ -1238,7 +1467,7 @@ fn activation_pass<'a>(
         g.m.prof_mark(crate::model::NO_NODE, "activation end");
         g.m.prof_report();
         let mut v: Vec<_> = g.m.label_work.iter().map(|(k, v)| (*k, *v)).collect();
-        v.sort_by(|a, b| (b.1 .0 + b.1 .1).cmp(&(a.1 .0 + a.1 .1)));
+        v.sort_by_key(|a| std::cmp::Reverse(a.1.0 + a.1.1));
         for (k, (es, ec, pops)) in v.iter().take(25) {
             eprintln!(
                 "perry: wpfacts activation pass labelwork {k} succ={es} cons={ec} pops={pops}"
@@ -1263,24 +1492,40 @@ fn activation_pass<'a>(
     Ok(Some((a, std::mem::take(&mut g.dynimport_seen))))
 }
 
+/// What an analysis returns that its caller stopped (`FactsConfig::stop`) or
+/// whose budget ended after the solve: no
+/// fact, `Stats::aborted`, and how far it got. The graph is dropped here.
+fn stopped_facts(g: Box<r#gen::Gen>, t0: std::time::Instant, rounds: usize) -> ProgramFacts {
+    ProgramFacts {
+        activation_rounds: rounds,
+        bound_error: Some(g.m.bound_error("precise solve", t0)),
+        stats: Stats {
+            modules: g.modules.len(),
+            nodes: g.m.nodes.len(),
+            work: g.m.work_total(),
+            phase_work: g.m.phase_work(),
+            pops: g.m.pops,
+            aborted: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 fn compute_act<'a>(
     modules: &'a [(String, &'a Module)],
     cfg: &FactsConfig,
-    published: Option<&'a units::Published>,
-    view: Option<&'a decl_units::UnitView>,
-    // DECISIONS 225: `None` per unit (every body runs); `Some(None)` runs
-    // the activation pass; `Some(Some(a))` is the compile's pass, given.
-    gate: Option<Option<Activation>>,
+    given: Option<Activation>,
 ) -> ProgramFacts {
     let _host = host::table::install(cfg.host);
     let t0 = std::time::Instant::now();
     let mut sorted: Vec<(&str, &Module)> = modules.iter().map(|(p, m)| (p.as_str(), *m)).collect();
     sorted.sort_by(|a, b| a.0.cmp(b.0));
-    // DECISIONS 225 (the whole program): the facts are over the bodies that
-    // can run. Per unit every body runs (its published functions are called
-    // by units it cannot see).
-    let new_act = || {
-        Some(model::Act {
+    // A restart shares the activation pass's work budget even if the input
+    // modules changed and its activation set cannot be reused.
+    let mut spent = given.as_ref().map_or(0, |a| a.work);
+    let mut act = Some(given.and_then(|a| a.over(&sorted)).unwrap_or_else(|| {
+        model::Act {
             inert: true,
             sabotage: cfg
                 .sabotage
@@ -1288,19 +1533,8 @@ fn compute_act<'a>(
                 .and_then(|s| s.strip_prefix("activation:"))
                 .map(str::to_string),
             ..Default::default()
-        })
-    };
-    // The facts phase has one work budget: the compile's activation pass,
-    // every round below and a restart all count (`Model::work_before`).
-    let mut spent = match &gate {
-        Some(Some(given)) => given.work,
-        _ => 0,
-    };
-    let mut act = match gate {
-        None => None,
-        Some(Some(given)) => given.over(&sorted).or_else(new_act),
-        Some(None) => new_act(),
-    };
+        }
+    }));
     // R-ACT-CLOSE-ITER: the pass seeds D2. Prepare even the dormant
     // bodies before summary planning freezes slots and birth contexts.
     // Reaching one then wakes its deferred transfers in this same solve.
@@ -1317,41 +1551,72 @@ fn compute_act<'a>(
     }
     // An explicit limit stopped the solve (`ProgramFacts::bound_error`).
     let mut bound_error = None;
-    let (mut g, gen_ms, t1, activation, checks, first_solve_ms, checks_ms) = {
+    let (mut g, gen_ms, t1, activation, first_solve_ms) = {
         let activation = act.as_ref().map(|a| a.on.len());
         let again = act.clone();
+        // Rule R-HOLD-FIRST (the whole program, the interpreter linked): the
+        // held analysis is solved first, the realm held and the
+        // interpreter's effects in force from the seed. A held analysis is
+        // sound for every program: it only withdraws premises.
+        // - A site of interpreted code ran in it (`Model::dyn_eval`; a held
+        //   realm runs none by itself, `solve/escape.rs`), or the program
+        //   imports a `data:` URL: it is the result. The unheld solve, which
+        //   would meet that site, stop and start again held, is never made.
+        //   Where the unheld solve would meet no site, the held result is
+        //   kept all the same: sound, and coarser there only.
+        // - No site ran: the unheld analysis below, unchanged. With no call
+        //   of an unknown callee either, the unheld solve cannot hold: each
+        //   of its values is a value of the held one or covered by an unknown
+        //   value there, and a covered callee is a call of an unknown callee.
+        // Negative control `holdfirst`: the unheld analysis only.
+        let hold_first = (cfg.dynamic_code.is_some() || cfg.dynamic_code_reach.globals)
+            && act.as_ref().is_none_or(|a| a.fixed || a.inert)
+            && !sabotage_names(cfg, "holdfirst");
         let (mut g, mut gen_ms, mut t1) = generate(
             &sorted,
             cfg,
-            published,
-            view,
             act.take(),
-            Hold::Once,
+            if hold_first { Hold::First } else { Hold::Once },
             t0,
             spent,
         );
         crate::diagnostics::keysnap_plan(&mut g);
+        let solved = g.m.held_first;
+        if solved {
+            g.m.solve();
+            let kept = g.m.dyn_eval.is_some() || cfg.data_url_import || g.m.work_exceeded();
+            if !kept {
+                let never_holds = g.m.top_calls == 0;
+                spent = g.m.phase_work();
+                drop(g);
+                let t2 = std::time::Instant::now();
+                let (g2, _, t3) = generate(&sorted, cfg, again.clone(), Hold::Once, t2, spent);
+                g = g2;
+                gen_ms += t3.duration_since(t2).as_secs_f64() * 1000.0;
+                t1 = t3;
+                crate::diagnostics::keysnap_plan(&mut g);
+                g.m.solve();
+                debug_assert!(
+                    !(never_holds && g.m.hold_restart),
+                    "R-HOLD-FIRST: the held solve met no site and no unknown callee, the unheld one holds"
+                );
+            }
+        }
         let activation =
             activation.map(|n| format!("active={n} functions={} rounds={rounds}", g.m.funcs.len()));
         // The whole program: a hold met in generation or the solve restarts the
         // analysis with the realm held from the seed (`Model::restart_on_hold`).
         // Provenance runs (they trace the first hold) keep the one analysis.
-        g.m.solve();
+        if !solved {
+            g.m.solve();
+        }
         if g.m.hold_restart && !g.m.work_exceeded() {
             let why = g.m.hold_why.take();
+            let cause = InterpCause::of(&mut g.m, cfg);
             spent = g.m.phase_work();
             drop(g);
             let t2 = std::time::Instant::now();
-            let (g2, _, t3) = generate(
-                &sorted,
-                cfg,
-                published,
-                view,
-                again,
-                Hold::Seeded(why),
-                t2,
-                spent,
-            );
+            let (g2, _, t3) = generate(&sorted, cfg, again, Hold::Seeded(why, cause), t2, spent);
             g = g2;
             gen_ms += t3.duration_since(t2).as_secs_f64() * 1000.0;
             t1 = t3;
@@ -1359,19 +1624,6 @@ fn compute_act<'a>(
             g.m.solve();
         }
         let first_solve_ms = t1.elapsed().as_secs_f64() * 1000.0;
-        // A unit must finish checking its contracts in the selected domain.
-        let mut checks = 0u64;
-        while cfg.unit && !g.m.aborted && {
-            checks += 1;
-            // DECISIONS 171: a cell its solve came to consume is seeded first.
-            let woke = g.wake_cells();
-            // What the check added is solved before its results are read
-            // again, whether or not the check counted it as a change.
-            g.contract_check() | woke | g.m.unsolved()
-        } {
-            g.m.solve();
-        }
-        let checks_ms = t1.elapsed().as_secs_f64() * 1000.0 - first_solve_ms;
         if g.m.work_exceeded() {
             // The driver reports the stop and compiles without facts.
             if cfg.profile {
@@ -1381,8 +1633,24 @@ fn compute_act<'a>(
             bound_error = Some(g.m.bound_error("precise solve", t0));
             g.m.aborted = true;
         }
-        (g, gen_ms, t1, activation, checks, first_solve_ms, checks_ms)
+        (g, gen_ms, t1, activation, first_solve_ms)
     };
+    // The caller asked to stop, or the budget ended in a pass after the
+    // solve: nothing more is computed, so the graph can go at once.
+    macro_rules! stop_point {
+        () => {
+            if g.m.derive_over() {
+                return stopped_facts(g, t0, rounds);
+            }
+        };
+    }
+    stop_point!();
+    g.m.tell_progress();
+    if let Some(progress) = cfg.progress {
+        progress
+            .solved
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     g.m.native_values_unknown_to_verdicts();
     // D2: the set at the fixpoint is final: the walked bodies outside it
     // were inert.
@@ -1438,14 +1706,13 @@ fn compute_act<'a>(
         }
     }
     let escaped_inactive = g.m.act.is_some().then(|| g.m.escaped_inactive());
-    g.m.settle_keyed_uses();
     g.settle_parent_layouts();
     g.m.prof_mark(crate::model::NO_NODE, "after solve");
     if cfg.profile {
         g.m.prof_report();
         eprintln!(
-            "perry: wpfacts post-solve: first solve {first_solve_ms:.0} ms, {checks} contract checks with their solves {checks_ms:.0} ms, settle {:.0} ms",
-            t1.elapsed().as_secs_f64() * 1000.0 - first_solve_ms - checks_ms
+            "perry: wpfacts post-solve: first solve {first_solve_ms:.0} ms, settle {:.0} ms",
+            t1.elapsed().as_secs_f64() * 1000.0 - first_solve_ms
         );
     }
     if cfg.profile || cfg.explain {
@@ -1455,7 +1722,7 @@ fn compute_act<'a>(
         let mut fnval = 0;
         for &(k, l, _, v) in g.m.sum.inst_key.keys() {
             kinds[k as usize] += 1;
-            fnval += (v != summary::NO_VAL) as usize;
+            fnval += (v != summary::RunVal::Any) as usize;
             fnkeyed += (k == 1 && l == summary::LAY_NONE) as usize;
         }
         eprintln!(
@@ -1475,7 +1742,7 @@ fn compute_act<'a>(
     }
     if cfg.profile {
         let mut v: Vec<_> = g.m.label_work.iter().map(|(k, v)| (*k, *v)).collect();
-        v.sort_by(|a, b| (b.1 .0 + b.1 .1).cmp(&(a.1 .0 + a.1 .1)));
+        v.sort_by_key(|a| std::cmp::Reverse(a.1.0 + a.1.1));
         for (k, (es, ec, pops)) in v.iter().take(25) {
             eprintln!("perry: wpfacts labelwork {k} succ={es} cons={ec} pops={pops}");
         }
@@ -1501,7 +1768,7 @@ fn compute_act<'a>(
                 )
             })
             .collect();
-        gs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        gs.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         for (ar, gt, succ, ng, h, k) in gs.iter().take(12) {
             eprintln!(
                 "perry: wpfacts accgroup {} key={} ar={ar} gt={gt} subs={succ} accessors={ng}",
@@ -1517,9 +1784,8 @@ fn compute_act<'a>(
     // reads it.
     if std::env::var("PERRY_FACTS_REPORT").is_ok_and(|v| v == "1") {
         eprintln!(
-            "perry: wpfacts: foreign code {} (unit {} unseen module {} interpreter linked {} runs {})",
+            "perry: wpfacts: foreign code {} (unseen module {} interpreter linked {} runs {})",
             g.m.foreign_code() as u8,
-            g.m.unit_mode as u8,
             g.m.unseen_module_runs as u8,
             g.m.interp_linked as u8,
             g.m.interp_runs as u8
@@ -1539,7 +1805,7 @@ fn compute_act<'a>(
     tests::family_summary::record(&g.m);
     if g.m.explain && !g.m.bf_mints.is_empty() {
         let mut v: Vec<(&str, u32)> = g.m.bf_mints.iter().map(|(k, n)| (*k, *n)).collect();
-        v.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        v.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
         eprintln!("perry: wpfacts explain: builtin-fn minted: {v:?}");
     }
     let solve_ms = t1.elapsed().as_secs_f64() * 1000.0;
@@ -1550,16 +1816,15 @@ fn compute_act<'a>(
     // connects already-⊤ values. It writes no prototype member (owner rule
     // 2026-11-29); `ProgramFacts::interp` only reports that it may run.
     let mut interp = None;
-    if let Some(linked) = &cfg.dynamic_code {
-        if g.m.interp_runs || g.m.dyn_eval.is_some() || g.m.top_calls > 0 {
-            interp = Some(format!(
-                "E14 interpreter linked ({linked}) and reachable ({})",
-                g.m.dyn_eval.clone().unwrap_or_else(|| format!(
-                    "{} calls of unknown function values",
-                    g.m.top_calls
-                ))
-            ));
-        }
+    if let Some(linked) = &cfg.dynamic_code
+        && (g.m.interp_runs || g.m.dyn_eval.is_some() || g.m.top_calls > 0)
+    {
+        interp = Some(format!(
+            "E14 interpreter linked ({linked}) and reachable ({})",
+            g.m.dyn_eval
+                .clone()
+                .unwrap_or_else(|| format!("{} calls of unknown function values", g.m.top_calls))
+        ));
     }
     if cfg.dynamic_code_reach.globals && interp.is_none() {
         let first = cfg
@@ -1580,8 +1845,10 @@ fn compute_act<'a>(
     let t2 = std::time::Instant::now();
     let mut laps = laps::Laps::new();
     g.resolve_param_guards();
+    g.m.release_solver_storage();
     g.copies = copies::Copies::new(&g.m);
     laps.lap("copies");
+    stop_point!();
     // I32 at rest (PR A): a field's representation (`FieldFacts::rep`, a
     // Number field's I32 or an `Arr` field's `elem`) reads int demand, so
     // demand is solved before the derive. It reads only the solved graph.
@@ -1596,6 +1863,7 @@ fn compute_act<'a>(
         zero_sign::solve(&mut g.m, &g.copies, cfg.diagnostics)
     };
     laps.lap("zero-sign");
+    stop_point!();
     let zero_sign_tolerated_elems =
         g.m.all_fields
             .values()
@@ -1606,11 +1874,13 @@ fn compute_act<'a>(
         demand::solve(&mut g.m, &g.copies);
     }
     laps.lap("int-demand");
+    stop_point!();
     let (mut templates, mut sites) = if g.m.aborted {
         (Vec::new(), Vec::new())
     } else {
         derive::derive(&mut g, &mut laps)
     };
+    stop_point!();
     k3_census::write(&g);
     // Value records: a verdict per literal template, after
     // the templates and sites, before any representation reads them.
@@ -1650,8 +1920,10 @@ fn compute_act<'a>(
         rest_elems::mark_fields(&g.m, &mut templates);
     }
     laps.lap("rest-elems");
+    stop_point!();
     let mut bindings = bindings::collect(&g, cfg.verify_facts);
     laps.lap("bindings");
+    stop_point!();
     // NXETAG1: TRUNC-ONLY locals take the facts of the program whose
     // writes of them are `| 0` (`trunc_locals`); before every pass that
     // reads a binding's representation.
@@ -1683,6 +1955,7 @@ fn compute_act<'a>(
     }
     rest_elems::export(&g, &mut bindings);
     laps.lap("int-webs");
+    stop_point!();
     records::export(&g, &mut bindings);
     fill_births::export(&g.m, &mut bindings);
     push_fills::export(&g.m, &mut bindings);
@@ -1739,6 +2012,9 @@ fn compute_act<'a>(
     if cfg.verify_facts {
         element_floors::collect(&g, &mut bindings);
         laps.lap("element-floors");
+        let sabotage = cfg.sabotage.as_deref() == Some("valuekinds");
+        value_kinds::collect(&g, &mut bindings, sabotage);
+        laps.lap("value-kinds");
         let (on_sites, flagged) = zero_absorbs::collect(&g, &mut bindings);
         laps.lap("zero-absorbs");
         if cfg.diagnostics && g.m.zero_sign {
@@ -1772,6 +2048,7 @@ fn compute_act<'a>(
         cfg.diagnostics.then_some(&mut rep_probe),
     );
     laps.lap("held-lengths");
+    stop_point!();
     named_lengths::collect(
         &g,
         &mut bindings,
@@ -1839,6 +2116,8 @@ fn compute_act<'a>(
     // exporters' bindings.
     imported_consts::collect(&g, &mut bindings);
     laps.lap("imported-consts");
+    // The last one: every loop that left early on the flag ran before it.
+    stop_point!();
     if g.m.aborted {
         // Over budget: claim nothing (sound), keep the shapes for the dump.
         templates.clear();
@@ -1851,10 +2130,7 @@ fn compute_act<'a>(
     }
     let derive_ms = t2.elapsed().as_secs_f64() * 1000.0;
     if cfg.profile {
-        eprintln!(
-            "perry: wpfacts post-solve: derive {derive_ms:.0} ms, {} markers' members settled",
-            g.m.members_settled.borrow().len()
-        );
+        eprintln!("perry: wpfacts post-solve: derive {derive_ms:.0} ms");
     }
     let stats = Stats {
         modules: sorted.len(),
@@ -1875,24 +2151,29 @@ fn compute_act<'a>(
             .sum
             .inst_key
             .keys()
-            .filter(|k| k.0 == 1 && k.1 == summary::LAY_NONE && k.3 == summary::NO_VAL)
+            .filter(|k| k.0 == 1 && k.1 == summary::LAY_NONE && k.3 == summary::RunVal::Any)
             .count() as u64,
         composed: g.m.sum.ncomposed as u64,
         solver_calls: g.m.solver_made,
+        store_relays: g.m.store_relay_made,
+        store_relay_uses: g.m.store_relay_uses,
+        load_relays: g.m.load_relay_made,
+        load_relay_uses: g.m.load_relay_uses,
+        load_relay_part_uses: g.m.load_relay_part_uses,
+        key_replays: g.m.key_replays,
         contexts: g.m.sum.ctx_nodes.len() as u64,
         num_runs: g
             .m
             .sum
             .insts
             .iter()
-            .filter(|i| g.m.num_run_of(i.f, i.val).is_some())
+            .filter(|i| g.m.num_run_of(i.val).is_some())
             .count() as u64,
         work: g.m.work_total(),
         phase_work: g.m.phase_work(),
         aborted: g.m.aborted,
-        widened: g.m.widened,
-        widened_stop: g.m.widened_stop,
-        checks,
+        widened: false,
+        widened_stop: false,
         pts_entries: g.m.pts_entries,
         big_nodes: dump_only(cfg, &g.m, big_nodes),
         builtin_fields: dump_only(cfg, &g.m, builtin_fields),
@@ -1955,9 +2236,6 @@ fn compute_act<'a>(
     } else {
         g.m.fnproto_write.map(|r| g.m.reasons[r as usize].clone())
     };
-    // Per unit, a class's own unit says whether it is relinked: another
-    // unit's class (a stand-in) may be relinked where this unit does not
-    // see it, and the driver joins every unit's claims.
     let super_unrelinked = if stats.aborted {
         Default::default()
     } else {
@@ -1968,9 +2246,6 @@ fn compute_act<'a>(
                 let model::TokKind::ClassObj(tm) = kind else {
                     return None;
                 };
-                if g.m.foreign.contains_key(tm) {
-                    return None;
-                }
                 let model::TmplKind::Class { class_id, .. } = g.m.tmpls[*tm as usize].kind else {
                     return None;
                 };
@@ -2001,10 +2276,7 @@ fn compute_act<'a>(
         shadow_writes::shadow_writes(&g.m)
     };
     let diagnostics = if cfg.diagnostics {
-        vec![(view.map_or("<whole>", |v| v.key.as_str()).to_owned(), {
-            let rows = diagnostics::collect(&g);
-            rows
-        })]
+        vec![("<whole>".to_owned(), { diagnostics::collect(&g) })]
     } else {
         Vec::new()
     };
@@ -2037,12 +2309,22 @@ fn compute_act<'a>(
                     .collect()
             })
             .unwrap_or_default();
+    // The field-initializer body of a class without instance fields is empty:
+    // a construction skips it (`Model::runs_field_inits`), so that it was not
+    // walked does not say that it never runs. It stays unclassified.
+    let empty: crate::pts::FxHashSet<_> = g
+        .field_init_fn
+        .iter()
+        .filter(|(tm, _)| !g.m.fielded_tmpls.contains(tm))
+        .map(|(_, f)| g.m.act_key(*f))
+        .collect();
     let seen: std::collections::BTreeSet<BodyIdentity> =
         g.m.act
             .as_ref()
             .map(|a| {
                 a.seen
                     .iter()
+                    .filter(|k| !empty.contains(k))
                     .filter_map(|(mi, id, name)| {
                         Some((sorted.get(*mi as usize)?.0.to_owned(), *id, name.clone()))
                     })
@@ -2076,11 +2358,10 @@ fn compute_act<'a>(
     } else {
         None
     };
-    let family_reach =
-        (!cfg.unit && family_reach::enabled()).then(|| family_reach::derive(&g, cfg));
+    let family_reach = (family_reach::enabled()).then(|| family_reach::derive(&g, cfg));
     let native_dispatch = family_reach
         .is_some()
-        .then(|| family_reach::derive_dispatch(&g, cfg));
+        .then(|| family_reach::derive_dispatch(&g));
     let member_ops = match native_dispatch {
         Some(_) => derive::member_op_facts(&g, &bindings),
         None => Vec::new(),
@@ -2090,7 +2371,6 @@ fn compute_act<'a>(
         family_reach,
         native_dispatch,
         member_ops,
-        diag_stream: None,
         diagnostics,
         diagnostic_sites,
         activation,
@@ -2103,6 +2383,7 @@ fn compute_act<'a>(
         fnproto_bind_written,
         native_extern_sites,
         array_iteration_written,
+        arrays_may_be_held: g.m.interp_reachable(),
         array_iterator_close_written,
         typed_metadata_written,
         array_methods_written,
@@ -2129,11 +2410,10 @@ fn compute_act<'a>(
         tok_names,
         bindings,
         indexed_metadata_unwritten: !g.m.aborted && g.m.native_writes.is_empty(),
-        module_digests: Vec::new(),
         frame_closures: Default::default(),
+        unread_methods: method_identity::unread(&g.m, &sorted),
     };
     derive::dispatch::certify(&mut pf, &g, cfg);
-    pf.module_digests = dump::module_digests(&pf);
     pf
 }
 
@@ -2170,11 +2450,6 @@ pub fn quiet_sites_enabled() -> bool {
     quiet_sites::enabled()
 }
 
-/// `PERRY_FACTS_TYPEOF_KINDS=0` turns rule R-TYPEOF-SET off (`typeof_kinds`).
-pub fn typeof_kinds_enabled() -> bool {
-    typeof_kinds::enabled()
-}
-
 /// `PERRY_FACTS_SITE_ARR_REPS=0` turns rule R-SITE-ARR-NULLISH off
 /// (`site_reps`).
 pub fn site_arr_reps_enabled() -> bool {
@@ -2193,37 +2468,9 @@ pub fn typed_array_sites_enabled() -> bool {
     method_sites::typed_array_enabled()
 }
 
-/// `PERRY_FACTS_ARRAY_METHOD_SITES=0` turns the Array-member fact off
-/// (`method_sites`).
-pub fn array_method_sites_enabled() -> bool {
-    method_sites::array_member_enabled()
-}
-
-/// `PERRY_PROGRAM_FACTS=0` turns the pass off (every fact off; digest 0).
-pub fn enabled_from_env() -> bool {
-    !matches!(
-        std::env::var("PERRY_PROGRAM_FACTS").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
-}
-
-/// A contract function's name and, when it is closed, its closed key.
-pub(crate) fn fn_contract_name(g: &r#gen::Gen, f: model::FnIdx) -> (String, Option<String>) {
-    let fi = &g.m.funcs[f as usize];
-    let fid = fi.func_id;
-    let closed = g.view.and_then(|v| {
-        v.closed
-            .iter()
-            .find(|&(_, &id)| id == fid)
-            .map(|(nm, _)| nm.clone())
-    });
-    let name = match &closed {
-        Some(k) if k.contains('#') && !fi.name.ends_with(&format!("#{fid}")) => {
-            format!("{}#{fid}", fi.name)
-        }
-        _ => fi.name.clone(),
-    };
-    (name, closed)
+/// `--facts off` turns the pass off (every fact off; digest 0).
+pub fn enabled() -> bool {
+    !perry_hir::compile_settings::get().no_program_facts
 }
 
 /// Rule DYN-SRC is on unless `PERRY_FACTS_DYNSRC=0` (its A/B arm).

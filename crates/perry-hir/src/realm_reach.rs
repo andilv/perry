@@ -3,8 +3,9 @@
 //! testable; an unfamiliar operation is not a reason to select the full realm.
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::patched_builtins::code::{is_erased, is_type_import, is_type_only};
 use crate::realm_manifest::RealmEntry;
-use swc_common::{Globals, Mark, SyntaxContext, GLOBALS};
+use swc_common::{GLOBALS, Globals, Mark, SyntaxContext};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
@@ -33,6 +34,10 @@ impl RealmTop {
 pub struct RealmReach {
     pub names: BTreeSet<String>,
     pub top: BTreeSet<RealmTop>,
+    /// The modules a loader call names (`createRequire(..)("http")`,
+    /// `process.getBuiltinModule("http")`), without `node:`. No import names
+    /// them, so the driver links what they need from here.
+    pub loaded: BTreeSet<String>,
 }
 
 impl RealmReach {
@@ -43,6 +48,7 @@ impl RealmReach {
     pub fn merge(&mut self, other: &Self) {
         self.names.extend(other.names.iter().cloned());
         self.top.extend(other.top.iter().cloned());
+        self.loaded.extend(other.loaded.iter().cloned());
     }
 
     /// Apply the exact program-level signals, including patches discovered in
@@ -147,7 +153,9 @@ pub fn scan(module: &ast::Module, entries: &[RealmEntry]) -> RealmReach {
     out
 }
 
-fn scan_resolved(module: &ast::Module, entries: &[RealmEntry], out: &mut RealmReach) {
+/// Run `f` on `module` with every identifier resolved to its binding; the mark
+/// is the one of names that no binding of the module declares.
+pub(crate) fn with_resolved<R>(module: &ast::Module, f: impl FnOnce(&ast::Module, Mark) -> R) -> R {
     // Transforms may supply an AST resolved under a different Globals arena.
     // This analysis owns its binding identities and must not reuse those ids.
     struct Clear;
@@ -156,19 +164,19 @@ fn scan_resolved(module: &ast::Module, entries: &[RealmEntry], out: &mut RealmRe
             *context = SyntaxContext::empty();
         }
     }
-    // An ambient declaration that HIR lowering erases binds nothing: references
-    // to its names resolve exactly as if the line were absent (`declare
-    // function require` keeps `require` the loader; `declare var x` reads the
-    // global). The resolver must not see it as a binding.
+    // A declaration that TypeScript erases binds nothing: references to its
+    // names resolve exactly as if the line were absent (`declare function
+    // require` keeps `require` the loader; `declare var x` reads the global).
+    // The resolver would see it as a binding. HIR lowering binds some of them
+    // (a function without a body is an FFI import), but the value can still be
+    // the global of that name, so the reach keeps the global for those too.
+    // `import H = Headers` is the `var` that lowering makes of it, and
+    // `import H = require(..)`, which lowering skips, binds nothing.
     struct Ambient;
-    fn erased(decl: &ast::Decl) -> bool {
-        match decl {
-            ast::Decl::Fn(f) => crate::lower::ambient::fn_decl_types_the_loader(f),
-            ast::Decl::Var(var) => var.declare && var.decls.is_empty(),
-            _ => false,
-        }
-    }
     impl VisitMut for Ambient {
+        fn visit_mut_import_decl(&mut self, import: &mut ast::ImportDecl) {
+            import.specifiers.retain(|s| !is_type_import(s));
+        }
         fn visit_mut_var_decl(&mut self, var: &mut ast::VarDecl) {
             let erased: Vec<bool> = var
                 .decls
@@ -181,17 +189,26 @@ fn scan_resolved(module: &ast::Module, entries: &[RealmEntry], out: &mut RealmRe
         }
         fn visit_mut_module_items(&mut self, items: &mut Vec<ast::ModuleItem>) {
             items.visit_mut_children_with(self);
-            items.retain(|item| match item {
-                ast::ModuleItem::Stmt(ast::Stmt::Decl(decl)) => !erased(decl),
-                ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(export)) => {
-                    !erased(&export.decl)
+            for item in items.iter_mut() {
+                if let ast::ModuleItem::ModuleDecl(ast::ModuleDecl::TsImportEquals(alias)) = item
+                    && let Some(var) = crate::lower::import_alias_as_var(alias)
+                {
+                    *item = var;
                 }
+            }
+            items.retain(|item| match item {
+                ast::ModuleItem::Stmt(ast::Stmt::Decl(decl)) => !is_erased(decl),
+                ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(export)) => {
+                    !is_erased(&export.decl)
+                }
+                ast::ModuleItem::ModuleDecl(ast::ModuleDecl::TsImportEquals(_)) => false,
+                ast::ModuleItem::ModuleDecl(decl) => !is_type_only(decl),
                 _ => true,
             });
         }
         fn visit_mut_stmts(&mut self, stmts: &mut Vec<ast::Stmt>) {
             stmts.visit_mut_children_with(self);
-            stmts.retain(|stmt| !matches!(stmt, ast::Stmt::Decl(decl) if erased(decl)));
+            stmts.retain(|stmt| !matches!(stmt, ast::Stmt::Decl(decl) if is_erased(decl)));
         }
     }
     let mut resolved = module.clone();
@@ -204,6 +221,12 @@ fn scan_resolved(module: &ast::Module, entries: &[RealmEntry], out: &mut RealmRe
             Mark::new(),
             true,
         ));
+        f(&resolved, unresolved)
+    })
+}
+
+fn scan_resolved(module: &ast::Module, entries: &[RealmEntry], out: &mut RealmReach) {
+    with_resolved(module, |resolved, unresolved| {
         let mut constants = Constants::default();
         loop {
             let before = constants.0.len();
@@ -233,6 +256,7 @@ fn scan_resolved(module: &ast::Module, entries: &[RealmEntry], out: &mut RealmRe
             constants: &constants.0,
             loaders: &loaders,
             called_makers: BTreeSet::new(),
+            in_class_member: false,
         });
     });
 }
@@ -245,12 +269,12 @@ fn constant_string(expr: &ast::Expr, constants: &BTreeMap<ast::Id, String>) -> O
     if let ast::Expr::Ident(i) = expr {
         return constants.get(&i.to_id()).cloned();
     }
-    if let ast::Expr::Bin(bin) = expr {
-        if bin.op == ast::BinaryOp::Add {
-            return Some(
-                constant_string(&bin.left, constants)? + &constant_string(&bin.right, constants)?,
-            );
-        }
+    if let ast::Expr::Bin(bin) = expr
+        && bin.op == ast::BinaryOp::Add
+    {
+        return Some(
+            constant_string(&bin.left, constants)? + &constant_string(&bin.right, constants)?,
+        );
     }
     crate::eval_classifier::const_string_of(expr)
 }
@@ -259,10 +283,10 @@ impl Visit for Constants {
     fn visit_var_decl(&mut self, decl: &ast::VarDecl) {
         if decl.kind == ast::VarDeclKind::Const {
             for binding in &decl.decls {
-                if let (ast::Pat::Ident(i), Some(init)) = (&binding.name, &binding.init) {
-                    if let Some(value) = constant_string(init, &self.0) {
-                        self.0.insert(i.id.to_id(), value);
-                    }
+                if let (ast::Pat::Ident(i), Some(init)) = (&binding.name, &binding.init)
+                    && let Some(value) = constant_string(init, &self.0)
+                {
+                    self.0.insert(i.id.to_id(), value);
                 }
             }
         }
@@ -357,7 +381,8 @@ fn synthesizes_arguments(module: &crate::Module) -> bool {
 
 /// The module loaders a program can name. A loader is a function that loads
 /// the module its first argument names: the free `require`, a const alias of
-/// one, a `createRequire(...)` result and `getBuiltinModule` (node:process).
+/// one, a `createRequire(...)` result, `getBuiltinModule` (node:process) and
+/// `import.meta.require`. An `import.meta` used as a value carries that loader.
 /// A maker is node:module's `createRequire`, whose result is a loader.
 ///
 /// Both are matched by binding, never by the spelling of a local: a renamed
@@ -391,6 +416,11 @@ fn member_view(expr: &ast::Expr) -> Option<&ast::MemberExpr> {
         },
         _ => None,
     }
+}
+
+fn import_meta(expr: &ast::Expr) -> bool {
+    matches!(crate::patched_builtins::peel(expr), ast::Expr::MetaProp(meta)
+        if meta.kind == ast::MetaPropKind::ImportMeta)
 }
 
 /// `{ key: binding }`, `{ key = d }`, `{ key: binding = d }`: the static key
@@ -435,6 +465,11 @@ impl Loaders<'_> {
         }
     }
 
+    /// The module's own loader: `import.meta.require`.
+    fn meta_require(&self, member: &ast::MemberExpr) -> bool {
+        import_meta(&member.obj) && self.key(&member.prop).as_deref() == Some("require")
+    }
+
     fn loader_ident(&self, ident: &ast::Ident) -> bool {
         (self.free(ident) && ident.sym == "require") || self.names.contains(&ident.to_id())
     }
@@ -448,7 +483,9 @@ impl Loaders<'_> {
         if let ast::Expr::Ident(i) = crate::patched_builtins::peel(expr) {
             return self.loader_ident(i);
         }
-        member_view(expr).is_some_and(|m| self.key(&m.prop).as_deref() == Some("getBuiltinModule"))
+        member_view(expr).is_some_and(|m| {
+            self.meta_require(m) || self.key(&m.prop).as_deref() == Some("getBuiltinModule")
+        })
     }
 
     fn maker(&self, expr: &ast::Expr) -> bool {
@@ -517,6 +554,19 @@ impl Visit for Loaders<'_> {
     }
 
     fn visit_var_decl(&mut self, declaration: &ast::VarDecl) {
+        for binding in &declaration.decls {
+            if let (ast::Pat::Object(pattern), Some(init)) = (&binding.name, &binding.init)
+                && import_meta(init)
+            {
+                for prop in &pattern.props {
+                    if let Some((key, local)) = pattern_binding(prop, self.constants)
+                        && key == "require"
+                    {
+                        self.names.insert(local.to_id());
+                    }
+                }
+            }
+        }
         if declaration.kind == ast::VarDeclKind::Const {
             for binding in &declaration.decls {
                 if let (ast::Pat::Ident(target), Some(init)) = (&binding.name, &binding.init) {
@@ -542,6 +592,9 @@ struct Scan<'a> {
     constants: &'a BTreeMap<ast::Id, String>,
     loaders: &'a Loaders<'a>,
     called_makers: BTreeSet<swc_common::Span>,
+    /// In a class member: strict code, whose `this` no plain call binds to the
+    /// global object.
+    in_class_member: bool,
 }
 
 impl Scan<'_> {
@@ -589,6 +642,25 @@ impl Scan<'_> {
         self.native_module("http");
         for name in ["Request", "Response", "Headers"] {
             self.add(name);
+        }
+    }
+
+    /// What the member `key` of Bun's module reaches; `None` is a member not
+    /// known here. `pathToFileURL` is node:url's and returns a `URL`.
+    fn bun_member(&mut self, key: Option<&str>) {
+        if key.is_none_or(|key| key == "serve") {
+            self.bun_serve();
+        }
+        if key.is_none_or(|key| key == "pathToFileURL") {
+            self.add("URL");
+        }
+    }
+
+    /// A builtin module of which any member may be read.
+    fn whole_module(&mut self, name: &str) {
+        self.native_module(name);
+        if name == "bun" {
+            self.bun_member(None);
         }
     }
 
@@ -648,7 +720,11 @@ impl Scan<'_> {
                 .filter(|a| a.spread.is_none())
                 .and_then(|a| constant_string(&a.expr, self.constants))
             {
-                self.native_module(&name);
+                self.whole_module(&name);
+                if callee.is_some() {
+                    let name = name.strip_prefix("node:").unwrap_or(&name);
+                    self.out.loaded.insert(name.to_string());
+                }
             } else {
                 self.out.top.insert(RealmTop::DynamicModule);
             }
@@ -659,7 +735,11 @@ impl Scan<'_> {
         }
         match callee {
             Some(callee) if self.loader_or_maker(callee) => self.loader_parts(callee),
-            Some(callee) => callee.visit_with(self),
+            Some(callee) => match member_view(callee) {
+                // `this.process(item)` calls a method; neither object is callable.
+                Some(member) => self.member(member, true),
+                None => callee.visit_with(self),
+            },
             None => {}
         }
         for arg in args {
@@ -723,6 +803,9 @@ impl Scan<'_> {
                 _ => None,
             };
             if let Some(key) = key {
+                if key == "Bun" {
+                    self.bun_member(None);
+                }
                 if read && is_global(&key) {
                     self.out.top.insert(RealmTop::GlobalObjectValue);
                 } else {
@@ -746,6 +829,9 @@ impl Scan<'_> {
             // escape.
             self.primitive_prototypes();
             self.loader_parts(&member.obj);
+        } else if import_meta(&member.obj) && self.loaders.key(&member.prop).is_some() {
+            // `import.meta.url`: the object that carries the loader stays here.
+            self.primitive_prototypes();
         } else if self.bun_global(&member.obj) {
             // `Bun.file`, `Bun.hash`, ...: utilities that birth nothing of
             // node:http. `Bun.serve`, or a key not known here, may serve.
@@ -754,9 +840,7 @@ impl Scan<'_> {
                 ast::MemberProp::Computed(c) => self.static_key(&c.expr),
                 _ => None,
             };
-            if key.as_deref().is_none_or(|key| key == "serve") {
-                self.bun_serve();
-            }
+            self.bun_member(key.as_deref());
             self.primitive_prototypes();
             if let ast::MemberProp::Computed(c) = &member.prop {
                 c.expr.visit_with(self);
@@ -773,34 +857,75 @@ impl Scan<'_> {
     }
 }
 
+impl Scan<'_> {
+    /// `process` / `console` read from a receiver that may be the global object
+    /// (a sloppy `this`, a function's result), and the streams of the console.
+    fn global_member(&mut self, key: &str) {
+        match key {
+            "process" | "console" => self.add(key),
+            "_stdout" | "_stderr" => self.add("process"),
+            _ => {}
+        }
+    }
+}
+
 impl Visit for Scan<'_> {
     fn visit_ts_type(&mut self, _: &ast::TsType) {}
+    fn visit_ts_expr_with_type_args(&mut self, _: &ast::TsExprWithTypeArgs) {}
 
     fn visit_expr(&mut self, expr: &ast::Expr) {
         // Every position that does not let a loader escape visits it through
         // `loader_parts`; reaching it here means it is used as a value.
-        if self.loader_or_maker(expr) {
+        if self.loader_or_maker(expr) || import_meta(expr) {
             self.out.top.insert(RealmTop::DynamicModule);
         }
-        if let ast::Expr::Ident(i) = expr {
-            if self.free(i) {
-                if is_global(&i.sym) {
-                    self.out.top.insert(RealmTop::GlobalObjectValue);
-                } else {
-                    self.add(&i.sym);
-                }
-                // `Bun` read as a value (not a member receiver): its `serve`
-                // can be called through the alias.
-                if &*i.sym == "Bun" {
-                    self.bun_serve();
-                }
+        if let ast::Expr::Ident(i) = expr
+            && self.free(i)
+        {
+            if is_global(&i.sym) {
+                self.out.top.insert(RealmTop::GlobalObjectValue);
+            } else {
+                self.add(&i.sym);
+            }
+            // `Bun` read as a value (not a member receiver): its members
+            // can be called through the alias.
+            if &*i.sym == "Bun" {
+                self.bun_member(None);
             }
         }
         expr.visit_children_with(self);
     }
 
     fn visit_member_expr(&mut self, member: &ast::MemberExpr) {
+        let key = match &member.prop {
+            ast::MemberProp::Ident(i) => Some(i.sym.to_string()),
+            ast::MemberProp::Computed(c) => self.static_key(&c.expr),
+            _ => None,
+        };
+        let class_this = self.in_class_member
+            && matches!(
+                crate::patched_builtins::peel(&member.obj),
+                ast::Expr::This(_)
+            );
+        if let Some(key) = key
+            && !class_this
+        {
+            self.global_member(&key);
+        }
         self.member(member, true);
+    }
+
+    fn visit_class_member(&mut self, member: &ast::ClassMember) {
+        let outer = std::mem::replace(&mut self.in_class_member, true);
+        member.visit_children_with(self);
+        self.in_class_member = outer;
+    }
+
+    fn visit_prop_name(&mut self, name: &ast::PropName) {
+        // The computed key of a class member reads the `this` around the class.
+        let outer = std::mem::replace(&mut self.in_class_member, false);
+        name.visit_children_with(self);
+        self.in_class_member = outer;
     }
 
     fn visit_simple_assign_target(&mut self, target: &ast::SimpleAssignTarget) {
@@ -812,15 +937,17 @@ impl Visit for Scan<'_> {
     }
 
     fn visit_unary_expr(&mut self, expression: &ast::UnaryExpr) {
-        if expression.op == ast::UnaryOp::TypeOf && self.loader_or_maker(&expression.arg) {
+        if expression.op == ast::UnaryOp::TypeOf
+            && (self.loader_or_maker(&expression.arg) || import_meta(&expression.arg))
+        {
             self.loader_parts(&expression.arg);
             return;
         }
-        if expression.op == ast::UnaryOp::Delete {
-            if let ast::Expr::Member(member) = crate::patched_builtins::peel(&expression.arg) {
-                self.member(member, false);
-                return;
-            }
+        if expression.op == ast::UnaryOp::Delete
+            && let Some(member) = crate::patched_builtins::member_of(&expression.arg)
+        {
+            self.member(member, false);
+            return;
         }
         expression.visit_children_with(self);
     }
@@ -836,6 +963,9 @@ impl Visit for Scan<'_> {
                 } else {
                     self.add(&i.sym);
                 }
+                if &*i.sym == "Bun" {
+                    self.bun_member(None);
+                }
             }
         }
         prop.visit_children_with(self);
@@ -850,24 +980,27 @@ impl Visit for Scan<'_> {
         if !import.type_only {
             let source = import.src.value.to_string_lossy();
             self.native_module(&source);
-            // `import { serve } from "bun"`, or the whole module (default or
-            // namespace), reaches `Bun.serve`.
-            if source == "bun"
-                && import.specifiers.iter().any(|specifier| match specifier {
-                    ast::ImportSpecifier::Named(named) => {
-                        !named.is_type_only
-                            && match &named.imported {
-                                Some(ast::ModuleExportName::Ident(i)) => &*i.sym == "serve",
+            // `import { serve } from "bun"`; the default import and the
+            // namespace are the whole module.
+            if source == "bun" {
+                for specifier in &import.specifiers {
+                    match specifier {
+                        ast::ImportSpecifier::Named(named) if named.is_type_only => {}
+                        ast::ImportSpecifier::Named(named) => {
+                            let key = match &named.imported {
+                                Some(ast::ModuleExportName::Ident(i)) => i.sym.to_string(),
                                 Some(ast::ModuleExportName::Str(s)) => {
-                                    s.value.to_string_lossy() == "serve"
+                                    s.value.to_string_lossy().into_owned()
                                 }
-                                None => &*named.local.sym == "serve",
-                            }
+                                None => named.local.sym.to_string(),
+                            };
+                            self.bun_member((key != "default").then_some(key.as_str()));
+                        }
+                        ast::ImportSpecifier::Default(_) | ast::ImportSpecifier::Namespace(_) => {
+                            self.bun_member(None)
+                        }
                     }
-                    ast::ImportSpecifier::Default(_) | ast::ImportSpecifier::Namespace(_) => true,
-                })
-            {
-                self.bun_serve();
+                }
             }
         }
         import.visit_children_with(self);
@@ -876,7 +1009,7 @@ impl Visit for Scan<'_> {
     fn visit_named_export(&mut self, export: &ast::NamedExport) {
         if !export.type_only {
             if let Some(source) = &export.src {
-                self.native_module(&source.value.to_string_lossy());
+                self.whole_module(&source.value.to_string_lossy());
             } else if export.specifiers.iter().any(|s| {
                 matches!(s, ast::ExportSpecifier::Named(ast::ExportNamedSpecifier {
                     orig: ast::ModuleExportName::Ident(i), ..
@@ -891,19 +1024,30 @@ impl Visit for Scan<'_> {
 
     fn visit_export_all(&mut self, export: &ast::ExportAll) {
         if !export.type_only {
-            self.native_module(&export.src.value.to_string_lossy());
+            self.whole_module(&export.src.value.to_string_lossy());
         }
     }
 
     fn visit_export_decl(&mut self, export: &ast::ExportDecl) {
         // `export const req = createRequire(...)`: called in another module.
-        if let ast::Decl::Var(declaration) = &export.decl {
-            if declaration.decls.iter().any(|d| {
-                matches!(&d.name, ast::Pat::Ident(i)
-                    if self.loaders.names.contains(&i.id.to_id()) || self.loaders.makers.contains(&i.id.to_id()))
-            }) {
-                self.out.top.insert(RealmTop::DynamicModule);
-            }
+        if let ast::Decl::Var(declaration) = &export.decl
+            && declaration.decls.iter().any(|d| {
+                let loads = |i: &ast::Ident| {
+                    self.loaders.names.contains(&i.to_id())
+                        || self.loaders.makers.contains(&i.to_id())
+                };
+                match &d.name {
+                    ast::Pat::Ident(i) => loads(&i.id),
+                    ast::Pat::Object(pattern) => pattern
+                        .props
+                        .iter()
+                        .filter_map(|prop| pattern_binding(prop, self.constants))
+                        .any(|(_, i)| loads(i)),
+                    _ => false,
+                }
+            })
+        {
+            self.out.top.insert(RealmTop::DynamicModule);
         }
         export.visit_children_with(self);
     }
@@ -928,7 +1072,14 @@ impl Visit for Scan<'_> {
     fn visit_lit(&mut self, lit: &ast::Lit) {
         match lit {
             ast::Lit::Regex(_) => self.add("RegExp"),
-            ast::Lit::Str(_) => self.add("String"),
+            ast::Lit::Str(s) => {
+                self.add("String");
+                // The key of a computed read may be this string.
+                let text = s.value.to_string_lossy();
+                if matches!(&*text, "_stdout" | "_stderr") {
+                    self.global_member(&text);
+                }
+            }
             ast::Lit::Num(_) => self.add("Number"),
             ast::Lit::Bool(_) => self.add("Boolean"),
             ast::Lit::BigInt(_) => self.add("BigInt"),
@@ -997,10 +1148,21 @@ impl Visit for Scan<'_> {
                 return;
             }
         }
-        if matches!(decl.name, ast::Pat::Array(_)) {
-            if let Some(init) = &decl.init {
-                self.iterables(init);
-            }
+        // `const { url, require } = import.meta`: each property has a binding.
+        if let (ast::Pat::Object(pattern), Some(init)) = (&decl.name, &decl.init)
+            && import_meta(init)
+            && pattern
+                .props
+                .iter()
+                .all(|prop| pattern_binding(prop, self.constants).is_some())
+        {
+            decl.name.visit_with(self);
+            return;
+        }
+        if matches!(decl.name, ast::Pat::Array(_))
+            && let Some(init) = &decl.init
+        {
+            self.iterables(init);
         }
         decl.visit_children_with(self);
     }
@@ -1018,6 +1180,11 @@ impl Visit for Scan<'_> {
 
     fn visit_object_pat(&mut self, pat: &ast::ObjectPat) {
         self.primitive_prototypes();
+        for prop in &pat.props {
+            if let Some((key, _)) = pattern_binding(prop, self.constants) {
+                self.global_member(&key);
+            }
+        }
         pat.visit_children_with(self);
     }
 
@@ -1035,10 +1202,11 @@ impl Visit for Scan<'_> {
         // WorkerNew node as node:worker_threads.Worker (lower/expr_new.rs), so
         // it constructs that cell, and R reaches its prototype chain
         // (EventEmitter) and births through it. No global `Worker` cell exists.
-        if let ast::Expr::Ident(callee) = crate::patched_builtins::peel(&expression.callee) {
-            if self.free(callee) && &*callee.sym == "Worker" {
-                self.add("node:worker_threads.Worker");
-            }
+        if let ast::Expr::Ident(callee) = crate::patched_builtins::peel(&expression.callee)
+            && self.free(callee)
+            && &*callee.sym == "Worker"
+        {
+            self.add("node:worker_threads.Worker");
         }
         expression.visit_children_with(self);
     }

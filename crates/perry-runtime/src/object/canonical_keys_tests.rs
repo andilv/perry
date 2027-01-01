@@ -16,6 +16,7 @@ fn key(name: &str) -> *mut StringHeader {
 
 #[test]
 fn born_layout_uses_owned_keys_after_weak_cache_clear_and_collection() {
+    crate::pheap::scan::test_force_scan();
     let _guard = crate::gc::CopyingNurseryTestGuard::new(0);
     crate::gc::register_runtime_handle_root_scanner_for_tests();
     reset_for_test();
@@ -53,6 +54,7 @@ fn born_layout_uses_owned_keys_after_weak_cache_clear_and_collection() {
 
 #[test]
 fn image_adoption_preserves_shared_prefix_and_gc_layout() {
+    crate::pheap::scan::test_force_scan();
     let _guard = crate::gc::CopyingNurseryTestGuard::new(0);
     crate::gc::register_runtime_handle_root_scanner_for_tests();
     reset_for_test();
@@ -431,19 +433,39 @@ fn batch_prune_orphans_children_before_reusing_ids() {
     // A live child keeps its own identity: its node still validates for
     // exactly its `(backing, count)`, and a reused id never answers for it.
     assert_eq!(
-        validated_node(&table, 2 as *const ArrayHeader, 2, child),
+        validated_node(
+            &table,
+            std::ptr::without_provenance::<ArrayHeader>(2),
+            2,
+            child
+        ),
         Some(child)
     );
     assert_eq!(
-        validated_node(&table, 4 as *const ArrayHeader, 2, sibling),
+        validated_node(
+            &table,
+            std::ptr::without_provenance::<ArrayHeader>(4),
+            2,
+            sibling
+        ),
         Some(sibling)
     );
     assert_eq!(
-        validated_node(&table, 3 as *const ArrayHeader, 2, reused_child),
+        validated_node(
+            &table,
+            std::ptr::without_provenance::<ArrayHeader>(3),
+            2,
+            reused_child
+        ),
         None
     );
     assert_eq!(
-        validated_node(&table, 1 as *const ArrayHeader, 1, reused_parent),
+        validated_node(
+            &table,
+            std::ptr::without_provenance::<ArrayHeader>(1),
+            1,
+            reused_parent
+        ),
         None
     );
     table.free_nodes(&[child, sibling, grandchild, reused_child, reused_parent]);
@@ -462,11 +484,12 @@ fn published_family_allocates_linear_element_slots() {
         const F: usize = 4;
         const N: usize = 128;
         let scope = crate::gc::RuntimeHandleScope::new();
+        let mut held = crate::gc::RootedSlice::new();
         for family in 0..F {
             let names: Vec<String> = (0..N).map(|i| format!("family_{family}_key_{i}")).collect();
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
             let list = canonicalize(&proof, raw_list(&names), N as u32);
-            scope.root_raw_mut_ptr(list.as_ptr());
+            held.push(scope.root_raw_mut_ptr(list.as_ptr()));
             assert_eq!(list.len(), N as u32);
         }
         let slots = with_table_or(0, |t| t.allocated_slots);
@@ -529,7 +552,7 @@ fn published_prefix_survives_object_and_reflection_writers() {
                         )
                     })
                 });
-                assert_prefix(prefix);
+                assert_prefix(prefix.dup());
                 if dictionary {
                     assert!(
                         object.with_mut_ptr(|o| { crate::object::overflow::establish_order(o) })
@@ -544,7 +567,7 @@ fn published_prefix_survives_object_and_reflection_writers() {
                     object.with_mut_ptr(|o| {
                         crate::object::js_object_set_field_by_name(o, k, i as f64)
                     });
-                    assert_prefix(prefix);
+                    assert_prefix(prefix.dup());
                 }
                 let descriptor = scope.root_raw_mut_ptr(crate::object::js_object_alloc(0, 0));
                 for (name, value) in [
@@ -565,22 +588,22 @@ fn published_prefix_survives_object_and_reflection_writers() {
                         );
                     })
                 });
-                assert_prefix(prefix);
+                assert_prefix(prefix.dup());
                 for i in 0..count {
                     let k = key(&format!("prefix_key_{i}"));
                     assert_eq!(
                         object.with_mut_ptr(|o| crate::object::js_object_delete_field(o, k)),
                         1
                     );
-                    assert_prefix(prefix);
+                    assert_prefix(prefix.dup());
                 }
-                let result = object.with_const_ptr(|o| crate::object::js_object_keys(o));
+                let result = object.with_const_ptr(crate::object::js_object_keys);
                 prefix.with_mut_ptr(|a| assert_ne!(result, a));
                 let result = crate::array::js_array_sort_default(result);
                 crate::array::js_array_set(result, 0, JSValue::number(99.0));
                 let result = crate::array::js_array_push(result, JSValue::number(100.0));
                 crate::array::js_array_set_length(result, 0.0);
-                assert_prefix(prefix);
+                assert_prefix(prefix.dup());
                 // The shape is the reflection authority; no descendant
                 // suffix may appear when the prefix is itself published.
                 let prefix_obj = crate::object::js_object_alloc(0, 2);
@@ -629,7 +652,7 @@ fn published_prefix_survives_deletes_and_overflow_appends() {
                 obj.with_mut_ptr(|o| crate::object::js_object_delete_field(o, k)),
                 1
             );
-            assert_prefix(prefix);
+            assert_prefix(prefix.dup());
         }
         assert!(obj.with_const_ptr(|o| crate::object::overflow::has_overflow(o)));
         let target = || {
@@ -641,7 +664,7 @@ fn published_prefix_survives_deletes_and_overflow_appends() {
             let name = format!("k{n}");
             let sso = JSValue::try_short_string(name.as_bytes()).unwrap();
             crate::object::js_object_set_property_key(target(), f64::from_bits(sso.bits()), 1.0);
-            assert_prefix(prefix);
+            assert_prefix(prefix.dup());
             assert_eq!(
                 obj.with_mut_ptr(|o| crate::object::js_object_delete_dynamic(
                     o,
@@ -649,7 +672,7 @@ fn published_prefix_survives_deletes_and_overflow_appends() {
                 )),
                 1
             );
-            assert_prefix(prefix);
+            assert_prefix(prefix.dup());
         }
         obj.with_mut_ptr(|o| {
             assert_eq!(
@@ -740,6 +763,7 @@ fn empty_root_backing_is_shared_weak_and_keeps_live_children() {
 
 #[test]
 fn owned_list_is_published_without_copying_and_keeps_key_facts_after_gc() {
+    crate::pheap::scan::test_force_scan();
     let _guard = crate::gc::CopyingNurseryTestGuard::new(0);
     crate::gc::register_runtime_handle_root_scanner_for_tests();
     reset_for_test();

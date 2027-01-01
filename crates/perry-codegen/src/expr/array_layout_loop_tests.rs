@@ -1,6 +1,6 @@
 //! Semantic inputs ported from the deleted array-region tests.
 use super::class_field_barrier_tests::ir_opts;
-use crate::{compile_module, CompileOptions};
+use crate::{CompileOptions, compile_module};
 use perry_hir::types::Type;
 use perry_hir::{
     BinaryOp, CompareOp, Expr, Function, Module, ModuleInitKind, Param, Stmt, UnaryOp, UpdateOp,
@@ -27,6 +27,7 @@ fn param(id: u32, name: &str, ty: Type) -> Param {
         default: None,
         decorators: Vec::new(),
         is_rest: false,
+        optional: false,
         arguments_object: None,
     }
 }
@@ -175,7 +176,6 @@ fn masked(arr: u32) -> Expr {
 /// Number consumer takes makes it one, and so does the value read in a body
 /// that runs no JS (`const o = a[i & 63]; o.d = i`), where the facts hold
 /// across iterations.
-
 fn check(ir: &str) {
     crate::testing::verify_ir(ir, "array_layout_loops").expect("valid checked lowering");
     for deleted in [
@@ -375,6 +375,8 @@ fn value_numeric_and_property_consumers_share_checked_element_reads() {
 }
 #[test]
 fn const_and_mutable_module_arrays_keep_global_roots_across_allocating_loops() {
+    // Loop polls exist only in the shadow lowering.
+    let _shadow = crate::codegen::helpers::NativeRootsPin::shadow();
     let base = vec![
         Stmt::Let {
             lexical: false,

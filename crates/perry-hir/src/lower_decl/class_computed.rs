@@ -7,7 +7,7 @@ use swc_common::Spanned;
 use swc_ecma_ast as ast;
 
 use crate::ir::*;
-use crate::lower::{lower_expr, LoweringContext};
+use crate::lower::{LoweringContext, lower_expr};
 use crate::types::Type;
 
 /// Build the registration expression for one computed-key class member
@@ -86,7 +86,7 @@ pub(crate) fn prepare_ordered_class_computed_names(
                 byte_end: 0,
                 object: Box::new(Expr::ClassRef(registration_class_name.to_string())),
                 property: name,
-                byte_offset: byte_offset,
+                byte_offset,
             },
         ));
     }

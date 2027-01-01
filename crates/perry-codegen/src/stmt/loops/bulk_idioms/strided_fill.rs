@@ -87,10 +87,10 @@ pub(in crate::stmt::loops) fn match_strided_tagged_fill_loop(
         },
         _ => return None,
     };
-    if let Expr::Integer(v) = &step {
-        if *v <= 0 {
-            return None;
-        }
+    if let Expr::Integer(v) = &step
+        && *v <= 0
+    {
+        return None;
     }
 
     // Body: exactly one store of a non-pointer constant at the counter.
@@ -191,7 +191,7 @@ pub(in crate::stmt::loops) fn lower_strided_tagged_fill_loop(
     ctx.current_block = success_idx;
     let final_counter = ctx.block().sitofp(I64, &result, DOUBLE);
     if let Some(slot) = ctx.locals.get(&matched.counter_id).cloned() {
-        ctx.block().store(DOUBLE, &final_counter, &slot);
+        crate::expr::int_or_miss::store_number(ctx, matched.counter_id, &final_counter, &slot);
     }
     if let Some(slot) = ctx.i32_counter_slots.get(&matched.counter_id).cloned() {
         let final_i32 = ctx.block().trunc(I64, &result, I32);

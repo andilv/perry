@@ -5,7 +5,7 @@ use super::*;
 
 mod utf16_cursor;
 mod utf16_index;
-pub use utf16_cursor::js_string_utf16_unit_at_cursor;
+pub use utf16_cursor::{js_string_utf16_unit_at_cursor, js_string_utf16_unit_from_place};
 #[cfg(test)]
 pub(crate) use utf16_index::test_utf16_index_entries;
 pub(crate) use utf16_index::{prune_dead_utf16_indexes, scan_utf16_index_roots_mut};
@@ -148,7 +148,7 @@ pub(super) fn utf16_boundary_at(s: *const StringHeader, idx: usize) -> Option<(u
 }
 
 #[path = "property_get.rs"]
-mod property_get;
+pub(crate) mod property_get;
 pub use property_get::js_string_index_get_boxed;
 pub(crate) use property_get::string_property_get_canonical;
 
@@ -178,11 +178,17 @@ pub extern "C" fn js_string_index_get(s: *const StringHeader, key: f64) -> f64 {
     // polymorphic index-get (which is fully guarded for every receiver kind,
     // and which routes genuine GC_TYPE_STRING receivers back here, so the
     // `!= GC_TYPE_STRING` gate below is also the recursion breaker).
-    if let Some(h) = unsafe { crate::value::addr_class::try_read_gc_header(s as usize) } {
-        if h.obj_type != crate::gc::GC_TYPE_STRING {
-            return crate::object::js_object_get_index_polymorphic(s as i64, key);
-        }
+    if let Some(h) = unsafe { crate::value::addr_class::try_read_gc_header(s as usize) }
+        && h.obj_type != crate::gc::GC_TYPE_STRING
+    {
+        return crate::object::js_object_get_index_polymorphic(s as i64, key);
     }
+    heap_string_index_get(s, key)
+}
+
+/// `s[key]` of a heap string's own characters.
+pub(crate) fn heap_string_index_get(s: *const StringHeader, key: f64) -> f64 {
+    const UNDEFINED: f64 = f64::from_bits(crate::value::TAG_UNDEFINED);
     let len = unsafe { (*s).utf16_len } as u64;
 
     let idx = match canonical_index_of(key) {
@@ -413,6 +419,45 @@ pub(crate) fn encode_3byte_wtf8(unit: u16) -> [u8; 3] {
         0x80 | ((unit >> 6) & 0x3F) as u8,
         0x80 | (unit & 0x3F) as u8,
     ]
+}
+
+/// The UTF-16 code units of a string value, copied out of the heap; none for
+/// any other value.
+pub(crate) fn code_units(value: f64) -> Vec<u16> {
+    super::with_string_value_bytes(value, |bytes| {
+        let mut units = Vec::with_capacity(bytes.len());
+        if bytes.is_ascii() {
+            units.extend(bytes.iter().map(|&byte| u16::from(byte)));
+            return units;
+        }
+        let mut at = 0;
+        while at < bytes.len() {
+            let (advance, count, point) = crate::string::wtf8_step(bytes, at);
+            match count {
+                0 => {}
+                1 => units.push(point as u16),
+                _ => {
+                    let point = point.wrapping_sub(0x1_0000);
+                    units.push(0xD800 | ((point >> 10) & 0x3FF) as u16);
+                    units.push(0xDC00 | (point & 0x3FF) as u16);
+                }
+            }
+            at += advance;
+        }
+        units
+    })
+    .unwrap_or_default()
+}
+
+/// The string of the one code unit `unit` as a value, as `s[i]` gives it. An
+/// ASCII unit does not allocate.
+pub(crate) fn code_unit_value(unit: u16) -> f64 {
+    match u8::try_from(unit) {
+        Ok(byte) if byte.is_ascii() => {
+            f64::from_bits(crate::value::JSValue::short_string_unchecked(&[byte]).bits())
+        }
+        _ => crate::value::js_nanbox_string(string_from_code_unit(unit) as i64),
+    }
 }
 
 /// Build a fresh string holding exactly one UTF-16 code unit. Lone surrogates

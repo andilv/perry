@@ -15,17 +15,17 @@
 
 use super::generator::*;
 use super::generator_state::{
-    birth_prototype_holder, classify_prototype, default_prototype_bits, owner_ptr,
-    record_birth_shape, shape_held_birth_shape_for, Holder, PROTO_SLOT, STATE_READ,
+    Holder, PROTO_SLOT, STATE_READ, birth_prototype_holder, classify_prototype,
+    default_prototype_bits, owner_ptr, record_birth_shape, shape_held_birth_shape_for,
 };
 use super::*;
-use crate::closure::{js_closure_alloc, ClosureHeader};
+use crate::closure::{ClosureHeader, js_closure_alloc};
 use crate::codegen_abi::LayoutWord;
 use crate::promise::{
-    js_promise_attach_settle_listener, js_promise_new, js_promise_reject, js_promise_resolve,
-    js_value_is_promise, Promise, PromiseState,
+    Promise, PromiseState, js_promise_attach_settle_listener, js_promise_new, js_promise_reject,
+    js_promise_resolve, js_value_is_promise,
 };
-use crate::value::{js_nanbox_get_pointer, js_nanbox_pointer, TAG_UNDEFINED};
+use crate::value::{TAG_UNDEFINED, js_nanbox_get_pointer, js_nanbox_pointer};
 
 /// The intrinsic async-generator brand, carried by all own-key transitions.
 /// Sync generators hold `u64::MAX - 2`.
@@ -511,7 +511,13 @@ fn attach_pending_settle(rec: &Rec<'_>, promise: *mut Promise, out: *mut Promise
     let out = scope.root_raw_mut_ptr(out);
     let completion =
         make_record_wrapper(crate::fn_info!(async_generator_complete_step, 2), rec, &out);
+    let forwarded = out.with_mut_ptr::<Promise, _>(|out| !out.is_null());
     promise.with_mut_ptr(|promise| {
+        // The program holds `out`, never this promise: `out` alone tells
+        // whether anything handles the rejection.
+        if forwarded {
+            crate::promise::js_promise_mark_internally_handled(promise);
+        }
         crate::promise::step_completion::attach_step_completion(promise, completion)
     });
 }

@@ -8,7 +8,7 @@
 //! every definition of one declares its parameters through
 //! [`js_body_params`], so the body ABI is spelled here and nowhere else.
 //! Private typed clones (`$typed_*`, raw-rep parameters) are not JS bodies
-//! and are called by their own emitters. `scripts/check_js_body_call_funnel.py`
+//! and are called by their own emitters. `scripts/check/check_js_body_call_funnel.py`
 //! refuses an indirect call built anywhere else.
 //!
 //! The receiver (`this`) is passed as NaN-boxed bits in an INTEGER register
@@ -18,7 +18,7 @@
 //! body to read.
 
 use crate::block::LlBlock;
-use crate::types::{LlvmType, DOUBLE, I32, I64};
+use crate::types::{DOUBLE, I32, I64, LlvmType};
 
 /// The callee parameter of every JS body definition (`perry_abi::JS_BODY_CALLEE_PARAM`).
 pub(crate) const JS_BODY_CALLEE: &str = "%this_closure";

@@ -96,11 +96,20 @@ pub(crate) unsafe fn call_vtable_method(
         legacy_method_receiver(this),
         args_ptr,
         args_len,
-        param_count,
-        has_synthetic_arguments,
-        has_rest,
+        MethodParams {
+            param_count,
+            has_synthetic_arguments,
+            has_rest,
+        },
         None,
     )
+}
+
+/// The parameters a compiled method declares.
+pub(crate) struct MethodParams {
+    pub(crate) param_count: u32,
+    pub(crate) has_synthetic_arguments: bool,
+    pub(crate) has_rest: bool,
 }
 
 pub(crate) unsafe fn call_vtable_method_with_private_brand(
@@ -108,9 +117,11 @@ pub(crate) unsafe fn call_vtable_method_with_private_brand(
     this: i64,
     args_ptr: *const f64,
     args_len: usize,
-    param_count: u32,
-    has_synthetic_arguments: bool,
-    has_rest: bool,
+    MethodParams {
+        param_count,
+        has_synthetic_arguments,
+        has_rest,
+    }: MethodParams,
     private_brand: f64,
 ) -> f64 {
     call_vtable_method_value(
@@ -118,9 +129,11 @@ pub(crate) unsafe fn call_vtable_method_with_private_brand(
         legacy_method_receiver(this),
         args_ptr,
         args_len,
-        param_count,
-        has_synthetic_arguments,
-        has_rest,
+        MethodParams {
+            param_count,
+            has_synthetic_arguments,
+            has_rest,
+        },
         Some(private_brand),
     )
 }
@@ -144,9 +157,11 @@ pub(crate) unsafe fn call_vtable_method_value(
     this_f64: f64,
     args_ptr: *const f64,
     args_len: usize,
-    param_count: u32,
-    has_synthetic_arguments: bool,
-    has_rest: bool,
+    MethodParams {
+        param_count,
+        has_synthetic_arguments,
+        has_rest,
+    }: MethodParams,
     explicit_private_brand: Option<f64>,
 ) -> f64 {
     // A trailing param that is either the synthesized `arguments` object or a
@@ -175,7 +190,8 @@ pub(crate) unsafe fn call_vtable_method_value(
     // only the tail after the fixed formals, while the second contains every
     // supplied argument. Treating the flags as mutually exclusive bound the
     // first scalar argument directly to `user_rest`.
-    let adjusted_args_storage: Option<Vec<f64>>;
+    // The rest and `arguments` arrays have no other name after this block.
+    let adjusted_args_storage: Option<crate::gc::HeldValues>;
     let (call_args_ptr, call_args_len) = if needs_packed_args {
         let supplied_args: Vec<f64> = (0..args_len)
             .map(|i| arg_or_undefined(args_ptr, args_len, i))
@@ -206,7 +222,7 @@ pub(crate) unsafe fn call_vtable_method_value(
             None
         };
 
-        let mut args = Vec::with_capacity(param_count as usize);
+        let mut args = crate::gc::HeldValues::with_capacity(param_count as usize);
         for i in 0..fixed_params {
             args.push(
                 supplied_arg_handles
@@ -252,7 +268,11 @@ pub(crate) unsafe fn call_vtable_method_value(
         .or_else(|| crate::object::private_evaluation_brand_value(this_f64))
         .unwrap_or_else(|| f64::from_bits(crate::value::TAG_UNDEFINED));
     let derived_super_depth = crate::object::derived_super_binding_len();
-    crate::object::private_lexical_brand_push(private_brand);
+    crate::object::private_lexical_brand_push_for(
+        crate::exception::frame_mark(),
+        private_brand,
+        this_f64,
+    );
     let result = call_fn_with_this_and_args(
         func_ptr,
         this_f64,

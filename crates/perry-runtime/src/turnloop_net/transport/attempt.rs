@@ -9,7 +9,7 @@ use super::*;
 fn attempt_name(c: &TransportCore, link: OwnerLink) -> Name {
     Name::Link {
         route: c.route,
-        cell: link.0,
+        cell: link.as_raw(),
     }
 }
 
@@ -54,7 +54,7 @@ fn emit_attempt(route: u8, link: OwnerLink, kind: u64, addr: SocketAddr, err: Op
     let ip = addr.ip().to_string();
     sink::emit(
         route,
-        NetCompletion::attempt(link.0 as i64, kind, &ip, addr.port(), err).linked(),
+        NetCompletion::attempt(link.as_raw() as i64, kind, &ip, addr.port(), err).linked(),
     );
 }
 
@@ -143,7 +143,7 @@ pub(super) unsafe fn connect_addr(
 ) -> NetResult<()> {
     let name = Name::Link {
         route: c.route,
-        cell: link.0,
+        cell: link.as_raw(),
     };
     let handle = driver
         .tcp_connect(
@@ -186,7 +186,7 @@ pub(super) unsafe fn attempt_next_address(link: OwnerLink) {
             });
             sink::emit(
                 route,
-                NetCompletion::error(link.0 as i64, 0, 0, err, true).linked(),
+                NetCompletion::error(link.as_raw() as i64, 0, 0, err, true).linked(),
             );
             return;
         };
@@ -195,9 +195,12 @@ pub(super) unsafe fn attempt_next_address(link: OwnerLink) {
         let reinitialize = multi && plan.attempt.is_some();
         plan.attempt = Some(addr);
         if multi {
-            emit_attempt(route, link, sink::NET_ATTEMPT_START, addr, None);
+            let allowed = sink::attempt_allowed(route, link.as_raw() as i64, addr, true);
             if !plan_is(link, plan_id) {
                 return;
+            }
+            if !allowed {
+                continue;
             }
         }
         let Some(c) = core_of(link) else {
@@ -274,12 +277,12 @@ pub(super) unsafe fn connect_failed(
 /// Close the pending attempt's handle; its `Closed` starts the next address.
 unsafe fn close_attempt(c: &mut TransportCore, link: OwnerLink) {
     let name = attempt_name(c, link);
-    if let Some(entry) = c.entry.as_mut() {
-        if !entry.closing {
-            entry.closing = true;
-            census::note_submit(OP_CLOSE);
-            let handle = entry.handle;
-            let _ = with_driver(|driver| driver.close(handle, name.token(OP_CLOSE)));
-        }
+    if let Some(entry) = c.entry.as_mut()
+        && !entry.closing
+    {
+        entry.closing = true;
+        census::note_submit(OP_CLOSE);
+        let handle = entry.handle;
+        let _ = with_driver(|driver| driver.close(handle, name.token(OP_CLOSE)));
     }
 }

@@ -10,7 +10,7 @@
 //! chooses this at compile time (`LoweringContext::assign_class_fields`);
 //! `#x` fields and computed keys keep [[Define]], as TypeScript emits them.
 
-use swc_common::{SyntaxContext, DUMMY_SP};
+use swc_common::{DUMMY_SP, SyntaxContext};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
@@ -157,7 +157,9 @@ pub(crate) fn settle_reservations(
     }
     fields.retain(|field| field.origin.is_definition() || order.contains(&field.name));
     fields.sort_by_key(|field| match field.origin {
-        ClassFieldOrigin::Definition | ClassFieldOrigin::Capture => 0,
+        ClassFieldOrigin::Definition
+        | ClassFieldOrigin::Capture
+        | ClassFieldOrigin::ImportedEntry => 0,
         ClassFieldOrigin::Declared => usize::MAX,
         ClassFieldOrigin::ConstructorStore => order
             .iter()

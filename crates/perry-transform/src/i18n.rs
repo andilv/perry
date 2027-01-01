@@ -3,7 +3,7 @@
 //! Walks all HIR modules and replaces string literals in UI component calls
 //! with I18nString nodes that reference the global i18n string table.
 
-use perry_hir::{Expr, Module, Stmt};
+use perry_hir::{Expr, Stmt};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// UI widget constructors whose first argument is a localizable string.
@@ -68,7 +68,7 @@ pub struct I18nStringTable {
 /// Walks every HIR module, finds string literals in UI widget constructor calls,
 /// and replaces them with `Expr::I18nString` referencing the global string table.
 pub fn apply_i18n(
-    modules: &mut BTreeMap<std::path::PathBuf, Module>,
+    modules: &mut perry_hir::ModuleMap,
     config: &I18nConfig,
     translations: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> I18nStringTable {
@@ -133,11 +133,11 @@ pub fn apply_i18n(
     let mut plural_param_map: HashMap<String, String> = HashMap::new();
     for base_key in plural_info.keys() {
         // Find the first {param} in the key
-        if let Some(open) = base_key.find('{') {
-            if let Some(close) = base_key[open..].find('}') {
-                let param = &base_key[open + 1..open + close];
-                plural_param_map.insert(base_key.clone(), param.to_string());
-            }
+        if let Some(open) = base_key.find('{')
+            && let Some(close) = base_key[open..].find('}')
+        {
+            let param = &base_key[open + 1..open + close];
+            plural_param_map.insert(base_key.clone(), param.to_string());
         }
     }
 
@@ -443,15 +443,18 @@ fn collect_keys_from_expr(
             args,
             ..
         } => {
-            if module == "perry/ui" && object.is_none() && is_localizable_widget(method) {
-                if let Some(Expr::String(key)) = args.first() {
-                    register_key(key, key_to_idx, keys);
-                }
+            if module == "perry/ui"
+                && object.is_none()
+                && is_localizable_widget(method)
+                && let Some(Expr::String(key)) = args.first()
+            {
+                register_key(key, key_to_idx, keys);
             }
-            if module == "perry/i18n" && method == "t" {
-                if let Some(Expr::String(key)) = args.first() {
-                    register_key(key, key_to_idx, keys);
-                }
+            if module == "perry/i18n"
+                && method == "t"
+                && let Some(Expr::String(key)) = args.first()
+            {
+                register_key(key, key_to_idx, keys);
             }
             perry_hir::walker::walk_expr_children(expr, &mut |child| {
                 collect_keys_from_expr(child, key_to_idx, keys);
@@ -702,25 +705,25 @@ fn replace_in_expr(
                 module == "perry/ui" && object.is_none() && is_localizable_widget(method);
             let is_i18n_t = module == "perry/i18n" && method == "t";
 
-            if (is_localizable_ui || is_i18n_t) && !args.is_empty() {
-                if let Expr::String(key) = &args[0] {
-                    if let Some(&idx) = key_to_idx.get(key) {
-                        let params = if args.len() > 1 {
-                            extract_params(&args[1], anon_shapes)
-                        } else {
-                            Vec::new()
-                        };
-                        let forms = plural_info.get(key).cloned().unwrap_or_default();
-                        let p_param = plural_param_map.get(key).cloned();
-                        args[0] = Expr::I18nString {
-                            key: key.clone(),
-                            string_idx: idx,
-                            params,
-                            plural_forms: forms,
-                            plural_param: p_param,
-                        };
-                    }
-                }
+            if (is_localizable_ui || is_i18n_t)
+                && !args.is_empty()
+                && let Expr::String(key) = &args[0]
+                && let Some(&idx) = key_to_idx.get(key)
+            {
+                let params = if args.len() > 1 {
+                    extract_params(&args[1], anon_shapes)
+                } else {
+                    Vec::new()
+                };
+                let forms = plural_info.get(key).cloned().unwrap_or_default();
+                let p_param = plural_param_map.get(key).cloned();
+                args[0] = Expr::I18nString {
+                    key: key.clone(),
+                    string_idx: idx,
+                    params,
+                    plural_forms: forms,
+                    plural_param: p_param,
+                };
             }
             perry_hir::walker::walk_expr_children_mut(expr, &mut |child| {
                 replace_in_expr(
@@ -901,7 +904,7 @@ mod tests {
             "setter",
             "computed-member",
         ];
-        let mut module = Module::new("test");
+        let mut module = perry_hir::Module::new("test");
         module.classes.push(class.clone());
         let translations = BTreeMap::from([(
             "en".into(),
@@ -917,7 +920,7 @@ mod tests {
             currencies: HashMap::new(),
         };
 
-        let mut modules = BTreeMap::from([(std::path::PathBuf::from("test"), module)]);
+        let mut modules = perry_hir::ModuleMap::from([(std::path::PathBuf::from("test"), module)]);
         let table = apply_i18n(&mut modules, &config, &translations);
 
         assert_eq!(table.keys, expected);
@@ -1015,6 +1018,7 @@ mod tests {
                 default: Some(t("default")),
                 decorators: Vec::new(),
                 is_rest: false,
+                optional: false,
                 arguments_object: None,
             }],
             return_type: perry_hir::types::Type::Void,

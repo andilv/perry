@@ -2,7 +2,7 @@
 
 use crate::jni_bridge::in_frame;
 use jni::objects::JString;
-use jni::{jni_sig, jni_str, Env};
+use jni::{Env, jni_sig, jni_str};
 
 pub fn language() -> Option<String> {
     in_frame(8, read).and_then(|language| perry_ui::locale::language(&language))
@@ -26,5 +26,5 @@ fn read(env: &mut Env) -> jni::errors::Result<String> {
         )?
         .l()?;
     let language = unsafe { JString::from_raw(env, language.into_raw()) };
-    Ok(language.try_to_string(env)?.into())
+    language.try_to_string(env)
 }

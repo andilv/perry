@@ -1,13 +1,19 @@
 //! Array.prototype methods, on arrays and on array-likes.
 
-use super::calls::{cb_call, maybe_absent, recv_call, to_prim};
-use super::iteration::{entry_pairs, iter_over, WK_ITERATOR, WK_PREFIX};
+use super::calls::{
+    cb_call, cb_call_read, maybe_absent, recv_call, shared_result_to_prim, to_prim,
+};
+use super::iteration::{WK_CONCAT_SPREADABLE, WK_ITERATOR, entry_pairs, iter_over};
 use super::species::species_from;
 use crate::builtins::effects;
 use crate::builtins::*;
+use crate::model::{ArgList, CallSite, NO_NODE, RecordOf};
+use crate::solve::{ConcatItem, IndexCopySrc, index_copy_sabotage};
 
 /// What iterating `t` yields: each index below the length, `undefined` at
-/// a hole (`Model::hole`). It depends on `t` alone: one node per token,
+/// a hole (`Model::hole`), and at any index of an array-like (ArrayIterator
+/// reads each by Get alone, 23.1.5.1; the length anew at every step, so a
+/// shortened Array ends the iteration). It depends on `t` alone: one node per token,
 /// made by the first call that iterates `t`; each call reads it through
 /// its own edge.
 fn arr_iterated(m: &mut Model, t: Tok) -> NodeId {
@@ -21,6 +27,8 @@ fn arr_iterated(m: &mut Model, t: Tok) -> NodeId {
     if m.is_arr(t) {
         let h = m.hole(t);
         m.edge(h, n);
+    } else if !m.typed_array_elements(t) {
+        m.add_prim(n, prim::UNDEF);
     }
     n
 }
@@ -38,19 +46,12 @@ fn arr_iterated(m: &mut Model, t: Tok) -> NodeId {
 /// (`plain_key`: program prototypes' numeric fields; an intrinsic
 /// prototype refuses index adds), all of them its elements here; an
 /// accessor under a numeric name runs through `array_method`'s
-/// `native_index_access`. `concat` makes it one element unless it is
-/// spreadable (IsConcatSpreadable: its `@@isConcatSpreadable`, whose
-/// elements the call already takes).
+/// `native_index_access`. `concat` takes it as an item (`concat_receiver`).
 pub(in crate::builtins) fn array_method_on(m: &mut Model, t: Tok, name: &str, call: CallId) {
     if !m.is_arr(t) {
         non_array_this(m, t, name, call);
     }
     array_method(m, t, Some(name), call);
-    if name == "concat" && !m.is_arr(t) {
-        let out = site_tmpl(m, call, "Array");
-        let ofa = m.field_any(out);
-        m.add_tok(ofa, t);
-    }
 }
 
 /// What `Array.prototype.<name>` does to a receiver `t` that is no array
@@ -73,41 +74,56 @@ fn non_array_this(m: &mut Model, t: Tok, name: &str, call: CallId) {
     let recv = match m.array_like_this.get(&(t, a)) {
         Some(&r) => r,
         None => {
-            // Made once per (receiver, method), whatever the call: its
-            // nodes are this receiver's (NATIVE-RUN), not the call's.
-            let r = m.per_token_nodes(|m| array_like_model(m, t, name));
+            let r = array_like_model(m, t, name);
             m.array_like_this.insert((t, a), r);
             r
         }
     };
     if name == "toString" {
-        let ja = m.atom("join");
-        let jc = recv_call(
-            m,
-            call,
-            t,
-            ja,
-            ThisArg::Tok(t),
-            0,
+        let f = m.node_l("array-like-join");
+        let key = Key::Named(m.atom("join"));
+        let region = m.thrown;
+        m.cons(
             recv,
-            move |m, tg, jc| {
-                let f = m.node_l("array-like-join");
-                m.cons(
-                    tg,
-                    Cons::Load {
-                        key: Key::Named(ja),
-                        dst: f,
-                        region: m.thrown,
-                    },
-                );
-                m.tostring_join_calls.insert(jc);
-                m.cons(f, Cons::Call { call: jc });
+            Cons::Load {
+                key,
+                dst: f,
+                region,
             },
         );
-        let r = m.calls[jc as usize].ret;
-        let ret = m.calls[call as usize].ret;
-        m.edge(r, ret);
+        invoke_join(m, t, f, call);
     }
+}
+
+/// The Invoke of `join` that `Array.prototype.toString` (ECMA-262 23.1.3.36)
+/// makes on its receiver `t` while it runs for `call`: `join` holds what
+/// Get(t, "join") gives. A value that is not callable is no throw there
+/// (`Model::tostring_join_calls`).
+fn invoke_join(m: &mut Model, t: Tok, join: NodeId, call: CallId) {
+    let ja = m.atom("join");
+    let jc = recv_call(m, call, ja, ThisArg::Tok(t), 0, join, |m, tg, jc| {
+        m.tostring_join_calls.insert(jc);
+        m.cons(tg, Cons::Call { call: jc });
+    });
+    let r = m.calls[jc as usize].ret;
+    let ret = m.calls[call as usize].ret;
+    m.edge(r, ret);
+}
+
+/// The program's functions `Array.prototype.toString` finds under `join` on
+/// array `t` (Get(array, "join"), 23.1.3.36 step 2): its own fields, an
+/// accessor's result, and its program prototypes'. The built-in `join` is not
+/// among them: its effects are `array_method_at`'s own, and the runtime
+/// refuses to replace it (`locked_chain_read`). One node per array.
+fn program_join(m: &mut Model, t: Tok) -> NodeId {
+    if let Some(&n) = m.array_program_join.get(&t) {
+        return n;
+    }
+    let n = m.node_l("array-program-join");
+    let join = m.atom("join");
+    m.load_program_key(t, join, n);
+    m.array_program_join.insert(t, n);
+    n
 }
 
 /// The call-free part of `non_array_this` for (`t`, `name`): the index
@@ -185,18 +201,116 @@ fn array_like_model(m: &mut Model, t: Tok, name: &str) -> NodeId {
         proxy_index_access(m, t, recv, name);
     }
     if name == "concat" {
-        let k = Key::Named(m.atom(&format!("{WK_PREFIX}isConcatSpreadable")));
-        let v = m.node_l("array-like-spreadable");
-        m.cons(
-            recv,
-            Cons::Load {
-                key: k,
-                dst: v,
-                region: m.thrown,
-            },
-        );
+        spreadable_get(m, recv);
     }
     recv
+}
+
+/// IsConcatSpreadable step 2 (ECMA-262 23.1.3.2.1): Get(E,
+/// @@isConcatSpreadable) of `concat`'s element `e`, whose getter runs.
+fn spreadable_get(m: &mut Model, e: NodeId) {
+    let key = Key::Named(m.atom(WK_CONCAT_SPREADABLE));
+    let dst = m.node_l("array-like-spreadable");
+    m.cons(
+        e,
+        Cons::Load {
+            key,
+            dst,
+            region: m.thrown,
+        },
+    );
+}
+
+/// Rule R-CONCAT-SPREADABLE: what `concat` does to its argument `a` beside
+/// the elements it takes (ECMA-262 23.1.3.2 step 5): Get of
+/// `@@isConcatSpreadable` (a), and of a spreadable one LengthOfArrayLike
+/// (b.ii: Get `length`, then ToLength) and HasProperty of each index
+/// (b.iv.2), each the program's own operation on the argument's values, as
+/// `array_like_model` makes them for a receiver. They depend on `a` alone:
+/// once per argument node.
+fn concat_operand(m: &mut Model, a: NodeId) {
+    if m.no_concat_get_sabotage
+        || !m
+            .idx_done
+            .insert((a, TOP, a, crate::model::IDX_CONCAT_OPERAND))
+    {
+        return;
+    }
+    spreadable_get(m, a);
+    let key = Key::Named(m.atom("length"));
+    let len = m.node_l("array-like-length");
+    m.cons(
+        a,
+        Cons::Load {
+            key,
+            dst: len,
+            region: m.thrown,
+        },
+    );
+    to_prim(m, len, "array-like length (ToLength)");
+    index_presence(m, a, "concat");
+}
+
+/// Argument `a` of a `concat` as one of its items (ECMA-262 23.1.3.2 step
+/// 5): itself unless it is an Array known spreadable
+/// (`RecordOf::Spreadable`), and what its indices hold (step 5.b.iv.3.a,
+/// `Get(E, ! ToString(𝔽(k)))`), never a method an any-key read could name.
+fn concat_item(m: &mut Model, a: NodeId) -> ConcatItem {
+    if let Some(&item) = m.concat_items.get(&a) {
+        return item;
+    }
+    concat_operand(m, a);
+    let whole = m.node_l("concat-item");
+    let elems = m.node_l("concat-item-elements");
+    let of = RecordOf::Spreadable;
+    m.cons(a, Cons::RecordEntry { dst: whole, of });
+    let key = m.elem_key();
+    let region = m.thrown;
+    m.cons(
+        a,
+        Cons::Load {
+            key,
+            dst: elems,
+            region,
+        },
+    );
+    let item = ConcatItem {
+        given: a,
+        whole,
+        elems,
+    };
+    m.concat_items.insert(a, item);
+    item
+}
+
+/// Receiver `t` of a `concat` as its first item: its elements are `elems`.
+fn concat_receiver(m: &mut Model, t: Tok, elems: NodeId) -> ConcatItem {
+    if let Some(&item) = m.concat_receivers.get(&t) {
+        return item;
+    }
+    let given = m.node_l("concat-this");
+    m.add_tok(given, t);
+    let whole = m.node_l("concat-item");
+    let of = RecordOf::Spreadable;
+    m.cons(given, Cons::RecordEntry { dst: whole, of });
+    let item = ConcatItem {
+        given,
+        whole,
+        elems,
+    };
+    m.concat_receivers.insert(t, item);
+    item
+}
+
+/// Does the array `slice` / `concat` makes at call `c` keep positions
+/// (`solve/index_copy.rs`)? Not where a spread or an unstated list hides
+/// which argument is which.
+fn positional_copy(m: &Model, name: Option<&str>, c: &CallSite) -> bool {
+    m.index_copy_sabotage != index_copy_sabotage::OFF
+        && matches!(name, Some("slice" | "concat"))
+        && c.arg_list == ArgList::Complete
+        && c.spread.is_empty()
+        && c.ordered_spreads.is_empty()
 }
 
 /// HasProperty(O, ! ToString(𝔽(k))) of the receiver `recv` holds, for the
@@ -293,7 +407,6 @@ fn proxy_index_access(m: &mut Model, t: Tok, recv: NodeId, name: &str) {
 /// objects whose writes other units replay).
 fn realm_object_token(m: &Model, t: Tok) -> bool {
     t != TOP
-        && !m.unit_mode
         && matches!(
             m.toks[t as usize],
             TokKind::ObjectProto | TokKind::NativeProto(..) | TokKind::Builtin(_)
@@ -318,7 +431,6 @@ fn index_delete_on_realm_object(m: &mut Model, t: Tok, name: &str) {
     m.map_open(t);
     m.index_slots_merge(t);
     m.mark_hole(t);
-    m.virt_revoke(t, Some(num));
     if matches!(m.toks[t as usize], TokKind::NativeProto(..)) {
         m.reshape(Some(num));
     }
@@ -355,15 +467,15 @@ pub(in crate::builtins) fn array_method(m: &mut Model, t: Tok, name: Option<&str
             m.rest_front_widen(t);
         }
     }
-    if let Some(name) = name {
-        if matches!(members::member(Family::Array, name), Some(Mem::Fn)) {
-            let owner = if matches!(members::member(Family::Object, name), Some(Mem::Fn)) {
-                "Object"
-            } else {
-                "Array"
-            };
-            m.diagnostic_builtin(call, |_| format!("{owner}.prototype.{name}"));
-        }
+    if let Some(name) = name
+        && matches!(members::member(Family::Array, name), Some(Mem::Fn))
+    {
+        let owner = if matches!(members::member(Family::Object, name), Some(Mem::Fn)) {
+            "Object"
+        } else {
+            "Array"
+        };
+        m.diagnostic_builtin(call, |_| format!("{owner}.prototype.{name}"));
     }
 
     // A method that may move the receiver's length (`solve::arr_len`);
@@ -447,12 +559,34 @@ pub(in crate::builtins) fn array_method(m: &mut Model, t: Tok, name: Option<&str
     // [[Get]] and [[Set]] (ECMA-262 23.1.3), hand-modeled or declared: the
     // program's accessors under those keys run.
     m.native_index_access(t, elems);
-    let num = m.prim_src(prim::NUM, "num");
+    array_method_at(m, t, name, call, c, elems, put);
+}
+
+/// A node holding receiver `t`: the last argument of a callback (ECMA-262
+/// 23.1.3.15 step 5.c.ii and its kin), or the receiver relay of a fused fill.
+fn arr_recv(m: &mut Model, t: Tok) -> NodeId {
     let recv = m.node_l("arr-recv");
     m.add_tok(recv, t);
+    recv
+}
+
+/// What array method `name`, run at `call` (`c`) on `t`, does with the
+/// receiver's elements: `elems` is what it reads at the indices, `put` where
+/// it writes them.
+fn array_method_at(
+    m: &mut Model,
+    t: Tok,
+    name: Option<&str>,
+    call: CallId,
+    c: CallSite,
+    elems: NodeId,
+    put: NodeId,
+) {
+    let num = m.prim_src(prim::NUM, "num");
     if crate::rest_elems::fused_fill(m, call) {
         // I32 at rest: the fused fill's own receiver relay (`rest_elems`).
-        m.rest_fill_relays.push(recv);
+        let relay = arr_recv(m, t);
+        m.rest_fill_relays.push(relay);
     }
     let this_arg = |m: &mut Model, i: usize| match c.arg(i) {
         Some(&n) => ThisArg::Node(maybe_absent(m, &c, n)),
@@ -568,7 +702,11 @@ pub(in crate::builtins) fn array_method(m: &mut Model, t: Tok, name: Option<&str
                 matches!(name, Some("slice" | "toReversed" | "with" | "toSpliced")) && m.is_arr(t);
             // `slice` of an Array bears a plain Array (`site_slice_arr`).
             let plain_copy = name == Some("slice") && m.slice_births && dense;
-            let out = if plain_copy {
+            // Rules R-SLICE-POS, R-CONCAT-POS (`solve/index_copy.rs`).
+            let copies_positions = positional_copy(m, name, &c);
+            let out = if copies_positions {
+                site_index_copy(m, call, dense, plain_copy && m.array_reps)
+            } else if plain_copy {
                 site_slice_arr(m, call)
             } else if dense {
                 site_dense_arr(m, call)
@@ -576,13 +714,15 @@ pub(in crate::builtins) fn array_method(m: &mut Model, t: Tok, name: Option<&str
                 site_tmpl(m, call, "Array")
             };
             if dense {
-                let source_holes = m.hole(t);
                 if name == Some("slice") {
+                    let source_holes = m.hole(t);
                     let out_holes = m.hole(out);
                     m.edge(source_holes, out_holes);
                 } else {
+                    // Rule R-GET-ABSENT: each index by Get alone.
+                    let got = m.index_get(t);
                     let out_elems = m.field_any(out);
-                    m.edge(source_holes, out_elems);
+                    m.edge(got, out_elems);
                 }
             }
             // Rule COPY-LEN: `slice()` copies every index below the
@@ -600,29 +740,40 @@ pub(in crate::builtins) fn array_method(m: &mut Model, t: Tok, name: Option<&str
                 species_from(m, out, t, call, None);
             }
             let ofa = m.field_any(out);
+            if copies_positions && name == Some("slice") {
+                let start = c.arg(0).copied();
+                m.index_copy_from(
+                    out,
+                    IndexCopySrc::Slice {
+                        recv: t,
+                        elems,
+                        start,
+                    },
+                );
+            }
+            if name == Some("concat") {
+                // Step 5 on the receiver: an item like the arguments, the
+                // one that may give its elements at every receiver.
+                let recv = concat_receiver(m, t, elems);
+                m.edge(recv.whole, ofa);
+                let mut items = vec![recv];
+                items.extend(c.args.iter().map(|&a| concat_item(m, a)));
+                for item in &items[1..] {
+                    m.edge(item.whole, ofa);
+                    m.edge(item.elems, ofa);
+                }
+                if copies_positions {
+                    m.index_copy_from(out, IndexCopySrc::Concat { items });
+                }
+            }
             m.edge(elems, ofa);
             let added: &[NodeId] = match name {
-                // Array arguments contribute their elements, others themselves.
-                Some("concat") => &c.args,
                 Some("with") => c.args_from(1),
                 Some("toSpliced") => c.args_from(2),
                 _ => &[],
             };
             for &a in added {
                 m.edge(a, ofa);
-                if name == Some("concat") {
-                    // An array operand gives its elements (`Get(E, ToString(k))`),
-                    // never a method an any-key read could name.
-                    let key = m.elem_key();
-                    m.cons(
-                        a,
-                        Cons::Load {
-                            key,
-                            dst: ofa,
-                            region: m.thrown,
-                        },
-                    );
-                }
             }
             if name == Some("flat") {
                 // FlattenIntoArray (ECMA-262 23.1.3.13.1): an element that
@@ -662,21 +813,30 @@ pub(in crate::builtins) fn array_method(m: &mut Model, t: Tok, name: Option<&str
                     },
                 );
             }
+            // SortIndexedProperties with read-through-holes (23.1.3.34 step
+            // 5): each index by Get alone (`index_get`). The comparator never
+            // gets an `undefined` (CompareArrayElements steps 1-3).
             let out = site_tmpl(m, call, "Array");
             let ofa = m.field_any(out);
-            m.edge(elems, ofa);
+            let got = m.index_get(t);
+            m.edge(got, ofa);
             ret_tok(m, call, out);
         }
         // `forEach` is declared, kept here: its declaration passes the
         // callback a Map/Set receiver's key as the second argument
         // (`prim(num) | elems(this)`), an array's is a number. `map` and
         // `filter` run their declarations (`species(this, ...)`).
-        Some("forEach" | "findIndex" | "findLast" | "findLastIndex" | "flatMap") => {
+        Some("forEach" | "flatMap") => {
             let Some(&cb) = c.arg(0) else {
                 return;
             };
             let this = this_arg(m, 1);
-            let r = cb_call(m, call, cb, this, vec![elems, num, recv], ArgList::Complete);
+            // Only `flatMap` keeps what the callback returns; `forEach` drops
+            // it.
+            let read = name == Some("flatMap");
+            let recv = arr_recv(m, t);
+            let args = vec![elems, num, recv];
+            let r = cb_call_read(m, call, cb, this, args, ArgList::Complete, read);
             match name {
                 Some("flatMap") => {
                     let out = site_tmpl(m, call, "Array");
@@ -696,12 +856,7 @@ pub(in crate::builtins) fn array_method(m: &mut Model, t: Tok, name: Option<&str
                     );
                     ret_tok(m, call, out);
                 }
-                Some("findLast") => {
-                    m.edge(elems, c.ret);
-                    ret_prim(m, call, prim::UNDEF);
-                }
-                Some("forEach") => ret_prim(m, call, prim::UNDEF),
-                _ => ret_prim(m, call, prim::NUM),
+                _ => ret_prim(m, call, prim::UNDEF),
             }
         }
         Some("reduce" | "reduceRight") => {
@@ -716,6 +871,7 @@ pub(in crate::builtins) fn array_method(m: &mut Model, t: Tok, name: Option<&str
             if !c.spread.is_empty() {
                 m.edge(elems, acc);
             }
+            let recv = arr_recv(m, t);
             let r = cb_call(
                 m,
                 call,
@@ -738,7 +894,6 @@ pub(in crate::builtins) fn array_method(m: &mut Model, t: Tok, name: Option<&str
             let nested = recv_call(
                 m,
                 call,
-                t,
                 a,
                 ThisArg::Node(elems),
                 2,
@@ -751,16 +906,8 @@ pub(in crate::builtins) fn array_method(m: &mut Model, t: Tok, name: Option<&str
                             call: nested,
                         },
                     );
-                    let r = m.calls[nested as usize].ret;
-                    let why = m.reason("array join (locale element ToString)");
-                    m.cons(
-                        r,
-                        Cons::Implicit {
-                            reason: why,
-                            proto: Protocol::ToPrimitive,
-                            region: m.thrown,
-                        },
-                    );
+                    let why = "array join (locale element ToString)";
+                    shared_result_to_prim(m, nested, why);
                 },
             );
             let params = m.calls[nested as usize].args.clone();
@@ -787,6 +934,10 @@ pub(in crate::builtins) fn array_method(m: &mut Model, t: Tok, name: Option<&str
                 },
             );
             implicit_args(m, call, "join separator", Protocol::ToPrimitive);
+            if array_chain(m, t) {
+                let join = program_join(m, t);
+                invoke_join(m, t, join, call);
+            }
             ret_prim(m, call, prim::STR);
         }
         Some("keys") => {

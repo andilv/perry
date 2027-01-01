@@ -4,7 +4,7 @@
 use anyhow::Result;
 use perry_hir::Expr;
 
-use crate::expr::{nanbox_pointer_inline, FnCtx};
+use crate::expr::{FnCtx, nanbox_pointer_inline};
 use crate::nanbox::double_literal;
 use crate::type_analysis::{is_global_constructor_expr, is_promise_expr};
 use crate::types::{DOUBLE, I64};
@@ -50,8 +50,7 @@ pub(crate) fn try_lower_promise_chain_method(
                         args: inner_args,
                         ..
                     } | Expr::RegionCall { callee: inner_callee, args: inner_args, .. } = object
-                    {
-                        if let Expr::PropertyGet {
+                        && let Expr::PropertyGet {
                             object: inner_object,
                             property: inner_property, .. } = inner_callee.as_ref()
                         {
@@ -125,7 +124,6 @@ pub(crate) fn try_lower_promise_chain_method(
                                 );
                             }
                         }
-                    }
 
                     // #11789 sweep: the promise is held across the handler
                     // closures, each of which allocates.

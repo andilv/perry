@@ -93,7 +93,8 @@ pub fn checked_binding(expr: &Expr) -> Option<LocalId> {
 }
 
 /// The access a guarded read performs: `access` when `expr` is
-/// `Sequence([check(id), access])`, `expr` itself otherwise (repeated, so a
+/// `Sequence([check(id), access])` or `Sequence([LocalGet(id), access])` (the
+/// read of a cell checks by itself), `expr` itself otherwise (repeated, so a
 /// chain of lifted checks is seen through). A check adds only a throw, never a
 /// value, so an analysis that asks what an expression evaluates to (a static
 /// path, a call target) looks through it; an analysis about effects or about
@@ -101,7 +102,9 @@ pub fn checked_binding(expr: &Expr) -> Option<LocalId> {
 pub fn without_checks(mut expr: &Expr) -> &Expr {
     while let Expr::Sequence(parts) = expr {
         match parts.as_slice() {
-            [check, access] if is_read_check(check) => expr = access,
+            [read, access] if is_read_check(read) || matches!(read, Expr::LocalGet(_)) => {
+                expr = access
+            }
             _ => break,
         }
     }
@@ -348,7 +351,7 @@ pub fn for_each_module_stmt_list(module: &Module, f: &mut dyn FnMut(&[Stmt])) {
     }
 }
 
-pub fn for_each_module_expr(module: &Module, f: &mut dyn FnMut(&Expr)) {
+pub fn for_each_module_expr<'a>(module: &'a Module, f: &mut dyn FnMut(&'a Expr)) {
     for_each_stmts_expr(&module.init, f);
     for func in &module.functions {
         for_each_function_expr(func, f);

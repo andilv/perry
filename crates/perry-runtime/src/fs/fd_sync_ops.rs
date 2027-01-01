@@ -1,4 +1,5 @@
 use super::*;
+use crate::fs::stats::StatFields;
 
 use crate::agent_state::fs;
 #[cfg(unix)]
@@ -24,13 +25,10 @@ pub(crate) unsafe fn js_fs_truncate_result(
     } else {
         0
     };
-    match fs::OpenOptions::new()
-        .write(true)
-        .open(crate::agent_state::os_path(path_str.as_path()))
-    {
+    match fs::open_with(fs::OpenOptions::new().write(true), path_str.as_path()) {
         Ok(file) => match file.set_len(len) {
             Ok(()) => Ok(()),
-            Err(err) => Err(fs_error(&err, "ftruncate", &path_str)),
+            Err(err) => Err(fs_error_no_path(&err, "ftruncate")),
         },
         Err(err) => Err(fs_error(&err, "open", &path_str)),
     }
@@ -156,7 +154,7 @@ thread_local! {
 }
 
 /// Flush `file` to storage: `fsync(2)`, or `fdatasync(2)` when `data_only`.
-fn sync_file(file: &fs::File, data_only: bool) -> std::io::Result<()> {
+pub(super) fn sync_file(file: &fs::File, data_only: bool) -> std::io::Result<()> {
     #[cfg(test)]
     if let Some(errno) = SYNC_FAULT_ERRNO.with(|c| c.take()) {
         return Err(std::io::Error::from_raw_os_error(errno));
@@ -323,9 +321,10 @@ pub(crate) fn fstat_stats_value(fd: i32, bigint: bool) -> Result<f64, crate::err
         };
         let file = match file {
             FdEntry::Owned(file) => file,
+            #[cfg(any(unix, windows))]
             FdEntry::Adopted(file) => file,
             FdEntry::Embedded(cursor) => {
-                return Ok(unsafe { embedded_file_stats(cursor.get_ref().len(), bigint) })
+                return Ok(unsafe { embedded_file_stats(cursor.get_ref().len(), bigint) });
             }
         };
         match file.metadata() {
@@ -340,28 +339,36 @@ pub(crate) fn fstat_stats_value(fd: i32, bigint: bool) -> Result<f64, crate::err
                     0o666
                 };
                 let (uid, gid) = metadata_owner_ids(&meta);
-                let nlink = metadata_nlink(&meta);
+                let links = file_links(file, &meta);
                 let (atime, mtime, ctime, birth) = metadata_times_ms(&meta);
                 Ok(unsafe {
                     build_stats_object(
-                        ft.is_file(),
-                        ft.is_dir(),
-                        ft.is_symlink(),
-                        meta.len(),
-                        mode,
-                        uid,
-                        gid,
-                        nlink,
-                        atime,
-                        mtime,
-                        ctime,
-                        birth,
+                        StatFields {
+                            is_file: ft.is_file(),
+                            is_dir: ft.is_dir(),
+                            is_symlink: ft.is_symlink(),
+                            size: meta.len(),
+                            mode,
+                            uid,
+                            gid,
+                            links,
+                            atime_ms: atime,
+                            mtime_ms: mtime,
+                            ctime_ms: ctime,
+                            birthtime_ms: birth,
+                        },
                         bigint,
                         Some(&meta),
                     )
                 })
             }
-            Err(_) => Err(crate::fs::validate::ebadf_error("fstat")),
+            Err(_) => {
+                #[cfg(windows)]
+                if super::fd_ops::is_null_device(file) {
+                    return Ok(crate::fs::stats::null_device_stats(bigint));
+                }
+                Err(crate::fs::validate::ebadf_error("fstat"))
+            }
         }
     })
 }

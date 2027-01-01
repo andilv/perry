@@ -1,4 +1,4 @@
-use perry_hir::{types::Type, CompareOp, Expr, Function, Module, Param, Stmt, UpdateOp};
+use perry_hir::{CompareOp, Expr, Function, Module, Param, Stmt, UpdateOp, types::Type};
 fn ir() -> String {
     let mut m = Module::new("general_byte_scanner");
     let param = |id, name: &str, ty| Param {
@@ -9,6 +9,7 @@ fn ir() -> String {
         default: None,
         decorators: vec![],
         is_rest: false,
+        optional: false,
         arguments_object: None,
     };
     m.functions.push(Function {
@@ -113,7 +114,7 @@ fn admitted_general_byte_result_does_not_use_a_pointer_slot() {
         "byte result did not use an ordinary value slot:\n{result}"
     );
     assert!(
-        !result.contains("store ptr addrspace(1)"),
+        !result.contains("store i64 %xnr.b"),
         "Number-or-undefined was put in a GC pointer slot:\n{result}"
     );
     assert!(
@@ -125,7 +126,7 @@ fn admitted_general_byte_result_does_not_use_a_pointer_slot() {
         .find("\nfor.number_locals_slow.body")
         .expect("erased receiver fallback");
     assert!(
-        ir[slow..].contains("store ptr addrspace(1)"),
+        ir[slow..].contains("store i64 %xnr.b"),
         "lying receivers must retain heap-result roots"
     );
 }

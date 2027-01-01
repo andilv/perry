@@ -16,7 +16,7 @@ pub fn blob_bytes_clone(blob_id: usize) -> Option<Vec<u8>> {
 
 /// Each call creates an independent byte stream over the immutable contents.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_blob_stream(handle: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_blob_stream(handle: f64) -> f64 {
     let _fetch_roots = lifecycle::pin_handles(&[handle]);
     let id = handle_id(handle);
     let bytes = blob_bytes_clone(id).unwrap_or_default();
@@ -79,12 +79,29 @@ pub(crate) fn response_body_stream(resp_id: usize) -> f64 {
     stream.value()
 }
 
+/// The stream `util.inspect` prints for a response's body, without the effect
+/// of a `body` read: a body no one has read yet shows an equivalent stream.
+pub(crate) fn response_body_view(resp_id: usize) -> f64 {
+    let (stream, used) = {
+        let guard = FETCH_RESPONSES.lock().unwrap();
+        match guard.get(&resp_id) {
+            Some(r) if r.body_present => (r.body_stream.or(r.cached_body_stream), r.body_used),
+            _ => return f64::from_bits(TAG_NULL),
+        }
+    };
+    match stream {
+        Some(bits) => crate::streams::RsRef::from_bits(bits).value(),
+        None if used => crate::streams::alloc_read_body_stream().value(),
+        None => crate::streams::alloc_readable_from_bytes(vec![0]).value(),
+    }
+}
+
 /// `response.body` — `ReadableStream | null` per the Web Fetch spec. The
 /// returned handle is a stream-band registry handle (`streams::stream_value`)
 /// so the #1545 runtime machinery answers `typeof`/`instanceof`/method
 /// dispatch; `null` when the response has no body. (#1650)
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_response_body(handle: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_response_body(handle: f64) -> f64 {
     let _fetch_roots = lifecycle::pin_handles(&[handle]);
     response_body_stream(handle_id(handle))
 }
@@ -93,7 +110,7 @@ pub unsafe extern "C" fn js_response_body(handle: f64) -> f64 {
 /// it consumes the body like the other readers; a null body yields an empty
 /// stream.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_response_text_stream(handle: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_response_text_stream(handle: f64) -> f64 {
     let _fetch_roots = lifecycle::pin_handles(&[handle]);
     let resp_id = handle_id(handle);
     let locked = FETCH_RESPONSES
@@ -123,24 +140,30 @@ pub unsafe extern "C" fn js_response_text_stream(handle: f64) -> f64 {
 /// JSON-stringified body and `Content-Type: application/json`, honoring the
 /// optional `init` (#2638): `init.status` (default 200), `init.statusText`
 /// (default "" — Node does NOT derive it from the status code for this
-/// factory) and `init.headers` (a Headers handle; user headers are applied
+/// factory) and `init.headers` (any HeadersInit; user headers are applied
 /// first, then `content-type` defaults to `application/json` only if the init
 /// didn't already set it). The value is passed as NaN-boxed JSValue bits (f64).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_response_static_json(
+pub(crate) unsafe extern "C" fn js_response_static_json(
     value: f64,
     init_status: f64,
     init_status_text_ptr: *const StringHeader,
     headers_handle: f64,
 ) -> f64 {
-    let _fetch_roots = lifecycle::pin_handles(&[value, init_status, headers_handle]);
+    let _fetch_roots = lifecycle::pin_handles(&[value]);
+    // A `toJSON` or a getter of the data can collect, and both are read below it.
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let status_text = scope.root_string_ptr(init_status_text_ptr);
+    let value = scope.root_nanbox_f64(value);
+    // WebIDL converts the init before the data is serialized.
+    let mut headers = headers::headers_store_of_init(headers_handle);
     // `JSON.stringify(data)`, which answers `undefined` for a value with no
     // JSON form.
     unsafe extern "C" {
         fn js_json_stringify_full(value: f64, replacer: f64, spacer: f64) -> i64;
     }
     let undefined = f64::from_bits(TAG_UNDEFINED);
-    let json = js_json_stringify_full(value, undefined, undefined) as u64;
+    let json = js_json_stringify_full(value.get_nanbox_f64(), undefined, undefined) as u64;
     if json == TAG_UNDEFINED {
         throw_fetch_type_error("Value is not JSON serializable");
     }
@@ -150,10 +173,7 @@ pub unsafe extern "C" fn js_response_static_json(
     // status, validates statusText (default "", not the reason phrase), and
     // rejects the always-present JSON body under a null-body status.
     let (status_u16, status_text) =
-        super::response_ctor::response_init(init_status, init_status_text_ptr, true);
-    // Start from any user-provided headers, then add the default content-type
-    // only if the init headers didn't already set one.
-    let mut headers = headers::headers_store_of(headers_handle).unwrap_or_default();
+        super::response_ctor::response_init(init_status, status_text.get_raw_const_ptr(), true);
     if !headers.has("content-type") {
         headers.set("content-type", "application/json");
     }
@@ -168,7 +188,7 @@ pub unsafe extern "C" fn js_response_static_json(
 
 /// Response.redirect(url, status) — static method. Allocates a redirect response.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_response_static_redirect(
+pub(crate) unsafe extern "C" fn js_response_static_redirect(
     url_ptr: *const StringHeader,
     status: f64,
 ) -> f64 {
@@ -191,6 +211,18 @@ pub unsafe extern "C" fn js_response_static_redirect(
         Vec::new(),
         false,
     ))
+}
+
+pub(crate) fn response_body_is_used(resp_id: usize) -> bool {
+    let state = FETCH_RESPONSES.lock().unwrap().get(&resp_id).map(|r| {
+        (
+            r.body_used,
+            r.body_stream.map(crate::streams::RsRef::from_bits),
+        )
+    });
+    state.is_some_and(|(used, stream)| {
+        used || stream.is_some_and(|id| crate::streams::readable_body_state(id).1)
+    })
 }
 
 // ----------------- Request FFI -----------------
@@ -252,16 +284,4 @@ mod storage_tests {
         assert_eq!(retained, 0);
         assert_eq!(consume_response_body(handle_to_f64(id)).unwrap(), expected);
     }
-}
-
-pub(crate) fn response_body_is_used(resp_id: usize) -> bool {
-    let state = FETCH_RESPONSES.lock().unwrap().get(&resp_id).map(|r| {
-        (
-            r.body_used,
-            r.body_stream.map(crate::streams::RsRef::from_bits),
-        )
-    });
-    state.is_some_and(|(used, stream)| {
-        used || stream.is_some_and(|id| crate::streams::readable_body_state(id).1)
-    })
 }

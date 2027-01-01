@@ -91,7 +91,7 @@ fn evacuate(from: *mut u8) -> usize {
     let _trigger_guard = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
     let to = crate::arena::arena_alloc_gc_old(64, 8, GC_TYPE_ARRAY);
     unsafe {
-        set_forwarding_address(header_from_user_ptr(from) as *mut GcHeader, to);
+        set_forwarding_address(header_from_user_ptr(from), to);
     }
     to as usize
 }
@@ -168,8 +168,8 @@ fn prototype_addr_reads_through_a_multi_hop_forwarding_chain() {
     let second = crate::arena::arena_alloc_gc(64, 8, GC_TYPE_ARRAY);
     let final_user = crate::arena::arena_alloc_gc_old(64, 8, GC_TYPE_ARRAY);
     unsafe {
-        set_forwarding_address(header_from_user_ptr(first) as *mut GcHeader, second);
-        set_forwarding_address(header_from_user_ptr(second) as *mut GcHeader, final_user);
+        set_forwarding_address(header_from_user_ptr(first), second);
+        set_forwarding_address(header_from_user_ptr(second), final_user);
     }
 
     let cell = private_cache_cell();
@@ -178,52 +178,6 @@ fn prototype_addr_reads_through_a_multi_hop_forwarding_chain() {
         crate::array::test_memoized_prototype_addr(&cell),
         Some(final_user as usize),
         "every forwarding hop must be followed (#6981)"
-    );
-}
-
-/// DEFENCE 2. The collector must REWRITE the cell, not merely leave it
-/// resolvable — from-space is reset and handed back to the mutator at the end
-/// of the cycle, after which the forwarded bit is gone and healing cannot
-/// recover the address.
-#[test]
-fn prototype_addr_cache_is_rewritten_by_the_collector() {
-    // `array_from` is live across the second `nursery_stand_in` call below
-    // (its own allocation, unguarded on its own), and both from-pointers stay
-    // live across the `evacuate` calls that follow.
-    let _trigger_guard = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-
-    // The from-space objects must exist before the valid-pointer set is built —
-    // that set is what tells the rewrite visitor an address is a real heap
-    // object, exactly as in a real cycle.
-    let array_from = nursery_stand_in();
-    let object_from = nursery_stand_in();
-    let valid_ptrs = build_valid_pointer_set();
-    let array_to = evacuate(array_from);
-    let object_to = evacuate(object_from);
-    let array_cell = private_cache_cell();
-    let object_cell = private_cache_cell();
-    array_cell.set(array_from as usize);
-    object_cell.set(object_from as usize);
-
-    for cell in [&array_cell, &object_cell] {
-        crate::array::test_rewrite_prototype_addr_slot(
-            cell,
-            &mut RuntimeRootVisitor::for_rewrite(&valid_ptrs),
-        );
-    }
-
-    assert_eq!(
-        array_cell.get(),
-        array_to,
-        "a memoized prototype cell must be rewritten by the relocating cycle — \
-         it is a raw address of a movable object, exactly like the other \
-         registered side tables (#6981)"
-    );
-    assert_eq!(
-        object_cell.get(),
-        object_to,
-        "the rewrite is per-cell, so both rows of PROTOTYPE_ADDR_CACHES get it \
-         (#6981)"
     );
 }
 
@@ -251,12 +205,12 @@ fn prototype_addr_cache_scanner_is_registered() {
 /// a scanner that rewrote it would pin a bogus prototype for the whole process.
 #[test]
 fn prototype_addr_cache_scanner_leaves_the_unset_sentinel_alone() {
-    let valid_ptrs = build_valid_pointer_set();
+    let valid_ptrs = ValidPointerSet::new();
     let cell = private_cache_cell();
 
     crate::array::test_rewrite_prototype_addr_slot(
         &cell,
-        &mut RuntimeRootVisitor::for_rewrite(&valid_ptrs),
+        &mut RuntimeRootVisitor::for_mark(&valid_ptrs),
     );
 
     assert_eq!(cell.get(), usize::MAX);

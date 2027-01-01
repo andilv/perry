@@ -1,11 +1,17 @@
 use super::*;
 
+pub(super) fn register_key_agreement<T: Send + Sync + 'static>(state: T) -> f64 {
+    crate::crypto::install_at_birth();
+    let handle = crate::common::register_reclaimable_handle(state);
+    perry_runtime::value::js_nanbox_pointer(handle)
+}
+
 /// The digest a Sign or Verify is created with. One Perry does not implement is
 /// refused as an unknown one.
 unsafe fn stream_digest(algorithm: f64) -> RsaDigestKind {
     perry_runtime::validators::validate_string(algorithm, "algorithm");
-    let digest = js_string_bytes(algorithm.to_bits())
-        .and_then(|algorithm| normalize_sign_algorithm(&algorithm));
+    let digest =
+        js_string_bytes(algorithm.to_bits()).and_then(|algorithm| RsaDigestKind::named(&algorithm));
     digest.unwrap_or_else(|| {
         perry_runtime::fs::validate::throw_type_error_with_code(
             "Invalid digest",
@@ -15,7 +21,7 @@ unsafe fn stream_digest(algorithm: f64) -> RsaDigestKind {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_create_sign(algorithm: f64) -> f64 {
+pub(crate) unsafe extern "C-unwind" fn js_crypto_create_sign(algorithm: f64) -> f64 {
     let alg = stream_digest(algorithm);
     crate::crypto::install_at_birth();
     let handle: Handle = crate::common::register_reclaimable_handle(SignHandle {
@@ -27,7 +33,7 @@ pub unsafe extern "C-unwind" fn js_crypto_create_sign(algorithm: f64) -> f64 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_create_verify(algorithm: f64) -> f64 {
+pub(crate) unsafe extern "C-unwind" fn js_crypto_create_verify(algorithm: f64) -> f64 {
     let alg = stream_digest(algorithm);
     crate::crypto::install_at_birth();
     let handle: Handle = crate::common::register_reclaimable_handle(VerifyHandle {
@@ -39,20 +45,18 @@ pub unsafe extern "C-unwind" fn js_crypto_create_verify(algorithm: f64) -> f64 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_create_ecdh(curve: f64) -> f64 {
+pub(crate) unsafe extern "C-unwind" fn js_crypto_create_ecdh(curve: f64) -> f64 {
     perry_runtime::validators::validate_string(curve, "curve");
     let name = string_from_jsvalue(curve.to_bits()).unwrap_or_default();
     let curve = EcdhCurve::from_ecdh_name(&name).unwrap_or_else(|| throw_invalid_curve());
-    crate::crypto::install_at_birth();
-    let handle: Handle = crate::common::register_reclaimable_handle(EcdhHandle {
+    register_key_agreement(EcdhHandle {
         curve,
         keys: Default::default(),
-    });
-    perry_runtime::value::js_nanbox_pointer(handle as i64)
+    })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_crypto_ecdh_convert_key(
+pub(crate) unsafe extern "C-unwind" fn js_crypto_ecdh_convert_key(
     key_val: f64,
     curve_val: f64,
     input_encoding_val: f64,
@@ -148,10 +152,13 @@ impl EcdhError {
                 &format!("Invalid ECDH format: {}", format_argument(value)),
                 "ERR_CRYPTO_ECDH_INVALID_FORMAT",
             ),
-            Self::Encoding(value) => throw_type_error_with_code(
-                &format!("Unknown encoding: {}", format_argument(value)),
-                "ERR_UNKNOWN_ENCODING",
-            ),
+            Self::Encoding(value) => match name_bytes(value) {
+                Some(name) => throw_unknown_encoding(&name),
+                None => throw_type_error_with_code(
+                    &format!("Unknown encoding: {}", format_argument(value)),
+                    "ERR_UNKNOWN_ENCODING",
+                ),
+            },
             Self::Thrown(error) => perry_runtime::exception::rethrow_caught(error),
             Self::KeyType(value) => perry_runtime::validators::throw_invalid_arg_type(
                 "key",
@@ -180,7 +187,7 @@ impl EcdhError {
 
 /// `value` in the words of Node's `util.format("%s", value)`.
 unsafe fn format_argument(value: f64) -> String {
-    if perry_runtime::string::asymmetric_key_meta(value).is_some() {
+    if perry_runtime::key_object::asymmetric_key_meta(value).is_some() {
         return super::mac::inspected(value);
     }
     let text = if JSValue::from_bits(value.to_bits()).is_any_string() {
@@ -195,7 +202,7 @@ unsafe fn format_argument(value: f64) -> String {
         perry_runtime::builtins::js_util_format(values)
     };
     let text = js_string_bytes(text.to_bits()).unwrap_or_default();
-    String::from_utf8_lossy(&decode_string_bytes_with_tag(&text, EncodingTag(0))).into_owned()
+    String::from_utf8_lossy(&decode_string_bytes_with_tag(&text, EncodingTag::Utf8)).into_owned()
 }
 
 pub(super) fn ecdh_arg(args: &[f64], idx: usize) -> f64 {
@@ -232,21 +239,6 @@ pub(super) unsafe fn ecdh_output_encoding(value: f64) -> Result<Option<EncodingT
         .ok_or(EcdhError::Encoding(value.get_nanbox_f64()))
 }
 
-/// The encoding of a string key. As in Node's `Buffer.from`, anything but a
-/// non-empty string is UTF-8.
-pub(super) unsafe fn ecdh_input_encoding(value: f64) -> Result<EncodingTag, EcdhError> {
-    let Some(name) = name_bytes(value) else {
-        return Ok(EncodingTag(0));
-    };
-    if name.is_empty() || name == b"buffer" {
-        return Ok(EncodingTag(0));
-    }
-    std::str::from_utf8(&name)
-        .ok()
-        .and_then(|name| encoding_tag_from_name(&name.to_ascii_lowercase()))
-        .ok_or(EcdhError::Encoding(value))
-}
-
 unsafe fn ecdh_format_arg(args: &[f64], idx: usize) -> Result<PointFormat, EcdhError> {
     let value = ecdh_arg(args, idx);
     if perry_runtime::value::js_is_truthy(value) == 0 {
@@ -268,7 +260,7 @@ pub(super) unsafe fn ecdh_key_arg(
 ) -> Result<Zeroizing<Vec<u8>>, EcdhError> {
     let value = ecdh_arg(args, idx);
     if let Some(text) = js_string_bytes(value.to_bits()).map(Zeroizing::new) {
-        let tag = ecdh_input_encoding(ecdh_arg(args, encoding))?;
+        let tag = string_argument_encoding(ecdh_arg(args, encoding))?;
         return Ok(Zeroizing::new(decode_string_bytes_with_tag(&text, tag)));
     }
     super::mac::buffer_source_bytes(value)
@@ -295,11 +287,12 @@ unsafe fn signed_bytes(method: &str, args: &[f64]) -> Option<Vec<u8>> {
     if value.is_undefined() || value.is_null() || js_is_function(chunk) {
         return None;
     }
+    perry_runtime::validators::refuse_key_chunk(chunk);
     if let Some(text) = js_string_bytes(value.bits()) {
         let encoding = ecdh_arg(args, 1);
         // `write(chunk, cb)` passes a callback, not an encoding.
         let tag = if js_is_function(encoding) || perry_runtime::value::js_is_truthy(encoding) == 0 {
-            EncodingTag(0)
+            EncodingTag::Utf8
         } else {
             string_from_jsvalue(encoding.to_bits())
                 .and_then(|name| encoding_tag_from_name(&name.to_ascii_lowercase()))
@@ -315,6 +308,8 @@ unsafe fn signed_bytes(method: &str, args: &[f64]) -> Option<Vec<u8>> {
     super::mac::buffer_source_bytes(chunk)
 }
 
+/// # Safety
+/// `args` holds live values of the calling agent.
 pub unsafe fn dispatch_sign(handle: i64, method: &str, args: &[f64]) -> f64 {
     let h = match get_handle_mut::<SignHandle>(handle) {
         Some(h) => h,
@@ -347,15 +342,14 @@ pub unsafe fn dispatch_sign(handle: i64, method: &str, args: &[f64]) -> f64 {
             if method == "write" {
                 js_bool(true)
             } else {
-                perry_runtime::value::js_nanbox_pointer(handle as i64)
+                perry_runtime::value::js_nanbox_pointer(handle)
             }
         }
         "sign" => {
             // Converting the encoding can run program code, which can collect.
             let scope = perry_runtime::gc::RuntimeHandleScope::new();
             let key = scope.root_nanbox_f64(ecdh_arg(args, 0));
-            let output_encoding =
-                ecdh_output_encoding(ecdh_arg(args, 1)).unwrap_or_else(|error| error.throw());
+            let output_encoding = scope.root_nanbox_f64(ecdh_arg(args, 1));
             let options = KeyOptions::read(&key);
             let arg = KeyArg::PRIVATE.named("privateKey");
             let key = PrivateKeyMaterial::from_argument(key.get_nanbox_f64(), arg);
@@ -364,7 +358,16 @@ pub unsafe fn dispatch_sign(handle: i64, method: &str, args: &[f64]) -> f64 {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             let signature = key.sign_digest(h.alg, &h.data.lock().unwrap(), &options);
             match signature {
-                Ok(signature) => signature_output(&signature, output_encoding),
+                Ok(signature) => {
+                    match ecdh_output_encoding(output_encoding.get_nanbox_f64()) {
+                        Ok(encoding) => signature_output(&signature, encoding),
+                        Err(error) => {
+                            // A throw runs no destructor.
+                            drop(signature);
+                            error.throw()
+                        }
+                    }
+                }
                 Err(refusal) => throw_key_refusal(refusal),
             }
         }
@@ -372,25 +375,29 @@ pub unsafe fn dispatch_sign(handle: i64, method: &str, args: &[f64]) -> f64 {
     }
 }
 
-pub unsafe fn dispatch_sign_property(handle: i64, property: &str) -> f64 {
-    let name_bytes: &'static [u8] = match property {
-        "update" => b"update",
-        "write" => b"write",
-        "end" => b"end",
-        "sign" => b"sign",
-        _ => return nanbox_undefined(),
-    };
-    let this_f64 = nanbox_pointer_f64(handle as usize);
-    unsafe extern "C" {
-        fn js_class_method_bind(
-            instance: f64,
-            method_name_ptr: *const u8,
-            method_name_len: usize,
-        ) -> f64;
+pub fn dispatch_sign_property(handle: i64, property: &str) -> f64 {
+    unsafe {
+        let name_bytes: &'static [u8] = match property {
+            "update" => b"update",
+            "write" => b"write",
+            "end" => b"end",
+            "sign" => b"sign",
+            _ => return nanbox_undefined(),
+        };
+        let this_f64 = nanbox_pointer_f64(handle as usize);
+        unsafe extern "C" {
+            fn js_class_method_bind(
+                instance: f64,
+                method_name_ptr: *const u8,
+                method_name_len: usize,
+            ) -> f64;
+        }
+        js_class_method_bind(this_f64, name_bytes.as_ptr(), name_bytes.len())
     }
-    js_class_method_bind(this_f64, name_bytes.as_ptr(), name_bytes.len())
 }
 
+/// # Safety
+/// `args` holds live values of the calling agent.
 pub unsafe fn dispatch_ecdh(handle: i64, method: &str, args: &[f64]) -> f64 {
     ecdh_call(handle, method, args)
         .and_then(|result| result.into_value())
@@ -448,10 +455,10 @@ unsafe fn ecdh_call(handle: i64, method: &str, args: &[f64]) -> Result<EcdhResul
         }
         "computeSecret" | "dhComputeSecret" => {
             let bytes = ecdh_key_arg(args, 0, 1)?;
-            if let Some(private) = keys.private.as_deref() {
-                if curve.public_point(private) != keys.public {
-                    return Err(EcdhError::KeyPair);
-                }
+            if let Some(private) = keys.private.as_deref()
+                && curve.public_point(private) != keys.public
+            {
+                return Err(EcdhError::KeyPair);
             }
             let peer = curve.parse_point(&bytes).ok_or(EcdhError::PeerKey)?;
             // No key, or a peer at infinity.
@@ -466,32 +473,36 @@ unsafe fn ecdh_call(handle: i64, method: &str, args: &[f64]) -> Result<EcdhResul
     }
 }
 
-pub unsafe fn dispatch_ecdh_property(handle: i64, property: &str) -> f64 {
-    let name_bytes: &'static [u8] = match property {
-        "generateKeys" => b"generateKeys",
-        "getPublicKey" => b"getPublicKey",
-        "getPrivateKey" => b"dhGetPrivateKey",
-        "setPrivateKey" => b"setPrivateKey",
-        // #1368: Node deprecated ECDH.setPublicKey (DEP0031) and exposes it
-        // via a `deprecate()` wrapper, so its `.name` is "deprecated".
-        // `dispatch_ecdh` accepts "deprecated" as a setPublicKey alias so a
-        // captured-then-called `const f = ecdh.setPublicKey; f(...)` still
-        // dispatches. (DH's setPublicKey is NOT deprecated — keeps its name.)
-        "setPublicKey" => b"deprecated",
-        "computeSecret" => b"dhComputeSecret",
-        _ => return nanbox_undefined(),
-    };
-    let this_f64 = nanbox_pointer_f64(handle as usize);
-    unsafe extern "C" {
-        fn js_class_method_bind(
-            instance: f64,
-            method_name_ptr: *const u8,
-            method_name_len: usize,
-        ) -> f64;
+pub fn dispatch_ecdh_property(handle: i64, property: &str) -> f64 {
+    unsafe {
+        let name_bytes: &'static [u8] = match property {
+            "generateKeys" => b"generateKeys",
+            "getPublicKey" => b"getPublicKey",
+            "getPrivateKey" => b"dhGetPrivateKey",
+            "setPrivateKey" => b"setPrivateKey",
+            // #1368: Node deprecated ECDH.setPublicKey (DEP0031) and exposes it
+            // via a `deprecate()` wrapper, so its `.name` is "deprecated".
+            // `dispatch_ecdh` accepts "deprecated" as a setPublicKey alias so a
+            // captured-then-called `const f = ecdh.setPublicKey; f(...)` still
+            // dispatches. (DH's setPublicKey is NOT deprecated — keeps its name.)
+            "setPublicKey" => b"deprecated",
+            "computeSecret" => b"dhComputeSecret",
+            _ => return nanbox_undefined(),
+        };
+        let this_f64 = nanbox_pointer_f64(handle as usize);
+        unsafe extern "C" {
+            fn js_class_method_bind(
+                instance: f64,
+                method_name_ptr: *const u8,
+                method_name_len: usize,
+            ) -> f64;
+        }
+        js_class_method_bind(this_f64, name_bytes.as_ptr(), name_bytes.len())
     }
-    js_class_method_bind(this_f64, name_bytes.as_ptr(), name_bytes.len())
 }
 
+/// # Safety
+/// `args` holds live values of the calling agent.
 pub unsafe fn dispatch_verify(handle: i64, method: &str, args: &[f64]) -> f64 {
     let h = match get_handle_mut::<VerifyHandle>(handle) {
         Some(h) => h,
@@ -521,28 +532,26 @@ pub unsafe fn dispatch_verify(handle: i64, method: &str, args: &[f64]) -> f64 {
             if method == "write" {
                 js_bool(true)
             } else {
-                perry_runtime::value::js_nanbox_pointer(handle as i64)
+                perry_runtime::value::js_nanbox_pointer(handle)
             }
         }
-        "verify" if args.len() >= 2 => {
+        "verify" => {
             // Reading a key option can run a getter, which can collect.
             let scope = perry_runtime::gc::RuntimeHandleScope::new();
-            let key = scope.root_nanbox_f64(args[0]);
-            let signature = scope.root_nanbox_f64(args[1]);
+            let key = scope.root_nanbox_f64(ecdh_arg(args, 0));
+            let signature = scope.root_nanbox_f64(ecdh_arg(args, 1));
             let encoding = scope.root_nanbox_f64(ecdh_arg(args, 2));
             let options = KeyOptions::read(&key);
-            let key = PublicKeyMaterial::from_argument(key.get_nanbox_f64(), KeyArg::PUBLIC);
+            let check = || check_bytes_argument(signature.get_nanbox_f64(), "signature");
+            let key = key.get_nanbox_f64();
+            let key = PublicKeyMaterial::from_argument_after(key, KeyArg::PUBLIC, check);
             let signature = signature.get_nanbox_f64();
-            if !is_byte_source(signature) {
-                drop(key);
-                throw_not_bytes(signature, "signature");
-            }
             // Node applies `signatureEncoding` only to string signatures.
             // Buffer inputs keep their bytes and ignore even an invalid third
             // argument. A string with no encoding defaults to UTF-8.
             let sig_bytes = if let Some(signature) = js_string_bytes(signature.to_bits()) {
                 let encoding = encoding_tag_from_arg(Some(encoding.get_nanbox_f64()))
-                    .unwrap_or(EncodingTag(0));
+                    .unwrap_or(EncodingTag::Utf8);
                 decode_string_bytes_with_tag(&signature, encoding)
             } else {
                 argument_bytes(signature)
@@ -557,28 +566,31 @@ pub unsafe fn dispatch_verify(handle: i64, method: &str, args: &[f64]) -> f64 {
     }
 }
 
-pub unsafe fn dispatch_verify_property(handle: i64, property: &str) -> f64 {
-    let name_bytes: &'static [u8] = match property {
-        "update" => b"update",
-        "write" => b"write",
-        "end" => b"end",
-        "verify" => b"verify",
-        _ => return nanbox_undefined(),
-    };
-    let this_f64 = nanbox_pointer_f64(handle as usize);
-    unsafe extern "C" {
-        fn js_class_method_bind(
-            instance: f64,
-            method_name_ptr: *const u8,
-            method_name_len: usize,
-        ) -> f64;
+pub fn dispatch_verify_property(handle: i64, property: &str) -> f64 {
+    unsafe {
+        let name_bytes: &'static [u8] = match property {
+            "update" => b"update",
+            "write" => b"write",
+            "end" => b"end",
+            "verify" => b"verify",
+            _ => return nanbox_undefined(),
+        };
+        let this_f64 = nanbox_pointer_f64(handle as usize);
+        unsafe extern "C" {
+            fn js_class_method_bind(
+                instance: f64,
+                method_name_ptr: *const u8,
+                method_name_len: usize,
+            ) -> f64;
+        }
+        js_class_method_bind(this_f64, name_bytes.as_ptr(), name_bytes.len())
     }
-    js_class_method_bind(this_f64, name_bytes.as_ptr(), name_bytes.len())
 }
 
 #[cfg(test)]
 mod statics2_tests {
     use super::*;
+
     #[test]
     fn statics2_convert_key_invalid_point_throws() {
         unsafe {

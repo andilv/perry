@@ -41,7 +41,7 @@ pub extern "C" fn js_new_target_value() -> f64 {
 
 mod compiled_function;
 pub(crate) use compiled_function::{
-    forget_birth_record_of_class, ordinary_compiled_function_has_instance, OrdinaryInstanceof,
+    OrdinaryInstanceof, forget_birth_record_of_class, ordinary_compiled_function_has_instance,
 };
 mod builtin;
 pub(crate) use builtin::construct_stream_family;
@@ -49,6 +49,7 @@ pub(in crate::object) use builtin::{
     web_text_construct, web_url_construct, web_webcrypto_construct, web_webfetch_construct,
 };
 mod collections;
+pub(crate) use collections::construct as construct_collection;
 mod native_receiver;
 mod rooted_arguments;
 pub(crate) use rooted_arguments::construct_rooted_arguments;
@@ -64,6 +65,10 @@ pub(crate) use nm_ctors::{
 /// Issue #838 followup (b): construct an instance from a function value.
 /// Function prototype methods live on the function's actual prototype,
 /// which is also the fresh instance's recorded prototype.
+///
+/// # Safety
+/// `func_value` must be a live JavaScript value, and `args_ptr` must point to `args_len`
+/// live values.
 #[unsafe(no_mangle)]
 // This is a generated-code boundary whose TypeError paths unwind to the
 // caller's JavaScript catch landing pad. A plain `extern "C"` installs an
@@ -124,6 +129,9 @@ pub(super) unsafe fn construct_function_impl(
     ) {
         return value;
     }
+    if let Some(result) = class_direct::construct(func_value, args_ptr, args_len, site) {
+        return result;
+    }
     // #10507: an ordinary compiled function is none of the exotic callees
     // below — a fact of its body, read once from its info. Decided first: a
     // builtin constructor is no compiled body (`FN_COMPILED_BODY` is codegen's)
@@ -160,6 +168,7 @@ pub(super) unsafe fn construct_function_impl(
     // its class: decided first, one closure probe, before the exotic arms.
     if let Some(class_cid) = constructor_class_ref_id(func_value) {
         let entry = site::resolved_site_constructor(site, u64::MAX - 1, class_cid);
+        class_direct::admit(site, class_cid, entry);
         return construct_registered_class_ref_entry(
             class_cid, class_cid, func_value, args_ptr, args_len, entry,
         );
@@ -177,6 +186,9 @@ pub(super) unsafe fn construct_function_impl(
             capture_slot,
         );
     }
+    super::super::global_this::refuse_function_kind_constructor(
+        crate::value::js_nanbox_get_pointer(func_value) as usize,
+    );
     // `new <primitive>()` is a TypeError — a primitive is never a constructor
     // (`new undefined()`, `new 5n()`, `new "s"()`, `new true()`). Checked via
     // the unambiguous NaN-box tags only (NOT `is_number`, whose f64 range
@@ -226,6 +238,9 @@ pub(super) unsafe fn construct_function_impl(
     // the callee is a proxy statically (e.g. `new record.proxy()`). newTarget
     // for a plain `new` is the constructor being invoked — the proxy itself.
     if crate::proxy_hooks::proxy_is_proxy(func_value) == 1 {
+        if !crate::proxy_hooks::proxy_is_constructor(func_value) {
+            throw_named_not_constructor(callee_text);
+        }
         let arr = crate::array::js_array_alloc(0);
         let mut a = arr;
         if !args_ptr.is_null() {
@@ -248,6 +263,18 @@ pub(super) unsafe fn construct_function_impl(
         super::super::object_ops::throw_object_type_error(b"is not a constructor");
     }
     if let Some((module, method)) = bound_native_callable_module_and_method(func_value) {
+        // `[[Construct]]` of a native function value is the twin of its call:
+        // the constructors below are reached through provider pointers, which
+        // the effects table cannot follow, and may create a native handle.
+        let callee =
+            crate::value::js_nanbox_get_pointer(func_value) as *const crate::closure::ClosureHeader;
+        crate::gc::value_call_point(callee, crate::closure::JsThis::UNDEFINED, || -> &[f64] {
+            if args_ptr.is_null() {
+                &[]
+            } else {
+                std::slice::from_raw_parts(args_ptr, args_len)
+            }
+        });
         // Native constructors and ordinary exports share the bound-method
         // trampoline. Consult the export metadata before falling through to
         // generic closure construction; some lower-case JavaScript wrappers
@@ -261,12 +288,11 @@ pub(super) unsafe fn construct_function_impl(
         {
             return value;
         }
-        if module == "perf_hooks" {
-            if let Some(result) =
+        if module == "perf_hooks"
+            && let Some(result) =
                 crate::perf_hook_slots::construct_perf_hooks_class(&method, args_ptr, args_len)
-            {
-                return result;
-            }
+        {
+            return result;
         }
         if module == "perf_histogram"
             && matches!(method.as_str(), "RecordableHistogram" | "ELDHistogram")
@@ -281,10 +307,11 @@ pub(super) unsafe fn construct_function_impl(
         {
             let ptr =
                 crate::value::JS_NATIVE_SQLITE_DISPATCH.load(std::sync::atomic::Ordering::SeqCst);
-            if !ptr.is_null() {
-                let dispatch: crate::value::JsNativeSqliteDispatchFn = std::mem::transmute(ptr);
-                return dispatch(method.as_ptr(), method.len(), args_ptr, args_len, 1);
+            if ptr.is_null() {
+                return crate::object::native_module_dispatch::missing_provider(&module, &method);
             }
+            let dispatch: crate::value::JsNativeSqliteDispatchFn = std::mem::transmute(ptr);
+            return dispatch(method.as_ptr(), method.len(), args_ptr, args_len, 1);
         }
         // Devirt phase 2: node-module-namespaced constructors (tty/fs/vm/tls/
         // wasi/readline/repl/stream) dispatch through the per-module ctor
@@ -292,10 +319,10 @@ pub(super) unsafe fn construct_function_impl(
         // unimported module's constructors are referenced only via that install
         // symbol, so they dead-strip. `None` falls through to the dynamic-
         // dispatch ctors below (http/events/zlib) and the global-name match.
-        if let Some(ctor) = crate::object::nm_ctor_lookup(&module) {
-            if let Some(result) = ctor(&module, &method, args_ptr, args_len) {
-                return result;
-            }
+        if let Some(ctor) = crate::object::nm_ctor_lookup(&module)
+            && let Some(result) = ctor(&module, &method, args_ptr, args_len)
+        {
+            return result;
         }
         // #4904: `new http.Agent(opts)` / `new http.ClientRequest(opts)` /
         // `new http.IncomingMessage(socket)` / `new http.ServerResponse(req)`
@@ -318,24 +345,25 @@ pub(super) unsafe fn construct_function_impl(
         {
             let ptr =
                 crate::value::JS_NATIVE_HTTP_DISPATCH.load(std::sync::atomic::Ordering::SeqCst);
-            if !ptr.is_null() {
-                let dispatch: unsafe extern "C" fn(
-                    *const u8,
-                    usize,
-                    *const u8,
-                    usize,
-                    *const f64,
-                    usize,
-                ) -> f64 = std::mem::transmute(ptr);
-                return dispatch(
-                    module.as_ptr(),
-                    module.len(),
-                    method.as_ptr(),
-                    method.len(),
-                    args_ptr,
-                    args_len,
-                );
+            if ptr.is_null() {
+                return crate::object::native_module_dispatch::missing_provider(&module, &method);
             }
+            let dispatch: unsafe extern "C" fn(
+                *const u8,
+                usize,
+                *const u8,
+                usize,
+                *const f64,
+                usize,
+            ) -> f64 = std::mem::transmute(ptr);
+            return dispatch(
+                module.as_ptr(),
+                module.len(),
+                method.as_ptr(),
+                method.len(),
+                args_ptr,
+                args_len,
+            );
         }
         // `new <bound async_hooks.AsyncLocalStorage>()` / `<...AsyncResource>()`.
         // Next.js stores the native ctor on `globalThis.AsyncLocalStorage` and
@@ -392,11 +420,12 @@ pub(super) unsafe fn construct_function_impl(
         {
             let ptr =
                 crate::value::JS_NATIVE_ZLIB_DISPATCH.load(std::sync::atomic::Ordering::SeqCst);
-            if !ptr.is_null() {
-                let dispatch: unsafe extern "C" fn(*const u8, usize, *const f64, usize) -> f64 =
-                    std::mem::transmute(ptr);
-                return dispatch(method.as_ptr(), method.len(), args_ptr, args_len);
+            if ptr.is_null() {
+                return crate::object::native_module_dispatch::missing_provider(&module, &method);
             }
+            let dispatch: unsafe extern "C" fn(*const u8, usize, *const f64, usize) -> f64 =
+                std::mem::transmute(ptr);
+            return dispatch(method.as_ptr(), method.len(), args_ptr, args_len);
         }
     }
 
@@ -410,7 +439,7 @@ pub(super) unsafe fn construct_function_impl(
         );
     }
     #[cfg(feature = "dyn-eval")]
-    if let Some(value) = crate::dyn_eval::construct_derived_default(
+    if let Some(value) = crate::dyn_eval_hooks::construct_derived(
         func_value,
         raw_args(args_ptr, args_len),
         func_value,
@@ -496,7 +525,10 @@ unsafe fn raw_args<'a>(args_ptr: *const f64, args_len: usize) -> &'a [f64] {
 /// `args_array` is a NaN-boxed Array JSValue (POINTER_TAG). A null/0 handle is
 /// treated as an empty argument list.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_new_function_construct_apply(func_value: f64, args_array: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_new_function_construct_apply(
+    func_value: f64,
+    args_array: f64,
+) -> f64 {
     js_new_function_construct_apply_text(func_value, args_array, std::ptr::null())
 }
 
@@ -546,7 +578,7 @@ unsafe fn construct_apply_text_impl(
         );
     }
     let len = crate::array::js_array_length(arr_ptr) as usize;
-    let mut buf: Vec<f64> = Vec::with_capacity(len);
+    let mut buf: crate::gc::HeldValues = crate::gc::HeldValues::with_capacity(len);
     for i in 0..len {
         let v = crate::array::js_array_get(arr_ptr, i as u32);
         buf.push(f64::from_bits(v.bits()));
@@ -744,19 +776,16 @@ pub(crate) unsafe fn unwrap_bound_construct_chain(
     args_ptr: *const f64,
     args_len: usize,
     new_target: f64,
-) -> Option<(f64, Vec<f64>, f64)> {
+) -> Option<(f64, crate::gc::HeldValues, f64)> {
     let mut cur = func_value;
     let mut nt = new_target;
     let mut unwrapped = false;
-    let mut args: Vec<f64> = if args_ptr.is_null() {
-        Vec::new()
+    let mut args: crate::gc::HeldValues = if args_ptr.is_null() {
+        crate::gc::HeldValues::new()
     } else {
-        std::slice::from_raw_parts(args_ptr, args_len).to_vec()
+        crate::gc::HeldValues::from(std::slice::from_raw_parts(args_ptr, args_len))
     };
-    loop {
-        let Some(ptr) = bound_function_target_ptr(cur) else {
-            break;
-        };
+    while let Some(ptr) = bound_function_target_ptr(cur) {
         unwrapped = true;
         let target = crate::closure::js_closure_get_capture_f64(ptr, 0);
         if nt.to_bits() == cur.to_bits() {
@@ -764,8 +793,8 @@ pub(crate) unsafe fn unwrap_bound_construct_chain(
         }
         let bound_args = crate::closure::bound_function_args(ptr);
         if !bound_args.is_empty() {
-            let mut prefix = Vec::with_capacity(bound_args.len() + args.len());
-            prefix.extend_from_slice(bound_args);
+            let mut prefix = crate::gc::HeldValues::with_capacity(bound_args.len() + args.len());
+            prefix.extend(bound_args.iter().copied());
             prefix.extend(args);
             args = prefix;
         }
@@ -783,7 +812,7 @@ fn class_object_class_id(value: f64) -> Option<u32> {
         return None;
     }
     let obj = crate::value::JSValue::from_bits(value.to_bits()).as_pointer::<ObjectHeader>();
-    let class_id = js_object_get_class_id(obj);
+    let class_id = crate::object::object_member_class_id(obj);
     if class_id != 0 && is_class_id_registered(class_id) {
         Some(class_id)
     } else {
@@ -797,8 +826,9 @@ fn new_target_class_id(new_target: f64) -> Option<u32> {
 
 include!("construct/class_return.rs");
 include!("construct/class_object.rs");
+mod class_direct;
 mod site;
-pub use site::{js_class_value_super_construct_site, js_new_function_construct_site};
+pub(crate) use site::js_class_value_super_construct_site;
 include!("construct/promise_subclass.rs");
 
 unsafe fn construct_registered_class_ref(
@@ -830,8 +860,13 @@ unsafe fn construct_registered_class_ref_entry(
     // Proxy newTarget's `prototype` get runs JS, and the birth allocates. The
     // caller's buffer is read here and never again.
     let scope = crate::gc::RuntimeHandleScope::new();
+    let _buffer = unsafe { scope.hold_buffer(args_ptr, args_len) };
     let args = scope.root_args_raw(args_ptr, args_len);
     let new_target_root = scope.root_nanbox_f64(new_target);
+    if target_cid == instance_cid && crate::promise::subclass::constructs_directly(new_target) {
+        return crate::promise::subclass::construct(new_target_root.get_nanbox_f64(), args.at(0));
+    }
+    let new_target = new_target_root.get_nanbox_f64();
     // GetPrototypeFromConstructor(newTarget) (ECMA-262 10.1.13) for a
     // newTarget that is no class (`Reflect.construct(C, [], function F() {})`):
     // the instance's [[Prototype]] is `F.prototype`, read before the birth
@@ -887,39 +922,48 @@ unsafe fn construct_registered_class_ref_entry(
             )
         });
     }
-    let inst: *mut ObjectHeader = inst_handle.get_raw_mut_ptr();
-    let new_target = new_target_root.get_nanbox_f64();
-    let prev_new_target = crate::object::js_new_target_get();
-    let prev_new_target_handle = scope.root_new_target_save(prev_new_target);
+    run_class_constructor(&scope, &new_target_root, &inst_handle, |inst| {
+        // Nothing between here and the replay can collect.
+        let replay_args = args.to_vec();
+        super::super::class_constructors::construct_registered_class_resolved(
+            target_cid,
+            inst,
+            replay_args.as_ptr(),
+            replay_args.len(),
+            entry,
+        )
+    })
+}
+
+/// Run the constructor `body` on `instance` with both new.target cells set to
+/// `new_target`, and answer the object that `new` gives.
+#[inline(always)]
+unsafe fn run_class_constructor(
+    scope: &crate::gc::RuntimeHandleScope,
+    new_target: &crate::gc::RuntimeHandle<'_>,
+    instance: &crate::gc::RuntimeHandle<'_>,
+    body: impl FnOnce(*mut ObjectHeader) -> f64,
+) -> f64 {
+    let new_target = new_target.get_nanbox_f64();
+    let old_target = scope.root_new_target_save(crate::object::js_new_target_get());
     crate::object::js_new_target_set(new_target);
-    let prev_current_new_target =
-        CURRENT_NEW_TARGET.with(|value| value.replace(new_target.to_bits()));
-    let prev_current_new_target_handle = scope.root_nanbox_u64(prev_current_new_target);
-    // Nothing between here and the replay can collect.
-    let replay_args = args.to_vec();
-    let ctor_result = super::super::class_constructors::construct_registered_class_resolved(
-        target_cid,
-        inst,
-        replay_args.as_ptr(),
-        replay_args.len(),
-        entry,
-    );
-    let inst: *mut ObjectHeader = inst_handle.get_raw_mut_ptr();
-    CURRENT_NEW_TARGET.with(|value| value.set(prev_current_new_target_handle.get_nanbox_u64()));
-    crate::object::js_new_target_set(prev_new_target_handle.get_nanbox_f64());
-    // A replayed standalone constructor can bind a replacement `this` from
-    // its dynamic super-constructor. Preserve that result across the runtime
-    // ClassRef construction boundary instead of publishing the provisional
-    // allocation whose fields the constructor stopped updating (#9503).
-    let current_inst = crate::value::js_nanbox_pointer(inst as i64);
-    if ctor_result.to_bits() != current_inst.to_bits()
-        && constructor_return_overrides_this(ctor_result)
-    {
-        return ctor_result;
+    let old_current =
+        scope.root_nanbox_u64(CURRENT_NEW_TARGET.with(|value| value.replace(new_target.to_bits())));
+    let result = body(instance.get_raw_mut_ptr());
+    CURRENT_NEW_TARGET.with(|value| value.set(old_current.get_nanbox_u64()));
+    crate::object::js_new_target_set(old_target.get_nanbox_f64());
+    // A constructor can bind a replacement `this` from its dynamic
+    // super-constructor. Preserve that result instead of publishing the
+    // provisional allocation whose fields the constructor stopped updating
+    // (#9503). Every derived constructor reaches its actual superclass through
+    // super; native state belongs to that call, never to definition-time ancestry.
+    let this = instance.with_mut_ptr::<ObjectHeader, _>(|instance| {
+        crate::value::js_nanbox_pointer(instance as i64)
+    });
+    if result.to_bits() != this.to_bits() && constructor_return_overrides_this(result) {
+        return result;
     }
-    // Every derived constructor reaches its actual superclass through super;
-    // native state belongs to that call, never to definition-time ancestry.
-    current_inst
+    this
 }
 
 /// `GetPrototypeFromConstructor(newTarget)` restricted to the "use it only when
@@ -988,7 +1032,7 @@ pub(crate) fn constructor_prototype_bits(new_target: f64) -> Option<u64> {
 
 #[cfg(not(feature = "native-host-objects"))]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_new_function_construct_with_new_target(
+pub(crate) unsafe extern "C" fn js_new_function_construct_with_new_target(
     func_value: f64,
     args_ptr: *const f64,
     args_len: usize,
@@ -1006,7 +1050,7 @@ pub unsafe extern "C" fn js_new_function_construct_with_new_target(
 // Host callback exceptions may cross this generated-code entry.
 #[cfg(feature = "native-host-objects")]
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_new_function_construct_with_new_target(
+pub(crate) unsafe extern "C-unwind" fn js_new_function_construct_with_new_target(
     func_value: f64,
     args_ptr: *const f64,
     args_len: usize,
@@ -1066,7 +1110,7 @@ unsafe fn new_function_construct_with_new_target_impl(
     }
     #[cfg(feature = "dyn-eval")]
     if let Some(value) =
-        crate::dyn_eval::construct_derived_default(func_value, raw_args(args_ptr, args_len), nt)
+        crate::dyn_eval_hooks::construct_derived(func_value, raw_args(args_ptr, args_len), nt)
     {
         return value;
     }
@@ -1098,6 +1142,9 @@ unsafe fn new_function_construct_with_new_target_impl(
     if is_class_object_value(func_value) {
         return construct_class_object_with_new_target(func_value, args_ptr, args_len, nt);
     }
+    super::super::global_this::refuse_function_kind_constructor(
+        crate::value::js_nanbox_get_pointer(func_value) as usize,
+    );
     if let Some(identity) = super::super::global_this_tables::constructor_identity(func_value) {
         let args = if args_ptr.is_null() {
             &[][..]
@@ -1105,7 +1152,7 @@ unsafe fn new_function_construct_with_new_target_impl(
             std::slice::from_raw_parts(args_ptr, args_len)
         };
         if collections::handles(identity) {
-            return collections::construct(identity, func_value, args, nt);
+            return crate::collection_hook_slots::construct()(identity, func_value, args, nt);
         }
         if identity == BuiltinConstructorIdentity::Object {
             return construct_object_with_new_target(nt);
@@ -1148,7 +1195,8 @@ unsafe fn new_function_construct_with_new_target_impl(
             {
                 let scope = crate::gc::RuntimeHandleScope::new();
                 let nt = scope.root_nanbox_f64(nt);
-                let args: Vec<_> = args.iter().map(|&v| scope.root_nanbox_f64(v)).collect();
+                let args: crate::gc::RootedSlice<'_> =
+                    args.iter().map(|&v| scope.root_nanbox_f64(v)).collect();
                 let proto = new_target_custom_object_prototype(nt.get_nanbox_f64());
                 let receiver = scope
                     .root_nanbox_f64(ordinary_object_from_new_target(nt.get_nanbox_f64(), proto));
@@ -1166,7 +1214,8 @@ unsafe fn new_function_construct_with_new_target_impl(
             let scope = crate::gc::RuntimeHandleScope::new();
             let nt = scope.root_nanbox_f64(nt);
             let func = scope.root_nanbox_f64(func_value);
-            let args: Vec<_> = args.iter().map(|&v| scope.root_nanbox_f64(v)).collect();
+            let args: crate::gc::RootedSlice<'_> =
+                args.iter().map(|&v| scope.root_nanbox_f64(v)).collect();
             // A typed-array content conversion is observed before the custom
             // prototype Get; preserve the existing ordering for that family.
             let typed = matches!(
@@ -1198,7 +1247,16 @@ unsafe fn new_function_construct_with_new_target_impl(
                     .map(|bits| scope.root_nanbox_u64(bits))
             };
             let values: Vec<_> = args.iter().map(|h| h.get_nanbox_f64()).collect();
-            if let Some(result) = builtin::construct(identity, func.get_nanbox_f64(), &values) {
+            let result = match &proto {
+                Some(proto) if identity == BuiltinConstructorIdentity::URLSearchParams => {
+                    let proto = proto.get_nanbox_f64();
+                    Some(super::builtin_alias_construct::construct_search_params(
+                        &values, proto,
+                    ))
+                }
+                _ => builtin::construct(identity, func.get_nanbox_f64(), &values),
+            };
+            if let Some(result) = result {
                 let result = scope.root_nanbox_f64(result);
                 let proto = if deferred {
                     new_target_custom_object_prototype(nt.get_nanbox_f64())
@@ -1218,7 +1276,7 @@ unsafe fn new_function_construct_with_new_target_impl(
                     &scope,
                     result.get_nanbox_f64(),
                     &nt,
-                    proto,
+                    proto.as_ref().map(crate::gc::RuntimeHandle::dup),
                 ) {
                     return object;
                 }
@@ -1276,6 +1334,18 @@ unsafe fn new_function_construct_with_new_target_impl(
     let nt = nt_handle.get_nanbox_f64();
     let nan_boxed =
         obj.with_mut_ptr::<ObjectHeader, _>(|obj| crate::value::js_nanbox_pointer(obj as i64));
+    // `Reflect.construct(v8.Serializer, args, X)`: the export throws when it
+    // is called, and its state goes onto the instance.
+    if let Some((module, method)) =
+        bound_native_callable_module_and_method(func_handle.get_nanbox_f64())
+        && module == "v8"
+    {
+        let instance = nt_scope.root_nanbox_f64(nan_boxed);
+        let args = crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(&args);
+        if crate::object::nm_v8_subclass_init(&method, nan_boxed, args.as_ptr(), args.len()) {
+            return instance.get_nanbox_f64();
+        }
+    }
 
     // #7280: same unrooted-receiver shape as the plain-`new` tail above —
     // `nan_boxed` and the two displaced new.target values cross a user
@@ -1319,7 +1389,7 @@ pub(crate) fn is_callable_function_value(value: f64) -> bool {
     if !jv.is_pointer() {
         return false;
     }
-    let ptr = jv.as_pointer() as *const crate::closure::ClosureHeader;
+    let ptr = jv.as_pointer::<crate::closure::ClosureHeader>();
     crate::closure::is_closure_ptr(ptr as usize)
 }
 
@@ -1329,7 +1399,7 @@ pub(super) fn is_arrow_function_value(value: f64) -> bool {
     if !jv.is_pointer() {
         return false;
     }
-    let ptr = jv.as_pointer() as *const crate::closure::ClosureHeader;
+    let ptr = jv.as_pointer::<crate::closure::ClosureHeader>();
     if !is_callable_function_value(value) {
         return false;
     }
@@ -1351,13 +1421,15 @@ mod callable_probe_tests {
         JsFunctionInfo::of(test_body as crate::codegen_abi::JsBody0<ClosureHeader>)
             .with_flags(crate::closure::FN_ARROW);
 
-    static METHOD_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static METHOD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     extern "C" fn method_body(
         _closure: *const ClosureHeader,
         _this: crate::closure::JsThis,
     ) -> f64 {
-        METHOD_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        METHOD_CALLS.set(METHOD_CALLS.get() + 1);
         0.0
     }
 
@@ -1379,7 +1451,7 @@ mod callable_probe_tests {
             .root_nanbox_f64(pointer_value(
                 crate::closure::js_closure_alloc(&ORDINARY_INFO, 0) as usize,
             ));
-        METHOD_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+        METHOD_CALLS.set(0);
         let result = crate::exception::catch_js_throw(|| unsafe {
             js_new_function_construct_with_new_target(
                 method.get_nanbox_f64(),
@@ -1389,7 +1461,7 @@ mod callable_probe_tests {
             )
         });
         assert!(result.is_err(), "a method has no [[Construct]] slot");
-        assert_eq!(METHOD_CALLS.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(METHOD_CALLS.get(), 0);
     }
 
     fn pointer_value(ptr: usize) -> f64 {

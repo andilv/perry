@@ -1,6 +1,6 @@
 use super::*;
-use perry_hir::types::Type;
 use perry_hir::Param;
+use perry_hir::types::Type;
 
 fn function(body: Vec<Stmt>, is_async: bool) -> Function {
     Function {
@@ -16,6 +16,7 @@ fn function(body: Vec<Stmt>, is_async: bool) -> Function {
             default: None,
             decorators: vec![],
             is_rest: false,
+            optional: false,
             arguments_object: None,
         }],
         return_type: Type::Any,
@@ -168,6 +169,13 @@ fn inline_hmac_chain_with_no_digest_encoding_is_rewritten() {
     let out = run_fn(vec![Stmt::Return(Some(chain), 0)]);
     assert_handle_free(&out);
     assert!(dbg(&out).contains(CHAIN_INIT_HMAC));
+}
+
+#[test]
+fn an_hmac_with_options_keeps_the_handle() {
+    let create = call(crypto(), "createHmac", vec![s("sha1"), s("key"), x()]);
+    let chain = call(call(create, "update", vec![x()]), "digest", vec![s("hex")]);
+    assert_unchanged(vec![Stmt::Return(Some(chain), 0)]);
 }
 
 #[test]
@@ -534,6 +542,7 @@ fn cjs_body(m: &mut Module, flat: bool) -> Vec<Stmt> {
         default: None,
         decorators: vec![],
         is_rest: false,
+        optional: false,
         arguments_object: None,
     };
     let signer_body = vec![

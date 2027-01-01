@@ -13,7 +13,8 @@
 //!   could move or retire the entry always leaves the cell null on that path;
 //! * the `set` stores only when the cell is non-null AND its key bits equal the
 //!   bits the `get` looked up (bit identity is SameValueZero for a stored key),
-//!   AND the value is not a heap reference (a scalar store owes no barrier);
+//!   AND the value is not a heap reference, AND no cycle marks (the store drops
+//!   the entry's old value, which the snapshot log would have to keep);
 //!   anything else is the ordinary `js_map_set`;
 //! * the receiver is the same never-reassigned local at both sites, and an
 //!   absent key leaves the cell null, so an insertion is always the ordinary
@@ -119,10 +120,11 @@ fn find_gets<'a>(
     out: &mut Vec<(&'a Expr, &'a Expr)>,
 ) {
     let mut visit = |e: &'a Expr| {
-        if let Expr::MapGet { map, key: k } = e {
-            if stable_receiver(ctx, map) == Some(m) && key.map_or(true, |key| same_key(key, k)) {
-                out.push((e, k));
-            }
+        if let Expr::MapGet { map, key: k } = e
+            && stable_receiver(ctx, map) == Some(m)
+            && key.is_none_or(|key| same_key(key, k))
+        {
+            out.push((e, k));
         }
     };
     walk(root, &mut visit);
@@ -136,12 +138,7 @@ fn walk<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
 /// Open the region of one `MapSet` expression. Returns the cell to close once
 /// the whole expression is lowered.
 pub(crate) fn open_set(ctx: &mut FnCtx<'_>, expr: &Expr) -> Option<String> {
-    let Expr::MapSet { map, key, value } = expr else {
-        return None;
-    };
-    let m = stable_receiver(ctx, map)?;
-    let mut gets = Vec::new();
-    find_gets(ctx, value, m, Some(key), &mut gets);
+    let (m, gets) = set_region(ctx, expr)?;
     if gets.is_empty() {
         return None;
     }
@@ -170,10 +167,10 @@ pub(crate) fn before_stmt(ctx: &mut FnCtx<'_>, stmts: &[Stmt], i: usize) {
     // The first receiver/key read of the initializer that has a later set.
     let mut candidates: Vec<(u32, &Expr, &Expr)> = Vec::new();
     walk(init, &mut |e| {
-        if let Expr::MapGet { map, key } = e {
-            if let Some(m) = stable_receiver(ctx, map) {
-                candidates.push((m, e, key));
-            }
+        if let Expr::MapGet { map, key } = e
+            && let Some(m) = stable_receiver(ctx, map)
+        {
+            candidates.push((m, e, key));
         }
     });
     for (m, get_node, get_key) in candidates {
@@ -183,11 +180,12 @@ pub(crate) fn before_stmt(ctx: &mut FnCtx<'_>, stmts: &[Stmt], i: usize) {
             perry_hir::tdz_check::for_each_stmts_expr_shallow(
                 std::slice::from_ref(stmt),
                 &mut |e| {
-                    if let Expr::MapSet { map, key, .. } = e {
-                        if stable_receiver(ctx, map) == Some(m) && same_key(get_key, key) {
-                            sets.push((node(e), j));
-                            last = Some(j);
-                        }
+                    if let Expr::MapSet { map, key, .. } = e
+                        && stable_receiver(ctx, map) == Some(m)
+                        && same_key(get_key, key)
+                    {
+                        sets.push((node(e), j));
+                        last = Some(j);
                     }
                 },
             );
@@ -232,6 +230,26 @@ pub(crate) fn close_list(ctx: &mut FnCtx<'_>, stmts: &[Stmt]) {
             k += 1;
         }
     }
+}
+
+/// Is this node the `get` or the `set` of a pair, marked already or to be
+/// marked by [`open_set`]?
+pub(crate) fn is_fused(ctx: &FnCtx<'_>, expr: &Expr) -> bool {
+    let State { gets, sets, .. } = &ctx.map_entry_fusion;
+    gets.contains(&node(expr))
+        || sets.contains(&node(expr))
+        || set_region(ctx, expr).is_some_and(|(_, gets)| !gets.is_empty())
+}
+
+/// The receiver of a `MapSet` and the reads of its entry in its value.
+fn set_region<'a>(ctx: &FnCtx<'_>, expr: &'a Expr) -> Option<(u32, Vec<(&'a Expr, &'a Expr)>)> {
+    let Expr::MapSet { map, key, value } = expr else {
+        return None;
+    };
+    let m = stable_receiver(ctx, map)?;
+    let mut gets = Vec::new();
+    find_gets(ctx, value, m, Some(key), &mut gets);
+    Some((m, gets))
 }
 
 /// Lower a marked `get` on the generic arm: `js_map_get_entry`, then publish
@@ -304,7 +322,7 @@ pub(crate) fn emit_set(
     let vbits = blk.bitcast_double_to_i64(v_box);
     let live = blk.icmp_ne(I64, &slot, "0");
     let same = blk.icmp_eq(I64, &kbits, &held);
-    // A plain double owes no barrier: its high 16 bits are not zero (a zero
+    // A plain double is no heap reference: its high 16 bits are not zero (a zero
     // top could be a raw pointer) and it is outside the tag range
     // 0x7FF9..=0x7FFF (`vbits - 0x7FF9<<48` is not below 7<<48).
     let hi = blk.lshr(I64, &vbits, "48");
@@ -313,7 +331,11 @@ pub(crate) fn emit_set(
     let plain = blk.icmp_uge(I64, &rel, &format!("{}", 0x0007_0000_0000_0000u64 as i64));
     let a = blk.and(I1, &live, &same);
     let b = blk.and(I1, &tagged, &plain);
-    let ok = blk.and(I1, &a, &b);
+    let scalar = blk.and(I1, &a, &b);
+    // The entry may hold a reference: while a cycle marks, `js_map_set` logs it.
+    let marking = super::write_barrier::emit_satb_marking_check(blk);
+    let idle = blk.xor(I1, &marking, "true");
+    let ok = blk.and(I1, &scalar, &idle);
     let fast_idx = ctx.new_block("map_entry.set.fast");
     let slow_idx = ctx.new_cold_block("map_entry.set.slow");
     let merge_idx = ctx.new_block("map_entry.set.merge");

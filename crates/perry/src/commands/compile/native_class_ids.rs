@@ -1,14 +1,23 @@
 //! Build-coordinated ownership for separately compiled native images.
 use super::{CompilationContext, CompileArgs};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 const LIMIT: u32 = 0x7fff_ff30;
+/// Every class id an image is given is below this, whatever limit the host
+/// passes (it may pass [`LIMIT`] as an open end).
+const ID_END: u32 = perry_hir::CLASS_ID_END;
 
 pub(super) fn request(args: &CompileArgs) -> Result<Option<(u32, u32)>> {
-    let interval = match (args.native_class_id_start, args.native_class_id_limit) {
-        (None, None) if args.native_class_id_receipt.is_none() => return Ok(None),
+    let interval = match (
+        args.native_host.native_class_id_start,
+        args.native_host.native_class_id_limit,
+    ) {
+        (None, None) if args.native_host.native_class_id_receipt.is_none() => return Ok(None),
+        (Some(start), Some(_)) if start >= ID_END => {
+            bail!("Native class image start {start} is not below the class id bound {ID_END}")
+        }
         (Some(start), Some(limit)) if start > 0 && start <= limit && limit <= LIMIT => {
             (start, limit)
         }
@@ -29,6 +38,7 @@ pub(super) fn request(args: &CompileArgs) -> Result<Option<(u32, u32)>> {
         bail!("Native class images require a supported 64-bit native host");
     }
     if args
+        .native_host
         .native_class_id_receipt
         .as_ref()
         .is_some_and(|path| path.exists())
@@ -45,7 +55,7 @@ fn is_64_bit_native_triple(triple: &str) -> bool {
 }
 
 fn owned(
-    modules: &BTreeMap<PathBuf, perry_hir::Module>,
+    modules: &perry_hir::ModuleMap,
     start: u32,
     limit: u32,
 ) -> Result<(u32, Vec<serde_json::Value>)> {
@@ -59,6 +69,13 @@ fn owned(
             if id == 0 || id < start || id >= limit {
                 bail!(
                     "Native class {}::{} id {id} is outside [{start}, {limit})",
+                    path.display(),
+                    class.name
+                );
+            }
+            if id >= ID_END {
+                bail!(
+                    "Native class {}::{} id {id} is not below the class id bound {ID_END}",
                     path.display(),
                     class.name
                 );
@@ -153,18 +170,14 @@ mod tests {
             "classes.ts",
             "classes.ts",
             start,
-            None,
-            None,
-            None,
-            false,
-            false,
+            perry_hir::LowerOptions::default(),
         )
         .unwrap()
         .0
     }
     #[test]
     fn final_owned_ids_cover_shapes_and_class_expressions_and_reject_overlap() {
-        let mut modules = BTreeMap::new();
+        let mut modules = perry_hir::ModuleMap::new();
         modules.insert(
             PathBuf::from("empty.ts"),
             perry_hir::Module::new("empty.ts"),
@@ -181,10 +194,12 @@ mod tests {
         assert!(owned(&modules, 92, 200).is_err());
         assert!(owned(&modules, 91, max).is_err());
         modules.insert(PathBuf::from("collision.ts"), module);
-        assert!(owned(&modules, 91, 200)
-            .unwrap_err()
-            .to_string()
-            .contains("Duplicate native class id"));
+        assert!(
+            owned(&modules, 91, 200)
+                .unwrap_err()
+                .to_string()
+                .contains("Duplicate native class id")
+        );
     }
     #[test]
     fn apple_arm64_triples_are_64_bit_native_targets() {
@@ -203,11 +218,22 @@ mod tests {
         let mut clone = module.classes[0].clone();
         clone.id = 1_091;
         module.classes.push(clone);
-        let mut modules = BTreeMap::from([(PathBuf::from("classes.ts"), module)]);
+        let mut modules = perry_hir::ModuleMap::from([(PathBuf::from("classes.ts"), module)]);
         assert!(owned(&modules, 91, 200).is_err());
         assert_eq!(owned(&modules, 91, 2_000).unwrap().0, 1_092);
         modules.values_mut().next().unwrap().classes[0].id = 0;
         assert!(owned(&modules, 91, 2_000).is_err());
+    }
+    #[test]
+    fn an_open_limit_passes_and_an_assigned_id_at_the_bound_is_refused() {
+        let module = lowered("class Named {}", 7);
+        let mut modules = perry_hir::ModuleMap::from([(PathBuf::from("classes.ts"), module)]);
+        assert_eq!(owned(&modules, 7, LIMIT).unwrap().0, 8);
+        modules.values_mut().next().unwrap().classes[0].id = 0x3FFF_FFFF;
+        assert_eq!(owned(&modules, 7, LIMIT).unwrap().0, 0x4000_0000);
+        modules.values_mut().next().unwrap().classes[0].id = 0x4000_0000;
+        let refused = owned(&modules, 7, LIMIT).unwrap_err().to_string();
+        assert!(refused.contains("id 1073741824 is not below the class id bound 1073741824"));
     }
     #[test]
     fn image_bounds_and_used_end_are_object_cache_inputs() {
@@ -240,6 +266,6 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert!(write_receipt(&receipt, &allocation, &[dir.path().join("image.obj")]).is_err());
-        assert_eq!(std::fs::read(receipt.unwrap()).unwrap(), saved);
+        assert_eq!(std::fs::read(receipt.as_ref().unwrap()).unwrap(), saved);
     }
 }

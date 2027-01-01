@@ -1,5 +1,6 @@
 //! R-CJS-FLAT: in a CommonJS-closed program an eligible module is emitted
 //! flat (no factory); an ineligible one keeps the factory text unchanged.
+use super::super::detect::is_commonjs_file;
 use super::super::wrap::wrap_commonjs_with_addon_paths;
 use std::path::{Path, PathBuf};
 
@@ -7,12 +8,10 @@ fn wrap(source: &str, path: &Path, closed_program: bool) -> String {
     wrap_commonjs_with_addon_paths(
         source,
         path,
-        None,
-        false,
-        None,
-        None,
-        None,
-        closed_program,
+        crate::commands::compile::cjs_wrap::WrapOptions {
+            closed_program,
+            ..Default::default()
+        },
         &mut Vec::new(),
         None,
     )
@@ -111,10 +110,6 @@ fn an_ineligible_module_keeps_the_factory_text() {
             "var __cjsexp_a = 1;\nexports.a = __cjsexp_a;\n",
         ),
         (
-            "E3 import local",
-            "const { sep } = require('node:path');\nvar _req_0 = 2;\nexports.a = _req_0 + sep;\n",
-        ),
-        (
             "E3 wrapper name",
             "function __perry_cjs_open() { return 1; }\nexports.a = __perry_cjs_open;\n",
         ),
@@ -207,7 +202,10 @@ fn bodies_rebinding_wrapper_names() {
     ] {
         assert_eq!(uses(source), 0, "a closed program:\n{source}");
         let wrapped = wrap(source, &path, true);
-        assert!(!wrapped.contains("__perry_cjs_factory"), "{source}\n{wrapped}");
+        assert!(
+            !wrapped.contains("__perry_cjs_factory"),
+            "{source}\n{wrapped}"
+        );
         lowers(&wrapped, &path);
     }
 }
@@ -230,4 +228,159 @@ fn a_rebound_extends_parent_is_snapshotted_flat() {
     );
     assert!(wrapped.contains("const __cjsexp_P = _cjs.P;"), "{wrapped}");
     lowers(&wrapped, &path);
+}
+
+/// The import takes a name the source does not hold, so the body's own `_req_0`
+/// neither hides it nor stops the flat form.
+#[test]
+fn an_import_takes_a_name_the_body_does_not_use() {
+    let source = "const { sep } = require('node:path');\nvar _req_0 = 2, _lazyreq_4;\nexports.a = _req_0 + sep;\n";
+    let path = PathBuf::from("/tmp/c3/names.cjs");
+    let closed = wrap(source, &path, true);
+    assert!(
+        closed.contains("import _req_1 from 'node:path';"),
+        "{closed}"
+    );
+    assert!(!closed.contains("__perry_cjs_factory"), "{closed}");
+    for (names, import) in [
+        ("var _req_0, _req_\\u0031 = 2;", "_req_2"),
+        ("// _req_4294967295\nvar _req_4294967296 = 2;", "_req_0"),
+        ("var _req_1 = 2, _lazyreq_0;", "_req_2"),
+    ] {
+        let source =
+            format!("const {{ sep }} = require('node:path');\n{names}\nexports.a = sep;\n");
+        let closed = wrap(&source, &path, true);
+        let import = format!("import {import} from 'node:path';");
+        assert!(closed.contains(&import), "{names}: {closed}");
+    }
+}
+
+/// A `var` keeps the parameter of Node's module wrapper, so a body that can
+/// read `var __dirname` before it writes it runs in a function that has it.
+#[test]
+fn a_redeclared_path_binding_keeps_the_wrapper_parameter() {
+    let path = PathBuf::from("/tmp/c3/paths.cjs");
+    let open = "((module, exports, require, __dirname, __filename) => {";
+    for body in [
+        "var __dirname = typeof __dirname !== 'undefined' ? __dirname : 'x';",
+        "use(__filename); var __filename = 1;",
+        "if (use) { var __dirname; }",
+        "for (var __filename of []) ;",
+        "var { a: __dirname = 1 } = {};",
+        "f(); var __dirname = 1; function f() { return __dirname; }",
+        "var __filename;",
+    ] {
+        assert!(is_commonjs_file(body, &path), "{body}");
+        for closed in [true, false] {
+            let wrapped = wrap(body, &path, closed);
+            assert!(wrapped.contains(open), "{body}\n{wrapped}");
+        }
+    }
+    for body in [
+        "var __dirname = 'x'; use(__dirname);",
+        "use(__dirname);",
+        "function f() { var __dirname; }",
+        "{ let __dirname = 1; }",
+        "var a = { __dirname: 1 }, b = a.__dirname;",
+    ] {
+        assert!(!is_commonjs_file(body, &path), "{body}");
+        assert!(!wrap(body, &path, true).contains(open), "{body}");
+    }
+}
+
+/// A class moved out of the module's body names one that stays in it by its
+/// name. Every form of the wrapper has to keep that class visible.
+#[test]
+fn a_moved_class_finds_the_ones_that_stay_in_every_form() {
+    const FACTORY: &str = "function __perry_cjs_factory()";
+    const ARROW: &str = "((module, exports, require) => {";
+    const PATHS: &str = "((module, exports, require, __dirname, __filename) => {";
+    // The end of a comment before `class` keeps the class where it is.
+    let classes = "class Cache { constructor() { this.head = new Node(1); } }\n\
+                   /** A node.\n */ class Node { constructor(v) { this.v = v; } }\n";
+    let path = PathBuf::from("/tmp/c3/cache.cjs");
+    for (rest, closed, forms) in [
+        ("exports.Cache = Cache;", true, [false, false, false]),
+        ("exports.Cache = Cache;", false, [true, false, false]),
+        (
+            "exports.Cache = Cache;\nif (stop) return;",
+            false,
+            [true, true, false],
+        ),
+        (
+            "exports.Cache = Cache;\nif (stop) return;",
+            true,
+            [true, true, false],
+        ),
+        (
+            "exports.Cache = Cache;\nvar __filename;",
+            true,
+            [true, false, true],
+        ),
+        ("module.exports = Cache;", false, [true, false, false]),
+        (
+            "let n = 0;\nclass Main { m() { return n; } }\nmodule.exports = Main;",
+            false,
+            [false; 3],
+        ),
+    ] {
+        let wrapped = wrap(&format!("{classes}{rest}\n"), &path, closed);
+        let found = [FACTORY, ARROW, PATHS].map(|form| wrapped.contains(form));
+        assert_eq!(found, forms, "{wrapped}");
+        let ast = perry_parser::parse_typescript(&wrapped, "m.cjs").unwrap();
+        let hir = perry_hir::lower_module(&ast, "m", &path.to_string_lossy()).unwrap();
+        let cache = hir.classes.iter().find(|class| class.name == "Cache");
+        let cache = format!("{:?}", cache.expect("the class is lowered"));
+        assert!(
+            cache.contains(r#"class_name: "Node""#),
+            "{wrapped}\n{cache}"
+        );
+        assert!(!cache.contains("unresolved"), "{wrapped}\n{cache}");
+    }
+}
+
+/// Node calls the module function on `module.exports`: a file that reads that
+/// `this` gets a binding of it, in both forms. No other file does.
+#[test]
+fn a_top_level_this_is_the_module_exports() {
+    let path = PathBuf::from("/tmp/c3/this.cjs");
+    let binds = |wrapped: &str| wrapped.contains("const __perry_cjs_this = __cjs_module.exports;");
+    for source in [
+        "this.a = 1;\nexports.b = 2;\n",
+        "'use strict';\nconst set = () => { this.a = 1; };\nset();\nexports.b = 2;\n",
+        "(function (root, factory) { factory(root); })(this, function (e) { e.a = 1; });\nexports.b = 2;\n",
+        "(function () { this.a = 1; }).call(this);\nexports.b = 2;\n",
+        "const top = this;\nclass C { m() { return top; } }\nmodule.exports = C;\n",
+        "this.a = 1;\nif (this.a) return;\nexports.b = 2;\n",
+        "this.k = 'm';\nclass C { [this.k]() { return 1; } }\nexports.C = C;\n",
+        "exports.o = { get [this]() { return 1; } };\n",
+        "var __rest = (this && this.__other) || 1;\nexports.b = 2;\n",
+        "var __rest = (this && this.__rest) || this;\nexports.b = 2;\n",
+        "var __proto__ = (this && this.__proto__) || 1;\nexports.b = 2;\n",
+        "var toString = (this && this.toString) || 1;\nexports.b = 2;\n",
+        "exports.__rest = 1;\nvar __rest = (this && this.__rest) || 2;\n",
+    ] {
+        for closed in [false, true] {
+            let wrapped = wrap(source, &path, closed);
+            assert!(binds(&wrapped), "{source}\n{wrapped}");
+            // Nothing that reads the binding stands before it.
+            let at = wrapped.find("const __perry_cjs_this").unwrap();
+            assert!(!wrapped[..at].contains("class C"), "{source}\n{wrapped}");
+            lowers(&wrapped, &path);
+        }
+    }
+    for source in [
+        "exports.f = function () { return this; };\n",
+        "class C { x = this; m() { return () => this; } }\nexports.C = C;\n",
+        "exports.o = { get a() { return this; }, m() { return this; } };\n",
+        "// this\nexports.s = 'this';\n",
+        // TypeScript's helpers ask `module.exports` for a helper it cannot
+        // have yet.
+        "'use strict';\nvar __rest = (this && this.__rest) || function (s, e) { return this; };\nexports.r = __rest;\n",
+        "var rest = (this && this.rest) || function (s, e) { return this; };\nexports.r = rest;\n",
+    ] {
+        for closed in [false, true] {
+            assert!(!binds(&wrap(source, &path, closed)), "{source}");
+        }
+    }
 }

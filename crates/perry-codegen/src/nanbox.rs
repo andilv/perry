@@ -67,7 +67,13 @@ pub const SHORT_STRING_TAG_TOP16_I64: &str = "32761";
 /// the set the #7511 inline pointer-bearing test is built from. Asserted
 /// against the u64 tags in `tag_strings_match_u64_values`.
 pub const POINTER_TAG_TOP16_I64: &str = "32765";
+pub const HANDLE_TAG_TOP16_I64: &str = "65529";
 pub const BIGINT_TAG_TOP16_I64: &str = "32762";
+/// The top 17 bits of a string whose bytes are in the word. A growing string
+/// shares the 16 tag bits and has bit 47 set; its payload names a runtime cell
+/// that emitted code never reads.
+pub const INLINE_STRING_TOP17_I64: &str = "65522";
+pub const GROWING_STRING_TOP17_I64: &str = "65523";
 
 /// Format a `u64` as a signed LLVM i64 literal (LLVM IR integer literals are signed).
 pub fn i64_literal(v: u64) -> String {
@@ -119,6 +125,7 @@ mod tests {
         assert_eq!(i64_literal(TAG_HOLE), TAG_HOLE_I64);
         assert_eq!(i64_literal(POINTER_TAG), POINTER_TAG_I64);
         assert_eq!(i64_literal(HANDLE_TAG), HANDLE_TAG_I64);
+        assert_eq!(i64_literal(HANDLE_TAG >> 48), HANDLE_TAG_TOP16_I64);
         assert_eq!(i64_literal(POINTER_MASK), POINTER_MASK_I64);
         assert_eq!(i64_literal(INT32_TAG), INT32_TAG_I64);
         assert_eq!(i64_literal(STRING_TAG), STRING_TAG_I64);
@@ -150,9 +157,13 @@ mod tests {
         let comparands: Vec<u64> = vec![
             POINTER_TAG_TOP16_I64.parse().unwrap(),
             STRING_TAG_TOP16_I64.parse().unwrap(),
-            BIGINT_TAG_TOP16_I64.parse().unwrap(),
         ];
-        for tag in [POINTER_TAG, STRING_TAG, BIGINT_TAG] {
+        // `emit_is_growing_string_or_bigint`: three neighbours from 65523 on.
+        let growing: u64 = GROWING_STRING_TOP17_I64.parse().unwrap();
+        assert_eq!(growing, (SHORT_STRING_TAG | 1 << 47) >> 47);
+        assert_eq!(growing + 1, BIGINT_TAG >> 47);
+        assert_eq!(growing - 1, INLINE_STRING_TOP17_I64.parse::<u64>().unwrap());
+        for tag in [POINTER_TAG, STRING_TAG] {
             assert!(
                 comparands.contains(&(tag >> 48)),
                 "heap tag {tag:#x} is missing from the inline pointer-bearing comparand set"

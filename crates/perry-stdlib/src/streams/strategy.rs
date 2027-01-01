@@ -64,7 +64,7 @@ pub(super) unsafe fn read_high_water_mark(opts: f64) -> u64 {
 
 pub(super) unsafe fn read_queuing_strategy_size(strategy: f64) -> i64 {
     let size = perry_runtime::value::js_get_property(strategy, b"size".as_ptr() as i64, 4);
-    closure_from_bits(size.to_bits())
+    present_callback_closure(size, "strategy.size")
 }
 
 /// Readable and writable streams read size first, even for a byte source
@@ -119,13 +119,13 @@ pub(crate) unsafe fn parse_strategy_value(value: f64) -> (f64, i64) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_streams_strategy_high_water_mark(strategy: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_streams_strategy_high_water_mark(strategy: f64) -> f64 {
     f64::from_bits(read_high_water_mark(strategy))
 }
 
 /// `new CountQueuingStrategy({ highWaterMark })`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_count_queuing_strategy_new(opts: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_count_queuing_strategy_new(opts: f64) -> f64 {
     let hwm = read_high_water_mark(opts);
     build_queuing_strategy(
         hwm,
@@ -135,7 +135,7 @@ pub unsafe extern "C" fn js_count_queuing_strategy_new(opts: f64) -> f64 {
 
 /// `new ByteLengthQueuingStrategy({ highWaterMark })`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_byte_length_queuing_strategy_new(opts: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_byte_length_queuing_strategy_new(opts: f64) -> f64 {
     let hwm = read_high_water_mark(opts);
     build_queuing_strategy(
         hwm,

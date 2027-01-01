@@ -1,21 +1,29 @@
 //! Link-routed Socket methods; every reentrant call ends its payload borrow.
 
+use super::payload_callbacks::{CallbackKind, as_callback, register_callback};
+pub(crate) use super::payload_callbacks::{
+    Submitted, cancel_callbacks, cancel_job, owes_callback, take_callback,
+    take_callback_from_state, write_callback,
+};
 use super::payload_delivery::chunk_value;
 pub(crate) use super::payload_delivery::data;
-use super::payload_transport::{self as p, SocketFields, SOCKET};
+use super::payload_socket_state::{open_new_state, open_state};
+pub(crate) use super::payload_timeout::{
+    arm_deadline, refresh_timeout, refresh_timeout_proven, set_timeout,
+};
+use super::payload_transport::{self as p, SOCKET, SocketFields};
 use super::{payload_events as events, payload_provider as provider};
 use perry_ffi::native_payload::{self as np, OwnerLink, PayloadMiss};
 use perry_ffi::turnloop_net as tl;
-use perry_ffi::{ArrayHeader, JsThis, JsValue, RawClosureHeader, TransientRootScope};
+use perry_ffi::{JsThis, JsValue, RawClosureHeader, TransientRootScope};
 
-pub(crate) const HIGH_WATER_MARK: usize = 64 * 1024;
+pub(crate) const HIGH_WATER_MARK: usize = perry_ffi::STREAM_HIGH_WATER_MARK;
 
 unsafe extern "C" {
     fn js_value_is_closure(bits: i64) -> i32;
     fn js_net_validate_connect_port(port: f64);
+    fn js_node_stream_add_abort_signal(signal: f64, stream: f64) -> f64;
     fn js_node_stream_method_once(owner: i64, event: f64, callback: f64) -> f64;
-    fn js_array_shift_f64(array: *mut ArrayHeader) -> f64;
-    fn js_array_from_jsvalue(elements: *const u64, count: u32) -> *mut ArrayHeader;
     fn js_queue_next_tick(callback: i64);
     fn js_is_truthy(value: f64) -> i32;
 }
@@ -134,8 +142,7 @@ pub(crate) fn new_tls_wrapper(parent: f64) -> f64 {
             ..Default::default()
         },
     ));
-    let state = scope.root_nanbox(state(owner.get()));
-    initialize_open_state(owner.get(), state.get());
+    let state = scope.root_nanbox(open_new_state(owner.get()));
     p::own_set(owner.get(), "allowHalfOpen", allow_half_open.get());
     p::own_set(owner.get(), "_parent", parent.get());
     let parent_state = scope.root_nanbox(self::state(transport_owner.get()));
@@ -145,8 +152,6 @@ pub(crate) fn new_tls_wrapper(parent: f64) -> f64 {
         for key in [
             "bytesRead",
             "bytesWritten",
-            "readableEnded",
-            "writableEnded",
             "localAddress",
             "localPort",
             "localFamily",
@@ -157,6 +162,9 @@ pub(crate) fn new_tls_wrapper(parent: f64) -> f64 {
             let value = scope.root_nanbox(p::record_get(parent_state.get(), key));
             p::record_set(state.get(), key, value.get());
         }
+        let last = LastFlow::of(parent_state.get());
+        let ended = LastFlow(last.0 & (LastFlow::READ_ENDED | LastFlow::WRITE_ENDED));
+        p::record_set(state.get(), LastFlow::KEY, ended.0 as f64);
     }
     if open {
         let parent_state = scope.root_nanbox(self::state(transport_owner.get()));
@@ -201,12 +209,20 @@ pub(crate) fn initialize_socket(
     let scope = TransientRootScope::enter();
     let receiver = receiver.map(|value| scope.root_nanbox(value));
     let options = scope.root_nanbox(options);
+    let checked = match route == super::payload_io::ROUTE {
+        true => super::payload_options::socket(options.get()),
+        false => Default::default(),
+    };
     let option = p::own_get(options.get(), "allowHalfOpen");
     // SAFETY: The ordinary property lookup has finished and truthiness cannot
     // allocate or call JS. Constructor coercion is distinct from the strict
     // false check used after EOF; subsequent public writes are not coerced.
     let allow_half_open = unsafe { js_is_truthy(option) != 0 };
-    let fields = SocketFields::default();
+    let fields = SocketFields {
+        type_of_service: checked.type_of_service,
+        write_high_water: checked.write_high_water,
+        ..Default::default()
+    };
     let owner = scope.root_nanbox(match receiver {
         Some(receiver) => {
             if !p::attach_socket(receiver.get(), route, fields) {
@@ -216,17 +232,24 @@ pub(crate) fn initialize_socket(
         }
         None => p::alloc_socket(route, fields),
     });
-    let state = scope.root_nanbox(state(owner.get()));
+    open_new_state(owner.get());
     p::own_set(
         owner.get(),
         "allowHalfOpen",
         f64::from_bits(JsValue::from_bool(allow_half_open).bits()),
     );
-    initialize_open_state(owner.get(), state.get());
     let resource = scope.root_nanbox(prepare_tcp(owner.get(), trigger));
     provider::notify(resource.get());
     apply_duplex_options(owner.get(), options.get());
     adopt_fd_option(owner.get(), options.get());
+    // Last, as in Node: an aborted signal destroys the socket at once.
+    let signal = scope.root_nanbox(p::own_get(options.get(), "signal"));
+    // SAFETY: rooted live values; the runtime validates the signal.
+    unsafe {
+        if js_is_truthy(signal.get()) != 0 {
+            js_node_stream_add_abort_signal(signal.get(), owner.get());
+        }
+    }
     owner.get()
 }
 
@@ -303,8 +326,8 @@ fn adopt_fd_option(owner: f64, options: f64) {
 /// runtime created for a pipe slot becomes a socket that owns it, as Node's
 /// `createSocket(handle, readable)` wraps the pipe handle. `options` carries
 /// `readable` (false for stdin). The descriptor is consumed on every outcome:
-/// it is the runtime's own, never a program fd number, so the `fd` option's
-/// fs-registry lookup does not apply.
+/// it is the runtime's own, never a program fd number. On unix it is a system
+/// descriptor, on Windows an entry of the fs registry.
 pub(crate) fn adopt_pipe(options: f64, descriptor: f64) -> f64 {
     let scope = TransientRootScope::enter();
     let owner = scope.root_nanbox(initialize_socket(
@@ -313,17 +336,26 @@ pub(crate) fn adopt_pipe(options: f64, descriptor: f64) -> f64 {
         u64::MAX,
         None,
     ));
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        use std::os::fd::FromRawFd;
         // SAFETY: the runtime transfers an open descriptor it owns.
-        let pipe = unsafe { std::os::fd::OwnedFd::from_raw_fd(descriptor as i32) };
+        #[cfg(unix)]
+        let pipe = unsafe {
+            <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(descriptor as i32)
+        };
         let socket = link(owner.get());
         // SAFETY: The retained link belongs to this agent; projection checks family/open
         // lifecycle, and core access ends before allocation or JS.
         let result = unsafe {
             match p::socket_core(socket) {
+                #[cfg(unix)]
                 Ok(core) => Some(tl::link_adopt_stream(&mut *core, socket, pipe)),
+                #[cfg(windows)]
+                Ok(core) => Some(tl::link_adopt_descriptor(
+                    &mut *core,
+                    socket,
+                    descriptor as i32,
+                )),
                 Err(_) => None,
             }
         };
@@ -339,7 +371,7 @@ pub(crate) fn adopt_pipe(options: f64, descriptor: f64) -> f64 {
             None => {}
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = descriptor;
         let failure = error(
@@ -371,60 +403,6 @@ fn prepare_tcp(owner: f64, trigger: u64) -> f64 {
     resource.get()
 }
 
-fn initialize_open_state(owner: f64, state: f64) {
-    let scope = TransientRootScope::enter();
-    let owner = scope.root_nanbox(owner);
-    let state = scope.root_nanbox(state);
-    for key in [
-        "destroyed",
-        "hadError",
-        "readableEnded",
-        "writableEnded",
-        "writableFinished",
-        "unconnectedWriteFailed",
-    ] {
-        p::record_set(state.get(), key, f64::from_bits(JsValue::FALSE.bits()));
-    }
-    for key in ["bytesRead", "bytesWritten"] {
-        p::record_set(state.get(), key, 0.0);
-    }
-    for key in [
-        "closeError",
-        "server",
-        "serverGroup",
-        "parser",
-        "encrypted",
-        "authorized",
-        "servername",
-        "alpnProtocol",
-        "authorizationError",
-        "protocol",
-        "peerCertificateDer",
-        "ownCertificateDer",
-        "checkServerIdentity",
-        "identityHost",
-        "identityAccepted",
-        "identityRefused",
-        "session",
-        "sessionSupplied",
-        "sessionReused",
-        "tlsConnected",
-        "cipher",
-        "tlsWrapper",
-        "tlsParent",
-        super::payload_lookup::CONNECTION,
-        super::payload_lookup::ERRORS,
-    ] {
-        p::record_set(state.get(), key, p::undefined());
-    }
-    p::record_set(state.get(), "refed", f64::from_bits(JsValue::TRUE.bits()));
-    // SAFETY: This allocation runs on the owning agent; its array result is rooted or installed
-    // into a rooted record before further allocation.
-    let callbacks = unsafe { perry_ffi::js_array_alloc(0) };
-    p::record_set(state.get(), "callbacks", p::boxed_addr(callbacks as i64));
-    let _ = owner;
-}
-
 pub(crate) fn once(owner: f64, event: &str, callback: f64) {
     if !is_callback(callback) {
         return;
@@ -454,13 +432,26 @@ pub(crate) fn connect(owner: f64, arg1: f64, arg2: f64, arg3: f64) -> f64 {
     // SAFETY: The argument is a live JS value on this agent; conversions finish before any payload
     // projection, and allocating paths retain their rooted operands.
     let (host, port, path, callback, lookup) = unsafe {
-        if let Some(path) = crate::jsvalue_to_owned_string(arg1.get()) {
+        let object = JsValue::from_bits(arg1.get().to_bits()).is_pointer();
+        if object {
+            super::payload_options::connect(arg1.get());
+        } else {
+            super::payload_options::port_or_path(arg1.get());
+            if JsValue::from_bits(arg2.get().to_bits()).is_any_string() {
+                super::payload_options::host(arg2.get());
+            }
+        }
+        // As in Node, text that is a number is a port.
+        let path = crate::jsvalue_to_owned_string(arg1.get())
+            .filter(|text| !super::payload_options::is_port(text));
+        if let Some(path) = path {
             (String::new(), 0.0, Some(path), arg2.get(), p::undefined())
-        } else if JsValue::from_bits(arg1.get().to_bits()).is_pointer() {
+        } else if object {
             let path = crate::get_object_string_field(arg1.get(), "path");
             let port = crate::get_object_number_field(arg1.get(), "port").unwrap_or(0.0);
             let host = crate::get_object_string_field(arg1.get(), "host")
                 .or_else(|| crate::get_object_string_field(arg1.get(), "hostname"))
+                .filter(|host| !host.is_empty())
                 .unwrap_or_else(|| "localhost".into());
             let lookup = crate::get_object_value_field(arg1.get(), "lookup");
             (
@@ -478,8 +469,12 @@ pub(crate) fn connect(owner: f64, arg1: f64, arg2: f64, arg3: f64) -> f64 {
                 arg2.get()
             };
             (
-                host.unwrap_or_else(|| "localhost".into()),
-                JsValue::from_bits(arg1.get().to_bits()).to_number(),
+                host.filter(|host| !host.is_empty())
+                    .unwrap_or_else(|| "localhost".into()),
+                match crate::jsvalue_to_owned_string(arg1.get()) {
+                    Some(text) => super::payload_options::port_number(&text),
+                    None => JsValue::from_bits(arg1.get().to_bits()).to_number(),
+                },
                 None,
                 callback,
                 p::undefined(),
@@ -521,7 +516,7 @@ pub(crate) fn connect(owner: f64, arg1: f64, arg2: f64, arg3: f64) -> f64 {
             });
             // The ordinary public data property belongs to the logical
             // Socket, not this transport incarnation. Reopen preserves it.
-            initialize_open_state(owner.get(), state.get());
+            open_state(state.get(), false);
         }
     }
     if JsValue::from_bits(p::record_get(state.get(), "unconnectedWriteFailed").to_bits()).to_bool()
@@ -549,7 +544,8 @@ pub(crate) fn connect(owner: f64, arg1: f64, arg2: f64, arg3: f64) -> f64 {
         let fields =
             &mut (*p::socket_ptr(socket).unwrap_or_else(super::payload_prototype::throw_miss)).ext;
         fields.connecting = true;
-        fields.host = host.clone();
+        fields.pipe = path.is_some();
+        fields.host = path.clone().unwrap_or_else(|| host.clone());
         fields.port = port as u16;
         fields.wanted = wanted;
     }
@@ -587,7 +583,10 @@ pub(crate) fn connect(owner: f64, arg1: f64, arg2: f64, arg3: f64) -> f64 {
         (*payload).ext.connect_async_id = provider::id(connect.get());
     }
     let path_connect = path.clone();
-    let result = match (path, custom_lookup) {
+    let family = crate::ip::classify_ip(&host);
+    // The list answers first: an address it may refuse is not dialed before.
+    let listed = path.is_none() && family != 0 && crate::block_list::is_set(owner.get());
+    let result = match (path, custom_lookup || listed) {
         (None, true) => {
             // SAFETY: The retained link belongs to this agent; projection checks family/open
             // lifecycle, and core access ends before `start` runs the lookup.
@@ -596,7 +595,7 @@ pub(crate) fn connect(owner: f64, arg1: f64, arg2: f64, arg3: f64) -> f64 {
                     p::socket_core(socket).unwrap_or_else(super::payload_prototype::throw_miss);
                 tl::link_tcp_connect_pending(&mut *core, socket)
             };
-            if begun.is_ok() {
+            if begun.is_ok() && custom_lookup {
                 super::payload_lookup::start(
                     owner.get(),
                     arg1.get(),
@@ -618,17 +617,26 @@ pub(crate) fn connect(owner: f64, arg1: f64, arg2: f64, arg3: f64) -> f64 {
         },
     };
     if let Err(failure) = result {
-        let error = error(&failure.code, &failure.message());
-        destroy(owner.get(), error);
+        let target = super::payload_io::pipe_target(socket);
+        let error = scope.root_nanbox(super::payload_io::socket_error_value(
+            &failure.syscall,
+            &failure.code,
+            target.as_ref(),
+        ));
+        if let Some(target) = target {
+            let path = events::string(&target.address);
+            let failed = [path, p::undefined(), p::undefined(), error.get()];
+            events::queue_emit(owner.get(), "connectionAttemptFailed", &failed);
+        }
+        destroy(owner.get(), error.get());
         if needs_tcp {
             provider::notify(tcp.get());
         }
         provider::notify(connect.get());
         return owner.get();
     }
-    let family = crate::ip::classify_ip(&host);
     if path_connect.is_none() && family != 0 {
-        super::payload_lookup::queue_attempt(owner.get(), &host, port, family);
+        super::payload_lookup::queue_attempt(owner.get(), &host, port, family, listed);
     }
     let snapshot = super::payload_io::snapshot(socket);
     if needs_tcp {
@@ -673,9 +681,57 @@ pub(crate) fn update_addresses(socket: OwnerLink) {
     }
 }
 
+/// The stream fields of a socket whose native memory is gone, in one number of
+/// its state record: a field each would cost every connection its writes.
+#[derive(Clone, Copy)]
+pub(crate) struct LastFlow(u32);
+
+impl LastFlow {
+    pub(crate) const KEY: &str = "lastFlow";
+    const READ_ENDED: u32 = 1;
+    const WRITE_ENDED: u32 = 1 << 1;
+    const FINISHED: u32 = 1 << 2;
+    const DID_READ: u32 = 1 << 3;
+    const FLOWING_SET: u32 = 1 << 4;
+    const FLOWING: u32 = 1 << 5;
+    /// The encoding tag plus one, in the four bits from this one on.
+    const ENCODING: u32 = 6;
+    /// `writableCorked`, from this bit on.
+    const CORKED: u32 = 10;
+
+    fn read(fields: &p::SocketFields) -> Self {
+        let bit = |on: bool, bit| if on { bit } else { 0 };
+        Self(
+            bit(fields.read_end_emitted, Self::READ_ENDED)
+                | bit(fields.write_ended, Self::WRITE_ENDED)
+                | bit(fields.shutdown_done, Self::FINISHED)
+                | bit(fields.did_read, Self::DID_READ)
+                | bit(fields.flowing.is_some(), Self::FLOWING_SET)
+                | bit(fields.flowing == Some(true), Self::FLOWING)
+                | fields
+                    .encoding
+                    .map_or(0, |tag| (tag as u32 + 1) << Self::ENCODING)
+                | (fields.cork_depth << Self::CORKED),
+        )
+    }
+
+    fn of(state: f64) -> Self {
+        Self(p::record_get(state, Self::KEY) as u32)
+    }
+
+    fn has(self, bit: u32) -> bool {
+        self.0 & bit != 0
+    }
+
+    fn encoding(self) -> Option<&'static str> {
+        let tag = (self.0 >> Self::ENCODING & 0xf).checked_sub(1)?;
+        ENCODING_NAMES.get(tag as usize).copied()
+    }
+}
+
 /// Copy terminal getters before disposing native memory. The owner and state
 /// remain ordinary, usable JS objects after the native resource is released.
-pub(crate) fn cache_before_release(owner: f64, socket: OwnerLink) {
+pub(crate) fn prepare_release(owner: f64, socket: OwnerLink) {
     let scope = TransientRootScope::enter();
     let owner = scope.root_nanbox(owner);
     // SAFETY: The retained link belongs to this agent; projection checks family/open lifecycle, and
@@ -685,34 +741,18 @@ pub(crate) fn cache_before_release(owner: f64, socket: OwnerLink) {
             let fields = &(*payload).ext;
             (
                 fields.bytes_read,
-                fields.bytes_written,
-                fields.read_end_emitted,
-                fields.write_ended,
-                fields.shutdown_done,
+                accepted_bytes(fields),
+                LastFlow::read(fields),
                 fields.local,
-                fields.peer,
+                fields.peer.filter(|_| fields.peer_asked),
             )
         })
     };
     let state = scope.root_nanbox(state(owner.get()));
-    if let Some((read, written, read_ended, write_ended, finished, local, peer)) = cached {
+    if let Some((read, written, flow, local, peer)) = cached {
         p::record_set(state.get(), "bytesRead", read as f64);
         p::record_set(state.get(), "bytesWritten", written as f64);
-        p::record_set(
-            state.get(),
-            "readableEnded",
-            f64::from_bits(JsValue::from_bool(read_ended).bits()),
-        );
-        p::record_set(
-            state.get(),
-            "writableEnded",
-            f64::from_bits(JsValue::from_bool(write_ended).bits()),
-        );
-        p::record_set(
-            state.get(),
-            "writableFinished",
-            f64::from_bits(JsValue::from_bool(finished).bits()),
-        );
+        p::record_set(state.get(), LastFlow::KEY, flow.0 as f64);
         for (key, address) in [("local", local), ("peer", peer)] {
             if let Some(address) = address {
                 let endpoint = scope.root_nanbox(events::string(&address.ip().to_string()));
@@ -736,9 +776,7 @@ pub(crate) fn cache_before_release(owner: f64, socket: OwnerLink) {
         for key in [
             "bytesRead",
             "bytesWritten",
-            "readableEnded",
-            "writableEnded",
-            "writableFinished",
+            LastFlow::KEY,
             "localAddress",
             "localPort",
             "localFamily",
@@ -757,6 +795,35 @@ pub(crate) fn cache_before_release(owner: f64, socket: OwnerLink) {
     );
 }
 
+/// The accepted socket stops counting when it is destroyed, even when the
+/// transport still owes its close callback. This can queue the server's
+/// 'close', so the socket's callbacks and 'error' must be queued before it.
+pub(crate) fn leave_server(owner: f64) {
+    let scope = TransientRootScope::enter();
+    let owner = scope.root_nanbox(owner);
+    let state = scope.root_nanbox(state(owner.get()));
+    let group = scope.root_nanbox(p::record_get(state.get(), "serverGroup"));
+    super::payload_server::child_closed(owner.get(), group.get());
+}
+
+/// `socket.destroySoon()`: the socket is destroyed once it sent everything.
+pub(crate) fn destroy_soon(owner: f64) -> f64 {
+    let scope = TransientRootScope::enter();
+    let owner = scope.root_nanbox(owner);
+    let is = |key| JsValue::from_bits(get(owner.get(), key).to_bits()).to_bool();
+    if is("writable") {
+        end(owner.get(), p::undefined(), p::undefined(), p::undefined());
+    }
+    if is("writableFinished") {
+        destroy(owner.get(), p::undefined());
+    } else {
+        // SAFETY: the owner is rooted; the lookup can run a getter of the program.
+        let method = unsafe { perry_ffi::runtime_get(owner.get(), b"destroy") };
+        once(owner.get(), "finish", method);
+    }
+    p::undefined()
+}
+
 pub(crate) fn destroy(owner: f64, error_value: f64) -> f64 {
     let scope = TransientRootScope::enter();
     let owner = scope.root_nanbox(owner);
@@ -772,16 +839,15 @@ pub(crate) fn destroy(owner: f64, error_value: f64) -> f64 {
     let state = scope.root_nanbox(state(owner.get()));
     if own == socket {
         let wrapper = scope.root_nanbox(p::record_get(state.get(), "tlsWrapper"));
-        if let Ok(wrapper_link) = p::socket_link(wrapper.get()) {
-            if wrapper.get().to_bits() != owner.get().to_bits()
+        if let Ok(wrapper_link) = p::socket_link(wrapper.get())
+            && wrapper.get().to_bits() != owner.get().to_bits()
                 && link(wrapper.get()) == socket
                 // SAFETY: This owner retains a stable cell on its agent; lifecycle lookup validates
                 // the family without dereferencing a disposed payload.
                 && unsafe { np::link_lifecycle(wrapper_link, &SOCKET) } == Ok(np::Lifecycle::Open)
-            {
-                destroy(wrapper.get(), error_value.get());
-                return owner.get();
-            }
+        {
+            destroy(wrapper.get(), error_value.get());
+            return owner.get();
         }
     }
     // SAFETY: This owner retains a stable cell on its agent; lifecycle lookup validates the family
@@ -805,13 +871,16 @@ pub(crate) fn destroy(owner: f64, error_value: f64) -> f64 {
         } else {
             [0; 4]
         }));
-        p::record_set(record.get(), "error", error_value.get());
+        if !JsValue::from_bits(error_value.get().to_bits()).is_undefined() {
+            p::record_set(record.get(), "error", error_value.get());
+            p::record_set(state.get(), "closeError", error_value.get());
+        }
         p::record_set(
             record.get(),
             "hadHandle",
             f64::from_bits(JsValue::TRUE.bits()),
         );
-        cache_before_release(owner.get(), socket);
+        prepare_release(owner.get(), socket);
         let failure = scope.root_nanbox(error("ERR_STREAM_DESTROYED", "Socket is closed"));
         cancel_callbacks(owner.get(), state.get(), failure.get());
         if !JsValue::from_bits(error_value.get().to_bits()).is_undefined()
@@ -819,6 +888,7 @@ pub(crate) fn destroy(owner: f64, error_value: f64) -> f64 {
         {
             events::queue_emit(owner.get(), "error", &[error_value.get()]);
         }
+        leave_server(owner.get());
         provider::capture_socket(state.get(), record.get());
         // SAFETY: The rooted owner retains these family-checked links; memory-only release follows
         // the native borrow, and owed completions retain their own cell references.
@@ -848,37 +918,43 @@ pub(crate) fn destroy(owner: f64, error_value: f64) -> f64 {
     if p::socket_link(wrapper.get()).is_ok() {
         p::own_set(close_record.get(), "tlsWrapper", wrapper.get());
     }
+    // The transport's own count: HTTP writes to it past the Socket's fields.
+    let pending = super::native_transport::pending_bytes(owner.get()) != 0;
     // SAFETY: The retained link belongs to this agent; projection checks family/open lifecycle,
     // and field/core access ends before allocation or JS.
     let (connecting, submitted) = unsafe {
         p::socket_ptr(socket)
             .ok()
-            .map_or((false, false), |payload| {
+            .map_or((false, Submitted::None), |payload| {
                 let fields = &(*payload).ext;
-                (fields.connecting, fields.queued > fields.cork_bytes.len())
+                let submitted = if pending {
+                    Submitted::Oldest
+                } else if fields.opened {
+                    Submitted::Before(fields.cork_users.first().copied().unwrap_or(u64::MAX))
+                } else {
+                    Submitted::None
+                };
+                (fields.connecting, submitted)
             })
     };
+    let sent = pending && super::payload_tls::all_sent(socket);
     let had_handle = own != socket || parts.is_some() || connecting;
-    p::own_set(
+    p::record_set(
         close_record.get(),
         "hadHandle",
         f64::from_bits(JsValue::from_bool(had_handle).bits()),
     );
     let had_error = !JsValue::from_bits(error_value.get().to_bits()).is_undefined()
         && !JsValue::from_bits(error_value.get().to_bits()).is_null();
-    {
-        p::own_set(
-            close_record.get(),
-            "error",
-            if had_error {
-                error_value.get()
-            } else {
-                p::undefined()
-            },
-        );
-        let group = scope.root_nanbox(p::record_get(state.get(), "serverGroup"));
-        p::own_set(close_record.get(), "serverGroup", group.get());
-    }
+    p::record_set(
+        close_record.get(),
+        "error",
+        if had_error {
+            error_value.get()
+        } else {
+            p::undefined()
+        },
+    );
     let cancelled = super::payload_lookup::pending_attempt(owner.get(), socket);
     // SAFETY: The retained link belongs to this agent; projection checks family/open lifecycle, and
     // field/core access ends before allocation or JS.
@@ -904,30 +980,49 @@ pub(crate) fn destroy(owner: f64, error_value: f64) -> f64 {
         );
         p::record_set(state.get(), "closeError", error_value.get());
     }
-    cache_before_release(owner.get(), socket);
+    prepare_release(owner.get(), socket);
     if own != socket {
-        cache_before_release(parent.get(), socket);
+        prepare_release(parent.get(), socket);
     }
-    // Data handed to the transport fails every pending callback as Node's
-    // handle does: ERR_SOCKET_CLOSED_BEFORE_CONNECTION while connecting,
-    // ECANCELED once open. Otherwise each callback gets its own stream error.
-    let callback_error = if had_error {
-        error_value.get()
-    } else if submitted && connecting {
-        error(
-            "ERR_SOCKET_CLOSED_BEFORE_CONNECTION",
-            "Socket closed before the connection was established",
-        )
-    } else if submitted {
-        super::payload_io::socket_error_value("write", "ECANCELED", None)
-    } else {
-        p::undefined()
-    };
-    cancel_callbacks(owner.get(), state.get(), callback_error);
+    if owes_callback(owner.get()) {
+        // Node's handle ends the write in flight when it closes: TLS records the
+        // kernel took are a success, other data is not. The rest of the
+        // callbacks wait for that one. With nothing in flight they all run now.
+        let result = scope.root_nanbox(if pending && connecting {
+            error(
+                "ERR_SOCKET_CLOSED_BEFORE_CONNECTION",
+                "Socket closed before the connection was established",
+            )
+        } else if pending && !sent {
+            super::payload_io::socket_error_value("write", "ECANCELED", None)
+        } else {
+            f64::from_bits(JsValue::NULL.bits())
+        });
+        let rest = if had_error {
+            error_value.get()
+        } else if pending && !sent {
+            result.get()
+        } else {
+            p::undefined()
+        };
+        let job = cancel_job(owner.get(), state.get(), submitted, result.get(), rest);
+        if let Some(job) = job {
+            if !pending {
+                // SAFETY: the fresh closure is queued before anything allocates.
+                unsafe { js_queue_next_tick(job) };
+            } else {
+                super::payload_closed::owe_callbacks(close_record.get(), job, connecting);
+            }
+        }
+    }
     // Logical failure follows pending callbacks, independently of the native
     // close acknowledgement. The one-shot lifecycle owns this publication.
     if had_error {
         events::queue_emit(owner.get(), "error", &[error_value.get()]);
+    }
+    leave_server(owner.get());
+    if own != socket {
+        leave_server(parent.get());
     }
     if let Some(target) = cancelled {
         super::payload_lookup::cancel_attempt(owner.get(), &target);
@@ -969,8 +1064,6 @@ pub(crate) fn destroy(owner: f64, error_value: f64) -> f64 {
             let parent_record =
                 scope.root_nanbox(super::payload_closed::record(parts.unwrap_or([0; 4])));
             p::own_set(parent_record.get(), "tlsWrapper", owner.get());
-            let group = scope.root_nanbox(p::record_get(parent_state.get(), "serverGroup"));
-            p::own_set(parent_record.get(), "serverGroup", group.get());
             provider::capture_socket(parent_state.get(), parent_record.get());
             super::payload_closed::append(parent_state.get(), parent_record.get());
         }
@@ -983,216 +1076,12 @@ pub(crate) fn destroy(owner: f64, error_value: f64) -> f64 {
                 "hadHandle",
                 f64::from_bits(JsValue::FALSE.bits()),
             );
-            let group = scope.root_nanbox(p::record_get(parent_state.get(), "serverGroup"));
-            p::own_set(parent_record.get(), "serverGroup", group.get());
             provider::capture_socket(parent_state.get(), parent_record.get());
             super::payload_io::queue_socket_closed(parent.get(), parent_record.get());
         }
         super::payload_io::queue_socket_closed(owner.get(), close_record.get());
     }
     owner.get()
-}
-
-fn array_ptr(array: f64) -> *mut ArrayHeader {
-    JsValue::from_bits(array.to_bits()).as_pointer()
-}
-
-enum CallbackKind {
-    Write,
-    End,
-}
-
-fn register_callback(owner: f64, callback: f64, kind: CallbackKind) -> u64 {
-    if !is_callback(callback) {
-        return 0;
-    }
-    let scope = TransientRootScope::enter();
-    let owner = scope.root_nanbox(owner);
-    let callback = scope.root_nanbox(callback);
-    let socket = link(owner.get());
-    let _account = p::AccountSocket(socket);
-    // SAFETY: The retained link belongs to this agent; projection checks family/open lifecycle, and
-    // field/core access ends before allocation or JS.
-    let user = unsafe {
-        let fields =
-            &mut (*p::socket_ptr(socket).unwrap_or_else(super::payload_prototype::throw_miss)).ext;
-        fields.callback_seq = fields.callback_seq.checked_add(1).unwrap_or_else(|| {
-            perry_ffi::throw_with_code(
-                "Socket callback sequence exhausted",
-                "ERR_OUT_OF_RANGE",
-                perry_ffi::ErrorKind::RangeError,
-            )
-        });
-        fields.callback_seq
-    };
-    let state = scope.root_nanbox(state(owner.get()));
-    let callbacks = scope.root_nanbox(p::record_get(state.get(), "callbacks"));
-    // SAFETY: the new entry and the queue are rooted; each call reloads their addresses, and the
-    // callback's word is written into the entry before anything can move it.
-    unsafe {
-        let entry = [
-            JsValue::from_number(user as f64),
-            JsValue::UNDEFINED,
-            JsValue::from_bool(matches!(kind, CallbackKind::End)),
-        ]
-        .map(|v| v.bits());
-        let entry = scope.root_addr(js_array_from_jsvalue(entry.as_ptr(), 3) as i64);
-        perry_ffi::js_array_set(
-            entry.get() as *mut ArrayHeader,
-            1,
-            JsValue::from_bits(callback.get().to_bits()),
-        );
-        let updated = perry_ffi::js_array_push(
-            array_ptr(callbacks.get()),
-            JsValue::from_object_ptr(entry.get() as *mut ArrayHeader),
-        );
-        p::record_set(state.get(), "callbacks", p::boxed_addr(updated as i64));
-    }
-    user
-}
-
-pub(crate) fn write_callback(owner: f64, callback: f64) -> u64 {
-    register_callback(owner, callback, CallbackKind::Write)
-}
-
-/// Writes retire in submission order. Consuming the JS queue's prefix also
-/// bounds its retained capacity for long-lived sockets; there is no token map.
-pub(crate) fn take_callback(owner: f64, user: u64) -> f64 {
-    if user == 0 {
-        return p::undefined();
-    }
-    let scope = TransientRootScope::enter();
-    let owner = scope.root_nanbox(owner);
-    let state = scope.root_nanbox(state(owner.get()));
-    let callbacks = scope.root_nanbox(p::record_get(state.get(), "callbacks"));
-    // SAFETY: This binding-created array is reached through a rooted record; reads/shift are
-    // callback-free, with in-bounds queue entries and no retained element pointer.
-    unsafe {
-        let callbacks_ptr = array_ptr(callbacks.get());
-        if callbacks_ptr.is_null() || perry_ffi::js_array_length(callbacks_ptr) == 0 {
-            return p::undefined();
-        }
-        let entry = perry_ffi::js_array_get(callbacks_ptr, 0);
-        let entry_ptr = entry.as_pointer::<ArrayHeader>();
-        if perry_ffi::js_array_get(entry_ptr, 0).to_number() as u64 != user {
-            return p::undefined();
-        }
-        let callback = perry_ffi::js_array_get(entry_ptr, 1);
-        js_array_shift_f64(callbacks_ptr);
-        f64::from_bits(callback.bits())
-    }
-}
-
-unsafe extern "C" fn cancel_tick(closure: *const RawClosureHeader, _: JsThis) -> f64 {
-    unsafe {
-        let scope = TransientRootScope::enter();
-        let owner = scope.root_nanbox(perry_ffi::closure_capture_f64(closure, 0));
-        let callbacks = scope.root_nanbox(perry_ffi::closure_capture_f64(closure, 1));
-        let failure = scope.root_nanbox(perry_ffi::closure_capture_f64(closure, 2));
-        let resource = scope.root_nanbox(perry_ffi::closure_capture_f64(closure, 3));
-        // An undefined failure is the stream's own destroyed error, named for the
-        // call each callback belongs to.
-        let failure_for = |end: bool| {
-            if !JsValue::from_bits(failure.get().to_bits()).is_undefined() {
-                return failure.get();
-            }
-            let call = if end { "end" } else { "write" };
-            error(
-                "ERR_STREAM_DESTROYED",
-                &format!("Cannot call {call} after a stream was destroyed"),
-            )
-        };
-        // End callbacks use their actual dispatch array as `this`, as Node does.
-        // Move them out of the detached queue entries, leaving only their indices;
-        // the array below is the invocation source, not a receiver-only copy.
-        let mut end_callbacks = scope.root_addr(perry_ffi::js_array_alloc(0) as i64);
-        let count = perry_ffi::js_array_length(array_ptr(callbacks.get()));
-        for index in 0..count {
-            let entry = scope.root_nanbox(f64::from_bits(
-                perry_ffi::js_array_get(array_ptr(callbacks.get()), index).bits(),
-            ));
-            if perry_ffi::js_array_get(array_ptr(entry.get()), 2).bits() == JsValue::TRUE.bits() {
-                let callback = scope.root_nanbox(f64::from_bits(
-                    perry_ffi::js_array_get(array_ptr(entry.get()), 1).bits(),
-                ));
-                let position = perry_ffi::js_array_length(end_callbacks.get() as *mut ArrayHeader);
-                end_callbacks = scope.root_addr(perry_ffi::js_array_push(
-                    end_callbacks.get() as *mut ArrayHeader,
-                    JsValue::from_bits(callback.get().to_bits()),
-                ) as i64);
-                perry_ffi::js_array_set(
-                    array_ptr(entry.get()),
-                    1,
-                    JsValue::from_number(position as f64),
-                );
-            }
-        }
-        loop {
-            if perry_ffi::js_array_length(array_ptr(callbacks.get())) == 0 {
-                break;
-            }
-            let entry = scope.root_nanbox(js_array_shift_f64(array_ptr(callbacks.get())));
-            if perry_ffi::js_array_get(array_ptr(entry.get()), 2).bits() == JsValue::TRUE.bits() {
-                let position =
-                    perry_ffi::js_array_get(array_ptr(entry.get()), 1).to_number() as u32;
-                let callback = scope.root_nanbox(f64::from_bits(
-                    perry_ffi::js_array_get(end_callbacks.get() as *mut ArrayHeader, position)
-                        .bits(),
-                ));
-                // The real queued TickObject already owns context/exception restoration.
-                // Reload the rooted dispatch array after each potentially reentrant call.
-                events::call(
-                    callback.get(),
-                    JsThis::from_f64(p::boxed_addr(end_callbacks.get())),
-                    &[failure_for(true)],
-                );
-            } else {
-                let callback = scope.root_nanbox(f64::from_bits(
-                    perry_ffi::js_array_get(array_ptr(entry.get()), 1).bits(),
-                ));
-                events::call_in(
-                    resource.get(),
-                    callback.get(),
-                    JsThis::UNDEFINED,
-                    &[failure_for(false)],
-                );
-            }
-        }
-        let _ = owner;
-        p::undefined()
-    }
-}
-
-pub(crate) fn cancel_callbacks(owner: f64, state: f64, error: f64) {
-    let scope = TransientRootScope::enter();
-    let owner = scope.root_nanbox(owner);
-    let state = scope.root_nanbox(state);
-    let error = scope.root_nanbox(error);
-    let callbacks = scope.root_nanbox(p::record_get(state.get(), "callbacks"));
-    // SAFETY: This binding-created array is reached through a rooted record; reads/shift are
-    // callback-free, with in-bounds queue entries and no retained element pointer.
-    if unsafe { perry_ffi::js_array_length(array_ptr(callbacks.get())) } == 0 {
-        return;
-    }
-    // SAFETY: This allocation runs on the owning agent; its array result is rooted or installed
-    // into a rooted record before further allocation.
-    let replacement = unsafe { perry_ffi::js_array_alloc(0) };
-    p::record_set(state.get(), "callbacks", p::boxed_addr(replacement as i64));
-    let resource = scope.root_nanbox(provider::resource(owner.get()));
-    let job = scope.root_addr(perry_ffi::alloc_closure(
-        perry_ffi::js_function_info!(cancel_tick, 0; with_flags(perry_ffi::FN_BUILTIN)),
-        4,
-    ) as i64);
-    // SAFETY: The rooted closure was allocated with these capture slots; every JS capture is rooted
-    // until the scheduled job owns its traced edge.
-    unsafe {
-        let job_ptr = job.get() as *mut RawClosureHeader;
-        perry_ffi::set_closure_capture_f64(job_ptr, 0, owner.get());
-        perry_ffi::set_closure_capture_f64(job_ptr, 1, callbacks.get());
-        perry_ffi::set_closure_capture_f64(job_ptr, 2, error.get());
-        perry_ffi::set_closure_capture_f64(job_ptr, 3, resource.get());
-        js_queue_next_tick(job.get());
-    }
 }
 
 unsafe extern "C" fn unopened_write_tick(closure: *const RawClosureHeader, _: JsThis) -> f64 {
@@ -1231,12 +1120,47 @@ fn unopened_write_failure(owner: f64, callback: f64) {
     }
 }
 
+/// Node's `writeAfterFIN`: both sides of a socket without `allowHalfOpen` ended.
+fn ended_by_peer(owner: f64) -> f64 {
+    if p::own_get(owner, "allowHalfOpen").to_bits() != JsValue::FALSE.bits() {
+        return error("ERR_STREAM_WRITE_AFTER_END", "write after end");
+    }
+    let message = "This socket has been ended by the other party";
+    error("EPIPE", message)
+}
+
+/// The error of a `write()` on a closed socket, or of an `end()` with a chunk.
+fn closed_write_error(owner: f64, by_end: bool) -> f64 {
+    let scope = TransientRootScope::enter();
+    let owner = scope.root_nanbox(owner);
+    let last = LastFlow::of(state(owner.get()));
+    if !last.has(LastFlow::WRITE_ENDED) {
+        return error(
+            "ERR_STREAM_DESTROYED",
+            "Cannot call write after a stream was destroyed",
+        );
+    }
+    if last.has(LastFlow::READ_ENDED) && !by_end {
+        return ended_by_peer(owner.get());
+    }
+    error("ERR_STREAM_WRITE_AFTER_END", "write after end")
+}
+
+fn already_finished() -> f64 {
+    error(
+        "ERR_STREAM_ALREADY_FINISHED",
+        "Cannot call end after a stream was finished",
+    )
+}
+
 pub(crate) fn write(owner: f64, chunk: f64, encoding: f64, callback: f64) -> f64 {
     let scope = TransientRootScope::enter();
     let owner = scope.root_nanbox(owner);
     let chunk = scope.root_nanbox(chunk);
     let encoding = scope.root_nanbox(encoding);
     let callback = scope.root_nanbox(callback);
+    let encoding = scope.root_nanbox(as_callback(encoding.get()));
+    let callback = scope.root_nanbox(as_callback(callback.get()));
     let callback = scope.root_nanbox(if is_callback(encoding.get()) {
         encoding.get()
     } else {
@@ -1251,9 +1175,14 @@ pub(crate) fn write(owner: f64, chunk: f64, encoding: f64, callback: f64) -> f64
     } else {
         encoding.get()
     };
-    let bytes =
-        unsafe { crate::jsvalue::jsvalue_to_encoded_socket_bytes(chunk.get(), encoding_value) }
-            .unwrap_or_default();
+    let bytes = unsafe {
+        // Of the socket itself: a TLS socket over another one has its own.
+        let default = p::socket_link(owner.get())
+            .and_then(|own| p::socket_ptr(own))
+            .map_or(0, |payload| (*payload).ext.default_encoding);
+        crate::jsvalue::socket_write_bytes(chunk.get(), encoding_value, default)
+    }
+    .unwrap_or_default();
     // SAFETY: The receiver is rooted and projection validates its agent, family and open lifecycle;
     // the pointer is consumed before allocation/JS or freshly projected afterward.
     let window = match unsafe { super::native_transport::transport_window(owner.get()) } {
@@ -1264,10 +1193,7 @@ pub(crate) fn write(owner: f64, chunk: f64, encoding: f64, callback: f64) -> f64
             // family without dereferencing a disposed payload.
             if unsafe { np::link_lifecycle(socket, &SOCKET) } == Ok(np::Lifecycle::Closed) {
                 if is_callback(callback.get()) {
-                    let error = error(
-                        "ERR_STREAM_DESTROYED",
-                        "Cannot call write after a stream was destroyed",
-                    );
+                    let error = closed_write_error(owner.get(), false);
                     events::queue_call(owner.get(), callback.get(), &[error]);
                 }
                 return f64::from_bits(JsValue::FALSE.bits());
@@ -1279,11 +1205,12 @@ pub(crate) fn write(owner: f64, chunk: f64, encoding: f64, callback: f64) -> f64
     let _account = p::AccountSocket(socket);
     // SAFETY: The preceding successful projection proves this payload is live; this access ends
     // before allocation or JS, and TLS results require a fresh generation check.
-    let (unopened, ended) = unsafe {
+    let (unopened, ended, read_ended) = unsafe {
         let fields = &(*window.payload).ext;
         (
             !fields.opened && !fields.connecting && fields.cork_depth == 0,
             fields.write_ended,
+            fields.read_end_emitted,
         )
     };
     if unopened {
@@ -1291,7 +1218,10 @@ pub(crate) fn write(owner: f64, chunk: f64, encoding: f64, callback: f64) -> f64
         return f64::from_bits(JsValue::FALSE.bits());
     }
     if ended {
-        let error = scope.root_nanbox(error("ERR_STREAM_WRITE_AFTER_END", "write after end"));
+        let error = scope.root_nanbox(match read_ended {
+            true => ended_by_peer(owner.get()),
+            false => error("ERR_STREAM_WRITE_AFTER_END", "write after end"),
+        });
         if is_callback(callback.get()) {
             events::queue_call(owner.get(), callback.get(), &[error.get()]);
         }
@@ -1339,7 +1269,8 @@ pub(crate) fn write(owner: f64, chunk: f64, encoding: f64, callback: f64) -> f64
     if !corked {
         // SAFETY: The freshly projected window is current; plain I/O is callback-free and TLS ends
         // the native borrow before JS. Its generation is rechecked before using results.
-        let result = unsafe { super::payload_tls::write_proven(owner.get(), window, &bytes, user) };
+        let result =
+            unsafe { super::payload_tls::write_proven(owner.get(), window, &[], &bytes, user) };
         match result {
             // SAFETY: The retained link belongs to this agent; projection checks family/open
             // lifecycle, and field/core access ends before allocation or JS.
@@ -1349,10 +1280,9 @@ pub(crate) fn write(owner: f64, chunk: f64, encoding: f64, callback: f64) -> f64
                 } else if write_snapshot
                     .as_ref()
                     .is_some_and(|snapshot| super::payload_io::matches(socket, snapshot))
+                    && let Ok(payload) = p::socket_ptr(socket)
                 {
-                    if let Ok(payload) = p::socket_ptr(socket) {
-                        (*payload).ext.queued = queued;
-                    }
+                    (*payload).ext.queued = queued;
                 }
             },
             Err(failure) => {
@@ -1391,12 +1321,16 @@ pub(crate) fn write(owner: f64, chunk: f64, encoding: f64, callback: f64) -> f64
     };
     // SAFETY: The preceding successful projection proves this payload is live; this access ends
     // before allocation or JS, and TLS results require a fresh generation check.
-    let below = unsafe {
+    let (below, waits) = unsafe {
         let fields = &mut (*payload).ext;
-        let below = fields.queued < HIGH_WATER_MARK;
+        let below = fields.queued < fields.write_high_water.unwrap_or(HIGH_WATER_MARK);
         fields.need_drain |= !below;
-        below
+        let heard = user != 0 || !below;
+        (below, heard && !corked && fields.queued != 0)
     };
+    if waits {
+        provider::wrote_in_part(owner.get());
+    }
     f64::from_bits(JsValue::from_bool(below).bits())
 }
 
@@ -1469,11 +1403,17 @@ fn flush_cork(owner: f64) {
     match result {
         // SAFETY: The retained link belongs to this agent; projection checks family/open lifecycle,
         // and field/core access ends before allocation or JS.
-        Ok(queued) => unsafe {
-            if let Ok(payload) = p::socket_ptr(socket) {
-                (*payload).ext.queued = queued;
+        Ok(queued) => {
+            let need_drain = unsafe {
+                p::socket_ptr(socket).is_ok_and(|payload| {
+                    (*payload).ext.queued = queued;
+                    (*payload).ext.need_drain
+                })
+            };
+            if queued != 0 && (user != 0 || need_drain) {
+                provider::wrote_in_part(owner.get());
             }
-        },
+        }
         Err(failure) => {
             let error = error(&failure.code, &failure.message());
             destroy(owner.get(), error);
@@ -1487,6 +1427,9 @@ pub(crate) fn end(owner: f64, chunk: f64, encoding: f64, callback: f64) -> f64 {
     let chunk = scope.root_nanbox(chunk);
     let encoding = scope.root_nanbox(encoding);
     let callback = scope.root_nanbox(callback);
+    let chunk = scope.root_nanbox(as_callback(chunk.get()));
+    let encoding = scope.root_nanbox(as_callback(encoding.get()));
+    let callback = scope.root_nanbox(as_callback(callback.get()));
     // Normalize end's overload before write can interpret an encoding as its own callback.
     let (chunk_value, encoding_value, callback_value) = if is_callback(chunk.get()) {
         (p::undefined(), p::undefined(), chunk.get())
@@ -1503,11 +1446,36 @@ pub(crate) fn end(owner: f64, chunk: f64, encoding: f64, callback: f64) -> f64 {
     // SAFETY: This owner retains a stable cell on its agent; lifecycle lookup validates the family
     // without dereferencing a disposed payload.
     if unsafe { np::link_lifecycle(socket, &SOCKET) } == Ok(np::Lifecycle::Closed) {
+        let has_chunk = {
+            let chunk = JsValue::from_bits(chunk.get().to_bits());
+            !chunk.is_undefined() && !chunk.is_null()
+        };
+        let state = scope.root_nanbox(state(owner.get()));
+        let last = LastFlow::of(state.get());
+        if !has_chunk && !last.has(LastFlow::WRITE_ENDED) {
+            let failure = JsValue::from_bits(p::record_get(state.get(), "closeError").to_bits());
+            if failure.is_undefined() || failure.is_null() {
+                // Node waits for a 'finish' that a destroyed stream never emits,
+                // so only an owed write callback brings this one along.
+                let ended = last.0 | LastFlow::WRITE_ENDED;
+                p::record_set(state.get(), LastFlow::KEY, ended as f64);
+                if is_callback(callback.get()) {
+                    super::payload_callbacks::join_cancelled(state.get(), callback.get());
+                }
+                return owner.get();
+            }
+        }
         if is_callback(callback.get()) {
-            let error = error(
-                "ERR_STREAM_DESTROYED",
-                "Cannot call end after a stream was destroyed",
-            );
+            let error = if has_chunk {
+                closed_write_error(owner.get(), true)
+            } else if last.has(LastFlow::FINISHED) {
+                already_finished()
+            } else {
+                error(
+                    "ERR_STREAM_DESTROYED",
+                    "Cannot call end after a stream was destroyed",
+                )
+            };
             events::queue_call(owner.get(), callback.get(), &[error]);
         }
         return owner.get();
@@ -1540,7 +1508,7 @@ pub(crate) fn end(owner: f64, chunk: f64, encoding: f64, callback: f64) -> f64 {
     };
     if finished {
         if is_callback(callback.get()) {
-            events::queue_call(owner.get(), callback.get(), &[]);
+            events::queue_call(owner.get(), callback.get(), &[already_finished()]);
         }
         return owner.get();
     }
@@ -1672,10 +1640,10 @@ unsafe extern "C" fn drain_end_tick(closure: *const RawClosureHeader, _: JsThis)
         let current = p::socket_core(socket)
             .ok()
             .and_then(|core| tl::link_handle_parts(&mut *core, socket));
-        if current == Some(parts) {
-            if let Some(user) = take_drained_end(socket) {
-                super::payload_io::shutdown(owner.get(), user);
-            }
+        if current == Some(parts)
+            && let Some(user) = take_drained_end(socket)
+        {
+            super::payload_io::shutdown(owner.get(), user);
         }
         p::undefined()
     }
@@ -1718,6 +1686,7 @@ pub(crate) fn read(owner: f64, size: f64) -> f64 {
             if count == 0 {
                 return None;
             }
+            fields.did_read = true;
             let mut bytes = buffer.drain(..count).collect::<Vec<u8>>();
             let Some(tag) = fields.encoding else {
                 return Some((bytes, None));
@@ -1841,6 +1810,12 @@ pub(crate) fn set_ref(owner: f64, referenced: bool) -> f64 {
     owner.get()
 }
 
+/// `bytesWritten`: what the transport took and what still waits for it.
+fn accepted_bytes(fields: &p::SocketFields) -> u64 {
+    let held = fields.held_tls_writes.iter().map(|write| write.0.len());
+    fields.submitted + (fields.cork_bytes.len() + held.sum::<usize>()) as u64
+}
+
 pub(crate) fn get(owner: f64, key: &str) -> f64 {
     let scope = TransientRootScope::enter();
     let owner = scope.root_nanbox(owner);
@@ -1850,16 +1825,61 @@ pub(crate) fn get(owner: f64, key: &str) -> f64 {
     if key == "destroyed" {
         return p::record_get(state.get(), key);
     }
+    if key == "errored" {
+        let error = p::record_get(state.get(), "closeError");
+        return if JsValue::from_bits(error.to_bits()).is_undefined() {
+            f64::from_bits(JsValue::NULL.bits())
+        } else {
+            error
+        };
+    }
+    if key == "readableAborted" {
+        let gone = JsValue::from_bits(p::record_get(state.get(), "destroyed").to_bits()).to_bool();
+        let ended =
+            gone && JsValue::from_bits(get(owner.get(), "readableEnded").to_bits()).to_bool();
+        return f64::from_bits(JsValue::from_bool(gone && !ended).bits());
+    }
     if key == "writableHighWaterMark" || key == "readableHighWaterMark" {
-        return HIGH_WATER_MARK as f64;
+        // SAFETY: The projection checks family and lifecycle, and ends here.
+        let own = p::socket_link(owner.get())
+            .and_then(|link| unsafe { p::socket_ptr(link) })
+            .ok()
+            .and_then(|payload| unsafe { (*payload).ext.write_high_water })
+            .filter(|_| key == "writableHighWaterMark");
+        return own.unwrap_or(HIGH_WATER_MARK) as f64;
     }
     if key == "_readableState" || key == "_writableState" {
-        let cached = scope.root_nanbox(p::record_get(state.get(), key));
-        if JsValue::from_bits(cached.get().to_bits()).is_pointer() {
-            return cached.get();
-        }
-        let object = scope.root_nanbox(f64::from_bits(perry_ffi::alloc_object().bits()));
+        let cached = p::record_get(state.get(), key);
+        let object = scope.root_nanbox(if JsValue::from_bits(cached.to_bits()).is_pointer() {
+            cached
+        } else {
+            f64::from_bits(perry_ffi::alloc_object().bits())
+        });
         p::record_set(state.get(), key, object.get());
+        // The fields a library reads instead of the public getters: `ws` asks
+        // for the length of both and for `endEmitted` and `finished`.
+        let fields: &[(&str, &str)] = if key == "_readableState" {
+            &[
+                ("length", "readableLength"),
+                ("highWaterMark", "readableHighWaterMark"),
+                ("ended", "readableEnded"),
+                ("endEmitted", "readableEnded"),
+            ]
+        } else {
+            &[
+                ("length", "writableLength"),
+                ("highWaterMark", "writableHighWaterMark"),
+                ("ended", "writableEnded"),
+                ("finished", "writableFinished"),
+                ("needDrain", "writableNeedDrain"),
+            ]
+        };
+        for (field, getter) in fields {
+            let value = get(owner.get(), getter);
+            p::own_set(object.get(), field, value);
+        }
+        let no = f64::from_bits(JsValue::from_bool(false).bits());
+        p::own_set(object.get(), "objectMode", no);
         return object.get();
     }
     enum Scalar {
@@ -1867,12 +1887,17 @@ pub(crate) fn get(owner: f64, key: &str) -> f64 {
         Text(String),
         Cached,
     }
+    let last_flag = |flag| {
+        let set = LastFlow::of(state.get()).has(flag);
+        Scalar::Value(f64::from_bits(JsValue::from_bool(set).bits()))
+    };
     // SAFETY: The retained link belongs to this agent; projection checks family/open lifecycle, and
     // field/core access ends before allocation or JS.
     let value = unsafe {
         match p::socket_ptr(socket) {
             Ok(payload) => {
-                let fields = &(*payload).ext;
+                let fields = &mut (*payload).ext;
+                fields.peer_asked |= fields.peer.is_some() && key.starts_with("remote");
                 let bool_value =
                     |value| Scalar::Value(f64::from_bits(JsValue::from_bool(value).bits()));
                 match key {
@@ -1894,9 +1919,8 @@ pub(crate) fn get(owner: f64, key: &str) -> f64 {
                     },
                     "writableNeedDrain" => bool_value(fields.need_drain),
                     "bytesRead" => Scalar::Value(fields.bytes_read as f64),
-                    "bytesWritten" => Scalar::Value(
-                        fields.bytes_written.saturating_add(fields.queued as u64) as f64,
-                    ),
+                    "bytesWritten" => Scalar::Value(accepted_bytes(fields) as f64),
+                    "readableDidRead" => bool_value(fields.did_read),
                     "bufferSize" if !fields.opened && !fields.connecting => {
                         Scalar::Value(p::undefined())
                     }
@@ -1965,9 +1989,32 @@ pub(crate) fn get(owner: f64, key: &str) -> f64 {
                 "writableObjectMode" | "readableObjectMode" => {
                     Scalar::Value(f64::from_bits(JsValue::FALSE.bits()))
                 }
-                "writableLength" | "writableCorked" | "readableLength" => Scalar::Value(0.0),
+                "writableLength" | "readableLength" => Scalar::Value(0.0),
+                "writableCorked" => {
+                    let last = LastFlow::of(state.get());
+                    Scalar::Value(f64::from(last.0 >> LastFlow::CORKED))
+                }
                 "readyState" => Scalar::Text("closed".into()),
                 "bufferSize" => Scalar::Value(p::undefined()),
+                "readableEnded" => last_flag(LastFlow::READ_ENDED),
+                "writableEnded" => last_flag(LastFlow::WRITE_ENDED),
+                "writableFinished" => last_flag(LastFlow::FINISHED),
+                "readableDidRead" => last_flag(LastFlow::DID_READ),
+                "readableFlowing" => {
+                    let last = LastFlow::of(state.get());
+                    Scalar::Value(f64::from_bits(
+                        if last.has(LastFlow::FLOWING_SET) {
+                            JsValue::from_bool(last.has(LastFlow::FLOWING))
+                        } else {
+                            JsValue::NULL
+                        }
+                        .bits(),
+                    ))
+                }
+                "readableEncoding" => match LastFlow::of(state.get()).encoding() {
+                    Some(name) => Scalar::Text(name.into()),
+                    None => Scalar::Value(f64::from_bits(JsValue::NULL.bits())),
+                },
                 _ => Scalar::Cached,
             },
         }
@@ -1988,55 +2035,7 @@ pub(crate) fn get(owner: f64, key: &str) -> f64 {
 }
 
 unsafe extern "C" {
-    fn js_net_validate_socket_timeout(value: f64);
     fn js_net_validate_tos(value: f64) -> i32;
-}
-
-pub(crate) fn set_timeout(owner: f64, ms: f64, callback: f64) -> f64 {
-    let scope = TransientRootScope::enter();
-    let owner = scope.root_nanbox(owner);
-    let callback = scope.root_nanbox(callback);
-    let socket = link(owner.get());
-    let _account = p::AccountSocket(socket);
-    // SAFETY: The validator consumes scalar arguments on this agent; no payload borrow is held when
-    // it throws.
-    unsafe {
-        js_net_validate_socket_timeout(ms);
-    }
-    once(owner.get(), "timeout", callback.get());
-    // SAFETY: The retained link belongs to this agent; projection checks family/open lifecycle, and
-    // field/core access ends before allocation or JS.
-    unsafe {
-        if let Ok(payload) = p::socket_ptr(socket) {
-            (*payload).ext.timeout_ms = ms.max(0.0) as u64;
-            let core = std::ptr::addr_of_mut!((*payload).core);
-            if ms > 0.0 {
-                let _ = tl::link_deadline_arm(&mut *core, socket, ms as u64);
-            } else {
-                let _ = tl::link_deadline_cancel(&mut *core, socket);
-            }
-        }
-    }
-    owner.get()
-}
-
-pub(crate) fn refresh_timeout(socket: OwnerLink) {
-    // SAFETY: The retained link belongs to this agent; projection checks family/open lifecycle, and
-    // field/core access ends before allocation or JS.
-    unsafe {
-        let Ok(payload) = p::socket_ptr(socket) else {
-            return;
-        };
-        refresh_timeout_proven(&mut *payload, socket);
-    }
-}
-
-/// Call only inside a callback-free projected window.
-pub(crate) fn refresh_timeout_proven(payload: &mut p::SocketPayload, socket: OwnerLink) {
-    let timeout = payload.ext.timeout_ms;
-    if timeout != 0 {
-        let _ = tl::link_deadline_arm(&mut payload.core, socket, timeout);
-    }
 }
 
 pub(crate) fn set_tos(owner: f64, value: f64) -> f64 {
@@ -2079,6 +2078,20 @@ pub(crate) fn set_encoding(owner: f64, encoding: f64) -> f64 {
         if let Ok(payload) = p::socket_ptr(socket) {
             (*payload).ext.encoding = Some(encoding);
             (*payload).ext.undecoded.clear();
+        }
+    }
+    owner.get()
+}
+
+pub(crate) fn set_default_encoding(owner: f64, encoding: f64) -> f64 {
+    let scope = TransientRootScope::enter();
+    let owner = scope.root_nanbox(owner);
+    // SAFETY: The argument is a live JS value on this agent; validation finishes before any payload
+    // projection, whose access ends before allocation or JS.
+    unsafe {
+        let encoding = crate::jsvalue::default_encoding_tag(encoding);
+        if let Ok(payload) = p::socket_link(owner.get()).and_then(|own| p::socket_ptr(own)) {
+            (*payload).ext.default_encoding = encoding;
         }
     }
     owner.get()
@@ -2277,6 +2290,10 @@ unsafe extern "C" fn readable_tick(closure: *const RawClosureHeader, _: JsThis) 
         if buffered {
             events::emit(owner.get(), "readable", &[]);
         }
+        // Node's `emitReadable_` ends in a flow.
+        if p::socket_ptr(socket).is_ok_and(|payload| (*payload).ext.flowing == Some(true)) {
+            flow(owner.get());
+        }
         p::undefined()
     }
 }
@@ -2290,6 +2307,11 @@ pub(crate) fn readable_listener(owner: f64) {
     if let Ok(payload) = unsafe { p::socket_ptr(link(owner)) } {
         unsafe { (*payload).ext.flowing = Some(false) };
     }
+    schedule_readable(owner);
+}
+
+/// Tell the readers, on the next tick, of the bytes that are buffered.
+pub(crate) fn schedule_readable(owner: f64) {
     let scope = TransientRootScope::enter();
     let owner = scope.root_nanbox(owner);
     let job = scope.root_addr(perry_ffi::alloc_closure(
@@ -2305,7 +2327,7 @@ pub(crate) fn readable_listener(owner: f64) {
 }
 
 /// Returns false when the failure destroyed the socket.
-fn start_read(owner: f64, socket: OwnerLink) -> bool {
+pub(crate) fn start_read(owner: f64, socket: OwnerLink) -> bool {
     // SAFETY: The retained link belongs to this agent; projection checks family/open lifecycle,
     // and field/core access ends before allocation or JS.
     let result = unsafe {

@@ -1,6 +1,6 @@
 //! Immutable original-module facts bound to actual linked callable entries.
 use crate::module::LlModule;
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use perry_hir::{ClassComputedMemberKind, Module};
 use std::collections::{BTreeSet, HashMap};
 
@@ -257,22 +257,26 @@ mod tests {
     #[test]
     fn native_facts_refuse_missing_initializers_unemitted_code_and_invalid_flags() {
         let mut ll = LlModule::new("x86_64-pc-windows-msvc");
-        assert!(emit(&mut ll, &module(), "bad", true, "staticlib", &[])
+        assert!(
+            emit(&mut ll, &module(), "bad", true, "staticlib", &[])
+                .unwrap_err()
+                .to_string()
+                .contains("initializer")
+        );
+        define(&mut ll, "perry_module_init");
+        assert!(
+            emit(
+                &mut ll,
+                &module(),
+                "bad",
+                true,
+                "staticlib",
+                &["missing".into()]
+            )
             .unwrap_err()
             .to_string()
-            .contains("initializer"));
-        define(&mut ll, "perry_module_init");
-        assert!(emit(
-            &mut ll,
-            &module(),
-            "bad",
-            true,
-            "staticlib",
-            &["missing".into()]
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("unemitted"));
+            .contains("unemitted")
+        );
         let mut invalid = module();
         invalid.native_module_facts.as_mut().unwrap().flags = 2;
         assert!(emit(&mut ll, &invalid, "bad", true, "staticlib", &[]).is_err());
@@ -281,7 +285,11 @@ mod tests {
     fn native_facts_and_class_image_share_one_token_through_real_partitioning() {
         let ast = perry_parser::parse_typescript("class A {}", "facts.ts").unwrap();
         let mut hir = perry_hir::lower_module_full(
-            &ast, "facts", "facts.ts", 41, None, None, None, false, false,
+            &ast,
+            "facts",
+            "facts.ts",
+            41,
+            perry_hir::LowerOptions::default(),
         )
         .unwrap()
         .0;
@@ -322,7 +330,11 @@ mod tests {
         )
         .unwrap();
         let hir = perry_hir::lower_module_full(
-            &ast, "facts", "facts.ts", 41, None, None, None, false, false,
+            &ast,
+            "facts",
+            "facts.ts",
+            41,
+            perry_hir::LowerOptions::default(),
         )
         .unwrap()
         .0;

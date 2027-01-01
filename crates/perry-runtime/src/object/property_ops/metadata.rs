@@ -16,20 +16,20 @@ pub extern "C" fn js_reflect_define_metadata(
     let value = scope.root_nanbox_f64(value);
     let target = scope.root_nanbox_f64(target);
     let property_key = scope.root_nanbox_f64(property_key);
-    if let Some(key) = metadata_key_part(key.get_nanbox_f64()) {
-        if let Some(property_key) = metadata_property_key_part(property_key.get_nanbox_f64()) {
-            let _no_move = crate::gc::GcSuppressScope::new();
-            unsafe {
-                let record = metadata_record(target.get_nanbox_f64(), true);
-                if !record.is_null() {
-                    let name = storage_key(&key, property_key.as_deref());
-                    let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-                    crate::object::object_ops::define_property_force_store_value(
-                        record,
-                        key,
-                        value.get_nanbox_f64(),
-                    );
-                }
+    if let Some(key) = metadata_key_part(key.get_nanbox_f64())
+        && let Some(property_key) = metadata_property_key_part(property_key.get_nanbox_f64())
+    {
+        let _no_move = crate::gc::GcSuppressScope::new();
+        unsafe {
+            let record = metadata_record(target.get_nanbox_f64(), true);
+            if !record.is_null() {
+                let name = storage_key(&key, property_key.as_deref());
+                let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
+                crate::object::object_ops::define_property_force_store_value(
+                    record,
+                    key,
+                    value.get_nanbox_f64(),
+                );
             }
         }
     }
@@ -168,7 +168,7 @@ fn metadata_keys_for(target: f64, property_key: f64, inherited: bool) -> f64 {
 /// `Reflect.getMetadata("design:type", SomeClass.prototype, prop)`
 /// (TransformOperationExecutor). Perry instead emits that metadata against the
 /// class constructor (`ClassRef`), and several existing tests
-/// (`test_decorators_legacy_property_metadata.ts`) read it back off the class.
+/// (`typescript/decorators/decorators-legacy-property-metadata.ts`) read it back off the class.
 /// To satisfy BOTH access shapes we treat a class's prototype and its
 /// constructor as one metadata bucket: a class-prototype target (the live
 /// decl-prototype heap object) folds onto the stable class-constructor key
@@ -237,14 +237,14 @@ fn metadata_key_part(value: f64) -> Option<String> {
         if !str_ptr.is_null() {
             let nb =
                 f64::from_bits(crate::value::STRING_TAG | (str_ptr as u64 & 0x0000_FFFF_FFFF_FFFF));
-            if let Some((ptr, len)) = crate::string::str_bytes_from_jsvalue(nb, &mut scratch) {
-                if !ptr.is_null() {
-                    if len == 0 {
-                        return Some(String::new());
-                    }
-                    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-                    return Some(String::from_utf8_lossy(bytes).into_owned());
+            if let Some((ptr, len)) = crate::string::str_bytes_from_jsvalue(nb, &mut scratch)
+                && !ptr.is_null()
+            {
+                if len == 0 {
+                    return Some(String::new());
                 }
+                let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+                return Some(String::from_utf8_lossy(bytes).into_owned());
             }
         }
     }
@@ -283,9 +283,11 @@ mod tests {
     fn decl_prototype_heap_object_folds_onto_constructor_key() {
         let cid = 0x5151;
         register_test_class(cid);
-        // A declared prototype is an object of its class's id that the
-        // class's link names.
-        let proto_ptr = crate::object::js_object_alloc(cid, 1) as usize;
+        // A declared prototype is an object of its class's holder id that
+        // the class's link names.
+        let proto_ptr =
+            crate::object::js_object_alloc(crate::object::class_registry::holder_id(cid), 1)
+                as usize;
         crate::object::test_seed_class_decl_prototype_object_root(cid, proto_ptr);
         let target = f64::from_bits(POINTER_TAG | (proto_ptr as u64 & POINTER_MASK));
         assert_eq!(

@@ -46,6 +46,9 @@ pub(crate) enum RootedConnection {
     Closed,
 }
 impl RootedConnection {
+    pub(crate) fn is_h2(&self) -> bool {
+        matches!(self, Self::H2Session(_))
+    }
     fn socket(&self) -> Option<&RootedSocket> {
         match self {
             Self::Socket { owner } if owner.is_current() => Some(owner),
@@ -69,12 +72,50 @@ pub(crate) fn destroy(connection: &RootedConnection) {
         crate::server::turnloop_h2::conn::destroy_connection(connection)
     }
 }
-pub(crate) fn is_live(connection: &RootedConnection) -> bool {
-    connection.socket().is_some() || connection.h2().is_some_and(|target| target.is_live())
+/// Whether the exchange `seq` still has its peer: on HTTP/2, its own stream.
+pub(crate) fn is_live(connection: &RootedConnection, seq: u64) -> bool {
+    connection.socket().is_some()
+        || connection.h2().is_some_and(|target| {
+            target.is_live() && crate::server::turnloop_h2::has_stream(target, seq as u32)
+        })
 }
-pub(crate) fn send_interim(connection: &RootedConnection, seq: u64, bytes: &[u8]) {
+/// The transport stops naming the request of `h2_id`, whose id is retired.
+pub(crate) fn forget_h2_request(connection: ResponseConnection, h2_id: u64) {
+    if let ResponseConnection::H2Session(session) = connection
+        && let Some(target) = crate::server::http2_server::turnloop_conn_of_session(session)
+    {
+        crate::server::turnloop_h2::forget_request(target, h2_id as u32);
+    }
+}
+/// A 1xx head of HTTP/1.1, and a callback for once it is written.
+pub(crate) fn send_interim(
+    connection: &RootedConnection,
+    seq: u64,
+    bytes: &[u8],
+    notify: Option<&mut dyn FnMut() -> f64>,
+) {
     if let Some(socket) = connection.socket() {
-        crate::server::turnloop_serve::send_interim(socket, seq, bytes)
+        crate::server::turnloop_serve::send_interim(socket, seq, bytes, notify)
+    }
+}
+
+/// A 1xx head of HTTP/2; whether it was sent.
+pub(crate) fn send_informational(
+    connection: &RootedConnection,
+    id: u64,
+    status: u16,
+    headers: &[(String, String)],
+) -> bool {
+    connection.h2().is_some_and(|target| {
+        crate::server::turnloop_h2::stream::send_informational(target, id as u32, status, headers)
+    })
+}
+
+/// The body bytes just sent have a callback: see
+/// [`turnloop_h2::stream::mark_write`](crate::server::turnloop_h2::stream::mark_write).
+pub(crate) fn mark_h2_write(connection: &RootedConnection, id: u64) {
+    if let Some(target) = connection.h2() {
+        crate::server::turnloop_h2::stream::mark_write(target, id as u32);
     }
 }
 
@@ -103,7 +144,7 @@ pub(crate) fn send_response_notified(
 }
 
 /// `res.flushHeaders()` / the first `res.write(...)`: start the stream. An
-/// HTTP/1 head is held back when `defer_head` is set (a corked first write);
+/// head is held back when `defer_head` is set (more follows in the same turn);
 /// an HTTP/2 stream has no message-level cork and sends its head now.
 pub(crate) fn begin_stream(
     conn: &RootedConnection,
@@ -112,7 +153,7 @@ pub(crate) fn begin_stream(
     defer_head: bool,
 ) -> bool {
     if let Some(h2) = conn.h2() {
-        crate::server::turnloop_h2::h2_begin_stream(h2, seq as u32, shape)
+        crate::server::turnloop_h2::h2_begin_stream(h2, seq as u32, shape, defer_head)
     } else {
         conn.socket().is_some_and(|socket| {
             crate::server::turnloop_serve::begin_stream(socket, seq, shape, defer_head)
@@ -142,27 +183,57 @@ pub(crate) fn http1_chunked(conn: &RootedConnection, seq: u64) -> Option<bool> {
         .map(|socket| crate::server::turnloop_serve::body_is_chunked(socket, seq))
 }
 
+/// Whether an HTTP/1 response sends no body whatever is written to it (`HEAD`,
+/// 204, 304).
+pub(crate) fn omits_body(conn: &RootedConnection, seq: u64) -> bool {
+    conn.socket()
+        .is_some_and(|socket| crate::server::turnloop_serve::omits_body(socket, seq))
+}
+
 /// A streaming `res.write(chunk)`: accepted with Node's backpressure answer,
 /// or `None` when the transport no longer owns the response.
 pub(crate) fn send_body(conn: &RootedConnection, seq: u64, bytes: &[u8]) -> Option<bool> {
+    send_body_notified(conn, seq, bytes, None)
+}
+
+/// [`send_body`] with the callback contract of [`send_response_notified`].
+pub(crate) fn send_body_notified(
+    conn: &RootedConnection,
+    seq: u64,
+    bytes: &[u8],
+    notify: Option<&mut dyn FnMut() -> f64>,
+) -> Option<bool> {
     if let Some(h2) = conn.h2() {
         crate::server::turnloop_h2::h2_send_body(h2, seq as u32, bytes)
     } else {
         conn.socket()
-            .filter(|socket| crate::server::turnloop_serve::send_body(socket, seq, bytes))
+            .filter(|socket| {
+                crate::server::turnloop_serve::send_body_notified(socket, seq, bytes, notify)
+            })
             .map(|_| writable_below_watermark(conn, seq))
+    }
+}
+
+/// The last chunk of a streaming body, ahead of its [`finish_body_notified`].
+pub(crate) fn send_last(conn: &RootedConnection, seq: u64, bytes: Vec<u8>) {
+    if let Some(h2) = conn.h2() {
+        crate::server::turnloop_h2::h2_hold_body(h2, seq as u32, bytes);
+    } else {
+        let _ = send_body(conn, seq, &bytes);
     }
 }
 
 /// A streaming `res.end()`: close the body framing and finish the stream.
 pub(crate) fn finish_body(conn: &RootedConnection, seq: u64, trailers: &[(String, String)]) {
-    finish_body_notified(conn, seq, trailers, None);
+    finish_body_notified(conn, seq, &[], trailers, None);
 }
 
 /// [`finish_body`] with the callback contract of [`send_response_notified`].
+/// `last` is the last chunk of an HTTP/1 body that [`http1_chunked`] names.
 pub(crate) fn finish_body_notified(
     conn: &RootedConnection,
     seq: u64,
+    last: &[u8],
     trailers: &[(String, String)],
     notify: Option<&mut dyn FnMut() -> f64>,
 ) -> bool {
@@ -170,7 +241,7 @@ pub(crate) fn finish_body_notified(
         crate::server::turnloop_h2::h2_finish_body(h2, seq as u32, trailers);
         false
     } else if let Some(socket) = conn.socket() {
-        crate::server::turnloop_serve::finish_body_notified(socket, seq, trailers, notify)
+        crate::server::turnloop_serve::finish_body_notified(socket, seq, last, trailers, notify)
     } else {
         false
     }

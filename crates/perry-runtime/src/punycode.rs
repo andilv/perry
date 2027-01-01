@@ -6,7 +6,7 @@
 //! `ucs2.encode` array helpers (sub-namespace + array marshalling) are a
 //! separate follow-up.
 
-use crate::string::{string_data, StringHeader};
+use crate::string::{StringHeader, string_data};
 use crate::url::{create_string_f64, get_string_content};
 use crate::value::JSValue;
 use std::slice;
@@ -157,10 +157,10 @@ fn encode(input: &str) -> String {
 
     // Copy basic code points to the output.
     for &cp in &input_cps {
-        if cp < 0x80 {
-            if let Some(c) = char::from_u32(cp) {
-                output.push(c);
-            }
+        if cp < 0x80
+            && let Some(c) = char::from_u32(cp)
+        {
+            output.push(c);
         }
     }
     let basic_length = output.len() as u32;

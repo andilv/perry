@@ -16,6 +16,7 @@
 //! `*_index_get_guard` helpers are the only calls in the receiver's live range,
 //! and neither re-enters user code.
 
+use crate::expr::record_value::FactsRecord;
 use anyhow::Result;
 
 use crate::nanbox::POINTER_MASK_I64;
@@ -23,12 +24,11 @@ use crate::native_value::{
     BoundsProof, BoundsState, BufferAccessMode, LoweredValue, MaterializationReason, NativeRep,
     SemanticKind,
 };
-use crate::types::{DOUBLE, I1, I32, I64, I8};
+use crate::types::{DOUBLE, I1, I8, I32, I64};
 
 use super::{
-    array_kind_fact, emit_typed_feedback_register_site, raw_f64_layout_fact,
-    typed_feedback_emission_enabled, FnCtx, PackedF64LoopFact, TypedFeedbackContract,
-    TypedFeedbackKind,
+    FnCtx, PackedF64LoopFact, TypedFeedbackContract, TypedFeedbackKind, array_kind_fact,
+    emit_typed_feedback_register_site, raw_f64_layout_fact, typed_feedback_emission_enabled,
 };
 
 /// Load one generic JavaScript array element through a handle admitted by a
@@ -52,7 +52,6 @@ pub(super) fn lower_trusted_plain_array_index_get(
 /// an own data element (the dense prefix) or test the raw hole before Get's
 /// prototype-sensitive fallback.
 fn lower_trusted_array_slot(ctx: &mut FnCtx<'_>, array_handle: &str, idx_i32: &str) -> String {
-    crate::expr::store_census::bump(ctx, crate::expr::store_census::ELEM_READ_OTHER_TIER);
     let blk = ctx.block();
     let idx_i64 = blk.zext(I32, idx_i32, I64);
     let byte_offset = blk.shl(I64, &idx_i64, "3");
@@ -68,7 +67,6 @@ fn lower_trusted_numeric_array_index_get(
     idx_i32: &str,
     coerce_numeric_fallback: bool,
 ) -> String {
-    crate::expr::store_census::bump(ctx, crate::expr::store_census::ELEM_READ_OTHER_TIER);
     let blk = ctx.block();
     let idx_i64 = blk.zext(I32, idx_i32, I64);
     let byte_offset = blk.shl(I64, &idx_i64, "3");
@@ -89,20 +87,29 @@ fn lower_trusted_numeric_array_index_get(
     }
 }
 
+/// How an element read may leave the fast lane.
+#[derive(Clone, Copy)]
+pub(crate) struct ArrayReadMode<'a> {
+    pub(crate) require_numeric_layout: bool,
+    pub(crate) coerce_numeric_fallback: bool,
+    pub(crate) receiver_slot: Option<&'a str>,
+}
+
 /// Consume #9254 phase 3's one-time receiver validation at an exact bounded
 /// read. `valid_i1` dominates the loop and is invariant; the true arm needs
 /// only the refreshed handle load and raw element access, while the false arm
 /// is the pre-existing guarded implementation in full.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn lower_region_validated_array_index_get(
     ctx: &mut FnCtx<'_>,
     arr_id: u32,
     arr_box: &str,
     idx_i32: &str,
     block_prefix: &str,
-    require_numeric_layout: bool,
-    coerce_numeric_fallback: bool,
-    receiver_slot: Option<&str>,
+    ArrayReadMode {
+        require_numeric_layout,
+        coerce_numeric_fallback,
+        receiver_slot,
+    }: ArrayReadMode<'_>,
 ) -> Result<String> {
     let Some(access) = ctx
         .receiver_descriptors
@@ -129,7 +136,6 @@ pub(super) fn lower_region_validated_array_index_get(
         .cond_br(&access.valid_i1, &fast_label, &fallback_label);
 
     ctx.current_block = fast_idx;
-    crate::expr::store_census::bump(ctx, crate::expr::store_census::ELEM_READ_OTHER_TIER);
     let array_handle = ctx.block().load(I64, &access.base_handle_slot);
     let fast_value = if require_numeric_layout {
         lower_trusted_numeric_array_index_get(ctx, &array_handle, idx_i32, coerce_numeric_fallback)
@@ -151,24 +157,26 @@ pub(super) fn lower_region_validated_array_index_get(
             Some(arr_id),
             "receiver_descriptor",
             &lowered,
-            Some(BoundsState::Proven {
-                proof: BoundsProof::LoopGuard,
-            }),
-            None,
-            Some(BufferAccessMode::CheckedNative),
-            None,
-            None,
-            None,
-            vec![raw_f64_layout_fact(
-                Some(arr_id),
-                "consumed",
-                "receiver_descriptor",
-                None,
-            )],
-            Vec::new(),
-            false,
-            false,
-            vec!["receiver_region=validated_once".to_string()],
+            FactsRecord {
+                bounds_state: Some(BoundsState::Proven {
+                    proof: BoundsProof::LoopGuard,
+                }),
+                alias_state: None,
+                access_mode: Some(BufferAccessMode::CheckedNative),
+                materialization_reason: None,
+                scalar_conversion: None,
+                buffer_access: None,
+                extra_consumed_facts: vec![raw_f64_layout_fact(
+                    Some(arr_id),
+                    "consumed",
+                    "receiver_descriptor",
+                    None,
+                )],
+                extra_rejected_facts: Vec::new(),
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec!["receiver_region=validated_once".to_string()],
+            },
         );
     }
 
@@ -209,11 +217,13 @@ const ARRAY_READ_GUARD_EXPECT_I32: &str = "1";
 /// The array STORE's guard mask: the read's, plus the integrity bits a
 /// write must respect, `FROZEN | SEALED | NO_EXTEND` (0x1..0x4 in `_reserved`).
 pub(in crate::expr) const ARRAY_STORE_GUARD_MASK_I32: &str = "491775"; // 0x0007_80FF
-/// The STORE's band: `is_valid_obj_ptr`'s 2^47 ceiling, less the 1 MiB the
-/// band is measured from. A store keeps the ceiling the runtime guard applies
-/// before it dereferences anything (#7396), at no extra instruction.
-pub(in crate::expr) const HEAP_POINTER_STORE_BAND_SPAN_I64: &str =
-    crate::expr::receiver_range::STORE_SPAN_LITERAL;
+/// The STORE's band: `is_valid_obj_ptr`'s ceiling for the target, less the
+/// floor the band is measured from. A store keeps the ceiling the runtime
+/// guard applies before it dereferences anything (#7396), at no extra
+/// instruction.
+pub(in crate::expr) fn heap_pointer_store_band_span_i64(target_triple: &str) -> String {
+    crate::expr::receiver_range::store_span(target_triple).to_string()
+}
 /// The masked word of a writable array (the read's expectation).
 pub(in crate::expr) const ARRAY_STORE_GUARD_EXPECT_I32: &str = ARRAY_READ_GUARD_EXPECT_I32;
 
@@ -301,10 +311,12 @@ pub(in crate::expr) fn emit_and_no_named_layout(
 /// are then exactly the values the drain would produce. Emitted from the
 /// current block; every miss branches to `miss_l`. Returns the array handle,
 /// its length and its capacity, live in the (new) current block. Nothing
-/// between this test and the element loads allocates.
+/// between this test and the element loads allocates. With `asks` the array
+/// itself must show that it iterates as it was born.
 pub(crate) fn emit_spread_stack_admission(
     ctx: &mut FnCtx<'_>,
     src_box: &str,
+    asks: bool,
     need: usize,
     miss_l: &str,
 ) -> (String, String, String) {
@@ -326,6 +338,14 @@ pub(crate) fn emit_spread_stack_admission(
     let typed = emit_array_guard_word_typed(ctx.block(), &word);
     ctx.block().cond_br(&typed, &loads_l, miss_l);
     ctx.current_block = loads_idx;
+    if asks {
+        let born =
+            crate::expr::array_proto_guard::emit_array_iterates_as_born(ctx.block(), &handle);
+        let born_idx = ctx.new_block("spread.adm.born");
+        let born_l = ctx.block_label(born_idx);
+        ctx.block().cond_br(&born, &born_l, miss_l);
+        ctx.current_block = born_idx;
+    }
     let blk = ctx.block();
     let ptr = blk.inttoptr(I64, &handle);
     let len = blk.load(I32, &ptr);
@@ -358,36 +378,50 @@ pub(super) fn lower_guarded_array_index_get(
         arr_box,
         GuardedArrayIndex::Signed(idx_i32),
         block_prefix,
-        require_numeric_layout,
-        coerce_numeric_fallback,
-        receiver_slot,
-        None,
+        BoundedReadMode {
+            require_numeric_layout,
+            coerce_numeric_fallback,
+            receiver_slot,
+            negative_exit: None,
+        },
     )
+}
+
+/// `ArrayReadMode` with an exit for a negative index.
+#[derive(Clone, Copy)]
+pub(crate) struct BoundedReadMode<'a> {
+    pub(crate) require_numeric_layout: bool,
+    pub(crate) coerce_numeric_fallback: bool,
+    pub(crate) receiver_slot: Option<&'a str>,
+    pub(crate) negative_exit: Option<&'a str>,
 }
 
 /// [`lower_guarded_array_index_get`] for a key the caller has NOT tested
 /// for sign (N10, `runtime_key`'s split): every hit is behind `idx <u n`,
 /// and a miss sends a negative key to `negative_exit` before the cold read.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn lower_guarded_array_index_get_bounded(
     ctx: &mut FnCtx<'_>,
     arr_box: &str,
     idx_i32: &str,
     block_prefix: &str,
-    require_numeric_layout: bool,
-    coerce_numeric_fallback: bool,
-    receiver_slot: Option<&str>,
-    negative_exit: Option<&str>,
+    BoundedReadMode {
+        require_numeric_layout,
+        coerce_numeric_fallback,
+        receiver_slot,
+        negative_exit,
+    }: BoundedReadMode<'_>,
 ) -> Result<String> {
     lower_guarded_array_index_get_with_index(
         ctx,
         arr_box,
         GuardedArrayIndex::Signed(idx_i32),
         block_prefix,
-        require_numeric_layout,
-        coerce_numeric_fallback,
-        receiver_slot,
-        negative_exit,
+        BoundedReadMode {
+            require_numeric_layout,
+            coerce_numeric_fallback,
+            receiver_slot,
+            negative_exit,
+        },
     )
 }
 
@@ -476,10 +510,12 @@ pub(super) fn lower_unsigned_array_index_get(
             number: index,
         },
         "array_record_index",
-        false,
-        false,
-        receiver_slot,
-        None,
+        BoundedReadMode {
+            require_numeric_layout: false,
+            coerce_numeric_fallback: false,
+            receiver_slot,
+            negative_exit: None,
+        },
     )
 }
 
@@ -488,23 +524,24 @@ enum GuardedArrayIndex<'a> {
     Unsigned { i32_value: &'a str, number: &'a str },
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lower_guarded_array_index_get_with_index(
     ctx: &mut FnCtx<'_>,
     arr_box: &str,
     index: GuardedArrayIndex<'_>,
     block_prefix: &str,
-    require_numeric_layout: bool,
-    coerce_numeric_fallback: bool,
-    receiver_slot: Option<&str>,
-    negative_exit: Option<&str>,
+    BoundedReadMode {
+        require_numeric_layout,
+        coerce_numeric_fallback,
+        receiver_slot,
+        negative_exit,
+    }: BoundedReadMode<'_>,
 ) -> Result<String> {
     let canonical = matches!(index, GuardedArrayIndex::Signed(_));
     let (idx_i32, unsigned_index) = match index {
         GuardedArrayIndex::Signed(value) => (value, None),
         GuardedArrayIndex::Unsigned { i32_value, number } => (i32_value, Some(number)),
     };
-    let site_id = ctx.typed_feedback_site_id(ctx.ic_site_counter);
+    let site_id = ctx.typed_feedback_site_id(ctx.func.site_count);
     crate::typed_feedback_profile::register_site(
         site_id,
         &ctx.func.name,
@@ -642,8 +679,6 @@ fn lower_guarded_array_index_get_with_index(
 
     // Carry the existing guard's absence proof to the shared operation. No
     // receiver/key classification or own-slot read is repeated for that arm.
-    let census_hole_idx = (!require_numeric_layout && crate::expr::store_census::enabled())
-        .then(|| ctx.new_block(&format!("{}.census.hole", block_prefix)));
     // Materialize cold arguments only after a failed guard. The existing
     // empty tied-register asm has no machine instruction; its sideeffect
     // marker prevents CFG/phi lowering from pulling these moves onto hits.
@@ -667,7 +702,6 @@ fn lower_guarded_array_index_get_with_index(
     ctx.current_block = fallback_idx;
     let cold_mode = ctx.block().phi(I64, &cold_inputs);
     emit_negative_exit(ctx, idx_i32, negative_exit);
-    crate::expr::store_census::bump(ctx, crate::expr::store_census::ELEM_READ_FALLBACK);
     let idx_box = unsigned_index
         .map(str::to_owned)
         .unwrap_or_else(|| ctx.block().index_key_double(idx_i32));
@@ -677,7 +711,6 @@ fn lower_guarded_array_index_get_with_index(
         &cold_mode,
         &idx_box,
         &feedback_site_id,
-        true,
         coerce_numeric_fallback,
         unsigned_index.and(receiver_slot),
     );
@@ -691,38 +724,39 @@ fn lower_guarded_array_index_get_with_index(
             None,
             "js_typed_feedback_array_index_get_fallback_boxed",
             &fallback,
-            Some(BoundsState::Unknown),
-            None,
-            Some(BufferAccessMode::DynamicFallback),
-            Some(MaterializationReason::RuntimeApi),
-            None,
-            None,
-            Vec::new(),
-            vec![
-                raw_f64_layout_fact(
-                    None,
-                    "rejected",
-                    "numeric_array_index_get_guard",
-                    Some(MaterializationReason::RuntimeApi),
-                ),
-                raw_f64_layout_fact(
-                    None,
-                    "invalidated",
-                    "runtime_api",
-                    Some(MaterializationReason::RuntimeApi),
-                ),
-            ],
-            false,
-            false,
-            replay_fact
-                .as_ref()
-                .map(|fact| vec![format!("typed_feedback_replay_fallback={}", fact.fact_id)])
-                .unwrap_or_default(),
+            FactsRecord {
+                bounds_state: Some(BoundsState::Unknown),
+                alias_state: None,
+                access_mode: Some(BufferAccessMode::DynamicFallback),
+                materialization_reason: Some(MaterializationReason::RuntimeApi),
+                scalar_conversion: None,
+                buffer_access: None,
+                extra_consumed_facts: Vec::new(),
+                extra_rejected_facts: vec![
+                    raw_f64_layout_fact(
+                        None,
+                        "rejected",
+                        "numeric_array_index_get_guard",
+                        Some(MaterializationReason::RuntimeApi),
+                    ),
+                    raw_f64_layout_fact(
+                        None,
+                        "invalidated",
+                        "runtime_api",
+                        Some(MaterializationReason::RuntimeApi),
+                    ),
+                ],
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: replay_fact
+                    .as_ref()
+                    .map(|fact| vec![format!("typed_feedback_replay_fallback={}", fact.fact_id)])
+                    .unwrap_or_default(),
+            },
         );
     }
 
     ctx.current_block = fast_idx;
-    crate::expr::store_census::bump(ctx, crate::expr::store_census::ELEM_READ_FAST);
     let blk = ctx.block();
     // Reuse the canonical backing geometry, including shifted/named arrays.
     let addr = blk.array_element_addr_with_capacity(&handle, &capacity, idx_i32);
@@ -737,16 +771,7 @@ fn lower_guarded_array_index_get_with_index(
         blk.cond_br(&is_number, &merge_label, &exotic_label);
     } else {
         let hole = blk.icmp_eq(I64, &bits, crate::nanbox::TAG_HOLE_I64);
-        if crate::expr::store_census::enabled() {
-            let hole_idx = census_hole_idx.expect("hole census predecessor");
-            let hole_label = ctx.block_label(hole_idx);
-            ctx.block().cond_br(&hole, &hole_label, &merge_label);
-            ctx.current_block = hole_idx;
-            crate::expr::store_census::bump(ctx, crate::expr::store_census::ELEM_READ_HOLE);
-            ctx.block().br(&absence_label);
-        } else {
-            ctx.block().cond_br(&hole, &absence_label, &merge_label);
-        }
+        ctx.block().cond_br(&hole, &absence_label, &merge_label);
     }
     if require_numeric_layout {
         let fast = LoweredValue {
@@ -760,35 +785,39 @@ fn lower_guarded_array_index_get_with_index(
             None,
             "js_array_numeric_get_f64_unboxed",
             &fast,
-            Some(BoundsState::Guarded {
-                guard_id: "numeric_array_index_get_guard".to_string(),
-            }),
-            None,
-            Some(BufferAccessMode::CheckedNative),
-            None,
-            None,
-            None,
-            {
-                let mut facts = vec![raw_f64_layout_fact(
-                    None,
-                    "consumed",
-                    "numeric_array_index_get_guard",
-                    None,
-                )];
-                if let Some(fact) = &replay_fact {
-                    facts.push(fact.clone());
-                }
-                facts
+            FactsRecord {
+                bounds_state: Some(BoundsState::Guarded {
+                    guard_id: "numeric_array_index_get_guard".to_string(),
+                }),
+                alias_state: None,
+                access_mode: Some(BufferAccessMode::CheckedNative),
+                materialization_reason: None,
+                scalar_conversion: None,
+                buffer_access: None,
+                extra_consumed_facts: {
+                    let mut facts = vec![raw_f64_layout_fact(
+                        None,
+                        "consumed",
+                        "numeric_array_index_get_guard",
+                        None,
+                    )];
+                    if let Some(fact) = &replay_fact {
+                        facts.push(fact.clone());
+                    }
+                    facts
+                },
+                extra_rejected_facts: Vec::new(),
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: replay_fact
+                    .as_ref()
+                    .map(|_| {
+                        vec![
+                            "typed_feedback_replay_selected=fresh_numeric_array_observation".into(),
+                        ]
+                    })
+                    .unwrap_or_default(),
             },
-            Vec::new(),
-            false,
-            false,
-            replay_fact
-                .as_ref()
-                .map(|_| {
-                    vec!["typed_feedback_replay_selected=fresh_numeric_array_observation".into()]
-                })
-                .unwrap_or_default(),
         );
     }
 
@@ -798,7 +827,6 @@ fn lower_guarded_array_index_get_with_index(
     ];
     if let Some(hit_idx) = prefix_hit {
         ctx.current_block = hit_idx;
-        crate::expr::store_census::bump(ctx, crate::expr::store_census::ELEM_READ_PREFIX);
         let blk = ctx.block();
         let bits = emit_prefix_element_bits(blk, &handle, idx_i32);
         let hit_val = blk.bitcast_i64_to_double(&bits);
@@ -883,14 +911,32 @@ pub(in crate::expr) fn emit_dense_prefix_element(
     idx_i32: &str,
     miss: &str,
 ) -> String {
+    let handle = emit_dense_prefix_guard(ctx, arr_bits, idx_i32, miss);
+    emit_prefix_element_bits(ctx.block(), &handle, idx_i32)
+}
+
+/// The test of [`emit_dense_prefix_element`]. Returns the array's handle in
+/// the (new) current block.
+fn emit_dense_prefix_guard(
+    ctx: &mut FnCtx<'_>,
+    arr_bits: &str,
+    idx_i32: &str,
+    miss: &str,
+) -> String {
+    let handle = emit_live_array_guard(ctx, arr_bits, miss);
+    let hit_idx = ctx.new_block("aprefix.hit");
+    let hit_l = ctx.block_label(hit_idx);
+    emit_in_prefix_test(ctx.block(), &handle, idx_i32, &hit_l, miss);
+    ctx.current_block = hit_idx;
+    handle
+}
+
+/// An ordinary, unforwarded Array, or a branch to `miss`. Returns its handle
+/// in the (new) current block.
+fn emit_live_array_guard(ctx: &mut FnCtx<'_>, arr_bits: &str, miss: &str) -> String {
     let deref_idx = ctx.new_block("aprefix.deref");
     let prefix_idx = ctx.new_block("aprefix.prefix");
-    let hit_idx = ctx.new_block("aprefix.hit");
-    let (deref_l, prefix_l, hit_l) = (
-        ctx.block_label(deref_idx),
-        ctx.block_label(prefix_idx),
-        ctx.block_label(hit_idx),
-    );
+    let (deref_l, prefix_l) = (ctx.block_label(deref_idx), ctx.block_label(prefix_idx));
     let blk = ctx.block();
     let offset = blk.sub(I64, arr_bits, HEAP_POINTER_BAND_BASE_I64);
     let heap = blk.icmp_ult(I64, &offset, HEAP_POINTER_BAND_SPAN_I64);
@@ -901,9 +947,98 @@ pub(in crate::expr) fn emit_dense_prefix_element(
     let typed = emit_array_guard_word_typed(ctx.block(), &word);
     ctx.block().cond_br(&typed, &prefix_l, miss);
     ctx.current_block = prefix_idx;
-    emit_in_prefix_test(ctx.block(), &handle, idx_i32, &hit_l, miss);
+    handle
+}
+
+/// What an array iterator gives at `positions`, each below `count`, for an
+/// ordinary, unforwarded Array whose first `count` slots lie in its dense
+/// prefix, or whose slots all do: the iterator is done at its length, and a
+/// pull after that gives `undefined`. Every other receiver branches to
+/// `miss`. One test covers all pulls, because nothing between it and the
+/// loads runs code or allocates. With `asks` the array itself must show that
+/// it iterates as it was born.
+pub(crate) fn emit_dense_prefix_elements(
+    ctx: &mut FnCtx<'_>,
+    arr_box: &str,
+    asks: bool,
+    count: usize,
+    positions: &[usize],
+    miss: &str,
+) -> Vec<String> {
+    let bits = ctx.block().bitcast_double_to_i64(arr_box);
+    let handle = emit_live_array_guard(ctx, &bits, miss);
+    if asks {
+        let born =
+            crate::expr::array_proto_guard::emit_array_iterates_as_born(ctx.block(), &handle);
+        let born_idx = ctx.new_block("aprefix.born");
+        let born_l = ctx.block_label(born_idx);
+        ctx.block().cond_br(&born, &born_l, miss);
+        ctx.current_block = born_idx;
+    }
+    let [hit_idx, short_idx, whole_idx, done_idx] = [
+        ctx.new_block("aprefix.hit"),
+        ctx.new_block("aprefix.short"),
+        ctx.new_block("aprefix.whole"),
+        ctx.new_block("aprefix.done"),
+    ];
+    let [hit_l, short_l, whole_l, done_l] =
+        [hit_idx, short_idx, whole_idx, done_idx].map(|idx| ctx.block_label(idx));
+    let last = (count - 1).to_string();
+    emit_in_prefix_test(ctx.block(), &handle, &last, &hit_l, &short_l);
+    let element = |blk: &mut crate::block::LlBlock, at: &str| {
+        let element = emit_prefix_element_bits(blk, &handle, at);
+        blk.bitcast_i64_to_double(&element)
+    };
+
     ctx.current_block = hit_idx;
-    emit_prefix_element_bits(ctx.block(), &handle, idx_i32)
+    let mut hits = Vec::with_capacity(positions.len());
+    for at in positions {
+        hits.push(element(ctx.block(), &at.to_string()));
+    }
+    ctx.block().br(&done_l);
+
+    ctx.current_block = short_idx;
+    let blk = ctx.block();
+    let prefix = blk.array_ek_prefix(&handle);
+    let length_ptr = blk.inttoptr(I64, &handle);
+    let length = blk.load(I32, &length_ptr);
+    let whole = blk.icmp_eq(I32, &prefix, &length);
+    blk.cond_br(&whole, &whole_l, miss);
+    ctx.current_block = whole_idx;
+    let undefined = crate::nanbox::double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
+    let mut shorts = Vec::with_capacity(positions.len());
+    for at in positions {
+        let at = at.to_string();
+        let own_idx = ctx.new_block("aprefix.own");
+        let next_idx = ctx.new_block("aprefix.next");
+        let (own_l, next_l) = (ctx.block_label(own_idx), ctx.block_label(next_idx));
+        let from = ctx.block().label.clone();
+        let own = ctx.block().icmp_ult(I32, &at, &length);
+        ctx.block().cond_br(&own, &own_l, &next_l);
+        ctx.current_block = own_idx;
+        let value = element(ctx.block(), &at);
+        ctx.block().br(&next_l);
+        ctx.current_block = next_idx;
+        let incoming = [
+            (value.as_str(), own_l.as_str()),
+            (undefined.as_str(), from.as_str()),
+        ];
+        shorts.push(ctx.block().phi(DOUBLE, &incoming));
+    }
+    let short_end = ctx.block().label.clone();
+    ctx.block().br(&done_l);
+
+    ctx.current_block = done_idx;
+    hits.iter()
+        .zip(&shorts)
+        .map(|(hit, short)| {
+            let incoming = [
+                (hit.as_str(), hit_l.as_str()),
+                (short.as_str(), short_end.as_str()),
+            ];
+            ctx.block().phi(DOUBLE, &incoming)
+        })
+        .collect()
 }
 
 /// One runtime cold body for the operation. The mode carries only this
@@ -915,11 +1050,9 @@ pub(super) fn emit_read_cold(
     mode: &str,
     boxed_index: &str,
     site: &str,
-    _numeric_layout: bool,
     coerce: bool,
-    _receiver_slot: Option<&str>,
+    receiver_slot: Option<&str>,
 ) -> String {
-    crate::expr::store_census::bump(ctx, crate::expr::store_census::ELEM_READ_COLD);
     // Low bit carries coercion for either a small operation code or the
     // already-admitted, aligned array pointer. Pointer controls reuse the
     // canonical split's nonnegative check and the existing receiver guard.
@@ -928,7 +1061,7 @@ pub(super) fn emit_read_cold(
     } else {
         mode.to_string()
     };
-    let scratch = (_receiver_slot.is_some() || typed_feedback_emission_enabled())
+    let scratch = (receiver_slot.is_some() || typed_feedback_emission_enabled())
         .then(|| ctx.func.alloca_entry_array(I64, 3));
     let (control, source) = if let Some(scratch) = &scratch {
         ctx.block().store(I64, site, scratch);
@@ -939,7 +1072,7 @@ pub(super) fn emit_read_cold(
         let control = ctx.block().or(
             I64,
             &pointer,
-            if _receiver_slot.is_some() { "6" } else { "2" },
+            if receiver_slot.is_some() { "6" } else { "2" },
         );
         (control, Some(source))
     } else {
@@ -950,7 +1083,7 @@ pub(super) fn emit_read_cold(
         "perry_array_read_cold_shared",
         &[(DOUBLE, receiver), (DOUBLE, boxed_index), (I64, &control)],
     );
-    if let (Some(source), Some(root)) = (source, _receiver_slot) {
+    if let (Some(source), Some(root)) = (source, receiver_slot) {
         let live = ctx.block().load(DOUBLE, &source);
         ctx.block().store(DOUBLE, &live, root);
     }
@@ -1047,31 +1180,33 @@ pub(super) fn lower_packed_f64_loop_index_get(
         Some(arr_id),
         array_kind.load_consumer_f64(),
         &lowered,
-        Some(BoundsState::Guarded {
-            guard_id: guard_id.to_string(),
-        }),
-        None,
-        Some(BufferAccessMode::CheckedNative),
-        None,
-        None,
-        None,
-        vec![
-            array_kind_fact(
-                Some(arr_id),
-                "consumed",
-                array_kind.array_kind_label(),
-                None,
-            ),
-            raw_f64_layout_fact(Some(arr_id), "consumed", guard_id, None),
-        ],
-        Vec::new(),
-        false,
-        false,
-        vec![
-            "index_range=nonnegative_i32".to_string(),
-            "length_range=guarded_i32".to_string(),
-            "storage_layout=raw_f64_numeric_slots".to_string(),
-        ],
+        FactsRecord {
+            bounds_state: Some(BoundsState::Guarded {
+                guard_id: guard_id.to_string(),
+            }),
+            alias_state: None,
+            access_mode: Some(BufferAccessMode::CheckedNative),
+            materialization_reason: None,
+            scalar_conversion: None,
+            buffer_access: None,
+            extra_consumed_facts: vec![
+                array_kind_fact(
+                    Some(arr_id),
+                    "consumed",
+                    array_kind.array_kind_label(),
+                    None,
+                ),
+                raw_f64_layout_fact(Some(arr_id), "consumed", guard_id, None),
+            ],
+            extra_rejected_facts: Vec::new(),
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![
+                "index_range=nonnegative_i32".to_string(),
+                "length_range=guarded_i32".to_string(),
+                "storage_layout=raw_f64_numeric_slots".to_string(),
+            ],
+        },
     );
     value
 }
@@ -1163,7 +1298,10 @@ pub(crate) fn lower_record_index(
     let value_cold = ctx.block().call(
         DOUBLE,
         "js_array_record_stack_dispatch",
-        &[(crate::types::PTR, record), (I32, "5")],
+        &[
+            (crate::types::PTR, record),
+            (I32, &perry_abi::RECORD_OP_READ.to_string()),
+        ],
     );
     let cp = ctx.block().label.clone();
     ctx.block().br(&ml);
@@ -1184,32 +1322,76 @@ pub(crate) fn lower_record_index(
 pub(crate) fn lower_record_next(
     ctx: &mut FnCtx<'_>,
     array: &str,
-    index: &str,
+    (counter, index): (u32, &str),
     protocol: &str,
-    record: &str,
-    index_slot: &str,
-    value_slot: &str,
+    record: &crate::array_record_stack::Record,
 ) -> Result<(String, String)> {
+    let protocol_idx = ctx.new_block("record.next.protocol");
     let guard = ctx.new_block("record.next.guard");
-    let bounds = ctx.new_block("record.next.bounds");
-    let unloadable = ctx.new_block("record.next.unloadable");
-    let load = ctx.new_block("record.next.load");
     let exhausted = ctx.new_block("record.next.exhausted");
     let cold = ctx.new_cold_block("record.next.cold");
     let merge = ctx.new_block("record.next.merge");
+    let pl = ctx.block_label(protocol_idx);
     let gl = ctx.block_label(guard);
-    let bl = ctx.block_label(bounds);
-    let ul = ctx.block_label(unloadable);
-    let ll = ctx.block_label(load);
     let el = ctx.block_label(exhausted);
     let cl = ctx.block_label(cold);
     let ml = ctx.block_label(merge);
-    ctx.block().cond_br(protocol, &cl, &gl);
+    ctx.block().cond_br(protocol, &pl, &gl);
+    ctx.current_block = protocol_idx;
+    let steps = crate::collection_record::lower_step(ctx, record, (counter, index), &cl, &ml)?;
     ctx.current_block = guard;
     let bits = ctx.block().bitcast_double_to_i64(array);
     let handle = ctx.block().and(I64, &bits, crate::nanbox::POINTER_MASK_I64);
-    let word = emit_array_guard_word(ctx.block(), &handle);
-    let safe = emit_array_guard_word_ok(ctx.block(), &word, &handle);
+    let fast_value = lower_live_element(ctx, &handle, index, &el, &cl);
+    let fp = ctx.block().label.clone();
+    ctx.block().br(&ml);
+    ctx.current_block = exhausted;
+    let absent = crate::nanbox::double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
+    let ep = ctx.block().label.clone();
+    ctx.block().br(&ml);
+    ctx.current_block = cold;
+    ctx.block().store(DOUBLE, index, &record.fields[2]);
+    let done = crate::array_record_stack::dispatch(ctx, record, perry_abi::RECORD_OP_NEXT);
+    let bits = ctx.block().bitcast_double_to_i64(&done);
+    let cold_ready = ctx
+        .block()
+        .icmp_eq(I64, &bits, crate::nanbox::TAG_FALSE_I64);
+    let cold_value = ctx.block().load_volatile(DOUBLE, &record.fields[5]);
+    ctx.block()
+        .store_volatile(DOUBLE, &absent, &record.fields[5]);
+    let cp = ctx.block().label.clone();
+    ctx.block().br(&ml);
+    ctx.current_block = merge;
+    let mut values: Vec<(&str, &str)> =
+        vec![(&fast_value, &fp), (&absent, &ep), (&cold_value, &cp)];
+    let mut readies: Vec<(&str, &str)> = vec![("true", &fp), ("false", &ep), (&cold_ready, &cp)];
+    for step in &steps {
+        values.push((&step.value, &step.pred));
+        readies.push((step.ready, &step.pred));
+    }
+    let value = ctx.block().phi(DOUBLE, &values);
+    let ready = ctx.block().phi(I1, &readies);
+    Ok((value, ready))
+}
+
+/// The element at `index` of the array at `handle`, below its live length.
+/// Leaves for `exhausted` at or past that length, and for `cold` when only the
+/// runtime can read the element.
+pub(crate) fn lower_live_element(
+    ctx: &mut FnCtx<'_>,
+    handle: &str,
+    index: &str,
+    exhausted: &str,
+    cold: &str,
+) -> String {
+    let bounds = ctx.new_block("record.next.bounds");
+    let unloadable = ctx.new_block("record.next.unloadable");
+    let load = ctx.new_block("record.next.load");
+    let bl = ctx.block_label(bounds);
+    let ul = ctx.block_label(unloadable);
+    let ll = ctx.block_label(load);
+    let word = emit_array_guard_word(ctx.block(), handle);
+    let safe = emit_array_guard_word_ok(ctx.block(), &word, handle);
     // A hole can be canonicalized inline only on a pristine default chain.
     // A custom receiver prototype is independent of the global protector.
     let reserved = ctx.block().lshr(I32, &word, "16");
@@ -1217,10 +1399,10 @@ pub(crate) fn lower_record_next(
     let clear =
         crate::expr::array_proto_guard::emit_array_default_prototype_chain(ctx.block(), &reserved);
     let safe = ctx.block().and(I1, &safe, &clear);
-    ctx.block().cond_br(&safe, &bl, &cl);
+    ctx.block().cond_br(&safe, &bl, cold);
     ctx.current_block = bounds;
     let i = ctx.block().fptoui(DOUBLE, index, I32);
-    let ptr = ctx.block().inttoptr(I64, &handle);
+    let ptr = ctx.block().inttoptr(I64, handle);
     let len = ctx.block().load(I32, &ptr);
     let ready = ctx.block().icmp_ult(I32, &i, &len);
     // Below the logical length but at or past the backing store (a pre-sized
@@ -1232,43 +1414,39 @@ pub(crate) fn lower_record_next(
     let loadable = ctx.block().and(I1, &ready, &backed);
     ctx.block().cond_br(&loadable, &ll, &ul);
     ctx.current_block = unloadable;
-    ctx.block().cond_br(&ready, &cl, &el);
+    ctx.block().cond_br(&ready, cold, exhausted);
     ctx.current_block = load;
-    let fast_value = lower_trusted_plain_array_index_get(ctx, &handle, &i);
-    let fp = ctx.block().label.clone();
-    ctx.block().br(&ml);
-    ctx.current_block = exhausted;
-    let absent = crate::nanbox::double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
-    let ep = ctx.block().label.clone();
-    ctx.block().br(&ml);
-    ctx.current_block = cold;
-    ctx.block().store(DOUBLE, index, index_slot);
-    let done = ctx.block().call(
-        DOUBLE,
-        "js_array_record_stack_dispatch",
-        &[(crate::types::PTR, record), (I32, "6")],
-    );
-    let bits = ctx.block().bitcast_double_to_i64(&done);
-    let cold_ready = ctx
-        .block()
-        .icmp_eq(I64, &bits, crate::nanbox::TAG_FALSE_I64);
-    let cold_value = ctx.block().load_volatile(DOUBLE, value_slot);
-    ctx.block().store_volatile(DOUBLE, &absent, value_slot);
-    let cp = ctx.block().label.clone();
-    ctx.block().br(&ml);
-    ctx.current_block = merge;
-    let value = ctx.block().phi(
-        DOUBLE,
-        &[(&fast_value, &fp), (&absent, &ep), (&cold_value, &cp)],
-    );
-    let ready = ctx
-        .block()
-        .phi(I1, &[("true", &fp), ("false", &ep), (&cold_ready, &cp)]);
-    Ok((value, ready))
+    lower_trusted_plain_array_index_get(ctx, handle, &i)
+}
+
+/// Go on in a new block when `index` is below the live length of the array at
+/// `handle`, without a read of the element. Leaves for `exhausted` at or past
+/// that length, and for `cold` when only the runtime can read the length.
+pub(crate) fn lower_live_index(
+    ctx: &mut FnCtx<'_>,
+    handle: &str,
+    index: &str,
+    exhausted: &str,
+    cold: &str,
+) {
+    let bounds = ctx.new_block("record.next.bounds");
+    let live = ctx.new_block("record.next.live");
+    let (bounds_label, live_label) = (ctx.block_label(bounds), ctx.block_label(live));
+    let word = emit_array_guard_word(ctx.block(), handle);
+    let safe = emit_array_guard_word_ok(ctx.block(), &word, handle);
+    ctx.block().cond_br(&safe, &bounds_label, cold);
+    ctx.current_block = bounds;
+    let blk = ctx.block();
+    let i = blk.fptoui(DOUBLE, index, I32);
+    let ptr = blk.inttoptr(I64, handle);
+    let len = blk.load(I32, &ptr);
+    let ready = blk.icmp_ult(I32, &i, &len);
+    blk.cond_br(&ready, &live_label, exhausted);
+    ctx.current_block = live;
 }
 #[cfg(test)]
 mod compact_read_tests {
-    use crate::{compile_module, CompileOptions};
+    use crate::{CompileOptions, compile_module};
     use perry_hir::types::Type;
     use perry_hir::{Expr, Function, Module, Param, Stmt};
 
@@ -1288,6 +1466,7 @@ mod compact_read_tests {
                     default: None,
                     decorators: vec![],
                     is_rest: false,
+                    optional: false,
                     arguments_object: None,
                 },
                 Param {
@@ -1298,6 +1477,7 @@ mod compact_read_tests {
                     default: None,
                     decorators: vec![],
                     is_rest: false,
+                    optional: false,
                     arguments_object: None,
                 },
             ],

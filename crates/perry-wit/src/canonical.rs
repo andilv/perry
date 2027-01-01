@@ -4,7 +4,7 @@
 //! size, alignment, field offset and variant payload offset to wit-parser.
 //! Neither the host nor its Wasm helper has to invent an aggregate layout.
 use crate::{Type, World};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use wit_parser::{Int, Resolve, SizeAlign, Type as Wit, TypeDef, TypeDefKind as Kind, TypeId};
@@ -379,10 +379,10 @@ impl Describer<'_> {
 
     fn value(&mut self, ty: Wit, depth: usize) -> Result<Arc<Layout>> {
         ensure!(depth < 128, "canonical layout nesting exceeds 128");
-        if let Wit::Id(id) = ty {
-            if let Some(layout) = self.cache.get(&id) {
-                return Ok(Arc::clone(layout));
-            }
+        if let Wit::Id(id) = ty
+            && let Some(layout) = self.cache.get(&id)
+        {
+            return Ok(Arc::clone(layout));
         }
         // Reject oversized inline aggregates before descending into them. A
         // small alias DAG can describe more than four gigabytes of values.

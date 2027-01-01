@@ -21,6 +21,8 @@ const POD_REP_I8: i32 = 11;
 const POD_REP_I16: i32 = 12;
 const POD_REP_U16: i32 = 13;
 const POD_REP_ISIZE: i32 = 14;
+const POD_REP_BIG_U64: i32 = 15;
+const POD_REP_BIG_I64: i32 = 16;
 
 // FFI functions for creating NaN-boxed values from raw pointers
 
@@ -35,7 +37,7 @@ const POD_REP_ISIZE: i32 = 14;
 pub extern "C" fn js_pod_scalar_write_compatible(value: f64, native_rep: i32) -> i32 {
     let js_value = JSValue::from_bits(value.to_bits());
     if !js_value.is_number() {
-        return 0;
+        return bigint_write_compatible(js_value, native_rep) as i32;
     }
 
     let number = js_value.as_number();
@@ -56,10 +58,18 @@ pub extern "C" fn js_pod_scalar_write_compatible(value: f64, native_rep: i32) ->
         _ => false,
     };
 
-    if compatible {
-        1
-    } else {
-        0
+    if compatible { 1 } else { 0 }
+}
+
+/// Whether a value that is not a number fits a `bigint` field.
+fn bigint_write_compatible(value: JSValue, native_rep: i32) -> bool {
+    if !value.is_bigint() || !matches!(native_rep, POD_REP_BIG_U64 | POD_REP_BIG_I64) {
+        return false;
+    }
+    let limbs = unsafe { crate::bigint::BigIntHeader::all_limbs(value.as_bigint_ptr()) };
+    match native_rep {
+        POD_REP_BIG_U64 => crate::native_abi::u64_from_limbs(limbs).is_some(),
+        _ => crate::native_abi::i64_from_limbs(limbs).is_some(),
     }
 }
 
@@ -153,16 +163,6 @@ pub extern "C" fn js_nanbox_get_handle(value: f64) -> i64 {
     }
 }
 
-#[inline]
-pub(crate) fn value_addr(value: f64) -> usize {
-    let bits = value.to_bits();
-    if (bits >> 48) >= 0x7FF8 {
-        (bits & 0x0000_FFFF_FFFF_FFFF) as usize
-    } else {
-        bits as usize
-    }
-}
-
 pub(crate) fn bool_value(value: bool) -> f64 {
     f64::from_bits(if value { TAG_TRUE } else { TAG_FALSE })
 }
@@ -203,7 +203,7 @@ pub extern "C" fn js_string_value_of(ptr: i64) -> f64 {
 /// NaN-box a `StringHeader*` so a heap string key can live in a
 /// [`crate::gc::RuntimeHandleScope`] slot as an ordinary `Nanbox` root — marked
 /// AND rewritten — instead of a `RawTagged` one that would have to be read back
-/// through `get_raw_const_ptr` (which `scripts/raw_handle_debt.py` counts).
+/// through `get_raw_const_ptr` (which `scripts/check/raw_handle_debt.py` counts).
 ///
 /// Unlike [`js_nanbox_string`] this NEVER allocates for a null pointer: it is
 /// used to root a value *before* the next collection point, so allocating here
@@ -252,11 +252,7 @@ pub extern "C" fn js_nanbox_bigint(ptr: i64) -> f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn js_nanbox_is_bigint(value: f64) -> i32 {
     let jsval = JSValue::from_bits(value.to_bits());
-    if jsval.is_bigint() {
-        1
-    } else {
-        0
-    }
+    if jsval.is_bigint() { 1 } else { 0 }
 }
 
 /// Extract a BigInt pointer from a NaN-boxed f64 value.
@@ -278,11 +274,7 @@ pub extern "C" fn js_nanbox_get_bigint(value: f64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn js_nanbox_is_pointer(value: f64) -> i32 {
     let jsval = JSValue::from_bits(value.to_bits());
-    if jsval.is_pointer() {
-        1
-    } else {
-        0
-    }
+    if jsval.is_pointer() { 1 } else { 0 }
 }
 
 /// The 48-bit payload of a NaN-boxed pointer VALUE: POINTER_TAG, STRING_TAG,
@@ -336,8 +328,8 @@ pub extern "C" fn js_get_string_pointer_unified(value: f64) -> i64 {
     let jsval = JSValue::from_bits(bits);
 
     // Check if it's a properly NaN-boxed string (STRING_TAG = 0x7FFF)
-    if jsval.is_string() {
-        return jsval.as_string_ptr() as i64;
+    if is_heap_string_bits(bits) {
+        return (bits & POINTER_MASK) as i64;
     }
 
     // SSO inline value (SHORT_STRING_TAG = 0x7FF9) — caller wants a
@@ -353,6 +345,9 @@ pub extern "C" fn js_get_string_pointer_unified(value: f64) -> i64 {
     // avoid the alloc by routing through `js_jsvalue_equals` directly.
     if jsval.is_short_string() {
         return crate::string::js_string_materialize_to_heap(value) as i64;
+    }
+    if is_growing_string_bits(bits) {
+        return crate::string::growing::flatten(bits) as i64;
     }
 
     // Check if it's a POINTER_TAG (0x7FFD) NaN-boxed pointer (used for cross-module returns)
@@ -373,45 +368,13 @@ pub extern "C" fn js_get_string_pointer_unified(value: f64) -> i64 {
     0
 }
 
-/// Strict equality (`===`) for `switch` case dispatch. The previous codegen
-/// compared via `js_get_string_pointer_unified`, whose number→string property
-/// -key coercion made `switch (1)` match `case '1'` (test262 S12.11_A1_T2).
-///
-/// - string vs string → content compare (heap + SSO)
-/// - string vs non-string → false
-/// - number vs number → IEEE `==` after int32 unboxing (NaN ≠ NaN, -0 == +0,
-///   int32-boxed 1 == raw 1.0)
-/// - everything else (undefined/null/bool/pointers) → bit identity
+/// Strict equality (`===`) for `switch` case dispatch: CaseClauseIsSelected is
+/// IsStrictlyEqual, so this is the comparison behind `===` itself. A number
+/// never matches a string (`switch (1)` against `case '1'`, test262
+/// S12.11_A1_T2), and strings and BigInts match by content.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_switch_strict_equals(a: f64, b: f64) -> i32 {
-    // Raw module-slot object pointers (top16 == 0) must compare identical to
-    // their POINTER_TAG'd form — see normalize_raw_object_bits.
-    let a = f64::from_bits(crate::value::equality::normalize_raw_object_bits(
-        a.to_bits(),
-    ));
-    let b = f64::from_bits(crate::value::equality::normalize_raw_object_bits(
-        b.to_bits(),
-    ));
-    let av = JSValue::from_bits(a.to_bits());
-    let bv = JSValue::from_bits(b.to_bits());
-    let a_str = av.is_any_string();
-    let b_str = bv.is_any_string();
-    if a_str != b_str {
-        return 0;
-    }
-    if a_str {
-        let pa = js_get_string_pointer_unified(a) as *const crate::string::StringHeader;
-        let pb = js_get_string_pointer_unified(b) as *const crate::string::StringHeader;
-        return crate::string::js_string_equals(pa, pb);
-    }
-    let a_numeric = av.is_number();
-    let b_numeric = bv.is_number();
-    if a_numeric && b_numeric {
-        let an = f64::from_bits(av.bits());
-        let bn = f64::from_bits(bv.bits());
-        return (an == bn) as i32;
-    }
-    (a.to_bits() == b.to_bits()) as i32
+    crate::value::js_jsvalue_equals(a, b)
 }
 
 // #1561-style force-keep: only generated IR calls this — see
@@ -419,17 +382,6 @@ pub extern "C" fn js_switch_strict_equals(a: f64, b: f64) -> i32 {
 #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)]
 static KEEP_JS_SWITCH_STRICT_EQUALS: extern "C" fn(f64, f64) -> i32 = js_switch_strict_equals;
-
-/// Check if a NaN-boxed f64 value represents a string.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_nanbox_is_string(value: f64) -> i32 {
-    let jsval = JSValue::from_bits(value.to_bits());
-    if jsval.is_string() {
-        1
-    } else {
-        0
-    }
-}
 
 /// Scratch copies of SSO string arguments for native entry points that take a
 /// `*const StringHeader` as an `i64` (#11430).
@@ -479,13 +431,19 @@ crate::perry_thread_local! {
 }
 
 /// Unbox `value` to the raw pointer a native entry expects, copying an SSO
-/// string into a scratch `StringHeader` first (see [`FFI_SSO_SLOTS`]). Every
-/// other value unboxes exactly as `bits & POINTER_MASK` does.
+/// string into a scratch `StringHeader` first (see [`FFI_SSO_SLOTS`]). A value
+/// that names no heap cell (a Number, `undefined`, `null`, a boolean) gives 0.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_ffi_arg_ptr(value: f64) -> i64 {
-    let jsval = JSValue::from_bits(value.to_bits());
+    let jsval = JSValue::from_bits(flat_string_bits(value.to_bits()));
     if !jsval.is_short_string() {
-        return (value.to_bits() & 0x0000_FFFF_FFFF_FFFF) as i64;
+        let tag = jsval.bits() & crate::value::TAG_MASK;
+        let special = crate::value::TAG_UNDEFINED & crate::value::TAG_MASK;
+        return if jsval.is_number() || tag == special || tag == crate::value::INTERNAL_WORD_TAG {
+            0
+        } else {
+            (jsval.bits() & 0x0000_FFFF_FFFF_FFFF) as i64
+        };
     }
     let mut buf = [0u8; crate::value::SHORT_STRING_MAX_LEN];
     let n = jsval.short_string_to_buf(&mut buf);
@@ -510,6 +468,16 @@ pub extern "C" fn js_ffi_arg_ptr(value: f64) -> i64 {
         };
         &slot.header as *const crate::string::StringHeader as i64
     })
+}
+
+/// The string `value` holds, as [`js_ffi_arg_ptr`] unboxes it for a native entry
+/// that reads a `StringHeader`; null for any other value.
+pub fn string_arg_ptr(value: f64) -> *const crate::string::StringHeader {
+    if JSValue::from_bits(value.to_bits()).is_any_string() {
+        js_ffi_arg_ptr(value) as *const crate::string::StringHeader
+    } else {
+        std::ptr::null()
+    }
 }
 
 #[cfg(test)]

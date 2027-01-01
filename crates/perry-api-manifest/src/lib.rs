@@ -28,15 +28,15 @@ pub use native_signature::{
     NativeParam, NativePayload, NativeRejection, NativeResult, NativeSignature,
 };
 pub use runtime_reach::{
-    handed_prototypes, is_runtime_entry, runtime_reach, Makes, RuntimeReach, RUNTIME_ENTRIES,
+    Makes, RUNTIME_ENTRIES, RuntimeReach, handed_prototypes, is_runtime_entry, runtime_reach,
 };
 
 pub use emit::{emit_dts, emit_markdown};
 pub use entries::{API_MANIFEST, NATIVE_MODULES, NODE_SUBMODULES, RUNTIME_ONLY_MODULES};
 pub use native_abi::{
-    native_handle_type_id, NativeAbiParseError, NativeAbiType, NativeAbiVersion, NativeHandleAbi,
-    NativeHandleOwnership, NativeHandleThreadAffinity, NativePodAbi, NativePodFieldAbi,
-    NativePromiseAbi, NativePromiseCompletion, NativePromiseRejects, NativePromiseThread,
+    NativeAbiParseError, NativeAbiType, NativeAbiVersion, NativeHandleAbi, NativeHandleOwnership,
+    NativeHandleThreadAffinity, NativePodAbi, NativePodFieldAbi, NativePromiseAbi,
+    NativePromiseCompletion, NativePromiseRejects, NativePromiseThread, native_handle_type_id,
 };
 
 /// One entry in the manifest. Identifies a single named symbol on a
@@ -164,7 +164,7 @@ pub enum ParamSpec {
 /// TypeScript types (it's a Rust-ABI table); the manifest's job is to
 /// say "this slot is a string vs. a number vs. opaque" with enough
 /// fidelity that the `.d.ts` catches obvious mismatches like
-/// `bcrypt.hash(123, "salt")`.
+/// `zlib.crc32({})`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(tag = "kind", rename_all = "camelCase"))]
@@ -455,10 +455,6 @@ fn is_node_core_private_named_export(module: &str, name: &str) -> bool {
         "module" => matches!(name, "wrap" | "wrapper"),
         "worker_threads" => matches!(name, "getWorkerData" | "postMessage"),
         "https" => matches!(name, "ClientRequest" | "IncomingMessage" | "ServerResponse"),
-        "http2" => matches!(
-            name,
-            "Http2SecureServer" | "listen" | "close" | "on" | "address"
-        ),
         "child_process" => name == "Stream",
         "cluster" => matches!(name, "addListener" | "on" | "worker"),
         "stream" => matches!(name, "from" | "fromWeb" | "prototype" | "toWeb"),
@@ -521,8 +517,8 @@ mod tests {
 
     #[test]
     fn module_lacks_member_only_on_covered_modules() {
-        assert!(module_lacks_member("node-fetch", "fetchText"));
-        assert!(!module_lacks_member("node-fetch", "Headers"));
+        assert!(module_lacks_member("node-pty", "derive"));
+        assert!(!module_lacks_member("node-pty", "spawn"));
         assert!(!module_lacks_member("no-such-package", "anything"));
     }
 
@@ -610,7 +606,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("perry/native missing conversion {name}"));
             assert!(matches!(entry.kind, ApiKind::Method { .. }));
             assert_eq!(entry.source, ApiSource::Stdlib, "{name}");
-            assert_eq!(entry.returns, TypeSpec::Number, "{name}");
+            let returns = match name {
+                "i64" | "u64" => TypeSpec::BigInt,
+                _ => TypeSpec::Number,
+            };
+            assert_eq!(entry.returns, returns, "{name}");
         }
 
         let arena = module_has_symbol("perry/native", "NativeArena")
@@ -671,7 +671,6 @@ mod tests {
             ("node:module", "wrapper"),
             ("node:url", "createObjectURL"),
             ("node:https", "ClientRequest"),
-            ("node:http2", "Http2SecureServer"),
             ("node:child_process", "Stream"),
             ("node:cluster", "worker"),
             ("node:stream", "fromWeb"),
@@ -1133,10 +1132,6 @@ mod tests {
             (
                 "https",
                 &["ClientRequest", "IncomingMessage", "ServerResponse"][..],
-            ),
-            (
-                "http2",
-                &["Http2SecureServer", "listen", "close", "on", "address"][..],
             ),
             ("child_process", &["Stream"][..]),
             ("cluster", &["addListener", "on", "worker"][..]),

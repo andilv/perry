@@ -1,7 +1,7 @@
 //! Each trusted binding follows its wrapper, never copied public properties.
 use crate::gc::tests::support::*;
 use crate::gc::*;
-use crate::object::test_wasm_wrapper_state::{attach, handle, Kind};
+use crate::object::test_wasm_wrapper_state::{Kind, attach, handle};
 #[test]
 fn module_state_follows_moving_wrapper_and_is_collectible() {
     check(Kind::Module);
@@ -25,7 +25,10 @@ fn check(kind: Kind) {
     js_shadow_slot_set(1, crate::value::js_nanbox_pointer(weak as i64).to_bits());
     let _ = gc_collect_minor();
     let moved = (js_shadow_slot_get(0) & crate::value::POINTER_MASK) as *mut crate::ObjectHeader;
-    assert_ne!(moved, wrapper);
+    assert!(
+        crate::gc::kept_in_place(moved, wrapper),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
     let fresh = crate::object::js_object_alloc(0, 0);
     assert_eq!(
         handle(fresh as usize, kind),

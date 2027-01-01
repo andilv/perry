@@ -110,10 +110,11 @@ fn stored_prototype_to_string_is_seen() {
     assert!(s.top || !s.receivers.is_empty(), "{}", pf.dump_text());
 }
 
-/// Named control: the runtime dispatch returns 0 for a nullish receiver
-/// (node throws a TypeError): the result may be a number.
+/// A call on a nullish receiver throws a TypeError before it runs anything
+/// (ECMA-262 13.3.6.1, 7.3.2 GetV): the call that returns gives what
+/// `Buffer.prototype.toString` gives, a string and nothing else.
 #[test]
-fn nullish_receiver_result_may_be_a_number() {
+fn nullish_receiver_throws_and_adds_no_value() {
     let pf = facts(
         r#"
         function g1(v: any) { return v.q1; }
@@ -137,7 +138,7 @@ fn nullish_receiver_result_may_be_a_number() {
     for k in ["q1", "q2"] {
         let s = site(&pf, k);
         assert!(
-            s.top || s.receiver_prims & prim::NUM != 0,
+            !s.top && s.receiver_prims == prim::STR,
             "{k}\n{}",
             pf.dump_text()
         );
@@ -220,4 +221,44 @@ fn an_encoding_literal_picks_the_string_result() {
         s.receivers,
         pf.dump_text()
     );
+}
+
+/// A path has the default encoding `utf8` (node lib/fs.js): without a second
+/// argument it is a string, for `"buffer"` a Buffer. node:
+/// `string string string object object object`.
+#[test]
+fn a_path_result_without_an_encoding_is_a_string() {
+    let pf = facts(
+        r#"
+        import * as fs from "node:fs";
+        function h1(v: any) { return v.q1; }
+        function h2(v: any) { return v.q2; }
+        function h3(v: any) { return v.q3; }
+        function b1(v: any) { return v.p1; }
+        function b2(v: any) { return v.p2; }
+        function b3(v: any) { return v.p3; }
+        console.log(h1(fs.readlinkSync("/tmp/l")));
+        console.log(h2(fs.mkdtempSync("/tmp/x-")));
+        console.log(h3(fs.realpathSync("/tmp")));
+        console.log(b1(fs.readlinkSync("/tmp/l", "buffer")));
+        console.log(b2(fs.mkdtempSync("/tmp/x-", "buffer")));
+        console.log(b3(fs.realpathSync("/tmp", "buffer")));
+    "#,
+    );
+    for key in ["q1", "q2", "q3"] {
+        let s = site(&pf, key);
+        assert!(
+            !s.top && s.receivers == ["primitive:string"],
+            "{key} {:?}",
+            s.receivers
+        );
+    }
+    for key in ["p1", "p2", "p3"] {
+        let s = site(&pf, key);
+        assert!(
+            !s.top && s.receivers.len() == 1 && s.receivers[0].contains("Buffer"),
+            "{key} {:?}",
+            s.receivers
+        );
+    }
 }

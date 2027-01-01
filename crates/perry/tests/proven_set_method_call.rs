@@ -18,10 +18,10 @@ fn runtime_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("PERRY_RUNTIME_DIR") {
         return PathBuf::from(dir);
     }
-    std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace_root().join("target"))
-        .join("debug")
+    PathBuf::from(env!("CARGO_BIN_EXE_perry"))
+        .parent()
+        .expect("Perry binary directory")
+        .to_path_buf()
 }
 
 /// Compile and run `src`; the `# proven_set_method_call` report lines of key
@@ -130,6 +130,31 @@ console.log(s, log.join(','));
     );
 }
 
+/// R-ABSENT-ARM: two of the receiver classes lack the method for their
+/// instances' life (one has a static of the name). One cold arm throws node's
+/// TypeError after the arguments ran; the others are direct calls.
+#[test]
+fn a_class_without_the_method_throws_after_the_arguments() {
+    check(
+        "absent",
+        r#"class P { m(a, b) { return 'P' + a + b; } }
+class Q { m(a, b) { return 'Q' + a + b; } }
+class N { z() {} }
+class O extends N { static m() { return 'static'; } }
+const log = [];
+function arg(x) { log.push('a' + x); return x; }
+function call(x, i) { return x.m(arg(i), arg(i + 1)); }
+const objs = [new P(), new N(), new Q(), new O()];
+for (let i = 0; i < objs.length; i++) {
+  try { log.push(call(objs[i], i)); } catch (e) { log.push(e instanceof TypeError, e.message); }
+}
+console.log(log.join(','), O.m());
+"#,
+        Some("classes=2 arms=2 bodies=2 nullable=false absent=2"),
+        "a0,a1,P01,a1,a2,true,x.m is not a function,a2,a3,Q23,a3,a4,true,x.m is not a function static\n",
+    );
+}
+
 /// Three classes: three arms.
 #[test]
 fn three() {
@@ -228,8 +253,8 @@ console.log(s, log.join(','));
     );
 }
 
-/// A receiver that may be null or undefined: the receiver test, then node's
-/// TypeError before any argument is evaluated.
+/// A receiver that may be null or undefined: the property read tests it before
+/// the switch, and node's TypeError comes before any argument is evaluated.
 #[test]
 fn nullable() {
     check(
@@ -249,7 +274,7 @@ console.log(s, log.join(','));
 const maybe = [new lib.P(), null, new lib.Q(), undefined];
 for (let j = 0; j < 4; j++) { try { console.log(call(maybe[j], 10 + j)); } catch (e) { console.log(e instanceof TypeError, e.message, log.length); } }
 "#,
-        Some("classes=2 arms=2 bodies=2 nullable=true"),
+        Some("classes=2 arms=2 bodies=2 nullable=false"),
         "P01Q12P23Q34 a0,a1,a1,a2,a2,a3,a3,a4\nP1011\ntrue Cannot read properties of null (reading 'm') 10\nQ1213\ntrue Cannot read properties of undefined (reading 'm') 12\n",
     );
 }

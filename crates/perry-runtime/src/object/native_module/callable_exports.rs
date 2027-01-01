@@ -115,7 +115,7 @@ pub(super) fn installed_export_value(module_name: &str, property_name: &str) -> 
     // binary). The one runtime-internal path that reaches a `module` export
     // without an import, `MODULE_CJS` instance `.constructor`, is armed by the
     // instance constructor (`process::node_module::js_module_module_new`).
-    let key = format!("{callable_module_name}\0{property_name}");
+    let key = [callable_module_name, property_name].join("\0");
     if let Some(bits) = NATIVE_CALLABLE_EXPORTS.with(|c| c.borrow().get(&key).copied()) {
         return f64::from_bits(bits);
     }
@@ -142,10 +142,14 @@ pub(super) fn installed_export_value(module_name: &str, property_name: &str) -> 
     let info = if constructor_class.is_some() {
         &crate::closure::BOUND_NATIVE_CONSTRUCTOR_INFO
     } else {
-        &crate::closure::BOUND_METHOD_INFO
+        &crate::closure::BOUND_NATIVE_EXPORT_INFO
     };
-    let closure =
-        crate::closure::js_closure_alloc(info, 3 + u32::from(constructor_class.is_some()));
+    let captures = if constructor_class.is_some() {
+        4
+    } else {
+        crate::object::native_module_dispatch::BOUND_EXPORT_CAPTURES
+    };
+    let closure = crate::closure::js_closure_alloc(info, captures);
     let closure = scope.root_raw_mut_ptr(closure);
     closure.with_mut_ptr(|c: *mut crate::closure::ClosureHeader| {
         crate::closure::js_closure_set_capture_f64(c, 0, ns.get_nanbox_f64());
@@ -159,6 +163,10 @@ pub(super) fn installed_export_value(module_name: &str, property_name: &str) -> 
     if let Some(class) = constructor_class {
         closure.with_mut_ptr(|c: *mut crate::closure::ClosureHeader| {
             crate::closure::js_closure_set_capture_f64(c, 3, class as f64);
+        });
+    } else {
+        closure.with_mut_ptr(|c: *mut crate::closure::ClosureHeader| unsafe {
+            crate::object::native_module_dispatch::set_bound_export_target(c, callable_module_name)
         });
     }
     // A bound export declared `constructable = false` is born with the
@@ -255,11 +263,15 @@ pub(super) fn installed_export_value(module_name: &str, property_name: &str) -> 
         property_name,
         value.get_nanbox_f64(),
     );
-    crate::closure::native_constructor::seal(
-        export_module_name,
-        property_name,
-        value.get_nanbox_f64(),
-    );
+    // The sealed layout is the decorated constructor's. Reached by a run-time
+    // key, the module can come without its handler: the bag stays ordinary.
+    if super::super::native_module_registry::nm_attach_lookup(export_module_name).is_some() {
+        crate::closure::native_constructor::seal(
+            export_module_name,
+            property_name,
+            value.get_nanbox_f64(),
+        );
+    }
     value.get_nanbox_f64()
 }
 
@@ -447,33 +459,14 @@ extern "C" fn buffer_constructor_thunk(
     encoding_or_offset: f64,
     length: f64,
 ) -> f64 {
-    let value_js = crate::value::JSValue::from_bits(value.to_bits());
-    let buf = if value_js.is_undefined() || value_js.is_null() {
-        crate::buffer::js_buffer_alloc(0, 0)
-    } else if value_js.is_number() {
-        let size = value as i32;
-        crate::buffer::js_buffer_alloc_unsafe(size)
-    } else {
-        let second = crate::value::JSValue::from_bits(encoding_or_offset.to_bits());
-        let third = crate::value::JSValue::from_bits(length.to_bits());
-        let second_is_offset =
-            !second.is_undefined() && !second.is_null() && !second.is_any_string();
-        if !third.is_undefined() || second_is_offset {
-            let len = if third.is_undefined() {
-                -1
-            } else {
-                length as i32
-            };
-            let offset = encoding_or_offset as i32;
-            crate::buffer::js_buffer_from_arraybuffer_slice(value.to_bits() as i64, offset, len)
-        } else {
-            let enc = if second.is_undefined() {
-                0
-            } else {
-                crate::buffer::js_encoding_tag_from_value(encoding_or_offset)
-            };
-            crate::buffer::js_buffer_from_value(value.to_bits() as i64, enc)
+    // Node's deprecated `Buffer(value, ..)`: a size, or `Buffer.from`.
+    let buf = if crate::value::JSValue::from_bits(value.to_bits()).is_number() {
+        if crate::value::JSValue::from_bits(encoding_or_offset.to_bits()).is_any_string() {
+            crate::validators::throw_invalid_arg_type("string", "of type string", value);
         }
+        crate::buffer::js_buffer_alloc(crate::buffer::js_buffer_validate_size(value), 0)
+    } else {
+        crate::buffer::js_buffer_from_args(value, encoding_or_offset, length)
     };
     crate::value::js_nanbox_pointer(buf as i64)
 }
@@ -499,7 +492,8 @@ pub(crate) extern "C" fn buffer_prototype_to_string(
         crate::collection_iter::throw_type_error("argument must be a buffer");
     }
     let scope = crate::gc::RuntimeHandleScope::new();
-    scope.root_nanbox_f64(f64::from_bits(this.bits()));
+    let _receiver = scope.root_nanbox_f64(f64::from_bits(this.bits()));
+    let _buffer = unsafe { scope.hold_buffer(args, argc) };
     let args = unsafe { scope.root_args_raw(args, argc) };
     unsafe {
         crate::object::buffer_dispatch::buffer_to_string_call(
@@ -538,7 +532,8 @@ extern "C" fn buffer_prototype_method_thunk(
         );
     }
     let scope = crate::gc::RuntimeHandleScope::new();
-    scope.root_nanbox_f64(f64::from_bits(this.bits()));
+    let _receiver = scope.root_nanbox_f64(f64::from_bits(this.bits()));
+    let _buffer = unsafe { scope.hold_buffer(args, argc) };
     let args = unsafe { scope.root_args_raw(args, argc) };
     // The search methods keep `Buffer.prototype`'s arguments on a plain
     // `Uint8Array` receiver too.
@@ -549,6 +544,7 @@ extern "C" fn buffer_prototype_method_thunk(
     // own members, so the body runs without consulting them again.
     unsafe {
         crate::object::buffer_dispatch::dispatch_builtin_buffer_body(addr, method, args, false)
+            .unwrap_or_else(|| crate::object::buffer_dispatch::throw_missing(method))
     }
 }
 
@@ -786,6 +782,21 @@ pub(crate) fn is_buffer_prototype_member(name: &str) -> bool {
     buffer_prototype_method_index(name).is_some()
 }
 
+/// Is `value` the very function the realm installed as
+/// `Buffer.prototype.<name>`? Only the realm makes closures of these bodies,
+/// and a thunk's capture 0 says which member it was born as.
+pub(crate) fn is_born_buffer_method(value: crate::value::JSValue, name: &str) -> bool {
+    if buffer_prototype_thunk_method(value) == Some(name) {
+        return true;
+    }
+    // `toString` has a body of its own.
+    name == "toString"
+        && value.is_pointer()
+        && crate::closure::is_closure_ptr(value.as_pointer::<u8>() as usize)
+        && crate::closure::js_closure_get_func(value.as_pointer())
+            == buffer_prototype_to_string as *const u8
+}
+
 /// The builtin `Buffer.prototype` method `value` is, when it is a closure of
 /// the shared [`buffer_prototype_method_thunk`]: the member its capture 0
 /// names, whatever property it is now stored under.
@@ -1014,7 +1025,18 @@ fn attach_assert_prototype(constructor_value: f64) {
 }
 
 fn attach_crypto_key_object_shape(closure_addr: usize, constructor_value: f64) {
-    let from_value = bound_native_callable_export_value("crypto.KeyObject", "from");
+    // The export and a key that is made first both attach it. A program can
+    // delete `from`, but not `prototype`.
+    let prototype = crate::closure::closure_get_dynamic_prop(closure_addr, "prototype");
+    if prototype.to_bits() != crate::value::TAG_UNDEFINED {
+        return;
+    }
+    // Raw locals stay stable across the allocating installs below.
+    let _no_move = crate::gc::GcSuppressScope::new();
+    // Its own body: a program that names only `KeyObject` installs no crypto
+    // dispatch bucket for a generic one to call.
+    let from_value =
+        super::static_exports::js_native_export_63727970746f2e4b65794f626a656374_66726f6d(0);
     crate::closure::closure_set_dynamic_prop(closure_addr, "from", from_value);
     super::set_builtin_property_attrs(
         closure_addr,
@@ -1022,7 +1044,7 @@ fn attach_crypto_key_object_shape(closure_addr: usize, constructor_value: f64) {
         super::PropertyAttrs::new(true, false, true),
     );
 
-    let proto = crate::realm_decl! { birth js_object_alloc(0, 0); realm { "node:crypto.KeyObject.prototype", members = { constructor; }; } };
+    let proto = crate::realm_decl! { birth js_object_alloc(0, 0); realm { "node:crypto.KeyObject.prototype", members = { constructor; type = accessor(get = "node:crypto.KeyObject.prototype.type.<get>"); toCryptoKey; equals; [Symbol.toStringTag] = "KeyObject"; }; } };
     if proto.is_null() {
         return;
     }
@@ -1036,6 +1058,8 @@ fn attach_crypto_key_object_shape(closure_addr: usize, constructor_value: f64) {
         constructor.to_string(),
         super::PropertyAttrs::new(true, false, true),
     );
+
+    crate::key_object::install_base_prototype(proto);
 
     let proto_value = crate::value::js_nanbox_pointer(proto as i64);
     crate::closure::closure_set_dynamic_prop(closure_addr, "prototype", proto_value);
@@ -1125,6 +1149,13 @@ fn util_inspect_custom_symbol() -> f64 {
     unsafe { crate::symbol::js_symbol_for(native_string_value("nodejs.util.inspect.custom")) }
 }
 
+/// `inspect.defaultOptions`, unless nothing has read it yet: then no program
+/// has changed it.
+pub(crate) fn util_inspect_default_options_if_made() -> Option<f64> {
+    let bits = UTIL_INSPECT_DEFAULT_OPTIONS.with(|slot| slot.get());
+    (bits != 0).then(|| f64::from_bits(bits))
+}
+
 pub(crate) fn util_inspect_default_options_value() -> f64 {
     UTIL_INSPECT_DEFAULT_OPTIONS.with(|slot| {
         let bits = slot.get();
@@ -1152,7 +1183,7 @@ pub(crate) fn util_inspect_default_options_value() -> f64 {
     })
 }
 
-fn util_inspect_styles() -> f64 {
+pub(crate) fn util_inspect_styles() -> f64 {
     UTIL_INSPECT_STYLES.with(|slot| {
         let bits = slot.get();
         if bits != 0 {
@@ -1179,13 +1210,11 @@ fn util_inspect_styles() -> f64 {
         let styles = scope.root_nanbox_f64(value);
         let regexp = scope.root_nanbox_f64(util_inspect_highlight_regexp_value());
         let key = crate::string::js_string_from_bytes(b"regexp".as_ptr(), 6);
-        unsafe {
-            js_object_set_field_by_name(
-                crate::value::js_nanbox_get_pointer(styles.get_nanbox_f64()) as *mut ObjectHeader,
-                key,
-                regexp.get_nanbox_f64(),
-            );
-        }
+        js_object_set_field_by_name(
+            crate::value::js_nanbox_get_pointer(styles.get_nanbox_f64()) as *mut ObjectHeader,
+            key,
+            regexp.get_nanbox_f64(),
+        );
         let value = styles.get_nanbox_f64();
         slot.set(value.to_bits());
         value
@@ -1219,8 +1248,8 @@ fn util_inspect_highlight_regexp_value() -> f64 {
     function
 }
 
-/// shortcut: returns the source unstyled, as every Perry inspect is uncolored;
-/// colorize the groups if `colors: true` output lands.
+/// shortcut: returns the source unstyled, so `colors: true` leaves a RegExp
+/// uncoloured; colour its groups if a program relies on that output.
 extern "C" fn util_inspect_highlight_regexp(
     _closure: *const crate::closure::ClosureHeader,
     _this: crate::closure::JsThis,
@@ -1229,7 +1258,7 @@ extern "C" fn util_inspect_highlight_regexp(
     source
 }
 
-fn util_inspect_colors() -> f64 {
+pub(crate) fn util_inspect_colors() -> f64 {
     UTIL_INSPECT_COLORS.with(|slot| {
         let bits = slot.get();
         if bits != 0 {
@@ -1355,12 +1384,57 @@ extern "C" fn tls_prototype_method_thunk(
     rest: f64,
 ) -> f64 {
     unsafe {
-        let name_ptr = crate::closure::js_closure_get_capture_ptr(closure, 0) as *const i8;
+        let name_ptr = crate::closure::js_closure_get_capture_ptr(closure, 0) as *const u8;
         let name_len = crate::closure::js_closure_get_capture_ptr(closure, 1) as usize;
-        let receiver = this.as_f64();
-        let args_array = crate::value::js_nanbox_get_pointer(rest);
-        crate::object::js_native_call_method_apply(receiver, name_ptr, name_len, args_array)
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let receiver = scope.root_nanbox_f64(this.as_f64());
+        let rest = scope.root_nanbox_f64(rest);
+        if !is_tls_socket(receiver.get_nanbox_f64()) {
+            // Node's methods ask the socket's `_handle` and do without one.
+            let proxy = std::slice::from_raw_parts(name_ptr, name_len) == b"getSharedSigalgs";
+            return f64::from_bits(if proxy {
+                crate::value::TAG_NULL
+            } else {
+                crate::value::TAG_UNDEFINED
+            });
+        }
+        // The handle dispatch, not a lookup by name: that finds this method on
+        // the prototype of a client socket again.
+        let Some(dispatch) = crate::object::class_handles::handle_method_dispatch_primary() else {
+            return f64::from_bits(crate::value::TAG_UNDEFINED);
+        };
+        let args = crate::value::js_nanbox_get_pointer(rest.get_nanbox_f64())
+            as *const crate::array::ArrayHeader;
+        let args: Vec<f64> = (0..crate::array::js_array_length(args))
+            .map(|i| crate::array::js_array_get_f64(args, i))
+            .collect();
+        let cells = crate::object::arg_cells::ArgCells::copy(args.as_ptr(), args.len());
+        drop(args);
+        let _args = scope.root_cells(cells.cells());
+        let handle = crate::value::js_nanbox_get_pointer(receiver.get_nanbox_f64());
+        crate::object::class_handles::handle_method_result(dispatch(
+            handle,
+            name_ptr,
+            name_len,
+            cells.as_ptr(),
+            cells.len(),
+        ))
     }
+}
+
+/// Whether the handle dispatch knows `value` as a TLSSocket: a server's by its
+/// id, a client's by the address of the object.
+unsafe fn is_tls_socket(value: f64) -> bool {
+    if !JSValue::from_bits(value.to_bits()).is_reference() {
+        return false;
+    }
+    let handle = crate::value::js_nanbox_get_pointer(value);
+    if crate::value::addr_class::is_small_handle(handle as usize) {
+        return crate::object::tls_handle_kind_probe().is_some_and(|kind| kind(handle) == 2);
+    }
+    crate::native_payload::attached_family_class_id(value)
+        == Some(crate::native_class_ids::NET_SOCKET)
+        && crate::tls::is_tls_client_handle(handle)
 }
 
 fn attach_tls_constructor_prototype(constructor_value: f64, constructor_name: &str) -> f64 {
@@ -1428,11 +1502,7 @@ fn attach_tls_constructor_prototype(constructor_value: f64, constructor_name: &s
             crate::closure::closure_define_dynamic_prop(
                 method_handle_ptr as usize,
                 "name",
-                f64::from_bits(
-                    name_handle
-                        .with_mut_ptr(|name_handle_ptr| JSValue::string_ptr(name_handle_ptr))
-                        .bits(),
-                ),
+                f64::from_bits(name_handle.with_mut_ptr(JSValue::string_ptr).bits()),
             )
         });
         method_handle.with_mut_ptr::<crate::closure::ClosureHeader, _>(|method_handle_ptr| {
@@ -1652,7 +1722,6 @@ pub(crate) fn builtin_closure_is_non_constructable_value(value: f64) -> bool {
 // `js_nm_install_<module>()`, so unimported modules' machinery dead-strips.
 // ---------------------------------------------------------------------------
 
-#[allow(unused_mut)]
 #[inline(always)]
 pub(crate) unsafe fn nm_attach_module(
     property_name: &str,
@@ -1698,7 +1767,6 @@ pub(crate) unsafe fn nm_attach_tty(
     value
 }
 
-#[allow(unused_mut)]
 #[inline(always)]
 pub(crate) unsafe fn nm_attach_tls(
     property_name: &str,
@@ -1739,7 +1807,6 @@ pub(crate) unsafe fn nm_attach_wasi(
     value
 }
 
-#[allow(unused_mut)]
 #[inline(always)]
 pub(crate) unsafe fn nm_attach_stream(
     property_name: &str,
@@ -1774,25 +1841,47 @@ pub(crate) unsafe fn nm_attach_stream(
 /// callable is minted (`bound_native_callable_export_value` and the
 /// statically named export declarations).
 pub(crate) unsafe fn nm_attach_process(property_name: &str, value: f64, _addr: usize) -> f64 {
-    if property_name == "hrtime" {
-        attach_process_hrtime_bigint(value)
-    } else {
-        value
+    match property_name {
+        "hrtime" => attach_process_hrtime_bigint(value),
+        "memoryUsage" => {
+            with_function_member(value, "rss", crate::process::memory_usage_rss_info())
+        }
+        _ => value,
     }
+}
+
+/// `value` with the function `info` as its member `name`: writable,
+/// enumerable and configurable, as Node assigns it.
+fn with_function_member(
+    value: f64,
+    name: &'static str,
+    info: *const crate::closure::JsFunctionInfo,
+) -> f64 {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let function = scope.root_nanbox_f64(value);
+    let member = crate::closure::js_closure_alloc(info, 0);
+    crate::closure::closure_define_data_with_attrs(
+        crate::value::js_nanbox_get_pointer(function.get_nanbox_f64()) as usize,
+        name,
+        crate::value::js_nanbox_pointer(member as i64),
+        crate::object::PropertyAttrs::new(true, true, true),
+    );
+    function.get_nanbox_f64()
 }
 
 /// `process.hrtime` carries `bigint` as an own function member, as in Node
 /// (`hrtime.bigint = hrtimeBigInt`: writable, enumerable, configurable), so a
 /// `process.hrtime` read as a value (`const p = process; p.hrtime.bigint()`)
 /// holds what the direct `process.hrtime.bigint()` lowering calls. Decorated
-/// where the one `hrtime` callable is minted ([`nm_attach_process`]).
+/// where the one `hrtime` callable is minted ([`nm_attach_process`]). A program
+/// reaches that without the `process` dispatch bucket, so `bigint` is a static
+/// export, which needs none.
 fn attach_process_hrtime_bigint(value: f64) -> f64 {
     let scope = crate::gc::RuntimeHandleScope::new();
     let hrtime = scope.root_nanbox_f64(value);
-    let bigint = scope.root_nanbox_f64(bound_native_callable_export_value(
-        "process",
-        "hrtime.bigint",
-    ));
+    let bigint = scope.root_nanbox_f64(
+        super::static_exports::js_native_export_70726f63657373_687274696d652e626967696e74(0),
+    );
     crate::closure::closure_define_data_with_attrs(
         crate::value::js_nanbox_get_pointer(hrtime.get_nanbox_f64()) as usize,
         "bigint",
@@ -1823,7 +1912,7 @@ pub(crate) unsafe fn ensure_child_process_prototype(value: f64) -> f64 {
     let proto = crate::realm_decl! { birth js_object_alloc_with_shape(
         0x7FFF_FDA0,
         1,
-        b"constructor\0".as_ptr(),
+        c"constructor".as_ptr().cast(),
         b"constructor\0".len() as u32,
     ); realm { "node:child_process.ChildProcess.prototype", extends = "node:events.EventEmitter.prototype", members = { constructor; }; } };
     js_object_set_field(
@@ -1842,18 +1931,43 @@ pub(crate) unsafe fn ensure_child_process_prototype(value: f64) -> f64 {
 }
 
 /// Attach the public `ChildProcess.prototype` so low-level constructed
-/// instances participate in ordinary `instanceof ChildProcess` checks.
+/// instances participate in ordinary `instanceof ChildProcess` checks, and the
+/// promise forms of `exec` and `execFile`.
 #[inline(always)]
 pub(crate) unsafe fn nm_attach_child_process(
     property_name: &str,
     value: f64,
     _closure_addr: usize,
 ) -> f64 {
-    if property_name == "ChildProcess" {
-        ensure_child_process_prototype(value)
-    } else {
-        value
+    match property_name {
+        "ChildProcess" => ensure_child_process_prototype(value),
+        "exec" | "execFile" => with_promise_form(value, || {
+            crate::child_process::make_promisified_child_process(property_name)
+        }),
+        _ => value,
     }
+}
+
+/// `fs.exists` calls back with the answer alone, so it carries a promise form;
+/// `realpath` and `realpathSync` carry `native`.
+#[inline(always)]
+pub(crate) fn attach_fs_members(property_name: &str, value: f64) -> f64 {
+    match property_name {
+        "exists" => with_promise_form(value, crate::fs::exists_promise_form),
+        "realpath" => with_function_member(value, "native", crate::fs::realpath_native_info()),
+        "realpathSync" => {
+            with_function_member(value, "native", crate::fs::realpath_sync_native_info())
+        }
+        _ => value,
+    }
+}
+
+fn with_promise_form(value: f64, promise_form: impl FnOnce() -> f64) -> f64 {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let function = scope.root_nanbox_f64(value);
+    let promise_form = promise_form();
+    crate::util_promisify::define_promisify_custom(function.get_nanbox_f64(), promise_form);
+    function.get_nanbox_f64()
 }
 
 #[inline(always)]
@@ -1995,7 +2109,6 @@ pub(crate) unsafe fn nm_attach_perf_hooks(
     value
 }
 
-#[allow(unused_mut)]
 #[inline(always)]
 pub(crate) unsafe fn nm_attach_async_hooks(
     property_name: &str,
@@ -2074,6 +2187,15 @@ pub(crate) unsafe fn nm_attach_events(name: &str, value: f64, _addr: usize) -> f
         super::constructor_shapes::install_event_emitter_statics(value)
     } else {
         value
+    }
+}
+
+/// The function properties of `bun.hash` and `bun.plugin`.
+pub(crate) unsafe fn nm_attach_bun(property_name: &str, value: f64, _closure_addr: usize) -> f64 {
+    if property_name == "hash" {
+        crate::bun_compat::decorate_bun_hash(value)
+    } else {
+        crate::bun_hook_slots::decorate_bun_plugin(value)
     }
 }
 

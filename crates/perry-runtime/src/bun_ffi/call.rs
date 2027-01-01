@@ -48,8 +48,8 @@
 //! targets up front.
 
 use super::types::*;
-use crate::value::bool_value;
 use crate::value::JSValue;
+use crate::value::bool_value;
 
 pub(crate) const MAX_FLOAT_ARGS: usize = 8;
 /// Total JS-visible parameter cap (drives the per-arity closure thunks).
@@ -108,7 +108,7 @@ macro_rules! call_symbol {
         concat!("_", $name)
     };
 }
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(all(unix, not(target_vendor = "apple")))]
 macro_rules! call_symbol {
     ($name:literal) => {
         $name
@@ -644,7 +644,6 @@ mod tests {
         a as i64 + b as i64 + c as i64 + d as i64 + e as i64 + f as i64 + g as i64 + h as i64
     }
 
-    #[allow(clippy::too_many_arguments)]
     extern "C" fn sum14_i32(
         a: i32,
         b: i32,
@@ -679,7 +678,6 @@ mod tests {
         v * 0.5
     }
 
-    #[allow(clippy::too_many_arguments)]
     extern "C" fn mixed_stack_order(
         _i1: i32,
         _i2: i32,
@@ -701,7 +699,6 @@ mod tests {
         f9 * 100.0 + i7 as f64
     }
 
-    #[allow(clippy::too_many_arguments)]
     extern "C" fn opentui_box_shape(
         a1: u32,
         a2: i32,

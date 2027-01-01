@@ -127,7 +127,7 @@ pub(super) unsafe fn resolved_site_constructor(
 /// The generic `new` boundary with a per-use validated class entry. Ordinary
 /// functions and exotic constructors use the same existing construct dispatcher.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_new_function_construct_site(
+pub(crate) unsafe extern "C-unwind" fn js_new_function_construct_site(
     func_value: f64,
     args_ptr: *const f64,
     args_len: usize,
@@ -165,7 +165,7 @@ static KEEP_CONSTRUCT_SITE: unsafe extern "C-unwind" fn(
 /// own entry through the same guarded construct-site record; exotic and
 /// implicit parents retain the existing superclass dispatcher.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_class_value_super_construct_site(
+pub(crate) unsafe extern "C-unwind" fn js_class_value_super_construct_site(
     parent: f64,
     this: f64,
     args_ptr: *const f64,
@@ -194,7 +194,7 @@ pub unsafe extern "C-unwind" fn js_class_value_super_construct_site(
                 let parent = scope.root_nanbox_f64(parent);
                 let receiver = scope.root_raw_mut_ptr(receiver);
                 let _new_target = crate::object::SuperNewTargetScope::bind(&scope, this);
-                prepare_super_class_receiver(receiver, parent);
+                prepare_super_class_receiver(&receiver, &parent);
                 return receiver.with_mut_ptr::<ObjectHeader, _>(|receiver| {
                     super::super::super::class_constructors::construct_class_object_resolved(
                         parent.get_nanbox_f64(),
@@ -297,6 +297,7 @@ fn link_native_super_object(parent: f64, result: f64, receiver: f64) {
         && target.to_bits() != parent_proto.get_nanbox_u64()
     {
         crate::object::js_object_set_prototype_of(result.get_nanbox_f64(), target);
+        crate::stream_hooks::adopt_file_stream_overrides(result.get_nanbox_f64());
     }
 }
 
@@ -310,7 +311,7 @@ fn link_native_super_result(result: f64, receiver: f64) {
     if !JSValue::from_bits(result.to_bits()).is_handle() || result.to_bits() == receiver.to_bits() {
         return;
     }
-    let handle = JSValue::from_bits(result.to_bits()).as_handle() as usize;
+    let handle = JSValue::from_bits(result.to_bits()).as_handle();
     if crate::object::prototype_chain::object_static_prototype(handle).is_some() {
         return;
     }
@@ -615,12 +616,12 @@ mod tests {
                 key.as_ptr(),
                 key.len() as u32,
             ));
-            for class in [first, second] {
+            for class in [first.dup(), second.dup()] {
                 class.with_mut_ptr::<ObjectHeader, _>(|class| {
                     crate::object::class_registry::js_object_mark_class(class as i64);
                 });
             }
-            for (class, value) in [(first, 11.0), (second, 22.0)] {
+            for (class, value) in [(first.dup(), 11.0), (second.dup(), 22.0)] {
                 class.with_mut_ptr::<ObjectHeader, _>(|class| {
                     key.with_const_ptr::<crate::StringHeader, _>(|key| {
                         crate::object::js_object_set_field_by_name(class, key, value);
@@ -628,7 +629,7 @@ mod tests {
                 });
             }
             let site = [const { AtomicU64::new(0) }; 4];
-            for (class, expected) in [(first, 11.0), (second, 22.0), (first, 11.0)] {
+            for (class, expected) in [(first.dup(), 11.0), (second, 22.0), (first, 11.0)] {
                 class.with_mut_ptr::<ObjectHeader, _>(|class| {
                     assert_eq!(site_constructor(site.as_ptr(), class), Some((16, 2, 1)));
                     let (shape, slot) = capture_slot(site.as_ptr()).expect("own capture data slot");

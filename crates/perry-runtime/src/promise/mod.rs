@@ -14,7 +14,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 use crate::async_context::{
-    capture_context, restore_context, scan_snapshot_roots_mut, AsyncContextSnapshot,
+    AsyncContextSnapshot, capture_context, restore_context, scan_snapshot_roots_mut,
 };
 
 mod all_slot;
@@ -25,9 +25,9 @@ mod await_reaction;
 pub mod checked_dispatch;
 pub mod combinators;
 mod job_queue;
+use job_queue::EnqueuePromiseJob;
 pub(crate) use job_queue::discard_cancelled_guest_jobs;
 pub(crate) use job_queue::eligible_guest_jobs_pending;
-use job_queue::EnqueuePromiseJob;
 #[cfg(test)]
 mod cross_thread_pin_tests;
 pub(crate) mod host_calls;
@@ -47,8 +47,8 @@ pub use host_jobs::{
 };
 #[cfg(feature = "native-host-rejections")]
 pub use host_rejections::{
-    perry_install_promise_tracker_v1, perry_promise_has_handler_v1,
-    perry_remove_promise_tracker_v1, HostPromiseTrackerV1,
+    HostPromiseTrackerV1, perry_install_promise_tracker_v1, perry_promise_has_handler_v1,
+    perry_remove_promise_tracker_v1,
 };
 pub mod native_async;
 pub(crate) mod operation_owner;
@@ -62,6 +62,8 @@ mod rejection_loop_tests;
 #[cfg(test)]
 mod resolving_function_kind_tests;
 pub mod scanners;
+#[cfg(test)]
+mod settle_hook_gc_tests;
 mod settled_step;
 #[cfg(all(test, perry_gc_instruments))]
 mod snap_pending_job_tests;
@@ -94,20 +96,20 @@ pub use combinators::{
 };
 pub use microtasks::{
     js_promise_run_before_exit_checkpoint, js_promise_run_microtasks,
-    js_promise_run_microtasks_event_loop,
+    js_promise_run_microtasks_await_loop, js_promise_run_microtasks_event_loop,
 };
 pub use native_async::{
+    NativeAsyncCompletion, PERRY_NATIVE_ASYNC_ALREADY_COMPLETED,
+    PERRY_NATIVE_ASYNC_CLEANUP_ON_CANCEL, PERRY_NATIVE_ASYNC_CLEANUP_ON_REJECT,
+    PERRY_NATIVE_ASYNC_CLEANUP_ON_SUCCESS, PERRY_NATIVE_ASYNC_INVALID, PERRY_NATIVE_ASYNC_OK,
+    PERRY_NATIVE_ASYNC_THREAD_MAIN, PERRY_NATIVE_ASYNC_WRONG_THREAD,
     js_native_async_completion_attach_handle, js_native_async_completion_cancel,
     js_native_async_completion_new, js_native_async_completion_promise,
     js_native_async_completion_reject_bits, js_native_async_completion_reject_promise_bits,
     js_native_async_completion_reject_string, js_native_async_completion_resolve_bits,
     js_native_async_completion_resolve_promise_bits, js_native_async_drop_promise_token,
     js_native_async_has_active, js_native_async_process_pending, native_async_promise_has_token,
-    scan_native_async_completion_roots_mut, NativeAsyncCompletion,
-    PERRY_NATIVE_ASYNC_ALREADY_COMPLETED, PERRY_NATIVE_ASYNC_CLEANUP_ON_CANCEL,
-    PERRY_NATIVE_ASYNC_CLEANUP_ON_REJECT, PERRY_NATIVE_ASYNC_CLEANUP_ON_SUCCESS,
-    PERRY_NATIVE_ASYNC_INVALID, PERRY_NATIVE_ASYNC_OK, PERRY_NATIVE_ASYNC_THREAD_MAIN,
-    PERRY_NATIVE_ASYNC_WRONG_THREAD,
+    scan_native_async_completion_roots_mut,
 };
 pub(crate) use reactions::js_promise_attach_settle_listener;
 pub(crate) use rejection::mark_rejection_handled;
@@ -123,24 +125,24 @@ pub use spec_combinators::{
     js_promise_with_resolvers_spec,
 };
 pub use subclass::js_promise_subclass_init;
-pub(crate) use subclass::subclass_backing_promise;
+pub(crate) use subclass::{own_backing_promise, subclass_backing_promise};
+pub(crate) use then::js_promise_bound_method;
 pub(crate) use then::{
     box_promise_ptr, js_promise_attach_handlers, promise_has_own_constructor,
     promise_has_own_property, promise_proto_method, promise_prototype_catch_thunk,
     promise_prototype_finally_thunk, promise_prototype_then_thunk,
 };
 pub use then::{
-    js_promise_bound_method, js_promise_catch, js_promise_finally, js_promise_free, js_promise_new,
-    js_promise_new_cross_thread, js_promise_reason, js_promise_reject, js_promise_resolve,
-    js_promise_resolve_with_promise, js_promise_result, js_promise_state, js_promise_then,
-    js_promise_value,
+    js_promise_catch, js_promise_finally, js_promise_new, js_promise_new_cross_thread,
+    js_promise_reason, js_promise_reject, js_promise_resolve, js_promise_resolve_with_promise,
+    js_promise_result, js_promise_state, js_promise_then, js_promise_value,
 };
 
 #[cfg(test)]
 pub(crate) use scanners::{
-    test_async_step_thunk_cache, test_clear_promise_scanner_roots, test_current_microtask_value,
-    test_promise_scanner_snapshot, test_seed_async_step_thunk_cache, test_seed_promise_context,
-    test_seed_promise_scanner_roots, test_store_with_resolvers_result_fields,
+    test_clear_promise_scanner_roots, test_current_microtask_value,
+    test_seed_async_step_thunk_cache, test_seed_promise_context, test_seed_promise_scanner_roots,
+    test_store_with_resolvers_result_fields,
 };
 
 // Cached `PERRY_MT_PROFILE` flag, populated once at process start.
@@ -586,6 +588,13 @@ pub unsafe fn try_attach_step_completion(promise: *mut Promise, completion: Clos
     true
 }
 
+/// The runtime marked this promise handled on the user's behalf (Node's
+/// `markPromiseAsHandled`, `js_promise_mark_internally_handled`): its rejection
+/// is never reported as unhandled.
+pub(crate) const MARK_HANDLED: u8 = 1;
+/// An instance of a class that extends `Promise` holds this promise.
+pub(crate) const MARK_OF_INSTANCE: u8 = 2;
+
 /// A Promise represents an eventual completion (or failure) of an async operation
 #[repr(C)]
 pub struct Promise {
@@ -597,11 +606,9 @@ pub struct Promise {
     /// paths (`js_promise_resolve` / `js_promise_reject`) and by
     /// `remove_token_from_registry` for a token dropped without settling.
     pub(crate) native_pinned: u8,
-    /// Non-zero once the runtime marks this promise handled on the user's
-    /// behalf (Node's `markPromiseAsHandled`, `js_promise_mark_internally_handled`):
-    /// its rejection is never reported as unhandled. It is a bit on the promise
-    /// itself, so it moves with the promise when a collection relocates it.
-    pub(crate) internally_handled: u8,
+    /// [`MARK_HANDLED`] and [`MARK_OF_INSTANCE`]. They are bits on the promise
+    /// itself, so they move with the promise when a collection relocates it.
+    pub(crate) marks: u8,
     /// What the manifest declares of a native `promise<T>` result while it is
     /// pending, or 0: that its rejection is an `Error` (every build), and in
     /// verify-facts builds the payload kind (VFPROM1). Its settlement
@@ -652,11 +659,25 @@ pub struct Promise {
 }
 
 impl Promise {
+    /// A context was captured for this promise's reactions: the one in
+    /// `callback_context`, or the empty one while that is null, which needs no
+    /// holder. The flag is the first byte of `_shape_word_pad`; 0 and 1 are no
+    /// ShapeId.
+    #[inline]
+    pub(crate) fn context_captured(&self) -> bool {
+        self._shape_word_pad[0] != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_context_captured(&mut self, captured: bool) {
+        self._shape_word_pad[0] = u8::from(captured);
+    }
+
     pub(crate) fn new() -> Self {
         Promise {
             state: PromiseState::Pending,
             native_pinned: 0,
-            internally_handled: 0,
+            marks: 0,
             vf_payload: 0,
             _shape_word_pad: [0; 4],
             value: 0.0,
@@ -730,8 +751,8 @@ pub(crate) enum Task {
         u64,
     ),
     /// NewPromiseResolveThenableJob(outer, inner, %Promise.prototype.then%)
-    /// for a native `inner` whose `then` is the intrinsic (27.2.2.2): the
-    /// resolving functions are unobservable, so the job names both promises.
+    /// for a native `inner`, or a subclass instance, whose `then` is the
+    /// intrinsic (27.2.2.2): the job names both promises.
     /// `inner` is the boxed promise; the ids are the job's async resource.
     Adopt {
         inner: f64,
@@ -835,15 +856,8 @@ pub(crate) fn snap_pending_job_list() -> Option<Vec<SnapPendingJob>> {
     any(test, all(target_os = "linux", target_arch = "x86_64"))
 ))]
 pub(crate) fn snap_closure_code(callback: ClosurePtr) -> usize {
-    if callback.is_null() {
-        return 0;
-    }
-    let info = unsafe { (*callback).info };
-    if info.is_null() {
-        0
-    } else {
-        unsafe { (*info).code as usize }
-    }
+    // A queued callback can be a Proxy, which has no code.
+    crate::closure::closure_info(callback).map_or(0, |info| info.code as usize)
 }
 
 /// SNAPK4 census: the scheduled resolutions in queue order, one
@@ -908,9 +922,8 @@ pub(crate) fn enqueue_queue_microtask(callback: i64) {
         crate::async_hook_slots::init_scheduled_resource("Microtask", resource, None)
     });
     // The queue entry owns the job's state; keep it reachable until queued.
-    if let Some(state) = crate::async_hook_slots::resource_state::get(ids.async_id) {
-        scope.root_raw_mut_ptr(state);
-    }
+    let _state = crate::async_hook_slots::resource_state::get(ids.async_id)
+        .map(|state| scope.root_raw_mut_ptr(state));
     crate::async_context::refresh_snapshot_from_roots(&mut context, &context_roots);
     TASK_QUEUE.with(|q| {
         q.borrow_mut().enqueue_promise_job(Task::Microtask {
@@ -939,9 +952,7 @@ pub(crate) fn set_promise_context_snapshot(promise: *mut Promise, snapshot: Asyn
     let _no_move = crate::gc::GcSuppressScope::new();
     clear_promise_context(promise);
     unsafe {
-        // Byte +3 is outside the emitted ShapeId word (+4..+7). It records
-        // an explicitly captured EMPTY context without allocating a holder.
-        (*promise)._shape_word_pad[0] = 1;
+        (*promise).set_context_captured(true);
         if !snapshot.is_empty() {
             crate::gc::satb_pre_store_ptr(std::ptr::addr_of!((*promise).callback_context));
             (*promise).callback_context = crate::async_context::alloc_snapshot_holder(snapshot);
@@ -961,7 +972,7 @@ pub(crate) fn context_for_promise(promise: *mut Promise) -> AsyncContextSnapshot
     unsafe {
         if !(*promise).callback_context.is_null() {
             (*(*promise).callback_context).snapshot.clone()
-        } else if (*promise)._shape_word_pad[0] != 0 {
+        } else if (*promise).context_captured() {
             AsyncContextSnapshot::default()
         } else {
             capture_context()
@@ -974,9 +985,20 @@ pub(crate) fn clear_promise_context(promise: *mut Promise) {
         return;
     }
     unsafe {
+        // SATB: the snapshot holder leaves the promise; log it first.
+        crate::gc::satb_pre_store_ptr(std::ptr::addr_of!((*promise).callback_context));
         (*promise).callback_context = ptr::null_mut();
-        (*promise)._shape_word_pad[0] = 0;
+        (*promise).set_context_captured(false);
     }
+}
+
+/// Does the finalize hook of this dead promise have anything to do? Without an
+/// async resource state and a callback context it has not.
+#[inline]
+pub(crate) unsafe fn owes_finalize(promise: *const Promise) -> bool {
+    !(*promise).callback_context.is_null()
+        || ((*promise).async_id != 0
+            && crate::async_hook_slots::resource_state::is_state((*promise).async_id))
 }
 
 /// Detach the owned callback context when a swept Promise is finalized.
@@ -1087,7 +1109,8 @@ pub extern "C" fn js_microtasks_pending() -> i32 {
     if crate::thread_hook_slots::js_thread_has_pending() != 0 {
         return 1;
     }
-    if crate::builtins::queued_microtasks_pending() {
+    // A held checkpoint still owes its rejection reports.
+    if crate::builtins::queued_microtasks_pending() || microtasks::checkpoint_held() {
         return 1;
     }
     // Undelivered FinalizationRegistry cleanup jobs from an automatic GC

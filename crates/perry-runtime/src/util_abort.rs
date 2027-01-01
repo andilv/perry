@@ -1,11 +1,11 @@
 //! `node:util` AbortSignal helper surface.
 
 use crate::closure::{
-    js_closure_alloc, js_closure_get_capture_ptr, js_closure_set_capture_ptr, ClosureHeader,
+    ClosureHeader, js_closure_alloc, js_closure_get_capture_ptr, js_closure_set_capture_ptr,
 };
 use crate::object::{js_object_alloc, js_object_set_field_by_name};
 use crate::string::js_string_from_bytes;
-use crate::value::{js_nanbox_get_pointer, js_nanbox_pointer, JSValue, TAG_UNDEFINED};
+use crate::value::{JSValue, TAG_UNDEFINED, js_nanbox_get_pointer, js_nanbox_pointer};
 
 fn undefined() -> f64 {
     f64::from_bits(TAG_UNDEFINED)
@@ -28,8 +28,8 @@ fn type_error_value(message: &str, code: &'static str) -> f64 {
 fn type_error(message: &str, code: &'static str) -> crate::error::CoreError {
     let msg = js_string_from_bytes(message.as_ptr(), message.len() as u32);
     crate::node_submodules::register_error_code_pub(msg, code);
-    let err = crate::error::CoreError::type_error(msg);
-    err
+
+    crate::error::CoreError::type_error(msg)
 }
 
 fn invalid_signal_core_error(signal: f64) -> crate::error::CoreError {

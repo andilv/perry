@@ -74,25 +74,32 @@ pub extern "C" fn js_object_lookup_setter(this: f64, key: f64) -> f64 {
 /// data property or the opposite-only accessor case).
 unsafe fn lookup_accessor_annexb(this: f64, key: f64, want_getter: bool) -> f64 {
     let undef = f64::from_bits(crate::value::TAG_UNDEFINED);
+    // Every step below can allocate, and a proxy trap runs user code.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let cur = scope.root_nanbox_f64(this);
+    let key = scope.root_nanbox_f64(key);
+    let desc = scope.root_nanbox_f64(undef);
     let field = if want_getter { "get" } else { "set" };
-    let fkey = crate::string::js_string_from_bytes(field.as_ptr(), field.len() as u32);
-    let mut cur = this;
     // Cap the walk so a pathological/cyclic prototype can't spin forever.
     for _ in 0..100_000 {
-        let jv = crate::value::JSValue::from_bits(cur.to_bits());
+        let jv = crate::value::JSValue::from_bits(cur.get_nanbox_u64());
         if jv.is_null() || jv.is_undefined() {
             return undef;
         }
-        let desc = js_object_get_own_property_descriptor(cur, key);
-        if !crate::value::JSValue::from_bits(desc.to_bits()).is_undefined() {
-            let desc_ptr = extract_obj_ptr(desc);
+        desc.set_nanbox_f64(js_object_get_own_property_descriptor(
+            cur.get_nanbox_f64(),
+            key.get_nanbox_f64(),
+        ));
+        if desc.get_nanbox_u64() != crate::value::TAG_UNDEFINED {
+            let fkey = crate::string::js_string_from_bytes(field.as_ptr(), field.len() as u32);
+            let desc_ptr = extract_obj_ptr(desc.get_nanbox_f64());
             if desc_ptr.is_null() {
                 return undef;
             }
             let v = js_object_get_field_by_name(desc_ptr as *const ObjectHeader, fkey);
             return f64::from_bits(v.bits());
         }
-        cur = js_object_get_prototype_of(cur);
+        cur.set_nanbox_f64(js_object_get_prototype_of(cur.get_nanbox_f64()));
     }
     undef
 }
@@ -171,12 +178,25 @@ pub extern "C" fn js_object_get_own_field_or_undef(
         // the collector rewrites the descriptor's traced `keys` slot, so a
         // live descriptor never legitimately retains the old stub.
         let key_count = keys_view.count() as usize;
-        if key_count > (*keys).capacity as usize || key_count > 65536 {
+        if key_count > (*keys).capacity as usize {
             return f64::from_bits(TAG_UNDEF);
         }
+        // A long list is asked through its index, and only the key found is
+        // looked at: a scan per key takes quadratic time.
+        let positions = if key_count >= crate::object::KEYS_INDEX_THRESHOLD as usize {
+            match crate::object::keys_find_property_slot_by_bytes(
+                keys_view,
+                key_count as u32,
+                key_bytes,
+            ) {
+                Some(slot) => slot as usize..slot as usize + 1,
+                None => return f64::from_bits(TAG_UNDEF),
+            }
+        } else {
+            0..key_count
+        };
         let key_slots = crate::object::keys_array_dense_slots(keys).0;
-        let alloc_limit = crate::object::object_inline_capacity(obj) as usize;
-        for i in 0..key_count {
+        for i in positions {
             let key_val = crate::JSValue::from_bits((*key_slots.add(i)).to_bits());
             // #1781: SSO-aware match by byte slice — the
             // own-property-or-undef path was the route through which
@@ -188,15 +208,7 @@ pub extern "C" fn js_object_get_own_field_or_undef(
                 if crate::object::key_attrs::key_is_accessor_at(keys, i as u32) {
                     return f64::from_bits(TAG_UNDEF);
                 }
-                let i = crate::object::key_attrs::key_storage_slot(keys, i as u32) as usize;
-                let val = if i < alloc_limit {
-                    js_object_get_field(obj, i as u32)
-                } else {
-                    match overflow_get(obj as usize, i) {
-                        Some(bits) => crate::JSValue::from_bits(bits),
-                        None => return f64::from_bits(TAG_UNDEF),
-                    }
-                };
+                let val = crate::object::field_get_set::js_object_get_key_field(obj, i as u32);
                 // A slot holding the hole is an absent optional key.
                 if val.bits() == crate::value::TAG_HOLE {
                     return f64::from_bits(TAG_UNDEF);

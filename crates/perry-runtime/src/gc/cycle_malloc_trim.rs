@@ -47,6 +47,7 @@ pub(super) fn park_trim_and_purge() {
     PARK_PURGE_OWED.with(|owed| owed.set(false));
     let _ = run_malloc_trim(GcProgressKind::NormalIncremental);
     let _ = run_allocator_purge(true, true);
+    super::give_back::settle();
 }
 
 #[cfg(test)]
@@ -125,6 +126,7 @@ pub(crate) fn owe_purge_after_restart() {
 pub(crate) fn pay_restart_purge() {
     if RESTART_PURGE_OWED.with(|owed| owed.replace(false)) {
         let _ = run_allocator_purge(true, true);
+        super::give_back::settle();
     }
 }
 
@@ -134,29 +136,22 @@ pub(crate) fn restart_purge_owed() -> bool {
 }
 
 /// Purges the allocator the process actually allocates through: mimalloc
-/// (`mi_collect`), which `lib.rs` installs as the global allocator on every
+/// (the two halves of `mi_collect`), which `lib.rs` installs as the global allocator on every
 /// 64-bit target and which [`run_malloc_trim`] does not reach. Runs only for
-/// major collections, at Reclaim outside the atomic tail.
+/// major collections, at Reclaim outside the atomic tail. This thread hands its
+/// free pages to the arenas; the arenas' pages go to the system beside the
+/// program ([`super::give_back`]).
 ///
 /// `force` says whether the memory is owed back now: a requested full (`gc()`,
 /// emergency, critical pressure, idle reclaim) decommits every free page; a
 /// growth-started full leaves recently freed pages to mimalloc's
 /// `purge_delay`, because the next allocation window faults them back in.
-///
-/// Kill switch: `PERRY_GC_MALLOC_PURGE=0` (also `off`/`false`).
 #[inline(never)]
 pub(super) fn run_allocator_purge(major: bool, force: bool) -> MallocTrimOutcome {
     if !major {
         return MallocTrimOutcome {
             status: AllocatorMaintenanceStatus::Skipped,
             reason: AllocatorMaintenanceReason::MinorCollection,
-            elapsed_us: 0,
-        };
-    }
-    if !allocator_purge_enabled() {
-        return MallocTrimOutcome {
-            status: AllocatorMaintenanceStatus::Skipped,
-            reason: AllocatorMaintenanceReason::Disabled,
             elapsed_us: 0,
         };
     }
@@ -175,9 +170,10 @@ pub(super) fn run_allocator_purge(major: bool, force: bool) -> MallocTrimOutcome
             }
         }
         unsafe {
-            libmimalloc_sys::mi_collect(force);
+            libmimalloc_sys::mi_collect_thread(force);
         }
-        return MallocTrimOutcome {
+        super::give_back::owe_purge(force);
+        MallocTrimOutcome {
             status: AllocatorMaintenanceStatus::Executed,
             reason: if force {
                 AllocatorMaintenanceReason::ExplicitOrEmergency
@@ -185,7 +181,7 @@ pub(super) fn run_allocator_purge(major: bool, force: bool) -> MallocTrimOutcome
                 AllocatorMaintenanceReason::OrdinaryBudgeted
             },
             elapsed_us: start.elapsed().as_micros() as u64,
-        };
+        }
     }
     #[cfg(not(all(target_pointer_width = "64", feature = "alloc-mimalloc")))]
     {
@@ -209,15 +205,6 @@ pub(super) fn block_persist_always_enabled() -> bool {
     })
 }
 
-/// `PERRY_GC_MALLOC_PURGE` — ON by default; `=0`/`off`/`false` disables the
-/// mimalloc purge above.
-fn allocator_purge_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *crate::once_init::get_or_init(&ENABLED, || {
-        crate::gc::env_default_on_enabled("PERRY_GC_MALLOC_PURGE")
-    })
-}
-
 pub(super) fn run_malloc_trim(_progress_kind: GcProgressKind) -> MallocTrimOutcome {
     // #6179/#6180 RSS floor: budgeted cycles are the DEFAULT-path collector, so they
     // trim the allocator too; otherwise a long-lived incremental process never
@@ -233,6 +220,7 @@ pub(super) fn run_malloc_trim(_progress_kind: GcProgressKind) -> MallocTrimOutco
     #[cfg(test)]
     record_test_malloc_trim_call();
 
+    #[cfg(any(target_env = "gnu", target_os = "macos"))]
     let trim_start = Instant::now();
     // Native pages belong to run_allocator_purge, which is major-only.
     // Purging them here discards reusable GC scratch on nonmoving minors
@@ -268,11 +256,11 @@ pub(super) fn run_malloc_trim(_progress_kind: GcProgressKind) -> MallocTrimOutco
             // NULL zone = all zones; goal 0 = release as much as possible.
             malloc_zone_pressure_relief(core::ptr::null_mut(), 0);
         }
-        return MallocTrimOutcome {
+        MallocTrimOutcome {
             status: AllocatorMaintenanceStatus::Executed,
             reason: AllocatorMaintenanceReason::ExplicitOrEmergency,
             elapsed_us: trim_start.elapsed().as_micros() as u64,
-        };
+        }
     }
 
     #[cfg(not(any(target_env = "gnu", target_os = "macos")))]
@@ -333,7 +321,6 @@ pub(crate) const fn mimalloc_purge_available() -> bool {
 /// Drain those purges when the GC heap grows by a fresh region, at most once
 /// per mimalloc's default purge delay on each thread, so memory freed since
 /// the last drain leaves the footprint before the heap takes new pages.
-/// `PERRY_GC_MALLOC_PURGE=0` disables this along with the cycle purge.
 #[cfg(any(target_vendor = "apple", windows, target_os = "linux"))]
 pub(crate) fn purge_allocator_on_region_growth() {
     // A const `#[thread_local]` with no destructor, not a std `thread_local!`
@@ -349,9 +336,6 @@ pub(crate) fn purge_allocator_on_region_growth() {
     static LAST_REGION_GROWTH_PURGE: Cell<Option<Instant>> = Cell::new(None);
     #[cfg(test)]
     TEST_REGION_GROWTH_PURGE_CHECKS.with(|c| c.set(c.get().saturating_add(1)));
-    if !allocator_purge_enabled() {
-        return;
-    }
     if !region_growth_purge_due(&LAST_REGION_GROWTH_PURGE, Instant::now()) {
         return;
     }
@@ -359,8 +343,10 @@ pub(crate) fn purge_allocator_on_region_growth() {
     // SAFETY: as in `run_allocator_purge`: mimalloc's own maintenance entry,
     // called from a thread that allocates; it touches allocator metadata only.
     unsafe {
-        libmimalloc_sys::mi_collect(true);
+        libmimalloc_sys::mi_collect_thread(true);
     }
+    super::give_back::owe_purge(true);
+    super::give_back::before_growth(1);
 }
 
 /// mimalloc's default `purge_delay`.

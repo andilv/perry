@@ -3,7 +3,7 @@
 //! `js_json_get_*` accessors used by legacy callers.
 
 use super::*;
-use crate::{js_string_from_bytes, StringHeader};
+use crate::{StringHeader, js_string_from_bytes};
 
 /// Return one validated JSON number token and its exclusive end offset.
 /// The tape builder already accepted this input; the checks here keep the
@@ -185,6 +185,8 @@ pub(crate) unsafe fn try_stringify_lazy_array(value: f64) -> Option<*mut StringH
     Some(json_string_from_output_bytes(normalized.as_ref()))
 }
 
+/// # Safety
+/// `value` must be a live JavaScript value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_json_stringify(value: f64, type_hint: u32) -> *mut StringHeader {
     if let Some(ptr) = super::stringify_string::try_heap_string(value.to_bits()) {
@@ -193,51 +195,30 @@ pub unsafe extern "C" fn js_json_stringify(value: f64, type_hint: u32) -> *mut S
     if let Some(ptr) = try_stringify_lazy_array(value) {
         return ptr;
     }
-    // Non-reentrant fast path (issue #67): skip the shape_cache save/restore
-    // round-trip (two RefCell.borrow_mut's + a Vec mem::take/assign) for the
-    // common outermost call. The count of calls in flight identifies
-    // reentrant calls (toJSON callbacks); only those pay for the save.
-    let prior_depth = stringify_enter();
-    // Defensive: a throw (circular-ref TypeError) during a prior stringify
-    // could longjmp past the arm/disarm pair around a `toJSON`-result recursion
-    // and leave `SUPPRESS_NEXT_TO_JSON` set. Clear it at the outermost entry so
-    // it can't leak across top-level calls.
-    if prior_depth == 0 {
-        super::SUPPRESS_NEXT_TO_JSON.with(|c| c.set(false));
-        // #10696: this entry used to force-invalidate the cached
-        // `Object.prototype`-has-`toJSON` verdict, on the grounds that
-        // arbitrary user code ran since the last stringify. That made the
-        // FIRST probe of every call a guaranteed recompute (a measured 245
-        // Ir/call in `compute_object_proto_tojson_state`, plus ~145 Ir/call
-        // re-recording the signature) — and it was redundant, because
-        // "arbitrary user code ran" is exactly what the live signature
-        // comparison in `object_proto_may_have_to_json` detects, on every
-        // probe rather than only at entry:
-        //
-        //   `Object.prototype.toJSON = fn`  -> `object/field_set_by_name.rs`
-        //       bumps the SEMANTIC property epoch for this one key by name,
-        //       and the new own key also changes the keys array's identity
-        //       or its length;
-        //   `Object.defineProperty`         -> descriptor install bumps the
-        //       semantic epoch, and registers the key in the keys array;
-        //   `delete Object.prototype.toJSON`-> `js_object_delete_field` bumps
-        //       the semantic epoch (and only makes the verdict MORE true);
-        //   `Object.setPrototypeOf(Object.prototype, x)` -> instance-override
-        //       recording bumps the semantic epoch;
-        //   a moving collection                 -> `CACHED_OBJECT_PROTO_BITS`
-        //       is a GC mutable root, so a relocation rewrites it and the
-        //       re-derived address stops matching the recorded one.
-        //
-        // The invalidations around user CALLBACKS (`object_get_to_json`,
-        // `array_get_to_json`, the replacer walk) stay: they are cold, and
-        // they keep a `toJSON` that rewrites `Object.prototype` mid-walk from
-        // ever being answered from a verdict computed before it ran.
-    }
-    let saved_cache = if prior_depth > 0 {
-        Some(take_shape_cache())
-    } else {
-        None
-    };
+    stringify_enter();
+    // #10696: the cached `Object.prototype`-has-`toJSON` verdict is not
+    // invalidated at the entry. User code can have run since the last call, and
+    // the live signature comparison in `object_proto_may_have_to_json` detects
+    // that on every probe:
+    //
+    //   `Object.prototype.toJSON = fn`  -> `object/field_set_by_name.rs`
+    //       bumps the SEMANTIC property epoch for this one key by name,
+    //       and the new own key also changes the keys array's identity
+    //       or its length;
+    //   `Object.defineProperty`         -> descriptor install bumps the
+    //       semantic epoch, and registers the key in the keys array;
+    //   `delete Object.prototype.toJSON`-> `js_object_delete_field` bumps
+    //       the semantic epoch (and only makes the verdict MORE true);
+    //   `Object.setPrototypeOf(Object.prototype, x)` -> instance-override
+    //       recording bumps the semantic epoch;
+    //   a moving collection                 -> `CACHED_OBJECT_PROTO_BITS`
+    //       is a GC mutable root, so a relocation rewrites it and the
+    //       re-derived address stops matching the recorded one.
+    //
+    // The invalidations around user CALLBACKS (`object_get_to_json`,
+    // `array_get_to_json`, the replacer walk) stay: they are cold, and
+    // they keep a `toJSON` that rewrites `Object.prototype` mid-walk from
+    // ever being answered from a verdict computed before it ran.
     let mut buf = take_stringify_buf();
     // Scratch buffer is pre-sized to 4096 on first thread-local init and
     // retained across calls, so most small stringifies never hit a
@@ -245,18 +226,12 @@ pub unsafe extern "C" fn js_json_stringify(value: f64, type_hint: u32) -> *mut S
     // single-call output that exceeds that, so skip the estimate call
     // (issue #67: it was ~10ns of wasted work per call for small values).
     //
-    // The root value's `toJSON` key is the empty String (§25.5.2.2). Reset it
-    // unconditionally so a nested `JSON.stringify` inside a `toJSON`/replacer
-    // callback also sees `""` at its own root, and so a key left by a prior
-    // top-level call can't leak in (#5909).
+    // The root value's `toJSON` key is the empty String (§25.5.2.2): a prior
+    // top-level call can have left one (#5909).
     super::reset_to_json_key();
     stringify_value(value, type_hint, &mut buf);
-    let ptr = json_string_from_native_output_bytes(buf.as_bytes());
+    let ptr = json_string_from_native_output(&buf);
     restore_stringify_buf(buf);
-    match saved_cache {
-        Some(s) => restore_shape_cache(s),
-        None => clear_shape_cache(),
-    }
     stringify_exit();
     ptr
 }
@@ -264,7 +239,7 @@ pub unsafe extern "C" fn js_json_stringify(value: f64, type_hint: u32) -> *mut S
 // ─── Specialized stringify functions ──────────────────────────────────────────
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_json_stringify_string(
+pub(crate) unsafe extern "C" fn js_json_stringify_string(
     str_ptr: *const StringHeader,
 ) -> *mut StringHeader {
     crate::string::quote::quote_header(str_ptr)
@@ -272,7 +247,7 @@ pub unsafe extern "C" fn js_json_stringify_string(
 
 /// Stringify a number
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_json_stringify_number(value: f64) -> *mut StringHeader {
+pub(crate) unsafe extern "C" fn js_json_stringify_number(value: f64) -> *mut StringHeader {
     if value.is_nan() || value.is_infinite() {
         return js_string_from_bytes(b"null".as_ptr(), 4);
     }
@@ -288,17 +263,34 @@ pub unsafe extern "C" fn js_json_stringify_number(value: f64) -> *mut StringHead
     js_string_from_bytes(s.as_ptr(), s.len() as u32)
 }
 
-/// Stringify a boolean
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_json_stringify_bool(value: bool) -> *mut StringHeader {
-    let s = if value { "true" } else { "false" };
-    js_string_from_bytes(s.as_ptr(), s.len() as u32)
+// ─── Utility functions ────────────────────────────────────────────────────────
+
+/// Legacy wrapper that allocates a String from a StringHeader. A lone
+/// surrogate has no `String` form and becomes U+FFFD.
+pub(crate) unsafe fn string_from_header(ptr: *const StringHeader) -> Option<String> {
+    bytes_from_header(ptr).map(crate::string::wtf8::to_string_lossy)
 }
 
-/// Stringify null
+/// Get a number from parsed JSON by key
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_json_stringify_null() -> *mut StringHeader {
-    js_string_from_bytes(b"null".as_ptr(), 4)
+pub(crate) unsafe extern "C" fn js_json_get_number(
+    json_ptr: *const StringHeader,
+    key_ptr: *const StringHeader,
+) -> f64 {
+    let json_str = match string_from_header(json_ptr) {
+        Some(j) => j,
+        None => return f64::NAN,
+    };
+    let key = match str_from_header(key_ptr) {
+        Some(k) => k,
+        None => return f64::NAN,
+    };
+    if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(&json_str)
+        && let Some(serde_json::Value::Number(n)) = obj.get(key)
+    {
+        return n.as_f64().unwrap_or(f64::NAN);
+    }
+    f64::NAN
 }
 
 #[cfg(test)]
@@ -395,99 +387,4 @@ mod specialized_string_tests {
             }
         }
     }
-}
-
-/// Check if a string is valid JSON
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_json_is_valid(text_ptr: *const StringHeader) -> f64 {
-    const TAG_TRUE: u64 = 0x7FFC_0000_0000_0004;
-    const TAG_FALSE: u64 = 0x7FFC_0000_0000_0003;
-    if text_ptr.is_null() {
-        return f64::from_bits(TAG_FALSE);
-    }
-    let len = (*text_ptr).byte_len as usize;
-    let data_ptr = (text_ptr as *const u8).add(std::mem::size_of::<StringHeader>());
-    let bytes = std::slice::from_raw_parts(data_ptr, len);
-    if serde_json::from_slice::<serde_json::Value>(bytes).is_ok() {
-        f64::from_bits(TAG_TRUE)
-    } else {
-        f64::from_bits(TAG_FALSE)
-    }
-}
-
-// ─── Utility functions ────────────────────────────────────────────────────────
-
-/// Legacy wrapper that allocates a String from a StringHeader. A lone
-/// surrogate has no `String` form and becomes U+FFFD.
-pub(crate) unsafe fn string_from_header(ptr: *const StringHeader) -> Option<String> {
-    bytes_from_header(ptr).map(crate::string::wtf8::to_string_lossy)
-}
-
-/// Get a value from parsed JSON by key (for object access)
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_json_get_string(
-    json_ptr: *const StringHeader,
-    key_ptr: *const StringHeader,
-) -> *mut StringHeader {
-    let json_str = match string_from_header(json_ptr) {
-        Some(j) => j,
-        None => return std::ptr::null_mut(),
-    };
-    let key = match str_from_header(key_ptr) {
-        Some(k) => k,
-        None => return std::ptr::null_mut(),
-    };
-    if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(&json_str)
-    {
-        if let Some(serde_json::Value::String(s)) = obj.get(key) {
-            return js_string_from_bytes(s.as_ptr(), s.len() as u32);
-        }
-    }
-    std::ptr::null_mut()
-}
-
-/// Get a number from parsed JSON by key
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_json_get_number(
-    json_ptr: *const StringHeader,
-    key_ptr: *const StringHeader,
-) -> f64 {
-    let json_str = match string_from_header(json_ptr) {
-        Some(j) => j,
-        None => return f64::NAN,
-    };
-    let key = match str_from_header(key_ptr) {
-        Some(k) => k,
-        None => return f64::NAN,
-    };
-    if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(&json_str)
-    {
-        if let Some(serde_json::Value::Number(n)) = obj.get(key) {
-            return n.as_f64().unwrap_or(f64::NAN);
-        }
-    }
-    f64::NAN
-}
-
-/// Get a boolean from parsed JSON by key
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_json_get_bool(
-    json_ptr: *const StringHeader,
-    key_ptr: *const StringHeader,
-) -> bool {
-    let json_str = match string_from_header(json_ptr) {
-        Some(j) => j,
-        None => return false,
-    };
-    let key = match str_from_header(key_ptr) {
-        Some(k) => k,
-        None => return false,
-    };
-    if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(&json_str)
-    {
-        if let Some(serde_json::Value::Bool(b)) = obj.get(key) {
-            return *b;
-        }
-    }
-    false
 }

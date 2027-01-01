@@ -4,6 +4,7 @@
 //! parent's private registry helpers.
 
 use super::*;
+use crate::proxy_hooks::ProxyPrototype;
 
 pub(crate) unsafe fn proxy_define_own_property_decoded(
     scope: &crate::gc::RuntimeHandleScope,
@@ -19,7 +20,7 @@ pub(crate) unsafe fn proxy_define_own_property_decoded(
         (entry.target, entry.handler, entry.revoked)
     };
     if revoked {
-        revoked_return();
+        revoked_return("defineProperty");
         return false;
     }
     let target = scope.root_nanbox_u64(target.to_bits());
@@ -77,9 +78,25 @@ pub(crate) fn js_proxy_get_prototype_of(obj: f64) -> f64 {
 /// target's actual prototype. Used by both `Object.getPrototypeOf(proxy)` and
 /// `Reflect.getPrototypeOf(proxy)` so they validate identically.
 pub(crate) fn proxy_get_prototype_of_impl(obj: f64) -> f64 {
+    match proxy_prototype_step(obj) {
+        ProxyPrototype::OfTarget(target) => reflect_target_get_prototype_of(target),
+        ProxyPrototype::Trapped(prototype) => prototype,
+    }
+}
+
+/// See the hook of this name.
+pub(crate) fn proxy_untrapped_prototype_target(value: f64) -> Option<f64> {
+    let entry = entry(lookup(value)?)?;
+    (!entry.revoked && crate::object::plain_object_lacks(entry.handler, b"getPrototypeOf"))
+        .then_some(entry.target)
+}
+
+/// [`proxy_get_prototype_of_impl`] of a Proxy up to the target's own
+/// `[[GetPrototypeOf]]`, which is left to the caller.
+pub(crate) fn proxy_prototype_step(obj: f64) -> ProxyPrototype {
     let _proxy_pin = pin_proxy_for_native_call(obj);
     let Some(id) = lookup(obj) else {
-        return crate::object::js_object_get_prototype_of(obj);
+        return ProxyPrototype::Trapped(crate::object::js_object_get_prototype_of(obj));
     };
     let (target, handler, revoked) = entry(id)
         .map(|e| (e.target, e.handler, e.revoked))
@@ -89,7 +106,7 @@ pub(crate) fn proxy_get_prototype_of_impl(obj: f64) -> f64 {
             false,
         ));
     if revoked {
-        return revoked_return();
+        return ProxyPrototype::Trapped(revoked_return("getPrototypeOf"));
     }
     let scope = crate::gc::RuntimeHandleScope::new();
     let target_h = scope.root_nanbox_f64(target);
@@ -98,10 +115,12 @@ pub(crate) fn proxy_get_prototype_of_impl(obj: f64) -> f64 {
     let target = target_h.get_nanbox_f64();
     let trap_bits = trap.to_bits();
     if trap_bits == TAG_UNDEFINED || trap_bits == TAG_NULL {
-        return reflect_target_get_prototype_of(target);
+        return ProxyPrototype::OfTarget(target);
     }
     if !is_callable_function(trap) {
-        return throw_type_error("proxy getPrototypeOf trap is not a function");
+        return ProxyPrototype::Trapped(throw_type_error(
+            "proxy getPrototypeOf trap is not a function",
+        ));
     }
     let result = call_trap(
         handler_h.get_nanbox_f64(),
@@ -110,16 +129,27 @@ pub(crate) fn proxy_get_prototype_of_impl(obj: f64) -> f64 {
     );
     let result_bits = result.to_bits();
     if result_bits != TAG_NULL && !reflect_value_is_object(result) {
-        return throw_type_error("proxy getPrototypeOf trap returned non-object");
+        return ProxyPrototype::Trapped(throw_type_error(
+            "proxy getPrototypeOf trap returned non-object",
+        ));
     }
+    // Steps 8-11. A target that is a Proxy answers through its own traps.
+    let result_h = scope.root_nanbox_f64(result);
     let target = target_h.get_nanbox_f64();
-    if crate::object::obj_value_no_extend(target) {
-        let actual = reflect_target_get_prototype_of(target);
-        if actual.to_bits() != result_bits {
-            return throw_type_error("proxy getPrototypeOf trap violates target invariant");
+    let fixed = if lookup(target).is_some() {
+        crate::value::js_is_truthy(crate::object::js_object_is_extensible(target)) == 0
+    } else {
+        crate::object::obj_value_no_extend(target)
+    };
+    if fixed {
+        let actual = reflect_target_get_prototype_of(target_h.get_nanbox_f64());
+        if actual.to_bits() != result_h.get_nanbox_f64().to_bits() {
+            return ProxyPrototype::Trapped(throw_type_error(
+                "proxy getPrototypeOf trap violates target invariant",
+            ));
         }
     }
-    result
+    ProxyPrototype::Trapped(result_h.get_nanbox_f64())
 }
 
 /// Native trampoline backing the `revoke` function returned by
@@ -134,6 +164,96 @@ pub(super) extern "C" fn proxy_revoke_trampoline(
     js_proxy_revoke(proxy);
     f64::from_bits(TAG_UNDEFINED)
 }
+
+pub(crate) fn proxy_is_extensible(target: f64) -> f64 {
+    let id = lookup(target).expect("Proxy receiver");
+
+    let _proxy_pin = pin_proxy_for_native_call(target);
+    let (inner, handler, revoked) = entry(id)
+        .map(|e| (e.target, e.handler, e.revoked))
+        .unwrap_or((
+            f64::from_bits(TAG_UNDEFINED),
+            f64::from_bits(TAG_UNDEFINED),
+            false,
+        ));
+    if revoked {
+        return revoked_return("isExtensible");
+    }
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let inner_h = scope.root_nanbox_f64(inner);
+    let handler_h = scope.root_nanbox_f64(handler);
+    let trap = handler_trap(handler_h.get_nanbox_f64(), "isExtensible");
+    let inner = inner_h.get_nanbox_f64();
+    if is_callable(trap) {
+        let trap_result = call_trap(
+            handler_h.get_nanbox_f64(),
+            trap,
+            &[inner_h.get_nanbox_f64()],
+        );
+        let booleanized = crate::value::js_is_truthy(trap_result) != 0;
+        // Invariant: the trap result must equal the target's actual
+        // extensibility.
+        let target_ext = crate::value::js_is_truthy(crate::object::js_object_is_extensible(
+            inner_h.get_nanbox_f64(),
+        )) != 0;
+        if booleanized != target_ext {
+            return throw_type_error(
+                "proxy isExtensible trap result does not match target extensibility",
+            );
+        }
+        return nanbox_bool(booleanized);
+    }
+    crate::object::js_object_is_extensible(inner)
+}
+
+pub(crate) fn proxy_prevent_extensions(target: f64) -> f64 {
+    let id = lookup(target).expect("Proxy receiver");
+
+    let _proxy_pin = pin_proxy_for_native_call(target);
+    let (inner, handler, revoked) = entry(id)
+        .map(|e| (e.target, e.handler, e.revoked))
+        .unwrap_or((
+            f64::from_bits(TAG_UNDEFINED),
+            f64::from_bits(TAG_UNDEFINED),
+            false,
+        ));
+    if revoked {
+        return revoked_return("preventExtensions");
+    }
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let inner_h = scope.root_nanbox_f64(inner);
+    let handler_h = scope.root_nanbox_f64(handler);
+    let trap = handler_trap(handler_h.get_nanbox_f64(), "preventExtensions");
+    let inner = inner_h.get_nanbox_f64();
+    if is_callable(trap) {
+        let trap_result = call_trap(
+            handler_h.get_nanbox_f64(),
+            trap,
+            &[inner_h.get_nanbox_f64()],
+        );
+        let booleanized = crate::value::js_is_truthy(trap_result) != 0;
+        // Invariant: a `true` result requires the target to be non-extensible.
+        if booleanized {
+            let target_ext = crate::value::js_is_truthy(crate::object::js_object_is_extensible(
+                inner_h.get_nanbox_f64(),
+            )) != 0;
+            if target_ext {
+                return throw_type_error(
+                    "proxy preventExtensions trap returned true but target is extensible",
+                );
+            }
+        }
+        return nanbox_bool(booleanized);
+    }
+    crate::object::js_object_prevent_extensions(inner);
+    nanbox_bool(true)
+}
+
+pub use crate::object::property_ops::reflect_misc::{
+    js_reflect_apply, js_reflect_construct, js_reflect_define_property,
+    js_reflect_get_prototype_of, js_reflect_is_extensible, js_reflect_own_keys,
+    js_reflect_prevent_extensions,
+};
 
 #[cfg(test)]
 mod tests {
@@ -165,93 +285,3 @@ mod tests {
         assert_eq!(result, 654_321.0);
     }
 }
-
-pub(crate) fn proxy_is_extensible(target: f64) -> f64 {
-    let id = lookup(target).expect("Proxy receiver");
-
-    let _proxy_pin = pin_proxy_for_native_call(target);
-    let (inner, handler, revoked) = entry(id)
-        .map(|e| (e.target, e.handler, e.revoked))
-        .unwrap_or((
-            f64::from_bits(TAG_UNDEFINED),
-            f64::from_bits(TAG_UNDEFINED),
-            false,
-        ));
-    if revoked {
-        return revoked_return();
-    }
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let inner_h = scope.root_nanbox_f64(inner);
-    let handler_h = scope.root_nanbox_f64(handler);
-    let trap = handler_trap(handler_h.get_nanbox_f64(), "isExtensible");
-    let inner = inner_h.get_nanbox_f64();
-    if is_callable(trap) {
-        let trap_result = call_trap(
-            handler_h.get_nanbox_f64(),
-            trap,
-            &[inner_h.get_nanbox_f64()],
-        );
-        let booleanized = crate::value::js_is_truthy(trap_result) != 0;
-        // Invariant: the trap result must equal the target's actual
-        // extensibility.
-        let target_ext = crate::value::js_is_truthy(crate::object::js_object_is_extensible(
-            inner_h.get_nanbox_f64(),
-        )) != 0;
-        if booleanized != target_ext {
-            return throw_type_error(
-                "proxy isExtensible trap result does not match target extensibility",
-            );
-        }
-        return nanbox_bool(booleanized);
-    }
-    return crate::object::js_object_is_extensible(inner);
-}
-
-pub(crate) fn proxy_prevent_extensions(target: f64) -> f64 {
-    let id = lookup(target).expect("Proxy receiver");
-
-    let _proxy_pin = pin_proxy_for_native_call(target);
-    let (inner, handler, revoked) = entry(id)
-        .map(|e| (e.target, e.handler, e.revoked))
-        .unwrap_or((
-            f64::from_bits(TAG_UNDEFINED),
-            f64::from_bits(TAG_UNDEFINED),
-            false,
-        ));
-    if revoked {
-        return revoked_return();
-    }
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let inner_h = scope.root_nanbox_f64(inner);
-    let handler_h = scope.root_nanbox_f64(handler);
-    let trap = handler_trap(handler_h.get_nanbox_f64(), "preventExtensions");
-    let inner = inner_h.get_nanbox_f64();
-    if is_callable(trap) {
-        let trap_result = call_trap(
-            handler_h.get_nanbox_f64(),
-            trap,
-            &[inner_h.get_nanbox_f64()],
-        );
-        let booleanized = crate::value::js_is_truthy(trap_result) != 0;
-        // Invariant: a `true` result requires the target to be non-extensible.
-        if booleanized {
-            let target_ext = crate::value::js_is_truthy(crate::object::js_object_is_extensible(
-                inner_h.get_nanbox_f64(),
-            )) != 0;
-            if target_ext {
-                return throw_type_error(
-                    "proxy preventExtensions trap returned true but target is extensible",
-                );
-            }
-        }
-        return nanbox_bool(booleanized);
-    }
-    crate::object::js_object_prevent_extensions(inner);
-    return nanbox_bool(true);
-}
-
-pub use crate::object::property_ops::reflect_misc::{
-    js_reflect_apply, js_reflect_construct, js_reflect_define_property,
-    js_reflect_get_prototype_of, js_reflect_is_extensible, js_reflect_own_keys,
-    js_reflect_prevent_extensions,
-};

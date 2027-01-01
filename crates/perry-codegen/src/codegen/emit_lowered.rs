@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 
-use super::{decide_codegen_units, numeric_remainder, CompileProgress};
+use super::{CompileProgress, decide_codegen_units, numeric_remainder};
 use crate::module::LlModule;
 
 pub(super) struct EmissionOptions {
@@ -45,13 +45,14 @@ pub(super) fn emit_lowered_module(lowered: LoweredModule) -> Result<Vec<u8>> {
     progress.phase(1, "lowering complete; finalizing generated IR");
     crate::root_reload::apply_to_module(&mut llmod);
     llmod.check_function_spool()?;
+    llmod.check_sites()?;
 
     // Finalize replay decisions even when no diagnostic records are retained:
     // the feedback session also consumes its own decisions and site catalog.
     let mut feedback_records = Vec::new();
     crate::typed_feedback_profile::finish_module(&mut feedback_records);
     llmod.publish_native_rep_records(feedback_records);
-    llmod.report_native_rep_retention(progress.enabled(), &module_name);
+    llmod.report_native_rep_retention(progress.detailed(), &module_name);
     crate::verify_facts::finish(&mut llmod);
 
     // The retention policy was resolved from the same option and environment
@@ -107,8 +108,16 @@ pub(super) fn emit_lowered_module(lowered: LoweredModule) -> Result<Vec<u8>> {
     let n_units = if opts.emit_ir_only || wasm32 {
         1
     } else {
-        decide_codegen_units(callable_count, llmod.estimated_function_ir_bytes())
+        decide_codegen_units(
+            callable_count,
+            llmod.estimated_function_ir_bytes(),
+            crate::layout_ordinals::is_debug_build(),
+        )
     };
+    super::report_job(super::JobProgress::Units {
+        done: 0,
+        total: n_units,
+    });
     if llmod.has_function_spool() && !opts.emit_ir_only {
         progress.phase(
             2,
@@ -129,7 +138,7 @@ pub(super) fn emit_lowered_module(lowered: LoweredModule) -> Result<Vec<u8>> {
         llmod.check_function_spool()?;
         let result = crate::linker::compile_spooled_units_to_object(&units, opts.target.as_deref());
         llmod.check_function_spool()?;
-        progress.phase(3, "object ready; releasing generated IR");
+        progress.phase(3, release_label(&result));
         return result;
     }
     if n_units > 1 {
@@ -146,7 +155,7 @@ pub(super) fn emit_lowered_module(lowered: LoweredModule) -> Result<Vec<u8>> {
             // function (and its `CompileProgress` guard) can return, which can take minutes on a
             // large bundle. Name the real phase while the heartbeat thread is
             // still alive; a future arena-backed IR can make this O(arenas).
-            progress.phase(3, "object ready; releasing generated IR");
+            progress.phase(3, release_label(&result));
             return result;
         }
         {
@@ -164,10 +173,9 @@ pub(super) fn emit_lowered_module(lowered: LoweredModule) -> Result<Vec<u8>> {
                 }
                 unit
             });
-            match crate::linker::compile_streamed_units_to_object(units, opts.target.as_deref()) {
-                Ok(object) => return Ok(object),
-                Err(error) => return Err(error),
-            }
+            let object =
+                crate::linker::compile_streamed_units_to_object(units, opts.target.as_deref())?;
+            return Ok(object);
         }
     }
 
@@ -176,12 +184,11 @@ pub(super) fn emit_lowered_module(lowered: LoweredModule) -> Result<Vec<u8>> {
     // textual); `=diff` builds both arms and diffs them. Unit-split and
     // emit_ir_only paths above stay textual (they fall into the in-process
     // *transport* under these values, so no clang subprocess either way).
-    if !wasm32 {
-        if let Some(result) =
+    if !wasm32
+        && let Some(result) =
             try_native_construction(&mut llmod, opts.target.as_deref(), &module_prefix)
-        {
-            return result;
-        }
+    {
+        return result;
     }
 
     {
@@ -211,9 +218,17 @@ pub(super) fn emit_lowered_module(lowered: LoweredModule) -> Result<Vec<u8>> {
         match crate::linker::compile_owned_ll_to_object(ll_text, opts.target.as_deref()) {
             #[cfg(feature = "target-wasi")]
             Ok(object) if wasm32 => return Ok(crate::wasm32::trim_object(object)),
-            Ok(object) => return Ok(object),
-            Err(error) => return Err(error),
+            Ok(object) => Ok(object),
+            Err(error) => Err(error),
         }
+    }
+}
+
+/// What the release of the generated IR follows.
+fn release_label(object: &Result<Vec<u8>>) -> &'static str {
+    match object {
+        Ok(_) => "object ready; releasing generated IR",
+        Err(_) => "no object: codegen FAILED; releasing generated IR",
     }
 }
 

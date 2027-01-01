@@ -57,7 +57,6 @@ fn a_closure_write_under_an_unlisted_variant_is_not_an_int32_local() {
         &HashSet::new(),
         &HashSet::new(),
         &HashSet::new(),
-        &HashSet::new(),
     );
     assert!(!ints.contains(&x), "`x = 0.5` missed: {ints:?}");
 }
@@ -119,4 +118,37 @@ fn a_worker_write_under_an_unlisted_variant_is_an_outer_write() {
         crate::lower_call::find_outer_writes_stmt(stmt, &inner, &mut writes);
     }
     assert!(writes.contains(&x), "{writes:?}");
+}
+
+fn unsigned_locals(body: &[Stmt]) -> HashSet<u32> {
+    super::i32_locals::collect_unsigned_i32_locals(body)
+}
+
+#[test]
+fn a_parameter_assigned_by_an_unsigned_shift_still_holds_its_argument() {
+    let module = lower_src(
+        "function f(x: number, v: any = x >>> 0) {
+            let own = x >>> 0;
+            own = (own ^ 5) >>> 0;
+            return [v, own];
+        }",
+    );
+    let f = function(&module, "f");
+    let found = unsigned_locals(&f.body);
+    assert!(!found.contains(&f.params[1].id), "parameter: {found:?}");
+    assert!(found.contains(&let_id(&f.body, "own")), "own: {found:?}");
+}
+
+#[test]
+fn a_closure_write_disqualifies_an_unsigned_local() {
+    let module = lower_src(
+        "function f(x: number) {
+            let v: any = x >>> 0;
+            const clear = () => { v = undefined; };
+            clear();
+            return v;
+        }",
+    );
+    let body = &function(&module, "f").body;
+    assert!(!unsigned_locals(body).contains(&let_id(body, "v")));
 }

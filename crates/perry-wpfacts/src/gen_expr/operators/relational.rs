@@ -1,7 +1,7 @@
 //! Comparisons, `instanceof` and `in`.
 
-use crate::model::*;
 use crate::r#gen::{Fx, Gen};
+use crate::model::*;
 use perry_hir::Expr;
 
 impl<'a> Gen<'a> {
@@ -44,7 +44,7 @@ impl<'a> Gen<'a> {
             }
             Expr::In { property, object } => {
                 let p = self.key_expr(fx, property, false);
-                self.to_property_key(p);
+                self.convert_to_property_key(p);
                 // HasProperty on a Proxy runs its `has` trap.
                 let o = self.expr(fx, object);
                 // Rule R-NUM-KEY: HasProperty's key is ToPropertyKey of the

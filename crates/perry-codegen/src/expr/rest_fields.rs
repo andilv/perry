@@ -38,8 +38,8 @@
 use anyhow::Result;
 use perry_hir::Expr;
 
-use super::wpfacts_access::{self, Access, FieldProof};
 use super::FnCtx;
+use super::wpfacts_access::{self, Access, FieldProof};
 use crate::nanbox::double_literal;
 use crate::types::{DOUBLE, I1, I32, I64};
 
@@ -205,7 +205,7 @@ pub(crate) fn emit_birth_fill(ctx: &mut FnCtx<'_>, name: &str, handle: &str, lan
     let base = crate::target_layout::object_slot_base_bytes(
         ctx.target_triple,
         crate::target_layout::class_instance_form(name),
-    ) as u64;
+    );
     for slot in 0..LANE_SLOTS {
         if lanes & (1 << slot) == 0 {
             continue;
@@ -255,7 +255,7 @@ fn class_lane_mask(ctx: &FnCtx<'_>, cid: u32) -> Option<u32> {
     names.extend(
         ctx.class_ids
             .iter()
-            .filter(|&(ref name, &id)| id == cid && ctx.classes.contains_key(*name))
+            .filter(|&(name, &id)| id == cid && ctx.classes.contains_key(name))
             .map(|(name, _)| name.clone()),
     );
     let mut mask: Option<u32> = None;
@@ -284,12 +284,10 @@ fn has_lane(ctx: &FnCtx<'_>, cid: u32, slot: u32) -> Option<bool> {
 /// static family layout): a site verdict of the facts then names lanes the
 /// objects carry.
 fn lanes_agree(ctx: &FnCtx<'_>, property: &str) -> bool {
-    ctx.wpfacts.classes.iter().all(|(&cid, fc)| {
-        fc.fields
-            .iter()
-            .filter(|f| f.key == property && f.rest)
-            .all(|f| has_lane(ctx, cid, f.slot) == Some(true))
-    })
+    ctx.wpfacts
+        .rest_lanes(property)
+        .into_iter()
+        .all(|(cid, slot)| has_lane(ctx, cid, slot) == Some(true))
 }
 
 /// The receiver is no heap object here: a scalar-replaced binding or the
@@ -733,24 +731,21 @@ fn binding(e: &Expr) -> bool {
 fn class_guard(ctx: &FnCtx<'_>, property: &str) -> Option<(Vec<u32>, u32)> {
     let mut cids = Vec::new();
     let mut slot: Option<u32> = None;
-    for (&cid, fc) in &ctx.wpfacts.classes {
-        let Some(f) = fc.fields.iter().find(|f| f.key == property && f.rest) else {
-            continue;
-        };
+    for (cid, at) in ctx.wpfacts.rest_lanes(property) {
         let name = wpfacts_access::class_name_of(ctx, cid).or_else(|| {
             ctx.class_ids
                 .iter()
-                .find(|&(ref name, &id)| id == cid && ctx.classes.contains_key(*name))
+                .find(|&(name, &id)| id == cid && ctx.classes.contains_key(name))
                 .map(|(name, _)| name.clone())
         })?;
         let class = ctx.classes.get(&name)?;
-        if class.is_literal_shape() || has_lane(ctx, cid, f.slot) != Some(true) {
+        if class.is_literal_shape() || has_lane(ctx, cid, at) != Some(true) {
             return None;
         }
-        if slot.is_some_and(|s| s != f.slot) {
+        if slot.is_some_and(|s| s != at) {
             return None;
         }
-        slot = Some(f.slot);
+        slot = Some(at);
         cids.push(cid);
     }
     Some((cids, slot?)).filter(|(c, s)| !c.is_empty() && *s < LANE_SLOTS)
@@ -925,23 +920,22 @@ fn set(
     };
     // Lane to lane: the source's I32 word is the stored word (no decode, no
     // encode). Both receivers are bindings, so nothing runs between them.
-    if let Some(dst) = p.as_ref().filter(|p| !p.nullable && binding(object)) {
-        if let Expr::PropertyGet { object: src, .. } = value {
-            if binding(src) {
-                let recv = super::lower_expr(ctx, object)?;
-                if let Some(word) = crate::try_lower!(ctx, try_lower_word(ctx, value))? {
-                    super::note_site(&format!("rest-field-copy .{} {}", property, ctx.func.name));
-                    crate::verify_facts::consumed(
-                        crate::verify_facts::Fact::FieldRep,
-                        || serde_json::json!({ "rest": "copy", "key": property }),
-                    );
-                    let ptr = wpfacts_access::emit_proof_slot_ptr(ctx, &recv, dst);
-                    // GC_STORE_AUDIT(POINTER_FREE): an I32 word (0x7FFE band), never a pointer.
-                    ctx.block().store(I64, &word, &ptr);
-                    let low = ctx.block().trunc(I64, &word, I32);
-                    return Ok(Some(ctx.block().sitofp(I32, &low, DOUBLE)));
-                }
-            }
+    if let Some(dst) = p.as_ref().filter(|p| !p.nullable && binding(object))
+        && let Expr::PropertyGet { object: src, .. } = value
+        && binding(src)
+    {
+        let recv = super::lower_expr(ctx, object)?;
+        if let Some(word) = crate::try_lower!(ctx, try_lower_word(ctx, value))? {
+            super::note_site(&format!("rest-field-copy .{} {}", property, ctx.func.name));
+            crate::verify_facts::consumed(
+                crate::verify_facts::Fact::FieldRep,
+                || serde_json::json!({ "rest": "copy", "key": property }),
+            );
+            let ptr = wpfacts_access::emit_proof_slot_ptr(ctx, &recv, dst);
+            // GC_STORE_AUDIT(POINTER_FREE): an I32 word (0x7FFE band), never a pointer.
+            ctx.block().store(I64, &word, &ptr);
+            let low = ctx.block().trunc(I64, &word, I32);
+            return Ok(Some(ctx.block().sitofp(I32, &low, DOUBLE)));
         }
     }
     let property = property.to_string();
@@ -951,7 +945,7 @@ fn set(
             if let Some((cids, slot)) = class_guard(ctx, &property) {
                 super::note_site(&format!(
                     "rest-field-guarded-set .{} {}",
-                    &property, ctx.func.name
+                    property, ctx.func.name
                 ));
                 let (_, miss, ptr) = guard(ctx, recv, &cids, slot);
                 if crate::verify_facts::enabled() {
@@ -962,21 +956,25 @@ fn set(
                 ctx.block().store(I64, &word, &ptr);
                 let merge = ctx.new_block("rest_field.guard_stored");
                 let merge_l = ctx.block_label(merge);
+                let fast_end = ctx.current_block_label();
                 ctx.block().br(&merge_l);
                 ctx.current_block = miss;
-                complete_set(ctx, recv, &property, val, strict);
+                let kept = complete_set(ctx, recv, &property, val, strict);
+                let slow_end = ctx.current_block_label();
                 ctx.block().br(&merge_l);
                 ctx.current_block = merge;
-                return Ok(Some(val.clone()));
+                return Ok(Some(
+                    ctx.block()
+                        .phi(DOUBLE, &[(val, &fast_end), (&kept, &slow_end)]),
+                ));
             }
             super::note_site(&format!(
                 "rest-field-complete-set .{} {}",
-                &property, ctx.func.name
+                property, ctx.func.name
             ));
-            complete_set(ctx, recv, &property, val, strict);
-            return Ok(Some(val.clone()));
+            return Ok(Some(complete_set(ctx, recv, &property, val, strict)));
         };
-        super::note_site(&format!("rest-field-set .{} {}", &property, ctx.func.name));
+        super::note_site(&format!("rest-field-set .{} {}", property, ctx.func.name));
         let Some((_, miss)) = receiver_test(ctx, p, recv) else {
             store(ctx, p, recv, &property, val);
             return Ok(Some(val.clone()));
@@ -984,12 +982,17 @@ fn set(
         store(ctx, p, recv, &property, val);
         let merge = ctx.new_block("rest_field.stored");
         let merge_l = ctx.block_label(merge);
+        let fast_end = ctx.current_block_label();
         ctx.block().br(&merge_l);
         ctx.current_block = miss;
-        complete_set(ctx, recv, &property, val, strict);
+        let kept = complete_set(ctx, recv, &property, val, strict);
+        let slow_end = ctx.current_block_label();
         ctx.block().br(&merge_l);
         ctx.current_block = merge;
-        Ok(Some(val.clone()))
+        Ok(Some(
+            ctx.block()
+                .phi(DOUBLE, &[(val, &fast_end), (&kept, &slow_end)]),
+        ))
     })
 }
 

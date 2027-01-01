@@ -13,12 +13,11 @@ impl Model {
 
     /// `t` is a typed array or a Buffer, an integer-indexed exotic object
     /// (ECMA-262 10.4.5): its elements are Numbers (BigInts). Not a
-    /// DataView, not a marker standing for a caller's value.
+    /// DataView, not a caller value.
     pub(crate) fn typed_array_elements(&self, t: Tok) -> bool {
         matches!(&self.toks[t as usize], TokKind::Obj(tm, _)
             if matches!(self.tmpls[*tm as usize].kind,
                 TmplKind::BObj { what: "TypedArray" | "Buffer", .. }))
-            && !self.is_marker(t)
     }
 
     /// Rule C1: a [[Get]] of `length` on typed array `t` is the
@@ -54,6 +53,75 @@ impl Model {
                 .get("length")
                 .is_some_and(|a| self.reshaped_keys.contains(a))
             && !self.ta_len_gates.get(&t).is_some_and(|g| g.1)
+            && (self.ta_len_chain_sabotage || self.birth_proto_kept(t))
+    }
+
+    /// Rule R-TALEN-CHAIN (ECMA-262 10.1.8.1 OrdinaryGet steps 2-3: an
+    /// absent own property continues at [[GetPrototypeOf]]; 23.2.3.21: the
+    /// `length` getter lives on `%TypedArray%.prototype` only; 10.1.14
+    /// GetPrototypeFromConstructor: a typed array is born with the new
+    /// target's `prototype`). How a `length` read of typed array `t` is
+    /// answered: 0 by the getter (rule C1), 1 as an ordinary [[Get]] on the
+    /// chain `t` was born with, 2 as an ordinary [[Get]] on another chain
+    /// (the given chain's `length`, `undefined` at a chain end without
+    /// one). The stage only grows during a solve.
+    pub(crate) fn ta_len_stage(&self, t: Tok) -> u8 {
+        if self.ta_length_getter(t) {
+            0
+        } else if self.ta_len_chain_sabotage || self.birth_proto_kept(t) {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Files the `length` read of typed array `t` answered at `stage`, so
+    /// that a later stage answers it again (`settle_ta_len_chain`).
+    pub(crate) fn ta_len_read(&mut self, origin: Tok, t: Tok, dst: NodeId, stage: u8) {
+        if stage < 2 && !self.ta_len_chain_sabotage && self.ta_len_seen.insert((origin, t, dst)) {
+            self.ta_len_reads
+                .push((origin, t, dst, self.load_region, stage));
+        }
+    }
+
+    /// Once the worklist is empty: every filed `length` read whose typed
+    /// array reached a later stage (a HARD mark, an escape, a reshaped
+    /// `length`, a prototype that is not the birth one) is answered again
+    /// as the ordinary [[Get]] of that stage, in its own region. Whatever
+    /// the order in which the read and the event were applied, the read
+    /// ends with the same answer. True when that made new work.
+    pub(crate) fn settle_ta_len_chain(&mut self) -> bool {
+        if self.ta_len_reads.is_empty() || self.ta_len_chain_sabotage {
+            return false;
+        }
+        let reads = std::mem::take(&mut self.ta_len_reads);
+        let mut stages: crate::pts::FxHashMap<Tok, u8> = Default::default();
+        let mut kept = Vec::with_capacity(reads.len());
+        let mut again = Vec::new();
+        for (origin, t, dst, region, stage) in reads {
+            let now = match stages.get(&t) {
+                Some(&s) => s,
+                None => {
+                    let s = self.ta_len_stage(t);
+                    stages.insert(t, s);
+                    s
+                }
+            };
+            if now > stage {
+                again.push((origin, t, dst, region));
+            }
+            if now < 2 {
+                kept.push((origin, t, dst, region, now));
+            }
+        }
+        self.ta_len_reads = kept;
+        let a = self.atom("length");
+        for (origin, t, dst, region) in again {
+            let outer = std::mem::replace(&mut self.load_region, region);
+            self.load_from(origin, t, Key::Named(a), dst);
+            self.load_region = outer;
+        }
+        !self.wl.is_empty()
     }
 
     /// The node the `length` loads of `t` read under rule C1
@@ -121,6 +189,11 @@ impl Model {
     /// ENUM3: `n`, field `a` of `t`, is an enumerable own property: the
     /// keyed stores `t`'s for-in keys decide store under it too.
     pub(crate) fn enum_key_mark(&mut self, n: NodeId, t: Tok, a: Atom) {
+        // A [[Set]] of a key born non-enumerable and non-configurable
+        // changes its value alone (`born_fixed_enum`).
+        if self.born_fixed_enum(t, a) {
+            return;
+        }
         if !self.nodes[n as usize].enum_key() {
             self.nodes[n as usize].set_enum_key(true);
             if super::own_read::enum_diag()
@@ -162,7 +235,50 @@ impl Model {
     /// function's `prototype`, `name`, `length` (10.2.6, 10.2.9, 10.2.10),
     /// an array's `length` (10.4.2.2): definitions `field_r` makes.
     pub(crate) fn enum_own(&self, t: Tok, f: NodeId, a: Atom) -> bool {
-        self.nodes[f as usize].enum_key() || self.is_num_atom(a) || self.is_escaped(t)
+        self.nodes[f as usize].enum_key()
+            || self.is_num_atom(a)
+            || self.is_escaped(t) && !self.born_fixed_enum(t, a)
+    }
+
+    /// R-FNPROTO-NOENUM: `t` is a function object born with an own
+    /// `prototype`: a function declaration or expression (ECMA-262 10.2.5
+    /// MakeConstructor step 5: { [[Enumerable]]: false, [[Configurable]]:
+    /// false }), a generator or an async generator function (15.5.x, 15.6.x
+    /// InstantiateGeneratorFunctionObject & co.: the same two attributes).
+    /// Not an arrow, a method, an accessor, an async function, a bound or a
+    /// built-in function: those have no own `prototype` until a store makes
+    /// one, enumerable and configurable (10.1.9.2 step 2.e
+    /// CreateDataProperty). Not a generator's step closure, which stands for
+    /// the generator object. The test is the kind gen registered
+    /// (`Model::born_proto_fns`).
+    pub(crate) fn born_proto_fn(&self, t: Tok) -> bool {
+        let TokKind::Func(f, _) = self.toks[t as usize] else {
+            return false;
+        };
+        let fi = &self.funcs[f as usize];
+        (self.born_proto_fns.contains(&f) || self.fnproto_noenum_sabotage == 1 && fi.lexical_this)
+            && !fi.gen_step()
+    }
+
+    /// R-FNPROTO-NOENUM: key `a` of `t` is non-enumerable and
+    /// non-configurable from `t`'s birth: the `prototype` of a function born
+    /// with it (`born_proto_fn`) or of a class constructor
+    /// (`final_class_proto`). No [[DefineOwnProperty]] changes
+    /// [[Enumerable]] of a non-configurable property (10.1.6.3
+    /// ValidateAndApplyPropertyDescriptor step 5) and [[Delete]] refuses it
+    /// (10.1.10), so for the object's whole life, also in unknown code's
+    /// hands, no enumeration yields the key (14.7.5.10
+    /// %ForInIteratorPrototype%.next, 7.3.23 EnumerableOwnProperties, 7.3.26
+    /// CopyDataProperties, 20.1.2.1 Object.assign, 25.5.2
+    /// SerializeJSONObject: own [[Enumerable]] keys only; an own
+    /// non-enumerable key also hides an inherited one of its name from a
+    /// for-in). A function's `name` and `length` and the `constructor` of
+    /// its default prototype object are born non-enumerable but
+    /// configurable (10.2.9, 10.2.10, 10.2.5 step 4.b): unknown code may
+    /// redefine them enumerable (`enum_own`'s escape arm).
+    pub(crate) fn born_fixed_enum(&self, t: Tok, a: Atom) -> bool {
+        self.atoms[a as usize] == "prototype"
+            && (self.born_proto_fn(t) || self.final_class_proto(t, a))
     }
 
     /// Key `a` of `t` (field `n`) passed `enum_own`: every spread of `t`
@@ -188,7 +304,10 @@ impl Model {
         self.enum_lost_widen(t);
         for a in self.field_keys.get(&t).cloned().unwrap_or_default() {
             let f = self.field_r(t, a);
-            if self.nodes[f as usize].enum_key() || self.is_num_atom(a) {
+            if self.nodes[f as usize].enum_key()
+                || self.is_num_atom(a)
+                || self.born_fixed_enum(t, a)
+            {
                 continue;
             }
             if let Some(&e) = self.enum_key_fields.get(&t) {
@@ -235,9 +354,7 @@ impl Model {
             });
         }
         self.nodes[n as usize].obs = self.obs_toks.contains(&t);
-        self.nodes[n as usize].frame = self.fam_home(t);
-        let marker = self.is_marker(t);
-        self.nodes[n as usize].set_of_marker(marker);
+        self.nodes[n as usize].frame = 0;
         self.fields.insert((t, a), n);
         // A view's [[ViewedArrayBuffer]] is an internal slot, no property:
         // only its birth writes it and only `.buffer` reads it; no key
@@ -252,10 +369,6 @@ impl Model {
             self.add_prim(n, prim::NUM);
         }
         self.rel(|| format!("fieldnode {n} {t} {a}"));
-        // A marker has no fields (`store_into`): its any-key field holds
-        // only its reach marker. Under a named key it holds that key's
-        // reach marker instead (design §18.4).
-        // A path marker's named field holds its step (DECISIONS 158).
         // A class private field (`Model::private_atom`) is reached by its
         // name only, by its class's code: no computed key writes or reads
         // it, no spread copies it, no reflection lists it.
@@ -267,12 +380,9 @@ impl Model {
         // names it. No computed key writes or reads it, no spread copies it,
         // no reflection lists it, so an object that has no such slot (a
         // value that is no promise, under [[PromiseResult]]) holds nothing
-        // there. A marker keeps its reach: unmodeled code made that object.
+        // there.
         let slot = self.is_internal_atom(a);
-        if self.is_marker(t) && (!self.reach_marker.contains(&t) || self.is_path_marker(t)) {
-            let r = self.keyed_reach_of(t, a);
-            self.add_tok(n, r);
-        } else if !slot {
+        if !slot {
             // An array's (a typed array's) named non-index key is its own
             // key: its elements (`field_any`) are read under an index only
             // (`named_any`, `elems_apart`): a numeric key, the element key or
@@ -348,8 +458,12 @@ impl Model {
             // read the slot (`Promise.prototype.then` hands on
             // [[PromiseResult]], 27.2.5.4 PerformPromiseThen): what it holds
             // leaves with `t` (`escape_inner`), a slot made later too.
-            if let Some(&r) = self.escaped.get(&t) {
+            // (a host object's: `held_state_sink`).
+            if let Some(&r) = self.escaped.get(&t).or_else(|| self.held_state.get(&t)) {
                 self.cons(n, Cons::TopSink { reason: r });
+            }
+            if self.is_escaped_writer(t) {
+                self.channel_top(a, n);
             }
             return n;
         }
@@ -357,19 +471,26 @@ impl Model {
         self.edge(n, all);
         // P-PROTOKEY: a field made later joins the class constructor's
         // unknown-key read, `prototype` never (`class_any_read`).
-        if let Some(&w) = self.class_any_reads.get(&t) {
-            if self.atoms[a as usize] != "prototype" {
-                self.edge(n, w);
-            }
+        if let Some(&w) = self.class_any_reads.get(&t)
+            && self.atoms[a as usize] != "prototype"
+        {
+            self.edge(n, w);
         }
         if self.is_num_atom(a) || self.is_escaped(t) {
             self.enum_index_field(t, n);
         }
+        // ECMA-262 7.1.19: `a["0"]` and `a[0]` are one property. What a store,
+        // a define or a copy puts under an index name is an element, which
+        // every reader of the elements (an index slot, `slice`) then sees.
+        if (self.is_arr(t) || self.is_args(t)) && self.index_text(a).is_some() {
+            let any = self.field_any(t);
+            self.edge(n, any);
+        }
         self.field_shaped(t, a, n);
-        if let Some(&nf) = self.num_fields.get(&t) {
-            if self.is_num_atom(a) {
-                self.edge(n, nf);
-            }
+        if let Some(&nf) = self.num_fields.get(&t)
+            && self.is_num_atom(a)
+        {
+            self.edge(n, nf);
         }
         // A key gained after a spread of `t` that a spread copies
         // (`enum_own`): the targets get it too. Another key joins when it
@@ -377,16 +498,6 @@ impl Model {
         // (`enum_escaped`).
         if self.is_num_atom(a) || self.is_escaped(t) {
             self.spread_replay(t, a, n);
-        }
-        // DECISIONS 94: a named field of an array whose elements are a cell.
-        if let Some(&seed) = self.cell_arrs.get(&t) {
-            self.edge(seed, n);
-        }
-        // DECISIONS 241: what the units stored under this key.
-        if let Some(j) = self.joined_of(t) {
-            if let Some(&(_, v)) = j.keys.iter().find(|(k, _)| *k == a) {
-                self.edge(v, n);
-            }
         }
         n
     }
@@ -401,10 +512,10 @@ impl Model {
             return false;
         }
         match self.key_entry_shapes(n) {
-            Some(es) => es.iter().any(|&(a, s)| {
-                self.atoms[a as usize] == "__proto__"
-                    || self.atom_is_mark(a) && self.key_may_name_str(Key::Any(s), "__proto__")
-            }),
+            Some(es) => es
+                .keys
+                .iter()
+                .any(|&k| self.key_may_name_str(k, "__proto__")),
             None => true,
         }
     }
@@ -437,14 +548,18 @@ impl Model {
                 }
             }
         }
-        if !self.spread_done.insert((s, d)) {
+        if d == TOP {
+            // A copy into ⊤ takes no store of its own (below).
+            self.top_sites.insert(site);
+        }
+        if !self.spread_done.insert((s, d, site)) {
             return;
         }
-        if let Some(&tm) = self.lit_spread_site.get(&site) {
-            if self.tmpl_of(d) == Some(tm) {
-                let keys = self.spread_source_keys(s);
-                self.spread_source(tm, site, keys);
-            }
+        if let Some(&tm) = self.lit_spread_site.get(&site)
+            && self.tmpl_of(d) == Some(tm)
+        {
+            let keys = self.spread_source_keys(s);
+            self.spread_source(tm, site, keys);
         }
         if d == TOP {
             let r = self.reason("spread into a value from unmodeled code");
@@ -518,6 +633,14 @@ impl Model {
                 (any, any)
             }
         };
+        // Values under keys the model does not name take no store of their own:
+        // on an object with an entry the runtime reads they are its to call.
+        if assign && builtins::realm_reads_entry(self, d, Key::any()) {
+            let r = self.reason("value copied on an object the runtime reads");
+            for n in [fa_d, idx_d, self.numeric_field(d)] {
+                self.sink_node(n, r);
+            }
+        }
         // A String wrapper's own indices are its characters (10.4.3.5).
         if !opaque && self.may_wrap_string(s) {
             self.add_prim(idx_d, prim::STR);
@@ -594,7 +717,7 @@ impl Model {
             false => vec![s],
         };
         for t in srcs {
-            if t != s && !self.spread_done.insert((t, d)) {
+            if t != s && !self.spread_done.insert((t, d, site)) {
                 continue;
             }
             self.spread_fields(t, d, site, [fa_d, idx_d], px, opaque);
@@ -758,18 +881,6 @@ impl Model {
             .insert((ctx, key, site));
     }
 
-    /// DECISIONS 241: the join's values of function token `t`'s own
-    /// properties (`fn_joined`).
-    pub(super) fn joined_of(&self, t: Tok) -> Option<crate::model::FnJoined> {
-        if self.fn_joined.is_empty() {
-            return None;
-        }
-        match self.toks.get(t as usize) {
-            Some(TokKind::Func(f, _)) => self.fn_joined.get(f).cloned(),
-            _ => None,
-        }
-    }
-
     /// Values stored under an unknown Number key, plus arbitrary-key
     /// writes that may name a number. This is the NUM_KEY range in the
     /// ordinary field space, not a concrete own key: do not publish it as
@@ -793,9 +904,7 @@ impl Model {
                         });
                 }
                 self.nodes[n as usize].obs = self.obs_toks.contains(&t);
-                self.nodes[n as usize].frame = self.fam_home(t);
-                let marker = self.is_marker(t);
-                self.nodes[n as usize].set_of_marker(marker);
+                self.nodes[n as usize].frame = 0;
                 self.fields.insert((t, a), n);
                 self.rel(|| format!("fieldnode {n} {t} {a}"));
                 n
@@ -834,9 +943,7 @@ impl Model {
             });
         }
         self.nodes[n as usize].obs = self.obs_toks.contains(&t);
-        self.nodes[n as usize].frame = self.fam_home(t);
-        let marker = self.is_marker(t);
-        self.nodes[n as usize].set_of_marker(marker);
+        self.nodes[n as usize].frame = 0;
         self.field_any.insert(t, n);
         self.rel(|| format!("fieldany {n} {t}"));
         // A JSON object's properties under keys no read names, or an
@@ -855,10 +962,6 @@ impl Model {
         }
         let all = self.all_fields(t);
         self.edge(n, all);
-        // DECISIONS 241: what the units stored under a computed key.
-        if let Some(v) = self.joined_of(t).and_then(|j| j.any) {
-            self.edge(v, n);
-        }
         // Arrays and primitive boxes hold primitives at unknown indices.
         n
     }
@@ -866,7 +969,7 @@ impl Model {
     /// An Array of the program: its elements (`field_any`: what its
     /// construction, `push` and the like put at an index, and every store
     /// under a computed key) are no value of a named non-index key, which
-    /// reads `named_any` instead. A marker's fields are its reach markers.
+    /// reads `named_any` instead.
     ///
     /// A Map, Set, WeakMap or WeakSet (`builtins::is_collection`) likewise:
     /// its entries (`field_any`) sit in internal slots and are no property
@@ -878,7 +981,7 @@ impl Model {
             TmplKind::Arr { .. } | TmplKind::Args { .. } => true,
             TmplKind::BObj { what, .. } => builtins::is_collection(what),
             _ => false,
-        }) && !self.is_marker(t)
+        })
     }
 
     /// `t` keeps its elements apart from its names: an Array, an arguments
@@ -966,7 +1069,7 @@ impl Model {
             });
         }
         self.nodes[n as usize].obs = self.obs_toks.contains(&t);
-        self.nodes[n as usize].frame = self.fam_home(t);
+        self.nodes[n as usize].frame = 0;
         self.named_any.insert(t, n);
         self.rel(|| format!("namedany {n} {t}"));
         let any = self.field_any(t);
@@ -1002,12 +1105,11 @@ impl Model {
     /// declares every non-primitive value a producer gives it.
     /// An Error born here owns, as enumerable properties, what the program
     /// stored on it (rule ERR-OWN, `builtins::error_own_props_are_stores`).
+    /// A builtin iterator born here owns what the program stored on it
+    /// (rule R-ITER-OWN, `builtins::iterator_born_without_own_props`).
     /// Every other builtin object
-    /// (Date, collections, markers …), a host
-    /// namespace, a builtin function, a native prototype and ⊤ hold own
-    /// properties the model does not list. A stand-in (`site: u32::MAX`, another unit's array as this
-    /// unit sees it, DECISIONS 94) holds what other units wrote in a cell,
-    /// not in these fields.
+    /// (Date, collections), host namespaces, builtin functions, native prototypes
+    /// and TOP can have properties outside the field table.
     pub(crate) fn own_props_modelled(&self, t: Tok) -> bool {
         // The core error's own properties are its fields: the strings and
         // primitives `runtime_error` gives it and the values its producers
@@ -1041,6 +1143,9 @@ impl Model {
                         || (site != u32::MAX && self.typed_array_elements(t))
                         || (site != u32::MAX && builtins::wrapper_own_props_are_stores(what))
                         || (site != u32::MAX && builtins::error_own_props_are_stores(what))
+                        || (site != u32::MAX
+                            && !self.iter_own_sabotage
+                            && builtins::iterator_born_without_own_props(what))
                 }
                 _ => true,
             },
@@ -1117,9 +1222,7 @@ impl Model {
     /// object: every store of the class's code under it lands here
     /// (`store_into`). Only that code names it, all of it in this unit, and
     /// an object holds it only once the class's own initializer ran on it
-    /// (the brand), so a read on a receiver this unit does not own (a
-    /// marker, ⊤, another unit's instance) finds what this holds: the
-    /// value never leaves through that receiver.
+    /// it (the brand). A read through TOP uses the same private field node.
     pub fn private_field(&mut self, a: Atom) -> NodeId {
         #[cfg(test)]
         if self.packet_scope.is_some() && self.packet_protocol_depth == 0 {
@@ -1140,15 +1243,13 @@ impl Model {
         n
     }
 
-    /// `t` is an object of this unit (no marker, ⊤ or stand-in): its
+    /// `t` is an object of this unit (⊤ or stand-in): its
     /// private fields are its own field nodes.
     pub(crate) fn owns_private(&self, t: Tok) -> bool {
-        match self.toks[t as usize] {
-            TokKind::Obj(tm, _) | TokKind::ClassObj(tm) => {
-                !self.is_marker(t) && !self.foreign.contains_key(&tm)
-            }
-            _ => false,
-        }
+        matches!(
+            self.toks[t as usize],
+            TokKind::Obj(..) | TokKind::ClassObj(_)
+        )
     }
 
     /// What Array `t`'s iteration reads at a hole: `undefined` once `t`
@@ -1175,7 +1276,7 @@ impl Model {
                 key: crate::summary::packet::FieldPort::Hole,
             });
         }
-        self.nodes[n as usize].frame = self.fam_home(t);
+        self.nodes[n as usize].frame = 0;
         self.holes.insert(t, n);
         let born_dense = match self.toks[t as usize] {
             TokKind::Obj(tm, _) => {
@@ -1185,7 +1286,7 @@ impl Model {
                         hole_free: true,
                         ..
                     }
-                ) && !self.foreign.contains_key(&tm)
+                )
             }
             _ => false,
         };
@@ -1220,23 +1321,9 @@ impl Model {
             });
         }
         self.nodes[n as usize].obs = self.obs_toks.contains(&t);
-        self.nodes[n as usize].frame = self.fam_home(t);
-        let marker = self.is_marker(t);
-        self.nodes[n as usize].set_of_marker(marker);
+        self.nodes[n as usize].frame = 0;
         self.all_fields.insert(t, n);
         self.rel(|| format!("allfields {n} {t}"));
-        // DECISIONS 241: every key the units stored, read under any key.
-        if let Some(j) = self.joined_of(t) {
-            for (_, v) in j.keys {
-                self.edge(v, n);
-            }
-        }
-        // A path marker read under a computed key: its `[]` step
-        // (DECISIONS 158).
-        if self.is_path_marker(t) {
-            let s = self.path_step_of(t, None);
-            self.add_tok(n, s);
-        }
         n
     }
 
@@ -1279,7 +1366,7 @@ impl Model {
             });
         }
         self.nodes[n as usize].obs = self.obs_toks.contains(&t);
-        self.nodes[n as usize].frame = self.fam_home(t);
+        self.nodes[n as usize].frame = 0;
         self.num_fields.insert(t, n);
         // Rule W10-IDX: the global object's Number-key stores
         // (`builtins::global_num_field`).
@@ -1306,10 +1393,9 @@ impl Model {
     /// reads and writes in its any-key field (`field_any`): an Array, an
     /// arguments object, a collection, a box the runtime fills as an Array
     /// (`iterates_indices`), and the tokens that stand for any object
-    /// (⊤, a marker) or trap every key (a Proxy).
+    /// (⊤) or trap every key (a Proxy).
     pub(crate) fn elems_in_any(&self, t: Tok) -> bool {
         t == TOP
-            || self.is_marker(t)
             || self.is_elem_array(t)
             || match self.toks[t as usize] {
                 TokKind::Proxy(_) => true,
@@ -1342,6 +1428,40 @@ impl Model {
         self.edge(own, n);
         let region = self.thrown;
         self.plain_key(t, ChainAct::Load(n, region));
+        n
+    }
+
+    /// Rule R-GET-ABSENT: what a builtin reads from `t` by Get(O, k) for an
+    /// index `k` below the length it read at its entry, with no HasProperty
+    /// test before it (ECMA-262 23.1.3.9-12 FindViaPredicate, 23.1.3.33/35/39
+    /// toReversed/toSpliced/with, 23.1.3.34 toSorted): the elements, and
+    /// `undefined` where the index is absent when the Get runs. An Array of
+    /// this unit lacks an index below that length only at a hole (`hole`)
+    /// or once it was shortened after the length was read
+    /// (`arr_grow_only`; a later shrink adds it, `arr_len_top`), the facts a
+    /// program read `a[i]` below a tested length uses (`kept_reads`). An
+    /// integer-indexed exotic object has every index below its length
+    /// (10.4.5.15). Any other receiver may lack any index.
+    pub(crate) fn index_get(&mut self, t: Tok) -> NodeId {
+        if let Some(&n) = self.index_gets.get(&t) {
+            return n;
+        }
+        let elems = self.array_like_elems(t);
+        let n = self.node_l("index-get");
+        self.index_gets.insert(t, n);
+        self.edge(elems, n);
+        if self.no_absent_sabotage {
+            return n;
+        }
+        if t != TOP && self.is_arr(t) {
+            let h = self.hole(t);
+            self.edge(h, n);
+            if !self.arr_grow_only(t) {
+                self.add_prim(n, prim::UNDEF);
+            }
+        } else if !self.typed_array_elements(t) {
+            self.add_prim(n, prim::UNDEF);
+        }
         n
     }
 
@@ -1401,6 +1521,14 @@ impl Model {
                 let from = self.index_slot(src, i);
                 self.edge(from, s);
             }
+            // Rule R-SPREAD-REST: and what each spread call that binds `t`
+            // by position gives index `i`.
+            self.rest_spread_slot_born(t, i);
+            // Rules R-SLICE-POS, R-CONCAT-POS: and what each copy into `t`
+            // gives index `i`.
+            self.index_copy_slot_born(t, i);
+            // Rule R-IDX-SELF: and what each `a[i] = f(a[i])` gives it.
+            self.idx_self_slot_born(t, i);
         }
         s
     }
@@ -1490,13 +1618,18 @@ impl Model {
         if self.litpos_off {
             return None;
         }
-        let s = &self.atoms[a as usize];
-        let i = s
-            .parse::<u32>()
-            .ok()
-            .filter(|i| *i != u32::MAX && i.to_string() == *s)?;
+        let i = self.index_text(a)?;
         let slot = *self.internal_atoms.get(&format!("[[Index{i}]]"))?;
         self.fields.get(&(t, slot)).copied()
+    }
+
+    /// The array index the name `a` spells (ECMA-262 6.1.7: a canonical
+    /// numeric String below 2^32 - 1).
+    fn index_text(&self, a: Atom) -> Option<u32> {
+        let s = &self.atoms[a as usize];
+        s.parse::<u32>()
+            .ok()
+            .filter(|i| *i != u32::MAX && i.to_string() == *s)
     }
 
     /// The index of slot atom `a` (`[[Index i]]`).
@@ -1713,7 +1846,7 @@ impl Model {
         let i = self.num_literal_index(key)?;
         // Rule M7: an `exec` record waiting for its RegExp's pattern: the
         // slot, which the decided pattern fills (`exec_attach`).
-        if self.is_index_exact(obj) || self.regexp_pending_recs.contains(&obj) {
+        if self.is_index_born(obj) || self.regexp_pending_recs.contains(&obj) {
             return Some(self.index_slot(obj, i));
         }
         let a = self.internal_atom(&format!("[[Index{i}]]"));
@@ -1747,14 +1880,14 @@ impl Model {
         let n = self.node_named("NUMLIT", || format!("NUMLIT{i}"));
         let nd = &mut self.nodes[n as usize];
         nd.set_ruled(true);
-        nd.range = crate::model::Iv::literal(i as f64);
+        nd.set_range(crate::model::Iv::literal(i as f64));
         self.add_prim(n, prim::NUM);
         n
     }
 
     pub(crate) fn num_literal_index(&self, key: NodeId) -> Option<u32> {
         let k = &self.nodes[key as usize];
-        let (lo, hi) = (k.range.lo, k.range.hi);
+        let (lo, hi) = (k.range().lo, k.range().hi);
         (self.labels[key as usize] == "NUMLIT" && lo == hi && (0..=u32::MAX as i64).contains(&lo))
             .then_some(lo as u32)
     }

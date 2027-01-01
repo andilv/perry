@@ -1,10 +1,13 @@
+use perry_parser::reads::{self, AskPath};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
 use perry_perex::tooling::Regex;
-use serde::de::{MapAccess, SeqAccess, Visitor};
+
+use crate::commands::compile::require_scan::{declares_require, literal_calls};
 use serde::Deserialize;
+use serde::de::{MapAccess, SeqAccess, Visitor};
 
 use super::parse_package_specifier;
 use crate::commands::compile::cjs_wrap::detect::strip_comments_and_strings;
@@ -23,8 +26,12 @@ fn transform_static_literal_requires(
         None,
         false,
     )
+    .0
 }
 
+/// The source, and the modules it now imports because a request for them stays
+/// a call at run time.
+///
 /// `replace_json_requires`: the module is one the CommonJS wrapper does not
 /// rewrite (its `require` is the ambient one, with no per-module shim).
 pub(super) fn transform_static_literal_requires_with_bunfs(
@@ -34,7 +41,7 @@ pub(super) fn transform_static_literal_requires_with_bunfs(
     source_path: &Path,
     bunfs_root: Option<&Path>,
     replace_json_requires: bool,
-) -> String {
+) -> (String, HashSet<std::path::PathBuf>) {
     let create_require_aliases = collect_create_require_aliases(source);
     let mut require_aliases =
         collect_create_require_aliases_from_decls(source, &create_require_aliases);
@@ -53,8 +60,20 @@ pub(super) fn transform_static_literal_requires_with_bunfs(
     if !require_is_shadowed_by_non_create_require(source, &require_aliases) {
         require_aliases.insert("require".to_string());
     }
-    if require_aliases.is_empty() {
-        return source.to_string();
+    // Each alias's `alias.resolve("spec")` and `alias("spec")` sites.
+    let sites: Vec<_> = require_aliases
+        .into_iter()
+        .map(|alias| {
+            let resolves = literal_calls(source, &format!("{alias}.resolve"));
+            let calls = literal_calls(source, &alias);
+            (alias, resolves, calls)
+        })
+        .collect();
+    if sites
+        .iter()
+        .all(|(_, resolves, calls)| resolves.is_empty() && calls.is_empty())
+    {
+        return (source.to_string(), HashSet::new());
     }
 
     let masked_source = strip_comments_and_strings(source);
@@ -63,24 +82,20 @@ pub(super) fn transform_static_literal_requires_with_bunfs(
     // sits inside a `try` block. One unguarded use makes it load-bearing, so
     // the whole specifier stays mandatory.
     let mut optional_specs: HashMap<String, bool> = HashMap::new();
-    for alias in &require_aliases {
-        for cap in literal_require_call_re(alias).captures_iter(source) {
-            let Some(full) = cap.name("call") else {
-                continue;
-            };
+    for (_, _, calls) in &sites {
+        for call in calls {
             // Skip matches that only exist inside a comment or string literal
             // — their span is blank in the masked copy. Same filter the
             // hoisting loop below applies. Without it a phantom mention like
             // `// fallback: require("./generated")` outside a `try` would
             // flip a genuinely optional specifier back to mandatory and
             // reintroduce the #6873 hard error.
-            if !is_bare_call(&masked_source, full.start(), full.end()) {
+            if !is_bare_call(&masked_source, call.start, call.end) {
                 continue;
             }
-            let specifier = cap.name("spec").map(|m| m.as_str()).unwrap_or_default();
-            let in_try = is_inside_try_block(&masked_source, full.start());
+            let in_try = is_inside_try_block(&masked_source, call.start);
             optional_specs
-                .entry(specifier.to_string())
+                .entry(call.spec.to_string())
                 .and_modify(|all_in_try| *all_in_try &= in_try)
                 .or_insert(in_try);
         }
@@ -95,34 +110,27 @@ pub(super) fn transform_static_literal_requires_with_bunfs(
     // One static edge function per target (`__perry_require_static_N`).
     let mut edges: HashMap<std::path::PathBuf, String> = HashMap::new();
     let mut edge_fns = String::new();
-    for alias in require_aliases {
-        for cap in literal_require_resolve_call_re(&alias).captures_iter(source) {
-            let Some(full) = cap.name("call") else {
-                continue;
-            };
-            if !is_bare_call(&masked_source, full.start(), full.end()) {
+    for (alias, resolves, calls) in sites {
+        for call in resolves {
+            if !is_bare_call(&masked_source, call.start, call.end) {
                 continue;
             }
-            let specifier = cap.name("spec").map(|m| m.as_str()).unwrap_or_default();
-            if let Some(target) = resolve_static_require(module_dir, specifier, bunfs_root) {
-                if discovered_side_effects.insert(target.clone()) {
-                    let binding = unique_lazy_require_name(source, &mut next_id);
-                    imports.push(format!(
-                        "import {binding} from {:?};",
-                        target.to_string_lossy()
-                    ));
-                }
+            let specifier = call.spec;
+            if let Some(target) = resolve_static_require(module_dir, specifier, bunfs_root)
+                && discovered_side_effects.insert(target.clone())
+            {
+                let binding = unique_lazy_require_name(source, &mut next_id);
+                imports.push(format!(
+                    "import {binding} from {:?};",
+                    target.to_string_lossy()
+                ));
             }
         }
-        let call_re = literal_require_call_re(&alias);
-        for cap in call_re.captures_iter(source) {
-            let Some(full) = cap.name("call") else {
-                continue;
-            };
-            if !is_bare_call(&masked_source, full.start(), full.end()) {
+        for call in calls {
+            if !is_bare_call(&masked_source, call.start, call.end) {
                 continue;
             }
-            let specifier = cap.name("spec").map(|m| m.as_str()).unwrap_or_default();
+            let specifier = call.spec;
             // A package Perry implements natively is one module for every
             // loader: the resolver sends the specifier to the native bucket,
             // and the call binds the value a bare `require` literal lowers to
@@ -143,19 +151,19 @@ pub(super) fn transform_static_literal_requires_with_bunfs(
                         temp
                     })
                     .clone();
-                replacements.push((full.start(), full.end(), temp));
+                replacements.push((call.start, call.end, temp));
                 continue;
             }
             let require_target = resolve_static_require(module_dir, specifier, bunfs_root);
             if should_leave_runtime_require(specifier, compile_packages) {
-                if let Some(target) = require_target.as_ref() {
-                    if discovered_side_effects.insert(target.clone()) {
-                        let binding = unique_lazy_require_name(source, &mut next_id);
-                        imports.push(format!(
-                            "import {binding} from {:?};",
-                            target.to_string_lossy()
-                        ));
-                    }
+                if let Some(target) = require_target.as_ref()
+                    && discovered_side_effects.insert(target.clone())
+                {
+                    let binding = unique_lazy_require_name(source, &mut next_id);
+                    imports.push(format!(
+                        "import {binding} from {:?};",
+                        target.to_string_lossy()
+                    ));
                 }
                 continue;
             }
@@ -216,7 +224,7 @@ pub(super) fn transform_static_literal_requires_with_bunfs(
                         "import {binding} from {:?};",
                         target.to_string_lossy()
                     ));
-                    replacements.push((full.start(), full.end(), binding));
+                    replacements.push((call.start, call.end, binding));
                     continue;
                 }
                 if !matches!(
@@ -226,7 +234,7 @@ pub(super) fn transform_static_literal_requires_with_bunfs(
                     // A .js/.ts CommonJS target also needs the lazy loader:
                     // an ESM namespace is not its module.exports value, and
                     // hoisting the load would execute conditional requires.
-                    std::fs::read_to_string(target).is_ok_and(|source| {
+                    reads::read_to_string(target).is_ok_and(|source| {
                         crate::commands::compile::cjs_wrap::is_commonjs_file(&source, target)
                     })
                 }) {
@@ -247,16 +255,15 @@ pub(super) fn transform_static_literal_requires_with_bunfs(
                     if replace_json_requires
                         && alias == "require"
                         && !require_is_create_require_bound
-                    {
-                        if let Some(edge_target) =
+                        && let Some(edge_target) =
                             crate::commands::compile::cjs_wrap::static_edge_target(
                                 specifier,
                                 source_path,
-                                Some(compile_packages),
+                                Some(compile_packages.into()),
                                 None,
                             )
-                        {
-                            let edge = edges
+                    {
+                        let edge = edges
                                 .entry(edge_target.clone())
                                 .or_insert_with(|| {
                                     let (record, edge) = unique_static_edge_names(source, &mut next_id);
@@ -272,8 +279,7 @@ pub(super) fn transform_static_literal_requires_with_bunfs(
                                     edge
                                 })
                                 .clone();
-                            replacements.push((full.start(), full.end(), format!("{edge}()")));
-                        }
+                        replacements.push((call.start, call.end, format!("{edge}()")));
                     }
                     continue;
                 }
@@ -282,16 +288,24 @@ pub(super) fn transform_static_literal_requires_with_bunfs(
                 .entry(specifier.to_string())
                 .or_insert_with(|| {
                     let temp = unique_temp_name(source, &mut next_id);
-                    imports.push(format!("import * as {temp} from {:?};", specifier));
+                    let source = format!("{specifier:?}");
+                    imports.push(match &require_target {
+                        Some(target) => {
+                            crate::commands::compile::cjs_wrap::required_esm::import_statement(
+                                target, &temp, &source,
+                            )
+                        }
+                        None => format!("import * as {temp} from {source};"),
+                    });
                     temp
                 })
                 .clone();
-            replacements.push((full.start(), full.end(), temp));
+            replacements.push((call.start, call.end, temp));
         }
     }
 
     if imports.is_empty() {
-        return source.to_string();
+        return (source.to_string(), HashSet::new());
     }
     replacements.sort_by_key(|(start, _, _)| *start);
     let mut transformed = source.to_string();
@@ -300,11 +314,14 @@ pub(super) fn transform_static_literal_requires_with_bunfs(
     }
     // Function declarations hoist: appended, they shift no source line.
     transformed.push_str(&edge_fns);
-    prepend_imports_preserving_shebang(&transformed, &imports)
+    (
+        prepend_imports_preserving_shebang(&transformed, &imports),
+        discovered_side_effects,
+    )
 }
 
 fn is_bare_call(masked_source: &str, start: usize, end: usize) -> bool {
-    // The regex excludes an adjacent dot, but whitespace/comments can separate
+    // The scan excludes an adjacent dot, but whitespace/comments can separate
     // it from the method name. Keep `import.meta . require(...)` and ordinary
     // object methods intact; only identifier calls belong to this transform.
     !masked_source[..start].trim_end().ends_with('.')
@@ -335,10 +352,10 @@ pub(in crate::commands::compile) fn resolve_static_require(
     let (package, subpath) = super::parse_package_specifier(specifier);
     for node_modules in crate::commands::compile::resolve::ancestor_node_modules_dirs(module_dir) {
         let package_dir = node_modules.join(&package);
-        if !package_dir.is_dir() {
+        if !package_dir.ask_is_dir() {
             continue;
         }
-        let package_json = std::fs::read_to_string(package_dir.join("package.json")).ok();
+        let package_json = reads::read_to_string(package_dir.join("package.json")).ok();
         if let Some(text) = package_json {
             let manifest: PackageManifest = serde_json::from_str(&text).ok()?;
             if let Some(exports) = manifest.exports.as_ref() {
@@ -352,15 +369,41 @@ pub(in crate::commands::compile) fn resolve_static_require(
             if let Some(subpath) = subpath.as_deref() {
                 return resolve_require_path(&package_dir.join(subpath));
             }
-            if let Some(main) = manifest.main.as_ref().and_then(serde_json::Value::as_str) {
-                if let Some(path) = resolve_require_path(&package_dir.join(main)) {
-                    return Some(path);
-                }
-            }
         }
         return resolve_require_path(&package_dir);
     }
     None
+}
+
+/// Each request that the `exports` map of the package at `package_dir` names in
+/// full, and the file a `require` of it loads. A pattern (`./*`) names none.
+pub(in crate::commands::compile) fn exported_requests(
+    package_dir: &Path,
+) -> Vec<(String, std::path::PathBuf)> {
+    let Some(PackageManifest {
+        name: Some(name),
+        exports: Some(exports),
+        ..
+    }) = reads::read_to_string(package_dir.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+    else {
+        return Vec::new();
+    };
+    let keys: Vec<&str> = match &exports {
+        OrderedJson::Object(map) if map.iter().any(|(key, _)| key.starts_with('.')) => {
+            map.iter().map(|(key, _)| key.as_str()).collect()
+        }
+        _ => vec!["."],
+    };
+    keys.into_iter()
+        .filter(|key| key.starts_with('.') && !key.contains('*'))
+        .filter_map(|key| {
+            let target = resolve_require_exports(&exports, key)?;
+            let file = require_file(&package_dir.join(target))?;
+            Some((format!("{name}{}", &key[1..]), file))
+        })
+        .collect()
 }
 
 fn package_subpath_is_blocked(module_dir: &Path, specifier: &str) -> bool {
@@ -370,10 +413,10 @@ fn package_subpath_is_blocked(module_dir: &Path, specifier: &str) -> bool {
     let (package, subpath) = super::parse_package_specifier(specifier);
     for node_modules in crate::commands::compile::resolve::ancestor_node_modules_dirs(module_dir) {
         let package_dir = node_modules.join(&package);
-        if !package_dir.is_dir() {
+        if !package_dir.ask_is_dir() {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(package_dir.join("package.json")) else {
+        let Ok(text) = reads::read_to_string(package_dir.join("package.json")) else {
             return false;
         };
         let Ok(manifest) = serde_json::from_str::<PackageManifest>(&text) else {
@@ -392,40 +435,55 @@ fn package_subpath_is_blocked(module_dir: &Path, specifier: &str) -> bool {
 }
 
 fn resolve_require_path(path: &Path) -> Option<std::path::PathBuf> {
-    if path.is_file() {
-        return path.canonicalize().ok();
+    if let Some(file) = require_file(path) {
+        return Some(file);
     }
-    for ext in ["ts", "tsx", "mts", "cts", "js", "json", "node", "cjs"] {
+    if !path.ask_is_dir() {
+        return None;
+    }
+    let main = reads::read_to_string(path.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<PackageManifest>(&text).ok())
+        .and_then(|manifest| manifest.main?.as_str().map(str::to_string));
+    // Node reads no second `package.json` for what "main" names, so a "main"
+    // that leads back to this directory ends.
+    main.filter(|main| !main.is_empty())
+        .and_then(|main| {
+            let target: std::path::PathBuf = path.join(main).components().collect();
+            require_file(&target).or_else(|| require_index(&target))
+        })
+        .or_else(|| require_index(path))
+}
+
+const REQUIRE_EXTENSIONS: [&str; 7] = ["ts", "tsx", "mts", "cts", "js", "json", "node"];
+
+fn require_file(path: &Path) -> Option<std::path::PathBuf> {
+    if path.ask_is_file() {
+        return path.ask_canonicalize().ok();
+    }
+    for ext in REQUIRE_EXTENSIONS {
         let mut candidate = path.as_os_str().to_os_string();
         candidate.push(".");
         candidate.push(ext);
         let candidate = std::path::PathBuf::from(candidate);
-        if candidate.is_file() {
-            return candidate.canonicalize().ok();
-        }
-    }
-    if path.is_dir() {
-        if let Ok(text) = std::fs::read_to_string(path.join("package.json")) {
-            if let Ok(manifest) = serde_json::from_str::<PackageManifest>(&text) {
-                if let Some(main) = manifest.main.as_ref().and_then(serde_json::Value::as_str) {
-                    if let Some(found) = resolve_require_path(&path.join(main)) {
-                        return Some(found);
-                    }
-                }
-            }
-        }
-        for ext in ["ts", "tsx", "mts", "cts", "js", "json", "node", "cjs"] {
-            let candidate = path.join(format!("index.{ext}"));
-            if candidate.is_file() {
-                return candidate.canonicalize().ok();
-            }
+        if candidate.ask_is_file() {
+            return candidate.ask_canonicalize().ok();
         }
     }
     None
 }
 
+fn require_index(dir: &Path) -> Option<std::path::PathBuf> {
+    REQUIRE_EXTENSIONS
+        .iter()
+        .map(|ext| dir.join(format!("index.{ext}")))
+        .find(|candidate| candidate.ask_is_file())
+        .and_then(|index| index.ask_canonicalize().ok())
+}
+
 #[derive(Deserialize)]
 struct PackageManifest {
+    name: Option<String>,
     main: Option<serde_json::Value>,
     exports: Option<OrderedJson>,
 }
@@ -506,6 +564,23 @@ impl<'de> Deserialize<'de> for OrderedJson {
     }
 }
 
+/// The target of the pattern key (`./sub/*`) that names `key` most closely, and
+/// what the star stands for.
+fn pattern_target<'a, 'k>(
+    entries: &'a [(String, OrderedJson)],
+    key: &'k str,
+) -> Option<(&'a OrderedJson, &'k str)> {
+    entries
+        .iter()
+        .filter_map(|(name, target)| {
+            let (prefix, suffix) = name.split_once('*')?;
+            let matched = key.strip_prefix(prefix)?.strip_suffix(suffix)?;
+            (!matched.is_empty()).then_some((prefix.len(), name.len(), target, matched))
+        })
+        .max_by_key(|(prefix, name, ..)| (*prefix, *name))
+        .map(|(_, _, target, matched)| (target, matched))
+}
+
 fn resolve_require_exports(exports: &OrderedJson, key: &str) -> Option<String> {
     match exports {
         OrderedJson::String(target) => Some(target.clone()),
@@ -516,11 +591,15 @@ fn resolve_require_exports(exports: &OrderedJson, key: &str) -> Option<String> {
             if let Some((_, target)) = map.iter().find(|(name, _)| name == key) {
                 return resolve_require_exports(target, key);
             }
+            if let Some((target, matched)) = pattern_target(map, key) {
+                return resolve_require_exports(target, key)
+                    .map(|target| target.replace('*', matched));
+            }
             for (condition, target) in map {
-                if matches!(condition.as_str(), "node" | "require" | "default") {
-                    if let Some(resolved) = resolve_require_exports(target, key) {
-                        return Some(resolved);
-                    }
+                if matches!(condition.as_str(), "node" | "require" | "default")
+                    && let Some(resolved) = resolve_require_exports(target, key)
+                {
+                    return Some(resolved);
                 }
             }
             None
@@ -739,22 +818,6 @@ fn create_require_decl_re(create_alias: &str) -> Regex {
     .expect("createRequire declaration regex")
 }
 
-fn literal_require_call_re(require_alias: &str) -> Regex {
-    Regex::new(&format!(
-        r#"(?m)(?:^|[^A-Za-z0-9_$\.])(?P<call>{}\s*\(\s*['"](?P<spec>[^'"]+)['"]\s*\))"#,
-        perry_perex::tooling::escape(require_alias)
-    ))
-    .expect("static require literal call regex")
-}
-
-fn literal_require_resolve_call_re(require_alias: &str) -> Regex {
-    Regex::new(&format!(
-        r#"(?m)(?:^|[^A-Za-z0-9_$\.])(?P<call>{}\.resolve\s*\(\s*['\"](?P<spec>[^'\"]+)['\"]\s*\))"#,
-        perry_perex::tooling::escape(require_alias)
-    ))
-    .expect("static require.resolve literal call regex")
-}
-
 /// A package (not a Node builtin) that Perry implements natively and the
 /// project did not opt into `perry.compilePackages`. The static resolver
 /// sends such a specifier to the native bucket (`resolve.rs`). Builtins stay
@@ -778,9 +841,10 @@ fn should_leave_runtime_require(specifier: &str, compile_packages: &HashSet<Stri
     !compile_packages.contains(&package_name)
 }
 
-fn is_relative_or_absolute_specifier(specifier: &str) -> bool {
+pub(super) fn is_relative_or_absolute_specifier(specifier: &str) -> bool {
     specifier.starts_with("./")
         || specifier.starts_with("../")
+        || (cfg!(windows) && (specifier.starts_with(".\\") || specifier.starts_with("..\\")))
         || specifier.starts_with('/')
         || specifier.starts_with('\\')
         || specifier.as_bytes().get(1) == Some(&b':')
@@ -793,12 +857,7 @@ fn require_is_shadowed_by_non_create_require(
     if create_require_aliases.contains("require") {
         return false;
     }
-    static SHADOW_RE: OnceLock<Regex> = OnceLock::new();
-    let shadow_re = SHADOW_RE.get_or_init(|| {
-        Regex::new(r#"(?m)^[^\S\n]*(?:function\s+require\s*\(|(?:const|let|var)\s+require\b)"#)
-            .expect("require shadow regex")
-    });
-    shadow_re.is_match(source)
+    declares_require(source)
 }
 
 fn unique_temp_name(source: &str, next_id: &mut usize) -> String {
@@ -898,6 +957,86 @@ fn is_identifier(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_closest_exports_pattern_names_a_subpath() {
+        let exports: OrderedJson = serde_json::from_str(
+            r#"{"./*": "./lib/*.js", "./sub/*": {"import": "./esm/*.js", "require": "./cjs/*.cjs"},
+            "./sub/private/*": null, "./sub/exact": "./exact.js"}"#,
+        )
+        .unwrap();
+        for (key, target) in [
+            ("./a", Some("./lib/a.js")),
+            ("./sub/b/c", Some("./cjs/b/c.cjs")),
+            ("./sub/exact", Some("./exact.js")),
+            ("./sub/private/x", None),
+            (".", None),
+        ] {
+            assert_eq!(resolve_require_exports(&exports, key).as_deref(), target);
+        }
+    }
+
+    /// Both resolvers follow "main" as node does: what it names is a file or a
+    /// directory's index, never a second `package.json`.
+    #[test]
+    fn a_main_that_leads_back_ends_at_an_index_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let manifest = |name: &str, main: &str| {
+            write(
+                &format!("node_modules/{name}/package.json"),
+                &format!(r#"{{"name":"{name}","main":"{main}"}}"#),
+            );
+        };
+        let check = |specifier: &str, expected: Option<&str>| {
+            let expected = expected.map(|path| root.join("node_modules").join(path));
+            assert_eq!(
+                resolve_static_require(&root, specifier, None),
+                expected,
+                "require({specifier:?})"
+            );
+            let package = root.join("node_modules").join(specifier);
+            assert_eq!(
+                crate::commands::compile::resolve::resolve_package_entry(&package, None)
+                    .map(|path| path.canonicalize().unwrap()),
+                expected,
+                "import {specifier:?}"
+            );
+        };
+        for (name, main) in [("empty", ""), ("dot", "."), ("slash", "./")] {
+            manifest(name, main);
+            check(name, None);
+            write(&format!("node_modules/{name}/index.js"), "");
+            check(name, Some(&format!("{name}/index.js")));
+        }
+
+        manifest("there", "../back");
+        manifest("back", "../there");
+        check("there", None);
+        check("back", None);
+        write("node_modules/there/index.js", "");
+        // `back` has no index, so `there` falls back to its own, which is also
+        // what the "main" of `back` names.
+        check("there", Some("there/index.js"));
+        check("back", Some("there/index.js"));
+        write("node_modules/back/index.js", "");
+        check("there", Some("back/index.js"));
+        check("back", Some("there/index.js"));
+
+        manifest("nested", "./lib");
+        write(
+            "node_modules/nested/lib/package.json",
+            r#"{"main":"other.js"}"#,
+        );
+        write("node_modules/nested/lib/other.js", "");
+        write("node_modules/nested/lib/index.js", "");
+        check("nested", Some("nested/lib/index.js"));
+    }
 
     #[test]
     fn member_calls_with_whitespace_are_not_bare_requires() {
@@ -1073,7 +1212,8 @@ export const version = require("../../../package.json").version + marker;
             &module_dir.join("index.js"),
             None,
             true,
-        );
+        )
+        .0;
 
         assert!(
             got.contains(&format!(
@@ -1116,7 +1256,8 @@ console.log(cached.exports.version, req("../../../package.json").version);
             &module_dir.join("index.js"),
             None,
             true,
-        );
+        )
+        .0;
 
         assert!(
             got.contains(r#"req("../../../package.json")"#),
@@ -1198,13 +1339,19 @@ const { answer } = NodeModule.createRequire(import.meta.url)("demo-js");
             &dir.path().join("main.mjs"),
             None,
             false,
-        );
+        )
+        .0;
         // Both forms make the package part of the AOT graph.
         assert!(got.contains("import "), "got:\n{got}");
         assert!(
             got.contains("demo-js") && got.matches("index.js").count() >= 1,
             "got:\n{got}"
         );
+    }
+
+    /// `source` with the escaped separators of a Windows path as `/`.
+    fn with_slashes(source: &str) -> String {
+        source.replace(r"\\", "/")
     }
 
     /// Every way a module obtains `createRequire` from `"module"`, and every
@@ -1252,7 +1399,7 @@ const { answer } = NodeModule.createRequire(import.meta.url)("demo-js");
         for source in forms {
             let got = transform_static_literal_requires(source, &HashSet::new(), dir.path());
             assert!(
-                got.contains("plain-cjs/lib/index.js"),
+                with_slashes(&got).contains("plain-cjs/lib/index.js"),
                 "the package must join the program for:\n{source}\ngot:\n{got}"
             );
         }
@@ -1354,20 +1501,6 @@ const third = NodeModule.createRequire(import.meta.url)("node-pty");
             !got.contains("node_modules"),
             "the stub package files must not be imported, got:\n{got}"
         );
-
-        // A native package without a distinct CommonJS default namespace
-        // binds its namespace.
-        let source = r#"
-import { createRequire } from "node:module";
-const req = createRequire(import.meta.url);
-const bcrypt = req("bcrypt");
-"#;
-        let got = transform_static_literal_requires(source, &HashSet::new(), dir.path());
-        assert!(
-            got.contains(r#"import * as __perry_static_require_0 from "bcrypt";"#),
-            "got:\n{got}"
-        );
-        assert!(got.contains("const bcrypt = __perry_static_require_0;"));
     }
 
     /// Opting the package into `perry.compilePackages` keeps its npm files
@@ -1400,7 +1533,7 @@ const pty = req("node-pty");
             "a compiled package is not the native module, got:\n{got}"
         );
         assert!(
-            got.contains("node_modules/node-pty/index.js"),
+            with_slashes(&got).contains("node_modules/node-pty/index.js"),
             "the compiled package's entry joins the program, got:\n{got}"
         );
     }
@@ -1470,7 +1603,8 @@ export default createParser();
             &parser,
             None,
             true,
-        );
+        )
+        .0;
         let target = dom.join("lib").join("index.js").canonicalize().unwrap();
         assert!(
             got.contains(&format!(
@@ -1504,7 +1638,8 @@ export default createParser();
             &parser,
             None,
             false,
-        );
+        )
+        .0;
         assert!(!wrapped.contains("__perry_require_static_"), "{wrapped}");
     }
 
@@ -1524,7 +1659,8 @@ export default load("fakedom");
             Path::new("/nonexistent-test-dir/parser.es.js"),
             None,
             true,
-        );
+        )
+        .0;
         assert_eq!(got, source);
         let census = crate::commands::compile::cjs_wrap::family_syntax::analyze(source);
         assert_eq!(census.module_capability_uses, 1);

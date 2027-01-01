@@ -124,6 +124,8 @@ fn a64_family(reg: &str) -> Option<String> {
 }
 const X86_IMPLICIT: &[&str] = &["rax", "rcx", "rdx", "rsi", "rdi", "r11"];
 const X86_CALLER_SAVED: &[&str] = &["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"];
+/// Caller-saved in the System V ABI, callee-saved in that of Windows.
+const WIN64_CALLEE_SAVED: &[&str] = &["rsi", "rdi"];
 const ARG_REGS: &[&str] = &[
     "rdi", "rsi", "rdx", "rcx", "r8", "r9", "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8",
 ];
@@ -145,13 +147,17 @@ fn writes(ins: &Insn, reg: &str, arch: Arch) -> bool {
             &[
                 "mul", "div", "imul", "idiv", "cqto", "cqo", "cltd", "cltq", "cwtl", "cpuid",
                 "rdtsc", "rdtscp", "syscall", "rep", "movs", "stos", "lods", "scas", "cmps",
-                "xgetbv", "rdrand", "rdseed", "xchg", "cmpxchg", "xadd",
+                "xgetbv", "rdrand", "rdseed",
             ],
         ) && X86_IMPLICIT.contains(&reg)
         {
             return true;
         }
         if starts(mn, &["xchg", "cmpxchg", "xadd"]) {
+            // Beside its operands `cmpxchg` writes `rax`, and `cmpxchg16b` also `rdx`.
+            if mn.starts_with("cmpxchg") && ["rax", "rdx"].contains(&reg) {
+                return true;
+            }
             let no_mem = rx!(r"\([^)]*\)").replace_all(ops, "");
             return rx!(REGEX_REG)
                 .captures_iter(&no_mem)
@@ -235,6 +241,39 @@ fn writes(ins: &Insn, reg: &str, arch: Arch) -> bool {
             .any(|r| a64_family(r).as_deref() == Some(reg))
     }
 }
+/// `cl` keeps the places of a switch relative to the image: `leaq __ImageBase, %b;
+/// movl $LN(%b,%i,4), %t; addq %b, %t`. `$LN` is a label inside the function, so the
+/// table is the function's own and no table of callbacks.
+fn msvc_table(window: &[Insn], entry: &Insn) -> bool {
+    let names = |w: &Insn, name: &str| w.relocs.iter().any(|(_, t)| t.starts_with(name));
+    entry.mn == "movl"
+        && rx!(r"^(?:0x0)?\(%r\w+,%r\w+,4\), %\w+$").is_match(&entry.ops)
+        && names(entry, "$LN")
+        && window
+            .iter()
+            .any(|w| w.mn.starts_with("lea") && names(w, "__ImageBase"))
+}
+/// The load of the table entry whose sum with the base is the last write of `target`.
+/// A case that loads `target` again and jumps to it calls what it loaded.
+fn summed_entry<'a>(window: &'a [Insn], target: &str) -> Option<&'a Insn> {
+    let last_write = |insns: &'a [Insn], reg: &str| {
+        insns.iter().rposition(|w| {
+            // `writes` takes `movslq` for a string `movs`, which writes more registers.
+            writes(w, reg, Arch::X86) && (w.mn != "movslq" || w.ops.ends_with(&format!("%{reg}")))
+        })
+    };
+    let sum = last_write(window, target.strip_prefix('%')?)?;
+    let add = &window[sum];
+    let c = rx!(r"^%(r\w+), %(r\w+)$").captures(&add.ops)?;
+    if !add.mn.starts_with("add") {
+        return None;
+    }
+    // The sum may be in the register of the base or in that of the entry.
+    [&c[1], &c[2]].into_iter().find_map(|reg| {
+        let load = &window[last_write(&window[..sum], reg)?];
+        load.ops.contains(",4)").then_some(load)
+    })
+}
 fn switch(insns: &[Insn], i: usize, arch: Arch) -> bool {
     let window = &insns[i.saturating_sub(8)..i];
     let ops = &insns[i].ops;
@@ -243,19 +282,29 @@ fn switch(insns: &[Insn], i: usize, arch: Arch) -> bool {
             return window.iter().any(|w| w.mn.starts_with("lea"));
         }
         let target = ops.trim_start_matches('*').trim();
-        window
-            .iter()
-            .any(|w| w.mn.starts_with("add") && w.ops.ends_with(target))
-            && window
-                .iter()
-                .any(|w| w.mn.starts_with("movslq") && w.ops.contains(",4)"))
+        summed_entry(window, target)
+            .is_some_and(|entry| entry.mn.starts_with("movslq") || msvc_table(window, entry))
     } else {
         let reg = ops.split(',').next().unwrap().trim();
         let prefix = format!("{reg},");
-        window.iter().any(|w| {
+        // A table of bytes or halfwords holds word distances. A table of words
+        // holds byte distances: `ldrsw d, [table, index, lsl #2]`, `add r, r, d`.
+        let wide = |k: usize| {
+            let last = !window[k + 1..].iter().any(|w| writes(w, reg, arch));
+            let ops = &window[k].ops;
+            last && ops
+                .strip_prefix(&format!("{reg}, {reg}, "))
+                .is_some_and(|d| {
+                    let load = format!("{d}, [");
+                    window.iter().any(|l| {
+                        l.mn == "ldrsw" && l.ops.starts_with(&load) && l.ops.ends_with(", lsl #2]")
+                    })
+                })
+        };
+        window.iter().enumerate().any(|(k, w)| {
             w.mn == "add"
                 && w.ops.starts_with(&prefix)
-                && (w.ops.contains("sxtw #2") || w.ops.contains("lsl #2"))
+                && (w.ops.contains("sxtw #2") || w.ops.contains("lsl #2") || wide(k))
         }) && window
             .iter()
             .any(|w| w.mn == "adr" && w.ops.starts_with(&prefix))
@@ -337,6 +386,7 @@ fn flow(ins: &Insn, arch: Arch) -> (Flow, Option<u64>) {
 }
 struct Cfg<'a> {
     insns: &'a [Insn],
+    fmt: Format,
     starts: Vec<usize>,
     block_of: Vec<usize>,
     pred: Vec<BTreeSet<usize>>,
@@ -364,7 +414,7 @@ fn join_pin(sym: &mut Option<String>, g: Pin) -> Result<bool, ()> {
 impl<'a> Cfg<'a> {
     #[cfg(test)]
     fn new(insns: &'a [Insn], arch: Arch, switch_at: &HashSet<usize>) -> Self {
-        Self::with_tables(insns, arch, switch_at, &HashMap::new())
+        Self::with_tables(insns, arch, Format::Elf, switch_at, &HashMap::new())
     }
     /// The CFG with each switch in `tables` (switch index -> the instruction
     /// indices its jump table names) jumping to exactly those targets. A
@@ -372,6 +422,7 @@ impl<'a> Cfg<'a> {
     fn with_tables(
         insns: &'a [Insn],
         arch: Arch,
+        fmt: Format,
         switch_at: &HashSet<usize>,
         tables: &HashMap<usize, Vec<usize>>,
     ) -> Self {
@@ -420,10 +471,10 @@ impl<'a> Cfg<'a> {
             if [Flow::None, Flow::Call, Flow::Cond].contains(&kind) && b + 1 < starts.len() {
                 pred[b + 1].insert(b);
             }
-            if [Flow::Cond, Flow::Jump].contains(&kind) {
-                if let Some(t) = tgt.and_then(|t| addr_ix.get(&t)) {
-                    pred[block_of[*t]].insert(b);
-                }
+            if [Flow::Cond, Flow::Jump].contains(&kind)
+                && let Some(t) = tgt.and_then(|t| addr_ix.get(&t))
+            {
+                pred[block_of[*t]].insert(b);
             }
         }
         for p in &mut pred {
@@ -431,6 +482,7 @@ impl<'a> Cfg<'a> {
         }
         Self {
             insns,
+            fmt,
             starts,
             block_of,
             pred,
@@ -445,6 +497,11 @@ impl<'a> Cfg<'a> {
             starts(&w.mn, &["nop", "data16", "xchg"])
                 && (!w.mn.starts_with("xchg") || w.ops == "%ax, %ax")
         })
+    }
+    fn call_keeps(&self, ins: &Insn, reg: &str, arch: Arch) -> bool {
+        self.fmt == Format::Coff
+            && WIN64_CALLEE_SAVED.contains(&reg)
+            && flow(ins, arch).0 == Flow::Call
     }
     /// The one GOT/TLVP symbol `reg` holds before instruction `i` on every
     /// path, or `None`.
@@ -473,7 +530,7 @@ impl<'a> Cfg<'a> {
             let mut found = false;
             for k in (self.starts[b]..upto).rev() {
                 let ins = &self.insns[k];
-                if !writes(ins, reg, arch) {
+                if !writes(ins, reg, arch) || self.call_keeps(ins, reg, arch) {
                     continue;
                 }
                 let mut g: Pin = if flow(ins, arch).0 == Flow::Call {
@@ -649,14 +706,13 @@ fn idiom(insns: &[Insn], i: usize, arch: Arch, fmt: Format) -> Option<&'static s
             if !["ldur", "ldr"].contains(&w.mn.as_str()) {
                 continue;
             }
-            if let Some(c) = rx!(r"^(x\d+), \[(x\d+), #0x17\]$").captures(&w.ops) {
-                if &c[1] == reg
-                    && near
-                        .iter()
-                        .any(|v| v.mn == "sub" && v.ops.ends_with(&format!(", {}, #0x1", &c[2])))
-                {
-                    return Some("io_error_drop");
-                }
+            if let Some(c) = rx!(r"^(x\d+), \[(x\d+), #0x17\]$").captures(&w.ops)
+                && &c[1] == reg
+                && near
+                    .iter()
+                    .any(|v| v.mn == "sub" && v.ops.ends_with(&format!(", {}, #0x1", &c[2])))
+            {
+                return Some("io_error_drop");
             }
         }
         if ins.mn.starts_with("bl")
@@ -798,7 +854,13 @@ pub(crate) fn analyze_node(node: &mut Node, insns: &[Insn], arch: Arch) {
             } else {
                 rx!(r"^\*%(\w+)$").captures(&ins.ops).and_then(|c| {
                     cfg.get_or_insert_with(|| {
-                        Cfg::with_tables(insns, arch, &switch_at, &switch_tables(insns, &switch_at))
+                        Cfg::with_tables(
+                            insns,
+                            arch,
+                            node.fmt,
+                            &switch_at,
+                            &switch_tables(insns, &switch_at),
+                        )
                     })
                     .pinned(i, &x86_family(&c[1]), arch, 0, false)
                 })
@@ -821,8 +883,25 @@ pub(crate) fn analyze_node(node: &mut Node, insns: &[Insn], arch: Arch) {
             }
         } else {
             if ["b", "bl"].contains(&mn) || starts(mn, &["b.", "cbz", "cbnz", "tbz", "tbnz"]) {
-                for (_, t) in &ins.relocs {
-                    node.calls.insert(node.fmt.norm(t));
+                for (kind, t) in &ins.relocs {
+                    if kind == "BRANCH26_X0_THUNK"
+                        && cfg
+                            .get_or_insert_with(|| {
+                                Cfg::with_tables(
+                                    insns,
+                                    arch,
+                                    node.fmt,
+                                    &switch_at,
+                                    &switch_tables(insns, &switch_at),
+                                )
+                            })
+                            .pinned(i, "x0", arch, 0, true)
+                            .is_some()
+                    {
+                        node.calls.insert("__tlv_get_addr".into());
+                    } else {
+                        node.calls.insert(node.fmt.norm(t));
+                    }
                 }
                 continue;
             }
@@ -835,7 +914,13 @@ pub(crate) fn analyze_node(node: &mut Node, insns: &[Insn], arch: Arch) {
             let reg = a64_family(ins.ops.split(',').next().unwrap().trim())
                 .unwrap_or_else(|| ins.ops.clone());
             let cfg = cfg.get_or_insert_with(|| {
-                Cfg::with_tables(insns, arch, &switch_at, &switch_tables(insns, &switch_at))
+                Cfg::with_tables(
+                    insns,
+                    arch,
+                    node.fmt,
+                    &switch_at,
+                    &switch_tables(insns, &switch_at),
+                )
             });
             if let Some(g) = cfg.pinned(i, &reg, arch, 0, false) {
                 node.calls.insert(node.fmt.norm(&g));
@@ -1057,6 +1142,52 @@ mod tests {
             assert_eq!(n.calls.contains("__tlv_get_addr"), !clobber);
         }
     }
+    /// A jump table of 32-bit distances. Twins: an entry that is a pointer
+    /// from memory, and a target loaded after the sum; both stay unknown.
+    #[test]
+    fn arm64_table_of_words_is_a_switch() {
+        for sabotage in [None, Some("entry"), Some("target")] {
+            let mut body = vec![
+                ("adrp", "x11, 0x0"),
+                ("add", "x11, x11, #0x0"),
+                ("adr", "x12, 0x8"),
+                match sabotage {
+                    Some("entry") => ("ldr", "x13, [x11, x10, lsl #3]"),
+                    _ => ("ldrsw", "x13, [x11, x10, lsl #2]"),
+                },
+                ("add", "x12, x12, x13"),
+            ];
+            if sabotage == Some("target") {
+                body.push(("ldr", "x12, [x0]"));
+            }
+            body.push(("br", "x12"));
+            let mut n = Node::new("fixture.o".into(), "__TEXT,__text".into(), 0, Format::MachO);
+            analyze_node(&mut n, &fixture(&body), Arch::Arm64);
+            assert_eq!(n.switches, usize::from(sabotage.is_none()));
+            assert_eq!(n.indirect_jmps, usize::from(sabotage.is_some()));
+        }
+    }
+    #[test]
+    fn outlined_dispatch_needs_a_live_descriptor_in_the_caller() {
+        for clobber in [false, true] {
+            let mut load = ins(0, "ldr", "x0, [x0]");
+            load.relocs
+                .push(("TLVP_LOAD_PAGEOFF12".into(), "_tls".into()));
+            let mut body = vec![load];
+            if clobber {
+                body.push(ins(4, "mov", "x0, x1"));
+            }
+            let mut call = ins(8, "bl", "0x8");
+            call.relocs
+                .push(("BRANCH26_X0_THUNK".into(), "_dispatch".into()));
+            body.push(call);
+            let mut n = Node::new("fixture.o".into(), "__TEXT,__text".into(), 0, Format::MachO);
+            analyze_node(&mut n, &body, Arch::Arm64);
+            assert_eq!(n.calls.contains("__tlv_get_addr"), !clobber);
+            assert_eq!(n.calls.contains("dispatch"), clobber);
+        }
+    }
+
     /// Addresses are the indices, so `jmp 0xN` targets instruction N.
     fn fixture(body: &[(&str, &str)]) -> Vec<Insn> {
         body.iter()
@@ -1143,6 +1274,99 @@ mod tests {
             assert!(n.calls.contains("memcpy"));
             let exact = table.as_deref() == Some(&[10][..]);
             assert_eq!(n.indirect_calls, usize::from(!exact), "{table:?}");
+        }
+    }
+    /// `give_back::release_next`: an import held in `rsi` around a loop that
+    /// calls it and tries to take a lock. Twins: the same code under the System V ABI, where the call
+    /// may change `rsi`, and one where the loop writes `rsi` itself.
+    #[test]
+    fn a_windows_call_keeps_an_import_in_rsi() {
+        for (fmt, last, known) in [
+            (Format::Coff, ("nop", ""), true),
+            (Format::Elf, ("nop", ""), false),
+            (Format::Coff, ("movq", "(%rbx), %rsi"), false),
+        ] {
+            let mut body = fixture(&[
+                ("movq", "(%rip), %rsi"),
+                ("callq", "*%rsi"),
+                ("cmpxchgb", "%dil, (%rip)"),
+                last,
+                ("jne", "0x1"),
+                ("retq", ""),
+            ]);
+            body[0]
+                .relocs
+                .push(("other".into(), "__imp_SwitchToThread".into()));
+            let mut n = Node::new("fixture.o".into(), ".text".into(), 0, fmt);
+            analyze_node(&mut n, &body, Arch::X86);
+            assert_eq!(
+                n.calls.contains("SwitchToThread"),
+                known,
+                "{fmt:?} {last:?}"
+            );
+            assert_eq!(n.indirect_calls, usize::from(!known), "{fmt:?} {last:?}");
+        }
+    }
+    /// A case of a `switch` that tail-calls a callback through the register of the
+    /// dispatch. Only the first jump goes through the table, in both of its forms.
+    #[test]
+    fn a_callback_in_a_case_is_no_second_switch() {
+        for (fmt, base, table, load) in [
+            (
+                Format::Coff,
+                "__ImageBase",
+                "$LN9",
+                ("movl", "(%rdx,%rax,4), %eax"),
+            ),
+            (
+                Format::Elf,
+                ".rodata",
+                "",
+                ("movslq", "(%rdx,%rax,4), %rax"),
+            ),
+        ] {
+            for callback in ["(%rcx), %rax", "0x8(%rcx), %rax"] {
+                let mut body = fixture(&[
+                    ("leaq", "(%rip), %rdx"),
+                    load,
+                    ("addq", "%rdx, %rax"),
+                    ("jmpq", "*%rax"),
+                    ("movq", callback),
+                    ("jmpq", "*%rax"),
+                ]);
+                body[0].relocs.push(("other".into(), base.into()));
+                if !table.is_empty() {
+                    body[1].relocs.push(("other".into(), table.into()));
+                }
+                let mut n = Node::new("fixture.o".into(), ".text".into(), 0, fmt);
+                analyze_node(&mut n, &body, Arch::X86);
+                assert_eq!(n.switches, 1, "{fmt:?} {callback}");
+                assert_eq!(n.indirect_jmps, 1, "{fmt:?} {callback}");
+            }
+        }
+    }
+    /// `ERR_getErrorString` of zstd as `cl` compiles it. Twins: a table that is
+    /// no label of the function, and a base that is not the image.
+    #[test]
+    fn a_table_of_image_offsets_is_a_switch() {
+        for (base, table, known) in [
+            ("__ImageBase", "$LN43", true),
+            ("__ImageBase", "callbacks", false),
+            ("callbacks", "$LN43", false),
+        ] {
+            let mut body = fixture(&[
+                ("leaq", "(%rip), %rdx"),
+                ("movzbl", "(%rdx,%rax), %eax"),
+                ("movl", "(%rdx,%rax,4), %ecx"),
+                ("addq", "%rdx, %rcx"),
+                ("jmpq", "*%rcx"),
+            ]);
+            body[0].relocs.push(("other".into(), base.into()));
+            body[2].relocs.push(("other".into(), table.into()));
+            let mut n = Node::new("fixture.o".into(), ".text".into(), 0, Format::Coff);
+            analyze_node(&mut n, &body, Arch::X86);
+            assert_eq!(n.switches, usize::from(known), "{base} {table}");
+            assert_eq!(n.indirect_jmps, usize::from(!known), "{base} {table}");
         }
     }
 }

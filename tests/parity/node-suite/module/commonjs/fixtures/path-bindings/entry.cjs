@@ -1,0 +1,26 @@
+exports.top = [typeof __dirname, typeof __filename, typeof(__dirname), typeof (__filename)];
+exports.choice = typeof __dirname !== "undefined" ? require("path").basename(__dirname) : "fallback";
+function f() { return typeof __filename; } exports.fn = f();
+exports.arrow = (() => (() => typeof __dirname)())();
+exports.param = ((__dirname) => typeof __dirname)(1);
+exports.local = (function () { const __filename = 5; return typeof __filename; })();
+exports.hoisted = (function () { const t = typeof __dirname; var __dirname; return t; })();
+exports.newFunction = new Function("return typeof __dirname + typeof __filename")();
+exports.indirectEval = (0, eval)("typeof __dirname");
+exports.method = { m() { return typeof __dirname; } }.m();
+class C { static s = typeof __filename; g() { return typeof __dirname; } } exports.cls = [C.s, new C().g()];
+exports.switched = (() => { switch (typeof __dirname) { case "string": return "node"; default: return "web"; } })();
+exports.global = [typeof globalThis.__dirname, "__dirname" in globalThis];
+exports.basename = require("path").basename(__filename);
+exports.inWith = (function () { with ({}) { return typeof __dirname; } })();
+exports.withOwn = (function () { with ({ __filename: 1 }) { return typeof __filename; } })();
+const evalSource = "typeof __dirname";
+const evalFactory = function (e) { return e(evalSource); };
+exports.evalFactory = evalFactory(eval);
+exports.environment = typeof process == "object" && typeof __filename != "undefined" ? "node" : "other";
+exports.bundled = (() => {
+  const modules = { 1: (module) => { module.exports = typeof __dirname !== "undefined" ? "here" : "none"; } };
+  const module = { exports: {} };
+  modules[1](module);
+  return module.exports;
+})();

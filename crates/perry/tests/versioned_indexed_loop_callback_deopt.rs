@@ -3,6 +3,9 @@
 //! must mark the current loop for an exact once-only resume before any
 //! observable fallback.
 
+#[path = "support/gc_stress.rs"]
+mod gc_stress;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Once;
@@ -16,8 +19,8 @@ const GC_ENV_OVERRIDES: &[&str] = &[
     "PERRY_GC_SCAVENGE_NURSERY_MB",
     "PERRY_GC_MOVING_SAFEPOINT",
     "PERRY_GC_MOVING_LOOP_POLLS",
-    "PERRY_GC_FORCE_EVACUATE",
-    "PERRY_GC_VERIFY_EVACUATION",
+    "PHEAP_STRESS",
+    "PHEAP_POISON",
     "PERRY_CONSERVATIVE_STACK_SCAN",
     "PERRY_WRITE_BARRIERS",
     "PERRY_GC_INCREMENTAL",
@@ -54,11 +57,7 @@ fn target_runtime_dir() -> PathBuf {
         Some(path) => workspace_root().join(path),
         None => workspace_root().join("target"),
     };
-    if cfg!(windows) {
-        target.join("x86_64-pc-windows-msvc").join("release")
-    } else {
-        target.join("release")
-    }
+    target.join("release")
 }
 
 fn runtime_dir() -> PathBuf {
@@ -73,9 +72,6 @@ fn runtime_dir() -> PathBuf {
             // and the runtime Perry actually ships.
             .arg("--release");
         remove_gc_env_overrides(&mut command);
-        if cfg!(windows) {
-            command.arg("--target").arg("x86_64-pc-windows-msvc");
-        }
         let build = command
             .args(["-p", "perry-runtime-static"])
             .output()
@@ -108,9 +104,7 @@ fn run_fixture(binary: &Path, force_evacuation: bool) -> Output {
     let mut command = Command::new(binary);
     remove_gc_env_overrides(&mut command);
     if force_evacuation {
-        command
-            .env("PERRY_GC_FORCE_EVACUATE", "1")
-            .env("PERRY_GC_VERIFY_EVACUATION", "1");
+        command.envs(gc_stress::ENV);
     }
     command.output().expect("run callback-deopt fixture")
 }
@@ -135,6 +129,9 @@ fn cold_callback_arms_resume_once_at_the_next_index() {
     std::fs::write(
         &entry,
         r#"
+// Enough for a minor collection: forced evacuation moves objects only in one.
+const CHURN = 100_000;
+
 class Reader {
   entities: number[] = [];
 
@@ -241,7 +238,7 @@ let objectCount: any = {
   valueOf() {
     valueOfCalls++;
     const churn: any[] = [];
-    for (let i = 0; i < 2048; i++) churn.push({ i });
+    for (let i = 0; i < CHURN; i++) churn.push({ i });
     return 5;
   },
 };
@@ -253,7 +250,7 @@ const throwingUpdateReader = makeReader(2);
 let throwingCount: any = {
   valueOf() {
     const churn: any[] = [];
-    for (let i = 0; i < 2048; i++) churn.push({ i });
+    for (let i = 0; i < CHURN; i++) churn.push({ i });
     throw new Error("cold update");
   },
 };
@@ -277,7 +274,7 @@ const throwingValue: any = {};
 Object.defineProperty(throwingValue, "n", {
   get() {
     const churn: any[] = [];
-    for (let i = 0; i < 2048; i++) churn.push({ i });
+    for (let i = 0; i < CHURN; i++) churn.push({ i });
     throw new Error("cold getter");
   },
 });
@@ -362,6 +359,9 @@ runFixture();
             String::from_utf8_lossy(&run.stdout),
             String::from_utf8_lossy(&run.stderr)
         );
+        if force_evacuation {
+            gc_stress::assert_ran(&String::from_utf8_lossy(&run.stderr), "forced evacuation");
+        }
         assert_eq!(
             String::from_utf8_lossy(&run.stdout),
             "10:235:5:1:1x3:4:0:4:8:1:13:cold update:2:2:1\n"

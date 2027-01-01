@@ -129,17 +129,16 @@ impl<'a> Flow<'a> {
                 }
             }
             Expr::PutValueSet {
-                receiver,
-                key,
-                value,
-                ..
+                target, key, value, ..
             }
             | Expr::ReflectSet {
-                receiver,
-                key,
-                value,
-                ..
+                target, key, value, ..
             } => {
+                let receiver = match e {
+                    Expr::PutValueSet { receiver, .. } => receiver,
+                    Expr::ReflectSet { receiver, .. } => receiver.as_ref().unwrap_or(target),
+                    _ => target,
+                };
                 if let Expr::String(key) = key.as_ref() {
                     self.write(expr(receiver), key);
                     let field = self.field(scope, receiver, key);
@@ -514,13 +513,11 @@ pub fn assign_birth_layouts(hir: &mut Module) {
     }
     let mut set = |e: &mut Expr| {
         let at = e as *const Expr as usize;
-        if let Expr::Array(_, layout)
-        | Expr::ArraySlice { layout, .. }
-        | Expr::ArrayFrom(_, layout) = e
+        if let Expr::Array(_, layout) | Expr::ArraySlice { layout, .. } | Expr::ArrayFrom(_, layout) =
+            e
+            && let Some(found) = layouts.get(&at)
         {
-            if let Some(found) = layouts.get(&at) {
-                *layout = Some(found.clone());
-            }
+            *layout = Some(found.clone());
         }
     };
     for_each_birth_mut(hir, &mut set);

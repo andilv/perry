@@ -22,18 +22,12 @@ const VALUE_ID: f64 = 4.0;
 struct MovingGc {
     _nursery: crate::gc::CopyingNurseryTestGuard,
     _triggers: crate::gc::GcTriggerThresholdTestGuard,
-    _evacuate: crate::gc::knob_overrides::ForcedEvacuationTestGuard,
-    _poison: crate::arena::ProtectionModeGuard,
 }
 
 fn moving_gc() -> MovingGc {
     let guards = MovingGc {
         _nursery: crate::gc::CopyingNurseryTestGuard::new(0),
         _triggers: crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers(),
-        _evacuate: crate::gc::knob_overrides::ForcedEvacuationTestGuard::on(),
-        _poison: crate::arena::ProtectionModeGuard::set(
-            crate::arena::FromSpaceProtection::PoisonOnly,
-        ),
     };
     crate::gc::register_runtime_handle_root_scanner_for_tests();
     crate::gc::gc_register_mutable_root_scanner(crate::object::shapes::scan_shape_table_rekey_mut);
@@ -105,13 +99,12 @@ extern "C" fn closing(_closure: *const ClosureHeader, this: JsThis) -> f64 {
 
 /// `set(key, value)` / `add(value)`: the named collection point, then a throw.
 extern "C-unwind" fn collecting_throwing_adder(
-    closure: *const ClosureHeader,
+    _closure: *const ClosureHeader,
     _this: JsThis,
     key: f64,
     value: f64,
 ) -> f64 {
     let scope = RuntimeHandleScope::new();
-    let iterator = scope.root_nanbox_f64(crate::closure::js_closure_get_capture_f64(closure, 0));
     ADDER_CALLS.with(|calls| calls.set(calls.get() + 1));
     let (key, value) = (scope.root_nanbox_f64(key), scope.root_nanbox_f64(value));
     let id = |v: &RuntimeHandle<'_>| {
@@ -173,7 +166,13 @@ fn element(scope: &RuntimeHandleScope, kind: Element) -> RuntimeHandle<'_> {
 /// Construct through `init`, whose collection inherits a collecting, throwing
 /// `adder`, from an endless iterator over one entry. The iterator closed must
 /// be the live one, and the value rethrown the one the adder threw.
-fn check(kind: &str, adder: &str, make: fn() -> f64, init: fn(f64, f64) -> f64, yielded: Element) {
+fn check(
+    kind: &str,
+    adder: &str,
+    make: fn() -> f64,
+    init: impl Fn(f64, f64) -> f64,
+    yielded: Element,
+) {
     let _gc = moving_gc();
     let scope = RuntimeHandleScope::new();
 
@@ -224,10 +223,9 @@ fn check(kind: &str, adder: &str, make: fn() -> f64, init: fn(f64, f64) -> f64, 
     });
 
     assert_eq!(ADDER_CALLS.with(Cell::get), 1, "{kind}: the adder ran once");
-    assert_ne!(
-        iterator.get_nanbox_f64().to_bits(),
-        before,
-        "{kind}: the iterator moved"
+    assert!(
+        crate::gc::kept_in_place(iterator.get_nanbox_f64().to_bits(), before),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
     );
     let (key, value) = ADDED.with(Cell::get);
     let thrown = result.expect_err("the adder's throw leaves the constructor");
@@ -279,7 +277,7 @@ fn weak_map_constructor_closes_the_live_iterator_after_a_collecting_adder() {
         "WeakMap",
         "set",
         || boxed(crate::weakref::js_weakmap_new()),
-        |map, iterable| crate::weakref::js_weakmap_init_iterable(map, iterable),
+        crate::weakref::js_weakmap_init_iterable,
         Element::Entry,
     );
 }
@@ -290,7 +288,7 @@ fn weak_set_constructor_closes_the_live_iterator_after_a_collecting_adder() {
         "WeakSet",
         "add",
         || boxed(crate::weakref::js_weakset_new()),
-        |set, iterable| crate::weakref::js_weakset_init_iterable(set, iterable),
+        crate::weakref::js_weakset_init_iterable,
         Element::Plain,
     );
 }
@@ -312,7 +310,7 @@ fn weak_map_constructor_reads_the_live_entry_and_key_after_a_collecting_getter()
         "WeakMap",
         "set",
         || boxed(crate::weakref::js_weakmap_new()),
-        |map, iterable| crate::weakref::js_weakmap_init_iterable(map, iterable),
+        crate::weakref::js_weakmap_init_iterable,
         Element::GetterEntry,
     );
 }

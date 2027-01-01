@@ -20,7 +20,7 @@
 //!
 //! `PERRY_FACTS_INT_DEMAND=0` seeds nothing: no node has demand.
 
-use crate::model::{Cons, Model, NodeId, RangeOp, TokKind, NO_NODE};
+use crate::model::{Cons, Model, NO_NODE, NodeId, RangeOp, TokKind};
 
 /// `Model::bind_done`'s tag of a completed argument binding (`bind_args`).
 const BOUND: u32 = u32::MAX - 1;
@@ -66,10 +66,7 @@ pub(crate) fn int_operands(op: RangeOp) -> bool {
 /// a loop bound and feeds double arithmetic keeps F64 (#7128).
 /// `PERRY_FACTS_COMPARE_DEMAND=0` seeds nothing here.
 pub(crate) fn compare_demand() -> bool {
-    !matches!(
-        std::env::var("PERRY_FACTS_COMPARE_DEMAND").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    perry_hir::fact_flags::switch_on("PERRY_FACTS_COMPARE_DEMAND")
 }
 
 /// `e` is an int32 Number constant: an integer literal, or the negation of
@@ -100,17 +97,11 @@ pub(crate) fn int32_constant(e: &perry_hir::Expr) -> bool {
 /// solved before the derive, so a field's representation can read it
 /// (`lib.rs`). `PERRY_FACTS_AT_REST=0` restores main's facts.
 pub(crate) fn at_rest_demand() -> bool {
-    !matches!(
-        std::env::var("PERRY_FACTS_AT_REST").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    perry_hir::fact_flags::switch_on("PERRY_FACTS_AT_REST")
 }
 
 pub(crate) fn enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_FACTS_INT_DEMAND").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    perry_hir::fact_flags::switch_on("PERRY_FACTS_INT_DEMAND")
 }
 
 /// The reverse graph, one list per node, built in one read of the graph. Its
@@ -136,7 +127,7 @@ impl Preds {
     }
 
     fn add(&mut self, s: NodeId, d: NodeId) {
-        if self.len % Self::BLOCK == 0 {
+        if self.len.is_multiple_of(Self::BLOCK) {
             self.edges.push(Vec::with_capacity(Self::BLOCK as usize));
         }
         self.len += 1;
@@ -185,17 +176,19 @@ pub(crate) fn solve(m: &mut Model, copies: &crate::copies::Copies) {
                     | Cons::CallableValues { dst }
                     | Cons::StackOverride { dst }
                     | Cons::NotObjectProto { dst }
+                    | Cons::PlainProto { dst, .. }
                     | Cons::NotInstance { dst, .. }
                     | Cons::MemberOf { dst, .. }
                     | Cons::NotRegExp { dst }
                     | Cons::NotNull { dst }
-                    | Cons::RecordEntry { dst }
+                    | Cons::RecordEntry { dst, .. }
                     | Cons::ArrayRecordEntry { dst }
                     | Cons::SpreadOther { dst }
                     | Cons::SpreadPosSrc { dst }
                     | Cons::EventsPart { dst, .. }
                     | Cons::SpreadForeign { dst, .. }
                     | Cons::TypeIs { dst, .. }
+                    | Cons::StrEqual { dst, .. }
                     | Cons::NotUndefined { dst }
                     | Cons::Falsy { dst }
                     | Cons::Objects { dst }
@@ -206,13 +199,14 @@ pub(crate) fn solve(m: &mut Model, copies: &crate::copies::Copies) {
                         f(src, *dst)
                     }
                     Cons::Guard { from, dst, .. } if filters => f(*from, *dst),
-                    // A summarized run's result delivers its Numbers to the
-                    // call's result unchanged (`Model::ret_into`).
-                    Cons::RetInto { call, .. } if filters => {
-                        let ret = m.calls[*call as usize].ret;
-                        if ret != NO_NODE {
-                            f(src, ret)
+                    Cons::KeySplit { split } if filters => {
+                        for p in m.sum.key_splits[*split as usize].params() {
+                            f(src, p)
                         }
+                    }
+                    Cons::Meet { arg, part, dst } if filters => {
+                        f(*arg, *dst);
+                        f(*part, *dst)
                     }
                     _ => {}
                 }
@@ -264,6 +258,9 @@ pub(crate) fn solve(m: &mut Model, copies: &crate::copies::Copies) {
         }
     }
     while let Some(d) = work.pop() {
+        if m.stopped() {
+            return;
+        }
         for s in preds.of(d) {
             let node = &mut m.nodes[s as usize];
             if !node.int_demand() {

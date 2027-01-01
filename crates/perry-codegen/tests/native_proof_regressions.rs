@@ -5,7 +5,7 @@
 // deliberately unpinned. The exceptions are named at the tests themselves:
 // three here pin `NativeRootsPin::shadow()` because they assert on the
 // shadow-frame slot's own emission, and fifteen in `invalidation` pin
-// `NativeRootsPin::native()` because their module-wide "no inbounds GEP" proxy
+// `NativeRootsPin::scan()` because their module-wide "no inbounds GEP" proxy
 // collides with the shadow lowering's inline slot addressing (see that file's
 // header).
 // EVERY typed-entry guard and unbox is now inline, and the Number lane is
@@ -25,19 +25,19 @@
 // the Map/Set number-key guards (`key_guard=js_typed_f64_arg_guard`) are
 // call-site key specialization, not a typed public entry.
 use perry_codegen::testing::NativeRootsPin;
-use perry_codegen::{compile_module, AppMetadata, CompileOptions};
+use perry_codegen::{AppMetadata, CompileOptions, compile_module};
 use perry_hir::types::{ObjectType, PropertyInfo, Type, TypeParam};
 use perry_hir::{
-    monomorphize_module, ArgumentsObjectMeta, BinaryOp, CallArg, Class, ClassComputedMember,
-    ClassComputedMemberKind, ClassField, CompareOp, Expr, Function, LogicalOp, Module,
-    ModuleInitKind, Param, Stmt, UnaryOp, UpdateOp, TYPED_ARRAY_KIND_UINT8,
+    ArgumentsObjectMeta, BinaryOp, CallArg, Class, ClassComputedMember, ClassComputedMemberKind,
+    ClassField, CompareOp, Expr, Function, LogicalOp, Module, ModuleInitKind, Param, Stmt,
+    TYPED_ARRAY_KIND_UINT8, UnaryOp, UpdateOp, monomorphize_module,
 };
 
 #[path = "native_proof_support/mod.rs"]
 mod native_proof_support;
 use native_proof_support::{
-    artifact_env_lock, artifact_for_module, assert_native_buffer_element_access, probe_body,
-    NativeRepsEnv,
+    NativeRepsEnv, artifact_env_lock, artifact_for_module, assert_native_buffer_element_access,
+    probe_body,
 };
 
 /// A real compile installs the static prototype shape ids (the driver runs
@@ -131,7 +131,7 @@ fn empty_opts() -> CompileOptions {
         constructor_param_counts: Default::default(),
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
-        imported_enums: Vec::new(),
+        imported_enums: Default::default(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -145,7 +145,7 @@ fn empty_opts() -> CompileOptions {
         program_has_worker: false,
         program_has_thread_agents: false,
         needs_stdlib: false,
-        program_is_synchronous: false,
+        program_is_synchronous: true,
         needs_ui: false,
         needs_geisterhand: false,
         geisterhand_port: 7676,
@@ -166,10 +166,11 @@ fn empty_opts() -> CompileOptions {
         module_init_deps: Vec::new(),
         program_has_tla: false,
         program_may_register_loader_hooks: false,
-        performance_now_is_clock: false,
-        process_stdio_unlinked: false,
+        performance_now_is_clock: false.into(),
+        process_stdio_unlinked: false.into(),
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
+        is_import_call_target: false,
         namespace_adopts_cjs_exports: false,
         debug_locations: false,
         module_source: None,
@@ -374,23 +375,19 @@ fn compile_artifact_json_for_module_with_opts_and_clone_rejections(
 ) -> serde_json::Value {
     let name = module.name.clone();
     let _guard = artifact_env_lock();
-    let dir = std::env::temp_dir().join(format!(
-        "perry_native_reps_test_{}_{}",
-        std::process::id(),
-        name.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
 
     let compile_result = {
         // Dropped — and so restored — before ANY fallible step below, and on
         // an unwind out of `compile_module` itself.
-        let _env = NativeRepsEnv::install(&dir, all_typed_clone_rejections);
+        let _env = NativeRepsEnv::install(dir.path(), all_typed_clone_rejections);
         compile_module(&module, opts)
     };
 
-    compile_result.unwrap();
-    artifact_for_module(&dir, &name)
+    // A panic aborts and runs no `Drop`, so the folder goes before the caller asserts.
+    let artifact = compile_result.map(|_| artifact_for_module(dir.path(), &name));
+    drop(dir);
+    artifact.unwrap()
 }
 
 fn param(id: u32, name: &str, ty: Type) -> Param {
@@ -402,6 +399,7 @@ fn param(id: u32, name: &str, ty: Type) -> Param {
         default: None,
         decorators: Vec::new(),
         is_rest: false,
+        optional: false,
         arguments_object: None,
     }
 }
@@ -1295,7 +1293,7 @@ fn pod_layout_constant_opts() -> CompileOptions {
         ("count", Type::Named("PerryU32".to_string())),
     ]);
     let mut opts = empty_opts();
-    std::sync::Arc::make_mut(&mut opts.type_aliases).insert("Packet".to_string(), packet_ty);
+    opts.type_aliases = std::sync::Arc::new([("Packet".to_string(), packet_ty)].into());
     opts
 }
 
@@ -1316,8 +1314,8 @@ fn pod_layout_specialization_opts() -> CompileOptions {
         ("payload", Type::Number),
     ]);
     let mut opts = empty_opts();
-    std::sync::Arc::make_mut(&mut opts.type_aliases).insert("Tiny".to_string(), tiny_ty);
-    std::sync::Arc::make_mut(&mut opts.type_aliases).insert("Wide".to_string(), wide_ty);
+    let aliases = [("Tiny".to_string(), tiny_ty), ("Wide".to_string(), wide_ty)];
+    opts.type_aliases = std::sync::Arc::new(aliases.into());
     opts
 }
 
@@ -1846,10 +1844,10 @@ fn assert_only_guarded_generic_splits(ir: &str, case: &str) {
                 || entry.contains("_arg_guard(double ")
                 // Inline lane guards; each is the exact predicate its removed
                 // `js_typed_<rep>_arg_guard` call ran.
-                || guards_number_arg(&entry)
-                || guards_bool_arg(&entry)
-                || guards_i32_arg(&entry)
-                || guards_string_arg(&entry),
+                || guards_number_arg(entry)
+                || guards_bool_arg(entry)
+                || guards_i32_arg(entry)
+                || guards_string_arg(entry),
             "{case}: `{base}`'s public entry reaches a clone without guarding:\n{entry}"
         );
     }
@@ -2792,6 +2790,53 @@ fn representation_first_boolean_reassignment_drops_local_i1_proof() {
     );
 }
 
+/// `Boolean(x & 1)`: the operand has a native int32 form and no i1 form. It is
+/// lowered once and its truthiness taken from that value. A lowering that
+/// answers "no native form" after emitting it makes the caller lower it a
+/// second time, which runs the operand's side effects twice.
+#[test]
+fn boolean_coercion_evaluates_its_native_operand_once() {
+    let body = vec![
+        Stmt::Let {
+            lexical: false,
+            byte_offset: 0,
+            id: 1,
+            name: "bit".to_string(),
+            ty: Type::Boolean,
+            mutable: false,
+            init: Some(Expr::BooleanCoerce(Box::new(Expr::Binary {
+                byte_offset: 0,
+                op: BinaryOp::BitAnd,
+                left: Box::new(int(3)),
+                right: Box::new(int(1)),
+            }))),
+        },
+        Stmt::Return(Some(Expr::LocalGet(1)), 0),
+    ];
+    let artifact = compile_artifact_json_for_module(module_with_classes_and_params(
+        "boolean_coercion_evaluates_once.ts",
+        Vec::new(),
+        Vec::new(),
+        Type::Boolean,
+        body,
+    ));
+    let records = artifact["records"].as_array().unwrap();
+    let count = |consumer: &str| {
+        records
+            .iter()
+            .filter(|record| record["consumer"] == consumer)
+            .count()
+    };
+    assert_eq!(
+        (
+            count("ordinary_expr_value.bitwise_i32"),
+            count("ordinary_expr_value.boolean_coerce_i1")
+        ),
+        (1, 1),
+        "expected the int32 operand to be lowered once and coerced natively:\n{artifact:#}"
+    );
+}
+
 #[test]
 fn artifact_records_uint8array_buffer_alloc_length_as_native_buffer_len() {
     let body = vec![
@@ -2907,8 +2952,8 @@ fn artifact_records_native_module_handle_and_promise_boundary_boxing() {
         Stmt::Expr(native_module_call("net", "Socket", Vec::new())),
         Stmt::Return(
             Some(native_module_call(
-                "perry/ads",
-                "js_ads_interstitial_show",
+                "perry/container",
+                "listImages",
                 Vec::new(),
             )),
             0,
@@ -2961,6 +3006,8 @@ fn artifact_records_native_module_handle_and_promise_boundary_boxing() {
     );
 }
 
+#[path = "native_proof_regressions/dead_continuation.rs"]
+mod dead_continuation;
 #[path = "native_proof_regressions/native_library.rs"]
 mod native_library;
 
@@ -3067,7 +3114,8 @@ fn bigint_binary_result_live_across_collection_keeps_a_precise_root() {
                 init: Some(Expr::Binary {
                     byte_offset: 0,
                     op: BinaryOp::Mul,
-                    left: Box::new(Expr::BigInt("1n".to_string())),
+                    // Too wide for a native integer, so the result is a heap BigInt.
+                    left: Box::new(Expr::BigInt(format!("0x1{}n", "0".repeat(32)))),
                     right: Box::new(Expr::BigInt("2n".to_string())),
                 }),
             },
@@ -3088,17 +3136,24 @@ fn bigint_binary_result_live_across_collection_keeps_a_precise_root() {
     let collection = probe
         .find("call void @js_console_log_spread")
         .expect("fixture should contain a collection-capable console call");
+    let result = probe
+        .lines()
+        .find_map(|l| l.trim().split_once(" = call double @js_dynamic_mul("))
+        .map(|(register, _)| register)
+        .unwrap_or_else(|| panic!("the product must be a heap BigInt:\n{probe}"));
+    let slot = probe
+        .split_once(&format!("store double {result}, ptr "))
+        .and_then(|(_, rest)| rest.lines().next())
+        .unwrap_or_else(|| panic!("the BigInt result has no slot:\n{probe}"));
     assert!(
-        probe[..collection].contains("call void @js_shadow_slot_bind"),
+        probe[..collection]
+            .lines()
+            .any(|l| l.contains("call void @js_shadow_slot_bind(")
+                && l.ends_with(&format!(", ptr {slot})"))),
         "the BigInt result local must be bound as a precise root before the collection point:\n{probe}"
     );
-    assert_eq!(
-        probe.matches("call void @js_shadow_slot_bind").count(),
-        1,
-        "the fixture has exactly one pointer-bearing frame local, so its root must be the BigInt result:\n{probe}"
-    );
     assert!(
-        probe[collection..].contains("load double, ptr "),
+        probe[collection..].contains(&format!("load double, ptr {slot}")),
         "the returned BigInt must be reloaded from its rooted slot after the collection point:\n{probe}"
     );
 }
@@ -3654,6 +3709,7 @@ fn masked_window_dense_store_rejects_unproven_rhs() {
             default: None,
             decorators: Vec::new(),
             is_rest: false,
+            optional: false,
             arguments_object: None,
         }],
         Type::Number,
@@ -3890,7 +3946,8 @@ fn packed_i32_loop_store_update_versions_with_side_exit() {
         .unwrap_or(ir.len());
     let store_fast = &ir[store_fast_start..store_fast_end];
     assert!(
-        store_fast.contains("store double") && !store_fast.contains("js_array_numeric_value_to_raw_f64"),
+        store_fast.contains("store double")
+            && !store_fast.contains("js_array_numeric_value_to_raw_f64"),
         "packed-i32 fast store should write the exact f64 slot without f64 canonicalization:\n{store_fast}"
     );
 
@@ -4828,7 +4885,7 @@ fn map_string_int32_param_without_native_i32_proof_uses_f64_helper() {
     );
     let entry_ir = function_ir_section(&ir, symbol);
     assert!(
-        guards_i32_arg(&entry_ir)
+        guards_i32_arg(entry_ir)
             && entry_ir.contains(&format!("@{symbol}$spec_i32(i32 "))
             && entry_ir.contains(&format!("@{symbol}$generic(double ")),
         "the public entry must guard before the clone and keep the generic fallback:\n{entry_ir}"
@@ -6081,7 +6138,10 @@ fn artifact_records_map_number_key_helper_selection_and_rejection() {
             record["expr_kind"] == "MapSet"
                 && record["consumer"] == "collection_string_key.map_set_generic"
                 && record_has_note(record, "generic_helper=js_map_set")
-                && record_has_note(record, "typed_collection_rejected=receiver_or_key_not_static_string")
+                && record_has_note(
+                    record,
+                    "typed_collection_rejected=receiver_or_key_not_static_string",
+                )
         }),
         "unproven numeric-key map path should still record generic fallback evidence:\n{rejected_artifact:#}"
     );
@@ -7258,8 +7318,7 @@ fn artifact_records_array_push_value_bits_before_slot_store() {
                 && record["native_value_state"] == "region_local"
                 && record["notes"].as_array().is_some_and(|notes| {
                     notes.iter().any(|note| {
-                        note.as_str()
-                            == Some("boxed_at=array_push_slot_or_runtime_helper_edge")
+                        note.as_str() == Some("boxed_at=array_push_slot_or_runtime_helper_edge")
                     })
                 })
         }),
@@ -7436,7 +7495,7 @@ fn artifact_records_array_runtime_key_index_set_value_bits_before_helper() {
 }
 
 #[test]
-fn artifact_records_direct_f64_to_js_value_bits_for_write_barrier() {
+fn artifact_records_direct_f64_to_js_value_bits_for_string_key_store() {
     let module = module_with_classes_and_params(
         "artifact_write_barrier_f64_to_js_value_bits.ts",
         Vec::new(),
@@ -7466,20 +7525,18 @@ fn artifact_records_direct_f64_to_js_value_bits_for_write_barrier() {
                 && record["native_abi_transition"]["op"] == "none"
                 && record["native_abi_transition"]["lossy"] == false
         }),
-        "expected direct f64 -> js_value_bits materialization for write barrier:\n{artifact:#}"
+        "expected direct f64 -> js_value_bits materialization for the store:\n{artifact:#}"
     );
     assert!(
-        records.iter().any(|record| {
-            record["consumer"] == "write_barrier.child_bits"
-                && record["native_rep_name"] == "js_value_bits"
-                && record["native_value_state"] == "region_local"
-        }),
-        "expected write barrier to consume js_value_bits:\n{artifact:#}"
+        !records
+            .iter()
+            .any(|record| record["consumer"] == "write_barrier.child_bits"),
+        "the setter owns the barrier of this store:\n{artifact:#}"
     );
 }
 
 #[test]
-fn artifact_records_direct_i1_to_js_value_bits_for_write_barrier() {
+fn artifact_records_direct_i1_to_js_value_bits_for_string_key_store() {
     let module = module_with_classes_and_params(
         "artifact_write_barrier_i1_to_js_value_bits.ts",
         Vec::new(),
@@ -7517,15 +7574,13 @@ fn artifact_records_direct_i1_to_js_value_bits_for_write_barrier() {
                 && record["native_abi_transition"]["op"] == "bool_to_js_value"
                 && record["native_abi_transition"]["lossy"] == false
         }),
-        "expected direct i1 -> js_value_bits materialization for write barrier:\n{artifact:#}"
+        "expected direct i1 -> js_value_bits materialization for the store:\n{artifact:#}"
     );
     assert!(
-        records.iter().any(|record| {
-            record["consumer"] == "write_barrier.child_bits"
-                && record["native_rep_name"] == "js_value_bits"
-                && record["native_value_state"] == "region_local"
-        }),
-        "expected write barrier to consume js_value_bits:\n{artifact:#}"
+        !records
+            .iter()
+            .any(|record| record["consumer"] == "write_barrier.child_bits"),
+        "the setter owns the barrier of this store:\n{artifact:#}"
     );
 }
 
@@ -7744,50 +7799,17 @@ fn abrupt_captured_local_assignment_does_not_emit_orphan_write_barrier() {
         throwing_body.contains("\n  unreachable"),
         "fixture should terminate the assignment before its store:\n{throwing_body}"
     );
-    // #11450: the store after the throw is lowered into a predecessor-less
-    // block (dead code), so whatever it emits must be well-formed IR rather
+    // #11450: the store after the throw is lowered into blocks that no path
+    // from the entry reaches, so whatever it emits must be well-formed IR rather
     // than a barrier naming registers dropped from the terminated block.
-    assert_code_after_abrupt_operand_is_dead(throwing_body);
+    let function_start = ir[..throw]
+        .rfind("\ndefine ")
+        .expect("the throwing function");
+    dead_continuation::assert_code_after_abrupt_operand_is_dead(
+        &ir[function_start + 1..throw + function_end],
+    );
     perry_codegen::testing::verify_ir(&ir, "abrupt_captured_local_set_barrier")
         .unwrap_or_else(|e| panic!("LLVM verifier rejected the module: {e}\n{ir}"));
-}
-
-/// Everything lowered after an abrupt operand's `unreachable` sits in a
-/// predecessor-less continuation block (`ctor.return.after*` for the inlined
-/// no-`super()` constructor used here), which no branch targets (#11450).
-///
-/// #10812's entry-level stack-guard check creates its `stack_guard.ok` block
-/// *before* the function body (including the throw) is lowered into it, and
-/// creates the paired `stack_guard.overflow` block right after — so that
-/// live, unrelated block can now render, by block-creation order, textually
-/// between the throw's `unreachable` and the dead `ctor.return.after`
-/// block below it. That is harmless (it is reached from the guard's
-/// fast-path branch, not from anything after the throw), so the check below
-/// only looks at the throw's *own* block — the text up to the next block
-/// label, whatever that label turns out to be — rather than assuming the
-/// dead block is textually adjacent.
-fn assert_code_after_abrupt_operand_is_dead(after_throw: &str) {
-    let throw_block_tail: String = after_throw
-        .lines()
-        .skip(1) // the `call double @js_throw_reference_error_this_before_super()` line itself
-        .take_while(|l| !(l.ends_with(':') && !l.starts_with(' ')))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        throw_block_tail.trim_end().ends_with("unreachable"),
-        "the throw's own block must terminate in `unreachable`:\n{after_throw}"
-    );
-    let dead_label = after_throw
-        .lines()
-        .find_map(|l| {
-            l.strip_suffix(':')
-                .filter(|l| l.starts_with("ctor.return.after"))
-        })
-        .unwrap_or_else(|| panic!("no dead continuation block after the throw:\n{after_throw}"));
-    assert!(
-        !after_throw.contains(&format!("label %{dead_label}")),
-        "the dead continuation block must have no predecessors:\n{after_throw}"
-    );
 }
 
 #[test]
@@ -7876,10 +7898,10 @@ fn abrupt_constructor_argument_stops_anonymous_object_construction() {
         "the dynamic Worker fallback must terminate the path:\n{after_throw}"
     );
     // #11450: the later field, allocation and constructor diamond are lowered
-    // into a predecessor-less block after the throw. They are dead, and the
-    // module must verify: none of them may name a register dropped from the
+    // into blocks after the throw that no path from the entry reaches. The
+    // module must still verify: none of them may name a register dropped from the
     // terminated block.
-    assert_code_after_abrupt_operand_is_dead(after_throw);
+    dead_continuation::assert_code_after_abrupt_operand_is_dead(body);
     perry_codegen::testing::verify_ir(&ir, "abrupt_anonymous_object_constructor_arg")
         .unwrap_or_else(|e| panic!("LLVM verifier rejected the module: {e}\n{ir}"));
 }
@@ -7898,6 +7920,7 @@ fn boxed_param_capture_module(name: &str) -> Module {
                 default: None,
                 decorators: Vec::new(),
                 is_rest: true,
+                optional: false,
                 arguments_object: Some(ArgumentsObjectMeta {
                     strict: false,
                     simple_parameters: true,
@@ -8184,7 +8207,7 @@ fn boxed_param_home_preserves_jsvalue_before_cell_pointer() {
     );
     let home = ir[..box_alloc]
         .lines()
-        .find_map(|line| line.trim().strip_prefix("store double %arg20, ptr "))
+        .find_map(|line| line.trim().strip_prefix("store double %arg0, ptr "))
         .expect("the incoming parameter must retain its JSValue encoding in the root home");
     let reload = ir[..box_alloc]
         .lines()
@@ -8590,6 +8613,53 @@ fn compiler_private_async_iter_result_i32_slot_uses_typed_handoff() {
     );
 }
 
+/// The slot is read back as the settled value: an i32 chain whose Number is
+/// no int32 (a 33-bit sum) or is `-0` keeps its Number.
+#[test]
+fn compiler_private_async_iter_result_i32_slot_takes_only_an_exact_int32() {
+    let bin = |op, left, right| Expr::Binary {
+        byte_offset: 0,
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+    };
+    let int32 = |n| bin(BinaryOp::BitOr, Expr::Integer(n), Expr::Integer(0));
+    let masked = || {
+        bin(
+            BinaryOp::BitAnd,
+            Expr::IterResultGetValue,
+            Expr::Integer(15),
+        )
+    };
+    let wide = || bin(BinaryOp::BitOr, Expr::IterResultGetValue, Expr::Integer(0));
+    let settle = |name: &str, value: Expr| {
+        compile_ir(
+            name,
+            vec![
+                Stmt::Expr(Expr::IterResultSet(Box::new(int32(17)), false)),
+                Stmt::Expr(Expr::IterResultSet(Box::new(value), true)),
+            ],
+        )
+        .matches("call double @js_iter_result_set_i32")
+        .count()
+    };
+    // A sum of two masked bytes is an int32; one of two int32s has 33 bits.
+    assert_eq!(
+        settle("exact.ts", bin(BinaryOp::Add, masked(), masked())),
+        2
+    );
+    assert_eq!(settle("wide.ts", bin(BinaryOp::Add, wide(), wide())), 1);
+    assert_eq!(settle("wide_sub.ts", bin(BinaryOp::Sub, wide(), wide())), 1);
+    // `0 * -1` is -0, which an int32 cannot carry.
+    assert_eq!(
+        settle(
+            "neg_zero.ts",
+            bin(BinaryOp::Mul, masked(), Expr::Integer(-1))
+        ),
+        1
+    );
+}
+
 #[test]
 fn compiler_private_async_iter_result_annotated_numeric_payload_stays_generic() {
     let ir = compile_ir_for_module_with_opts(
@@ -8604,12 +8674,9 @@ fn compiler_private_async_iter_result_annotated_numeric_payload_stays_generic() 
     )
     .unwrap();
 
-    // The subject is the word "unguarded". An annotation is still not a proof:
-    // the body reached by an unvalidated caller must keep the live JSValue.
-    // (#8094) A guarded clone may hold a raw slot, but only behind the entry
-    // guard that established it, so the negative moves from "nowhere in the
-    // module" to "nowhere on the unguarded path" — and gains a positive that
-    // pins where the raw slot IS allowed to appear.
+    // An annotation is no proof: the slot takes the live JSValue in the body
+    // that an unvalidated caller reaches, and in the guarded clone too, whose
+    // parameter is no canonical double by construction.
     let symbol = "perry_fn_compiler_private_async_iter_result_annotated_numeric_param_ts__probe";
     let body = body_ir_section(&ir, symbol);
     assert!(
@@ -8622,20 +8689,20 @@ fn compiler_private_async_iter_result_annotated_numeric_payload_stays_generic() 
     );
     let clone = spec_clone_ir_section(&ir, symbol).expect("guarded clone");
     assert!(
-        clone.contains("call double @js_iter_result_set_f64")
-            && !clone.contains("call double @js_iter_result_set("),
-        "the guarded clone should consume its descriptor proof:\n{clone}"
+        clone.contains("call double @js_iter_result_set(")
+            && !clone.contains("call double @js_iter_result_set_f64"),
+        "the guarded clone stores the parameter as its JSValue:\n{clone}"
     );
     let entry = function_ir_section(&ir, symbol);
     // (#8079) A scalar (Number) descriptor is decided by the typed-abi leaf
     // guard — same predicate as the validator's OP_NUMBER, no interpretive
-    // per-call cost. The invariant is unchanged: the raw-f64 clone is only
-    // reachable through the entry guard, with the generic body as fallback.
+    // per-call cost. The clone is only reachable through the entry guard, with
+    // the generic body as fallback.
     assert!(
-        guards_number_arg(&entry)
+        guards_number_arg(entry)
             && !entry.contains("call i32 @js_param_type_guard(")
             && entry.contains(&format!("@{symbol}$generic(")),
-        "the raw-f64 clone must be reachable only through the entry guard, with the generic body as fallback:\n{entry}"
+        "the clone must be reachable only through the entry guard, with the generic body as fallback:\n{entry}"
     );
 }
 
@@ -8704,8 +8771,7 @@ fn compiler_private_async_iter_result_annotated_i32_payload_stays_generic() {
     );
     let entry = function_ir_section(&ir, symbol);
     assert!(
-        guards_i32_arg(&entry)
-            && entry.contains(&format!("@{symbol}$generic(double ")),
+        guards_i32_arg(entry) && entry.contains(&format!("@{symbol}$generic(double ")),
         "the raw-i32 clone must be reachable only through the entry guard, with the generic body as fallback:\n{entry}"
     );
 }
@@ -12279,7 +12345,7 @@ fn typed_f64_public_trampoline_dispatches_before_generic_body() {
         "typed function should keep a separate generic body:\n{ir}"
     );
     assert!(
-        guards_number_arg(&wrapper_ir) && !tests_int32_tag(&wrapper_ir),
+        guards_number_arg(wrapper_ir) && !tests_int32_tag(wrapper_ir),
         "public wrapper should guard and unbox numeric JSValue args:\n{wrapper_ir}"
     );
     let typed_call = wrapper_ir
@@ -12360,21 +12426,21 @@ fn typed_string_function_clone_emits_internal_clone_and_guarded_wrapper() {
     let caller_ir = body_ir_section(&ir, caller);
 
     assert!(
-        ir.contains(&format!("define internal i64 @{typed}(i64 %arg1)")),
+        ir.contains(&format!("define internal i64 @{typed}(i64 %arg0)")),
         "typed string clone should use raw i64 StringHeader handles:\n{ir}"
     );
     assert!(
-        ir.contains(&format!("define double @{public}(double %arg1)")),
+        ir.contains(&format!("define double @{public}(double %arg0)")),
         "public JSValue ABI wrapper must remain emitted:\n{ir}"
     );
     assert!(
         ir.contains(&format!(
-            "define internal double @{generic_body}(double %arg1)"
+            "define internal double @{generic_body}(double %arg0)"
         )),
         "generic JSValue ABI body must remain emitted separately:\n{ir}"
     );
     assert!(
-        guards_string_arg(&wrapper_ir),
+        guards_string_arg(wrapper_ir),
         "public wrapper should guard string JSValue args:\n{wrapper_ir}"
     );
     assert!(
@@ -12396,7 +12462,7 @@ fn typed_string_function_clone_emits_internal_clone_and_guarded_wrapper() {
     assert!(
         caller_ir.contains("typed_string_call.fast")
             && caller_ir.contains("typed_string_call.fallback")
-            && guards_string_arg(&caller_ir)
+            && guards_string_arg(caller_ir)
             && caller_ir.contains("call i64 @js_typed_string_arg_to_raw")
             && caller_ir.contains(&format!("call i64 @{typed}(i64 "))
             && caller_ir.contains("call double @js_nanbox_string(i64 "),
@@ -12484,35 +12550,35 @@ fn typed_f64_function_clone_accepts_mixed_raw_signature_and_direct_call() {
 
     assert!(
         ir.contains(&format!(
-            "define internal double @{typed}(double %arg1, i32 %arg2, i1 %arg6)"
+            "define internal double @{typed}(double %arg0, i32 %arg1, i1 %arg2)"
         )),
         "typed f64 clone should carry mixed raw params internally:\n{ir}"
     );
     assert!(
         ir.contains(&format!(
-            "define double @{public}(double %arg1, double %arg2, double %arg6)"
+            "define double @{public}(double %arg0, double %arg1, double %arg2)"
         )),
         "public wrapper must preserve the JSValue ABI:\n{ir}"
     );
     assert!(
-        typed_ir.contains("sitofp i32 %arg2 to double")
+        typed_ir.contains("sitofp i32 %arg1 to double")
             && typed_ir.contains("fadd double")
-            && !tests_int32_tag(&typed_ir)
+            && !tests_int32_tag(typed_ir)
             && !typed_ir.contains("js_nanbox"),
         "typed clone body should avoid JSValue traffic on the hot path:\n{typed_ir}"
     );
     assert!(
-        guards_number_arg(&wrapper_ir)
-            && guards_i32_arg(&wrapper_ir)
-            && guards_bool_arg(&wrapper_ir)
+        guards_number_arg(wrapper_ir)
+            && guards_i32_arg(wrapper_ir)
+            && guards_bool_arg(wrapper_ir)
             && wrapper_ir.contains(&format!("call double @{typed}(double %"))
             && wrapper_ir.contains(&format!("call double @{generic_body}(")),
         "public wrapper should guard mixed JSValue args and keep generic fallback:\n{wrapper_ir}"
     );
     assert!(
         caller_ir.contains("typed_f64_call.fast")
-            && unboxes_i32_arg(&caller_ir)
-            && unboxes_bool_arg(&caller_ir)
+            && unboxes_i32_arg(caller_ir)
+            && unboxes_bool_arg(caller_ir)
             && caller_ir.contains(&format!("call double @{typed}(double "))
             && caller_ir.contains(&format!("call double @{generic_body}("))
             && !caller_ir.contains(&format!("call double @{public}(")),
@@ -12557,29 +12623,29 @@ fn typed_f64_function_clone_keeps_i32_locals_raw_until_f64_use() {
 
     assert!(
         ir.contains(&format!(
-            "define internal double @{typed}(double %arg1, i32 %arg2)"
+            "define internal double @{typed}(double %arg0, i32 %arg1)"
         )),
         "typed f64 clone should accept the raw i32 parameter:\n{ir}"
     );
     assert!(
-        typed_ir.contains(" or i32 %arg2, 1")
+        typed_ir.contains(" or i32 %arg1, 1")
             && typed_ir.contains("sitofp i32 ")
             && typed_ir.contains(" fadd double")
-            && !unboxes_i32_arg(&typed_ir)
+            && !unboxes_i32_arg(typed_ir)
             && !typed_ir.contains("js_nanbox"),
         "typed f64 clone should keep the Int32 local raw until it flows into f64 arithmetic:\n{typed_ir}"
     );
     assert!(
-        guards_i32_arg(&wrapper_ir)
-            && unboxes_i32_arg(&wrapper_ir)
+        guards_i32_arg(wrapper_ir)
+            && unboxes_i32_arg(wrapper_ir)
             && wrapper_ir.contains(&format!("call double @{typed}(double "))
             && wrapper_ir.contains(&format!("call double @{generic_body}(")),
         "public wrapper should guard/unbox the Int32 ABI arg and keep the generic fallback:\n{wrapper_ir}"
     );
     assert!(
         caller_ir.contains("typed_f64_call.fast")
-            && guards_i32_arg(&caller_ir)
-            && unboxes_i32_arg(&caller_ir)
+            && guards_i32_arg(caller_ir)
+            && unboxes_i32_arg(caller_ir)
             && caller_ir.contains(&format!("call double @{typed}(double "))
             && caller_ir.contains(&format!("call double @{generic_body}("))
             && !caller_ir.contains(&format!("call double @{public}(")),
@@ -12798,18 +12864,18 @@ fn typed_i1_function_clone_emits_internal_clone_and_guarded_call() {
     let typed = "perry_fn_typed_i1_function_abi_ts__both$typed_i1";
     let generic_body = "perry_fn_typed_i1_function_abi_ts__both$generic";
     assert!(
-        ir.contains(&format!("define internal i1 @{typed}(i1 %arg1, i1 %arg2)")),
+        ir.contains(&format!("define internal i1 @{typed}(i1 %arg0, i1 %arg1)")),
         "typed bool clone should use i1 formal params and i1 return:\n{ir}"
     );
     assert!(
         ir.contains(&format!(
-            "define double @{generic}(double %arg1, double %arg2)"
+            "define double @{generic}(double %arg0, double %arg1)"
         )),
         "public JSValue ABI wrapper must remain emitted:\n{ir}"
     );
     assert!(
         ir.contains(&format!(
-            "define internal double @{generic_body}(double %arg1, double %arg2)"
+            "define internal double @{generic_body}(double %arg0, double %arg1)"
         )),
         "generic JSValue ABI body must remain emitted separately:\n{ir}"
     );
@@ -12848,7 +12914,7 @@ fn typed_i1_public_trampoline_dispatches_before_generic_body() {
         "typed-i1 function should keep a separate generic body:\n{ir}"
     );
     assert!(
-        guards_bool_arg(&wrapper_ir) && unboxes_bool_arg(&wrapper_ir),
+        guards_bool_arg(wrapper_ir) && unboxes_bool_arg(wrapper_ir),
         "public wrapper should guard and unbox boolean JSValue args:\n{wrapper_ir}"
     );
     let typed_call = wrapper_ir
@@ -12959,7 +13025,7 @@ fn typed_i1_function_clone_rejects_mixed_direct_call_inputs() {
         "call site with any/mixed inputs must not use the typed-i1 clone:\n{ir}"
     );
     assert!(
-        !guards_bool_arg(&caller_ir),
+        !guards_bool_arg(caller_ir),
         "call site with any/mixed inputs should stay on the generic call path:\n{ir}"
     );
     assert!(
@@ -12984,7 +13050,7 @@ fn typed_i1_numeric_predicate_function_uses_f64_params_and_public_wrapper() {
 
     assert!(
         ir.contains(&format!(
-            "define internal i1 @{typed}(double %arg1, double %arg2)"
+            "define internal i1 @{typed}(double %arg0, double %arg1)"
         )),
         "numeric predicate clone should use f64 params and i1 return:\n{ir}"
     );
@@ -12993,8 +13059,8 @@ fn typed_i1_numeric_predicate_function_uses_f64_params_and_public_wrapper() {
         "numeric predicate body should stay in native f64/i1 SSA:\n{typed_ir}"
     );
     assert!(
-        guards_number_arg(&wrapper_ir)
-            && !tests_int32_tag(&wrapper_ir)
+        guards_number_arg(wrapper_ir)
+            && !tests_int32_tag(wrapper_ir)
             && wrapper_ir.contains(&format!("call i1 @{typed}(double ")),
         "public wrapper should guard/unbox f64 args before the i1 clone:\n{wrapper_ir}"
     );
@@ -13003,7 +13069,8 @@ fn typed_i1_numeric_predicate_function_uses_f64_params_and_public_wrapper() {
         "public wrapper should retain a generic JSValue fallback:\n{wrapper_ir}"
     );
     assert!(
-        guards_number_arg_banded(&caller_ir) && !tests_int32_tag(&caller_ir)
+        guards_number_arg_banded(caller_ir)
+            && !tests_int32_tag(caller_ir)
             && caller_ir.contains(&format!("call i1 @{typed}(double ")),
         "direct FuncRef lowering should use the mixed-signature typed-i1 clone after f64 guards:\n{caller_ir}"
     );
@@ -13055,17 +13122,17 @@ fn typed_i1_i32_predicate_function_uses_i32_params_and_public_wrapper() {
 
     assert!(
         ir.contains(&format!(
-            "define internal i1 @{typed}(i32 %arg1, i32 %arg2)"
+            "define internal i1 @{typed}(i32 %arg0, i32 %arg1)"
         )),
         "Int32 predicate clone should use raw i32 params and i1 return:\n{ir}"
     );
     assert!(
-        typed_ir.contains("icmp sgt i32 %arg1, %arg2") && !typed_ir.contains("fcmp "),
+        typed_ir.contains("icmp sgt i32 %arg0, %arg1") && !typed_ir.contains("fcmp "),
         "Int32 predicate body should stay in native i32/i1 SSA:\n{typed_ir}"
     );
     assert!(
-        guards_i32_arg(&wrapper_ir)
-            && unboxes_i32_arg(&wrapper_ir)
+        guards_i32_arg(wrapper_ir)
+            && unboxes_i32_arg(wrapper_ir)
             && wrapper_ir.contains(&format!("call i1 @{typed}(i32 ")),
         "public wrapper should guard/unbox Int32 args before the i1 clone:\n{wrapper_ir}"
     );
@@ -13074,8 +13141,8 @@ fn typed_i1_i32_predicate_function_uses_i32_params_and_public_wrapper() {
         "public wrapper should retain a generic JSValue fallback:\n{wrapper_ir}"
     );
     assert!(
-        guards_i32_arg(&caller_ir)
-            && unboxes_i32_arg(&caller_ir)
+        guards_i32_arg(caller_ir)
+            && unboxes_i32_arg(caller_ir)
             && caller_ir.contains(&format!("call i1 @{typed}(i32 ")),
         "direct FuncRef lowering should use the i32 typed-i1 clone after Int32 guards:\n{caller_ir}"
     );
@@ -13124,22 +13191,22 @@ fn typed_i32_return_function_uses_i32_params_return_and_public_wrapper() {
 
     assert!(
         ir.contains(&format!(
-            "define internal i32 @{typed}(i32 %arg1, i32 %arg2)"
+            "define internal i32 @{typed}(i32 %arg0, i32 %arg1)"
         )),
         "typed-i32 clone should use raw i32 params and i32 return:\n{ir}"
     );
     assert!(
-        typed_ir.contains(" xor i32 %arg1, %arg2")
+        typed_ir.contains(" xor i32 %arg0, %arg1")
             && typed_ir.contains(" or i32 ")
             && !typed_ir.contains(" fadd ")
             && !typed_ir.contains(" sitofp "),
         "typed-i32 body should stay in native i32 SSA:\n{typed_ir}"
     );
     assert!(
-        guards_i32_arg(&wrapper_ir)
-            && unboxes_i32_arg(&wrapper_ir)
+        guards_i32_arg(wrapper_ir)
+            && unboxes_i32_arg(wrapper_ir)
             && wrapper_ir.contains(&format!("call i32 @{typed}(i32 "))
-            && boxes_i32_result(&wrapper_ir, typed),
+            && boxes_i32_result(wrapper_ir, typed),
         "public wrapper should guard/unbox Int32 args and box raw i32 at the ABI edge:\n{wrapper_ir}"
     );
     assert!(
@@ -13149,10 +13216,10 @@ fn typed_i32_return_function_uses_i32_params_return_and_public_wrapper() {
     assert!(
         caller_ir.contains("typed_i32_call.fast")
             && caller_ir.contains("typed_i32_call.fallback")
-            && guards_i32_arg(&caller_ir)
-            && unboxes_i32_arg(&caller_ir)
+            && guards_i32_arg(caller_ir)
+            && unboxes_i32_arg(caller_ir)
             && caller_ir.contains(&format!("call i32 @{typed}(i32 "))
-            && boxes_i32_result(&caller_ir, typed),
+            && boxes_i32_result(caller_ir, typed),
         "direct FuncRef lowering should use the raw i32 clone after guards and box at the call boundary:\n{caller_ir}"
     );
     assert!(
@@ -13257,12 +13324,12 @@ fn typed_i32_method_clone_emits_internal_clone_and_guarded_direct_call() {
 
     assert!(
         ir.contains(&format!(
-            "define internal i32 @{typed}(i32 %arg21, i32 %arg22)"
+            "define internal i32 @{typed}(i32 %arg0, i32 %arg1)"
         )),
         "typed-i32 method clone should use raw i32 params and i32 return:\n{ir}"
     );
     assert!(
-        typed_ir.contains(" xor i32 %arg21, %arg22")
+        typed_ir.contains(" xor i32 %arg0, %arg1")
             && typed_ir.contains(" or i32 ")
             && !typed_ir.contains(" fadd ")
             && !typed_ir.contains(" sitofp "),
@@ -13270,27 +13337,27 @@ fn typed_i32_method_clone_emits_internal_clone_and_guarded_direct_call() {
     );
     assert!(
         ir.contains(&format!(
-            "define double @{public}(double %this_arg, double %arg21, double %arg22)"
+            "define double @{public}(double %this_arg, double %arg0, double %arg1)"
         )) && ir.contains(&format!(
-            "define internal double @{generic_body}(double %this_arg, double %arg21, double %arg22)"
+            "define internal double @{generic_body}(double %this_arg, double %arg0, double %arg1)"
         )),
         "typed-i32 method should expose a public JSValue wrapper and keep an internal generic body:\n{ir}"
     );
     assert!(
-        guards_i32_arg(&wrapper_ir)
-            && unboxes_i32_arg(&wrapper_ir)
+        guards_i32_arg(wrapper_ir)
+            && unboxes_i32_arg(wrapper_ir)
             && wrapper_ir.contains(&format!("call i32 @{typed}(i32 "))
-            && boxes_i32_result(&wrapper_ir, typed),
+            && boxes_i32_result(wrapper_ir, typed),
         "public method wrapper should guard/unbox Int32 args and box raw i32 at the ABI edge:\n{wrapper_ir}"
     );
     assert!(
         contains_inline_direct_method_shape_guard(caller_ir)
             && caller_ir.contains("typed_i32_method.fast")
             && caller_ir.contains("typed_i32_method.generic")
-            && guards_i32_arg(&caller_ir)
-            && unboxes_i32_arg(&caller_ir)
+            && guards_i32_arg(caller_ir)
+            && unboxes_i32_arg(caller_ir)
             && caller_ir.contains(&format!("call i32 @{typed}(i32 "))
-            && boxes_i32_result(&caller_ir, typed),
+            && boxes_i32_result(caller_ir, typed),
         "exact direct method call should guard receiver/method identity, then guard/unbox Int32 args and call the clone:\n{caller_ir}"
     );
     assert!(
@@ -13334,7 +13401,7 @@ fn typed_i32_method_public_trampoline_dispatches_before_generic_body() {
         "public method wrapper should dispatch to typed clone before generic fallback:\n{wrapper_ir}"
     );
     assert!(
-        guards_i32_arg(&wrapper_ir) && unboxes_i32_arg(&wrapper_ir),
+        guards_i32_arg(wrapper_ir) && unboxes_i32_arg(wrapper_ir),
         "public method wrapper should guard and unbox Int32 JSValue args:\n{wrapper_ir}"
     );
     assert!(
@@ -13407,21 +13474,21 @@ fn typed_f64_method_clone_keeps_i32_locals_raw_until_f64_use() {
 
     assert!(
         ir.contains(&format!(
-            "define internal double @{typed}(double %arg21, i32 %arg22)"
+            "define internal double @{typed}(double %arg0, i32 %arg1)"
         )),
         "typed f64 method clone should accept the raw i32 parameter:\n{ir}"
     );
     assert!(
-        typed_ir.contains(" or i32 %arg22, 1")
+        typed_ir.contains(" or i32 %arg1, 1")
             && typed_ir.contains("sitofp i32 ")
             && typed_ir.contains(" fadd double")
-            && !unboxes_i32_arg(&typed_ir)
+            && !unboxes_i32_arg(typed_ir)
             && !typed_ir.contains("js_nanbox"),
         "typed f64 method clone should keep the Int32 local raw until f64 arithmetic:\n{typed_ir}"
     );
     assert!(
-        guards_i32_arg(&wrapper_ir)
-            && unboxes_i32_arg(&wrapper_ir)
+        guards_i32_arg(wrapper_ir)
+            && unboxes_i32_arg(wrapper_ir)
             && wrapper_ir.contains(&format!("call double @{typed}(double "))
             && wrapper_ir.contains(&format!("call double @{generic_body}(")),
         "public method wrapper should guard/unbox the Int32 ABI arg and keep fallback:\n{wrapper_ir}"
@@ -13429,8 +13496,8 @@ fn typed_f64_method_clone_keeps_i32_locals_raw_until_f64_use() {
     assert!(
         caller_ir.contains("typed_f64_method.fast")
             && caller_ir.contains("typed_f64_method.generic")
-            && guards_i32_arg(&caller_ir)
-            && unboxes_i32_arg(&caller_ir)
+            && guards_i32_arg(caller_ir)
+            && unboxes_i32_arg(caller_ir)
             && caller_ir.contains(&format!("call double @{typed}(double "))
             && caller_ir.contains(&format!("call double @{generic_body}(")),
         "exact direct method call should use the raw clone with generic-body fallback:\n{caller_ir}"
@@ -13451,19 +13518,19 @@ fn typed_string_method_clone_emits_internal_clone_and_guarded_direct_call() {
     let caller_ir = body_ir_section(&ir, caller);
 
     assert!(
-        ir.contains(&format!("define internal i64 @{typed}(i64 %arg21)")),
+        ir.contains(&format!("define internal i64 @{typed}(i64 %arg0)")),
         "typed-string method clone should use raw i64 StringHeader handles:\n{ir}"
     );
     assert!(
         ir.contains(&format!(
-            "define double @{public}(double %this_arg, double %arg21)"
+            "define double @{public}(double %this_arg, double %arg0)"
         )) && ir.contains(&format!(
-            "define internal double @{generic_body}(double %this_arg, double %arg21)"
+            "define internal double @{generic_body}(double %this_arg, double %arg0)"
         )),
         "typed-string method should expose a public JSValue wrapper and keep an internal generic body:\n{ir}"
     );
     assert!(
-        guards_string_arg(&wrapper_ir)
+        guards_string_arg(wrapper_ir)
             && wrapper_ir.contains("call i64 @js_typed_string_arg_to_raw")
             && wrapper_ir.contains(&format!("call i64 @{typed}(i64 "))
             && wrapper_ir.contains("call double @js_nanbox_string(i64 ")
@@ -13474,7 +13541,7 @@ fn typed_string_method_clone_emits_internal_clone_and_guarded_direct_call() {
         contains_inline_direct_method_shape_guard(caller_ir)
             && caller_ir.contains("typed_string_method.fast")
             && caller_ir.contains("typed_string_method.generic")
-            && guards_string_arg(&caller_ir)
+            && guards_string_arg(caller_ir)
             && caller_ir.contains("call i64 @js_typed_string_arg_to_raw")
             && caller_ir.contains(&format!("call i64 @{typed}(i64 "))
             && caller_ir.contains("call double @js_nanbox_string(i64 "),
@@ -13592,7 +13659,7 @@ fn typed_string_method_clone_rejects_dynamic_receiver_direct_call_site() {
     );
 
     assert!(
-        ir.contains(&format!("define internal i64 @{typed}(i64 %arg21)"))
+        ir.contains(&format!("define internal i64 @{typed}(i64 %arg0)"))
             && ir.contains(&format!("define double @{public}(")),
         "eligible method should still expose its public wrapper even when this call site is dynamic:\n{ir}"
     );
@@ -13613,20 +13680,18 @@ fn typed_i1_method_clone_emits_internal_clone_and_guarded_direct_call() {
     let generic_body = "perry_method_typed_i1_method_eligible_ts__Switch__check$generic";
     let typed = "perry_method_typed_i1_method_eligible_ts__Switch__check$typed_i1";
     assert!(
-        ir.contains(&format!(
-            "define internal i1 @{typed}(i1 %arg21, i1 %arg22)"
-        )),
+        ir.contains(&format!("define internal i1 @{typed}(i1 %arg0, i1 %arg1)")),
         "typed method clone should use i1 formal params and i1 return:\n{ir}"
     );
     assert!(
         ir.contains(&format!(
-            "define double @{public}(double %this_arg, double %arg21, double %arg22)"
+            "define double @{public}(double %this_arg, double %arg0, double %arg1)"
         )),
         "public method ABI wrapper must remain emitted:\n{ir}"
     );
     assert!(
         ir.contains(&format!(
-            "define internal double @{generic_body}(double %this_arg, double %arg21, double %arg22)"
+            "define internal double @{generic_body}(double %this_arg, double %arg0, double %arg1)"
         )),
         "generic method ABI body must remain emitted separately:\n{ir}"
     );
@@ -13675,7 +13740,7 @@ fn typed_i1_method_public_trampoline_dispatches_before_generic_body() {
     let wrapper_ir = function_ir_section(&ir, public);
 
     assert!(
-        guards_bool_arg(&wrapper_ir) && unboxes_bool_arg(&wrapper_ir),
+        guards_bool_arg(wrapper_ir) && unboxes_bool_arg(wrapper_ir),
         "public method wrapper should guard and unbox boolean JSValue args:\n{wrapper_ir}"
     );
     let typed_call = wrapper_ir
@@ -13755,7 +13820,7 @@ fn typed_i1_numeric_predicate_method_uses_f64_params_and_guarded_direct_call() {
 
     assert!(
         ir.contains(&format!(
-            "define internal i1 @{typed}(double %arg21, double %arg22)"
+            "define internal i1 @{typed}(double %arg0, double %arg1)"
         )),
         "numeric predicate method clone should use f64 params and i1 return:\n{ir}"
     );
@@ -13764,14 +13829,15 @@ fn typed_i1_numeric_predicate_method_uses_f64_params_and_guarded_direct_call() {
         "numeric predicate method body should stay in native f64/i1 SSA:\n{typed_ir}"
     );
     assert!(
-        guards_number_arg(&wrapper_ir)
-            && !tests_int32_tag(&wrapper_ir)
+        guards_number_arg(wrapper_ir)
+            && !tests_int32_tag(wrapper_ir)
             && wrapper_ir.contains(&format!("call i1 @{typed}(double ")),
         "public method wrapper should guard/unbox f64 args before the i1 clone:\n{wrapper_ir}"
     );
     assert!(
         contains_inline_direct_method_shape_guard(caller_ir)
-            && guards_number_arg_banded(&caller_ir) && !tests_int32_tag(&caller_ir)
+            && guards_number_arg_banded(caller_ir)
+            && !tests_int32_tag(caller_ir)
             && caller_ir.contains(&format!("call i1 @{typed}(double ")),
         "exact direct method call should use the mixed-signature typed-i1 clone after f64 guards:\n{caller_ir}"
     );
@@ -13796,9 +13862,8 @@ fn typed_i1_numeric_predicate_method_uses_f64_params_and_guarded_direct_call() {
                 && record["consumer"] == "typed_i1_method_direct_call"
                 && record["notes"].as_array().is_some_and(|notes| {
                     notes.iter().any(|note| {
-                        note.as_str().is_some_and(|text| {
-                            text.contains(&format!("typed_clone={typed}"))
-                        })
+                        note.as_str()
+                            .is_some_and(|text| text.contains(&format!("typed_clone={typed}")))
                     }) && notes.iter().any(|note| {
                         note.as_str().is_some_and(|text| {
                             text.contains(&format!("generic_method={generic_body}"))
@@ -13871,19 +13936,19 @@ fn typed_f64_method_clone_emits_internal_clone_and_guarded_direct_call() {
     let typed = "perry_method_typed_f64_method_abi_ts__Calc__mix$typed_f64";
     assert!(
         ir.contains(&format!(
-            "define internal double @{typed}(double %arg21, double %arg22)"
+            "define internal double @{typed}(double %arg0, double %arg1)"
         )),
         "typed method clone should use only f64 formal params and f64 return:\n{ir}"
     );
     assert!(
         ir.contains(&format!(
-            "define double @{public}(double %this_arg, double %arg21, double %arg22)"
+            "define double @{public}(double %this_arg, double %arg0, double %arg1)"
         )),
         "public method ABI wrapper must remain emitted:\n{ir}"
     );
     assert!(
         ir.contains(&format!(
-            "define internal double @{generic_body}(double %this_arg, double %arg21, double %arg22)"
+            "define internal double @{generic_body}(double %this_arg, double %arg0, double %arg1)"
         )),
         "generic method ABI body must remain emitted separately:\n{ir}"
     );
@@ -13926,7 +13991,7 @@ fn typed_f64_method_public_trampoline_dispatches_before_generic_body() {
     let wrapper_ir = function_ir_section(&ir, public);
 
     assert!(
-        guards_number_arg(&wrapper_ir) && !tests_int32_tag(&wrapper_ir),
+        guards_number_arg(wrapper_ir) && !tests_int32_tag(wrapper_ir),
         "public method wrapper should guard and unbox numeric JSValue args:\n{wrapper_ir}"
     );
     let typed_call = wrapper_ir
@@ -13993,9 +14058,7 @@ fn typed_f64_method_clone_rejects_this_default_rest_and_any() {
 
 #[test]
 fn typed_f64_receiver_method_clone_raw_loads_after_composed_guards() {
-    // NOT pinned, deliberately (#7493). #7493's sweep listed this among the
-    // failures `PERRY_RS4GC=0` heals; run alone it fails under BOTH lowerings,
-    // so that reading was an artifact of whole-suite ordering. It is a plain
+    // NOT pinned, deliberately (#7493): run alone it fails under BOTH lowerings. It is a plain
     // drifted assertion — the caller no longer emits a `$generic` call on guard
     // failure — and is tracked in #7506, not here.
     let ir = String::from_utf8(compile_module_with_static_shapes(
@@ -14012,13 +14075,13 @@ fn typed_f64_receiver_method_clone_raw_loads_after_composed_guards() {
 
     assert!(
         ir.contains(&format!(
-            "define internal double @{typed}(i64 %this_obj, double %arg21)"
+            "define internal double @{typed}(i64 %this_obj, double %arg0)"
         )),
         "receiver method clone should take a raw receiver handle plus raw f64 args:\n{ir}"
     );
     assert!(
         ir.contains(&format!(
-            "define double @{public}(double %this_arg, double %arg21)"
+            "define double @{public}(double %this_arg, double %arg0)"
         )),
         "public method ABI must stay boxed:\n{ir}"
     );
@@ -14068,14 +14131,14 @@ fn typed_f64_receiver_method_clone_raw_loads_after_composed_guards() {
     let typed_call_text = format!("call double @{typed}(i64 ");
     assert!(
         !typed_call_reachable_without(
-            &caller_ir,
+            caller_ir,
             &typed_call_text,
             &["method_direct.inline_deref", "method_direct.runtime_guard"]
         ),
         "receiver clone must run only after the method-direct guard:\n{caller_ir}"
     );
     assert!(
-        !typed_call_reachable_without(&caller_ir, &typed_call_text, &["class_field_inline."]),
+        !typed_call_reachable_without(caller_ir, &typed_call_text, &["class_field_inline."]),
         "receiver clone must run only after the raw-f64 field guards:\n{caller_ir}"
     );
     // The guard-failure edge calls `$pshape`, a Ptr<Shape> clone. That is a refinement, not a
@@ -14268,7 +14331,7 @@ fn typed_f64_closure_clone_emits_internal_clone_and_guarded_direct_call() {
     let wrapper_ir = function_ir_section(&ir, public);
     assert!(
         ir.contains(&format!(
-            "define internal double @{typed}(i64 %this_closure, double %arg31, double %arg32)"
+            "define internal double @{typed}(i64 %this_closure, double %arg0, double %arg1)"
         )),
         "typed closure clone should carry the closure handle plus f64 formal params and f64 return:\n{ir}"
     );
@@ -14288,7 +14351,7 @@ fn typed_f64_closure_clone_emits_internal_clone_and_guarded_direct_call() {
         "{ir}"
     );
     assert!(
-        guards_number_arg(&wrapper_ir) && !tests_int32_tag(&wrapper_ir),
+        guards_number_arg(wrapper_ir) && !tests_int32_tag(wrapper_ir),
         "public closure wrapper should guard and unbox numeric JSValue args:\n{wrapper_ir}"
     );
     assert!(
@@ -14375,18 +14438,17 @@ fn typed_f64_closure_clone_accepts_immutable_numeric_capture() {
     assert!(
         loads_entry_capture_word(typed_ir, 0)
             && typed_ir.contains("bitcast i64")
-            && !tests_int32_tag(&typed_ir),
+            && !tests_int32_tag(typed_ir),
         "typed-f64 captured closure should load immutable numeric capture as JSValue bits inline from the closure handle:\n{typed_ir}"
     );
     assert!(
-        loads_entry_capture_word(wrapper_ir, 0)
-            && guards_number_arg(&wrapper_ir),
+        loads_entry_capture_word(wrapper_ir, 0) && guards_number_arg(wrapper_ir),
         "public typed-f64 wrapper must validate capture bits before entering the raw clone:\n{wrapper_ir}"
     );
     assert!(
         caller_ir.contains("closure_direct.typed_f64")
             && caller_ir.contains("call i64 @js_closure_get_capture_bits")
-            && guards_number_arg_banded(&caller_ir)
+            && guards_number_arg_banded(caller_ir)
             && caller_ir.contains(&format!("call double @{generic_body}(i64 ")),
         "direct typed-f64 calls must guard captures and retain their generic branch:\n{caller_ir}"
     );
@@ -14422,7 +14484,7 @@ fn typed_i32_closure_clone_emits_internal_clone_and_guarded_direct_call() {
     let wrapper_ir = function_ir_section(&ir, public);
     assert!(
         ir.contains(&format!(
-            "define internal i32 @{typed}(i64 %this_closure, i32 %arg31, i32 %arg32)"
+            "define internal i32 @{typed}(i64 %this_closure, i32 %arg0, i32 %arg1)"
         )),
         "typed-i32 closure clone should carry the closure handle plus i32 params and i32 return:\n{ir}"
     );
@@ -14438,8 +14500,8 @@ fn typed_i32_closure_clone_emits_internal_clone_and_guarded_direct_call() {
         "closure allocation must keep storing the public wrapper pointer:\n{ir}"
     );
     assert!(
-        guards_i32_arg(&wrapper_ir)
-            && unboxes_i32_arg(&wrapper_ir)
+        guards_i32_arg(wrapper_ir)
+            && unboxes_i32_arg(wrapper_ir)
             && wrapper_ir.contains(&format!("call i32 @{typed}(i64 %this_closure")),
         "public closure wrapper should guard/unbox Int32 JSValue args and call the typed clone:\n{wrapper_ir}"
     );
@@ -14517,18 +14579,17 @@ fn typed_i32_closure_clone_accepts_immutable_i32_capture() {
     assert!(
         loads_entry_capture_word(typed_ir, 0)
             && typed_ir.contains("bitcast i64")
-            && unboxes_i32_arg(&typed_ir),
+            && unboxes_i32_arg(typed_ir),
         "typed-i32 captured closure should load immutable Int32 capture through the closure handle:\n{typed_ir}"
     );
     assert!(
-        loads_entry_capture_word(wrapper_ir, 0)
-            && guards_i32_arg(&wrapper_ir),
+        loads_entry_capture_word(wrapper_ir, 0) && guards_i32_arg(wrapper_ir),
         "public typed-i32 wrapper must validate capture bits before entering the raw clone:\n{wrapper_ir}"
     );
     assert!(
         caller_ir.contains("closure_direct.typed_i32")
             && caller_ir.contains("call i64 @js_closure_get_capture_bits")
-            && guards_i32_arg(&caller_ir)
+            && guards_i32_arg(caller_ir)
             && caller_ir.contains(&format!("call double @{generic_body}(i64 ")),
         "direct typed-i32 calls must guard captures and retain their generic branch:\n{caller_ir}"
     );
@@ -14591,11 +14652,11 @@ fn typed_i32_closure_clone_rejects_dynamic_callee_call_site() {
         "eligible closure should still have an internal typed-i32 clone:\n{ir}"
     );
     assert!(
-        !caller_ir.contains(&format!("call i32 @{typed}(")) && !guards_i32_arg(&caller_ir),
+        !caller_ir.contains(&format!("call i32 @{typed}(")) && !guards_i32_arg(caller_ir),
         "dynamic closure callee must not direct-call the typed-i32 clone:\n{caller_ir}"
     );
     assert!(
-        guards_i32_arg(&wrapper_ir)
+        guards_i32_arg(wrapper_ir)
             && wrapper_ir.contains(&format!("call i32 @{typed}("))
             && wrapper_ir.contains(&format!("call double @{generic_body}(")),
         "dynamic runtime dispatch should enter the public closure wrapper, which owns typed-i32 guards:\n{wrapper_ir}"
@@ -14618,7 +14679,7 @@ fn typed_i1_closure_clone_emits_internal_clone_and_guarded_direct_call() {
     let wrapper_ir = function_ir_section(&ir, public);
     assert!(
         ir.contains(&format!(
-            "define internal i1 @{typed}(i64 %this_closure, i1 %arg31, i1 %arg32)"
+            "define internal i1 @{typed}(i64 %this_closure, i1 %arg0, i1 %arg1)"
         )),
         "typed closure clone should carry the closure handle plus i1 formal params and i1 return:\n{ir}"
     );
@@ -14638,7 +14699,7 @@ fn typed_i1_closure_clone_emits_internal_clone_and_guarded_direct_call() {
         "{ir}"
     );
     assert!(
-        guards_bool_arg(&wrapper_ir) && unboxes_bool_arg(&wrapper_ir),
+        guards_bool_arg(wrapper_ir) && unboxes_bool_arg(wrapper_ir),
         "public closure wrapper should guard and unbox boolean JSValue args:\n{wrapper_ir}"
     );
     assert!(
@@ -14716,12 +14777,13 @@ fn typed_i1_numeric_predicate_closure_uses_f64_params_and_guarded_direct_call() 
     let wrapper_ir = function_ir_section(&ir, public);
     assert!(
         ir.contains(&format!(
-            "define internal i1 @{typed}(i64 %this_closure, double %arg31, double %arg32)"
+            "define internal i1 @{typed}(i64 %this_closure, double %arg0, double %arg1)"
         )),
         "numeric-predicate typed closure clone should use f64 params and i1 return:\n{ir}"
     );
     assert!(
-        guards_number_arg(&wrapper_ir) && !tests_int32_tag(&wrapper_ir)
+        guards_number_arg(wrapper_ir)
+            && !tests_int32_tag(wrapper_ir)
             && wrapper_ir.contains(&format!("call i1 @{typed}(i64 %this_closure")),
         "public closure wrapper should guard/unbox numeric JSValue args and call the typed clone:\n{wrapper_ir}"
     );
@@ -14787,18 +14849,17 @@ fn typed_i1_closure_clone_accepts_immutable_boolean_capture() {
     assert!(
         loads_entry_capture_word(typed_ir, 0)
             && typed_ir.contains("bitcast i64")
-            && unboxes_bool_arg(&typed_ir),
+            && unboxes_bool_arg(typed_ir),
         "typed-i1 captured closure should load immutable boolean capture as JSValue bits through the closure handle:\n{typed_ir}"
     );
     assert!(
-        loads_entry_capture_word(wrapper_ir, 0)
-            && guards_bool_arg(&wrapper_ir),
+        loads_entry_capture_word(wrapper_ir, 0) && guards_bool_arg(wrapper_ir),
         "public typed-i1 wrapper must validate capture bits before entering the raw clone:\n{wrapper_ir}"
     );
     assert!(
         caller_ir.contains("closure_direct.typed_i1")
             && caller_ir.contains("call i64 @js_closure_get_capture_bits")
-            && guards_bool_arg(&caller_ir)
+            && guards_bool_arg(caller_ir)
             && caller_ir.contains(&format!("call double @{generic_body}(i64 ")),
         "direct typed-i1 calls must guard captures and retain their generic branch:\n{caller_ir}"
     );
@@ -14839,11 +14900,11 @@ fn typed_i1_closure_clone_rejects_dynamic_callee_call_site() {
         "eligible closure should still have an internal typed-i1 clone:\n{ir}"
     );
     assert!(
-        !caller_ir.contains(&format!("call i1 @{typed}(")) && !guards_bool_arg(&caller_ir),
+        !caller_ir.contains(&format!("call i1 @{typed}(")) && !guards_bool_arg(caller_ir),
         "dynamic closure callee must not direct-call the typed-i1 clone:\n{caller_ir}"
     );
     assert!(
-        guards_bool_arg(&wrapper_ir)
+        guards_bool_arg(wrapper_ir)
             && wrapper_ir.contains(&format!("call i1 @{typed}("))
             && wrapper_ir.contains(&format!("call double @{generic_body}(")),
         "dynamic runtime dispatch should enter the public closure wrapper, which owns typed guards:\n{wrapper_ir}"
@@ -14866,7 +14927,7 @@ fn typed_string_closure_clone_emits_internal_clone_and_guarded_direct_call() {
     let wrapper_ir = function_ir_section(&ir, public);
     assert!(
         ir.contains(&format!(
-            "define internal i64 @{typed}(i64 %this_closure, i64 %arg31)"
+            "define internal i64 @{typed}(i64 %this_closure, i64 %arg0)"
         )),
         "typed string closure clone should carry the closure handle plus raw string handles:\n{ir}"
     );
@@ -14882,7 +14943,7 @@ fn typed_string_closure_clone_emits_internal_clone_and_guarded_direct_call() {
         "closure allocation must keep storing the public wrapper pointer:\n{ir}"
     );
     assert!(
-        guards_string_arg(&wrapper_ir)
+        guards_string_arg(wrapper_ir)
             && wrapper_ir.contains("call i64 @js_typed_string_arg_to_raw")
             && wrapper_ir.contains(&format!("call i64 @{typed}(i64 %this_closure"))
             && wrapper_ir.contains("call double @js_nanbox_string"),
@@ -14932,8 +14993,7 @@ fn typed_string_closure_clone_accepts_immutable_string_capture() {
         "typed-string captured closure should load immutable string capture as guarded JSValue bits through the closure handle:\n{typed_ir}"
     );
     assert!(
-        loads_entry_capture_word(wrapper_ir, 0)
-            && guards_string_arg(&wrapper_ir),
+        loads_entry_capture_word(wrapper_ir, 0) && guards_string_arg(wrapper_ir),
         "public typed-string closure wrapper should guard immutable string captures before entering the raw clone:\n{wrapper_ir}"
     );
     assert!(
@@ -15010,11 +15070,11 @@ fn typed_string_closure_clone_rejects_dynamic_callee_call_site() {
         "eligible closure should still have an internal typed-string clone:\n{ir}"
     );
     assert!(
-        !caller_ir.contains(&format!("call i64 @{typed}(")) && !guards_string_arg(&caller_ir),
+        !caller_ir.contains(&format!("call i64 @{typed}(")) && !guards_string_arg(caller_ir),
         "dynamic closure callee must not direct-call the typed-string clone:\n{caller_ir}"
     );
     assert!(
-        guards_string_arg(&wrapper_ir)
+        guards_string_arg(wrapper_ir)
             && wrapper_ir.contains(&format!("call i64 @{typed}("))
             && wrapper_ir.contains("call double @js_nanbox_string")
             && wrapper_ir.contains(&format!("call double @{generic_body}(")),
@@ -15396,27 +15456,36 @@ fn scalar_method_boolean_predicate_rejects_unproven_numeric_arguments() {
     );
     let records = artifact["records"].as_array().unwrap();
     assert!(
-        records.iter().filter(|record| {
-            record["expr_kind"] == "ScalarReceiverMaterializeField"
-                && record["consumer"] == "scalar_receiver_materialize.direct_field_store"
-                && record["local_id"] == 20
-                && record["access_mode"] == "checked_native"
-                && record["materialization_reason"] == "runtime_api"
-                && record_has_note(record, "receiver_materialization=direct_slot")
-                && record_has_note(record, "field_layout=fixed_slot_array")
-                && record_has_note(record, "raw_f64_field=1")
-                && record_has_note(record, "pointer_bitmap=non_pointer")
-        }).count() == 2,
+        records
+            .iter()
+            .filter(|record| {
+                record["expr_kind"] == "ScalarReceiverMaterializeField"
+                    && record["consumer"] == "scalar_receiver_materialize.direct_field_store"
+                    && record["local_id"] == 20
+                    && record["access_mode"] == "checked_native"
+                    && record["materialization_reason"] == "runtime_api"
+                    && record_has_note(record, "receiver_materialization=direct_slot")
+                    && record_has_note(record, "field_layout=fixed_slot_array")
+                    && record_has_note(record, "raw_f64_field=1")
+                    && record_has_note(record, "pointer_bitmap=non_pointer")
+            })
+            .count()
+            == 2,
         "fallback materialization should restore both scalar numeric fields through direct fixed slots:\n{artifact:#}"
     );
     assert!(
-        records.iter().filter(|record| {
-            record["expr_kind"] == "WriteBarrierElided"
-                && record["consumer"] == "write_barrier.elided_scalar_receiver_materialize_raw_f64"
-                && record["local_id"] == 20
-                && record_has_note(record, "reason=scalar_receiver_raw_f64_field_pointer_free")
-                && record_has_note(record, "pointer_bitmap=non_pointer")
-        }).count() == 2,
+        records
+            .iter()
+            .filter(|record| {
+                record["expr_kind"] == "WriteBarrierElided"
+                    && record["consumer"]
+                        == "write_barrier.elided_scalar_receiver_materialize_raw_f64"
+                    && record["local_id"] == 20
+                    && record_has_note(record, "reason=scalar_receiver_raw_f64_field_pointer_free")
+                    && record_has_note(record, "pointer_bitmap=non_pointer")
+            })
+            .count()
+            == 2,
         "fallback materialization should record raw-f64 pointer-free barrier elision for both fields:\n{artifact:#}"
     );
     assert!(
@@ -15573,7 +15642,7 @@ fn scalar_method_boolean_predicate_guards_public_numeric_argument_expressions() 
         ir.contains("scalar_method_arg_guard.fast")
             && ir.contains("scalar_method_arg_guard.fallback")
             && ir.matches(", 9221401712017801215").count() >= 2
-            && !tests_int32_tag(&ir)
+            && !tests_int32_tag(ir)
             && ir.contains("fmul double")
             && ir.contains("fadd double"),
         "public numeric arg expression should guard locals and rebuild arithmetic as raw f64 before scalar inline:\n{ir}"
@@ -15629,7 +15698,11 @@ fn scalar_method_boolean_predicate_guards_public_numeric_argument_expressions() 
                 && record["consumer"] == "scalar_method_summary_materialized_fallback"
                 && record["access_mode"] == "dynamic_fallback"
                 && record["materialization_reason"] == "runtime_api"
-                && record_has_scalar_method_summary_fact(record, "rejected_facts", "arg_guard_failed")
+                && record_has_scalar_method_summary_fact(
+                    record,
+                    "rejected_facts",
+                    "arg_guard_failed",
+                )
                 && record_has_scalar_method_summary_detail(
                     record,
                     "rejected_facts",
@@ -16629,13 +16702,27 @@ fn static_put_value_keeps_the_inline_store_when_rhs_can_allocate() {
 // it has to live where the next PR to move that store will run it.
 
 /// The static-key store-site entries (`perry_store_or_put`) of `module`'s IR, counted per
-/// literal key `0..keys` (the key operand traced back to the load of
-/// `@<module>_.str.K.handle`). A miss entry whose key is not such a literal
-/// fails the test.
-fn put_miss_entries_per_key(ir: &str, module: &str, keys: usize) -> Vec<usize> {
+/// literal key of `keys` (the key operand traced back to the load of
+/// `@<module>_.str.K.handle`, whose `.bytes` sibling spells the key). A miss
+/// entry whose key is not such a literal fails the test.
+fn put_miss_entries_per_key(ir: &str, module: &str, keys: &[&str]) -> Vec<usize> {
     let handle = format!("{module}_.str.");
+    let names: Vec<&str> = keys
+        .iter()
+        .map(|key| {
+            let bytes = format!(" c\"{key}\\00\"");
+            ir.lines()
+                .filter_map(|line| line.strip_prefix('@')?.strip_prefix(handle.as_str()))
+                .find_map(|line| {
+                    line.ends_with(&bytes)
+                        .then(|| line.split_once(".bytes = "))?
+                })
+                .unwrap_or_else(|| panic!("no literal {key}:\n{ir}"))
+                .0
+        })
+        .collect();
     let mut key_of: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut counts = vec![0; keys];
+    let mut counts = vec![0; keys.len()];
     for line in ir.lines() {
         let line = line.trim();
         let Some((lhs, rhs)) = line.split_once(" = ") else {
@@ -16645,7 +16732,7 @@ fn put_miss_entries_per_key(ir: &str, module: &str, keys: usize) -> Vec<usize> {
         let key = if let Some(rest) = rhs.strip_prefix("load double, ptr @") {
             rest.strip_prefix(handle.as_str())
                 .and_then(|r| r.strip_suffix(".handle"))
-                .and_then(|k| k.parse::<usize>().ok())
+                .and_then(|k| names.iter().position(|name| *name == k))
         } else if let Some(rest) = rhs
             .strip_prefix("bitcast double ")
             .or_else(|| rhs.strip_prefix("bitcast i64 "))
@@ -16656,7 +16743,7 @@ fn put_miss_entries_per_key(ir: &str, module: &str, keys: usize) -> Vec<usize> {
         } else if let Some(args) = rhs.strip_prefix("call double @perry_store_or_put(") {
             // `(ptr dir, i64 target, i64 key, i64 hash, double value, i32 strict)`
             match traced(args.split(", ").nth(2).and_then(|a| a.strip_prefix("i64 "))) {
-                Some(k) if k < keys => counts[k] += 1,
+                Some(k) => counts[k] += 1,
                 _ => panic!("a miss entry whose key is not a literal key handle: {line}\n{ir}"),
             }
             None
@@ -16810,11 +16897,11 @@ fn nested_same_shape_object_writes_version_one_through_four_fields() {
             let mut collected = String::new();
             let mut in_fast_block = false;
             for line in ir.lines() {
-                if let Some(label) = line.strip_suffix(':') {
-                    if !label.starts_with(char::is_whitespace) && !label.contains(' ') {
-                        in_fast_block = label.starts_with("object_array_write.loop.fast.");
-                        continue;
-                    }
+                if let Some(label) = line.strip_suffix(':')
+                    && !(label.starts_with(char::is_whitespace) || label.contains(' '))
+                {
+                    in_fast_block = label.starts_with("object_array_write.loop.fast.");
+                    continue;
                 }
                 if in_fast_block {
                     collected.push_str(line);
@@ -16929,7 +17016,7 @@ fn nested_same_shape_object_writes_version_one_through_four_fields() {
     let Some(Expr::Compare { right, .. }) = condition else {
         panic!("expected inner loop condition");
     };
-    *right = Box::new(length(objects));
+    **right = length(objects);
 
     let nonzero_dynamic_bound = compile_ir(
         "nested_object_write_nonzero_dynamic_bound_loop",
@@ -16957,7 +17044,11 @@ fn nested_same_shape_object_writes_version_one_through_four_fields() {
     // region versions the rejected loop and the five sites are lowered once
     // per generic copy of the body. Every copy must keep each site's miss
     // entry: the entries come in whole sets, the same count for every key.
-    let per_key = put_miss_entries_per_key(&rejected, "nested_object_write5_loop", 5);
+    let per_key = put_miss_entries_per_key(
+        &rejected,
+        "nested_object_write5_loop",
+        &["a", "b", "c", "d", "e"],
+    );
     assert!(
         per_key[0] >= 1 && per_key.iter().all(|c| *c == per_key[0]),
         "the bounded rejection must preserve the miss entry of each of the five semantic write sites in every copy (entries per key: {per_key:?}):\n{rejected}"
@@ -16979,12 +17070,12 @@ fn nested_same_shape_object_writes_version_one_through_four_fields() {
     let Stmt::Expr(Expr::PutValueSet { value, .. }) = &mut inner_body[1] else {
         panic!("expected object field write");
     };
-    *value = Box::new(Expr::Binary {
+    **value = Expr::Binary {
         byte_offset: 0,
         op: BinaryOp::Add,
         left: Box::new(Expr::Number(f64::MAX)),
         right: Box::new(Expr::Number(f64::MAX)),
-    });
+    };
     let nonfinite = compile_ir("nested_object_write_nonfinite_loop", nonfinite_body);
     assert!(
         !nonfinite.contains("call i64 @js_object_array_numeric_write_guard")
@@ -17045,9 +17136,17 @@ fn element_to_element_numeric_store_takes_the_inline_guard_tier() {
     // `is_valid_obj_ptr`'s upper bound, which `gc_header_for_user_addr` applies
     // before the out-of-line guard dereferences anything.
     // The band test measures from the 2 MiB handle band, so the ceiling reads
-    // 2^47 - 2 MiB.
+    // the host target's bound (2^47; 2^48 on Linux-family AArch64) - 2 MiB.
+    let ceiling: u64 = if cfg!(all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    )) {
+        1 << 48
+    } else {
+        1 << 47
+    };
     assert!(
-        ir.contains("140737486258176"),
+        ir.contains(&format!(", {}", ceiling - (2 << 20))),
         "the inline tier must bound the receiver address from ABOVE before \
          dereferencing it for a store (#7396):\n{ir}"
     );
@@ -17071,6 +17170,75 @@ fn element_to_element_numeric_store_takes_the_inline_guard_tier() {
     );
 }
 
+/// The inline store's address ceiling is the TARGET's `is_valid_obj_ptr` bound,
+/// not a fixed 2^47. Linux-family AArch64 maps user memory in the whole low
+/// 48-bit range: with a 2^47 ceiling every array there failed the guard and
+/// every indexed store took the runtime call.
+#[test]
+fn inline_store_guard_ceiling_is_the_target_heap_bound() {
+    const LOW_47: u64 = 1 << 47;
+    const LOW_48: u64 = 1 << 48;
+    let arr = 1u32;
+    for (triple, bound) in [
+        ("x86_64-unknown-linux-gnu", LOW_47),
+        ("x86_64-unknown-linux-musl", LOW_47),
+        ("x86_64-linux-android", LOW_47),
+        ("x86_64-pc-windows-msvc", LOW_47),
+        ("x86_64-apple-darwin", LOW_47),
+        ("aarch64-apple-darwin", LOW_47),
+        ("aarch64-apple-ios", LOW_47),
+        ("aarch64-unknown-linux-ohos", LOW_47),
+        ("aarch64-unknown-linux-gnu", LOW_48),
+        ("aarch64-unknown-linux-musl", LOW_48),
+        ("aarch64-linux-android", LOW_48),
+    ] {
+        let body = vec![
+            Stmt::Let {
+                lexical: false,
+                byte_offset: 0,
+                id: arr,
+                name: "arr".to_string(),
+                ty: Type::Array(Box::new(Type::Number)),
+                mutable: false,
+                init: Some(Expr::Array(vec![int(1), int(2), int(3)], None)),
+            },
+            array_set(arr, int(0), index_get(arr, int(2))),
+        ];
+        let mut opts = empty_opts();
+        opts.target = Some(triple.to_string());
+        let ir = compile_ir_with_opts("store_guard_ceiling", body, opts);
+        // The guard's branch: `br i1 %ok, label %idxset.guard.deref…`; `%ok`
+        // is the band compare whose right operand is the ceiling less the
+        // 2 MiB handle band.
+        let branch = ir
+            .lines()
+            .find(|line| {
+                line.trim_start().starts_with("br i1 ")
+                    && line
+                        .split("label %")
+                        .nth(1)
+                        .is_some_and(|l| l.starts_with("idxset.guard.deref"))
+            })
+            .unwrap_or_else(|| panic!("{triple}: no inline store guard branch:\n{ir}"));
+        let ok = branch
+            .trim_start()
+            .trim_start_matches("br i1 ")
+            .split(',')
+            .next()
+            .unwrap();
+        let compare = ir
+            .lines()
+            .find(|line| line.trim_start().starts_with(&format!("{ok} = ")))
+            .unwrap_or_else(|| panic!("{triple}: `{ok}` is not defined:\n{ir}"));
+        assert!(
+            compare.contains("icmp ult i64 ")
+                && compare.ends_with(&format!(", {}", bound - (2 << 20))),
+            "{triple}: the inline store must bound the receiver address by the \
+             target's heap ceiling {bound:#x} less the handle band, got `{compare}`"
+        );
+    }
+}
+
 /// #7288: a SLOPPY-mode `obj.f = <number>` on a declared `number` field of a
 /// known class must take the inline class-field raw store, not a per-write
 /// inline-cache miss.
@@ -17080,9 +17248,7 @@ fn element_to_element_numeric_store_takes_the_inline_guard_tier() {
 /// hence strict. So the identical `.ts` file compiled inside the Perry checkout
 /// (whose root `package.json` is `"type": "module"`) took the fast arm at 83 ms,
 /// and compiled in a user's scratch directory took the slow arm at 3.8 s — a
-/// 46x cliff with no diagnosable cause, and the reason
-/// `benchmarks/results/public-node-bun-v1.json` reported 79 ms for
-/// `09_method_calls` while a user running the same file saw 3.4 s.
+/// 46x cliff with no diagnosable cause, in `benchmarks/classes/method-calls.ts`.
 ///
 /// Asserts the codegen decision, not wall-clock time, and asserts the arm is
 /// LIVE (the fast block exists) rather than merely that nothing threw. The
@@ -17263,7 +17429,7 @@ fn sloppy_class_field_pointer_store_takes_the_inline_boxed_store() {
             .find(|line| line.contains("call double @perry_store_or_put("))
             .unwrap();
         assert!(
-            probe.ends_with(", double %arg2)") || probe.contains(", double %"),
+            probe.ends_with(", double %arg1)") || probe.contains(", double %"),
             "strict={strict}: the stored value must be passed to the probe:\n  {probe}"
         );
         assert!(
@@ -17529,48 +17695,5 @@ fn a_literal_compared_through_a_runtime_helper_is_materialized_at_that_boundary(
     }
 }
 
-/// The versioned packed-f64 loop without the quiet-site facts. Its fast
-/// clone is entered only when no call survived in its emitted blocks, and
-/// that scan, not the length hoist's walker, is its proof: the clone is not
-/// asked (#14537) and keeps its inline range store with the side exit. The
-/// slow clone is an ordinary loop: without the facts' word on its sites the
-/// hoist is refused and its condition reads `values.length` at every step.
-fn assert_facts_less_packed_loop_keeps_the_fast_clone(ir: &str) {
-    assert!(
-        ir.contains("call i32 @js_typed_feedback_packed_f64_array_loop_guard"),
-        "the packed-f64 loop guard does not hang on the quiet-site facts:\n{ir}"
-    );
-    let body = ir
-        .find("\nfor.packed_f64_fast.body.")
-        .map(|at| &ir[at + 1..])
-        .map(|rest| &rest[..rest.find("\n\n").unwrap_or(rest.len())])
-        .unwrap_or_else(|| panic!("expected the packed-f64 fast body:\n{ir}"));
-    assert!(
-        body.contains("label %packed_f64_range_store.fast.")
-            && body.contains("label %packed_f64_range_store.side_exit."),
-        "the fast clone stores through the inline range store with its side exit:\n{body}\n\n{ir}"
-    );
-    let slow_cond = ir
-        .find("\nfor.packed_f64_slow.cond.")
-        .map(|at| &ir[at + 1..])
-        .map(|rest| &rest[..rest.find("\n\n").unwrap_or(rest.len())])
-        .unwrap_or_else(|| panic!("expected the packed-f64 slow condition:\n{ir}"));
-    assert!(
-        slow_cond.contains("label %plen."),
-        "without the facts the slow clone reads its length at every step:\n{slow_cond}\n\n{ir}"
-    );
-}
-
-#[test]
-fn packed_f64_loop_store_update_without_quiet_facts_keeps_the_fast_clone() {
-    let ir =
-        compile_ir_for_module_with_opts(packed_f64_store_update_module(), empty_opts()).unwrap();
-    assert_facts_less_packed_loop_keeps_the_fast_clone(&ir);
-}
-
-#[test]
-fn packed_f64_loop_unary_math_store_without_quiet_facts_keeps_the_fast_clone() {
-    let ir = compile_ir_for_module_with_opts(packed_f64_unary_math_store_module(), empty_opts())
-        .unwrap();
-    assert_facts_less_packed_loop_keeps_the_fast_clone(&ir);
-}
+#[path = "native_proof_regressions/packed_f64.rs"]
+mod packed_f64;

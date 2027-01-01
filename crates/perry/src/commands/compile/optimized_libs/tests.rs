@@ -1,11 +1,11 @@
 use super::wrapper_libs::resolve_prebuilt_ext_libs;
 use super::*;
 
-use crate::commands::stdlib_features::compute_required_features;
 use crate::OutputFormat;
+use crate::commands::stdlib_features::compute_required_features;
 
 use super::super::dynamic_code::DynamicGroup;
-use super::super::{find_perry_workspace_root, rust_target_triple, CompilationContext};
+use super::super::{CompilationContext, find_perry_workspace_root, rust_target_triple};
 
 // The env guard now lives at crate root so tests OUTSIDE this module — which
 // read `PATH` while these tests swap it — can take the same lock.
@@ -23,27 +23,28 @@ fn missing_ext_archive_names_emitted_symbols_and_their_providers() {
     let emitted = BTreeSet::from([
         "js_bun_tcp_nm_install".to_string(),
         "js_ext_http_nm_install".to_string(),
-        "js_parcel_watcher_subscribe".to_string(),
+        "js_bun_transpiler_create".to_string(),
     ]);
+    let archive = |name: &str| {
+        let triple = rust_target_triple(None);
+        super::super::well_known::ext_staticlib_filename(name, triple)
+    };
     let definitions = HashSet::new();
     let missing = missing_ext_archive_diagnostics(&emitted, &definitions, &[], None);
     assert_eq!(missing.len(), 2);
     assert!(missing.iter().any(|line| {
         line.contains("js_bun_tcp_nm_install")
-            && line.contains("libperry_stdlib.a")
+            && line.contains(&archive("perry_stdlib"))
             && line.contains("cargo build --release -p perry-stdlib-static")
     }));
     assert!(missing.iter().any(|line| {
-        line.contains("js_parcel_watcher_subscribe")
-            && line.contains("libperry_ext_parcel_watcher.a")
-            && line.contains("cargo build --release -p perry-ext-parcel-watcher")
+        line.contains("js_bun_transpiler_create")
+            && line.contains(&archive("perry_ext_bun"))
+            && line.contains("cargo build --release -p perry-ext-bun")
     }));
 
-    let resolved = [PathBuf::from("/archive/libperry_ext_parcel_watcher.a")];
-    let definitions = HashSet::from([
-        "js_bun_tcp_nm_install".to_string(),
-        "js_ext_http_nm_install".to_string(),
-    ]);
+    let resolved = [PathBuf::from("/archive").join(archive("perry_ext_bun"))];
+    let definitions = HashSet::from(["js_bun_tcp_nm_install", "js_ext_http_nm_install"]);
     assert!(missing_ext_archive_diagnostics(&emitted, &definitions, &resolved, None).is_empty());
 }
 
@@ -67,13 +68,14 @@ fn web_streams_remain_bundled_when_well_known_wrappers_are_enabled() {
 }
 
 /// The emitted-FFI → link derivation resolves to real well-known bindings.
-/// The codegen prefix net routes `js_parcel_watcher_*` to these
+/// The codegen prefix net routes `js_bun_transpiler_*` to these
 /// binding keys; each must exist in the shipped `well_known_bindings.toml`
 /// and map to its `perry-ext-*` crate, or the driver's routing loop would
 /// silently drop the flip.
 #[test]
 fn ext_prefix_binding_keys_resolve_to_wrapper_crates() {
-    for (key, krate) in [("@parcel/watcher", "perry-ext-parcel-watcher")] {
+    {
+        let (key, krate) = ("perry/bun-transpiler", "perry-ext-bun");
         let binding = super::super::well_known::lookup_well_known(key)
             .unwrap_or_else(|| panic!("`{key}` must be a well-known binding"));
         assert_eq!(binding.krate, krate, "binding `{key}` routes to `{krate}`");
@@ -139,17 +141,6 @@ fn builtin_fetch_usage_does_not_synthesize_well_known_fetch() {
 }
 
 #[test]
-fn explicit_node_fetch_import_still_routes_to_well_known_fetch() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let mut ctx = CompilationContext::new(dir.path().to_path_buf());
-    ctx.native_module_imports.insert("node-fetch".to_string());
-
-    let modules = well_known_iteration_set(&ctx);
-
-    assert!(modules.contains("node-fetch"));
-}
-
-#[test]
 fn node_test_usage_enables_mod_node_test_cross_feature() {
     // The `node:test` runner is the only retainer of the JSON serializer in an
     // otherwise plain program (`test::snapshot::assert_snapshot` calls
@@ -167,6 +158,10 @@ fn node_test_usage_enables_mod_node_test_cross_feature() {
     assert!(
         cross_on.iter().any(|f| f == "perry-runtime/mod-node-test"),
         "node:test usage should enable mod-node-test, got {cross_on:?}"
+    );
+    assert!(
+        cross_on.iter().any(|f| f == "perry-runtime/proxy"),
+        "mock.property returns a Proxy, got {cross_on:?}"
     );
 
     let without = CompilationContext::new(dir.path().to_path_buf());
@@ -207,6 +202,10 @@ fn http2_import_enables_http2_constants_cross_feature() {
             .iter()
             .any(|f| f == "perry-runtime/mod-http2-constants"),
         "http2 import should enable mod-http2-constants, got {cross_on:?}"
+    );
+    assert!(
+        cross_on.iter().any(|f| f == "perry-runtime/proxy"),
+        "session.socket is a Proxy, got {cross_on:?}"
     );
 
     let without = CompilationContext::new(dir.path().to_path_buf());
@@ -258,23 +257,15 @@ fn prebuilt_well_known_archives_resolve_through_perry_lib_dir() {
     let old_disable_well_known = std::env::var("PERRY_DISABLE_WELL_KNOWN").ok();
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let argon2 =
-        super::super::well_known::lookup_well_known("argon2").expect("argon2 well-known binding");
-    let ads = super::super::well_known::lookup_well_known("perry/ads").expect("perry/ads binding");
-    let argon2_lib = dir
+    let binding = super::super::well_known::lookup_well_known("perry/bun-transpiler")
+        .expect("a binding with an archive of its own");
+    let archive = dir
         .path()
         .join(super::super::well_known::ext_staticlib_filename(
-            &argon2.archive,
+            &binding.archive,
             rust_target_triple(None),
         ));
-    let ads_lib = dir
-        .path()
-        .join(super::super::well_known::ext_staticlib_filename(
-            &ads.archive,
-            rust_target_triple(None),
-        ));
-    std::fs::write(&argon2_lib, b"!<arch>\n").expect("write fake argon2 archive");
-    std::fs::write(&ads_lib, b"!<arch>\n").expect("write fake ads archive");
+    std::fs::write(&archive, b"!<arch>\n").expect("write fake archive");
 
     set_env_var(
         "PERRY_LIB_DIR",
@@ -284,8 +275,8 @@ fn prebuilt_well_known_archives_resolve_through_perry_lib_dir() {
     set_env_var("PERRY_DISABLE_WELL_KNOWN", None);
 
     let mut ctx = CompilationContext::new(dir.path().to_path_buf());
-    ctx.native_module_imports.insert("argon2".to_string());
-    ctx.native_module_imports.insert("perry/ads".to_string());
+    ctx.native_module_imports
+        .insert("perry/bun-transpiler".to_string());
     let libs = resolve_prebuilt_ext_libs(&routed_modules(&ctx), None, OutputFormat::Json);
 
     set_env_var("PERRY_LIB_DIR", old_lib_dir.as_deref());
@@ -296,12 +287,8 @@ fn prebuilt_well_known_archives_resolve_through_perry_lib_dir() {
     );
 
     assert!(
-        libs.contains(&argon2_lib),
-        "expected the well-known libs to include {argon2_lib:?}, got {libs:?}"
-    );
-    assert!(
-        libs.contains(&ads_lib),
-        "expected the well-known libs to include {ads_lib:?}, got {libs:?}"
+        libs.contains(&archive),
+        "expected the well-known libs to include {archive:?}, got {libs:?}"
     );
 }
 
@@ -486,6 +473,8 @@ fn a_prebuilt_link_keeps_the_value_groups() {
         "iterator-helpers",
         "string-dispatch",
         "collection-dispatch",
+        "object-statics",
+        "object-values",
         "native-globals",
     ] {
         assert!(installs.contains(group), "{group}: {installs:?}");
@@ -726,9 +715,11 @@ fn dynamic_import_options_install_bun_cli_utils() {
     let mut with = CompilationContext::new(dir.path().to_path_buf());
     with.uses_dynamic_import_options = true;
     let cross = auto_optimized_cross_features(&with, &std::collections::BTreeSet::new(), &[]);
-    assert!(cross
-        .iter()
-        .any(|feature| feature == "perry-runtime/bun-cli-utils"));
+    assert!(
+        cross
+            .iter()
+            .any(|feature| feature == "perry-runtime/bun-cli-utils")
+    );
 }
 
 #[test]
@@ -854,22 +845,6 @@ fn default_members_match_the_build_perry_alias() {
     }
 }
 
-#[test]
-fn sqlite_link_root_follows_resolved_wrapper_identity() {
-    let selects = |filename: &str| {
-        links_better_sqlite3(&[PathBuf::from("/kit").join(filename)], Some("macos"))
-    };
-    assert!(selects("libperry_ext_better_sqlite3.a"));
-    assert!(selects("libperry_ext_better_sqlite3_instr.a"));
-    for other in [
-        "libperry_ext_net_instr.a",
-        "libperry_ext_better_sqlite3_extra.a",
-        "libperry_ext_better_sqlite3.a.bak",
-    ] {
-        assert!(!selects(other), "{other}");
-    }
-}
-
 /// The instrumented variant's archives sit beside the default ones as
 /// `<name>_instr.<ext>`, runtime, stdlib and wrappers alike, on every OS; the
 /// default variant keeps the plain names.
@@ -950,11 +925,13 @@ fn addon_context(
 /// its whole inventory for an open addon (which can look any export up).
 #[test]
 fn node_api_host_exports_what_its_addons_import() {
-    use perry_runtime_manifest::{node_api_host_symbols, NodeApiReach};
+    use perry_runtime_manifest::{NodeApiReach, node_api_host_symbols};
     let dir = tempfile::tempdir().unwrap();
-    assert!(CompilationContext::new(dir.path().to_path_buf())
-        .node_api_host_exports()
-        .is_empty());
+    assert!(
+        CompilationContext::new(dir.path().to_path_buf())
+            .node_api_host_exports()
+            .is_empty()
+    );
     let closed = addon_context(
         dir.path(),
         &[],
@@ -964,11 +941,15 @@ fn node_api_host_exports_what_its_addons_import() {
         closed.node_api_host_exports(),
         ["napi_create_int32", "napi_set_named_property"]
     );
+    let refused = closed.node_api_host_refusals();
+    assert_eq!(refused.len() + 2, node_api_host_symbols().count());
+    assert!(!refused.contains(&"napi_create_int32"));
     let open = addon_context(dir.path(), &[NodeApiReach::World], &["napi_get_global"]);
     assert_eq!(
         open.node_api_host_exports(),
         node_api_host_symbols().collect::<Vec<_>>()
     );
+    assert!(open.node_api_host_refusals().is_empty());
 }
 
 #[test]
@@ -1024,6 +1005,7 @@ fn native_addons_install_what_their_imports_reach() {
         "perry-runtime/proc-ipc",
         "perry-runtime/diagnostics",
         "perry-runtime/global-json",
+        "perry-runtime/process-stdio",
     ];
     let values = [
         "perry-runtime/bigint",
@@ -1032,6 +1014,7 @@ fn native_addons_install_what_their_imports_reach() {
     ];
     let closed = with_addon(&[]);
     assert!(has(&closed, "perry-runtime/node-api-host"), "{closed:?}");
+    assert!(has(&closed, "perry-runtime/regex-unicode"), "{closed:?}");
     for feature in world.iter().chain(&values) {
         assert!(!has(&closed, feature), "closed addon selected {feature}");
     }
@@ -1053,21 +1036,27 @@ fn deserializers_install_regex_without_a_regex_literal() {
     let dir = tempfile::tempdir().unwrap();
     let features = BTreeSet::new();
     let plain = CompilationContext::new(dir.path().to_path_buf());
-    assert!(!auto_optimized_cross_features(&plain, &features, &[])
-        .iter()
-        .any(|f| f == "perry-runtime/regex-engine"));
+    assert!(
+        !auto_optimized_cross_features(&plain, &features, &[])
+            .iter()
+            .any(|f| f == "perry-runtime/regex-engine")
+    );
     for module in ["v8", "worker_threads"] {
         let mut ctx = CompilationContext::new(dir.path().to_path_buf());
         ctx.native_module_imports.insert(module.to_string());
-        assert!(auto_optimized_cross_features(&ctx, &features, &[])
-            .iter()
-            .any(|f| f == "perry-runtime/regex-engine"));
+        assert!(
+            auto_optimized_cross_features(&ctx, &features, &[])
+                .iter()
+                .any(|f| f == "perry-runtime/regex-engine")
+        );
     }
     let mut ipc = CompilationContext::new(dir.path().to_path_buf());
     ipc.uses_proc_ipc = true;
-    assert!(auto_optimized_cross_features(&ipc, &features, &[])
-        .iter()
-        .any(|f| f == "perry-runtime/regex-engine"));
+    assert!(
+        auto_optimized_cross_features(&ipc, &features, &[])
+            .iter()
+            .any(|f| f == "perry-runtime/regex-engine")
+    );
 }
 
 /// The GC diagnostics (`PERRY_GC_LOG`'s per-collection line, `PERRY_GC_DIAG`,
@@ -1103,7 +1092,8 @@ fn gc_diagnostic_knobs_set_while_compiling_install_the_gc_diagnostics() {
     let ctx = CompilationContext::new(dir.path().to_path_buf());
     let installs = || {
         auto_optimized_cross_features(&ctx, &BTreeSet::new(), &[])
-            .contains(&"perry-runtime/diagnostics".to_string())
+            .iter()
+            .any(|i| i == "perry-runtime/diagnostics")
     };
     assert!(!installs(), "no knob, no diagnostics API: nothing installs");
     for knob in knobs {
@@ -1215,7 +1205,9 @@ stateOnChange(count, () => {});
 
 #[cfg(feature = "target-wasi")]
 fn web_dom_fixture(statement: &str) -> String {
-    format!("{WEB_DOM_PRELUDE}{statement}\nApp({{ title: \"T\", width: 400, height: 300, body: VStack(8, [title]) }});\n")
+    format!(
+        "{WEB_DOM_PRELUDE}{statement}\nApp({{ title: \"T\", width: 400, height: 300, body: VStack(8, [title]) }});\n"
+    )
 }
 
 #[cfg(feature = "target-wasi")]
@@ -1345,7 +1337,8 @@ fn regex_unicode_install_selection_covers_external_producers() {
     let mut ctx = CompilationContext::new(PathBuf::from("/tmp"));
     let selected = |ctx: &CompilationContext| {
         auto_optimized_cross_features(ctx, &BTreeSet::new(), &[])
-            .contains(&"perry-runtime/regex-unicode".to_string())
+            .iter()
+            .any(|i| i == "perry-runtime/regex-unicode")
     };
     assert!(!selected(&ctx));
     ctx.needs_ui = true;
@@ -1388,7 +1381,6 @@ fn regex_unicode_install_selection_covers_external_producers() {
         "vm",
         "test",
         "bun",
-        "node-fetch",
     ] {
         ctx.native_module_imports = BTreeSet::from([producer.to_string()]);
         assert!(selected(&ctx), "{producer}");
@@ -1669,6 +1661,7 @@ fn value_groups_are_left_out_only_when_no_such_value_can_arrive() {
         "perry-runtime/iterator-helpers",
         "perry-runtime/string-dispatch",
         "perry-runtime/collection-dispatch",
+        "perry-runtime/object-statics",
     ] {
         assert!(!selects(feature, |_| {}), "{feature}");
         assert!(selects(feature, |ctx| ctx.has_opaque_imports = true));
@@ -1711,6 +1704,13 @@ fn value_groups_are_left_out_only_when_no_such_value_can_arrive() {
     }));
     // `globalThis[k]` can name `Map`.
     assert!(selects("perry-runtime/collection-dispatch", |ctx| {
+        ctx.uses_computed_member_keys = true
+    }));
+    assert!(selects("perry-runtime/object-statics", |ctx| {
+        ctx.uses_object_statics = true
+    }));
+    // `x[k]` can name `constructor`.
+    assert!(selects("perry-runtime/object-statics", |ctx| {
         ctx.uses_computed_member_keys = true
     }));
 }

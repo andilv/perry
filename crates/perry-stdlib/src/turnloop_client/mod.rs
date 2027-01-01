@@ -102,7 +102,7 @@ mod blocked_port_tests;
 #[cfg(test)]
 mod streaming_tests;
 
-pub(crate) use exchange::ClientError;
+pub(crate) use exchange::{ClientError, expects_payload};
 
 /// The `turnloop_net` subsystem slot this module registers.
 ///
@@ -117,9 +117,13 @@ const ID_BASE: i64 = 1 << 40;
 const ID_CEILING: i64 = 1 << 55;
 
 /// Maximum total connecting, active and idle connections per origin.
-/// Idle sockets expire after 90 seconds.
 const POOL_MAX_PER_HOST: usize = 16;
-const POOL_IDLE: Duration = Duration::from_secs(90);
+/// undici's `keepAliveTimeout`, for a server that names no timeout, its
+/// `keepAliveMaxTimeout`, and the `keepAliveTimeoutThreshold` it stays short of
+/// the timeout that a server names.
+const POOL_IDLE: Duration = Duration::from_secs(4);
+const POOL_IDLE_MAX: Duration = Duration::from_secs(600);
+const KEEP_ALIVE_MARGIN: Duration = Duration::from_secs(2);
 
 /// Existing limit for buffered bodies and compressed decoded output.
 /// Streaming identity bodies are bounded by consumer credit, not this total.
@@ -189,12 +193,6 @@ pub fn stats_line() -> String {
     )
 }
 
-/// Tunnels established on this thread. The liveness assertion for the proxy
-/// path: a green proxy fixture with this at zero went direct.
-pub fn tunnels_total() -> u64 {
-    TUNNELS.load(Ordering::Relaxed)
-}
-
 /// Whether this phase carried any request at all — the liveness assertion a
 /// test needs before believing a green run says anything.
 pub fn submitted_total() -> u64 {
@@ -230,14 +228,6 @@ pub(crate) struct ResponseOut {
     pub(crate) status: u16,
     pub(crate) status_text: String,
     pub(crate) headers: Vec<(String, String)>,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no production sink buffers the body; only the tests read it"
-        )
-    )]
-    pub(crate) body: Vec<u8>,
     pub(crate) body_present: bool,
     pub(crate) final_url: String,
     pub(crate) redirected: bool,
@@ -252,16 +242,11 @@ pub(crate) struct ResponseOut {
 }
 
 pub(crate) enum Outcome {
-    Ok(
-        #[cfg_attr(
-            not(test),
-            expect(
-                dead_code,
-                reason = "no production sink buffers the body; only the tests read it"
-            )
-        )]
-        Box<ResponseOut>,
-    ),
+    /// A sink with no `on_chunk`, which only the tests have, gets the whole body.
+    Ok {
+        #[cfg(test)]
+        body: Vec<u8>,
+    },
     Err(ClientError),
 }
 
@@ -386,12 +371,13 @@ struct Conn {
     request: Option<u64>,
     /// Armed while the socket is idle in the pool; `NET_TIMER` closes it.
     idle_timer: Option<i64>,
+    /// `tl::check_phases()` when its last response ended.
+    released: u64,
+    /// `request` is attached and nothing of it is written yet: the loop has
+    /// not polled since the last response ended, so a close may be unread.
+    held: bool,
     /// Set once `close` has been submitted so a late completion is ignored.
     closing: bool,
-    /// The connection has served at least one complete response. A reused
-    /// connection that dies before its first byte is retried once (the classic
-    /// idle-connection race); a fresh one is not.
-    used: bool,
     /// The HTTP proxy this socket is dialled through, if any. The socket's peer
     /// is the PROXY, not the origin, so this is also what makes the pool key
     /// distinct — a tunnelled connection must never be handed to a direct
@@ -449,9 +435,6 @@ struct Req {
     cross_origin_redirect: bool,
     /// True once the final head has been streamed to a streaming sink.
     streaming: bool,
-    /// Set when the request has been retried once after an idle-connection
-    /// race, so a second failure is reported rather than looping.
-    retried: bool,
     /// Terminal: the sink has been called. Guards exactly-once delivery
     /// (DESIGN D4) against a completion that arrives after the outcome.
     delivered: bool,
@@ -460,6 +443,9 @@ struct Req {
 #[derive(Default)]
 struct Engine {
     registered: bool,
+    roots_registered: bool,
+    #[cfg(target_os = "wasi")]
+    page: web::PageRequests,
     pool: Option<tlc::Pool>,
     conns: HashMap<i64, Conn>,
     requests: HashMap<u64, Req>,
@@ -495,6 +481,16 @@ thread_local! {
 }
 
 impl Engine {
+    fn register_roots(&mut self) {
+        if !self.roots_registered {
+            perry_runtime::gc::gc_register_mutable_root_scanner_named(
+                "stdlib:turnloop_client",
+                scan_abort_key_roots_mut,
+            );
+            self.roots_registered = true;
+        }
+    }
+
     fn alloc_id(&mut self) -> i64 {
         loop {
             if self.next_id < ID_BASE || self.next_id >= ID_CEILING {
@@ -510,7 +506,7 @@ impl Engine {
 
     fn pool(&mut self) -> &mut tlc::Pool {
         self.pool
-            .get_or_insert_with(|| tlc::Pool::new(POOL_MAX_PER_HOST, POOL_IDLE))
+            .get_or_insert_with(|| tlc::Pool::new(POOL_MAX_PER_HOST, POOL_IDLE_MAX))
     }
 }
 
@@ -526,10 +522,7 @@ fn ensure_registered(engine: &mut Engine) -> bool {
     }
     engine.registered = tl::register_sink(SUBSYSTEM, sink, no_accept);
     if engine.registered {
-        perry_runtime::gc::gc_register_mutable_root_scanner_named(
-            "stdlib:turnloop_client",
-            scan_abort_key_roots_mut,
-        );
+        engine.register_roots();
         // `PERRY_LOOP_STATS`'s P6 line. Installed here rather than at startup so
         // a program that never issues an outbound request prints nothing extra.
         perry_runtime::event_pump::register_stats_reporter(print_stats);
@@ -555,6 +548,8 @@ fn ensure_registered(engine: &mut Engine) -> bool {
 fn scan_abort_key_roots_mut(visitor: &mut perry_runtime::gc::RuntimeRootVisitor<'_>) {
     ENGINE.with(|e| {
         let mut engine = e.borrow_mut();
+        #[cfg(target_os = "wasi")]
+        engine.page.visit_signals(visitor);
         let mut aborts: Vec<(usize, Vec<u64>)> = engine.aborts.drain().collect();
         for (key, _) in &mut aborts {
             visitor.visit_usize_slot(key);
@@ -598,6 +593,10 @@ extern "C" fn sink(completion: *const tl::NetCompletion) {
     // SAFETY: `turnloop_net::dispatch` borrows a live `NetCompletion` for the
     // duration of this call; nothing here retains it.
     let c = unsafe { &*completion };
+    // The address is not dialed yet: there is no connection to resume.
+    if c.kind == tl::NET_ATTEMPT {
+        return;
+    }
     // SAFETY: only read inside this call, which is the documented lease.
     let bytes = unsafe { c.bytes() };
     let code = unsafe { c.code_str() };
@@ -822,6 +821,13 @@ fn submit_on_owner(spec: RequestSpec, sink: Sink) -> Result<(), Declined> {
     start_here(spec, sink, prepared)
 }
 
+/// The bytes of a field: one for each character, as undici writes them. A value
+/// with a character that is no byte keeps its UTF-8.
+fn field_bytes(value: &str) -> Vec<u8> {
+    let bytes: Result<Vec<u8>, _> = value.chars().map(u8::try_from).collect();
+    bytes.unwrap_or_else(|_| value.as_bytes().to_vec())
+}
+
 /// Enter a prepared request into THIS thread's engine and start it.
 fn start_here(spec: RequestSpec, sink: Sink, prepared: Prepared) -> Result<(), Declined> {
     if let Some(on_start) = sink.on_start {
@@ -839,7 +845,7 @@ fn start_here(spec: RequestSpec, sink: Sink, prepared: Prepared) -> Result<(), D
         request.headers = spec
             .headers
             .iter()
-            .map(|(name, value)| http1::Header::new(name, value.as_bytes()))
+            .map(|(name, value)| http1::Header::new(name, field_bytes(value)))
             .collect();
         if let Some(body) = spec.body.clone() {
             request.body = body;
@@ -865,7 +871,6 @@ fn start_here(spec: RequestSpec, sink: Sink, prepared: Prepared) -> Result<(), D
                 redirected: false,
                 cross_origin_redirect: false,
                 streaming: false,
-                retried: false,
                 delivered: false,
             },
         );
@@ -939,13 +944,12 @@ pub(super) fn proxy_for(url: &url::Url) -> Result<Option<url::Url>, Declined> {
         // route derives that header from the proxy URL's userinfo, so a token
         // that is a `Basic <base64>` is folded back into the URL rather than
         // carried as a second channel.
-        if let Some(token) = token {
-            if let Some(encoded) = token.strip_prefix("Basic ") {
-                if let Some((user, pass)) = decode_basic(encoded) {
-                    let _ = parsed.set_username(&user);
-                    let _ = parsed.set_password(Some(&pass));
-                }
-            }
+        if let Some(token) = token
+            && let Some(encoded) = token.strip_prefix("Basic ")
+            && let Some((user, pass)) = decode_basic(encoded)
+        {
+            let _ = parsed.set_username(&user);
+            let _ = parsed.set_password(Some(&pass));
         }
         return Ok(Some(parsed));
     }
@@ -988,8 +992,8 @@ fn global_dispatcher_proxy() -> Option<(String, Option<String>)> {
 
 /// Split a `Basic` credential back into user and password.
 fn decode_basic(encoded: &str) -> Option<(String, String)> {
-    use perry_base64::Engine;
-    let raw = perry_base64::engine::general_purpose::STANDARD
+    use perry_codec::base64::Engine;
+    let raw = perry_codec::base64::engine::general_purpose::STANDARD
         .decode(encoded.trim())
         .ok()?;
     let text = String::from_utf8(raw).ok()?;
@@ -1010,16 +1014,16 @@ fn deliver(engine: &mut Engine, id: u64, outcome: Outcome) {
     }
     req.delivered = true;
     match &outcome {
-        Outcome::Ok(_) => COMPLETED.fetch_add(1, Ordering::Relaxed),
+        Outcome::Ok { .. } => COMPLETED.fetch_add(1, Ordering::Relaxed),
         Outcome::Err(_) => FAILED.fetch_add(1, Ordering::Relaxed),
     };
     let sink = req.sink;
-    if let Some(key) = req.spec.abort_key {
-        if let Some(list) = engine.aborts.get_mut(&key) {
-            list.retain(|other| *other != id);
-            if list.is_empty() {
-                engine.aborts.remove(&key);
-            }
+    if let Some(key) = req.spec.abort_key
+        && let Some(list) = engine.aborts.get_mut(&key)
+    {
+        list.retain(|other| *other != id);
+        if list.is_empty() {
+            engine.aborts.remove(&key);
         }
     }
     flush_emissions(engine, id);

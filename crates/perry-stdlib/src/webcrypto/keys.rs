@@ -6,21 +6,15 @@ unsafe fn rsa_key_gen_params(algorithm: &perry_runtime::gc::RuntimeHandle<'_>) -
     use perry_runtime::fs::validate::throw_type_error_with_code;
 
     let member = |name: &str| {
-        let value = JSValue::from_bits(algorithm.get_nanbox_u64());
         // The string shorthand has no members.
+        let value = JSValue::from_bits(algorithm.get_nanbox_u64());
         let field = if value.is_pointer() {
-            let key = perry_runtime::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-            let object = JSValue::from_bits(algorithm.get_nanbox_u64()).as_pointer();
-            perry_runtime::js_object_get_field_by_name(object, key)
+            object_field_value(value.bits(), name.as_bytes())
         } else {
             JSValue::undefined()
         };
         if field.is_undefined() {
-            let message = format!(
-                "Failed to normalize algorithm: passed algorithm cannot be converted to \
-                 'RsaHashedKeyGenParams' because '{name}' is required in 'RsaHashedKeyGenParams'."
-            );
-            throw_type_error_with_code(&message, "ERR_MISSING_OPTION");
+            throw_missing_member(name, "RsaHashedKeyGenParams");
         }
         field
     };
@@ -38,8 +32,46 @@ unsafe fn rsa_key_gen_params(algorithm: &perry_runtime::gc::RuntimeHandle<'_>) -
     (modulus_bits, bytes_from_jsvalue(exponent.bits()))
 }
 
+/// The `length` that `dictionary` requires of an AES algorithm: Web IDL's
+/// `[EnforceRange] unsigned short`. Throws when it is missing or does not convert.
+pub(super) unsafe fn aes_key_length(
+    algorithm: &perry_runtime::gc::RuntimeHandle<'_>,
+    dictionary: &str,
+) -> u32 {
+    // The string shorthand has no members.
+    let value = JSValue::from_bits(algorithm.get_nanbox_u64());
+    let length = if value.is_pointer() {
+        object_field_value(value.bits(), b"length")
+    } else {
+        JSValue::undefined()
+    };
+    if length.is_undefined() {
+        throw_missing_member("length", dictionary);
+    }
+    enforce_range(length, "length", u16::MAX.into())
+}
+
+/// The `length` of an HMAC key: the block size of `hash` when it is missing.
+pub(super) unsafe fn hmac_key_length(
+    algorithm: &perry_runtime::gc::RuntimeHandle<'_>,
+    hash: HashAlgo,
+) -> u32 {
+    let length = object_field_value(algorithm.get_nanbox_u64(), b"length");
+    if !length.is_undefined() {
+        return enforce_range_u32(length, "length");
+    }
+    match hash {
+        HashAlgo::Sha1 | HashAlgo::Sha256 => 512,
+        HashAlgo::Sha384 | HashAlgo::Sha512 => 1024,
+    }
+}
+
 /// Web IDL's `[EnforceRange] unsigned long`.
-unsafe fn enforce_range_u32(value: JSValue, name: &str) -> u32 {
+pub(super) unsafe fn enforce_range_u32(value: JSValue, name: &str) -> u32 {
+    enforce_range(value, name, u32::MAX)
+}
+
+unsafe fn enforce_range(value: JSValue, name: &str, max: u32) -> u32 {
     use perry_runtime::fs::validate::throw_type_error_with_code;
 
     let fail = |problem: &str, code: &'static str| -> ! {
@@ -65,9 +97,9 @@ unsafe fn enforce_range_u32(value: JSValue, name: &str) -> u32 {
         fail("is not a finite number", "ERR_INVALID_ARG_TYPE");
     }
     let number = number.trunc();
-    if !(0.0..=f64::from(u32::MAX)).contains(&number) {
+    if !(0.0..=f64::from(max)).contains(&number) {
         fail(
-            "is outside the expected range of 0 to 4294967295",
+            &format!("is outside the expected range of 0 to {max}"),
             "ERR_OUT_OF_RANGE",
         );
     }
@@ -110,8 +142,6 @@ fn generate_web_rsa_key(
 /// Supported `algorithm` shapes:
 /// - `{ name: "AES-GCM", length: 128 | 192 | 256 }` — generates a random
 ///   AES key.
-/// - String shorthand `"AES-GCM"` defaults to 256-bit per the WebCrypto
-///   convention (jose's `generateSecret('A256GCM')` reaches this).
 /// - `{ name: "ECDSA", namedCurve: "P-256" | "P-384" | "P-521" }` — returns a
 ///   `{ publicKey, privateKey }` CryptoKeyPair that can be used by
 ///   `subtle.sign` / `subtle.verify`.
@@ -119,30 +149,38 @@ fn generate_web_rsa_key(
 /// `extractable` and `keyUsages` are preserved on the returned
 /// CryptoKey metadata and enforced by later WebCrypto operations.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_webcrypto_generate_key(
+pub(crate) unsafe extern "C" fn js_webcrypto_generate_key(
     algo_bits: f64,
     extractable_bits: f64,
     usages_bits: f64,
 ) -> *mut Promise {
+    rejecting(|| generate_key(algo_bits, extractable_bits, usages_bits))
+}
+
+unsafe fn generate_key(algo_bits: f64, extractable_bits: f64, usages_bits: f64) -> *mut Promise {
     let extractable = bool_from_jsvalue(extractable_bits.to_bits());
-    let algo_name = match extract_algo_name(algo_bits.to_bits()) {
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let algorithm = scope.root_nanbox_f64(algo_bits);
+    let key_usages = scope.root_nanbox_f64(usages_bits);
+    let key_usages = match key_usages_argument(&key_usages, "generateKey", "3rd") {
+        Ok(usages) => usages,
+        Err(rejection) => return rejection,
+    };
+    let algo_name = match extract_algo_name(algorithm.get_nanbox_u64()) {
         Some(s) => s,
         None => {
-            return reject_with_dom_exception("NotSupportedError", "Unrecognized algorithm name")
+            return reject_with_dom_exception("NotSupportedError", "Unrecognized algorithm name");
         }
     };
     let algo_upper = algo_name.to_ascii_uppercase();
-    let algo_is_string = string_from_jsvalue(algo_bits.to_bits()).is_some();
+    let algo_is_string = string_from_jsvalue(algorithm.get_nanbox_u64()).is_some();
     if algo_upper == "RSA-OAEP" || algo_upper == "RSASSA-PKCS1-V1_5" || algo_upper == "RSA-PSS" {
-        let scope = perry_runtime::gc::RuntimeHandleScope::new();
-        let algo = scope.root_nanbox_f64(algo_bits);
-        let usages = scope.root_nanbox_f64(usages_bits);
         let (modulus_bits, public_exponent) =
-            match perry_runtime::exception::catch_js_throw(|| rsa_key_gen_params(&algo)) {
+            match perry_runtime::exception::catch_js_throw(|| rsa_key_gen_params(&algorithm)) {
                 Ok(params) => params,
                 Err(error) => return perry_runtime::js_promise_rejected(error),
             };
-        let hash = extract_algorithm_hash(algo.get_nanbox_f64().to_bits(), HashAlgo::Sha1);
+        let hash = extract_algorithm_hash(algorithm.get_nanbox_u64(), HashAlgo::Sha1);
         let key_algo = match algo_upper.as_str() {
             "RSA-OAEP" => KeyAlgo::RsaOaep,
             "RSASSA-PKCS1-V1_5" => KeyAlgo::RsassaPkcs1,
@@ -151,7 +189,7 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
         };
         let (private_usages, public_usages) = match validate_key_pair_usages(
             key_algo,
-            usages.get_nanbox_f64().to_bits(),
+            key_usages,
             "Usages cannot be empty when creating a key.",
             "Unsupported key usage for the requested algorithm",
         ) {
@@ -172,50 +210,19 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
             Err(_) => return reject_with_dom_exception("OperationError", "The operation failed"),
         };
 
-        let private_buf = alloc_crypto_key_from_slice(&private_der);
-        if private_buf.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        register_crypto_key(
-            private_buf as usize,
-            CryptoKeyMaterial::new(
-                key_algo,
-                hash,
-                KeyKind::Private,
-                extractable,
-                private_usages,
-            ),
+        return resolve_with_key_pair(
+            key_algo,
+            hash,
+            extractable,
+            (private_usages, public_usages),
+            &private_der,
+            &public_der,
         );
-        let private_value = scope.root_nanbox_u64(JSValue::pointer(private_buf.cast()).bits());
-        let public_buf = alloc_crypto_key_from_slice(&public_der);
-        if public_buf.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        register_crypto_key(
-            public_buf as usize,
-            CryptoKeyMaterial::new(key_algo, hash, KeyKind::Public, true, public_usages),
-        );
-        let public_value = scope.root_nanbox_u64(JSValue::pointer(public_buf.cast()).bits());
-
-        let pair = js_object_alloc(0, 2);
-        if pair.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        let pair = scope.root_raw_mut_ptr(pair);
-        for (name, value) in [
-            (&b"publicKey"[..], public_value),
-            (b"privateKey", private_value),
-        ] {
-            let key = perry_runtime::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-            js_object_set_field_by_name(pair.get_raw_mut_ptr(), key, value.get_nanbox_f64());
-        }
-        let pair = pair.get_raw_mut_ptr::<perry_runtime::ObjectHeader>();
-        return resolve_with_bits(JSValue::pointer(pair.cast()).bits());
     }
     if algo_upper == "ED25519" {
         let (private_usages, public_usages) = match validate_key_pair_usages(
             KeyAlgo::Ed25519,
-            usages_bits.to_bits(),
+            key_usages,
             "Usages cannot be empty when creating a key.",
             "Unsupported key usage for the requested algorithm",
         ) {
@@ -227,54 +234,19 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
         let public_bytes = signing_key.verifying_key().to_bytes();
 
-        let private_buf = alloc_crypto_key_from_slice(&seed);
-        let public_buf = alloc_crypto_key_from_slice(&public_bytes);
-        if private_buf.is_null() || public_buf.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        register_crypto_key(
-            private_buf as usize,
-            CryptoKeyMaterial::new(
-                KeyAlgo::Ed25519,
-                HashAlgo::Sha256,
-                KeyKind::Private,
-                extractable,
-                private_usages,
-            ),
+        return resolve_with_key_pair(
+            KeyAlgo::Ed25519,
+            HashAlgo::Sha256,
+            extractable,
+            (private_usages, public_usages),
+            &seed,
+            &public_bytes,
         );
-        register_crypto_key(
-            public_buf as usize,
-            CryptoKeyMaterial::new(
-                KeyAlgo::Ed25519,
-                HashAlgo::Sha256,
-                KeyKind::Public,
-                true,
-                public_usages,
-            ),
-        );
-
-        let obj = js_object_alloc(0, 2);
-        if obj.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        let public_key_name = perry_runtime::js_string_from_bytes(b"publicKey".as_ptr(), 9);
-        let private_key_name = perry_runtime::js_string_from_bytes(b"privateKey".as_ptr(), 10);
-        js_object_set_field_by_name(
-            obj,
-            public_key_name,
-            f64::from_bits(JSValue::pointer(public_buf as *const u8).bits()),
-        );
-        js_object_set_field_by_name(
-            obj,
-            private_key_name,
-            f64::from_bits(JSValue::pointer(private_buf as *const u8).bits()),
-        );
-        return resolve_with_bits(JSValue::pointer(obj as *const u8).bits());
     }
     if algo_upper == "ED448" {
         let (private_usages, public_usages) = match validate_key_pair_usages(
             KeyAlgo::Ed448,
-            usages_bits.to_bits(),
+            key_usages,
             "Usages cannot be empty when creating a key.",
             "Unsupported key usage for an Ed448 key",
         ) {
@@ -289,54 +261,19 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
         };
         let public_bytes = signing_key.verifying_key().to_bytes().to_vec();
 
-        let private_buf = alloc_crypto_key_from_slice(&seed);
-        let public_buf = alloc_crypto_key_from_slice(&public_bytes);
-        if private_buf.is_null() || public_buf.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        register_crypto_key(
-            private_buf as usize,
-            CryptoKeyMaterial::new(
-                KeyAlgo::Ed448,
-                HashAlgo::Sha256,
-                KeyKind::Private,
-                extractable,
-                private_usages,
-            ),
+        return resolve_with_key_pair(
+            KeyAlgo::Ed448,
+            HashAlgo::Sha256,
+            extractable,
+            (private_usages, public_usages),
+            &seed,
+            &public_bytes,
         );
-        register_crypto_key(
-            public_buf as usize,
-            CryptoKeyMaterial::new(
-                KeyAlgo::Ed448,
-                HashAlgo::Sha256,
-                KeyKind::Public,
-                true,
-                public_usages,
-            ),
-        );
-
-        let obj = js_object_alloc(0, 2);
-        if obj.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        let public_key_name = perry_runtime::js_string_from_bytes(b"publicKey".as_ptr(), 9);
-        let private_key_name = perry_runtime::js_string_from_bytes(b"privateKey".as_ptr(), 10);
-        js_object_set_field_by_name(
-            obj,
-            public_key_name,
-            f64::from_bits(JSValue::pointer(public_buf as *const u8).bits()),
-        );
-        js_object_set_field_by_name(
-            obj,
-            private_key_name,
-            f64::from_bits(JSValue::pointer(private_buf as *const u8).bits()),
-        );
-        return resolve_with_bits(JSValue::pointer(obj as *const u8).bits());
     }
     if algo_upper == "X25519" {
         let (private_usages, public_usages) = match validate_key_pair_usages(
             KeyAlgo::X25519,
-            usages_bits.to_bits(),
+            key_usages,
             "Usages cannot be empty when creating a key.",
             "Unsupported key usage for the requested algorithm",
         ) {
@@ -350,49 +287,14 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
         let private_bytes = private_key.to_bytes();
         let public_bytes = public_key.to_bytes();
 
-        let private_buf = alloc_crypto_key_from_slice(&private_bytes);
-        let public_buf = alloc_crypto_key_from_slice(&public_bytes);
-        if private_buf.is_null() || public_buf.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        register_crypto_key(
-            private_buf as usize,
-            CryptoKeyMaterial::new(
-                KeyAlgo::X25519,
-                HashAlgo::Sha256,
-                KeyKind::Private,
-                extractable,
-                private_usages,
-            ),
+        return resolve_with_key_pair(
+            KeyAlgo::X25519,
+            HashAlgo::Sha256,
+            extractable,
+            (private_usages, public_usages),
+            &private_bytes,
+            &public_bytes,
         );
-        register_crypto_key(
-            public_buf as usize,
-            CryptoKeyMaterial::new(
-                KeyAlgo::X25519,
-                HashAlgo::Sha256,
-                KeyKind::Public,
-                true,
-                public_usages,
-            ),
-        );
-
-        let obj = js_object_alloc(0, 2);
-        if obj.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        let public_key_name = perry_runtime::js_string_from_bytes(b"publicKey".as_ptr(), 9);
-        let private_key_name = perry_runtime::js_string_from_bytes(b"privateKey".as_ptr(), 10);
-        js_object_set_field_by_name(
-            obj,
-            public_key_name,
-            f64::from_bits(JSValue::pointer(public_buf as *const u8).bits()),
-        );
-        js_object_set_field_by_name(
-            obj,
-            private_key_name,
-            f64::from_bits(JSValue::pointer(private_buf as *const u8).bits()),
-        );
-        return resolve_with_bits(JSValue::pointer(obj as *const u8).bits());
     }
     if let Some(key_algo) = akp_key_algo_from_name(&algo_upper) {
         let bad_message = match key_algo {
@@ -406,7 +308,7 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
         };
         let (private_usages, public_usages) = match validate_key_pair_usages(
             key_algo,
-            usages_bits.to_bits(),
+            key_usages,
             "Usages cannot be empty when creating a key.",
             bad_message,
         ) {
@@ -428,54 +330,19 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
             None => return reject_with_dom_exception("OperationError", "The operation failed"),
         };
 
-        let private_buf = alloc_crypto_key_from_slice(&private_der);
-        let public_buf = alloc_crypto_key_from_slice(&public_der);
-        if private_buf.is_null() || public_buf.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        register_crypto_key(
-            private_buf as usize,
-            CryptoKeyMaterial::new(
-                key_algo,
-                HashAlgo::Sha256,
-                KeyKind::Private,
-                extractable,
-                private_usages,
-            ),
+        return resolve_with_key_pair(
+            key_algo,
+            HashAlgo::Sha256,
+            extractable,
+            (private_usages, public_usages),
+            &private_der,
+            &public_der,
         );
-        register_crypto_key(
-            public_buf as usize,
-            CryptoKeyMaterial::new(
-                key_algo,
-                HashAlgo::Sha256,
-                KeyKind::Public,
-                true,
-                public_usages,
-            ),
-        );
-
-        let obj = js_object_alloc(0, 2);
-        if obj.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        let public_key_name = perry_runtime::js_string_from_bytes(b"publicKey".as_ptr(), 9);
-        let private_key_name = perry_runtime::js_string_from_bytes(b"privateKey".as_ptr(), 10);
-        js_object_set_field_by_name(
-            obj,
-            public_key_name,
-            f64::from_bits(JSValue::pointer(public_buf as *const u8).bits()),
-        );
-        js_object_set_field_by_name(
-            obj,
-            private_key_name,
-            f64::from_bits(JSValue::pointer(private_buf as *const u8).bits()),
-        );
-        return resolve_with_bits(JSValue::pointer(obj as *const u8).bits());
     }
     if algo_upper == "X448" {
         let (private_usages, public_usages) = match validate_key_pair_usages(
             KeyAlgo::X448,
-            usages_bits.to_bits(),
+            key_usages,
             "Usages cannot be empty when creating a key.",
             "Unsupported key usage for the requested algorithm",
         ) {
@@ -489,52 +356,17 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
         let private_bytes = private_key.as_bytes().to_vec();
         let public_bytes = public_key.as_bytes().to_vec();
 
-        let private_buf = alloc_crypto_key_from_slice(&private_bytes);
-        let public_buf = alloc_crypto_key_from_slice(&public_bytes);
-        if private_buf.is_null() || public_buf.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        register_crypto_key(
-            private_buf as usize,
-            CryptoKeyMaterial::new(
-                KeyAlgo::X448,
-                HashAlgo::Sha256,
-                KeyKind::Private,
-                extractable,
-                private_usages,
-            ),
+        return resolve_with_key_pair(
+            KeyAlgo::X448,
+            HashAlgo::Sha256,
+            extractable,
+            (private_usages, public_usages),
+            &private_bytes,
+            &public_bytes,
         );
-        register_crypto_key(
-            public_buf as usize,
-            CryptoKeyMaterial::new(
-                KeyAlgo::X448,
-                HashAlgo::Sha256,
-                KeyKind::Public,
-                true,
-                public_usages,
-            ),
-        );
-
-        let obj = js_object_alloc(0, 2);
-        if obj.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        let public_key_name = perry_runtime::js_string_from_bytes(b"publicKey".as_ptr(), 9);
-        let private_key_name = perry_runtime::js_string_from_bytes(b"privateKey".as_ptr(), 10);
-        js_object_set_field_by_name(
-            obj,
-            public_key_name,
-            f64::from_bits(JSValue::pointer(public_buf as *const u8).bits()),
-        );
-        js_object_set_field_by_name(
-            obj,
-            private_key_name,
-            f64::from_bits(JSValue::pointer(private_buf as *const u8).bits()),
-        );
-        return resolve_with_bits(JSValue::pointer(obj as *const u8).bits());
     }
     if algo_upper == "ECDH" {
-        let curve = match object_field_string(algo_bits.to_bits(), b"namedCurve")
+        let curve = match object_field_string(algorithm.get_nanbox_u64(), b"namedCurve")
             .and_then(|c| parse_ec_named_curve(&c))
         {
             Some(curve) => curve,
@@ -543,7 +375,7 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
         let key_algo = ecdh_key_algo_for_curve(curve);
         let (private_usages, public_usages) = match validate_key_pair_usages(
             key_algo,
-            usages_bits.to_bits(),
+            key_usages,
             "Usages cannot be empty when creating a key.",
             "Unsupported key usage for the requested algorithm",
         ) {
@@ -555,52 +387,17 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
             None => return reject_with_dom_exception("OperationError", "The operation failed"),
         };
 
-        let private_buf = alloc_crypto_key_from_slice(&private_bytes);
-        let public_buf = alloc_crypto_key_from_slice(&public_bytes);
-        if private_buf.is_null() || public_buf.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        register_crypto_key(
-            private_buf as usize,
-            CryptoKeyMaterial::new(
-                key_algo,
-                HashAlgo::Sha256,
-                KeyKind::Private,
-                extractable,
-                private_usages,
-            ),
+        return resolve_with_key_pair(
+            key_algo,
+            HashAlgo::Sha256,
+            extractable,
+            (private_usages, public_usages),
+            &private_bytes,
+            &public_bytes,
         );
-        register_crypto_key(
-            public_buf as usize,
-            CryptoKeyMaterial::new(
-                key_algo,
-                HashAlgo::Sha256,
-                KeyKind::Public,
-                true,
-                public_usages,
-            ),
-        );
-
-        let obj = js_object_alloc(0, 2);
-        if obj.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        let public_key_name = perry_runtime::js_string_from_bytes(b"publicKey".as_ptr(), 9);
-        let private_key_name = perry_runtime::js_string_from_bytes(b"privateKey".as_ptr(), 10);
-        js_object_set_field_by_name(
-            obj,
-            public_key_name,
-            f64::from_bits(JSValue::pointer(public_buf as *const u8).bits()),
-        );
-        js_object_set_field_by_name(
-            obj,
-            private_key_name,
-            f64::from_bits(JSValue::pointer(private_buf as *const u8).bits()),
-        );
-        return resolve_with_bits(JSValue::pointer(obj as *const u8).bits());
     }
     if algo_upper == "ECDSA" {
-        let curve = match object_field_string(algo_bits.to_bits(), b"namedCurve")
+        let curve = match object_field_string(algorithm.get_nanbox_u64(), b"namedCurve")
             .and_then(|c| parse_ec_named_curve(&c))
         {
             Some(curve) => curve,
@@ -609,7 +406,7 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
         let key_algo = ecdsa_key_algo_for_curve(curve);
         let (private_usages, public_usages) = match validate_key_pair_usages(
             key_algo,
-            usages_bits.to_bits(),
+            key_usages,
             "Usages cannot be empty when creating a key.",
             "Unsupported key usage for the requested algorithm",
         ) {
@@ -621,60 +418,25 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
             None => return reject_with_dom_exception("OperationError", "The operation failed"),
         };
 
-        let private_buf = alloc_crypto_key_from_slice(&private_bytes);
-        let public_buf = alloc_crypto_key_from_slice(&public_bytes);
-        if private_buf.is_null() || public_buf.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        register_crypto_key(
-            private_buf as usize,
-            CryptoKeyMaterial::new(
-                key_algo,
-                ec_curve_hash(curve),
-                KeyKind::Private,
-                extractable,
-                private_usages,
-            ),
+        return resolve_with_key_pair(
+            key_algo,
+            ec_curve_hash(curve),
+            extractable,
+            (private_usages, public_usages),
+            &private_bytes,
+            &public_bytes,
         );
-        register_crypto_key(
-            public_buf as usize,
-            CryptoKeyMaterial::new(
-                key_algo,
-                ec_curve_hash(curve),
-                KeyKind::Public,
-                true,
-                public_usages,
-            ),
-        );
-
-        let obj = js_object_alloc(0, 2);
-        if obj.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        let public_key_name = perry_runtime::js_string_from_bytes(b"publicKey".as_ptr(), 9);
-        let private_key_name = perry_runtime::js_string_from_bytes(b"privateKey".as_ptr(), 10);
-        js_object_set_field_by_name(
-            obj,
-            public_key_name,
-            f64::from_bits(JSValue::pointer(public_buf as *const u8).bits()),
-        );
-        js_object_set_field_by_name(
-            obj,
-            private_key_name,
-            f64::from_bits(JSValue::pointer(private_buf as *const u8).bits()),
-        );
-        return resolve_with_bits(JSValue::pointer(obj as *const u8).bits());
     }
 
     if algo_upper == "HMAC" {
-        let hash = match extract_hmac_hash(algo_bits.to_bits()) {
+        let hash = match extract_hmac_hash(algorithm.get_nanbox_u64()) {
             Some(h) => h,
             None => return reject_with_dom_exception("OperationError", "The operation failed"),
         };
         let usages = match validate_key_usages(
             KeyAlgo::Hmac,
             KeyKind::Secret,
-            usages_bits.to_bits(),
+            key_usages,
             false,
             "Usages cannot be empty when creating a key.",
             "Unsupported key usage for an HMAC key",
@@ -682,32 +444,25 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
             Ok(u) => u,
             Err((name, message)) => return reject_with_dom_exception(name, message),
         };
-        let bit_len = object_field_number(algo_bits.to_bits(), b"length").unwrap_or(match hash {
-            HashAlgo::Sha1 | HashAlgo::Sha256 => 512,
-            HashAlgo::Sha384 | HashAlgo::Sha512 => 1024,
-        });
+        let bit_len = hmac_key_length(&algorithm, hash);
         if bit_len == 0 {
             return reject_with_dom_exception("OperationError", "The operation failed");
         }
-        let byte_len = ((bit_len + 7) / 8) as usize;
+        let byte_len = bit_len.div_ceil(8) as usize;
         let mut key_bytes = vec![0u8; byte_len];
         getrandom::fill(&mut key_bytes).expect("OS RNG");
-        let buf = alloc_crypto_key_from_slice(&key_bytes);
-        if buf.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        register_crypto_key(
-            buf as usize,
+        let key = make_crypto_key(
+            key_bytes,
             CryptoKeyMaterial::new(KeyAlgo::Hmac, hash, KeyKind::Secret, extractable, usages),
         );
-        return resolve_with_bits(JSValue::pointer(buf as *const u8).bits());
+        return resolve_with_bits(key);
     }
 
     if algo_upper == "CHACHA20-POLY1305" {
         let usages = match validate_key_usages(
             KeyAlgo::ChaCha20Poly1305,
             KeyKind::Secret,
-            usages_bits.to_bits(),
+            key_usages,
             false,
             "Usages cannot be empty when creating a key.",
             "Unsupported key usage for a ChaCha20-Poly1305 key",
@@ -717,12 +472,8 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
         };
         let mut key_bytes = vec![0u8; 32];
         getrandom::fill(&mut key_bytes).expect("OS RNG");
-        let buf = alloc_crypto_key_from_slice(&key_bytes);
-        if buf.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        register_crypto_key(
-            buf as usize,
+        let key = make_crypto_key(
+            key_bytes,
             CryptoKeyMaterial::new(
                 KeyAlgo::ChaCha20Poly1305,
                 HashAlgo::Sha256,
@@ -731,7 +482,7 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
                 usages,
             ),
         );
-        return resolve_with_bits(JSValue::pointer(buf as *const u8).bits());
+        return resolve_with_bits(key);
     }
 
     if algo_upper == "KMAC128" || algo_upper == "KMAC256" {
@@ -753,16 +504,10 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
         // Normalize the supplied scalar before usage validation. The optional
         // numeric-field helper drops invalid negatives and string numerals as
         // missing; KmacKeyGenParams must distinguish them from an omitted field.
-        let scope = perry_runtime::gc::RuntimeHandleScope::new();
-        let algorithm = scope.root_nanbox_f64(algo_bits);
-        let key_usages = scope.root_nanbox_f64(usages_bits);
         let bit_len = if algo_is_string {
             default_length
         } else {
-            let length_name = perry_runtime::js_string_from_bytes(b"length".as_ptr(), 6);
-            let object = strip_ptr(algorithm.get_nanbox_f64().to_bits())
-                as *const perry_runtime::ObjectHeader;
-            let length = perry_runtime::js_object_get_field_by_name(object, length_name);
+            let length = object_field_value(algorithm.get_nanbox_u64(), b"length");
             if length.is_undefined() {
                 default_length
             } else {
@@ -784,7 +529,7 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
         let usages = match validate_key_usages(
             key_algo,
             KeyKind::Secret,
-            key_usages.get_nanbox_f64().to_bits(),
+            key_usages,
             true,
             "Usages cannot be empty when creating a key.",
             bad_message,
@@ -803,17 +548,13 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
         }
         let mut key_bytes = vec![0u8; bit_len.div_ceil(8) as usize];
         getrandom::fill(&mut key_bytes).expect("OS RNG");
-        if bit_len % 8 != 0 {
-            if let Some(last) = key_bytes.last_mut() {
-                *last &= 0xFF << (8 - bit_len % 8);
-            }
+        if bit_len % 8 != 0
+            && let Some(last) = key_bytes.last_mut()
+        {
+            *last &= 0xFF << (8 - bit_len % 8);
         }
-        let buf = alloc_crypto_key_from_slice(&key_bytes);
-        if buf.is_null() {
-            return reject_with_dom_exception("OperationError", "The operation failed");
-        }
-        register_crypto_key_with_bit_length(
-            buf as usize,
+        let key = make_crypto_key_with_bit_length(
+            key_bytes,
             CryptoKeyMaterial::new(
                 key_algo,
                 HashAlgo::Sha256,
@@ -823,7 +564,7 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
             ),
             bit_len,
         );
-        return resolve_with_bits(JSValue::pointer(buf as *const u8).bits());
+        return resolve_with_bits(key);
     }
 
     if algo_upper != "AES-GCM"
@@ -834,8 +575,6 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
     {
         return reject_with_dom_exception("OperationError", "The operation failed");
     }
-    // Read `length` from the algorithm object; default to 256 for the
-    // string-shorthand form.
     let key_algo = if algo_upper == "AES-CBC" {
         KeyAlgo::AesCbc
     } else if algo_upper == "AES-CTR" {
@@ -847,32 +586,17 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
     } else {
         KeyAlgo::AesGcm
     };
-    if algo_upper == "AES-OCB" && algo_is_string {
-        return reject_with_dom_exception(
-            "TypeError",
-            "Failed to normalize algorithm: length is required",
-        );
-    }
+    let length = aes_key_length(&algorithm, "AesKeyGenParams");
     let usages = match validate_key_usages(
         key_algo,
         KeyKind::Secret,
-        usages_bits.to_bits(),
+        key_usages,
         false,
         "Usages cannot be empty when creating a key.",
         "Unsupported key usage for the requested algorithm",
     ) {
         Ok(u) => u,
         Err((name, message)) => return reject_with_dom_exception(name, message),
-    };
-    let length = match object_field_number(algo_bits.to_bits(), b"length") {
-        Some(length) => length,
-        None if algo_upper == "AES-OCB" => {
-            return reject_with_dom_exception(
-                "TypeError",
-                "Failed to normalize algorithm: length is required",
-            )
-        }
-        None => 256,
     };
     let byte_len = match (algo_upper.as_str(), length) {
         (_, 128) => 16,
@@ -884,14 +608,8 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
     let mut key_bytes = vec![0u8; byte_len];
     getrandom::fill(&mut key_bytes).expect("OS RNG");
 
-    // Allocate the CryptoKey-shaped buffer and register the requested
-    // WebCrypto algorithm so later operations can validate it.
-    let buf = alloc_crypto_key_from_slice(&key_bytes);
-    if buf.is_null() {
-        return reject_with_dom_exception("OperationError", "The operation failed");
-    }
-    register_crypto_key(
-        buf as usize,
+    let key = make_crypto_key(
+        key_bytes,
         CryptoKeyMaterial::new(
             key_algo,
             HashAlgo::Sha256,
@@ -900,6 +618,5 @@ pub unsafe extern "C" fn js_webcrypto_generate_key(
             usages,
         ),
     );
-    let val = JSValue::pointer(buf as *const u8).bits();
-    resolve_with_bits(val)
+    resolve_with_bits(key)
 }

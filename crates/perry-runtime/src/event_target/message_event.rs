@@ -35,7 +35,9 @@ pub(super) fn dom_string(value: f64, interface: &str, field: &str) -> *mut Strin
     let raw = crate::value::js_nanbox_get_pointer(value) as usize;
     if JSValue::from_bits(value.to_bits()).is_pointer() && crate::symbol::is_registered_symbol(raw)
     {
-        throw_type_error(&format!("{interface} constructor: {field} is a symbol, which cannot be converted to a DOMString."));
+        throw_type_error(&format!(
+            "{interface} constructor: {field} is a symbol, which cannot be converted to a DOMString."
+        ));
     }
     crate::builtins::js_template_string_coerce(value)
 }
@@ -62,7 +64,9 @@ fn port(value: f64, field: &str) {
                 crate::builtins::format_jsvalue(value, 0)
             }
         };
-        throw_type_error(&format!("MessageEvent constructor: Expected eventInitDict.{field} (\"{shown}\") to be an instance of MessagePort."));
+        throw_type_error(&format!(
+            "MessageEvent constructor: Expected eventInitDict.{field} (\"{shown}\") to be an instance of MessagePort."
+        ));
     }
 }
 
@@ -134,7 +138,7 @@ fn default_data(data: f64) -> f64 {
 pub(crate) fn construct(args: &[f64]) -> f64 {
     required(args.len(), "MessageEvent constructor");
     let scope = crate::gc::RuntimeHandleScope::new();
-    let args: Vec<_> = args.iter().map(|&v| scope.root_nanbox_f64(v)).collect();
+    let args: crate::gc::RootedSlice<'_> = args.iter().map(|&v| scope.root_nanbox_f64(v)).collect();
     let options = args
         .get(1)
         .map_or(undefined_value(), |v| v.get_nanbox_f64());
@@ -157,7 +161,7 @@ pub(crate) fn construct(args: &[f64]) -> f64 {
         flags[index] = crate::value::js_is_truthy(option(options.get_nanbox_f64(), name)) != 0;
     }
     let data = scope.root_nanbox_f64(default_data(option(options.get_nanbox_f64(), b"data")));
-    let mut strings = Vec::new();
+    let mut strings = crate::gc::RootedSlice::new();
     for name in [b"lastEventId".as_slice(), b"origin"] {
         let value = option(options.get_nanbox_f64(), name);
         strings.push(scope.root_string_ptr(if is_undefined(value) {
@@ -216,23 +220,19 @@ fn allocate(event_type: f64) -> *mut ObjectHeader {
     event.with_mut_ptr(|event| event)
 }
 
-pub(crate) fn node_delivery(data: f64, ports: Option<f64>) -> f64 {
-    let data = default_data(data);
-    match ports {
-        Some(ports) => delivery_with_ports(data, ports),
-        None => delivery(data),
-    }
+pub(crate) fn node_delivery(name: &str, data: f64, ports: f64) -> f64 {
+    delivery_with_ports(name, default_data(data), ports)
 }
 
 pub(crate) fn delivery(data: f64) -> f64 {
-    delivery_with_ports(data, undefined_value())
+    delivery_with_ports("message", data, undefined_value())
 }
 
-pub(crate) fn delivery_with_ports(data: f64, ports: f64) -> f64 {
+pub(crate) fn delivery_with_ports(name: &str, data: f64, ports: f64) -> f64 {
     let scope = crate::gc::RuntimeHandleScope::new();
     let data = scope.root_nanbox_f64(data);
     let ports = scope.root_nanbox_f64(ports);
-    let event_type = string_value(b"message");
+    let event_type = string_value(name.as_bytes());
     let event = scope.root_raw_mut_ptr(allocate(event_type));
     let ports = scope.root_nanbox_f64(if is_undefined(ports.get_nanbox_f64()) {
         boxed_ptr(js_array_alloc(0))
@@ -275,7 +275,7 @@ extern "C" fn init(_: *const ClosureHeader, this: JsThis, args: f64) -> f64 {
         js_array_length(array()) as usize,
         "MessageEvent.initMessageEvent",
     );
-    let values: Vec<_> = (0..8)
+    let values: crate::gc::RootedSlice<'_> = (0..8)
         .map(|i| scope.root_nanbox_f64(crate::array::js_array_get_f64(array(), i)))
         .collect();
     let options = scope.root_raw_mut_ptr(js_object_alloc(0, 0));

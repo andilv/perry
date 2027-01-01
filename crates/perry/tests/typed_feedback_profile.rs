@@ -1,11 +1,14 @@
 //! #8504: exercise real capture/replay, stale-input isolation and JS parity.
 #![cfg(unix)]
+#[path = "support/python.rs"]
+mod python;
+
 use serde_json::Value;
 use std::path::Path;
 use std::process::{Command, Output};
 
 const SOURCE: &str =
-    include_str!("../../../tests/parity/language/array/test_typed_feedback_profile_replay.ts");
+    include_str!("../../../tests/parity/language/array/typed-feedback-profile-replay.ts");
 
 fn success(output: Output) -> Output {
     assert!(
@@ -60,9 +63,9 @@ fn capture_replay_guard_failure_and_semantic_parity() {
     let trace_path = dir.join("capture-trace.json");
     let captured = run(dir, "capture", false, Some(&trace_path));
     let script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/typed-feedback-profile.py");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/debug/typed_feedback_profile.py");
     success(
-        Command::new("python3")
+        python::command()
             .arg(&script)
             .current_dir(dir)
             .args([
@@ -78,7 +81,7 @@ fn capture_replay_guard_failure_and_semantic_parity() {
     );
     // Conversion is deterministic too, independent of output path.
     success(
-        Command::new("python3")
+        python::command()
             .arg(script)
             .current_dir(dir)
             .args([
@@ -186,20 +189,20 @@ fn capture_replay_guard_failure_and_semantic_parity() {
         .unwrap()
         .map(|e| read_json(&e.unwrap().path().join("explain-lowering.json")))
         .collect();
-    assert!(reports
-        .iter()
-        .any(|r| r["summary"]["typed_path_selection_reason_counts"]
+    assert!(reports.iter().any(|r| {
+        r["summary"]["typed_path_selection_reason_counts"]
             ["typed_feedback_replay:fresh_numeric_array_observation"]
             .as_u64()
             .unwrap_or(0)
-            > 0));
-    assert!(reports
-        .iter()
-        .any(|r| r["summary"]["typed_path_rejection_reason_counts"]
+            > 0
+    }));
+    assert!(reports.iter().any(|r| {
+        r["summary"]["typed_path_rejection_reason_counts"]
             ["typed_feedback_replay:source_hash_mismatch"]
             .as_u64()
             .unwrap_or(0)
-            > 0));
+            > 0
+    }));
 }
 
 #[test]
@@ -221,7 +224,7 @@ fn explicit_malformed_profile_has_actionable_diagnostic() {
             "{stderr}"
         );
         assert!(
-            stderr.contains("scripts/typed-feedback-profile.py"),
+            stderr.contains("scripts/debug/typed_feedback_profile.py"),
             "{stderr}"
         );
     }

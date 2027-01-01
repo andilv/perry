@@ -2,11 +2,11 @@ use std::cell::RefCell;
 use std::sync::{LazyLock, Mutex};
 
 use crate::array::ArrayHeader;
-use crate::closure::{js_closure_alloc, ClosureHeader};
+use crate::closure::{ClosureHeader, js_closure_alloc};
 use crate::node_repl::{get_hidden_value, listener_event_key, string_to_rust};
 use crate::node_submodules::consumers::{gc_type_for_ptr, raw_ptr_from_value};
 use crate::object::{
-    js_object_alloc, js_object_get_field_by_name_f64, js_object_set_field_by_name, ObjectHeader,
+    ObjectHeader, js_object_alloc, js_object_get_field_by_name_f64, js_object_set_field_by_name,
 };
 use crate::value::{JSValue, TAG_FALSE, TAG_NULL, TAG_TRUE, TAG_UNDEFINED};
 
@@ -117,14 +117,14 @@ fn promise_ptr_from_value(value: f64) -> Option<*mut crate::promise::Promise> {
     .then_some(raw as *mut crate::promise::Promise)
 }
 
-fn pending_promise_values(session: f64) -> Vec<f64> {
+fn pending_promise_values(session: f64) -> crate::gc::HeldValues {
     let value = get_hidden_value(session, KEY_PENDING_PROMISES);
     let raw = raw_ptr_from_value(value);
     if !JSValue::from_bits(value.to_bits()).is_pointer()
         || !crate::value::addr_class::is_plausible_heap_addr(raw)
         || unsafe { gc_type_for_ptr(raw) } != Some(crate::gc_array_type_pat!())
     {
-        return Vec::new();
+        return crate::gc::HeldValues::new();
     }
     let array = raw as *const ArrayHeader;
     let len = crate::array::js_array_length(array);
@@ -211,8 +211,8 @@ fn node_error_value(message: &str, code: &'static str) -> f64 {
 fn node_error(message: &str, code: &'static str) -> crate::error::CoreError {
     let msg = crate::string::js_string_from_bytes(message.as_ptr(), message.len() as u32);
     crate::node_submodules::register_error_code_pub(msg, code);
-    let err = crate::error::CoreError::error(msg);
-    err
+
+    crate::error::CoreError::error(msg)
 }
 
 fn node_type_error_value(message: &str, code: &'static str) -> f64 {
@@ -495,6 +495,13 @@ fn emit_event(session: f64, event: &str, message: f64) {
     if snapshot.is_empty() {
         return;
     }
+    // Every listener is given the same message.
+    let _held = crate::gc::PinnedValues::new(
+        snapshot
+            .iter()
+            .map(|entry| entry.0)
+            .chain([session, message]),
+    );
     if snapshot.iter().any(|(_, once)| *once) {
         remove_once_listeners(session, event_value);
     }
@@ -517,6 +524,9 @@ fn emit_notification(session: f64, method: &str) {
 
 fn emit_to_sessions(method: &str, params: f64) {
     let sessions = INSPECTOR_SESSIONS.with(|sessions| sessions.borrow().clone());
+    // A listener can close a later session, and each call can collect.
+    let _held =
+        crate::gc::PinnedValues::new(sessions.iter().copied().map(f64::from_bits).chain([params]));
     for bits in sessions {
         let session = f64::from_bits(bits);
         if is_hidden_truthy(session, KEY_RUNTIME_ENABLED) {
@@ -860,39 +870,39 @@ fn runtime_evaluate(session: f64, expression: &str, params: f64) -> Result<f64, 
         }
         value if value.contains('*') => {
             let parts: Vec<_> = value.split('*').collect();
-            if parts.len() == 2 {
-                if let (Ok(left), Ok(right)) = (
+            if parts.len() == 2
+                && let (Ok(left), Ok(right)) = (
                     parts[0].trim().parse::<f64>(),
                     parts[1].trim().parse::<f64>(),
-                ) {
-                    let result = left * right;
-                    return Ok(evaluate_result(remote(
-                        "number",
-                        &[
-                            ("value", result),
-                            ("description", str_value(&result.to_string())),
-                        ],
-                    )));
-                }
+                )
+            {
+                let result = left * right;
+                return Ok(evaluate_result(remote(
+                    "number",
+                    &[
+                        ("value", result),
+                        ("description", str_value(&result.to_string())),
+                    ],
+                )));
             }
             Ok(evaluate_result_undefined())
         }
         value if value.contains('+') => {
             let parts: Vec<_> = value.split('+').collect();
-            if parts.len() == 2 {
-                if let (Ok(left), Ok(right)) = (
+            if parts.len() == 2
+                && let (Ok(left), Ok(right)) = (
                     parts[0].trim().parse::<f64>(),
                     parts[1].trim().parse::<f64>(),
-                ) {
-                    let result = left + right;
-                    return Ok(evaluate_result(remote(
-                        "number",
-                        &[
-                            ("value", result),
-                            ("description", str_value(&result.to_string())),
-                        ],
-                    )));
-                }
+                )
+            {
+                let result = left + right;
+                return Ok(evaluate_result(remote(
+                    "number",
+                    &[
+                        ("value", result),
+                        ("description", str_value(&result.to_string())),
+                    ],
+                )));
             }
             Ok(evaluate_result_undefined())
         }
@@ -1111,7 +1121,7 @@ fn inspector_console_emit(kind: &str, first: f64, second: f64, third: f64) -> f6
     let args = values[..arg_count]
         .iter()
         .map(|value| inspector_console_arg(*value))
-        .collect::<Vec<_>>();
+        .collect::<crate::gc::HeldValues>();
     let args = array(&args);
     emit_to_sessions(
         "Runtime.consoleAPICalled",
@@ -1259,6 +1269,8 @@ pub extern "C" fn js_node_inspector_open(port: f64, host: f64, _wait: f64) -> f6
     let host = string_to_rust(host).unwrap_or_else(|| "127.0.0.1".to_string());
     if let Ok(mut endpoint) = INSPECTOR_ENDPOINT.lock() {
         if endpoint.active {
+            // The throw abandons this frame without dropping the guard.
+            drop(endpoint);
             throw_node_error(
                 "Inspector is already activated",
                 "ERR_INSPECTOR_ALREADY_ACTIVATED",
@@ -1483,7 +1495,7 @@ pub(crate) fn install_session_prototype(prototype: f64, promise_mode: bool) {
                 ),
                 (
                     "post",
-                    crate::fn_info!(#[realm("node:inspector.Session.prototype.post", constructible = true, effects = { coerce(arg(1), Json); calls(arg(1), this = prim(undefined), args = [fresh(Error.prototype) | prim(null), json | prim(undefined)]); calls(arg(2), this = prim(undefined), args = [fresh(Error.prototype) | prim(null), json | prim(undefined)]); stores(fresh); returns(prim(undefined)) })] export crate::node_inspector::session_post_thunk, 3; with_declared(3)),
+                    crate::fn_info!(#[realm("node:inspector.Session.prototype.post", constructible = true, effects = { coerce(arg(1), Json); calls(arg(1), this = this, args = [fresh(Error.prototype) | prim(null), json | prim(undefined)]); calls(arg(2), this = this, args = [fresh(Error.prototype) | prim(null), json | prim(undefined)]); calls(field(this, emit), this = this, args = [prim(str), fresh(Object.prototype, fields = {method: prim(str), params: unknown})]); stores(fresh); returns(prim(undefined)) })] export crate::node_inspector::session_post_thunk, 3; with_declared(3)),
                 ),
                 (
                     "disconnect",
@@ -1613,7 +1625,7 @@ pub extern "C" fn js_node_inspector_session_disconnect(session_raw: i64) -> f64 
     if !pending.is_empty() {
         let pending = scope.root_nanbox_f64_slice(&pending);
         set_pending_promise_values(session.get_nanbox_f64(), &[]);
-        for promise in pending {
+        for promise in pending.iter() {
             let error = pending_error();
             if let Some(promise) = promise_ptr_from_value(promise.get_nanbox_f64()) {
                 crate::promise::js_promise_reject(promise, error);
@@ -1749,7 +1761,7 @@ fn post_callback(session_raw: i64, method_value: f64, params: f64, callback: f64
             .as_deref()
             == Some("new Promise(() => {})")
         && get_prop(params, "awaitPromise")
-            .map(|value| crate::value::js_is_truthy(value))
+            .map(crate::value::js_is_truthy)
             .unwrap_or(0)
             != 0
         && is_callable_value(callback)
@@ -1800,7 +1812,7 @@ fn post_promise(session_raw: i64, method_value: f64, mut params: f64) -> f64 {
     let expression = get_prop(params, "expression").and_then(string_to_rust);
     if method == "Runtime.evaluate"
         && get_prop(params, "awaitPromise")
-            .map(|value| crate::value::js_is_truthy(value))
+            .map(crate::value::js_is_truthy)
             .unwrap_or(0)
             != 0
         && expression

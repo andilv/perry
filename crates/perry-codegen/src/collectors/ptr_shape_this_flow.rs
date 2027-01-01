@@ -438,20 +438,30 @@ impl<'a, 'b> ThisFlowAnalysis<'a, 'b> {
                 // method with such an argument.
                 args.iter().all(|a| self.expr_this_safe(a, ctx))
             }
+            // `this.m(...args)` runs `m` with this `this` too, so its callee is
+            // no plain field read: a function held in the field may store any
+            // field of the receiver.
+            Expr::CallSpread { callee, .. }
+                if matches!(
+                    callee.as_ref(),
+                    Expr::PropertyGet { object, .. } if matches!(object.as_ref(), Expr::This)
+                ) =>
+            {
+                false
+            }
             // `super(...)`: the parent constructor body was already vetted by
             // `ctor_chain_safe` (whole chain). Args must not leak `this`; in
             // constructor context, record them for parent-ctor parameter
             // resolution in the numeric-field proof.
             Expr::SuperCall(args, _) => {
-                if ctx.1 == "constructor" {
-                    if let Some(pos) = self.chain.iter().position(|c| c.name == ctx.0) {
-                        if let Some(parent) = self.chain.get(pos + 1) {
-                            self.super_call_args
-                                .entry(parent.name.clone())
-                                .or_default()
-                                .push(args.as_slice());
-                        }
-                    }
+                if ctx.1 == "constructor"
+                    && let Some(pos) = self.chain.iter().position(|c| c.name == ctx.0)
+                    && let Some(parent) = self.chain.get(pos + 1)
+                {
+                    self.super_call_args
+                        .entry(parent.name.clone())
+                        .or_default()
+                        .push(args.as_slice());
                 }
                 args.iter()
                     .all(|a| !expr_mentions_this(a) && self.expr_this_safe(a, ctx))
@@ -557,10 +567,8 @@ fn expr_mentions_this(e: &Expr) -> bool {
             return;
         }
         match s {
-            Stmt::Let { init, .. } => {
-                if let Some(e) = init {
-                    visit(e, found);
-                }
+            Stmt::Let { init: Some(e), .. } => {
+                visit(e, found);
             }
             Stmt::Expr(e) | Stmt::Throw(e) | Stmt::Return(Some(e), _) => visit(e, found),
             Stmt::If {

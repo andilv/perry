@@ -17,11 +17,12 @@ use std::collections::{BTreeSet, HashSet};
 
 use crate::types::Type;
 use anyhow::Result;
-use swc_common::{Globals, Mark, Spanned, SyntaxContext, DUMMY_SP, GLOBALS};
+use swc_common::{DUMMY_SP, GLOBALS, Globals, Mark, SyntaxContext};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{VisitMut, VisitMutWith};
 
 use super::*;
+use crate::patched_builtins::code::is_erased_namespace;
 
 /// The binding name of a namespace with a body: `namespace N {}`, and `A` for
 /// the dotted `namespace A.B {}`. Bodiless and string-named (`declare module
@@ -75,7 +76,7 @@ fn exported_names(items: &[ast::ModuleItem]) -> Vec<String> {
             ast::Decl::TsEnum(enum_decl) if !enum_decl.declare => {
                 names.push(enum_decl.id.sym.to_string());
             }
-            ast::Decl::TsModule(ts_module) if !ts_module.declare => {
+            ast::Decl::TsModule(ts_module) if !is_erased_namespace(ts_module) => {
                 names.extend(namespace_name(ts_module));
             }
             ast::Decl::Var(var_decl) if !var_decl.declare => {
@@ -126,7 +127,7 @@ pub(crate) fn pre_register_module_namespaces(ast_module: &ast::Module, ctx: &mut
     }
     for (ts_module, _) in namespace_decls(&ast_module.body) {
         let (false, Some(name), Some(body)) = (
-            ts_module.declare,
+            is_erased_namespace(ts_module),
             namespace_name(ts_module),
             &ts_module.body,
         ) else {
@@ -239,8 +240,9 @@ fn lower_namespace_block(
     is_exported: bool,
     outer: Option<Outer<'_>>,
 ) -> Result<()> {
+    // Types beside code of the same namespace: that block makes the object.
     let (false, Some(name), Some(body)) = (
-        ts_module.declare,
+        is_erased_namespace(ts_module),
         namespace_name(ts_module),
         &ts_module.body,
     ) else {
@@ -331,7 +333,7 @@ fn lower_namespace_block(
             body_classes.insert(name.clone());
             let qualified = format!("{qualified}.{name}");
             if ctx.lookup_class(&qualified).is_none() {
-                let id = ctx.fresh_class();
+                let id = ctx.fresh_class(&qualified);
                 ctx.register_class(qualified.clone(), id);
             }
             // Binding probes such as `typeof C` look up the source spelling
@@ -341,7 +343,7 @@ fn lower_namespace_block(
             saved_class_bindings
                 .push((name.clone(), ctx.classes_index.insert(name.clone(), index)));
             ctx.class_renames
-                .insert(name, (qualified, class_decl.span().lo.0));
+                .insert(name, (qualified, class_decl.ident.span.lo.0));
         }
     }
 
@@ -385,7 +387,7 @@ fn lower_namespace_block(
                     }
                 }
             }
-            ast::Decl::TsModule(ts_module) if !ts_module.declare => {
+            ast::Decl::TsModule(ts_module) if !is_erased_namespace(ts_module) => {
                 let (Some(name), Some(body)) = (namespace_name(ts_module), &ts_module.body) else {
                     continue;
                 };
@@ -485,7 +487,6 @@ fn lower_namespace_block(
                             crate::lower_decl::build_interleaved_static_init_stmts_after_computed_names(
                                 &class_decl.class.body,
                                 &class_name,
-                                &class.fields,
                                 &class.static_fields,
                                 &class.static_methods,
                             ),
@@ -571,13 +572,12 @@ fn rewrite_member_references(
         ));
         let mut exported = HashSet::new();
         for item in &body.body {
-            if let ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(export)) = item {
-                if let ast::Decl::Var(var_decl) = &export.decl {
-                    if !var_decl.declare {
-                        for decl in &var_decl.decls {
-                            binding_ids(&decl.name, &mut exported);
-                        }
-                    }
+            if let ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(export)) = item
+                && let ast::Decl::Var(var_decl) = &export.decl
+                && !var_decl.declare
+            {
+                for decl in &var_decl.decls {
+                    binding_ids(&decl.name, &mut exported);
                 }
             }
         }
@@ -589,31 +589,30 @@ fn rewrite_member_references(
         };
         let mut items = Vec::with_capacity(body.body.len());
         for mut item in body.body {
-            if let ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(export)) = &mut item {
-                if let ast::Decl::Var(var_decl) = &mut export.decl {
-                    if !var_decl.declare {
-                        for decl in std::mem::take(&mut var_decl.decls) {
-                            let Some(mut init) = decl.init else {
-                                continue;
-                            };
-                            let mut target = decl.name;
-                            target.visit_mut_with(&mut rewrite);
-                            init.visit_mut_with(&mut rewrite);
-                            let left = ast::AssignTarget::try_from(target)
-                                .expect("an exported binding pattern is an assignment target");
-                            items.push(ast::ModuleItem::Stmt(ast::Stmt::Expr(ast::ExprStmt {
-                                span: decl.span,
-                                expr: Box::new(ast::Expr::Assign(ast::AssignExpr {
-                                    span: decl.span,
-                                    op: ast::AssignOp::Assign,
-                                    left,
-                                    right: init,
-                                })),
-                            })));
-                        }
+            if let ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(export)) = &mut item
+                && let ast::Decl::Var(var_decl) = &mut export.decl
+                && !var_decl.declare
+            {
+                for decl in std::mem::take(&mut var_decl.decls) {
+                    let Some(mut init) = decl.init else {
                         continue;
-                    }
+                    };
+                    let mut target = decl.name;
+                    target.visit_mut_with(&mut rewrite);
+                    init.visit_mut_with(&mut rewrite);
+                    let left = ast::AssignTarget::try_from(target)
+                        .expect("an exported binding pattern is an assignment target");
+                    items.push(ast::ModuleItem::Stmt(ast::Stmt::Expr(ast::ExprStmt {
+                        span: decl.span,
+                        expr: Box::new(ast::Expr::Assign(ast::AssignExpr {
+                            span: decl.span,
+                            op: ast::AssignOp::Assign,
+                            left,
+                            right: init,
+                        })),
+                    })));
                 }
+                continue;
             }
             item.visit_mut_with(&mut rewrite);
             items.push(item);
@@ -716,25 +715,25 @@ impl VisitMut for MemberReferences<'_> {
     }
 
     fn visit_mut_object_pat_prop(&mut self, prop: &mut ast::ObjectPatProp) {
-        if let ast::ObjectPatProp::Assign(assign) = prop {
-            if self.is_member(&assign.key.id) {
-                let target = self.member_pat(&assign.key.id);
-                let value = match assign.value.take() {
-                    Some(default) => ast::Pat::Assign(ast::AssignPat {
-                        span: assign.span,
-                        left: Box::new(target),
-                        right: default,
-                    }),
-                    None => target,
-                };
-                *prop = ast::ObjectPatProp::KeyValue(ast::KeyValuePatProp {
-                    key: ast::PropName::Ident(ast::IdentName::new(
-                        assign.key.id.sym.clone(),
-                        assign.key.id.span,
-                    )),
-                    value: Box::new(value),
-                });
-            }
+        if let ast::ObjectPatProp::Assign(assign) = prop
+            && self.is_member(&assign.key.id)
+        {
+            let target = self.member_pat(&assign.key.id);
+            let value = match assign.value.take() {
+                Some(default) => ast::Pat::Assign(ast::AssignPat {
+                    span: assign.span,
+                    left: Box::new(target),
+                    right: default,
+                }),
+                None => target,
+            };
+            *prop = ast::ObjectPatProp::KeyValue(ast::KeyValuePatProp {
+                key: ast::PropName::Ident(ast::IdentName::new(
+                    assign.key.id.sym.clone(),
+                    assign.key.id.span,
+                )),
+                value: Box::new(value),
+            });
         }
         prop.visit_mut_children_with(self);
     }

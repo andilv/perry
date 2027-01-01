@@ -1,6 +1,6 @@
 //! Activation reach of a member the program puts on a built-in prototype
 //! (class H of the activation false proofs,
-//! temporal/test_gap_temporal_keyed_read_chain).
+//! temporal/temporal-keyed-read-chain).
 //!
 //! Held keys: a constructor a host object holds (`Temporal.Duration`,
 //! `Intl.NumberFormat`) is a native function value, and the realm table
@@ -293,8 +293,9 @@ fn the_held_rows_add_keys_and_no_shape() {
     // A node module's function kept its rows in both.
     for d in [&with, &without] {
         let shape = d.named("node:stream.Readable", &m).expect("Readable");
-        assert!(d
-            .property(shape, "prototype", &m)
-            .is_some_and(|p| p.own_namespace));
+        assert!(
+            d.property(shape, "prototype", &m)
+                .is_some_and(|p| p.own_namespace)
+        );
     }
 }

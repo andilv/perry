@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::types::{LocalId, Type};
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitWith};
 
@@ -48,7 +48,7 @@ pub(crate) fn try_desugar_reactive_text(
     // `Text` must resolve to `perry/ui`'s Text import. Rejects a user-defined
     // `function Text(...)` or an import from another module.
     match ctx.lookup_native_module("Text") {
-        Some(("perry/ui", Some(m))) if m == "Text" => {}
+        Some(("perry/ui", Some("Text"))) => {}
         _ => return Ok(None),
     }
     // Only the 1-arg positional form. Spread or additional config args fall
@@ -137,6 +137,7 @@ pub(crate) fn try_desugar_reactive_text(
             default: None,
             decorators: Vec::new(),
             is_rest: false,
+            optional: false,
             arguments_object: None,
         };
         let fresh_concat = lower_tpl_to_concat(ctx, tpl)?;

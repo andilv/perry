@@ -25,8 +25,9 @@
 //! No state is learned or validated: the word, the record and the mask are
 //! the object's own data and immutable layout facts.
 
+use crate::expr::put_value_store_ic::IcStore;
 use crate::nanbox::TAG_HOLE_I64;
-use crate::types::{DOUBLE, I16, I32, I64, I8, PTR};
+use crate::types::{DOUBLE, I8, I16, I32, I64, PTR};
 use perry_hir::Expr;
 
 use super::FnCtx;
@@ -565,6 +566,10 @@ pub(crate) fn admitted(ctx: &FnCtx<'_>, property: &str) -> Option<(u32, u32)> {
     {
         return None;
     }
+    // A body that never runs takes the complete read.
+    if crate::verify_facts::in_cold_body() {
+        return None;
+    }
     ctx.program_layouts.colored(property)
 }
 
@@ -949,14 +954,8 @@ pub(crate) fn begin_global_accessor(ctx: &mut FnCtx<'_>, property: &str) -> Opti
     let hit_label = ctx.block_label(hit_idx);
     let miss_label = ctx.block_label(miss_idx);
     // The site's (ShapeId, slot) word: scalars, not a GC root.
-    let site_id = ctx.ic_site_counter;
-    ctx.ic_site_counter += 1;
-    let prefix = ctx.strings.module_prefix();
-    let memo = if prefix.is_empty() {
-        format!("perry_gacc_site_{site_id}")
-    } else {
-        format!("perry_gacc_site_{prefix}__{site_id}")
-    };
+    let site_id = ctx.next_site();
+    let memo = ctx.site_global("perry_gacc_site_", site_id);
     // Per agent where the program runs more than one (a layout stamp names
     // a layout of the agent that minted it), as `new_dynamic`'s site words.
     let tls = if ctx.program_has_worker || ctx.program_has_thread_agents {
@@ -1076,9 +1075,10 @@ pub(crate) struct LayoutStore {
 /// holds `property` at its colour slot as a plain writable `Any`-lane data
 /// property of a store-admitted layout (the record's store mask), the object
 /// carries no metadata record (no prototype role, no exotic receiver) or one
-/// that only holds an overflow table of plain writable data entries, and
-/// the slot is present; then the assignment is one store plus the write
-/// barrier's bookkeeping. On `Some`, the caller lowers its ordinary store
+/// that only holds an overflow table of plain writable data entries; then the
+/// assignment is one store plus the write barrier's bookkeeping. A slot that
+/// holds the hole is an absent key: the store adds it at the site when
+/// `perry_hole_fill_admits` answers yes, else it takes the miss path. On `Some`, the caller lowers its ordinary store
 /// site in the current block (the miss path) and passes its value to
 /// [`finish_store`]. A store of `receiver`'s run in flight ([`RecvRun`]) is
 /// the run's follower: its bit (and lane), the metadata word once per run,
@@ -1299,7 +1299,27 @@ pub(crate) fn begin_store(
     );
     let current = blk.load(I64, &slot_ptr);
     let hole = blk.icmp_eq(I64, &current, TAG_HOLE_I64);
-    blk.cond_br(&hole, &miss_label, &hit_label);
+    // The hole is an absent key: the store adds it. In a run of adds
+    // (`o.a = 1; o.b = 2`) every store does, so the arm asks the leaf and
+    // stores here; the leaf reads only, so the run's record stays proved.
+    // It answers for every key but `__proto__`.
+    if property == "__proto__" {
+        blk.cond_br(&hole, &miss_label, &hit_label);
+    } else {
+        let fill_idx = ctx.new_block("l2s.fill");
+        let fill_label = ctx.block_label(fill_idx);
+        ctx.block().cond_br(&hole, &fill_label, &hit_label);
+        ctx.current_block = fill_idx;
+        let handle = crate::expr::receiver_range::emit_handle(ctx.block(), &biased);
+        let blk = ctx.block();
+        let admits = blk.call(
+            I32,
+            "perry_hole_fill_admits",
+            &[(I64, &handle), (PTR, &rec), (I32, &slot.to_string())],
+        );
+        let admitted = blk.icmp_ne(I32, &admits, "0");
+        blk.cond_br(&admitted, &hit_label, &miss_label);
+    }
 
     ctx.current_block = hit_idx;
     let handle = crate::expr::receiver_range::emit_handle(ctx.block(), &biased);
@@ -1310,9 +1330,11 @@ pub(crate) fn begin_store(
         value_double,
         value_bits,
         "l2s",
-        value_is_scalar,
-        Some(&miss_label),
-        crate::expr::SlotStore::Overwrite,
+        IcStore {
+            value_is_scalar,
+            site: Some(&miss_label),
+            store: crate::expr::SlotStore::Overwrite,
+        },
     );
     // GC_STORE_AUDIT(BARRIERED): the bookkeeping above classified the stored
     // bits exactly as the store site's hit does, before the store.
@@ -1330,9 +1352,11 @@ pub(crate) fn begin_store(
 /// Are compiler-owned family stores emitted for this target?
 fn family_stores_enabled(ctx: &FnCtx<'_>) -> bool {
     !(crate::target_layout::target_is_ilp32(ctx.target_triple)
-        || ctx.target_triple.contains("wasm")
-        || !crate::layout_desc::layouts_enabled(true, ctx.target_triple))
+        || ctx.target_triple.contains("wasm"))
 }
+
+#[path = "this_run.rs"]
+pub(crate) mod this_run;
 
 /// One store of a family constructor's run (object model step 2c): `ok` (an
 /// `i1`) is the run's check (`perry_family_run_admits`, which proved the
@@ -1354,11 +1378,14 @@ pub(crate) struct RunArm {
 }
 
 /// A constructor run in flight in the innermost constructor body
-/// (`InlineCtorReturn::family_run`): its check `ok` (an `i1`) and the key
+/// ([`this_run`]): its check `ok` (an `i1`) and the key
 /// position its last plain store wrote.
 #[derive(Clone)]
 pub(crate) struct FamilyRun {
     pub ok: String,
+    /// The class whose descendants the check admits; 0 for the run of an
+    /// ordinary function constructor.
+    pub class_id: u32,
     pub last_pos: u32,
     /// R-FIELD-HOLE (/root/GCCONC3/DESIGN_p4_fieldhole.md): the run began at
     /// the first field definition of a base class's own phase on the instance
@@ -1436,20 +1463,17 @@ pub(crate) fn run_value(e: &Expr, keys: &[&str]) -> RunValue {
     if free(e, keys) {
         return RunValue::Free;
     }
-    if let Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. } = e {
-        if let Expr::PropertyGet {
+    if let Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. } = e
+        && let Expr::PropertyGet {
             object, property, ..
         } = callee.as_ref()
-        {
-            if property == "bind"
-                && args.len() <= 3
-                && matches!(object.as_ref(), Expr::PropertyGet { object: o, property: k, .. }
+        && property == "bind"
+        && args.len() <= 3
+        && matches!(object.as_ref(), Expr::PropertyGet { object: o, property: k, .. }
                     if matches!(o.as_ref(), Expr::This) && keys.contains(&k.as_str()))
-                && args.iter().all(|a| free(a, keys))
-            {
-                return RunValue::Bind;
-            }
-        }
+        && args.iter().all(|a| free(a, keys))
+    {
+        return RunValue::Bind;
     }
     RunValue::Runs
 }
@@ -1482,23 +1506,30 @@ pub(crate) fn family_run_plan(
     ctx: &mut FnCtx<'_>,
     property: &str,
     value: &Expr,
+    run_in: Option<&FamilyRun>,
 ) -> Option<RunPlan> {
     if ctx.inline_ctor_return.is_empty() {
         return None;
     }
     let mut plan = run_target(ctx, property, value)?;
     let body = ctx.inline_ctor_return.last_mut()?;
-    plan.run_in = body.family_run.take();
+    // The check of one class says nothing about the slots of a class below it,
+    // unless `this` is still the instance born for the lowest one.
+    let class_id = plan.class_id;
+    plan.run_in = run_in
+        .filter(|run| run.class_id != 0)
+        .filter(|run| !body.this_replaced || run.class_id == class_id)
+        .cloned();
     body.bind_watch = (plan.value == RunValue::Bind && plan.run_in.is_some()).then_some(None);
     Some(plan)
 }
 
 /// [`family_run_plan`] for a field definition (`lower_call::field_init`).
-/// A base class's fields are defined at its constructor's entry, before the
-/// body exists: their run is the phase's own, kept in `local`, and ends with
-/// the phase. Inside a body (a derived class's fields, at its `super()`) it
-/// is the body's run. `birth`: the definition is of the birth phase and no
-/// code but the phase's run stores ran since the allocation ([`RunPlan::birth`]).
+/// The run is the phase's own, kept in `local`, and ends with the phase: a
+/// base class's fields are defined at its constructor's entry, a derived
+/// class's at its `super()`, which no store directly follows. `birth`: the
+/// definition is of the birth phase and no code but the phase's run stores
+/// ran since the allocation ([`RunPlan::birth`]).
 pub(crate) fn field_run_plan(
     ctx: &mut FnCtx<'_>,
     property: &str,
@@ -1506,11 +1537,12 @@ pub(crate) fn field_run_plan(
     local: &mut Option<FamilyRun>,
     birth: bool,
 ) -> Option<RunPlan> {
+    let run_in = local.take();
     let mut plan = if !ctx.inline_ctor_return.is_empty() {
-        family_run_plan(ctx, property, value)?
+        family_run_plan(ctx, property, value, run_in.as_ref())?
     } else {
         let mut plan = run_target(ctx, property, value)?;
-        plan.run_in = local.take();
+        plan.run_in = run_in;
         plan
     };
     plan.birth = birth;
@@ -1540,26 +1572,11 @@ fn run_target(ctx: &mut FnCtx<'_>, property: &str, value: &Expr) -> Option<RunPl
         .filter_map(|(k, _)| k.name())
         .collect();
     let value = run_value(value, &keys);
-    let descends = |mut c: u32| {
-        for _ in 0..64 {
-            if c == class_id {
-                return true;
-            }
-            match fams.get(&c) {
-                Some(f) if f.parent_class_id != 0 => c = f.parent_class_id,
-                _ => return false,
-            }
-        }
-        false
-    };
     // Every family layout descending from the class holds the key at the
     // same position and slot: the run's check proves the receiver one of
     // them, so each store of the run needs no receiver test of its own.
     let slot = own.keys[pos].1;
-    for f in fams.values() {
-        if !descends(f.class_id) {
-            continue;
-        }
+    for f in ctx.program_layouts.descending_from(class_id) {
         if f.keys.get(pos).map(|(k, s)| (k.name(), *s)) != Some((Some(property), slot))
             || f.variants.iter().any(|v| {
                 v.keys.get(pos).map(|(k, s)| (k.name(), *s)) != Some((Some(property), slot))
@@ -1584,38 +1601,8 @@ fn run_target(ctx: &mut FnCtx<'_>, property: &str, value: &Expr) -> Option<RunPl
 /// continues when the value runs no user code and the store writes a later
 /// key position than the run's last plain store, else a fresh check. Returns
 /// the arm (`None`: the store takes the site alone, the run continuing) and
-/// records the run that follows the store in the body.
+/// the run that follows the store.
 pub(crate) fn family_run_arm(
-    ctx: &mut FnCtx<'_>,
-    plan: RunPlan,
-    this_bits: &str,
-    property: &str,
-) -> Option<RunArm> {
-    let (out, run) = run_arm(ctx, plan, this_bits, property);
-    if let Some(body) = ctx.inline_ctor_return.last_mut() {
-        body.family_run = Some(run);
-    }
-    out
-}
-
-/// [`family_run_arm`] for a field definition planned by [`field_run_plan`]:
-/// the run that follows it goes back where the plan took it from.
-pub(crate) fn field_run_arm(
-    ctx: &mut FnCtx<'_>,
-    plan: RunPlan,
-    this_bits: &str,
-    property: &str,
-    local: &mut Option<FamilyRun>,
-) -> Option<RunArm> {
-    if !ctx.inline_ctor_return.is_empty() {
-        return family_run_arm(ctx, plan, this_bits, property);
-    }
-    let (out, run) = run_arm(ctx, plan, this_bits, property);
-    *local = Some(run);
-    out
-}
-
-fn run_arm(
     ctx: &mut FnCtx<'_>,
     plan: RunPlan,
     this_bits: &str,
@@ -1652,6 +1639,7 @@ fn run_arm(
     let carried = match (plan.value, &run_in) {
         (RunValue::Free, Some(r)) => Some(r.clone()),
         (RunValue::Bind, Some(r)) => watched.map(|b| FamilyRun {
+            class_id: r.class_id,
             ok: ctx.block().and(crate::types::I1, &r.ok, &b),
             last_pos: r.last_pos,
             from_birth: r.from_birth,
@@ -1668,6 +1656,7 @@ fn run_arm(
         Some(r) if plan.pos == r.last_pos + 1 => (
             FamilyRun {
                 ok: r.ok,
+                class_id: r.class_id,
                 last_pos: plan.pos,
                 from_birth: r.from_birth && plan.birth,
             },
@@ -1755,6 +1744,7 @@ fn run_arm(
             (
                 FamilyRun {
                     ok,
+                    class_id: plan.class_id,
                     last_pos: plan.pos,
                     from_birth: opens_birth,
                 },
@@ -1776,11 +1766,11 @@ fn run_arm(
 /// or an ordinary MIXED evaluation word. The runtime recovers the immutable
 /// family descriptor from the live record and verifies the requested family.
 fn emit_family_word_test(blk: &mut crate::block::LlBlock, word: &str) -> String {
-    let plan = crate::layout_ordinals::current_plan();
-    let base = (crate::runtime_abi::LAYOUT_TAG | plan.family_first)
+    let (family_first, family_count) = crate::layout_ordinals::family_block();
+    let base = (crate::runtime_abi::LAYOUT_TAG | family_first)
         .wrapping_sub(crate::runtime_abi::LAYOUT_ROW_BIAS);
     let rel = blk.sub(I32, word, &(base as i32).to_string());
-    let in_static = blk.icmp_ult(I32, &rel, &plan.family_count.to_string());
+    let in_static = blk.icmp_ult(I32, &rel, &family_count.to_string());
     let kind = blk.and(
         I32,
         word,
@@ -1897,9 +1887,11 @@ pub(crate) fn begin_family_init_store(
             value_double,
             value_bits,
             "l2b",
-            value_is_scalar,
-            Some(&miss_label),
-            crate::expr::SlotStore::Init,
+            IcStore {
+                value_is_scalar,
+                site: Some(&miss_label),
+                store: crate::expr::SlotStore::Init,
+            },
         );
     } else {
         crate::expr::put_value_store_ic::emit_static_store_ic_bookkeeping(
@@ -1909,9 +1901,11 @@ pub(crate) fn begin_family_init_store(
             value_double,
             value_bits,
             "l2i",
-            value_is_scalar,
-            Some(&miss_label),
-            crate::expr::SlotStore::Overwrite,
+            IcStore {
+                value_is_scalar,
+                site: Some(&miss_label),
+                store: crate::expr::SlotStore::Overwrite,
+            },
         );
     }
     // GC_STORE_AUDIT(BARRIERED): the bookkeeping above classified the stored

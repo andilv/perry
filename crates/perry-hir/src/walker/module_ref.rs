@@ -23,6 +23,11 @@ pub fn module_for_each_expr<'a>(module: &'a Module, f: &mut impl FnMut(&'a Expr)
     }
 }
 
+/// The same for one function: decorators, parameters and body.
+pub fn function_for_each_expr<'a>(func: &'a Function, f: &mut impl FnMut(&'a Expr)) {
+    function(func, f);
+}
+
 fn class_exprs<'a>(class: &'a Class, f: &mut dyn FnMut(&'a Expr)) {
     opt(class.extends_expr.as_deref(), f);
     decorators(&class.decorators, f);
@@ -75,6 +80,11 @@ fn stmts<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
             false
         });
     }
+}
+
+/// The same for a list of statements.
+pub fn stmts_for_each_expr<'a>(list: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
+    stmts(list, f);
 }
 
 fn opt<'a>(e: Option<&'a Expr>, f: &mut dyn FnMut(&'a Expr)) {

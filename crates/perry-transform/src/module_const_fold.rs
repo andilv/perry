@@ -53,6 +53,9 @@ pub fn run(module: &mut Module) {
 
 fn fold_module_consts(module: &mut Module) {
     fold_string_initializers(module);
+    if number_initializers_from_env(std::env::var("PERRY_CONST_ARITH").ok().as_deref()) {
+        fold_number_initializers(module);
+    }
     let mut consts: HashMap<LocalId, Expr> = HashMap::new();
     let mut decl_index: HashMap<LocalId, usize> = HashMap::new();
     for (index, stmt) in module.init.iter().enumerate() {
@@ -62,11 +65,10 @@ fn fold_module_consts(module: &mut Module) {
             init: Some(init),
             ..
         } = stmt
+            && is_foldable_literal(init)
         {
-            if is_foldable_literal(init) {
-                consts.insert(*id, init.clone());
-                decl_index.insert(*id, index);
-            }
+            consts.insert(*id, init.clone());
+            decl_index.insert(*id, index);
         }
     }
     if consts.is_empty() {
@@ -135,8 +137,10 @@ fn fold_string_initializers(module: &mut Module) {
         if written.contains(id) {
             continue;
         }
-        if let Expr::String(text) = init {
-            known.insert(*id, text.clone());
+        if let Expr::String(_) = init {
+            if let Some(text) = known_string(init, &known) {
+                known.insert(*id, text);
+            }
             continue;
         }
         if !is_string_concat(init) {
@@ -166,6 +170,8 @@ fn is_string_concat(expr: &Expr) -> bool {
 /// literals and `known` bindings.
 fn known_string(expr: &Expr, known: &HashMap<LocalId, String>) -> Option<String> {
     match expr {
+        // A path below the run-time install root is known only then.
+        Expr::String(text) if perry_hir::source_remap::is_install_relative(text) => None,
         Expr::String(text) => Some(text.clone()),
         Expr::LocalGet(id) => known.get(id).cloned(),
         // A TDZ-checked read of a binding declared earlier: the check passes.
@@ -190,6 +196,129 @@ fn known_string(expr: &Expr, known: &HashMap<LocalId, String>) -> Option<String>
         }
         _ => None,
     }
+}
+
+/// `PERRY_CONST_ARITH=0`: a `const` over number constants keeps its
+/// arithmetic (A/B arm).
+fn number_initializers_from_env(value: Option<&str>) -> bool {
+    !matches!(value, Some("0" | "off" | "false"))
+}
+
+/// The number half of [`fold_string_initializers`]: `const CAP = (WORDS - 6)
+/// / 2` binds a number the module already knows, so the initializer becomes
+/// that literal and every read of `CAP` folds like one of `WORDS`. The rules
+/// for which bindings are known are the same.
+fn fold_number_initializers(module: &mut Module) {
+    let mut written: HashSet<LocalId> = HashSet::new();
+    for_each_function(module, &mut |f| {
+        collect_written_in_stmts(&f.body, &mut written)
+    });
+    collect_written_in_stmts(&module.init, &mut written);
+    let mut known: HashMap<LocalId, f64> = HashMap::new();
+    for stmt in module.init.iter_mut() {
+        let Stmt::Let {
+            id,
+            mutable: false,
+            init: Some(init),
+            ..
+        } = stmt
+        else {
+            continue;
+        };
+        if written.contains(id) {
+            continue;
+        }
+        let Some(value) = known_number(init, &known) else {
+            continue;
+        };
+        if matches!(init, Expr::Binary { .. } | Expr::Unary { .. }) {
+            // NaN and the infinities stay computed: they have no literal.
+            if !value.is_finite() {
+                continue;
+            }
+            *init = number_literal(value);
+        }
+        known.insert(*id, value);
+    }
+}
+
+/// `value` as the literal the lowering of source text makes of it.
+fn number_literal(value: f64) -> Expr {
+    const SAFE: f64 = 9_007_199_254_740_991.0;
+    let whole = value.trunc() == value && value.abs() <= SAFE;
+    if whole && !(value == 0.0 && value.is_sign_negative()) {
+        Expr::Integer(value as i64)
+    } else {
+        Expr::Number(value)
+    }
+}
+
+/// The Number `expr` evaluates to when it is arithmetic over number literals
+/// and `known` bindings. `+ - * /` round as the double operations they are;
+/// `%` is `fmod`; the bitwise operators work on ToInt32 / ToUint32. `**` is
+/// left out: its rounding is the runtime's.
+fn known_number(expr: &Expr, known: &HashMap<LocalId, f64>) -> Option<f64> {
+    use perry_hir::{BinaryOp, UnaryOp};
+    match expr {
+        Expr::Unary { op, operand, .. } => {
+            let value = known_number(operand, known)?;
+            match op {
+                UnaryOp::Neg => Some(-value),
+                UnaryOp::Pos => Some(value),
+                UnaryOp::BitNot => Some(f64::from(!to_int32(value))),
+                _ => None,
+            }
+        }
+        Expr::Binary {
+            op, left, right, ..
+        } => {
+            let (l, r) = (known_number(left, known)?, known_number(right, known)?);
+            let count = to_int32(r) as u32 & 31;
+            Some(match op {
+                BinaryOp::Add => l + r,
+                BinaryOp::Sub => l - r,
+                BinaryOp::Mul => l * r,
+                BinaryOp::Div => l / r,
+                BinaryOp::Mod => l % r,
+                BinaryOp::BitAnd => f64::from(to_int32(l) & to_int32(r)),
+                BinaryOp::BitOr => f64::from(to_int32(l) | to_int32(r)),
+                BinaryOp::BitXor => f64::from(to_int32(l) ^ to_int32(r)),
+                BinaryOp::Shl => f64::from(to_int32(l).wrapping_shl(count)),
+                BinaryOp::Shr => f64::from(to_int32(l) >> count),
+                BinaryOp::UShr => f64::from((to_int32(l) as u32) >> count),
+                _ => return None,
+            })
+        }
+        leaf => number_leaf(leaf, known),
+    }
+}
+
+fn number_leaf(expr: &Expr, known: &HashMap<LocalId, f64>) -> Option<f64> {
+    match expr {
+        Expr::Integer(n) => {
+            let value = *n as f64;
+            (value as i64 == *n).then_some(value)
+        }
+        Expr::Number(n) => Some(*n),
+        Expr::LocalGet(id) => known.get(id).copied(),
+        // A TDZ-checked read of a binding declared earlier: the check passes.
+        Expr::Sequence(parts) if parts.len() == 2 => {
+            let id = perry_hir::tdz_check::checked_binding(&parts[0])?;
+            if !matches!(&parts[1],Expr::LocalGet(read) if *read==id) {
+                return None;
+            }
+            known.get(&id).copied()
+        }
+        _ => None,
+    }
+}
+
+/// ECMAScript ToInt32 of a Number.
+fn to_int32(value: f64) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    value.trunc().rem_euclid(4_294_967_296.0) as u32 as i32
 }
 
 fn is_foldable_literal(expr: &Expr) -> bool {
@@ -253,7 +382,7 @@ fn walk_stmt_exprs(stmt: &Stmt, f: &mut dyn FnMut(&Expr)) {
     });
 }
 
-fn fold_stmts(stmts: &mut Vec<Stmt>, consts: &HashMap<LocalId, Expr>) {
+fn fold_stmts(stmts: &mut [Stmt], consts: &HashMap<LocalId, Expr>) {
     for stmt in stmts.iter_mut() {
         fold_stmt(stmt, consts);
     }
@@ -273,11 +402,11 @@ fn fold_expr(expr: &mut Expr, consts: &HashMap<LocalId, Expr>) {
     if perry_hir::tdz_check::for_each_check_value_mut(expr, &mut |value| fold_expr(value, consts)) {
         return;
     }
-    if let Expr::LocalGet(id) = expr {
-        if let Some(lit) = consts.get(id) {
-            *expr = lit.clone();
-            return;
-        }
+    if let Expr::LocalGet(id) = expr
+        && let Some(lit) = consts.get(id)
+    {
+        *expr = lit.clone();
+        return;
     }
     if let Expr::Closure {
         body,
@@ -495,10 +624,10 @@ fn rewrite_stmts(
     let mut visible = visible.clone();
     for stmt in stmts.iter_mut() {
         rewrite_stmt(stmt, consts, &visible);
-        if let Stmt::Let { id, .. } = stmt {
-            if consts.contains_key(id) {
-                visible.insert(*id);
-            }
+        if let Stmt::Let { id, .. } = stmt
+            && consts.contains_key(id)
+        {
+            visible.insert(*id);
         }
     }
 }
@@ -550,15 +679,15 @@ fn rewrite_expr(expr: &mut Expr, consts: &HashMap<LocalId, String>, visible: &Ha
     // (`lower::expr_assign`). The key read has no effect and cannot throw, so
     // only the key operand changes; an index-like literal keeps the indexed
     // path, as its source spelling does.
-    if let Expr::PutValueSet { key, .. } = expr {
-        if let Expr::LocalGet(id) = key.as_ref() {
-            let name = consts
-                .get(id)
-                .filter(|name| visible.contains(id) && !is_numeric_index_string(name))
-                .cloned();
-            if let Some(name) = name {
-                **key = Expr::String(name);
-            }
+    if let Expr::PutValueSet { key, .. } = expr
+        && let Expr::LocalGet(id) = key.as_ref()
+    {
+        let name = consts
+            .get(id)
+            .filter(|name| visible.contains(id) && !is_numeric_index_string(name))
+            .cloned();
+        if let Some(name) = name {
+            **key = Expr::String(name);
         }
     }
     // `walk_expr_children_mut` does not descend into a closure's STATEMENT
@@ -572,8 +701,8 @@ fn rewrite_expr(expr: &mut Expr, consts: &HashMap<LocalId, String>, visible: &Ha
 #[cfg(test)]
 mod string_initializer_tests {
     use super::*;
-    use perry_hir::types::Type;
     use perry_hir::BinaryOp;
+    use perry_hir::types::Type;
 
     fn let_const(id: u32, mutable: bool, init: Expr) -> Stmt {
         Stmt::Let {
@@ -619,6 +748,20 @@ mod string_initializer_tests {
     }
 
     #[test]
+    fn a_path_below_the_run_time_root_is_not_joined() {
+        let mut m = Module::new("tpl");
+        let folder = perry_hir::source_remap::INSTALL_ROOT_MARK;
+        m.init = vec![
+            let_const(1, false, Expr::String(folder.into())),
+            let_const(2, false, template(1, " (see https://example.com/a)")),
+            let_const(3, false, template(2, "/x")),
+        ];
+        fold_string_initializers(&mut m);
+        assert!(!matches!(init_of(&m, 1), Expr::String(_)));
+        assert!(!matches!(init_of(&m, 2), Expr::String(_)));
+    }
+
+    #[test]
     fn a_later_mutable_or_written_binding_is_not_known() {
         let mut m = Module::new("tpl");
         m.init = vec![
@@ -653,6 +796,158 @@ mod string_initializer_tests {
 }
 
 #[cfg(test)]
+mod number_initializer_tests {
+    use super::*;
+    use perry_hir::BinaryOp;
+    use perry_hir::types::Type;
+
+    fn let_const(id: u32, mutable: bool, init: Expr) -> Stmt {
+        Stmt::Let {
+            lexical: false,
+            byte_offset: 0,
+            id,
+            name: format!("k{id}"),
+            ty: Type::Any,
+            mutable,
+            init: Some(init),
+        }
+    }
+
+    fn math(op: BinaryOp, left: Expr, right: Expr) -> Expr {
+        Expr::Binary {
+            byte_offset: 0,
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+        }
+    }
+
+    fn init_of(m: &Module, index: usize) -> &Expr {
+        match &m.init[index] {
+            Stmt::Let { init: Some(e), .. } => e,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn folded(init: Vec<Stmt>) -> Module {
+        let mut m = Module::new("arith");
+        m.init = init;
+        fold_number_initializers(&mut m);
+        m
+    }
+
+    /// `const W = 4096; const CAP = (W - 6) / 2; const T = CAP >>> 1;`
+    #[test]
+    fn arithmetic_over_earlier_number_consts_binds_its_literal() {
+        let cap = math(
+            BinaryOp::Div,
+            math(BinaryOp::Sub, Expr::LocalGet(1), Expr::Integer(6)),
+            Expr::Integer(2),
+        );
+        let mut m = Module::new("arith");
+        m.init = vec![
+            let_const(1, false, Expr::Integer(4096)),
+            let_const(2, false, cap),
+            let_const(
+                3,
+                false,
+                math(BinaryOp::UShr, Expr::LocalGet(2), Expr::Integer(1)),
+            ),
+        ];
+        run(&mut m);
+        assert!(matches!(init_of(&m, 1), Expr::Integer(2045)));
+        assert!(matches!(init_of(&m, 2), Expr::Integer(1022)));
+    }
+
+    #[test]
+    fn a_value_with_no_integer_literal_keeps_its_exact_double() {
+        let m = folded(vec![
+            let_const(
+                1,
+                false,
+                math(BinaryOp::Div, Expr::Integer(1), Expr::Integer(3)),
+            ),
+            let_const(
+                2,
+                false,
+                math(BinaryOp::Mul, Expr::Integer(0), Expr::Integer(-1)),
+            ),
+            let_const(
+                3,
+                false,
+                math(
+                    BinaryOp::Add,
+                    Expr::Integer(9_007_199_254_740_991),
+                    Expr::Integer(1),
+                ),
+            ),
+        ]);
+        assert!(matches!(init_of(&m, 0), Expr::Number(n) if *n == 1.0 / 3.0));
+        assert!(matches!(init_of(&m, 1), Expr::Number(n) if *n == 0.0 && n.is_sign_negative()));
+        assert!(matches!(init_of(&m, 2), Expr::Number(n) if *n == 9_007_199_254_740_992.0));
+    }
+
+    #[test]
+    fn the_bitwise_operators_wrap_their_operands() {
+        let shift = |op, l: f64, r| math(op, Expr::Number(l), Expr::Integer(r));
+        let m = folded(vec![
+            let_const(1, false, shift(BinaryOp::Shl, 1.0, 33)),
+            let_const(2, false, shift(BinaryOp::BitOr, 4_294_967_295.0, 0)),
+            let_const(3, false, shift(BinaryOp::UShr, -1.0, 0)),
+            let_const(4, false, shift(BinaryOp::Shr, -5.5, 1)),
+            let_const(5, false, shift(BinaryOp::BitXor, 1.0e300, 7)),
+        ]);
+        for (index, expected) in [2, -1, 4_294_967_295, -3, 7].into_iter().enumerate() {
+            assert!(
+                matches!(init_of(&m, index), Expr::Integer(n) if *n == expected),
+                "{index}: {:?}",
+                init_of(&m, index)
+            );
+        }
+    }
+
+    #[test]
+    fn a_later_mutable_written_or_unbounded_value_is_kept() {
+        let plus = |id| math(BinaryOp::Add, Expr::LocalGet(id), Expr::Integer(1));
+        let m = folded(vec![
+            // Reads binding 2 before its declaration: TDZ, kept.
+            let_const(1, false, plus(2)),
+            let_const(2, false, Expr::Integer(5)),
+            let_const(3, true, Expr::Integer(5)),
+            let_const(4, false, plus(3)),
+            let_const(5, false, Expr::Integer(5)),
+            Stmt::Expr(Expr::LocalSet(5, Box::new(Expr::Integer(6)))),
+            let_const(6, false, plus(5)),
+            let_const(
+                7,
+                false,
+                math(BinaryOp::Div, Expr::Integer(1), Expr::Integer(0)),
+            ),
+            let_const(
+                8,
+                false,
+                math(BinaryOp::Add, Expr::Integer(1), Expr::String("x".into())),
+            ),
+        ]);
+        for index in [0, 3, 6, 7, 8] {
+            assert!(
+                matches!(init_of(&m, index), Expr::Binary { .. }),
+                "statement {index} folded"
+            );
+        }
+    }
+
+    #[test]
+    fn the_switch_turns_it_off() {
+        assert!(number_initializers_from_env(None));
+        assert!(number_initializers_from_env(Some("1")));
+        for off in ["0", "off", "false"] {
+            assert!(!number_initializers_from_env(Some(off)));
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use perry_hir::types::Type;
@@ -672,6 +967,7 @@ mod tests {
                 default: None,
                 decorators: Vec::new(),
                 is_rest: false,
+                optional: false,
                 arguments_object: None,
             }],
             return_type: Type::Boolean,
@@ -799,7 +1095,8 @@ mod tests {
                 byte_offset: 0,
                 op: perry_hir::BinaryOp::Mul,
                 left: Box::new(Expr::Integer(2)),
-                right: Box::new(Expr::Integer(3)),
+                // Not a number the module knows.
+                right: Box::new(Expr::LocalGet(9)),
             },
         );
         run(&mut m);

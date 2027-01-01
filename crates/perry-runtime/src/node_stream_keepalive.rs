@@ -21,11 +21,12 @@ static KEEP_NS_METHOD_EMIT_ARGS: extern "C" fn(i64, f64, i64) -> f64 =
 static KEEP_NS_METHOD_READ: extern "C" fn(i64, f64) -> f64 = super::js_node_stream_method_read;
 #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)]
-static KEEP_NS_METHOD_PUSH: extern "C" fn(i64, f64) -> f64 = super::js_node_stream_method_push;
+static KEEP_NS_METHOD_PUSH: extern "C" fn(i64, f64, f64) -> f64 =
+    super::js_node_stream_method_push_encoded;
 #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)]
-static KEEP_NS_METHOD_UNSHIFT: extern "C" fn(i64, f64) -> f64 =
-    super::js_node_stream_method_unshift;
+static KEEP_NS_METHOD_UNSHIFT: extern "C" fn(i64, f64, f64) -> f64 =
+    super::js_node_stream_method_unshift_encoded;
 #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)]
 static KEEP_NS_READABLE_HWM: extern "C" fn(i64) -> f64 = super::js_node_stream_method_readable_hwm;
@@ -98,6 +99,10 @@ static KEEP_NS_METHOD_ALLOW_HALF_OPEN: extern "C" fn(i64) -> f64 =
     super::js_node_stream_method_allow_half_open;
 #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)]
+static KEEP_NS_IS_OWN_INSTANCE: unsafe extern "C" fn(f64, u64) -> i32 =
+    super::js_node_stream_is_own_instance;
+#[cfg(feature = "keepalive-anchors")]
+#[used(compiler)]
 static KEEP_NS_METHOD_PAUSE: extern "C" fn(i64) -> f64 = super::js_node_stream_method_pause;
 #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)]
@@ -108,7 +113,7 @@ static KEEP_NS_METHOD_SET_ENCODING: extern "C" fn(i64, f64) -> f64 =
     super::js_node_stream_method_set_encoding;
 #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)]
-static KEEP_NS_METHOD_DESTROY: extern "C" fn(i64, f64) -> f64 =
+static KEEP_NS_METHOD_DESTROY: extern "C" fn(i64, f64, f64) -> f64 =
     super::js_node_stream_method_destroy;
 #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)]

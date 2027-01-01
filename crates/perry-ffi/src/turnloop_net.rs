@@ -278,7 +278,7 @@ unsafe extern "C" {
         host_len: usize,
         port: u16,
         backlog: u32,
-        reuse_port: i32,
+        options: i32,
         nodelay: i32,
         err: *mut RawNetError,
     ) -> i32;
@@ -308,6 +308,7 @@ unsafe extern "C" {
         err: *mut RawNetError,
     ) -> i32;
     fn js_perry_net_read_start(id: i64, err: *mut RawNetError) -> i32;
+    #[cfg(any(unix, windows))]
     fn js_perry_net_adopt_stream(
         id: i64,
         subsystem: i32,
@@ -315,7 +316,7 @@ unsafe extern "C" {
         err: *mut RawNetError,
     ) -> i32;
     fn js_perry_net_timer_arm(id: i64, subsystem: i32, delay_ms: u64, err: *mut RawNetError)
-        -> i32;
+    -> i32;
     fn js_perry_net_timer_cancel(id: i64, err: *mut RawNetError) -> i32;
     fn js_perry_net_timer_park(id: i64, err: *mut RawNetError) -> i32;
     fn js_perry_net_transfer(id: i64, subsystem: i32, err: *mut RawNetError) -> i32;
@@ -334,6 +335,7 @@ unsafe extern "C" {
     fn js_perry_net_is_live(id: i64) -> i32;
     fn js_perry_net_live_handles() -> usize;
     fn js_perry_net_issue_submitted();
+    fn js_perry_net_refuse_attempt();
     fn js_perry_net_local_address(
         id: i64,
         out: *mut u8,
@@ -488,6 +490,40 @@ fn unavailable() -> NetError {
     }
 }
 
+/// Who may use the address a listener binds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BindOptions {
+    /// Another socket may bind the address too (`SO_REUSEPORT`).
+    pub reuse_port: bool,
+    /// An IPv6 listener takes no IPv4 client.
+    pub ipv6_only: bool,
+}
+
+impl BindOptions {
+    /// Node's listen flags: 1 for `ipv6Only`, 2 for `reusePort`.
+    pub fn from_node_flags(flags: i32) -> Self {
+        BindOptions {
+            reuse_port: flags & 2 != 0,
+            ipv6_only: flags & 1 != 0,
+        }
+    }
+
+    /// The runtime's `options` argument.
+    fn bits(self) -> i32 {
+        i32::from(self.reuse_port) | i32::from(self.ipv6_only) << 1
+    }
+}
+
+/// The value of `reuse_port`.
+impl From<bool> for BindOptions {
+    fn from(reuse_port: bool) -> Self {
+        BindOptions {
+            reuse_port,
+            ipv6_only: false,
+        }
+    }
+}
+
 /// Bind and listen on `host:port`. Synchronous: a bind failure is reported
 /// here, not as a completion.
 /// `nodelay` is applied by the accepting loop to **every** connection this
@@ -499,9 +535,10 @@ pub fn tcp_listen(
     host: &str,
     port: u16,
     backlog: u32,
-    reuse_port: bool,
+    options: impl Into<BindOptions>,
     nodelay: bool,
 ) -> Result<(), NetError> {
+    let options = options.into().bits();
     runtime_call!(
         {
             let mut raw = RawNetError::blank();
@@ -514,7 +551,7 @@ pub fn tcp_listen(
                     host.len(),
                     port,
                     backlog,
-                    i32::from(reuse_port),
+                    options,
                     i32::from(nodelay),
                     &mut raw,
                 )
@@ -522,7 +559,7 @@ pub fn tcp_listen(
             check(rc, raw)
         },
         {
-            let _ = (id, subsystem, host, port, backlog, reuse_port, nodelay);
+            let _ = (id, subsystem, host, port, backlog, options, nodelay);
             Err(unavailable())
         }
     )
@@ -888,6 +925,18 @@ pub fn issue_submitted() {
     )
 }
 
+/// Skip the address of the [`NET_ATTEMPT_START`] being delivered: it is never
+/// dialed, and the connect goes on with its next address.
+pub fn refuse_attempt() {
+    runtime_call!(
+        {
+            // SAFETY: takes no arguments and runs no JS.
+            unsafe { js_perry_net_refuse_attempt() }
+        },
+        ()
+    )
+}
+
 /// Map an OS error code onto Node's `code`/`errno`/`syscall` triple.
 ///
 /// For the transports P1 did not move: they hold a `std::io::Error` and still
@@ -1083,6 +1132,10 @@ pub struct TransportPayload<E> {
     /// The binding's own fields.
     pub ext: E,
 }
+/// A transport: a descriptor, TLS state and the driver's records.
+impl<E: 'static> crate::native_stream::Payload for TransportPayload<E> {
+    const RELEASE: crate::native_stream::ReleaseKind = crate::native_stream::ReleaseKind::Foreign;
+}
 
 impl<E> TransportPayload<E> {
     /// An idle transport for the link sink `route`, plus the binding's fields.
@@ -1114,11 +1167,11 @@ unsafe extern "C" {
         host_len: usize,
         port: u16,
         backlog: u32,
-        reuse_port: i32,
+        options: i32,
         nodelay: i32,
         err: *mut RawNetError,
     ) -> i32;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn js_perry_net_link_cluster_listen(
         core: *mut std::ffi::c_void,
         link: usize,
@@ -1126,13 +1179,15 @@ unsafe extern "C" {
         host_len: usize,
         port: u16,
         backlog: u32,
+        options: i32,
+        nodelay: i32,
         token: *mut *mut std::ffi::c_void,
         bytes: *mut usize,
         err: *mut RawNetError,
     ) -> i32;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn js_perry_net_cluster_listener_release(token: *mut std::ffi::c_void);
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn js_perry_net_cluster_listener_drop(token: *mut std::ffi::c_void);
     fn js_perry_net_link_pipe_listen(
         core: *mut std::ffi::c_void,
@@ -1184,6 +1239,7 @@ unsafe extern "C" {
         path_len: usize,
         err: *mut RawNetError,
     ) -> i32;
+    #[cfg(any(unix, windows))]
     fn js_perry_net_link_adopt_stream(
         core: *mut std::ffi::c_void,
         link: usize,
@@ -1194,6 +1250,13 @@ unsafe extern "C" {
         core: *mut std::ffi::c_void,
         link: usize,
         fd: i32,
+        err: *mut RawNetError,
+    ) -> i32;
+    fn js_perry_net_link_listen_descriptor(
+        core: *mut std::ffi::c_void,
+        link: usize,
+        fd: i32,
+        backlog: u32,
         err: *mut RawNetError,
     ) -> i32;
     fn js_perry_net_link_read_start(
@@ -1209,6 +1272,8 @@ unsafe extern "C" {
     fn js_perry_net_link_write(
         core: *mut std::ffi::c_void,
         link: usize,
+        head: *const u8,
+        head_len: usize,
         bytes: *const u8,
         len: usize,
         user: u64,
@@ -1229,6 +1294,9 @@ unsafe extern "C" {
     ) -> i32;
     fn js_perry_net_link_set_ref(core: *mut std::ffi::c_void, link: usize, referenced: i32) -> i32;
     fn js_perry_net_link_queued_bytes(core: *mut std::ffi::c_void, link: usize) -> usize;
+    fn js_perry_net_link_has_pending_read(core: *mut std::ffi::c_void, link: usize) -> i32;
+    fn js_perry_net_link_discard_unread(core: *mut std::ffi::c_void, link: usize);
+    fn js_perry_net_link_reset_on_close(core: *mut std::ffi::c_void, link: usize) -> i32;
     fn js_perry_net_link_deadline_arm(
         core: *mut std::ffi::c_void,
         link: usize,
@@ -1344,9 +1412,10 @@ pub fn link_tcp_listen(
     host: &str,
     port: u16,
     backlog: u32,
-    reuse_port: bool,
+    options: impl Into<BindOptions>,
     nodelay: bool,
 ) -> Result<(), NetError> {
+    let options = options.into().bits();
     runtime_call!(
         {
             link_call(|err| unsafe {
@@ -1357,28 +1426,28 @@ pub fn link_tcp_listen(
                     host.len(),
                     port,
                     backlog,
-                    i32::from(reuse_port),
+                    options,
                     i32::from(nodelay),
                     err,
                 )
             })
         },
         {
-            let _ = (core, link, host, port, backlog, reuse_port, nodelay);
+            let _ = (core, link, host, port, backlog, options, nodelay);
             Err(unavailable())
         }
     )
 }
 
 /// One worker query. The server payload owns this unique registration, which holds no JS values, for the lifetime of its current listener.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub struct ClusterRegistration {
     pointer: std::ptr::NonNull<std::ffi::c_void>,
     /// Native registration bytes charged to the owning payload.
     pub retained_bytes: usize,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl ClusterRegistration {
     /// Release this listener index and its membership in the primary listen group.
     pub fn release(self) {
@@ -1393,7 +1462,7 @@ impl ClusterRegistration {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for ClusterRegistration {
     fn drop(&mut self) {
         // SAFETY: teardown only deallocates Rust memory. The worker's exit
@@ -1406,13 +1475,15 @@ impl Drop for ClusterRegistration {
 }
 
 /// Join the primary's shared TCP listen group for this worker.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn link_cluster_listen(
     core: &mut TransportCore,
     link: OwnerLink,
     host: &str,
     port: u16,
     backlog: u32,
+    options: BindOptions,
+    nodelay: bool,
 ) -> Result<ClusterRegistration, NetError> {
     runtime_call!(
         {
@@ -1426,6 +1497,8 @@ pub fn link_cluster_listen(
                     host.len(),
                     port,
                     backlog,
+                    options.bits(),
+                    i32::from(nodelay),
                     &mut token,
                     &mut retained_bytes,
                     err,
@@ -1438,7 +1511,7 @@ pub fn link_cluster_listen(
             })
         },
         {
-            let _ = (core, link, host, port, backlog);
+            let _ = (core, link, host, port, backlog, options, nodelay);
             Err(unavailable())
         }
     )
@@ -1687,6 +1760,27 @@ pub fn link_adopt_descriptor(
     )
 }
 
+/// `server.listen({ fd })`: listen on the program's socket `fd`, which the
+/// server owns from then on. `EINVAL` for anything else, and on Windows.
+pub fn link_listen_descriptor(
+    core: &mut TransportCore,
+    link: OwnerLink,
+    fd: i32,
+    backlog: u32,
+) -> Result<(), NetError> {
+    runtime_call!(
+        {
+            link_call(|err| unsafe {
+                js_perry_net_link_listen_descriptor(core.raw(), link.raw(), fd, backlog, err)
+            })
+        },
+        {
+            let _ = (core, link, fd, backlog);
+            Err(unavailable())
+        }
+    )
+}
+
 /// Start the multishot read.
 pub fn link_read_start(core: &mut TransportCore, link: OwnerLink) -> Result<(), NetError> {
     runtime_call!(
@@ -1709,10 +1803,12 @@ pub fn link_read_stop(core: &mut TransportCore, link: OwnerLink) -> Result<(), N
     )
 }
 
-/// Queue bytes (copied); returns the socket's total queued bytes.
+/// Write `head` and `bytes` behind it as one write; what the kernel does not
+/// take at once is copied. Returns the socket's total queued bytes.
 pub fn link_write(
     core: &mut TransportCore,
     link: OwnerLink,
+    head: &[u8],
     bytes: &[u8],
     user: u64,
 ) -> Result<usize, NetError> {
@@ -1723,6 +1819,8 @@ pub fn link_write(
                 js_perry_net_link_write(
                     core.raw(),
                     link.raw(),
+                    head.as_ptr(),
+                    head.len(),
                     bytes.as_ptr(),
                     bytes.len(),
                     user,
@@ -1733,7 +1831,7 @@ pub fn link_write(
             .map(|()| queued)
         },
         {
-            let _ = (core, link, bytes, user);
+            let _ = (core, link, head, bytes, user);
             Err(unavailable())
         }
     )
@@ -1792,6 +1890,34 @@ pub fn link_set_ref(core: &mut TransportCore, link: OwnerLink, referenced: bool)
     )
 }
 
+/// Make the close of this TCP connection discard unsent bytes and send RST.
+/// `false` when there is no connection or the platform refuses.
+pub fn link_reset_on_close(core: &mut TransportCore, link: OwnerLink) -> bool {
+    runtime_call!(
+        {
+            // SAFETY: `core`/`link` name one payload of this thread.
+            unsafe { js_perry_net_link_reset_on_close(core.raw(), link.raw()) == OK }
+        },
+        {
+            let _ = (core, link);
+            false
+        }
+    )
+}
+
+/// Drop what the peer sent, before a close whose last bytes it has to get.
+pub fn link_discard_unread(core: &mut TransportCore, link: OwnerLink) {
+    runtime_call!(
+        {
+            // SAFETY: `core`/`link` name one payload of this thread.
+            unsafe { js_perry_net_link_discard_unread(core.raw(), link.raw()) }
+        },
+        {
+            let _ = (core, link);
+        }
+    )
+}
+
 /// Bytes accepted and not yet reported written (`writableLength`).
 pub fn link_queued_bytes(core: &mut TransportCore, link: OwnerLink) -> usize {
     runtime_call!(
@@ -1802,6 +1928,20 @@ pub fn link_queued_bytes(core: &mut TransportCore, link: OwnerLink) -> usize {
         {
             let _ = (core, link);
             0
+        }
+    )
+}
+
+/// Whether data, an end or a failure waits to be read from this connection.
+pub fn link_has_pending_read(core: &mut TransportCore, link: OwnerLink) -> bool {
+    runtime_call!(
+        {
+            // SAFETY: `core`/`link` name one payload of this thread.
+            unsafe { js_perry_net_link_has_pending_read(core.raw(), link.raw()) != 0 }
+        },
+        {
+            let _ = (core, link);
+            false
         }
     )
 }

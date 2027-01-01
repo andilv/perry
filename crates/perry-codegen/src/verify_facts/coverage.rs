@@ -1,6 +1,6 @@
 //! Compile-time coverage records. These bytes never enter the executable.
 use super::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug)]
@@ -101,6 +101,9 @@ pub(crate) enum Fact {
     /// RAYBOX15: a read is `undefined` because no receiver class has the key,
     /// on the instance or on its chain (`verify_facts::absent`).
     AbsentKey,
+    /// R-KNOWN-READ: a read gives one Number its prototypes hold
+    /// (`verify_facts::absent`).
+    KnownNumber,
 }
 impl Fact {
     pub(super) fn name(self) -> &'static str {
@@ -171,6 +174,7 @@ impl Fact {
             Self::Lifetime => "lifetime",
             Self::HeldExtent => "held extent",
             Self::AbsentKey => "absent key",
+            Self::KnownNumber => "known number",
         }
     }
 }

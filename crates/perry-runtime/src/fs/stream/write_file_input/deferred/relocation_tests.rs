@@ -62,6 +62,13 @@ extern "C" fn completed(
     undefined_value()
 }
 
+extern "C" fn controlled_iterator(
+    _closure: *const ClosureHeader,
+    this: crate::closure::JsThis,
+) -> f64 {
+    this.as_f64()
+}
+
 fn tick() {
     crate::timer::js_callback_timer_tick();
     crate::promise::js_promise_run_microtasks();
@@ -81,7 +88,7 @@ fn pending_operation() -> (usize, [u64; 2]) {
             id,
             [
                 operation.roots[ITERATOR].to_bits(),
-                operation.roots[OPTIONS].to_bits(),
+                operation.roots[PENDING].to_bits(),
             ],
         )
     })
@@ -103,23 +110,14 @@ fn pending_operation_rewrites_live_root_slots() {
     crate::gc::gc_register_mutable_root_scanner(crate::timer::scan_timer_roots_mut);
     crate::gc::gc_register_mutable_root_scanner(crate::builtins::scan_queued_microtask_roots_mut);
     assert!(OPERATIONS.with(|operations| operations.borrow().is_empty()));
-    let dir = std::env::temp_dir().join(format!(
-        "perry-fs-pending-relocation-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let input = dir.join("input.txt");
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.txt");
     let bytes = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
     std::fs::write(&input, bytes).unwrap();
-    let mut evidence = String::new();
     for borrowed in [false, true] {
         PULLS.with(|pulls| pulls.set(0));
         COMPLETIONS.with(|count| count.set(0));
-        let output = dir.join(if borrowed {
+        let output = dir.path().join(if borrowed {
             "borrowed.txt"
         } else {
             "owned.txt"
@@ -148,6 +146,20 @@ fn pending_operation_rewrites_live_root_slots() {
                 crate::value::js_nanbox_pointer(ptr as i64)
             }));
             set_object_field_rooted(&setup, &iterator, b"next", next.get_nanbox_f64());
+            let itself = setup.root_raw_mut_ptr(js_closure_alloc(
+                crate::fn_info!(controlled_iterator, 0; with_declared(0)),
+                0,
+            ));
+            let symbol = crate::symbol::well_known_symbol("asyncIterator");
+            unsafe {
+                crate::symbol::js_object_set_symbol_property(
+                    iterator.get_nanbox_f64(),
+                    crate::value::js_nanbox_pointer(symbol as i64),
+                    itself.with_mut_ptr(|ptr: *mut ClosureHeader| {
+                        crate::value::js_nanbox_pointer(ptr as i64)
+                    }),
+                );
+            }
             let options = setup.root_nanbox_f64(object_value(crate::object::js_object_alloc(0, 0)));
             sink.set_nanbox_f64(crate::fs::defer_write_file_promise(
                 fd.unwrap_or_else(|| output_path.get_nanbox_f64()),
@@ -195,23 +207,24 @@ fn pending_operation_rewrites_live_root_slots() {
             !borrowed
         );
         let moved_before = crate::gc::moved_objects_total();
-        let cycles_before = crate::gc::copying_minor_cycles();
+        let cycles_before = crate::gc::collections_run();
+        let twin = crate::string::js_string_from_bytes(b"unrooted dead twin".as_ptr(), 18) as usize;
         let _ = crate::gc::gc_collect_minor();
         let moved_after = crate::gc::moved_objects_total();
-        let cycles_after = crate::gc::copying_minor_cycles();
+        let cycles_after = crate::gc::collections_run();
         let (after_id, after) = pending_operation();
         assert_eq!(after_id, id);
-        assert!(
-            moved_after > moved_before,
-            "premise: objects must actually relocate"
-        );
         assert!(
             cycles_after > cycles_before,
             "premise: a copying minor must actually run"
         );
         assert!(
-            before[0] != after[0] || before[1] != after[1],
-            "premise: an actual live ITERATOR or OPTIONS registry slot must be rewritten"
+            crate::gc::kept_in_place(after, before),
+            "page heap: the ITERATOR and PENDING registry slots name the same cells and the collection reached them"
+        );
+        assert!(
+            crate::pheap::cell_of(twin).is_none(),
+            "the same collection frees an unrooted twin"
         );
         assert_eq!(PULLS.with(Cell::get), 1);
         assert_eq!(COMPLETIONS.with(Cell::get), 0);
@@ -250,10 +263,11 @@ fn pending_operation_rewrites_live_root_slots() {
             tick();
         }
         assert_eq!(COMPLETIONS.with(Cell::get), 1);
-        evidence.push_str(&format!(
-            "borrowed={borrowed} waiting_next=true pulls_before=1 before={before:x?} after={after:x?} moved_delta={} copying_delta={} bytes={} completion=1 registry_released=true path_released=true\n",
-            moved_after - moved_before, cycles_after - cycles_before, bytes.len(),
-        ));
+        eprintln!(
+            "borrowed={borrowed} waiting_next=true pulls_before=1 before={before:x?} after={after:x?} moved_delta={} copying_delta={} bytes={} completion=1 registry_released=true path_released=true",
+            moved_after - moved_before,
+            cycles_after - cycles_before,
+            bytes.len(),
+        );
     }
-    std::fs::write(dir.join("proof.txt"), evidence).unwrap();
 }

@@ -24,6 +24,7 @@ pub(super) fn build(
         dyn_target_paths,
         ffi_functions,
         gc_effects,
+        import_call_paths,
         js_module_specifiers,
         native_provider_installs,
         non_entry_module_names,
@@ -49,6 +50,7 @@ pub(super) fn build(
         program_has_tla,
         module_graph_has_tla,
         module_init_deps,
+        module_requests,
     } = init;
     let ImportRoutes {
         import_function_prefixes,
@@ -76,7 +78,7 @@ pub(super) fn build(
         imported_vars,
     } = routes;
     // Type aliases from all modules
-    let type_alias_map = std::sync::Arc::clone(&all_type_aliases);
+    let type_alias_map = std::sync::Arc::clone(all_type_aliases);
 
     // Resolve the CLI's short target name (ios/android/etc.) to
     // an LLVM triple. `None` falls through to the host default
@@ -163,8 +165,8 @@ pub(super) fn build(
         program_class_shape_ids: Default::default(),
         program_facts: Default::default(),
         program_layouts: Default::default(),
-        gc_effects: std::sync::Arc::clone(&gc_effects),
-        object_literal_method_candidates: std::sync::Arc::clone(&object_literal_method_candidates),
+        gc_effects: std::sync::Arc::clone(gc_effects),
+        object_literal_method_candidates: std::sync::Arc::clone(object_literal_method_candidates),
         imported_enums,
         type_aliases: type_alias_map,
         imported_func_param_counts: imported_param_counts,
@@ -199,8 +201,9 @@ pub(super) fn build(
             path,
             is_entry,
             &args.output_type,
-            &native_provider_installs,
+            native_provider_installs,
             super::super::super::import_consts::owners(ctx, path),
+            ctx.may_take_uncaught,
         ),
         // Issue #100: namespace_entries empty unless this
         // module is a dynamic-import target; the consumer-side
@@ -218,12 +221,18 @@ pub(super) fn build(
         lazy_path_init_modules,
         deferred_module_prefixes,
         module_init_deps,
-        module_deferred_init_deps: Vec::new(),
+        module_requests,
         module_deferred_readiness: deferred_readiness.get(path).cloned().unwrap_or_default(),
         program_has_tla,
         program_may_register_loader_hooks,
-        performance_now_is_clock: !crate::commands::compile::optimized_libs::links_perf_hooks(ctx),
-        process_stdio_unlinked: !crate::commands::compile::optimized_libs::links_process_stdio(ctx),
+        performance_now_is_clock: (!crate::commands::compile::optimized_libs::links_perf_hooks(
+            ctx,
+        ))
+        .into(),
+        process_stdio_unlinked: (!crate::commands::compile::optimized_libs::links_process_stdio(
+            ctx,
+        ))
+        .into(),
         module_graph_has_tla,
         // Issue #842: signal side-effect-only dynamic-import
         // targets to codegen so it still emits
@@ -233,6 +242,7 @@ pub(super) fn build(
         // alone is insufficient because it's empty when the
         // target has no `export` statements.
         is_dynamic_import_target: dyn_target_paths.contains(path),
+        is_import_call_target: import_call_paths.contains(path),
         namespace_adopts_cjs_exports: cjs_namespace_paths.contains(path),
         // #5247: source-location tracking for the dynamic call-dispatch
         // throw path. Gated by `--debug-symbols` so the default build is
@@ -252,7 +262,7 @@ pub(super) fn build(
         // JSON reports only need the offset already carried by HIR.
         module_source: if args.debug_symbols
             || opt_report_format == Some(OptReportFormat::Text)
-            || args.emit_types.is_some()
+            || args.compiler.emit_types.is_some()
             || perry_codegen::fallback_diag::enabled()
             || perry_codegen::verify_facts::enabled()
         {
@@ -271,7 +281,7 @@ pub(super) fn build(
         debug_source_line_offset: if args.debug_symbols
             || perry_codegen::fallback_diag::enabled()
             || opt_report_format == Some(OptReportFormat::Text)
-            || args.emit_types.is_some()
+            || args.compiler.emit_types.is_some()
         {
             ctx.cjs_wrap_debug_sources
                 .get(path)

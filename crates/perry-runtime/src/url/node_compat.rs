@@ -82,151 +82,6 @@ fn throw_invalid_legacy_url_arg(value: f64) -> ! {
     throw_url_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE")
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::module_require::file_url_text::resolve_path_to_file_url_posix;
-
-    fn cwd() -> String {
-        crate::path::posix_cwd().trim_end_matches('/').to_string()
-    }
-
-    #[test]
-    fn path_to_file_url_posix_preserves_relative_trailing_slash() {
-        // The expectation reads `current_dir()` here and the resolver reads
-        // it again internally — a parallel test that temporarily changes the
-        // PROCESS-global cwd (typed_feedback's CurrentDirGuard) can land
-        // between the two (#6965). Hold the crate-wide cwd lock.
-        let _cwd_lock = crate::test_support::process_cwd_test_lock();
-        let cwd = cwd();
-        let parent = crate::path::resolve_posix_str("..");
-
-        assert_eq!(
-            resolve_path_to_file_url_posix("relative/"),
-            format!("{cwd}/relative/")
-        );
-        assert_eq!(
-            resolve_path_to_file_url_posix("relative//"),
-            format!("{cwd}/relative/")
-        );
-        assert_eq!(resolve_path_to_file_url_posix("./"), format!("{cwd}/"));
-        // The parent can be the filesystem root, which already ends in '/'.
-        assert_eq!(
-            resolve_path_to_file_url_posix("../"),
-            format!("{}/", parent.trim_end_matches('/'))
-        );
-    }
-
-    #[test]
-    fn path_to_file_url_posix_does_not_add_slash_without_input_slash() {
-        // See path_to_file_url_posix_preserves_relative_trailing_slash: the
-        // two `current_dir()` reads must not straddle a parallel cwd change
-        // (#6965).
-        let _cwd_lock = crate::test_support::process_cwd_test_lock();
-        let cwd = cwd();
-
-        assert_eq!(
-            resolve_path_to_file_url_posix("relative/."),
-            format!("{cwd}/relative")
-        );
-        assert_eq!(resolve_path_to_file_url_posix(""), cwd);
-    }
-
-    fn str_f64(text: &str) -> f64 {
-        let ptr = crate::string::js_string_from_bytes(text.as_ptr(), text.len() as u32);
-        f64::from_bits(crate::value::JSValue::string_ptr(ptr).bits())
-    }
-
-    #[test]
-    fn windows_flag_defaults_to_platform() {
-        let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
-        assert_eq!(super::options_windows_flag(undefined), cfg!(windows));
-        // Non-object options behave like a missing options argument.
-        assert_eq!(super::options_windows_flag(3.0), cfg!(windows));
-    }
-
-    #[test]
-    fn explicit_windows_option_wins_over_platform() {
-        let obj = crate::object::js_object_alloc(0, 1);
-        let key = crate::string::js_string_from_bytes("windows".as_ptr(), 7);
-        let obj_f64 = f64::from_bits(crate::value::JSValue::pointer(obj as *const u8).bits());
-
-        crate::object::js_object_set_field_by_name(
-            obj,
-            key,
-            f64::from_bits(crate::value::TAG_FALSE),
-        );
-        assert!(!super::options_windows_flag(obj_f64));
-
-        crate::object::js_object_set_field_by_name(
-            obj,
-            key,
-            f64::from_bits(crate::value::TAG_TRUE),
-        );
-        assert!(super::options_windows_flag(obj_f64));
-
-        // `{ windows: undefined }` / `{ windows: null }` fall back to the
-        // platform, matching Node's `options?.windows ?? isWindows`.
-        crate::object::js_object_set_field_by_name(
-            obj,
-            key,
-            f64::from_bits(crate::value::TAG_UNDEFINED),
-        );
-        assert_eq!(super::options_windows_flag(obj_f64), cfg!(windows));
-        crate::object::js_object_set_field_by_name(
-            obj,
-            key,
-            f64::from_bits(crate::value::TAG_NULL),
-        );
-        assert_eq!(super::options_windows_flag(obj_f64), cfg!(windows));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn file_url_conversions_default_to_win32_on_windows() {
-        let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
-
-        let path = super::js_url_file_url_to_path(str_f64("file:///C:/tmp/x.txt"), undefined);
-        assert_eq!(super::string_from_js_value(path), "C:\\tmp\\x.txt");
-
-        let out = super::js_url_path_to_file_url(str_f64("C:\\tmp\\x.txt"), undefined);
-        let obj = crate::url::object_from_f64(out).expect("URL object");
-        assert_eq!(
-            crate::url::object_prop_string(obj, "href"),
-            "file:///C:/tmp/x.txt"
-        );
-
-        // Relative inputs resolve against the cwd (Node uses
-        // `path.win32.resolve` before building the URL).
-        let out = super::js_url_path_to_file_url(str_f64("x.txt"), undefined);
-        let obj = crate::url::object_from_f64(out).expect("URL object");
-        let href = crate::url::object_prop_string(obj, "href");
-        let drive = std::env::current_dir().expect("cwd").to_string_lossy()[..2].to_string();
-        assert!(
-            href.starts_with(&format!("file:///{drive}/")),
-            "href {href:?} does not start with the cwd drive"
-        );
-        assert!(href.ends_with("/x.txt"), "href {href:?}");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn legacy_verbatim_import_meta_url_decodes_as_drive_path() {
-        let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
-        let path =
-            super::js_url_file_url_to_path(str_f64("file:////?/C:/project/bundle.mjs"), undefined);
-        assert_eq!(super::string_from_js_value(path), "C:\\project\\bundle.mjs");
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn file_url_conversions_default_to_posix_elsewhere() {
-        let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
-
-        let path = super::js_url_file_url_to_path(str_f64("file:///tmp/x.txt"), undefined);
-        assert_eq!(super::string_from_js_value(path), "/tmp/x.txt");
-    }
-}
-
 /// Read the `windows` option from a `{ windows }` options argument (#2975).
 /// Node's `fileURLToPath`/`pathToFileURL` default this to the PLATFORM
 /// (`options?.windows ?? isWindows`): a missing options argument, a missing
@@ -368,6 +223,9 @@ pub(crate) fn file_url_to_path_bytes(url_f64: f64, windows: bool) -> Vec<u8> {
     };
     let pathname = pathname.split(['?', '#']).next().unwrap_or_default();
 
+    if cfg!(windows) && host.is_empty() && crate::embedded::is_virtual_path(pathname) {
+        return decode_file_url_pathname_bytes_posix(pathname);
+    }
     if windows {
         // Win32: a non-empty/non-localhost host is a UNC share `\\host\path`.
         let mut decoded = decode_file_url_pathname_bytes_win32(pathname);
@@ -393,7 +251,10 @@ pub(crate) fn file_url_to_path_bytes(url_f64: f64, windows: bool) -> Vec<u8> {
     } else {
         if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
             throw_url_type_error_with_code(
-                "File URL host must be \"localhost\" or empty on darwin",
+                &format!(
+                    "File URL host must be \"localhost\" or empty on {}",
+                    crate::process::node_platform_name()
+                ),
                 "ERR_INVALID_FILE_URL_HOST",
             );
         }
@@ -401,11 +262,11 @@ pub(crate) fn file_url_to_path_bytes(url_f64: f64, windows: bool) -> Vec<u8> {
     }
 }
 
-/// POSIX file URL decoder for fs PathLike URL objects. This intentionally
+/// This system's file URL decoder for fs PathLike URL objects. This intentionally
 /// routes through the same parser as `fileURLToPath()`, so encoded separators
 /// and host/scheme errors surface with Node-compatible codes.
-pub(crate) fn file_url_to_path_string_posix(url_f64: f64) -> String {
-    String::from_utf8_lossy(&file_url_to_path_bytes(url_f64, false)).into_owned()
+pub(crate) fn file_url_to_path_string(url_f64: f64) -> String {
+    String::from_utf8_lossy(&file_url_to_path_bytes(url_f64, cfg!(windows))).into_owned()
 }
 
 /// Convert a file:// URL to a filesystem path
@@ -601,10 +462,10 @@ pub extern "C" fn js_url_to_http_options(url_f64: f64) -> f64 {
     set_named(obj_out, "href", create_string_f64(&href));
 
     // 3) Optional numeric `port` when non-empty.
-    if !port_s.is_empty() {
-        if let Ok(p) = port_s.parse::<u32>() {
-            set_named(obj_out, "port", p as f64);
-        }
+    if !port_s.is_empty()
+        && let Ok(p) = port_s.parse::<u32>()
+    {
+        set_named(obj_out, "port", p as f64);
     }
 
     // 4) Optional decoded `auth` when userinfo present. Node uses
@@ -624,84 +485,102 @@ fn set_named(obj: *mut ObjectHeader, key: &str, value: f64) {
     crate::object::js_object_set_field_by_name(obj, key_ptr, value);
 }
 
-fn legacy_format_from_object(obj: *mut ObjectHeader) -> String {
-    let protocol = object_prop_string(obj, "protocol");
-    let hostname = object_prop_string(obj, "hostname");
-    let host = object_prop_string(obj, "host");
-    let port = object_prop_string(obj, "port");
-    let pathname = object_prop_string(obj, "pathname");
-    let search = object_prop_string(obj, "search");
-    let hash = object_prop_string(obj, "hash");
-    let auth = object_prop_string(obj, "auth");
-    // Legacy `format()` only emits `//` when `slashes` is truthy OR when the
-    // protocol is one of the slash-bearing built-ins (http/https/ws/wss/ftp).
-    let slashes_val = object_prop_f64(obj, "slashes");
-    let slashes_explicit = slashes_val.to_bits() == 0x7FFC_0000_0000_0004u64;
-    let proto_wants_slashes = matches!(
-        protocol.trim_end_matches(':'),
-        "http" | "https" | "ws" | "wss" | "ftp" | "file"
-    );
-    // Legacy `url.format()`: hierarchical schemes always get `//` regardless
-    // of the `slashes` flag (Node ignores `slashes:false` for http/https/etc.).
-    let use_slashes = slashes_explicit || proto_wants_slashes;
-    let mut out = String::new();
-    if !protocol.is_empty() {
-        out.push_str(&protocol);
-        if !protocol.ends_with(':') {
-            out.push(':');
-        }
-    }
-    let authority = if !host.is_empty() {
-        host
-    } else if !hostname.is_empty() && !port.is_empty() {
-        format!("{hostname}:{port}")
-    } else {
-        hostname
+/// Node's `Url.prototype.format` on a plain object: its `href` is not read.
+fn legacy_format_from_object(value: f64) -> String {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let root = scope.root_nanbox_f64(value);
+    let raw = |key: &str| {
+        object_from_f64(root.get_nanbox_f64())
+            .map_or(f64::from_bits(crate::value::TAG_UNDEFINED), |o| {
+                object_prop_f64(o, key)
+            })
     };
-    if !authority.is_empty() {
-        if use_slashes {
-            out.push_str("//");
+    // Node concatenates the values, so a number (`port: 8`) counts too.
+    let some = |key: &str| {
+        let value = raw(key);
+        if crate::value::js_is_truthy(value) == 0 {
+            return None;
         }
-        if !auth.is_empty() {
-            out.push_str(&auth);
-            out.push('@');
-        }
-        out.push_str(&authority);
+        let text = crate::value::js_jsvalue_to_string(value);
+        Some(get_string_content(crate::value::js_nanbox_string(
+            text as i64,
+        )))
+    };
+    let mut search = some("search");
+    if search.is_none() {
+        search = Some(legacy_stringify_query(raw("query"))).filter(|query| !query.is_empty());
     }
-    out.push_str(&pathname);
-    if !search.is_empty() {
-        out.push_str(&search);
-    } else {
-        let query = object_prop_f64(obj, "query");
-        if let Some(qobj) = object_from_f64(query) {
-            let keys = crate::object::js_object_keys(qobj as *const ObjectHeader);
-            let len = unsafe { (*keys).length };
-            let mut parts = Vec::new();
-            for i in 0..len {
-                let key_f = crate::array::js_array_get_f64(keys, i);
-                let key = get_string_content(key_f);
-                let val_key = js_string_from_bytes(key.as_ptr(), key.len() as u32);
-                let val = crate::object::js_object_get_field_by_name_f64(qobj, val_key);
-                parts.push(format!(
-                    "{}={}",
-                    legacy_querystring_escape(&key),
-                    legacy_querystring_escape(&get_string_content(val))
-                ));
-            }
-            if !parts.is_empty() {
-                out.push('?');
-                out.push_str(&parts.join("&"));
-            }
-        } else {
-            let q = get_string_content(query);
-            if !q.is_empty() {
-                out.push('?');
-                out.push_str(&q);
-            }
+    legacy_url_format_impl(&LegacyUrl {
+        protocol: some("protocol"),
+        slashes: Some(crate::value::js_is_truthy(raw("slashes")) != 0),
+        auth: some("auth"),
+        host: some("host"),
+        port: some("port"),
+        hostname: some("hostname"),
+        hash: some("hash"),
+        search,
+        query: None,
+        pathname: some("pathname"),
+    })
+}
+
+/// querystring's `stringifyPrimitive`: an object, null or NaN gives "".
+fn legacy_query_primitive(value: f64) -> String {
+    let primitive = crate::value::JSValue::from_bits(value.to_bits());
+    let kept = primitive.is_any_string()
+        || primitive.is_bool()
+        || primitive.is_bigint()
+        || (primitive.is_number() && primitive.to_number().is_finite());
+    if !kept {
+        return String::new();
+    }
+    let text = crate::value::js_jsvalue_to_string(value);
+    get_string_content(crate::value::js_nanbox_string(text as i64))
+}
+
+/// `querystring.stringify` of an object `query`; any other value gives "".
+fn legacy_stringify_query(query: f64) -> String {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let query = scope.root_nanbox_f64(query);
+    let object = || object_from_f64(query.get_nanbox_f64());
+    let Some(first) = object() else {
+        return String::new();
+    };
+    let keys = scope.root_raw_mut_ptr(crate::object::js_object_keys(first as *const ObjectHeader));
+    let mut parts = Vec::new();
+    let len = keys.with_mut_ptr(|keys: *mut ArrayHeader| crate::array::js_array_length(keys));
+    for i in 0..len {
+        let key = get_string_content(
+            keys.with_mut_ptr(|keys: *mut ArrayHeader| crate::array::js_array_get_f64(keys, i)),
+        );
+        let Some(object) = object() else { break };
+        let value = scope.root_nanbox_f64(object_prop_f64(object, &key));
+        let name = legacy_querystring_escape(&key);
+        let mut push = |value: f64| {
+            parts.push(format!(
+                "{name}={}",
+                legacy_querystring_escape(&legacy_query_primitive(value))
+            ));
+        };
+        if crate::value::js_is_truthy(crate::array::js_array_is_array(value.get_nanbox_f64())) == 0
+        {
+            push(value.get_nanbox_f64());
+            continue;
+        }
+        let item = |index: u32| {
+            object_from_f64(value.get_nanbox_f64())
+                .map(|array| array as *mut ArrayHeader)
+                // The header of an array that has grown is stale: only the
+                // accessor follows it to the present one.
+                .filter(|&array| index < crate::array::js_array_length(array))
+                .map(|array| crate::array::js_array_get_f64(array, index))
+        };
+        for index in 0.. {
+            let Some(element) = item(index) else { break };
+            push(element);
         }
     }
-    out.push_str(&hash);
-    out
+    parts.join("&")
 }
 
 #[unsafe(no_mangle)]
@@ -720,26 +599,82 @@ pub extern "C" fn js_url_format(value: f64, options: f64) -> f64 {
         }
         throw_url_format_invalid_arg();
     };
-    let href = object_prop_string(obj, "href");
-    let mut out = if !href.is_empty() {
-        href
-    } else {
-        legacy_format_from_object(obj)
-    };
-    if let Some(opts) = object_from_f64(options) {
-        let false_bits = 0x7FFC_0000_0000_0003u64;
-        if object_prop_f64(opts, "search").to_bits() == false_bits {
-            if let Some(idx) = out.find('?') {
-                out.truncate(idx);
-            }
-        }
-        if object_prop_f64(opts, "fragment").to_bits() == false_bits {
-            if let Some(idx) = out.find('#') {
-                out.truncate(idx);
-            }
-        }
+    // Only a WHATWG `URL` formats from its `href`, and only it reads `options`.
+    if !is_url_object_shape(obj) {
+        return create_string_f64(&legacy_format_from_object(value));
     }
-    create_string_f64(&out)
+    let mut href = object_prop_string(obj, "href");
+    if let Some(opts) = object_from_f64(options) {
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let opts = scope.root_raw_mut_ptr(opts);
+        // An option that is undefined or null keeps its default; any other
+        // value counts by its truth.
+        let option = |name: &str, default: bool| {
+            let value = opts.with_mut_ptr(|opts: *mut ObjectHeader| object_prop_f64(opts, name));
+            let kind = crate::value::JSValue::from_bits(value.to_bits());
+            match kind.is_undefined() || kind.is_null() {
+                true => default,
+                false => crate::value::js_is_truthy(value) != 0,
+            }
+        };
+        let shown = UrlParts {
+            fragment: option("fragment", true),
+            unicode: option("unicode", false),
+            search: option("search", true),
+            auth: option("auth", true),
+        };
+        href = format_whatwg_href(&href, &shown);
+    }
+    create_string_f64(&href)
+}
+
+/// The options of `url.format(URL, options)`.
+struct UrlParts {
+    fragment: bool,
+    unicode: bool,
+    search: bool,
+    auth: bool,
+}
+
+/// `href`, a serialized WHATWG URL, with only the parts `shown` keeps.
+fn format_whatwg_href(href: &str, shown: &UrlParts) -> String {
+    let (rest, fragment) = href.split_at(href.find('#').unwrap_or(href.len()));
+    let (rest, search) = rest.split_at(rest.find('?').unwrap_or(rest.len()));
+    let mut out = String::with_capacity(href.len());
+    // Only `//` right after the scheme starts an authority.
+    match rest.split_once(':') {
+        Some((scheme, after)) if after.starts_with("//") => {
+            let (authority, path) =
+                after[2..].split_at(after[2..].find('/').unwrap_or(after.len() - 2));
+            let (auth, host) = authority.split_at(authority.rfind('@').map_or(0, |at| at + 1));
+            out.push_str(scheme);
+            out.push_str("://");
+            if shown.auth {
+                out.push_str(auth);
+            }
+            // The `:` inside the brackets of an IPv6 host is no port.
+            let port = host.rfind(':').filter(|&at| !host[at..].contains(']'));
+            let (name, port) = host.split_at(port.unwrap_or(host.len()));
+            match shown
+                .unicode
+                .then(|| idna_domain_to_unicode(name))
+                .flatten()
+            {
+                Some(name) if !host.starts_with('[') => out.push_str(&name),
+                _ => out.push_str(name),
+            }
+            out.push_str(port);
+            out.push_str(path);
+        }
+        _ => out.push_str(rest),
+    }
+    if shown.search {
+        out.push_str(search);
+    }
+    if shown.fragment {
+        out.push_str(fragment);
+    }
+    out
 }
 
 const LEGACY_URL_KEYS: [&str; 12] = [
@@ -802,7 +737,7 @@ fn legacy_query_object(raw: Option<&str>) -> f64 {
         }
     }
     let scope = crate::gc::RuntimeHandleScope::new();
-    let mut handles = Vec::with_capacity(pairs.len());
+    let mut handles = crate::gc::RootedSlice::with_capacity(pairs.len());
     for (_, values) in &pairs {
         let value = if let [one] = &values[..] {
             create_string_f64(one)
@@ -810,12 +745,12 @@ fn legacy_query_object(raw: Option<&str>) -> f64 {
             let array = scope.root_raw_mut_ptr(js_array_alloc(values.len() as u32));
             for v in values {
                 let s = create_string_f64(v);
-                let a = array.get_raw_mut_ptr::<crate::array::ArrayHeader>();
-                array.set_raw_mut_ptr(js_array_push_f64(a, s));
+                let next = array.with_mut_ptr(|a| js_array_push_f64(a, s));
+                array.set_raw_mut_ptr(next);
             }
-            crate::value::js_nanbox_pointer(
-                array.get_raw_mut_ptr::<crate::array::ArrayHeader>() as i64
-            )
+            array.with_const_ptr(|p: *const crate::array::ArrayHeader| {
+                crate::value::js_nanbox_pointer(p as i64)
+            })
         };
         handles.push(scope.root_nanbox_f64(value));
     }
@@ -1315,15 +1250,17 @@ pub(crate) fn legacy_url_parse_impl(url: &str, slashes_denote_host: bool) -> Leg
     }
 
     // Fast path: a simple path plus an optional query, no `#` and no `@`.
-    if !slashes_denote_host && !has_hash && !has_at {
-        if let Some((pathname, search)) = legacy_simple_path(&rest) {
-            u.pathname = Some(pathname);
-            if let Some(s) = search {
-                u.query = Some(s[1..].to_string());
-                u.search = Some(s);
-            }
-            return u;
+    if !slashes_denote_host
+        && !has_hash
+        && !has_at
+        && let Some((pathname, search)) = legacy_simple_path(&rest)
+    {
+        u.pathname = Some(pathname);
+        if let Some(s) = search {
+            u.query = Some(s[1..].to_string());
+            u.search = Some(s);
         }
+        return u;
     }
 
     let proto = legacy_match_protocol(&rest);
@@ -1389,7 +1326,7 @@ pub(crate) fn legacy_url_parse_impl(url: &str, slashes_denote_host: bool) -> Leg
         let host_str: String = match non_host {
             None => {
                 let h: String = rb[s..].iter().collect();
-                rest = String::new();
+                rest.clear();
                 h
             }
             Some(nh) => {
@@ -1561,3 +1498,148 @@ fn legacy_escape_auth(auth: &str) -> String {
 pub(crate) use crate::module_require::file_url_text::{
     is_js_string_value, path_to_file_url_string, string_from_js_value,
 };
+
+#[cfg(test)]
+mod tests {
+    use crate::module_require::file_url_text::resolve_path_to_file_url_posix;
+
+    fn cwd() -> String {
+        crate::path::posix_cwd().trim_end_matches('/').to_string()
+    }
+
+    #[test]
+    fn path_to_file_url_posix_preserves_relative_trailing_slash() {
+        // The expectation reads `current_dir()` here and the resolver reads
+        // it again internally — a parallel test that temporarily changes the
+        // PROCESS-global cwd (typed_feedback's CurrentDirGuard) can land
+        // between the two (#6965). Hold the crate-wide cwd lock.
+        let _cwd_lock = crate::test_support::process_cwd_test_lock();
+        let cwd = cwd();
+        let parent = crate::path::resolve_posix_str("..");
+
+        assert_eq!(
+            resolve_path_to_file_url_posix("relative/"),
+            format!("{cwd}/relative/")
+        );
+        assert_eq!(
+            resolve_path_to_file_url_posix("relative//"),
+            format!("{cwd}/relative/")
+        );
+        assert_eq!(resolve_path_to_file_url_posix("./"), format!("{cwd}/"));
+        // The parent can be the filesystem root, which already ends in '/'.
+        assert_eq!(
+            resolve_path_to_file_url_posix("../"),
+            format!("{}/", parent.trim_end_matches('/'))
+        );
+    }
+
+    #[test]
+    fn path_to_file_url_posix_does_not_add_slash_without_input_slash() {
+        // See path_to_file_url_posix_preserves_relative_trailing_slash: the
+        // two `current_dir()` reads must not straddle a parallel cwd change
+        // (#6965).
+        let _cwd_lock = crate::test_support::process_cwd_test_lock();
+        let cwd = cwd();
+
+        assert_eq!(
+            resolve_path_to_file_url_posix("relative/."),
+            format!("{cwd}/relative")
+        );
+        assert_eq!(resolve_path_to_file_url_posix(""), cwd);
+    }
+
+    fn str_f64(text: &str) -> f64 {
+        let ptr = crate::string::js_string_from_bytes(text.as_ptr(), text.len() as u32);
+        f64::from_bits(crate::value::JSValue::string_ptr(ptr).bits())
+    }
+
+    #[test]
+    fn windows_flag_defaults_to_platform() {
+        let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
+        assert_eq!(super::options_windows_flag(undefined), cfg!(windows));
+        // Non-object options behave like a missing options argument.
+        assert_eq!(super::options_windows_flag(3.0), cfg!(windows));
+    }
+
+    #[test]
+    fn explicit_windows_option_wins_over_platform() {
+        let obj = crate::object::js_object_alloc(0, 1);
+        let key = crate::string::js_string_from_bytes("windows".as_ptr(), 7);
+        let obj_f64 = f64::from_bits(crate::value::JSValue::pointer(obj as *const u8).bits());
+
+        crate::object::js_object_set_field_by_name(
+            obj,
+            key,
+            f64::from_bits(crate::value::TAG_FALSE),
+        );
+        assert!(!super::options_windows_flag(obj_f64));
+
+        crate::object::js_object_set_field_by_name(
+            obj,
+            key,
+            f64::from_bits(crate::value::TAG_TRUE),
+        );
+        assert!(super::options_windows_flag(obj_f64));
+
+        // `{ windows: undefined }` / `{ windows: null }` fall back to the
+        // platform, matching Node's `options?.windows ?? isWindows`.
+        crate::object::js_object_set_field_by_name(
+            obj,
+            key,
+            f64::from_bits(crate::value::TAG_UNDEFINED),
+        );
+        assert_eq!(super::options_windows_flag(obj_f64), cfg!(windows));
+        crate::object::js_object_set_field_by_name(
+            obj,
+            key,
+            f64::from_bits(crate::value::TAG_NULL),
+        );
+        assert_eq!(super::options_windows_flag(obj_f64), cfg!(windows));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_url_conversions_default_to_win32_on_windows() {
+        let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
+
+        let path = super::js_url_file_url_to_path(str_f64("file:///C:/tmp/x.txt"), undefined);
+        assert_eq!(super::string_from_js_value(path), "C:\\tmp\\x.txt");
+
+        let out = super::js_url_path_to_file_url(str_f64("C:\\tmp\\x.txt"), undefined);
+        let obj = crate::url::object_from_f64(out).expect("URL object");
+        assert_eq!(
+            crate::url::object_prop_string(obj, "href"),
+            "file:///C:/tmp/x.txt"
+        );
+
+        // Relative inputs resolve against the cwd (Node uses
+        // `path.win32.resolve` before building the URL).
+        let out = super::js_url_path_to_file_url(str_f64("x.txt"), undefined);
+        let obj = crate::url::object_from_f64(out).expect("URL object");
+        let href = crate::url::object_prop_string(obj, "href");
+        let drive = std::env::current_dir().expect("cwd").to_string_lossy()[..2].to_string();
+        assert!(
+            href.starts_with(&format!("file:///{drive}/")),
+            "href {href:?} does not start with the cwd drive"
+        );
+        assert!(href.ends_with("/x.txt"), "href {href:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_verbatim_import_meta_url_decodes_as_drive_path() {
+        let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
+        let path =
+            super::js_url_file_url_to_path(str_f64("file:////?/C:/project/bundle.mjs"), undefined);
+        assert_eq!(super::string_from_js_value(path), "C:\\project\\bundle.mjs");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn file_url_conversions_default_to_posix_elsewhere() {
+        let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
+
+        let path = super::js_url_file_url_to_path(str_f64("file:///tmp/x.txt"), undefined);
+        assert_eq!(super::string_from_js_value(path), "/tmp/x.txt");
+    }
+}

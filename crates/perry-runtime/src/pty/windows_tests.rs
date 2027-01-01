@@ -8,7 +8,7 @@ fn console_fixture() {
     }
     use std::io::BufRead;
     use windows_sys::Win32::System::Console::{
-        GetConsoleScreenBufferInfo, GetStdHandle, CONSOLE_SCREEN_BUFFER_INFO, STD_OUTPUT_HANDLE,
+        CONSOLE_SCREEN_BUFFER_INFO, GetConsoleScreenBufferInfo, GetStdHandle, STD_OUTPUT_HANDLE,
     };
     println!("CONSOLE_READY");
     for line in std::io::stdin().lock().lines() {
@@ -162,6 +162,13 @@ fn conpty_dimensions_reach_child_and_kill_reaps_attached_tree() {
     .to_vec();
     req.env
         .push(("PERRY_8512_CONSOLE_FIXTURE".into(), "1".into()));
+    // Under `panic = "abort"` the harness starts one more process per test,
+    // without stdin. This names the test that process would run, so the child
+    // runs it itself and reads the console.
+    req.env.push((
+        "__RUST_TEST_INVOKE".into(),
+        "pty::native::tests::console_fixture".into(),
+    ));
     let child = spawn_in_pty(&req).unwrap();
     let session = child.master.clone();
     let (tx, output) = mpsc::channel();

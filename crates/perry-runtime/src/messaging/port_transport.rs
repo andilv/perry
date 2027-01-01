@@ -1,5 +1,5 @@
 //! Native endpoint ownership. No heap addresses, callbacks or JS values live here.
-use crate::agent::{current_agent, AgentId};
+use crate::agent::{AgentId, current_agent};
 use crate::thread::SerializedValue;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -98,12 +98,9 @@ pub fn alive(lease: Lease) -> bool {
 }
 pub fn closed(lease: Lease) -> bool {
     let table = TRANSPORT.lock().unwrap();
-    table
-        .endpoints
-        .get(&lease.endpoint)
-        .map_or(true, |endpoint| {
-            endpoint.inbox.is_empty() && !table.endpoints.contains_key(&endpoint.peer)
-        })
+    table.endpoints.get(&lease.endpoint).is_none_or(|endpoint| {
+        endpoint.inbox.is_empty() && !table.endpoints.contains_key(&endpoint.peer)
+    })
 }
 
 pub fn pending(lease: Lease) -> bool {
@@ -133,7 +130,8 @@ pub fn receive(lease: Lease) -> Option<SerializedValue> {
     };
     drop(table);
     drop(removed);
-    message
+    // Dropping a transfer ticket can re-enter TRANSPORT.
+    message.map(SerializedValue::into_received)
 }
 pub fn send(lease: Lease, message: SerializedValue) -> bool {
     let mut message = Some(message);
@@ -146,8 +144,12 @@ pub fn send(lease: Lease, message: SerializedValue) -> bool {
             .filter(|endpoint| open(endpoint, lease))
             .map(|endpoint| endpoint.peer);
         let peer = peer.filter(|id| {
-            lost = matches!(message.as_ref(), Some(SerializedValue::Message { data, .. })
-                if data.ports.iter().any(|ticket| ticket.endpoint == *id));
+            let ports = match message.as_ref() {
+                Some(SerializedValue::Message { data, .. }) => &data.ports,
+                Some(SerializedValue::UnreadableMessage(ports)) => ports,
+                _ => return true,
+            };
+            lost = ports.iter().any(|ticket| ticket.endpoint == *id);
             !lost
         });
         peer.and_then(|id| table.endpoints.get_mut(&id))
@@ -254,10 +256,8 @@ fn remove_pair(table: &mut Transport, id: u64) -> Vec<Endpoint> {
             .endpoints
             .get(&endpoint.peer)
             .is_some_and(|peer| peer.worker.is_none() || !peer.inbox.is_empty());
-        if !pending_peer {
-            if let Some(peer) = table.endpoints.remove(&endpoint.peer) {
-                removed.push(peer);
-            }
+        if !pending_peer && let Some(peer) = table.endpoints.remove(&endpoint.peer) {
+            removed.push(peer);
         }
         removed.push(endpoint);
     }

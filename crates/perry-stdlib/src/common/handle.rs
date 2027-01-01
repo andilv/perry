@@ -79,14 +79,77 @@ pub fn drain_quarantined_common_handles() -> usize {
 }
 
 pub fn register_handle<T: 'static + Send + Sync>(value: T) -> Handle {
-    let identity = match begin_common_registration() {
+    register_with_identity(|_| value)
+}
+
+/// Construct the payload with its final ID before it becomes visible.
+pub(crate) fn register_with_identity<T: 'static + Send + Sync>(
+    make: impl FnOnce(Handle) -> T,
+) -> Handle {
+    // An owed handle trace runs here: no lock a root scanner takes may be held.
+    perry_runtime::gc::handle_birth_point();
+    let identity = match begin_at_birth_point() {
         Ok(identity) => identity,
         Err(error) => {
-            drop(value);
+            drop(make);
             throw_ids_exhausted(error)
         }
     };
-    publish_payload(value, identity)
+    publish_payload(make(identity.numeric_id()), identity)
+}
+
+/// [`register_handle`] for a caller with no JavaScript frame to throw into:
+/// `None` when the shared band is exhausted. The event loop calls it, whose
+/// boundary serves an owed handle trace: no birth point here.
+#[cfg(all(
+    feature = "tls-runtime",
+    not(target_os = "ios"),
+    not(target_os = "android")
+))]
+pub(crate) fn try_register_handle<T: 'static + Send + Sync>(value: T) -> Option<Handle> {
+    let Ok(identity) = begin_common_registration() else {
+        perry_ffi::handle_lifecycle::request_full_trace();
+        return None;
+    };
+    Some(publish_payload(value, identity))
+}
+
+/// Native code is done with `handle`: from here on its only owners are
+/// JavaScript values, as for [`register_reclaimable_handle`].
+pub(crate) fn release_to_js(handle: Handle) {
+    release_to_js_through(handle, &COMMON_PAYLOADS);
+}
+
+/// [`release_to_js`] for a kind that also keeps state under the id: `owner`
+/// drops that state, then does what [`COMMON_PAYLOADS`] does.
+pub(crate) fn release_to_js_through(
+    handle: Handle,
+    owner: &'static dyn perry_ffi::handle_lifecycle::ParkedPayloadOwner,
+) {
+    if let Some(identity) = common_handle_registration(handle)
+        && !perry_ffi::handle_lifecycle::is_parked(handle)
+    {
+        perry_ffi::handle_lifecycle::park_reclaimable(identity, owner);
+    }
+}
+
+/// Drop every registered `T` that `select` picks.
+#[cfg(all(
+    feature = "tls-runtime",
+    not(target_os = "ios"),
+    not(target_os = "android")
+))]
+pub(crate) fn drop_handles_where<T: 'static + Send + Sync>(select: impl Fn(&T) -> bool) {
+    let ids: Vec<Handle> = HANDLES
+        .iter()
+        .filter(|entry| entry.is::<T>())
+        .map(|entry| *entry.key())
+        .collect();
+    for id in ids {
+        if with_handle::<T, _, _>(id, &select) == Some(true) {
+            drop_handle(id);
+        }
+    }
 }
 
 /// Register a payload whose only owners are JavaScript values (#11453): it is
@@ -95,7 +158,9 @@ pub fn register_handle<T: 'static + Send + Sync>(value: T) -> Handle {
 /// cipher, a string decoder. A payload that later gains id-keyed native state
 /// must call [`retain_strongly`] first.
 pub fn register_reclaimable_handle<T: 'static + Send + Sync>(value: T) -> Handle {
-    let identity = match begin_common_registration() {
+    // As in `register_with_identity`.
+    perry_runtime::gc::handle_birth_point();
+    let identity = match begin_at_birth_point() {
         Ok(identity) => identity,
         Err(error) => {
             drop(value);
@@ -108,7 +173,7 @@ pub fn register_reclaimable_handle<T: 'static + Send + Sync>(value: T) -> Handle
 }
 
 /// The common payload map as the owner of its reclaimable ids.
-struct CommonPayloads;
+pub(crate) struct CommonPayloads;
 
 impl perry_ffi::handle_lifecycle::ParkedPayloadOwner for CommonPayloads {
     fn release(&self, identity: NativeRegistrationIdentity) {
@@ -127,13 +192,21 @@ impl perry_ffi::handle_lifecycle::ParkedPayloadOwner for CommonPayloads {
     }
 }
 
-static COMMON_PAYLOADS: CommonPayloads = CommonPayloads;
+pub(crate) static COMMON_PAYLOADS: CommonPayloads = CommonPayloads;
 
 pub use perry_ffi::handle_lifecycle::{parked_handle_count, retain_strongly};
 
 fn begin_common_registration() -> Result<NativeRegistrationIdentity, NativeRegistrationError> {
     perry_ffi::handle_lifecycle::note_registration();
     REGISTRATIONS.begin_registration_in_domain(*COMMON_DOMAIN, NativeRegistrationKind::Payload)
+}
+
+/// [`begin_common_registration`] where a collection may run: with no id left, the ids
+/// nothing names are freed first.
+fn begin_at_birth_point() -> Result<NativeRegistrationIdentity, NativeRegistrationError> {
+    begin_common_registration().or_else(|error| {
+        perry_ffi::handle_lifecycle::retry_with_freed_ids(error, begin_common_registration)
+    })
 }
 
 /// True exhaustion — every id in the shared band is live or still named by a
@@ -405,7 +478,7 @@ pub fn clone_handle<T: 'static + Send + Sync + Clone>(handle: Handle) -> Option<
 // Adapter tests share ordering with the original handle tests. They do not
 // drive the process-global Common drain: other stdlib modules still use bare ids.
 #[cfg(test)]
-pub(super) static REGISTRATION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static REGISTRATION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -489,18 +562,14 @@ fn scan_native_payload_roots(visitor: &mut perry_ffi::GcRootVisitor<'_>) {
     // Minors and relocation scans rewrite every bag owned by this mutator.
     // The bags have their own lock and the visitor runs no registry code.
     for entry in HANDLES.iter() {
-        if visitor.is_full_mark()
-            && !perry_ffi::handle_lifecycle::payload_edges_are_rooted(*entry.key())
-        {
-            continue;
-        }
-        entry.with_props_slot(|slot| visitor.visit_nanbox_u64_slot(slot));
+        visitor.payload(*entry.key(), |visitor| {
+            entry.with_props_slot(|slot| visitor.visit_nanbox_u64_slot(slot));
+        });
     }
     for (id, cell) in DEFERRED.snapshot() {
-        if visitor.is_full_mark() && !perry_ffi::handle_lifecycle::payload_edges_are_rooted(id) {
-            continue;
-        }
-        cell.with_props_slot(|slot| visitor.visit_nanbox_u64_slot(slot));
+        visitor.payload(id, |visitor| {
+            cell.with_props_slot(|slot| visitor.visit_nanbox_u64_slot(slot));
+        });
     }
 }
 pub(crate) fn clear_native_payload_bags_in_freed_ranges(

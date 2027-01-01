@@ -1,9 +1,9 @@
 use super::*;
 use perry_runtime::{
-    buffer::is_registered_buffer, js_get_string_pointer_unified, js_object_set_field_by_name,
-    js_string_from_bytes, JSValue, ObjectHeader, StringHeader,
+    JSValue, ObjectHeader, StringHeader, buffer::is_registered_buffer,
+    js_get_string_pointer_unified, js_object_set_field_by_name, js_string_from_bytes,
 };
-use rusqlite::{ffi, Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, ffi};
 use std::ffi::{CStr, CString};
 
 pub(crate) struct NodeSqliteBackupOptions {
@@ -66,7 +66,7 @@ pub(crate) fn sqlite_error_from_code(code: i32) -> NodeSqliteBackupError {
 pub(crate) fn sqlite_error_from_rusqlite(err: rusqlite::Error) -> NodeSqliteBackupError {
     match err {
         rusqlite::Error::SqliteFailure(error, message) => {
-            let code = error.extended_code;
+            let code = error.extended_code.get();
             let errstr = sqlite_errstr(code);
             NodeSqliteBackupError {
                 message: message.unwrap_or_else(|| errstr.clone()),
@@ -173,12 +173,13 @@ pub(crate) fn percent_decode_pathname(pathname: &str) -> String {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
-                decoded.push((high << 4) | low);
-                index += 3;
-                continue;
-            }
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
+        {
+            decoded.push((high << 4) | low);
+            index += 3;
+            continue;
         }
         decoded.push(bytes[index]);
         index += 1;
@@ -350,9 +351,7 @@ pub(crate) unsafe fn perform_node_sqlite_backup(
     }
 
     let finish_rc = ffi::sqlite3_backup_finish(backup);
-    if let Err(err) = result {
-        return Err(err);
-    }
+    result?;
     if finish_rc != ffi::SQLITE_OK {
         return Err(sqlite_error_from_db(destination.handle()));
     }
@@ -369,7 +368,7 @@ pub(crate) fn resolve_sqlite_path(filename: &str) -> String {
             fn getenv(name: *const i8) -> *const i8;
         }
         unsafe {
-            let home = getenv(b"HOME\0".as_ptr() as *const i8);
+            let home = getenv(c"HOME".as_ptr().cast());
             if !home.is_null() {
                 let home_str = std::ffi::CStr::from_ptr(home).to_str().unwrap_or("");
                 let docs = format!("{}/Documents", home_str);

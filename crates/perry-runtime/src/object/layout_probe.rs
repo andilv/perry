@@ -51,11 +51,11 @@ mod store_target;
 #[path = "layout_probe_unloaded.rs"]
 mod unloaded;
 
-pub(crate) use super::shapes_store::ShapeRecord;
 use super::shapes_store::FLAT_BASE_OFFSET;
+pub(crate) use super::shapes_store::ShapeRecord;
 use crate::codegen_abi::LayoutWord;
-use crate::object::layout_desc::note_run;
 use crate::object::ObjectHeader;
+use crate::object::layout_desc::note_run;
 use crate::value::TAG_HOLE;
 
 /// Lists of at most this many keys are scanned, not indexed.
@@ -195,7 +195,7 @@ impl KeyIndex {
     }
 }
 
-const STRING_TAG: u64 = 0x7FFF_0000_0000_0000;
+use crate::value::STRING_TAG;
 const POINTER_TAG: u64 = 0x7FFD_0000_0000_0000;
 const TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
 const POINTER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
@@ -241,15 +241,17 @@ unsafe fn pair_answer(pair_bits: u64) -> f64 {
 
 /// The accessor pair `obj` stores where the index's [`ACCESSOR_ENTRY`] word
 /// `word` names it: one inline load, or with [`PAIR_SPILLED`] the spill's
-/// word at that field index (`None` when this receiver's spill holds none,
-/// as [`accessor_slot_bits`] answers).
+/// word at that field index. `None` for a word this receiver does not hold
+/// there: a hole is a pair that moved to the overflow table.
 #[inline(always)]
 unsafe fn index_pair_bits(obj: *const ObjectHeader, word: u64) -> Option<u64> {
     let slot = word as u32 as usize;
     if word & PAIR_SPILLED != 0 {
         return crate::object::spill::spill_get_present(obj as usize, slot);
     }
-    Some(*((obj as *const u8).add(std::mem::size_of::<ObjectHeader>() + slot * 8) as *const u64))
+    let bits =
+        *((obj as *const u8).add(std::mem::size_of::<ObjectHeader>() + slot * 8) as *const u64);
+    (bits != TAG_HOLE).then_some(bits)
 }
 
 /// [`pair_answer`] for the public accessor whose pair the index's
@@ -320,7 +322,7 @@ fn index_layout(count: usize, buckets: usize, blocks: usize) -> std::alloc::Layo
 /// (FNV-1a of its bytes, what codegen emits for a site key), a symbol's
 /// mixed creation id; `None` for a word no site key can equal.
 unsafe fn key_word_hash(bits: u64) -> Option<u64> {
-    if bits & TAG_MASK == STRING_TAG {
+    if crate::value::is_heap_string_bits(bits) {
         let s = (bits & POINTER_MASK) as *const crate::StringHeader;
         if s.is_null() || !crate::string::is_property_atom(s) {
             return None;
@@ -610,7 +612,7 @@ unsafe fn flagless_colour(a: *const crate::StringHeader) -> Option<(u32, u32)> {
 /// `w` is a key list word of a live list.
 #[inline]
 unsafe fn agent_key_colour(w: u64) -> Option<(u32, u32)> {
-    if w & TAG_MASK != STRING_TAG {
+    if !crate::value::is_heap_string_bits(w) {
         return None;
     }
     let a = (w & POINTER_MASK) as *const crate::StringHeader;
@@ -639,10 +641,10 @@ pub(crate) unsafe fn agent_row_colours(
     let words = crate::array::array_elements_ptr(list) as *const u64;
     let mut held = [0u64; 2];
     for s in 0..count.min(256) {
-        if let Some((bit, slot)) = agent_key_colour(*words.add(s as usize)) {
-            if slot == s {
-                held[(bit / 64) as usize] |= 1u64 << (bit % 64);
-            }
+        if let Some((bit, slot)) = agent_key_colour(*words.add(s as usize))
+            && slot == s
+        {
+            held[(bit / 64) as usize] |= 1u64 << (bit % 64);
         }
     }
     held
@@ -662,10 +664,10 @@ pub(crate) unsafe fn agent_list_colours(
     let words = crate::array::array_elements_ptr(list) as *const u64;
     let mut held = [0u64; 2];
     for s in 0..count.min(256) {
-        if let Some((bit, slot)) = agent_key_colour(*words.add(s as usize)) {
-            if slot == crate::object::key_attrs::key_storage_slot(list, s) {
-                held[(bit / 64) as usize] |= 1u64 << (bit % 64);
-            }
+        if let Some((bit, slot)) = agent_key_colour(*words.add(s as usize))
+            && slot == crate::object::key_attrs::key_storage_slot(list, s)
+        {
+            held[(bit / 64) as usize] |= 1u64 << (bit % 64);
         }
     }
     held
@@ -860,20 +862,20 @@ unsafe fn colour_masks(rec: &ShapeRecord) -> ([u64; 2], [u64; 2]) {
         };
         // The per-position rule the driver's seed image rows share
         // (`perry_abi::facts::colour_position`).
-        let (read, write) = perry_abi::facts::colour_position(
+        let (read, write) = perry_abi::facts::colour_position(perry_abi::facts::KeyPosition {
             bit,
             slot,
             storage,
             inline,
-            rec.lane(storage),
-            rec.lane_is_constfn(storage),
-            entry
+            lane: rec.lane(storage),
+            lane_constfn: rec.lane_is_constfn(storage),
+            data: entry
                 & (crate::object::key_attrs::ENTRY_ACCESSOR_MASK
                     | crate::object::key_attrs::ENTRY_PRIVATE)
                 == 0,
-            entry & crate::object::key_attrs::ENTRY_NON_WRITABLE == 0,
+            writable: entry & crate::object::key_attrs::ENTRY_NON_WRITABLE == 0,
             store_layout,
-        );
+        });
         if read {
             mask[(bit / 64) as usize] |= 1u64 << (bit % 64);
         }
@@ -925,8 +927,8 @@ unsafe fn direct_position(
     pos: u32,
 ) -> bool {
     use crate::object::key_attrs::{
-        key_storage_slot, keys_entry, ENTRY_ACCESSOR_MASK, ENTRY_PRIVATE, SUMMARY_ACCESSOR,
-        SUMMARY_PRIVATE,
+        ENTRY_ACCESSOR_MASK, ENTRY_PRIVATE, SUMMARY_ACCESSOR, SUMMARY_PRIVATE, key_storage_slot,
+        keys_entry,
     };
     if rec.summary() & (SUMMARY_ACCESSOR | SUMMARY_PRIVATE) != 0
         && keys_entry(keys, pos) & (ENTRY_ACCESSOR_MASK | ENTRY_PRIVATE) != 0
@@ -947,8 +949,8 @@ unsafe fn inline_slot(
     pos: u32,
 ) -> Option<u32> {
     use crate::object::key_attrs::{
-        key_storage_slot, keys_entry, ENTRY_ACCESSOR_MASK, ENTRY_PRIVATE, SUMMARY_ACCESSOR,
-        SUMMARY_PRIVATE,
+        ENTRY_ACCESSOR_MASK, ENTRY_PRIVATE, SUMMARY_ACCESSOR, SUMMARY_PRIVATE, key_storage_slot,
+        keys_entry,
     };
     if rec.summary() & (SUMMARY_ACCESSOR | SUMMARY_PRIVATE) != 0
         && keys_entry(keys, pos) & (ENTRY_ACCESSOR_MASK | ENTRY_PRIVATE) != 0
@@ -972,8 +974,8 @@ unsafe fn spill_slot(
     pos: u32,
 ) -> Option<u32> {
     use crate::object::key_attrs::{
-        key_storage_slot, keys_entry, ENTRY_ACCESSOR_MASK, ENTRY_PRIVATE, SUMMARY_ACCESSOR,
-        SUMMARY_PRIVATE,
+        ENTRY_ACCESSOR_MASK, ENTRY_PRIVATE, SUMMARY_ACCESSOR, SUMMARY_PRIVATE, key_storage_slot,
+        keys_entry,
     };
     if rec.summary() & (SUMMARY_ACCESSOR | SUMMARY_PRIVATE) != 0
         && keys_entry(keys, pos) & (ENTRY_ACCESSOR_MASK | ENTRY_PRIVATE) != 0
@@ -989,14 +991,13 @@ unsafe fn spill_slot(
 #[cold]
 #[inline(never)]
 unsafe fn text_entry_matches(word: u64, key_bits: u64) -> bool {
-    if key_bits & TAG_MASK != STRING_TAG {
-        return false;
-    }
-    let key = (key_bits & POINTER_MASK) as *const crate::StringHeader;
-    let key_text =
-        std::slice::from_raw_parts(crate::string::string_data(key), (*key).byte_len as usize);
-    let mut sso = [0u8; crate::value::SHORT_STRING_MAX_LEN];
-    crate::string::js_string_key_bytes(crate::JSValue::from_bits(word), &mut sso) == Some(key_text)
+    let (mut a, mut b) = (
+        [0u8; crate::value::SHORT_STRING_MAX_LEN],
+        [0u8; crate::value::SHORT_STRING_MAX_LEN],
+    );
+    let key = crate::string::js_string_key_bytes(crate::JSValue::from_bits(key_bits), &mut a);
+    key.is_some()
+        && key == crate::string::js_string_key_bytes(crate::JSValue::from_bits(word), &mut b)
 }
 
 /// Probe bucket `pos` (an entry of a derived index) for `key_bits` (hash
@@ -1066,6 +1067,17 @@ unsafe fn own_position(r: *mut ShapeRecord, key_bits: u64, hash: u64) -> Result<
 /// there when the index names one ([`ACCESSOR_ENTRY`]), else [`NO_PAIR`].
 #[inline(always)]
 unsafe fn own_entry(r: *mut ShapeRecord, key_bits: u64, hash: u64) -> Result<(u32, u64), bool> {
+    own_entry_load(r, key_bits, hash).map(|(pos, pair, _)| (pos, pair))
+}
+
+/// [`own_entry`] and the inline slot that one load reads the key's data value
+/// from ([`entry_load`]), or a word with [`SPILL_LOAD`].
+#[inline(always)]
+unsafe fn own_entry_load(
+    r: *mut ShapeRecord,
+    key_bits: u64,
+    hash: u64,
+) -> Result<(u32, u64, u32), bool> {
     let word = probe_word(r);
     if word == 0 || word & PROBE_DECLINE != 0 {
         return Err(false);
@@ -1081,7 +1093,12 @@ unsafe fn own_entry(r: *mut ShapeRecord, key_bits: u64, hash: u64) -> Result<(u3
         let mut i = 0;
         while i < count {
             if *words.add(i as usize) == key_bits {
-                return Ok((i, NO_PAIR));
+                let load = if i < (*r).position_bound_raw() {
+                    i
+                } else {
+                    NO_LOAD
+                };
+                return Ok((i, NO_PAIR, load));
             }
             i += 1;
         }
@@ -1102,7 +1119,7 @@ unsafe fn own_entry(r: *mut ShapeRecord, key_bits: u64, hash: u64) -> Result<(u3
             } else {
                 NO_PAIR
             };
-            return Ok((p, pair));
+            return Ok((p, pair, entry_load(table, pos, p)));
         }
         b = (b + 1) & mask;
     }
@@ -1260,31 +1277,7 @@ pub unsafe extern "C" fn perry_probe_get(
         (obj_biased as usize).wrapping_add(perry_abi::RECEIVER_HANDLE_FLOOR),
         || crate::string::js_string_key_bytes(crate::JSValue::from_bits(key_bits), &mut scratch),
     );
-    probe_get::<true>(dir, obj_biased, key_bits, hash)
-}
-
-/// [`perry_probe_get`] for a global environment binding's read, which must
-/// tell an absent property from a stored `undefined` (HasBinding): it never
-/// answers absence, only a property it finds.
-///
-/// # Safety
-/// As [`perry_probe_get`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn perry_probe_get_binding(
-    dir: *const u8,
-    obj_biased: i64,
-    key_bits: u64,
-    hash: u64,
-) -> f64 {
-    // Census builds: a global binding's read names its key (§2.10.13).
-    #[cfg(perry_gc_instruments)]
-    let mut scratch = [0; crate::value::SHORT_STRING_MAX_LEN];
-    #[cfg(perry_gc_instruments)]
-    let _gkey = crate::snap_census::global_key(
-        (obj_biased as usize).wrapping_add(perry_abi::RECEIVER_HANDLE_FLOOR),
-        || crate::string::js_string_key_bytes(crate::JSValue::from_bits(key_bits), &mut scratch),
-    );
-    probe_get::<false>(dir, obj_biased, key_bits, hash)
+    probe_get(dir, obj_biased, key_bits, hash)
 }
 
 /// [`perry_probe_get`] for a `length` site: an Array subclass instance
@@ -1312,7 +1305,7 @@ pub unsafe extern "C" fn perry_probe_get_length(
             && (*crate::gc::header_from_trusted_user_ptr(obj.cast())).obj_type
                 == crate::gc::GC_TYPE_CLOSURE
         {
-            return probe_get::<true>(dir, obj_biased, key_bits, hash);
+            return probe_get(dir, obj_biased, key_bits, hash);
         }
         return hole();
     }
@@ -1321,7 +1314,7 @@ pub unsafe extern "C" fn perry_probe_get_length(
     if (*r).kind_is(super::ShapeObjectKind::Arguments)
         || (*r).kind_is(super::ShapeObjectKind::ArgumentsStrict)
     {
-        return crate::object::arguments::arguments_born_length(obj).unwrap_or_else(|| hole());
+        return crate::object::arguments::arguments_born_length(obj).unwrap_or_else(hole);
     }
     // A1_UNPROVEN: record-first: probe receiver before its record (kind-A/B question for S0f).
     let meta = crate::meta_read!(crate::meta_obj_runtime_born!(obj as *mut _));
@@ -1331,17 +1324,12 @@ pub unsafe extern "C" fn perry_probe_get_length(
     {
         return hole();
     }
-    probe_get::<true>(dir, obj_biased, key_bits, hash)
+    probe_get(dir, obj_biased, key_bits, hash)
 }
 
 #[inline(always)]
-unsafe fn probe_get<const ABSENT: bool>(
-    dir: *const u8,
-    obj_biased: i64,
-    key_bits: u64,
-    hash: u64,
-) -> f64 {
-    probe_get_at::<ABSENT, false, false>(dir, obj_biased, key_bits, hash, std::ptr::null())
+unsafe fn probe_get(dir: *const u8, obj_biased: i64, key_bits: u64, hash: u64) -> f64 {
+    probe_get_at::<false, false>(dir, obj_biased, key_bits, hash, std::ptr::null())
 }
 
 /// Memo fronts use the fourth register for the memo. Their key is a
@@ -1361,11 +1349,11 @@ unsafe fn site_key_hash<const LAZY_HASH: bool>(key_bits: u64, hash: u64) -> u64 
 }
 
 /// [`owned_get`]'s accessor arm, its tail: the checked entry read of the
-/// pair, its answer and (with `ABSENT`) the verify hook the data arm runs.
+/// pair, its answer and the verify hook the data arm runs.
 /// Cold, so the data arm keeps its code and registers.
 #[cold]
 #[inline(never)]
-unsafe fn owned_accessor_answer<const ABSENT: bool>(
+unsafe fn owned_accessor_answer(
     table: *const crate::object::overflow::Table,
     obj: *const ObjectHeader,
     entry: u32,
@@ -1375,11 +1363,7 @@ unsafe fn owned_accessor_answer<const ABSENT: bool>(
     let record = super::ShapeRecordRef(std::ptr::NonNull::new_unchecked(r));
     let value = crate::object::overflow::get_found_from_record_probe(table, obj, entry, record)
         .map_or_else(hole, |pair| pair_answer(pair));
-    if ABSENT {
-        verify::answer(obj as usize, key_bits, value)
-    } else {
-        value
-    }
+    verify::answer(obj as usize, key_bits, value)
 }
 
 /// The read of a receiver with a table, a tail of the front (which proved
@@ -1388,7 +1372,7 @@ unsafe fn owned_accessor_answer<const ABSENT: bool>(
 /// here, in a leaf with no frame, and so is a reference to a fixed inline
 /// slot; an accessor pair, a spilled fixed slot and a miss are tails.
 #[inline(never)]
-unsafe fn owned_get<const ABSENT: bool, const LAZY_HASH: bool>(
+unsafe fn owned_get<const LAZY_HASH: bool>(
     dir: *const u8,
     obj: *const ObjectHeader,
     r: *mut ShapeRecord,
@@ -1417,19 +1401,15 @@ unsafe fn owned_get<const ABSENT: bool, const LAZY_HASH: bool>(
     let Some(entry) = crate::object::overflow::find_hashed_with(table, key_bits, || {
         site_key_hash::<LAZY_HASH>(key_bits, hash)
     }) else {
-        return owned_miss::<ABSENT, LAZY_HASH>(dir, obj, r, key_bits, hash);
+        return owned_miss::<LAZY_HASH>(dir, obj, r, key_bits, hash);
     };
     let Some(word) =
         crate::object::overflow::found_data_word(table, obj, entry, (*r).live_inline_slot_count)
     else {
-        return owned_found::<ABSENT>(table, obj, entry, r, key_bits);
+        return owned_found(table, obj, entry, r, key_bits);
     };
     let value = f64::from_bits(word);
-    if ABSENT {
-        verify::answer(obj as usize, key_bits, value)
-    } else {
-        value
-    }
+    verify::answer(obj as usize, key_bits, value)
 }
 
 /// The table front's found entry that one load does not answer
@@ -1439,7 +1419,7 @@ unsafe fn owned_get<const ABSENT: bool, const LAZY_HASH: bool>(
 /// its lookup proved the live entry; the shared checked entry reader consumes
 /// those same facts.
 #[inline(never)]
-unsafe fn owned_found<const ABSENT: bool>(
+unsafe fn owned_found(
     table: *const crate::object::overflow::Table,
     obj: *const ObjectHeader,
     entry: u32,
@@ -1452,17 +1432,13 @@ unsafe fn owned_found<const ABSENT: bool>(
     {
         // The entry's value is its accessor pair: one tail call, so
         // nothing of the data arm stays live across it.
-        return owned_accessor_answer::<ABSENT>(table, obj, entry, r, key_bits);
+        return owned_accessor_answer(table, obj, entry, r, key_bits);
     }
     let record = super::ShapeRecordRef(std::ptr::NonNull::new_unchecked(r));
     let value = crate::object::overflow::get_found_from_record_probe(table, obj, entry, record)
         .map(f64::from_bits)
         .unwrap_or_else(hole);
-    if ABSENT {
-        verify::answer(obj as usize, key_bits, value)
-    } else {
-        value
-    }
+    verify::answer(obj as usize, key_bits, value)
 }
 
 /// The table front's miss: the actual table has proved own absence. Continue
@@ -1472,7 +1448,7 @@ unsafe fn owned_found<const ABSENT: bool>(
 /// answer is returned as the front of a receiver with no table returns it
 /// (`probe_get_absent`), so the miss keeps no frame for the verify hook.
 #[inline(never)]
-unsafe fn owned_miss<const ABSENT: bool, const LAZY_HASH: bool>(
+unsafe fn owned_miss<const LAZY_HASH: bool>(
     dir: *const u8,
     obj: *const ObjectHeader,
     r: *mut ShapeRecord,
@@ -1480,14 +1456,14 @@ unsafe fn owned_miss<const ABSENT: bool, const LAZY_HASH: bool>(
     hash: u64,
 ) -> f64 {
     let hash = site_key_hash::<LAZY_HASH>(key_bits, hash);
-    inherited_get::<ABSENT>(dir, obj, r, key_bits, hash)
+    inherited_get(dir, obj, r, key_bits, hash)
 }
 
 /// The own-data front. With `SITE` (a compile-time choice) every own miss
 /// first asks the site's shape/slot memo (`site_memo`), then continues
 /// exactly as the stateless probe; an own hit never reads the memo.
 #[inline(always)]
-unsafe fn probe_get_at<const ABSENT: bool, const SITE: bool, const LAZY_HASH: bool>(
+unsafe fn probe_get_at<const SITE: bool, const LAZY_HASH: bool>(
     dir: *const u8,
     obj_biased: i64,
     key_bits: u64,
@@ -1508,7 +1484,7 @@ unsafe fn probe_get_at<const ABSENT: bool, const SITE: bool, const LAZY_HASH: bo
         // answers an own key from that bag first, by the ordinary own arm.
         // Out of line and cold like the exotic continuation it replaces, so
         // the ordinary front keeps its layout and caller-saved registers.
-        return bag_first_get::<ABSENT>(
+        return bag_first_get(
             dir,
             obj,
             key_bits,
@@ -1526,16 +1502,16 @@ unsafe fn probe_get_at<const ABSENT: bool, const SITE: bool, const LAZY_HASH: bo
         if !meta.is_null() {
             let table = (*meta).overflow as usize as *const crate::object::overflow::Table;
             if !table.is_null() {
-                return owned_get::<ABSENT, LAZY_HASH>(dir, obj, r, key_bits, hash, table);
+                return owned_get::<LAZY_HASH>(dir, obj, r, key_bits, hash, table);
             }
         }
     }
     let probe = (*r).probe;
     if probe & (PROBE_READY | PROBE_DECLINE | PROBE_CHECKED) != PROBE_READY {
         if SITE {
-            return site_memo::miss_underived::<ABSENT, LAZY_HASH>(dir, obj, key_bits, hash, memo);
+            return site_memo::miss_underived::<LAZY_HASH>(dir, obj, key_bits, hash, memo);
         }
-        return probe_get_underived::<ABSENT>(
+        return probe_get_underived(
             dir,
             obj,
             LayoutWord(word),
@@ -1547,9 +1523,9 @@ unsafe fn probe_get_at<const ABSENT: bool, const SITE: bool, const LAZY_HASH: bo
     let count = (*r).logical_key_count;
     if count == 0 {
         return if SITE {
-            site_memo::miss_absent::<ABSENT, LAZY_HASH>(dir, obj, key_bits, hash, memo)
+            site_memo::miss_absent::<LAZY_HASH>(dir, obj, key_bits, hash, memo)
         } else {
-            own_miss::<ABSENT>(
+            own_miss(
                 dir,
                 obj,
                 key_bits,
@@ -1559,7 +1535,7 @@ unsafe fn probe_get_at<const ABSENT: bool, const SITE: bool, const LAZY_HASH: bo
         };
     }
     if probe & !PROBE_FLAGS != 0 {
-        return indexed::get::<ABSENT, SITE, LAZY_HASH>(dir, obj, r, key_bits, hash, memo);
+        return indexed::get::<SITE, LAZY_HASH>(dir, obj, r, key_bits, hash, memo);
     }
     // An unindexed list has no accessor or private entry.
     let words = crate::array::array_elements_ptr((*r).keys as usize as *const _) as *const u64;
@@ -1573,9 +1549,9 @@ unsafe fn probe_get_at<const ABSENT: bool, const SITE: bool, const LAZY_HASH: bo
         pos += 1;
         if pos == count {
             return if SITE {
-                site_memo::miss_absent::<ABSENT, LAZY_HASH>(dir, obj, key_bits, hash, memo)
+                site_memo::miss_absent::<LAZY_HASH>(dir, obj, key_bits, hash, memo)
             } else {
-                own_miss::<ABSENT>(
+                own_miss(
                     dir,
                     obj,
                     key_bits,
@@ -1586,7 +1562,7 @@ unsafe fn probe_get_at<const ABSENT: bool, const SITE: bool, const LAZY_HASH: bo
         }
     }
     let load = if pos < bound { pos } else { NO_LOAD };
-    unloaded::finish::<ABSENT, SITE, LAZY_HASH>(dir, obj, key_bits, hash, pos, load, memo)
+    unloaded::finish::<SITE, LAZY_HASH>(dir, obj, key_bits, hash, pos, load, memo)
 }
 
 /// Is position `pos` of record `r` a plain data key (no accessor, no private
@@ -1619,7 +1595,7 @@ unsafe fn attributed_at(r: *const ShapeRecord, pos: u32) -> bool {
 /// not read, which declines.
 #[cold]
 #[inline(never)]
-unsafe fn own_hole<const ABSENT: bool>(
+unsafe fn own_hole(
     dir: *const u8,
     obj: *const ObjectHeader,
     r: *mut ShapeRecord,
@@ -1630,14 +1606,14 @@ unsafe fn own_hole<const ABSENT: bool>(
     if !plain_data_at(r, pos) {
         return accessor_answer_at(obj, r, pos);
     }
-    own_absent::<ABSENT>(dir, obj, r, key_bits, hash)
+    own_absent(dir, obj, r, key_bits, hash)
 }
 
 /// The receiver's own key at position `pos`: its value, or, for a hole slot
 /// of a plain data key, the absent key's answer.
 #[cold]
 #[inline(never)]
-unsafe fn own_value<const ABSENT: bool>(
+unsafe fn own_value(
     dir: *const u8,
     obj: *const ObjectHeader,
     r: *mut ShapeRecord,
@@ -1652,7 +1628,7 @@ unsafe fn own_value<const ABSENT: bool>(
     if !plain_data_at(r, pos) {
         return accessor_answer_at(obj, r, pos);
     }
-    own_absent::<ABSENT>(dir, obj, r, key_bits, hash)
+    own_absent(dir, obj, r, key_bits, hash)
 }
 
 /// A key the receiver's layout lists but whose slot holds the hole: absent
@@ -1660,19 +1636,19 @@ unsafe fn own_value<const ABSENT: bool>(
 /// answer, exactly as for a key the layout does not list.
 #[cold]
 #[inline(never)]
-unsafe fn own_absent<const ABSENT: bool>(
+unsafe fn own_absent(
     dir: *const u8,
     obj: *const ObjectHeader,
     r: *mut ShapeRecord,
     key_bits: u64,
     hash: u64,
 ) -> f64 {
-    if (*obj).parent_class_id & crate::object::overflow::SHADOW_BIT != 0 {
-        if let Some(v) = overflow_get(obj, key_bits, hash) {
-            return v;
-        }
+    if (*obj).parent_class_id & crate::object::overflow::SHADOW_BIT != 0
+        && let Some(v) = overflow_get(obj, key_bits, hash)
+    {
+        return v;
     }
-    inherited_get::<ABSENT>(dir, obj, r, key_bits, hash)
+    inherited_get(dir, obj, r, key_bits, hash)
 }
 
 /// A receiver whose header word names no ordinary layout. Two exotics keep
@@ -1699,18 +1675,14 @@ unsafe fn own_absent<const ABSENT: bool>(
 /// Everything else declines.
 #[cold]
 #[inline(never)]
-unsafe fn array_named_get<const ABSENT: bool>(
+unsafe fn array_named_get(
     dir: *const u8,
     obj: *const ObjectHeader,
     key_bits: u64,
     hash: u64,
 ) -> f64 {
-    let v = exotic_get::<ABSENT, true>(dir, obj, key_bits, hash);
-    if ABSENT {
-        verify::answer(obj as usize, key_bits, v)
-    } else {
-        v
-    }
+    let v = exotic_get::<true>(dir, obj, key_bits, hash);
+    verify::answer(obj as usize, key_bits, v)
 }
 
 /// The read of an exotic receiver (no ordinary record), a leaf with no
@@ -1721,28 +1693,28 @@ unsafe fn array_named_get<const ABSENT: bool>(
 /// test, behind the bag test every receiver already took; its word names
 /// the record, or none off the family rows); any other bagless receiver
 /// past its bag, and a receiver the bag arm cannot answer to the complete
-/// exotic read.
+/// exotic read; a cell of another kind to [`builtin_receiver::cell_get`].
 #[cold]
 #[inline(never)]
-unsafe fn bag_first_get<const ABSENT: bool>(
-    dir: *const u8,
-    obj: *const ObjectHeader,
-    key_bits: u64,
-    hash: u64,
-) -> f64 {
+unsafe fn bag_first_get(dir: *const u8, obj: *const ObjectHeader, key_bits: u64, hash: u64) -> f64 {
     match bag_of_exotic(obj, hash) {
-        Ok(bag) if !bag.is_null() => bag_first_get_bagged::<ABSENT>(dir, obj, bag, key_bits, hash),
+        Ok(bag) if !bag.is_null() => bag_first_get_bagged(dir, obj, bag, key_bits, hash),
         Ok(_) => {
             let header = crate::gc::header_from_trusted_user_ptr(obj.cast());
             let c = obj as *const crate::closure::ClosureHeader;
             if (*header).obj_type == crate::gc::GC_TYPE_CLOSURE
                 && crate::closure::shape::compiled_body_on_family(c)
             {
-                return own_store::family_leaf_get::<ABSENT>(dir, c, key_bits, hash);
+                return own_store::family_leaf_get(dir, c, key_bits, hash);
             }
-            array_named_get_past_bag::<ABSENT>(dir, obj, key_bits, hash)
+            array_named_get_past_bag(dir, obj, key_bits, hash)
         }
-        Err(()) => array_named_get::<ABSENT>(dir, obj, key_bits, hash),
+        Err(()) => match (*crate::gc::header_from_trusted_user_ptr(obj.cast())).obj_type {
+            crate::gc_array_type_pat!() | crate::gc::GC_TYPE_CLOSURE => {
+                array_named_get(dir, obj, key_bits, hash)
+            }
+            _ => builtin_receiver::cell_get(dir, obj, key_bits, hash),
+        },
     }
 }
 
@@ -1752,7 +1724,7 @@ unsafe fn bag_first_get<const ABSENT: bool>(
 /// ([`own_store::builtin_get_past_store`]), else the exotic continuation.
 #[cold]
 #[inline(never)]
-unsafe fn bag_first_get_bagged<const ABSENT: bool>(
+unsafe fn bag_first_get_bagged(
     dir: *const u8,
     obj: *const ObjectHeader,
     bag: *const ObjectHeader,
@@ -1760,10 +1732,9 @@ unsafe fn bag_first_get_bagged<const ABSENT: bool>(
     hash: u64,
 ) -> f64 {
     match bag_record_own(dir, bag, key_bits, hash) {
-        Ok(v) if ABSENT => verify::answer(obj as usize, key_bits, v),
-        Ok(v) => v,
-        Err(true) => own_store::builtin_get_past_store::<ABSENT>(dir, obj, key_bits, hash),
-        Err(false) => array_named_get::<ABSENT>(dir, obj, key_bits, hash),
+        Ok(v) => verify::answer(obj as usize, key_bits, v),
+        Err(true) => own_store::builtin_get_past_store(dir, obj, key_bits, hash),
+        Err(false) => array_named_get(dir, obj, key_bits, hash),
     }
 }
 
@@ -1771,18 +1742,14 @@ unsafe fn bag_first_get_bagged<const ABSENT: bool>(
 /// receiver's bag (or found no bag): the exotic own keys, then the chain.
 #[cold]
 #[inline(never)]
-unsafe fn array_named_get_past_bag<const ABSENT: bool>(
+unsafe fn array_named_get_past_bag(
     dir: *const u8,
     obj: *const ObjectHeader,
     key_bits: u64,
     hash: u64,
 ) -> f64 {
-    let v = exotic_get::<ABSENT, false>(dir, obj, key_bits, hash);
-    if ABSENT {
-        verify::answer(obj as usize, key_bits, v)
-    } else {
-        v
-    }
+    let v = exotic_get::<false>(dir, obj, key_bits, hash);
+    verify::answer(obj as usize, key_bits, v)
 }
 
 /// `atom_hash(b"length")`: an array's `length` is its header's, never a
@@ -1836,24 +1803,33 @@ unsafe fn bag_record_own(
     list_position(r, pw, key_bits, hash).map(|(pos, load)| hit_value(bag, r, pos, load))
 }
 
+#[path = "layout_probe/binding.rs"]
+mod binding;
+use binding::found_or_hole;
+pub use binding::perry_probe_get_binding;
+#[path = "layout_probe/builtin_receiver.rs"]
+mod builtin_receiver;
+pub(crate) use builtin_receiver::{family_of, family_prototype, nodes_hot_addr};
 #[path = "layout_probe/own_store.rs"]
 mod own_store;
+pub(crate) use own_store::OwnStore;
 pub(crate) use own_store::bagless_family_has_own;
 pub(crate) use own_store::bagless_own;
 pub(crate) use own_store::closure_bag_own;
 pub(crate) use own_store::closure_own_keys_lack_function_methods;
 use own_store::exotic_get;
 use own_store::family_record_of;
+use own_store::named_own;
 use own_store::overflow_get;
 use own_store::overflow_then_inherited;
 use own_store::probe_get_underived;
 pub(crate) use own_store::store_own_derived;
-pub(crate) use own_store::OwnStore;
 
 #[path = "layout_probe/chain_glue.rs"]
 pub(crate) mod chain_glue;
 #[path = "layout_probe/inherited.rs"]
 mod inherited;
+use inherited::Next;
 use inherited::absent_from;
 use inherited::chain_from;
 use inherited::inherited_get;
@@ -1865,14 +1841,27 @@ use inherited::own_miss;
 use inherited::prototype_of;
 use inherited::realm_default_link;
 use inherited::walks_from;
-use inherited::Next;
 
-#[path = "layout_probe/accessor.rs"]
-mod accessor;
+#[path = "lookup.rs"]
+pub(crate) mod lookup;
 #[cfg(test)]
-use accessor::accessor_in;
-use accessor::accessor_slot_bits;
-pub(crate) use accessor::{probe_accessor, probe_accessor_slot, probe_accessor_word};
+use lookup::accessor_in;
+use lookup::accessor_slot_bits;
+
+/// The pair word the lookup finds for `key`, when the first holder has an accessor.
+#[cfg(test)]
+unsafe fn found_pair(obj: *const ObjectHeader, key_bits: u64, hash: u64) -> Option<u64> {
+    match lookup::find(
+        obj,
+        lookup::Key {
+            bits: key_bits,
+            hash,
+        },
+    ) {
+        lookup::Own::Pair(pair) => Some(pair),
+        _ => None,
+    }
+}
 
 /// The value of `obj`'s own PRIVATE entry `key_bits` (a property atom,
 /// `hash` its hash), read by its layout as the probe reads a public key;
@@ -1966,7 +1955,7 @@ pub unsafe extern "C" fn perry_probe_own_method(
 #[inline(never)]
 unsafe fn own_method_by_bytes(recv: f64, key_bits: u64) -> f64 {
     let key = (key_bits & POINTER_MASK) as *const crate::StringHeader;
-    if key_bits & TAG_MASK != STRING_TAG || key.is_null() {
+    if !crate::value::is_heap_string_bits(key_bits) || key.is_null() {
         return f64::from_bits(crate::value::TAG_UNDEFINED);
     }
     crate::object::js_object_get_own_field_or_undef(
@@ -1975,6 +1964,9 @@ unsafe fn own_method_by_bytes(recv: f64, key_bits: u64) -> f64 {
         (*key).byte_len as usize,
     )
 }
+
+#[path = "layout_probe/native_row.rs"]
+pub(crate) mod native_row;
 
 #[path = "layout_probe/has.rs"]
 mod has;
@@ -2010,7 +2002,7 @@ pub unsafe extern "C" fn perry_probe_set(
     hash: u64,
     value: f64,
 ) -> i32 {
-    match own_set(dir, obj_bits, key_bits, hash, value) {
+    match own_set::<false>(dir, obj_bits, key_bits, hash, value) {
         OwnSet::Stored => 1,
         OwnSet::Slot(obj, address, slot) => {
             probe_set_slot_any(obj, address, slot, store_bits(value))
@@ -2040,7 +2032,7 @@ pub(crate) unsafe fn probe_set_existing(
     hash: u64,
     value: f64,
 ) -> bool {
-    match own_set(dir, obj_bits, key_bits, hash, value) {
+    match own_set::<false>(dir, obj_bits, key_bits, hash, value) {
         OwnSet::Stored => true,
         OwnSet::Slot(obj, address, slot) => {
             probe_set_slot_any(obj, address, slot, store_bits(value)) != 0
@@ -2222,10 +2214,14 @@ pub(crate) fn store_bits(value: f64) -> u64 {
 /// below the bound of an unindexed list no entry of which blocks a store),
 /// or an overflow entry of the same kind. GC leaf.
 ///
+/// `COMPUTED`: the key is a run-time one, so a sealed intrinsic (the realm
+/// global) is the rest too: the built-in-member guard asks before its store
+/// (`put_value::checked_atom_set`).
+///
 /// # Safety
 /// As for [`perry_probe_set`].
 #[inline(always)]
-pub(crate) unsafe fn own_set(
+pub(crate) unsafe fn own_set<const COMPUTED: bool>(
     dir: *const u8,
     obj_bits: u64,
     key_bits: u64,
@@ -2252,8 +2248,17 @@ pub(crate) unsafe fn own_set(
     // A1_UNPROVEN: record-first: probe receiver before its record (kind-A/B question for S0f).
     let meta = crate::meta_read!(crate::meta_obj_runtime_born!(obj as *mut _));
     if !meta.is_null() {
-        // A prototype's store is noted (`note_value_store`): the role bit.
-        if (*meta).flags & crate::object::OBJECT_META_FLAG_IS_PROTOTYPE != 0 {
+        // A prototype's store is noted (`note_value_store`): the role bit. An
+        // exotic receiver may run a host setter (`named_setter`), which the
+        // complete store probe asks ([`set_front`]).
+        let rest = crate::object::OBJECT_META_FLAG_IS_PROTOTYPE
+            | crate::object::OBJECT_META_FLAG_EXOTIC_READ_RECEIVER
+            | if COMPUTED {
+                crate::object::meta_flags::OBJECT_META_FLAG_SEALED_INTRINSIC
+            } else {
+                0
+            };
+        if (*meta).flags & rest != 0 {
             return OwnSet::Rest;
         }
         // A clear shadow bit proves there is no overflow. Otherwise its
@@ -2269,15 +2274,14 @@ pub(crate) unsafe fn own_set(
             let bits = store_bits(value);
             if crate::object::overflow::holds_own_value(t, i)
                 && crate::gc::barrier_scalar_child_skips(bits)
+                && let Some(address) = crate::object::overflow::own_writable_value(t, i)
             {
-                if let Some(address) = crate::object::overflow::own_writable_value(t, i) {
-                    // GCCONC slice 3: the value word may hold a pointer the
-                    // snapshot reaches, which the scalar drops.
-                    crate::gc::satb_pre_store(address);
-                    // GC_STORE_AUDIT(POINTER_FREE): a scalar word the barrier skips; the table owns this value word.
-                    *address = bits;
-                    return OwnSet::Stored;
-                }
+                // GCCONC slice 3: the value word may hold a pointer the
+                // snapshot reaches, which the scalar drops.
+                crate::gc::satb_pre_store(address);
+                // GC_STORE_AUDIT(POINTER_FREE): a scalar word the barrier skips; the table owns this value word.
+                *address = bits;
+                return OwnSet::Stored;
             }
             if let Some(slot) = crate::object::overflow::fixed_slot_of(t, i) {
                 if !crate::object::key_attrs::entry_is_plain_writable_data(
@@ -2598,21 +2602,22 @@ unsafe fn set_front(
     } else {
         value.to_bits()
     };
+    // A1_UNPROVEN: record-first: probe receiver before its record (kind-A/B question for S0f).
+    let meta = crate::meta_read!(crate::meta_obj_runtime_born!(obj as *mut _));
+    if crate::object::named_setter::takes_store(obj, meta) {
+        return Stored(0);
+    }
     // A clear shadow bit proves there is no overflow. Otherwise its
     // entries, when present, own every current key and attribute.
-    if word & crate::object::overflow::SHADOW_BIT != 0 {
-        // A1_UNPROVEN: record-first: probe receiver before its record (kind-A/B question for S0f).
-        let meta = crate::meta_read!(crate::meta_obj_runtime_born!(obj as *mut _));
-        if !meta.is_null() && (*meta).overflow != 0 {
-            return Stored(store_target::overflow(
-                obj,
-                r,
-                (*meta).overflow as usize as *mut _,
-                key_bits,
-                hash,
-                bits,
-            ));
-        }
+    if word & crate::object::overflow::SHADOW_BIT != 0 && !meta.is_null() && (*meta).overflow != 0 {
+        return Stored(store_target::overflow(
+            obj,
+            r,
+            (*meta).overflow as usize as *mut _,
+            key_bits,
+            hash,
+            bits,
+        ));
     }
     Err((obj, r, bits))
 }
@@ -2694,12 +2699,12 @@ pub(crate) unsafe fn symbol_store(obj_bits: u64, sym_bits: u64, value: f64) -> b
 
 #[path = "layout_probe/write.rs"]
 mod write;
+pub(crate) use write::PROTO_KEY_HASH;
 use write::hole_fill_admitted;
 pub(crate) use write::layouts_admit_add;
 use write::probe_add;
-pub(crate) use write::PROTO_KEY_HASH;
 pub(crate) use write::{
-    function_link_admits_add, function_put_plan, symbol_link_admits_add, FunctionPut,
+    FunctionPut, function_link_admits_add, function_put_plan, symbol_link_admits_add,
 };
 
 #[path = "layout_probe/computed.rs"]
@@ -2718,13 +2723,12 @@ pub use computed::perry_probe_get_keyed;
 pub use computed::perry_probe_get_value;
 pub(crate) use computed::probe_set_keyed;
 pub(crate) use computed::{
-    in_keyed_leaf, in_keyed_miss, in_no_record_presence, in_store_has, keyed_own_slot,
-    keyed_presence_key, no_record_presence, no_record_store_has, InLeaf, NoRecord, OwnSlot,
-    Presence,
+    InLeaf, NoRecord, OwnSlot, Presence, in_keyed_leaf, in_keyed_miss, in_no_record_presence,
+    in_store_has, keyed_own_slot, keyed_presence_key, no_record_presence, no_record_store_has,
 };
 pub(crate) use computed::{
-    keyed_add_admitted, keyed_leaf, keyed_overflow_append, probe_store_atom, probe_store_keyed,
-    probe_store_keyed_complete, store_key_mintable, table_add_admitted, table_append, KeyedStore,
+    KeyedStore, keyed_add_admitted, keyed_complete, keyed_leaf, keyed_overflow_append,
+    probe_store_atom, probe_store_keyed, store_key_mintable, table_add_admitted, table_append,
 };
 pub(crate) use keyed_delete::probe_delete_keyed;
 

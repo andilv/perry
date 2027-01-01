@@ -3,7 +3,7 @@ use super::*;
 use crate::array::{js_array_alloc, js_array_push_f64};
 use crate::closure::ClosureHeader;
 use crate::feature_hooks::Hook;
-use crate::object::{js_object_alloc, ObjectHeader};
+use crate::object::{ObjectHeader, js_object_alloc};
 use crate::value::js_nanbox_pointer;
 
 // The UAX #29 tables (`unicode-segmentation`, ~73 KB) are reached only through
@@ -204,7 +204,7 @@ unsafe fn build_shared_segment_keys(shape: SegmentRecordShape) {
 
     // Each intern ALLOCATES on a first-call-per-thread miss, so the array's
     // address is taken back out of its handle ACROSS them.
-    let mut handles = Vec::with_capacity(n);
+    let mut handles = crate::gc::RootedSlice::with_capacity(n);
     for name in NAMES.iter().take(n) {
         let (bits, _) =
             keys_h.across_mut::<crate::array::ArrayHeader, _>(|| interned_key_bits(name));
@@ -346,7 +346,7 @@ pub(crate) fn build_segments(granularity: &str, value: f64) -> f64 {
         let record = make_segment_record(
             string_pointer_value(segment_ptr),
             index,
-            input_handle.with_const_ptr::<StringHeader, _>(|ptr| string_pointer_value(ptr)),
+            input_handle.with_const_ptr::<StringHeader, _>(string_pointer_value),
             is_word.then(|| segment_is_word_like(segment)),
         );
         arr = js_array_push_f64(arr, record);

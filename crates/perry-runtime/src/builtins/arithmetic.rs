@@ -2,7 +2,7 @@
 //!
 //! Split out of the original monolithic `builtins.rs` (#topic: split-large-files).
 //! Covers the FFI helpers the codegen lowers binary operators to (`js_add`,
-//! `js_sub`, `js_mul`, `js_div`, `js_mod`, `js_eq`/`loose_eq`, `js_lt`/`le`/
+//! `js_div`, `js_mod`, `js_eq`/`loose_eq`, `js_lt`/`le`/
 //! `gt`/`ge`) plus `js_value_typeof` (cached typeof-string returns).
 
 use super::*;
@@ -13,16 +13,6 @@ use super::*;
 pub extern "C" fn js_add(a: JSValue, b: JSValue) -> JSValue {
     // For MVP, just handle number + number
     JSValue::number(a.to_number() + b.to_number())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn js_sub(a: JSValue, b: JSValue) -> JSValue {
-    JSValue::number(a.to_number() - b.to_number())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn js_mul(a: JSValue, b: JSValue) -> JSValue {
-    JSValue::number(a.to_number() * b.to_number())
 }
 
 #[unsafe(no_mangle)]
@@ -236,6 +226,13 @@ fn rel_bool_f64(b: bool) -> f64 {
 /// (`"[object Object]"`, a function's source, …). Propagates any user
 /// exception or `TypeError` by unwinding.
 unsafe fn rel_to_primitive(value: f64) -> f64 {
+    match crate::object_value_doors::object_door!(REL_PRIMITIVE, object_rel_to_primitive) {
+        Some(convert) => convert(value),
+        None => value,
+    }
+}
+
+pub(crate) unsafe fn object_rel_to_primitive(value: f64) -> f64 {
     if crate::date::is_date_value(value) {
         // ToPrimitive(date, number) → Date.prototype.valueOf → the ms timestamp,
         // which is itself a Number (a plain `f64` is its own NaN-box).
@@ -396,11 +393,7 @@ unsafe fn abstract_relational(x: f64, y: f64, x_first: bool) -> i32 {
     if xn.is_nan() || yn.is_nan() {
         return REL_UNDEFINED;
     }
-    if xn < yn {
-        REL_TRUE
-    } else {
-        REL_FALSE
-    }
+    if xn < yn { REL_TRUE } else { REL_FALSE }
 }
 
 /// Materialize a string primitive's bytes into an owned `String` for
@@ -453,6 +446,13 @@ fn rel_numeric_operand(v: f64) -> Option<f64> {
 /// `valueOf`, which returns the object, and `toString`, which returns
 /// `"[object " + builtinTag + "]"`. Read from shapes; allocates nothing.
 fn object_to_primitive_is_default_string(value: f64) -> bool {
+    match crate::object_value_doors::object_door!(DEFAULT_STRING, instance_is_default_string) {
+        Some(test) => test(value),
+        None => false,
+    }
+}
+
+pub(crate) fn instance_is_default_string(value: f64) -> bool {
     let v = JSValue::from_bits(value.to_bits());
     v.is_pointer()
         && crate::object::builtin_proto::pristine(
@@ -601,7 +601,7 @@ pub extern "C" fn js_ge(a: JSValue, b: JSValue) -> JSValue {
 // which is why this reproduced 10/10 while the register bugs needed a zod
 // workload and ten rounds.
 //
-// It is invisible to `scripts/gc_root_dominance_check.py` by construction: that
+// It is invisible to `scripts/gc/gc_root_dominance_check.py` by construction: that
 // tool reads emitted LLVM IR, and this is a runtime-side table. The static
 // checker could never have found it, which is why the runtime instruments had
 // to be pointed at the registry first.
@@ -774,13 +774,8 @@ pub(crate) fn classify_value_typeof(value: f64) -> ValueTypeofTag {
     } else if jsval.is_any_string() {
         // String pointer (STRING_TAG) OR inline SSO (SHORT_STRING_TAG).
         // `typeof` doesn't distinguish between representations — both
-        // are observed as "string" from user code. An asymmetric KeyObject is
-        // a marked heap string, and node's KeyObject is an object.
-        if crate::string::asymmetric_key_meta(value).is_some() {
-            ValueTypeofTag::Object
-        } else {
-            ValueTypeofTag::String
-        }
+        // are observed as "string" from user code.
+        ValueTypeofTag::String
     } else if crate::value::is_js_handle(value) {
         // JS handle from V8 runtime — ask V8 whether it's a callable, otherwise default
         // to "object". Issue #258: pre-fix this always returned "object" even for
@@ -824,22 +819,6 @@ pub(crate) fn classify_value_typeof(value: f64) -> ValueTypeofTag {
     } else if jsval.is_bigint() {
         ValueTypeofTag::BigInt
     } else {
-        // Issue #654: typed-array pointers arrive as a raw `i64 → f64`
-        // bitcast (no NaN-box tag) per the codegen for `new Float64Array(...)`
-        // et al. Without this arm, `typeof a` returned "number" because the
-        // raw pointer bits flow through the `is_pointer()` check above
-        // (POINTER_TAG fails) and land in this fallthrough. Match against
-        // the typed-array registry — addresses recorded by `typed_array_alloc`
-        // — so `typeof` reports "object" per JS spec.
-        let bits = value.to_bits();
-        let top16 = bits >> 48;
-        // #10694: a raw word must be allocator-owned before the brand read.
-        if top16 == 0 && bits >= 0x10000 && crate::buffer::header_is_owned(bits as usize) {
-            let addr = bits as usize;
-            if crate::typedarray_hook_slots::lookup_typed_array_kind(addr).is_some() {
-                return ValueTypeofTag::Object;
-            }
-        }
         // Date is now a NaN-boxed `DateCell` pointer (#2089), handled in the
         // `is_pointer()` arm above — it no longer reaches this numeric
         // fallthrough.
@@ -908,16 +887,24 @@ mod rel_numeric_fastpath_tests {
             "\u{10000}",
             "\u{e000}",
         ];
+        let mut values_keep = crate::gc::RootedSlice::new();
         let mut values = Vec::new();
         for word in words {
             let heap = crate::string::js_string_from_bytes(word.as_ptr(), word.len() as u32);
             values.push((
                 word,
-                scope.root_nanbox_f64(crate::value::js_nanbox_string(heap as i64)),
+                scope
+                    .root_nanbox_f64(crate::value::js_nanbox_string(heap as i64))
+                    .held(&mut values_keep),
             ));
             if word.len() <= crate::value::SHORT_STRING_MAX_LEN {
                 let short = crate::value::JSValue::try_short_string(word.as_bytes()).unwrap();
-                values.push((word, scope.root_nanbox_f64(f64::from_bits(short.bits()))));
+                values.push((
+                    word,
+                    scope
+                        .root_nanbox_f64(f64::from_bits(short.bits()))
+                        .held(&mut values_keep),
+                ));
             }
         }
         for (a, av) in &values {
@@ -957,28 +944,6 @@ mod rel_numeric_fastpath_tests {
             assert_eq!(classify_value_typeof(value), expected);
             assert_eq!(js_value_typeof_tag(value), expected as u32);
         }
-    }
-
-    #[test]
-    fn typeof_an_asymmetric_key_object_string_is_object() {
-        let scope = crate::gc::RuntimeHandleScope::new();
-        let text = "-----BEGIN PUBLIC KEY-----";
-        let make = || {
-            let ptr = crate::string::js_string_from_bytes(text.as_ptr(), text.len() as u32);
-            scope.root_nanbox_f64(crate::value::js_nanbox_string(ptr as i64))
-        };
-        let plain = make();
-        let key = make();
-        let key_ptr = JSValue::from_bits(key.get_nanbox_f64().to_bits()).as_string_ptr();
-        unsafe { crate::string::mark_as_asymmetric_key(key_ptr as *mut _, 1, 1) };
-        assert_eq!(
-            classify_value_typeof(plain.get_nanbox_f64()),
-            ValueTypeofTag::String
-        );
-        assert_eq!(
-            classify_value_typeof(key.get_nanbox_f64()),
-            ValueTypeofTag::Object
-        );
     }
 
     /// #10956 (successor): a cell is a function only if its GC header says
@@ -1123,7 +1088,7 @@ mod rel_numeric_fastpath_tests {
 
 #[cfg(test)]
 mod qstypeof_tests {
-    use super::{classify_value_typeof, ValueTypeofTag};
+    use super::{ValueTypeofTag, classify_value_typeof};
 
     #[test]
     fn qstypeof3_pointer_free_plain_object_is_not_callable() {

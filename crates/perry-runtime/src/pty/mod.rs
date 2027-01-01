@@ -50,11 +50,11 @@ pub use platform_impl::{js_bun_pty_spawn, js_pty_spawn};
 mod platform_impl {
     use super::{native, reactor};
     use crate::child_process::{
-        cp_array_ptr, cp_box_ptr, cp_box_string, cp_build_object, cp_get_field, cp_make_error,
-        cp_object_ptr, cp_set_field, cp_this, cp_undefined, cp_value_to_bytes, cp_value_to_string,
-        CpFn,
+        CpFn, cp_array_ptr, cp_box_ptr, cp_box_string, cp_build_object, cp_get_field,
+        cp_make_error, cp_object_ptr, cp_set_field, cp_this, cp_undefined, cp_value_to_bytes,
+        cp_value_to_string,
     };
-    use crate::closure::{native_call_value_this, ClosureHeader, JsThis};
+    use crate::closure::{ClosureHeader, JsThis, native_call_value_this};
     use crate::value::JSValue;
 
     // Shape-id band kept clear of cluster (0x7FFF_FC80) and child_process
@@ -95,7 +95,7 @@ mod platform_impl {
             .map(|i| crate::array::js_array_get_f64(arr, i))
             .collect();
         let callbacks = scope.root_nanbox_f64_slice(&callbacks);
-        for cb in callbacks {
+        for cb in callbacks.iter() {
             let current_args = crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(&args);
             unsafe {
                 let _ = native_call_value_this(
@@ -222,11 +222,11 @@ mod platform_impl {
                 &[],
             ));
         }
-        if let Some(handle) = pty_handle_of(this) {
-            if reactor::pty_live_resize(handle, cols_i as u16, rows_i as u16) {
-                cp_set_field(this, b"cols", cols_i as f64);
-                cp_set_field(this, b"rows", rows_i as f64);
-            }
+        if let Some(handle) = pty_handle_of(this)
+            && reactor::pty_live_resize(handle, cols_i as u16, rows_i as u16)
+        {
+            cp_set_field(this, b"cols", cols_i as f64);
+            cp_set_field(this, b"rows", rows_i as f64);
         }
         cp_undefined()
     }
@@ -287,11 +287,7 @@ mod platform_impl {
 
     /// Best-effort i32 from a NaN-boxed numeric argument.
     fn pty_arg_i32(v: f64) -> i32 {
-        if v.is_finite() {
-            v as i32
-        } else {
-            0
-        }
+        if v.is_finite() { v as i32 } else { 0 }
     }
 
     /// Read an optional positive-i32 option field, falling back to `default`.
@@ -319,7 +315,10 @@ mod platform_impl {
     /// Read `options.env` as the FULL child environment (node-pty semantics:
     /// `options.env || process.env`). `None` → inherit the parent env.
     fn pty_env_field(opts: f64) -> Option<Vec<(String, String)>> {
-        let env_val = cp_get_field(opts, b"env");
+        let mut env_val = cp_get_field(opts, b"env");
+        if cp_object_ptr(env_val).is_none() {
+            env_val = crate::process::replaced_env()?;
+        }
         let obj = cp_object_ptr(env_val)?;
         let keys = crate::object::js_object_keys(obj);
         if keys.is_null() {

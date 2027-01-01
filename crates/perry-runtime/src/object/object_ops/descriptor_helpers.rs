@@ -95,22 +95,7 @@ pub(crate) unsafe fn registered_buffer_index_own_property_present(
     obj_value: f64,
     key_str: *const crate::StringHeader,
 ) -> Option<bool> {
-    let obj_js = crate::JSValue::from_bits(obj_value.to_bits());
-    let raw_buffer_addr = if obj_js.is_pointer() {
-        obj_js.as_pointer::<u8>() as usize
-    } else {
-        let bits = obj_value.to_bits();
-        // #10694: a raw word must be allocator-owned before the brand read.
-        if bits != 0
-            && bits <= 0x0000_FFFF_FFFF_FFFF
-            && bits > 0x10000
-            && crate::buffer::header_is_owned(bits as usize)
-        {
-            bits as usize
-        } else {
-            0
-        }
-    };
+    let raw_buffer_addr = crate::value::addr_class::object_ref_addr(obj_value);
     if raw_buffer_addr == 0 || !crate::buffer::is_registered_buffer(raw_buffer_addr) {
         return None;
     }
@@ -133,14 +118,8 @@ pub(crate) unsafe fn registered_buffer_index_own_property_present(
         return Some(crate::buffer::buffer_has_own_prop(raw_buffer_addr, name));
     }
     let buf = raw_buffer_addr as *const crate::buffer::BufferHeader;
-    Some(idx < crate::buffer::store::raw_length(buf as usize))
+    Some((idx as usize) < crate::buffer::store::length(buf as usize))
 }
-
-/// `ToPropertyDescriptor` field presence: `HasProperty(descriptor, name)` —
-/// own OR inherited. Spec §6.2.6.5 reads each descriptor field with
-/// `HasProperty` then `Get`, so an inherited `value`/`get`/... counts as
-/// present (e.g. `Object.defineProperty(o, k, child)` where `child`'s prototype
-/// carries `value`). `descriptor_value` is the NaN-boxed descriptor object.
 // ─── #6748 follow-up: single-pass descriptor decode ──────────────────────────
 // `ToPropertyDescriptor` reads up to 6 fields; the per-field helpers below
 // each allocate the field-name string and run a full `HasProperty`/`[[Get]]`
@@ -151,7 +130,6 @@ pub(crate) unsafe fn registered_buffer_index_own_property_present(
 // `None` whenever any spec-visible subtlety could apply (closure/exotic/class
 // receivers, custom [[Prototype]], accessor-backed fields, a polluted
 // `Object.prototype`), and callers keep the general per-field path.
-
 pub(crate) const DESC_VALUE: usize = 0;
 pub(crate) const DESC_GET: usize = 1;
 pub(crate) const DESC_SET: usize = 2;
@@ -217,7 +195,7 @@ impl<'scope> DescView<'scope> {
     ) -> Self {
         let mut view = Self {
             present: [false; 6],
-            handles: [None; 6],
+            handles: [const { None }; 6],
         };
         let flag = |b: bool| crate::value::JSValue::bool(b).bits();
         for (field, bits) in [
@@ -264,7 +242,7 @@ impl<'scope> DescView<'scope> {
         let mask = f64::from_bits(scope.ffi_nanbox_handle(at + 1).get_nanbox_u64()) as u32;
         let mut view = DescView {
             present: [false; 6],
-            handles: [None; 6],
+            handles: [const { None }; 6],
         };
         for f in 0..6 {
             if mask & (1 << f) != 0 {
@@ -294,39 +272,6 @@ impl DescView<'_> {
     }
 }
 
-/// Public descriptor entry points also admit legacy raw object operands.
-/// Normalize those allocation-free BEFORE rooting or calling collecting code.
-/// This is an ABI admission step, never a precise-root address decoder. Saved
-/// descriptor fields are JSValues at rest and must not use this conversion: a
-/// Number whose bits equal a heap address must remain a Number.
-pub(crate) unsafe fn normalize_descriptor_operand(value: f64) -> f64 {
-    let bits = value.to_bits();
-    // Already boxed operands (including class refs/handles) keep their exact
-    // producer encoding. No saved field value is sent through this ABI helper.
-    if bits >> 48 >= 0x7FF8 {
-        return value;
-    }
-    // This existing receiver decoder explicitly admits allocator-owned typed
-    // arrays in raw-bit AND numeric-address form. Use its positive family proof,
-    // never the magnitude of the f64 word, before publishing a JSValue root.
-    if let Some(addr) = crate::typedarray_props::typed_array_addr_from_value(value) {
-        return crate::value::js_nanbox_pointer(crate::value::resolve_forwarding(addr) as i64);
-    }
-    if bits >> 48 != 0
-        || crate::value::addr_class::try_read_tracked_gc_header(bits as usize).is_none()
-    {
-        return value;
-    }
-    let current = crate::value::resolve_forwarding(bits as usize);
-    let candidate = crate::value::js_nanbox_pointer(current as i64);
-    if value_is_object_like(candidate) {
-        candidate
-    } else {
-        // Primitive cells must still fail descriptor/receiver object admission.
-        value
-    }
-}
-
 /// The sole observable bag-to-record boundary. Each Has is followed immediately
 /// by its Get; accessor validation short-circuits before later fields.
 pub(crate) unsafe fn decode_property_descriptor<'scope>(
@@ -344,7 +289,7 @@ pub(crate) unsafe fn decode_property_descriptor<'scope>(
     } else {
         let mut view = DescView {
             present: [false; 6],
-            handles: [None; 6],
+            handles: [const { None }; 6],
         };
         for name in [
             b"enumerable".as_slice(),
@@ -359,12 +304,7 @@ pub(crate) unsafe fn decode_property_descriptor<'scope>(
                 name.as_ptr(),
                 name.len() as u32,
             ));
-            let key_value = || {
-                f64::from_bits(
-                    key.with_mut_ptr(|key_ptr| crate::JSValue::string_ptr(key_ptr))
-                        .bits(),
-                )
-            };
+            let key_value = || f64::from_bits(key.with_mut_ptr(crate::JSValue::string_ptr).bits());
             if crate::object::js_object_has_property(descriptor.get_nanbox_f64(), key_value())
                 .to_bits()
                 != crate::value::TAG_TRUE
@@ -432,7 +372,7 @@ pub(crate) unsafe fn decode_own_descriptor_result<'scope>(
 ) -> DescView<'scope> {
     let mut view = DescView {
         present: [false; 6],
-        handles: [None; 6],
+        handles: [const { None }; 6],
     };
     for name in [
         b"enumerable".as_slice(),
@@ -555,10 +495,10 @@ pub(super) unsafe fn object_prototype_has_desc_field() -> bool {
     let mut sso = [0u8; crate::value::SHORT_STRING_MAX_LEN];
     for i in 0..key_count.min(slot_len) {
         let stored = crate::value::JSValue::from_bits((*slots.add(i)).to_bits());
-        if let Some(b) = crate::string::js_string_key_bytes(stored, &mut sso) {
-            if desc_field_index(b).is_some() {
-                return true;
-            }
+        if let Some(b) = crate::string::js_string_key_bytes(stored, &mut sso)
+            && desc_field_index(b).is_some()
+        {
+            return true;
         }
     }
     false
@@ -581,7 +521,7 @@ pub(crate) unsafe fn try_decode_descriptor<'scope>(
 
     let mut view = DescView {
         present: [false; 6],
-        handles: [None; 6],
+        handles: [const { None }; 6],
     };
     let keys_view = crate::object::object_keys(obj);
     let keys = keys_view.arr();
@@ -595,17 +535,17 @@ pub(crate) unsafe fn try_decode_descriptor<'scope>(
         let mut sso = [0u8; crate::value::SHORT_STRING_MAX_LEN];
         for i in 0..key_count.min(slot_len) {
             let stored = crate::value::JSValue::from_bits((*slots.add(i)).to_bits());
-            if let Some(b) = crate::string::js_string_key_bytes(stored, &mut sso) {
-                if let Some(fi) = desc_field_index(b) {
-                    if !view.present[fi] {
-                        view.present[fi] = true;
-                        // Root the field value: the caller reads it back long
-                        // after several allocating calls (#7963).
-                        view.handles[fi] = Some(scope.root_nanbox_u64(
-                            crate::object::js_object_get_key_field(obj, i as u32).bits(),
-                        ));
-                    }
-                }
+            if let Some(b) = crate::string::js_string_key_bytes(stored, &mut sso)
+                && let Some(fi) = desc_field_index(b)
+                && !view.present[fi]
+            {
+                view.present[fi] = true;
+                // Root the field value: the caller reads it back long
+                // after several allocating calls (#7963).
+                view.handles[fi] =
+                    Some(scope.root_nanbox_u64(
+                        crate::object::js_object_get_key_field(obj, i as u32).bits(),
+                    ));
             }
         }
     }
@@ -637,23 +577,22 @@ pub(crate) unsafe fn desc_has_field(descriptor_value: f64, name: &[u8]) -> bool 
     // dynamic props nor its `[[Prototype]]` (`Function.prototype`), so
     // `ToPropertyDescriptor` would miss an inherited `value`/`get`/… field.
     // Route closures through the closure-aware presence check.
-    if let Some(ptr) = closure_ptr_from_value(descriptor_value) {
-        if let Ok(key_str) = std::str::from_utf8(name) {
-            if super::super::has_own_helpers::closure_own_key_present(ptr, key_str) {
-                return true;
-            }
-            // Inherited from `Function.prototype` (and its own chain).
-            let fp = crate::object::builtin_prototype_value("Function");
-            if value_is_object_like(fp) {
-                let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-                let key_f64 = crate::value::JSValue::string_ptr(key).bits();
-                const TAG_TRUE: u64 = 0x7FFC_0000_0000_0004;
-                return crate::object::js_object_has_property(fp, f64::from_bits(key_f64))
-                    .to_bits()
-                    == TAG_TRUE;
-            }
-            return false;
+    if let Some(ptr) = closure_ptr_from_value(descriptor_value)
+        && let Ok(key_str) = std::str::from_utf8(name)
+    {
+        if super::super::has_own_helpers::closure_own_key_present(ptr, key_str) {
+            return true;
         }
+        // Inherited from `Function.prototype` (and its own chain).
+        let fp = crate::object::builtin_prototype_value("Function");
+        if value_is_object_like(fp) {
+            let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
+            let key_f64 = crate::value::JSValue::string_ptr(key).bits();
+            const TAG_TRUE: u64 = 0x7FFC_0000_0000_0004;
+            return crate::object::js_object_has_property(fp, f64::from_bits(key_f64)).to_bits()
+                == TAG_TRUE;
+        }
+        return false;
     }
     let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
     let key_f64 = crate::value::JSValue::string_ptr(key).bits();
@@ -662,27 +601,9 @@ pub(crate) unsafe fn desc_has_field(descriptor_value: f64, name: &[u8]) -> bool 
         == TAG_TRUE
 }
 
-/// If `value` is a closure (function object), return its heap pointer. Mirrors
-/// the closure-pointer recovery used elsewhere in `js_object_define_property`:
-/// closures arrive either NaN-boxed with `POINTER_TAG` (function-local) or as a
-/// raw in-range I64 (module-level), and `is_closure_ptr` confirms the magic.
+/// If `value` is a closure (function object), return its heap pointer.
 pub(crate) unsafe fn closure_ptr_from_value(value: f64) -> Option<usize> {
-    let jv = crate::value::JSValue::from_bits(value.to_bits());
-    let raw = if jv.is_pointer() {
-        jv.as_pointer::<u8>() as usize
-    } else {
-        let bits = value.to_bits();
-        // #10694: a raw word must be allocator-owned before the brand read.
-        if bits != 0
-            && bits <= 0x0000_FFFF_FFFF_FFFF
-            && bits > 0x10000
-            && crate::buffer::header_is_owned(bits as usize)
-        {
-            bits as usize
-        } else {
-            0
-        }
-    };
+    let raw = crate::value::addr_class::object_ref_addr(value);
     if raw >= 0x10000 && crate::closure::is_closure_ptr(raw) {
         Some(raw)
     } else {
@@ -697,20 +618,20 @@ pub(crate) unsafe fn closure_ptr_from_value(value: f64) -> Option<usize> {
 /// `[[Get]]` for the descriptor's `value`/`get`/`set`/attribute fields. Returns
 /// `undefined` when the field is absent.
 pub(crate) unsafe fn desc_read_field(descriptor_value: f64, name: &[u8]) -> crate::value::JSValue {
-    if let Some(ptr) = closure_ptr_from_value(descriptor_value) {
-        if let Ok(key_str) = std::str::from_utf8(name) {
-            if super::super::has_own_helpers::closure_own_key_present(ptr, key_str) {
-                let v = crate::closure::closure_get_dynamic_prop(ptr, key_str);
-                return crate::value::JSValue::from_bits(v.to_bits());
-            }
-            let fp = crate::object::builtin_prototype_value("Function");
-            let fp_ptr = extract_obj_ptr(fp);
-            if !fp_ptr.is_null() {
-                let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-                return js_object_get_field_by_name(fp_ptr as *const ObjectHeader, key);
-            }
-            return crate::value::JSValue::from_bits(crate::value::TAG_UNDEFINED);
+    if let Some(ptr) = closure_ptr_from_value(descriptor_value)
+        && let Ok(key_str) = std::str::from_utf8(name)
+    {
+        if super::super::has_own_helpers::closure_own_key_present(ptr, key_str) {
+            let v = crate::closure::closure_get_dynamic_prop(ptr, key_str);
+            return crate::value::JSValue::from_bits(v.to_bits());
         }
+        let fp = crate::object::builtin_prototype_value("Function");
+        let fp_ptr = extract_obj_ptr(fp);
+        if !fp_ptr.is_null() {
+            let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
+            return js_object_get_field_by_name(fp_ptr as *const ObjectHeader, key);
+        }
+        return crate::value::JSValue::from_bits(crate::value::TAG_UNDEFINED);
     }
     // The descriptor may be ANY object — a Date, array, RegExp, boxed
     // primitive, typed array, class instance — not just a plain `ObjectHeader`.
@@ -751,7 +672,7 @@ pub(crate) unsafe fn desc_read_field(descriptor_value: f64, name: &[u8]) -> crat
 pub(crate) unsafe fn enforce_define_property_invariants(
     obj: *mut ObjectHeader,
     key: *const crate::StringHeader,
-    key_name: &str,
+    key_name: &[u8],
     descriptor: &DescView<'_>,
 ) -> bool {
     if obj.is_null() || (obj as usize) <= 0x10000 {
@@ -773,7 +694,7 @@ pub(crate) unsafe fn enforce_define_property_invariants(
     // descriptor side table: no entry ⇒ the default `{configurable: true}`
     // applies ⇒ any redefinition is permitted. Frozen/sealed objects and
     // explicit `{configurable: false}` defines both populate the table.
-    let Some(attrs) = get_property_attrs(obj as usize, key_name) else {
+    let Some(attrs) = super::super::get_property_attrs_bytes(obj as usize, key_name) else {
         return true;
     };
     if attrs.configurable() {
@@ -781,7 +702,7 @@ pub(crate) unsafe fn enforce_define_property_invariants(
     }
 
     // --- ValidateAndApplyPropertyDescriptor: current is non-configurable. ---
-    let cur_accessor = get_accessor_descriptor(obj as usize, key_name);
+    let cur_accessor = super::super::get_accessor_descriptor_bytes(obj as usize, key_name);
     let cur_value = if cur_accessor.is_none() {
         f64::from_bits(js_object_get_field_by_name(obj as *const ObjectHeader, key).bits())
     } else {
@@ -829,10 +750,10 @@ pub(crate) unsafe fn nonconfigurable_redefine_allowed(
     if read_bool(b"configurable") == Some(true) {
         return false;
     }
-    if let Some(want_enum) = read_bool(b"enumerable") {
-        if want_enum != cur_attrs.enumerable() {
-            return false;
-        }
+    if let Some(want_enum) = read_bool(b"enumerable")
+        && want_enum != cur_attrs.enumerable()
+    {
+        return false;
     }
 
     // A generic descriptor (only enumerable/configurable) imposes no further
@@ -984,42 +905,31 @@ pub(crate) unsafe fn define_property_force_store_value(
     let keys_view = crate::object::object_keys(obj);
     let keys = keys_view.arr();
     if !keys.is_null() {
-        let count = (keys_view.count() as usize) as usize;
-        let (slots, slot_len) = keys_view.dense_slots();
-        for i in 0..count.min(slot_len) {
-            let stored = JSValue::from_bits((*slots.add(i)).to_bits());
-            if crate::string::js_string_key_matches(stored, key_str)
-                && !crate::object::key_attrs::entry_is_private(
-                    crate::object::key_attrs::keys_entry(keys, i as u32),
-                )
-            {
-                let i = crate::object::key_attrs::key_storage_slot(keys, i as u32) as usize;
-                let inline_limit = crate::object::object_inline_capacity(obj) as usize;
-                let current = if i < inline_limit {
-                    crate::object::js_object_get_field(obj, i as u32).bits()
-                } else {
-                    crate::object::overflow_get(obj as usize, i).unwrap_or(0)
-                };
-                if crate::object::arguments_store_through_cell(
+        // Neither the lookup nor the reads below allocate on the GC heap, so
+        // `keys` stays current through the store.
+        let position = crate::object::keys_find_property_slot_by_key_ptr(
+            keys_view,
+            keys_view.count(),
+            key_str,
+        );
+        if let Some(i) = position {
+            // By key position, never by slot number: with an ordered
+            // overflow `keys` is its table, whose entry order is the key
+            // order and not the slot order.
+            let current = crate::object::field_get_set::js_object_get_key_field(obj, i).bits();
+            if crate::object::arguments_store_through_cell(
+                obj,
+                current,
+                value_handle.get_nanbox_f64(),
+            ) {
+                // A mapped arguments key keeps its cell.
+            } else {
+                crate::object::field_get_set::store_object_key_field(
                     obj,
-                    current,
-                    value_handle.get_nanbox_f64(),
-                ) {
-                    // A mapped arguments key keeps its cell.
-                } else if i < inline_limit {
-                    js_object_set_field(
-                        obj,
-                        i as u32,
-                        JSValue::from_bits(value_handle.get_nanbox_f64().to_bits()),
-                    );
-                } else {
-                    crate::object::overflow_set(
-                        obj as usize,
-                        i,
-                        value_handle.get_nanbox_f64().to_bits(),
-                    );
-                }
-                break;
+                    keys,
+                    i,
+                    JSValue::from_bits(value_handle.get_nanbox_f64().to_bits()),
+                );
             }
         }
     }

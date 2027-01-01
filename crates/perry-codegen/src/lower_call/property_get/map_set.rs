@@ -27,7 +27,7 @@ use anyhow::Result;
 use perry_hir::Expr;
 
 use crate::expr::{
-    lower_expr, nanbox_pointer_inline, unbox_collection_receiver, unbox_to_i64, FnCtx,
+    FnCtx, lower_expr, nanbox_pointer_inline, unbox_collection_receiver, unbox_to_i64,
 };
 use crate::nanbox::double_literal;
 use crate::rooting;
@@ -41,7 +41,7 @@ pub(crate) fn try_lower_certified_map(
     callee: &Expr,
     args: &[Expr],
 ) -> Result<Option<String>> {
-    use perry_hir::folded_call::{direct_map_call, Site, SITE_DIRECT_MAP, SITE_MAP};
+    use perry_hir::folded_call::{SITE_DIRECT_MAP, SITE_MAP, Site, direct_map_call};
     let Expr::PropertyGet {
         object,
         property,
@@ -66,6 +66,7 @@ pub(crate) fn try_lower_certified_map(
     debug_assert!(flags & SITE_MAP != 0 && ctx.wpfacts.native_member_calls.contains(byte_offset));
     let operands: Vec<_> = std::iter::once(object.as_ref()).chain(args).collect();
     rooting::with_operands_rooted(ctx, &operands, |ctx, vals| {
+        crate::verify_facts::builtin_method(ctx, &vals[0], property);
         let blk = ctx.block();
         let map = unbox_to_i64(blk, &vals[0]);
         // `SITE_MAP`: every receiver value is a realm-born Map.
@@ -267,29 +268,6 @@ pub(crate) fn try_lower_map_set_methods(
             // Receivers like `new Map(...).values()`,
             // `this.field.values()`, `obj.field.values()` come
             // through the generic call path and need codegen-time
-            // dispatch — pre-fix they fell off the bottom of the
-            // method-dispatch tower and silently returned
-            // `undefined`. The runtime returns a real Array; we
-            // NaN-box-pointer the result for downstream
-            // `.length` / `forEach` / `Array.from` use.
-            // #2856: a value-level `.entries()`/`.keys()`/`.values()` call
-            // returns a real iterator OBJECT (`.next()`-bearing, not an
-            // Array). The eager Array materializers (`js_map_entries` etc.)
-            // are still used by the for-of/spread fast paths via the
-            // `Expr::MapEntries`/etc HIR variants.
-            "entries" | "keys" | "values" if args.is_empty() => {
-                let m_box = lower_expr(ctx, object)?;
-                let m_handle = unbox_collection_receiver(ctx, &m_box, property);
-                let blk = ctx.block();
-                let runtime_fn = match property {
-                    "entries" => "js_map_entries_iter_obj",
-                    "keys" => "js_map_keys_iter_obj",
-                    "values" => "js_map_values_iter_obj",
-                    _ => unreachable!(),
-                };
-                let result = blk.call(I64, runtime_fn, &[(I64, &m_handle)]);
-                return Ok(Some(crate::expr::nanbox_pointer_inline_pub(blk, &result)));
-            }
             _ => {}
         }
     }
@@ -352,23 +330,6 @@ pub(crate) fn try_lower_map_set_methods(
             // Perry's `js_set_to_array` returns a real Array of
             // the Set's elements — sufficient for the common
             // `Array.from(s.values())` / `for-of s.values()` /
-            // spread shapes. The HIR-level fold at expr_call.rs only fires for `Expr::Ident`
-            // receivers, so `new Set([1]).values()` needs this arm.
-            // #2856: value-level Set iterator methods return real iterator
-            // objects; for Sets `entries` yields `[v, v]` pairs.
-            "values" | "keys" | "entries" if args.is_empty() => {
-                let s_box = lower_expr(ctx, object)?;
-                let s_handle = unbox_collection_receiver(ctx, &s_box, property);
-                let blk = ctx.block();
-                let runtime_fn = match property {
-                    "values" => "js_set_values_iter_obj",
-                    "keys" => "js_set_keys_iter_obj",
-                    "entries" => "js_set_entries_iter_obj",
-                    _ => unreachable!(),
-                };
-                let result = blk.call(I64, runtime_fn, &[(I64, &s_handle)]);
-                return Ok(Some(crate::expr::nanbox_pointer_inline_pub(blk, &result)));
-            }
             _ => {}
         }
     }
@@ -467,7 +428,7 @@ pub(crate) fn try_lower_collection_foreach(
                 });
                 {
                     let blk = ctx.block();
-                    let p_handle = unbox_to_i64(blk, &p_box);
+                    let p_handle = crate::expr::unbox_pointer_or_null(blk, &p_box);
                     blk.call_void(
                         "js_url_search_params_for_each",
                         &[(I64, &p_handle), (DOUBLE, &cb_box), (DOUBLE, &this_arg)],

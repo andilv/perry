@@ -52,11 +52,7 @@ pub extern "C" fn js_zlib_resolve_level(opts: f64) -> i32 {
         crate::fs::validate::throw_range_error_with_code(&message);
     }
 
-    if level < 0 {
-        DEFAULT_LEVEL
-    } else {
-        level
-    }
+    if level < 0 { DEFAULT_LEVEL } else { level }
 }
 
 /// Validate the `level`/`strategy` arguments to a zlib stream's
@@ -108,11 +104,7 @@ pub extern "C" fn js_zlib_validate_params(level: f64, strategy: f64) -> i32 {
         crate::fs::validate::throw_range_error_with_code(&message);
     }
 
-    if level_i < 0 {
-        DEFAULT_LEVEL
-    } else {
-        level_i
-    }
+    if level_i < 0 { DEFAULT_LEVEL } else { level_i }
 }
 
 /// Read an options-object field by name as a raw NaN-boxed `f64`. Returns the
@@ -692,23 +684,8 @@ static KEEP_JS_ZLIB_GZIP_TRANSFORM_OPTIONS: extern "C" fn(f64, i32) -> f64 =
 #[unsafe(no_mangle)]
 pub extern "C" fn js_zlib_validate_buffer_arg(data_bits: i64) {
     let value = f64::from_bits(data_bits as u64);
-    let jv = crate::value::JSValue::from_bits(value.to_bits());
-    if jv.is_any_string() {
+    if !crate::validators::is_key(value) && is_zlib_input(value) {
         return;
-    }
-    // Buffer / TypedArray / DataView / ArrayBuffer all live behind a heap
-    // pointer; recover the raw address (pointer/string-tagged values mask off
-    // the tag, a bare small pointer is used as-is) and probe the registries.
-    // #10694: the probes below read the cell's header, so a raw (top16 == 0)
-    // word must be one the allocator owns; `object_ref_addr` vouches for it.
-    let raw = crate::value::addr_class::object_ref_addr(value);
-    if raw >= 0x1000 {
-        if crate::typedarray_hook_slots::lookup_typed_array_kind(raw).is_some() {
-            return;
-        }
-        if crate::buffer::is_registered_buffer(raw) {
-            return;
-        }
     }
     let received = crate::fs::validate::describe_received(value);
     let message = format!(
@@ -717,14 +694,29 @@ pub extern "C" fn js_zlib_validate_buffer_arg(data_bits: i64) {
     crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE");
 }
 
+fn is_zlib_input(value: f64) -> bool {
+    if crate::value::JSValue::from_bits(value.to_bits()).is_any_string() {
+        return true;
+    }
+    // Buffer / TypedArray / DataView / ArrayBuffer all live behind a heap
+    // pointer; recover the raw address (pointer/string-tagged values mask off
+    // the tag, a bare small pointer is used as-is) and probe the registries.
+    // #10694: the probes below read the cell's header, so a raw (top16 == 0)
+    // word must be one the allocator owns; `object_ref_addr` vouches for it.
+    let raw = crate::value::addr_class::object_ref_addr(value);
+    raw >= 0x1000
+        && (crate::typedarray_hook_slots::lookup_typed_array_kind(raw).is_some()
+            || crate::buffer::is_registered_buffer(raw))
+}
+
 /// Validate CRC32's data before its optional uint32 seed, without copying data.
 /// Unlike the other codecs, CRC32 accepts views but not an ArrayBuffer itself.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_zlib_validate_crc32_args(data: f64, seed: f64) -> u32 {
     // CRC32 accepts public view brands, not every BufferHeader storage cell.
-    if !crate::value::JSValue::from_bits(data.to_bits()).is_any_string()
-        && crate::object::view_brand::view_brand(data).is_none()
-    {
+    let is_data = crate::value::JSValue::from_bits(data.to_bits()).is_any_string()
+        || crate::object::view_brand::view_brand(data).is_some();
+    if !is_data || crate::validators::is_key(data) {
         crate::validators::throw_invalid_arg_type(
             "data",
             "of type string or an instance of Buffer, TypedArray, or DataView",
@@ -863,10 +855,7 @@ static KEEP_JS_ZLIB_STREAM_ERROR: unsafe extern "C" fn(*const u8, usize, i32) ->
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_zlib_is_callback(value: f64) -> i32 {
-    let addr = crate::value::addr_class::object_ref_addr(value);
-    (crate::value::addr_class::is_above_handle_band(addr)
-        && !crate::closure::get_valid_func_ptr(addr as *const crate::closure::ClosureHeader)
-            .is_null()) as i32
+    i32::from(!crate::closure::extract_closure_ptr(value).is_null())
 }
 #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)]

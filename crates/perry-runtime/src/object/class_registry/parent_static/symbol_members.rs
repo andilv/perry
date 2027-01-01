@@ -1,4 +1,5 @@
 use super::*;
+use crate::object::native_module::MethodBody;
 
 /// ClassBody symbol members are ordinary properties of their actual holder.
 pub(crate) fn class_has_own_symbol_member(class_id: u32, sym_key: usize, is_static: bool) -> bool {
@@ -41,17 +42,18 @@ pub(crate) fn class_has_symbol_member_in_chain(
 
 /// Install a method on the prototype that owns this class evaluation. The
 /// callable retains its evaluation home; [[Get]] and [[Call]] read the shape.
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn install_symbol_method(
     proto: *mut ObjectHeader,
     class_id: u32,
     owner: f64,
     key: f64,
-    body: usize,
-    params: u32,
-    synthetic: bool,
-    rest: bool,
-    entry: usize,
+    MethodBody {
+        body,
+        params,
+        synthetic,
+        rest,
+        entry,
+    }: MethodBody,
 ) {
     let scope = crate::gc::RuntimeHandleScope::new();
     let proto = scope.root_raw_mut_ptr(proto);
@@ -66,7 +68,16 @@ pub(crate) unsafe fn install_symbol_method(
     };
     let method = scope.root_nanbox_f64(
         crate::object::native_module::class_method_declaration_value(
-            home, &name, body, params, synthetic, rest, entry, true,
+            home,
+            &name,
+            MethodBody {
+                body,
+                params,
+                synthetic,
+                rest,
+                entry,
+            },
+            true,
         ),
     );
     crate::symbol::define_symbol_data_property(
@@ -105,18 +116,35 @@ pub(crate) unsafe fn install_symbol_accessor(
         crate::symbol::symbol_accessor_descriptor_bits(addr, sym).unwrap_or((0, 0));
     let get = scope.root_nanbox_u64(have_get);
     let set = scope.root_nanbox_u64(have_set);
+    let home = |raw| {
+        if is_static {
+            Some(target.get_nanbox_f64())
+        } else {
+            borrowed_method::accessor_home(class_id, raw, target.get_nanbox_f64())
+        }
+    };
     let get = if raw_get == 0 {
         get
     } else {
         scope.root_nanbox_f64(super::super::class_accessor_function_value(
-            raw_get, false, is_static, &name, None,
+            raw_get,
+            false,
+            is_static,
+            &name,
+            None,
+            home(raw_get),
         ))
     };
     let set = if raw_set == 0 {
         set
     } else {
         scope.root_nanbox_f64(super::super::class_accessor_function_value(
-            raw_set, true, is_static, &name, None,
+            raw_set,
+            true,
+            is_static,
+            &name,
+            None,
+            home(raw_set),
         ))
     };
     if is_static {
@@ -175,11 +203,13 @@ pub(crate) fn install_prototype_symbol_member(
                     class_id,
                     owner.get_nanbox_f64(),
                     key,
-                    member.code as usize,
-                    member.param_count,
-                    member.has_synthetic_arguments(),
-                    member.has_rest(),
-                    member.entry as usize,
+                    MethodBody {
+                        body: member.code as usize,
+                        params: member.param_count,
+                        synthetic: member.has_synthetic_arguments(),
+                        rest: member.has_rest(),
+                        entry: member.entry as usize,
+                    },
                 )
             });
         } else if member.is_accessor() {

@@ -1,11 +1,6 @@
 use super::*;
 
-use crate::value::{js_nanbox_pointer, JSValue};
-
-#[unsafe(no_mangle)]
-pub extern "C" fn js_dns_noop(_args: i64) -> f64 {
-    undefined_value()
-}
+use crate::value::JSValue;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_dns_lookup(args: i64) -> f64 {
@@ -33,13 +28,21 @@ pub extern "C" fn js_dns_lookup(args: i64) -> f64 {
     };
     let callback_args = match lookup_callback_values(&hostname, options) {
         Ok(values) => values,
-        Err(error) => vec![error.value()],
+        Err(error) => [error.value()][..].into(),
     };
-    queue_callback(
-        callback_handle.get_nanbox_f64(),
-        &callback_args,
-        "GETADDRINFOREQWRAP",
-    );
+    let callback = callback_handle.get_nanbox_f64();
+    if crate::net_validate::classify_ip(&hostname) != 0 {
+        // Node answers an address without a request object.
+        if let Some(callback) = closure_ptr_from_value(callback) {
+            crate::timer::schedule_native_callback(
+                callback as i64,
+                &callback_args,
+                "GETADDRINFOREQWRAP",
+            );
+        }
+    } else {
+        queue_callback(callback, &callback_args, "GETADDRINFOREQWRAP");
+    }
     undefined_value()
 }
 
@@ -62,9 +65,11 @@ pub extern "C" fn js_dns_lookup_service(args: i64) -> f64 {
     if !is_callable_value(callback_value) {
         throw_error_value(invalid_callback_error(callback_value));
     }
-    let callback_args = match lookup_service_result(&address, port) {
-        Ok((hostname, service)) => vec![null_value(), str_value(&hostname), str_value(&service)],
-        Err(error) => vec![error.value()],
+    let callback_args: crate::gc::HeldValues = match lookup_service_result(&address, port) {
+        Ok((hostname, service)) => {
+            [null_value(), str_value(&hostname), str_value(&service)][..].into()
+        }
+        Err(error) => [error.value()][..].into(),
     };
     queue_callback(callback_value, &callback_args, "GETNAMEINFOREQWRAP");
     undefined_value()
@@ -143,12 +148,6 @@ pub extern "C" fn js_dns_resolve_txt(args: i64) -> f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn js_dns_reverse(args: i64) -> f64 {
     dns_callback_reverse(args)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn js_dns_promises_noop(_args: i64) -> f64 {
-    let promise = crate::promise::js_promise_resolved(undefined_value());
-    js_nanbox_pointer(promise as i64)
 }
 
 #[unsafe(no_mangle)]
@@ -453,7 +452,7 @@ pub extern "C" fn js_dns_promises_lookup(args: i64) -> f64 {
     let hostname = match js_string_to_rust(hostname_value) {
         Some(hostname) if !hostname.is_empty() => hostname,
         Some(_) => {
-            return promise_rejected_value((invalid_hostname_value_error(hostname_value)).value())
+            return promise_rejected_value((invalid_hostname_value_error(hostname_value)).value());
         }
         None if hostname_js.is_undefined() || hostname_js.is_null() => {
             return promise_rejected_value((invalid_hostname_value_error(hostname_value)).value());

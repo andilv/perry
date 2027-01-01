@@ -30,7 +30,9 @@
 //! the EXPOSED set; consumers combine "not exposed" with their own binding
 //! proof (single immutable `let`, fresh construction).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+#[cfg(test)]
+use std::collections::BTreeSet;
+use std::collections::{HashMap, HashSet};
 
 use perry_hir::{BinaryOp, Expr, Module, Stmt};
 
@@ -48,6 +50,13 @@ pub(crate) struct BufferExposure {
     /// ([`stmt_may_expose`]): that statement runs before anything after it,
     /// and a loop around both is a statement that contains it.
     pub remote: HashSet<u32>,
+    /// Module bindings of a body with a top-level `await` that hold one fresh
+    /// typed array or buffer per store: declared once without an initializer,
+    /// and stored by one statement of the module body and by nothing else
+    /// ([`Scan::stored_once`]). `exposed` and `remote` judge them with the
+    /// storing body as their own body. They hold `undefined` until that store,
+    /// so a consumer needs its dominance, not only the binding.
+    pub stored_once: HashSet<u32>,
 }
 
 /// `native_member_calls`: the module's proven method sites
@@ -55,14 +64,17 @@ pub(crate) struct BufferExposure {
 /// keeps the buffer sealed: an unproven one may run a patched
 /// `Buffer.prototype` reader with the buffer as `this`.
 #[cfg(test)]
-pub(crate) fn buffer_exposure(hir: &Module, native_member_calls: &BTreeSet<u32>) -> BufferExposure {
+pub(crate) fn buffer_exposure(
+    hir: &Module,
+    native_member_calls: &dyn crate::read_log::AskedIds,
+) -> BufferExposure {
     buffer_exposure_with_keys(hir, native_member_calls, &BTreeSet::new())
 }
 
 pub(crate) fn buffer_exposure_with_keys(
     hir: &Module,
-    native_member_calls: &BTreeSet<u32>,
-    store_keys: &BTreeSet<u32>,
+    native_member_calls: &dyn crate::read_log::AskedIds,
+    store_keys: &dyn crate::read_log::AskedIds,
 ) -> BufferExposure {
     let mut scan = Scan {
         proven: Some(native_member_calls),
@@ -70,11 +82,17 @@ pub(crate) fn buffer_exposure_with_keys(
         ..Scan::default()
     };
     scan.walk_module(hir);
+    let stored_once = scan.stored_once();
     let never_string = never_string_locals(hir, &scan);
 
     let mut exposed = HashSet::new();
     let mut remote = HashSet::new();
-    let home = |id: u32| scan.let_home.get(&id).copied();
+    let home = |id: u32| {
+        stored_once
+            .get(&id)
+            .or_else(|| scan.let_home.get(&id))
+            .copied()
+    };
     let expose = |id: u32, body: u32, exposed: &mut HashSet<u32>, remote: &mut HashSet<u32>| {
         exposed.insert(id);
         if home(id) != Some(body) {
@@ -90,7 +108,12 @@ pub(crate) fn buffer_exposure_with_keys(
         }
     }
     let mut structural: HashSet<u32> = HashSet::new();
-    structural.extend(scan.assigned.iter().copied());
+    structural.extend(
+        scan.assigned
+            .iter()
+            .filter(|id| !stored_once.contains_key(*id))
+            .copied(),
+    );
     structural.extend(scan.opaque_bindings.iter().copied());
     structural.extend(scan.boxed.iter().copied());
     structural.extend(
@@ -108,10 +131,10 @@ pub(crate) fn buffer_exposure_with_keys(
         })
         .collect();
     for s in &hir.init {
-        if let Stmt::Let { id, name, .. } = s {
-            if exported.contains(name.as_str()) {
-                structural.insert(*id);
-            }
+        if let Stmt::Let { id, name, .. } = s
+            && exported.contains(name.as_str())
+        {
+            structural.insert(*id);
         }
     }
     exposed.extend(structural.iter().copied());
@@ -186,7 +209,11 @@ pub(crate) fn buffer_exposure_with_keys(
             expose(recv, body, &mut exposed, &mut remote);
         }
     }
-    BufferExposure { exposed, remote }
+    BufferExposure {
+        exposed,
+        remote,
+        stored_once: stored_once.into_keys().collect(),
+    }
 }
 
 /// Conservative per-statement probe for the late-exposed views of
@@ -196,15 +223,19 @@ pub(crate) fn buffer_exposure_with_keys(
 /// It flags every exposing use the module scan found (and more: a key or a
 /// call argument whose proof needs module facts counts as exposing here).
 #[cfg(test)]
-pub(crate) fn stmt_may_expose(stmt: &Stmt, id: u32, native_member_calls: &BTreeSet<u32>) -> bool {
+pub(crate) fn stmt_may_expose(
+    stmt: &Stmt,
+    id: u32,
+    native_member_calls: &dyn crate::read_log::AskedIds,
+) -> bool {
     stmt_may_expose_with_keys(stmt, id, native_member_calls, &BTreeSet::new())
 }
 
 pub(crate) fn stmt_may_expose_with_keys(
     stmt: &Stmt,
     id: u32,
-    native_member_calls: &BTreeSet<u32>,
-    store_keys: &BTreeSet<u32>,
+    native_member_calls: &dyn crate::read_log::AskedIds,
+    store_keys: &dyn crate::read_log::AskedIds,
 ) -> bool {
     let mut probe = Probe {
         id,
@@ -219,13 +250,13 @@ pub(crate) fn stmt_may_expose_with_keys(
 struct Probe<'p> {
     id: u32,
     found: bool,
-    proven: &'p BTreeSet<u32>,
-    store_keys: &'p BTreeSet<u32>,
+    proven: &'p dyn crate::read_log::AskedIds,
+    store_keys: &'p dyn crate::read_log::AskedIds,
 }
 
 /// A never-string key may still be `undefined` or a Boolean. A setter
 /// receives the view and can transfer its backing before the next access.
-fn interceptable_store(e: &Expr, proven: &BTreeSet<u32>) -> bool {
+fn interceptable_store(e: &Expr, proven: &dyn crate::read_log::AskedIds) -> bool {
     let (key, offset) = match e {
         Expr::IndexSet {
             index,
@@ -463,8 +494,8 @@ impl Probe<'_> {
 #[derive(Default)]
 struct Scan<'a> {
     /// The module's proven method sites (`buffer_exposure`).
-    proven: Option<&'a BTreeSet<u32>>,
-    store_keys: Option<&'a BTreeSet<u32>>,
+    proven: Option<&'a dyn crate::read_log::AskedIds>,
+    store_keys: Option<&'a dyn crate::read_log::AskedIds>,
     /// Writes without a whole-program proof. Decide after seeing every
     /// assignment and direct call in the module.
     stores: Vec<(u32, &'a Expr, u32)>,
@@ -493,6 +524,14 @@ struct Scan<'a> {
     call_args: Vec<(u32, u32, usize, u32)>,
     /// Reassigned locals (`LocalSet` / `GlobalSet` / `Update` / `with` fallback).
     assigned: HashSet<u32>,
+    /// Bindings with a declaration that has no initializer.
+    declared_empty: HashSet<u32>,
+    /// `(local, value, body)`: an assignment that is a statement of its own.
+    statement_stores: Vec<(u32, &'a Expr, u32)>,
+    /// The module body of a program with a top-level `await`: the function,
+    /// and the step closure that runs its states.
+    async_module: Option<u32>,
+    async_module_step: Option<u32>,
     /// Every value a local receives through a `let` initializer or assignment.
     writes: HashMap<u32, Vec<&'a Expr>>,
     /// Locals bound by something this scan cannot see the value of: closure,
@@ -532,6 +571,9 @@ impl<'a> Scan<'a> {
         for f in &hir.functions {
             let outer = self.enter_body();
             self.cur_fn = Some((f.id, self.body));
+            if hir.async_init_function == Some(f.id) {
+                self.async_module = Some(self.body);
+            }
             for p in &f.params {
                 if let Some(d) = &p.default {
                     self.walk_expr(d);
@@ -581,6 +623,49 @@ impl<'a> Scan<'a> {
         }
     }
 
+    /// The bindings whose only write is one statement of the module body that
+    /// stores a fresh typed array or buffer, with the body that stores it.
+    ///
+    /// `async_module::lift_bindings` turns the declaration `const v = init` of
+    /// a module with a top-level `await` into such a store. The module body
+    /// runs once and its step closure is never entered again while it runs, so
+    /// from the store to the end of its statement list the binding holds that
+    /// one array. A store in any other function has no such property: a
+    /// recursive call repeats it.
+    fn stored_once(&self) -> HashMap<u32, u32> {
+        let Some(step) = self.async_module_step else {
+            return HashMap::new();
+        };
+        let literal_number = |id: &u32| {
+            !self.opaque_bindings.contains(id)
+                && !self.boxed.contains(id)
+                && !self.updated.contains(id)
+                && self.writes.get(id).is_some_and(|values| {
+                    values
+                        .iter()
+                        .all(|v| matches!(v, Expr::Integer(_) | Expr::Number(_)))
+                })
+        };
+        let lengths: HashSet<u32> = self
+            .let_counts
+            .keys()
+            .copied()
+            .filter(literal_number)
+            .collect();
+        self.statement_stores
+            .iter()
+            .filter(|(id, value, body)| {
+                *body == step
+                    && self.declared_empty.contains(id)
+                    && self.let_counts.get(id) == Some(&1)
+                    && !self.updated.contains(id)
+                    && self.writes.get(id).is_some_and(|values| values.len() == 1)
+                    && super::hir_facts::is_fresh_buffer_store(value, &lengths)
+            })
+            .map(|&(id, _, body)| (id, body))
+            .collect()
+    }
+
     fn walk_stmts(&mut self, stmts: &'a [Stmt]) {
         let start = self.scope.len();
         for s in stmts {
@@ -619,13 +704,19 @@ impl<'a> Scan<'a> {
                     }
                     self.initialized.insert(*id);
                     self.scope.push(*id);
+                } else {
+                    self.declared_empty.insert(*id);
                 }
             }
+            Stmt::Expr(e @ Expr::LocalSet(id, value)) => {
+                self.statement_stores.push((*id, value, self.body));
+                self.walk_expr(e);
+            }
             Stmt::Return(Some(e), _) => {
-                if let Some((f, body)) = self.cur_fn {
-                    if body == self.body {
-                        self.returns.entry(f).or_default().push(e);
-                    }
+                if let Some((f, body)) = self.cur_fn
+                    && body == self.body
+                {
+                    self.returns.entry(f).or_default().push(e);
                 }
                 self.walk_expr(e);
             }
@@ -767,9 +858,7 @@ impl<'a> Scan<'a> {
                 self.walk_children(e);
             }
             Expr::WithSet { fallback, .. } => {
-                if let perry_hir::WithSetFallback::Local(id)
-                | perry_hir::WithSetFallback::SloppyImplicit(id) = fallback
-                {
+                if let perry_hir::WithSetFallback::Local(id) = fallback {
                     self.assigned.insert(*id);
                     self.opaque_bindings.insert(*id);
                 }
@@ -899,6 +988,17 @@ impl<'a> Scan<'a> {
             }
             Expr::Closure { params, body, .. } => {
                 let outer = self.enter_body();
+                if self.async_module == Some(outer)
+                    && matches!(
+                        body.first(),
+                        Some(Stmt::Let {
+                            init: Some(Expr::CurrentStepClosure),
+                            ..
+                        })
+                    )
+                {
+                    self.async_module_step = Some(self.body);
+                }
                 self.opaque_params(params);
                 self.walk_stmts(body);
                 // Other child expressions (parameter defaults again — harmless).
@@ -926,12 +1026,11 @@ fn number_key(e: &Expr, numbers: &Numbers<'_, '_>) -> bool {
         Expr::Integer(_) | Expr::Number(_) => true,
         Expr::LocalGet(id) | Expr::Update { id, .. } => numbers.ids.contains(id),
         Expr::Binary {
-            op: BinaryOp::Add,
-            left,
-            right,
-            ..
-        } => number_key(left, numbers) && number_key(right, numbers),
-        Expr::Binary { left, right, .. } => number_key(left, numbers) || number_key(right, numbers),
+            op: BinaryOp::Add, ..
+        } => perry_hir::walker::all_expr_children(e, |child| number_key(child, numbers)),
+        Expr::Binary { .. } => {
+            perry_hir::walker::any_expr_child(e, |child| number_key(child, numbers))
+        }
         Expr::IndexGet { object, index, .. } => match (object.as_ref(), index.as_ref()) {
             (Expr::LocalGet(view), Expr::Integer(i)) => numbers.in_bounds(*view, *i),
             _ => false,
@@ -1011,10 +1110,12 @@ impl Numbers<'_, '_> {
             return false;
         }
         let Some(
-            [Expr::TypedArrayNew {
-                kind,
-                arg: Some(len),
-            }],
+            [
+                Expr::TypedArrayNew {
+                    kind,
+                    arg: Some(len),
+                },
+            ],
         ) = self.scan.writes.get(&view).map(Vec::as_slice)
         else {
             return false;
@@ -1196,10 +1297,10 @@ fn never_string_locals(hir: &Module, scan: &Scan<'_>) -> NeverString {
         let mut drop = Vec::new();
         let mut drop_fns = Vec::new();
         for &f in &ns.returns {
-            if let Some(rs) = scan.returns.get(&f) {
-                if !rs.iter().all(|r| holds(r, &ns)) {
-                    drop_fns.push(f);
-                }
+            if let Some(rs) = scan.returns.get(&f)
+                && !rs.iter().all(|r| holds(r, &ns))
+            {
+                drop_fns.push(f);
             }
         }
         for id in &ns.locals {

@@ -91,6 +91,7 @@ fn pristine_method_tables(m: &crate::model::Model) -> bool {
 fn quiet_arrays(g: &Gen<'_>) -> std::collections::HashSet<(At, String)> {
     let m = &g.m;
     let copies = &g.copies;
+    let writes = crate::owner_writes::OwnerWrites::new(m);
     let mut sites = HashMap::new();
     for s in &g.read_sites {
         let key = &m.atoms[s.key as usize];
@@ -102,10 +103,11 @@ fn quiet_arrays(g: &Gen<'_>) -> std::collections::HashSet<(At, String)> {
                 let node = &m.nodes[n as usize];
                 !node.dropped()
                     && node.prim == 0
-                    && crate::quiet_sites::not_plain_arrays(m, n).is_none()
+                    && crate::quiet_sites::not_plain_arrays(&writes, n).is_none()
                     && node.pts.to_sorted().iter().all(|t| {
                         !m.hard.contains_key(t)
                             && !m.super_relink.contains(t)
+                            && m.birth_proto_kept(*t)
                             && m.tmpl_of(*t)
                                 .is_some_and(|tm| !m.record_arrays.contains_key(&tm))
                     })
@@ -156,12 +158,11 @@ fn visit(e: &Expr, f: &mut impl FnMut(&Expr)) {
         else_expr,
         ..
     } = e
+        && matches!(condition.as_ref(), Expr::NamespacePatched(_))
     {
-        if matches!(condition.as_ref(), Expr::NamespacePatched(_)) {
-            walker::walk_expr_children(then_expr, &mut |c| visit(c, f));
-            walker::walk_expr_children(else_expr, &mut |c| visit(c, f));
-            return;
-        }
+        walker::walk_expr_children(then_expr, &mut |c| visit(c, f));
+        walker::walk_expr_children(else_expr, &mut |c| visit(c, f));
+        return;
     }
     if let Expr::Closure { body, params, .. } = e {
         for p in params {
@@ -264,7 +265,7 @@ impl Calls {
 }
 
 pub(super) fn certify(pf: &mut ProgramFacts, g: &Gen<'_>, cfg: &crate::FactsConfig) {
-    use perry_hir::folded_call::{direct_map_call, Site, SITE_DIRECT_MAP, SITE_MAP};
+    use perry_hir::folded_call::{SITE_DIRECT_MAP, SITE_MAP, Site, direct_map_call};
     let args = arguments(g);
     let numeric_results = numeric_results(g);
     let mut strings = std::collections::BTreeSet::new();
@@ -386,8 +387,7 @@ pub(super) fn certify(pf: &mut ProgramFacts, g: &Gen<'_>, cfg: &crate::FactsConf
                         args: fast_args,
                         ..
                     } | Expr::RegionCall { callee: fast_callee, args: fast_args, .. } = fast
-                    {
-                        if perry_hir::method_call::console_method(fast_callee) == Some("log")
+                        && perry_hir::method_call::console_method(fast_callee) == Some("log")
                             && property == "log"
                             && fast_args.len() == arity
                             && matches!(call, Expr::Call { args, .. } | Expr::RegionCall { args, .. } if fast_args.iter().zip(args)
@@ -395,16 +395,13 @@ pub(super) fn certify(pf: &mut ProgramFacts, g: &Gen<'_>, cfg: &crate::FactsConf
                         {
                             return a.is_empty() || (no_subscribers && a.as_slice() == [prim::STR]);
                         }
-                    }
                     namespace.is_some_and(|ns| {
-                        if ns == "Math" && property == "abs" && arity == 1 {
-                            if let Expr::MathAbs(x) = fast {
-                                if matches!(x.as_ref(), Expr::Call {byte_offset, byte_end, ..}
+                        if ns == "Math" && property == "abs" && arity == 1
+                            && let Expr::MathAbs(x) = fast
+                                && matches!(x.as_ref(), Expr::Call {byte_offset, byte_end, ..}
                                     if numeric_results.contains(&(mi as u32, *byte_offset, *byte_end))) {
                                     return true;
                                 }
-                            }
-                        }
                         namespace_fast(
                             ns,
                             property,
@@ -456,14 +453,13 @@ pub(super) fn certify(pf: &mut ProgramFacts, g: &Gen<'_>, cfg: &crate::FactsConf
         }
     }
     for ((mi, offset), key) in arrays {
-        if certified.get(&((mi, offset), key.clone())) == Some(&true) {
-            if let Some((_, _, flags)) = pf.bindings[mi as usize]
+        if certified.get(&((mi, offset), key.clone())) == Some(&true)
+            && let Some((_, _, flags)) = pf.bindings[mi as usize]
                 .method_sites
                 .iter_mut()
                 .find(|(site, k, _)| *site == Site::Callee(offset) && *k == key)
-            {
-                *flags |= perry_hir::folded_call::SITE_DIRECT_ARRAY;
-            }
+        {
+            *flags |= perry_hir::folded_call::SITE_DIRECT_ARRAY;
         }
     }
     for ((mi, offset), key) in maps {

@@ -65,7 +65,7 @@ use crate::types::{I1, I32, I64, PTR};
 ///
 /// This block mirrors `perry_runtime::gc::roots::SHADOW_STATE_*`. `perry-codegen`
 /// deliberately does not depend on `perry-runtime`, so the two copies are
-/// pinned together by `perry`'s `shadow_layout_contract` test, which does
+/// pinned together by `perry-runtime-contract-tests`' `shadow_layout_contract` test, which does
 /// depend on both and fails if either moves.
 pub const SHADOW_STATE_PTR_OFFSET: u64 = 0;
 /// Byte offset of `ShadowStackState::len`.
@@ -287,6 +287,7 @@ mod tests {
                 default: None,
                 decorators: Vec::new(),
                 is_rest: false,
+                optional: false,
                 arguments_object: None,
             }],
             return_type: Type::Any,
@@ -365,10 +366,9 @@ mod tests {
             if line.contains("getelementptr inbounds i8, ptr %")
                 && line.trim_end().ends_with(|c: char| c.is_ascii_digit())
                 && line.contains(", i64 %")
+                && let Some(name) = line.trim().split(" = ").next()
             {
-                if let Some(name) = line.trim().split(" = ").next() {
-                    return name.trim_start_matches('%').to_string();
-                }
+                return name.trim_start_matches('%').to_string();
             }
         }
         panic!("no entry-address getelementptr in store block:\n{blk}");

@@ -34,7 +34,7 @@
 //! the remaining per-LINE formatting; the `instructions=` counter logged per
 //! module is that migration's ratchet.
 
-use anyhow::{anyhow, Context as _, Result};
+use anyhow::{Context as _, Result, anyhow};
 use inkwell::context::Context;
 use inkwell::module::Module;
 
@@ -74,7 +74,7 @@ pub fn native_units_mode() -> NativeMode {
         // pass over module TEXT (`crate::debug_info`), which native
         // construction never materializes — keep debug builds on the text
         // transport.
-        Err(_) if std::env::var_os("PERRY_DEBUG_SYMBOLS").is_some() => NativeMode::Off,
+        Err(_) if perry_hir::compile_settings::get().debug_symbols => NativeMode::Off,
         Err(_) => NativeMode::Native,
         Ok(_) => NativeMode::Off,
     }
@@ -119,7 +119,7 @@ fn stream_functions<'ctx>(
         let header = synth_define_header(f, force_external);
         let mut stream = crate::dialect::FnStream::begin(context, module, metadata, &header)
             .map_err(|e| anyhow!("native IR construction failed in @{}: {:#}", f.name, e))?;
-        if f.personality.is_some() || f.stack_map_requested() {
+        if f.personality.is_some() || f.has_homes() {
             // Invoke-EH phi predecessors and precise-root lowering both need
             // whole-function analysis. The latter turns shadow-slot binds
             // into addrspace(1) roots before RS4GC; streaming the pre-lowered
@@ -159,10 +159,53 @@ enum FrozenItem {
     Text(String),
     Inst(crate::inst::LlInst),
 }
+enum FrozenLines {
+    /// The function's whole final text. One string: an entry and an
+    /// allocation per line are four times the size of the lines, and every
+    /// unit that waits for a worker holds its functions.
+    Text(String),
+    Items(Vec<FrozenItem>),
+}
+
+impl FrozenLines {
+    /// How many items [`Self::for_each`] visits.
+    fn len(&self) -> usize {
+        match self {
+            Self::Text(text) => body_lines(text).count(),
+            Self::Items(items) => items.len(),
+        }
+    }
+
+    /// Every item of the body, without the `define` line and the closing
+    /// brace.
+    fn for_each<E>(
+        &self,
+        mut visit: impl FnMut(crate::function::FinalItem<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        use crate::function::FinalItem as FI;
+        match self {
+            Self::Text(text) => body_lines(text).try_for_each(|line| visit(FI::Text(line))),
+            Self::Items(items) => items.iter().try_for_each(|item| {
+                visit(match item {
+                    FrozenItem::Label(s) => FI::Label(s),
+                    FrozenItem::Blank => FI::Blank,
+                    FrozenItem::Text(s) => FI::Text(s),
+                    FrozenItem::Inst(i) => FI::Inst(i),
+                })
+            }),
+        }
+    }
+}
+
+/// The lines between a function text's `define` line and its closing brace.
+fn body_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().skip(1).filter(|line| *line != "}")
+}
+
 struct FrozenFunction {
     name: String,
     header: String,
-    items: Vec<FrozenItem>,
+    body: FrozenLines,
 }
 struct FrozenUnit {
     skeleton: String,
@@ -171,36 +214,35 @@ struct FrozenUnit {
 }
 
 impl FrozenUnit {
-    /// Guard against unit-layout or lowering-order changes even when the
-    /// driver's full module cache identity matches. Hash the exact input, not
-    /// just the function names. Reuse one line buffer rather than materializing
-    /// a second whole-unit text representation.
-    fn fingerprint(&self, target: &str, args: &[String], native_roots: bool) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        target.hash(&mut hash);
-        args.hash(&mut hash);
-        native_roots.hash(&mut hash);
-        self.skeleton.hash(&mut hash);
+    /// Feed the exact input of the unit into its store key: every item as the
+    /// line the text transport would write. One line buffer is reused rather
+    /// than materializing a second whole-unit text representation.
+    fn feed(&self, mut field: impl FnMut(&[u8])) {
+        field(b"native");
+        field(self.skeleton.as_bytes());
         let mut line = String::new();
         for function in &self.functions {
-            function.name.hash(&mut hash);
-            function.header.hash(&mut hash);
-            function.items.len().hash(&mut hash);
-            for item in &function.items {
-                std::mem::discriminant(item).hash(&mut hash);
-                match item {
-                    FrozenItem::Label(text) | FrozenItem::Text(text) => text.hash(&mut hash),
-                    FrozenItem::Blank => {}
-                    FrozenItem::Inst(inst) => {
+            field(function.name.as_bytes());
+            field(function.header.as_bytes());
+            field(&(function.body.len() as u64).to_le_bytes());
+            let fed = function.body.for_each::<std::convert::Infallible>(|item| {
+                use crate::function::FinalItem as FI;
+                let (kind, text) = match item {
+                    FI::Label(text) => ("l", text),
+                    FI::Text(text) => ("t", text),
+                    FI::Blank => ("b", ""),
+                    FI::Inst(inst) => {
                         line.clear();
                         inst.render_into(&mut line);
-                        line.hash(&mut hash);
+                        ("i", line.as_str())
                     }
-                }
-            }
+                };
+                field(kind.as_bytes());
+                field(text.as_bytes());
+                Ok(())
+            });
+            let Ok(()) = fed;
         }
-        hash.finish()
     }
 }
 
@@ -241,18 +283,12 @@ fn freeze_function(
                 text.to_string(),
             )));
         }
-        let mut items = Vec::new();
-        if f.stack_map_requested() {
-            // `to_ir` is where precise roots are lowered. Freeze its body as
-            // owned lines so worker threads still receive an immutable payload
-            // and the module-scale text graph is never retained.
-            items.extend(
-                text.lines()
-                    .skip(1)
-                    .filter(|line| *line != "}")
-                    .map(|line| FrozenItem::Text(line.to_string())),
-            );
+        let body = if f.has_homes() {
+            // `to_ir` is where precise roots are lowered, so the payload is
+            // its text; the function's graph is not retained.
+            FrozenLines::Text(text.to_string())
         } else {
+            let mut items = Vec::new();
             f.for_each_final_item::<anyhow::Error>(&mut |item| {
                 use crate::function::FinalItem as FI;
                 items.push(match item {
@@ -263,13 +299,14 @@ fn freeze_function(
                 });
                 Ok(())
             })?;
-        }
+            FrozenLines::Items(items)
+        };
         Ok(FrozenBody::Constructed {
             declaration: crate::module::declare_line_for(&f),
             function: FrozenFunction {
                 name: f.name.clone(),
                 header: synth_define_header(&f, true),
-                items,
+                body,
             },
         })
     })();
@@ -342,17 +379,13 @@ fn freeze_unit(
     // `available_externally` bodies of other units' callees: the identical
     // final text, streamed as text items like a stack-map function's body.
     for copy in copies {
-        let mut lines = copy.text.lines();
-        let header = lines.next().unwrap_or_default().to_string();
+        let header = copy.text.lines().next().unwrap_or_default().to_string();
         skeleton.push_str(&copy.declaration);
         skeleton.push('\n');
         functions.push(FrozenFunction {
             name: copy.name,
             header,
-            items: lines
-                .filter(|line| *line != "}")
-                .map(|line| FrozenItem::Text(line.to_string()))
-                .collect(),
+            body: FrozenLines::Text(copy.text),
         });
     }
     Ok(FrozenUnit {
@@ -372,16 +405,9 @@ fn stream_frozen_functions<'ctx>(
     for f in funcs {
         let mut stream = crate::dialect::FnStream::begin(context, module, metadata, &f.header)
             .map_err(|e| anyhow!("native IR construction failed in @{}: {e:#}", f.name))?;
-        for item in &f.items {
-            use crate::function::FinalItem as FI;
-            let res = match item {
-                FrozenItem::Label(s) => stream.item(&FI::Label(s)),
-                FrozenItem::Blank => stream.item(&FI::Blank),
-                FrozenItem::Text(s) => stream.item(&FI::Text(s)),
-                FrozenItem::Inst(i) => stream.item(&FI::Inst(i)),
-            };
-            res.map_err(|e| dump_dialect_failure(&f, e))?;
-        }
+        f.body
+            .for_each(|item| stream.item(&item))
+            .map_err(|e| dump_dialect_failure(&f, e))?;
         let (t, r) = stream.finish().map_err(|e| dump_dialect_failure(&f, e))?;
         typed += t;
         raw += r;
@@ -401,23 +427,16 @@ fn dump_dialect_failure(f: &FrozenFunction, e: anyhow::Error) -> anyhow::Error {
         let mut buf = String::new();
         buf.push_str(&f.header);
         buf.push('\n');
-        for item in &f.items {
+        let _ = f.body.for_each::<std::convert::Infallible>(|item| {
+            use crate::function::FinalItem as FI;
             match item {
-                FrozenItem::Label(s) => {
-                    buf.push_str(s);
-                    buf.push('\n');
-                }
-                FrozenItem::Blank => buf.push('\n'),
-                FrozenItem::Text(s) => {
-                    buf.push_str(s);
-                    buf.push('\n');
-                }
-                FrozenItem::Inst(i) => {
-                    i.render_into(&mut buf);
-                    buf.push('\n');
-                }
+                FI::Label(s) | FI::Text(s) => buf.push_str(s),
+                FI::Blank => {}
+                FI::Inst(i) => i.render_into(&mut buf),
             }
-        }
+            buf.push('\n');
+            Ok(())
+        });
         let safe: String = f
             .name
             .chars()
@@ -491,20 +510,28 @@ fn compile_module_units_native_with_workers(
         let Some(name) = crate::module::global_symbol_name(definition) else {
             continue;
         };
-        if let Some(slot) = external_declarations.get_mut(name.trim_start_matches('@')) {
-            if let Some(declaration) = crate::module::external_decl_for_global(definition) {
-                *slot = declaration;
-            }
+        if let Some(slot) = external_declarations.get_mut(name.trim_start_matches('@'))
+            && let Some(declaration) = crate::module::external_decl_for_global(definition)
+        {
+            *slot = declaration;
         }
     }
     let external_declarations: Vec<_> = external_declarations.into_iter().collect();
+    let budget = crate::workers::current_budget();
+    let finishers = budget.as_ref().map_or(workers, |budget| {
+        crate::workers::text_finish_threads(
+            workers,
+            budget.memory(),
+            llmod.estimated_function_ir_bytes() as u64,
+        )
+    });
     let target_triple = llmod.target_triple.clone();
     let owned_module = std::mem::replace(llmod, LlModule::new(target_triple));
     // Every function is frozen as the unit layout renders it, and its
     // lowering-owned graph is released right there; what the units retain
     // until their worker takes them is the immutable payload alone.
     let mut parts: Vec<Option<crate::module::OwnedCodegenUnitPart<FrozenEntry>>> = owned_module
-        .into_codegen_unit_parts_with(n, workers, freeze_function)
+        .into_codegen_unit_parts_with(n, finishers, freeze_function)
         .into_iter()
         .map(Some)
         .collect();
@@ -513,11 +540,12 @@ fn compile_module_units_native_with_workers(
         std::env::var("PERRY_CODEGEN_PROGRESS").as_deref(),
         Ok("1" | "all")
     ) || unit_timings;
+    let phase_lines = crate::codegen::phase_lines();
     let unit_total = parts.len();
     // Root lowering was selected while the module was produced. Preserve that
     // exact backend choice across the worker boundary instead of re-reading
     // fresh thread-local defaults in each LLVM thread (#8070).
-    let native_roots = crate::codegen::helpers::native_stack_roots_enabled();
+    let scan_roots = crate::codegen::helpers::scan_roots();
     if show_progress {
         eprintln!(
             "[perry] codegen: {module_prefix}: {unit_total} codegen units frozen for worker threads"
@@ -530,29 +558,28 @@ fn compile_module_units_native_with_workers(
     // `LlModule::skeleton_ir`; cross-unit declarations with their actual
     // signatures already live in each part's filtered `pre`.
     let llvm_started = std::time::Instant::now();
-    let unit_cache = crate::unit_cache::UnitCache::current();
-    #[cfg(test)]
-    let test_budget = crate::inprocess::test_rs4gc_budget_cap();
+    let unit_store = crate::unit_cache::current();
     let compile_one = |i: usize, unit: FrozenUnit| -> Result<Vec<u8>> {
         let started = std::time::Instant::now();
-        let (effective_target, args) = crate::linker::native_plan_args(target, native_roots);
-        let checkpoint = unit_cache.as_ref().map(|cache| {
-            (
-                cache,
-                unit.fingerprint(&effective_target, &args, native_roots),
-            )
+        let (effective_target, args) = crate::linker::native_plan_args(target);
+        let stored = unit_store.as_ref().map(|store| {
+            let mut key = store.key(
+                &effective_target,
+                args.iter().map(String::as_str),
+                scan_roots,
+            );
+            unit.feed(|bytes| key.field(bytes));
+            store.entry(key)
         });
-        if let Some((cache, key)) = checkpoint {
-            if let Some(bytes) = cache.load(i, unit_total, key) {
-                if show_progress {
-                    eprintln!(
-                        "[perry] codegen: {module_prefix}: reused checkpoint for LLVM unit {}/{}",
-                        i + 1,
-                        unit_total
-                    );
-                }
-                return Ok(bytes);
+        if let Some(bytes) = stored.as_ref().and_then(|entry| entry.reuse()) {
+            if show_progress {
+                eprintln!(
+                    "[perry] codegen: {module_prefix}: reused object for LLVM unit {}/{}",
+                    i + 1,
+                    unit_total
+                );
             }
+            return Ok(bytes);
         }
         let FrozenUnit {
             skeleton,
@@ -577,13 +604,10 @@ fn compile_module_units_native_with_workers(
                 &module,
                 &effective_target,
                 &args,
-                native_roots,
+                scan_roots,
                 stats_out,
             )
         };
-        #[cfg(test)]
-        let optimized = crate::inprocess::with_inherited_test_rs4gc_budget(test_budget, optimize);
-        #[cfg(not(test))]
         let optimized = optimize();
         let unit_bytes = optimized.with_context(|| format!("unit {i}"))?;
         // Assembly finishing and partial linking need only the emitted bytes.
@@ -613,12 +637,10 @@ fn compile_module_units_native_with_workers(
                 stats.emit_secs,
             );
         }
-        let obj = crate::linker::finish_native_pieces(unit_bytes, &effective_target, &args)
+        let obj = crate::linker::finish_native_pieces(unit_bytes, &effective_target)
             .with_context(|| format!("unit {i}"))?;
-        if let Some((cache, key)) =
-            checkpoint.filter(|_| !crate::debug_units::names_retained_unit(&obj))
-        {
-            cache.store(i, unit_total, key, &obj);
+        if let Some(entry) = &stored {
+            entry.publish(&format!("{}/{unit_total}", i + 1), &obj)?;
         }
         log::debug!(
             "perry-codegen: native unit {i}: {} fns, {t} typed + {r} raw insts, {:.3}s",
@@ -628,47 +650,42 @@ fn compile_module_units_native_with_workers(
         Ok(obj)
     };
 
-    let jobs = workers.max(1).min(parts.len());
-    if show_progress {
-        let estimated_mib: f64 = parts
-            .iter()
-            .flatten()
-            .map(|part| {
-                (part.pre.len()
-                    + part.post.len()
-                    + part
-                        .funcs
-                        .iter()
-                        .map(|f| f.estimated_ir_bytes)
-                        .sum::<usize>()) as f64
-                    / 1_048_576.0
-            })
-            .sum::<f64>();
-        eprintln!(
-            "[perry] codegen: {module_prefix}: freeze/LLVM pipeline started: {unit_total} units, {jobs} workers, ~{estimated_mib:.1} MiB estimated IR"
-        );
-    }
     // Under a compile budget (`crate::workers`), the first worker runs on the
     // module job's own CPU slot; every other worker holds a slot and the
     // largest unit's memory estimate while it compiles a unit, and stops
     // waiting for one once every unit is claimed.
-    let budget = crate::workers::current_budget();
-    let extra_worker_memory = crate::workers::unit_memory_estimate(
-        parts
-            .iter()
-            .flatten()
-            .map(|part| {
-                (part.pre.len()
-                    + part.post.len()
-                    + part
-                        .funcs
-                        .iter()
-                        .map(|f| f.estimated_ir_bytes)
-                        .sum::<usize>()) as u64
-            })
-            .max()
-            .unwrap_or(0),
+    let part_bytes: Vec<u64> = parts
+        .iter()
+        .flatten()
+        .map(|part| {
+            let functions: usize = part.funcs.iter().map(|f| f.estimated_ir_bytes).sum();
+            (part.pre.len() + part.post.len() + functions) as u64
+        })
+        .collect();
+    let unit_memory =
+        crate::workers::unit_memory_estimate(part_bytes.iter().copied().max().unwrap_or(0));
+    let jobs = crate::workers::units_at_once(
+        workers,
+        parts.len(),
+        budget.as_ref().map_or(u64::MAX, |budget| budget.memory()),
+        unit_memory,
     );
+    // Between the units of a short compile the C library's heap gives back
+    // what LLVM freed; with memory to spare that is wasted time.
+    let memory_bound = jobs < workers.min(parts.len());
+    // The lowering's graph is gone: from here the module holds the units that
+    // are left and the one its own thread's slot compiles.
+    let mut waiting_bytes: u64 = part_bytes.iter().sum();
+    let mut charge = crate::workers::current_module_charge();
+    if let Some(charge) = &mut charge {
+        charge.set(waiting_bytes + unit_memory);
+    }
+    let estimated_mib = waiting_bytes as f64 / 1_048_576.0;
+    if show_progress {
+        eprintln!(
+            "[perry] codegen: {module_prefix}: freeze/LLVM pipeline started: {unit_total} units, {jobs} workers, ~{estimated_mib:.1} MiB estimated IR"
+        );
+    }
     let unclaimed_units = std::sync::atomic::AtomicUsize::new(parts.len());
     let memory_trace = crate::workers::memory_trace_enabled();
     let frozen = std::sync::atomic::AtomicUsize::new(0);
@@ -681,7 +698,7 @@ fn compile_module_units_native_with_workers(
     let (result_sender, result_receiver) =
         std::sync::mpsc::channel::<(usize, std::time::Duration, Result<Vec<u8>>)>();
     let receiver = std::sync::Mutex::new(receiver);
-    std::thread::scope(|scope| {
+    crate::workers::scope(|threads| {
         for worker_index in 0..jobs {
             let result_sender = result_sender.clone();
             let receiver = &receiver;
@@ -693,15 +710,16 @@ fn compile_module_units_native_with_workers(
             // (#8082) — Rust's default 2 MiB worker stack SIGBUSes on the
             // guard page mid-pass with no crash report. Reserve a deep stack;
             // it is address space, not resident memory, until touched.
-            std::thread::Builder::new()
+            let thread = std::thread::Builder::new()
                 .name(format!("perry-llvm-unit-{worker_index}"))
-                .stack_size(64 * 1024 * 1024)
-                .spawn_scoped(scope, move || loop {
+                .stack_size(64 * 1024 * 1024);
+            threads
+                .spawn(thread, move || loop {
                     let units_left =
                         || unclaimed_units.load(std::sync::atomic::Ordering::SeqCst) > 0;
                     let _grant = match budget {
                         Some(budget) if worker_index > 0 => {
-                            match budget.acquire_while(extra_worker_memory, units_left) {
+                            match budget.acquire_while(unit_memory, units_left) {
                                 Some(grant) => Some(grant),
                                 None => break,
                             }
@@ -760,7 +778,11 @@ fn compile_module_units_native_with_workers(
                         "[perry] codegen: {module_prefix}: unit {}/{unit_total}: {} fns, ~{:.1} MiB estimated IR, widest {} (~{:.1} MiB)",
                         i + 1,
                         part.funcs.len(),
-                        part.funcs.iter().map(|f| f.estimated_ir_bytes).sum::<usize>() as f64 / 1_048_576.0,
+                        part.funcs
+                            .iter()
+                            .map(|f| f.estimated_ir_bytes)
+                            .sum::<usize>() as f64
+                            / 1_048_576.0,
                         widest.name,
                         widest.estimated_ir_bytes as f64 / 1_048_576.0
                     );
@@ -772,7 +794,7 @@ fn compile_module_units_native_with_workers(
             }
 
             let done = frozen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if show_progress && (done == unit_total || done % report_step == 0) {
+            if show_progress && (done == unit_total || done.is_multiple_of(report_step)) {
                 let elapsed = freeze_started.elapsed().as_secs_f64();
                 let eta = elapsed * unit_total.saturating_sub(done) as f64 / done as f64;
                 eprintln!(
@@ -802,20 +824,34 @@ fn compile_module_units_native_with_workers(
         }
 
         let mut done = 0usize;
+        let mut slowest = (std::time::Duration::ZERO, 0);
         while done < unit_total && in_flight != 0 {
             let Ok((i, attempt_elapsed, out)) = result_receiver.recv() else {
                 break;
             };
-            if let Err(error) = &out {
-                if show_progress {
-                    eprintln!("[perry] codegen: {module_prefix}: LLVM unit {}/{} failed after {:.1}s: {error:#}",
-                        i + 1, unit_total, attempt_elapsed.as_secs_f64());
-                }
-            }
+            // The error itself, at once: the caller returns it only when every
+            // other unit has run.
+            let (outcome, error) = match &out {
+                Ok(_) => ("finished", String::new()),
+                Err(error) => ("FAILED", format!(": {error:#}")),
+            };
             slots[i] = Some(out);
             done += 1;
             in_flight -= 1;
-            if show_progress {
+            waiting_bytes -= part_bytes[i];
+            if memory_bound {
+                crate::workers::return_freed_c_heap();
+            }
+            if let Some(charge) = &mut charge {
+                charge.set(waiting_bytes + unit_memory);
+            }
+            crate::codegen::report_job(crate::codegen::JobProgress::Units {
+                done,
+                total: unit_total,
+            });
+            crate::codegen::note(|| format!("LLVM units {done}/{unit_total}"));
+            slowest = slowest.max((attempt_elapsed, i + 1));
+            if show_progress || (phase_lines && !error.is_empty()) {
                 let elapsed = llvm_started.elapsed().as_secs_f64();
                 let eta = if done < unit_total {
                     elapsed / done as f64 * (unit_total - done) as f64
@@ -823,7 +859,7 @@ fn compile_module_units_native_with_workers(
                     0.0
                 };
                 eprintln!(
-                    "[perry] codegen: {module_prefix}: LLVM unit {}/{} finished ({:.1}s; {} complete; elapsed {:.1} min; ETA ~{:.1} min)",
+                    "[perry] codegen: {module_prefix}: LLVM unit {}/{} {outcome} ({:.1}s; {} complete; elapsed {:.1} min; ETA ~{:.1} min){error}",
                     i + 1,
                     unit_total,
                     attempt_elapsed.as_secs_f64(),
@@ -844,6 +880,14 @@ fn compile_module_units_native_with_workers(
             }
         }
         drop(sender);
+        if phase_lines {
+            eprintln!(
+                "[perry] codegen: {module_prefix}: {done} LLVM units in {:.1}s ({jobs} workers, ~{estimated_mib:.1} MiB estimated IR, slowest unit {}: {:.1}s)",
+                llvm_started.elapsed().as_secs_f64(),
+                slowest.1,
+                slowest.0.as_secs_f64()
+            );
+        }
     });
     let mut objs = Vec::with_capacity(unit_total);
     for (i, slot) in slots.into_iter().enumerate() {
@@ -860,7 +904,7 @@ fn compile_module_units_native_with_workers(
         );
     }
     let merged = crate::linker::merge_unit_objects(&objs);
-    if show_progress {
+    if show_progress || phase_lines {
         match &merged {
             Ok(bytes) => eprintln!(
                 "[perry] codegen: {module_prefix}: merged {unit_total} unit objects into {:.1} MiB in {:.1}s",
@@ -887,6 +931,8 @@ pub fn compile_module_units_diff(
 ) -> Result<Vec<u8>> {
     let units = llmod.render_codegen_units(n);
     let text_unit_count = units.len();
+    // The point is to run both arms.
+    let _no_reuse = crate::unit_cache::enter(None);
     let bytes_text = crate::linker::compile_units_to_object(&units, target)?;
     match compile_module_units_native(llmod, n, target, module_prefix) {
         Err(e) => {
@@ -914,8 +960,8 @@ pub fn compile_module_units_diff(
 
 /// The plan argv for a natively-built module. Uses the same decision code as
 /// the text path (`build_clang_compile_plan`).
-fn plan_for(target: Option<&str>, native_roots: bool) -> (String, Vec<String>) {
-    crate::linker::native_plan_args(target, native_roots)
+fn plan_for(target: Option<&str>) -> (String, Vec<String>) {
+    crate::linker::native_plan_args(target)
 }
 
 pub fn compile_module_native(
@@ -939,8 +985,8 @@ fn compile_module_native_input(
     target: Option<&str>,
     module_prefix: &str,
 ) -> Result<Vec<u8>> {
-    let native_roots = crate::codegen::helpers::native_stack_roots_enabled();
-    let (effective_target, args) = plan_for(target, native_roots);
+    let scan_roots = crate::codegen::helpers::scan_roots();
+    let (effective_target, args) = plan_for(target);
     {
         let context = Context::create();
         let module = build_native_module(&context, input.borrow())?;
@@ -955,16 +1001,14 @@ fn compile_module_native_input(
             &module,
             &effective_target,
             &args,
-            native_roots,
+            scan_roots,
         ) {
             Ok(pieces) => {
                 drop(module);
                 drop(context);
-                return crate::linker::finish_native_pieces(pieces, &effective_target, &args);
+                crate::linker::finish_native_pieces(pieces, &effective_target)
             }
-            Err(error) => {
-                return Err(error);
-            }
+            Err(error) => Err(error),
         }
     }
 }
@@ -1004,10 +1048,148 @@ fn debug_dump(module: &Module<'_>, module_prefix: &str) {
     }
 }
 
+/// Differential harness: text-parsed arm vs natively-built arm, same LLVM,
+/// same plan. The verdict is **emitted object bytes** — the C-API builder
+/// constant-folds at construction (`zext i1 false`, `select i1 false, ...`),
+/// so pre-optimization prints legitimately differ in a way that vanishes
+/// under the pass pipeline; byte-compared objects are the ground truth (the
+/// same methodology that proved the Phase 0 transport byte-identical).
+/// Returns the text arm's object (the trusted reference) so a diff run is
+/// safe for real builds while surfacing every divergence.
+pub fn compile_module_diff(
+    llmod: &mut LlModule,
+    target: Option<&str>,
+    module_prefix: &str,
+) -> Result<Vec<u8>> {
+    compile_module_diff_once(llmod, target, module_prefix)
+}
+
+fn compile_module_diff_once(
+    llmod: &LlModule,
+    target: Option<&str>,
+    module_prefix: &str,
+) -> Result<Vec<u8>> {
+    let text = llmod.to_ir();
+    let ctx_text = Context::create();
+    let m_text = crate::inprocess::parse_ir_text(&ctx_text, &text, "perry_native_module")?;
+    let scan_roots = crate::codegen::helpers::scan_roots();
+    let (effective_target, args) = plan_for(target);
+
+    let ctx_native = Context::create();
+    let native = build_native_module(&ctx_native, llmod);
+    match native {
+        Err(e) => {
+            eprintln!("perry: [ir-diff] native construction FAILED (text arm still used): {e:#}");
+            let pieces = crate::inprocess::optimize_and_emit_module(
+                &m_text,
+                &effective_target,
+                &args,
+                scan_roots,
+            )?;
+            crate::linker::finish_native_pieces(pieces, &effective_target)
+        }
+        Ok(m_native) => {
+            debug_dump(&m_native, module_prefix);
+            // Capture pre-opt prints BEFORE optimization mutates the modules;
+            // they are the localization artifact when bytes mismatch.
+            let dump_dir = std::env::var("PERRY_LLVM_DIFF_DIR").ok();
+            let (pre_text, pre_native) = if dump_dir.is_some() {
+                (
+                    m_text.print_to_string().to_string(),
+                    m_native.print_to_string().to_string(),
+                )
+            } else {
+                (String::new(), String::new())
+            };
+            let bytes_native = crate::inprocess::optimize_and_emit_module(
+                &m_native,
+                &effective_target,
+                &args,
+                scan_roots,
+            )?;
+            let bytes_text = crate::inprocess::optimize_and_emit_module(
+                &m_text,
+                &effective_target,
+                &args,
+                scan_roots,
+            )?;
+            if bytes_text == bytes_native {
+                eprintln!(
+                    "perry: [ir-diff] OK — native and text arms emit byte-identical objects \
+                     ({} bytes)",
+                    bytes_text.iter().map(Vec::len).sum::<usize>()
+                );
+            } else {
+                eprintln!(
+                    "perry: [ir-diff] MISMATCH — object bytes differ (text {} vs native {}); \
+                     set PERRY_LLVM_DIFF_DIR to dump both arms' pre-opt IR",
+                    bytes_text.iter().map(Vec::len).sum::<usize>(),
+                    bytes_native.iter().map(Vec::len).sum::<usize>()
+                );
+                if let Some(dir) = &dump_dir {
+                    let _ = std::fs::create_dir_all(dir);
+                    let _ = std::fs::write(format!("{dir}/text_arm.ll"), &pre_text);
+                    let _ = std::fs::write(format!("{dir}/native_arm.ll"), &pre_native);
+                    let _ = std::fs::write(format!("{dir}/text_arm.o"), bytes_text.concat());
+                    let _ = std::fs::write(format!("{dir}/native_arm.o"), bytes_native.concat());
+                    eprintln!("perry: [ir-diff] arms dumped under {dir}");
+                }
+            }
+            // The verdict above is over the bytes LLVM emitted, which under
+            // the statepoint plan (`-S`) are assembly. The RETURNED artifact
+            // still has to be an object, or the link dies with `ld: unknown
+            // file type` (#7982) — the diff arm shared the native arm's bug
+            // and was never reached in CI, because the native arm failed
+            // first.
+            crate::linker::finish_native_pieces(bytes_text, &effective_target)
+        }
+    }
+}
+
+/// The `define ... {` line for `f`, delegated to the single renderer
+/// [`crate::function::LlFunction::define_header`].
+///
+/// **#7982 — one renderer, not a copy of `to_ir`'s header.** A copy drifts and silently
+/// lacks attributes such as `"frame-pointer"="non-leaf"` and `gc "statepoint-example"`.
+/// Missing the GC strategy means RS4GC never runs on a natively-constructed module: it
+/// verifies, links and executes correctly on any program that does not collect, while
+/// having **no precise roots at all** — #7332's shape, invisible to a behaviour-parity
+/// smoke arm by construction.
+///
+/// With one renderer, the next attribute added to the header reaches both paths.
+fn synth_define_header(f: &crate::function::LlFunction, force_external: bool) -> String {
+    f.define_header(force_external)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::module::LlModule;
+
+    #[test]
+    fn a_text_body_feeds_the_unit_key_one_line_at_a_time() {
+        let text = "define void @f() {\nentry:\n  ret void\n\nnext:\n  unreachable\n}\n";
+        let unit = FrozenUnit {
+            skeleton: "declare void @f()".into(),
+            functions: vec![FrozenFunction {
+                name: "f".into(),
+                header: "define void @f() {".into(),
+                body: FrozenLines::Text(text.into()),
+            }],
+            function_count: 1,
+        };
+        let mut fields = Vec::new();
+        unit.feed(|bytes| fields.push(bytes.to_vec()));
+        let lines = ["entry:", "  ret void", "", "next:", "  unreachable"];
+        let mut want: Vec<&[u8]> = vec![b"native", b"declare void @f()", b"f"];
+        want.push(b"define void @f() {");
+        let count = (lines.len() as u64).to_le_bytes();
+        want.push(&count);
+        for line in lines {
+            want.extend([b"t".as_slice(), line.as_bytes()]);
+        }
+        assert_eq!(fields, want);
+    }
 
     #[test]
     fn default_unit_workers_are_bounded_and_platform_aware() {
@@ -1104,80 +1286,6 @@ mod tests {
         entry.ret(I64, &observed);
     }
 
-    fn assert_dynamic_root_survives_rs4gc(module: &LlModule, label: &str) {
-        let target = crate::codegen::default_target_triple();
-        let text_ir = module.to_ir();
-        let context = Context::create();
-        let native_ir = build_native_module(&context, module)
-            .expect("native root witness constructs")
-            .print_to_string()
-            .to_string();
-        for (arm, ir) in [("text", text_ir), ("native", native_ir)] {
-            let rewritten = crate::inprocess::statepoint_rewritten_ir(
-                &ir,
-                &target,
-                &format!("{label}_{arm}_root_witness"),
-            )
-            .unwrap_or_else(|e| panic!("{arm} root witness must run RS4GC: {e:#}"));
-            assert!(
-                rewritten.contains("\"gc-live\"(ptr addrspace(1)"),
-                "{arm} arm lost the positive dynamic root before RS4GC:\n{rewritten}"
-            );
-            assert!(
-                rewritten.contains("gc.relocate"),
-                "{arm} arm did not relocate the live dynamic root:\n{rewritten}"
-            );
-        }
-    }
-
-    /// #8583: `optnone` stamped BEFORE `rewrite-statepoints-for-gc` is not a
-    /// compile-time escape hatch, it is a rooting bug. The new pass manager
-    /// skips `mem2reg`/`sccp` on an `optnone` function while RS4GC (a module
-    /// pass keyed on the `gc` attribute) still runs, so the root allocas are
-    /// never promoted and the collector never sees them: no `gc-live` operand
-    /// bundle, no relocation. A size policy must therefore run AFTER the rewrite.
-    #[test]
-    fn optnone_before_rs4gc_hides_every_root_from_the_collector() {
-        let _native = crate::codegen::helpers::NativeRootsPin::native();
-        let module = precise_root_fixture(false);
-        let target = crate::codegen::default_target_triple();
-        let text_ir = module.to_ir();
-        assert!(
-            text_ir.contains("gc \"statepoint-example\" {"),
-            "fixture must carry the GC strategy:\n{text_ir}"
-        );
-        // Control: the same fixture without optnone roots and relocates.
-        assert_dynamic_root_survives_rs4gc(&module, "optnone_control");
-
-        // LLVM forbids optnone with optsize/minsize. Remove size policy only
-        // from this deliberate negative fixture; keep it on the real control.
-        let demoted = text_ir
-            .replace(" optsize", "")
-            .replace(" minsize", "")
-            .replace(
-                "gc \"statepoint-example\" {",
-                "optnone noinline gc \"statepoint-example\" {",
-            );
-        let rewritten =
-            crate::inprocess::statepoint_rewritten_ir(&demoted, &target, "optnone_before_rs4gc")
-                .expect("optnone fixture must still run RS4GC");
-        assert!(
-            !rewritten.contains("\"gc-live\"(ptr addrspace(1)"),
-            "an optnone function kept its roots visible to RS4GC, so the pre-rewrite \
-             demotion would be sound after all and this test (and the knob's removal) \
-             needs revisiting:\n{rewritten}"
-        );
-        assert!(
-            rewritten.contains("= alloca ptr addrspace(1)"),
-            "the root allocas should survive unpromoted under optnone:\n{rewritten}"
-        );
-    }
-
-    /// #8121, emission half. The sibling pair in `inprocess::tests` proves the
-    /// LLVM mechanism (RS4GC breaks an unmarked inline-asm barrier, and
-    /// `gc-leaf-function` stops it) using hand-written IR, so it would still
-    /// pass if Perry stopped emitting the attribute. This asserts the emission
-    /// itself, on both paths.
     #[test]
     fn perry_emits_the_loop_barrier_as_a_gc_leaf() {
         let mut module = LlModule::new(crate::codegen::default_target_triple());
@@ -1258,7 +1366,7 @@ mod tests {
     /// both forms must leave `pure_generated` direct and wrap `may_collect`.
     #[test]
     fn transitive_generated_leaf_calls_match_text_and_native_construction() {
-        let _native = crate::codegen::helpers::NativeRootsPin::native();
+        let _native = crate::codegen::helpers::NativeRootsPin::scan();
         let mut module = LlModule::new(crate::codegen::default_target_triple());
         module.declare_function("js_shadow_slot_bind", VOID, &[I32, PTR]);
         module.declare_function("may_collect", VOID, &[]);
@@ -1303,27 +1411,6 @@ mod tests {
             "split text units lost the whole-module leaf closure:\n{}",
             units.join("\n--- unit ---\n")
         );
-
-        let target = crate::codegen::default_target_triple();
-        for (arm, ir) in [("text", text_ir), ("native", native_ir)] {
-            let rewritten = crate::inprocess::statepoint_rewritten_ir(
-                &ir,
-                &target,
-                &format!("transitive_leaf_{arm}"),
-            )
-            .unwrap_or_else(|e| panic!("{arm} transitive-leaf witness failed RS4GC: {e:#}"));
-            assert!(
-                rewritten.contains("call void @pure_generated()"),
-                "{arm} path statepointed a proven leaf call:\n{rewritten}"
-            );
-            assert!(
-                rewritten.lines().any(|line| {
-                    line.contains("@llvm.experimental.gc.statepoint")
-                        && line.contains("@may_collect")
-                }),
-                "{arm} path failed to statepoint the collecting control:\n{rewritten}"
-            );
-        }
     }
 
     fn compact_gc_map_section_name() -> &'static [u8] {
@@ -1351,18 +1438,6 @@ mod tests {
         object.windows(needle.len()).any(|window| window == needle)
     }
 
-    fn assert_compact_gc_map(object: &[u8], label: &str) {
-        let section_name = compact_gc_map_section_name();
-        assert!(
-            object_contains(object, section_name),
-            "{label} object has no compact GC-map section"
-        );
-        assert!(
-            object_contains(object, compact_gc_records_section_name()),
-            "{label} compact GC-map section has no records payload"
-        );
-    }
-
     fn assert_no_compact_gc_map(object: &[u8], label: &str) {
         assert!(
             !object_contains(object, compact_gc_map_section_name()),
@@ -1387,7 +1462,7 @@ mod tests {
 
     #[test]
     fn owned_native_construction_matches_borrowed_object() {
-        let _native = crate::codegen::helpers::NativeRootsPin::native();
+        let _native = crate::codegen::helpers::NativeRootsPin::scan();
         let mut borrowed = precise_root_fixture(false);
         let expected = compile_module_native(&mut borrowed, None, "owned_native_fixture")
             .expect("borrowed input emits");
@@ -1400,87 +1475,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn instruction_budget_never_switches_the_rooting_backend() {
-        let _native = crate::codegen::helpers::NativeRootsPin::native();
-        let mut module = precise_root_fixture(false);
-        let before = module.to_ir();
-        let error = crate::inprocess::with_test_rs4gc_budget(1, || {
-            compile_module_native(&mut module, None, "statepoint_budget_fixture")
-        })
-        .expect_err("the instruction budget must fail closed");
-        assert!(error.to_string().contains("mandatory statepoint rooting"));
-        assert_eq!(
-            before,
-            module.to_ir(),
-            "a budget refusal must not mutate root lowering"
-        );
-        assert!(before.contains("gc \"statepoint-example\""));
-        assert!(!before.contains("call ptr @js_shadow_frame_enter"));
-    }
-
-    #[test]
-    fn native_construction_lowers_precise_roots_before_rs4gc() {
-        let _native = crate::codegen::helpers::NativeRootsPin::native();
-        let mut module = precise_root_fixture(false);
-
-        let text_ir = module.to_ir();
-        assert!(
-            text_ir.contains("alloca ptr addrspace(1)"),
-            "control arm must demonstrably lower a precise root:\n{text_ir}"
-        );
-        assert!(
-            !text_ir.contains("call void @js_shadow_slot_bind"),
-            "native-root lowering must consume the shadow-stack bind:\n{text_ir}"
-        );
-        assert_dynamic_root_survives_rs4gc(&module, "direct");
-
-        let text = crate::linker::compile_ll_to_object(&text_ir, None)
-            .expect("trusted text arm emits an object");
-        let native = compile_module_native(&mut module, None, "native_root_diff_fixture")
-            .expect("direct native arm emits an object");
-        assert_eq!(
-            native, text,
-            "a mapped function must be byte-identical after both arms run RS4GC; \
-             a behavior-only check is vacuous until a collection"
-        );
-    }
-
-    #[test]
-    fn split_native_construction_lowers_precise_roots_before_rs4gc() {
-        let _native = crate::codegen::helpers::NativeRootsPin::native();
-        let text_module = precise_root_fixture(true);
-        assert_dynamic_root_survives_rs4gc(&text_module, "split");
-        let units = text_module.render_codegen_units(2);
-        assert_eq!(units.len(), 2, "fixture must exercise two real units");
-        // Compile the trusted units sequentially on this pinned producer
-        // thread. Going through compile_units_to_object here made the control
-        // machine-dependent: on a high-core host it spawned workers too, both
-        // arms lost the same thread-local decision, and byte equality passed
-        // while BOTH objects omitted the map (#8070).
-        let text = compile_text_units_on_producer(&units);
-        assert_compact_gc_map(&text, "trusted text");
-
-        let mut native_module = precise_root_fixture(true);
-        let native = compile_module_units_native(
-            &mut native_module,
-            2,
-            None,
-            "split_native_root_diff_fixture",
-        )
-        .expect("direct native units emit and partial-link");
-        assert_compact_gc_map(&native, "split native");
-        assert_eq!(
-            native, text,
-            "split native units must freeze finalized precise-root IR, not \
-             pre-lowered shadow-slot calls"
-        );
-    }
-
-    /// Native construction builds the same numbered metadata as the text
-    /// path: buffer `!alias.scope`/`!noalias` lists, a latch's `!llvm.loop`
-    /// region ID, the byte-view admission mark: dropping them would cost a big split
-    /// module (native by default) its alias facts and its region loops.
     #[test]
     fn native_construction_builds_the_text_paths_numbered_metadata() {
         let mut module = LlModule::new(crate::codegen::default_target_triple());
@@ -1506,7 +1500,7 @@ mod tests {
                 label: &str,
             ) -> &'f mut crate::block::LlBlock {
                 f.blocks_mut()
-                    .into_iter()
+                    .iter_mut()
                     .find(|b| b.label == label)
                     .unwrap()
             }
@@ -1600,7 +1594,7 @@ mod tests {
     #[test]
     fn native_and_text_arms_agree_on_an_elf_target() {
         const ELF_TRIPLE: &str = "x86_64-unknown-linux-gnu";
-        let _native = crate::codegen::helpers::NativeRootsPin::native();
+        let _native = crate::codegen::helpers::NativeRootsPin::scan();
         let mut module = precise_root_fixture_for(ELF_TRIPLE, false);
 
         let text = crate::linker::compile_ll_to_object(&module.to_ir(), Some(ELF_TRIPLE))
@@ -1694,7 +1688,7 @@ mod tests {
     /// at a time on this thread.
     #[test]
     fn split_units_merge_identically_for_any_worker_count() {
-        let _native = crate::codegen::helpers::NativeRootsPin::native();
+        let _native = crate::codegen::helpers::NativeRootsPin::scan();
         let text_module = uneven_units_fixture();
         let units = text_module.render_codegen_units(6);
         assert_eq!(units.len(), 6, "fixture must exercise six real units");
@@ -1753,124 +1747,4 @@ mod tests {
             "merged object must contain emitted code"
         );
     }
-}
-
-/// Differential harness: text-parsed arm vs natively-built arm, same LLVM,
-/// same plan. The verdict is **emitted object bytes** — the C-API builder
-/// constant-folds at construction (`zext i1 false`, `select i1 false, ...`),
-/// so pre-optimization prints legitimately differ in a way that vanishes
-/// under the pass pipeline; byte-compared objects are the ground truth (the
-/// same methodology that proved the Phase 0 transport byte-identical).
-/// Returns the text arm's object (the trusted reference) so a diff run is
-/// safe for real builds while surfacing every divergence.
-pub fn compile_module_diff(
-    llmod: &mut LlModule,
-    target: Option<&str>,
-    module_prefix: &str,
-) -> Result<Vec<u8>> {
-    {
-        match compile_module_diff_once(llmod, target, module_prefix) {
-            Ok(bytes) => return Ok(bytes),
-            Err(error) => {
-                return Err(error);
-            }
-        }
-    }
-}
-
-fn compile_module_diff_once(
-    llmod: &LlModule,
-    target: Option<&str>,
-    module_prefix: &str,
-) -> Result<Vec<u8>> {
-    let text = llmod.to_ir();
-    let ctx_text = Context::create();
-    let m_text = crate::inprocess::parse_ir_text(&ctx_text, &text, "perry_native_module")?;
-    let native_roots = crate::codegen::helpers::native_stack_roots_enabled();
-    let (effective_target, args) = plan_for(target, native_roots);
-
-    let ctx_native = Context::create();
-    let native = build_native_module(&ctx_native, llmod);
-    match native {
-        Err(e) => {
-            eprintln!("perry: [ir-diff] native construction FAILED (text arm still used): {e:#}");
-            let pieces = crate::inprocess::optimize_and_emit_module(
-                &m_text,
-                &effective_target,
-                &args,
-                native_roots,
-            )?;
-            crate::linker::finish_native_pieces(pieces, &effective_target, &args)
-        }
-        Ok(m_native) => {
-            debug_dump(&m_native, module_prefix);
-            // Capture pre-opt prints BEFORE optimization mutates the modules;
-            // they are the localization artifact when bytes mismatch.
-            let dump_dir = std::env::var("PERRY_LLVM_DIFF_DIR").ok();
-            let (pre_text, pre_native) = if dump_dir.is_some() {
-                (
-                    m_text.print_to_string().to_string(),
-                    m_native.print_to_string().to_string(),
-                )
-            } else {
-                (String::new(), String::new())
-            };
-            let bytes_native = crate::inprocess::optimize_and_emit_module(
-                &m_native,
-                &effective_target,
-                &args,
-                native_roots,
-            )?;
-            let bytes_text = crate::inprocess::optimize_and_emit_module(
-                &m_text,
-                &effective_target,
-                &args,
-                native_roots,
-            )?;
-            if bytes_text == bytes_native {
-                eprintln!(
-                    "perry: [ir-diff] OK — native and text arms emit byte-identical objects \
-                     ({} bytes)",
-                    bytes_text.iter().map(Vec::len).sum::<usize>()
-                );
-            } else {
-                eprintln!(
-                    "perry: [ir-diff] MISMATCH — object bytes differ (text {} vs native {}); \
-                     set PERRY_LLVM_DIFF_DIR to dump both arms' pre-opt IR",
-                    bytes_text.iter().map(Vec::len).sum::<usize>(),
-                    bytes_native.iter().map(Vec::len).sum::<usize>()
-                );
-                if let Some(dir) = &dump_dir {
-                    let _ = std::fs::create_dir_all(dir);
-                    let _ = std::fs::write(format!("{dir}/text_arm.ll"), &pre_text);
-                    let _ = std::fs::write(format!("{dir}/native_arm.ll"), &pre_native);
-                    let _ = std::fs::write(format!("{dir}/text_arm.o"), bytes_text.concat());
-                    let _ = std::fs::write(format!("{dir}/native_arm.o"), bytes_native.concat());
-                    eprintln!("perry: [ir-diff] arms dumped under {dir}");
-                }
-            }
-            // The verdict above is over the bytes LLVM emitted, which under
-            // the statepoint plan (`-S`) are assembly. The RETURNED artifact
-            // still has to be an object, or the link dies with `ld: unknown
-            // file type` (#7982) — the diff arm shared the native arm's bug
-            // and was never reached in CI, because the native arm failed
-            // first.
-            crate::linker::finish_native_pieces(bytes_text, &effective_target, &args)
-        }
-    }
-}
-
-/// The `define ... {` line for `f`, delegated to the single renderer
-/// [`crate::function::LlFunction::define_header`].
-///
-/// **#7982 — one renderer, not a copy of `to_ir`'s header.** A copy drifts and silently
-/// lacks attributes such as `"frame-pointer"="non-leaf"` and `gc "statepoint-example"`.
-/// Missing the GC strategy means RS4GC never runs on a natively-constructed module: it
-/// verifies, links and executes correctly on any program that does not collect, while
-/// having **no precise roots at all** — #7332's shape, invisible to a behaviour-parity
-/// smoke arm by construction.
-///
-/// With one renderer, the next attribute added to the header reaches both paths.
-fn synth_define_header(f: &crate::function::LlFunction, force_external: bool) -> String {
-    f.define_header(force_external)
 }

@@ -285,6 +285,12 @@ pub(crate) const RULE3_KINDS: &[(u8, &str, &str, Rule3Word)] = &[
         Rule3Word::NotPointerTagged,
     ),
     (
+        gc::GC_TYPE_GROWING_STRING,
+        "GrowingString",
+        "byte_len: u32, bounded by the string length limit",
+        Rule3Word::BoundedBelowRange,
+    ),
+    (
         gc::GC_TYPE_RECORD_ARRAY,
         "RecordArrayHeader",
         "capacity: u32 (records) — `record_array::grown_capacity_or_throw` at the \
@@ -454,7 +460,7 @@ fn throw_plus_four_range_error(message: &'static [u8]) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object::shapes::{is_layout_word, SHAPE_ID_END};
+    use crate::object::shapes::{SHAPE_ID_END, is_layout_word};
 
     /// The message of a thrown `RangeError`, read straight out of the
     /// `ErrorHeader` (the pattern `global_this_webassembly`'s tests use).
@@ -657,7 +663,7 @@ mod tests {
                 // `with_mut_ptr` rather than a bare `get_raw_mut_ptr` read:
                 // `js_array_grow` is a runtime entry point taking the current
                 // address as an argument, which is exactly the scoped shape
-                // `scripts/raw_handle_debt.py` asks for (#7341).
+                // `scripts/check/raw_handle_debt.py` asks for (#7341).
                 handle.with_mut_ptr::<crate::array::ArrayHeader, _>(|arr| {
                     crate::array::js_array_grow(arr, SHAPE_ID_BASE);
                 });

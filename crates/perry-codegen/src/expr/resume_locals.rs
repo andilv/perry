@@ -131,17 +131,23 @@ pub(crate) fn enter(
     let mut writes = BTreeMap::new();
     crate::stmt::stable_packed_accumulator::collect_local_writes(body, &mut writes);
     let mut candidates: Vec<(u32, u32, bool)> = Vec::new();
-    for (&id, &index) in ctx.closure_captures.iter() {
+    for &id in ctx
+        .compiler_private_async_i32_control_locals
+        .iter()
+        .chain(ctx.compiler_private_async_i1_control_locals)
+    {
+        let Some(&index) = ctx.closure_captures.get(&id) else {
+            continue;
+        };
         if index == EXECUTING_INDEX || ctx.boxed_vars.contains(&id) {
             continue;
         }
-        let i32_control = ctx.compiler_private_async_i32_control_locals.contains(&id);
         let i1_control = ctx.compiler_private_async_i1_control_locals.contains(&id);
-        if i32_control || i1_control {
-            candidates.push((id, index, i1_control));
-        }
+        candidates.push((id, index, i1_control));
     }
     candidates.sort();
+    // An id in both sets is one control.
+    candidates.dedup();
     let owner = current_closure_ptr_value(ctx, "resume locals")?;
     let mut slots = BTreeMap::new();
     for (id, index, boolean) in candidates {
@@ -170,23 +176,22 @@ pub(crate) fn enter(
     // The private operation is an i32 argument. Carry it as one: abrupt
     // routing writes 0 back, and a double slot would force a phi of doubles
     // that no later integer compare can fold.
-    if let Some(op) = params.first().map(|p| p.id) {
-        if ctx.compiler_private_async_i32_control_locals.contains(&op) {
-            if let Some(mirror) = ctx.locals.get(&op).cloned() {
-                let local = ctx.func.alloca_entry(I32);
-                ctx.block().store(I32, "%frame_op", &local);
-                slots.insert(
-                    op,
-                    Slot {
-                        ptr: local,
-                        boolean: false,
-                        index: None,
-                        written: false,
-                        mirror: Some(mirror),
-                    },
-                );
-            }
-        }
+    if let Some(op) = params.first().map(|p| p.id)
+        && ctx.compiler_private_async_i32_control_locals.contains(&op)
+        && let Some(mirror) = ctx.locals.get(&op).cloned()
+    {
+        let local = ctx.func.alloca_entry(I32);
+        ctx.block().store(I32, "%frame_op", &local);
+        slots.insert(
+            op,
+            Slot {
+                ptr: local,
+                boolean: false,
+                index: None,
+                written: false,
+                mirror: Some(mirror),
+            },
+        );
     }
     let eh_height = contains_try(body).then(|| ctx.block().call(I64, "js_eh_handle_height", &[]));
     ctx.resume_locals = Some(ResumeLocals {
@@ -317,15 +322,15 @@ pub(crate) fn begin_dispatch(
     loop_index: usize,
 ) {
     let try_depth = ctx.try_depth;
-    if let Some(r) = ctx.resume_locals.as_mut() {
-        if managed_slot(r, state) {
-            r.dispatch = Some(Dispatch {
-                state,
-                targets,
-                loop_index,
-                try_depth,
-            });
-        }
+    if let Some(r) = ctx.resume_locals.as_mut()
+        && managed_slot(r, state)
+    {
+        r.dispatch = Some(Dispatch {
+            state,
+            targets,
+            loop_index,
+            try_depth,
+        });
     }
 }
 

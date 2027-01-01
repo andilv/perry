@@ -137,6 +137,12 @@ pub(super) fn lower_class_decl_stmt(
                     class_name: class.name.clone(),
                     parent_expr,
                 }));
+            } else if let Some(parent) = &class.extends_name {
+                result.push(crate::lower::class_tdz::heritage(
+                    ctx.fresh_local(),
+                    parent,
+                    class_decl.class.span.lo.0,
+                ));
             }
             result.extend(computed_name_evaluations.into_iter().map(Stmt::Expr));
             Vec::new()
@@ -191,7 +197,6 @@ pub(super) fn lower_class_decl_stmt(
             crate::lower_decl::build_interleaved_static_init_stmts_after_computed_names(
                 &class_decl.class.body,
                 &class.name,
-                &class.fields,
                 &class.static_fields,
                 &class.static_methods,
             )
@@ -234,9 +239,7 @@ pub(super) fn lower_class_decl_stmt(
             decl_self_binding,
             &class.name,
             &captured_exprs,
-            &named_statics,
-            &computed_keys,
-            &computed_statics,
+            &[&named_statics, &computed_keys, &computed_statics],
             class_decl.class.span.lo.0,
         );
         let template_name = class.name.clone();
@@ -364,6 +367,14 @@ pub(super) fn lower_class_decl_stmt(
                 mutable: false,
             });
         }
+        // A function declared further down can have run already: it reads the
+        // binding, under the names `C` and `new C` look it up by.
+        let span_lo = class_decl.ident.span.lo.0;
+        if let Some(id) = forward_binding.filter(|_| ctx.early_reached_decls.contains(&span_lo)) {
+            for name in [class_name.as_str(), class_decl.ident.sym.as_str()] {
+                ctx.locals.push((name.to_string(), id, Type::Any));
+            }
+        }
     } else {
         // Duplicate same-named class: still evaluate its computed
         // member keys for their spec-mandated side effects. See
@@ -393,29 +404,32 @@ pub(super) fn lower_class_decl_stmt(
             let dynamic_parent = match super_class {
                 ast::Expr::Ident(ident) => {
                     let parent_name = ident.sym.to_string();
-                    let is_native = matches!(
-                        parent_name.as_str(),
-                        "EventEmitter"
-                            | "EventEmitterAsyncResource"
-                            | "AsyncLocalStorage"
-                            | "AsyncResource"
-                            | "WebSocketServer"
-                            | "ReadableStream"
-                            | "WritableStream"
-                            | "TransformStream"
-                    );
+                    let is_native = parent_name == "WebSocketServer"
+                        || matches!(
+                            parent_name.as_str(),
+                            "EventEmitter"
+                                | "EventEmitterAsyncResource"
+                                | "AsyncLocalStorage"
+                                | "AsyncResource"
+                                | "ReadableStream"
+                                | "WritableStream"
+                                | "TransformStream"
+                        ) && crate::lower_decl::class_decl::native_class_parent(
+                            ctx,
+                            &parent_name,
+                            &parent_name,
+                        )
+                        .is_some();
                     !is_native && ctx.lookup_class(&parent_name).is_none()
                 }
                 ast::Expr::Member(_) => false,
                 _ => true,
             };
-            if dynamic_parent {
-                if let Ok(expr) = lower_expr(ctx, super_class) {
-                    result.push(Stmt::Expr(Expr::RegisterClassParentDynamic {
-                        class_name,
-                        parent_expr: Box::new(expr),
-                    }));
-                }
+            if dynamic_parent && let Ok(expr) = lower_expr(ctx, super_class) {
+                result.push(Stmt::Expr(Expr::RegisterClassParentDynamic {
+                    class_name,
+                    parent_expr: Box::new(expr),
+                }));
             }
         }
     }

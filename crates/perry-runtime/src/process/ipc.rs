@@ -6,12 +6,12 @@
 //! `[u32 BE length][V8 payload]` frames.
 
 use crate::closure::{
-    js_closure_alloc, js_closure_get_capture_ptr, js_closure_set_capture_ptr, js_native_call_value,
-    ClosureHeader,
+    ClosureHeader, js_closure_alloc, js_closure_get_capture_ptr, js_closure_set_capture_ptr,
+    js_native_call_value,
 };
-use crate::string::js_string_from_bytes;
 #[cfg(any(unix, windows))]
 use crate::string::StringHeader;
+use crate::string::js_string_from_bytes;
 use crate::value::{JSValue, TAG_FALSE, TAG_NULL, TAG_TRUE, TAG_UNDEFINED};
 
 #[cfg(any(unix, windows))]
@@ -74,9 +74,19 @@ pub(super) fn initialize_unix_ipc(fd_var: Option<String>, serialization_mode: &s
 }
 
 #[cfg(windows)]
+static CHANNEL_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// The descriptor this process was given its fork channel on, now closed.
+#[cfg(windows)]
+pub(crate) fn ipc_channel_fd() -> Option<i32> {
+    let fd = CHANNEL_FD.load(std::sync::atomic::Ordering::Acquire);
+    (fd >= 0).then_some(fd)
+}
+
+#[cfg(windows)]
 pub(super) fn initialize_windows_ipc(fd_var: Option<String>, serialization_mode: &str) {
     use windows_sys::Win32::Foundation::{
-        DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, INVALID_HANDLE_VALUE,
+        DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -106,6 +116,7 @@ pub(super) fn initialize_windows_ipc(fd_var: Option<String>, serialization_mode:
     {
         return;
     }
+    CHANNEL_FD.store(fd, std::sync::atomic::Ordering::Release);
     // The CRT owns the inherited descriptor. Close that entry after duplicating
     // so only the transport's shared handle remains live.
     unsafe {
@@ -131,13 +142,15 @@ pub(super) fn initialize_windows_ipc(fd_var: Option<String>, serialization_mode:
 
 #[cfg(any(unix, windows))]
 fn spawn_ipc_reader(sock: IpcStream, advanced: bool) {
-    // Cluster workers (#4962) need a recvmsg-based reader to receive SCM_RIGHTS
-    // connection fds for SCHED_RR in both serialization modes. Plain forks
-    // keep the lighter framing-specific readers.
-    #[cfg(unix)]
+    // The primary sends a cluster worker sockets between the messages, in both
+    // serializations. Plain forks keep the lighter framing-specific readers.
     if crate::cluster::is_cluster_worker() {
+        #[cfg(windows)]
+        use crate::cluster_sched::indexed::windows::worker_recv_loop;
+        #[cfg(unix)]
+        use crate::cluster_sched::worker_recv_loop;
         std::thread::spawn(move || {
-            crate::cluster_sched::worker_recv_loop(
+            worker_recv_loop(
                 sock,
                 advanced,
                 |line| push_ipc_event(IpcEvent::Message(line)),
@@ -619,18 +632,18 @@ pub(crate) extern "C" fn js_process_ipc_drain_impl() -> i32 {
             IpcEvent::Message(json) => {
                 let sh = js_string_from_bytes(json.as_ptr(), json.len() as u32);
                 let msg = f64::from_bits(unsafe { crate::json_hooks::parse(sh) }.bits());
-                crate::os_hook_slots::emit_process_event("message", &[msg]);
+                crate::os_hook_slots::host_emit_process_event("message", &[msg]);
                 count = count.saturating_add(1);
             }
             IpcEvent::MessageAdvanced(bytes) => {
                 let msg = crate::child_process::v8_deserialize(&bytes);
-                crate::os_hook_slots::emit_process_event("message", &[msg]);
+                crate::os_hook_slots::host_emit_process_event("message", &[msg]);
                 count = count.saturating_add(1);
             }
             IpcEvent::Closed => {
                 let unexpected = mark_closed_from_event();
                 if unexpected {
-                    crate::os_hook_slots::emit_process_event("disconnect", &[]);
+                    crate::os_hook_slots::host_emit_process_event("disconnect", &[]);
                 }
                 crate::cluster::exit_worker_on_unexpected_primary_disconnect(unexpected);
                 count = count.saturating_add(1);
@@ -655,10 +668,10 @@ pub(crate) extern "C" fn js_process_ipc_has_active_impl() -> i32 {
     }
 }
 
-pub(crate) use super::ipc_bootstrap::process_ipc_ensure_initialized;
 #[cfg(any(unix, windows))]
 use super::ipc_bootstrap::IpcStream;
-use super::ipc_bootstrap::{ipc_lock, IpcEvent, IPC_AVAILABLE, IPC_PROBED};
+pub(crate) use super::ipc_bootstrap::process_ipc_ensure_initialized;
+use super::ipc_bootstrap::{IPC_AVAILABLE, IPC_PROBED, IpcEvent, ipc_lock};
 
 pub(crate) use super::ipc_hooks::{
     process_ipc_disconnect_call, process_ipc_note_listener, process_ipc_property,

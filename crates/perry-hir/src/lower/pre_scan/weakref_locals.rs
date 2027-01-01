@@ -22,7 +22,9 @@ pub(crate) fn pre_scan_weakref_locals(ast_module: &ast::Module, ctx: &mut Loweri
             // `new <name>()` constructs the USER binding — don't track the
             // result as a weak/proxy intrinsic instance. Name-keyed and
             // scope-blind, matching this scan's own granularity.
-            if shadowed.contains(name) {
+            // So does a constructor the program replaces on the global object.
+            if shadowed.contains(name) || crate::patched_builtins::global_constructor_written(name)
+            {
                 return None;
             }
             match name {
@@ -51,7 +53,7 @@ pub(crate) fn pre_scan_weakref_locals(ast_module: &ast::Module, ctx: &mut Loweri
         e
     }
     // Names bound (anywhere in the module) to a `new <X>` whose `<X>` is NOT a
-    // tracked type — i.e. an ordinary class/constructor. The locals sets are
+    // tracked type — i.e. an ordinary class/constructor. `proxy_locals` is
     // keyed by BARE NAME with no scope discrimination, so a name reused across
     // functions (extremely common in minified bundles, e.g. a one-letter `z`)
     // for both `new Proxy()` in one function and `new SomeCache()` in another
@@ -71,10 +73,10 @@ pub(crate) fn pre_scan_weakref_locals(ast_module: &ast::Module, ctx: &mut Loweri
                 let name = ident.id.sym.to_string();
                 match classify_new(new_expr, shadowed) {
                     Some("WeakRef") => {
-                        ctx.weakref_locals.insert(name);
+                        ctx.weakref_locals.insert(ident.id.span.lo.0);
                     }
                     Some("FinalizationRegistry") => {
-                        ctx.finreg_locals.insert(name);
+                        ctx.finreg_locals.insert(ident.id.span.lo.0);
                     }
                     Some("Proxy") => {
                         ctx.proxy_locals.insert(name);
@@ -113,11 +115,8 @@ pub(crate) fn pre_scan_weakref_locals(ast_module: &ast::Module, ctx: &mut Loweri
                 {
                     let sub = sub_prop.sym.as_ref();
                     if sub == "win32" || sub == "posix" {
-                        ctx.register_subns_path_alias(
-                            ident.id.sym.to_string(),
-                            root.sym.to_string(),
-                            sub.to_string(),
-                        );
+                        ctx.subns_path_aliases
+                            .insert(ident.id.span.lo.0, (root.sym.to_string(), sub.to_string()));
                     }
                 }
             }
@@ -333,7 +332,7 @@ pub(crate) fn pre_scan_weakref_locals(ast_module: &ast::Module, ctx: &mut Loweri
         // wrong answer, not a slow one, and it is what a poisoned name buys
         // back. A genuine proxy keeps working through the ordinary dynamic
         // property path (asserted in
-        // `tests/parity/language/object/test_gap_proxy_local_name_collision_7775.ts`).
+        // `tests/parity/language/object/proxy-local-name-collision.ts`).
         //
         // This subtraction is now a second line of defence, not the fix: the
         // set it edits is only the `is_proxy_local` fallback for receivers that

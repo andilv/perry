@@ -1,12 +1,12 @@
 //! Append callback interposition without rewriting original indices or code.
 //! Imported/nested function implementations are left untracked.
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 use wasm_encoder::{
-    reencode::{ReencodeComponent, RoundtripReencoder},
     Alias, CanonicalFunctionSection, Component, ComponentAliasSection, ComponentExportSection,
     ComponentImportSection, ComponentInstanceSection, ComponentSectionId, ComponentTypeSection,
     ExportKind, InstanceSection, ModuleArg, RawSection,
+    reencode::{ReencodeComponent, RoundtripReencoder},
 };
 use wasmparser::{
     CanonicalFunction, ComponentAlias, ComponentExternalKind as Kind, ComponentInstance,
@@ -67,10 +67,9 @@ pub(super) fn instrument(
                             Kind::Func => {
                                 if let Some(index) =
                                     field(&fields, instance_index, name, Kind::Func)
+                                    && let Some(lift) = lifts.get(&index).cloned()
                                 {
-                                    if let Some(lift) = lifts.get(&index).cloned() {
-                                        lifts.insert(functions, lift);
-                                    }
+                                    lifts.insert(functions, lift);
                                 }
                                 functions += 1;
                             }

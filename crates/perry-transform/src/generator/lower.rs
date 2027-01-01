@@ -17,11 +17,11 @@ mod yield_await;
 // `use super::*`) reference. Globs do not propagate transitively in this
 // repo, so spell every cross-module symbol explicitly.
 pub(crate) use abrupt::{
-    build_abrupt_routing, build_completion_resume_stmts, build_finally_run_stmts,
-    build_throw_routing, build_yield_star_return_routes, build_yield_star_throw_routes,
-    wrap_dispatch_loop,
+    Abrupt, Handlers, PendingCompletion, build_abrupt_routing, build_completion_resume_stmts,
+    build_finally_run_stmts, build_return_resume_stmts, build_throw_routing,
+    build_yield_star_return_routes, build_yield_star_throw_routes, wrap_dispatch_loop,
 };
-pub(crate) use async_step::build_async_step_driver_direct;
+pub(crate) use async_step::{ResumeArm, StepBody, build_async_step_driver_direct};
 pub(crate) use call_this::generator_body_uses_call_this;
 pub(crate) use private_brand::restore_in_class_closures;
 pub(crate) use resume::{wrap_async_gen_step_body, wrap_generator_resume_body};
@@ -68,11 +68,9 @@ fn async_step_resolve(iter_result: Expr) -> Expr {
 /// `AsyncStepDone` that settles the activation's result Promise. Splitting it
 /// this way lets the wrap also cover returns that `wrap_dispatch_loop` and the
 /// throw-routing inject later.
-#[allow(clippy::too_many_arguments)]
 fn build_dispatch_while_body(
     states: &[State],
     async_step: bool,
-    fixed_state: bool,
     state_id: LocalId,
     done_id: LocalId,
     sent_id: LocalId,
@@ -196,7 +194,7 @@ fn build_dispatch_while_body(
             }
         }
 
-        if fixed_state {
+        if step_id.is_some() {
             cases.push(perry_hir::SwitchCase {
                 test: Some(Expr::Number(num as f64)),
                 body: case_body,
@@ -224,7 +222,7 @@ fn build_dispatch_while_body(
         Some(make_iter_result(Expr::Undefined, true)),
         fn_offset,
     ));
-    if fixed_state {
+    if step_id.is_some() {
         cases.push(perry_hir::SwitchCase {
             test: None,
             body: while_body,
@@ -245,7 +243,7 @@ fn build_dispatch_while_body(
 /// `AsyncStepChain` (await) returns are NOT iter-result objects, so they are
 /// left untouched. Does not descend into nested closures (their returns are
 /// their own). Recurses through control flow.
-fn wrap_iter_result_returns_in_async_step_done(stmts: &mut Vec<Stmt>) {
+fn wrap_iter_result_returns_in_async_step_done(stmts: &mut [Stmt]) {
     for stmt in stmts.iter_mut() {
         match stmt {
             Stmt::Return(Some(expr), _) => {
@@ -306,12 +304,18 @@ pub fn transform_generator_function(
         func,
         next_local_id,
         next_func_id,
-        &[],
-        &[],
-        false,
-        false,
-        None,
+        OuterScope::default(),
     )
+}
+
+/// What a generator body reads from the scopes around its function.
+#[derive(Default)]
+pub struct OuterScope<'a> {
+    pub captures: &'a [LocalId],
+    pub mutable_captures: &'a [LocalId],
+    pub captures_this: bool,
+    pub captures_new_target: bool,
+    pub enclosing_class: Option<String>,
 }
 
 /// Issue #1021: variant that augments the internally-generated
@@ -323,18 +327,21 @@ pub fn transform_generator_function(
 /// captures so Perry's transitive closure-capture mechanism (see
 /// `expr.rs:4984-4997`) resolves them via the enclosing closure pointer.
 ///
-/// For top-level fns (`extra_captures` empty) the behavior is identical
+/// For top-level fns (`outer` empty) the behavior is identical
 /// to the pre-refactor implementation.
 pub fn transform_generator_function_with_extra_captures(
     func: &mut Function,
     next_local_id: &mut u32,
     next_func_id: &mut u32,
-    extra_captures: &[LocalId],
-    extra_mutable_captures: &[LocalId],
-    captures_this: bool,
-    captures_new_target: bool,
-    enclosing_class: Option<String>,
+    outer: OuterScope<'_>,
 ) -> (Vec<LocalId>, Vec<LocalId>) {
+    let OuterScope {
+        captures: extra_captures,
+        mutable_captures: extra_mutable_captures,
+        captures_this,
+        captures_new_target,
+        enclosing_class,
+    } = outer;
     let provenance_first = *next_func_id;
     // Generator bodies run later inside synthesized step closures, so direct
     // `this` reads need the receiver from the original generator call.
@@ -448,8 +455,12 @@ pub fn transform_generator_function_with_extra_captures(
     // run: the cell reference is then a read-only per-iteration capture the
     // snapshot below handles, while writes go to the shared element. See
     // `per_iteration.rs` part 3.
-    let cell_ids = collect_written_suspended_loop_captures(&func.body);
-    rewrite_written_captures_to_cells(&mut func.body, &cell_ids);
+    // A loop that redeclares a parameter with `var` writes the parameter.
+    let mut outer_ids: std::collections::HashSet<LocalId> =
+        func.params.iter().map(|p| p.id).collect();
+    outer_ids.extend(prologue_hoist.iter().map(|(id, _, _)| *id));
+    let cell_ids = collect_written_suspended_loop_captures(&func.body, &outer_ids);
+    rewrite_written_captures_to_cells(&mut func.body, &cell_ids, next_local_id);
 
     // #6345: decide which loop bindings must NOT be hoisted into the
     // activation-wide box frame, and snapshot the ones that outlive a suspend
@@ -457,9 +468,13 @@ pub fn transform_generator_function_with_extra_captures(
     // `Let`s land in the same state as the closure that reads them, and before
     // `local_id_before` below so the new ids are not swept into
     // `extra_local_ids` (which is force-preallocated).
-    let per_iteration_ids = collect_per_iteration_ids(&func.body);
-    let mut no_hoist_ids =
-        snapshot_suspended_loop_captures(&mut func.body, next_local_id, &per_iteration_ids);
+    let per_iteration_ids = collect_per_iteration_ids(&func.body, &outer_ids);
+    let mut no_hoist_ids = snapshot_suspended_loop_captures(
+        &mut func.body,
+        next_local_id,
+        &per_iteration_ids,
+        &outer_ids,
+    );
     no_hoist_ids.extend(per_iteration_ids);
 
     let state_id = alloc_local(next_local_id);
@@ -474,14 +489,13 @@ pub fn transform_generator_function_with_extra_captures(
     // body: the prototype object, or the owner function while its original
     // prototype is unmaterialized.
     let proto_ctl_id = fixed_state.then(|| alloc_local(next_local_id));
-    // #4438 B2-finally: pending abrupt-completion record for routing through a
-    // YIELDING finally. `pending_type`: 0 = none, 1 = throw, 2 = return.
-    // `pending_value`: the thrown error / returned value. Set when abrupt
-    // completion routes into a finally; re-raised at the finally's completion
-    // check. (Sync generators only — async never sets these, so the appended
-    // completion checks are inert on the async path.)
-    let pending_type_id = alloc_local(next_local_id);
-    let pending_value_id = alloc_local(next_local_id);
+    // #4438 B2-finally: the completion record of a suspending `finally`, set
+    // when it is entered and finished at its completion check. One per nesting
+    // depth of such `finally` bodies: the deeper ones are added below.
+    let mut pending = vec![PendingCompletion {
+        kind: alloc_local(next_local_id),
+        value: alloc_local(next_local_id),
+    }];
 
     // #6709: the shared async-generator step closure. `.next(v)`/`.throw(e)`
     // are thin outer closures that call `js_async_generator_resume(__agstep,
@@ -494,43 +508,28 @@ pub fn transform_generator_function_with_extra_captures(
     // body; the runtime birth (`js_async_generator_create`) owns it.
     let async_op_id = is_async_generator.then(|| alloc_local(next_local_id));
 
-    // Collect all states from the generator body
-    let mut states: Vec<State> = Vec::new();
-    let mut current: Vec<Stmt> = Vec::new();
-    let mut state_num: u32 = 0;
-
     // Track IDs allocated during linearization (e.g. yield* delegation vars)
     let local_id_before = *next_local_id;
-    // Catch routes collected during linearization. Each route records the
-    // state interval protected by one `try` plus the state after its `catch`.
-    // The .throw() closure uses that interval to route a rejected await to
-    // the matching catch handler instead of always using the first catch.
-    let mut catches: Vec<CatchRoute> = Vec::new();
-    // #4374: finally blocks collected during linearization, so the
-    // .return()/.throw() closures can run pending finallys on abrupt
-    // completion. Innermost finallys are pushed first (the recursion into a
-    // try body collects nested finallys before the enclosing one).
-    let mut finallys: Vec<FinallyRoute> = Vec::new();
     // Tell the linearizer whether `yield*` should delegate through the
     // async-iterator protocol (await each delegated `next()`); see the `yield*`
     // arms in `linearize.rs`.
     super::linearize::set_linearize_async_generator(is_async_generator);
+    super::linearize::set_linearize_plain_async(func.was_plain_async);
     super::linearize::reset_delegation_routes();
-    linearize_body(
-        &func.body,
-        &mut states,
-        &mut current,
-        &mut state_num,
-        state_id,
-        next_local_id,
-        sent_id,
-        &mut catches,
-        &mut finallys,
-    );
-    // `yield *` delegation regions (async generators only), used below so that
-    // `gen.return(v)` while suspended inside a `yield *` forwards into the
-    // delegated iterator's `return` method (spec `yield *` step 6.c).
+    let mut linearizer = Linearizer::new(state_id, sent_id, next_local_id);
+    linearize_body(&func.body, &mut linearizer);
+    let Linearizer {
+        mut states,
+        current,
+        state_num,
+        catches,
+        finallys,
+        ..
+    } = linearizer;
+    // `yield *` regions: a resumption with `return(v)` or `throw(e)` goes to the
+    // delegated iterator (spec `yield *` steps 6.b and 6.c).
     let delegations = super::linearize::take_delegation_routes();
+    let async_delegations = super::linearize::take_async_delegations();
     let mut extra_local_ids: Vec<LocalId> = (local_id_before..*next_local_id).collect();
 
     // Push final state (code after last yield / end of function)
@@ -548,6 +547,20 @@ pub fn transform_generator_function_with_extra_captures(
     // #4438 B2-finally: whether any yielding finally needs the pending-completion
     // record + routing machinery (kept off for generators without one).
     let has_yielding_finally = finallys.iter().any(|f| f.finally_entry_state.is_some());
+    let deepest = finallys
+        .iter()
+        .filter(|f| f.finally_entry_state.is_some())
+        .map(|f| f.depth)
+        .max();
+    pending.resize_with(deepest.unwrap_or(0) + 1, || PendingCompletion {
+        kind: alloc_local(next_local_id),
+        value: alloc_local(next_local_id),
+    });
+    let pending_ids: Vec<LocalId> = pending
+        .iter()
+        .filter(|_| has_yielding_finally)
+        .flat_map(|p| [p.kind, p.value])
+        .collect();
 
     // Collect hoisted var IDs first so we know which Lets to rewrite.
     //
@@ -605,33 +618,47 @@ pub fn transform_generator_function_with_extra_captures(
         hoisted_ids.insert(*id);
     }
 
+    let handlers = Handlers {
+        catches: &catches,
+        finallys: &finallys,
+        state_id,
+        done_id,
+        pending: &pending,
+        hoisted_ids: &hoisted_ids,
+    };
+
     // #4438 B2-finally: append the completion-resume check to each yielding
     // finally's completion-check state. After the finally body runs (on either
     // the happy path or an abrupt completion routed into it), re-raise a pending
-    // throw/return; on the normal path (pending_type == 0) it's inert and the
+    // throw/return; on the normal path (kind 0) it's inert and the
     // state falls through to post-finally.
     //
     // Async generators need this for the same reason sync ones do: now that the
     // dispatch loop routes body-internal throws (below), a throw routed into a
     // yielding finally must be re-raised after the finally body — otherwise it is
     // silently swallowed.
-    {
-        let resume = build_completion_resume_stmts(
-            pending_type_id,
-            pending_value_id,
-            done_id,
-            state_id,
-            &finallys,
-            &hoisted_ids,
-            fn_offset,
-        );
-        for route in &finallys {
-            if let Some(cc) = route.completion_check_state {
-                if let Some(state) = states.iter_mut().find(|s| s.num == cc) {
-                    state.body.extend(resume.iter().cloned());
-                }
+    for route in &finallys {
+        let Some(check) = route.completion_check_state else {
+            continue;
+        };
+        let resume = build_completion_resume_stmts(route, check, &handlers, fn_offset);
+        for state in &mut states {
+            if state.num == check {
+                state.body.extend(resume.iter().cloned());
+            } else if matches!(state.exit, StateExit::Goto(next)
+                if Some(next) == route.finally_entry_state)
+            {
+                // The end of the `try`: the `finally` is entered normally.
+                state.body.push(Stmt::Expr(Expr::LocalSet(
+                    pending[route.depth].kind,
+                    Box::new(Expr::Number(0.0)),
+                )));
             }
         }
+    }
+
+    for delegation in &async_delegations {
+        delegation.finish_return(&mut states, &handlers);
     }
 
     // Rewrite `Let { id, init: Some(expr) }` → `Expr(LocalSet(id, expr))` for hoisted
@@ -655,7 +682,6 @@ pub fn transform_generator_function_with_extra_captures(
         .iter()
         .map(|(id, _, _)| *id)
         .filter(|id| decl_facts.tdz.contains(id))
-        .filter(|id| !fixed_state || shared_with_user.contains(id))
         .collect();
     for state in &mut states {
         strip_tdz_preallocs_in_stmts(&mut state.body, &tdz_hoisted_ids);
@@ -676,7 +702,6 @@ pub fn transform_generator_function_with_extra_captures(
     let while_body = build_dispatch_while_body(
         &states,
         is_async_generator,
-        fixed_state,
         state_id,
         done_id,
         sent_id,
@@ -688,19 +713,16 @@ pub fn transform_generator_function_with_extra_captures(
     let next_param_id = alloc_local(next_local_id);
 
     // #4374: clone the state-dispatch loop so the .throw() closure can
-    // *continue* the state machine after running a catch handler.
-    let while_body_for_throw = while_body.clone();
-    // #4438 B2-finally: a `.return()` that routes into a yielding finally must
-    // keep driving the state machine so the finally's `yield`s/`await`s run.
-    // #8715: async generators delegate that continuation to the shared `__agstep`
-    // step driver (see the `has_yielding_finally` branch below), so an `await`
-    // inside the finally suspends on the microtask queue via `AsyncStepChain`
-    // exactly as it does on the `.next()`/`.throw()` paths. Building an
-    // async_step=false dispatch loop here instead would lower every such `await`
-    // to a blocking busy-wait (`__sent = await v; continue`) — the finally analog
-    // of the #8681 catch deadlock — so async generators build none. Sync
-    // generators keep the busy-wait clone: they have no `await` states, so it
-    // stays correct, and their `.return()` is a plain (non-driver) closure.
+    // *continue* the state machine after running a catch handler. An async
+    // generator has one step body: its throw and return arms go on into the
+    // dispatch loop of `next`.
+    let while_body_for_throw = if is_async_generator {
+        Vec::new()
+    } else {
+        while_body.clone()
+    };
+    // #4438 B2-finally: a sync `.return()` that routes into a yielding finally
+    // keeps driving the state machine so the finally's `yield`s run.
     let while_body_for_return = if is_async_generator {
         Vec::new()
     } else {
@@ -723,39 +745,17 @@ pub fn transform_generator_function_with_extra_captures(
     // completes the generator and rejects — i.e. `try {} catch {}` in an
     // `async function*` never caught anything.
     let has_state_based_catch = catches.iter().any(|r| r.catch_entry_state.is_some());
-    let has_inlineable_finally = finallys.iter().any(|r| !r.has_yields);
+    let has_inlineable_finally = finallys.iter().any(|r| !r.linearized);
     let wrap_dispatch = has_state_based_catch || has_inlineable_finally || has_yielding_finally;
     let dispatch_body = if wrap_dispatch {
         let disp_err_id = alloc_local(next_local_id);
-        wrap_dispatch_loop(
-            while_body,
-            &catches,
-            &finallys,
-            state_id,
-            done_id,
-            pending_type_id,
-            pending_value_id,
-            disp_err_id,
-            &hoisted_ids,
-            fn_offset,
-        )
+        wrap_dispatch_loop(while_body, &handlers, disp_err_id, fn_offset)
     } else {
         while_body
     };
-    let while_body_for_throw = if wrap_dispatch {
+    let while_body_for_throw = if wrap_dispatch && !is_async_generator {
         let disp_err_id = alloc_local(next_local_id);
-        wrap_dispatch_loop(
-            while_body_for_throw,
-            &catches,
-            &finallys,
-            state_id,
-            done_id,
-            pending_type_id,
-            pending_value_id,
-            disp_err_id,
-            &hoisted_ids,
-            fn_offset,
-        )
+        wrap_dispatch_loop(while_body_for_throw, &handlers, disp_err_id, fn_offset)
     } else {
         while_body_for_throw
     };
@@ -764,18 +764,7 @@ pub fn transform_generator_function_with_extra_captures(
     // wrapping it. Sync generators still wrap their busy-wait clone.
     let while_body_for_return = if wrap_dispatch && !is_async_generator {
         let disp_err_id = alloc_local(next_local_id);
-        wrap_dispatch_loop(
-            while_body_for_return,
-            &catches,
-            &finallys,
-            state_id,
-            done_id,
-            pending_type_id,
-            pending_value_id,
-            disp_err_id,
-            &hoisted_ids,
-            fn_offset,
-        )
+        wrap_dispatch_loop(while_body_for_return, &handlers, disp_err_id, fn_offset)
     } else {
         while_body_for_return
     };
@@ -828,13 +817,13 @@ pub fn transform_generator_function_with_extra_captures(
         }
     }
     for route in &catches {
-        if let (Some(param_id), Some(param_name)) = (route.param_id, route.param_name.as_ref()) {
-            if !hoisted.iter().any(|(id, _, _)| *id == param_id) {
-                // Lifted catch routes run in the async throw arm, outside
-                // codegen's normal Stmt::Try catch binding path, so their
-                // params need cross-state boxes.
-                hoisted.push((param_id, param_name.clone(), Type::Any));
-            }
+        if let (Some(param_id), Some(param_name)) = (route.param_id, route.param_name.as_ref())
+            && !hoisted.iter().any(|(id, _, _)| *id == param_id)
+        {
+            // Lifted catch routes run in the async throw arm, outside
+            // codegen's normal Stmt::Try catch binding path, so their
+            // params need cross-state boxes.
+            hoisted.push((param_id, param_name.clone(), Type::Any));
         }
     }
 
@@ -843,14 +832,8 @@ pub fn transform_generator_function_with_extra_captures(
     // are all captured-by-reference into the synthesized next/return/throw/
     // step closures (they're in `mutable_captures` of those closures).
     // Without an explicit box, the captures lower to NaN-boxed VALUES
-    // (TAG_FALSE / TAG_UNDEFINED / 0), and the closure cache at
-    // `js_closure_alloc_with_captures_singleton` (closure.rs:712) keys on
-    // capture-bit-equality — every call to f() produces the same bits, so
-    // the cache returns the SAME closure, whose slots still hold the
-    // terminal-state values (done=true) from call 1. Subsequent calls
-    // hit the `if (__gen_done) return iter_result(undefined, true)` short-
-    // circuit and never run the body. Symptom: call 1 of any state-
-    // machined fn returns the right value; calls 2+ return undefined.
+    // (TAG_FALSE / TAG_UNDEFINED / 0): each closure keeps a copy of its own
+    // and none sees what another one writes.
     //
     // Emit a `Stmt::PreallocateBoxes` BEFORE the Lets. This:
     //   1. Marks every listed id in `ctx.boxed_vars` via
@@ -873,10 +856,7 @@ pub fn transform_generator_function_with_extra_captures(
     // yielding finally exists (otherwise it's unused — keep other generators'
     // box set unchanged).
     let mut prealloc_ids: Vec<LocalId> = vec![state_id, done_id, sent_id, executing_id];
-    if has_yielding_finally {
-        prealloc_ids.push(pending_type_id);
-        prealloc_ids.push(pending_value_id);
-    }
+    prealloc_ids.extend(&pending_ids);
     for (var_id, _, _) in &hoisted {
         prealloc_ids.push(*var_id);
     }
@@ -886,7 +866,9 @@ pub fn transform_generator_function_with_extra_captures(
     prealloc_ids.sort();
     prealloc_ids.dedup();
     if fixed_state {
-        prealloc_ids.retain(|id| shared_with_user.contains(id));
+        // A record slot starts as `undefined` and its reads are unchecked, so
+        // a binding with a dead zone needs a cell too.
+        prealloc_ids.retain(|id| shared_with_user.contains(id) || tdz_hoisted_ids.contains(id));
     }
     // The activation's TDZ-seeded cells (`tdz_hoisted`, see the state-body
     // rewrite above) are allocated by their own statement below.
@@ -958,12 +940,12 @@ pub fn transform_generator_function_with_extra_captures(
         });
     }
 
-    // #4438 B2-finally: let __pending_type = 0; let __pending_value = undefined
-    if has_yielding_finally {
+    // #4438 B2-finally: the completion records.
+    for own in pending.iter().filter(|_| has_yielding_finally) {
         new_body.push(Stmt::Let {
             lexical: false,
             byte_offset: 0, /*HPOS*/
-            id: pending_type_id,
+            id: own.kind,
             name: "__gen_pending_type".to_string(),
             ty: Type::Number,
             mutable: true,
@@ -972,7 +954,7 @@ pub fn transform_generator_function_with_extra_captures(
         new_body.push(Stmt::Let {
             lexical: false,
             byte_offset: 0, /*HPOS*/
-            id: pending_value_id,
+            id: own.value,
             name: "__gen_pending_value".to_string(),
             ty: Type::Any,
             mutable: true,
@@ -1052,12 +1034,8 @@ pub fn transform_generator_function_with_extra_captures(
     // #4438 B2-finally: the pending-completion record is read/written across the
     // next/throw/return closures, so capture it by reference like the other
     // state-machine internals (only when a yielding finally uses it).
-    if has_yielding_finally {
-        captures.push(pending_type_id);
-        captures.push(pending_value_id);
-        mutable_captures.push(pending_type_id);
-        mutable_captures.push(pending_value_id);
-    }
+    captures.extend(&pending_ids);
+    mutable_captures.extend(&pending_ids);
     for param in &func.params {
         captures.push(param.id);
     }
@@ -1158,14 +1136,9 @@ pub fn transform_generator_function_with_extra_captures(
         // cells remain registered until the GC proves the final capturing
         // closure dead, so an escaped closure remains fully observable.
         let release_ids: Vec<LocalId> = {
-            let machinery =
-                [state_id, done_id, executing_id]
-                    .into_iter()
-                    .chain(if has_yielding_finally {
-                        vec![pending_type_id, pending_value_id]
-                    } else {
-                        Vec::new()
-                    });
+            let machinery = [state_id, done_id, executing_id]
+                .into_iter()
+                .chain(pending_ids.iter().copied());
             let mut ids: Vec<LocalId> = hoisted
                 .iter()
                 .map(|(id, _, _)| *id)
@@ -1188,35 +1161,34 @@ pub fn transform_generator_function_with_extra_captures(
                 then_branch: vec![Stmt::Throw(Expr::LocalGet(throw_param_id))],
                 else_branch: None,
             }];
-            routing.extend(build_throw_routing(
-                &catches,
-                &finallys,
-                state_id,
-                done_id,
-                throw_param_id,
-                pending_type_id,
-                pending_value_id,
-                &hoisted_ids,
-            ));
+            routing.extend(build_throw_routing(&handlers, throw_param_id));
             rewrite_iter_results_in_stmts(&mut routing);
             Some(routing)
         };
         let mut next_body_for_step = next_resume_body;
         rewrite_iter_results_in_stmts(&mut next_body_for_step);
         let wrapper_stmts = build_async_step_driver_direct(
-            next_body_for_step,
-            next_param_id,
-            captures.clone(),
-            mutable_captures.clone(),
-            throw_routing_for_step,
-            throw_param_id,
+            StepBody {
+                next: ResumeArm {
+                    param: next_param_id,
+                    body: next_body_for_step,
+                },
+                throw: throw_routing_for_step.map(|body| ResumeArm {
+                    param: throw_param_id,
+                    body,
+                }),
+                release_ids: &release_ids,
+            },
+            OuterScope {
+                captures: &captures,
+                mutable_captures: &mutable_captures,
+                captures_this,
+                captures_new_target,
+                enclosing_class: enclosing_class.clone(),
+            },
+            func.is_strict,
             next_local_id,
             next_func_id,
-            captures_this,
-            captures_new_target,
-            enclosing_class.clone(),
-            func.is_strict,
-            &release_ids,
             fn_offset,
         );
         for s in wrapper_stmts {
@@ -1281,15 +1253,9 @@ pub fn transform_generator_function_with_extra_captures(
         };
         return_resume_body.extend(build_yield_star_return_routes(
             &delegations,
-            state_id,
+            &handlers,
             return_param_id,
-            done_id,
             next_local_id,
-            &catches,
-            &finallys,
-            pending_type_id,
-            pending_value_id,
-            &hoisted_ids,
             return_threw_id,
         ));
         let completion_start = return_resume_body.len();
@@ -1301,12 +1267,7 @@ pub fn transform_generator_function_with_extra_captures(
             done_id,
             Box::new(Expr::Bool(true)),
         ))];
-        return_fallback.extend(build_finally_run_stmts(
-            &finallys,
-            state_id,
-            true,
-            &hoisted_ids,
-        ));
+        return_fallback.extend(build_finally_run_stmts(&handlers, true));
         return_fallback.push(Stmt::Return(
             Some(make_iter_result(Expr::LocalGet(return_param_id), true)),
             fn_offset,
@@ -1318,17 +1279,11 @@ pub fn transform_generator_function_with_extra_captures(
             // only finally routes apply; on no match, `return_fallback` completes
             // the generator directly (never reaching the continuation below).
             return_resume_body.extend(build_abrupt_routing(
-                &catches,
-                &finallys,
-                state_id,
-                pending_type_id,
-                pending_value_id,
+                &handlers,
                 &Expr::LocalGet(return_param_id),
+                Abrupt::Return,
                 false,
-                2.0,
                 false,
-                false,
-                &hoisted_ids,
                 return_fallback,
             ));
             if is_async_generator {
@@ -1400,6 +1355,7 @@ pub fn transform_generator_function_with_extra_captures(
                 name: "__ret_val".to_string(),
                 ty: Type::Any,
                 is_rest: false,
+                optional: false,
                 default: None,
                 decorators: Vec::new(),
                 arguments_object: None,
@@ -1426,14 +1382,10 @@ pub fn transform_generator_function_with_extra_captures(
             *next_func_id += 1;
             id
         };
-        // #5745: spec `yield *` step 6.b — when an async generator is suspended
-        // inside a `yield *` and `gen.throw(e)` is called, forward the error into
-        // the delegated iterator's `throw` (re-yielding or, on a `done` result,
-        // resuming the outer body past the `yield *`) rather than routing it into
-        // the outer generator's own catch handlers. Delegation routes and the
-        // ordinary catch/throw fallback share one continuation dispatcher below;
-        // copying that full dispatcher into every route makes HIR grow
-        // quadratically for generators with many `yield*` sites.
+        // Delegation routes and the ordinary catch/throw fallback share one
+        // continuation dispatcher below; copying that full dispatcher into
+        // every route makes HIR grow quadratically for generators with many
+        // `yield*` sites.
         // #6709: for async generators `.throw(e)` is the error arm of the
         // shared step closure, so the thrown value arrives through the step's
         // value param (`next_param_id`) rather than a dedicated `.throw`
@@ -1447,36 +1399,35 @@ pub fn transform_generator_function_with_extra_captures(
         // finally and reach the next yield/completion within the `.throw()` call.
         // The returned routing body deliberately excludes the dispatcher: all
         // routes below fall through to one shared copy.
-        let ordinary_throw_fallback = build_throw_routing(
-            &catches,
-            &finallys,
-            state_id,
-            done_id,
-            throw_val_id,
-            pending_type_id,
-            pending_value_id,
-            &hoisted_ids,
-        );
+        let ordinary_throw_fallback = build_throw_routing(&handlers, throw_val_id);
         let yield_star_throw_routes = build_yield_star_throw_routes(
             &delegations,
-            &catches,
-            &finallys,
-            state_id,
+            &handlers,
             throw_val_id,
-            pending_type_id,
-            pending_value_id,
-            &hoisted_ids,
             next_local_id,
             ordinary_throw_fallback,
         );
-        let mut throw_resume_body = vec![Stmt::Expr(Expr::LocalSet(
+        let mut throw_resume_body = Vec::new();
+        if is_async_generator {
+            // A generator that `return()` finished keeps the state it was
+            // suspended in. No handler of that state is open any more: the
+            // request rejects (ECMA-262 27.6.1.4, state "completed").
+            throw_resume_body.push(Stmt::If {
+                condition: Expr::LocalGet(done_id),
+                then_branch: vec![Stmt::Throw(Expr::LocalGet(throw_val_id))],
+                else_branch: None,
+            });
+        }
+        throw_resume_body.push(Stmt::Expr(Expr::LocalSet(
             executing_id,
             Box::new(Expr::Bool(true)),
-        ))];
+        )));
         // Exactly one delegation route or the ordinary catch/throw fallback
         // runs, then every non-throwing path resumes through this shared loop.
         throw_resume_body.extend(yield_star_throw_routes);
-        throw_resume_body.push(resume_sync(while_body_for_throw));
+        if !is_async_generator {
+            throw_resume_body.push(resume_sync(while_body_for_throw));
+        }
         // #6709: for async generators, `.next`/`.throw` are thin outer closures
         // driving a shared async-step `__agstep` closure so inner `await`s
         // suspend on the microtask queue; sync generators keep direct closures.
@@ -1495,35 +1446,39 @@ pub fn transform_generator_function_with_extra_captures(
             };
             let agstep_catch_id = alloc_local(next_local_id);
 
-            // `if (__is_error) { <throw routing> } else { <next dispatch> }`.
-            // An `await` that REJECTS re-enters the step with __is_error = true,
-            // routing the rejection to the enclosing catch exactly like an
-            // explicit `.throw()`; a settled `await` re-enters with
-            // __is_error = false, delivering the value through `__sent`.
-            // `if (op == 2) { <return arm> }` first: its completions return,
-            // and a route into a yielding finally falls through as next.
+            // One arm per operation, then the dispatch of `next`. A completion
+            // handed to a `yield*` loop is a `next` for the step. The return
+            // and throw arms leave (a completed activation) or choose the state
+            // of a handler and fall through. A rejected `await` is a throw.
             let mut return_arm = async_return_arm.expect("async return arm");
             perry_hir::analysis::remap_local_ids_in_stmts(
                 &mut return_arm,
                 &std::collections::HashMap::from([(return_param_id, next_param_id)]),
             );
-            let step_inner = vec![
-                Stmt::If {
-                    condition: Expr::Compare {
-                        byte_offset: fn_offset,
-                        op: CompareOp::Eq,
-                        left: Box::new(Expr::LocalGet(is_error_param_id)),
-                        right: Box::new(Expr::Number(2.0)),
-                    },
-                    then_branch: return_arm,
-                    else_branch: None,
+            throw_resume_body.push(Stmt::Expr(Expr::LocalSet(
+                next_param_id,
+                Box::new(Expr::Undefined),
+            )));
+            let mut step_inner: Vec<Stmt> = async_delegations
+                .iter()
+                .map(|delegation| delegation.receive(state_id, is_error_param_id, done_id))
+                .collect();
+            step_inner.push(Stmt::If {
+                condition: Expr::Compare {
+                    byte_offset: fn_offset,
+                    op: CompareOp::Eq,
+                    left: Box::new(Expr::LocalGet(is_error_param_id)),
+                    right: Box::new(Expr::Number(2.0)),
                 },
-                Stmt::If {
-                    condition: Expr::LocalGet(is_error_param_id),
-                    then_branch: throw_resume_body,
-                    else_branch: Some(next_resume_body),
-                },
-            ];
+                then_branch: return_arm,
+                else_branch: None,
+            });
+            step_inner.push(Stmt::If {
+                condition: Expr::LocalGet(is_error_param_id),
+                then_branch: throw_resume_body,
+                else_branch: None,
+            });
+            step_inner.extend(next_resume_body);
             let mut step_body = wrap_async_gen_step_body(
                 step_inner,
                 executing_id,
@@ -1547,6 +1502,7 @@ pub fn transform_generator_function_with_extra_captures(
                         name: "__val".to_string(),
                         ty: Type::Any,
                         is_rest: false,
+                        optional: false,
                         default: None,
                         decorators: Vec::new(),
                         arguments_object: None,
@@ -1557,6 +1513,7 @@ pub fn transform_generator_function_with_extra_captures(
                         name: "__gen_op".to_string(),
                         ty: Type::Any,
                         is_rest: false,
+                        optional: false,
                         default: None,
                         decorators: Vec::new(),
                         arguments_object: None,
@@ -1604,6 +1561,7 @@ pub fn transform_generator_function_with_extra_captures(
                     name: "__throw_val".to_string(),
                     ty: Type::Any,
                     is_rest: false,
+                    optional: false,
                     default: None,
                     decorators: Vec::new(),
                     arguments_object: None,
@@ -1651,6 +1609,7 @@ pub fn transform_generator_function_with_extra_captures(
                     name: "__val".to_string(),
                     ty: Type::Any,
                     is_rest: false,
+                    optional: false,
                     default: None,
                     decorators: Vec::new(),
                     arguments_object: None,
@@ -1739,6 +1698,7 @@ pub fn transform_generator_function_with_extra_captures(
                     name: "__gen_op".into(),
                     ty: Type::Number,
                     is_rest: false,
+                    optional: false,
                     default: None,
                     decorators: Vec::new(),
                     arguments_object: None,
@@ -1749,6 +1709,7 @@ pub fn transform_generator_function_with_extra_captures(
                     name: "__gen_arg".into(),
                     ty: Type::Any,
                     is_rest: false,
+                    optional: false,
                     default: None,
                     decorators: Vec::new(),
                     arguments_object: None,
@@ -1829,7 +1790,7 @@ pub fn transform_generator_function_with_extra_captures(
                     ids.push(resume_op_id.unwrap());
                 }
                 if has_yielding_finally {
-                    ids.push(pending_type_id);
+                    ids.extend(pending.iter().map(|p| p.kind));
                 }
                 ids
             } else {
@@ -1859,7 +1820,7 @@ pub fn transform_generator_function_with_extra_captures(
     // source names and annotations, into any admitted private async owner.
     let mut numbers = vec![state_id];
     if has_yielding_finally {
-        numbers.push(pending_type_id);
+        numbers.extend(pending.iter().map(|p| p.kind));
     }
     (numbers, vec![done_id, executing_id])
 }

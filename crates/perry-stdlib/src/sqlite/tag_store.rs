@@ -11,7 +11,7 @@ use perry_runtime::native_class_ids::SQLITE_TAG_STORE;
 use perry_runtime::native_payload::{
     self, NativePayloadFamily, OpenSerial, PayloadMiss, PayloadPrototype,
 };
-use perry_runtime::{js_array_get, js_array_is_array, js_array_length, ArrayHeader, JSValue};
+use perry_runtime::{ArrayHeader, JSValue, js_array_get, js_array_is_array, js_array_length};
 use std::collections::VecDeque;
 use std::ffi::CString;
 
@@ -47,6 +47,11 @@ pub(crate) struct NodeTagStore {
     capacity: usize,
     /// Least recently used first.
     cache: VecDeque<(String, OpenSerial)>,
+}
+/// Strings and serials of its own.
+impl perry_runtime::native_payload::Payload for NodeTagStore {
+    const RELEASE: perry_runtime::native_payload::ReleaseKind =
+        perry_runtime::native_payload::ReleaseKind::Leaf;
 }
 
 impl NodeTagStore {
@@ -154,7 +159,7 @@ unsafe fn template_args(args_arr: *const ArrayHeader) -> (String, Vec<f64>) {
         let rest = scope.root_nanbox_f64($rest);
         let (sql, values) =
             template_args(raw_addr_from_value(rest.get_nanbox_f64()) as *const ArrayHeader);
-        let value_roots: Vec<_> = values.iter().map(|v| scope.root_nanbox_f64(*v)).collect();
+        let value_roots: perry_runtime::gc::RootedSlice<'_> = values.iter().map(|v| scope.root_nanbox_f64(*v)).collect();
         let (serial, flags) = {
             let db = db_payload(db.get_nanbox_f64());
             (db.serial, db.cfg.stmt_flags())

@@ -149,10 +149,8 @@ fn json_escape_into(s: &str, out: &mut String) {
 /// NaN-boxed pointer tags or a plausible raw 48-bit pointer. Returns 0
 /// for anything that cannot reference a heap object.
 fn decode_slot_target(bits: u64) -> usize {
-    use crate::value::{BIGINT_TAG, POINTER_MASK, POINTER_TAG, STRING_TAG, TAG_MASK};
-    let tag = bits & TAG_MASK;
-    if tag == POINTER_TAG || tag == STRING_TAG || tag == BIGINT_TAG {
-        return (bits & POINTER_MASK) as usize;
+    if crate::value::is_heap_ref_bits(bits) {
+        return crate::value::heap_ref_addr(bits);
     }
     if (0x1000..=0x0000_FFFF_FFFF_FFFF).contains(&bits) {
         return bits as usize;
@@ -201,7 +199,7 @@ unsafe fn node_label(rec: &NodeRec) -> (u32, String) {
         }
         crate::gc_object_type_pat!() => {
             let obj = rec.user as *const crate::object::ObjectHeader;
-            let class_id = (*obj).class_id;
+            let class_id = crate::object::member_class_id((*obj).class_id);
             let name = if class_id != 0 {
                 crate::object::class_name_for_id(class_id).unwrap_or_else(|| "Object".to_string())
             } else {
@@ -331,8 +329,11 @@ pub(crate) fn gc_build_v8_heap_snapshot_json_with_format(format: HeapSnapshotFor
     // forces a full GC).
     //
     // The collection runs on precise roots like every other one: a top-level local that
-    // is unrooted here is the bug `scripts/gc_root_dominance_check.py` gates.
+    // is unrooted here is the bug `scripts/gc/gc_root_dominance_check.py` gates.
     js_gc_collect();
+    // `recs` holds plain addresses of cells, and a label can allocate (a function's `name`
+    // is made at its first read): no collection until the last of them was read.
+    let _no_collect = GcSuppressScope::new();
 
     // Free-list slots are dead-but-unreclaimed space inside live
     // blocks; exclude them from the dump.
@@ -527,8 +528,8 @@ pub(crate) fn gc_build_v8_heap_snapshot_json_with_format(format: HeapSnapshotFor
                 }
             }
         };
-    for i in 1..node_count {
-        if indegree[i] == 0 {
+    for (i, &incoming) in indegree.iter().enumerate().take(node_count).skip(1) {
+        if incoming == 0 {
             edges[0].push(Edge {
                 edge_type: EDGE_TYPE_SHORTCUT,
                 name_or_index: root_name,
@@ -637,6 +638,7 @@ mod tests {
 
     #[test]
     fn snapshot_keeps_shared_image_string_nodes_and_element_edges() {
+        crate::pheap::scan::test_force_scan();
         let _lock = crate::gc::global_side_table_test_lock();
         crate::gc::register_runtime_handle_root_scanner_for_tests();
         let scope = crate::gc::RuntimeHandleScope::new();
@@ -735,10 +737,12 @@ mod thread_metadata_tests {
         let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
         let tid = crate::agent::current_thread_native_id();
         assert_eq!(doc["snapshot"]["thread_id"].as_u64(), Some(tid));
-        assert!(doc["strings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s == &format!("(GC roots, thread {tid})")));
+        assert!(
+            doc["strings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s == &format!("(GC roots, thread {tid})"))
+        );
     }
 }

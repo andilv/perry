@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use perry_hir::{Expr, Module, Stmt};
 
-use super::{rewrite, Census};
+use super::{Census, rewrite};
 use crate::codegen::{ElisionFacts, FactsRecRep, FactsRecordLayout, ProgramFactsView};
-use crate::{compile_module, CompileOptions};
+use crate::{CompileOptions, compile_module};
 
 fn lower(src: &str) -> Module {
     let src = src.to_string();
@@ -29,10 +29,10 @@ fn let_id(m: &Module, name: &str) -> u32 {
     let mut ids = Vec::new();
     perry_hir::tdz_check::for_each_module_stmt_list(m, &mut |list| {
         for s in list {
-            if let Stmt::Let { id, name: n, .. } = s {
-                if n == name {
-                    ids.push(*id);
-                }
+            if let Stmt::Let { id, name: n, .. } = s
+                && n == name
+            {
+                ids.push(*id);
             }
         }
     });
@@ -154,7 +154,8 @@ fn an_assignment_writes_the_fields() {
 /// every lowering the rewritten forms take).
 #[test]
 fn the_rewritten_module_compiles() {
-    for src in [READS] {
+    {
+        let src = READS;
         let m = lower(src);
         let compile = |elision: ElisionFacts| {
             let opts = CompileOptions {
@@ -201,10 +202,9 @@ fn calls_of(m: &Module, fid: u32) -> Vec<u32> {
             byte_offset,
             ..
         } = e
+            && matches!(callee.as_ref(), Expr::FuncRef(id) if *id == fid)
         {
-            if matches!(callee.as_ref(), Expr::FuncRef(id) if *id == fid) {
-                out.push(*byte_offset);
-            }
+            out.push(*byte_offset);
         }
     });
     out
@@ -258,7 +258,7 @@ fn with_signature(
         assert_ne!(offset, 0, "a call offset");
         f.typed_calls.insert(offset, fid);
     }
-    for l in f.record_layouts.values_mut() {
+    for l in f.record_layouts.rows_mut().values_mut() {
         l.numeric = vec![true; l.keys.len()];
     }
     f
@@ -364,9 +364,11 @@ fn an_optional_record_parameter_has_a_presence_lane() {
     let (_, c, abi) = rewrite(&m, &on).expect("rewritten");
     assert_eq!((c.params, c.passed, c.materialized), (1, 1, 0), "{c:?}");
     let (fid, _) = function(&m, "use");
-    assert!(abi.fns[&fid].params[0]
-        .as_ref()
-        .is_some_and(|l| l.present.is_some()));
+    assert!(
+        abi.fns[&fid].params[0]
+            .as_ref()
+            .is_some_and(|l| l.present.is_some())
+    );
     let text = ir(&m, on);
     let define = sig_define(&text, "use").expect("use$sig");
     assert_eq!(define.matches("double %arg").count(), 3, "{define}");
@@ -469,17 +471,14 @@ fn a_function_with_a_member_form_typed_call_keeps_boxed_slots() {
             byte_offset,
             ..
         } = e
-        {
-            if let Expr::PropertyGet {
+            && let Expr::PropertyGet {
                 property,
                 byte_offset: at,
                 ..
             } = callee.as_ref()
-            {
-                if property == "m" {
-                    offsets.push(if *at != 0 { *at } else { *byte_offset });
-                }
-            }
+            && property == "m"
+        {
+            offsets.push(if *at != 0 { *at } else { *byte_offset });
         }
     });
     assert_eq!(offsets.len(), 1, "the member call");
@@ -498,10 +497,10 @@ fn let_ids(m: &Module, prefix: &str) -> Vec<u32> {
     let mut ids = Vec::new();
     perry_hir::tdz_check::for_each_module_stmt_list(m, &mut |list| {
         for s in list {
-            if let Stmt::Let { id, name, .. } = s {
-                if name.starts_with(prefix) {
-                    ids.push(*id);
-                }
+            if let Stmt::Let { id, name, .. } = s
+                && name.starts_with(prefix)
+            {
+                ids.push(*id);
             }
         }
     });
@@ -595,28 +594,30 @@ fn the_lanes_of_number_fields_carry_the_fields_facts() {
     let mut declared = 0;
     perry_hir::tdz_check::for_each_module_stmt_list(&out, &mut |list| {
         for s in list {
-            if let Stmt::Let { id, ty, .. } = s {
-                if abi.number_lanes.contains(id) {
-                    assert!(matches!(ty, perry_hir::types::Type::Number), "{ty:?}");
-                    declared += 1;
-                }
+            if let Stmt::Let { id, ty, .. } = s
+                && abi.number_lanes.contains(id)
+            {
+                assert!(matches!(ty, perry_hir::types::Type::Number), "{ty:?}");
+                declared += 1;
             }
         }
     });
     assert!(declared > 0);
     let mut installed = Arc::new(on.clone());
     super::rewrite_module(&m, &mut installed).expect("rewritten");
-    assert!(abi
-        .number_lanes
-        .iter()
-        .all(|id| installed.number_inputs.contains(id)));
-    assert!(abi
-        .int32_lanes
-        .iter()
-        .all(|id| installed.int32_inputs.contains(id)));
+    assert!(
+        abi.number_lanes
+            .iter()
+            .all(|id| installed.number_inputs.contains(id))
+    );
+    assert!(
+        abi.int32_lanes
+            .iter()
+            .all(|id| installed.int32_inputs.contains(id))
+    );
     // Negative control: a lane the facts give no Number field stays untyped.
     let mut boxed = with_signature(&m, base, "mk", &[None], Some(false));
-    for l in boxed.record_layouts.values_mut() {
+    for l in boxed.record_layouts.rows_mut().values_mut() {
         l.numeric = vec![false; l.keys.len()];
     }
     let (_, _, abi) = rewrite(&m, &boxed).expect("rewritten");

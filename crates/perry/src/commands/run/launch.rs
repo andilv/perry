@@ -102,8 +102,10 @@ pub fn launch_native(exe_path: &Path, program_args: &[String], format: OutputFor
     // Execute inside the bundle so Foundation and AppKit see its application
     // identity. Direct execution preserves argv, terminal I/O, and exit status.
     let executable = native_executable_path(&exe)?;
-    let status = Command::new(&executable)
-        .args(program_args)
+    let mut command = Command::new(&executable);
+    command.args(program_args);
+    crate::commands::compile::detach_program(&mut command);
+    let status = command
         .status()
         .map_err(|e| anyhow!("Failed to launch {}: {}", exe.display(), e))?;
 
@@ -218,8 +220,10 @@ mod macos_bundle_tests {
             .unwrap();
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(7));
-        assert!(String::from_utf8_lossy(&output.stdout)
-            .contains("argv=argument with spaces input=input witness\n"));
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("argv=argument with spaces input=input witness\n")
+        );
         assert!(String::from_utf8_lossy(&output.stderr).contains("stderr witness\n"));
     }
 }
@@ -304,6 +308,10 @@ pub fn launch_ios_device(
 fn perry_env() -> Vec<(String, String)> {
     let mut vars: Vec<_> = std::env::vars_os()
         .filter(|(k, _)| k.as_encoded_bytes().starts_with(b"PERRY_"))
+        .filter(|(k, _)| {
+            let knob = crate::commands::compile::debug_knob_env();
+            !knob.iter().any(|name| k == name)
+        })
         .filter_map(|(k, v)| match (k.into_string(), v.into_string()) {
             (Ok(k), Ok(v)) => Some((k, v)),
             (k, _) => {
@@ -349,6 +357,29 @@ fn devicectl_launch_command(udid: &str, bundle_id: &str, vars: Vec<(String, Stri
     }
     cmd.arg(bundle_id);
     cmd
+}
+
+/// Launch a web build: open HTML in browser
+pub fn launch_web(html_path: &Path, format: OutputFormat) -> Result<()> {
+    if let OutputFormat::Text = format {
+        println!();
+        println!("Opening {} in browser...", html_path.display());
+    }
+
+    let cmd = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "windows") {
+        "start"
+    } else {
+        "xdg-open"
+    };
+
+    Command::new(cmd)
+        .arg(html_path)
+        .status()
+        .map_err(|e| anyhow!("Failed to open browser: {}", e))?;
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -414,27 +445,4 @@ mod apple_launch_env_tests {
             ]
         );
     }
-}
-
-/// Launch a web build: open HTML in browser
-pub fn launch_web(html_path: &Path, format: OutputFormat) -> Result<()> {
-    if let OutputFormat::Text = format {
-        println!();
-        println!("Opening {} in browser...", html_path.display());
-    }
-
-    let cmd = if cfg!(target_os = "macos") {
-        "open"
-    } else if cfg!(target_os = "windows") {
-        "start"
-    } else {
-        "xdg-open"
-    };
-
-    Command::new(cmd)
-        .arg(html_path)
-        .status()
-        .map_err(|e| anyhow!("Failed to open browser: {}", e))?;
-
-    Ok(())
 }

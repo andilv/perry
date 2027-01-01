@@ -1,3 +1,6 @@
+use crate::expr::i32_fast_path::I32LoweringFacts;
+use crate::expr::record_value::ConversionRecord;
+use crate::native_value::rep::BufferViewShape;
 use anyhow::Result;
 use perry_hir::Expr;
 
@@ -6,12 +9,12 @@ use crate::native_value::{
     BufferIndexUnit, ExpectedNativeRep, LoweredValue, MaterializationReason,
 };
 use crate::rooting;
-use crate::types::{DOUBLE, F32, I16, I32, I64, I8, PTR};
+use crate::types::{DOUBLE, F32, I8, I16, I32, I64, PTR};
 
 use super::{
-    attach_buffer_view_facts, bounds_for_buffer_access_width, buffer_alias_metadata_suffix,
+    FnCtx, attach_buffer_view_facts, bounds_for_buffer_access_width, buffer_alias_metadata_suffix,
     buffer_view_lowered_value, can_lower_expr_as_i32, effective_alias_state_for_access,
-    int_range_expr, is_numeric_expr, lower_expr, lower_expr_native, FnCtx,
+    int_range_expr, is_numeric_expr, lower_expr, lower_expr_native,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -164,6 +167,16 @@ impl BufferAccessSpec {
         }
     }
 
+    /// The view's elements are the ones this access names. The HIR spells an
+    /// access by the declaration of its receiver, and the view has the kind of
+    /// the array that was constructed: `const f: Uint8Array = new
+    /// Float64Array(8) as any`.
+    fn fits(&self, view: &crate::native_value::BufferViewSlot) -> bool {
+        self.element_width_bytes == view.element_width_bytes
+            && (view.elem != BufferElem::I8
+                || (self.signed && matches!(self.index_unit, BufferIndexUnit::Element)))
+    }
+
     pub(crate) fn bounds_width_units(&self) -> u32 {
         match self.index_unit {
             BufferIndexUnit::Byte => self.width_bytes.max(1),
@@ -240,12 +253,7 @@ fn lower_value_i32(ctx: &mut FnCtx<'_>, value: &Expr) -> Result<String> {
 /// `valueOf` / `toString` / `Symbol.toPrimitive` call and no TypeError.
 pub(crate) fn byte_store_tonumber_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_BYTE_STORE_TONUMBER").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_BYTE_STORE_TONUMBER"))
 }
 
 /// Does a byte store (`Uint8ArraySet`, `BufferIndexSet`) of `value` need the
@@ -291,15 +299,18 @@ pub(crate) fn typed_array_store_value_is_native(
 pub(crate) fn can_lower_integer_typed_array_store_value(ctx: &FnCtx<'_>, value: &Expr) -> bool {
     can_lower_expr_as_i32(
         value,
-        &ctx.i32_counter_slots,
-        ctx.flat_const_arrays,
-        &ctx.array_row_aliases,
-        ctx.native_facts.integer_locals(),
-        &ctx.const_number_locals,
-        ctx.clamp3_functions,
-        ctx.clamp_u8_functions,
-        ctx.integer_returning_functions,
-        ctx.i32_identity_functions,
+        I32LoweringFacts {
+            i32_slots: &ctx.i32_counter_slots,
+            flat_const_arrays: ctx.flat_const_arrays,
+            array_row_aliases: &ctx.array_row_aliases,
+            integer_locals: ctx.native_facts.integer_locals(),
+            const_number_locals: &ctx.const_number_locals,
+            clamp3_fns: ctx.clamp3_functions,
+            clamp_u8_fns: ctx.clamp_u8_functions,
+            integer_returning_fns: ctx.integer_returning_functions,
+            i32_identity_fns: ctx.i32_identity_functions,
+            unsigned_locals: ctx.unsigned_i32_locals,
+        },
     ) || int_range_expr(ctx, value)
         .is_some_and(|range| range.min >= i32::MIN as i64 && range.max <= i32::MAX as i64)
 }
@@ -331,7 +342,7 @@ pub(crate) fn can_lower_buffer_access_without_calls(
         },
         _ => return false,
     };
-    if !view.pointer_state.is_stable() {
+    if !view.pointer_state.is_stable() || !spec.fits(view) {
         return false;
     }
     if !view.storage_inline_proven && rooting::operand_may_collect(ctx, index_expr) {
@@ -371,7 +382,7 @@ pub(crate) fn lower_buffer_access_proof(
         },
         _ => return Ok(None),
     };
-    if !view.pointer_state.is_stable() {
+    if !view.pointer_state.is_stable() || !spec.fits(&view) {
         return Ok(None);
     }
 
@@ -418,8 +429,15 @@ pub(crate) fn lower_buffer_access_proof(
         return Ok(None);
     }
     let index = lower_index_i32_value(ctx, index_expr)?;
-    let index_window = crate::collectors::static_index_window(index_expr)
-        .filter(|&(lo, hi)| lo >= 0 && hi <= i64::from(i32::MAX));
+    let index_window = crate::collectors::static_index_window(index_expr).filter(|&(lo, hi)| {
+        // The window may be wider than the range that proved the bounds:
+        // `32 & 3` has the window [0, 32]. Then the index itself is checked.
+        let end = hi + i64::from(spec.bounds_width_units());
+        lo >= 0
+            && hi <= i64::from(i32::MAX)
+            && !matches!(view.length_source,
+                    Some(crate::native_value::LengthSource::Constant(len)) if end > len)
+    });
     let access_mode = BufferAccessMode::UncheckedNative;
     let may_emit_inbounds =
         matches!(access_mode, BufferAccessMode::UncheckedNative) && bounds.allows_inbounds();
@@ -576,13 +594,15 @@ fn record_buffer_view(
     let buffer_value = buffer_view_lowered_value(
         &emission.data_ptr,
         &emission.len_i32,
-        proof.view.elem.clone(),
-        proof.view.element_width_bytes,
-        proof.view.index_unit,
-        proof.view.view_byte_offset,
-        proof.view.length_offset_from_data,
-        proof.bounds.clone(),
-        proof.alias.clone(),
+        BufferViewShape {
+            elem: proof.view.elem.clone(),
+            element_width_bytes: proof.view.element_width_bytes,
+            index_unit: proof.view.index_unit,
+            view_byte_offset: proof.view.view_byte_offset,
+            length_offset_from_data: proof.view.length_offset_from_data,
+            bounds: proof.bounds.clone(),
+            alias: proof.alias.clone(),
+        },
     );
     let facts = access_facts_for_spec(spec, &proof.view, Some(&emission.len_i32));
     ctx.record_lowered_value_with_access_mode_and_conversion(
@@ -590,15 +610,17 @@ fn record_buffer_view(
         Some(proof.buffer_local_id),
         spec.buffer_consumer,
         &buffer_value,
-        Some(proof.bounds.clone()),
-        Some(proof.alias.clone()),
-        Some(proof.access_mode),
-        None,
-        None,
-        Some(facts),
-        proof.may_emit_inbounds,
-        proof.may_emit_noalias,
-        vec![format!("elem={:?}", proof.view.elem)],
+        ConversionRecord {
+            bounds_state: Some(proof.bounds.clone()),
+            alias_state: Some(proof.alias.clone()),
+            access_mode: Some(proof.access_mode),
+            materialization_reason: None,
+            scalar_conversion: None,
+            buffer_access: Some(facts),
+            emitted_inbounds: proof.may_emit_inbounds,
+            emitted_noalias: proof.may_emit_noalias,
+            notes: vec![format!("elem={:?}", proof.view.elem)],
+        },
     );
     attach_buffer_view_facts(ctx, &proof.view);
 }
@@ -627,15 +649,17 @@ pub(crate) fn lower_buffer_load(
         Some(proof.buffer_local_id),
         spec.access_consumer,
         &u8_value,
-        Some(proof.bounds.clone()),
-        Some(proof.alias.clone()),
-        Some(proof.access_mode),
-        None,
-        None,
-        Some(facts),
-        proof.may_emit_inbounds,
-        proof.may_emit_noalias,
-        vec![format!("zext_to={}", result_i32)],
+        ConversionRecord {
+            bounds_state: Some(proof.bounds.clone()),
+            alias_state: Some(proof.alias.clone()),
+            access_mode: Some(proof.access_mode),
+            materialization_reason: None,
+            scalar_conversion: None,
+            buffer_access: Some(facts),
+            emitted_inbounds: proof.may_emit_inbounds,
+            emitted_noalias: proof.may_emit_noalias,
+            notes: vec![format!("zext_to={}", result_i32)],
+        },
     );
     attach_buffer_view_facts(ctx, &proof.view);
     let result = LoweredValue::i32(result_i32);
@@ -646,15 +670,17 @@ pub(crate) fn lower_buffer_load(
             Some(proof.buffer_local_id),
             consumer,
             &result,
-            Some(proof.bounds.clone()),
-            Some(proof.alias.clone()),
-            Some(proof.access_mode),
-            None,
-            None,
-            Some(facts),
-            false,
-            false,
-            Vec::new(),
+            ConversionRecord {
+                bounds_state: Some(proof.bounds.clone()),
+                alias_state: Some(proof.alias.clone()),
+                access_mode: Some(proof.access_mode),
+                materialization_reason: None,
+                scalar_conversion: None,
+                buffer_access: Some(facts),
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: Vec::new(),
+            },
         );
         attach_buffer_view_facts(ctx, &proof.view);
     }
@@ -668,18 +694,21 @@ pub(crate) fn lower_buffer_store(
     value_expr: &Expr,
     spec: BufferAccessSpec,
 ) -> Result<Option<StoreResult>> {
+    let view = match buffer_expr {
+        Expr::LocalGet(id) => ctx.receiver_descriptors.buffer_view(id),
+        _ => None,
+    };
+    // This store truncates, and a clamped array's does not.
+    if view.is_some_and(|view| view.elem != BufferElem::U8) {
+        return Ok(None);
+    }
     // Same cached-view rule as `lower_buffer_access_proof`, applied before the
     // index is lowered: returning `None` afterward would make the caller's
     // fallback evaluate the index twice. Inline-owned storage is non-movable;
     // view storage must use the dynamic path when the RHS can collect.
-    let value_crosses_cached_view = match buffer_expr {
-        Expr::LocalGet(id) => ctx
-            .receiver_descriptors
-            .buffer_view(id)
-            .is_some_and(|view| !view.storage_inline_proven),
-        _ => false,
-    } && rooting::operand_may_collect(ctx, value_expr);
-    if value_crosses_cached_view {
+    if view.is_some_and(|view| !view.storage_inline_proven)
+        && rooting::operand_may_collect(ctx, value_expr)
+    {
         return Ok(None);
     }
     // The inline store takes the value as a native int32: a value that needs
@@ -723,15 +752,17 @@ pub(crate) fn lower_buffer_store(
         Some(proof.buffer_local_id),
         spec.access_consumer,
         &stored,
-        Some(proof.bounds.clone()),
-        Some(proof.alias.clone()),
-        Some(proof.access_mode),
-        None,
-        None,
-        Some(facts),
-        proof.may_emit_inbounds,
-        proof.may_emit_noalias,
-        vec![format!("source_i32={}", val_i32)],
+        ConversionRecord {
+            bounds_state: Some(proof.bounds.clone()),
+            alias_state: Some(proof.alias.clone()),
+            access_mode: Some(proof.access_mode),
+            materialization_reason: None,
+            scalar_conversion: None,
+            buffer_access: Some(facts),
+            emitted_inbounds: proof.may_emit_inbounds,
+            emitted_noalias: proof.may_emit_noalias,
+            notes: vec![format!("source_i32={}", val_i32)],
+        },
     );
     attach_buffer_view_facts(ctx, &proof.view);
     let result = match raw_value {
@@ -856,15 +887,17 @@ pub(crate) fn lower_typed_array_load(
         Some(proof.buffer_local_id),
         spec.result_consumer.unwrap_or("TypedArrayGet.native_value"),
         &result,
-        Some(proof.bounds.clone()),
-        Some(proof.alias.clone()),
-        Some(proof.access_mode),
-        None,
-        None,
-        Some(facts),
-        proof.may_emit_inbounds,
-        proof.may_emit_noalias,
-        vec![format!("elem={:?}", proof.view.elem)],
+        ConversionRecord {
+            bounds_state: Some(proof.bounds.clone()),
+            alias_state: Some(proof.alias.clone()),
+            access_mode: Some(proof.access_mode),
+            materialization_reason: None,
+            scalar_conversion: None,
+            buffer_access: Some(facts),
+            emitted_inbounds: proof.may_emit_inbounds,
+            emitted_noalias: proof.may_emit_noalias,
+            notes: vec![format!("elem={:?}", proof.view.elem)],
+        },
     );
     attach_buffer_view_facts(ctx, &proof.view);
     Ok(Some(result))
@@ -938,16 +971,17 @@ pub(crate) fn lower_typed_array_store(
         return Ok(None);
     }
 
-    let Some(proof) = lower_buffer_access_proof(ctx, array_expr, index_expr, spec)? else {
-        return Ok(None);
-    };
-    let expected = match proof.view.elem {
+    // Decided before the index is evaluated.
+    let expected = match view.elem {
         BufferElem::I8 | BufferElem::U8 | BufferElem::I16 | BufferElem::U16 | BufferElem::I32 => {
             ExpectedNativeRep::I32
         }
         BufferElem::U32 => ExpectedNativeRep::U32,
         BufferElem::F32 | BufferElem::F64 => ExpectedNativeRep::F64,
         BufferElem::U8Clamped => return Ok(None),
+    };
+    let Some(proof) = lower_buffer_access_proof(ctx, array_expr, index_expr, spec)? else {
+        return Ok(None);
     };
     // #7640 section E: do not derive `data_ptr` / `elem_ptr` until after the
     // RHS has been evaluated. A numeric RHS can still be a call, and a raw
@@ -1027,15 +1061,17 @@ pub(crate) fn lower_typed_array_store(
         Some(proof.buffer_local_id),
         spec.access_consumer,
         &stored,
-        Some(proof.bounds.clone()),
-        Some(proof.alias.clone()),
-        Some(proof.access_mode),
-        None,
-        None,
-        Some(facts),
-        proof.may_emit_inbounds,
-        proof.may_emit_noalias,
-        vec![format!("elem={:?}", proof.view.elem)],
+        ConversionRecord {
+            bounds_state: Some(proof.bounds.clone()),
+            alias_state: Some(proof.alias.clone()),
+            access_mode: Some(proof.access_mode),
+            materialization_reason: None,
+            scalar_conversion: None,
+            buffer_access: Some(facts),
+            emitted_inbounds: proof.may_emit_inbounds,
+            emitted_noalias: proof.may_emit_noalias,
+            notes: vec![format!("elem={:?}", proof.view.elem)],
+        },
     );
     attach_buffer_view_facts(ctx, &proof.view);
     Ok(Some(StoreResult { result }))

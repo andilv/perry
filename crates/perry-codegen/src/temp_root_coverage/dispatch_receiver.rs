@@ -12,8 +12,8 @@
 //!
 //! Nothing faults at the move: the probe fails its `obj_type == GC_TYPE_OBJECT`
 //! check on the recycled cell and answers TAG_UNDEFINED, so the wrong answer
-//! surfaces several steps downstream. `tests/fixtures/programs/test_gap_9417_dispatch_
-//! receiver_roots.ts` is the end-to-end half of this, and it fails
+//! surfaces several steps downstream. `language/class/
+//! dispatch-receiver-roots` is the end-to-end half of this, and it fails
 //! deterministically without GC environment knobs.
 //!
 //! # Non-vacuity
@@ -35,7 +35,7 @@ use super::{allocating, entry_opts, under_both_lowerings};
 use crate::testing::temp_slots::{
     assert_rooted_across, first_call_result, temp_root_slot_holding, temp_root_slots,
 };
-use crate::{compile_module, AppMetadata, CompileOptions};
+use crate::{AppMetadata, CompileOptions, compile_module};
 use perry_hir::types::Type;
 use perry_hir::{Expr, Function, Module, Param, Stmt};
 
@@ -119,6 +119,7 @@ fn tagged_class_with_rest_method() -> perry_hir::Class {
         default: None,
         decorators: Vec::new(),
         is_rest: true,
+        optional: false,
         arguments_object: None,
     });
     class
@@ -263,6 +264,7 @@ fn main_ir_for_known_dispatch(name: &str, arg: Expr) -> String {
 /// rooted slot — it lives its whole life in an SSA register".
 #[test]
 fn a_dispatch_receiver_is_rooted_across_its_argument_list() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
     under_both_lowerings(|lowering| {
         let ir = main_ir_for_dispatch("dispatch_receiver_rooted.ts", vec![allocating()]);
         let producer = first_call_result(&ir, "perry_fn_dispatch_receiver_rooted_ts__makeTagged")
@@ -289,6 +291,29 @@ fn a_dispatch_receiver_is_rooted_across_its_argument_list() {
             "{lowering}: #9480 — the final argument is consumed without an intervening \
              collection point and must not pay a root slot; {last_arg} was rooted:\n{ir}"
         );
+    });
+}
+
+/// The small form of a call that runs once reads the member first, so the
+/// receiver and the member are both live across the argument list.
+#[test]
+fn a_call_that_runs_once_roots_its_receiver_and_its_member() {
+    under_both_lowerings(|lowering| {
+        let ir = main_ir_for_dispatch("dispatch_once_rooted.ts", vec![allocating()]);
+        assert!(ir.contains("\"perry-runs-once\""), "{lowering}: no subject");
+        let call = if ir.contains("@js_method_call_split_text(") {
+            "js_method_call_split_text"
+        } else {
+            "js_method_call_split"
+        };
+        for producer in [
+            "perry_fn_dispatch_once_rooted_ts__makeTagged",
+            "js_bm_lookup",
+        ] {
+            let value = first_call_result(&ir, producer)
+                .unwrap_or_else(|| panic!("{lowering}: no call to `{producer}`:\n{ir}"));
+            assert_rooted_across(&ir, &value, call, &format!("{lowering}: {producer}"));
+        }
     });
 }
 
@@ -384,6 +409,7 @@ fn known_class_dispatch_uses_the_same_suffix_windows() {
 /// this is the safety control for #9480's narrowed ordinary-call case.
 #[test]
 fn rest_dispatch_keeps_the_post_argument_window() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
     under_both_lowerings(|lowering| {
         let ordinary = main_ir_for_dispatch("ordinary_dispatch_window.ts", vec![allocating()]);
         let ir = main_ir_for_dispatch_case(

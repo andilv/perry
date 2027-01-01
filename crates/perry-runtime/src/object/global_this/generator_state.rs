@@ -8,6 +8,8 @@
 use super::generator::*;
 use super::*;
 use crate::codegen_abi::LayoutWord;
+use crate::object::native_module::MethodBody;
+use crate::object::shapes::LayoutFacts;
 
 // Private evaluation brands occupy the low serial range. Reserve a high
 // identity for the intrinsic sync-generator brand, carried by all transitions.
@@ -49,11 +51,13 @@ pub(crate) unsafe fn install_class_symbol_method(
         crate::object::native_module::class_method_declaration_value(
             owner.get_nanbox_f64(),
             name.as_bytes(),
-            body,
-            params,
-            false,
-            rest,
-            entry,
+            MethodBody {
+                body,
+                params,
+                synthetic: false,
+                rest,
+                entry,
+            },
             true,
         )
     };
@@ -165,12 +169,14 @@ pub(super) fn record_birth_shape(brand: u64) -> LayoutWord {
     let shape = crate::object::shapes::publish_shape_result(
         crate::object::shapes::shape_descriptor_intern_with_rep(
             list,
-            1,
-            1,
-            0,
-            crate::object::shapes::ShapeObjectKind::Ordinary,
-            0,
-            crate::object::shapes::PROTO_ID_RECORD_HELD,
+            LayoutFacts {
+                logical_key_count: 1,
+                live_inline_slot_count: 1,
+                semantic_generation: 0,
+                object_kind: crate::object::shapes::ShapeObjectKind::Ordinary,
+                hole_count: 0,
+                proto_id: crate::object::shapes::PROTO_ID_RECORD_HELD,
+            },
             summary,
             crate::object::field_rep::REP_ANY,
             &[brand],
@@ -223,12 +229,14 @@ pub(super) fn shape_held_birth_shape_for(proto: f64, brand: u64) -> LayoutWord {
     let shape = crate::object::shapes::publish_shape_result(
         crate::object::shapes::shape_descriptor_intern_with_rep(
             list,
-            1,
-            1,
-            0,
-            crate::object::shapes::ShapeObjectKind::Ordinary,
-            0,
-            proto_id,
+            LayoutFacts {
+                logical_key_count: 1,
+                live_inline_slot_count: 1,
+                semantic_generation: 0,
+                object_kind: crate::object::shapes::ShapeObjectKind::Ordinary,
+                hole_count: 0,
+                proto_id,
+            },
             summary,
             crate::object::field_rep::REP_ANY,
             &[brand],
@@ -629,17 +637,12 @@ pub(crate) unsafe fn resume_fixed_step(
     }
     set(3, crate::value::TAG_TRUE);
     if op == 0.0 {
-        // The ordinary next() call sends undefined. Its bits prove there is
-        // no managed edge to publish, just as for the frame's done/executing
-        // controls. Keep the full slot operation for sent values that need the
-        // barrier.
-        if arg.to_bits() == crate::value::TAG_UNDEFINED {
-            set(2, crate::value::TAG_UNDEFINED);
-        } else {
-            state.with_const_ptr::<crate::closure::ClosureHeader, _>(|p| {
-                js_generator_set_slot(p.cast_mut(), 2, arg.to_bits())
-            });
-        }
+        // The sent slot may still hold the previous sent value (the body does
+        // not clear it), so also an `undefined` takes the full slot operation:
+        // it logs the old word while a cycle marks.
+        state.with_const_ptr::<crate::closure::ClosureHeader, _>(|p| {
+            js_generator_set_slot(p.cast_mut(), 2, arg.to_bits())
+        });
     }
     // next consumes the sent slot from this refreshed frame at body entry,
     // including after barrier work. Abrupt arguments cross no slot barrier;
@@ -702,18 +705,18 @@ pub extern "C-unwind" fn js_generator_resume_executing() -> f64 {
 /// existing metadata facts before asking the general allocating mark path.
 unsafe fn prototype_identity(value: f64) -> Option<u64> {
     let addr = (value.to_bits() & crate::value::POINTER_MASK) as usize;
-    if let Some(header) = crate::value::addr_class::try_read_gc_header(addr) {
-        if crate::object_has_meta_word!(header.obj_type) {
-            let meta = crate::meta_read!(crate::meta_obj_from_type!(
-                addr as *const ObjectHeader as *mut _,
-                header.obj_type,
-            ));
-            if !meta.is_null()
-                && (*meta).flags & crate::object::OBJECT_META_FLAG_IS_PROTOTYPE != 0
-                && (*meta).proto_serial != 0
-            {
-                return Some((*meta).proto_serial);
-            }
+    if let Some(header) = crate::value::addr_class::try_read_gc_header(addr)
+        && crate::object_has_meta_word!(header.obj_type)
+    {
+        let meta = crate::meta_read!(crate::meta_obj_from_type!(
+            addr as *const ObjectHeader as *mut _,
+            header.obj_type,
+        ));
+        if !meta.is_null()
+            && (*meta).flags & crate::object::OBJECT_META_FLAG_IS_PROTOTYPE != 0
+            && (*meta).proto_serial != 0
+        {
+            return Some((*meta).proto_serial);
         }
     }
     crate::object::proto_validity::mark_object_as_prototype(addr)
@@ -919,7 +922,7 @@ pub(super) unsafe fn birth_prototype_holder(
 /// JSValue scanner; no capture-layout update or callable check is needed.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn js_generator_set_slot(
+pub(crate) unsafe extern "C" fn js_generator_set_slot(
     state: *mut crate::closure::ClosureHeader,
     index: u32,
     bits: u64,

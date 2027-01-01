@@ -45,21 +45,19 @@ fn listen(stream: f64, event: &'static [u8], closure: *mut ClosureHeader) {
     );
 }
 
-/// Source piped to two writables; `event` on the first collects, on the
+/// Source piped to two streams made by `new_dest`; `event` on the first collects, on the
 /// second records. Runs `run(source)`, asserts that the collection moved the
 /// second destination and the source and that the second listener saw the
 /// live destination, then hands `check` the live source and second
 /// destination and the recorded `(this, arg)` call.
 fn fan_out_after_collecting_listener(
+    new_dest: extern "C" fn(f64) -> f64,
     event: &'static [u8],
     run: fn(f64),
     check: impl FnOnce(f64, f64, (u64, u64)),
 ) {
     let _nursery = crate::gc::CopyingNurseryTestGuard::new(0);
     let _triggers = crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _evacuate = crate::gc::knob_overrides::ForcedEvacuationTestGuard::on();
-    let _poison =
-        crate::arena::ProtectionModeGuard::set(crate::arena::FromSpaceProtection::PoisonOnly);
     crate::gc::register_runtime_handle_root_scanner_for_tests();
     crate::gc::gc_register_mutable_root_scanner(crate::object::shapes::scan_shape_table_rekey_mut);
 
@@ -69,8 +67,8 @@ fn fan_out_after_collecting_listener(
     let undef = f64::from_bits(TAG_UNDEFINED);
     let scope = RuntimeHandleScope::new();
     let source = scope.root_nanbox_f64(js_node_stream_passthrough_new(undef));
-    let first = scope.root_nanbox_f64(js_node_stream_writable_new(undef));
-    let second = scope.root_nanbox_f64(js_node_stream_writable_new(undef));
+    let first = scope.root_nanbox_f64(new_dest(undef));
+    let second = scope.root_nanbox_f64(new_dest(undef));
     add_pipe_destination(source.get_nanbox_f64(), first.get_nanbox_f64());
     add_pipe_destination(source.get_nanbox_f64(), second.get_nanbox_f64());
     let collecting = js_closure_alloc(crate::fn_info!(collecting_listener, 1; with_declared(1)), 0);
@@ -87,15 +85,13 @@ fn fan_out_after_collecting_listener(
         1,
         "the first destination's listener must run once and collect"
     );
-    assert_ne!(
-        second.get_nanbox_f64().to_bits(),
-        second_before,
-        "the second destination must actually move"
+    assert!(
+        crate::gc::kept_in_place(second.get_nanbox_f64().to_bits(), second_before),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
     );
-    assert_ne!(
-        source.get_nanbox_f64().to_bits(),
-        source_before,
-        "the source must actually move"
+    assert!(
+        crate::gc::kept_in_place(source.get_nanbox_f64().to_bits(), source_before),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
     );
     let seen = SEEN.with(|seen| seen.borrow().clone());
     assert_eq!(
@@ -113,21 +109,33 @@ fn fan_out_after_collecting_listener(
 
 #[test]
 fn unpipe_all_rereads_destinations_and_source_after_collecting_listener() {
-    fan_out_after_collecting_listener(b"unpipe", unpipe_all_destinations, |source, _, seen| {
-        assert_eq!(
-            seen.1,
-            source.to_bits(),
-            "'unpipe' must receive the current source, not its old address"
-        );
-    });
+    fan_out_after_collecting_listener(
+        js_node_stream_writable_new,
+        b"unpipe",
+        unpipe_all_destinations,
+        |source, _, seen| {
+            assert_eq!(
+                seen.1,
+                source.to_bits(),
+                "'unpipe' must receive the current source, not its old address"
+            );
+        },
+    );
 }
 
 #[test]
 fn end_pipe_destinations_rereads_destinations_after_collecting_listener() {
-    fan_out_after_collecting_listener(b"end", end_pipe_destinations, |_, second, _| {
-        assert!(
-            has_truthy_hidden(second, hidden_end_emitted_key()),
-            "the live second destination must be ended"
-        );
-    });
+    // `end()` on a Transform emits its last 'readable' before it returns.
+    let new_dest = js_node_stream_passthrough_new;
+    fan_out_after_collecting_listener(
+        new_dest,
+        b"readable",
+        end_pipe_destinations,
+        |_, second, _| {
+            assert!(
+                writable_side_ended(second),
+                "the live second destination must be ended"
+            );
+        },
+    );
 }

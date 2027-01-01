@@ -13,14 +13,13 @@ use crate::lower_string_concat::{
     lower_string_self_append_chain,
 };
 use crate::nanbox::double_literal;
-use crate::type_analysis::{is_map_expr, is_set_expr, receiver_class_name};
 use crate::types::{DOUBLE, I32, I64};
 
 use super::{
-    can_lower_expr_as_i32_in_current_region, emit_gated_root_nanbox_store,
-    emit_root_nanbox_store_for_expr, emit_root_nanbox_store_on_block, emit_shadow_slot_clear,
-    emit_shadow_slot_update_for_expr, lower_expr, lower_expr_as_i32, lower_pod_local_reassignment,
-    materialize_pod_value_copy, nanbox_string_inline, FnCtx, TrustedBoxCapturePtr,
+    FnCtx, TrustedBoxCapturePtr, can_lower_expr_as_i32_in_current_region,
+    emit_gated_root_nanbox_store, emit_root_nanbox_store_for_expr, emit_root_nanbox_store_on_block,
+    emit_shadow_slot_clear, emit_shadow_slot_update_for_expr, lower_expr, lower_expr_as_i32,
+    lower_pod_local_reassignment, materialize_pod_value_copy, nanbox_string_inline,
 };
 
 pub(super) mod facts_const_number;
@@ -64,7 +63,7 @@ fn emit_box_read(ctx: &mut FnCtx<'_>, id: u32, ptr: &str, trusted: bool) -> Stri
 /// parameter that a closure captures and the body reassigns) no longer pays
 /// the call and its allocator range probe.
 fn emit_local_box_read(ctx: &mut FnCtx<'_>, id: u32, box_ptr: &str) -> String {
-    use crate::expr::receiver_range::{emit_field_ptr, HANDLE_FLOOR};
+    use crate::expr::receiver_range::{HANDLE_FLOOR, emit_field_ptr};
     use crate::runtime_abi::{GC_FLAG_FORWARDED, GC_HEADER_SIZE, GC_TYPE_BOX};
     // GcHeader word: obj_type (byte 0), gc_flags (byte 1), _reserved (2..4),
     // size (4..8). Compare kind, the forwarded bit and the size; ignore the
@@ -173,7 +172,8 @@ fn load_trusted_box_capture_bits(
 /// is the box, or the scope object that holds the binding's slot; the same
 /// shape as `scope_env::access::write_bits`.
 fn store_captured_cell(ctx: &mut FnCtx<'_>, capture: &TrustedBoxCapturePtr, bits: &str) {
-    // Abrupt RHS completion performed no store (see `emit_write_barrier`).
+    // Abrupt RHS completion performed no store: emit neither the barrier nor
+    // the store.
     if ctx.block().is_terminated() {
         return;
     }
@@ -221,6 +221,29 @@ fn load_closure_capture_bits_inline(
     let slot_addr = blk.add(I64, closure_ptr, &offset.to_string());
     let slot_ptr = blk.inttoptr(I64, &slot_addr);
     blk.load(I64, &slot_ptr)
+}
+
+/// The running closure holds the value of the captured binding `id` itself,
+/// not a box or an int cell: [`read_unboxed_capture`] is what a read of `id`
+/// gives.
+pub(crate) fn is_unboxed_capture(ctx: &FnCtx<'_>, id: u32) -> bool {
+    ctx.closure_captures.contains_key(&id)
+        && !ctx.boxed_vars.contains(&id)
+        && !ctx.scalar_replaced.contains_key(&id)
+        && !ctx.pod_records.contains_key(&id)
+        && !ctx.closure_object_unread
+        && ctx.resume_locals.is_none()
+        && (ctx.current_closure_slot.is_some() || ctx.current_closure_ptr.is_some())
+        && !crate::scope_env::int_cell::is_int_cell(ctx, id)
+}
+
+/// The value of an [`is_unboxed_capture`] binding: two loads, no call.
+pub(crate) fn read_unboxed_capture(ctx: &mut FnCtx<'_>, id: u32) -> String {
+    let index = ctx.closure_captures[&id];
+    let closure = super::shadow_slot::try_current_closure_ptr_value(ctx)
+        .expect("is_unboxed_capture requires the closure");
+    let bits = load_closure_capture_bits_inline(ctx, &closure, index);
+    ctx.block().bitcast_i64_to_double(&bits)
 }
 
 /// The private continuation proves this capture layout and index. Birth
@@ -321,7 +344,7 @@ pub(crate) fn with_non_escaping_read<T>(
 /// leaves its string as it is ([`operand_keeps_string`]): a comparison yields
 /// a boolean, and no step of it hands an operand string to user code
 /// (`s === f(s)` keeps its argument read marking).
-pub(crate) fn compare_operand_read(ctx: &FnCtx<'_>, left: &Expr, right: &Expr) -> Option<u32> {
+fn compare_operand_read(ctx: &FnCtx<'_>, left: &Expr, right: &Expr) -> Option<u32> {
     let direct = |direct: &Expr, other: &Expr| match direct {
         Expr::LocalGet(id) if !expr_reads(other, *id) && operand_keeps_string(ctx, other, *id) => {
             Some(*id)
@@ -331,6 +354,40 @@ pub(crate) fn compare_operand_read(ctx: &FnCtx<'_>, left: &Expr, right: &Expr) -
     direct(left, right).or_else(|| direct(right, left))
 }
 
+/// Lower the comparison `left` / `right` through `f`, with the binding it only
+/// compares read as non-escaping ([`compare_operand_read`]). An import is
+/// written by whatever code the other operand runs, so that one runs none.
+pub(crate) fn with_compare_operand_read<T>(
+    ctx: &mut FnCtx<'_>,
+    left: &Expr,
+    right: &Expr,
+    f: impl FnOnce(&mut FnCtx<'_>) -> T,
+) -> T {
+    if let Some(id) = compare_operand_read(ctx, left, right) {
+        return with_non_escaping_read(ctx, id, f);
+    }
+    match (left, right) {
+        (Expr::ExternFuncRef { name, .. }, other) | (other, Expr::ExternFuncRef { name, .. })
+            if is_plain_literal(other) =>
+        {
+            with_non_escaping_import(ctx, name, f)
+        }
+        _ => f(ctx),
+    }
+}
+
+/// [`with_non_escaping_read`] for the import `name`.
+pub(crate) fn with_non_escaping_import<T>(
+    ctx: &mut FnCtx<'_>,
+    name: &str,
+    f: impl FnOnce(&mut FnCtx<'_>) -> T,
+) -> T {
+    let saved = ctx.non_escaping_import.replace(name.to_string());
+    let result = f(ctx);
+    ctx.non_escaping_import = saved;
+    result
+}
+
 /// Does evaluating `operand` (and coercing its value) after an unmarked read
 /// of `id` leave the string that read took as it is? An append to a
 /// sole-owned string grows it in place, so the earlier read would see the
@@ -338,31 +395,130 @@ pub(crate) fn compare_operand_read(ctx: &FnCtx<'_>, left: &Expr, right: &Expr) -
 /// assignments, so an operand that assigns `id` nowhere keeps it. Any other
 /// binding (a capture, a box, a module binding) is written by whatever code
 /// the operand runs, a call or a coercion's `valueOf` / `toString`, so only an
-/// operand that runs no user code keeps it: a primitive literal, `id.length`,
-/// and a binary operation on those.
+/// operand that runs no user code keeps it ([`runs_no_user_code`]).
 pub(crate) fn operand_keeps_string(ctx: &FnCtx<'_>, operand: &Expr, id: u32) -> bool {
     if persistent_binding(ctx, id) {
-        runs_no_user_code(operand, id)
+        runs_no_user_code(ctx, operand, &Expr::LocalGet(id))
     } else {
         !expr_assigns(operand, id)
     }
 }
 
-fn runs_no_user_code(expr: &Expr, id: u32) -> bool {
-    match expr {
+fn is_plain_literal(expr: &Expr) -> bool {
+    matches!(
+        expr,
         Expr::Undefined
-        | Expr::Null
-        | Expr::Bool(_)
-        | Expr::Number(_)
-        | Expr::Integer(_)
-        | Expr::String(_) => true,
+            | Expr::Null
+            | Expr::Bool(_)
+            | Expr::Number(_)
+            | Expr::Integer(_)
+            | Expr::String(_)
+    )
+}
+
+/// A primitive literal, a local proven to hold a primitive, the `.length` of
+/// `string` (a binding read), and the operators on those. A declared type is no
+/// proof: an object behind it runs its `valueOf` when it is coerced.
+fn runs_no_user_code(ctx: &FnCtx<'_>, expr: &Expr, string: &Expr) -> bool {
+    match expr {
+        _ if is_plain_literal(expr) => true,
+        Expr::LocalGet(id) | Expr::Update { id, .. } => {
+            crate::type_analysis::local_is_number(ctx, *id)
+                || crate::codegen::facts_number_locals::cell_is_number(ctx, *id)
+                || crate::scope_env::int_cell::is_int_cell(ctx, *id)
+                || crate::rooting::expr_is_inert_primitive(ctx, expr)
+        }
         Expr::PropertyGet {
             object, property, ..
-        } => property == "length" && matches!(object.as_ref(), Expr::LocalGet(read) if *read == id),
+        } => {
+            property == "length"
+                && match (object.as_ref(), string) {
+                    (Expr::LocalGet(read), Expr::LocalGet(id)) => read == id,
+                    (Expr::ExternFuncRef { name: read, .. }, Expr::ExternFuncRef { name, .. }) => {
+                        read == name
+                    }
+                    _ => false,
+                }
+        }
+        Expr::Unary { operand, .. } => runs_no_user_code(ctx, operand, string),
         Expr::Binary { left, right, .. } => {
-            runs_no_user_code(left, id) && runs_no_user_code(right, id)
+            runs_no_user_code(ctx, left, string) && runs_no_user_code(ctx, right, string)
         }
         _ => false,
+    }
+}
+
+/// The string and the operands of a read of one of its characters
+/// (`s.charCodeAt(i)`, `s[i]`). Its result is a number or a one-character
+/// string of its own, never a view of the string. Every operand must run no
+/// user code; [`receiver_free_string_method`] is the list for a method call
+/// whose operands may, on a plain slot that they do not assign.
+pub(crate) fn character_read(expr: &Expr) -> Option<(&Expr, &[Expr])> {
+    match expr {
+        Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. } => {
+            match callee.as_ref() {
+                Expr::PropertyGet {
+                    object, property, ..
+                } if matches!(
+                    property.as_str(),
+                    "charCodeAt" | "codePointAt" | "charAt" | "at"
+                ) =>
+                {
+                    Some((object, args))
+                }
+                _ => None,
+            }
+        }
+        Expr::IndexGet { object, index, .. } => Some((object, std::slice::from_ref(index))),
+        _ => None,
+    }
+}
+
+/// The operands of `temp?.charCodeAt(i)`, `temp?.[i]` or `temp?.length`: a
+/// body that reads `temp` for a nullish test and one fact about its string.
+fn optional_character_read(body: &Expr, temp: u32) -> Option<&[Expr]> {
+    let is_temp = |expr: &Expr| matches!(expr, Expr::LocalGet(id) if *id == temp);
+    let Expr::Conditional {
+        condition,
+        then_expr,
+        else_expr,
+        ..
+    } = body
+    else {
+        return None;
+    };
+    let nullish_test = matches!(condition.as_ref(),
+        Expr::Compare { left, right, .. } if is_temp(left) && matches!(right.as_ref(), Expr::Null));
+    let (string, operands) = match else_expr.as_ref() {
+        Expr::PropertyGet {
+            object, property, ..
+        } if property == "length" => (object.as_ref(), &[][..]),
+        other => character_read(other)?,
+    };
+    (nullish_test && matches!(then_expr.as_ref(), Expr::Undefined) && is_temp(string))
+        .then_some(operands)
+}
+
+/// Lower `f`, a read of `string` through [`character_read`], with `string`
+/// read as non-escaping when it is a binding and nothing `operands` run can
+/// append to it. A getter that a program adds to `String.prototype` sees the
+/// string of an index past its end; the runtime's
+/// `string_property_get_canonical` marks that one held.
+pub(crate) fn with_character_read<T>(
+    ctx: &mut FnCtx<'_>,
+    string: &Expr,
+    operands: &[Expr],
+    f: impl FnOnce(&mut FnCtx<'_>) -> T,
+) -> T {
+    let quiet = |ctx: &FnCtx<'_>| {
+        operands
+            .iter()
+            .all(|operand| runs_no_user_code(ctx, operand, string))
+    };
+    match string {
+        Expr::LocalGet(id) if quiet(ctx) => with_non_escaping_read(ctx, *id, f),
+        Expr::ExternFuncRef { name, .. } if quiet(ctx) => with_non_escaping_import(ctx, name, f),
+        _ => f(ctx),
     }
 }
 
@@ -411,9 +567,17 @@ pub(crate) fn receiver_free_string_method(property: &str) -> bool {
 /// than its loads, so `codegen::closure::returned_capture` does not answer
 /// for it.
 pub(crate) fn string_read_marks_held(ctx: &FnCtx<'_>, id: u32) -> bool {
-    (persistent_binding(ctx, id) || ctx.string_accumulator_locals.is_append_target(&id))
-        && (matches!(ctx.local_type_hint(&id), Some(HirType::String))
-            || ctx.string_accumulator_locals.is_accumulator(&id))
+    let persistent = persistent_binding(ctx, id);
+    let appended = ctx.string_accumulator_locals.is_append_target(&id);
+    match ctx.local_type_hint(&id) {
+        Some(HirType::String) => persistent || appended,
+        Some(HirType::Number | HirType::Int32 | HirType::Boolean | HirType::BigInt) => {
+            ctx.string_accumulator_locals.is_accumulator(&id)
+        }
+        // The function that appends to a persistent binding can know it for a
+        // string where this one does not.
+        _ => persistent && appended || ctx.string_accumulator_locals.is_accumulator(&id),
+    }
 }
 
 /// A binding other code can write: a capture, a box or a module binding.
@@ -421,105 +585,6 @@ fn persistent_binding(ctx: &FnCtx<'_>, id: u32) -> bool {
     ctx.closure_captures.contains_key(&id)
         || ctx.boxed_vars.contains(&id)
         || ctx.module_globals.contains_key(&id)
-}
-
-/// Set operations still recognized by the legacy `typeof` fold.
-fn is_set_method_name(name: &str) -> bool {
-    matches!(
-        name,
-        "has" | "add" | "delete" | "clear" | "forEach" | "entries" | "values" | "keys"
-    )
-}
-
-/// #1380: method names addressable on a `Map` instance, used by the
-/// `typeof map.<name>` fold (same rationale as `is_set_method_name`).
-fn is_map_method_name(name: &str) -> bool {
-    matches!(
-        name,
-        "has" | "get" | "set" | "delete" | "clear" | "forEach" | "entries" | "values" | "keys"
-    )
-}
-
-fn is_headers_method_name(name: &str) -> bool {
-    matches!(
-        name,
-        "append"
-            | "delete"
-            | "entries"
-            | "forEach"
-            | "get"
-            | "getSetCookie"
-            | "has"
-            | "keys"
-            | "set"
-            | "Symbol.iterator"
-            | "@@iterator"
-            | "values"
-    )
-}
-
-fn is_headers_instance_method(ctx: &FnCtx<'_>, object: &Expr, property: &str) -> bool {
-    is_headers_method_name(property)
-        && matches!(receiver_class_name(ctx, object).as_deref(), Some("Headers"))
-        // #6003: a user-defined `class Headers` owns the receiver type —
-        // its members are ordinary class members, not the native surface.
-        && !ctx.classes.contains_key("Headers")
-}
-
-fn is_classic_stream_method_name(name: &str) -> bool {
-    matches!(
-        name,
-        "on" | "addListener"
-            | "once"
-            | "prependListener"
-            | "prependOnceListener"
-            | "emit"
-            | "listeners"
-            | "rawListeners"
-            | "eventNames"
-            | "listenerCount"
-            | "removeListener"
-            | "off"
-            | "removeAllListeners"
-            | "setMaxListeners"
-            | "getMaxListeners"
-    )
-}
-
-fn is_classic_stream_instance_method(ctx: &FnCtx<'_>, object: &Expr, property: &str) -> bool {
-    if !is_classic_stream_method_name(property) {
-        return false;
-    }
-    matches!(
-        receiver_class_name(ctx, object).as_deref(),
-        Some("Readable" | "Writable" | "Duplex" | "Transform" | "PassThrough" | "Stream")
-    )
-}
-
-fn fs_lchmod_callable_on_target(target_triple: &str) -> bool {
-    matches!(
-        crate::codegen::target_os_of(target_triple),
-        Some("macos" | "ios" | "freebsd" | "netbsd" | "openbsd" | "dragonfly")
-    )
-}
-
-#[cfg(test)]
-mod target_os_tests {
-    use super::fs_lchmod_callable_on_target;
-
-    #[test]
-    fn lchmod_availability_uses_the_classified_target_os() {
-        for target in [
-            "aarch64-apple-darwin",
-            "arm64-apple-macosx15.0.0",
-            "x86_64-unknown-freebsd",
-        ] {
-            assert!(fs_lchmod_callable_on_target(target), "{target}");
-        }
-        for target in ["aarch64-unknown-linux-android", "x86_64-pc-windows-msvc"] {
-            assert!(!fs_lchmod_callable_on_target(target), "{target}");
-        }
-    }
 }
 
 /// `value_discarded`: the expression is a statement's own expression
@@ -548,6 +613,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> 
         // undefined. Used both as `void 0` (a common idiom for `undefined`)
         // and `void (sideEffect = 42)` for discarding an assignment value.
         Expr::Void(operand) => {
+            ctx.discard_this_expr = true;
             let _ = lower_expr(ctx, operand)?;
             Ok(double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED)))
         }
@@ -632,9 +698,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> 
         // This lets closures read captured outer variables, regular
         // functions read their own params/lets, and any function read
         // module-scope `let`s (the ones in `hir.init` at top level).
-        Expr::ScopedTemp { id, value, body } => {
-            crate::rooting::lower_scoped_binding(ctx, *id, value, body)
-        }
+        Expr::ScopedTemp { id, value, body } => match optional_character_read(body, *id) {
+            Some(operands) => with_character_read(ctx, value, operands, |ctx| {
+                crate::rooting::lower_scoped_binding(ctx, *id, value, body)
+            }),
+            None => crate::rooting::lower_scoped_binding(ctx, *id, value, body),
+        },
         Expr::LocalGet(id) => {
             crate::codegen::arguments::ensure_arguments_object(ctx, *id);
             if let Some(value) = facts_const_number::read(ctx, *id) {
@@ -723,10 +792,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> 
             // A packed clone's element binding has no local slot until the
             // slow clone declares one; inside the clone it lives only in its
             // F64 alloca (`stmt::let_stmt`).
-            if !ctx.locals.contains_key(id) {
-                if let Some(f64_slot) = ctx.numeric_accumulator_f64_slots.get(id).cloned() {
-                    return Ok(ctx.block().load(DOUBLE, &f64_slot));
-                }
+            if !ctx.locals.contains_key(id)
+                && let Some(f64_slot) = ctx.numeric_accumulator_f64_slots.get(id).cloned()
+            {
+                return Ok(ctx.block().load(DOUBLE, &f64_slot));
             }
             // Repsel Phase 1: a canonical-i32 local's ONLY storage is the i32
             // slot — materialize the boxed view (`sitofp`/`uitofp`) here, at
@@ -863,48 +932,46 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> 
             if (matches!(ctx.local_type_hint(id), Some(HirType::String))
                 || ctx.string_accumulator_locals.is_accumulator(id))
                 && can_lower_string_self_append(ctx, *id)
-            {
-                if let Expr::Binary {
+                && let Expr::Binary {
                     op: BinaryOp::Add,
                     left,
                     right,
                     ..
                 } = value.as_ref()
+            {
+                if let Expr::LocalGet(left_id) = left.as_ref()
+                    && left_id == id
                 {
-                    if let Expr::LocalGet(left_id) = left.as_ref() {
-                        if left_id == id {
-                            let v = lower_string_self_append(ctx, *id, right)?;
-                            emit_shadow_slot_update_for_expr(ctx, *id, &v, value);
-                            super::record_native_arena_owner_assignment(ctx, *id, value.as_ref());
-                            mark_used_append_value(ctx, &v, value_discarded);
-                            return Ok(v);
-                        }
-                    }
+                    let v = lower_string_self_append(ctx, *id, right)?;
+                    emit_shadow_slot_update_for_expr(ctx, *id, &v, value);
+                    super::record_native_arena_owner_assignment(ctx, *id, value.as_ref());
+                    mark_used_append_value(ctx, &v, value_discarded);
+                    return Ok(v);
+                }
 
-                    // `flatten_string_add_chain` applies the same soundness
-                    // rules as the ordinary n-way fold. In particular, it
-                    // stops before an Add whose operands do not guarantee
-                    // string semantics, so splitting after the leading local
-                    // cannot change a numeric `+` into concatenation.
-                    let in_loop = ctx
-                        .loop_targets
-                        .iter()
-                        .any(|(continue_label, _, _)| !continue_label.is_empty());
-                    let accumulator_parts = if in_loop {
-                        flatten_string_add_chain(ctx, left, right).filter(|parts| {
-                            parts.len() >= 3
-                                && matches!(parts[0], Expr::LocalGet(left_id) if left_id == id)
-                        })
-                    } else {
-                        None
-                    };
-                    if let Some(parts) = accumulator_parts {
-                        let v = lower_string_self_append_chain(ctx, *id, &parts[1..])?;
-                        emit_shadow_slot_update_for_expr(ctx, *id, &v, value);
-                        super::record_native_arena_owner_assignment(ctx, *id, value.as_ref());
-                        mark_used_append_value(ctx, &v, value_discarded);
-                        return Ok(v);
-                    }
+                // `flatten_string_add_chain` applies the same soundness
+                // rules as the ordinary n-way fold. In particular, it
+                // stops before an Add whose operands do not guarantee
+                // string semantics, so splitting after the leading local
+                // cannot change a numeric `+` into concatenation.
+                let in_loop = ctx
+                    .loop_targets
+                    .iter()
+                    .any(|(continue_label, _, _)| !continue_label.is_empty());
+                let accumulator_parts = if in_loop {
+                    flatten_string_add_chain(ctx, left, right).filter(|parts| {
+                        parts.len() >= 3
+                            && matches!(parts[0], Expr::LocalGet(left_id) if left_id == id)
+                    })
+                } else {
+                    None
+                };
+                if let Some(parts) = accumulator_parts {
+                    let v = lower_string_self_append_chain(ctx, *id, &parts[1..])?;
+                    emit_shadow_slot_update_for_expr(ctx, *id, &v, value);
+                    super::record_native_arena_owner_assignment(ctx, *id, value.as_ref());
+                    mark_used_append_value(ctx, &v, value_discarded);
+                    return Ok(v);
                 }
             }
 
@@ -996,10 +1063,8 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> 
                         // GC_STORE_AUDIT(ROOT): module global slot is registered as a mutable GC root.
                         emit_root_nanbox_store_for_expr(ctx, &v_dbl, &g_ref, value);
                     }
-                    if !is_canonical {
-                        if let Some(slot_idx) = ctx.shadow_slot_map.get(id).copied() {
-                            emit_shadow_slot_clear(ctx, slot_idx);
-                        }
+                    if !is_canonical && let Some(slot_idx) = ctx.shadow_slot_map.get(id).copied() {
+                        emit_shadow_slot_clear(ctx, slot_idx);
                     }
                     super::record_native_arena_owner_assignment(ctx, *id, value.as_ref());
                     super::record_int_facts_for_local_set(ctx, *id, value);
@@ -1333,29 +1398,27 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> 
             // (see `deferred_integer_update_accumulators`). The returned
             // value materializes via `sitofp` for the rare expression
             // position; in statement position it is DCE'd.
-            if ctx.deferred_integer_update_accumulators.contains(id) {
-                if let Some(i32_slot) = ctx.i32_counter_slots.get(id).cloned() {
-                    let (old_i32, new_i32) = {
-                        let blk = ctx.block();
-                        let old_i32 = blk.load(I32, &i32_slot);
-                        let delta = match op {
-                            UpdateOp::Increment => "1",
-                            UpdateOp::Decrement => "-1",
-                        };
-                        let new_i32 = blk.add(I32, &old_i32, delta);
-                        blk.store(I32, &new_i32, &i32_slot);
-                        (old_i32, new_i32)
+            if ctx.deferred_integer_update_accumulators.contains(id)
+                && let Some(i32_slot) = ctx.i32_counter_slots.get(id).cloned()
+            {
+                let (old_i32, new_i32) = {
+                    let blk = ctx.block();
+                    let old_i32 = blk.load(I32, &i32_slot);
+                    let delta = match op {
+                        UpdateOp::Increment => "1",
+                        UpdateOp::Decrement => "-1",
                     };
-                    if crate::codegen::facts_int32_locals::checked(ctx, *id) {
-                        let old = ctx.block().sitofp(I32, &old_i32, DOUBLE);
-                        crate::codegen::facts_int32_locals::witness_update(
-                            ctx, *id, &old, increment,
-                        );
-                    }
-                    super::record_int_facts_for_update(ctx, *id, *op);
-                    let ret_i32 = if *prefix { &new_i32 } else { &old_i32 };
-                    return Ok(ctx.block().sitofp(I32, ret_i32, DOUBLE));
+                    let new_i32 = blk.add(I32, &old_i32, delta);
+                    blk.store(I32, &new_i32, &i32_slot);
+                    (old_i32, new_i32)
+                };
+                if crate::codegen::facts_int32_locals::checked(ctx, *id) {
+                    let old = ctx.block().sitofp(I32, &old_i32, DOUBLE);
+                    crate::codegen::facts_int32_locals::witness_update(ctx, *id, &old, increment);
                 }
+                super::record_int_facts_for_update(ctx, *id, *op);
+                let ret_i32 = if *prefix { &new_i32 } else { &old_i32 };
+                return Ok(ctx.block().sitofp(I32, ret_i32, DOUBLE));
             }
             let (storage, storage_is_root) = if let Some(slot) = ctx.locals.get(id).cloned() {
                 (slot, false)
@@ -1491,13 +1554,6 @@ pub(crate) fn typeof_compile_time_answer(ctx: &FnCtx<'_>, operand: &Expr) -> Opt
         Expr::ExternFuncRef { name, .. } if ctx.namespace_imports.contains(name) => Some("object"),
         Expr::ExternFuncRef { name, .. } if ctx.class_ids.contains_key(name) => Some("function"),
         Expr::ClassRef(_) => Some("function"),
-        Expr::NativeMethodCall {
-            module,
-            class_name: None,
-            object: Some(_),
-            method,
-            ..
-        } if module == "Headers" && is_headers_method_name(method) => Some("function"),
         // Issue #623: native-module default-imports (`import process
         // from "node:process"`) lower as `NativeModuleRef`, which the
         // codegen represents as a `0.0` stub double. `js_value_typeof`
@@ -1508,98 +1564,26 @@ pub(crate) fn typeof_compile_time_answer(ctx: &FnCtx<'_>, operand: &Expr) -> Opt
         // global object as `GlobalGet(0)` lowering to `0.0`, same
         // misclassification.
         Expr::GlobalGet(_) => Some("object"),
+        // A class exported by a compiled module, read through its namespace.
+        //
+        // No other member read is answered here: `typeof o.m` is the type of
+        // the value the read gives (OrdinaryGet: the receiver's own property,
+        // then its actual prototype). A method name on a builtin receiver or a
+        // native module says nothing about that value: an own property may
+        // shadow the method, the prototype may be replaced.
         Expr::PropertyGet {
             object, property, ..
-        } => {
-            // #1380: `typeof set.has` / `typeof map.get` → "function".
-            // Set/Map methods aren't materialized as real function
-            // objects — a bare `set.has` read returns the (absent)
-            // data property, so `js_value_typeof` would report
-            // "undefined". The receiver type is known here via
-            // `is_set_expr`/`is_map_expr` (the same routing that makes
-            // `set.size` resolve to a number), so fold known method
-            // names to "function". Covers
-            // `process.allowedNodeEnvironmentFlags` (lowered to a Set)
-            // whose `.has`/`.size` callers feature-detect with typeof.
-            if (is_set_expr(ctx, object) && is_set_method_name(property))
-                || (is_map_expr(ctx, object) && is_map_method_name(property))
-            {
-                Some("function")
-            } else if is_headers_instance_method(ctx, object, property) {
-                Some("function")
-            } else if is_classic_stream_instance_method(ctx, object, property) {
-                Some("function")
-            } else if let Expr::ExternFuncRef { name, .. } = object.as_ref() {
+        } => match object.as_ref() {
+            Expr::ExternFuncRef { name, .. }
                 if ctx.namespace_imports.contains(name)
                     && ctx
                         .class_ids
-                        .contains_key(&crate::namespace_member_class_key(name, property))
-                {
-                    Some("function")
-                } else {
-                    None
-                }
-            } else if let Expr::NativeModuleRef(module) = object.as_ref() {
-                // #1343: `typeof <nativeModule>.<member>` (e.g.
-                // `typeof crypto.randomBytes`, `typeof process.cwd`).
-                // A method is only addressable through the call-
-                // dispatch arms, so reading it as a plain value yields
-                // the module's `0.0` stub and `js_value_typeof` reports
-                // "undefined"/"number". Short-circuit only methods and
-                // exported classes to "function". Properties fall
-                // through (`None`): their value is materialized for
-                // real, so the generic typeof already reports the right
-                // primitive/object kind (`process.pid` → "number",
-                // `os.EOL` → "string", `crypto.constants` → "object").
-                if ctx.target_triple.contains("windows")
-                    && matches!(
-                        module.as_str(),
-                        "process" | "node:process" | "process.namespace" | "process.default"
-                    )
-                    && matches!(
-                        property.as_str(),
-                        "getuid"
-                            | "geteuid"
-                            | "getgid"
-                            | "getegid"
-                            | "getgroups"
-                            | "setuid"
-                            | "seteuid"
-                            | "setgid"
-                            | "setegid"
-                            | "setgroups"
-                            | "initgroups"
-                    )
-                {
-                    None
-                } else if matches!(module.as_str(), "fs" | "node:fs")
-                    && matches!(property.as_str(), "lchmod" | "lchmodSync")
-                    && !fs_lchmod_callable_on_target(ctx.target_triple)
-                {
-                    None
-                } else {
-                    match perry_api_manifest::module_has_symbol(module, property) {
-                        Some(e)
-                            if matches!(
-                                e.kind,
-                                perry_api_manifest::ApiKind::Method { .. }
-                                    | perry_api_manifest::ApiKind::Class
-                            ) =>
-                        {
-                            Some("function")
-                        }
-                        _ => None,
-                    }
-                }
-            } else {
-                // A class static method is an own property of the class
-                // function object (charter step 3f): the generic read returns
-                // its current value, so `typeof C.m` after `delete C.m` or
-                // `C.m = 5` must come from that read, never from the
-                // declaration list.
-                None
+                        .contains_key(&crate::namespace_member_class_key(name, property)) =>
+            {
+                Some("function")
             }
-        }
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1769,15 +1753,11 @@ pub(crate) fn bind_lowered_value_to_local(
         let g_ref = format!("@{}", global_name);
         // GC_STORE_AUDIT(ROOT): module global slot is registered as a mutable GC root.
         emit_root_nanbox_store_for_expr(ctx, v, &g_ref, value);
+        crate::codegen::global_transfer::emit_publish(ctx, id);
     }
     super::record_native_arena_owner_assignment(ctx, id, value);
-    if ctx.receiver_descriptors.contains_buffer_view(id)
-        || matches!(
-            value,
-            Expr::BufferAlloc { .. } | Expr::BufferAllocUnsafe(_) | Expr::Uint8ArrayNew(_)
-        )
-    {
-        super::update_buffer_view_for_assignment(ctx, id, value, v);
+    if ctx.receiver_descriptors.contains_buffer_view(id) {
+        super::end_buffer_view_at_assignment(ctx, id);
     }
     super::record_int_facts_for_local_set(ctx, id, value);
     // Soft fallback: drop the store on the floor for missing

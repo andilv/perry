@@ -5,8 +5,7 @@ use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SOURCE: &str =
-    include_str!("../../../tests/parity/language/string/test_parity_unroll_renderer_size.ts");
+const SOURCE: &str = include_str!("../../../tests/parity/language/string/unroll-renderer-size.ts");
 
 fn compile(dir: &Path, name: &str, source: &str) -> PathBuf {
     let input = dir.join(format!("{name}.ts"));
@@ -21,7 +20,6 @@ fn compile(dir: &Path, name: &str, source: &str) -> PathBuf {
         .args([
             "--no-cache",
             "--no-auto-optimize",
-            "--strict-eval",
             "--strict-dynamic-import",
             "--strict-unimplemented",
         ])

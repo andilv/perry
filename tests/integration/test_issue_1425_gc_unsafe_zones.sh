@@ -11,7 +11,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 PERRY="${PERRY:-$REPO_ROOT/target/release/perry}"
 
 if [[ ! -x "$PERRY" ]]; then
-    PERRY="$REPO_ROOT/target/debug/perry"
+    PERRY="$REPO_ROOT/target/perry-dev/perry"
 fi
 if [[ ! -x "$PERRY" ]]; then
     echo "SKIP: perry binary not found (build with cargo build --release -p perry)"
@@ -48,7 +48,7 @@ run_with_timeout() {
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
-SRC="$REPO_ROOT/tests/parity/npm/fastify/test_issue_1425_gc_unsafe_zones.ts"
+SRC="$REPO_ROOT/tests/parity/npm/fastify/gc-unsafe-zones.ts"
 BIN="$TMPDIR/issue_1425_gc_unsafe_zones"
 
 # The auto-optimizer decides whether to compile JSON GC diagnostics while

@@ -1,8 +1,8 @@
+use perry_parser::reads::{self, AskPath};
 use std::collections::HashSet;
-use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use perry_api_manifest::{
     NativeAbiType, NativeHandleAbi, NativeHandleOwnership, NativeHandleThreadAffinity,
     NativePodAbi, NativePodFieldAbi, NativePromiseAbi, NativePromiseCompletion,
@@ -10,10 +10,11 @@ use perry_api_manifest::{
 };
 
 use super::super::{
-    android_target, is_android_target, NativeBackend, NativeBackendConfig,
-    NativeBackendPackageMetadata, NativeFunctionDecl, NativeLibraryManifest, TargetNativeConfig,
+    NativeBackend, NativeBackendConfig, NativeBackendPackageMetadata, NativeFunctionDecl,
+    NativeLibraryManifest, TargetNativeConfig, android_target, is_android_target,
 };
 
+#[cfg(feature = "native-cli")]
 pub(crate) fn validate_native_library_manifest_value(
     package_dir: &Path,
     module_name: &str,
@@ -92,6 +93,7 @@ pub(super) fn native_manifest_target_key(target: Option<&str>) -> &'static str {
     }
 }
 
+#[cfg(feature = "native-cli")]
 fn base_target_key(target_key: &str) -> Option<&str> {
     const BASES: &[&str] = &[
         "macos",
@@ -109,13 +111,13 @@ fn base_target_key(target_key: &str) -> Option<&str> {
         return Some(target_key);
     }
     for base in BASES {
-        if let Some(suffix) = target_key.strip_prefix(&format!("{base}-")) {
-            if matches!(
+        if let Some(suffix) = target_key.strip_prefix(&format!("{base}-"))
+            && matches!(
                 suffix,
                 "arm64" | "aarch64" | "x64" | "x86_64" | "ia32" | "i686"
-            ) {
-                return Some(base);
-            }
+            )
+        {
+            return Some(base);
         }
     }
     None
@@ -124,13 +126,13 @@ fn base_target_key(target_key: &str) -> Option<&str> {
 /// Check if a package directory has a perry.nativeLibrary field in its package.json
 pub(crate) fn has_perry_native_library(package_dir: &Path) -> bool {
     let package_json = package_dir.join("package.json");
-    if let Ok(content) = fs::read_to_string(&package_json) {
-        if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content) {
-            return pkg
-                .get("perry")
-                .and_then(|p| p.get("nativeLibrary"))
-                .is_some();
-        }
+    if let Ok(content) = reads::read_to_string(&package_json)
+        && let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content)
+    {
+        return pkg
+            .get("perry")
+            .and_then(|p| p.get("nativeLibrary"))
+            .is_some();
     }
     false
 }
@@ -143,14 +145,14 @@ pub(crate) fn has_perry_native_library(package_dir: &Path) -> bool {
 /// first-party TypeScript packages that rely on `perry/ui` or other native modules.
 pub(crate) fn has_perry_native_module(package_dir: &Path) -> bool {
     let package_json = package_dir.join("package.json");
-    if let Ok(content) = fs::read_to_string(&package_json) {
-        if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content) {
-            return pkg
-                .get("perry")
-                .and_then(|p| p.get("nativeModule"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-        }
+    if let Ok(content) = reads::read_to_string(&package_json)
+        && let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content)
+    {
+        return pkg
+            .get("perry")
+            .and_then(|p| p.get("nativeModule"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
     }
     false
 }
@@ -162,7 +164,7 @@ pub(crate) fn parse_native_library_manifest(
     target: Option<&str>,
 ) -> Result<Option<NativeLibraryManifest>> {
     let package_json = package_dir.join("package.json");
-    let content = match fs::read_to_string(&package_json) {
+    let content = match reads::read_to_string(&package_json) {
         Ok(content) => content,
         Err(_) => return Ok(None),
     };
@@ -196,7 +198,7 @@ pub(crate) fn parse_native_library_manifest(
             return Err(anyhow::anyhow!(
                 "{}: perry.nativeLibrary.programAccess is {v}; the one value is \"handed\"",
                 package_json.display()
-            ))
+            ));
         }
     };
 
@@ -946,7 +948,9 @@ fn parse_source_pod_contract(
     let (source_path, export_name) = match source_reference.rsplit_once('#') {
         Some((path, export)) if !path.is_empty() && !export.is_empty() => (path, export),
         Some(_) => {
-            return Err("pod descriptor `source` must use `<relative-path>#<exported-type>`".into())
+            return Err(
+                "pod descriptor `source` must use `<relative-path>#<exported-type>`".into(),
+            );
         }
         None => (
             source_reference,
@@ -971,10 +975,10 @@ fn parse_source_pod_contract(
         .parent()
         .ok_or_else(|| "native package.json has no parent directory".to_string())?;
     let canonical_package = package_dir
-        .canonicalize()
+        .ask_canonicalize()
         .map_err(|error| format!("could not resolve native package directory: {error}"))?;
     let source_file = package_dir.join(relative);
-    let canonical_source = source_file.canonicalize().map_err(|error| {
+    let canonical_source = source_file.ask_canonicalize().map_err(|error| {
         format!(
             "could not read POD source `{}`: {error}",
             source_file.display()
@@ -983,7 +987,7 @@ fn parse_source_pod_contract(
     if !canonical_source.starts_with(&canonical_package) {
         return Err("pod descriptor `source` must stay inside the native package".into());
     }
-    let source = fs::read_to_string(&canonical_source).map_err(|error| {
+    let source = reads::read_to_string(&canonical_source).map_err(|error| {
         format!(
             "could not read POD source `{}`: {error}",
             canonical_source.display()
@@ -1045,6 +1049,7 @@ fn pod_contract_drift(
 mod pod_source_contract_tests {
     use super::*;
     use serde_json::json;
+    use std::fs;
 
     fn source_package(source: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().expect("temporary package");
@@ -1814,9 +1819,9 @@ fn resolve_prebuilt_path(package_dir: &Path, spec: &str) -> Option<PathBuf> {
     let mut current: Option<&Path> = Some(package_dir);
     while let Some(dir) = current {
         let candidate_pkg = dir.join("node_modules").join(&pkg_name);
-        if candidate_pkg.is_dir() {
+        if candidate_pkg.ask_is_dir() {
             let candidate = candidate_pkg.join(&subpath);
-            if candidate.exists() {
+            if candidate.ask_exists() {
                 return Some(candidate);
             }
         }

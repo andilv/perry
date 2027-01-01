@@ -18,9 +18,23 @@ use crate::model::{
     EnumFiled, IDX_OWN_ANY, IDX_OWN_GATE, IDX_OWN_KEY, IDX_OWN_NUM, IDX_OWN_PRIM, IDX_OWN_STR,
 };
 
+/// Which keys an indexed read takes.
+#[derive(Clone, Copy)]
+pub(super) struct IdxMode {
+    pub(super) enumerable: bool,
+    pub(super) kept: bool,
+}
+
+/// Rule R-FORIN-ENUM is on; `PERRY_FACTS_FORIN_ENUM=0` turns it off (a
+/// for-in read of a typed array is the ordinary read, and a built-in member
+/// a definition made enumerable is not read).
+fn forin_enum_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PERRY_FACTS_FORIN_ENUM").is_none_or(|v| v != "0"))
+}
+
 impl Model {
-    /// Markers expose reach fields rather than value fields. Other token
-    /// kinds use a general view; concrete object tokens and function values
+    /// Concrete object tokens and function values
     /// use key ranges. A function value (program function, bound function,
     /// class, built-in function, built-in constructor such as `Object`
     /// (IsCallable, `surely_callable`), `Object.prototype` method) holds
@@ -33,13 +47,12 @@ impl Model {
     /// the key admits (every field for a key of unknown content), never all
     /// methods and the `constructor` under a known key.
     pub(super) fn index_needs_all_own_fields(&self, t: Tok) -> bool {
-        self.is_marker(t)
-            || !(matches!(
-                self.toks[t as usize],
-                TokKind::Obj(..)
-                    | TokKind::Proto(_)
-                    | TokKind::Builtin(BuiltinNs::ObjectProtoMethod | BuiltinNs::ObjectProtoOwn(_))
-            ) || crate::builtins::surely_callable(self, t))
+        !(matches!(
+            self.toks[t as usize],
+            TokKind::Obj(..)
+                | TokKind::Proto(_)
+                | TokKind::Builtin(BuiltinNs::ObjectProtoMethod | BuiltinNs::ObjectProtoOwn(_))
+        ) || crate::builtins::surely_callable(self, t))
     }
     /// The key of an index read `o[k]` on a primitive `o`: the for-in run's
     /// one key (FVA 4.3b), else every key of the site's shape.
@@ -90,13 +103,12 @@ impl Model {
         enumerable: bool,
         kept: bool,
     ) {
-        self.idx_load_from(t, idx, t, dst, shape, enumerable, kept)
+        self.idx_load_from(t, idx, t, dst, shape, IdxMode { enumerable, kept })
     }
 
     /// `idx_load_tok` with receiver `origin` (rule PXRECV: a Proxy's
     /// forward reads its target with the original receiver): the getters
     /// the read runs have `this` = `origin`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn idx_load_from(
         &mut self,
         origin: Tok,
@@ -104,16 +116,9 @@ impl Model {
         t: Tok,
         dst: NodeId,
         shape: KeyShapeId,
-        enumerable: bool,
-        kept: bool,
+        IdxMode { enumerable, kept }: IdxMode,
     ) {
-        if enumerable
-            && t != TOP
-            && (self.enum_free(t)
-                || self.enum_obj(t)
-                || builtins::enum_free_instance(self, t)
-                || builtins::enum_free_buffer(self, t))
-        {
+        if enumerable && self.enum_own_covered(t) {
             let e = EnumFiled::Idx {
                 origin,
                 idx,
@@ -123,7 +128,13 @@ impl Model {
             };
             if self.enum_kept(t) {
                 self.enum_file(t, e);
-                return self.enum_read_tok(idx, t, dst, shape);
+                // Rule REQLIT: the key of a run of one Number is an index.
+                let key = match self.key_nodes.get(&idx) {
+                    Some(&a) if self.num_run_key(idx).is_none() => Key::Named(a),
+                    _ => Key::Any(shape),
+                };
+                self.enum_elements(t, key, dst);
+                return self.enum_read_tok(origin, idx, t, dst, shape);
             }
             // E7DEL2: `o[k]` of the walk on an object a delete may have
             // taken keys from: OrdinaryGet under the keys of the walk.
@@ -132,7 +143,7 @@ impl Model {
                     return self.load_from(origin, t, Key::Named(a), dst);
                 }
                 self.enum_lost_read(t, e);
-                return self.enum_read_tok(idx, t, dst, shape);
+                return self.enum_read_tok(origin, idx, t, dst, shape);
             }
         }
         // A for-in run's key (FVA 4.3b): `o[k]` reads that one key. The key
@@ -153,8 +164,7 @@ impl Model {
             self.add_prim(dst, prim::STR);
         }
         // An object's own fields: by the key's values (`IdxKey`: a number
-        // key names only its numeric fields). A marker's fields are its
-        // reach markers under any key; another value (a namespace) keeps
+        // key names only its numeric fields). A namespace keeps
         // every field. The global object under a key of known shape keeps
         // the fields the shape can spell (`global_read_split`).
         if self.index_needs_all_own_fields(t) {
@@ -227,13 +237,21 @@ impl Model {
     /// (`Cons::EnumChain`, up to the first prototype with enumerable
     /// built-in members), while no delete may have taken a key of `t`
     /// (`enum_kept`). No built-in
-    /// member of a link the rule covers, no generic member.
-    pub(super) fn enum_read_tok(&mut self, idx: NodeId, t: Tok, dst: NodeId, shape: KeyShapeId) {
+    /// member of a link the rule covers, no generic member. The getters it
+    /// runs have `this` = `origin` (ECMA-262 10.1.8.1 OrdinaryGet step 7).
+    pub(super) fn enum_read_tok(
+        &mut self,
+        origin: Tok,
+        idx: NodeId,
+        t: Tok,
+        dst: NodeId,
+        shape: KeyShapeId,
+    ) {
         let key = match self.key_nodes.get(&idx) {
             Some(&a) => Key::Named(a),
             None => Key::Any(shape),
         };
-        self.enum_read_key_kept(idx, t, key, dst);
+        self.enum_read_key_kept(origin, idx, t, key, dst);
     }
 
     /// F-A on a primitive subject: `s[k]` inside `for (k in s)` reads an
@@ -278,7 +296,7 @@ impl Model {
             return self.load_from(t, t, key, dst);
         }
         self.enum_file(t, EnumFiled::Key { key, dst });
-        self.enum_read_key_kept(idx, t, key, dst)
+        self.enum_read_key_kept(t, idx, t, key, dst)
     }
 
     /// B-del: does every object `t` denotes keep the own keys it had when a
@@ -369,7 +387,17 @@ impl Model {
                     dst,
                     shape,
                     kept,
-                } => self.idx_load_from(origin, idx, t, dst, shape, true, kept),
+                } => self.idx_load_from(
+                    origin,
+                    idx,
+                    t,
+                    dst,
+                    shape,
+                    IdxMode {
+                        enumerable: true,
+                        kept,
+                    },
+                ),
                 EnumFiled::Chain { of, key, dst } => self.enum_chain_lost(of, t, key, dst),
                 EnumFiled::Key { key, dst } => self.load_from(t, t, key, dst),
             }
@@ -389,7 +417,6 @@ impl Model {
             && self.enum_obj(t)
             && !self.is_array_like(t)
             && !self.is_escaped(t)
-            && self.joined_of(t).is_none()
             && self
                 .hard
                 .get(&t)
@@ -455,7 +482,17 @@ impl Model {
                 kept,
             } => {
                 if star {
-                    self.idx_load_from(origin, idx, t, dst, shape, false, kept);
+                    self.idx_load_from(
+                        origin,
+                        idx,
+                        t,
+                        dst,
+                        shape,
+                        IdxMode {
+                            enumerable: false,
+                            kept,
+                        },
+                    );
                 } else if num {
                     let f = self.num_fields(t);
                     self.edge(f, dst);
@@ -503,7 +540,17 @@ impl Model {
                     dst,
                     shape,
                     kept,
-                } => self.idx_load_from(origin, idx, t, dst, shape, false, kept),
+                } => self.idx_load_from(
+                    origin,
+                    idx,
+                    t,
+                    dst,
+                    shape,
+                    IdxMode {
+                        enumerable: false,
+                        kept,
+                    },
+                ),
                 EnumFiled::Chain { of, key, dst } => self.load_from(of, t, key, dst),
                 EnumFiled::Key { key, dst } => self.load_from(t, t, key, dst),
             }
@@ -534,25 +581,22 @@ impl Model {
     }
 
     /// `enum_read_key` once `enum_kept(t)` holds; `idx` keys its one-time
-    /// chain walk.
-    fn enum_read_key_kept(&mut self, idx: NodeId, t: Tok, key: Key, dst: NodeId) {
-        if self.enum_obj(t) {
-            self.mark_use(t, crate::model::MARK_READ);
-        }
+    /// chain walk (a `dst` belongs to one receiver `origin`).
+    fn enum_read_key_kept(&mut self, origin: Tok, idx: NodeId, t: Tok, key: Key, dst: NodeId) {
         self.add_prim(dst, prim::UNDEF);
-        self.enum_fields(t, t, key, dst);
+        self.enum_fields(origin, t, key, dst);
         if self
             .idx_done
             .insert((idx, t, dst, crate::model::IDX_ENUM_READ))
         {
-            self.accessor_walk(t, t, key, ChainAct::Load(dst, self.read_region()));
+            self.accessor_walk(origin, t, key, ChainAct::Load(dst, self.read_region()));
             let pn = self.proto_node(t);
             self.cons(
                 pn,
                 Cons::EnumChain {
                     key,
                     dst,
-                    of: t,
+                    of: origin,
                     from: t,
                 },
             );
@@ -574,7 +618,6 @@ impl Model {
     /// written under an unknown key (its any-key field holds a value: a
     /// computed store, a `JSON.parse` object, unknown code's write) and a
     /// built-in link a store into ⊤ may have written (`enum_top_written_any`).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn enum_key_store(
         &mut self,
         o: NodeId,
@@ -591,6 +634,111 @@ impl Model {
             self.enum_key_any(o, src, site);
         }
         for &t in toks {
+            self.enum_key_store_tok(o, src, site, from, t);
+        }
+    }
+
+    /// R-FNPROTO-NOENUM (b), the pairing: `X[k] = src` in `for (k in X)`
+    /// with `X` one binding not written between the head and the store and
+    /// `k` the key as yielded (`Model::enum_self_sites`): the object stored
+    /// into is the object enumerated, so each subject token `r` is written
+    /// only under the keys the enumeration of `r` itself yields (ECMA-262
+    /// 14.7.5.6 ForIn/OfHeadEvaluation evaluates `X` once, 14.7.5.10 yields
+    /// the enumerable String keys of that object and its chain; keys added
+    /// or deleted in the loop are still keys of `r`), never under a key of
+    /// another value of `X`. The stores of `r`'s keys (`enum_key_store_tok`,
+    /// the unpaired rule, its chain walk and late keys included) go to a
+    /// node that holds `r` alone. A Proxy token keeps every String key (its
+    /// ownKeys trap chooses them), into itself alone
+    /// (`proxy_apply`); so does a value from unmodeled code. A primitive
+    /// subject is its own receiver too: the any-key store into the
+    /// primitives of `X`.
+    pub(super) fn enum_pair_store(
+        &mut self,
+        o: NodeId,
+        src: NodeId,
+        site: SiteId,
+        toks: crate::delta::Tokens<'_>,
+        prim: u16,
+    ) {
+        let p = prim & !(prim::NULL | prim::UNDEF);
+        if p != 0 {
+            let pn = self.enum_pair_prims(p);
+            self.enum_key_any(pn, src, site);
+        }
+        for &t in toks {
+            if t == TOP {
+                if self.enum_key_done.insert((t, o, src, site)) {
+                    let key = Key::Any(self.any_string_shape());
+                    let saved = (self.store_at, self.store_region);
+                    self.store_at = Some(o);
+                    self.store_region = Some(self.thrown);
+                    self.store_into(t, key, src, site);
+                    (self.store_at, self.store_region) = saved;
+                }
+                continue;
+            }
+            let ot = self.enum_pair_recv(t);
+            self.enum_key_store_tok(ot, src, site, None, t);
+        }
+    }
+
+    /// The node of the primitive subjects of paired for-in stores
+    /// (`enum_pair_store`), which holds `p` too.
+    pub(crate) fn enum_pair_prims(&mut self, p: u16) -> NodeId {
+        let pn = match self.enum_pair_prim {
+            Some(n) => n,
+            None => {
+                let n = self.node_l("enum-pair-prim");
+                self.enum_pair_prim = Some(n);
+                n
+            }
+        };
+        self.add_prim(pn, p);
+        pn
+    }
+
+    /// The node that holds subject token `t` of a paired for-in store
+    /// alone (`enum_pair_store`).
+    pub(crate) fn enum_pair_recv(&mut self, t: Tok) -> NodeId {
+        if let Some(&n) = self.enum_pair_recv.get(&t) {
+            return n;
+        }
+        let n = self.node_l("enum-pair-recv");
+        self.enum_pair_recv.insert(t, n);
+        self.enum_pair_of.insert(n, t);
+        self.add_tok(n, t);
+        n
+    }
+
+    /// R-FNPROTO-NOENUM: the key of a for-in store no rule names, into
+    /// receiver node `o`: any String; for the paired receiver of a function
+    /// born with `prototype` (`enum_pair_recv`, `born_fixed_enum`) every
+    /// String but `prototype`, which no enumeration of that function yields
+    /// (its own key is non-enumerable for life and hides an inherited one,
+    /// 14.7.5.10).
+    fn enum_self_key(&mut self, o: NodeId) -> Key {
+        let fixed = match self.enum_pair_of.get(&o) {
+            Some(&t) => self.born_proto_fn(t),
+            None => self.fnproto_noenum_sabotage == 2,
+        };
+        match fixed {
+            true => Key::Any(self.except_shape(vec!["prototype".to_owned()])),
+            false => Key::Any(self.any_string_shape()),
+        }
+    }
+
+    /// `enum_key_store` for one token `t` of the subject (`from: None`) or
+    /// of the prototype node of chain link `from`.
+    fn enum_key_store_tok(
+        &mut self,
+        o: NodeId,
+        src: NodeId,
+        site: SiteId,
+        from: Option<Tok>,
+        t: Tok,
+    ) {
+        {
             // An unknown String and a known enumerable name give separate
             // stores. Only a known "__proto__" can invoke the inherited
             // setter under decision 217.
@@ -603,10 +751,10 @@ impl Model {
                     "top".to_string()
                 } else if covered {
                     "exact".to_string()
-                } else if from.is_none() {
-                    "uncovered-subject".to_string()
+                } else if let Some(from) = from {
+                    format!("uncovered-link from={}", self.tok_name(from))
                 } else {
-                    format!("uncovered-link from={}", self.tok_name(from.unwrap()))
+                    "uncovered-subject".to_string()
                 };
                 eprintln!(
                     "perry: wpfacts enumdiag site={site} reason={r} depth={} tok={}",
@@ -622,12 +770,13 @@ impl Model {
                 self.enum_key_any(o, src, site);
                 // Index keys leave an array's enumeration open. Its own
                 // named fields and its prototype still supply concrete keys.
-                if !self.enum_obj(t) && !self.is_elem_array(t) {
-                    continue;
+                // So do a typed array's.
+                if !self.enum_obj(t) && !self.is_elem_array(t) && !self.enum_typed_array(t) {
+                    return;
                 }
             }
             if !self.enum_key_done.insert((t, o, src, site)) {
-                continue;
+                return;
             }
             self.enum_key_stores
                 .entry(t)
@@ -669,16 +818,7 @@ impl Model {
                 }
             }
             let up = self.proto_node(t);
-            self.cons(
-                up,
-                Cons::EnumKeyStore {
-                    o,
-                    src,
-                    site,
-                    from: Some(t),
-                    copy: None,
-                },
-            );
+            self.cons(up, Cons::enum_key_store(o, src, site, Some(t), None));
         }
     }
 
@@ -699,6 +839,108 @@ impl Model {
             && !self
                 .tmpl_of(t)
                 .is_some_and(|tm| matches!(self.tmpls[tm as usize].kind, TmplKind::Arr { .. }))
+    }
+
+    /// The for-in subjects whose enumerable own properties are what the
+    /// program wrote on them and, for a typed array, its elements: the
+    /// enumerable read of one (`enum_read_tok`) has no other member.
+    pub(super) fn enum_own_covered(&self, t: Tok) -> bool {
+        t != TOP
+            && (self.enum_free(t)
+                || self.enum_obj(t)
+                || builtins::enum_free_instance(self, t)
+                || builtins::enum_free_buffer(self, t)
+                || self.enum_typed_array(t))
+    }
+
+    /// R-FORIN-ENUM: a typed array under a for-in key. Its own String keys
+    /// are its indices and what the program added (ECMA-262 10.4.5.7
+    /// [[OwnPropertyKeys]]), and the built-in members of its chain are born
+    /// non-enumerable (clause 18), so the walk (14.7.5.9) names an element
+    /// or a key the program wrote or redefined. Not a host `Buffer`: the
+    /// members of Node's `Buffer.prototype` are enumerable.
+    pub(super) fn enum_typed_array(&self, t: Tok) -> bool {
+        forin_enum_on()
+            && t != TOP
+            && matches!(self.toks[t as usize], TokKind::Obj(tm, _)
+                if matches!(self.tmpls[tm as usize].kind, TmplKind::BObj { what: "TypedArray", .. }))
+    }
+
+    /// The elements typed array `t` is born with are of its kind, where the
+    /// token keeps one (`Model::ta_elem`): Numbers, or BigInts for the two
+    /// BigInt kinds (ECMA-262 10.4.5.15 TypedArrayGetElement).
+    pub(crate) fn typed_array_birth_prim(&self, t: Tok) -> u16 {
+        match forin_enum_on() {
+            true => self.typed_array_elem_prim(t),
+            false => prim::NUM | prim::BIGINT,
+        }
+    }
+
+    /// The enumerable own properties a typed array is born with are its
+    /// elements (ECMA-262 10.4.5.1): a Number or BigInt under an index key.
+    pub(super) fn enum_elements(&mut self, t: Tok, key: Key, dst: NodeId) {
+        let index = match key {
+            Key::Any(_) => true,
+            Key::Named(a) => {
+                let s = self.atoms[a as usize].as_str();
+                !s.is_empty()
+                    && s.len() <= 10
+                    && s.bytes().all(|b| b.is_ascii_digit())
+                    && (s == "0" || !s.starts_with('0'))
+            }
+        };
+        if index && self.typed_array_elements(t) {
+            let p = self.typed_array_elem_prim(t);
+            self.add_prim(dst, p);
+        }
+    }
+
+    /// R-FORIN-ENUM: `key` (`None`: any key) of built-in object `t` may be
+    /// enumerable from now on. A definition without `value`, `get` and `set`
+    /// changes [[Enumerable]] alone (ECMA-262 10.1.6.3
+    /// ValidateAndApplyPropertyDescriptor), so a for-in whose walk reaches
+    /// `t` names the built-in member (14.7.5.9), and its read of that key is
+    /// the ordinary [[Get]] from `t` on.
+    pub(crate) fn enum_member_defined(&mut self, t: Tok, key: Option<Atom>) {
+        if !forin_enum_on() || self.enum_member_sabotage || !self.is_builtin_proto(t) {
+            return;
+        }
+        let ks = self.enum_member_keys.entry(t).or_default();
+        if ks.contains(&key) {
+            return;
+        }
+        ks.push(key);
+        for (of, k, dst) in self.enum_member_reads.get(&t).cloned().unwrap_or_default() {
+            self.enum_member_read(of, t, k, key, dst);
+        }
+    }
+
+    /// Enumerable read `key` of `of` reached built-in object `t`: it reads
+    /// the members a definition made enumerable there, now and later
+    /// (`enum_member_defined`).
+    fn enum_member_file(&mut self, of: Tok, t: Tok, key: Key, dst: NodeId) {
+        if !forin_enum_on() || !self.enum_member_seen.insert((of, t, key, dst)) {
+            return;
+        }
+        self.enum_member_reads
+            .entry(t)
+            .or_default()
+            .push((of, key, dst));
+        for k in self.enum_member_keys.get(&t).cloned().unwrap_or_default() {
+            self.enum_member_read(of, t, key, k, dst);
+        }
+    }
+
+    /// Enumerable read `key` of `of` at built-in object `t`, whose `member`
+    /// a definition may have made enumerable: OrdinaryGet with receiver `of`.
+    fn enum_member_read(&mut self, of: Tok, t: Tok, key: Key, member: Option<Atom>, dst: NodeId) {
+        let read = match (key, member) {
+            (Key::Named(a), Some(m)) if a != m => return,
+            (Key::Any(_), Some(m)) if self.enum_string_key(m) => Key::Named(m),
+            (Key::Any(_), Some(_)) => return,
+            _ => key,
+        };
+        self.load_from(of, t, read, dst);
     }
 
     /// ENUM3: does what `enum_key_watch(t)` collects hold a value now: was
@@ -750,7 +992,7 @@ impl Model {
     /// every shaped computed-key store into it (`key_store_node`), now and
     /// later. A node of its own: a field node of an observed token runs no
     /// rule (`sum_skip`).
-    pub(super) fn enum_key_watch(&mut self, t: Tok) -> NodeId {
+    pub(crate) fn enum_key_watch(&mut self, t: Tok) -> NodeId {
         if let Some(&w) = self.enum_key_watch.get(&t) {
             return w;
         }
@@ -807,13 +1049,6 @@ impl Model {
         if let Some(&nf) = self.fields.get(&(t, num)) {
             self.edge(nf, n);
         }
-        // DECISIONS 241: what the units stored, by key (enumerability not
-        // carried): every key, as `all_fields` reads it.
-        if let Some(j) = self.joined_of(t) {
-            for (_, v) in j.keys {
-                self.edge(v, n);
-            }
-        }
         for a in self.field_keys.get(&t).cloned().unwrap_or_default() {
             let f = self.fields[&(t, a)];
             if self.enum_own(t, f, a) {
@@ -869,6 +1104,18 @@ impl Model {
         if self.atoms[a as usize] == crate::STAR_KEY {
             return self.enum_key_any(o, src, site);
         }
+        // R-FNPROTO-NOENUM: no enumeration of a function born with
+        // `prototype` yields that key, off a chain link either
+        // (`enum_self_key`).
+        if self.atoms[a as usize] == "prototype" {
+            let fixed = match self.enum_pair_of.get(&o) {
+                Some(&t) => self.born_proto_fn(t),
+                None => self.fnproto_noenum_sabotage == 2,
+            };
+            if fixed {
+                return;
+            }
+        }
         if !self.enum_named_stores.insert((o, src, site, a)) {
             return;
         }
@@ -886,7 +1133,7 @@ impl Model {
     /// The store of a for-in key no rule names: under any String key.
     pub(super) fn enum_key_any(&mut self, o: NodeId, src: NodeId, site: SiteId) {
         if self.enum_any_stores.insert((o, src, site)) {
-            let key = Key::Any(self.any_string_shape());
+            let key = self.enum_self_key(o);
             self.cons(
                 o,
                 Cons::Store {
@@ -903,7 +1150,15 @@ impl Model {
     /// its fields, and on a built-in object what a store into ⊤ wrote there
     /// (under a named key that key, under any key every key such a store
     /// wrote, as for a computed read of the builtin chain, `any_written`).
+    /// A built-in member the program made enumerable on `t` joins here too
+    /// (R-FORIN-ENUM, `enum_member_defined`).
     pub(super) fn enum_fields(&mut self, of: Tok, t: Tok, key: Key, dst: NodeId) {
+        if self.is_builtin_proto(t) {
+            self.enum_member_file(of, t, key, dst);
+        }
+        if self.enum_keys_sabotage {
+            return;
+        }
         let f = match key {
             Key::Named(a) => self.field_r(t, a),
             Key::Any(_) => self.enum_key_fields(t),
@@ -919,11 +1174,11 @@ impl Model {
     }
 
     /// A program object whose properties are its fields here: an own-only
-    /// read of it is its fields. Not a marker (use tracking), not an
+    /// read of it is its fields. Not an
     /// array-like (its `length` and elements are the builtin model's), not
     /// a builtin object (its members are natives, a Proxy's are code).
     fn own_read_obj(&self, t: Tok) -> bool {
-        if t == TOP || self.is_marker(t) || self.is_array_like(t) {
+        if t == TOP || self.is_array_like(t) {
             return false;
         }
         let TokKind::Obj(tm, _) = self.toks[t as usize] else {
@@ -950,7 +1205,6 @@ impl Model {
         if !self.own_read_obj(t) {
             return self.idx_load_tok(idx, t, dst, shape, enumerable, false);
         }
-        self.mark_use(t, crate::model::MARK_READ);
         self.add_prim(dst, prim::UNDEF);
         if let Some(&a) = self.key_nodes.get(&idx) {
             let f = self.field_r(t, a);

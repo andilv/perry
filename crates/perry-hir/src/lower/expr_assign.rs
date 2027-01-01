@@ -7,16 +7,16 @@
 //! sequence expression of individual assignments).
 
 use crate::types::{LocalId, Type};
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use swc_common::Spanned;
 use swc_ecma_ast as ast;
 
-use crate::ir::{BinaryOp, Expr, LogicalOp, Stmt};
+use crate::ir::{BinaryOp, CompareOp, Expr, LogicalOp, Stmt, UnaryOp, WithSetFallback};
 use crate::lower_patterns::{expr_ident_name, lower_assign_target_to_expr};
 
 use super::{
-    lower_expr, lower_expr_assignment, strict_global_assign_existing_or_throw,
-    with_set_fallback_for_ident, LoweringContext,
+    LoweringContext, lower_expr, lower_expr_assignment, strict_global_assign_existing_or_throw,
+    with_set_fallback_for_ident,
 };
 
 fn assignment_target_inferred_name(target: &ast::AssignTarget) -> Option<String> {
@@ -190,21 +190,28 @@ fn register_assignment_native_instance(
 }
 
 pub(super) fn lower_assign(ctx: &mut LoweringContext, assign: &ast::AssignExpr) -> Result<Expr> {
-    if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(ident)) = &assign.left {
-        if let Some(id) = ctx
+    if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(ident)) = &assign.left
+        && let Some(id) = ctx
             .native_completion_locals
             .get(ident.id.sym.as_ref())
             .copied()
-        {
-            anyhow::ensure!(
-                assign.op == ast::AssignOp::Assign,
-                "Invalid private completion update"
-            );
-            return Ok(Expr::LocalSet(
-                id,
-                Box::new(lower_expr(ctx, &assign.right)?),
-            ));
-        }
+    {
+        anyhow::ensure!(
+            assign.op == ast::AssignOp::Assign,
+            "Invalid private completion update"
+        );
+        return Ok(Expr::LocalSet(
+            id,
+            Box::new(lower_expr(ctx, &assign.right)?),
+        ));
+    }
+    if let Some(target) = wrapped_super_target(&assign.left) {
+        let mut plain = assign.clone();
+        plain.left = ast::SimpleAssignTarget::SuperProp(target.clone()).into();
+        return lower_assign(ctx, &plain);
+    }
+    if let Some(expr) = compound_super_assign(ctx, assign)? {
+        return Ok(expr);
     }
     // #11797: a compound / logical member assignment used as a value
     // (`(levels[depth++] ??= new Set()).add(x)`) reaches here, not the
@@ -214,122 +221,123 @@ pub(super) fn lower_assign(ctx: &mut LoweringContext, assign: &ast::AssignExpr) 
     }
     // Detect assignments from native module calls and register for cross-function tracking.
     // e.g., `mongoClient = await MongoClient.connect(uri)` registers mongoClient as a mongodb instance.
-    if assign.op == ast::AssignOp::Assign {
-        if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(target_ident)) =
+    if assign.op == ast::AssignOp::Assign
+        && let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(target_ident)) =
             &assign.left
-        {
-            let var_name = target_ident.id.sym.to_string();
-            // Unwrap await if present
-            let inner_rhs = if let ast::Expr::Await(await_expr) = assign.right.as_ref() {
-                await_expr.arg.as_ref()
-            } else {
-                assign.right.as_ref()
-            };
-            // Check for NativeModule.method() call (e.g., MongoClient.connect(uri))
-            if let ast::Expr::Call(call_expr) = inner_rhs {
-                // Socket and ClientRequest factories must agree with
-                // declarations and chains: under the catch-all `Instance` tag a
-                // zero-argument call such as `req.end()` reads as the bound
-                // method instead of calling it. Register before lowering the
-                // RHS so its callbacks see the same LocalId-scoped identity as
-                // later reads of the binding.
-                let factory =
-                    super::native_factory::factory_call_class(ctx, call_expr).filter(|result| {
-                        matches!(*result, ("net", "Socket") | ("http", "ClientRequest"))
-                    });
-                if let Some((module_name, class_name)) = factory {
-                    register_assignment_native_instance(
-                        ctx,
-                        var_name.clone(),
-                        module_name.to_string(),
-                        class_name.to_string(),
-                        false,
-                    );
-                } else if let ast::Callee::Expr(callee) = &call_expr.callee {
-                    if let ast::Expr::Member(member) = callee.as_ref() {
-                        if let ast::Expr::Ident(obj_ident) = member.obj.as_ref() {
-                            let obj_name = obj_ident.sym.as_ref();
-                            if let Some((module_name, _)) = ctx.lookup_native_module(obj_name) {
-                                if let ast::MemberProp::Ident(method_ident) = &member.prop {
-                                    let class_name = match (module_name, method_ident.sym.as_ref())
-                                    {
-                                        ("pg", "connect") => Some("Client"),
-                                        ("readline", "createInterface") => Some("Interface"),
-                                        _ => Some("Instance"),
-                                    };
-                                    if let Some(class_name) = class_name {
-                                        // #9847: tag the BINDING this assigns
-                                        // to, not its spelling. The catch-all
-                                        // arm above makes any method on any
-                                        // native module tag the target, and
-                                        // `push_module_native_instance` keyed
-                                        // that on the identifier text for the
-                                        // whole module — so one
-                                        // `O = cp.spawn(...)` in a bundled
-                                        // helper typed all 5,381 bindings named
-                                        // `O` in claude-code's single-module
-                                        // bundle as `child_process::Instance`,
-                                        // including a `for (let {segment: O} of
-                                        // …)` binding holding a grapheme
-                                        // string. When the target resolves to a
-                                        // local we key on its `LocalId`, which
-                                        // keeps the cross-function reach the
-                                        // module-wide table existed for (a
-                                        // module-level `let client;` assigned
-                                        // inside one function and read inside
-                                        // another resolves to the same id in
-                                        // both) without the homonym collision.
-                                        // An unresolvable target — a bare
-                                        // global with no binding — has no id to
-                                        // key on and keeps the old name-keyed
-                                        // registration; see the matching arm in
-                                        // `lookup_native_instance`.
-                                        register_assignment_native_instance(
-                                            ctx,
-                                            var_name.clone(),
-                                            module_name.to_string(),
-                                            class_name.to_string(),
-                                            false,
-                                        );
-                                    }
-                                }
-                            }
-                        }
+    {
+        let var_name = target_ident.id.sym.to_string();
+        // Unwrap await if present
+        let inner_rhs = if let ast::Expr::Await(await_expr) = assign.right.as_ref() {
+            await_expr.arg.as_ref()
+        } else {
+            assign.right.as_ref()
+        };
+        // Check for NativeModule.method() call (e.g., MongoClient.connect(uri))
+        if let ast::Expr::Call(call_expr) = inner_rhs {
+            // Few factories tag the variable: a call under a factory class
+            // may not look at the receiver, and another branch may assign
+            // an object of the program. Register before lowering the RHS so
+            // its callbacks see the same LocalId-scoped identity as later
+            // reads.
+            let factory = super::native_factory::factory_call_class(ctx, call_expr)
+                .filter(|result| matches!(*result, ("net", "Socket") | ("http", "ClientRequest")));
+            if let Some((module_name, class_name)) = factory {
+                register_assignment_native_instance(
+                    ctx,
+                    var_name.clone(),
+                    module_name.to_string(),
+                    class_name.to_string(),
+                    false,
+                );
+            } else if let ast::Callee::Expr(callee) = &call_expr.callee
+                && let ast::Expr::Member(member) = callee.as_ref()
+                && let ast::Expr::Ident(obj_ident) = member.obj.as_ref()
+            {
+                let obj_name = obj_ident.sym.as_ref();
+                if let Some((module_name, _)) = ctx.lookup_native_module(obj_name)
+                    && let ast::MemberProp::Ident(method_ident) = &member.prop
+                {
+                    // A zero-argument call on a native handle
+                    // under the catch-all tag reads the method
+                    // instead of calling it. Of Node's own
+                    // modules only these give heap objects,
+                    // which do not depend on the tag. A
+                    // readline interface needs its own class.
+                    let class_name = match (module_name, method_ident.sym.as_ref()) {
+                        ("pg", "connect") => Some("Client"),
+                        ("readline", "createInterface") => Some("Interface"),
+                        ("child_process" | "stream" | "vm", _) => Some("Instance"),
+                        (module, _) if crate::ir::is_node_builtin_module(module) => None,
+                        _ => Some("Instance"),
+                    };
+                    if let Some(class_name) = class_name {
+                        // #9847: tag the BINDING this assigns
+                        // to, not its spelling. The catch-all
+                        // arm above makes any method on any
+                        // native module tag the target, and
+                        // `push_module_native_instance` keyed
+                        // that on the identifier text for the
+                        // whole module — so one
+                        // `O = cp.spawn(...)` in a bundled
+                        // helper typed all 5,381 bindings named
+                        // `O` in claude-code's single-module
+                        // bundle as `child_process::Instance`,
+                        // including a `for (let {segment: O} of
+                        // …)` binding holding a grapheme
+                        // string. When the target resolves to a
+                        // local we key on its `LocalId`, which
+                        // keeps the cross-function reach the
+                        // module-wide table existed for (a
+                        // module-level `let client;` assigned
+                        // inside one function and read inside
+                        // another resolves to the same id in
+                        // both) without the homonym collision.
+                        // An unresolvable target — a bare
+                        // global with no binding — has no id to
+                        // key on and keeps the old name-keyed
+                        // registration; see the matching arm in
+                        // `lookup_native_instance`.
+                        register_assignment_native_instance(
+                            ctx,
+                            var_name.clone(),
+                            module_name.to_string(),
+                            class_name.to_string(),
+                            false,
+                        );
                     }
                 }
             }
-            // Check for `new NativeClass(...)` assignment: `instance = new Database('mango.db')`.
-            // Classified by the SAME helper the `let/const/var` initializer
-            // path uses, so `let u; u = new C(...)` tags `u` exactly like
-            // `const u = new C(...)` would. This arm used to keep its own,
-            // looser copy that tagged every imported-native `new` — including
-            // the heap-object `url` URL/URLSearchParams and `util`
-            // TextEncoder/TextDecoder that the initializer path deliberately
-            // excludes — so a later-assigned `import { URL } from "url"`
-            // instance read `undefined` for every property (#11322).
-            if let ast::Expr::New(new_expr) = inner_rhs {
-                if let Some((module_name, class_name)) =
-                    crate::destructuring::native_instance_for_new(ctx, new_expr)
-                {
-                    register_assignment_native_instance(
-                        ctx,
-                        var_name.clone(),
-                        module_name,
-                        class_name,
-                        true,
-                    );
-                }
-            }
-            // Check for variable-to-variable assignment: `x = y` where y is a known native instance.
-            // e.g., `mongoClient = client` where client was tracked from MongoClient.connect().
-            if let ast::Expr::Ident(rhs_ident) = inner_rhs {
-                let rhs_name = rhs_ident.sym.as_ref();
-                let native_info = ctx
-                    .lookup_native_instance(rhs_name)
-                    .map(|(module, class)| (module.to_string(), class.to_string()));
-                if let Some((module, class)) = native_info {
-                    register_assignment_native_instance(ctx, var_name, module, class, false);
-                }
+        }
+        // Check for `new NativeClass(...)` assignment: `instance = new Database('mango.db')`.
+        // Classified by the SAME helper the `let/const/var` initializer
+        // path uses, so `let u; u = new C(...)` tags `u` exactly like
+        // `const u = new C(...)` would. This arm used to keep its own,
+        // looser copy that tagged every imported-native `new` — including
+        // the heap-object `url` URL/URLSearchParams and `util`
+        // TextEncoder/TextDecoder that the initializer path deliberately
+        // excludes — so a later-assigned `import { URL } from "url"`
+        // instance read `undefined` for every property (#11322).
+        if let ast::Expr::New(new_expr) = inner_rhs
+            && let Some((module_name, class_name)) =
+                crate::destructuring::native_instance_for_new(ctx, new_expr)
+        {
+            register_assignment_native_instance(
+                ctx,
+                var_name.clone(),
+                module_name,
+                class_name,
+                true,
+            );
+        }
+        // Check for variable-to-variable assignment: `x = y` where y is a known native instance.
+        // e.g., `mongoClient = client` where client was tracked from MongoClient.connect().
+        if let ast::Expr::Ident(rhs_ident) = inner_rhs {
+            let rhs_name = rhs_ident.sym.as_ref();
+            let native_info = ctx
+                .lookup_native_instance(rhs_name)
+                .map(|(module, class)| (module.to_string(), class.to_string()));
+            if let Some((module, class)) = native_info {
+                register_assignment_native_instance(ctx, var_name, module, class, false);
             }
         }
     }
@@ -582,14 +590,63 @@ pub(crate) fn lower_ident_assignment(
             byte_end: 0,
         });
     }
-    if let Some(env_id) = with_envs.into_iter().next() {
-        let fallback = with_set_fallback_for_ident(ctx, &name);
-        return Ok(Expr::WithSet {
-            object: Box::new(Expr::LocalGet(env_id)),
-            property: name,
+    if let Some((outermost, inner)) = with_envs.split_last() {
+        let strict = ctx.current_strict;
+        let written = ctx.fresh_local();
+        let value_again = Expr::LocalGet(written);
+        // The nearest object that has the name takes the write, and no object
+        // outside it is asked. The write that falls to a variable is a plain
+        // `LocalSet`: every pass that reasons about a variable from its writes
+        // sees it.
+        let (last, inner) = match with_set_fallback_for_ident(ctx, &name) {
+            None => (
+                sloppy_global_store(name.clone(), Box::new(value_again), byte_offset),
+                &with_envs[..],
+            ),
+            Some(WithSetFallback::Local(id)) => {
+                let stored = ctx.guard_store(id, &name, value_again, byte_offset);
+                (Expr::LocalSet(id, Box::new(stored)), &with_envs[..])
+            }
+            Some(fallback) => {
+                let set = Expr::WithSet {
+                    object: Box::new(Expr::LocalGet(*outermost)),
+                    property: name.clone(),
+                    value: Box::new(value_again),
+                    fallback,
+                    strict,
+                };
+                (set, inner)
+            }
+        };
+        let body = inner.iter().rev().fold(last, |outer, env| {
+            let args = vec![
+                Expr::LocalGet(*env),
+                Expr::String(name.clone()),
+                Expr::LocalGet(written),
+                Expr::Bool(strict),
+            ];
+            Expr::Conditional {
+                byte_offset,
+                condition: Box::new(Expr::Call {
+                    byte_end: 0,
+                    callee: Box::new(Expr::ExternFuncRef {
+                        name: "js_with_env_set".to_string(),
+                        param_types: vec![Type::Any; args.len()],
+                        return_type: Type::Any,
+                    }),
+                    args,
+                    type_args: Vec::new(),
+                    byte_offset,
+                    callee_text: None,
+                }),
+                then_expr: Box::new(Expr::LocalGet(written)),
+                else_expr: Box::new(outer),
+            }
+        });
+        return Ok(Expr::ScopedTemp {
+            id: written,
             value,
-            fallback,
-            strict: ctx.current_strict,
+            body: Box::new(body),
         });
     }
     let targets_class_inner = ctx.resolve_class_inner_binding(&name).is_some();
@@ -622,11 +679,10 @@ pub(crate) fn lower_ident_assignment(
             ctx.lookup_local_type(&name),
             Some(Type::Array(_)) | Some(Type::Tuple(_))
         ) && assignment_is_certainly_non_array_object(&value);
-        if invalidate_array_type {
-            if let Some(ty) = ctx.locals.lookup_type_mut(&name) {
-                *ty = Type::Any;
-            }
+        if invalidate_array_type && let Some(ty) = ctx.locals.lookup_type_mut(&name) {
+            *ty = Type::Any;
         }
+        let value = Box::new(ctx.guard_store(id, &name, *value, byte_offset));
         let local_set = Expr::LocalSet(id, value);
         let mirrors_script_var = super::lower_expr::global_script_this_enabled()
             && ctx.script_var_decl_names.contains(&name)
@@ -660,7 +716,7 @@ pub(crate) fn lower_ident_assignment(
             }),
             args: vec![Expr::ClassRef(class_name), *value],
             type_args: Vec::new(),
-            byte_offset: byte_offset,
+            byte_offset,
             callee_text: None,
         })
     } else if ctx.lookup_func(&name).is_some() {
@@ -687,38 +743,45 @@ pub(crate) fn lower_ident_assignment(
             // rationale.
             return Ok(strict_global_assign_existing_or_throw(name, value));
         }
-        eprintln!(
+        perry_parser::warn!(
+            same: format!("undeclared variable {name}"),
+            at: format!("{}:{}", ctx.source_file_path, byte_offset),
             "  Warning: Assignment to undeclared variable '{}', creating sloppy global",
             name
         );
-        // Sloppy implicit global: the binding IS a property of globalThis
-        // (spec CreateGlobalVarBinding on the global object), so `foo = 1`
-        // must be visible as `globalThis.foo`, write through to a
-        // pre-existing global property, and observe a later
-        // `delete globalThis.foo`. Reads of the name resolve through the
-        // `js_global_get_or_throw_unresolved` fallback, so no module-local
-        // shadow may be created here (a stale local would keep serving
-        // deleted/overwritten values).
-        // NOTE: `GlobalGet(0)` alone is a by-name routing SENTINEL in
-        // codegen (bare reads lower to 0.0) — the write must target
-        // the VALUE globalThis, which the `PropertyGet { GlobalGet(0),
-        // "globalThis" }` shape resolves to the real global object.
-        Ok(Expr::PropertySet {
-            object: Box::new(Expr::PropertyGet {
-                byte_end: 0,
-                byte_offset,
-                object: Box::new(Expr::GlobalGet(0)),
-                property: "globalThis".to_string(),
-            }),
-            property: name,
-            value,
-            byte_offset,
+        Ok(sloppy_global_store(name, value, byte_offset))
+    }
+}
+
+/// The write of a sloppy implicit global. The binding IS a property of
+/// globalThis (spec CreateGlobalVarBinding on the global object), so `foo = 1`
+/// must be visible as `globalThis.foo`, write through to a pre-existing global
+/// property, and observe a later `delete globalThis.foo`. Reads of the name
+/// resolve through the `js_global_get_or_throw_unresolved` fallback, so no
+/// module-local shadow may be created here (a stale local would keep serving
+/// deleted/overwritten values).
+///
+/// `GlobalGet(0)` alone is a by-name routing SENTINEL in codegen (bare reads
+/// lower to 0.0): the write must target the VALUE globalThis, which the
+/// `PropertyGet { GlobalGet(0), "globalThis" }` shape resolves to the real
+/// global object.
+fn sloppy_global_store(name: String, value: Box<Expr>, byte_offset: u32) -> Expr {
+    Expr::PropertySet {
+        object: Box::new(Expr::PropertyGet {
             byte_end: 0,
-        })
+            byte_offset,
+            object: Box::new(Expr::GlobalGet(0)),
+            property: "globalThis".to_string(),
+        }),
+        property: name,
+        value,
+        byte_offset,
+        byte_end: 0,
     }
 }
 
 fn assignment_is_certainly_non_array_object(value: &Expr) -> bool {
+    let value = crate::tdz_check::without_checks(value);
     matches!(
         value,
         Expr::This
@@ -745,31 +808,31 @@ fn lower_assignment_target(
             // A member store stands at its member token, as its read does.
             let byte_offset = crate::lower::member_token(member);
             // Proxy set: `proxy.foo = v` / `proxy[k] = v`
-            if !matches!(member.prop, ast::MemberProp::PrivateName(_)) {
-                if let ast::Expr::Ident(obj_ident) = member.obj.as_ref() {
-                    let obj_name = obj_ident.sym.to_string();
-                    if ctx.is_proxy_local(&obj_name) {
-                        let proxy = Box::new(if let Some(id) = ctx.lookup_local(&obj_name) {
-                            Expr::LocalGet(id)
-                        } else {
-                            lower_expr(ctx, &member.obj)?
-                        });
-                        let key = Box::new(match &member.prop {
-                            ast::MemberProp::Ident(i) => Expr::String(i.sym.to_string()),
-                            ast::MemberProp::Computed(c) => lower_expr(ctx, &c.expr)?,
-                            ast::MemberProp::PrivateName(_) => unreachable!("guarded above"),
-                        });
-                        return Ok(Expr::PutValueSet {
-                            target: proxy.clone(),
-                            key,
-                            value,
-                            receiver: proxy,
-                            strict: ctx.current_strict,
-                            element_offset: member.span.lo.0,
-                            byte_offset,
-                            byte_end: 0,
-                        });
-                    }
+            if !matches!(member.prop, ast::MemberProp::PrivateName(_))
+                && let ast::Expr::Ident(obj_ident) = member.obj.as_ref()
+            {
+                let obj_name = obj_ident.sym.to_string();
+                if ctx.is_proxy_local(&obj_name) {
+                    let proxy = Box::new(if let Some(id) = ctx.lookup_local(&obj_name) {
+                        Expr::LocalGet(id)
+                    } else {
+                        lower_expr(ctx, &member.obj)?
+                    });
+                    let key = Box::new(match &member.prop {
+                        ast::MemberProp::Ident(i) => Expr::String(i.sym.to_string()),
+                        ast::MemberProp::Computed(c) => lower_expr(ctx, &c.expr)?,
+                        ast::MemberProp::PrivateName(_) => unreachable!("guarded above"),
+                    });
+                    return Ok(Expr::PutValueSet {
+                        target: proxy.clone(),
+                        key,
+                        value,
+                        receiver: proxy,
+                        strict: ctx.current_strict,
+                        element_offset: member.span.lo.0,
+                        byte_offset,
+                        byte_end: 0,
+                    });
                 }
             }
             // Check if this is a static field assignment (e.g., Counter.count = 5)
@@ -803,15 +866,13 @@ fn lower_assignment_target(
                 if ctx.current_strict
                     && ctx.lookup_local(&obj_name).is_none()
                     && ctx.lookup_func(&obj_name).is_some()
+                    && let ast::MemberProp::Ident(prop_ident) = &member.prop
+                    && matches!(prop_ident.sym.as_ref(), "caller" | "arguments")
                 {
-                    if let ast::MemberProp::Ident(prop_ident) = &member.prop {
-                        if matches!(prop_ident.sym.as_ref(), "caller" | "arguments") {
-                            return Ok(Expr::Sequence(vec![
-                                *value,
-                                throw_restricted_function_property_assignment(byte_offset),
-                            ]));
-                        }
-                    }
+                    return Ok(Expr::Sequence(vec![
+                        *value,
+                        throw_restricted_function_property_assignment(byte_offset),
+                    ]));
                 }
                 // #5938 follow-up: resolve scope-local class renames so a
                 // colliding body-local `class X`'s static write targets the
@@ -819,17 +880,16 @@ fn lower_assignment_target(
                 let resolved_class = ctx.resolve_class_name(&obj_name);
                 if ctx.lookup_class(&resolved_class).is_some()
                     && ctx.static_field_access_targets_template(&obj_name, &resolved_class)
+                    && let ast::MemberProp::Ident(prop_ident) = &member.prop
                 {
-                    if let ast::MemberProp::Ident(prop_ident) = &member.prop {
-                        let field_name = prop_ident.sym.to_string();
-                        if ctx.has_static_field(&resolved_class, &field_name) {
-                            return Ok(Expr::StaticFieldSet {
-                                byte_offset,
-                                class_name: resolved_class,
-                                field_name,
-                                value,
-                            });
-                        }
+                    let field_name = prop_ident.sym.to_string();
+                    if ctx.has_static_field(&resolved_class, &field_name) {
+                        return Ok(Expr::StaticFieldSet {
+                            byte_offset,
+                            class_name: resolved_class,
+                            field_name,
+                            value,
+                        });
                     }
                 }
                 // #1350: process.exitCode = v. Route directly through
@@ -841,23 +901,23 @@ fn lower_assignment_target(
                 // PropertySet → js_object_set_field_by_name path which
                 // would silently drop the write — same shape as the
                 // ProcessEnv assignment fix (#1344).
-                if obj_name == "process" && ctx.lookup_local("process").is_none() {
-                    if let ast::MemberProp::Ident(prop_ident) = &member.prop {
-                        if prop_ident.sym.as_ref() == "exitCode" {
-                            return Ok(Expr::Call {
-                                byte_end: 0,
-                                callee: Box::new(Expr::ExternFuncRef {
-                                    name: "js_process_exit_code_set".to_string(),
-                                    param_types: vec![crate::types::Type::Number],
-                                    return_type: crate::types::Type::Number,
-                                }),
-                                args: vec![*value],
-                                type_args: vec![],
-                                byte_offset,
-                                callee_text: None,
-                            });
-                        }
-                    }
+                if obj_name == "process"
+                    && ctx.lookup_local("process").is_none()
+                    && let ast::MemberProp::Ident(prop_ident) = &member.prop
+                    && prop_ident.sym.as_ref() == "exitCode"
+                {
+                    return Ok(Expr::Call {
+                        byte_end: 0,
+                        callee: Box::new(Expr::ExternFuncRef {
+                            name: "js_process_exit_code_set".to_string(),
+                            param_types: vec![crate::types::Type::Number],
+                            return_type: crate::types::Type::Number,
+                        }),
+                        args: vec![*value],
+                        type_args: vec![],
+                        byte_offset,
+                        callee_text: None,
+                    });
                 }
             }
 
@@ -870,46 +930,38 @@ fn lower_assignment_target(
                 let native_instance = ctx
                     .lookup_native_instance(&obj_name)
                     .map(|(m, c)| (m.to_string(), c.to_string()));
-                if let Some((module_name, class_name)) = native_instance {
-                    if matches!(module_name.as_str(), "http" | "https") {
-                        if let ast::MemberProp::Ident(prop_ident) = &member.prop {
-                            let prop = prop_ident.sym.to_string();
-                            let setter_method = match (class_name.as_str(), prop.as_str()) {
-                                ("ServerResponse", "statusCode") => Some("__set_statusCode"),
-                                ("ServerResponse", "statusMessage") => Some("__set_statusMessage"),
-                                ("ServerResponse", "sendDate") => Some("__set_sendDate"),
-                                ("ServerResponse", "strictContentLength") => {
-                                    Some("__set_strictContentLength")
-                                }
-                                // #2154 — `http.Agent` / `https.Agent` tunable
-                                // properties + the `createConnection` /
-                                // `createSocket` overrides. PR #2264 added the
-                                // FFI setters + native-table entries but never
-                                // wired the assignment path, so `agent.<prop> =
-                                // x` silently no-op'd. Route them to the
-                                // `__set_<name>` NativeMethodCall here.
-                                ("Agent", "protocol") => Some("__set_protocol"),
-                                ("Agent", "maxSockets") => Some("__set_maxSockets"),
-                                ("Agent", "maxFreeSockets") => Some("__set_maxFreeSockets"),
-                                ("Agent", "maxTotalSockets") => Some("__set_maxTotalSockets"),
-                                ("Agent", "keepAlive") => Some("__set_keepAlive"),
-                                ("Agent", "keepAliveMsecs") => Some("__set_keepAliveMsecs"),
-                                ("Agent", "createConnection") => Some("__set_createConnection"),
-                                ("Agent", "createSocket") => Some("__set_createSocket"),
-                                _ => None,
-                            };
-                            if let Some(method) = setter_method {
-                                let object_expr = lower_expr(ctx, &member.obj)?;
-                                return Ok(Expr::NativeMethodCall {
-                                    byte_offset,
-                                    module: module_name,
-                                    class_name: Some(class_name),
-                                    object: Some(Box::new(object_expr)),
-                                    method: method.to_string(),
-                                    args: vec![*value],
-                                });
-                            }
+                if let Some((module_name, class_name)) = native_instance
+                    && matches!(module_name.as_str(), "http" | "https")
+                    && let ast::MemberProp::Ident(prop_ident) = &member.prop
+                {
+                    let prop = prop_ident.sym.to_string();
+                    let setter_method = match (class_name.as_str(), prop.as_str()) {
+                        ("ServerResponse", "statusCode") => Some("__set_statusCode"),
+                        ("ServerResponse", "statusMessage") => Some("__set_statusMessage"),
+                        ("ServerResponse", "sendDate") => Some("__set_sendDate"),
+                        ("ServerResponse", "strictContentLength") => {
+                            Some("__set_strictContentLength")
                         }
+                        // #2154 — `http.Agent` / `https.Agent` tunable
+                        // properties, which its native record keeps.
+                        ("Agent", "protocol") => Some("__set_protocol"),
+                        ("Agent", "maxSockets") => Some("__set_maxSockets"),
+                        ("Agent", "maxFreeSockets") => Some("__set_maxFreeSockets"),
+                        ("Agent", "maxTotalSockets") => Some("__set_maxTotalSockets"),
+                        ("Agent", "keepAlive") => Some("__set_keepAlive"),
+                        ("Agent", "keepAliveMsecs") => Some("__set_keepAliveMsecs"),
+                        _ => None,
+                    };
+                    if let Some(method) = setter_method {
+                        let object_expr = lower_expr(ctx, &member.obj)?;
+                        return Ok(Expr::NativeMethodCall {
+                            byte_offset,
+                            module: module_name,
+                            class_name: Some(class_name),
+                            object: Some(Box::new(object_expr)),
+                            method: method.to_string(),
+                            args: vec![*value],
+                        });
                     }
                 }
             }
@@ -941,12 +993,13 @@ fn lower_assignment_target(
                             matches!(
                                 new_expr.callee.as_ref(),
                                 ast::Expr::Ident(ident) if ident.sym.as_ref() == "URL"
+                                    && !ctx.shadows_unqualified_global("URL")
                             ) && !super::native_host_constructs(ctx, &new_expr.callee)
+                                && !super::constructs_written_global(ctx, new_expr)
                         }
-                        ast::Expr::Ident(ident) => ctx
-                            .lookup_local_type(ident.sym.as_ref())
-                            .map(|ty| matches!(ty, Type::Named(n) if n == "URL"))
-                            .unwrap_or(false),
+                        ast::Expr::Ident(ident) => {
+                            ctx.local_is_builtin_instance(ident.sym.as_ref(), "URL")
+                        }
                         _ => false,
                     };
                     if is_url_recv {
@@ -1037,12 +1090,11 @@ fn lower_assignment_target(
                     // this, the assignment lands on the GlobalGet sentinel
                     // that the title getter never consults, so reads still
                     // return argv[0].
-                    if property == "title" {
-                        if let ast::Expr::Ident(obj_ident) = member.obj.as_ref() {
-                            if obj_ident.sym.as_ref() == "process" {
-                                return Ok(Expr::ProcessSetTitle(value));
-                            }
-                        }
+                    if property == "title"
+                        && let ast::Expr::Ident(obj_ident) = member.obj.as_ref()
+                        && obj_ident.sym.as_ref() == "process"
+                    {
+                        return Ok(Expr::ProcessSetTitle(value));
                     }
                     Ok(wrap_assign_object_prelude(
                         prelude.take(),
@@ -1063,36 +1115,36 @@ fn lower_assignment_target(
                     // Specialize for Uint8Array/Buffer variables → byte-level access.
                     // See mirrored comment in IndexGet lowering: params
                     // typed `Buffer` must route through the byte-write path.
-                    if let Expr::LocalGet(id) = &*object {
-                        if let Some((_, _, ty)) = ctx.locals.iter().find(|(_, lid, _)| lid == id) {
-                            // Numeric keys only — a STRING key stores an own
-                            // property on the Buffer (Node's Buffer is an
-                            // ordinary Uint8Array object), and an own key
-                            // shadows the same-named prototype method. Folding
-                            // it to the byte-write path silently dropped the
-                            // store (see the mirrored comment in IndexGet).
-                            let key_is_string = matches!(index.as_ref(), Expr::String(_))
-                                || matches!(
-                                    index.as_ref(),
-                                    Expr::LocalGet(kid) if ctx
-                                        .locals
-                                        .iter()
-                                        .find(|(_, lid, _)| lid == kid)
-                                        .is_some_and(|(_, _, kty)| matches!(kty, Type::String))
-                                );
-                            if !key_is_string
-                                && matches!(ty, Type::Named(n) if n == "Uint8Array" || n == "Buffer")
-                            {
-                                return Ok(wrap_assign_object_prelude(
-                                    prelude.take(),
-                                    Expr::Uint8ArraySet {
-                                        array: object,
-                                        index,
-                                        value,
-                                        element_offset: member.span.lo.0,
-                                    },
-                                ));
-                            }
+                    if let Expr::LocalGet(id) = &*object
+                        && let Some((_, _, ty)) = ctx.locals.iter().find(|(_, lid, _)| lid == id)
+                    {
+                        // Numeric keys only — a STRING key stores an own
+                        // property on the Buffer (Node's Buffer is an
+                        // ordinary Uint8Array object), and an own key
+                        // shadows the same-named prototype method. Folding
+                        // it to the byte-write path silently dropped the
+                        // store (see the mirrored comment in IndexGet).
+                        let key_is_string = matches!(index.as_ref(), Expr::String(_))
+                            || matches!(
+                                index.as_ref(),
+                                Expr::LocalGet(kid) if ctx
+                                    .locals
+                                    .iter()
+                                    .find(|(_, lid, _)| lid == kid)
+                                    .is_some_and(|(_, _, kty)| matches!(kty, Type::String))
+                            );
+                        if !key_is_string
+                            && matches!(ty, Type::Named(n) if n == "Uint8Array" || n == "Buffer")
+                        {
+                            return Ok(wrap_assign_object_prelude(
+                                prelude.take(),
+                                Expr::Uint8ArraySet {
+                                    array: object,
+                                    index,
+                                    value,
+                                    element_offset: member.span.lo.0,
+                                },
+                            ));
                         }
                     }
                     // Issue #529: mirror the IndexGet fold — `obj["key"] = v`
@@ -1351,6 +1403,184 @@ fn may_have_side_effects(e: &ast::Expr) -> bool {
     }
 }
 
+/// `super.x op= v` / `super[k] op= v`, also `&&=`, `||=` and `??=`. The key
+/// expression runs once; the read starts at the home object's prototype and
+/// the store goes through the same reference (ECMA-262 13.3.7.3, 13.15.2).
+fn compound_super_assign(
+    ctx: &mut LoweringContext,
+    assign: &ast::AssignExpr,
+) -> Result<Option<Expr>> {
+    let ast::AssignTarget::Simple(ast::SimpleAssignTarget::SuperProp(target)) = &assign.left else {
+        return Ok(None);
+    };
+    let (logical, binary) = (
+        logical_assignment_op(assign.op),
+        compound_binary_op(assign.op),
+    );
+    if logical.is_none() && binary.is_none() {
+        return Ok(None);
+    }
+    let Some(home) = super::expr_misc::super_home(ctx) else {
+        return Ok(None);
+    };
+    let reference = SuperReference::lower(ctx, home, &target.prop)?;
+    let read = Box::new(reference.read());
+    let right = Box::new(lower_expr(ctx, &assign.right)?);
+    let byte_offset = assign.span.lo.0;
+    let body = match (logical, binary) {
+        (Some(op), _) => Expr::Logical {
+            byte_offset,
+            op,
+            left: read,
+            right: Box::new(reference.store(*right)),
+        },
+        (None, Some(op)) => reference.store(Expr::Binary {
+            byte_offset,
+            op,
+            left: read,
+            right,
+        }),
+        (None, None) => unreachable!("checked above"),
+    };
+    Ok(Some(reference.bind(body)))
+}
+
+/// The `super` property of `(super.x as any) = v` or `(super.x) = v`: neither
+/// parentheses nor a type-only wrapper changes the reference.
+fn wrapped_super_target(left: &ast::AssignTarget) -> Option<&ast::SuperPropExpr> {
+    let ast::AssignTarget::Simple(target) = left else {
+        return None;
+    };
+    let inner = match target {
+        ast::SimpleAssignTarget::Paren(x) => &x.expr,
+        ast::SimpleAssignTarget::TsAs(x) => &x.expr,
+        ast::SimpleAssignTarget::TsNonNull(x) => &x.expr,
+        ast::SimpleAssignTarget::TsTypeAssertion(x) => &x.expr,
+        ast::SimpleAssignTarget::TsSatisfies(x) => &x.expr,
+        _ => return None,
+    };
+    match super::expr_call::unwrap_call_callee_ts_wrappers(inner) {
+        ast::Expr::SuperProp(target) => Some(target),
+        _ => None,
+    }
+}
+
+/// `super.x++`, `--super[k]` (ECMA-262 13.4): ToNumeric of the old value, then
+/// one step in the type of that value, stored through the same reference.
+pub(super) fn lower_super_update(
+    ctx: &mut LoweringContext,
+    update: &ast::UpdateExpr,
+    target: &ast::SuperPropExpr,
+) -> Result<Expr> {
+    let home = super::expr_misc::super_home(ctx)
+        .ok_or_else(|| anyhow!("super property outside of a method"))?;
+    let reference = SuperReference::lower(ctx, home, &target.prop)?;
+    let body = read_step_store(ctx, update, reference.read(), |_, value| {
+        Ok(reference.store(value))
+    })?;
+    Ok(reference.bind(body))
+}
+
+/// The value of `++r` or `r--` for a reference with its own read and store.
+pub(super) fn read_step_store(
+    ctx: &mut LoweringContext,
+    update: &ast::UpdateExpr,
+    read: Expr,
+    store: impl FnOnce(&mut LoweringContext, Expr) -> Result<Expr>,
+) -> Result<Expr> {
+    let byte_offset = update.span.lo.0;
+    let negate = |value: Expr| Expr::Unary {
+        op: UnaryOp::Neg,
+        operand: Box::new(value),
+    };
+    let old = ctx.fresh_local();
+    let step = |one: Expr| {
+        Box::new(Expr::Binary {
+            byte_offset,
+            op: match update.op {
+                ast::UpdateOp::PlusPlus => BinaryOp::Add,
+                ast::UpdateOp::MinusMinus => BinaryOp::Sub,
+            },
+            left: Box::new(Expr::LocalGet(old)),
+            right: Box::new(one),
+        })
+    };
+    let stepped = Expr::Conditional {
+        byte_offset,
+        condition: Box::new(Expr::Compare {
+            byte_offset,
+            op: CompareOp::Eq,
+            left: Box::new(Expr::TypeOf(Box::new(Expr::LocalGet(old)))),
+            right: Box::new(Expr::String("bigint".to_string())),
+        }),
+        then_expr: step(Expr::BigInt("1".to_string())),
+        else_expr: step(Expr::Integer(1)),
+    };
+    let store = store(ctx, stepped)?;
+    let body = Expr::ScopedTemp {
+        id: old,
+        // Two negations are ToNumeric: they keep a BigInt and every Number,
+        // convert the rest once and throw for a Symbol.
+        value: Box::new(negate(negate(read))),
+        body: Box::new(if update.prefix {
+            store
+        } else {
+            Expr::Sequence(vec![store, Expr::LocalGet(old)])
+        }),
+    };
+    Ok(body)
+}
+
+/// A `super` property that is read and then written: its key expression runs
+/// once.
+struct SuperReference {
+    home: Expr,
+    key: Expr,
+    bound: Option<(LocalId, Expr)>,
+}
+
+impl SuperReference {
+    fn lower(ctx: &mut LoweringContext, home: Expr, prop: &ast::SuperProp) -> Result<Self> {
+        let (key, bound) = match prop {
+            ast::SuperProp::Ident(ident) => (Expr::String(ident.sym.to_string()), None),
+            ast::SuperProp::Computed(computed) => {
+                let value = lower_expr(ctx, &computed.expr)?;
+                let id = ctx.fresh_local();
+                (Expr::LocalGet(id), Some((id, value)))
+            }
+        };
+        Ok(Self { home, key, bound })
+    }
+
+    fn read(&self) -> Expr {
+        Expr::ObjectSuperPropertyGet {
+            home: Box::new(self.home.clone()),
+            key: Box::new(self.key.clone()),
+            receiver: Box::new(Expr::This),
+        }
+    }
+
+    fn store(&self, value: Expr) -> Expr {
+        Expr::ObjectSuperPropertySet {
+            home: Box::new(self.home.clone()),
+            key: Box::new(self.key.clone()),
+            value: Box::new(value),
+            receiver: Box::new(Expr::This),
+        }
+    }
+
+    fn bind(self, body: Expr) -> Expr {
+        match self.bound {
+            Some((id, value)) => Expr::ScopedTemp {
+                id,
+                value: Box::new(value),
+                body: Box::new(body),
+            },
+            None => body,
+        }
+    }
+}
+
 /// #11797: the expression form of `hoist_compound_member_assign`. The base and
 /// a computed key are each evaluated once into a `ScopedTemp`, then the read
 /// and the write use the temps; the value is the write's (or, for a logical
@@ -1598,10 +1828,7 @@ pub(crate) fn hoist_compound_member_assign(
     // `PERRY_UNBOXED_CLASS_FIELDS=0` restores the spill.
     let this_in_place = matches!(base, Expr::This)
         && matches!(member.prop, ast::MemberProp::Ident(_))
-        && !matches!(
-            std::env::var("PERRY_UNBOXED_CLASS_FIELDS").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        );
+        && crate::fact_flags::unboxed_class_fields();
     let base_ref: Expr = if this_in_place {
         Expr::This
     } else {

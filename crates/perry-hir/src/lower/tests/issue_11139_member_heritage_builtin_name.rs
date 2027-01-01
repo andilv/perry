@@ -124,16 +124,22 @@ fn same_named_member_parent_never_resolves_to_the_child() {
         let hir = lower(source);
         let child = hir.classes.last().expect("child class is lowered");
         assert_eq!(child.extends, None, "{source}: no static self-link");
-        assert_eq!(child.extends_name, None, "{source}: no name-based self-link");
-        assert!(child.extends_expr.is_some(), "{source}: retain evaluated member parent");
+        assert_eq!(
+            child.extends_name, None,
+            "{source}: no name-based self-link"
+        );
+        assert!(
+            child.extends_expr.is_some(),
+            "{source}: retain evaluated member parent"
+        );
     }
 }
 
 #[test]
-fn same_named_http_agent_keeps_its_native_fallback() {
+fn same_named_http_agent_keeps_its_evaluated_parent() {
     let hir = lower("import * as http from \"node:http\"; class Agent extends http.Agent {}");
     let child = class(&hir, "Agent");
     assert_eq!(child.extends, None);
     assert_eq!(child.extends_name, None);
-    assert!(child.extends_expr.is_none());
+    assert!(child.extends_expr.is_some());
 }

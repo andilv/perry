@@ -70,10 +70,12 @@ impl PreparedExport {
 /// the runtime body dispatches through a pointer only that provider's hook
 /// registers. Bun's `listen`/`connect` live in perry-ext-net
 /// (`js_bun_tcp_nm_install` registers them; calling it also links that
-/// provider). Every other callable export's body is the runtime's own.
+/// provider). An export with no static callable needs its module's bucket.
+/// Every other callable export's body is the runtime's own.
 fn provider_install(module: &str, export: &str) -> Option<&'static str> {
     match (module, export) {
         ("bun", "listen" | "connect") => Some("js_bun_tcp_nm_install"),
+        ("fs", "lchmod" | "lchmodSync") => Some("js_nm_install_fs"),
         _ => None,
     }
 }
@@ -96,16 +98,15 @@ pub(crate) fn prepare(
             _ => {}
         }
     }
-    if export != "default" {
-        if let Some(symbol) =
+    if export != "default"
+        && let Some(symbol) =
             perry_dispatch::native_submodule_exports::export_value_symbol(source, export)
-        {
-            return Some(PreparedExport::Callable {
-                symbol: symbol.to_string(),
-                observe: if observe_writes { "1" } else { "0" },
-                install: None,
-            });
-        }
+    {
+        return Some(PreparedExport::Callable {
+            symbol: symbol.to_string(),
+            observe: if observe_writes { "1" } else { "0" },
+            install: None,
+        });
     }
     let callable_source = match source.strip_prefix("node:").unwrap_or(source) {
         "util/types" => "util.types",
@@ -113,9 +114,11 @@ pub(crate) fn prepare(
         "path/win32" => "path.win32",
         other => other,
     };
-    if let Some(symbol) =
+    // A listed path (`hrtime.bigint`) is no export of the module.
+    let callable = (!export.contains('.')).then(|| {
         perry_dispatch::native_callable_exports::export_value_symbol(callable_source, export)
-    {
+    });
+    if let Some(symbol) = callable.flatten() {
         return Some(PreparedExport::Callable {
             symbol,
             observe: if observe_writes { "1" } else { "0" },
@@ -141,7 +144,7 @@ pub(crate) fn prepare(
         return Some(PreparedExport::Callable {
             symbol: perry_dispatch::native_callable_exports::constant_value_symbol(source, export),
             observe: if observe_writes { "1" } else { "0" },
-            install: None,
+            install: provider_install(callable_source, export),
         });
     }
     let key = submodule?;
@@ -170,6 +173,18 @@ pub(crate) fn prepare(
     })
 }
 
+/// The namespace name of the default object of `module`, for the modules whose
+/// default export is that object. The others export a function (`assert`,
+/// `events`, `stream`, `module`), the namespace itself (`process`) or an
+/// object of their own (`cluster`).
+pub(crate) fn default_namespace(module: &str) -> Option<&'static str> {
+    let module = module.strip_prefix("node:").unwrap_or(module);
+    if matches!(module, "cluster" | "module" | "process") {
+        return None;
+    }
+    perry_dispatch::cjs_default_namespace_name(module)
+}
+
 /// Import metadata for registry-backed modules carries the declaration key.
 pub(crate) fn prepare_submodule(
     strings: &mut StringPool,
@@ -193,11 +208,29 @@ pub(crate) fn call(
     let value = export.emit(ctx.block());
     let (value, args, group) =
         crate::lower_call::lower_args_after_emitted_rooted(ctx, &value, args)?;
-    let bits = ctx.block().bitcast_double_to_i64(&value);
-    let handle = ctx
-        .block()
-        .and(crate::types::I64, &bits, crate::nanbox::POINTER_MASK_I64);
+    // An export can hold any value.
+    let handle = crate::expr::ic_fast_split::emit_checked_callee_unbox(ctx, &value);
     let result = crate::lower_call::emit_closure_handle_call(ctx, &handle, &args);
     group.release(ctx);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_platform_gated_fs_export_installs_its_bucket() {
+        for (export, wanted) in [
+            ("lchmod", Some("js_nm_install_fs")),
+            ("lchmodSync", Some("js_nm_install_fs")),
+            ("lchownSync", None),
+        ] {
+            let prepared = prepare(&mut StringPool::new(), "fs", export, false);
+            let Some(PreparedExport::Callable { install, .. }) = prepared else {
+                panic!("fs.{export} is a callable export");
+            };
+            assert_eq!(install, wanted, "fs.{export}");
+        }
+    }
 }

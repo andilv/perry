@@ -47,16 +47,33 @@ pub(crate) fn restricted_array_value(arr: *mut ArrayHeader) -> Option<f64> {
     // `arr` is a resolved head (the callers ran `clean_arr_ptr_mut`): one
     // header read for the integrity flags; a non-writable `length` is a key
     // of the named layout, whose presence is a header bit.
-    let integrity =
-        crate::gc::OBJ_FLAG_FROZEN | crate::gc::OBJ_FLAG_SEALED | crate::gc::OBJ_FLAG_NO_EXTEND;
     // SAFETY: a resolved head of a live array, or null (no header).
     let flags = unsafe { super::header::array_gc_header(arr) }
         .map_or(0, |header| unsafe { (*header)._reserved });
-    let restricted = flags & integrity != 0
+    let restricted = flags & INTEGRITY_FLAGS != 0
         || (unsafe { array_has_element_descriptors_resolved(arr) }
             && crate::object::get_property_attrs(arr as usize, "length")
                 .is_some_and(|a| !a.writable()));
     restricted.then(|| nanbox_arr(arr))
+}
+
+const INTEGRITY_FLAGS: u16 =
+    crate::gc::OBJ_FLAG_FROZEN | crate::gc::OBJ_FLAG_SEALED | crate::gc::OBJ_FLAG_NO_EXTEND;
+
+/// [`restricted_array_value`] for an array without element descriptors, whose
+/// `length` is therefore writable: one header read.
+///
+/// # Safety
+/// `arr` is a live resolved head.
+#[inline(always)]
+pub(super) unsafe fn array_has_integrity_level(arr: *const ArrayHeader) -> bool {
+    crate::array::array_object_flags_resolved(arr) & INTEGRITY_FLAGS != 0
+}
+
+/// A Map, Set, Date, Error, Promise or Temporal cell. Its own properties live
+/// in a property bag, which the object index helpers do not reach.
+fn is_exotic(recv: f64) -> bool {
+    crate::object::exotic_expando::exotic_expando_kind_of_value(recv).is_some()
 }
 
 /// `Set(O, ToString(k), v, true)` for an array-like object receiver (and a
@@ -67,7 +84,7 @@ fn al_set(recv: f64, k: i64, v: f64) {
         unsafe { super::push_pop::proxy_set_str_key(recv, k.to_string().as_bytes(), v) };
         return;
     }
-    if !as_real_array(recv).is_null() {
+    if !as_real_array(recv).is_null() || is_exotic(recv) {
         crate::value::js_dyn_index_set_strict(recv, k as f64, v, 1);
         return;
     }
@@ -75,16 +92,18 @@ fn al_set(recv: f64, k: i64, v: f64) {
 }
 
 /// `DeletePropertyOrThrow(O, ToString(k))` for an array-like object receiver.
-fn al_delete(recv: f64, k: i64) {
+pub(super) fn al_delete(recv: f64, k: i64) {
     if crate::proxy_hooks::proxy_is_proxy(recv) != 0 {
         unsafe { super::push_pop::proxy_delete_str_key_or_throw(recv, k.to_string().as_bytes()) };
         return;
     }
-    if !as_real_array(recv).is_null() {
-        // A sealed or frozen Array's elements are non-configurable.
+    let array = !as_real_array(recv).is_null();
+    if array || is_exotic(recv) {
+        // A sealed or frozen object's elements are non-configurable.
         if crate::object::js_object_delete_dynamic_value(recv, k as f64) == 0 {
+            let kind = if array { "[object Array]" } else { "#<Object>" };
             crate::collection_iter::throw_type_error(&format!(
-                "Cannot delete property '{k}' of [object Array]"
+                "Cannot delete property '{k}' of {kind}"
             ));
         }
         return;
@@ -98,15 +117,24 @@ fn al_delete(recv: f64, k: i64) {
 /// none (getter-only `length`, test262 splice/S15.4.4.12_A6.1_T3), matching
 /// `Set(..., true)` on a non-writable slot.
 pub(super) fn al_set_length(recv: f64, len: i64) {
+    if is_exotic(recv) {
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let recv = scope.root_nanbox_f64(recv);
+        let key = crate::string::js_string_from_bytes(b"length".as_ptr(), 6);
+        let (key, recv) = (
+            crate::value::js_nanbox_string(key as i64),
+            recv.get_nanbox_f64(),
+        );
+        crate::proxy::js_put_value_set(recv, key, len as f64, recv, 1);
+        return;
+    }
     let raw_addr = (recv.to_bits() & 0x0000_FFFF_FFFF_FFFF) as usize;
     if let Some(acc) = crate::object::get_accessor_descriptor(raw_addr, "length") {
         if acc.set != 0 {
             unsafe { crate::object::invoke_accessor_setter(acc.set, recv, len as f64) };
             return;
         }
-        crate::collection_iter::throw_type_error(
-            "Cannot set property length of object which has only a getter",
-        );
+        crate::error::throw_getter_only(recv, "length");
     }
     // A class instance without an own `length` meets its class's
     // `get length()` / `set length(v)` on the prototype chain: the setter
@@ -114,7 +142,7 @@ pub(super) fn al_set_length(recv: f64, len: i64) {
     // throw.
     {
         let raw = raw_addr as *const crate::object::ObjectHeader;
-        let class_id = crate::object::js_object_get_class_id(raw);
+        let class_id = crate::object::object_member_class_id(raw);
         // SAFETY: a nonzero class id means `raw` is a live ordinary object;
         // nothing between here and the lookup allocates.
         let own_length = class_id != 0
@@ -129,9 +157,7 @@ pub(super) fn al_set_length(recv: f64, len: i64) {
                 crate::object::instance_chain_setter_apply(raw, "length", recv, len as f64)
             } {
                 Some(true) => return,
-                Some(false) => crate::collection_iter::throw_type_error(
-                    "Cannot set property length of object which has only a getter",
-                ),
+                Some(false) => crate::error::throw_getter_only(recv, "length"),
                 None => {}
             }
         }
@@ -195,7 +221,7 @@ pub(super) fn root_args<'s>(
     scope: &'s crate::gc::RuntimeHandleScope,
     args_ptr: *const f64,
     args_len: usize,
-) -> Vec<crate::gc::RuntimeHandle<'s>> {
+) -> crate::gc::RootedSlice<'s> {
     let values: Vec<f64> = (0..args_len)
         .map(|i| arg_at(args_ptr, args_len, i))
         .collect();
@@ -260,8 +286,8 @@ pub(super) fn object_push(recv: f64, args_ptr: *const f64, args_len: usize) -> f
             "Pushing elements would exceed the maximum safe integer length",
         );
     }
-    for i in 0..args_len {
-        al_set(recv(), len + i as i64, args[i].get_nanbox_f64());
+    for (i, arg) in args.iter().enumerate() {
+        al_set(recv(), len + i as i64, arg.get_nanbox_f64());
     }
     let new_len = len + args_len as i64;
     al_set_length(recv(), new_len);
@@ -369,6 +395,17 @@ pub(crate) fn object_splice(recv: f64, args_ptr: *const f64, args_len: usize) ->
     if delete_count > u32::MAX as i64 {
         crate::array::array_length_range_error();
     }
+    // A real Array's `constructor` / `@@species` picks the result
+    // (ArraySpeciesCreate); the default is the plain array below.
+    let species = if as_real_array(recv()).is_null() {
+        None
+    } else {
+        // SAFETY: `recv` is a live Array; it stays rooted across the call.
+        let (result, is_plain) = unsafe {
+            crate::array::species::array_species_create(recv(), delete_count.max(0) as usize)
+        };
+        (!is_plain).then(|| scope.root_nanbox_f64(result))
+    };
     let removed = super::sort::RootedArrayElems::new(
         &scope,
         js_array_alloc_with_length(delete_count.max(0) as u32),
@@ -377,10 +414,57 @@ pub(crate) fn object_splice(recv: f64, args_ptr: *const f64, args_len: usize) ->
         let from = actual_start + k;
         if al_has(recv(), from) {
             let v = al_get(recv(), from);
-            unsafe { removed.set(k as usize, v) };
+            match &species {
+                Some(result) => {
+                    let item = crate::gc::RuntimeHandleScope::new();
+                    let v = item.root_nanbox_f64(v);
+                    // SAFETY: the result and the value are rooted.
+                    unsafe {
+                        crate::array::species::species_result_define(
+                            result.get_nanbox_f64(),
+                            k as usize,
+                            v.get_nanbox_f64(),
+                        );
+                    }
+                }
+                None => unsafe { removed.set(k as usize, v) },
+            }
         }
     }
-    let item_count = args_len.saturating_sub(2) as i64;
+    if let Some(result) = &species {
+        // SAFETY: the result is rooted.
+        unsafe {
+            crate::array::species::species_result_set_length(
+                result.get_nanbox_f64(),
+                delete_count.max(0) as usize,
+            );
+        }
+    }
+    splice_move(
+        &recv_handle,
+        len,
+        actual_start,
+        delete_count,
+        args.get(2..).unwrap_or(&[]),
+    );
+    match &species {
+        Some(result) => result.get_nanbox_f64(),
+        None => nanbox_arr(removed.arr()),
+    }
+}
+
+/// ECMA-262 §23.1.3.31 steps 15-24, after the removed elements were copied:
+/// move the tail, store the items, `Set(O, "length", …, true)`. Every step
+/// asks the live receiver, whatever user code did to it since `len` was read.
+pub(super) fn splice_move(
+    recv_handle: &crate::gc::RuntimeHandle<'_>,
+    len: i64,
+    actual_start: i64,
+    delete_count: i64,
+    items: &[crate::gc::RuntimeHandle<'_>],
+) {
+    let recv = || recv_handle.get_nanbox_f64();
+    let item_count = items.len() as i64;
     if item_count < delete_count {
         // Shift the tail down to close the gap.
         let mut k = actual_start;
@@ -418,10 +502,9 @@ pub(crate) fn object_splice(recv: f64, args_ptr: *const f64, args_len: usize) ->
     }
     // Write the inserted items.
     for j in 0..item_count {
-        al_set(recv(), actual_start + j, arg(2 + j as usize));
+        al_set(recv(), actual_start + j, items[j as usize].get_nanbox_f64());
     }
     al_set_length(recv(), len - delete_count + item_count);
-    nanbox_arr(removed.arr())
 }
 
 /// `Array.prototype.sort` over an array-like (non-real-array) receiver:
@@ -537,10 +620,10 @@ pub extern "C" fn js_arraylike_splice(recv: f64, args_ptr: *const f64, count: i3
     // `al_set_length` tail reads the masked handle id as a raw ObjectHeader
     // address, and its proxy deletes don't throw on a refusing trap
     // (DeletePropertyOrThrow).
-    if crate::proxy_hooks::proxy_is_proxy(o) != 0 {
-        if let Some(r) = super::push_pop::proxy_array_mutator(o, "splice", args_ptr, count) {
-            return r;
-        }
+    if crate::proxy_hooks::proxy_is_proxy(o) != 0
+        && let Some(r) = super::push_pop::proxy_array_mutator(o, "splice", args_ptr, count)
+    {
+        return r;
     }
     let arr = as_real_array(o);
     if !arr.is_null() {

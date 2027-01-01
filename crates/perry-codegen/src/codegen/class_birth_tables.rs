@@ -17,22 +17,30 @@ pub(super) struct ClassBirthTables {
     pub(super) class_birth_reps_map: std::collections::HashMap<String, u64>,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What the module knows of its classes by name.
+pub(crate) struct ClassMaps<'a> {
+    pub(crate) class_table: &'a HashMap<String, &'a perry_hir::Class>,
+    pub(crate) class_ids: &'a HashMap<String, u32>,
+    pub(crate) class_keys_globals_map: &'a std::collections::HashMap<String, String>,
+    pub(crate) class_field_counts_map: &'a std::collections::HashMap<String, u32>,
+    pub(crate) class_init_chains_map:
+        &'a std::collections::HashMap<String, Vec<(String, Vec<perry_hir::ClassField>)>>,
+}
+
 pub(super) fn build_class_birth_tables(
     hir: &HirModule,
     opts: &CompileOptions,
-    class_table: &HashMap<String, &perry_hir::Class>,
-    class_ids: &HashMap<String, u32>,
-    class_keys_globals_map: &std::collections::HashMap<String, String>,
-    class_field_counts_map: &std::collections::HashMap<String, u32>,
-    class_init_chains_map: &std::collections::HashMap<
-        String,
-        Vec<(String, Vec<perry_hir::ClassField>)>,
-    >,
+    ClassMaps {
+        class_table,
+        class_ids,
+        class_keys_globals_map,
+        class_field_counts_map,
+        class_init_chains_map,
+    }: ClassMaps<'_>,
     imported_class_stubs: &[perry_hir::Class],
     module_dispatch_facts: &ModuleDispatchFacts,
-    module_prefix: &String,
-    triple: &String,
+    module_prefix: &str,
+    triple: &str,
 ) -> ClassBirthTables {
     // #8122: the inline-`new` header-image table. For every class with a keys
     // global (local or imported stub), derive the packed GcHeader word the
@@ -55,8 +63,8 @@ pub(super) fn build_class_birth_tables(
         .collect();
     let mut anon_key_adds = crate::collectors::anon_key_adds::anon_receiver_added_keys(
         hir,
-        &class_table,
-        &module_dispatch_facts,
+        class_table,
+        module_dispatch_facts,
     );
     // A keys global owns ONE birth ShapeId. Equal-key classes and aliases
     // must reserve the maximum requested capacity before either consumer
@@ -87,8 +95,9 @@ pub(super) fn build_class_birth_tables(
             // `lower_call::new_alloc::constructor_added_key_count`): such a
             // class is born with a live bound of keys + slack, minted beside
             // this image by the string pool (`birth_live`, 0 = the key count).
-            // The private fields' entries are key-adds of construction too
-            // (#11791): reserve their inline slots the same way.
+            // The entries of private and computed-key fields are key-adds of
+            // construction too (#11791, #17828): reserve their inline slots
+            // the same way.
             let slack = if imported_stub_names.contains(class_name.as_str()) {
                 0
             } else {
@@ -107,7 +116,7 @@ pub(super) fn build_class_birth_tables(
                 continue;
             };
             let gc_packed = crate::target_layout::inline_alloc_gc_packed(
-                &triple,
+                triple,
                 crate::target_layout::class_instance_form(class_name),
                 field_count,
             );
@@ -139,9 +148,9 @@ pub(super) fn build_class_birth_tables(
         let mut reps: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
         for (class_name, keys_global) in class_keys_globals_map {
             let rep = crate::typed_shape::class_birth_rep_in(
-                &class_table,
-                &class_keys_globals_map,
-                &class_init_chains_map,
+                class_table,
+                class_keys_globals_map,
+                class_init_chains_map,
                 imported_stub_names.contains(class_name.as_str()),
                 class_name,
             );
@@ -156,8 +165,8 @@ pub(super) fn build_class_birth_tables(
                     let lanes = crate::expr::rest_fields::class_lanes(
                         &opts.program_facts.elision,
                         &opts.program_layouts,
-                        &class_table,
-                        &class_ids,
+                        class_table,
+                        class_ids,
                         class_name,
                     );
                     crate::expr::rest_fields::with_lanes(rep, lanes)
@@ -183,8 +192,8 @@ pub(super) fn build_class_birth_tables(
             let lanes = crate::expr::rest_fields::class_lanes(
                 &opts.program_facts.elision,
                 &opts.program_layouts,
-                &class_table,
-                &class_ids,
+                class_table,
+                class_ids,
                 class_name,
             );
             let rep = reps.get(keys_global).copied().unwrap_or(0);
@@ -202,7 +211,7 @@ pub(super) fn build_class_birth_tables(
     {
         let mut adds = std::collections::HashMap::new();
         let mut layouts: Vec<crate::layout_desc::FamilyLayout> = Vec::new();
-        if crate::layout_desc::layouts_enabled(opts.permanent_image(), triple) {
+        if opts.permanent_image() {
             let mut by_global: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
             let mut names: Vec<&String> = anon_key_adds.keys().collect();
@@ -297,19 +306,18 @@ pub(super) fn build_class_birth_tables(
                 );
             }
         }
-        let layouts_enabled = crate::layout_desc::layouts_enabled(opts.permanent_image(), triple);
-        if layouts_enabled {
+        if opts.permanent_image() {
             layouts.extend(crate::layout_desc::array_families::collect(
                 hir,
-                &module_prefix,
+                module_prefix,
             ));
-            crate::layout_desc::create_families::collect(hir, &module_prefix, &triple);
+            crate::layout_desc::create_families::collect(hir, module_prefix, triple);
         } else {
             crate::layout_desc::create_families::clear();
         }
         crate::layout_desc::set_module_families(adds, layouts);
-        if layouts_enabled {
-            crate::layout_desc::set_array_layout_prefix(&module_prefix);
+        if opts.permanent_image() {
+            crate::layout_desc::set_array_layout_prefix(module_prefix);
         }
     }
     ClassBirthTables {

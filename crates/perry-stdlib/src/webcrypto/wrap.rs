@@ -1,4 +1,5 @@
 use super::*;
+use crate::crypto::util::with_key;
 
 // =====================================================================
 // subtle.wrapKey / subtle.unwrapKey
@@ -22,7 +23,7 @@ fn secret_jwk_bytes(mat: CryptoKeyMaterial, key_bytes: &[u8]) -> Option<Vec<u8>>
     if mat.kind != KeyKind::Secret {
         return None;
     }
-    let encoded = perry_base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key_bytes);
+    let encoded = perry_codec::base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key_bytes);
     let json = serde_json::json!({
         "kty": "oct",
         "k": encoded,
@@ -32,18 +33,6 @@ fn secret_jwk_bytes(mat: CryptoKeyMaterial, key_bytes: &[u8]) -> Option<Vec<u8>>
         bytes.push(b' ');
     }
     Some(bytes)
-}
-
-fn secret_jwk_key_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let obj = value.as_object()?;
-    if obj.get("kty")?.as_str()? != "oct" {
-        return None;
-    }
-    let k = obj.get("k")?.as_str()?;
-    perry_base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(k.as_bytes())
-        .ok()
 }
 
 /// AES-KW wrap — RFC 3394. Returns the wrapped key (8 bytes longer
@@ -105,15 +94,19 @@ pub(super) fn aes_kw_unwrap(wrapping_key: &[u8], wrapped_key: &[u8]) -> Option<V
 /// Resolve the AES-GCM IV / AAD pair from a wrap-algorithm object.
 /// Returns `None` if the IV is missing (the only mandatory field).
 pub(super) unsafe fn resolve_aes_gcm_iv_aad(algo_bits: u64) -> Option<(Vec<u8>, Vec<u8>)> {
-    let iv = object_field_bytes(algo_bits, b"iv")?;
-    let aad = object_field_bytes(algo_bits, b"additionalData").unwrap_or_default();
+    let arguments = perry_runtime::gc::RuntimeHandleScope::new();
+    let algo_bits = arguments.root_nanbox_u64(algo_bits);
+    let iv = required_field_bytes(algo_bits.get_nanbox_u64(), b"iv", "AeadParams");
+    let aad = object_field_bytes(algo_bits.get_nanbox_u64(), b"additionalData").unwrap_or_default();
     Some((iv, aad))
 }
 
 pub(super) unsafe fn resolve_aes_ocb_params(algo_bits: u64) -> Option<(Vec<u8>, Vec<u8>, u32)> {
-    let iv = object_field_bytes(algo_bits, b"iv")?;
-    let aad = object_field_bytes(algo_bits, b"additionalData").unwrap_or_default();
-    let tag_len = object_field_number(algo_bits, b"tagLength").unwrap_or(128);
+    let arguments = perry_runtime::gc::RuntimeHandleScope::new();
+    let algo_bits = arguments.root_nanbox_u64(algo_bits);
+    let iv = required_field_bytes(algo_bits.get_nanbox_u64(), b"iv", "AeadParams");
+    let aad = object_field_bytes(algo_bits.get_nanbox_u64(), b"additionalData").unwrap_or_default();
+    let tag_len = object_field_number(algo_bits.get_nanbox_u64(), b"tagLength").unwrap_or(128);
     aes_ocb_tag_len_bytes(tag_len)?;
     Some((iv, aad, tag_len))
 }
@@ -136,65 +129,93 @@ pub(super) unsafe fn wrap_algo_name(algo_bits: u64) -> Option<String> {
 /// format, missing IV for AES-GCM, key-length mismatch) resolve to
 /// undefined so the caller's `await` rejects with a TypeError.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_webcrypto_wrap_key(
+pub(crate) unsafe extern "C" fn js_webcrypto_wrap_key(
     format_bits: f64,
     key_bits: f64,
     wrapping_key_bits: f64,
     wrap_algo_bits: f64,
 ) -> *mut Promise {
+    rejecting(|| wrap_key(format_bits, key_bits, wrapping_key_bits, wrap_algo_bits))
+}
+
+unsafe fn wrap_key(
+    format_bits: f64,
+    key_bits: f64,
+    wrapping_key_bits: f64,
+    wrap_algo_bits: f64,
+) -> *mut Promise {
+    let arguments = perry_runtime::gc::RuntimeHandleScope::new();
+    let key_bits = arguments.root_nanbox_f64(key_bits);
+    let wrapping_key_bits = arguments.root_nanbox_f64(wrapping_key_bits);
+    let wrap_algo_bits = arguments.root_nanbox_f64(wrap_algo_bits);
     let format = match string_from_jsvalue(format_bits.to_bits()) {
         Some(s) => s,
         None => {
             return reject_with_dom_exception(
                 "TypeError",
                 "Failed to execute 'wrapKey' on 'SubtleCrypto': format must be a string",
-            )
+            );
         }
     };
     let format_lower = format.to_ascii_lowercase();
     if format_lower != "raw" && format_lower != "jwk" {
         return reject_with_dom_exception("NotSupportedError", "Unsupported key format");
     }
-    let key_addr = strip_ptr(key_bits.to_bits());
+    let key_addr = strip_ptr(key_bits.get_nanbox_u64());
     let key_mat = match lookup_crypto_key(key_addr) {
         Some(m) => m,
         None => {
-            return reject_with_dom_exception("InvalidAccessError", "Key is not a valid CryptoKey")
+            return reject_with_dom_exception("InvalidAccessError", "Key is not a valid CryptoKey");
         }
     };
     if !key_mat.extractable {
         return reject_with_dom_exception("InvalidAccessError", "key is not extractable");
     }
-    let raw_key_bytes = bytes_from_jsvalue(key_bits.to_bits());
+    let raw_key_bytes = crypto_key_bytes(key_bits.get_nanbox_u64());
     let key_bytes = if format_lower == "jwk" {
         match secret_jwk_bytes(key_mat, &raw_key_bytes) {
-            Some(bytes) => bytes,
+            Some(bytes) => zeroize::Zeroizing::new(bytes),
             None => {
-                return reject_with_dom_exception("NotSupportedError", "Unsupported key format")
+                return reject_with_dom_exception("NotSupportedError", "Unsupported key format");
             }
         }
     } else {
         raw_key_bytes
     };
-    let wrapping_key_addr = strip_ptr(wrapping_key_bits.to_bits());
+    let wrapping_key_addr = strip_ptr(wrapping_key_bits.get_nanbox_u64());
     let wrapping_mat = match lookup_crypto_key(wrapping_key_addr) {
         Some(m) => m,
         None => {
             return reject_with_dom_exception(
                 "InvalidAccessError",
                 "Wrapping key is not a valid CryptoKey",
-            )
+            );
         }
     };
-    let wrapping_key_bytes = bytes_from_jsvalue(wrapping_key_bits.to_bits());
+    let wrapping_key_bytes = crypto_key_bytes(wrapping_key_bits.get_nanbox_u64());
+    // The algorithm's getters can throw.
+    with_key(
+        (key_bytes, wrapping_key_bytes),
+        |(key_bytes, wrapping_key_bytes)| {
+            wrap_bytes(key_bytes, wrapping_mat, wrapping_key_bytes, &wrap_algo_bits)
+        },
+    )
+}
 
-    let upper = match wrap_algo_name(wrap_algo_bits.to_bits()) {
+/// `wrapKey` once both keys are copied.
+unsafe fn wrap_bytes(
+    key_bytes: &[u8],
+    wrapping_mat: CryptoKeyMaterial,
+    wrapping_key_bytes: &[u8],
+    wrap_algo_bits: &perry_runtime::gc::RuntimeHandle<'_>,
+) -> *mut Promise {
+    let upper = match wrap_algo_name(wrap_algo_bits.get_nanbox_u64()) {
         Some(s) => s,
         None => {
             return reject_with_dom_exception(
                 "NotSupportedError",
                 "Unrecognized wrap-algorithm name",
-            )
+            );
         }
     };
     let wrapped = if upper == "AES-KW" {
@@ -211,7 +232,7 @@ pub unsafe extern "C" fn js_webcrypto_wrap_key(
         ) {
             return reject_with_dom_exception(name, message);
         }
-        match aes_kw_wrap(&wrapping_key_bytes, &key_bytes) {
+        match aes_kw_wrap(wrapping_key_bytes, key_bytes) {
             Some(w) => w,
             None => return reject_with_dom_exception("OperationError", "The operation failed"),
         }
@@ -229,16 +250,16 @@ pub unsafe extern "C" fn js_webcrypto_wrap_key(
         ) {
             return reject_with_dom_exception(name, message);
         }
-        let (iv, aad) = match resolve_aes_gcm_iv_aad(wrap_algo_bits.to_bits()) {
+        let (iv, aad) = match resolve_aes_gcm_iv_aad(wrap_algo_bits.get_nanbox_u64()) {
             Some(t) => t,
             None => {
                 return reject_with_dom_exception(
                     "TypeError",
                     "Failed to normalize wrap algorithm parameters",
-                )
+                );
             }
         };
-        match aes_gcm_encrypt(&wrapping_key_bytes, &iv, &aad, &key_bytes) {
+        match aes_gcm_encrypt(wrapping_key_bytes, &iv, &aad, key_bytes) {
             Some(c) => c,
             None => return reject_with_dom_exception("OperationError", "The operation failed"),
         }
@@ -256,16 +277,16 @@ pub unsafe extern "C" fn js_webcrypto_wrap_key(
         ) {
             return reject_with_dom_exception(name, message);
         }
-        let (iv, aad, tag_len) = match resolve_aes_ocb_params(wrap_algo_bits.to_bits()) {
+        let (iv, aad, tag_len) = match resolve_aes_ocb_params(wrap_algo_bits.get_nanbox_u64()) {
             Some(t) => t,
             None => {
                 return reject_with_dom_exception(
                     "TypeError",
                     "Failed to normalize wrap algorithm parameters",
-                )
+                );
             }
         };
-        match aes_ocb_encrypt(&wrapping_key_bytes, &iv, &aad, &key_bytes, tag_len) {
+        match aes_ocb_encrypt(wrapping_key_bytes, &iv, &aad, key_bytes, tag_len) {
             Some(c) => c,
             None => return reject_with_dom_exception("OperationError", "The operation failed"),
         }
@@ -283,16 +304,8 @@ pub unsafe extern "C" fn js_webcrypto_wrap_key(
         ) {
             return reject_with_dom_exception(name, message);
         }
-        let iv = match object_field_bytes(wrap_algo_bits.to_bits(), b"iv") {
-            Some(v) => v,
-            None => {
-                return reject_with_dom_exception(
-                    "TypeError",
-                    "Failed to normalize wrap algorithm parameters",
-                )
-            }
-        };
-        match aes_cbc_encrypt(&wrapping_key_bytes, &iv, &key_bytes) {
+        let iv = required_field_bytes(wrap_algo_bits.get_nanbox_u64(), b"iv", "AesCbcParams");
+        match aes_cbc_encrypt(wrapping_key_bytes, &iv, key_bytes) {
             Some(c) => c,
             None => return reject_with_dom_exception("OperationError", "The operation failed"),
         }
@@ -310,25 +323,18 @@ pub unsafe extern "C" fn js_webcrypto_wrap_key(
         ) {
             return reject_with_dom_exception(name, message);
         }
-        let counter = match object_field_bytes(wrap_algo_bits.to_bits(), b"counter") {
+        let counter =
+            required_field_bytes(wrap_algo_bits.get_nanbox_u64(), b"counter", "AesCtrParams");
+        let length = match object_field_number(wrap_algo_bits.get_nanbox_u64(), b"length") {
             Some(v) => v,
             None => {
                 return reject_with_dom_exception(
                     "TypeError",
                     "Failed to normalize wrap algorithm parameters",
-                )
+                );
             }
         };
-        let length = match object_field_number(wrap_algo_bits.to_bits(), b"length") {
-            Some(v) => v,
-            None => {
-                return reject_with_dom_exception(
-                    "TypeError",
-                    "Failed to normalize wrap algorithm parameters",
-                )
-            }
-        };
-        match aes_ctr_apply(&wrapping_key_bytes, &counter, length, &key_bytes) {
+        match aes_ctr_apply(wrapping_key_bytes, &counter, length, key_bytes) {
             Some(c) => c,
             None => return reject_with_dom_exception("OperationError", "The operation failed"),
         }
@@ -346,11 +352,11 @@ pub unsafe extern "C" fn js_webcrypto_wrap_key(
         ) {
             return reject_with_dom_exception(name, message);
         }
-        let public_key = match rsa_public_key_from_spki_der(&wrapping_key_bytes) {
+        let public_key = match rsa_public_key_from_spki_der(wrapping_key_bytes) {
             Some(k) => k,
             None => return reject_with_dom_exception("OperationError", "The operation failed"),
         };
-        match rsa_oaep_encrypt(wrapping_mat.hash, &public_key, &key_bytes) {
+        match rsa_oaep_encrypt(wrapping_mat.hash, &public_key, key_bytes) {
             Some(c) => c,
             None => return reject_with_dom_exception("OperationError", "The operation failed"),
         }
@@ -369,7 +375,7 @@ pub unsafe extern "C" fn js_webcrypto_wrap_key(
 /// AES-GCM) so subsequent `encrypt`/`decrypt` calls find the right
 /// `CryptoKeyMaterial`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_webcrypto_unwrap_key(
+pub(crate) unsafe extern "C" fn js_webcrypto_unwrap_key(
     format_bits: f64,
     wrapped_key_bits: f64,
     unwrapping_key_bits: f64,
@@ -378,6 +384,39 @@ pub unsafe extern "C" fn js_webcrypto_unwrap_key(
     extractable_bits: f64,
     usages_bits: f64,
 ) -> *mut Promise {
+    rejecting(|| {
+        unwrap_key(
+            format_bits,
+            wrapped_key_bits,
+            unwrapping_key_bits,
+            unwrap_algo_bits,
+            unwrapped_algo_bits,
+            extractable_bits,
+            usages_bits,
+        )
+    })
+}
+
+unsafe fn unwrap_key(
+    format_bits: f64,
+    wrapped_key_bits: f64,
+    unwrapping_key_bits: f64,
+    unwrap_algo_bits: f64,
+    unwrapped_algo_bits: f64,
+    extractable_bits: f64,
+    usages_bits: f64,
+) -> *mut Promise {
+    let arguments = perry_runtime::gc::RuntimeHandleScope::new();
+    let wrapped_key_bits = arguments.root_nanbox_f64(wrapped_key_bits);
+    let unwrapping_key_bits = arguments.root_nanbox_f64(unwrapping_key_bits);
+    let unwrap_algo_bits = arguments.root_nanbox_f64(unwrap_algo_bits);
+    let unwrapped_algo_bits = arguments.root_nanbox_f64(unwrapped_algo_bits);
+    let usages_bits = arguments.root_nanbox_f64(usages_bits);
+    if let Some(rejection) =
+        reject_unless_bytes("unwrapKey", "2nd", wrapped_key_bits.get_nanbox_f64())
+    {
+        return rejection;
+    }
     let extractable = bool_from_jsvalue(extractable_bits.to_bits());
     let format = match string_from_jsvalue(format_bits.to_bits()) {
         Some(s) => s,
@@ -385,222 +424,268 @@ pub unsafe extern "C" fn js_webcrypto_unwrap_key(
             return reject_with_dom_exception(
                 "TypeError",
                 "Failed to execute 'unwrapKey' on 'SubtleCrypto': format must be a string",
-            )
+            );
         }
     };
     let format_lower = format.to_ascii_lowercase();
     if format_lower != "raw" && format_lower != "jwk" {
         return reject_with_dom_exception("NotSupportedError", "Unsupported key format");
     }
-    let wrapped_bytes = bytes_from_jsvalue(wrapped_key_bits.to_bits());
-    let unwrapping_key_addr = strip_ptr(unwrapping_key_bits.to_bits());
+    let wrapped_bytes = bytes_from_jsvalue(wrapped_key_bits.get_nanbox_u64());
+    let unwrapping_key_addr = strip_ptr(unwrapping_key_bits.get_nanbox_u64());
     let unwrapping_mat = match lookup_crypto_key(unwrapping_key_addr) {
         Some(m) => m,
         None => {
             return reject_with_dom_exception(
                 "InvalidAccessError",
                 "Unwrapping key is not a valid CryptoKey",
-            )
+            );
         }
     };
-    let unwrapping_key_bytes = bytes_from_jsvalue(unwrapping_key_bits.to_bits());
+    let usages = match key_usages_argument(&usages_bits, "unwrapKey", "7th") {
+        Ok(usages) => usages,
+        Err(rejection) => return rejection,
+    };
+    let recovered = with_key(
+        crypto_key_bytes(unwrapping_key_bits.get_nanbox_u64()),
+        // The algorithm's getters can throw.
+        |key| unwrap_bytes(&wrapped_bytes, unwrapping_mat, key, &unwrap_algo_bits),
+    );
+    let recovered = match recovered {
+        Ok(bytes) => bytes,
+        Err(rejection) => return rejection,
+    };
+    with_key(recovered, |recovered| {
+        let jwk = format_lower == "jwk";
+        import_unwrapped(recovered, jwk, &unwrapped_algo_bits, extractable, usages)
+    })
+}
 
-    let upper = match wrap_algo_name(unwrap_algo_bits.to_bits()) {
+/// The bytes `unwrapKey` recovers with the copied key `unwrapping_key_bytes`.
+unsafe fn unwrap_bytes(
+    wrapped_bytes: &[u8],
+    unwrapping_mat: CryptoKeyMaterial,
+    unwrapping_key_bytes: &[u8],
+    unwrap_algo_bits: &perry_runtime::gc::RuntimeHandle<'_>,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, *mut Promise> {
+    let upper = match wrap_algo_name(unwrap_algo_bits.get_nanbox_u64()) {
         Some(s) => s,
         None => {
-            return reject_with_dom_exception(
+            return Err(reject_with_dom_exception(
                 "NotSupportedError",
                 "Unrecognized unwrap-algorithm name",
-            )
+            ));
         }
     };
     let recovered = if upper == "AES-KW" {
         if unwrapping_mat.algo != KeyAlgo::AesKw {
-            return reject_with_dom_exception(
+            return Err(reject_with_dom_exception(
                 "InvalidAccessError",
                 "The requested operation is not valid for the provided key",
-            );
+            ));
         }
         if let Err((name, message)) = require_usage(
             unwrapping_mat,
             USAGE_UNWRAP_KEY,
             "The requested operation is not valid for the provided key",
         ) {
-            return reject_with_dom_exception(name, message);
+            return Err(reject_with_dom_exception(name, message));
         }
-        match aes_kw_unwrap(&unwrapping_key_bytes, &wrapped_bytes) {
+        match aes_kw_unwrap(unwrapping_key_bytes, wrapped_bytes) {
             Some(r) => r,
-            None => return reject_with_dom_exception("OperationError", "The operation failed"),
+            None => {
+                return Err(reject_with_dom_exception(
+                    "OperationError",
+                    "The operation failed",
+                ));
+            }
         }
     } else if upper == "AES-GCM" {
         if unwrapping_mat.algo != KeyAlgo::AesGcm {
-            return reject_with_dom_exception(
+            return Err(reject_with_dom_exception(
                 "InvalidAccessError",
                 "The requested operation is not valid for the provided key",
-            );
+            ));
         }
         if let Err((name, message)) = require_usage(
             unwrapping_mat,
             USAGE_UNWRAP_KEY,
             "The requested operation is not valid for the provided key",
         ) {
-            return reject_with_dom_exception(name, message);
+            return Err(reject_with_dom_exception(name, message));
         }
-        let (iv, aad) = match resolve_aes_gcm_iv_aad(unwrap_algo_bits.to_bits()) {
+        let (iv, aad) = match resolve_aes_gcm_iv_aad(unwrap_algo_bits.get_nanbox_u64()) {
             Some(t) => t,
             None => {
-                return reject_with_dom_exception(
+                return Err(reject_with_dom_exception(
                     "TypeError",
                     "Failed to normalize unwrap algorithm parameters",
-                )
+                ));
             }
         };
-        match aes_gcm_decrypt(&unwrapping_key_bytes, &iv, &aad, &wrapped_bytes) {
+        match aes_gcm_decrypt(unwrapping_key_bytes, &iv, &aad, wrapped_bytes) {
             Some(p) => p,
-            None => return reject_with_dom_exception("OperationError", "The operation failed"),
+            None => {
+                return Err(reject_with_dom_exception(
+                    "OperationError",
+                    "The operation failed",
+                ));
+            }
         }
     } else if upper == "AES-OCB" {
         if unwrapping_mat.algo != KeyAlgo::AesOcb {
-            return reject_with_dom_exception(
+            return Err(reject_with_dom_exception(
                 "InvalidAccessError",
                 "The requested operation is not valid for the provided key",
-            );
+            ));
         }
         if let Err((name, message)) = require_usage(
             unwrapping_mat,
             USAGE_UNWRAP_KEY,
             "The requested operation is not valid for the provided key",
         ) {
-            return reject_with_dom_exception(name, message);
+            return Err(reject_with_dom_exception(name, message));
         }
-        let (iv, aad, tag_len) = match resolve_aes_ocb_params(unwrap_algo_bits.to_bits()) {
+        let (iv, aad, tag_len) = match resolve_aes_ocb_params(unwrap_algo_bits.get_nanbox_u64()) {
             Some(t) => t,
             None => {
-                return reject_with_dom_exception(
+                return Err(reject_with_dom_exception(
                     "TypeError",
                     "Failed to normalize unwrap algorithm parameters",
-                )
+                ));
             }
         };
-        match aes_ocb_decrypt(&unwrapping_key_bytes, &iv, &aad, &wrapped_bytes, tag_len) {
+        match aes_ocb_decrypt(unwrapping_key_bytes, &iv, &aad, wrapped_bytes, tag_len) {
             Some(p) => p,
-            None => return reject_with_dom_exception("OperationError", "The operation failed"),
+            None => {
+                return Err(reject_with_dom_exception(
+                    "OperationError",
+                    "The operation failed",
+                ));
+            }
         }
     } else if upper == "AES-CBC" {
         if unwrapping_mat.algo != KeyAlgo::AesCbc {
-            return reject_with_dom_exception(
+            return Err(reject_with_dom_exception(
                 "InvalidAccessError",
                 "The requested operation is not valid for the provided key",
-            );
+            ));
         }
         if let Err((name, message)) = require_usage(
             unwrapping_mat,
             USAGE_UNWRAP_KEY,
             "The requested operation is not valid for the provided key",
         ) {
-            return reject_with_dom_exception(name, message);
+            return Err(reject_with_dom_exception(name, message));
         }
-        let iv = match object_field_bytes(unwrap_algo_bits.to_bits(), b"iv") {
-            Some(v) => v,
-            None => {
-                return reject_with_dom_exception(
-                    "TypeError",
-                    "Failed to normalize unwrap algorithm parameters",
-                )
-            }
-        };
-        match aes_cbc_decrypt(&unwrapping_key_bytes, &iv, &wrapped_bytes) {
+        let iv = required_field_bytes(unwrap_algo_bits.get_nanbox_u64(), b"iv", "AesCbcParams");
+        match aes_cbc_decrypt(unwrapping_key_bytes, &iv, wrapped_bytes) {
             Some(p) => p,
-            None => return reject_with_dom_exception("OperationError", "The operation failed"),
+            None => {
+                return Err(reject_with_dom_exception(
+                    "OperationError",
+                    "The operation failed",
+                ));
+            }
         }
     } else if upper == "AES-CTR" {
         if unwrapping_mat.algo != KeyAlgo::AesCtr {
-            return reject_with_dom_exception(
+            return Err(reject_with_dom_exception(
                 "InvalidAccessError",
                 "The requested operation is not valid for the provided key",
-            );
+            ));
         }
         if let Err((name, message)) = require_usage(
             unwrapping_mat,
             USAGE_UNWRAP_KEY,
             "The requested operation is not valid for the provided key",
         ) {
-            return reject_with_dom_exception(name, message);
+            return Err(reject_with_dom_exception(name, message));
         }
-        let counter = match object_field_bytes(unwrap_algo_bits.to_bits(), b"counter") {
+        let counter = required_field_bytes(
+            unwrap_algo_bits.get_nanbox_u64(),
+            b"counter",
+            "AesCtrParams",
+        );
+        let length = match object_field_number(unwrap_algo_bits.get_nanbox_u64(), b"length") {
             Some(v) => v,
             None => {
-                return reject_with_dom_exception(
+                return Err(reject_with_dom_exception(
                     "TypeError",
                     "Failed to normalize unwrap algorithm parameters",
-                )
+                ));
             }
         };
-        let length = match object_field_number(unwrap_algo_bits.to_bits(), b"length") {
-            Some(v) => v,
-            None => {
-                return reject_with_dom_exception(
-                    "TypeError",
-                    "Failed to normalize unwrap algorithm parameters",
-                )
-            }
-        };
-        match aes_ctr_apply(&unwrapping_key_bytes, &counter, length, &wrapped_bytes) {
+        match aes_ctr_apply(unwrapping_key_bytes, &counter, length, wrapped_bytes) {
             Some(p) => p,
-            None => return reject_with_dom_exception("OperationError", "The operation failed"),
+            None => {
+                return Err(reject_with_dom_exception(
+                    "OperationError",
+                    "The operation failed",
+                ));
+            }
         }
     } else if upper == "RSA-OAEP" {
         if unwrapping_mat.algo != KeyAlgo::RsaOaep || unwrapping_mat.kind != KeyKind::Private {
-            return reject_with_dom_exception(
+            return Err(reject_with_dom_exception(
                 "InvalidAccessError",
                 "The requested operation is not valid for the provided key",
-            );
+            ));
         }
         if let Err((name, message)) = require_usage(
             unwrapping_mat,
             USAGE_UNWRAP_KEY,
             "The requested operation is not valid for the provided key",
         ) {
-            return reject_with_dom_exception(name, message);
+            return Err(reject_with_dom_exception(name, message));
         }
-        let private_key = match RsaPrivateKey::from_pkcs8_der(&unwrapping_key_bytes) {
+        let private_key = match RsaPrivateKey::from_pkcs8_der(unwrapping_key_bytes) {
             Ok(k) => k,
-            Err(_) => return reject_with_dom_exception("OperationError", "The operation failed"),
+            Err(_) => {
+                return Err(reject_with_dom_exception(
+                    "OperationError",
+                    "The operation failed",
+                ));
+            }
         };
-        match rsa_oaep_decrypt(unwrapping_mat.hash, &private_key, &wrapped_bytes) {
+        match rsa_oaep_decrypt(unwrapping_mat.hash, &private_key, wrapped_bytes) {
             Some(p) => p,
-            None => return reject_with_dom_exception("OperationError", "The operation failed"),
+            None => {
+                return Err(reject_with_dom_exception(
+                    "OperationError",
+                    "The operation failed",
+                ));
+            }
         }
     } else {
-        return reject_with_dom_exception(
+        return Err(reject_with_dom_exception(
             "NotSupportedError",
             "Unrecognized unwrap-algorithm name",
-        );
+        ));
     };
+    Ok(zeroize::Zeroizing::new(recovered))
+}
 
-    let recovered = if format_lower == "jwk" {
-        match secret_jwk_key_bytes(&recovered) {
-            Some(bytes) => bytes,
-            None => return reject_with_dom_exception("DataError", "Key data is invalid"),
-        }
-    } else {
-        recovered
-    };
-
-    // Register the recovered bytes as a CryptoKey under the requested
-    // unwrappedKeyAlgorithm.
-    let unwrapped_name = match wrap_algo_name(unwrapped_algo_bits.to_bits()) {
+/// The CryptoKey of the bytes `unwrapKey` recovered, the JSON of a JWK if `jwk`.
+unsafe fn import_unwrapped(
+    recovered: &[u8],
+    jwk: bool,
+    unwrapped_algo_bits: &perry_runtime::gc::RuntimeHandle<'_>,
+    extractable: bool,
+    usages: u32,
+) -> *mut Promise {
+    let unwrapped_name = match wrap_algo_name(unwrapped_algo_bits.get_nanbox_u64()) {
         Some(s) => s,
         None => {
             return reject_with_dom_exception(
                 "NotSupportedError",
                 "Unrecognized unwrapped-key algorithm name",
-            )
+            );
         }
     };
     let (key_algo, hash) = match unwrapped_name.as_str() {
         "HMAC" => {
-            let hash = match extract_hmac_hash(unwrapped_algo_bits.to_bits()) {
+            let hash = match extract_hmac_hash(unwrapped_algo_bits.get_nanbox_u64()) {
                 Some(h) => h,
                 None => return reject_with_dom_exception("OperationError", "The operation failed"),
             };
@@ -613,27 +698,50 @@ pub unsafe extern "C" fn js_webcrypto_unwrap_key(
         "AES-OCB" => (KeyAlgo::AesOcb, HashAlgo::Sha256),
         _ => return reject_with_dom_exception("OperationError", "The operation failed"),
     };
+    let jwk = match jwk
+        .then(|| super::jwk_limits::SecretJwk::parse(recovered))
+        .transpose()
+    {
+        Ok(jwk) => jwk,
+        Err(message) => return reject_with_dom_exception("DataError", message),
+    };
+    let empty_message = "Usages cannot be empty when importing a secret key.";
     let usages = match validate_key_usages(
         key_algo,
         KeyKind::Secret,
-        usages_bits.to_bits(),
-        false,
-        "Usages cannot be empty when importing a secret key.",
+        usages,
+        // Refused last, as in Node.
+        true,
+        empty_message,
         "Unsupported key usage for the requested algorithm",
     ) {
         Ok(u) => u,
         Err((name, message)) => return reject_with_dom_exception(name, message),
     };
-    let buf = alloc_crypto_key_from_slice(&recovered);
-    if buf.is_null() {
-        return reject_with_dom_exception("OperationError", "The operation failed");
+    let mut key_bytes = match &jwk {
+        Some(jwk) => {
+            let request = super::jwk_limits::Request {
+                algo: key_algo,
+                hash,
+                kind: KeyKind::Secret,
+                extractable,
+                usages,
+            };
+            match jwk.key(request) {
+                Ok(bytes) => bytes,
+                Err(message) => return reject_with_dom_exception("DataError", message),
+            }
+        }
+        None => zeroize::Zeroizing::new(recovered.to_vec()),
+    };
+    if usages == 0 {
+        return reject_with_dom_exception("SyntaxError", empty_message);
     }
-    register_crypto_key(
-        buf as usize,
+    let key = make_crypto_key(
+        std::mem::take(&mut *key_bytes),
         CryptoKeyMaterial::new(key_algo, hash, KeyKind::Secret, extractable, usages),
     );
-    let val = JSValue::pointer(buf as *const u8).bits();
-    resolve_with_bits(val)
+    resolve_with_bits(key)
 }
 
 #[cfg(test)]
@@ -662,9 +770,10 @@ mod tests {
         let date = b"20150830";
         let mac = compute_hmac(HashAlgo::Sha256, key, date).unwrap();
         // Expected k_date from the docs example:
-        let expected =
-            perry_hex::decode("0138c7a6cbd60aa727b2f653a522567439dfb9f3e72b21f9b25941a42f04a7cd")
-                .unwrap();
+        let expected = perry_codec::hex::decode(
+            "0138c7a6cbd60aa727b2f653a522567439dfb9f3e72b21f9b25941a42f04a7cd",
+        )
+        .unwrap();
         assert_eq!(mac, expected);
     }
 
@@ -672,7 +781,7 @@ mod tests {
     fn sha256_test_vector_empty() {
         let digest = compute_digest(HashAlgo::Sha256, b"");
         assert_eq!(
-            perry_hex::encode(&digest),
+            perry_codec::hex::encode(&digest),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
     }
@@ -681,7 +790,7 @@ mod tests {
     fn sha256_test_vector_abc() {
         let digest = compute_digest(HashAlgo::Sha256, b"abc");
         assert_eq!(
-            perry_hex::encode(&digest),
+            perry_codec::hex::encode(&digest),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }

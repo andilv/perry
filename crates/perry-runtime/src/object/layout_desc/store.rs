@@ -35,6 +35,30 @@ pub(crate) unsafe fn fill_out_of_order(
     later_late_key_present(obj, keys, count, pos, cap)
 }
 
+/// [`fill_out_of_order`] for the key stored at slot `slot` of the first
+/// `count` keys of `keys`, whose position the caller does not know. `true`
+/// when no key is stored there.
+///
+/// # Safety
+/// As [`fill_out_of_order`].
+pub(crate) unsafe fn slot_fill_out_of_order(
+    obj: *const ObjectHeader,
+    keys: *const crate::array::ArrayHeader,
+    count: u32,
+    slot: u32,
+    cap: u32,
+) -> bool {
+    let (words, len) = super::super::key_attrs::storage_slot_words(keys);
+    let pos = (0..count).find(|&p| {
+        slot == if (p as usize) < len {
+            super::super::key_attrs::slot_of_word(*words.add(p as usize), p)
+        } else {
+            p
+        }
+    });
+    pos.is_none_or(|pos| later_late_key_present(obj, keys, count, pos, cap))
+}
+
 /// Is a key after position `pos` of `obj`'s list present (its slot
 /// written) that a fill of `pos` in place would put out of order?
 /// OrdinaryOwnPropertyKeys (10.1.11.1) orders each category on its own:
@@ -81,22 +105,9 @@ unsafe fn later_late_key_present(
         return false;
     }
     let (words, len) = super::super::key_attrs::storage_slot_words(keys);
-    let (names, named) = super::super::keys_lookup::keys_array_dense_slots(keys);
-    let category = |p: u32| {
-        if p as usize >= named {
-            return KeyCategory::Unknown;
-        }
-        key_category((*names.add(p as usize)).to_bits())
-    };
-    let filled = category(pos);
+    // A run of adds asks this at each key, and its later keys are absent: the
+    // slot word goes first, a present key's entry and category after it.
     (first..count).any(|p| {
-        if super::super::key_attrs::entry_is_private(super::super::key_attrs::keys_entry(keys, p)) {
-            return false;
-        }
-        let later = category(p);
-        if filled != KeyCategory::Unknown && later != KeyCategory::Unknown && later != filled {
-            return false;
-        }
         let slot = if (p as usize) < len {
             super::super::key_attrs::slot_of_word(*words.add(p as usize), p)
         } else {
@@ -108,6 +119,10 @@ unsafe fn later_late_key_present(
             super::super::spill::spill_get_present(obj as usize, slot as usize).unwrap_or(0)
         };
         word != crate::value::TAG_HOLE
+            && !super::super::key_attrs::entry_is_private(super::super::key_attrs::keys_entry(
+                keys, p,
+            ))
+            && orders_with(keys, pos, p)
     })
 }
 
@@ -142,8 +157,7 @@ enum KeyCategory {
 
 #[inline(always)]
 fn key_category(bits: u64) -> KeyCategory {
-    let tag = bits & crate::value::TAG_MASK;
-    if tag == crate::value::STRING_TAG || tag == crate::value::SHORT_STRING_TAG {
+    if crate::value::is_string_bits(bits) {
         KeyCategory::String
     } else if bits & !crate::value::POINTER_MASK == crate::value::POINTER_TAG
         && bits & crate::value::POINTER_MASK != 0
@@ -383,6 +397,34 @@ pub(crate) unsafe fn family_own_data_slot(
     }
 }
 
+/// The inline slot of `obj`'s own key `bytes`, where an ordinary store of the
+/// key overwrites in place: a class family object without an overflow, the
+/// key's entry plain writable data, the slot live. `None` for everything
+/// else, whose store or read asks the general path. Allocation-free; the slot
+/// is the object's only until its next shape change. The object's integrity
+/// and descriptor flags are the caller's to ask.
+///
+/// # Safety
+/// `obj` is a live object.
+pub(crate) unsafe fn family_overwrite_slot(obj: *const ObjectHeader, bytes: &[u8]) -> Option<u32> {
+    let word = (*obj).parent_class_id;
+    if word & LAYOUT_SHADOW_BIT != 0
+        || !(word_in_layout_index(word)
+            || super::super::shapes::shape_word_kind(word)
+                == super::super::shapes::SHAPE_ID_KIND_MIXED)
+        || super::super::overflow::has_overflow(obj)
+    {
+        return None;
+    }
+    let record = super::super::shapes::shape_record_of_receiver(word)?;
+    let d = evaluation_layout_desc(record.family_desc_index_plus_one())?;
+    let (pos, slot) = desc_own_key(d, bytes, None)??;
+    (super::super::key_attrs::entry_is_plain_writable_data((*d.keys.add(pos as usize)).attrs)
+        && slot < super::super::object_inline_capacity(obj)
+        && slot < super::super::object_live_slot_count(obj))
+    .then_some(slot)
+}
+
 /// [`family_own_key_hashed`] of an object whose family descriptor the caller
 /// already holds (`d`, from its layout word or its shape record).
 ///
@@ -433,12 +475,14 @@ pub(super) const SHORT_FAMILY_KEYS: usize = 8;
 /// a first guess for [`family_own_key`], which compares the key there.
 #[inline(always)]
 pub(super) fn leading_position(bytes: &[u8]) -> Option<u32> {
-    match bytes {
-        b"_events" => Some(0),
-        b"_eventsCount" => Some(1),
-        b"_maxListeners" => Some(2),
-        _ => None,
-    }
+    use perry_abi::emitter_init as order;
+    let position = match bytes {
+        b"_events" => order::EVENTS,
+        b"_eventsCount" => order::EVENTS_COUNT,
+        b"_maxListeners" => order::MAX_LISTENERS,
+        _ => return None,
+    };
+    Some(position as u32)
 }
 
 /// A store of a present key of family object `obj`: a plain writable data
@@ -465,19 +509,18 @@ pub(super) unsafe fn family_overwrite(obj: *mut ObjectHeader, bytes: &[u8], valu
     }
     // A family layout without an overflow: the descriptor's index names the
     // key's slot.
-    if let Some(d) = family_desc_of(obj) {
-        if d.slot_count <= super::super::object_inline_capacity(obj) {
-            let Some(pos) = desc_position_by_bytes(d, bytes) else {
-                return false;
-            };
-            let k = &*d.keys.add(pos as usize);
-            if k.attrs != LAYOUT_KEY_LATE || family_slot_word(obj, k.slot) == crate::value::TAG_HOLE
-            {
-                return false;
-            }
-            super::super::store_object_field_slot(obj, k.slot as usize, value);
-            return true;
+    if let Some(d) = family_desc_of(obj)
+        && d.slot_count <= super::super::object_inline_capacity(obj)
+    {
+        let Some(pos) = desc_position_by_bytes(d, bytes) else {
+            return false;
+        };
+        let k = &*d.keys.add(pos as usize);
+        if k.attrs != LAYOUT_KEY_LATE || family_slot_word(obj, k.slot) == crate::value::TAG_HOLE {
+            return false;
         }
+        super::super::store_object_field_slot(obj, k.slot as usize, value);
+        return true;
     }
     let Some(record) = super::super::shapes::object_shape_record(obj) else {
         return false;
@@ -524,24 +567,23 @@ pub(crate) enum FamilyAdd {
 
 pub(crate) unsafe fn family_add_kind(obj: *mut ObjectHeader, bytes: &[u8]) -> Option<FamilyAdd> {
     // A family layout without an overflow: the descriptor's index answers.
-    if !super::super::overflow::has_overflow(obj) {
-        if let Some(d) = family_desc_of(obj) {
-            if d.slot_count <= super::super::object_inline_capacity(obj) {
-                return match desc_position_by_bytes(d, bytes) {
-                    Some(pos) => {
-                        let k = &*d.keys.add(pos as usize);
-                        (k.attrs & LAYOUT_KEY_LATE != 0
-                            && family_slot_word(obj, k.slot) == crate::value::TAG_HOLE)
-                            .then_some(FamilyAdd::Late {
-                                pos,
-                                slot: k.slot,
-                                attrs: k.attrs,
-                            })
-                    }
-                    None => Some(FamilyAdd::Other),
-                };
+    if !super::super::overflow::has_overflow(obj)
+        && let Some(d) = family_desc_of(obj)
+        && d.slot_count <= super::super::object_inline_capacity(obj)
+    {
+        return match desc_position_by_bytes(d, bytes) {
+            Some(pos) => {
+                let k = &*d.keys.add(pos as usize);
+                (k.attrs & LAYOUT_KEY_LATE != 0
+                    && family_slot_word(obj, k.slot) == crate::value::TAG_HOLE)
+                    .then_some(FamilyAdd::Late {
+                        pos,
+                        slot: k.slot,
+                        attrs: k.attrs,
+                    })
             }
-        }
+            None => Some(FamilyAdd::Other),
+        };
     }
     let record = super::super::shapes::object_shape_record(obj)?;
     let keys = record.keys() as usize as *const crate::array::ArrayHeader;
@@ -771,7 +813,7 @@ unsafe fn family_store_value_inner<const CHAIN_CLEAR: bool>(
 /// # Safety
 /// `obj` is a live object or null.
 #[inline(always)]
-pub(super) unsafe fn family_store_admits(obj: *const ObjectHeader) -> bool {
+pub(in crate::object) unsafe fn family_store_admits(obj: *const ObjectHeader) -> bool {
     if obj.is_null() || !crate::value::addr_class::is_plausible_heap_addr(obj as usize) {
         return false;
     }
@@ -783,10 +825,10 @@ pub(super) unsafe fn family_store_admits(obj: *const ObjectHeader) -> bool {
     let Some(record) = super::super::shapes::shape_record_of_receiver(word) else {
         return false;
     };
-    if let Some(index) = record.family_desc_index_plus_one().checked_sub(1) {
-        if literal_birth::family_at(index).is_some() {
-            return true;
-        }
+    if let Some(index) = record.family_desc_index_plus_one().checked_sub(1)
+        && literal_birth::family_at(index).is_some()
+    {
+        return true;
     }
     super::super::key_view::summary_may_have_holes(record.summary())
         && !super::super::overflow::has_overflow(obj)

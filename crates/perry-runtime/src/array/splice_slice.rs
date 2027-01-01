@@ -36,7 +36,8 @@ pub extern "C" fn js_array_splice(
         // (and `clean_arr_ptr` may NULL it out, silently no-op'ing); run the
         // generic spec engine on the object instead. Probe the RAW pointer
         // BEFORE the array-plausibility clean.
-        if let Some(recv) = crate::array::non_array_object_receiver(arr) {
+        let word = array_receiver_addr(arr) as *mut ArrayHeader;
+        if let Some(recv) = crate::array::non_array_object_receiver(word) {
             let mut args: Vec<f64> = vec![
                 start as f64,
                 if delete_count == i32::MAX {
@@ -52,7 +53,7 @@ pub extern "C" fn js_array_splice(
             }
             // Accessors on the receiver may collect: report it from its root (#15217).
             let scope = crate::gc::RuntimeHandleScope::new();
-            let receiver = scope.root_raw_mut_ptr(arr);
+            let receiver = scope.root_raw_mut_ptr(word);
             let (removed, receiver) = receiver
                 .across_mut(|| crate::array::object_splice(recv, args.as_ptr(), args.len()));
             let removed_ptr = crate::value::js_nanbox_get_pointer(removed) as *mut ArrayHeader;
@@ -72,26 +73,15 @@ pub extern "C" fn js_array_splice(
         // read-only: the spec steps, each throwing where it fails
         // (`generic_object::restricted_array_value`).
         if let Some(recv) = super::generic_object::restricted_array_value(arr) {
-            let mut args: Vec<f64> = vec![
-                start as f64,
-                if delete_count == i32::MAX {
-                    f64::INFINITY
-                } else {
-                    delete_count as f64
-                },
-            ];
-            if !items.is_null() {
-                args.extend_from_slice(std::slice::from_raw_parts(items, items_count as usize));
-            }
-            // Accessors on the receiver may collect: report it from its root (#15217).
-            let scope = crate::gc::RuntimeHandleScope::new();
-            let receiver = scope.root_raw_mut_ptr(arr);
-            let (removed, receiver) = receiver
-                .across_mut(|| crate::array::object_splice(recv, args.as_ptr(), args.len()));
-            if !out_arr.is_null() {
-                *out_arr = receiver;
-            }
-            return crate::value::js_nanbox_get_pointer(removed) as *mut ArrayHeader;
+            return splice_by_spec_steps(
+                arr,
+                recv,
+                start,
+                delete_count,
+                items,
+                items_count,
+                out_arr,
+            );
         }
         if (*arr).length > (*arr).capacity {
             // A sparse Array keeps a short store under its length: the reads
@@ -118,6 +108,20 @@ pub extern "C" fn js_array_splice(
                 out_arr,
             );
         }
+        // An element with an accessor or attributes: the raw moves below read
+        // the slot under a getter and overwrite a read-only element. (After
+        // the store covers the length, so the steps below stay bounded by it.)
+        if array_has_element_descriptors_resolved(arr) {
+            return splice_by_spec_steps(
+                arr,
+                super::generic::nanbox_arr(arr),
+                start,
+                delete_count,
+                items,
+                items_count,
+                out_arr,
+            );
+        }
         let len = (*arr).length as i32;
 
         // Normalize start index
@@ -141,7 +145,7 @@ pub extern "C" fn js_array_splice(
         // inside it, so root every value before species creation can allocate
         // or invoke user code.
         let item_handles = if items.is_null() {
-            Vec::new()
+            crate::gc::RootedSlice::new()
         } else {
             scope.root_nanbox_f64_slice(std::slice::from_raw_parts(items, items_count as usize))
         };
@@ -164,90 +168,67 @@ pub extern "C" fn js_array_splice(
         let (deleted_box, deleted_is_plain) =
             crate::array::species::array_species_create(recv_value, actual_delete as usize);
         let deleted_handle = scope.root_nanbox_f64(deleted_box);
-        let removed_value_handle =
-            scope.root_nanbox_f64(f64::from_bits(crate::value::TAG_UNDEFINED));
-
-        // Copy deleted elements to return array. ECMA-262 §23.1.3.31 step
-        // 12.b: each removed index goes through HasProperty/Get — a hole
-        // backed by an inherited `Array.prototype[k]` element lands as an OWN
-        // property of the deleted array (test262 splice/S15.4.4.12_A4_T3);
-        // a genuinely absent index stays a hole.
-        let spec_read = |i: usize| -> f64 {
-            let v = arr_handle.with_mut_ptr::<ArrayHeader, _>(|arr| {
-                let elements_ptr =
-                    crate::array::array_elements_ptr(arr as *const ArrayHeader) as *const f64;
-                *elements_ptr.add(start_idx as usize + i)
-            });
-            if v.to_bits() == crate::value::TAG_HOLE {
-                let idx = start_idx + i as u32;
-                if arr_handle.with_mut_ptr::<ArrayHeader, _>(|arr| {
-                    crate::array::array_spec_has_index(arr, idx)
-                }) {
-                    return arr_handle.with_mut_ptr::<ArrayHeader, _>(|arr| {
-                        crate::array::array_spec_get(arr, idx)
-                    });
-                }
+        // The species lookup may have run user code (an own `constructor`
+        // getter, a species constructor) that changed the receiver.
+        if !splice_receiver_is_plain(&arr_handle, len as u32) {
+            splice_spec_steps(
+                &arr_handle,
+                len as u32,
+                start_idx,
+                actual_delete,
+                &deleted_handle,
+                deleted_is_plain,
+                &item_handles,
+            );
+            if !out_arr.is_null() {
+                *out_arr = arr_handle.with_mut_ptr(clean_arr_ptr_mut);
             }
-            v
-        };
+            return crate::value::js_nanbox_get_pointer(deleted_handle.get_nanbox_f64())
+                as *mut ArrayHeader;
+        }
+
+        // Copy deleted elements to return array (step 12). The receiver is
+        // plain: its raw slots are the `HasProperty`/`Get` answers, and a hole
+        // stays a hole.
         if deleted_is_plain {
             let deleted = crate::value::js_nanbox_get_pointer(deleted_handle.get_nanbox_f64())
                 as *mut ArrayHeader;
             (*deleted).length = actual_delete;
-            // Hole reads also consult recorded custom prototypes, which are
-            // not covered by array_iteration_is_exotic's canonical-proto flags.
-            let src_exotic = arr_handle
-                .with_mut_ptr::<ArrayHeader, _>(|arr| crate::array::array_iteration_is_exotic(arr))
-                || crate::object::prototype_chain::array_static_proto_recorded();
-            for i in 0..actual_delete as usize {
-                let value = spec_read(i);
-                if src_exotic {
-                    // Publish before the next getter can collect or throw,
-                    // leaving the species result reachable with a partial copy.
-                    let deleted =
-                        crate::value::js_nanbox_get_pointer(deleted_handle.get_nanbox_f64())
-                            as *mut ArrayHeader;
-                    note_array_slot(deleted, i, value.to_bits());
-                } else {
-                    // GC_STORE_AUDIT(BARRIERED): no source callbacks; layout/barrier rebuild follows the copy.
-                    let deleted =
-                        crate::value::js_nanbox_get_pointer(deleted_handle.get_nanbox_f64())
-                            as *mut ArrayHeader;
-                    let deleted_elements =
-                        crate::array::array_elements_ptr(deleted as *const ArrayHeader) as *mut f64;
-                    ptr::write(deleted_elements.add(i), value);
-                }
-            }
-            let deleted = crate::value::js_nanbox_get_pointer(deleted_handle.get_nanbox_f64())
-                as *mut ArrayHeader;
+            arr_handle.with_mut_ptr::<ArrayHeader, _>(|arr| {
+                // GC_STORE_AUDIT(BARRIERED): no source callbacks; layout/barrier rebuild follows the copy.
+                ptr::copy_nonoverlapping(
+                    crate::array::array_elements_ptr(arr as *const ArrayHeader)
+                        .cast::<f64>()
+                        .add(start_idx as usize),
+                    crate::array::array_elements_ptr(deleted as *const ArrayHeader) as *mut f64,
+                    actual_delete as usize,
+                );
+            });
             rebuild_array_layout(deleted);
         } else {
-            // Step 12: CreateDataPropertyOrThrow per present index, then
-            // step 13: Set(A, "length", actualDeleteCount, true).
-            for i in 0..actual_delete as usize {
-                let value = spec_read(i);
-                if value.to_bits() == crate::value::TAG_HOLE {
-                    continue; // absent → no property created in the result
-                }
-                removed_value_handle.set_nanbox_f64(value);
-                crate::array::species::species_result_define(
-                    deleted_handle.get_nanbox_f64(),
-                    i,
-                    removed_value_handle.get_nanbox_f64(),
-                );
-            }
-            crate::array::species::species_result_set_length(
-                deleted_handle.get_nanbox_f64(),
-                actual_delete as usize,
+            // Defining into a species result can run user code (a proxy
+            // trap), so the receiver is asked again per element and after.
+            splice_copy_removed(
+                &arr_handle,
+                start_idx,
+                actual_delete,
+                &deleted_handle,
+                false,
             );
-        }
-
-        // A frozen array has non-writable elements and `length`: the moves,
-        // the inserted items and the final `Set(O, "length", …, true)` all
-        // fail with `Throw = true` (ECMA-262 §23.1.3.31 steps 18-24), even for
-        // `splice(0, 0)`. Throw before the receiver is touched.
-        if arr_handle.with_mut_ptr::<ArrayHeader, _>(|arr| super::array_is_frozen(arr)) {
-            crate::collection_iter::throw_type_error("Cannot mutate a frozen array");
+            if !splice_receiver_is_plain(&arr_handle, len as u32) {
+                splice_move_spec(
+                    &arr_handle,
+                    len as u32,
+                    start_idx,
+                    actual_delete,
+                    &item_handles,
+                );
+                if !out_arr.is_null() {
+                    *out_arr = arr_handle.with_mut_ptr(clean_arr_ptr_mut);
+                }
+                return crate::value::js_nanbox_get_pointer(deleted_handle.get_nanbox_f64())
+                    as *mut ArrayHeader;
+            }
         }
 
         // Calculate new length
@@ -277,10 +258,15 @@ pub extern "C" fn js_array_splice(
             // GCCONC slice 3 (SATB): the deleted run leaves the object (the
             // tail move or the inserted items overwrite it, or the truncation
             // below vacates it). The removed-elements array is a birth, which
-            // the cycle does not scan: log the run first.
+            // the cycle does not scan: log the run first. When the tail moves,
+            // every slot from the splice point on changes: log them all.
             crate::gc::satb_log_range(
                 elements_ptr.add(start_idx as usize) as *const u64,
-                actual_delete as usize,
+                if items_count != actual_delete {
+                    (len as u32 - start_idx) as usize
+                } else {
+                    actual_delete as usize
+                },
             );
             if items_count != actual_delete && tail_len > 0 {
                 // Need to shift the tail
@@ -350,6 +336,144 @@ pub extern "C" fn js_array_splice(
     }
 }
 
+/// `splice` on a real Array through the spec's own steps (`Get`, a `Set` and a
+/// `DeletePropertyOrThrow` that throw), with [`js_array_splice`]'s operands and
+/// results. `recv` is `arr` as a value.
+///
+/// # Safety
+/// `arr` is a live resolved head; `items` points at `items_count` values or is
+/// null; `out_arr` is writable or null.
+#[cold]
+#[inline(never)]
+unsafe fn splice_by_spec_steps(
+    arr: *mut ArrayHeader,
+    recv: f64,
+    start: i32,
+    delete_count: i32,
+    items: *const f64,
+    items_count: u32,
+    out_arr: *mut *mut ArrayHeader,
+) -> *mut ArrayHeader {
+    let mut args: Vec<f64> = vec![
+        start as f64,
+        if delete_count == i32::MAX {
+            f64::INFINITY
+        } else {
+            delete_count as f64
+        },
+    ];
+    if !items.is_null() {
+        args.extend_from_slice(std::slice::from_raw_parts(items, items_count as usize));
+    }
+    // Accessors on the receiver may collect: report it from its root (#15217).
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let receiver = scope.root_raw_mut_ptr(arr);
+    let (removed, receiver) =
+        receiver.across_mut(|| crate::array::object_splice(recv, args.as_ptr(), args.len()));
+    if !out_arr.is_null() {
+        *out_arr = receiver;
+    }
+    crate::value::js_nanbox_get_pointer(removed) as *mut ArrayHeader
+}
+
+/// Whether `splice` may still work on the receiver's raw slots: the length it
+/// started with, all of it in the store, no index that needs `Get`, and
+/// nothing a store or `length` write can fail on. Resolves the handle first:
+/// user code may have grown the array, and the old head no longer counts.
+unsafe fn splice_receiver_is_plain(receiver: &crate::gc::RuntimeHandle<'_>, len: u32) -> bool {
+    let arr = receiver.with_mut_ptr(clean_arr_ptr_mut);
+    receiver.set_raw_mut_ptr(arr);
+    (*arr).length == len
+        && len <= (*arr).capacity
+        && !crate::array::array_iteration_is_exotic(arr)
+        && super::generic_object::restricted_array_value(arr).is_none()
+}
+
+/// The receiver as a value, for the generic steps.
+fn receiver_value(receiver: &crate::gc::RuntimeHandle<'_>) -> f64 {
+    receiver.with_mut_ptr::<ArrayHeader, _>(|arr| {
+        f64::from_bits(crate::value::JSValue::pointer(arr as *const u8).bits())
+    })
+}
+
+/// ECMA-262 §23.1.3.31 steps 12-13: `HasProperty`/`Get` per removed index on
+/// the live receiver, stored into the species result.
+#[cold]
+#[inline(never)]
+unsafe fn splice_copy_removed(
+    receiver: &crate::gc::RuntimeHandle<'_>,
+    start: u32,
+    count: u32,
+    deleted: &crate::gc::RuntimeHandle<'_>,
+    deleted_is_plain: bool,
+) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let value = scope.root_nanbox_f64(f64::from_bits(crate::value::TAG_UNDEFINED));
+    for i in 0..count {
+        let from = i64::from(start) + i64::from(i);
+        if !super::generic::al_has(receiver_value(receiver), from) {
+            continue; // absent: no property created in the result
+        }
+        value.set_nanbox_f64(super::generic::al_get(receiver_value(receiver), from));
+        if deleted_is_plain {
+            // Publish before the next getter can collect or throw.
+            let array =
+                crate::value::js_nanbox_get_pointer(deleted.get_nanbox_f64()) as *mut ArrayHeader;
+            note_array_slot(array, i as usize, value.get_nanbox_f64().to_bits());
+        } else {
+            crate::array::species::species_result_define(
+                deleted.get_nanbox_f64(),
+                i as usize,
+                value.get_nanbox_f64(),
+            );
+        }
+    }
+    if deleted_is_plain {
+        rebuild_array_layout(
+            crate::value::js_nanbox_get_pointer(deleted.get_nanbox_f64()) as *mut ArrayHeader,
+        );
+    } else {
+        crate::array::species::species_result_set_length(deleted.get_nanbox_f64(), count as usize);
+    }
+}
+
+/// Steps 15-24 on the live receiver ([`super::generic_object::splice_move`]).
+#[cold]
+#[inline(never)]
+fn splice_move_spec(
+    receiver: &crate::gc::RuntimeHandle<'_>,
+    len: u32,
+    start: u32,
+    delete_count: u32,
+    items: &[crate::gc::RuntimeHandle<'_>],
+) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let recv = scope.root_nanbox_f64(receiver_value(receiver));
+    super::generic_object::splice_move(
+        &recv,
+        i64::from(len),
+        i64::from(start),
+        i64::from(delete_count),
+        items,
+    );
+}
+
+/// `splice` from step 12 on, for a receiver whose raw slots do not answer.
+#[cold]
+#[inline(never)]
+unsafe fn splice_spec_steps(
+    receiver: &crate::gc::RuntimeHandle<'_>,
+    len: u32,
+    start: u32,
+    delete_count: u32,
+    deleted: &crate::gc::RuntimeHandle<'_>,
+    deleted_is_plain: bool,
+    items: &[crate::gc::RuntimeHandle<'_>],
+) {
+    splice_copy_removed(receiver, start, delete_count, deleted, deleted_is_plain);
+    splice_move_spec(receiver, len, start, delete_count, items);
+}
+
 /// Give a sparse Array (`length > capacity`) a store that covers its length,
 /// so that the raw-slot `splice` body may run on it: the present far elements
 /// move from the named layout into their slots (`js_array_grow` adopts them),
@@ -369,7 +493,7 @@ unsafe fn densify_sparse_receiver(
 ) -> (*mut ArrayHeader, Vec<f64>) {
     let scope = crate::gc::RuntimeHandleScope::new();
     let item_handles = if items.is_null() || items_count == 0 {
-        Vec::new()
+        crate::gc::RootedSlice::new()
     } else {
         scope.root_nanbox_f64_slice(std::slice::from_raw_parts(items, items_count as usize))
     };
@@ -388,16 +512,6 @@ unsafe fn densify_sparse_receiver(
 /// every sibling operand uses; a plain double returns after one tag test.
 #[inline]
 pub(crate) fn index_operand_across(arr: *const ArrayHeader, v: f64) -> (f64, *const ArrayHeader) {
-    if (v.to_bits() & 0x7FFF_0000_0000_0000) < 0x7FF9_0000_0000_0000 {
-        return (v, arr);
-    }
-    operand_across_slow(arr, v, crate::builtins::js_number_coerce)
-}
-
-/// [`index_operand_across`] for a `length` operand, whose ToNumber throws
-/// for a BigInt or a Symbol.
-#[inline]
-pub(crate) fn length_operand_across(arr: *const ArrayHeader, v: f64) -> (f64, *const ArrayHeader) {
     if (v.to_bits() & 0x7FFF_0000_0000_0000) < 0x7FF9_0000_0000_0000 {
         return (v, arr);
     }
@@ -437,10 +551,12 @@ pub extern "C" fn js_array_splice_delete_count(value: f64) -> i32 {
 /// [`js_array_splice`] after ToIntegerOrInfinity of both operands. One call,
 /// so the array, the second operand and the items are in roots while an
 /// operand's `valueOf` runs; converted one by one in the caller, they were
-/// plain register values across it.
+/// plain register values across it. `recv` is the receiver's whole value
+/// and must be tagged: it is rooted as a value, and a raw address would not be
+/// followed there.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_array_splice_values(
-    arr: *mut ArrayHeader,
+    recv: f64,
     start: f64,
     delete_count: f64,
     items: *const f64,
@@ -448,27 +564,89 @@ pub extern "C" fn js_array_splice_values(
     out_arr: *mut *mut ArrayHeader,
 ) -> *mut ArrayHeader {
     let scope = crate::gc::RuntimeHandleScope::new();
-    let receiver = scope.root_raw_mut_ptr(arr);
-    let operands = scope.root_args(&[start, delete_count]);
+    let receiver = scope.root_nanbox_f64(recv);
+    let receiver_word = || receiver.get_nanbox_f64().to_bits() as usize as *mut ArrayHeader;
+    let operands_buf = [start, delete_count];
+    let operands = scope.root_args(&operands_buf);
+    let _buffer = unsafe { scope.hold_buffer(items, items_count as usize) };
     let items = unsafe { scope.root_args_raw(items, items_count as usize) };
+    // 23.1.3.31 step 2: an Array's length is read before an object operand's
+    // `valueOf` can change it. Resolving a lazy array can collect: the receiver
+    // and the operands are rooted above.
+    let before = if operand_is_object(start) || operand_is_object(delete_count) {
+        let live = clean_arr_ptr_mut(receiver_word());
+        (!live.is_null()).then(|| unsafe { (*live).length })
+    } else {
+        None
+    };
     let start = array_slice_value_to_index(operands.at(0));
     let delete_count = array_slice_value_to_index(operands.at(1));
     let items = items.to_vec();
-    receiver.with_mut_ptr::<ArrayHeader, _>(|arr| {
-        let items_ptr = if items.is_empty() {
-            std::ptr::null()
-        } else {
-            items.as_ptr()
-        };
-        js_array_splice(
-            arr,
-            start,
-            delete_count,
-            items_ptr,
-            items.len() as u32,
-            out_arr,
-        )
-    })
+    if let Some(len) = before {
+        let live = clean_arr_ptr_mut(receiver_word());
+        if !live.is_null() && unsafe { (*live).length } != len {
+            let receiver = scope.root_raw_mut_ptr(live);
+            return unsafe {
+                splice_changed_length(&receiver, len, start, delete_count, &items, out_arr)
+            };
+        }
+    }
+    let items_ptr = if items.is_empty() {
+        std::ptr::null()
+    } else {
+        items.as_ptr()
+    };
+    js_array_splice(
+        receiver_word(),
+        start,
+        delete_count,
+        items_ptr,
+        items.len() as u32,
+        out_arr,
+    )
+}
+
+/// `splice` of an Array whose operand conversion changed its length: the spec
+/// steps over `[0, len)`, the length read before the conversions.
+///
+/// # Safety
+/// `receiver` roots a live Array; `out_arr` is null or writable.
+#[cold]
+unsafe fn splice_changed_length(
+    receiver: &crate::gc::RuntimeHandle<'_>,
+    len: u32,
+    start: i32,
+    delete_count: i32,
+    items: &[f64],
+    out_arr: *mut *mut ArrayHeader,
+) -> *mut ArrayHeader {
+    let start_idx = if start < 0 {
+        (i64::from(len) + i64::from(start)).max(0) as u32
+    } else {
+        (start as u32).min(len)
+    };
+    let actual_delete = (delete_count.max(0) as u32).min(len - start_idx);
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let items = scope.root_nanbox_f64_slice(items);
+    let recv_value = receiver.with_mut_ptr::<ArrayHeader, _>(|arr| {
+        f64::from_bits(crate::value::JSValue::pointer(arr as *const u8).bits())
+    });
+    let (deleted, is_plain) =
+        crate::array::species::array_species_create(recv_value, actual_delete as usize);
+    let deleted = scope.root_nanbox_f64(deleted);
+    splice_spec_steps(
+        receiver,
+        len,
+        start_idx,
+        actual_delete,
+        &deleted,
+        is_plain,
+        &items,
+    );
+    if !out_arr.is_null() {
+        *out_arr = receiver.with_mut_ptr(clean_arr_ptr_mut);
+    }
+    crate::value::js_nanbox_get_pointer(deleted.get_nanbox_f64()) as *mut ArrayHeader
 }
 
 fn array_slice_start_index(value: f64) -> i32 {
@@ -533,6 +711,26 @@ fn operand_is_object(value: f64) -> bool {
     crate::value::JSValue::from_bits(value.to_bits()).is_pointer()
 }
 
+/// `slice` of an `ArrayBuffer`, `SharedArrayBuffer`, `Buffer` or `DataView`: the
+/// receiver's own method, or its TypeError. `None` for any other receiver.
+#[cold]
+#[inline(never)]
+fn byte_cell_slice(addr: usize, start: i32, end: i32) -> Option<*mut ArrayHeader> {
+    if !crate::buffer::is_registered_buffer(addr) {
+        return None;
+    }
+    let end = if end == i32::MAX {
+        f64::from_bits(crate::value::TAG_UNDEFINED)
+    } else {
+        f64::from(end)
+    };
+    let args = [f64::from(start), end];
+    // SAFETY: `addr` is a live byte cell and `args` holds two values.
+    let result =
+        unsafe { crate::object::buffer_dispatch::call_read_buffer_builtin(addr, "slice", &args) };
+    Some(crate::array::dispatch_result_as_array(result))
+}
+
 /// Slice an array, returning a new array with elements from start to end (exclusive).
 /// Handles negative indices (from end of array).
 /// If end is i32::MAX, slices to end of array.
@@ -542,6 +740,11 @@ pub extern "C" fn js_array_slice(
     start: i32,
     end: i32,
 ) -> *mut ArrayHeader {
+    if let Some(addr) = super::header::non_array_receiver_addr(arr)
+        && let Some(result) = byte_cell_slice(addr, start, end)
+    {
+        return result;
+    }
     let arr = normalize_array_receiver(arr);
     if arr.is_null() {
         return js_array_alloc(0);
@@ -590,26 +793,11 @@ pub extern "C" fn js_array_slice(
             // through `Get`, whose getter can collect: the same rooted copy.
             return slice_with_species(arr, start_idx, slice_len);
         }
-        // The default species: ArrayCreate(count), filled by slot writes.
-        let array = crate::array::species::default_species_array(slice_len as usize, 0);
-
-        // A plain source: the raw slots are the spec `HasProperty`/`Get`
-        // answers, and nothing in the copy calls out.
-        let src_elements =
-            crate::array::array_elements_ptr(arr as *const ArrayHeader) as *const f64;
-        (*array).length = slice_len;
-        let dst_elements =
-            crate::array::array_elements_ptr(array as *const ArrayHeader) as *mut f64;
-        for i in 0..slice_len as usize {
-            // GC_STORE_AUDIT(BARRIERED): raw source reads cannot call out; rebuild follows the copy.
-            ptr::write(
-                dst_elements.add(i),
-                ptr::read(src_elements.add(start_idx as usize + i)),
-            );
-        }
-        rebuild_array_layout(array);
-
-        array
+        // The default species: ArrayCreate(count). A plain source: the raw
+        // slots are the spec `HasProperty`/`Get` answers, no program code ran
+        // since the bounds were read, and what the header of the source says
+        // about its elements holds for a part of them.
+        super::dense_append::part_of(arr, start_idx, slice_len)
     }
 }
 
@@ -642,6 +830,9 @@ unsafe fn slice_with_species(
     // so this is asked per index.
     let read = |i: usize| -> Option<f64> {
         arr_handle.with_mut_ptr::<ArrayHeader, _>(|arr| {
+            // User code may have grown the array: read the live head, not the
+            // one it was forwarded from.
+            let arr = clean_arr_ptr_mut(arr);
             let index = start_idx + i as u32;
             if index < (*arr).length
                 && index < (*arr).capacity

@@ -55,7 +55,7 @@ fn bad_port_done(_: usize, outcome: Outcome) {
             assert_eq!(error.code, "ERR_BAD_PORT");
             assert_eq!(error.message, "bad port");
         }
-        Outcome::Ok(_) => panic!("blocked destination received a response"),
+        Outcome::Ok { .. } => panic!("blocked destination received a response"),
     }
     BAD_PORT_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
 }
@@ -76,9 +76,11 @@ fn redirected_destination_is_rejected_before_connection_allocation() {
             abort_key: None,
         };
         let mut request = tlc::Request::new(&spec.url, &spec.method).unwrap();
-        assert!(request
-            .redirect(302, Some("http://127.0.0.1:22/"), RedirectMode::Follow, 20)
-            .unwrap());
+        assert!(
+            request
+                .redirect(302, Some("http://127.0.0.1:22/"), RedirectMode::Follow, 20)
+                .unwrap()
+        );
         let before_id = ENGINE.with(|engine| engine.borrow().next_id);
         let before_reused = REUSED.load(Ordering::Relaxed);
         let before_done = BAD_PORT_COMPLETIONS.load(Ordering::Relaxed);

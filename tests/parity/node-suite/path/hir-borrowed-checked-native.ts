@@ -1,0 +1,22 @@
+import path from "node:path";
+import os from "node:os";
+import fs from "node:fs";
+const join = path.join;
+const platform = os.platform;
+const existsSync = fs.existsSync;
+console.log(path.join.call(null, "a", "b"));
+console.log(os.platform.call(null) === process.platform);
+console.log(fs.existsSync.call(null, "/definitely-not-a-real-Z2-path"));
+// The member names come from data, so no call below sees a patch in the source.
+const suffix = process.argv[2] || "";
+const patch = (owner: any, key: string, value: any) => { owner[key + suffix] = value; };
+patch(path, "join", function () { return 911; });
+patch(os, "platform", function () { return 912; });
+patch(fs, "existsSync", function () { return 913; });
+const a = path.join.call(null, "a", "b");
+const b = os.platform.apply(null, []);
+const c = fs.existsSync.call(null, "/definitely-not-a-real-Z2-path");
+patch(path, "join", join);
+patch(os, "platform", platform);
+patch(fs, "existsSync", existsSync);
+console.log(a, b, c);

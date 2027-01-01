@@ -4,9 +4,9 @@
 //! wasmi Store. Calls cannot invoke JS or collect, and borrow fresh memory on
 //! every invocation, including after memory.grow. Dropping the cell releases
 //! its preopens and descriptors without waiting for the interpreter to die.
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{CString, c_char, c_void};
 use std::task::{Context, Poll, Waker};
-use wasi_common::{sync::WasiCtxBuilder, WasiCtx};
+use wasi_common::{WasiCtx, sync::WasiCtxBuilder};
 
 #[derive(serde::Deserialize)]
 struct Config {
@@ -166,12 +166,12 @@ macro_rules! dispatch {
             let mut memory = wiggle::GuestMemory::Unshared(memory);
             match name {
                 $(stringify!($name) => {
-                    #[allow(unused_mut, unused_variables)]
-                    let mut args = args.iter();
-                    $(let $arg = *args.next().expect("validated syscall arity") as $ty;)*
+                    let [$($arg),*] = args else {
+                        unreachable!("validated syscall arity");
+                    };
                     complete(async {
                         let result = wasi_common::snapshots::preview_1::wasi_snapshot_preview1::$name(
-                            ctx, &mut memory, $($arg),*
+                            ctx, &mut memory, $(*$arg as $ty),*
                         ).await?;
                         Ok(result_code!(result, $ret))
                     })

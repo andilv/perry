@@ -177,6 +177,8 @@ pub(crate) fn local_is_number(ctx: &FnCtx<'_>, id: u32) -> bool {
         // R-U32-LANE: the binding's Number is `sitofp` of its i64 slot.
         || ctx.exact_lane_locals.contains_key(&id)
         || ctx.facts_number_locals.contains(&id)
+        // R-NUM-GLOBAL: a module binding in its own global slot.
+        || crate::codegen::facts_number_locals::global_is_number(ctx, id)
         || ctx.receiver_descriptors.local_is_number_in_scope(id)
 }
 
@@ -294,8 +296,8 @@ pub(crate) fn is_numeric_expr(ctx: &FnCtx<'_>, e: &Expr) -> bool {
         Expr::Uint8ArrayLength(_) | Expr::BufferLength(_) => true,
         // An element of a folded flat-const int table lowers to
         // `sitofp i32 -> double` (issue #50): a raw Number by representation.
-        Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. }
-            if crate::expr::flat_const_index_get_target(ctx, object, index).is_some() =>
+        Expr::IndexGet { object, .. } | Expr::RegionOut { object, .. }
+            if crate::expr::flat_const_index_get_target(ctx, object).is_some() =>
         {
             true
         }
@@ -554,41 +556,37 @@ pub(crate) fn is_numeric_expr(ctx: &FnCtx<'_>, e: &Expr) -> bool {
             {
                 return true;
             }
-            if let Expr::LocalGet(id) = object.as_ref() {
-                if ctx
+            if let Expr::LocalGet(id) = object.as_ref()
+                && ctx
                     .scalar_replaced
                     .get(id)
                     .is_some_and(|fields| fields.contains_key(property))
-                {
-                    if scalar_replaced_field_is_number(ctx, object, property) {
-                        return true;
-                    }
-                    let declared_raw_f64 = scalar_replaced_field_is_raw_f64(ctx, object, property);
-                    return scalar_replaced_field_raw_f64_store_state(
-                        ctx,
-                        Some(*id),
-                        property,
-                        declared_raw_f64,
-                    );
+            {
+                if scalar_replaced_field_is_number(ctx, object, property) {
+                    return true;
                 }
+                let declared_raw_f64 = scalar_replaced_field_is_raw_f64(ctx, object, property);
+                return scalar_replaced_field_raw_f64_store_state(
+                    ctx,
+                    Some(*id),
+                    property,
+                    declared_raw_f64,
+                );
             }
-            if matches!(object.as_ref(), Expr::This) {
-                if let Some(target_id) = ctx.scalar_ctor_target.last().copied() {
-                    if ctx
-                        .scalar_replaced
-                        .get(&target_id)
-                        .is_some_and(|fields| fields.contains_key(property))
-                    {
-                        let declared_raw_f64 =
-                            scalar_replaced_field_is_raw_f64(ctx, object, property);
-                        return scalar_replaced_field_raw_f64_store_state(
-                            ctx,
-                            Some(target_id),
-                            property,
-                            declared_raw_f64,
-                        );
-                    }
-                }
+            if matches!(object.as_ref(), Expr::This)
+                && let Some(target_id) = ctx.scalar_ctor_target.last().copied()
+                && ctx
+                    .scalar_replaced
+                    .get(&target_id)
+                    .is_some_and(|fields| fields.contains_key(property))
+            {
+                let declared_raw_f64 = scalar_replaced_field_is_raw_f64(ctx, object, property);
+                return scalar_replaced_field_raw_f64_store_state(
+                    ctx,
+                    Some(target_id),
+                    property,
+                    declared_raw_f64,
+                );
             }
             if pod_record_field_is_numeric(ctx, object, property) {
                 return true;
@@ -623,10 +621,10 @@ pub(crate) fn is_numeric_expr(ctx: &FnCtx<'_>, e: &Expr) -> bool {
             // only `true` while a fast copy that proved the window is being
             // lowered. The fact itself proves the index is an integer, so it
             // stands ahead of the index check below.
-            if let Expr::LocalGet(arr_id) = object.as_ref() {
-                if crate::expr::masked_window_fact_for_index(ctx, *arr_id, index).is_some() {
-                    return true;
-                }
+            if let Expr::LocalGet(arr_id) = object.as_ref()
+                && crate::expr::masked_window_fact_for_index(ctx, *arr_id, index).is_some()
+            {
+                return true;
             }
             // #7796: an element type only describes reads at a NUMERIC index.
             // `a[sym]` on a `number[]` is not an element read at all — it is a
@@ -647,44 +645,7 @@ pub(crate) fn is_numeric_expr(ctx: &FnCtx<'_>, e: &Expr) -> bool {
             if !is_numeric_expr(ctx, index) {
                 return false;
             }
-            if receiver_class_name(ctx, object)
-                .as_deref()
-                .is_some_and(is_numeric_typed_array_class)
-            {
-                return true;
-            }
-            let Expr::LocalGet(arr_id) = object.as_ref() else {
-                return false;
-            };
-            if ctx.native_facts.num_array_local(*arr_id).is_some() {
-                return true;
-            }
-            // #8225: tracked BufferViewSlots come from compiler-owned
-            // Buffer/typed-array constructors (including NativeArena views),
-            // and every representable element kind is numeric. This runtime
-            // fact is stronger than the erasable declaration consulted below.
-            if ctx
-                .receiver_descriptors
-                .buffer_view(arr_id)
-                .is_some_and(|view| view.elem.is_number_valued())
-            {
-                return true;
-            }
-            match ctx.stable_local_type_proof(arr_id) {
-                Some(HirType::Array(elem)) => {
-                    matches!(**elem, HirType::Number | HirType::Int32)
-                }
-                // #6011: `new Array<number>(n)` locals carry the generic
-                // spelling `Generic { base: "Array", type_args: [Number] }`;
-                // element reads are numeric exactly like `Array(Number)`.
-                Some(HirType::Generic { base, type_args })
-                    if base == "Array" && type_args.len() == 1 =>
-                {
-                    matches!(type_args[0], HirType::Number | HirType::Int32)
-                }
-                Some(HirType::Named(name)) => is_numeric_typed_array_class(name),
-                _ => false,
-            }
+            elements_are_numbers(ctx, object)
         }
         // A call PROVEN to return a Number, by the whole-program facts
         // (`closed_number_call`: methods, direct calls, calls of a value) or
@@ -716,6 +677,49 @@ pub(crate) fn is_numeric_expr(ctx: &FnCtx<'_>, e: &Expr) -> bool {
             // return any value, or complete without a `return` (`undefined`).
             matches!(callee.as_ref(), Expr::FuncRef(id) if function_returns_literal_number(ctx, *id))
         }
+        _ => false,
+    }
+}
+
+/// Every element that `object` has is a Number: a numeric typed array, or an
+/// array that a proof about its value, not its annotation, gives numbers. It
+/// does not say that an element is there: a read past the end is `undefined`
+/// (`expr_may_return_boxed_value_from_raw_f64_fallback`).
+pub(super) fn elements_are_numbers(ctx: &FnCtx<'_>, object: &Expr) -> bool {
+    if receiver_class_name(ctx, object)
+        .as_deref()
+        .is_some_and(is_numeric_typed_array_class)
+    {
+        return true;
+    }
+    let Expr::LocalGet(arr_id) = object else {
+        return false;
+    };
+    if ctx.native_facts.num_array_local(*arr_id).is_some() {
+        return true;
+    }
+    // #8225: tracked BufferViewSlots come from compiler-owned
+    // Buffer/typed-array constructors (including NativeArena views),
+    // and every representable element kind is numeric. This runtime
+    // fact is stronger than the erasable declaration consulted below.
+    if ctx
+        .receiver_descriptors
+        .buffer_view(arr_id)
+        .is_some_and(|view| view.elem.is_number_valued())
+    {
+        return true;
+    }
+    match ctx.stable_local_type_proof(arr_id) {
+        Some(HirType::Array(elem)) => {
+            matches!(**elem, HirType::Number | HirType::Int32)
+        }
+        // #6011: `new Array<number>(n)` locals carry the generic
+        // spelling `Generic { base: "Array", type_args: [Number] }`;
+        // element reads are numeric exactly like `Array(Number)`.
+        Some(HirType::Generic { base, type_args }) if base == "Array" && type_args.len() == 1 => {
+            matches!(type_args[0], HirType::Number | HirType::Int32)
+        }
+        Some(HirType::Named(name)) => is_numeric_typed_array_class(name),
         _ => false,
     }
 }
@@ -790,12 +794,11 @@ pub(crate) fn expr_produces_canonical_raw_f64(ctx: &FnCtx<'_>, e: &Expr) -> bool
     // A direct call of a module function whose every completion returns a
     // numeric literal selection (`return c === "w" ? 1 : -1;`): the value is
     // one of those literals, whatever the arguments.
-    if let Expr::Call { callee, .. } | Expr::RegionCall { callee, .. } = e {
-        if let Expr::FuncRef(id) = callee.as_ref() {
-            if function_returns_literal_number(ctx, *id) {
-                return true;
-            }
-        }
+    if let Expr::Call { callee, .. } | Expr::RegionCall { callee, .. } = e
+        && let Expr::FuncRef(id) = callee.as_ref()
+        && function_returns_literal_number(ctx, *id)
+    {
+        return true;
     }
     match e {
         Expr::Integer(_) | Expr::Number(_) => true,
@@ -906,11 +909,11 @@ pub(crate) fn expr_produces_canonical_raw_f64(ctx: &FnCtx<'_>, e: &Expr) -> bool
             // keeps, or a later evaluation's guarded read — hands back the
             // Number that was stored: canonical, since every raw-f64 store
             // canonicalizes and every boxed read of a Number is its double.
-            if let Expr::LocalGet(id) = object.as_ref() {
-                if let Some(fact) = ctx.native_facts.shape_lineage_local(*id) {
-                    return !ctx.boxed_vars.contains(id)
-                        && fact.numeric_fields.contains(property.as_str());
-                }
+            if let Expr::LocalGet(id) = object.as_ref()
+                && let Some(fact) = ctx.native_facts.shape_lineage_local(*id)
+            {
+                return !ctx.boxed_vars.contains(id)
+                    && fact.numeric_fields.contains(property.as_str());
             }
             let Some(fact) = ctx.ptr_shape_receiver_fact(object.as_ref()) else {
                 return false;

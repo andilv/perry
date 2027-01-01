@@ -12,6 +12,7 @@ pub(super) struct InitInputs {
     pub(super) program_has_tla: bool,
     pub(super) module_graph_has_tla: bool,
     pub(super) module_init_deps: Vec<String>,
+    pub(super) module_requests: Vec<(String, bool)>,
 }
 
 pub(super) fn collect(
@@ -23,6 +24,7 @@ pub(super) fn collect(
     let ModuleOptionsEnv {
         ctx,
         entry_path,
+        modules_reaching_tla,
         non_entry_module_names,
         program_deferred_module_prefixes,
         program_has_worker,
@@ -66,7 +68,7 @@ pub(super) fn collect(
     // out of its eager init call sequence; non-entry modules
     // ignore it. Empty when no module in the program is
     // Deferred (i.e. no dynamic `import()` sites).
-    let deferred_module_prefixes = std::sync::Arc::clone(&program_deferred_module_prefixes);
+    let deferred_module_prefixes = std::sync::Arc::clone(program_deferred_module_prefixes);
     // Next.js wall 54 (part 2): `(absolute_path, prefix)` for every
     // `.next/server/**` runtime module so the entry's `main` can record
     // its `__init` by path (a row of `js_register_path_module_table`). Only the
@@ -103,14 +105,31 @@ pub(super) fn collect(
     // site calls its target's init directly; only a program that can
     // require by path (not closed) needs the anchor of an on-demand or
     // deferred module, and only once it looks a path up: registered lazily.
+    // A `_lazyreq_N` require loads through the registry too, and it can run
+    // before the init of a target that an ES module also imports (Eager).
     let lazy_path_init_modules: Vec<(String, String)> = if is_entry && !ctx.cjs_closed {
+        let required: HashSet<&str> = ctx
+            .native_modules
+            .values()
+            .flat_map(|module| &module.imports)
+            .filter(|import| {
+                import.specifiers.iter().any(|specifier| match specifier {
+                    perry_hir::ImportSpecifier::Default { local }
+                    | perry_hir::ImportSpecifier::Namespace { local }
+                    | perry_hir::ImportSpecifier::Named { local, .. } => {
+                        collect_modules::is_deferred_require_binding(local)
+                    }
+                })
+            })
+            .filter_map(|import| import.resolved_path.as_deref())
+            .collect();
         ctx.native_modules
             .iter()
-            .filter(|(_, module)| {
+            .filter(|(path, module)| {
                 matches!(
                     module.init_kind,
                     perry_hir::ModuleInitKind::OnDemand | perry_hir::ModuleInitKind::Deferred
-                )
+                ) || (*path != entry_path && path.to_str().is_some_and(|p| required.contains(p)))
             })
             .map(|(p, m)| (p.to_string_lossy().into_owned(), sanitize_name(&m.name)))
             .filter(|pair| !nextjs_path_init_modules.contains(pair))
@@ -128,8 +147,9 @@ pub(super) fn collect(
     // module's re-export chain. For Eager modules the calls
     // short-circuit on the idempotent guard's first-write
     // check (one load + cmp + cond_br each).
-    let program_has_tla = ctx.native_modules.values().any(|m| m.has_top_level_await);
-    let module_graph_has_tla = super::super::super::init_order::graph_has_tla(&ctx, path);
+    let program_has_tla = !modules_reaching_tla.is_empty();
+    let module_graph_has_tla = modules_reaching_tla.contains(path);
+    let mut module_requests = Vec::new();
     let module_init_deps: Vec<String> = if is_entry && !program_has_worker && !program_has_tla {
         Vec::new()
     } else {
@@ -175,12 +195,11 @@ pub(super) fn collect(
                 perry_hir::Export::NamespaceReExport { source, .. } => Some(source.clone()),
                 perry_hir::Export::Named { .. } => None,
             };
-            if let Some(src) = src {
-                if let Some((resolved_path, _)) = resolve_import_with_context(&src, path, &ctx) {
-                    if let Some(src_mod) = ctx.native_modules.get(&resolved_path) {
-                        push_dep(&mut deps, &mut seen, sanitize_name(&src_mod.name));
-                    }
-                }
+            if let Some(src) = src
+                && let Some((resolved_path, _)) = env.edges.resolve(&src, path)
+                && let Some(src_mod) = ctx.native_modules.get(&resolved_path)
+            {
+                push_dep(&mut deps, &mut seen, sanitize_name(&src_mod.name));
             }
         }
         // Drop init-call back-edges (#6463). `topo_sort_non_entry_modules`
@@ -227,33 +246,35 @@ pub(super) fn collect(
         // Eager ordering #6463 fixed: a module statically imported by an
         // Eager module is itself statically reachable from the entry, so
         // it is Eager, so this arm never fires for it.
-        if !program_has_tla {
-            if let Some(&self_pos) = init_pos.get(&sanitize_name(&hir_module.name)) {
-                deps.retain(|dep| {
-                    deferred_module_prefixes.contains(dep)
-                        || init_pos.get(dep).map_or(true, |&p| p < self_pos)
-                });
-            }
+        if !program_has_tla && let Some(&self_pos) = init_pos.get(&sanitize_name(&hir_module.name))
+        {
+            deps.retain(|dep| {
+                deferred_module_prefixes.contains(dep)
+                    || init_pos.get(dep).is_none_or(|&p| p < self_pos)
+            });
         }
         if program_has_tla {
-            // A `defer` request is not an evaluation dependency: the
-            // scheduler must not run the provider before this body. The
-            // readiness walk still sees the edge.
-            let mut ordered = super::super::super::init_order::static_evaluation_paths(&ctx, path);
+            let mut ordered = super::super::super::init_order::static_requests(ctx, path);
             // The open CommonJS cache exists before any user module runs.
             // This is the same support edge the synchronous eager driver seeds.
-            if is_entry && !ctx.cjs_closed {
-                if let Some(support) = &ctx.cjs_support_path {
-                    if ctx.native_modules.contains_key(support) {
-                        ordered.retain(|p| p != support);
-                        ordered.insert(0, support.clone());
-                    }
-                }
+            if is_entry
+                && !ctx.cjs_closed
+                && let Some(support) = &ctx.cjs_support_path
+                && ctx.native_modules.contains_key(support)
+            {
+                ordered.retain(|(p, _)| p != support);
+                ordered.insert(0, (support.clone(), false));
             }
-            deps = ordered
+            module_requests = ordered
                 .iter()
-                .filter_map(|p| ctx.native_modules.get(p))
-                .map(|m| sanitize_name(&m.name))
+                .filter_map(|(p, deferred)| Some((ctx.native_modules.get(p)?, *deferred)))
+                .map(|(m, deferred)| (sanitize_name(&m.name), deferred))
+                .collect();
+            // A `defer` request is not an evaluation dependency.
+            deps = module_requests
+                .iter()
+                .filter(|(_, deferred)| !deferred)
+                .map(|(prefix, _)| prefix.clone())
                 .collect();
         }
         deps
@@ -266,5 +287,6 @@ pub(super) fn collect(
         program_has_tla,
         module_graph_has_tla,
         module_init_deps,
+        module_requests,
     }
 }

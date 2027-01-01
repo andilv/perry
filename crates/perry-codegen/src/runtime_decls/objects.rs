@@ -24,6 +24,7 @@ use super::*;
 /// `js_object_alloc(0, N)` is the fallback for dynamic cases.
 pub fn declare_phase_b_objects(module: &mut LlModule) {
     module.declare_function("js_class_method_home", DOUBLE, &[DOUBLE, I32]);
+    module.declare_function("js_class_constructor_home", DOUBLE, &[I32]);
     module.declare_function("perry_class_value_dir_cell", PTR, &[]);
     // A class's instance members: its image declaration constant.
     module.declare_function(
@@ -70,7 +71,6 @@ pub fn declare_phase_b_objects(module: &mut LlModule) {
     // becomes nonzero, emitted sites use ordinary dispatch without touching
     // primary-heap holder entries.
     module.add_external_global("PERRY_METHOD_SITE_WORKERS_PRESENT", I8);
-    module.add_external_global("PERRY_STORE_CENSUS", I64);
     // #10943: has ANY named property ever been installed on a non-ordinary
     // cell in this process? Zero is the own-override guard's own proof that a
     // proven Map/Set/Date receiver cannot be shadowing its builtin, and the
@@ -100,6 +100,10 @@ pub fn declare_phase_b_objects(module: &mut LlModule) {
     // `data_ptr`.
     // #9342: Uint8Array inline-read admission cache (buffer/header.rs).
     module.add_external_global("PERRY_TYPED_NAMED_PROPS_INVALIDATED", I8);
+    module.add_external_global(crate::expr::instance_capture::BORROWED_METHOD_ARMED, I32);
+    module.add_external_global(crate::codegen::direct_body::BORROWED_RECEIVER, I32);
+    module.declare_function("js_direct_body_enter", I32, &[DOUBLE, I32]);
+    module.declare_function("js_direct_body_leave", VOID, &[I32]);
     module.declare_function("js_object_alloc", I64, &[I32, I32]);
     module.declare_function("js_object_alloc_plain", I64, &[I32]);
     module.declare_function("js_object_literal_prototype_birth", DOUBLE, &[]);
@@ -332,6 +336,12 @@ pub fn declare_phase_b_objects(module: &mut LlModule) {
         DOUBLE,
         &[PTR, I64, PTR, I64],
     );
+    module.declare_function("js_native_module_default_namespace", DOUBLE, &[PTR, I64]);
+    module.declare_function(
+        "js_native_namespace_member",
+        DOUBLE,
+        &[DOUBLE, PTR, I64, PTR, I64, PTR],
+    );
     module.declare_function(
         "js_native_module_esm_export_value",
         DOUBLE,
@@ -465,6 +475,7 @@ pub fn declare_phase_b_objects(module: &mut LlModule) {
     module.declare_function("js_process_stdout_on_discard", DOUBLE, &[I64, I64]);
     module.declare_function("js_global_unbuilt_get", DOUBLE, &[I32]);
     module.declare_function("perry_shape_dir_cell", PTR, &[]);
+    module.declare_function("perry_spreads_cell", PTR, &[]);
     // Object model step 5: the unknown-receiver probe (agent directory,
     // receiver payload minus the handle floor, key atom bits, atom hash).
     // A GC leaf; `TAG_HOLE` = declined.
@@ -486,6 +497,9 @@ pub fn declare_phase_b_objects(module: &mut LlModule) {
     );
     // The store probe (`expr/put_value_store_ic.rs`): 1 when it stored.
     module.declare_function("perry_probe_set", I32, &[PTR, I64, I64, I64, DOUBLE]);
+    // A colour-slot store on a hole (`expr/layout_read.rs`): may the site
+    // fill it (object, record, slot)? A GC leaf.
+    module.declare_function("perry_hole_fill_admits", I32, &[I64, PTR, I32]);
     // The static-key store site (`expr/put_value_store_ic.rs`): the store
     // probe, else the complete `[[Set]]`; returns the assignment's value.
     module.declare_function(
@@ -512,9 +526,10 @@ pub fn declare_phase_b_objects(module: &mut LlModule) {
     module.declare_function("perry_probe_get_binding", DOUBLE, &[PTR, I64, I64, I64]);
     module.declare_function("perry_probe_get_keyed", DOUBLE, &[PTR, I64, I64]);
     // Object rest destructuring: copy all properties from src except excluded keys.
-    // Takes a src object ptr and an array of NaN-boxed strings (the excluded keys),
+    // Takes any source value and an array of NaN-boxed strings (the excluded keys),
     // returns a new object pointer.
-    module.declare_function("js_object_rest", I64, &[I64, I64]);
+    module.declare_function("js_object_rest", I64, &[DOUBLE, I64]);
+    module.declare_function("js_object_rest_keys", DOUBLE, &[DOUBLE, PTR]);
     // RequireObjectCoercible for object destructuring (throws on null/undefined).
     module.declare_function("js_require_object_coercible", DOUBLE, &[DOUBLE]);
     module.declare_function("js_require_object_coercible_at", DOUBLE, &[DOUBLE, PTR]);
@@ -534,10 +549,11 @@ pub fn declare_phase_b_objects(module: &mut LlModule) {
     // #6769: parent linking, emitted in the preamble ahead of the body.
     module.declare_function("js_link_path_module_parent", VOID, &[DOUBLE]);
     module.declare_function("js_run_module_init_catching", VOID, &[I64]);
+    module.declare_function("js_run_entry", VOID, &[I64, I32]);
     module.declare_function("js_run_module_init_guarded", VOID, &[I64, I64]);
     module.declare_function("js_create_deferred_namespace", DOUBLE, &[I64]);
     module.declare_function("js_deferred_namespace_not_ready", DOUBLE, &[]);
-    module.declare_function("js_deferred_module_ready", I32, &[I64, I64, I32]);
+    module.declare_function("js_deferred_module_ready", I32, &[I64, I64]);
     module.declare_function("js_require_path_module", DOUBLE, &[DOUBLE]);
     module.declare_function("js_has_path_module", DOUBLE, &[DOUBLE]);
     // #10360: `--platform bun` marker (see `__perry_runtime.setBunPlatform`).
@@ -625,6 +641,11 @@ pub fn declare_phase_b_objects(module: &mut LlModule) {
         &[I64, I64, I32, DOUBLE],
     );
     module.declare_function(
+        "js_typed_feedback_array_set_f64_extend_sloppy",
+        I64,
+        &[I64, I64, I32, DOUBLE],
+    );
+    module.declare_function(
         "js_typed_feedback_plain_array_index_set_guard",
         I32,
         &[I64, DOUBLE, I32, DOUBLE, I32],
@@ -652,19 +673,19 @@ pub fn declare_phase_b_objects(module: &mut LlModule) {
     );
     module.declare_function(
         "js_typed_feedback_array_set_string_key",
-        I64,
-        &[I64, I64, I64, DOUBLE],
+        VOID,
+        &[I64, DOUBLE, I64, DOUBLE],
     );
     // Trailing I32: the assignment's own strict/`Throw` flag (#9394).
     module.declare_function(
         "js_typed_feedback_array_set_index_or_string",
-        I64,
-        &[I64, I64, DOUBLE, DOUBLE, I32],
+        DOUBLE,
+        &[I64, DOUBLE, DOUBLE, DOUBLE, I32],
     );
     module.declare_function(
         "js_typed_feedback_object_set_index_polymorphic",
         VOID,
-        &[I64, I64, DOUBLE, DOUBLE],
+        &[I64, DOUBLE, DOUBLE, DOUBLE],
     );
 
     // --- Proxy / Reflect ---
@@ -697,6 +718,11 @@ pub fn declare_phase_b_objects(module: &mut LlModule) {
     // A same-receiver dynamic-key store (`expr/proxy_reflect.rs`).
     module.declare_function(
         "js_put_value_set_dynamic",
+        DOUBLE,
+        &[PTR, DOUBLE, DOUBLE, DOUBLE, I32],
+    );
+    module.declare_function(
+        "js_put_value_set_dynamic_named",
         DOUBLE,
         &[PTR, DOUBLE, DOUBLE, DOUBLE, I32],
     );
@@ -916,7 +942,6 @@ pub fn declare_phase_b_objects(module: &mut LlModule) {
         DOUBLE,
         server_ctor_args,
     );
-    module.declare_function("js_net_socket_set_encoding", I64, &[I64, I64]);
 
     declare_stdlib_ffi(module);
     declare_stdlib_ffi_part2(module);

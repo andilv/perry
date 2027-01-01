@@ -30,6 +30,33 @@ pub(crate) unsafe fn object_key_field_at_with_keys(
     }
 }
 
+/// Write the value of `obj`'s key position `position` of its current key list
+/// `keys` ([`crate::object::object_keys`]): the write half of
+/// [`object_key_field_at_with_keys`]. A layout list's key is stored in its
+/// storage slot, an ordered overflow's entry in the entry (or the slot it
+/// refers to). An entry's position is NOT a slot number: the entries follow
+/// the key order, and a key filled out of the layout's order keeps its slot.
+///
+/// # Safety
+/// `obj` is a live shaped object, `keys` its current list and `position`
+/// below its count. The caller has settled every attribute question.
+pub(crate) unsafe fn store_object_key_field(
+    obj: *mut ObjectHeader,
+    keys: *const ArrayHeader,
+    position: u32,
+    value: JSValue,
+) {
+    match crate::object::key_attrs::list_storage_slot(keys, position) {
+        Some(slot) if slot < crate::object::object_inline_capacity(obj) => {
+            js_object_set_field(obj, slot, value)
+        }
+        Some(slot) => crate::object::overflow_set(obj as usize, slot as usize, value.bits()),
+        None => {
+            crate::object::overflow::store_index(obj, position, value.bits());
+        }
+    }
+}
+
 /// Get a field from an object by index
 ///
 /// #1129/#1136: the small-pointer guard below must not use a high floor such as 16 MB: it
@@ -40,21 +67,7 @@ pub(crate) unsafe fn object_key_field_at_with_keys(
 /// this module (e.g. `js_object_get_field_ic_miss`).
 #[unsafe(no_mangle)]
 pub extern "C" fn js_object_get_field(obj: *const ObjectHeader, field_index: u32) -> JSValue {
-    let obj = {
-        let b = obj as u64;
-        let t = b >> 48;
-        if t >= 0x7FF8 {
-            if t == 0x7FFC
-                || (b & 0x0000_FFFF_FFFF_FFFF) == 0
-                || (b & 0x0000_FFFF_FFFF_FFFF) < 0x10000
-            {
-                return JSValue::undefined();
-            }
-            (b & 0x0000_FFFF_FFFF_FFFF) as *const ObjectHeader
-        } else {
-            obj
-        }
-    };
+    let obj = crate::value::addr_class::word_payload_addr(obj as u64) as *const ObjectHeader;
     if obj.is_null() || (obj as usize) < 0x10000 {
         return JSValue::undefined();
     }
@@ -159,7 +172,9 @@ pub unsafe extern "C" fn js_object_record_get_by_bytes(
 ) -> JSValue {
     let key = std::slice::from_raw_parts(key, len);
     own_property_slot(obj, |keys, count| {
-        crate::object::keys_find_property_slot_by_bytes(keys, count, key)
+        crate::object::record_key_position(keys, count, key, || {
+            crate::object::keys_find_property_slot_by_bytes(keys, count, key)
+        })
     })
     .map(OwnSlot::data_or_undefined)
     .unwrap_or_else(JSValue::undefined)
@@ -180,22 +195,15 @@ pub unsafe extern "C" fn js_object_record_set_by_bytes(
     value: JSValue,
 ) -> i32 {
     let key = std::slice::from_raw_parts(key, len);
-    let mut index = 0;
+    let mut found = (std::ptr::null_mut(), 0);
     let Some(OwnSlot::Data(_)) = own_property_slot(obj, |keys, count| {
         let position = crate::object::keys_find_property_slot_by_bytes(keys, count, key)?;
-        index = crate::object::key_attrs::key_storage_slot(keys.arr(), position);
+        found = (keys.arr(), position);
         Some(position)
     }) else {
         return 0;
     };
-    let inline_limit = crate::object::object_inline_capacity(obj);
-    if index < inline_limit {
-        js_object_set_field(obj, index, value);
-    } else {
-        // The ordinary overflow store supplies the corresponding root/slot
-        // barrier. A key index need not be an inline physical field index.
-        crate::object::overflow_set(obj as usize, index as usize, value.bits());
-    }
+    store_object_key_field(obj, found.0, found.1, value);
     1
 }
 
@@ -207,6 +215,9 @@ pub unsafe extern "C" fn js_object_record_set_by_bytes(
 ///
 /// The getter runs user code, so the caller must not hold GC values across
 /// this call.
+///
+/// # Safety
+/// `receiver` must be a live JavaScript value, and `obj` must be live.
 pub unsafe fn own_property_get_by_bytes(
     obj: *const ObjectHeader,
     key: &[u8],
@@ -492,7 +503,7 @@ unsafe fn prototype_property_value_with_guard(
     //
     // Root all three before the first of those calls and read each back at its
     // point of use. NaN-boxed handles only, so this module adds no bare
-    // `get_raw_*_ptr` to `scripts/raw_handle_debt.py`.
+    // `get_raw_*_ptr` to `scripts/check/raw_handle_debt.py`.
     let scope = crate::gc::RuntimeHandleScope::new();
     let proto_h = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(proto_addr as i64));
     let key_h = scope.root_nanbox_f64(crate::value::nanbox_string_key(key));
@@ -533,6 +544,31 @@ unsafe fn prototype_property_value_with_guard(
     }
 }
 
+/// `[[Get]]` of `key` past the class objects of a class chain: on
+/// `%Function.prototype%` and what it inherits, the class object `obj` as the
+/// receiver. `None` when nothing there holds the key.
+#[cold]
+#[inline(never)]
+pub(super) unsafe fn class_object_function_prototype_value(
+    obj: *const ObjectHeader,
+    key: *const crate::StringHeader,
+) -> Option<JSValue> {
+    // The prototype may be born by this read, which allocates.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let receiver_h = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(obj as i64));
+    let key_h = scope.root_nanbox_f64(crate::value::nanbox_string_key(key));
+    let proto = super::super::class_value::base_function_prototype(Some(obj as usize));
+    let proto = crate::value::js_nanbox_get_pointer(proto) as usize;
+    if proto == 0 {
+        return None;
+    }
+    prototype_property_value_with_guard(
+        proto,
+        crate::value::js_nanbox_get_pointer(receiver_h.get_nanbox_f64()) as usize,
+        crate::value::js_nanbox_get_pointer(key_h.get_nanbox_f64()) as *const crate::StringHeader,
+    )
+}
+
 pub(crate) unsafe fn ordinary_object_prototype_property_value(
     obj: *const ObjectHeader,
     key: *const crate::StringHeader,
@@ -559,7 +595,13 @@ pub(crate) unsafe fn ordinary_object_prototype_property_value(
     if super::super::prototype_chain::object_static_prototype(obj as usize).is_some() {
         return None;
     }
-    let class_id = (*obj).class_id;
+    // A class object is a function object, no instance of its template: its
+    // chain passes `%Function.prototype%` before `Object.prototype`
+    // (ECMA-262 15.7.14 step 8).
+    if super::super::class_registry::is_class_object_ptr(obj as *const u8) {
+        return class_object_function_prototype_value(obj, key);
+    }
+    let class_id = crate::object::class_registry::member_class_id((*obj).class_id);
     // Declared ES class instances have a registered class id, but still end
     // their implicit prototype chain at Object.prototype.  Their class
     // methods/accessors have already been consulted before this fallback, so
@@ -655,6 +697,14 @@ crate::perry_thread_local! {
     /// `accessor_receiver_override_begin` returns rides a bare Rust local
     /// through the walk and is republished by `_end`. Rooting the cell
     /// protects the ARMED value, not the saved one.
+    ///
+    /// A throw skips `_end`. Every landing pad disarms the cell instead
+    /// ([`accessor_receiver_override_clear`]), so a getter read after the
+    /// `catch` never binds the receiver of the read that threw. That is exact
+    /// for a compiled `try` because user code is entered with the cell empty
+    /// (each getter call and Proxy hop takes it first; debug builds check it
+    /// in `closure::body_call`). A Rust-side catch can sit inside an armed
+    /// read; `exception::trap` puts back the value it was entered with.
     static ACCESSOR_RECEIVER_OVERRIDE: std::cell::Cell<Option<f64>>
         = const { std::cell::Cell::new(None) };
 }
@@ -664,10 +714,10 @@ pub(crate) fn scan_accessor_receiver_override_root_mut(
     visitor: &mut crate::gc::RuntimeRootVisitor<'_>,
 ) {
     ACCESSOR_RECEIVER_OVERRIDE.with(|cell| {
-        if let Some(mut value) = cell.get() {
-            if visitor.visit_nanbox_f64_slot(&mut value) {
-                cell.set(Some(value));
-            }
+        if let Some(mut value) = cell.get()
+            && visitor.visit_nanbox_f64_slot(&mut value)
+        {
+            cell.set(Some(value));
         }
     });
 }
@@ -686,10 +736,36 @@ pub(crate) fn accessor_receiver_override_take() -> Option<f64> {
     ACCESSOR_RECEIVER_OVERRIDE.with(|c| c.take())
 }
 
+/// `this` for a getter found on `holder`: the receiver a prototype read
+/// published, taken, else `holder`. One copy, for the exotic holders.
+#[inline(never)]
+pub(crate) fn accessor_receiver_or(holder: f64) -> f64 {
+    accessor_receiver_override_take().unwrap_or(holder)
+}
+
 pub(crate) fn accessor_receiver_override_armed() -> bool {
     ACCESSOR_RECEIVER_OVERRIDE.with(|c| c.get().is_some())
 }
 
+/// Landing pad: whatever read armed the cell was abandoned by the throw.
+pub(crate) fn accessor_receiver_override_clear() {
+    ACCESSOR_RECEIVER_OVERRIDE.with(|c| c.set(None));
+}
+
+/// The premise of [`accessor_receiver_override_clear`], checked wherever the
+/// runtime enters a function body.
+#[inline(always)]
+pub(crate) fn debug_assert_accessor_receiver_disarmed() {
+    #[cfg(feature = "pheap-audit")]
+    crate::pheap::audit::held::entering();
+    debug_assert!(
+        !accessor_receiver_override_armed(),
+        "a function body is entered with an accessor receiver armed"
+    );
+}
+
+/// Always inline: one store on the path of every read that forwards to a target.
+#[inline(always)]
 pub(crate) fn accessor_receiver_override_end(prev: Option<f64>) {
     ACCESSOR_RECEIVER_OVERRIDE.with(|c| c.set(prev));
 }
@@ -861,10 +937,7 @@ pub(crate) unsafe fn object_property_at_with_live(
 ) -> JSValue {
     let word = super::super::key_attrs::key_word(keys, position);
     if word as u8 & super::super::key_attrs::ENTRY_ACCESSOR != 0 {
-        return match object_accessor_at_with_live(obj, keys, position, live) {
-            Some(value) => value,
-            None => JSValue::undefined(),
-        };
+        return object_accessor_at_with_live(obj, keys, position, live).unwrap_or_default();
     }
     if crate::object::overflow::is_table(keys) {
         return JSValue::from_bits(
@@ -963,13 +1036,13 @@ pub(crate) unsafe fn primitive_builtin_prototype_property(
     // inside `invoke_accessor_getter` — not the prototype object the accessor
     // happens to live on (which a plain field read below would hand it).
     {
-        if let Some(name) = crate::string::header_str_checked(key) {
-            if let Some(acc) = get_accessor_descriptor(proto_ptr as usize, name) {
-                if acc.get == 0 {
-                    return Some(JSValue::undefined());
-                }
-                return Some(invoke_accessor_getter(acc.get, receiver));
+        if let Some(name) = crate::string::header_str_checked(key)
+            && let Some(acc) = get_accessor_descriptor(proto_ptr as usize, name)
+        {
+            if acc.get == 0 {
+                return Some(JSValue::undefined());
             }
+            return Some(invoke_accessor_getter(acc.get, receiver));
         }
     }
     // #10482: the direct-accessor short-circuit just above only covers an

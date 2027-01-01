@@ -9,8 +9,8 @@
 //! cycle — an unguarded walk would then CPU-hang or OOM. The walks bail on
 //! a repeated class name (and a depth cap) instead.
 
-use perry_hir::types::Type as HirType;
 use perry_hir::Expr;
+use perry_hir::types::Type as HirType;
 
 use crate::expr::FnCtx;
 use crate::type_analysis::receiver_class_name;
@@ -56,16 +56,68 @@ pub(crate) fn class_declared_field_type(
             return Some(p.ty.clone());
         }
         for ext in &iface.extends {
-            if let HirType::Named(parent_name) = ext {
-                if let Some(parent_iface) = ctx.interfaces.get(parent_name) {
-                    if let Some(p) = parent_iface.properties.iter().find(|p| p.name == field) {
-                        return Some(p.ty.clone());
-                    }
-                }
+            if let HirType::Named(parent_name) = ext
+                && let Some(parent_iface) = ctx.interfaces.get(parent_name)
+                && let Some(p) = parent_iface.properties.iter().find(|p| p.name == field)
+            {
+                return Some(p.ty.clone());
             }
         }
     }
     None
+}
+
+fn count_keyable(fields: &[perry_hir::ClassField]) -> u32 {
+    fields
+        .iter()
+        .filter(|f| f.key_expr.is_none() && !f.is_private)
+        .count() as u32
+}
+
+/// The slot of `property` in the packed layout of `chain` (root → leaf,
+/// `FnCtx::class_init_chains`): the chain's keyable fields in order. The
+/// most-derived declaration wins (TS shadowing), so the search is leaf → root.
+/// `Err` for a field an instance does not hold at that index: one defined
+/// after a private or computed-key entry of any class of the chain, imported
+/// ones included. Every reader of a class slot relies on this refusal.
+fn chain_field_slot(
+    chain: &[(String, Vec<perry_hir::ClassField>)],
+    property: &str,
+) -> Result<u32, &'static str> {
+    for (i, (_, fields)) in chain.iter().enumerate().rev() {
+        let Some(at) = fields
+            .iter()
+            .position(|f| f.key_expr.is_none() && !f.is_private && f.name == property)
+        else {
+            continue;
+        };
+        if perry_hir::private_names::unlisted_entry_precedes(
+            chain[..=i].iter().map(|(_, fields)| fields.as_slice()),
+            &fields[at],
+        ) {
+            return Err("a private or computed-key entry precedes the field");
+        }
+        let before = chain[..i].iter().map(|(_, fields)| count_keyable(fields));
+        return Ok(before.sum::<u32>() + count_keyable(&fields[..at]));
+    }
+    Err("the key is not in the class init chain")
+}
+
+/// Is `property`, or a key before it in `chain` (root to leaf), one that only a
+/// store of the constructor adds? An unknown chain may hold one.
+fn stored_key_up_to(
+    chain: Option<&[(String, Vec<perry_hir::ClassField>)]>,
+    property: &str,
+) -> bool {
+    let keys = chain
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|(_, fields)| fields);
+    let keys: Vec<_> = keys.collect();
+    let Some(last) = keys.iter().rposition(|f| f.name == property) else {
+        return true;
+    };
+    keys[..=last].iter().any(|f| f.origin.is_reservation())
 }
 
 pub(crate) fn class_field_global_index(
@@ -97,16 +149,11 @@ pub(crate) fn class_field_slot(
     // shape — where the `config;` declaration sits among method-ref class
     // fields — surfaces this as `column.config = 0` for every column
     // builder when read from the importing module.
-    // The packed layout lists the chain's public keys only; a private field's
-    // entry is claimed at its declaration (#11791), so a public field defined
-    // after one is not at its packed index on any instance (#8969,
-    // `perry_hir::private_names::construction_entries`): it has no slot here.
-    fn count_keyable(fields: &[perry_hir::ClassField]) -> u32 {
-        fields
-            .iter()
-            .filter(|f| f.key_expr.is_none() && !f.is_private)
-            .count() as u32
-    }
+    // The packed layout lists the chain's named public keys only; a private
+    // field's entry is claimed at its declaration (#11791) and a computed key
+    // is defined there, so a public field defined after one is not at its
+    // packed index on any instance (#8969,
+    // `perry_hir::private_names::unlisted_entry_precedes`): it has no slot here.
     fn accessor_in_chain(ctx: &FnCtx<'_>, class_name: &str, property: &str) -> bool {
         let mut current = Some(class_name.to_string());
         let mut seen_class_names: std::collections::HashSet<String> =
@@ -145,6 +192,18 @@ pub(crate) fn class_field_slot(
     let on_both = |idx: u32| -> Result<u32, &'static str> {
         let Some(cid) = cid else { return Ok(idx) };
         let Some(fam) = ctx.program_layouts.families.get(&cid) else {
+            // The object holds its keys in the order they were stored: a key
+            // the constructor skips leaves no hole, the next one takes its slot.
+            let moves = match ctx.wpfacts.field(cid, property) {
+                Some(f) if !ctx.wpfacts_off => f.adds_past_hole || f.cedes_slot,
+                _ => {
+                    let chain = ctx.class_init_chains.get(class_name);
+                    stored_key_up_to(chain.map(Vec::as_slice), property)
+                }
+            };
+            if moves {
+                return Err("no family layout, and the constructor may skip a key");
+            }
             return Ok(idx);
         };
         let own = &fam.keys[..fam.own_count as usize];
@@ -168,36 +227,10 @@ pub(crate) fn class_field_slot(
     // instead of 2). The #5654 inline fast path is live, so the index must actually be
     // correct.
     if let Some(chain) = ctx.class_init_chains.get(class_name) {
-        // Slot layout is the chain's keyable fields, root → leaf. The
-        // most-derived declaration wins (TS shadowing), so search leaf → root.
-        let mut prefix_counts: Vec<u32> = Vec::with_capacity(chain.len());
-        let mut acc = 0u32;
-        for (_, fields) in chain {
-            prefix_counts.push(acc);
-            acc += count_keyable(fields);
-        }
-        for (i, (_, fields)) in chain.iter().enumerate().rev() {
-            let mut own_idx = 0u32;
-            for f in fields {
-                if f.key_expr.is_some() || f.is_private {
-                    continue;
-                }
-                if f.name == property {
-                    if perry_hir::private_names::private_entry_precedes(
-                        chain[..=i].iter().map(|(_, fields)| fields.as_slice()),
-                        f,
-                    ) {
-                        return Err("a private entry precedes the field");
-                    }
-                    return on_both(prefix_counts[i] + own_idx);
-                }
-                own_idx += 1;
-            }
-        }
         // The chain is authoritative for this class's layout: absent means the
         // property is not an inline slot. Do NOT fall through to the name-keyed
         // walk — it could "find" the field on a wrong same-named stub.
-        return Err("the key is not in the class init chain");
+        return on_both(chain_field_slot(chain, property)?);
     }
     fn walk(
         ctx: &FnCtx<'_>,
@@ -230,13 +263,11 @@ pub(crate) fn class_field_slot(
                 if parent_depth > 64 || !seen_parent_names.insert(name.clone()) {
                     return None; // cyclic parent chain — no inline path
                 }
-                if let Some(parent) = ctx.classes.get(&name) {
-                    p_count += count_keyable(&parent.fields);
-                    ancestor_fields.push(&parent.fields);
-                    p = parent.extends_name.clone();
-                } else {
-                    return None; // unresolvable parent — no inline path
-                }
+                // An unresolvable parent has no inline path.
+                let parent = ctx.classes.get(&name)?;
+                p_count += count_keyable(&parent.fields);
+                ancestor_fields.push(&parent.fields);
+                p = parent.extends_name.clone();
             }
             p_count
         } else {
@@ -254,7 +285,7 @@ pub(crate) fn class_field_slot(
             if f.name == property {
                 ancestor_fields.reverse();
                 ancestor_fields.push(&class.fields);
-                if perry_hir::private_names::private_entry_precedes(ancestor_fields, f) {
+                if perry_hir::private_names::unlisted_entry_precedes(ancestor_fields, f) {
                     return None;
                 }
                 return Some(offset + parent_count + own_idx);
@@ -321,3 +352,7 @@ pub(crate) fn class_field_declared_type(
     }
     None
 }
+
+#[cfg(test)]
+#[path = "type_analysis_class_fields_tests.rs"]
+mod chain_slot_tests;

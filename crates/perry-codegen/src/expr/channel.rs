@@ -1,11 +1,12 @@
 //! Channel-vector reduction detection + emission (extracted from `expr.rs`,
 //! issue #1098). Pure move — no logic changes.
 
-use anyhow::{anyhow, Result};
+use crate::expr::i32_fast_path::I32LoweringFacts;
+use anyhow::{Result, anyhow};
 use perry_hir::Expr;
 
-use super::{can_lower_expr_as_i32, lower_expr, lower_expr_as_i32, FnCtx};
-use crate::types::{DOUBLE, I32, I64, I8, PTR};
+use super::{FnCtx, can_lower_expr_as_i32, lower_expr, lower_expr_as_i32};
+use crate::types::{DOUBLE, I8, I32, I64, PTR};
 
 /// Return the HIR enum variant name for an expression. Uses Debug
 /// formatting and extracts the leading identifier so we get the actual
@@ -335,15 +336,18 @@ pub(crate) fn lower_channel_reduction(
     let int_locals = ctx.integer_locals.clone();
     let base_idx_can_i32 = can_lower_expr_as_i32(
         &r.base_idx,
-        &i32_slots,
-        &flat_ca,
-        &ara,
-        &int_locals,
-        &ctx.const_number_locals,
-        ctx.clamp3_functions,
-        ctx.clamp_u8_functions,
-        ctx.integer_returning_functions,
-        ctx.i32_identity_functions,
+        I32LoweringFacts {
+            i32_slots: &i32_slots,
+            flat_const_arrays: &flat_ca,
+            array_row_aliases: &ara,
+            integer_locals: &int_locals,
+            const_number_locals: &ctx.const_number_locals,
+            clamp3_fns: ctx.clamp3_functions,
+            clamp_u8_fns: ctx.clamp_u8_functions,
+            integer_returning_fns: ctx.integer_returning_functions,
+            i32_identity_fns: ctx.i32_identity_functions,
+            unsigned_locals: ctx.unsigned_i32_locals,
+        },
     );
     let base_idx_i32 = if base_idx_can_i32 {
         lower_expr_as_i32(ctx, &r.base_idx)?
@@ -359,15 +363,18 @@ pub(crate) fn lower_channel_reduction(
     };
     let k_can_i32 = can_lower_expr_as_i32(
         &r.k_expr,
-        &i32_slots,
-        &flat_ca,
-        &ara,
-        &int_locals,
-        &ctx.const_number_locals,
-        ctx.clamp3_functions,
-        ctx.clamp_u8_functions,
-        ctx.integer_returning_functions,
-        ctx.i32_identity_functions,
+        I32LoweringFacts {
+            i32_slots: &i32_slots,
+            flat_const_arrays: &flat_ca,
+            array_row_aliases: &ara,
+            integer_locals: &int_locals,
+            const_number_locals: &ctx.const_number_locals,
+            clamp3_fns: ctx.clamp3_functions,
+            clamp_u8_fns: ctx.clamp_u8_functions,
+            integer_returning_fns: ctx.integer_returning_functions,
+            i32_identity_fns: ctx.i32_identity_functions,
+            unsigned_locals: ctx.unsigned_i32_locals,
+        },
     );
     let k_i32 = if k_can_i32 {
         lower_expr_as_i32(ctx, &r.k_expr)?

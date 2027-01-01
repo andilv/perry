@@ -1,7 +1,7 @@
 //! A callback has its own argument list. Inspect entry nodes before
 //! defaulting and body observations separately, including synthetic callees.
 use super::*;
-use crate::model::{prim, ArgList, CallSite, FuncInfo, Model, Node, ThisArg, TOP};
+use crate::model::{ArgList, CallSite, FuncInfo, Model, Node, TOP, ThisArg, prim};
 
 fn solved(src: &str) -> Model {
     solve_with_summaries(src, true)
@@ -131,12 +131,12 @@ fn timer_forwards_the_last_actual_only_then_undefined() {
 
 #[test]
 fn projected_and_undeclared_positions_remain_open() {
-    for (src, last) in [
-        (r#"parse("[1]", f)"#, 2),
-        (r#""abc".replace(/(a)(b)(?<c>c)/, f)"#, 6),
-    ] {
+    {
+        let (src, last) = (r#"parse("[1]", f)"#, 2);
         let m = solve_with_summaries(
-            &format!("const parse = JSON.parse; function f(a,b,c,d,e,g,h) {{console.log(arguments.length,c,h); return b;}} console.log({src});"),
+            &format!(
+                "const parse = JSON.parse; function f(a,b,c,d,e,g,h) {{console.log(arguments.length,c,h); return b;}} console.log({src});"
+            ),
             false,
         );
         let fun = function(&m, "f");
@@ -154,6 +154,23 @@ fn projected_and_undeclared_positions_remain_open() {
         assert!(p.pts.contains_tok(TOP), "{src}");
         assert_eq!(p.prim, prim::ALL);
     }
+}
+
+/// A RegExp replace passes (matched, ...captures, position, S, namedCaptures?)
+/// (ECMA-262 22.2.6.11 steps 14.i-14.k). The positions are stated, so the
+/// seventh parameter is not the unknown value: it holds the groups object, a
+/// String or undefined.
+#[test]
+fn a_replacer_position_past_the_fifth_holds_what_the_match_passes() {
+    let m = solve_with_summaries(
+        r#"function f(a,b,c,d,e,g,h) {console.log(arguments.length,c,h); return b;} console.log("abc".replace(/(a)(b)(?<c>c)/, f));"#,
+        false,
+    );
+    let p = param(&m, "f", 6);
+    assert!(!p.pts.contains_tok(TOP), "{:?}", p.pts);
+    assert!(!p.pts.is_empty(), "no groups object");
+    let want = prim::STR | prim::UNDEF;
+    assert_eq!(p.prim & want, want, "{:#x}", p.prim);
 }
 
 #[test]
@@ -178,11 +195,12 @@ fn summary_and_returned_parameter() {
         schedule(function other(x:any) { console.log(x); });
     "#,
     );
-    assert!(m
-        .funcs
-        .iter()
-        .enumerate()
-        .any(|(i, f)| f.name.ends_with(":schedule") && m.summarized(i as u32)));
+    assert!(
+        m.funcs
+            .iter()
+            .enumerate()
+            .any(|(i, f)| f.name.ends_with(":schedule") && m.summarized(i as u32))
+    );
     undefined(param(&m, "relay", 0));
     undefined(&m.nodes[function(&m, "relay").ret as usize]);
 }
@@ -200,6 +218,7 @@ fn empty(m: &mut Model, arg_list: ArgList) -> CallSite {
         site: m.calls.len() as u32,
         region: m.thrown,
         fwd_of: None,
+        own_to: None,
     }
 }
 
@@ -435,17 +454,4 @@ fn incomplete_forward_into_a_timer_does_not_close_the_suffix() {
         assert!(p.pts.contains_tok(TOP));
         assert_eq!(p.prim, prim::ALL);
     }
-}
-
-#[test]
-fn projecting_a_fixed_list_revokes_its_end() {
-    let mut m = solved("");
-    let mut call = empty(&mut m, ArgList::Complete);
-    let id = call.site;
-    m.calls.push(call.clone());
-    call.args.push(m.node_l("one"));
-    m.finite_arity = Some(0);
-    let projected = m.finite_call_list(id, call);
-    assert_eq!(projected.arg_list, ArgList::Projected);
-    assert_eq!(projected.spread.len(), 1);
 }

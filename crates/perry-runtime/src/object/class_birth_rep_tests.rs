@@ -16,12 +16,13 @@
 //!     or outlined, stamps the one (keys, proto, rep) id and fills its `F64`
 //!     lanes.
 
-use super::field_rep::{slot_rep, REP_ANY, REP_F64};
+use super::ObjectHeader;
+use super::field_rep::{REP_ANY, REP_F64, slot_rep};
 use super::shapes::{
     js_object_layout_for_class_keys, object_shape_stamp, shape_descriptor_for_word,
 };
-use super::ObjectHeader;
 use crate::codegen_abi::LayoutWord;
+use crate::object::static_shapes::ConstFnEntries;
 
 const CID: u32 = 0x5117;
 const F64_A_B: u64 = REP_F64 | (REP_F64 << 2);
@@ -98,7 +99,7 @@ fn ordered_definitions_reach_the_completed_class_contract_and_mutations_revoke_i
         11,
     ));
     let admitted = || {
-        crate::typed_feedback::js_typed_feedback_class_field_get_guard(
+        crate::typed_feedback::guards::js_typed_feedback_class_field_get_guard(
             0,
             crate::value::js_nanbox_pointer(obj.get_raw_mut_ptr::<ObjectHeader>() as i64),
             CLASS,
@@ -227,7 +228,7 @@ fn generalizing_an_instance_moves_the_instance_not_the_class_birth_id() {
 /// packs as before.
 #[test]
 fn a_region_word_refuses_a_boxed_store_into_an_f64_lane() {
-    use super::shapes::{js_region_loop_pack, REGION_GUARD_WORD_EMPTY};
+    use super::shapes::{REGION_GUARD_WORD_EMPTY, js_region_loop_pack};
     let k = keys(b"ra\0rb\0", 2);
     let typed = js_object_layout_for_class_keys(k, 2, CID, REP_F64);
     let untyped = js_object_layout_for_class_keys(k, 2, CID, REP_ANY);
@@ -272,7 +273,7 @@ fn a_region_word_refuses_a_boxed_store_into_an_f64_lane() {
 #[test]
 fn a_region_prime_value_tests_a_requested_number_read_on_a_non_identity_lane() {
     use super::shapes::{
-        js_region_loop_prime, REGION_GUARD_WORD_EMPTY, REGION_LOOP_WORD_VALUE_TEST,
+        REGION_GUARD_WORD_EMPTY, REGION_LOOP_WORD_VALUE_TEST, js_region_loop_prime,
     };
     use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -315,9 +316,11 @@ fn a_region_prime_value_tests_a_requested_number_read_on_a_non_identity_lane() {
 
     // A deprecated lane is no longer an identity fact for a new learned
     // region: its R is served by the value test.
-    assert!(super::shapes::shape_record_for_word(LayoutWord(typed))
-        .expect("typed shape record")
-        .deprecate_rep_slot(0));
+    assert!(
+        super::shapes::shape_record_for_word(LayoutWord(typed))
+            .expect("typed shape record")
+            .deprecate_rep_slot(0)
+    );
     let word = prime(typed, a, 0, 0, 1);
     assert_ne!(word, REGION_GUARD_WORD_EMPTY);
     assert!(tested(word), "a deprecated lane must ask for a value test");
@@ -492,7 +495,7 @@ fn every_birth_path_of_a_rep_literal_and_class_stamps_one_shape_and_fills_its_f6
 #[test]
 fn a_region_constfn_shape_keeps_numeric_admission_and_refuses_special_stores() {
     use super::field_rep::REP_SPECIAL;
-    use super::shapes::{js_region_loop_pack, js_region_loop_prime, REGION_GUARD_WORD_EMPTY};
+    use super::shapes::{REGION_GUARD_WORD_EMPTY, js_region_loop_pack, js_region_loop_prime};
     use super::static_shapes::ConstFnStaticEntry;
     use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -514,8 +517,10 @@ fn a_region_constfn_shape_keeps_numeric_admission_and_refuses_special_stores() {
         CID,
         0,
         rep,
-        entries.as_ptr(),
-        1,
+        ConstFnEntries {
+            entries: entries.as_ptr(),
+            entry_count: 1,
+        },
     );
     let descriptor = shape_descriptor_for_word(LayoutWord(completed)).expect("completed CF record");
     assert_eq!(descriptor.special_constfn_mask, 1);

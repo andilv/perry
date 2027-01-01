@@ -8,7 +8,7 @@
 //! `_encipher(lr, off, P: Int32Array, S: Int32Array)` does ~600M `S[i]` reads
 //! through parameters and emitted a `js_typed_array_get` CALL for every one,
 //! while the identical loop over a module-global receiver took the inline
-//! load (measured: 0 `ctaf.get` blocks vs 66).
+//! load.
 //!
 //! The fix reads the DECLARED type through `local_type_hint`, the audited
 //! escape hatch for "sites whose independent representation proof or runtime
@@ -24,6 +24,9 @@
 //! `bench_typed_array_untyped_access` the same change fires (0 -> 66 blocks)
 //! but is flat, because that benchmark's cost is its accumulator's dynamic
 //! add and rooting, not its reads (#9361).
+
+#[path = "support/gc_stress.rs"]
+mod gc_stress;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -44,6 +47,7 @@ fn compile(dir: &Path, source: &str) -> (PathBuf, String) {
         .arg(&output)
         .env("PERRY_NO_CACHE", "1")
         .env("PERRY_LLVM_KEEP_IR", "1")
+        .envs(["TMPDIR", "TEMP", "TMP"].map(|name| (name, dir)))
         .output()
         .expect("run perry compile");
     assert!(
@@ -69,11 +73,16 @@ fn kept_ir(stderr: &str) -> String {
 }
 
 fn function_body(ir: &str, suffix: &str) -> String {
+    // The public symbol of a function with a signature entry only calls that.
+    let mut entry = format!("__{suffix}$sig(");
+    if !ir.contains(&entry) {
+        entry = format!("__{suffix}(");
+    }
     let mut out = String::new();
     let mut inside = false;
     for line in ir.lines() {
         if line.starts_with("define ") {
-            inside = line.contains(&format!("__{suffix}("));
+            inside = line.contains(&entry);
         } else if inside {
             if line.starts_with('}') {
                 break;
@@ -90,9 +99,7 @@ fn run(bin: &Path, dir: &Path, gc_stress: bool) -> Output {
     let mut command = Command::new(bin);
     command.current_dir(dir);
     if gc_stress {
-        command
-            .env("PERRY_GC_HEAP_LIMIT", "8")
-            .env("PERRY_GC_FORCE_EVACUATE", "1");
+        command.env("PERRY_GC_HEAP_LIMIT", "8").envs(gc_stress::ENV);
     }
     command.output().expect("run compiled binary")
 }
@@ -127,14 +134,14 @@ console.log(viaParam(S) + "," + viaGlobal());
 
     let global = function_body(&ir, "viaGlobal");
     assert!(
-        global.contains("ctaf.get"),
+        global.contains("tael.get.load"),
         "control: the module-global receiver must take the inline checked \
          load — if it does not, this test can no longer distinguish anything"
     );
 
     let param = function_body(&ir, "viaParam");
     assert!(
-        param.contains("ctaf.get"),
+        param.contains("tael.get.load"),
         "a declared `Int32Array` PARAMETER must take the same inline checked \
          load as the module-global receiver; without it every element read is \
          a `js_typed_array_get` call"

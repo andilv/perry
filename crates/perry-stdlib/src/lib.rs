@@ -5,7 +5,6 @@
 //!
 //! # Features
 //! - `core` - Minimal runtime (always included)
-//! - `http-server` - Native HTTP server (hyper-based)
 //! - `http-client` - Web Fetch and Axios compatibility surface
 //! - `database` - In-stdlib databases (sqlite only; postgres/mysql/redis/mongodb
 //!   are served by the perry-ext-* wrappers)
@@ -18,7 +17,10 @@
 // Anchors are `#[used(compiler)]`: retained by rustc, not ld64 dead-strip roots.
 #![feature(used_with_arg)]
 // `common::wrapper_imports`: weak defaults for the wrapper archives' symbols.
-#![cfg_attr(any(target_env = "msvc", target_os = "android"), feature(linkage))]
+#![cfg_attr(
+    all(test, any(target_env = "msvc", target_os = "android")),
+    feature(linkage)
+)]
 // Re-export the updater crate so its #[unsafe(no_mangle)] FFI symbols are
 // retained in libperry_stdlib.a (Cargo would otherwise drop unused
 // rlib deps during the staticlib bundle step).
@@ -63,10 +65,8 @@ pub mod querystring;
 pub mod vm;
 pub mod worker_threads;
 
-// Binary-safe multipart parsing is shared by the independent HTTP-server and
-// Web Fetch feature families. Keep the core outside `framework`, which is not
-// compiled for a minimal `web-fetch` build.
-#[cfg(any(feature = "http-server", feature = "web-fetch"))]
+// Binary-safe multipart parsing for Web Fetch bodies.
+#[cfg(feature = "web-fetch")]
 mod multipart_parser;
 
 // Re-export core
@@ -75,17 +75,10 @@ pub use common::*;
 pub use domain::*;
 #[cfg(feature = "bundled-events")]
 pub use events::*;
-pub use querystring::*;
 pub use readline::*;
 pub use string_decoder::*;
 pub use vm::*;
 pub use worker_threads::*;
-
-// === HTTP Server ===
-#[cfg(feature = "http-server")]
-pub mod framework;
-#[cfg(feature = "http-server")]
-pub use framework::*;
 
 // === Fastify ===
 // `import 'fastify'` compiles the real npm package from source, same as any
@@ -114,7 +107,7 @@ pub mod turnloop_client;
 #[cfg(feature = "web-fetch")]
 pub mod fetch;
 
-// #9719: `perry-ext-http`'s `server/bun_server.rs` declares these two bridge
+// #9719: `perry-ext-http`'s `server/bun_server.rs` declares these bridge
 // symbols in an UNCONDITIONAL `extern "C"` block (only its `#[cfg(test)]` arm
 // stubs them), but their definitions live in `fetch::bun_server_bridge`, which
 // this crate compiles only under `web-fetch`. The auto-optimize feature set for
@@ -151,11 +144,37 @@ mod bun_server_bridge_absent {
 
     /// Mirrors the real bridge's failure return for an unusable snapshot.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn js_bun_http_request_from_json(
+    pub extern "C" fn js_bun_http_request_from_json(
         _snapshot_ptr: *const StringHeader,
+        _body: *const u8,
+        _body_len: usize,
+        _signal: f64,
     ) -> f64 {
         f64::from_bits(perry_runtime::value::JSValue::undefined().bits())
     }
+
+    /// No `Response`, so no stream body and none of the calls on its reader.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn js_bun_http_response_reader(_response_handle: f64) -> f64 {
+        f64::from_bits(perry_runtime::value::JSValue::undefined().bits())
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn js_bun_http_body_read(_reader: f64) -> *mut perry_runtime::Promise {
+        std::ptr::null_mut()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn js_bun_http_body_take(
+        _read: *mut perry_runtime::Promise,
+        _sink: unsafe extern "C" fn(*mut std::ffi::c_void, *const u8, usize),
+        _ctx: *mut std::ffi::c_void,
+    ) -> i32 {
+        perry_ffi::bun_body::FAILED
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn js_bun_http_body_cancel(_reader: f64) {}
 }
 #[cfg(feature = "web-fetch")]
 pub use fetch::*;
@@ -163,8 +182,6 @@ pub use fetch::*;
 // of fetch.rs to keep that file under the 2,000-line lint gate.
 #[cfg(feature = "web-fetch")]
 pub mod fetch_blob;
-#[cfg(feature = "web-fetch")]
-pub use fetch_blob::*;
 
 // === Web Streams API (issue #237) ===
 // `bundled-streams` is the only flag that toggles `pub mod streams`.
@@ -216,29 +233,6 @@ pub use sqlite::*;
 // `"bun"` pull in both the constructor symbol and its rusqlite backend.
 #[cfg(feature = "database-sqlite")]
 pub mod bun_sql;
-#[cfg(feature = "database-sqlite")]
-pub use bun_sql::*;
-
-// Unconditional sqlite-handle existence shims — referenced by
-// `perry-jsruntime::bridge` to decide whether a small-handle pointer
-// crossing the native→V8 boundary is a SqliteDbHandle / SqliteStmtHandle
-// (drizzle's BetterSQLiteSession reads `this.client.prepare(...)` from
-// session.js; without a real proxy object the call lands on `null`).
-// Defined here as 0-returning stubs when the `database-sqlite` feature
-// is OFF so the bridge's extern declarations always link. When the
-// feature is ON, `sqlite::js_sqlite_is_*_handle` are the real impls
-// (this stub is `#[cfg(not(...))]`'d out to avoid duplicate symbols).
-// Refs #1022.
-#[cfg(not(feature = "database-sqlite"))]
-#[unsafe(no_mangle)]
-pub extern "C" fn js_sqlite_is_db_handle(_handle: i64) -> i32 {
-    0
-}
-#[cfg(not(feature = "database-sqlite"))]
-#[unsafe(no_mangle)]
-pub extern "C" fn js_sqlite_is_stmt_handle(_handle: i64) -> i32 {
-    0
-}
 
 // === Crypto ===
 #[cfg(feature = "crypto")]
@@ -255,25 +249,6 @@ pub mod webcrypto;
 #[cfg(feature = "crypto")]
 pub use webcrypto::*;
 
-// bcrypt + argon2 split out from the broad `crypto` feature in
-// v0.5.537 so the well-known flip can swap each one out
-// individually. The `crypto` umbrella still pulls them both in
-// (`crypto = [..., "bundled-bcrypt", "bundled-argon2"]`) so legacy
-// `--features crypto` builds keep producing byte-identical archives.
-#[cfg(feature = "bundled-bcrypt")]
-pub mod bcrypt;
-#[cfg(feature = "bundled-bcrypt")]
-pub use bcrypt::*;
-
-#[cfg(feature = "bundled-argon2")]
-pub mod argon2;
-#[cfg(feature = "bundled-argon2")]
-pub use argon2::*;
-
-// for the same reason as bcrypt/argon2 — well-known flip
-// independence. The `crypto` umbrella still pulls it in for
-// backwards compat.
-
 #[cfg(feature = "crypto")]
 pub mod crypto_e2e;
 #[cfg(feature = "crypto")]
@@ -288,10 +263,6 @@ pub use crypto_e2e::*;
 pub use perry_ext_zlib::*;
 
 // === Image Processing ===
-#[cfg(feature = "bundled-sharp")]
-pub mod sharp;
-#[cfg(feature = "bundled-sharp")]
-pub use sharp::*;
 
 // === Scheduler ===
 // `cron` compiles from its npm source. These two symbols stay unconditional:

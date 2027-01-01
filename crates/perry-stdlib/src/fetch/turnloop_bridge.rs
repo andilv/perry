@@ -32,11 +32,11 @@
 
 use crate::common::async_bridge::{queue_deferred_resolution, queue_promise_resolution};
 use crate::turnloop_client::{self, ClientError, Outcome, RequestSpec, ResponseOut, Sink};
+use perry_runtime::gc::RuntimeHandle;
 
 use super::{
-    alloc_fetch_handle_id, handle_to_f64,
+    FETCH_RESPONSES, FetchResponse, alloc_fetch_handle_id, handle_to_f64,
     transport_error::{FetchFailure, Rejection},
-    FetchResponse, FETCH_RESPONSES,
 };
 
 /// One fetch, as the entry points describe it.
@@ -45,7 +45,6 @@ pub(crate) struct FetchDispatch {
     pub(crate) method: String,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Option<Vec<u8>>,
-    pub(crate) abort_key: Option<usize>,
     /// `RequestInit.redirect`. Only `js_fetch_with_options` can carry a
     /// non-default mode; the fixed-shape entry points (`js_fetch_get`,
     /// `js_fetch_post`, …) have no init object to read one from and always
@@ -71,13 +70,14 @@ pub(super) fn engine_redirect(
 /// `FetchInputs`.
 pub(crate) fn dispatch_inputs(
     inputs: super::request_handle::FetchInputs,
-    abort_key: Option<usize>,
+    signal: Option<&RuntimeHandle<'_>>,
     promise_ptr: usize,
 ) {
     let super::request_handle::FetchInputs {
         url,
         method,
         body,
+        body_stream: _,
         custom_headers,
         redirect,
     } = inputs;
@@ -87,9 +87,9 @@ pub(crate) fn dispatch_inputs(
             method,
             headers: custom_headers,
             body,
-            abort_key,
             redirect,
         },
+        signal,
         promise_ptr,
     );
 }
@@ -152,7 +152,7 @@ fn stream_done(ctx: usize, outcome: Outcome) {
     match outcome {
         // A streaming sink's `on_done` carries an empty body; every byte
         // already went through `stream_chunk`.
-        Outcome::Ok(_) => super::with_stream(ctx, |state| state.finish()),
+        Outcome::Ok { .. } => super::with_stream(ctx, |state| state.finish()),
         Outcome::Err(error) => super::with_stream(ctx, |state| {
             // The surface's two message prefixes: a failure before the head is
             // a connection error, one after it a stream error.
@@ -170,28 +170,40 @@ fn stream_done(ctx: usize, outcome: Outcome) {
 /// way: by the engine's completion, or here with the refusal's rejection.
 /// A URL whose scheme is not `http(s)` never reaches the engine: the scheme
 /// fetch answers it (`scheme_fetch`).
-pub(crate) fn dispatch(dispatch: FetchDispatch, promise_ptr: usize) {
+///
+/// `signal` stays a handle until the request is submitted: its address is the
+/// cancellation key, and the allocations before the submission can move it.
+pub(crate) fn dispatch(
+    dispatch: FetchDispatch,
+    signal: Option<&RuntimeHandle<'_>>,
+    promise_ptr: usize,
+) {
     if super::scheme_fetch::settle(
         &dispatch.url,
         &dispatch.method,
         &dispatch.headers,
+        signal,
         promise_ptr,
     ) {
         return;
     }
     // Refused before the request is built, so the answer does not depend on
     // the transport. See `forbidden_header_failure`.
-    if let Some(failure) = super::forbidden_header_failure(&dispatch.headers) {
+    if let Some(failure) = super::forbidden_header_failure(
+        &dispatch.method,
+        &dispatch.headers,
+        dispatch.body.as_ref().map(Vec::len),
+    ) {
         queue_promise_resolution(promise_ptr, false, failure.into_js_bits());
         return;
     }
-    let spec = RequestSpec {
+    let mut spec = RequestSpec {
         url: dispatch.url,
         method: dispatch.method,
         headers: dispatch.headers,
         body: dispatch.body,
         redirect: engine_redirect(dispatch.redirect),
-        abort_key: dispatch.abort_key,
+        abort_key: None,
     };
     let (url, method) = (spec.url.clone(), spec.method.clone());
     let (stream, ctx) = crate::streams::alloc_native_readable(
@@ -209,6 +221,7 @@ pub(crate) fn dispatch(dispatch: FetchDispatch, promise_ptr: usize) {
         on_done: response_done,
         alive: Some(crate::streams::native_alive),
     };
+    spec.abort_key = signal.map(super::abort_bridge::signal_key);
     if let Err(declined) = turnloop_client::submit(spec, sink) {
         turnloop_client::note_declined();
         crate::streams::take_native_promise(stream);
@@ -227,6 +240,12 @@ fn bind_dropped_consumers(ctx: usize) {
     crate::streams::bind_native_dropped(ctx, turnloop_client::dropped_consumers());
 }
 
+pub(super) fn register_response(response: FetchResponse) -> usize {
+    let id = alloc_fetch_handle_id();
+    FETCH_RESPONSES.lock().unwrap().insert(id, response);
+    id
+}
+
 fn response_head(ctx: usize, response: &ResponseOut) {
     let Some(stream) = crate::streams::native_stream(ctx) else {
         return;
@@ -236,33 +255,35 @@ fn response_head(ctx: usize, response: &ResponseOut) {
     };
     let mut headers = super::HeadersStore::default();
     for (name, value) in &response.headers {
-        headers.append(name, value);
+        // Node lowercases the names of a network response.
+        headers.append(&name.to_ascii_lowercase(), value);
     }
-    let id = alloc_fetch_handle_id();
-    FETCH_RESPONSES.lock().unwrap().insert(
-        id,
-        FetchResponse {
-            props: 0,
-            status: response.status,
-            status_text: response.status_text.clone(),
-            headers,
-            body: Vec::new(),
-            body_present: response.body_present,
-            body_used: false,
-            type_name: if response.cross_origin_redirect {
-                "cors"
-            } else {
-                "basic"
-            }
-            .into(),
-            url: response.final_url.clone(),
-            redirected: response.redirected,
-            cached_headers: 0,
-            cached_body_stream: response.body_present.then_some(stream.bits()),
-            body_stream: response.body_present.then_some(stream.bits()),
-            file_error: None,
-        },
-    );
+    let id = register_response(FetchResponse {
+        props: 0,
+        status: response.status,
+        status_text: response.status_text.clone(),
+        headers,
+        body: Vec::new(),
+        body_present: response.body_present,
+        body_used: false,
+        type_name: if response.cross_origin_redirect {
+            "cors"
+        } else {
+            "basic"
+        }
+        .into(),
+        url: response
+            .final_url
+            .split('#')
+            .next()
+            .unwrap_or_default()
+            .to_owned(),
+        redirected: response.redirected,
+        cached_headers: 0,
+        cached_body_stream: response.body_present.then_some(stream.bits()),
+        body_stream: response.body_present.then_some(stream.bits()),
+        file_error: None,
+    });
     queue_promise_resolution(promise as usize, true, handle_to_f64(id).to_bits());
 }
 
@@ -294,7 +315,7 @@ fn response_settle(stream: crate::streams::RsRef, outcome: Outcome) {
                 let failure = failure_for(error);
                 queue_deferred_resolution(promise as usize, false, move || failure.into_js_bits());
             }
-            Outcome::Ok(_) => unreachable!("success requires a final head"),
+            Outcome::Ok { .. } => unreachable!("success requires a final head"),
         }
         unsafe {
             crate::streams::js_readable_stream_controller_close(stream.controller_value());
@@ -303,7 +324,7 @@ fn response_settle(stream: crate::streams::RsRef, outcome: Outcome) {
     }
     unsafe {
         match outcome {
-            Outcome::Ok(_) => {
+            Outcome::Ok { .. } => {
                 crate::streams::js_readable_stream_controller_close(stream.controller_value());
             }
             Outcome::Err(error) => {
@@ -331,7 +352,7 @@ fn failure_for(error: ClientError) -> FetchFailure {
     // real transport failure (`ENOTFOUND`, …), whose cause does carry one.
     // turnloop-http's text already matches the second message; the first
     // needs remapping from "redirect mode is error" to Node's wording.
-    match (error.code, error.message.as_str()) {
+    match (error.code.as_ref(), error.message.as_str()) {
         ("ERR_BAD_PORT", "bad port") => FetchFailure::refused("bad port", None),
         ("UND_ERR_REQ_RETRY", "redirect mode is error") => {
             FetchFailure::refused("unexpected redirect", None)

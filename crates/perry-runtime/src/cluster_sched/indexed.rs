@@ -3,23 +3,49 @@
 //! a NONE worker receives a duplicate of the listening socket itself.
 use super::*;
 use crate::cluster::listen_index::ListenIndex;
-use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::io::Write;
+use std::io::{self, Read};
 use std::net::{SocketAddr, TcpListener};
-use std::os::fd::{AsFd, OwnedFd};
+#[cfg(unix)]
+use std::os::fd::{AsFd, OwnedFd as Descriptor};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::Ordering;
+#[cfg(windows)]
+use std::os::windows::io::OwnedSocket as Descriptor;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
+
+#[cfg(windows)]
+pub(crate) mod windows;
+#[cfg(windows)]
+pub(super) use windows::Group;
+#[cfg(windows)]
+use windows::send_reply;
 
 /// The primary identifies the descriptor it sent in the same IPC frame.
 pub(crate) enum ListenerDescriptor {
-    ListeningSocket(OwnedFd),
-    AcceptedSocketChannel(OwnedFd),
+    ListeningSocket(Descriptor),
+    /// Connections come on this channel.
+    #[cfg(unix)]
+    AcceptedSocketChannel(Descriptor),
+    /// Connections come on the IPC channel, for this target. The socket is the
+    /// listener, which the worker only holds.
+    #[cfg(windows)]
+    AcceptedSocketChannel(Descriptor, Arc<windows::Target>),
 }
+
+#[cfg(unix)]
+const PROTOCOL_ERROR: i32 = libc::EPROTO;
+#[cfg(windows)]
+const PROTOCOL_ERROR: i32 = windows_sys::Win32::Networking::WinSock::WSAEOPNOTSUPP;
 
 pub(crate) struct Registration {
     index: ListenIndex,
     request: u64,
+    #[cfg(windows)]
+    target: Option<Arc<windows::Target>>,
 }
 
 impl Registration {
@@ -27,6 +53,7 @@ impl Registration {
         addr: SocketAddr,
         explicit_host: bool,
         backlog: u32,
+        ipv6_only: bool,
     ) -> io::Result<(Self, ListenerDescriptor, SocketAddr)> {
         // Node queries with null address and addressType 4 for an omitted
         // host, even when the primary binds the IPv6 wildcard.
@@ -44,11 +71,14 @@ impl Registration {
         let token = Self {
             index,
             request: worker_state().next_request.fetch_add(1, Ordering::Relaxed),
+            #[cfg(windows)]
+            target: None,
         };
         let req = token.request;
         let key = token.index.registration_key();
         let message = format!(
-            r#"{{"cmd":"NODE_CLUSTER","act":"queryListener","request":"{req}","key":"{key}","address":"{addr}","backlog":{backlog}}}"#
+            r#"{{"cmd":"NODE_CLUSTER","act":"queryListener","request":"{req}","key":"{key}","address":"{addr}","backlog":{backlog},"ipv6Only":{ipv6_only}}}"#,
+            ipv6_only = i32::from(ipv6_only)
         );
         let answer = round_trip(&req.to_string(), &message);
         match answer {
@@ -61,10 +91,18 @@ impl Registration {
                 let errno = match result {
                     Ok(reply) if reply.port < 0 => -reply.port,
                     Err(error) => return Err(error),
-                    _ => libc::EPROTO,
+                    _ => PROTOCOL_ERROR,
                 };
                 Err(io::Error::from_raw_os_error(errno))
             }
+        }
+    }
+
+    /// No more connections come to this listen. Memory only.
+    pub(crate) fn forget(&self) {
+        #[cfg(windows)]
+        if let Some(target) = &self.target {
+            *target.lock().unwrap() = None;
         }
     }
 
@@ -73,6 +111,7 @@ impl Registration {
     }
 
     pub(crate) fn release(self) {
+        self.forget();
         let key = self.index.registration_key();
         let request = self.request;
         let message = format!(
@@ -83,12 +122,14 @@ impl Registration {
     }
 }
 
+#[cfg(unix)]
 struct Member {
     worker: u64,
     request: u64,
     channel: Option<Arc<UnixStream>>,
 }
 
+#[cfg(unix)]
 pub(super) struct Group {
     listener: TcpListener,
     members: Arc<Mutex<VecDeque<Member>>>,
@@ -97,10 +138,14 @@ pub(super) struct Group {
     accept: Option<JoinHandle<()>>,
 }
 
+#[cfg(unix)]
 impl Group {
-    fn bind(addr: SocketAddr, backlog: u32, rr: bool) -> io::Result<Self> {
+    fn bind(addr: SocketAddr, backlog: u32, ipv6_only: bool, rr: bool) -> io::Result<Self> {
         use socket2::{Domain, Protocol, Socket, Type};
         let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+        if ipv6_only && addr.is_ipv6() {
+            sock.set_only_v6(true)?;
+        }
         sock.set_reuse_address(true)?;
         sock.bind(&addr.into())?;
         sock.listen(backlog as i32)?;
@@ -128,10 +173,10 @@ impl Group {
         Ok(group)
     }
 
-    fn join(&self, worker: u64, request: u64) -> io::Result<OwnedFd> {
+    fn join(&self, worker: u64, request: u64) -> io::Result<Descriptor> {
         let (channel, descriptor) = if self.accept.is_some() {
             let (primary, child) = UnixStream::pair()?;
-            (Some(Arc::new(primary)), OwnedFd::from(child))
+            (Some(Arc::new(primary)), Descriptor::from(child))
         } else {
             (None, self.listener.as_fd().try_clone_to_owned()?)
         };
@@ -163,6 +208,7 @@ impl Group {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Group {
     fn drop(&mut self) {
         self.stop.take();
@@ -172,6 +218,7 @@ impl Drop for Group {
     }
 }
 
+#[cfg(unix)]
 fn accept_loop(listener: TcpListener, mut wake: UnixStream, members: Arc<Mutex<VecDeque<Member>>>) {
     let mut pending = None;
     let mut poll = Vec::new();
@@ -252,36 +299,49 @@ fn accept_loop(listener: TcpListener, mut wake: UnixStream, members: Arc<Mutex<V
     }
 }
 
+#[cfg(unix)]
+fn send_reply(worker: u64, request: u64, result: i32, fd: Option<&Descriptor>, rr: bool) -> bool {
+    let fd = fd.map(|fd| fd.as_raw_fd());
+    crate::child_process::reactor::cp_ipc_listener_reply(worker, request, result, fd, rr)
+}
+
 pub(crate) fn query(
     worker: u64,
     request: u64,
     key: &str,
     addr: SocketAddr,
     backlog: u32,
+    ipv6_only: bool,
     rr: bool,
 ) {
     use std::collections::hash_map::Entry;
-    let registered = (|| {
+    let registered = (|| -> io::Result<_> {
         let mut keys = primary_keys().lock().unwrap();
         let group = match keys.entry(format!("listen/{key}")) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(Binding::Indexed(Group::bind(addr, backlog, rr)?)),
+            Entry::Vacant(entry) => {
+                entry.insert(Binding::Indexed(Group::bind(addr, backlog, ipv6_only, rr)?))
+            }
         };
+        #[cfg(unix)]
         let Binding::Indexed(group) = group else {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         };
+        #[cfg(windows)]
+        let Binding::Indexed(group) = group;
         Ok((
             group.listener.local_addr()?.port(),
             group.join(worker, request)?,
         ))
     })();
-    let (result, fd) = match &registered {
-        Ok((port, fd)) => (i32::from(*port), Some(fd.as_raw_fd())),
-        Err(error) => (-error.raw_os_error().unwrap_or(libc::EIO), None),
+    let (result, shared) = match &registered {
+        Ok((port, shared)) => (i32::from(*port), Some(shared)),
+        Err(error) => (-error.raw_os_error().unwrap_or(PROTOCOL_ERROR), None),
     };
-    if !crate::child_process::reactor::cp_ipc_listener_reply(worker, request, result, fd, rr)
-        || registered.is_err()
-    {
+    if send_reply(worker, request, result, shared, rr) && registered.is_ok() {
+        #[cfg(windows)]
+        windows::admit(worker, request, key);
+    } else {
         remove(worker, request, key);
     }
 }
@@ -289,9 +349,9 @@ pub(crate) fn query(
 pub(crate) fn remove(worker: u64, request: u64, key: &str) {
     let mut keys = primary_keys().lock().unwrap();
     let key = format!("listen/{key}");
-    if let Some(Binding::Indexed(group)) = keys.get(&key) {
-        if group.remove(worker, Some(request)) {
-            keys.remove(&key);
-        }
+    if let Some(Binding::Indexed(group)) = keys.get(&key)
+        && group.remove(worker, Some(request))
+    {
+        keys.remove(&key);
     }
 }

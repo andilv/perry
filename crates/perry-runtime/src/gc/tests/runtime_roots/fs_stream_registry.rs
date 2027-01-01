@@ -21,7 +21,7 @@ fn property_publication_gc_hook(receiver: &RuntimeHandle<'_>) {
     );
     let after = crate::value::JSValue::from_bits(receiver.get_nanbox_f64().to_bits())
         .as_pointer::<crate::ObjectHeader>() as usize;
-    PROPERTY_HOOK_MOVED.store(after != before, Ordering::SeqCst);
+    PROPERTY_HOOK_MOVED.store(crate::gc::kept_in_place(after, before), Ordering::SeqCst);
 }
 
 extern "C" fn stream_probe_callback(
@@ -67,7 +67,7 @@ fn field(receiver: f64, name: &[u8]) -> u64 {
 fn assert_gc_moved_receiver() {
     assert!(
         PROPERTY_HOOK_MOVED.load(Ordering::SeqCst),
-        "the forced collection must relocate the rooted stream receiver"
+        "the forced collection must reach the rooted stream receiver"
     );
 }
 
@@ -75,25 +75,33 @@ fn setup_moving_gc() -> (
     CopyingNurseryTestGuard,
     ConservativeScanDisabledGuard,
     GcTriggerThresholdTestGuard,
-    ForcedEvacuationTestGuard,
 ) {
     let guard = CopyingNurseryTestGuard::new(0);
     let conservative = ConservativeScanDisabledGuard::new();
     let triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let evacuation = ForcedEvacuationTestGuard::on();
     register_runtime_handle_root_scanner_for_tests();
     gc_register_mutable_root_scanner(crate::object::shapes::scan_shape_table_rekey_mut);
     gc_register_mutable_root_scanner(crate::fs::scan_fs_stream_roots_mut);
-    (guard, conservative, triggers, evacuation)
+    (guard, conservative, triggers)
+}
+
+struct RemoveOnDrop(std::path::PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 #[test]
 fn classic_stream_publishes_props_after_registry_borrow_and_roots_listener() {
-    let (_guard, _conservative, _triggers, _evacuation) = setup_moving_gc();
+    let (_guard, _conservative, _triggers) = setup_moving_gc();
     PROPERTY_HOOK_MOVED.store(false, Ordering::SeqCst);
     PROBE_CALLS.store(0, Ordering::SeqCst);
     let scope = RuntimeHandleScope::new();
-    let path = scope.root_nanbox_f64(string_value(b"/tmp/perry-stream-gc"));
+    let file =
+        RemoveOnDrop(std::env::temp_dir().join(format!("perry-stream-gc-{}", std::process::id())));
+    let path = scope.root_nanbox_f64(string_value(file.0.to_str().unwrap().as_bytes()));
     let options = scope.root_nanbox_f64(object_value(crate::object::js_object_alloc(0, 0)));
     let stream = scope.root_nanbox_f64(crate::fs::js_fs_create_write_stream(
         path.get_nanbox_f64(),
@@ -112,10 +120,15 @@ fn classic_stream_publishes_props_after_registry_borrow_and_roots_listener() {
     crate::fs::set_stream_property_hook_for_tests(Some(property_publication_gc_hook));
     let chunk = scope.root_nanbox_f64(string_value(b"x"));
     let _ = call_method(stream.get_nanbox_f64(), b"write", &[chunk.get_nanbox_f64()]);
+    // The open publishes `fd`, on a later turn.
+    for _ in 0..4 {
+        crate::promise::js_promise_run_microtasks();
+        crate::timer::js_callback_timer_tick();
+    }
     crate::fs::set_stream_property_hook_for_tests(None);
     assert_gc_moved_receiver();
     assert_eq!(
-        field(stream.get_nanbox_f64(), b"writableLength"),
+        field(stream.get_nanbox_f64(), b"bytesWritten"),
         1.0f64.to_bits()
     );
     let _ = call_method(stream.get_nanbox_f64(), b"emit", &[event.get_nanbox_f64()]);
@@ -124,7 +137,7 @@ fn classic_stream_publishes_props_after_registry_borrow_and_roots_listener() {
 
 #[test]
 fn utf8_stream_publishes_props_after_registry_borrow_and_roots_listener() {
-    let (_guard, _conservative, _triggers, _evacuation) = setup_moving_gc();
+    let (_guard, _conservative, _triggers) = setup_moving_gc();
     PROPERTY_HOOK_MOVED.store(false, Ordering::SeqCst);
     PROBE_CALLS.store(0, Ordering::SeqCst);
     let scope = RuntimeHandleScope::new();

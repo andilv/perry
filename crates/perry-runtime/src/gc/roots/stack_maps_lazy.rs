@@ -25,7 +25,7 @@
 //! nothing else. Do not add a second walk here; make this one serve both.
 
 use super::decode::read_u32;
-use super::{StackMapDerived, StackMapLocation, DWARF_REG_FP_AARCH64, DWARF_REG_SP_AARCH64};
+use super::{DWARF_REG_FP_AARCH64, DWARF_REG_SP_AARCH64, StackMapDerived, StackMapLocation};
 
 /// One function's position in the map, in the form the root scan needs.
 ///
@@ -43,7 +43,7 @@ pub(super) struct FunctionEntry {
     pub(super) records_len: u32,
     pub(super) record_count: u32,
     /// The largest instruction offset of this function's records. An `ip`
-    /// more than the match window beyond it matches nothing here, which
+    /// beyond it matches nothing here, which
     /// [`match_records`] then says in one search instead of scanning every
     /// record offset. Derived from the records at build; with `stack_size`
     /// it fills what was padding.
@@ -221,7 +221,6 @@ impl<'a> SlotIter<'a> {
 
     /// `None` ends the list; `Some(None)` is a malformed stream, which every
     /// caller turns into a fail-closed abort rather than a short live set.
-    #[allow(clippy::should_implement_trait)]
     pub(super) fn next(&mut self) -> Option<Option<StackMapLocation>> {
         if self.remaining == 0 {
             return None;
@@ -447,8 +446,10 @@ pub(super) fn parse_function_table(
 /// sequential pass the compiler vectorises.
 fn max_record_offset(offsets: &[u8]) -> u32 {
     offsets
-        .chunks_exact(4)
-        .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&word| u32::from_le_bytes(word))
         .fold(0u32, u32::max)
 }
 
@@ -506,7 +507,6 @@ pub(super) struct SlotBaseIter {
 }
 
 impl SlotBaseIter {
-    #[allow(clippy::should_implement_trait)]
     pub(super) fn next(&mut self) -> Option<Option<u32>> {
         if self.remaining == 0 {
             return None;
@@ -534,36 +534,26 @@ pub(super) struct RecordMatch {
     pub(super) offset: u32,
 }
 
-/// Find the records for `ip`: the nearest-offset match inside the function
-/// that contains the call `ip` returns from.
+/// Find the records for `ip`: those whose pc EQUALS it.
 ///
-/// `ip` is a return address, so the frame's function is the one holding the
-/// byte BEFORE it (`ip - 1`, inside the call instruction), not the one holding
-/// `ip`. They differ when a function ends in a call that does not return (a
-/// throw, the stack-limit check's slow path): its return address is the next
-/// function's first byte, and its record's pc is that address. Containing `ip`
-/// itself attributed such a frame to the next function: its own roots were
-/// never visited, or, with a record of the next function within the window
-/// of its start, that function's slots were read and rewritten in this frame.
+/// `ip` is a return address, and so is every record's pc: records come from
+/// `gc.statepoint`, whose label the backend emits directly after the call. A
+/// frame at a call without a record therefore matches nothing, whether its
+/// function has other records or is absent from the map altogether.
 ///
-/// The same rule holds the other way round: a record of a function is never
-/// at its own first byte (a return address follows a call), so the run of
-/// records a function owns is exactly the pcs in `(address, next address]`.
+/// The frame's function is the one holding the byte BEFORE `ip` (`ip - 1`,
+/// inside the call instruction), not the one holding `ip`. They differ when a
+/// function ends in a call that does not return (a throw, the stack-limit
+/// check's slow path): its return address is the next function's first byte,
+/// and its record's pc is that address. The run of records a function owns is
+/// exactly the pcs in `(address, next address]`.
 ///
-/// This differs from the v4 lookup in one way worth stating. v4 searched every
-/// record in the image for the globally nearest pc and THEN required it to
-/// belong to the function containing `ip`, so a nearer record in a neighbouring
-/// function suppressed a legitimate match. Searching inside the owning function
-/// from the start cannot do that. The old comment recorded that every near-match
-/// in the probe suite was already same-function, so this is the same answer in
-/// practice — and where it differs it returns the roots of the function `ip` is
-/// actually executing, which is the contract the containment check was written
-/// to express.
-pub(super) fn match_records(
-    functions: &[FunctionEntry],
-    ip: usize,
-    max_delta: usize,
-) -> Option<RecordMatch> {
+/// Only mapped functions are searched, so an `ip` in a function without
+/// records resolves to the mapped function before it. That function's records
+/// end at the latest at its own end address, at or before the unmapped
+/// function's first byte, and a return address inside the unmapped function is
+/// past that byte: no record is equal to it, and no code extents are needed.
+pub(super) fn match_records(functions: &[FunctionEntry], ip: usize) -> Option<RecordMatch> {
     // One search. Entries sharing an address are adjacent, so the run that
     // owns `ip - 1` ends here and its start is a short step back (almost
     // always zero steps). `address < ip` is `address <= ip - 1` without the
@@ -575,36 +565,17 @@ pub(super) fn match_records(
         start -= 1;
     }
     let target = u32::try_from(ip.checked_sub(address)?).ok()?;
-    // A pc past every record of the run matches nothing in it: a Rust or
-    // libc frame above the nearest lower JS function.
-    if functions[start..end]
-        .iter()
-        .all(|entry| target as usize > entry.max_offset as usize + max_delta)
-    {
-        return None;
-    }
-
-    let mut best: Option<(u32, u32)> = None; // (distance, offset)
-    for entry in &functions[start..end] {
-        let bytes = entry.bytes();
-        for index in 0..entry.record_count {
-            let at = index as usize * 4;
-            let Some(offset) = read_u32(bytes, at) else {
-                continue;
-            };
-            let distance = offset.abs_diff(target);
-            if best.is_none_or(|(best_distance, _)| distance < best_distance) {
-                best = Some((distance, offset));
-            }
+    let has_record = functions[start..end].iter().any(|entry| {
+        // A pc past every record of the entry matches nothing in it: a Rust or
+        // libc frame above the nearest lower JS function.
+        target <= entry.max_offset && {
+            let bytes = entry.bytes();
+            (0..entry.record_count as usize).any(|index| read_u32(bytes, index * 4) == Some(target))
         }
-    }
-    let (distance, offset) = best?;
-    if distance as usize > max_delta {
-        return None;
-    }
-    Some(RecordMatch {
+    });
+    has_record.then_some(RecordMatch {
         functions: start..end,
-        offset,
+        offset: target,
     })
 }
 
@@ -630,7 +601,6 @@ impl<'a> MatchedRecords<'a> {
         }
     }
 
-    #[allow(clippy::should_implement_trait)]
     pub(super) fn next(&mut self) -> Option<DecodedRecord> {
         loop {
             if self.walk.is_none() {
@@ -820,10 +790,12 @@ mod native_range_tests {
             (vec![3, 128, 128, 4, 1], 1), // register exceeds u16
         ] {
             assert!(skip_slots(&bytes, 0, bytes.len(), count).is_none());
-            assert!(SlotIter::new(&bytes, 0, bytes.len(), count)
-                .next()
-                .unwrap()
-                .is_none());
+            assert!(
+                SlotIter::new(&bytes, 0, bytes.len(), count)
+                    .next()
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 }

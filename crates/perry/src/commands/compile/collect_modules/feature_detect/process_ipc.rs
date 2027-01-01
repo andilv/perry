@@ -43,11 +43,12 @@ fn expression(expr: &Expr, discarded: bool) -> bool {
                 "process" | "process.default" | "process.namespace"
             ) =>
         {
-            return true
+            return true;
         }
         Expr::PropertyGet { property, .. } if property == "process" => return true,
-        Expr::IndexGet { index, .. } | Expr::RegionOut { index, .. } if matches!(index.as_ref(), Expr::String(key) if key == "process") => {
-            return true
+        Expr::IndexGet { index, .. } | Expr::RegionOut { index, .. } if matches!(index.as_ref(), Expr::String(key) if key == "process") =>
+        {
+            return true;
         }
         Expr::NativeMethodCall {
             module,
@@ -68,24 +69,24 @@ fn expression(expr: &Expr, discarded: bool) -> bool {
             if let Expr::PropertyGet {
                 object, property, ..
             } = callee.as_ref()
+                && matches!(object.as_ref(), Expr::GlobalGet(0))
+                && listener_method(property)
             {
-                if matches!(object.as_ref(), Expr::GlobalGet(0)) && listener_method(property) {
-                    if !isolated_listener(args, discarded) {
-                        return true;
-                    }
-                    // Skip only the proven direct callee. Still inspect callback
-                    // defaults and bodies for IPC, process escapes and nesting.
-                    return args.iter().any(|arg| expression(arg, false));
+                if !isolated_listener(args, discarded) {
+                    return true;
                 }
+                // Skip only the proven direct callee. Still inspect callback
+                // defaults and bodies for IPC, process escapes and nesting.
+                return args.iter().any(|arg| expression(arg, false));
             }
         }
         Expr::PropertyGet {
             object, property, ..
         } if matches!(object.as_ref(), Expr::GlobalGet(0)) && listener_method(property) => {
-            return true
+            return true;
         }
         Expr::Closure { body, .. } if super::usage::statements(body, &mut expression) => {
-            return true
+            return true;
         }
         _ => {}
     }

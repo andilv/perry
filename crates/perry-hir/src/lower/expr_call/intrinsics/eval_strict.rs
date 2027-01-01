@@ -4,11 +4,11 @@ use crate::types::Type;
 use anyhow::Result;
 use swc_ecma_ast as ast;
 
-use super::super::super::{lower_expr, LoweringContext};
+use super::super::super::{LoweringContext, lower_expr};
 
 /// Constant source folds before this point. Remaining eval/Function calls
 /// reach the linked interpreter; the program write summary disables proofs
-/// over their reach instead of refusing source through a strict flag.
+/// over their reach.
 pub(crate) fn check_eval_function_call(
     ctx: &mut LoweringContext,
     call: &ast::CallExpr,
@@ -107,8 +107,7 @@ pub(crate) fn check_eval_function_call(
         // reaches (#6559), whichever bucket the body landed in. The call form
         // used to compile a runtime-unknown body to a stub that always threw,
         // and let every other unfolded call (an array parameter list, a
-        // known-library body) fall through to `undefined`. Strict-eval mode
-        // has already refused inside `check_site`.
+        // known-library body) fall through to `undefined`.
         crate::eval_classifier::note_dynamic_function_reachable();
         // `Function(p, body)` is spec-identical to `new Function(p, body)`:
         // take the direct from-strings entry. A spread argument list and the
@@ -171,18 +170,10 @@ pub(crate) fn try_strict_eval_arguments_assignment(
     // the calling context for direct eval, or introduced by a directive in
     // the eval source itself), binding, assigning, or naming a function
     // `eval` / `arguments` is a SyntaxError thrown by the eval call.
-    // Parse the source and scan; fall back to the older substring heuristic
-    // when the source doesn't parse here.
-    let parses = perry_parser::parse_typescript(source, "<eval body>.cjs");
-    let violation = match &parses {
-        Ok(module) => eval_module_has_strict_eval_arguments_violation(module, outer_strict),
-        // SWC enforces some strict early errors at parse time (e.g.
-        // `eval = 42` inside a 'use strict' function body). A source that
-        // fails to parse while strict-mode is in play is a SyntaxError at
-        // the eval call. Keep sloppy parse failures on the existing path —
-        // SWC's TS grammar rejects some legal sloppy JS (legacy octal etc.).
-        Err(_) => outer_strict || source.contains("use strict"),
-    };
+    // A source that does not parse here is judged by the constant fold, whose
+    // parser also knows `super.x`.
+    let violation = perry_parser::parse_typescript(source, "<eval body>.cjs")
+        .is_ok_and(|module| eval_module_has_strict_eval_arguments_violation(&module, outer_strict));
     if !violation {
         return None;
     }
@@ -267,10 +258,10 @@ fn function_has_violation(func: &ast::Function, name: Option<&str>, strict: bool
             .as_ref()
             .is_some_and(|b| stmts_start_with_use_strict(&b.stmts));
     if body_strict {
-        if let Some(n) = name {
-            if is_restricted_name(n) {
-                return true;
-            }
+        if let Some(n) = name
+            && is_restricted_name(n)
+        {
+            return true;
         }
         if func
             .params
@@ -299,23 +290,20 @@ fn expr_has_violation(expr: &ast::Expr, strict: bool) -> bool {
     use ast::Expr as E;
     match expr {
         E::Assign(assign) => {
-            if strict {
-                if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(id)) = &assign.left
-                {
-                    if is_restricted_name(id.id.sym.as_ref()) {
-                        return true;
-                    }
-                }
+            if strict
+                && let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(id)) = &assign.left
+                && is_restricted_name(id.id.sym.as_ref())
+            {
+                return true;
             }
             expr_has_violation(&assign.right, strict)
         }
         E::Update(update) => {
-            if strict {
-                if let E::Ident(id) = update.arg.as_ref() {
-                    if is_restricted_name(id.sym.as_ref()) {
-                        return true;
-                    }
-                }
+            if strict
+                && let E::Ident(id) = update.arg.as_ref()
+                && is_restricted_name(id.sym.as_ref())
+            {
+                return true;
             }
             expr_has_violation(&update.arg, strict)
         }
@@ -337,12 +325,11 @@ fn expr_has_violation(expr: &ast::Expr, strict: bool) -> bool {
             }
         }
         E::Call(call) => {
-            if let ast::Callee::Expr(c) = &call.callee {
-                if matches!(c.as_ref(), E::Ident(i) if i.sym.as_ref() == "Function")
-                    && function_ctor_body_has_violation(call.args.last())
-                {
-                    return true;
-                }
+            if let ast::Callee::Expr(c) = &call.callee
+                && matches!(c.as_ref(), E::Ident(i) if i.sym.as_ref() == "Function")
+                && function_ctor_body_has_violation(call.args.last())
+            {
+                return true;
             }
             call.args
                 .iter()

@@ -25,6 +25,9 @@
 //! against node's 81. Reassoc alone at top level: 94 -> 94. The in-function
 //! loop, already poll-free, isolates reassoc's own contribution: 94 -> 32.
 
+#[path = "support/gc_stress.rs"]
+mod gc_stress;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -64,6 +67,7 @@ fn compile(dir: &Path, source: &str) -> (PathBuf, String) {
         .arg(&output)
         .env("PERRY_NO_CACHE", "1")
         .env("PERRY_LLVM_KEEP_IR", "1")
+        .envs(["TMPDIR", "TEMP", "TMP"].map(|name| (name, dir)))
         .output()
         .expect("run perry compile");
     assert!(
@@ -92,9 +96,7 @@ fn run(bin: &Path, dir: &Path, gc_stress: bool) -> Output {
     let mut command = Command::new(bin);
     command.current_dir(dir);
     if gc_stress {
-        command
-            .env("PERRY_GC_HEAP_LIMIT", "8")
-            .env("PERRY_GC_FORCE_EVACUATE", "1");
+        command.env("PERRY_GC_HEAP_LIMIT", "8").envs(gc_stress::ENV);
     }
     command.output().expect("run compiled binary")
 }

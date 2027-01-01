@@ -63,7 +63,7 @@ pub fn cvt(i: windows_sys::core::BOOL) -> io::Result<windows_sys::core::BOOL> {
 #[cfg(windows)]
 fn symlink_junction_inner(original: &Path, dir: &fs::File, junction: &Path) -> io::Result<()> {
     use crate::filesystem::primitives::{
-        create_dir, open, DirOptions, OpenOptions, OpenOptionsExt,
+        DirOptions, OpenOptions, OpenOptionsExt, create_dir, open,
     };
     use std::mem::MaybeUninit;
     use std::os::windows::ffi::OsStrExt;
@@ -110,9 +110,8 @@ fn symlink_junction_inner(original: &Path, dir: &fs::File, junction: &Path) -> i
         let mut i = 0;
         for c in iter {
             if i >= reparse_target_slice.len() {
-                return Err(io::Error::new(
+                return Err(io::Error::other(
                     // TODO: use io::ErrorKind::InvalidFilename when io_error_more is stabilized
-                    io::ErrorKind::Other,
                     "Input filename is too long",
                 ));
             }

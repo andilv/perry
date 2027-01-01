@@ -86,6 +86,7 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     // (`crates/perry-runtime/src/string.rs:88`)
     module.declare_function("js_string_append", I64, &[I64, I64]);
     module.declare_function("js_string_append_known_heap", I64, &[I64, I64]);
+    module.declare_function("js_string_append_short", I64, &[I64, I64]);
 
     // String methods (Phase B.12).
     // All take/return raw i64 string handles. Length args are i32.
@@ -312,7 +313,6 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     module.declare_function("js_array_map_discard", VOID, &[I64, I64]);
     module.declare_function("js_array_filter", I64, &[I64, I64]);
     module.declare_function("js_array_concat", I64, &[I64, I64]);
-    module.declare_function("js_array_concat_new", I64, &[I64, I64]);
     module.declare_function("js_error_new", I64, &[]);
     module.declare_function("js_error_new_with_message", I64, &[I64]);
     module.declare_function("js_error_new_from_value", I64, &[DOUBLE]);
@@ -385,11 +385,9 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     module.declare_function("js_object_keys_value", I64, &[DOUBLE]);
     module.declare_function("js_for_in_keys_value", I64, &[DOUBLE]);
     module.declare_function("js_for_in_begin", I64, &[DOUBLE, PTR, PTR, PTR]);
-    module.declare_function("js_for_in_loop_fact", I64, &[DOUBLE, I64]);
     module.declare_function("js_for_in_key_live", DOUBLE, &[DOUBLE, DOUBLE, DOUBLE, I64]);
     module.declare_function("js_is_finite", DOUBLE, &[DOUBLE]);
-    module.declare_function("js_math_min_array", DOUBLE, &[I64]);
-    module.declare_function("js_math_max_array", DOUBLE, &[I64]);
+    module.declare_function("js_math_minmax_spread", DOUBLE, &[DOUBLE, I32]);
     module.declare_function("js_math_min_n", DOUBLE, &[PTR, I32]);
     module.declare_function("js_math_min_2", DOUBLE, &[DOUBLE, DOUBLE]);
     module.declare_function("js_math_min_3", DOUBLE, &[DOUBLE, DOUBLE, DOUBLE]);
@@ -474,7 +472,7 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
         &[DOUBLE, DOUBLE, I32, PTR, I32, PTR, I64, PTR],
     );
     module.declare_function("js_private_lexical_brand_capture", DOUBLE, &[DOUBLE, I32]);
-    module.declare_function("js_private_lexical_brand_push", DOUBLE, &[DOUBLE]);
+    module.declare_function("js_private_lexical_brand_push", DOUBLE, &[DOUBLE, DOUBLE]);
     module.declare_function("js_private_lexical_brand_pop", DOUBLE, &[]);
     module.declare_function("js_private_brand_add", DOUBLE, &[DOUBLE, I32]);
     module.declare_function(
@@ -533,7 +531,6 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     // fs.statSync(path) — returns a NaN-boxed object with isFile/isDirectory/size fields.
     module.declare_function("js_fs_stat_sync", DOUBLE, &[DOUBLE]);
     module.declare_function("js_fs_stat_sync_options", DOUBLE, &[DOUBLE, DOUBLE]);
-    module.declare_function("js_fs_lstat_sync", DOUBLE, &[DOUBLE]);
     module.declare_function("js_fs_lstat_sync_options", DOUBLE, &[DOUBLE, DOUBLE]);
     // fs.renameSync(from, to) — returns i32 status.
     module.declare_function("js_fs_rename_sync", I32, &[DOUBLE, DOUBLE]);
@@ -561,10 +558,8 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     module.declare_function("js_fs_to_unix_timestamp", DOUBLE, &[DOUBLE]);
     module.declare_function("js_fs_readv_sync", DOUBLE, &[DOUBLE, DOUBLE, DOUBLE]);
     module.declare_function("js_fs_writev_sync", DOUBLE, &[DOUBLE, DOUBLE, DOUBLE]);
-    module.declare_function("js_fs_statfs_sync", DOUBLE, &[DOUBLE]);
     module.declare_function("js_fs_statfs_sync_options", DOUBLE, &[DOUBLE, DOUBLE]);
     module.declare_function("js_fs_opendir_sync", DOUBLE, &[DOUBLE, DOUBLE]);
-    module.declare_function("js_fs_glob_sync", DOUBLE, &[DOUBLE]);
     module.declare_function("js_fs_glob_sync_options", DOUBLE, &[DOUBLE, DOUBLE]);
     module.declare_function("js_fs_link_sync", I32, &[DOUBLE, DOUBLE]);
     module.declare_function("js_fs_symlink_sync", I32, &[DOUBLE, DOUBLE]);
@@ -573,8 +568,6 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
         DOUBLE,
         &[DOUBLE, DOUBLE, DOUBLE, DOUBLE],
     );
-    module.declare_function("js_fs_readlink_sync", I64, &[DOUBLE]);
-    module.declare_function("js_fs_readlink_sync_options", I64, &[DOUBLE, DOUBLE]);
     module.declare_function("js_fs_readlink_dispatch", DOUBLE, &[DOUBLE, DOUBLE]);
     module.declare_function("js_fs_open_sync", DOUBLE, &[DOUBLE, DOUBLE, DOUBLE]);
     module.declare_function("js_fs_close_sync", I32, &[DOUBLE]);
@@ -733,6 +726,8 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     // SHORT_STRING_TAG value is decoded by tag instead of being mask-cast into
     // a bogus pointer (which segfaulted on `(a + b)[0]`).
     module.declare_function("js_string_index_get_boxed", DOUBLE, &[DOUBLE, DOUBLE]);
+    // The same read for a key proven a Number, which names no method.
+    module.declare_function("js_string_index_get_number", DOUBLE, &[DOUBLE, DOUBLE]);
     // #2787: NaN-safe JS index coercion (undefined/NaN -> 0, trunc, clamp) for
     // the char-access methods, replacing a raw `fptosi` that is UB on a NaN.
     module.declare_function("js_string_index_to_i32", I32, &[DOUBLE]);
@@ -780,6 +775,7 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     module.declare_function("perry_wpfacts_check_call", PTR, &[DOUBLE, I64, I64]);
     module.declare_function("perry_wpfacts_check_call_miss", I32, &[PTR, I64]);
     module.declare_function("perry_wpfacts_check_miss", I32, &[DOUBLE, I64]);
+    module.declare_function("perry_wpfacts_is_class_object", I32, &[DOUBLE, I32]);
     if crate::verify_facts::dce_enabled() {
         module.declare_function("llvm.trap", crate::types::VOID, &[]);
     }
@@ -838,6 +834,16 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
         // VR-4b: the receiver of a record-array intrinsic.
         module.declare_function("perry_verify_facts_record_array", I32, &[DOUBLE, I64, I64]);
         module.declare_function("perry_verify_facts_entry", crate::types::VOID, &[I64, I64]);
+        module.declare_function(
+            "perry_verify_facts_value",
+            crate::types::VOID,
+            &[DOUBLE, I64, I64, I64],
+        );
+        module.declare_function(
+            "perry_verify_facts_builtin_member",
+            crate::types::VOID,
+            &[DOUBLE, I64, crate::types::PTR, I64, I64, I64],
+        );
         // VFPROM1: a native `promise<T>` result and its payload kind.
         module.declare_function(
             "perry_verify_facts_native_promise",
@@ -988,7 +994,11 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     module.declare_function("js_util_debuglog", DOUBLE, &[DOUBLE, DOUBLE]);
     module.declare_function("js_util_diff", DOUBLE, &[DOUBLE, DOUBLE]);
     module.declare_function("js_util_inherits", DOUBLE, &[DOUBLE, DOUBLE]);
-    module.declare_function("js_util_is_deep_strict_equal", DOUBLE, &[DOUBLE, DOUBLE]);
+    module.declare_function(
+        "js_util_is_deep_strict_equal",
+        DOUBLE,
+        &[DOUBLE, DOUBLE, DOUBLE],
+    );
     module.declare_function("js_util_strip_vt_control_characters", DOUBLE, &[DOUBLE]);
     module.declare_function("js_util_style_text", DOUBLE, &[DOUBLE, DOUBLE, DOUBLE]);
     module.declare_function("js_util_get_call_sites", DOUBLE, &[DOUBLE, DOUBLE]);
@@ -1053,6 +1063,35 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     // #6386: direct DataView accessor entries for statically-typed receivers
     // (kind codes = `DataViewKind` repr(i32) discriminants; trailing i32 is
     // the source-level argc, forwarded for the generic-dispatch fallback).
+    module.declare_function("js_buffer_numeric_plain", I32, &[DOUBLE]);
+    module.declare_function("js_buffer_read_direct", DOUBLE, &[DOUBLE, DOUBLE, I32]);
+    module.declare_function("js_buffer_read_big_direct", DOUBLE, &[DOUBLE, DOUBLE, I32]);
+    module.declare_function(
+        "js_buffer_write_big_direct",
+        DOUBLE,
+        &[DOUBLE, DOUBLE, DOUBLE, I32],
+    );
+    module.declare_function(
+        "js_buffer_text_direct",
+        DOUBLE,
+        &[DOUBLE, DOUBLE, DOUBLE, DOUBLE, I32],
+    );
+    module.declare_function("js_buffer_view_direct", DOUBLE, &[DOUBLE, DOUBLE, DOUBLE]);
+    module.declare_function(
+        "js_buffer_member_builtin",
+        DOUBLE,
+        &[DOUBLE, DOUBLE, DOUBLE, DOUBLE, I32, I32],
+    );
+    module.declare_function(
+        "js_buffer_write_direct",
+        DOUBLE,
+        &[DOUBLE, DOUBLE, DOUBLE, I32],
+    );
+    module.declare_function(
+        "js_buffer_numeric_builtin",
+        DOUBLE,
+        &[DOUBLE, DOUBLE, DOUBLE, I32],
+    );
     module.declare_function(
         "js_data_view_get_direct",
         DOUBLE,
@@ -1118,7 +1157,6 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     module.declare_function("js_v8_is_building_snapshot", DOUBLE, &[]);
     module.declare_function("js_v8_namespace", DOUBLE, &[PTR, I64]);
     module.declare_function("js_v8_throw_not_building_snapshot", DOUBLE, &[]);
-    module.declare_function("js_v8_promise_hook_register", DOUBLE, &[]);
     module.declare_function("js_v8_promise_hooks_on_init", DOUBLE, &[DOUBLE]);
     module.declare_function("js_v8_promise_hooks_on_before", DOUBLE, &[DOUBLE]);
     module.declare_function("js_v8_promise_hooks_on_after", DOUBLE, &[DOUBLE]);
@@ -1185,6 +1223,7 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
         VOID,
         &[],
     );
+    module.declare_function("js_gc_native_entry", VOID, &[]);
     module.declare_function("js_process_remove_listener", DOUBLE, &[I64, I64]);
     module.declare_function("js_process_off", DOUBLE, &[I64, I64]);
     module.declare_function("js_process_remove_all_listeners", DOUBLE, &[I64]);
@@ -1303,6 +1342,8 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
         DOUBLE,
         &[DOUBLE, DOUBLE, DOUBLE, PTR, I32],
     );
+    // R-ARGV: a body that holds its arguments by value.
+    module.declare_function("js_arguments_bundle_values", VOID, &[DOUBLE, I32, PTR]);
     module.declare_function("js_array_like_to_array", I64, &[DOUBLE]);
     module.declare_function("js_object_get_class_id", I32, &[I64]);
     module.declare_function("js_object_alloc_with_parent", I64, &[I32, I32, I32]);
@@ -1400,7 +1441,7 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     module.declare_function("js_create_family_contract_check", VOID, &[PTR, DOUBLE]);
     module.declare_function("js_shape_run_static_seed", VOID, &[]);
     // Inline bump-allocator state accessor + slow path. Ordinary allocation
-    // kernels cache `js_inline_arena_state` at function entry. Self-recursive
+    // kernels keep `js_pheap_states` for the activation. Self-recursive
     // allocators resolve it in a public wrapper and forward it as a hidden body
     // parameter. Both forms then read/write the bump-pointer state via fixed
     // GEPs (data=0, offset=8, size=16). When the bump check fails, codegen calls
@@ -1420,6 +1461,10 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
             "initialexec",
         );
         module.declare_function("js_inline_arena_slow_alloc", PTR, &[PTR, I64, I64]);
+        // The page heap's class states and their refill entry.
+        module.add_external_tls_global("PERRY_PHEAP_STATES", "[62 x [8 x i64]]", "initialexec");
+        module.declare_function("js_pheap_refill", VOID, &[PTR]);
+        module.declare_function("js_pheap_states", PTR, &[]);
     }
     module.declare_function("js_object_delete_field", I32, &[I64, I64]);
     // Primitive-safe `delete` wrappers: take the RAW NaN-boxed receiver (DOUBLE)
@@ -1510,14 +1555,6 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     // #6075: current index of a key/value (or -1) for the delete-safe for-of
     // fast path. Takes the NaN-boxed collection + key; strips internally.
     module.declare_function("js_map_find_key_index", DOUBLE, &[DOUBLE, DOUBLE]);
-    module.declare_function("js_set_find_value_index", DOUBLE, &[DOUBLE, DOUBLE]);
-    // The delete-safe for-of cursor: (NaN-boxed collection, cursor, epoch) →
-    // next live raw index or -1, and the collection's compaction epoch the
-    // loop stores after each step. See perry-hir `map_set_delete_safe_for_of`.
-    module.declare_function("js_map_cursor_next", DOUBLE, &[DOUBLE, DOUBLE, DOUBLE]);
-    module.declare_function("js_map_compaction_epoch", DOUBLE, &[DOUBLE]);
-    module.declare_function("js_set_cursor_next", DOUBLE, &[DOUBLE, DOUBLE, DOUBLE]);
-    module.declare_function("js_set_compaction_epoch", DOUBLE, &[DOUBLE]);
     // Map/Set forEach: (collection_ptr, callback_nanboxed_f64, thisArg_f64) -> void (#2830)
     module.declare_function("js_map_foreach", VOID, &[I64, DOUBLE, DOUBLE]);
     module.declare_function("js_set_foreach", VOID, &[I64, DOUBLE, DOUBLE]);
@@ -1543,7 +1580,7 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     module.declare_function(
         "js_array_splice_values",
         I64,
-        &[I64, DOUBLE, DOUBLE, PTR, I32, PTR],
+        &[DOUBLE, DOUBLE, DOUBLE, PTR, I32, PTR],
     );
     module.declare_function("js_parse_int", DOUBLE, &[I64, DOUBLE]);
     module.declare_function("js_parse_int_value", DOUBLE, &[DOUBLE, DOUBLE]);
@@ -1600,6 +1637,7 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     // RegExp.escape(str) — #2899. Takes/returns NaN-boxed f64 (string).
     module.declare_function("js_regexp_escape", DOUBLE, &[DOUBLE]);
     module.declare_function("js_get_string_pointer_unified", I64, &[DOUBLE]);
+    module.declare_function("js_string_lend_pointer", I64, &[DOUBLE]);
     module.declare_function("js_ffi_arg_ptr", I64, &[DOUBLE]);
     // Strict-equality (`===`) compare for switch case dispatch.
     module.declare_function("js_switch_strict_equals", I32, &[DOUBLE, DOUBLE]);
@@ -1761,8 +1799,15 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
         DOUBLE,
         &[DOUBLE, I32, I32],
     );
+    module.declare_function(
+        "js_class_method_entry_enter_captures",
+        I64,
+        &[I32, I64, I64, I32],
+    );
+    module.declare_function("js_borrowed_method_reads", I32, &[I32, DOUBLE]);
+    module.declare_function("js_borrowed_method_capture", DOUBLE, &[I32, I32]);
     // `super(...spread)` — dynamic-arity ancestor ctor invocation on `this`.
-    module.declare_function("js_super_construct_apply", VOID, &[I32, DOUBLE, DOUBLE]);
+    module.declare_function("js_super_construct_apply", DOUBLE, &[I32, DOUBLE, DOUBLE]);
     // `super.method(...)` on a class with a runtime-registered (dynamic) parent
     // — resolve the method from the registered parent chain and call on `this`.
     module.declare_function(
@@ -1787,7 +1832,6 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
         DOUBLE,
         &[I32, DOUBLE, DOUBLE, DOUBLE],
     );
-    module.declare_function("js_array_push_spread_any", I64, &[I64, DOUBLE]);
     // Retain the legacy registration ABI. New assignments use ordinary
     // PutValue and synchronize function metadata only from the stored value.
     module.declare_function("js_set_function_prototype", I32, &[DOUBLE, DOUBLE]);
@@ -1828,6 +1872,8 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     );
     module.declare_function("js_function_ctor_from_strings", DOUBLE, &[PTR, I64]);
     module.declare_function("js_eval_in_scope", DOUBLE, &[DOUBLE; 6]);
+    module.declare_function("js_text_mark", DOUBLE, &[DOUBLE; 2]);
+    module.declare_function("js_text_rule_install", VOID, &[PTR, I64]);
     // `new <callee>(...spread)` — codegen folds every argument (regular +
     // spread-expanded) into one JS array and hands it here; the runtime
     // materialises a flat buffer and forwards to `js_new_function_construct`.
@@ -1875,8 +1921,7 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     // #11826: module-level TDZ checks (`expr/tdz_module_check.rs`).
     module.declare_function("js_throw_reference_error_tdz", DOUBLE, &[DOUBLE]);
     // with-statement implicit-global sentinel (HOLE) helpers.
-    module.declare_function("js_with_implicit_unset", DOUBLE, &[]);
-    module.declare_function("js_with_implicit_read", DOUBLE, &[DOUBLE, DOUBLE]);
+    module.declare_function("js_with_env_set", DOUBLE, &[DOUBLE, DOUBLE, DOUBLE, DOUBLE]);
     // Iterator-protocol result validation (for-of lazy loop).
     module.declare_function("js_iterator_result_validate", DOUBLE, &[DOUBLE]);
     module.declare_function("js_for_of_next", DOUBLE, &[DOUBLE]);
@@ -1895,7 +1940,6 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     // Ambient `require` for compiled external / compilePackages modules (#5373):
     // bind a bare `require` to a createRequire-backed closure instead of throwing
     // ReferenceError. Takes no base; returns the require closure value.
-    module.declare_function("js_module_ambient_require", DOUBLE, &[]);
     // #5389 Tier 2: synchronous ambient require(spec) resolution — the codegen
     // fallthrough when a computed require() didn't const-fold to a compiled target.
     module.declare_function("js_module_ambient_require_apply", DOUBLE, &[DOUBLE]);
@@ -1913,9 +1957,19 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     // module, in a program that cannot register loader hooks: rejects with
     // `ERR_MODULE_NOT_FOUND`, names no builtin.
     module.declare_function("js_module_dynamic_import_not_found", DOUBLE, &[DOUBLE]);
+    // The match arm of a resolved `import()` without top-level await: the
+    // target's `__init` and namespace global, as addresses.
+    module.declare_function("js_module_dynamic_import_evaluate", DOUBLE, &[I64, I64]);
     // #13488: a resolved `import()` site validates its options first; `0`
     // or the rejected promise the call evaluates to.
     module.declare_function("js_module_dynamic_import_check_options", I64, &[DOUBLE]);
+    // Whether a run-time specifier is the path, or the `file:` URL, of a
+    // compiled file.
+    module.declare_function(
+        "js_module_dynamic_import_names_file",
+        I32,
+        &[DOUBLE, DOUBLE],
+    );
     module.declare_function(
         "js_module_dynamic_import_deferred",
         DOUBLE,
@@ -1939,6 +1993,7 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
         &[DOUBLE, DOUBLE],
     );
     module.declare_function("js_throw_reference_error_this_before_super", DOUBLE, &[]);
+    module.declare_function("js_throw_reference_error_super_called_twice", DOUBLE, &[]);
     module.declare_function("js_throw_reference_error_super_delete", DOUBLE, &[]);
     module.declare_function(
         "js_throw_reference_error_unresolved_assignment",
@@ -1970,6 +2025,7 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     // Universal `.toString(encoding)` dispatch — branches on
     // is_registered_buffer at runtime, falls back to js_jsvalue_to_string.
     module.declare_function("js_value_to_string_with_encoding", I64, &[DOUBLE, I32]);
+    module.declare_function("js_builtin_to_string_arg", DOUBLE, &[DOUBLE, DOUBLE]);
     // Buffer-encoding OR number/bigint-radix dispatch (#2864): the string arg
     // is ambiguous, so pass both the pre-parsed encoding tag and the raw arg.
     module.declare_function(
@@ -1993,11 +2049,8 @@ pub fn declare_phase_b_strings(module: &mut LlModule) {
     module.declare_function("js_path_win32_format", I64, &[DOUBLE]);
     module.declare_function("js_path_win32_relative", I64, &[I64, I64]);
     module.declare_function("js_path_win32_relative_checked", I64, &[DOUBLE, DOUBLE]);
-    module.declare_function("js_path_win32_to_namespaced_path", I64, &[I64]);
     module.declare_function("js_path_win32_to_namespaced_path_value", DOUBLE, &[DOUBLE]);
     module.declare_function("js_path_win32_matches_glob", I32, &[I64, I64]);
-    module.declare_function("js_path_win32_sep_get", I64, &[]);
-    module.declare_function("js_path_win32_delimiter_get", I64, &[]);
     module.declare_function("js_path_dirname", I64, &[I64]);
     module.declare_function("js_path_relative", I64, &[I64, I64]);
     module.declare_function("js_path_relative_checked", I64, &[DOUBLE, DOUBLE]);

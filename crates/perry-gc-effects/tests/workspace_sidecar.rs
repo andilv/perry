@@ -13,7 +13,7 @@
 //! When a fact goes red, `perry-gc-effects why --archive <runtime.a>
 //! --archive <stdlib.a> <symbol>` prints what now taints it.
 
-use perry_gc_effects::sidecar::{archive_key, combination_name, Sidecar};
+use perry_gc_effects::sidecar::{Sidecar, archive_key, combination_name};
 use perry_gc_effects::{Class, Table};
 use std::path::{Path, PathBuf};
 
@@ -153,6 +153,8 @@ const PINNED_LEAF: &[&str] = &[
     // A family run's admission walk reads prototypes and atoms only; each
     // realm slot it touches resolves through its own storage.
     "perry_family_run_admits",
+    // A store site's hole fill: the same reads for one key.
+    "perry_hole_fill_admits",
 ];
 
 /// The store barriers and notes codegen emits beside every pointer store and
@@ -323,7 +325,7 @@ fn leaf_box_and_closure_helpers_are_in_the_checker_authority() {
     let t = table();
     let py_path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../scripts/gc_root_dominance_check.py"
+        "/../../scripts/gc/gc_root_dominance_check.py"
     );
     let py_src = std::fs::read_to_string(py_path).expect("read gc_root_dominance_check.py");
     let noncollecting = extract_python_set(&py_src, "NONCOLLECTING");
@@ -458,7 +460,7 @@ fn quoted_literals(s: &str) -> Vec<&str> {
 fn literal_layout_birth_keeps_generic_registration_effect() {
     let t = table();
     let name = "perry_alloc_literal_layout";
-    assert!(t.get(name).is_some(), "the new ABI entry must be present");
+    assert!(t.contains_key(name), "the new ABI entry must be present");
     assert_eq!(class(&t, name), Class::Reenters);
     assert!(throws(&t, name));
 }

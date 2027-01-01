@@ -2,6 +2,8 @@
 //! The receiver word proves the response layout; the attached payload proves
 //! the native owner. Other receivers keep the ordinary method dispatch.
 use super::handle_dispatch::*;
+use super::http2_server::compat_response::closed_response;
+use super::response::checked_chunk;
 use super::types::TAG_UNDEFINED;
 use perry_ffi::TransientRootScope;
 use perry_ffi::{JsFunctionInfo, JsThis, RawClosureHeader};
@@ -35,11 +37,15 @@ macro_rules! method {
                 let handle = (this.as_f64().to_bits() & super::types::PTR_MASK) as i64;
                 if len.checked_sub($min).is_none()
                     || js_node_http_response_layout_receiver(this.as_f64()) == 0
-                    || !super::response_payload::is_response(handle)
-                    || ($server_only
-                        && !super::response_lean::is_lean(handle)
-                        && super::response::response_state(handle)
-                            .is_some_and(|s| s.outgoing_message_only))
+                {
+                    return js_node_http_method_fallback(c, this, a, b, d);
+                }
+                // Only native responses can be standalone OutgoingMessages.
+                if !super::response_lean::is_lean(handle)
+                    && (!super::response_payload::has_native_response(handle)
+                        || ($server_only
+                            && super::response::response_state(handle)
+                                .is_some_and(|s| s.outgoing_message_only)))
                 {
                     return js_node_http_method_fallback(c, this, a, b, d);
                 }
@@ -50,7 +56,7 @@ macro_rules! method {
 }
 method!(set_header_body, set_header, 1, false);
 #[rustfmt::skip] perry_ffi::realm_decl! { info perry_ffi::fn_info!(export static SET_HEADER = crate::server::response_methods::set_header_body, 3; with_declared(3)); realm { "node:http.OutgoingMessage.prototype.setHeader", capture = property_key, constructible = true, spec = {length = 2}, emit = metadata(realm_http_set_header_public); } }
-method!(write_head_body, write_head, 1, true);
+method!(write_head_body, write_head, 0, true);
 #[rustfmt::skip] perry_ffi::realm_decl! { info perry_ffi::fn_info!(export static WRITE_HEAD = crate::server::response_methods::write_head_body, 3; with_declared(3)); realm { "node:http.ServerResponse.prototype.writeHead", capture = property_key, constructible = true; } }
 method!(write_body, write, 1, false);
 #[rustfmt::skip] perry_ffi::realm_decl! { info perry_ffi::fn_info!(export static WRITE = crate::server::response_methods::write_body, 3; with_declared(3)); realm { "node:http.OutgoingMessage.prototype.write", capture = property_key, constructible = true; } }
@@ -84,7 +90,7 @@ pub(super) unsafe fn is_intrinsic_write_head(value: f64) -> bool {
             return false;
         }
         let closure = (value.to_bits() & super::types::PTR_MASK) as *const perry_ffi::ClosureHeader;
-        (*closure).info as usize == &WRITE_HEAD as *const JsFunctionInfo as usize
+        std::ptr::eq((*closure).info, &WRITE_HEAD)
     }
 }
 
@@ -206,27 +212,37 @@ pub(super) unsafe fn get_header_names(handle: i64, _args: &[f64]) -> f64 {
 pub(super) unsafe fn set_headers(handle: i64, args: &[f64]) -> f64 {
     let response_scope = TransientRootScope::enter();
     let response_root = response_scope.root_addr(handle);
-    super::response::js_node_http_res_set_headers(response_root.get(), args[0]);
+    let headers = args.first().copied();
+    super::response::js_node_http_res_set_headers(
+        response_root.get(),
+        headers.unwrap_or(f64::from_bits(TAG_UNDEFINED)),
+    );
     handle_to_pointer_f64(response_root.get())
 }
 
-pub(super) unsafe fn flush_headers(handle: i64, _args: &[f64]) -> f64 {
+pub(super) unsafe fn flush_headers(handle: i64, args: &[f64]) -> f64 {
+    if let Some(answer) = closed_response(handle, "flushHeaders", args) {
+        return answer;
+    }
     super::response::js_node_http_res_flush_headers(handle);
     f64::from_bits(TAG_UNDEFINED)
 }
 
-pub(super) unsafe fn write_head(handle: i64, args: &[f64]) -> f64 {
+pub(crate) unsafe fn write_head(handle: i64, args: &[f64]) -> f64 {
     unsafe {
-        let response_scope = TransientRootScope::enter();
-        let response_root = response_scope.root_addr(handle);
-
-        super::response::js_node_http_res_write_head(
-            response_root.get(),
-            number_arg(Some(args[0]), 200.0),
+        if let Some(answer) = closed_response(handle, "writeHead", args) {
+            return answer;
+        }
+        // Both paths return the live receiver after any allocating header work.
+        let response = super::response::js_node_http_res_write_head(
+            handle,
+            args.first()
+                .copied()
+                .unwrap_or(f64::from_bits(TAG_UNDEFINED)),
             raw_arg(args.get(1).copied()),
             raw_arg(args.get(2).copied()),
         );
-        handle_to_pointer_f64(response_root.get())
+        handle_to_pointer_f64(response)
     }
 }
 
@@ -236,26 +252,39 @@ pub(super) unsafe fn write(handle: i64, args: &[f64]) -> f64 {
 
     // `write(chunk[, encoding][, callback])` — the callback is the
     // last closure-valued arg (#4904).
-    let cb = args[1..]
+    let cb = args
+        .get(1..)
+        .unwrap_or(&[])
         .iter()
         .rev()
         .map(|a| closure_arg(Some(*a)))
         .find(|c| *c != 0)
         .unwrap_or(0);
+    let cb = response_scope.root_addr(cb);
+    if let Some(answer) = closed_response(handle, "write", args) {
+        return answer;
+    }
+    let undef = f64::from_bits(TAG_UNDEFINED);
+    let encoding = args.get(1).copied().unwrap_or(undef);
+    let chunk = args.first().copied().unwrap_or(undef);
+    let chunk = checked_chunk(response_root.get(), chunk, encoding, false);
     if let Some(encoding) = args.get(1) {
         crate::server::response_cork::throw_unknown_chunked_encoding(
             response_root.get(),
-            args[0],
+            chunk,
             encoding.to_bits() as i64,
         );
     }
-    bool_value(
-        crate::server::response::js_node_http_res_write_with_cb(response_root.get(), args[0], cb)
-            != 0,
-    )
+    let below_hwm = crate::server::response::js_node_http_res_write_with_cb(
+        response_root.get(),
+        chunk,
+        cb.get(),
+    ) != 0;
+    crate::server::response::queue_compat_callbacks(response_root.get());
+    bool_value(below_hwm)
 }
 
-pub(super) unsafe fn end(handle: i64, args: &[f64]) -> f64 {
+pub(crate) unsafe fn end(handle: i64, args: &[f64]) -> f64 {
     unsafe {
         let response_scope = TransientRootScope::enter();
         let response_root = response_scope.root_addr(handle);
@@ -278,7 +307,20 @@ pub(super) unsafe fn end(handle: i64, args: &[f64]) -> f64 {
                 .unwrap_or(0);
             (first, cb)
         };
-        crate::server::response_end::js_node_http_res_end_with_cb(response_root.get(), chunk, cb);
+        let cb = response_scope.root_addr(cb);
+        if let Some(answer) = closed_response(handle, "end", args) {
+            return answer;
+        }
+        let encoding = args.get(1).copied().unwrap_or(undef);
+        if crate::server::response_lean::end(response_root.get(), chunk, encoding, cb.get()) {
+            return handle_to_pointer_f64(response_root.get());
+        }
+        let chunk = checked_chunk(response_root.get(), chunk, encoding, true);
+        crate::server::response_end::js_node_http_res_end_with_cb(
+            response_root.get(),
+            chunk,
+            cb.get(),
+        );
         handle_to_pointer_f64(response_root.get())
     }
 }

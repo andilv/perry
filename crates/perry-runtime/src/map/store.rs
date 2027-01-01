@@ -5,7 +5,7 @@
 //! buffers in the copying minor (`arena/owned_stores.rs`), an older one in the
 //! ordinary sweep through its finalize hook.
 use super::*;
-use crate::fast_hash::{new_ptr_hash_map, PtrHashMap};
+use crate::fast_hash::{PtrHashMap, new_ptr_hash_map};
 
 #[repr(C)]
 pub(crate) struct MapStore {
@@ -98,6 +98,7 @@ pub(crate) const fn snap_native_index_range() -> (usize, usize) {
 /// anything unrooted is live; a growing caller keeps its receiver and values in
 /// roots and holds a no-move scope until the new store is linked.
 pub(super) unsafe fn alloc_store(capacity: usize) -> *mut MapStore {
+    crate::collection_hook_slots::map_is_born();
     alloc_store_in::<false>(capacity)
 }
 
@@ -131,23 +132,6 @@ pub(super) unsafe fn alloc_store_in<const OLD: bool>(capacity: usize) -> *mut Ma
     std::ptr::write(store, MapStore::new(entries, capacity));
     std::ptr::write_bytes(entries, 0, capacity * 2);
     store
-}
-
-/// Move hook: the copy owns the native indexes now. Its entries alias points
-/// at its own inline payload, and the abandoned original holds no buffer a
-/// later sweep or exit walk could release a second time. The forwarding word
-/// covers payload bytes 0..8 only (the reserved receiver word).
-pub(crate) unsafe fn owned_store_moved_for_gc(old_user: usize, new_user: usize) {
-    if old_user == new_user {
-        return;
-    }
-    let new = new_user as *mut MapStore;
-    if !(*new).entries.is_null() {
-        (*new).entries = (new_user + std::mem::size_of::<MapStore>()) as *mut f64;
-    }
-    // GC_STORE_AUDIT(POINTER_FREE): ownership moved to the copy.
-    (*(old_user as *mut MapStore)).entries = ptr::null_mut();
-    crate::arena::note_owned_store_copied(new_user);
 }
 
 /// The header's entries alias names its store's inline payload; refreshed by
@@ -186,111 +170,6 @@ pub(crate) unsafe fn finalize_owned_store(store: *mut u8, accounting: bool) {
     store.used = 0;
 }
 
-/// Most content hashes have exactly one entry: store its offset inline.
-/// Allocate collision vectors only for actual collisions, never per key.
-#[derive(Default)]
-pub(super) struct StringIndex {
-    first: PtrHashMap<u64, u32>,
-    collisions: PtrHashMap<u64, Vec<u32>>,
-}
-
-impl StringIndex {
-    pub(super) fn byte_len(&self) -> usize {
-        hash_index_bytes(&self.first)
-            + hash_index_bytes(&self.collisions)
-            + self
-                .collisions
-                .values()
-                .map(|rest| rest.capacity() * std::mem::size_of::<u32>())
-                .sum::<usize>()
-    }
-
-    pub(super) fn insert(&mut self, hash: u64, index: u32) {
-        let before = hash_index_bytes(&self.first) + hash_index_bytes(&self.collisions);
-        let mut vector_growth = 0;
-        match self.first.entry(hash) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(index);
-            }
-            std::collections::hash_map::Entry::Occupied(_) => {
-                let rest = self.collisions.entry(hash).or_default();
-                let capacity = rest.capacity();
-                rest.push(index);
-                vector_growth = (rest.capacity() - capacity) * std::mem::size_of::<u32>();
-            }
-        }
-        note_index_bytes_changed(
-            before,
-            hash_index_bytes(&self.first) + hash_index_bytes(&self.collisions) + vector_growth,
-        );
-    }
-
-    /// Check the inline candidate before consulting overflow. The predicate
-    /// compares the authoritative entry, so hash collisions remain exact.
-    #[inline]
-    pub(super) fn find(&self, hash: u64, matches: impl Fn(u32) -> bool) -> Option<u32> {
-        let first = *self.first.get(&hash)?;
-        if matches(first) {
-            return Some(first);
-        }
-        self.collisions
-            .get(&hash)?
-            .iter()
-            .copied()
-            .find(|&i| matches(i))
-    }
-
-    pub(super) fn candidates(&self, hash: u64) -> impl Iterator<Item = u32> + '_ {
-        self.first
-            .get(&hash)
-            .copied()
-            .into_iter()
-            // Most hashes have one candidate. Probe overflow only if the
-            // caller consumes past it, after checking authoritative key bytes.
-            .chain(
-                std::iter::once_with(move || self.collisions.get(&hash))
-                    .flatten()
-                    .flatten()
-                    .copied(),
-            )
-    }
-
-    pub(super) fn remove(&mut self, hash: u64, index: u32) {
-        let before = hash_index_bytes(&self.first)
-            + hash_index_bytes(&self.collisions)
-            + self
-                .collisions
-                .get(&hash)
-                .map_or(0, |rest| rest.capacity() * std::mem::size_of::<u32>());
-        if self.first.get(&hash) == Some(&index) {
-            if let Some(replacement) = self.collisions.get_mut(&hash).and_then(Vec::pop) {
-                self.first.insert(hash, replacement);
-            } else {
-                self.first.remove(&hash);
-            }
-        } else if let Some(rest) = self.collisions.get_mut(&hash) {
-            rest.retain(|&candidate| candidate != index);
-        }
-        if self.collisions.get(&hash).is_some_and(Vec::is_empty) {
-            self.collisions.remove(&hash);
-        }
-        let after = hash_index_bytes(&self.first)
-            + hash_index_bytes(&self.collisions)
-            + self
-                .collisions
-                .get(&hash)
-                .map_or(0, |rest| rest.capacity() * std::mem::size_of::<u32>());
-        note_index_bytes_changed(before, after);
-    }
-
-    pub(super) fn clear(&mut self) {
-        let before = self.byte_len();
-        self.first.clear();
-        self.collisions.clear();
-        note_index_bytes_changed(before, self.byte_len());
-    }
-}
-
 /// Brand checks accept only an allocation-authored Map start, then its type.
 /// Range membership precedes every dereference, including for garbage inputs.
 pub(super) fn is_live_map(addr: usize) -> bool {
@@ -309,7 +188,7 @@ pub(super) fn is_live_map(addr: usize) -> bool {
 
 #[cfg(test)]
 pub(crate) unsafe fn finalize_map_side_allocation_for_gc(map: *mut MapHeader) {
-    let store = std::mem::replace(&mut (*map).store, ptr::null_mut());
+    let store = std::mem::take(&mut (*map).store);
     if !store.is_null() {
         finalize_owned_store(store.cast(), true);
     }
@@ -318,28 +197,6 @@ pub(crate) unsafe fn finalize_map_side_allocation_for_gc(map: *mut MapHeader) {
     (*map).capacity = 0;
     (*map).size = 0;
     (*map).used = 0;
-}
-
-pub(crate) fn map_header_moved_for_gc(old_addr: usize, new_addr: usize) {
-    if old_addr == 0 || new_addr == 0 || old_addr == new_addr {
-        return;
-    }
-    // The store is its own GC allocation: only the live header's ordinary
-    // edge owns it. Clearing these aliases on the forwarding source avoids
-    // stale fixture reads; no header is responsible for freeing the store.
-    unsafe {
-        let old = old_addr as *mut MapHeader;
-        // GC_STORE_AUDIT(POINTER_FREE): retired forwarding source aliases.
-        (*old).store = ptr::null_mut();
-        (*old).entries = ptr::null_mut();
-    }
-    MAP_FOREACH_STACK.with(|stack| {
-        for addr in stack.borrow_mut().iter_mut() {
-            if *addr == old_addr {
-                *addr = new_addr;
-            }
-        }
-    });
 }
 
 #[cfg(test)]
@@ -426,9 +283,13 @@ pub(crate) const fn image_form() -> ImageForm {
 }
 
 /// Whether the store's indexes are all rebuildable from its entries: string and
-/// number keys only (no pointer-key index, no array-key index, no compaction log).
+/// number keys only (no pointer key, no array-key index, no compaction log). The
+/// entries decide: a small map has no pointer-key index whatever its keys are.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 pub(crate) unsafe fn image_keys_derivable(store: *const MapStore) -> bool {
     let s = unsafe { &*store };
-    s.pointers.is_empty() && s.arrays.is_none() && s.compaction.is_none()
+    let key = |i: usize| unsafe { std::ptr::read(s.entries.add(i * 2)) }.to_bits();
+    s.arrays.is_none()
+        && s.compaction.is_none()
+        && !(0..s.used).any(|i| super::is_ptr_index_key(key(i)))
 }

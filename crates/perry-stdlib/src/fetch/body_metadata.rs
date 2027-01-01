@@ -18,6 +18,17 @@ pub(super) struct FormDataStore {
     pub(super) method_values: HashMap<&'static str, u64>,
 }
 
+impl FormDataStore {
+    /// The files the form names, as JS values.
+    pub(super) fn file_handles(&self) -> Vec<f64> {
+        let file = |entry: &(String, FormDataValue)| match entry.1 {
+            FormDataValue::File(id) => Some(handle_to_f64(id)),
+            FormDataValue::Text(_) => None,
+        };
+        self.entries.iter().filter_map(file).collect()
+    }
+}
+
 // A copied form gets its own bound methods when they are first read.
 impl Clone for FormDataStore {
     fn clone(&self) -> Self {
@@ -88,6 +99,9 @@ pub(super) fn is_registered_form_data(id: usize) -> bool {
 }
 
 pub(super) fn alloc_form_data(store: FormDataStore) -> usize {
+    // The store is native memory until it is registered: its files are pinned
+    // across the trace the id allocation may run.
+    let _files = lifecycle::pin_handles(&store.file_handles());
     let id = alloc_fetch_handle_id();
     FORM_DATA_REGISTRY.lock().unwrap().insert(id, store);
     id
@@ -174,6 +188,10 @@ fn file_last_modified_now() -> f64 {
 }
 
 unsafe fn form_data_entry_from_js(value: f64, filename: f64) -> FormDataValue {
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let filename = scope.root_nanbox_f64(filename);
+    let value = crate::fetch_blob::registry_blob(value);
+    let filename = filename.get_nanbox_f64();
     let value_id = handle_id(value);
     let blob = JSValue::from_bits(value.to_bits())
         .is_handle()
@@ -198,6 +216,14 @@ unsafe fn form_data_entry_from_js(value: f64, filename: f64) -> FormDataValue {
     FormDataValue::File(alloc_blob(blob))
 }
 
+/// Every line break of a name or text value is sent as CRLF.
+fn multipart_linefeeds(value: &str) -> String {
+    value
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\r\n")
+}
+
 fn multipart_quoted(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -212,25 +238,20 @@ fn multipart_quoted(value: &str) -> String {
 }
 
 pub(super) fn serialize_form_data(handle: usize) -> Option<(Vec<u8>, String)> {
-    static NEXT_BOUNDARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
     let entries = FORM_DATA_REGISTRY.lock().unwrap().get(&handle)?.clone();
-    let serial = NEXT_BOUNDARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let boundary = format!("----PerryFormDataBoundary{handle:012x}{serial:016x}");
+    // Random, because a value that names the boundary could forge a part.
+    let boundary = format!("----PerryFormDataBoundary{:032x}", rand::random::<u128>());
     let mut body = Vec::new();
 
     for (name, value) in entries.entries {
+        let name = multipart_quoted(&multipart_linefeeds(&name));
         body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
         match value {
             FormDataValue::Text(value) => {
                 body.extend_from_slice(
-                    format!(
-                        "Content-Disposition: form-data; name=\"{}\"\r\n\r\n",
-                        multipart_quoted(&name)
-                    )
-                    .as_bytes(),
+                    format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
                 );
-                body.extend_from_slice(value.as_bytes());
+                body.extend_from_slice(multipart_linefeeds(&value).as_bytes());
             }
             FormDataValue::File(blob_id) => {
                 let blob = BLOB_REGISTRY.lock().unwrap().get(&blob_id)?.clone();
@@ -242,8 +263,7 @@ pub(super) fn serialize_form_data(handle: usize) -> Option<(Vec<u8>, String)> {
                 };
                 body.extend_from_slice(
                     format!(
-                        "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {content_type}\r\n\r\n",
-                        multipart_quoted(&name),
+                        "Content-Disposition: form-data; name=\"{name}\"; filename=\"{}\"\r\nContent-Type: {content_type}\r\n\r\n",
                         multipart_quoted(filename),
                     )
                     .as_bytes(),
@@ -264,6 +284,10 @@ fn form_data_from_multipart(
     let parts = crate::multipart_parser::parse_multipart(body, content_type)
         .map_err(|_| FORM_DATA_PARSE_MESSAGE)?;
     let mut store = FormDataStore::default();
+    // Each file is a fresh id that only `store` names, and a body of thousands
+    // of files spans more than one handle trace.
+    let files = perry_runtime::gc::RuntimeHandleScope::new();
+    let mut held = perry_runtime::gc::RootedSlice::new();
     for part in parts {
         let value = if let Some(filename) = part.filename {
             let content_type = crate::fetch_blob::normalize_blob_type(
@@ -276,6 +300,7 @@ fn form_data_from_multipart(
                 file_name: Some(filename),
                 last_modified_ms: Some(file_last_modified_now()),
             });
+            held.push(files.root_nanbox_f64(handle_to_f64(file_id)));
             FormDataValue::File(file_id)
         } else {
             FormDataValue::Text(String::from_utf8_lossy(&part.data).into_owned())
@@ -357,7 +382,7 @@ pub(super) fn response_content_type(handle: f64) -> String {
         .unwrap_or_default()
 }
 
-fn request_content_type(handle: f64) -> String {
+pub(super) fn request_content_type(handle: f64) -> String {
     let id = handle_id(handle);
     REQUEST_REGISTRY
         .lock()
@@ -424,18 +449,13 @@ pub extern "C" fn js_response_static_error() -> f64 {
     handle_to_f64(id)
 }
 
-unsafe fn resolve_bytes_promise(promise: *mut perry_runtime::Promise, body: Vec<u8>) {
-    let value = super::body_read::body_bytes(body, perry_runtime::buffer::bytes::Brand::Uint8Array);
-    perry_runtime::js_promise_resolve(promise, value);
-}
-
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_response_bytes(handle: f64) -> *mut perry_runtime::Promise {
+pub(crate) unsafe extern "C" fn js_response_bytes(handle: f64) -> *mut perry_runtime::Promise {
     super::body_read::read(handle, super::body_read::Kind::Bytes)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_response_form_data(handle: f64) -> *mut perry_runtime::Promise {
+pub(crate) unsafe extern "C" fn js_response_form_data(handle: f64) -> *mut perry_runtime::Promise {
     super::body_read::read(handle, super::body_read::Kind::FormData)
 }
 
@@ -528,47 +548,18 @@ pub extern "C" fn js_request_get_signal(handle: f64) -> f64 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_request_blob(handle: f64) -> *mut perry_runtime::Promise {
-    let _fetch_roots = lifecycle::pin_handles(&[handle]);
-    let promise = perry_runtime::js_promise_new();
-    let content_type = request_content_type(handle);
-    match consume_request_body(handle) {
-        Ok(body) => {
-            let blob_id = alloc_blob(BlobData::blob(body, content_type));
-            perry_runtime::js_promise_resolve(promise, handle_to_f64(blob_id));
-        }
-        Err(err) => reject_request_body(promise, err),
-    }
-    promise
+pub(crate) unsafe extern "C" fn js_request_blob(handle: f64) -> *mut perry_runtime::Promise {
+    body_read::read_request(handle, body_read::Kind::Blob)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_request_bytes(handle: f64) -> *mut perry_runtime::Promise {
-    let _fetch_roots = lifecycle::pin_handles(&[handle]);
-    let promise = perry_runtime::js_promise_new();
-    match consume_request_body(handle) {
-        Ok(body) => resolve_bytes_promise(promise, body),
-        Err(err) => reject_request_body(promise, err),
-    }
-    promise
+pub(crate) unsafe extern "C" fn js_request_bytes(handle: f64) -> *mut perry_runtime::Promise {
+    body_read::read_request(handle, body_read::Kind::Bytes)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_request_form_data(handle: f64) -> *mut perry_runtime::Promise {
-    let _fetch_roots = lifecycle::pin_handles(&[handle]);
-    let promise = perry_runtime::js_promise_new();
-    let content_type = request_content_type(handle);
-    match consume_request_body(handle) {
-        Ok(body) => match form_data_from_body(&body, &content_type) {
-            Ok(form) => {
-                let form_id = alloc_form_data(form);
-                perry_runtime::js_promise_resolve(promise, handle_to_f64(form_id));
-            }
-            Err(message) => reject_fetch_type_error(promise, message),
-        },
-        Err(err) => reject_request_body(promise, err),
-    }
-    promise
+pub(crate) unsafe extern "C" fn js_request_form_data(handle: f64) -> *mut perry_runtime::Promise {
+    body_read::read_request(handle, body_read::Kind::FormData)
 }
 
 #[unsafe(no_mangle)]
@@ -577,7 +568,7 @@ pub extern "C" fn js_form_data_new() -> f64 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_form_data_append(
+pub(crate) unsafe extern "C" fn js_form_data_append(
     handle: f64,
     name: f64,
     value: f64,
@@ -598,7 +589,7 @@ pub unsafe extern "C" fn js_form_data_append(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_form_data_set(
+pub(crate) unsafe extern "C" fn js_form_data_set(
     handle: f64,
     name: f64,
     value: f64,
@@ -619,7 +610,7 @@ pub unsafe extern "C" fn js_form_data_set(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_form_data_delete(handle: f64, name: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_form_data_delete(handle: f64, name: f64) -> f64 {
     let _fetch_roots = lifecycle::pin_handles(&[handle, name]);
     let id = handle_id(handle);
     let name = form_data_value_string(name);
@@ -630,7 +621,7 @@ pub unsafe extern "C" fn js_form_data_delete(handle: f64, name: f64) -> f64 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_form_data_has(handle: f64, name: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_form_data_has(handle: f64, name: f64) -> f64 {
     let _fetch_roots = lifecycle::pin_handles(&[handle, name]);
     let id = handle_id(handle);
     let name = form_data_value_string(name);
@@ -644,7 +635,7 @@ pub unsafe extern "C" fn js_form_data_has(handle: f64, name: f64) -> f64 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_form_data_get(handle: f64, name: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_form_data_get(handle: f64, name: f64) -> f64 {
     let _fetch_roots = lifecycle::pin_handles(&[handle, name]);
     let id = handle_id(handle);
     let name = form_data_value_string(name);
@@ -665,7 +656,7 @@ fn nanbox_array_pointer(arr: *mut perry_runtime::ArrayHeader) -> f64 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_form_data_get_all(handle: f64, name: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_form_data_get_all(handle: f64, name: f64) -> f64 {
     let _fetch_roots = lifecycle::pin_handles(&[handle, name]);
     let id = handle_id(handle);
     let name = form_data_value_string(name);
@@ -676,6 +667,28 @@ pub unsafe extern "C" fn js_form_data_get_all(handle: f64, name: f64) -> f64 {
         .map(|form| form.get_all(&name))
         .unwrap_or_default();
     form_data_value_array(values)
+}
+
+/// The fields `util.inspect` prints: one per name, and an array for a name
+/// given more than once.
+pub(super) fn form_data_inspect_fields(handle: f64, emit: &mut dyn FnMut(&str, f64)) {
+    let _fetch_roots = lifecycle::pin_handles(&[handle]);
+    let mut fields: Vec<(String, Vec<FormDataValue>)> = Vec::new();
+    if let Some(form) = FORM_DATA_REGISTRY.lock().unwrap().get(&handle_id(handle)) {
+        for (name, value) in &form.entries {
+            match fields.iter_mut().find(|(given, _)| given == name) {
+                Some((_, values)) => values.push(value.clone()),
+                None => fields.push((name.clone(), vec![value.clone()])),
+            }
+        }
+    }
+    for (name, values) in fields {
+        let field = match values.as_slice() {
+            [value] => form_data_value_to_js(value),
+            _ => form_data_value_array(values),
+        };
+        emit(&name, field);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -714,7 +727,7 @@ pub extern "C" fn js_form_data_entries(handle: f64) -> f64 {
         );
         arr_handle.set_raw_mut_ptr(arr);
     }
-    nanbox_array_pointer(arr_handle.get_raw_mut_ptr())
+    perry_runtime::array::array_values_iter(nanbox_array_pointer(arr_handle.get_raw_mut_ptr()))
 }
 
 #[unsafe(no_mangle)]
@@ -727,7 +740,7 @@ pub extern "C" fn js_form_data_keys(handle: f64) -> f64 {
         .get(&id)
         .map(|form| form.entries.iter().map(|(k, _)| k.clone()).collect())
         .unwrap_or_default();
-    form_data_string_array(values)
+    perry_runtime::array::array_values_iter(form_data_string_array(values))
 }
 
 #[unsafe(no_mangle)]
@@ -740,7 +753,7 @@ pub extern "C" fn js_form_data_values(handle: f64) -> f64 {
         .get(&id)
         .map(|form| form.entries.iter().map(|(_, v)| v.clone()).collect())
         .unwrap_or_default();
-    form_data_value_array(values)
+    perry_runtime::array::array_values_iter(form_data_value_array(values))
 }
 
 #[unsafe(no_mangle)]
@@ -775,11 +788,11 @@ pub(super) fn form_data_for_each_with(handle: f64, form: f64, callback: f64, thi
     let this_arg = scope.root_nanbox_f64(this_arg);
     // A callback can delete entries and collect. Keep every File in this
     // native snapshot alive until its turn, even after the form drops it.
-    for (_, value) in &entries {
-        if let FormDataValue::File(id) = value {
-            let _ = scope.root_nanbox_f64(handle_to_f64(*id));
-        }
-    }
+    let _files =
+        perry_runtime::gc::PinnedValues::new(entries.iter().filter_map(|(_, value)| match value {
+            FormDataValue::File(id) => Some(handle_to_f64(*id)),
+            _ => None,
+        }));
     for (name, value) in entries {
         let inner = perry_runtime::gc::RuntimeHandleScope::new();
         let name_ptr = js_string_from_bytes(name.as_ptr(), name.len() as u32);
@@ -805,6 +818,15 @@ pub(super) fn form_data_for_each_with(handle: f64, form: f64, callback: f64, thi
 #[doc(hidden)]
 pub fn form_data_contains_handle(handle: usize) -> bool {
     FORM_DATA_REGISTRY.lock().unwrap().contains_key(&handle)
+}
+
+/// Heap and handle edges of one FormData record, for `lifecycle`'s full trace:
+/// its File handles and its cached bound-method closures.
+pub(super) fn form_data_edges(id: usize, edges: &mut Vec<u64>) {
+    if let Some(form) = FORM_DATA_REGISTRY.lock().unwrap().get(&id) {
+        edges.extend(form.file_handles().into_iter().map(f64::to_bits));
+        edges.extend(form.method_values.values().copied());
+    }
 }
 
 #[cfg(test)]
@@ -955,18 +977,5 @@ mod tests {
             &parsed.entries[0],
             (name, FormDataValue::Text(value)) if name == "caption" && value == "hello"
         ));
-    }
-}
-
-/// Heap and handle edges of one FormData record, for `lifecycle`'s full trace:
-/// its File handles and its cached bound-method closures.
-pub(super) fn form_data_edges(id: usize, edges: &mut Vec<u64>) {
-    if let Some(form) = FORM_DATA_REGISTRY.lock().unwrap().get(&id) {
-        for (_, value) in &form.entries {
-            if let FormDataValue::File(id) = value {
-                edges.push(handle_to_f64(*id).to_bits());
-            }
-        }
-        edges.extend(form.method_values.values().copied());
     }
 }

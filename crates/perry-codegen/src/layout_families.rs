@@ -38,12 +38,14 @@
 //! for an instance only when the instance's class id, its runtime parent and
 //! its prototype identity are the ones the layout was built for.
 
+use crate::read_log::{IdSet, Query, Table, hash_of, id_key, name_key};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use perry_hir::{Class, ClassFieldOrigin, Expr, Module as HirModule, Stmt};
 
 #[path = "layout_families/literal.rs"]
 mod literal;
+pub(crate) use late::ReceiverGroups;
 pub use literal::FactsLate;
 
 /// One key of a family layout. Only a [`FamilyKey::Name`] is a property: it
@@ -69,6 +71,25 @@ pub enum FamilyKey {
     /// the layout. A store compiled for the layout reads the byte
     /// ([`FamilyKey::plain`]).
     Defined(String, u8),
+    /// A field keyed by a symbol every module names the same way, by the
+    /// spelling of its atom ([`symbol_atom_spelling`], or `@@rt:<number>` for
+    /// a symbol of node's library the runtime owns). No property name
+    /// equals it, and only its definition fills its hole
+    /// (`js_class_field_add`).
+    Symbol(String),
+}
+
+/// The atom spelling of the well-known or registered symbol `key` evaluates
+/// to: `@@wk:<number>` or `@@for:<key>`. `None` when `key` may be a string or
+/// names another symbol.
+pub(crate) fn symbol_atom_spelling(key: &Expr) -> Option<String> {
+    match key {
+        Expr::WellKnownSymbol(name) => {
+            perry_abi::well_known_symbol_number(name).map(|number| format!("@@wk:{number}"))
+        }
+        Expr::SymbolFor(_) => key.known_symbol().map(|text| format!("@@for:{text}")),
+        _ => None,
+    }
 }
 
 impl FamilyKey {
@@ -76,7 +97,7 @@ impl FamilyKey {
     pub fn name(&self) -> Option<&str> {
         match self {
             FamilyKey::Name(n) | FamilyKey::Defined(n, _) => Some(n),
-            FamilyKey::Private(_) => None,
+            FamilyKey::Private(_) | FamilyKey::Symbol(_) => None,
         }
     }
 
@@ -84,7 +105,10 @@ impl FamilyKey {
     /// qualified storage name.
     pub fn spelling(&self) -> &str {
         match self {
-            FamilyKey::Name(n) | FamilyKey::Private(n) | FamilyKey::Defined(n, _) => n,
+            FamilyKey::Name(n)
+            | FamilyKey::Private(n)
+            | FamilyKey::Defined(n, _)
+            | FamilyKey::Symbol(n) => n,
         }
     }
 
@@ -223,11 +247,11 @@ fn variant_slots(
             } else {
                 k.name().and_then(|n| colored.get(n)).map(|(_, c)| *c)
             };
-            if let Some(s) = want.filter(|s| (*s as usize) >= own && (*s as usize) < n) {
-                if !taken[s as usize] {
-                    slots[pos] = Some(s);
-                    taken[s as usize] = true;
-                }
+            if let Some(s) = want.filter(|s| (*s as usize) >= own && (*s as usize) < n)
+                && !taken[s as usize]
+            {
+                slots[pos] = Some(s);
+                taken[s as usize] = true;
             }
         }
     }
@@ -251,21 +275,21 @@ fn variant_slots(
 pub struct ProgramLayouts {
     /// Structurally run-once, closed-world evaluated declarations. Compile
     /// facts only; generated code adds no flag, table or observation state.
-    pub run_once_evaluated: BTreeSet<u32>,
+    pub run_once_evaluated: IdSet<5>,
     /// Templates some module evaluates per expression (`ClassExprFresh`).
-    pub fresh_templates: BTreeSet<u32>,
+    pub fresh_templates: IdSet<6>,
     /// By class id.
-    pub families: BTreeMap<u32, FamilyLayout>,
+    pub families: Table<u32, FamilyLayout, 0>,
     /// Literal prototype identity and source-ordered base slots; compile facts only.
-    pub literal_families: BTreeSet<u32>,
+    pub literal_families: IdSet<1>,
     /// Every object-literal class (`Class::is_literal_shape`) by id: its keys
     /// in source order, which are the slots its instances are born with. A
     /// module that receives such an object and does not declare the class has
     /// its layout here.
-    pub literal_keys: BTreeMap<u32, Vec<String>>,
+    pub literal_keys: Table<u32, Vec<String>, 2>,
     /// Inlined anonymous classes share global descriptor symbols; only their
     /// first module (`HirModule::name`) defines them.
-    pub family_owner: BTreeMap<u32, String>,
+    pub family_owner: Table<u32, String, 3>,
     /// Classes not admitted, counted once each by the first failed proof.
     pub refused: BTreeMap<String, u32>,
     pub digest: u64,
@@ -273,7 +297,7 @@ pub struct ProgramLayouts {
     pub key_total: u32,
     pub slot_total: u32,
     /// Coloured key -> (mask bit, slot).
-    pub colored: BTreeMap<String, (u32, u32)>,
+    pub colored: Colours,
     /// Mask words a record carries (0 when nothing is coloured).
     pub mask_words: u32,
     /// Candidate layouts and keys read (colouring census).
@@ -287,6 +311,7 @@ pub struct ProgramLayouts {
     /// Creation-split layouts over all families, and their slots.
     pub variant_total: u32,
     pub variant_slot_total: u32,
+    key_owners: KeyOwnersOnce,
 }
 
 impl ProgramLayouts {
@@ -366,16 +391,6 @@ impl ProgramLayouts {
 /// `PERRY_LAYOUT_REPORT=2`: say why each class is not a family.
 fn explain() -> bool {
     std::env::var("PERRY_LAYOUT_REPORT").as_deref() == Ok("2")
-}
-
-/// Is the family analysis switched off (`PERRY_LAYOUT_FAMILIES=0`)?
-fn families_disabled() -> bool {
-    std::env::var("PERRY_LAYOUT_FAMILIES").as_deref() == Ok("0")
-}
-
-/// Is the colouring switched off (`PERRY_LAYOUT_READS=0`)?
-fn colouring_disabled() -> bool {
-    std::env::var("PERRY_LAYOUT_READS").as_deref() == Ok("0")
 }
 
 /// Mask bits a layout record carries (two words); the top bit is reserved.
@@ -529,7 +544,7 @@ fn inert(e: &Expr, params: &BTreeSet<u32>) -> bool {
 
 /// Does `e` (closures included) mention the receiver: `this`, or a `super`
 /// form, which reads it implicitly?
-fn mentions_receiver(e: &Expr) -> bool {
+pub(crate) fn mentions_receiver(e: &Expr) -> bool {
     let mut found = false;
     visit_expr(e, &mut |_| {}, &mut |x| found |= names_receiver(x));
     found
@@ -881,7 +896,7 @@ fn own_keys(
     // order and ahead of every constructor-body store: a key of the family
     // like a prologue store. A private field is the runtime's claim of its
     // private element (`js_private_field_add`), at the same point. Anything
-    // else the phase can do (a computed key, a decorator, a reservation that
+    // else the phase can do (a key that may be a string, a decorator, a reservation that
     // carries an initializer) is not modelled.
     let mut defined: Vec<(FamilyKey, bool)> = Vec::new();
     // `defined_open`: no code has run since the birth (every value so far is
@@ -893,6 +908,7 @@ fn own_keys(
     let mut unobserved = true;
     // The constructor-store reservations, in the class's order.
     let mut reserved: Vec<String> = Vec::new();
+    let mut symbols: Vec<(FamilyKey, bool)> = Vec::new();
     let receiver_free_init =
         |f: &perry_hir::ClassField| f.init.as_ref().is_none_or(|e| !mentions_receiver(e));
     for f in &class.fields {
@@ -931,6 +947,23 @@ fn own_keys(
             // initialization.
             defined_open = false;
             unobserved = false;
+            continue;
+        }
+        // A symbol key follows the class's string keys: OrdinaryOwnPropertyKeys
+        // lists it after them wherever it is declared, so its place is not
+        // observable, and the named fields keep the slots they have without it.
+        // Its definition runs no code of the program.
+        if f.origin.is_definition()
+            && f.decorators.is_empty()
+            && !fresh
+            && let Some(symbol) = f.key_expr.as_ref().and_then(symbol_atom_spelling)
+        {
+            defined_open &= f.init.as_ref().is_none_or(|e| inert(e, &BTreeSet::new()));
+            unobserved &= receiver_free_init(f);
+            let key = FamilyKey::Symbol(symbol);
+            if !symbols.iter().any(|(x, _)| *x == key) {
+                symbols.push((key, unobserved));
+            }
             continue;
         }
         let plain = f.key_expr.is_none()
@@ -995,6 +1028,7 @@ fn own_keys(
             }
         }
     }
+    defined.extend(symbols);
     let unobserved_all = class.fields.iter().all(receiver_free_init);
     let Some(ctor) = class.constructor.as_ref() else {
         // A base class without a constructor stores only its fields; a
@@ -1333,10 +1367,10 @@ fn class_bindings(hir: &HirModule) -> HashMap<u32, String> {
                 }
             },
             &mut |e| {
-                if let Expr::LocalSet(id, value) = e {
-                    if let Some(n) = class_of(value) {
-                        sets.push((*id, n));
-                    }
+                if let Expr::LocalSet(id, value) = e
+                    && let Some(n) = class_of(value)
+                {
+                    sets.push((*id, n));
                 }
             },
         );
@@ -1349,13 +1383,13 @@ fn class_bindings(hir: &HirModule) -> HashMap<u32, String> {
         .collect()
 }
 
-/// The classes whose instances the program stores, straight from `new`,
+/// The classes whose instances the module stores, straight from `new`,
 /// into another object's property or an element (`links[id] = new
 /// SymbolLinks()`, `symbol.links = new SymbolLinks()`; not `this.x = new
 /// C()`, a constructor's own part): records other code fills.
-fn filled_records(modules: &[&HirModule]) -> BTreeSet<String> {
+fn filled_records(hir: &HirModule) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    for hir in modules {
+    {
         let bound = class_bindings(hir);
         for body in module_bodies(hir) {
             visit_stmts(body, &mut |_| {}, &mut |e| {
@@ -1461,29 +1495,17 @@ fn param_keys(class: &Class) -> Vec<(u32, String)> {
             },
             _ => continue,
         };
-        if let (Expr::This, Expr::LocalGet(id)) = (object, value) {
-            if let Some(&i) = index.get(id) {
-                out.push((i, key.to_string()));
-            }
+        if let (Expr::This, Expr::LocalGet(id)) = (object, value)
+            && let Some(&i) = index.get(id)
+        {
+            out.push((i, key.to_string()));
         }
     }
     out
 }
 
 mod parents;
-
-/// The class ids of every `ClassExprFresh` template in `modules`.
-fn fresh_template_ids<'a>(modules: impl Iterator<Item = &'a HirModule>) -> BTreeSet<u32> {
-    modules
-        .flat_map(|hir| {
-            let templates = crate::codegen::fresh_class_templates::fresh_class_templates(hir);
-            hir.classes
-                .iter()
-                .filter(move |c| templates.contains(&c.name))
-                .map(|c| c.id)
-        })
-        .collect()
-}
+mod run_once;
 
 /// The locals that only ever hold a function: declared by a `let`/`var`
 /// whose initializer is a function expression, `undefined` (a hoisted
@@ -1543,62 +1565,40 @@ fn function_bindings(hir: &HirModule) -> HashSet<u32> {
 /// function as the newTarget (a function expression or declaration, or a
 /// local only ever holding one, `function_bindings`: the object is the
 /// target's own, prototype relinked) the target stays a family.
-fn reflect_construct_classes(modules: &[(&str, &HirModule)]) -> BTreeSet<String> {
-    let mut named: BTreeSet<String> = BTreeSet::new();
-    let mut values: BTreeSet<String> = BTreeSet::new();
-    let mut unbounded = false;
-    for (_, hir) in modules {
-        let bindings = class_bindings(hir);
-        let functions = function_bindings(hir);
-        let class_of = |e: &Expr| match e {
-            Expr::ClassRef(n) => Some(n.clone()),
-            Expr::LocalGet(id) => bindings.get(id).cloned(),
-            _ => None,
-        };
-        for body in module_bodies(hir) {
-            visit_stmts(body, &mut |_| {}, &mut |e| match e {
-                Expr::ClassRef(n) => {
-                    values.insert(n.clone());
-                }
-                Expr::ReflectConstruct {
-                    target, new_target, ..
-                } => {
-                    if matches!(
-                        **new_target,
-                        Expr::Undefined | Expr::Closure { .. } | Expr::FuncRef(_)
-                    ) || matches!(**new_target, Expr::LocalGet(id) if functions.contains(&id))
-                    {
-                        return;
-                    }
-                    let t = class_of(target);
-                    let nt = class_of(new_target);
-                    if t.is_some() && t == nt {
-                        return;
-                    }
-                    named.extend(t);
-                    match nt {
-                        Some(n) => {
-                            named.insert(n);
-                        }
-                        None => unbounded = true,
-                    }
-                }
-                _ => {}
-            });
-        }
-    }
-    if unbounded {
-        named.extend(values);
-    }
-    named
+fn reflect_construct_classes<'a>(
+    uses: impl Iterator<Item = &'a ReflectUse> + Clone,
+) -> BTreeSet<String> {
+    let unbounded = uses.clone().any(|used| used.unbounded);
+    uses.flat_map(|used| {
+        let values = used.values.iter().filter(move |_| unbounded);
+        used.named.iter().chain(values).cloned()
+    })
+    .collect()
 }
 
+#[cfg(test)]
 fn program_families(
     modules: &[(&str, &HirModule)],
     reexports: &BTreeMap<(String, String), String>,
     refused: &mut BTreeMap<String, u32>,
 ) -> Vec<RawFamily> {
-    let graph = parents::Parents::new(modules, reexports);
+    let fresh = modules
+        .iter()
+        .flat_map(|(_, m)| Births::of(m).fresh_templates);
+    families_of_program(modules, reexports, &FromHir, &fresh.collect(), refused)
+}
+
+/// `fresh`: the class ids of the program's `ClassExprFresh` templates.
+fn families_of_program(
+    modules: &[(&str, &HirModule)],
+    reexports: &BTreeMap<(String, String), String>,
+    census: &dyn ModuleCensus,
+    fresh: &BTreeSet<u32>,
+    refused: &mut BTreeMap<String, u32>,
+) -> Vec<RawFamily> {
+    let heritage = modules.iter().map(|(path, hir)| census.heritage(path, hir));
+    let heritage: Vec<_> = heritage.collect();
+    let graph = parents::Parents::new(modules, &heritage, reexports);
     let mut refuse = |c: &Class, why: &str| {
         crate::fallback_diag::family_refused(c.id, why);
         *refused.entry(why.to_string()).or_default() += 1;
@@ -1609,9 +1609,8 @@ fn program_families(
     let accessor = |c: &Class, k: &str| {
         c.getters.iter().any(|(n, _)| n == k) || c.setters.iter().any(|(n, _)| n == k)
     };
-    let fresh = fresh_template_ids(modules.iter().map(|(_, hir)| *hir));
     let shapes = literal_shapes(modules.iter().flat_map(|(_, hir)| &hir.classes));
-    let reflect_made = reflect_construct_classes(modules);
+    let reflect_made = reflect_construct_classes(heritage.iter().map(|found| &found.reflect));
     let mut out = Vec::new();
     'class: for c in modules.iter().flat_map(|(_, hir)| &hir.classes) {
         if reflect_made.contains(&c.name) {
@@ -1646,12 +1645,9 @@ fn program_families(
         // the constructor bodies from the root. The initialization is open
         // while nothing that may run code has been evaluated since the birth.
         let mut owns = Vec::with_capacity(chain.len() + 1);
-        if let Some((_, native_keys)) = native {
+        if let Some((_, native_keys)) = &native {
             owns.push(OwnKeys {
-                keys: native_keys
-                    .iter()
-                    .map(|k| (FamilyKey::Name(k.to_string()), false))
-                    .collect(),
+                keys: native_keys.iter().map(|k| (k.clone(), false)).collect(),
                 super_inert: false,
                 leaks: false,
             });
@@ -1760,55 +1756,74 @@ fn program_families(
 }
 
 mod late;
-use late::{add_late_keys, add_variants, late_budget, module_groups, Group};
+use late::{Group, add_late_keys, add_variants, late_budget, module_groups};
 
-/// The `this.k = ...` keys a function body stores, in order (closures not
-/// entered: their `this` is another binding unless an arrow, and an arrow's
-/// stores follow the body's own anyway).
+mod census;
+use census::ReflectUse;
+pub use census::{Births, FromHir, Heritage, KeyUse, ModuleCensus, Receivers};
+
+/// The `this.k = ...` keys a function body stores, in the order it adds them
+/// (closures not entered: their `this` is another binding unless an arrow,
+/// and an arrow's stores follow the body's own anyway). A value is evaluated
+/// before its store, so `this.a = this.b = v` adds `b` first, and a comma
+/// expression (the form minifiers emit) stores operand by operand. The list
+/// only votes for slots: it changes neither the keys of a layout nor their
+/// order.
 fn this_store_keys(body: &[Stmt]) -> Vec<String> {
-    let mut keys: Vec<String> = Vec::new();
-    fn walk(s: &Stmt, keys: &mut Vec<String>) {
-        let mut note = |k: &str| {
-            if !keys.iter().any(|x| x == k) {
-                keys.push(k.to_string());
-            }
-        };
-        match s {
-            Stmt::Expr(Expr::PropertySet {
-                object, property, ..
-            }) if matches!(object.as_ref(), Expr::This) => note(property),
-            Stmt::Expr(Expr::PutValueSet { target, key, .. })
-                if matches!(target.as_ref(), Expr::This) =>
-            {
-                if let Expr::String(k) = key.as_ref() {
-                    note(k)
-                }
-            }
-            Stmt::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                for t in then_branch {
-                    walk(t, keys);
-                }
-                if let Some(b) = else_branch {
-                    for t in b {
-                        walk(t, keys);
-                    }
-                }
-            }
-            _ => {}
+    fn note(k: &str, keys: &mut Vec<String>) {
+        if !keys.iter().any(|x| x == k) {
+            keys.push(k.to_string());
         }
     }
-    for s in body {
-        walk(s, &mut keys);
+    fn stores(e: &Expr, keys: &mut Vec<String>) {
+        match e {
+            Expr::PropertySet {
+                object,
+                property,
+                value,
+                ..
+            } if matches!(object.as_ref(), Expr::This) => {
+                stores(value, keys);
+                note(property, keys);
+            }
+            Expr::PutValueSet {
+                target, key, value, ..
+            } if matches!(target.as_ref(), Expr::This) => {
+                stores(value, keys);
+                if let Expr::String(k) = key.as_ref() {
+                    note(k, keys);
+                }
+            }
+            Expr::Closure { .. } => {}
+            e => perry_hir::walker::walk_expr_children(e, &mut |child| stores(child, keys)),
+        }
     }
+    fn walk(body: &[Stmt], keys: &mut Vec<String>) {
+        for s in body {
+            match s {
+                Stmt::Expr(e) => stores(e, keys),
+                Stmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    walk(then_branch, keys);
+                    if let Some(b) = else_branch {
+                        walk(b, keys);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut keys = Vec::new();
+    walk(body, &mut keys);
     keys
 }
 
 /// A class instance's keys in birth order: the chain's fields, ancestors
-/// first, then the constructor's own stores.
+/// first, then the constructor's own stores. The entry of a private field or
+/// a computed key is the empty name, which gets no colour.
 fn class_keys(c: &Class, by_id: &HashMap<u32, &Class>) -> Vec<String> {
     let mut chain: Vec<&Class> = vec![c];
     let mut cur = c;
@@ -1822,10 +1837,13 @@ fn class_keys(c: &Class, by_id: &HashMap<u32, &Class>) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
     for k in chain.iter().rev() {
         for f in &k.fields {
-            if f.is_private || f.key_expr.is_some() {
-                continue;
-            }
-            keys.push(f.name.clone());
+            // An entry without a name to colour still takes its position.
+            let named = !f.is_private && f.key_expr.is_none();
+            keys.push(if named {
+                f.name.clone()
+            } else {
+                Default::default()
+            });
         }
         if let Some(ctor) = k.constructor.as_ref() {
             for s in this_store_keys(&ctor.body) {
@@ -1838,360 +1856,25 @@ fn class_keys(c: &Class, by_id: &HashMap<u32, &Class>) -> Vec<String> {
     keys
 }
 
-fn colouring(modules: &[&HirModule]) -> ProgramLayouts {
-    if colouring_disabled() {
-        return ProgramLayouts::default();
-    }
-    let mut reads: HashMap<String, u64> = HashMap::new();
-    // Keys a fixed-key store site names. The store form of the coloured site
-    // (`layout_read::begin_store`) asks the record's store mask, which holds
-    // a bit only for a coloured key: a key the program stores but never
-    // reads needs its colour as much as a read key does.
-    let mut stores: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut layouts: Vec<Vec<String>> = Vec::new();
-    // Static reads of a declared data global (DYNP2 step 5 rule 1): the realm
-    // global holds the name at its declared position
-    // (`perry_abi::realm_data_global`), a layout of this program that weighs
-    // as many layouts as the program has such reads, so the key's colour is
-    // that position unless more of the program's own layouts hold it elsewhere.
-    let mut global_reads: HashMap<String, u32> = HashMap::new();
-    let mut by_id: HashMap<u32, &Class> = HashMap::new();
-    for hir in modules {
-        for c in &hir.classes {
-            by_id.insert(c.id, c);
-        }
-    }
-    for hir in modules {
-        for body in module_bodies(hir) {
-            visit_stmts(body, &mut |_| {}, &mut |e| match e {
-                Expr::PropertyGet {
-                    object, property, ..
-                } => {
-                    *reads.entry(property.clone()).or_default() += 1;
-                    if matches!(object.as_ref(), Expr::GlobalGet(_)) {
-                        *global_reads.entry(property.clone()).or_default() += 1;
-                    }
-                }
-                Expr::Call { callee, args, .. }
-                    if matches!(callee.as_ref(), Expr::ExternFuncRef { name, .. }
-                        if name == "js_global_get_optional"
-                            || name == "js_global_get_or_throw_unresolved") =>
-                {
-                    if let [Expr::String(key)] = args.as_slice() {
-                        *reads.entry(key.clone()).or_default() += 1;
-                        *global_reads.entry(key.clone()).or_default() += 1;
-                    }
-                }
-                Expr::ExternFuncRef { name, .. }
-                    if perry_abi::realm_data_global(name).is_some() =>
-                {
-                    *reads.entry(name.clone()).or_default() += 1;
-                    *global_reads.entry(name.clone()).or_default() += 1;
-                }
-                Expr::PropertySet { property, .. } | Expr::PropertyUpdate { property, .. } => {
-                    stores.insert(property.clone());
-                }
-                Expr::PutValueSet { key, .. } => {
-                    if let Expr::String(k) = key.as_ref() {
-                        stores.insert(k.clone());
-                    }
-                }
-                Expr::Object(props) => {
-                    let mut keys: Vec<String> = Vec::new();
-                    for (k, _) in props {
-                        if !keys.contains(k) {
-                            keys.push(k.clone());
-                        }
-                    }
-                    layouts.push(keys);
-                }
-                Expr::Closure { body, .. } => {
-                    let keys = this_store_keys(body);
-                    if !keys.is_empty() {
-                        layouts.push(keys);
-                    }
-                }
-                // A sync generator's resume body returns raw step values; its
-                // protocol results are born by the runtime on the
-                // ITERATOR_RESULT layout `{value, done}`, a layout of this
-                // program like any literal's.
-                Expr::LinkGeneratorPrototype {
-                    fixed_state: true, ..
-                } => {
-                    layouts.push(vec!["value".to_string(), "done".to_string()]);
-                }
-                _ => {}
-            });
-        }
-        for f in &hir.functions {
-            let keys = this_store_keys(&f.body);
-            if !keys.is_empty() {
-                layouts.push(keys);
-            }
-        }
-        for c in &hir.classes {
-            let keys = class_keys(c, &by_id);
-            if !keys.is_empty() {
-                layouts.push(keys);
-            }
-        }
-    }
-    // Per key: how many layouts hold it at each position.
-    let mut positions: HashMap<&str, BTreeMap<u32, u32>> = HashMap::new();
-    for l in &layouts {
-        for (pos, k) in l.iter().enumerate() {
-            // A key a layout holds twice (a redeclared field) has no one
-            // position there.
-            if l.iter().filter(|x| *x == k).count() != 1
-                || !(reads.contains_key(k) || stores.contains(k))
-            {
-                continue;
-            }
-            if k.is_empty() || k.len() > 64 || k == "__proto__" || k == "length" || k == "size" {
-                continue;
-            }
-            *positions
-                .entry(k.as_str())
-                .or_default()
-                .entry(pos as u32)
-                .or_default() += 1;
-        }
-    }
-    // A prototype contributes one layout for each of its named own reads,
-    // and so do the builtin constructors' bags (`prototype`).
-    // The usual site ranking and slot vote also account for user layouts.
-    for key in reads.keys() {
-        if let Some(slot) = perry_abi::realm_own_member_slot(key)
-            .or_else(|| perry_abi::realm_constructor_member_slot(key))
-        {
-            *positions.entry(key).or_default().entry(slot).or_default() += 1;
-        }
-    }
-    for (k, n) in &global_reads {
-        if let Some(pos) = perry_abi::realm_data_global(k) {
-            *positions
-                .entry(k.as_str())
-                .or_default()
-                .entry(pos)
-                .or_default() += n;
-        }
-    }
-    let candidates = colour_candidates(&positions, &reads);
-    let mut out = ProgramLayouts {
-        layout_count: layouts.len() as u32,
-        read_keys: reads.len() as u32,
-        ..Default::default()
-    };
-    let mut chosen: Vec<(&str, u32)> = candidates
-        .iter()
-        .map(|k| {
-            let slot = positions[k]
-                .iter()
-                .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
-                .map(|(p, _)| *p)
-                .unwrap_or(0);
-            (*k, slot)
-        })
-        .collect();
-    chosen.sort();
-    for (bit, (k, slot)) in chosen.iter().enumerate() {
-        out.colored.insert((*k).to_string(), (bit as u32, *slot));
-    }
-    out.mask_words = if out.colored.is_empty() { 0 } else { 2 };
-    if explain() {
-        for (k, (bit, slot)) in &out.colored {
-            eprintln!(
-                "perry: colour {k} bit {bit} slot {slot} reads {}",
-                reads.get(k).copied().unwrap_or(0)
-            );
-        }
-    }
-    out
-}
-
-/// The keys that get a colour, at most [`MAX_COLOURED_KEYS`]: the most read
-/// first (a key only stored counts as read zero times, so it never takes a
-/// read key's colour); among keys read as often, the one more layouts hold (a colour pays
-/// once per layout holding the key at its slot), then the name.
-fn colour_candidates<'a>(
-    positions: &HashMap<&'a str, BTreeMap<u32, u32>>,
-    reads: &HashMap<String, u64>,
-) -> Vec<&'a str> {
-    let mut ranked: Vec<(&str, u64, u32)> = positions
-        .iter()
-        .map(|(k, at)| (*k, reads.get(*k).copied().unwrap_or(0), at.values().sum()))
-        .collect();
-    ranked.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| a.0.cmp(b.0))
-    });
-    ranked.truncate(MAX_COLOURED_KEYS);
-    ranked.into_iter().map(|(k, _, _)| k).collect()
-}
-
-/// The slot of every key of every family layout, in key order. Slots are a
-/// permutation of the layout's key positions and agree along a parent chain:
-/// an inherited key takes its parent's slot. A coloured key takes its colour
-/// slot when that is free and inside the layout; every other key the lowest
-/// free slot.
-pub fn assign_slots(
-    raw: &[(u32, u32, Vec<FamilyKey>, usize)],
-    colored: &BTreeMap<String, (u32, u32)>,
-) -> Vec<Vec<u32>> {
-    let by_class: HashMap<u32, usize> = raw
-        .iter()
-        .enumerate()
-        .map(|(i, (c, _, _, _))| (*c, i))
-        .collect();
-    let mut done: Vec<Option<Vec<u32>>> = vec![None; raw.len()];
-    fn assign(
-        i: usize,
-        raw: &[(u32, u32, Vec<FamilyKey>, usize)],
-        by_class: &HashMap<u32, usize>,
-        colored: &BTreeMap<String, (u32, u32)>,
-        done: &mut Vec<Option<Vec<u32>>>,
-        depth: u32,
-    ) -> Vec<u32> {
-        if let Some(s) = &done[i] {
-            return s.clone();
-        }
-        let (_, parent, keys, own) = &raw[i];
-        let (n, own) = (keys.len(), *own);
-        // Two tiers: the constructor keys take slots `0..own` (the birth key
-        // list's permutation), the late keys `own..n`.
-        let tier = |pos: usize| if pos < own { 0..own } else { own..n };
-        let mut slots: Vec<Option<u32>> = vec![None; n];
-        let mut taken = vec![false; n];
-        // Inherited keys: the parent's slots where they fall in the key's
-        // tier (a subclass's constructor keys extend its parent's, so the
-        // parent's constructor slots agree; its late keys follow).
-        if let Some(&p) = by_class.get(parent).filter(|_| depth < 32) {
-            let ps = assign(p, raw, by_class, colored, done, depth + 1);
-            for (pk, s) in raw[p].2.iter().zip(ps) {
-                if let Some(pos) = keys.iter().position(|k| k == pk) {
-                    if tier(pos).contains(&(s as usize))
-                        && !taken[s as usize]
-                        && slots[pos].is_none()
-                    {
-                        slots[pos] = Some(s);
-                        taken[s as usize] = true;
-                    }
-                }
-            }
-        }
-        for (pos, k) in keys.iter().enumerate() {
-            if slots[pos].is_some() {
-                continue;
-            }
-            if let Some(&(_, c)) = k.name().and_then(|n| colored.get(n)) {
-                if tier(pos).contains(&(c as usize)) && !taken[c as usize] {
-                    slots[pos] = Some(c);
-                    taken[c as usize] = true;
-                }
-            }
-        }
-        let mut out: Vec<u32> = Vec::with_capacity(n);
-        for (pos, s) in slots.into_iter().enumerate() {
-            let s = s.unwrap_or_else(|| {
-                let s = tier(pos)
-                    .find(|s| !taken[*s])
-                    .expect("a tier has a free slot for each of its keys");
-                taken[s] = true;
-                s as u32
-            });
-            out.push(s);
-        }
-        done[i] = Some(out.clone());
-        out
-    }
-    (0..raw.len())
-        .map(|i| assign(i, raw, &by_class, colored, &mut done, 0))
-        .collect()
-}
-
-/// Build the program's layouts from the families' keys and the colouring.
-fn layouts_of(
-    raw: Vec<(u32, u32, Vec<FamilyKey>, usize)>,
-    mut variants: HashMap<u32, (u32, Vec<(f64, Vec<FamilyKey>)>)>,
-    mut layouts: ProgramLayouts,
-) -> ProgramLayouts {
-    let slots = assign_slots(&raw, &layouts.colored);
-    for ((class_id, parent_class_id, keys, own), slots) in raw.into_iter().zip(slots) {
-        let slot_count = keys.len() as u32;
-        layouts.key_total += keys.len() as u32;
-        layouts.slot_total += slot_count;
-        for (k, s) in keys.iter().zip(&slots) {
-            if let Some(&(_, c)) = k.name().and_then(|n| layouts.colored.get(n)) {
-                layouts.coloured_family_keys += 1;
-                layouts.coloured_placed += u32::from(c == *s);
-            }
-        }
-        if explain() {
-            let shown: Vec<String> = keys
-                .iter()
-                .zip(&slots)
-                .map(|(k, s)| format!("{k}@{s}"))
-                .collect();
-            eprintln!(
-                "perry: layout family slots: class {class_id}: {}",
-                shown.join(",")
-            );
-        }
-        let keys: Vec<(FamilyKey, u32)> = keys.into_iter().zip(slots).collect();
-        let (discriminant, split) = variants.remove(&class_id).unwrap_or_default();
-        let split: Vec<FamilyVariant> = split
-            .into_iter()
-            .map(|(k, vkeys)| {
-                let vslots = variant_slots(&vkeys, own, &keys, &layouts.colored);
-                layouts.variant_total += 1;
-                layouts.variant_slot_total += vkeys.len() as u32;
-                if explain() {
-                    let shown: Vec<String> = vkeys
-                        .iter()
-                        .zip(&vslots)
-                        .map(|(k, s)| format!("{k}@{s}"))
-                        .collect();
-                    eprintln!(
-                        "perry: layout family variant: class {class_id} arg{discriminant}={k}: {}",
-                        shown.join(",")
-                    );
-                }
-                FamilyVariant {
-                    key_bits: k.to_bits(),
-                    slot_count: vkeys.len() as u32,
-                    keys: vkeys.into_iter().zip(vslots).collect(),
-                }
-            })
-            .collect();
-        layouts.families.insert(
-            class_id,
-            FamilyLayout {
-                class_id,
-                parent_class_id,
-                keys,
-                slot_count,
-                own_count: own as u32,
-                init_count: own as u32,
-                discriminant,
-                variants: split,
-                born_with_keys: false,
-            },
-        );
-    }
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for f in layouts.families.values() {
-        f.hash(&mut h);
-    }
-    layouts.colored.hash(&mut h);
-    layouts.digest = h.finish();
-    layouts
-}
+#[path = "layout_families_colouring.rs"]
+mod colouring;
+pub use colouring::assign_slots;
+use colouring::{colouring, layouts_of};
 
 /// Compile-time candidates only; each emitted read checks its current shape.
-pub(crate) fn receiver_candidates(hir: &HirModule, layouts: &ProgramLayouts) -> BTreeMap<u32, u32> {
-    late::receiver_candidates(hir, layouts)
+pub(crate) fn receiver_groups(hir: &HirModule, layouts: &ProgramLayouts) -> ReceiverGroups {
+    ReceiverGroups::of(hir, layouts)
+}
+
+/// The owners of every family's constructor keys, collected at the first
+/// question. A copy of the layouts can be changed, so it collects its own.
+#[derive(Debug, Default)]
+struct KeyOwnersOnce(std::sync::OnceLock<late::KeyOwners>);
+
+impl Clone for KeyOwnersOnce {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 /// The program's families and colouring over every module's final HIR.
@@ -2217,19 +1900,28 @@ pub fn compute_image<'a>(
     colour: bool,
     reexports: &BTreeMap<(String, String), String>,
 ) -> ProgramLayouts {
-    compute_image_with_facts(modules, families, colour, reexports, &BTreeMap::new())
+    compute_image_with_facts(
+        modules,
+        families,
+        colour,
+        reexports,
+        &BTreeMap::new(),
+        &FromHir,
+    )
 }
 
 /// [`compute_image`] where the whole-program facts name literal classes'
 /// late keys (R-LATE-SLOTS, LAYOUT2's one layout authority): such a literal
 /// family's late keys are the facts' list, in its order, and a literal the
-/// facts saw a delete on keeps its family ([`FactsLate`]).
+/// facts saw a delete on keeps its family ([`FactsLate`]). `census` answers
+/// what each module holds.
 pub fn compute_image_with_facts<'a>(
     modules: impl IntoIterator<Item = (&'a str, &'a HirModule)>,
     families: bool,
     colour: bool,
     reexports: &BTreeMap<(String, String), String>,
     facts_late: &BTreeMap<u32, literal::FactsLate>,
+    census: &dyn ModuleCensus,
 ) -> ProgramLayouts {
     let program: Vec<(&str, &HirModule)> = modules.into_iter().collect();
     let modules: Vec<&HirModule> = program.iter().map(|(_, m)| *m).collect();
@@ -2241,14 +1933,18 @@ pub fn compute_image_with_facts<'a>(
         .collect();
     let literal_ids: BTreeSet<u32> = literal_keys.keys().copied().collect();
     let colours = if colour {
-        colouring(&modules)
+        colouring(&program, census)
     } else {
         ProgramLayouts::default()
     };
+    let births = program.iter().map(|(path, hir)| census.births(path, hir));
+    let births: Vec<_> = births.collect();
+    let fresh = births.iter().flat_map(|module| &module.fresh_templates);
+    let fresh: BTreeSet<u32> = fresh.copied().collect();
     let mut refused = BTreeMap::new();
     let mut fams: Vec<RawFamily> = Vec::new();
-    if families && !families_disabled() {
-        fams = program_families(&program, reexports, &mut refused);
+    if families {
+        fams = families_of_program(&program, reexports, census, &fresh, &mut refused);
     }
     // Literal admission must not change the nominal-family use census.
     // Put them in separate compiler-only analysis slices, retaining order.
@@ -2263,8 +1959,12 @@ pub fn compute_image_with_facts<'a>(
         0
     } else {
         let before: usize = owns.iter().sum();
-        let groups: Vec<(Option<u32>, Group)> =
-            modules.iter().flat_map(|hir| module_groups(hir)).collect();
+        let groups: Vec<_> = program
+            .iter()
+            .map(|(path, hir)| census.receivers(path, hir))
+            .collect();
+        let groups: Vec<&(Option<u32>, Group)> =
+            groups.iter().flat_map(|module| &module.0).collect();
         let (nominal, literals) = fams.split_at_mut(nominal_count);
         add_variants(nominal, &groups);
         add_late_keys(nominal, &groups);
@@ -2273,7 +1973,7 @@ pub fn compute_image_with_facts<'a>(
         let creations: Vec<_> = groups
             .iter()
             .filter(|(this, g)| this.is_none() && g.creation && !g.classes.is_empty())
-            .cloned()
+            .copied()
             .collect();
         add_late_keys(literals, &creations);
         kept = literal::facts_late(literals, &owns[nominal_count..], facts_late);
@@ -2288,7 +1988,7 @@ pub fn compute_image_with_facts<'a>(
     // keys through loads no census here follows, so its class keeps the
     // runtime birth that learns them.
     literal::retain_late(&mut fams, &mut owns, &literal_ids, &kept);
-    let filled = filled_records(&modules);
+    let filled = |name: &str| births.iter().any(|module| module.filled.contains(name));
     let names: HashMap<u32, &str> = modules
         .iter()
         .flat_map(|m| &m.classes)
@@ -2298,7 +1998,7 @@ pub fn compute_image_with_facts<'a>(
     let mut at = 0;
     fams.retain(|f| {
         let name = names.get(&f.class_id).copied().unwrap_or("?");
-        let keep = !f.keys.is_empty() || parents.contains(&f.class_id) || !filled.contains(name);
+        let keep = !f.keys.is_empty() || parents.contains(&f.class_id) || !filled(name);
         if !keep {
             let why = "no-keys: instances stored into a property or element";
             crate::fallback_diag::family_refused(f.class_id, why);
@@ -2312,7 +2012,7 @@ pub fn compute_image_with_facts<'a>(
         }
         keep
     });
-    let variants: HashMap<u32, (u32, Vec<(f64, Vec<FamilyKey>)>)> = fams
+    let variants: colouring::CreationVariants = fams
         .iter_mut()
         .filter(|f| !f.variants.is_empty())
         .map(|f| {
@@ -2336,7 +2036,7 @@ pub fn compute_image_with_facts<'a>(
     }
     literal::finish(&mut layouts, &literal_ids);
     literal::record_keys(&mut layouts, literal_keys);
-    layouts.fresh_templates = fresh_template_ids(modules.iter().copied());
+    layouts.fresh_templates = fresh.into();
     layouts.late_total = late as u32;
     layouts.refused = refused;
     // A module body is once per record; exposing the CommonJS loader/cache
@@ -2344,13 +2044,13 @@ pub fn compute_image_with_facts<'a>(
     let closed = perry_hir::program_is_cjs_closed(modules.iter().copied());
     if std::env::var("PERRY_LAYOUT_REPORT").as_deref() == Ok("2") {
         for module in &modules {
-            if let Some(s) = &module.class_family_syntax {
-                if s.module_capability_uses != 0 {
-                    eprintln!(
-                        "perry: run-once refused by module capabilities: {}: {}",
-                        module.name, s.module_capability_uses
-                    );
-                }
+            if let Some(s) = &module.class_family_syntax
+                && s.module_capability_uses != 0
+            {
+                eprintln!(
+                    "perry: run-once refused by module capabilities: {}: {}",
+                    module.name, s.module_capability_uses
+                );
             }
         }
     }
@@ -2360,7 +2060,7 @@ pub fn compute_image_with_facts<'a>(
                 .class_family_syntax
                 .as_ref()
                 .expect("closed original syntax");
-            let mut candidates: BTreeSet<String> = syntax.run_once_classes.clone();
+            let mut candidates = run_once::classes(module, &syntax.run_once_classes);
             let local_definitions: BTreeSet<u32> = module
                 .classes
                 .iter()
@@ -2380,8 +2080,7 @@ pub fn compute_image_with_facts<'a>(
                     evaluated_parent,
                     definition_steps,
                 } = e
-                {
-                    if evaluation_owner.is_some()
+                    && (evaluation_owner.is_some()
                         || !named_statics.is_empty()
                         || !computed_keys.is_empty()
                         || !computed_statics.is_empty()
@@ -2389,14 +2088,20 @@ pub fn compute_image_with_facts<'a>(
                         || !captured_args.is_empty()
                         || shared_first_evaluation.is_some()
                         || evaluated_parent.is_none()
-                        || !definition_steps.is_empty()
-                    {
-                        if candidates.remove(template)
-                            && std::env::var("PERRY_LAYOUT_REPORT").as_deref() == Ok("2")
-                        {
-                            eprintln!("perry: run-once retained fresh: {template}: owner={} statics={} computed={} captures={} shared={} parent={} steps={}", evaluation_owner.is_some(), named_statics.len(), computed_keys.len() + computed_statics.len(), captured_args.len(), shared_first_evaluation.is_some(), evaluated_parent.is_some(), definition_steps.len());
-                        }
-                    }
+                        || !definition_steps.is_empty())
+                    && candidates.remove(template.as_str()).is_some()
+                    && std::env::var("PERRY_LAYOUT_REPORT").as_deref() == Ok("2")
+                {
+                    eprintln!(
+                        "perry: run-once retained fresh: {template}: owner={} statics={} computed={} captures={} shared={} parent={} steps={}",
+                        evaluation_owner.is_some(),
+                        named_statics.len(),
+                        computed_keys.len() + computed_statics.len(),
+                        captured_args.len(),
+                        shared_first_evaluation.is_some(),
+                        evaluated_parent.is_some(),
+                        definition_steps.len()
+                    );
                 }
             });
             for c in &module.classes {
@@ -2405,7 +2110,7 @@ pub fn compute_image_with_facts<'a>(
                     && c.native_extends.is_none()
                     && c.decorators.is_empty()
                     && !c.has_evaluated_members()
-                    && candidates.contains(&c.name)
+                    && candidates.get(c.name.as_str()) == Some(&c.id)
                     && layouts.families.get(&c.id).is_some_and(|family| {
                         family.parent_class_id != 0
                             && !local_definitions.contains(&family.parent_class_id)
@@ -2420,10 +2125,9 @@ pub fn compute_image_with_facts<'a>(
         for class in &module.classes {
             if let Some(family) = layouts.families.get_mut(&class.id) {
                 family.born_with_keys = crate::lower_call::new_alloc::keys_defined_at_birth(class);
-                layouts
-                    .family_owner
-                    .entry(class.id)
-                    .or_insert_with(|| module.name.clone());
+                if !layouts.family_owner.unnoted().contains_key(&class.id) {
+                    layouts.family_owner.insert(class.id, module.name.clone());
+                }
             }
         }
     }
@@ -2437,7 +2141,10 @@ pub fn compute_image_with_facts<'a>(
     }
     layouts.digest = hash.finish();
     if std::env::var_os("PERRY_LAYOUT_REPORT").is_some() {
-        eprintln!("perry: canonical run-once evaluated classes: {} (closed module capabilities: {closed})", layouts.run_once_evaluated.len());
+        eprintln!(
+            "perry: canonical run-once evaluated classes: {} (closed module capabilities: {closed})",
+            layouts.run_once_evaluated.len()
+        );
     }
 
     if std::env::var_os("PERRY_LAYOUT_REPORT").is_some() {
@@ -2454,7 +2161,102 @@ mod admission_tests;
 #[path = "layout_families/tests.rs"]
 mod tests;
 
+/// The program's key colouring: key -> (mask bit, slot).
+pub type Colours = Table<String, (u32, u32), 4>;
+
 impl ProgramLayouts {
+    /// The families whose parent chain reaches `class_id`, by class id.
+    pub(crate) fn descending_from(&self, class_id: u32) -> Vec<&FamilyLayout> {
+        let found = self.find_descending(class_id);
+        crate::read_log::note(|| Query::Descending(class_id), || hash_of(&found));
+        found
+    }
+
+    /// Every class with families below it, and those classes. For the driver,
+    /// which asks for all classes at once.
+    pub fn classes_below(&self) -> std::collections::HashMap<u32, Vec<u32>> {
+        let families = self.families.unnoted();
+        let mut below: std::collections::HashMap<u32, Vec<u32>> = Default::default();
+        for family in families.values() {
+            let mut above = family.parent_class_id;
+            for _ in 0..64 {
+                if above == 0 {
+                    break;
+                }
+                below.entry(above).or_default().push(family.class_id);
+                above = families.get(&above).map_or(0, |f| f.parent_class_id);
+            }
+        }
+        below
+    }
+
+    fn find_descending(&self, class_id: u32) -> Vec<&FamilyLayout> {
+        let families = self.families.unnoted();
+        let descends = |mut id: u32| {
+            for _ in 0..64 {
+                if id == class_id {
+                    return true;
+                }
+                match families.get(&id) {
+                    Some(f) if f.parent_class_id != 0 => id = f.parent_class_id,
+                    _ => return false,
+                }
+            }
+            false
+        };
+        families.values().filter(|f| descends(f.class_id)).collect()
+    }
+
+    /// The one literal family a local may hold objects of, given the property
+    /// keys used through it and the classes it is known to be created from.
+    pub(crate) fn literal_family_of(
+        &self,
+        keys: &BTreeSet<String>,
+        classes: &BTreeSet<u32>,
+    ) -> Option<u32> {
+        let found = self.find_literal_family(keys, classes);
+        crate::read_log::note(
+            || Query::LiteralFamily {
+                keys: keys.clone(),
+                classes: classes.clone(),
+            },
+            || hash_of(&found),
+        );
+        found
+    }
+
+    fn find_literal_family(&self, keys: &BTreeSet<String>, classes: &BTreeSet<u32>) -> Option<u32> {
+        let families = self.families.unnoted();
+        self.key_owners
+            .0
+            .get_or_init(|| late::KeyOwners::of_layouts(families.values()))
+            .only_family(keys, classes)
+            .filter(|class| self.literal_families.unnoted_contains(class))
+    }
+
+    /// The layouts' answer to a question a module noted
+    /// ([`crate::read_log`]); `None`: not a question to them.
+    pub(crate) fn answer(
+        &self,
+        query: &Query,
+        places: &perry_hir::stable_hash::Places,
+    ) -> Option<u64> {
+        if let Query::Descending(class_id) = query {
+            return Some(hash_of(&self.find_descending(*class_id)));
+        }
+        if let Query::LiteralFamily { keys, classes } = query {
+            return Some(hash_of(&self.find_literal_family(keys, classes)));
+        }
+        self.families
+            .answer(query, id_key)
+            .or_else(|| self.literal_families.answer_noted(query, places))
+            .or_else(|| self.literal_keys.answer(query, id_key))
+            .or_else(|| self.family_owner.answer(query, id_key))
+            .or_else(|| self.colored.answer(query, name_key))
+            .or_else(|| self.run_once_evaluated.answer_noted(query, places))
+            .or_else(|| self.fresh_templates.answer_noted(query, places))
+    }
+
     /// The header form predicted for the objects this record describes (`HeaderForm`:
     /// every ordinary object has the meta word today). Sites take their slot base
     /// from here, never from the type byte.

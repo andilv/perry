@@ -114,6 +114,8 @@ pub extern "C" fn js_worker_threads_worker_new_with_source(
         );
         super::worker_new_prepared(init, options.get_nanbox_f64(), state, Some(source), is_eval)
     });
+    drop(filename);
+    drop(options);
     drop(scope);
     match outcome {
         Ok(value) => value,
@@ -176,15 +178,15 @@ fn worker_path(filename: f64) -> PathBuf {
     }
     if value.is_pointer() {
         let href = get_object_field_from_value(filename, "href");
-        if let Some(href) = string_value_to_string(href) {
-            if href.starts_with("data:") {
-                throw_with_code(
-                    "worker_threads: a data: URL Worker is not supported in a compiled binary"
-                        .to_string(),
-                    "ERR_WORKER_NOT_COMPILED",
-                    0,
-                );
-            }
+        if let Some(href) = string_value_to_string(href)
+            && href.starts_with("data:")
+        {
+            throw_with_code(
+                "worker_threads: a data: URL Worker is not supported in a compiled binary"
+                    .to_string(),
+                "ERR_WORKER_NOT_COMPILED",
+                0,
+            );
         }
         // Throws ERR_INVALID_URL_SCHEME for a URL that is not file: or data:.
         let path = unsafe {
@@ -208,7 +210,9 @@ fn lookup(path: &Path) -> Option<usize> {
     // The compiler registers canonical paths too, so a symlinked spelling
     // still finds its entry.
     let real = std::fs::canonicalize(path).ok()?;
-    entries.get(&real).copied()
+    let real = real.to_string_lossy();
+    let real = perry_runtime::codegen_abi::source_path::without_verbatim_prefix(&real);
+    entries.get(Path::new(&*real)).copied()
 }
 
 /// Remove `.` and resolve `..` without touching the file system.
@@ -281,7 +285,12 @@ mod source_tests {
         let error =
             scope.root_nanbox_f64(result.expect_err("non-string eval filename must reject"));
         let message = get_object_field_from_value(error.get_nanbox_f64(), "message");
-        assert_eq!(string_value_to_string(message).as_deref(), Some("The property 'options.eval' must be false when 'filename' is not a string. Received true"));
+        assert_eq!(
+            string_value_to_string(message).as_deref(),
+            Some(
+                "The property 'options.eval' must be false when 'filename' is not a string. Received true"
+            )
+        );
         let code = get_object_field_from_value(error.get_nanbox_f64(), "code");
         assert_eq!(
             string_value_to_string(code).as_deref(),

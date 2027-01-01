@@ -10,29 +10,29 @@
 //! The direct builtin call is kept for a receiver the compiler has proven to be
 //! a Date / number. Any other receiver without a known class is evaluated once
 //! with its arguments, then its runtime kind selects the builtin or the
-//! universal method dispatcher, which finds an own or inherited user method and
-//! still reaches the builtin through the prototype for a Date, a number or an
-//! array. Known class receivers are left to the class dispatch tower.
+//! ordinary method site (`expr/method_site.rs`), which finds an own or inherited
+//! user method and still reaches the builtin through the prototype for a Date, a
+//! number or an array. Known class receivers are left to the class dispatch tower.
 //!
 //! A matching KIND is not the whole condition either (#11493). A Date or an
 //! array is an object and can carry an own property that shadows the builtin:
 //! `const d: any = new Date(0); d.getTime = () => 42; d.getTime()` passed the
 //! Date check and returned `0`. So a heap receiver of the right kind asks the
 //! #10943 own-override test before it takes the builtin, and one that may own
-//! the name takes the dispatcher instead. A number or a Symbol is a primitive
+//! the name takes the method site instead. A number or a Symbol is a primitive
 //! and owns nothing, so those arms go straight to the builtin as before.
 
 use anyhow::Result;
 use perry_hir::Expr;
 
 use super::own_override_guard::emit_own_override_branch;
-use crate::expr::{lower_expr, nanbox_string_inline, unbox_to_i64, FnCtx};
-use crate::rooting::{any_operand_may_collect, open_rooted_group, Repr};
+use crate::expr::{FnCtx, lower_expr, nanbox_string_inline, unbox_to_i64};
+use crate::rooting::{Repr, any_operand_may_collect, open_rooted_group};
 use crate::type_analysis::{
     is_array_expr, is_native_module_dynamic_index, is_numeric_expr, is_string_expr,
     receiver_class_name,
 };
-use crate::types::{DOUBLE, I1, I32, I64, I8, PTR};
+use crate::types::{DOUBLE, I1, I8, I32, I64, PTR};
 
 use super::is_date_receiver;
 
@@ -354,17 +354,60 @@ fn guarded_call(
     guard: Option<ReceiverKind>,
     builtin: impl FnOnce(&mut FnCtx<'_>, &str, Option<&str>, &[String]) -> String,
 ) -> Result<String> {
+    let first = guard.is_some()
+        && crate::expr::method_site::args_may_observe_lookup(ctx, args)
+        && crate::expr::method_site::method_site_enabled(ctx, property, args.len());
+    if first && guard == Some(ReceiverKind::Array) {
+        // The split site has an entry for each of an array's methods.
+        return super::super::console_promise::lower_split_method_call(
+            ctx,
+            object,
+            property,
+            args,
+            call_byte_offset,
+            &[],
+            super::super::console_promise::SplitCallTail {
+                optional: None,
+                continuation: None,
+            },
+        );
+    }
     let own_check = guard.is_some_and(ReceiverKind::can_own_properties);
-    let mut group = open_rooted_group(args.len() + 1);
+    let mut group = open_rooted_group(args.len() + 1 + usize::from(first));
     let recv_box = lower_expr(ctx, object)?;
-    let recv_collects = own_check || any_operand_may_collect(ctx, args.iter());
+    let recv_collects = own_check || first || any_operand_may_collect(ctx, args.iter());
     let rooted_recv = group.adopt_emitted(ctx, Repr::Boxed, &recv_box, recv_collects);
+    // An argument that can run code comes after the read of the method.
+    let looked = if first {
+        crate::expr::calls::emit_call_location_at(ctx, call_byte_offset);
+        let skip = match guard {
+            Some(ReceiverKind::Date) => {
+                let date = crate::runtime_abi::GC_TYPE_DATE_CELL;
+                Some(super::read_first::emit_unnamed_cell(ctx, &recv_box, date))
+            }
+            Some(ReceiverKind::Number) => {
+                Some(super::read_first::emit_plain_number(ctx, &recv_box))
+            }
+            _ => None,
+        };
+        Some(super::emit_lookup_first(
+            ctx,
+            &mut group,
+            property,
+            &recv_box,
+            args,
+            skip.as_deref(),
+        ))
+    } else {
+        None
+    };
     for (i, arg) in args.iter().enumerate() {
         let collects = own_check || any_operand_may_collect(ctx, args[i + 1..].iter());
         group.lower(ctx, arg, collects)?;
     }
     let recv = group.reread_emitted(ctx, rooted_recv);
     let arg_vals = group.reread_all(ctx)?;
+    let looked = looked.map(|looked| looked.reread(ctx, &group));
 
     let Some(kind) = guard else {
         let value = builtin(ctx, &recv, None, &arg_vals);
@@ -390,7 +433,7 @@ fn guarded_call(
     // primitive (a number, a `toLocaleString()` primitive or Symbol) has no
     // own test, so the byte joins the kind test: the Number byte, or for
     // `toLocaleString()` — six families — the one "anything modified" byte.
-    // A failed proof takes the generic arm, the universal dispatcher, which
+    // A failed proof takes the generic arm, the ordinary method site, which
     // performs the real `Get` and call. No new block, no new arm.
     let heap_label = own_label.as_deref().unwrap_or(&builtin_label);
     let pristine = match kind {
@@ -407,12 +450,24 @@ fn guarded_call(
             Some(ctx.block().xor(I1, &patched, "true"))
         }
     };
+    // A method that was read as a value is the one to call.
+    let pristine = match &looked {
+        Some(looked) => {
+            let bits = ctx.block().bitcast_double_to_i64(&looked.value);
+            let named = crate::expr::method_site::emit_by_name_test(ctx.block(), &bits);
+            Some(match pristine {
+                Some(pristine) => ctx.block().and(I1, &pristine, &named),
+                None => named,
+            })
+        }
+        None => pristine,
+    };
     let pristine = pristine.as_deref().unwrap_or("true");
     let time = emit_receiver_kind_branch(
         ctx,
         kind,
         &recv,
-        &pristine,
+        pristine,
         heap_label,
         &builtin_label,
         &generic_label,
@@ -455,13 +510,24 @@ fn guarded_call(
 
     ctx.current_block = generic_idx;
     let (generic_recv, generic_args) = reread(ctx)?;
-    let generic_value = super::super::console_promise::emit_native_method_str_dispatch_plain(
-        ctx,
-        property,
-        call_byte_offset,
-        &generic_recv,
-        &generic_args,
-    );
+    // A user method of the builtin's name (dayjs's `toISOString`, decimal.js's
+    // `toFixed`) is an ordinary method call: the ordinary method site (#10594).
+    let generic_value = match &looked {
+        Some(looked) => looked.call(
+            ctx,
+            property,
+            call_byte_offset,
+            &generic_recv,
+            &generic_args,
+        ),
+        None => super::super::console_promise::emit_native_method_str_dispatch(
+            ctx,
+            property,
+            call_byte_offset,
+            &generic_recv,
+            &generic_args,
+        ),
+    };
     let generic_end = ctx.block().label.clone();
     ctx.block().br(&merge_label);
 
@@ -475,6 +541,16 @@ fn guarded_call(
     );
     group.release(ctx);
     Ok(value)
+}
+
+/// A number is any IEEE double outside Perry's positive tag band
+/// 0x7FF9..=0x7FFF (`JSValue::is_number`).
+pub(super) fn emit_is_number(blk: &mut crate::block::LlBlock, recv: &str) -> String {
+    let bits = blk.bitcast_double_to_i64(recv);
+    let tag = blk.lshr(I64, &bits, "48");
+    let band_offset = blk.sub(I64, &tag, crate::nanbox::SHORT_STRING_TAG_TOP16_I64);
+    let in_tag_band = blk.icmp_ult(I64, &band_offset, "7");
+    blk.xor(I1, &in_tag_band, "true")
 }
 
 /// Branch on whether the NaN-boxed `recv` has the kind the builtin requires:
@@ -557,15 +633,9 @@ fn emit_receiver_kind_branch(
             blk.cond_br(&is_symbol, builtin_label, generic_label);
             None
         }
-        // A number is any IEEE double outside Perry's positive tag band
-        // 0x7FF9..=0x7FFF (`JSValue::is_number`).
         ReceiverKind::Number => {
             let blk = ctx.block();
-            let bits = blk.bitcast_double_to_i64(recv);
-            let tag = blk.lshr(I64, &bits, "48");
-            let band_offset = blk.sub(I64, &tag, crate::nanbox::SHORT_STRING_TAG_TOP16_I64);
-            let in_tag_band = blk.icmp_ult(I64, &band_offset, "7");
-            let is_number = blk.xor(I1, &in_tag_band, "true");
+            let is_number = emit_is_number(blk, recv);
             let is_number = blk.and(I1, &is_number, pristine);
             blk.cond_br(&is_number, builtin_label, generic_label);
             None
@@ -579,7 +649,9 @@ fn emit_receiver_kind_branch(
         ReceiverKind::Array => {
             const POINTER_TAG_TOP16: &str = "32765"; // 0x7FFD
             const HANDLE_BAND_TOP: &str = crate::expr::receiver_range::HANDLE_BAND_TOP_LITERAL;
-            const HEAP_LIMIT: &str = "140737488355328"; // 2^47
+            let heap_limit =
+                crate::target_layout::heap_addr_upper_bound_exclusive(ctx.target_triple)
+                    .to_string();
             const GC_FLAG_FORWARDED_I8: &str = "-128"; // 0x80 as i8
             let header_idx = ctx.new_block("kindguard.array_header");
             let header_label = ctx.block_label(header_idx);
@@ -589,7 +661,7 @@ fn emit_receiver_kind_branch(
             let is_pointer = blk.icmp_eq(I64, &tag, POINTER_TAG_TOP16);
             let handle = unbox_to_i64(blk, recv);
             let above_band = blk.icmp_ugt(I64, &handle, HANDLE_BAND_TOP);
-            let below_limit = blk.icmp_ult(I64, &handle, HEAP_LIMIT);
+            let below_limit = blk.icmp_ult(I64, &handle, &heap_limit);
             let in_heap = blk.and(I1, &above_band, &below_limit);
             let candidate = blk.and(I1, &is_pointer, &in_heap);
             blk.cond_br(&candidate, &header_label, generic_label);

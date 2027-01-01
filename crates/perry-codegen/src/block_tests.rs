@@ -9,10 +9,12 @@ fn byte_owner_lifetime_uses_follow_only_actual_calls() {
     block.add(I32, "1", "2");
     block.call_void("js_shadow_slot_set", &[]);
     block.call(PTR, "js_native_buffer_data_ptr", &[]);
-    assert!(!block
-        .insts()
-        .iter()
-        .any(|i| i.scan_str().contains("asm sideeffect")));
+    assert!(
+        !block
+            .insts()
+            .iter()
+            .any(|i| i.scan_str().contains("asm sideeffect"))
+    );
     block.call(DOUBLE, "collecting_callee", &[]);
     block.call_void("collecting_void_callee", &[]);
     let mut continuation = super::LlBlock::new("next", counter);
@@ -185,9 +187,10 @@ fn call_with_args() {
     let mut b = fresh();
     let r = b.call(DOUBLE, "js_nanbox_string", &[(I64, "%handle")]);
     assert_eq!(r, "%r1");
-    assert!(b
-        .to_ir()
-        .contains("call double @js_nanbox_string(i64 %handle)"));
+    assert!(
+        b.to_ir()
+            .contains("call double @js_nanbox_string(i64 %handle)")
+    );
 }
 
 #[test]
@@ -262,9 +265,9 @@ fn indirect_invoke_uses_opaque_pointer_syntax() {
     let r = b.call_indirect(DOUBLE, "%callback", &[(I64, "%closure"), (DOUBLE, "%arg")]);
     assert_eq!(r, "%r1");
     assert_eq!(
-            b.to_ir(),
-            "entry.0:\n  %r1 = invoke double %callback(i64 %closure, double %arg) to label %eh.cont2 unwind label %catch.0\neh.cont2:"
-        );
+        b.to_ir(),
+        "entry.0:\n  %r1 = invoke double %callback(i64 %closure, double %arg) to label %eh.cont2 unwind label %catch.0\neh.cont2:"
+    );
 }
 
 #[test]
@@ -274,9 +277,9 @@ fn indirect_gc_leaf_invoke_places_the_attribute_before_the_successor() {
     let r = b.call_indirect_gc_leaf(DOUBLE, "%callback", &[(I64, "%closure"), (DOUBLE, "%arg")]);
     assert_eq!(r, "%r1");
     assert_eq!(
-            b.to_ir(),
-            "entry.0:\n  %r1 = invoke double %callback(i64 %closure, double %arg) \"gc-leaf-function\" to label %eh.cont2 unwind label %catch.0\neh.cont2:"
-        );
+        b.to_ir(),
+        "entry.0:\n  %r1 = invoke double %callback(i64 %closure, double %arg) \"gc-leaf-function\" to label %eh.cont2 unwind label %catch.0\neh.cont2:"
+    );
 }
 
 #[test]
@@ -462,4 +465,64 @@ fn a_call_in_an_emitter_cold_arm_says_cold_at_the_site() {
         "{}",
         cold[4]
     );
+}
+
+/// R-RELEASE-ENTRY: the release point stands directly before a call that may
+/// create a native cell, after the instructions that evaluate its arguments;
+/// other runtime calls, re-entering ones too, get none, and neither does a
+/// target whose compiled loops poll.
+#[test]
+fn a_call_that_may_create_a_native_cell_runs_owed_releases_after_its_arguments() {
+    use crate::types::{DOUBLE, VOID};
+    let row = |births_native| {
+        let mut row = perry_gc_effects::Entry::unknown(perry_gc_effects::Class::Reenters, true);
+        row.births_native = births_native;
+        row
+    };
+    let table = [
+        ("js_makes_a_cell".to_string(), row(true)),
+        ("js_reenters_only".to_string(), row(false)),
+    ]
+    .into_iter()
+    .collect();
+    let effects = std::sync::Arc::new(crate::gc_call_effects::GcEffects::from_sidecar(&table));
+    let calls = |scan: bool| {
+        let _pin = if scan {
+            crate::codegen::helpers::NativeRootsPin::scan()
+        } else {
+            crate::codegen::helpers::NativeRootsPin::shadow()
+        };
+        let mut f = crate::function::LlFunction::new("f", VOID, vec![]);
+        f.set_gc_effects(std::sync::Arc::clone(&effects));
+        f.create_block("entry");
+        let block = f.block_mut(0).unwrap();
+        let argument = block.call(DOUBLE, "js_reenters_only", &[]);
+        block.call(DOUBLE, "js_makes_a_cell", &[(DOUBLE, &argument)]);
+        // An extension crate defines it: no row of the archives.
+        block.call(DOUBLE, "js_better_sqlite3_open", &[(DOUBLE, &argument)]);
+        block.call(DOUBLE, "perry_fn_user", &[(DOUBLE, &argument)]);
+        block
+            .insts()
+            .iter()
+            .map(|i| {
+                let mut line = String::new();
+                i.render_into(&mut line);
+                let name = line.split('@').nth(1).unwrap_or("");
+                name.split('(').next().unwrap_or("").to_string()
+            })
+            .collect::<Vec<_>>()
+    };
+    let entry = crate::gc_call_effects::NATIVE_ENTRY;
+    assert_eq!(
+        calls(true),
+        [
+            "js_reenters_only",
+            entry,
+            "js_makes_a_cell",
+            entry,
+            "js_better_sqlite3_open",
+            "perry_fn_user"
+        ]
+    );
+    assert!(!calls(false).iter().any(|c| c == entry));
 }

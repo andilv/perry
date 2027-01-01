@@ -8,13 +8,13 @@
 use std::collections::HashMap;
 
 use crate::module::LlModule;
-use crate::types::{DOUBLE, I32, I64, I8, PTR};
+use crate::types::{DOUBLE, I8, I32, I64, PTR};
 
 use super::opts::{NamespaceEntry, NamespaceEntryKind};
 
 // Relocated to `static_fields.rs` (file-size cap); re-exported so the
 // existing `helpers::init_static_fields_*` paths keep resolving.
-pub(super) use super::static_fields::{init_static_fields_early, init_static_fields_late};
+pub(super) use super::static_fields::init_static_fields_early;
 
 // The generator body predicates are the function prototype-kind
 // predicate's (`perry_hir::fn_proto`), which the whole-program solver reads
@@ -36,8 +36,15 @@ pub(crate) fn precise_root_analysis_enabled() -> bool {
     true
 }
 
-/// Statepoints are mandatory wherever the runtime can consume native maps.
-pub(crate) fn rs4gc_enabled() -> bool {
+/// Whether this module is compiled for a scan target: the runtime finds stack
+/// references by its scan of the stack and the compiler emits no root
+/// bookkeeping. On wasm that is the stack in linear memory, into which
+/// `inprocess/stack_stores.rs` writes what a call needs kept. Every other
+/// target keeps shadow frames. One predicate; a module is one or the other.
+///
+/// It says where references are found, not when a collection may start:
+/// [`any_allocation_collects`].
+pub(crate) fn scan_roots() -> bool {
     #[cfg(any(test, feature = "testing"))]
     if let Some(pinned) = NATIVE_ROOTS_OVERRIDE.with(|c| c.get()) {
         return pinned;
@@ -45,12 +52,22 @@ pub(crate) fn rs4gc_enabled() -> bool {
     NATIVE_ROOTS_TARGET_OK.with(|c| c.get())
 }
 
+/// Whether due collector work is served at any allocation, so that compiled
+/// loops hold no poll. True where the scan reads every frame whole, registers
+/// included. On wasm it cannot see the locals of the runtime's own frames
+/// (`pheap::scan::any_point` in the runtime, rule NP-6), so due work waits for
+/// a loop poll or a microtask boundary there, as on a shadow target.
+pub(crate) fn any_allocation_collects() -> bool {
+    scan_roots() && !LINEAR_MEMORY_STACK.with(|c| c.get())
+}
+
 thread_local! {
     static NATIVE_ROOTS_TARGET_OK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LINEAR_MEMORY_STACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // The pin's backing cell. Separate from `NATIVE_ROOTS_TARGET_OK` on purpose:
-// `compile_module` calls `set_native_roots_for_target` per module, so a pin
+// `compile_module` calls `set_scan_target` per module, so a pin
 // that wrote the target cell would be overwritten the moment the test invoked
 // codegen. This is consulted FIRST and the per-module decision cannot clear it.
 #[cfg(any(test, feature = "testing"))]
@@ -61,7 +78,7 @@ thread_local! {
 
 /// Test-support RAII pin for the root lowering under test.
 ///
-/// Native roots are the default, so a test that asserts on shadow-stack IR has to SAY so.
+/// A test that asserts on shadow-stack IR has to SAY so.
 ///
 /// Thread-local and restoring, so one test pinning a lowering cannot change
 /// another's — the same discipline `arena::quarantine`'s `ProtectionModeGuard`
@@ -83,12 +100,9 @@ impl NativeRootsPin {
         NativeRootsPin(NATIVE_ROOTS_OVERRIDE.with(|c| c.replace(Some(false))))
     }
 
-    /// Pin this thread to the **native-roots** (RS4GC statepoint) lowering:
-    /// `ptr addrspace(1)` root allocas, `gc "statepoint-example"`, relocations
-    /// inserted by LLVM.
-    ///
-    /// Test-only override for assertions that share platform-rooting fixtures.
-    pub fn native() -> Self {
+    /// Pin this thread to the **scan** lowering: no root bookkeeping, value
+    /// homes are ordinary `i64` locals.
+    pub fn scan() -> Self {
         NativeRootsPin(NATIVE_ROOTS_OVERRIDE.with(|c| c.replace(Some(true))))
     }
 }
@@ -100,44 +114,48 @@ impl Drop for NativeRootsPin {
     }
 }
 
-/// Decide, once per module, whether native roots are the right lowering for
-/// this target. Same set-per-module discipline as `set_jscvt_for_target`.
-///
-/// This is what makes "statepoints by default" safe to say. Support is
-/// per-target, not global: `gc_map` REFUSES to emit a map for a target whose
-/// frame bases the runtime cannot resolve, because a map nothing reads loses
-/// roots silently. A blanket default would therefore turn every watchOS
-/// `arm64_32` and ARM64-Windows compile into a hard error.
-///
-/// So the default is *native roots where the runtime can walk, shadow stack
-/// where it cannot*. Both are correct rooting mechanisms — #7340 split the
-/// root-set analysis from its lowering precisely so the choice could be made
-/// per-target instead of per-build. Falling back here is not "no roots"; it is
-/// the other lowering of the same analysis.
-///
-/// **Keep this predicate in agreement with `gc_map`'s refusals.** If this says
-/// yes where the emitter says no, the compile fails outright; the emitter is
-/// the authority and this must not be looser than it.
-pub(crate) fn set_native_roots_for_target(triple: &str) {
-    // aarch64/arm64 and x86_64 only, mirroring gc_map's `arch_supported`.
+/// Decide, once per module, which of the two lowerings this target takes.
+/// Same set-per-module discipline as `set_jscvt_for_target`. Shadow frames are
+/// not "no roots": they are the other lowering of the same root-set analysis.
+pub(crate) fn set_scan_target(triple: &str) {
+    NATIVE_ROOTS_TARGET_OK.with(|c| c.set(scan_target(triple)));
+    LINEAR_MEMORY_STACK.with(|c| c.set(linear_memory_stack(triple)));
+}
+
+/// Whether the scanned stack of `triple` is the one in linear memory: WASI.
+pub(crate) fn linear_memory_stack(triple: &str) -> bool {
+    triple.starts_with("wasm32") && triple.contains("wasi")
+}
+
+/// The decision [`set_scan_target`] records, for a reader that
+/// runs before any module of the program is compiled.
+pub(crate) fn scan_target(triple: &str) -> bool {
+    if linear_memory_stack(triple) {
+        return true;
+    }
+    // aarch64/arm64 and x86_64 only.
     let arch_ok = (triple.starts_with("aarch64")
         || triple.starts_with("arm64")
         || triple.starts_with("x86_64"))
-        // watchOS ILP32: 32-bit pointers, and the runtime's map loader is
-        // gated to 64-bit Apple, so a map here would be read by nothing.
+        // watchOS ILP32: 32-bit pointers.
         && !triple.starts_with("arm64_32");
-    // Windows has a walker only on x86-64 (#7354): ARM64 Windows passes the
-    // arch check and is COFF, but its CONTEXT layout and register model differ,
-    // so no frame would ever be visited.
-    let windows_ok = target_os_of(triple) != Some("windows") || triple.starts_with("x86_64");
-    // Match the runtime section locator and walker, not merely the ELF format.
-    // Android and OpenHarmony have distinct target_os values and no native
-    // map reader.
-    let reader_ok = matches!(
+    // The systems whose stack bounds and callee-saved registers the runtime
+    // reads (`pheap/os.rs` `stack_bounds`, `pheap/scan.rs` `capture_origin`).
+    let os_ok = matches!(
         target_os_of(triple),
-        Some("macos" | "ios" | "tvos" | "watchos" | "visionos" | "windows" | "linux")
+        Some(
+            "macos"
+                | "ios"
+                | "tvos"
+                | "watchos"
+                | "visionos"
+                | "windows"
+                | "linux"
+                | "android"
+                | "ohos"
+        )
     );
-    NATIVE_ROOTS_TARGET_OK.with(|c| c.set(arch_ok && windows_ok && reader_ok));
+    arch_ok && os_ok
 }
 
 thread_local! {
@@ -211,32 +229,9 @@ pub(crate) fn ilp32_target() -> bool {
     ILP32_TARGET.with(|c| c.get())
 }
 
-/// Whether precise roots should use a native-stack metadata backend rather
-/// than Perry's heap-backed shadow frame.
-pub(crate) fn native_stack_roots_enabled() -> bool {
-    rs4gc_enabled()
-}
-
-/// `PERRY_GC_SAFEPOINT_ONLY=1` — the explicit-safepoint collection contract
-/// (research, `exp/stackmap-viability`). The runtime enforces that a
-/// precise-root collection only begins at a declared safepoint; under that
-/// guarantee, audited allocate-but-never-reenter helpers
-/// (`GcCallEffect::AllocNoReentry`) need no statepoint. Participates in both
-/// build and object cache keys.
-pub(crate) fn gc_safepoint_only_contract_enabled() -> bool {
-    use std::sync::OnceLock;
-    static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        matches!(
-            std::env::var("PERRY_GC_SAFEPOINT_ONLY").as_deref(),
-            Ok("1") | Ok("on") | Ok("true") | Ok("strict")
-        )
-    })
-}
-
-/// Inline shadow slots exist only on targets without native stack maps.
+/// Inline shadow slots exist only on shadow targets.
 pub(crate) fn inline_shadow_slot_enabled() -> bool {
-    !native_stack_roots_enabled()
+    !scan_roots()
 }
 
 /// Inline-hot-small gate. Default ON. When enabled, small functions
@@ -248,12 +243,7 @@ pub(crate) fn inline_shadow_slot_enabled() -> bool {
 pub(crate) fn inline_hot_small_enabled() -> bool {
     use std::sync::OnceLock;
     static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_INLINE_HOT_SMALL").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *CACHED.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_INLINE_HOT_SMALL"))
 }
 
 /// LLVM `-inlinehint-threshold` used for `inlinehint`-marked callees when the
@@ -359,16 +349,18 @@ pub(super) fn guarded_specialization_source_small(statements: usize) -> bool {
     statements <= inline_hot_small_size_cap()
 }
 
+/// In a build that is not for speed no body fits: it stays a call.
 #[inline]
 pub(super) fn guarded_specialization_fits_preinline_budget(ir_bytes: usize) -> bool {
-    ir_bytes <= GUARDED_SPECIALIZATION_PREINLINE_MAX_IR_BYTES
+    crate::linker::builds_for_speed() && ir_bytes <= GUARDED_SPECIALIZATION_PREINLINE_MAX_IR_BYTES
 }
 
 /// [`guarded_specialization_fits_preinline_budget`] plus the source-small arm.
 #[inline]
 pub(crate) fn guarded_specialization_admits_preinline(ir_bytes: usize, statements: usize) -> bool {
     guarded_specialization_fits_preinline_budget(ir_bytes)
-        || (guarded_specialization_source_small(statements)
+        || (crate::linker::builds_for_speed()
+            && guarded_specialization_source_small(statements)
             && ir_bytes <= guarded_specialization_source_small_max_ir_bytes())
 }
 
@@ -505,12 +497,7 @@ pub(crate) fn check_contracts() -> bool {
 pub(crate) fn write_barriers_enabled() -> bool {
     use std::sync::OnceLock;
     static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_WRITE_BARRIERS").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *CACHED.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_WRITE_BARRIERS"))
 }
 
 thread_local! {
@@ -551,22 +538,17 @@ thread_local! {
 /// arm64 macOS triples opt in — every Apple Silicon Mac (M1+) is ≥ ARMv8.4,
 /// while iOS/tvOS device targets can still cover A7–A11 chips (ARMv8.0–8.2,
 /// no JSCVT — `fjcvtzs` would be an illegal instruction) and generic aarch64
-/// (Graviton2/Neoverse-N1) lacks it too. `PERRY_JSCVT=0/off/false` reverts
-/// `toint32_wrap` to the portable guarded `fptosi` + shift/select tower (A/B
-/// bisection; keyed into the object cache). Same thread-local per-module
-/// discipline as `FULL_OUTLINE_IC` above.
+/// (Graviton2/Neoverse-N1) lacks it too: there
+/// `toint32_wrap` emits the portable guarded `fptosi` + shift/select tower.
+/// Same thread-local per-module discipline as `FULL_OUTLINE_IC` above.
 pub(crate) fn jscvt_enabled() -> bool {
     JSCVT.with(|c| c.get())
 }
 
 pub(crate) fn set_jscvt_for_target(triple: &str) {
-    let env_off = matches!(
-        std::env::var("PERRY_JSCVT").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    );
     let target_has_jscvt = (triple.starts_with("arm64") || triple.starts_with("aarch64"))
         && target_os_of(triple) == Some("macos");
-    JSCVT.with(|c| c.set(target_has_jscvt && !env_off));
+    JSCVT.with(|c| c.set(target_has_jscvt));
 }
 
 /// Lever B (#5334) full-outline gate for class-field IC diamonds. Set ONCE per
@@ -650,11 +632,19 @@ pub(crate) fn decide_full_outline_ic(callable_count: usize) -> bool {
 ///
 /// `PERRY_CODEGEN_UNIT_SIZE` overrides callables/unit;
 /// `PERRY_CODEGEN_UNIT_BYTES` overrides generated IR bytes/unit.
-pub(crate) fn decide_codegen_units(callable_count: usize, estimated_ir_bytes: usize) -> usize {
-    if let Ok(v) = std::env::var("PERRY_CODEGEN_UNITS") {
-        if let Ok(n) = v.parse::<usize>() {
-            return n.max(1);
-        }
+///
+/// In a debug build (`-O0`) the unit is also what an edit recompiles, so its
+/// size is the goal for every module and there is no size below which a
+/// module stays whole.
+pub(crate) fn decide_codegen_units(
+    callable_count: usize,
+    estimated_ir_bytes: usize,
+    debug: bool,
+) -> usize {
+    if let Ok(v) = std::env::var("PERRY_CODEGEN_UNITS")
+        && let Ok(n) = v.parse::<usize>()
+    {
+        return n.max(1);
     }
     const MIN_CALLABLES_TO_SPLIT: usize = 8_000;
     // Real-app calibration (OpenCode's split CLI): the estimator reports only
@@ -679,6 +669,12 @@ pub(crate) fn decide_codegen_units(callable_count: usize, estimated_ir_bytes: us
     // on every machine.
     const MIN_IR_BYTES_TO_SPLIT: usize = 8 * 1024 * 1024;
     const DEFAULT_IR_BYTES_PER_UNIT: usize = 20 * 1024 * 1024;
+    // After an edit a debug build compiles the units whose text changed again,
+    // so small units keep that short. Each unit has a cost of its own, its
+    // declarations and one more object to write and to link: 15 to 25% of what
+    // 1 MiB of IR costs to compile at -O0 (TypeScript compiler sources), so the
+    // size is 2 MiB: as short after an edit there, half that cost up front.
+    const DEBUG_IR_BYTES_PER_UNIT: usize = 2 * 1024 * 1024;
     const MAX_UNITS: usize = 128;
     let target_callables = std::env::var("PERRY_CODEGEN_UNIT_SIZE")
         .ok()
@@ -689,13 +685,19 @@ pub(crate) fn decide_codegen_units(callable_count: usize, estimated_ir_bytes: us
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_IR_BYTES_PER_UNIT);
+        .unwrap_or(if debug {
+            DEBUG_IR_BYTES_PER_UNIT
+        } else {
+            DEFAULT_IR_BYTES_PER_UNIT
+        });
     let by_callables = if callable_count >= MIN_CALLABLES_TO_SPLIT {
         callable_count.div_ceil(target_callables)
     } else {
         1
     };
-    let by_ir = if estimated_ir_bytes >= MIN_IR_BYTES_TO_SPLIT {
+    let by_ir = if debug {
+        estimated_ir_bytes.div_ceil(target_ir_bytes)
+    } else if estimated_ir_bytes >= MIN_IR_BYTES_TO_SPLIT {
         estimated_ir_bytes.div_ceil(target_ir_bytes).max(2)
     } else {
         1
@@ -709,8 +711,8 @@ mod codegen_unit_tests {
 
     #[test]
     fn splits_medium_generated_modules_before_the_llvm_memory_cliff() {
-        assert_eq!(decide_codegen_units(800, 16 * 1024 * 1024), 2);
-        assert_eq!(decide_codegen_units(800, 45 * 1024 * 1024), 3);
+        assert_eq!(decide_codegen_units(800, 16 * 1024 * 1024, false), 2);
+        assert_eq!(decide_codegen_units(800, 45 * 1024 * 1024, false), 3);
     }
 
     /// A one-module program below the memory gate still gets two LLVM
@@ -718,10 +720,20 @@ mod codegen_unit_tests {
     /// in one serial unit once its proven facts shrank the IR.
     #[test]
     fn splits_a_single_large_module_for_parallel_llvm() {
-        assert_eq!(decide_codegen_units(414, 7 * 1024 * 1024), 1);
-        assert_eq!(decide_codegen_units(414, 8 * 1024 * 1024), 2);
-        assert_eq!(decide_codegen_units(414, 14 * 1024 * 1024), 2);
-        assert_eq!(decide_codegen_units(414, 22 * 1024 * 1024), 2);
+        assert_eq!(decide_codegen_units(414, 7 * 1024 * 1024, false), 1);
+        assert_eq!(decide_codegen_units(414, 8 * 1024 * 1024, false), 2);
+        assert_eq!(decide_codegen_units(414, 14 * 1024 * 1024, false), 2);
+        assert_eq!(decide_codegen_units(414, 22 * 1024 * 1024, false), 2);
+    }
+
+    #[test]
+    fn a_debug_build_splits_every_module_by_size() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(decide_codegen_units(10, 0, true), 1);
+        assert_eq!(decide_codegen_units(10, 2 * MIB, true), 1);
+        assert_eq!(decide_codegen_units(10, 2 * MIB + 1, true), 2);
+        assert_eq!(decide_codegen_units(414, 14 * MIB, true), 7);
+        assert_eq!(decide_codegen_units(414, 500 * MIB, true), 128);
     }
 }
 
@@ -745,28 +757,26 @@ pub(crate) fn unknown_func_wrapper_name(module_prefix: &str) -> String {
     format!("__perry_wrap_{}", unknown_func_name(module_prefix))
 }
 
+/// The node:stream base `class` inherits, walked by parent name. A parent
+/// resolved to a program class (`Class::extends`) is that class, whatever its
+/// name.
 pub(super) fn node_stream_parent_kind(
     classes: &HashMap<String, &perry_hir::Class>,
     class: &perry_hir::Class,
 ) -> Option<&'static str> {
-    let mut cur = class.extends_name.as_deref();
-    let mut depth = 0usize;
-    while let Some(name) = cur {
-        match name {
-            "Readable" => return Some("readable"),
-            "Duplex" => return Some("duplex"),
-            "Transform" => return Some("transform"),
-            "PassThrough" => return Some("passthrough"),
-            _ => {}
+    let mut cur = class;
+    for _ in 0..=32 {
+        let name = cur.extends_name.as_deref()?;
+        if cur.extends.is_none() {
+            match name {
+                "Readable" => return Some("readable"),
+                "Duplex" => return Some("duplex"),
+                "Transform" => return Some("transform"),
+                "PassThrough" => return Some("passthrough"),
+                _ => {}
+            }
         }
-        cur = classes
-            .get(name)
-            .copied()
-            .and_then(|parent| parent.extends_name.as_deref());
-        depth += 1;
-        if depth > 32 {
-            break;
-        }
+        cur = classes.get(name).copied()?;
     }
     None
 }
@@ -822,11 +832,7 @@ pub(super) fn collect_return_class(
             } => {
                 let lhs = resolve_class(then_expr, func_returns_class)?;
                 let rhs = resolve_class(else_expr, func_returns_class)?;
-                if lhs == rhs {
-                    Some(lhs)
-                } else {
-                    None
-                }
+                if lhs == rhs { Some(lhs) } else { None }
             }
             Expr::Sequence(exprs) => exprs
                 .last()
@@ -1146,7 +1152,7 @@ fn has_numeric_version_suffix(component: &str, prefix: &str) -> bool {
 
 #[cfg(test)]
 mod target_os_tests {
-    use super::{default_target_triple, resolve_target_triple, target_os_of, TARGET_NAMES};
+    use super::{TARGET_NAMES, default_target_triple, resolve_target_triple, target_os_of};
 
     #[test]
     fn target_aliases_resolve_and_classify_to_the_rust_target_os() {
@@ -1291,41 +1297,6 @@ pub(crate) fn emit_buffer_alias_metadata(llmod: &mut LlModule) {
     }
 }
 
-pub(super) fn register_module_globals_as_gc_roots(
-    ctx: &mut crate::expr::FnCtx<'_>,
-    module_globals: &HashMap<u32, String>,
-) {
-    // Sort by id for deterministic emit order (helps with diff-testing
-    // the generated IR and matches the existing `class_keys` pattern).
-    let mut entries: Vec<(&u32, &String)> = module_globals.iter().collect();
-    entries.sort_by_key(|(id, _)| **id);
-    // A global of another module (`Module::imported_globals`) is rooted there.
-    let own = format!("perry_global_{}__", ctx.strings.module_prefix());
-    entries.retain(|(_, name)| name.starts_with(&own));
-    for (_, global_name) in entries {
-        let addr = ctx.block().ptrtoint(&format!("@{}", global_name), I64);
-        ctx.block()
-            .call_void("js_gc_register_global_root", &[(I64, &addr)]);
-    }
-
-    // Static class-field globals (`@perry_static_<mod>__<Class>__<field>`)
-    // hold NaN-boxed any-values just like module globals, so they are registered as roots:
-    // when the write-site class-id lookup misses, the global is the ONLY reference. The map
-    // can hold one global under several keys (class name + import alias) — dedupe.
-    // Cross-module duplicates (defining module + importers both register the
-    // same linked address) are harmless: GLOBAL_ROOTS tolerates duplicate
-    // entries (double mark/rewrite is idempotent).
-    let static_names: std::collections::BTreeSet<&String> =
-        ctx.static_field_globals.values().collect();
-    for global_name in static_names {
-        let addr = ctx.block().ptrtoint(&format!("@{}", global_name), I64);
-        ctx.block()
-            .call_void("js_gc_register_global_root", &[(I64, &addr)]);
-    }
-    // Guarded class environments: hand the runtime their state and slots.
-    crate::expr::class_env::register_class_envs(ctx);
-}
-
 /// Issue #100: emit the IR that populates this module's
 /// `@__perry_ns_<module_prefix>` global from the resolved namespace
 /// entry list. Called at the end of `__perry_init_<prefix>` (or `main`
@@ -1382,12 +1353,8 @@ pub(super) fn emit_namespace_populator(
     let buf_len = n.max(1);
     // The namespace's compiler-owned layout, when it has one: the object is
     // born in its final shape and only the values are passed.
-    let layout_keys = crate::layout_desc::namespace_layout(
-        entries,
-        permanent_image,
-        ctx.target_triple,
-        adopt_cjs_exports,
-    );
+    let layout_keys =
+        crate::layout_desc::namespace_layout(entries, permanent_image, adopt_cjs_exports);
     let layout = layout_keys.is_some();
 
     // Alloca the four parallel buffers — in the entry block, like every
@@ -1442,7 +1409,9 @@ pub(super) fn emit_namespace_populator(
             // each sub-emission can re-borrow ctx mutably for runtime calls
             // / declares; then root it in this scope's group.
             let val_str = match &entry.kind {
-                NamespaceEntryKind::LocalVar { .. } | NamespaceEntryKind::ForeignVar { .. } => {
+                NamespaceEntryKind::LocalVar { .. }
+                | NamespaceEntryKind::ForeignVar { .. }
+                | NamespaceEntryKind::LiveClass { .. } => {
                     let wrapper = namespace_live_getter_wrapper_symbol(module_prefix, i);
                     let blk = ctx.block();
                     let info = blk.fn_info_ref(&wrapper);
@@ -1470,7 +1439,7 @@ pub(super) fn emit_namespace_populator(
                     // for every user function; hand that wrapper to the same
                     // singleton allocator used by local function exports.
                     let wrapper_name =
-                        crate::symbol_names::function_wrapper(&source_prefix, &source_local);
+                        crate::symbol_names::function_wrapper(source_prefix, source_local);
                     let arity = *param_count;
                     let wrapper_params = crate::expr::body_call::js_body_param_types(arity);
                     ctx.pending_declares
@@ -1535,7 +1504,7 @@ pub(super) fn emit_namespace_populator(
     // Call `js_create_namespace(n, keys, key_lens, values, live_flags)` and store
     // the result into the namespace global. The result is a NaN-boxed
     // POINTER_TAG ObjectHeader; the global is already GC-rooted by
-    // `register_module_globals_as_gc_roots` is NOT — namespace globals
+    // `ModuleRoots` is NOT — namespace globals
     // aren't in `module_globals`. Register the address as a root here
     // so the object survives subsequent GC cycles.
     let n_str = format!("{}", n);
@@ -1632,7 +1601,7 @@ mod sanitize_tests {
 #[cfg(test)]
 mod guarded_specialization_preinline_tests {
     use super::{
-        guarded_specialization_fits_preinline_budget, GUARDED_SPECIALIZATION_PREINLINE_MAX_IR_BYTES,
+        GUARDED_SPECIALIZATION_PREINLINE_MAX_IR_BYTES, guarded_specialization_fits_preinline_budget,
     };
 
     #[test]
@@ -1686,12 +1655,11 @@ mod resolve_target_triple_tests {
 mod native_roots_target_tests {
     use super::*;
 
-    /// The default is "native roots where the runtime can walk, shadow stack
-    /// where it cannot". If this predicate is LOOSER than `gc_map`'s refusals,
-    /// the compile fails outright for those targets instead of falling back —
-    /// so these two lists must stay in agreement, and this test is the pin.
+    /// Every 64-bit native target is scanned: the runtime knows the stack
+    /// bounds and the callee-saved registers there. Everything else keeps the
+    /// shadow frames.
     #[test]
-    fn native_roots_default_matches_the_targets_gc_map_will_emit_for() {
+    fn every_64_bit_native_target_is_a_scan_target() {
         for triple in [
             "arm64-apple-macosx",
             "aarch64-apple-darwin",
@@ -1701,50 +1669,40 @@ mod native_roots_target_tests {
             "x86_64-apple-darwin",
             "x86_64-unknown-linux-gnu",
             "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+            "aarch64-linux-android",
+            "x86_64-linux-android",
+            "aarch64-unknown-linux-android29",
+            "x86_64-unknown-linux-android29",
+            "aarch64-unknown-linux-ohos",
+            "x86_64-unknown-linux-ohos",
         ] {
-            set_native_roots_for_target(triple);
-            assert!(
-                rs4gc_enabled(),
-                "{triple} has a working walker — native roots should be the default"
-            );
+            set_scan_target(triple);
+            assert!(scan_roots(), "{triple}: the runtime scans this stack");
+            assert!(any_allocation_collects(), "{triple}: no loop polls");
+        }
+        // The stack in linear memory is scanned, but a loop still polls.
+        for triple in ["wasm32-wasip1", "wasm32-wasip2", "wasm32-unknown-wasip1"] {
+            set_scan_target(triple);
+            assert!(scan_roots(), "{triple}: the runtime scans this stack");
+            assert!(!any_allocation_collects(), "{triple}: loops poll");
         }
 
         for triple in [
-            // ILP32: 32-bit pointers, and the runtime's map loader is gated to
-            // 64-bit Apple, so a map here would be read by nothing.
+            // ILP32: 32-bit pointers.
             "arm64_32-apple-watchos",
-            // COFF + ARM64: no Windows walker for that register model, so no
-            // frame would ever be visited.
-            "aarch64-pc-windows-msvc",
-            // Although the LLVM triple contains `linux`, rustc exposes OHOS as
-            // `target_os = ohos`, and Perry has no native-map reader for it.
-            "aarch64-unknown-linux-ohos",
-            // Architectures with no walker at all.
+            // 32-bit Android and architectures without a register capture.
+            "armv7-linux-androideabi",
             "riscv64gc-unknown-linux-gnu",
             "wasm32-unknown-unknown",
         ] {
-            set_native_roots_for_target(triple);
+            set_scan_target(triple);
             assert!(
-                !rs4gc_enabled(),
-                "{triple} has no walker — must fall back to the shadow stack, \
-                 not hard-fail in gc_map"
+                !scan_roots(),
+                "{triple} has no register capture: it keeps the shadow frames"
             );
         }
     }
-}
-
-/// `PERRY_CALLEE_BINDING_RESOLUTION` gate (default on): resolve loop-called
-/// immutable callee bindings once at body entry. `=0`/`off`/`false` restores
-/// per-call `js_closure_callN` dispatch for A/B bisection.
-pub(super) fn callee_binding_resolution_enabled() -> bool {
-    use std::sync::OnceLock;
-    static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_CALLEE_BINDING_RESOLUTION").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
 }
 
 /// Populate `resolved_plain_callback_targets` for loop-called immutable callee
@@ -1760,7 +1718,9 @@ pub(super) fn callee_binding_resolution_enabled() -> bool {
 /// every call keeps its full-dispatcher fallback, so a body that runs before a
 /// captured binding initializes behaves exactly as before. The binding being
 /// unassigned module-wide (the collector's admission) is what makes the
-/// entry-resolved identity stand for every later call.
+/// entry-resolved identity stand for every later call, up to a declaration of
+/// the binding in this body: each resume of a generator or async state machine
+/// runs its captured locals' declarations again ([`forget_entry_callees`]).
 ///
 /// The `Function` type-hint check mirrors the guarded direct-dispatch arm in
 /// `lower_call/early_branches.rs` — the ONLY consumer of the map — so a
@@ -1771,21 +1731,18 @@ pub(super) fn emit_callee_binding_resolutions(
     param_ids: &std::collections::HashSet<u32>,
     // `None` = the caller has no module-wide reassignment oracle; only
     // parameters (whose writes are all in this body) are admitted then.
-    module_reassigned: Option<&std::collections::HashSet<u32>>,
+    module_rebinds: Option<&crate::collectors::spec_abi_sites::ModuleRebinds>,
     this_closure_available: bool,
 ) -> anyhow::Result<()> {
     use crate::types::{DOUBLE, I32, I64, PTR};
-    if !callee_binding_resolution_enabled() {
-        return Ok(());
-    }
     // Captures and module globals are admitted only with a module-wide
     // reassignment oracle. The maps are passed as they are: collecting the
     // module's global ids into a fresh set here, once per function, made this
     // quadratic in a bundle's size.
     let empty = std::collections::HashSet::new();
-    let no_captures = std::collections::HashMap::new();
+    let no_captures = Default::default();
     let no_globals = std::collections::HashMap::new();
-    let (capture_ids, module_global_ids) = if module_reassigned.is_some() {
+    let (capture_ids, module_global_ids) = if module_rebinds.is_some() {
         (&ctx.closure_captures, ctx.module_globals)
     } else {
         (&no_captures, &no_globals)
@@ -1795,8 +1752,12 @@ pub(super) fn emit_callee_binding_resolutions(
         param_ids,
         capture_ids,
         module_global_ids,
-        module_reassigned.unwrap_or(&empty),
+        module_rebinds.map_or(&empty, |rebinds| &rebinds.writes),
     );
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let declared_here = crate::collectors::rebound_locals(body);
     for (id, arity) in candidates {
         if ctx
             .resolved_plain_callback_targets
@@ -1807,7 +1768,7 @@ pub(super) fn emit_callee_binding_resolutions(
         // A statically-known callee takes the known-func_id guarded direct
         // path — a static, inlinable call — which beats the entry-resolved
         // indirect call this map would install.
-        if ctx.local_closure_func_ids.contains_key(&id)
+        if ctx.known_closure(id).is_some()
             || (!ctx.wpfacts_off
                 && !ctx.target_triple.contains("wasm")
                 && ctx.wpfacts.local_bodies.contains_key(&id))
@@ -1837,6 +1798,10 @@ pub(super) fn emit_callee_binding_resolutions(
                 continue;
             }
             if ctx.boxed_vars.contains(&id) {
+                // This body can step the generator that declares the `var`.
+                if module_rebinds.is_some_and(|rebinds| rebinds.resumed_vars.contains(&id)) {
+                    continue;
+                }
                 let cell_bits =
                     if let Some((slot, base)) = crate::scope_env::access::load_base(ctx, id)? {
                         crate::scope_env::access::read_bits(ctx, id, slot, &base)
@@ -1847,10 +1812,10 @@ pub(super) fn emit_callee_binding_resolutions(
                     };
                 ctx.block().bitcast_i64_to_double(&cell_bits)
             } else {
-                let offset = crate::target_layout::closure_header_size_bytes(ctx.target_triple)
-                    + 8 * u64::from(capture_idx);
+                let index = crate::expr::private_resume_frame::slot_index(ctx, capture_idx);
+                let offset = crate::expr::private_resume_frame::slot_offset(ctx, &index);
                 let blk = ctx.block();
-                let slot_addr = blk.add(I64, "%this_closure", &offset.to_string());
+                let slot_addr = blk.add(I64, "%this_closure", &offset);
                 let slot_ptr = blk.inttoptr(I64, &slot_addr);
                 let bits = blk.load(I64, &slot_ptr);
                 ctx.block().bitcast_i64_to_double(&bits)
@@ -1865,16 +1830,45 @@ pub(super) fn emit_callee_binding_resolutions(
         } else {
             continue;
         };
-        let handle = crate::expr::unbox_to_i64(ctx.block(), &value_box);
+        let handle = crate::expr::unbox_pointer_or_null(ctx.block(), &value_box);
         let fn_ptr = ctx.block().call(
             PTR,
             "js_closure_resolve_plain_direct_call",
             &[(I64, &handle), (I32, &arity.to_string())],
         );
+        if declared_here.contains(&id) {
+            let slot = ctx.func.alloca_entry(PTR);
+            ctx.block().store(PTR, &fn_ptr, &slot);
+            ctx.entry_callee_slots.insert((id, arity), slot);
+        }
         ctx.resolved_plain_callback_targets
             .insert((id, arity), fn_ptr);
     }
     Ok(())
+}
+
+/// `stmt` gives the bindings it declares a new value or a new cell: their
+/// entry-resolved targets are another value's code from here on.
+pub(crate) fn forget_entry_callees(ctx: &mut crate::expr::FnCtx<'_>, stmt: &perry_hir::Stmt) {
+    use perry_hir::Stmt;
+    if ctx.entry_callee_slots.is_empty() {
+        return;
+    }
+    let declared = match stmt {
+        Stmt::Let { id, .. } => std::slice::from_ref(id),
+        Stmt::PreallocateBoxes(ids) | Stmt::PreallocateTdzBoxes(ids) => ids.as_slice(),
+        _ => return,
+    };
+    let mut slots: Vec<String> = ctx
+        .entry_callee_slots
+        .iter()
+        .filter(|((id, _), _)| declared.contains(id))
+        .map(|(_, slot)| slot.clone())
+        .collect();
+    slots.sort_unstable();
+    for slot in slots {
+        ctx.block().store(crate::types::PTR, "null", &slot);
+    }
 }
 
 /// Class callable entries forward their exact owner to this private factory.
@@ -1885,7 +1879,8 @@ pub fn body_has_fixed_generator_state(body: &[perry_hir::Stmt]) -> bool {
     function_body_is_fixed_state_generator(body)
 }
 
-/// Whether the body needs the selected method's lexical function object.
+/// Whether the body needs the selected method's lexical function object. A
+/// resumable body assigns its home to a local declared before it.
 pub(crate) fn body_needs_method_owner(body: &[perry_hir::Stmt]) -> bool {
     body_has_fixed_generator_state(body)
         || body.iter().any(|s| {
@@ -1895,6 +1890,10 @@ pub(crate) fn body_needs_method_owner(body: &[perry_hir::Stmt]) -> bool {
                     init: Some(perry_hir::Expr::ClassMethodHome { .. }),
                     ..
                 }
+            ) || matches!(
+                s,
+                perry_hir::Stmt::Expr(perry_hir::Expr::LocalSet(_, value))
+                    if matches!(**value, perry_hir::Expr::ClassMethodHome { .. })
             )
         })
 }

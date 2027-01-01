@@ -4,17 +4,18 @@
 //! handles register no JS callbacks, so nothing here calls into JS from C.
 
 use super::*;
-use crate::common::{get_handle, register_handle, Handle};
+use crate::common::{Handle, get_handle, register_handle};
 use perry_runtime::{
-    buffer::{is_any_array_buffer, is_data_view, is_registered_buffer, BufferHeader},
+    ArrayHeader, JSValue, ObjectHeader, StringHeader,
+    buffer::{BufferHeader, is_any_array_buffer, is_data_view, is_registered_buffer},
     js_array_alloc, js_array_push, js_get_string_pointer_unified, js_object_alloc_with_shape,
-    js_object_set_field, js_string_from_bytes, ArrayHeader, JSValue, ObjectHeader, StringHeader,
+    js_object_set_field, js_string_from_bytes,
 };
-use rusqlite::{ffi, Connection};
+use rusqlite::{Connection, ffi};
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) unsafe fn register_bun_sqlite_database(
     path: String,
@@ -95,24 +96,26 @@ pub(crate) unsafe fn bun_sqlite_database_open(db_handle: Handle) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_bun_sqlite_database_close(db_handle: Handle) -> i32 {
-    let db = get_handle::<BunSqliteDbHandle>(db_handle)
-        .unwrap_or_else(|| throw_invalid_state("database is not open"));
-    {
-        let conn = db
-            .conn
-            .lock()
-            .unwrap_or_else(|_| throw_invalid_state("database is not open"));
-        if conn.is_none() {
-            drop(conn);
-            throw_invalid_state("database is not open");
+pub extern "C" fn js_bun_sqlite_database_close(db_handle: Handle) -> i32 {
+    unsafe {
+        let db = get_handle::<BunSqliteDbHandle>(db_handle)
+            .unwrap_or_else(|| throw_invalid_state("database is not open"));
+        {
+            let conn = db
+                .conn
+                .lock()
+                .unwrap_or_else(|_| throw_invalid_state("database is not open"));
+            if conn.is_none() {
+                drop(conn);
+                throw_invalid_state("database is not open");
+            }
         }
+        finalize_bun_sqlite_statements(db);
+        if let Ok(mut conn) = db.conn.lock() {
+            *conn = None;
+        }
+        1
     }
-    finalize_bun_sqlite_statements(db);
-    if let Ok(mut conn) = db.conn.lock() {
-        *conn = None;
-    }
-    1
 }
 
 pub(crate) unsafe fn bun_sqlite_database_dispose(db_handle: Handle) {
@@ -178,7 +181,7 @@ pub(crate) unsafe fn bun_sqlite_database_prepare(db_handle: Handle, sql_value: f
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_bun_sqlite_database_serialize(
+pub(crate) unsafe extern "C" fn js_bun_sqlite_database_serialize(
     db_handle: Handle,
     schema_value: f64,
 ) -> *mut BufferHeader {
@@ -256,8 +259,8 @@ pub(crate) unsafe fn sqlite_deserialize_main(db: *mut ffi::sqlite3, bytes: &[u8]
         bytes.len() as i64,
         ffi::SQLITE_DESERIALIZE_FREEONCLOSE | ffi::SQLITE_DESERIALIZE_RESIZEABLE,
     );
+    // With FREEONCLOSE, SQLite owns `allocation` even when this fails.
     if rc != ffi::SQLITE_OK {
-        ffi::sqlite3_free(allocation.cast());
         throw_sqlite_error_from_db(db);
     }
 }
@@ -271,7 +274,7 @@ pub(crate) unsafe fn bun_sqlite_database_deserialize(db_handle: Handle, image_va
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_bun_sqlite_database_load_extension(
+pub(crate) unsafe extern "C" fn js_bun_sqlite_database_load_extension(
     db_handle: Handle,
     path_value: f64,
 ) -> i32 {
@@ -293,6 +296,8 @@ pub unsafe extern "C" fn js_bun_sqlite_database_load_extension(
 /// `sqlite3_load_extension`, throwing node's `ERR_LOAD_SQLITE_EXTENSION`.
 pub(crate) unsafe fn sqlite_load_extension_or_throw(db: *mut ffi::sqlite3, path: &CStr) {
     let mut error_message = std::ptr::null_mut();
+    // The library can write the environment itself.
+    perry_runtime::process::js_process_note_foreign_code();
     let rc = ffi::sqlite3_load_extension(db, path.as_ptr(), std::ptr::null(), &mut error_message);
     if rc == ffi::SQLITE_OK {
         return;
@@ -409,7 +414,7 @@ unsafe fn bun_connection_ptr(db_handle: Handle) -> *const Connection {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_bun_sqlite_statement_run(
+pub(crate) unsafe extern "C" fn js_bun_sqlite_statement_run(
     stmt_handle: Handle,
     params_arr: *const ArrayHeader,
 ) -> *mut ObjectHeader {
@@ -461,7 +466,7 @@ pub(crate) unsafe fn run_result_object(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_bun_sqlite_statement_get(
+pub(crate) unsafe extern "C" fn js_bun_sqlite_statement_get(
     stmt_handle: Handle,
     params_arr: *const ArrayHeader,
 ) -> f64 {
@@ -475,7 +480,7 @@ pub unsafe extern "C" fn js_bun_sqlite_statement_get(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_bun_sqlite_statement_all(
+pub(crate) unsafe extern "C" fn js_bun_sqlite_statement_all(
     stmt_handle: Handle,
     params_arr: *const ArrayHeader,
 ) -> *mut ArrayHeader {
@@ -529,7 +534,7 @@ pub(crate) unsafe fn sqlite_columns_array(raw_stmt: *mut ffi::sqlite3_stmt) -> *
     ];
     for index in 0..column_count {
         let mut values = Vec::with_capacity(5);
-        let mut roots = Vec::with_capacity(5);
+        let mut roots = perry_runtime::gc::RootedSlice::with_capacity(5);
         let meta = column_metadata(raw_stmt, index);
         for ptr in [
             meta.column,

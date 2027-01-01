@@ -28,8 +28,7 @@ fn set_call(pf: &ProgramFacts) -> (Vec<String>, Vec<String>) {
     let s = pf
         .sites
         .iter()
-        .filter(|s| s.key == "set" && s.is_call)
-        .last()
+        .rfind(|s| s.key == "set" && s.is_call)
         .expect("the cur.set call");
     let mut r: Vec<String> = s
         .receivers
@@ -67,7 +66,7 @@ fn negated_flag_filters_the_alternate() {
 #[test]
 fn flag_under_unknown_key_passes() {
     let (r, _) = set_call(&facts(&src("", TEST, "a[process.argv[2]] = 1;")));
-    assert!(r.contains(&"Attr".to_string()), "{r:?}");
+    assert!(r.iter().any(|i: &String| i == "Attr"), "{r:?}");
 }
 
 #[test]
@@ -88,14 +87,14 @@ fn write_inside_the_guard_joins_back() {
         "function apply(cur: any, val: any) { let c = cur; if (c && c.isColor) { c = val; c.set(val); } }",
     ).replace("apply(a, 2);", "apply(a, a);");
     let (r, _) = set_call(&facts(&s));
-    assert!(r.contains(&"Attr".to_string()), "{r:?}");
+    assert!(r.iter().any(|i: &String| i == "Attr"), "{r:?}");
 }
 
 #[test]
 fn or_test_keeps_both() {
     let pf = facts(&src("", "cur.isColor || val", ""));
     let (r, _) = set_call(&pf);
-    assert!(r.contains(&"Attr".to_string()), "{r:?}");
+    assert!(r.iter().any(|i: &String| i == "Attr"), "{r:?}");
 }
 
 #[test]
@@ -106,7 +105,7 @@ fn accessor_flag_passes() {
         "",
     ));
     let (r, _) = set_call(&pf);
-    assert!(r.contains(&"Attr".to_string()), "{r:?}");
+    assert!(r.iter().any(|i: &String| i == "Attr"), "{r:?}");
 }
 
 #[test]
@@ -117,7 +116,7 @@ fn null_flag_store_is_filtered_and_object_store_passes() {
     // A number (truthiness unknown to the solver) passes.
     let pf = facts(&src("isColor: any = 0;", TEST, ""));
     assert!(
-        set_call(&pf).0.contains(&"Attr".to_string()),
+        set_call(&pf).0.iter().any(|i| i == "Attr"),
         "{:?}",
         set_call(&pf)
     );
@@ -147,7 +146,7 @@ fn passes(s: &str) {
     let pf = facts(s);
     let (r, t) = set_call(&pf);
     assert!(
-        r.contains(&"Attr".to_string()) || !only_color(&pf),
+        r.iter().any(|i: &String| i == "Attr") || !only_color(&pf),
         "receivers {r:?} targets {t:?}"
     );
 }
@@ -195,13 +194,21 @@ fn unknown_key_store_on_the_prototype_passes() {
 #[test]
 fn named_store_into_top_passes_where_top_may_be_the_instance() {
     // The instance escaped: ⊤ may be it.
-    passes(&src("", TEST, "(globalThis as any).keep = a; const u: any = (globalThis as any)[process.argv[2]]; u.isColor = true;"));
+    passes(&src(
+        "",
+        TEST,
+        "(globalThis as any).keep = a; const u: any = (globalThis as any)[process.argv[2]]; u.isColor = true;",
+    ));
 }
 
 #[test]
 fn named_store_into_top_passes_where_top_may_be_the_class() {
     // The class escaped: ⊤ may be it, and its prototype the store target.
-    passes(&src("", TEST, "(globalThis as any).K = Attr; const u: any = (globalThis as any)[process.argv[2]]; u.prototype.isColor = true;"));
+    passes(&src(
+        "",
+        TEST,
+        "(globalThis as any).K = Attr; const u: any = (globalThis as any)[process.argv[2]]; u.prototype.isColor = true;",
+    ));
 }
 
 /// Nothing of Attr reached unknown code and the add to `Object.prototype`
@@ -263,8 +270,7 @@ fn tests_of_one_read_share_its_node() {
         let site = pf
             .sites
             .iter()
-            .filter(|s| s.key == key && s.is_call)
-            .last()
+            .rfind(|s| s.key == key && s.is_call)
             .unwrap();
         let mut r: Vec<String> = site
             .receivers
@@ -278,7 +284,7 @@ fn tests_of_one_read_share_its_node() {
     assert_eq!(recv("set"), vec!["Color".to_string()]);
     assert_eq!(recv("add"), vec!["Color".to_string()]);
     assert!(
-        recv("put").contains(&"Attr".to_string()),
+        recv("put").iter().any(|i: &String| i == "Attr"),
         "{:?}",
         recv("put")
     );

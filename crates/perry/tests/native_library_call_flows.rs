@@ -10,12 +10,35 @@
 
 #[path = "fixtures/native_library_call_flows/mod.rs"]
 mod natfix;
-use natfix::{compile_fails, compile_run, package};
+use natfix::{compile_run, package};
+use std::path::Path;
+use std::process::Command;
 
 const MAIN: &str = include_str!("fixtures/native_library_call_flows/main.ts");
 const MAIN_EXPECTED: &str = include_str!("fixtures/native_library_call_flows/main.expected");
 const EXACT: &str = include_str!("fixtures/native_library_call_flows/exact.ts");
 const EXACT_EXPECTED: &str = include_str!("fixtures/native_library_call_flows/exact.expected");
+
+/// The compiler's output for `main.ts` of `root` when it refuses it.
+fn compile_fails(root: &Path) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_perry"))
+        .current_dir(root)
+        .env(
+            "PERRY_WORKSPACE_ROOT",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        )
+        .env("PERRY_ALLOW_PERRY_FEATURES", "1")
+        .args(["compile", "main.ts", "--no-cache", "-o"])
+        .arg(root.join("refused"))
+        .output()
+        .expect("compile");
+    assert!(!output.status.success(), "the compile is refused");
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
 
 fn check(main: &str, expected: &str) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -24,10 +47,10 @@ fn check(main: &str, expected: &str) {
         return;
     }
     std::fs::write(root.join("main.ts"), main).unwrap();
-    let (code, out) = compile_run(root, &[], "on");
+    let (code, out) = compile_run(root, &[], &[], "on");
     assert_eq!(code, Some(0), "facts on: {out}");
     assert_eq!(out, expected, "facts on print what facts off print");
-    let (code, out) = compile_run(root, &[("PERRY_VERIFY_FACTS", "1")], "vf");
+    let (code, out) = compile_run(root, &[], &[("PERRY_VERIFY_FACTS", "1")], "vf");
     assert_eq!(code, Some(0), "verify-facts finds no false fact: {out}");
     assert_eq!(out, expected);
 }
@@ -38,6 +61,40 @@ fn jsvalue_params_and_return_cross_in_float_registers() {
         include_str!("fixtures/native_library_call_flows/jsvalue_abi.ts"),
         include_str!("fixtures/native_library_call_flows/jsvalue_abi.expected"),
     );
+}
+
+/// The library may decode a value with a `perry-ffi` that does not know a
+/// growing string, so no module of the program makes one.
+#[test]
+fn a_program_with_a_native_library_makes_no_growing_string() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    if package(root).is_none() {
+        return;
+    }
+    std::fs::write(
+        root.join("text.ts"),
+        r#"
+const o = { s: "" };
+export function grow() { for (let i = 0; i < 200; i++) o.s += "piece"; return o.s; }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("main.ts"),
+        r#"
+import { word } from "natfix";
+import { grow } from "./text";
+console.log(word(grow).toString(16), word(() => grow() + "!").toString(16));
+const text = grow();
+console.log(text.length, text === "piece".repeat(600));
+"#,
+    )
+    .unwrap();
+    // `STRING_TAG >> 47`, with the bit that marks a growing word clear.
+    let (code, out) = compile_run(root, &[], &[], "grow");
+    assert_eq!(code, Some(0), "{out}");
+    assert_eq!(out, "fffe fffe\n3000 true\n");
 }
 
 #[test]
@@ -67,6 +124,7 @@ console.log(read());
     .unwrap();
     let (rc, _) = compile_run(
         root,
+        &[],
         &[
             ("PERRY_VERIFY_FACTS", "1"),
             ("PERRY_FACTS_SABOTAGE", "nativeabi"),
@@ -107,6 +165,7 @@ console.log(encode({ n: 17 }));
     .unwrap();
     let (rc, _) = compile_run(
         root,
+        &[],
         &[
             ("PERRY_VERIFY_FACTS", "1"),
             ("PERRY_FACTS_SABOTAGE", "nativeabi"),
@@ -157,6 +216,7 @@ fn sabotage(main: &str, kind: &str) -> Option<i32> {
     std::fs::write(root.join("main.ts"), main).unwrap();
     compile_run(
         root,
+        &[],
         &[("PERRY_VERIFY_FACTS", "1"), ("PERRY_FACTS_SABOTAGE", kind)],
         "sab",
     )
@@ -307,7 +367,7 @@ fn a_lookup_in_an_unreached_unit_is_not_reached() {
         "import { same } from \"natdead\";\nconsole.log(same(7));\n",
     )
     .unwrap();
-    let (code, out) = compile_run(root, &[("PERRY_VERIFY_FACTS", "1")], "dead");
+    let (code, out) = compile_run(root, &[], &[("PERRY_VERIFY_FACTS", "1")], "dead");
     assert_eq!((code, out.as_str()), (Some(0), "7\n"));
 }
 
@@ -330,7 +390,7 @@ fn lying_promise(main: &str, declared: &str) {
         return;
     }
     std::fs::write(root.join("main.ts"), main).unwrap();
-    let (rc, out) = compile_run(root, &[("PERRY_VERIFY_FACTS", "1")], "lie");
+    let (rc, out) = compile_run(root, &[], &[("PERRY_VERIFY_FACTS", "1")], "lie");
     assert_eq!(rc, Some(86), "{out}");
     assert!(!out.contains("never"), "no reaction ran: {out}");
     let run = std::process::Command::new(root.join("lie"))
@@ -412,8 +472,8 @@ fn an_undeclared_rejection_is_a_type_error_in_a_normal_build() {
         include_str!("fixtures/native_library_call_flows/rejectslie.ts"),
     )
     .unwrap();
-    for facts in ["1", "0"] {
-        let (code, out) = compile_run(root, &[("PERRY_PROGRAM_FACTS", facts)], "lie");
+    for facts in ["production", "off"] {
+        let (code, out) = compile_run(root, &["--facts", facts], &[], "lie");
         assert_eq!(code, Some(0), "facts {facts}: {out}");
         assert_eq!(
             out,

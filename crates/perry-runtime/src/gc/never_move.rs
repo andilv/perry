@@ -27,7 +27,7 @@
 //! The bit is set-only. Old-generation page accounting counts never-move
 //! bytes as pinned bytes, so defragmentation selection skips their pages
 //! instead of selecting a block it then has to decline.
-use super::types::{GcHeader, GC_HEADER_SIZE, OBJ_FLAG_MEMO_NAMED, OBJ_FLAG_NEVER_MOVE};
+use super::types::{GC_HEADER_SIZE, GcHeader, OBJ_FLAG_MEMO_NAMED, OBJ_FLAG_NEVER_MOVE};
 
 /// Does this header word say "never moves once old"?
 #[inline(always)]
@@ -52,19 +52,6 @@ pub(crate) fn promotes_now(obj_type: u8, reserved: u16) -> bool {
         return false;
     }
     header_is_never_move(obj_type, reserved)
-}
-
-/// Old-page evacuation must leave this object (and so its block) in place.
-///
-/// # Safety
-/// `header` points at a readable `GcHeader`.
-#[inline(always)]
-pub(crate) unsafe fn blocks_evacuation(header: *const GcHeader) -> bool {
-    #[cfg(test)]
-    if sabotage::evacuation_ignores_never_move() {
-        return false;
-    }
-    is_never_move(header)
 }
 
 /// Mark `addr` never-move (set-only). An already-old object starts counting
@@ -142,9 +129,6 @@ pub(crate) mod sabotage {
         SKIP_RETIRE_PIN.with(Cell::get)
     }
 
-    pub(crate) fn evacuation_ignores_never_move() -> bool {
-        EVACUATE_NEVER_MOVE.with(Cell::get)
-    }
     pub(crate) fn aging_ignores_never_move() -> bool {
         AGE_NEVER_MOVE.with(Cell::get)
     }

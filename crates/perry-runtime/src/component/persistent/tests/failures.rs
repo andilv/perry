@@ -13,7 +13,6 @@ extern "C-unwind" fn throws(
 fn synchronous_callback_exception_keeps_its_identity_when_the_native_driver_retires() {
     let _nursery = crate::gc::CopyingNurseryTestGuard::new(0);
     let _triggers = crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _evacuate = crate::gc::knob_overrides::ForcedEvacuationTestGuard::on();
     crate::gc::gc_init();
     let _ops = host::TestOpsGuard::install(&OPS);
     let scope = RuntimeHandleScope::new();
@@ -71,7 +70,7 @@ fn async_rejection_is_delivered_once_without_throwing_the_native_retirement_summ
         (*engine(component.get_nanbox_f64())).ready = vec![1];
     }
     assert_eq!(
-        crate::exception::catch_js_throw(|| poll::poll_components()),
+        crate::exception::catch_js_throw(poll::poll_components),
         Ok(1),
         "native retirement is already delivered to the rejected observer"
     );

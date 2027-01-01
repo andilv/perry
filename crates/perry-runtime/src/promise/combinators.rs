@@ -200,12 +200,17 @@ fn promise_try_call(
     args_ptr: *const f64,
     args_len: usize,
 ) -> Result<f64, f64> {
-    let Some(closure) = promise_try_closure_ptr(callback) else {
+    if let Some(closure) = promise_try_closure_ptr(callback) {
+        return crate::exception::catch_js_throw(|| unsafe {
+            crate::closure::js_closure_call_array(closure as i64, this, args_ptr, args_len as i64)
+        });
+    }
+    // A Proxy around a function.
+    if !super::spec_combinators::is_callable_value(callback) {
         return Err(promise_try_type_error_value(callback));
-    };
-
+    }
     crate::exception::catch_js_throw(|| unsafe {
-        crate::closure::js_closure_call_array(closure as i64, this, args_ptr, args_len as i64)
+        crate::promise::host_calls::call_value_this(callback, this, args_ptr, args_len)
     })
 }
 
@@ -230,9 +235,7 @@ pub(crate) fn promise_try_this(
         (std::ptr::null(), 0)
     } else {
         let len = unsafe { (*args).length as usize };
-        let data = unsafe {
-            crate::array::array_elements_ptr(args as *const crate::array::ArrayHeader) as *const f64
-        };
+        let data = unsafe { crate::array::array_elements_ptr(args) as *const f64 };
         (data, len)
     };
 
@@ -388,17 +391,31 @@ pub(super) enum CombinatorItems {
 /// iterable whose iteration runs program code is answered
 /// [`CombinatorItems::Stepped`] instead of drained.
 pub(super) fn combinator_items(value: f64, step_protocol: bool) -> Result<CombinatorItems, f64> {
-    use crate::collection_iter::{constructor_iter, ConstructorIter};
+    use crate::collection_iter::{ConstructorIter, constructor_iter};
     use crate::value::JSValue;
 
     let jsval = JSValue::from_bits(value.to_bits());
     if !jsval.is_pointer() && !jsval.is_any_string() {
         return Err(not_iterable_error_value(value));
     }
+    // `@@iterator` can be an accessor.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let iterable = scope.root_nanbox_f64(value);
     // Only the shared iterator admission can prove indexed iteration. In
     // particular, IsArray(proxy) says nothing about the proxy's @@iterator.
-    match constructor_iter(value) {
-        ConstructorIter::Empty => Err(not_iterable_error_value(value)),
+    let source = match constructor_iter(value) {
+        // A copy of the slots runs no getter of an index.
+        ConstructorIter::Array(array)
+            if crate::array::array_iteration_is_exotic(
+                crate::value::js_nanbox_get_pointer(array) as *const crate::array::ArrayHeader,
+            ) =>
+        {
+            ConstructorIter::Iterator(crate::symbol::js_get_iterator(array))
+        }
+        source => source,
+    };
+    match source {
+        ConstructorIter::Empty => Err(not_iterable_error_value(iterable.get_nanbox_f64())),
         ConstructorIter::Array(array) => Ok(CombinatorItems::Listed(crate::array::js_array_clone(
             crate::value::js_nanbox_get_pointer(array) as *const crate::array::ArrayHeader,
         ))),
@@ -693,33 +710,26 @@ pub(super) fn execute_installed_executor(
 /// Pending` guard inside `js_promise_resolve`/`js_promise_reject` is NOT enough
 /// to model this; we need the explicit flag.
 ///
-/// Stored as a 1-element array (slot 0: 0.0 = not resolved, 1.0 = resolved) so
-/// the resolve and reject closures can both capture the same heap cell. A NULL
-/// capture means "no shared guard" (legacy single-shot callers that rely solely
-/// on the promise-state check).
-fn alloc_already_resolved_guard() -> *mut crate::array::ArrayHeader {
-    use crate::array::{js_array_alloc, js_array_set_f64};
-    let guard = js_array_alloc(1);
-    unsafe {
-        (*guard).length = 1;
-    }
-    js_array_set_f64(guard, 0, 0.0);
-    guard
-}
-
-/// Take the shared `[[AlreadyResolved]]` flag: returns true if this resolving
-/// function may proceed (and marks it resolved), false if already consumed. A
-/// NULL guard always proceeds.
+/// The flag is capture 1 of the resolve function: `undefined`, as a fresh
+/// closure has it, until one of the two is called, then `true`. The reject
+/// function captures the resolve function and reads the flag there. A function
+/// with one capture has no flag (single-shot callers that rely on the state of
+/// the promise alone).
+///
+/// Takes the flag of `resolve`: true if the caller may proceed.
 #[inline]
-fn take_already_resolved(guard: *mut crate::array::ArrayHeader) -> bool {
-    use crate::array::{js_array_get_f64, js_array_set_f64};
-    if guard.is_null() {
+fn take_already_resolved(resolve: *mut crate::closure::ClosureHeader) -> bool {
+    use crate::closure::{closure_set_capture_word, js_closure_get_capture_bits};
+    // SAFETY: a null check, then a live closure.
+    if resolve.is_null()
+        || crate::closure::real_capture_count(unsafe { (*resolve).capture_count }) < 2
+    {
         return true;
     }
-    if js_array_get_f64(guard, 0) != 0.0 {
+    if js_closure_get_capture_bits(resolve, 1) == crate::value::TAG_TRUE {
         return false;
     }
-    js_array_set_f64(guard, 0, 1.0);
+    closure_set_capture_word(resolve, 1, crate::value::TAG_TRUE as i64);
     true
 }
 
@@ -741,15 +751,12 @@ pub(super) fn make_installed_resolving_functions(
     *mut crate::closure::ClosureHeader,
 ) {
     use crate::closure::js_closure_alloc;
-    // #7497: four allocations follow, and `promise` / `guard` are STORED into
-    // capture slots after them. Pre-fix all three lived in bare Rust locals, so
-    // a copying minor here wrote pre-collection addresses into the two closures
-    // — the from-space-publishing shape, not merely a stale read.
+    // #7497: two allocations follow, and `promise` is STORED into capture slots
+    // after them. In a bare Rust local, a copying minor here wrote its
+    // pre-collection address into the two closures: the from-space-publishing
+    // shape, not merely a stale read.
     let scope = crate::gc::RuntimeHandleScope::new();
     let promise_h = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(promise as i64));
-    let guard_h = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(
-        alloc_already_resolved_guard() as i64,
-    ));
     let resolve_h = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(js_closure_alloc(
         &PROMISE_RESOLVE_FN_INFO,
         2,
@@ -764,8 +771,9 @@ pub(super) fn make_installed_resolving_functions(
     for handle in [&resolve_h, &reject_h] {
         let f = ptr_of(handle) as *mut crate::closure::ClosureHeader;
         crate::closure::closure_set_capture_ref(f, 0, ptr_of(&promise_h));
-        crate::closure::closure_set_capture_ref(f, 1, ptr_of(&guard_h));
     }
+    let reject = ptr_of(&reject_h) as *mut crate::closure::ClosureHeader;
+    crate::closure::closure_set_capture_ref(reject, 1, ptr_of(&resolve_h));
     // Spec 27.2.1.3: the resolving functions are anonymous built-in functions
     // with own `length` = 1, `name` = "" (both non-writable, non-enumerable,
     // configurable), and NO `[[Construct]]` (`new resolve()` throws). test262
@@ -799,7 +807,7 @@ pub(super) static PROMISE_RESOLVE_FN_INFO: crate::closure::JsFunctionInfo =
 /// Called when user calls resolve(value) inside the executor.
 ///
 /// Implements ECMA-262 27.2.1.3.2 Promise Resolve Functions:
-///   * honour the shared `[[AlreadyResolved]]` flag (capture slot 1);
+///   * honour the shared `[[AlreadyResolved]]` flag (its own capture 1);
 ///   * if `resolution` is the promise itself, reject with a TypeError;
 ///   * if `resolution` is a thenable/promise, assimilate it (enqueue a job)
 ///     rather than fulfilling with the thenable as a plain value.
@@ -810,27 +818,8 @@ pub(super) extern "C" fn promise_resolve_fn(
 ) -> f64 {
     let undef = f64::from_bits(crate::value::TAG_UNDEFINED);
     let promise_ptr = crate::closure::closure_capture_ref(closure, 0) as *mut Promise;
-    let guard = crate::closure::closure_capture_ref(closure, 1) as *mut crate::array::ArrayHeader;
-    if !take_already_resolved(guard) {
+    if !take_already_resolved(closure.cast_mut()) {
         return undef;
-    }
-
-    // Self-resolution: `resolve(thePromise)` rejects with a TypeError (27.2.1.3.2
-    // step 6). Detect by comparing the resolution value's pointer to the promise.
-    if !promise_ptr.is_null() {
-        let bits = value.to_bits();
-        if (bits & crate::value::TAG_MASK) == crate::value::POINTER_TAG {
-            let ptr = (bits & crate::value::POINTER_MASK) as usize;
-            if ptr == promise_ptr as usize {
-                let msg = b"Chaining cycle detected for promise #<Promise>";
-                let s = crate::string::js_string_from_bytes(msg.as_ptr(), msg.len() as u32);
-                let err_ptr = crate::error::js_typeerror_new(s);
-                let err =
-                    f64::from_bits(crate::value::JSValue::pointer(err_ptr as *const u8).bits());
-                js_promise_reject(promise_ptr, err);
-                return undef;
-            }
-        }
     }
 
     promise_resolve_assimilating(promise_ptr, value);
@@ -856,8 +845,8 @@ pub(super) extern "C" fn promise_reject_fn(
 ) -> f64 {
     let undef = f64::from_bits(crate::value::TAG_UNDEFINED);
     let promise_ptr = crate::closure::closure_capture_ref(closure, 0) as *mut Promise;
-    let guard = crate::closure::closure_capture_ref(closure, 1) as *mut crate::array::ArrayHeader;
-    if !take_already_resolved(guard) {
+    let resolve = crate::closure::closure_capture_ref(closure, 1);
+    if !take_already_resolved(resolve as *mut crate::closure::ClosureHeader) {
         return undef;
     }
     js_promise_reject(promise_ptr, reason);
@@ -868,7 +857,7 @@ pub(super) extern "C" fn promise_reject_fn(
 pub(super) fn callable_closure_value(value: f64) -> Option<*const crate::closure::ClosureHeader> {
     let bits = value.to_bits();
     let tag = bits & crate::value::TAG_MASK;
-    let raw = if tag == crate::value::POINTER_TAG || tag == crate::value::STRING_TAG {
+    let raw = if tag == crate::value::POINTER_TAG || crate::value::is_heap_string_bits(bits) {
         (bits & crate::value::POINTER_MASK) as usize
     } else {
         bits as usize
@@ -899,14 +888,7 @@ fn ptr_of<T>(handle: &crate::gc::RuntimeHandle<'_>) -> *mut T {
 
 /// A new array of `count` `undefined` slots.
 fn undefined_slots(count: u32) -> *mut crate::array::ArrayHeader {
-    let arr = crate::array::js_array_alloc(count);
-    unsafe {
-        (*arr).length = count;
-    }
-    for i in 0..count {
-        crate::array::js_array_set_f64(arr, i, f64::from_bits(crate::value::TAG_UNDEFINED));
-    }
-    arr
+    crate::array::undefined_array(count)
 }
 
 /// `PromiseResolve` for one combinator input. Reading a thenable's `then`
@@ -1090,20 +1072,24 @@ pub(super) extern "C" fn promise_all_ordered_reject_handler(
 
 #[inline]
 fn promise_all_fulfill_direct(state: PromiseAllState, value: f64) {
-    use crate::array::{js_array_get_f64, js_array_set_f64};
+    use crate::array::{private_slot, set_private_number};
 
     if state.result_promise.is_null() || state.results_arr.is_null() || state.state_arr.is_null() {
         return;
     }
 
-    let rejected = js_array_get_f64(state.state_arr, 1);
-    if rejected != 0.0 {
-        return;
-    }
-
-    js_array_set_f64(state.results_arr, state.index, value);
-    let remaining = js_array_get_f64(state.state_arr, 0) - 1.0;
-    js_array_set_f64(state.state_arr, 0, remaining);
+    // SAFETY: the state array is the call's own, and the job read all three
+    // addresses after its last call that could collect; the stores collect
+    // nothing.
+    let remaining = unsafe {
+        if private_slot(state.state_arr, 1) != 0.0 {
+            return;
+        }
+        crate::array::set_collected(state.results_arr, state.index, value);
+        let remaining = private_slot(state.state_arr, 0) - 1.0;
+        set_private_number(state.state_arr, 0, remaining);
+        remaining
+    };
 
     if remaining == 0.0 {
         let arr_f64 = crate::value::js_nanbox_pointer(state.results_arr as i64);
@@ -1117,18 +1103,17 @@ fn promise_all_reject_direct(
     state_arr: *mut crate::array::ArrayHeader,
     reason: f64,
 ) {
-    use crate::array::{js_array_get_f64, js_array_set_f64};
-
     if result_promise.is_null() || state_arr.is_null() {
         return;
     }
 
-    let rejected = js_array_get_f64(state_arr, 1);
-    if rejected != 0.0 {
-        return;
+    // SAFETY: as in `promise_all_fulfill_direct`.
+    unsafe {
+        if crate::array::private_slot(state_arr, 1) != 0.0 {
+            return;
+        }
+        crate::array::set_private_number(state_arr, 1, 1.0);
     }
-
-    js_array_set_f64(state_arr, 1, 1.0);
     js_promise_reject(result_promise, reason);
 }
 
@@ -1243,10 +1228,10 @@ pub extern "C" fn js_await_any_promise(value: f64) -> f64 {
 /// - Already a Promise → pass through unchanged (caller's await loop polls it).
 /// - Object whose class chain contains a `then(onFulfilled, onRejected)` method
 ///   → allocate a fresh Promise, build resolve/reject closures bound to it,
-///     invoke `value.then(resolve, reject)`, and return the new Promise (which
-///     the await loop then polls). When the user's `then` calls `resolve(v)`,
-///     our handler resolves the wrapper promise; the await loop sees Fulfilled
-///     and returns `v`.
+///   invoke `value.then(resolve, reject)`, and return the new Promise (which
+///   the await loop then polls). When the user's `then` calls `resolve(v)`,
+///   our handler resolves the wrapper promise; the await loop sees Fulfilled
+///   and returns `v`.
 /// - Anything else (primitives, plain objects without a `then` method, Map /
 ///   Set / Buffer / handle values) → pass through unchanged so the await
 ///   resolves with the value itself per spec.
@@ -1267,10 +1252,14 @@ pub extern "C" fn js_assimilate_thenable(value: f64) -> f64 {
     if js_value_is_promise(value) != 0 {
         let addr = (value.to_bits() & 0x0000_FFFF_FFFF_FFFF) as usize;
         let key = crate::string::js_string_from_bytes(b"then".as_ptr(), 4);
+        // The prototype's `then` can be an accessor.
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let promise = scope.root_nanbox_f64(value);
         let user_then = !key.is_null()
             && crate::object::prototype_chain::resolve_inherited_field(addr, key).is_some_and(
                 |then| crate::array::value_is_own_user_method(f64::from_bits(then.bits()), "then"),
             );
+        let value = promise.get_nanbox_f64();
         return if user_then {
             assimilate_via_then_property(value)
         } else {
@@ -1427,7 +1416,7 @@ pub extern "C" fn js_assimilate_thenable(value: f64) -> f64 {
 
 /// Assimilate an object-literal thenable whose `then` is an own/inherited DATA
 /// property (not a class method). Reads `Get(value, "then")`; if it is callable,
-
+///
 /// Build a `{ status: "fulfilled", value: v }` object for Promise.allSettled.
 fn build_settled_fulfilled(value: f64) -> f64 {
     crate::object::runtime_layouts::runtime_record!(obj, RECORD_F470_0);
@@ -1536,7 +1525,7 @@ extern "C" fn promise_all_settled_fulfill_handler(
     _this: crate::closure::JsThis,
     value: f64,
 ) -> f64 {
-    use crate::array::{js_array_get_f64, js_array_set_f64, ArrayHeader};
+    use crate::array::{ArrayHeader, js_array_get_f64, js_array_set_f64};
     use crate::closure::js_closure_get_capture_f64;
 
     // Build the entry first: it allocates, and the captures are read after.
@@ -1569,7 +1558,7 @@ extern "C" fn promise_all_settled_reject_handler(
     _this: crate::closure::JsThis,
     reason: f64,
 ) -> f64 {
-    use crate::array::{js_array_get_f64, js_array_set_f64, ArrayHeader};
+    use crate::array::{ArrayHeader, js_array_get_f64, js_array_set_f64};
     use crate::closure::js_closure_get_capture_f64;
 
     // Build the entry first: it allocates, and the captures are read after.
@@ -1676,7 +1665,7 @@ extern "C" fn promise_any_fulfill_handler(
     _this: crate::closure::JsThis,
     value: f64,
 ) -> f64 {
-    use crate::array::{js_array_get_f64, js_array_set_f64, ArrayHeader};
+    use crate::array::{ArrayHeader, js_array_get_f64, js_array_set_f64};
 
     let result_promise = crate::closure::closure_capture_ref(closure, 0) as *mut Promise;
     let state_arr = crate::closure::closure_capture_ref(closure, 1) as *mut ArrayHeader;
@@ -1699,7 +1688,7 @@ extern "C" fn promise_any_reject_handler(
     _this: crate::closure::JsThis,
     reason: f64,
 ) -> f64 {
-    use crate::array::{js_array_get_f64, js_array_set_f64, ArrayHeader};
+    use crate::array::{ArrayHeader, js_array_get_f64, js_array_set_f64};
     use crate::closure::js_closure_get_capture_f64;
 
     let result_promise = crate::closure::closure_capture_ref(closure, 0) as *mut Promise;

@@ -4,12 +4,12 @@
 //! and HKDF-SHA256 key derivation — all exposed as synchronous FFI functions.
 
 use aes_gcm::{
-    aead::{Aead, KeyInit},
     Aes256Gcm, Nonce,
+    aead::{Aead, KeyInit},
 };
 use hkdf::Hkdf;
-use perry_base64::Engine as _;
-use perry_runtime::{js_string_from_bytes, StringHeader};
+use perry_codec::base64::Engine as _;
+use perry_runtime::{StringHeader, js_string_from_bytes};
 use rand::Rng;
 use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -28,12 +28,12 @@ unsafe fn str_from_header(ptr: *const StringHeader) -> Option<Vec<u8>> {
 /// Decode a hex-encoded StringHeader into raw bytes.
 unsafe fn hex_from_header(ptr: *const StringHeader) -> Option<Vec<u8>> {
     let text = str_from_header(ptr)?;
-    perry_hex::decode(&text).ok()
+    perry_codec::hex::decode(&text).ok()
 }
 
 /// Return a hex string as a StringHeader pointer.
 fn return_hex(bytes: &[u8]) -> *mut StringHeader {
-    let hex_str = perry_hex::encode(bytes);
+    let hex_str = perry_codec::hex::encode(bytes);
     js_string_from_bytes(hex_str.as_ptr(), hex_str.len() as u32)
 }
 
@@ -56,8 +56,8 @@ pub extern "C" fn js_crypto_x25519_keypair() -> *mut StringHeader {
     let secret = StaticSecret::from(secret_bytes);
     let public = PublicKey::from(&secret);
 
-    let pub_hex = perry_hex::encode(public.as_bytes());
-    let sec_hex = perry_hex::encode(secret_bytes);
+    let pub_hex = perry_codec::hex::encode(public.as_bytes());
+    let sec_hex = perry_codec::hex::encode(secret_bytes);
 
     // Build JSON manually (no serde needed for this simple shape)
     let json = format!(
@@ -71,7 +71,8 @@ pub extern "C" fn js_crypto_x25519_keypair() -> *mut StringHeader {
 /// Compute X25519 shared secret from my secret key and their public key.
 ///
 /// Both parameters are hex-encoded 32-byte keys.
-/// Returns the shared secret as a hex string (32 bytes / 64 hex chars).
+/// Returns the shared secret as a hex string (32 bytes / 64 hex chars), or null
+/// for a public key of low order, whose secret would be zero.
 ///
 /// # Safety
 /// Pointers must be valid StringHeader pointers containing hex strings.
@@ -99,6 +100,9 @@ pub unsafe extern "C" fn js_crypto_x25519_shared_secret(
     let public = PublicKey::from(pub_arr);
 
     let shared = secret.diffie_hellman(&public);
+    if !shared.was_contributory() {
+        return std::ptr::null_mut();
+    }
     return_hex(shared.as_bytes())
 }
 
@@ -152,7 +156,7 @@ pub unsafe extern "C" fn js_crypto_aes256_gcm_encrypt(
         Err(_) => return std::ptr::null_mut(),
     };
 
-    let b64 = perry_base64::engine::general_purpose::STANDARD.encode(&ciphertext);
+    let b64 = perry_codec::base64::engine::general_purpose::STANDARD.encode(&ciphertext);
     js_string_from_bytes(b64.as_ptr(), b64.len() as u32)
 }
 
@@ -177,10 +181,11 @@ pub unsafe extern "C" fn js_crypto_aes256_gcm_decrypt(
         None => return std::ptr::null_mut(),
     };
 
-    let ciphertext = match perry_base64::engine::general_purpose::STANDARD.decode(&cipher_b64) {
-        Ok(ct) => ct,
-        Err(_) => return std::ptr::null_mut(),
-    };
+    let ciphertext =
+        match perry_codec::base64::engine::general_purpose::STANDARD.decode(&cipher_b64) {
+            Ok(ct) => ct,
+            Err(_) => return std::ptr::null_mut(),
+        };
 
     let key_bytes = match hex_from_header(key_ptr) {
         Some(k) if k.len() == 32 => k,
@@ -270,4 +275,34 @@ pub unsafe extern "C" fn js_crypto_hkdf_sha256(
     }
 
     return_hex(&okm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_public_key_of_low_order_gives_no_shared_secret() {
+        crate::test_runtime::initialize();
+        let shared = |public: &[u8; 32]| unsafe {
+            let scope = perry_runtime::gc::RuntimeHandleScope::new();
+            let secret = scope.root_raw_mut_ptr(return_hex(&[7; 32]));
+            let public = scope.root_raw_mut_ptr(return_hex(public));
+            hex_from_header(js_crypto_x25519_shared_secret(
+                secret.get_raw_mut_ptr(),
+                public.get_raw_mut_ptr(),
+            ))
+        };
+        let peer = StaticSecret::from([9; 32]);
+        let expected = peer.diffie_hellman(&PublicKey::from(&StaticSecret::from([7; 32])));
+        assert_eq!(
+            shared(PublicKey::from(&peer).as_bytes()).as_deref(),
+            Some(&expected.as_bytes()[..])
+        );
+        for first in [0, 1] {
+            let mut point = [0; 32];
+            point[0] = first;
+            assert_eq!(shared(&point), None);
+        }
+    }
 }

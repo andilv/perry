@@ -63,7 +63,7 @@ pub(crate) fn guards(ctx: &FnCtx<'_>, object: &Expr, property: &str) -> bool {
     // onto a builtin prototype or namespace is the runtime's shadow bit of
     // that holder, which every direct builtin site under dynamic reach
     // tests (`Pristine(family)`, `builtin_proto::emit_patched_test`;
-    // `namespace_call_guarded`), and what a direct eval writes onto a class
+    // `namespace_call_form`), and what a direct eval writes onto a class
     // prototype it names is that prototype's shadow bit, which every site
     // binding a class member tests (object model step 3, `object::shadow`).
     if !method_patched(property) {
@@ -113,12 +113,12 @@ pub(super) fn lower(
 ) -> Result<String> {
     // #11910: the prototype lookup runs before arguments that can observe it.
     if crate::expr::method_site::args_may_observe_lookup(ctx, args) {
-        use crate::lower_call::lookup_first::{lower, Args, Key};
+        use crate::lower_call::lookup_first::{Args, Key, lower};
         return lower(
             ctx,
             object,
             Key::Name(property),
-            Args::List(args),
+            Args::List(&args.iter().collect::<Vec<_>>()),
             |ctx, p| {
                 let (name_global, name_len) = method_name_bytes(ctx, property);
                 crate::expr::calls::emit_call_location_at(ctx, call_byte_offset);
@@ -179,7 +179,7 @@ pub(crate) fn lower_spread(
     args: &[CallArg],
 ) -> Result<String> {
     if crate::lower_call::lookup_first::spread_args_may_observe_lookup(ctx, args) {
-        use crate::lower_call::lookup_first::{lower, Args, Key};
+        use crate::lower_call::lookup_first::{Args, Key, lower};
         return lower(
             ctx,
             object,

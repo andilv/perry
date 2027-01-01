@@ -22,6 +22,7 @@ fn probe(params: Vec<Type>, result: Expr) -> Function {
                 default: None,
                 decorators: Vec::new(),
                 is_rest: false,
+                optional: false,
                 arguments_object: None,
             })
             .collect(),
@@ -210,8 +211,11 @@ impl<'a> ColdCfg<'a> {
     // load and an operand, including native RS4GC's opaque identity asm.
     fn root_read(&self, operand: &str, consumer: Site<'_>) -> (&'a str, Site<'a>) {
         let (slot, read) = self.slot_read(operand, consumer);
-        assert!(expression_temp_slots(self.ir, self.blocks).contains(slot),
-            "cold operand must read an expression root, not its mutable source binding: {read:?}\n{}", self.ir);
+        assert!(
+            expression_temp_slots(self.ir, self.blocks).contains(slot),
+            "cold operand must read an expression root, not its mutable source binding: {read:?}\n{}",
+            self.ir
+        );
         (slot, read)
     }
 
@@ -258,7 +262,7 @@ impl<'a> ColdCfg<'a> {
             .into_iter()
             .filter(|site| {
                 site.text.starts_with("store ")
-                    && !is_clear(site.text)
+                    && !is_clear(self.ir, site.text)
                     && store_parts(site.text).is_some_and(|(_, target)| target == slot)
             })
             .collect()
@@ -286,10 +290,15 @@ fn store_parts(line: &str) -> Option<(&str, &str)> {
     Some((value, slot.split(',').next().unwrap().trim()))
 }
 
-fn is_clear(line: &str) -> bool {
+fn is_clear(ir: &str, line: &str) -> bool {
     line.starts_with("store i64 0,")
         || line.starts_with("store double 0.0,")
-        || line.starts_with("store ptr addrspace(1) null,")
+        || line
+            .strip_prefix("store i64 ")
+            .and_then(|rest| rest.split_once(", ptr "))
+            .is_some_and(|(word, _)| {
+                ir.contains(&format!("  {word} = bitcast double 0.0 to i64\n"))
+            })
 }
 
 fn derives_from(ir: &str, value: &str, ancestor: &str, depth: usize) -> bool {
@@ -320,7 +329,7 @@ fn expression_temp_slots(ir: &str, blocks: &BTreeMap<&str, String>) -> BTreeSet<
                     body.lines().map(str::trim).filter_map(move |line| {
                         store_parts(line)
                             .filter(|(_, target)| *target == slot)
-                            .filter(|_| !is_clear(line))
+                            .filter(|_| !is_clear(ir, line))
                             .map(move |(value, _)| (*label, value))
                     })
                 })
@@ -398,8 +407,10 @@ fn single_dynamic_add_has_no_prior_call_window_or_added_temp_roots() {
             "{mode}: one consuming add:\n{ir}"
         );
         assert_hot_has_no_temp_traffic(&ir, &blocks, slow, merge);
-        assert!(expression_temp_slots(&ir, &blocks).is_empty(),
-            "single consuming add has no earlier collection window or expression-root allocations:\n{ir}");
+        assert!(
+            expression_temp_slots(&ir, &blocks).is_empty(),
+            "single consuming add has no earlier collection window or expression-root allocations:\n{ir}"
+        );
     });
 }
 
@@ -536,6 +547,7 @@ fn imported_constructor_ir(
         has_own_constructor: true,
         constructor_has_rest: has_rest,
         constructor_has_synthetic_arguments: has_arguments,
+        constructor_reads_new_target: true,
         has_instance_fields: true,
         method_names: Vec::new(),
         proven_this_method_names: Vec::new(),
@@ -556,7 +568,9 @@ fn imported_constructor_ir(
         getter_return_types: Vec::new(),
         setter_names: Vec::new(),
         parent_name: None,
+        parent_is_global: false,
         field_names: vec!["v".to_string(), "w".to_string()],
+        unlisted_fields: Vec::new(),
         field_types: vec![Type::Any, Type::Any],
         source_class_id: Some(101),
         return_shape_imports: Vec::new(),
@@ -613,7 +627,7 @@ fn imported_constructor_ir(
 }
 
 #[test]
-fn imported_constructor_receiver_refreshes_after_initializers_and_call_preparation() {
+fn imported_constructor_receiver_refreshes_after_call_preparation() {
     crate::temp_root_coverage::under_both_lowerings(|mode| {
         for (walk_ancestor, backstop) in
             [(false, true), (true, true), (false, false), (true, false)]
@@ -661,9 +675,7 @@ fn imported_constructor_receiver_refreshes_after_initializers_and_call_preparati
                 }
                 if mode == "native roots" {
                     assert!(
-                        cfg.definition(this_slot)
-                            .text
-                            .contains("alloca ptr addrspace(1)"),
+                        cfg.definition(this_slot).text.contains("alloca i64"),
                         "constructor this-slot must be a native GC root:\n{ir}"
                     );
                 } else {
@@ -702,7 +714,12 @@ fn imported_constructor_receiver_refreshes_after_initializers_and_call_preparati
                     "root publication follows allocation",
                 );
                 cfg.assert_before(publication, call, "root publication dominates constructor");
-                for helper in ["js_class_value", "js_class_field_add", "js_array_alloc"] {
+                // The defining module's constructor makes the fields.
+                assert!(
+                    !ir.contains("@js_class_field_add("),
+                    "{mode}: the importer defines no field:\n{ir}"
+                );
+                for helper in ["js_class_value", "js_array_alloc"] {
                     let sites: Vec<_> = cfg
                         .sites()
                         .into_iter()
@@ -823,8 +840,11 @@ fn imported_constructor_receiver_refreshes_after_initializers_and_call_preparati
                             })
                         })
                         .collect();
-                    assert_eq!(initial.len(), 1,
-                        "{mode}: ancestor={walk_ancestor}, rest={has_rest}, arguments={has_arguments}: one initial packed-array publication in {slot}; publications={publications:?}\n{ir}");
+                    assert_eq!(
+                        initial.len(),
+                        1,
+                        "{mode}: ancestor={walk_ancestor}, rest={has_rest}, arguments={has_arguments}: one initial packed-array publication in {slot}; publications={publications:?}\n{ir}"
+                    );
                     let (producer, first) = initial[0];
                     for update in publications.iter().copied().filter(|site| {
                         cfg.dominates(producer, *site)
@@ -863,7 +883,7 @@ fn imported_constructor_receiver_refreshes_after_initializers_and_call_preparati
                         .sites()
                         .into_iter()
                         .filter(|site| {
-                            is_clear(site.text)
+                            is_clear(cfg.ir, site.text)
                                 && cfg.dominates(call, *site)
                                 && store_parts(site.text).is_some_and(|(_, target)| target == slot)
                         })
@@ -886,4 +906,14 @@ fn imported_constructor_receiver_refreshes_after_initializers_and_call_preparati
             }
         }
     });
+}
+
+/// The release of a home is told from a store of a value.
+#[test]
+fn is_clear_tells_the_release_zero_from_a_value() {
+    let ir = "  %xnr.b1 = bitcast double %v to i64\n  store i64 %xnr.b1, ptr %s\n  %xnr.b2 = bitcast double 0.0 to i64\n  store i64 %xnr.b2, ptr %s\n";
+    assert!(is_clear(ir, "store i64 %xnr.b2, ptr %s"));
+    assert!(is_clear(ir, "store i64 0, ptr %s"));
+    assert!(!is_clear(ir, "store i64 %xnr.b1, ptr %s"));
+    assert!(!is_clear(ir, "store double %v, ptr %s"));
 }

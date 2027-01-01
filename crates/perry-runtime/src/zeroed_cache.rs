@@ -45,11 +45,7 @@ impl<T: ZeroEmpty, const N: usize> ZeroPages<T, N> {
     #[inline(always)]
     pub(crate) fn get(&self) -> *mut [T; N] {
         let table = self.table.get();
-        if table.is_null() {
-            self.map()
-        } else {
-            table
-        }
+        if table.is_null() { self.map() } else { table }
     }
 
     /// The table if it was ever used.
@@ -252,6 +248,16 @@ impl<T: ZeroEmpty, const N: usize> PrefixPages<T, N> {
         if let Some(table) = self.mapped() {
             unsafe { std::ptr::write_bytes(table.cast::<T>(), 0, self.live_len()) };
             self.filled.set(0);
+        }
+    }
+
+    /// [`Self::clear`] for an owner that counts every insert into an empty
+    /// slot with [`Self::note_filled`] and writes the table in no other way:
+    /// with no insert counted since the last clear (or growth, which re-files
+    /// through the same count) the prefix is already empty and is not written.
+    pub(crate) fn clear_counted(&self) {
+        if self.filled.get() != 0 {
+            self.clear();
         }
     }
 }

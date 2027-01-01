@@ -26,13 +26,14 @@
 //! say that another object inherits from this one; the receiver's
 //! `Ptr<Shape>` proof does, as nothing else has ever reached the object.
 
+use crate::expr::write_barrier::TestedSlot;
 use anyhow::Result;
 use perry_hir::Expr;
 
-use crate::expr::{lower_expr, FnCtx};
+use crate::expr::{FnCtx, lower_expr};
 use crate::layout_desc::{AddPresence, FamilyAdd};
 use crate::nanbox::POINTER_MASK_I64;
-use crate::types::{DOUBLE, I32, I64, I8};
+use crate::types::{DOUBLE, I8, I32, I64};
 
 /// A family-add access: the add and the receiver's family class.
 pub(crate) struct Site {
@@ -219,10 +220,12 @@ pub(crate) fn lower_set(
                 ctx,
                 &slot_ptr,
                 &val_double,
-                &obj_handle,
-                &obj_bits,
-                &slot_addr,
-                true,
+                TestedSlot {
+                    layout_parent_bits: &obj_handle,
+                    barrier_parent_bits: &obj_bits,
+                    slot_addr: &slot_addr,
+                    write_barrier_needed: true,
+                },
                 "family_set",
                 stored,
             );
@@ -253,10 +256,12 @@ pub(crate) fn lower_set(
             ctx,
             &slot_ptr,
             &val_double,
-            &obj_handle,
-            &obj_bits,
-            &slot_addr,
-            true,
+            TestedSlot {
+                layout_parent_bits: &obj_handle,
+                barrier_parent_bits: &obj_bits,
+                slot_addr: &slot_addr,
+                write_barrier_needed: true,
+            },
             "family_set",
             stored,
         );

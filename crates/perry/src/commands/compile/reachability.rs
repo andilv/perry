@@ -35,19 +35,19 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use perry_hir::{Export, Import, ImportSpecifier};
+use perry_parser::reads::{self, AskPath};
 
 use super::resolve::cached_resolve_import;
 use super::{CompilationContext, SideEffects};
 
 /// Entry point: prune unreachable `node_modules` modules and re-raise any
-/// deferred refusal that survives. No-op unless `ctx.tree_shake` is set.
+/// deferred refusal that survives. Without `ctx.tree_shake` every module does.
 pub(super) fn tree_shake(ctx: &mut CompilationContext, entry_canonical: &Path) -> Result<()> {
-    if !ctx.tree_shake {
-        return Ok(());
-    }
-
     let paths: Vec<PathBuf> = ctx.native_modules.keys().cloned().collect();
     let key_set: HashSet<PathBuf> = paths.iter().cloned().collect();
+    if !ctx.tree_shake {
+        return reraise_surviving_refusals(ctx, &key_set);
+    }
 
     // --- snapshot per-module metadata (imports/exports + barrel-ness) ---
     let mut barrel: HashMap<PathBuf, bool> = HashMap::new();
@@ -137,12 +137,11 @@ pub(super) fn tree_shake(ctx: &mut CompilationContext, entry_canonical: &Path) -
     let before = ctx.native_modules.len();
     ctx.native_modules.retain(|p, _| !pruned.contains(p));
     let removed = before - ctx.native_modules.len();
-    if removed > 0 {
-        if let Ok(v) = std::env::var("PERRY_TREE_SHAKE_DIAG") {
-            if v != "0" {
-                eprintln!("[tree-shake] pruned {removed} unreachable node_modules module(s)");
-            }
-        }
+    if removed > 0
+        && let Ok(v) = std::env::var("PERRY_TREE_SHAKE_DIAG")
+        && v != "0"
+    {
+        eprintln!("[tree-shake] pruned {removed} unreachable node_modules module(s)");
     }
 
     let surviving: HashSet<PathBuf> = ctx.native_modules.keys().cloned().collect();
@@ -192,23 +191,35 @@ fn compute_reachable(
     reachable
 }
 
-/// Re-raise the first deferred refusal whose module survived the prune. Dead
-/// modules' refusals are dropped silently — the offending code never ships.
+/// Re-raise the deferred refusals whose module survived the prune: the first
+/// one, or every one that shares the hint of the first. Dead modules' refusals
+/// are dropped silently, as the offending code never ships.
 fn reraise_surviving_refusals(
     ctx: &CompilationContext,
     surviving: &HashSet<PathBuf>,
 ) -> Result<()> {
-    for d in &ctx.deferred_refusals {
-        let module_path = PathBuf::from(&d.module);
-        if surviving.contains(&module_path) {
-            let loc = d
-                .line
-                .map(|l| format!("{}:{}", d.module, l))
-                .unwrap_or_else(|| d.module.clone());
-            return Err(anyhow::anyhow!("{}\n  in {}", d.message, loc));
+    let mut refusals = ctx
+        .deferred_refusals
+        .iter()
+        .filter(|d| surviving.contains(Path::new(&d.module)));
+    let Some(first) = refusals.next() else {
+        return Ok(());
+    };
+    let Some(hint) = first.hint else {
+        let loc = first
+            .line
+            .map(|l| format!("{}:{}", first.module, l))
+            .unwrap_or_else(|| first.module.clone());
+        return Err(anyhow::anyhow!("{}\n  in {}", first.message, loc));
+    };
+    // The graph can be collected more than once.
+    let mut messages = vec![first.message.as_str()];
+    for refusal in refusals.filter(|d| d.hint == Some(hint)) {
+        if !messages.contains(&refusal.message.as_str()) {
+            messages.push(&refusal.message);
         }
     }
-    Ok(())
+    Err(anyhow::anyhow!("{}\n{hint}", messages.join("\n")))
 }
 
 // ---------------------------------------------------------------------------
@@ -380,11 +391,11 @@ fn follow_export_binding(
     // 2. not an explicit export — could come from a star export.
     let mut had_star = false;
     for exp in &rm.exports {
-        if matches!(exp.kind, ExpKind::Star | ExpKind::NamespaceStar) {
-            if let Some(target) = &exp.target {
-                had_star = true;
-                demand_root(state, work, target);
-            }
+        if matches!(exp.kind, ExpKind::Star | ExpKind::NamespaceStar)
+            && let Some(target) = &exp.target
+        {
+            had_star = true;
+            demand_root(state, work, target);
         }
     }
     if !had_star {
@@ -510,13 +521,13 @@ pub(super) fn resolve_edge(
 ) -> Option<PathBuf> {
     if let Some(rp) = resolved_path {
         let canon = PathBuf::from(rp);
-        let canon = canon.canonicalize().unwrap_or(canon);
+        let canon = canon.ask_canonicalize().unwrap_or(canon);
         if key_set.contains(&canon) {
             return Some(canon);
         }
     }
     let (p, _kind) = cached_resolve_import(source, importer, ctx)?;
-    let canon = p.canonicalize().unwrap_or(p);
+    let canon = p.ask_canonicalize().unwrap_or(p);
     if key_set.contains(&canon) {
         Some(canon)
     } else {
@@ -587,7 +598,7 @@ fn side_effects_of(ctx: &mut CompilationContext, module_path: &Path) -> SideEffe
     let mut dir = module_path.parent().map(Path::to_path_buf);
     while let Some(d) = dir {
         let candidate = d.join("package.json");
-        if candidate.exists() {
+        if candidate.ask_exists() {
             if let Some(cached) = ctx.side_effects_cache.get(&d) {
                 return cached.clone();
             }
@@ -601,7 +612,7 @@ fn side_effects_of(ctx: &mut CompilationContext, module_path: &Path) -> SideEffe
 }
 
 fn parse_side_effects(pkg_json: &Path) -> SideEffects {
-    let Ok(content) = std::fs::read_to_string(pkg_json) else {
+    let Ok(content) = reads::read_to_string(pkg_json) else {
         return SideEffects::Unknown;
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) else {
@@ -609,18 +620,19 @@ fn parse_side_effects(pkg_json: &Path) -> SideEffects {
     };
     match val.get("sideEffects") {
         Some(serde_json::Value::Bool(false)) => SideEffects::None,
-        Some(serde_json::Value::Array(arr)) => {
-            // Conservative for PR1: a glob list means *some* files have side
-            // effects; without per-file glob matching we keep the package
-            // side-effectful (never drop). Captured as Globs for future use.
-            let globs = arr
-                .iter()
-                .filter_map(|g| g.as_str().map(str::to_string))
-                .collect();
-            SideEffects::Globs(globs)
-        }
         _ => SideEffects::Unknown,
     }
+}
+
+/// The graph module a resolved import path names, if any (no resolver call).
+pub(super) fn resolve_edge_cached(
+    key_set: &HashSet<PathBuf>,
+    resolved_path: Option<&str>,
+) -> Option<PathBuf> {
+    let rp = resolved_path?;
+    let canon = PathBuf::from(rp);
+    let canon = canon.ask_canonicalize().unwrap_or(canon);
+    key_set.contains(&canon).then_some(canon)
 }
 
 #[cfg(test)]
@@ -806,15 +818,4 @@ mod tests {
             "non-barrel binding pulls whole module"
         );
     }
-}
-
-/// The graph module a resolved import path names, if any (no resolver call).
-pub(super) fn resolve_edge_cached(
-    key_set: &HashSet<PathBuf>,
-    resolved_path: Option<&str>,
-) -> Option<PathBuf> {
-    let rp = resolved_path?;
-    let canon = PathBuf::from(rp);
-    let canon = canon.canonicalize().unwrap_or(canon);
-    key_set.contains(&canon).then_some(canon)
 }

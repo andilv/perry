@@ -127,6 +127,24 @@ fn copy_within_over_a_hole_lowers_the_prefix() {
 }
 
 #[test]
+fn push_variadic_appends_every_item_across_growth() {
+    unsafe {
+        let arr = pushed(&[1.0]);
+        let items: Vec<f64> = (0..200).map(f64::from).collect();
+        let arr = js_array_push_variadic(arr, items.as_ptr(), 200);
+        assert_eq!((*arr).length, 201);
+        assert_eq!(*(array_elements_ptr(arr) as *const f64).add(200), 199.0);
+        let arr = js_array_push_list(arr, pushed(&[7.0, 8.0]));
+        assert_eq!((*arr).length, 203);
+        assert_eq!(*(array_elements_ptr(arr) as *const f64).add(202), 8.0);
+        assert_eq!(
+            (*js_array_push_variadic(arr, std::ptr::null(), 0)).length,
+            203
+        );
+    }
+}
+
+#[test]
 fn unshift_moves_the_prefix_up_by_the_item_count() {
     unsafe {
         // [1,·], P = 1; unshift(8, 9) gives [8,9,1,·]: P = 3, slot 3 a hole.
@@ -221,10 +239,15 @@ fn an_index_descriptor_lowers_the_prefix_and_clamps_every_rise() {
         assert!(thrown.is_err(), "fill throws at the read-only key");
         assert_eq!(prefix(arr), 3, "fill under the descriptor clamp");
         let items = [7.0, 8.0, 9.0];
-        let mut out = std::ptr::null_mut();
-        js_array_splice(arr, 0, 0, items.as_ptr(), 3, &mut out);
-        assert_eq!(prefix(out), 3, "splice under the descriptor clamp");
-        // (`unshift` here would throw: its Set of the read-only key 5 fails.)
+        // splice moves key 2 to the read-only key 5: that Set throws, as in node.
+        let thrown = crate::exception::catch_js_throw(|| {
+            let mut out = std::ptr::null_mut();
+            js_array_splice(arr, 0, 0, items.as_ptr(), 3, &mut out)
+        });
+        assert!(thrown.is_err(), "splice throws at the read-only key");
+        let live = clean_arr_ptr_mut(arr);
+        assert!(prefix(live) <= 5, "splice under the descriptor clamp");
+        assert_eq!(js_array_get_f64(live, 5), 42.0, "key 5 keeps its value");
     }
 }
 

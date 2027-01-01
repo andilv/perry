@@ -80,88 +80,6 @@ fn real_collection_publication_keeps_warm_pages_and_releases_unused_pages() {
     });
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn collection_entry_discards_only_previously_idle_eden_pages_and_keeps_reuse_safe() {
-    crate::arena::tests::run_with_fresh_arenas(|| unsafe {
-        for _ in 0..8 {
-            crate::arena::arena_alloc(BLOCK_SIZE, 8);
-        }
-        super::super::sync_inline_arena_state();
-        let (mapping, size, bitmap, recent) = ARENA.with(|cell| {
-            let arena = &mut *cell.get();
-            assert!(arena.current >= 7);
-            let recent = arena.current;
-            for i in [0, 1, 2, recent - 4, recent] {
-                let block = &arena.blocks[i];
-                std::ptr::write_bytes(block.data, 0xa5, block.size);
-                assert!(resident_pages(block.data, block.size) > 100);
-            }
-            // Previous publication reset slot 0; slot 1 is a fresh reset with
-            // no elapsed interval. Slot 2 was reused after its previous reset.
-            for i in [0, 1, recent - 4, recent] {
-                arena.blocks[i].clear_object_starts();
-                arena.blocks[i].offset = 0;
-                arena.blocks[i].dead_cycles = u32::from(i != 1);
-            }
-            arena.blocks[2].dead_cycles = 1;
-            arena.resync_inline_to_current();
-            let block = &arena.blocks[0];
-            (block.data, block.size, block.object_starts_ptr(), recent)
-        });
-        assert!(crate::arena::discard_previously_idle_eden_pages() > 0);
-        assert_eq!(
-            resident_pages(mapping, size),
-            0,
-            "aged empty pages leave RSS"
-        );
-        assert_eq!(
-            crate::arena::discard_previously_idle_eden_pages(),
-            0,
-            "an unchanged idle interval requires no repeated advice"
-        );
-        ARENA.with(|cell| {
-            let arena = &mut *cell.get();
-            assert!(arena.blocks[0].idle_pages_discarded);
-            arena.blocks[0].clear_object_starts();
-            assert!(
-                arena.blocks[0].idle_pages_discarded,
-                "resetting an already-empty block preserves advice state"
-            );
-            assert_eq!(arena.blocks[0].data, mapping);
-            assert_eq!(arena.blocks[0].object_starts_ptr(), bitmap);
-            assert_eq!(arena.blocks[0].dead_cycles, 1, "advice does not age blocks");
-            for i in [1, 2, recent - 4, recent] {
-                let block = &arena.blocks[i];
-                assert!(resident_pages(block.data, block.size) > 100);
-                assert_eq!(*block.data.add(4096), 0xa5);
-            }
-            let reused = arena.try_block_alloc(0, BLOCK_SIZE, 8).unwrap();
-            assert_eq!(reused, mapping);
-            std::ptr::write_bytes(reused, 0x5a, BLOCK_SIZE);
-        });
-        crate::arena::discard_previously_idle_eden_pages();
-        assert!(resident_pages(mapping, size) > 100);
-        assert_eq!(*mapping.add(4096), 0x5a, "reused data remains intact");
-        ARENA.with(|cell| {
-            let arena = &mut *cell.get();
-            let block = &mut arena.blocks[0];
-            assert_eq!(block.offset, BLOCK_SIZE);
-            block.clear_object_starts();
-            assert!(
-                !block.idle_pages_discarded,
-                "resetting actual reuse starts a new idle interval"
-            );
-            block.offset = 0;
-        });
-        assert!(
-            crate::arena::discard_previously_idle_eden_pages() > 0,
-            "reused pages are discarded again in the next eligible interval"
-        );
-        assert_eq!(resident_pages(mapping, size), 0);
-    });
-}
-
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn idle_advice_state_fits_existing_arena_block_padding() {
@@ -439,7 +357,10 @@ fn pooled_windows_reuse_commits_pages_before_handing_memory_out() {
         std::ptr::write_bytes(raw, 0xa5, size);
         assert!(block_pool_put(raw, size));
         assert_eq!(advance_block_pool_reuse_window(), 0);
-        assert_eq!(advance_block_pool_reuse_window(), size);
+        assert_eq!(
+            advance_block_pool_reuse_window(),
+            super::super::region::backing_len(size)
+        );
         assert_eq!(
             committed_for_test(raw, size),
             0,
@@ -466,7 +387,10 @@ fn already_discarded_windows_block_commits_even_inside_a_new_pool_window() {
         let size = 2 * BLOCK_SIZE;
         let raw = super::super::region::map(super::super::region::Kind::NurseryBlock, size);
         std::ptr::write_bytes(raw, 0xa5, size);
-        assert_eq!(super::super::region::release(raw, size), size);
+        assert_eq!(
+            super::super::region::release(raw, size),
+            super::super::region::backing_len(size)
+        );
         assert_eq!(committed_for_test(raw, size), 0, "live subject");
         assert!(block_pool_put(raw, size));
         assert_eq!(

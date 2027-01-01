@@ -4,13 +4,14 @@
 //! arguments. Passing the admitted values prevents a second load/INT32
 //! normalization in the body. Other entry paths keep their existing ABI.
 use super::typed_abi::{
-    emit_typed_arg_guard, emit_typed_arg_to_raw, lower_typed_f64_body_with_seed_locals_and_reps,
-    typed_f64_closure_capture_reps, typed_f64_closure_name, typed_param_reps_for_params,
-    TypedParamRep,
+    TypedParamRep, emit_typed_arg_guard, emit_typed_arg_to_raw,
+    lower_typed_f64_body_with_seed_locals_and_reps, typed_f64_closure_capture_reps,
+    typed_f64_closure_name, typed_param_reps_for_params,
 };
-use crate::types::{LlvmType, DOUBLE, I1, I32, I64};
+use crate::codegen::param_registers::boxed_params;
+use crate::types::{DOUBLE, I1, I32, I64, LlvmType};
 use crate::{block::LlBlock, module::LlModule};
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use perry_hir::{Expr, Param};
 use std::collections::HashMap;
 
@@ -52,19 +53,21 @@ pub(super) fn compile(
     }
     let typed_name = typed_f64_closure_name(&crate::fn_info::closure_body_symbol(prefix, func_id));
     let mut llvm_params: Vec<(LlvmType, String)> = vec![(I64, "%this_closure".into())];
-    llvm_params.extend(params.iter().map(|p| (DOUBLE, format!("%arg{}", p.id))));
+    llvm_params.extend(boxed_params(params.len()));
     llvm_params.extend(
         captures
             .iter()
-            .map(|(id, _)| (DOUBLE, format!("%capture{id}"))),
+            .enumerate()
+            .map(|(i, _)| (DOUBLE, format!("%capture{i}"))),
     );
-    let f = llmod.define_function(&name(&typed_name), DOUBLE, llvm_params);
+    let f = llmod.define_function(name(&typed_name), DOUBLE, llvm_params);
     f.linkage = "internal".into();
     f.force_inline = true;
     let blk = f.create_block("entry");
     let values = captures
         .iter()
-        .map(|(id, _)| (*id, format!("%capture{id}")))
+        .enumerate()
+        .map(|(i, (id, _))| (*id, format!("%capture{i}")))
         .collect();
     let reps = captures.iter().copied().collect();
     let value = lower_typed_f64_body_with_seed_locals_and_reps(blk, params, body, values, reps)?;

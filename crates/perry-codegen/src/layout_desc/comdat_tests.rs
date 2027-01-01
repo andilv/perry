@@ -1,4 +1,5 @@
 use super::*;
+use crate::layout_desc::ImageDescriptorHead;
 
 #[test]
 fn comdat_atoms_preserve_identity_and_keep_local_bindings_distinct() {
@@ -99,9 +100,11 @@ fn coff_comdat_atom_retention_survives_object_emission() {
     )
     .expect("COFF data COMDAT and retention directive must assemble");
     assert_eq!(objects.len(), 1);
-    assert!(objects[0]
-        .windows(b" /INCLUDE:iteration_atom".len())
-        .any(|bytes| bytes == b" /INCLUDE:iteration_atom"));
+    assert!(
+        objects[0]
+            .windows(b" /INCLUDE:iteration_atom".len())
+            .any(|bytes| bytes == b" /INCLUDE:iteration_atom")
+    );
 }
 
 /// A namespace layout is one descriptor per content. Two modules with
@@ -146,11 +149,13 @@ fn equal_namespace_layouts_coalesce_into_one_descriptor() {
                 &sect,
                 &desc,
                 &image_keys,
-                (fnv1a(desc.as_bytes()) as u32) & 0x7FFF_FFFF,
-                "1",
-                crate::runtime_abi::LAYOUT_VARIANT_NAMESPACE,
-                crate::runtime_abi::LAYOUT_INTEGRITY_NON_EXTENSIBLE,
-                true,
+                ImageDescriptorHead {
+                    family: (fnv1a(desc.as_bytes()) as u32) & 0x7FFF_FFFF,
+                    proto: "1",
+                    variant: crate::runtime_abi::LAYOUT_VARIANT_NAMESPACE,
+                    integrity: crate::runtime_abi::LAYOUT_INTEGRITY_NON_EXTENSIBLE,
+                    coalesced: true,
+                },
             );
             let inputs = crate::layout_ordinals::take_module_layout_inputs();
             assert_eq!(inputs.len(), 1);

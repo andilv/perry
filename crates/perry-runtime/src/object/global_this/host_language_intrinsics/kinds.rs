@@ -8,8 +8,8 @@
 //! (`perry_host_language_prototype_new_v1`), then the constructor
 //! (`perry_host_language_intrinsic_new_v1`).
 use super::{
-    define_data, factory_function, get_prototype_from_constructor, method, ordinary, symbol_data,
-    text, Identity, Spec, METHOD,
+    Identity, METHOD, Spec, define_data, factory_function, get_prototype_from_constructor, method,
+    ordinary, symbol_data, text,
 };
 use crate::gc::RuntimeHandleScope;
 
@@ -197,21 +197,21 @@ fn window_function_specs() -> [Spec; 4] {
         (
             "structuredClone",
             unsafe {
-                &*crate::fn_info!(global_this_structured_clone_thunk, 2; with_declared(2), with_flags(METHOD))
+                &*crate::fn_info!(native_args global_this_structured_clone_thunk, 2; with_declared(2), with_flags(METHOD))
             },
             1,
         ),
         (
             "atob",
             unsafe {
-                &*crate::fn_info!(global_this_atob_thunk, 1; with_declared(1), with_flags(METHOD))
+                &*crate::fn_info!(native_args global_this_atob_thunk, 1; with_declared(1), with_flags(METHOD))
             },
             1,
         ),
         (
             "btoa",
             unsafe {
-                &*crate::fn_info!(global_this_btoa_thunk, 1; with_declared(1), with_flags(METHOD))
+                &*crate::fn_info!(native_args global_this_btoa_thunk, 1; with_declared(1), with_flags(METHOD))
             },
             1,
         ),

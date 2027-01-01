@@ -8,8 +8,8 @@ use std::cell::{Cell, RefCell};
 use std::fs;
 
 use crate::closure::{
-    js_closure_alloc, js_closure_call0, js_closure_call1, js_closure_get_capture_f64,
-    js_closure_get_capture_ptr, js_closure_set_capture_f64, ClosureHeader,
+    ClosureHeader, js_closure_alloc, js_closure_call0, js_closure_call1,
+    js_closure_get_capture_f64, js_closure_get_capture_ptr, js_closure_set_capture_f64,
 };
 use crate::object::{js_object_alloc, js_object_set_field_by_name};
 use crate::string::js_string_from_bytes;
@@ -116,7 +116,7 @@ fn closure_id(closure: *const ClosureHeader) -> i64 {
 }
 
 fn raw_ptr_from_value(value: f64) -> usize {
-    let bits = value.to_bits();
+    let bits = crate::value::flat_string_bits(value.to_bits());
     let jsval = JSValue::from_bits(bits);
     if jsval.is_pointer() || jsval.is_string() || jsval.is_bigint() {
         return (bits & POINTER_MASK) as usize;
@@ -306,6 +306,7 @@ fn parse_mock_timer_options(options: f64) -> (u32, f64) {
             "setTimeout" => mask |= crate::timer::MOCK_TIMERS_API_SET_TIMEOUT,
             "setInterval" => mask |= crate::timer::MOCK_TIMERS_API_SET_INTERVAL,
             "setImmediate" => mask |= crate::timer::MOCK_TIMERS_API_SET_IMMEDIATE,
+            "AbortSignal.timeout" => mask |= crate::timer::MOCK_TIMERS_API_ABORT_SIGNAL_TIMEOUT,
             _ => {
                 let message = format!(
                     "The property 'options.apis' option {name} is not supported. Received '{name}'"
@@ -674,9 +675,18 @@ fn create_mock_function(
     function.get_nanbox_f64()
 }
 
-fn reset_mock_state_calls(state: &mut MockState) {
-    state.calls = boxed_ptr(crate::array::js_array_alloc(0));
-    update_mock_context_calls(state.context, state.calls);
+/// Makes `calls` the call list of a mock. The caller made it, and the context gets it after the
+/// borrow: an allocation can collect, and the root scan borrows the same table.
+fn set_mock_calls(id: i64, calls: f64) {
+    let context = MOCK_STATES.with(|states| {
+        let mut states = states.borrow_mut();
+        let state = states.iter_mut().find(|state| state.id == id)?;
+        state.calls = calls;
+        Some(state.context)
+    });
+    if let Some(context) = context {
+        update_mock_context_calls(context, calls);
+    }
 }
 
 fn mock_state_call_count(state: &MockState) -> usize {
@@ -726,9 +736,7 @@ fn prepare_mock_state_restore(state: &mut MockState) -> MockRestoreTarget {
 fn restore_mock_state(id: i64) {
     let restore = MOCK_STATES.with(|states| {
         let mut states = states.borrow_mut();
-        let Some(state) = states.iter_mut().find(|state| state.id == id) else {
-            return None;
-        };
+        let state = states.iter_mut().find(|state| state.id == id)?;
         Some(prepare_mock_state_restore(state))
     });
     match restore {
@@ -792,12 +800,7 @@ fn record_mock_call(id: i64, args_value: f64, this_value: f64, result: f64, erro
         raw_ptr_from_value(calls_handle.get_nanbox_f64()) as *mut crate::array::ArrayHeader;
     let new_calls = crate::array::js_array_push_f64(calls_ptr, call_handle.get_nanbox_f64());
     let new_calls_value = boxed_ptr(new_calls);
-    MOCK_STATES.with(|states| {
-        if let Some(state) = states.borrow_mut().iter_mut().find(|state| state.id == id) {
-            state.calls = new_calls_value;
-            update_mock_context_calls(state.context, state.calls);
-        }
-    });
+    set_mock_calls(id, new_calls_value);
 }
 
 #[cfg(test)]
@@ -914,11 +917,7 @@ extern "C" fn mock_context_reset_calls(
     _this: crate::closure::JsThis,
 ) -> f64 {
     let id = closure_id(closure);
-    MOCK_STATES.with(|states| {
-        if let Some(state) = states.borrow_mut().iter_mut().find(|state| state.id == id) {
-            reset_mock_state_calls(state);
-        }
-    });
+    set_mock_calls(id, boxed_ptr(crate::array::js_array_alloc(0)));
     undefined_value()
 }
 
@@ -1428,8 +1427,20 @@ fn record_test_context_assertion() {
     CURRENT_ASSERT_COUNT.with(|count| count.set(count.get() + 1));
 }
 
+/// The message of a comparison: a missing argument arrives as `undefined` here.
+fn comparison_message(message: f64) -> f64 {
+    if message.to_bits() == crate::value::TAG_UNDEFINED {
+        f64::from_bits(crate::value::TAG_HOLE)
+    } else {
+        message
+    }
+}
+
 macro_rules! test_context_assertion3 {
     ($name:ident, $assertion:path) => {
+        test_context_assertion3!($name, $assertion, comparison_message);
+    };
+    ($name:ident, $assertion:path, $message:path) => {
         extern "C" fn $name(
             _closure: *const ClosureHeader,
             _this: crate::closure::JsThis,
@@ -1438,7 +1449,7 @@ macro_rules! test_context_assertion3 {
             message: f64,
         ) -> f64 {
             record_test_context_assertion();
-            $assertion(actual, expected, message)
+            $assertion(actual, expected, $message(message))
         }
     };
 }
@@ -1457,11 +1468,13 @@ test_context_assertion3!(
 );
 test_context_assertion3!(
     test_context_assert_does_not_reject,
-    crate::object::js_assert_does_not_reject
+    crate::object::js_assert_does_not_reject,
+    std::convert::identity
 );
 test_context_assertion3!(
     test_context_assert_does_not_throw,
-    crate::object::js_assert_does_not_throw
+    crate::object::js_assert_does_not_throw,
+    std::convert::identity
 );
 test_context_assertion3!(test_context_assert_equal, crate::object::js_assert_equal);
 test_context_assertion3!(test_context_assert_match, crate::object::js_assert_match);
@@ -1475,13 +1488,18 @@ test_context_assertion3!(
 );
 test_context_assertion3!(
     test_context_assert_rejects,
-    crate::object::js_assert_rejects
+    crate::object::js_assert_rejects,
+    std::convert::identity
 );
 test_context_assertion3!(
     test_context_assert_strict_equal,
     crate::object::js_assert_strict_equal
 );
-test_context_assertion3!(test_context_assert_throws, crate::object::js_assert_throws);
+test_context_assertion3!(
+    test_context_assert_throws,
+    crate::object::js_assert_throws,
+    std::convert::identity
+);
 
 crate::fn_info!(#[realm(throws = passes(3))] declare
 extern "C" fn test_context_assert_ok(
@@ -1892,6 +1910,23 @@ pub(crate) fn scan_test_module_roots_mut(visitor: &mut crate::gc::RuntimeRootVis
                 visitor.visit_nanbox_f64_slot(target);
                 visitor.visit_nanbox_f64_slot(original);
             }
+            if let MockRestoreTarget::ObjectAccessor {
+                target,
+                original_accessor,
+                original_value,
+                ..
+            } = &mut state.restore
+            {
+                visitor.visit_nanbox_f64_slot(target);
+                visitor.visit_nanbox_f64_slot(original_value);
+                if let Some(accessor) = original_accessor {
+                    for bits in [&mut accessor.get, &mut accessor.set] {
+                        if *bits != 0 {
+                            visitor.visit_nanbox_u64_slot(bits);
+                        }
+                    }
+                }
+            }
         }
     });
     property_mock::scan_roots_mut(visitor);
@@ -1904,3 +1939,7 @@ mod tests;
 #[cfg(test)]
 #[path = "test_once_unit_tests.rs"]
 mod once_tests;
+
+#[cfg(test)]
+#[path = "test_root_unit_tests.rs"]
+mod root_tests;

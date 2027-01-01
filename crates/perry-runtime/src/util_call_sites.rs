@@ -8,9 +8,9 @@
 use crate::object::{
     js_object_alloc, js_object_get_field_by_name_f64, js_object_set_field_by_name,
 };
-use crate::string::{js_string_from_bytes, StringHeader};
-use crate::value::boxed_text::create_string_f64;
+use crate::string::{StringHeader, js_string_from_bytes};
 use crate::value::JSValue;
+use crate::value::boxed_text::create_string_f64;
 
 const DEFAULT_FRAME_COUNT: i32 = 10;
 const MAX_FRAME_COUNT: i64 = 200;
@@ -64,21 +64,20 @@ fn is_object_like_for_overload(value: f64) -> bool {
 }
 
 fn throw_invalid_arg_type(arg_name: &str, expectation: &str, value: f64) -> ! {
-    let message = format!(
-        "The \"{}\" argument must be {}. Received {}",
-        arg_name,
-        expectation,
-        crate::fs::validate::describe_received(value)
-    );
-    crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE")
+    crate::fs::validate::throw_received_type_error(
+        &format!(
+            "The \"{}\" argument must be {}. Received ",
+            arg_name, expectation
+        ),
+        value,
+    )
 }
 
 fn throw_invalid_source_map(value: f64) -> ! {
-    let message = format!(
-        "The \"options.sourceMap\" property must be of type boolean. Received {}",
-        crate::fs::validate::describe_received(value)
-    );
-    crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE")
+    crate::fs::validate::throw_received_type_error(
+        "The \"options.sourceMap\" property must be of type boolean. Received ",
+        value,
+    )
 }
 
 fn validate_options(options: f64) {

@@ -15,7 +15,9 @@
 //! method value, or one of the by-name answers ([`METHOD_CALL_BY_NAME`],
 //! [`METHOD_CALL_BY_NAME_DIRECT`]) for a receiver whose read nothing can
 //! observe, and [`js_method_call_split`] makes the call after the arguments.
-use crate::object::ObjectHeader;
+use crate::object::{BuiltinConstructorIdentity as Identity, ObjectHeader};
+
+mod unborn;
 
 /// "Dispatch by name after the arguments": no JS value has this pattern
 /// (`TAG_HOLE`).
@@ -92,7 +94,7 @@ pub unsafe extern "C-unwind" fn js_method_call_slow_text(
         // Diagnostics: explain a probe decline (not a value the site chose
         // not to call itself).
         if super::layout_probe::diag_enabled()
-            && key_bits & crate::value::TAG_MASK == crate::value::STRING_TAG
+            && crate::value::is_heap_string_bits(key_bits)
             && super::layout_probe::perry_probe_get_value(
                 super::shapes::ordinary_dir_addr(),
                 recv.to_bits(),
@@ -113,34 +115,69 @@ pub unsafe extern "C-unwind" fn js_method_call_slow_text(
                 (key_bits & crate::value::POINTER_MASK) as *const crate::StringHeader,
             );
         }
-        if let Some(h) = crate::value::addr_class::try_read_gc_header(addr) {
-            if crate::gc_type_is_object!(h.obj_type)
-                && crate::native_class_ids::is_native_payload_class_id(
-                    (*(addr as *const ObjectHeader)).class_id,
-                )
+        if let Some(h) = crate::value::addr_class::try_read_gc_header(addr)
+            && crate::gc_type_is_object!(h.obj_type)
+            && crate::native_class_ids::is_native_payload_class_id(
+                (*(addr as *const ObjectHeader)).class_id,
+            )
+        {
+            let mut scratch = [0u8; crate::value::SHORT_STRING_MAX_LEN];
+            if let Some(name_ref) =
+                crate::string::perry_string_ref_from_dispatch_id(method_id, &mut scratch)
             {
-                let mut scratch = [0u8; crate::value::SHORT_STRING_MAX_LEN];
-                if let Some(name_ref) =
-                    crate::string::perry_string_ref_from_dispatch_id(method_id, &mut scratch)
-                {
-                    let name = std::slice::from_raw_parts(name_ref.ptr, name_ref.len);
-                    if let Some(result) = crate::native_payload::try_payload_method_fast_dispatch(
-                        recv, name, args_ptr, argc,
-                    ) {
-                        return result;
-                    }
+                let name = std::slice::from_raw_parts(name_ref.ptr, name_ref.len);
+                if let Some(result) = crate::native_payload::try_payload_method_fast_dispatch(
+                    recv, name, args_ptr, argc,
+                ) {
+                    return result;
                 }
             }
         }
     }
-    crate::typed_feedback::guards::native_call_method_at_site_by_id(
+    let unborn = super::layout_probe::family_of(recv)
+        .filter(|&family| super::layout_probe::family_prototype(family, false) == 0);
+    let result = crate::typed_feedback::guards::native_call_method_at_site_by_id(
         site_id,
         recv,
         method_id,
         args_ptr,
         argc,
         callee_text,
-    )
+    );
+    match unborn {
+        Some(family) => birth_after(result, family),
+        None => result,
+    }
+}
+
+/// The calls that the dispatcher answers for want of a prototype before one is
+/// born. The birth of `%Array.prototype%` or `%String.prototype%`, which define
+/// their methods one by one, takes as long as some two thousand such calls: a
+/// program that makes a few keeps the dispatcher.
+const CALLS_BEFORE_BIRTH: u32 = 1024;
+
+crate::perry_thread_local! {
+    static CALLS_WITHOUT_PROTOTYPE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a call that the dispatcher answered with `result` because `family`'s
+/// prototype is not born, and births it when such calls go on: the probe then
+/// finds the methods of the values that follow.
+#[cold]
+#[inline(never)]
+fn birth_after(result: f64, family: super::builtin_proto::BuiltinProto) -> f64 {
+    let calls = CALLS_WITHOUT_PROTOTYPE.with(|calls| {
+        let count = calls.get().saturating_add(1);
+        calls.set(count);
+        count
+    });
+    if calls < CALLS_BEFORE_BIRTH {
+        return result;
+    }
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let result = scope.root_nanbox_f64(result);
+    super::layout_probe::family_prototype(family, true);
+    result.get_nanbox_f64()
 }
 
 crate::cteval!(dispatch);
@@ -200,7 +237,52 @@ pub unsafe extern "C-unwind" fn js_method_lookup(
 /// `id` is a dispatch id or a NaN-boxed key.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn js_method_prepare(recv: f64, id: i64) -> f64 {
-    prepare(recv, id)
+    let answer = builtin_before_arguments(prepare(recv, id), recv, id);
+    // The by-name half of a site that gives the key as a value looks the
+    // method up again.
+    if answer.to_bits() == METHOD_SITE_BY_NAME_DIRECT
+        && crate::value::JSValue::from_bits(id as u64).is_any_string()
+        && cell_kind(recv)
+    {
+        let mut scratch = [0u8; crate::value::SHORT_STRING_MAX_LEN];
+        if let Some(name) = crate::string::perry_string_ref_from_dispatch_id(id, &mut scratch) {
+            let method = spec_get(recv, std::slice::from_raw_parts(name.ptr, name.len));
+            if member_value_is_callable(method) {
+                return method;
+            }
+        }
+    }
+    answer
+}
+
+/// Is `recv` a native cell: an array, a buffer, a collection, not an ordinary
+/// object, a function or a Proxy?
+unsafe fn cell_kind(recv: f64) -> bool {
+    crate::value::addr_class::pointer_value_header(recv.to_bits())
+        .is_some_and(|header| is_cell_type(header.obj_type))
+}
+
+const _: () = assert!(crate::gc::GC_TYPE_DATE_CELL == crate::codegen_abi::GC_TYPE_DATE_CELL);
+
+fn is_cell_type(obj_type: u8) -> bool {
+    crate::gc_type_is_not_object!(obj_type)
+        && obj_type != crate::gc::GC_TYPE_CLOSURE
+        && obj_type != crate::gc::GC_TYPE_PROXY
+}
+
+/// A lookup's answer for a site whose by-name call half looks the method up
+/// again after the arguments: the builtin of a typed array on its declared
+/// chain is handed over as the function it is, so that an argument that
+/// replaces the method does not change which function runs.
+///
+/// # Safety
+/// `answer` is what [`prepare`] just answered for `recv` and `method_id`.
+#[inline]
+pub(super) unsafe fn builtin_before_arguments(answer: f64, recv: f64, method_id: i64) -> f64 {
+    if answer.to_bits() != METHOD_SITE_BY_NAME_DIRECT {
+        return answer;
+    }
+    super::typed_array_chain::written::declared_builtin_value(recv, method_id).unwrap_or(answer)
 }
 
 /// [`js_method_lookup`] past the probe: the method value to call after the
@@ -214,7 +296,10 @@ pub unsafe extern "C-unwind" fn js_method_prepare(recv: f64, id: i64) -> f64 {
 ///   the value itself is returned;
 /// * a native cell (a collection, an array, a buffer) has its methods
 ///   answered by name; the one read the dispatcher performs that can run
-///   code is the receiver's OWN accessor, which is answered here;
+///   code is the receiver's OWN accessor, which is answered here. A typed
+///   array or Buffer whose prototype chain is written, or which holds the name
+///   itself, has its one [[Get]] here
+///   (`typed_array_chain::written::lookup_before_arguments`);
 /// * a primitive's chain is its wrapper prototype and `Object.prototype`:
 ///   their shapes say whether either holds the key as an accessor.
 #[inline(never)]
@@ -255,8 +340,7 @@ unsafe fn prepare(recv: f64, method_id: i64) -> f64 {
             h.obj_type
         }
     });
-    let cell = matches!(kind, Some(t) if crate::gc_type_is_not_object!(t)
-        && t != crate::gc::GC_TYPE_CLOSURE && t != crate::gc::GC_TYPE_PROXY && t != u8::MAX);
+    let cell = kind.is_some_and(|t| t != u8::MAX && is_cell_type(t));
     let mut scratch = [0u8; crate::value::SHORT_STRING_MAX_LEN];
     let Some(name_ref) = crate::string::perry_string_ref_from_dispatch_id(method_id, &mut scratch)
     else {
@@ -274,6 +358,18 @@ unsafe fn prepare(recv: f64, method_id: i64) -> f64 {
         Some(crate::gc::GC_TYPE_OBJECT) => prepare_ordinary(recv, addr, name),
         // A function method is read before its arguments can change it.
         Some(crate::gc::GC_TYPE_CLOSURE) => spec_get(recv, name),
+        // No such cell holds a name or a chain of its own, and no builtin
+        // prototype was written. An array answers from its own header, a byte
+        // cell from its bag, and a Symbol has the accessor `description`.
+        Some(t)
+            if cell
+                && crate::gc_type_is_not_array!(t)
+                && t != crate::gc::GC_TYPE_SYMBOL
+                && !crate::gc::is_byte_family_type(t)
+                && !super::own_override::cells_may_hold_names() =>
+        {
+            direct
+        }
         _ if cell => {
             // An array owns properties beyond its elements only in its named
             // layout (`ArrayHeader.named`, carried by growth; a pre-growth
@@ -286,9 +382,15 @@ unsafe fn prepare(recv: f64, method_id: i64) -> f64 {
             } else {
                 own_getter_value(addr, recv, name)
             };
+            use super::typed_array_chain::written::{Lookup, lookup_before_arguments};
             match own {
                 Some(value) => value,
+                None if let Some(lookup) = lookup_before_arguments(recv, name) => match lookup {
+                    Lookup::Method(method) => method,
+                    Lookup::Declared => direct,
+                },
                 None if cell_chain_has_accessor(recv, kind, name) => spec_get(recv, name),
+                None if cell_may_hold_names(recv) => own_method_of_cell(recv, name),
                 None => direct,
             }
         }
@@ -296,6 +398,8 @@ unsafe fn prepare(recv: f64, method_id: i64) -> f64 {
         _ => {
             if lookup_is_observable(recv, name) {
                 spec_get(recv, name)
+            } else if has_native_payload(recv) {
+                own_method_of_cell(recv, name)
             } else {
                 direct
             }
@@ -365,7 +469,7 @@ unsafe fn prepare_value_key(recv: f64, key: f64) -> f64 {
     let object = proxy
         || bits & !crate::value::POINTER_MASK == crate::value::POINTER_TAG
         || bits & crate::value::TAG_MASK == crate::value::HANDLE_TAG;
-    if !object {
+    if !object || crate::symbol::js_is_symbol(recv) != 0 {
         return direct;
     }
     let scope = crate::gc::RuntimeHandleScope::new();
@@ -418,6 +522,9 @@ unsafe fn prepare_value_key(recv: f64, key: f64) -> f64 {
         {
             return field;
         }
+        if index_read_ran_code(recv, key_h.get_nanbox_f64()) {
+            return field;
+        }
     }
     // A Proxy (its trap gets the key's string) or a key the element read did
     // not answer: the string path, as for `recv["1.5"](...)`.
@@ -427,6 +534,118 @@ unsafe fn prepare_value_key(recv: f64, key: f64) -> f64 {
         recv_h.get_nanbox_f64(),
         property_key.get_nanbox_f64().to_bits() as i64,
     )
+}
+
+/// Did the element read of the Number `key` on `recv` run a getter or a trap?
+/// Its answer is then the member's value, a nullish one included: the string
+/// path would run that code a second time.
+pub(crate) unsafe fn index_read_ran_code(recv: f64, key: f64) -> bool {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let recv = scope.root_nanbox_f64(recv);
+    let name = crate::value::JSValue::from_bits(crate::object::js_to_property_key(key).to_bits());
+    let mut scratch = [0u8; crate::value::SHORT_STRING_MAX_LEN];
+    crate::string::js_string_key_bytes(name, &mut scratch)
+        .is_some_and(|name| member_read_runs_code(recv.get_nanbox_f64(), name))
+}
+
+/// The program code a member call's [[Get]] can run.
+pub(crate) enum ReadCode {
+    /// The receiver's own getter: the lookup ends there (ECMA-262 10.1.8.1),
+    /// so its call is the whole [[Get]]. Valid until the next allocation.
+    OwnGetter(*const crate::closure::ClosureHeader),
+    /// A getter or a trap further up, or an own accessor without a getter.
+    Chain,
+}
+
+/// Can the [[Get]] of a member call's `name` on `recv` run program code (a
+/// getter, a Proxy trap)? The by-name dispatcher asks this for a call that had
+/// no lookup of its own ([`js_method_lookup`]): such a read is performed once
+/// ([`member_read_value`]) and its value is what the call calls, `undefined`
+/// included (ECMA-262 13.3.6.1). A nullish receiver keeps the dispatcher's own
+/// TypeError.
+pub(crate) unsafe fn member_read_code(recv: f64, name: &[u8]) -> Option<ReadCode> {
+    let bits = recv.to_bits();
+    if bits == crate::value::TAG_UNDEFINED || bits == crate::value::TAG_NULL {
+        return None;
+    }
+    if bits & !crate::value::POINTER_MASK != crate::value::POINTER_TAG
+        && bits & crate::value::TAG_MASK != crate::value::HANDLE_TAG
+    {
+        return primitive_chain_has_accessor(recv, name).then_some(ReadCode::Chain);
+    }
+    match crate::value::addr_class::pointer_value_header(bits) {
+        Some(h)
+            if h.gc_flags & crate::gc::GC_FLAG_FORWARDED == 0
+                && crate::gc_type_is_not_object!(h.obj_type)
+                && h.obj_type != crate::gc::GC_TYPE_CLOSURE
+                && h.obj_type != crate::gc::GC_TYPE_PROXY =>
+        {
+            let addr = addr_of(recv);
+            let owns_names = h.obj_type != crate::gc_array_type_pat!()
+                || crate::array::array_has_named_properties_resolved(
+                    addr as *const crate::array::ArrayHeader,
+                );
+            if owns_names
+                && let Some(acc) =
+                    super::descriptor_state::get_accessor_descriptor_bytes(addr, name)
+            {
+                return Some(own_accessor_code(&acc));
+            }
+            cell_chain_has_accessor(recv, Some(h.obj_type), name).then_some(ReadCode::Chain)
+        }
+        _ => chain_read_code(recv, name),
+    }
+}
+
+/// [`member_read_code`] as a question.
+pub(crate) unsafe fn member_read_runs_code(recv: f64, name: &[u8]) -> bool {
+    member_read_code(recv, name).is_some()
+}
+
+fn own_accessor_code(acc: &super::AccessorDescriptor) -> ReadCode {
+    let getter = (acc.get & crate::value::POINTER_MASK) as *const crate::closure::ClosureHeader;
+    if getter.is_null() {
+        ReadCode::Chain
+    } else {
+        ReadCode::OwnGetter(getter)
+    }
+}
+
+/// The one [[Get]] of a member call whose read runs `code`
+/// ([`member_read_code`], asked just before).
+pub(crate) unsafe fn member_read_value(recv: f64, name: &[u8], code: ReadCode) -> f64 {
+    match code {
+        ReadCode::OwnGetter(getter) => {
+            crate::closure::js_closure_call0(getter, crate::closure::JsThis::from_f64(recv))
+        }
+        ReadCode::Chain => spec_get(recv, name),
+    }
+}
+
+/// IsCallable of a member's value for the call that follows its [[Get]]
+/// (13.3.6.2 step 4). `%Function.prototype%` and a class object keep the value
+/// call's own arms (the class throws its own TypeError).
+pub(crate) unsafe fn member_value_is_callable(value: f64) -> bool {
+    let bits = value.to_bits();
+    if bits == 0 || bits == crate::value::TAG_UNDEFINED || bits == crate::value::TAG_NULL {
+        return false;
+    }
+    if crate::closure::is_primitive_never_callable(bits) {
+        return false;
+    }
+    bits & !crate::value::POINTER_MASK != crate::value::POINTER_TAG
+        || super::value_is_callable(value)
+        || callable_without_function_header(value)
+}
+
+unsafe fn callable_without_function_header(value: f64) -> bool {
+    #[cfg(any(test, all(target_os = "wasi", target_env = "p1")))]
+    if crate::web_ffi::members::is_function(value) {
+        return true;
+    }
+    crate::proxy_hooks::proxy_wraps_callable(value)
+        || super::is_function_prototype_object_value(value)
+        || super::is_class_object_value(value)
 }
 
 /// Is `key` the well-known `Symbol.iterator`?
@@ -483,7 +702,22 @@ pub unsafe extern "C-unwind" fn js_method_call_split_text(
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
     match value.to_bits() {
-        METHOD_SITE_BY_NAME | METHOD_SITE_BY_NAME_DIRECT => {
+        by_name @ (METHOD_SITE_BY_NAME | METHOD_SITE_BY_NAME_DIRECT) => {
+            let args = if argc == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(args_ptr, argc)
+            };
+            if let Some(result) = call_replaced_method(recv, method_id, args, callee_text) {
+                return result;
+            }
+            if by_name == METHOD_SITE_BY_NAME_DIRECT
+                && let Some(result) = super::typed_array_chain::written::looked_up_builtin_call(
+                    recv, method_id, args_ptr, argc,
+                )
+            {
+                return result;
+            }
             crate::typed_feedback::guards::native_call_method_at_site_by_id(
                 site_id,
                 recv,
@@ -542,17 +776,14 @@ pub(crate) unsafe fn throw_unless_object_callable(
     if value.to_bits() & !crate::value::POINTER_MASK == crate::value::POINTER_TAG
         && !super::value_is_callable(value)
     {
-        throw_unless_proxy_or_class_callable(value, callee_text);
+        throw_unless_other_callable(value, callee_text);
     }
 }
 
 #[cold]
 #[inline(never)]
-unsafe fn throw_unless_proxy_or_class_callable(value: f64, callee_text: *const std::ffi::c_char) {
-    if !crate::proxy_hooks::proxy_wraps_callable(value)
-        && !super::is_function_prototype_object_value(value)
-        && !super::is_class_object_value(value)
-    {
+unsafe fn throw_unless_other_callable(value: f64, callee_text: *const std::ffi::c_char) {
+    if !callable_without_function_header(value) {
         crate::closure::throw_not_callable_named(callee_text);
     }
 }
@@ -561,17 +792,35 @@ unsafe fn throw_unless_proxy_or_class_callable(value: f64, callee_text: *const s
 /// run? An array's chain is `Array.prototype` (whose shape pins its own
 /// [[Prototype]]) and `Object.prototype`, unless some array has had its
 /// prototype replaced; any other cell kind is answered for `Object.prototype`
-/// and, only when that holds the key as an accessor, by the full walk.
+/// and, only when that holds the key as an accessor or the cell has a
+/// [[Prototype]] of its own, by the full walk.
 unsafe fn cell_chain_has_accessor(recv: f64, kind: Option<u8>, name: &[u8]) -> bool {
     let object = crate::array::object_prototype_addr_if_resolved();
-    if object == 0 {
+    // A Symbol's chain starts at `Symbol.prototype`.
+    if kind == Some(crate::gc::GC_TYPE_SYMBOL) {
+        // `description` is the unborn one's accessor: its read settles it.
+        if name != b"description" && unborn::is_unborn(Identity::Symbol) {
+            return past_unborn_family_has_accessor(recv, object, name);
+        }
         return lookup_is_observable(recv, name);
+    }
+    if object == 0 {
+        let own_chain = if kind == Some(crate::gc_array_type_pat!()) {
+            super::prototype_chain::array_static_proto_recorded()
+        } else {
+            super::prototype_chain::object_static_prototype(addr_of(recv)).is_some()
+        };
+        return (own_chain || !unborn_builtin_chain_lacks_accessor(name))
+            && lookup_is_observable(recv, name);
     }
     if kind == Some(crate::gc_array_type_pat!()) {
         // An array whose [[Prototype]] was replaced sets the process latch.
-        let array = crate::array::array_prototype_addr();
         if super::prototype_chain::array_static_proto_recorded() {
             return lookup_is_observable(recv, name);
+        }
+        let array = crate::array::array_prototype_addr_if_resolved();
+        if array == 0 {
+            return past_unborn_family_has_accessor(recv, object, name);
         }
         return match builtin_prototype_has_accessor(array, object, name) {
             Some(held) => {
@@ -583,8 +832,33 @@ unsafe fn cell_chain_has_accessor(recv: f64, kind: Option<u8>, name: &[u8]) -> b
             None => lookup_is_observable(recv, name),
         };
     }
-    super::key_attrs::object_key_is_accessor(object as *const ObjectHeader, name)
+    // A cell with a [[Prototype]] of its own has a chain of its own.
+    (super::key_attrs::object_key_is_accessor(object as *const ObjectHeader, name)
+        || super::prototype_chain::object_static_prototype(addr_of(recv)).is_some())
         && lookup_is_observable(recv, name)
+}
+
+/// Is `name` no accessor of a builtin prototype chain because the realm's
+/// `%Object.prototype%` is unborn? Every builtin prototype is born after it
+/// (its [[Prototype]]), so none of them has been written, and
+/// `%Object.prototype%`'s one accessor is `__proto__`. The walk would birth
+/// the chain only to say so, and a birth can collect.
+fn unborn_builtin_chain_lacks_accessor(name: &[u8]) -> bool {
+    super::OBJECT_INTRINSIC_PTR.load(std::sync::atomic::Ordering::Acquire) == 0
+        && name != b"__proto__"
+}
+
+/// The answer for `recv` whose builtin prototype is unborn, so unwritten
+/// (`object` is `%Object.prototype%`, 0 while unborn too): an accessor there
+/// ends the lookup unless the unborn prototype declares the name, which the full walk
+/// (its [[Get]] births the prototype next) settles.
+unsafe fn past_unborn_family_has_accessor(recv: f64, object: usize, name: &[u8]) -> bool {
+    let inherited = if object == 0 {
+        !unborn_builtin_chain_lacks_accessor(name)
+    } else {
+        super::key_attrs::object_key_is_accessor(object as *const ObjectHeader, name)
+    };
+    inherited && lookup_is_observable(recv, name)
 }
 
 /// Does the builtin prototype `proto` (`Array.prototype`, a primitive's
@@ -633,8 +907,11 @@ unsafe fn prepare_ordinary(recv: f64, addr: usize, name: &[u8]) -> f64 {
     // Namespace objects, class objects, dictionaries and other exotic readers
     // keep their dispatcher; only an observable read is performed here.
     if !plain_ordinary(addr) {
-        return if lookup_is_observable(recv, name) {
+        let held = lists_own_keys(addr) && own_data_key(addr as *const ObjectHeader, name);
+        return if held || lookup_is_observable(recv, name) {
             spec_get(recv, name)
+        } else if has_native_payload(recv) {
+            own_method_of_cell(recv, name)
         } else {
             by_name
         };
@@ -650,9 +927,7 @@ unsafe fn prepare_ordinary(recv: f64, addr: usize, name: &[u8]) -> f64 {
     {
         return value;
     }
-    // An own data property (the receiver's shape lists the key and no
-    // descriptor makes it an accessor) ran nothing: a heap value is called
-    // as read, anything else by name.
+    // An own data property is the method that was read, callable or not.
     let recv = recv_h.get_nanbox_f64();
     let obj = addr_of(recv) as *const ObjectHeader;
     // A classless ordinary record has no virtual class methods. Its [[Get]]
@@ -663,17 +938,14 @@ unsafe fn prepare_ordinary(recv: f64, addr: usize, name: &[u8]) -> f64 {
         return value;
     }
     if own_data_key(obj, name) {
-        return if vb & !crate::value::POINTER_MASK == crate::value::POINTER_TAG {
-            value
-        } else {
-            by_name
-        };
+        return value;
     }
     // Anything else (an inherited intrinsic, a missing method) is answered
     // by name after the arguments, with the dispatcher's own TypeError for a
     // missing one. That re-reads the key, so a read that ran code keeps the
-    // value it produced.
-    if lookup_is_observable(recv, name) {
+    // value it produced. So does a weak collection: its by-name answer stands
+    // for the builtin.
+    if lookup_is_observable(recv, name) || crate::object::weak_wrapper_class_id(recv).is_some() {
         value
     } else {
         by_name
@@ -684,6 +956,20 @@ unsafe fn prepare_ordinary(recv: f64, addr: usize, name: &[u8]) -> f64 {
 /// states: not a namespace, class object, `Object.prototype`, URL, element
 /// store or other exotic reader, which keep their dispatcher.
 unsafe fn plain_ordinary(addr: usize) -> bool {
+    if !lists_own_keys(addr) {
+        return false;
+    }
+    let obj = addr as *mut ObjectHeader;
+    let obj_type = (*crate::gc::header_from_trusted_user_ptr(obj.cast())).obj_type;
+    let meta = crate::meta_read!(crate::meta_obj_from_type!(obj, obj_type));
+    meta.is_null()
+        || ((*meta).elements == 0
+            && (*meta).flags & super::OBJECT_META_FLAG_EXOTIC_READ_RECEIVER == 0)
+}
+
+/// Does the layout of the object (or its overflow) list the names that a
+/// program put on it? A Blob or a String object does, and is exotic to read.
+unsafe fn lists_own_keys(addr: usize) -> bool {
     if !crate::value::addr_class::is_above_handle_band(addr) {
         return false;
     }
@@ -706,10 +992,7 @@ unsafe fn plain_ordinary(addr: usize) -> bool {
     {
         return false;
     }
-    let meta = crate::meta_read!(crate::meta_obj_from_type!(obj as *mut _, header.obj_type));
-    meta.is_null()
-        || ((*meta).elements == 0
-            && (*meta).flags & super::OBJECT_META_FLAG_EXOTIC_READ_RECEIVER == 0)
+    true
 }
 
 fn addr_of(v: f64) -> usize {
@@ -718,21 +1001,26 @@ fn addr_of(v: f64) -> usize {
 
 /// Does the ordinary object `obj`'s shape list `name` as an own DATA key?
 unsafe fn own_data_key(obj: *const ObjectHeader, name: &[u8]) -> bool {
+    own_key_is_accessor(obj, name) == Some(false)
+}
+
+/// `None`: the ordinary object `obj` does not hold `name` itself.
+unsafe fn own_key_is_accessor(obj: *const ObjectHeader, name: &[u8]) -> Option<bool> {
     // An object with an overflow lists every own key, and its attributes,
     // there (object model step 4).
     let table = super::overflow::table(obj);
     if !table.is_null() {
-        return super::overflow::find_bytes(table, name).is_some_and(|i| {
-            super::overflow::entry_attrs(table.cast(), i) & super::key_attrs::ENTRY_ACCESSOR == 0
+        return super::overflow::find_bytes(table, name).map(|i| {
+            super::overflow::entry_attrs(table.cast(), i) & super::key_attrs::ENTRY_ACCESSOR != 0
         });
     }
-    let Some(shape) = super::shapes::object_shape_descriptor(obj) else {
-        return false;
-    };
+    let shape = super::shapes::object_shape_descriptor(obj)?;
     let keys = shape.keys as usize as *const crate::array::ArrayHeader;
-    !keys.is_null()
-        && super::keys_find_slot_by_bytes_resolved(shape.keys_view(), shape.logical_key_count, name)
-            .is_some_and(|slot| !super::key_attrs::key_is_accessor_at(keys, slot))
+    if keys.is_null() {
+        return None;
+    }
+    super::keys_find_slot_by_bytes_resolved(shape.keys_view(), shape.logical_key_count, name)
+        .map(|slot| super::key_attrs::key_is_accessor_at(keys, slot))
 }
 
 /// The receiver's OWN accessor for `name`, run now with the receiver as
@@ -752,6 +1040,232 @@ unsafe fn own_getter_value(addr: usize, recv: f64, name: &[u8]) -> Option<f64> {
     ))
 }
 
+/// Can the native cell `recv` (an array, a buffer, a collection) hold a named
+/// property or a [[Prototype]] of its own? So may an object with a native
+/// payload. `false` for any other object, a function, a Proxy and a primitive.
+#[inline]
+unsafe fn cell_may_hold_names(recv: f64) -> bool {
+    let bits = recv.to_bits();
+    let Some(header) = crate::value::addr_class::pointer_value_header(bits) else {
+        return has_native_payload(recv);
+    };
+    if crate::gc_type_is_array!(header.obj_type) {
+        let array = crate::array::clean_arr_ptr(addr_of(recv) as *const crate::array::ArrayHeader);
+        return !array.is_null()
+            && (crate::array::array_has_named_properties_resolved(array)
+                || crate::value::addr_class::honest_header(array as usize)._reserved
+                    & crate::gc::GC_ARRAY_CUSTOM_PROTO
+                    != 0);
+    }
+    if crate::buffer::header::ByteCell::admit(addr_of(recv)).is_some() {
+        return !crate::buffer::store::bag(addr_of(recv)).is_null()
+            || view_hands_over(addr_of(recv));
+    }
+    (super::own_override::cells_may_hold_names() && cell_kind(recv)) || has_native_payload(recv)
+}
+
+/// `(recv holds name itself, Get(proto(recv), name))` for a native cell.
+unsafe fn own_and_inherited(recv: f64, name: &[u8]) -> (bool, f64) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let recv = scope.root_nanbox_f64(recv);
+    let key = crate::value::js_nanbox_string(crate::string::canonical_key(name) as i64);
+    let held = super::object_ops::has_own::js_object_has_own(recv.get_nanbox_f64(), key);
+    if held.to_bits() != crate::value::TAG_TRUE {
+        return (false, f64::from_bits(crate::value::TAG_UNDEFINED));
+    }
+    let proto = super::object_ops::js_object_get_prototype_of(recv.get_nanbox_f64());
+    if !crate::value::JSValue::from_bits(proto.to_bits()).is_pointer() {
+        return (true, f64::from_bits(crate::value::TAG_UNDEFINED));
+    }
+    (true, spec_get(proto, name))
+}
+
+/// Is the byte cell at `addr` one whose prototype alone does not say, after the
+/// arguments, which function was read before them: a DataView, whose prototype a
+/// program can write at any time, or a Node Buffer whose prototype is written?
+/// A typed array's chain is `typed_array_chain::written`'s.
+unsafe fn view_hands_over(addr: usize) -> bool {
+    use super::builtin_proto::{BuiltinProto, prototype_unwritten};
+    crate::buffer::is_data_view(addr)
+        || (!prototype_unwritten(BuiltinProto::Buffer) && crate::buffer::is_node_buffer(addr))
+}
+
+/// The realm's prototype of `recv`'s kind, whatever its [[Prototype]] is now:
+/// the holder of the method that a by-name answer stands for. `None` for a
+/// value whose methods another dispatcher answers.
+unsafe fn kind_prototype(recv: f64) -> Option<f64> {
+    use crate::typedarray_hook_slots::{lookup_typed_array_kind, name_for_kind};
+    let addr = addr_of(recv);
+    let header = crate::value::addr_class::pointer_value_header(recv.to_bits())?;
+    let name = if crate::gc::is_byte_family_type(header.obj_type) {
+        if crate::buffer::is_node_buffer(addr) {
+            "Buffer"
+        } else if crate::buffer::is_data_view(addr) {
+            "DataView"
+        } else if crate::buffer::is_array_buffer(addr) {
+            "ArrayBuffer"
+        } else if crate::buffer::is_shared_array_buffer(addr) {
+            "SharedArrayBuffer"
+        } else {
+            name_for_kind(lookup_typed_array_kind(addr)?)
+        }
+    } else {
+        match crate::object::weak_wrapper_class_id(recv) {
+            Some(crate::weakref::CLASS_ID_WEAKMAP) => "WeakMap",
+            Some(crate::weakref::CLASS_ID_WEAKSET) => "WeakSet",
+            Some(_) => return None,
+            None => {
+                let family = super::layout_probe::family_of(recv)?;
+                super::builtin_proto::BuiltinProto::ALL[family as usize].1
+            }
+        }
+    };
+    let proto = crate::object::builtin_prototype_value(name);
+    crate::value::JSValue::from_bits(proto.to_bits())
+        .is_pointer()
+        .then_some(proto)
+}
+
+/// [`prepare`] for a native cell that can hold names or a [[Prototype]]: a
+/// method that is not its kind's builtin is the value to call. The builtin,
+/// held or inherited, keeps the by-name dispatch.
+#[cold]
+unsafe fn own_method_of_cell(recv: f64, name: &[u8]) -> f64 {
+    let direct = f64::from_bits(METHOD_SITE_BY_NAME_DIRECT);
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let recv = scope.root_nanbox_f64(recv);
+    let name = crate::string::OwnedStringBytes::copy_from_slice(name);
+    let bits = recv.get_nanbox_u64();
+    if crate::value::addr_class::pointer_value_header(bits)
+        .is_some_and(|header| crate::gc::is_byte_family_type(header.obj_type))
+        && view_hands_over((bits & crate::value::POINTER_MASK) as usize)
+    {
+        let method = spec_get(recv.get_nanbox_f64(), name.as_bytes());
+        return if method.to_bits() == crate::value::TAG_UNDEFINED {
+            direct
+        } else {
+            method
+        };
+    }
+    let (held, inherited) = own_and_inherited(recv.get_nanbox_f64(), name.as_bytes());
+    let builtin = match kind_prototype(recv.get_nanbox_f64()) {
+        Some(proto) => spec_get(proto, name.as_bytes()),
+        None if held => inherited,
+        None => return direct,
+    };
+    let builtin = scope.root_nanbox_f64(builtin);
+    let method = spec_get(recv.get_nanbox_f64(), name.as_bytes());
+    if method.to_bits() == builtin.get_nanbox_f64().to_bits() {
+        direct
+    } else {
+        method
+    }
+}
+
+/// Is `recv` a native handle (a Blob) that holds names, or an object whose
+/// methods its native payload answers (a database)? The names that a program
+/// put on it are found as a cell's are.
+unsafe fn has_native_payload(recv: f64) -> bool {
+    let value = crate::value::JSValue::from_bits(recv.to_bits());
+    if value.is_handle() {
+        return super::handle_expando::handle_expando_has_any(value.as_handle() as i64);
+    }
+    crate::value::addr_class::pointer_value_header(recv.to_bits())
+        .is_some_and(|header| crate::gc_type_is_object!(header.obj_type))
+        && crate::native_class_ids::is_native_payload_class_id(
+            (*(addr_of(recv) as *const ObjectHeader)).class_id,
+        )
+}
+
+/// Does the ordinary object `recv` hold `name` itself? `false` for an object
+/// with a dispatcher for its own names ([`lists_own_keys`]) and for any other
+/// value.
+unsafe fn object_holds_name(recv: f64, name: &[u8]) -> bool {
+    let addr = addr_of(recv);
+    crate::value::addr_class::pointer_value_header(recv.to_bits())
+        .is_some_and(|header| crate::gc_type_is_object!(header.obj_type))
+        && lists_own_keys(addr)
+        && own_key_is_accessor(addr as *const ObjectHeader, name).is_some()
+}
+
+/// The call of a method that was read by name before its arguments, on a
+/// receiver that holds the name itself or has another [[Prototype]] now: an
+/// argument did that ([`prepare`] answers a method that is not the builtin), so
+/// the builtin of its kind is the one that was read, and a missing one throws.
+/// `None`: nothing changed.
+///
+/// # Safety
+/// `args` are live at the call; `callee_text` is null or NUL-terminated.
+#[inline]
+pub(super) unsafe fn call_replaced_method(
+    recv: f64,
+    method_id: i64,
+    args: &[f64],
+    callee_text: *const std::ffi::c_char,
+) -> Option<f64> {
+    let mut scratch = [0u8; crate::value::SHORT_STRING_MAX_LEN];
+    let name = crate::string::perry_string_ref_from_dispatch_id(method_id, &mut scratch)?;
+    let name = std::slice::from_raw_parts(name.ptr, name.len);
+    if !cell_may_hold_names(recv)
+        && !object_holds_name(recv, name)
+        && crate::object::weak_wrapper_class_id(recv).is_none()
+    {
+        return None;
+    }
+    call_inherited_method(recv, name, args, callee_text)
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn call_inherited_method(
+    recv: f64,
+    name: &[u8],
+    args: &[f64],
+    callee_text: *const std::ffi::c_char,
+) -> Option<f64> {
+    // An element of an array or a buffer is no property that was added.
+    if name.first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let recv = scope.root_nanbox_f64(recv);
+    let args = scope.root_args(args);
+    let name = crate::string::OwnedStringBytes::copy_from_slice(name);
+    // A Buffer whose prototype was written before the lookup had its method
+    // handed over: an argument wrote this one.
+    let addr = addr_of(recv.get_nanbox_f64());
+    if crate::value::JSValue::from_bits(recv.get_nanbox_u64()).is_pointer()
+        && crate::buffer::is_node_buffer(addr)
+        && view_hands_over(addr)
+        && let Ok(text) = std::str::from_utf8(name.as_bytes())
+        && let Some(result) = crate::typedarray_hook_slots::uint8_codec()(addr, text, args, false)
+    {
+        return Some(result);
+    }
+    let (held, inherited) = own_and_inherited(recv.get_nanbox_f64(), name.as_bytes());
+    let inherited = scope.root_nanbox_f64(inherited);
+    let method = match kind_prototype(recv.get_nanbox_f64()) {
+        Some(proto) => {
+            let proto = scope.root_nanbox_f64(proto);
+            let linked = super::object_ops::get_prototype_of_resolved(recv.get_nanbox_f64());
+            if !held && linked.to_bits() == proto.get_nanbox_f64().to_bits() {
+                return None;
+            }
+            spec_get(proto.get_nanbox_f64(), name.as_bytes())
+        }
+        None if held => inherited.get_nanbox_f64(),
+        None => return None,
+    };
+    let args = args.to_vec();
+    Some(js_method_call_value_text(
+        method,
+        recv.get_nanbox_f64(),
+        args.as_ptr(),
+        args.len(),
+        callee_text,
+    ))
+}
+
 /// Does a primitive's chain hold `name` as an accessor? The chain is its
 /// wrapper prototype, whose shape pins its own [[Prototype]], and then
 /// `Object.prototype`; each shape's summary answers a prototype with no
@@ -759,10 +1273,16 @@ unsafe fn own_getter_value(addr: usize, recv: f64, name: &[u8]) -> Option<f64> {
 /// prototype that no longer inherits from the realm default take the full
 /// walk.
 unsafe fn primitive_chain_has_accessor(recv: f64, name: &[u8]) -> bool {
-    let wrapper = crate::array::primitive_wrapper_prototype_addr(recv);
     let object = crate::array::object_prototype_addr_if_resolved();
     if object == 0 {
-        return lookup_is_observable(recv, name);
+        return !unborn_builtin_chain_lacks_accessor(name) && lookup_is_observable(recv, name);
+    }
+    let wrapper = crate::array::primitive_wrapper_prototype_addr_if_resolved(recv);
+    if wrapper == 0
+        && (!crate::value::JSValue::from_bits(recv.to_bits()).is_bigint()
+            || unborn::is_unborn(Identity::BigInt))
+    {
+        return past_unborn_family_has_accessor(recv, object, name);
     }
     match builtin_prototype_has_accessor(wrapper, object, name) {
         Some(held) => {
@@ -794,7 +1314,7 @@ pub unsafe extern "C-unwind" fn js_method_call_value(
     }
     let fptr = (fb & crate::value::POINTER_MASK) as usize;
     let rebinds = fb & !crate::value::POINTER_MASK == crate::value::POINTER_TAG
-        && crate::closure::is_closure_ptr(fptr)
+        && crate::closure::is_closure_bits(fb)
         && crate::closure::closure_reads_this_from_capture(
             fptr as *const crate::closure::ClosureHeader,
         );
@@ -825,6 +1345,50 @@ pub unsafe extern "C-unwind" fn js_method_call_value(
     )
 }
 
+/// What the shapes of `recv` find under the property atom `key`, or a hole.
+///
+/// # Safety
+/// `recv` is a live value and `key` a STRING-tagged property atom.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn js_native_row_member(recv: f64, key: u64) -> f64 {
+    crate::object::layout_probe::native_row::member_value(recv, key)
+}
+#[cfg(feature = "keepalive-anchors")]
+#[used(compiler)]
+static KEEP_ROW_MEMBER: unsafe extern "C" fn(f64, u64) -> f64 = js_native_row_member;
+
+/// The member `name` called on a receiver that a native row does not take: a
+/// function [`js_native_row_member`] found is called as a method site calls
+/// it, everything else by name.
+///
+/// # Safety
+/// `args_ptr` holds `argc` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn js_native_row_member_call(
+    recv: f64,
+    member: f64,
+    name: *const i8,
+    name_len: usize,
+    args_ptr: *const f64,
+    argc: usize,
+) -> f64 {
+    let value = crate::value::JSValue::from_bits(member.to_bits());
+    if value.is_pointer() && crate::closure::is_closure_ptr(value.as_pointer::<u8>() as usize) {
+        return js_method_call_value(member, recv, args_ptr, argc);
+    }
+    super::js_native_call_method(recv, name, name_len, args_ptr, argc)
+}
+#[cfg(feature = "keepalive-anchors")]
+#[used(compiler)]
+static KEEP_ROW_MEMBER_CALL: unsafe extern "C-unwind" fn(
+    f64,
+    f64,
+    *const i8,
+    usize,
+    *const f64,
+    usize,
+) -> f64 = js_native_row_member_call;
+
 /// [`js_method_call_value`] for a spread call: `args` is the array the
 /// caller bundled every argument into.
 ///
@@ -853,7 +1417,7 @@ pub unsafe extern "C-unwind" fn js_method_call_value_apply_text(
     } else {
         crate::array::js_array_length(arr) as usize
     };
-    let buf: Vec<f64> = (0..len)
+    let buf: crate::gc::HeldValues = (0..len)
         .map(|i| crate::array::js_array_get_f64(arr, i as u32))
         .collect();
     js_method_call_value_text(func, recv, buf.as_ptr(), buf.len(), callee_text)
@@ -867,6 +1431,12 @@ pub(crate) unsafe fn lookup_is_observable(recv: f64, name: &[u8]) -> bool {
     if bits == crate::value::TAG_UNDEFINED || bits == crate::value::TAG_NULL {
         return true;
     }
+    chain_read_code(recv, name).is_some()
+}
+
+/// The walk of [`lookup_is_observable`] for a receiver that is not nullish,
+/// with what it met.
+unsafe fn chain_read_code(recv: f64, name: &[u8]) -> Option<ReadCode> {
     let is_pointer = |b: u64| b & !crate::value::POINTER_MASK == crate::value::POINTER_TAG;
     let name_str = std::str::from_utf8(name).ok();
     let mut cur = recv;
@@ -876,14 +1446,14 @@ pub(crate) unsafe fn lookup_is_observable(recv: f64, name: &[u8]) -> bool {
         // Resolve the callee before arguments and keep the original receiver
         // for the existing value-call path, rather than late by-name dispatch.
         if super::deferred_namespace::is_deferred(cur) {
-            return true;
+            return Some(ReadCode::Chain);
         }
         let b = cur.to_bits();
         if is_pointer(b) {
             let addr = (b & crate::value::POINTER_MASK) as usize;
             // A Proxy's [[Get]] is a trap: always observable.
             if crate::value::addr_class::is_proxy_cell(addr) {
-                return true;
+                return Some(ReadCode::Chain);
             }
             // Every cell kind answers: an ordinary object from its shape's
             // summary and keys, any other cell (an array exotic prototype, a
@@ -891,24 +1461,46 @@ pub(crate) unsafe fn lookup_is_observable(recv: f64, name: &[u8]) -> bool {
             if crate::value::addr_class::is_above_handle_band(addr) {
                 match name_str {
                     Some(n) => {
-                        if super::descriptor_state::get_accessor_descriptor(addr, n).is_some() {
-                            return true;
+                        if let Some(acc) = super::descriptor_state::get_accessor_descriptor(addr, n)
+                        {
+                            return Some(if b == recv.to_bits() {
+                                own_accessor_code(&acc)
+                            } else {
+                                ReadCode::Chain
+                            });
                         }
                     }
-                    None => return true,
+                    None => return Some(ReadCode::Chain),
+                }
+                // An unborn builtin prototype holds no program code, and the
+                // step below would birth it.
+                match unborn::past_unborn_prototype(addr, name) {
+                    Some(unborn::Past::At(proto)) => {
+                        cur = proto;
+                        continue;
+                    }
+                    Some(unborn::Past::End) => return None,
+                    None => {}
                 }
             }
         }
         // The internal read: `js_object_get_prototype_of` is the user-facing
         // one and publishes an exposed iterator prototype (#10086).
-        let proto = crate::object::object_ops::get_prototype_of_resolved(cur);
+        let proto = if crate::value::JSValue::from_bits(b).is_handle() {
+            crate::object::object_ops::handle_prototype(
+                b & crate::value::POINTER_MASK,
+                crate::object::class_handles::PrototypeRead::MethodCall,
+            )
+        } else {
+            crate::object::object_ops::get_prototype_of_resolved(cur)
+        };
         let pb = proto.to_bits();
         if pb == crate::value::TAG_NULL || pb == crate::value::TAG_UNDEFINED || pb == b {
-            return false;
+            return None;
         }
         cur = proto;
     }
-    false
+    None
 }
 
 /// [`spec_get`] for the builtin-prototype generic path
@@ -967,7 +1559,8 @@ unsafe fn spec_get(recv: f64, name: &[u8]) -> f64 {
 /// `recv` owns `name` (`f.call = undefined`: [[Get]] ends at an own key,
 /// ECMA-262 10.1.8.1 step 2), and when a getter or a trap on the chain
 /// produced it: the inherited reads below would run that code a second time.
-/// `false` for any other receiver; those reads decline it.
+/// `false` for any other receiver: the generic get reads the whole chain of a
+/// primitive, which those reads decline, so the chain is read once.
 unsafe fn undefined_was_read(recv: f64, name: &[u8], key: f64) -> bool {
     if recv.to_bits() & !crate::value::POINTER_MASK != crate::value::POINTER_TAG {
         return false;
@@ -1006,19 +1599,15 @@ unsafe fn weak_receiver_inherited_get(
     prototype_get(recv, key)
 }
 
-/// The generic field get answers a Symbol, a Promise and a native handle (a
-/// `Response`, a `FormData`) with their family's own members only: what
-/// `%Object.prototype%` gives them (`toLocaleString`, `hasOwnProperty`) reads
+/// The generic field get answers a native handle (a `Response`, a `FormData`)
+/// with its family's own members only: what
+/// `%Object.prototype%` gives it (`toLocaleString`, `hasOwnProperty`) reads
 /// as absent. `None` for any other receiver.
 unsafe fn native_receiver_inherited_get(
     recv: f64,
     key: *const crate::string::StringHeader,
 ) -> Option<f64> {
-    let value = crate::value::JSValue::from_bits(recv.to_bits());
-    if !value.is_handle()
-        && crate::symbol::js_is_symbol(recv) == 0
-        && crate::promise::js_value_is_promise(recv) == 0
-    {
+    if !crate::value::JSValue::from_bits(recv.to_bits()).is_handle() {
         return None;
     }
     prototype_get(recv, key)
@@ -1090,10 +1679,10 @@ unsafe fn function_receiver_inherited_get(
 
 /// The compiler's unpatched `slice` site, after its String arm declined.
 /// Arguments must be order-free and `argc <= 2`. The receiver's existing
-/// Array shape proves no own method or custom prototype; every other case
+/// Array shape proves no own `slice` or custom prototype; every other case
 /// retains the ordinary dispatcher in this one shared operation helper.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_array_slice_method(
+pub(crate) unsafe extern "C-unwind" fn js_array_slice_method(
     recv: f64,
     start: f64,
     end: f64,
@@ -1105,22 +1694,48 @@ pub unsafe extern "C-unwind" fn js_array_slice_method(
     {
         let addr = (recv.to_bits() & crate::value::POINTER_MASK) as usize;
         if crate::value::addr_class::try_read_gc_header(addr)
-            .is_some_and(|h| crate::gc_type_is_array!((*h).obj_type))
+            .is_some_and(|h| crate::gc_type_is_array!(h.obj_type))
         {
             let array = crate::array::clean_arr_ptr(addr as *const crate::array::ArrayHeader);
             if !array.is_null() && crate::array::array_has_plain_shape_resolved(array) {
                 let result = crate::array::js_array_slice_values(array, start, end);
                 return crate::value::js_nanbox_pointer(result as i64);
             }
+            if !array.is_null() && !crate::array::array_property_bag_resolved(array).is_null() {
+                return slice_named_array(recv, start, end, argc);
+            }
         }
     }
-    let args = [start, end];
-    if !crate::object::builtin_proto::receiver_pristine(recv) {
-        if let Some(value) =
-            crate::object::builtin_proto::redirect_call(recv, b"slice", args.as_ptr(), argc)
-        {
-            return value;
+    slice_by_name(recv, start, end, argc)
+}
+
+/// [`js_array_slice_method`] on an array with a named layout: the direct body
+/// when that layout proves the array owns no `slice`.
+#[inline(never)]
+unsafe fn slice_named_array(recv: f64, start: f64, end: f64, argc: usize) -> f64 {
+    // The first use of the atom allocates it.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let [recv, start, end] = [recv, start, end].map(|v| scope.root_nanbox_f64(v));
+    let key = crate::JSValue::string_ptr(crate::string::static_key_atom(b"slice")).bits();
+    let (start, end) = (start.get_nanbox_f64(), end.get_nanbox_f64());
+    match super::builtin_method::array_recv(recv.get_nanbox_f64(), key) {
+        Some(live) => {
+            let array = (live.to_bits() & crate::value::POINTER_MASK) as usize;
+            let result = crate::array::js_array_slice_values(array as *const _, start, end);
+            crate::value::js_nanbox_pointer(result as i64)
         }
+        None => slice_by_name(recv.get_nanbox_f64(), start, end, argc),
+    }
+}
+
+/// [`js_array_slice_method`]'s ordinary dispatcher.
+unsafe fn slice_by_name(recv: f64, start: f64, end: f64, argc: usize) -> f64 {
+    let args = [start, end];
+    if !crate::object::builtin_proto::receiver_pristine(recv)
+        && let Some(value) =
+            crate::object::builtin_proto::redirect_call(recv, b"slice", args.as_ptr(), argc)
+    {
+        return value;
     }
     crate::object::js_native_call_method(recv, b"slice".as_ptr().cast(), 5, args.as_ptr(), argc)
 }

@@ -38,6 +38,28 @@ fn fetch_redirect_mode_maps_onto_the_engines_redirect_mode() {
     );
 }
 
+/// A body or an abort reason can be stored before the thread's first Request,
+/// Response or Headers, whose id would register the scanner that visits it.
+#[test]
+fn a_value_stored_before_the_first_handle_has_a_scanner() {
+    let stores: [fn(); 3] = [
+        || set_pending_fetch_body_stream(1.5),
+        || set_pending_fetch_body_iterable(1.5),
+        abort_bridge::store_reason_for_test,
+    ];
+    for (index, store) in stores.into_iter().enumerate() {
+        let (before, after) = std::thread::spawn(move || {
+            let before = perry_runtime::gc::gc_named_ffi_mutable_root_scanner_count();
+            store();
+            let after = perry_runtime::gc::gc_named_ffi_mutable_root_scanner_count();
+            (before, after)
+        })
+        .join()
+        .expect("store thread panicked");
+        assert_eq!((before, after), (0, 1), "store {index}");
+    }
+}
+
 /// #8546: Coop hosts each in-process deployment on its own dedicated Perry
 /// thread. The Fetch scanner registry is thread-local, so a process-global
 /// registration latch makes the first Next application safe and leaves the
@@ -80,8 +102,8 @@ fn fetch_root_scanner_registers_for_each_application_thread() {
 fn fetch_handle_ids_use_high_small_handle_range() {
     let _band = crate::fetch::handle_band_test_lock();
     use perry_runtime::value::addr_class;
-    assert!(FETCH_HANDLE_ID_START >= addr_class::COMMON_HANDLE_BAND_END);
-    assert!(FETCH_HANDLE_ID_END <= addr_class::HANDLE_BAND_MAX);
+    const { assert!(FETCH_HANDLE_ID_START >= addr_class::COMMON_HANDLE_BAND_END) };
+    const { assert!(FETCH_HANDLE_ID_END <= addr_class::HANDLE_BAND_MAX) };
 
     let native_id = crate::common::register_handle("native-request-marker".to_string());
     let id = alloc_fetch_handle_id();
@@ -280,9 +302,12 @@ fn fetch_root_scanner_rewrites_relocated_slots_in_place() {
     };
     let signal_before = js_request_get_signal(request);
 
-    gc::scan_fetch_roots_with(&mut Relocate {
-        targets: vec![form_before.to_bits(), signal_before.to_bits()],
-    });
+    gc::scan_fetch_roots_with(
+        &mut Relocate {
+            targets: vec![form_before.to_bits(), signal_before.to_bits()],
+        },
+        false,
+    );
 
     // The cache HIT path must hand back the relocated value, not the planted one.
     assert_eq!(
@@ -472,9 +497,9 @@ fn fetch_fn_body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
 /// #8163/#8217: the `Headers` / `FormData` iteration surfaces were the last
 /// unrooted holders behind the production App Route's lost responses, and the
 /// holder is a **native Rust frame slot** — the shape no existing instrument can
-/// see. `scripts/gc_runtime_root_holders.py` audits `static`/`thread_local!`
-/// declarations; `scripts/gc_root_dominance_check.py` reads emitted LLVM IR from
-/// compiled JS; `scripts/raw_handle_debt.py` counts bare reads out of handles
+/// see. `scripts/check/gc_runtime_root_holders.py` audits `static`/`thread_local!`
+/// declarations; `scripts/gc/gc_root_dominance_check.py` reads emitted LLVM IR from
+/// compiled JS; `scripts/check/raw_handle_debt.py` counts bare reads out of handles
 /// that already exist, and only inside `perry-runtime`. A raw `*const
 /// ClosureHeader` hoisted out of a NaN-box into a Rust local, then reused after
 /// `js_string_from_bytes` and after user JS, is invisible to all three.
@@ -619,7 +644,7 @@ fn copied_form_data_does_not_inherit_bound_methods() {
 fn reflect_construct_with_new_target_links_its_prototype() {
     use perry_runtime::object::{js_get_global_this, js_object_get_field_by_name};
     let _band = crate::fetch::handle_band_test_lock();
-    unsafe { crate::common::dispatch::js_stdlib_init_dispatch() };
+    crate::common::dispatch::js_stdlib_init_dispatch();
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let get = |object: f64, name: &str| {
         let key = perry_runtime::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
@@ -680,7 +705,7 @@ fn reading_a_request_body_moves_the_bytes_out_of_the_record() {
     let body = vec![97u8; 1 << 20];
     let original = body.as_ptr();
     REQUEST_REGISTRY.lock().unwrap().get_mut(&id).unwrap().body = Some(body);
-    let Ok(read) = consume_request_body(request) else {
+    let Ok(RequestBody::Bytes(read)) = consume_request_body(id) else {
         panic!("first read must succeed");
     };
     assert_eq!(read.as_ptr(), original, "the reader owns the stored bytes");
@@ -691,10 +716,109 @@ fn reading_a_request_body_moves_the_bytes_out_of_the_record() {
         assert_eq!(record.body.as_ref().map(Vec::capacity), Some(0));
     }
     assert!(matches!(
-        consume_request_body(request),
-        Err(RequestBodyError::Message(BODY_ALREADY_USED_MESSAGE))
+        consume_request_body(id),
+        Err(BODY_ALREADY_USED_MESSAGE)
     ));
     REQUEST_REGISTRY.lock().unwrap().remove(&id);
+}
+
+/// A stream body is not read by the constructor: the record keeps the stream,
+/// as a GC root, until a reader takes it.
+#[test]
+fn a_request_keeps_its_stream_body_until_it_is_read() {
+    let _band = crate::fetch::handle_band_test_lock();
+    crate::test_runtime::initialize();
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let stream =
+        scope.root_nanbox_f64(crate::streams::alloc_readable_from_bytes(b"late".to_vec()).value());
+    let method = perry_runtime::js_string_from_bytes(b"POST".as_ptr(), 4);
+    assert_eq!(js_response_body_init_ptr(stream.get_nanbox_f64()), 0);
+    let null = std::ptr::null();
+    let undefined = f64::from_bits(TAG_UNDEFINED);
+    let request = unsafe {
+        js_request_new(
+            null, method, null, 0.0, null, null, null, null, null, null, null, undefined, null,
+            undefined,
+        )
+    };
+    let id = handle_id(request);
+    assert!(!request_body_is_used(id));
+    perry_runtime::gc::js_gc_collect();
+    let bits = stream.get_nanbox_u64();
+    assert_eq!(request_body_value(id).to_bits(), bits);
+    let mut roots = Vec::new();
+    gc::scan_fetch_roots(&mut |value| roots.push(value.to_bits()));
+    assert!(roots.contains(&bits), "the stream must be a root");
+
+    let Ok(RequestBody::Stream(read)) = consume_request_body(id) else {
+        panic!("the reader must get the stream");
+    };
+    assert_eq!(read.bits(), bits);
+    assert!(request_body_is_used(id));
+    assert!(matches!(
+        consume_request_body(id),
+        Err(BODY_ALREADY_USED_MESSAGE)
+    ));
+    REQUEST_REGISTRY.lock().unwrap().remove(&id);
+}
+
+/// `request.body` moves an unread body into one stream, which every later read
+/// gives and the body methods consume.
+#[test]
+fn request_body_is_one_stream_of_the_bytes() {
+    let _band = crate::fetch::handle_band_test_lock();
+    crate::test_runtime::initialize();
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let method = perry_runtime::js_string_from_bytes(b"POST".as_ptr(), 4);
+    let body = perry_runtime::js_string_from_bytes(b"text".as_ptr(), 4);
+    let null = std::ptr::null();
+    let undefined = f64::from_bits(TAG_UNDEFINED);
+    let request = unsafe {
+        js_request_new(
+            null, method, body, 0.0, null, null, null, null, null, null, null, undefined, null,
+            undefined,
+        )
+    };
+    let id = handle_id(request);
+    let stream = scope.root_nanbox_f64(request_body_value(id));
+    let id_of_stream = crate::streams::RsRef::from_value(stream.get_nanbox_f64());
+    assert!(crate::streams::is_readable_stream(id_of_stream));
+    assert_eq!(
+        js_request_get_body(request).to_bits(),
+        stream.get_nanbox_u64()
+    );
+    assert_eq!(
+        dispatch::dispatch_request_property(id, "body").map(f64::to_bits),
+        Some(stream.get_nanbox_u64())
+    );
+    assert!(
+        !request_body_is_used(id),
+        "a look at the body does not use it"
+    );
+    let Ok(RequestBody::Stream(read)) = consume_request_body(id) else {
+        panic!("the reader must get the stream");
+    };
+    assert_eq!(read.bits(), stream.get_nanbox_u64());
+    REQUEST_REGISTRY.lock().unwrap().remove(&id);
+}
+
+/// The Response dispatcher is asked before the FormData and Blob ones, so it
+/// must not answer `bodyUsed` for their ids.
+#[test]
+fn only_a_response_answers_response_body_used() {
+    let _band = crate::fetch::handle_band_test_lock();
+    crate::test_runtime::initialize();
+    let blob = alloc_blob(BlobData::blob(b"a".to_vec(), String::new()));
+    assert!(dispatch::dispatch_response_property(blob, "bodyUsed").is_none());
+    let response = alloc_response(
+        200,
+        String::new(),
+        HeadersStore::default(),
+        Vec::new(),
+        true,
+    );
+    let used = dispatch::dispatch_response_property(response, "bodyUsed");
+    assert_eq!(used.map(f64::to_bits), Some(TAG_FALSE));
 }
 
 /// The runtime's declaration guard compares only the runtime's part of the
@@ -704,7 +828,7 @@ fn reading_a_request_body_moves_the_bytes_out_of_the_record() {
 #[test]
 fn fetch_prototypes_equal_the_realm_declaration() {
     crate::test_runtime::initialize();
-    unsafe { crate::common::dispatch::js_stdlib_init_dispatch() };
+    crate::common::dispatch::js_stdlib_init_dispatch();
     let mismatches = perry_runtime::declaration_guard::provider_prototype_mismatches();
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
@@ -725,11 +849,11 @@ fn a_bun_file_body_is_the_files_bytes_and_type() {
     let body = js_response_body_init_ptr(file.get_nanbox_f64());
     assert_eq!(body, 0, "a BunFile body travels out of band");
     assert_eq!(
-        take_pending_fetch_body_bytes().as_deref(),
+        take_pending_fetch_body().and_then(Result::ok).as_deref(),
         Some(&b"hello file\n"[..])
     );
     assert_eq!(
-        take_pending_fetch_body_content_type(),
+        take_pending_fetch_body_content_type().as_deref(),
         Some("text/plain;charset=utf-8")
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -862,6 +986,65 @@ fn a_missing_bun_file_body_still_fails_after_its_stream_is_taken() {
     assert_eq!(rejection_code(read).as_deref(), Some("ENOENT"));
 }
 
+/// Bun.serve sends a stream body chunk by chunk: the snapshot leaves the body
+/// where it is while the stream can still produce, and takes it whole once the
+/// stream has closed.
+#[test]
+fn a_live_stream_body_is_read_chunk_by_chunk() {
+    use crate::streams::{
+        controller_value, js_readable_stream_controller_close,
+        js_readable_stream_controller_enqueue, js_readable_stream_new, stream_id,
+    };
+    unsafe extern "C" fn collect(ctx: *mut std::ffi::c_void, bytes: *const u8, len: usize) {
+        (*ctx.cast::<Vec<u8>>()).extend_from_slice(std::slice::from_raw_parts(bytes, len));
+    }
+    let _band = crate::fetch::handle_band_test_lock();
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let undefined = f64::from_bits(TAG_UNDEFINED);
+    let stream = || {
+        scope.root_nanbox_f64(unsafe {
+            js_readable_stream_new(undefined, undefined, undefined, 1.0)
+        })
+    };
+    let controller = |stream: f64| controller_value(stream_id(stream));
+    let snapshot = |response: f64| {
+        let json = js_bun_http_response_snapshot_json(response);
+        let json = unsafe { crate::common::string_from_header(json) }.expect("a snapshot");
+        serde_json::from_str::<serde_json::Value>(&json).unwrap()
+    };
+    let chunk = rooted_str(&scope, "st");
+
+    let live = stream();
+    unsafe { js_readable_stream_controller_enqueue(controller(live.get_nanbox_f64()), chunk) };
+    let response = scope.root_nanbox_f64(unsafe { response_with_body(live.get_nanbox_f64()) });
+    let head = snapshot(response.get_nanbox_f64());
+    assert_eq!(head["streaming"], true);
+    assert_eq!(head["body"], serde_json::json!([]));
+
+    let reader = scope.root_nanbox_f64(js_bun_http_response_reader(response.get_nanbox_f64()));
+    assert_ne!(reader.get_nanbox_f64().to_bits(), TAG_UNDEFINED);
+    let mut bytes = Vec::<u8>::new();
+    let mut take = |read| unsafe { js_bun_http_body_take(read, collect, (&raw mut bytes).cast()) };
+    let read = || unsafe { js_bun_http_body_read(reader.get_nanbox_f64()) };
+    assert_eq!(take(read()), 1, "the queued chunk");
+    let waiting = scope.root_raw_mut_ptr(read());
+    assert_eq!(take(waiting.get_raw_mut_ptr()), 0, "nothing to send yet");
+    unsafe { js_readable_stream_controller_close(controller(live.get_nanbox_f64())) };
+    assert_eq!(take(waiting.get_raw_mut_ptr()), 2, "the end");
+    assert_eq!(bytes, b"st");
+
+    let closed = stream();
+    let chunk = rooted_str(&scope, "all");
+    unsafe {
+        js_readable_stream_controller_enqueue(controller(closed.get_nanbox_f64()), chunk);
+        js_readable_stream_controller_close(controller(closed.get_nanbox_f64()));
+    }
+    let response = scope.root_nanbox_f64(unsafe { response_with_body(closed.get_nanbox_f64()) });
+    let whole = snapshot(response.get_nanbox_f64());
+    assert_eq!(whole["streaming"], false);
+    assert_eq!(whole["body"], serde_json::json!(b"all"));
+}
+
 /// Parsed data that names a file is a plain object, whose body is its string.
 #[test]
 fn json_data_never_reads_a_file_as_a_body() {
@@ -870,9 +1053,118 @@ fn json_data_never_reads_a_file_as_a_body() {
     let text = perry_runtime::string::js_string_from_bytes(text.as_ptr(), text.len() as u32);
     let forged = unsafe { perry_runtime::json::js_json_parse(text) };
     let body = js_response_body_init_ptr(f64::from_bits(forged.bits()));
-    assert!(take_pending_fetch_body_bytes().is_none());
+    assert!(take_pending_fetch_body().is_none());
     assert_eq!(
         unsafe { dispatch::body_bytes_from_header(body as *const StringHeader) }.as_deref(),
         Some(&b"[object Object]"[..])
     );
+}
+
+/// Each body kind hands over its bytes and its Content-Type, and the boundary
+/// in the type is the one in the bytes, a new one for every body.
+#[test]
+fn a_body_hands_over_its_content_type() {
+    let _band = crate::fetch::handle_band_test_lock();
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let extract = |value: f64| {
+        assert_eq!(js_response_body_init_ptr(value), 0);
+        let bytes = String::from_utf8(take_pending_fetch_body().unwrap().ok().unwrap()).unwrap();
+        (bytes, take_pending_fetch_body_content_type())
+    };
+
+    let blob = |content_type: &str| {
+        let blob = BlobData::blob(b"x".to_vec(), content_type.to_string());
+        handle_to_f64(alloc_blob(blob))
+    };
+    assert_eq!(extract(blob("text/x")), ("x".into(), Some("text/x".into())));
+    assert_eq!(extract(blob("")), ("x".into(), None));
+
+    let form = scope.root_nanbox_f64(js_form_data_new());
+    let undefined = f64::from_bits(TAG_UNDEFINED);
+    let (name, value) = (rooted_str(&scope, "a"), rooted_str(&scope, "1\n2\r3\r\n"));
+    unsafe { js_form_data_append(form.get_nanbox_f64(), name, value, undefined) };
+    let boundaries = [(); 2].map(|()| {
+        let (bytes, content_type) = extract(form.get_nanbox_f64());
+        let content_type = content_type.unwrap();
+        let boundary = content_type
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap();
+        assert_eq!(
+            bytes,
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n\
+                 1\r\n2\r\n3\r\n\r\n--{boundary}--\r\n"
+            )
+        );
+        boundary.to_string()
+    });
+    assert_ne!(boundaries[0], boundaries[1]);
+}
+
+/// A blob of `fs.openAsBlob` is an object of the runtime, not of this
+/// registry; its body is the file's bytes, typed as the blob is.
+#[test]
+fn an_open_as_blob_body_is_the_files_bytes_and_type() {
+    let _band = crate::fetch::handle_band_test_lock();
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let path = std::env::temp_dir().join(format!("perry-blob-body-{}.bin", std::process::id()));
+    std::fs::write(&path, [0u8, 255, 128, 10]).unwrap();
+    let path_value = rooted_str(&scope, path.to_str().unwrap());
+    let undefined = f64::from_bits(TAG_UNDEFINED);
+    let blob = perry_runtime::fs::js_fs_open_as_blob_sync(path_value, undefined);
+    let blob = scope.root_nanbox_f64(blob);
+    let kept = js_response_body_convert(blob.get_nanbox_f64());
+    assert_eq!(kept.to_bits(), blob.get_nanbox_f64().to_bits());
+    assert_eq!(js_response_body_init_ptr(kept), 0);
+    assert_eq!(
+        take_pending_fetch_body().and_then(Result::ok).as_deref(),
+        Some(&[0u8, 255, 128, 10][..])
+    );
+    assert!(take_pending_fetch_body_content_type().is_none());
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The same blob as a part, a form entry and an object URL is a registry copy
+/// of the file's bytes.
+#[test]
+fn an_open_as_blob_part_entry_and_url_have_the_files_bytes() {
+    let _band = crate::fetch::handle_band_test_lock();
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let path = std::env::temp_dir().join(format!("perry-blob-part-{}.bin", std::process::id()));
+    std::fs::write(&path, [0u8, 255, 128, 10]).unwrap();
+    let path_value = rooted_str(&scope, path.to_str().unwrap());
+    let undefined = f64::from_bits(TAG_UNDEFINED);
+    let blob = perry_runtime::fs::js_fs_open_as_blob_sync(path_value, undefined);
+    let blob = scope.root_nanbox_f64(blob);
+    let bytes = |id: usize| BLOB_REGISTRY.lock().unwrap().get(&id).unwrap().body.clone();
+
+    let copy = unsafe { crate::fetch_blob::js_blob_new(blob.get_nanbox_f64(), undefined, 0.0) };
+    assert_eq!(bytes(handle_id(copy)), [0u8, 255, 128, 10]);
+
+    let url = unsafe { crate::fetch_blob::js_url_create_object_url(blob.get_nanbox_f64()) };
+    let url = unsafe { string_from_header(url) }.unwrap();
+    let id = crate::fetch_blob::object_url_blob_id(&url).unwrap();
+    assert_eq!(bytes(id), [0u8, 255, 128, 10]);
+
+    let plain = crate::fetch_blob::registry_blob(5.0);
+    assert_eq!(plain, 5.0);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The conversion leaves no state for JS that runs before the extraction.
+#[test]
+fn converting_a_body_keeps_its_kind_and_leaves_nothing_pending() {
+    let _band = crate::fetch::handle_band_test_lock();
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let blob = handle_to_f64(alloc_blob(BlobData::blob(b"x".to_vec(), "a/b".into())));
+    let text = rooted_str(&scope, "text");
+    for kept in [blob, text, f64::from_bits(TAG_NULL), 1.0] {
+        assert_eq!(js_response_body_convert(kept).to_bits(), kept.to_bits());
+    }
+    let object = perry_runtime::object::js_object_alloc(0, 0);
+    let object = perry_runtime::value::js_nanbox_pointer(object as i64);
+    let converted = js_response_body_convert(object);
+    assert!(JSValue::from_bits(converted.to_bits()).is_any_string());
+    assert!(take_pending_fetch_body().is_none());
+    assert!(take_pending_fetch_body_content_type().is_none());
 }

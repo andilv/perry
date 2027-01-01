@@ -6,7 +6,7 @@ use anyhow::Result;
 use perry_hir::Expr;
 
 use super::FnCtx;
-use crate::types::{DOUBLE, I1, I16, I32, I64, I8};
+use crate::types::{DOUBLE, I1, I8, I16, I32, I64};
 
 #[cfg(test)]
 #[path = "array_append_tests.rs"]
@@ -49,6 +49,7 @@ pub(super) fn try_lower(
     } else {
         None
     };
+    let may_assign = super::index_set_head::may_assign(ctx, *id, &[value]);
     let result =
         crate::rooting::with_operands_rooted(ctx, &[object, index, value], |ctx, vals| {
             let (receiver, key, stored) = (&vals[0], &vals[1], &vals[2]);
@@ -66,6 +67,9 @@ pub(super) fn try_lower(
             let room = ctx.block_label(room_idx);
             let fast = ctx.block_label(fast_idx);
             let handle = {
+                let store_span = super::index_get::guarded_array::heap_pointer_store_band_span_i64(
+                    ctx.target_triple,
+                );
                 let blk = ctx.block();
                 let bits = blk.bitcast_double_to_i64(receiver);
                 let offset = blk.sub(
@@ -73,11 +77,7 @@ pub(super) fn try_lower(
                     &bits,
                     super::index_get::guarded_array::HEAP_POINTER_BAND_BASE_I64,
                 );
-                let valid = blk.icmp_ult(
-                    I64,
-                    &offset,
-                    super::index_get::guarded_array::HEAP_POINTER_STORE_BAND_SPAN_I64,
-                );
+                let valid = blk.icmp_ult(I64, &offset, &store_span);
                 let handle = blk.add(
                     I64,
                     &offset,
@@ -175,6 +175,17 @@ pub(super) fn try_lower(
                 ctx.current_block = full_idx;
                 ctx.block().cond_br(&append_clean, &call, &slow);
                 ctx.current_block = call_idx;
+                // Where the value may have assigned the local, the grown head
+                // goes back only while that still holds the receiver, as the
+                // runtime append decides with its `current` operand.
+                let unchanged = match may_assign {
+                    true => Some(super::index_set_head::still_holds(
+                        ctx,
+                        *id,
+                        &live_receiver,
+                    )?),
+                    false => None,
+                };
                 let grown = {
                     let blk = ctx.block();
                     let grown = blk.call(I64, super::array_push::GROW_FOR_PUSH, &[(I64, &handle)]);
@@ -187,7 +198,14 @@ pub(super) fn try_lower(
                     let blk = ctx.block();
                     let grown_box = crate::expr::nanbox_pointer_inline(blk, &grown);
                     if let Some(slot) = &home {
-                        super::emit_root_nanbox_store_on_block(blk, &grown_box, slot);
+                        let next = match &unchanged {
+                            Some(unchanged) => {
+                                let current = blk.load(DOUBLE, slot);
+                                blk.select(I1, unchanged, DOUBLE, &grown_box, &current)
+                            }
+                            None => grown_box.clone(),
+                        };
+                        super::emit_root_nanbox_store_on_block(blk, &next, slot);
                     }
                     blk.br(&header);
                     grown_box
@@ -203,7 +221,6 @@ pub(super) fn try_lower(
                 ctx.block().cond_br(&admitted, &fast, &slow);
             }
             ctx.current_block = fast_idx;
-            super::store_census::bump(ctx, super::store_census::ELEM_STORE_APPEND);
             if scalar {
                 // A construction-proven number cannot carry a child. Keep a
                 // pointer-free declaration; every other precise scan kind
@@ -219,23 +236,17 @@ pub(super) fn try_lower(
                 let ptr = blk.inttoptr(I64, &addr);
                 // GC_STORE_AUDIT(POINTER_FREE): scalar scan declaration.
                 blk.store(I16, &next, &ptr);
-            } else {
-                emit_plain_layout_transition(ctx, &handle, &word, &length, stored);
             }
             {
-                let (slot_addr, value_bits) = {
+                let (slot, slot_addr, value_bits) = {
                     let blk = ctx.block();
                     let elements = blk.array_elements_addr(&handle);
                     let length64 = blk.zext(I32, &length, I64);
                     let offset = blk.shl(I64, &length64, "3");
                     let slot_addr = blk.add(I64, &elements, &offset);
                     let slot = blk.inttoptr(I64, &slot_addr);
-                    // GC_STORE_AUDIT(BARRIERED): a number into a header-proven
-                    // pointer-free array needs no barrier; any other value is
-                    // barriered below, before the length publishes the slot.
-                    blk.store(DOUBLE, stored, &slot);
                     let value_bits = blk.bitcast_double_to_i64(stored);
-                    (slot_addr, value_bits)
+                    (slot, slot_addr, value_bits)
                 };
                 if !scalar {
                     let receiver_bits = ctx.block().bitcast_double_to_i64(&live_receiver);
@@ -248,8 +259,17 @@ pub(super) fn try_lower(
                         "append",
                         crate::expr::SlotStore::Init,
                     );
+                    // `word` still describes the header: the barrier never
+                    // writes a parent's `_reserved` half.
+                    emit_plain_layout_transition(ctx, &handle, &word, &length, stored);
                 }
+                // The barrier is the only call: the layout declaration, the
+                // slot and the length are written after it, together.
                 let blk = ctx.block();
+                // GC_STORE_AUDIT(BARRIERED): a number into a header-proven
+                // pointer-free array needs no barrier; any other value is
+                // barriered above.
+                blk.store(DOUBLE, stored, &slot);
                 let next = blk.add(I32, &length, "1");
                 let arr = blk.inttoptr(I64, &handle);
                 // GC_STORE_AUDIT(POINTER_FREE): publish the initialized slot.
@@ -259,6 +279,7 @@ pub(super) fn try_lower(
                 ctx.note_ek_frontier(&handle, &length, &value_bits);
                 ctx.block().br(&done);
             }
+            let fast_end = ctx.current_block_label();
             ctx.current_block = slow_idx;
             // Keep root allocas in the recognized load/store protocol. Their
             // addresses cannot escape through a runtime call under RS4GC.
@@ -266,23 +287,29 @@ pub(super) fn try_lower(
                 .as_ref()
                 .map(|slot| ctx.block().load(DOUBLE, slot))
                 .unwrap_or_else(|| receiver.clone());
-            let selected = ctx.block().call(
-                DOUBLE,
-                "js_array_append_set",
-                &[
-                    (DOUBLE, receiver),
-                    (DOUBLE, key),
-                    (DOUBLE, stored),
-                    (I32, if strict { "1" } else { "0" }),
-                    (DOUBLE, &current),
-                ],
-            );
+            let (selected, kept) =
+                super::helpers::store_keeping_value(ctx, stored, !scalar, |ctx| {
+                    ctx.block().call(
+                        DOUBLE,
+                        "js_array_append_set",
+                        &[
+                            (DOUBLE, receiver),
+                            (DOUBLE, key),
+                            (DOUBLE, stored),
+                            (I32, if strict { "1" } else { "0" }),
+                            (DOUBLE, &current),
+                        ],
+                    )
+                });
             if let Some(slot) = &home {
                 super::emit_root_nanbox_store_on_block(ctx.block(), &selected, slot);
             }
+            let slow_end = ctx.current_block_label();
             ctx.block().br(&done);
             ctx.current_block = done_idx;
-            Ok(stored.clone())
+            Ok(ctx
+                .block()
+                .phi(DOUBLE, &[(stored, &fast_end), (&kept, &slow_end)]))
         })?;
     Ok(Some(result))
 }
@@ -302,10 +329,11 @@ fn emit_plain_layout_transition(
     let bits = blk.bitcast_double_to_i64(stored);
     let top = blk.lshr(I64, &bits, "48");
     let object = blk.icmp_eq(I64, &top, crate::nanbox::POINTER_TAG_TOP16_I64);
+    // Emitted inline for speed; `value/string_word.rs` is the runtime's copy.
     let string = blk.icmp_eq(I64, &top, crate::nanbox::STRING_TAG_TOP16_I64);
-    let bigint = blk.icmp_eq(I64, &top, crate::nanbox::BIGINT_TAG_TOP16_I64);
+    let growing_or_bigint = super::nanbox_inline::emit_is_growing_string_or_bigint(blk, &bits);
     let tagged = blk.or(I1, &object, &string);
-    let tagged = blk.or(I1, &tagged, &bigint);
+    let tagged = blk.or(I1, &tagged, &growing_or_bigint);
     let payload = blk.and(I64, &bits, crate::nanbox::POINTER_MASK_I64);
     let nonnull = blk.icmp_ne(I64, &payload, "0");
     let tagged_pointer = blk.and(I1, &tagged, &nonnull);
@@ -336,7 +364,7 @@ fn emit_plain_layout_transition(
     let next_flags = blk.or(I16, &other_flags, &next_layout);
     let flags_addr = blk.sub(I64, handle, "6");
     let flags_ptr = blk.inttoptr(I64, &flags_addr);
-    // GC_STORE_AUDIT(POINTER_FREE): GC scan declaration. The slot barrier and
-    // length publication remain after the initialized element store.
+    // GC_STORE_AUDIT(POINTER_FREE): GC scan declaration. The slot barrier ran
+    // before it; the element store and the length follow without a call.
     blk.store(I16, &next_flags, &flags_ptr);
 }

@@ -51,7 +51,7 @@ fn fixture(spooled: bool) -> LlModule {
 fn spooled_functions_preserve_pre_repair_comparisons_and_exact_final_units() {
     for native in [false, true] {
         let _pin = if native {
-            crate::codegen::helpers::NativeRootsPin::native()
+            crate::codegen::helpers::NativeRootsPin::scan()
         } else {
             crate::codegen::helpers::NativeRootsPin::shadow()
         };
@@ -66,10 +66,12 @@ fn spooled_functions_preserve_pre_repair_comparisons_and_exact_final_units() {
             reference.estimated_function_ir_bytes(),
             spooled.estimated_function_ir_bytes()
         );
-        assert!(spooled
-            .functions
-            .iter()
-            .all(|f| f.is_spooled() && f.blocks().is_empty()));
+        assert!(
+            spooled
+                .functions
+                .iter()
+                .all(|f| f.is_spooled() && f.blocks().is_empty())
+        );
         let repairs = crate::root_reload::apply_to_module(&mut reference);
         assert!(repairs > 0, "must test real root reload insertion");
         assert_eq!(repairs, crate::root_reload::apply_to_module(&mut spooled));
@@ -120,7 +122,7 @@ fn spooled_shell_replacement_and_late_linkage_remain_authoritative() {
 
 #[test]
 fn spooled_late_leaf_fixed_point_pruning_and_eh_finish_match() {
-    let _pin = crate::codegen::helpers::NativeRootsPin::native();
+    let _pin = crate::codegen::helpers::NativeRootsPin::scan();
     let mut modules = Vec::new();
     for spool in [false, true] {
         let mut m = LlModule::new("x86_64-pc-windows-msvc");
@@ -144,7 +146,7 @@ fn spooled_late_leaf_fixed_point_pruning_and_eh_finish_match() {
         unused.linkage = "internal".into();
         unused.create_block("entry").ret_void();
         let f = m.define_function("exceptional", VOID, vec![]);
-        f.personality = Some("ptr @__gxx_personality_v0".into());
+        f.personality = Some("ptr @__gxx_personality_v0");
         f.create_block("entry");
         let ok = f.create_block("ok");
         ok.ret_void();
@@ -184,7 +186,7 @@ fn spooled_late_leaf_fixed_point_pruning_and_eh_finish_match() {
 
 #[test]
 fn spooled_capture_get_rematerialization_preserves_call_effects_and_ir() {
-    let _pin = crate::codegen::helpers::NativeRootsPin::native();
+    let _pin = crate::codegen::helpers::NativeRootsPin::scan();
     let mut modules = Vec::new();
     for spool in [false, true] {
         let mut m = LlModule::new("x86_64-pc-windows-msvc");

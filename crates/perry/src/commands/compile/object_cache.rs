@@ -23,12 +23,16 @@
 //!    writes, silent IO-error degradation, lock-free shared `&self`
 //!    access (each cache key is per-module so writes never conflict).
 
-use super::compile_env::{compile_env_value as object_cache_env_value, COMPILE_ENV_VARS};
+use super::compile_env::{COMPILE_ENV_VARS, compile_env_value as object_cache_env_value};
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use perry_parser::reads::AskPath;
+
+mod build_id;
 
 pub fn djb2_hash(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 5381;
@@ -43,12 +47,15 @@ pub fn djb2_hash(bytes: &[u8]) -> u64 {
 /// branch can then reuse the objects a sibling build cached under the same
 /// HIR and options (relink workflows: ~3 min link instead of a 40 min
 /// codegen of a 13 MB bundle). Codegen changes still miss through the
-/// `hir`/option fields; an unparsable value is ignored.
+/// `hir`/option fields, and other realm tables through `realm_table`; an
+/// unparsable value is ignored.
 fn pinned_build_id(raw: Option<String>) -> Option<u64> {
     raw.and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
 }
 
-/// Hash of the running `perry` executable, computed once per process.
+/// Identity of the running `perry` executable, computed once per process: the
+/// id its linker gave it ([`build_id`]), or a hash of the whole file where the
+/// image carries none.
 ///
 /// `CARGO_PKG_VERSION` only invalidates the cache on a version bump; during
 /// HIR/codegen pass development the version usually doesn't move between
@@ -67,11 +74,14 @@ fn pinned_build_id(raw: Option<String>) -> Option<u64> {
 /// Failure modes degrade silently: if `current_exe()` or the read fails,
 /// returns 0 and we fall back to the version-only behavior — at worst the
 /// user is back to the pre-fix status quo, never worse.
-fn perry_build_id() -> u64 {
+pub(super) fn perry_build_id() -> u64 {
     static BUILD_ID: OnceLock<u64> = OnceLock::new();
     *BUILD_ID.get_or_init(|| {
         if let Some(pinned) = pinned_build_id(std::env::var("PERRY_OBJECT_CACHE_BUILD_ID").ok()) {
             return pinned;
+        }
+        if let Some(id) = build_id::linker_build_id() {
+            return djb2_hash(&id);
         }
         std::env::current_exe()
             .ok()
@@ -79,6 +89,12 @@ fn perry_build_id() -> u64 {
             .map(|bytes| djb2_hash(&bytes))
             .unwrap_or(0)
     })
+}
+
+/// The running compiler as its linker named it: read from the loaded image, so
+/// no file is opened. `None` when the image carries no such name.
+pub(super) fn linker_build_id() -> Option<String> {
+    build_id::linker_build_id().map(perry_codec::hex::encode)
 }
 
 /// Directory holding Perry's on-disk caches for a project. Precedence:
@@ -145,8 +161,8 @@ fn perry_toml_cache_dir(project_root: &Path) -> Option<String> {
     let mut dir = project_root.to_path_buf();
     loop {
         let candidate = dir.join("perry.toml");
-        if candidate.exists() {
-            return fs::read_to_string(&candidate)
+        if candidate.ask_exists() {
+            return perry_parser::reads::read_to_string(&candidate)
                 .ok()
                 .and_then(|s| s.parse::<toml::Table>().ok())
                 .and_then(|table| {
@@ -171,8 +187,8 @@ fn package_json_cache_dir(project_root: &Path) -> Option<String> {
     let mut dir = project_root.to_path_buf();
     loop {
         let candidate = dir.join("package.json");
-        if candidate.exists() {
-            return fs::read_to_string(&candidate)
+        if candidate.ask_exists() {
+            return perry_parser::reads::read_to_string(&candidate)
                 .ok()
                 .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
                 .and_then(|pkg| {
@@ -294,12 +310,85 @@ pub fn drop_unread_app_identity(opts: &mut perry_codegen::CompileOptions, hir: &
     app.update_config = d.update_config;
 }
 
-pub fn compute_object_cache_key(
-    opts: &perry_codegen::CompileOptions,
-    hir_hash: u64,
+/// The compiler's switches and tools, as every object key of a build begins:
+/// read and hashed once for all its modules.
+#[derive(Clone)]
+pub(crate) struct ObjectEnv(Djb2Hasher);
+
+impl ObjectEnv {
+    /// As the environment is now. The facts pass sets some of the switches, so
+    /// a build takes this after it.
+    pub(super) fn now() -> Self {
+        Self::of(object_cache_env_value)
+    }
+
+    fn of(env_var: impl FnMut(&str) -> Option<String>) -> Self {
+        Self::of_tables(env_var, perry_codegen::realm_manifest::REALM_TABLE_ID)
+    }
+
+    /// `realm_table`: the id of the realm tables codegen reads, the one
+    /// `runtime_compat` compares the archives with. The build id covers them
+    /// only while `PERRY_OBJECT_CACHE_BUILD_ID` does not pin it.
+    fn of_tables(env_var: impl FnMut(&str) -> Option<String>, realm_table: &str) -> Self {
+        let mut h = Djb2Hasher::new();
+        h.field("realm_table", realm_table);
+        // Version the shared-list serialization so pre-unification cache entries
+        // cannot hit. Hash names and distinguish absence from a present empty value.
+        h.field("compile_env_format", "shared-lossless-v1");
+        // Object emission reads PATH only when it runs an external `opt` and
+        // `clang`; the key hashes the tools found instead, so a wrapper that
+        // prepends its own directories (`perf`, `time`) reuses every object.
+        h.field(
+            "object_tools",
+            perry_codegen::linker::object_toolchain_key(),
+        );
+        for (name, value) in keyed_env(env_var) {
+            h.field(name, &value);
+        }
+        Self(h)
+    }
+}
+
+/// What decides an object's bytes besides its LLVM input, for
+/// [`perry_codegen::unit_cache::UnitStore::open`]: this compiler, the external
+/// tools it runs and every switch it reads. `None` when the running compiler
+/// cannot be identified: nothing else would then tell its objects from those of
+/// another build with the same version.
+pub fn unit_store_identity(perry_version: &str) -> Option<String> {
+    (perry_build_id() != 0)
+        .then(|| unit_store_identity_with_env(perry_version, object_cache_env_value))
+}
+
+fn unit_store_identity_with_env(
     perry_version: &str,
-) -> u64 {
-    compute_object_cache_key_with_env(opts, hir_hash, perry_version, object_cache_env_value)
+    env_var: impl FnMut(&str) -> Option<String>,
+) -> String {
+    let mut identity = format!(
+        "v={perry_version}\nbuild_id={:016x}\nobject_tools={}\n",
+        perry_build_id(),
+        perry_codegen::linker::object_toolchain_key()
+    );
+    for (name, value) in keyed_env(env_var) {
+        identity.push_str(&format!("{name}={value}\n"));
+    }
+    identity
+}
+
+/// The switches as object identities hash them. PATH is absent: it reaches an
+/// object only through the tools it finds (`object_toolchain_key`).
+fn keyed_env(
+    mut env_var: impl FnMut(&str) -> Option<String>,
+) -> impl Iterator<Item = (&'static str, String)> {
+    COMPILE_ENV_VARS
+        .iter()
+        .filter(|name| **name != "PATH")
+        .map(move |name| {
+            let value = match env_var(name) {
+                Some(value) => format!("set:{value}"),
+                None => "unset".to_owned(),
+            };
+            (*name, value)
+        })
 }
 
 /// Replay freshness uses the normal complete lowering key, excluding only
@@ -312,7 +401,7 @@ pub(super) fn typed_feedback_lowering_key(
     let mut opts = opts.clone();
     opts.emit_ir_only = false;
     opts.verify_native_regions = false;
-    compute_object_cache_key_with_env(&opts, hir_hash, version, |name| {
+    let env = ObjectEnv::of(|name| {
         if matches!(
             name,
             "PERRY_TYPED_FEEDBACK" | "PERRY_TYPED_FEEDBACK_TRACE" | "PERRY_VERIFY_NATIVE_REGIONS"
@@ -321,16 +410,27 @@ pub(super) fn typed_feedback_lowering_key(
         } else {
             object_cache_env_value(name)
         }
-    })
+    });
+    compute_object_cache_key(&env, &opts, hir_hash, version)
 }
 
+#[cfg(test)]
 fn compute_object_cache_key_with_env(
     opts: &perry_codegen::CompileOptions,
     hir_hash: u64,
     perry_version: &str,
-    mut env_var: impl FnMut(&str) -> Option<String>,
+    env_var: impl FnMut(&str) -> Option<String>,
 ) -> u64 {
-    let mut h = Djb2Hasher::new();
+    compute_object_cache_key(&ObjectEnv::of(env_var), opts, hir_hash, perry_version)
+}
+
+pub fn compute_object_cache_key(
+    env: &ObjectEnv,
+    opts: &perry_codegen::CompileOptions,
+    hir_hash: u64,
+    perry_version: &str,
+) -> u64 {
+    let ObjectEnv(mut h) = env.clone();
 
     // Perry version.
     h.field("v", perry_version);
@@ -348,8 +448,13 @@ fn compute_object_cache_key_with_env(
         "worker_tls_globals",
         if opts.program_has_worker { "1" } else { "0" },
     );
-    // The entry module's `main` registers every worker entry of the program.
+    // The entry module's `main` registers every worker entry of the program
+    // and arms the built-in-member guard with the program's direct calls.
     if opts.is_entry_module {
+        h.field(
+            "direct_builtin_members",
+            &perry_hir::builtin_write_flag::direct_members(),
+        );
         h.field(
             "worker_entries",
             &format!("{:?}", perry_codegen::worker_entries()),
@@ -393,43 +498,36 @@ fn compute_object_cache_key_with_env(
     // embeds as immediates. A cached object is reused exactly when every id
     // it embeds is unchanged.
     h.field("static_shape_ids", &format!("{:?}", opts.static_shape_ids));
-    h.field(
-        "program_layout_ordinals",
-        &opts.program_layout_ordinals.cache_key(),
-    );
     // The seed sidecar's line format: an entry of another format is a miss.
     h.field("static_seed_format", perry_codegen::STATIC_SEED_FORMAT);
     h.field(
         "program_class_shape_ids",
         &format!("{:?}", opts.program_class_shape_ids),
     );
-    // wpfacts (design section 7): the digest of the whole-program facts this
-    // module can observe, and its contract-build claims section. A fact
-    // change recompiles exactly the modules that can see it.
+    // A contract build's claims about the classes this module defines.
     h.field(
-        "program_facts",
+        "contract_section",
         &format!(
-            "{:016x}:{}:{:016x}",
-            opts.program_facts.digest,
+            "{}:{:016x}",
             opts.program_facts.contract_section.len(),
             section_hash(&opts.program_facts.contract_section)
+        ),
+    );
+    // A verification build checks every claim at its site, used or not.
+    h.field(
+        "verification",
+        &format!(
+            "{:?}{:?}",
+            opts.program_facts.verification_sites, opts.program_facts.verification_native
         ),
     );
     h.field(
         "dynamic_code_reach",
         &format!("{:?}", opts.program_facts.dynamic_code_reach),
     );
-    // Object model case 2c: the program's families and key colouring decide
-    // every module's descriptors and coloured read sites.
-    h.field(
-        "program_layouts",
-        &format!(
-            "{:016x}:{}:{}",
-            opts.program_layouts.digest,
-            opts.program_layouts.families.len(),
-            opts.program_layouts.mask_words
-        ),
-    );
+    // The layout plan, the class layouts, the prototype census, the shadow
+    // writes and the program facts are not here: a module depends on the answers it asked them, which
+    // its entry keeps (`object_cache::reads`).
     // The runtime call-effect table decides which calls become statepoints,
     // leaf-marked calls and plain calls rather than invokes: a module
     // compiled under another table is a different object.
@@ -440,14 +538,10 @@ fn compute_object_cache_key_with_env(
         "patched_proto_methods",
         &perry_codegen::program_patched_proto_methods().join("|"),
     );
-    // Object model step 3: method calls bind the prototype constants the
-    // whole program's write census proves.
-    h.field("proto_census", &perry_codegen::program_proto_census_key());
     h.field(
         "array_chain",
         &perry_codegen::program_array_chain_facts_key(),
     );
-    h.field("shadow_writes", &perry_codegen::program_shadow_writes_key());
     h.field("proto_exports", &perry_codegen::program_proto_exports_key());
     // A module's native-module namespaces and wrapper calls lower differently
     // depending on which library the compile routes each module to.
@@ -464,6 +558,14 @@ fn compute_object_cache_key_with_env(
     h.field(
         "ptc",
         if perry_codegen::program_proper_tail_calls() {
+            "1"
+        } else {
+            "0"
+        },
+    );
+    h.field(
+        "growing_strings_off",
+        if perry_codegen::program_growing_strings_off() {
             "1"
         } else {
             "0"
@@ -577,8 +679,20 @@ fn compute_object_cache_key_with_env(
         &opts.app_metadata.native_provider_installs.join("|"),
     );
     h.field(
+        "text_rule",
+        opts.app_metadata.text_rule.as_deref().unwrap_or(""),
+    );
+    h.field(
         "imported_const_owners",
         &format!("{:?}", opts.app_metadata.imported_const_owners),
+    );
+    h.field(
+        "may_take_uncaught",
+        if opts.app_metadata.may_take_uncaught {
+            "1"
+        } else {
+            "0"
+        },
     );
 
     // Ordered lists (order is significant — topological init, FFI index,
@@ -603,10 +717,12 @@ fn compute_object_cache_key_with_env(
         );
     }
     h.field("init_deps", &opts.module_init_deps.join("|"));
-    h.field(
-        "defer_async_deps",
-        &opts.module_deferred_init_deps.join("|"),
-    );
+    let requests: Vec<_> = opts
+        .module_requests
+        .iter()
+        .map(|(prefix, deferred)| format!("{prefix}:{}", u8::from(*deferred)))
+        .collect();
+    h.field("defer_async_deps", &requests.join("|"));
     h.field("defer_readiness", &opts.module_deferred_readiness.join("|"));
     let mut deferred_names: Vec<_> = opts.deferred_namespace_imports.iter().cloned().collect();
     deferred_names.sort();
@@ -618,22 +734,6 @@ fn compute_object_cache_key_with_env(
     h.field(
         "async_graph",
         if opts.module_graph_has_tla { "1" } else { "0" },
-    );
-    h.field(
-        "process_stdio_unlinked",
-        if opts.process_stdio_unlinked {
-            "1"
-        } else {
-            "0"
-        },
-    );
-    h.field(
-        "performance_clock",
-        if opts.performance_now_is_clock {
-            "1"
-        } else {
-            "0"
-        },
     );
     h.field(
         "loader_hooks",
@@ -655,6 +755,11 @@ fn compute_object_cache_key_with_env(
         } else {
             "0"
         },
+    );
+    // Moves the populator ahead of the module's dependencies and body.
+    h.field(
+        "import_call_target",
+        if opts.is_import_call_target { "1" } else { "0" },
     );
     h.field(
         "cjs_ns",
@@ -916,6 +1021,20 @@ fn compute_object_cache_key_with_env(
                 buf.push_str(namespace);
                 buf.push('|');
             }
+            // The fields the named list leaves out decide which named ones
+            // have a slot here; a class without any keeps its key.
+            if !c.unlisted_fields.is_empty() {
+                buf.push_str(":unlisted=");
+                for (before, field) in &c.unlisted_fields {
+                    let name = match field {
+                        perry_codegen::UnlistedField::Private(name) => name.as_str(),
+                        perry_codegen::UnlistedField::WellKnownSymbol(symbol) => symbol,
+                        perry_codegen::UnlistedField::Computed => "[]",
+                    };
+                    buf.push_str(&format!("{before}{name},"));
+                }
+                buf.push('|');
+            }
             // #10484: the constructor's trailing-array layout decides how a
             // `new` site packs its arguments. Only constructors reading
             // `arguments` add a component, so other keys stay byte-identical.
@@ -923,6 +1042,9 @@ fn compute_object_cache_key_with_env(
                 buf.push_str(":ctor_arguments=1:ctor_rest=");
                 buf.push_str(if c.constructor_has_rest { "1" } else { "0" });
                 buf.push('|');
+            }
+            if !c.constructor_reads_new_target {
+                buf.push_str(":ctor_new_target=0|");
             }
             buf.push_str("method_rest=");
             buf.push_str(
@@ -1104,23 +1226,6 @@ fn compute_object_cache_key_with_env(
         h.field("object_literal_method_candidates", &value);
     }
 
-    // Imported enums — sort by local name, serialize every member.
-    {
-        let mut v: Vec<&(String, Vec<(String, perry_hir::EnumValue)>)> =
-            opts.imported_enums.iter().collect();
-        v.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut buf = String::new();
-        for (name, members) in v {
-            buf.push_str(name);
-            buf.push(':');
-            for (mname, mval) in members {
-                buf.push_str(&format!("{}={:?};", mname, mval));
-            }
-            buf.push('|');
-        }
-        h.field("imported_enums", &buf);
-    }
-
     // Imported param counts (HashMap — MUST sort).
     {
         let mut v: Vec<(&String, &usize)> = opts.imported_func_param_counts.iter().collect();
@@ -1193,18 +1298,6 @@ fn compute_object_cache_key_with_env(
         );
     }
 
-    // Type aliases (HashMap — MUST sort).
-    {
-        let mut v: Vec<(&String, &perry_hir::types::Type)> = opts.type_aliases.iter().collect();
-        v.sort_by(|a, b| a.0.cmp(b.0));
-        let s = v
-            .iter()
-            .map(|(k, vv)| format!("{}={}", k, stable_type_key(vv)))
-            .collect::<Vec<_>>()
-            .join(",");
-        h.field("type_aliases", &s);
-    }
-
     // i18n snapshot — tuple of ordered Vecs + counts, no map involved.
     // Only the entry module embeds this, but hash it unconditionally so
     // a mis-flagged non-entry module can't collide with an entry one.
@@ -1256,29 +1349,7 @@ fn compute_object_cache_key_with_env(
         h.field("dynamic_import_path_to_prefix", &s);
     }
 
-    // Version the shared-list serialization so pre-unification cache entries
-    // cannot hit. Hash names and distinguish absence from a present empty value.
-    h.field("compile_env_format", "shared-lossless-v1");
     h.field("nanbox_canon_contract", "required-handle-tag-v1");
-    // Object emission reads PATH only when it runs an external `opt` and
-    // `clang`; the key hashes the tools found instead, so a wrapper that
-    // prepends its own directories (`perf`, `time`) reuses every object.
-    h.field(
-        "object_tools",
-        perry_codegen::linker::object_toolchain_key(),
-    );
-    for name in COMPILE_ENV_VARS {
-        if *name == "PATH" {
-            continue;
-        }
-        let value = env_var(name);
-        let encoded = match value {
-            Some(value) => format!("set:{value}"),
-            None => "unset".to_owned(),
-        };
-        h.field(name, &encoded);
-    }
-
     h.finish()
 }
 
@@ -1294,6 +1365,10 @@ fn serialize_namespace_entry_kind(kind: &perry_codegen::NamespaceEntryKind, out:
         }
         perry_codegen::NamespaceEntryKind::LocalClass { class_id } => {
             out.push_str("local_class:");
+            out.push_str(&class_id.to_string());
+        }
+        perry_codegen::NamespaceEntryKind::LiveClass { class_id } => {
+            out.push_str("live_class:");
             out.push_str(&class_id.to_string());
         }
         perry_codegen::NamespaceEntryKind::ForeignVar {
@@ -1477,11 +1552,7 @@ impl ObjectCache {
     /// The seed lines are decoded here: an entry whose sidecar does not
     /// decode is unreadable, and an unreadable entry is a miss like a missing
     /// one (the module recompiles and the entry is rewritten), never an error.
-    #[allow(clippy::type_complexity)]
-    pub fn lookup_path_with_ffi(
-        &self,
-        key: u64,
-    ) -> Option<(PathBuf, Vec<String>, Vec<(u32, perry_codegen::BirthShape)>)> {
+    pub fn lookup_path_with_ffi(&self, key: u64) -> Option<reads::CachedObject> {
         let path = self.path_for(key)?;
         let manifest_path = self.ffi_manifest_path_for(key)?;
         let seeds_path = self.static_seeds_path_for(key)?;
@@ -1662,3 +1733,6 @@ impl ObjectCache {
 }
 #[cfg(test)]
 mod object_cache_tests;
+mod reads;
+pub(crate) use reads::KeptEntries;
+pub use reads::{ToldEntry, check_key_slice};

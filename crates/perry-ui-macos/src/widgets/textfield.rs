@@ -1,6 +1,6 @@
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Sel};
-use objc2::{define_class, msg_send, ClassType, Message};
+use objc2::{ClassType, Message, define_class, msg_send};
 use objc2_app_kit::{NSTextField, NSTextView, NSView};
 use objc2_foundation::{
     MainThreadMarker, NSEdgeInsets, NSNotificationCenter, NSRange, NSRunLoop, NSString,
@@ -161,7 +161,7 @@ pub fn create(placeholder_ptr: *const u8, callback: f64) -> i64 {
             "NSControlTextDidBeginEditingNotification",
             move |_| {
                 if let Some(view) = super::get_widget(handle) {
-                    let field = unsafe { &*(Retained::as_ptr(&view) as *const NSTextField) };
+                    let field = &*(Retained::as_ptr(&view) as *const NSTextField);
                     apply_requested_selection(handle, field);
                 }
             },
@@ -368,11 +368,11 @@ pub fn set_background_color(handle: i64, r: f64, g: f64, b: f64, a: f64) {
 /// Set the next key view for tab navigation.
 /// When the user presses Tab in `handle`, focus moves to `next_handle`.
 pub fn set_next_key_view(handle: i64, next_handle: i64) {
-    if let Some(view) = super::get_widget(handle) {
-        if let Some(next_view) = super::get_widget(next_handle) {
-            unsafe {
-                let _: () = msg_send![&*view, setNextKeyView: &*next_view];
-            }
+    if let Some(view) = super::get_widget(handle)
+        && let Some(next_view) = super::get_widget(next_handle)
+    {
+        unsafe {
+            let _: () = msg_send![&*view, setNextKeyView: &*next_view];
         }
     }
 }

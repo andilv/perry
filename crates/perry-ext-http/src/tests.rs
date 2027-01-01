@@ -8,7 +8,6 @@ pub(crate) static GC_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct GcTestGuard {
     _roots: perry_runtime::gc::RuntimeHandleScope,
-    previous_force_evacuation: i32,
     _lock: MutexGuard<'static, ()>,
 }
 
@@ -17,15 +16,11 @@ impl GcTestGuard {
         let lock = GC_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Rewriting is observable only when the collector moves the root.
-        // Keep that test policy thread-local so unrelated test threads do not
-        // observe a process-wide environment mutation.
-        let previous_force_evacuation = perry_runtime::gc::js_gc_force_evacuation_test_override(1);
+        perry_runtime::gc::testing::poison();
         perry_runtime::gc::js_gc_write_barriers_emitted(1);
         let roots = perry_runtime::gc::RuntimeHandleScope::new();
         Self {
             _roots: roots,
-            previous_force_evacuation,
             _lock: lock,
         }
     }
@@ -34,7 +29,6 @@ impl GcTestGuard {
 impl Drop for GcTestGuard {
     fn drop(&mut self) {
         perry_runtime::gc::js_gc_write_barriers_emitted(0);
-        perry_runtime::gc::js_gc_force_evacuation_test_override(self.previous_force_evacuation);
     }
 }
 
@@ -42,9 +36,8 @@ fn young_gc_root() -> i64 {
     perry_runtime::arena::arena_alloc_gc(32, 8, perry_runtime::gc::GC_TYPE_STRING) as i64
 }
 
-fn assert_rewritten(before: i64, after: i64) {
-    assert_ne!(after, before);
-    assert!(perry_runtime::arena::pointer_in_nursery(after as usize));
+fn assert_kept(before: i64, after: i64) {
+    assert!(perry_runtime::gc::testing::kept(after, before));
 }
 
 #[test]
@@ -61,9 +54,12 @@ fn gc_mutable_scanner_rewrites_request_response_listener_roots() {
     let request_socket = young_gc_root();
     let incoming_socket = young_gc_root();
     let upgrade_socket = young_gc_root();
-    let create_connection = young_gc_root();
+    let pool_agent = young_gc_root();
+    let agent_options = young_gc_root();
     let active_socket = young_gc_root();
     let free_socket = young_gc_root();
+    let unread_socket = young_gc_root();
+    let queue = young_gc_root();
     let mut request_listeners = HashMap::new();
     request_listeners.insert(
         "error".to_string(),
@@ -77,42 +73,21 @@ fn gc_mutable_scanner_rewrites_request_response_listener_roots() {
             once: true,
         }],
     );
+    request_listeners.insert(
+        "response".to_string(),
+        vec![ClientEventListener {
+            callback: response_callback,
+            raw_wrapper: response_raw_wrapper,
+            once: true,
+        }],
+    );
     let request_handle = register_handle(ClientRequestHandle {
-        surface: client_request_surface::ClientRequestSurfaceState::default(),
-        owner_agent: perry_ffi::agent_post::current_agent(),
-        async_id: 0,
-        method: "GET".to_string(),
-        url: "http://localhost/".to_string(),
-        headers: HashMap::new(),
-        body: Vec::new(),
-        response_callback,
-        response_raw_wrapper,
         listeners: request_listeners,
-        timeout_ms: None,
-        ended: false,
-        flushed_early: false,
-        pending_write_callbacks: Vec::new(),
-        end_callback: 0,
-        completed: false,
-        timeout_fired: false,
-        close_emitted: false,
-        agent_handle: 0,
         agent_key: "localhost::".to_string(),
-        request_create_connection: create_connection,
-        agent_active: false,
-        agent_queued: false,
-        reused_socket: false,
+        connection: crate::agent::Connection::Native,
+        pool_agent_bits: POINTER_TAG | pool_agent as u64,
         socket_handle: request_socket,
-        socket_snapshot: None,
-        abort_signal_bits: 0,
-        abort_listener_bits: 0,
-        connect_options_bits: 0,
-        tls: crate::tls_client::TlsOptions::default(),
-        refused_identity_bits: 0,
-        incoming_handle: 0,
-        expects_continue: false,
-        continue_body_pending: false,
-        agent_false: false,
+        ..ClientRequestHandle::new("GET".to_string(), "http://localhost/".to_string())
     });
 
     let mut incoming_listeners = HashMap::new();
@@ -122,7 +97,7 @@ fn gc_mutable_scanner_rewrites_request_response_listener_roots() {
         status_code: 200,
         status_message: "OK".to_string(),
         headers: Vec::new(),
-        trailers: HashMap::new(),
+        trailers: Vec::new(),
         body: Vec::new(),
         listeners: incoming_listeners,
         encoding: None,
@@ -136,8 +111,13 @@ fn gc_mutable_scanner_rewrites_request_response_listener_roots() {
     });
 
     let agent_handle = register_handle(agent::AgentHandle {
-        active_socket_handles: HashMap::from([("peer".into(), vec![active_socket])]),
-        free_socket_handles: HashMap::from([("peer".into(), vec![free_socket])]),
+        lists: [active_socket, free_socket, queue]
+            .map(|list| Some(f64::from_bits(POINTER_TAG | list as u64))),
+        options: Some(f64::from_bits(POINTER_TAG | agent_options as u64)),
+        unread: [0, 1, 2].map(|_| {
+            let socket = f64::from_bits(POINTER_TAG | unread_socket as u64);
+            vec![("localhost::".to_string(), vec![socket])]
+        }),
         ..Default::default()
     });
     push_event(PendingHttpEvent::Upgrade {
@@ -147,27 +127,31 @@ fn gc_mutable_scanner_rewrites_request_response_listener_roots() {
         headers: Vec::new(),
         socket_handle: upgrade_socket,
         head: Vec::new(),
+        http_version: (1, 1),
     });
 
-    let _ = perry_runtime::gc::gc_collect_minor();
+    let _ = perry_runtime::gc::testing::rooted_only(perry_runtime::gc::gc_collect_minor);
 
     {
         let req = get_handle::<ClientRequestHandle>(request_handle)
             .expect("request handle should remain live");
-        assert_rewritten(response_callback, req.response_callback);
-        assert_rewritten(request_socket, req.socket_handle);
-        assert_rewritten(create_connection, req.request_create_connection);
-        assert_rewritten(response_raw_wrapper, req.response_raw_wrapper);
-        assert_rewritten(request_listener, req.listeners["error"][0].callback);
-        assert_rewritten(request_once_callback, req.listeners["timeout"][0].callback);
-        assert_rewritten(
+        assert_kept(response_callback, req.listeners["response"][0].callback);
+        assert_kept(request_socket, req.socket_handle);
+        assert_kept(pool_agent, (req.pool_agent_bits & PTR_MASK) as i64);
+        assert_kept(
+            response_raw_wrapper,
+            req.listeners["response"][0].raw_wrapper,
+        );
+        assert_kept(request_listener, req.listeners["error"][0].callback);
+        assert_kept(request_once_callback, req.listeners["timeout"][0].callback);
+        assert_kept(
             request_once_wrapper,
             req.listeners["timeout"][0].raw_wrapper,
         );
         let msg = get_handle::<IncomingMessageHandle>(incoming_handle)
             .expect("incoming message handle should remain live");
-        assert_rewritten(incoming_listener, msg.listeners["data"][0]);
-        assert_rewritten(incoming_socket, msg.socket_handle);
+        assert_kept(incoming_listener, msg.listeners["data"][0]);
+        assert_kept(incoming_socket, msg.socket_handle);
         assert_eq!(msg.request_handle, request_handle);
         assert_eq!(
             js_http_incoming_message_req(incoming_handle).to_bits(),
@@ -176,8 +160,17 @@ fn gc_mutable_scanner_rewrites_request_response_listener_roots() {
         );
     }
     let agent = get_handle::<agent::AgentHandle>(agent_handle).unwrap();
-    assert_rewritten(active_socket, agent.active_socket_handles["peer"][0]);
-    assert_rewritten(free_socket, agent.free_socket_handles["peer"][0]);
+    for (before, list) in [active_socket, free_socket, queue].iter().zip(agent.lists) {
+        assert_kept(*before, (list.unwrap().to_bits() & PTR_MASK) as i64);
+    }
+    for list in &agent.unread {
+        let socket = list[0].1[0].to_bits() & PTR_MASK;
+        assert_kept(unread_socket, socket as i64);
+    }
+    assert_kept(
+        agent_options,
+        (agent.options.unwrap().to_bits() & PTR_MASK) as i64,
+    );
     let mut queue = HTTP_PENDING_EVENTS.lock().unwrap();
     let index = queue
         .iter()
@@ -185,7 +178,7 @@ fn gc_mutable_scanner_rewrites_request_response_listener_roots() {
         .unwrap();
     let event = queue.remove(index);
     if let PendingHttpEvent::Upgrade { socket_handle, .. } = event.1 {
-        assert_rewritten(upgrade_socket, socket_handle);
+        assert_kept(upgrade_socket, socket_handle);
     }
     drop(queue);
     drop_handle(request_handle);
@@ -207,41 +200,9 @@ fn gc_mutable_scanner_rewrites_request_response_listener_roots() {
 /// no live codegen — only the handle registry the other tests already use.
 fn drain_streamed_body(chunks: &[&[u8]]) -> Vec<u8> {
     let request_handle = register_handle(ClientRequestHandle {
-        surface: client_request_surface::ClientRequestSurfaceState::default(),
-        owner_agent: perry_ffi::agent_post::current_agent(),
-        async_id: 0,
-        method: "GET".to_string(),
-        url: "http://localhost/".to_string(),
-        headers: HashMap::new(),
-        body: Vec::new(),
-        response_callback: 0,
-        response_raw_wrapper: 0,
-        listeners: HashMap::new(),
-        timeout_ms: None,
-        ended: false,
-        flushed_early: false,
-        pending_write_callbacks: Vec::new(),
-        end_callback: 0,
-        completed: false,
-        timeout_fired: false,
-        close_emitted: false,
-        agent_handle: 0,
         agent_key: "localhost::".to_string(),
-        request_create_connection: 0,
-        agent_active: false,
-        agent_queued: false,
-        reused_socket: false,
-        socket_handle: 0,
-        socket_snapshot: None,
-        abort_signal_bits: 0,
-        abort_listener_bits: 0,
-        connect_options_bits: 0,
-        tls: crate::tls_client::TlsOptions::default(),
-        refused_identity_bits: 0,
-        incoming_handle: 0,
-        expects_continue: false,
-        continue_body_pending: false,
-        agent_false: false,
+        connection: crate::agent::Connection::Native,
+        ..ClientRequestHandle::new("GET".to_string(), "http://localhost/".to_string())
     });
 
     unsafe {
@@ -260,7 +221,7 @@ fn drain_streamed_body(chunks: &[&[u8]]) -> Vec<u8> {
         for c in chunks {
             client_events::handle_response_chunk_event(request_handle, Bytes::copy_from_slice(c));
         }
-        client_events::handle_response_end_event(request_handle);
+        client_events::handle_response_end_event(request_handle, Vec::new());
     }
 
     let incoming_handle = get_handle::<ClientRequestHandle>(request_handle)
@@ -320,29 +281,23 @@ fn streamed_text_decoder_preserves_base64_and_utf16_boundaries() {
     let final_chunk =
         client_surface::streaming_body_chunk_value(b"", Some("base64"), &mut pending, true)
             .expect("base64 remainder must flush at end");
-    assert_eq!(
-        unsafe { extract_string_value(final_chunk) }.as_deref(),
-        Some("YWI=")
-    );
+    assert_eq!(extract_string_value(final_chunk).as_deref(), Some("YWI="));
 
     let mut pending = Vec::new();
-    assert!(client_surface::streaming_body_chunk_value(
-        &[b'a'],
-        Some("utf16le"),
-        &mut pending,
-        false,
-    )
-    .is_none());
+    assert!(
+        client_surface::streaming_body_chunk_value(b"a", Some("utf16le"), &mut pending, false,)
+            .is_none()
+    );
     let chunk =
         client_surface::streaming_body_chunk_value(&[0], Some("utf16le"), &mut pending, false)
             .expect("split UTF-16 code unit must decode when completed");
-    assert_eq!(unsafe { extract_string_value(chunk) }.as_deref(), Some("a"));
+    assert_eq!(extract_string_value(chunk).as_deref(), Some("a"));
     assert!(pending.is_empty());
 
     let mut pending = Vec::new();
     let mut utf8 = |body: &[u8], end| {
         client_surface::streaming_body_chunk_value(body, Some("utf8"), &mut pending, end)
-            .and_then(|chunk| unsafe { extract_string_value(chunk) })
+            .and_then(extract_string_value)
     };
     assert_eq!(utf8(b"a\xe2", false).as_deref(), Some("a"));
     assert_eq!(utf8(b"\x82", false), None);
@@ -370,27 +325,18 @@ fn has_pending_zero_when_idle() {
 #[test]
 fn parse_options_safe_defaults() {
     // Null pointer / undefined value → safe defaults from
-    // url_from_options + headers_from_options + timeout_from_options.
+    // Target::new + timeout_from_options.
     let null_val = f64::from_bits(TAG_UNDEFINED);
     let parsed = unsafe { parse_options_object(null_val) };
     assert!(parsed.is_none());
 
     let synth = serde_json::Value::Null;
-    assert_eq!(url_from_options(&synth, "http"), "http://localhost/");
-    assert!(headers_from_options(&synth).is_empty());
+    assert_eq!(
+        Target::new(None, &synth, "http").url(None),
+        "http://localhost/"
+    );
     assert!(timeout_from_options(&synth).is_none());
     assert_eq!(method_from_options(&synth), "GET");
-}
-
-#[test]
-fn url_from_options_with_port_and_path() {
-    let v: serde_json::Value =
-        serde_json::from_str(r#"{"hostname":"api.example.com","port":8080,"path":"/v1/resource"}"#)
-            .unwrap();
-    assert_eq!(
-        url_from_options(&v, "https"),
-        "https://api.example.com:8080/v1/resource"
-    );
 }
 
 #[test]
@@ -401,46 +347,4 @@ fn tls_servername_uses_logical_host_but_not_ip_literals() {
     );
     assert_eq!(tls_servername_from_host_header("127.0.0.1:443"), None);
     assert_eq!(tls_servername_from_host_header("[::1]:443"), None);
-}
-
-#[test]
-fn headers_from_options_extracts() {
-    let v: serde_json::Value =
-        serde_json::from_str(r#"{"headers":{"X-Foo":"bar","Authorization":"Bearer x"}}"#).unwrap();
-    let h = headers_from_options(&v);
-    assert_eq!(h.get("X-Foo"), Some(&"bar".to_string()));
-    assert_eq!(h.get("Authorization"), Some(&"Bearer x".to_string()));
-}
-
-#[test]
-fn headers_from_options_normalizes_arrays_and_auth() {
-    let object: serde_json::Value = serde_json::from_str(
-        r#"{"auth":"foo:bar","headers":{"x-foo":"boom","cookie":["a=1","b=2","c=3"]}}"#,
-    )
-    .unwrap();
-    let object_headers = headers_from_options(&object);
-    assert_eq!(object_headers.get("x-foo"), Some(&"boom".to_string()));
-    assert_eq!(
-        object_headers.get("cookie"),
-        Some(&"a=1; b=2; c=3".to_string())
-    );
-    assert_eq!(
-        object_headers.get("Authorization"),
-        Some(&"Basic Zm9vOmJhcg==".to_string())
-    );
-
-    let raw: serde_json::Value = serde_json::from_str(
-        r#"{"auth":"foo:bar","headers":[["x-foo","boom"],["cookie","a=1"],["cookie",["b=2","c=3"]],["Host","example.com"]]}"#,
-    )
-    .unwrap();
-    let raw_headers = headers_from_options(&raw);
-    assert_eq!(raw_headers.get("x-foo"), Some(&"boom".to_string()));
-    assert_eq!(
-        raw_headers.get("cookie"),
-        Some(&"a=1; b=2; c=3".to_string())
-    );
-    assert_eq!(raw_headers.get("Host"), Some(&"example.com".to_string()));
-    assert!(!raw_headers
-        .keys()
-        .any(|name| name.eq_ignore_ascii_case("authorization")));
 }

@@ -36,12 +36,7 @@ pub extern "C" fn js_array_set_string_key(
     // boxed values and raw constructor pointers through the class-aware
     // by-name setter before probing an ArrayHeader.
     if crate::object::class_value::class_ref_ptr_word(arr as u64).is_some() {
-        crate::object::js_object_set_field_by_name(
-            arr as *mut crate::object::ObjectHeader,
-            key,
-            value,
-        );
-        return arr;
+        return set_non_array_string_key(arr, key, value);
     }
     // Issue #637: also called from polymorphic IndexSet — detect the
     // receiver's gc_type and route accordingly. For Object/Closure
@@ -56,12 +51,7 @@ pub extern "C" fn js_array_set_string_key(
     let is_array = unsafe { crate::value::addr_class::try_read_gc_header(arr as usize) }
         .is_some_and(|header| crate::gc_type_is_array!(header.obj_type));
     if !is_array {
-        crate::object::js_object_set_field_by_name(
-            arr as *mut crate::object::ObjectHeader,
-            key,
-            value,
-        );
-        return arr;
+        return set_non_array_string_key(arr, key, value);
     }
     // Read the key as a Rust &str via the standard StringHeader layout. The
     // empty key is no index: it is a named property like any other.
@@ -74,18 +64,7 @@ pub extern "C" fn js_array_set_string_key(
             Err(_) => return arr,
         }
     };
-    // `length` is a real own property of every array — a polymorphic /
-    // computed string-key write (`arr["length"] = n`, or an `Object.assign`
-    // copying a source's own `length` onto an array target) must resize the
-    // array (truncate / extend + holes), NOT land as an inert expando. The
-    // dedicated `arr.length = n` codegen path already routes to
-    // `js_array_set_length`; this covers the by-string-key entry points.
-    // (test262 Object/assign/target-Array: `Object.assign([7,8,9], {1:2,
-    // length:2})` truncates the target to `[1,2]`.)
-    if key_str == "length" {
-        js_array_set_length(arr, value);
-        return arr;
-    }
+
     // Try parse as a non-negative integer in array-index range.
     if let Ok(idx) = key_str.parse::<u32>() {
         // Reject leading zeros / signs that would round-trip differently
@@ -96,39 +75,37 @@ pub extern "C" fn js_array_set_string_key(
             return js_array_set_f64_extend(arr, idx, value);
         }
     }
-    if array_is_frozen(arr) {
-        return arr;
+    // A named key can resolve to an inherited setter. The caller also
+    // needs the live array head after that setter or a length conversion.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let owner = scope.root_raw_mut_ptr(arr);
+    let receiver = crate::value::js_nanbox_pointer(arr as i64);
+    crate::proxy::js_put_value_set(
+        receiver,
+        crate::value::js_nanbox_string(key as i64),
+        value,
+        receiver,
+        0,
+    );
+    owner.with_mut_ptr(clean_arr_ptr_mut)
+}
+
+// A setter can move the barrier parent. Preserve the caller's representation
+// for both raw addresses and boxed constructor or handle words.
+fn set_non_array_string_key(
+    arr: *mut ArrayHeader,
+    key: *const crate::StringHeader,
+    value: f64,
+) -> *mut ArrayHeader {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let owner = scope.root_nanbox_f64(crate::object::class_value::boxed_class_word(arr as u64));
+    crate::object::js_object_set_field_by_name(arr.cast(), key, value);
+    let live = owner.get_nanbox_u64();
+    if (arr as u64) >> 48 == 0 {
+        (live & crate::value::POINTER_MASK) as *mut ArrayHeader
+    } else {
+        live as *mut ArrayHeader
     }
-    let existing = unsafe { array_named_property_has(arr, key) };
-    if !existing && array_is_sealed_or_no_extend(arr) {
-        return arr;
-    }
-    // Named accessor installed via `Object.defineProperty(arr, "prop",
-    // {get,set})`: dispatch the setter instead of the expando store.
-    {
-        if let Some(acc) = crate::object::get_accessor_descriptor(arr as usize, key_str) {
-            if acc.set != 0 {
-                unsafe {
-                    crate::object::invoke_accessor_setter(
-                        acc.set,
-                        crate::value::js_nanbox_pointer(arr as i64),
-                        value,
-                    );
-                }
-            }
-            return arr;
-        }
-    }
-    if let Some(attrs) = crate::object::get_property_attrs(arr as usize, key_str) {
-        if !attrs.writable() {
-            return arr;
-        }
-    }
-    // Non-numeric string key — fall through to the array's own named
-    // properties (`named_props.rs`). Arrays with named properties are rare but
-    // spec-legal. They live in a separate bag object: the elements, length
-    // and capacity stay as they are, and the head returned is the receiver's.
-    unsafe { array_named_property_set(arr, key, value) }
 }
 
 /// A negative integer is a named key, never an element. Prove that it is
@@ -162,13 +139,13 @@ pub extern "C" fn js_array_get_index_or_string(arr: *const ArrayHeader, idx: f64
     if arr.is_null() {
         return f64::from_bits(crate::value::TAG_UNDEFINED);
     }
-    let bits = idx.to_bits();
+    let bits = crate::value::flat_string_bits(idx.to_bits());
     let top16 = bits >> 48;
-    if top16 == 0x7FFF {
+    if crate::value::is_heap_string_bits(bits) {
         let key = (bits & 0x0000_FFFF_FFFF_FFFF) as *const crate::StringHeader;
         return array_get_property_by_key(arr, key);
     }
-    if top16 == 0x7FF9 {
+    if crate::value::is_short_string_bits(bits) {
         let key = crate::value::js_get_string_pointer_unified(idx) as *const crate::StringHeader;
         return array_get_property_by_key(arr, key);
     }
@@ -182,27 +159,11 @@ pub extern "C" fn js_array_get_index_or_string(arr: *const ArrayHeader, idx: f64
         if n.is_finite() && n.trunc() == n && n >= 0.0 && n < u32::MAX as f64 {
             return js_array_get_f64(arr, n as u32);
         }
-        if n.is_finite() && n.trunc() == n {
-            // A plain array has no negative own keys, and pristine Array and
-            // Object prototypes have none either. All uncertain/mutated
-            // shapes retain the complete property lookup below.
-            if n < 0.0 && negative_integer_key_is_absent(arr) {
-                return f64::from_bits(crate::value::TAG_UNDEFINED);
-            }
-            let key = if n == 0.0 {
-                "0".to_string()
-            } else {
-                format!("{:.0}", n)
-            };
-            // #6935: `js_string_from_bytes` ALLOCATES, so it can trigger a GC
-            // that evacuates the receiver; `arr` is a bare Rust local.
-            let scope = crate::gc::RuntimeHandleScope::new();
-            let arr_handle = scope.root_raw_const_ptr(arr);
-            // Allocating key build + receiver re-read as one combinator (#7341).
-            let (key_ptr, arr_now) = arr_handle.across_const::<ArrayHeader, _>(|| {
-                crate::string::js_string_from_bytes(key.as_ptr(), key.len() as u32)
-            });
-            return array_get_property_by_key(arr_now, key_ptr);
+        // A plain array has no negative own keys, and pristine Array and
+        // Object prototypes have none either. Every other number is looked up
+        // below under its JavaScript spelling, the one a write stores.
+        if n < 0.0 && n.is_finite() && n.trunc() == n && negative_integer_key_is_absent(arr) {
+            return f64::from_bits(crate::value::TAG_UNDEFINED);
         }
     }
 
@@ -250,17 +211,17 @@ pub extern "C" fn js_array_set_index_or_string(
     if arr.is_null() {
         return arr;
     }
-    let bits = idx.to_bits();
+    let bits = crate::value::flat_string_bits(idx.to_bits());
     let top16 = bits >> 48;
     // STRING_TAG (0x7FFF) heap pointer — dispatch through the string-key
     // helper which parses the numeric value and routes appropriately.
     // SHORT_STRING_TAG (0x7FF9) is the SSO variant; same path via
     // `js_get_string_pointer_unified` — handled inside `js_string_*` helpers.
-    if top16 == 0x7FFF {
+    if crate::value::is_heap_string_bits(bits) {
         let ptr = (bits & 0x0000_FFFF_FFFF_FFFF) as *const crate::StringHeader;
         return js_array_set_string_key(arr, ptr, value);
     }
-    if top16 == 0x7FF9 {
+    if crate::value::is_short_string_bits(bits) {
         // SHORT_STRING_TAG (SSO). Materialize as a real StringHeader
         // via `js_get_string_pointer_unified` so `js_array_set_string_key`
         // can read the bytes through the standard layout.
@@ -311,10 +272,11 @@ pub extern "C" fn js_array_set_index_or_string(
         let scope = crate::gc::RuntimeHandleScope::new();
         let arr_handle = scope.root_raw_mut_ptr(arr);
         let ((), arr) = arr_handle.across_mut::<ArrayHeader, _>(|| unsafe {
-            crate::symbol::js_object_set_symbol_property(
+            crate::symbol::set_symbol_property_with_strictness(
                 crate::value::js_nanbox_pointer(arr as i64),
                 idx,
                 value,
+                0,
             );
         });
         return arr;
@@ -347,23 +309,7 @@ pub extern "C" fn js_array_set_index_or_string(
     arr
 }
 
-/// Strict-mode `arr[key] = v` (dynamic index-or-string key) — `Set` with
-/// `Throw = true`. For a canonical numeric index this enforces the frozen /
-/// non-extensible guard (throwing a TypeError) before delegating; non-index
-/// keys fall through to the ordinary path unchanged. This is the assignment
-/// entry point behind `js_typed_feedback_array_set_index_or_string`; the plain
-/// `js_array_set_index_or_string` keeps its silent contract for any internal
-/// caller. test262 built-ins/Array element-write-on-frozen (string/dynamic key).
-#[unsafe(no_mangle)]
-pub extern "C" fn js_array_set_index_or_string_strict(
-    arr: *mut ArrayHeader,
-    idx: f64,
-    value: f64,
-) -> *mut ArrayHeader {
-    js_array_set_index_or_string_with_strictness(arr, idx, value, true)
-}
-
-/// [`js_array_set_index_or_string_strict`] with the assignment's own `Throw`
+/// [`js_array_set_index_or_string`] with the assignment's own `Throw`
 /// flag (#9394). A sloppy `arr[k] = v` still takes the fused element path —
 /// same key canonicalization, same inherited-descriptor walk — but a rejected
 /// write is a silent no-op instead of a TypeError.
@@ -408,6 +354,15 @@ pub(crate) fn js_array_set_index_or_string_with_strictness(
         ) {
             return arr;
         }
+        if strict {
+            // A non-index key still observes Throw, including after ToPropertyKey.
+            let scope = crate::gc::RuntimeHandleScope::new();
+            let owner = scope.root_raw_mut_ptr(arr);
+            let receiver = crate::value::js_nanbox_pointer(arr as i64);
+            let (_, current) = owner
+                .across_mut(|| crate::proxy::js_put_value_set(receiver, idx, value, receiver, 1));
+            return current;
+        }
     }
     js_array_set_index_or_string(arr, idx, value)
 }
@@ -420,7 +375,7 @@ fn canonical_index_of_set_key(idx: f64) -> Option<u32> {
     let bits = idx.to_bits();
     let top16 = bits >> 48;
     // Heap string / SSO key: parse the string as a canonical index.
-    if top16 == 0x7FFF || top16 == 0x7FF9 {
+    if crate::value::is_string_bits(bits) {
         let s = crate::value::js_get_string_pointer_unified(idx) as *const crate::StringHeader;
         if s.is_null() {
             return None;

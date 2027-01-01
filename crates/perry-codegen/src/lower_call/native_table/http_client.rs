@@ -179,7 +179,7 @@ pub(super) const HTTP_CLIENT_ROWS: &[NativeModSig] = &[
         method: "setHeader",
         class_filter: Some("ClientRequest"),
         runtime: "js_http_set_header",
-        args: &[NA_STR, NA_STR],
+        args: &[NA_STR, NA_JSV],
         ret: NR_HANDLE_ID,
     },
     NativeModSig {
@@ -246,32 +246,28 @@ pub(super) const HTTP_CLIENT_ROWS: &[NativeModSig] = &[
         NR_HANDLE_ID,
     ),
     cr(
-        "flushHeaders",
-        "js_http_client_request_flush_headers",
-        &[NA_F64, NA_F64],
+        "clearTimeout",
+        "js_http_client_request_clear_timeout",
+        &[NA_JSV],
         NR_F64,
     ),
-    cr(
-        "cork",
-        "js_http_client_request_noop_undefined",
-        &[NA_F64, NA_F64],
-        NR_F64,
-    ),
-    cr(
-        "uncork",
-        "js_http_client_request_noop_undefined",
-        &[NA_F64, NA_F64],
-        NR_F64,
-    ),
+    cr("cork", "js_http_client_request_cork", &[], NR_F64),
+    cr("uncork", "js_http_client_request_uncork", &[], NR_F64),
     cr(
         "setNoDelay",
-        "js_http_client_request_noop_undefined",
-        &[NA_F64, NA_F64],
+        "js_http_client_request_set_no_delay",
+        &[NA_F64],
         NR_F64,
     ),
     cr(
         "setSocketKeepAlive",
-        "js_http_client_request_noop_undefined",
+        "js_http_client_request_set_keep_alive",
+        &[NA_F64, NA_F64],
+        NR_F64,
+    ),
+    cr(
+        "flushHeaders",
+        "js_http_client_request_flush_headers",
         &[NA_F64, NA_F64],
         NR_F64,
     ),
@@ -383,47 +379,9 @@ pub(super) const HTTP_CLIENT_ROWS: &[NativeModSig] = &[
         args: &[NA_F64],
         ret: NR_HANDLE_ID,
     },
-    // Agent instance methods. Most are chainable no-ops today — Perry
-    // doesn't pool sockets, but Node's test suite asserts the methods
-    // exist and don't throw. `getName(options)` is the one method whose
-    // exact output the tests check.
-    NativeModSig {
-        module: "http",
-        has_receiver: true,
-        method: "getName",
-        class_filter: Some("Agent"),
-        runtime: "js_http_agent_get_name",
-        args: &[NA_F64],
-        ret: NR_STR,
-    },
-    // #2154: `destroy()` flips the `destroyed` flag. Chainable: returns the receiver handle.
-    NativeModSig {
-        module: "http",
-        has_receiver: true,
-        method: "destroy",
-        class_filter: Some("Agent"),
-        runtime: "js_http_agent_destroy",
-        args: &[],
-        ret: NR_HANDLE_ID,
-    },
-    NativeModSig {
-        module: "http",
-        has_receiver: true,
-        method: "keepSocketAlive",
-        class_filter: Some("Agent"),
-        runtime: "js_http_agent_noop_self",
-        args: &[],
-        ret: NR_HANDLE_ID,
-    },
-    NativeModSig {
-        module: "http",
-        has_receiver: true,
-        method: "reuseSocket",
-        class_filter: Some("Agent"),
-        runtime: "js_http_agent_noop_self",
-        args: &[],
-        ret: NR_HANDLE_ID,
-    },
+    // An Agent's methods are ordinary calls, so that one the program replaced
+    // is the one that runs.
+    //
     // Property accessors as `__get_<name>` synthetic methods. The HIR
     // rewrites bare `agent.maxSockets` reads to `agent.__get_maxSockets()`
     // when the receiver is tagged as ("http"|"https", "Agent").
@@ -479,7 +437,7 @@ pub(super) const HTTP_CLIENT_ROWS: &[NativeModSig] = &[
         class_filter: Some("Agent"),
         runtime: "js_http_agent_protocol",
         args: &[],
-        ret: NR_STR,
+        ret: NR_F64,
     },
     NativeModSig {
         module: "http",
@@ -496,7 +454,7 @@ pub(super) const HTTP_CLIENT_ROWS: &[NativeModSig] = &[
         method: "__set_protocol",
         class_filter: Some("Agent"),
         runtime: "js_http_agent_set_protocol",
-        args: &[NA_STR],
+        args: &[NA_F64],
         ret: NR_VOID,
     },
     // Bare-name dispatch for the same property reads. Mirrors the
@@ -556,7 +514,7 @@ pub(super) const HTTP_CLIENT_ROWS: &[NativeModSig] = &[
         class_filter: Some("Agent"),
         runtime: "js_http_agent_protocol",
         args: &[],
-        ret: NR_STR,
+        ret: NR_F64,
     },
     NativeModSig {
         module: "http",
@@ -689,41 +647,5 @@ pub(super) const HTTP_CLIENT_ROWS: &[NativeModSig] = &[
         runtime: "js_http_agent_set_keep_alive_msecs",
         args: &[NA_F64],
         ret: NR_VOID,
-    },
-    NativeModSig {
-        module: "http",
-        has_receiver: true,
-        method: "__set_createConnection",
-        class_filter: Some("Agent"),
-        runtime: "js_http_agent_set_create_connection",
-        args: &[NA_PTR],
-        ret: NR_VOID,
-    },
-    NativeModSig {
-        module: "http",
-        has_receiver: true,
-        method: "__set_createSocket",
-        class_filter: Some("Agent"),
-        runtime: "js_http_agent_set_create_socket",
-        args: &[NA_PTR],
-        ret: NR_VOID,
-    },
-    NativeModSig {
-        module: "http",
-        has_receiver: true,
-        method: "__get_createConnection",
-        class_filter: Some("Agent"),
-        runtime: "js_http_agent_create_connection",
-        args: &[],
-        ret: NR_GCPTR,
-    },
-    NativeModSig {
-        module: "http",
-        has_receiver: true,
-        method: "__get_createSocket",
-        class_filter: Some("Agent"),
-        runtime: "js_http_agent_create_socket",
-        args: &[],
-        ret: NR_GCPTR,
     },
 ];

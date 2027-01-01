@@ -1,10 +1,15 @@
 //! Perry's public RegExp execution boundary. JS throws are caught below native
 //! owners and rethrown only after those owners have been released normally.
+use super::RegExpHeader;
 use super::perex_memory::{MemoryBudget, StorageError};
 use super::perex_owner::{BuildError, GcProgram, HeapSubject};
 use super::perex_runtime::{self as host, CaptureMode, EngineError};
-use super::RegExpHeader;
 use crate::gc::{RuntimeHandle, RuntimeHandleScope};
+use crate::regex::perex_results::MatchSpans;
+use crate::regex::perex_runtime::Limits;
+use crate::regex::perex_runtime::RawOperands;
+use crate::regex::perex_runtime::SearchFrom;
+use crate::regex::perex_runtime::SearchLimits;
 use crate::string::StringHeader;
 use perex::binding::{
     BoundProgram, BoundSubject, ImmutableProgram, ImmutableSubject, ProgramWitness,
@@ -12,7 +17,7 @@ use perex::binding::{
 use perex::compiler::CompileError;
 use perex::executor::ExecError;
 use perex::input::Position;
-use perex::{span::Span, Budget};
+use perex::{Budget, span::Span};
 
 // One explicit host policy; no retained scratch cache or alternate engine.
 /// A RegExp operation's work allowance: effectively unlimited (#10164).
@@ -205,7 +210,7 @@ pub(crate) fn bind_heap_subject_observed(
             super::perex_position_hint::identity_of_header(s),
         )
     });
-    let owner = unsafe { HeapSubject::new(input) }
+    let owner = unsafe { HeapSubject::new(input.dup()) }
         .map_err(|e| EngineError::Subject(perex::binding::SubjectError::Resource(e)))?;
     // `HeapSubject::new` already wrote this header's refcount, so it is writable.
     let bound = bind_counted(owner, utf16_len, validated, || {
@@ -372,13 +377,17 @@ impl<'b, 's> Reuse<'b, 's> {
         let (full, position) = host::find_near_into(
             &reused.bound,
             self.subject,
-            start,
-            self.near.get(),
-            true,
+            SearchFrom {
+                start,
+                near: self.near.get(),
+                follows: true,
+            },
             mode,
-            budget,
-            memory,
-            QUANTUM,
+            SearchLimits {
+                budget,
+                memory,
+                quantum: QUANTUM,
+            },
             captures,
             &mut host::poll,
         )?;
@@ -451,9 +460,11 @@ pub(crate) fn test_window(
         &subject,
         0,
         CaptureMode::Full,
-        &mut budget,
-        &memory,
-        QUANTUM,
+        SearchLimits {
+            budget: &mut budget,
+            memory: &memory,
+            quantum: QUANTUM,
+        },
         &mut host::poll,
     )
     .map(|found| Some(found.is_some()))
@@ -585,7 +596,16 @@ pub(crate) fn execute_rooted(
     reuse: Option<&Reuse<'_, '_>>,
 ) -> Result<Option<ExecMatch>, EngineError> {
     execute_rooted_output(
-        receiver, input, output, FullOutput, budget, memory, poll, reuse, None,
+        receiver,
+        input,
+        output,
+        FullOutput,
+        Limits { budget, memory },
+        poll,
+        ExecState {
+            reuse,
+            legacy: None,
+        },
     )
 }
 
@@ -628,18 +648,18 @@ pub(crate) fn execute_capture_rooted(
         input,
         ExecOutput::Object,
         CaptureOutput(capture),
-        budget,
-        memory,
+        Limits { budget, memory },
         poll,
-        reuse,
-        None,
+        ExecState {
+            reuse,
+            legacy: None,
+        },
     )
 }
 
 /// [`execute_rooted`] that also records the legacy RegExp statics (`RegExp.$1`,
 /// `lastMatch`, ...) on `legacy`, the realm's RegExp constructor, when it is given.
 #[cfg(feature = "native-host-objects")]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_rooted_observed(
     receiver: &RuntimeHandle<'_>,
     input: &RuntimeHandle<'_>,
@@ -651,21 +671,30 @@ pub(crate) fn execute_rooted_observed(
     legacy: Option<&RuntimeHandle<'_>>,
 ) -> Result<Option<ExecMatch>, EngineError> {
     execute_rooted_output(
-        receiver, input, output, FullOutput, budget, memory, poll, reuse, legacy,
+        receiver,
+        input,
+        output,
+        FullOutput,
+        Limits { budget, memory },
+        poll,
+        ExecState { reuse, legacy },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What a repeated search keeps between its matches.
+struct ExecState<'a> {
+    reuse: Option<&'a Reuse<'a, 'a>>,
+    legacy: Option<&'a RuntimeHandle<'a>>,
+}
+
 fn execute_rooted_output<P: OutputProjection>(
     receiver: &RuntimeHandle<'_>,
     input: &RuntimeHandle<'_>,
     output: ExecOutput,
     projection: P,
-    budget: &mut Budget,
-    memory: &MemoryBudget,
+    Limits { budget, memory }: Limits<'_, '_>,
     poll: &mut impl FnMut() -> Result<(), EngineError>,
-    reuse: Option<&Reuse<'_, '_>>,
-    legacy: Option<&RuntimeHandle<'_>>,
+    ExecState { reuse, legacy }: ExecState<'_>,
 ) -> Result<Option<ExecMatch>, EngineError> {
     // The receiver's matcher data and `lastIndex` are read once. On the RegExp
     // birth layout (one header word, `instance::birth_layout`) both are that
@@ -745,13 +774,17 @@ fn execute_rooted_output<P: OutputProjection>(
             let found = host::find_near_into(
                 program,
                 subject,
-                start,
-                reuse.near(),
-                true,
+                SearchFrom {
+                    start,
+                    near: reuse.near(),
+                    follows: true,
+                },
                 mode,
-                budget,
-                memory,
-                QUANTUM,
+                SearchLimits {
+                    budget,
+                    memory,
+                    quantum: QUANTUM,
+                },
                 &mut captures,
                 poll,
             )?;
@@ -776,14 +809,17 @@ fn execute_rooted_output<P: OutputProjection>(
             found.0.map(|full| (full, found.1))
         }
         None => search_from(
-            regexp(receiver),
-            program,
-            input.with_const_ptr::<StringHeader, _>(|s| s),
-            start,
-            stateful,
-            mode,
-            budget,
-            memory,
+            RawOperands {
+                re: regexp(receiver),
+                program,
+                input: input.with_const_ptr::<StringHeader, _>(|s| s),
+            },
+            InPlaceStart {
+                start,
+                stateful,
+                mode,
+            },
+            Limits { budget, memory },
             &mut captures,
             poll,
             legacy.map(|constructor| (constructor, input, receiver)),
@@ -796,7 +832,7 @@ fn execute_rooted_output<P: OutputProjection>(
         .capture_index()
         .filter(|index| captures.as_ref().is_some_and(|slots| *index < slots.len()));
     let (array, groups) = if let Some(index) = projected {
-        let fresh = bind_heap_subject(*input)?;
+        let fresh = bind_heap_subject(input.dup())?;
         let slots = captures.as_deref();
         let array = caught(|| {
             super::perex_results::materialize_capture(&fresh, slots, position, index, budget, poll)
@@ -821,7 +857,10 @@ fn execute_rooted_output<P: OutputProjection>(
                             .map_err(|e| {
                                 EngineError::Subject(perex::binding::SubjectError::Resource(e))
                             })?;
-                        fresh = (bind_heap_subject(*input)?, bind_program(owner, budget)?);
+                        fresh = (
+                            bind_heap_subject(input.dup())?,
+                            bind_program(owner, budget)?,
+                        );
                         (&fresh.0, &fresh.1)
                     }
                 };
@@ -833,10 +872,12 @@ fn execute_rooted_output<P: OutputProjection>(
                         input,
                         bound_subject,
                         bound_program,
-                        full,
-                        slots,
-                        position,
-                        has_indices,
+                        MatchSpans {
+                            full,
+                            captures: slots,
+                            near: position,
+                            has_indices,
+                        },
                         budget,
                         poll,
                     )
@@ -850,6 +891,12 @@ fn execute_rooted_output<P: OutputProjection>(
         array,
         groups,
     }))
+}
+
+/// Where the search starts and what it captures.
+pub(crate) struct BuiltinStart {
+    pub(crate) last_index: f64,
+    pub(crate) mode: CaptureMode,
 }
 
 /// RegExpBuiltinExec steps 4-15 (and 18 for a match) without an exec result:
@@ -867,16 +914,13 @@ fn execute_rooted_output<P: OutputProjection>(
 /// unless user code can run (that `lastIndex`); a non-writable `lastIndex` is
 /// returned as a TypeError rather than thrown, so owners above unwind
 /// normally.
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(crate) fn search_builtin<'mem>(
     re: *mut RegExpHeader,
     data: *const super::RegExpData,
     input: *const StringHeader,
-    last_index: f64,
-    mode: CaptureMode,
-    budget: &mut Budget,
-    memory: &'mem MemoryBudget,
+    BuiltinStart { last_index, mode }: BuiltinStart,
+    Limits { budget, memory }: Limits<'_, 'mem>,
     captures: &mut Option<host::Captures<'mem>>,
     poll: &mut impl FnMut() -> Result<(), EngineError>,
 ) -> Result<Option<(Span, Option<Position>)>, EngineError> {
@@ -891,43 +935,60 @@ pub(crate) fn search_builtin<'mem>(
         Start::Coerced(_, re, input) => (re, super::regexp_data_ptr(re), input),
     };
     search_from(
-        re,
-        unsafe { (*data).perex_program },
-        input,
-        start.at(),
-        stateful,
-        mode,
-        budget,
-        memory,
+        RawOperands {
+            re,
+            program: unsafe { (*data).perex_program },
+            input,
+        },
+        InPlaceStart {
+            start: start.at(),
+            stateful,
+            mode,
+        },
+        Limits { budget, memory },
         captures,
         poll,
         None,
     )
 }
 
-/// [`search_builtin`] from a start [`exec_start`] established, over the
-/// RegExp's program cell `program`, with the same address contract. The one
-/// copy of the in-place search every builtin exec runs.
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn search_from<'mem>(
-    re: *mut RegExpHeader,
-    program: *const u8,
-    input: *const StringHeader,
+/// Where a search starts and what it keeps.
+struct InPlaceStart {
     start: usize,
     stateful: bool,
     mode: CaptureMode,
-    budget: &mut Budget,
-    memory: &'mem MemoryBudget,
+}
+
+/// [`search_builtin`] from a start [`exec_start`] established, over the
+/// RegExp's program cell `program`, with the same address contract. The one
+/// copy of the in-place search every builtin exec runs.
+#[inline(never)]
+fn search_from<'mem>(
+    RawOperands { re, program, input }: RawOperands,
+    InPlaceStart {
+        start,
+        stateful,
+        mode,
+    }: InPlaceStart,
+    Limits { budget, memory }: Limits<'_, 'mem>,
     captures: &mut Option<host::Captures<'mem>>,
     poll: &mut impl FnMut() -> Result<(), EngineError>,
     legacy: Option<(&RuntimeHandle<'_>, &RuntimeHandle<'_>, &RuntimeHandle<'_>)>,
 ) -> Result<Option<(Span, Option<Position>)>, EngineError> {
     let (found, position, re) = host::find_in_place(
-        re, program, input, start,
+        RawOperands { re, program, input },
+        start,
         // Only g/y searches can start away from zero. A non-stateful call
         // gains nothing from finding or recording a position.
-        stateful, mode, budget, memory, QUANTUM, captures, poll,
+        stateful,
+        mode,
+        SearchLimits {
+            budget,
+            memory,
+            quantum: QUANTUM,
+        },
+        captures,
+        poll,
     )?;
     #[cfg(feature = "native-host-objects")]
     if let (Some((constructor, input, _)), Some(full)) = (legacy, found) {

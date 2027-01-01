@@ -38,12 +38,6 @@ const CLASSIFIED: &[(&str, &str, usize, &str)] = &[
     ),
     // ---- ArrayHeader: growth raises capacity.
     (
-        "array/push_pop/growth.rs",
-        "(*arr).capacity = new_capacity;",
-        1,
-        "in-place growth",
-    ),
-    (
         "array/push_pop.rs",
         "(*new_ptr).capacity = new_capacity;",
         1,
@@ -55,6 +49,12 @@ const CLASSIFIED: &[(&str, &str, usize, &str)] = &[
         "(*arr).capacity += (front - reserve) as u32;",
         1,
         "shift_dense: empty-queue reset",
+    ),
+    (
+        "array/storage.rs",
+        "(*arr).capacity += front as u32;",
+        1,
+        "reclaim_front: takes back what shifts freed",
     ),
     (
         "array/storage.rs",
@@ -109,12 +109,16 @@ const CLASSIFIED: &[(&str, &str, usize, &str)] = &[
     ("map.rs", "(*ptr).capacity = cap;", 1, "MapHeader"),
     ("map.rs", "(*map).capacity = new_capacity;", 1, "MapHeader"),
     ("map.rs", "(*previous).capacity = 0;", 1, "MapHeader"),
+    ("map/copy.rs", "(*map).capacity = used;", 1, "MapHeader"),
+    ("map/copy.rs", "(*previous).capacity = 0;", 1, "Map store"),
     ("map/store.rs", "store.capacity = 0;", 1, "Map store"),
     ("map/store.rs", "(*map).capacity = 0;", 1, "MapHeader"),
     ("set.rs", "(*set).capacity = 0;", 1, "SetHeader"),
     ("set.rs", "(*set).capacity = new_capacity;", 1, "SetHeader"),
     ("set.rs", "(*previous).capacity = 0;", 1, "SetHeader"),
     ("set.rs", "(*ptr).capacity = cap;", 1, "SetHeader"),
+    ("set/copy.rs", "(*set).capacity = used;", 1, "SetHeader"),
+    ("set/copy.rs", "(*previous).capacity = 0;", 1, "Set store"),
     ("set/store.rs", "store.capacity = 0;", 1, "Set store"),
     (
         "string/mod.rs",
@@ -141,15 +145,15 @@ const CLASSIFIED: &[(&str, &str, usize, &str)] = &[
         "BufferHeader",
     ),
     (
-        "buffer/store.rs",
-        "(*(addr as *mut BufferHeader)).capacity = cap;",
+        "buffer/store/layout.rs",
+        "(*ptr).capacity = capacity;",
         1,
         "BufferHeader",
     ),
     (
         "buffer/store/layout.rs",
-        "(*ptr).capacity = capacity;",
-        2,
+        "(*cell).header.capacity = backing.capacity();",
+        1,
         "BufferHeader",
     ),
     (

@@ -37,7 +37,7 @@
 
 use super::*;
 use crate::eh_walker::{
-    gc_cfi_hole, gc_cfi_object, gc_cfi_step, GcCfiObject, GcCfiScratch, GcCfiStep,
+    GcCfiObject, GcCfiScratch, GcCfiStep, gc_cfi_hole, gc_cfi_object, gc_cfi_step,
 };
 
 const DWARF_REG_RBP: u16 = 6;
@@ -164,10 +164,10 @@ pub(super) fn visit(
             // including the saved `rbp`: equal for a fixed frame, smaller
             // when the frame realigns or adjusts `sp` around the call. More
             // means this `rbp` is not this frame's.
-            if let Some(size) = index.frame_size(&matched) {
-                if sp.checked_add(size as usize)? > fp + 8 {
-                    return None;
-                }
+            if let Some(size) = index.frame_size(&matched)
+                && sp.checked_add(size as usize)? > fp + 8
+            {
+                return None;
             }
             let mut foreign_base = false;
             let mut records = index.matched(&matched);

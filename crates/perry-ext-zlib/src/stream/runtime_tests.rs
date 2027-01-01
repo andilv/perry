@@ -39,10 +39,14 @@ extern "C" fn one_shot(_: *const RawClosureHeader, _: JsThis, err: f64, output: 
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "the runtime counts copying collections in --profile dev only"
+)]
 fn ten_thousand_one_shots_keep_captures_through_a_collection_before_run() {
     let _agent = super::OwnAgent::enter();
     let _barriers = CompiledBarriers::new();
-    let copies_before = perry_runtime::gc::copying_minor_cycles();
+    let collections_before = perry_runtime::gc::testing::collections();
     clear();
     ONE_SHOTS.with(|n| n.set(0));
     ONE_SHOT_ERRORS.with(|v| v.borrow_mut().clear());
@@ -65,12 +69,13 @@ fn ten_thousand_one_shots_keep_captures_through_a_collection_before_run() {
     }
     assert_eq!(ONE_SHOTS.with(std::cell::Cell::get), 0);
     eprintln!("10k: queued, collecting");
-    let mut before = 0;
-    perry_runtime::gc::js_gc_stats(&mut before, std::ptr::null_mut(), std::ptr::null_mut());
-    perry_runtime::gc::js_gc_collect();
-    let mut after = 0;
-    perry_runtime::gc::js_gc_stats(&mut after, std::ptr::null_mut(), std::ptr::null_mut());
-    assert!(after > before, "the forced collection actually ran");
+    // The queue is the only root of the captures.
+    let before = perry_runtime::gc::testing::collections();
+    perry_runtime::gc::testing::collect_rooted_only(1);
+    assert!(
+        perry_runtime::gc::testing::collections() > before,
+        "the forced collection actually ran"
+    );
     // Reuse dead closure-sized storage before dispatch: a raw native
     // callback address must not appear valid merely because reclaimed bytes
     // have not yet been overwritten.
@@ -87,8 +92,8 @@ fn ten_thousand_one_shots_keep_captures_through_a_collection_before_run() {
     );
     assert_eq!(ONE_SHOTS.with(std::cell::Cell::get), 10000);
     assert!(
-        perry_runtime::gc::copying_minor_cycles() > copies_before,
-        "queued captures must also survive copying collections",
+        perry_runtime::gc::testing::collections() > collections_before + 1,
+        "queued captures must also survive the collections allocation asks for",
     );
 }
 // These witnesses are intentionally UNRUN locally; the hosted runner owns Rust execution.
@@ -275,26 +280,14 @@ fn one_shot_short_gzip_errors_release_the_real_decoder_before_callback() {
     );
 }
 
-extern "C" fn copying_level(c: *const RawClosureHeader, _: JsThis) -> f64 {
-    let input = unsafe { perry_ffi::closure_capture_f64(c, 0) };
-    // Validation reads level synchronously once; the existing effective-level
-    // read is deferred until AFTER the input copy. It must not be repeated by
-    // the real engine's constructor.
-    let count = EVENTS.with(|v| {
-        let mut v = v.borrow_mut();
-        v.push("level".into());
-        v.len()
-    });
-    if count == 2 {
-        let input = bytes::pin(JsValue::from_bits(input.to_bits())).unwrap();
-        // This test owns the Buffer and no byte borrow is live.
-        // GC_STORE_AUDIT(POINTER_FREE): Writes one byte X into pinned Buffer byte payload; test owns Buffer and no byte borrow is live.
-        unsafe { input.as_mut_ptr().write(b'X') };
-    }
+extern "C" fn counted_level(_: *const RawClosureHeader, _: JsThis) -> f64 {
+    // Validation reads level synchronously once, and the job once more. It
+    // must not be repeated by the real engine's constructor.
+    EVENTS.with(|v| v.borrow_mut().push("level".into()));
     6.0
 }
 #[test]
-fn one_shot_copies_before_deferred_level_and_does_not_reread_original_getters() {
+fn one_shot_does_not_reread_original_getters() {
     let _agent = super::OwnAgent::enter();
     clear();
     let roots = TransientRootScope::enter();
@@ -302,10 +295,7 @@ fn one_shot_copies_before_deferred_level_and_does_not_reread_original_getters() 
     let opts = roots.root_nanbox(f64::from_bits(
         perry_ffi::alloc_null_proto_object(&[]).bits(),
     ));
-    let getter = roots.root_nanbox(closure(
-        perry_ffi::js_function_info!(copying_level, 0),
-        &[input.get()],
-    ));
+    let getter = roots.root_nanbox(closure(perry_ffi::js_function_info!(counted_level, 0), &[]));
     let key = roots.root_nanbox(string("level"));
     perry_runtime::object::js_object_define_accessor(
         opts.get(),
@@ -321,6 +311,71 @@ fn one_shot_copies_before_deferred_level_and_does_not_reread_original_getters() 
     assert_eq!(EVENTS.with(|v| v.borrow().len()), 1);
     pump();
     assert_eq!(EVENTS.with(|v| v.borrow().clone()), ["level", "level"]);
+}
+
+extern "C" fn throwing_level(_: *const RawClosureHeader, _: JsThis) -> f64 {
+    let reads = EVENTS.with(|v| {
+        v.borrow_mut().push("level".into());
+        v.borrow().len()
+    });
+    if reads > 1 {
+        perry_ffi::throw_program_value(73.0);
+    }
+    6.0
+}
+#[test]
+fn one_shot_frees_its_input_when_the_deferred_level_throws() {
+    let _agent = super::OwnAgent::enter();
+    clear();
+    let roots = TransientRootScope::enter();
+    let input = roots.root_nanbox(value_bytes(b"traced one-shot input"));
+    let pinned = || unsafe {
+        let owner = JsValue::from_bits(input.get().to_bits()).as_pointer::<u8>();
+        let header = owner
+            .sub(perry_runtime::gc::GC_HEADER_SIZE)
+            .cast::<perry_runtime::gc::GcHeader>();
+        (*header).gc_flags & perry_runtime::gc::GC_FLAG_PINNED != 0
+    };
+    let before = pinned();
+    let opts = roots.root_nanbox(f64::from_bits(
+        perry_ffi::alloc_null_proto_object(&[]).bits(),
+    ));
+    let getter = roots.root_nanbox(closure(
+        perry_ffi::js_function_info!(throwing_level, 0),
+        &[],
+    ));
+    let key = roots.root_nanbox(string("level"));
+    perry_runtime::object::js_object_define_accessor(
+        opts.get(),
+        key.get(),
+        getter.get(),
+        undefined(),
+    );
+    let event = roots.root_nanbox(string("uncaughtException"));
+    let listener = roots.root_nanbox(closure(
+        perry_ffi::js_function_info!(caught_one_shot, 1),
+        &[],
+    ));
+    perry_runtime::os::js_process_on(
+        event.get().to_bits() as i64,
+        listener.get().to_bits() as i64,
+    );
+    let cb = roots.root_nanbox(closure(
+        perry_ffi::js_function_info!(settled_one_shot, 2),
+        &[0.0],
+    ));
+    unsafe { queue_one_shot_callback(input.get(), opts.get(), cb.get(), Codec::Gzip) };
+    assert!(!before && pinned(), "the input is held from the call on");
+    pump();
+    perry_runtime::os::js_process_remove_listener(
+        event.get().to_bits() as i64,
+        listener.get().to_bits() as i64,
+    );
+    assert_eq!(
+        EVENTS.with(|v| v.borrow().clone()),
+        ["level", "level", "caught"]
+    );
+    assert!(!pinned());
 }
 
 unsafe extern "C" {
@@ -644,6 +699,10 @@ fn eleven_codecs_are_deferred_runtime_transforms_and_release_on_completion() {
     }
 }
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "the runtime counts copying collections in --profile dev only"
+)]
 fn real_gunzip_bomb_parks_on_pause_and_keeps_the_input_traced() {
     let Some(_isolated) =
         isolated_rss_guard("real_gunzip_bomb_parks_on_pause_and_keeps_the_input_traced")
@@ -653,7 +712,7 @@ fn real_gunzip_bomb_parks_on_pause_and_keeps_the_input_traced() {
     let _agent = super::OwnAgent::enter();
     clear();
     let _barriers = CompiledBarriers::new();
-    let copies_before = perry_runtime::gc::copying_minor_cycles();
+    let collections_before = perry_runtime::gc::testing::collections();
     let roots = TransientRootScope::enter();
     let opts = roots.root_nanbox(options());
     // Generated in a separate Node process. A 100 MB producer allocation
@@ -681,7 +740,7 @@ fn real_gunzip_bomb_parks_on_pause_and_keeps_the_input_traced() {
         "paused for fifty milliseconds"
     );
     // Collect while the unread compressed tail lives only in the stream.
-    perry_runtime::gc::js_gc_collect();
+    perry_runtime::gc::testing::collect_rooted_only(1);
     unsafe { method(owner.get(), "resume", &[]) };
     pump();
     let (count, valid, peak) = BOMB.with(std::cell::Cell::get);
@@ -702,10 +761,13 @@ fn real_gunzip_bomb_parks_on_pause_and_keeps_the_input_traced() {
     // the full-size TypeScript witness also measures a slow consumer's RSS.
     assert_eq!(native_bytes(owner.get()), 0);
     assert!(
-        perry_runtime::gc::copying_minor_cycles() > copies_before,
-        "copying minors actually ran"
+        perry_runtime::gc::testing::collections() > collections_before + 1,
+        "collections ran beside the forced one"
     );
-    eprintln!("Z2 bytes={count} baseline_rss={baseline} peak_rss={peak} rss_delta={} readable_peak={readable_peak} native_peak={native_peak}", peak.saturating_sub(baseline));
+    eprintln!(
+        "Z2 bytes={count} baseline_rss={baseline} peak_rss={peak} rss_delta={} readable_peak={readable_peak} native_peak={native_peak}",
+        peak.saturating_sub(baseline)
+    );
 }
 #[test]
 fn codec_handle_close_releases_payload_without_destroying_transform() {
@@ -948,6 +1010,8 @@ fn isolated_rss_guard(test: &str) -> Option<IsolatedRssDone> {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .env("__RUST_TEST_INVOKE", &name)
         .env(CHILD_ENV, &name)
+        // Sample released pages consistently across fast and slow runners.
+        .env("MIMALLOC_PURGE_DELAY", "0")
         .output()
         .expect("launch isolated zlib RSS witness");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -962,46 +1026,15 @@ fn isolated_rss_guard(test: &str) -> Option<IsolatedRssDone> {
     None
 }
 
-#[cfg(target_os = "macos")]
 fn rss() -> usize {
-    unsafe extern "C" {
-        fn mach_task_self() -> u32;
-        fn task_info(task: u32, flavor: u32, out: *mut u8, count: *mut u32) -> i32;
-    }
-    #[repr(C)]
-    struct MachTaskBasicInfo {
-        virtual_size: u64,
-        resident_size: u64,
-        resident_size_max: u64,
-        user_time: [u32; 2],
-        system_time: [u32; 2],
-        policy: i32,
-        suspend_count: i32,
-    }
-    const MACH_TASK_BASIC_INFO: u32 = 20;
-    let mut info = std::mem::MaybeUninit::<MachTaskBasicInfo>::zeroed();
-    let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / 4) as u32;
-    let ret = unsafe {
-        task_info(
-            mach_task_self(),
-            MACH_TASK_BASIC_INFO,
-            info.as_mut_ptr().cast(),
-            &mut count,
-        )
-    };
-    assert_eq!(ret, 0, "task_info(MACH_TASK_BASIC_INFO)");
-    unsafe { info.assume_init() }.resident_size as usize
-}
-#[cfg(not(target_os = "macos"))]
-fn rss() -> usize {
-    std::fs::read_to_string("/proc/self/statm")
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse::<usize>()
-        .unwrap()
-        * 4096
+    let usage = perry_runtime::process::js_process_memory_usage();
+    // SAFETY: usage is a live memoryUsage record from this agent.
+    let bytes = unsafe { perry_ffi::runtime_get(usage, b"rss") };
+    assert!(
+        bytes.is_finite() && bytes > 0.0,
+        "missing resident set size"
+    );
+    bytes as usize
 }
 #[test]
 #[ignore = "full Z8: 50,000 completions per codec plus 50,000 immediate destroys"]
@@ -1014,7 +1047,7 @@ fn fifty_thousand_churn_per_codec_releases_native_bytes_and_has_flat_rss() {
     let _agent = super::OwnAgent::enter();
     clear();
     let _barriers = CompiledBarriers::new();
-    let copies_before = perry_runtime::gc::copying_minor_cycles();
+    let collections_before = perry_runtime::gc::testing::collections();
     driver::PAYLOAD_COUNTS.with(|n| n.set((0, 0)));
     let roots = TransientRootScope::enter();
     let opts = roots.root_nanbox(options());
@@ -1064,9 +1097,12 @@ fn fifty_thousand_churn_per_codec_releases_native_bytes_and_has_flat_rss() {
                 }
                 pump();
                 assert_eq!(native_bytes(owner.get()), 0, "completion released {name}");
-                assert!(!OUTPUT.with(|v| v.borrow().is_empty()),
+                assert!(
+                    !OUTPUT.with(|v| v.borrow().is_empty()),
                     "consumed {name}, batch={batch} iteration={iteration} bytesWritten={} events={:?}",
-                    field(owner.get(), "bytesWritten"), EVENTS.with(|v| v.borrow().clone()));
+                    field(owner.get(), "bytesWritten"),
+                    EVENTS.with(|v| v.borrow().clone())
+                );
                 OUTPUT.with(|v| v.borrow_mut().clear());
                 EVENTS.with(|v| v.borrow_mut().clear());
             }
@@ -1108,8 +1144,8 @@ fn fifty_thousand_churn_per_codec_releases_native_bytes_and_has_flat_rss() {
         "RSS plateau exceeded 4 MiB: {samples:?}"
     );
     assert!(
-        perry_runtime::gc::copying_minor_cycles() > copies_before,
-        "copying minors actually ran"
+        perry_runtime::gc::testing::collections() > collections_before + 1,
+        "collections ran beside the forced one"
     );
     let expected = match selected.as_deref() {
         None => 600000,
@@ -1229,7 +1265,9 @@ fn mid_stream_destroy_churn_keeps_buffers_and_rss_flat() {
         .map(|(name, input)| (*name, input[..input.len().min(16 * 1024)].to_vec()))
         .collect();
     let mut samples = Vec::new();
-    for batch in 0..8 {
+    // The young arena grows until its first block can be reused, once, in
+    // batch 6 or before. The samples start behind that peak.
+    for batch in 0..14 {
         for _ in 0..40 {
             for (name, input) in &short {
                 clear();
@@ -1238,7 +1276,12 @@ fn mid_stream_destroy_churn_keeps_buffers_and_rss_flat() {
             }
         }
         perry_runtime::gc::js_gc_collect();
-        if batch >= 2 {
+        let (created, dropped) = driver::PAYLOAD_COUNTS.with(std::cell::Cell::get);
+        assert_eq!(
+            created, dropped,
+            "a destroyed payload survived batch {batch}"
+        );
+        if batch >= 8 {
             samples.push(rss());
         }
     }

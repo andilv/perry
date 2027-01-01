@@ -19,7 +19,7 @@
 //! inside a multi-byte sequence, so a WTF-8 payload (a lone surrogate) joins
 //! like any other string.
 
-use crate::string::{js_string_from_bytes, with_string_value_bytes, StringHeader};
+use crate::string::{StringHeader, js_string_from_bytes, with_string_value_bytes};
 
 /// Output buffers up to this size live on the stack.
 const STACK_OUT: usize = 512;
@@ -28,7 +28,7 @@ const STACK_OUT: usize = 512;
 /// `ERR_INVALID_ARG_TYPE`, in argument order.
 fn arg_len(value: f64) -> usize {
     with_string_value_bytes(value, |b| b.len())
-        .unwrap_or_else(|| super::throw_invalid_path_arg_type())
+        .unwrap_or_else(|| super::reject_operand(value, "path"))
 }
 
 /// Node's `normalizeString` for `/`, fed one segment at a time. `out[..len]`

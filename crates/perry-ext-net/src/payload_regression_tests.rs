@@ -67,6 +67,103 @@ fn observer(scope: &TransientRootScope, label: f64) -> f64 {
     p::boxed_addr(callback.get())
 }
 
+#[test]
+fn retired_write_entry_releases_its_callback_and_reuses_space_before_fifo_overlap() {
+    let _serial = crate::test_serial();
+    std::thread::spawn(|| {
+        let agent = perry_runtime::agent::enter_worker_agent();
+        let scope = TransientRootScope::enter();
+        let owner = scope.root_nanbox(net::new_socket(io::ROUTE, p::undefined()));
+        let state = scope.root_nanbox(socket::state(owner.get()));
+        let element = |array: f64, index| {
+            let ptr = perry_ffi::JsValue::from_bits(array.to_bits())
+                .as_pointer::<perry_ffi::ArrayHeader>();
+            // SAFETY: The rooted socket state holds the queue and its dense entries.
+            f64::from_bits(unsafe { perry_ffi::js_array_get(ptr, index) }.bits())
+        };
+        let head = || element(p::record_get(state.get(), "callbacks"), 0);
+        let first = scope.root_nanbox(observer(&scope, 5.0));
+        let second = scope.root_nanbox(observer(&scope, 6.0));
+        let a = net::write_callback(owner.get(), first.get());
+        let entry = scope.root_nanbox(head());
+        let take = |user| socket::take_callback(owner.get(), user).to_bits();
+        assert_eq!(take(a), first.get().to_bits());
+        assert_eq!(element(entry.get(), 1).to_bits(), p::undefined().to_bits());
+        socket::cancel_callbacks(owner.get(), state.get(), p::undefined());
+        let b = net::write_callback(owner.get(), second.get());
+        assert_eq!(head().to_bits(), entry.get().to_bits());
+        let c = net::write_callback(owner.get(), first.get());
+        assert!(a < b && b < c);
+        assert_eq!(take(a), p::undefined().to_bits());
+        assert_eq!(take(c), p::undefined().to_bits());
+        assert_eq!(take(b), second.get().to_bits());
+        assert_eq!(take(c), first.get().to_bits());
+        net::destroy(owner.get());
+        perry_runtime::promise::js_promise_run_microtasks();
+        SEEN.with(|seen| assert!(seen.borrow().is_empty()));
+        perry_runtime::agent::retire_agent(agent);
+    })
+    .join()
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_single_write_can_end_its_socket_from_the_success_callback() {
+    use std::os::fd::IntoRawFd;
+
+    unsafe extern "C" fn end_on_write(
+        closure: *const RawClosureHeader,
+        _: JsThis,
+        error: f64,
+    ) -> f64 {
+        let scope = TransientRootScope::enter();
+        let owner = scope.root_nanbox(unsafe { perry_ffi::closure_capture_f64(closure, 0) });
+        let success = perry_ffi::JsValue::from_bits(error.to_bits()).is_null();
+        SEEN.with(|seen| seen.borrow_mut().push(format!("write:{success}")));
+        let callback = scope.root_nanbox(observer(&scope, 5.0));
+        socket::end(owner.get(), p::undefined(), p::undefined(), callback.get());
+        p::undefined()
+    }
+
+    let _serial = crate::test_serial();
+    std::thread::spawn(|| {
+        let agent = perry_runtime::agent::enter_worker_agent();
+        let (stream, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let scope = TransientRootScope::enter();
+        let owner = scope.root_nanbox(socket::adopt_pipe(
+            p::undefined(),
+            stream.into_raw_fd() as f64,
+        ));
+        let finish = scope.root_nanbox(observer(&scope, 8.0));
+        socket::once(owner.get(), "finish", finish.get());
+        let chunk = scope.root_nanbox(events::string("payload"));
+        let callback = perry_ffi::alloc_closure(
+            perry_ffi::js_function_info!(end_on_write, 1; with_flags(perry_ffi::FN_BUILTIN)),
+            1,
+        );
+        unsafe { perry_ffi::set_closure_capture_f64(callback, 0, owner.get()) };
+        socket::write(
+            owner.get(),
+            chunk.get(),
+            p::undefined(),
+            p::boxed_addr(callback as i64),
+        );
+        assert!(SEEN.with(|seen| seen.borrow().is_empty()));
+        until(|| SEEN.with(|seen| seen.borrow().iter().any(|s| s == "finish")));
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"payload");
+        socket::destroy(owner.get(), p::undefined());
+        perry_runtime::promise::js_promise_run_microtasks();
+        SEEN.with(|seen| assert_eq!(*seen.borrow(), ["write:true", "end-one", "finish"]));
+        perry_runtime::agent::retire_agent(agent);
+    })
+    .join()
+    .unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn destroy_error_publishes_after_pending_callback_before_native_close() {
@@ -110,13 +207,7 @@ fn destroy_error_publishes_after_pending_callback_before_native_close() {
             if drain_before_ack {
                 perry_runtime::promise::microtasks::js_promise_run_microtasks_checkpoint();
                 SEEN.with(|seen| {
-                    assert_eq!(
-                        *seen.borrow(),
-                        [
-                            "write:error:Some(\"EINVAL\")",
-                            "2:EINVAL:actual write failure",
-                        ]
-                    )
+                    assert_eq!(*seen.borrow(), ["write", "2:EINVAL:actual write failure",])
                 });
             }
             until(|| SEEN.with(|seen| seen.borrow().last().is_some_and(|s| s == "close")));
@@ -124,11 +215,7 @@ fn destroy_error_publishes_after_pending_callback_before_native_close() {
             SEEN.with(|seen| {
                 assert_eq!(
                     *seen.borrow(),
-                    [
-                        "write:error:Some(\"EINVAL\")",
-                        "2:EINVAL:actual write failure",
-                        "close",
-                    ]
+                    ["write", "2:EINVAL:actual write failure", "close",]
                 )
             });
             drop(peer);
@@ -291,10 +378,12 @@ fn unopened_socket_refuses_native_bytes_and_queued_callbacks_error_once_before_c
         SEEN.with(|seen| seen.borrow_mut().clear());
         let scope = TransientRootScope::enter();
         let owner = scope.root_nanbox(net::new_socket(io::ROUTE, p::undefined()));
-        assert!(net::RootedSocket::new(owner.get())
-            .write(b"refused", 0)
-            .unwrap()
-            .is_err());
+        assert!(
+            net::RootedSocket::new(owner.get())
+                .write(b"refused", 0)
+                .unwrap()
+                .is_err()
+        );
         socket::once(owner.get(), "error", observer(&scope, 2.0));
         socket::once(owner.get(), "close", observer(&scope, 3.0));
         let chunk = scope.root_nanbox(events::string("refused"));
@@ -421,10 +510,12 @@ fn adopted_upgraded_stream_writes_on_the_callers_loop_and_refuses_a_foreign_cell
             .unwrap();
         }
         net::adopted(owner.get());
-        assert!(net::RootedSocket::new(owner.get())
-            .write(b"upgrade", 0)
-            .unwrap()
-            .is_ok());
+        assert!(
+            net::RootedSocket::new(owner.get())
+                .write(b"upgrade", 0)
+                .unwrap()
+                .is_ok()
+        );
         until(|| net::queued_bytes(owner.get()) == 0);
         let mut bytes = [0; 7];
         peer.read_exact(&mut bytes).unwrap();
@@ -586,12 +677,11 @@ fn tls_roundtrip_through_a_rooted_wrapper_and_its_native_parent() {
             include_bytes!("../../../tests/parity/node-suite/tls/fixtures/localhost-cert.pem");
         const KEY: &[u8] =
             include_bytes!("../../../tests/parity/node-suite/tls/fixtures/localhost-key.pem");
-        let certs = rustls_pemfile::certs(&mut std::io::Cursor::new(CERT))
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let certs = CertificateDer::pem_slice_iter(CERT)
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(KEY))
-            .unwrap()
-            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(KEY).unwrap();
         let config = std::sync::Arc::new(
             rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
                 rustls::crypto::ring::default_provider(),
@@ -654,10 +744,12 @@ fn tls_roundtrip_through_a_rooted_wrapper_and_its_native_parent() {
             0,
         ) as i64);
         socket::once(wrapper.get(), "data", p::boxed_addr(callback.get()));
-        assert!(net::RootedSocket::new(wrapper.get())
-            .write(b"encrypted", 0)
-            .unwrap()
-            .is_ok());
+        assert!(
+            net::RootedSocket::new(wrapper.get())
+                .write(b"encrypted", 0)
+                .unwrap()
+                .is_ok()
+        );
         let empty = scope.root_nanbox(events::string(""));
         assert_eq!(
             socket::write(wrapper.get(), empty.get(), p::undefined(), p::undefined()).to_bits(),
@@ -714,8 +806,11 @@ fn worker_retirement_releases_live_sockets_without_dispatching_their_js() {
             "the Worker must own real descriptors"
         );
         perry_runtime::agent::retire_agent(agent);
-        assert_eq!(fds(), baseline + 1,
-            "retirement must release its live socket and loop before the Worker returns; only the listener remains");
+        assert_eq!(
+            fds(),
+            baseline + 1,
+            "retirement must release its live socket and loop before the Worker returns; only the listener remains"
+        );
         SEEN.with(|seen| assert!(seen.borrow().is_empty(), "retirement cannot call JS"));
     });
     worker.join().unwrap();

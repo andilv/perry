@@ -10,7 +10,7 @@ use crate::object::layout_desc::{
     debug_assert_fixed_slots, keeps_fixed_slots, object_keeps_fixed_slots,
     perry_alloc_literal_layout, word_is_on_class_family,
 };
-use crate::object::shapes::shapes_last_key_rollback::{try_delete_named_step, NamedDelete};
+use crate::object::shapes::shapes_last_key_rollback::{NamedDelete, try_delete_named_step};
 
 /// The storage slot and slot word of each layout position of `obj`.
 unsafe fn slots(obj: *const ObjectHeader) -> Vec<(u32, u64)> {
@@ -57,7 +57,7 @@ unsafe fn assert_lanes_decline(obj: *mut ObjectHeader) {
         );
     }
     // Lane 3, the stable tombstone lane: admitted by the object's flag.
-    let gc = crate::gc::header_from_trusted_user_ptr(obj.cast()) as *mut crate::gc::GcHeader;
+    let gc = crate::gc::header_from_trusted_user_ptr(obj.cast()).cast_mut();
     let flags = (*gc)._reserved;
     (*gc)._reserved = flags | crate::gc::OBJ_FLAG_STABLE_TOMBSTONES;
     let short = crate::JSValue::try_short_string(b"b").expect("a short key");
@@ -207,5 +207,88 @@ fn a_layout_without_optional_keys_keeps_no_fixed_slots() {
         ));
         assert_eq!(js_object_get_field_by_name_f64(plain, key("dlane_b")), 2.0);
         assert_eq!(js_object_get_field_by_name_f64(plain, key("dlane_c")), 3.0);
+    }
+}
+
+/// The verifier's class test (`perry_wpfacts_is_class_object`) follows a
+/// literal family's object through a delete, a fill-last sibling and off the
+/// family, and refuses another class.
+#[test]
+fn the_fact_check_knows_a_literal_family_object_with_class_id_0() {
+    use crate::object::class_registry::declarations as classes;
+    const CLASS: u32 = 60_305;
+    /// Another class whose objects carry class id 0.
+    const OTHER: u32 = 60_307;
+    static OTHER_DECLARATION: classes::ClassDeclaration = classes::ClassDeclaration {
+        instance_layout: std::ptr::addr_of!(LITERAL_OPTIONAL),
+        ..classes::ClassDeclaration::native(&[])
+    };
+    use crate::wpfacts_check::perry_wpfacts_is_class_object;
+    crate::gc::initialize_runtime_fixture();
+    let _lock = crate::gc::global_side_table_test_lock();
+    let _no_move = crate::gc::GcSuppressScope::new();
+    unsafe {
+        let is = |obj: *mut ObjectHeader, class: u32| {
+            let value = f64::from_bits(crate::JSValue::pointer(obj.cast()).bits());
+            perry_wpfacts_is_class_object(value, class as i32)
+        };
+        classes::js_register_class_declaration(OTHER, &OTHER_DECLARATION);
+        let deleted = literal(CLASS);
+        js_object_set_field_by_name(deleted, H_B.string as _, 2.0);
+        assert_eq!((*deleted).class_id, 0);
+        assert_eq!((is(deleted, CLASS), is(deleted, CLASS + 1)), (1, 0));
+        assert_eq!(js_object_delete_field(deleted, H_B.string as _), 1);
+        assert_eq!((is(deleted, CLASS), is(deleted, CLASS + 1)), (1, 0));
+        assert_eq!(is(deleted, OTHER), 0);
+
+        let sibling = literal(CLASS);
+        for (key, value) in [(&H_D, 4.0), (&H_B, 2.0), (&H_A, 1.0), (&H_C, 3.0)] {
+            js_object_set_field_by_name(sibling, key.string as _, value);
+        }
+        assert_eq!((is(sibling, CLASS), is(sibling, CLASS + 1)), (1, 0));
+        assert_eq!(is(sibling, OTHER), 0);
+
+        // An object that names no class: any literal-family class, no other.
+        let plain = crate::object::js_object_alloc(0, 1);
+        assert_eq!((is(plain, CLASS), is(plain, CLASS + 1)), (1, 0));
+        assert_eq!(is(plain, OTHER), 1);
+        assert_eq!(perry_wpfacts_is_class_object(1.0, CLASS as i32), 0);
+    }
+}
+
+/// A record of a constant table whose class has a fixed layout is born on it,
+/// with its values in the first slots: a delete moves no other key.
+#[test]
+fn a_table_record_is_born_on_its_fixed_layout() {
+    use crate::array::literal_descriptor::{LiteralShape, js_value_from_literal_descriptor};
+    const CLASS: u32 = 60_307;
+    let scope = crate::gc::RuntimeHandleScope::new();
+    unsafe {
+        // Registers the class; the object itself is not used.
+        let _ = scope.root_raw_mut_ptr(literal(CLASS));
+        let shape = LiteralShape::on_layout(std::ptr::addr_of!(LITERAL_FAMILY), 2);
+        let mut bytes = vec![7, 0, 0, 0, 0];
+        for value in [1.0_f64, 2.0] {
+            bytes.push(0);
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let value = js_value_from_literal_descriptor(bytes.as_ptr(), bytes.len() as u32, &shape, 1);
+        let object = crate::JSValue::from_bits(value.to_bits()).as_pointer::<ObjectHeader>();
+        assert!(object_keeps_fixed_slots(object));
+        let born = slots(object);
+        let at = |list: &[(u32, u64)], slot: u32| list.iter().find(|s| s.0 == slot).unwrap().1;
+        assert_eq!(at(&born, 0), 1.0_f64.to_bits());
+        assert_eq!(at(&born, 1), 2.0_f64.to_bits());
+        assert!(
+            born.iter()
+                .all(|&(slot, word)| slot < 2 || word == crate::value::TAG_HOLE)
+        );
+        assert_eq!(
+            js_object_delete_field(object.cast_mut(), H_A.string as _),
+            1
+        );
+        let after = slots(object);
+        assert_eq!(at(&after, 0), crate::value::TAG_HOLE);
+        assert_eq!(at(&after, 1), 2.0_f64.to_bits());
     }
 }

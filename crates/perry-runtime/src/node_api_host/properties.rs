@@ -158,25 +158,11 @@ unsafe fn set_descriptor_bool(
     set_descriptor_field(env, descriptor_object, field, handle)
 }
 
-unsafe fn callback_value(
-    env: NapiEnv,
-    name: *const c_char,
-    callback: NapiCallback,
-    data: *mut c_void,
-) -> Result<NapiValue, NapiStatus> {
-    let mut value = std::ptr::null_mut();
-    let status = napi_create_function(env, name, NAPI_AUTO_LENGTH, callback, data, &mut value);
-    if status == NapiStatus::Ok {
-        Ok(value)
-    } else {
-        Err(status)
-    }
-}
-
 unsafe fn define_one(
     env: NapiEnv,
     target: NapiValue,
     descriptor: &NapiPropertyDescriptor,
+    class: Option<usize>,
 ) -> Result<(), NapiStatus> {
     let key = property_name_handle(env, descriptor)?;
     let mut descriptor_object = std::ptr::null_mut();
@@ -185,8 +171,20 @@ unsafe fn define_one(
         return Err(status);
     }
 
+    let function = |callback| {
+        super::functions::create_function(
+            env,
+            descriptor.utf8name,
+            NAPI_AUTO_LENGTH,
+            callback,
+            descriptor.data,
+        )
+    };
     if let Some(method) = descriptor.method {
-        let value = callback_value(env, descriptor.utf8name, Some(method), descriptor.data)?;
+        let (value, index) = function(Some(method))?;
+        if let Some(class) = class {
+            super::functions::bind_class(env, index, class);
+        }
         set_descriptor_field(env, descriptor_object, c"value", value)?;
         set_descriptor_bool(
             env,
@@ -204,11 +202,11 @@ unsafe fn define_one(
         )?;
     } else if descriptor.getter.is_some() || descriptor.setter.is_some() {
         if let Some(getter) = descriptor.getter {
-            let value = callback_value(env, descriptor.utf8name, Some(getter), descriptor.data)?;
+            let (value, _) = function(Some(getter))?;
             set_descriptor_field(env, descriptor_object, c"get", value)?;
         }
         if let Some(setter) = descriptor.setter {
-            let value = callback_value(env, descriptor.utf8name, Some(setter), descriptor.data)?;
+            let (value, _) = function(Some(setter))?;
             set_descriptor_field(env, descriptor_object, c"set", value)?;
         }
     } else {
@@ -248,7 +246,7 @@ unsafe fn define_one(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_define_properties(
+pub(crate) unsafe extern "C" fn napi_define_properties(
     env: NapiEnv,
     object: NapiValue,
     property_count: usize,
@@ -262,7 +260,7 @@ pub unsafe extern "C" fn napi_define_properties(
         Err(status) => return status,
     };
     for descriptor in &prepared {
-        if let Err(status) = define_one(env, object, &descriptor.raw) {
+        if let Err(status) = define_one(env, object, &descriptor.raw, None) {
             return status;
         }
     }
@@ -270,7 +268,7 @@ pub unsafe extern "C" fn napi_define_properties(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_define_class(
+pub(crate) unsafe extern "C" fn napi_define_class(
     env: NapiEnv,
     utf8name: *const c_char,
     length: usize,
@@ -291,18 +289,12 @@ pub unsafe extern "C" fn napi_define_class(
         Ok(prepared) => prepared,
         Err(status) => return status,
     };
-    let mut constructor_value = std::ptr::null_mut();
-    let status = napi_create_function(
-        env,
-        utf8name,
-        length,
-        constructor,
-        data,
-        &mut constructor_value,
-    );
-    if status != NapiStatus::Ok {
-        return status;
-    }
+    let (constructor_value, class) =
+        match super::functions::create_function(env, utf8name, length, constructor, data) {
+            Ok(created) => created,
+            Err(status) => return status,
+        };
+    super::functions::bind_class(env, class, class);
     let mut prototype = std::ptr::null_mut();
     let status = napi_create_object(env, &mut prototype);
     if status != NapiStatus::Ok {
@@ -318,12 +310,12 @@ pub unsafe extern "C" fn napi_define_class(
         return status;
     }
     for descriptor in &prepared {
-        let target = if descriptor.raw.attributes & NAPI_STATIC != 0 {
-            constructor_value
+        let (target, class) = if descriptor.raw.attributes & NAPI_STATIC != 0 {
+            (constructor_value, None)
         } else {
-            prototype
+            (prototype, Some(class))
         };
-        if let Err(status) = define_one(env, target, &descriptor.raw) {
+        if let Err(status) = define_one(env, target, &descriptor.raw, class) {
             return status;
         }
     }
@@ -393,7 +385,7 @@ unsafe fn descriptor_matches_filter(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_all_property_names(
+pub(crate) unsafe extern "C" fn napi_get_all_property_names(
     env: NapiEnv,
     object: NapiValue,
     key_mode: NapiKeyCollectionMode,
@@ -514,7 +506,7 @@ pub unsafe extern "C" fn napi_get_all_property_names(
             output_index = match output_index.checked_add(1) {
                 Some(index) => index,
                 None => {
-                    return set_status(env, NapiStatus::GenericFailure, "too many property names")
+                    return set_status(env, NapiStatus::GenericFailure, "too many property names");
                 }
             };
         }

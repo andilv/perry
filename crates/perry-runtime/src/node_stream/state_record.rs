@@ -64,7 +64,21 @@ stream_slots! {
     /// A Transform (direct, subclass, PassThrough, or a native-payload family).
     TransformFlag,
     ReadableSourceIterator,
+    /// What `return()` of the source gave to `destroy()`, until node would
+    /// emit 'close'.
+    SourceReturn,
+    /// The record of the last iterator that read the source.
+    SourceRead,
+    /// `true` once an iterator takes the buffer of the stream with `read()`: 'end'
+    /// then waits for a tick, behind the last chunk. It stays when the iterator
+    /// leaves, because that tick is what node gives every stream.
+    LoopReadsBuffer,
+    /// `true` once a call of an iterator of the stream was queued behind another.
+    IteratorCallsQueued,
     ReadableError,
+    /// The error `destroy(err)` was given, until 'error' is emitted: `errored`
+    /// reads it, and whoever waits for the event does not see it yet.
+    DestroyError,
     ReadableSignal,
     ReadableRead,
     ReadableReadInvoked,
@@ -76,6 +90,9 @@ stream_slots! {
     ReadableFlowScheduled,
     ReadableDefaultReadError,
     ReadableObjectMode,
+    /// `true` once node's IncomingMessage constructor ran on the stream: no
+    /// change to its keys, class or prototype takes that away.
+    HttpIncoming,
     /// HTTP response JS state, traced with the payload and native alias.
     HttpResponseState,
     ReadablePending,
@@ -91,15 +108,25 @@ stream_slots! {
     Ended,
     Disturbed,
     PipeNoEnd,
+    /// The 'drain' listeners of the pipes, each of which says whether its
+    /// destination is full.
+    PipeDrainListeners,
+    /// `true` when the first pipe came before any 'data' listener.
+    PipesBeforeData,
     PipeEndPending,
     AutoDestroy,
     EmitClose,
     PipelineCallbackDone,
     ReadableLivePush,
     CloseEmitted,
+    /// `destroy()` queued the 'close', and jobs that node runs before it can
+    /// still give the stream another readable state.
+    CloseScheduled,
     Construct,
     ConstructEvent,
     ConstructPending,
+    /// A `destroy()` that waits for `_construct` to call back.
+    DestroyWaits,
     Destroy,
     WritableWrite,
     WritableWritev,
@@ -118,8 +145,12 @@ stream_slots! {
     WritableWriteCallback,
     WritableWriting,
     WritableSync,
+    /// The job that follows writes without a callback is queued.
+    AfterWriteQueued,
     WritableBufferProcessing,
     WritableCustomSink,
+    /// The id of the file state behind a stream of `node:fs`.
+    FileStreamId,
     DuplexPairPeer,
     TransformCallback,
     TransformFlush,
@@ -127,9 +158,6 @@ stream_slots! {
     TransformFinishing,
     /// `end()` ran on a Transform with writes still in flight (node's `ending`).
     TransformEndPending,
-    /// A Transform's held write completion (node's `kCallback`).
-    ComposePriming,
-    ComposePendingError,
     /// A LazyTransform's constructor options, until its first stream use.
     NativeStreamOptions,
     NativeOp,
@@ -144,26 +172,55 @@ stream_slots! {
     NativeParked,
     NativeScheduled,
     NativeRunning,
+    /// The `_readableState` object whose flags the record holds.
+    HeldReadableState,
+    /// Where a stream of a program's class has that object:
+    /// `(layout word << 16) | slot`.
+    HeldReadableStatePlace,
+    /// [`ReadableSide`] of a stream with a writable side, while the state its
+    /// readable side was given differs from the flags both sides share.
+    ReadableSideFlags,
+    ReadableSideError,
+    ReadableSideDestroyError,
+}
+
+/// The live ordinary object `value` names: `object_receiver` for a boxed value,
+/// whose tag alone proves the header.
+#[inline(always)]
+fn boxed_object(value: f64) -> Option<*mut ObjectHeader> {
+    let bits = value.to_bits();
+    let header = crate::value::addr_class::pointer_value_header(bits)?;
+    (crate::gc_type_is_object!(header.obj_type)
+        && header.gc_flags & crate::gc::GC_FLAG_FORWARDED == 0)
+        .then_some((bits & crate::value::POINTER_MASK) as *mut ObjectHeader)
 }
 
 /// `stream`'s record, when it has one. Never allocates.
 #[inline]
 fn record_of(stream: f64) -> Option<*mut ArrayHeader> {
-    let obj = crate::object::field_get_set::runtime_read_site::object_receiver(stream)?;
+    let obj = boxed_object(stream)?;
     // SAFETY: a live ordinary object (checked above).
-    // A1_UNPROVEN: record-first: stream object layout word (kind-A/B question for S0f).
-    let meta = unsafe { crate::meta_read!(crate::meta_obj_runtime_born!(obj as *mut _)) };
-    if meta.is_null() {
-        return None;
+    unsafe { record_of_object(obj) }
+}
+
+/// # Safety
+/// `obj` is a live ordinary object.
+#[inline(always)]
+unsafe fn record_of_object(obj: *mut ObjectHeader) -> Option<*mut ArrayHeader> {
+    unsafe {
+        // A1_UNPROVEN: record-first: stream object layout word (kind-A/B question for S0f).
+        let meta = crate::meta_read!(crate::meta_obj_runtime_born!(obj as *mut _));
+        if meta.is_null() {
+            return None;
+        }
+        record_in_word((*meta).native_state)
     }
-    // SAFETY: the meta record of a live object.
-    record_in_word(unsafe { (*meta).native_state })
 }
 
 /// The record a `native_state` word names, when it names one.
-#[inline]
+#[inline(always)]
 fn record_in_word(word: u64) -> Option<*mut ArrayHeader> {
-    is_stream_record_word(word).then(|| (word & crate::value::POINTER_MASK) as *mut ArrayHeader)
+    is_stream_record_word(word).then_some((word & crate::value::POINTER_MASK) as *mut ArrayHeader)
 }
 
 /// Is `word` (an `ObjectMeta.native_state`) the fixed-size stream record?
@@ -279,7 +336,18 @@ impl StateData {
 
 /// `stream`'s own `_readableState` / `_writableState` object, read from its
 /// layout.
+#[inline]
 fn state_data_object(stream: f64, readable: bool) -> Option<*mut ObjectHeader> {
+    // SAFETY: a live ordinary object.
+    unsafe { state_object_of(boxed_object(stream)?, readable) }
+}
+
+/// [`state_data_object`] of a stream that is known to be an object.
+///
+/// # Safety
+/// `object` is a live ordinary object.
+#[inline]
+unsafe fn state_object_of(object: *mut ObjectHeader, readable: bool) -> Option<*mut ObjectHeader> {
     #[inline(always)]
     fn own(
         object: *mut ObjectHeader,
@@ -287,7 +355,6 @@ fn state_data_object(stream: f64, readable: bool) -> Option<*mut ObjectHeader> {
     ) -> Option<f64> {
         unsafe { side.read_own(object) }
     }
-    let object = crate::object::field_get_set::runtime_read_site::object_receiver(stream)?;
     // A stream born on its instance layout holds the state at a fixed slot.
     // SAFETY: a live ordinary object (checked above).
     if let Some(slot) =
@@ -302,16 +369,14 @@ fn state_data_object(stream: f64, readable: bool) -> Option<*mut ObjectHeader> {
         if bits == crate::value::TAG_HOLE {
             return None;
         }
-        return crate::object::field_get_set::runtime_read_site::object_receiver(f64::from_bits(
-            bits,
-        ));
+        return boxed_object(f64::from_bits(bits));
     }
     let value = if readable {
         own(object, crate::runtime_state_key!(b"_readableState"))
     } else {
         own(object, crate::runtime_state_key!(b"_writableState"))
     }?;
-    crate::object::field_get_set::runtime_read_site::object_receiver(value)
+    boxed_object(value)
 }
 
 /// The value in `slot`, `None` when absent (`undefined`) or when `stream`
@@ -320,6 +385,143 @@ fn state_data_object(stream: f64, readable: bool) -> Option<*mut ObjectHeader> {
 #[inline(never)]
 pub(crate) fn read_slot(stream: f64, slot: Slot) -> Option<f64> {
     record_word(stream, slot as usize)
+}
+
+/// Snapshot private words under one record check. An ordinary state Get
+/// can reenter JS, so callers take a new snapshot after any such access.
+#[inline]
+pub(super) fn read_slots<const N: usize>(stream: f64, slots: [Slot; N]) -> [f64; N] {
+    let Some(record) = record_of(stream) else {
+        return [f64::from_bits(TAG_UNDEFINED); N];
+    };
+    // SAFETY: every Slot is inside the checked record; no call can move it.
+    unsafe {
+        let words = crate::array::array_elements_ptr(record);
+        slots.map(|slot| f64::from_bits(*words.add(slot as usize)))
+    }
+}
+
+/// One look at the state of a stream, for one step of a flow. Good until the
+/// next call that can collect or run code of the program: a step takes a new
+/// one after such a call.
+#[derive(Clone, Copy)]
+pub(super) struct Look {
+    object: *mut ObjectHeader,
+    words: *mut u64,
+}
+
+impl Look {
+    #[inline(always)]
+    pub(super) fn at(stream: f64) -> Option<Look> {
+        let object = boxed_object(stream)?;
+        // SAFETY: a live ordinary object, and its live record.
+        unsafe {
+            let record = record_of_object(object)?;
+            let flags = (*crate::gc::header_from_trusted_user_ptr(record.cast()))._reserved;
+            (flags & NOTED_LAYOUT == 0).then(|| Look {
+                object,
+                words: crate::array::array_elements_ptr(record),
+            })
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn bits(self, slot: Slot) -> u64 {
+        // SAFETY: a Slot is inside the record's fixed span.
+        unsafe { *self.words.add(slot as usize) }
+    }
+
+    #[inline(always)]
+    pub(super) fn given(self, slot: Slot) -> bool {
+        self.bits(slot) != TAG_UNDEFINED
+    }
+
+    #[inline(always)]
+    pub(super) fn on(self, slot: Slot) -> bool {
+        let bits = self.bits(slot);
+        bits == TAG_TRUE
+            || !matches!(bits, TAG_FALSE | TAG_UNDEFINED | TAG_NULL)
+                && crate::value::js_is_truthy(f64::from_bits(bits)) != 0
+    }
+
+    /// Store `true`, `false` or `undefined`.
+    #[inline(always)]
+    pub(super) fn flag(self, slot: Slot, bits: u64) {
+        debug_assert!(is_flag_value(f64::from_bits(bits)));
+        // SAFETY: as in `store`: the record's layout claims nothing.
+        unsafe {
+            let word = self.words.add(slot as usize);
+            crate::gc::satb_pre_store(word);
+            // GC_STORE_AUDIT(POINTER_FREE): a flag is no heap edge.
+            *word = bits;
+        }
+    }
+
+    /// The public data of one side, when its state object is on its birth shape
+    /// and writable.
+    #[inline(always)]
+    pub(super) fn data(self, readable: bool) -> Option<Data> {
+        use crate::object::runtime_layouts::{READABLE_STATE, WRITABLE_STATE};
+        let word = if readable {
+            READABLE_STATE::WORD
+        } else {
+            WRITABLE_STATE::WORD
+        };
+        // SAFETY: a live ordinary object; the layout's slots are inline.
+        unsafe {
+            let state = state_object_of(self.object, readable)?;
+            let header = crate::gc::header_from_trusted_user_ptr(state.cast());
+            let meta = crate::meta_read!(crate::meta_obj_runtime_born!(state));
+            ((*state).parent_class_id == word
+                && (*header)._reserved & crate::gc::OBJ_FLAG_FROZEN == 0
+                && (meta.is_null()
+                    || (*meta).flags & crate::object::OBJECT_META_FLAG_IS_PROTOTYPE == 0))
+                .then(|| Data {
+                    slots: crate::meta_slots_of!(crate::meta_obj_runtime_born!(state)),
+                })
+        }
+    }
+}
+
+/// See [`Look::data`]; good for as long as its look.
+#[derive(Clone, Copy)]
+pub(super) struct Data {
+    slots: *mut u64,
+}
+
+impl Data {
+    #[inline(always)]
+    pub(super) fn bits(self, data: StateData) -> u64 {
+        // SAFETY: a slot of the birth shape, which has them inline.
+        unsafe { *self.slots.add(super::state_view::data_slot(data)) }
+    }
+
+    /// The datum, when it is a plain number.
+    #[inline(always)]
+    pub(super) fn number(self, data: StateData) -> Option<f64> {
+        let value = f64::from_bits(self.bits(data));
+        (!value.is_nan()).then_some(value)
+    }
+
+    /// Store a plain number over the datum.
+    #[inline(always)]
+    pub(super) fn set_number(self, data: StateData, value: f64) {
+        debug_assert!(!value.is_nan());
+        // SAFETY: as above. The layout is `untyped`: every slot holds any
+        // value as its bits.
+        unsafe {
+            let slot = self.slots.add(super::state_view::data_slot(data));
+            crate::gc::satb_pre_store(slot);
+            // GC_STORE_AUDIT(POINTER_FREE): a number is no heap edge.
+            *slot = value.to_bits();
+        }
+    }
+}
+
+/// Whether the slots of `stream` keep what is written to them.
+#[inline]
+pub(super) fn has_record(stream: f64) -> bool {
+    record_of(stream).is_some()
 }
 
 #[inline]
@@ -353,15 +555,41 @@ fn state_data_get(state: *mut ObjectHeader, data: StateData) -> f64 {
     unsafe { data.field().read_object(state) }
 }
 
+/// `_readableState.sync` is what node's prototype has, not what a program set:
+/// nobody added a key to the state object or wrote to its prototype.
+pub(super) fn state_has_no_sync(stream: f64) -> bool {
+    state_data_object(stream, true).is_some_and(super::state_view::is_sealed_readable_state)
+}
+
 /// Store the public datum `data`: an ordinary Set on the published state
 /// object, else its record word.
 pub(crate) fn write_state_data(stream: f64, data: StateData, value: f64) {
     if let Some(state) = state_data_object(stream, data.readable()) {
+        if super::state_view::write_birth_data(state, data, value) {
+            return;
+        }
         data.field().write_value(box_pointer(state.cast()), value);
         return;
     }
     write_record(stream, data.record_index(), value);
 }
+
+/// `true`, `false`, `null` and `undefined`, which are most of what is stored.
+#[inline(always)]
+fn is_flag_value(value: f64) -> bool {
+    matches!(
+        value.to_bits(),
+        TAG_TRUE | TAG_FALSE | TAG_NULL | TAG_UNDEFINED
+    )
+}
+
+/// What a record's header can claim about its slots that a stored flag would
+/// make false. [`allocate_record`] claims nothing, so every slot is traced.
+const NOTED_LAYOUT: u16 = crate::gc::GC_LAYOUT_STATE_MASK
+    | crate::gc::GC_LAYOUT_ALL_POINTERS
+    | crate::gc::GC_ARRAY_ELEMENT_SHAPE
+    | crate::gc::GC_ARRAY_RAW_F64_LAYOUT
+    | crate::gc::GC_ARRAY_RAW_F64_HOLES;
 
 #[inline(never)]
 fn store(record: *mut ArrayHeader, slot: usize, value: f64) {
@@ -378,6 +606,14 @@ fn store(record: *mut ArrayHeader, slot: usize, value: f64) {
     // between record_of/ensure_record and the live header flag read.
     unsafe {
         let flags = (*crate::gc::header_from_trusted_user_ptr(record.cast()))._reserved;
+        if is_flag_value(value) && flags & NOTED_LAYOUT == 0 {
+            let word = crate::array::array_elements_ptr(record).add(slot);
+            crate::gc::satb_pre_store(word as *const u64);
+            // GC_STORE_AUDIT(POINTER_FREE): a flag is no heap edge, and the
+            // record's layout claims nothing about its slots.
+            *word = value.to_bits();
+            return;
+        }
         crate::array::store_array_slot_resolved(record, slot, value, flags);
     };
 }
@@ -414,6 +650,11 @@ fn write_record(stream: f64, slot: usize, value: f64) {
 
 /// Constructor normalization fills one already-owned record through its
 /// slots, without re-resolving the receiver for every field.
+///
+/// Every stream constructor runs this or [`create_incoming_record`]. Never
+/// inlined: the byte-cell births check finds the natives that make a stream by
+/// their call of the two (`scripts/gc_call_effects/byte_cell_births.txt`).
+#[inline(never)]
 pub(crate) fn initialize_slots(stream: f64, slots: &[(Slot, f64)], data: &[(StateData, f64)]) {
     let Some(record) = record_of(stream) else {
         return;
@@ -450,6 +691,424 @@ pub(crate) fn initialize_slots(stream: f64, slots: &[(Slot, f64)], data: &[(Stat
     }
 }
 
+/// The private words of the state node keeps in `_readableState`. A queued
+/// tick is not one of them: it runs for the stream it was queued for.
+const READABLE_STATE_SLOTS: [Slot; 14] = [
+    Slot::ReadableFlowing,
+    Slot::ReadableReadInvoked,
+    Slot::Readable,
+    Slot::ReadableEnded,
+    Slot::ReadableEncoding,
+    Slot::ReadableObjectMode,
+    Slot::ReadablePending,
+    Slot::ReadableBase64Remainder,
+    Slot::ReadableUtf8Remainder,
+    Slot::ReadableLivePush,
+    Slot::ReadableAborted,
+    Slot::Ended,
+    Slot::EndEmitted,
+    Slot::Disturbed,
+];
+
+/// What `destroy()` leaves in the state of the readable side. A stream with a
+/// writable side has one such set for both sides, as node keeps the two in
+/// step, until its readable side is given the state of another stream.
+#[derive(Clone, Copy)]
+struct ReadableSide {
+    /// [`SIDE_DESTROYED`] and the two after it.
+    flags: u64,
+    /// The bits of the emitted error and of the one given to `destroy()`.
+    errors: [u64; 2],
+}
+
+const SIDE_DIFFERS: u64 = 1;
+const SIDE_DESTROYED: u64 = 2;
+const SIDE_CLOSED: u64 = 4;
+const SIDE_CLOSE_EMITTED: u64 = 8;
+/// `emitClose: false`.
+const SIDE_KEEPS_CLOSE: u64 = 16;
+
+/// `flag`, one of those `destroy()` sets, on the readable side of the stream
+/// whose record has `shared` for it and `side` in `ReadableSideFlags`.
+#[inline]
+pub(super) fn side_has(flag: Slot, shared: f64, side: f64) -> bool {
+    if side.to_bits() == TAG_UNDEFINED {
+        // The flag of nearly every live stream, asked for each chunk.
+        return shared.to_bits() != TAG_FALSE && crate::value::js_is_truthy(shared) != 0;
+    }
+    let bit = match flag {
+        Slot::Closed => SIDE_CLOSED,
+        Slot::CloseEmitted => SIDE_CLOSE_EMITTED,
+        _ => SIDE_DESTROYED,
+    };
+    side as u64 & bit != 0
+}
+
+/// [`side_has`] for a stream whose record was not read yet.
+#[inline]
+pub(super) fn readable_side_flag(stream: f64, flag: Slot) -> bool {
+    let [shared, side] = read_slots(stream, [flag, Slot::ReadableSideFlags]);
+    side_has(flag, shared, side)
+}
+
+/// The error the readable side emitted, and the one given to `destroy()`.
+#[inline]
+pub(super) fn readable_side_errors(stream: f64) -> [Option<f64>; 2] {
+    let [side, emitted, given] = read_slots(
+        stream,
+        [
+            Slot::ReadableSideFlags,
+            Slot::ReadableError,
+            Slot::DestroyError,
+        ],
+    );
+    let errors = if side.to_bits() == TAG_UNDEFINED {
+        [emitted, given]
+    } else {
+        read_slots(
+            stream,
+            [Slot::ReadableSideError, Slot::ReadableSideDestroyError],
+        )
+    };
+    errors.map(|err| (err.to_bits() != TAG_UNDEFINED).then_some(err))
+}
+
+/// The readable side of `stream` was given a state with other flags than those
+/// of the writable side.
+#[inline]
+pub(super) fn sides_differ(stream: f64) -> bool {
+    read_slot(stream, Slot::ReadableSideFlags).is_some()
+}
+
+/// The state given to the readable side wants 'close': one side is enough.
+pub(super) fn given_state_emits_close(stream: f64) -> bool {
+    sides_differ(stream) && readable_side(stream).flags & SIDE_KEEPS_CLOSE == 0
+}
+
+/// `stream` was destroyed, but its readable side has a state that was not.
+#[inline]
+pub(super) fn readable_side_renewed(stream: f64) -> bool {
+    writable_destroyed(stream) && !readable_side_flag(stream, Slot::Destroyed)
+}
+
+/// Such a stream before its queued 'close', or [`reads_after_close`]: node's
+/// loop reads what is buffered and is done.
+pub(super) fn loop_reads_the_rest(stream: f64) -> bool {
+    reads_after_close(stream)
+        || has_truthy_hidden(stream, Slot::CloseScheduled) && readable_side_renewed(stream)
+}
+
+/// Set `flag` of a readable side that has its own.
+fn set_side_flag(stream: f64, flag: u64, on: bool) {
+    let Some(side) = read_slot(stream, Slot::ReadableSideFlags) else {
+        return;
+    };
+    let side = side as u64;
+    let side = if on { side | flag } else { side & !flag };
+    write_slot(stream, Slot::ReadableSideFlags, side as f64);
+}
+
+/// The readable side follows `Slot::Destroyed`.
+pub(super) fn set_side_destroyed(stream: f64, destroyed: bool) {
+    set_side_flag(stream, SIDE_DESTROYED, destroyed);
+}
+
+/// `_readableState.destroyed = on`: the writable side keeps its own flag.
+pub(super) fn set_state_destroyed(stream: f64, on: bool) {
+    let mut side = readable_side(stream);
+    side.flags = side.flags & !SIDE_DESTROYED | if on { SIDE_DESTROYED } else { 0 };
+    set_readable_side(stream, side);
+}
+
+/// `_destroy` called back, with `err` if it failed: node's `onDestroy` notes
+/// that in the state the stream has now.
+pub(super) fn note_destroy_done(stream: f64, err: f64) {
+    follow_replaced_state(stream);
+    if sides_differ(stream) {
+        set_side_flag(stream, SIDE_CLOSED, true);
+    }
+    if crate::value::js_is_truthy(err) != 0 {
+        note_destroy_error(stream, err);
+    }
+}
+
+/// 'close' was emitted, but the readable side has a state that is not
+/// destroyed. node's `read()` hands its chunks out, without 'data' and 'end'.
+/// The 'close' of a request can come before the new data is read.
+#[inline]
+pub(super) fn reads_after_close(stream: f64) -> bool {
+    let [emitted, destroyed, side] = read_slots(
+        stream,
+        [Slot::CloseEmitted, Slot::Destroyed, Slot::ReadableSideFlags],
+    );
+    side_has(Slot::CloseEmitted, emitted, side)
+        && !side_has(Slot::Destroyed, destroyed, side)
+        && !super::http_incoming::is_incoming_message(stream)
+}
+
+/// The destruction of `stream` got as far as `flag`. A side given to it since
+/// was not destroyed, but 'close' is emitted for it too.
+pub(super) fn note_side_closed(stream: f64, flag: Slot) {
+    if flag == Slot::CloseEmitted || stream_destroyed(stream) {
+        let bit = if flag == Slot::Closed {
+            SIDE_CLOSED
+        } else {
+            SIDE_CLOSE_EMITTED
+        };
+        set_side_flag(stream, bit, true);
+    }
+}
+
+/// node's `destroy(err)`: each side keeps the first error it was given.
+pub(super) fn note_destroy_error(stream: f64, err: f64) {
+    if writable_errored_value(stream).is_none() {
+        write_slot(stream, Slot::DestroyError, err);
+    }
+    if read_slot(stream, Slot::ReadableSideFlags).is_some() && errored_value(stream).is_none() {
+        write_slot(stream, Slot::ReadableSideDestroyError, err);
+    }
+}
+
+/// 'error' is emitted with `err`: for a readable side with an own error, that
+/// one. A side given to the stream since `destroy()` did not fail.
+pub(super) fn note_side_error_emitted(stream: f64, err: f64) {
+    if stream_destroyed(stream) {
+        note_destroy_error(stream, err);
+    }
+    if let Some(err) = read_slot(stream, Slot::ReadableSideDestroyError) {
+        write_slot(stream, Slot::ReadableSideError, err);
+    }
+}
+
+/// Both sides of `stream` have the same flags again.
+pub(super) fn join_sides(stream: f64) {
+    let undefined = f64::from_bits(TAG_UNDEFINED);
+    for slot in [
+        Slot::ReadableSideFlags,
+        Slot::ReadableSideError,
+        Slot::ReadableSideDestroyError,
+    ] {
+        write_slot(stream, slot, undefined);
+    }
+}
+
+fn shared_side(stream: f64) -> ReadableSide {
+    let bits = |slot| read_slot(stream, slot).map_or(TAG_UNDEFINED, f64::to_bits);
+    let flag = |slot, flag| {
+        if has_truthy_hidden(stream, slot) {
+            flag
+        } else {
+            0
+        }
+    };
+    ReadableSide {
+        flags: flag(Slot::Destroyed, SIDE_DESTROYED)
+            | flag(Slot::Closed, SIDE_CLOSED)
+            | flag(Slot::CloseEmitted, SIDE_CLOSE_EMITTED)
+            | if read_slot(stream, Slot::EmitClose).is_some_and(|v| v.to_bits() == TAG_FALSE) {
+                SIDE_KEEPS_CLOSE
+            } else {
+                0
+            },
+        errors: [bits(Slot::ReadableError), bits(Slot::DestroyError)],
+    }
+}
+
+fn readable_side(stream: f64) -> ReadableSide {
+    match read_slot(stream, Slot::ReadableSideFlags) {
+        None => shared_side(stream),
+        Some(flags) => {
+            let bits = |slot| read_slot(stream, slot).map_or(TAG_UNDEFINED, f64::to_bits);
+            ReadableSide {
+                flags: flags as u64 & !SIDE_DIFFERS,
+                errors: [
+                    bits(Slot::ReadableSideError),
+                    bits(Slot::ReadableSideDestroyError),
+                ],
+            }
+        }
+    }
+}
+
+fn set_readable_side(stream: f64, side: ReadableSide) {
+    let [error, destroy_error] = side.errors.map(f64::from_bits);
+    if read_slot(stream, Slot::WritableFlag).is_none() {
+        let flag = |flag| {
+            f64::from_bits(if side.flags & flag != 0 {
+                TAG_TRUE
+            } else {
+                TAG_FALSE
+            })
+        };
+        write_slot(stream, Slot::Destroyed, flag(SIDE_DESTROYED));
+        write_slot(stream, Slot::Closed, flag(SIDE_CLOSED));
+        write_slot(stream, Slot::CloseEmitted, flag(SIDE_CLOSE_EMITTED));
+        let emits = if side.flags & SIDE_KEEPS_CLOSE == 0 {
+            TAG_TRUE
+        } else {
+            TAG_FALSE
+        };
+        write_slot(stream, Slot::EmitClose, f64::from_bits(emits));
+        write_slot(stream, Slot::ReadableError, error);
+        write_slot(stream, Slot::DestroyError, destroy_error);
+        return;
+    }
+    let shared = shared_side(stream);
+    if (side.flags, side.errors) == (shared.flags, shared.errors) {
+        join_sides(stream);
+        return;
+    }
+    let flags = (side.flags | SIDE_DIFFERS) as f64;
+    write_slot(stream, Slot::ReadableSideFlags, flags);
+    write_slot(stream, Slot::ReadableSideError, error);
+    write_slot(stream, Slot::ReadableSideDestroyError, destroy_error);
+}
+
+/// The `_readableState` whose flags are in the record of `stream`.
+pub(super) fn held_readable_state(stream: f64) -> f64 {
+    read_slots(stream, [Slot::HeldReadableState])[0]
+}
+
+/// Name the `_readableState` made for `stream` in its record.
+pub(super) fn hold_readable_state(stream: f64, state: f64) {
+    write_slot(stream, Slot::HeldReadableState, state);
+}
+
+/// A program can give a stream the `_readableState` of another one (Next puts
+/// a buffered copy of a request's body back this way), swap two, or put one
+/// back. In node the flags are in the state object. Here each state's flags
+/// are in the record of one stream, its owner, so the first use of a stream
+/// that has another state now exchanges the flags with that state's owner.
+/// Allocates nothing. Answers whether an exchange took place.
+#[inline]
+pub(crate) fn follow_replaced_state(stream: f64) -> bool {
+    let Some(object) = crate::object::field_get_set::runtime_read_site::object_receiver(stream)
+    else {
+        return false;
+    };
+    // SAFETY: a live ordinary object (checked above), its record, and no call
+    // that can move either.
+    unsafe {
+        let Some(record) = record_of_object(object) else {
+            return false;
+        };
+        let words = crate::array::array_elements_ptr(record);
+        let word = |slot: Slot| *words.add(slot as usize);
+        if word(Slot::ReadableFlag) == crate::value::TAG_UNDEFINED {
+            return false;
+        }
+        // The same layout has the property at the same slot.
+        let place = f64::from_bits(word(Slot::HeldReadableStatePlace)) as u64;
+        let slot = if place >> 16 == u64::from((*object).parent_class_id) {
+            place as usize & 0xffff
+        } else if let Some(slot) =
+            super::constructors::instance_birth::state_object_slot(object, true)
+        {
+            slot as usize
+        } else {
+            return look_for_replaced_state(stream, object);
+        };
+        if *(crate::meta_slots_of!(crate::meta_obj_runtime_born!(object as *mut _)) as *const u64)
+            .add(slot)
+            == word(Slot::HeldReadableState)
+        {
+            return false;
+        }
+    }
+    look_for_replaced_state(stream, object)
+}
+
+#[inline(never)]
+fn look_for_replaced_state(stream: f64, object: *mut ObjectHeader) -> bool {
+    let Some(state) = state_data_object(stream, true) else {
+        return false;
+    };
+    let Some(owner) = super::state_view::state_owner(state) else {
+        return false;
+    };
+    if !same_object(owner, stream) {
+        return exchange_states(stream, state, owner);
+    }
+    // SAFETY: a live ordinary object, checked by the caller; nothing ran since.
+    unsafe {
+        let layout = (*object).parent_class_id;
+        if crate::object::shapes::is_layout_word(layout)
+            && let Some(slot) = crate::runtime_state_key!(b"_readableState").own_inline_slot(object)
+            && slot <= 0xffff
+        {
+            let place = u64::from(layout) << 16 | u64::from(slot);
+            write_slot(stream, Slot::HeldReadableStatePlace, place as f64);
+        }
+    }
+    false
+}
+
+/// Another stream reads from the state of `stream`, or `stream` was given one
+/// that it did not look at yet.
+pub(crate) fn state_is_of_another(stream: f64) -> bool {
+    state_data_object(stream, true)
+        .and_then(super::state_view::state_owner)
+        .is_some_and(|owner| !same_object(owner, stream))
+}
+
+/// `state` is one the stream had before, and its 'end' was emitted.
+pub(super) fn is_ended_former_state(stream: f64, state: f64) -> bool {
+    if read_slot(stream, Slot::HeldReadableState).is_none_or(|held| same_object(held, state)) {
+        return false;
+    }
+    crate::object::field_get_set::runtime_read_site::object_receiver(state)
+        .and_then(super::state_view::state_owner)
+        .is_some_and(|owner| has_truthy_hidden(owner, Slot::EndEmitted))
+}
+
+#[inline]
+fn same_object(a: f64, b: f64) -> bool {
+    (a.to_bits() ^ b.to_bits()) & crate::value::POINTER_MASK == 0
+}
+
+#[cold]
+#[inline(never)]
+fn exchange_states(stream: f64, state: *mut ObjectHeader, owner: f64) -> bool {
+    // A `_writableState` is held by no record.
+    let Some(held) = read_slot(owner, Slot::HeldReadableState)
+        .filter(|held| same_object(*held, f64::from_bits(state as u64)))
+    else {
+        return false;
+    };
+    if read_slot(stream, Slot::ReadableFlag).is_none() {
+        return false;
+    }
+    let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
+    let word = |of, slot| read_slot(of, slot).unwrap_or(undefined);
+    let exchange = |slot| {
+        let (own, given) = (word(stream, slot), word(owner, slot));
+        write_slot(stream, slot, given);
+        write_slot(owner, slot, own);
+    };
+    READABLE_STATE_SLOTS.into_iter().for_each(exchange);
+    let (own, given) = (readable_side(stream), readable_side(owner));
+    set_readable_side(stream, given);
+    set_readable_side(owner, own);
+    if read_slot(stream, Slot::WritableFlag).is_none() {
+        if read_slot(owner, Slot::WritableFlag).is_none() {
+            exchange(Slot::AutoDestroy);
+        } else {
+            // The owner's writable side keeps it.
+            write_slot(stream, Slot::AutoDestroy, word(owner, Slot::AutoDestroy));
+        }
+    }
+    let displaced = word(stream, Slot::HeldReadableState);
+    write_slot(stream, Slot::HeldReadableState, held);
+    super::state_view::set_state_owner(state, stream);
+    write_slot(owner, Slot::HeldReadableState, displaced);
+    if let Some(displaced) =
+        crate::object::field_get_set::runtime_read_site::object_receiver(displaced)
+    {
+        super::state_view::set_state_owner(displaced, owner);
+    }
+    true
+}
+
 /// The normalized value of `data` the constructor stored before publishing
 /// the state object.
 pub(crate) fn constructor_data(stream: f64, data: StateData) -> Option<f64> {
@@ -464,9 +1123,51 @@ pub(crate) fn constructor_data(stream: f64, data: StateData) -> Option<f64> {
 /// [`Slot::NativeAlias`]. An object whose `native_state` belongs to another
 /// kind (a weak collection's storage, a packed scalar) gets none.
 pub(crate) fn ensure_record(stream: f64) -> bool {
-    if record_of(stream).is_some() {
-        return true;
+    record_of(stream).is_some() || allocate_record(stream, &EMPTY_RECORD)
+}
+
+const EMPTY_RECORD: [u64; STREAM_RECORD_SLOT_COUNT] = [TAG_UNDEFINED; STREAM_RECORD_SLOT_COUNT];
+
+/// Seed the pointer-free defaults of a request's Readable in the record's
+/// initial fill. An already-owned record needs the general constructor.
+#[inline(never)]
+pub(super) fn create_incoming_record(stream: f64) -> bool {
+    const READABLE: [u64; STREAM_RECORD_SLOT_COUNT] = {
+        let mut words = EMPTY_RECORD;
+        words[Slot::Destroyed as usize] = TAG_FALSE;
+        words[Slot::Closed as usize] = TAG_FALSE;
+        words[Slot::ReadableFlag as usize] = TAG_TRUE;
+        words[Slot::ReadableLivePush as usize] = TAG_TRUE;
+        words[Slot::ReadableAborted as usize] = TAG_FALSE;
+        words[Slot::ReadableObjectMode as usize] = TAG_FALSE;
+        words[Slot::ReadableFlowing as usize] = TAG_NULL;
+        words[Slot::Readable as usize] = TAG_TRUE;
+        words[Slot::ReadableEnded as usize] = TAG_FALSE;
+        words[Slot::EndEmitted as usize] = TAG_FALSE;
+        words[Slot::Disturbed as usize] = TAG_FALSE;
+        words[Slot::ReadableEncoding as usize] = TAG_NULL;
+        words[Slot::EmitClose as usize] = TAG_TRUE;
+        words[Slot::AutoDestroy as usize] = TAG_TRUE;
+        words[Slot::HttpIncoming as usize] = TAG_TRUE;
+        words[StateData::ReadableBuffered.record_index()] = 0.0f64.to_bits();
+        words
+    };
+    allocate_record(stream, &READABLE)
+}
+
+/// Mark a stream the general Readable constructor initialized. A receiver
+/// that is no stream has no record, and gets none here.
+pub(crate) fn mark_http_incoming(stream: f64) {
+    if let Some(record) = record_of(stream) {
+        store(
+            record,
+            Slot::HttpIncoming as usize,
+            f64::from_bits(TAG_TRUE),
+        );
     }
+}
+
+fn allocate_record(stream: f64, initial: &'static [u64; STREAM_RECORD_SLOT_COUNT]) -> bool {
     let Some(obj) = object_ptr_from_value(stream) else {
         return false;
     };
@@ -489,14 +1190,12 @@ pub(crate) fn ensure_record(stream: f64) -> bool {
     }
     let previous = scope.root_nanbox_f64(f64::from_bits(word));
     let record = crate::array::js_array_alloc_with_length_exact(STREAM_RECORD_SLOT_COUNT as u32);
-    // SAFETY: a fresh array of exactly that length. The cell word (a malloc
-    // cell, never moved) and `undefined` need no barrier on a newborn array.
+    // SAFETY: the fresh array spans the entire pointer-free template.
     unsafe {
         let elements = crate::array::array_elements_ptr(record);
-        for i in 0..STREAM_RECORD_SLOT_COUNT {
-            // GC_STORE_AUDIT(POINTER_FREE): the absent marker.
-            elements.add(i).write(crate::value::TAG_UNDEFINED);
-        }
+        // GC_STORE_AUDIT(POINTER_FREE): undefined, booleans, null and zero only.
+        std::ptr::copy_nonoverlapping(initial.as_ptr(), elements, STREAM_RECORD_SLOT_COUNT);
+        crate::gc::layout_mark_unknown(record.cast());
     }
     if alias {
         store(
@@ -509,7 +1208,7 @@ pub(crate) fn ensure_record(stream: f64) -> bool {
     obj.with_mut_ptr::<ObjectHeader, _>(|o| unsafe {
         // A1_UNPROVEN: record-first: stream object layout word (kind-A/B question for S0f).
         let meta = crate::meta_read!(crate::meta_obj_runtime_born!(o as *mut _));
-        crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).native_state) as *const u64);
+        crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).native_state));
         (*meta).native_state = record_word;
         crate::gc::runtime_write_barrier_slot(
             meta as usize,
@@ -561,23 +1260,24 @@ pub(crate) fn test_record_slot_bits(stream: f64) -> Option<Vec<u64>> {
 /// Test seams: a slot no runtime path reads while a stream is idle.
 #[cfg(test)]
 pub(crate) fn test_write_inert_slot(stream: f64, value: f64) {
-    write_slot(stream, Slot::ComposePendingError, value);
+    write_slot(stream, Slot::NativeStreamOptions, value);
 }
 
 #[cfg(test)]
 pub(crate) fn test_read_inert_slot(stream: f64) -> f64 {
-    read_slot(stream, Slot::ComposePendingError)
+    read_slot(stream, Slot::NativeStreamOptions)
         .unwrap_or(f64::from_bits(crate::value::TAG_UNDEFINED))
 }
 
 /// The state a response was born with, in its layout's private slot: `Some` on
-/// the layout (the hole when it has none) and, once the program took the
-/// object off the layout, while the private key holds one.
+/// the layout (the hole when it has none) and on a shape that descends from it
+/// by key adds; on any other shape while the private key holds one.
 pub(crate) fn response_own_state(obj: *const ObjectHeader) -> Option<u64> {
     use crate::object::{layout_desc::layout_id_of_word, runtime_layouts as rl};
     // SAFETY: a live object; a word naming the layout proves its fixed slots.
     unsafe {
-        if layout_id_of_word((*obj).parent_class_id) == rl::SERVER_RESPONSE::WORD {
+        let layout = layout_id_of_word((*obj).parent_class_id);
+        if crate::object::shapes::runtime_base_of_word(layout) == rl::SERVER_RESPONSE::WORD {
             let fields = (obj as *const u8).add(std::mem::size_of::<ObjectHeader>()) as *const u64;
             return Some(*fields.add(rl::response_slot::STATE as usize));
         }
@@ -637,4 +1337,30 @@ pub extern "C" fn js_node_http_request_lean_flags(request: f64) -> f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn js_node_http_request_set_lean_flags(request: f64, flags: f64) {
     write_slot(request, Slot::HttpResponseState, flags);
+}
+
+#[test]
+fn http_receivers_without_payloads_keep_distinct_lean_state() {
+    use crate::object::node_http_prototypes as http;
+    let _lock = crate::gc::global_side_table_test_lock();
+    let _no_move = crate::gc::GcSuppressScope::new();
+    let undef = f64::from_bits(TAG_UNDEFINED);
+    let request = unsafe { http::js_node_http_incoming_message_create(undef) };
+    unsafe { http::js_node_http_incoming_message_init(request, undef) };
+    js_node_http_request_set_lean_flags(request, 3.0);
+    assert_eq!(js_node_http_request_lean_flags(request), 3.0);
+    assert_eq!(http::js_node_http_response_layout_receiver(request), 0);
+
+    let response = unsafe { http::js_node_http_server_response_birth(undef, request) };
+    let state = box_pointer(crate::array::js_array_alloc(0).cast());
+    js_node_http_response_state_set(response, state);
+    assert_eq!(http::js_node_http_response_layout_receiver(response), 1);
+    assert_eq!(
+        http::js_node_http_response_lean_state(response).to_bits(),
+        state.to_bits()
+    );
+    assert_eq!(
+        js_node_http_request_lean_flags(response).to_bits(),
+        TAG_UNDEFINED
+    );
 }

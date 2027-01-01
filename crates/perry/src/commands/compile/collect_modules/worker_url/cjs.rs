@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::path::Path;
-use swc_common::{Globals, Mark, SyntaxContext, GLOBALS};
+use swc_common::{GLOBALS, Globals, Mark, SyntaxContext};
 use swc_ecma_ast::{self as ast, Pass};
 use swc_ecma_transforms_base::resolver;
 use swc_ecma_visit::{Visit, VisitWith};
@@ -143,25 +143,17 @@ impl Visit for Constructors<'_> {
             }
             _ => false,
         };
-        if origin {
-            if let Some(args) = &expr.args {
-                if (1..=2).contains(&args.len())
-                    && args.iter().all(|arg| arg.spread.is_none())
-                    && args.get(1).is_none_or(|arg| file_options(&arg.expr))
-                {
-                    if let ast::Expr::Lit(ast::Lit::Str(path)) = args[0].expr.as_ref() {
-                        if let Some(path) = path.value.as_str() {
-                            if (path.starts_with("./")
-                                || path.starts_with("../")
-                                || path.starts_with('/'))
-                                && !self.paths.iter().any(|old| old == path)
-                            {
-                                self.paths.push(path.to_string());
-                            }
-                        }
-                    }
-                }
-            }
+        if origin
+            && let Some(args) = &expr.args
+            && (1..=2).contains(&args.len())
+            && args.iter().all(|arg| arg.spread.is_none())
+            && args.get(1).is_none_or(|arg| file_options(&arg.expr))
+            && let ast::Expr::Lit(ast::Lit::Str(path)) = args[0].expr.as_ref()
+            && let Some(path) = path.value.as_str()
+            && (path.starts_with("./") || path.starts_with("../") || path.starts_with('/'))
+            && !self.paths.iter().any(|old| old == path)
+        {
+            self.paths.push(path.to_string());
         }
         expr.visit_children_with(self);
     }
@@ -199,20 +191,62 @@ mod tests {
     #[test]
     fn only_lexically_sourced_file_workers_are_candidates() {
         let cases = [
-            ("const {Worker} = require('worker_threads'); new Worker('./a.cjs');", true),
-            ("const {Worker: W} = require('node:worker_threads'); new W('./a.cjs', {eval:false});", true),
-            ("const t = require('worker_threads'); new t.Worker('./a.cjs');", true),
-            ("const {Worker} = require('other'); new Worker('./a.cjs');", false),
-            ("function f(require) {const {Worker}=require('worker_threads'); new Worker('./a.cjs');}", false),
-            ("const {Worker}=require('worker_threads'); function f(Worker) {new Worker('./a.cjs');}", false),
-            ("const {Worker}=require('worker_threads'); new Worker('./a.cjs', {eval:true});", false),
-            ("const {Worker}=require('worker_threads'); new Worker('./a.cjs', options);", false),
-            ("const {Worker}=require('worker_threads'); new Worker('./a.cjs', {...options});", false),
-            ("const {Worker}=require('worker_threads'); new Worker('./a.cjs', {get eval(){return false;}});", false),
-            ("require=custom; const {Worker}=require('worker_threads'); new Worker('./a.cjs');", false),
-            ("let {Worker}=require('worker_threads'); new Worker('./a.cjs');", false),
-            ("const {Worker=Custom}=require('worker_threads'); new Worker('./a.cjs');", false),
-            ("const {Worker}=require('worker_threads'); new Worker(...args);", false),
+            (
+                "const {Worker} = require('worker_threads'); new Worker('./a.cjs');",
+                true,
+            ),
+            (
+                "const {Worker: W} = require('node:worker_threads'); new W('./a.cjs', {eval:false});",
+                true,
+            ),
+            (
+                "const t = require('worker_threads'); new t.Worker('./a.cjs');",
+                true,
+            ),
+            (
+                "const {Worker} = require('other'); new Worker('./a.cjs');",
+                false,
+            ),
+            (
+                "function f(require) {const {Worker}=require('worker_threads'); new Worker('./a.cjs');}",
+                false,
+            ),
+            (
+                "const {Worker}=require('worker_threads'); function f(Worker) {new Worker('./a.cjs');}",
+                false,
+            ),
+            (
+                "const {Worker}=require('worker_threads'); new Worker('./a.cjs', {eval:true});",
+                false,
+            ),
+            (
+                "const {Worker}=require('worker_threads'); new Worker('./a.cjs', options);",
+                false,
+            ),
+            (
+                "const {Worker}=require('worker_threads'); new Worker('./a.cjs', {...options});",
+                false,
+            ),
+            (
+                "const {Worker}=require('worker_threads'); new Worker('./a.cjs', {get eval(){return false;}});",
+                false,
+            ),
+            (
+                "require=custom; const {Worker}=require('worker_threads'); new Worker('./a.cjs');",
+                false,
+            ),
+            (
+                "let {Worker}=require('worker_threads'); new Worker('./a.cjs');",
+                false,
+            ),
+            (
+                "const {Worker=Custom}=require('worker_threads'); new Worker('./a.cjs');",
+                false,
+            ),
+            (
+                "const {Worker}=require('worker_threads'); new Worker(...args);",
+                false,
+            ),
         ];
         for (source, expected) in cases {
             assert_eq!(

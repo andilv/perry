@@ -28,14 +28,13 @@ pub fn native_parent_summarized(name: &str) -> bool {
 /// summary (`native_skips`, `event_emitter_method`) however the program
 /// reached it.
 pub fn canonical_native_proto(name: &str) -> &str {
-    if let Some((module, n)) = name.rsplit_once('.') {
-        if native_parent_summarized(n)
-            && node_module_ns(module).is_some()
-            && members::static_realm_entry(name)
-                .is_some_and(|e| e.kind == perry_hir::realm_manifest::RealmKind::Constructor)
-        {
-            return n;
-        }
+    if let Some((module, n)) = name.rsplit_once('.')
+        && native_parent_summarized(n)
+        && node_module_ns(module).is_some()
+        && members::static_realm_entry(name)
+            .is_some_and(|e| e.kind == perry_hir::realm_manifest::RealmKind::Constructor)
+    {
+        return n;
     }
     name
 }
@@ -121,7 +120,7 @@ fn declared_parent_ctor(m: &mut Model, module: &str, name: &str) -> Option<Tok> 
     let ns = if module == "builtin" {
         BuiltinNs::GlobalThis
     } else {
-        let ns = node_module_ns(&module)?;
+        let ns = node_module_ns(module)?;
         m.tok(TokKind::Builtin(ns));
         ns
     };
@@ -172,11 +171,10 @@ pub fn native_parent_ctor_named(
 ) {
     if let Some(TokKind::BuiltinFn(Native::Member { identity, .. })) =
         parent.map(|t| &m.toks[t as usize])
+        && let Some(body) = super::effects::declared_initializer(identity)
     {
-        if let Some(body) = super::effects::declared_initializer(identity) {
-            super::effects::run_initializer(m, body, call, inst);
-            return;
-        }
+        super::effects::run_initializer(m, body, call, inst);
+        return;
     }
     if !native_parent_summarized(name) {
         let r = m.reason(&format!("E21 native parent {name} without a summary"));
@@ -195,6 +193,14 @@ pub fn native_parent_ctor_named(
         // Its runtime reads can reach the hook independently of captureStackTrace.
         let reason = m.reason("Error subclass stack accessor may invoke the formatter");
         stack_hook_escape(m, reason);
+        // The text it builds without a formatter (error_subclass_stack.rs
+        // `error_subclass_stack_head`): Get `name` and Get `message` of the
+        // instance, ToString of each, whoever reads `stack`.
+        let own = m.node_l("subclass-stack-receiver");
+        m.add_tok(own, inst);
+        for key in ["name", "message"] {
+            string_methods::read_prim(m, own, key, "Error subclass stack text");
+        }
         error_parent_args(m, call, inst, site);
     }
     for k in native_parent_keys(name) {
@@ -293,8 +299,8 @@ fn error_family_parent(name: &str) -> bool {
 ///   [[Get]] of it (an accessor or a Proxy `get` trap runs), stored on the
 ///   instance under `cause`;
 /// - later arguments: never read.
-/// A call the spread view did not reach (`reach_spread_args` off) still
-/// holds its spread arrays: each element may stand at either position.
+///   A call the spread view did not reach (`reach_spread_args` off) still
+///   holds its spread arrays: each element may stand at either position.
 fn error_parent_args(m: &mut Model, call: CallId, inst: Tok, site: SiteId) {
     let c = m.calls[call as usize].clone();
     let mut message: Vec<NodeId> = c.arg(0).copied().into_iter().collect();
@@ -861,14 +867,13 @@ fn written_by(
                 })
     };
     // ⊤ stands for the values unknown code may hold. A built-in object is
-    // one of them once it was handed to unknown code (`SharedWrite::Handed`;
+    // one of them once it was handed to unknown code (`Model::handed_shared`;
     // one reached along an escaped value's prototype chain is not handed,
     // `Model::escape_body`), or once the global object was
     // (`global_in_top`): unknown code then reaches every built-in by name.
-    // Only then may a store into ⊤ write it. Per unit, unknown code
-    // includes the other units' code, which holds every built-in object.
+    // Only then may a store through TOP write it.
     (
-        hit(TOP) && (m.global_in_top || (!is_global && (m.unit_mode || handed_to_unknown(m, np)))),
+        hit(TOP) && (m.global_in_top || (!is_global && (handed_to_unknown(m, np)))),
         realm_replaced(m, np, a)
             || hit(np)
             || other_global(np)
@@ -964,16 +969,16 @@ fn written_entries(
         }
     };
     let is_global = super::global_object(m, np);
-    if m.global_in_top || (!is_global && (m.unit_mode || handed_to_unknown(m, np))) {
+    if m.global_in_top || (!is_global && (handed_to_unknown(m, np))) {
         on(TOP);
     }
     on(np);
     if is_global {
         for ns in [BuiltinNs::GlobalThis, BuiltinNs::Other] {
-            if let Some(&g) = m.tok_index.get(&TokKind::Builtin(ns)) {
-                if g != np {
-                    on(g);
-                }
+            if let Some(&g) = m.tok_index.get(&TokKind::Builtin(ns))
+                && g != np
+            {
+                on(g);
             }
         }
     }
@@ -988,6 +993,7 @@ fn written_entries(
     }
     out.sort_unstable();
     out.dedup();
+    m.charge_step(out.len() as u64);
     out
 }
 
@@ -1024,10 +1030,10 @@ fn reached<V>(
         }
     };
     key(b, &mut out);
-    if let Some(&s) = m.atom_index.get(crate::STAR_KEY) {
-        if s != b {
-            key(s, &mut out);
-        }
+    if let Some(&s) = m.atom_index.get(crate::STAR_KEY)
+        && s != b
+    {
+        key(s, &mut out);
     }
     if let Some(&n) = m.atom_index.get(crate::model::NUM_KEY) {
         if n == b {
@@ -1107,10 +1113,10 @@ pub fn note_realm_held(m: &mut Model) {
 }
 
 /// Built-in object `np` was handed to unknown code (not reached along a
-/// prototype chain): `Model::escape_body` notes `SharedWrite::Handed`.
+/// prototype chain): `Model::escape_body` notes `Model::handed_shared`.
 fn handed_to_unknown(m: &Model, np: Tok) -> bool {
     m.shared_of(np)
-        .is_some_and(|s| m.shared_out.contains(&crate::model::SharedWrite::Handed(s)))
+        .is_some_and(|s| m.handed_shared.contains(&s))
 }
 
 /// Does a lookup of `key` pass native prototype `np` (a key it does not
@@ -1120,7 +1126,7 @@ pub(super) fn native_skips(m: &mut Model, np: Tok, key: Key, miss: NativeMiss) -
     let Key::Named(a) = key else {
         return false;
     };
-    m.census_native_read(np, a, miss.clone());
+    m.census_native_read(np, a, miss);
     let TokKind::NativeProto(native, ..) = &m.toks[np as usize] else {
         return false;
     };
@@ -1145,12 +1151,11 @@ pub(super) fn native_skips(m: &mut Model, np: Tok, key: Key, miss: NativeMiss) -
     // wrapper's [[Prototype]], `members::wrapper_protos`) owns exactly the
     // keys the realm declares for it: any other key goes on up its chain
     // (10.1.8.1) to `Object.prototype`.
-    if let Some(entry) = prim {
-        if matches!(members::realm_chain_find(entry, name),
+    if let Some(entry) = prim
+        && matches!(members::realm_chain_find(entry, name),
             members::RealmFind::Own(_, at) if std::ptr::eq(at, entry))
-        {
-            return false;
-        }
+    {
+        return false;
     }
     if iter {
         let (native, name) = (native.clone(), name.to_string());
@@ -1172,7 +1177,18 @@ pub(super) fn native_skips(m: &mut Model, np: Tok, key: Key, miss: NativeMiss) -
 /// prototype itself; `key` `None` (or computed): every key. Lookups that
 /// passed it under a now-written key run as opaque members.
 pub fn note_native_write(m: &mut Model, t: Tok, key: Option<Key>, what: &str) {
-    note_write(m, t, key, what, true, None, WriteValue::Opaque, false)
+    note_write(
+        m,
+        t,
+        key,
+        what,
+        Written {
+            accessor: true,
+            known: None,
+            value: WriteValue::Opaque,
+            set: false,
+        },
+    )
 }
 
 /// What a write onto a native prototype stored
@@ -1222,10 +1238,12 @@ pub fn note_native_accessor(m: &mut Model, t: Tok, key: Option<Key>, f: Tok, set
         t,
         key,
         "accessor",
-        false,
-        Some((f, setter)),
-        value,
-        false,
+        Written {
+            accessor: false,
+            known: Some((f, setter)),
+            value,
+            set: false,
+        },
     )
 }
 
@@ -1239,7 +1257,18 @@ pub fn note_native_data_write(
     what: &str,
     value: WriteValue,
 ) {
-    note_write(m, t, key, what, false, None, value, false)
+    note_write(
+        m,
+        t,
+        key,
+        what,
+        Written {
+            accessor: false,
+            known: None,
+            value,
+            set: false,
+        },
+    )
 }
 
 /// [`note_native_data_write`] of a named program [[Set]] of `src` (10.1.9.2;
@@ -1247,7 +1276,18 @@ pub fn note_native_data_write(
 /// is one, so a realm accessor it reaches still holds its getter
 /// (`global_declared_accessor_unreplaced`).
 pub fn note_native_set_write(m: &mut Model, t: Tok, key: Option<Key>, what: &str, src: NodeId) {
-    note_write(m, t, key, what, false, None, WriteValue::Value(src), true)
+    note_write(
+        m,
+        t,
+        key,
+        what,
+        Written {
+            accessor: false,
+            known: None,
+            value: WriteValue::Value(src),
+            set: true,
+        },
+    )
 }
 
 /// Does a recorded write already cover a write of `t`'s key `k` (an
@@ -1292,15 +1332,25 @@ fn records_native_writes(m: &Model, t: Tok) -> bool {
         )
 }
 
+/// How a noted write reaches its key.
+struct Written {
+    accessor: bool,
+    known: Option<(Tok, bool)>,
+    value: WriteValue,
+    set: bool,
+}
+
 fn note_write(
     m: &mut Model,
     t: Tok,
     key: Option<Key>,
     what: &str,
-    accessor: bool,
-    known: Option<(Tok, bool)>,
-    value: WriteValue,
-    set: bool,
+    Written {
+        accessor,
+        known,
+        value,
+        set,
+    }: Written,
 ) {
     // P-N1 (owner 2026-11-23): whole program, a value the analysis does not
     // model is no intrinsic, so a write onto ⊤ writes none of them, also
@@ -1317,7 +1367,7 @@ fn note_write(
         _ => None,
     };
     let class = k.is_some_and(|a| m.atoms[a as usize] == crate::PROGRAM_GLOBAL_KEY);
-    if (k.is_none() || class) && !m.shared_replay && t != TOP {
+    if (k.is_none() || class) && t != TOP {
         m.global_written_own |= super::global_object(m, t);
     }
     if t != TOP
@@ -1330,16 +1380,14 @@ fn note_write(
         ));
         m.objproto_direct.insert(k, r);
     }
-    if m.explain && !m.shared_replay && t == TOP && k.is_none() {
+    if m.explain && t == TOP && k.is_none() {
         eprintln!("perry: wpfacts explain: computed write on ⊤: {what}");
     }
     m.census_native_write(t, k);
     // A writer other than a named [[Set]] may replace an accessor, also
     // when its value is already covered below.
-    if !set {
-        if let Some(w) = m.native_writes.get_mut(&(t, k)) {
-            w.sets_only = false;
-        }
+    if !set && let Some(w) = m.native_writes.get_mut(&(t, k)) {
+        w.sets_only = false;
     }
     let new_fn = known.is_some_and(|(f, setter)| {
         !m.native_writes
@@ -1355,7 +1403,7 @@ fn note_write(
     } else {
         m.tok_name(t)
     };
-    if m.explain && !m.shared_replay {
+    if m.explain {
         eprintln!(
             "perry: wpfacts explain: may be written: {what} on {on} key {:?}",
             k.map(|a| m.atoms[a as usize].clone())
@@ -1451,7 +1499,7 @@ fn note_write(
     // unwritten change only when the entry is new.
     feed_answered(m, (t, k), value);
     if fresh || first_value || first_absent || first_enumerable {
-        replay_pending(m, Some((t, k)));
+        replay_pending(m, Some((t, k)), true);
     }
 }
 
@@ -1615,9 +1663,7 @@ fn chain_keys(
         TokKind::Obj(tm, _) | TokKind::Proto(tm) => tm,
         _ => return false,
     };
-    if m.is_marker(u)
-        || m.foreign.contains_key(&tm)
-        || m.any_writers.contains_key(&tm)
+    if m.any_writers.contains_key(&tm)
         || m.hard.get(&u).is_some_and(|(k, _)| {
             !matches!(
                 k,
@@ -1698,7 +1744,7 @@ pub fn note_handed_to_unknown(m: &mut Model) {
 
 /// The global object may now be ⊤: stores into ⊤ may have written globals.
 pub fn note_global_in_top(m: &mut Model) {
-    m.global_written_own |= !m.shared_replay;
+    m.global_written_own = true;
     if !m.global_in_top {
         m.global_in_top = true;
         let fields: Vec<NodeId> = m.global_fields.iter().map(|&(_, n)| n).collect();
@@ -1750,10 +1796,10 @@ fn global_field_read_by_unknown(m: &mut Model, n: NodeId) {
             .tok_index
             .get(&TokKind::Builtin(BuiltinNs::GlobalThis))
             .copied();
-        if let (Some(a), Some(g)) = (a, g) {
-            if !super::undeclared::global_store_escapes(m, g, Key::Named(a)) {
-                return;
-            }
+        if let (Some(a), Some(g)) = (a, g)
+            && !super::undeclared::global_store_escapes(m, g, Key::Named(a))
+        {
+            return;
         }
     }
     if crate::unksrc::on() {
@@ -1785,10 +1831,14 @@ pub(super) fn replay_native_missing(m: &mut Model) {
 /// [`replay_native_missing`] after write entry `by` changed (`None`: every
 /// lookup): only the lookups whose answer it may change ([`reached`]).
 fn replay_native_by(m: &mut Model, by: Option<(Tok, Option<Atom>)>) {
-    if m.native_missing.is_empty() && m.native_parked.is_empty() && m.native_answered.is_empty() {
+    if m.native_missing.is_empty()
+        && m.native_parked.is_empty()
+        && m.native_parked_accessors.is_empty()
+        && m.native_answered.is_empty()
+    {
         return;
     }
-    replay_pending(m, by);
+    replay_pending(m, by, false);
     let by = by.filter(|_| !realm_window(m));
     // Lookups answered by what the writes stored: refilled, or run as
     // opaque members once an opaque write reaches their key.
@@ -1823,7 +1873,7 @@ fn replay_native_by(m: &mut Model, by: Option<(Tok, Option<Atom>)>) {
             .cloned()
             .collect();
         for (np, a, miss) in gone {
-            m.native_answered.remove(&(np, a, miss.clone()));
+            m.native_answered.remove(&(np, a, miss));
             answer_opaque(m, np, a, miss);
         }
     });
@@ -1839,22 +1889,38 @@ fn replay_native_by(m: &mut Model, by: Option<(Tok, Option<Atom>)>) {
 /// by an event that replays every lookup (`note_realm_held`,
 /// `note_global_in_top`, `note_handed_to_unknown`,
 /// `Model::native_replay_all`).
-fn replay_pending(m: &mut Model, by: Option<(Tok, Option<Atom>)>) {
+///
+/// `plain`: only a plain store or a delete changed the entry. It installs
+/// no accessor (ECMA-262 10.1.9.2, 10.1.10), so the parked accessor queries
+/// stay parked.
+fn replay_pending(m: &mut Model, by: Option<(Tok, Option<Atom>)>, plain: bool) {
     let all = std::mem::take(&mut m.native_replay_all) || realm_window(m);
     let by = by.filter(|_| !all);
-    if m.native_missing.is_empty() && m.native_parked.is_empty() {
+    if m.native_missing.is_empty()
+        && m.native_parked.is_empty()
+        && m.native_parked_accessors.is_empty()
+    {
         return;
     }
     m.native_replay_seq += 1;
     let seq = m.native_replay_seq;
     let mut pending = std::mem::take(&mut m.native_missing);
-    let groups: Vec<((Atom, Tok), Vec<NativeMiss>)> = match by {
+    let mut groups: Vec<((Atom, Tok), Vec<NativeMiss>)> = match by {
         None => std::mem::take(&mut m.native_parked).into_iter().collect(),
         Some(e) => reached(m, &m.native_parked, e)
             .into_iter()
             .filter_map(|g| m.native_parked.remove(&g).map(|v| (g, v)))
             .collect(),
     };
+    match by {
+        None => groups.extend(std::mem::take(&mut m.native_parked_accessors)),
+        Some(_) if plain => {}
+        Some(e) => {
+            for g in reached(m, &m.native_parked_accessors, e) {
+                groups.extend(m.native_parked_accessors.remove(&g).map(|v| (g, v)));
+            }
+        }
+    }
     for ((a, np), v) in groups {
         pending.extend(v.into_iter().map(|miss| (np, a, miss)));
     }
@@ -1862,7 +1928,10 @@ fn replay_pending(m: &mut Model, by: Option<(Tok, Option<Atom>)>) {
     let mut keep = Vec::with_capacity(pending.len());
     m.with_b(|m| {
         for (np, a, miss) in pending {
-            m.census_native_read(np, a, miss.clone());
+            if m.stopped() {
+                break;
+            }
+            m.census_native_read(np, a, miss);
             let written = match miss {
                 NativeMiss::Global(dst, _) => {
                     let stored = global_value_stored(m, np, a);
@@ -1898,7 +1967,12 @@ fn replay_pending(m: &mut Model, by: Option<(Tok, Option<Atom>)>) {
     });
     if m.native_replay_seq == seq {
         for (np, a, miss) in keep {
-            m.native_parked.entry((a, np)).or_default().push(miss);
+            let parked = if miss.reads_accessors_only() {
+                &mut m.native_parked_accessors
+            } else {
+                &mut m.native_parked
+            };
+            parked.entry((a, np)).or_default().push(miss);
         }
     } else {
         // Another replay ran meanwhile (a write it made, an event) or the
@@ -2102,14 +2176,14 @@ fn answer_opaque(m: &mut Model, np: Tok, a: Atom, miss: NativeMiss) {
             m.add_prim(dst, prim::ALL);
         }
         NativeMiss::Load(dst) | NativeMiss::Enumerable(dst) => {
-            if cliffc_diag() && !m.shared_replay {
+            if cliffc_diag() {
                 static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(u32, u32)>>> =
                     std::sync::Mutex::new(None);
                 let first = SEEN
                     .lock()
                     .unwrap()
                     .get_or_insert_with(Default::default)
-                    .insert((np as u32, a as u32));
+                    .insert((np, a));
                 if first {
                     eprintln!(
                         "WHY CLIFFC opaque n{} {}.{} writers={:?}",
@@ -2127,7 +2201,7 @@ fn answer_opaque(m: &mut Model, np: Tok, a: Atom, miss: NativeMiss) {
         }
         NativeMiss::Global(dst, f) => {
             let name = m.atoms[a as usize].clone();
-            if m.explain && !m.shared_replay {
+            if m.explain {
                 let ws: Vec<String> = m
                     .native_writes
                     .iter()
@@ -2161,7 +2235,7 @@ fn answer_opaque(m: &mut Model, np: Tok, a: Atom, miss: NativeMiss) {
         NativeMiss::Call(origin, call) => {
             let native = m.tok_name(np);
             let name = m.atoms[a as usize].clone();
-            if m.explain && !m.shared_replay && name.starts_with(super::WK_PREFIX) {
+            if m.explain && name.starts_with(super::WK_PREFIX) {
                 let ws: Vec<String> = m
                     .native_writes
                     .iter()
@@ -2251,7 +2325,7 @@ pub(super) fn navigator_object(m: &mut Model) -> Tok {
 /// - the parent's `children`: when it is no Array, a fresh Array it stores
 ///   as `parent.children`; it then pushes the record onto that Array and
 ///   stores the same Array back (a no-op for the model).
-/// The runtime touches no other key of the records or the parent.
+///   The runtime touches no other key of the records or the parent.
 pub fn cjs_linked(m: &mut Model) -> NodeId {
     if let Some(n) = m.cjs_linked {
         return n;
@@ -2333,32 +2407,43 @@ pub(crate) fn unresolved_namespace(m: &mut Model) -> Tok {
 }
 
 pub(crate) fn anon_tmpl(m: &mut Model, what: &'static str) -> Tok {
-    anon_tmpl_kind(m, what, false)
+    let site = m.anon_birth_site(what);
+    let kind = TmplKind::BObj {
+        module: u32::MAX,
+        site,
+        what,
+    };
+    anon_tmpl_kind(m, what, kind)
+}
+
+/// A runtime-born ordinary object (OrdinaryObjectCreate, ECMA-262 10.1.12),
+/// what `Object.create` makes, one per model; the caller gives its chain.
+pub(super) fn anon_ordinary_tmpl(m: &mut Model, what: &'static str) -> Tok {
+    let site = m.anon_birth_site(what);
+    let kind = TmplKind::ObjCreate {
+        module: u32::MAX,
+        site,
+    };
+    anon_tmpl_kind(m, what, kind)
 }
 
 /// A runtime-born ordinary Array (`TmplKind::Arr`), one per model.
 pub(super) fn anon_arr_tmpl(m: &mut Model, what: &'static str) -> Tok {
-    anon_tmpl_kind(m, what, true)
+    let site = m.anon_birth_site(what);
+    let kind = TmplKind::Arr {
+        module: u32::MAX,
+        site,
+        hole_free: false,
+        plain: false,
+    };
+    anon_tmpl_kind(m, what, kind)
 }
 
-fn anon_tmpl_kind(m: &mut Model, what: &'static str, arr: bool) -> Tok {
-    let site = m.anon_birth_site(what);
+fn anon_tmpl_kind(m: &mut Model, what: &'static str, kind: TmplKind) -> Tok {
     let tm = m.tmpls.len() as TmplId;
+    let open = matches!(kind, TmplKind::ObjCreate { .. });
     m.tmpls.push(Template {
-        kind: if arr {
-            TmplKind::Arr {
-                module: u32::MAX,
-                site,
-                hole_free: false,
-                plain: false,
-            }
-        } else {
-            TmplKind::BObj {
-                module: u32::MAX,
-                site,
-                what,
-            }
-        },
+        kind,
         display: what.to_string(),
         birth_keys: vec![],
         definite: vec![],
@@ -2370,7 +2455,8 @@ fn anon_tmpl_kind(m: &mut Model, what: &'static str, arr: bool) -> Tok {
         ctor: None,
         native_parent: None,
         accessor_keys: vec![],
-        has_computed_members: false,
+        // Open, as `Object.create`'s layout.
+        has_computed_members: open,
         named_writes: false,
         field_init: None,
         proto_members: vec![],
@@ -2401,11 +2487,8 @@ pub fn is_builtin_module(s: &str) -> bool {
 /// global holds what the program stored, plus ⊤ once something unmodeled
 /// may write it (`native_written`, as for native prototypes).
 ///
-/// Per-unit mode (retiring) keeps the old cut: another unit may store any
-/// global, so only `__` names the realm does not declare are owned there.
 pub fn global_user_key(m: &Model, name: &str) -> bool {
     name != crate::STAR_KEY
-        && (!m.unit_mode || name.starts_with("__"))
         && !["%Global%", "Object.prototype"].into_iter().any(|holder| {
             m.declarations
                 .named(holder, m)
@@ -2450,8 +2533,7 @@ pub fn sentinel_user_global(m: &Model, name: &str) -> bool {
 /// so the value reaches no unknown code. Constructors and namespaces keep
 /// the sink.
 pub fn program_global_fn(m: &Model, name: &str) -> bool {
-    !m.unit_mode
-        && name != crate::STAR_KEY
+    name != crate::STAR_KEY
         && super::global_function(m, name)
         && super::ns_by_name(name).is_none()
         && !NATIVE_READ_GLOBALS.contains(&name)

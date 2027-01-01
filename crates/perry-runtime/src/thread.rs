@@ -138,12 +138,12 @@
 //! └─────────────────────────────────────────────────────────────┘
 //! ```
 
-use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(test)]
 use crate::bigint::BIGINT_LIMBS;
-use crate::closure::{self, real_capture_count, ClosureHeader};
+#[cfg(test)]
+use crate::closure::{self, ClosureHeader};
 use crate::gc;
 #[cfg(test)]
 use crate::value::JSValue;
@@ -155,7 +155,7 @@ const TAG_FALSE: u64 = 0x7FFC_0000_0000_0003;
 const TAG_TRUE: u64 = 0x7FFC_0000_0000_0004;
 const POINTER_TAG: u64 = 0x7FFD_0000_0000_0000;
 const INTERNAL_WORD_TAG: u64 = 0x7FFE_0000_0000_0000;
-const STRING_TAG: u64 = 0x7FFF_0000_0000_0000;
+use crate::value::STRING_TAG;
 const BIGINT_TAG: u64 = 0x7FFA_0000_0000_0000;
 const POINTER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 const TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
@@ -179,7 +179,7 @@ fn is_truthy_bits(bits: u64) -> bool {
         return true;
     }
     // String: empty string is falsy (check length == 0)
-    if (bits & TAG_MASK) == STRING_TAG {
+    if crate::value::is_heap_string_bits(bits) {
         let ptr = (bits & POINTER_MASK) as *const crate::string::StringHeader;
         if ptr.is_null() || (ptr as usize) < 0x1000 {
             return false;
@@ -190,6 +190,9 @@ fn is_truthy_bits(bits: u64) -> bool {
     // pattern, so the f64 fallthrough below would call every one falsy.
     if crate::value::JSValue::from_bits(bits).is_short_string() {
         return crate::value::JSValue::from_bits(bits).short_string_len() > 0;
+    }
+    if crate::value::is_growing_string_bits(bits) {
+        return true;
     }
     // Pointer (object/array/closure): always truthy
     if (bits & TAG_MASK) == POINTER_TAG || (bits & TAG_MASK) == BIGINT_TAG {
@@ -325,6 +328,26 @@ pub enum SerializedValue {
         captures: Vec<SerializedValue>,
     },
 
+    /// The function object of a class. Each agent has its own for the class id,
+    /// so only its evaluation state and a parent that is no plain
+    /// `Function.prototype` cross.
+    Class {
+        class_id: u32,
+        state: u64,
+        parent: Option<Box<SerializedValue>>,
+    },
+
+    /// A class object: one evaluation of a class that is evaluated anew each time
+    /// its definition runs. The receiving thread evaluates the class again with
+    /// the same parent, captured variables and static fields.
+    ClassEvaluation {
+        class_id: u32,
+        parent: Option<Box<SerializedValue>>,
+        captures: Option<Vec<SerializedValue>>,
+        /// Name, is it private, and value.
+        fields: Vec<(Vec<u8>, bool, SerializedValue)>,
+    },
+
     /// A closure capture slot that, on the source thread, held a pointer to a
     /// mutable `Box` rather than a NaN-boxed value — the shape codegen produces
     /// for every `async`-fn body local (boxed by the async-to-generator
@@ -363,6 +386,10 @@ pub enum SerializedValue {
     /// only when a FileHandle can actually exist.
     DetachedFileHandle,
 
+    /// A `KeyObject` or `CryptoKey`. The reader makes a key of its own from the
+    /// copy; own properties do not cross, as in Node.
+    Key(crate::key_object::KeyCopy),
+
     /// An array slot that holds no value (`[1, , 3]`). Only appears as an
     /// element of `Array`.
     Hole,
@@ -372,8 +399,15 @@ pub enum SerializedValue {
     /// cycles (`a.self = a`) as they were.
     Ref(u32),
 
-    /// An untransferred `ArrayBuffer`: a copy of all its bytes.
+    /// An untransferred fixed-length `ArrayBuffer`.
     ArrayBuffer(Vec<u8>),
+
+    /// A view no longer fits the bytes sent. The packet still owns the
+    /// transferred ports and their queues until it is read or discarded.
+    UnreadableMessage(Vec<std::sync::Arc<crate::messaging::port_transport::Ticket>>),
+
+    /// Only the live bytes cross the queue, along with `maxByteLength`.
+    ResizableArrayBuffer(Vec<u8>, u32),
 
     /// Exclusive native backing, committed before the message is published.
     TransferredArrayBuffer(crate::buffer::TransferredBacking),
@@ -381,12 +415,12 @@ pub enum SerializedValue {
     /// A typed array or `DataView` over `buffer` (an `ArrayBuffer`, a
     /// `SharedArrayBuffer` or a `Ref` to one). `kind` is a typed array
     /// `KIND_*` or [`VIEW_KIND_DATA_VIEW`]; `length` counts elements (bytes
-    /// for a DataView). A Node `Buffer` crosses as a `Uint8Array`, as in Node.
+    /// for a DataView) or is `None` for a length-tracking view.
     View {
         kind: u8,
         buffer: Box<SerializedValue>,
         byte_offset: u32,
-        length: u32,
+        length: Option<u32>,
     },
 
     /// A `Map`'s entries in insertion order.
@@ -444,27 +478,39 @@ pub const VIEW_KIND_DATA_VIEW: u8 = 0xFF;
 unsafe impl Send for SerializedValue {}
 unsafe impl Sync for SerializedValue {}
 
+impl SerializedValue {
+    /// A failed read exposes no ports. Release them before throwing or
+    /// calling a listener: a JS throw can skip Rust destructors.
+    pub(crate) fn into_received(self) -> Self {
+        match self {
+            Self::UnreadableMessage(_) => Self::UnreadableMessage(Vec::new()),
+            value => value,
+        }
+    }
+}
+
 // ============================================================================
 // Serialization: JSValue (NaN-boxed, arena pointers) → SerializedValue
 // ============================================================================
 //
 // The writer is `thread/clone_write.rs`, the reader `thread/clone_read.rs`.
 
+mod agent_slots;
+mod class_statics;
 mod clone_read;
 #[cfg(perry_gc_instruments)]
 mod clone_timing;
 mod clone_write;
 mod transfer_list;
-pub use clone_read::{deserialize_message, deserialize_nanbox_on_current_thread};
-use clone_write::serialize_capture_for_thread;
-pub use clone_write::{
-    serialize_message, serialize_message_with_ports, serialize_nanbox_for_thread,
-    validate_message_buffer,
+pub use clone_read::{
+    deserialize_message, deserialize_message_event, deserialize_nanbox_on_current_thread,
 };
+pub(crate) use clone_write::serialize_message_with_ports;
+pub use clone_write::{serialize_message, serialize_nanbox_for_thread, validate_message_buffer};
 pub(crate) use transfer_list::structured_clone_transfer_sequence;
 pub use transfer_list::{js_worker_transfer_sequence, worker_data_transfer_sequence};
 
-pub(crate) use crate::thread_hook_slots::fs_thread_codec;
+pub(crate) use crate::thread_hook_slots::{fs_thread_codec, key_thread_codec};
 
 /// Human-readable name for a GC object type that cannot cross a thread
 /// boundary. Used only to build the TypeError message (#6185).
@@ -520,6 +566,20 @@ pub(crate) fn first_unsupported_transfer_type(sv: &SerializedValue) -> Option<&'
         SerializedValue::Closure { captures, .. } => {
             captures.iter().find_map(first_unsupported_transfer_type)
         }
+        SerializedValue::Class { parent, .. } => {
+            parent.as_deref().and_then(first_unsupported_transfer_type)
+        }
+        SerializedValue::ClassEvaluation {
+            parent,
+            captures,
+            fields,
+            ..
+        } => parent
+            .as_deref()
+            .into_iter()
+            .chain(captures.iter().flatten())
+            .chain(fields.iter().map(|(_, _, value)| value))
+            .find_map(first_unsupported_transfer_type),
         SerializedValue::BoxedCapture(inner) => first_unsupported_transfer_type(inner),
         SerializedValue::ScopeCapture(slots) => {
             slots.iter().find_map(first_unsupported_transfer_type)
@@ -551,8 +611,8 @@ unsafe fn unsupported_transfer_error(type_name: &str) -> crate::error::CoreError
     let msg =
         format!("Cannot transfer a {type_name} across a perry/thread boundary (unsupported type)");
     let s = crate::string::js_string_from_bytes(msg.as_ptr(), msg.len() as u32);
-    let err = crate::error::CoreError::type_error(s);
-    err
+
+    crate::error::CoreError::type_error(s)
 }
 
 /// Throw a catchable `TypeError` naming an unsupported cross-thread transfer.
@@ -565,6 +625,25 @@ unsafe fn unsupported_transfer_error(type_name: &str) -> crate::error::CoreError
 /// rejecting the returned promise on the main thread instead.
 unsafe fn throw_unsupported_transfer(type_name: &str) -> ! {
     crate::exception::throw_core(unsupported_transfer_error(type_name));
+}
+
+/// The value of a worker body and whether the body threw it.
+fn settled(result: Result<f64, f64>) -> (f64, bool) {
+    match result {
+        Ok(value) => (value, false),
+        Err(value) => (value, true),
+    }
+}
+
+/// Throw, on the calling thread, what a parallelMap/parallelFilter worker
+/// threw first in input order.
+///
+/// # Safety
+/// Calling thread only; no Rust value with a destructor may be live.
+unsafe fn rethrow_worker_error(error: &SerializedValue) -> ! {
+    guard_transferable(std::slice::from_ref(error));
+    let value = f64::from_bits(deserialize_nanbox_on_current_thread(error));
+    crate::exception::throw_open(value)
 }
 
 /// Main-thread guard: if any value in `values` is non-transferable, throw a
@@ -631,15 +710,46 @@ unsafe fn prepare_worker_literals(code: i64) {
     }
 }
 
+/// The callback of a launch: a function object, else a TypeError on the
+/// calling thread.
+unsafe fn validate_callback(callback: f64) {
+    let ptr = crate::array::js_validate_array_map_callback(0, callback);
+    if !crate::closure::is_closure_ptr(ptr as usize) {
+        throw_unsupported_transfer("Proxy");
+    }
+}
+
+/// The function and the per-agent slots a worker starts with.
+type Launch = (SerializedValue, std::sync::Arc<agent_slots::AgentSlots>);
+
+/// Copy `callback` for its workers, after the elements they get: both decide
+/// which classes a worker reaches.
+unsafe fn launch(callback: f64) -> Launch {
+    let function = serialize_nanbox_for_thread(callback.to_bits());
+    let slots = agent_slots::snapshot();
+    guard_transferable(std::slice::from_ref(&function));
+    (function, slots)
+}
+
+/// Rebuild the function on this worker, rooted in `scope`.
+unsafe fn land<'s>(
+    (function, slots): &Launch,
+    scope: &'s crate::gc::RuntimeHandleScope,
+) -> crate::gc::RuntimeHandle<'s> {
+    slots.adopt();
+    scope.root_nanbox_u64(deserialize_nanbox_on_current_thread(function))
+}
+
+/// Call the function through its ordinary entry: a bound function, a rest
+/// parameter or a missing argument needs more than its code address.
+unsafe fn call_callback(callback: &crate::gc::RuntimeHandle<'_>, args: &[f64]) -> f64 {
+    let this = crate::closure::plain_call_receiver();
+    crate::closure::call_value(callback.get_nanbox_f64(), this, args)
+}
+
 // ============================================================================
 // parallelMap — data-parallel array processing
 // ============================================================================
-
-/// The compiled closure function signature: (closure_header, argument) -> result.
-/// This matches Perry's closure calling convention where the first parameter
-/// is a pointer to the ClosureHeader (for accessing captures) and the second
-/// is the f64 argument.
-type ClosureCallFn = crate::closure::body_call::js_body_fn_ty!(argument);
 
 /// Process an array in parallel across multiple OS threads.
 ///
@@ -690,20 +800,12 @@ pub extern "C" fn js_thread_parallel_map_with_literals(
 }
 
 unsafe fn parallel_map_impl(array_val: f64, closure_val: f64, literal_prepare: i64) -> i64 {
-    // ── 1. Extract closure pointer and code, and root the closure ─
-    // The closure is validated and rooted BEFORE `clean_arr_ptr`: resolving
-    // the array can force-materialize a lazy array — a GC point — and a
-    // moving minor there would strand a raw closure pointer held in an
-    // unrooted local (#6521 review follow-up).
-    let closure_bits = closure_val.to_bits();
-    let closure = (closure_bits & POINTER_MASK) as *const ClosureHeader;
-    if closure.is_null() || (closure as usize) < 0x1000 {
-        // No valid closure — can't call anything
-        return crate::array::js_array_alloc(0) as i64;
-    }
-    let func = (*closure).code();
+    // ── 1. Validate and root the function ────────────────────────────
+    // Before `clean_arr_ptr`: resolving the array can force-materialize a lazy
+    // array, which is a GC point.
+    validate_callback(closure_val);
     let scope = crate::gc::RuntimeHandleScope::new();
-    let closure_handle = scope.root_raw_mut_ptr(closure as *mut ClosureHeader);
+    let callback = scope.root_nanbox_f64(closure_val);
 
     // ── 1b. Extract array pointer from NaN-boxed value ───────────────
     let array_bits = array_val.to_bits();
@@ -723,11 +825,6 @@ unsafe fn parallel_map_impl(array_val: f64, closure_val: f64, literal_prepare: i
         return crate::array::js_array_alloc(0) as i64;
     }
 
-    // Re-derive the (possibly moved) closure now that the GC points above
-    // are behind us; no further GC points before the derefs below.
-    let closure = closure_handle.get_raw_const_ptr::<ClosureHeader>();
-    let closure_ptr_raw = closure as i64;
-
     // ── 2. Determine thread count ────────────────────────────────────
     #[cfg(not(target_os = "wasi"))]
     let num_threads = std::thread::available_parallelism()
@@ -743,13 +840,14 @@ unsafe fn parallel_map_impl(array_val: f64, closure_val: f64, literal_prepare: i
 
     // ── 3. Fast path: single thread (small arrays) ───────────────────
     if num_threads <= 1 {
-        return single_thread_map(arr, len, func, closure_ptr_raw);
+        return single_thread_map(arr, len, &callback);
     }
 
     // ── 4. Serialize all input elements ──────────────────────────────
     // Per-element via `js_array_get_f64`: a sparse array (length > capacity)
     // legally passes `clean_arr_ptr`, so a raw walk over `length` slots
     // reads out of bounds (same rule as in `serialize_array`).
+    agent_slots::begin();
     let mut serialized_elements = Vec::with_capacity(len);
     for i in 0..len {
         let bits = crate::array::js_array_get_f64(arr, i as u32).to_bits();
@@ -759,24 +857,8 @@ unsafe fn parallel_map_impl(array_val: f64, closure_val: f64, literal_prepare: i
     // otherwise cross as `undefined`. Fail loudly on the calling thread.
     guard_transferable(&serialized_elements);
 
-    // ── 5. Serialize closure captures (shared across all threads) ────
-    let serialized_captures: Option<(usize, u32, Vec<SerializedValue>)> = {
-        if !closure.is_null() && (closure as usize) >= 0x1000 {
-            let fp = (*closure).info as usize;
-            let cc = (*closure).capture_count;
-            let actual = real_capture_count(cc) as usize;
-            let base =
-                (closure as *const u8).add(std::mem::size_of::<ClosureHeader>()) as *const f64;
-            let mut caps = Vec::with_capacity(actual);
-            for i in 0..actual {
-                caps.push(serialize_capture_for_thread((*base.add(i)).to_bits()));
-            }
-            guard_transferable(&caps); // #6185: named throw for a captured Map/Set/…
-            Some((fp, cc, caps))
-        } else {
-            None
-        }
-    };
+    // ── 5. Copy the function (shared across all threads) ─────────────
+    let launch = launch(callback.get_nanbox_f64());
 
     // ── 6. Split into chunks and process in parallel ─────────────────
     let chunk_size = len.div_ceil(num_threads);
@@ -793,20 +875,18 @@ unsafe fn parallel_map_impl(array_val: f64, closure_val: f64, literal_prepare: i
         chunks.push(remaining);
         remaining = rest;
     }
-    if !remaining.is_empty() {
-        if let Some(last) = chunks.last_mut() {
-            last.extend(remaining);
-        }
+    if !remaining.is_empty()
+        && let Some(last) = chunks.last_mut()
+    {
+        last.extend(remaining);
     }
-
-    // Wrap captures in Arc for sharing across threads
-    let captures_arc = serialized_captures.map(std::sync::Arc::new);
-    let func_usize = func as usize;
 
     // Scoped threads: all threads must complete before we return.
     // This guarantees no dangling references.
     let mut all_results: Vec<Vec<SerializedValue>> =
         (0..chunks.len()).map(|_| Vec::new()).collect();
+    // Joined in chunk order, so the first one is the first in input order.
+    let mut first_thrown: Option<SerializedValue> = None;
 
     // #8546: workers never run module init; they dispatch through the
     // spawning image's class tables.
@@ -819,12 +899,12 @@ unsafe fn parallel_map_impl(array_val: f64, closure_val: f64, literal_prepare: i
     let shape_seed = crate::object::shapes::worker_shape_seed();
     // The worker's realm inherits the class definitions this agent sees
     // evaluated (their computed member keys); see `inherited_evaluation`.
-    let inherited_classes = crate::object::inherited_evaluation::inherited_evaluations_for_spawn();
+    let inherited_classes = class_statics::inherited_classes_for_spawn();
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(chunks.len());
 
         for (idx, chunk) in chunks.into_iter().enumerate() {
-            let captures_ref = captures_arc.clone();
+            let launch = &launch;
             let class_image = class_image.clone();
             let path_inits = path_inits.clone();
             let shape_seed = shape_seed.clone();
@@ -844,62 +924,54 @@ unsafe fn parallel_map_impl(array_val: f64, closure_val: f64, literal_prepare: i
                 // and sweeps everything it just deserialized.
                 crate::gc::ensure_gc_initialized();
                 crate::object::shapes::install_worker_shape_seed(&shape_seed);
-                crate::object::inherited_evaluation::adopt_inherited_evaluations(inherited_classes);
+                class_statics::adopt_inherited_classes(inherited_classes);
                 unsafe { prepare_worker_literals(literal_prepare) };
                 let mut results = Vec::with_capacity(chunk.len());
+                let mut thrown = None;
 
-                // Reconstruct closure on this thread's arena, rooted for the
-                // whole loop: per-element deserialization below can allocate
-                // and trigger a worker GC, and a bare local is not a root.
-                let gc_scope = crate::gc::RuntimeHandleScope::new();
-                let closure_handle = if let Some(ref caps) = captures_ref {
-                    let (fp, cc, ref cap_vals) = **caps;
-                    let c =
-                        closure::js_closure_alloc(fp as *const crate::closure::JsFunctionInfo, cc);
-                    let h = gc_scope.root_raw_mut_ptr(c);
-                    for (i, cap) in cap_vals.iter().enumerate() {
-                        let bits = deserialize_nanbox_on_current_thread(cap);
-                        crate::closure::js_closure_set_capture_f64(
-                            h.get_raw_mut_ptr::<ClosureHeader>(),
-                            i as u32,
-                            f64::from_bits(bits),
-                        );
+                // Rooted for the whole loop: per-element deserialization below
+                // can allocate and trigger a worker GC.
+                {
+                    let gc_scope = crate::gc::RuntimeHandleScope::new();
+                    let callback = land(launch, &gc_scope);
+
+                    for elem_sv in &chunk {
+                        let arg = f64::from_bits(deserialize_nanbox_on_current_thread(elem_sv));
+                        let result =
+                            crate::exception::catch_js_throw(|| call_callback(&callback, &[arg]));
+                        let (value, failed) = settled(result);
+                        let value = serialize_nanbox_for_thread(value.to_bits());
+                        if failed {
+                            thrown = Some(value);
+                            break;
+                        }
+                        results.push(value);
                     }
-                    Some(h)
-                } else {
-                    None
-                };
-
-                let call_fn: ClosureCallFn =
-                    crate::closure::body_call::js_body_fn!(func_usize as *const u8; argument);
-
-                for elem_sv in &chunk {
-                    let arg = f64::from_bits(deserialize_nanbox_on_current_thread(elem_sv));
-                    let local_closure = closure_handle
-                        .as_ref()
-                        .map(|h| h.get_raw_mut_ptr::<ClosureHeader>() as *const ClosureHeader)
-                        .unwrap_or(ptr::null());
-                    let result = call_fn(local_closure, crate::closure::plain_call_receiver(), arg);
-                    results.push(serialize_nanbox_for_thread(result.to_bits()));
                 }
-
                 // #6185: results are already serialized into agent-independent
                 // form; this arena is about to go away with the scope, so purge
                 // anything this worker left in a global queue.
-                drop(gc_scope);
                 crate::agent::retire_agent(worker_agent);
-                (idx, results)
+                (idx, results, thrown)
             });
             handles.push(handle);
         }
 
         // Collect results in order
         for handle in handles {
-            if let Ok((idx, results)) = handle.join() {
+            if let Ok((idx, results, thrown)) = handle.join() {
                 all_results[idx] = results;
+                if first_thrown.is_none() {
+                    first_thrown = thrown;
+                }
             }
         }
     });
+
+    if let Some(error) = &first_thrown {
+        drop(all_results);
+        rethrow_worker_error(error);
+    }
 
     // ── 7. Deserialize results into main thread's arena ──────────────
     // #6185: a mapper that returns a non-transferable value (e.g. a Map) is a
@@ -933,26 +1005,15 @@ unsafe fn parallel_map_impl(array_val: f64, closure_val: f64, literal_prepare: i
 unsafe fn single_thread_map(
     arr: *const crate::array::ArrayHeader,
     len: usize,
-    func: *const u8,
-    closure_ptr: i64,
+    callback: &crate::gc::RuntimeHandle<'_>,
 ) -> i64 {
-    // Root the input array AND the closure BEFORE allocating the result (the
-    // allocation can trigger a moving minor), and re-derive both from their
-    // rooted handles each iteration — the user callback can allocate too, and
-    // a moved closure would leave later iterations calling through a dangling
-    // capture block (#6521 review).
+    // Root the input array BEFORE allocating the result (the allocation can
+    // trigger a moving minor), and re-derive it and the callback from their
+    // rooted handles each iteration: the callback can allocate too.
     let scope = crate::gc::RuntimeHandleScope::new();
     let arr_handle = scope.root_raw_mut_ptr(arr as *mut crate::array::ArrayHeader);
-    let closure_handle = if closure_ptr != 0 {
-        Some(scope.root_raw_mut_ptr(closure_ptr as *mut ClosureHeader))
-    } else {
-        None
-    };
     let result_arr = crate::array::js_array_alloc(len as u32);
     let result_handle = scope.root_raw_mut_ptr(result_arr);
-
-    let call_fn: ClosureCallFn =
-        crate::closure::body_call::js_body_fn!(func as *const u8; argument);
 
     for i in 0..len {
         // Sparse-safe element read (see `parallel_map_impl`); re-derived from
@@ -961,10 +1022,7 @@ unsafe fn single_thread_map(
             arr_handle.get_raw_mut_ptr::<crate::array::ArrayHeader>(),
             i as u32,
         );
-        let closure = closure_handle
-            .as_ref()
-            .map_or(ptr::null(), |h| h.get_raw_const_ptr::<ClosureHeader>());
-        let result = call_fn(closure, crate::closure::plain_call_receiver(), arg);
+        let result = call_callback(callback, &[arg]);
         let result_arr = result_handle.get_raw_mut_ptr::<crate::array::ArrayHeader>();
         // GC_STORE_AUDIT(BARRIERED): single-thread map result slot uses the shared array slot-store helper.
         store_thread_array_slot(result_arr, i, result.to_bits());
@@ -1005,16 +1063,10 @@ pub extern "C" fn js_thread_parallel_filter_with_literals(
 }
 
 unsafe fn parallel_filter_impl(array_val: f64, closure_val: f64, literal_prepare: i64) -> i64 {
-    // Closure validated and rooted BEFORE `clean_arr_ptr` — same GC-point
-    // ordering as `parallel_map_impl` above (#6521 review follow-up).
-    let closure_bits = closure_val.to_bits();
-    let closure = (closure_bits & POINTER_MASK) as *const ClosureHeader;
-    if closure.is_null() || (closure as usize) < 0x1000 {
-        return crate::array::js_array_alloc(0) as i64;
-    }
-    let func = (*closure).code();
+    // Validated and rooted before `clean_arr_ptr`, as in `parallel_map_impl`.
+    validate_callback(closure_val);
     let scope = crate::gc::RuntimeHandleScope::new();
-    let closure_handle = scope.root_raw_mut_ptr(closure as *mut ClosureHeader);
+    let callback = scope.root_nanbox_f64(closure_val);
 
     let array_bits = array_val.to_bits();
     let arr = (array_bits & POINTER_MASK) as *const crate::array::ArrayHeader;
@@ -1029,10 +1081,6 @@ unsafe fn parallel_filter_impl(array_val: f64, closure_val: f64, literal_prepare
         return crate::array::js_array_alloc(0) as i64;
     }
 
-    // Re-derive the (possibly moved) closure now that the GC points above
-    // are behind us; no further GC points before the derefs below.
-    let closure = closure_handle.get_raw_const_ptr::<ClosureHeader>();
-
     #[cfg(not(target_os = "wasi"))]
     let num_threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -1044,11 +1092,12 @@ unsafe fn parallel_filter_impl(array_val: f64, closure_val: f64, literal_prepare
 
     // Fast path: single thread for small arrays
     if num_threads <= 1 {
-        return single_thread_filter(arr, len, func, closure);
+        return single_thread_filter(arr, len, &callback);
     }
 
     // Serialize input elements (per-element accessor: sparse-safe, see
     // `parallel_map_impl`).
+    agent_slots::begin();
     let mut serialized_elements = Vec::with_capacity(len);
     for i in 0..len {
         let bits = crate::array::js_array_get_f64(arr, i as u32).to_bits();
@@ -1057,19 +1106,7 @@ unsafe fn parallel_filter_impl(array_val: f64, closure_val: f64, literal_prepare
     // #6185: fail loudly on a non-transferable input element.
     guard_transferable(&serialized_elements);
 
-    // Serialize closure captures
-    let serialized_captures: Option<(usize, u32, Vec<SerializedValue>)> = {
-        let fp = (*closure).info as usize;
-        let cc = (*closure).capture_count;
-        let actual = real_capture_count(cc) as usize;
-        let base = (closure as *const u8).add(std::mem::size_of::<ClosureHeader>()) as *const f64;
-        let mut caps = Vec::with_capacity(actual);
-        for i in 0..actual {
-            caps.push(serialize_capture_for_thread((*base.add(i)).to_bits()));
-        }
-        guard_transferable(&caps); // #6185: named throw for a captured Map/Set/…
-        Some((fp, cc, caps))
-    };
+    let launch = launch(callback.get_nanbox_f64());
 
     // Split into chunks
     let chunk_size = len.div_ceil(num_threads);
@@ -1084,18 +1121,17 @@ unsafe fn parallel_filter_impl(array_val: f64, closure_val: f64, literal_prepare
         chunks.push(remaining);
         remaining = rest;
     }
-    if !remaining.is_empty() {
-        if let Some(last) = chunks.last_mut() {
-            last.extend(remaining);
-        }
+    if !remaining.is_empty()
+        && let Some(last) = chunks.last_mut()
+    {
+        last.extend(remaining);
     }
-
-    let captures_arc = serialized_captures.map(std::sync::Arc::new);
-    let func_usize = func as usize;
 
     // Each thread returns (index, kept_elements) — kept elements in original order
     let mut all_results: Vec<Vec<SerializedValue>> =
         (0..chunks.len()).map(|_| Vec::new()).collect();
+    // Joined in chunk order, so the first one is the first in input order.
+    let mut first_thrown: Option<SerializedValue> = None;
 
     let class_image = crate::object::class_image::current_image_handle();
     // Same image, so the same module initializers: a runtime `require` of a
@@ -1106,12 +1142,12 @@ unsafe fn parallel_filter_impl(array_val: f64, closure_val: f64, literal_prepare
     let shape_seed = crate::object::shapes::worker_shape_seed();
     // The worker's realm inherits the class definitions this agent sees
     // evaluated (their computed member keys); see `inherited_evaluation`.
-    let inherited_classes = crate::object::inherited_evaluation::inherited_evaluations_for_spawn();
+    let inherited_classes = class_statics::inherited_classes_for_spawn();
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(chunks.len());
 
         for (idx, chunk) in chunks.into_iter().enumerate() {
-            let captures_ref = captures_arc.clone();
+            let launch = &launch;
             let class_image = class_image.clone();
             let path_inits = path_inits.clone();
             let shape_seed = shape_seed.clone();
@@ -1128,60 +1164,52 @@ unsafe fn parallel_filter_impl(array_val: f64, closure_val: f64, literal_prepare
                 let worker_agent = crate::agent::enter_worker_agent();
                 crate::gc::ensure_gc_initialized();
                 crate::object::shapes::install_worker_shape_seed(&shape_seed);
-                crate::object::inherited_evaluation::adopt_inherited_evaluations(inherited_classes);
+                class_statics::adopt_inherited_classes(inherited_classes);
                 unsafe { prepare_worker_literals(literal_prepare) };
                 let mut kept = Vec::new();
+                let mut thrown = None;
 
-                let gc_scope = crate::gc::RuntimeHandleScope::new();
-                let closure_handle = if let Some(ref caps) = captures_ref {
-                    let (fp, cc, ref cap_vals) = **caps;
-                    let c =
-                        closure::js_closure_alloc(fp as *const crate::closure::JsFunctionInfo, cc);
-                    let h = gc_scope.root_raw_mut_ptr(c);
-                    for (i, cap) in cap_vals.iter().enumerate() {
-                        let bits = deserialize_nanbox_on_current_thread(cap);
-                        crate::closure::js_closure_set_capture_f64(
-                            h.get_raw_mut_ptr::<ClosureHeader>(),
-                            i as u32,
-                            f64::from_bits(bits),
-                        );
-                    }
-                    Some(h)
-                } else {
-                    None
-                };
+                {
+                    let gc_scope = crate::gc::RuntimeHandleScope::new();
+                    let callback = land(launch, &gc_scope);
 
-                let call_fn: ClosureCallFn =
-                    crate::closure::body_call::js_body_fn!(func_usize as *const u8; argument);
-
-                for elem_sv in &chunk {
-                    let arg = f64::from_bits(deserialize_nanbox_on_current_thread(elem_sv));
-                    let local_closure = closure_handle
-                        .as_ref()
-                        .map(|h| h.get_raw_mut_ptr::<ClosureHeader>() as *const ClosureHeader)
-                        .unwrap_or(ptr::null());
-                    let result = call_fn(local_closure, crate::closure::plain_call_receiver(), arg);
-                    let keep = is_truthy_bits(result.to_bits());
-                    if keep {
-                        kept.push(serialize_nanbox_for_thread(arg.to_bits()));
+                    for elem_sv in &chunk {
+                        let arg = f64::from_bits(deserialize_nanbox_on_current_thread(elem_sv));
+                        let result =
+                            crate::exception::catch_js_throw(|| call_callback(&callback, &[arg]));
+                        let (value, failed) = settled(result);
+                        if failed {
+                            thrown = Some(serialize_nanbox_for_thread(value.to_bits()));
+                            break;
+                        }
+                        let keep = is_truthy_bits(value.to_bits());
+                        if keep {
+                            kept.push(serialize_nanbox_for_thread(arg.to_bits()));
+                        }
                     }
                 }
-
                 // #6185: see parallel_map's worker — purge this agent's queue
                 // entries before its arena goes away.
-                drop(gc_scope);
                 crate::agent::retire_agent(worker_agent);
-                (idx, kept)
+                (idx, kept, thrown)
             });
             handles.push(handle);
         }
 
         for handle in handles {
-            if let Ok((idx, kept)) = handle.join() {
+            if let Ok((idx, kept, thrown)) = handle.join() {
                 all_results[idx] = kept;
+                if first_thrown.is_none() {
+                    first_thrown = thrown;
+                }
             }
         }
     });
+
+    if let Some(error) = &first_thrown {
+        drop(all_results);
+        rethrow_worker_error(error);
+    }
 
     // Deserialize kept elements into main thread's arena (preserving order)
     let total: usize = all_results.iter().map(|r| r.len()).sum();
@@ -1209,43 +1237,30 @@ unsafe fn parallel_filter_impl(array_val: f64, closure_val: f64, literal_prepare
 unsafe fn single_thread_filter(
     arr: *const crate::array::ArrayHeader,
     len: usize,
-    func: *const u8,
-    closure: *const ClosureHeader,
+    callback: &crate::gc::RuntimeHandle<'_>,
 ) -> i64 {
-    // Same rooting discipline as single_thread_map: the result allocation
-    // and every user callback can trigger a moving minor, so the array AND
-    // the closure are re-derived from rooted handles each iteration
-    // (#6521 review).
+    // Same rooting discipline as single_thread_map.
     let scope = crate::gc::RuntimeHandleScope::new();
     let arr_handle = scope.root_raw_mut_ptr(arr as *mut crate::array::ArrayHeader);
-    let closure_handle = if closure.is_null() {
-        None
-    } else {
-        Some(scope.root_raw_mut_ptr(closure as *mut ClosureHeader))
-    };
     let result_arr = crate::array::js_array_alloc(len as u32);
     let result_handle = scope.root_raw_mut_ptr(result_arr);
-
-    let call_fn: ClosureCallFn =
-        crate::closure::body_call::js_body_fn!(func as *const u8; argument);
     let mut count = 0u32;
 
     for i in 0..len {
         // Sparse-safe element read (see `parallel_map_impl`); re-derived from
         // the rooted handle each iteration because the callback can move it.
-        let arg = crate::array::js_array_get_f64(
+        // The callback can take the element out of the array.
+        let step = crate::gc::RuntimeHandleScope::new();
+        let arg = step.root_nanbox_f64(crate::array::js_array_get_f64(
             arr_handle.get_raw_mut_ptr::<crate::array::ArrayHeader>(),
             i as u32,
-        );
-        let closure = closure_handle
-            .as_ref()
-            .map_or(ptr::null(), |h| h.get_raw_const_ptr::<ClosureHeader>());
-        let result = call_fn(closure, crate::closure::plain_call_receiver(), arg);
+        ));
+        let result = call_callback(callback, &[arg.get_nanbox_f64()]);
         let keep = is_truthy_bits(result.to_bits());
         if keep {
             let result_arr = result_handle.get_raw_mut_ptr::<crate::array::ArrayHeader>();
             // GC_STORE_AUDIT(BARRIERED): single-thread filter result slot uses the shared array slot-store helper.
-            store_thread_array_slot(result_arr, count as usize, arg.to_bits());
+            store_thread_array_slot(result_arr, count as usize, arg.get_nanbox_u64());
             count += 1;
         }
     }
@@ -1260,10 +1275,6 @@ unsafe fn single_thread_filter(
 // ============================================================================
 
 static ACTIVE_THREAD_JOBS: AtomicUsize = AtomicUsize::new(0);
-
-/// The compiled closure function signature for zero-argument closures.
-/// Takes only the closure header pointer, returns f64 result.
-type ClosureCall0Fn = crate::closure::body_call::js_body_fn_ty!();
 
 /// FFI entry point for `spawn(closure)`.
 ///
@@ -1285,6 +1296,7 @@ pub extern "C" fn js_thread_spawn_with_literals(closure_val: f64, literal_prepar
 
 #[cfg_attr(target_os = "wasi", allow(unreachable_code, unused_variables))]
 unsafe fn spawn_impl(closure_val: f64, literal_prepare: i64) -> *mut crate::promise::Promise {
+    validate_callback(closure_val);
     // WASI's sequential fallback schedules the original closure on this
     // agent's promise queue. The queue/then machinery roots the closure and
     // result, preserves async context, catches throws and adopts promises.
@@ -1296,43 +1308,18 @@ unsafe fn spawn_impl(closure_val: f64, literal_prepare: i64) -> *mut crate::prom
         let source = crate::promise::js_promise_resolved(f64::from_bits(TAG_UNDEFINED));
         return crate::promise::js_promise_then(
             source,
-            (closure.get_nanbox_f64().to_bits() & POINTER_MASK) as *const ClosureHeader,
+            (closure.get_nanbox_f64().to_bits() & POINTER_MASK)
+                as *const crate::closure::ClosureHeader,
             std::ptr::null(),
         );
     }
-    // ── 0. Extract closure pointer and body info ──────────────────────
-    let closure_bits = closure_val.to_bits();
-    let closure = (closure_bits & POINTER_MASK) as *const ClosureHeader;
-    let info_usize = if !closure.is_null() && (closure as usize) >= 0x1000 {
-        (*closure).info as usize
-    } else {
-        // No valid closure — return a resolved promise with undefined
-        let promise = crate::promise::js_promise_new();
-        crate::promise::js_promise_resolve(promise, f64::from_bits(TAG_UNDEFINED));
-        return promise;
-    };
-
-    // ── 1. Serialize closure captures (before allocating the promise) ─
-    // #6185: a captured non-transferable value (Map/Set/Promise/…) must throw
-    // a named TypeError here on the calling thread. Serializing *before* the
-    // promise is allocated keeps the throw clean — `js_throw` longjmps and does
-    // not run Rust destructors, so a pinned promise allocated first would leak.
-    let serialized_captures: Option<(u32, Vec<SerializedValue>)> = {
-        let cc = (*closure).capture_count;
-        let actual = real_capture_count(cc) as usize;
-        if actual > 0 {
-            let base =
-                (closure as *const u8).add(std::mem::size_of::<ClosureHeader>()) as *const f64;
-            let mut caps = Vec::with_capacity(actual);
-            for i in 0..actual {
-                caps.push(serialize_capture_for_thread((*base.add(i)).to_bits()));
-            }
-            guard_transferable(&caps);
-            Some((cc, caps))
-        } else {
-            None
-        }
-    };
+    // ── 1. Copy the function (before allocating the promise) ──────────
+    // #6185: a captured non-transferable value (Promise, …) must throw a named
+    // TypeError here on the calling thread. Copying *before* the promise is
+    // allocated keeps the throw clean: a pinned promise allocated first would
+    // leak.
+    agent_slots::begin();
+    let launch = launch(closure_val);
 
     // ── 2. Allocate Promise on main thread ───────────────────────────
     // Cross-thread variant: this promise is referenced only by a raw usize
@@ -1360,7 +1347,7 @@ unsafe fn spawn_impl(closure_val: f64, literal_prepare: i64) -> *mut crate::prom
     let shape_seed = crate::object::shapes::worker_shape_seed();
     // The worker's realm inherits the class definitions this agent sees
     // evaluated (their computed member keys); see `inherited_evaluation`.
-    let inherited_classes = crate::object::inherited_evaluation::inherited_evaluations_for_spawn();
+    let inherited_classes = class_statics::inherited_classes_for_spawn();
 
     // ── 3. Spawn background thread ───────────────────────────────────
     ACTIVE_THREAD_JOBS.fetch_add(1, Ordering::SeqCst);
@@ -1375,65 +1362,42 @@ unsafe fn spawn_impl(closure_val: f64, literal_prepare: i64) -> *mut crate::prom
         // cross a GC trigger (see the parallel_map worker for rationale).
         crate::gc::ensure_gc_initialized();
         crate::object::shapes::install_worker_shape_seed(&shape_seed);
-        crate::object::inherited_evaluation::adopt_inherited_evaluations(inherited_classes);
+        class_statics::adopt_inherited_classes(inherited_classes);
         unsafe { prepare_worker_literals(literal_prepare) };
-        // Reconstruct closure in this thread's arena, rooted across the
-        // capture-deserialization allocations.
-        let gc_scope = crate::gc::RuntimeHandleScope::new();
-        let closure_handle = if let Some((cc, ref cap_vals)) = serialized_captures {
-            let c =
-                closure::js_closure_alloc(info_usize as *const crate::closure::JsFunctionInfo, cc);
-            let h = gc_scope.root_raw_mut_ptr(c);
-            for (i, cap) in cap_vals.iter().enumerate() {
-                unsafe {
-                    let bits = deserialize_nanbox_on_current_thread(cap);
-                    crate::closure::js_closure_set_capture_f64(
-                        h.get_raw_mut_ptr::<ClosureHeader>(),
-                        i as u32,
-                        f64::from_bits(bits),
-                    );
-                }
-            }
-            h
-        } else {
-            // No captures — create a minimal closure header
-            gc_scope.root_raw_mut_ptr(closure::js_closure_alloc(
-                info_usize as *const crate::closure::JsFunctionInfo,
-                0,
-            ))
-        };
-
-        // Call the function. Every perry build is `panic = "abort"`: a panic in
-        // the body ends the process, so there is no unwind to catch here.
-        let result = {
-            let code = unsafe { (*(info_usize as *const crate::closure::JsFunctionInfo)).code };
-            let call_fn: ClosureCall0Fn = unsafe { crate::closure::body_call::js_body_fn!(code;) };
-            let local_closure =
-                closure_handle.get_raw_mut_ptr::<ClosureHeader>() as *const ClosureHeader;
-            call_fn(local_closure, crate::closure::plain_call_receiver())
-        };
-        // Serialize result for transfer back to the spawning agent.
-        let serialized_result = unsafe { serialize_nanbox_for_thread(result.to_bits()) };
-        queue_thread_result(owner_agent, promise_usize, serialized_result);
-
-        // #6185: this worker's arena is about to be unmapped. Drop the shadow
-        // scope first (the result is already serialized into owner-independent
-        // form above), then purge any queue entry still tagged with this agent —
+        {
+            let gc_scope = crate::gc::RuntimeHandleScope::new();
+            // Call the function. Every perry build is `panic = "abort"`: a panic in
+            // the body ends the process, so there is no unwind to catch here.
+            let result = unsafe {
+                let callback = land(&launch, &gc_scope);
+                crate::exception::catch_js_throw(|| call_callback(&callback, &[]))
+            };
+            // Serialize the result, or the value the body threw, for transfer back
+            // to the spawning agent: a throw rejects the promise there.
+            let (value, threw) = settled(result);
+            let serialized_result = unsafe { serialize_nanbox_for_thread(value.to_bits()) };
+            queue_thread_result_with_mode(owner_agent, promise_usize, serialized_result, threw);
+        }
+        // #6185: this worker's arena is about to be unmapped. The handle
+        // scope has ended (the result is already serialized into owner-independent
+        // form above), so purge any queue entry still tagged with this agent —
         // nothing can ever legally settle those, and their pointers are about to
         // dangle. Must run AFTER the result is queued: that entry is tagged with
         // `owner_agent`, not `worker_agent`, so it survives the purge.
-        drop(gc_scope);
         crate::agent::retire_agent(worker_agent);
     });
 
     promise
 }
 
+pub use agent_slots::{js_thread_agent_slot, js_thread_agent_slots};
+mod global_guard;
+pub(crate) use global_guard::refuse_other_agent_capture;
+pub use global_guard::{js_thread_global_read_refused, js_thread_global_write_refused};
 mod global_transfer;
-pub use global_transfer::{js_thread_global_materialize, js_thread_global_publish};
 mod pending_results;
 pub(crate) use pending_results::purge_agent_thread_results;
-use pending_results::queue_thread_result;
+use pending_results::queue_thread_result_with_mode;
 pub use pending_results::{
     js_thread_has_pending, js_thread_process_pending, queue_promise_string_rejection,
     queue_promise_string_result, thread_job_begin,
@@ -1460,6 +1424,10 @@ mod constfn_transfer_tests;
 #[cfg(all(test, not(target_os = "wasi")))]
 #[path = "thread_literal_launch_tests.rs"]
 mod literal_launch_tests;
+
+#[cfg(test)]
+#[path = "thread/clone_identity_tests.rs"]
+mod clone_identity_tests;
 
 #[cfg(test)]
 #[path = "thread/shape_clone_tests.rs"]

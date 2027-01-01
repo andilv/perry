@@ -41,6 +41,8 @@ use turnloop_tls::rustls::{
     unbuffered::{ConnectionState, EncodeError, UnbufferedStatus},
 };
 
+use crate::exporter::{ExportError, Exporter};
+
 /// Retained ciphertext scratch. One TLS record is at most ~16 KiB plus
 /// overhead; 64 KiB covers a handshake flight without reallocating.
 const SCRATCH_CAPACITY: usize = 64 * 1024;
@@ -124,6 +126,8 @@ impl Endpoint for rustls::server::UnbufferedServerConnection {
 enum Side {
     Client(Box<rustls::client::UnbufferedClientConnection>),
     Server(Box<rustls::server::UnbufferedServerConnection>),
+    /// A server that still asks the program what to handshake with.
+    Unstarted,
 }
 
 /// One TLS connection's state — client or server — driven by the host.
@@ -134,6 +138,7 @@ pub struct TlsSession {
     /// server_name` has no unbuffered counterpart), so it is read from the
     /// ClientHello as it arrives; see [`sni`].
     sni: sni::Capture,
+    exporter: Exporter,
     buffers: Buffers,
     handshaking: bool,
     handshake_reported: bool,
@@ -142,29 +147,51 @@ pub struct TlsSession {
 impl TlsSession {
     /// A client session over a caller-built rustls config.
     pub fn client(
-        config: Arc<rustls::ClientConfig>,
+        mut config: Arc<rustls::ClientConfig>,
         server_name: rustls::pki_types::ServerName<'static>,
     ) -> Result<Self, rustls::Error> {
+        let exporter = Exporter::client(&mut config);
         let conn = rustls::client::UnbufferedClientConnection::new(config, server_name)?;
         Ok(Self::with(
             Side::Client(Box::new(conn)),
             sni::Capture::Done(None),
+            exporter,
         ))
     }
 
     /// A server session for one accepted connection.
-    pub fn server(config: Arc<rustls::ServerConfig>) -> Result<Self, rustls::Error> {
+    pub fn server(mut config: Arc<rustls::ServerConfig>) -> Result<Self, rustls::Error> {
+        let exporter = Exporter::server(&mut config);
         let conn = rustls::server::UnbufferedServerConnection::new(config)?;
         Ok(Self::with(
             Side::Server(Box::new(conn)),
             sni::Capture::default(),
+            exporter,
         ))
     }
 
-    fn with(side: Side, sni: sni::Capture) -> Self {
+    /// The session of an accepted connection before [`TlsSession::start`].
+    pub fn unstarted() -> Self {
+        Self::with(
+            Side::Unstarted,
+            sni::Capture::default(),
+            Exporter::default(),
+        )
+    }
+
+    /// The handshake of an unstarted session can begin.
+    pub fn start(&mut self, mut config: Arc<rustls::ServerConfig>) -> Result<(), rustls::Error> {
+        self.exporter = Exporter::server(&mut config);
+        let conn = rustls::server::UnbufferedServerConnection::new(config)?;
+        self.side = Side::Server(Box::new(conn));
+        Ok(())
+    }
+
+    fn with(side: Side, sni: sni::Capture, exporter: Exporter) -> Self {
         Self {
             side,
             sni,
+            exporter,
             buffers: Buffers {
                 input: Vec::with_capacity(16 * 1024),
                 scratch: vec![0; SCRATCH_CAPACITY],
@@ -191,6 +218,7 @@ impl TlsSession {
         match &self.side {
             Side::Client(c) => c.alpn_protocol(),
             Side::Server(s) => s.alpn_protocol(),
+            Side::Unstarted => None,
         }
     }
 
@@ -200,6 +228,7 @@ impl TlsSession {
         match &self.side {
             Side::Client(c) => c.peer_certificates(),
             Side::Server(s) => s.peer_certificates(),
+            Side::Unstarted => None,
         }
     }
 
@@ -208,11 +237,36 @@ impl TlsSession {
         match &self.side {
             Side::Client(c) => c.protocol_version(),
             Side::Server(s) => s.protocol_version(),
+            Side::Unstarted => None,
         }
     }
 
-    /// The SNI host name the client sent, normalised as rustls normalises it
-    /// (lower-cased, trailing dot removed; an IP literal is not a name). Always
+    /// OpenSSL's name of the negotiated cipher and the standard one.
+    pub fn cipher(&self) -> Option<(String, String)> {
+        Some(crate::cipher_names(self.suite()?.suite()))
+    }
+
+    fn suite(&self) -> Option<rustls::SupportedCipherSuite> {
+        match &self.side {
+            Side::Client(c) => c.negotiated_cipher_suite(),
+            Side::Server(s) => s.negotiated_cipher_suite(),
+            Side::Unstarted => None,
+        }
+    }
+
+    /// `socket.exportKeyingMaterial()`.
+    pub fn export_keying_material(
+        &self,
+        length: usize,
+        label: &[u8],
+        context: Option<&[u8]>,
+    ) -> Result<Vec<u8>, ExportError> {
+        let suite = self.suite().filter(|_| !self.handshaking);
+        self.exporter.export(suite, length, label, context)
+    }
+
+    /// The SNI host name the client sent, in its own case (trailing dot
+    /// removed; an IP literal is not a name). Always
     /// `None` on a client session.
     pub fn server_name(&self) -> Option<&str> {
         self.sni.name()
@@ -260,6 +314,9 @@ impl TlsSession {
         }
         b.input.extend_from_slice(ciphertext);
         self.sni.feed(ciphertext);
+        if matches!(self.side, Side::Client(_)) {
+            self.exporter.server_sent(ciphertext);
+        }
     }
 
     /// Queue application data; it is encrypted as soon as the handshake allows.
@@ -285,7 +342,11 @@ impl TlsSession {
 
     /// Take the ciphertext that must be written to the transport.
     pub fn take_output(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.buffers.out)
+        let out = std::mem::take(&mut self.buffers.out);
+        if matches!(self.side, Side::Server(_)) {
+            self.exporter.server_sent(&out);
+        }
+        out
     }
 
     /// Whether any ciphertext is waiting to be written.
@@ -306,7 +367,9 @@ impl TlsSession {
             for _ in 0..4096 {
                 let action = match &mut self.side {
                     Side::Client(c) => step(c.as_mut(), &mut self.buffers),
+                    Side::Server(s) if needs_header(s, &self.buffers.input) => break,
                     Side::Server(s) => step(s.as_mut(), &mut self.buffers),
+                    Side::Unstarted => break,
                 };
                 if self.buffers.failed.is_some() || matches!(action, Action::Blocked) {
                     break;
@@ -318,12 +381,14 @@ impl TlsSession {
             match &mut self.side {
                 Side::Client(c) => drain_alert(c.as_mut(), &mut self.buffers),
                 Side::Server(s) => drain_alert(s.as_mut(), &mut self.buffers),
+                Side::Unstarted => {}
             }
         }
         progress.peer_closed = self.buffers.peer_closed;
         let still = match &self.side {
             Side::Client(c) => c.is_handshaking(),
             Side::Server(s) => s.is_handshaking(),
+            Side::Unstarted => true,
         };
         if self.handshaking && !still && self.buffers.failed.is_none() {
             self.handshaking = false;
@@ -336,19 +401,55 @@ impl TlsSession {
     }
 }
 
+/// Node's code for a client that sent no certificate to a server that needs one.
+pub const NO_PEER_CERTIFICATE: &str = "ERR_SSL_PEER_DID_NOT_RETURN_A_CERTIFICATE";
+
 fn failure_of(error: &rustls::Error) -> Failure {
     Failure {
-        code: turnloop_tls::node_error_code(error),
-        message: error.to_string(),
+        code: match error {
+            rustls::Error::NoCertificatesPresented => NO_PEER_CERTIFICATE,
+            rustls::Error::PeerIncompatible(
+                rustls::PeerIncompatible::Tls12NotOffered
+                | rustls::PeerIncompatible::Tls12NotOfferedOrEnabled
+                | rustls::PeerIncompatible::SupportedVersionsExtensionRequired,
+            ) => "ERR_SSL_UNSUPPORTED_PROTOCOL",
+            _ => crate::verify::node_code(error),
+        },
+        message: crate::verify::node_text(error),
     }
 }
 
+/// Whether a server must read on before it judges the client: OpenSSL waits for
+/// a record header, five bytes, where rustls refuses at the first byte.
+pub fn needs_header(server: &rustls::server::UnbufferedServerConnection, input: &[u8]) -> bool {
+    server.protocol_version().is_none() && input.len() < 5
+}
+
+/// The code OpenSSL gives to a peer that does not speak TLS, by the first bytes
+/// of what it sent. `None` when `error` is another one.
+pub fn not_tls_code(error: &rustls::Error, sent: &[u8]) -> Option<&'static str> {
+    let rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType) = error else {
+        return None;
+    };
+    let methods = [
+        "GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "OPTIONS ", "PATCH ",
+    ];
+    let is = |method: &str| sent.starts_with(&method.as_bytes()[..method.len().min(5)]);
+    Some(if methods.into_iter().any(is) {
+        "ERR_SSL_HTTP_REQUEST"
+    } else if is("CONNECT ") {
+        "ERR_SSL_HTTPS_PROXY_REQUEST"
+    } else {
+        "ERR_SSL_WRONG_VERSION_NUMBER"
+    })
+}
+
 fn record_failure(buffers: &mut Buffers, error: &rustls::Error) {
-    buffers.invalid_content_type = matches!(
-        error,
-        rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType)
-    );
-    buffers.failed = Some(failure_of(error));
+    let not_tls = not_tls_code(error, &buffers.input);
+    buffers.invalid_content_type = not_tls.is_some();
+    let mut failure = failure_of(error);
+    failure.code = not_tls.unwrap_or(failure.code);
+    buffers.failed = Some(failure);
 }
 
 fn internal_failure(message: String) -> Failure {
@@ -522,7 +623,7 @@ fn flush_scratch(b: &mut Buffers) {
     b.scratch_len = 0;
 }
 
-mod sni;
+pub(crate) mod sni;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

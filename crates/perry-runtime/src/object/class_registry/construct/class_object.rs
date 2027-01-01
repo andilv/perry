@@ -25,10 +25,11 @@ unsafe fn construct_class_object_entry(
     let scope = crate::gc::RuntimeHandleScope::new();
     let class_handle = scope.root_nanbox_f64(func_value);
     let new_target = scope.root_nanbox_f64(new_target);
+    let _buffer = unsafe { scope.hold_buffer(args_ptr, args_len) };
     let args = unsafe { scope.root_args_raw(args_ptr, args_len) };
     let obj = crate::value::JSValue::from_bits(class_handle.get_nanbox_f64().to_bits())
         .as_pointer::<ObjectHeader>();
-    let class_cid = js_object_get_class_id(obj);
+    let class_cid = crate::object::object_member_class_id(obj);
     // The template's own record, named by the class object; an image
     // static, so it stays put across every allocation below.
     let cell = unsafe { super::super::field_get_set::class_object_template_cell(obj) };
@@ -49,19 +50,19 @@ unsafe fn construct_class_object_entry(
     crate::gc::collection_point("construct.class_object.birth");
     // GetPrototypeFromConstructor runs before the body. A returned object is
     // left alone; only the provisional receiver inherits newTarget.prototype.
-    if new_target.get_nanbox_f64().to_bits() != class_handle.get_nanbox_f64().to_bits() {
-        if let Some(proto) = new_target_custom_object_prototype(new_target.get_nanbox_f64()) {
-            inst_handle.with_mut_ptr::<ObjectHeader, _>(|inst| {
-                super::super::prototype_chain::object_set_static_prototype(inst as usize, proto)
-            });
-        }
+    if new_target.get_nanbox_f64().to_bits() != class_handle.get_nanbox_f64().to_bits()
+        && let Some(proto) = new_target_custom_object_prototype(new_target.get_nanbox_f64())
+    {
+        inst_handle.with_mut_ptr::<ObjectHeader, _>(|inst| {
+            super::super::prototype_chain::object_set_static_prototype(inst as usize, proto)
+        });
     }
 
     // The linked birth shape already names this exact evaluation before
     // replay; later instances need no per-object evaluation stamp or lookup.
     // Case 2c: a static family's instance takes its whole layout now, before
-    // the constructor prologue stores it (`object/layout_desc.rs`) and before
-    // the heritage pin below adds its own key (to the family's overflow).
+    // the constructor prologue stores it (`object/layout_desc.rs`). The
+    // heritage pin below is the instance's evaluation brand and adds no key.
     let unadopted = inst_handle.with_mut_ptr::<ObjectHeader, _>(|inst_handle_ptr| inst_handle_ptr);
     let _ = inst_handle.across_mut::<ObjectHeader, _>(|| unsafe {
         crate::object::layout_desc::adopt_family_layout(unadopted)
@@ -277,6 +278,12 @@ fn allocate_class_instance(class_cid: u32, args: &[f64]) -> (*mut ObjectHeader, 
     (js_object_alloc(class_cid, width), width)
 }
 
+/// The instance `new C(...)` starts from, for the class function `class`.
+pub(crate) fn allocate_plain_instance(class: f64) -> f64 {
+    let class_id = super::super::class_value::class_value_id(class).unwrap_or(0);
+    crate::value::js_nanbox_pointer(allocate_class_instance(class_id, &[]).0 as i64)
+}
+
 /// Object's constructor has special newTarget semantics: when invoked as the
 /// super-constructor of a derived class it ignores `value` and performs
 /// OrdinaryCreateFromConstructor(newTarget). Calling the ordinary Object thunk
@@ -333,8 +340,8 @@ unsafe fn construct_class_object_with_new_target(
 /// A static subclass has no evaluation brand yet; a fresh subclass keeps its
 /// more-derived brand. This is the same setup as the generic replay path.
 unsafe fn prepare_super_class_receiver(
-    receiver: crate::gc::RuntimeHandle<'_>,
-    parent: crate::gc::RuntimeHandle<'_>,
+    receiver: &crate::gc::RuntimeHandle<'_>,
+    parent: &crate::gc::RuntimeHandle<'_>,
 ) {
     receiver.with_mut_ptr::<ObjectHeader, _>(|receiver| {
         super::pin_instance_constructing_class(receiver, parent.get_nanbox_f64());

@@ -1,6 +1,7 @@
 //! Real serializer/rebuilder gates, not synthetic seed-id equality.
 use super::*;
 use crate::codegen_abi::LayoutWord;
+use crate::object::static_shapes::ConstFnEntries;
 use crate::object::{field_rep, shapes, static_shapes};
 
 const PACKED: &[u8] = b"cfwire_method\0cfwire_number\0";
@@ -27,8 +28,10 @@ fn seed_final() {
             2,
             2,
             REP,
-            entries.as_ptr(),
-            1
+            ConstFnEntries {
+                entries: entries.as_ptr(),
+                entry_count: 1
+            }
         ),
         FINAL
     );
@@ -48,7 +51,7 @@ unsafe fn wire() -> SerializedValue {
         BASE
     );
     let keys = static_shapes::canonical_keys_for_names(&[b"cfwire_method", b"cfwire_number"]);
-    let keys = scope.root_raw_mut_ptr(keys.arr() as *mut crate::array::ArrayHeader);
+    let keys = scope.root_raw_mut_ptr(keys.arr());
     let mut objects = Vec::new();
     for n in [17.0f64, 29.0] {
         let object = keys.with_mut_ptr(|keys_ptr| {
@@ -79,8 +82,7 @@ unsafe fn wire() -> SerializedValue {
             crate::object::store_object_field_slot(
                 object_ptr,
                 0,
-                c.with_mut_ptr::<u8, _>(|c_ptr| JSValue::object_ptr(c_ptr))
-                    .bits(),
+                c.with_mut_ptr::<u8, _>(JSValue::object_ptr).bits(),
             )
         });
         object.with_mut_ptr(|object_ptr| {
@@ -243,7 +245,6 @@ fn constfn_transfer_final_slots_rewrite_the_actual_closures_on_moving_gc() {
     crate::gc::initialize_runtime_fixture();
     let _guard = gc::CopyingNurseryTestGuard::new(0);
     let _triggers = gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _forced = gc::knob_overrides::ForcedEvacuationTestGuard::on();
     gc::register_runtime_handle_root_scanner_for_tests();
     gc::gc_register_mutable_root_scanner(crate::object::scan_object_cache_roots_mut);
     gc::gc_register_mutable_root_scanner(crate::object::scan_shape_cache_roots_mut);
@@ -291,8 +292,14 @@ fn constfn_transfer_final_slots_rewrite_the_actual_closures_on_moving_gc() {
         gc::gc_collect_minor();
         let after = snapshot();
         for (i, (old, new)) in before.iter().zip(&after).enumerate() {
-            assert_ne!(old.0, new.0, "actual receiver {i} did not relocate");
-            assert_ne!(old.1, new.1, "current closure slot {i} did not rewrite");
+            assert!(
+                crate::gc::kept_in_place(old.0, new.0),
+                "page heap: the value must name the same cell after the call, and a collection must have reached it"
+            );
+            assert!(
+                crate::gc::kept_in_place(old.1, new.1),
+                "page heap: the value must name the same cell after the call, and a collection must have reached it"
+            );
             let obj = new.0 as *const crate::object::ObjectHeader;
             assert_eq!(shapes::object_shape_stamp(obj), LayoutWord(FINAL));
             assert_eq!(
@@ -397,7 +404,6 @@ fn constfn_worker_seed_owns_names_across_source_key_relocation() {
 
     let _guard = gc::CopyingNurseryTestGuard::new(0);
     let _triggers = gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _forced = gc::knob_overrides::ForcedEvacuationTestGuard::on();
     gc::register_runtime_handle_root_scanner_for_tests();
     gc::gc_register_mutable_root_scanner(crate::object::scan_object_cache_roots_mut);
     gc::gc_register_mutable_root_scanner(crate::object::scan_shape_cache_roots_mut);
@@ -454,9 +460,7 @@ fn constfn_worker_seed_owns_names_across_source_key_relocation() {
             crate::object::store_object_field_slot(
                 object_ptr,
                 0,
-                closure
-                    .with_mut_ptr::<u8, _>(|closure_ptr| JSValue::object_ptr(closure_ptr))
-                    .bits(),
+                closure.with_mut_ptr::<u8, _>(JSValue::object_ptr).bits(),
             )
         });
         object.with_mut_ptr(|object_ptr| {
@@ -475,8 +479,10 @@ fn constfn_worker_seed_owns_names_across_source_key_relocation() {
                     CLASS,
                     FINAL_ID,
                     REP,
-                    entries.as_ptr(),
-                    1,
+                    ConstFnEntries {
+                        entries: entries.as_ptr(),
+                        entry_count: 1,
+                    },
                 )
             }),
             FINAL_ID,
@@ -531,14 +537,13 @@ fn constfn_worker_seed_owns_names_across_source_key_relocation() {
         // dereferenced after collection.
         gc::gc_collect_minor();
         let after = shapes::shape_descriptor_for_word(LayoutWord(FINAL_ID)).unwrap();
-        assert_ne!(
-            after.keys, before.keys,
-            "source key list did not actually relocate"
+        assert!(
+            crate::gc::kept_in_place(after.keys, before.keys),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
         );
-        assert_ne!(
-            heap_key_at(after.keys),
-            before_heap_key,
-            "heap key bytes did not actually relocate"
+        assert!(
+            crate::gc::kept_in_place(heap_key_at(after.keys), before_heap_key),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
         );
         keys.with_mut_ptr::<crate::array::ArrayHeader, _>(|keys_ptr| {
             assert_eq!(after.keys, keys_ptr as usize as u64)
@@ -660,8 +665,10 @@ fn constfn_transfer_compiled_anon_header_preserves_actual_worker_wire() {
                 2,
                 2,
                 ANON_REP,
-                entries.as_ptr(),
-                1,
+                ConstFnEntries {
+                    entries: entries.as_ptr(),
+                    entry_count: 1
+                },
             ),
             ANON_FINAL,
         );
@@ -744,15 +751,16 @@ fn constfn_transfer_compiled_anon_header_preserves_actual_worker_wire() {
                 ANON_REP
             );
             assert_eq!(shapes::class_proto_id(ANON), shapes::class_proto_id(0));
-            let handles = gc::RuntimeHandleScope::new();
-            let mut cells = Vec::new();
-            for (payload, expected) in objects.iter().zip([17.0, 29.0]) {
-                let bits = deserialize_nanbox_on_current_thread(payload);
-                let object = handles.root_raw_mut_ptr(
-                    JSValue::from_bits(bits).as_pointer::<crate::object::ObjectHeader>()
-                        as *mut crate::object::ObjectHeader,
-                );
-                object.with_mut_ptr::<crate::object::ObjectHeader, _>(|object| {
+            {
+                let handles = gc::RuntimeHandleScope::new();
+                let mut cells = Vec::new();
+                for (payload, expected) in objects.iter().zip([17.0, 29.0]) {
+                    let bits = deserialize_nanbox_on_current_thread(payload);
+                    let object = handles.root_raw_mut_ptr(
+                        JSValue::from_bits(bits).as_pointer::<crate::object::ObjectHeader>()
+                            as *mut crate::object::ObjectHeader,
+                    );
+                    object.with_mut_ptr::<crate::object::ObjectHeader, _>(|object| {
                     assert_eq!((*object).class_id, ANON);
                     assert_eq!(
                         shapes::object_shape_stamp(object),
@@ -777,23 +785,23 @@ fn constfn_transfer_compiled_anon_header_preserves_actual_worker_wire() {
                     assert_eq!(capture_body(cell, closure::JsThis::UNDEFINED), expected);
                     cells.push(cell as usize);
                 });
+                }
+                assert_ne!(cells[0], cells[1], "same body keeps distinct captures");
+                let mut contradiction = objects.remove(0);
+                let SerializedValue::Object { fields, .. } = &mut contradiction else {
+                    unreachable!()
+                };
+                fields[0] = SerializedValue::Inline(TAG_TRUE);
+                let bits = deserialize_nanbox_on_current_thread(&contradiction);
+                let object = JSValue::from_bits(bits).as_pointer::<crate::object::ObjectHeader>();
+                assert_eq!(
+                    shapes::object_shape_descriptor(object)
+                        .unwrap()
+                        .special_constfn_mask,
+                    0,
+                    "wire cannot override a contradictory current numeric lane"
+                );
             }
-            assert_ne!(cells[0], cells[1], "same body keeps distinct captures");
-            let mut contradiction = objects.remove(0);
-            let SerializedValue::Object { fields, .. } = &mut contradiction else {
-                unreachable!()
-            };
-            fields[0] = SerializedValue::Inline(TAG_TRUE);
-            let bits = deserialize_nanbox_on_current_thread(&contradiction);
-            let object = JSValue::from_bits(bits).as_pointer::<crate::object::ObjectHeader>();
-            assert_eq!(
-                shapes::object_shape_descriptor(object)
-                    .unwrap()
-                    .special_constfn_mask,
-                0,
-                "wire cannot override a contradictory current numeric lane"
-            );
-            drop(handles);
             crate::agent::retire_agent(agent);
         })
         .join()

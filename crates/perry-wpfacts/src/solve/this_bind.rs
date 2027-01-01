@@ -13,7 +13,7 @@ impl Model {
     /// function) through the call's relay node (`CallArgs`). A builtin
     /// namespace value runs per (call, receiver) as before (`BuiltinCallee`).
     /// The result is the same as one `CallThis` per (callee, call, origin).
-    pub(super) fn bind_via(&mut self, callee: NodeId, call: CallId, origin: Tok) {
+    pub(crate) fn bind_via(&mut self, callee: NodeId, call: CallId, origin: Tok) {
         let pc = self.prov_call;
         if self.prov.is_some() {
             self.prov_call = call + 1;
@@ -23,7 +23,7 @@ impl Model {
     }
 
     pub(super) fn bind_via_bound(&mut self, callee: NodeId, call: CallId, origin: Tok) {
-        if !self.callthis_done.insert((callee, call, origin)) {
+        if !self.callthis_done.insert(callee, call, origin) {
             return;
         }
         self.rel(|| format!("callthis {callee} {call} {origin}"));
@@ -61,7 +61,7 @@ impl Model {
                 r
             }
         };
-        if self.relay_done.insert((call, callee)) {
+        if self.callthis_done.relate(callee, call) {
             self.edge_quiet(callee, relay);
         }
         let sites = self.callee_sites.entry(callee).or_default();
@@ -79,7 +79,8 @@ impl Model {
                 if self.past_work_bound() {
                     break;
                 }
-                if self.per_receiver_callee(t) {
+                // R-SITE-TOKEN: the relay's `CallArgs` states the site.
+                if self.per_receiver_callee(t) && !self.site_only(callee, t) {
                     self.call_tok(call, t, Some(origin));
                 }
             }
@@ -87,12 +88,11 @@ impl Model {
         }
     }
 
-    /// Rule R-THIS-CALLABLE: the values the `this` half acts on, a
-    /// function, ⊤ and the any-native (`this_to`, `this_calls`,
-    /// `fb_lookup_recv`). For every other value all three are no-ops.
+    /// Values on which `this_to` and `this_calls` can act.
     pub(super) fn this_acts_on(&self, t: Tok) -> bool {
         match self.toks[t as usize] {
-            TokKind::Func(..) => !self.thiscallable_sabotage,
+            // R-GEN-NOT-CALLABLE: a generator object is no function.
+            TokKind::Func(..) => !self.thiscallable_sabotage && !self.generator_object(t),
             TokKind::Top | TokKind::BuiltinFn(Native::Any) => true,
             _ => false,
         }
@@ -101,7 +101,9 @@ impl Model {
     /// R-THIS-CALLABLE: the values of the instance half (`this_calls`),
     /// listed on the method node.
     fn this_listed(&self, t: Tok) -> bool {
-        matches!(self.toks[t as usize], TokKind::Func(..)) && !self.thiscallable_sabotage
+        matches!(self.toks[t as usize], TokKind::Func(..))
+            && !self.thiscallable_sabotage
+            && !self.generator_object(t)
     }
 
     /// R-THIS-CALLABLE: the `this` half of method node `n` runs from now
@@ -146,7 +148,7 @@ impl Model {
         if !self.thiscallable_sabotage {
             let mut all = Vec::new();
             pts.sorted_into(&mut all);
-            all.retain(|&t| matches!(self.toks[t as usize], TokKind::Func(..)));
+            all.retain(|&t| self.this_listed(t));
             debug_assert_eq!(&all, out, "R-THIS-CALLABLE: the list of method node {n}");
         }
     }
@@ -197,17 +199,16 @@ impl Model {
                 } else {
                     self.reason("receiver of a call of an unknown function value")
                 };
-                if self.keysnap.is_some() {
-                    if let Some(&c) = calls.first() {
-                        self.keysnap_note(c, t, origin);
-                    }
+                if self.keysnap.is_some()
+                    && let Some(&c) = calls.first()
+                {
+                    self.keysnap_note(c, t, origin);
                 }
                 self.escape(origin, r);
             }
-            TokKind::Func(f, _) => {
-                if !self.funcs[f as usize].lexical_this {
-                    self.this_lookup(t, origin);
-                }
+            TokKind::Func(..) if self.generator_object(t) => {}
+            TokKind::Func(f, _) if !self.funcs[f as usize].lexical_this => {
+                self.this_lookup(t, origin);
             }
             _ => {}
         }
@@ -216,41 +217,25 @@ impl Model {
     /// The instance half of `this_to`: each call bound through the method
     /// node binds its instance of `t` with this receiver.
     pub(super) fn this_calls(&mut self, t: Tok, origin: Tok, calls: &[CallId]) {
-        if let TokKind::Func(f, _) = self.toks[t as usize] {
-            if !self.funcs[f as usize].lexical_this && self.summarized(f) {
-                for &call in calls {
-                    self.this_into(call, t, Some(origin));
-                }
+        if let TokKind::Func(f, _) = self.toks[t as usize]
+            && !self.funcs[f as usize].lexical_this
+            && self.summarized(f)
+            && !self.generator_object(t)
+        {
+            for &call in calls {
+                self.this_into(call, t, Some(origin));
             }
         }
-    }
-
-    /// FB-RECV-BIND: receiver `origin` of function value `t` found by a
-    /// method lookup joins `t`'s lookup node, the `this` input of every
-    /// run a lookup's call binds (`fb_bind_run`).
-    pub(super) fn fb_lookup_recv(&mut self, t: Tok, origin: Tok) {
-        if let TokKind::Func(f, _) = self.toks[t as usize] {
-            if !self.funcs[f as usize].lexical_this {
-                let n = self.fb_lookup_node(t);
-                self.add_tok(n, origin);
-            }
-        }
-    }
-
-    /// FB-RECV-BIND: the lookup node of function value `t`.
-    pub(crate) fn fb_lookup_node(&mut self, t: Tok) -> NodeId {
-        if let Some(&n) = self.fb_lookup_this.get(&t) {
-            return n;
-        }
-        let n = self.node_l("fb-lookup-this");
-        self.fb_lookup_this.insert(t, n);
-        n
     }
 
     /// The argument half of `call_tok(call, t, Some(_))` (builtin namespace
     /// values excepted: they run per receiver, `BuiltinCallee`).
     pub(super) fn call_args(&mut self, call: CallId, t: Tok) {
         self.diagnostic_callee(call, t);
+        self.note_has_instance_hook(call, t);
+        if !self.inspect_hook_calls.is_empty() {
+            self.inspect_hook_found(call, t);
+        }
         match self.toks[t as usize] {
             TokKind::BuiltinFn(n) if n != Native::Any => {}
             TokKind::Top | TokKind::BuiltinFn(_) => {
@@ -258,20 +243,14 @@ impl Model {
                     self.unknown_callee_args(call, t, false);
                 }
             }
+            // R-GEN-NOT-CALLABLE: the call of a generator object throws.
+            TokKind::Func(..) if self.generator_object(t) => {}
             TokKind::Func(_, _) => self.bind_args(call, t),
             TokKind::Bound(_) => {
                 if self.bind_done.insert((call, t, u32::MAX)) {
                     self.call_bound(call, t);
                 }
             }
-            // A bare marker under a key of this unit's object (`o.k()` with
-            // `k` holding a parameter's own marker, DECISIONS 119): both
-            // halves at once. `call_tok` records the call for the caller's
-            // unit with the receiver described as its `this` (DECISIONS
-            // 140), or escapes marker, receiver and arguments as a call of
-            // an unknown function value, as whole does. (`this_to` has no
-            // arm for a marker.)
-            _ if self.bare_marker(t) => self.call_tok(call, t, None),
             _ => {}
         }
     }

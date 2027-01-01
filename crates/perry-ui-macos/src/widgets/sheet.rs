@@ -1,7 +1,7 @@
+use objc2::MainThreadOnly;
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::MainThreadOnly;
 use objc2_app_kit::{NSApplication, NSBackingStoreType, NSWindow, NSWindowStyleMask};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{MainThreadMarker, NSString};
@@ -96,10 +96,10 @@ pub fn set_body(sheet_handle: i64, widget_handle: i64) {
     SHEETS.with(|s| {
         let sheets = s.borrow();
         let idx = (sheet_handle - 1) as usize;
-        if idx < sheets.len() {
-            if let Some(view) = super::get_widget(widget_handle) {
-                sheets[idx].setContentView(Some(&view));
-            }
+        if idx < sheets.len()
+            && let Some(view) = super::get_widget(widget_handle)
+        {
+            sheets[idx].setContentView(Some(&view));
         }
     });
 }

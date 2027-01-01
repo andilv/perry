@@ -8,12 +8,12 @@
 //! sides to rediscover what the declaration already stated. A field the
 //! declaration does NOT describe must keep the dynamic helper.
 
-use crate::{compile_module, CompileOptions};
+use crate::{CompileOptions, compile_module};
 use perry_hir::types::{ObjectType, PropertyInfo, Type};
-use perry_hir::{BinaryOp, Expr, Function, Module, ModuleInitKind, Param};
+use perry_hir::{BinaryOp, Expr, Function, Module, Param};
 use std::collections::HashMap;
 
-fn rec_alias() -> HashMap<String, Type> {
+fn rec_alias() -> crate::TypeAliases {
     let mut properties = HashMap::new();
     properties.insert(
         "kind".to_string(),
@@ -41,32 +41,13 @@ fn rec_alias() -> HashMap<String, Type> {
             index_signature: None,
         }),
     );
-    aliases
+    aliases.into_iter().collect()
 }
 
 /// `function probe(r: Rec): string { return "t:" + r.<property>; }`
 fn concat_probe_ir(property: &str) -> String {
     let module = Module {
-        native_class_image: None,
-        native_module_facts: None,
-        browser_code_type: None,
-        native_script_completion_local: None,
-        native_function_sources: std::collections::HashMap::new(),
-        native_function_kinds: std::collections::HashMap::new(),
-        byte_offset: 0,
         name: "alias_string_concat.ts".to_string(),
-        imports: Vec::new(),
-        requested_modules: Vec::new(),
-        locally_redeclared_imports: Vec::new(),
-        type_exports: Vec::new(),
-        type_augmentations: Vec::new(),
-        imported_globals: Vec::new(),
-        exports: Vec::new(),
-        classes: Vec::new(),
-        interfaces: Vec::new(),
-        type_aliases: Vec::new(),
-        enums: Vec::new(),
-        globals: Vec::new(),
         functions: vec![Function {
             byte_offset: 0,
             id: 1,
@@ -80,6 +61,7 @@ fn concat_probe_ir(property: &str) -> String {
                 default: None,
                 decorators: Vec::new(),
                 is_rest: false,
+                optional: false,
                 arguments_object: None,
             }],
             return_type: Type::String,
@@ -107,36 +89,7 @@ fn concat_probe_ir(property: &str) -> String {
             was_unrolled: false,
             construct_only: false,
         }],
-        script_global_functions: Vec::new(),
-        references_global_this: false,
-        annexb_global_undefined_names: Vec::new(),
-        init_is_strict: false,
-        init: Vec::new(),
-        classic_for_lexical_bindings: std::collections::HashSet::new(),
-        module_lexical_ids: Default::default(),
-        exported_native_instances: Vec::new(),
-        exported_func_return_native_instances: Vec::new(),
-        exported_objects: Vec::new(),
-        exported_functions: Vec::new(),
-        widgets: Vec::new(),
-        tools: Vec::new(),
-        uses_fetch: false,
-        uses_webassembly: false,
-        extern_funcs: Vec::new(),
-        init_was_unrolled: false,
-        has_top_level_await: false,
-        async_init_function: None,
-        init_kind: ModuleInitKind::Eager,
-        async_step_closures: std::collections::HashSet::new(),
-        closure_display_names: HashMap::new(),
-        class_display_names: HashMap::new(),
-        non_constructor_funcs: Default::default(),
-        closure_source_text: HashMap::new(),
-        class_source_text: HashMap::new(),
-        async_generator_funcs: std::collections::HashSet::new(),
-        local_source_spans: std::collections::HashMap::new(),
-        gen_param_prologue_len: HashMap::new(),
-        class_family_syntax: None,
+        ..Module::new("")
     };
     let opts = CompileOptions {
         emit_ir_only: true,

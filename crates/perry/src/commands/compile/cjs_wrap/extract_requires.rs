@@ -1,5 +1,7 @@
 //! `require(...)` specifier extraction and alias detection.
 
+use crate::commands::compile::require_scan::require_text_calls;
+
 /// Extract `require('X')` / `require("X")` specifiers, preserving order and
 /// deduping. Only matches static string literal arguments — dynamic
 /// `require(someVar)` is unrepresentable as ESM and the bound `require`
@@ -7,27 +9,105 @@
 pub fn extract_require_specifiers(source: &str) -> Vec<String> {
     // A trailing comma is valid in calls and is emitted by formatters for
     // multiline require expressions (including OpenCode's watcher selector).
-    let re =
-        perry_perex::tooling::Regex::new(r#"require\s*\(\s*['"]([^'"]+)['"]\s*,?\s*\)"#).unwrap();
+    let calls = require_text_calls(source);
+    if calls.is_empty() {
+        return Vec::new();
+    }
     let masked = super::detect::strip_comments_and_strings(source);
     let mut specs = Vec::new();
-    for cap in re.captures_iter(source) {
-        let Some(call) = cap.get(0) else {
-            continue;
-        };
-        // The regexp runs on the original source so it can capture the quoted
+    for call in calls {
+        // The scan runs on the original source so it can capture the quoted
         // specifier. Require the `require` token itself to survive the
         // comment/string masking pass, though. Otherwise text such as Next's
         // `"unexpected require(" + request + ") ..."` is mistaken for a call
         // whose specifier is the intervening JavaScript expression.
-        if masked.as_bytes()[call.start()..call.start() + b"require".len()] != *b"require" {
+        if masked.as_bytes()[call.start..call.start + b"require".len()] != *b"require" {
             continue;
         }
-        if let Some(m) = cap.get(1) {
-            let s = m.as_str().to_string();
-            if !specs.contains(&s) {
-                specs.push(s);
-            }
+        if !specs.iter().any(|spec| spec == call.spec) {
+            specs.push(call.spec.to_string());
+        }
+    }
+    specs
+}
+
+/// Node on Windows takes a backslash in a relative path. Each written `\\` of
+/// a literal `require("./…")` becomes `//`, which names the same file and keeps
+/// every offset.
+pub fn slash_relative_requires(source: String) -> String {
+    let calls: Vec<_> = (require_text_calls(&source).into_iter())
+        .filter(|call| call.spec.starts_with('.') && call.spec.contains(r"\\"))
+        .map(|call| (call.start, call.end, call.spec.to_string()))
+        .collect();
+    if calls.is_empty() {
+        return source;
+    }
+    let masked = super::detect::strip_comments_and_strings(&source);
+    let mut out = source;
+    for (start, end, spec) in calls {
+        if masked.as_bytes()[start..].starts_with(b"require") {
+            let call = out[start..end].replace(&spec, &spec.replace(r"\\", "//"));
+            out.replace_range(start..end, &call);
+        }
+    }
+    out
+}
+
+/// The quoted names of Node builtins without the `node:` prefix in a source that
+/// uses `getBuiltinModule`: its id is a run-time string, which can come from a
+/// constant or a list. An unrelated literal is in the list too.
+pub fn extract_builtin_name_literals(source: &str) -> Vec<String> {
+    if !source.contains("getBuiltinModule") {
+        return Vec::new();
+    }
+    let re = perry_perex::tooling::Regex::new(r#"['"`]([a-z0-9_/]+)['"`]"#).unwrap();
+    re.captures_iter(source)
+        .filter_map(|cap| cap.get(1))
+        .map(|name| name.as_str())
+        .filter(|name| {
+            perry_hir::is_node_builtin_module(name) && !perry_hir::is_bare_prefix_only_builtin(name)
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// The string literals that calls with one argument pass in a source that uses
+/// `createRequire` or `getBuiltinModule`: `createRequire(url)("node:http")`,
+/// `req("http")` through a function it returned, whatever its name, and
+/// `process.getBuiltinModule("crypto")`. Any other call with one literal is in
+/// the list too, so a caller keeps only the names it knows.
+pub fn extract_loader_call_specifiers(source: &str) -> Vec<String> {
+    if !["createRequire", "getBuiltinModule"]
+        .iter()
+        .any(|loader| source.contains(loader))
+    {
+        return Vec::new();
+    }
+    // The callee is not part of the match: it may end with the parenthesis of
+    // the call before, as in `createRequire("file:///x.js")("fs")`.
+    let re = perry_perex::tooling::Regex::new(r#"\(\s*['"]([^'"]+)['"]\s*,?\s*\)"#).unwrap();
+    let masked = super::detect::strip_comments_and_strings(source);
+    let mut specs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for cap in re.captures_iter(source) {
+        let (Some(call), Some(spec)) = (cap.get(0), cap.get(1)) else {
+            continue;
+        };
+        // In a comment or a string, the mask has blanked the parenthesis. This
+        // comes first: the callee is then found without a walk over the blanks.
+        // A point before it is the end of `?.`.
+        if masked.as_bytes()[call.start()] != b'(' {
+            continue;
+        }
+        let before = masked.as_bytes()[..call.start()].trim_ascii_end();
+        if !before
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || b"_$)].".contains(c))
+        {
+            continue;
+        }
+        if seen.insert(spec.as_str()) {
+            specs.push(spec.as_str().to_string());
         }
     }
     specs
@@ -122,6 +202,7 @@ pub fn extract_require_aliases_with_ranges(source: &str) -> Vec<(String, String,
     )
     .unwrap();
     let bytes = source.as_bytes();
+    let code = super::detect::CodeText::of(source);
     let mut seen = Vec::new();
     let mut out = Vec::new();
     for cap in re.captures_iter(source) {
@@ -153,6 +234,9 @@ pub fn extract_require_aliases_with_ranges(source: &str) -> Vec<(String, String,
             // The single-line form `var a = require('x'), b = 42;` never
             // matched in the first place (`\s*(?:;|$)` rejects the `,`), so
             // this check only affects the multi-line style.
+            if !code.holds(whole.range()) {
+                continue;
+            }
             let mut p = whole.end();
             while p < bytes.len() && (bytes[p] as char).is_whitespace() {
                 p += 1;
@@ -327,7 +411,7 @@ pub fn function_local_specs(source: &str) -> std::collections::HashSet<String> {
     // if/else guard (either branch, e.g. node-pty's `./windowsTerminal` / `./unixTerminal`
     // split) must NOT be downgraded to lazy by the broader control-flow classification
     // below. The platform is a build TARGET resolved at compile time, not a runtime
-    // unknown: `wrap_commonjs_for_target`'s `inactive_platform_guarded_requires` prunes
+    // unknown: `wrap_commonjs_for_target`'s `dead_branches` prunes
     // the dead branch's spec for a known target, and the live branch's spec keeps the
     // eager `_req_N` classification. Treating it as conditional would only add needless
     // deferral; #10437 is about conditions Perry cannot resolve at compile time.
@@ -443,73 +527,6 @@ pub fn function_local_specs(source: &str) -> std::collections::HashSet<String> {
         .collect()
 }
 
-/// Property reads in a function body cannot be inferred to happen at the
-/// preceding `require()` call. Used by the circular-dependency warning scan:
-/// warning there would run even when the function is called after the cycle
-/// finishes. An immediately invoked function still runs during module init.
-pub(super) fn deferred_function_sites(
-    masked: &str,
-    sites: &[usize],
-) -> std::collections::HashSet<usize> {
-    if sites.is_empty() {
-        return std::collections::HashSet::new();
-    }
-    let bytes = masked.as_bytes();
-    let is_ident = |c: u8| c == b'_' || c == b'$' || c.is_ascii_alphanumeric();
-    let mut open: Vec<Option<usize>> = Vec::new();
-    let mut functions: Vec<(usize, usize, bool)> = Vec::new();
-    for i in 0..bytes.len() {
-        match bytes[i] {
-            b'{' => {
-                let mut p = i;
-                while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-                    p -= 1;
-                }
-                let function = if p >= 2 && &bytes[p - 2..p] == b"=>" {
-                    true
-                } else if p > 0 && bytes[p - 1] == b')' {
-                    !matches!(
-                        matched_open_head(masked, bytes, p - 1, &is_ident).as_str(),
-                        "if" | "for" | "while" | "switch" | "catch" | "with"
-                    )
-                } else {
-                    false
-                };
-                open.push(function.then_some(i));
-            }
-            b'}' => {
-                if let Some(Some(start)) = open.pop() {
-                    let mut after = i + 1;
-                    while after < bytes.len() && bytes[after].is_ascii_whitespace() {
-                        after += 1;
-                    }
-                    while after < bytes.len() && bytes[after] == b')' {
-                        after += 1;
-                        while after < bytes.len() && bytes[after].is_ascii_whitespace() {
-                            after += 1;
-                        }
-                    }
-                    let tail = &masked[after..];
-                    let immediate = tail.starts_with('(')
-                        || tail.starts_with(".call(")
-                        || tail.starts_with(".apply(");
-                    functions.push((start, i, immediate));
-                }
-            }
-            _ => {}
-        }
-    }
-    sites
-        .iter()
-        .copied()
-        .filter(|site| {
-            functions
-                .iter()
-                .any(|(start, end, immediate)| !immediate && start < site && site < end)
-        })
-        .collect()
-}
-
 /// Is the `require(` call whose match starts at masked-source offset
 /// `call_start` reached only conditionally by a nearby operator or a
 /// braceless control-flow header, even though it has no enclosing `{ }`
@@ -559,11 +576,10 @@ fn site_is_conditionally_guarded(
 
 /// Every `require('<spec>')` specifier textually inside EITHER branch of a
 /// `if (process.platform === /!== '<literal>') { … } else { … }` guard.
-/// Mirrors the pattern `wrap.rs`'s `inactive_platform_guarded_requires`
-/// matches to prune the DEAD branch's spec for a known build target — this
-/// helper is target-independent and returns BOTH branches' specs, so the
-/// LIVE branch's spec (which `inactive_platform_guarded_requires` keeps) can
-/// be exempted from the general conditional-require classification above.
+/// `dead_branches` prunes the DEAD branch's spec for a known build target;
+/// this helper is target-independent and returns BOTH branches' specs, so the
+/// LIVE branch's spec can be exempted from the general conditional-require
+/// classification above.
 fn process_platform_guarded_specs(source: &str) -> std::collections::HashSet<String> {
     let re = perry_perex::tooling::Regex::new(
         r#"(?s)if\s*\(\s*process\.platform\s*(?:===|!==)\s*['"][^'"]+['"]\s*\)\s*\{(?P<then>.*?)\}\s*else\s*\{(?P<else>.*?)\}"#,

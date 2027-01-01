@@ -22,11 +22,11 @@
 //! native-roots assertions are tracked in #7502; where a mechanic has no native-side
 //! counterpart, that issue names it.
 
-use perry_codegen::testing::root_slots;
 use perry_codegen::testing::NativeRootsPin;
-use perry_codegen::{compile_module, AppMetadata, CompileOptions};
+use perry_codegen::testing::root_slots;
+use perry_codegen::{AppMetadata, CompileOptions, compile_module};
 use perry_hir::types::Type;
-use perry_hir::{Expr, Function, Module, ModuleInitKind, Stmt};
+use perry_hir::{Expr, Function, Module, Stmt};
 
 fn empty_opts() -> CompileOptions {
     CompileOptions {
@@ -60,7 +60,7 @@ fn empty_opts() -> CompileOptions {
         constructor_param_counts: Default::default(),
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
-        imported_enums: Vec::new(),
+        imported_enums: Default::default(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -75,7 +75,7 @@ fn empty_opts() -> CompileOptions {
         program_has_worker: false,
         program_has_thread_agents: false,
         needs_stdlib: false,
-        program_is_synchronous: false,
+        program_is_synchronous: true,
         needs_ui: false,
         needs_geisterhand: false,
         geisterhand_port: 7676,
@@ -96,10 +96,11 @@ fn empty_opts() -> CompileOptions {
         module_init_deps: Vec::new(),
         program_has_tla: false,
         program_may_register_loader_hooks: false,
-        performance_now_is_clock: false,
-        process_stdio_unlinked: false,
+        performance_now_is_clock: false.into(),
+        process_stdio_unlinked: false.into(),
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
+        is_import_call_target: false,
         namespace_adopts_cjs_exports: false,
         debug_locations: false,
         module_source: None,
@@ -122,24 +123,7 @@ const ARRAY_BIRTH: &str = "label %arrlit.fast.";
 
 fn shadow_hygiene_module() -> Module {
     Module {
-        native_class_image: None,
-        native_module_facts: None,
-        browser_code_type: None,
-        native_script_completion_local: None,
-        native_function_sources: std::collections::HashMap::new(),
-        native_function_kinds: std::collections::HashMap::new(),
-        byte_offset: 0,
-        script_global_functions: Vec::new(),
-        references_global_this: false,
-        annexb_global_undefined_names: Vec::new(),
         name: "shadow_hygiene.ts".to_string(),
-        imports: Vec::new(),
-        exports: Vec::new(),
-        classes: Vec::new(),
-        interfaces: Vec::new(),
-        type_aliases: Vec::new(),
-        enums: Vec::new(),
-        globals: Vec::new(),
         functions: vec![Function {
             byte_offset: 0,
             id: 1,
@@ -187,63 +171,13 @@ fn shadow_hygiene_module() -> Module {
             was_unrolled: false,
             construct_only: false,
         }],
-        init_is_strict: false,
-        init: Vec::new(),
-        classic_for_lexical_bindings: std::collections::HashSet::new(),
-        module_lexical_ids: Default::default(),
-        exported_native_instances: Vec::new(),
-        exported_func_return_native_instances: Vec::new(),
-        exported_objects: Vec::new(),
-        exported_functions: Vec::new(),
-        widgets: Vec::new(),
-        tools: Vec::new(),
-        uses_fetch: false,
-        uses_webassembly: false,
-        extern_funcs: Vec::new(),
-        init_was_unrolled: false,
-        has_top_level_await: false,
-        async_init_function: None,
-        init_kind: ModuleInitKind::Eager,
-        async_step_closures: std::collections::HashSet::new(),
-        closure_display_names: std::collections::HashMap::new(),
-        class_display_names: std::collections::HashMap::new(),
-        non_constructor_funcs: Default::default(),
-        closure_source_text: std::collections::HashMap::new(),
-        class_source_text: std::collections::HashMap::new(),
-        async_generator_funcs: std::collections::HashSet::new(),
-        local_source_spans: std::collections::HashMap::new(),
-        gen_param_prologue_len: std::collections::HashMap::new(),
-        class_family_syntax: None,
-        requested_modules: Vec::new(),
-        locally_redeclared_imports: Vec::new(),
-        type_exports: Vec::new(),
-        type_augmentations: Vec::new(),
-        imported_globals: Vec::new(),
+        ..Module::new("")
     }
 }
 
 fn top_level_shadow_module(name: &str) -> Module {
     Module {
-        native_class_image: None,
-        native_module_facts: None,
-        browser_code_type: None,
-        native_script_completion_local: None,
-        native_function_sources: std::collections::HashMap::new(),
-        native_function_kinds: std::collections::HashMap::new(),
-        byte_offset: 0,
         name: name.to_string(),
-        imports: Vec::new(),
-        exports: Vec::new(),
-        classes: Vec::new(),
-        interfaces: Vec::new(),
-        type_aliases: Vec::new(),
-        enums: Vec::new(),
-        globals: Vec::new(),
-        functions: Vec::new(),
-        script_global_functions: Vec::new(),
-        references_global_this: false,
-        annexb_global_undefined_names: Vec::new(),
-        init_is_strict: false,
         init: vec![
             Stmt::Let {
                 lexical: false,
@@ -274,36 +208,7 @@ fn top_level_shadow_module(name: &str) -> Module {
             },
             Stmt::Expr(Expr::LocalGet(12)),
         ],
-        classic_for_lexical_bindings: std::collections::HashSet::new(),
-        module_lexical_ids: Default::default(),
-        exported_native_instances: Vec::new(),
-        exported_func_return_native_instances: Vec::new(),
-        exported_objects: Vec::new(),
-        exported_functions: Vec::new(),
-        widgets: Vec::new(),
-        tools: Vec::new(),
-        uses_fetch: false,
-        uses_webassembly: false,
-        extern_funcs: Vec::new(),
-        init_was_unrolled: false,
-        has_top_level_await: false,
-        async_init_function: None,
-        init_kind: ModuleInitKind::Eager,
-        async_step_closures: std::collections::HashSet::new(),
-        closure_display_names: std::collections::HashMap::new(),
-        class_display_names: std::collections::HashMap::new(),
-        non_constructor_funcs: Default::default(),
-        closure_source_text: std::collections::HashMap::new(),
-        class_source_text: std::collections::HashMap::new(),
-        async_generator_funcs: std::collections::HashSet::new(),
-        local_source_spans: std::collections::HashMap::new(),
-        gen_param_prologue_len: std::collections::HashMap::new(),
-        class_family_syntax: None,
-        requested_modules: Vec::new(),
-        locally_redeclared_imports: Vec::new(),
-        type_exports: Vec::new(),
-        type_augmentations: Vec::new(),
-        imported_globals: Vec::new(),
+        ..Module::new("")
     }
 }
 
@@ -370,29 +275,10 @@ fn persistent_index_alias_shadow_module() -> Module {
 
 fn flat_const_row_alias_shadow_module() -> Module {
     Module {
-        native_class_image: None,
-        native_module_facts: None,
-        browser_code_type: None,
-        native_script_completion_local: None,
-        native_function_sources: std::collections::HashMap::new(),
-        native_function_kinds: std::collections::HashMap::new(),
-        byte_offset: 0,
         name: "entry_flat_const_shadow.ts".to_string(),
-        imports: Vec::new(),
-        exports: Vec::new(),
-        classes: Vec::new(),
-        interfaces: Vec::new(),
-        type_aliases: Vec::new(),
-        enums: Vec::new(),
-        globals: Vec::new(),
-        functions: Vec::new(),
-        script_global_functions: Vec::new(),
-        references_global_this: false,
-        annexb_global_undefined_names: Vec::new(),
-        init_is_strict: false,
         init: vec![
             Stmt::Let {
-                lexical: false,
+                lexical: true,
                 byte_offset: 0,
                 id: 30,
                 name: "kernel".to_string(),
@@ -407,7 +293,7 @@ fn flat_const_row_alias_shadow_module() -> Module {
                 )),
             },
             Stmt::Let {
-                lexical: false,
+                lexical: true,
                 byte_offset: 0,
                 id: 31,
                 name: "krow".to_string(),
@@ -438,59 +324,13 @@ fn flat_const_row_alias_shadow_module() -> Module {
             },
             Stmt::Expr(Expr::LocalGet(32)),
         ],
-        classic_for_lexical_bindings: std::collections::HashSet::new(),
-        module_lexical_ids: Default::default(),
-        exported_native_instances: Vec::new(),
-        exported_func_return_native_instances: Vec::new(),
-        exported_objects: Vec::new(),
-        exported_functions: Vec::new(),
-        widgets: Vec::new(),
-        tools: Vec::new(),
-        uses_fetch: false,
-        uses_webassembly: false,
-        extern_funcs: Vec::new(),
-        init_was_unrolled: false,
-        has_top_level_await: false,
-        async_init_function: None,
-        init_kind: ModuleInitKind::Eager,
-        async_step_closures: std::collections::HashSet::new(),
-        closure_display_names: std::collections::HashMap::new(),
-        class_display_names: std::collections::HashMap::new(),
-        non_constructor_funcs: Default::default(),
-        closure_source_text: std::collections::HashMap::new(),
-        class_source_text: std::collections::HashMap::new(),
-        async_generator_funcs: std::collections::HashSet::new(),
-        local_source_spans: std::collections::HashMap::new(),
-        gen_param_prologue_len: std::collections::HashMap::new(),
-        class_family_syntax: None,
-        requested_modules: Vec::new(),
-        locally_redeclared_imports: Vec::new(),
-        type_exports: Vec::new(),
-        type_augmentations: Vec::new(),
-        imported_globals: Vec::new(),
+        ..Module::new("")
     }
 }
 
 fn reassigned_any_shadow_module() -> Module {
     Module {
-        native_class_image: None,
-        native_module_facts: None,
-        browser_code_type: None,
-        native_script_completion_local: None,
-        native_function_sources: std::collections::HashMap::new(),
-        native_function_kinds: std::collections::HashMap::new(),
-        byte_offset: 0,
-        script_global_functions: Vec::new(),
-        references_global_this: false,
-        annexb_global_undefined_names: Vec::new(),
         name: "reassigned_any_shadow.ts".to_string(),
-        imports: Vec::new(),
-        exports: Vec::new(),
-        classes: Vec::new(),
-        interfaces: Vec::new(),
-        type_aliases: Vec::new(),
-        enums: Vec::new(),
-        globals: Vec::new(),
         functions: vec![Function {
             byte_offset: 0,
             id: 2,
@@ -521,61 +361,13 @@ fn reassigned_any_shadow_module() -> Module {
             was_unrolled: false,
             construct_only: false,
         }],
-        init_is_strict: false,
-        init: Vec::new(),
-        classic_for_lexical_bindings: std::collections::HashSet::new(),
-        module_lexical_ids: Default::default(),
-        exported_native_instances: Vec::new(),
-        exported_func_return_native_instances: Vec::new(),
-        exported_objects: Vec::new(),
-        exported_functions: Vec::new(),
-        widgets: Vec::new(),
-        tools: Vec::new(),
-        uses_fetch: false,
-        uses_webassembly: false,
-        extern_funcs: Vec::new(),
-        init_was_unrolled: false,
-        has_top_level_await: false,
-        async_init_function: None,
-        init_kind: ModuleInitKind::Eager,
-        async_step_closures: std::collections::HashSet::new(),
-        closure_display_names: std::collections::HashMap::new(),
-        class_display_names: std::collections::HashMap::new(),
-        non_constructor_funcs: Default::default(),
-        closure_source_text: std::collections::HashMap::new(),
-        class_source_text: std::collections::HashMap::new(),
-        async_generator_funcs: std::collections::HashSet::new(),
-        local_source_spans: std::collections::HashMap::new(),
-        gen_param_prologue_len: std::collections::HashMap::new(),
-        class_family_syntax: None,
-        requested_modules: Vec::new(),
-        locally_redeclared_imports: Vec::new(),
-        type_exports: Vec::new(),
-        type_augmentations: Vec::new(),
-        imported_globals: Vec::new(),
+        ..Module::new("")
     }
 }
 
 fn mixed_any_alias_shadow_module() -> Module {
     Module {
-        native_class_image: None,
-        native_module_facts: None,
-        browser_code_type: None,
-        native_script_completion_local: None,
-        native_function_sources: std::collections::HashMap::new(),
-        native_function_kinds: std::collections::HashMap::new(),
-        byte_offset: 0,
-        script_global_functions: Vec::new(),
-        references_global_this: false,
-        annexb_global_undefined_names: Vec::new(),
         name: "mixed_any_alias_shadow.ts".to_string(),
-        imports: Vec::new(),
-        exports: Vec::new(),
-        classes: Vec::new(),
-        interfaces: Vec::new(),
-        type_aliases: Vec::new(),
-        enums: Vec::new(),
-        globals: Vec::new(),
         functions: vec![Function {
             byte_offset: 0,
             id: 4,
@@ -625,61 +417,13 @@ fn mixed_any_alias_shadow_module() -> Module {
             was_unrolled: false,
             construct_only: false,
         }],
-        init_is_strict: false,
-        init: Vec::new(),
-        classic_for_lexical_bindings: std::collections::HashSet::new(),
-        module_lexical_ids: Default::default(),
-        exported_native_instances: Vec::new(),
-        exported_func_return_native_instances: Vec::new(),
-        exported_objects: Vec::new(),
-        exported_functions: Vec::new(),
-        widgets: Vec::new(),
-        tools: Vec::new(),
-        uses_fetch: false,
-        uses_webassembly: false,
-        extern_funcs: Vec::new(),
-        init_was_unrolled: false,
-        has_top_level_await: false,
-        async_init_function: None,
-        init_kind: ModuleInitKind::Eager,
-        async_step_closures: std::collections::HashSet::new(),
-        closure_display_names: std::collections::HashMap::new(),
-        class_display_names: std::collections::HashMap::new(),
-        non_constructor_funcs: Default::default(),
-        closure_source_text: std::collections::HashMap::new(),
-        class_source_text: std::collections::HashMap::new(),
-        async_generator_funcs: std::collections::HashSet::new(),
-        local_source_spans: std::collections::HashMap::new(),
-        gen_param_prologue_len: std::collections::HashMap::new(),
-        class_family_syntax: None,
-        requested_modules: Vec::new(),
-        locally_redeclared_imports: Vec::new(),
-        type_exports: Vec::new(),
-        type_augmentations: Vec::new(),
-        imported_globals: Vec::new(),
+        ..Module::new("")
     }
 }
 
 fn closure_captured_write_shadow_module() -> Module {
     Module {
-        native_class_image: None,
-        native_module_facts: None,
-        browser_code_type: None,
-        native_script_completion_local: None,
-        native_function_sources: std::collections::HashMap::new(),
-        native_function_kinds: std::collections::HashMap::new(),
-        byte_offset: 0,
-        script_global_functions: Vec::new(),
-        references_global_this: false,
-        annexb_global_undefined_names: Vec::new(),
         name: "closure_captured_write_shadow.ts".to_string(),
-        imports: Vec::new(),
-        exports: Vec::new(),
-        classes: Vec::new(),
-        interfaces: Vec::new(),
-        type_aliases: Vec::new(),
-        enums: Vec::new(),
-        globals: Vec::new(),
         functions: vec![Function {
             byte_offset: 0,
             id: 3,
@@ -738,38 +482,7 @@ fn closure_captured_write_shadow_module() -> Module {
             was_unrolled: false,
             construct_only: false,
         }],
-        init_is_strict: false,
-        init: Vec::new(),
-        classic_for_lexical_bindings: std::collections::HashSet::new(),
-        module_lexical_ids: Default::default(),
-        exported_native_instances: Vec::new(),
-        exported_func_return_native_instances: Vec::new(),
-        exported_objects: Vec::new(),
-        exported_functions: Vec::new(),
-        widgets: Vec::new(),
-        tools: Vec::new(),
-        uses_fetch: false,
-        uses_webassembly: false,
-        extern_funcs: Vec::new(),
-        init_was_unrolled: false,
-        has_top_level_await: false,
-        async_init_function: None,
-        init_kind: ModuleInitKind::Eager,
-        async_step_closures: std::collections::HashSet::new(),
-        closure_display_names: std::collections::HashMap::new(),
-        class_display_names: std::collections::HashMap::new(),
-        non_constructor_funcs: Default::default(),
-        closure_source_text: std::collections::HashMap::new(),
-        class_source_text: std::collections::HashMap::new(),
-        async_generator_funcs: std::collections::HashSet::new(),
-        local_source_spans: std::collections::HashMap::new(),
-        gen_param_prologue_len: std::collections::HashMap::new(),
-        class_family_syntax: None,
-        requested_modules: Vec::new(),
-        locally_redeclared_imports: Vec::new(),
-        type_exports: Vec::new(),
-        type_augmentations: Vec::new(),
-        imported_globals: Vec::new(),
+        ..Module::new("")
     }
 }
 
@@ -977,6 +690,7 @@ fn entry_module_top_level_shadow_frame_starts_after_init_prelude() {
 
 #[test]
 fn entry_module_top_level_shadow_slots_update_and_clear() {
+    let _repeated = perry_codegen::testing::RepeatedTopLevel::pin();
     let _pin = NativeRootsPin::shadow();
     let ir = String::from_utf8(
         compile_module(
@@ -1279,24 +993,7 @@ fn closure_body_write_to_captured_outer_local_is_visible_to_shadow_analysis() {
 
 fn canonical_str_shadow_module() -> Module {
     Module {
-        native_class_image: None,
-        native_module_facts: None,
-        browser_code_type: None,
-        native_script_completion_local: None,
-        native_function_sources: std::collections::HashMap::new(),
-        native_function_kinds: std::collections::HashMap::new(),
-        byte_offset: 0,
-        script_global_functions: Vec::new(),
-        references_global_this: false,
-        annexb_global_undefined_names: Vec::new(),
         name: "canonical_str_shadow.ts".to_string(),
-        imports: Vec::new(),
-        exports: Vec::new(),
-        classes: Vec::new(),
-        interfaces: Vec::new(),
-        type_aliases: Vec::new(),
-        enums: Vec::new(),
-        globals: Vec::new(),
         functions: vec![Function {
             byte_offset: 0,
             id: 1,
@@ -1360,38 +1057,7 @@ fn canonical_str_shadow_module() -> Module {
             was_unrolled: false,
             construct_only: false,
         }],
-        init_is_strict: false,
-        init: Vec::new(),
-        classic_for_lexical_bindings: std::collections::HashSet::new(),
-        module_lexical_ids: Default::default(),
-        exported_native_instances: Vec::new(),
-        exported_func_return_native_instances: Vec::new(),
-        exported_objects: Vec::new(),
-        exported_functions: Vec::new(),
-        widgets: Vec::new(),
-        tools: Vec::new(),
-        uses_fetch: false,
-        uses_webassembly: false,
-        extern_funcs: Vec::new(),
-        init_was_unrolled: false,
-        has_top_level_await: false,
-        async_init_function: None,
-        init_kind: ModuleInitKind::Eager,
-        async_step_closures: std::collections::HashSet::new(),
-        closure_display_names: std::collections::HashMap::new(),
-        class_display_names: std::collections::HashMap::new(),
-        non_constructor_funcs: Default::default(),
-        closure_source_text: std::collections::HashMap::new(),
-        class_source_text: std::collections::HashMap::new(),
-        async_generator_funcs: std::collections::HashSet::new(),
-        local_source_spans: std::collections::HashMap::new(),
-        gen_param_prologue_len: std::collections::HashMap::new(),
-        class_family_syntax: None,
-        requested_modules: Vec::new(),
-        locally_redeclared_imports: Vec::new(),
-        type_exports: Vec::new(),
-        type_augmentations: Vec::new(),
-        imported_globals: Vec::new(),
+        ..Module::new("")
     }
 }
 
@@ -1511,4 +1177,104 @@ fn declared_string_self_append_keeps_dynamic_lie_arm() {
         fn_ir.contains("call double @js_dynamic_string_or_number_add"),
         "a non-string destination must use the actual runtime `+` operator:\n{fn_ir}"
     );
+}
+
+/// The 64-bit native targets of perry, as the compile driver names them.
+const SCANNED: [&str; 12] = [
+    "macos",
+    "ios",
+    "tvos",
+    "visionos",
+    "linux",
+    "linux-aarch64",
+    "windows-x86_64",
+    "windows-aarch64",
+    "android",
+    "android-x86_64",
+    "harmonyos",
+    "harmonyos-simulator",
+];
+
+/// Every spelling of precise root bookkeeping in a module.
+const ROOT_BOOKKEEPING: [&str; 5] = [
+    "js_shadow_",
+    "js_gc_temp_root_",
+    "js_gc_loop_safepoint",
+    "PERRY_GC_POLL_ARMED",
+    "ptr addrspace(1)",
+];
+
+/// No target of the list emits a frame, a root slot or a poll. The same module
+/// compiled for the same target under the shadow pin emits a frame, so the
+/// module has values to root and the search can find them.
+#[test]
+fn a_64_bit_native_target_emits_no_root_bookkeeping() {
+    for name in SCANNED {
+        let ir_of = |module: Module| {
+            let mut opts = entry_opts();
+            opts.target = perry_codegen::resolve_target_triple(name);
+            assert!(opts.target.is_some(), "{name} is not a target");
+            String::from_utf8(compile_module(&module, opts).expect("compile")).expect("utf8")
+        };
+        for module in [
+            shadow_hygiene_module as fn() -> Module,
+            top_level_loop_shadow_module,
+            closure_captured_write_shadow_module,
+        ] {
+            let ir = ir_of(module());
+            let calls: Vec<&str> = ir
+                .lines()
+                .filter(|line| !line.starts_with("declare "))
+                .filter(|line| ROOT_BOOKKEEPING.iter().any(|word| line.contains(word)))
+                .collect();
+            assert!(calls.is_empty(), "{name}: {calls:#?}");
+            assert!(
+                ir.contains("\"frame-pointer\"=\"non-leaf\""),
+                "{name}: not the scan lowering"
+            );
+            let _pin = NativeRootsPin::shadow();
+            assert!(
+                ir_of(module()).contains("call ptr @js_shadow_frame_enter("),
+                "{name}: the module has nothing to root, so this test asserts nothing"
+            );
+        }
+    }
+}
+
+/// The same through the backend: the object of an Android, OpenHarmony or
+/// Windows ARM64 module refers to no frame function, and under the shadow pin
+/// it does.
+#[test]
+fn an_object_for_a_cross_target_refers_to_no_shadow_frame() {
+    fn holds(object: &[u8], name: &str) -> bool {
+        object
+            .windows(name.len())
+            .any(|window| window == name.as_bytes())
+    }
+    for name in [
+        "android",
+        "android-x86_64",
+        "harmonyos",
+        "harmonyos-simulator",
+        "windows-aarch64",
+    ] {
+        let object_of = |module: Module| {
+            let mut opts = entry_opts();
+            opts.target = perry_codegen::resolve_target_triple(name);
+            opts.emit_ir_only = false;
+            compile_module(&module, opts).expect("compile")
+        };
+        for module in [
+            shadow_hygiene_module as fn() -> Module,
+            top_level_loop_shadow_module,
+            closure_captured_write_shadow_module,
+        ] {
+            let object = object_of(module());
+            assert!(holds(&object, "js_gc_init"), "{name}: not an entry object");
+            assert!(!holds(&object, "js_shadow_"), "{name}");
+            assert!(!holds(&object, "js_gc_loop_safepoint"), "{name}");
+            let _pin = NativeRootsPin::shadow();
+            assert!(holds(&object_of(module()), "js_shadow_"), "{name}");
+        }
+    }
 }

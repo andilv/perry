@@ -128,8 +128,7 @@ pub extern "C" fn js_date_new_from_timestamp(timestamp: f64) -> f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn js_date_new_from_value(value: f64) -> f64 {
     let bits = value.to_bits();
-    let tag = (bits >> 48) & 0xFFFF;
-    let result = if tag == 0x7FFF || tag == 0x7FF9 {
+    let result = if crate::value::is_string_bits(bits) {
         // NaN-boxed string, heap or inline SSO (#11519) — parse its bytes.
         crate::string::with_string_value_bytes(value, |bytes| match std::str::from_utf8(bytes) {
             Ok(s) => parse_date_string(s),
@@ -140,6 +139,12 @@ pub extern "C" fn js_date_new_from_value(value: f64) -> f64 {
         // `new Date(anotherDate)` copies the source's time value (and would
         // otherwise read the pointer bits as a bogus timestamp).
         date_cell_timestamp(value)
+    } else if let Some(primitive) =
+        unsafe { crate::value::to_string_array::array_to_primitive(value, 0, false) }
+    {
+        // ToPrimitive comes first (21.4.2.1 step 4.b): an array whose text
+        // is a date is parsed, as its string is.
+        return js_date_new_from_value(primitive);
     } else {
         // Any other value → ToNumber timestamp. Booleans/null coerce
         // numerically, objects run a single valueOf, and Symbol/BigInt throw
@@ -197,11 +202,7 @@ pub(crate) fn time_clip(t: f64) -> f64 {
     }
     let i = t.trunc();
     // Normalize -0 to +0 (TimeClip step 3: `ToInteger(time) + (+0)`).
-    if i == 0.0 {
-        0.0
-    } else {
-        i
-    }
+    if i == 0.0 { 0.0 } else { i }
 }
 
 /// Apply the ECMA-262 `0..=99 => 1900 + y` rebasing for an integral year
@@ -454,6 +455,7 @@ pub extern "C" fn js_date_utc(args_ptr: *const f64, argc: i32) -> f64 {
     // Every conversion can run a `valueOf` that collects: each field is read
     // from its root right before its own conversion.
     let scope = crate::gc::RuntimeHandleScope::new();
+    let _buffer = unsafe { scope.hold_buffer(args_ptr, argc) };
     let args = unsafe { scope.root_args_raw(args_ptr, argc) };
     let get = |i: usize, default: f64| -> f64 {
         if i < argc {
@@ -522,7 +524,7 @@ fn jsvalue_to_number(v: f64) -> f64 {
     let bits = v.to_bits();
     let tag = (bits >> 48) & 0xFFFF;
     match tag {
-        0x7FFF | 0x7FF9 => {
+        _ if crate::value::is_string_bits(bits) => {
             // NaN-boxed string, heap or inline SSO (#11519).
             crate::string::with_string_value_bytes(v, |bytes| match std::str::from_utf8(bytes) {
                 Ok(s) => {
@@ -561,6 +563,11 @@ fn jsvalue_to_number(v: f64) -> f64 {
             if is_date_value(v) {
                 return date_cell_timestamp(v);
             }
+            if let Some(primitive) =
+                unsafe { crate::value::to_string_array::array_to_primitive(v, 1, false) }
+            {
+                return jsvalue_to_number(primitive);
+            }
             match unsafe { crate::value::ordinary_to_primitive_number_for_add(v) } {
                 crate::value::OrdinaryToPrimitiveOutcome::Primitive(p) => jsvalue_to_number(p),
                 crate::value::OrdinaryToPrimitiveOutcome::DefaultString => f64::NAN,
@@ -587,7 +594,7 @@ fn jsvalue_to_number(v: f64) -> f64 {
 ///   - a leading `undefined` (e.g. `setHours()`) coerces to NaN and makes
 ///     the Date Invalid;
 ///   - any supplied component that coerces to NaN makes the Date Invalid.
-/// The receiver cell is mutated in place; the numeric ms result is returned.
+///     The receiver cell is mutated in place; the numeric ms result is returned.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_date_apply_setter(
     date: f64,
@@ -600,6 +607,7 @@ pub extern "C" fn js_date_apply_setter(
     // Every conversion can run a `valueOf` that collects: the date cell and the
     // arguments are read from their roots.
     let scope = crate::gc::RuntimeHandleScope::new();
+    let _buffer = unsafe { scope.hold_buffer(args_ptr, argc) };
     let args = unsafe { scope.root_args_raw(args_ptr, argc) };
     let date = scope.root_nanbox_f64(date);
     // Spec: every `Date.prototype.set*` reads `thisTimeValue` (the receiver's
@@ -642,13 +650,15 @@ pub extern "C" fn js_date_apply_setter(
         return rebuild_local_with(
             date.get_nanbox_f64(),
             captured,
-            Some(yyyy),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            DateFields {
+                year: Some(yyyy),
+                month0: None,
+                day: None,
+                hour: None,
+                minute: None,
+                second: None,
+                millisecond: None,
+            },
         );
     }
     // Spec / V8 / node v26 observable order for the date/time setters (fields
@@ -701,10 +711,34 @@ pub extern "C" fn js_date_apply_setter(
     };
     if is_utc != 0 {
         let date = date.get_nanbox_f64();
-        rebuild_with(date, t, year, month0, day, hour, minute, second, ms)
+        rebuild_with(
+            date,
+            t,
+            DateFields {
+                year,
+                month0,
+                day,
+                hour,
+                minute,
+                second,
+                millisecond: ms,
+            },
+        )
     } else {
         let date = date.get_nanbox_f64();
-        rebuild_local_with(date, t, year, month0, day, hour, minute, second, ms)
+        rebuild_local_with(
+            date,
+            t,
+            DateFields {
+                year,
+                month0,
+                day,
+                hour,
+                minute,
+                second,
+                millisecond: ms,
+            },
+        )
     }
 }
 
@@ -745,7 +779,8 @@ pub extern "C" fn js_date_new_local_components(
     // Every conversion can run a `valueOf` that collects: the operands are
     // rooted before the first one and each is read from its root.
     let scope = crate::gc::RuntimeHandleScope::new();
-    let fields = scope.root_args(&[year, month, day, hour, minute, second, millisecond]);
+    let fields_buf = [year, month, day, hour, minute, second, millisecond];
+    let fields = scope.root_args(&fields_buf);
     let y = jsvalue_to_number(fields.at(0));
     let m = jsvalue_to_number(fields.at(1));
     let d = jsvalue_to_number(fields.at(2));
@@ -942,14 +977,8 @@ pub extern "C" fn js_date_get_timezone_offset(timestamp: f64) -> f64 {
 // holds this Date (#2089). The numeric ms is returned (what a JS setter
 // evaluates to).
 
-/// Rebuild a Date's timestamp in UTC with the provided component overrides.
-/// Each override is an `Option<f64>`: `None` keeps the current field, `Some`
-/// replaces it (and a `Some(NaN)` makes the whole Date Invalid). `month` is
-/// **0-based** (JS convention), consistent with `js_date_apply_setter`.
-#[allow(clippy::too_many_arguments)]
-fn rebuild_with(
-    date: f64,
-    timestamp: f64,
+/// The fields a setter replaces.
+struct DateFields {
     year: Option<f64>,
     month0: Option<f64>,
     day: Option<f64>,
@@ -957,6 +986,24 @@ fn rebuild_with(
     minute: Option<f64>,
     second: Option<f64>,
     millisecond: Option<f64>,
+}
+
+/// Rebuild a Date's timestamp in UTC with the provided component overrides.
+/// Each override is an `Option<f64>`: `None` keeps the current field, `Some`
+/// replaces it (and a `Some(NaN)` makes the whole Date Invalid). `month` is
+/// **0-based** (JS convention), consistent with `js_date_apply_setter`.
+fn rebuild_with(
+    date: f64,
+    timestamp: f64,
+    DateFields {
+        year,
+        month0,
+        day,
+        hour,
+        minute,
+        second,
+        millisecond,
+    }: DateFields,
 ) -> f64 {
     let (cy, cm0, cd, ch, cmi, cs, cur_ms) = if timestamp.is_nan() {
         // Setting the year revives an Invalid Date (ECMA MakeDate seeds from
@@ -1020,17 +1067,18 @@ fn rebuild_with(
 
 /// Local-time analogue of [`rebuild_with`]. Same `Option<f64>` override
 /// contract; `month` is 0-based.
-#[allow(clippy::too_many_arguments)]
 fn rebuild_local_with(
     date: f64,
     timestamp: f64,
-    year: Option<f64>,
-    month0: Option<f64>,
-    day: Option<f64>,
-    hour: Option<f64>,
-    minute: Option<f64>,
-    second: Option<f64>,
-    millisecond: Option<f64>,
+    DateFields {
+        year,
+        month0,
+        day,
+        hour,
+        minute,
+        second,
+        millisecond,
+    }: DateFields,
 ) -> f64 {
     let (cy, cm0, cd, ch, cmi, cs, cur_ms) = if timestamp.is_nan() {
         // See `rebuild_with`: a NaN time value with no year override returns NaN
@@ -1308,7 +1356,7 @@ pub extern "C" fn js_date_to_json(timestamp: f64) -> *mut crate::StringHeader {
 mod tests;
 
 pub use crate::date_layout::{
-    date_cell_timestamp, is_date_cell_addr, is_date_value, is_registered_date_bits, DateCell,
+    DateCell, date_cell_timestamp, is_date_cell_addr, is_date_value, is_registered_date_bits,
 };
 
 #[cfg(feature = "intl-datetime")]

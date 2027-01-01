@@ -16,7 +16,7 @@
 //! `js_set_from_iterable`, `js_weakmap_init_iterable`, `js_weakset_init_iterable`)
 //! call into here so the throw-vs-empty-vs-consume decision lives in one place.
 
-use crate::value::{js_jsvalue_to_string, js_nanbox_get_pointer, JSValue, TAG_NULL, TAG_UNDEFINED};
+use crate::value::{JSValue, TAG_NULL, TAG_UNDEFINED, js_jsvalue_to_string, js_nanbox_get_pointer};
 
 /// `typeof`-style word for a non-iterable value, used to build the Node
 /// "<type> is not iterable" message. `null`/`undefined` are handled by the
@@ -224,9 +224,9 @@ pub(crate) fn constructor_adder_declared(
     receiver_addr: usize,
     adder: &[u8],
 ) -> bool {
-    use crate::object::builtin_proto::{prototype_unwritten, BuiltinProto};
-    use crate::object::runtime_layouts as rl;
     use crate::object::BuiltinConstructorIdentity as I;
+    use crate::object::builtin_proto::{BuiltinProto, prototype_unwritten};
+    use crate::object::runtime_layouts as rl;
     let (atoms, proto_family) = match family {
         I::Map => (rl::MAP_PROTOTYPE::ATOMS, BuiltinProto::Map),
         I::Set => (rl::SET_PROTOTYPE::ATOMS, BuiltinProto::Set),
@@ -266,6 +266,9 @@ pub(crate) fn builtin_prototype_method(builtin_name: &str, method_name: &str) ->
     }
 }
 
+/// # Safety
+/// `builtin_ptr` must be readable for `builtin_len` bytes, and `method_ptr` must be
+/// readable for `method_len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_builtin_prototype_method_value(
     builtin_ptr: *const u8,
@@ -310,7 +313,7 @@ pub(crate) fn constructor_iter(value: f64) -> ConstructorIter {
     let jsv = JSValue::from_bits(value.to_bits());
     // Only the source can qualify for indexed iteration. Overrides and
     // proxies take GetIterator below, even if it returns another array.
-    if unsafe { crate::array::js_array_record_needs_iterator(value) } == 0 {
+    if unsafe { crate::array::array_record_needs_iterator(value) } == 0 {
         return ConstructorIter::Array(value);
     }
     if jsv.is_any_string() {
@@ -408,7 +411,7 @@ pub(crate) fn iterator_next_value(iter: f64, next: f64) -> Option<f64> {
 /// %ArrayIteratorPrototype%.next does, so an adder that grows or shortens the
 /// source array is followed. The array is read from its root: the previous
 /// step ran user code.
-pub(crate) fn array_step_value(arr: crate::gc::RuntimeHandle<'_>, index: u32) -> Option<f64> {
+pub(crate) fn array_step_value(arr: &crate::gc::RuntimeHandle<'_>, index: u32) -> Option<f64> {
     crate::array::array_step_get(arr.get_nanbox_f64(), index)
 }
 

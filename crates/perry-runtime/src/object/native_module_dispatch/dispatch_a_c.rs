@@ -4,13 +4,6 @@
 //! `nm_general_closures!` macro is supplied by the parent module.
 use super::*;
 
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_assert(ctx: &NmCtx, module_name: &str, method_name: &str) -> f64 {
     let NmCtx {
@@ -39,49 +32,59 @@ pub(crate) unsafe fn nm_dispatch_assert(ctx: &NmCtx, module_name: &str, method_n
         ptr_to_f64,
         typed_kind
     );
+    // Absent is not the same as an explicit `undefined`.
+    let message = || {
+        if args_len > 2 {
+            arg(2)
+        } else {
+            f64::from_bits(crate::value::TAG_HOLE)
+        }
+    };
     match (module_name, method_name) {
         ("assert", "default") | ("assert/strict", "default") => js_assert_ok(arg(0), arg(1)),
         ("assert", "strict") | ("assert/strict", "strict") => js_assert_ok(arg(0), arg(1)),
         ("assert", "ok") | ("assert/strict", "ok") => js_assert_ok(arg(0), arg(1)),
         ("assert", "fail") | ("assert/strict", "fail") => js_assert_fail(arg(0)),
-        ("assert", "equal") => js_assert_equal(arg(0), arg(1), arg(2)),
-        ("assert", "notEqual") => js_assert_not_equal(arg(0), arg(1), arg(2)),
+        ("assert", "equal") => js_assert_equal(arg(0), arg(1), message()),
+        ("assert", "notEqual") => js_assert_not_equal(arg(0), arg(1), message()),
         ("assert", "strictEqual")
         | ("assert/strict", "strictEqual")
-        | ("assert/strict", "equal") => js_assert_strict_equal(arg(0), arg(1), arg(2)),
+        | ("assert/strict", "equal") => js_assert_strict_equal(arg(0), arg(1), message()),
         ("assert", "notStrictEqual")
         | ("assert/strict", "notStrictEqual")
-        | ("assert/strict", "notEqual") => js_assert_not_strict_equal(arg(0), arg(1), arg(2)),
+        | ("assert/strict", "notEqual") => js_assert_not_strict_equal(arg(0), arg(1), message()),
         ("assert", "deepStrictEqual")
         | ("assert/strict", "deepStrictEqual")
         | ("assert/strict", "deepEqual")
             if assert_skip_prototype =>
         {
-            js_assert_deep_strict_equal_skip_prototype(arg(0), arg(1), arg(2))
+            js_assert_deep_strict_equal_skip_prototype(arg(0), arg(1), message())
         }
         ("assert", "notDeepStrictEqual")
         | ("assert/strict", "notDeepStrictEqual")
         | ("assert/strict", "notDeepEqual")
             if assert_skip_prototype =>
         {
-            js_assert_not_deep_strict_equal_skip_prototype(arg(0), arg(1), arg(2))
+            js_assert_not_deep_strict_equal_skip_prototype(arg(0), arg(1), message())
         }
-        ("assert", "deepEqual") => js_assert_deep_equal(arg(0), arg(1), arg(2)),
-        ("assert", "notDeepEqual") => js_assert_not_deep_equal(arg(0), arg(1), arg(2)),
+        ("assert", "deepEqual") => js_assert_deep_equal(arg(0), arg(1), message()),
+        ("assert", "notDeepEqual") => js_assert_not_deep_equal(arg(0), arg(1), message()),
         ("assert", "deepStrictEqual")
         | ("assert/strict", "deepStrictEqual")
-        | ("assert/strict", "deepEqual") => js_assert_deep_strict_equal(arg(0), arg(1), arg(2)),
+        | ("assert/strict", "deepEqual") => js_assert_deep_strict_equal(arg(0), arg(1), message()),
         ("assert", "partialDeepStrictEqual") | ("assert/strict", "partialDeepStrictEqual") => {
-            js_assert_partial_deep_strict_equal(arg(0), arg(1), arg(2))
+            js_assert_partial_deep_strict_equal(arg(0), arg(1), message())
         }
         ("assert", "notDeepStrictEqual")
         | ("assert/strict", "notDeepStrictEqual")
         | ("assert/strict", "notDeepEqual") => {
-            js_assert_not_deep_strict_equal(arg(0), arg(1), arg(2))
+            js_assert_not_deep_strict_equal(arg(0), arg(1), message())
         }
-        ("assert", "match") | ("assert/strict", "match") => js_assert_match(arg(0), arg(1), arg(2)),
+        ("assert", "match") | ("assert/strict", "match") => {
+            js_assert_match(arg(0), arg(1), message())
+        }
         ("assert", "doesNotMatch") | ("assert/strict", "doesNotMatch") => {
-            js_assert_does_not_match(arg(0), arg(1), arg(2))
+            js_assert_does_not_match(arg(0), arg(1), message())
         }
         ("assert", "throws") | ("assert/strict", "throws") => {
             js_assert_throws(arg(0), arg(1), arg(2))
@@ -109,17 +112,10 @@ pub(crate) unsafe fn nm_dispatch_assert(ctx: &NmCtx, module_name: &str, method_n
         }
 
         // ── fs module (args are NaN-boxed f64, booleans return as i32→f64) ──
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_async_hooks(
     ctx: &NmCtx,
@@ -178,17 +174,10 @@ pub(crate) unsafe fn nm_dispatch_async_hooks(
         ("async_hooks", "executionAsyncResource") => {
             crate::async_hook_slots::js_async_hooks_execution_async_resource()
         }
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_bigint(ctx: &NmCtx, module_name: &str, method_name: &str) -> f64 {
     let NmCtx {
@@ -220,14 +209,13 @@ pub(crate) unsafe fn nm_dispatch_bigint(ctx: &NmCtx, module_name: &str, method_n
     match (module_name, method_name) {
         ("bigint", "asIntN") => crate::object::bigint_as_n_dispatch(arg(0), arg(1), true),
         ("bigint", "asUintN") => crate::object::bigint_as_n_dispatch(arg(0), arg(1), false),
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
 /// bun:ffi (#6562) — dlopen / ptr / CString / FFIType / suffix. Method
 /// resolution lives in `crate::bun_ffi::dispatch`; this bucket just forwards
 /// the raw NaN-boxed args.
-#[allow(unused_variables, unused_mut, unused_unsafe, clippy::all)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_bun_ffi(ctx: &NmCtx, module_name: &str, method_name: &str) -> f64 {
     let NmCtx {
@@ -238,18 +226,17 @@ pub(crate) unsafe fn nm_dispatch_bun_ffi(ctx: &NmCtx, module_name: &str, method_
     } = *ctx;
     let _ = (obj, assert_skip_prototype);
     if !matches!(module_name, "bun:ffi" | "ffi" | "ffi.default") {
-        return f64::from_bits(JSValue::undefined().bits());
+        return NOT_RUN;
     }
     match crate::bun_ffi::dispatch(module_name, method_name, args_ptr, args_len) {
         Some(v) => v,
-        None => f64::from_bits(JSValue::undefined().bits()),
+        None => NOT_RUN,
     }
 }
 
 /// `"bun"` module shim pack (#6560). Callable exports; `stdin`/`stdout`/
 /// `stderr` are property reads handled in `native_module.rs`, and
 /// `pathToFileURL`/`fileURLToPath` alias the `node:url` implementations.
-#[allow(clippy::all)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_bun(ctx: &NmCtx, module_name: &str, method_name: &str) -> f64 {
     let NmCtx {
@@ -341,17 +328,10 @@ pub(crate) unsafe fn nm_dispatch_bun(ctx: &NmCtx, module_name: &str, method_name
         ("bun.ant", "getPeerUid") => crate::bun_compat::js_bun_ant_get_peer_uid(arg(0)),
         ("bun.ant", "getPeerPid") => crate::bun_compat::js_bun_ant_get_peer_pid(arg(0)),
         ("bun.ant", "memoryPressureLevel") => crate::bun_compat::js_bun_ant_memory_pressure_level(),
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_buffer(ctx: &NmCtx, module_name: &str, method_name: &str) -> f64 {
     let NmCtx {
@@ -382,51 +362,28 @@ pub(crate) unsafe fn nm_dispatch_buffer(ctx: &NmCtx, module_name: &str, method_n
     );
     match (module_name, method_name) {
         ("buffer.Buffer", "from") => {
-            let data = arg(0);
-            let second = JSValue::from_bits(arg(1).to_bits());
-            let second_is_offset = args_len >= 2
-                && !second.is_undefined()
-                && !second.is_null()
-                && !second.is_string()
-                && !second.is_short_string();
-            let buf = if args_len >= 3 || second_is_offset {
-                let len = if args_len >= 3 { i32_arg(2) } else { -1 };
-                crate::buffer::js_buffer_from_arraybuffer_slice(
-                    data.to_bits() as i64,
-                    i32_arg(1),
-                    len,
-                )
-            } else {
-                let enc = if args_len >= 2 {
-                    crate::buffer::js_encoding_tag_from_value(arg(1))
-                } else {
-                    0
-                };
-                crate::buffer::js_buffer_from_value(data.to_bits() as i64, enc)
-            };
+            let buf = crate::buffer::js_buffer_from_args(arg(0), arg(1), arg(2));
             ptr_to_f64(buf as *const u8)
         }
         ("buffer.Buffer", "alloc") => {
+            let size = crate::buffer::js_buffer_validate_size(arg(0));
             let buf = if args_len >= 2 {
-                let enc = if args_len >= 3 {
-                    crate::buffer::js_encoding_tag_from_value(arg(2))
-                } else {
-                    0
-                };
-                crate::buffer::js_buffer_alloc_fill_value(i32_arg(0), arg(1), enc)
+                crate::buffer::js_buffer_alloc_fill_value(size, arg(1), arg(2))
             } else {
-                crate::buffer::js_buffer_alloc(i32_arg(0), 0)
+                crate::buffer::js_buffer_alloc(size, 0)
             };
             ptr_to_f64(buf as *const u8)
         }
         ("buffer.Buffer", "allocUnsafe") => {
-            let buf = crate::buffer::js_buffer_alloc_unsafe(i32_arg(0));
+            let size = crate::buffer::js_buffer_validate_size(arg(0));
+            let buf = crate::buffer::js_buffer_alloc_unsafe(size);
             ptr_to_f64(buf as *const u8)
         }
         ("buffer.Buffer", "allocUnsafeSlow") => {
             ptr_to_f64(crate::buffer::js_buffer_alloc_unsafe_slow(arg(0)) as *const u8)
         }
         ("buffer.Buffer", "concat") => {
+            crate::buffer::js_buffer_validate_concat_list(arg(0));
             let arr = ptr_addr(arg(0)) as *const crate::array::ArrayHeader;
             let buf = if args_len >= 2 {
                 crate::buffer::js_buffer_concat_with_length(arr, arg(1))
@@ -452,18 +409,7 @@ pub(crate) unsafe fn nm_dispatch_buffer(ctx: &NmCtx, module_name: &str, method_n
         ("buffer.Buffer", "byteLength") => {
             crate::buffer::js_buffer_byte_length_value(arg(0), arg(1)) as f64
         }
-        ("buffer.Buffer", "compare") => {
-            let a = ptr_addr(arg(0));
-            let b = ptr_addr(arg(1));
-            if crate::buffer::is_registered_buffer(a) && crate::buffer::is_registered_buffer(b) {
-                crate::buffer::js_buffer_compare(
-                    a as *const crate::buffer::BufferHeader,
-                    b as *const crate::buffer::BufferHeader,
-                ) as f64
-            } else {
-                0.0
-            }
-        }
+        ("buffer.Buffer", "compare") => crate::buffer::js_buffer_compare_values(arg(0), arg(1)),
         ("buffer", "isAscii") => crate::buffer::js_buffer_is_ascii(arg(0)),
         ("buffer", "isUtf8") => crate::buffer::js_buffer_is_utf8(arg(0)),
         ("buffer", "atob" | "btoa") if args_len == 0 => {
@@ -482,17 +428,17 @@ pub(crate) unsafe fn nm_dispatch_buffer(ctx: &NmCtx, module_name: &str, method_n
         }
 
         // ── process EventEmitter API ──
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
+/// The kinds `spawn` and `spawnSync` accept, in the order Node checks them.
+fn check_spawn_arguments(arguments: &dyn Fn(usize) -> f64, sync: bool) {
+    crate::child_process::cp_validate_command(arguments(0), "file");
+    crate::child_process::js_child_process_validate_spawn_args(arguments(1), sync as i32, 0);
+    crate::child_process::js_child_process_validate_options(arguments(2), sync as i32, 0);
+}
+
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_child_process(
     ctx: &NmCtx,
@@ -525,48 +471,60 @@ pub(crate) unsafe fn nm_dispatch_child_process(
         ptr_to_f64,
         typed_kind
     );
+    // A check can run a getter of the options, so the arguments are read back
+    // from roots.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let held = [0, 1, 2, 3].map(|n| scope.root_nanbox_f64(arg(n)));
+    let arg = |n: usize| held[n].get_nanbox_f64();
     match (module_name, method_name) {
+        // The entry points take the command as a raw string: its kind, and that
+        // of the other arguments, is checked before, as at a direct call.
         ("child_process", "spawn") => {
+            check_spawn_arguments(&arg, false);
             let cmd = crate::string::js_string_materialize_to_heap(arg(0)) as i64;
             crate::child_process::reactor::js_child_process_spawn_streams(cmd, arg(1), arg(2))
         }
         ("child_process", "spawnSync") => {
+            check_spawn_arguments(&arg, true);
             let cmd = crate::string::js_string_materialize_to_heap(arg(0));
             let result = crate::child_process::js_child_process_spawn_sync(cmd, arg(1), arg(2));
             ptr_to_f64(result as *const u8)
         }
         ("child_process", "execSync") => {
+            crate::child_process::cp_validate_command(arg(0), "command");
             let cmd = crate::string::js_string_materialize_to_heap(arg(0));
             crate::child_process::js_child_process_exec_sync(cmd, arg(1))
         }
         ("child_process", "exec") => {
+            crate::child_process::cp_validate_command(arg(0), "command");
             let cmd = crate::string::js_string_materialize_to_heap(arg(0));
             crate::child_process::js_child_process_exec(cmd, arg(1), arg(2))
         }
         ("child_process", "execFile") => {
+            crate::child_process::cp_validate_command(arg(0), "file");
+            crate::child_process::js_child_process_validate_args(arg(1));
             let file = crate::string::js_string_materialize_to_heap(arg(0)) as i64;
             crate::child_process::js_child_process_exec_file(file, arg(1), arg(2), arg(3))
         }
         ("child_process", "execFileSync") => {
+            crate::child_process::cp_validate_command(arg(0), "file");
+            crate::child_process::js_child_process_validate_args(arg(1));
             let file = crate::string::js_string_materialize_to_heap(arg(0)) as i64;
             crate::child_process::js_child_process_exec_file_sync(file, arg(1), arg(2))
         }
         ("child_process", "_forkChild") => crate::child_process::js_fork_child(args_len),
         ("child_process", "fork") => {
-            let module = crate::string::js_string_materialize_to_heap(arg(0)) as i64;
+            crate::child_process::js_child_process_validate_fork_module(arg(0));
+            crate::child_process::js_child_process_validate_spawn_args(arg(1), 0, 1);
+            crate::child_process::js_child_process_validate_options(arg(2), 0, 1);
+            // A Buffer or URL is a module path too.
+            let module = crate::value::js_jsvalue_to_string_coerce(arg(0)) as i64;
             crate::child_process::fork::js_child_process_fork(module, arg(1), arg(2))
         }
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_cluster(ctx: &NmCtx, module_name: &str, method_name: &str) -> f64 {
     let NmCtx {
@@ -596,9 +554,8 @@ pub(crate) unsafe fn nm_dispatch_cluster(ctx: &NmCtx, module_name: &str, method_
         typed_kind
     );
     match (module_name, method_name) {
-        ("cluster", "setupPrimary") | ("cluster", "setupMaster") => {
-            crate::cluster::js_cluster_setup_primary(arg(0))
-        }
+        ("cluster", "setupPrimary") => crate::cluster::js_cluster_setup_primary(arg(0)),
+        ("cluster", "setupMaster") => crate::cluster::js_cluster_setup_primary(arg(0)),
         ("cluster", "fork") => crate::cluster::js_cluster_fork(arg(0)),
         ("cluster", "disconnect") => crate::cluster::js_cluster_disconnect(arg(0)),
         ("cluster", "Worker") => f64::from_bits(JSValue::undefined().bits()),
@@ -633,17 +590,10 @@ pub(crate) unsafe fn nm_dispatch_cluster(ctx: &NmCtx, module_name: &str, method_
         // registers at startup via `js_set_native_crypto_dispatch`. Null when
         // stdlib isn't linked (e.g. runtime-only tests) → undefined. The
         // `randomFillSync` arm above is handled inline and never reaches here.
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_console(ctx: &NmCtx, module_name: &str, method_name: &str) -> f64 {
     let NmCtx {
@@ -705,7 +655,7 @@ pub(crate) unsafe fn nm_dispatch_console(ctx: &NmCtx, module_name: &str, method_
             f64::from_bits(JSValue::undefined().bits())
         }
         ("console", "dir") => {
-            crate::builtins::js_console_log_dynamic(arg(0));
+            crate::builtins::js_console_dir_with_options(arg(0), arg(1));
             f64::from_bits(JSValue::undefined().bits())
         }
         ("console", "trace") => {
@@ -764,26 +714,51 @@ pub(crate) unsafe fn nm_dispatch_console(ctx: &NmCtx, module_name: &str, method_
         }
         ("console", "context") => crate::builtins::js_console_context(arg(0)),
         ("console", "createTask") => crate::builtins::js_console_create_task(arg(0)),
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
 // Certificate is callable with or without new. Both entries create
 // a stateless object inheriting the current constructor prototype.
 unsafe fn certificate_instance() -> f64 {
-    let constructor = crate::object::bound_native_callable_export_value("crypto", "Certificate");
+    let constructor = crate::object::native_module::crypto_certificate_export(0);
     let prototype = crate::object::js_function_prototype_value_for_read(constructor);
     crate::object::js_object_create(prototype)
+}
+
+/// The export that makes the objects of node's internal `Hash` / `Hmac`.
+#[inline(always)]
+fn internal_hash_constructor(method: &str) -> Option<&'static str> {
+    match method {
+        "#Hash" => Some("Hash"),
+        "#Hmac" => Some("Hmac"),
+        _ => None,
+    }
 }
 
 #[inline(always)]
 pub(crate) unsafe fn nm_ctor_crypto(
     module: &str,
     method: &str,
-    _args: *const f64,
-    _len: usize,
+    args: *const f64,
+    len: usize,
 ) -> Option<f64> {
-    (module == "crypto" && method == "Certificate").then(|| certificate_instance())
+    if module != "crypto" {
+        return None;
+    }
+    let method = internal_hash_constructor(method).unwrap_or(method);
+    match method {
+        "Certificate" => Some(certificate_instance()),
+        _ if method == "X509Certificate"
+            || perry_dispatch::native_callable_exports::CRYPTO_HANDLE_CONSTRUCTORS
+                .contains(&method) =>
+        {
+            Some(super::native_module_crypto_random::stdlib_crypto_call(
+                method, args, len,
+            ))
+        }
+        _ => None,
+    }
 }
 
 #[allow(
@@ -850,19 +825,29 @@ pub(crate) unsafe fn nm_dispatch_crypto(ctx: &NmCtx, module_name: &str, method_n
         ("crypto", "createHmac") => {
             super::native_module_crypto_random::create_hmac_call(args_ptr, args_len)
         }
+        ("crypto", "#Hash" | "#Hmac") => super::native_module_crypto_random::stdlib_crypto_call(
+            internal_hash_constructor(method_name).unwrap_or(method_name),
+            args_ptr,
+            args_len,
+        ),
         // node:vm (createContext via #4050; rest #4079/#4087)
-        ("crypto" | "crypto.webcrypto", _) => {
-            super::native_module_crypto_random::stdlib_crypto_call(method_name, args_ptr, args_len)
-        }
+        ("crypto" | "crypto.webcrypto", _) => forwarded(
+            super::native_module_crypto_random::stdlib_crypto_call(method_name, args_ptr, args_len),
+        ),
         ("crypto.subtle", _) => {
             let ptr = crate::value::JS_NATIVE_WEBCRYPTO_DISPATCH
                 .load(std::sync::atomic::Ordering::SeqCst);
             if ptr.is_null() {
-                f64::from_bits(JSValue::undefined().bits())
+                missing_export(module_name, method_name)
             } else {
                 let dispatch: unsafe extern "C" fn(*const u8, usize, *const f64, usize) -> f64 =
                     std::mem::transmute(ptr);
-                dispatch(method_name.as_ptr(), method_name.len(), args_ptr, args_len)
+                forwarded(dispatch(
+                    method_name.as_ptr(),
+                    method_name.len(),
+                    args_ptr,
+                    args_len,
+                ))
             }
         }
         // Captured-then-called zlib methods (`const f = zlib.gzip; await f(buf)`,
@@ -875,12 +860,12 @@ pub(crate) unsafe fn nm_dispatch_crypto(ctx: &NmCtx, module_name: &str, method_n
                 "verifySpkac" => b"Certificate.verifySpkac",
                 "exportPublicKey" => b"Certificate.exportPublicKey",
                 "exportChallenge" => b"Certificate.exportChallenge",
-                _ => return f64::from_bits(JSValue::undefined().bits()),
+                _ => return NOT_RUN,
             };
             let ptr =
                 crate::value::JS_NATIVE_CRYPTO_DISPATCH.load(std::sync::atomic::Ordering::SeqCst);
             if ptr.is_null() {
-                f64::from_bits(JSValue::undefined().bits())
+                missing_provider(module_name, method_name)
             } else {
                 let dispatch: unsafe extern "C" fn(*const u8, usize, *const f64, usize) -> f64 =
                     std::mem::transmute(ptr);
@@ -893,6 +878,6 @@ pub(crate) unsafe fn nm_dispatch_crypto(ctx: &NmCtx, module_name: &str, method_n
         // (`v8.serialize(x)`) already lowers through the codegen
         // NATIVE_MODULE_TABLE; these arms keep the value-read/bound-call form
         // coherent with the same FFI impls.
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }

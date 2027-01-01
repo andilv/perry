@@ -5,7 +5,7 @@ use crate::types::{DOUBLE, I32, I64};
 
 #[derive(Clone)]
 enum NumericRangeAddBound {
-    Explicit(perry_hir::Expr),
+    Explicit(Box<perry_hir::Expr>),
     ArrayLength,
 }
 
@@ -117,7 +117,9 @@ pub(in crate::stmt::loops) fn match_numeric_range_add_loop(
         {
             NumericRangeAddBound::ArrayLength
         }
-        Expr::Integer(_) | Expr::Number(_) => NumericRangeAddBound::Explicit(bound_expr.clone()),
+        Expr::Integer(_) | Expr::Number(_) => {
+            NumericRangeAddBound::Explicit(Box::new(bound_expr.clone()))
+        }
         Expr::LocalGet(bound_id)
             if *bound_id != counter_id
                 && (ctx.locals.contains_key(bound_id)
@@ -127,7 +129,7 @@ pub(in crate::stmt::loops) fn match_numeric_range_add_loop(
                     && !ctx.module_globals.contains_key(bound_id))
                 && local_bound_is_loop_invariant(condition?, update, body, *bound_id) =>
         {
-            NumericRangeAddBound::Explicit(bound_expr.clone())
+            NumericRangeAddBound::Explicit(Box::new(bound_expr.clone()))
         }
         _ => return None,
     };
@@ -190,7 +192,7 @@ pub(in crate::stmt::loops) fn lower_numeric_range_add_loop(
     ctx.current_block = success_idx;
     let final_counter = ctx.block().sitofp(I64, &result, DOUBLE);
     if let Some(slot) = ctx.locals.get(&matched.counter_id).cloned() {
-        ctx.block().store(DOUBLE, &final_counter, &slot);
+        crate::expr::int_or_miss::store_number(ctx, matched.counter_id, &final_counter, &slot);
     }
     if let Some(slot) = ctx.i32_counter_slots.get(&matched.counter_id).cloned() {
         let final_i32 = ctx.block().trunc(I64, &result, I32);
@@ -227,7 +229,7 @@ pub(in crate::stmt::loops) fn lower_numeric_range_add_loop(
                 ctx.block()
                     .select(crate::types::I1, &is_partial, DOUBLE, &d, &cur2)
             };
-            ctx.block().store(DOUBLE, &resume_d, &slot);
+            crate::expr::int_or_miss::store_number(ctx, matched.counter_id, &resume_d, &slot);
         }
         if let Some(cur) = crate::expr::int64_local::load(ctx, matched.counter_id) {
             let seeded = ctx

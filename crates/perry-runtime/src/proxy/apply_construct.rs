@@ -5,9 +5,9 @@
 //! (split-large-files recipe). Proxy calls preserve creation-time callability.
 
 use super::{
-    closure_from, create_list_from_array_like, entry, handler_trap, lookup,
-    pin_proxy_for_native_call, reflect_value_is_object, revoked_return, throw_type_error,
-    value_display_string, POINTER_MASK, POINTER_TAG, TAG_NULL, TAG_UNDEFINED,
+    POINTER_MASK, POINTER_TAG, TAG_NULL, TAG_UNDEFINED, closure_from, create_list_from_array_like,
+    entry, handler_trap, lookup, pin_proxy_for_native_call, reflect_value_is_object,
+    revoked_return, throw_type_error, value_display_string,
 };
 use crate::closure::js_closure_call3;
 
@@ -33,7 +33,7 @@ fn forward_apply(target: f64, this_arg: f64, args_array: f64) -> f64 {
     } else {
         crate::array::js_array_length(arr_ptr) as usize
     };
-    let mut buf: Vec<f64> = Vec::with_capacity(len);
+    let mut buf: crate::gc::HeldValues = crate::gc::HeldValues::with_capacity(len);
     for i in 0..len {
         let v = crate::array::js_array_get(arr_ptr, i as u32);
         buf.push(f64::from_bits(v.bits()));
@@ -72,7 +72,8 @@ pub fn call_proxy_value_with_this(proxy: f64, this_arg: f64, args: &[f64]) -> f6
     let scope = crate::gc::RuntimeHandleScope::new();
     let proxy_h = scope.root_nanbox_f64(proxy);
     let this_h = scope.root_nanbox_f64(this_arg);
-    let arg_handles: Vec<_> = args.iter().map(|a| scope.root_nanbox_f64(*a)).collect();
+    let arg_handles: crate::gc::RootedSlice<'_> =
+        args.iter().map(|a| scope.root_nanbox_f64(*a)).collect();
     let result = crate::exception::catch_thrown(|| {
         let arr_h = scope
             .root_nanbox_u64(POINTER_TAG | (crate::array::js_array_alloc(0) as u64 & POINTER_MASK));
@@ -128,7 +129,7 @@ pub extern "C" fn js_proxy_apply(proxy_boxed: f64, this_arg: f64, args_array: f6
             false,
         ));
     if revoked {
-        return revoked_return();
+        return revoked_return("apply");
     }
     let target = scope.root_nanbox_f64(target);
     let handler = scope.root_nanbox_f64(handler);
@@ -237,8 +238,11 @@ pub extern "C" fn js_proxy_construct(proxy_boxed: f64, args_array: f64, new_targ
             f64::from_bits(TAG_UNDEFINED),
             false,
         ));
+    if !super::proxy_is_constructor(proxy_boxed) {
+        return throw_type_error("target is not a constructor");
+    }
     if revoked {
-        return revoked_return();
+        return revoked_return("construct");
     }
     // Default newTarget to the proxy itself (spec: `new P(...)` passes the
     // constructor being invoked, which is the proxy).
@@ -305,6 +309,10 @@ pub extern "C" fn js_proxy_construct(proxy_boxed: f64, args_array: f64, new_targ
     }
     result
 }
+
+pub(crate) use crate::object::property_ops::callable::{
+    is_callable_function, is_constructor_function,
+};
 
 #[cfg(test)]
 mod callability_tests {
@@ -383,7 +391,3 @@ mod callability_tests {
         assert_eq!(APPLY_CALLS.load(Ordering::Relaxed), 0);
     }
 }
-
-pub(crate) use crate::object::property_ops::callable::{
-    is_callable_function, is_constructor_function,
-};

@@ -1,6 +1,6 @@
 //! Common utilities for stdlib modules
 
-use perry_runtime::{string::str_bytes_from_jsvalue, value::JSValue, StringHeader};
+use perry_runtime::{StringHeader, string::str_bytes_from_jsvalue, value::JSValue};
 
 pub mod handle;
 #[cfg(test)]
@@ -17,7 +17,7 @@ pub(crate) mod dispatch_http;
 pub mod feature_hooks;
 pub mod net_method_values;
 mod net_socket_bridge;
-pub(crate) mod wrapper_imports;
+pub mod wrapper_imports;
 
 #[cfg(feature = "async-bridge")]
 pub use async_bridge::*;
@@ -26,8 +26,8 @@ pub use handle::*;
 
 /// Copy a runtime string header into an owned UTF-8 string.
 ///
-/// Invalid UTF-8 and values from Perry's native-handle address band are
-/// rejected. The owned return is intentional: callers may allocate or cross
+/// Half a surrogate pair is U+FFFD. Other invalid UTF-8 and values from Perry's
+/// native-handle address band are rejected. The owned return is intentional: callers may allocate or cross
 /// an async boundary after this function returns, so no GC-managed payload
 /// borrow may escape this accessor.
 ///
@@ -35,9 +35,27 @@ pub use handle::*;
 ///
 /// `ptr` must be null, a native handle-band value, or point to a live Perry
 /// [`StringHeader`].
+#[cfg(any(
+    feature = "bundled-events",
+    feature = "container",
+    feature = "crypto",
+    feature = "database-sqlite",
+    feature = "tls-runtime",
+    feature = "web-fetch"
+))]
 pub(crate) unsafe fn string_from_header(ptr: *const StringHeader) -> Option<String> {
+    use std::borrow::Cow;
+
     map_string_header_bytes(ptr, |bytes| {
-        std::str::from_utf8(bytes).ok().map(str::to_owned)
+        // SAFETY: `map_string_header_bytes` read these bytes behind `ptr`.
+        let text = unsafe { perry_runtime::string::wire_payload(ptr, bytes) };
+        match text {
+            // SAFETY: as above.
+            Cow::Borrowed(bytes) => {
+                unsafe { perry_runtime::string::utf8_payload(ptr, bytes) }.map(str::to_owned)
+            }
+            Cow::Owned(bytes) => String::from_utf8(bytes).ok(),
+        }
     })
     .flatten()
 }
@@ -48,16 +66,7 @@ pub(crate) unsafe fn string_from_header(ptr: *const StringHeader) -> Option<Stri
 ///
 /// `ptr` has the same requirements as [`string_from_header`].
 pub(crate) unsafe fn string_from_header_lossy(ptr: *const StringHeader) -> Option<String> {
-    map_string_header_bytes(ptr, |bytes| String::from_utf8_lossy(bytes).into_owned())
-}
-
-/// Copy a runtime string header's payload without UTF-8 validation.
-///
-/// # Safety
-///
-/// `ptr` has the same requirements as [`string_from_header`].
-pub(crate) unsafe fn bytes_from_header(ptr: *const StringHeader) -> Option<Vec<u8>> {
-    map_string_header_bytes(ptr, <[u8]>::to_vec)
+    map_string_header_bytes(ptr, perry_runtime::string::to_owned_utf8)
 }
 
 /// Run a synchronous operation on the unified string bytes. The callback must
@@ -85,12 +94,12 @@ mod string_header_tests {
     fn string_readers_reject_null_and_handle_band_values() {
         for ptr in [
             std::ptr::null(),
-            1usize as *const StringHeader,
+            std::ptr::without_provenance::<StringHeader>(1),
             (perry_runtime::value::addr_class::HANDLE_BAND_MAX - 1) as *const StringHeader,
         ] {
             assert!(unsafe { string_from_header(ptr) }.is_none());
             assert!(unsafe { string_from_header_lossy(ptr) }.is_none());
-            assert!(unsafe { bytes_from_header(ptr) }.is_none());
+            assert!(unsafe { map_string_header_bytes(ptr, <[u8]>::to_vec) }.is_none());
         }
     }
 
@@ -108,7 +117,7 @@ mod string_header_tests {
             Some("Perry \u{1f986}")
         );
         assert_eq!(
-            unsafe { bytes_from_header(ptr) }.as_deref(),
+            unsafe { map_string_header_bytes(ptr, <[u8]>::to_vec) }.as_deref(),
             Some(input.as_slice())
         );
 
@@ -120,7 +129,7 @@ mod string_header_tests {
             Some("\u{fffd}")
         );
         assert_eq!(
-            unsafe { bytes_from_header(ptr) }.as_deref(),
+            unsafe { map_string_header_bytes(ptr, <[u8]>::to_vec) }.as_deref(),
             Some(invalid.as_slice())
         );
     }

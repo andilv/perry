@@ -10,8 +10,8 @@ use crate::builtins::*;
 /// answers [[Get]] of every key on it, a well-known symbol key included
 /// (`loads::tok_load`, REALMVAL: a key it lacks reads `undefined`, or what
 /// a write stored).
-pub(crate) fn declaration_answers_keys(m: &Model, ns: BuiltinNs) -> bool {
-    !m.unit_mode && ns != BuiltinNs::Other && members::ns_statics(ns).members.is_none()
+pub(crate) fn declaration_answers_keys(ns: BuiltinNs) -> bool {
+    ns != BuiltinNs::Other && members::ns_statics(ns).members.is_none()
 }
 
 /// A call of the Worker global's own native `n` (`%WorkerGlobal%.<n>`,
@@ -48,7 +48,8 @@ pub(crate) fn worker_global_call(m: &mut Model, n: &str, call: CallId) {
 /// solve models by its token: `async_hooks.createHook` and
 /// `async_hooks.executionAsyncResource` (`ns_method_inner`)
 /// and `module.registerHooks` (`native_call`: the import fallback's
-/// specifier becomes any string). A direct HIR call of it (`import {
+/// specifier becomes any string) and `module.syncBuiltinESMExports`
+/// (`esm_exports.rs`). A direct HIR call of it (`import {
 /// registerHooks } from "node:module"`) is a call of that token, as a call
 /// through the namespace or the default export is.
 pub(crate) fn solved_namespace_call(module: &str, method: &str) -> Option<&'static str> {
@@ -57,6 +58,7 @@ pub(crate) fn solved_namespace_call(module: &str, method: &str) -> Option<&'stat
         ("async_hooks", "createHook") => "node:async_hooks.createHook",
         ("async_hooks", "executionAsyncResource") => "node:async_hooks.executionAsyncResource",
         ("module", "registerHooks") => "node:module.registerHooks",
+        ("module", "syncBuiltinESMExports") => SYNC_BUILTIN_ESM_EXPORTS,
         _ => return None,
     };
     crate::native_effects::realm()
@@ -68,10 +70,15 @@ pub(crate) fn solved_namespace_call(module: &str, method: &str) -> Option<&'stat
 /// What `require(spec)` returns for one value of its specifier (R-SPEC):
 /// `spec` a string constant, resolved as the loader resolves it (Node
 /// resolves builtins first, then paths), or `None`, a value no constant
-/// spells (any string, a token, ⊤), which may name anything. A literal call
+/// spells (any string, a token, ⊤), which may name anything. An entry with a
+/// known part (`dir + '/' + x`) is such a value too, but it names only the
+/// builtin modules it can spell: an absolute path names none, so it does not
+/// put every module object into the program (#17772). A literal call
 /// is the one-value case; `Cons::RequireSpec` runs it per value that reaches
 /// a computed specifier.
 pub(crate) fn require_by_spec(m: &mut Model, call: CallId, spec: Option<Atom>) {
+    let part = spec.filter(|&a| m.atom_is_mark(a)).map(|a| m.str_set(&[a]));
+    let spec = spec.filter(|_| part.is_none());
     let name = spec.map(|a| m.atoms[a as usize].clone());
     // require_thunk resolves a supported builtin before consulting the path
     // registry. The resolver returns its original callable even after the
@@ -129,7 +136,7 @@ pub(crate) fn require_by_spec(m: &mut Model, call: CallId, spec: Option<Atom>) {
     // literal (`createRequire(import.meta.url)("./l.cjs")`) names no
     // registered path either. Per unit the registry is another unit's
     // value, ⊤, as in `requirePathModule`.
-    if !m.unit_mode {
+    {
         let reg = m.cjs_union;
         m.cons(reg, Cons::CjsPublish { dst: ret });
     }
@@ -139,7 +146,13 @@ pub(crate) fn require_by_spec(m: &mut Model, call: CallId, spec: Option<Atom>) {
     // resolves per key.
     let names: Vec<&'static str> = match name.as_deref() {
         Some(s) => builtin_module_names_of(s),
-        None => builtin_module_names().collect(),
+        None => builtin_module_names()
+            .filter(|n| {
+                part.is_none_or(|p| {
+                    m.strs_can_spell(p, n) || m.strs_can_spell(p, &format!("node:{n}"))
+                })
+            })
+            .collect(),
     };
     // A constant that names a builtin resolves to it before any path
     // (`supported_require_builtin`).
@@ -148,10 +161,10 @@ pub(crate) fn require_by_spec(m: &mut Model, call: CallId, spec: Option<Atom>) {
     for n in names {
         // A specifier no constant spells may also be one whose module the
         // runtime returns as its CommonJS default namespace (`os.default`).
-        if name.is_none() {
-            if let Some(t) = cjs_default_module_tok(m, n) {
-                m.add_tok(mods, t);
-            }
+        if name.is_none()
+            && let Some(t) = cjs_default_module_tok(m, n)
+        {
+            m.add_tok(mods, t);
         }
         if builtin_resolver_result(m, n, mods) {
             continue;
@@ -210,13 +223,20 @@ pub(crate) fn require_by_spec(m: &mut Model, call: CallId, spec: Option<Atom>) {
     m.edge(made, loaded);
     // - a `.node` addon (`node_api_host::hooks::load_addon`), only where
     //   perry installed the Node-API host, for a program with an approved
-    //   addon (`Model::node_addons`). Owner 2026-11-29: such an addon is
-    //   like a missing import: it runs no unknown code against program
-    //   values or the global object, and its exports are opaque runtime
-    //   values (no ⊤, no any-key write): the opaque builtin value, which
-    //   holds no program object (`undescribed_member`).
+    //   addon (`Model::node_addons`). Rule R-ADDON-EXPORTS: its exports are
+    //   values foreign code made, ⊤, as the exports of a native library
+    //   without a manifest (`gen/import_values.rs`), and a call of ⊤ is a
+    //   foreign call from now on (`native_value_escapes` replays the calls
+    //   that already ran): the addon writes what it is handed (the
+    //   arguments, `this`, what they reach, what a callback returns), as
+    //   `napi_set_property`, `napi_define_properties` and
+    //   `napi_call_function` do. PREMISE (owner 2026-11-29): like a missing
+    //   import, it writes no intrinsic and nothing on the global object it
+    //   was not handed.
     if m.node_addons {
-        undescribed_member(m, made);
+        m.native_value_escapes();
+        let exports = m.top_val("exports of a native addon");
+        m.edge(exports, made);
     }
     // `cache_exports`: such a value the runtime caches in the program's
     // `require.cache` under the file name, in a fresh record `{ id,
@@ -262,7 +282,6 @@ pub(crate) fn require_by_spec(m: &mut Model, call: CallId, spec: Option<Atom>) {
     let record = cached;
     let file = m.node_l("require: resolved file name");
     m.add_prim(file, prim::STR);
-    let hret = m.node_l("require: extension handler result");
     let site = m.calls.len() as CallId;
     let region = m.calls[call as usize].region;
     let _ = m.chain_call(
@@ -277,10 +296,11 @@ pub(crate) fn require_by_spec(m: &mut Model, call: CallId, spec: Option<Atom>) {
             this: ThisArg::Undef,
             args: vec![record, file],
             spread: vec![],
-            ret: hret,
+            ret: crate::model::NO_NODE,
             site,
             region,
             fwd_of: None,
+            own_to: None,
         },
         |m, tg, c2| m.cons(tg, Cons::Call { call: c2 }),
     );
@@ -354,7 +374,7 @@ fn cjs_cached(m: &mut Model) -> (NodeId, NodeId, NodeId) {
 ///   null-prototype namespace whose `N` holds what the interpreter
 ///   evaluates, as an indirect eval does;
 /// - else a promise rejected with a realm `Error` (the caller's reason).
-/// The value is the promise's result (`calls[call].ret`).
+///   The value is the promise's result (`calls[call].ret`).
 pub(crate) fn import_by_spec(m: &mut Model, call: CallId, spec: Option<Atom>, loaders: bool) {
     let name = spec.map(|a| m.atoms[a as usize].clone());
     let ret = m.calls[call as usize].ret;
@@ -378,10 +398,10 @@ pub(crate) fn import_by_spec(m: &mut Model, call: CallId, spec: Option<Atom>, lo
     for n in names {
         // `import()` resolves a builtin with `require_builtin_value`, as
         // `require` does.
-        if s.is_none() {
-            if let Some(t) = cjs_default_module_tok(m, n) {
-                m.add_tok(ret, t);
-            }
+        if s.is_none()
+            && let Some(t) = cjs_default_module_tok(m, n)
+        {
+            m.add_tok(ret, t);
         }
         if let Some(t) = builtin_module_tok(m, n) {
             m.add_tok(ret, t);

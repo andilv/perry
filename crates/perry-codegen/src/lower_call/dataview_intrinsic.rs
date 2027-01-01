@@ -51,7 +51,8 @@
 //! `undefined` throws the TypeError (7.3.2 GetV, 7.1.18 ToObject) before the
 //! arguments are evaluated (13.3.6.1 EvaluateCall). When an argument may run
 //! code or throw ([`inert_operand`] fails), the receiver is tested right after
-//! it is evaluated: `null`/`undefined` takes a cold block that calls the
+//! it is evaluated. A receiver not proven gets the lookup of the member
+//! ([`read_first`]); at a proven one `null`/`undefined` takes a cold block that calls the
 //! runtime entry with `undefined` operands, whose fallback performs that
 //! member read and throws node's message, then `unreachable`. When every
 //! argument is inert, evaluating them first is not observable and the entry
@@ -61,9 +62,10 @@
 use anyhow::Result;
 use perry_hir::Expr;
 
-use crate::expr::byte_cell::Owners;
 use crate::expr::FnCtx;
-use crate::types::{DOUBLE, F32, I1, I16, I32, I64, I8};
+use crate::expr::byte_cell::Owners;
+use crate::lower_call::property_get::read_first;
+use crate::types::{DOUBLE, F32, I1, I8, I16, I32, I64};
 
 /// The offset of a BigInt's first limb (`BigIntHeader::limbs[0]`, after the
 /// limb count word); every BigInt holds it inline.
@@ -79,10 +81,9 @@ pub(crate) const DATA_VIEW_BRAND: u8 = crate::runtime_abi::GC_TYPE_BUFFER_DATA_V
 fn classify_data_view_accessor(method: &str) -> Option<(bool, i32)> {
     let (is_set, suffix) = if let Some(s) = method.strip_prefix("get") {
         (false, s)
-    } else if let Some(s) = method.strip_prefix("set") {
-        (true, s)
     } else {
-        return None;
+        let s = method.strip_prefix("set")?;
+        (true, s)
     };
     let kind_code = match suffix {
         "Int8" => 0,
@@ -120,12 +121,7 @@ fn inline_width(kind_code: i32) -> Option<u32> {
 /// runtime entry.
 fn bigint_inline() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_DV_BIGINT").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_DV_BIGINT"))
 }
 
 fn lane_type(width: u32) -> crate::types::LlvmType {
@@ -161,12 +157,7 @@ enum Admission {
 /// without the lane note and without the ToInt32 operand leaf.
 pub(crate) fn lane_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_DV_LANE").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_DV_LANE"))
 }
 
 /// R-DV-LANE: `e` is `dv.getInt8/Uint8/Int16/Uint16/Int32/Uint32(..)` at a
@@ -310,6 +301,60 @@ pub(super) fn try_emit_data_view_accessor(
         None
     };
     let inline = admission.and_then(|a| inline_width(kind_code).map(|w| (w, a)));
+    let access = |ctx: &mut FnCtx<'_>, recv: &str, lowered: &[String], argc: usize| {
+        let little_index = if is_set { 2 } else { 1 };
+        match inline {
+            Some((width, admission)) => {
+                let little = static_little(args, little_index);
+                let proof = crate::expr::u8_buffer_read::byte_view_param_for(
+                    ctx,
+                    object,
+                    recv,
+                    &[DATA_VIEW_BRAND],
+                    Owners::Unshared,
+                );
+                emit_inline(
+                    ctx,
+                    proof.as_ref(),
+                    recv,
+                    lowered,
+                    DataViewOp {
+                        is_set,
+                        kind_code,
+                        width,
+                        admission,
+                        little,
+                        argc,
+                        call_byte_offset,
+                    },
+                )
+            }
+            None => emit_direct_call(
+                ctx,
+                recv,
+                lowered,
+                is_set,
+                kind_code,
+                argc,
+                call_byte_offset,
+            ),
+        }
+    };
+    // The entries read the member after the arguments. A facts-proven member
+    // is never replaced.
+    if read_first::needed(ctx, args) && !crate::builtin_proto::native_member_proven(ctx, callee) {
+        let call = read_first::Call {
+            object,
+            property,
+            args,
+            byte_offset: call_byte_offset,
+        };
+        let argc = args.len() | crate::runtime_abi::DATA_VIEW_LOOKED_UP as usize;
+        return read_first::lower(ctx, call, emit_builtin_view, |ctx, recv, lowered| {
+            access(ctx, recv, lowered, argc)
+        })
+        .map(Some);
+    }
     // #11789 sweep: the receiver is held across every argument and each
     // argument across the ones after it. A nullish receiver throws before an
     // argument that can run code (module docs, "Order").
@@ -317,49 +362,63 @@ pub(super) fn try_emit_data_view_accessor(
     let mut nullish_test = |ctx: &mut FnCtx<'_>, recv: &str| {
         emit_nullish_receiver_throw(ctx, recv, is_set, kind_code, args.len(), call_byte_offset);
     };
-    let check: Option<&mut dyn FnMut(&mut FnCtx<'_>, &str)> = if receiver_first {
+    let check: crate::lower_call::OperandCheck<'_> = if receiver_first {
         Some(&mut nullish_test)
     } else {
         None
     };
     let (recv, lowered, group) = super::lower_operands_rooted_checked(ctx, object, args, check)?;
-    let little_index = if is_set { 2 } else { 1 };
-    let result = match inline {
-        Some((width, admission)) => {
-            let little = static_little(args, little_index);
-            let proof = crate::expr::u8_buffer_read::byte_view_param_for(
-                ctx,
-                object,
-                &recv,
-                &[DATA_VIEW_BRAND],
-                Owners::Unshared,
-            );
-            emit_inline(
-                ctx,
-                proof.as_ref(),
-                &recv,
-                &lowered,
-                is_set,
-                kind_code,
-                width,
-                admission,
-                little,
-                args.len(),
-                call_byte_offset,
-            )
-        }
-        None => emit_direct_call(
-            ctx,
-            &recv,
-            &lowered,
-            is_set,
-            kind_code,
-            args.len(),
-            call_byte_offset,
-        ),
-    };
+    if crate::builtin_proto::native_member_proven(ctx, callee) {
+        crate::verify_facts::builtin_method(ctx, &recv, property);
+    }
+    let result = access(ctx, &recv, &lowered, args.len());
     group.release(ctx);
     Ok(Some(result))
+}
+
+/// `i1`: `recv` is a DataView with no property bag (its own properties and its
+/// `[[Prototype]]` live there) and `DataView.prototype` is as it was born.
+fn emit_builtin_view(ctx: &mut FnCtx<'_>, recv: &str) -> String {
+    use crate::expr::receiver_range::{emit_field_ptr, emit_fused_receiver_test};
+    let word = crate::expr::agent_ptr::emit_intrinsic_shadow_word(
+        ctx,
+        crate::runtime_abi::INTRINSIC_DATA_VIEW_PROTO,
+    );
+    let blk = ctx.block();
+    let pristine = crate::proto_constants::emit_word_unshadowed(blk, &word);
+    let bits = blk.bitcast_double_to_i64(recv);
+    let fused = emit_fused_receiver_test(blk, &bits);
+    let ask = blk.and(I1, &fused.is_object_pointer, &pristine);
+    let [kind_idx, link_idx, join_idx] =
+        ["dv.kind", "dv.link", "dv.builtin"].map(|name| ctx.new_block(name));
+    let [kind_l, link_l, join_l] = [kind_idx, link_idx, join_idx].map(|i| ctx.block_label(i));
+    let start = ctx.block().label.clone();
+    ctx.block().cond_br(&ask, &kind_l, &join_l);
+    ctx.current_block = kind_idx;
+    let blk = ctx.block();
+    let kind_ptr = emit_field_ptr(blk, &fused.biased, -8);
+    let kind = blk.load(I8, &kind_ptr);
+    let brand = DATA_VIEW_BRAND | crate::runtime_abi::BYTES_TYPE_VIEW;
+    let view = blk.icmp_eq(I8, &kind, &brand.to_string());
+    blk.cond_br(&view, &link_l, &join_l);
+    ctx.current_block = link_idx;
+    let blk = ctx.block();
+    let link_ptr = emit_field_ptr(blk, &fused.biased, crate::runtime_abi::BYTES_LINK as i64);
+    let link = blk.load(I64, &link_ptr);
+    let linked = crate::expr::byte_cell::header_word(blk, &link);
+    let linked_type = blk.and(I64, &linked, "255");
+    let bagged = crate::target_layout::emit_object_has_meta_word(blk, I64, &linked_type);
+    let unbagged = blk.xor(I1, &bagged, "true");
+    blk.br(&join_l);
+    ctx.current_block = join_idx;
+    ctx.block().phi(
+        I1,
+        &[
+            ("false", start.as_str()),
+            ("false", kind_l.as_str()),
+            (&unbagged, &link_l),
+        ],
+    )
 }
 
 /// An operand whose evaluation runs no code and cannot throw, so evaluating
@@ -509,15 +568,8 @@ fn emit_direct_call(
     }
 }
 
-/// Steps 1 to 5 of the module docs, the access, and the runtime entry on
-/// every miss. `little`: the static byte order, or `None` to test the
-/// operand at run time.
-#[allow(clippy::too_many_arguments)]
-fn emit_inline(
-    ctx: &mut FnCtx<'_>,
-    proof: Option<&crate::collectors::ByteViewParamAccess>,
-    recv: &str,
-    lowered: &[String],
+/// The DataView method that is called.
+struct DataViewOp {
     is_set: bool,
     kind_code: i32,
     width: u32,
@@ -525,6 +577,25 @@ fn emit_inline(
     little: Option<bool>,
     argc: usize,
     call_byte_offset: u32,
+}
+
+/// Steps 1 to 5 of the module docs, the access, and the runtime entry on
+/// every miss. `little`: the static byte order, or `None` to test the
+/// operand at run time.
+fn emit_inline(
+    ctx: &mut FnCtx<'_>,
+    proof: Option<&crate::collectors::ByteViewParamAccess>,
+    recv: &str,
+    lowered: &[String],
+    DataViewOp {
+        is_set,
+        kind_code,
+        width,
+        admission,
+        little,
+        argc,
+        call_byte_offset,
+    }: DataViewOp,
 ) -> String {
     // An integer read at a facts-proven site merges its lane as an i32 and
     // converts once after the merge (`int_merge` below).

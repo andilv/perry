@@ -15,14 +15,14 @@
 //! joins its owner, even when resource handles remain on the calling thread.
 //! There is no process-global runtime or detached provider future.
 use futures_channel::oneshot;
-use futures_util::future::{AbortHandle, Abortable};
 use futures_util::FutureExt;
+use futures_util::future::{AbortHandle, Abortable};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::task::{Context, Poll};
 use std::thread;
 use turnloop::backend::Platform;
@@ -166,7 +166,7 @@ impl Driver {
                             }
                             Ok(Command::Release(id)) => resources.remove(id),
                             Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => {
-                                break 'drive
+                                break 'drive;
                             }
                             Err(mpsc::TryRecvError::Empty) => {
                                 queue_may_have_work = false;
@@ -401,6 +401,20 @@ impl<T> Future for BlockingRequest<T> {
             .poll(cx)
             .map(|result| result.and_then(|v| v))
     }
+}
+
+/// The error of a native socket operation. An overlapped one on Windows ends
+/// with a Win32 code where the call itself gives a Winsock one, and
+/// `std::io::Error::kind` knows only the latter.
+pub fn os_error(code: i32) -> std::io::Error {
+    #[cfg(windows)]
+    let code = match code {
+        64 => 10054,   // ERROR_NETNAME_DELETED: WSAECONNRESET
+        1225 => 10061, // ERROR_CONNECTION_REFUSED: WSAECONNREFUSED
+        1236 => 10053, // ERROR_CONNECTION_ABORTED: WSAECONNABORTED
+        code => code,
+    };
+    std::io::Error::from_raw_os_error(code)
 }
 
 #[cfg(test)]

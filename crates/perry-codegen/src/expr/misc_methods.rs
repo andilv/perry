@@ -4,93 +4,21 @@
 //! Pure mechanical move — match arm bodies are verbatim copies, called from
 //! `lower_expr`'s outer dispatch.
 
+use crate::expr::record_value::ValueRecord;
 use anyhow::Result;
 use perry_hir::{Expr, UnaryOp};
 
 use crate::nanbox::double_literal;
-use crate::native_value::{ExpectedNativeRep, LoweredValue, MaterializationReason, NativeRep};
+use crate::native_value::{ExpectedNativeRep, LoweredValue, NativeRep};
 use crate::rooting;
-use crate::type_analysis::{is_numeric_expr, is_provably_not_bigint};
-use crate::types::{DOUBLE, F32, I1, I16, I32, I64, I8, PTR};
+use crate::type_analysis::expr_produces_canonical_raw_f64;
+use crate::types::{DOUBLE, I1, I32, I64, PTR};
 
 use super::{
-    i32_bool_to_nanbox, lower_expr, lower_expr_native, lower_expr_value, lower_js_args_array,
-    lower_math_operand, materialize_js_value, nanbox_pointer_inline, nanbox_string_inline,
-    unbox_str_handle, unbox_to_i64, FnCtx,
+    FnCtx, i32_bool_to_nanbox, lower_expr, lower_expr_native, lower_expr_value,
+    lower_js_args_array, lower_math_operand, nanbox_pointer_inline, nanbox_string_inline,
+    unbox_cell_or_zero, unbox_to_i64,
 };
-
-fn lowered_value_to_iter_result_f64(
-    ctx: &mut FnCtx<'_>,
-    lowered: LoweredValue,
-) -> (LoweredValue, &'static str) {
-    match lowered.rep {
-        NativeRep::F64 => (lowered, "slot_kind=raw_f64_proven"),
-        NativeRep::F32 => {
-            let value = ctx.block().fpext(F32, &lowered.value, DOUBLE);
-            (LoweredValue::f64(value), "slot_kind=raw_f64_proven")
-        }
-        NativeRep::I32 => {
-            let value = ctx.block().sitofp(I32, &lowered.value, DOUBLE);
-            (LoweredValue::f64(value), "slot_kind=raw_f64_proven")
-        }
-        NativeRep::I8 => {
-            let widened = ctx.block().sext(I8, &lowered.value, I32);
-            let value = ctx.block().sitofp(I32, &widened, DOUBLE);
-            (LoweredValue::f64(value), "slot_kind=raw_f64_proven")
-        }
-        NativeRep::I16 => {
-            let widened = ctx.block().sext(I16, &lowered.value, I32);
-            let value = ctx.block().sitofp(I32, &widened, DOUBLE);
-            (LoweredValue::f64(value), "slot_kind=raw_f64_proven")
-        }
-        NativeRep::U8 => {
-            let widened = ctx.block().zext(I8, &lowered.value, I32);
-            let value = ctx.block().uitofp(I32, &widened, DOUBLE);
-            (LoweredValue::f64(value), "slot_kind=raw_f64_proven")
-        }
-        NativeRep::U16 => {
-            let widened = ctx.block().zext(I16, &lowered.value, I32);
-            let value = ctx.block().uitofp(I32, &widened, DOUBLE);
-            (LoweredValue::f64(value), "slot_kind=raw_f64_proven")
-        }
-        NativeRep::U32 | NativeRep::BufferLen => {
-            let value = ctx.block().uitofp(I32, &lowered.value, DOUBLE);
-            (LoweredValue::f64(value), "slot_kind=raw_f64_proven")
-        }
-        _ => {
-            let boxed = materialize_js_value(ctx, lowered, MaterializationReason::RuntimeApi);
-            let value = ctx
-                .block()
-                .call(DOUBLE, "js_number_coerce", &[(DOUBLE, &boxed)]);
-            (LoweredValue::f64(value), "slot_kind=raw_f64_coerced")
-        }
-    }
-}
-
-fn lower_iter_result_f64_payload(
-    ctx: &mut FnCtx<'_>,
-    value: &Expr,
-) -> Result<(LoweredValue, &'static str)> {
-    match value {
-        Expr::Integer(_) | Expr::Number(_) | Expr::IterResultGetValue => {
-            let Some(lowered) = lower_expr_value(ctx, value)? else {
-                let boxed = lower_expr(ctx, value)?;
-                let value = ctx
-                    .block()
-                    .call(DOUBLE, "js_number_coerce", &[(DOUBLE, &boxed)]);
-                return Ok((LoweredValue::f64(value), "slot_kind=raw_f64_coerced"));
-            };
-            Ok(lowered_value_to_iter_result_f64(ctx, lowered))
-        }
-        _ => {
-            let boxed = lower_expr(ctx, value)?;
-            let value = ctx
-                .block()
-                .call(DOUBLE, "js_number_coerce", &[(DOUBLE, &boxed)]);
-            Ok((LoweredValue::f64(value), "slot_kind=raw_f64_coerced"))
-        }
-    }
-}
 
 fn is_definite_bool_iter_result_payload(value: &Expr) -> bool {
     matches!(
@@ -116,7 +44,14 @@ fn is_definite_bool_iter_result_payload(value: &Expr) -> bool {
 }
 
 fn lower_iter_result_i1_payload(ctx: &mut FnCtx<'_>, value: &Expr) -> Result<Option<LoweredValue>> {
-    if matches!(value, Expr::LocalGet(_)) {
+    if let Expr::LocalGet(id) = value {
+        // Decided before the read is emitted: any other local is read once,
+        // by the lowering that takes over after `None`.
+        if !super::is_plain_i1_local(ctx, *id)
+            && !super::is_compiler_private_async_i1_control_local(ctx, *id)
+        {
+            return Ok(None);
+        }
         let Some(lowered) = lower_expr_value(ctx, value)? else {
             return Ok(None);
         };
@@ -129,12 +64,52 @@ fn lower_iter_result_i1_payload(ctx: &mut FnCtx<'_>, value: &Expr) -> Result<Opt
     Ok(matches!(lowered.rep, NativeRep::I1).then_some(lowered))
 }
 
+/// `value`'s Number IS the int32 its i32 chain computes. The chain alone
+/// promises ToInt32 of the value: `x + y` of two int32s has 33 bits, a chain
+/// over a local in an i64 slot up to 53, and a product may be `-0`. The slot
+/// is read back as the settled value itself (ECMA-262 27.7.5.2 step 4.e:
+/// Resolve with the completion's value), with no ToInt32 in between.
+///
+/// Negative control `PERRY_FACTS_SABOTAGE=asyncint`: the chain is taken for
+/// the value again; check mode exits 86 at the first settled value it is not.
+fn iter_result_payload_is_int32(ctx: &FnCtx<'_>, value: &Expr) -> bool {
+    if !super::can_lower_expr_as_i32_in_current_region(ctx, value) {
+        return false;
+    }
+    if std::env::var("PERRY_FACTS_SABOTAGE").as_deref() == Ok("asyncint") {
+        return true;
+    }
+    chain_value_is_int32(ctx, value)
+}
+
+/// For an `e` with an i32 chain: its Number is an int32 and never -0, so the
+/// chain's result is the value and not only ToInt32 of it.
+pub(super) fn chain_value_is_int32(ctx: &FnCtx<'_>, value: &Expr) -> bool {
+    super::i32_temps::exact(ctx, value)
+        && (matches!(
+            value,
+            Expr::MathImul(..)
+                | Expr::Unary {
+                    op: UnaryOp::BitNot,
+                    ..
+                }
+        ) || super::typed_element::never_negative_zero(ctx, value))
+}
+
 fn lower_iter_result_i32_payload(
     ctx: &mut FnCtx<'_>,
     value: &Expr,
 ) -> Result<Option<LoweredValue>> {
-    if !super::can_lower_expr_as_i32_in_current_region(ctx, value) {
+    if !iter_result_payload_is_int32(ctx, value) {
         return Ok(None);
+    }
+    if crate::verify_facts::enabled() {
+        // Check mode: the Number itself is stored as an int32 only after the
+        // claim above was tested on it.
+        let number = lower_expr(ctx, value)?;
+        super::int32_operand::witness_int32(ctx, &number, "async result", false);
+        let int = ctx.block().fptosi(DOUBLE, &number, I32);
+        return Ok(Some(LoweredValue::i32(int)));
     }
     let lowered = lower_expr_native(ctx, value, ExpectedNativeRep::I32)?;
     Ok(matches!(lowered.rep, NativeRep::I32).then_some(lowered))
@@ -210,6 +185,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // perry-runtime's object_ops/define_get_accessor.rs contract).
             if let Some(getter) = get_only_descriptor_getter(ctx.classes, value) {
                 return rooting::with_operands_rooted(ctx, &[obj, key, getter], |ctx, vals| {
+                    super::builtin_write_guard::check(ctx, key, &vals[0], &vals[1], None);
                     let blk = ctx.block();
                     blk.call(
                         DOUBLE,
@@ -220,6 +196,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 });
             }
             rooting::with_operands_rooted(ctx, &[obj, key, value], |ctx, vals| {
+                super::builtin_write_guard::check(ctx, key, &vals[0], &vals[1], None);
                 let blk = ctx.block();
                 blk.call(
                     DOUBLE,
@@ -673,7 +650,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 None => (v.clone(), "0"),
             };
             let blk = ctx.block();
-            let arr_handle = unbox_to_i64(blk, &arr_box);
+            let arr_handle = unbox_cell_or_zero(blk, &arr_box);
             let i64_v = blk.call(
                 I64,
                 "js_array_indexOf_jsvalue",
@@ -710,7 +687,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 None => (v.clone(), "0"),
             };
             let blk = ctx.block();
-            let arr_handle = unbox_to_i64(blk, &arr_box);
+            let arr_handle = unbox_cell_or_zero(blk, &arr_box);
             let i64_v = blk.call(
                 I64,
                 "js_array_last_index_of_jsvalue",
@@ -740,7 +717,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             let arr_box = rooted_values[0].clone();
             let cb_box = rooted_values[1].clone();
             let blk = ctx.block();
-            let arr_handle = unbox_to_i64(blk, &arr_box);
+            let arr_handle = unbox_cell_or_zero(blk, &arr_box);
             // #4091: throw TypeError for a non-callable callback before iterating
             // (validated up front so even an empty array throws, per spec).
             let cb_handle = blk.call(I64, "js_validate_array_callback", &[(DOUBLE, &cb_box)]);
@@ -811,8 +788,8 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         // -------- process.on(event, handler) — EventEmitter listener
         // registration on the process singleton.
         // #8258: root `event` across `handler`'s lowering (closure creation
-        // allocates) and across `unbox_str_handle` (SSO materialization
-        // allocates). Root `handler` across `unbox_str_handle` for the same
+        // allocates) and across `unbox_str_handle_or_null` (SSO materialization
+        // allocates). Root `handler` across `unbox_str_handle_or_null` for the same
         // reason. Without rooting, the event string held in a bare register
         // across the closure allocation becomes stale after a copying minor,
         // and the stale NaN-box is read as undefined/null by the runtime.
@@ -822,11 +799,11 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             let _handler_idx = group.lower(ctx, handler, true)?;
             // Re-read event after handler's lowering (closure creation).
             let event_box = group.reread(ctx, event_idx)?;
-            // unbox_str_handle can allocate (SSO materialization).
-            let event_handle = unbox_str_handle(ctx.block(), &event_box);
-            // Re-read handler after unbox_str_handle's potential allocation.
+            // unbox_str_handle_or_null can allocate (SSO materialization).
+            let event_handle = super::helpers::unbox_str_handle_or_null(ctx.block(), &event_box);
+            // Re-read handler after unbox_str_handle_or_null's potential allocation.
             let handler_box = group.reread(ctx, _handler_idx)?;
-            let handler_handle = unbox_to_i64(ctx.block(), &handler_box);
+            let handler_handle = crate::expr::unbox_pointer_or_null(ctx.block(), &handler_box);
             let result = ctx.block().call(
                 DOUBLE,
                 "js_process_on",
@@ -844,9 +821,9 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             let event_idx = group.lower(ctx, event, true)?;
             let _handler_idx = group.lower(ctx, handler, true)?;
             let event_box = group.reread(ctx, event_idx)?;
-            let event_handle = unbox_str_handle(ctx.block(), &event_box);
+            let event_handle = super::helpers::unbox_str_handle_or_null(ctx.block(), &event_box);
             let handler_box = group.reread(ctx, _handler_idx)?;
-            let handler_handle = unbox_to_i64(ctx.block(), &handler_box);
+            let handler_handle = crate::expr::unbox_pointer_or_null(ctx.block(), &handler_box);
             let result = ctx.block().call(
                 DOUBLE,
                 "js_process_once",
@@ -868,7 +845,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
 
         // -------- process.stdin.on(event, handler) — register a callback
         // for raw-mode 'data' / 'keypress' events or 'end'/'close' EOF
-        // (#347 Phase 2). Event string goes through unbox_str_handle so
+        // (#347 Phase 2). Event string goes through unbox_str_handle_or_null so
         // SSO operands resolve to a real heap StringHeader; handler is
         // unboxed to its closure pointer via the standard mask.
         Expr::ProcessStdinOn { event, handler } => {
@@ -878,8 +855,8 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             let event_box = rooted_values[0].clone();
             let handler_box = rooted_values[1].clone();
             let blk = ctx.block();
-            let event_handle = unbox_str_handle(blk, &event_box);
-            let handler_handle = unbox_to_i64(blk, &handler_box);
+            let event_handle = super::helpers::unbox_str_handle_or_null(blk, &event_box);
+            let handler_handle = crate::expr::unbox_pointer_or_null(blk, &handler_box);
             blk.call_void(
                 "js_readline_stdin_on",
                 &[(I64, &event_handle), (I64, &handler_handle)],
@@ -896,8 +873,8 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             let event_box = rooted_values[0].clone();
             let handler_box = rooted_values[1].clone();
             let blk = ctx.block();
-            let event_handle = unbox_str_handle(blk, &event_box);
-            let handler_handle = unbox_to_i64(blk, &handler_box);
+            let event_handle = super::helpers::unbox_str_handle_or_null(blk, &event_box);
+            let handler_handle = crate::expr::unbox_pointer_or_null(blk, &handler_box);
             let rooted_result = blk.call(
                 DOUBLE,
                 "js_readline_stdin_remove_listener",
@@ -962,6 +939,9 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 } => value,
                 _ => value,
             };
+            if let Some(cells) = ctx.step_cells.clone() {
+                return super::step_cells::set(ctx, &cells, value, *done);
+            }
             let done_str = if *done { "1" } else { "0" };
             if let Some(raw) = lower_iter_result_i1_payload(ctx, value)? {
                 let value_i32 = ctx.block().zext(I1, &raw.value, I32);
@@ -975,12 +955,14 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     None,
                     "compiler_private_async_iter_result_set_i1",
                     &raw,
-                    None,
-                    None,
-                    None,
-                    false,
-                    false,
-                    vec!["slot_kind=raw_i1_proven".to_string()],
+                    ValueRecord {
+                        bounds_state: None,
+                        alias_state: None,
+                        materialization_reason: None,
+                        emitted_inbounds: false,
+                        emitted_noalias: false,
+                        notes: vec!["slot_kind=raw_i1_proven".to_string()],
+                    },
                 );
                 Ok(result)
             } else if let Some(raw) = lower_iter_result_i32_payload(ctx, value)? {
@@ -994,16 +976,23 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     None,
                     "compiler_private_async_iter_result_set_i32",
                     &raw,
-                    None,
-                    None,
-                    None,
-                    false,
-                    false,
-                    vec!["slot_kind=raw_i32_proven".to_string()],
+                    ValueRecord {
+                        bounds_state: None,
+                        alias_state: None,
+                        materialization_reason: None,
+                        emitted_inbounds: false,
+                        emitted_noalias: false,
+                        notes: vec!["slot_kind=raw_i32_proven".to_string()],
+                    },
                 );
                 Ok(result)
-            } else if is_numeric_expr(ctx, value) && is_provably_not_bigint(ctx, value) {
-                let (raw, slot_note) = lower_iter_result_f64_payload(ctx, value)?;
+            } else if expr_produces_canonical_raw_f64(ctx, value) {
+                // Only a proven Number may enter the slot that no collection
+                // scans. A static number type is no proof: an element read
+                // past the end is `undefined`, and a declared `number` can
+                // hold an object. AsyncBlockStart and Await pass the value on
+                // as it is (ECMA-262), so no other payload is converted.
+                let raw = LoweredValue::f64(lower_expr(ctx, value)?);
                 let result = ctx.block().call(
                     DOUBLE,
                     "js_iter_result_set_f64",
@@ -1014,12 +1003,14 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     None,
                     "compiler_private_async_iter_result_set_f64",
                     &raw,
-                    None,
-                    None,
-                    None,
-                    false,
-                    false,
-                    vec![slot_note.to_string()],
+                    ValueRecord {
+                        bounds_state: None,
+                        alias_state: None,
+                        materialization_reason: None,
+                        emitted_inbounds: false,
+                        emitted_noalias: false,
+                        notes: vec!["slot_kind=raw_f64_proven".to_string()],
+                    },
                 );
                 Ok(result)
             } else {
@@ -1032,8 +1023,14 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 ))
             }
         }
-        Expr::IterResultGetValue => Ok(ctx.block().call(DOUBLE, "js_iter_result_get_value", &[])),
+        Expr::IterResultGetValue => Ok(match ctx.step_cells.clone() {
+            Some(cells) => super::step_cells::value(ctx, &cells),
+            None => ctx.block().call(DOUBLE, "js_iter_result_get_value", &[]),
+        }),
         Expr::IterResultGetDone => {
+            if let Some(cells) = ctx.step_cells.clone() {
+                return Ok(super::step_cells::done(ctx, &cells));
+            }
             // Returns NaN-boxed bool (TAG_TRUE / TAG_FALSE) directly,
             // so it can be used in any conditional / property context
             // without a separate bool-to-JSValue conversion.
@@ -1147,10 +1144,16 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         // -------- #691 Phase 2: current step closure (self-ref) ----
         // Reads the live step closure pointer from INLINE_TRAP.current_step
         // TLS and NaN-boxes it. Only safe inside a step body or any
-        // code wrapped by js_async_first_call.
+        // code wrapped by js_async_first_call. A plain-async step reads it
+        // from its own closure slot: the running closure is the step.
         Expr::CurrentStepClosure => {
+            let own = match ctx.step_cells {
+                Some(_) => super::try_current_closure_ptr_value(ctx),
+                None => None,
+            };
             let blk = ctx.block();
-            let step_handle = blk.call(I64, "js_get_current_step_closure", &[]);
+            let step_handle =
+                own.unwrap_or_else(|| blk.call(I64, "js_get_current_step_closure", &[]));
             Ok(nanbox_pointer_inline(blk, &step_handle))
         }
 
@@ -1321,10 +1324,45 @@ fn get_only_descriptor_getter<'e>(
     matches!(args[enumerable_idx], Expr::Bool(true)).then(|| &args[get_idx])
 }
 
+/// `process.stdout.on(event, handler)`: registers a `resize` callback (#347
+/// Phase 3). Its value is `process.stdout`, read only when the program uses
+/// it: a `discarded` call (`js_process_stdout_on_discard`) births no stream
+/// (R-STDOUT-WRITE-UNBORN).
+pub(crate) fn lower_process_stdout_on(
+    ctx: &mut FnCtx<'_>,
+    event: &Expr,
+    handler: &Expr,
+    discarded: bool,
+) -> Result<String> {
+    if !discarded {
+        crate::lower_call::unborn_site::require_stdio_reach(ctx, "process.stdout")?;
+    }
+    let rooted_operands: [&perry_hir::Expr; 2] = [event, handler];
+    let (rooted_values, rooted_group) =
+        crate::lower_call::lower_operand_list_rooted(ctx, &rooted_operands)?;
+    let event_box = rooted_values[0].clone();
+    let handler_box = rooted_values[1].clone();
+    let blk = ctx.block();
+    let event_handle = super::helpers::unbox_str_handle_or_null(blk, &event_box);
+    let handler_handle = crate::expr::unbox_pointer_or_null(blk, &handler_box);
+    let entry = if discarded {
+        "js_process_stdout_on_discard"
+    } else {
+        "js_process_stdout_on"
+    };
+    let rooted_result = blk.call(
+        DOUBLE,
+        entry,
+        &[(I64, &event_handle), (I64, &handler_handle)],
+    );
+    rooted_group.release(ctx);
+    Ok(rooted_result)
+}
+
 #[cfg(test)]
 mod define_get_accessor_tests {
     use super::*;
-    use crate::{compile_module, CompileOptions};
+    use crate::{CompileOptions, compile_module};
     use perry_hir::types::Type;
     use perry_hir::{Class, ClassField, Module, ModuleInitKind, Stmt};
 
@@ -1479,39 +1517,4 @@ mod define_get_accessor_tests {
             );
         }
     }
-}
-
-/// `process.stdout.on(event, handler)`: registers a `resize` callback (#347
-/// Phase 3). Its value is `process.stdout`, read only when the program uses
-/// it: a `discarded` call (`js_process_stdout_on_discard`) births no stream
-/// (R-STDOUT-WRITE-UNBORN).
-pub(crate) fn lower_process_stdout_on(
-    ctx: &mut FnCtx<'_>,
-    event: &Expr,
-    handler: &Expr,
-    discarded: bool,
-) -> Result<String> {
-    if !discarded {
-        crate::lower_call::unborn_site::require_stdio_reach(ctx, "process.stdout")?;
-    }
-    let rooted_operands: [&perry_hir::Expr; 2] = [event, handler];
-    let (rooted_values, rooted_group) =
-        crate::lower_call::lower_operand_list_rooted(ctx, &rooted_operands)?;
-    let event_box = rooted_values[0].clone();
-    let handler_box = rooted_values[1].clone();
-    let blk = ctx.block();
-    let event_handle = unbox_str_handle(blk, &event_box);
-    let handler_handle = unbox_to_i64(blk, &handler_box);
-    let entry = if discarded {
-        "js_process_stdout_on_discard"
-    } else {
-        "js_process_stdout_on"
-    };
-    let rooted_result = blk.call(
-        DOUBLE,
-        entry,
-        &[(I64, &event_handle), (I64, &handler_handle)],
-    );
-    rooted_group.release(ctx);
-    Ok(rooted_result)
 }

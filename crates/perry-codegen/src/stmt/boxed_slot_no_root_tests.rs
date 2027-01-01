@@ -1,6 +1,6 @@
 //! Mutable-cell slots are precise roots now that cells move with the GC.
 
-use crate::{compile_module, AppMetadata, CompileOptions};
+use crate::{AppMetadata, CompileOptions, compile_module};
 use perry_hir::types::Type;
 use perry_hir::{Expr, Function, Module, ModuleInitKind, Stmt};
 
@@ -39,7 +39,7 @@ fn ir_opts() -> CompileOptions {
         constructor_param_counts: Default::default(),
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
-        imported_enums: Vec::new(),
+        imported_enums: Default::default(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -54,7 +54,7 @@ fn ir_opts() -> CompileOptions {
         program_has_worker: false,
         program_has_thread_agents: false,
         needs_stdlib: false,
-        program_is_synchronous: false,
+        program_is_synchronous: true,
         needs_ui: false,
         needs_geisterhand: false,
         geisterhand_port: 7676,
@@ -71,14 +71,15 @@ fn ir_opts() -> CompileOptions {
         dynamic_import_path_to_prefix: std::collections::HashMap::new(),
         deferred_module_prefixes: Default::default(),
         module_init_deps: Vec::new(),
-        module_deferred_init_deps: Vec::new(),
+        module_requests: Vec::new(),
         module_deferred_readiness: Vec::new(),
         program_has_tla: false,
         program_may_register_loader_hooks: false,
-        performance_now_is_clock: false,
-        process_stdio_unlinked: false,
+        performance_now_is_clock: false.into(),
+        process_stdio_unlinked: false.into(),
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
+        is_import_call_target: false,
         namespace_adopts_cjs_exports: false,
         debug_locations: false,
         module_source: None,
@@ -200,7 +201,7 @@ fn define_containing<'a>(ir: &'a str, needle: &str) -> &'a str {
 
 #[test]
 fn a_boxed_locals_slot_is_a_native_gc_root() {
-    let _native = crate::codegen::helpers::NativeRootsPin::native();
+    let _native = crate::codegen::helpers::NativeRootsPin::scan();
     let ir = String::from_utf8(compile_module(&module_with_boxed_local(), ir_opts()).unwrap())
         .expect("LLVM IR should be UTF-8");
     let f = define_containing(&ir, "@js_box_alloc_bits");
@@ -222,14 +223,14 @@ fn a_boxed_locals_slot_is_a_native_gc_root() {
     // so the box slot's missing root below is the gate's doing — not a
     // collector that stopped rooting array-holding locals.
     assert!(
-        f.contains("alloca ptr addrspace(1)"),
+        f.contains("alloca i64"),
         "the unboxed twin must still lower a precise root:\n{f}"
     );
 
     let slot = crate::testing::temp_slots::slot_holding(f, &box_reg)
         .unwrap_or_else(|| panic!("GC box allocation must be stored in a root:\n{f}"));
     assert!(
-        f.contains(&format!("{slot} = alloca ptr addrspace(1)")),
+        f.contains(&format!("{slot} = alloca i64")),
         "the box's own stored home must be relocatable:\n{f}"
     );
 }

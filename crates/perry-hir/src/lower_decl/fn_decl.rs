@@ -1,9 +1,9 @@
-use crate::types::{LocalId, Type};
+use crate::types::Type;
 use anyhow::Result;
 use swc_ecma_ast as ast;
 
 use crate::ir::*;
-use crate::lower::{capture_function_source, native_instance_from_return_type, LoweringContext};
+use crate::lower::{LoweringContext, capture_function_source, native_instance_from_return_type};
 use crate::lower_patterns::*;
 use crate::lower_types::*;
 
@@ -116,8 +116,7 @@ pub fn lower_fn_decl(ctx: &mut LoweringContext, fn_decl: &ast::FnDecl) -> Result
     // prefix=undefined` — which breaks `Function.prototype.{call,apply}` on
     // FnDecls that use TS `this:` annotations.
     let mut params = Vec::new();
-    let mut default_param_pats: Vec<ast::Pat> = Vec::new();
-    let mut destructuring_params: Vec<(LocalId, ast::Pat)> = Vec::new();
+    let mut param_pats = Vec::new();
     for param in fn_decl.function.params.iter() {
         let param_name = get_pat_name(&param.pat)?;
         if param_name == "this" {
@@ -136,18 +135,10 @@ pub fn lower_fn_decl(ctx: &mut LoweringContext, fn_decl: &ast::FnDecl) -> Result
             default: None,
             decorators: lower_decorators(ctx, &param.decorators),
             is_rest,
+            optional: false,
             arguments_object: None,
         });
-        default_param_pats.push(param.pat.clone());
-        // Track destructuring patterns (or an Assign wrapping one) for extraction stmts
-        let inner_pat = if let ast::Pat::Assign(assign) = &param.pat {
-            assign.left.as_ref()
-        } else {
-            &param.pat
-        };
-        if is_destructuring_pattern(inner_pat) {
-            destructuring_params.push((param_id, param.pat.clone()));
-        }
+        param_pats.push(&param.pat);
     }
     // If the body (or a parameter default) references `arguments`, append the
     // hidden raw-arguments input — BEFORE the defaults are lowered below so
@@ -168,10 +159,6 @@ pub fn lower_fn_decl(ctx: &mut LoweringContext, fn_decl: &ast::FnDecl) -> Result
             mapped_parameter_ids,
             fn_decl.function.span.lo.0,
         );
-    }
-
-    for (param, pat) in params.iter_mut().zip(default_param_pats.iter()) {
-        param.default = get_param_default(ctx, pat)?;
     }
 
     // Register parameters with known native types as native instances
@@ -224,10 +211,9 @@ pub fn lower_fn_decl(ctx: &mut LoweringContext, fn_decl: &ast::FnDecl) -> Result
         | Type::Generic {
             base: type_name, ..
         } = &param.ty
+            && let Some(widget) = ctx.resolve_perry_ui_widget_type(type_name)
         {
-            if let Some(widget) = ctx.resolve_perry_ui_widget_type(type_name) {
-                ctx.register_native_instance(param.name.clone(), "perry/ui".to_string(), widget);
-            }
+            ctx.register_native_instance(param.name.clone(), "perry/ui".to_string(), widget);
         }
     }
 
@@ -283,12 +269,7 @@ pub fn lower_fn_decl(ctx: &mut LoweringContext, fn_decl: &ast::FnDecl) -> Result
     }
 
     // Generate destructuring statements for patterns in parameters BEFORE lowering body
-    let mut destructuring_stmts = Vec::new();
-    for (param_id, pat) in &destructuring_params {
-        let stmts = generate_param_destructuring_stmts(ctx, pat, *param_id)?;
-        destructuring_stmts.extend(stmts);
-    }
-    let destructuring_prologue_len = destructuring_stmts.len();
+    let destructured = lower_param_bindings(ctx, &mut params, param_pats)?;
 
     let outer_strict = ctx.current_strict;
     let is_strict = outer_strict || function_has_use_strict(&fn_decl.function);
@@ -312,32 +293,17 @@ pub fn lower_fn_decl(ctx: &mut LoweringContext, fn_decl: &ast::FnDecl) -> Result
     };
     ctx.current_strict = outer_strict;
 
-    // Prepend destructuring statements to body
-    if !destructuring_stmts.is_empty() {
-        let mut new_body = destructuring_stmts;
-        new_body.append(&mut body);
-        body = new_body;
-    }
-
     // Prepend defaulted-parameter application (see lower_constructor for the
     // rationale). Without this, cross-module callers that pad missing args
     // with TAG_UNDEFINED read the param as `undefined` instead of its default.
-    let default_stmts = build_default_param_stmts(&params, &mut body);
+    let prologue_len = prepend_param_prologue(&params, destructured, &mut body);
     // Record the param-prologue length for generators so the generator
     // transform can run param binding synchronously at call time (spec
     // FunctionDeclarationInstantiation order). Prologue = default guards +
     // destructuring stmts, both prepended below. Only generators need this;
     // for plain functions / async functions the prologue stays in the body.
-    if fn_decl.function.is_generator {
-        let prologue_len = default_stmts.len() + destructuring_prologue_len;
-        if prologue_len > 0 {
-            ctx.gen_param_prologue_len.insert(func_id, prologue_len);
-        }
-    }
-    if !default_stmts.is_empty() {
-        let mut new_body = default_stmts;
-        new_body.append(&mut body);
-        body = new_body;
+    if fn_decl.function.is_generator && prologue_len > 0 {
+        ctx.gen_param_prologue_len.insert(func_id, prologue_len);
     }
     let param_class_expr_entries = ctx
         .body_class_expr_captures
@@ -347,16 +313,13 @@ pub fn lower_fn_decl(ctx: &mut LoweringContext, fn_decl: &ast::FnDecl) -> Result
         param_class_expr_entries,
     );
 
-    // After body lowering, check if any return statement returns a native instance.
-    // This handles patterns like: function initDb() { const d = new Database(...); return d; }
-    // where the return type annotation is `any` but the actual value is a native handle.
-    // Also `return createHook(...).enable()` — a factory result with no local
-    // binding (#11568) — so the scan runs even when the body registered no
-    // native instance of its own (the `return <ident>` arm then has nothing to
-    // match and is a no-op).
-    let ni_start = scope_mark.1;
-    if let Some(ref block) = fn_decl.function.body {
-        find_native_return_in_stmts(&block.stmts, ctx, &name, ni_start);
+    // A function without an annotation still tags the caller's binding. A call
+    // of a generator gives its iterator, not what it returns.
+    if !fn_decl.function.is_generator
+        && let Some(ref block) = fn_decl.function.body
+        && let Some((module, class)) = returned_native_instance(ctx, block)
+    {
+        ctx.push_func_return_native_instance((name.clone(), module, class));
     }
 
     // Body-based return-type inference: when the function has no explicit
@@ -367,16 +330,14 @@ pub fn lower_fn_decl(ctx: &mut LoweringContext, fn_decl: &ast::FnDecl) -> Result
     if !has_explicit_return_annotation
         && matches!(return_type, Type::Any)
         && !fn_decl.function.is_generator
+        && let Some(ref block) = fn_decl.function.body
+        && let Some(inferred) = infer_body_return_type(&block.stmts, ctx)
     {
-        if let Some(ref block) = fn_decl.function.body {
-            if let Some(inferred) = infer_body_return_type(&block.stmts, ctx) {
-                return_type = if fn_decl.function.is_async {
-                    Type::Promise(Box::new(inferred))
-                } else {
-                    inferred
-                };
-            }
-        }
+        return_type = if fn_decl.function.is_async {
+            Type::Promise(Box::new(inferred))
+        } else {
+            inferred
+        };
     }
 
     ctx.exit_strict_mode();
@@ -387,14 +348,10 @@ pub fn lower_fn_decl(ctx: &mut LoweringContext, fn_decl: &ast::FnDecl) -> Result
     ctx.exit_type_param_scope();
 
     // Track generator functions so for-of can use iterator protocol.
-    // Async generators are tracked separately so for-of paths can wrap
-    // `__iter.next()` in `Expr::Await` (`async function*` returns
-    // `Promise<{value, done}>`).
     if fn_decl.function.is_generator {
         ctx.generator_func_names.insert(name.clone());
-        if fn_decl.function.is_async {
-            ctx.async_generator_func_names.insert(name.clone());
-        }
+        ctx.generator_func_ids
+            .insert(func_id, fn_decl.function.is_async);
     }
 
     Ok(Function {

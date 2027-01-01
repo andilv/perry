@@ -52,7 +52,9 @@ fn method_call_publication_keeps_dispatch_scope_narrow() {
 
 #[test]
 fn method_call_publication_refuses_an_ineligible_twin() {
-    let mut hir = module(&format!("{SOURCE} class Q {{ async m() {{ return 8; }} run() {{ return this.m(); }} }} new Q().run();"));
+    let mut hir = module(&format!(
+        "{SOURCE} class Q {{ async m() {{ return 8; }} run() {{ return this.m(); }} }} new Q().run();"
+    ));
     let pf = facts(&hir);
     let m: Vec<_> = pf
         .sites
@@ -73,10 +75,9 @@ fn method_call_publication_refuses_an_ineligible_twin() {
             byte_offset,
             ..
         } = e
+            && property == "m"
         {
-            if property == "m" {
-                *byte_offset = offset;
-            }
+            *byte_offset = offset;
         }
         perry_hir::walker::walk_expr_children_mut(e, &mut |e| same_offset(e, offset));
     }
@@ -97,12 +98,14 @@ fn method_call_publication_refuses_an_ineligible_twin() {
         .filter(|s| s.is_call && s.key == "m")
         .collect();
     assert!(!m.is_empty());
-    assert!(m
-        .iter()
-        .all(|s| s.byte_offset == offset && s.method_call_certificate().is_none()));
-    assert!(m
-        .iter()
-        .all(|s| s.dispatch_obligation().unwrap().redispatch));
+    assert!(
+        m.iter()
+            .all(|s| s.byte_offset == offset && s.method_call_certificate().is_none())
+    );
+    assert!(
+        m.iter()
+            .all(|s| s.dispatch_obligation().unwrap().redispatch)
+    );
     assert!(!out.method_calls.contains_key(&(offset, "m".into())));
 }
 
@@ -163,10 +166,8 @@ fn native_dispatch_builtin_certificate_publishes_the_intrinsic_selection() {
             pf.dump_text()
         );
         if certified {
-            assert!(perry_hir::namespace_pairs::intrinsic_selected(
-                site.byte_offset,
-                &out.native_member_calls
-            ));
+            assert!(site.byte_offset != 0);
+            assert!(out.native_member_calls.contains(&site.byte_offset));
         }
     }
 }

@@ -34,19 +34,6 @@ pub use lifecycle::*;
 pub use logs_exec::*;
 pub use workload::*;
 
-mod mod_private {
-    use super::get_global_backend;
-    use crate::container::backend::ContainerBackend;
-    use std::sync::Arc;
-
-    pub async fn get_global_backend_instance() -> Result<Arc<dyn ContainerBackend>, String> {
-        get_global_backend()
-            .await
-            .map(|b| Arc::clone(b))
-            .map_err(|e| e.to_string())
-    }
-}
-
 // Re-export commonly used types
 pub use types::{
     ComposeHandle, ComposeSpec, ContainerError, ContainerHandle, ContainerInfo, ContainerLogs,
@@ -54,8 +41,8 @@ pub use types::{
 };
 
 pub(crate) use crate::common::string_from_header_lossy as string_from_header;
-pub use backend::{detect_backend, ContainerBackend};
-use perry_runtime::{js_promise_new, Promise, StringHeader};
+pub use backend::{ContainerBackend, detect_backend};
+use perry_runtime::{Promise, StringHeader, js_promise_new};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -71,8 +58,8 @@ static BACKEND_INIT_MUTEX: perry_container_compose::rt::Mutex<()> =
 /// interactive TTY *and* `PERRY_NO_INSTALL_PROMPT` is unset, hand off to
 /// `BackendInstaller` so the user can pick + install a runtime. Both gates
 /// must hold; otherwise the original `NoBackendFound` error propagates.
-pub(crate) async fn get_global_backend(
-) -> Result<&'static Arc<dyn ContainerBackend>, ContainerError> {
+pub(crate) async fn get_global_backend()
+-> Result<&'static Arc<dyn ContainerBackend>, ContainerError> {
     if let Some(b) = BACKEND.get() {
         return Ok(b);
     }
@@ -165,69 +152,6 @@ pub(crate) const PROMISE_VOID_BITS: u64 = 0x7FFC_0000_0000_0001;
 #[inline]
 pub(crate) fn handle_id_from_f64(boxed: f64) -> i64 {
     (boxed.to_bits() & 0x0000_FFFF_FFFF_FFFF) as i64
-}
-
-/// Optionally verify a container image's signature before pulling/running.
-///
-/// Gated on `PERRY_CONTAINER_VERIFY_IMAGES=1` so the default path stays
-/// cosign-free for development + CI parity. When the env var is set, the
-/// image is run through `verification::verify_image()` (cosign keyless
-/// verification against Chainguard identity) and a failure short-circuits
-/// the FFI call with a `verification failed` error string.
-///
-/// SPEC §11.2 calls this out as "present but not yet enforced in HEAD"; this
-/// helper is the integration point. Per-call guard rather than a global
-/// `up()`-only one so users can pin individual `run`/`create`/`pullImage`
-/// invocations to verified images while leaving compose stacks unchecked.
-/// Image-verification mode controlled by `PERRY_CONTAINER_VERIFY_IMAGES`.
-///
-/// | Value | Behavior |
-/// |---|---|
-/// | unset / `"0"` / `"off"` (default) | Skip verification entirely. |
-/// | `"warn"` | Run cosign verification; on fail, print a warning to stderr and proceed. Useful as a "soft-enable" during rollout — surfaces signing gaps without blocking deployment. |
-/// | `"1"` / `"on"` / `"enforce"` (production) | Run cosign verification; on fail, reject the FFI call with `verification failed`. **This is the recommended setting for production deploys.** |
-///
-/// Values other than the above are treated as `"warn"` (forgiving default
-/// for typos like `PERRY_CONTAINER_VERIFY_IMAGES=true`).
-#[derive(Clone, Copy)]
-enum VerifyMode {
-    Off,
-    Warn,
-    Enforce,
-}
-
-fn current_verify_mode() -> VerifyMode {
-    match std::env::var("PERRY_CONTAINER_VERIFY_IMAGES")
-        .ok()
-        .as_deref()
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        None | Some("") | Some("0") | Some("off") | Some("false") | Some("no") => VerifyMode::Off,
-        Some("1") | Some("on") | Some("enforce") | Some("strict") => VerifyMode::Enforce,
-        // anything else (including "warn", "true", "yes", typos) → warn
-        Some(_) => VerifyMode::Warn,
-    }
-}
-
-pub(crate) async fn maybe_verify_image(image: &str) -> Result<(), String> {
-    match current_verify_mode() {
-        VerifyMode::Off => Ok(()),
-        VerifyMode::Enforce => crate::container::verification::verify_image(image)
-            .await
-            .map(|_digest| ()),
-        VerifyMode::Warn => match crate::container::verification::verify_image(image).await {
-            Ok(_digest) => Ok(()),
-            Err(e) => {
-                eprintln!(
-                    "[perry/container] WARNING: image verification failed for {image}: {e} \
-                     (PERRY_CONTAINER_VERIFY_IMAGES=warn — proceeding anyway; \
-                     set =enforce / =1 to reject unsigned images, =off / =0 to skip the check)"
-                );
-                Ok(())
-            }
-        },
-    }
 }
 
 // ============ Module Initialization ============

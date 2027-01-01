@@ -195,7 +195,6 @@ pub fn alloc_temporal_cell(value: TemporalValue) -> f64 {
 /// use internal slots instead of property getters. (#5587)
 #[cfg(feature = "temporal")]
 #[inline]
-#[allow(clippy::needless_lifetimes)]
 pub fn temporal_value_ref_or_subclass<'a>(value: f64) -> Option<&'a TemporalValue> {
     temporal_receiver_cell(value).and_then(temporal_value_ref)
 }
@@ -311,6 +310,11 @@ pub fn temporal_to_epoch_ms(tv: &TemporalValue) -> Option<f64> {
 
 #[cfg(feature = "temporal")]
 pub(crate) fn temporal_to_epoch_ms_impl(tv: &TemporalValue) -> Option<f64> {
+    let millis = match tv {
+        TemporalValue::PlainDateTime(dt) => dt.millisecond(),
+        TemporalValue::PlainTime(t) => t.millisecond(),
+        _ => 0,
+    };
     let secs: i64 = match tv {
         TemporalValue::Instant(i) => return Some(i.epoch_milliseconds() as f64),
         TemporalValue::ZonedDateTime(z) => return Some(z.epoch_milliseconds() as f64),
@@ -351,7 +355,7 @@ pub(crate) fn temporal_to_epoch_ms_impl(tv: &TemporalValue) -> Option<f64> {
         ),
         TemporalValue::Duration(_) => return None,
     };
-    Some(secs as f64 * 1000.0)
+    Some(secs as f64 * 1000.0 + f64::from(millis))
 }
 
 /// Render a Temporal value as its canonical ISO-8601 / IXDTF string — the form

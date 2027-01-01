@@ -22,7 +22,7 @@
 //!
 //! * **the transport's own counters** moved — `completed_total()` for a
 //!   response decoded to its end, `reused_total()` for a pooled connection,
-//!   `tls_handshakes_total()` for a handshake, `timed_out_total()` for a
+//!   `tls_handshakes_total()` for a handshake, `deferred_fired_total()` for a
 //!   deadline. An exchange that errored also drops the in-flight guard, so
 //!   "the loop went quiet" alone would not distinguish success from failure;
 //! * **the server's view** — a plain `std::net::TcpListener` (or a rustls
@@ -37,8 +37,8 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc;
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use perry_ext_http::client_turnloop;
@@ -51,6 +51,11 @@ use perry_ext_http::client_turnloop;
 #[path = "../src/test_async_shims.rs"]
 mod test_async_shims;
 
+/// A request without an `agent` option asks the `http` module for its
+/// `globalAgent`, which a program's installers put there before `main`.
+#[path = "../src/test_runtime.rs"]
+mod test_runtime;
+
 /// The Bun-server bridge lives in `perry-stdlib`, which a `perry-ext-http`
 /// test binary deliberately does not link (that would be a dependency edge the
 /// crate does not have). `server/bun_server.rs` stubs these under
@@ -60,6 +65,9 @@ mod test_async_shims;
 #[unsafe(no_mangle)]
 unsafe extern "C" fn js_bun_http_request_from_json(
     _snapshot: *const perry_ffi::StringHeader,
+    _body: *const u8,
+    _body_len: usize,
+    _signal: f64,
 ) -> f64 {
     // TAG_UNDEFINED; see the NaN-boxing table in CLAUDE.md.
     f64::from_bits(0x7FFC_0000_0000_0001)
@@ -77,9 +85,74 @@ unsafe extern "C" fn js_bun_http_response_body_error(_response_handle: f64) -> f
     f64::from_bits(0x7FFC_0000_0000_0001)
 }
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn js_bun_http_response_reader(_response: f64) -> f64 {
+    f64::from_bits(0x7FFC_0000_0000_0001)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn js_bun_http_body_read(_reader: f64) -> *mut std::ffi::c_void {
+    std::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn js_bun_http_body_take(
+    _read: *mut std::ffi::c_void,
+    _sink: unsafe extern "C" fn(*mut std::ffi::c_void, *const u8, usize),
+    _ctx: *mut std::ffi::c_void,
+) -> i32 {
+    perry_ffi::bun_body::FAILED
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn js_bun_http_body_cancel(_reader: f64) {}
+
 // All requests and Agents below use their actual public app records.
 unsafe extern "C" {
     fn js_http_agent_new(options: f64) -> i64;
+}
+/// An `http.Agent` keeps its listeners, the one that pools a free socket
+/// included, as properties in the bag of its handle. In a program
+/// `perry-stdlib` reads and writes them; this binary does not link it.
+mod handle_properties {
+    use perry_runtime::object::handle_expando::{handle_expando_set, handle_own_property_get};
+
+    unsafe extern "C" {
+        fn js_register_native_property_bag_dispatch(
+            dispatch: unsafe extern "C" fn(i64, u32, u64, *mut u64) -> bool,
+        );
+        fn js_register_handle_property_dispatch(
+            dispatch: unsafe extern "C" fn(i64, *const u8, usize) -> f64,
+        );
+        fn js_register_handle_property_set_dispatch(
+            dispatch: unsafe extern "C" fn(i64, *const u8, usize, f64),
+        );
+    }
+
+    unsafe extern "C" fn bag(handle: i64, operation: u32, bits: u64, out: *mut u64) -> bool {
+        let Some(previous) = perry_ffi::native_handle_props(handle) else {
+            return false;
+        };
+        unsafe { *out = previous };
+        operation == 0 || perry_ffi::set_native_handle_props(handle, bits)
+    }
+
+    unsafe extern "C" fn get(handle: i64, name: *const u8, len: usize) -> f64 {
+        unsafe { handle_own_property_get(handle, name, len) }.unwrap_or_else(super::undefined)
+    }
+
+    unsafe extern "C" fn set(handle: i64, name: *const u8, len: usize, value: f64) {
+        let name = unsafe { std::slice::from_raw_parts(name, len) };
+        handle_expando_set(handle, std::str::from_utf8(name).unwrap(), value);
+    }
+
+    pub(super) fn install() {
+        unsafe {
+            js_register_native_property_bag_dispatch(bag);
+            js_register_handle_property_dispatch(get);
+            js_register_handle_property_set_dispatch(set);
+        }
+    }
 }
 fn undefined() -> f64 {
     f64::from_bits(perry_ffi::JsValue::UNDEFINED.bits())
@@ -162,6 +235,17 @@ fn dispatch_tls(
     unsafe {
         perry_ext_http::js_http_client_request_end(request, body);
     }
+    starts(accepted)
+}
+/// Whether one exchange starts after `accepted` others: a request dials when it
+/// gets its socket, a turn after `end()`.
+fn starts(accepted: u64) -> bool {
+    for _ in 0..50 {
+        if client_turnloop::accepted_total() != accepted {
+            break;
+        }
+        turn();
+    }
     client_turnloop::accepted_total() == accepted + 1
 }
 unsafe extern "C" fn supplied_connection(
@@ -191,9 +275,9 @@ fn turn() {
     perry_runtime::event_pump::js_loop_turn_bounded(0);
     perry_runtime::timer::js_event_loop_poll_callbacks();
     perry_runtime::timer::js_event_loop_check_phase();
-    unsafe {
-        perry_ext_http::js_http_process_pending();
-    }
+    perry_ext_http::js_http_process_pending();
+    // A write completes, and an Agent gets its socket back, in a tick.
+    perry_runtime::promise::js_promise_run_microtasks();
     std::thread::sleep(Duration::from_millis(1));
 }
 
@@ -271,7 +355,8 @@ fn no_headers() -> HashMap<String, String> {
 
 #[test]
 fn every_client_shape_is_carried_end_to_end_on_turnloop() {
-    perry_runtime::gc::initialize_runtime_fixture();
+    handle_properties::install();
+    test_runtime::initialize();
     // ── Become this agent's loop owner ───────────────────────────────────
     // No skip arm: turning the loop is what publishes the route, and if it
     // never becomes available every assertion below would be vacuous.
@@ -288,7 +373,7 @@ fn every_client_shape_is_carried_end_to_end_on_turnloop() {
     a_cleartext_get_is_carried_and_a_307_is_not_followed();
     a_post_body_and_an_explicit_host_reach_the_wire();
     an_agent_with_keep_alive_reuses_one_connection();
-    a_deadline_tears_down_an_exchange_the_server_never_answers();
+    a_timeout_leaves_the_exchange_to_the_program();
     a_te_trailers_response_is_decoded_to_its_end();
     an_https_request_handshakes_with_the_callers_ca();
     a_create_connection_socket_is_read_when_net_says_it_is_ready();
@@ -454,42 +539,50 @@ fn an_agent_with_keep_alive_reuses_one_connection() {
         2,
         "both requests on ONE connection, and no second connection: {heads:?}"
     );
-    assert!(heads
-        .iter()
-        .all(|h| h.starts_with("GET /pooled HTTP/1.1\r\n")));
+    assert!(
+        heads
+            .iter()
+            .all(|h| h.starts_with("GET /pooled HTTP/1.1\r\n"))
+    );
     // Close the parked connection so the binary exits with no open handle.
-    client_turnloop::purge_agent(agent);
+    unsafe {
+        perry_ext_http::js_ext_http_agent_dispatch_method(
+            agent,
+            b"destroy".as_ptr(),
+            7,
+            std::ptr::null(),
+            0,
+        )
+    };
     settle();
 }
 
-fn a_deadline_tears_down_an_exchange_the_server_never_answers() {
+fn a_timeout_leaves_the_exchange_to_the_program() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral port");
     let port = listener.local_addr().expect("a bound address").port();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("one connection");
         let _ = read_request(&mut stream);
-        // Never answer; return once the client gives up and closes.
-        let mut rest = Vec::new();
-        let _ = stream.read_to_end(&mut rest);
+        std::thread::sleep(Duration::from_millis(400));
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
     });
 
-    let timed_out_before = client_turnloop::timed_out_total();
+    let timed_out_before = client_turnloop::deferred_fired_total();
     let completed_before = client_turnloop::completed_total();
-    let url = format!("http://127.0.0.1:{port}/silent");
-    let started = Instant::now();
+    let url = format!("http://127.0.0.1:{port}/late");
     assert!(dispatch("GET", &url, &no_headers(), &[], Some(150), 0));
-    drive("deadline");
+    drive("timeout");
+    assert!(
+        client_turnloop::deferred_fired_total() > timed_out_before,
+        "the timeout must have run while the server was silent"
+    );
     assert_eq!(
-        client_turnloop::timed_out_total(),
-        timed_out_before + 1,
-        "the deadline, not anything else, must have ended the exchange"
+        client_turnloop::completed_total(),
+        completed_before + 1,
+        "as in Node, a timeout only tells: the late answer still counts"
     );
-    assert_eq!(client_turnloop::completed_total(), completed_before);
-    assert!(started.elapsed() >= Duration::from_millis(150));
-    join(
-        server,
-        "the server sees the connection close after the deadline",
-    );
+    join(server, "server");
     settle();
 }
 
@@ -521,19 +614,17 @@ fn a_te_trailers_response_is_decoded_to_its_end() {
     settle();
     assert!(head.contains("TE: trailers\r\n"), "{head}");
     assert!(
-        head.ends_with("Connection: close\r\n\r\n"),
-        "the trailers shape keeps its bypass's close framing, got:\n{head}"
+        head.ends_with("Connection: keep-alive\r\n\r\n"),
+        "`TE: trailers` changes nothing about the connection, got:\n{head}"
     );
 }
 
 fn an_https_request_handshakes_with_the_callers_ca() {
-    let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut std::io::Cursor::new(CERT_PEM))
-            .collect::<Result<_, _>>()
-            .expect("the fixture certificate parses");
-    let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(KEY_PEM))
-        .expect("the fixture key parses")
-        .expect("the fixture has a key");
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(CERT_PEM)
+        .collect::<Result<_, _>>()
+        .expect("the fixture certificate parses");
+    let key = PrivateKeyDer::from_pem_slice(KEY_PEM).expect("the fixture has a key");
     let config = Arc::new(
         rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
@@ -651,6 +742,7 @@ fn a_create_connection_socket_is_read_when_net_says_it_is_ready() {
         );
     }
     let completed_before = client_turnloop::raw_completed_total();
+    let accepted = client_turnloop::accepted_total();
     let url = format!("http://127.0.0.1:{port}/over-socket");
     let options = scope.root_nanbox(request_options(
         "GET",
@@ -669,6 +761,7 @@ fn a_create_connection_socket_is_read_when_net_says_it_is_ready() {
     unsafe {
         perry_ext_http::js_http_client_request_end(request, undefined());
     }
+    assert!(starts(accepted));
     drive("createConnection");
     assert_eq!(
         client_turnloop::raw_completed_total(),
@@ -687,18 +780,20 @@ fn a_create_connection_socket_is_read_when_net_says_it_is_ready() {
 /// An unended request's timeout is an ordinary JS Timeout. Drive the same
 /// timers phase as the compiled event loop, in addition to transport I/O.
 fn a_deferred_event_fires_from_a_loop_deadline() {
+    // A request dials before its `end()`, so somebody has to listen.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral port");
+    let port = listener.local_addr().expect("a bound address").port();
     let fired_before = client_turnloop::deferred_fired_total();
     let started = Instant::now();
     let options = request_options(
         "GET",
-        "http://127.0.0.1:9/unended",
+        &format!("http://127.0.0.1:{port}/unended"),
         &no_headers(),
-        None,
+        Some(40),
         0,
         Vec::new(),
     );
-    let request = unsafe { perry_ext_http::js_http_request(options, 0) };
-    client_turnloop::schedule_timeout_for_test(request, 40);
+    unsafe { perry_ext_http::js_http_request(options, 0) };
     let deadline = Instant::now() + Duration::from_secs(10);
     while client_turnloop::deferred_fired_total() == fired_before {
         turn();

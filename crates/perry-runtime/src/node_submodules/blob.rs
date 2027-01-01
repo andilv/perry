@@ -9,12 +9,12 @@ use super::consumers::{
     buffer_from_bytes, bytes_to_array_buffer_value, bytes_to_text_value, bytes_to_uint8_array_value,
 };
 use super::fs_promises::{promise_rejected, promise_value};
-use crate::closure::{js_closure_alloc, js_closure_get_capture_ptr, ClosureHeader};
+use crate::closure::{ClosureHeader, js_closure_alloc, js_closure_get_capture_ptr};
 use crate::iter_result::iterator_result;
-use crate::object::{js_object_alloc, js_object_set_field_by_name, ObjectHeader};
-use crate::string::{js_string_from_bytes, StringHeader};
-use crate::value::bool_value;
+use crate::object::{ObjectHeader, js_object_alloc, js_object_set_field_by_name};
+use crate::string::{StringHeader, js_string_from_bytes};
 use crate::value::JSValue;
+use crate::value::bool_value;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
@@ -24,7 +24,7 @@ use std::os::unix::fs::MetadataExt;
 #[cfg(not(unix))]
 use std::time::UNIX_EPOCH;
 
-const CLASS_ID_BLOB: u32 = 0xFFFF0026;
+pub(crate) const CLASS_ID_BLOB: u32 = 0xFFFF0026;
 
 #[derive(Clone)]
 struct FileBlobState {
@@ -135,11 +135,7 @@ extern "C" fn blob_slice_method(
             return default;
         }
         let n = value as i64;
-        if n < 0 {
-            (len + n).max(0)
-        } else {
-            n.min(len)
-        }
+        if n < 0 { (len + n).max(0) } else { n.min(len) }
     };
     let lo = normalize(start, 0);
     let hi = normalize(end, len);
@@ -148,12 +144,92 @@ extern "C" fn blob_slice_method(
     blob_value_from_bytes_and_type(&bytes[lo as usize..hi as usize], &content_type)
 }
 
+/// The largest chunk of a file blob's stream, as in Node.
+const STREAM_CHUNK: u64 = 65536;
+
+/// The web stream of a blob: `pull` captures the blob method's own capture and
+/// the position of the next chunk.
+fn blob_web_stream(
+    pull: *const crate::closure::JsFunctionInfo,
+    capture: impl FnOnce(*mut ClosureHeader),
+) -> f64 {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let closure = js_closure_alloc(pull, 2);
+    capture(closure);
+    crate::closure::closure_set_capture_word(closure, 1, 0);
+    let closure = scope.root_nanbox_f64(f64::from_bits(JSValue::pointer(closure.cast()).bits()));
+    let cancel = file_blob_stream_self_method_value(
+        crate::fn_info!(file_blob_stream_undefined_method, 0; with_declared(0)),
+    );
+    crate::fs::web_byte_stream(closure.get_nanbox_f64(), cancel)
+}
+
+/// Move a pull closure's position past its next chunk of a file blob of `length`
+/// bytes: the chunk's range, `None` at the end.
+fn next_chunk(closure: *const ClosureHeader, length: u64) -> Option<(u64, u64)> {
+    let start = js_closure_get_capture_ptr(closure, 1) as u64;
+    let end = length.min(start + STREAM_CHUNK);
+    crate::closure::closure_set_capture_word(closure.cast_mut(), 1, end as i64);
+    (start < end).then_some((start, end))
+}
+
+extern "C" fn blob_stream_pull(
+    closure: *const ClosureHeader,
+    _this: crate::closure::JsThis,
+) -> f64 {
+    // Node streams a blob held in memory as one chunk.
+    let read = js_closure_get_capture_ptr(closure, 1) != 0;
+    crate::closure::closure_set_capture_word(closure.cast_mut(), 1, 1);
+    let bytes = if read {
+        Vec::new()
+    } else {
+        captured_blob_bytes(closure)
+    };
+    if bytes.is_empty() {
+        return f64::from_bits(crate::value::TAG_UNDEFINED);
+    }
+    bytes_to_uint8_array_value(&bytes)
+}
+
+extern "C" fn file_blob_stream_pull(
+    closure: *const ClosureHeader,
+    _this: crate::closure::JsThis,
+) -> f64 {
+    let state = file_blob_state(captured_file_blob_id(closure));
+    let Some((start, end)) = next_chunk(closure, state.as_ref().map_or(0, |state| state.length))
+    else {
+        return f64::from_bits(crate::value::TAG_UNDEFINED);
+    };
+    let state = state.expect("a blob with bytes");
+    match read_file_blob_range(&state, start, end) {
+        Ok(bytes) => bytes_to_uint8_array_value(&bytes),
+        Err(reason) => crate::exception::throw_open(reason),
+    }
+}
+
 extern "C" fn blob_stream_method(
     closure: *const ClosureHeader,
     _this: crate::closure::JsThis,
 ) -> f64 {
-    let bytes = captured_blob_bytes(closure);
-    crate::node_stream::js_node_stream_readable_from(bytes_to_uint8_array_value(&bytes))
+    if !crate::fs::web_streams_linked() {
+        let bytes = captured_blob_bytes(closure);
+        return crate::node_stream::js_node_stream_readable_from(bytes_to_uint8_array_value(
+            &bytes,
+        ));
+    }
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let backing = crate::closure::closure_capture_ref(closure, 0);
+    let backing = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(backing));
+    blob_web_stream(
+        crate::fn_info!(blob_stream_pull, 0; with_declared(0)),
+        |pull| {
+            crate::closure::closure_set_capture_ref(
+                pull,
+                0,
+                backing_ptr(backing.get_nanbox_f64()) as i64,
+            )
+        },
+    )
 }
 
 extern "C" fn file_blob_text_method(
@@ -203,11 +279,7 @@ extern "C" fn file_blob_slice_method(
             return default;
         }
         let n = value as i64;
-        if n < 0 {
-            (len + n).max(0)
-        } else {
-            n.min(len)
-        }
+        if n < 0 { (len + n).max(0) } else { n.min(len) }
     };
     let lo = normalize(start, 0);
     let hi = normalize(end, len);
@@ -229,7 +301,14 @@ extern "C" fn file_blob_stream_method(
     closure: *const ClosureHeader,
     _this: crate::closure::JsThis,
 ) -> f64 {
-    file_blob_stream_value(captured_file_blob_id(closure))
+    let id = captured_file_blob_id(closure);
+    if !crate::fs::web_streams_linked() {
+        return file_blob_stream_value(id);
+    }
+    blob_web_stream(
+        crate::fn_info!(file_blob_stream_pull, 0; with_declared(0)),
+        |pull| crate::closure::closure_set_capture_word(pull, 0, id as i64),
+    )
 }
 
 extern "C" fn file_blob_stream_get_reader_method(
@@ -396,6 +475,95 @@ fn file_blob_stream_self_method_value(info: *const crate::closure::JsFunctionInf
     f64::from_bits(JSValue::pointer(closure as *const u8).bits())
 }
 
+/// A blob of this module, which has no `Blob.prototype` behind it.
+pub(crate) fn is_blob_object(obj: *const ObjectHeader) -> bool {
+    crate::object::object_member_class_id(obj) == CLASS_ID_BLOB
+}
+
+/// The own key a blob's contents are under. Enumeration, reflection and
+/// inspection leave it out (`is_internal_runtime_key_bytes`).
+pub(crate) const BLOB_CONTENTS_KEY: &[u8] = b"#<perry:blob-contents>";
+
+extern "C" fn blob_contents(_closure: *const ClosureHeader, _this: crate::closure::JsThis) -> f64 {
+    f64::from_bits(crate::value::TAG_UNDEFINED)
+}
+
+/// The one record the closure under [`BLOB_CONTENTS_KEY`] carries: its address
+/// tells that closure from any value a program stores there.
+fn blob_contents_info() -> *const crate::closure::JsFunctionInfo {
+    crate::fn_info!(blob_contents, 0; with_declared(0))
+}
+
+/// Record what `blob` holds and return it. `source` is the buffer of its bytes,
+/// or the id of its file. A program may replace the methods; this stays.
+fn with_blob_contents(blob: f64, source: f64) -> f64 {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let blob = scope.root_nanbox_f64(blob);
+    let source = scope.root_nanbox_f64(source);
+    let contents = js_closure_alloc(blob_contents_info(), 1);
+    crate::closure::js_closure_set_capture_f64(contents, 0, source.get_nanbox_f64());
+    set_named_value(
+        JSValue::from_bits(blob.get_nanbox_f64().to_bits())
+            .as_pointer::<ObjectHeader>()
+            .cast_mut(),
+        BLOB_CONTENTS_KEY,
+        f64::from_bits(JSValue::pointer(contents as *const u8).bits()),
+    );
+    blob.get_nanbox_f64()
+}
+
+/// Whether `value` is a blob the runtime made (`fs.openAsBlob`,
+/// `node:stream/consumers`): an object, unlike the Blobs of the fetch registry.
+pub fn is_object_blob(value: f64) -> bool {
+    let object = JSValue::from_bits(value.to_bits());
+    if !object.is_pointer() {
+        return false;
+    }
+    let addr = object.as_pointer::<u8>() as usize;
+    unsafe { crate::value::addr_class::try_read_gc_header(addr) }
+        .is_some_and(|header| crate::gc_type_is_object!(header.obj_type))
+        && is_blob_object(addr as *const ObjectHeader)
+}
+
+/// The bytes and the type of an [`is_object_blob`] blob, read now, or the error
+/// reading its file raises. `None` for any other value.
+pub fn object_blob_contents(value: f64) -> Option<Result<(Vec<u8>, String), f64>> {
+    if !is_object_blob(value) {
+        return None;
+    }
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let object = scope.root_nanbox_f64(value);
+    let field = |name: &[u8]| {
+        let key = js_string_from_bytes(name.as_ptr(), name.len() as u32);
+        let object = JSValue::from_bits(object.get_nanbox_f64().to_bits());
+        crate::object::js_object_get_field_by_name_f64(object.as_pointer::<ObjectHeader>(), key)
+    };
+    // `type` is the public member, as in Node; the bytes are not.
+    let content_type = string_from_value(field(b"type")).unwrap_or_default();
+    let contents = JSValue::from_bits(field(BLOB_CONTENTS_KEY).to_bits());
+    if !contents.is_pointer() {
+        return None;
+    }
+    let contents = contents.as_pointer::<ClosureHeader>();
+    if !std::ptr::eq(
+        crate::closure::get_valid_info(contents),
+        blob_contents_info(),
+    ) {
+        return None;
+    }
+    let source = crate::closure::js_closure_get_capture_f64(contents, 0);
+    let bytes = if JSValue::from_bits(source.to_bits()).is_pointer() {
+        Ok(crate::buffer::bytes::no_gc(|scope| {
+            crate::buffer::bytes::bytes(source, scope)
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default()
+        }))
+    } else {
+        read_file_blob_bytes(source as usize)
+    };
+    Some(bytes.map(|bytes| (bytes, content_type)))
+}
+
 pub(crate) fn blob_value_from_bytes(bytes: &[u8]) -> f64 {
     blob_value_from_bytes_and_type(bytes, "")
 }
@@ -440,7 +608,7 @@ pub(crate) fn blob_value_from_bytes_and_type(bytes: &[u8], content_type: &str) -
         backing.get_nanbox_f64(),
     ));
     set_named_value(obj_ptr(), b"stream", stream.get_nanbox_f64());
-    obj.get_nanbox_f64()
+    with_blob_contents(obj.get_nanbox_f64(), backing.get_nanbox_f64())
 }
 
 fn backing_ptr(value: f64) -> *mut crate::buffer::BufferHeader {
@@ -510,7 +678,7 @@ fn blob_value_from_file_state(state: FileBlobState) -> f64 {
             id,
         ),
     );
-    object_value(obj)
+    with_blob_contents(object_value(obj), id as f64)
 }
 
 pub(crate) fn string_from_value(value: f64) -> Option<String> {
@@ -577,27 +745,26 @@ fn file_blob_state(id: usize) -> Option<FileBlobState> {
     FILE_BLOBS.with(|blobs| blobs.borrow().get(&id).cloned())
 }
 
-fn validate_file_blob_state(state: &FileBlobState) -> Result<(), f64> {
-    let metadata = fs::metadata(&state.path).map_err(|_| not_readable_error_value())?;
-    if FileBlobFingerprint::from_metadata(&metadata) != state.fingerprint {
-        return Err(not_readable_error_value());
-    }
-    if !metadata.is_file() {
-        return Err(not_readable_error_value());
-    }
-    if crate::agent_state::fs::open_file(&state.path).is_err() {
-        return Err(not_readable_error_value());
-    }
-    Ok(())
-}
-
 fn read_file_blob_bytes(id: usize) -> Result<Vec<u8>, f64> {
     let state = file_blob_state(id).ok_or_else(not_readable_error_value)?;
-    validate_file_blob_state(&state)?;
-    let len = usize::try_from(state.length).map_err(|_| not_readable_error_value())?;
+    read_file_blob_range(&state, 0, state.length)
+}
+
+/// The bytes from `start` to `end` of the blob, whose file must be unchanged.
+fn read_file_blob_range(state: &FileBlobState, start: u64, end: u64) -> Result<Vec<u8>, f64> {
+    let len = usize::try_from(end - start).map_err(|_| not_readable_error_value())?;
+    // Opening a FIFO that took the file's place would wait for a writer.
+    if !fs::metadata(&state.path).is_ok_and(|now| now.is_file()) {
+        return Err(not_readable_error_value());
+    }
     let mut file =
         crate::agent_state::fs::open_file(&state.path).map_err(|_| not_readable_error_value())?;
-    file.seek(SeekFrom::Start(state.offset))
+    // The opened file is the one compared: the path can name another by now.
+    let metadata = file.metadata().map_err(|_| not_readable_error_value())?;
+    if !metadata.is_file() || FileBlobFingerprint::from_metadata(&metadata) != state.fingerprint {
+        return Err(not_readable_error_value());
+    }
+    file.seek(SeekFrom::Start(state.offset + start))
         .map_err(|_| not_readable_error_value())?;
     let mut bytes = vec![0u8; len];
     file.read_exact(&mut bytes)
@@ -605,7 +772,7 @@ fn read_file_blob_bytes(id: usize) -> Result<Vec<u8>, f64> {
     Ok(bytes)
 }
 
-fn not_readable_error_value() -> f64 {
+pub fn not_readable_error_value() -> f64 {
     let obj = js_object_alloc(0, 4);
     set_named_value(obj, b"name", bytes_to_text_value(b"NotReadableError"));
     set_named_value(
@@ -704,9 +871,7 @@ fn file_blob_stream_value(blob_id: usize) -> f64 {
 fn file_blob_stream_next(stream_id: usize) -> f64 {
     let action = FILE_BLOB_STREAMS.with(|streams| {
         let mut streams = streams.borrow_mut();
-        let Some(state) = streams.get_mut(&stream_id) else {
-            return None;
-        };
+        let state = streams.get_mut(&stream_id)?;
         if state.consumed {
             return Some((state.blob_id, true));
         }

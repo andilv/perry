@@ -26,9 +26,10 @@ extern "C" fn collecting_getter(
 unsafe fn object_of_getters(members: &[(&str, f64)]) -> f64 {
     let scope = RuntimeHandleScope::new();
     let undefined = f64::from_bits(JSValue::undefined().bits());
+    let mut held = perry_runtime::gc::RootedSlice::new();
     let members: Vec<_> = members
         .iter()
-        .map(|&(name, value)| (name, scope.root_nanbox_f64(value)))
+        .map(|&(name, value)| (name, scope.root_nanbox_f64(value).held(&mut held)))
         .collect();
     let object = scope.root_nanbox_f64(nanbox_pointer(js_object_alloc(0, 0)));
     for (name, value) in &members {
@@ -53,12 +54,11 @@ unsafe fn object_of_getters(members: &[(&str, f64)]) -> f64 {
 fn with_moving_heap(body: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || {
         perry_runtime::gc::gc_init();
-        let previous = perry_runtime::gc::js_gc_force_evacuation_test_override(1);
+        perry_runtime::gc::testing::poison();
         perry_runtime::gc::js_gc_write_barriers_emitted(1);
         body();
         assert!(COLLECTIONS.with(Cell::get) > 0, "no getter collected");
         perry_runtime::gc::js_gc_write_barriers_emitted(0);
-        perry_runtime::gc::js_gc_force_evacuation_test_override(previous);
     })
     .join()
     .unwrap();
@@ -67,9 +67,13 @@ fn with_moving_heap(body: impl FnOnce() + Send + 'static) {
 /// `{ key: <JWK>, format: "jwk" }` with a getter behind every member.
 unsafe fn jwk_input(members: &[(&str, &str)]) -> f64 {
     let scope = RuntimeHandleScope::new();
+    let mut held = perry_runtime::gc::RootedSlice::new();
     let members: Vec<_> = members
         .iter()
-        .map(|&(name, text)| (name, scope.root_nanbox_f64(string_value(text.as_bytes()))))
+        .map(|&(name, text)| {
+            let value = scope.root_nanbox_f64(string_value(text.as_bytes()));
+            (name, value.held(&mut held))
+        })
         .collect();
     let members: Vec<_> = members
         .iter()
@@ -83,8 +87,9 @@ unsafe fn jwk_input(members: &[(&str, &str)]) -> f64 {
 #[test]
 fn a_jwk_is_read_through_getters_that_collect() {
     with_moving_heap(|| unsafe {
-        let b64u =
-            |bytes: &[u8]| perry_base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let b64u = |bytes: &[u8]| {
+            perry_codec::base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+        };
         let key = EcSigningKey::from_scalar(EcdhCurve::P256, &[7; 32]).unwrap();
         let (_, point) = key.public_key().crv_and_point();
         let (x, y, d) = (b64u(&point[1..33]), b64u(&point[33..]), b64u(&[7; 32]));
@@ -100,8 +105,10 @@ fn a_jwk_is_read_through_getters_that_collect() {
 
         let key = crate::crypto::rsa_keygen::generate_rsa_key(1024, 65537).unwrap();
         let parts = rsa_private_jwk_parts(&key).unwrap();
-        let uint = [rsa_n(&key), rsa_e(&key), parts.d, parts.p, parts.q];
-        let [n, e, d, p, q] = uint.each_ref().map(b64u_uint);
+        let public = [rsa_n(&key), rsa_e(&key)];
+        let [n, e] = public.each_ref().map(b64u_uint);
+        let secret = [parts.d, parts.p, parts.q, parts.dp, parts.dq, parts.qi];
+        let [d, p, q, dp, dq, qi] = secret.each_ref().map(b64u_uint);
         let members = [
             ("kty", "RSA"),
             ("n", &n),
@@ -109,6 +116,9 @@ fn a_jwk_is_read_through_getters_that_collect() {
             ("d", &d),
             ("p", &p),
             ("q", &q),
+            ("dp", &dp),
+            ("dq", &dq),
+            ("qi", &qi),
         ];
         let pem = crypto_key_input_to_private_pem(jwk_input(&members), KeyArg::PRIVATE);
         assert_eq!(
@@ -138,5 +148,37 @@ fn sign_options_are_read_after_a_collection() {
         );
         let signature = bytes_from_ptr(signature as i64);
         assert_eq!(signature.len(), 64, "the P1363 form was asked for");
+    });
+}
+
+/// The key and the IV survive a getter of `authTagLength` that collects.
+#[test]
+fn cipher_arguments_survive_an_option_getter() {
+    with_moving_heap(|| unsafe {
+        let undefined = f64::from_bits(JSValue::undefined().bits());
+        let ciphertext = |options: f64| {
+            let scope = RuntimeHandleScope::new();
+            let options = scope.root_nanbox_f64(options);
+            let buffer = |byte, len| {
+                nanbox_pointer(alloc_buffer_from_slice(&vec![byte; len]) as *mut ObjectHeader)
+            };
+            let key = scope.root_nanbox_f64(buffer(1, 32));
+            let iv = scope.root_nanbox_f64(buffer(2, 12));
+            let algorithm = scope.root_nanbox_f64(string_value(b"aes-256-gcm"));
+            let cipher = scope.root_nanbox_f64(crate::crypto::js_crypto_create_cipheriv(
+                algorithm.get_nanbox_f64(),
+                key.get_nanbox_f64(),
+                iv.get_nanbox_f64(),
+                options.get_nanbox_f64(),
+            ));
+            let text = string_value(b"message");
+            let output =
+                crate::crypto::cipher::dispatch_cipher(cipher.get_nanbox_f64(), "update", &[text]);
+            argument_bytes(output)
+        };
+        let expected = ciphertext(undefined);
+        assert_eq!(expected.len(), 7);
+        let options = object_of_getters(&[("authTagLength", 12.0)]);
+        assert_eq!(ciphertext(options), expected);
     });
 }

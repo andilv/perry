@@ -12,9 +12,9 @@
 //!     chunking, so every top-level statement is its own chunk function and the
 //!     object lets `a`/`b`/`c` are genuinely defined in one chunk and read in
 //!     another.
-//! Both run under every moving-collector arm and must produce byte-identical,
-//! correct output. If a cross-chunk global were not rooted/rewritten by a
-//! relocating minor, only the outlined arm would diverge.
+//!     Both run under every moving-collector arm and must produce byte-identical,
+//!     correct output. If a cross-chunk global were not rooted/rewritten by a
+//!     relocating minor, only the outlined arm would diverge.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -42,7 +42,8 @@ const GC_ENV_OVERRIDES: &[&str] = &[
     "PERRY_GC_SCAVENGE_NURSERY_MB",
     "PERRY_GC_MOVING_SAFEPOINT",
     "PERRY_GC_MOVING_LOOP_POLLS",
-    "PERRY_GC_FORCE_EVACUATE",
+    "PHEAP_STRESS",
+    "PHEAP_POISON",
     "PERRY_CONSERVATIVE_STACK_SCAN",
     "PERRY_WRITE_BARRIERS",
     "PERRY_GC_INCREMENTAL",

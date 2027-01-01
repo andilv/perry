@@ -1,6 +1,9 @@
 //! Regression for #8654: direct updates of an imported class static must use
 //! the same initialized storage as reads in the defining and importing modules.
 
+#[path = "support/gc_stress.rs"]
+mod gc_stress;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
@@ -13,8 +16,8 @@ const GC_ENV_OVERRIDES: &[&str] = &[
     "PERRY_GC_SCAVENGE_NURSERY_MB",
     "PERRY_GC_MOVING_SAFEPOINT",
     "PERRY_GC_MOVING_LOOP_POLLS",
-    "PERRY_GC_FORCE_EVACUATE",
-    "PERRY_GC_VERIFY_EVACUATION",
+    "PHEAP_STRESS",
+    "PHEAP_POISON",
     "PERRY_CONSERVATIVE_STACK_SCAN",
     "PERRY_WRITE_BARRIERS",
     "PERRY_GC_INCREMENTAL",
@@ -36,11 +39,7 @@ fn target_debug_dir() -> PathBuf {
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace_root().join("target"));
-    if cfg!(windows) {
-        target.join("x86_64-pc-windows-msvc").join("debug")
-    } else {
-        target.join("debug")
-    }
+    target.join("debug")
 }
 
 fn ensure_runtime_archive() {
@@ -51,13 +50,11 @@ fn ensure_runtime_archive() {
         command
             .current_dir(workspace_root())
             .arg("build")
+            .arg("--profile=dev")
             .arg("-p")
             .arg("perry-runtime-static")
             .arg("-p")
             .arg("perry-stdlib-static");
-        if cfg!(windows) {
-            command.arg("--target").arg("x86_64-pc-windows-msvc");
-        }
         let build = command
             .output()
             .expect("run cargo build of static runtime archives");
@@ -227,8 +224,7 @@ fn run(binary: &Path, dir: &Path, label: &str, force_evacuation: bool) {
         command
             .env("PERRY_GC_SCAVENGE", "1")
             .env("PERRY_GC_SCAVENGE_NURSERY_MB", "1")
-            .env("PERRY_GC_FORCE_EVACUATE", "1")
-            .env("PERRY_GC_VERIFY_EVACUATION", "1")
+            .envs(gc_stress::ENV)
             .env("PERRY_GC_INCREMENTAL", "0");
     }
     let run = command.output().expect("run compiled fixture");
@@ -238,6 +234,9 @@ fn run(binary: &Path, dir: &Path, label: &str, force_evacuation: bool) {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
+    if force_evacuation {
+        gc_stress::assert_ran(&String::from_utf8_lossy(&run.stderr), label);
+    }
     assert_eq!(
         String::from_utf8_lossy(&run.stdout),
         EXPECTED,

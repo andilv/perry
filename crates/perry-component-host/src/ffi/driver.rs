@@ -4,7 +4,7 @@ use super::*;
 use crate::{Driver, DriverClient};
 use perry_abi::component_host::{OriginCallback, OriginResourceCallback, WakeCallback};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{cell::RefCell, collections::BTreeMap, future::Future, pin::Pin, task::Poll};
 
 #[derive(Deserialize)]
@@ -268,15 +268,14 @@ pub unsafe extern "C" fn perry_component_driver_new(
 ) -> *mut c_void {
     unsafe {
         new_bridge(
-            wasm,
-            wasm_len,
-            contract,
-            contract_len,
-            options,
-            options_len,
-            callback.map(ImportCallback::Origin),
-            free_callback,
-            resource_callback.map(LifecycleCallback::Origin),
+            Span(wasm, wasm_len),
+            Span(contract, contract_len),
+            Span(options, options_len),
+            Callbacks {
+                import: callback.map(ImportCallback::Origin),
+                free: free_callback,
+                resource: resource_callback.map(LifecycleCallback::Origin),
+            },
             context,
             true,
             error,

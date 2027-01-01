@@ -29,6 +29,10 @@ struct Codec {
     window: (NonNull<u8>, usize),
     scratch: (NonNull<u8>, usize),
 }
+/// A fixture whose drop reports to a shared ledger.
+impl crate::native_payload::Payload for Codec {
+    const RELEASE: crate::native_payload::ReleaseKind = crate::native_payload::ReleaseKind::Foreign;
+}
 
 impl Codec {
     fn new(window: usize, scratch: usize) -> (Self, Rc<Ledger>) {
@@ -283,8 +287,7 @@ fn payload_buffer_release_on_drop_only_sabotage_turns_the_witness_red() {
     if std::env::var("PERRY_TEST_PAYLOAD_BUFFER_SABOTAGE").is_ok() {
         return;
     }
-    let witness =
-        "gc::tests::native_payload_buffer::payload_buffer_close_releases_bytes_before_any_collection";
+    let witness = "gc::tests::native_payload_buffer::payload_buffer_close_releases_bytes_before_any_collection";
     let result = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", witness, "--nocapture", "--test-threads=1"])
         .env("PERRY_TEST_PAYLOAD_BUFFER_SABOTAGE", "release_on_drop_only")

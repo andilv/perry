@@ -57,8 +57,20 @@ pub extern "C" fn js_instanceof(value: f64, class_id: u32) -> f64 {
         global_binding_name(class_id),
         None,
         false,
-        false,
+        Hooks::Ask,
     )
+}
+
+/// Which `@@hasInstance` hooks of a class are still to be asked.
+#[derive(Clone, Copy, PartialEq)]
+enum Hooks {
+    /// Every one.
+    Ask,
+    /// The symbol property is resolved; only the lifted `static
+    /// [Symbol.hasInstance]` body is left.
+    Lifted,
+    /// None: this is OrdinaryHasInstance, which a hook itself may have asked for.
+    Skip,
 }
 
 /// The global binding a static `x instanceof Name` site names: compiled code
@@ -70,12 +82,19 @@ fn global_binding_name(class_id: u32) -> Option<&'static str> {
         CLASS_ID_OBJECT => Some("Object"),
         CLASS_ID_URL => Some("URL"),
         CLASS_ID_PROMISE => Some("Promise"),
+        CLASS_ID_ARRAY => Some("Array"),
+        CLASS_ID_WEAKMAP_RESERVED => Some("WeakMap"),
+        CLASS_ID_WEAKSET_RESERVED => Some("WeakSet"),
         _ => heap_builtin_name(class_id),
     }
 }
 
 /// The codegen's reserved class id of `x instanceof Object`.
 const CLASS_ID_OBJECT: u32 = 0xFFFF0050;
+const CLASS_ID_ARRAY: u32 = 0xFFFF0024;
+/// The codegen's ids (`instance_misc1.rs`), not those stamped on the cells.
+const CLASS_ID_WEAKMAP_RESERVED: u32 = 0xFFFF002C;
+const CLASS_ID_WEAKSET_RESERVED: u32 = 0xFFFF002D;
 
 /// The value of the global binding a static site names (`binding`, from
 /// [`global_binding_name`]): that program site's read, which sees the
@@ -84,7 +103,7 @@ fn global_binding_value(binding: Option<&'static str>) -> f64 {
     global_binding_read(binding).unwrap_or_else(|| f64::from_bits(crate::value::TAG_UNDEFINED))
 }
 
-fn global_binding_read(binding: Option<&'static str>) -> Option<f64> {
+pub(super) fn global_binding_read(binding: Option<&'static str>) -> Option<f64> {
     let name = binding?;
     Some(crate::object::js_get_global_this_builtin_value(
         name.as_ptr(),
@@ -97,7 +116,15 @@ fn global_binding_read(binding: Option<&'static str>) -> Option<f64> {
 /// replaced.
 #[cfg(test)]
 pub(super) fn instanceof_with_constructor(value: f64, class_id: u32, constructor: f64) -> f64 {
-    instanceof_dispatch(value, class_id, Some(constructor), None, None, false, false)
+    instanceof_dispatch(
+        value,
+        class_id,
+        Some(constructor),
+        None,
+        None,
+        false,
+        Hooks::Ask,
+    )
 }
 
 /// Generic entry preparation has already classified the left operand.
@@ -116,7 +143,7 @@ pub(super) fn instanceof_classified(
         None,
         Some(primitive),
         lhs_non_proxy,
-        false,
+        Hooks::Ask,
     )
 }
 
@@ -142,7 +169,27 @@ pub(super) fn instanceof_class_resolved(
         None,
         Some(primitive),
         lhs_non_proxy,
-        true,
+        Hooks::Lifted,
+    )
+}
+
+/// OrdinaryHasInstance for a class constructor: no `@@hasInstance` is asked.
+#[inline(never)]
+pub(super) fn class_ordinary_has_instance(
+    value: f64,
+    class_id: u32,
+    constructor: f64,
+    primitive: bool,
+    lhs_non_proxy: bool,
+) -> f64 {
+    instanceof_dispatch(
+        value,
+        class_id,
+        Some(constructor),
+        None,
+        Some(primitive),
+        lhs_non_proxy,
+        Hooks::Skip,
     )
 }
 
@@ -154,7 +201,7 @@ fn instanceof_dispatch(
     binding: Option<&'static str>,
     primitive: Option<bool>,
     lhs_non_proxy: bool,
-    symbol_hook_resolved: bool,
+    hooks: Hooks,
 ) -> f64 {
     const TAG_TRUE: u64 = 0x7FFC_0000_0000_0004;
     const TAG_FALSE: u64 = 0x7FFC_0000_0000_0003;
@@ -164,18 +211,7 @@ fn instanceof_dispatch(
     if class_id == 0 {
         return false_val;
     }
-    // `proxy instanceof C` follows the proxy's prototype chain, which forwards
-    // to the target (absent a `getPrototypeOf` trap) — so unwrap to the target
-    // before walking the class chain. The proxy is a small id with no chain of
-    // its own. (drizzle's aliased-column proxies + `is(value, type)`.)
     let mut value = value;
-    if !lhs_non_proxy {
-        let mut depth = 0;
-        while depth < 16 && crate::proxy_hooks::proxy_is_proxy(value) != 0 {
-            value = crate::proxy_hooks::proxy_target(value);
-            depth += 1;
-        }
-    }
     // User-defined `Symbol.hasInstance` takes precedence over the built-in
     // prototype-chain walk — and over the ordinary class-chain fast path below.
     // `new C() instanceof C` must run a class-level `@@hasInstance` rather than
@@ -185,7 +221,10 @@ fn instanceof_dispatch(
     // Form 1: the HIR lifts `static [Symbol.hasInstance](v)` to a top-level
     // function `__perry_wk_hasinstance_<class>` and the LLVM backend registers a
     // pointer to it against the class id at module init.
-    if let Some(func_ptr) = lookup_has_instance_hook(class_id) {
+    let lifted = (hooks != Hooks::Skip)
+        .then(|| lookup_has_instance_hook(class_id))
+        .flatten();
+    if let Some(func_ptr) = lifted {
         let hook =
             unsafe { crate::closure::body_call::js_bare_body_fn!(func_ptr as *const u8; a0) };
         let result = hook(value);
@@ -217,7 +256,7 @@ fn instanceof_dispatch(
     // The latch check is what keeps `well_known_symbol("hasInstance")` — a
     // string-keyed interning probe — off the path entirely in the (dominant)
     // case where no class in the program declares any static Symbol member.
-    if !symbol_hook_resolved && crate::symbol::CLASS_STATIC_SYMBOLS_LATCH.is_armed() {
+    if hooks == Hooks::Ask && crate::symbol::CLASS_STATIC_SYMBOLS_LATCH.is_armed() {
         // Both lookups are Leaf: symbol interning uses native allocations,
         // and the static-symbol read cannot collect. The call owns its args;
         // a completed hook returns immediately, so no value crosses it here.
@@ -251,6 +290,14 @@ fn instanceof_dispatch(
         }
     }
 
+    // `proxy instanceof C` asks the Proxy for its prototype; the hooks above
+    // were handed the Proxy itself.
+    if !lhs_non_proxy && crate::proxy_hooks::proxy_is_proxy(value) != 0 {
+        match super::proxy_lhs::class_id_has_instance(value, class_id, constructor, binding) {
+            Ok(answer) => return answer,
+            Err(target) => value = target,
+        }
+    }
     // OrdinaryHasInstance step 3: once no user `@@hasInstance` answered, a
     // primitive is never an instance of anything (#11261). Without this a
     // plain number reached the native brand probes below as a handle id.
@@ -431,12 +478,12 @@ fn native_instanceof(
     }
     // Keep in sync with perry-codegen/src/expr/instance_misc1.rs.
     let classic_stream_name = match class_id {
-        0xFFFF0070 => Some("Stream"),
-        0xFFFF0071 => Some("Readable"),
-        0xFFFF0072 => Some("Writable"),
-        0xFFFF0073 => Some("Duplex"),
-        0xFFFF0074 => Some("Transform"),
-        0xFFFF0075 => Some("PassThrough"),
+        crate::native_class_ids::STREAM_CLASS_ID => Some("Stream"),
+        crate::native_class_ids::STREAM_READABLE_CLASS_ID => Some("Readable"),
+        crate::native_class_ids::STREAM_WRITABLE_CLASS_ID => Some("Writable"),
+        crate::native_class_ids::STREAM_DUPLEX_CLASS_ID => Some("Duplex"),
+        crate::native_class_ids::STREAM_TRANSFORM_CLASS_ID => Some("Transform"),
+        crate::native_class_ids::STREAM_PASS_THROUGH_CLASS_ID => Some("PassThrough"),
         _ => None,
     };
     if let Some(name) = classic_stream_name {
@@ -558,8 +605,7 @@ fn native_instanceof(
         };
     }
     if class_id == CLASS_ID_CRYPTO_KEY {
-        let addr = value_addr(value);
-        return if addr != 0 && crate::buffer::crypto_key_meta(addr).is_some() {
+        return if crate::crypto_key::crypto_key_meta(value).is_some() {
             true_val
         } else {
             false_val
@@ -612,17 +658,7 @@ fn native_instanceof(
     const CLASS_ID_ARRAY_BUFFER: u32 = 0xFFFF0025;
     const CLASS_ID_SHARED_ARRAY_BUFFER: u32 = 0xFFFF002E;
     if class_id == CLASS_ID_ARRAY_BUFFER || class_id == CLASS_ID_SHARED_ARRAY_BUFFER {
-        let addr = if jsval.is_pointer() {
-            (bits & 0x0000_FFFF_FFFF_FFFF) as usize
-        } else {
-            let top16 = (bits >> 48) as u16;
-            // #10694: a raw word must be allocator-owned before the brand read.
-            if top16 == 0 && bits >= 0x1000 && crate::buffer::header_is_owned(bits as usize) {
-                bits as usize
-            } else {
-                0
-            }
-        };
+        let addr = crate::value::addr_class::object_ref_addr(value);
         let matches_brand = if class_id == CLASS_ID_SHARED_ARRAY_BUFFER {
             crate::buffer::is_shared_array_buffer(addr)
         } else {
@@ -663,17 +699,17 @@ fn native_instanceof(
             }
             return false_val;
         }
-        if let Some(id) = crate::object::stream_handle_id(value) {
-            if let Some(probe) = crate::object::stream_handle_kind_probe() {
-                let kind = unsafe { probe(id) };
-                let want = match class_id {
-                    CLASS_ID_READABLE_STREAM => 1,
-                    CLASS_ID_WRITABLE_STREAM => 2,
-                    _ => 5, // CLASS_ID_TRANSFORM_STREAM
-                };
-                if kind == want {
-                    return true_val;
-                }
+        if let Some(id) = crate::object::stream_handle_id(value)
+            && let Some(probe) = crate::object::stream_handle_kind_probe()
+        {
+            let kind = unsafe { probe(id) };
+            let want = match class_id {
+                CLASS_ID_READABLE_STREAM => 1,
+                CLASS_ID_WRITABLE_STREAM => 2,
+                _ => 5, // CLASS_ID_TRANSFORM_STREAM
+            };
+            if kind == want {
+                return true_val;
             }
         }
         return false_val;
@@ -710,13 +746,13 @@ fn native_instanceof(
             CLASS_ID_BLOB => 4,
             _ => 5, // CLASS_ID_FILE
         };
-        if let Some(handle) = small_native_handle_id(value) {
-            if let Some(probe) = crate::object::fetch_handle_kind_probe() {
-                let kind = unsafe { probe(handle as usize) };
-                // File inherits Blob, so a File handle satisfies both brands.
-                if kind == want || (class_id == CLASS_ID_BLOB && kind == 5) {
-                    return true_val;
-                }
+        if let Some(handle) = small_native_handle_id(value)
+            && let Some(probe) = crate::object::fetch_handle_kind_probe()
+        {
+            let kind = unsafe { probe(handle as usize) };
+            // File inherits Blob, so a File handle satisfies both brands.
+            if kind == want || (class_id == CLASS_ID_BLOB && kind == 5) {
+                return true_val;
             }
         }
         // `class X extends Request/Response` instance: a heap object that
@@ -725,12 +761,12 @@ fn native_instanceof(
         // Request` is true, matching a bare handle.
         if jsval.is_pointer() {
             let raw = jsval.as_pointer::<u8>() as usize;
-            if let Some(id) = unsafe { crate::object::fetch_subclass_handle_id(raw) } {
-                if let Some(probe) = crate::object::fetch_handle_kind_probe() {
-                    let kind = unsafe { probe(id as usize) };
-                    if kind == want || (class_id == CLASS_ID_BLOB && kind == 5) {
-                        return true_val;
-                    }
+            if let Some(id) = unsafe { crate::object::fetch_subclass_handle_id(raw) }
+                && let Some(probe) = crate::object::fetch_handle_kind_probe()
+            {
+                let kind = unsafe { probe(id as usize) };
+                if kind == want || (class_id == CLASS_ID_BLOB && kind == 5) {
+                    return true_val;
                 }
             }
         }
@@ -790,8 +826,14 @@ fn native_instanceof(
     // only matches a `class S extends WeakMap {}` instance (whose chain reaches
     // this reserved id), so a genuine `new WeakMap()` still needs its own probe
     // here, same shape as Map/Set above.
-    const CLASS_ID_WEAKMAP_RESERVED: u32 = 0xFFFF002C;
-    const CLASS_ID_WEAKSET_RESERVED: u32 = 0xFFFF002D;
+    if matches!(
+        class_id,
+        CLASS_ID_WEAKMAP_RESERVED | CLASS_ID_WEAKSET_RESERVED
+    ) && let Some(matches) =
+        recorded_prototype_instanceof_builtin(rooted_value, binding, constructor)
+    {
+        return if matches { true_val } else { false_val };
+    }
     if class_id == CLASS_ID_WEAKMAP_RESERVED {
         return if crate::object::weak_class_id_from_receiver(value)
             == Some(crate::weakref::CLASS_ID_WEAKMAP)
@@ -854,14 +896,13 @@ fn native_instanceof(
             // can end the chain before `Object.prototype`.
             if let Some(header) =
                 unsafe { crate::value::addr_class::try_read_gc_header(value_addr(value)) }
+                && crate::gc_type_is_object!(header.obj_type)
             {
-                if crate::gc_type_is_object!(header.obj_type) {
-                    let obj = value_addr(value) as *const ObjectHeader;
-                    let answer = unsafe {
-                        super::shape_ancestry::class_shape_reaches(obj, CLASS_ID_OBJECT, true)
-                    };
-                    return if answer { true_val } else { false_val };
-                }
+                let obj = value_addr(value) as *const ObjectHeader;
+                let answer = unsafe {
+                    super::shape_ancestry::class_shape_reaches(obj, CLASS_ID_OBJECT, true)
+                };
+                return if answer { true_val } else { false_val };
             }
             // An ordinary object whose chain ends in null before it reaches
             // `Object.prototype` (`Object.create(null)`) is not an instance.
@@ -873,8 +914,13 @@ fn native_instanceof(
             {
                 return false_val;
             }
-            // Covers every heap object, including a Date (now a NaN-boxed
-            // `DateCell` pointer — #2089) and an Invalid Date.
+            if let Some(matches) =
+                recorded_prototype_instanceof_builtin(rooted_value, binding, constructor)
+            {
+                return if matches { true_val } else { false_val };
+            }
+            // Covers every other heap object, including a Date (a NaN-boxed
+            // `DateCell` pointer) and an Invalid Date.
             return true_val;
         }
         // A word whose top 16 bits are clear is a Number (a denormal, or
@@ -887,7 +933,6 @@ fn native_instanceof(
     // (POINTER_TAG) or as a raw bitcast f64; handle both. Lazy arrays
     // (Phase 5 JSON.parse result) are also arrays from the user's
     // perspective — must return true without force-materializing.
-    const CLASS_ID_ARRAY: u32 = 0xFFFF0024;
     if class_id == CLASS_ID_ARRAY {
         // A POINTER_TAG handle id (fetch/zlib/stdlib registries) is not a heap
         // address; the canonical header read rejects it instead of probing the
@@ -897,6 +942,15 @@ fn native_instanceof(
                 crate::gc_type_is_array!(header.obj_type)
                     || header.obj_type == crate::gc::GC_TYPE_LAZY_ARRAY
             });
+        // Only an array with another prototype than `Array.prototype` walks.
+        let arr = value_addr(value) as *const crate::array::ArrayHeader;
+        if is_array
+            && crate::array::array_object_flags(arr) & crate::gc::GC_ARRAY_CUSTOM_PROTO != 0
+            && let Some(matches) =
+                recorded_prototype_instanceof_builtin(rooted_value, binding, constructor)
+        {
+            return if matches { true_val } else { false_val };
+        }
         return if is_array { true_val } else { false_val };
     }
 
@@ -959,12 +1013,11 @@ fn native_instanceof(
                     | crate::error::CLASS_ID_URI_ERROR
                     | crate::error::CLASS_ID_AGGREGATE_ERROR
             );
-            if error_family {
-                if let Some(matches) =
+            if error_family
+                && let Some(matches) =
                     recorded_prototype_instanceof_builtin(rooted_value, binding, constructor)
-                {
-                    return if matches { true_val } else { false_val };
-                }
+            {
+                return if matches { true_val } else { false_val };
             }
             return match class_id {
                 crate::error::CLASS_ID_ERROR => true_val,
@@ -1064,7 +1117,7 @@ fn native_instanceof(
         }
 
         if class_id == crate::error::CLASS_ID_ERROR {
-            let obj_class_id = (*obj_ptr).class_id;
+            let obj_class_id = crate::object::class_registry::member_class_id((*obj_ptr).class_id);
             if extends_builtin_error(obj_class_id) {
                 return true_val;
             }

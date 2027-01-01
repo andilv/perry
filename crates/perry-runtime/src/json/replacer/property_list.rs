@@ -24,9 +24,11 @@ pub(crate) unsafe fn stringify_object_with_array_replacer(
 
     let scope = crate::gc::RuntimeHandleScope::new();
     let object = scope.root_raw_const_ptr(ptr as *const crate::ObjectHeader);
-    if object
-        .with_const_ptr(|obj| super::super::stringify::object_keys_array_checked(obj).is_none())
-    {
+    if object.with_const_ptr(|obj| {
+        super::super::stringify::object_keys_array_checked(obj).is_none()
+            // A plain object's index keys live in its elements store.
+            && crate::array::plain_elements::store_of(obj).is_null()
+    }) {
         // Native cells without ObjectHeader storage have no ordinary members.
         buf.push_str("{}");
         STRINGIFY_STACK.with(|s| s.borrow_mut().pop());
@@ -110,10 +112,18 @@ pub(crate) unsafe fn stringify_object_with_array_replacer(
 
 /// A member with no JSON text: `undefined`, a function, a symbol, or a proxy
 /// that wraps a callable. Shared with the root, which serializes to `undefined`.
-pub(super) unsafe fn serializable_member(value: f64) -> bool {
+#[inline(always)]
+pub(in crate::json) unsafe fn serializable_member(value: f64) -> bool {
     let bits = value.to_bits();
-    !(bits == TAG_UNDEFINED
-        || is_closure_value(bits)
+    if crate::value::is_reference_bits(bits) || crate::value::is_js_handle(value) {
+        return serializable_reference(value);
+    }
+    bits != TAG_UNDEFINED
+}
+
+unsafe fn serializable_reference(value: f64) -> bool {
+    let bits = value.to_bits();
+    !(is_closure_value(bits)
         || super::super::stringify::is_symbol_value(bits)
         || crate::proxy_hooks::proxy_wraps_callable(value))
 }
@@ -123,7 +133,8 @@ pub(super) unsafe fn serializable_member(value: f64) -> bool {
 /// the top-level one — so a plain object recurses through
 /// `stringify_object_with_array_replacer` and an array through
 /// `stringify_array_with_array_replacer`. Scalars, boxed primitive wrappers,
-/// buffers, Map/Set, etc. defer to the ordinary (whitelist-agnostic) serializer.
+/// buffers, etc. defer to the ordinary (whitelist-agnostic) serializer. The
+/// caller has run the value's `toJSON`.
 pub(crate) unsafe fn stringify_value_with_array_replacer(
     val: f64,
     allowed_keys: &[Vec<u8>],
@@ -140,13 +151,22 @@ pub(crate) unsafe fn stringify_value_with_array_replacer(
             indent,
             depth,
             super::super::stringify_proxy::Replacer::Keys(allowed_keys),
-            false,
+            true,
         ) {
             return;
         }
-        if !crate::buffer::is_registered_buffer(ptr as usize)
-            && crate::builtins::boxed_primitive_json_value(val).is_none()
-        {
+        if super::is_buffer_family(ptr) {
+            super::super::stringify_proxy::try_stringify_view(
+                ptr,
+                buf,
+                indent,
+                depth,
+                super::super::stringify_proxy::Replacer::Keys(allowed_keys),
+                true,
+            );
+            return;
+        }
+        if crate::builtins::boxed_primitive_json_value(val).is_none() {
             match gc_obj_type(ptr) {
                 crate::gc_array_type_pat!() => {
                     stringify_array_with_array_replacer(
@@ -172,14 +192,14 @@ pub(crate) unsafe fn stringify_value_with_array_replacer(
                 }
                 // An Error: the PropertyList's keys read through [[Get]]
                 // (own expandos and inherited `name`/`message` alike).
-                crate::gc::GC_TYPE_ERROR => {
-                    super::super::stringify_proxy::stringify_error(
+                kind if super::super::stringify_proxy::keeps_properties_in_bag(kind) => {
+                    super::super::stringify_proxy::stringify_bagged(
                         val,
                         buf,
                         indent,
                         depth,
                         super::super::stringify_proxy::Replacer::Keys(allowed_keys),
-                        false,
+                        true,
                     );
                     return;
                 }
@@ -195,6 +215,8 @@ pub(crate) unsafe fn stringify_value_with_array_replacer(
     } else {
         stringify_value(val, TYPE_UNKNOWN, buf);
     }
+    // The indented writer of a boxed primitive leaves the guard armed.
+    super::super::end_to_json_verdict();
 }
 
 /// Array walk under an active array replacer. Every element is serialized (the
@@ -218,16 +240,11 @@ pub(crate) unsafe fn stringify_array_with_array_replacer(
         buf.push_str("null");
         return;
     }
-    if STRINGIFY_STACK.with(|s| s.borrow().contains(&(ptr as usize))) {
-        let msg = "Converting circular structure to JSON";
-        let msg_ptr = js_string_from_bytes(msg.as_ptr(), msg.len() as u32);
-        crate::exception::throw_core(crate::error::CoreError::type_error(msg_ptr));
-    }
-    STRINGIFY_STACK.with(|s| s.borrow_mut().push(ptr as usize));
+    super::super::open_array(ptr as usize);
 
     let scope = crate::gc::RuntimeHandleScope::new();
-    let array = scope.root_raw_const_ptr(ptr as *const crate::ArrayHeader);
-    let len = array.with_const_ptr(|arr: *const crate::ArrayHeader| (*arr).length);
+    let array = crate::array::RootedIterArray::new(&scope, ptr as *const crate::ArrayHeader);
+    let len = (*array.arr()).length;
     if len == 0 {
         buf.push_str("[]");
         STRINGIFY_STACK.with(|s| s.borrow_mut().pop());
@@ -245,21 +262,12 @@ pub(crate) unsafe fn stringify_array_with_array_replacer(
                 buf.push_str(indent);
             }
         }
-        // A nested value can grow this array, so read each element from the
-        // live header instead of one pointer captured before the first one.
-        let elem = array.with_const_ptr(|arr: *const crate::ArrayHeader| {
-            let arr = crate::array::clean_arr_ptr(arr);
-            *(crate::array::array_elements_ptr(arr) as *const f64).add(i as usize)
-        });
-        // TAG_HOLE: a sparse hole surfaces to `toJSON` as `undefined`.
-        let elem = if elem.to_bits() == crate::value::TAG_HOLE {
-            f64::from_bits(TAG_UNDEFINED)
-        } else {
-            elem
-        };
+        // A nested value can change this array, so each element is read from
+        // the array as it is now.
+        let scope = crate::gc::RuntimeHandleScope::new();
         // Root before the index key allocates, then run `toJSON` on the element
         // with its stringified index, as the function-replacer walk does.
-        let elem = scope.root_nanbox_f64(elem);
+        let elem = scope.root_nanbox_f64(array.get(i));
         let index = i.to_string();
         let index_ptr = js_string_from_bytes(index.as_ptr(), index.len() as u32);
         let elem = scope.root_nanbox_f64(super::apply_to_json_keyed(
@@ -299,31 +307,47 @@ pub(crate) unsafe fn extract_string_array(ptr: *const u8) -> Vec<Vec<u8>> {
     // is exactly as susceptible to the GC_FLAG_FORWARDED array-growth stub as
     // any other array pointer in this file — resolve before the header read.
     let scope = crate::gc::RuntimeHandleScope::new();
-    let array = scope.root_raw_const_ptr(crate::array::clean_arr_ptr(
-        ptr as *const crate::ArrayHeader,
-    ));
-    if array.with_const_ptr(|arr: *const crate::ArrayHeader| arr.is_null()) {
+    let arr = crate::array::clean_arr_ptr(ptr as *const crate::ArrayHeader);
+    if arr.is_null() {
         return Vec::new();
     }
+    let array = crate::array::RootedIterArray::new(&scope, arr);
     // The initial length bounds the walk even if user code grows the array.
-    let len = array.with_const_ptr(|arr: *const crate::ArrayHeader| (*arr).length);
+    let len = (*arr).length;
     // Coerce in array order before deduplicating: wrapper conversion can run
     // user code even when its resulting name already appears in the list.
     let mut keys = Vec::new();
     for i in 0..len {
-        // That user code can grow the array into a new allocation, so resolve
-        // the live header and its elements for each element instead of reusing
-        // one pointer captured before the first coercion.
-        let element = array.with_const_ptr(|arr: *const crate::ArrayHeader| {
-            let arr = crate::array::clean_arr_ptr(arr);
-            let elements = crate::array::array_elements_ptr(arr) as *const f64;
-            *elements.add(i as usize)
-        });
-        if let Some(key) = json_property_list_key(element) {
+        // That user code can change the array, so each element is read from
+        // the array as it is now.
+        if let Some(key) = json_property_list_key(array.get(i)) {
             keys.push(key);
         }
     }
     collect_property_list_keys(keys.into_iter())
+}
+
+/// The key list of a Proxy around an array, read through its traps; `None` for
+/// any other value. A revoked Proxy throws, as in `IsArray`.
+pub(super) unsafe fn proxied_property_list(replacer: f64) -> Option<Vec<Vec<u8>>> {
+    use crate::proxy_hooks as proxy;
+    if proxy::proxy_is_proxy(replacer) == 0 || !super::super::reviver::json_is_array(replacer) {
+        return None;
+    }
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let list = scope.root_nanbox_f64(replacer);
+    let len = crate::array::array_like_length_f64(list.get_nanbox_f64());
+    let mut keys = Vec::new();
+    let mut index = 0.0;
+    while index < len {
+        let key = crate::string::js_number_to_string(index);
+        let key = crate::value::js_nanbox_string(key as i64);
+        if let Some(key) = json_property_list_key(proxy::proxy_get(list.get_nanbox_f64(), key)) {
+            keys.push(key);
+        }
+        index += 1.0;
+    }
+    Some(collect_property_list_keys(keys.into_iter()))
 }
 
 /// Keep the first occurrence of each coerced key without changing read order.
@@ -345,13 +369,12 @@ fn collect_property_list_keys<K: Clone + Eq + std::hash::Hash>(
 /// it). String/Number values and `Number`/`String` wrapper objects qualify; all
 /// other types (booleans, null, plain objects, symbols, …) are skipped.
 pub(super) unsafe fn json_property_list_key(elem: f64) -> Option<Vec<u8>> {
-    let bits = elem.to_bits();
-    let tag = bits & 0xFFFF_0000_0000_0000;
-    if tag == STRING_TAG {
+    let bits = crate::value::flat_string_bits(elem.to_bits());
+    if crate::value::is_heap_string_bits(bits) {
         let str_ptr = (bits & POINTER_MASK) as *const StringHeader;
         return bytes_from_header(str_ptr).map(<[u8]>::to_vec);
     }
-    if tag == crate::value::SHORT_STRING_TAG {
+    if crate::value::is_short_string_bits(bits) {
         let jsval = JSValue::from_bits(bits);
         let mut scratch = [0u8; crate::value::SHORT_STRING_MAX_LEN];
         let n = jsval.short_string_to_buf(&mut scratch);

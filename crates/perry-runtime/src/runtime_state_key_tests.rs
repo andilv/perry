@@ -1,6 +1,6 @@
 use super::*;
 use crate::gc::{RuntimeHandle, RuntimeHandleScope};
-use crate::value::{js_nanbox_pointer, TAG_NULL, TAG_UNDEFINED};
+use crate::value::{TAG_NULL, TAG_UNDEFINED, js_nanbox_pointer};
 
 const NAME: &[u8] = b"rtmemoField";
 
@@ -39,7 +39,7 @@ fn read(key: NamedStateKey, obj: &RuntimeHandle<'_>) -> f64 {
 
 /// The probe's non-observable answer (a data value), if it gives one.
 fn leaf(key: NamedStateKey, obj: &RuntimeHandle<'_>) -> Option<f64> {
-    use crate::object::field_get_set::runtime_read_site::{probe, Answer, Key};
+    use crate::object::field_get_set::runtime_read_site::{Answer, Key, probe};
     obj.with_mut_ptr(|p| match unsafe { probe(p, Key::Name(key.bytes)) } {
         Some(Answer::Data(bits)) => Some(f64::from_bits(bits)),
         _ => None,
@@ -74,10 +74,12 @@ fn own_spill_read_and_write_share_the_state_memo_word() {
     key.write_value(obj.with_mut_ptr(boxed), 42.0);
     assert_eq!(leaf(key, &obj), Some(42.0));
     crate::object::js_object_freeze(obj.with_mut_ptr(boxed));
-    assert!(crate::exception::catch_js_throw(|| {
-        key.write_value(obj.with_mut_ptr(boxed), 99.0);
-    })
-    .is_err());
+    assert!(
+        crate::exception::catch_js_throw(|| {
+            key.write_value(obj.with_mut_ptr(boxed), 99.0);
+        })
+        .is_err()
+    );
     assert_eq!(
         read(key, &obj),
         42.0,
@@ -95,9 +97,6 @@ fn deep_absence_and_holder_reads_follow_every_hop() {
     // The nursery guard already holds the global side-table isolation lock.
     let _nursery = crate::gc::CopyingNurseryTestGuard::new(0);
     let _triggers = crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _evacuate = crate::gc::knob_overrides::ForcedEvacuationTestGuard::on();
-    let _poison =
-        crate::arena::ProtectionModeGuard::set(crate::arena::FromSpaceProtection::PoisonOnly);
     crate::gc::register_runtime_handle_root_scanner_for_tests();
     for scanner in [
         crate::object::scan_object_cache_roots_mut,
@@ -112,7 +111,7 @@ fn deep_absence_and_holder_reads_follow_every_hop() {
         terminal.with_mut_ptr(boxed),
         f64::from_bits(TAG_NULL),
     );
-    let mut chain = vec![terminal];
+    let mut chain: crate::gc::RootedSlice<'_> = [terminal].into_iter().collect();
     for _ in 0..270 {
         chain.push(inherit(&scope, chain.last().unwrap()));
     }
@@ -142,10 +141,9 @@ fn deep_absence_and_holder_reads_follow_every_hop() {
     assert_eq!(read(key, obj), 9.0);
     let before = obj.with_mut_ptr(boxed).to_bits();
     crate::gc::gc_collect_minor();
-    assert_ne!(
-        obj.with_mut_ptr(boxed).to_bits(),
-        before,
-        "the control must actually move the receiver"
+    assert!(
+        crate::gc::kept_in_place(obj.with_mut_ptr(boxed).to_bits(), before),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
     );
     assert_eq!(read(key, obj), 9.0, "the read after a moving minor");
     set(obj, NAME, 10.0);
@@ -203,10 +201,12 @@ fn warmed_own_read_does_not_turn_an_accessor_into_a_data_write() {
         )
     });
     assert_eq!(read(key, &obj), 73.0);
-    assert!(crate::exception::catch_js_throw(|| {
-        key.write_value(obj.with_mut_ptr(boxed), 99.0);
-    })
-    .is_err());
+    assert!(
+        crate::exception::catch_js_throw(|| {
+            key.write_value(obj.with_mut_ptr(boxed), 99.0);
+        })
+        .is_err()
+    );
     assert_eq!(
         read(key, &obj),
         73.0,

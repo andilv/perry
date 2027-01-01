@@ -1,7 +1,7 @@
 //! Package an ordinary Preview 1 executable, not the legacy web backend's ABI.
-use super::explicit_target::WEB_PAGE_TARGET;
+use super::explicit_target::{WEB_PAGE_TARGET, WebHost};
 use super::{CompileArgs, CompileResult, OutputFormat, ParseCache};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Read};
@@ -22,6 +22,9 @@ const HOST: &str = concat!(
     include_str!("page-host.js"),
     include_str!("page-audio.js")
 );
+
+/// Runs the module of `tiny_program`, whose one import is `fd_write`.
+const TINY_HOST: &str = include_str!("tiny-host.js");
 
 fn with_dom(host: &str) -> String {
     let mut page = host.to_owned();
@@ -174,7 +177,7 @@ fn exchange(saved: &Path, module: &Path) -> io::Result<()> {
         }
         #[cfg(target_os = "linux")]
         {
-            use libc::{renameat2, AT_FDCWD, RENAME_EXCHANGE};
+            use libc::{AT_FDCWD, RENAME_EXCHANGE, renameat2};
             renameat2(AT_FDCWD, a.as_ptr(), AT_FDCWD, b.as_ptr(), RENAME_EXCHANGE)
         }
     };
@@ -250,28 +253,36 @@ fn replace_file(
     Ok(Some(backup))
 }
 
-#[cfg(any(not(unix), test))]
+/// A file that no one else can open until this handle closes, which deletes it,
+/// also when the process is killed.
+#[cfg(windows)]
 fn open_lock_file(path: &Path) -> io::Result<fs::File> {
-    // Windows LockFileEx does not accept an append-only handle.
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
     fs::File::options()
-        .read(true)
         .write(true)
         .create(true)
         .truncate(false)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
         .open(path)
 }
 
 fn publication_lock(dir: &Path) -> Result<fs::File> {
-    #[cfg(unix)]
-    let file = fs::File::open(dir)?;
-    #[cfg(not(unix))]
+    let reserving = || format!("reserving {} for publication", dir.display());
+    #[cfg(windows)]
     let file = {
         let id = Sha256::digest(dir.canonicalize()?.as_os_str().as_encoded_bytes());
-        let path = std::env::temp_dir().join(format!("perry-web-{}.lock", perry_hex::encode(id)));
-        open_lock_file(&path)?
+        let path =
+            std::env::temp_dir().join(format!("perry-web-{}.lock", perry_codec::hex::encode(id)));
+        open_lock_file(&path).with_context(reserving)?
     };
-    file.try_lock()
-        .with_context(|| format!("reserving {} for publication", dir.display()))?;
+    #[cfg(not(windows))]
+    let file = {
+        let file = fs::File::open(dir)?;
+        file.try_lock().with_context(reserving)?;
+        file
+    };
     Ok(file)
 }
 
@@ -348,12 +359,12 @@ fn publish(
             let path = stage.join(name);
             let dest = dir.join(name);
             fs::write(&path, contents)?;
-            if name == "perry-host.js" {
-                if let Some(old) = initial.host.filter(|old| *old != host) {
-                    previous_host =
-                        switch_host(&path, &dest, old, host, exchange)?.map(|backup| (backup, old));
-                    continue;
-                }
+            if name == "perry-host.js"
+                && let Some(old) = initial.host.filter(|old| *old != host)
+            {
+                previous_host =
+                    switch_host(&path, &dest, old, host, exchange)?.map(|backup| (backup, old));
+                continue;
             }
             match publish_new(&path, &dest) {
                 Ok(()) => created.push((fs::File::open(&dest)?, dest, contents)),
@@ -421,11 +432,11 @@ fn switch_host(
             Ok(())
         },
     );
-    if let Err(failure) = &result {
-        if exchanged {
-            restore_host(fallback, host, original, installed, exchange)
-                .with_context(|| format!("{failure:#}; restoring perry-host.js"))?;
-        }
+    if let Err(failure) = &result
+        && exchanged
+    {
+        restore_host(fallback, host, original, installed, exchange)
+            .with_context(|| format!("{failure:#}; restoring perry-host.js"))?;
     }
     result
 }
@@ -532,30 +543,38 @@ pub(super) fn compile(
         .and_then(|s| s.to_str())
         .context("--target web requires a UTF-8 input filename")?;
     let wasm = format!("{stem}.wasm");
-    let host = HOST.replacen("__PERRY_WASM_FILE__", &serde_json::to_string(&wasm)?, 1);
+    let name = serde_json::to_string(&wasm)?;
+    let host = HOST.replacen("__PERRY_WASM_FILE__", &name, 1);
+    let tiny_host = TINY_HOST.replacen("__PERRY_WASM_FILE__", &name, 1);
     fs::create_dir_all(&dir)
         .with_context(|| format!("creating web output directory {}", dir.display()))?;
     let dom_host = std::cell::LazyCell::new(|| with_dom(&host));
     let initial = check_destination(&dir, &wasm, &host)
+        .or_else(|_| check_destination(&dir, &wasm, &tiny_host))
         .or_else(|_| check_destination(&dir, &wasm, &dom_host))?;
 
     // A P1 cache hit alone cannot prove that the two companion files still exist.
     let stage = tempfile::tempdir_in(&dir)?;
     args.output = Some(stage.path().join(&wasm));
-    let mut ui = false;
+    let mut needed = WebHost::Plain;
     let mut result = super::compile_target(
         args,
         parse_cache,
+        None,
         OutputFormat::Json,
         use_color,
         verbose,
-        Some(&mut ui),
+        Some(&mut needed),
     )?;
     if result.target == "module-graph" {
         return Ok(result);
     }
 
-    let selected = if ui { &*dom_host } else { &host };
+    let selected = match needed {
+        WebHost::Plain => &host,
+        WebHost::Dom => &*dom_host,
+        WebHost::Tiny => &tiny_host,
+    };
     publish(&dir, stage.path(), &wasm, selected, initial, brotli)?;
     result.target = WEB_PAGE_TARGET.into();
     result.output_path = dir.join("index.html");
@@ -827,16 +846,15 @@ mod tests {
         assert!(format!("{error:#}").contains(&saved.display().to_string()));
     }
 
+    #[cfg(windows)]
     #[test]
-    fn lock_file_is_readable_without_truncating_it() {
+    fn a_lock_file_has_one_owner_and_goes_with_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("publisher.lock");
-        fs::write(&path, "marker").unwrap();
-        let mut file = open_lock_file(&path).unwrap();
-        file.try_lock().unwrap();
-        let mut data = String::new();
-        file.read_to_string(&mut data).unwrap();
-        assert_eq!(data, "marker");
+        let file = open_lock_file(&path).unwrap();
+        assert!(open_lock_file(&path).is_err());
+        drop(file);
+        assert!(!path.exists());
     }
 
     #[test]
@@ -935,10 +953,12 @@ mod tests {
             let expected = fingerprint(&module).unwrap();
             let result = replace_file(&staged, &module, expected, |_, _| Err(kind.into()));
             assert_eq!(fs::read(&module).unwrap(), b"previous");
-            assert!(result
-                .unwrap_err()
-                .to_string()
-                .contains("empty output directory"));
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("empty output directory")
+            );
         }
     }
 
@@ -963,7 +983,7 @@ mod tests {
 
     #[test]
     fn edits_during_compilation_survive_publication() {
-        for selected in [HOST, &with_dom(HOST)] {
+        for selected in [HOST, &with_dom(HOST), TINY_HOST] {
             for name in ["index.html", "perry-host.js", "app.wasm"] {
                 let dir = tempfile::tempdir().unwrap();
                 let root = dir.path();

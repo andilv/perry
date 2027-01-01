@@ -915,10 +915,12 @@ mod tests {
     /// break, not an additive field.
     #[test]
     fn splitting_selection_from_consumption_bumped_the_schema() {
-        assert!(
-            SCHEMA_VERSION >= 2,
-            "the consumed/unconsumed split changes what `selected` means"
-        );
+        const {
+            assert!(
+                SCHEMA_VERSION >= 2,
+                "the consumed/unconsumed split changes what `selected` means"
+            );
+        }
     }
 
     /// Every analysis must render a distinct `analysis` key: the census keys
@@ -1163,10 +1165,12 @@ mod r0_bucket_tests {
         local.alloc_context = None;
         local.alloc_ordinal = None;
         let json: serde_json::Value = serde_json::from_str(&render_json_with(&[local], 0)).unwrap();
-        assert!(json["summary"]["by_alloc_context"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert!(
+            json["summary"]["by_alloc_context"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(json["summary"]["by_rule"].as_array().unwrap().len(), 1);
     }
 }

@@ -30,7 +30,7 @@ use perry_hir::types::Type;
 use perry_hir::{CompareOp, Expr, Function, Module, Param, Stmt, UpdateOp};
 
 use crate::codegen::{ElisionFacts, ProgramFactsView};
-use crate::{compile_module, CompileOptions};
+use crate::{CompileOptions, compile_module};
 
 const BS: u32 = 1;
 const S: u32 = 2;
@@ -51,6 +51,8 @@ fn quiet_facts() -> ProgramFactsView {
     let mut elision = ElisionFacts::default();
     elision.quiet_reads.insert((0, "length".to_string()));
     elision.primitive_reads.insert((0, "length".to_string()));
+    // `bs` holds only Arrays: its length is a Number.
+    elision.length_number_inputs.insert(BS);
     elision.quiet_elements.insert(0);
     elision.primitive_elements.insert(0);
     ProgramFactsView {
@@ -118,6 +120,7 @@ fn module_ir(quiet: bool) -> String {
             default: None,
             decorators: Vec::new(),
             is_rest: false,
+            optional: false,
             arguments_object: None,
         }],
         return_type: Type::Any,

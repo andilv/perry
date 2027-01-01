@@ -4,7 +4,7 @@
 //! derived alias must NOT silently shadow it and bind the import straight to
 //! the FFI symbol.
 //!
-//! The documented convention (`docs/src/plugins/native-extensions.md`) is an
+//! The documented convention (`docs/src/native-libraries/authoring-guide.md`) is an
 //! ambient `declare function js_<pkg>_speak(...)` for the raw FFI symbol PLUS
 //! a real `export function speak(...)` that transforms arguments and calls
 //! the native function. When `<pkg>` happens to make the manifest symbol
@@ -58,7 +58,7 @@ fn build_static_lib(pkg_dir: &Path) -> Option<PathBuf> {
         .arg(&obj)
         .output()
         .ok()?; // cc not spawnable → skip the test
-                // A non-zero exit is a real failure, not a skip — surface it.
+    // A non-zero exit is a real failure, not a skip — surface it.
     assert!(
         cc_out.status.success(),
         "cc failed while building the test archive\nstdout:\n{}\nstderr:\n{}",

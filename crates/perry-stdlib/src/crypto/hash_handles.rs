@@ -42,7 +42,7 @@ fn validate_update_data(args: &[f64]) -> f64 {
 unsafe fn update_encoding(encoding: f64) -> super::util::EncodingTag {
     super::util::string_from_jsvalue(encoding.to_bits())
         .and_then(|name| super::util::encoding_tag_from_name(&name.to_ascii_lowercase()))
-        .unwrap_or(super::util::EncodingTag(0))
+        .unwrap_or(super::util::EncodingTag::Utf8)
 }
 
 /// node `validateEncoding`, which every crypto `update` runs on string
@@ -181,7 +181,7 @@ pub(super) unsafe fn new_hash_state_or_throw(
     alg_ptr: i64,
     options_bits: f64,
 ) -> (HashState, Option<usize>) {
-    let alg_bytes = bytes_from_ptr(alg_ptr);
+    let alg_bytes = name_bytes_from_ptr(alg_ptr);
     let alg = std::str::from_utf8(&alg_bytes)
         .unwrap_or("")
         .to_ascii_lowercase();
@@ -204,9 +204,8 @@ pub(super) unsafe fn new_hash_state_or_throw(
         }
         _ => throw_plain_error("Digest method not supported"),
     };
-    let output_len = object_field_bits(options_bits.to_bits(), b"outputLength")
-        .and_then(|bits| nanboxed_to_usize(f64::from_bits(bits)));
-    (state, output_len)
+    let output_len = uint32_option(options_bits, b"outputLength", "options.outputLength");
+    (state, output_len.map(|length| length as usize))
 }
 
 /// Throw a plain `Error` with no `code`, as node's native crypto binding does
@@ -230,15 +229,19 @@ pub(super) unsafe fn with_hash_update_bytes<R>(
         let tag = update_encoding(args.get(1).copied().unwrap_or(UNDEFINED));
         perry_runtime::string::with_string_value_bytes(data, |text| {
             consume(&perry_runtime::buffer::string_bytes_in_encoding(
-                text, tag.0,
+                text, tag as i32,
             ))
         })
         .expect("a string has bytes")
     } else {
-        perry_runtime::buffer::bytes::no_gc(|scope| {
-            let bytes = perry_runtime::buffer::bytes::bytes(data, scope).unwrap_or(&[]);
-            consume(bytes)
+        use perry_runtime::buffer::bytes::{NotBytes, bytes, no_gc};
+        no_gc(|scope| match bytes(data, scope) {
+            Ok(bytes) => Ok(consume(bytes)),
+            // A view that lost its memory has no bytes to add.
+            Err(NotBytes::Detached) => Ok(consume(&[])),
+            Err(_) => Err(()),
         })
+        .unwrap_or_else(|()| super::util::throw_not_bytes(data, "data"))
     }
 }
 
@@ -255,9 +258,8 @@ pub(super) unsafe fn update_bytes(args: &[f64]) -> Vec<u8> {
 pub(super) unsafe fn hash_digest_value(
     state: Option<HashState>,
     output_len: Option<usize>,
-    arg: Option<f64>,
+    enc: super::hash_chain::DigestEncoding,
 ) -> f64 {
-    let enc = super::hash_chain::DigestEncoding::parse(arg);
     let Some(digest) = finalize_hash_state(state, output_len, enc.output_len) else {
         return f64::from_bits(0x7FFC_0000_0000_0001);
     };
@@ -267,9 +269,14 @@ pub(super) unsafe fn hash_digest_value(
 /// `hmac.digest(outputEncoding?)` on a taken state. A finalized HMAC digests
 /// to an empty value in the requested shape, as node does. Shared with the
 /// chain path (#11516).
-pub(super) unsafe fn hmac_digest_value(state: Option<HmacState>, arg: Option<f64>) -> f64 {
-    let digest = finalize_hmac_state(state);
-    super::hash_chain::DigestEncoding::parse(arg).output(&digest)
+pub(super) unsafe fn hmac_digest_value(
+    state: Option<HmacState>,
+    enc: super::hash_chain::DigestEncoding,
+) -> f64 {
+    match state {
+        Some(state) => enc.output(&finalize_hmac_state(Some(state))),
+        None => enc.empty(),
+    }
 }
 
 pub enum HmacState {
@@ -286,8 +293,11 @@ pub enum HmacState {
 /// path above and the handle-free chain path (`hash_chain.rs`, #11516). An
 /// unsupported algorithm throws node's
 /// `TypeError [ERR_CRYPTO_INVALID_DIGEST]: Invalid digest: <alg>`.
-pub(super) unsafe fn new_hmac_state_or_throw(alg_ptr: i64, key_ptr: i64) -> HmacState {
-    match new_hmac_state(alg_ptr, key_ptr) {
+pub(super) unsafe fn new_hmac_state_or_throw(alg_ptr: i64, key: Zeroizing<Vec<u8>>) -> HmacState {
+    let state = new_hmac_state(alg_ptr, &key);
+    // A throw skips destructors.
+    drop(key);
+    match state {
         Some(state) => state,
         None => {
             let alg_bytes = super::util::name_argument(alg_ptr, "hmac");
@@ -300,44 +310,43 @@ pub(super) unsafe fn new_hmac_state_or_throw(alg_ptr: i64, key_ptr: i64) -> Hmac
     }
 }
 
-unsafe fn new_hmac_state(alg_ptr: i64, key_ptr: i64) -> Option<HmacState> {
+unsafe fn new_hmac_state(alg_ptr: i64, key: &[u8]) -> Option<HmacState> {
     use hmac::KeyInit;
-    let alg_bytes = bytes_from_ptr(alg_ptr);
+    let alg_bytes = name_bytes_from_ptr(alg_ptr);
     let alg = std::str::from_utf8(&alg_bytes)
         .unwrap_or("")
         .to_ascii_lowercase();
-    let key = secret_bytes_from_ptr(key_ptr);
     let state = match alg.as_str() {
-        "sha1" | "sha-1" | "rsa-sha1" => match hmac::Hmac::<Sha1>::new_from_slice(&key) {
+        "sha1" | "sha-1" | "rsa-sha1" => match hmac::Hmac::<Sha1>::new_from_slice(key) {
             Ok(m) => HmacState::Sha1(m),
             Err(_) => return None,
         },
-        "sha224" | "sha-224" | "rsa-sha224" => match hmac::Hmac::<Sha224>::new_from_slice(&key) {
+        "sha224" | "sha-224" | "rsa-sha224" => match hmac::Hmac::<Sha224>::new_from_slice(key) {
             Ok(m) => HmacState::Sha224(m),
             Err(_) => return None,
         },
-        "sha256" | "sha-256" | "rsa-sha256" => match hmac::Hmac::<Sha256>::new_from_slice(&key) {
+        "sha256" | "sha-256" | "rsa-sha256" => match hmac::Hmac::<Sha256>::new_from_slice(key) {
             Ok(m) => HmacState::Sha256(m),
             Err(_) => return None,
         },
         "sha384" | "sha-384" | "rsa-sha384" => HmacState::Sha2Wide(
-            super::wide_digest::HmacContext::new(super::wide_digest::Algorithm::Sha384, &key),
+            super::wide_digest::HmacContext::new(super::wide_digest::Algorithm::Sha384, key),
         ),
         "sha512" | "sha-512" | "rsa-sha512" => HmacState::Sha2Wide(
-            super::wide_digest::HmacContext::new(super::wide_digest::Algorithm::Sha512, &key),
+            super::wide_digest::HmacContext::new(super::wide_digest::Algorithm::Sha512, key),
         ),
         "sha512-256" | "sha512_256" | "sha-512-256" => {
-            match hmac::Hmac::<Sha512_256>::new_from_slice(&key) {
+            match hmac::Hmac::<Sha512_256>::new_from_slice(key) {
                 Ok(m) => HmacState::Sha512_256(m),
                 Err(_) => return None,
             }
         }
-        "md5" | "rsa-md5" => match hmac::Hmac::<Md5>::new_from_slice(&key) {
+        "md5" | "rsa-md5" => match hmac::Hmac::<Md5>::new_from_slice(key) {
             Ok(m) => HmacState::Md5(m),
             Err(_) => return None,
         },
         "ripemd160" | "ripemd-160" | "rmd160" | "rsa-ripemd160" => {
-            match hmac::Hmac::<ripemd::Ripemd160>::new_from_slice(&key) {
+            match hmac::Hmac::<ripemd::Ripemd160>::new_from_slice(key) {
                 Ok(m) => HmacState::Ripemd160(m),
                 Err(_) => return None,
             }
@@ -365,6 +374,11 @@ pub struct HashPayload {
     finalized: bool,
     stream_out: Vec<u8>,
 }
+/// Digest state and buffers of its own.
+impl perry_runtime::native_payload::Payload for HashPayload {
+    const RELEASE: perry_runtime::native_payload::ReleaseKind =
+        perry_runtime::native_payload::ReleaseKind::Leaf;
+}
 
 impl HashPayload {
     fn new(state: HashState, output_len: Option<usize>) -> Self {
@@ -378,10 +392,9 @@ impl HashPayload {
     }
 
     /// Finalize the hasher (once) and return the digest.
-    fn close_digest(&mut self, option_len: Option<usize>) -> Vec<u8> {
+    fn close_digest(&mut self) -> Vec<u8> {
         if let Some(state) = self.state.take() {
-            let bytes =
-                finalize_hash_state(Some(state), self.output_len, option_len).unwrap_or_default();
+            let bytes = finalize_hash_state(Some(state), self.output_len, None).unwrap_or_default();
             self.digest = Some(bytes.clone());
             return bytes;
         }
@@ -397,6 +410,11 @@ pub struct HmacPayload {
     // sees the JS finalized flag only after push returns.
     finalized: bool,
     stream_out: Vec<u8>,
+}
+/// Digest state and buffers of its own.
+impl perry_runtime::native_payload::Payload for HmacPayload {
+    const RELEASE: perry_runtime::native_payload::ReleaseKind =
+        perry_runtime::native_payload::ReleaseKind::Leaf;
 }
 
 /// `crypto.Hash` / `crypto.Hmac` are node's deprecate() wrappers; the real
@@ -426,6 +444,11 @@ pub(super) static HMAC_FAMILY: NativePayloadFamily = NativePayloadFamily {
 pub struct MacPayload {
     context: Option<super::mac::MacContext>,
     stream_out: Vec<u8>,
+}
+/// Digest state and buffers of its own.
+impl perry_runtime::native_payload::Payload for MacPayload {
+    const RELEASE: perry_runtime::native_payload::ReleaseKind =
+        perry_runtime::native_payload::ReleaseKind::Leaf;
 }
 
 /// node does not export `Mac`; instances are born on the internal `#Mac`
@@ -529,12 +552,15 @@ fn throw_digest_already_called() -> ! {
 /// `crypto.createHash(alg)` — a new `Hash`. An unsupported algorithm throws
 /// node's `Error: Digest method not supported`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_crypto_create_hash(alg_ptr: i64) -> f64 {
+pub(crate) unsafe extern "C" fn js_crypto_create_hash(alg_ptr: i64) -> f64 {
     js_crypto_create_hash_options(alg_ptr, UNDEFINED)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_crypto_create_hash_options(alg_ptr: i64, options_bits: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_crypto_create_hash_options(
+    alg_ptr: i64,
+    options_bits: f64,
+) -> f64 {
     let (state, output_len) = new_hash_state_or_throw(alg_ptr, options_bits);
     digest_object(
         &HASH_FAMILY,
@@ -545,7 +571,11 @@ pub unsafe extern "C" fn js_crypto_create_hash_options(alg_ptr: i64, options_bit
 
 /// `crypto.createMac(algorithm, key, options)` — a new `Mac`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_crypto_create_mac(algorithm: f64, key: f64, options: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_crypto_create_mac(
+    algorithm: f64,
+    key: f64,
+    options: f64,
+) -> f64 {
     let context = super::mac::MacContext::create(algorithm, key, options);
     digest_object(
         &MAC_FAMILY,
@@ -560,8 +590,36 @@ pub unsafe extern "C" fn js_crypto_create_mac(algorithm: f64, key: f64, options:
 /// `crypto.createHmac(alg, key)` — a new `Hmac`. An unsupported algorithm
 /// throws node's `ERR_CRYPTO_INVALID_DIGEST`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_crypto_create_hmac(alg_ptr: i64, key_ptr: i64) -> f64 {
-    let state = new_hmac_state_or_throw(alg_ptr, key_ptr);
+pub(crate) unsafe extern "C" fn js_crypto_create_hmac(alg_ptr: i64, key_ptr: i64) -> f64 {
+    let state = new_hmac_state_or_throw(alg_ptr, secret_bytes_from_ptr(key_ptr));
+    hmac_object(state, UNDEFINED)
+}
+
+/// `crypto.createHmac(alg, key, options)`: `options.encoding` is the encoding of
+/// a string key. Checks its arguments in node's order.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn js_crypto_create_hmac_options(
+    alg: f64,
+    key: f64,
+    options: f64,
+) -> f64 {
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let alg = scope.root_nanbox_f64(alg);
+    let key = scope.root_nanbox_f64(key);
+    let options = scope.root_nanbox_f64(options);
+    perry_runtime::validators::validate_string(alg.get_nanbox_f64(), "hmac");
+    let encoding = encoding_option(options.get_nanbox_f64());
+    let key = key.get_nanbox_f64();
+    perry_runtime::validators::js_runtime_validate_crypto_key_arg(key, b"key".as_ptr(), 3);
+    let encoding = string_encoding(key, encoding);
+    let state = new_hmac_state_or_throw(
+        perry_runtime::value::js_ffi_arg_ptr(alg.get_nanbox_f64()),
+        key_argument_bytes(key, encoding),
+    );
+    hmac_object(state, options.get_nanbox_f64())
+}
+
+fn hmac_object(state: HmacState, options: f64) -> f64 {
     digest_object(
         &HMAC_FAMILY,
         HmacPayload {
@@ -569,7 +627,7 @@ pub unsafe extern "C" fn js_crypto_create_hmac(alg_ptr: i64, key_ptr: i64) -> f6
             finalized: false,
             stream_out: Vec::new(),
         },
-        UNDEFINED,
+        options,
     )
 }
 
@@ -616,12 +674,12 @@ unsafe fn feed(this: f64, kind: DigestKind, bytes: &[u8]) -> bool {
 /// Finalize the payload as its `digest()` / `final()` method does and return
 /// the digest bytes (`None` for a foreign receiver or a finalized Mac). The
 /// payload stays: the stream side still reads it.
-unsafe fn finish(this: f64, kind: DigestKind, option_len: Option<usize>) -> Option<Vec<u8>> {
+unsafe fn finish(this: f64, kind: DigestKind) -> Option<Vec<u8>> {
     match kind {
         DigestKind::Hash => {
             let p = native_payload::payload_mut::<HashPayload>(this, &HASH_FAMILY).ok()?;
             p.finalized = true;
-            Some(p.close_digest(option_len))
+            Some(p.close_digest())
         }
         DigestKind::Hmac => {
             let p = native_payload::payload_mut::<HmacPayload>(this, &HMAC_FAMILY).ok()?;
@@ -721,10 +779,10 @@ unsafe fn mac_feed(this: f64, data: f64, enc: f64) {
     let bytes = match super::util::js_string_bytes(data.to_bits()) {
         Some(text) => {
             let tag = super::mac::mac_encoding(enc, "inputEncoding", false)
-                .unwrap_or(super::util::EncodingTag(0));
+                .unwrap_or(super::util::EncodingTag::Utf8);
             super::util::decode_string_bytes_with_tag(&text, tag)
         }
-        None => super::mac::buffer_source_bytes(data).unwrap_or_default(),
+        None => super::util::argument_bytes(data),
     };
     feed(this, DigestKind::Mac, &bytes);
     if payload_state(this, DigestKind::Mac).is_err() {
@@ -752,36 +810,48 @@ extern "C" fn mac_final_thunk(_c: *const ClosureHeader, this: JsThis, enc: f64) 
         Ok(()) => {}
     }
     let encoding = unsafe { super::mac::mac_encoding(enc, "outputEncoding", true) };
-    let tag = unsafe { finish(this, DigestKind::Mac, None) }.unwrap_or_default();
+    let tag = unsafe { finish(this, DigestKind::Mac) }.unwrap_or_default();
     unsafe { mac_tag_value(&tag, encoding) }
 }
 
 extern "C" fn hash_digest_thunk(_c: *const ClosureHeader, this: JsThis, enc: f64) -> f64 {
-    let this = this.as_f64();
-    match payload_state(this, DigestKind::Hash) {
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let this = scope.root_nanbox_f64(this.as_f64());
+    match payload_state(this.get_nanbox_f64(), DigestKind::Hash) {
         Err(PayloadMiss::Foreign) => return UNDEFINED,
         Err(PayloadMiss::Closed) => throw_digest_already_called(),
         Ok(()) => {}
     }
-    let arg = (!is_undefined(enc)).then_some(enc);
-    let encoding = unsafe { super::hash_chain::DigestEncoding::parse(arg) };
-    let digest = unsafe { finish(this, DigestKind::Hash, encoding.output_len) };
+    let encoding = unsafe { super::hash_chain::DigestEncoding::from_argument(enc) };
+    // The conversion can run a `toString` that finalizes this hash.
+    let this = this.get_nanbox_f64();
+    if payload_state(this, DigestKind::Hash).is_err() {
+        throw_digest_already_called();
+    }
+    let digest = unsafe { finish(this, DigestKind::Hash) };
     unsafe { encoding.output(&digest.unwrap_or_default()) }
 }
 
 /// `hmac.digest(enc?)`. node keeps a second `digest()` idempotent in shape:
 /// an empty string for an encoded digest, an empty Buffer otherwise.
 extern "C" fn hmac_digest_thunk(_c: *const ClosureHeader, this: JsThis, enc: f64) -> f64 {
-    let this = this.as_f64();
-    let arg = (!is_undefined(enc)).then_some(enc);
-    match payload_state(this, DigestKind::Hmac) {
-        Err(PayloadMiss::Foreign) => UNDEFINED,
-        Err(PayloadMiss::Closed) => unsafe { hmac_digest_value(None, arg) },
-        Ok(()) => {
-            let digest = unsafe { finish(this, DigestKind::Hmac, None) }.unwrap_or_default();
-            unsafe { super::hash_chain::DigestEncoding::parse(arg).output(&digest) }
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let this = scope.root_nanbox_f64(this.as_f64());
+    match payload_state(this.get_nanbox_f64(), DigestKind::Hmac) {
+        Err(PayloadMiss::Foreign) => return UNDEFINED,
+        Err(PayloadMiss::Closed) => {
+            return unsafe { super::hash_chain::DigestEncoding::of_used_hmac(enc) };
         }
+        Ok(()) => {}
     }
+    let encoding = unsafe { super::hash_chain::DigestEncoding::from_argument(enc) };
+    // The conversion can run a `toString` that finalizes this Hmac.
+    let this = this.get_nanbox_f64();
+    if payload_state(this, DigestKind::Hmac).is_err() {
+        return unsafe { encoding.empty() };
+    }
+    let digest = unsafe { finish(this, DigestKind::Hmac) }.unwrap_or_default();
+    unsafe { encoding.output(&digest) }
 }
 
 /// `hash.copy()` (#1369): an independent Hash whose state is a snapshot of
@@ -850,11 +920,7 @@ extern "C" fn digest_transform(
             JsThis::from_f64(UNDEFINED),
             error.as_slice(),
         );
-        if ok {
-            UNDEFINED
-        } else {
-            result
-        }
+        if ok { UNDEFINED } else { result }
     }
 }
 
@@ -881,7 +947,7 @@ fn flush_digest(this: JsThis, callback: f64, finalize: bool) -> f64 {
     let digest = unsafe {
         if hash {
             native_payload::payload_mut::<HashPayload>(receiver, &HASH_FAMILY)
-                .map(|p| p.close_digest(None))
+                .map(|p| p.close_digest())
         } else {
             native_payload::payload_mut::<HmacPayload>(receiver, &HMAC_FAMILY)
                 .map(|p| finalize_hmac_state(p.state.take()))
@@ -992,7 +1058,7 @@ unsafe extern "C" fn hash_stream_step(payload: *mut c_void, op: &StepIn, out: &m
             }
             None => Err(UPDATE_FAILED_CODE),
         },
-        StreamOp::FINAL => Ok(p.close_digest(None)),
+        StreamOp::FINAL => Ok(p.close_digest()),
         _ => Ok(Vec::new()),
     };
     report_step(
@@ -1112,3 +1178,24 @@ pub(super) fn adopt_digest_prototype(family: &'static NativePayloadFamily, proto
 #[cfg(test)]
 #[path = "hash_handles_stream_tests.rs"]
 mod stream_step_tests;
+
+#[cfg(test)]
+mod string_argument_tests {
+    use super::*;
+
+    #[test]
+    fn a_lone_surrogate_is_replaced_and_bytes_are_kept() {
+        let text = b"a\xed\xa0\x80b";
+        unsafe {
+            let string = js_string_from_bytes(text.as_ptr(), text.len() as u32) as i64;
+            assert_eq!(utf8_bytes_from_ptr(string), "a\u{fffd}b".as_bytes());
+            assert_eq!(bytes_from_ptr(string), text);
+            let buffer = alloc_buffer_from_slice(text) as i64;
+            assert_eq!(utf8_bytes_from_ptr(buffer), text);
+            // `null` and `undefined` unbox to these.
+            for absent in [0, 1, 2] {
+                assert!(name_bytes_from_ptr(absent).is_empty());
+            }
+        }
+    }
+}

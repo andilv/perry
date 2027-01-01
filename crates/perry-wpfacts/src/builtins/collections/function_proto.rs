@@ -59,17 +59,7 @@ pub(in crate::builtins) fn bound_into_result(m: &mut Model, t: Tok, call: CallId
     // carries its caller's values.
     let rebind = matches!(m.toks[t as usize], TokKind::Bound(_));
     let root = crate::builtins::bound_root(m, t);
-    // In the finite fallback one bound value per root target joins every
-    // bind site's (DESIGN WIDEN24 section 2, key 5): bound tokens are at
-    // most |Func| x 2 x (A + 1) x 2, not the origins times the roots
-    // reaching them. Its parts are nodes every maker copies into, so the
-    // join is the union of the per-site values (sound); a bind site with
-    // one root still calls that one target.
-    let ctx = if m.finite_fallback {
-        crate::model::NO_CTX
-    } else {
-        m.birth_ctx(call)
-    };
+    let ctx = m.birth_ctx(call);
     let key = (
         ctx,
         root,
@@ -247,7 +237,7 @@ impl Model {
                             let trailing = c.ordered_spreads.get(i).map_or_else(
                                 || {
                                     c.spread_pos
-                                        .map_or(true, |s| s.fixed as usize == c.args.len())
+                                        .is_none_or(|s| s.fixed as usize == c.args.len())
                                 },
                                 |s| s.before == c.args.len(),
                             );
@@ -444,22 +434,23 @@ pub(in crate::builtins) fn function_method(
     let c = m.calls[call as usize].clone();
     match name {
         // A well-known-symbol member of `Function.prototype`: only
-        // `@@hasInstance` (OrdinaryHasInstance reads `prototype`, a data
-        // property of a function; it calls nothing). Any other symbol is
+        // `@@hasInstance` (OrdinaryHasInstance). Any other symbol is
         // absent on a function value: a protocol touch (ToPrimitive,
         // iteration) finds nothing there, a call of it throws.
         Some(n) if n.starts_with(WK_PREFIX) => {
             if n == crate::model::WK_HAS_INSTANCE {
-                // OrdinaryHasInstance( this, V ) (7.3.22): on a Proxy `this`
-                // step 4 is its [[Get]] of `prototype` (10.5.8: the `get`
-                // trap, Receiver the Proxy); steps 5-6 walk V's chain with
+                // OrdinaryHasInstance( this, V ) (7.3.22): step 4 is Get(
+                // this, "prototype" ) (`Model::instanceof_prototype`), on a
+                // Proxy `this` its [[Get]] (10.5.8: the `get` trap, Receiver
+                // the Proxy); steps 5-6 walk V's chain with
                 // [[GetPrototypeOf]] (a Proxy there runs its trap), as the
-                // `instanceof` operator's walk (`Model::instanceof_walk`).
+                // `instanceof` operator's walk (`Model::proto_chain_walk`).
                 // A superset where IsCallable(this) is false (step 1: false
                 // before anything runs).
                 if let Some(&v) = c.arg(0) {
-                    m.instanceof_walk(v);
+                    m.proto_chain_walk(v);
                 }
+                m.instanceof_prototype(t);
                 if let TokKind::Proxy(p) = m.toks[t as usize] {
                     let k = m.atom("prototype");
                     m.proxy_get(p, Key::Named(k), NO_NODE);
@@ -479,12 +470,13 @@ pub(in crate::builtins) fn function_method(
                     first_arg_fixed: false,
                     spread_pos: None,
                     this,
-                    args: c.args_from(1).iter().copied().collect(),
+                    args: c.args_from(1).to_vec(),
                     spread: c.spread.clone(),
                     ret: c.ret,
                     site: c.site,
                     region: c.region,
                     fwd_of: None,
+                    own_to: None,
                 }
             });
         }
@@ -512,6 +504,17 @@ pub(in crate::builtins) fn function_method(
                                 region: m.thrown,
                             },
                         );
+                        // Step 3: an undefined or null argArray is an empty
+                        // argument list, so every parameter is undefined.
+                        let undef = m.prim_src(prim::UNDEF, "apply-no-list");
+                        m.cons(
+                            a,
+                            Cons::Guard {
+                                test: crate::model::guard::NULLISH,
+                                from: undef,
+                                dst: p,
+                            },
+                        );
                         p
                     })
                     .collect();
@@ -527,6 +530,7 @@ pub(in crate::builtins) fn function_method(
                     site: c.site,
                     region: c.region,
                     fwd_of: None,
+                    own_to: None,
                 }
             });
         }
@@ -549,6 +553,10 @@ pub(in crate::builtins) fn function_method(
                 // `apply` a made `apply` makes one spread longer than its maker,
                 // a new arity under the same root and key (`solver_call_keyed`),
                 // without end (`Function.prototype.apply.bind(forEach)`).
+                //
+                // One plain argArray is read by index (`ArgList::Listed`);
+                // a caller's spread leaves the positions open.
+                let listed = c.spread.is_empty();
                 let spread = match (&c.spread[..], c.arg(1)) {
                     ([], None) => vec![],
                     ([], Some(&a)) => vec![a],
@@ -562,7 +570,11 @@ pub(in crate::builtins) fn function_method(
                     }
                 };
                 CallSite {
-                    arg_list: crate::model::ArgList::Projected,
+                    arg_list: if listed {
+                        crate::model::ArgList::Listed
+                    } else {
+                        crate::model::ArgList::Projected
+                    },
                     ordered_spreads: Vec::new(),
                     first_arg_fixed: false,
                     spread_pos: None,
@@ -573,6 +585,7 @@ pub(in crate::builtins) fn function_method(
                     site: c.site,
                     region: c.region,
                     fwd_of: None,
+                    own_to: None,
                 }
             });
         }
@@ -614,23 +627,23 @@ pub(in crate::builtins) fn function_method(
         // An async generator's step: the function runs with this = itself.
         Some("next" | "return" | "throw") | None if matches!(m.toks[t as usize], TokKind::Func(f, _) if m.funcs[f as usize].gen_async) =>
         {
-            m.call_tok(call, t, Some(t));
+            m.resume_generator(call, t);
             // `return(v)` runs PromiseResolve(%Promise%, v) before the step
             // (27.6.3.9 AsyncGeneratorAwaitReturn, 27.2.4.7): it reads
             // `constructor` off a promise argument.
-            if matches!(name, Some("return") | None) {
-                if let Some(&value) = c.arg(0) {
-                    let k = m.atom("constructor");
-                    let cn = m.node_l("promise-resolve-constructor");
-                    m.cons(
-                        value,
-                        Cons::Load {
-                            key: Key::Named(k),
-                            dst: cn,
-                            region: m.thrown,
-                        },
-                    );
-                }
+            if matches!(name, Some("return") | None)
+                && let Some(&value) = c.arg(0)
+            {
+                let k = m.atom("constructor");
+                let cn = m.node_l("promise-resolve-constructor");
+                m.cons(
+                    value,
+                    Cons::Load {
+                        key: Key::Named(k),
+                        dst: cn,
+                        region: m.thrown,
+                    },
+                );
             }
             // It rejects: the shared cell.
             let thrown = m.thrown;
@@ -689,9 +702,10 @@ pub(in crate::builtins) fn function_method(
                     site: c.site,
                     region: m.calls[call as usize].region,
                     fwd_of: None,
+                    own_to: None,
                 },
             );
-            m.call_tok(call2, t, Some(t));
+            m.resume_generator(call2, t);
             let r = site_tmpl(m, call, "IterResult");
             // The raw value holds the yielded values and the completion
             // value alike: a consumer's yield read (`#yield`) is all of it.

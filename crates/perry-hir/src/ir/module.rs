@@ -18,6 +18,9 @@ pub struct ClassFamilySyntax {
     /// Direct descriptor reads included above, eligible for an own-property
     /// provenance proof on lowered HIR before transformations.
     pub descriptor_capability_uses: u32,
+    /// The original source names the cache of the CommonJS loader, so it can
+    /// remove a module, and the next `require` evaluates that one again.
+    pub names_module_cache: bool,
 
     /// Child class name -> (literal require specifier, named export).
     pub parents: std::collections::BTreeMap<String, (String, String)>,
@@ -41,6 +44,15 @@ pub fn program_is_cjs_closed<'a>(modules: impl IntoIterator<Item = &'a Module>) 
                 .as_ref()
                 .is_some_and(|s| s.module_capability_uses == 0)
         })
+}
+
+/// One ModuleRequest: a specifier and the phase it is imported in. The same
+/// specifier in both phases is two requests.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ModuleRequest {
+    pub specifier: String,
+    /// Requested by `import defer`.
+    pub deferred: bool,
 }
 
 /// Source range of a user-visible local binding.
@@ -90,6 +102,9 @@ pub enum BrowserCodeType {
 /// A complete HIR module (corresponds to one TypeScript file)
 #[derive(Debug, Clone)]
 pub struct Module {
+    /// Set for a file that starts with `"use native"`: the variables it
+    /// declares with a type.
+    pub native_mode: Option<crate::native_mode::DeclaredVariables>,
     /// Optional compiler-owned image interval (start, exclusive limit, actual used end).
     /// Installed after transforms and hashed because it changes immutable output metadata.
     pub native_class_image: Option<(u32, u32, u32)>,
@@ -296,6 +311,9 @@ pub struct Module {
     /// moving a declaration without changing its HIR must not invalidate an
     /// otherwise reusable object file.
     pub local_source_spans: std::collections::HashMap<crate::types::LocalId, LocalSourceSpan>,
+    /// Locals that can hold values of more than one class: the passes that
+    /// route calls by the class of an initializer leave them alone.
+    pub mixed_class_locals: std::collections::HashSet<crate::types::LocalId>,
     /// Number of leading parameter-prologue statements (default-param guards +
     /// destructuring binding stmts) in each generator / async-generator
     /// function body, keyed by func_id. Per spec, generator parameter binding
@@ -308,12 +326,12 @@ pub struct Module {
     /// zero means no prologue (the common case — fully inert). Populated by
     /// lowering (`lower_fn_decl` / `lower_fn_expr`).
     pub gen_param_prologue_len: std::collections::HashMap<crate::types::FuncId, usize>,
-    /// ESM [[RequestedModules]]: the specifier of every static `import` and
+    /// ESM [[RequestedModules]]: one request for every static `import` and
     /// `export ... from` declaration, in source order. Module evaluation
     /// visits dependencies in this order across imports AND re-exports
     /// (`export * from "./a"` above `import * as b from "./b"` evaluates `a`
     /// first); `topo_sort_non_entry_modules` follows it.
-    pub requested_modules: Vec<String>,
+    pub requested_modules: Vec<ModuleRequest>,
     /// Local names of TypeScript named/default imports that a top-level
     /// declaration of this module repeats. Each is the early
     /// `SyntaxError: Identifier 'x' has already been declared` only if the
@@ -334,6 +352,57 @@ pub struct Module {
 }
 
 impl Module {
+    /// The function declarations this module exports as a mutable binding,
+    /// as `(module local, function)`: the bindings that hold their function
+    /// before any module of the program is evaluated.
+    ///
+    /// 16.2.1.7.3.1 InitializeEnvironment instantiates every function
+    /// declaration of a module and initializes its binding at link time
+    /// (step 24.a.iii), so a cycle partner evaluated first already reads the
+    /// function. An unassigned declaration is exported as the function itself
+    /// and needs no storage; an assigned one is exported as its module local,
+    /// whose hoisting seed is the `Let` this recognizes. No other statement of
+    /// a module has the shape: a module-level function name cannot be declared
+    /// a second time (16.2.1.1), so a `Let` of that name initialized with that
+    /// function is the declaration.
+    pub fn link_time_function_bindings(&self) -> Vec<(crate::types::LocalId, FuncId)> {
+        self.link_time_function_bindings_in(&self.init)
+    }
+
+    /// [`Self::link_time_function_bindings`] over `entry`, the top-level
+    /// statements of the module where they are not `self.init` itself.
+    pub fn link_time_function_bindings_in<'a>(
+        &self,
+        entry: impl IntoIterator<Item = &'a Stmt>,
+    ) -> Vec<(crate::types::LocalId, FuncId)> {
+        let mut bindings = Vec::new();
+        for stmt in entry {
+            let Stmt::Let {
+                lexical: false,
+                mutable: true,
+                id,
+                name,
+                init: Some(Expr::FuncRef(func)),
+                ..
+            } = stmt
+            else {
+                continue;
+            };
+            let declares = self
+                .functions
+                .iter()
+                .any(|f| f.id == *func && f.name == *name && !f.is_exported);
+            let exported = self
+                .exports
+                .iter()
+                .any(|e| matches!(e, Export::Named { local, .. } if local == name));
+            if declares && exported && !bindings.iter().any(|(seen, _)| seen == id) {
+                bindings.push((*id, *func));
+            }
+        }
+        bindings
+    }
+
     /// Whether exported `name` is only an erased TypeScript declaration (an
     /// interface or type alias, or the local of a type-only import:
     /// `import type { X }`, or a declaration of only `type` specifiers) and
@@ -346,29 +415,51 @@ impl Module {
     /// export is no runtime export": the facts (no value, no namespace key)
     /// and codegen read it as the namespace builders do.
     pub fn is_type_only_export_binding(&self, name: &str) -> bool {
-        let has_type_declaration = self.interfaces.iter().any(|i| i.name == name)
-            || self.type_aliases.iter().any(|alias| alias.name == name)
-            || self.imports.iter().any(|i| {
-                (i.type_only || i.runtime_erased)
-                    && i.specifiers.iter().any(|s| match s {
-                        ImportSpecifier::Named { local, .. }
-                        | ImportSpecifier::Default { local }
-                        | ImportSpecifier::Namespace { local } => local == name,
-                    })
+        self.erased_names().any(|erased| erased == name)
+            && !self.value_names().any(|value| value == name)
+    }
+
+    /// Every name [`Self::is_type_only_export_binding`] holds of.
+    pub fn type_only_export_bindings(&self) -> std::collections::HashSet<&str> {
+        let values: std::collections::HashSet<&str> = self.value_names().collect();
+        self.erased_names()
+            .filter(|name| !values.contains(name))
+            .collect()
+    }
+
+    /// The names of interfaces, type aliases and type-only imports.
+    fn erased_names(&self) -> impl Iterator<Item = &str> {
+        let imports = self.imports.iter();
+        let locals = imports
+            .filter(|import| import.type_only || import.runtime_erased)
+            .flat_map(|import| &import.specifiers)
+            .map(|specifier| match specifier {
+                ImportSpecifier::Named { local, .. }
+                | ImportSpecifier::Default { local }
+                | ImportSpecifier::Namespace { local } => local.as_str(),
             });
-        has_type_declaration
-            && !(self.functions.iter().any(|f| f.name == name)
-                || self
-                    .exported_functions
-                    .iter()
-                    .any(|(exported, _)| exported == name)
-                || self
-                    .exported_objects
-                    .iter()
-                    .any(|exported| exported == name)
-                || self.classes.iter().any(|c| c.name == name)
-                || self.enums.iter().any(|e| e.name == name)
-                || self.globals.iter().any(|g| g.name == name))
+        let interfaces = self.interfaces.iter().map(|i| i.name.as_str());
+        let aliases = self.type_aliases.iter().map(|alias| alias.name.as_str());
+        interfaces.chain(aliases).chain(locals)
+    }
+
+    /// The names an erased declaration of the same name does not take away.
+    fn value_names(&self) -> impl Iterator<Item = &str> {
+        let functions = self.functions.iter().map(|f| f.name.as_str());
+        let exported = self
+            .exported_functions
+            .iter()
+            .map(|(name, _)| name.as_str());
+        let objects = self.exported_objects.iter().map(String::as_str);
+        let classes = self.classes.iter().map(|c| c.name.as_str());
+        let enums = self.enums.iter().map(|e| e.name.as_str());
+        let globals = self.globals.iter().map(|g| g.name.as_str());
+        functions
+            .chain(exported)
+            .chain(objects)
+            .chain(classes)
+            .chain(enums)
+            .chain(globals)
     }
 
     /// The declared function an export publishes under another name
@@ -419,6 +510,7 @@ impl Module {
         Self {
             native_class_image: None,
             native_module_facts: None,
+            native_mode: None,
             browser_code_type: None,
             native_script_completion_local: None,
             native_function_sources: std::collections::HashMap::new(),
@@ -462,6 +554,7 @@ impl Module {
             class_source_text: std::collections::HashMap::new(),
             async_generator_funcs: std::collections::HashSet::new(),
             local_source_spans: std::collections::HashMap::new(),
+            mixed_class_locals: std::collections::HashSet::new(),
             gen_param_prologue_len: std::collections::HashMap::new(),
             requested_modules: Vec::new(),
             locally_redeclared_imports: Vec::new(),

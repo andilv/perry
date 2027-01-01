@@ -21,6 +21,10 @@ enum TranscodeEnc {
 }
 
 fn classify_encoding(value: f64) -> TranscodeEnc {
+    // Only a String names an encoding; no other value is read as one.
+    if !crate::value::JSValue::from_bits(value.to_bits()).is_any_string() {
+        return TranscodeEnc::Other;
+    }
     let str_ptr = crate::value::js_get_string_pointer_unified(value) as *const StringHeader;
     if str_ptr.is_null() || (str_ptr as usize) < 0x1000 {
         return TranscodeEnc::Other;
@@ -53,28 +57,25 @@ fn raw_addr_from_value(value: f64) -> usize {
     crate::value::addr_class::object_ref_addr(value)
 }
 
-fn describe_source(value: f64) -> String {
-    let addr = raw_addr_from_value(value);
-    if addr != 0 {
-        if is_data_view(addr) {
-            return "an instance of DataView".to_string();
-        }
-        if is_array_buffer(addr) {
-            return "an instance of ArrayBuffer".to_string();
-        }
-        if is_shared_array_buffer(addr) {
-            return "an instance of SharedArrayBuffer".to_string();
-        }
-    }
-    crate::fs::validate::describe_received(value)
-}
-
 fn throw_invalid_source(value: f64) -> ! {
-    let message = format!(
-        "The \"source\" argument must be an instance of Buffer or Uint8Array. Received {}",
-        describe_source(value)
-    );
-    crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE")
+    let prefix = "The \"source\" argument must be an instance of Buffer or Uint8Array. Received ";
+    let addr = raw_addr_from_value(value);
+    let class = if addr == 0 {
+        None
+    } else if is_data_view(addr) {
+        Some("DataView")
+    } else if is_array_buffer(addr) {
+        Some("ArrayBuffer")
+    } else if is_shared_array_buffer(addr) {
+        Some("SharedArrayBuffer")
+    } else {
+        None
+    };
+    if let Some(class) = class {
+        let message = format!("{prefix}an instance of {class}");
+        crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE");
+    }
+    crate::fs::validate::throw_received_type_error(prefix, value)
 }
 
 fn throw_transcode_error() -> ! {
@@ -114,8 +115,8 @@ fn utf16le_decode(bytes: &[u8]) -> String {
     // Walk u16 code units, lossy-decode (unpaired surrogates → U+FFFD)
     // to mirror Node/ICU's "lossy" default for the buffer.transcode
     // path. Odd-length input drops the trailing byte, matching Node.
-    let chunks = bytes.chunks_exact(2);
-    let u16_iter = chunks.map(|c| u16::from_le_bytes([c[0], c[1]]));
+    let chunks = bytes.as_chunks::<2>().0;
+    let u16_iter = chunks.iter().map(|&c| u16::from_le_bytes(c));
     char::decode_utf16(u16_iter)
         .map(|r| r.unwrap_or('\u{FFFD}'))
         .collect()
@@ -138,11 +139,14 @@ fn latin1_to_utf16le(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+crate::realm_decl! { "node:buffer.transcode", effects = { coerce(arg(0), ShallowInspect); stores(fresh); returns(fresh(Buffer.prototype)) } }
 /// `buffer.transcode(source, fromEnc, toEnc)` — re-encode Buffer bytes.
 ///
 /// `source_f64` is a NaN-boxed Buffer pointer; `from_enc_f64`/`to_enc_f64`
 /// are NaN-boxed encoding-name strings.  Returns a freshly-allocated
 /// Buffer holding the re-encoded bytes.  Unsupported encoding pairs throw.
+/// The error for a wrong `source` names it (`describe_received`); an encoding
+/// that is no String is an unsupported one: no program code runs.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_buffer_transcode(
     source_f64: f64,

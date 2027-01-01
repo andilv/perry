@@ -16,16 +16,6 @@ console.log("test_ffi_surface_stdlib_integrations: ok");
 
 /*
 @covers
-crates/perry-stdlib/src/argon2.rs:
-  - js_argon2_hash_sync
-  - js_argon2_needs_rehash
-  - js_argon2_verify_sync
-crates/perry-stdlib/src/bcrypt.rs:
-  - js_bcrypt_compare
-  - js_bcrypt_compare_sync
-  - js_bcrypt_gen_salt
-  - js_bcrypt_hash
-  - js_bcrypt_hash_sync
 crates/perry-stdlib/src/cheerio.rs:
   - js_cheerio_load
   - js_cheerio_load_fragment
@@ -150,23 +140,4 @@ crates/perry-stdlib/src/pg/pool.rs:
   - js_pg_pool_end
   - js_pg_pool_new
   - js_pg_pool_query
-crates/perry-stdlib/src/sharp.rs:
-  - js_sharp_blur
-  - js_sharp_crop
-  - js_sharp_flip
-  - js_sharp_flop
-  - js_sharp_from_buffer
-  - js_sharp_from_file
-  - js_sharp_grayscale
-  - js_sharp_height
-  - js_sharp_jpeg
-  - js_sharp_metadata
-  - js_sharp_png
-  - js_sharp_resize
-  - js_sharp_rotate
-  - js_sharp_sharpen
-  - js_sharp_to_buffer
-  - js_sharp_to_file
-  - js_sharp_webp
-  - js_sharp_width
 */

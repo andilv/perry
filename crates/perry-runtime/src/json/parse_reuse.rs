@@ -106,6 +106,7 @@ pub(crate) fn remember_parse_string(
     {
         return;
     }
+    super::own_parser_roots();
     PARSE_STRING_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache
@@ -140,12 +141,12 @@ unsafe fn parse_template_value(value: JSValue) -> Option<ParseTemplateValue> {
         return None;
     }
     let mut values = [JSValue::undefined(); PARSE_OBJECT_TEMPLATE_MAX_ARRAY];
-    for index in 0..(*array).length as usize {
+    for (index, value) in values.iter_mut().enumerate().take((*array).length as usize) {
         let element = crate::array::js_array_get(array, index as u32);
         if element.is_pointer() {
             return None;
         }
-        values[index] = element;
+        *value = element;
     }
     Some(ParseTemplateValue::Array {
         values,
@@ -162,8 +163,8 @@ pub(crate) unsafe fn remember_parse_object_template(
     result: JSValue,
 ) {
     if source.is_null()
-        || source_len < PARSE_OBJECT_TEMPLATE_MIN_SOURCE_BYTES
-        || source_len > PARSE_OBJECT_TEMPLATE_MAX_SOURCE_BYTES
+        || !(PARSE_OBJECT_TEMPLATE_MIN_SOURCE_BYTES..=PARSE_OBJECT_TEMPLATE_MAX_SOURCE_BYTES)
+            .contains(&source_len)
         || !result.is_pointer()
     {
         return;
@@ -203,6 +204,7 @@ pub(crate) unsafe fn remember_parse_object_template(
         values,
         len: len as u8,
     };
+    super::own_parser_roots();
     PARSE_OBJECT_TEMPLATE.with(|cache| *cache.borrow_mut() = Some(entry));
 }
 
@@ -214,8 +216,8 @@ pub(crate) unsafe fn try_reuse_parse_object_template(
     source_len: usize,
 ) -> Option<JSValue> {
     if source.is_null()
-        || source_len < PARSE_OBJECT_TEMPLATE_MIN_SOURCE_BYTES
-        || source_len > PARSE_OBJECT_TEMPLATE_MAX_SOURCE_BYTES
+        || !(PARSE_OBJECT_TEMPLATE_MIN_SOURCE_BYTES..=PARSE_OBJECT_TEMPLATE_MAX_SOURCE_BYTES)
+            .contains(&source_len)
     {
         return None;
     }

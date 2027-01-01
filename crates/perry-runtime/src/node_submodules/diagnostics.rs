@@ -9,11 +9,11 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread::ThreadId;
 
 use crate::array::{js_array_alloc, js_array_get_f64, js_array_length, js_array_push_f64};
-use crate::closure::{js_closure_get_capture_f64, js_closure_set_capture_f64, ClosureHeader};
+use crate::closure::{ClosureHeader, js_closure_get_capture_f64, js_closure_set_capture_f64};
 use crate::object::ObjectHeader;
-use crate::string::{js_string_from_bytes, StringHeader};
+use crate::string::{StringHeader, js_string_from_bytes};
 use crate::thread::SerializedValue;
-use crate::value::{js_nanbox_get_pointer, JSValue};
+use crate::value::{JSValue, js_nanbox_get_pointer};
 
 use super::*;
 
@@ -73,13 +73,25 @@ pub(crate) enum DiagChannelKey {
 /// `TypeError: transform is not a function`. Discarding it (treating it like
 /// `undefined`) was the bug.
 #[derive(Clone, Copy)]
-pub(crate) enum StoreTransform {
+pub(crate) enum StoreTransform<V = f64> {
     /// No transform: context is the published `data` value.
     None,
     /// A callable transform closure.
-    Callable(f64),
+    Callable(V),
     /// A bound but non-callable transform value (triggers the Node TypeError).
     NonCallable,
+}
+
+/// Root a copy of a channel's stores: a transform can unbind a later store,
+/// and each call can collect.
+pub(super) fn hold_stores(stores: &[(f64, StoreTransform)]) -> crate::gc::PinnedValues {
+    crate::gc::PinnedValues::new(stores.iter().flat_map(|&(store, transform)| {
+        let callback = match transform {
+            StoreTransform::Callable(callback) => Some(callback),
+            StoreTransform::None | StoreTransform::NonCallable => None,
+        };
+        std::iter::once(store).chain(callback)
+    }))
 }
 
 pub(crate) struct DiagChannelState {
@@ -324,15 +336,14 @@ pub(crate) fn boxed_ptr<T>(p: *const T) -> f64 {
 }
 
 pub(crate) fn decode_string_value(value: f64) -> Option<String> {
-    let bits = value.to_bits();
-    let tag = bits & crate::value::TAG_MASK;
-    if tag == crate::value::SHORT_STRING_TAG {
+    let bits = crate::value::flat_string_bits(value.to_bits());
+    if crate::value::is_short_string_bits(bits) {
         let js = crate::value::JSValue::from_bits(bits);
         let mut buf = [0u8; crate::value::SHORT_STRING_MAX_LEN];
         let len = js.short_string_to_buf(&mut buf);
         return Some(String::from_utf8_lossy(&buf[..len]).into_owned());
     }
-    if tag != crate::value::STRING_TAG {
+    if !crate::value::is_heap_string_bits(bits) {
         return None;
     }
     let ptr = crate::value::js_get_string_pointer_unified(value) as *const StringHeader;
@@ -356,61 +367,6 @@ pub(crate) fn channel_key(name: f64) -> Option<DiagChannelKey> {
         return Some(DiagChannelKey::Symbol(bits));
     }
     None
-}
-
-/// Rekey the symbol-address lookup after an evacuating collection.
-///
-/// `DIAG_CHANNELS[*].name` owns and roots the symbol. This map is only its
-/// identity index, so following an existing forwarding address here must not
-/// make the map key an additional root.
-pub(crate) fn scan_diagnostics_channel_key_roots_mut(
-    visitor: &mut crate::gc::RuntimeRootVisitor<'_>,
-) {
-    if !visitor.is_metadata_rewrite_phase() {
-        return;
-    }
-    DIAG_CHANNEL_BY_KEY.with(|map| {
-        let mut map = map.borrow_mut();
-        if !map
-            .keys()
-            .any(|key| matches!(key, DiagChannelKey::Symbol(_)))
-        {
-            return;
-        }
-
-        let old = std::mem::take(&mut *map);
-        for (mut key, id) in old {
-            if let DiagChannelKey::Symbol(bits) = &mut key {
-                let mut addr = (*bits & crate::value::POINTER_MASK) as usize;
-                if visitor.visit_metadata_usize_slot(&mut addr) {
-                    *bits = crate::value::POINTER_TAG | (addr as u64 & crate::value::POINTER_MASK);
-                }
-            }
-            map.insert(key, id);
-        }
-    });
-}
-
-#[cfg(test)]
-pub(crate) fn test_seed_diag_symbol_key(bits: u64) {
-    DIAG_CHANNEL_BY_KEY.with(|map| {
-        let mut map = map.borrow_mut();
-        map.clear();
-        map.insert(DiagChannelKey::Symbol(bits), 1);
-    });
-}
-
-#[cfg(test)]
-pub(crate) fn test_diag_symbol_keys() -> Vec<u64> {
-    DIAG_CHANNEL_BY_KEY.with(|map| {
-        map.borrow()
-            .keys()
-            .filter_map(|key| match key {
-                DiagChannelKey::Symbol(bits) => Some(*bits),
-                DiagChannelKey::String(_) => None,
-            })
-            .collect()
-    })
 }
 
 /// True when `value` is a JS Symbol. `channel(symbol)` accepts symbols, but
@@ -454,11 +410,11 @@ pub(crate) fn diagnostics_channel_is_channel_instance_value(value: f64) -> bool 
 
 #[derive(Default)]
 pub(crate) struct ErrorDiagnostics {
-    code: Option<&'static str>,
+    code: Option<std::borrow::Cow<'static, str>>,
     /// Node raises the error from its JavaScript layer, whose errors print
     /// `Name [CODE]: message`.
     node_internal: bool,
-    syscall: Option<&'static str>,
+    syscall: Option<std::borrow::Cow<'static, str>>,
     /// A number, or `undefined` for an error Node gives an `errno` key it
     /// cannot fill (c-ares).
     errno: Option<f64>,
@@ -525,13 +481,13 @@ pub(crate) unsafe fn install_error_diagnostics(
         put("errno", errno);
     }
     if let Some(code) = diagnostics.code {
-        put_str("code", code);
+        put_str("code", &code);
         if diagnostics.node_internal {
             error.with_mut_ptr(|error| crate::error::error_mark_node_internal(error));
         }
     }
     if let Some(syscall) = diagnostics.syscall {
-        put_str("syscall", syscall);
+        put_str("syscall", &syscall);
     }
     for (key, value) in [
         ("path", &diagnostics.path),
@@ -553,10 +509,14 @@ pub(crate) fn register_error_code(message_ptr: *const StringHeader, code: &'stat
 /// Registration must immediately precede construction of the Error that owns
 /// `message_ptr`. `alloc_error` drains this construction-stage record before
 /// its first GC point and writes it onto the resulting Error.
-pub fn register_error_code_pub(message_ptr: *const StringHeader, code: &'static str) {
+pub fn register_error_code_pub(
+    message_ptr: *const StringHeader,
+    code: impl Into<std::borrow::Cow<'static, str>>,
+) {
+    let code = code.into();
     with_pending_error_diagnostics(message_ptr, |diagnostics| {
-        diagnostics.code = Some(code);
         diagnostics.node_internal = code.starts_with("ERR_");
+        diagnostics.code = Some(code);
     });
 }
 
@@ -579,7 +539,11 @@ pub fn error_own_string(error_ptr: *const crate::error::ErrorHeader, key: &str) 
 
 /// Stage a Node-style `syscall` string for the Error constructed from this
 /// message.
-pub fn register_error_syscall(message_ptr: *const StringHeader, syscall: &'static str) {
+pub fn register_error_syscall(
+    message_ptr: *const StringHeader,
+    syscall: impl Into<std::borrow::Cow<'static, str>>,
+) {
+    let syscall = syscall.into();
     with_pending_error_diagnostics(message_ptr, |diagnostics| {
         diagnostics.syscall = Some(syscall)
     });
@@ -646,8 +610,8 @@ pub(crate) fn throw_type_error_no_code(message: &[u8]) -> ! {
 pub(crate) fn make_transform_not_a_function_error() -> crate::error::CoreError {
     let msg = b"transform is not a function";
     let s = js_string_from_bytes(msg.as_ptr(), msg.len() as u32);
-    let err = crate::error::CoreError::type_error(s);
-    err
+
+    crate::error::CoreError::type_error(s)
 }
 
 pub(crate) fn next_diag_id() -> i64 {
@@ -669,17 +633,19 @@ pub(crate) fn closure_ptr(v: f64) -> *const ClosureHeader {
 }
 
 pub(crate) fn set_field_value(obj: *mut ObjectHeader, name: &str, value: f64) {
-    {
-        let key = js_string_from_bytes(name.as_bytes().as_ptr(), name.len() as u32);
-        js_object_set_field_by_name(obj, key, value);
-    }
+    // The birth of the key can collect.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let (obj, value) = (scope.root_raw_mut_ptr(obj), scope.root_nanbox_f64(value));
+    let key = js_string_from_bytes(name.as_bytes().as_ptr(), name.len() as u32);
+    obj.with_mut_ptr(|obj| js_object_set_field_by_name(obj, key, value.get_nanbox_f64()));
 }
 
 pub(crate) fn get_field_value(obj: *mut ObjectHeader, name: &str) -> f64 {
-    {
-        let key = js_string_from_bytes(name.as_bytes().as_ptr(), name.len() as u32);
-        js_object_get_field_by_name_f64(obj, key)
-    }
+    // The birth of the key can collect.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let obj = scope.root_raw_mut_ptr(obj);
+    let key = js_string_from_bytes(name.as_bytes().as_ptr(), name.len() as u32);
+    obj.with_mut_ptr(|obj: *mut ObjectHeader| js_object_get_field_by_name_f64(obj, key))
 }
 
 /// A method closure capturing the channel `id`; `info` records the method
@@ -704,6 +670,37 @@ pub(crate) fn schedule_uncaught(err: UncaughtError) {
         return;
     }
     DIAG_PENDING_UNCAUGHT.with(|q| q.borrow_mut().push((err, domain)));
+}
+
+/// Report an error a job of the drain threw, before the drain's next job. A
+/// guest task's error waits for the end of the drain, which hands it to the
+/// task's caller.
+pub(crate) fn report_job_uncaught(err: UncaughtError) {
+    schedule_uncaught(err);
+    if crate::async_context::job_domain::current().is_none() {
+        diagnostics_channel_drain_uncaught();
+    }
+}
+
+/// The end of the thread: no turn follows that could hand the errors still
+/// queued to a listener, so each goes to standard error.
+pub(crate) fn print_left_uncaught() {
+    let left = DIAG_PENDING_UNCAUGHT.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+    if left.is_empty() {
+        return;
+    }
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let errors: crate::gc::RootedSlice<'_> = left
+        .iter()
+        .map(|(error, _)| scope.root_nanbox_f64(error.value()))
+        .collect();
+    drop(left);
+    for error in errors.iter() {
+        let print = || crate::exception::print_uncaught(error.get_nanbox_f64());
+        if crate::exception::catch_thrown(print).is_err() {
+            eprintln!("Uncaught exception");
+        }
+    }
 }
 
 pub(crate) fn uncaught_work_pending() -> bool {
@@ -754,12 +751,12 @@ pub fn diagnostics_channel_drain_uncaught() {
             .collect()
     });
     let scope = crate::gc::RuntimeHandleScope::new();
-    let errors: Vec<_> = pending
+    let errors: crate::gc::RootedSlice<'_> = pending
         .iter()
         .map(|(err, _)| scope.root_nanbox_f64(err.value()))
         .collect();
     drop(pending);
-    for err in errors {
+    for err in errors.iter() {
         crate::os_hook_slots::emit_process_uncaught_exception(err.get_nanbox_f64());
     }
 }
@@ -775,16 +772,20 @@ pub(crate) fn suppress_uncaught_drain<F: FnOnce() -> f64>(f: F) -> f64 {
 }
 
 pub(crate) fn update_channel_active(id: i64) {
-    DIAG_CHANNELS.with(|channels| {
-        if let Some(ch) = channels.borrow_mut().get_mut(&id) {
+    // The store may collect, and the collection borrows the map to visit it.
+    let channel = DIAG_CHANNELS.with(|channels| {
+        channels.borrow().get(&id).map(|ch| {
             let active = !ch.subscribers.is_empty()
                 || !ch.stores.is_empty()
                 || channel_key(ch.name)
                     .as_ref()
                     .is_some_and(|key| global_active_count(key) > 0);
-            set_field_value(ch.obj, "hasSubscribers", bool_value(active));
-        }
+            (ch.obj, active)
+        })
     });
+    if let Some((obj, active)) = channel {
+        set_field_value(obj, "hasSubscribers", bool_value(active));
+    }
     update_all_tracing_active();
     super::diagnostics_tail::update_all_bounded_active();
 }
@@ -799,12 +800,18 @@ pub(crate) fn update_all_tracing_active() {
                 .unwrap_or(false)
         })
     };
-    DIAG_TRACES.with(|traces| {
-        for trace in traces.borrow_mut().values_mut() {
-            let active = trace.events.iter().copied().any(active_for);
-            set_field_value(trace.obj, "hasSubscribers", bool_value(active));
-        }
+    // No borrow of the map is held at a store (see `update_channel_active`).
+    // The objects stay in the map, which is a root.
+    let traces: Vec<(*mut ObjectHeader, bool)> = DIAG_TRACES.with(|traces| {
+        traces
+            .borrow()
+            .values()
+            .map(|trace| (trace.obj, trace.events.iter().copied().any(active_for)))
+            .collect()
     });
+    for (obj, active) in traces {
+        set_field_value(obj, "hasSubscribers", bool_value(active));
+    }
 }
 
 // #1309: soft cap on the number of live diagnostics channels. Node holds
@@ -1004,13 +1011,21 @@ pub(crate) fn publish_channel_local(id: i64, data: f64) {
     if subscribers.is_empty() {
         return;
     }
-    for subscriber in subscribers {
+    // A subscriber can collect, and can unsubscribe the ones after it.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let (data, name) = (scope.root_nanbox_f64(data), scope.root_nanbox_f64(name));
+    let subscribers = scope.root_nanbox_f64_slice(&subscribers);
+    for subscriber in subscribers.iter() {
         // Match Node's safe subscriber behavior for the happy path; exceptions
         // propagate through Perry's exception mechanism and are catchable.
-        let cb = closure_ptr(subscriber);
-        if let Err(err) =
-            catch_js(|| js_closure_call2(cb, crate::closure::plain_call_receiver(), data, name))
-        {
+        if let Err(err) = catch_js(|| {
+            js_closure_call2(
+                closure_ptr(subscriber.get_nanbox_f64()),
+                crate::closure::plain_call_receiver(),
+                data.get_nanbox_f64(),
+                name.get_nanbox_f64(),
+            )
+        }) {
             schedule_uncaught(UncaughtError::Caught(err));
         }
     }
@@ -1028,12 +1043,15 @@ pub(crate) fn publish_channel(id: i64, data: f64) {
             None => (undefined(), 0, false),
         }
     });
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let (data, name) = (scope.root_nanbox_f64(data), scope.root_nanbox_f64(name));
     if has_local_subscribers {
-        publish_channel_local(id, data);
+        publish_channel_local(id, data.get_nanbox_f64());
     }
-    let Some(key) = channel_key(name) else {
+    let Some(key) = channel_key(name.get_nanbox_f64()) else {
         return;
     };
+    let data = data.get_nanbox_f64();
     if global_active_count(&key) > local_active_count {
         crate::thread_hook_slots::enqueue_cross_thread_publish(key, data, has_local_subscribers);
     }
@@ -1125,23 +1143,16 @@ pub(crate) fn run_store_wrapped(
     this_arg: f64,
     args: &[f64],
 ) -> f64 {
-    publish_channel(id, data);
-    if !valid_closure_value(fn_value) {
-        crate::closure::throw_not_callable();
-    }
     let scope = crate::gc::RuntimeHandleScope::new();
-    // The rebind clone allocates, so the receiver is re-read from a root.
-    let this_arg_handle = scope.root_nanbox_f64(this_arg);
-    let rebound = crate::closure::clone_closure_rebind_this(fn_value.to_bits(), this_arg);
-    let cb = (rebound & crate::value::POINTER_MASK) as *const ClosureHeader;
-    unsafe {
-        crate::closure::js_closure_call_array(
-            cb as i64,
-            crate::closure::JsThis::from_f64(this_arg_handle.get_nanbox_f64()),
-            args.as_ptr(),
-            args.len() as i64,
-        )
-    }
+    let fn_value = scope.root_nanbox_f64(fn_value);
+    let this_arg = scope.root_nanbox_f64(this_arg);
+    let args = scope.root_nanbox_f64_slice(args);
+    publish_channel(id, data);
+    call_fn_value(
+        fn_value.get_nanbox_f64(),
+        this_arg.get_nanbox_f64(),
+        &crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(&args),
+    )
 }
 
 pub(crate) extern "C" fn diag_channel_subscribe(
@@ -1220,15 +1231,14 @@ pub(crate) extern "C" fn diag_channel_unbind_store(
 ) -> f64 {
     let id = method_id(closure);
     let removed = DIAG_CHANNELS.with(|m| {
-        if let Some(c) = m.borrow_mut().get_mut(&id) {
-            if let Some(pos) = c
+        if let Some(c) = m.borrow_mut().get_mut(&id)
+            && let Some(pos) = c
                 .stores
                 .iter()
                 .position(|(s, _)| s.to_bits() == store.to_bits())
-            {
-                c.stores.remove(pos);
-                return true;
-            }
+        {
+            c.stores.remove(pos);
+            return true;
         }
         false
     });
@@ -1326,22 +1336,24 @@ pub(crate) fn trace_callback_method_closure(id: i64) -> f64 {
 /// Allocates on the current thread's arena; callers must ensure the runtime
 /// is initialized (always true on the diagnostics_channel call path).
 unsafe fn build_arg_array(values: &[f64]) -> f64 {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let values = scope.root_nanbox_f64_slice(values);
     let mut arr = js_array_alloc(values.len() as u32);
-    for &v in values {
-        arr = js_array_push_f64(arr, v);
+    for v in &values {
+        arr = js_array_push_f64(arr, v.get_nanbox_f64());
     }
     boxed_ptr(arr)
 }
 
 /// Decode a NaN-boxed JS array value into a `Vec<f64>` of its elements.
 /// Returns an empty vec for null/non-array inputs.
-pub(crate) fn unbox_arg_array(arr_value: f64) -> Vec<f64> {
+pub(crate) fn unbox_arg_array(arr_value: f64) -> crate::gc::HeldValues {
     let arr = js_nanbox_get_pointer(arr_value) as *const crate::array::ArrayHeader;
     if arr.is_null() {
-        return Vec::new();
+        return crate::gc::HeldValues::new();
     }
     let len = js_array_length(arr);
-    let mut out = Vec::with_capacity(len as usize);
+    let mut out = crate::gc::HeldValues::with_capacity(len as usize);
     for i in 0..len {
         out.push(js_array_get_f64(arr, i));
     }
@@ -1375,6 +1387,53 @@ pub(crate) fn channel_has_stores(id: i64) -> bool {
     DIAG_CHANNELS.with(|m| m.borrow().get(&id).is_some_and(|c| !c.stores.is_empty()))
 }
 
+/// A store bound to a channel and its transform, each in a root.
+type RootedStore<'scope> = (
+    crate::gc::RuntimeHandle<'scope>,
+    StoreTransform<crate::gc::RuntimeHandle<'scope>>,
+);
+
+pub(crate) fn root_stores(
+    scope: &crate::gc::RuntimeHandleScope,
+    stores: Vec<(f64, StoreTransform)>,
+) -> Vec<RootedStore<'_>> {
+    let root = |(store, transform)| {
+        let transform = match transform {
+            StoreTransform::None => StoreTransform::None,
+            StoreTransform::Callable(t) => StoreTransform::Callable(scope.root_nanbox_f64(t)),
+            StoreTransform::NonCallable => StoreTransform::NonCallable,
+        };
+        (scope.root_nanbox_f64(store), transform)
+    };
+    stores.into_iter().map(root).collect()
+}
+
+/// The context a store is entered with for `data`. `None` when its transform
+/// threw or is no function: the error is reported and the store left out.
+pub(crate) fn store_context(
+    transform: &StoreTransform<crate::gc::RuntimeHandle<'_>>,
+    data: &crate::gc::RuntimeHandle<'_>,
+) -> Option<f64> {
+    let error = match transform {
+        StoreTransform::None => return Some(data.get_nanbox_f64()),
+        StoreTransform::Callable(t) => match catch_js(|| {
+            js_closure_call1(
+                closure_ptr(t.get_nanbox_f64()),
+                crate::closure::plain_call_receiver(),
+                data.get_nanbox_f64(),
+            )
+        }) {
+            Ok(context) => return Some(context),
+            Err(err) => UncaughtError::Caught(err),
+        },
+        // Node calls the stored transform; a non-callable value throws
+        // `TypeError: transform is not a function`.
+        StoreTransform::NonCallable => UncaughtError::Core(make_transform_not_a_function_error()),
+    };
+    schedule_uncaught(error);
+    None
+}
+
 /// `channel.runStores(data, fn, thisArg, ...args)` of channel `id`: enter
 /// every bound store with its (transformed) context, then publish `data`
 /// and call `fn` with `thisArg` and `args` inside them (Node's
@@ -1389,49 +1448,41 @@ pub(crate) fn run_stores(id: i64, data: f64, fn_value: f64, this_arg: f64, cb_ar
     if stores.is_empty() {
         return run_store_wrapped(id, data, fn_value, this_arg, cb_args);
     }
+    // The births below and each transform can collect.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let data = scope.root_nanbox_f64(data);
+    let fn_value = scope.root_nanbox_f64(fn_value);
+    let this_arg = scope.root_nanbox_f64(this_arg);
+    // The list of handles is no memory a collection reads.
+    let _held = hold_stores(&stores);
+    let stores = root_stores(&scope, stores);
     // Re-bundle the trailing callback arguments into a JS array so the chained
     // store-`run` thunk can forward the full list (closure captures are
     // fixed-width scalar slots, so the variadic tail rides in a single array
     // handle).
-    let cb_args_arr = unsafe { build_arg_array(cb_args) };
+    let cb_args_arr = scope.root_nanbox_f64(unsafe { build_arg_array(cb_args) });
     let next = js_closure_alloc(crate::fn_info!(store_next_thunk, 0; with_declared(0)), 5);
     crate::closure::closure_set_capture_word(next, 0, id);
-    js_closure_set_capture_ptr(next, 1, data.to_bits() as i64);
-    js_closure_set_capture_ptr(next, 2, fn_value.to_bits() as i64);
-    js_closure_set_capture_ptr(next, 3, this_arg.to_bits() as i64);
-    js_closure_set_capture_ptr(next, 4, cb_args_arr.to_bits() as i64);
-    let mut next_value = boxed_ptr(next);
+    js_closure_set_capture_ptr(next, 1, data.get_nanbox_u64() as i64);
+    js_closure_set_capture_ptr(next, 2, fn_value.get_nanbox_u64() as i64);
+    js_closure_set_capture_ptr(next, 3, this_arg.get_nanbox_u64() as i64);
+    js_closure_set_capture_ptr(next, 4, cb_args_arr.get_nanbox_u64() as i64);
+    let next_value = scope.root_nanbox_f64(boxed_ptr(next));
+    let context_root = scope.root_nanbox_u64(crate::value::TAG_UNDEFINED);
     for (store, transform) in stores.into_iter().rev() {
-        let context = match transform {
-            StoreTransform::Callable(t) => {
-                match catch_js(|| {
-                    js_closure_call1(closure_ptr(t), crate::closure::plain_call_receiver(), data)
-                }) {
-                    Ok(context) => context,
-                    Err(err) => {
-                        schedule_uncaught(UncaughtError::Caught(err));
-                        continue;
-                    }
-                }
-            }
-            StoreTransform::NonCallable => {
-                // Node calls the stored transform; a non-callable value
-                // throws `TypeError: transform is not a function`, reported
-                // uncaught, and the store is not entered (#3085).
-                schedule_uncaught(UncaughtError::Core(make_transform_not_a_function_error()));
-                continue;
-            }
-            StoreTransform::None => data,
+        let Some(context) = store_context(&transform, &data) else {
+            continue;
         };
+        context_root.set_nanbox_f64(context);
         let chain = js_closure_alloc(crate::fn_info!(store_chain_thunk, 0; with_declared(0)), 3);
-        js_closure_set_capture_ptr(chain, 0, store.to_bits() as i64);
-        js_closure_set_capture_ptr(chain, 1, context.to_bits() as i64);
-        js_closure_set_capture_ptr(chain, 2, next_value.to_bits() as i64);
-        next_value = boxed_ptr(chain);
+        js_closure_set_capture_ptr(chain, 0, store.get_nanbox_u64() as i64);
+        js_closure_set_capture_ptr(chain, 1, context_root.get_nanbox_u64() as i64);
+        js_closure_set_capture_ptr(chain, 2, next_value.get_nanbox_u64() as i64);
+        next_value.set_nanbox_f64(boxed_ptr(chain));
     }
     suppress_uncaught_drain(|| {
         js_closure_call0(
-            closure_ptr(next_value),
+            closure_ptr(next_value.get_nanbox_f64()),
             crate::closure::plain_call_receiver(),
         )
     })
@@ -1579,5 +1630,5 @@ mod diagnostics_tests;
 #[path = "diagnostics_trace.rs"]
 mod diagnostics_trace;
 pub(crate) use diagnostics_trace::{
-    call_fn_value, channel_from_object_property, tracing_event_name,
+    TracedCall, call_fn_value, channel_from_object_property, tracing_event_name,
 };

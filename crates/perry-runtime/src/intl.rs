@@ -11,17 +11,17 @@
     allow(dead_code, unused_imports)
 )]
 
+use crate::StringHeader;
 use crate::array::{js_array_alloc, js_array_get_f64, js_array_length, js_array_push_f64};
 use crate::proxy_hooks::{proxy_get, proxy_has, proxy_is_proxy};
-use crate::StringHeader;
 use crate::{builtins, closure, feature_hooks, gc, object, string, symbol, value};
 use closure::ClosureHeader;
 use object::{
-    js_object_alloc, js_object_get_field_by_name_f64, js_object_set_field_by_name,
-    set_builtin_property_attrs, ObjectHeader, PropertyAttrs,
+    ObjectHeader, PropertyAttrs, js_object_alloc, js_object_get_field_by_name_f64,
+    js_object_set_field_by_name, set_builtin_property_attrs,
 };
 use string::{js_string_from_bytes, str_bytes_from_jsvalue};
-use value::{js_jsvalue_to_string, js_nanbox_pointer, JSValue};
+use value::{JSValue, js_jsvalue_to_string, js_nanbox_pointer};
 
 mod ctor_guard;
 pub(crate) mod hooked;
@@ -41,6 +41,7 @@ use date_time_locale::resolve_date_time_locale;
 mod date_names;
 #[cfg(feature = "intl-datetime")]
 pub(crate) mod icu_dtf;
+mod kept;
 #[cfg(feature = "intl-namespace")]
 pub(crate) mod number_symbols;
 #[cfg(feature = "intl-full-data")]
@@ -48,41 +49,38 @@ pub(crate) mod plural_data;
 mod time_zone;
 pub(crate) use time_zone::resolved_date_time_zone;
 mod install;
+use crate::object::global_this::phase_rows::prototype_lock;
 use install::install_constructor;
 mod method_install;
 use method_install::{
     bound_instance_function, install_bound_instance_function,
     install_bound_instance_function_from_handle, install_function, install_function_capturing,
-    install_function_from_handle,
 };
 mod rooted_fields;
 use rooted_fields::{
     define_builtin_field, get_field, get_field_from_raw_handle, get_field_from_value_handle,
-    get_number_field, get_option_value, get_string_field, get_string_field_from_raw_handle,
-    set_builtin_attrs, set_field, set_internal_field, set_internal_field_from_raw_handle,
+    get_number_field, get_option_value, get_slot, get_string_field,
+    get_string_field_from_raw_handle, set_builtin_attrs, set_field, set_internal_field,
+    set_internal_field_from_raw_handle,
 };
 mod slot_record;
 use slot_record::{attach_slot_record, slot_holder, slot_record};
 mod subclass;
-pub(crate) use subclass::{intl_instanceof, intl_subclass_super, is_intl_constructor_value};
+pub(crate) use subclass::{
+    intl_instanceof, intl_subclass_super, is_intl_constructor_value, is_intl_instance,
+};
 use subclass::{locale_instance_tag, push_locale_element};
 mod list_relative_plural;
 mod number_format;
 mod number_format_digits;
 mod number_format_options;
+mod number_operand;
 mod numbering_system;
 use numbering_system::{is_well_formed_numbering_system, resolve_numbering_system};
 mod canon_aliases;
-#[cfg(feature = "intl-collation")]
-mod collator_locale;
-mod numeric_text;
-pub(crate) mod segmenter;
-#[cfg(feature = "intl-full-data")]
-mod segmenter_dict;
-pub mod segments_view;
-use numeric_text::{format_number_parts, split_numeric_parts};
 #[cfg(any(feature = "intl-display-names", feature = "intl-datetime"))]
 mod cldr;
+mod collator_locale;
 #[cfg(feature = "intl-display-names")]
 mod currency_data;
 #[cfg(feature = "intl-display-names")]
@@ -95,16 +93,23 @@ mod list_data;
 mod number_format_currency_tests;
 #[cfg(feature = "intl-full-data")]
 mod number_pattern;
+#[cfg(feature = "intl-display-names")]
+mod percent_pattern;
 #[cfg(feature = "intl-full-data")]
 mod relative_data;
+pub(crate) mod segmenter;
+#[cfg(feature = "intl-full-data")]
+mod segmenter_dict;
+pub mod segments_view;
 #[cfg(any(feature = "intl-display-names", feature = "intl-datetime"))]
 mod static_rows;
 use canon_aliases::canonicalize_unicode_extension_types;
 
 #[cfg(feature = "intl-collation")]
-pub(crate) use date_collator::locale_compare_with_config;
+pub(crate) use date_collator::install_collation;
 pub(crate) use date_collator::{
-    resolve_collator_locale, temporal_locale_string, temporal_locale_string_at, TemporalLocaleCtx,
+    TemporalLocaleCtx, collate, resolve_collator_locale, temporal_locale_string,
+    temporal_locale_string_at,
 };
 pub(crate) use list_relative_plural::{
     canonicalize_calendar_id, canonicalize_offset_time_zone, is_valid_offset_time_zone,
@@ -160,6 +165,8 @@ const KEY_SECOND: &str = "__intlDtSecond";
 const KEY_FRACTIONAL: &str = "__intlDtFractional";
 const KEY_TIME_ZONE_NAME: &str = "__intlDtTimeZoneName";
 const KEY_TIME_STYLE: &str = "__intlDtTimeStyle";
+/// The number of a finished NumberFormat or DateTimeFormat (see [`kept`]).
+const KEY_KEPT: &str = "__intlKept";
 const KEY_DT_IS_DEFAULT: &str = "__intlDtIsDefault";
 const KEY_GRANULARITY: &str = "__intlGranularity";
 const KEY_TYPE: &str = "__intlType";
@@ -201,6 +208,8 @@ const KEY_NF_TRAILING_ZERO: &str = "__intlNfTrailingZero";
 const KEY_NF_BOUND_FORMAT: &str = "__intlNfBoundFormat";
 const KEY_DTF_BOUND_FORMAT: &str = "__intlDtfBoundFormat";
 const KEY_COL_BOUND_COMPARE: &str = "__intlColBoundCompare";
+/// The packed configuration the comparison takes (`date_collator::config`).
+const KEY_COL_CONFIG: &str = "__intlColConfig";
 const KEY_COL_USAGE: &str = "__intlColUsage";
 const KEY_COL_SENSITIVITY: &str = "__intlColSensitivity";
 const KEY_COL_IGNORE_PUNCT: &str = "__intlColIgnorePunct";
@@ -251,7 +260,6 @@ fn value_to_string(value: f64) -> String {
 }
 
 /// ToString, keeping the WTF-8 payload (lone surrogates included).
-#[cfg(feature = "intl-collation")]
 fn value_to_wtf8(value: f64) -> Vec<u8> {
     let ptr = js_jsvalue_to_string(value);
     if ptr.is_null() {
@@ -306,15 +314,6 @@ fn get_option_string(options: f64, key: &str) -> Option<String> {
     coerce_option_string(get_option_value(options, key))
 }
 
-/// Resolve the `locales` / `options` arguments of `String.prototype.localeCompare`
-/// exactly as `Construct(%Collator%, « locales, options »)` would (ECMA-402
-/// §22.1.3.10 step 4). Perry's collation ordering stays locale-neutral (full ICU
-/// deferred), so `localeCompare` never actually builds a Collator — but the spec
-/// still requires the *observable* `CanonicalizeLocaleList(locales)` followed by
-/// `InitializeCollator`'s `CoerceOptionsToObject` + `GetOption` reads, each
-/// option read exactly once (test262 `localeCompare/throws-same-exceptions-as-
-/// Collator`, #5906). Returns the resolved `numeric` option (ToBoolean), so the
-/// comparison never reads `options` a second time (#12539).
 /// InitializeCollator's option reads (after the locale list): `? ToObject(options)`
 /// (null -> TypeError) then GetOption in this exact order: usage, localeMatcher,
 /// collation, numeric, caseFirst, sensitivity, ignorePunctuation
@@ -363,10 +362,11 @@ fn initialize_collator_options(
         &["base", "accent", "case", "variant"],
         "variant",
     );
-    let ignore_punct = get_bool_option(current_options(), "ignorePunctuation")
-        .unwrap_or_else(|| date_collator::default_ignore_punctuation(locale, &usage));
+    let ignore_punct = get_bool_option(current_options(), "ignorePunctuation");
     let (resolved_locale, collation, numeric, case_first) =
-        resolve_collator_locale(&locale, collation_opt, numeric_opt, case_first_opt, &usage);
+        resolve_collator_locale(locale, collation_opt, numeric_opt, case_first_opt, &usage);
+    let ignore_punct = ignore_punct
+        .unwrap_or_else(|| date_collator::default_ignore_punctuation(locale, &usage, &collation));
     date_collator::CollatorCompareOptions {
         locale: resolved_locale,
         usage,
@@ -378,37 +378,32 @@ fn initialize_collator_options(
     }
 }
 
-#[cfg(feature = "intl-collation")]
+/// The packed configuration of the Collator that `localeCompare` constructs
+/// with `locales` and `options` (ECMA-402 §22.1.3.10 step 4), for the
+/// comparison to read no JS value: 0 is the default collator.
 pub(crate) fn resolve_locale_compare(locales: f64, options: f64) -> i32 {
-    // With real collation, localeCompare builds the Collator the spec names and
-    // compares with its resolved configuration. 0 = the default collator.
     if JSValue::from_bits(locales.to_bits()).is_undefined()
         && JSValue::from_bits(options.to_bits()).is_undefined()
     {
         return 0;
     }
+    crate::perry_thread_local! {
+        static BY_TAG: kept::ByTag<i32> = const { kept::ByTag::new() };
+    }
     let scope = crate::gc::RuntimeHandleScope::new();
     let options = scope.root_nanbox_f64(options);
-    let locale = locale_or_default(locales, KIND_COLLATOR);
-    let config = initialize_collator_options(&locale, || options.get_nanbox_f64());
-    date_collator::pack_locale_compare_config(&config)
-}
-
-#[cfg(not(feature = "intl-collation"))]
-pub(crate) fn resolve_locale_compare(locales: f64, options: f64) -> i32 {
-    resolve_locale_compare_numeric(locales, options) as i32
-}
-
-#[cfg(not(feature = "intl-collation"))]
-fn resolve_locale_compare_numeric(locales: f64, options: f64) -> bool {
-    // `options` is rooted across every read: CanonicalizeLocaleList and each
-    // GetOption below can run user code and move the options object.
-    let scope = gc::RuntimeHandleScope::new();
-    let options = scope.root_nanbox_f64(options);
-    // requestedLocales = ? CanonicalizeLocaleList(locales), for its TypeError /
-    // RangeError side effects (undefined yields an empty list and never throws).
-    let _ = locales_from_value(locales);
-    date_collator::resolve_collator_options(&options)
+    let resolve = || {
+        let locale = locale_or_default(locales, KIND_COLLATOR);
+        date_collator::config::pack(&initialize_collator_options(&locale, || {
+            options.get_nanbox_f64()
+        }))
+    };
+    if JSValue::from_bits(options.get_nanbox_f64().to_bits()).is_undefined()
+        && let Some(tag) = string_from_string_value(locales)
+    {
+        return BY_TAG.with(|kept| kept.of(KIND_COLLATOR, &tag, resolve));
+    }
+    resolve()
 }
 
 /// `? CanonicalizeLocaleList(locales)` as a list of canonical tags, for the
@@ -792,8 +787,17 @@ fn locales_from_value(locales: f64) -> Vec<String> {
 
 /// ResolveLocale's locale for the `kind` service: CanonicalizeLocaleList then
 /// the LookupMatcher (see [`resolve_locale`]).
-fn locale_or_default(locales: f64, kind: &str) -> String {
-    resolve_locale::resolve_locale(&locales_from_value(locales), kind)
+fn locale_or_default(locales: f64, kind: &'static str) -> String {
+    crate::perry_thread_local! {
+        static BY_TAG: kept::ByTag<std::rc::Rc<str>> = const { kept::ByTag::new() };
+    }
+    let resolve = || resolve_locale::resolve_locale(&locales_from_value(locales), kind);
+    match string_from_string_value(locales) {
+        Some(tag) => BY_TAG
+            .with(|kept| kept.of(kind, &tag, || resolve().into()))
+            .to_string(),
+        None => resolve(),
+    }
 }
 
 /// Look up a Unicode (`-u-`) extension keyword's value in a BCP-47 tag. Returns
@@ -999,7 +1003,12 @@ fn dt_component_option_from_handle(
 /// IANA zone identifiers pass; the malformed names ECMA-402 rejects
 /// (`"MEZ"`, `"invalid"`, `"Europe/İstanbul"`, …) do not. Returns the (best
 /// effort, un-recased) canonical identifier, or `None` to signal `RangeError`.
-fn make_instance(closure: *const ClosureHeader, kind: &str, locales: f64, options: f64) -> f64 {
+fn make_instance(
+    closure: *const ClosureHeader,
+    kind: &'static str,
+    locales: f64,
+    options: f64,
+) -> f64 {
     make_instance_this(
         closure,
         closure::JsThis::UNDEFINED,
@@ -1018,7 +1027,7 @@ fn make_instance_this(
     closure: *const ClosureHeader,
     this: closure::JsThis,
     new_target: f64,
-    kind: &str,
+    kind: &'static str,
     locales: f64,
     options: f64,
 ) -> f64 {
@@ -1116,12 +1125,12 @@ fn make_instance_this(
             // `resolvedOptions` when the resolved pattern has an hour field.
             let hour12 = get_bool_option(opts.get_nanbox_f64(), "hour12");
             let hour_cycle_option = get_option_string(opts.get_nanbox_f64(), "hourCycle");
-            if let Some(ref hc) = hour_cycle_option {
-                if !["h11", "h12", "h23", "h24"].contains(&hc.as_str()) {
-                    throw_range_error(&format!(
-                        "Value {hc} out of range for Intl options property hourCycle"
-                    ));
-                }
+            if let Some(ref hc) = hour_cycle_option
+                && !["h11", "h12", "h23", "h24"].contains(&hc.as_str())
+            {
+                throw_range_error(&format!(
+                    "Value {hc} out of range for Intl options property hourCycle"
+                ));
             }
             let resolved = resolve_date_time_locale(
                 &locale,
@@ -1288,20 +1297,20 @@ fn make_instance_this(
             // dateStyle / timeStyle have no default (an absent style stays absent
             // in `resolvedOptions`); an out-of-range value is a RangeError.
             let date_style = get_option_string(opts.get_nanbox_f64(), "dateStyle");
-            if let Some(ref ds) = date_style {
-                if !["full", "long", "medium", "short"].contains(&ds.as_str()) {
-                    throw_range_error(&format!(
-                        "Value {ds} out of range for Intl options property dateStyle"
-                    ));
-                }
+            if let Some(ref ds) = date_style
+                && !["full", "long", "medium", "short"].contains(&ds.as_str())
+            {
+                throw_range_error(&format!(
+                    "Value {ds} out of range for Intl options property dateStyle"
+                ));
             }
             let time_style = get_option_string(opts.get_nanbox_f64(), "timeStyle");
-            if let Some(ref ts) = time_style {
-                if !["full", "long", "medium", "short"].contains(&ts.as_str()) {
-                    throw_range_error(&format!(
-                        "Value {ts} out of range for Intl options property timeStyle"
-                    ));
-                }
+            if let Some(ref ts) = time_style
+                && !["full", "long", "medium", "short"].contains(&ts.as_str())
+            {
+                throw_range_error(&format!(
+                    "Value {ts} out of range for Intl options property timeStyle"
+                ));
             }
             let has_style = date_style.is_some() || time_style.is_some();
             // ECMA-402 §11.1.2 step 35.b: combining a style with any explicit
@@ -1345,6 +1354,12 @@ fn make_instance_this(
             }
         }
         KIND_COLLATOR => {
+            let resolved = initialize_collator_options(&locale, || opts.get_nanbox_f64());
+            set_internal_field_from_raw_handle(
+                &slots,
+                KEY_COL_CONFIG,
+                f64::from(date_collator::config::pack(&resolved)),
+            );
             let date_collator::CollatorCompareOptions {
                 locale: resolved_locale,
                 usage,
@@ -1353,7 +1368,7 @@ fn make_instance_this(
                 numeric,
                 case_first,
                 ignore_punctuation: ignore_punct,
-            } = initialize_collator_options(&locale, || opts.get_nanbox_f64());
+            } = resolved;
             set_internal_field_from_raw_handle(&slots, KEY_LOCALE, string_value(&resolved_locale));
             set_internal_field_from_raw_handle(&slots, KEY_COL_USAGE, string_value(&usage));
             set_internal_field_from_raw_handle(
@@ -1550,6 +1565,10 @@ fn make_instance_this(
         _ => {}
     }
 
+    if matches!(kind, KIND_NUMBER | KIND_DATE_TIME) {
+        kept::number(&slots);
+    }
+
     let proto = closure_handle.with_const_ptr(|closure| {
         constructor_target_prototype(closure, new_target.get_nanbox_f64())
     });
@@ -1685,6 +1704,7 @@ fn install_intl_namespace_members(ns_obj: *mut ObjectHeader) {
     install_constructor(
         ns_obj,
         "NumberFormat",
+        const { prototype_lock("Intl.NumberFormat") },
         crate::fn_info!(#[realm(Intl.NumberFormat, kind = constructor, members = { supportedLocalesOf; })] export crate::intl::constructor_thunks::number_format_constructor_thunk, 1; with_rest(0)),
         0,
         &[
@@ -1722,6 +1742,7 @@ fn install_intl_namespace_members(ns_obj: *mut ObjectHeader) {
     install_constructor(
         ns_obj,
         "DateTimeFormat",
+        const { prototype_lock("Intl.DateTimeFormat") },
         crate::fn_info!(#[realm(Intl.DateTimeFormat, kind = constructor, members = { supportedLocalesOf; })] export crate::intl::constructor_thunks::date_time_format_constructor_thunk, 1; with_rest(0)),
         0,
         &[
@@ -1755,6 +1776,7 @@ fn install_intl_namespace_members(ns_obj: *mut ObjectHeader) {
     install_constructor(
         ns_obj,
         "Collator",
+        const { prototype_lock("Intl.Collator") },
         crate::fn_info!(#[realm(Intl.Collator, kind = constructor, members = { supportedLocalesOf; }, effects = { reads(elems(arg(0))); coerce(elems(arg(0)), ToPrimitive); reads(field(arg(1), usage), field(arg(1), localeMatcher), field(arg(1), collation), field(arg(1), numeric), field(arg(1), caseFirst), field(arg(1), sensitivity), field(arg(1), ignorePunctuation)); coerce(field(arg(1), usage), ToPrimitive); coerce(field(arg(1), localeMatcher), ToPrimitive); coerce(field(arg(1), collation), ToPrimitive); coerce(field(arg(1), caseFirst), ToPrimitive); coerce(field(arg(1), sensitivity), ToPrimitive); stores(fresh); returns(fresh(Intl.Collator.prototype, slots = {boundCompare: native("%CollatorCompare%")})) })] export crate::intl::constructor_thunks::collator_constructor_thunk, 1; with_rest(0)),
         0,
         &[(
@@ -1770,6 +1792,7 @@ fn install_intl_namespace_members(ns_obj: *mut ObjectHeader) {
     install_constructor(
         ns_obj,
         "Segmenter",
+        const { prototype_lock("Intl.Segmenter") },
         crate::fn_info!(#[realm(Intl.Segmenter, kind = constructor, members = { supportedLocalesOf; })] export crate::intl::constructor_thunks::segmenter_constructor_thunk, 1; with_rest(0)),
         0,
         &[
@@ -1789,6 +1812,7 @@ fn install_intl_namespace_members(ns_obj: *mut ObjectHeader) {
     install_constructor(
         ns_obj,
         "ListFormat",
+        const { prototype_lock("Intl.ListFormat") },
         crate::fn_info!(#[realm(Intl.ListFormat, kind = constructor, members = { supportedLocalesOf; })] export crate::intl::constructor_thunks::list_format_constructor_thunk, 1; with_rest(0)),
         0,
         &[
@@ -1813,6 +1837,7 @@ fn install_intl_namespace_members(ns_obj: *mut ObjectHeader) {
     install_constructor(
         ns_obj,
         "RelativeTimeFormat",
+        const { prototype_lock("Intl.RelativeTimeFormat") },
         crate::fn_info!(#[realm(Intl.RelativeTimeFormat, kind = constructor, members = { supportedLocalesOf; })] export crate::intl::constructor_thunks::relative_time_format_constructor_thunk, 1; with_rest(0)),
         0,
         &[
@@ -1837,6 +1862,7 @@ fn install_intl_namespace_members(ns_obj: *mut ObjectHeader) {
     install_constructor(
         ns_obj,
         "PluralRules",
+        const { prototype_lock("Intl.PluralRules") },
         crate::fn_info!(#[realm(Intl.PluralRules, kind = constructor, members = { supportedLocalesOf; })] export crate::intl::constructor_thunks::plural_rules_constructor_thunk, 1; with_rest(0)),
         0,
         &[
@@ -1861,22 +1887,23 @@ fn install_intl_namespace_members(ns_obj: *mut ObjectHeader) {
     install_constructor(
         ns_obj,
         "DurationFormat",
+        const { prototype_lock("Intl.DurationFormat") },
         crate::fn_info!(#[realm(Intl.DurationFormat, kind = constructor, members = { supportedLocalesOf; })] export crate::intl::duration_format::constructor_thunk, 1; with_rest(0)),
         0,
         &[
             (
                 "format",
-                crate::fn_info!(export crate::intl::duration_format::format_thunk, 1; with_declared(1)),
+                crate::fn_info!(#[realm(Intl.DurationFormat.prototype.format, member = replaceable)] export crate::intl::duration_format::format_thunk, 1; with_declared(1)),
                 1,
             ),
             (
                 "formatToParts",
-                crate::fn_info!(export crate::intl::duration_format::to_parts_thunk, 1; with_declared(1)),
+                crate::fn_info!(#[realm(Intl.DurationFormat.prototype.formatToParts, member = replaceable)] export crate::intl::duration_format::to_parts_thunk, 1; with_declared(1)),
                 1,
             ),
             (
                 "resolvedOptions",
-                crate::fn_info!(export crate::intl::duration_format::resolved_options_thunk, 0; with_declared(0)),
+                crate::fn_info!(#[realm(Intl.DurationFormat.prototype.resolvedOptions, member = replaceable)] export crate::intl::duration_format::resolved_options_thunk, 0; with_declared(0)),
                 0,
             ),
         ],
@@ -1885,6 +1912,7 @@ fn install_intl_namespace_members(ns_obj: *mut ObjectHeader) {
     install_constructor(
         ns_obj,
         "DisplayNames",
+        const { prototype_lock("Intl.DisplayNames") },
         crate::fn_info!(#[realm(Intl.DisplayNames, kind = constructor, members = { supportedLocalesOf; }, spec = {length = 2}, emit = metadata(realm_intl_displaynames_metadata))] export crate::intl::display_names::constructor_thunk, 1; with_rest(0)),
         realm_intl_displaynames_metadata!(length),
         &[

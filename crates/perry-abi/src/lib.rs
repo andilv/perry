@@ -11,6 +11,11 @@ mod array_type;
 mod async_module;
 pub use async_module::*;
 pub mod function_metadata;
+
+/// Node's default `highWaterMark` of a byte stream (`getDefaultHighWaterMark()`).
+pub const STREAM_HIGH_WATER_MARK: usize = if cfg!(windows) { 16 * 1024 } else { 64 * 1024 };
+mod function_source;
+pub use function_source::function_source;
 mod object_type;
 pub use function_metadata::*;
 mod function_definition;
@@ -32,15 +37,22 @@ mod realm_cells;
 pub use realm_cells::*;
 pub mod builtin_records;
 pub mod facts;
+mod file_source;
+pub use file_source::FileSource;
 pub mod layouts;
+pub mod pheap_classes;
 pub mod shape_record;
+pub mod snap_image;
+pub mod snap_image_read;
+pub mod source_path;
+pub mod spread_table;
 pub use layouts::*;
 pub mod realm_header;
 pub mod realm_phase;
 pub use realm_phase::{
-    realm_accessor_global, realm_core_global, realm_data_global, realm_global_position,
-    realm_rest_global, realm_value_global, REALM_CORE_GLOBALS, REALM_GLOBAL_KEYS,
-    REALM_REST_GLOBALS, REALM_REST_NAMES, REALM_UNBOUND_POISON, REALM_VALUE_GLOBALS,
+    REALM_CORE_GLOBALS, REALM_GLOBAL_KEYS, REALM_REST_GLOBALS, REALM_REST_NAMES,
+    REALM_UNBOUND_POISON, REALM_VALUE_GLOBALS, realm_accessor_global, realm_core_global,
+    realm_data_global, realm_global_position, realm_rest_global, realm_value_global,
 };
 
 /// `object::shapes::SHAPE_ID_BASE`: the first ShapeId.
@@ -171,6 +183,22 @@ pub const ATOM_KIND_REGISTERED_SYMBOL: u8 = 3;
 pub const fn runtime_symbol_atom_hash(n: u32) -> u64 {
     0x9e37_79b9_7f4a_7c15u64.wrapping_mul(n as u64 + 0x100)
 }
+/// The runtime's number of the symbol `EventEmitter.init` keeps
+/// `captureRejections` under.
+pub const RUNTIME_SYMBOL_K_CAPTURE: u32 = 0;
+/// The runtime's number of the symbol `EventEmitter.init` keeps its
+/// `_events` mode under.
+pub const RUNTIME_SYMBOL_SHAPE_MODE: u32 = 14;
+/// The place of each own key that `EventEmitter.init` creates: the layout of a
+/// subclass, which the compiler makes, leads with them in this order.
+pub mod emitter_init {
+    pub const EVENTS: usize = 0;
+    pub const EVENTS_COUNT: usize = 1;
+    pub const SHAPE_MODE: usize = 2;
+    pub const MAX_LISTENERS: usize = 3;
+    pub const CAPTURE: usize = 4;
+    pub const KEYS: usize = 5;
+}
 /// `StaticAtom.kind`: a module-local symbol (a top-level `const k =
 /// Symbol(desc)` of the program) as a key of a carried prototype layout;
 /// `string` is null, `hash` the compiler's hash of the binding (a key index
@@ -228,7 +256,10 @@ pub const fn well_known_symbol_atom_hash(number: u32) -> u64 {
 }
 
 /// `agent_ptrs::PERRY_AGENT_PTRS`: the number of per-agent pointer slots.
-pub const AGENT_PTR_SLOTS: usize = 5 + INTRINSIC_FAMILIES;
+pub const AGENT_PTR_SLOTS: usize = 6 + INTRINSIC_FAMILIES;
+/// The slot after them: this agent's table of the object spreads it made
+/// (`object::spread::Spreads`), null before the first.
+pub const AGENT_PTR_SPREADS: usize = 5 + INTRINSIC_FAMILIES;
 /// Slot 1: this agent's realm global (the raw object address) once phase A
 /// of its population has bound the core names (`realm_phase`); null before.
 /// A compiled read of a declared data global of [`REALM_CORE_GLOBALS`] loads
@@ -236,7 +267,7 @@ pub const AGENT_PTR_SLOTS: usize = 5 + INTRINSIC_FAMILIES;
 /// null takes the read's ordinary path. A root the collector rewrites when
 /// the global moves (`perry-runtime` `agent_ptrs.rs`).
 pub const AGENT_PTR_GLOBAL_CORE: usize = 1;
-/// The last slot: this agent's realm global once every declared slot is bound
+/// This agent's realm global once every declared slot is bound
 /// (the realm is complete); null before. A compiled read of a
 /// [`REALM_REST_GLOBALS`] name loads its binding object from here.
 pub const AGENT_PTR_GLOBAL_WHOLE: usize = 4 + INTRINSIC_FAMILIES;
@@ -335,6 +366,8 @@ pub const AGENT_PTR_STACK_LIMIT: usize = 2;
 /// `tls_hot::HotTls::agent_ptrs` (Apple aarch64 TSD path; LP64): the first
 /// inline value, behind fixed-size fields only.
 pub const HOT_TLS_AGENT_PTRS_OFFSET: usize = 104;
+/// `tls_hot::HotTls::pheap_states` (Apple aarch64 TSD path; LP64).
+pub const HOT_TLS_PHEAP_STATES_OFFSET: usize = 72;
 
 /// `closure::ClosureHeader` (LP64): the u32 capture count at 0, the ShapeId
 /// at 4 (the same word as `ObjectHeader`), the function's
@@ -404,11 +437,7 @@ pub const fn fill_birth_capacity(length: u32, reserve: u32) -> u32 {
     } else {
         MIN_ARRAY_CAPACITY
     };
-    if reserve > floor {
-        reserve
-    } else {
-        floor
-    }
+    if reserve > floor { reserve } else { floor }
 }
 
 /// The `GcHeader::_reserved` layout bits a non-empty fill birth is born with:
@@ -429,6 +458,9 @@ pub const fn fill_birth_layout(rest: bool) -> u16 {
 /// `gc::GC_ARRAY_CUSTOM_PROTO`: a `GC_TYPE_ARRAY`'s `_reserved` bit saying its
 /// `[[Prototype]]` was retargeted.
 pub const GC_ARRAY_CUSTOM_PROTO: u16 = 0x40;
+/// `gc::GC_ARRAY_ARGUMENTS_OBJECT`: a `GC_TYPE_ARRAY`'s `_reserved` bit saying
+/// that it is a function's `arguments`.
+pub const GC_ARRAY_ARGUMENTS_OBJECT: u16 = 0x200;
 /// The largest capacity the packed-f64 counted loop admits
 /// (`typed_feedback::packed_f64_loop_admits_live_array`).
 pub const PACKED_F64_LOOP_MAX_CAPACITY: u32 = 16_000_000;
@@ -442,6 +474,9 @@ pub const GC_TYPE_BUFFER_UINT8ARRAY: u8 = 0x40;
 /// type byte carries `BYTES_TYPE_VIEW` too). Emitted DataView accessors
 /// (`lower_call/dataview_intrinsic.rs`) admit exactly this brand.
 pub const GC_TYPE_BUFFER_DATA_VIEW: u8 = 0x4d;
+/// `gc::GC_TYPE_DATE_CELL`: a `Date`. An emitted setter call tests it before its
+/// arguments (`property_get/read_first.rs`).
+pub const GC_TYPE_DATE_CELL: u8 = 17;
 /// `gc::GC_TYPE_BUFFER_ARRAY_BUFFER`: an `ArrayBuffer` owner. An emitted
 /// DataView `buffer` read answers a view's owner of exactly this type
 /// (`property_get/data_view_named.rs`).
@@ -478,6 +513,8 @@ pub const OBJ_FLAG_PLAIN_ORDINARY: u16 = 0x0200;
 // identity (`PROTO_ID_NULL`), not a header bit. The bit is free.
 /// At least one own property carries non-default descriptor attributes.
 pub const OBJ_FLAG_HAS_DESCRIPTORS: u16 = 0x800;
+/// A shaped object with keys deleted in place: its layout lists them still.
+pub const OBJ_FLAG_STABLE_TOMBSTONES: u16 = 0x400;
 /// An array has one front-reserve pointer to its key-attribute array.
 pub const GC_ARRAY_KEY_ATTRS: u16 = 0x100;
 
@@ -564,6 +601,11 @@ pub const JS_BODY_FIXED_PARAMS: usize = 2;
 pub const HANDLE_TAG: u64 = 0xFFF9_0000_0000_0000;
 
 pub const TAG_UNDEFINED: u64 = 0x7FFC_0000_0000_0001;
+
+/// What a perry/thread worker finds in a slot whose value stays with the thread
+/// that started it. A compiled read of the slot throws on it, so no other code
+/// meets the word.
+pub const TAG_OTHER_AGENT: u64 = 0x7FFC_0000_0000_0014;
 
 /// The receiver a JS body takes as its second native parameter
 /// ([`JS_BODY_THIS_PARAM`]): the NaN-boxed `this` bits, in an integer
@@ -785,8 +827,8 @@ pub struct JsFunctionInfo {
     plain_params: u16,
     /// The versioned-loop clone's boxed-capture mask. When
     /// [`FN_HAS_SOURCE`] is set and `versioned_code` is null, this otherwise
-    /// idle word instead carries `{ i32 displacement, u32 decoded offset }`:
-    /// the offset is zero for a raw source and licensed by FN_SOURCE_BLOCKS.
+    /// idle word instead carries `{ i32 displacement, i32 0 }`: of the source
+    /// text, or with FN_SOURCE_BLOCKS of its range entry.
     pub versioned_boxed_mask: u64,
     /// Slots every function object of this body carries after its captures
     /// (the family's own keys, numbered from `1 + captures`). The collector
@@ -882,7 +924,7 @@ pub const FN_COMPILED_BODY: u32 = 1 << 13;
 /// A compiler-emitted info carries retained source. When `versioned_code` is
 /// null, its otherwise idle versioned-captures fields carry byte length and
 /// signed displacement; an info that also has a versioned clone is followed
-/// by two `i32`s (four with FN_SOURCE_BLOCKS). Runtime/native infos stay
+/// by the same two `i32`s. Runtime/native infos stay
 /// [`JS_FUNCTION_INFO_SIZE`] bytes.
 pub const FN_HAS_SOURCE: u32 = 1 << 14;
 /// The retained source describes an ordinary non-strict function. Methods,
@@ -898,9 +940,10 @@ pub const FN_NAME_IMAGE: u32 = 1 << 22;
 /// An immutable constructor-layout record follows source/name tails.
 pub const FN_HAS_CONSTRUCTOR_LAYOUT: u32 = 1 << 23;
 /// With FN_HAS_SOURCE: the range names independent raw-DEFLATE frames.
-/// The idle mask contains `{ i32 block displacement, u32 decoded offset }`;
-/// versioned_captures remains the source length. A live versioned clone uses
-/// an optional `{ i32 displacement, u32 offset, u32 length, u32 reserved }` tail.
+/// The displacement leads to the range's entry, which follows the frames in
+/// the module's text constant: `{ u32 distance back to the first frame,
+/// u32 start in that frame's decoded bytes }`, little-endian, unaligned. The
+/// length stays in the info: it is the function's own.
 /// This is an immutable representation discriminator, not a validity bit.
 pub const FN_SOURCE_BLOCKS: u32 = 1 << 24;
 /// The compiled body is exactly `return <binding>` where the binding is one
@@ -953,8 +996,6 @@ pub const RETAINED_SOURCE_RAW_MAX_BYTES: usize = 512;
 pub fn function_source_tail_size(info: &JsFunctionInfo) -> usize {
     if info.flags & FN_HAS_SOURCE == 0 || info.versioned_code.is_null() {
         0
-    } else if info.flags & FN_SOURCE_BLOCKS != 0 {
-        16
     } else {
         8
     }
@@ -1188,7 +1229,7 @@ pub const JS_CLOSURE_CALL_ENTRIES: [&str; JS_CLOSURE_CALL_MAX_ARGS + 1] = [
 ];
 /// Every runtime entry point native code (emitted or Rust) calls to run a JS
 /// function. Each takes the receiver after the function, can run arbitrary JS
-/// and therefore collect: `scripts/gc_root_dominance_check.py` reads its
+/// and therefore collect: `scripts/gc/gc_root_dominance_check.py` reads its
 /// poll-capable set from THIS list.
 pub const JS_CALL_ENTRIES: [&str; 2 * (JS_CLOSURE_CALL_MAX_ARGS + 1) + 6] = [
     "js_closure_call0",
@@ -1244,6 +1285,17 @@ pub const METHOD_SITE_BY_NAME: u64 = 0x7FFC_0000_0000_0010;
 /// `bits | 2 == METHOD_SITE_BY_NAME_DIRECT` tests for either by-name answer.
 pub const METHOD_SITE_BY_NAME_DIRECT: u64 = 0x7FFC_0000_0000_0012;
 const _: () = assert!(METHOD_SITE_BY_NAME | 2 == METHOD_SITE_BY_NAME_DIRECT);
+/// Set in the site operand of a call half, or in the dispatch id of a by-name
+/// spread call, whose method was read before the
+/// arguments. Neither a site number nor a dispatch id has it.
+pub const METHOD_SITE_LOOKED_UP: u64 = 1 << 63;
+/// Set in the argument count of a DataView accessor's direct entry whose
+/// member was read before the arguments, and was the builtin.
+pub const DATA_VIEW_LOOKED_UP: i32 = 1 << 8;
+/// What a native handle's method dispatcher returns when it ran no method: the
+/// receiver has none of that name, or is no handle it knows. A method that ran
+/// may return `undefined`. In the same never-a-value namespace.
+pub const HANDLE_METHOD_NOT_RUN: u64 = 0x7FFC_0000_0000_0013;
 /// The member word a `call`/`apply` site passes `js_function_member_lookup`
 /// when no program layout colours its key: a colour past every mask, so the
 /// leaf goes straight to its decline (which reads `Function.prototype`'s
@@ -1318,7 +1370,7 @@ pub const BYTES_AUX: usize = 4;
 pub const BYTES_LINK: usize = 8;
 pub const BYTES_STORE: usize = 16;
 /// A view whose link is its property bag finds its owner, NaN-boxed, in the
-/// bag's first inline slot: the bag is born holding `#<perry:view-owner>` as
+/// bag's first inline slot: the bag is born holding `VIEW_OWNER_KEY` as
 /// its first key with one inline slot, so the owner sits right after the
 /// 16-byte `ObjectHeader` on every target. Emitted view resolution and
 /// `buffer::store::owner` read it with one load, never a key lookup.
@@ -1327,16 +1379,111 @@ pub const BYTES_TYPE_BASE: u8 = 0x40;
 pub const BYTES_TYPE_VIEW: u8 = 0x20;
 pub const BYTES_TYPE_BRAND_MASK: u8 = 0x1f;
 pub const BYTES_OUT_OF_LINE: u16 = 1 << 7;
+/// Whether the collector may move a byte cell: a typed array, Buffer,
+/// ArrayBuffer or DataView. It may not. A cell is born in the old arena, so no
+/// copying minor sees it, and the passes that move old objects skip its type
+/// (`gc::types` takes `movable` from here). A native block stays where it was
+/// allocated until the array is resized, transferred or freed.
+///
+/// Every place in compiled code that keeps a cell's address, or a pointer to
+/// its elements, across a call or a poll asserts this constant. It says
+/// nothing about liveness: the cell must still be reachable.
+/// `byte_cells_stay_where_they_were_born` (runtime) tests it.
+pub const BYTE_CELLS_MOVE: bool = false;
+/// The bytes a new cell keeps behind its own header at most; a larger one is
+/// born with a native block (`gc::byte_store_placement`).
+pub const BYTES_INLINE_MAX: usize = 4096;
 pub const BYTES_LENGTH_TRACKING: u16 = 1 << 7;
 pub const BYTES_RESIZABLE: u16 = 1 << 8;
 pub const BYTES_DETACHED: u16 = 1 << 14;
 pub const BYTES_ELEMENT_SHIFT: [u8; 19] = [0, 0, 0, 1, 1, 2, 2, 1, 2, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0];
+
+/// The accessor code of the `js_buffer_*_direct` entries: the byte width, the
+/// byte order, how the bytes become a Number, and the direction. Eight bytes
+/// that are no float are a BigInt.
+pub const BUFFER_NUMERIC_WIDTH: i32 = 0xf;
+pub const BUFFER_NUMERIC_BIG_ENDIAN: i32 = 1 << 4;
+pub const BUFFER_NUMERIC_SIGNED: i32 = 1 << 5;
+pub const BUFFER_NUMERIC_FLOAT: i32 = 1 << 6;
+pub const BUFFER_NUMERIC_WRITE: i32 = 1 << 7;
+/// The `readUIntBE(offset, byteLength)` family, which has no default offset.
+pub const BUFFER_NUMERIC_VARIABLE: i32 = 1 << 8;
+
+/// The member codes of `js_buffer_text_direct` and `js_buffer_member_builtin`.
+/// 0 to 6 are the encoding tags of `utf8Slice`, `hexSlice`, `base64Slice`,
+/// `base64urlSlice`, `latin1Slice`, `asciiSlice` and `ucs2Slice`.
+pub const BUFFER_MEMBER_TO_STRING: i32 = 7;
+pub const BUFFER_MEMBER_SUBARRAY: i32 = 8;
+
+/// The class ids of the built-in iterator objects that compiled loops step in
+/// place.
+pub const ARRAY_ITERATOR_CLASS_ID: u32 = 0xFFFF_0006;
+pub const MAP_ITERATOR_CLASS_ID: u32 = 0xFFFF_0007;
+pub const SET_ITERATOR_CLASS_ID: u32 = 0xFFFF_0008;
+/// The slots of those objects: what they iterate, the next index, one of the
+/// `ITERATOR_KIND_*` and, for a `Map` or a `Set`, the compaction epoch that the
+/// index counts from.
+pub const ITERATOR_BACKING_SLOT: usize = 0;
+pub const ITERATOR_CURSOR_SLOT: usize = 1;
+pub const ITERATOR_KIND_SLOT: usize = 2;
+pub const ITERATOR_EPOCH_SLOT: usize = 3;
+pub const ITERATOR_KIND_VALUES: i32 = 0;
+pub const ITERATOR_KIND_KEYS: i32 = 1;
+pub const ITERATOR_KIND_ENTRIES: i32 = 2;
+
+/// Beside the array-iteration facts (bits 0..2) a walk's entry is handed:
+/// unknown code may hold the array, so the array itself must show that it has
+/// no own `@@iterator` and its birth prototype.
+pub const ITERATION_ARRAY_MAY_BE_HELD: u32 = 8;
+
+/// Operand bits of `js_array_record_stack_enter`: ask for the packed-f64
+/// admission of an array, or for the kind of a built-in iterator.
+pub const RECORD_ENTER_COUNTED: u32 = 1;
+pub const RECORD_ENTER_ITERATOR_KIND: u32 = 2;
+/// Where its verdict holds the kind that [`RECORD_ENTER_ITERATOR_KIND`] asks
+/// for, plus one. Zero: the record holds no iterator that a loop may step in
+/// place.
+pub const RECORD_ITERATOR_KIND_SHIFT: u32 = 2;
+
+/// Operations of `js_array_record_stack_dispatch`: one step of the captured
+/// `next`.
+pub const RECORD_OP_STEP: u32 = 1;
+/// Close after a normal completion, or `break` or `return`.
+pub const RECORD_OP_FINISH: u32 = 2;
+/// Close and throw the pending error of the loop.
+pub const RECORD_OP_ABRUPT: u32 = 3;
+/// Close after a throw, whose error the caller throws again.
+pub const RECORD_OP_FINISH_THROW: u32 = 4;
+/// Read the element at the index.
+pub const RECORD_OP_READ: u32 = 5;
+/// The next value of an array, a collection or an iterator.
+pub const RECORD_OP_NEXT: u32 = 6;
+/// The same for a loop whose head takes a pair apart: the entry of a `Map`
+/// stays a key and a value in the record.
+pub const RECORD_OP_NEXT_UNPAIRED: u32 = 7;
+/// Make the pair of the entry that the last step left in the record.
+pub const RECORD_OP_PAIR: u32 = 8;
+/// [`RECORD_OP_NEXT`] of a loop that steps an array by index in protocol mode.
+pub const RECORD_OP_NEXT_VIEWED: u32 = 9;
+/// The same for a loop over `keys()`: the element is not read.
+pub const RECORD_OP_NEXT_VIEWED_KEY: u32 = 10;
+
+/// Whether `new TA(len)` of a byte-cell type gets a native block
+/// ([`BYTES_OUT_OF_LINE`]). Compiled code relies on it (codegen
+/// `expr::fixed_owner`), so the allocator may not decide otherwise; a small
+/// Uint8Array of a host program and an image's copy of a cell are the
+/// exceptions named there.
+pub const fn typed_array_born_out_of_line(cell_type: u8, len: u32) -> bool {
+    let shift = BYTES_ELEMENT_SHIFT[(cell_type & 0x1f) as usize];
+    (len as u64) << shift > BYTES_INLINE_MAX as u64
+}
 
 pub mod component_guest;
 pub mod component_host;
 pub mod component_io;
 pub mod native_class_ids;
 pub mod wasm_host;
+pub mod wtf8;
 
 /// Slot 3: address of the existing compiled-class function directory.
 pub const AGENT_PTR_CLASS_VALUES: usize = 3;
@@ -1345,6 +1492,11 @@ pub const AGENT_PTR_CLASS_VALUES: usize = 3;
 pub const CLASS_PROTOTYPE_LINK_CAPTURE: usize = 2;
 /// A class function object's actual mutable [[Prototype]], a traced own edge.
 pub const CLASS_CONSTRUCTOR_PARENT_CAPTURE: usize = 3;
+
+/// The shortest text a compiled program may put in a growing string
+/// (`perry-runtime/src/string/growing.rs`). Emitted code compares a shorter
+/// literal, and a computed `"__proto__"`, without asking for that form.
+pub const GROWING_STRING_MIN_BYTES: usize = 256;
 
 /// `PERRY_NANBOX_OPERANDS` (`perry-runtime/src/value/tags.rs`): the read-only
 /// table x86-64 generated code reads its most frequent 64-bit operands from
@@ -1461,8 +1613,8 @@ mod call_entry_layout_tests {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WasmEhCheckpoint {
     pub handles: u64,
-    pub shadow_frame_top: u64,
-    pub shadow_len: u64,
+    /// The birth number of the next self-naming list (`gc/roots/held_list.rs`).
+    pub held_lists: u64,
     pub async_context: u64,
     pub temp_roots: u64,
     pub pump: u64,
@@ -1472,10 +1624,11 @@ pub struct WasmEhCheckpoint {
     pub static_private_owner: u64,
     pub private_lexical_brand: u64,
     pub derived_super_binding: u64,
+    pub active_class_evaluation: u64,
     pub private_member_access_hints: u64,
-    pub namespace_override: u64,
     pub to_primitive: u64,
     pub stringify: u64,
+    pub join_receivers: u64,
     pub ui_owner: u64,
 }
 
@@ -1530,5 +1683,9 @@ pub const fn canonical_key_attribute_word(
         | (entries as u64) << 16
         | (accessors as u64) << 32
 }
+
+/// The TLS version mask of options that allow neither TLS 1.2 (bit 0) nor
+/// TLS 1.3 (bit 1). A mask of zero allows both.
+pub const TLS_VERSIONS_NONE: i32 = 0b100;
 
 mod fn_info;

@@ -3,17 +3,10 @@ use super::*;
 fn array_buffer_receiver_addr(this: crate::closure::JsThis) -> Option<usize> {
     let this_bits = this.bits();
     let this_jsv = JSValue::from_bits(this_bits);
-    let raw = if this_jsv.is_pointer() {
-        (this_bits & 0x0000_FFFF_FFFF_FFFF) as usize
-    } else if this_bits >> 48 == 0
-        && this_bits > 0x10000
-        && crate::buffer::header_is_owned(this_bits as usize)
-    {
-        // #10694: a raw word must be allocator-owned before the brand read.
-        this_bits as usize
-    } else {
+    if !this_jsv.is_pointer() {
         return None;
-    };
+    }
+    let raw = (this_bits & 0x0000_FFFF_FFFF_FFFF) as usize;
     if crate::buffer::is_registered_buffer(raw) && crate::buffer::is_array_buffer(raw) {
         Some(raw)
     } else {
@@ -49,17 +42,10 @@ pub(crate) extern "C" fn array_buffer_byte_length_getter_thunk(
 fn shared_array_buffer_receiver_addr(this: crate::closure::JsThis) -> Option<usize> {
     let this_bits = this.bits();
     let this_jsv = JSValue::from_bits(this_bits);
-    let raw = if this_jsv.is_pointer() {
-        (this_bits & 0x0000_FFFF_FFFF_FFFF) as usize
-    } else if this_bits >> 48 == 0
-        && this_bits > 0x10000
-        && crate::buffer::header_is_owned(this_bits as usize)
-    {
-        // #10694: a raw word must be allocator-owned before the brand read.
-        this_bits as usize
-    } else {
+    if !this_jsv.is_pointer() {
         return None;
-    };
+    }
+    let raw = (this_bits & 0x0000_FFFF_FFFF_FFFF) as usize;
     if crate::buffer::is_registered_buffer(raw) && crate::buffer::is_shared_array_buffer(raw) {
         Some(raw)
     } else {
@@ -98,7 +84,8 @@ pub(crate) extern "C" fn shared_array_buffer_slice_thunk(
     match shared_array_buffer_receiver_addr(this) {
         Some(addr) => {
             let scope = crate::gc::RuntimeHandleScope::new();
-            let args = scope.root_args(&[start, end]);
+            let args_buf = [start, end];
+            let args = scope.root_args(&args_buf);
             unsafe { super::super::buffer_dispatch::array_buffer_slice(addr, args) }
         }
         None => super::super::object_ops::throw_object_type_error(
@@ -116,7 +103,8 @@ pub(crate) extern "C" fn array_buffer_slice_thunk(
     match array_buffer_receiver_addr(this) {
         Some(addr) => {
             let scope = crate::gc::RuntimeHandleScope::new();
-            let args = scope.root_args(&[start, end]);
+            let args_buf = [start, end];
+            let args = scope.root_args(&args_buf);
             unsafe { super::super::buffer_dispatch::array_buffer_slice(addr, args) }
         }
         None => super::super::object_ops::throw_object_type_error(
@@ -446,17 +434,10 @@ fn typed_array_receiver(this: crate::closure::JsThis) -> Option<TypedArrayAccess
     use crate::value::JSValue;
     let this_bits = this.bits();
     let this_jsv = JSValue::from_bits(this_bits);
-    let raw = if this_jsv.is_pointer() {
-        (this_bits & 0x0000_FFFF_FFFF_FFFF) as usize
-    } else if this_bits >> 48 == 0
-        && this_bits > 0x10000
-        && crate::buffer::header_is_owned(this_bits as usize)
-    {
-        // #10694: a raw word must be allocator-owned before the brand read.
-        this_bits as usize
-    } else {
+    if !this_jsv.is_pointer() {
         return None;
-    };
+    }
+    let raw = (this_bits & 0x0000_FFFF_FFFF_FFFF) as usize;
     if let Some(kind) = crate::typedarray_hook_slots::lookup_typed_array_kind(raw) {
         return Some(TypedArrayAccessorReceiver::Registered(
             raw as *const _,
@@ -935,6 +916,7 @@ fn install_typed_array_iterator_symbol(proto_obj: *mut ObjectHeader) {
     };
     crate::object::TYPED_ARRAY_INTRINSIC_PTR.store(ctor as i64, Ordering::Release);
     crate::object::TYPED_ARRAY_INTRINSIC_PROTO_PTR.store(proto as i64, Ordering::Release);
+    crate::object::typed_array_chain::cells::note_shared_prototype(proto as usize);
     // Built after the realm's `Array` (phase B of a two-phase realm, or a
     // reader that asks for the intrinsic on its own between the phases): its
     // `toString` is `Array.prototype.toString` from this moment, as the
@@ -995,8 +977,8 @@ pub(crate) fn typed_array_uint8_intrinsic_prototype_value() -> f64 {
 
 /// Shared typed native accessors keep exact declared receiver/body signatures.
 #[cfg(feature = "native-host-objects")]
-pub(crate) fn native_binary_accessors(
-) -> [(u32, &'static str, &'static crate::closure::JsFunctionInfo); 9] {
+pub(crate) fn native_binary_accessors()
+-> [(u32, &'static str, &'static crate::closure::JsFunctionInfo); 9] {
     const FLAGS: u32 =
         crate::closure::FN_BUILTIN | crate::closure::FN_NON_CONSTRUCTOR | crate::closure::FN_STRICT;
     [

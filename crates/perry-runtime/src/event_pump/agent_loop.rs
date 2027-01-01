@@ -43,6 +43,7 @@
 //! zero-event poll.
 
 use std::cell::{Cell, RefCell};
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::ThreadId;
@@ -219,7 +220,7 @@ pub struct LoopStats {
     /// routing — P1 net, P2 process, P3 JS timers and P4 pool together.
     ///
     /// NOT "net completions", which this comment used to claim and which an
-    /// instrument then quoted: `scripts/turnloop/server_ab.py` justified its
+    /// instrument then quoted: `scripts/bench/http_server_ab.py` justified its
     /// "turnloop really carried the I/O" check with those words, so a server
     /// that had declined its listener to hyper but armed a keep-alive deadline
     /// would still have shown a non-zero count and passed. Nonzero here means
@@ -242,7 +243,8 @@ pub(super) struct AgentLoop {
     /// and so teardown can clear the right route entry.
     agent: AgentId,
     profile: Profile,
-    driver: Loop,
+    /// Dropped by hand: its own drop waits for threads of the loop.
+    driver: ManuallyDrop<Loop>,
     completions: Completions,
     stats: LoopStats,
     /// This loop's half of its route's `in_turn` flag (see [`Route`]).
@@ -261,7 +263,7 @@ impl AgentLoop {
             id: NEXT_LOOP_ID.fetch_add(1, Ordering::Relaxed),
             agent,
             profile,
-            driver,
+            driver: ManuallyDrop::new(driver),
             completions: Completions::with_capacity(capacity),
             stats: LoopStats::default(),
             in_turn,
@@ -289,6 +291,9 @@ impl AgentLoop {
 
 impl Drop for AgentLoop {
     fn drop(&mut self) {
+        if crate::arena::thread_exit::windows_ends_process() {
+            return;
+        }
         // Thread exit is a teardown path too (unit-test threads, embedders),
         // and so is a profile upgrade, which drops this loop and installs a
         // replacement in the same slot. Clear the endpoint only if it is still
@@ -302,7 +307,10 @@ impl Drop for AgentLoop {
             route.notifier = None;
             route.poster = None;
         }
+        drop(routes);
         // `Loop::drop` closes the notifier, poster and native backend.
+        // SAFETY: the driver is dropped only here, and nothing uses it after.
+        unsafe { ManuallyDrop::drop(&mut self.driver) };
     }
 }
 
@@ -343,6 +351,9 @@ struct ClaimGuard {
 
 impl Drop for ClaimGuard {
     fn drop(&mut self) {
+        if crate::arena::thread_exit::windows_ends_process() {
+            return;
+        }
         // A parked owner cannot be dropping its own claim, so the flag can only
         // be false here; clearing it is belt-and-braces against a wake that
         // races the teardown and finds a stale `true` with no notifier.
@@ -483,6 +494,12 @@ fn dispatch_staged() {
         // a timeout scheduled beside it. The generated loop's poll holds it
         // for `run_close_phase`; every other turn delivers it here.
         if checkpoint && matches!(completion.result, turnloop::OpResult::Closed) {
+            // The end of the check phase delivers a socket's own, and has to
+            // know by then that it arrived.
+            if crate::turnloop_net::is_queued_close(&completion) {
+                route(completion);
+                continue;
+            }
             CLOSING.with(|closing| closing.borrow_mut().push(completion));
             continue;
         }
@@ -661,11 +678,7 @@ pub(crate) fn take_closed_completions<K: Eq + std::hash::Hash>(
             && !crate::turnloop_proc::owns(c.token)
             && !crate::turnloop_pool::owns(c.token)
             && !crate::turnloop_post::owns(c.token);
-        if net {
-            owner_of(c)
-        } else {
-            None
-        }
+        if net { owner_of(c) } else { None }
     };
     STAGED
         .with(|staged| take_with_retired(&mut staged.borrow_mut(), net_cell, select, retires_with))
@@ -952,13 +965,12 @@ pub(super) fn install_unrouted_for_test(profile: Profile) -> bool {
 pub(super) fn turn_for_test(budget: std::time::Duration) {
     AGENT_LOOP.with(|slot| {
         let mut slot = slot.borrow_mut();
-        if let Some(agent) = slot.as_mut() {
-            if let Ok(info) = agent
+        if let Some(agent) = slot.as_mut()
+            && let Ok(info) = agent
                 .driver
                 .turn(turnloop::Timeout::After(budget), &mut agent.completions)
-            {
-                agent.record(&info);
-            }
+        {
+            agent.record(&info);
         }
     });
     dispatch_staged();
@@ -1104,15 +1116,15 @@ fn park_turn(deadline: Instant) -> Park {
 /// another.
 fn note_timer_expiry(expired: Option<Handle>) {
     AGENT_LOOP.with(|slot| {
-        if let Ok(mut slot) = slot.try_borrow_mut() {
-            if let Some(agent) = slot.as_mut() {
-                agent.stats.timer_expiries += 1;
-                // A one-shot timer's expiry is terminal: its operation retired,
-                // so the handle can no longer be reset and must be closed
-                // before the next deadline is armed.
-                if let Some((handle, _)) = agent.timer.take_if(|(h, _)| Some(*h) == expired) {
-                    let _ = agent.driver.close(handle, TIMER_TOKEN);
-                }
+        if let Ok(mut slot) = slot.try_borrow_mut()
+            && let Some(agent) = slot.as_mut()
+        {
+            agent.stats.timer_expiries += 1;
+            // A one-shot timer's expiry is terminal: its operation retired,
+            // so the handle can no longer be reset and must be closed
+            // before the next deadline is armed.
+            if let Some((handle, _)) = agent.timer.take_if(|(h, _)| Some(*h) == expired) {
+                let _ = agent.driver.close(handle, TIMER_TOKEN);
             }
         }
     });
@@ -1252,10 +1264,10 @@ pub(super) fn issue_turn() {
         let Ok(mut slot) = slot.try_borrow_mut() else {
             return;
         };
-        if let Some(agent) = slot.as_mut() {
-            if let Ok(info) = agent.driver.turn(Timeout::Now, &mut agent.completions) {
-                agent.record(&info);
-            }
+        if let Some(agent) = slot.as_mut()
+            && let Ok(info) = agent.driver.turn(Timeout::Now, &mut agent.completions)
+        {
+            agent.record(&info);
         }
     });
 }
@@ -1556,9 +1568,9 @@ fn print_extra_stats() {
 
 fn print_stats(id: AgentId, stats: LoopStats) {
     // `agent=` is APPENDED, never inserted. Two instruments parse this line
-    // positionally — `scripts/turnloop/server_ab.py` matches the literal
+    // positionally — `scripts/bench/http_server_ab.py` matches the literal
     // prefix `[perry-loop] driver=turnloop` as its arm marker, and
-    // `scripts/turnloop_p0_loop_stats.py` has a regex anchored on
+    // `scripts/test/turnloop_loop_stats.py` has a regex anchored on
     // `driver=turnloop turns=… turn_errors=…` — so a new field in the middle
     // would make the A/B harness reject every sample as "wrong arm", which is
     // exactly the check that stops it comparing a tree against itself.
@@ -1593,7 +1605,7 @@ fn print_stats(id: AgentId, stats: LoopStats) {
     );
     // P4's own "the subject ran" line. `completions` above cannot distinguish a
     // socket P1 carried from a blocking job P4 carried, and a program that ran
-    // one bcrypt hash exits with every live count at zero — so the lifetime
+    // one key derivation exits with every live count at zero — so the lifetime
     // totals are what an A/B or an acceptance test reads to know the work
     // really left the JS thread. `refused` is separate on purpose: a refused
     // submission ran the caller's own fallback, so a nonzero value means the

@@ -396,7 +396,6 @@ const PROCESS_NAMESPACE_KEYS: &[&[u8]] = &[
     b"_stopProfilerIdleNotifier",
     b"_tickCallback",
     b"abort",
-    b"addListener",
     b"addUncaughtExceptionCaptureCallback",
     b"allowedNodeEnvironmentFlags",
     b"argv",
@@ -415,7 +414,6 @@ const PROCESS_NAMESPACE_KEYS: &[&[u8]] = &[
     b"dlopen",
     b"domain",
     b"env",
-    b"eventNames",
     b"execve",
     b"execArgv",
     b"execPath",
@@ -423,32 +421,21 @@ const PROCESS_NAMESPACE_KEYS: &[&[u8]] = &[
     b"finalization",
     b"getActiveResourcesInfo",
     b"getBuiltinModule",
-    b"getMaxListeners",
     b"hrtime",
     b"kill",
-    b"listenerCount",
-    b"listeners",
+    b"loadEnvFile",
     b"memoryUsage",
     b"moduleLoadList",
     b"nextTick",
-    b"off",
-    b"on",
-    b"once",
     b"openStdin",
     b"pid",
     b"platform",
     b"ppid",
-    b"prependListener",
-    b"prependOnceListener",
-    b"rawListeners",
     b"ref",
     b"release",
-    b"removeAllListeners",
-    b"removeListener",
     b"report",
     b"resourceUsage",
     b"reallyExit",
-    b"setMaxListeners",
     b"setSourceMapsEnabled",
     b"send",
     b"sourceMapsEnabled",
@@ -516,6 +503,7 @@ const PROCESS_DEFAULT_KEYS: &[&[u8]] = &[
     b"disconnect",
     b"dlopen",
     b"domain",
+    b"emit",
     b"env",
     b"eventNames",
     b"execve",
@@ -532,6 +520,7 @@ const PROCESS_DEFAULT_KEYS: &[&[u8]] = &[
     b"kill",
     b"listenerCount",
     b"listeners",
+    b"loadEnvFile",
     b"memoryUsage",
     b"moduleLoadList",
     b"nextTick",
@@ -815,6 +804,9 @@ const URL_NAMESPACE_KEYS: &[&[u8]] = &[
 ];
 
 const UTIL_DEFAULT_KEYS: &[&[u8]] = &[
+    b"_errnoException",
+    b"_exceptionWithHostPort",
+    b"_extend",
     b"aborted",
     b"callbackify",
     b"convertProcessSignalToExitCode",
@@ -838,9 +830,12 @@ const UTIL_DEFAULT_KEYS: &[&[u8]] = &[
     b"toUSVString",
     b"setTraceSigInt",
     b"types",
+    b"parseEnv",
     b"parseArgs",
     b"TextDecoder",
     b"TextEncoder",
+    b"MIMEType",
+    b"MIMEParams",
     b"transferableAbortController",
     b"transferableAbortSignal",
 ];
@@ -873,6 +868,7 @@ const UTIL_NAMESPACE_KEYS: &[&[u8]] = &[
     b"toUSVString",
     b"setTraceSigInt",
     b"types",
+    b"parseEnv",
     b"parseArgs",
     b"MIMEParams",
     b"MIMEType",
@@ -1058,76 +1054,6 @@ fn deprecated_constants_namespace_keys() -> &'static [&'static [u8]] {
             v
         })
         .as_slice()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        deprecated_constants_keys, node_constants_table_keys, readonly_constant_enumerability,
-    };
-
-    #[test]
-    fn node_constants_tables_keep_only_keys_their_value_tables_answer() {
-        let fs = node_constants_table_keys("fs.constants").unwrap();
-        assert_eq!(
-            &fs[..3],
-            &[
-                &b"UV_FS_SYMLINK_DIR"[..],
-                b"UV_FS_SYMLINK_JUNCTION",
-                b"O_RDONLY"
-            ]
-        );
-        assert!(fs.contains(&&b"UV_FS_O_TEMPORARY"[..]));
-        assert_eq!(
-            fs.contains(&&b"O_SYMLINK"[..]),
-            cfg!(any(target_os = "macos", target_os = "ios"))
-        );
-        assert_eq!(fs.contains(&&b"O_DIRECT"[..]), cfg!(target_os = "linux"));
-        let signals = node_constants_table_keys("os.constants.signals").unwrap();
-        assert_eq!(
-            signals.contains(&&b"SIGINFO"[..]),
-            cfg!(target_os = "macos")
-        );
-        assert!(!signals.contains(&&b"SIGUNUSED"[..]));
-        for module in [
-            "fs.constants",
-            "os.constants.errno",
-            "os.constants.priority",
-        ] {
-            let keys = node_constants_table_keys(module).unwrap();
-            assert!(
-                !keys.is_empty() && !keys.contains(&&b"__module__"[..]),
-                "{module}"
-            );
-            for key in keys {
-                let key = std::str::from_utf8(key).unwrap();
-                assert_eq!(
-                    readonly_constant_enumerability(module, key),
-                    Some(true),
-                    "{module}.{key}"
-                );
-            }
-        }
-        assert_eq!(
-            readonly_constant_enumerability("os.constants", "UV_UDP_REUSEADDR"),
-            Some(true)
-        );
-        assert_eq!(
-            readonly_constant_enumerability("os.constants", "signals"),
-            None
-        );
-    }
-
-    #[test]
-    fn rtld_deepbind_key_is_platform_gated() {
-        let has_rtld_deepbind = deprecated_constants_keys()
-            .iter()
-            .any(|key| *key == b"RTLD_DEEPBIND");
-        assert_eq!(
-            has_rtld_deepbind,
-            cfg!(all(target_os = "linux", target_env = "gnu"))
-        );
-    }
 }
 
 // Node 26.5.1 enumerable exports; deprecated top-level constants are
@@ -1445,6 +1371,16 @@ pub(super) fn installed_enumerable_keys(module_name: &str) -> Option<&'static [&
             b"constants",
             b"default",
         ]),
+        // The CommonJS exports object has no `default` of its own.
+        "sqlite.default" => Some(&[
+            b"Database",
+            b"DatabaseSync",
+            b"Session",
+            b"Statement",
+            b"StatementSync",
+            b"backup",
+            b"constants",
+        ]),
         "sqlite.constants" => Some(SQLITE_CONSTANTS_KEYS),
         // #9599: the opt-in globalThis.Bun object and `import * as bun from
         // "bun"` share this one enumerable native-module surface.
@@ -1504,7 +1440,16 @@ pub(super) fn installed_enumerable_keys(module_name: &str) -> Option<&'static [&
             b"viewSource",
             b"read",
         ]),
-        "ffi" | "ffi.default" => Some(&[
+        "ffi" => Some(&[
+            b"dlopen",
+            b"getRawPointer",
+            b"toArrayBuffer",
+            b"toBuffer",
+            b"toString",
+            b"suffix",
+            b"default",
+        ]),
+        "ffi.default" => Some(&[
             b"dlopen",
             b"getRawPointer",
             b"toArrayBuffer",
@@ -1606,25 +1551,27 @@ pub(super) fn installed_enumerable_keys(module_name: &str) -> Option<&'static [&
             b"setDefaultAutoSelectFamilyAttemptTimeout",
         ]),
         "http" | "http.default" => Some(&[
+            b"_connectionListener",
             b"METHODS",
             b"STATUS_CODES",
-            b"createServer",
-            b"Server",
+            b"Agent",
+            b"ClientRequest",
             b"IncomingMessage",
             b"OutgoingMessage",
+            b"Server",
             b"ServerResponse",
-            b"ClientRequest",
-            b"Agent",
-            b"WebSocket",
-            b"_connectionListener",
-            b"get",
-            b"request",
-            b"maxHeaderSize",
-            b"globalAgent",
+            b"createServer",
             b"validateHeaderName",
             b"validateHeaderValue",
+            b"get",
+            b"request",
             b"setMaxIdleHTTPParsers",
             b"setGlobalProxyFromEnv",
+            b"maxHeaderSize",
+            b"globalAgent",
+            b"WebSocket",
+            b"CloseEvent",
+            b"MessageEvent",
         ]),
         "https" => Some(&[
             b"Agent",
@@ -1651,6 +1598,7 @@ pub(super) fn installed_enumerable_keys(module_name: &str) -> Option<&'static [&
             b"getHeapStatistics",
             b"getHeapSpaceStatistics",
             b"getHeapCodeStatistics",
+            b"getCppHeapStatistics",
             b"setFlagsFromString",
             b"Serializer",
             b"Deserializer",
@@ -1662,9 +1610,12 @@ pub(super) fn installed_enumerable_keys(module_name: &str) -> Option<&'static [&
             b"serialize",
             b"writeHeapSnapshot",
             b"promiseHooks",
+            b"queryObjects",
             b"startupSnapshot",
             b"setHeapSnapshotNearHeapLimit",
             b"GCProfiler",
+            b"isStringOneByteRepresentation",
+            b"startCpuProfile",
         ]),
         "perf_hooks" => Some(&[
             b"Performance",
@@ -1753,6 +1704,17 @@ pub(super) fn installed_enumerable_keys(module_name: &str) -> Option<&'static [&
             VM_NAMESPACE_KEYS
         }),
         "timers/promises" => Some(&[b"setTimeout", b"setImmediate", b"setInterval", b"scheduler"]),
+        "readline" => Some(&[
+            b"Interface",
+            b"clearLine",
+            b"clearScreenDown",
+            b"createInterface",
+            b"cursorTo",
+            b"emitKeypressEvents",
+            b"moveCursor",
+            b"promises",
+        ]),
+        "string_decoder" => Some(&[b"StringDecoder"]),
         "readline/promises" => Some(&[b"Interface", b"Readline", b"createInterface"]),
         "wasi" => Some(&[b"WASI", b"default"]),
         "wasi.default" => Some(&[b"WASI"]),
@@ -1828,4 +1790,80 @@ pub(super) fn installed_has_enumerable_key(module_name: &str, key: &str) -> bool
         return crate::process::process_permission_enabled();
     }
     native_module_enumerable_keys(module_name).is_some_and(|keys| keys.contains(&key.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        deprecated_constants_keys, node_constants_table_keys, readonly_constant_enumerability,
+    };
+
+    #[test]
+    fn node_constants_tables_keep_only_keys_their_value_tables_answer() {
+        let fs = node_constants_table_keys("fs.constants").unwrap();
+        assert_eq!(
+            &fs[..3],
+            &[
+                &b"UV_FS_SYMLINK_DIR"[..],
+                b"UV_FS_SYMLINK_JUNCTION",
+                b"O_RDONLY"
+            ]
+        );
+        assert!(fs.contains(&&b"UV_FS_O_TEMPORARY"[..]));
+        assert_eq!(
+            fs.contains(&&b"O_SYMLINK"[..]),
+            cfg!(any(target_os = "macos", target_os = "ios"))
+        );
+        assert_eq!(
+            fs.contains(&&b"O_DIRECT"[..]),
+            cfg!(any(target_os = "linux", windows))
+        );
+        for unix_only in [&b"O_NOFOLLOW"[..], b"S_IFSOCK", b"S_IRWXU", b"S_IXUSR"] {
+            assert_eq!(fs.contains(&unix_only), !cfg!(windows));
+        }
+        let signals = node_constants_table_keys("os.constants.signals").unwrap();
+        assert_eq!(
+            signals.contains(&&b"SIGINFO"[..]),
+            cfg!(target_os = "macos")
+        );
+        assert!(!signals.contains(&&b"SIGUNUSED"[..]));
+        for module in [
+            "fs.constants",
+            "os.constants.errno",
+            "os.constants.priority",
+        ] {
+            let keys = node_constants_table_keys(module).unwrap();
+            assert!(
+                !keys.is_empty() && !keys.contains(&&b"__module__"[..]),
+                "{module}"
+            );
+            for key in keys {
+                let key = std::str::from_utf8(key).unwrap();
+                assert_eq!(
+                    readonly_constant_enumerability(module, key),
+                    Some(true),
+                    "{module}.{key}"
+                );
+            }
+        }
+        assert_eq!(
+            readonly_constant_enumerability("os.constants", "UV_UDP_REUSEADDR"),
+            Some(true)
+        );
+        assert_eq!(
+            readonly_constant_enumerability("os.constants", "signals"),
+            None
+        );
+    }
+
+    #[test]
+    fn rtld_deepbind_key_is_platform_gated() {
+        let has_rtld_deepbind = deprecated_constants_keys()
+            .iter()
+            .any(|key| *key == b"RTLD_DEEPBIND");
+        assert_eq!(
+            has_rtld_deepbind,
+            cfg!(all(target_os = "linux", target_env = "gnu"))
+        );
+    }
 }

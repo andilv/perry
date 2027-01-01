@@ -5,9 +5,9 @@
 //! bailout. Calls retain their order, physical nonleaf frames and stack checks.
 //! A proven effect-free, frameless base entry can be substituted at a call;
 //! the original caller-side stack check still precedes that call decision.
-use crate::types::{DOUBLE, I1, I32, I64, I8, PTR, VOID};
+use crate::types::{DOUBLE, I1, I8, I32, I64, PTR, VOID};
 use crate::{
-    expr::{lower_expr, FnCtx},
+    expr::{FnCtx, lower_expr},
     function::LlFunction,
     module::LlModule,
 };
@@ -94,8 +94,7 @@ fn stmts_ok(body: &[Stmt], f: &Function, recursive: &mut bool) -> Option<bool> {
     Some(returns)
 }
 pub(super) fn eligible(f: &Function, target: &str) -> bool {
-    if !super::spec_abi::spec_preserve_none_enabled()
-        || !super::spec_abi::preserve_none_target_ok(target)
+    if !super::spec_abi::preserve_none_target_ok(target)
         || !crate::expr::agent_ptr::executable_tls(target)
         || f.params.is_empty()
         || !f.captures.is_empty()
@@ -175,12 +174,12 @@ impl Lowerer<'_> {
             } => {
                 let a = self.expr(left);
                 let b = self.expr(right);
-                let v = match op {
+
+                match op {
                     BinaryOp::Add => self.block().add(I32, &a, &b),
                     BinaryOp::Sub => self.block().sub(I32, &a, &b),
                     _ => unreachable!(),
-                };
-                v
+                }
             }
             Expr::Compare {
                 op, left, right, ..
@@ -300,9 +299,7 @@ pub(super) fn emit(
 ) {
     let symbol = name(body);
     llmod.declare_function("llvm.assume", VOID, &[I1]);
-    if super::spec_abi::spec_preserve_none_enabled()
-        && super::spec_abi::preserve_none_target_ok(&llmod.target_triple)
-    {
+    if super::spec_abi::preserve_none_target_ok(&llmod.target_triple) {
         // Use the existing compiler-owned convention set for definitions,
         // declarations and calls; no additional dispatch state is introduced.
         llmod.set_preserve_none_fns([symbol.clone()]);
@@ -315,7 +312,8 @@ pub(super) fn emit(
     let params: Vec<_> = f
         .params
         .iter()
-        .map(|p| (I32, format!("%i{}", p.id)))
+        .enumerate()
+        .map(|(i, _)| (I32, format!("%i{i}")))
         .collect();
     let values = f
         .params

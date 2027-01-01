@@ -4,9 +4,9 @@ use crate::object::ObjectHeader;
 use crate::regex::perex_dispatch as dispatch;
 use crate::regex::perex_memory::MemoryBudget;
 use crate::regex::perex_runtime::EngineError;
-use crate::regex::{perex_api as api, RegExpHeader};
+use crate::regex::{RegExpHeader, perex_api as api};
 use crate::string::StringHeader;
-use crate::value::{js_nanbox_pointer, js_nanbox_string, TAG_NULL, TAG_UNDEFINED};
+use crate::value::{TAG_NULL, TAG_UNDEFINED, js_nanbox_pointer, js_nanbox_string};
 use perex::Budget;
 
 thread_local! { static ORDER: Cell<u32> = const { Cell::new(0) }; }
@@ -269,7 +269,6 @@ fn perex_dispatch_getter_and_callback_reacquire_original_input_after_gc() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     super::perex_public::register_host_roots();
     let scope = RuntimeHandleScope::new();
     let receiver = object(&scope);
@@ -294,7 +293,10 @@ fn perex_dispatch_getter_and_callback_reacquire_original_input_after_gc() {
     .object();
     assert_eq!(result.to_bits(), receiver.get_nanbox_f64().to_bits());
     assert_eq!(RuntimeHandleScope::active_len_for_tests(), roots);
-    assert_ne!(handle_address::<StringHeader>(&input), before);
+    assert!(
+        crate::gc::kept_in_place(handle_address::<StringHeader>(&input), before),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
     assert_eq!(
         api::finish(dispatch::get(&receiver, b"seen")).to_bits(),
         handle_string_value(&input).to_bits()
@@ -306,7 +308,6 @@ fn perex_dispatch_actual_throws_restore_this_roots_and_accounting() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     super::perex_public::register_host_roots();
     for (mode, expected) in [(0, 843.0), (1, 844.0), (2, 843.0)] {
         let scope = RuntimeHandleScope::new();
@@ -341,7 +342,10 @@ fn perex_dispatch_actual_throws_restore_this_roots_and_accounting() {
                 }))
             });
         assert_eq!(result.unwrap_err(), expected);
-        assert_ne!(handle_address::<StringHeader>(&input), before);
+        assert!(
+            crate::gc::kept_in_place(handle_address::<StringHeader>(&input), before),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
+        );
         assert_eq!(RuntimeHandleScope::active_len_for_tests(), roots);
         assert_eq!(external_side_live_bytes(), live);
     }
@@ -379,16 +383,18 @@ fn perex_dispatch_validates_override_results_and_keeps_one_work_allowance() {
     let memory = MemoryBudget::new(api::SCRATCH_BYTES);
     let mut budget = Budget::new(3);
     for expected in [2, 1, 0] {
-        assert!(api::finish(dispatch::execute(
-            &receiver,
-            &input,
-            false,
-            &mut budget,
-            &memory,
-            &mut crate::regex::perex_runtime::poll,
-            None,
-        ))
-        .is_some());
+        assert!(
+            api::finish(dispatch::execute(
+                &receiver,
+                &input,
+                false,
+                &mut budget,
+                &memory,
+                &mut crate::regex::perex_runtime::poll,
+                None,
+            ))
+            .is_some()
+        );
         assert_eq!(budget.remaining(), expected);
     }
     assert!(matches!(
@@ -412,7 +418,6 @@ fn perex_dispatch_callable_proxy_keeps_receiver_and_noncallable_proxy_falls_back
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     super::perex_public::register_host_roots();
     let scope = RuntimeHandleScope::new();
     let receiver = object(&scope);
@@ -431,7 +436,10 @@ fn perex_dispatch_callable_proxy_keeps_receiver_and_noncallable_proxy_falls_back
     assert!(api::finish(input.with_const_ptr(|input| {
         dispatch::test_string(receiver.get_nanbox_f64(), input)
     })));
-    assert_ne!(handle_address::<StringHeader>(&input), before);
+    assert!(
+        crate::gc::kept_in_place(handle_address::<StringHeader>(&input), before),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
     assert_eq!(
         api::finish(dispatch::get(&receiver, b"seen")).to_bits(),
         handle_string_value(&input).to_bits()
@@ -460,7 +468,6 @@ fn perex_dispatch_proxy_apply_getter_and_nested_trap_survive_movement() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     super::perex_public::register_host_roots();
     for nested_trap in [false, true] {
         let scope = RuntimeHandleScope::new();
@@ -495,7 +502,10 @@ fn perex_dispatch_proxy_apply_getter_and_nested_trap_survive_movement() {
         assert!(api::finish(input.with_const_ptr(|input| {
             dispatch::test_string(receiver.get_nanbox_f64(), input)
         })));
-        assert_ne!(handle_address::<StringHeader>(&input), before);
+        assert!(
+            crate::gc::kept_in_place(handle_address::<StringHeader>(&input), before),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
+        );
         assert_eq!(
             api::finish(dispatch::get(&receiver, b"seen")).to_bits(),
             handle_string_value(&input).to_bits()
@@ -571,7 +581,6 @@ fn perex_boxed_heap_string_test_roots_input_across_collecting_exec_getter() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     super::perex_public::register_host_roots();
     let scope = RuntimeHandleScope::new();
     let receiver = object(&scope);
@@ -589,7 +598,10 @@ fn perex_boxed_heap_string_test_roots_input_across_collecting_exec_getter() {
         handle_string_value(&input),
     )));
     assert_eq!(RuntimeHandleScope::active_len_for_tests(), roots);
-    assert_ne!(handle_address::<StringHeader>(&input), before);
+    assert!(
+        crate::gc::kept_in_place(handle_address::<StringHeader>(&input), before),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
     assert_eq!(
         api::finish(dispatch::get(&receiver, b"seen")).to_bits(),
         handle_string_value(&input).to_bits()
@@ -601,7 +613,6 @@ fn perex_boxed_short_string_test_roots_materialization_across_collecting_exec_ge
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     super::perex_public::register_host_roots();
     let scope = RuntimeHandleScope::new();
     let receiver = object(&scope);

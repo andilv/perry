@@ -160,11 +160,7 @@ fn begin_read(wrapper: f64, capacity: f64) -> f64 {
         fail("Async value already has a pending read");
     }
     let capacity = if JSValue::from_bits(capacity.to_bits()).is_undefined() {
-        if stream {
-            4096.0
-        } else {
-            1.0
-        }
+        if stream { 4096.0 } else { 1.0 }
     } else {
         capacity
     };
@@ -246,11 +242,11 @@ pub(super) fn pending_read_live(wrapper: f64) -> bool {
 }
 
 pub(super) fn transferred(wrapper: f64) {
-    if let Some(state) = fields(wrapper) {
-        if get(state, STATE) == OPEN {
-            set(state, STATE, CLOSED);
-            cleanup::unregister(get(state, OWNER), wrapper);
-        }
+    if let Some(state) = fields(wrapper)
+        && get(state, STATE) == OPEN
+    {
+        set(state, STATE, CLOSED);
+        cleanup::unregister(get(state, OWNER), wrapper);
     }
 }
 

@@ -184,10 +184,7 @@ pub(in crate::builtins) fn site_slice_arr(m: &mut Model, call: CallId) -> Tok {
 /// `PERRY_FACTS_SLICE_BIRTHS=0` (`off`, `false`): a `slice` result is no
 /// plain Array (`site_slice_arr`).
 pub(crate) fn slice_births_enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_FACTS_SLICE_BIRTHS").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    perry_hir::fact_flags::switch_on("PERRY_FACTS_SLICE_BIRTHS")
 }
 
 /// The Array `new Array(...)` or `Array(...)` births (`BuiltinNs::Array`):
@@ -224,19 +221,53 @@ pub(crate) fn site_tmpl_born(
     m.site_tok(tm, ctx)
 }
 
-/// Array literal allocated by a realm declaration. Several literal expressions
-/// in one native call have distinct source locations and allocation templates.
+/// Array literal allocated by a realm declaration: `entry` is the
+/// declaration's full name (`Headers.prototype.entries`; the realm refuses a
+/// second one), `number` tells its literals apart. Two declarations one call
+/// may run have a template each, whatever numbers their literals have.
 pub(in crate::builtins) fn declared_array(
     m: &mut Model,
     call: CallId,
     entry: &'static str,
-    offset: usize,
+    number: usize,
     len: usize,
 ) -> Tok {
     let site = m.calls[call as usize].site;
-    let tm = site_template(m, site, "Array", true, false, Some((entry, offset)));
+    let tm = site_template(m, site, "Array", true, false, Some((entry, number)));
     m.ordinary_arrays.insert(tm);
     m.arr_birth_len.insert(tm, len as i64);
+    let ctx = m.birth_ctx(call);
+    m.site_tok(tm, ctx)
+}
+
+/// One of the several objects of kind `what` a builtin's one call makes
+/// beside its result: part `part` of the operation that makes it, a template
+/// of its own per (site, part).
+pub(in crate::builtins) fn site_part(
+    m: &mut Model,
+    call: CallId,
+    what: &'static str,
+    hole_free: bool,
+    part: (&'static str, usize),
+) -> Tok {
+    let site = m.calls[call as usize].site;
+    let tm = site_template(m, site, what, hole_free, false, Some(part));
+    let ctx = m.birth_ctx(call);
+    m.site_tok(tm, ctx)
+}
+
+/// The array `slice` or `concat` makes at `call` when it keeps positions
+/// (`solve/index_copy.rs`): a template of its own beside what any other
+/// method makes at the site (a computed name), so only the copy fills it.
+pub(in crate::builtins) fn site_index_copy(
+    m: &mut Model,
+    call: CallId,
+    dense: bool,
+    plain: bool,
+) -> Tok {
+    let site = m.calls[call as usize].site;
+    let what = if dense { "DenseArray" } else { "Array" };
+    let tm = site_template(m, site, what, dense, plain, Some(("index-copy", 0)));
     let ctx = m.birth_ctx(call);
     m.site_tok(tm, ctx)
 }
@@ -250,11 +281,6 @@ fn site_template(
     plain: bool,
     literal: Option<(&'static str, usize)>,
 ) -> TmplId {
-    let site = if m.finite_fallback {
-        m.fallback_origin(site)
-    } else {
-        site
-    };
     let key = (site, what, plain, literal);
     if let Some(&t) = m.site_tmpls.get(&key) {
         return m.tmpl_of(t).expect("site template");
@@ -318,20 +344,23 @@ fn site_template(
 
 /// ToObject(`v`) (ECMA-262 7.1.18) into a new node (`to_object_into`),
 /// its wrapper objects born at `call` (one per primitive kind, as
-/// `method_on_prim` names them).
+/// `method_on_prim` names them). One node per (`v`, wrapper tokens)
+/// (`Model::to_objects`): a body that runs once per receiver of its call
+/// reads the same conversion each time.
 pub(crate) fn to_object(m: &mut Model, v: NodeId, call: CallId) -> NodeId {
-    let mut ws = [(0 as Tok, 0 as NodeId); 4];
-    for (i, what) in ["BoxedNumber", "BoxedString", "BoxedBoolean", "Object(prim)"]
-        .into_iter()
-        .enumerate()
-    {
-        let t = site_tmpl(m, call, what);
+    let ts = ["BoxedNumber", "BoxedString", "BoxedBoolean", "Object(prim)"]
+        .map(|what| site_tmpl(m, call, what));
+    if let Some(&to) = m.to_objects.get(&(v, ts)) {
+        return to;
+    }
+    let ws = ts.map(|t| {
         let w = m.node_l("to-object-wrapper");
         m.add_tok(w, t);
-        ws[i] = (t, w);
-    }
+        (t, w)
+    });
     let to = m.node_l("to-object");
     to_object_into(m, v, ws, to);
+    m.to_objects.insert((v, ts), to);
     to
 }
 
@@ -340,7 +369,9 @@ pub(crate) fn to_object(m: &mut Model, v: NodeId, call: CallId) -> NodeId {
 /// ordinary object (`OrdinaryObjectCreate(%Object.prototype%)`, the
 /// `Object()` template); for any other value ToObject(value) (7.1.18): the
 /// object itself, or a wrapper of the primitive's kind (`to_object`). With
-/// spread arguments the first argument is not one node: `None`.
+/// spread arguments the first argument is not one node: `None`. The
+/// receiver is not read: every run of the call after the first states the
+/// same result (`Model::object_ctors`).
 pub(crate) fn object_ctor_result(m: &mut Model, call: CallId) -> Option<()> {
     let c = m.calls[call as usize].clone();
     if !c.spread.is_empty() {
@@ -352,6 +383,9 @@ pub(crate) fn object_ctor_result(m: &mut Model, call: CallId) -> Option<()> {
         return Some(());
     };
     let to = to_object(m, v, call);
+    if !m.object_ctors.insert((call, ordinary, to)) {
+        return Some(());
+    }
     m.edge(to, c.ret);
     let o = m.node_l("object-ctor-ordinary");
     m.add_tok(o, ordinary);

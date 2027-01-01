@@ -32,13 +32,13 @@
 //! LLVM's AArch64 **ELF** frame lowering puts the `x29,x30` pair *below* the
 //! other callee-saved registers, so the frame record sits in the MIDDLE of the
 //! frame and `x29 - body_sp` is small; Mach-O puts it at the TOP. Measured on
-//! `benchmarks/gc_ratchet/probes/01_nursery_churn.ts`, the anon-shape
+//! `benchmarks/gates/gc_ratchet/probes/01_nursery_churn.ts`, the anon-shape
 //! constructor: ELF `sub sp,sp,#96 / stp x29,x30,[sp,#40] / add x29,sp,#40`,
 //! Mach-O `sub sp,sp,#112 / stp x29,x30,[sp,#96] / add x29,sp,#96`. Both are
 //! exercised here on whichever host runs the suite, since the walkers care
 //! about the layout and not about the object format that motivated it.
 
-use super::{fp_chain, unwind, ResolvedRoot, StackMapIndex, DWARF_REG_SP_AARCH64};
+use super::{DWARF_REG_SP_AARCH64, ResolvedRoot, StackMapIndex, fp_chain, unwind};
 
 /// Written into the slot the synthetic record names, and required to be there
 /// when a walker resolves it. Not a round number: a walker that lands on

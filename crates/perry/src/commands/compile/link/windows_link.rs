@@ -1,7 +1,7 @@
 //! Windows-specific link helpers for the Win32 link step (`is_windows`
 //! branch of `build_and_run_link`). Holds the system-library link line and the
 //! comctl32 v6 application-manifest embed. Extracted from `link/mod.rs` to keep
-//! that file under the 2000-line CI gate (`scripts/check_file_size.sh`).
+//! that file under the 2000-line CI gate (`scripts/check/check_file_size.sh`).
 //!
 //! Compiled Windows UI apps bound comctl32 v5 because Perry embedded no
 //! application manifest into the linked `.exe`, so every common control
@@ -11,7 +11,12 @@
 //! visual styles (the Fluent look) on Windows 10/11. See issue #4681 /
 //! discussion #3486.
 
-use std::path::Path;
+use super::{
+    find_lld_link, find_msvc_lib_paths, find_msvc_link_exe, find_perry_windows_sdk,
+    is_native_windows_target,
+};
+use anyhow::{Result, anyhow};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[cfg(target_os = "windows")]
@@ -22,6 +27,80 @@ use super::super::library_search::find_windows_sdk_mt_dir;
 /// so common controls render with visual styles instead of the unthemed
 /// classic style, plus an `asInvoker` execution level.
 pub(crate) const WINDOWS_APP_MANIFEST: &str = include_str!("windows_app.manifest");
+
+/// The linker for a Windows target. Two are supported:
+///   Lightweight: lld-link (from LLVM) + xwin'd sysroot (from `perry setup windows`)
+///   MSVC:        link.exe + Visual Studio's VCTools + Windows SDK
+///
+/// Precedence on native Windows:
+///   1. PERRY_LLD_LINK env var (explicit override — always wins)
+///   2. xwin'd sysroot present at %LOCALAPPDATA%\perry\windows-sdk → lld-link
+///      (if user ran `perry setup windows`, they've opted into this path)
+///   3. vswhere finds VCTools-enabled VS install → MSVC link.exe
+///   4. Bail with two-option install hint
+pub(crate) fn find_linker(target: Option<&str>, is_cross_windows: bool) -> Result<PathBuf> {
+    Ok(if let Ok(lld) = std::env::var("PERRY_LLD_LINK") {
+        PathBuf::from(lld)
+    } else if !is_cross_windows && find_perry_windows_sdk().is_some() {
+        // User ran `perry setup windows`. Use LLVM's lld-link.
+        match find_lld_link() {
+            Some(p) => p,
+            None => {
+                return Err(anyhow!(
+                    "`perry setup windows` has populated a Windows SDK at {} but \
+                     LLVM's lld-link.exe is missing. Install LLVM via:\n\
+                     \x20  winget install LLVM.LLVM\n\
+                     then open a new terminal and retry.",
+                    find_perry_windows_sdk().unwrap().display()
+                ));
+            }
+        }
+    } else if let Some(path) = find_msvc_link_exe(target) {
+        path
+    } else if is_cross_windows {
+        eprintln!(
+            "Warning: lld-link not found for cross-compilation. Install: rustup component add llvm-tools"
+        );
+        PathBuf::from("link.exe")
+    } else {
+        // Native Windows: neither MSVC (via vswhere) nor the xwin'd sysroot
+        // is present. Fail fast with both install paths — matches the
+        // `find_clang` context pattern in perry-codegen/src/linker.rs.
+        return Err(anyhow!(
+            "No Windows linker toolchain found. Perry needs either MSVC link.exe + \
+             Windows SDK, or LLVM's lld-link + the xwin'd sysroot from `perry setup \
+             windows`. Pick whichever is lighter for you:\n\
+             \n\
+             \x20  A) Lightweight (LLVM + xwin, ~1.5 GB, no Visual Studio needed):\n\
+             \x20       winget install LLVM.LLVM\n\
+             \x20       perry setup windows\n\
+             \n\
+             \x20  B) MSVC (Visual Studio Build Tools + C++ workload, ~8 GB):\n\
+             \x20       Visual Studio Installer → Modify → \"Desktop development with C++\"\n\
+             \x20       or: winget install Microsoft.VisualStudio.2022.BuildTools --override \
+             \"--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended\"\n\
+             \n\
+             Then open a new terminal and retry. Run `perry doctor` to verify."
+        ));
+    })
+}
+
+/// Tells the linker where the libraries of C and of Windows are.
+///
+/// A developer shell's LIB points at the host architecture. Always
+/// replace it for cross-architecture Windows targets; otherwise an x64
+/// prompt silently feeds x64 import libraries to an ARM64 link.
+pub(crate) fn set_library_paths(cmd: &mut Command, target: Option<&str>, is_cross_windows: bool) {
+    if std::env::var("LIB").is_err() || !is_native_windows_target(target) {
+        if let Some(lib_paths) = find_msvc_lib_paths(target) {
+            cmd.env("LIB", lib_paths);
+        } else if is_cross_windows {
+            eprintln!(
+                "Warning: No Windows SDK library paths found. Set PERRY_WINDOWS_SYSROOT to your xwin sysroot."
+            );
+        }
+    }
+}
 
 /// Append the Windows system import libraries the runtime/UI/stdlib link
 /// against: the Win32 GUI + shell stack, the MSVC dynamic CRT, and the extra
@@ -89,31 +168,6 @@ pub(super) fn add_system_libs(cmd: &mut Command, target: Option<&str>) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn windows_ui_system_imports_survive_the_staticlib_boundary() {
-        let mut command = Command::new("link.exe");
-        add_system_libs(&mut command, Some("windows-aarch64"));
-        let args: Vec<_> = command
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        assert!(args.iter().any(|arg| arg == "shlwapi.lib"));
-        assert!(args.iter().any(|arg| arg == "winhttp.lib"));
-        assert!(args.iter().any(|arg| arg == "uxtheme.lib"));
-        assert!(args.iter().any(|arg| arg == "winspool.lib"));
-        assert!(args.iter().any(|arg| arg == "rpcrt4.lib"));
-        assert!(args.iter().any(|arg| arg == "libvcruntime.lib"));
-
-        let mut x64_command = Command::new("link.exe");
-        add_system_libs(&mut x64_command, Some("windows-x86_64"));
-        assert!(!x64_command.get_args().any(|arg| arg == "libvcruntime.lib"));
-    }
-}
-
 /// Embed the comctl32 v6 application manifest into a UI executable so common
 /// controls render with visual styles (Fluent look) instead of the unthemed
 /// Win95/classic style. Without the side-by-side
@@ -150,10 +204,8 @@ pub(crate) fn embed_app_manifest(cmd: &mut Command, needs_ui: bool) {
         );
         return;
     }
-    let manifest_path = std::env::temp_dir().join(format!(
-        "perry_app_manifest_{}.manifest",
-        std::process::id()
-    ));
+    let manifest_path =
+        super::super::strip_dedup::strip_tmp_base().join("perry_app_manifest.manifest");
     match std::fs::write(&manifest_path, WINDOWS_APP_MANIFEST) {
         Ok(()) => {
             cmd.arg("/MANIFEST:EMBED")
@@ -215,4 +267,29 @@ fn ensure_mt_exe_reachable(cmd: &mut Command) -> bool {
 #[cfg(not(target_os = "windows"))]
 fn ensure_mt_exe_reachable(_cmd: &mut Command) -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_ui_system_imports_survive_the_staticlib_boundary() {
+        let mut command = Command::new("link.exe");
+        add_system_libs(&mut command, Some("windows-aarch64"));
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|arg| arg == "shlwapi.lib"));
+        assert!(args.iter().any(|arg| arg == "winhttp.lib"));
+        assert!(args.iter().any(|arg| arg == "uxtheme.lib"));
+        assert!(args.iter().any(|arg| arg == "winspool.lib"));
+        assert!(args.iter().any(|arg| arg == "rpcrt4.lib"));
+        assert!(args.iter().any(|arg| arg == "libvcruntime.lib"));
+
+        let mut x64_command = Command::new("link.exe");
+        add_system_libs(&mut x64_command, Some("windows-x86_64"));
+        assert!(!x64_command.get_args().any(|arg| arg == "libvcruntime.lib"));
+    }
 }

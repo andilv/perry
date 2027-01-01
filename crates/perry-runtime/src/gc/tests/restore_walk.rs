@@ -1,7 +1,7 @@
 //! The coverage restore walks an old parent's in-body slots only on the
 //! pre-clear dirty pages (`gc::restore_walk`).
 use super::super::restore_walk::{
-    parse_restore_walk, visit_old_parent_owed_slots, RestoreWalk, RestoreWalkTestGuard,
+    RestoreWalk, RestoreWalkTestGuard, parse_restore_walk, visit_old_parent_owed_slots,
 };
 use super::super::*;
 use super::support::*;
@@ -47,7 +47,7 @@ fn the_bounded_walk_visits_only_slots_on_dirty_pages() {
     reset_remembered_set();
     unsafe {
         let (arr, elements) = alloc_old_test_array(SLOTS);
-        let header = header_from_user_ptr(arr as *const u8) as *mut GcHeader;
+        let header = header_from_user_ptr(arr as *const u8);
         let [a, _, c] = three_pages(elements);
         let page_a = crate::arena::generation_page_for_addr(elements.add(a) as usize);
         let page_c = crate::arena::generation_page_for_addr(elements.add(c) as usize);
@@ -167,12 +167,15 @@ fn young_children_of_a_multi_page_old_array_survive_copying_minors() {
                 .collect();
             for round in 0..6 {
                 let trace = collect_minor_trace(GcTriggerKind::Direct);
-                assert_copied_minor_trace(&trace, true, CopiedMinorFallbackReason::None, false);
+                assert_young_collection(&trace);
                 for (n, &index) in indices.iter().enumerate() {
                     let now = (*elements.add(index) & POINTER_MASK) as usize;
                     assert_string_bytes(now as *const crate::StringHeader, expected[n].as_bytes());
                     if round == 0 {
-                        assert_ne!(now, before[n], "the first minor moves the child");
+                        assert!(
+                            crate::gc::kept_in_place(now, before[n]),
+                            "page heap: the value must name the same cell after the call, and a collection must have reached it"
+                        );
                     }
                 }
             }

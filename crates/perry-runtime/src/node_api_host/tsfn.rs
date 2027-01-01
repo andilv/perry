@@ -89,7 +89,7 @@ pub(crate) fn scan_tsfn_function_root(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_threadsafe_function(
+pub(crate) unsafe extern "C" fn napi_create_threadsafe_function(
     env: NapiEnv,
     function: NapiValue,
     async_resource: NapiValue,
@@ -174,7 +174,7 @@ pub unsafe extern "C" fn napi_create_threadsafe_function(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_threadsafe_function_context(
+pub(crate) unsafe extern "C" fn napi_get_threadsafe_function_context(
     function: NapiThreadsafeFunction,
     result: *mut *mut c_void,
 ) -> NapiStatus {
@@ -192,7 +192,7 @@ pub unsafe extern "C" fn napi_get_threadsafe_function_context(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_call_threadsafe_function(
+pub(crate) unsafe extern "C" fn napi_call_threadsafe_function(
     function: NapiThreadsafeFunction,
     data: *mut c_void,
     mode: NapiThreadsafeFunctionCallMode,
@@ -228,7 +228,7 @@ pub unsafe extern "C" fn napi_call_threadsafe_function(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_acquire_threadsafe_function(
+pub(crate) unsafe extern "C" fn napi_acquire_threadsafe_function(
     function: NapiThreadsafeFunction,
 ) -> NapiStatus {
     let Some(inner) = lookup(function) else {
@@ -255,7 +255,7 @@ pub unsafe extern "C" fn napi_acquire_threadsafe_function(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_release_threadsafe_function(
+pub(crate) unsafe extern "C" fn napi_release_threadsafe_function(
     function: NapiThreadsafeFunction,
     mode: NapiThreadsafeFunctionReleaseMode,
 ) -> NapiStatus {
@@ -310,7 +310,7 @@ fn owner_ref_change(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_unref_threadsafe_function(
+pub(crate) unsafe extern "C" fn napi_unref_threadsafe_function(
     env: NapiEnv,
     function: NapiThreadsafeFunction,
 ) -> NapiStatus {
@@ -318,7 +318,7 @@ pub unsafe extern "C" fn napi_unref_threadsafe_function(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_ref_threadsafe_function(
+pub(crate) unsafe extern "C" fn napi_ref_threadsafe_function(
     env: NapiEnv,
     function: NapiThreadsafeFunction,
 ) -> NapiStatus {
@@ -334,7 +334,7 @@ fn invoke_item(inner: &Arc<ThreadsafeFunctionInner>, env: NapiEnv, data: usize, 
     } else {
         function_bits
             .and_then(|bits| add_handle(env, bits).ok())
-            .unwrap_or(std::ptr::null_mut())
+            .unwrap_or_default()
     };
     with_active_module(env, inner.module, || {
         if inner.call_js != 0 {
@@ -396,6 +396,9 @@ fn maybe_finalize(handle: usize, inner: &Arc<ThreadsafeFunctionInner>, env: Napi
     if let Ok(mut js) = inner.js.lock() {
         js.function_bits = None;
     }
+    with_env_mut(env, |env| {
+        env.tsfns.retain(|tsfn| !Arc::ptr_eq(tsfn, inner));
+    });
     if let Ok(mut registry) = TSFN_REGISTRY.lock() {
         registry.remove(&handle);
     }

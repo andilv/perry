@@ -109,6 +109,24 @@ fn detach_abort_signal(socket: f64) {
     );
 }
 
+/// `options[name]`, `None` for a falsy one; a value that is not a
+/// `net.BlockList` throws.
+fn block_list_option(options: f64, name: &str) -> Option<f64> {
+    let list = get_prop(options, name).filter(|&list| crate::value::js_is_truthy(list) != 0)?;
+    let is_list = crate::native_payload::payload_cell_of_value(list).is_some_and(|cell| {
+        // SAFETY: the live payload cell of `list`, whose type names its family.
+        unsafe { (*cell).type_id as u32 == crate::native_class_ids::NET_BLOCK_LIST }
+    });
+    if !is_list {
+        let message = format!(
+            "The \"options.{name}\" property must be an net.BlockList. Received {}",
+            crate::fs::validate::describe_received(list)
+        );
+        crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE");
+    }
+    Some(list)
+}
+
 pub(crate) fn create_socket_impl(args: &[f64]) -> f64 {
     let first = args.first().copied().unwrap_or_else(undefined_value);
     let socket_type = if let Some(kind) = string_to_rust(first) {
@@ -161,8 +179,13 @@ pub(crate) fn create_socket_impl(args: &[f64]) -> f64 {
                 bool_value(crate::value::js_is_truthy(ipv6_only) != 0),
             );
         }
-        if let Some(block_list) = get_prop(options, "sendBlockList") {
-            set_hidden_value(socket, KEY_SEND_BLOCK_LIST, block_list);
+        for (name, slot) in [
+            ("receiveBlockList", KEY_RECEIVE_BLOCK_LIST),
+            ("sendBlockList", KEY_SEND_BLOCK_LIST),
+        ] {
+            if let Some(list) = block_list_option(options, name) {
+                set_hidden_value(socket, slot, list);
+            }
         }
     }
     if let Some(callback) = callback_from_args(args) {
@@ -201,12 +224,7 @@ pub(crate) fn bind_impl(socket: f64, args: &[f64]) -> f64 {
     };
     match bind_result {
         Ok(()) => {
-            emit_event(socket, "listening", &[]);
-            if let Some(callback) = callback_from_args(args) {
-                crate::async_hook_slots::run_resource_scope(socket_async_ids(socket), || {
-                    call_function(callback, socket, &[]);
-                });
-            }
+            emit_on_tick(socket, "listening", callback_from_args(args));
         }
         Err(error) => {
             set_hidden_value(socket, KEY_BIND_ATTEMPTED, bool_value(true));
@@ -240,7 +258,6 @@ pub(crate) fn close_impl(socket: f64, args: &[f64]) -> f64 {
     if is_truthy_hidden(socket, KEY_CLOSED) {
         return undefined_value();
     }
-    let async_ids = socket_async_ids(socket);
     if deterministic() {
         remove_bound_socket(socket);
     } else if let Some(id) = reactor_id(socket) {
@@ -250,57 +267,105 @@ pub(crate) fn close_impl(socket: f64, args: &[f64]) -> f64 {
     set_hidden_value(socket, KEY_BOUND, bool_value(false));
     set_hidden_value(socket, KEY_CONNECTED, bool_value(false));
     set_hidden_value(socket, KEY_CLOSED, bool_value(true));
-    emit_event(socket, "close", &[]);
-    if let Some(callback) = callback_from_args(args) {
-        // The UDPWRAP represents the socket lifetime. Node does not enter the
-        // socket's execution scope merely to invoke the optional close()
-        // completion callback (event listeners have their own dispatch path).
-        call_function(callback, socket, &[]);
-    }
-    crate::async_hook_slots::destroy(async_ids.async_id);
+    emit_on_tick(socket, "close", callback_from_args(args));
     socket
 }
 
+/// Connects on the next tick, from which `remoteAddress()` answers, and emits
+/// `'connect'` on the one after it.
 pub(crate) fn connect_impl(socket: f64, args: &[f64]) -> f64 {
-    if is_truthy_hidden(socket, KEY_CONNECTED) {
-        crate::fs::validate::throw_error_with_code(
-            "Already connected",
-            "ERR_SOCKET_DGRAM_IS_CONNECTED",
-        );
-    }
     let port = args
         .first()
         .copied()
         .map(|value| port_from_value(value, false))
         .unwrap_or_else(|| port_from_value(undefined_value(), false));
+    if is_truthy_hidden(socket, KEY_CONNECTED) || is_truthy_hidden(socket, KEY_CONNECTING) {
+        crate::fs::validate::throw_error_with_code(
+            "Already connected",
+            "ERR_SOCKET_DGRAM_IS_CONNECTED",
+        );
+    }
     let address = args
         .get(1)
         .copied()
         .and_then(string_to_rust)
         .unwrap_or_else(|| default_loopback_address(socket));
     let address = normalize_address(&address, socket);
-    if send_blocked(socket, &address) {
-        let error =
-            super::net::socket_core_error("connect ERR_IP_BLOCKED", "ERR_IP_BLOCKED", "connect");
-        if let Some(callback) = callback_from_args(args) {
-            call_function(callback, socket, &[error.value()]);
-            return undefined_value();
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let socket = scope.root_nanbox_f64(socket);
+    let callback = scope.root_nanbox_f64(callback_from_args(args).unwrap_or_else(undefined_value));
+    set_hidden_value(socket.get_nanbox_f64(), KEY_CONNECTING, bool_value(true));
+    // An unbound socket registers it once it is bound, as in Node.
+    let registers = is_truthy_hidden(socket.get_nanbox_f64(), KEY_BOUND);
+    if registers && is_callable_value(callback.get_nanbox_f64()) {
+        let event = str_value("connect");
+        add_listener(
+            socket.get_nanbox_f64(),
+            event,
+            callback.get_nanbox_f64(),
+            true,
+        );
+    }
+    let address = scope.root_nanbox_f64(str_value(&address));
+    let tick = js_closure_alloc(crate::fn_info!(connect_tick, 0; with_declared(0)), 5);
+    js_closure_set_capture_f64(tick, 0, socket.get_nanbox_f64());
+    js_closure_set_capture_f64(tick, 1, f64::from(port));
+    js_closure_set_capture_f64(tick, 2, address.get_nanbox_f64());
+    js_closure_set_capture_f64(tick, 3, callback.get_nanbox_f64());
+    js_closure_set_capture_f64(tick, 4, f64::from(u8::from(registers)));
+    crate::builtins::js_queue_next_tick(tick as i64);
+    undefined_value()
+}
+
+extern "C" fn connect_tick(closure: *const ClosureHeader, _this: crate::closure::JsThis) -> f64 {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let socket = scope.root_nanbox_f64(js_closure_get_capture_f64(closure, 0));
+    let callback = scope.root_nanbox_f64(js_closure_get_capture_f64(closure, 3));
+    let port = js_closure_get_capture_f64(closure, 1) as u16;
+    let registered = js_closure_get_capture_f64(closure, 4) != 0.0;
+    let mut address = string_to_rust(js_closure_get_capture_f64(closure, 2)).unwrap_or_default();
+    let store = |slot, value| set_hidden_value(socket.get_nanbox_f64(), slot, value);
+    store(KEY_CONNECTING, bool_value(false));
+    if is_truthy_hidden(socket.get_nanbox_f64(), KEY_CLOSED) {
+        return undefined_value();
+    }
+    let mut failure = match ensure_bound(socket.get_nanbox_f64()) {
+        Ok(true) => None,
+        Ok(false) => return undefined_value(),
+        Err(error) => Some(error),
+    };
+    if failure.is_none() && get_hidden_value(socket.get_nanbox_f64(), KEY_SEND_BLOCK_LIST).is_some()
+    {
+        // The list knows addresses, and the sends go to the one it let pass.
+        let socket = socket.get_nanbox_f64();
+        failure = match super::net::resolve_send_addr(&address, port, is_udp6(socket)) {
+            Ok(found) => {
+                address = found.ip().to_string();
+                blocked(socket, KEY_SEND_BLOCK_LIST, &address).then(|| blocked_error(&address))
+            }
+            Err(error) => Some(error),
+        };
+    }
+    let called_back = is_callable_value(callback.get_nanbox_f64());
+    if let Some(error) = failure {
+        let error = scope.root_nanbox_f64(error);
+        if called_back {
+            let event = str_value("connect");
+            remove_listener(socket.get_nanbox_f64(), event, callback.get_nanbox_f64());
+            let args = [callback.get_nanbox_f64()];
+            finish_send(socket.get_nanbox_f64(), &args, Err(error.get_nanbox_f64()));
+        } else {
+            emit_error_deferred(socket.get_nanbox_f64(), error.get_nanbox_f64(), false);
         }
-        crate::exception::throw_core(error);
+        return undefined_value();
     }
-    ensure_bound(socket);
-    set_hidden_value(socket, KEY_REMOTE_ADDRESS, str_value(&address));
-    set_hidden_value(
-        socket,
-        KEY_REMOTE_FAMILY,
-        str_value(family_for_address(&address, socket)),
-    );
-    set_hidden_value(socket, KEY_REMOTE_PORT, port as f64);
-    set_hidden_value(socket, KEY_CONNECTED, bool_value(true));
-    emit_event(socket, "connect", &[]);
-    if let Some(callback) = callback_from_args(args) {
-        call_function(callback, socket, &[]);
-    }
+    let callback = (called_back && !registered).then(|| callback.get_nanbox_f64());
+    emit_on_tick(socket.get_nanbox_f64(), "connect", callback);
+    store(KEY_REMOTE_ADDRESS, str_value(&address));
+    let family = family_for_address(&address, socket.get_nanbox_f64());
+    store(KEY_REMOTE_FAMILY, str_value(family));
+    store(KEY_REMOTE_PORT, f64::from(port));
+    store(KEY_CONNECTED, bool_value(true));
     undefined_value()
 }
 
@@ -362,36 +427,32 @@ pub(crate) fn send_destination(socket: f64, args: &[f64]) -> (u16, String) {
 pub(crate) fn send_impl(socket: f64, args: &[f64]) -> f64 {
     let (message, size, bytes) = send_message(socket, args);
     let (port, address) = send_destination(socket, args);
-    if send_blocked(socket, &address) {
-        return finish_send(
-            socket,
-            args,
-            Err(socket_error_value(
-                "send ERR_IP_BLOCKED",
-                "ERR_IP_BLOCKED",
-                "send",
-            )),
-        );
-    }
     if !deterministic() {
-        return real_send_bytes(socket, args, bytes, port, address);
+        let target = send_target(socket, args, port);
+        return real_send_bytes(socket, args, bytes, port, address, target);
     }
-    ensure_bound(socket);
+    if let Ok(false) = ensure_bound(socket) {
+        return undefined_value();
+    }
+    if blocked(socket, KEY_SEND_BLOCK_LIST, &address) {
+        return finish_send(socket, args, Err(blocked_error(&address)));
+    }
     let source_address =
         hidden_string(socket, KEY_ADDRESS).unwrap_or_else(|| default_loopback_address(socket));
     let source_family = hidden_string(socket, KEY_FAMILY)
         .unwrap_or_else(|| family_for_address(&source_address, socket).to_string());
     let source_port = hidden_port(socket, KEY_PORT);
-    if let Some(target) = lookup_bound_socket(&address, port, socket) {
-        if !is_truthy_hidden(target, KEY_CLOSED) {
-            let rinfo = build_rinfo(
-                source_address.as_bytes(),
-                source_family == "IPv6",
-                source_port,
-                size,
-            );
-            emit_event(target, "message", &[message, rinfo]);
-        }
+    if let Some(target) = lookup_bound_socket(&address, port, socket)
+        && !is_truthy_hidden(target, KEY_CLOSED)
+        && !blocked(target, KEY_RECEIVE_BLOCK_LIST, &source_address)
+    {
+        let rinfo = build_rinfo(
+            source_address.as_bytes(),
+            source_family == "IPv6",
+            source_port,
+            size,
+        );
+        emit_event(target, "message", &[message, rinfo]);
     }
     finish_send(socket, args, Ok(size))
 }
@@ -399,7 +460,7 @@ pub(crate) fn send_impl(socket: f64, args: &[f64]) -> f64 {
 pub(crate) fn sendto_impl(socket: f64, args: &[f64]) -> f64 {
     let message = args.first().copied().unwrap_or_else(undefined_value);
     if message_bytes(message).is_none() {
-        throw_invalid_arg_type("msg", "Buffer, TypedArray, DataView, or string", message);
+        throw_invalid_message(message, false);
     }
     for (index, name) in [(1, "offset"), (2, "length")] {
         let value = args.get(index).copied().unwrap_or_else(undefined_value);
@@ -416,6 +477,30 @@ pub(crate) fn sendto_impl(socket: f64, args: &[f64]) -> f64 {
         throw_invalid_arg_type("address", "string", address);
     }
     send_impl(socket, args)
+}
+
+/// What the error of a failed `send()` names: the call's own arguments, so not
+/// the loopback address that stands in for a missing one.
+fn send_target(socket: f64, args: &[f64], port: u16) -> SendTarget {
+    if is_truthy_hidden(socket, KEY_CONNECTED) {
+        return SendTarget {
+            address: None,
+            port: 0,
+        };
+    }
+    let at = if send_uses_offset_length(socket, args) {
+        4
+    } else {
+        2
+    };
+    let named = |value: &f64| match value.to_bits() {
+        TAG_NULL => Some("null".to_string()),
+        _ => string_to_rust(*value),
+    };
+    SendTarget {
+        address: args.get(at).and_then(named),
+        port,
+    }
 }
 
 fn send_address(socket: f64, value: Option<f64>) -> String {
@@ -448,7 +533,7 @@ fn send_uses_offset_length(socket: f64, args: &[f64]) -> bool {
 
 fn send_message(socket: f64, args: &[f64]) -> (f64, usize, Vec<u8>) {
     let value = args.first().copied().unwrap_or_else(undefined_value);
-    let mut bytes = message_bytes(value).unwrap_or_else(|| throw_invalid_message(value));
+    let mut bytes = message_bytes(value).unwrap_or_else(|| throw_invalid_message(value, true));
     if send_uses_offset_length(socket, args) {
         let offset_value = args.get(1).copied().unwrap_or_else(undefined_value);
         let length_value = args.get(2).copied().unwrap_or_else(undefined_value);
@@ -480,17 +565,14 @@ fn send_message(socket: f64, args: &[f64]) -> (f64, usize, Vec<u8>) {
     (message, bytes.len(), bytes)
 }
 
-fn send_blocked(socket: f64, address: &str) -> bool {
+/// Whether the list in `slot` refuses `address`, an IP in text. A check that
+/// throws refuses it too, and its error is uncaught.
+pub(crate) fn blocked(socket: f64, slot: Slot, address: &str) -> bool {
+    let Some(list) = get_hidden_value(socket, slot) else {
+        return false;
+    };
     let scope = crate::gc::RuntimeHandleScope::new();
-    let socket = scope.root_nanbox_f64(socket);
-    let Some(list) = get_hidden_value(socket.get_nanbox_f64(), KEY_SEND_BLOCK_LIST) else {
-        return false;
-    };
     let list = scope.root_nanbox_f64(list);
-    let Some(check) = dynamic_prop(list.get_nanbox_f64(), b"check") else {
-        return false;
-    };
-    let check = scope.root_nanbox_f64(check);
     let family = if address.contains(':') {
         "ipv6"
     } else {
@@ -498,11 +580,24 @@ fn send_blocked(socket: f64, address: &str) -> bool {
     };
     let address = scope.root_nanbox_f64(str_value(address));
     let family = scope.root_nanbox_f64(str_value(family));
-    crate::value::js_is_truthy(call_function(
-        check.get_nanbox_f64(),
-        list.get_nanbox_f64(),
-        &[address.get_nanbox_f64(), family.get_nanbox_f64()],
-    )) != 0
+    let args = [address.get_nanbox_f64(), family.get_nanbox_f64()];
+    crate::exception::run_host_callback(|| unsafe {
+        crate::runtime_state_key::js_runtime_state_key_call(
+            list.get_nanbox_f64(),
+            b"check".as_ptr(),
+            5,
+            args.as_ptr(),
+            args.len(),
+        )
+    })
+    .is_none_or(|refused| crate::value::js_is_truthy(refused) != 0)
+}
+
+pub(crate) fn blocked_error(address: &str) -> f64 {
+    let message = format!("IP({address}) is blocked by net.BlockList");
+    let message = crate::string::js_string_from_bytes(message.as_ptr(), message.len() as u32);
+    crate::node_submodules::register_error_code_pub(message, "ERR_IP_BLOCKED");
+    crate::error::CoreError::error(message).value()
 }
 
 extern "C" fn lookup_callback(

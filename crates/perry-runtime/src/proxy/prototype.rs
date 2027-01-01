@@ -2,9 +2,9 @@
 //! entry point. Split out of `proxy.rs` to keep that file under the size gate.
 
 use super::{
-    call_trap, entry, handler_trap, is_callable_function, js_reflect_is_extensible, lookup,
-    nanbox_bool, pin_proxy_for_native_call, reflect_target_get_prototype_of, revoked_return,
-    throw_type_error, TAG_NULL, TAG_UNDEFINED,
+    TAG_NULL, TAG_UNDEFINED, call_trap, entry, handler_trap, is_callable_function,
+    js_reflect_is_extensible, lookup, nanbox_bool, pin_proxy_for_native_call,
+    reflect_target_get_prototype_of, revoked_return, throw_type_error,
 };
 
 /// Proxy `[[SetPrototypeOf]]` (ECMA-262 §10.5.2): invoke the `setPrototypeOf`
@@ -26,7 +26,7 @@ pub(crate) fn proxy_set_prototype_of(proxy_boxed: f64, proto: f64) -> f64 {
             false,
         ));
     if revoked {
-        return revoked_return();
+        return revoked_return("setPrototypeOf");
     }
     // Root target/proto/handler before `handler_trap`, which allocates a key
     // string (and may fire a handler getter) — either can trigger a GC that

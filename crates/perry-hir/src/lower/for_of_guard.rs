@@ -33,10 +33,13 @@
 //!
 //! Admitted: not `for await`; at most eight elements, no holes or spreads; one
 //! `const`/`let` identifier binding; no labeled `break`/`continue` in the body
-//! (the label would name the `if`, not the loop); for a non-literal source, a
-//! body of at most 2 KiB of source (both arms lower it). `PERRY_LITERAL_FOR_OF=0`
+//! (the label would name the `if`, not the loop); no for-of in the body that
+//! itself holds an `await` or `yield`, because each copy of a suspension adds
+//! states, live values and iterator closes to one state machine, and the inner
+//! loop is where the iterations are; for a non-literal source, a body of at
+//! most 2 KiB of source (both arms lower it). `PERRY_LITERAL_FOR_OF=0`
 //! keeps the IteratorRecord loop only (A/B control).
-use super::{lower_expr, stmt_loops::lower_stmt_for_of_inner, LoweringContext};
+use super::{LoweringContext, lower_expr, stmt_loops::lower_stmt_for_of_inner};
 use crate::iterator_record::runtime;
 use crate::lower_decl::lower_body_stmt;
 use crate::types::Type;
@@ -92,6 +95,31 @@ impl Visit for LabeledJump {
     fn visit_continue_stmt(&mut self, s: &ast::ContinueStmt) {
         self.0 |= s.label.is_some();
     }
+}
+
+/// Does the body `await` or `yield`, and does it do so inside another for-of?
+#[derive(Default)]
+struct Suspends {
+    anywhere: bool,
+    in_nested_for_of: bool,
+}
+
+impl Visit for Suspends {
+    fn visit_await_expr(&mut self, _: &ast::AwaitExpr) {
+        self.anywhere = true;
+    }
+    fn visit_yield_expr(&mut self, _: &ast::YieldExpr) {
+        self.anywhere = true;
+    }
+    fn visit_for_of_stmt(&mut self, s: &ast::ForOfStmt) {
+        s.right.visit_with(self);
+        let mut body = Suspends::default();
+        s.body.visit_with(&mut body);
+        self.in_nested_for_of |= s.is_await || body.anywhere;
+        self.anywhere |= self.in_nested_for_of;
+    }
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
 }
 
 /// The loop's binding, when the rewrite admits it: one `const`/`let`
@@ -203,10 +231,10 @@ thread_local! {
 
 fn source_walk_enabled() -> bool {
     #[cfg(test)]
-    if SOURCE_WALK_OFF.with(|c| c.get()) {
-        return false;
-    }
-    true
+    let off = SOURCE_WALK_OFF.with(|c| c.get());
+    #[cfg(not(test))]
+    let off = false;
+    !off
 }
 
 /// The most body source bytes the general rewrite duplicates. Each arm lowers
@@ -242,6 +270,15 @@ fn source_for_of(
         return Ok(None);
     }
     if !source_walk_enabled() || has_own_route(stmt.right.as_ref()) {
+        return Ok(None);
+    }
+    // A source annotated Map or Set is no array: its loop is the
+    // IteratorRecord's alone, which steps the collection itself.
+    let annotated = super::resolve_for_of_iterable_type(ctx, &stmt.right);
+    if ["Map", "Set"]
+        .iter()
+        .any(|base| super::for_head::type_proves_collection(annotated.as_ref(), base))
+    {
         return Ok(None);
     }
     {
@@ -393,11 +430,11 @@ fn source_for_of(
             });
         }
         let mut fallback = stmt.clone();
-        fallback.right = Box::new(ast::Expr::Ident(ast::Ident::new(
+        *fallback.right = ast::Expr::Ident(ast::Ident::new(
             protocol_source.as_str().into(),
             DUMMY_SP,
             Default::default(),
-        )));
+        ));
         protocol.extend(lower_fallback(ctx, &fallback)?);
 
         // The IteratorRecord's own array-mode proof: an ordinary array whose
@@ -471,11 +508,7 @@ fn walk_site_key(binding: &ast::BindingIdent) -> u32 {
         std::env::var("PERRY_FACTS_ELEM_UNDEF").as_deref(),
         Ok("0") | Ok("off") | Ok("false")
     );
-    if off {
-        0
-    } else {
-        binding.id.span.lo.0
-    }
+    if off { 0 } else { binding.id.span.lo.0 }
 }
 
 /// How many rewritten loops may enclose another rewrite. Each rewrite lowers
@@ -515,6 +548,11 @@ fn literal_for_of(
     lower_fallback: &mut LowerFallback<'_>,
 ) -> Result<Option<Vec<Stmt>>> {
     if stmt.is_await || std::env::var("PERRY_LITERAL_FOR_OF").as_deref() == Ok("0") {
+        return Ok(None);
+    }
+    let mut suspends = Suspends::default();
+    stmt.body.visit_with(&mut suspends);
+    if suspends.in_nested_for_of {
         return Ok(None);
     }
     let Some(_nesting) = Nesting::enter() else {
@@ -644,7 +682,7 @@ fn literal_for_of(
         // The IteratorRecord loop over the same values, for a program that
         // may have patched iteration.
         let mut fallback = stmt.clone();
-        fallback.right = Box::new(ast::Expr::Array(ast::ArrayLit {
+        *fallback.right = ast::Expr::Array(ast::ArrayLit {
             span: lit.span,
             elems: temps
                 .iter()
@@ -659,7 +697,7 @@ fn literal_for_of(
                     })
                 })
                 .collect(),
-        }));
+        });
         let protocol = lower_fallback(ctx, &fallback)?;
 
         out.push(Stmt::If {

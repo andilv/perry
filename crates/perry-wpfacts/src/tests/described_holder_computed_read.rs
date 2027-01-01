@@ -9,7 +9,7 @@
 //! function into the chain under an unknown key, and a prototype the
 //! program gave the holder (it is read, so its method's effect is seen).
 
-use super::box_computed_read::{mints, run, SETUP_ARGV};
+use super::box_computed_read::{SETUP_ARGV, mints, run};
 
 /// Holder, the generic mint reason its computed read had on main.
 const HOLDERS: &[(&str, &str)] = &[
@@ -31,7 +31,9 @@ const HOLDERS: &[(&str, &str)] = &[
 ];
 
 fn body(holder: &str) -> String {
-    format!("{holder}\nconst f = o[k];\nconst h: any = {{ box }};\nh.m = f;\nh.m(\"_\");\nconsole.log(box.witness);")
+    format!(
+        "{holder}\nconst f = o[k];\nconst h: any = {{ box }};\nh.m = f;\nh.m(\"_\");\nconsole.log(box.witness);"
+    )
 }
 
 #[test]
@@ -45,11 +47,11 @@ fn a_computed_read_on_a_described_holder_mints_no_builtin_function() {
 /// The computed read is the named reads of its table: where every member
 /// the key may spell keeps a foreign receiver as its named read does (an
 /// array's, a primitive's chain), so does the computed read. The other
-/// holders' tables hold a member whose NAMED read, called as a method of
-/// the witness's holder, already escapes it (`Map.prototype.get`,
-/// `Function.prototype.call`, `Object.create`; node: each throws a
-/// TypeError on that receiver or ignores it): the computed read sees the
-/// same (`the_computed_read_is_the_named_reads`).
+/// holders' members, called as a method of the witness's holder
+/// (`Map.prototype.get`, `Function.prototype.call`, `Object.create`), throw a
+/// TypeError on that receiver (ECMA-262 24.1.3.6, 20.2.3.3, 20.1.2.2) or
+/// ignore it, by name and by a computed key alike
+/// (`the_computed_read_is_the_named_reads`).
 #[test]
 fn a_computed_read_on_a_described_holder_keeps_the_receiver() {
     for (holder, _) in &HOLDERS[..3] {
@@ -58,10 +60,9 @@ fn a_computed_read_on_a_described_holder_keeps_the_receiver() {
     }
 }
 
-/// Controls of the above: a member of the table whose named read escapes
-/// the receiver makes the computed read escape it, and the computed read
-/// escapes it for no other reason (no generic builtin function:
-/// `a_computed_read_on_a_described_holder_mints_no_builtin_function`).
+/// The other holders: the member read by its name keeps the receiver, and so
+/// does the computed read, which mints no generic builtin function
+/// (`a_computed_read_on_a_described_holder_mints_no_builtin_function`).
 #[test]
 fn the_computed_read_is_the_named_reads() {
     for (holder, named) in [
@@ -71,9 +72,9 @@ fn the_computed_read_is_the_named_reads() {
     ] {
         let named_body = body(holder).replace("o[k]", named);
         let (by_name, d) = run(SETUP_ARGV, &named_body);
-        assert!(!by_name, "{named}\n{d}");
+        assert!(by_name, "{named}\n{d}");
         let (computed, d) = run(SETUP_ARGV, &body(holder));
-        assert!(!computed, "{holder}\n{d}");
+        assert!(computed, "{holder}\n{d}");
     }
 }
 
@@ -103,7 +104,8 @@ fn a_holder_handed_to_unknown_code_stays_unknown() {
 fn an_unknown_store_into_the_chain_stays_unknown() {
     // String, Map and Function prototypes are final under DEC 250 (an
     // unknown-key store there is refused at run time); the array's is not.
-    for (holder, proto) in [("const o: any = [1, 2];", "Array.prototype")] {
+    {
+        let (holder, proto) = ("const o: any = [1, 2];", "Array.prototype");
         let b = format!(
             "{holder}\n(({proto}) as any)[process.argv[4]] = new Function(process.argv[3]);\n{}",
             &body("")[1..]

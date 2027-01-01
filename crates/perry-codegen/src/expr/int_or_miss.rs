@@ -54,6 +54,14 @@
 //! statement. Excluded: a captured binding, one named inside a `try`
 //! statement, a binding in an async or generator body.
 //!
+//! **What the program proves (R-IOM-FACTS).** Two leaves come from the
+//! whole-program facts instead of a read. A write may be a binding every
+//! value of which is an integer of an interval below 2^53 and which an
+//! integer web holds (`hi = m`): a node without a miss. And a `let` may copy
+//! a parameter that holds only such integers or `undefined` (`let p =
+//! root`): the pair of its value is derived once, at the declaration.
+//! `PERRY_IOM_FACTS=0` takes neither.
+//!
 //! A counter `for (let c = I; c < N; c++)` (or `<=`; `> >=` with `--`) whose
 //! only writes are its declaration and that update is bounded by the
 //! compare: `c <= max(I, N) + 1`. Inside the body and the update the compare
@@ -72,19 +80,56 @@
 //! operand is not zeroed on a miss), `iomadd` (a sum drops the bit),
 //! `iomkind` (`undefined` and NaN swapped), `iomext` (a signed element is
 //! zero-extended), `iomor` (`||` ignores the bit), `iomand` (`&&` yields
-//! its right side on a miss), `iomcap` (a sum may pass 2^53).
+//! its right side on a miss), `iomcap` (a sum may pass 2^53), `iomstale` (a local a loop region
+//! wrote keeps the pair it had before the loop), `iomparam` (a parameter's
+//! copy starts one too large), `iomregion` (a loop region takes a missed
+//! local as the integer 0).
 //!
 //! **R-INT-ADD.** Under a ToInt32 operator, or stored into an integer
 //! element, such a tree needs no Number at all, with a local's pair or
 //! without one: the `i64` sum, truncated, and 0 where any operand missed
 //! ([`toint32_operand_bits`]).
+//!
+//! **R-ADD-NUMBER.** Beside an operand that is no node (`sum += t[i]`, `sum`
+//! any Number), a read of a pair is a Number or `undefined`, so `+` cannot
+//! concatenate and is one `fadd` of the two ToNumber values, with no tag test
+//! and no dynamic arm ([`number_operand`], `facts_number::Operand::Pair`).
 use std::collections::HashMap;
 
 use anyhow::Result;
 use perry_hir::{BinaryOp, CompareOp, Expr, LogicalOp, Stmt, UnaryOp, UpdateOp};
 
-use super::i32_fast_path::exact;
+// The proof and emitter must agree on the operators admitted above a leaf.
+enum LaneNode<'a> {
+    Local(&'a u32),
+    Binary(&'a BinaryOp, &'a Expr, &'a Expr),
+    BitNot(&'a Expr),
+    Logical(&'a LogicalOp, &'a Expr, &'a Expr),
+    Other,
+}
+
+fn lane_node(e: &Expr) -> LaneNode<'_> {
+    match e {
+        Expr::LocalGet(id) => LaneNode::Local(id),
+        Expr::Binary {
+            op, left, right, ..
+        } => LaneNode::Binary(op, left, right),
+        Expr::Unary {
+            op: UnaryOp::BitNot,
+            operand,
+        } => LaneNode::BitNot(operand),
+        Expr::Logical {
+            op: op @ (LogicalOp::Or | LogicalOp::And),
+            left,
+            right,
+            ..
+        } => LaneNode::Logical(op, left, right),
+        _ => LaneNode::Other,
+    }
+}
+
 use super::FnCtx;
+use super::i32_fast_path::exact;
 use crate::types::{DOUBLE, I1, I32, I64};
 
 /// What a pair is when its bit is set.
@@ -156,6 +201,8 @@ struct Info {
     excluded: Option<&'static str>,
     /// A read outside a node position.
     other_reads: bool,
+    /// A read inside an element key.
+    key_reads: bool,
 }
 
 #[derive(Default)]
@@ -166,16 +213,23 @@ pub(crate) struct State {
     clear: Vec<u32>,
     /// The binding's own write is being lowered.
     raw_write: bool,
+    /// Parameters that came as an integer or `undefined` in an `i64`
+    /// (`codegen::int_arg`): the register.
+    registers: HashMap<u32, String>,
+}
+
+impl State {
+    pub(crate) fn with_registers(registers: HashMap<u32, String>) -> Self {
+        Self {
+            registers,
+            ..Self::default()
+        }
+    }
 }
 
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_INT_OR_MISS").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_INT_OR_MISS"))
 }
 
 fn sabotaged(rule: &str) -> bool {
@@ -210,6 +264,7 @@ fn note(ctx: &FnCtx<'_>, what: &str) {
 struct Walk {
     info: HashMap<u32, Info>,
     in_try: u32,
+    in_key: u32,
 }
 
 impl Walk {
@@ -242,10 +297,8 @@ impl Walk {
                 }
             }
             Stmt::Expr(e) | Stmt::Throw(e) => self.expr(e, false),
-            Stmt::Return(e, _) => {
-                if let Some(e) = e {
-                    self.expr(e, false);
-                }
+            Stmt::Return(Some(e), _) => {
+                self.expr(e, false);
             }
             Stmt::If {
                 condition,
@@ -341,10 +394,10 @@ impl Walk {
     fn expr(&mut self, e: &Expr, node: bool) {
         match e {
             Expr::LocalGet(id) => {
+                let in_key = self.in_key > 0;
                 let info = self.of(*id);
-                if !node {
-                    info.other_reads = true;
-                }
+                info.other_reads |= !node;
+                info.key_reads |= in_key;
             }
             Expr::LocalSet(id, value) => {
                 self.of(*id)
@@ -408,7 +461,18 @@ impl Walk {
             _ => {
                 if let Some((object, index, _)) = read_parts(e) {
                     self.expr(object, false);
+                    self.in_key += 1;
                     self.expr(index, true);
+                    self.in_key -= 1;
+                } else if let Some((object, index, value)) = store_parts(e) {
+                    if let Expr::PutValueSet { receiver, .. } = e {
+                        self.expr(receiver, false);
+                    }
+                    self.expr(object, false);
+                    self.in_key += 1;
+                    self.expr(index, false);
+                    self.in_key -= 1;
+                    self.expr(value, false);
                 } else {
                     perry_hir::walker::walk_expr_children(e, &mut |c| self.expr(c, false));
                 }
@@ -426,6 +490,7 @@ pub(crate) fn list_enter(ctx: &mut FnCtx<'_>, stmts: &[Stmt]) -> Option<u32> {
         let mut walk = Walk {
             info: HashMap::new(),
             in_try: 0,
+            in_key: 0,
         };
         walk.stmts(stmts);
         ctx.iom.info = walk.info;
@@ -506,6 +571,34 @@ fn read_parts(e: &Expr) -> Option<(&Expr, &Expr, u32)> {
             element_offset,
             ..
         } => Some((buffer, index, *element_offset)),
+        _ => None,
+    }
+}
+
+/// An element store: `(object, index, value)`.
+fn store_parts(e: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
+    match e {
+        Expr::IndexSet {
+            object,
+            index,
+            value,
+            ..
+        } => Some((object, index, value)),
+        Expr::Uint8ArraySet {
+            array,
+            index,
+            value,
+            ..
+        } => Some((array, index, value)),
+        Expr::BufferIndexSet {
+            buffer,
+            index,
+            value,
+            ..
+        } => Some((buffer, index, value)),
+        Expr::PutValueSet {
+            target, key, value, ..
+        } => Some((target, key, value)),
         _ => None,
     }
 }
@@ -617,6 +710,61 @@ pub(crate) fn pair_key_bounds_sabotaged() -> bool {
     sabotaged("iomkeybounds")
 }
 
+/// `PERRY_IOM_FACTS=0`: no node rests on a whole-program fact of a binding.
+fn fact_leaves() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_IOM_FACTS"))
+}
+
+fn interval_bits(range: Option<&(i64, i64)>) -> Option<u32> {
+    let &(lo, hi) = range?;
+    let bits = magnitude_bits(lo).max(magnitude_bits(hi));
+    (lo <= hi && bits <= 53).then_some(bits)
+}
+
+/// The magnitude of a binding an integer web holds: every value it has is
+/// such an integer, at every program point.
+fn web_bits(ctx: &FnCtx<'_>, id: u32) -> Option<u32> {
+    use crate::codegen::FactsRep;
+    if ctx.wpfacts_off || !fact_leaves() || !crate::codegen::facts_rep::enabled() {
+        return None;
+    }
+    matches!(
+        ctx.wpfacts.local_reps.get(&id),
+        Some(FactsRep::I32 | FactsRep::I64)
+    )
+    .then(|| {
+        let facts = &ctx.wpfacts;
+        interval_bits(
+            facts
+                .integer_ranges
+                .get(&id)
+                .or_else(|| facts.int64_ranges.get(&id)),
+        )
+    })
+    .flatten()
+}
+
+/// The magnitude of a parameter that holds an integer of a proven interval,
+/// or also `undefined`, where `e` reads it.
+fn param_bits(ctx: &FnCtx<'_>, e: &Expr) -> Option<u32> {
+    let Expr::LocalGet(id) = e else {
+        return None;
+    };
+    // A binding this body declares is no parameter.
+    let declared = ctx.iom.info.get(id).is_some_and(|i| i.lets != 0);
+    if declared || !fact_leaves() || !super::facts_number::undef_local(ctx, *id) {
+        return None;
+    }
+    let facts = &ctx.wpfacts;
+    interval_bits(
+        facts
+            .undef_integer_ranges
+            .get(id)
+            .or_else(|| facts.integer_ranges.get(id)),
+    )
+}
+
 /// The shape of node `e`, or `None` when `e` is no node. `here`: `e` is
 /// evaluated at the point being lowered, so what holds there may be used (a
 /// counter's clear bit, the exact leaves of R-EXACT-SUM, the key's proof).
@@ -635,8 +783,8 @@ fn shape(ctx: &FnCtx<'_>, e: &Expr, here: bool) -> Option<Shape> {
             miss: Miss::Undef,
         });
     }
-    let own = match e {
-        Expr::LocalGet(id) => ctx.iom.locals.get(id).map(|l| Shape {
+    let own = match lane_node(e) {
+        LaneNode::Local(id) => ctx.iom.locals.get(id).map(|l| Shape {
             bits: l.bits,
             miss: if here && is_clear(ctx, *id) {
                 Miss::Never
@@ -644,9 +792,7 @@ fn shape(ctx: &FnCtx<'_>, e: &Expr, here: bool) -> Option<Shape> {
                 l.kind
             },
         }),
-        Expr::Binary {
-            op, left, right, ..
-        } if is_sum(*op) => (|| {
+        LaneNode::Binary(op, left, right) if is_sum(*op) => (|| {
             let (l, r) = if *op == BinaryOp::Mul {
                 // Only by a positive literal: `0 * -1` is `-0`.
                 match (literal(left), literal(right)) {
@@ -681,28 +827,18 @@ fn shape(ctx: &FnCtx<'_>, e: &Expr, here: bool) -> Option<Shape> {
             };
             (bits <= if sabotaged("iomcap") { 63 } else { 53 }).then_some(Shape { bits, miss })
         })(),
-        Expr::Binary {
-            op, left, right, ..
-        } if is_bitwise(*op) => {
+        LaneNode::Binary(op, left, right) if is_bitwise(*op) => {
             let nodes = shape(ctx, left, here).is_some() && shape(ctx, right, here).is_some();
             (nodes || (here && exact_bitwise(ctx, e))).then_some(Shape {
                 bits: 32,
                 miss: Miss::Never,
             })
         }
-        Expr::Unary {
-            op: UnaryOp::BitNot,
-            operand,
-        } => shape(ctx, operand, here).map(|_| Shape {
+        LaneNode::BitNot(operand) => shape(ctx, operand, here).map(|_| Shape {
             bits: 32,
             miss: Miss::Never,
         }),
-        Expr::Logical {
-            op: op @ (LogicalOp::Or | LogicalOp::And),
-            left,
-            right,
-            ..
-        } if pure(ctx, right) => (|| {
+        LaneNode::Logical(op, left, right) if pure(ctx, right) => (|| {
             let (l, r) = (shape(ctx, left, here)?, shape(ctx, right, here)?);
             Some(Shape {
                 bits: l.bits.max(r.bits),
@@ -713,10 +849,22 @@ fn shape(ctx: &FnCtx<'_>, e: &Expr, here: bool) -> Option<Shape> {
                 },
             })
         })(),
-        _ => None,
+        LaneNode::Binary(..) | LaneNode::Logical(..) | LaneNode::Other => None,
     };
-    if own.is_some() || !here || contains_own(ctx, e) {
+    if own.is_some() {
         return own;
+    }
+    if !here {
+        let Expr::LocalGet(id) = e else {
+            return None;
+        };
+        return web_bits(ctx, *id).map(|bits| Shape {
+            bits,
+            miss: Miss::Never,
+        });
+    }
+    if contains_own(ctx, e) {
+        return None;
     }
     // An exact integer of R-EXACT-SUM that is never `-0`.
     let bits = exact::int_bits(ctx, e)?;
@@ -767,10 +915,9 @@ fn contains_own(ctx: &FnCtx<'_>, e: &Expr) -> bool {
     }
     match e {
         Expr::LocalGet(id) => ctx.iom.locals.contains_key(id),
-        Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
-            contains_own(ctx, left) || contains_own(ctx, right)
+        Expr::Binary { .. } | Expr::Logical { .. } | Expr::Unary { .. } => {
+            perry_hir::walker::any_expr_child(e, |child| contains_own(ctx, child))
         }
-        Expr::Unary { operand, .. } => contains_own(ctx, operand),
         _ => false,
     }
 }
@@ -782,10 +929,9 @@ fn contains_local(ctx: &FnCtx<'_>, e: &Expr) -> bool {
     }
     match e {
         Expr::LocalGet(id) => ctx.iom.locals.contains_key(id),
-        Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
-            contains_local(ctx, left) || contains_local(ctx, right)
+        Expr::Binary { .. } | Expr::Logical { .. } | Expr::Unary { .. } => {
+            perry_hir::walker::any_expr_child(e, |child| contains_local(ctx, child))
         }
-        Expr::Unary { operand, .. } => contains_local(ctx, operand),
         _ => false,
     }
 }
@@ -811,12 +957,7 @@ fn contains_pair_key(ctx: &FnCtx<'_>, e: &Expr) -> bool {
 /// node position takes a pair (A/B arm).
 fn value_reads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_IOM_VALUE_READS").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_IOM_VALUE_READS"))
 }
 
 /// `e` is a node that is no miss here and has a leaf of this module: an
@@ -828,6 +969,38 @@ fn clear_node(ctx: &FnCtx<'_>, e: &Expr) -> bool {
 /// R-INT-OR-MISS, key: `index` is an exact integer this module lowers.
 pub(crate) fn clear_key(ctx: &FnCtx<'_>, index: &Expr) -> bool {
     enabled() && ctx.iom.depth > 0 && !ctx.iom.locals.is_empty() && clear_node(ctx, index)
+}
+
+/// `PERRY_IOM_KEYS=0`: a key that may be a miss is lowered as a Number, and
+/// a binding proven a Number has no pair (A/B arm).
+fn pair_keys() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_IOM_KEYS"))
+}
+
+/// R-IOM-KEY: `index` is `+ - *` over at least one read or local of this
+/// module: an exact integer, or NaN on a miss. A Number either way, so it
+/// names an element exactly when its bit is clear and the integer is
+/// unsigned-below the length. A bare read is no such key: its miss is
+/// `undefined`, the property of that name ([`pair_key`] takes it where the
+/// facts rule that property out).
+pub(crate) fn nan_key(ctx: &FnCtx<'_>, index: &Expr) -> bool {
+    enabled()
+        && pair_keys()
+        && ctx.iom.depth > 0
+        && contains_own(ctx, index)
+        && shape(ctx, index, true).is_some_and(|s| s.miss == Miss::Nan)
+}
+
+/// [`nan_key`] as its `(v: i64, miss: i1)`.
+pub(crate) fn lower_nan_key(ctx: &mut FnCtx<'_>, index: &Expr) -> Result<(String, String)> {
+    note(ctx, "nan key");
+    lower(ctx, index)
+}
+
+/// The Number of a [`nan_key`].
+pub(crate) fn nan_key_number(blk: &mut crate::block::LlBlock, v: &str, miss: &str) -> String {
+    to_value(blk, v, miss, Miss::Nan)
 }
 
 /// [`clear_key`] as its `i64`.
@@ -882,7 +1055,24 @@ fn load_local(ctx: &mut FnCtx<'_>, id: u32, local: &IomLocal) -> (String, String
     } else {
         ctx.block().load(I1, &local.miss)
     };
+    if crate::verify_facts::enabled() {
+        check_pair(ctx, id, &v, &miss);
+    }
     (v, miss)
+}
+
+/// Check mode: the pair is the value of the binding's own slot.
+fn check_pair(ctx: &mut FnCtx<'_>, id: u32, v: &str, miss: &str) {
+    let Ok(own) = super::lower_expr(ctx, &Expr::LocalGet(id)) else {
+        return;
+    };
+    let (want, none) = derive(ctx, &own);
+    let blk = ctx.block();
+    let equal = blk.icmp_eq(I64, v, &want);
+    let value = blk.select(I1, &none, I1, "true", &equal);
+    let bit = blk.icmp_eq(I1, miss, &none);
+    let same = blk.and(I1, &value, &bit);
+    super::exact_local::witness_that(ctx, id, &same, &own);
 }
 
 /// Lower node `e` (`shape(ctx, e, true)` is `Some`): `(v, miss)`.
@@ -905,16 +1095,14 @@ fn lower(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<(String, String)> {
     if is_foreign(ctx, e) {
         return Ok((exact::lower(ctx, e, exact::Width::I64)?, "false".to_owned()));
     }
-    match e {
-        Expr::LocalGet(id) => {
+    match lane_node(e) {
+        LaneNode::Local(id) => {
             let Some(local) = ctx.iom.locals.get(id).cloned() else {
                 anyhow::bail!("R-INT-OR-MISS: local {id} has no pair");
             };
             Ok(load_local(ctx, *id, &local))
         }
-        Expr::Binary {
-            op, left, right, ..
-        } if is_sum(*op) => {
+        LaneNode::Binary(op, left, right) if is_sum(*op) => {
             let (lv, lm) = lower(ctx, left)?;
             let (rv, rm) = lower(ctx, right)?;
             let blk = ctx.block();
@@ -930,9 +1118,7 @@ fn lower(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<(String, String)> {
             };
             Ok((v, miss))
         }
-        Expr::Binary {
-            op, left, right, ..
-        } => {
+        LaneNode::Binary(op, left, right) => {
             let (lv, lm) = lower(ctx, left)?;
             let (rv, rm) = lower(ctx, right)?;
             let blk = ctx.block();
@@ -960,16 +1146,14 @@ fn lower(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<(String, String)> {
             };
             Ok((blk.sext(I32, &v, I64), "false".to_owned()))
         }
-        Expr::Unary { operand, .. } => {
+        LaneNode::BitNot(operand) => {
             let (v, m) = lower(ctx, operand)?;
             let blk = ctx.block();
             let a = to_int32(blk, &v, &m);
             let v = blk.xor(I32, &a, "-1");
             Ok((blk.sext(I32, &v, I64), "false".to_owned()))
         }
-        Expr::Logical {
-            op, left, right, ..
-        } => {
+        LaneNode::Logical(op, left, right) => {
             let (lv, lm) = lower(ctx, left)?;
             let (rv, rm) = lower(ctx, right)?;
             let blk = ctx.block();
@@ -1007,7 +1191,7 @@ fn lower(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<(String, String)> {
                 Ok((v, miss))
             }
         }
-        _ => anyhow::bail!("R-INT-OR-MISS: not a node"),
+        LaneNode::Other => anyhow::bail!("R-INT-OR-MISS: not a node"),
     }
 }
 
@@ -1122,12 +1306,7 @@ pub(crate) fn lower_toint32_operand(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<Str
 /// `PERRY_INT_ADD=0` keeps the double form of such a tree (A/B arm).
 fn int_add() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_INT_ADD").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_INT_ADD"))
 }
 
 /// A free id for a private binding that carries one value into the
@@ -1152,6 +1331,72 @@ fn derive(ctx: &mut FnCtx<'_>, raw: &str) -> (String, String) {
     let miss = blk.fcmp("uno", raw, raw);
     let number = blk.select(I1, &miss, DOUBLE, "0.0", raw);
     (blk.fptosi(DOUBLE, &number, I64), miss)
+}
+
+pub(crate) fn has_pair(ctx: &FnCtx<'_>, id: u32) -> bool {
+    ctx.iom.locals.contains_key(&id)
+}
+
+/// R-REGION-PAIR: a local with a pair where a loop region starts.
+pub(crate) struct Entering {
+    pub(crate) v: String,
+    /// `None` where the bit is known clear.
+    pub(crate) miss: Option<String>,
+    /// The interval of `v` while the bit is clear.
+    pub(crate) min: i64,
+    pub(crate) max: i64,
+}
+
+/// The pair of local `id`, read where a loop region starts. While its bit is
+/// clear the local is the exact integer `v`, never -0.
+pub(crate) fn entering(ctx: &mut FnCtx<'_>, id: u32) -> Option<Entering> {
+    let local = ctx.iom.locals.get(&id).cloned()?;
+    let most = (1i64 << local.bits.min(53)) - 1;
+    note(ctx, "region");
+    let (v, miss) = load_local(ctx, id, &local);
+    Some(Entering {
+        v,
+        miss: (miss != "false" && !sabotaged("iomregion")).then_some(miss),
+        min: -most,
+        max: most,
+    })
+}
+
+/// A loop region wrote the integer `v` (`i64`, inside the local's bits) to
+/// local `id`: its pair is that integer.
+pub(crate) fn written_back_integer(ctx: &mut FnCtx<'_>, id: u32, v: &str) {
+    let Some(local) = ctx.iom.locals.get(&id).cloned() else {
+        return;
+    };
+    if !sabotaged("iomstale") {
+        ctx.block().store(I64, v, &local.v);
+        ctx.block().store(I1, "false", &local.miss);
+    }
+}
+
+/// A loop tier stored the double `v` in `id`'s own slot, not through an
+/// assignment this module lowers: at its exit, where it leaves for the
+/// ordinary loop, or as the index an ordinary loop resumes at. Store the pair
+/// of that value too. `v` is a value of one of the binding's own writes or
+/// steps, so it is what [`derive`] takes. No code for a local without a pair.
+pub(crate) fn written_back(ctx: &mut FnCtx<'_>, id: u32, v: &str) {
+    if sabotaged("iomstale") {
+        return;
+    }
+    let Some(local) = ctx.iom.locals.get(&id).cloned() else {
+        return;
+    };
+    let (value, miss) = derive(ctx, v);
+    ctx.block().store(I64, &value, &local.v);
+    ctx.block().store(I1, &miss, &local.miss);
+}
+
+/// The store of a loop tier into a local's own slot: the Number `v`, and the
+/// pair the local may have beside it ([`written_back`]). A tier that writes
+/// `slot` directly leaves a pair behind that later reads take.
+pub(crate) fn store_number(ctx: &mut FnCtx<'_>, id: u32, v: &str, slot: &str) {
+    ctx.block().store(DOUBLE, v, slot);
+    written_back(ctx, id, v);
 }
 
 /// Store the pair, then `js` into the binding's own slot by its own
@@ -1244,22 +1489,86 @@ pub(crate) fn try_lower_expr(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<Option<Str
     }
 }
 
-fn value(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<Option<String>> {
+/// The shape of the operator node `e` when [`value`] lowers it.
+fn value_shape(ctx: &FnCtx<'_>, e: &Expr) -> Option<Shape> {
     // Only a tree over a local with a pair, or over a read whose key is a
     // pair: that read's own lowering makes the key a Number, tests that it
     // is an integer and converts it back. Any other tree of reads alone
     // keeps its own lowering.
     if !contains_local(ctx, e) && !contains_pair_key(ctx, e) {
-        return Ok(None);
+        return None;
     }
-    let Some(s) = shape(ctx, e, true) else {
-        return Ok(None);
-    };
     // A foreign node's own lowering is the caller's next step; [`lower`]
     // would ask for it through `lower_expr`, which asks here again.
-    if s.miss == Miss::Mixed || is_foreign(ctx, e) {
-        return Ok(None);
+    shape(ctx, e, true).filter(|s| s.miss != Miss::Mixed && !is_foreign(ctx, e))
+}
+
+/// R-ADD-NUMBER: `PERRY_ADD_NUMBER=0` keeps the tag test and the dynamic arm
+/// of a `+` over a pair (A/B arm).
+fn add_number() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_ADD_NUMBER"))
+}
+
+/// R-ADD-NUMBER: `e` is a read of a local with a pair, or an element read
+/// that is a node: a Number or `undefined`, whatever the bit says (a pair is
+/// an integer, `undefined` or NaN). Never a string, a BigInt or an object,
+/// so `+` over it is a Number addition (13.15.3) as soon as the other
+/// operand is such a value or a Number.
+pub(crate) fn number_operand(ctx: &FnCtx<'_>, e: &Expr) -> bool {
+    if ctx.iom.depth == 0 || !enabled() || !add_number() {
+        return false;
     }
+    match e {
+        Expr::LocalGet(id) => ctx.iom.locals.contains_key(id),
+        _ => read_parts(e).is_some() && (shape(ctx, e, true).is_some() || sabotaged("addpair")),
+    }
+}
+
+/// Negative control `addnum`.
+pub(crate) fn number_claim_sabotaged(e: &Expr) -> bool {
+    matches!(e, Expr::LocalGet(_)) && sabotaged("addnum")
+}
+
+/// `e` is an operator node [`try_lower_expr`] lowers as integers, its value a
+/// Number: `+ - *` give NaN on a miss, a bitwise operator never misses.
+pub(crate) fn number_node(ctx: &FnCtx<'_>, e: &Expr) -> bool {
+    ctx.iom.depth != 0
+        && enabled()
+        && add_number()
+        && !(ctx.iom.locals.is_empty() && ctx.wpfacts.ta_key_miss.is_empty())
+        && matches!(e, Expr::Binary { op, .. } if is_sum(*op) || is_bitwise(*op))
+        && value_shape(ctx, e).is_some()
+}
+
+/// ToNumber of the operand `e` ([`number_operand`]): the integer, or NaN
+/// where it missed. `undefined` never enters the addition: its word is a
+/// quiet NaN whose payload an IEEE operation would hand on. Check mode tests
+/// the JavaScript value the pair stands for. Negative controls: `iomnum` (the
+/// bit is dropped), `addpair` (any element read is claimed), `addnum` (any
+/// local beside a pair is claimed a Number, `facts_number::operand`).
+pub(crate) fn lower_number_operand(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<String> {
+    if crate::verify_facts::enabled() || sabotaged("addpair") {
+        use super::facts_canonical::{Num, witness};
+        let raw = super::lower_expr(ctx, e)?;
+        witness(ctx, &raw, Num::NumberOrUndefined, "add operand")?;
+        if !matches!(e, Expr::LocalGet(_)) {
+            // An element read is lowered once: its value gives the pair.
+            let (v, miss) = derive(ctx, &raw);
+            let miss = if sabotaged("iomnum") { "false" } else { &miss };
+            return Ok(to_value(ctx.block(), &v, miss, Miss::Nan));
+        }
+    }
+    note(ctx, "number operand");
+    let (v, miss) = lower(ctx, e)?;
+    let miss = if sabotaged("iomnum") { "false" } else { &miss };
+    Ok(to_value(ctx.block(), &v, miss, Miss::Nan))
+}
+
+fn value(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<Option<String>> {
+    let Some(s) = value_shape(ctx, e) else {
+        return Ok(None);
+    };
     note(ctx, "val");
     let (v, miss) = lower(ctx, e)?;
     Ok(Some(to_value(ctx.block(), &v, &miss, s.miss)))
@@ -1287,8 +1596,13 @@ pub(crate) fn lower_let(
     let (Some(init), Some(info)) = (init, ctx.iom.info.get(&id).cloned()) else {
         return Ok(false);
     };
-    // Only a declaration that reads an element or a local with a pair.
-    if !contains_own(ctx, init) {
+    // Only a declaration that reads an element or a local with a pair, or
+    // copies a parameter the facts prove one.
+    let param = param_bits(ctx, init).map(|bits| Shape {
+        bits,
+        miss: Miss::Undef,
+    });
+    if param.is_none() && !contains_own(ctx, init) {
         return Ok(false);
     }
     // One declaration, and no mention the declaration does not dominate: a
@@ -1310,12 +1624,15 @@ pub(crate) fn lower_let(
         return refuse(ctx, name, id, "captured, boxed, global or resumable");
     }
     // A binding another rule already holds as an integer or as a Number
-    // keeps that rule.
+    // keeps that rule. One proven a Number whose every miss is NaN has the
+    // pair beside its double where a key reads it: the double is exact at
+    // every point, so the Number rules still hold of it.
+    let number = ctx.number_by_construction_locals.contains(&id);
     if ctx.i32_counter_slots.contains_key(&id)
         || ctx.i64_local_slots.contains_key(&id)
         || ctx.local_slot_reps.contains_key(&id)
         || ctx.numeric_accumulator_f64_slots.contains_key(&id)
-        || ctx.number_by_construction_locals.contains(&id)
+        || (number && !(pair_keys() && info.key_reads))
         || ctx.u8_lane_locals.contains_key(&id)
         || ctx.exact_lane_locals.contains_key(&id)
         || crate::expr::int64_local::admits(ctx, id)
@@ -1326,7 +1643,7 @@ pub(crate) fn lower_let(
     if info.other_reads && !value_reads() {
         return refuse(ctx, name, id, "read as a value (PERRY_IOM_VALUE_READS=0)");
     }
-    let Some(first) = shape(ctx, init, true) else {
+    let Some(first) = param.or_else(|| shape(ctx, init, true)) else {
         return refuse(ctx, name, id, "initializer is no node");
     };
     if first.miss == Miss::Mixed {
@@ -1395,6 +1712,9 @@ pub(crate) fn lower_let(
     if kind == Miss::Never {
         return Ok(false);
     }
+    if number && kind != Miss::Nan {
+        return refuse(ctx, name, id, "held by another integer or Number rule");
+    }
     if bits > 53 {
         return refuse(ctx, name, id, "magnitude may pass 2^53");
     }
@@ -1406,8 +1726,38 @@ pub(crate) fn lower_let(
             "written as undefined and as NaN, and read as a value",
         );
     }
-    let (v, miss) = lower(ctx, init)?;
-    let js = to_value(ctx.block(), &v, &miss, first.miss);
+    let (v, miss, js) = if param.is_some() {
+        let raw = super::lower_expr(ctx, init)?;
+        crate::facts_consumed::used();
+        let register = match init {
+            Expr::LocalGet(p) => ctx.iom.registers.get(p).cloned(),
+            _ => None,
+        };
+        let (mut v, miss) = match register {
+            Some(register) => crate::codegen::int_arg::pair(ctx.block(), &register),
+            None => derive(ctx, &raw),
+        };
+        if sabotaged("iomparam") {
+            v = ctx.block().add(I64, &v, "1");
+        }
+        if crate::verify_facts::enabled() {
+            // The value is `undefined` or exactly the derived integer.
+            let blk = ctx.block();
+            let bits = blk.bitcast_double_to_i64(&raw);
+            let back = blk.sitofp(I64, &v, DOUBLE);
+            let back = blk.bitcast_double_to_i64(&back);
+            let number = blk.icmp_eq(I64, &back, &bits);
+            let undef = (crate::nanbox::TAG_UNDEFINED as i64).to_string();
+            let undef = blk.icmp_eq(I64, &bits, &undef);
+            let same = blk.or(I1, &number, &undef);
+            super::exact_local::witness_that(ctx, id, &same, &raw);
+        }
+        (v, miss, raw)
+    } else {
+        let (v, miss) = lower(ctx, init)?;
+        let js = to_value(ctx.block(), &v, &miss, first.miss);
+        (v, miss, js)
+    };
     let v_slot = ctx.func.alloca_entry(I64);
     ctx.func.entry_allocas_push_store(I64, "0", &v_slot);
     let miss_slot = ctx.func.alloca_entry(I1);

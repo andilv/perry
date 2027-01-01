@@ -6,9 +6,9 @@
 //! Reference: https://github.com/nodejs/node/blob/v26.12.1/src/crypto/crypto_context.cc#L285-L572
 
 use super::macos_policy::{
-    append_unique, dictionary_trust, expired, selected_by_trust, DomainSettings, Trust,
+    DomainSettings, Trust, append_unique, dictionary_trust, expired, selected_by_trust,
 };
-use perry_base64::Engine;
+use perry_codec::base64::Engine;
 use std::collections::HashSet;
 use std::ffi::{c_char, c_void};
 use std::ptr;
@@ -20,7 +20,7 @@ type Cf = *const c_void;
 type Release = unsafe extern "C" fn(Cf);
 
 fn pem(der: &[u8]) -> String {
-    let encoded = perry_base64::engine::general_purpose::STANDARD.encode(der);
+    let encoded = perry_codec::base64::engine::general_purpose::STANDARD.encode(der);
     let mut result = String::from("-----BEGIN CERTIFICATE-----\n");
     for line in encoded.as_bytes().chunks(64) {
         // Base64 output is ASCII by construction.
@@ -77,11 +77,7 @@ struct Image(*mut c_void);
 impl Image {
     unsafe fn open(path: &[u8]) -> Option<Self> {
         let raw = libc::dlopen(path.as_ptr().cast(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-        if raw.is_null() {
-            None
-        } else {
-            Some(Self(raw))
-        }
+        if raw.is_null() { None } else { Some(Self(raw)) }
     }
 
     unsafe fn symbol<T: Copy>(&self, name: &[u8]) -> Option<T> {

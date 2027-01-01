@@ -4,12 +4,13 @@
 //! Pure mechanical move — match arm bodies are verbatim copies, called from
 //! `lower_expr`'s outer dispatch.
 
-use anyhow::{anyhow, Result};
+use crate::expr::record_value::ValueRecord;
+use anyhow::{Result, anyhow};
 use perry_hir::Expr;
 
 use crate::types::{DOUBLE, I32, I64, PTR};
 
-use super::{lower_expr, nanbox_pointer_inline, FnCtx};
+use super::{FnCtx, lower_expr, nanbox_pointer_inline};
 
 pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
     super::proto_key_guard::guarded(ctx, expr, |ctx| lower_unguarded(ctx, expr))
@@ -21,20 +22,41 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             class_name,
             is_static,
         } => {
-            let owner = if let Some(slot) = ctx.current_closure_slot.clone() {
-                let callee = ctx.block().load(I64, &slot);
-                super::nanbox_pointer_inline(ctx.block(), &callee)
-            } else if let Some(callee) = ctx.current_closure_ptr.clone() {
-                super::nanbox_pointer_inline(ctx.block(), &callee)
+            // Only the owner argument of a member holds the class in capture 0.
+            // The running closure can also be an arrow that calls `super()` and
+            // so runs the initializers: its captures are values of the program.
+            // Inside an inlined constructor the owner is that of the function
+            // around the `new`.
+            let inlined = !ctx.inline_new_leaf.is_empty() || !ctx.scalar_ctor_target.is_empty();
+            let is_member = ctx.current_closure_ptr.as_deref() == Some("%generator_owner");
+            let callee = if inlined || !is_member {
+                None
             } else {
+                super::shadow_slot::try_current_closure_ptr_value(ctx)
+            };
+            let Some(callee) = callee else {
                 let cid =
                     ctx.class_ids.get(class_name).copied().ok_or_else(|| {
                         anyhow!("missing lexical class identity for {class_name}")
                     })?;
-                // A direct declaration body has one lexical constructor.
-                // Read it through the shared holder operation; no site cache.
-                super::emit_class_value(ctx.block(), cid)
+                // A class with a static prototype image is evaluated once.
+                let evaluated_once =
+                    crate::codegen::static_shape_ids::static_prototype_layout(cid).is_some();
+                if !*is_static && !evaluated_once {
+                    return Ok(ctx.block().call(
+                        DOUBLE,
+                        "js_class_constructor_home",
+                        &[(I32, &cid.to_string())],
+                    ));
+                }
+                let owner = super::emit_class_value(ctx.block(), cid);
+                return Ok(ctx.block().call(
+                    DOUBLE,
+                    "js_class_method_home",
+                    &[(DOUBLE, &owner), (I32, &(*is_static as u32).to_string())],
+                ));
             };
+            let owner = super::nanbox_pointer_inline(ctx.block(), &callee);
             Ok(ctx.block().call(
                 DOUBLE,
                 "js_class_method_home",
@@ -107,12 +129,19 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             key,
             receiver,
         } => {
-            let rooted_operands: [&perry_hir::Expr; 3] = [home, key, receiver];
+            let name = constant_key(ctx, key);
+            let rooted_operands: &[&perry_hir::Expr] = match &name {
+                Some(_) => &[home, receiver],
+                None => &[home, key, receiver],
+            };
             let (rooted_values, rooted_group) =
-                crate::lower_call::lower_operand_list_rooted(ctx, &rooted_operands)?;
+                crate::lower_call::lower_operand_list_rooted(ctx, rooted_operands)?;
             let home_v = rooted_values[0].clone();
-            let key_v = rooted_values[1].clone();
-            let recv_v = rooted_values[2].clone();
+            let recv_v = rooted_values[rooted_values.len() - 1].clone();
+            let key_v = match name {
+                Some(global) => ctx.block().load(DOUBLE, &global),
+                None => rooted_values[1].clone(),
+            };
             let rooted_result = ctx.block().call(
                 DOUBLE,
                 "js_object_super_get",
@@ -148,6 +177,9 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 let key_value = group.reread(ctx, k)?;
                 let receiver = group.reread(ctx, r)?;
                 let value = group.reread(ctx, v)?;
+                // The store lands on `this`, which a borrowed method takes
+                // from its caller (`o.m.call(Buffer)`).
+                super::builtin_write_guard::check(ctx, key, &receiver, &key_value, Some(&value));
                 Ok(ctx.block().call(
                     DOUBLE,
                     "js_put_value_set",
@@ -172,20 +204,27 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // An instance method's own home binding: the class's prototype.
             if let (Expr::LocalGet(id), Expr::String(method), Expr::This) =
                 (home.as_ref(), key.as_ref(), receiver.as_ref())
+                && ctx.method_home_local.map(|(h, _)| h) == Some(*id)
             {
-                if ctx.method_home_local.map(|(h, _)| h) == Some(*id) {
-                    match super_target(ctx, method) {
-                        Ok(target) => return lower_proven_super_call(ctx, method, args, target),
-                        Err(reason) => record_super_site(ctx, method, "super_generic", reason),
-                    }
+                match super_target(ctx, method) {
+                    Ok(target) => return lower_proven_super_call(ctx, method, args, target),
+                    Err(reason) => record_super_site(ctx, method, "super_generic", reason),
                 }
             }
+            let name = constant_key(ctx, key);
             crate::rooting::with_rooted_group(ctx, args.len() + 4, |ctx, group| {
                 let h = group.lower(ctx, home, true)?;
-                let k = group.lower(ctx, key, true)?;
+                let k = match name {
+                    Some(_) => None,
+                    None => Some(group.lower(ctx, key, true)?),
+                };
                 let r = group.lower(ctx, receiver, true)?;
                 let home_value = group.reread(ctx, h)?;
-                let key_value = group.reread(ctx, k)?;
+                let key_value = match (&name, k) {
+                    (Some(global), _) => ctx.block().load(DOUBLE, global),
+                    (None, Some(k)) => group.reread(ctx, k)?,
+                    (None, None) => unreachable!("a computed key is lowered above"),
+                };
                 let recv = group.reread(ctx, r)?;
                 // Get the callable before argument expressions can observe it.
                 let callable = ctx.block().call(
@@ -239,6 +278,17 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         // conversion needed.
         _ => unreachable!("expr/mod.rs dispatched a variant not handled by this submodule"),
     }
+}
+
+/// The global holding the immortal atom of a constant `super` key, which the
+/// runtime looks up by identity (`js_object_super_get`); `None` for a
+/// computed key.
+fn constant_key(ctx: &mut FnCtx<'_>, key: &Expr) -> Option<String> {
+    let Expr::String(name) = key else {
+        return None;
+    };
+    let idx = ctx.strings.intern(name);
+    Some(format!("@{}", ctx.strings.entry(idx).handle_global))
 }
 
 /// A method body (instance or static) whose home binding (the first `let` that
@@ -312,7 +362,7 @@ fn home_read_unproven(ctx: &FnCtx<'_>, e: &Expr, home: u32) -> bool {
 /// home's parent inherits or owns.
 struct SuperTarget {
     home_cid: u32,
-    chain: Vec<(u32, u32)>,
+    chain: Vec<(u32, crate::layout_ordinals::StaticWord)>,
     body: String,
     arity: usize,
     static_owner: Option<u32>,
@@ -651,15 +701,17 @@ fn record_super_site(ctx: &mut FnCtx<'_>, method: &str, consumer: &str, why: &st
         None,
         consumer,
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        vec![
-            format!("super_method={method}"),
-            format!("super_lowering={why}"),
-        ],
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![
+                format!("super_method={method}"),
+                format!("super_lowering={why}"),
+            ],
+        },
     );
 }
 

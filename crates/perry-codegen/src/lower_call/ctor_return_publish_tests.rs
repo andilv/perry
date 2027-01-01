@@ -18,7 +18,7 @@
 //! `arguments`, `clean_arr_ptr` (which walks GC forwarding chains) and finally
 //! the GC header, per construction, to answer "yes, an object" and hand back
 //! the value the caller already held. Measured on a two-class `new B(x, y)`
-//! loop: 1.65x, and on `benchmarks/issue-8289/cycles.ts` 1.68x.
+//! loop: 1.65x.
 //!
 //! So the positive test asserts the ordinary constructor is back to
 //! `ret undefined` with no override call at all, and the negative asserts the
@@ -56,6 +56,7 @@ fn param(id: u32, name: &str) -> Param {
         default: None,
         decorators: Vec::new(),
         is_rest: false,
+        optional: false,
         arguments_object: None,
     }
 }

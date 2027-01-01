@@ -21,21 +21,10 @@ fn to_property_key(key: Expr, byte_offset: u32) -> Expr {
     }
 }
 
-/// Hidden slot/value pairs for public computed fields in source order. The
-/// values include the required ToPropertyKey coercion.
-pub(crate) fn computed_field_key_initializers(
-    class_body: &[ast::ClassMember],
-    fields: &[ClassField],
-    static_fields: &[ClassField],
-) -> Vec<(String, Expr, u32)> {
-    computed_field_key_initializers_with_order(class_body, fields, static_fields)
-        .into_iter()
-        .map(|(_, name, value, byte_offset)| (name, value, byte_offset))
-        .collect()
-}
-
-/// [`computed_field_key_initializers`] plus each element's absolute ClassBody
-/// position, used to merge field names with computed methods/accessors.
+/// Hidden slot/value pairs for public computed fields in source order, with
+/// each element's absolute ClassBody position (used to merge field names with
+/// computed methods/accessors). The values include the required ToPropertyKey
+/// coercion.
 pub(crate) fn computed_field_key_initializers_with_order(
     class_body: &[ast::ClassMember],
     fields: &[ClassField],
@@ -56,15 +45,15 @@ pub(crate) fn computed_field_key_initializers_with_order(
                     field_idx += 1;
                     field
                 };
-                if let Some(field) = field {
-                    if let Some(key) = field.key_expr.as_ref() {
-                        result.push((
-                            source_order,
-                            field.name.clone(),
-                            to_property_key(key.clone(), field.byte_offset),
-                            field.byte_offset,
-                        ));
-                    }
+                if let Some(field) = field
+                    && let Some(key) = field.key_expr.as_ref()
+                {
+                    result.push((
+                        source_order,
+                        field.name.clone(),
+                        to_property_key(key.clone(), field.byte_offset),
+                        field.byte_offset,
+                    ));
                 }
             }
             ast::ClassMember::PrivateProp(prop) => {
@@ -78,6 +67,28 @@ pub(crate) fn computed_field_key_initializers_with_order(
         }
     }
     result
+}
+
+/// Whether a static accessor of the class has the name of its static field
+/// `name`, or a computed name, which can be the same.
+pub(crate) fn static_accessor_can_own(class_body: &[ast::ClassMember], name: &str) -> bool {
+    class_body.iter().any(|member| match member {
+        ast::ClassMember::Method(m) if m.is_static && m.kind != ast::MethodKind::Method => {
+            !name.starts_with('#')
+                && super::class_decl::static_method_key(m).is_none_or(|key| key == name)
+        }
+        _ => false,
+    })
+}
+
+/// DefineField of a static field that an accessor of the class can own: the
+/// field replaces the accessor, where a store would run its setter.
+pub(crate) fn define_static_over_accessor(class_name: &str, name: &str, value: Expr) -> Expr {
+    Expr::ClassStaticSymbolSet {
+        class_name: class_name.to_string(),
+        key: Box::new(Expr::String(name.to_string())),
+        value: Box::new(value),
+    }
 }
 
 /// Per ClassDefinitionEvaluation step 34, a class's static fields and
@@ -96,49 +107,14 @@ pub(crate) fn computed_field_key_initializers_with_order(
 /// test262 language/statements/class/static-init-sequence.js and
 /// static-init-abrupt.js cover this (a throw inside an earlier block must also skip
 /// the later-positioned field).
-pub(crate) fn build_interleaved_static_init_stmts(
-    class_body: &[ast::ClassMember],
-    class_name: &str,
-    fields: &[ClassField],
-    static_fields: &[ClassField],
-    static_methods: &[Function],
-) -> Vec<Stmt> {
-    build_interleaved_static_init_stmts_impl(
-        class_body,
-        class_name,
-        fields,
-        static_fields,
-        static_methods,
-        true,
-    )
-}
-
-/// Static initialization after a caller has already evaluated and stored all
-/// computed names in source order.
+///
+/// The caller has already evaluated and stored all computed names in source
+/// order (`prepare_ordered_class_computed_names`).
 pub(crate) fn build_interleaved_static_init_stmts_after_computed_names(
     class_body: &[ast::ClassMember],
     class_name: &str,
-    fields: &[ClassField],
     static_fields: &[ClassField],
     static_methods: &[Function],
-) -> Vec<Stmt> {
-    build_interleaved_static_init_stmts_impl(
-        class_body,
-        class_name,
-        fields,
-        static_fields,
-        static_methods,
-        false,
-    )
-}
-
-fn build_interleaved_static_init_stmts_impl(
-    class_body: &[ast::ClassMember],
-    class_name: &str,
-    fields: &[ClassField],
-    static_fields: &[ClassField],
-    static_methods: &[Function],
-    emit_computed_names: bool,
 ) -> Vec<Stmt> {
     let emit_field = |out: &mut Vec<Stmt>, sf: &ClassField| {
         // ClassDefinitionEvaluation defines every static field, one without an
@@ -164,6 +140,10 @@ fn build_interleaved_static_init_stmts_impl(
                 }),
                 value: Box::new(init_value),
             })
+        } else if static_accessor_can_own(class_body, &sf.name) {
+            Stmt::Expr(define_static_over_accessor(
+                class_name, &sf.name, init_value,
+            ))
         } else {
             Stmt::Expr(Expr::StaticFieldSet {
                 byte_offset: sf.byte_offset,
@@ -174,23 +154,7 @@ fn build_interleaved_static_init_stmts_impl(
         });
     };
 
-    // ClassDefinitionEvaluation first evaluates every ComputedPropertyName in
-    // source order. Keep the resolved keys on hidden static slots so static
-    // initialization and each later instance construction reuse the same key.
     let mut out = Vec::new();
-    if emit_computed_names {
-        for (field_name, value, byte_offset) in
-            computed_field_key_initializers(class_body, fields, static_fields)
-        {
-            out.push(Stmt::Expr(Expr::StaticFieldSet {
-                byte_offset,
-                class_name: class_name.to_string(),
-                field_name,
-                value: Box::new(value),
-            }));
-        }
-    }
-
     // Static fields and blocks initialize only after all computed keys above
     // have been resolved. Their relative source order is still preserved.
     let mut field_idx = 0usize;

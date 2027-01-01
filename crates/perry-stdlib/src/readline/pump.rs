@@ -76,7 +76,7 @@ pub(super) fn parse_keypress(chunk: &[u8]) -> Option<(String, bool, bool, bool, 
             b'0'..=b'9' => ((b as char).to_string(), false),
             _ => (seq.clone(), false),
         };
-        let shift = matches!(b, b'A'..=b'Z');
+        let shift = b.is_ascii_uppercase();
         return Some((name, ctrl, shift, false, seq));
     }
     // Anything else — surface the raw sequence with `name == sequence`.
@@ -159,6 +159,7 @@ fn escape_timeout_expired() -> bool {
 /// turnloop P0: the primary agent turns this into an exact `Instant` deadline,
 /// so the exact remainder is returned — rounding up would only flush a lone ESC
 /// late.
+#[cfg(any(test, feature = "async-bridge"))]
 pub(crate) extern "C" fn js_readline_next_wake_ms() -> f64 {
     if STDIN_DESTROYED.load(Ordering::Acquire) || STDIN_PAUSED.load(Ordering::Acquire) {
         return -1.0;
@@ -234,11 +235,11 @@ fn coalesce_escape_sequences(raw: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
             EscState::Invalid => out.extend(acc.drain(..).map(|b| vec![b])),
         }
     }
-    if !acc.is_empty() {
-        if let Ok(mut p) = PENDING_ESCAPE.lock() {
-            *p = acc;
-            arm_escape_timeout();
-        }
+    if !acc.is_empty()
+        && let Ok(mut p) = PENDING_ESCAPE.lock()
+    {
+        *p = acc;
+        arm_escape_timeout();
     }
     out
 }
@@ -288,17 +289,17 @@ fn route_pending_stdin_input() -> bool {
                 let line = String::from_utf8_lossy(&line_buf).into_owned();
                 line_buf.clear();
                 if let Ok(mut queue) = PENDING_LINES.lock() {
-                    queue.push(line);
+                    queue.push((line, true));
                 }
             } else {
                 line_buf.push(byte);
             }
         }
 
-        if !raw_chunks.is_empty() {
-            if let Ok(mut queue) = PENDING_DATA.lock() {
-                queue.append(&mut raw_chunks);
-            }
+        if !raw_chunks.is_empty()
+            && let Ok(mut queue) = PENDING_DATA.lock()
+        {
+            queue.append(&mut raw_chunks);
         }
         // One cooked `'data'` chunk per physical read, preserving #9489's Node
         // chunking while leaving line splitting to the readline consumer.
@@ -318,24 +319,21 @@ fn route_pending_stdin_input() -> bool {
     // producer may publish it while this pump is still classifying an earlier
     // snapshot, so flush only when no later block remains in PENDING_INPUT.
     let eof_drained = stdin_eof_input_drained();
-    if eof_drained {
-        if !line_buf.is_empty() {
-            if (STDIN_DATA_FLOWING.load(Ordering::Acquire)
-                || STDIN_PULL_MODE.load(Ordering::Acquire))
-                && !RAW_MODE.load(Ordering::Acquire)
-            {
-                if let Ok(mut queue) = PENDING_DATA.lock() {
-                    queue.push(std::mem::take(&mut *line_buf));
-                }
-            } else if !RAW_MODE.load(Ordering::Acquire) {
-                if line_buf.last() == Some(&b'\r') {
-                    line_buf.pop();
-                }
-                let line = String::from_utf8_lossy(&line_buf).into_owned();
-                line_buf.clear();
-                if let Ok(mut queue) = PENDING_LINES.lock() {
-                    queue.push(line);
-                }
+    if eof_drained && !line_buf.is_empty() {
+        if (STDIN_DATA_FLOWING.load(Ordering::Acquire) || STDIN_PULL_MODE.load(Ordering::Acquire))
+            && !RAW_MODE.load(Ordering::Acquire)
+        {
+            if let Ok(mut queue) = PENDING_DATA.lock() {
+                queue.push(std::mem::take(&mut *line_buf));
+            }
+        } else if !RAW_MODE.load(Ordering::Acquire) {
+            if line_buf.last() == Some(&b'\r') {
+                line_buf.pop();
+            }
+            let line = String::from_utf8_lossy(&line_buf).into_owned();
+            line_buf.clear();
+            if let Ok(mut queue) = PENDING_LINES.lock() {
+                queue.push((line, false));
             }
         }
     }
@@ -438,10 +436,13 @@ pub extern "C" fn js_readline_process_pending() -> i32 {
             // not this snapshot, so keep the snapshot in mutable handles and
             // reload each pointer immediately before dispatch.
             let callback_scope = perry_runtime::gc::RuntimeHandleScope::new();
+            let mut callbacks_keep = perry_runtime::gc::RootedSlice::new();
             let callback_handles: Vec<_> = readable_callbacks
                 .iter()
                 .map(|l| {
-                    let handle = callback_scope.root_raw_const_ptr(l.cb as *const ClosureHeader);
+                    let handle = callback_scope
+                        .root_raw_const_ptr(l.cb as *const ClosureHeader)
+                        .held(&mut callbacks_keep);
                     (handle, l.once)
                 })
                 .collect();
@@ -478,7 +479,14 @@ pub extern "C" fn js_readline_process_pending() -> i32 {
         let handle = callback_scope.root_raw_const_ptr(l.cb as *const ClosureHeader);
         (handle, l.once)
     };
-    let mut keypress_callback_handles: Vec<_> = keypress_callbacks.iter().map(&root).collect();
+    let mut keypress_keep = perry_runtime::gc::RootedSlice::new();
+    let mut keypress_callback_handles: Vec<_> = keypress_callbacks
+        .iter()
+        .map(|l| {
+            let (handle, once) = root(l);
+            (handle.held(&mut keypress_keep), once)
+        })
+        .collect();
     for chunk in chunks {
         // #9490: decode ONCE per chunk, above the listener loop. The UTF-8
         // decoder is stateful; decoding per listener fed the same bytes
@@ -486,6 +494,7 @@ pub extern "C" fn js_readline_process_pending() -> i32 {
         // absorbed whole into a held partial (a code point split across this
         // read boundary), for which Node emits no `'data'` event.
         let chunk_scope = perry_runtime::gc::RuntimeHandleScope::new();
+        let mut data_callback_keep = perry_runtime::gc::RootedSlice::new();
         let data_callback_handles: Vec<_> = if data_flowing {
             DATA_CALLBACKS
                 .lock()
@@ -493,7 +502,12 @@ pub extern "C" fn js_readline_process_pending() -> i32 {
                     v.iter()
                         .map(|l| {
                             let ptr = l.cb as *const ClosureHeader;
-                            (chunk_scope.root_raw_const_ptr(ptr), l.once)
+                            (
+                                chunk_scope
+                                    .root_raw_const_ptr(ptr)
+                                    .held(&mut data_callback_keep),
+                                l.once,
+                            )
                         })
                         .collect()
                 })
@@ -562,7 +576,7 @@ pub extern "C" fn js_readline_process_pending() -> i32 {
     // Drain line-mode lines → question (one-shot) or 'line' callback.
     // A paused stdin holds queued lines back, mirroring Node where
     // `rl.pause()` stops 'line' delivery until resume.
-    let lines: Vec<String> = if STDIN_PAUSED.load(Ordering::Acquire) {
+    let lines: Vec<(String, bool)> = if STDIN_PAUSED.load(Ordering::Acquire) {
         Vec::new()
     } else {
         let mut q = match PENDING_LINES.lock() {
@@ -571,28 +585,12 @@ pub extern "C" fn js_readline_process_pending() -> i32 {
         };
         std::mem::take(&mut *q)
     };
-    for line in lines {
-        let str_ptr = js_string_from_bytes(line.as_ptr(), line.len() as u32);
-        let arg = f64::from_bits(JSValue::string_ptr(str_ptr).bits());
-        let q_cb = QUESTION_CALLBACK.with(|cb| cb.borrow_mut().take());
-        if let Some(cb_i64) = q_cb {
-            let closure = cb_i64 as *const ClosureHeader;
-            js_closure_call1(closure, perry_runtime::closure::plain_call_receiver(), arg);
-            fired += 1;
-            continue;
+    for (line, whole) in lines {
+        if !whole && events::is_closed(STDIN_READLINE_HANDLE) {
+            break;
         }
-        let line_cb = LINE_CALLBACK.with(|cb| *cb.borrow());
-        if let Some(cb_i64) = line_cb {
-            let closure = cb_i64 as *const ClosureHeader;
-            js_closure_call1(closure, perry_runtime::closure::plain_call_receiver(), arg);
-            fired += 1;
-        }
-        // `for await (const line of rl)` is one more 'line' listener: it
-        // buffers lines that arrive before its next `next()`.
-        if stdin_async_iter_open() {
-            deliver_async_iter_line(STDIN_READLINE_HANDLE, line);
-            fired += 1;
-        }
+        let line = take_pending(STDIN_READLINE_HANDLE) + &line;
+        fired += deliver_line(STDIN_READLINE_HANDLE, line, true);
     }
 
     // Physical EOF closes an active readline interface and independently
@@ -600,11 +598,6 @@ pub extern "C" fn js_readline_process_pending() -> i32 {
     // fired the first event without stdin actually ending, so the two
     // one-shot states must not be conflated.
     if eof_drained {
-        let readline_close_already = CLOSE_FIRED.with(|f| {
-            let was = *f.borrow();
-            *f.borrow_mut() = true;
-            was
-        });
         let stdin_end_already = STDIN_END_FIRED.swap(true, Ordering::AcqRel);
         if !stdin_end_already {
             // #9490: flush the stream decoder first — a sequence left
@@ -620,10 +613,13 @@ pub extern "C" fn js_readline_process_pending() -> i32 {
                 perry_runtime::os::stdin_encoding_flush_jsvalue()
             } {
                 let flush_scope = perry_runtime::gc::RuntimeHandleScope::new();
+                let mut flush_keep = perry_runtime::gc::RootedSlice::new();
                 let flush_handles: Vec<_> = flush_targets
                     .iter()
                     .map(|l| {
-                        let handle = flush_scope.root_raw_const_ptr(l.cb as *const ClosureHeader);
+                        let handle = flush_scope
+                            .root_raw_const_ptr(l.cb as *const ClosureHeader)
+                            .held(&mut flush_keep);
                         (handle, l.once)
                     })
                     .collect();
@@ -644,19 +640,11 @@ pub extern "C" fn js_readline_process_pending() -> i32 {
                 }
             }
         }
-        if !readline_close_already {
-            // A resolved `next()` is work for this tick: count it so the loop
-            // runs its reaction before deciding the program is idle.
-            if end_async_iter(STDIN_READLINE_HANDLE) {
-                fired += 1;
-            }
-            let cb = CLOSE_CALLBACK.with(|c| c.borrow_mut().take());
-            if let Some(cb_i64) = cb {
-                let closure = cb_i64 as *const ClosureHeader;
-                js_closure_call0(closure, perry_runtime::closure::plain_call_receiver());
-                fired += 1;
-            }
+        let written = take_pending(STDIN_READLINE_HANDLE);
+        if !written.is_empty() {
+            fired += deliver_line(STDIN_READLINE_HANDLE, written, false);
         }
+        fired += close_interface(STDIN_READLINE_HANDLE);
         if !stdin_end_already {
             // Every `process.stdin.on("end" | "close", …)` listener, in
             // registration order. Node fires all of them; the previous
@@ -665,9 +653,15 @@ pub extern "C" fn js_readline_process_pending() -> i32 {
                 .lock()
                 .map(|mut v| std::mem::take(&mut *v))
                 .unwrap_or_default();
-            for listener in end_cbs {
+            // The registry no longer names them, and each call can collect.
+            let end_scope = perry_runtime::gc::RuntimeHandleScope::new();
+            let end_handles: perry_runtime::gc::RootedSlice<'_> = end_cbs
+                .iter()
+                .map(|listener| end_scope.root_raw_const_ptr(listener.cb as *const ClosureHeader))
+                .collect();
+            for callback in &end_handles {
                 js_closure_call0(
-                    listener.cb as *const ClosureHeader,
+                    callback.get_raw_const_ptr::<ClosureHeader>(),
                     perry_runtime::closure::plain_call_receiver(),
                 );
                 fired += 1;
@@ -715,14 +709,10 @@ pub extern "C" fn js_readline_has_active() -> i32 {
             .lock()
             .map(|v| !v.is_empty())
             .unwrap_or(false);
-    let has_line_callbacks = QUESTION_CALLBACK.with(|c| c.borrow().is_some())
-        || LINE_CALLBACK.with(|c| c.borrow().is_some())
-        || stdin_async_iter_open();
+    let has_line_callbacks = events::stdin_line_awaited() || stdin_async_iter_open();
     // An open `for await` over the stdin interface listens for close too:
     // it must see the EOF dispatch that ends it.
-    let has_readline_close_cb = (!CLOSE_FIRED.with(|f| *f.borrow())
-        && CLOSE_CALLBACK.with(|c| c.borrow().is_some()))
-        || stdin_async_iter_open();
+    let has_readline_close_cb = events::stdin_close_awaited() || stdin_async_iter_open();
     // `end`/`close` listeners alone do not start the reader, so they hold the
     // loop only while another consumer has it running.
     let has_stdin_end_cb = !STDIN_END_FIRED.load(Ordering::Acquire)

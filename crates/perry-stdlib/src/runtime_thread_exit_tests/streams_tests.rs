@@ -91,8 +91,7 @@ mod web_streams {
             let readable = s::stream_id(s::js_transform_stream_readable(transform));
             let writable = s::stream_id(s::js_transform_stream_writable(transform));
             // readableStrategy undefined => highWaterMark 0 => initial
-            // backpressure: the write job parks in TRANSFORM_BACKPRESSURED_JOBS
-            // (keyed by the readable) and counts in TRANSFORM_PENDING_WRITES.
+            // backpressure: the write waits in the writable's record.
             let writer = s::js_writable_stream_get_writer(s::stream_value(writable));
             s::js_writer_write(writer, string_value("chunk-11471"));
             let transform = s::stream_id(transform);
@@ -161,8 +160,8 @@ mod zlib_payloads {
     use super::*;
     use std::ffi::c_void;
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     };
     struct Watched {
         resource: *mut c_void,
@@ -178,6 +177,7 @@ mod zlib_payloads {
         perry_runtime::native_payload::PayloadVTable {
             drop: drop_watched,
             stream: None,
+            release: perry_runtime::native_payload::ReleaseKind::Foreign,
         };
     unsafe extern "C" {
         fn js_nm_install_zlib();
@@ -245,6 +245,9 @@ mod zlib_payloads {
             }
             if retire {
                 perry_runtime::agent::retire_agent(agent);
+            } else {
+                // The natural end of a program's thread, not of a worker.
+                perry_runtime::gc::js_gc_release_current_thread_collection_side_allocations();
             }
         })
         .join()

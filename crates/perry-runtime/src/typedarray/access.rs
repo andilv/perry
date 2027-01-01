@@ -39,7 +39,7 @@ pub extern "C" fn js_typed_array_get(ta: *const TypedArrayHeader, index: i32) ->
     let cell = match classify_element_read_receiver(ta as u64) {
         ElementReadReceiver::TypedArray(cell) => cell,
         ElementReadReceiver::Ordinary(receiver) => {
-            return crate::value::js_dyn_index_get(receiver, f64::from(index))
+            return crate::value::js_dyn_index_get(receiver, f64::from(index));
         }
         // Was `0.0`. `undefined` is the ECMAScript answer and the one node
         // prints: `let P: Int32Array = new Int32Array(1); P = 42 as any; P[0]`
@@ -113,8 +113,7 @@ pub fn bigint_lane_bits(ta: *const TypedArrayHeader, index: i32) -> Option<u64> 
         }
         let slot = data_ptr(ta).add(
             index as usize
-                * crate::typedarray::elem_size_for_kind(crate::typedarray::element_kind(ta))
-                    as usize,
+                * crate::typedarray::elem_size_for_kind(crate::typedarray::element_kind(ta)),
         );
         Some(*(slot as *const u64))
     }
@@ -142,150 +141,12 @@ pub fn set_bigint_lane_bits(ta: *mut TypedArrayHeader, index: i32, bits: u64) ->
         }
         let slot = data_ptr(ta).add(
             index as usize
-                * crate::typedarray::elem_size_for_kind(crate::typedarray::element_kind(ta))
-                    as usize,
+                * crate::typedarray::elem_size_for_kind(crate::typedarray::element_kind(ta)),
         );
         *(slot as *mut u64) = bits;
         true
     }
 }
-
-/// Cold fallback for the codegen inline **checked i32** typed-array element read
-/// (integer-kind receivers reached through an erased / typed parameter — e.g.
-/// `function f(S: Int32Array){ return S[i] | 0 }`). The inline path serves the
-/// overwhelmingly common inline-storage, correct-kind, in-bounds case with a
-/// bare native load, and yields `0` directly for a genuine in-kind out-of-bounds
-/// read (`== ToInt32(undefined)`, the only observable value in the i32/ToInt32
-/// consumer context that path serves). It routes here only when its guard
-/// rejects the access — a view/detached/resizable backing
-/// (`TA_STORAGE_EXTERNAL`), a kind-cache miss, or a receiver that is not the
-/// statically-expected kind. This helper performs the full ECMAScript
-/// IntegerIndexedExotic `[[Get]]` (bounds-checked, view-aware, detach-safe) and
-/// applies `ToInt32` to the result (`undefined` / non-finite -> `0`). Because it
-/// is only ever consumed where the surrounding expression `ToInt32`s the value,
-/// returning the i32 directly is exact.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_typed_array_read_int32(ta: *const TypedArrayHeader, index: i32) -> i32 {
-    // Memory safety: this cold fallback is entered on a kind-cache miss / wrong
-    // runtime kind, which INCLUDES a receiver that is not actually a typed array
-    // — TS types are erased, so `function f(S: Int32Array){ S[i] }` compiles the
-    // statically-emitted checked path but may be called with an arbitrary value.
-    // `js_typed_array_get` would read `crate::typedarray::element_length(ta)` (a `TypedArrayHeader` field)
-    // before classifying the pointer, type-confusing the first GC-header read.
-    // Validate the raw pointer is a registered typed array first (the same gate
-    // `strict_typed_array_from_raw` uses — it covers native/inline views); a
-    // non-typed-array receiver has no element to read, and
-    // `ToInt32(undefined) == 0` in this i32 consumer context.
-    let ta = clean_ta_ptr(ta);
-    if ta.is_null() {
-        return 0;
-    }
-    if lookup_typed_array_kind(ta as usize).is_none() {
-        // #9342, i32 twin of the `js_typed_array_read_f64` fix: a registry
-        // miss must recover the element, not invent one. Perry's `Uint8Array`
-        // is a `BufferHeader` (buffer registries) that this registry can never
-        // contain, so a "Uint8Array"-proven receiver in `| 0` context read `0`
-        // for every element. Buffer receivers read the byte
-        // (`ToInt32(undefined) == 0` for OOB); everything else falls through
-        // to `js_typed_array_get`, which classifies the receiver BEFORE any
-        // header deref (`classify_element_read_receiver`, #8109) — the
-        // "would read `crate::typedarray::element_length(ta)` before classifying" hazard in the doc
-        // above predates that classifier.
-        let addr = ta as usize;
-        if crate::buffer::is_registered_buffer(addr) {
-            let v = crate::buffer::js_buffer_index_get_value(
-                addr as *const crate::buffer::BufferHeader,
-                index,
-            );
-            // In-range: an exact 0..=255 byte. OOB: TAG_UNDEFINED, and
-            // `ToInt32(undefined) == 0`.
-            return if v.is_finite() { v as i32 } else { 0 };
-        }
-    }
-    let v = js_typed_array_get(ta, index);
-    // `js_typed_array_get` returns a plain finite f64 element for an in-bounds
-    // read and TAG_UNDEFINED (a NaN) for OOB. `ToInt32` maps NaN / ±Inf -> 0.
-    if !v.is_finite() {
-        return 0;
-    }
-    const TWO_32: f64 = 4_294_967_296.0;
-    (v.trunc().rem_euclid(TWO_32) as u32) as i32
-}
-
-// Codegen-only export: the inline checked-i32 read emits the call in
-// `perry-codegen/src/expr/i32_fast_path.rs`; a whole-program bitcode link is
-// otherwise free to internalize and dead-strip it (it has no internal Rust
-// caller). The `#[used]` anchor pins it, mirroring the getter above.
-#[cfg(feature = "keepalive-anchors")]
-#[used(compiler)]
-static KEEP_JS_TYPED_ARRAY_READ_INT32: extern "C" fn(*const TypedArrayHeader, i32) -> i32 =
-    js_typed_array_read_int32;
-
-/// Cold fallback for the codegen inline **checked f64** typed-array element read
-/// (a typed-array parameter read in *numeric* context — `bcryptjs`'s
-/// `_encipher` S-box reads `n = S[l >>> 24]; n += S[...]`, where the element
-/// flows into `+`/`+=` rather than `| 0`). The inline path
-/// (`perry-codegen/src/expr/ta_param_f64_read.rs`) serves the common
-/// inline-storage, correct-kind case with a bare native load widened to f64, and
-/// yields the `TAG_UNDEFINED` double directly for a genuine out-of-bounds read —
-/// **bit-exact** with [`js_typed_array_get`] (numeric element in-bounds,
-/// `TAG_UNDEFINED` OOB), so the fast path is a pure call→load swap needing no
-/// consumer-context analysis. It routes here only on a guard miss
-/// (view/detached/resizable backing, kind-cache miss, or a receiver that is not
-/// the statically-expected kind).
-///
-/// Memory safety mirrors [`js_typed_array_read_int32`]: a kind-cache miss can be
-/// entered with a receiver that is not a typed array at all (TS types are
-/// erased), so validate the raw pointer is a registered typed array before any
-/// header deref. A registry miss recovers the element rather than inventing
-/// `undefined` (#9342/#8111): buffer receivers read the byte, everything else
-/// takes `js_typed_array_get`'s classifier dispatch.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_typed_array_read_f64(ta: *const TypedArrayHeader, index: i32) -> f64 {
-    let ta = clean_ta_ptr(ta);
-    if ta.is_null() {
-        return f64::from_bits(crate::value::TAG_UNDEFINED);
-    }
-    if lookup_typed_array_kind(ta as usize).is_none() {
-        // #9342: a registry miss is NOT proof there is no element. Perry's
-        // `Uint8Array` is a `BufferHeader` (buffer registries), invisible to
-        // the typed-array kind registry — so this arm used to answer
-        // `undefined` for every in-range read through a "Uint8Array"-proven
-        // receiver. Same defect class as #8111: recover the element instead.
-        // Buffer receivers read the byte; anything else inherits
-        // `js_typed_array_get`'s #8109 receiver-classifier dispatch
-        // (header-wins for an unregistered real TA, ordinary `[[Get]]` for a
-        // plain array/object/string, `undefined` for a non-receiver).
-        let addr = ta as usize;
-        if crate::buffer::is_registered_buffer(addr) {
-            return crate::buffer::js_buffer_index_get_value(
-                addr as *const crate::buffer::BufferHeader,
-                index,
-            );
-        }
-    }
-    js_typed_array_get(ta, index)
-}
-
-// Codegen-only export (see the i32 sibling above): pin under whole-program LTO.
-#[cfg(feature = "keepalive-anchors")]
-#[used(compiler)]
-static KEEP_JS_TYPED_ARRAY_READ_F64: extern "C" fn(*const TypedArrayHeader, i32) -> f64 =
-    js_typed_array_read_f64;
-
-/// Access uses the common cell header and current owner storage. Any derived
-/// data address is consumed without collection, or retained with its owner.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_u8_buffer_read_f64(target: *const TypedArrayHeader, index: i32) -> f64 {
-    let addr = strip_nanbox(target as u64);
-    js_uint8array_index_get_value(addr as *const TypedArrayHeader, index)
-}
-
-// Codegen-only export: pin under whole-program LTO (mirrors the siblings).
-#[cfg(feature = "keepalive-anchors")]
-#[used(compiler)]
-static KEEP_JS_U8_BUFFER_READ_F64: extern "C" fn(*const TypedArrayHeader, i32) -> f64 =
-    js_u8_buffer_read_f64;
 
 /// #2063 — dynamic / string-key `[[Get]]` on a TypedArray (`ta[key]`).
 ///
@@ -446,8 +307,8 @@ pub(crate) fn typed_array_set_element(cell: TypedArrayCell, index: i64, value: f
 /// (§23.2.3.24.1 SetTypedArrayFromArrayLike), which is observable: a throwing
 /// element coercion must leave earlier elements written.
 enum SetSource {
-    /// Numeric source already read into f64 element values (Buffer).
-    Buffered(Vec<f64>),
+    /// A Buffer: its elements are bytes, copied by [`copy_bytes`].
+    Bytes(*const crate::buffer::BufferHeader),
     /// Primitive string source: one single-unit string per element.
     CodeUnits(Vec<u16>),
     /// Another typed array: coercion-free, copied by [`copy_typed_array`].
@@ -487,17 +348,10 @@ unsafe fn classify_set_source(source_value: f64, dst_kind: u8) -> Option<SetSour
         );
         return Some(SetSource::CodeUnits(units.unwrap_or_default()));
     }
-    let bits = source_value.to_bits();
-    let top16 = bits >> 48;
-    let addr = if top16 == 0x7FFD {
-        (bits & 0x0000_FFFF_FFFF_FFFF) as usize
-    } else if top16 == 0 && bits >= 0x10000 && crate::buffer::header_is_owned(bits as usize) {
-        // A raw word must be vouched for by the allocator before the probes
-        // below read its header (#10694); a subnormal number has this shape.
-        bits as usize
-    } else {
+    let addr = crate::value::addr_class::object_ref_addr(source_value);
+    if addr == 0 {
         return Some(SetSource::Empty);
-    };
+    }
 
     // Source is another typed array (coercion-free).
     if lookup_typed_array_kind(addr).is_some() {
@@ -515,13 +369,7 @@ unsafe fn classify_set_source(source_value: f64, dst_kind: u8) -> Option<SetSour
         if bigint::is_bigint_kind(dst_kind) {
             bigint::throw_bigint_number_mix();
         }
-        let src = addr as *const crate::buffer::BufferHeader;
-        let len = crate::buffer::store::validated_length(src as usize);
-        let mut out = Vec::with_capacity(len);
-        for i in 0..len {
-            out.push(crate::buffer::js_buffer_get(src, i as i32) as f64);
-        }
-        return Some(SetSource::Buffered(out));
+        return Some(SetSource::Bytes(addr as *const crate::buffer::BufferHeader));
     }
 
     if addr >= crate::gc::GC_HEADER_SIZE + 0x1000
@@ -553,6 +401,13 @@ unsafe fn classify_set_source(source_value: f64, dst_kind: u8) -> Option<SetSour
     Some(SetSource::Empty)
 }
 
+/// `typed_array_has_shared_backing` without its typed-array lookup: the caller
+/// resolved `cell` as a byte cell.
+unsafe fn has_shared_owner(cell: usize) -> bool {
+    (*crate::buffer::store::header(crate::buffer::store::owner(cell))).obj_type & !0x20
+        == crate::gc::GC_TYPE_BUFFER_SHARED_ARRAY_BUFFER
+}
+
 /// `ta`'s element storage resolved once for a run of stores that runs no user
 /// code and allocates nothing: the element kind, its width and the address of
 /// element `base`. `None` for shared memory, whose stores keep the
@@ -561,11 +416,7 @@ unsafe fn resolved_destination(
     ta: *mut TypedArrayHeader,
     base: usize,
 ) -> Option<(u8, usize, *mut u8)> {
-    // `typed_array_has_shared_backing` without its typed-array lookup: the
-    // caller resolved `ta` as one.
-    if (*crate::buffer::store::header(crate::buffer::store::owner(ta as usize))).obj_type & !0x20
-        == crate::gc::GC_TYPE_BUFFER_SHARED_ARRAY_BUFFER
-    {
+    if has_shared_owner(ta as usize) {
         return None;
     }
     let kind = crate::typedarray::element_kind(ta);
@@ -643,6 +494,32 @@ unsafe fn number_prefix<const KIND: u8>(
     k
 }
 
+/// [`copy_typed_array`] of the first `len` bytes of the Buffer `src`. An
+/// element of one byte takes them as they are, with memmove semantics; for
+/// another kind or shared memory they are read before the first store.
+unsafe fn copy_bytes(
+    ta: *mut TypedArrayHeader,
+    base: usize,
+    src: *const crate::buffer::BufferHeader,
+    len: usize,
+) {
+    if len > 0
+        && !has_shared_owner(src as usize)
+        && let Some((KIND_INT8 | KIND_UINT8 | KIND_UINT8_CLAMPED, _, dst)) =
+            resolved_destination(ta, base)
+    {
+        // GC_STORE_AUDIT(POINTER_FREE): element bytes of two data buffers.
+        std::ptr::copy(crate::buffer::store::data(src as usize), dst, len);
+        return;
+    }
+    let bytes: Vec<u8> = (0..len)
+        .map(|i| crate::buffer::js_buffer_get(src, i as i32) as u8)
+        .collect();
+    for (i, byte) in bytes.into_iter().enumerate() {
+        store_at(ta, base + i, f64::from(byte));
+    }
+}
+
 /// SetTypedArrayFromTypedArray of `src` (`len` elements, kinds already
 /// validated) into `ta` from element `base`. The same element type is a byte
 /// copy with memmove semantics, which is the spec's clone-then-copy when both
@@ -659,26 +536,26 @@ unsafe fn copy_typed_array(
         return;
     }
     let skind = crate::typedarray::element_kind(src);
-    if !typed_array_has_shared_backing(src) {
-        if let Some((dkind, dsize, dst)) = resolved_destination(ta, base) {
-            let ssize = crate::typedarray::elem_size_for_kind(skind);
-            let sp = data_ptr(src);
-            if skind == dkind {
-                std::ptr::copy(sp, dst, len * dsize);
-                return;
+    if !typed_array_has_shared_backing(src)
+        && let Some((dkind, dsize, dst)) = resolved_destination(ta, base)
+    {
+        let ssize = crate::typedarray::elem_size_for_kind(skind);
+        let sp = data_ptr(src);
+        if skind == dkind {
+            std::ptr::copy(sp, dst, len * dsize);
+            return;
+        }
+        let (s0, s1) = (sp as usize, sp as usize + len * ssize);
+        let (d0, d1) = (dst as usize, dst as usize + len * dsize);
+        if !bigint::is_bigint_kind(skind) && (s1 <= d0 || d1 <= s0) {
+            for i in 0..len {
+                store_raw(
+                    dst.add(i * dsize),
+                    dkind,
+                    load_number_raw(sp.add(i * ssize), skind),
+                );
             }
-            let (s0, s1) = (sp as usize, sp as usize + len * ssize);
-            let (d0, d1) = (dst as usize, dst as usize + len * dsize);
-            if !bigint::is_bigint_kind(skind) && (s1 <= d0 || d1 <= s0) {
-                for i in 0..len {
-                    store_raw(
-                        dst.add(i * dsize),
-                        dkind,
-                        load_number_raw(sp.add(i * ssize), skind),
-                    );
-                }
-                return;
-            }
+            return;
         }
     }
     // The kinds are validated: both sides are BigInt or neither is.
@@ -716,7 +593,7 @@ pub extern "C" fn js_typed_array_set_from(
     // The conversions below run user code that can collect: the source can move,
     // and the receiver (which does not) can lose its last reference.
     let scope = crate::gc::RuntimeHandleScope::new();
-    scope.root_raw_mut_ptr(ta);
+    let _kept = scope.root_raw_mut_ptr(ta);
     let source_root = scope.root_nanbox_f64(source_value);
     // targetOffset = ToIntegerOrInfinity(offset): ToNumber (valueOf-aware),
     // NaN → 0, ±Infinity preserved so a negative/out-of-range infinite offset
@@ -738,7 +615,7 @@ pub extern "C" fn js_typed_array_set_from(
             None => throw_type_error(b"Cannot convert undefined or null to object"),
         };
         let src_len = match &source {
-            SetSource::Buffered(v) => v.len(),
+            SetSource::Bytes(src) => crate::buffer::store::validated_length(*src as usize),
             SetSource::CodeUnits(v) => v.len(),
             SetSource::TypedArray(src) => crate::buffer::store::validated_length(*src as usize),
             SetSource::Array(_, n) | SetSource::ArrayLike(_, n) => *n,
@@ -760,12 +637,7 @@ pub extern "C" fn js_typed_array_set_from(
             }
         };
         match source {
-            // Coercion-free numeric source: bulk store (already overlap-buffered).
-            SetSource::Buffered(elems) => {
-                for (i, v) in elems.into_iter().enumerate() {
-                    store_at(ta, base + i, v);
-                }
-            }
+            SetSource::Bytes(src) => copy_bytes(ta, base, src, src_len),
             // SetTypedArrayFromArrayLike: interleave Get + ToNumber/ToBigInt + Set
             // per element so a throwing element coercion leaves earlier elements
             // written ("values are set until exception").
@@ -825,8 +697,9 @@ pub extern "C" fn js_typed_array_copy_within(
     // Each conversion can run a `valueOf` that collects: the operands are read
     // from their roots, and the receiver (which does not move) stays alive.
     let scope = crate::gc::RuntimeHandleScope::new();
-    scope.root_raw_mut_ptr(ta);
-    let args = scope.root_args(&[target_value, start_value, end_value]);
+    let _kept = scope.root_raw_mut_ptr(ta);
+    let args_buf = [target_value, start_value, end_value];
+    let args = scope.root_args(&args_buf);
     unsafe {
         let len = crate::buffer::store::validated_length(ta as usize) as i64;
         let rel = |v: f64| -> i64 {
@@ -861,6 +734,14 @@ pub extern "C" fn js_typed_array_copy_within(
         let count = count.min(current - from).min(current - to).max(0) as usize;
         let from = from as usize;
         let to = to as usize;
+        // The bytes are copied as they are (23.2.3.6 step 17), and the kinds of
+        // both blocks are one: a move within the receiver's memory. Nothing
+        // above it left a conversion to run.
+        if let Some((_, size, dst)) = resolved_destination(ta, to) {
+            // GC_STORE_AUDIT(POINTER_FREE): element bytes within one data buffer.
+            std::ptr::copy(data_ptr(ta).add(from * size), dst, count * size);
+            return ta;
+        }
         // Buffer the source block first (overlap-safe).
         if bigint::is_bigint_kind(crate::typedarray::element_kind(ta)) {
             let block: Vec<u64> = (0..count)
@@ -913,11 +794,7 @@ pub extern "C" fn js_uint8array_get(target: *const TypedArrayHeader, index: i32)
         return 0;
     }
     let n = jsvalue_to_f64(value);
-    if n.is_finite() {
-        n as i32
-    } else {
-        0
-    }
+    if n.is_finite() { n as i32 } else { 0 }
 }
 
 /// `uint8array[i]` / `buffer[i]` read as a JS value. Mirrors the dispatch of

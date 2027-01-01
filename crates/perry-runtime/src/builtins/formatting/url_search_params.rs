@@ -13,12 +13,13 @@
 //!   yielded, one per line when the same items inspected as an array would
 //!   break; `URLSearchParams Iterator {  }` when nothing is left.
 
-use super::array_layout::{inspect_string_pieces, inspect_string_value, STRING_PIECE_SEPARATOR};
+use super::array_layout::{STRING_PIECE_SEPARATOR, inspect_string_pieces, inspect_wtf8_value};
+use super::colors::styled;
 use super::inspect_settings;
-use super::value_repr::{array_body, hidden_length_entry, ArrayEntry};
+use super::value_repr::{ArrayEntry, array_body, hidden_length_entry};
 use crate::object::ObjectHeader;
 use crate::url::search_params_iter::{
-    remaining_pairs, KIND_ENTRIES, KIND_KEYS, URL_SEARCH_PARAMS_ITERATOR_CLASS_ID,
+    KIND_ENTRIES, KIND_KEYS, URL_SEARCH_PARAMS_ITERATOR_CLASS_ID, remaining_pairs,
 };
 
 /// Node's rendering of `obj` when it is a URLSearchParams, a subclass
@@ -73,8 +74,8 @@ fn format_params(name: &str, pairs: &[(String, String)]) -> String {
     custom_inspect_params(
         || name.to_string(),
         pairs,
-        inspect_settings().break_length as f64,
-        |quoted| quoted,
+        super::settings::break_length(),
+        |quoted| styled(quoted, "string"),
     )
 }
 
@@ -144,14 +145,19 @@ fn array_of(items: &[String]) -> String {
 fn format_iterator(kind: i32, pairs: &[(f64, f64)], depth: usize) -> String {
     // Each item is `inspect(item)` with a fresh context, as Node's
     // `innerInspect` does.
-    let string = |value: f64| {
-        inspect_string_value(&super::jsvalue_string_content(value).unwrap_or_default(), 0)
-    };
-    let items: Vec<String> = pairs
+    let string = |text: &[u8]| inspect_wtf8_value(text, 0);
+    // Styling a string can run the program, which may delete the entries still
+    // to come, and nothing else holds their strings: all are read before.
+    let text = |value: f64| super::jsvalue_string_wtf8(value).unwrap_or_default();
+    let texts: Vec<_> = pairs
         .iter()
-        .map(|&(name, value)| match kind {
+        .map(|&(name, value)| (text(name), text(value)))
+        .collect();
+    let items: Vec<String> = texts
+        .iter()
+        .map(|(name, value)| match kind {
             KIND_KEYS => string(name),
-            KIND_ENTRIES if depth + 1 > inspect_settings().depth => "[Array]".to_string(),
+            KIND_ENTRIES if super::past_depth(depth + 1) => "[Array]".to_string(),
             KIND_ENTRIES => array_of(&[string(name), string(value)]),
             _ => string(value),
         })

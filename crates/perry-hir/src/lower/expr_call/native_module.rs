@@ -7,8 +7,9 @@ use swc_ecma_ast as ast;
 
 use super::reflect_args::{take_reflect_ktp_args, take_reflect_kvtp_args, take_reflect_tp_args};
 use crate::ir::*;
+use crate::types::Type;
 
-use super::super::{is_generator_call_expr, lower_expr, LoweringContext};
+use super::super::{LoweringContext, is_generator_call_expr};
 use super::os::user_info_expr_for_call;
 
 mod buffer_statics;
@@ -211,20 +212,19 @@ fn is_submodule_export(module: &str, export: &str) -> bool {
 /// trade a wrong answer for no answer. Every name this returns `true` for
 /// resolves through `dispatch_native_module_method` in the runtime.
 fn name_is_node_builtin_namespace(ctx: &LoweringContext, name: &str) -> bool {
-    if let Some((module, export)) = ctx.lookup_native_module(name) {
-        if is_node_core(module)
-            && is_top_level_module(module)
-            && export.is_none_or(|e| is_submodule_export(module, e))
-        {
-            return true;
-        }
+    if let Some((module, export)) = ctx.lookup_native_module(name)
+        && is_node_core(module)
+        && is_top_level_module(module)
+        && export.is_none_or(|e| is_submodule_export(module, e))
+    {
+        return true;
     }
     ctx.lookup_builtin_module_alias(name)
         .is_some_and(|m| is_node_core(m) && is_top_level_module(m))
 }
 
-/// Reject the slash sub-module tags (`fs/promises`, `dns/promises`,
-/// `assert/strict`).
+/// Reject the slash sub-module tags (`fs/promises`, `dns/promises`) except
+/// `assert/strict`, which has the same kind of namespace as `assert`.
 ///
 /// A NAMED import of one (`import { promises } from "node:fs"`) registers under
 /// the slash tag, but its local does not read back as a dispatchable namespace
@@ -235,7 +235,8 @@ fn name_is_node_builtin_namespace(ctx: &LoweringContext, name: &str) -> bool {
 /// already reaches the generic tail on its own (measured — identical HIR and
 /// `ENOENT` output on both arms), so excluding the slash tags costs nothing.
 fn is_top_level_module(module: &str) -> bool {
-    !module.strip_prefix("node:").unwrap_or(module).contains('/')
+    let module = module.strip_prefix("node:").unwrap_or(module);
+    module == "assert/strict" || !module.contains('/')
 }
 
 /// Is `recv` (a call's RECEIVER) a node-core module namespace, or a
@@ -345,10 +346,7 @@ pub(super) fn builtin_sync_reachable(ctx: &LoweringContext) -> bool {
         })
 }
 
-pub(super) fn namespace_call_needs_esm_binding(ctx: &LoweringContext, callee: &ast::Expr) -> bool {
-    let ast::Expr::Member(member) = unwrap_ts_wrappers(callee) else {
-        return false;
-    };
+fn namespace_call_needs_esm_binding(ctx: &LoweringContext, member: &ast::MemberExpr) -> bool {
     let ast::Expr::Ident(local) = unwrap_ts_wrappers(&member.obj) else {
         return false;
     };
@@ -358,17 +356,14 @@ pub(super) fn namespace_call_needs_esm_binding(ctx: &LoweringContext, callee: &a
     is_node_core(module) && module != "module" && builtin_sync_reachable(ctx)
 }
 
-/// NXCALL3: is `callee` a member of a node-core namespace (`path.join`,
+/// NXCALL3: is `member` a member of a node-core namespace (`path.join`,
 /// `path.posix.join`, `fsp.readFile`, `require("fs").statSync`) that the
 /// program may replace (`patched_builtins::node_member_patched`: a program
 /// store, delete or `Object.assign` target anywhere in the program, directly
 /// or through a namespace it handed on)? The
 /// native arms would bind the built-in and ignore the replacement, so the call
 /// reads the member and calls what it holds.
-pub(super) fn node_namespace_call_patched(ctx: &LoweringContext, callee: &ast::Expr) -> bool {
-    let ast::Expr::Member(member) = unwrap_ts_wrappers(callee) else {
-        return false;
-    };
+fn node_namespace_call_patched(ctx: &LoweringContext, member: &ast::MemberExpr) -> bool {
     let Some(name) = super::static_call_prop_name(&member.prop) else {
         return false;
     };
@@ -392,6 +387,97 @@ pub(super) fn node_namespace_call_patched(ctx: &LoweringContext, callee: &ast::E
         }
     }
     patched
+}
+
+/// The callee `member` of a node-core namespace call when the program may have
+/// replaced it. The receiver stands in a sequence: codegen binds
+/// `<native module>.member(..)` by the names alone, and this form keeps the
+/// read and the `this` value. A member of an `import * as ns` lowers to its
+/// ESM cell, which no name binds.
+pub(in crate::lower) fn written_node_member_callee(
+    ctx: &mut LoweringContext,
+    member: &ast::MemberExpr,
+) -> Result<Option<Expr>> {
+    if !namespace_call_needs_esm_binding(ctx, member) && !node_namespace_call_patched(ctx, member) {
+        return Ok(None);
+    }
+    fn roots_native_module(e: &Expr) -> bool {
+        match e {
+            Expr::NativeModuleRef(_) => true,
+            // `(process as any).cwd()` reads the global by its name.
+            Expr::PropertyGet {
+                object, property, ..
+            } => {
+                roots_native_module(object)
+                    || property == "process" && matches!(object.as_ref(), Expr::GlobalGet(_))
+            }
+            _ => false,
+        }
+    }
+    Ok(Some(
+        match super::super::expr_member::lower_member(ctx, member)? {
+            Expr::PropertyGet {
+                object,
+                property,
+                byte_offset,
+                ..
+            } if roots_native_module(&object) => Expr::PropertyGet {
+                object: Box::new(Expr::Sequence(vec![Expr::Number(0.0), *object])),
+                property,
+                byte_offset,
+                byte_end: member.span.hi.0,
+            },
+            other => other,
+        },
+    ))
+}
+
+/// `ns.member` of an `import * as ns` from a node-core module whose default
+/// object the program writes: the member's ESM cell, which keeps the function
+/// it held until `syncBuiltinESMExports()`.
+pub(in crate::lower) fn written_module_namespace_member(
+    ctx: &LoweringContext,
+    member: &ast::MemberExpr,
+) -> Option<Expr> {
+    let ast::Expr::Ident(local) = unwrap_ts_wrappers(&member.obj) else {
+        return None;
+    };
+    let local = local.sym.as_ref();
+    if !ctx.native_namespace_imports.contains(local) {
+        return None;
+    }
+    let (module, None) = ctx.lookup_native_module(local)? else {
+        return None;
+    };
+    let name = super::static_call_prop_name(&member.prop)?;
+    let name: &str = name;
+    if !is_node_core(module)
+        || name == "default"
+        || !(crate::patched_builtins::node_member_patched(module, &[name])
+            || builtin_sync_reachable(ctx))
+    {
+        return None;
+    }
+    Some(esm_export_cell(module, name))
+}
+
+/// The value of an export of a builtin module as an ES import sees it.
+pub(in crate::lower) fn esm_export_cell(module: &str, name: &str) -> Expr {
+    Expr::Call {
+        callee: Box::new(Expr::ExternFuncRef {
+            name: "js_native_module_named_esm_export_value".to_string(),
+            param_types: vec![Type::String, Type::String],
+            return_type: Type::Any,
+        }),
+        args: vec![
+            Expr::String(module.to_string()),
+            Expr::String(name.to_string()),
+        ],
+        type_args: Vec::new(),
+        byte_offset: 0,
+        byte_end: 0,
+        callee_text: None,
+    }
 }
 
 /// The module and member path of a namespace value the native arms treat as a
@@ -428,7 +514,7 @@ fn node_namespace_by_name(ctx: &LoweringContext, name: &str) -> Option<(String, 
     }
     // `path.posix.<m>(…)` lowers natively for any root named `path`
     // (`nested_namespace::is_path_root`), so the check covers that name too.
-    if name == "path" {
+    if ctx.is_builtin_module_namespace(name, "path") {
         return Some(("path".to_string(), Vec::new()));
     }
     (name == "process" && !ctx.shadows_unqualified_global("process"))
@@ -443,20 +529,20 @@ pub(super) fn try_native_module_methods(
 ) -> Result<Result<Expr, Vec<Expr>>> {
     // `Session` is a class export. A direct call is not construction, even
     // though the native constructor fast path handles `new Session()`.
-    if let ast::Expr::Ident(ident) = expr {
-        if matches!(
+    if let ast::Expr::Ident(ident) = expr
+        && matches!(
             ctx.lookup_native_module(ident.sym.as_ref()),
             Some(("inspector/promises", Some("Session")))
-        ) {
-            return Ok(Ok(Expr::NativeMethodCall {
-                byte_offset: crate::lower::call_token(call),
-                module: "inspector/promises".to_string(),
-                class_name: None,
-                object: None,
-                method: "SessionCall".to_string(),
-                args,
-            }));
-        }
+        )
+    {
+        return Ok(Ok(Expr::NativeMethodCall {
+            byte_offset: crate::lower::call_token(call),
+            module: "inspector/promises".to_string(),
+            class_name: None,
+            object: None,
+            method: "SessionCall".to_string(),
+            args,
+        }));
     }
     // Check for native module method calls (e.g., mysql.createConnection())
     if let ast::Expr::Member(member) = expr {
@@ -464,14 +550,11 @@ pub(super) fn try_native_module_methods(
         // call before the inner bare `require(...)` lowering can produce a
         // NativeModuleRef. Recognize the same literal-native namespace shape
         // here so it dispatches like `import * as os from "node:os"`.
-        if require_literal_native_module(ctx, member.obj.as_ref()).as_deref() == Some("os") {
-            if let ast::MemberProp::Ident(method_ident) = &member.prop {
-                if let Some(expr) =
-                    lower_os_module_method_call(call, method_ident.sym.as_ref(), &args)
-                {
-                    return Ok(Ok(expr));
-                }
-            }
+        if require_literal_native_module(ctx, member.obj.as_ref()).as_deref() == Some("os")
+            && let ast::MemberProp::Ident(method_ident) = &member.prop
+            && let Some(expr) = lower_os_module_method_call(call, method_ident.sym.as_ref(), &args)
+        {
+            return Ok(Ok(expr));
         }
 
         // #1534/#1540/#1541: the stream acceptance tests deliberately cast
@@ -488,19 +571,17 @@ pub(super) fn try_native_module_methods(
                 ctx.lookup_native_module(&obj_name),
                 Some(("stream/web", Some("ReadableStream")))
                     | Some(("node:stream/web", Some("ReadableStream")))
-            ) {
-                if let ast::MemberProp::Ident(method_ident) = &member.prop {
-                    if method_ident.sym.as_ref() == "from" {
-                        return Ok(Ok(Expr::NativeMethodCall {
-                            byte_offset: crate::lower::call_token(call),
-                            module: "readable_stream".to_string(),
-                            class_name: Some("ReadableStream".to_string()),
-                            object: None,
-                            method: "from".to_string(),
-                            args,
-                        }));
-                    }
-                }
+            ) && let ast::MemberProp::Ident(method_ident) = &member.prop
+                && method_ident.sym.as_ref() == "from"
+            {
+                return Ok(Ok(Expr::NativeMethodCall {
+                    byte_offset: crate::lower::call_token(call),
+                    module: "readable_stream".to_string(),
+                    class_name: Some("ReadableStream".to_string()),
+                    object: None,
+                    method: "from".to_string(),
+                    args,
+                }));
             }
 
             args = match process_module::try_process_module_methods(
@@ -517,25 +598,23 @@ pub(super) fn try_native_module_methods(
             // Check for tty module methods (#347 Phase 3)
             let is_tty_module = (obj_name == "tty" && !ctx.shadows_unqualified_global("tty"))
                 || ctx.lookup_builtin_module_alias(&obj_name) == Some("tty");
-            if is_tty_module {
-                if let ast::MemberProp::Ident(method_ident) = &member.prop {
-                    if method_ident.sym.as_ref() == "isatty" && !args.is_empty() {
-                        let arg = args.into_iter().next().unwrap();
-                        return Ok(Ok(Expr::TtyIsAtty(Box::new(arg))));
-                    }
-                }
+            if is_tty_module
+                && let ast::MemberProp::Ident(method_ident) = &member.prop
+                && method_ident.sym.as_ref() == "isatty"
+                && !args.is_empty()
+            {
+                let arg = args.into_iter().next().unwrap();
+                return Ok(Ok(Expr::TtyIsAtty(Box::new(arg))));
             }
 
             // Check for os module methods FIRST (before generic NativeMethodCall)
             let is_os_module = ctx.is_builtin_module_namespace(&obj_name, "os");
-            if is_os_module {
-                if let ast::MemberProp::Ident(method_ident) = &member.prop {
-                    if let Some(expr) =
-                        lower_os_module_method_call(call, method_ident.sym.as_ref(), &args)
-                    {
-                        return Ok(Ok(expr));
-                    }
-                }
+            if is_os_module
+                && let ast::MemberProp::Ident(method_ident) = &member.prop
+                && let Some(expr) =
+                    lower_os_module_method_call(call, method_ident.sym.as_ref(), &args)
+            {
+                return Ok(Ok(expr));
             }
 
             // node:v8 module methods (#3137/#3138/#3140).
@@ -544,29 +623,27 @@ pub(super) fn try_native_module_methods(
             // codegen to the `js_v8_*` runtime entry points.
             let is_v8_module = (obj_name == "v8" && !ctx.shadows_unqualified_global("v8"))
                 || ctx.lookup_builtin_module_alias(&obj_name) == Some("v8");
-            if is_v8_module {
-                if let ast::MemberProp::Ident(method_ident) = &member.prop {
-                    let method_name = method_ident.sym.as_ref();
-                    match method_name {
-                        "serialize"
-                        | "deserialize"
-                        | "getHeapStatistics"
-                        | "getHeapCodeStatistics"
-                        | "getHeapSpaceStatistics"
-                        | "cachedDataVersionTag"
-                        | "getHeapSnapshot"
-                        | "writeHeapSnapshot" => {
-                            return Ok(Ok(Expr::NativeMethodCall {
-                                byte_offset: crate::lower::call_token(call),
-                                module: "v8".to_string(),
-                                class_name: None,
-                                object: None,
-                                method: method_name.to_string(),
-                                args,
-                            }));
-                        }
-                        _ => {} // Fall through to generic handling
+            if is_v8_module && let ast::MemberProp::Ident(method_ident) = &member.prop {
+                let method_name = method_ident.sym.as_ref();
+                match method_name {
+                    "serialize"
+                    | "deserialize"
+                    | "getHeapStatistics"
+                    | "getHeapCodeStatistics"
+                    | "getHeapSpaceStatistics"
+                    | "cachedDataVersionTag"
+                    | "getHeapSnapshot"
+                    | "writeHeapSnapshot" => {
+                        return Ok(Ok(Expr::NativeMethodCall {
+                            byte_offset: crate::lower::call_token(call),
+                            module: "v8".to_string(),
+                            class_name: None,
+                            object: None,
+                            method: method_name.to_string(),
+                            args,
+                        }));
                     }
+                    _ => {} // Fall through to generic handling
                 }
             }
 
@@ -616,29 +693,30 @@ pub(super) fn try_native_module_methods(
 
             // Check for RegExp static methods: RegExp.escape (#2899).
             // #6677: accept the string-literal computed form too.
-            if obj_name == "RegExp" && !ctx.shadows_unqualified_global("RegExp") {
-                if let Some(method_name) = super::static_call_prop_name(&member.prop) {
-                    if method_name == "escape" {
-                        let arg = args.into_iter().next().unwrap_or(Expr::Undefined);
-                        return Ok(Ok(Expr::RegExpEscape(Box::new(arg))));
-                    }
-                }
+            if obj_name == "RegExp"
+                && !ctx.shadows_unqualified_global("RegExp")
+                && let Some(method_name) = super::static_call_prop_name(&member.prop)
+                && method_name == "escape"
+            {
+                let arg = args.into_iter().next().unwrap_or(Expr::Undefined);
+                return Ok(Ok(Expr::RegExpEscape(Box::new(arg))));
             }
 
             // Check for Map static methods: Map.groupBy. #6677: computed form too.
-            if obj_name == "Map" && !ctx.shadows_unqualified_global("Map") {
-                if let Some(method_name) = super::static_call_prop_name(&member.prop) {
-                    if method_name == "groupBy" && args.len() >= 2 {
-                        let mut iter = args.into_iter();
-                        let items = iter.next().unwrap();
-                        let key_fn = iter.next().unwrap();
-                        let key_fn = ctx.maybe_wrap_builtin_callback(key_fn, &call.args[1]);
-                        return Ok(Ok(Expr::MapGroupBy {
-                            items: Box::new(items),
-                            key_fn: Box::new(key_fn),
-                        }));
-                    }
-                }
+            if obj_name == "Map"
+                && !ctx.shadows_unqualified_global("Map")
+                && let Some(method_name) = super::static_call_prop_name(&member.prop)
+                && method_name == "groupBy"
+                && args.len() >= 2
+            {
+                let mut iter = args.into_iter();
+                let items = iter.next().unwrap();
+                let key_fn = iter.next().unwrap();
+                let key_fn = ctx.maybe_wrap_builtin_callback(key_fn, &call.args[1]);
+                return Ok(Ok(Expr::MapGroupBy {
+                    items: Box::new(items),
+                    key_fn: Box::new(key_fn),
+                }));
             }
 
             args = match reflect_statics::try_reflect_statics(ctx, call, member, &obj_name, args)? {
@@ -649,92 +727,82 @@ pub(super) fn try_native_module_methods(
             if obj_name == "Proxy"
                 && !ctx.shadows_unqualified_global("Proxy")
                 && !super::call_has_spread_arg(call)
+                && let ast::MemberProp::Ident(method_ident) = &member.prop
+                && method_ident.sym.as_ref() == "revocable"
             {
-                if let ast::MemberProp::Ident(method_ident) = &member.prop {
-                    if method_ident.sym.as_ref() == "revocable" {
-                        let mut it = args.into_iter();
-                        let target = it.next().unwrap_or(Expr::Undefined);
-                        let handler = it.next().unwrap_or(Expr::Object(vec![]));
-                        return Ok(Ok(Expr::ProxyRevocable {
-                            target: Box::new(target),
-                            handler: Box::new(handler),
-                        }));
-                    }
-                }
+                let mut it = args.into_iter();
+                let target = it.next().unwrap_or(Expr::Undefined);
+                let handler = it.next().unwrap_or(Expr::Object(vec![]));
+                return Ok(Ok(Expr::ProxyRevocable {
+                    target: Box::new(target),
+                    handler: Box::new(handler),
+                }));
             }
 
             // Check for Array static methods. #6677: computed form too.
             if obj_name == "Array"
                 && !ctx.shadows_unqualified_global("Array")
                 && !super::call_has_spread_arg(call)
+                && let Some(method_name) = super::static_call_prop_name(&member.prop)
             {
-                if let Some(method_name) = super::static_call_prop_name(&member.prop) {
-                    match method_name {
-                        "isArray" => {
-                            let value = args.first().cloned().unwrap_or(Expr::Undefined);
-                            return Ok(Ok(Expr::ArrayIsArray(Box::new(value))));
-                        }
-                        "from" => {
-                            let value = args.first().cloned().unwrap_or(Expr::Undefined);
-                            // `Array.from(iterable, mapFn)` uses a dedicated HIR
-                            // variant so codegen can handle Map/Set/Array sources
-                            // uniformly (materialize + js_array_map).
-                            if let Some(map_fn) = args.get(1).cloned() {
-                                // #2773: carry the optional thisArg (3rd arg) so
-                                // a non-arrow mapFn can bind `this`.
-                                let this_arg = args.get(2).cloned().map(Box::new);
-                                return Ok(Ok(Expr::ArrayFromMapped {
-                                    iterable: Box::new(value),
-                                    map_fn: Box::new(map_fn),
-                                    this_arg,
-                                }));
-                            }
-                            // Check if the source is a generator call — use iterator protocol
-                            let is_gen = is_generator_call_expr(ctx, &value);
-                            if is_gen {
-                                return Ok(Ok(Expr::IteratorToArray(Box::new(value))));
-                            }
-                            return Ok(Ok(Expr::ArrayFrom(Box::new(value), None)));
-                        }
-                        "of" => {
-                            // Array.of(1,2,3) is equivalent to [1,2,3]
-                            return Ok(Ok(Expr::Array(args, None)));
-                        }
-                        _ => {} // Fall through to generic handling
+                match method_name {
+                    "isArray" => {
+                        let value = args.first().cloned().unwrap_or(Expr::Undefined);
+                        return Ok(Ok(Expr::ArrayIsArray(Box::new(value))));
                     }
+                    "from" => {
+                        let value = args.first().cloned().unwrap_or(Expr::Undefined);
+                        // `Array.from(iterable, mapFn)` uses a dedicated HIR
+                        // variant so codegen can handle Map/Set/Array sources
+                        // uniformly (materialize + js_array_map).
+                        if let Some(map_fn) = args.get(1).cloned() {
+                            // #2773: carry the optional thisArg (3rd arg) so
+                            // a non-arrow mapFn can bind `this`.
+                            let this_arg = args.get(2).cloned().map(Box::new);
+                            return Ok(Ok(Expr::ArrayFromMapped {
+                                iterable: Box::new(value),
+                                map_fn: Box::new(map_fn),
+                                this_arg,
+                            }));
+                        }
+                        // Check if the source is a generator call — use iterator protocol
+                        let is_gen = is_generator_call_expr(ctx, &value);
+                        if is_gen {
+                            return Ok(Ok(Expr::IteratorToArray(Box::new(value))));
+                        }
+                        return Ok(Ok(Expr::ArrayFrom(Box::new(value), None)));
+                    }
+                    "of" => {
+                        // Array.of(1,2,3) is equivalent to [1,2,3]
+                        return Ok(Ok(Expr::Array(args, None)));
+                    }
+                    _ => {} // Fall through to generic handling
                 }
             }
 
             // Check for net module methods
             let is_net_module = ctx.is_builtin_module_namespace(&obj_name, "net");
-            if is_net_module {
-                if let ast::MemberProp::Ident(method_ident) = &member.prop {
-                    let method_name = method_ident.sym.as_ref();
-                    match method_name {
-                        "createServer" => {
-                            let (options, connection_listener) = match args.as_slice() {
-                                [Expr::Closure { .. }] => {
-                                    (None, args.first().cloned().map(Box::new))
-                                }
-                                _ => (
-                                    args.first().cloned().map(Box::new),
-                                    args.get(1).cloned().map(Box::new),
-                                ),
-                            };
-                            return Ok(Ok(Expr::NetCreateServer {
-                                options,
-                                connection_listener,
-                            }));
-                        }
-                        // createConnection/connect fall through to generic NativeMethodCall
-                        // so they dispatch via NATIVE_MODULE_TABLE to the new
-                        // event-driven `js_net_socket_connect` in perry-stdlib (A1/A1.5).
-                        // The dedicated `Expr::NetCreateConnection` variant was never
-                        // lowered by the LLVM backend and remained as vestigial HIR;
-                        // the generic path gives us working codegen for free.
-                        _ => {} // Fall through to generic handling
-                    }
+            if is_net_module && let ast::MemberProp::Ident(method_ident) = &member.prop {
+                let method_name = method_ident.sym.as_ref();
+                if method_name == "createServer" {
+                    let (options, connection_listener) = match args.as_slice() {
+                        [Expr::Closure { .. }] => (None, args.first().cloned().map(Box::new)),
+                        _ => (
+                            args.first().cloned().map(Box::new),
+                            args.get(1).cloned().map(Box::new),
+                        ),
+                    };
+                    return Ok(Ok(Expr::NetCreateServer {
+                        options,
+                        connection_listener,
+                    }));
                 }
+                // createConnection/connect fall through to generic NativeMethodCall
+                // so they dispatch via NATIVE_MODULE_TABLE to the new
+                // event-driven `js_net_socket_connect` in perry-stdlib (A1/A1.5).
+                // The dedicated `Expr::NetCreateConnection` variant was never
+                // lowered by the LLVM backend and remained as vestigial HIR;
+                // the generic path gives us working codegen for free.
             }
 
             args = match imported_module_dispatch::try_imported_module_dispatch(

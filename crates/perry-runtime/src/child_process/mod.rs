@@ -28,6 +28,7 @@ pub(crate) mod v8_serde;
 mod sync_run;
 // #3079: setup-time command/file/args validation (`ERR_INVALID_ARG_TYPE`).
 mod validate;
+pub(crate) use validate::cp_validate_command;
 pub use validate::{
     js_child_process_validate_args, js_child_process_validate_command,
     js_child_process_validate_fork_module, js_child_process_validate_options,
@@ -37,16 +38,16 @@ pub use validate::{
 // #3137: reuse the codec for the public `node:v8` serialize/deserialize API.
 // #3680: class-based `v8.Serializer` / `v8.Deserializer` builders.
 pub(crate) use v8_serde::{
-    prune_dead_v8_serializer_refs, v8_class_deserializer_new, v8_class_deserializer_read_double,
+    prune_dead_v8_instances, v8_class_deserializer_new, v8_class_deserializer_read_double,
     v8_class_deserializer_read_header, v8_class_deserializer_read_offset,
     v8_class_deserializer_read_raw_bytes, v8_class_deserializer_read_uint32,
     v8_class_deserializer_read_uint64, v8_class_deserializer_read_value,
     v8_class_deserializer_transfer_array_buffer, v8_class_deserializer_wire_format_version,
-    v8_class_serializer_new, v8_class_serializer_release,
+    v8_class_instance_own, v8_class_serializer_new, v8_class_serializer_release,
     v8_class_serializer_transfer_array_buffer, v8_class_serializer_write_double,
     v8_class_serializer_write_header, v8_class_serializer_write_raw_bytes,
     v8_class_serializer_write_uint32, v8_class_serializer_write_uint64,
-    v8_class_serializer_write_value, v8_deserialize, v8_serialize,
+    v8_class_serializer_write_value, v8_deserialize, v8_serialize, v8_serialize_or_throw,
 };
 
 use std::process::Command;
@@ -59,16 +60,17 @@ use crate::object::js_object_get_field_by_name_f64;
 use sync_run::{CpRun, CpRunError, CpRunOptions};
 
 use crate::closure::{
-    js_closure_alloc, js_closure_get_capture_ptr, js_closure_set_capture_ptr, ClosureHeader,
+    ClosureHeader, js_closure_alloc, js_closure_get_capture_ptr, js_closure_set_capture_ptr,
 };
-use crate::object::{js_object_set_field_by_name, ObjectHeader};
-use crate::string::{js_string_from_bytes, StringHeader};
+use crate::object::{ObjectHeader, js_object_set_field_by_name};
+use crate::string::{StringHeader, js_string_from_bytes};
 use crate::value::JSValue;
 
 // ----------------------------------------------------------------------------
 // Topical sub-modules (split out of this file; pure code move).
 // ----------------------------------------------------------------------------
 mod builder;
+pub(crate) mod default_signals;
 mod emitter;
 mod exec;
 mod failed_spawn;
@@ -101,8 +103,8 @@ pub(crate) use value_util::{
 
 // signals.rs — signal name/number mapping + kill/timeout reads.
 pub(crate) use signals::{
-    cp_read_kill_signal, cp_read_timeout, cp_signal_from_value, cp_signal_is_valid, cp_signal_name,
-    cp_validate_signal, CP_SIGTERM,
+    CP_SIGTERM, cp_kill_argument, cp_read_kill_signal, cp_read_timeout, cp_signal_from_value,
+    cp_signal_is_valid, cp_signal_name, cp_throw_unknown_signal,
 };
 
 // emitter.rs — EventEmitter listener registry, method bodies, IPC send/disconnect.
@@ -121,7 +123,7 @@ pub(crate) use emitter::{
 // builder.rs — heap object construction + shape ids.
 pub use builder::set_net_provider_install;
 pub(crate) use builder::{
-    cp_build_object, cp_build_unstarted_child_process, cp_install_dispose, CpFn, CP_SHAPE_ID,
+    CP_SHAPE_ID, CpFn, cp_build_object, cp_build_unstarted_child_process, cp_install_dispose,
 };
 #[cfg(not(unix))]
 pub(crate) use builder::{cp_build_readable, cp_build_writable};
@@ -129,20 +131,19 @@ pub(crate) use builder::{cp_build_readable, cp_build_writable};
 // options.rs — command option application (cwd/env/uid/gid/argv0/detached/stdio).
 #[cfg(unix)]
 pub(crate) use options::cp_resolve_program_path;
-#[cfg(not(unix))]
-pub(crate) use options::cp_stdio_js_value;
 pub(crate) use options::{
-    cp_abort_signal_is_aborted, cp_apply_argv0, cp_apply_detached, cp_apply_live_stdio,
-    cp_apply_options, cp_build_command, cp_command_for_program, cp_read_abort_signal,
-    cp_read_stdio, cp_spawnargs_argv0, cp_stdio_from_fd, cp_stdio_stream_fd, CpStdio,
+    CpStdio, cp_apply_argv0, cp_apply_detached, cp_apply_live_stdio, cp_apply_options,
+    cp_build_command, cp_read_abort_signal, cp_read_stdio, cp_spawnargs_argv0, cp_stdio_from_fd,
+    cp_stdio_slots, cp_stdio_stream_fd,
 };
 
 // output.rs — output encoding, error shape, exit decoding.
 pub(crate) use output::{
-    cp_abort_error, cp_box_output, cp_box_run_output, cp_decode_status, cp_errno_number,
-    cp_exec_callback_args, cp_exec_callback_output_bytes, cp_file_cmd_display, cp_io_error_code,
-    cp_make_error, cp_make_launch_error, cp_output_array, cp_read_output_mode, cp_sync_error,
-    cp_sync_settle, cp_try_box_output, CpErrField, CpExit, CpOutput, CpSyncThrow,
+    CpErrField, CpExit, CpOutput, CpSyncThrow, cp_abort_error, cp_box_output, cp_box_run_output,
+    cp_decode_status, cp_errno_number, cp_exec_callback_error, cp_exit_code_number,
+    cp_file_cmd_display, cp_io_error_code, cp_make_error, cp_make_launch_error, cp_output_array,
+    cp_read_output_mode, cp_refusal_reason, cp_sync_error, cp_sync_settle, cp_throw_refused_launch,
+    cp_try_box_output,
 };
 
 // exec.rs — exec / execFile / spawnSync / execSync FFI + promisify wrappers.
@@ -160,6 +161,17 @@ pub(crate) const TAG_UNDEFINED_BITS: u64 = 0x7FFC_0000_0000_0001;
 pub(crate) const TAG_TRUE_F64: f64 = f64::from_bits(0x7FFC_0000_0000_0004u64);
 pub(crate) const TAG_FALSE_F64: f64 = f64::from_bits(0x7FFC_0000_0000_0003u64);
 pub(crate) const TAG_NULL_F64: f64 = f64::from_bits(0x7FFC_0000_0000_0002u64);
+
+/// WASI has no host process creation API. Reject before allocating child state
+/// or acquiring process registries, so the exception remains safely catchable.
+#[inline]
+fn cp_require_process_support() {
+    #[cfg(target_os = "wasi")]
+    crate::fs::validate::throw_error_with_code(
+        "child_process is not supported on WASI",
+        "ERR_NOT_SUPPORTED",
+    );
+}
 
 #[cfg(test)]
 mod tests {
@@ -290,15 +302,4 @@ mod tests {
         }
         assert_eq!(get(b"error").to_bits(), crate::value::TAG_UNDEFINED);
     }
-}
-
-/// WASI has no host process creation API. Reject before allocating child state
-/// or acquiring process registries, so the exception remains safely catchable.
-#[inline]
-fn cp_require_process_support() {
-    #[cfg(target_os = "wasi")]
-    crate::fs::validate::throw_error_with_code(
-        "child_process is not supported on WASI",
-        "ERR_NOT_SUPPORTED",
-    );
 }

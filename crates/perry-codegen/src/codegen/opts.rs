@@ -23,6 +23,12 @@ pub fn is_nextjs_runtime_module(path: &std::path::Path) -> bool {
 
 /// Per-application metadata read from `perry.toml` by the CLI and baked into
 /// compile-time system APIs.
+/// Program facts that are one flag, read where a site's lowering depends on
+/// one ([`crate::read_log::Fact`]). Tables 0 to 6 are the class layouts'.
+pub type PerformanceClock = crate::read_log::Fact<bool, 7>;
+/// See [`PerformanceClock`].
+pub type StdioUnlinked = crate::read_log::Fact<bool, 8>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppMetadata {
     pub version: String,
@@ -50,11 +56,12 @@ pub struct AppMetadata {
     pub entry_source_path: Option<String>,
     /// Canonical source path of this module, used by its static stack frame.
     pub module_source_path: Option<String>,
-    /// The module format Node declares for the entry before looking at its
-    /// syntax: `Some(true)` for `.mjs`/`.mts` or a nearest package.json with
-    /// `"type": "module"`, `Some(false)` for `.cjs`/`.cts` or
-    /// `"type": "commonjs"`, `None` when nothing declares one (Node then
-    /// detects the format from module syntax). Set only on the entry module.
+    /// The module format Node gives the entry: `Some(true)` for `.mjs`/`.mts`
+    /// or a nearest package.json with `"type": "module"`, `Some(false)` for
+    /// `.cjs`/`.cts` or `"type": "commonjs"`, else what the source's module
+    /// syntax says, which the HIR no longer shows for `export {}` and
+    /// `import.meta`. `None` when the source is not to be had. Set only on the
+    /// entry module.
     pub entry_declared_esm: Option<bool>,
     /// Install wrappers of the well-known native providers this program links
     /// (`js_ext_net_nm_install`, …; see `NativeRouting::wrapper_install_hooks`).
@@ -64,10 +71,19 @@ pub struct AppMetadata {
     /// `createRequire` — already reach the provider's export dispatcher.
     /// (#10428, #10429)
     pub native_provider_installs: Vec<String>,
+    /// `perry.permissions` limits a linked package: the program texts that may
+    /// become code from anywhere, separated by NUL. The entry gives them to the
+    /// runtime (`perry-runtime/src/text_rule.rs`). `None` emits nothing.
+    pub text_rule: Option<String>,
     /// The modules whose `const`s this module reads as literals
     /// (R-IMPORT-CONST), each as its symbol prefix and the name of one such
     /// binding. The module's start checks that they have finished.
     pub imported_const_owners: Vec<(String, String)>,
+    /// The program names an uncaught-error event or capture setter of
+    /// `process`, so an error its module evaluation throws may be taken and
+    /// the program go on. Set only on the entry module: `main` then evaluates
+    /// the modules under a trap (`js_run_entry`).
+    pub may_take_uncaught: bool,
 }
 
 impl Default for AppMetadata {
@@ -82,7 +98,9 @@ impl Default for AppMetadata {
             module_source_path: None,
             entry_declared_esm: None,
             native_provider_installs: Vec::new(),
+            text_rule: None,
             imported_const_owners: Vec::new(),
+            may_take_uncaught: false,
         }
     }
 }
@@ -109,7 +127,7 @@ impl FpContractMode {
         }
     }
 
-    pub fn from_str(value: &str) -> Option<Self> {
+    pub fn from_name(value: &str) -> Option<Self> {
         match value {
             "off" => Some(Self::Off),
             "on" => Some(Self::On),
@@ -133,6 +151,12 @@ impl FpContractMode {
 /// this internal key format.
 pub fn namespace_member_var_key(namespace: &str, member: &str) -> String {
     format!("\0perry_namespace_var\0{namespace}\0{member}")
+}
+
+/// The `imported_vars` entry of an import whose module appends to the binding:
+/// its module emits `symbol_names::unmarked_getter` for it.
+pub fn imported_append_key(local: &str) -> String {
+    format!("\0perry_append_var\0{local}")
 }
 
 /// R-CLASS-REF-NEW: the namespace that holds the class a compiled CommonJS
@@ -172,9 +196,9 @@ pub enum ExportReceiver {
     Ignored,
     /// It reads `this`; its value wrapper takes the slots of its public symbol.
     Bound,
-    /// It reads `this`, and its value wrapper's trailing slot is the argument
-    /// count (R-ARGC).
-    BoundCounted,
+    /// It reads `this`, and its value wrapper's trailing slot is no bundle
+    /// (R-ARGC, R-ARGV).
+    BoundCounted(super::arguments::ArgumentSlot),
 }
 
 impl ExportReceiver {
@@ -182,8 +206,8 @@ impl ExportReceiver {
     pub fn of_function(f: &perry_hir::Function) -> Self {
         if !perry_hir::analysis::body_reads_dynamic_this(&f.body) {
             ExportReceiver::Ignored
-        } else if super::arguments::reads_only_argument_count(&f.params, &f.body) {
-            ExportReceiver::BoundCounted
+        } else if let Some(slot) = super::arguments::argument_slot(&f.params, &f.body) {
+            ExportReceiver::BoundCounted(slot)
         } else {
             ExportReceiver::Bound
         }
@@ -204,6 +228,16 @@ impl ExportReceiver {
         )
     }
 }
+
+/// Translations, key count, locale count, locale codes, default locale, currencies.
+pub type I18nTable = (
+    Vec<String>,
+    usize,
+    usize,
+    Vec<String>,
+    usize,
+    Vec<(String, String)>,
+);
 
 /// Options controlling code generation for a single module.
 #[derive(Debug, Clone, Default)]
@@ -245,6 +279,9 @@ pub struct CompileOptions {
     /// symbol. Built by the CLI driver in the per-specifier import loop;
     /// empty for the byte-for-byte exact-match convention
     /// (`@perryts/storekit`'s raw ambient `js_storekit_*` exports).
+    ///
+    /// Also, by the symbol of an exported function of a native file, the
+    /// native symbol that function converts its arguments for.
     pub import_function_ffi_aliases: std::collections::HashMap<String, String>,
     /// Issue #678: for imports that traverse a re-export rename
     /// (e.g. `export { default as render } from './render.js'`), maps the
@@ -387,12 +424,12 @@ pub struct CompileOptions {
     /// reverse-flow metadata: the calling module need not import the producer.
     pub object_literal_method_candidates:
         std::sync::Arc<std::collections::HashMap<String, Vec<ObjectLiteralMethodCandidate>>>,
-    /// Imported enum member lists, keyed by the local name under which
+    /// The members of the imported enums, by the local name under which
     /// the enum is visible in this module.
-    pub imported_enums: Vec<(String, Vec<(String, perry_hir::EnumValue)>)>,
+    pub imported_enums: crate::ImportedEnums,
     /// Type alias map (name → Type) aggregated from all modules. Codegen
     /// uses this to resolve `Named` types in function signatures.
-    pub type_aliases: std::sync::Arc<std::collections::HashMap<String, perry_hir::types::Type>>,
+    pub type_aliases: std::sync::Arc<crate::TypeAliases>,
     /// Imported function parameter counts, keyed by function name.
     pub imported_func_param_counts: std::collections::HashMap<String, usize>,
     /// Issue #608 — imported function names whose source-side signature
@@ -497,22 +534,12 @@ pub struct CompileOptions {
     /// in the `compile_module` rayon worker is a cheap reference bump
     /// instead of duplicating the (potentially large) `Vec<String>` of
     /// every translated string.
-    #[allow(clippy::type_complexity)]
-    pub i18n_table: Option<
-        std::sync::Arc<(
-            Vec<String>,
-            usize,
-            usize,
-            Vec<String>,
-            usize,
-            Vec<(String, String)>,
-        )>,
-    >,
+    pub i18n_table: Option<std::sync::Arc<I18nTable>>,
 
     /// When true, emit LLVM `reassoc` per-instruction fast-math flags on
     /// every f64 op. Off by default — Perry produces bit-exact output
-    /// with Node's f64 arithmetic. On (via `--fast-math`,
-    /// `PERRY_FAST_MATH=1`, or `perry.fastMath: true` in package.json),
+    /// with Node's f64 arithmetic. On (via `--fast-math`
+    /// or `perry.fastMath: true` in package.json),
     /// the optimizer is permitted to reassociate FP chains, producing
     /// observable 1-ULP differences from Node in exchange for better
     /// vectorization of tight reductions. See `fp_contract_mode` for the
@@ -579,7 +606,10 @@ pub struct CompileOptions {
     /// module globals. For Eager modules the redundant calls
     /// short-circuit on the guard's first-write check.
     pub module_init_deps: Vec<String>,
-    pub module_deferred_init_deps: Vec<String>,
+    /// The module's [[RequestedModules]] in source order, in a program with
+    /// top-level await; empty in any other. `true` marks an `import defer`,
+    /// which evaluates only the asynchronous dependencies of its target.
+    pub module_requests: Vec<(String, bool)>,
     pub module_deferred_readiness: Vec<String>,
     /// Selects async module evaluation only for a program containing TLA.
     pub program_has_tla: bool,
@@ -593,13 +623,13 @@ pub struct CompileOptions {
     /// (`optimized_libs::links_perf_hooks`): nothing can observe or replace
     /// the object's members, so each such call is the clock
     /// (`js_performance_now`). False keeps the property read.
-    pub performance_now_is_clock: bool,
+    pub performance_now_is_clock: PerformanceClock,
     /// K-B1 R-STDIO-VALUE-REACH: the `process-stdio` install is not linked
     /// (`optimized_libs::links_process_stdio`): no stdio stream is ever born,
     /// so `process.stdout.write(...)` is the builtin write on fd 1
     /// (`js_process_stdout_write_unborn`), and a stdio stream lowered as a
     /// value is a compiler bug (the reach scan missed it): compile error.
-    pub process_stdio_unlinked: bool,
+    pub process_stdio_unlinked: StdioUnlinked,
     /// A synchronous require cannot evaluate this module's async graph.
     pub module_graph_has_tla: bool,
 
@@ -613,6 +643,11 @@ pub struct CompileOptions {
     /// Without this, side-effect-only dynamic-import targets fail at
     /// link with `Undefined symbols: ___perry_ns_<prefix>`.
     pub is_dynamic_import_target: bool,
+    /// An `import()` in the program can name this ES module. The call can run
+    /// while the module or one of its dependencies evaluates, so the
+    /// namespace is built before both: it exists from linking (ECMA-262
+    /// GetModuleNamespace) and its entries read the bindings live.
+    pub is_import_call_target: bool,
     /// This module is CommonJS compiled for `--platform bun`: its namespace
     /// also carries every own enumerable key of the evaluated
     /// `module.exports` (Bun interop), built by `js_create_cjs_namespace`.
@@ -718,7 +753,7 @@ impl CompileOptions {
 /// needed to emit the value-fetch IR for that key without re-walking
 /// the HIR — the driver resolves Var/Function/Class kind and the
 /// source-module prefix when it builds the list.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NamespaceEntry {
     /// The key as seen by the consumer of `await import("...")`.
     pub name: String,
@@ -727,7 +762,7 @@ pub struct NamespaceEntry {
 }
 
 /// Issue #100: how to materialise the value for a namespace entry.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum NamespaceEntryKind {
     /// Local module-level variable. Codegen loads the value directly
     /// from the `@perry_global_<prefix>__<id>` global identified by
@@ -739,6 +774,10 @@ pub enum NamespaceEntryKind {
     /// Local class exported as a value. Codegen fetches the constructor
     /// function object that matches `Expr::ClassRef`.
     LocalClass { class_id: u32 },
+    /// A class of a namespace that is built before the class is defined: a
+    /// live accessor that reads the class function when the program does.
+    /// Codegen makes it from `LocalClass` (`entry::ns_populate`).
+    LiveClass { class_id: u32 },
     /// Re-exported variable from another module. Codegen calls
     /// `perry_fn_<source_prefix>__<source_local>()` as a 0-arg getter
     /// returning the f64 value.
@@ -797,6 +836,9 @@ pub struct ImportedClass {
     /// ends in the HIR-synthesized `arguments` slot (after any user rest). That
     /// slot receives a packed array of EVERY argument (#10484).
     pub constructor_has_synthetic_arguments: bool,
+    /// Whether a constructor of the class or of a class above it may read
+    /// `new.target` (set by the constructor contracts).
+    pub constructor_reads_new_target: bool,
     /// Whether the source class has instance fields that require initializer replay.
     pub has_instance_fields: bool,
     /// Method names defined on this class.
@@ -882,6 +924,10 @@ pub struct ImportedClass {
     pub setter_names: Vec<String>,
     /// Parent class name, if any.
     pub parent_name: Option<String>,
+    /// The parent is the bare global of that name (`extends Map` with no
+    /// binding of `Map` in the defining module), never a class an importer
+    /// declares under the same name.
+    pub parent_is_global: bool,
     /// Field names in declaration order (for allocation sizing and field index mapping).
     pub field_names: Vec<String>,
     /// Field types in the same order as `field_names`. Required for
@@ -892,6 +938,11 @@ pub struct ImportedClass {
     /// first hop. Empty (or filled with `Type::Any`) is the legacy fallback
     /// when the source side hasn't been updated to populate it yet.
     pub field_types: Vec<perry_hir::types::Type>,
+    /// The instance fields `field_names` leaves out, in declaration order:
+    /// how many listed names come before the field, and what it is. Each
+    /// takes a slot at its declaration, so a field after one, a subclass's
+    /// included, is not at its named-key index.
+    pub unlisted_fields: Vec<(u32, UnlistedField)>,
     /// Class id assigned by the source module. When present, the importing
     /// module reuses this id in its `class_ids` map so that `instanceof`
     /// on an imported class compares against the same id stamped onto
@@ -912,7 +963,66 @@ pub struct ImportedClass {
     pub object_literal: Option<ImportedObjectLiteral>,
 }
 
+/// An instance field `ImportedClass::field_names` leaves out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnlistedField {
+    /// A private field, by its name.
+    Private(String),
+    /// A field whose key is this well-known symbol.
+    WellKnownSymbol(&'static str),
+    /// A field whose key is known only at run time.
+    Computed,
+}
+
 impl ImportedClass {
+    /// The class's instance fields as a stub declares them: `ty` gives each
+    /// listed field's type, and every unlisted one stands at its place
+    /// (`ClassFieldOrigin::ImportedEntry`).
+    pub(crate) fn stub_fields(
+        &self,
+        ty: impl Fn(usize) -> perry_hir::types::Type,
+    ) -> Vec<perry_hir::ClassField> {
+        let field = |name: &str, ty, origin| perry_hir::ClassField {
+            byte_offset: 0,
+            origin,
+            name: name.to_string(),
+            key_expr: None,
+            ty,
+            init: None,
+            is_private: false,
+            is_readonly: false,
+            decorators: Vec::new(),
+        };
+        let entry = |unlisted: &UnlistedField| {
+            let (name, key_expr) = match unlisted {
+                UnlistedField::Private(name) => (name.as_str(), None),
+                UnlistedField::WellKnownSymbol(symbol) => {
+                    ("", Some(perry_hir::Expr::WellKnownSymbol(symbol)))
+                }
+                UnlistedField::Computed => ("", Some(perry_hir::Expr::Undefined)),
+            };
+            perry_hir::ClassField {
+                is_private: key_expr.is_none(),
+                key_expr,
+                ..field(
+                    name,
+                    perry_hir::types::Type::Any,
+                    perry_hir::ClassFieldOrigin::ImportedEntry,
+                )
+            }
+        };
+        let mut unlisted = self.unlisted_fields.iter().peekable();
+        let mut out = Vec::with_capacity(self.field_names.len() + self.unlisted_fields.len());
+        for (i, name) in self.field_names.iter().enumerate() {
+            while let Some((_, field)) = unlisted.next_if(|(before, _)| *before as usize <= i) {
+                out.push(entry(field));
+            }
+            out.push(field(name, ty(i), perry_hir::ClassFieldOrigin::Definition));
+        }
+        out.extend(unlisted.map(|(_, field)| entry(field)));
+        out
+    }
+
     /// The standalone-constructor ABI this class's defining module compiled,
     /// as recorded on the import route (the constructor-contract resolver
     /// overwrites all three fields for classes in the source graph).
@@ -1014,6 +1124,8 @@ pub(crate) struct ImportedCtor {
     /// True when the constructor's last param is the synthesized `arguments`
     /// slot, which receives every argument packed into one array.
     pub has_synthetic_arguments: bool,
+    /// See [`ImportedClass::constructor_reads_new_target`].
+    pub reads_new_target: bool,
 }
 
 impl ImportedCtor {
@@ -1021,6 +1133,15 @@ impl ImportedCtor {
     /// when its standalone constructor takes zero user parameters.
     pub(crate) fn stops_constructor_walk(&self) -> bool {
         self.param_count > 0 || self.has_own_constructor || self.has_instance_fields
+    }
+
+    /// The parameters before the trailing lists (`...rest`, `arguments`).
+    /// `None` when the constructor takes no list.
+    pub(crate) fn fixed_params(&self) -> Option<usize> {
+        match usize::from(self.has_rest) + usize::from(self.has_synthetic_arguments) {
+            0 => None,
+            lists => self.param_count.checked_sub(lists),
+        }
     }
 }
 
@@ -1045,7 +1166,7 @@ pub(crate) struct CrossModuleCtx<'a> {
     /// (`CompileOptions::program_layouts`).
     pub program_layouts: std::sync::Arc<crate::layout_families::ProgramLayouts>,
     /// Per-module compile-time receiver candidates, not emitted target state.
-    pub receiver_families: std::sync::Arc<std::collections::BTreeMap<u32, u32>>,
+    pub receiver_families: std::sync::Arc<crate::layout_families::ReceiverGroups>,
     pub program_has_worker: bool,
     pub program_has_thread_agents: bool,
     /// The class and method tables inverted (`class_hierarchy`). Set once
@@ -1100,8 +1221,8 @@ pub(crate) struct CrossModuleCtx<'a> {
     /// `scope_env::defaulted_params` of this module.
     pub defaulted_params: std::collections::HashSet<u32>,
     /// Module-global runtime kinds proven directly from their initializer and
-    /// invalidated by any module-wide write. Used by the worker-thread safety
-    /// check; declared module types are intentionally excluded (#7846).
+    /// invalidated by any module-wide write; declared module types are
+    /// intentionally excluded (#7846).
     pub module_global_proven_types: std::collections::HashMap<u32, perry_hir::types::Type>,
     /// Immutable String/BigInt candidates read through per-agent replicas
     /// (`codegen/global_transfer.rs`). Empty unless perry/thread agents exist.
@@ -1114,16 +1235,17 @@ pub(crate) struct CrossModuleCtx<'a> {
     /// sloppy/strict `this` resolution sees "no receiver" instead of a
     /// leaked receiver from an enclosing method dispatch (#3576).
     pub funcs_reading_dynamic_this: std::collections::HashSet<u32>,
-    /// R-ARGC: FuncIds of plain functions that use `arguments` only for its
-    /// `.length` (`arguments::reads_only_argument_count`). Their body takes
-    /// the argument count; the public symbol adapts a caller's bundle to it.
-    pub funcs_counting_arguments: std::collections::HashSet<u32>,
+    /// R-ARGC, R-ARGV: the plain functions whose body takes the argument count,
+    /// or it and the leading arguments, and no bundle
+    /// (`arguments::argument_slot`), by FuncId. The public symbol adapts a
+    /// caller's bundle to it.
+    pub funcs_counting_arguments: super::arguments::ArgumentSlots,
     /// #10906: closed-shape object-literal method closure `func_id` ->
     /// the `__AnonShape_*` class its literal allocates. A guarded-candidate
     /// class for `this` in that method body (see
     /// `collectors::literal_method_home_classes`), never a receiver proof.
     pub literal_method_home_classes: std::collections::HashMap<u32, String>,
-    pub type_aliases: std::sync::Arc<std::collections::HashMap<String, perry_hir::types::Type>>,
+    pub type_aliases: std::sync::Arc<crate::TypeAliases>,
     pub imported_func_param_counts: std::collections::HashMap<String, usize>,
     /// Issue #678: see `CompileOptions::import_function_origin_names`.
     /// Cloned from the same field so codegen helpers reachable via
@@ -1420,6 +1542,9 @@ pub(crate) struct CrossModuleCtx<'a> {
     /// Only statically-known local closure calls may select these clones after
     /// closure identity/arity and numeric argument guards pass.
     pub typed_f64_closures: std::collections::HashSet<u32>,
+    /// Closures that never read their own function object
+    /// (`codegen::env_free`).
+    pub env_free_closures: std::collections::HashSet<u32>,
     /// R-CLOSURE-SIG: the closures compiled as a typed body `C$sig` behind a
     /// boxed public entry (`signature_entry::select_closures`), with their
     /// signature.
@@ -1504,7 +1629,7 @@ pub(crate) struct CrossModuleCtx<'a> {
     /// Per-module mapping: local class/binding name → import source spec.
     /// Built once in `compile_module` from `hir.imports`. Used by
     /// `lower_builtin_new` to disambiguate ambiguously-named built-in
-    /// constructors. Without this, `import Client from "better-sqlite3"`
+    /// constructors. Without this, `import Client from "bun:sqlite"`
     /// (where `Client` is a default-import alias for the sqlite Database
     /// class) silently dispatches through the pg `Client` arm and emits
     /// an undefined `_js_pg_client_new` reference. With this map, the
@@ -1557,7 +1682,8 @@ pub(crate) struct CrossModuleCtx<'a> {
     /// fires before the body — transitively pulls in any Deferred dep
     /// chain reached only through this module's re-exports.
     pub module_init_deps: Vec<String>,
-    pub module_deferred_init_deps: Vec<String>,
+    /// See [`CompileOptions::module_requests`].
+    pub module_requests: Vec<(String, bool)>,
     pub module_deferred_readiness: Vec<String>,
     /// Selects async module evaluation only for a program containing TLA.
     pub program_has_tla: bool,
@@ -1566,13 +1692,13 @@ pub(crate) struct CrossModuleCtx<'a> {
     /// dynamic `import()` of a string literal that resolved to a compiled
     /// module has no run-time builtin fallback in its no-match arm.
     pub program_may_register_loader_hooks: bool,
-    pub performance_now_is_clock: bool,
+    pub performance_now_is_clock: PerformanceClock,
     /// K-B1 R-STDIO-VALUE-REACH: the `process-stdio` install is not linked
     /// (`optimized_libs::links_process_stdio`): no stdio stream is ever born,
     /// so `process.stdout.write(...)` is the builtin write on fd 1
     /// (`js_process_stdout_write_unborn`), and a stdio stream lowered as a
     /// value is a compiler bug (the reach scan missed it): compile error.
-    pub process_stdio_unlinked: bool,
+    pub process_stdio_unlinked: StdioUnlinked,
     /// A synchronous require cannot evaluate this module's async graph.
     pub module_graph_has_tla: bool,
     /// Issue #842: true iff this module is the target of at least one
@@ -1580,6 +1706,8 @@ pub(crate) struct CrossModuleCtx<'a> {
     /// `@__perry_ns_<prefix>` + populator even when `namespace_entries`
     /// is empty (side-effect-only modules with no `export`s).
     pub is_dynamic_import_target: bool,
+    /// See `CompileOptions::is_import_call_target`.
+    pub is_import_call_target: bool,
     /// This module is CommonJS compiled for `--platform bun`: its namespace
     /// also carries every own enumerable key of the evaluated
     /// `module.exports` (Bun interop), built by `js_create_cjs_namespace`.

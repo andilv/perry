@@ -26,6 +26,7 @@ extern "C-unwind" fn canonical_loan_promise_init(
     if mode == 1.0 {
         method(value.get_nanbox_f64(), b"dispose");
     }
+    // Refused in the hook, owed to the next precise safepoint.
     crate::gc::gc_collect_minor();
     if mode == 0.0 {
         crate::exception::test_throw(value.get_nanbox_f64());
@@ -67,7 +68,6 @@ fn install_loan_init_hook<'a>(scope: &'a RuntimeHandleScope, mode: f64, value: f
 fn throwing_promise_init_preserves_staged_owners_original_error_and_runtime_custody() {
     let _nursery = crate::gc::CopyingNurseryTestGuard::new(0);
     let _triggers = crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _evacuate = crate::gc::knob_overrides::ForcedEvacuationTestGuard::on();
     crate::gc::gc_init();
     crate::async_hooks::reset_for_tests();
     let scope = RuntimeHandleScope::new();
@@ -89,7 +89,11 @@ fn throwing_promise_init_preserves_staged_owners_original_error_and_runtime_cust
             0
         );
     }
-    assert_ne!(old_error, error.get_nanbox_f64().to_bits());
+    crate::gc::gc_safepoint_moving_minor();
+    assert!(crate::gc::testing::kept(
+        old_error,
+        error.get_nanbox_f64().to_bits()
+    ));
     assert_eq!(
         child.error().unwrap().to_bits(),
         error.get_nanbox_f64().to_bits()
@@ -109,7 +113,6 @@ fn throwing_promise_init_preserves_staged_owners_original_error_and_runtime_cust
 fn disposal_in_promise_init_prevents_partial_transfer_and_deferral_publication() {
     let _nursery = crate::gc::CopyingNurseryTestGuard::new(0);
     let _triggers = crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _evacuate = crate::gc::knob_overrides::ForcedEvacuationTestGuard::on();
     crate::gc::gc_init();
     crate::async_hooks::reset_for_tests();
     let scope = RuntimeHandleScope::new();
@@ -133,7 +136,8 @@ fn disposal_in_promise_init_prevents_partial_transfer_and_deferral_publication()
     }
     assert!(child.error().is_some());
     assert!(!child.import_is_deferred());
-    assert_ne!(before, child.get(a).to_bits());
+    crate::gc::gc_safepoint_moving_minor();
+    assert!(crate::gc::testing::kept(before, child.get(a).to_bits()));
     assert_eq!(get(data(child.get(a)), STATE), OWNED);
     assert_eq!(get(data(child.get(b)), STATE), DISPOSED);
     assert_eq!(COLLECTED.load(Ordering::SeqCst), 1 << 16);
@@ -152,7 +156,6 @@ fn disposal_in_promise_init_prevents_partial_transfer_and_deferral_publication()
 fn successful_begin_commits_owned_and_borrowed_arguments_after_collecting_init_hooks() {
     let _nursery = crate::gc::CopyingNurseryTestGuard::new(0);
     let _triggers = crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _evacuate = crate::gc::knob_overrides::ForcedEvacuationTestGuard::on();
     crate::gc::gc_init();
     crate::async_hooks::reset_for_tests();
     let scope = RuntimeHandleScope::new();
@@ -171,7 +174,8 @@ fn successful_begin_commits_owned_and_borrowed_arguments_after_collecting_init_h
     }
     assert!(child.error().is_none());
     assert!(child.import_is_deferred());
-    assert_ne!(before, child.get(b).to_bits());
+    crate::gc::gc_safepoint_moving_minor();
+    assert!(crate::gc::testing::kept(before, child.get(b).to_bits()));
     assert_eq!(get(data(child.get(a)), STATE), TRANSFERRED);
     let borrowed = scope.root_nanbox_f64(child.get(b));
     assert_eq!(get(data(borrowed.get_nanbox_f64()), BORROW_COUNT), 1.0);

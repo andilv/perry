@@ -48,13 +48,13 @@ impl Model {
         // Rule M1: a run of one string constant runs the clauses that
         // constant reaches: the bit of the clause it enters (the first case
         // equal to it, else the default; bit 63: none, no clause runs). The
-        // run of the other primitives (`VAL_PRIM`) equals no label.
+        // run of the other primitives (`RunVal::Prim`) equals no label.
         let val = self.sum.insts[inst as usize].val;
         // Rule REQLIT: a run of one Number: its parameter and the locals
         // only it writes hold that Number (ECMA-262 10.2.1), and a computed
         // access under one of them names the one key its ToPropertyKey
         // spells (7.1.19: the canonical numeric String; `key_nodes`).
-        let num = self.num_run_of(f, val);
+        let num = self.num_run_of(val);
         if let Some(num) = num {
             let a = self.atom(&num.to_string());
             for &c in &s.key_copies {
@@ -74,11 +74,12 @@ impl Model {
             }
         }
         let bit = match &s.switch {
-            Some((_, labels)) if val != NO_VAL && !labels.is_empty() => {
-                let e = labels
-                    .iter()
-                    .position(|l| *l == Some(val))
-                    .or_else(|| labels.iter().position(|l| l.is_none()));
+            Some((_, labels)) if val != RunVal::Any && !labels.is_empty() => {
+                let e = match val {
+                    RunVal::Atom(x) => labels.iter().position(|l| *l == Some(x)),
+                    _ => None,
+                }
+                .or_else(|| labels.iter().position(|l| l.is_none()));
                 1u64 << e.unwrap_or(63)
             }
             _ => REACH_ALL,
@@ -96,12 +97,26 @@ impl Model {
             self.calls.push(map_call(cs, tr));
             self.sum.tmpl_of.insert(id, *t);
             self.sum.call_inst.insert(id, inst);
+            // Rule R-IDX-SELF: the copy of the right side's call, by its
+            // result node.
+            if self.idx_self.calls.contains_key(t) {
+                let r = self.calls[id as usize].ret;
+                self.idx_self.ret.insert(r, id);
+            }
             // The copy is the template's operation in this context: a
             // runtime protocol's call (`Model::protocol_calls`: the step of
             // an iterated value, ToPrimitive ...) stays one, so every rule
             // that asks gets the template's answer.
             if self.protocol_calls.contains(t) {
                 self.protocol_calls.insert(id);
+            }
+            // The runtime's own run of an async step (`Model::step_calls`)
+            // is one in every context: it resumes the suspended body
+            // (ECMA-262 27.7.5.3 Await steps 3-5, 27.6.3.5
+            // AsyncGeneratorResume), no program call of the generator
+            // object (R-GEN-NOT-CALLABLE).
+            if self.step_calls.contains(t) {
+                self.step_calls.insert(id);
             }
             if let Some(&brand) = self.name_fold_calls.get(t) {
                 self.name_fold_calls.insert(id, brand);
@@ -184,6 +199,16 @@ impl Model {
             }
         }
         for (slot, g, terms, cap) in &s.closures {
+            if *cap == CAP_ACTIVE {
+                // A body composed into this one has no outer terms: every
+                // one of its function objects runs it alike.
+                let t = match self.sum.insts[inst as usize].tok {
+                    t if *g == f => t,
+                    _ => self.funcs[*g as usize].token,
+                };
+                self.add_tok(base[*slot as usize], t);
+                continue;
+            }
             let nodes: Vec<NodeId> = terms.iter().map(|&x| tr(x)).collect();
             let (key, clay) = match *cap {
                 CAP_OWN => (lay, lay),
@@ -198,10 +223,18 @@ impl Model {
         // A run's rest array or arguments object is its own birth too (8.6.3,
         // 10.4.4.6/10.4.4.7: each call makes a fresh one, `call_filled`).
         // Rule R-ARGS-RUN: in the run no site, object or value keys (the
-        // escaped, widened or unknown callers' run) it is born per
+        // escaped or unknown callers' run) it is born per
         // (template, the run's function value) (`Maker::Run`): a real token
         // the run reads and whose escape sinks what it holds. Calls of
         // different function values never share it (10.2.11 steps 22/26).
+        // Rule R-ARGS-FN: the same holds in every other run. A run a
+        // receiver layout, a call site or a value keys is one run per
+        // function value (`bind_layout_run`), and its rest array or
+        // `arguments` object is born per (template, the run's birth
+        // context, the run's function value): the closures of one function
+        // literal, called on one receiver, each hold their own call's
+        // arguments. As a maker the token stands in the run's birth context
+        // (`run_ctx`), where the run's other births are.
         // It is never the template token `Obj(tm, NO_CTX)`: that one is the
         // body's observation of every call's arguments (build.rs
         // `obs_toks`), which no run escapes through and no effect moves.
@@ -223,9 +256,15 @@ impl Model {
             let ctx = self.made_ctx(BORN, if image { LAY_NONE } else { lay }, vc);
             let tt = self.tok_index.get(&TokKind::Obj(tm, NO_CTX)).copied();
             let t = match tt {
-                Some(_) if ctx == BORN && self.born_per_run(tm) && !self.argsrun_off => {
+                Some(_)
+                    if self.born_per_run(tm)
+                        && !match ctx == BORN {
+                            true => self.argsrun_off,
+                            false => self.argsfn_off,
+                        } =>
+                {
                     let ft = self.sum.insts[inst as usize].tok;
-                    let c = self.made_at(BORN, Maker::Run(ft), vc);
+                    let c = self.made_at(ctx, Maker::Run(ft), vc);
                     self.site_tok(tm, c)
                 }
                 // Negative control (`argsrun_off`): the template again.
@@ -255,10 +294,11 @@ impl Model {
             // leaves the observation layer.
             if !self.obsbirth_off {
                 let own = base[slot as usize];
-                if let Some(&o) = s.orig.get(slot as usize) {
-                    if o != NO_NODE && o != own {
-                        self.edge(own, o);
-                    }
+                if let Some(&o) = s.orig.get(slot as usize)
+                    && o != NO_NODE
+                    && o != own
+                {
+                    self.edge(own, o);
                 }
             }
             // With R-ARGS-RUN off: R-ARGS-BIRTH's own born token beside the
@@ -355,19 +395,6 @@ impl Model {
         vc: u32,
         nodes: &[NodeId],
     ) -> Tok {
-        // A lexical maker named by a program call has finitely many
-        // environments: one per (closure definition, maker site). An
-        // outer-only capture inherits the maker's lexical layout. Keep
-        // synthetic layouts and value chains out of the finite key.
-        let (key, lay, vc) = if self.finite_fallback {
-            if lay & !LAY_MASK == LAY_SITE && self.call_place.contains_key(&(lay & LAY_MASK)) {
-                (lay, lay, NO_VC)
-            } else {
-                (0, LAY_NONE, NO_VC)
-            }
-        } else {
-            (key, lay, vc)
-        };
         let ctx = match self.sum.ctx_of.get(&(g, key, vc)) {
             Some(&c) => c,
             None => {
@@ -395,7 +422,7 @@ impl Model {
         // generator objects may inherit from (`FuncInfo::gen_fn_protos`).
         if let Some(gp) = self.funcs[g as usize].gen_fn_protos {
             let pa = self.atom("prototype");
-            let f = self.field(t, pa);
+            let f = self.field_r(t, pa);
             self.edge(f, gp);
         }
         t
@@ -418,10 +445,21 @@ impl Model {
     /// The rest template token of `f` (`rest_template_any`).
     pub(super) fn rest_template_tok(&mut self, f: FnIdx) -> Option<Tok> {
         let r = self.funcs[f as usize].rest?;
-        let mut ts = Vec::new();
-        self.nodes[r as usize].pts.sorted_into(&mut ts);
-        ts.into_iter().find(
-            |&t| matches!(self.toks[t as usize], TokKind::Obj(tm, NO_CTX) if self.call_filled(tm)),
-        )
+        // An interned set's id names one content for ever, and whether a
+        // token is a template's is fixed at generation: the answer for an
+        // id stands.
+        let id = self.nodes[r as usize].pts.set_id();
+        if let (Some(id), Some(&(at, found))) = (id, self.rest_template_memo.get(&f))
+            && at == id
+        {
+            return found;
+        }
+        let found = self.nodes[r as usize].pts.min_where(
+            |t| matches!(self.toks[t as usize], TokKind::Obj(tm, NO_CTX) if self.call_filled(tm)),
+        );
+        if let Some(id) = id {
+            self.rest_template_memo.insert(f, (id, found));
+        }
+        found
     }
 }

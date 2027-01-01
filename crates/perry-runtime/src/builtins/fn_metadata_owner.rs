@@ -8,10 +8,10 @@
 //! link keeps a record exactly when it keeps the body, so the section between
 //! its bounds lists the surviving bodies and nothing roots the others.
 use crate::codegen_abi::{
-    FunctionMetadataIdentity, FunctionMetadataOwner, FunctionRecordBounds, JsFunctionInfo,
-    FUNCTION_RECORD_BYTES,
+    FUNCTION_RECORD_BYTES, FunctionMetadataIdentity, FunctionMetadataOwner, FunctionRecordBounds,
+    JsFunctionInfo,
 };
-use std::sync::{atomic::Ordering, Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, atomic::Ordering};
 #[derive(Default)]
 struct Overrides {
     name: Option<Arc<[u8]>>,
@@ -245,19 +245,16 @@ impl<'a> Record<'a> {
         info: &JsFunctionInfo,
         read: impl FnOnce(&str) -> R,
     ) -> Option<R> {
-        if let Some(state) = state(self.owner) {
-            if let Ok(slots) = state.overrides.lock() {
-                if let Ok(index) = slots.binary_search_by_key(&self.ordinal, |s| s.0) {
-                    if let Some(name) = slots[index]
-                        .1
-                        .name
-                        .as_deref()
-                        .and_then(super::fn_metadata::decode_registered_bytes)
-                    {
-                        return Some(read(name));
-                    }
-                }
-            }
+        if let Some(state) = state(self.owner)
+            && let Ok(slots) = state.overrides.lock()
+            && let Ok(index) = slots.binary_search_by_key(&self.ordinal, |s| s.0)
+            && let Some(name) = slots[index]
+                .1
+                .name
+                .as_deref()
+                .and_then(super::fn_metadata::decode_registered_bytes)
+        {
+            return Some(read(name));
         }
         let bytes = if let Some(copy) = self.copied() {
             copy.name.as_deref()
@@ -297,18 +294,14 @@ impl<'a> Record<'a> {
         }
     }
     pub(super) fn source(self, info: &JsFunctionInfo) -> Option<String> {
-        if let Some(state) = state(self.owner) {
-            if let Ok(slots) = state.overrides.lock() {
-                if let Ok(index) = slots.binary_search_by_key(&self.ordinal, |s| s.0) {
-                    if let Some((bytes, _)) = &slots[index].1.source {
-                        if let Some(text) = super::fn_metadata::decode_registered_bytes(bytes)
-                            .filter(|s| !s.is_empty())
-                        {
-                            return Some(text.to_owned());
-                        }
-                    }
-                }
-            }
+        if let Some(state) = state(self.owner)
+            && let Ok(slots) = state.overrides.lock()
+            && let Ok(index) = slots.binary_search_by_key(&self.ordinal, |s| s.0)
+            && let Some((bytes, _)) = &slots[index].1.source
+            && let Some(text) =
+                super::fn_metadata::decode_registered_bytes(bytes).filter(|s| !s.is_empty())
+        {
+            return Some(text.to_owned());
         }
         if let Some(copy) = self.copied() {
             return copy
@@ -321,14 +314,12 @@ impl<'a> Record<'a> {
         super::fn_metadata::retained_source_for_info(info)
     }
     pub(super) fn ordinary(self, info: &JsFunctionInfo) -> bool {
-        if let Some(state) = state(self.owner) {
-            if let Ok(slots) = state.overrides.lock() {
-                if let Ok(index) = slots.binary_search_by_key(&self.ordinal, |s| s.0) {
-                    if let Some((_, ordinary)) = &slots[index].1.source {
-                        return *ordinary;
-                    }
-                }
-            }
+        if let Some(state) = state(self.owner)
+            && let Ok(slots) = state.overrides.lock()
+            && let Ok(index) = slots.binary_search_by_key(&self.ordinal, |s| s.0)
+            && let Some((_, ordinary)) = &slots[index].1.source
+        {
+            return *ordinary;
         }
         self.copied().map_or(
             info.flags & crate::codegen_abi::FN_NON_STRICT_ORDINARY != 0,
@@ -369,7 +360,7 @@ fn static_record_bounds() -> Option<&'static FunctionRecordBounds> {
     // Apple images fall through to the allocation-free scan.
     #[cfg(target_vendor = "apple")]
     {
-        return None;
+        None
     }
     #[cfg(not(target_vendor = "apple"))]
     {
@@ -528,6 +519,46 @@ impl BundleFunctionNames<'_> {
         self.best(&|code| code <= ip, &|code, seen| code >= seen)
     }
 }
+/// The entries of the lowest and the highest named body in the program, and
+/// where the highest one ends when the image tells: the runtime's code can
+/// follow it directly.
+#[cfg(any(
+    target_vendor = "apple",
+    all(target_os = "linux", target_arch = "aarch64")
+))]
+#[derive(Clone, Copy)]
+pub(crate) struct NamedCode {
+    pub(crate) first: usize,
+    pub(crate) last: usize,
+    pub(crate) end: Option<usize>,
+}
+
+#[cfg(any(
+    target_vendor = "apple",
+    all(target_os = "linux", target_arch = "aarch64")
+))]
+impl BundleFunctionNames<'_> {
+    /// The walk that finds the bounds reads every record, so it runs once per
+    /// set of images.
+    pub(crate) fn bounds(&self) -> Option<NamedCode> {
+        static FOUND: Mutex<Option<(usize, NamedCode)>> = Mutex::new(None);
+        let mut found = FOUND.lock().ok()?;
+        match *found {
+            Some((images, bounds)) if images == self.0.len() => Some(bounds),
+            _ => {
+                let last = self.last_key_value()?.0;
+                let bounds = NamedCode {
+                    first: self.first_key_value()?.0,
+                    last,
+                    end: crate::eh_walker::function_end_for(last),
+                };
+                *found = Some((self.0.len(), bounds));
+                Some(bounds)
+            }
+        }
+    }
+}
+
 pub(crate) fn with_bundle_function_names<R>(
     read: impl FnOnce(&BundleFunctionNames<'_>) -> R,
 ) -> Option<R> {
@@ -586,10 +617,10 @@ pub(crate) fn function_registries_census() -> Vec<crate::gc::census::SideTableRo
             // SAFETY: a permanent image's records stay mapped.
             ImageRecords::Image(bounds) => {
                 for info in unsafe { image_infos(bounds) } {
-                    if let Some(st) = Record::for_info(info).and_then(|r| state(r.owner)) {
-                        if !states.iter().any(|seen| std::ptr::eq(*seen, st)) {
-                            states.push(st);
-                        }
+                    if let Some(st) = Record::for_info(info).and_then(|r| state(r.owner))
+                        && !states.iter().any(|seen| std::ptr::eq(*seen, st))
+                    {
+                        states.push(st);
                     }
                 }
             }

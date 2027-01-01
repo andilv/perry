@@ -17,86 +17,6 @@ fn drain_turns() {
     }
 }
 
-fn write_file_consumes_readable(auto_close: bool) {
-    let _global = crate::gc::global_side_table_test_lock();
-    EVENTS.with(|events| events.borrow_mut().clear());
-    let dir = std::env::temp_dir().join(format!(
-        "perry-pr13545-runtime-{}-{auto_close}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let input = dir.join("input.txt");
-    let output = dir.join("output.txt");
-    std::fs::write(&input, b"caller-owned bytes").unwrap();
-    let fd = js_fs_open_sync(
-        string_value(input.to_str().unwrap().as_bytes()),
-        string_value(b"r"),
-        f64::from_bits(crate::value::TAG_UNDEFINED),
-    );
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let options = scope.root_nanbox_f64(object_value(crate::object::js_object_alloc(0, 0)));
-    set_object_field_rooted(&scope, &options, b"fd", fd);
-    set_object_field_rooted(&scope, &options, b"autoClose", bool_value(auto_close));
-    set_object_field_rooted(&scope, &options, b"highWaterMark", 4.0);
-    let stream = scope.root_nanbox_f64(js_fs_create_read_stream(
-        string_value(b""),
-        options.get_nanbox_f64(),
-    ));
-    for (event, marker) in [(b"end".as_slice(), 1.0), (b"close".as_slice(), 2.0)] {
-        let listener =
-            scope.root_raw_mut_ptr(js_closure_alloc(crate::fn_info!(capture_event, 0), 1));
-        listener.with_mut_ptr(|listener| {
-            crate::closure::js_closure_set_capture_f64(listener, 0, marker)
-        });
-        call_js_method2(
-            stream.get_nanbox_f64(),
-            b"on",
-            string_value(event),
-            listener.with_mut_ptr(|listener: *mut ClosureHeader| {
-                crate::value::js_nanbox_pointer(listener as i64)
-            }),
-        );
-    }
-    let output_value = scope.root_nanbox_f64(string_value(output.to_str().unwrap().as_bytes()));
-    let result = unsafe {
-        write_file_path_or_fd_result(
-            output_value.get_nanbox_f64(),
-            stream.get_nanbox_f64(),
-            undefined_value(),
-        )
-    };
-    drain_turns();
-    let events = EVENTS.with(|events| events.borrow().clone());
-    let fd_alive = fd_is_registered(fd as i32);
-    let bytes = std::fs::read(&output).unwrap();
-    if fd_alive {
-        assert_eq!(js_fs_close_sync(fd), 1);
-    }
-    call_js_method0(stream.get_nanbox_f64(), b"destroy");
-    drain_turns();
-    assert!(result.is_ok());
-    assert_eq!(bytes, b"caller-owned bytes");
-    assert_eq!(
-        fd_alive, !auto_close,
-        "autoClose must control descriptor ownership at EOF"
-    );
-    assert_eq!(
-        events,
-        if auto_close { vec![1, 2] } else { vec![1] },
-        "end fires once before an optional close"
-    );
-}
-
-#[test]
-fn write_file_preserves_caller_fd_after_readable_eof() {
-    write_file_consumes_readable(false);
-}
-
-#[test]
-fn write_file_closes_owned_fd_after_readable_end() {
-    write_file_consumes_readable(true);
-}
-
 thread_local! {
     static READABLE_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -106,73 +26,7 @@ extern "C" fn note_readable(_closure: *const ClosureHeader, _this: crate::closur
     undefined_value()
 }
 
-#[test]
-fn write_file_preserves_buffered_bytes_after_a_partial_read() {
-    let _global = crate::gc::global_side_table_test_lock();
-    READABLE_READY.with(|ready| ready.set(false));
-    let dir = std::env::temp_dir().join(format!("perry-pr13545-buffered-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let input = dir.join("input.txt");
-    let output = dir.join("output.txt");
-    let original = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
-    std::fs::write(&input, original).unwrap();
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let options = scope.root_nanbox_f64(object_value(crate::object::js_object_alloc(0, 0)));
-    set_object_field_rooted(&scope, &options, b"highWaterMark", 16.0);
-    let stream = scope.root_nanbox_f64(js_fs_create_read_stream(
-        string_value(input.to_str().unwrap().as_bytes()),
-        options.get_nanbox_f64(),
-    ));
-    let listener = scope.root_raw_mut_ptr(js_closure_alloc(crate::fn_info!(note_readable, 0), 0));
-    call_js_method2(
-        stream.get_nanbox_f64(),
-        b"once",
-        string_value(b"readable"),
-        listener.with_mut_ptr(|listener: *mut ClosureHeader| {
-            crate::value::js_nanbox_pointer(listener as i64)
-        }),
-    );
-    for _ in 0..32 {
-        crate::promise::js_promise_run_microtasks();
-        crate::timer::js_callback_timer_tick();
-        if READABLE_READY.with(|ready| ready.get()) {
-            break;
-        }
-    }
-    assert!(
-        READABLE_READY.with(|ready| ready.get()),
-        "the real source must have delivered buffered data"
-    );
-    let prefix = scope.root_nanbox_f64(call_js_method1(stream.get_nanbox_f64(), b"read", 1.0));
-    assert_eq!(bytes_from_buffer_value(prefix.get_nanbox_f64()), b"A");
-    let output_value = scope.root_nanbox_f64(string_value(output.to_str().unwrap().as_bytes()));
-    let result = unsafe {
-        write_file_path_or_fd_result(
-            output_value.get_nanbox_f64(),
-            stream.get_nanbox_f64(),
-            undefined_value(),
-        )
-    };
-    drain_turns();
-    let bytes = std::fs::read(&output).unwrap();
-    call_js_method0(stream.get_nanbox_f64(), b"destroy");
-    drain_turns();
-    assert!(result.is_ok());
-    assert_eq!(std::fs::read(&input).unwrap(), original);
-    assert_eq!(
-        bytes, b"BCDEFGHIJKLMNOPQRSTUVWXYZ012345",
-        "writeFile must consume buffered and future bytes, not only the descriptor remainder"
-    );
-    assert_eq!(1 + bytes.len(), original.len());
-}
-
 const DEFERRED_INPUT: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ012345abcdefghijklmnopqrstuvwxyz6789+-";
-
-fn deferred_test_dir(subject: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("perry-deferred-{subject}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 fn wait_for_deferred(promise: f64) -> i32 {
     let scope = crate::gc::RuntimeHandleScope::new();
@@ -214,9 +68,9 @@ fn public_deferred_case(preparation: u8, auto_close: bool) {
     let _global = crate::gc::global_side_table_test_lock();
     EVENTS.with(|events| events.borrow_mut().clear());
     READABLE_READY.with(|ready| ready.set(false));
-    let dir = deferred_test_dir("readable");
-    let input = dir.join("input.txt");
-    let output = dir.join("output.txt");
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.txt");
+    let output = dir.path().join("output.txt");
     std::fs::write(&input, DEFERRED_INPUT).unwrap();
     let scope = crate::gc::RuntimeHandleScope::new();
     let path = scope.root_nanbox_f64(string_value(input.to_str().unwrap().as_bytes()));
@@ -341,7 +195,8 @@ fn public_deferred_write_file_buffered_owned() {
 #[test]
 fn public_deferred_write_file_direct_data_remains_deferred() {
     let _global = crate::gc::global_side_table_test_lock();
-    let output = deferred_test_dir("direct").join("output.txt");
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("output.txt");
     let scope = crate::gc::RuntimeHandleScope::new();
     let path = scope.root_nanbox_f64(string_value(output.to_str().unwrap().as_bytes()));
     let data = scope.root_nanbox_f64(string_value(b"direct bytes"));
@@ -358,9 +213,9 @@ fn public_deferred_write_file_direct_data_remains_deferred() {
 #[test]
 fn public_deferred_write_file_keeps_destination_fd_open() {
     let _global = crate::gc::global_side_table_test_lock();
-    let dir = deferred_test_dir("destination-fd");
-    let input = dir.join("input.txt");
-    let output = dir.join("output.txt");
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.txt");
+    let output = dir.path().join("output.txt");
     std::fs::write(&input, DEFERRED_INPUT).unwrap();
     let scope = crate::gc::RuntimeHandleScope::new();
     let input = scope.root_nanbox_f64(string_value(input.to_str().unwrap().as_bytes()));
@@ -397,9 +252,9 @@ fn public_deferred_write_file_keeps_destination_fd_open() {
 fn public_deferred_write_file_rejection_keeps_destination_fd_and_closes_source() {
     let _global = crate::gc::global_side_table_test_lock();
     EVENTS.with(|events| events.borrow_mut().clear());
-    let dir = deferred_test_dir("write-error");
-    let input = dir.join("input.txt");
-    let output = dir.join("output.txt");
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.txt");
+    let output = dir.path().join("output.txt");
     std::fs::write(&input, DEFERRED_INPUT).unwrap();
     std::fs::write(&output, b"unchanged").unwrap();
     let scope = crate::gc::RuntimeHandleScope::new();
@@ -475,9 +330,9 @@ fn public_deferred_write_file_callback_waits_for_source_end() {
     let _global = crate::gc::global_side_table_test_lock();
     EVENTS.with(|events| events.borrow_mut().clear());
     DEFERRED_CALLBACK.with(|callback| callback.set(None));
-    let dir = deferred_test_dir("callback");
-    let input = dir.join("input.txt");
-    let output = dir.join("output.txt");
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.txt");
+    let output = dir.path().join("output.txt");
     std::fs::write(&input, DEFERRED_INPUT).unwrap();
     let scope = crate::gc::RuntimeHandleScope::new();
     let input = scope.root_nanbox_f64(string_value(input.to_str().unwrap().as_bytes()));
@@ -518,9 +373,9 @@ fn public_deferred_write_file_callback_waits_for_source_end() {
 fn public_deferred_write_file_retains_path_until_terminal_unlink() {
     let _global = crate::gc::global_side_table_test_lock();
     EVENTS.with(|events| events.borrow_mut().clear());
-    let dir = deferred_test_dir("unlink-order");
-    let input = dir.join("input.txt");
-    let output = dir.join("output.txt");
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.txt");
+    let output = dir.path().join("output.txt");
     std::fs::write(&input, DEFERRED_INPUT).unwrap();
     let scope = crate::gc::RuntimeHandleScope::new();
     let input = scope.root_nanbox_f64(string_value(input.to_str().unwrap().as_bytes()));
@@ -626,4 +481,23 @@ fn pipe_read_stream_waits_for_its_writer_on_the_pool() {
         vec![3, 1],
         "the chunk, then the end, arrive as loop completions"
     );
+}
+
+#[test]
+fn a_closed_read_stream_leaves_no_record() {
+    let _global = crate::gc::global_side_table_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.txt");
+    std::fs::write(&input, DEFERRED_INPUT).unwrap();
+    let records = || STREAM_REGISTRY.with(|registry| registry.borrow().len());
+    let before = records();
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let stream = scope.root_nanbox_f64(js_fs_create_read_stream(
+        string_value(input.to_str().unwrap().as_bytes()),
+        undefined_value(),
+    ));
+    assert_eq!(records(), before + 1);
+    call_js_method0(stream.get_nanbox_f64(), b"destroy");
+    drain_turns();
+    assert_eq!(records(), before);
 }

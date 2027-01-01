@@ -10,18 +10,19 @@
 //! key, so the constructor's `[[Set]]`s are own-property creations and fill
 //! the slots. Any other prototype takes the ordinary construction.
 use crate::codegen_abi::LayoutWord;
-use crate::object::layout_desc::{PerryLayoutDesc, LAYOUT_PROTO_NULL, LAYOUT_PROTO_OBJECT};
 use crate::object::ObjectHeader;
+use crate::object::layout_desc::{LAYOUT_PROTO_NULL, LAYOUT_PROTO_OBJECT, PerryLayoutDesc};
 use crate::value::JSValue;
 
 /// A runtime layout's fixed word and the descriptor a match reads. Identity
 /// is the word, never the descriptor: a program that does not reach a layout
 /// defines no descriptor for it, and naming one is a birth (`desc()` aborts).
 /// A matching word proves the layout was born, so `desc()` cannot abort there.
-type LayoutEntry = (u32, fn() -> *mut PerryLayoutDesc);
+type InstanceLayout = (u32, LayoutOf);
+type LayoutOf = fn() -> *mut PerryLayoutDesc;
 
 /// The declared layout of the sealed node prototype of intrinsic `serial`.
-fn prototype_layout(serial: u64) -> Option<LayoutEntry> {
+fn prototype_layout(serial: u64) -> Option<InstanceLayout> {
     use crate::closure::shape::*;
     use crate::object::runtime_layouts as rl;
     Some(match serial {
@@ -133,12 +134,24 @@ unsafe fn sealed_prototype_chain(proto: f64, mut serial: u64) -> bool {
     }
 }
 
+/// Is `proto` the realm's sealed `EventEmitter.prototype`, with it and its own
+/// prototypes unwritten?
+///
+/// # Safety
+/// `proto` is a live value.
+pub(crate) unsafe fn emitter_prototype_is_sealed(proto: f64) -> bool {
+    sealed_prototype_chain(
+        proto,
+        crate::closure::shape::INTRINSIC_SERIAL_EVENT_EMITTER_PROTOTYPE,
+    )
+}
+
 /// The instance layout node's constructor of the sealed prototype of
 /// intrinsic `serial` gives its instances. A program that reaches the
 /// prototype reaches this layout too (`new (proto.constructor)()` and a
 /// derived `new F` birth on it), so after the chain matches, `desc()` is that
 /// birth.
-fn instance_layout_of_prototype(serial: u64) -> Option<LayoutEntry> {
+fn instance_layout_of_prototype(serial: u64) -> Option<InstanceLayout> {
     use crate::closure::shape::*;
     use crate::object::runtime_layouts as rl;
     Some(match serial {
@@ -186,7 +199,7 @@ pub(crate) unsafe fn derived_layout(proto: u64) -> Option<*const PerryLayoutDesc
 ///
 /// # Safety
 /// As [`derived_layout`].
-unsafe fn derived_layout_entry(proto: u64) -> Option<LayoutEntry> {
+unsafe fn derived_layout_entry(proto: u64) -> Option<InstanceLayout> {
     use crate::object::key_attrs::SUMMARY_BLOCKS_STORE;
     use crate::object::shapes::ShapeObjectKind;
     let mut bits = proto;
@@ -203,11 +216,11 @@ unsafe fn derived_layout_entry(proto: u64) -> Option<LayoutEntry> {
             return None;
         }
         let meta = crate::meta_read!(crate::meta_obj_from_type!(obj as *mut _, header.obj_type));
-        if !meta.is_null() {
-            if let Some(entry) = instance_layout_of_prototype((*meta).proto_serial) {
-                return sealed_prototype_chain(f64::from_bits(bits), (*meta).proto_serial)
-                    .then_some(entry);
-            }
+        if !meta.is_null()
+            && let Some(entry) = instance_layout_of_prototype((*meta).proto_serial)
+        {
+            return sealed_prototype_chain(f64::from_bits(bits), (*meta).proto_serial)
+                .then_some(entry);
         }
         if crate::object::overflow::has_overflow(obj) {
             return None;
@@ -300,23 +313,55 @@ pub(crate) unsafe fn hole_fills_in_place(obj: *const ObjectHeader, slot: u32) ->
         .any(|k| *fields.add(k.slot as usize) != crate::value::TAG_HOLE)
 }
 
-/// Every runtime instance layout of a node constructor: its fixed word, and
-/// the descriptor a match reads. Identity is the word, never the descriptor:
-/// a program that does not reach a layout defines no descriptor for it, and
+/// Every runtime instance layout of a node constructor: its fixed word, the
+/// descriptor a match reads, and how many keys it has. Identity is the word,
+/// never the descriptor: a program that does not reach a layout defines no descriptor for it, and
 /// naming one is a birth (`desc()` aborts). A matching word proves the layout
 /// was born, so its descriptor is defined and `desc()` cannot abort there.
-const INSTANCE_LAYOUTS: [(u32, fn() -> *mut PerryLayoutDesc); 9] = {
+const INSTANCE_LAYOUTS: [(u32, LayoutOf, usize); 9] = {
     use crate::object::runtime_layouts as rl;
     [
-        (rl::EVENT_EMITTER::WORD, rl::EVENT_EMITTER::desc),
-        (rl::LEGACY_STREAM::WORD, rl::LEGACY_STREAM::desc),
-        (rl::READABLE::WORD, rl::READABLE::desc),
-        (rl::WRITABLE::WORD, rl::WRITABLE::desc),
-        (rl::DUPLEX::WORD, rl::DUPLEX::desc),
-        (rl::TRANSFORM::WORD, rl::TRANSFORM::desc),
-        (rl::PASSTHROUGH::WORD, rl::PASSTHROUGH::desc),
-        (rl::SERVER_RESPONSE::WORD, rl::SERVER_RESPONSE::desc),
-        (rl::INCOMING_MESSAGE::WORD, rl::INCOMING_MESSAGE::desc),
+        (
+            rl::EVENT_EMITTER::WORD,
+            rl::EVENT_EMITTER::desc,
+            rl::EVENT_EMITTER::SLOT_COUNT,
+        ),
+        (
+            rl::LEGACY_STREAM::WORD,
+            rl::LEGACY_STREAM::desc,
+            rl::LEGACY_STREAM::SLOT_COUNT,
+        ),
+        (
+            rl::READABLE::WORD,
+            rl::READABLE::desc,
+            rl::READABLE::SLOT_COUNT,
+        ),
+        (
+            rl::WRITABLE::WORD,
+            rl::WRITABLE::desc,
+            rl::WRITABLE::SLOT_COUNT,
+        ),
+        (rl::DUPLEX::WORD, rl::DUPLEX::desc, rl::DUPLEX::SLOT_COUNT),
+        (
+            rl::TRANSFORM::WORD,
+            rl::TRANSFORM::desc,
+            rl::TRANSFORM::SLOT_COUNT,
+        ),
+        (
+            rl::PASSTHROUGH::WORD,
+            rl::PASSTHROUGH::desc,
+            rl::PASSTHROUGH::SLOT_COUNT,
+        ),
+        (
+            rl::SERVER_RESPONSE::WORD,
+            rl::SERVER_RESPONSE::desc,
+            rl::SERVER_RESPONSE::SLOT_COUNT,
+        ),
+        (
+            rl::INCOMING_MESSAGE::WORD,
+            rl::INCOMING_MESSAGE::desc,
+            rl::INCOMING_MESSAGE::SLOT_COUNT,
+        ),
     ]
 };
 
@@ -330,7 +375,10 @@ const INSTANCE_LAYOUTS: [(u32, fn() -> *mut PerryLayoutDesc); 9] = {
 /// `obj` is a live object header.
 pub(crate) unsafe fn instance_layout(obj: *const ObjectHeader) -> Option<*const PerryLayoutDesc> {
     let word = (*obj).parent_class_id;
-    if let Some(&(_, desc)) = INSTANCE_LAYOUTS.iter().find(|&&(layout, _)| layout == word) {
+    if let Some(&(_, desc, _)) = INSTANCE_LAYOUTS
+        .iter()
+        .find(|&&(layout, ..)| layout == word)
+    {
         return Some(desc() as *const PerryLayoutDesc);
     }
     derived_instance_layout(LayoutWord(word))
@@ -355,12 +403,13 @@ unsafe fn derived_instance_layout(word: LayoutWord) -> Option<*const PerryLayout
     }
     INSTANCE_LAYOUTS
         .iter()
-        .find(|&&(layout, _)| {
+        .filter(|&&(.., slots)| slots == count as usize)
+        .find(|&&(layout, ..)| {
             crate::object::shapes::shape_keys_and_proto_for_word(LayoutWord(layout)).is_some_and(
                 |(layout_keys, layout_count, _)| layout_count == count && layout_keys == keys,
             )
         })
-        .map(|&(_, desc)| desc() as *const PerryLayoutDesc)
+        .map(|&(_, desc, _)| desc() as *const PerryLayoutDesc)
 }
 
 /// The storage slot of own key `bytes` (hash `hash`, computed here when
@@ -410,9 +459,9 @@ pub(crate) unsafe fn runtime_base_slot(
     if base == 0 || base == word {
         return None;
     }
-    let &(_, desc) = INSTANCE_LAYOUTS
+    let &(_, desc, _) = INSTANCE_LAYOUTS
         .iter()
-        .find(|&&(layout, _)| layout == base)?;
+        .find(|&&(layout, ..)| layout == base)?;
     let layout = &*desc();
     Some(
         crate::object::layout_desc::desc_position_hashed(layout, bytes, hash).and_then(|pos| {

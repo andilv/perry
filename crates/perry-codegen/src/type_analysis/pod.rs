@@ -4,8 +4,8 @@
 
 use super::*;
 
-use perry_hir::types::Type as HirType;
 use perry_hir::Expr;
+use perry_hir::types::Type as HirType;
 
 use crate::expr::FnCtx;
 use crate::type_analysis_class_fields::{class_field_declared_type, declared_field_type};
@@ -45,7 +45,8 @@ pub(crate) fn is_typed_array_expr(ctx: &FnCtx<'_>, object: &Expr) -> bool {
 /// annotation: a literal, a binding whose stable initializer proof is a
 /// String, an Array or a numeric typed array, or one the whole-program facts
 /// prove holds only strings and ordinary Arrays
-/// (`ElisionFacts::length_number_inputs`). A declared `string[]` element or
+/// (`ElisionFacts::length_number_inputs`), or a field they prove holds only
+/// program Arrays. A declared `string[]` element or
 /// an `any` cast can hold a Number, whose `length` is `undefined`.
 pub(crate) fn expression_has_numeric_length(ctx: &FnCtx<'_>, object: &Expr) -> bool {
     match object {
@@ -63,13 +64,16 @@ pub(crate) fn expression_has_numeric_length(ctx: &FnCtx<'_>, object: &Expr) -> b
                 Some(HirType::Named(name)) => {
                     (name == "Buffer" || is_numeric_typed_array_class(name))
                         && !ctx.module_has_shape_barrier_sites
-                        && ctx.wpfacts.typed_metadata_unwritten
+                        && ctx.wpfacts.typed_metadata_unwritten.get()
                 }
                 _ => false,
             };
             proven
                 || crate::codegen::arguments::local_length_is_argument_count(ctx, *id)
                 || (!ctx.wpfacts_off && ctx.wpfacts.length_number_inputs.contains(id))
+        }
+        Expr::PropertyGet { .. } => {
+            crate::expr::index_get::proven_array::receiver_is_proven_array(ctx, object)
         }
         _ => false,
     }
@@ -469,6 +473,16 @@ fn type_has_numeric_pointer_free_array_layout_for_fallback(ty: &HirType) -> bool
     }
 }
 
+/// The type of `object` gives it Number elements.
+fn elements_are_declared_numbers(ctx: &FnCtx<'_>, object: &Expr) -> bool {
+    receiver_class_name(ctx, object)
+        .as_deref()
+        .is_some_and(is_numeric_typed_array_class)
+        || static_type_of(ctx, object)
+            .as_ref()
+            .is_some_and(type_has_numeric_pointer_free_array_layout_for_fallback)
+}
+
 pub(crate) fn expr_may_return_boxed_value_from_raw_f64_fallback(
     ctx: &FnCtx<'_>,
     expr: &Expr,
@@ -485,7 +499,7 @@ pub(crate) fn expr_may_return_boxed_value_from_raw_f64_fallback(
                     .as_ref()
                     .is_some_and(crate::typed_shape::type_is_raw_f64_candidate)
         }
-        Expr::IndexGet { object, .. } | Expr::RegionOut { object, .. } => {
+        Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. } => {
             // Inside a packed/stable fast clone the guarded read either
             // produces a genuine raw double or side-exits to the slow clone
             // BEFORE the value is consumed — there is no boxed fallback edge
@@ -502,17 +516,14 @@ pub(crate) fn expr_may_return_boxed_value_from_raw_f64_fallback(
             }
             // A flat-const table element is a native `[N x i32]` load
             // (issue #50): no boxed fallback edge exists.
-            if let Expr::IndexGet { index, .. } | Expr::RegionOut { index, .. } = expr {
-                if crate::expr::flat_const_index_get_target(ctx, object, index).is_some() {
-                    return false;
-                }
+            if crate::expr::flat_const_index_get_target(ctx, object).is_some() {
+                return false;
             }
-            receiver_class_name(ctx, object)
-                .as_deref()
-                .is_some_and(crate::type_analysis::is_numeric_typed_array_class)
-                || static_type_of(ctx, object)
-                    .as_ref()
-                    .is_some_and(type_has_numeric_pointer_free_array_layout_for_fallback)
+            // A binding with no number type can have the proof alone, and
+            // `is_numeric_expr` then takes its elements for Numbers.
+            elements_are_declared_numbers(ctx, object)
+                || (super::numeric::elements_are_numbers(ctx, object)
+                    && !crate::expr::oob_nan::element_is_present(ctx, object, index))
         }
         // Repsel Phase 4a.0: `a || b` / `a && b` / `a ?? b` pass ONE operand
         // value through, so the result carries the boxed-fallback hazard when
@@ -605,25 +616,22 @@ pub(crate) fn numeric_proof_is_declared_only(ctx: &FnCtx<'_>, expr: &Expr) -> bo
             // Scalar replacement, reached through the local and through `this`
             // inside an inlined constructor — the same two spellings
             // `is_numeric_expr` handles.
-            if let Expr::LocalGet(id) = object.as_ref() {
-                if ctx
+            if let Expr::LocalGet(id) = object.as_ref()
+                && ctx
                     .scalar_replaced
                     .get(id)
                     .is_some_and(|fields| fields.contains_key(property.as_str()))
-                {
-                    return false;
-                }
+            {
+                return false;
             }
-            if matches!(object.as_ref(), Expr::This) {
-                if let Some(target_id) = ctx.scalar_ctor_target.last().copied() {
-                    if ctx
-                        .scalar_replaced
-                        .get(&target_id)
-                        .is_some_and(|fields| fields.contains_key(property.as_str()))
-                    {
-                        return false;
-                    }
-                }
+            if matches!(object.as_ref(), Expr::This)
+                && let Some(target_id) = ctx.scalar_ctor_target.last().copied()
+                && ctx
+                    .scalar_replaced
+                    .get(&target_id)
+                    .is_some_and(|fields| fields.contains_key(property.as_str()))
+            {
+                return false;
             }
             let Some(class_name) = receiver_class_name(ctx, object) else {
                 return false;
@@ -638,7 +646,9 @@ pub(crate) fn numeric_proof_is_declared_only(ctx: &FnCtx<'_>, expr: &Expr) -> bo
             if crate::stmt::stable_packed_loop::has_numeric_index_fact(ctx, expr) {
                 return false;
             }
-            if !expr_may_return_boxed_value_from_raw_f64_fallback(ctx, expr) {
+            if !elements_are_declared_numbers(ctx, object)
+                || !expr_may_return_boxed_value_from_raw_f64_fallback(ctx, expr)
+            {
                 return false;
             }
             if let Expr::LocalGet(arr_id) = object.as_ref() {

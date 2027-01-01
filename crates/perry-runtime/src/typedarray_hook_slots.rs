@@ -4,26 +4,25 @@ pub(crate) use crate::byte_cell_support::shared_access::copy_lane as copy_shared
 #[cfg(test)]
 pub(crate) use crate::byte_cell_support::test_typed_array_registry_probe_count;
 pub(crate) use crate::byte_cell_support::{
-    arena_payload_has_gc_type, classify_element_read_receiver, data_ptr_mut, element_kind,
-    element_length, invalidate_caches_in_range, jsvalue_to_f64, jsvalue_to_uint8, owning_u32_addr,
-    strip_nanbox, throw_range_error, throw_type_error, type_for_kind,
-    typed_array_has_shared_backing, ElementReadReceiver, TypedArrayCell,
+    ElementReadReceiver, TypedArrayCell, arena_payload_has_gc_type, classify_element_read_receiver,
+    data_ptr_mut, element_kind, element_length, invalidate_caches_in_range, jsvalue_to_f64,
+    jsvalue_to_uint8, owning_u32_addr, throw_range_error, throw_type_error, type_for_kind,
+    typed_array_has_shared_backing,
 };
 pub use crate::byte_cell_support::{
     class_id_for_kind, clean_ta_ptr, elem_size_for_kind, is_offheap_sidetable_alloc, kind_for_name,
-    lookup_typed_array_kind, name_for_kind, register_typed_array, typed_array_bytes,
-    typed_array_bytes_mut, typed_array_to_array_buffer,
+    lookup_typed_array_kind, name_for_kind, register_typed_array, typed_array_to_array_buffer,
 };
 use crate::closure::ClosureHeader;
 use crate::feature_hooks::Hook;
 pub use crate::typedarray::TypedArrayHeader;
 pub use crate::typedarray::{
     CLASS_ID_BIGINT64_ARRAY, CLASS_ID_BIGUINT64_ARRAY, CLASS_ID_FLOAT16_ARRAY,
-    CLASS_ID_FLOAT32_ARRAY, CLASS_ID_FLOAT64_ARRAY, CLASS_ID_INT16_ARRAY, CLASS_ID_INT32_ARRAY,
-    CLASS_ID_INT8_ARRAY, CLASS_ID_UINT16_ARRAY, CLASS_ID_UINT32_ARRAY, CLASS_ID_UINT8_ARRAY,
-    CLASS_ID_UINT8_CLAMPED_ARRAY, KIND_BIGINT64, KIND_BIGUINT64, KIND_FLOAT16, KIND_FLOAT32,
-    KIND_FLOAT64, KIND_INT16, KIND_INT32, KIND_INT8, KIND_UINT16, KIND_UINT32, KIND_UINT8,
-    KIND_UINT8_CLAMPED,
+    CLASS_ID_FLOAT32_ARRAY, CLASS_ID_FLOAT64_ARRAY, CLASS_ID_INT8_ARRAY, CLASS_ID_INT16_ARRAY,
+    CLASS_ID_INT32_ARRAY, CLASS_ID_UINT8_ARRAY, CLASS_ID_UINT8_CLAMPED_ARRAY,
+    CLASS_ID_UINT16_ARRAY, CLASS_ID_UINT32_ARRAY, KIND_BIGINT64, KIND_BIGUINT64, KIND_FLOAT16,
+    KIND_FLOAT32, KIND_FLOAT64, KIND_INT8, KIND_INT16, KIND_INT32, KIND_UINT8, KIND_UINT8_CLAMPED,
+    KIND_UINT16, KIND_UINT32,
 };
 static COERCE_FOR_KIND: Hook<fn(u8, f64) -> f64> = Hook::empty();
 pub(crate) fn coerce_for_kind(dst_kind: u8, raw: f64) -> f64 {
@@ -36,23 +35,23 @@ static FORMAT_TYPED_ARRAY: Hook<fn(*const TypedArrayHeader, usize) -> String> = 
 pub(crate) fn format_typed_array(ta: *const TypedArrayHeader, depth: usize) -> String {
     FORMAT_TYPED_ARRAY
         .get()
-        .map_or_else(|| String::new(), |run| run(ta, depth))
+        .map_or_else(String::new, |run| run(ta, depth))
 }
 #[cfg(test)]
 static JS_NATIVE_MEMORY_COPY: Hook<extern "C" fn(u64, u64) -> ()> = Hook::empty();
 #[cfg(test)]
-pub(crate) extern "C" fn js_native_memory_copy(dst_raw: u64, src_raw: u64) -> () {
+pub(crate) extern "C" fn js_native_memory_copy(dst_raw: u64, src_raw: u64) {
     JS_NATIVE_MEMORY_COPY
         .get()
-        .map_or_else(|| (), |run| run(dst_raw, src_raw))
+        .map_or((), |run| run(dst_raw, src_raw))
 }
 #[cfg(test)]
 static JS_NATIVE_MEMORY_FILL_U32: Hook<extern "C" fn(u64, f64) -> ()> = Hook::empty();
 #[cfg(test)]
-pub(crate) extern "C" fn js_native_memory_fill_u32(view_raw: u64, value: f64) -> () {
+pub(crate) extern "C" fn js_native_memory_fill_u32(view_raw: u64, value: f64) {
     JS_NATIVE_MEMORY_FILL_U32
         .get()
-        .map_or_else(|| (), |run| run(view_raw, value))
+        .map_or((), |run| run(view_raw, value))
 }
 static JS_TYPED_ARRAY_AT: Hook<extern "C" fn(*const TypedArrayHeader, f64) -> f64> = Hook::empty();
 pub(crate) extern "C" fn js_typed_array_at(ta: *const TypedArrayHeader, index: f64) -> f64 {
@@ -70,10 +69,11 @@ pub(crate) extern "C" fn js_typed_array_copy_within(
     start_value: f64,
     end_value: f64,
 ) -> *mut TypedArrayHeader {
-    JS_TYPED_ARRAY_COPY_WITHIN.get().map_or_else(
-        || std::ptr::null_mut(),
-        |run| run(ta, target_value, start_value, end_value),
-    )
+    JS_TYPED_ARRAY_COPY_WITHIN
+        .get()
+        .map_or(std::ptr::null_mut(), |run| {
+            run(ta, target_value, start_value, end_value)
+        })
 }
 static JS_TYPED_ARRAY_EVERY: Hook<fn(*const TypedArrayHeader, *const ClosureHeader, f64) -> f64> =
     Hook::empty();
@@ -98,10 +98,11 @@ pub(crate) extern "C" fn js_typed_array_fill(
     has_end: i32,
     end: f64,
 ) -> *mut TypedArrayHeader {
-    JS_TYPED_ARRAY_FILL.get().map_or_else(
-        || std::ptr::null_mut(),
-        |run| run(ta, value, has_start, start, has_end, end),
-    )
+    JS_TYPED_ARRAY_FILL
+        .get()
+        .map_or(std::ptr::null_mut(), |run| {
+            run(ta, value, has_start, start, has_end, end)
+        })
 }
 static JS_TYPED_ARRAY_FILTER: Hook<
     fn(*const TypedArrayHeader, *const ClosureHeader, f64) -> *mut TypedArrayHeader,
@@ -113,7 +114,7 @@ pub(crate) fn js_typed_array_filter(
 ) -> *mut TypedArrayHeader {
     JS_TYPED_ARRAY_FILTER
         .get()
-        .map_or_else(|| std::ptr::null_mut(), |run| run(ta, callback, this_arg))
+        .map_or(std::ptr::null_mut(), |run| run(ta, callback, this_arg))
 }
 static JS_TYPED_ARRAY_FIND: Hook<fn(*const TypedArrayHeader, *const ClosureHeader, f64) -> f64> =
     Hook::empty();
@@ -207,7 +208,7 @@ pub(crate) extern "C" fn js_typed_array_index_set_dynamic(
 ) -> f64 {
     JS_TYPED_ARRAY_INDEX_SET_DYNAMIC
         .get()
-        .map_or_else(|| value, |run| run(ta, key, value))
+        .map_or(value, |run| run(ta, key, value))
 }
 static JS_TYPED_ARRAY_JOIN: Hook<
     extern "C" fn(
@@ -221,7 +222,7 @@ pub(crate) extern "C" fn js_typed_array_join(
 ) -> *mut crate::string::StringHeader {
     JS_TYPED_ARRAY_JOIN
         .get()
-        .map_or_else(|| std::ptr::null_mut(), |run| run(ta, separator))
+        .map_or(std::ptr::null_mut(), |run| run(ta, separator))
 }
 static JS_TYPED_ARRAY_JOIN_VALUE: Hook<
     extern "C" fn(*const TypedArrayHeader, f64) -> *mut crate::string::StringHeader,
@@ -232,11 +233,11 @@ pub(crate) extern "C" fn js_typed_array_join_value(
 ) -> *mut crate::string::StringHeader {
     JS_TYPED_ARRAY_JOIN_VALUE
         .get()
-        .map_or_else(|| std::ptr::null_mut(), |run| run(ta, separator_value))
+        .map_or(std::ptr::null_mut(), |run| run(ta, separator_value))
 }
 static JS_TYPED_ARRAY_LENGTH: Hook<extern "C" fn(*const TypedArrayHeader) -> i32> = Hook::empty();
 pub extern "C" fn js_typed_array_length(ta: *const TypedArrayHeader) -> i32 {
-    JS_TYPED_ARRAY_LENGTH.get().map_or_else(|| 0, |run| run(ta))
+    JS_TYPED_ARRAY_LENGTH.get().map_or(0, |run| run(ta))
 }
 static JS_TYPED_ARRAY_MAP: Hook<
     fn(*const TypedArrayHeader, *const ClosureHeader, f64) -> *mut TypedArrayHeader,
@@ -248,7 +249,7 @@ pub(crate) fn js_typed_array_map(
 ) -> *mut TypedArrayHeader {
     JS_TYPED_ARRAY_MAP
         .get()
-        .map_or_else(|| std::ptr::null_mut(), |run| run(ta, callback, this_arg))
+        .map_or(std::ptr::null_mut(), |run| run(ta, callback, this_arg))
 }
 static JS_TYPED_ARRAY_NEW: Hook<extern "C" fn(i32, f64) -> *mut TypedArrayHeader> = Hook::empty();
 pub(crate) extern "C" fn js_typed_array_new(kind: i32, val: f64) -> *mut TypedArrayHeader {
@@ -312,18 +313,14 @@ pub(crate) extern "C" fn js_typed_array_reverse(
 ) -> *mut TypedArrayHeader {
     JS_TYPED_ARRAY_REVERSE
         .get()
-        .map_or_else(|| std::ptr::null_mut(), |run| run(ta))
+        .map_or(std::ptr::null_mut(), |run| run(ta))
 }
 static JS_TYPED_ARRAY_SET: Hook<extern "C" fn(*mut TypedArrayHeader, i32, f64) -> ()> =
     Hook::empty();
-pub(crate) extern "C" fn js_typed_array_set(
-    ta: *mut TypedArrayHeader,
-    index: i32,
-    value: f64,
-) -> () {
+pub(crate) extern "C" fn js_typed_array_set(ta: *mut TypedArrayHeader, index: i32, value: f64) {
     JS_TYPED_ARRAY_SET
         .get()
-        .map_or_else(|| (), |run| run(ta, index, value))
+        .map_or((), |run| run(ta, index, value))
 }
 static JS_TYPED_ARRAY_SET_FROM: Hook<extern "C" fn(*mut TypedArrayHeader, f64, f64) -> f64> =
     Hook::empty();
@@ -347,7 +344,7 @@ pub(crate) extern "C" fn js_typed_array_slice(
 ) -> *mut TypedArrayHeader {
     JS_TYPED_ARRAY_SLICE
         .get()
-        .map_or_else(|| std::ptr::null_mut(), |run| run(ta, start, end))
+        .map_or(std::ptr::null_mut(), |run| run(ta, start, end))
 }
 static JS_TYPED_ARRAY_SOME: Hook<fn(*const TypedArrayHeader, *const ClosureHeader, f64) -> f64> =
     Hook::empty();
@@ -369,7 +366,7 @@ pub(crate) extern "C" fn js_typed_array_sort_default(
 ) -> *mut TypedArrayHeader {
     JS_TYPED_ARRAY_SORT_DEFAULT
         .get()
-        .map_or_else(|| std::ptr::null_mut(), |run| run(ta))
+        .map_or(std::ptr::null_mut(), |run| run(ta))
 }
 static JS_TYPED_ARRAY_SORT_WITH_COMPARATOR: Hook<
     extern "C" fn(*mut TypedArrayHeader, *const ClosureHeader) -> *mut TypedArrayHeader,
@@ -380,7 +377,7 @@ pub(crate) extern "C" fn js_typed_array_sort_with_comparator(
 ) -> *mut TypedArrayHeader {
     JS_TYPED_ARRAY_SORT_WITH_COMPARATOR
         .get()
-        .map_or_else(|| std::ptr::null_mut(), |run| run(ta, comparator))
+        .map_or(std::ptr::null_mut(), |run| run(ta, comparator))
 }
 static JS_TYPED_ARRAY_SUBARRAY: Hook<
     extern "C" fn(*const TypedArrayHeader, i32, f64, i32, f64) -> *mut TypedArrayHeader,
@@ -392,10 +389,11 @@ pub(crate) extern "C" fn js_typed_array_subarray(
     has_end: i32,
     end: f64,
 ) -> *mut TypedArrayHeader {
-    JS_TYPED_ARRAY_SUBARRAY.get().map_or_else(
-        || std::ptr::null_mut(),
-        |run| run(ta, has_begin, begin, has_end, end),
-    )
+    JS_TYPED_ARRAY_SUBARRAY
+        .get()
+        .map_or(std::ptr::null_mut(), |run| {
+            run(ta, has_begin, begin, has_end, end)
+        })
 }
 static JS_TYPED_ARRAY_TO_REVERSED: Hook<
     extern "C" fn(*const TypedArrayHeader) -> *mut TypedArrayHeader,
@@ -405,7 +403,7 @@ pub(crate) extern "C" fn js_typed_array_to_reversed(
 ) -> *mut TypedArrayHeader {
     JS_TYPED_ARRAY_TO_REVERSED
         .get()
-        .map_or_else(|| std::ptr::null_mut(), |run| run(ta))
+        .map_or(std::ptr::null_mut(), |run| run(ta))
 }
 static JS_TYPED_ARRAY_TO_SORTED_DEFAULT: Hook<
     extern "C" fn(*const TypedArrayHeader) -> *mut TypedArrayHeader,
@@ -415,7 +413,7 @@ pub(crate) extern "C" fn js_typed_array_to_sorted_default(
 ) -> *mut TypedArrayHeader {
     JS_TYPED_ARRAY_TO_SORTED_DEFAULT
         .get()
-        .map_or_else(|| std::ptr::null_mut(), |run| run(ta))
+        .map_or(std::ptr::null_mut(), |run| run(ta))
 }
 static JS_TYPED_ARRAY_TO_SORTED_WITH_COMPARATOR: Hook<
     extern "C" fn(*const TypedArrayHeader, *const ClosureHeader) -> *mut TypedArrayHeader,
@@ -426,7 +424,7 @@ pub(crate) extern "C" fn js_typed_array_to_sorted_with_comparator(
 ) -> *mut TypedArrayHeader {
     JS_TYPED_ARRAY_TO_SORTED_WITH_COMPARATOR
         .get()
-        .map_or_else(|| std::ptr::null_mut(), |run| run(ta, comparator))
+        .map_or(std::ptr::null_mut(), |run| run(ta, comparator))
 }
 static JS_TYPED_ARRAY_VIEW: Hook<extern "C" fn(i32, f64, f64, f64) -> *mut TypedArrayHeader> =
     Hook::empty();
@@ -451,46 +449,29 @@ pub(crate) extern "C" fn js_typed_array_with(
 ) -> *mut TypedArrayHeader {
     JS_TYPED_ARRAY_WITH
         .get()
-        .map_or_else(|| std::ptr::null_mut(), |run| run(ta, index, value))
+        .map_or(std::ptr::null_mut(), |run| run(ta, index, value))
 }
 #[cfg(test)]
 static JS_UINT8ARRAY_GET: Hook<extern "C" fn(*const TypedArrayHeader, i32) -> i32> = Hook::empty();
 #[cfg(test)]
 pub(crate) extern "C" fn js_uint8array_get(target: *const TypedArrayHeader, index: i32) -> i32 {
-    JS_UINT8ARRAY_GET
-        .get()
-        .map_or_else(|| 0, |run| run(target, index))
+    JS_UINT8ARRAY_GET.get().map_or(0, |run| run(target, index))
 }
 #[cfg(test)]
 static JS_UINT8ARRAY_SET: Hook<extern "C" fn(*mut TypedArrayHeader, i32, i32) -> ()> =
     Hook::empty();
 #[cfg(test)]
-pub(crate) extern "C" fn js_uint8array_set(
-    target: *mut TypedArrayHeader,
-    index: i32,
-    value: i32,
-) -> () {
+pub(crate) extern "C" fn js_uint8array_set(target: *mut TypedArrayHeader, index: i32, value: i32) {
     JS_UINT8ARRAY_SET
         .get()
-        .map_or_else(|| (), |run| run(target, index, value))
+        .map_or((), |run| run(target, index, value))
 }
 
 static PROTOTYPE_CONSTRUCTOR_PATCH: Hook<unsafe fn(u8, usize) -> Option<f64>> = Hook::empty();
 pub(crate) unsafe fn prototype_constructor_patch(kind: u8, owner: usize) -> Option<f64> {
     PROTOTYPE_CONSTRUCTOR_PATCH
         .get()
-        .map_or_else(|| None, |run| unsafe { run(kind, owner) })
-}
-static STORE_COERCED: Hook<unsafe fn(*mut TypedArrayHeader, usize, u8, f64) -> ()> = Hook::empty();
-pub(crate) unsafe fn store_coerced(
-    ta: *mut TypedArrayHeader,
-    index: usize,
-    kind: u8,
-    raw: f64,
-) -> () {
-    STORE_COERCED
-        .get()
-        .map_or_else(|| (), |run| unsafe { run(ta, index, kind, raw) })
+        .and_then(|run| unsafe { run(kind, owner) })
 }
 static TO_BIGINT_FOR_STORE: Hook<fn(f64) -> f64> = Hook::empty();
 pub(crate) fn to_bigint_for_store(value: f64) -> f64 {
@@ -507,17 +488,19 @@ pub fn to_number(raw: f64) -> f64 {
     )
 }
 pub use crate::byte_cell_support::typed_array_alloc;
-static TYPED_ARRAY_FAST_INDEX_GET: Hook<fn(usize, u8, f64) -> Option<f64>> = Hook::empty();
+type TypedArrayFastIndexGetFn = fn(usize, u8, f64) -> Option<f64>;
+static TYPED_ARRAY_FAST_INDEX_GET: Hook<TypedArrayFastIndexGetFn> = Hook::empty();
 pub(crate) fn typed_array_fast_index_get(ptr: usize, kind: u8, index: f64) -> Option<f64> {
     TYPED_ARRAY_FAST_INDEX_GET
         .get()
-        .map_or_else(|| None, |run| run(ptr, kind, index))
+        .and_then(|run| run(ptr, kind, index))
 }
-static TYPED_ARRAY_FAST_INDEX_SET: Hook<fn(usize, u8, f64, f64) -> bool> = Hook::empty();
+type TypedArrayFastIndexSetFn = fn(usize, u8, f64, f64) -> bool;
+static TYPED_ARRAY_FAST_INDEX_SET: Hook<TypedArrayFastIndexSetFn> = Hook::empty();
 pub(crate) fn typed_array_fast_index_set(ptr: usize, kind: u8, index: f64, value: f64) -> bool {
     TYPED_ARRAY_FAST_INDEX_SET
         .get()
-        .map_or_else(|| false, |run| run(ptr, kind, index, value))
+        .is_some_and(|run| run(ptr, kind, index, value))
 }
 // R-ONE-PROBE: the element helpers for a receiver its caller already admitted.
 static TYPED_ARRAY_FAST_INDEX_GET_CELL: Hook<fn(TypedArrayCell, f64) -> Option<f64>> =
@@ -525,7 +508,7 @@ static TYPED_ARRAY_FAST_INDEX_GET_CELL: Hook<fn(TypedArrayCell, f64) -> Option<f
 pub(crate) fn typed_array_fast_index_get_cell(cell: TypedArrayCell, index: f64) -> Option<f64> {
     TYPED_ARRAY_FAST_INDEX_GET_CELL
         .get()
-        .map_or_else(|| None, |run| run(cell, index))
+        .and_then(|run| run(cell, index))
 }
 static TYPED_ARRAY_FAST_INDEX_SET_CELL: Hook<fn(TypedArrayCell, f64, f64) -> bool> = Hook::empty();
 pub(crate) fn typed_array_fast_index_set_cell(
@@ -535,32 +518,33 @@ pub(crate) fn typed_array_fast_index_set_cell(
 ) -> bool {
     TYPED_ARRAY_FAST_INDEX_SET_CELL
         .get()
-        .map_or_else(|| false, |run| run(cell, index, value))
+        .is_some_and(|run| run(cell, index, value))
 }
 static TYPED_ARRAY_SET_ELEMENT: Hook<fn(TypedArrayCell, i64, f64)> = Hook::empty();
 pub(crate) fn typed_array_set_element(cell: TypedArrayCell, index: i64, value: f64) {
     TYPED_ARRAY_SET_ELEMENT
         .get()
-        .map_or_else(|| (), |run| run(cell, index, value))
+        .map_or((), |run| run(cell, index, value))
 }
-static TYPED_ARRAY_FROM_SOURCE_RAW_VALUES: Hook<unsafe fn(f64) -> Vec<f64>> = Hook::empty();
-pub(crate) unsafe fn typed_array_from_source_raw_values(val: f64) -> Vec<f64> {
+static TYPED_ARRAY_FROM_SOURCE_RAW_VALUES: Hook<unsafe fn(f64) -> crate::gc::HeldValues> =
+    Hook::empty();
+pub(crate) unsafe fn typed_array_from_source_raw_values(val: f64) -> crate::gc::HeldValues {
     TYPED_ARRAY_FROM_SOURCE_RAW_VALUES
         .get()
-        .map_or_else(|| Vec::new(), |run| unsafe { run(val) })
+        .map_or_else(crate::gc::HeldValues::new, |run| unsafe { run(val) })
 }
 
 /// What `%TypedArray%.from` reads its elements from.
 pub(crate) enum TypedArraySource {
     /// An exhausted iterable.
-    Values(Vec<f64>),
+    Values(crate::gc::HeldValues),
     /// An array-like of this length, read index by index between callbacks.
     ArrayLike(u32),
 }
 static TYPED_ARRAY_FROM_SOURCE: Hook<unsafe fn(f64) -> TypedArraySource> = Hook::empty();
 pub(crate) unsafe fn typed_array_from_source(val: f64) -> TypedArraySource {
     TYPED_ARRAY_FROM_SOURCE.get().map_or_else(
-        || TypedArraySource::Values(Vec::new()),
+        || TypedArraySource::Values(crate::gc::HeldValues::new()),
         |run| unsafe { run(val) },
     )
 }
@@ -570,10 +554,10 @@ static TYPED_ARRAY_TO_ARRAY: Hook<fn(*const TypedArrayHeader) -> *mut crate::arr
 pub(crate) fn typed_array_to_array(ta: *const TypedArrayHeader) -> *mut crate::array::ArrayHeader {
     TYPED_ARRAY_TO_ARRAY
         .get()
-        .map_or_else(|| std::ptr::null_mut(), |run| run(ta))
+        .map_or(std::ptr::null_mut(), |run| run(ta))
 }
 pub(crate) mod species {
-    pub(crate) use super::{prototype_constructor_patch, store_coerced, to_number};
+    pub(crate) use super::{prototype_constructor_patch, to_number};
 }
 pub(crate) mod bigint {
     pub(crate) use super::{coerce_for_kind, to_bigint_for_store};
@@ -629,6 +613,14 @@ static UINT8_DISPATCH: Hook<Uint8Dispatch> = Hook::empty();
 static TYPED_ARRAY_PROTO: Hook<fn(*mut crate::object::ObjectHeader)> = Hook::empty();
 static TYPED_ARRAY_PROTO_FILL: Hook<fn(crate::object::layout_desc::DeclFill) -> f64> =
     Hook::empty();
+/// The base64/hex methods of `Uint8Array.prototype`. The realm holds their
+/// functions in every program, and both byte installs fill the slot, so a
+/// receiver that passed their brand check finds it filled.
+static UINT8_CODEC: Hook<Uint8Codec> = Hook::empty();
+type Uint8Codec = unsafe fn(usize, &str, crate::gc::RootedArgs<'_>, bool) -> Option<f64>;
+pub(crate) fn uint8_codec() -> Uint8Codec {
+    UINT8_CODEC.installed()
+}
 type Uint8Dispatch = unsafe fn(usize, &str, crate::gc::RootedArgs<'_>) -> Option<f64>;
 pub(crate) fn buffer_dispatch() -> crate::object::BufferDispatch {
     BUFFER_DISPATCH.installed()
@@ -664,6 +656,7 @@ pub(crate) fn typed_array_proto_fill(fill: crate::object::layout_desc::DeclFill)
 pub(crate) fn install_byte_dispatch() {
     crate::perry_install_once!({
         BUFFER_DISPATCH.set(crate::object::dispatch_installed_buffer_method);
+        UINT8_CODEC.set(crate::object::buffer_dispatch::dispatch_builtin_buffer_body);
         UINT8_DISPATCH
             .set(crate::object::typed_array_proto_thunks::dispatch_installed_uint8_method);
         TYPED_ARRAY_PROTO
@@ -674,6 +667,8 @@ pub(crate) fn install_byte_dispatch() {
 }
 pub(crate) fn install() {
     crate::perry_install_once!({
+        crate::object::global_this::member_slots::install_bytes();
+        UINT8_CODEC.set(crate::object::buffer_dispatch::dispatch_builtin_buffer_body);
         BUFFER_WRITTEN_MEMBER.set(crate::object::buffer_written_member_lookup);
         BUFFER_PROTOTYPE_METHOD_VALUE
             .set(crate::object::native_module::callable_exports::buffer_prototype_method_value);
@@ -729,7 +724,6 @@ pub(crate) fn install() {
         #[cfg(test)]
         JS_UINT8ARRAY_SET.set(crate::typedarray::js_uint8array_set);
         PROTOTYPE_CONSTRUCTOR_PATCH.set(crate::typedarray::species::prototype_constructor_patch);
-        STORE_COERCED.set(crate::typedarray::species::store_coerced);
         TO_BIGINT_FOR_STORE.set(crate::typedarray::bigint::to_bigint_for_store);
         TO_NUMBER.set(crate::typedarray::species::to_number);
         TYPED_ARRAY_FAST_INDEX_GET.set(crate::typedarray::typed_array_fast_index_get);
@@ -746,6 +740,8 @@ pub(crate) fn install() {
         crate::family_never::installed(crate::family_never::BYTE_CELLS);
     });
 }
+type TypedArrayMethodDispatchFn =
+    unsafe fn(*mut TypedArrayHeader, &str, crate::gc::RootedArgs<'_>) -> Option<f64>;
 /// The name dispatch of a `%TypedArray%.prototype` method on a typed array
 /// (`native_call_method::typed_array::typed_array_method_tower`). The tower
 /// and every operation it names are members of this group, so the
@@ -757,9 +753,7 @@ pub(crate) fn install() {
 ///
 /// Declared after `install` (and filled on the last line of its block) so
 /// that no line above moves: see `family_never`.
-static TYPED_ARRAY_METHOD_DISPATCH: Hook<
-    unsafe fn(*mut TypedArrayHeader, &str, crate::gc::RootedArgs<'_>) -> Option<f64>,
-> = Hook::empty();
+static TYPED_ARRAY_METHOD_DISPATCH: Hook<TypedArrayMethodDispatchFn> = Hook::empty();
 /// # Safety
 /// `ta` is a live typed array; the caller keeps it alive.
 #[inline(never)]

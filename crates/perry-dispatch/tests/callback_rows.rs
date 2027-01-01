@@ -3,8 +3,8 @@
 //! source the row's callback reaches and compares it with the row.
 
 use perry_dispatch::{
-    perry_ui_hand_lookup, perry_ui_lookup, ArgKind, Callback, CbArg, CbResult, MethodRow,
-    PERRY_UI_INSTANCE_TABLE, PERRY_UI_TABLE,
+    ArgKind, Callback, CbArg, CbResult, MethodRow, PERRY_UI_INSTANCE_TABLE, PERRY_UI_TABLE,
+    perry_ui_hand_lookup, perry_ui_lookup,
 };
 use std::path::{Path, PathBuf};
 
@@ -224,10 +224,10 @@ fn every_callback_row_is_declared_and_passed_as_f64() {
             let p = e.path();
             if p.is_dir() {
                 walk(&p, out);
-            } else if p.extension().is_some_and(|x| x == "rs") {
-                if let Ok(s) = std::fs::read_to_string(&p) {
-                    out.push((p, s));
-                }
+            } else if p.extension().is_some_and(|x| x == "rs")
+                && let Ok(s) = std::fs::read_to_string(&p)
+            {
+                out.push((p, s));
             }
         }
     }
@@ -311,7 +311,8 @@ fn webview_row_matches_the_shared_page() {
     assert_eq!(cb("onShouldNavigate").result, CbResult::Bits);
     assert_eq!(cb("onLoaded").params, &[CbArg::Str]);
     assert_eq!(cb("onError").params, &[CbArg::Num, CbArg::Str]);
-    assert!(keys
-        .iter()
-        .all(|(_, k)| !matches!(k, ArgKind::Callback(c) if c.reported)));
+    assert!(
+        keys.iter()
+            .all(|(_, k)| !matches!(k, ArgKind::Callback(c) if c.reported))
+    );
 }

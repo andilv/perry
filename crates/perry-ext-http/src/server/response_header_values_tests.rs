@@ -27,8 +27,8 @@ fn original_header_array_is_an_owner_edge_after_release() {
                 value::js_nanbox_pointer(a as i64)
             });
             headers::set(handle(&response), "X-Test", v);
-            let weak = weakref::js_weakref_new(v);
-            weak
+
+            weakref::js_weakref_new(v)
         };
         let weak = scope.root_nanbox_f64(value::js_nanbox_pointer(weak as i64));
         if close_first {
@@ -79,8 +79,7 @@ fn response_header_cycles_are_collected_open_and_closed() {
         };
         weak.push(scope.root_nanbox_f64(value::js_nanbox_pointer(w as i64)));
     }
-    gc::js_gc_collect();
-    gc::js_gc_collect();
+    gc::testing::collect_rooted_only(2);
     for weak in weak {
         assert_eq!(
             weakref::js_weakref_deref(weak.get_nanbox_f64()).to_bits(),

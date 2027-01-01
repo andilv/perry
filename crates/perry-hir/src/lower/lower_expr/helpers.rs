@@ -131,6 +131,39 @@ pub(crate) fn unresolved_global_get_expr(name: String, byte_offset: u32) -> Expr
     }
 }
 
+/// `Bun` used as a value (`const B = Bun`) in a program without `--platform
+/// bun`: the program's own `globalThis.Bun` unless that is `undefined`, else the
+/// module that a direct call such as `Bun.file()` uses. `typeof Bun` does not
+/// come here and stays `"undefined"`, as in Node.
+/// Not `"Bun" in globalThis`: the global object as a value links every global.
+pub(crate) fn bun_value_expr(byte_offset: u32) -> Expr {
+    let own = || {
+        Box::new(Expr::Call {
+            byte_end: 0,
+            callee: Box::new(Expr::ExternFuncRef {
+                name: "js_global_get_optional".to_string(),
+                param_types: vec![Type::Any],
+                return_type: Type::Any,
+            }),
+            args: vec![Expr::String("Bun".to_string())],
+            type_args: Vec::new(),
+            byte_offset,
+            callee_text: None,
+        })
+    };
+    Expr::Conditional {
+        condition: Box::new(Expr::Compare {
+            op: CompareOp::Eq,
+            left: own(),
+            right: Box::new(Expr::Undefined),
+            byte_offset,
+        }),
+        then_expr: Box::new(Expr::NativeModuleRef("bun".to_string())),
+        else_expr: own(),
+        byte_offset,
+    }
+}
+
 /// #5989: lower a strict-mode assignment to an identifier with no lexical
 /// binding. Per spec (PutValue on a reference that resolves to the global
 /// environment), an EXISTING global property is a normal property write —
@@ -261,40 +294,17 @@ pub(crate) fn wrap_with_gets(property: &str, fallback: Expr, envs: Vec<LocalId>)
         })
 }
 
-/// The HOLE-sentinel `Stmt::Let` for a with-fallback implicit global,
-/// emitted just ahead of the with statement that minted it.
-pub(crate) fn with_implicit_unset_let(id: LocalId, name: String) -> Stmt {
-    Stmt::Let {
-        lexical: false,
-        byte_offset: 0, /*HPOS*/
-        id,
-        name,
-        ty: Type::Any,
-        mutable: true,
-        init: Some(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(Expr::ExternFuncRef {
-                name: "js_with_implicit_unset".to_string(),
-                param_types: vec![],
-                return_type: Type::Any,
-            }),
-            args: vec![],
-            type_args: vec![],
-            byte_offset: 0,
-            callee_text: None,
-        }),
-    }
-}
-
+/// Where a write inside `with` goes when no object of it has the name. `None`
+/// is a sloppy write to an undeclared name: a property of the global object.
 pub(crate) fn with_set_fallback_for_ident(
-    ctx: &mut LoweringContext,
+    ctx: &LoweringContext,
     name: &str,
-) -> WithSetFallback {
-    if ctx.dead_binding_named(name).is_some() {
+) -> Option<WithSetFallback> {
+    Some(if ctx.dead_binding_named(name).is_some() {
         WithSetFallback::ThrowReferenceError
     } else if let Some(id) = ctx.lookup_local(name) {
         if ctx.is_local_immutable(id) {
-            WithSetFallback::ThrowConstAssignment
+            WithSetFallback::ThrowConstAssignment(id)
         } else {
             WithSetFallback::Local(id)
         }
@@ -303,21 +313,8 @@ pub(crate) fn with_set_fallback_for_ident(
     } else if ctx.current_strict {
         WithSetFallback::ThrowReferenceError
     } else {
-        eprintln!(
-            "  Warning: Assignment to undeclared variable '{}', creating implicit local",
-            name
-        );
-        // Sloppy implicit global — must survive the with-body block scope so
-        // reads AFTER the with statement resolve to the same binding
-        // (`with (o) { result = f(); } … use result` — test262 S13.2.2_A19).
-        // Whether the binding materialises is decided at RUNTIME (the env may
-        // own the property and take the write — with/12.10-0-7), so the local
-        // starts as a HOLE sentinel and reads check it.
-        let id = ctx.define_sloppy_implicit_global(name.to_string());
-        ctx.with_sloppy_implicit_ids.insert(id, name.to_string());
-        ctx.pending_with_implicit_inits.push((id, name.to_string()));
-        WithSetFallback::SloppyImplicit(id)
-    }
+        return None;
+    })
 }
 
 pub(crate) fn anonymous_class_has_static_name_member(class: &ast::Class) -> bool {
@@ -367,45 +364,16 @@ pub(crate) fn opt_call_receiver_repeatable(expr: &Expr) -> bool {
     }
 }
 
-/// Build the condition under which `obj.method?.(args)` short-circuits to
-/// `undefined`: the resolved function value is nullish. The naive check
-/// `obj.method == null` is WRONG when `obj` is a primitive string, because
-/// `PropertyGet{string, method}` reads back `undefined` even though the
-/// builtin (`split`/`replace`/…) is perfectly callable through the call path
-/// — so the guard wrongly short-circuited (`mime`'s
-/// `type?.split?.(';')[0]` returned `undefined`). Per spec, a string DOES have
-/// the method, so we must NOT short-circuit. When the receiver is repeatable
-/// we widen the guard to `func_value == null && typeof receiver !== "string"`:
-/// for a real string the typeof clause is false (never short-circuit → the
-/// call dispatches the builtin), while a user object missing the method still
-/// short-circuits (#830 preserved). Non-repeatable receivers keep the plain
-/// function-value check to avoid double-evaluating side effects.
-pub(crate) fn opt_call_func_nullish_guard(
-    receiver: &Expr,
-    func_value: Expr,
-    byte_offset: u32,
-) -> Expr {
-    let func_nullish = Expr::Compare {
+/// The condition under which `obj.method?.(args)` short-circuits to
+/// `undefined`: the member read is nullish (ECMA-262 13.3.9.1), whatever the
+/// receiver is. A string receiver reads its built-in methods as functions, so
+/// a nullish read there means the method is missing.
+pub(crate) fn opt_call_func_nullish_guard(func_value: Expr, byte_offset: u32) -> Expr {
+    Expr::Compare {
         byte_offset,
         op: CompareOp::LooseEq,
         left: Box::new(func_value),
         right: Box::new(Expr::Null),
-    };
-    if opt_call_receiver_repeatable(receiver) {
-        let not_string = Expr::Compare {
-            byte_offset,
-            op: CompareOp::Ne,
-            left: Box::new(Expr::TypeOf(Box::new(receiver.clone()))),
-            right: Box::new(Expr::String("string".to_string())),
-        };
-        Expr::Logical {
-            byte_offset,
-            op: LogicalOp::And,
-            left: Box::new(func_nullish),
-            right: Box::new(not_string),
-        }
-    } else {
-        func_nullish
     }
 }
 
@@ -427,55 +395,53 @@ pub(crate) fn native_module_binding_value(
         Some(v) => v,
         None => return Expr::Undefined,
     };
-    if method_name.is_none() {
-        if let Some((source, imported)) = ctx.native_import_value_origins.get(name) {
-            return Expr::Call {
-                callee: Box::new(Expr::ExternFuncRef {
-                    name: "js_native_module_named_esm_export_value".to_string(),
-                    param_types: vec![Type::String, Type::String],
-                    return_type: Type::Any,
-                }),
-                args: vec![Expr::String(source.clone()), Expr::String(imported.clone())],
-                type_args: vec![],
-                byte_offset: 0,
-                byte_end: 0,
-                callee_text: None,
-            };
+    if method_name.is_none()
+        && let Some((source, imported)) = ctx.native_import_value_origins.get(name)
+    {
+        return Expr::Call {
+            callee: Box::new(Expr::ExternFuncRef {
+                name: "js_native_module_named_esm_export_value".to_string(),
+                param_types: vec![Type::String, Type::String],
+                return_type: Type::Any,
+            }),
+            args: vec![Expr::String(source.clone()), Expr::String(imported.clone())],
+            type_args: vec![],
+            byte_offset: 0,
+            byte_end: 0,
+            callee_text: None,
+        };
+    }
+    if (module_name == "os" || module_name == "node:os")
+        && let Some(method) = method_name
+    {
+        match method {
+            "EOL" => return Expr::OsEOL,
+            "devNull" => return Expr::OsDevNull,
+            _ => {}
         }
     }
-    if module_name == "os" || module_name == "node:os" {
-        if let Some(method) = method_name {
-            match method {
-                "EOL" => return Expr::OsEOL,
-                "devNull" => return Expr::OsDevNull,
-                _ => {}
-            }
-        }
-    }
-    if module_name == "buffer" || module_name == "node:buffer" {
-        if let Some(method) = method_name {
-            if matches!(method, "constants" | "kMaxLength" | "kStringMaxLength") {
-                return Expr::PropertyGet {
-                    byte_end: 0,
-                    byte_offset: 0,
-                    object: Box::new(Expr::NativeModuleRef("buffer".to_string())),
-                    property: method.to_string(),
-                };
-            }
-        }
+    if (module_name == "buffer" || module_name == "node:buffer")
+        && let Some(method) = method_name
+        && matches!(method, "constants" | "kMaxLength" | "kStringMaxLength")
+    {
+        return Expr::PropertyGet {
+            byte_end: 0,
+            byte_offset: 0,
+            object: Box::new(Expr::NativeModuleRef("buffer".to_string())),
+            property: method.to_string(),
+        };
     }
     // Special handling for worker_threads named imports
-    if module_name == "worker_threads" {
-        if let Some(method) = method_name {
-            if method == "workerData" {
-                return Expr::PropertyGet {
-                    byte_end: 0,
-                    byte_offset: 0,
-                    object: Box::new(Expr::NativeModuleRef("worker_threads".to_string())),
-                    property: "workerData".to_string(),
-                };
-            }
-        }
+    if module_name == "worker_threads"
+        && let Some(method) = method_name
+        && method == "workerData"
+    {
+        return Expr::PropertyGet {
+            byte_end: 0,
+            byte_offset: 0,
+            object: Box::new(Expr::NativeModuleRef("worker_threads".to_string())),
+            property: "workerData".to_string(),
+        };
     }
     if let Some(method) = method_name {
         if method == "default" {
@@ -491,10 +457,10 @@ pub(crate) fn native_module_binding_value(
         // the live process value, not a generic native-module
         // PropertyGet (which resolved to `undefined`). Methods
         // fall through to the callable native-module ref below.
-        if module_name == "process" {
-            if let Some(e) = expr_member::lower_process_named_property(method, byte_offset) {
-                return e;
-            }
+        if module_name == "process"
+            && let Some(e) = expr_member::lower_process_named_property(method, byte_offset)
+        {
+            return e;
         }
         // A named ESM import is a live binding to Node's builtin ESM export
         // cell, whose value changes only when syncBuiltinESMExports() updates
@@ -601,7 +567,7 @@ pub(crate) mod relower_trace {
             let total = TOTAL.load(Ordering::Relaxed);
             let distinct = m.len();
             let mut v: Vec<_> = m.iter().map(|(k, c)| (*c, *k)).collect();
-            v.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            v.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
             eprintln!(
                 "RELOWER[{tag}] total={total} distinct={distinct} ratio={:.2}",
                 total as f64 / distinct.max(1) as f64

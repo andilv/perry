@@ -66,15 +66,7 @@ where
     }
 
     let compiler = std::env::current_exe().ok();
-    let tools = vec![
-        find_llvm_tool("llvm-ar").or_else(|| find_path_tool("ar")),
-        find_nightly_llvm_tool("llvm-nm")
-            .or_else(|| find_llvm_tool("llvm-nm"))
-            .or_else(|| find_path_tool("nm")),
-        find_nightly_llvm_tool("llvm-objcopy")
-            .or_else(|| find_llvm_tool("llvm-objcopy"))
-            .or_else(|| find_path_tool("objcopy")),
-    ];
+    let tools = archive_tools();
     let key = match derive_prepared_archive_key(&inputs, compiler.as_deref(), &tools) {
         Ok(key) => key,
         Err(error) => {
@@ -119,6 +111,19 @@ where
     }
 }
 
+/// The programs that prepare an archive.
+pub(super) fn archive_tools() -> Vec<Option<PathBuf>> {
+    vec![
+        find_llvm_tool("llvm-ar").or_else(|| find_path_tool("ar")),
+        find_nightly_llvm_tool("llvm-nm")
+            .or_else(|| find_llvm_tool("llvm-nm"))
+            .or_else(|| find_path_tool("nm")),
+        find_nightly_llvm_tool("llvm-objcopy")
+            .or_else(|| find_llvm_tool("llvm-objcopy"))
+            .or_else(|| find_path_tool("objcopy")),
+    ]
+}
+
 fn derive_prepared_archive_key(
     inputs: &PreparedArchiveInputs<'_>,
     compiler: Option<&Path>,
@@ -156,7 +161,7 @@ fn derive_prepared_archive_key(
         hash_field(&mut hasher, "archive-index", &index.to_string());
         hash_file(&mut hasher, "well-known", archive)?;
     }
-    Ok(perry_hex::encode(hasher.finalize()))
+    Ok(perry_codec::hex::encode(hasher.finalize()))
 }
 
 fn load_cached_archives(
@@ -296,7 +301,7 @@ fn hash_file_value(path: &Path) -> std::io::Result<(String, u64)> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok((perry_hex::encode(hasher.finalize()), size))
+    Ok((perry_codec::hex::encode(hasher.finalize()), size))
 }
 
 fn hash_field(hasher: &mut Sha256, name: &str, value: &str) {

@@ -28,23 +28,7 @@ pub(crate) fn is_native_module_callable_export_reference(module: &str, prop: &st
     let module = cjs_default_base_module(module).unwrap_or(module);
     let module = assert_instance_base_module(module).unwrap_or(module);
     let prop = canonical_native_callable_property(module, prop);
-    if cfg!(windows)
-        && module == "process"
-        && matches!(
-            prop,
-            "getuid"
-                | "geteuid"
-                | "getgid"
-                | "getegid"
-                | "getgroups"
-                | "setuid"
-                | "seteuid"
-                | "setgid"
-                | "setegid"
-                | "setgroups"
-                | "initgroups"
-        )
-    {
+    if module == "process" && crate::process::is_undefined_posix_identity(prop) {
         return false;
     }
     if module == "vm" && matches!(prop, "Module" | "SourceTextModule" | "SyntheticModule") {
@@ -177,6 +161,7 @@ pub(crate) fn is_native_module_callable_export_reference(module: &str, prop: &st
                 // #3698: `createInterface` is a callable export too (the
                 // named import must be function-valued, matching Node).
                 "createInterface"
+                    | "Interface"
                     | "clearLine"
                     | "clearScreenDown"
                     | "cursorTo"
@@ -188,7 +173,10 @@ pub(crate) fn is_native_module_callable_export_reference(module: &str, prop: &st
                 "readline/promises",
                 "createInterface" | "Interface" | "Readline",
             )
-            | ("inspector", "open" | "close" | "url" | "waitForDebugger" | "Session")
+            | (
+                "inspector" | "inspector/promises",
+                "open" | "close" | "url" | "waitForDebugger" | "Session",
+            )
             | (
                 "inspector.Network",
                 "requestWillBeSent"
@@ -210,7 +198,6 @@ pub(crate) fn is_native_module_callable_export_reference(module: &str, prop: &st
                     | "domStorageItemsCleared"
                     | "registerStorage",
             )
-            | ("inspector/promises", "Session")
             | (
                 "inspector.Session" | "inspector/promises.Session",
                 "connect" | "connectToMainThread" | "disconnect" | "post" | "on" | "once",
@@ -264,6 +251,7 @@ pub(crate) fn is_native_module_callable_export_reference(module: &str, prop: &st
             | ("process", "nextTick")
             | ("process", "chdir")
             | ("process", "kill")
+            | ("process", "loadEnvFile")
             | ("process", "exit")
             | ("process", "umask")
             | ("process", "setSourceMapsEnabled")
@@ -1036,7 +1024,6 @@ pub(crate) fn is_native_module_callable_export_reference(module: &str, prop: &st
             | ("https", "Agent")
             | ("http2", "createServer")
             | ("http2", "createSecureServer")
-            | ("http2", "Server")
             | ("http2", "getDefaultSettings")
             | ("http2", "getPackedSettings")
             | ("http2", "getUnpackedSettings")
@@ -1107,27 +1094,19 @@ pub(crate) fn is_native_module_callable_export_reference(module: &str, prop: &st
     )
 }
 
+/// Is `prop` a property of `module` that holds a callable export?
 pub(crate) fn is_native_module_callable_export(module: &str, prop: &str) -> bool {
+    !prop.contains('.') && is_listed_callable_export(module, prop)
+}
+
+/// As [`is_native_module_callable_export`], for the static export itself: the
+/// table also lists a function on another export by its path
+/// (`hrtime.bigint`), which is no property of the module.
+pub(super) fn is_listed_callable_export(module: &str, prop: &str) -> bool {
     let module = cjs_default_base_module(module).unwrap_or(module);
     let module = assert_instance_base_module(module).unwrap_or(module);
     let prop = canonical_native_callable_property(module, prop);
-    if cfg!(windows)
-        && module == "process"
-        && matches!(
-            prop,
-            "getuid"
-                | "geteuid"
-                | "getgid"
-                | "getegid"
-                | "getgroups"
-                | "setuid"
-                | "seteuid"
-                | "setgid"
-                | "setegid"
-                | "setgroups"
-                | "initgroups"
-        )
-    {
+    if module == "process" && crate::process::is_undefined_posix_identity(prop) {
         return false;
     }
     if module == "vm" && matches!(prop, "Module" | "SourceTextModule" | "SyntheticModule") {
@@ -1165,6 +1144,20 @@ mod callable_export_table_tests {
                     w[1]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_path_in_the_table_is_no_property_of_its_module() {
+        let paths = CALLABLE_EXPORT_TABLE.iter().flat_map(|(module, props)| {
+            let paths = props.iter().filter(|p| p.contains('.'));
+            paths.map(move |p| (*module, *p))
+        });
+        let paths: Vec<_> = paths.collect();
+        assert!(paths.contains(&("process", "hrtime.bigint")));
+        for (module, path) in paths {
+            assert!(is_listed_callable_export(module, path));
+            assert!(!is_native_module_callable_export(module, path));
         }
     }
 

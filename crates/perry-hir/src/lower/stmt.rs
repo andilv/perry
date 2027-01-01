@@ -5,7 +5,7 @@
 //! `expr_*` submodules and the rest of the crate keep compiling unchanged.
 
 use crate::types::{LocalId, Type};
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use swc_common::Spanned;
 use swc_ecma_ast as ast;
 
@@ -28,6 +28,37 @@ pub(super) fn push_class_start(
             .init
             .push(super::class_tdz::start(id, &class.name, byte_offset));
     }
+}
+
+/// A module class declaration whose binding is assigned holds its value in a
+/// mutable module local seeded with the class; every other class stays a
+/// `ClassRef` for static recognition. Returns whether the local was emitted.
+pub(super) fn push_written_class_binding(
+    ctx: &mut LoweringContext,
+    module: &mut Module,
+    binding_name: &str,
+    class: &Class,
+    ident_span: swc_common::Span,
+    byte_offset: u32,
+) -> bool {
+    if !ctx.assigned_bindings.module.contains(binding_name) {
+        return false;
+    }
+    let class_local_id = match ctx.lookup_local(binding_name) {
+        Some(id) => id,
+        None => ctx.define_local(binding_name.to_string(), Type::Any),
+    };
+    ctx.record_local_source_span(class_local_id, ident_span);
+    module.init.push(Stmt::Let {
+        lexical: false,
+        byte_offset,
+        id: class_local_id,
+        name: binding_name.to_string(),
+        ty: Type::Any,
+        mutable: true,
+        init: Some(Expr::ClassRef(class.name.clone())),
+    });
+    true
 }
 
 /// Initializes a top-level class's outer binding once its static elements
@@ -271,7 +302,7 @@ pub(crate) fn emit_for_of_pattern_binding(
     var_idx: &mut usize,
     out: &mut Vec<Stmt>,
 ) -> Result<()> {
-    emit_named_pattern_binding(ctx, pat, source, ".for", var_ids, var_idx, out)
+    emit_named_pattern_binding(ctx, pat, source, PatternHead::ForOf, var_ids, var_idx, out)
 }
 
 /// The same for a `catch` parameter.
@@ -282,22 +313,69 @@ pub(crate) fn emit_catch_pattern_binding(
     var_ids: &[(String, LocalId)],
     out: &mut Vec<Stmt>,
 ) -> Result<()> {
-    emit_named_pattern_binding(ctx, pat, source, ".catch", var_ids, &mut 0, out)
+    emit_named_pattern_binding(ctx, pat, source, PatternHead::Catch, var_ids, &mut 0, out)
 }
 
-/// `source_name` is V8's name for the variable that holds the source.
+/// Give a catch parameter that a class in `body` captures a declaration at the
+/// head of the body. The parameter alone has none, and a capture shares the
+/// writes of a declared binding only (`shared_mutable_capture`).
+pub(crate) fn declare_captured_catch_param(
+    ctx: &mut LoweringContext,
+    param: Option<(LocalId, String)>,
+    body: &mut Vec<Stmt>,
+    byte_offset: u32,
+) -> Option<(LocalId, String)> {
+    let (id, name) = param?;
+    if !super::shared_mutable_capture::class_captures(body, id) {
+        return Some((id, name));
+    }
+    let caught = ctx.fresh_local();
+    body.insert(
+        0,
+        Stmt::Let {
+            lexical: false,
+            byte_offset,
+            id,
+            name,
+            ty: Type::Any,
+            mutable: true,
+            init: Some(Expr::LocalGet(caught)),
+        },
+    );
+    Some((caught, format!("__caught_{caught}")))
+}
+
+/// Where a head pattern stands.
+#[derive(Clone, Copy, PartialEq)]
+enum PatternHead {
+    ForOf,
+    Catch,
+}
+
+impl PatternHead {
+    /// V8's name for the variable that holds the source.
+    fn source_name(self) -> PatternSource {
+        PatternSource::Named(
+            match self {
+                Self::ForOf => ".for",
+                Self::Catch => ".catch",
+            }
+            .to_string(),
+        )
+    }
+}
+
 fn emit_named_pattern_binding(
     ctx: &mut LoweringContext,
     pat: &ast::Pat,
     source: Expr,
-    source_name: &str,
+    head: PatternHead,
     var_ids: &[(String, LocalId)],
     var_idx: &mut usize,
     out: &mut Vec<Stmt>,
 ) -> Result<()> {
     if matches!(pat, ast::Pat::Array(_) | ast::Pat::Object(_)) && for_of_pattern_protocol_on() {
-        let source_name = PatternSource::Named(source_name.to_string());
-        return emit_for_of_pattern_protocol(ctx, pat, source, &source_name, var_ids, var_idx, out);
+        return emit_for_of_pattern_protocol(ctx, pat, source, head, var_ids, var_idx, out);
     }
     emit_for_of_pattern_binding_indexed(ctx, pat, source, var_ids, var_idx, out)
 }
@@ -360,7 +438,7 @@ fn emit_for_of_pattern_protocol(
     ctx: &mut LoweringContext,
     pat: &ast::Pat,
     source: Expr,
-    source_name: &PatternSource,
+    head: PatternHead,
     var_ids: &[(String, LocalId)],
     var_idx: &mut usize,
     out: &mut Vec<Stmt>,
@@ -376,9 +454,10 @@ fn emit_for_of_pattern_protocol(
                 var_ids.len()
             )
         })?;
-    // The leaves of a `var` head are the function's bindings, which any other
-    // statement may write.
-    let mutable = ids.iter().any(|(_, id)| ctx.var_hoisted_ids.contains(id));
+    // `mark_head_immutable` has marked the leaves of a `const` head; any other
+    // head's leaves can be assigned.
+    let mutable =
+        head == PatternHead::Catch || ids.iter().any(|(_, id)| !ctx.is_local_immutable(*id));
     for (lo, (_, id)) in spans.iter().zip(ids) {
         ctx.lexical_forward_decls.insert(*lo, *id);
     }
@@ -395,7 +474,7 @@ fn emit_for_of_pattern_protocol(
             ctx,
             pat,
             source,
-            source_name,
+            &head.source_name(),
             mutable,
             false,
             out,
@@ -634,16 +713,7 @@ pub(crate) fn lower_module_fn_decl(
     if !matches!(func.return_type, Type::Any) {
         ctx.register_func_return_type(func.name.clone(), func.return_type.clone());
     }
-    // Store parameter defaults for call-site resolution
-    let defaults: Vec<Option<Expr>> = func.params.iter().map(|p| p.default.clone()).collect();
-    let param_ids: Vec<LocalId> = func.params.iter().map(|p| p.id).collect();
-    let rest_idx = func.params.iter().position(|p| p.is_rest);
-    let has_synth_args = func
-        .params
-        .last()
-        .is_some_and(|p| p.arguments_object.is_some());
-    ctx.func_defaults
-        .push((func.id, defaults, param_ids, rest_idx, has_synth_args));
+    ctx.record_func_defaults(func.id, &func.params);
     // #5579: record bare top-level function declarations for
     // global-object reflection (Script GlobalDeclarationInst-
     // antiation). `func` is moved into the dedup helper below,
@@ -706,13 +776,12 @@ fn lower_stmt_inner(
                             continue;
                         }
                         // Check if this is a Widget({...}) call from perry/widget
-                        if let Some(init) = &decl.init {
-                            if let ast::Expr::Call(call_expr) = init.as_ref() {
-                                if let Some(widget_decl) = try_lower_widget_decl(ctx, call_expr) {
-                                    module.widgets.push(widget_decl);
-                                    continue;
-                                }
-                            }
+                        if let Some(init) = &decl.init
+                            && let ast::Expr::Call(call_expr) = init.as_ref()
+                            && let Some(widget_decl) = try_lower_widget_decl(ctx, call_expr)
+                        {
+                            module.widgets.push(widget_decl);
+                            continue;
                         }
 
                         // `const { proxy: revProxy, revoke } = Proxy.revocable(t, h)`
@@ -733,103 +802,95 @@ fn lower_stmt_inner(
                                 e
                             };
                             let mut is_proxy_revocable = false;
-                            if let ast::Expr::Call(call) = inner {
-                                if let ast::Callee::Expr(callee) = &call.callee {
-                                    if let ast::Expr::Member(m) = callee.as_ref() {
-                                        if let ast::Expr::Ident(o) = m.obj.as_ref() {
-                                            if o.sym.as_ref() == "Proxy" {
-                                                if let ast::MemberProp::Ident(p) = &m.prop {
-                                                    if p.sym.as_ref() == "revocable" {
-                                                        is_proxy_revocable = true;
-                                                    }
+                            if let ast::Expr::Call(call) = inner
+                                && let ast::Callee::Expr(callee) = &call.callee
+                                && let ast::Expr::Member(m) = callee.as_ref()
+                                && let ast::Expr::Ident(o) = m.obj.as_ref()
+                                && o.sym.as_ref() == "Proxy"
+                                && let ast::MemberProp::Ident(p) = &m.prop
+                                && p.sym.as_ref() == "revocable"
+                            {
+                                is_proxy_revocable = true;
+                            }
+                            if is_proxy_revocable && let ast::Expr::Call(call) = inner {
+                                let target_ast = call.args.first().map(|a| a.expr.clone());
+                                let handler_ast = call.args.get(1).map(|a| a.expr.clone());
+                                let target = if let Some(t) = target_ast {
+                                    lower_expr(ctx, &t)?
+                                } else {
+                                    Expr::Undefined
+                                };
+                                let handler = if let Some(h) = handler_ast {
+                                    lower_expr(ctx, &h)?
+                                } else {
+                                    Expr::Object(vec![])
+                                };
+                                let mut proxy_alias: Option<String> = None;
+                                let mut revoke_alias: Option<String> = None;
+                                for prop in &obj_pat.props {
+                                    match prop {
+                                        ast::ObjectPatProp::KeyValue(kv) => {
+                                            let key_name = match &kv.key {
+                                                ast::PropName::Ident(i) => i.sym.to_string(),
+                                                ast::PropName::Str(s) => {
+                                                    s.value.as_str().unwrap_or("").to_string()
+                                                }
+                                                _ => continue,
+                                            };
+                                            if let ast::Pat::Ident(alias) = &*kv.value {
+                                                let alias_name = alias.id.sym.to_string();
+                                                if key_name == "proxy" {
+                                                    proxy_alias = Some(alias_name);
+                                                } else if key_name == "revoke" {
+                                                    revoke_alias = Some(alias_name);
                                                 }
                                             }
                                         }
+                                        ast::ObjectPatProp::Assign(a) => {
+                                            let name = a.key.sym.to_string();
+                                            if name == "proxy" {
+                                                proxy_alias = Some(name);
+                                            } else if name == "revoke" {
+                                                revoke_alias = Some(name);
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
-                            }
-                            if is_proxy_revocable {
-                                if let ast::Expr::Call(call) = inner {
-                                    let target_ast = call.args.first().map(|a| a.expr.clone());
-                                    let handler_ast = call.args.get(1).map(|a| a.expr.clone());
-                                    let target = if let Some(t) = target_ast {
-                                        lower_expr(ctx, &t)?
-                                    } else {
-                                        Expr::Undefined
-                                    };
-                                    let handler = if let Some(h) = handler_ast {
-                                        lower_expr(ctx, &h)?
-                                    } else {
-                                        Expr::Object(vec![])
-                                    };
-                                    let mut proxy_alias: Option<String> = None;
-                                    let mut revoke_alias: Option<String> = None;
-                                    for prop in &obj_pat.props {
-                                        match prop {
-                                            ast::ObjectPatProp::KeyValue(kv) => {
-                                                let key_name = match &kv.key {
-                                                    ast::PropName::Ident(i) => i.sym.to_string(),
-                                                    ast::PropName::Str(s) => {
-                                                        s.value.as_str().unwrap_or("").to_string()
-                                                    }
-                                                    _ => continue,
-                                                };
-                                                if let ast::Pat::Ident(alias) = &*kv.value {
-                                                    let alias_name = alias.id.sym.to_string();
-                                                    if key_name == "proxy" {
-                                                        proxy_alias = Some(alias_name);
-                                                    } else if key_name == "revoke" {
-                                                        revoke_alias = Some(alias_name);
-                                                    }
-                                                }
-                                            }
-                                            ast::ObjectPatProp::Assign(a) => {
-                                                let name = a.key.sym.to_string();
-                                                if name == "proxy" {
-                                                    proxy_alias = Some(name);
-                                                } else if name == "revoke" {
-                                                    revoke_alias = Some(name);
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                    if let Some(p_name) = proxy_alias {
-                                        let proxy_id = ctx.define_local(p_name.clone(), Type::Any);
+                                if let Some(p_name) = proxy_alias {
+                                    let proxy_id = ctx.define_local(p_name.clone(), Type::Any);
+                                    module.init.push(Stmt::Let {
+                                        lexical: false,
+                                        byte_offset: stmt.span().lo.0,
+                                        id: proxy_id,
+                                        name: p_name.clone(),
+                                        ty: Type::Any,
+                                        mutable,
+                                        init: Some(Expr::ProxyNew {
+                                            target: Box::new(target),
+                                            handler: Box::new(handler),
+                                        }),
+                                    });
+                                    ctx.proxy_locals.insert(p_name.clone());
+                                    // #7775: the binding-keyed half. The
+                                    // name set above only steers receivers
+                                    // that resolve to no local.
+                                    ctx.register_proxy_local(proxy_id);
+                                    if let Some(r_name) = revoke_alias {
+                                        ctx.proxy_revoke_locals.insert(r_name.clone(), p_name);
+                                        let rev_id = ctx.define_local(r_name.clone(), Type::Any);
                                         module.init.push(Stmt::Let {
                                             lexical: false,
                                             byte_offset: stmt.span().lo.0,
-                                            id: proxy_id,
-                                            name: p_name.clone(),
+                                            id: rev_id,
+                                            name: r_name,
                                             ty: Type::Any,
                                             mutable,
-                                            init: Some(Expr::ProxyNew {
-                                                target: Box::new(target),
-                                                handler: Box::new(handler),
-                                            }),
+                                            init: Some(Expr::Undefined),
                                         });
-                                        ctx.proxy_locals.insert(p_name.clone());
-                                        // #7775: the binding-keyed half. The
-                                        // name set above only steers receivers
-                                        // that resolve to no local.
-                                        ctx.register_proxy_local(proxy_id);
-                                        if let Some(r_name) = revoke_alias {
-                                            ctx.proxy_revoke_locals.insert(r_name.clone(), p_name);
-                                            let rev_id =
-                                                ctx.define_local(r_name.clone(), Type::Any);
-                                            module.init.push(Stmt::Let {
-                                                lexical: false,
-                                                byte_offset: stmt.span().lo.0,
-                                                id: rev_id,
-                                                name: r_name,
-                                                ty: Type::Any,
-                                                mutable,
-                                                init: Some(Expr::Undefined),
-                                            });
-                                        }
                                     }
-                                    continue;
                                 }
+                                continue;
                             }
                         }
                         // `const X = class { ... }` — lower the class expression
@@ -862,123 +923,46 @@ fn lower_stmt_inner(
                             // class AST is taken from the pre-scan map and
                             // copied verbatim with the `extends` clause rewritten
                             // to point at the concrete base class.
-                            if let ast::Expr::Call(call) = inner_expr {
-                                if let ast::Callee::Expr(callee_expr) = &call.callee {
-                                    if let ast::Expr::Ident(fn_ident) = callee_expr.as_ref() {
-                                        let fn_name = fn_ident.sym.to_string();
-                                        if let Some(mixin) = ctx.mixin_funcs.get(&fn_name).cloned()
-                                        {
-                                            if call.args.len() == 1 {
-                                                if let ast::Expr::Ident(base_ident) =
-                                                    call.args[0].expr.as_ref()
-                                                {
-                                                    let base_class_name =
-                                                        base_ident.sym.to_string();
-                                                    if ctx.lookup_class(&base_class_name).is_some()
-                                                    {
-                                                        let bind_name = ident.id.sym.to_string();
-                                                        if ctx.lookup_class(&bind_name).is_none() {
-                                                            let mut new_class =
-                                                                (*mixin.class_ast).clone();
-                                                            let base_id = ast::Ident::new(
-                                                                base_class_name.clone().into(),
-                                                                base_ident.span,
-                                                                base_ident.ctxt,
-                                                            );
-                                                            new_class.super_class = Some(Box::new(
-                                                                ast::Expr::Ident(base_id),
-                                                            ));
-                                                            let lowered_class = crate::lower_decl::lower_class_from_ast(
-                                                                ctx,
-                                                                &new_class,
-                                                                &bind_name,
-                                                                false,
-                                                            )?;
-                                                            // Issue #5952: the synthesized class is
-                                                            // registered under the BINDING name so
-                                                            // `new M()` / `instanceof M` resolve
-                                                            // statically, but its user-visible
-                                                            // `.name` is the class EXPRESSION's own
-                                                            // name — the empty string for the
-                                                            // canonical anonymous
-                                                            // `return class extends B {…}` (a
-                                                            // directly-returned class expression
-                                                            // gets no NamedEvaluation from the call
-                                                            // site's `const M =`). Record the
-                                                            // override so codegen registers the
-                                                            // spec name rather than the
-                                                            // registration key.
-                                                            ctx.class_display_names.insert(
-                                                                lowered_class.id,
-                                                                mixin
-                                                                    .class_expr_name
-                                                                    .clone()
-                                                                    .unwrap_or_default(),
-                                                            );
-                                                            // Issue #9079: `const Mixed2 =
-                                                            // mixin(Mixed)` — a mixin applied to a
-                                                            // previous mixin's RESULT. That base is
-                                                            // a lexical VALUE binding, so
-                                                            // `lower_class_from_ast` captures it as
-                                                            // `extends_expr` (a dynamic parent)
-                                                            // instead of a static class link. This
-                                                            // arm bound the synthesized class
-                                                            // WITHOUT the decl-time
-                                                            // `RegisterClassParentDynamic` its
-                                                            // sibling `const X = class {…}` path
-                                                            // above emits, so the class id got a
-                                                            // `js_get_dynamic_parent_value` in its
-                                                            // constructor and no registration to
-                                                            // answer it: `js_fetch_or_value_super`
-                                                            // fell back to the most-derived
-                                                            // receiver, re-selected the same class,
-                                                            // and recursed until the stack
-                                                            // overflowed — a SIGSEGV, not a wrong
-                                                            // value. Emit it here too, in source
-                                                            // order before the value binding, and
-                                                            // clone the extends expression before
-                                                            // `push_class_dedup` moves the class
-                                                            // out. A single-level `mixin(Root)`
-                                                            // extends a real class, keeps
-                                                            // `extends_expr` None, and is unchanged.
-                                                            let parent_register = lowered_class
-                                                                .extends_expr
-                                                                .clone()
-                                                                .map(|parent_expr| {
-                                                                    Stmt::Expr(
-                                                                        Expr::RegisterClassParentDynamic {
-                                                                            class_name: bind_name.clone(),
-                                                                            parent_expr,
-                                                                        },
-                                                                    )
-                                                                });
-                                                            push_class_dedup(module, lowered_class);
-                                                            if let Some(reg) = parent_register {
-                                                                module.init.push(reg);
-                                                            }
-                                                            ctx.class_expr_aliases.insert(
-                                                                bind_name.clone(),
-                                                                bind_name.clone(),
-                                                            );
-                                                            // Issue #5952: bind the VALUE too. The
-                                                            // sibling `const X = class {…}` arm
-                                                            // above ends with this call; this arm
-                                                            // used to `continue` straight from the
-                                                            // class synthesis, so `M` was never
-                                                            // bound — `typeof M` / `M.name` /
-                                                            // `String(M)` read an unassigned local
-                                                            // (undefined) even though `new M()` and
-                                                            // `instanceof M` worked (both key off
-                                                            // the class NAME, not the binding).
-                                                            emit_class_expression_value_binding(
-                                                                ctx, module, &bind_name, mutable,
-                                                                is_var,
-                                                            );
-                                                            continue;
-                                                        }
-                                                    }
-                                                }
-                                            }
+                            if let ast::Expr::Call(call) = inner_expr
+                                && let ast::Callee::Expr(callee_expr) = &call.callee
+                                && let ast::Expr::Ident(fn_ident) = callee_expr.as_ref()
+                            {
+                                let fn_name = fn_ident.sym.to_string();
+                                if let Some(mixin) = ctx.mixin_funcs.get(&fn_name).cloned()
+                                    && call.args.len() == 1
+                                    && call.args[0].spread.is_none()
+                                    && !ctx.assigned_bindings.module.contains(&fn_name)
+                                    && let ast::Expr::Ident(base_ident) = call.args[0].expr.as_ref()
+                                {
+                                    let base_class_name = base_ident.sym.to_string();
+                                    if ctx.lookup_class(&base_class_name).is_some() {
+                                        let bind_name = ident.id.sym.to_string();
+                                        if ctx.lookup_class(&bind_name).is_none() {
+                                            let mut new_class = (*mixin.class_ast).clone();
+                                            let base_id = ast::Ident::new(
+                                                base_class_name.clone().into(),
+                                                base_ident.span,
+                                                base_ident.ctxt,
+                                            );
+                                            new_class.super_class =
+                                                Some(Box::new(ast::Expr::Ident(base_id)));
+                                            let own_name = mixin.class_expr_name.clone();
+                                            // A directly returned class expression gets
+                                            // no name from the call site's binding: it
+                                            // is its own or the empty string (#5952).
+                                            class_expression_declarator::lower_class_value_binding(
+                                                ctx,
+                                                module,
+                                                &new_class,
+                                                own_name.clone(),
+                                                Some(own_name.unwrap_or_default()),
+                                                class_expression_declarator::ClassBinding {
+                                                    name: &bind_name,
+                                                    mutable,
+                                                    is_var,
+                                                },
+                                            )?;
+                                            continue;
                                         }
                                     }
                                 }
@@ -1013,24 +997,22 @@ fn lower_stmt_inner(
                                 init: Some(Expr::Await(inner, _)),
                                 ..
                             } = s
-                            {
-                                if let Expr::NativeMethodCall {
+                                && let Expr::NativeMethodCall {
                                     module: mod_name,
                                     method,
                                     ..
                                 } = inner.as_ref()
-                                {
-                                    let class_name = match (mod_name.as_str(), method.as_str()) {
-                                        ("pg", "connect") => Some("Client"),
-                                        _ => None,
-                                    };
-                                    if let Some(cn) = class_name {
-                                        ctx.register_native_instance(
-                                            name.clone(),
-                                            mod_name.clone(),
-                                            cn.to_string(),
-                                        );
-                                    }
+                            {
+                                let class_name = match (mod_name.as_str(), method.as_str()) {
+                                    ("pg", "connect") => Some("Client"),
+                                    _ => None,
+                                };
+                                if let Some(cn) = class_name {
+                                    ctx.register_native_instance(
+                                        name.clone(),
+                                        mod_name.clone(),
+                                        cn.to_string(),
+                                    );
                                 }
                             }
                             // Track synchronous native module factories as native instances.
@@ -1055,8 +1037,8 @@ fn lower_stmt_inner(
                                         mod_name, method,
                                     )
                                     .filter(|result| *result == ("net", "Socket"));
-                                let native_class = socket_factory.or_else(|| {
-                                    match (mod_name.as_str(), method.as_str()) {
+                                let native_class =
+                                    socket_factory.or(match (mod_name.as_str(), method.as_str()) {
                                         // Issue #422: `new net.Socket()` lowers to a
                                         // receiver-less `Expr::NativeMethodCall` whose
                                         // method is the constructor name "Socket"; this
@@ -1073,8 +1055,7 @@ fn lower_stmt_inner(
                                             Some(("vm", "SyntheticModule"))
                                         }
                                         _ => None,
-                                    }
-                                });
+                                    });
                                 if let Some((instance_module, cn)) = native_class {
                                     ctx.register_native_instance(
                                         name.clone(),
@@ -1088,7 +1069,6 @@ fn lower_stmt_inner(
                                 // both lower to a receiver-less NativeMethodCall here, so
                                 // this arm covers both shapes.
                                 let http_class = match (mod_name.as_str(), method.as_str()) {
-                                    ("http2", "createSecureServer") => Some("Http2SecureServer"),
                                     ("tls", "createServer" | "Server") => Some("Server"),
                                     ("async_hooks", "createHook") => Some("AsyncHook"),
                                     _ => None,
@@ -1198,20 +1178,33 @@ fn lower_stmt_inner(
                                     Some(Expr::Call { callee, .. } | Expr::RegionCall { callee, .. }),
                                 ..
                             } = s
+                                && let Expr::FuncRef(func_id) = callee.as_ref()
                             {
-                                if let Expr::FuncRef(func_id) = callee.as_ref() {
-                                    let func_name_owned =
-                                        ctx.lookup_func_name(*func_id).map(|s| s.to_string());
-                                    if let Some(func_name) = func_name_owned {
-                                        let lookup = ctx
-                                            .lookup_func_return_native_instance(&func_name)
-                                            .map(|(m, c)| (m.to_string(), c.to_string()));
-                                        if let Some((m, c)) = lookup {
-                                            ctx.register_native_instance(name.clone(), m, c);
-                                        }
+                                let func_name_owned =
+                                    ctx.lookup_func_name(*func_id).map(|s| s.to_string());
+                                if let Some(func_name) = func_name_owned {
+                                    let lookup = ctx
+                                        .lookup_func_return_native_instance(&func_name)
+                                        .map(|(m, c)| (m.to_string(), c.to_string()));
+                                    if let Some((m, c)) = lookup {
+                                        ctx.register_native_instance(name.clone(), m, c);
                                     }
                                 }
                             }
+                        }
+                        // The same markers for a class registered under another
+                        // key than its binding's name.
+                        let class_key = stmts.iter().find_map(|stmt| match stmt {
+                            Stmt::Let { id, .. } if !is_var => ctx
+                                .inferred_class_bindings
+                                .recorded_class(*id)
+                                .map(str::to_string),
+                            _ => None,
+                        });
+                        if let Some(key) = class_key {
+                            let at = decl.span.lo.0;
+                            stmts.insert(0, super::class_tdz::start(ctx.fresh_local(), &key, at));
+                            stmts.push(super::class_tdz::marker(ctx.fresh_local(), &key, at));
                         }
                         module.init.extend(stmts);
                         // Script `var` bindings are properties of the global
@@ -1221,21 +1214,22 @@ fn lower_stmt_inner(
                         // nested indirect eval. Publish simple top-level vars
                         // in global-script mode at their source position; CJS
                         // modules retain their isolated locals.
-                        if is_var && super::lower_expr::global_script_this_enabled() {
-                            if let ast::Pat::Ident(ident) = &decl.name {
-                                let name = ident.id.sym.to_string();
-                                if let Some(id) = ctx.lookup_local(&name) {
-                                    module.init.push(Stmt::Expr(Expr::PutValueSet {
-                                        target: Box::new(Expr::GlobalThisExpr),
-                                        key: Box::new(Expr::String(name)),
-                                        value: Box::new(Expr::LocalGet(id)),
-                                        receiver: Box::new(Expr::GlobalThisExpr),
-                                        strict: false,
-                                        element_offset: 0,
-                                        byte_offset: 0,
-                                        byte_end: 0,
-                                    }));
-                                }
+                        if is_var
+                            && super::lower_expr::global_script_this_enabled()
+                            && let ast::Pat::Ident(ident) = &decl.name
+                        {
+                            let name = ident.id.sym.to_string();
+                            if let Some(id) = ctx.lookup_local(&name) {
+                                module.init.push(Stmt::Expr(Expr::PutValueSet {
+                                    target: Box::new(Expr::GlobalThisExpr),
+                                    key: Box::new(Expr::String(name)),
+                                    value: Box::new(Expr::LocalGet(id)),
+                                    receiver: Box::new(Expr::GlobalThisExpr),
+                                    strict: false,
+                                    element_offset: 0,
+                                    byte_offset: 0,
+                                    byte_end: 0,
+                                }));
                             }
                         }
                     }
@@ -1246,23 +1240,14 @@ fn lower_stmt_inner(
                     push_class_start(ctx, module, &class, class_decl.class.span.lo.0);
                     // R9BIRTH6: the init index its evaluation starts at.
                     class.decl_stmt = (!class.is_nested).then_some(module.init.len() as u32);
-                    // Keep unwritten classes as ClassRefs for static recognition.
-                    if ctx.assigned_bindings.module.contains(&binding_name) {
-                        let class_local_id = match ctx.lookup_local(&binding_name) {
-                            Some(id) => id,
-                            None => ctx.define_local(binding_name.clone(), Type::Any),
-                        };
-                        ctx.record_local_source_span(class_local_id, class_decl.ident.span);
-                        module.init.push(Stmt::Let {
-                            lexical: false,
-                            byte_offset: stmt.span().lo.0,
-                            id: class_local_id,
-                            name: binding_name,
-                            ty: Type::Any,
-                            mutable: true,
-                            init: Some(Expr::ClassRef(class.name.clone())),
-                        });
-                    }
+                    push_written_class_binding(
+                        ctx,
+                        module,
+                        &binding_name,
+                        &class,
+                        class_decl.ident.span,
+                        stmt.span().lo.0,
+                    );
                     // Issue #711: emit dynamic parent-class registration
                     // at the source-order position of the class declaration
                     // BEFORE the static-field-init stmts. Static field
@@ -1290,26 +1275,14 @@ fn lower_stmt_inner(
                     // Inject static-field-init and static-block-call
                     // statements at the source position of the class
                     // declaration, INTERLEAVED in source order (see
-                    // `build_interleaved_static_init_stmts`) — per
-                    // ClassDefinitionEvaluation, static fields and static
+                    // `build_interleaved_static_init_stmts_after_computed_names`):
+                    // per ClassDefinitionEvaluation, static fields and static
                     // blocks are a single ordered evaluation pass, not all
-                    // fields followed by all blocks. This matters both for
-                    // observable ordering (test262 static-init-sequence.js)
-                    // and for a top-level const referenced by a later
-                    // field's initializer: the upfront `init_static_fields`
-                    // pass at codegen.rs:3449 runs before any user `Let`
-                    // bindings, so it captures unbound (undefined) values —
-                    // these inline statements re-run with the correct values
-                    // once we reach this point in source order. The
-                    // codegen-side fallback in `init_static_fields_late` is
-                    // kept for class expressions that bypass this
-                    // declaration path; it skips blocks already invoked via
-                    // this inline call.
+                    // fields followed by all blocks.
                     module.init.extend(
                         crate::lower_decl::build_interleaved_static_init_stmts_after_computed_names(
                             &class_decl.class.body,
                             &class.name,
-                            &class.fields,
                             &class.static_fields,
                             &class.static_methods,
                         ),
@@ -1320,16 +1293,16 @@ fn lower_stmt_inner(
                 }
                 ast::Decl::TsEnum(enum_decl) => {
                     let en = lower_enum_decl(ctx, enum_decl, false)?;
-                    if !enum_decl.declare {
-                        if let Some((_, bind)) = crate::lower_decl::enum_value_binding(
+                    if !enum_decl.declare
+                        && let Some((_, bind)) = crate::lower_decl::enum_value_binding(
                             ctx,
                             &en.name,
                             true,
                             &en.members,
                             enum_decl,
-                        )? {
-                            module.init.push(bind);
-                        }
+                        )?
+                    {
+                        module.init.push(bind);
                     }
                     module.enums.push(en);
                 }
@@ -1357,23 +1330,23 @@ fn lower_stmt_inner(
                     let mutable = false;
                     let _is_var = false;
                     for decl in &fake_var.decls {
-                        if let Some(init) = &decl.init {
-                            if let ast::Pat::Ident(bind_ident) = &decl.name {
-                                let name = bind_ident.sym.to_string();
-                                let init_expr = lower_expr(ctx, init)?;
-                                let ty = Type::Any;
-                                let id = ctx.fresh_local();
-                                ctx.locals.push((name.clone(), id, ty.clone()));
-                                module.init.push(Stmt::Let {
-                                    lexical: false,
-                                    byte_offset: stmt.span().lo.0,
-                                    id,
-                                    name,
-                                    ty,
-                                    mutable,
-                                    init: Some(init_expr),
-                                });
-                            }
+                        if let Some(init) = &decl.init
+                            && let ast::Pat::Ident(bind_ident) = &decl.name
+                        {
+                            let name = bind_ident.sym.to_string();
+                            let init_expr = lower_expr(ctx, init)?;
+                            let ty = Type::Any;
+                            let id = ctx.fresh_local();
+                            ctx.locals.push((name.clone(), id, ty.clone()));
+                            module.init.push(Stmt::Let {
+                                lexical: false,
+                                byte_offset: stmt.span().lo.0,
+                                id,
+                                name,
+                                ty,
+                                mutable,
+                                init: Some(init_expr),
+                            });
                         }
                     }
                 }
@@ -1381,11 +1354,6 @@ fn lower_stmt_inner(
                 ast::Decl::TsModule(ts_module) => {
                     crate::lower::module_decl::lower_namespace(ctx, module, ts_module, false)?
                 }
-                // #853: `ast::Decl` is `#[non_exhaustive]` upstream — keep
-                // this catch-all so a future SWC variant is dropped silently
-                // (the supported variants above each have explicit handling).
-                #[allow(unreachable_patterns)]
-                _ => {}
             }
         }
         ast::Stmt::Expr(expr_stmt) => {
@@ -1458,7 +1426,9 @@ fn lower_stmt_inner(
             });
         }
         ast::Stmt::While(while_stmt) => {
+            let outer = std::mem::replace(&mut ctx.in_module_loop, true);
             let condition = lower_expr(ctx, &while_stmt.test)?;
+            ctx.in_module_loop = outer;
             // A loop owns its block's statement list exactly as in a function
             // body (`lower_control_body_stmt`): a module-level loop lowers
             // like the same loop anywhere else.
@@ -1473,8 +1443,10 @@ fn lower_stmt_inner(
             module.init.push(Stmt::While { condition, body });
         }
         ast::Stmt::DoWhile(do_while_stmt) => {
+            let outer = std::mem::replace(&mut ctx.in_module_loop, true);
             let body = crate::lower_decl::lower_control_body_stmt(ctx, &do_while_stmt.body)?;
             let condition = lower_expr(ctx, &do_while_stmt.test)?;
+            ctx.in_module_loop = outer;
             module.init.push(Stmt::DoWhile { body, condition });
         }
         ast::Stmt::Labeled(labeled_stmt) => {
@@ -1552,6 +1524,7 @@ fn lower_stmt_inner(
                 match init {
                     ast::VarDeclOrExpr::VarDecl(var_decl) => {
                         let is_var = var_decl.kind == ast::VarDeclKind::Var;
+                        let is_const = var_decl.kind == ast::VarDeclKind::Const;
                         if is_var {
                             for decl in var_decl.decls.iter() {
                                 if let Some(init_ast) = decl.init.as_ref() {
@@ -1654,7 +1627,7 @@ fn lower_stmt_inner(
                                         &decl.name,
                                         init_expr,
                                         &for_init_source(decl),
-                                        true,
+                                        !is_const,
                                         false,
                                     )?;
                                     for stmt in &stmts {
@@ -1675,6 +1648,9 @@ fn lower_stmt_inner(
                                     ty.clone(),
                                     decl.name.span(),
                                 );
+                                if is_const {
+                                    ctx.mark_local_immutable(id);
+                                }
                                 ctx.classic_for_lexical_bindings.insert(id);
                                 module.init.push(Stmt::Let {
                                     lexical: false,
@@ -1713,9 +1689,15 @@ fn lower_stmt_inner(
                                         &decl.name,
                                         init_expr,
                                         &for_init_source(decl),
-                                        true,
+                                        !is_const,
                                         false,
                                     )?;
+                                    for stmt in &stmts {
+                                        crate::lower_decl::collect_let_decls_in_stmt(
+                                            stmt,
+                                            &mut ctx.classic_for_lexical_bindings,
+                                        );
+                                    }
                                     module.init.extend(stmts);
                                     None
                                 } else {
@@ -1731,6 +1713,9 @@ fn lower_stmt_inner(
                                         ty.clone(),
                                         decl.name.span(),
                                     );
+                                    if is_const {
+                                        ctx.mark_local_immutable(id);
+                                    }
                                     Some(Box::new(Stmt::Let {
                                         lexical: false,
                                         byte_offset: stmt.span().lo.0,
@@ -1822,15 +1807,15 @@ fn lower_stmt_inner(
                 // a `var <name> = init` inside the catch body targets the catch
                 // binding, not the function-scoped hoisted `var`.
                 let mut pushed_catch_scope = false;
-                if let Some((_, ref pname)) = param {
-                    if matches!(catch_clause.param, Some(ast::Pat::Ident(_))) {
-                        let mut set = std::collections::HashSet::new();
-                        set.insert(pname.clone());
-                        ctx.catch_param_scopes.push(set);
-                        pushed_catch_scope = true;
-                    }
+                if let Some((_, ref pname)) = param
+                    && matches!(catch_clause.param, Some(ast::Pat::Ident(_)))
+                {
+                    let mut set = std::collections::HashSet::new();
+                    set.insert(pname.clone());
+                    ctx.catch_param_scopes.push(set);
+                    pushed_catch_scope = true;
                 }
-                let mut catch_body = lower_block_stmt(ctx, &catch_clause.body)?;
+                let mut catch_body = lower_block_stmt_scoped(ctx, &catch_clause.body)?;
                 if pushed_catch_scope {
                     ctx.catch_param_scopes.pop();
                 }
@@ -1838,6 +1823,12 @@ fn lower_stmt_inner(
                     catch_body.insert(i, stmt);
                 }
                 ctx.exit_scope(scope_mark);
+                let param = declare_captured_catch_param(
+                    ctx,
+                    param,
+                    &mut catch_body,
+                    catch_clause.span.lo.0,
+                );
 
                 Some(CatchClause {
                     param,
@@ -1867,72 +1858,7 @@ fn lower_stmt_inner(
             module.init.push(Stmt::Throw(expr));
         }
         ast::Stmt::Switch(switch_stmt) => {
-            let mut discriminant = lower_expr(ctx, &switch_stmt.discriminant)?;
-            let interfaces =
-                enter_interface_scope(ctx, switch_stmt.cases.iter().flat_map(|case| &case.cons))?;
-            let mut cases = Vec::new();
-            let switch_scope_mark = ctx.push_block_scope();
-            // Case statement-lists share the switch's block scope without
-            // being a `BlockStmt`, so they don't pass through
-            // `lower_block_stmt` — re-bind their pre-registered
-            // forward-captured lets here (all cases up front: one scope), and
-            // (#9466) disambiguate the `class` declarations they hold for the
-            // same reason. Every case shares ONE lexical scope, so they take
-            // one shared scope key: a second case re-declaring the name is a
-            // redeclaration, not a shadow.
-            let mut saved_class_renames = Vec::new();
-            let mut saved_forward_classes = Vec::new();
-            let mut tdz_boxes = Vec::new();
-            crate::lower_decl::register_switch_case_tdz_lets(ctx, &switch_stmt.cases);
-            for case in &switch_stmt.cases {
-                tdz_boxes.extend(rebind_nested_forward_scope_lets(ctx, &case.cons));
-                saved_class_renames.extend(enter_class_rename_scope(
-                    ctx,
-                    switch_stmt.span.lo.0,
-                    &case.cons,
-                ));
-                saved_forward_classes.extend(enter_forward_class_scope(ctx, &case.cons));
-            }
-
-            let zone = dead_zone::enter(ctx, dead_zone::case_items(&switch_stmt.cases));
-            for case in &switch_stmt.cases {
-                let test = case.test.as_ref().map(|e| lower_expr(ctx, e)).transpose()?;
-
-                let mut body = Vec::new();
-                for stmt in &case.cons {
-                    body.extend(lower_body_stmt(ctx, stmt)?);
-                }
-
-                cases.push(SwitchCase { test, body });
-            }
-
-            dead_zone::leave_switch(ctx, zone, &mut cases);
-            exit_forward_class_scope(ctx, saved_forward_classes);
-            exit_class_rename_scope(ctx, saved_class_renames);
-            exit_interface_scope(ctx, interfaces);
-            ctx.pop_block_scope(switch_scope_mark);
-
-            if !tdz_boxes.is_empty() {
-                // Evaluate the discriminant before entering the shared case
-                // environment; fallthrough must not allocate a second cell.
-                let id = ctx.fresh_local();
-                module.init.push(Stmt::Let {
-                    lexical: false,
-                    byte_offset: stmt.span().lo.0,
-                    id,
-                    name: "__switch_discriminant".into(),
-                    ty: Type::Any,
-                    mutable: ctx.var_hoisted_ids.contains(&id),
-                    init: Some(discriminant),
-                });
-                module.init.push(Stmt::PreallocateTdzBoxes(tdz_boxes));
-                discriminant = Expr::LocalGet(id);
-            }
-            module.init.push(Stmt::Switch {
-                byte_offset: switch_stmt.span.lo.0,
-                discriminant,
-                cases,
-            });
+            crate::lower_decl::lower_switch_stmt(ctx, switch_stmt, &mut module.init)?;
         }
         ast::Stmt::ForOf(for_of_stmt) => {
             lower_stmt_for_of(ctx, module, for_of_stmt)?;
@@ -1947,7 +1873,6 @@ fn lower_stmt_inner(
                     "`with` statement is forbidden in strict mode"
                 );
             }
-            let insert_at = module.init.len();
             let env_id = ctx.define_local("__perry_with_env".to_string(), Type::Any);
             module.init.push(Stmt::Let {
                 lexical: false,
@@ -1958,18 +1883,11 @@ fn lower_stmt_inner(
                 mutable: false,
                 init: Some(lower_expr(ctx, &with_stmt.obj)?),
             });
+            let body = super::with_vars::var_writes_as_assignments(ctx, &with_stmt.body);
             ctx.push_with_env(env_id);
-            let body_result = lower_body_stmt(ctx, &with_stmt.body);
+            let body_result = lower_body_stmt(ctx, &body);
             ctx.pop_with_env();
             module.init.extend(body_result?);
-            // Sentinel slots for implicit globals minted by with-set
-            // fallbacks inside this body (see with_set_fallback_for_ident).
-            for (i, (id, name)) in ctx.pending_with_implicit_inits.drain(..).enumerate() {
-                module.init.insert(
-                    insert_at + i,
-                    crate::lower::with_implicit_unset_let(id, name),
-                );
-            }
         }
         _ => {}
     }

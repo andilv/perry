@@ -1,9 +1,10 @@
 //! A compiler-nominated completed literal layout and declared own callee.
 //! No site state: the complete layout word and the live value prove the call.
+use crate::expr::method_site::MethodSiteIds;
 use crate::expr::receiver_range::{emit_field_ptr, emit_fused_receiver_test, emit_handle};
-use crate::expr::{lower_expr, FnCtx};
-use crate::rooting::{any_operand_may_collect, open_rooted_group, Repr};
-use crate::types::{DOUBLE, I1, I16, I32, I64, I8, PTR};
+use crate::expr::{FnCtx, lower_expr};
+use crate::rooting::{Repr, any_operand_may_collect, open_rooted_group};
+use crate::types::{DOUBLE, I1, I8, I16, I32, I64, PTR};
 use anyhow::Result;
 use perry_hir::Expr;
 
@@ -206,8 +207,10 @@ pub(crate) fn try_lower(
         &recv,
         &value,
         &lowered,
-        "0",
-        &method_id,
+        MethodSiteIds {
+            feedback_site: "0",
+            method_id: &method_id,
+        },
         |ctx| {
             if lowered.is_empty() {
                 return ("null".into(), "0".into());

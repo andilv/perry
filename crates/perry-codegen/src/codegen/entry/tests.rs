@@ -1,5 +1,5 @@
-use crate::{compile_module, AppMetadata, CompileOptions};
-use perry_hir::{types::Type, Expr, Module, ModuleInitKind, Stmt};
+use crate::{AppMetadata, CompileOptions, compile_module};
+use perry_hir::{Expr, Module, Stmt, types::Type};
 
 fn entry_opts(output_type: &str) -> CompileOptions {
     CompileOptions {
@@ -36,7 +36,7 @@ fn entry_opts(output_type: &str) -> CompileOptions {
         constructor_param_counts: Default::default(),
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
-        imported_enums: Vec::new(),
+        imported_enums: Default::default(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -68,14 +68,15 @@ fn entry_opts(output_type: &str) -> CompileOptions {
         dynamic_import_path_to_prefix: std::collections::HashMap::new(),
         deferred_module_prefixes: Default::default(),
         module_init_deps: Vec::new(),
-        module_deferred_init_deps: Vec::new(),
+        module_requests: Vec::new(),
         module_deferred_readiness: Vec::new(),
         program_has_tla: false,
         program_may_register_loader_hooks: false,
-        performance_now_is_clock: false,
-        process_stdio_unlinked: false,
+        performance_now_is_clock: false.into(),
+        process_stdio_unlinked: false.into(),
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
+        is_import_call_target: false,
         namespace_adopts_cjs_exports: false,
         debug_locations: false,
         module_source: None,
@@ -85,57 +86,8 @@ fn entry_opts(output_type: &str) -> CompileOptions {
 
 fn empty_module() -> Module {
     Module {
-        native_class_image: None,
-        native_module_facts: None,
-        browser_code_type: None,
-        native_script_completion_local: None,
-        native_function_sources: std::collections::HashMap::new(),
-        native_function_kinds: std::collections::HashMap::new(),
-        byte_offset: 0,
         name: "gc_exit_teardown.ts".to_string(),
-        imports: Vec::new(),
-        requested_modules: Vec::new(),
-        locally_redeclared_imports: Vec::new(),
-        type_exports: Vec::new(),
-        type_augmentations: Vec::new(),
-        imported_globals: Vec::new(),
-        exports: Vec::new(),
-        classes: Vec::new(),
-        interfaces: Vec::new(),
-        type_aliases: Vec::new(),
-        enums: Vec::new(),
-        globals: Vec::new(),
-        functions: Vec::new(),
-        script_global_functions: Vec::new(),
-        references_global_this: false,
-        annexb_global_undefined_names: Vec::new(),
-        init_is_strict: false,
-        init: Vec::new(),
-        classic_for_lexical_bindings: std::collections::HashSet::new(),
-        module_lexical_ids: Default::default(),
-        exported_native_instances: Vec::new(),
-        exported_func_return_native_instances: Vec::new(),
-        exported_objects: Vec::new(),
-        exported_functions: Vec::new(),
-        widgets: Vec::new(),
-        tools: Vec::new(),
-        uses_fetch: false,
-        uses_webassembly: false,
-        extern_funcs: Vec::new(),
-        init_was_unrolled: false,
-        has_top_level_await: false,
-        async_init_function: None,
-        init_kind: ModuleInitKind::Eager,
-        async_step_closures: std::collections::HashSet::new(),
-        closure_display_names: std::collections::HashMap::new(),
-        class_display_names: std::collections::HashMap::new(),
-        non_constructor_funcs: Default::default(),
-        closure_source_text: std::collections::HashMap::new(),
-        class_source_text: std::collections::HashMap::new(),
-        async_generator_funcs: std::collections::HashSet::new(),
-        local_source_spans: std::collections::HashMap::new(),
-        gen_param_prologue_len: std::collections::HashMap::new(),
-        class_family_syntax: None,
+        ..Module::new("")
     }
 }
 
@@ -206,6 +158,31 @@ fn nextjs_emitted_ir(output_type: &str) -> String {
     ));
     String::from_utf8(compile_module(&empty_module(), opts).unwrap())
         .expect("LLVM IR should be UTF-8")
+}
+
+/// The collector reads the frame of `main` while the event loop runs, so the
+/// program body needs a frame of its own. A program without a loop does not.
+#[test]
+fn the_body_of_a_program_with_an_event_loop_has_its_own_frame() {
+    let mut module = empty_module();
+    module.init.push(Stmt::Expr(Expr::ProcessUptime));
+    for synchronous in [false, true] {
+        let mut opts = entry_opts("executable");
+        opts.program_is_synchronous = synchronous;
+        let ir = String::from_utf8(compile_module(&module, opts).unwrap()).unwrap();
+        let main = &ir[ir.find("define i32 @main(").expect("main")..];
+        let main = &main[..main.find("\n}").unwrap()];
+        assert_eq!(main.contains("__init_body()"), !synchronous, "{main}");
+        assert_eq!(main.contains("js_process_uptime("), synchronous, "{main}");
+        assert!(ir.contains("call double @js_process_uptime("), "{ir}");
+        let body = ir
+            .lines()
+            .find(|line| line.starts_with("define ") && line.contains("__init_body("));
+        assert_eq!(
+            body.map(|line| line.contains(" noinline")),
+            (!synchronous).then_some(true)
+        );
+    }
 }
 
 #[test]
@@ -325,13 +302,9 @@ fn executable_exit_block_emits_the_process_exit_event() {
         "js_timer_tick",
         "js_interval_timer_tick",
         "js_callback_timer_tick",
-        "js_event_loop_timers_phase",
-        "js_event_loop_poll_callbacks",
-        "js_event_loop_check_phase",
-        "js_event_loop_close_phase",
+        "js_event_loop_due_phases",
+        "js_event_loop_poll_phases",
         "js_wait_for_event",
-        "js_event_loop_poll_wait",
-        "js_event_loop_poll_nowait",
         "js_run_stdlib_pump",
     ] {
         assert!(
@@ -348,54 +321,26 @@ fn executable_exit_block_emits_the_process_exit_event() {
     );
 }
 
-/// turnloop P3: one loop iteration runs Node's phases in Node's order.
-///
-/// The order is the subject, not the presence of the calls: emitting the check
-/// phase before the poll phase — which is what the pre-P3 body did, by firing
-/// the immediate queue inside the microtask checkpoint — makes a `setImmediate`
-/// scheduled in an I/O callback run before a `setTimeout` scheduled beside it,
-/// the reverse of Node. Asserting only that the symbols appear would not catch
-/// that, so this walks the body block and checks their relative positions.
+/// `event_pump::web_loop` asserts the phase order inside the two halves.
 #[test]
-fn event_loop_body_emits_nodes_phase_order() {
+fn event_loop_body_is_the_shared_turn() {
     let ir = emitted_ir("executable");
     let body_start = ir
         .find("\nevent_loop.body.")
         .map(|offset| offset + 1)
         .unwrap_or_else(|| panic!("missing event-loop body block in emitted IR:\n{ir}"));
-    // NXH13: the iteration spans body, body_check, the two poll arms and
-    // body_after_poll; the exit block follows them.
     let body_len = ir[body_start..]
         .find("\nevent_loop.exit")
         .expect("the iteration blocks should be followed by the exit block");
     let body = &ir[body_start..body_start + body_len];
-
-    let mut previous = 0usize;
-    for (phase, call) in [
-        (
-            "microtask checkpoint",
-            "@js_promise_run_microtasks_event_loop()",
-        ),
-        ("timers", "@js_event_loop_timers_phase()"),
-        ("stdlib pumps", "@js_run_stdlib_pump()"),
-        // The poll turn that delivers socket/http I/O callbacks sits between
-        // timers and check, so an I/O callback's immediate runs before a
-        // timeout scheduled beside it (NXH13).
-        ("poll: wait", "@js_event_loop_poll_wait()"),
-        ("poll: zero-timeout turn", "@js_event_loop_poll_nowait()"),
-        ("poll: native callbacks", "@js_event_loop_poll_callbacks()"),
-        ("check", "@js_event_loop_check_phase()"),
-        ("close", "@js_event_loop_close_phase()"),
-    ] {
-        let at = body
-            .find(call)
-            .unwrap_or_else(|| panic!("the body never runs the {phase} phase\n{body}"));
-        assert!(
-            at > previous,
-            "the {phase} phase is emitted out of Node's order\n{body}"
-        );
-        previous = at;
-    }
+    let at = |call: &str| {
+        body.find(call)
+            .unwrap_or_else(|| panic!("the body never calls {call}\n{body}"))
+    };
+    let due = at("call void @js_event_loop_due_phases()");
+    let live = at("@js_timer_has_pending()");
+    let poll = at("call void @js_event_loop_poll_phases(i32 %");
+    assert!(due < live && live < poll, "out of order\n{body}");
 
     // The legacy composite ticks would run the check phase ahead of the poll
     // phase again; the phase-ordered body must not emit them.
@@ -464,38 +409,10 @@ fn event_loop_body_rechecks_liveness_before_parking() {
             "the post-body re-check must consult {arm} exactly as the header does\n{check_block}"
         );
     }
-    // turnloop P3: the park is ALSO gated on there being no check-phase or
-    // poll-phase callback waiting to run, because Node computes a zero poll
-    // timeout while its immediate queue is non-empty. Without this an immediate
-    // queued by a check callback would wait out the next timer deadline.
+    // A constant would park a dead loop for a second or spin a live one.
     assert!(
-        check_block.contains("js_immediate_has_pending"),
-        "the park must be skipped while a check/poll callback is queued\n{check_block}"
-    );
-    assert!(
-        check_block.contains("br i1 ") && check_block.contains("%event_loop.body_wait"),
-        "the re-check must branch to the park only when something is still live\n{check_block}"
-    );
-    assert!(
-        check_block.contains("%event_loop.body_poll_now"),
-        "the re-check must take the zero-timeout poll instead of the park when \
-         nothing is live or an immediate is queued\n{check_block}"
-    );
-
-    // The park itself still exists — the fix removes the park on a DEAD loop,
-    // not the park on a live one, and deleting it would spin every waiting
-    // program at 100 % CPU.
-    let wait_start = ir
-        .find("\nevent_loop.body_wait.")
-        .map(|offset| offset + 1)
-        .unwrap_or_else(|| panic!("missing event_loop.body_wait block:\n{ir}"));
-    let wait_len = ir[wait_start..]
-        .find("\nevent_loop.")
-        .expect("body_wait should be followed by another event_loop block");
-    let wait_block = &ir[wait_start..wait_start + wait_len];
-    assert!(
-        wait_block.contains("call void @js_event_loop_poll_wait()"),
-        "a loop with live work must still park\n{wait_block}"
+        check_block.contains("call void @js_event_loop_poll_phases(i32 %"),
+        "the poll phase must get the re-check's answer\n{check_block}"
     );
 }
 
@@ -841,7 +758,7 @@ fn dylib_closures_keep_native_roots() {
     // dylib keeps the same native-root lowering as an executable. Demoting
     // dylibs to shadow frames would leave the provider gate exercising a
     // lowering production never ships.
-    let _native = crate::codegen::helpers::NativeRootsPin::native();
+    let _native = crate::codegen::helpers::NativeRootsPin::scan();
     let mut module = empty_module();
     module.init.push(Stmt::Let {
         lexical: false,
@@ -888,8 +805,8 @@ fn dylib_closures_keep_native_roots() {
         .find(|body| body.starts_with("double @perry_closure_") && body.contains("__1("))
         .unwrap_or_else(|| panic!("missing closure body in dylib IR:\n{ir}"));
     assert!(
-        closure.contains("gc \"statepoint-example\""),
-        "dylib closure must keep the native statepoint lowering:\n{closure}"
+        closure.contains("\"perry-inline-carrier\""),
+        "dylib closure must keep the scan lowering:\n{closure}"
     );
     assert!(
         !closure.contains("call ptr @js_shadow_frame_enter(i32 "),
@@ -966,6 +883,22 @@ fn deferred_namespace_creation_is_cached_rooted_and_does_not_evaluate() {
 }
 
 #[test]
+fn a_deferred_namespace_of_a_tla_program_evaluates_through_the_module_record() {
+    let mut opts = entry_opts("executable");
+    opts.is_entry_module = false;
+    opts.is_dynamic_import_target = true;
+    opts.program_has_tla = true;
+    let ir = String::from_utf8(compile_module(&empty_module(), opts).unwrap()).unwrap();
+    let evaluator = ir
+        .split("define ")
+        .find(|body| body.contains("__deferred_evaluate()"))
+        .expect("deferred evaluator");
+    assert!(evaluator.contains("__async_record()"));
+    assert!(evaluator.contains("call double @js_async_module_deferred_evaluate("));
+    assert!(!ir.contains("__deferred_ready"), "no guard byte exists");
+}
+
+#[test]
 fn a_module_namespace_is_built_once_without_its_body() {
     // #11826: a static namespace read in an import cycle runs before the
     // module's body; it builds the namespace and evaluates nothing.
@@ -991,6 +924,86 @@ fn a_module_namespace_is_built_once_without_its_body() {
         "the init tail builds it: {body}"
     );
     assert!(!body.contains("@js_create_namespace"), "{body}");
+}
+
+/// The function whose header holds `suffix`, in `ir`.
+fn defined<'a>(ir: &'a str, suffix: &str) -> &'a str {
+    ir.split("define ")
+        .find(|body| body.lines().next().is_some_and(|h| h.contains(suffix)))
+        .unwrap_or_else(|| panic!("{suffix}:\n{ir}"))
+}
+
+#[test]
+fn an_import_call_target_builds_its_namespace_before_its_dependencies() {
+    // The `import()` can run in a dependency's body or in the module's own.
+    for kind in [
+        perry_hir::ModuleInitKind::Eager,
+        perry_hir::ModuleInitKind::Deferred,
+    ] {
+        let mut hir = empty_module();
+        hir.init_kind = kind;
+        let mut opts = entry_opts("executable");
+        opts.is_entry_module = false;
+        opts.is_dynamic_import_target = true;
+        opts.is_import_call_target = true;
+        opts.module_init_deps = vec!["dep_ts".into()];
+        let ir = String::from_utf8(compile_module(&hir, opts).unwrap()).unwrap();
+        let build = match kind {
+            perry_hir::ModuleInitKind::Eager => "__ns_populate()",
+            _ => "__ns_build()",
+        };
+        let evaluate = defined(&ir, "__init_evaluate()");
+        let built = evaluate.find(build).expect("the namespace is built");
+        assert!(
+            built < evaluate.find("@dep_ts__init()").unwrap(),
+            "{evaluate}"
+        );
+        let builder = defined(&ir, build);
+        assert!(
+            builder.contains("@js_create_namespace") && !builder.contains("__init()"),
+            "{builder}"
+        );
+        assert!(!defined(&ir, "__init_body()").contains(build), "once: {ir}");
+    }
+}
+
+#[test]
+fn a_namespace_built_before_its_module_runs_makes_no_class() {
+    // A class function takes its parent when it is made: here the `extends`
+    // clause has not run, so the entry reads the class when it is read.
+    for ahead in [true, false] {
+        let mut opts = entry_opts("executable");
+        opts.is_entry_module = false;
+        opts.is_dynamic_import_target = true;
+        opts.is_import_call_target = ahead;
+        opts.namespace_entries = vec![crate::NamespaceEntry {
+            name: "C".into(),
+            kind: crate::NamespaceEntryKind::LocalClass { class_id: 7 },
+        }];
+        let ir = String::from_utf8(compile_module(&empty_module(), opts).unwrap()).unwrap();
+        let class = "@js_class_value(i32 7)";
+        let builder = defined(&ir, "__ns_populate()");
+        assert_eq!(!builder.contains(class), ahead, "{builder}");
+        if ahead {
+            let getter = defined(&ir, "@__perry_ns_get_");
+            assert!(getter.contains(class), "{getter}");
+        }
+    }
+}
+
+#[test]
+fn an_entry_that_an_import_call_names_builds_its_namespace_before_its_dependencies() {
+    let mut opts = entry_opts("executable");
+    opts.is_dynamic_import_target = true;
+    opts.is_import_call_target = true;
+    opts.non_entry_module_prefixes = vec!["dep_ts".into()];
+    let ir = String::from_utf8(compile_module(&empty_module(), opts).unwrap()).unwrap();
+    let main = defined(&ir, "@main(");
+    let built = main
+        .find("__ns_populate()")
+        .expect("the namespace is built");
+    assert!(built < main.find("@dep_ts__init()").unwrap(), "{main}");
+    assert!(!main.contains("@js_create_namespace"), "once: {main}");
 }
 
 #[test]
@@ -1030,12 +1043,12 @@ fn module_stack_identity_is_static_without_startup_registration() {
     opts.target = Some("x86_64-unknown-linux-gnu".into());
     opts.app_metadata.module_source_path = Some("/app/main.mts".into());
     let ir = String::from_utf8(compile_module(&empty_module(), opts).unwrap()).unwrap();
-    assert!(ir.contains("@main$info ="), "{ir}");
-    assert!(ir.contains("@main$fnrec ="), "{ir}");
+    assert!(ir.contains("__init_body$info ="), "{ir}");
+    assert!(ir.contains("__init_body$fnrec ="), "{ir}");
     assert!(ir.contains("file:///app/main.mts"), "{ir}");
     let header = ir
         .lines()
-        .find(|line| line.starts_with("define ") && line.contains("@main("))
+        .find(|line| line.starts_with("define ") && line.contains("__init_body("))
         .unwrap();
     assert!(header.contains("section \"perry_js_text\""), "{header}");
     assert!(
@@ -1070,7 +1083,7 @@ fn no_function_record_is_a_link_root() {
         opts.target = Some(target.into());
         opts.app_metadata.module_source_path = Some("/app/main.mts".into());
         let ir = String::from_utf8(compile_module(&empty_module(), opts).unwrap()).unwrap();
-        assert!(ir.contains("@main$fnrec = "), "{ir}");
+        assert!(ir.contains("$fnrec = "), "{ir}");
         ir.lines()
             .find(|line| line.starts_with("@llvm.used = "))
             .is_some_and(|line| line.contains("$fnrec"))
@@ -1104,21 +1117,121 @@ fn no_tla_program_emits_no_async_evaluation_path() {
     assert!(!ir.contains("__perry_async_module_"));
 }
 
+/// The IR of an entry with one dependency, `dep`.
+fn entry_ir(output_type: &str, set: impl FnOnce(&mut CompileOptions)) -> String {
+    let mut opts = entry_opts(output_type);
+    opts.non_entry_module_prefixes = vec!["dep".to_string()];
+    set(&mut opts);
+    let module = empty_module();
+    String::from_utf8(crate::compile_module(&module, opts).unwrap()).unwrap()
+}
+
+#[test]
+fn a_program_that_may_take_an_uncaught_error_evaluates_under_a_trap() {
+    let function = |ir: &str, name: &str| {
+        let start = ir.find(&format!("@{name}(")).expect(name);
+        let start = ir[..start].rfind("define ").expect(name);
+        ir[start..start + ir[start..].find("\n}").unwrap()].to_string()
+    };
+    let ir = entry_ir("executable", |opts| {
+        opts.app_metadata.may_take_uncaught = true;
+    });
+    let main = function(&ir, "main");
+    assert!(main.contains("call void @js_run_entry("), "{main}");
+    assert!(!main.contains("call void @dep__init()"), "{main}");
+    // The dependencies are part of the entry's own guarded evaluation.
+    let body = |name: &str| {
+        let start = ir.find(&format!("{name}()")).expect(name);
+        &ir[start..start + ir[start..].find("\n}").unwrap()]
+    };
+    let start = body("__entry_start");
+    let started = start
+        .find("store i8 1, ptr @__perry_init_done_")
+        .expect(start);
+    let evaluated = start.find("call void @js_run_module_init_guarded(");
+    assert!(started < evaluated.expect(start), "{start}");
+    let evaluate = body("__entry_evaluate");
+    assert!(evaluate.contains("call void @dep__init()"), "{evaluate}");
+    // The report is a queued job: a synchronous program needs the loop for it.
+    for (takes, loops) in [(false, false), (true, true)] {
+        let ir = entry_ir("executable", |opts| {
+            opts.app_metadata.may_take_uncaught = takes;
+            opts.program_is_synchronous = true;
+        });
+        let main = function(&ir, "main");
+        assert_eq!(main.contains("event_loop"), loops, "{main}");
+    }
+    // The jobs an ES module entry has queued run before its error is reported.
+    for (esm, synchronous, trapped) in [
+        (true, false, true),
+        (true, true, false),
+        (false, false, false),
+    ] {
+        let ir = entry_ir("executable", |opts| {
+            opts.app_metadata.entry_declared_esm = Some(esm);
+            opts.program_is_synchronous = synchronous;
+        });
+        assert_eq!(ir.contains("call void @js_run_entry("), trapped, "{ir}");
+    }
+    // The async records of a top-level-await program hold its errors.
+    for (takes, run) in [
+        (false, "call void @js_async_module_entry("),
+        (true, "call void @js_async_module_entry_reporting("),
+    ] {
+        let ir = entry_ir("executable", |opts| {
+            opts.app_metadata.may_take_uncaught = takes;
+            opts.program_has_tla = true;
+        });
+        assert!(function(&ir, "main").contains(run), "{run}");
+        assert!(!ir.contains("__entry_evaluate"), "{run}");
+    }
+    // A library has no loop that would run the report, so its error leaves the
+    // initializer at once.
+    for (output, start, reports) in [
+        ("executable", "main", true),
+        ("dylib", "perry_module_init", false),
+    ] {
+        let ir = entry_ir(output, |opts| {
+            opts.app_metadata.entry_declared_esm = Some(true);
+            opts.program_has_tla = true;
+        });
+        let start = function(&ir, start);
+        let reporting = start.contains("call void @js_async_module_entry_reporting(");
+        assert_eq!(reporting, reports, "{start}");
+    }
+    for output in ["executable", "dylib"] {
+        let ir = entry_ir(output, |opts| {
+            opts.app_metadata.may_take_uncaught = output == "dylib";
+        });
+        assert!(!ir.contains("call void @js_run_entry("), "{output}");
+        assert!(!ir.contains("__entry_evaluate"), "{output}");
+    }
+}
+
 #[test]
 fn tla_program_emits_record_owned_dependency_visitor_in_source_order() {
     let mut opts = entry_opts("executable");
     opts.program_has_tla = true;
-    opts.module_init_deps = vec!["first".into(), "second".into()];
+    opts.module_init_deps = vec!["second".into()];
+    opts.module_requests = vec![("first".into(), true), ("second".into(), false)];
     let ir = String::from_utf8(compile_module(&empty_module(), opts).unwrap()).unwrap();
     let start = ir
-        .find("__async_dependencies(i64 %walk, i64 %parent)")
+        .find("__async_dependencies(i64 %module, i64 %requests)")
         .unwrap();
-    let body = &ir[start..];
-    let first = body.find("call i64 @first__async_record()").unwrap();
-    let second = body.find("call i64 @second__async_record()").unwrap();
-    assert!(first < second);
+    let requests: Vec<&str> = ir[start..]
+        .lines()
+        .take_while(|line| *line != "}")
+        .filter(|line| line.contains("call "))
+        .collect();
+    let [first, defers, second, evaluates] = requests[..] else {
+        panic!("{requests:?}");
+    };
+    assert!(first.contains("call i64 @first__async_record()"));
+    assert!(defers.contains("@js_async_module_request(i64 %requests") && defers.contains("i32 1)"));
+    assert!(second.contains("call i64 @second__async_record()"));
+    assert!(evaluates.contains("i32 0)"));
     assert!(ir.contains("call void @js_async_module_entry"));
-    assert!(ir.contains("internal global [16 x i64] zeroinitializer"));
+    assert!(ir.contains("internal global [15 x i64] zeroinitializer"));
 }
 
 /// `--native-worker-image`: a browser Script compiled with the Worker program
@@ -1235,4 +1348,40 @@ fn folded_imports_are_checked_at_the_start(target: &str) {
     let evaluated = perry_abi::ASYNC_MODULE_EVALUATED;
     assert!(check.contains(&format!(", {evaluated}\n")), "{check}");
     assert!(body_of(&ir, "__init_body()").contains("__import_const_owners()"));
+}
+
+/// The rule of `perry.permissions` is set before any module runs, and a
+/// program without one says nothing about it.
+#[test]
+fn the_text_rule_is_installed_only_where_there_is_one() {
+    let ir = |text_rule: Option<&str>| {
+        let mut opts = entry_opts("executable");
+        opts.non_entry_module_prefixes = vec!["lib_cjs".to_string()];
+        opts.app_metadata.text_rule = text_rule.map(str::to_string);
+        String::from_utf8(compile_module(&empty_module(), opts).unwrap()).unwrap()
+    };
+    assert!(!ir(None).contains("call void @js_text_rule_install("));
+    for texts in ["", "1 + 1\0(function(){\nreturn 1\n})"] {
+        let ir = ir(Some(texts));
+        let install = ir
+            .find("call void @js_text_rule_install(")
+            .expect("installed");
+        assert!(install < ir.find("call void @lib_cjs__init()").unwrap());
+    }
+}
+
+/// A linked native library can call `setenv`, which no kept answer of
+/// `process.env` sees.
+#[test]
+fn a_program_with_native_libraries_keeps_no_environment_reads() {
+    let call = "call void @js_process_note_foreign_code()";
+    assert!(!entry_ir("executable", |_| {}).contains(call));
+    let ir = entry_ir("executable", |opts| {
+        opts.native_library_functions = vec![(
+            "native_setenv".to_string(),
+            Vec::new(),
+            perry_api_manifest::NativeAbiType::Void,
+        )];
+    });
+    assert!(ir.contains(call));
 }

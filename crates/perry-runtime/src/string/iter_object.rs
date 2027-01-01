@@ -15,10 +15,10 @@
 //! Dispatch lives in `object/native_call_method.rs` via the class-id check next
 //! to the array iterator one.
 
-use crate::array::ArrayHeader;
-use crate::object::{js_object_alloc, js_object_get_field, js_object_set_field, ObjectHeader};
-use crate::value::{js_nanbox_get_pointer, js_nanbox_pointer, JSValue, TAG_UNDEFINED};
 use crate::StringHeader;
+use crate::array::ArrayHeader;
+use crate::object::{ObjectHeader, js_object_alloc, js_object_get_field, js_object_set_field};
+use crate::value::{JSValue, TAG_UNDEFINED, js_nanbox_get_pointer, js_nanbox_pointer};
 
 /// Class id reserved for String iterators, in the 0xFFFF prefix reserved for
 /// runtime-defined classes.
@@ -102,7 +102,7 @@ pub(crate) fn string_values_iter_with_prototype(s: *const StringHeader, prototyp
 use crate::iter_result::make_iter_result;
 
 /// Dispatch `.next()` / `[Symbol.iterator]()` on a String iterator object.
-pub unsafe fn dispatch_string_iterator_method(
+pub(crate) unsafe fn dispatch_string_iterator_method(
     iter_obj: *mut ObjectHeader,
     method_name: &str,
 ) -> f64 {
@@ -139,13 +139,13 @@ unsafe fn dispatch_string_iterator_method_inner(
     let iter_obj = || js_nanbox_get_pointer(iter_h.get_nanbox_f64()) as *mut ObjectHeader;
     match method_name {
         "next" => {
-            if honor_override {
-                if let Some(result) = crate::object::call_overridden_iterator_next(
+            if honor_override
+                && let Some(result) = crate::object::call_overridden_iterator_next(
                     iter_obj(),
                     STRING_ITERATOR_CLASS_ID,
-                ) {
-                    return result;
-                }
+                )
+            {
+                return result;
             }
             let backing = f64::from_bits(js_object_get_field(iter_obj(), 0).bits());
             let arr_h = scope.root_nanbox_f64(backing);

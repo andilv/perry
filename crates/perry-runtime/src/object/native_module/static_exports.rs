@@ -78,6 +78,23 @@ fn export_begin(
     }
 }
 
+/// Gives `value` this export's own body when a runtime read minted it on the
+/// generic one, which only runs through the module's installed bucket: without
+/// it, `new` of the export fails. Both bodies keep the namespace and the name
+/// in captures 0 to 2, so the function object stays the same.
+fn adopt_export_body(value: f64, info: &'static JsFunctionInfo) {
+    let closure = crate::value::js_nanbox_get_pointer(value) as *mut crate::closure::ClosureHeader;
+    if !crate::closure::is_closure_ptr(closure as usize) {
+        return;
+    }
+    // SAFETY: a live closure cell; every one of them carries an info record.
+    unsafe {
+        if (*(*closure).info).code == crate::closure::BOUND_METHOD_FUNC_PTR {
+            (*closure).info = info;
+        }
+    }
+}
+
 /// Everything before decoration: cache hits, the intrinsic and the freshly
 /// published (undecorated) callable. One copy serves every export.
 #[inline(never)]
@@ -89,17 +106,25 @@ fn installed_export_begin(
     canonical_module: &'static str,
     canonical_property: &'static str,
 ) -> ExportStep {
-    if !is_native_module_callable_export(module, property) {
+    // A filled cell belongs to a member the module has: only a store on the
+    // namespace comes before it.
+    let cell = native_esm_export_cell(module, property);
+    if cell.is_none() && !super::callable_export_check::is_listed_callable_export(module, property)
+    {
         return ExportStep::Done(f64::from_bits(crate::value::TAG_UNDEFINED));
     }
-    if observe_writes {
-        if let Some(value) = native_namespace_user_value(module, property) {
+    if let Some(value) = cell {
+        // No getter of the program can run: the cell read above still holds.
+        if !observe_writes || !native_namespace_member_is_written(module, property) {
             return ExportStep::Done(value);
         }
     }
-    let key = format!("{module}\0{property}");
-    if let Some(bits) = NATIVE_ESM_EXPORT_VALUES.with(|v| v.borrow().get(&key).copied()) {
-        return ExportStep::Done(f64::from_bits(bits));
+    if observe_writes && let Some(value) = native_namespace_user_value(module, property) {
+        return ExportStep::Done(value);
+    }
+    // Read again: the probe above can run a getter and collect.
+    if let Some(value) = native_esm_export_cell(module, property) {
+        return ExportStep::Done(value);
     }
     // ESM aliases have separate live cells; the underlying callable is shared.
     let (module, property) = (canonical_module, canonical_property);
@@ -107,6 +132,7 @@ fn installed_export_begin(
     let existing = NATIVE_CALLABLE_EXPORTS.with(|v| v.borrow().get(&callable_key).copied());
     let scope = crate::gc::RuntimeHandleScope::new();
     if let Some(bits) = existing {
+        adopt_export_body(f64::from_bits(bits), info);
         return ExportStep::Existing(f64::from_bits(bits));
     }
     // The export's one callable, minted on its first read whichever init
@@ -139,6 +165,12 @@ fn installed_export_begin(
             length,
         )
     });
+    // A function that node writes as a method has no `prototype`.
+    if !constructor_exports::is_native_module_constructor_export(module, property) {
+        closure.with_mut_ptr(|c: *mut crate::closure::ClosureHeader| {
+            callable_exports::set_builtin_closure_non_constructable(c as usize)
+        });
+    }
     let value = scope.root_nanbox_f64(closure.with_mut_ptr(
         |c: *mut crate::closure::ClosureHeader| crate::value::js_nanbox_pointer(c as i64),
     ));
@@ -203,21 +235,45 @@ fn export_value(
     }
 }
 
+/// Out of line: every export's getter and call body carries `with_arguments`.
+#[cold]
+#[inline(never)]
+fn heap_cells(input: &[f64]) -> Vec<std::cell::UnsafeCell<f64>> {
+    input
+        .iter()
+        .map(|v| std::cell::UnsafeCell::new(*v))
+        .collect()
+}
+
 #[inline(always)]
-unsafe fn with_arguments<R>(args: *const f64, len: usize, f: impl FnOnce(*const f64) -> R) -> R {
+pub(crate) unsafe fn with_arguments<R>(
+    args: *const f64,
+    len: usize,
+    f: impl FnOnce(*const f64) -> R,
+) -> R {
     let input = if len == 0 {
         &[]
     } else {
         std::slice::from_raw_parts(args, len)
     };
-    let cells: Vec<std::cell::UnsafeCell<f64>> = input
-        .iter()
-        .map(|v| std::cell::UnsafeCell::new(*v))
-        .collect();
-    let scope = crate::gc::RuntimeHandleScope::new();
-    for cell in &cells {
-        scope.root_nanbox_cell(cell);
+    if len == 0 {
+        return f(std::ptr::NonNull::<f64>::dangling().as_ptr());
     }
+    // The usual argument counts need no heap block. Declared before the
+    // scope: the roots are dropped before the cells they name.
+    let few = [const { std::cell::UnsafeCell::new(0.0f64) }; 4];
+    let many: Vec<std::cell::UnsafeCell<f64>>;
+    let cells = if len <= few.len() {
+        for (cell, value) in few.iter().zip(input) {
+            *cell.get() = *value;
+        }
+        &few[..len]
+    } else {
+        many = heap_cells(input);
+        &many[..]
+    };
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let _cells = scope.root_cells(cells);
     f(cells.as_ptr().cast::<f64>())
 }
 
@@ -264,20 +320,16 @@ pub(crate) fn selected_value(
     initialize: impl FnOnce() -> f64,
 ) -> f64 {
     install_native_module_vtable();
-    if observe_writes {
-        if let Some(value) = native_namespace_user_value(module, property) {
-            return value;
-        }
+    if observe_writes && let Some(value) = native_namespace_user_value(module, property) {
+        return value;
     }
     let live = native_module_constant_is_live(module, property);
-    let key = format!("{module}\0{property}");
-    if !live {
-        if let Some(bits) = NATIVE_ESM_EXPORT_VALUES.with(|v| v.borrow().get(&key).copied()) {
-            return f64::from_bits(bits);
-        }
+    if !live && let Some(value) = native_esm_export_cell(module, property) {
+        return value;
     }
     let value = initialize();
     if !live && value.to_bits() != crate::value::TAG_UNDEFINED {
+        let key = format!("{module}\0{property}");
         NATIVE_ESM_EXPORT_VALUES.with(|v| {
             v.borrow_mut().insert(key, value.to_bits());
         });
@@ -326,7 +378,46 @@ pub(crate) unsafe fn call_minted(
 mod messaging_constructor_ownership_tests {
     use super::*;
     use crate::gc::RuntimeHandleScope;
-    use crate::value::{js_nanbox_get_pointer, JSValue};
+    use crate::value::{JSValue, js_nanbox_get_pointer};
+
+    #[test]
+    fn a_runtime_read_first_keeps_the_exports_construct() {
+        crate::gc::gc_init();
+        let scope = RuntimeHandleScope::new();
+        let exports: [(&str, &str, extern "C" fn(i32) -> f64); 4] = [
+            (
+                "fs",
+                "WriteStream",
+                js_native_export_6673_577269746553747265616d,
+            ),
+            (
+                "fs",
+                "Utf8Stream",
+                js_native_export_6673_5574663853747265616d,
+            ),
+            ("net", "Socket", js_native_export_6e6574_536f636b6574),
+            ("vm", "Script", js_native_export_766d_536372697074),
+        ];
+        let flags = |value: f64| unsafe {
+            let ptr = js_nanbox_get_pointer(value) as *const crate::closure::ClosureHeader;
+            (*(*ptr).info).flags
+        };
+        for (module, name, own) in exports {
+            let read = scope.root_nanbox_f64(bound_native_callable_export_value(module, name));
+            assert_eq!(
+                flags(read.get_nanbox_f64()) & crate::codegen_abi::FN_NATIVE_EXPORT,
+                0,
+                "{module}.{name}: the runtime read must mint the generic body"
+            );
+            let value = own(0);
+            assert_eq!(value.to_bits(), read.get_nanbox_u64(), "{module}.{name}");
+            assert_ne!(
+                flags(value) & crate::codegen_abi::FN_NATIVE_EXPORT,
+                0,
+                "{module}.{name} lost its own body"
+            );
+        }
+    }
 
     #[test]
     fn generated_worker_bodies_dispatch_without_enabling_partial_vm_movement() {
@@ -353,14 +444,16 @@ mod messaging_constructor_ownership_tests {
         }
         assert!(crate::clone_markers::is_untransferable(value()));
         let movement = scope.root_nanbox_f64(js_native_export_776f726b65725f74687265616473_6d6f76654d657373616765506f7274546f436f6e74657874(0));
-        assert!(crate::exception::catch_js_throw(|| unsafe {
-            crate::closure::call_value(
-                movement.get_nanbox_f64(),
-                crate::closure::JsThis::from_f64(f64::from_bits(crate::value::TAG_UNDEFINED)),
-                &[value(), value()],
-            )
-        })
-        .is_err());
+        assert!(
+            crate::exception::catch_js_throw(|| unsafe {
+                crate::closure::call_value(
+                    movement.get_nanbox_f64(),
+                    crate::closure::JsThis::from_f64(f64::from_bits(crate::value::TAG_UNDEFINED)),
+                    &[value(), value()],
+                )
+            })
+            .is_err()
+        );
     }
 
     #[test]

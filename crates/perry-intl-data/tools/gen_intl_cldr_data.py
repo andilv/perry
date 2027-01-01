@@ -199,6 +199,20 @@ for loc in main_dirs("cldr-numbers-full"):
         if "symbol-alt-narrow" in v:
             e[f"cur/n/{code}"] = v["symbol-alt-narrow"]
 emit("numbers.txt", numbers)
+# What the NumberFormat of a build without the full tables writes: the percent patterns, the symbols
+# that ICU4X lacks, and the currencies whose symbol is their code where ICU4X gives the symbol of a parent locale.
+PLAIN = ("/percent", "/sym/percentSign", "/sym/nan", "/sym/exponential")
+percent = {loc: {k: v for k, v in e.items() if k.endswith(PLAIN)}
+           for loc, e in numbers.items()}
+for row, prefix in [("codes", "cur/s/"), ("narrowCodes", "cur/n/")]:
+    symbols = {loc: {k[6:]: v for k, v in e.items() if k.startswith(prefix)} for loc, e in numbers.items()}
+    for loc, own in symbols.items():
+        above, tag = set(), parent(loc)
+        while tag is not None:
+            above |= {code for code, v in symbols.get(tag, {}).items() if v != code}
+            tag = parent(tag)
+        percent[loc][row] = " ".join(sorted(c for c in above if own.get(c, c) == c))
+emit("percent.txt", percent)
 
 # ------------------------------------------------------------------ units
 units = {}
@@ -287,14 +301,27 @@ for loc in intervals:
         "calendars"]["gregorian"]["dateFormats"]
     for length in ["full", "long", "medium", "short"]:
         intervals[loc][f"dateFormat/{length}"] = check(gregorian[length])
-# `available/<skeleton>`: the Gregorian availableFormats of a weekday with a time, which ICU's
-# pattern generator matches for `{weekday, hour, minute}` (de `E, HH:mm`, ja `H:mm (E)`) where
-# ICU4X joins a weekday and a time with the date-time glue.
+# What ICU's pattern generator reads for a component format, and `dateStyle` beside `timeStyle`:
+# `glue/atTime/<length>` joins a date with one time (de `{1} 'um' {0}`), `available/<skeleton>` are the
+# Gregorian availableFormats of the fields a DateTimeFormat has, `append/<field>` adds a field that no
+# pattern has beside the others (`{0} ('month': {1})`), and `timeFormat/<length>` are candidates like
+# the date styles, read before all others.
+APPEND = {"Day": "day", "Day-Of-Week": "weekday", "Era": "era", "Minute": "minute",
+          "Month": "month", "Second": "second", "Timezone": "zone", "Year": "year"}
 for loc in intervals:
-    available = calendar_dtf("cldr-dates-full", loc, "gregorian")["availableFormats"]
-    for skeleton in ["Ehm", "EHm", "Ehms", "EHms", "Bh", "Bhm", "Bhms"]:
-        if skeleton in available:
-            intervals[loc][f"available/{skeleton}"] = check(available[skeleton])
+    gregorian = load("cldr-dates-full", "main", loc, "ca-gregorian.json")["main"][loc]["dates"][
+        "calendars"]["gregorian"]
+    for length in ["full", "long", "medium", "short"]:
+        intervals[loc][f"glue/atTime/{length}"] = check(gregorian["dateTimeFormats-atTime"]["standard"][length])
+        intervals[loc][f"timeFormat/{length}"] = check(gregorian["timeFormats"][length])
+    for skeleton, pattern in gregorian["dateTimeFormats"]["availableFormats"].items():
+        if not set(skeleton) & set("QWw") and "-" not in skeleton:
+            intervals[loc][f"available/{skeleton}"] = check(pattern)
+    for field, name in APPEND.items():
+        text = fields[loc][f"name/long/{name}"]
+        assert "'" not in text or "''" not in text, text
+        intervals[loc][f"append/{name}"] = check(
+            gregorian["dateTimeFormats"]["appendItems"][field].replace("{2}", "'" + text.replace("'", "''") + "'"))
 # `dayPeriod/<width>/<period>`: the format-context flexible day periods and noon that a `dayPeriod`
 # option writes (CLDR `B`, ICU4X has no data for them). am/pm come from ICU4X, and ICU writes no
 # midnight. `root` `dayPeriodRules/<tag>` lists a rule set's periods as `period U+001F from-before`

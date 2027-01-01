@@ -1,8 +1,7 @@
 //! Node's `util.inspect` layout of an array body and of a string value:
 //! `groupArrayElements`, the array arm of `reduceToSingleString` with
 //! `isBelowBreakLength`, and the long-string split of `formatPrimitive`
-//! (node `lib/internal/util/inspect.js`, default options: `breakLength` 80,
-//! `compact` 3).
+//! (node `lib/internal/util/inspect.js`, with `compact` 3).
 //!
 //! Perry's formatters build a nested value's text with its continuation
 //! lines indented relative to the value itself and let each enclosing
@@ -11,8 +10,13 @@
 //! with the indentation it will be printed with added back (`node_len`), so
 //! the decisions are node's.
 
+use super::colors::{styled, uncoloured};
+use super::settings::is_too_wide;
+use crate::object_value_doors::object_door;
+use std::borrow::Cow;
+
 /// node `inspectDefaultOptions.breakLength`.
-pub(crate) const BREAK_LENGTH: usize = 80;
+pub(crate) const BREAK_LENGTH: f64 = 80.0;
 /// node `inspectDefaultOptions.compact`.
 const COMPACT: usize = 3;
 /// node `kMinLineLength`: shorter strings are never split.
@@ -26,7 +30,10 @@ pub(crate) fn indentation_for_depth(depth: usize) -> usize {
     depth * 2
 }
 
-fn utf16_len(s: &str) -> usize {
+pub(super) fn utf16_len(s: &str) -> usize {
+    if s.is_ascii() {
+        return s.len();
+    }
     s.chars().map(char::len_utf16).sum()
 }
 
@@ -40,23 +47,22 @@ fn string_width(s: &str) -> usize {
 /// The `.length` node sees for an entry whose continuation lines will be
 /// printed `child_indent` columns further right than they are in `text`.
 fn node_len(text: &str, child_indent: usize) -> usize {
-    utf16_len(text) + text.matches('\n').count() * child_indent
+    utf16_len(&uncoloured(text)) + text.matches('\n').count() * child_indent
 }
 
 fn node_width(text: &str, child_indent: usize) -> usize {
-    string_width(text) + text.matches('\n').count() * child_indent
+    string_width(&uncoloured(text)) + text.matches('\n').count() * child_indent
 }
 
 /// node `isBelowBreakLength` with `base === ''`.
 fn is_below_break_length(output: &[String], start: usize, child_indent: usize) -> bool {
-    let break_length = super::inspect_settings().break_length;
     let mut total = output.len() + start;
-    if total + output.len() > break_length {
+    if is_too_wide(total + output.len()) {
         return false;
     }
     for text in output {
         total += node_len(text, child_indent);
-        if total > break_length {
+        if is_too_wide(total) {
             return false;
         }
     }
@@ -72,26 +78,36 @@ fn group_array_elements(
     indentation: usize,
     pad_start: bool,
 ) -> Option<Vec<String>> {
-    let break_length = super::inspect_settings().break_length;
+    let break_length = super::settings::break_length();
+    if break_length.is_nan() {
+        return None;
+    }
     let child_indent = indentation + 2;
+    // The entry past `maxArrayLength`, "... n more items", keeps its own line.
+    let (output, more, entry_count) = match output.split_last() {
+        Some((more, shown)) if super::settings::max_array_length() < output.len() as f64 => {
+            (shown, Some(more), output.len())
+        }
+        _ => (output, None, output.len()),
+    };
     let data_len: Vec<usize> = output.iter().map(|t| node_width(t, child_indent)).collect();
     let total_length: usize = data_len.iter().map(|len| len + SEPARATOR_SPACE).sum();
     let max_length = data_len.iter().copied().max().unwrap_or(0);
     let actual_max = max_length + SEPARATOR_SPACE;
     // At least three entries fit next to each other, and no entry is longer
     // than a fifth of all of them together.
-    if !(actual_max * 3 + indentation < break_length
+    if !(((actual_max * 3 + indentation) as f64) < break_length
         && (total_length as f64 / actual_max as f64 > 5.0 || max_length <= 6))
     {
         return None;
     }
     let approx_char_heights = 2.5_f64;
-    let average_bias = (actual_max as f64 - total_length as f64 / output.len() as f64).sqrt();
+    let average_bias = (actual_max as f64 - total_length as f64 / entry_count as f64).sqrt();
     let biased_max = (actual_max as f64 - 3.0 - average_bias).max(1.0);
     let columns = [
         ((approx_char_heights * biased_max * output.len() as f64).sqrt() / biased_max).round()
             as usize,
-        (break_length - indentation) / actual_max,
+        (break_length as usize - indentation) / actual_max,
         COMPACT * 4,
         15,
     ]
@@ -142,6 +158,7 @@ fn group_array_elements(
         }
         rows.push(row);
     }
+    rows.extend(more.cloned());
     Some(rows)
 }
 
@@ -170,7 +187,14 @@ pub(crate) fn reduce_array_entries(
     pad_start: bool,
     compact: bool,
 ) -> String {
-    array_body(entries, depth, pad_start, compact, 0, 0)
+    array_body(entries, depth, pad_start, compact, 0)
+}
+
+/// A view that lies below the depth shown is only named. Not part of
+/// `format_view`, of which there is one per element kind.
+#[inline(never)]
+fn view_past_depth(name: &str, len: usize, depth: usize) -> Option<String> {
+    (len > 0 && super::past_depth(depth)).then(|| super::special(format!("[{name}]")))
 }
 
 pub(crate) fn format_view(
@@ -180,10 +204,13 @@ pub(crate) fn format_view(
     depth: usize,
     element: impl Fn(usize) -> String,
 ) -> String {
+    if let Some(named) = view_past_depth(name, len, depth) {
+        return named;
+    }
     let mut prefix = format!("{name}({len}) ");
-    let max = super::inspect_settings().max_array_length;
-    let shown = len.min(max.unwrap_or(100));
+    let (shown, rest) = super::settings::shown_items(len);
     let mut entries: Vec<_> = (0..shown).map(element).collect();
+    entries.extend(super::value_repr::more_items_label(rest));
     // A data tag changes inspection, never the underlying element kind.
     let key = crate::symbol::well_known_symbol_if_cached("toStringTag") as usize;
     if key != 0
@@ -192,20 +219,30 @@ pub(crate) fn format_view(
     {
         if crate::symbol::symbol_property_is_enumerable(owner, key) {
             entries.push(format!(
-                "Symbol(Symbol.toStringTag): {}",
-                quote_inspect_string(&tag)
+                "{}: {}",
+                styled("Symbol(Symbol.toStringTag)", "symbol"),
+                styled(quote_inspect_string(&tag), "string")
             ));
         } else if !tag.is_empty() && tag != name {
             prefix.push_str(&format!("[{tag}] "));
         }
     }
+    let flavour = if name.starts_with("Big") {
+        "bigint"
+    } else {
+        "number"
+    };
+    for entry in entries.iter_mut().take(shown) {
+        *entry = styled(std::mem::take(entry), flavour);
+    }
+    // As Node, which aligns the columns by the value at each entry's index.
+    let pad_start = entries.len() <= len;
     let body = array_body(
         entries,
         depth,
-        true,
+        pad_start,
         super::inspect_settings().compact,
         utf16_len(&prefix),
-        len - shown,
     );
     prefix + &body
 }
@@ -216,7 +253,6 @@ fn array_body(
     pad_start: bool,
     compact: bool,
     prefix: usize,
-    omitted: usize,
 ) -> String {
     if entries.is_empty() {
         return "[]".to_string();
@@ -224,6 +260,17 @@ fn array_body(
     let indentation = indentation_for_depth(depth);
     let entry_count = entries.len();
     let mut output = entries;
+    if super::inspect_settings().is_compact_true {
+        // Beside a bare bracket a single entry stays, however wide.
+        let is_beside_bracket = output.len() == 1 && prefix == 0;
+        let fits = (is_beside_bracket || is_below_break_length(&output, 0, indentation + 2))
+            && !output.iter().any(|entry| entry.contains('\n'));
+        return if fits {
+            format!("[ {} ]", output.join(", "))
+        } else {
+            one_entry_per_line(&output)
+        };
+    }
     if compact
         && entry_count > 6
         && let Some(grouped) = group_array_elements(&output, indentation, pad_start)
@@ -231,7 +278,6 @@ fn array_body(
         output = grouped;
     }
     let grouped = output.len() < entry_count;
-    output.extend(super::value_repr::more_items_label(omitted));
     if compact && !grouped {
         // `[`.length + 10, node's allowance for what else shares the line.
         let start = output.len() + indentation + prefix + 1 + 10;
@@ -248,18 +294,37 @@ fn array_body(
 /// node `strEscape` + `addQuotes`: single quotes unless the text holds one;
 /// then double quotes, or backticks when it also holds a double quote.
 pub(crate) fn quote_inspect_string(s: &str) -> String {
+    quote_inspect(s.as_bytes(), s.chars().map(u32::from))
+}
+
+/// [`quote_inspect_string`] over a WTF-8 payload: a lone surrogate is
+/// escaped as `\udXXX`, as node's `strEscape` does (#17149).
+pub(crate) fn quote_inspect_wtf8(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => quote_inspect_string(text),
+        Err(_) => quote_inspect(
+            bytes,
+            crate::string::wtf8::Wtf8Str::from_wtf8_bytes(bytes).code_points(),
+        ),
+    }
+}
+
+fn quote_inspect(bytes: &[u8], codes: impl Iterator<Item = u32>) -> String {
     let mut quote = '\'';
-    if s.contains('\'') {
-        if !s.contains('"') {
+    if bytes.contains(&b'\'') {
+        if !bytes.contains(&b'"') {
             quote = '"';
-        } else if !s.contains('`') && !s.contains("${") {
+        } else if !bytes.contains(&b'`') && !bytes.windows(2).any(|w| w == b"${") {
             quote = '`';
         }
     }
-    let mut out = String::with_capacity(s.len() + 2);
+    let mut out = String::with_capacity(bytes.len() + 2);
     out.push(quote);
-    for c in s.chars() {
-        let code = c as u32;
+    for code in codes {
+        let Some(c) = char::from_u32(code) else {
+            out.push_str(&format!("\\u{code:x}"));
+            continue;
+        };
         match c {
             '\'' if quote == '\'' => out.push_str("\\'"),
             '\\' => out.push_str("\\\\"),
@@ -281,22 +346,86 @@ pub(crate) fn quote_inspect_string(s: &str) -> String {
 /// A string as an inspected value at nesting `depth` (node `formatPrimitive`):
 /// a string longer than 16 that does not fit the line is printed as one
 /// quoted piece per source line, joined with ` +`.
-pub(crate) fn inspect_string_value(s: &str, depth: usize) -> String {
-    let break_length = super::inspect_settings().break_length;
-    inspect_string_pieces(s, depth, break_length as f64).join(STRING_PIECE_SEPARATOR)
+pub(crate) fn inspect_wtf8_value(bytes: &[u8], depth: usize) -> String {
+    inspect_wtf8_with(bytes, depth, super::settings::break_length(), |piece| {
+        styled(piece, "string")
+    })
+}
+
+/// [`inspect_wtf8_value`] with the settings of its caller.
+pub(super) fn inspect_wtf8_with(
+    bytes: &[u8],
+    depth: usize,
+    break_length: f64,
+    style: impl Fn(String) -> String,
+) -> String {
+    let (bytes, more) = shown_text(bytes);
+    let pieces = inspect_wtf8_pieces(&bytes, depth, break_length);
+    let styled: Vec<String> = pieces.into_iter().map(style).collect();
+    styled.join(STRING_PIECE_SEPARATOR) + &more
+}
+
+/// `util.inspect(text)`.
+pub(crate) fn inspect_text(bytes: &[u8]) -> String {
+    // The defaults are an object of the program: without objects nothing made it.
+    let _defaults = object_door!(
+        BEGIN_DEFAULT_LENGTHS,
+        super::settings::begin_default_lengths
+    )
+    .and_then(|begin| begin());
+    inspect_wtf8_value(bytes, 0)
+}
+
+/// The part of a string that `maxStringLength` lets through, and Node's words
+/// for the rest. The limit counts UTF-16 units and may split a pair.
+pub(super) fn shown_text(bytes: &[u8]) -> (Cow<'_, [u8]>, String) {
+    let limit = super::settings::max_string_length();
+    // Never more units than bytes; no length is above NaN.
+    if limit.is_nan() || bytes.len() as f64 <= limit {
+        return (Cow::Borrowed(bytes), String::new());
+    }
+    let units = crate::punycode::decode_wtf8_to_utf16_units(bytes);
+    let len = units.len() as f64;
+    if len <= limit {
+        return (Cow::Borrowed(bytes), String::new());
+    }
+    // As `slice(0, limit)`: a negative limit counts from the end.
+    let end = if limit < 0.0 {
+        len + limit.trunc()
+    } else {
+        limit
+    };
+    let mut shown = Vec::new();
+    crate::string::wtf8::push_wtf8(&mut shown, &units[..end.max(0.0) as usize]);
+    let rest = len - limit;
+    let characters = if rest > 1.0 {
+        "characters"
+    } else {
+        "character"
+    };
+    let rest = super::value_repr::count_text(rest);
+    (Cow::Owned(shown), format!("... {rest} more {characters}"))
 }
 
 pub(super) const STRING_PIECE_SEPARATOR: &str = " +\n  ";
 
-/// The quoted pieces of [`inspect_string_value`] under a given `breakLength`;
+/// The quoted pieces of [`inspect_wtf8_value`] under a given `breakLength`;
 /// node styles each one on its own.
 pub(super) fn inspect_string_pieces(s: &str, depth: usize, break_length: f64) -> Vec<String> {
-    let len = utf16_len(s);
+    inspect_wtf8_pieces(s.as_bytes(), depth, break_length)
+}
+
+fn inspect_wtf8_pieces(bytes: &[u8], depth: usize, break_length: f64) -> Vec<String> {
+    // A lone surrogate is one UTF-16 unit, as the U+FFFD in its place is.
+    let len = utf16_len(&crate::util_usv::printable_text(bytes));
     let indentation = indentation_for_depth(depth);
     if len > MIN_LINE_LENGTH && (len + indentation + 4) as f64 > break_length {
-        return s.split_inclusive('\n').map(quote_inspect_string).collect();
+        return bytes
+            .split_inclusive(|b| *b == b'\n')
+            .map(quote_inspect_wtf8)
+            .collect();
     }
-    vec![quote_inspect_string(s)]
+    vec![quote_inspect_wtf8(bytes)]
 }
 
 #[cfg(test)]
@@ -365,21 +494,41 @@ mod tests {
         );
     }
 
+    /// The limit counts UTF-16 units, not bytes, and may split a pair.
+    #[test]
+    fn a_string_shows_as_much_as_the_limit_lets_through() {
+        use crate::builtins::formatting::{InspectSettings, InspectSettingsGuard};
+        let shown = |text: &str, limit| {
+            let _settings = InspectSettingsGuard::new(InspectSettings {
+                max_string_length: Some(limit),
+                ..InspectSettings::DEFAULT
+            });
+            inspect_wtf8_value(text.as_bytes(), 0)
+        };
+        assert_eq!(shown("éé", 2.0), "'éé'");
+        assert_eq!(shown("ééé", 2.0), "'éé'... 1 more character");
+        assert_eq!(shown("a😀b", 2.0), "'a\\ud83d'... 2 more characters");
+        assert_eq!(shown("abcd", -1.0), "'abc'... 5 more characters");
+        assert_eq!(shown("abcd", f64::NAN), "'abcd'");
+    }
+
     #[test]
     fn quotes_follow_node() {
         assert_eq!(quote_inspect_string("a"), "'a'");
         assert_eq!(quote_inspect_string("it's"), "\"it's\"");
         assert_eq!(quote_inspect_string("it's \"x\""), "`it's \"x\"`");
         assert_eq!(quote_inspect_string("a\nb\u{1}"), "'a\\nb\\x01'");
+        assert_eq!(quote_inspect_wtf8(b"\xED\xA0\x80a"), "'\\ud800a'");
+        assert_eq!(quote_inspect_wtf8(b"x\xED\xB0\x80'"), "\"x\\udc00'\"");
     }
 
     #[test]
     fn long_multi_line_strings_split_after_each_newline() {
         let s = format!("{}\n{}", "x".repeat(50), "y".repeat(40));
         assert_eq!(
-            inspect_string_value(&s, 1),
+            inspect_wtf8_value(s.as_bytes(), 1),
             format!("'{}\\n' +\n  '{}'", "x".repeat(50), "y".repeat(40))
         );
-        assert_eq!(inspect_string_value("short\nline", 1), "'short\\nline'");
+        assert_eq!(inspect_wtf8_value(b"short\nline", 1), "'short\\nline'");
     }
 }

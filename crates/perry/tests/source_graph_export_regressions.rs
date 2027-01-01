@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
 
-#[path = "support/gc_verify.rs"]
-mod gc_verify;
+#[path = "support/gc_stress.rs"]
+mod gc_stress;
 
 #[path = "source_graph_export_regressions/issue_10153.rs"]
 mod issue_10153;
@@ -21,7 +21,8 @@ const GC_ENV_OVERRIDES: &[&str] = &[
     "PERRY_GC_SCAVENGE_NURSERY_MB",
     "PERRY_GC_MOVING_SAFEPOINT",
     "PERRY_GC_MOVING_LOOP_POLLS",
-    "PERRY_GC_FORCE_EVACUATE",
+    "PHEAP_STRESS",
+    "PHEAP_POISON",
     "PERRY_CONSERVATIVE_STACK_SCAN",
     "PERRY_WRITE_BARRIERS",
     "PERRY_GC_INCREMENTAL",
@@ -49,11 +50,7 @@ fn target_debug_dir() -> PathBuf {
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace_root().join("target"));
-    if cfg!(windows) {
-        target.join("x86_64-pc-windows-msvc").join("debug")
-    } else {
-        target.join("debug")
-    }
+    target.join("debug")
 }
 
 fn ensure_runtime_archive() {
@@ -64,13 +61,11 @@ fn ensure_runtime_archive() {
         command
             .current_dir(workspace_root())
             .arg("build")
+            .arg("--profile=dev")
             .arg("-p")
             .arg("perry-runtime-static")
             .arg("-p")
             .arg("perry-stdlib-static");
-        if cfg!(windows) {
-            command.arg("--target").arg("x86_64-pc-windows-msvc");
-        }
         let build = command
             .output()
             .expect("run cargo build of static runtime archives");
@@ -199,7 +194,6 @@ fn compile_and_run_with_all_llvm_trace(dir: &Path, entry: &str) -> (String, Stri
     let output = dir.join("main_bin");
     let compile = Command::new(perry_bin())
         .current_dir(dir)
-        .envs(gc_verify::COMPILE_ENV)
         .arg("compile")
         .arg(entry)
         .arg("--no-cache")
@@ -364,24 +358,26 @@ fn cross_module_arrow_callback_dispatch_is_resolved_once_and_fails_closed() {
             && line.contains("i32 1, ptr @")),
         "the arrow's info must name its trusted body with the exact one-box capture layout"
     );
+    // `invocations` is initialized before the arrow exists and only ever holds
+    // a Number: its cell has no dead zone to test and needs no barrier. The
+    // arms for a cell that does are checked in `trusted_box_callback_tests`.
     let trusted_callback =
-        llvm_function_body_containing(&all_ir, "$trusted_boxes", "trusted_box.tdz");
+        llvm_function_body_containing(&all_ir, "$trusted_boxes", "@js_array_constructor_single(");
+    let cell_store = trusted_callback
+        .lines()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|pair| pair[0].contains("fadd double") && pair[1].contains("store double"));
     assert!(
-        trusted_callback.contains("getelementptr i8, ptr")
-            && trusted_callback.contains(", i64 16")
-            && trusted_callback.contains("inttoptr i64")
-            && trusted_callback.contains("load i64, ptr")
-            && trusted_callback.contains("store i64")
-            && trusted_callback.contains("call i64 @js_box_get_bits_trusted(")
-            && trusted_callback.contains("capture_set.barrier.")
-            && !trusted_callback.contains("call void @js_write_barrier("),
-        "the private body must inline normal trusted-box access and retain its cold fallback:\n{trusted_callback}"
+        cell_store,
+        "the private body must count in the captured cell itself:\n{trusted_callback}"
     );
     assert!(
         !trusted_callback.contains("@js_closure_get_capture_bits(")
-            && !trusted_callback.contains("@js_box_get_bits(")
-            && !trusted_callback.contains("@js_box_set_bits("),
-        "the private body must not reintroduce generic or superseded trusted-box access:\n{trusted_callback}"
+            && !trusted_callback.contains("@js_box_")
+            && !trusted_callback.contains("trusted_box.tdz")
+            && !trusted_callback.contains("call void @js_write_barrier("),
+        "the private body must reach the cell without a call:\n{trusted_callback}"
     );
 
     let mut forced_command = Command::new(dir.path().join("main_bin"));
@@ -390,8 +386,7 @@ fn cross_module_arrow_callback_dispatch_is_resolved_once_and_fails_closed() {
     let forced = forced_command
         .env("PERRY_GC_SCAVENGE", "1")
         .env("PERRY_GC_SCAVENGE_NURSERY_MB", "1")
-        .env("PERRY_GC_FORCE_EVACUATE", "1")
-        .envs(gc_verify::RUN_ENV)
+        .envs(gc_stress::ENV)
         .env("PERRY_GC_INCREMENTAL", "0")
         .output()
         .expect("run compiled binary with forced evacuation");
@@ -402,7 +397,7 @@ fn cross_module_arrow_callback_dispatch_is_resolved_once_and_fails_closed() {
         String::from_utf8_lossy(&forced.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&forced.stdout), "1584\n32\n42\n");
-    gc_verify::assert_output_verified(&forced, "forced evacuation");
+    gc_stress::assert_output_ran(&forced, "forced evacuation");
 }
 
 #[test]
@@ -519,7 +514,7 @@ fn whole_type_only_import_does_not_wrap_same_named_runtime_builtin() {
 }
 
 #[test]
-fn type_only_class_import_retains_guarded_readonly_set_field_metadata() {
+fn type_only_class_import_retains_readonly_set_field_metadata() {
     let dir = tempfile::tempdir().expect("tempdir");
     write(
         dir.path(),
@@ -549,12 +544,15 @@ fn type_only_class_import_retains_guarded_readonly_set_field_metadata() {
 
     let (stdout, entry_ir) = compile_and_run_with_llvm_trace(dir.path(), "main.ts");
     assert_eq!(stdout, "true false\n");
+    // The program's only store into the field is a `Set`, which the metadata
+    // carries to the reader: no guard of `js_readonly_set_has` is left.
     assert!(
-        entry_ir.contains("call double @js_readonly_set_has("),
-        "type-only class imports must retain field metadata for guarded collection dispatch:\n{entry_ir}"
+        entry_ir.contains("call i32 @js_set_has("),
+        "type-only class imports must retain field metadata for direct collection dispatch:\n{entry_ir}"
     );
     assert!(
-        !entry_ir.contains("call double @js_typed_feedback_native_call_method_by_id("),
+        !entry_ir.contains("call double @js_readonly_set_has(")
+            && !entry_ir.contains("call double @js_typed_feedback_native_call_method_by_id("),
         "the imported ReadonlySet field should not fall through generic native dispatch:\n{entry_ir}"
     );
 }

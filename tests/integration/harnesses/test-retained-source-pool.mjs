@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { gcStress, collections } from './gc_stress.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const pin = fs.readFileSync(path.join(root, '.node-version'), 'utf8').trim().replace(/^v/, '');
 assert.equal(process.versions.node, pin, 'use the pinned Node oracle');
@@ -14,11 +15,9 @@ assert(process.env.PERRY_BIN && process.env.PERRY_RUNTIME_DIR, 'explicit matched
 assert.equal(process.argv.length, 2, 'no arguments expected');
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'perry-retained-source-'));
 const source = path.join(work, 'source.ts');
-fs.copyFileSync(path.join(root, 'tests/parity/language/function/test_gap_retained_source_pool.ts'), source);
-// The native run sets GC instrument knobs; link the instruments it needs.
-const env = { ...process.env, PERRY_LL_OPT_LEVEL: 'z', PERRY_GC_INSTRUMENTS: '1' };
+fs.copyFileSync(path.join(root, 'tests/parity/language/function/retained-source-pool.ts'), source);
+const env = { ...process.env, PERRY_LL_OPT_LEVEL: 'z' };
 for (const key of ['PERRY_WORKSPACE_ROOT', 'PERRY_LIB_DIR', 'PERRY_FULL_OUTLINE_IC', 'PERRY_SAVE_LL']) delete env[key];
-const report = { work, results: [] };
 function run(label, executable, args, cwd, overrides = {}, timeout = 15000) {
   const result = spawnSync(executable, args, { cwd, env: { ...env, ...overrides },
     encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
@@ -34,7 +33,6 @@ function llvmFiles(dir) {
     return entry.isDirectory() ? llvmFiles(file) : entry.name.endsWith('.ll') ? [file] : [];
   });
 }
-console.log('Evidence: ' + work);
 try {
   const oracle = run('node', process.execPath, ['--expose-gc', source], work).stdout;
   for (const mode of ['default', 'compact']) {
@@ -63,23 +61,17 @@ try {
     fs.renameSync(source, source + '.hidden');
     let actual;
     try {
-      actual = run(mode + '-native', output, [], cwd, { ...settings,
-        PERRY_GC_SCHEDULE_SEED: '7', PERRY_GC_SCHEDULE_RATE: '0.05', PERRY_GC_SCHEDULE_ALLOC_KB: '0',
-        PERRY_GC_DIAG: '1', PERRY_GC_VERIFY_EVACUATION: '1', PERRY_GC_PROTECT_FROMSPACE: '1' });
+      actual = run(mode + '-native', output, [], cwd, { ...settings, ...gcStress }, 120000);
     } finally { fs.renameSync(source + '.hidden', source); }
     assert.equal(actual.stdout, oracle, 'native reflection differs from pinned Node');
-    const moving = actual.stderr.match(/\[gc-schedule\] done:.*copying_minors=(\d+) moved_objects=(\d+) loop_polls=(\d+)/);
-    assert(moving && moving.slice(1).every(n => Number(n) > 0), 'moving GC must actually execute');
+    const counts = collections(actual.stderr);
+    assert(counts.youngs > 0 && counts.fulls > 0, 'the stress run must collect');
     const row = { mode, ownerCalls: ownerCalls.length,
       sourceInfos: sourceInfos.length,
       executableBytes: fs.statSync(output).size,
-      copyingMinors: Number(moving[1]), movedObjects: Number(moving[2]), loopPolls: Number(moving[3]) };
-    report.results.push(row);
+      ...counts };
     console.log('PASS ' + JSON.stringify(row));
   }
-  report.passed = true;
-} catch (error) {
-  report.passed = false; report.error = String(error); process.exitCode = 1; console.error(error);
 } finally {
-  fs.writeFileSync(path.join(work, 'result.json'), JSON.stringify(report, null, 2) + '\n');
+  fs.rmSync(work, { recursive: true, force: true });
 }

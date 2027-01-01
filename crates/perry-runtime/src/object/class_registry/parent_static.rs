@@ -1,5 +1,6 @@
 use super::*;
-use crate::{object::object_ops::throw_object_type_error, JSValue};
+use crate::object::native_module::MethodBody;
+use crate::{JSValue, object::object_ops::throw_object_type_error};
 use std::collections::HashMap;
 
 /// Register a class with its parent class ID in the global registry
@@ -85,7 +86,7 @@ pub(crate) fn dynamic_value_class_id(value: f64) -> u32 {
         let ptr = crate::value::js_nanbox_get_pointer(value) as *const ObjectHeader;
         // Ordinary functions carry no class identity. Their evaluated
         // heritage and actual prototype edges already preserve inheritance.
-        js_object_get_class_id(ptr)
+        crate::object::object_member_class_id(ptr)
     } else {
         0
     }
@@ -106,18 +107,27 @@ pub(crate) fn dynamic_value_class_id(value: f64) -> u32 {
 ///   2. POINTER-tagged Object instance (the value a `make<T>(...)`
 ///      factory might return when it constructs and returns an
 ///      object) — read `class_id` from the ObjectHeader.
-/// Anything else (closures, primitives, null/undefined) is a no-op:
-/// the class stays parentless.
-/// Self-registration (`parent_cid == class_id`) is rejected so a
-/// recursive helper that returns its receiver can't create a cycle — and the
-/// VALUE stash below applies the same rejection (`is_self_heritage_value`).
+///      Anything else (closures, primitives, null/undefined) is a no-op:
+///      the class stays parentless.
+///      Self-registration (`parent_cid == class_id`) is rejected so a
+///      recursive helper that returns its receiver can't create a cycle — and the
+///      VALUE stash below applies the same rejection (`is_self_heritage_value`).
 #[unsafe(no_mangle)]
 pub extern "C" fn js_register_class_parent_dynamic(class_id: u32, parent_value: f64) {
+    // A re-entered body can evaluate the declaration before its first
+    // evaluation does: a prototype built then links to that call's parent.
+    let stale_link = !super::super::class_value::class_value_is_first_evaluation(class_id)
+        && stashed_dynamic_parent_value(class_id)
+            .is_some_and(|parent| parent.to_bits() != parent_value.to_bits())
+        && !class_decl_prototype_object(class_id).is_null();
     register_class_parent_dynamic(class_id, parent_value, true);
     // ClassDefinitionEvaluation fixes the instance prototype edge now,
     // before a later assignment can replace the superclass's prototype.
     // Store that edge on the existing prototype object, not a second table.
     class_decl_prototype_value(class_id);
+    if stale_link {
+        super::state::relink_decl_prototype(class_id);
+    }
 }
 
 /// ClassDefinitionEvaluation of `class C extends N` (N a global name the
@@ -301,9 +311,8 @@ pub(crate) fn register_class_parent_dynamic(
             // EventEmitter parent edge (`new X() instanceof EventEmitter`).
             //
             // #10798: `Stream` gets its OWN hop in the chain — the reserved id
-            // `instanceof/static_dispatch.rs` already uses to NAME 0xFFFF0070
-            // as "Stream" — rather than collapsing straight onto EventEmitter's
-            // id. `js_instanceof` walks the full class-id chain
+            // `instanceof/static_dispatch.rs` names "Stream" — rather than
+            // collapsing straight onto EventEmitter's id. `js_instanceof` walks the full class-id chain
             // (`subclass_of_builtin_reaches` / `class_chain_reaches`), so
             // registering `class_id -> CLASS_ID_STREAM -> CLASS_ID_EVENT_EMITTER`
             // keeps `instanceof EventEmitter` true transitively while making
@@ -317,7 +326,7 @@ pub(crate) fn register_class_parent_dynamic(
             match method.as_str() {
                 "EventEmitter" => edge(0xFFFF0076),
                 "Stream" => {
-                    const CLASS_ID_STREAM: u32 = 0xFFFF0070;
+                    const CLASS_ID_STREAM: u32 = crate::native_class_ids::STREAM_CLASS_ID;
                     const CLASS_ID_EVENT_EMITTER: u32 = 0xFFFF0076;
                     register_class(CLASS_ID_STREAM, CLASS_ID_EVENT_EMITTER);
                     edge(CLASS_ID_STREAM);
@@ -388,7 +397,8 @@ pub(crate) fn register_class_parent_dynamic(
     // the template's static parent stays the first evaluation's.
     if publish_template && tag == POINTER_TAG {
         let ptr = crate::value::js_nanbox_get_pointer(parent_value) as *mut ObjectHeader;
-        if !ptr.is_null() && js_object_get_class_id(ptr as *const ObjectHeader) != 0 {
+        if !ptr.is_null() && crate::object::object_member_class_id(ptr as *const ObjectHeader) != 0
+        {
             class_prototype_object_root_store(class_id, ptr);
         } else if !ptr.is_null() && crate::closure::is_closure_ptr(ptr as usize) {
             // #36 / #321: the parent is a plain FUNCTION value (closure), e.g.
@@ -474,6 +484,21 @@ pub(crate) unsafe fn class_object_define_members(
 /// statics on a class object.
 pub(crate) fn class_object_pinned_parent(obj: *const crate::object::ObjectHeader) -> Option<f64> {
     class_object_own_field_bytes(obj, CLASS_OBJECT_PARENT_KEY.as_bytes())
+}
+
+/// The `[[Prototype]]` a class object was created with: the class its
+/// evaluation extends, else `%Function.prototype%` (ECMA-262 15.7.14 step 8:
+/// a class without heritage, and one that extends `null`, is a function
+/// object of the realm). A later `Object.setPrototypeOf` is not asked here.
+pub(crate) fn class_object_birth_prototype(obj: *const crate::object::ObjectHeader) -> f64 {
+    class_object_pinned_parent(obj)
+        .filter(|parent| {
+            !matches!(
+                parent.to_bits(),
+                crate::value::TAG_NULL | crate::value::TAG_UNDEFINED
+            )
+        })
+        .unwrap_or_else(|| crate::object::class_value::base_function_prototype(Some(obj as usize)))
 }
 
 /// OWN-ONLY field read on a class object: scans the keys array directly and
@@ -687,8 +712,8 @@ pub(crate) unsafe fn is_class_object_with_header(
 /// `ptr` is a live `GC_TYPE_OBJECT` cell that has not been forwarded.
 #[inline(always)]
 unsafe fn object_shape_kind_is_class(ptr: *const u8) -> bool {
-    crate::object::shapes::object_shape_descriptor(ptr.cast())
-        .is_some_and(|shape| shape.object_kind == crate::object::shapes::ShapeObjectKind::Class)
+    crate::object::shapes::object_shape_record(ptr.cast())
+        .is_some_and(|shape| shape.kind_is(crate::object::shapes::ShapeObjectKind::Class))
 }
 
 /// #1789: f64-value form of [`is_class_object_ptr`] — true only for a
@@ -702,7 +727,7 @@ pub fn is_class_object_value(value: f64) -> bool {
 /// in `CLASS_STATIC_METHODS`, keyed by the (template) class_id. Emitted by
 /// codegen at module init alongside the instance-method vtable registration.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_register_class_static_method(
+pub(crate) unsafe extern "C" fn js_register_class_static_method(
     class_id: i64,
     name_ptr: *const u8,
     name_len: i64,
@@ -809,14 +834,28 @@ fn property_key_bytes(property_key: f64) -> Option<Vec<u8>> {
     }
 }
 
+/// Does the class body define static `name` by a literal key after the
+/// evaluated member `definition_order`? The class was born with its literal
+/// members, so that later definition is already in place. Only literal static
+/// members have a recorded order: evaluated names differ per evaluation.
+fn literal_static_follows(class_id: u32, name: &[u8], definition_order: u32) -> bool {
+    let orders = super::state::CLASS_STRING_MEMBER_ORDERS.read().ok();
+    super::registration::class_string_member_order(
+        orders.as_ref().and_then(|guard| guard.as_ref()),
+        class_id,
+        true,
+        name,
+    )
+    .is_some_and(|order| order != u32::MAX && order > definition_order)
+}
+
 /// Register a computed-key ClassBody method when the class definition
 /// evaluates its key. A static one with a string key is a ClassBody static
 /// method like any other: `entry` is the `JsFunctionInfo` of its
 /// closure-convention entry (`<body>__clo`), the body of its own function object, whose `name` is the
 /// key.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn js_register_class_computed_method(
+pub(crate) unsafe extern "C" fn js_register_class_computed_method(
     class_id: i64,
     key: f64,
     func_ptr: i64,
@@ -879,11 +918,13 @@ pub unsafe extern "C" fn js_register_class_computed_method(
                     class_id,
                     owner.get_nanbox_f64(),
                     property_key.get_nanbox_f64(),
-                    func_ptr as usize,
-                    param_count as u32,
-                    false,
-                    has_rest != 0,
-                    entry as usize,
+                    MethodBody {
+                        body: func_ptr as usize,
+                        params: param_count as u32,
+                        synthetic: false,
+                        rest: has_rest != 0,
+                        entry: entry as usize,
+                    },
                 );
             }
         }
@@ -893,16 +934,21 @@ pub unsafe extern "C" fn js_register_class_computed_method(
         Some(name) => name,
         None => return,
     };
-    super::registration::record_class_string_member_order(
-        class_id,
-        name.clone(),
-        is_static != 0,
-        definition_order as u32,
-    );
+    if is_static == 0 {
+        super::registration::record_class_string_member_order(
+            class_id,
+            name.clone(),
+            false,
+            definition_order as u32,
+        );
+    }
     if is_static != 0 && name == b"prototype" {
         throw_object_type_error(b"Classes may not have a static property named 'prototype'");
     }
     if is_static != 0 {
+        if literal_static_follows(class_id, &name, definition_order as u32) {
+            return;
+        }
         let scope = crate::gc::RuntimeHandleScope::new();
         let home = if is_class_object_value(owner.get_nanbox_f64()) {
             owner.get_nanbox_f64()
@@ -913,17 +959,24 @@ pub unsafe extern "C" fn js_register_class_computed_method(
         let function = super::super::native_module::class_method_declaration_value(
             home.get_nanbox_f64(),
             &name,
-            func_ptr as usize,
-            param_count as u32,
-            false,
-            has_rest != 0,
-            entry as usize,
+            MethodBody {
+                body: func_ptr as usize,
+                params: param_count as u32,
+                synthetic: false,
+                rest: has_rest != 0,
+                entry: entry as usize,
+            },
             true,
         );
         let function = scope.root_nanbox_f64(function);
         let key = scope.root_nanbox_f64(property_key.get_nanbox_f64());
         // A computed method is an ordinary own property. Its exact key lives
         // on the holder's shape, without a string-keyed dispatch registration.
+        // It replaces an accessor that the class body defined before it.
+        crate::object::descriptor_state::clear_accessor_descriptor_bytes(
+            crate::value::js_nanbox_get_pointer(home.get_nanbox_f64()) as usize,
+            &name,
+        );
         let target = home.get_nanbox_f64();
         let addr = crate::value::js_nanbox_get_pointer(target) as usize;
         if crate::closure::is_closure_ptr(addr) {
@@ -953,7 +1006,6 @@ pub unsafe extern "C" fn js_register_class_computed_method(
         if crate::closure::is_closure_ptr(addr) {
             crate::closure::shape::refresh_closure_shape(addr);
         }
-        crate::object::class_value::note_intrinsic_registration_bytes(class_id, &name);
     } else {
         // The member's declaration carries its body; this evaluation names
         // it, which also installs it when the decl prototype is waiting for
@@ -969,7 +1021,7 @@ pub unsafe extern "C" fn js_register_class_computed_method(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_register_class_computed_accessor(
+pub(crate) unsafe extern "C" fn js_register_class_computed_accessor(
     class_id: i64,
     key: f64,
     getter_ptr: i64,
@@ -1030,12 +1082,14 @@ pub unsafe extern "C" fn js_register_class_computed_accessor(
         return;
     }
     if let Some(name) = property_key_bytes(property_key.get_nanbox_f64()) {
-        super::registration::record_class_string_member_order(
-            class_id,
-            name.clone(),
-            is_static != 0,
-            definition_order as u32,
-        );
+        if is_static == 0 {
+            super::registration::record_class_string_member_order(
+                class_id,
+                name.clone(),
+                false,
+                definition_order as u32,
+            );
+        }
         if is_static != 0 && name == b"prototype" {
             throw_object_type_error(b"Classes may not have a static property named 'prototype'");
         }
@@ -1048,6 +1102,42 @@ pub unsafe extern "C" fn js_register_class_computed_accessor(
                 definition_order,
                 super::declarations::MemberName::Str(name),
                 property_key.get_nanbox_f64(),
+            );
+            return;
+        }
+        // The accessor that the class has now: a method defined in between
+        // replaced the halves before it.
+        let own = if is_class_object_value(owner.get_nanbox_f64()) {
+            let class = crate::value::js_nanbox_get_pointer(owner.get_nanbox_f64()) as usize;
+            crate::object::accessor_pair::own_accessor(class, &name)
+        } else {
+            crate::object::class_value::class_static_own_accessor_bytes(class_id, &name)
+                .map(|(pair, ..)| pair)
+        };
+        let (mut getter_ptr, mut setter_ptr) = (getter_ptr, setter_ptr);
+        if literal_static_follows(class_id, &name, definition_order as u32) {
+            // A literal method replaced this half, a literal accessor takes
+            // the half that it does not define.
+            let Some(own) = own else { return };
+            if own.get != 0 {
+                getter_ptr = 0;
+            }
+            if own.set != 0 {
+                setter_ptr = 0;
+            }
+            if getter_ptr == 0 && setter_ptr == 0 {
+                return;
+            }
+        }
+        if is_class_object_value(owner.get_nanbox_f64()) {
+            // As for a computed method: an own property of this evaluation,
+            // under the name that it computed.
+            let class = crate::value::js_nanbox_get_pointer(owner.get_nanbox_f64());
+            super::install_evaluation_static_accessor(
+                class as *mut ObjectHeader,
+                &name,
+                (getter_ptr as usize, setter_ptr as usize),
+                None,
             );
         } else {
             {
@@ -1062,6 +1152,9 @@ pub unsafe extern "C" fn js_register_class_computed_accessor(
                     .or_default()
                     .entry(name.clone())
                     .or_default();
+                if own.is_none() {
+                    *entry = Default::default();
+                }
                 if getter_ptr != 0 {
                     entry.get = getter_ptr as usize;
                 }
@@ -1074,15 +1167,9 @@ pub unsafe extern "C" fn js_register_class_computed_accessor(
     }
 }
 
-/// Look up a static method by name in `CLASS_STATIC_METHODS`, walking the
-/// class_id parent chain (so a subclass inherits a parent's static method).
 /// Own-only static method lookup (no parent-chain walk) — for
 /// `getOwnPropertyDescriptor(C, name)`, where inherited statics must NOT be
 /// reported as own properties of `C`.
-pub(crate) fn class_has_own_static_method(class_id: u32, name: &str) -> bool {
-    class_has_own_static_method_bytes(class_id, name.as_bytes())
-}
-
 pub(crate) fn class_has_own_static_method_bytes(class_id: u32, name: &[u8]) -> bool {
     CLASS_STATIC_METHODS
         .read()
@@ -1238,21 +1325,21 @@ pub(crate) fn class_method_bind_length_bytes(class_id: u32, name: &[u8]) -> Opti
     // Static methods: prefer the default-aware spec length recorded by codegen
     // (params before the first default/rest), walking the parent chain; fall
     // back to the raw `CLASS_STATIC_METHODS` param_count otherwise.
-    if let Ok(guard) = CLASS_STATIC_METHOD_BIND_LENGTHS.read() {
-        if let Some(map) = guard.as_ref() {
-            let mut cid = class_id;
-            let mut depth = 0usize;
-            while cid != 0 && depth < 32 {
-                if let Some(&len) = map.get(&(cid, name.to_vec())) {
-                    return Some(len);
+    if let Ok(guard) = CLASS_STATIC_METHOD_BIND_LENGTHS.read()
+        && let Some(map) = guard.as_ref()
+    {
+        let mut cid = class_id;
+        let mut depth = 0usize;
+        while cid != 0 && depth < 32 {
+            if let Some(&len) = map.get(&(cid, name.to_vec())) {
+                return Some(len);
+            }
+            match get_parent_class_id(cid) {
+                Some(p) if p != 0 && p != cid => {
+                    cid = p;
+                    depth += 1;
                 }
-                match get_parent_class_id(cid) {
-                    Some(p) if p != 0 && p != cid => {
-                        cid = p;
-                        depth += 1;
-                    }
-                    _ => break,
-                }
+                _ => break,
             }
         }
     }
@@ -1351,18 +1438,49 @@ pub(crate) unsafe fn call_static_method(
     }
 }
 
+/// The `FN_REST_*` flags of the body of `class_id`'s own static method `name`.
+pub(crate) fn own_static_method_rest_flags(class_id: u32, name: &str) -> u32 {
+    class_own_static_method_code(class_id, name).map_or(0, |info| {
+        // SAFETY: a registered static method's code is its immortal info.
+        let flags = unsafe { (*(info as *const crate::closure::JsFunctionInfo)).flags };
+        flags & crate::closure::FN_REST_MASK
+    })
+}
+
+/// Call a static method body with the arrays it declares after its fixed
+/// parameters: `...rest`, a synthetic `arguments`, or both in that order.
+/// `has_rest` is set for each of the three; `rest_flags`
+/// ([`own_static_method_rest_flags`]) tells them apart.
 pub(crate) unsafe fn call_registered_static_method(
     func_ptr: usize,
     args_ptr: *const f64,
     args_len: usize,
     param_count: u32,
     has_rest: bool,
+    rest_flags: u32,
 ) -> f64 {
+    let both = rest_flags & crate::closure::FN_REST_USER_AND_ARGUMENTS != 0;
+    if both || rest_flags & crate::closure::FN_REST_SYNTHETIC_ARGUMENTS != 0 {
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let _buffer = unsafe { scope.hold_buffer(args_ptr, args_len) };
+        let args = scope.root_args_raw(args_ptr, args_len);
+        let fixed = (param_count as usize).saturating_sub(1 + usize::from(both));
+        let values = |from: usize| (from..args.len()).map(|i| args.at(i)).collect::<Vec<f64>>();
+        let rest = both.then(|| {
+            scope.root_nanbox_f64(crate::closure::build_rest_array(&values(fixed), false))
+        });
+        let all = crate::closure::build_rest_array(&values(0), true);
+        let mut buf: crate::gc::HeldValues = (0..fixed).map(|j| args.at(j)).collect();
+        buf.extend(rest.map(|rest| rest.get_nanbox_f64()));
+        buf.push(all);
+        return call_static_method(func_ptr, buf.as_ptr(), buf.len(), param_count);
+    }
     if has_rest {
         // The rest array's allocation can collect: the arguments are rooted
         // first, and the rest and fixed values are read from their roots
         // after it.
         let scope = crate::gc::RuntimeHandleScope::new();
+        let _buffer = unsafe { scope.hold_buffer(args_ptr, args_len) };
         let args = scope.root_args_raw(args_ptr, args_len);
         let fixed = (param_count as usize).saturating_sub(1);
         // A collection in the rest array allocation happens before the array
@@ -1377,7 +1495,7 @@ pub(crate) unsafe fn call_registered_static_method(
         let rest_box = crate::value::js_nanbox_pointer(arr as i64);
         // Build the [param_count]-slot effective-args buffer: positional
         // fixed args (`undefined` past the call's count), then the rest array.
-        let mut buf: Vec<f64> = (0..fixed).map(|j| args.at(j)).collect();
+        let mut buf: crate::gc::HeldValues = (0..fixed).map(|j| args.at(j)).collect();
         buf.push(rest_box);
         call_static_method(func_ptr, buf.as_ptr(), buf.len(), param_count)
     } else {
@@ -1449,7 +1567,7 @@ pub(crate) unsafe fn nm_static_buffer_proto_chain(
 /// receiver unchanged — preserving the prior "yield the class ref for a
 /// chained call during module init" behavior for genuinely-absent methods.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_class_static_method_call(
+pub(crate) unsafe extern "C" fn js_class_static_method_call(
     receiver: f64,
     name_ptr: *const u8,
     name_len: usize,
@@ -1483,7 +1601,7 @@ pub unsafe extern "C" fn js_class_static_method_call(
         cid
     } else if is_class_object_value(receiver) {
         let obj = crate::value::JSValue::from_bits(bits).as_pointer::<ObjectHeader>();
-        js_object_get_class_id(obj)
+        crate::object::object_member_class_id(obj)
     } else {
         0
     };
@@ -1506,11 +1624,21 @@ pub unsafe extern "C" fn js_class_static_method_call(
             } else {
                 std::slice::from_raw_parts(args_ptr, args_len)
             });
-            let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-            let member = crate::object::js_object_get_property_key(
-                receiver.get_nanbox_f64(),
-                crate::value::js_nanbox_string(key as i64),
-            );
+            // A private name is no property: reading it as one finds the
+            // by-name stub, which dispatches back here.
+            let member = if name.starts_with('#') {
+                super::super::field_get_set::private_static_method_value(
+                    owner_id,
+                    name,
+                    receiver.get_nanbox_f64(),
+                )
+            } else {
+                let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
+                crate::object::js_object_get_property_key(
+                    receiver.get_nanbox_f64(),
+                    crate::value::js_nanbox_string(key as i64),
+                )
+            };
             let args = crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(&args);
             return crate::closure::js_native_call_value(
                 member,
@@ -1530,8 +1658,18 @@ pub unsafe extern "C" fn js_class_static_method_call(
         // as-is, then bundle the remaining call args into a JS array for the
         // rest slot — matching JS `arguments`/rest semantics and the
         // direct-call (#1787 / #915) static-dispatch path.
-        let result =
-            call_registered_static_method(func_ptr, args_ptr, args_len, param_count, has_rest);
+        let result = call_registered_static_method(
+            func_ptr,
+            args_ptr,
+            args_len,
+            param_count,
+            has_rest,
+            if has_rest {
+                own_static_method_rest_flags(owner_id, name)
+            } else {
+                0
+            },
+        );
         crate::object::static_this_disarm();
         crate::object::static_private_owner_pop();
         return result;
@@ -1618,9 +1756,7 @@ pub unsafe extern "C" fn js_class_static_method_call(
     // `X.resolve(...)`, …). Dispatch the spec static with `this` = the subclass
     // receiver so `NewPromiseCapability(X)` constructs the subclass. Resolves the
     // reified static value and calls it with `receiver` as its `this`.
-    if super::promise_parent_in_chain(class_id)
-        && crate::object::promise_static_function_spec(name).is_some()
-    {
+    if super::promise_parent_in_chain(class_id) && crate::object::is_promise_static_function(name) {
         let static_val = crate::object::js_promise_static_function_value(name.as_ptr(), name.len());
         if static_val.to_bits() != crate::value::TAG_UNDEFINED {
             // The reified static thunk reads its `this` constructor from its
@@ -1686,7 +1822,7 @@ pub unsafe extern "C" fn js_class_static_method_call(
         let scope = crate::gc::RuntimeHandleScope::new();
         let receiver = scope.root_nanbox_f64(receiver);
         let args = if args_ptr.is_null() || args_len == 0 {
-            Vec::new()
+            crate::gc::RootedSlice::new()
         } else {
             scope.root_nanbox_f64_slice(std::slice::from_raw_parts(args_ptr, args_len))
         };
@@ -1770,9 +1906,9 @@ pub(crate) fn class_method_slot_value_bytes(class_id: u32, name: &[u8]) -> Optio
         if !v.is_pointer() {
             return None;
         }
-        v.as_pointer::<ObjectHeader>() as *const ObjectHeader
+        v.as_pointer::<ObjectHeader>()
     } else {
-        existing.as_pointer::<ObjectHeader>() as *const ObjectHeader
+        existing.as_pointer::<ObjectHeader>()
     };
     let key = crate::object::native_call_method::class_holder::MethodKey::bytes(name);
     match unsafe { crate::object::native_call_method::class_holder::chain_method(start, &key) } {
@@ -1814,9 +1950,9 @@ pub(crate) fn class_method_slot_owner(class_id: u32, name: &str) -> Option<u32> 
         if !v.is_pointer() {
             return None;
         }
-        v.as_pointer::<ObjectHeader>() as *const ObjectHeader
+        v.as_pointer::<ObjectHeader>()
     } else {
-        existing.as_pointer::<ObjectHeader>() as *const ObjectHeader
+        existing.as_pointer::<ObjectHeader>()
     };
     if crate::object::native_call_method::class_holder::name_is_not_a_prototype_method(
         name.as_bytes(),
@@ -1828,7 +1964,10 @@ pub(crate) fn class_method_slot_owner(class_id: u32, name: &str) -> Option<u32> 
             } {
                 break;
             }
-            let cid = unsafe { (*hop).class_id };
+            // A holder is a class's prototype object: its word names the
+            // class through the holder id.
+            let word = unsafe { (*hop).class_id };
+            let cid = holder_class(word).unwrap_or(word);
             if crate::object::class_has_own_method(cid, name) {
                 return Some(cid);
             }
@@ -1842,7 +1981,8 @@ pub(crate) fn class_method_slot_owner(class_id: u32, name: &str) -> Option<u32> 
     let key = crate::object::native_call_method::class_holder::MethodKey::bytes(name.as_bytes());
     match unsafe { crate::object::native_call_method::class_holder::chain_method(start, &key) } {
         crate::object::native_call_method::class_holder::ChainMethod::Data { holder, .. } => {
-            Some(unsafe { (*holder).class_id })
+            let word = unsafe { (*holder).class_id };
+            Some(holder_class(word).unwrap_or(word))
         }
         _ => None,
     }

@@ -2,7 +2,7 @@
 //!
 //! A `Headers` value is a `GC_TYPE_OBJECT` of class `HEADERS` whose
 //! [[Prototype]] is the realm's `Headers.prototype`; its payload slot owns a
-//! `HeadersPayload` (`docs/native-payload-pattern.md`). There is no id and no
+//! `HeadersPayload` (`docs/src/internals/native-payload.md`). There is no id and no
 //! registry: the object is the only owner of its list, a dead Headers dies in
 //! the collection that finds it dead, and the sweep drops the list. The
 //! prototype members below are real functions installed on the realm
@@ -116,18 +116,43 @@ pub extern "C" fn js_headers_from_value(init: f64) -> f64 {
 /// The list a `HeadersInit` value describes, without allocating a Headers
 /// object for it (`new Request(input, { headers })`).
 pub(super) unsafe fn headers_store_from_init(init: f64) -> HeadersStore {
-    if perry_runtime::proxy_hooks::proxy_is_proxy(init) == 0 {
-        if let Some(store) = headers_store_of(init) {
-            return store;
-        }
+    if perry_runtime::proxy_hooks::proxy_is_proxy(init) == 0
+        && let Some(store) = headers_store_of(init)
+    {
+        return store;
     }
     let handle = js_headers_from_value(init);
     headers_store_of(handle).unwrap_or_default()
 }
 
+/// The list of a ResponseInit's `headers`: any HeadersInit, or absent
+/// (`undefined`, or the 0.0 sentinel codegen passes when the init names none).
+/// Throws for `null` as node does.
+pub(super) unsafe fn headers_store_of_init(init: f64) -> HeadersStore {
+    match init.to_bits() {
+        0 | TAG_UNDEFINED => HeadersStore::default(),
+        _ => headers_store_from_init(init),
+    }
+}
+
 unsafe fn header_init_string(value: f64) -> String {
     let ptr = perry_runtime::value::js_jsvalue_to_string(value);
-    string_from_header(ptr as *const StringHeader).unwrap_or_default()
+    byte_string(string_from_header(ptr as *const StringHeader).unwrap_or_default())
+}
+
+/// Web IDL's conversion to a ByteString, of a value that is a string already.
+pub(super) fn byte_string(text: String) -> String {
+    if !text.is_ascii() {
+        let mut units = text.encode_utf16().enumerate();
+        if let Some((index, unit)) = units.find(|(_, unit)| *unit > 0xff) {
+            let message = format!(
+                "Cannot convert argument to a ByteString because the character at index {index} \
+                 has a value of {unit} which is greater than 255."
+            );
+            unsafe { throw_fetch_type_error(&message) };
+        }
+    }
+    text
 }
 
 unsafe fn headers_init_type_error(message: &str) -> ! {
@@ -248,6 +273,7 @@ fn read_headers_record_entries(
                 continue;
             }
             let key = string_from_header(key_ptr as *const StringHeader).unwrap_or_default();
+            let key = byte_string(key);
             let val_value = perry_runtime::js_object_get_field_by_name_f64(
                 obj_handle.get_raw_const_ptr::<perry_runtime::ObjectHeader>(),
                 key_ptr,
@@ -314,6 +340,7 @@ unsafe fn read_proxy_record_entries(
             continue;
         }
         let name = string_from_header(key_ptr as *const StringHeader).unwrap_or_default();
+        let name = byte_string(name);
         let value = perry_runtime::proxy_hooks::proxy_get(
             proxy_handle.get_nanbox_f64(),
             key.get_nanbox_f64(),
@@ -458,7 +485,7 @@ unsafe fn append_header_entries(target: f64, entries: Vec<(String, String)>) {
 /// `class X extends Headers`'s `super(init)`, which this attaches the list to,
 /// so the subclass instance is itself the Headers object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_headers_init_from_value(handle: f64, init: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_headers_init_from_value(handle: f64, init: f64) -> f64 {
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let target = scope.root_nanbox_f64(handle);
     let init_handle = scope.root_nanbox_f64(init);
@@ -487,7 +514,7 @@ pub unsafe extern "C" fn js_headers_init_from_value(handle: f64, init: f64) -> f
         .then(|| headers_store_of(init))
         .flatten();
     if let Some(store) = source {
-        append_header_entries(target.get_nanbox_f64(), store.entries);
+        append_header_entries(target.get_nanbox_f64(), store.spelled_entries());
         return f64::from_bits(TAG_UNDEFINED);
     }
     if let Some(entries) = read_headers_record_entries(init_handle.get_nanbox_f64(), &scope) {
@@ -514,7 +541,7 @@ unsafe fn mutate(this: f64, f: impl FnOnce(&mut HeadersStore)) -> f64 {
 
 /// `headers.set(name, value)`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_headers_set(handle: f64, key: f64, value: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_headers_set(handle: f64, key: f64, value: f64) -> f64 {
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let this = scope.root_nanbox_f64(handle);
     let value = scope.root_nanbox_f64(value);
@@ -527,7 +554,7 @@ pub unsafe extern "C" fn js_headers_set(handle: f64, key: f64, value: f64) -> f6
 /// `headers.append(name, value)` — combines with `", "` when the name
 /// already exists (Set-Cookie stays separate). (#1649)
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_headers_append(handle: f64, key: f64, value: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_headers_append(handle: f64, key: f64, value: f64) -> f64 {
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let this = scope.root_nanbox_f64(handle);
     let value = scope.root_nanbox_f64(value);
@@ -539,7 +566,7 @@ pub unsafe extern "C" fn js_headers_append(handle: f64, key: f64, value: f64) ->
 
 /// `headers.get(name)` — the value, or `null` when absent.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_headers_get(handle: f64, key: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_headers_get(handle: f64, key: f64) -> f64 {
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let this = scope.root_nanbox_f64(handle);
     let key = checked_name("get", header_init_string(key));
@@ -554,7 +581,7 @@ pub unsafe extern "C" fn js_headers_get(handle: f64, key: f64) -> f64 {
 
 /// `headers.has(name)`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_headers_has(handle: f64, key: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_headers_has(handle: f64, key: f64) -> f64 {
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let this = scope.root_nanbox_f64(handle);
     let key = checked_name("has", header_init_string(key));
@@ -563,7 +590,7 @@ pub unsafe extern "C" fn js_headers_has(handle: f64, key: f64) -> f64 {
 
 /// `headers.delete(name)`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_headers_delete(handle: f64, key: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_headers_delete(handle: f64, key: f64) -> f64 {
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let this = scope.root_nanbox_f64(handle);
     let key = checked_name("delete", header_init_string(key));
@@ -686,29 +713,29 @@ fn nanbox_array_pointer(arr: *mut perry_runtime::ArrayHeader) -> f64 {
     f64::from_bits(bits)
 }
 
-/// `headers.keys()` — the sorted names, as an (iterable) array (refs #576).
+/// `headers.keys()`: an iterator over the sorted names.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_headers_keys(handle: f64) -> f64 {
-    string_array(
+    perry_runtime::array::array_values_iter(string_array(
         snapshot_sorted(handle)
             .into_iter()
             .map(|(k, _)| k)
             .collect(),
-    )
+    ))
 }
 
-/// `headers.values()` — the values in name order. See `js_headers_keys`.
+/// `headers.values()`: an iterator over the values in name order.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_headers_values(handle: f64) -> f64 {
-    string_array(
+    perry_runtime::array::array_values_iter(string_array(
         snapshot_sorted(handle)
             .into_iter()
             .map(|(_, v)| v)
             .collect(),
-    )
+    ))
 }
 
-/// Sorted entry snapshot for the native array path and the prototype iterator.
+/// `headers.entries()`: an iterator over the sorted `[name, value]` pairs.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_headers_entries(handle: f64) -> f64 {
     let entries = snapshot_sorted(handle);
@@ -739,7 +766,7 @@ pub extern "C" fn js_headers_entries(handle: f64) -> f64 {
         );
         arr_handle.set_raw_mut_ptr(arr);
     }
-    nanbox_array_pointer(arr_handle.get_raw_mut_ptr())
+    perry_runtime::array::array_values_iter(nanbox_array_pointer(arr_handle.get_raw_mut_ptr()))
 }
 
 // ----------------- Headers.prototype members -----------------
@@ -778,7 +805,7 @@ extern "C" fn proto_values(_: *const ClosureHeader, this: JsThis) -> f64 {
     unsafe { js_headers_values(receiver(this)) }
 }
 extern "C" fn proto_entries(_: *const ClosureHeader, this: JsThis) -> f64 {
-    perry_runtime::array::array_values_iter(unsafe { js_headers_entries(receiver(this)) })
+    unsafe { js_headers_entries(receiver(this)) }
 }
 extern "C" fn proto_for_each(
     _: *const ClosureHeader,
@@ -816,11 +843,11 @@ pub(crate) extern "C" fn install_headers_prototype(proto: *mut perry_runtime::Ob
     define(proto, "has", perry_runtime::fn_info!(#[realm(Headers.prototype.has, effects = { coerce(arg(0), ToPrimitive); stores(fresh); returns(prim(bool)) })] export crate::fetch::headers::proto_has, 1; with_declared(1)), 1);
     define(proto, "set", perry_runtime::fn_info!(#[realm(Headers.prototype.set, effects = { coerce(arg(0), ToPrimitive); coerce(arg(1), ToPrimitive); stores(fresh); returns(prim(undefined)) })] export crate::fetch::headers::proto_set, 2; with_declared(2)), 2);
     define(proto, "getSetCookie", perry_runtime::fn_info!(#[realm(Headers.prototype.getSetCookie, effects = { stores(fresh); returns(fresh(Array.prototype, elems = [prim(str)])) })] export crate::fetch::headers::proto_get_set_cookie, 0; with_declared(0)), 0);
-    define(proto, "keys", perry_runtime::fn_info!(#[realm(Headers.prototype.keys)] export crate::fetch::headers::proto_keys, 0; with_declared(0)), 0);
-    define(proto, "values", perry_runtime::fn_info!(#[realm(Headers.prototype.values)] export crate::fetch::headers::proto_values, 0; with_declared(0)), 0);
+    define(proto, "keys", perry_runtime::fn_info!(#[realm(Headers.prototype.keys, effects = { stores(fresh); returns(fresh("%ArrayIteratorPrototype%", elems = [prim(str)])) })] export crate::fetch::headers::proto_keys, 0; with_declared(0)), 0);
+    define(proto, "values", perry_runtime::fn_info!(#[realm(Headers.prototype.values, effects = { stores(fresh); returns(fresh("%ArrayIteratorPrototype%", elems = [prim(str)])) })] export crate::fetch::headers::proto_values, 0; with_declared(0)), 0);
     // WHATWG aliases `[Symbol.iterator]` to the very same function as
     // `entries`; axios requires that own prototype member.
-    let entries = define(proto, "entries", perry_runtime::fn_info!(#[realm(Headers.prototype.entries)] export crate::fetch::headers::proto_entries, 0; with_declared(0)), 0);
+    let entries = define(proto, "entries", perry_runtime::fn_info!(#[realm(Headers.prototype.entries, effects = { stores(fresh); returns(fresh("%ArrayIteratorPrototype%", elems = [array(prim(str), prim(str))])) })] export crate::fetch::headers::proto_entries, 0; with_declared(0)), 0);
     define(proto, "forEach", perry_runtime::fn_info!(#[realm(Headers.prototype.forEach, effects = { calls(arg(0), this = arg(1), args = [prim(str), prim(str), this]); stores(fresh); returns(prim(undefined)) })] export crate::fetch::headers::proto_for_each, 2; with_declared(1)), 1);
     define_iterator(proto, entries);
 }

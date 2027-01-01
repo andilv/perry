@@ -376,7 +376,7 @@ mod node_prototype_atoms {
 pub(crate) use node_prototype_atoms::*;
 
 /// `Symbol.asyncIterator` as a layout key (a well-known symbol atom).
-#[used(linker)]
+#[cfg_attr(not(target_family = "wasm"), used(linker))]
 #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__perry_atoms"))]
 #[cfg_attr(target_os = "windows", unsafe(link_section = ".perryatm$m"))]
 #[cfg_attr(
@@ -392,14 +392,13 @@ pub(crate) static NP_ATOM_SYMBOL_ASYNC_ITERATOR: StaticAtom = StaticAtom {
     _pad: [0; 3],
     index: 1,
 };
-wasm_atom!(NP_ATOM_SYMBOL_ASYNC_ITERATOR);
 const _: () = assert!(
     crate::codegen_abi::WELL_KNOWN_SYMBOLS[1].len() == 13,
     "`asyncIterator` is well-known symbol 1"
 );
 
 /// `Symbol.asyncDispose` as a layout key (a well-known symbol atom).
-#[used(linker)]
+#[cfg_attr(not(target_family = "wasm"), used(linker))]
 #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__perry_atoms"))]
 #[cfg_attr(target_os = "windows", unsafe(link_section = ".perryatm$m"))]
 #[cfg_attr(
@@ -415,7 +414,6 @@ pub(crate) static NP_ATOM_SYMBOL_ASYNC_DISPOSE: StaticAtom = StaticAtom {
     _pad: [0; 3],
     index: 14,
 };
-wasm_atom!(NP_ATOM_SYMBOL_ASYNC_DISPOSE);
 const _: () = assert!(
     crate::codegen_abi::WELL_KNOWN_SYMBOLS[14].len() == 12,
     "`asyncDispose` is well-known symbol 14"
@@ -480,6 +478,11 @@ runtime_symbol_atom!(
 runtime_symbol_atom!(NP_SYMBOL_NATIVE_PAYLOAD, "[[NativePayload]]", 13);
 
 runtime_symbol_atom!(NP_SYMBOL_SHAPE_MODE, "shapeMode", 14);
+// The compiler lists both in a class family over EventEmitter.
+const _: () = assert!(
+    NP_SYMBOL_K_CAPTURE::INDEX == perry_abi::RUNTIME_SYMBOL_K_CAPTURE
+        && NP_SYMBOL_SHAPE_MODE::INDEX == perry_abi::RUNTIME_SYMBOL_SHAPE_MODE
+);
 runtime_symbol_atom!(NP_SYMBOL_TRANSFORM_CALLBACK, "kCallback", 15);
 runtime_symbol_atom!(NP_SYMBOL_HTTP_TRANSPORT, "[[HttpServerTransport]]", 16);
 runtime_symbol_atom!(NP_SYMBOL_HTTP_SERVER_STATE, "[[HttpServerState]]", 17);
@@ -527,10 +530,11 @@ runtime_symbol_atom!(NP_SYMBOL_TOKEN_TABLE, "[[TokenTable]]", 38);
 runtime_symbol_atom!(NP_SYMBOL_HTTP_RESPONSE_STATE, "[[HttpResponseState]]", 39);
 
 runtime_symbol_atom!(NP_SYMBOL_FLAGS_INTERNAL, "internal properties", 40);
+runtime_symbol_atom!(NP_SYMBOL_HTTP2_HANDLE, "[[Http2Handle]]", 41);
 
 /// The runtime symbol atoms by number, and whether each is a registry symbol
 /// (`Symbol.for(description)`) rather than a symbol of its own.
-static RUNTIME_SYMBOL_ATOMS: [(&StaticAtom, bool); 41] = [
+static RUNTIME_SYMBOL_ATOMS: [(&StaticAtom, bool); 42] = [
     (&NP_SYMBOL_K_CAPTURE, false),
     (&NP_SYMBOL_NODEJS_REJECTION, true),
     (&NP_SYMBOL_TO_ASYNC_STREAMABLE, true),
@@ -572,9 +576,10 @@ static RUNTIME_SYMBOL_ATOMS: [(&StaticAtom, bool); 41] = [
     (&NP_SYMBOL_TOKEN_TABLE, false),
     (&NP_SYMBOL_HTTP_RESPONSE_STATE, false),
     (&NP_SYMBOL_FLAGS_INTERNAL, false),
+    (&NP_SYMBOL_HTTP2_HANDLE, false),
 ];
-static RUNTIME_SYMBOLS: [std::sync::atomic::AtomicUsize; 41] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 41];
+static RUNTIME_SYMBOLS: [std::sync::atomic::AtomicUsize; 42] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 42];
 
 /// The symbol runtime symbol atom `atom` names: created once per process, the
 /// same symbol in every agent (registration binds every layout key to it),
@@ -881,7 +886,7 @@ runtime_layout!(INCOMING_MESSAGE_PROTOTYPE, untyped, kind = LAYOUT_KIND_UNMARKED
     NP_ATOM_U_DUMP,
     NP_SYMBOL_K_ATTACH_ABORT_SIGNAL,
     NP_SYMBOL_K_DETACH_ABORT_SIGNAL,
-], realm = ["node:http.IncomingMessage.prototype"]);
+], realm = ["node:http.IncomingMessage.prototype", "node:http2.Http2ServerRequest.prototype"]);
 
 // `PassThrough.prototype`: node's own keys, in node's order.
 runtime_layout!(PASSTHROUGH_PROTOTYPE, untyped, kind = LAYOUT_KIND_UNMARKED, 0x53500019, 0,

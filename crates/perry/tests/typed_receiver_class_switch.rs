@@ -59,28 +59,19 @@ fn compile_and_run(dir: &Path, source: &str, whole: bool) -> (String, String) {
 }
 
 /// The body of the function defined as `@<symbol>(` (its `define` line, not a
-/// call of it).
+/// call of it): its signature entry (`$sig`) where it has one, since the
+/// public symbol only calls that.
 fn body<'a>(ir: &'a str, symbol: &str) -> &'a str {
-    let head = format!("@{symbol}(");
-    let at = ir
-        .match_indices("define ")
-        .map(|(i, _)| i)
-        .find(|&i| {
-            ir[i..]
-                .lines()
-                .next()
-                .is_some_and(|line| line.contains(&head))
-        })
+    let defined = |head: String| {
+        ir.match_indices("define ")
+            .map(|(at, _)| at)
+            .find(|&at| ir[at..].lines().next().is_some_and(|l| l.contains(&head)))
+    };
+    let at = defined(format!("@{symbol}$sig("))
+        .or_else(|| defined(format!("@{symbol}(")))
         .unwrap_or_else(|| panic!("no function {symbol}"));
     let end = ir[at..].find("\n}\n").map_or(ir.len(), |e| at + e);
     &ir[at..end]
-}
-
-fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("perry_cls_d1_{name}_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
 }
 
 const PROVEN: &str = r#"
@@ -105,21 +96,23 @@ console.log(total());
 
 #[test]
 fn annotated_and_this_receivers_use_the_proven_class_switch() {
-    let d = tmp("proven");
+    let d = tempfile::tempdir().unwrap();
     for whole in [true] {
-        let (ll, out) = compile_and_run(&d, PROVEN, whole);
+        let (ll, out) = compile_and_run(d.path(), PROVEN, whole);
         assert_eq!(out, "18\n", "whole={whole}");
-        for (what, f) in [
-            ("main loop s.describe()", "perry_fn_main_ts__total"),
+        // Every class takes `describe` from Shape, so its site needs no switch.
+        for (what, f, dispatch) in [
             (
-                "this.area() in describe",
-                "perry_method_main_ts__Shape__describe",
+                "main loop s.describe()",
+                TOTAL,
+                "call double @perry_method_main_ts__Shape__describe(",
             ),
+            ("this.area() in describe", DESCRIBE, "idispatch.case"),
         ] {
             let b = body(&ll, f);
             assert!(
-                b.contains("idispatch.case"),
-                "{what} (whole={whole}) is a class-id switch:\n{b}"
+                b.contains(dispatch),
+                "{what} (whole={whole}) has `{dispatch}`:\n{b}"
             );
             for gone in ["method_direct.guard", "js_native_call_method_by_id"] {
                 assert!(
@@ -140,26 +133,26 @@ const DESCRIBE: &str = "perry_method_main_ts__Shape__describe";
 const UNPROVEN: [(&str, &str, &str, &[&str]); 4] = [
     (
         "method_replaced",
-        include_str!("../../../tests/parity/language/class/test_gap_cls_method_replaced.ts"),
+        include_str!("../../../tests/parity/language/class/cls-method-replaced.ts"),
         "18\n32\n32\n",
         // `area` is replaced on a prototype: `this.area()` cannot switch.
         &[DESCRIBE],
     ),
     (
         "own_override",
-        include_str!("../../../tests/parity/language/class/test_gap_cls_own_override.ts"),
+        include_str!("../../../tests/parity/language/class/cls-own-override.ts"),
         "13\n110\n104\n",
         &[TOTAL, DESCRIBE],
     ),
     (
         "set_prototype_of",
-        include_str!("../../../tests/parity/language/class/test_gap_cls_set_prototype_of.ts"),
+        include_str!("../../../tests/parity/language/class/cls-set-prototype-of.ts"),
         "13\n14\n510\n",
         &[TOTAL, DESCRIBE],
     ),
     (
         "lying_annotation",
-        include_str!("../../../tests/parity/language/class/test_gap_cls_lying_annotation.ts"),
+        include_str!("../../../tests/parity/language/class/cls-lying-annotation.ts"),
         "2079\n70 7\n2000\n",
         // The loop holds values of other classes behind the annotation.
         &[TOTAL],
@@ -169,9 +162,9 @@ const UNPROVEN: [(&str, &str, &str, &[&str]); 4] = [
 #[test]
 fn receivers_the_facts_do_not_prove_keep_the_typed_path() {
     for (name, source, expected, unproven) in UNPROVEN {
-        let d = tmp(name);
+        let d = tempfile::tempdir().unwrap();
         for whole in [true] {
-            let (ll, out) = compile_and_run(&d, source, whole);
+            let (ll, out) = compile_and_run(d.path(), source, whole);
             assert_eq!(out, expected, "{name} whole={whole}");
             for f in unproven {
                 let b = body(&ll, f);

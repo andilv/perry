@@ -9,7 +9,7 @@
 use anyhow::Result;
 use perry_hir::Expr;
 
-use super::{with_receiver_and_key, Admit, Proof, KIND_BIGINT64, KIND_BIGUINT64};
+use super::{Admit, KIND_BIGINT64, KIND_BIGUINT64, Proof, with_receiver_and_key};
 use crate::expr::FnCtx;
 use crate::types::{DOUBLE, I1, I64};
 
@@ -43,6 +43,7 @@ pub(crate) fn lower_bits(
             drop_bounds: false,
             in_bounds: false,
             held: None,
+            fixed: None,
         };
         let ptr = super::emit_admitted_address(ctx, boxed, key, &admit, &slow_l);
         let fast = ctx.block().load(I64, &ptr);

@@ -62,13 +62,13 @@ impl ArgumentsState {
     /// Break index `index`'s alias: the slot that holds the cell keeps the
     /// cell's current value. Never allocates.
     unsafe fn unmap(self, index: u32) {
-        if let Some(slot) = self.element_slot(index) {
-            if *slot != crate::value::TAG_HOLE {
-                if let Some(cell) = box_of_word(*slot) {
-                    store_element_word(self.obj, slot, held_cell_value(cell));
-                }
-                return;
+        if let Some(slot) = self.element_slot(index)
+            && *slot != crate::value::TAG_HOLE
+        {
+            if let Some(cell) = box_of_word(*slot) {
+                store_element_word(self.obj, slot, held_cell_value(cell));
             }
+            return;
         }
         let Some(position) = own_index_key(self.obj, index) else {
             return;
@@ -108,23 +108,18 @@ unsafe fn own_index_key(obj: *const ObjectHeader, index: u32) -> Option<u32> {
 
 /// The storage word of the key at key-list `position` of `obj`. Never allocates.
 unsafe fn key_word(obj: *const ObjectHeader, position: u32) -> u64 {
-    let slot = crate::object::object_keys(obj).storage_slot(position) as usize;
-    if slot < crate::object::object_inline_capacity(obj) as usize {
-        js_object_get_field(obj, slot as u32).bits()
-    } else {
-        overflow_get(obj as usize, slot).unwrap_or(crate::value::TAG_UNDEFINED)
-    }
+    crate::object::field_get_set::js_object_get_key_field(obj, position).bits()
 }
 
 /// Store the storage word of the key at key-list `position` of `obj`. Never
 /// allocates.
 unsafe fn set_key_word(obj: *mut ObjectHeader, position: u32, bits: u64) {
-    let slot = crate::object::object_keys(obj).storage_slot(position) as usize;
-    if slot < crate::object::object_inline_capacity(obj) as usize {
-        js_object_set_field(obj, slot as u32, JSValue::from_bits(bits));
-    } else {
-        overflow_set(obj as usize, slot, bits);
-    }
+    crate::object::field_get_set::store_object_key_field(
+        obj,
+        crate::object::object_keys(obj).arr(),
+        position,
+        JSValue::from_bits(bits),
+    );
 }
 
 /// `defineProperty`'s own-slot store of `value` into a slot of `obj` that
@@ -409,7 +404,6 @@ pub(super) fn thrower_closure_value() -> f64 {
 
 /// The attribute entry of a mapped/sloppy arguments object's `length` and
 /// `callee`: `{ writable: true, enumerable: false, configurable: true }`.
-
 #[unsafe(no_mangle)]
 pub extern "C" fn js_arguments_object_alloc(
     raw_args: f64,
@@ -625,7 +619,7 @@ pub(super) fn arguments_object_alloc_general(
     let callee = scope.root_nanbox_f64(callee);
     // Snapshot before birth: even a descriptor-bearing input Array can run
     // getters. Every earlier value remains rooted across the next read.
-    let values: Vec<_> = (0..len)
+    let values: crate::gc::RootedSlice = (0..len)
         .map(|i| {
             let arr = crate::array::clean_arr_ptr(crate::value::js_nanbox_get_pointer(
                 raw_args.get_nanbox_f64(),
@@ -805,18 +799,17 @@ pub extern "C" fn js_arguments_bundle_index_get(raw_args: f64, key: f64) -> f64 
     // read, even though both establish the same live Array header fact.
     // Forwarded or descriptor-bearing inputs keep the complete getter below.
     unsafe {
-        if let Some(header) = crate::value::addr_class::try_read_gc_header(raw as usize) {
-            if crate::gc_type_is_array!(header.obj_type)
-                && header.gc_flags & crate::gc::GC_FLAG_FORWARDED == 0
-                && !crate::array::array_has_element_descriptors_resolved(raw)
-                && (*raw).length <= (*raw).capacity
-                && (*raw).capacity as usize <= crate::array::array_physical_capacity(raw)
-            {
-                if index >= (*raw).length {
-                    return not_own_element;
-                }
-                return *(crate::array::array_elements_ptr(raw) as *const f64).add(index as usize);
+        if let Some(header) = crate::value::addr_class::try_read_gc_header(raw as usize)
+            && crate::gc_type_is_array!(header.obj_type)
+            && header.gc_flags & crate::gc::GC_FLAG_FORWARDED == 0
+            && !crate::array::array_has_element_descriptors_resolved(raw)
+            && (*raw).length <= (*raw).capacity
+            && (*raw).capacity as usize <= crate::array::array_physical_capacity(raw)
+        {
+            if index >= (*raw).length {
+                return not_own_element;
             }
+            return *(crate::array::array_elements_ptr(raw) as *const f64).add(index as usize);
         }
     }
     let arr = crate::array::clean_arr_ptr(raw);
@@ -858,6 +851,32 @@ pub extern "C" fn js_arguments_bundle_get_slow(
         crate::value::js_nanbox_pointer(obj as i64),
         key.get_nanbox_f64(),
     )
+}
+
+/// R-ARGV: write the element count of an argument bundle and its first `width`
+/// elements, `undefined` past the end, to the words at `out`.
+///
+/// # Safety
+/// `out` has room for `1 + width` words. The words are not roots: the emitted
+/// adapter passes them to the body, which copies them on entry.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn js_arguments_bundle_values(raw_args: f64, width: u32, out: *mut f64) {
+    let raw = crate::value::js_nanbox_get_pointer(raw_args) as *const ArrayHeader;
+    // The length read is the last step that can collect; the elements are
+    // read from the array it leaves behind.
+    let length = crate::array::js_array_length(raw);
+    let arr = crate::array::clean_arr_ptr(raw);
+    // GC_STORE_AUDIT(STACK): `out` is the adapter's own frame.
+    out.write(f64::from(length));
+    for i in 0..width {
+        let value = if i < length {
+            f64::from_bits(crate::array::js_array_get(arr, i).bits())
+        } else {
+            f64::from_bits(crate::value::TAG_UNDEFINED)
+        };
+        // GC_STORE_AUDIT(STACK): `out` is the adapter's own frame.
+        out.add(i as usize + 1).write(value);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1034,6 +1053,7 @@ pub(crate) unsafe fn arguments_object_set_index(
     obj: *mut ObjectHeader,
     index: u32,
     value: f64,
+    strict: i32,
 ) -> Option<f64> {
     if !is_arguments_object(obj) {
         return None;
@@ -1047,9 +1067,20 @@ pub(crate) unsafe fn arguments_object_set_index(
     let value_h = scope.root_nanbox_f64(value);
     crate::gc::collection_point("arguments.index_key");
     let key = intern_key(&index.to_string());
-    obj_h
-        .with_mut_ptr(|obj| arguments_object_set_field(obj, key, value_h.get_nanbox_f64()))
-        .then(|| value_h.get_nanbox_f64())
+    if obj_h.with_mut_ptr(|obj| arguments_object_set_field(obj, key, value_h.get_nanbox_f64())) {
+        return Some(value_h.get_nanbox_f64());
+    }
+    // Interning the key can move both operands. Only non-arguments receivers
+    // can decline the store and let the caller reuse its original operands.
+    let target =
+        obj_h.with_const_ptr(|p: *const ObjectHeader| crate::value::js_nanbox_pointer(p as i64));
+    Some(crate::proxy::js_put_value_set(
+        target,
+        crate::value::js_nanbox_string(key as i64),
+        value_h.get_nanbox_f64(),
+        target,
+        strict,
+    ))
 }
 
 pub(crate) fn arguments_object_to_string_tag(value: f64) -> Option<f64> {
@@ -1089,10 +1120,13 @@ pub(crate) unsafe fn arguments_object_get_field(
                 let closure =
                     (acc.get & crate::value::POINTER_MASK) as *const crate::closure::ClosureHeader;
                 if !closure.is_null() {
-                    // An accessor on the arguments object runs with it as `this`.
-                    let this = crate::closure::JsThis::from_f64(crate::value::js_nanbox_pointer(
-                        obj as i64,
-                    ));
+                    // An accessor on the arguments object runs with it as
+                    // `this`, or with the object that inherits from it.
+                    let this = crate::closure::JsThis::from_f64(
+                        super::field_get_set::accessor_receiver_or(
+                            crate::value::js_nanbox_pointer(obj as i64),
+                        ),
+                    );
                     let value = crate::closure::js_closure_call0(closure, this);
                     return Some(JSValue::from_bits(value.to_bits()));
                 }
@@ -1123,10 +1157,10 @@ pub(crate) unsafe fn arguments_object_set_field(
         }
     });
 
-    if let Some(index) = super::canonical_array_index(&name) {
-        if write_present_element(obj, index, value) {
-            return true;
-        }
+    if let Some(index) = super::canonical_array_index(&name)
+        && write_present_element(obj, index, value)
+    {
+        return true;
     }
     if name == "callee" && state.restricted_callee() {
         arguments_throw_type_error(std::ptr::null(), crate::closure::JsThis::UNDEFINED);
@@ -1146,10 +1180,10 @@ pub(crate) unsafe fn arguments_object_set_field(
         }
         return true;
     }
-    if let Some(attrs) = get_property_attrs(obj as usize, &name) {
-        if !attrs.writable() {
-            crate::error::throw_immutable_write(0, &name);
-        }
+    if let Some(attrs) = get_property_attrs(obj as usize, &name)
+        && !attrs.writable()
+    {
+        crate::error::throw_immutable_write(0, &name);
     }
     // A mapped key's slot holds the cell: the write goes into the cell.
     match mapped_box {
@@ -1221,15 +1255,14 @@ pub(crate) unsafe fn arguments_object_descriptor(
 ) -> Option<f64> {
     let name = key_name(key)?;
     let restricted_callee = arguments_state(obj)?.restricted_callee();
-    if let Some(view) = crate::array::subclass_elements::own_elements(obj as usize) {
-        if let Some(elements_key) = crate::array::subclass_elements::key_of_header(key)
+    if let Some(view) = crate::array::subclass_elements::own_elements(obj as usize)
+        && let Some(elements_key) = crate::array::subclass_elements::key_of_header(key)
             .filter(|k| view.admits(*k) && !view.keyed(*k))
-        {
-            return Some(
-                crate::array::subclass_elements::own_property_descriptor(view, elements_key)
-                    .unwrap_or(f64::from_bits(crate::value::TAG_UNDEFINED)),
-            );
-        }
+    {
+        return Some(
+            crate::array::subclass_elements::own_property_descriptor(view, elements_key)
+                .unwrap_or(f64::from_bits(crate::value::TAG_UNDEFINED)),
+        );
     }
     if !super::own_key_present(obj, key) {
         return Some(f64::from_bits(crate::value::TAG_UNDEFINED));
@@ -1261,7 +1294,7 @@ pub(crate) unsafe fn arguments_object_descriptor(
     let value = if let Some(index) = super::canonical_array_index(&name) {
         arguments_state(obj)
             .and_then(|state| state.mapped_box(index))
-            .map(|box_ptr| crate::r#box::js_box_get(box_ptr))
+            .map(crate::r#box::js_box_get)
             .unwrap_or_else(|| f64::from_bits(read_ordinary_own_value(obj, key).bits()))
     } else {
         f64::from_bits(read_ordinary_own_value(obj, key).bits())
@@ -1276,7 +1309,9 @@ pub(crate) unsafe fn arguments_object_descriptor(
     ))
 }
 
-pub(crate) unsafe fn arguments_object_to_vec(obj: *const ObjectHeader) -> Option<Vec<f64>> {
+pub(crate) unsafe fn arguments_object_to_vec(
+    obj: *const ObjectHeader,
+) -> Option<crate::gc::HeldValues> {
     if !is_arguments_object(obj) {
         return None;
     }
@@ -1292,7 +1327,7 @@ pub(crate) unsafe fn arguments_object_to_vec(obj: *const ObjectHeader) -> Option
             };
             if len <= born_len && !value.is_infinite() {
                 let state = arguments_state(obj)?;
-                let values: Option<Vec<f64>> =
+                let values: Option<crate::gc::HeldValues> =
                     (0..len).map(|i| present_element(state, i)).collect();
                 if let Some(values) = values {
                     return Some(values);
@@ -1320,23 +1355,16 @@ pub extern "C-unwind" fn js_arguments_forward_apply(
     let bits = method.to_bits();
     if bits & !crate::value::POINTER_MASK == crate::value::POINTER_TAG {
         let address = (bits & crate::value::POINTER_MASK) as usize;
-        if crate::closure::is_closure_ptr(address) {
-            if let Some(info) =
+        if crate::closure::is_closure_ptr(address)
+            && let Some(info) =
                 crate::closure::closure_info(address as *const crate::closure::ClosureHeader)
-            {
-                if info.code == super::global_this::function_prototype_apply_thunk as *const u8 {
-                    let pair = [receiver, args];
-                    if let Some(value) = unsafe {
-                        super::native_call_method::run_function_intrinsic(
-                            target,
-                            "apply",
-                            pair.as_ptr(),
-                            2,
-                        )
-                    } {
-                        return value;
-                    }
-                }
+            && info.code == super::global_this::function_prototype_apply_thunk as *const u8
+        {
+            let pair = [receiver, args];
+            if let Some(value) = unsafe {
+                super::native_call_method::run_function_intrinsic(target, "apply", pair.as_ptr(), 2)
+            } {
+                return value;
             }
         }
     }
@@ -1348,7 +1376,7 @@ pub extern "C-unwind" fn js_arguments_forward_apply(
 /// exact unchanged Arguments layout and intrinsic iterator step admit the
 /// borrowed-list arm. The existing iterator owner shape proves the step.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_arguments_call_spread(
+pub(crate) unsafe extern "C-unwind" fn js_arguments_call_spread(
     method: f64,
     target: f64,
     method_id: i64,
@@ -1388,7 +1416,8 @@ pub unsafe extern "C-unwind" fn js_arguments_call_spread(
     let target = scope.root_nanbox_f64(target);
     let receiver = scope.root_nanbox_f64(receiver);
     let args = scope.root_nanbox_f64(args);
-    let mut values = vec![receiver];
+    let mut values = crate::gc::RootedSlice::new();
+    values.push(receiver);
     let symbol = crate::symbol::well_known_symbol("iterator");
     let own_iterator = crate::symbol::js_object_has_own_symbol_property(
         args.get_nanbox_f64(),
@@ -1435,7 +1464,7 @@ pub unsafe extern "C-unwind" fn js_arguments_call_spread(
 /// a patched `next` gets the object the binding stands for, rebuilt here, on
 /// [`js_arguments_call_spread`]'s complete path.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_arguments_bundle_call_spread(
+pub(crate) unsafe extern "C-unwind" fn js_arguments_bundle_call_spread(
     method: f64,
     target: f64,
     method_id: i64,
@@ -1548,16 +1577,17 @@ pub(crate) unsafe fn arguments_object_to_array(
 /// the elements).
 #[unsafe(no_mangle)]
 pub extern "C" fn js_array_like_to_array(value: f64) -> *mut ArrayHeader {
-    let jsv = JSValue::from_bits(value.to_bits());
-    if jsv.is_pointer()
-        && crate::array::js_array_is_array(value).to_bits() == crate::value::TAG_TRUE
+    if crate::value::addr_class::pointer_value_header(value.to_bits())
+        .is_some_and(|header| crate::gc_type_is_array!(header.obj_type))
+        && let Some(arr) = crate::array::plain_call_spread_source(value)
     {
-        if let Some(arr) = crate::array::plain_call_spread_source(value) {
-            return arr as *mut ArrayHeader;
-        }
-        if let Some(arr) = crate::array::dense_spread_source(value) {
-            return arr as *mut ArrayHeader;
-        }
+        return arr as *mut ArrayHeader;
+    }
+    if JSValue::from_bits(value.to_bits()).is_pointer()
+        && crate::array::js_array_is_array(value).to_bits() == crate::value::TAG_TRUE
+        && let Some(arr) = crate::array::dense_spread_source(value)
+    {
+        return arr as *mut ArrayHeader;
     }
     crate::array::spread_values(value)
 }
@@ -1569,17 +1599,10 @@ unsafe fn read_ordinary_own_value(
     let keys_view = crate::object::object_keys(obj);
     let keys = keys_view.arr();
     let key_count = keys_view.count() as usize;
-    let alloc_limit = crate::object::object_inline_capacity(obj) as usize;
     for i in 0..key_count {
         let key_val = crate::array::js_array_get(keys, i as u32);
         if crate::string::js_string_key_matches(key_val, key) {
-            let i = keys_view.storage_slot(i as u32) as usize;
-            if i < alloc_limit {
-                return js_object_get_field(obj, i as u32);
-            }
-            return overflow_get(obj as usize, i)
-                .map(JSValue::from_bits)
-                .unwrap_or_else(JSValue::undefined);
+            return crate::object::field_get_set::js_object_get_key_field(obj, i as u32);
         }
     }
     JSValue::undefined()
@@ -1593,16 +1616,15 @@ unsafe fn write_ordinary_own_value(
     let keys_view = crate::object::object_keys(obj);
     let keys = keys_view.arr();
     let key_count = keys_view.count() as usize;
-    let alloc_limit = crate::object::object_inline_capacity(obj) as usize;
     for i in 0..key_count {
         let key_val = crate::array::js_array_get(keys, i as u32);
         if crate::string::js_string_key_matches(key_val, key) {
-            let i = keys_view.storage_slot(i as u32) as usize;
-            if i < alloc_limit {
-                js_object_set_field(obj, i as u32, JSValue::from_bits(value.to_bits()));
-            } else {
-                overflow_set(obj as usize, i, value.to_bits());
-            }
+            crate::object::field_get_set::store_object_key_field(
+                obj,
+                keys,
+                i as u32,
+                JSValue::from_bits(value.to_bits()),
+            );
             return;
         }
     }
@@ -1701,6 +1723,8 @@ pub(crate) unsafe fn arguments_define_element(
     // hole, and key `index` takes the box word when a data define keeps
     // `writable` (the alias holds, wherever the property lives), else the
     // value.
+    // SATB: the element word (the value, or a mapped parameter's box) leaves the elements; log it first.
+    crate::gc::satb_pre_store(slot as *const u64);
     // GC_STORE_AUDIT(POINTER_FREE): TAG_HOLE is a non-pointer sentinel.
     slot.write(crate::value::TAG_HOLE);
     let scope = crate::gc::RuntimeHandleScope::new();

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use perry_api_manifest::{NativeAbiType, NativePodAbi, NativePodFieldAbi};
 
-use crate::{types::Type, Interface, Module};
+use crate::{Interface, Module, types::Type};
 
 /// Resolve an exported `pod<T>` alias into the canonical native-library POD
 /// descriptor used by manifest validation and code generation.
@@ -144,11 +144,11 @@ fn pod_field_type(
             "PerryI8" => Some(NativeAbiType::I8),
             "PerryI16" => Some(NativeAbiType::I16),
             "PerryI32" => Some(NativeAbiType::I32),
-            "PerryI64" => Some(NativeAbiType::I64),
+            "PerryI64" | "PerryBigI64" => Some(NativeAbiType::I64),
             "PerryU8" | "PerryByte" => Some(NativeAbiType::U8),
             "PerryU16" => Some(NativeAbiType::U16),
             "PerryU32" => Some(NativeAbiType::U32),
-            "PerryU64" => Some(NativeAbiType::U64),
+            "PerryU64" | "PerryBigU64" => Some(NativeAbiType::U64),
             "PerryISize" => Some(NativeAbiType::ISize),
             "PerryUSize" => Some(NativeAbiType::USize),
             "PerryF32" => Some(NativeAbiType::F32),
@@ -227,7 +227,9 @@ export type Packet = pod<{
         let names: Vec<_> = pod.fields.iter().map(|field| field.name.as_str()).collect();
         assert_eq!(
             names,
-            ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "nested"]
+            [
+                "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "nested"
+            ]
         );
         assert_eq!(pod.fields[0].ty, NativeAbiType::I8);
         assert_eq!(pod.fields[5].ty, NativeAbiType::U8);
@@ -249,11 +251,15 @@ type Hidden = pod<{ value: u32 }>;
 export type Optional = pod<{ value?: u32 }>;
 "#,
         );
-        assert!(exported_native_pod_abi(&module, "Hidden")
-            .unwrap_err()
-            .contains("not an exported type alias"));
-        assert!(exported_native_pod_abi(&module, "Optional")
-            .unwrap_err()
-            .contains("must not be optional"));
+        assert!(
+            exported_native_pod_abi(&module, "Hidden")
+                .unwrap_err()
+                .contains("not an exported type alias")
+        );
+        assert!(
+            exported_native_pod_abi(&module, "Optional")
+                .unwrap_err()
+                .contains("must not be optional")
+        );
     }
 }

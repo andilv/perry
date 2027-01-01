@@ -4,7 +4,7 @@ use perry_hir::types::Type;
 use perry_hir::{BinaryOp, Expr, Function, Module, Param, Stmt, UnaryOp};
 
 use crate::temp_root_coverage::main_ir_for as ir_for;
-use crate::{compile_module, CompileOptions};
+use crate::{CompileOptions, compile_module};
 
 const X: u32 = 1;
 const Y: u32 = 2;
@@ -86,6 +86,7 @@ fn erased_direct_bitnot_retains_bigint_dispatch() {
 /// keeps the call but loses the guard blocks, and this goes red.
 #[test]
 fn erased_direct_bitnot_takes_the_inline_number_guard() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
     let ir = ir_for(
         "guarded_erased_bitnot",
         vec![erased(X, "x"), result(bitnot(Expr::LocalGet(X)))],
@@ -155,6 +156,7 @@ fn int32_locals_fn_ir(ret: Expr) -> String {
         default: None,
         decorators: Vec::new(),
         is_rest: false,
+        optional: false,
         arguments_object: None,
     };
     let int32_const = |id: u32, from: u32| Stmt::Let {

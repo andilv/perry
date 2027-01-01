@@ -13,39 +13,6 @@ pub(crate) const API_MANIFEST_PART_1: &[ApiEntry] = &[
     // (extracted from crates/perry-codegen/src/lower_call.rs;
     //  drift guarded by perry-codegen's manifest_consistency test)
     // ===========================================================
-    method_sig(
-        "better-sqlite3",
-        "default",
-        false,
-        None,
-        &[p_str("p0")],
-        TypeSpec::Any,
-    ),
-    method("better-sqlite3", "prepare", true, None),
-    method("better-sqlite3", "run", true, None),
-    method("better-sqlite3", "get", true, None),
-    method("better-sqlite3", "all", true, None),
-    method("better-sqlite3", "exec", true, None),
-    method("better-sqlite3", "close", true, None),
-    // Manifest-consistency catch-up (release-sweep gate): NATIVE_MODULE_TABLE
-    // had a `raw` row that wasn't mirrored here.
-    method("better-sqlite3", "raw", true, None),
-    // #1022 — surface the rest of the v8-proxy-materialized methods so
-    // the api-docs drift check stays green. `pragma` / `iterate` /
-    // `pluck` / `columns` / `transaction` are wired through
-    // `perry-jsruntime::bridge::materialize_sqlite_*_proxy` for the V8
-    // fallback path (drizzle on better-sqlite3); the native-side
-    // codegen lowering already routes the same names through
-    // `NATIVE_MODULE_TABLE`.
-    method("better-sqlite3", "pragma", true, None),
-    method("better-sqlite3", "iterate", true, None),
-    method("better-sqlite3", "pluck", true, None),
-    method("better-sqlite3", "columns", true, None),
-    method("better-sqlite3", "transaction", true, None),
-    // `safeIntegers` joins them: the native table now lowers it, and this
-    // row keeps the dispatch/manifest consistency gate green. `columns` was
-    // already listed above.
-    method("better-sqlite3", "safeIntegers", true, None),
     // bun:ffi (#6562). `FFIType` and `suffix` are
     // constants; symbol-table call stubs live on the object `dlopen`
     // returns, so the module surface itself is small. The later-stage
@@ -201,6 +168,18 @@ pub(crate) const API_MANIFEST_PART_1: &[ApiEntry] = &[
         None,
     ),
     property("inspector/promises", "default"),
+    // Every export but `Session` is the one of `node:inspector`.
+    method("inspector/promises", "open", false, None).stub_note(
+        "accepts port/host but binds no real WebSocket inspector endpoint; sessions are in-process fakes (#4916)",
+    ),
+    method("inspector/promises", "close", false, None),
+    method("inspector/promises", "url", false, None)
+        .stub_note("always undefined: Perry never exposes a real inspector endpoint (#4916)"),
+    method("inspector/promises", "waitForDebugger", false, None).stub_note(
+        "returns immediately after open(); there is no debugger to wait for (#4916)",
+    ),
+    property("inspector/promises", "console"),
+    property("inspector/promises", "Network"),
     class("inspector/promises", "Session"),
     method("inspector/promises", "Session", false, None),
     // Synthetic dispatch row for `Session(...)` invoked without `new`
@@ -503,6 +482,7 @@ pub(crate) const API_MANIFEST_PART_1: &[ApiEntry] = &[
     method("net", "unref", true, Some("Socket")),
     method("net", "cork", true, Some("Socket")),
     method("net", "uncork", true, Some("Socket")),
+    method("net", "unshift", true, Some("Socket")),
     method("net", "writableCorked", true, Some("Socket")),
     // Issue #2131 — lifecycle + EventEmitter surface beyond `.on`.
     // `address()` resolves to a real `{ port, family, address }` object;
@@ -690,7 +670,12 @@ pub(crate) const API_MANIFEST_PART_1: &[ApiEntry] = &[
         "SecureContext",
         false,
         None,
-        &[p_any("options")],
+        &[
+            p_any("secureProtocol"),
+            p_any("secureOptions"),
+            p_any("minVersion"),
+            p_any("maxVersion"),
+        ],
         TypeSpec::Any,
     ),
     property("tls", "DEFAULT_ECDH_CURVE"),
@@ -874,93 +859,6 @@ pub(crate) const API_MANIFEST_PART_1: &[ApiEntry] = &[
     // only need the `runInAsyncScope` shape.
     class("async_hooks", "AsyncResource"),
     class("async_hooks", "AsyncLocalStorage"),
-    method_sig(
-        "argon2",
-        "hash",
-        false,
-        None,
-        &[ParamSpec::Named {
-            name: "password",
-            ty: TypeSpec::String,
-            optional: false,
-        }],
-        TypeSpec::Any,
-    ),
-    method_sig(
-        "argon2",
-        "verify",
-        false,
-        None,
-        &[
-            ParamSpec::Named {
-                name: "hash",
-                ty: TypeSpec::String,
-                optional: false,
-            },
-            ParamSpec::Named {
-                name: "password",
-                ty: TypeSpec::String,
-                optional: false,
-            },
-        ],
-        TypeSpec::Any,
-    ),
-    method_sig(
-        "bcrypt",
-        "hash",
-        false,
-        None,
-        &[
-            ParamSpec::Named {
-                name: "password",
-                ty: TypeSpec::String,
-                optional: false,
-            },
-            ParamSpec::Named {
-                name: "saltOrRounds",
-                ty: TypeSpec::Any,
-                optional: false,
-            },
-        ],
-        TypeSpec::Any,
-    ),
-    method_sig(
-        "bcrypt",
-        "compare",
-        false,
-        None,
-        &[
-            ParamSpec::Named {
-                name: "plaintext",
-                ty: TypeSpec::String,
-                optional: false,
-            },
-            ParamSpec::Named {
-                name: "hash",
-                ty: TypeSpec::String,
-                optional: false,
-            },
-        ],
-        TypeSpec::Any,
-    ),
-    method_sig(
-        "bcrypt",
-        "hashSync",
-        false,
-        None,
-        &[p_str("password"), p_any("saltOrRounds")],
-        TypeSpec::String,
-    ),
-    method_sig(
-        "bcrypt",
-        "compareSync",
-        false,
-        None,
-        &[p_str("plaintext"), p_str("hash")],
-        TypeSpec::Bool,
-    ),
-    method_sig("bcrypt", "genSalt", false, None, &[BCRYPT_ROUNDS], TypeSpec::Any),
-    method_sig("bcrypt", "genSaltSync", false, None, &[BCRYPT_ROUNDS], TypeSpec::String),
     // #5731 — `perry` embedded-asset API for standalone executables.
     // `readEmbedded(path)` returns the bytes of an asset baked in via
     // `perry compile --embed`; `embeddedFiles` / `isStandaloneExecutable`
@@ -1074,8 +972,8 @@ pub(crate) const API_MANIFEST_PART_1: &[ApiEntry] = &[
         "i64",
         false,
         None,
-        &[p_num("value")],
-        TypeSpec::Number,
+        &[p_any("value")],
+        TypeSpec::BigInt,
     ),
     method_sig(
         "perry/native",
@@ -1090,8 +988,8 @@ pub(crate) const API_MANIFEST_PART_1: &[ApiEntry] = &[
         "u64",
         false,
         None,
-        &[p_num("value")],
-        TypeSpec::Number,
+        &[p_any("value")],
+        TypeSpec::BigInt,
     ),
     method_sig(
         "perry/native",

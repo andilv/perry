@@ -11,8 +11,8 @@
 //! every ⊤ creation is recorded, and `record` computes FwdReach from the
 //! seeds over the model's edges (`succ`) and the result rules' dsts.
 use super::*;
-use crate::model::{Cons, Model, NodeId, TOP};
 use crate::r#gen::Gen;
+use crate::model::{Cons, Model, NodeId, TOP};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -41,7 +41,7 @@ fn result_dst(m: &Model, c: &Cons) -> Option<NodeId> {
         Cons::Call { call }
         | Cons::CallThis { call, .. }
         | Cons::New { call }
-        | Cons::NewProgram { call }
+        | Cons::NewProgram { call, .. }
         | Cons::NewNamed { call, .. }
         | Cons::MCall { call, .. } => m.calls[call as usize].ret,
         _ => return None,

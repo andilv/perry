@@ -91,10 +91,13 @@ pub(crate) fn registered_class_keys_array(
         .get(&class_id)
         .copied();
     match entry {
-        Some((addr, field_count, key_count, node)) if addr != 0 => Some((
-            crate::object::ObjectKeys::with_node(addr as *mut ArrayHeader, key_count, node),
-            field_count,
-        )),
+        Some((addr, field_count, key_count, node)) if addr != 0 => {
+            crate::object::canonical_keys::weak_list_read(addr);
+            Some((
+                crate::object::ObjectKeys::with_node(addr as *mut ArrayHeader, key_count, node),
+                field_count,
+            ))
+        }
         _ => class_record_keys(class_id).map(|(keys, field_count, _)| (keys, field_count)),
     }
 }
@@ -208,8 +211,8 @@ pub unsafe extern "C" fn js_object_alloc_null_proto_entries(
 /// `entries` are distinct.
 /// Birth a function's bag with the final key entries; no intermediate
 /// attribute transitions or descriptor-table installs are needed.
-pub(crate) unsafe fn object_alloc_null_proto_with_key_attrs(
-    entries: &[(&str, f64)],
+pub(crate) unsafe fn object_alloc_null_proto_with_key_attrs<K: super::key_attrs::BirthKey>(
+    entries: &[(K, f64)],
     attrs: &[u8],
 ) -> *mut ObjectHeader {
     object_alloc_null_proto_with_key_attrs_and_inline(entries, attrs, entries.len() as u32)
@@ -225,7 +228,7 @@ pub(crate) unsafe fn object_alloc_null_proto_with_key_attrs_room<const ROOM: u32
     entries: &[(&str, f64)],
     attrs: &[u8],
 ) -> *mut ObjectHeader {
-    object_alloc_with_key_attrs_sized::<ROOM>(entries, attrs, entries.len() as u32, true, true)
+    object_alloc_with_key_attrs_sized::<ROOM, _>(entries, attrs, entries.len() as u32, true, true)
 }
 
 /// The same canonical birth with a bounded inline prefix. Remaining fixed
@@ -234,12 +237,14 @@ pub(crate) unsafe fn object_alloc_null_proto_with_key_attrs_room<const ROOM: u32
 ///
 /// # Safety
 /// Same suppression and distinct-key requirements as the full-inline birth.
-pub(crate) unsafe fn object_alloc_null_proto_with_key_attrs_and_inline(
-    entries: &[(&str, f64)],
+pub(crate) unsafe fn object_alloc_null_proto_with_key_attrs_and_inline<
+    K: super::key_attrs::BirthKey,
+>(
+    entries: &[(K, f64)],
     attrs: &[u8],
     inline: u32,
 ) -> *mut ObjectHeader {
-    object_alloc_with_key_attrs_sized::<0>(entries, attrs, inline, true, true)
+    object_alloc_with_key_attrs_sized::<0, _>(entries, attrs, inline, true, true)
 }
 
 /// The canonical birth with `inline` live inline keys in storage of
@@ -247,8 +252,8 @@ pub(crate) unsafe fn object_alloc_null_proto_with_key_attrs_and_inline(
 /// otherwise the object is an ordinary `%Object.prototype%` record. `marked`
 /// is `OBJ_FLAG_PLAIN_ORDINARY`: false only for a record no program value names.
 #[inline(always)]
-unsafe fn object_alloc_with_key_attrs_sized<const ROOM: u32>(
-    entries: &[(&str, f64)],
+unsafe fn object_alloc_with_key_attrs_sized<const ROOM: u32, K: super::key_attrs::BirthKey>(
+    entries: &[(K, f64)],
     attrs: &[u8],
     inline: u32,
     born_null: bool,
@@ -288,8 +293,9 @@ unsafe fn object_alloc_with_key_attrs_sized<const ROOM: u32>(
         let list = super::key_attrs::alloc_key_list(count, true, with_attrs);
         let slots = crate::array::array_elements_ptr(list);
         for (i, (key, _)) in entries.iter().enumerate() {
+            let key = key.as_ref();
             let interned = if key.is_ascii() {
-                crate::string::intern_ascii_literal(key.as_bytes())
+                crate::string::intern_ascii_literal(key)
             } else {
                 let s = crate::string::js_string_from_bytes(key.as_ptr(), key.len() as u32);
                 crate::string::js_string_intern(s, key_content_hash(s))
@@ -349,7 +355,17 @@ unsafe fn object_alloc_with_key_attrs_sized<const ROOM: u32>(
 /// Same suppression and distinct-key requirements as
 /// [`object_alloc_null_proto_with_key_attrs`].
 pub(crate) unsafe fn object_alloc_bag_with_keys(entries: &[(&str, f64)]) -> *mut ObjectHeader {
-    object_alloc_with_key_attrs_sized::<0>(entries, &[], entries.len() as u32, false, false)
+    object_alloc_with_key_attrs_sized::<0, _>(entries, &[], entries.len() as u32, false, false)
+}
+
+/// An object literal born holding `entries` as its data properties, in order.
+///
+/// # Safety
+/// Same suppression and distinct-key requirements as
+/// [`object_alloc_null_proto_with_key_attrs`]; no key is an array index or
+/// `__proto__`.
+pub(crate) unsafe fn object_alloc_literal(entries: &[(&str, f64)]) -> *mut ObjectHeader {
+    object_alloc_with_key_attrs_sized::<0, _>(entries, &[], entries.len() as u32, false, true)
 }
 
 /// R-LIT-ACCESSOR: a fresh object literal whose keys are all static and
@@ -395,7 +411,7 @@ pub unsafe extern "C" fn js_object_alloc_literal_key_attrs(
             }
         })
         .collect();
-    object_alloc_with_key_attrs_sized::<0>(&entries, &attrs, count, false, true)
+    object_alloc_with_key_attrs_sized::<0, _>(&entries, &attrs, count, false, true)
 }
 
 /// Install one half (or both) of a literal accessor in the slot of its key
@@ -416,15 +432,14 @@ pub extern "C" fn js_object_literal_store_accessor(
         let obj_handle = scope.root_raw_mut_ptr(obj);
         let getter = scope.root_nanbox_f64(getter);
         let setter = scope.root_nanbox_f64(setter);
-        let existing = {
-            let obj = obj_handle.get_raw_mut_ptr::<ObjectHeader>();
+        let existing = obj_handle.with_mut_ptr(|obj: *mut ObjectHeader| {
             let (keys, live) = object_keys_and_live_slot_count(obj);
             let slot = super::key_attrs::key_storage_slot(keys.arr(), pos);
             super::accessor_pair::pair_of_value(
                 super::field_get_set::object_field_at_with_live(obj, slot, live).bits(),
             )
             .unwrap_or_default()
-        };
+        });
         let existing_get = scope.root_nanbox_u64(existing.get);
         let existing_set = scope.root_nanbox_u64(existing.set);
         let get_bits = if getter.get_nanbox_u64() == undef {
@@ -432,7 +447,9 @@ pub extern "C" fn js_object_literal_store_accessor(
         } else {
             crate::closure::clone_closure_rebind_this(
                 getter.get_nanbox_u64(),
-                crate::value::js_nanbox_pointer(obj_handle.get_raw_mut_ptr::<ObjectHeader>() as i64),
+                obj_handle.with_const_ptr(|p: *const ObjectHeader| {
+                    crate::value::js_nanbox_pointer(p as i64)
+                }),
             )
         };
         let get_bits = scope.root_nanbox_u64(get_bits);
@@ -441,16 +458,19 @@ pub extern "C" fn js_object_literal_store_accessor(
         } else {
             crate::closure::clone_closure_rebind_this(
                 setter.get_nanbox_u64(),
-                crate::value::js_nanbox_pointer(obj_handle.get_raw_mut_ptr::<ObjectHeader>() as i64),
+                obj_handle.with_const_ptr(|p: *const ObjectHeader| {
+                    crate::value::js_nanbox_pointer(p as i64)
+                }),
             )
         };
         let set_bits = scope.root_nanbox_u64(set_bits);
-        let pair = super::accessor_pair::pair_new(super::accessor_pair::Accessor {
-            get: get_bits.get_nanbox_u64(),
-            set: set_bits.get_nanbox_u64(),
-            ..Default::default()
+        let (pair, obj) = obj_handle.across_mut::<ObjectHeader, _>(|| {
+            super::accessor_pair::pair_new(super::accessor_pair::Accessor {
+                get: get_bits.get_nanbox_u64(),
+                set: set_bits.get_nanbox_u64(),
+                ..Default::default()
+            })
         });
-        let obj = obj_handle.get_raw_mut_ptr::<ObjectHeader>();
         let (keys, _) = object_keys_and_live_slot_count(obj);
         let slot = super::key_attrs::key_storage_slot(keys.arr(), pos);
         let slot_addr =
@@ -553,7 +573,7 @@ pub(crate) unsafe fn build_keys_source_array(
         }
         crate::array::js_array_alloc_with_length(total as u32)
     });
-    let slots = crate::array::array_elements_ptr(arr as *const ArrayHeader) as *mut u64;
+    let slots = crate::array::array_elements_ptr(arr as *const ArrayHeader);
     for i in 0..total {
         // GC_STORE_AUDIT(POINTER_FREE): clearing the unfinished array's slots.
         slots.add(i).write(crate::value::TAG_UNDEFINED);
@@ -572,7 +592,7 @@ pub(crate) unsafe fn build_keys_source_array(
         let bits = crate::value::STRING_TAG | (str_ptr as u64 & crate::value::POINTER_MASK);
         let idx = prefix_len as usize + j;
         // GC_STORE_AUDIT(BARRIERED): keys-array slot is reflected into layout metadata.
-        *(crate::array::array_elements_ptr(arr as *const ArrayHeader) as *mut u64).add(idx) = bits;
+        *crate::array::array_elements_ptr(arr as *const ArrayHeader).add(idx) = bits;
         crate::array::note_array_slot_layout_only(arr, idx, bits);
     }
     // No allocation from here on: `arr` is the address after the last one,
@@ -580,7 +600,7 @@ pub(crate) unsafe fn build_keys_source_array(
     if prefix_len > 0 {
         prefix_handle.with_const_ptr(|prefix: *const ArrayHeader| {
             let src = crate::array::array_elements_ptr(prefix) as *const u64;
-            let dst = crate::array::array_elements_ptr(arr as *const ArrayHeader) as *mut u64;
+            let dst = crate::array::array_elements_ptr(arr as *const ArrayHeader);
             for i in 0..prefix_len as usize {
                 let bits = *src.add(i);
                 // GC_STORE_AUDIT(INIT): parent key copied into the unpublished array.
@@ -595,10 +615,8 @@ pub(crate) unsafe fn build_keys_source_array(
 }
 
 /// Mint (or find) the atom a module pool mints for key literal `name`: a
-/// pool gives one to every non-empty UTF-8 literal of at most
-/// `INTERN_MAX_BYTE_LEN` bytes (a WTF-8 literal holds a lone surrogate, is
-/// not UTF-8, and gets none). Nothing is held across the allocation; the
-/// atom table roots the atom.
+/// pool gives one to every non-empty literal. Nothing is held across the
+/// allocation; the atom table roots the atom.
 fn mint_pool_atom(name: &[u8]) {
     pool_atom_of(name);
 }
@@ -606,10 +624,7 @@ fn mint_pool_atom(name: &[u8]) {
 /// The pool atom of key literal `name` (minted on first use), `None` for a
 /// literal no pool gives one to.
 fn pool_atom_of(name: &[u8]) -> Option<*mut crate::StringHeader> {
-    if name.is_empty()
-        || name.len() > crate::string::INTERN_MAX_BYTE_LEN as usize
-        || std::str::from_utf8(name).is_err()
-    {
+    if name.is_empty() {
         return None;
     }
     let hash = super::key_bytes_hash(name.as_ptr(), name.len());
@@ -628,8 +643,8 @@ fn pool_atom_of(name: &[u8]) -> Option<*mut crate::StringHeader> {
 /// per-class global, then passes that global to this allocator on
 /// every `new ClassName()` call. This eliminates the thread-local
 /// + RefCell::borrow_mut + HashMap::get cost from the hot
-/// allocation path — for benchmarks like `object_create` (1M
-/// `new Point(...)` calls) the SHAPE_CACHE lookup was ~30ns/alloc.
+///   allocation path — for benchmarks like `object_create` (1M
+///   `new Point(...)` calls) the SHAPE_CACHE lookup was ~30ns/alloc.
 ///
 /// `#[inline]` lets whole-program LLVM bitcode linking inline the entire body — including
 /// the `arena_alloc_gc` call — into the user's `new ClassName()`
@@ -780,6 +795,12 @@ pub extern "C" fn js_object_alloc_class_inline_keys_stamped(
     rep: u64,
 ) -> *mut ObjectHeader {
     let shape_id = LayoutWord(shape_id);
+    // The layout the compiler claims for a literal class is the one every
+    // instance is born on.
+    debug_assert!(
+        !crate::object::layout_desc::class_has_literal_family(class_id),
+        "class {class_id} has a fixed literal layout; this birth leaves it"
+    );
 
     // The key count comes from the shape the module-init code minted beside
     // this keys global: the global holds only the array, and the array can
@@ -944,6 +965,13 @@ pub extern "C" fn js_object_alloc_class_with_keys(
         (*ptr).parent_class_id = parent_class_id;
         // GC_STORE_AUDIT(INIT): fresh object starts with no per-object meta record (#6759 B).
         *crate::meta_slot_of!(crate::meta_obj_runtime_born!(ptr)) = ptr::null_mut();
+        // The caller stores its fields one by one and allocates between them, and a collection
+        // reads every slot the shape counts.
+        let fields_ptr = crate::meta_slots_of!(crate::meta_obj_runtime_born!(ptr)) as *mut JSValue;
+        for i in 0..alloc_field_count {
+            // GC_STORE_AUDIT(INIT): fresh object field initialized to undefined.
+            ptr::write(fields_ptr.add(i), JSValue::undefined());
+        }
         crate::gc::layout_init_pointer_free(ptr as *mut u8);
         set_object_keys_with_live(ptr, keys_arr, field_count);
         // #6759 C3 rung 2, completed: birth-stamp here too. #8009 stamped the
@@ -1221,7 +1249,7 @@ pub extern "C" fn js_object_alloc_with_shape(
 /// but the physical allocation reserves enough slots so subsequent
 /// `js_object_set_field_by_name` calls have somewhere to append.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_object_clone_with_extra(
+pub(crate) unsafe extern "C" fn js_object_clone_with_extra(
     src_f64: f64,
     extra_count: u32,
     _static_keys_ptr: *const u8,
@@ -1260,7 +1288,7 @@ pub unsafe extern "C" fn js_object_clone_with_extra(
         (*new_ptr).parent_class_id = 0;
         // GC_STORE_AUDIT(INIT): fresh object starts with no per-object meta record (#6759 B).
         *crate::meta_slot_of!(crate::meta_obj_runtime_born!(new_ptr)) = ptr::null_mut();
-        let fields_ptr = crate::meta_slots_of!(crate::meta_obj_runtime_born!(new_ptr)) as *mut u64;
+        let fields_ptr = crate::meta_slots_of!(crate::meta_obj_runtime_born!(new_ptr));
         for i in 0..phys_slots as usize {
             // GC_STORE_AUDIT(INIT): freshly allocated clone field slot is initialized pointer-free.
             ptr::write(fields_ptr.add(i), crate::value::TAG_UNDEFINED);
@@ -1305,7 +1333,7 @@ pub unsafe extern "C" fn js_object_clone_with_extra(
 
     // Copy source fields (as raw f64/u64 words — preserves NaN-boxing)
     let src_fields = (src_ptr as *const u8).add(header_size) as *const u64;
-    let dst_fields = crate::meta_slots_of!(crate::meta_obj_runtime_born!(new_ptr)) as *mut u64;
+    let dst_fields = crate::meta_slots_of!(crate::meta_obj_runtime_born!(new_ptr));
     for i in 0..src_field_count as usize {
         let field_val = *src_fields.add(i);
         // Guard: null POINTER_TAG (0x7FFD_0000_0000_0000) is never legitimate — replace with undefined
@@ -1368,17 +1396,12 @@ pub unsafe extern "C" fn js_object_clone_with_extra(
 /// `{...a, ...b}` to apply each additional spread after the first has been cloned via
 /// `js_object_clone_with_extra`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_object_copy_own_fields(dst_i64: i64, src_f64: f64) {
-    // Extract dst pointer (may be NaN-boxed or raw)
-    let dst_bits = dst_i64 as u64;
-    let dst_top16 = dst_bits >> 48;
-    let dst_raw = if dst_top16 >= 0x7FF8 {
-        (dst_bits & 0x0000_FFFF_FFFF_FFFF) as usize
-    } else {
-        dst_bits as usize
-    };
-    if dst_raw < 0x10000 {
-        return;
+pub(crate) unsafe extern "C" fn js_object_copy_own_fields(dst_i64: i64, src_f64: f64) {
+    // `dst` is an object, NaN-boxed or raw; nothing else takes fields.
+    let dst_raw = crate::value::addr_class::receiver_addr(dst_i64 as u64);
+    match crate::value::addr_class::try_read_gc_header(dst_raw) {
+        Some(h) if crate::gc_type_is_object!(h.obj_type) => {}
+        _ => return,
     }
     let dst = dst_raw as *mut ObjectHeader;
 
@@ -1429,9 +1452,17 @@ pub unsafe extern "C" fn js_object_copy_own_fields(dst_i64: i64, src_f64: f64) {
     {
         let scope = crate::gc::RuntimeHandleScope::new();
         let dst_h = scope.root_raw_mut_ptr(dst);
-        if super::native_module::copy_native_module_exports(src, |key_ptr, value| {
-            js_object_set_field_by_name(dst_h.get_raw_mut_ptr::<ObjectHeader>(), key_ptr, value);
-        }) {
+        if super::native_module::copy_native_module_exports(
+            src,
+            |_| false,
+            |key_ptr, value| {
+                js_object_set_field_by_name(
+                    dst_h.get_raw_mut_ptr::<ObjectHeader>(),
+                    key_ptr,
+                    value,
+                );
+            },
+        ) {
             return;
         }
     }
@@ -1442,9 +1473,6 @@ pub unsafe extern "C" fn js_object_copy_own_fields(dst_i64: i64, src_f64: f64) {
         return;
     }
     let key_count = src_keys.count() as usize;
-    let alloc_limit = crate::object::object_inline_capacity(src) as usize;
-    let header_size = std::mem::size_of::<ObjectHeader>();
-    let src_fields = (src as *const u8).add(header_size) as *const u64;
 
     // Iterate up to `key_count`, not `min(key_count, src_field_count)`.
     // For objects with overflow fields (≥9 keys) `src_field_count` caps
@@ -1478,14 +1506,13 @@ pub unsafe extern "C" fn js_object_copy_own_fields(dst_i64: i64, src_f64: f64) {
         if key_ptr.is_null() {
             continue;
         }
-        let i = src_keys.storage_slot(i as u32) as usize;
-        let field_f64 = if i < alloc_limit {
-            let field_bits = *src_fields.add(i);
-            f64::from_bits(field_bits)
-        } else {
-            let v = js_object_get_field(src, i as u32);
-            f64::from_bits(v.bits())
-        };
+        let field_f64 = f64::from_bits(
+            crate::object::field_get_set::js_object_get_key_field(src, i as u32).bits(),
+        );
         js_object_set_field_by_name(dst, key_ptr, field_f64);
     }
 }
+
+#[cfg(test)]
+#[path = "class_birth_slots_tests.rs"]
+mod class_birth_slots_tests;

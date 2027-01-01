@@ -3,16 +3,18 @@
 //! Contains `lower_string_method`, `lower_string_self_append`,
 //! `lower_string_coerce_concat`, and `lower_string_concat`.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use perry_hir::Expr;
 
-use crate::expr::{i32_bool_to_nanbox, lower_expr, nanbox_string_inline, unbox_str_handle, FnCtx};
+use crate::expr::{
+    FnCtx, i32_bool_to_nanbox, lend_str_handle, lower_expr, nanbox_string_inline, unbox_str_handle,
+};
 use crate::lower_string_concat::{
-    emit_string_concat_chain, str_operand_handle_tag_dispatched, CONCAT_CHAIN_MAX_PARTS,
+    CONCAT_CHAIN_MAX_PARTS, emit_string_concat_chain, str_operand_handle_tag_dispatched,
 };
 use crate::rooting::{
-    open_rooted_group, operand_may_collect, with_rooted_accumulator, with_rooted_group, Arg,
-    EmittedValue, Repr, RootedGroup,
+    Arg, EmittedValue, Repr, RootedGroup, open_rooted_group, operand_may_collect,
+    with_rooted_accumulator, with_rooted_group,
 };
 use crate::type_analysis::string_value_is_runtime_guaranteed;
 
@@ -21,10 +23,10 @@ mod coerce;
 mod part_eq;
 use crate::types::{DOUBLE, I1, I32, I64, PTR};
 use char_code_at::lower_char_code_at_inline;
-pub(crate) use char_code_at::reset_utf16_cursor;
+pub(crate) use char_code_at::{STRING_HEADER_SIZE, reset_utf16_cursor};
 use coerce::{
-    dispatch_coercions_may_collect, later_coercion_may_collect, lower_coerced_args,
-    pre_coerce_index, pre_coerce_number, pre_coerce_string, StringCoercion,
+    StringCoercion, dispatch_coercions_may_collect, later_coercion_may_collect, lower_coerced_args,
+    pre_coerce_index, pre_coerce_number, pre_coerce_string,
 };
 pub(crate) use part_eq::try_lower_strict_eq as try_lower_part_strict_eq;
 
@@ -122,6 +124,17 @@ pub(crate) fn emit_string_receiver_entry_test(
     char_code_at::emit_string_receiver_entry_test(ctx, pre, recv_box, fail_label)
 }
 
+/// [`emit_string_receiver_entry_test`] for `stmt::int_lane_loop`, which also
+/// reads a payload that is not ASCII: (ASCII, validated).
+pub(crate) fn emit_heap_string_entry_test(
+    ctx: &mut FnCtx<'_>,
+    pre: &str,
+    recv_box: &str,
+    fail_label: &str,
+) -> (String, String) {
+    char_code_at::emit_heap_string_entry_test(ctx, pre, recv_box, fail_label)
+}
+
 /// Lower the receiver of the string method call `object.property(args)`.
 /// The receiver of a receiver-free method (`receiver_free_string_method`)
 /// is read only for the result, so a binding's read there does not mark its
@@ -194,7 +207,7 @@ pub(crate) fn try_lower_certified_string(
 /// The proof of a method call the whole-program facts certify: a string
 /// receiver that reads the original builtin, with operands it takes directly.
 fn certified_string_proof(ctx: &FnCtx<'_>, callee: &Expr, args: &[Expr]) -> Option<StringProof> {
-    use perry_hir::folded_call::{direct_string_call, Site, SITE_DIRECT_STRING};
+    use perry_hir::folded_call::{SITE_DIRECT_STRING, Site, direct_string_call};
     let Expr::PropertyGet {
         property,
         byte_offset,
@@ -214,11 +227,17 @@ fn certified_string_proof(ctx: &FnCtx<'_>, callee: &Expr, args: &[Expr]) -> Opti
         return None;
     }
     debug_assert!(ctx.wpfacts.native_member_calls.contains(byte_offset));
-    Some(if matches!(property.as_str(), "charAt" | "charCodeAt") {
-        StringProof::CertifiedEntry
-    } else {
-        StringProof::Proven
-    })
+    // The entries of these read a growing string where it is.
+    Some(
+        if matches!(
+            property.as_str(),
+            "charAt" | "charCodeAt" | "indexOf" | "trim"
+        ) {
+            StringProof::CertifiedEntry
+        } else {
+            StringProof::Proven
+        },
+    )
 }
 
 fn lower_string_method_with_proof(
@@ -228,6 +247,12 @@ fn lower_string_method_with_proof(
     args: &[Expr],
     proof: Option<StringProof>,
 ) -> Result<String> {
+    // `s.padStart()` / `s.padEnd()`: `maxLength` is `undefined`, ToLength 0
+    // (ECMA-262 22.1.3.17.2 StringPaddingBuiltinsImpl step 2), the string
+    // itself.
+    if matches!(property, "padStart" | "padEnd") && args.is_empty() {
+        return lower_string_method_with_proof(ctx, object, property, &[Expr::Undefined], proof);
+    }
     // A scalar-replaced uppercase local is only admitted when all reads are
     // covered by fused operations. Preserve the source value in its own slot
     // and perform `toUpperCase().indexOf("literal")` without allocating the
@@ -417,7 +442,9 @@ fn lower_string_method_from_box(
 /// `%String.prototype%`'s (or `%Object.prototype%`'s) while those are
 /// unmodified — `Pristine(String)`, one load and test before the arguments.
 /// A modified prototype takes the shared generic path with the same receiver
-/// and arguments; the direct dispatch below is emitted once, unchanged.
+/// and arguments; the direct dispatch below is emitted once, unchanged. The
+/// dispatch reads the receiver's header, so a receiver that is a string only by
+/// its declared type is tested too: another value takes the generic path.
 fn lower_string_method_pristine(
     ctx: &mut FnCtx<'_>,
     object: &Expr,
@@ -426,7 +453,7 @@ fn lower_string_method_pristine(
     group: &RootedGroup<'_>,
     recv: EmittedValue,
 ) -> Result<String> {
-    use crate::builtin_proto::{emit_patched_test, BuiltinProto};
+    use crate::builtin_proto::{BuiltinProto, emit_patched_test};
     let direct_idx = ctx.new_block("strpristine.direct");
     let generic_idx = ctx.new_cold_block("strpristine.generic");
     let merge_idx = ctx.new_block("strpristine.merge");
@@ -434,8 +461,15 @@ fn lower_string_method_pristine(
     let generic_label = ctx.block_label(generic_idx);
     let merge_label = ctx.block_label(merge_idx);
     {
-        let patched = emit_patched_test(ctx, BuiltinProto::String);
-        ctx.block().cond_br(&patched, &generic_label, &direct_label);
+        let mut generic = emit_patched_test(ctx, BuiltinProto::String);
+        if !crate::type_analysis::string_value_is_runtime_guaranteed(ctx, object) {
+            let recv_box = reread_recv(ctx, group, recv);
+            let is_string = crate::lower_call::property_get::emit_is_string_tag(ctx, &recv_box);
+            let blk = ctx.block();
+            let other = blk.xor(I1, &is_string, "true");
+            generic = blk.or(I1, &generic, &other);
+        }
+        ctx.block().cond_br(&generic, &generic_label, &direct_label);
     }
 
     ctx.current_block = generic_idx;
@@ -612,13 +646,13 @@ fn coerce_concat_arg_to_box(ctx: &mut FnCtx<'_>, arg: &Expr, raw_box: &str) -> S
         return raw_box.to_string();
     }
 
+    // The ToString that throws for a Symbol.
     let handle = ctx
         .block()
-        .call(I64, "js_string_coerce", &[(DOUBLE, raw_box)]);
+        .call(I64, "js_template_string_coerce", &[(DOUBLE, raw_box)]);
     crate::expr::nanbox_string_result(ctx.block(), &handle)
 }
 
-#[allow(clippy::too_many_lines)]
 fn lower_string_method_dispatch(
     ctx: &mut FnCtx<'_>,
     object: &Expr,
@@ -627,6 +661,12 @@ fn lower_string_method_dispatch(
     group: &RootedGroup<'_>,
     recv: EmittedValue,
 ) -> Result<String> {
+    // These arms read a first argument; an absent one is `undefined`
+    // (`s.repeat()` is `""`, the others return the string).
+    if args.is_empty() && matches!(property, "padStart" | "padEnd" | "repeat" | "substr") {
+        let args = [Expr::Undefined];
+        return lower_string_method_dispatch(ctx, object, property, &args, group, recv);
+    }
     match property {
         "indexOf" => {
             // No `searchString` → `undefined`, which `js_string_coerce`
@@ -645,7 +685,7 @@ fn lower_string_method_dispatch(
             )?;
             let from_i32 = pre_coerce_index(ctx, &arg_group, args, 1, false)?;
             let recv_box = reread_recv(ctx, group, recv);
-            let recv_handle = unbox_str_handle(ctx.block(), &recv_box);
+            let recv_handle = lend_str_handle(ctx.block(), &recv_box);
             let needle_handle = arg_group.reread_emitted(ctx, needle);
             let blk = ctx.block();
             let result_i32 = if let Some(from_i32) = from_i32 {
@@ -680,7 +720,7 @@ fn lower_string_method_dispatch(
                 .unwrap_or_else(|| "2147483647".to_string());
             let recv_box = reread_recv(ctx, group, recv);
             let blk = ctx.block();
-            let recv_handle = unbox_str_handle(blk, &recv_box);
+            let recv_handle = lend_str_handle(blk, &recv_box);
             let runtime_fn = if property == "slice" {
                 "js_string_slice"
             } else {
@@ -860,12 +900,6 @@ fn lower_string_method_dispatch(
             Ok(result)
         }
         "repeat" => {
-            if args.is_empty() {
-                bail!(
-                    "perry-codegen: String.repeat expects at least 1 arg, got {}",
-                    args.len()
-                );
-            }
             // `ToNumber(count)` runs before the receiver is unboxed
             // (`coerce.rs`): `js_string_repeat` takes the raw receiver.
             let arg_group = lower_coerced_args(ctx, property, args)?;
@@ -1041,13 +1075,6 @@ fn lower_string_method_dispatch(
             Ok(result)
         }
         "padStart" | "padEnd" => {
-            if args.is_empty() {
-                bail!(
-                    "perry-codegen: String.{} expects 1 or 2 args, got {}",
-                    property,
-                    args.len()
-                );
-            }
             // `ToLength(maxLength)` (ECMA-262 §22.1.3.16 `StringPad` step 1)
             // must run — including any `valueOf`/`toString` on an object
             // `maxLength` — BEFORE `ToString(fillString)`, and both before the
@@ -1159,12 +1186,10 @@ fn lower_string_method_dispatch(
             // `(locales, options)` are resolved exactly as `Construct(%Collator%,
             // «locales, options»)` would — CanonicalizeLocaleList then every
             // InitializeCollator GetOption read, each option read ONCE — for the
-            // throwing side effects and the resolved `numeric` flag (#2781,
-            // #5906). Collation ordering otherwise stays locale-neutral (full
-            // ICU deferred). The comparison takes that flag and reads no JS
-            // value, so nothing runs user code once the string addresses are
-            // taken below (#12539).
-            let numeric = if args.len() >= 2 {
+            // throwing side effects and the packed configuration (#2781, #5906).
+            // The comparison takes that and reads no JS value, so nothing runs
+            // user code once the string addresses are taken below (#12539).
+            let config = if args.len() >= 2 {
                 let loc = arg_group.reread(ctx, 1)?;
                 let opts = if args.len() >= 3 {
                     arg_group.reread(ctx, 2)?
@@ -1185,11 +1210,11 @@ fn lower_string_method_dispatch(
             let other_handle = arg_group.reread_emitted(ctx, other);
             let blk = ctx.block();
             // Returns a plain f64 (-1/0/1) — NOT NaN-tagged.
-            let result = if let Some(numeric) = numeric {
+            let result = if let Some(config) = config {
                 Ok(blk.call(
                     DOUBLE,
                     "js_string_locale_compare_resolved",
-                    &[(I64, &recv_handle), (I64, &other_handle), (I32, &numeric)],
+                    &[(I64, &recv_handle), (I64, &other_handle), (I32, &config)],
                 ))
             } else {
                 Ok(blk.call(
@@ -1346,12 +1371,6 @@ fn lower_string_method_dispatch(
             // the rest of the string. Routed to the dedicated runtime helper
             // `js_string_substr`, which coerces both args via ToIntegerOrInfinity
             // (#2897).
-            if args.is_empty() {
-                bail!(
-                    "perry-codegen: String.substr expects 1 or 2 args, got {}",
-                    args.len()
-                );
-            }
             // `ToNumber` of both arguments (spec order, start first) runs before
             // the receiver is unboxed (`coerce.rs`) — `js_string_substr` takes
             // the raw receiver and would otherwise run a `{ valueOf }` with it
@@ -1399,7 +1418,7 @@ fn lower_string_method_dispatch(
                 StringCoercion::Search(&method_id),
                 later_coercion_may_collect(ctx, property, args, 0),
             )?;
-            let pos_i32 = pre_coerce_index(ctx, &arg_group, args, 1, false)?;
+            let pos_i32 = pre_coerce_index(ctx, &arg_group, args, 1, property == "endsWith")?;
             let recv_box = reread_recv(ctx, group, recv);
             let recv_handle = unbox_str_handle(ctx.block(), &recv_box);
             let other_handle = arg_group.reread_emitted(ctx, other);

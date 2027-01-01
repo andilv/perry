@@ -266,7 +266,9 @@ pub extern "C" fn js_string_compare_value(a: f64, b: f64) -> i32 {
 pub(crate) fn compare_primitive_strings(a: f64, b: f64) -> Option<i32> {
     let a_value = crate::JSValue::from_bits(a.to_bits());
     let b_value = crate::JSValue::from_bits(b.to_bits());
-    if a_value.is_string() && b_value.is_string() {
+    if crate::value::is_heap_string_bits(a.to_bits())
+        && crate::value::is_heap_string_bits(b.to_bits())
+    {
         if a.to_bits() == b.to_bits() {
             return Some(0);
         }
@@ -299,6 +301,16 @@ pub(crate) fn compare_primitive_strings(a: f64, b: f64) -> Option<i32> {
     Some(compare_inline_or_mixed_strings(a, b))
 }
 
+#[cold]
+#[inline(never)]
+fn compare_growing_strings(a: f64, b: f64) -> i32 {
+    super::with_string_value_bytes(a, |a| {
+        super::with_string_value_bytes(b, |b| utf16_cmp_bytes(a, b) as i32)
+    })
+    .flatten()
+    .expect("two strings")
+}
+
 #[inline(never)]
 fn compare_inline_or_mixed_strings(a: f64, b: f64) -> i32 {
     if a.to_bits() == b.to_bits() {
@@ -306,8 +318,12 @@ fn compare_inline_or_mixed_strings(a: f64, b: f64) -> i32 {
     }
     let mut a_scratch = [0; crate::value::SHORT_STRING_MAX_LEN];
     let mut b_scratch = [0; crate::value::SHORT_STRING_MAX_LEN];
-    let (a_ptr, a_len) = crate::string::str_bytes_from_jsvalue(a, &mut a_scratch).unwrap();
-    let (b_ptr, b_len) = crate::string::str_bytes_from_jsvalue(b, &mut b_scratch).unwrap();
+    let Some((a_ptr, a_len)) = crate::value::flat_str_bytes(a, &mut a_scratch) else {
+        return compare_growing_strings(a, b);
+    };
+    let Some((b_ptr, b_len)) = crate::value::flat_str_bytes(b, &mut b_scratch) else {
+        return compare_growing_strings(a, b);
+    };
     // There is no allocation or user-code window while these views are live.
     // A null heap-string payload is the legacy empty view; from_raw_parts
     // itself still requires a non-null pointer even for an empty slice.
@@ -410,6 +426,20 @@ fn throw_regexp_search_type_error(method_id: i32) -> ! {
     crate::exception::throw_core(crate::error::CoreError::type_error(msg))
 }
 
+/// Whether `needle` can match one half of a pair: such a match is no match of
+/// the payload bytes.
+fn splits_pairs(needle: *const StringHeader) -> bool {
+    let flags = unsafe { (*needle).flags };
+    flags & STRING_FLAG_HAS_LONE_SURROGATES != 0
+}
+
+/// Whether the code units of `needle` are those of `s` from index `at` on.
+fn units_match_at(s: *const StringHeader, needle: *const StringHeader, at: usize) -> bool {
+    (0..unsafe { (*needle).utf16_len } as usize).all(|i| {
+        js_string_char_code_at(s, (at + i) as i32) == js_string_char_code_at(needle, i as i32)
+    })
+}
+
 /// Check if a string starts with a prefix
 #[unsafe(no_mangle)]
 pub extern "C" fn js_string_starts_with(
@@ -420,6 +450,9 @@ pub extern "C" fn js_string_starts_with(
         return 0;
     }
 
+    if splits_pairs(prefix) {
+        return js_string_starts_with_at(s, prefix, 0);
+    }
     let blen = unsafe { (*s).byte_len };
     let prefix_blen = unsafe { (*prefix).byte_len };
 
@@ -448,6 +481,9 @@ pub extern "C" fn js_string_ends_with(s: *const StringHeader, suffix: *const Str
         return 0;
     }
 
+    if splits_pairs(suffix) {
+        return js_string_ends_with_at(s, suffix, unsafe { (*s).utf16_len } as i32);
+    }
     let blen = unsafe { (*s).byte_len };
     let suffix_blen = unsafe { (*suffix).byte_len };
 
@@ -493,7 +529,11 @@ pub extern "C" fn js_string_starts_with_at(
         pos
     } else {
         let bytes = unsafe { std::slice::from_raw_parts(string_data(s), blen) };
-        utf16_offset_to_byte_offset(bytes, pos)
+        let at = super::slice_range::boundary_at(s, bytes, pos);
+        if at.low || splits_pairs(prefix) {
+            return i32::from(units_match_at(s, prefix, pos));
+        }
+        at.byte
     };
 
     if byte_start + prefix_blen > blen {
@@ -534,7 +574,12 @@ pub extern "C" fn js_string_ends_with_at(
     } else {
         let blen = unsafe { (*s).byte_len } as usize;
         let bytes = unsafe { std::slice::from_raw_parts(string_data(s), blen) };
-        utf16_offset_to_byte_offset(bytes, end_u16)
+        let end = super::slice_range::boundary_at(s, bytes, end_u16);
+        if end.low || splits_pairs(suffix) {
+            let units = unsafe { (*suffix).utf16_len } as usize;
+            return i32::from(units <= end_u16 && units_match_at(s, suffix, end_u16 - units));
+        }
+        end.byte
     };
 
     let suffix_blen = unsafe { (*suffix).byte_len } as usize;
@@ -870,35 +915,22 @@ fn locale_compare_default(a_str: Wtf8Str<'_>, b_str: Wtf8Str<'_>) -> f64 {
 /// `String.prototype.localeCompare(other)` — returns a negative number, zero,
 /// or a positive number.
 ///
-/// **What this guarantees, and what it deliberately does not.** Perry ships no
-/// collation table — no DUCET or CLDR root weights — and no locale tailoring:
-/// the `locales` argument is accepted and ignored. The ordering is
-/// *approximate by design*, not an unimplemented path. See #10094 and the
-/// `localeCompare()` row of `docs/typescript-parity-gaps.md`, which record the
-/// decision not to link ICU data (~27 MB) for this. What it does guarantee:
+/// The root collation (CLDR, as ICU orders it), from the `intl-collation`
+/// install. The compiler selects it for a program that names `localeCompare`;
+/// one that reaches the method by a name it cannot see gets the order below,
+/// without tables:
 ///
 /// 1. **Canonical equivalence.** Decomposed and precomposed spellings of the
 ///    same text compare equal — a mandatory part of the `localeCompare`
 ///    contract (see [`locale_compare_canonical`]).
 /// 2. **Primary: case-insensitive code point order**, with ASCII punctuation
-///    and symbols before digits and letters, including contextual final sigma.
+///    and symbols before digits and letters, including contextual final sigma:
+///    accented letters come after `z`.
 /// 3. **Tertiary: case.** Strings that differ only in case order lowercase
 ///    first, matching the default Unicode tertiary weight (`'a' < 'A'`).
 ///
-/// Because the primary key is the code point rather than a collation weight,
-/// the result differs from Node/ICU wherever root collation reorders the code
-/// point space: accented letters sort after the whole unaccented alphabet
-/// instead of beside their base letter (`ä` is U+00E4, above `z` at U+007A),
-/// and non-ASCII symbols and emoji sort after letters instead of before them. So
-/// `"ä".localeCompare("😀")` is negative here and positive in Node. Note that
-/// the "correct" answer is locale-dependent even with a table — German sorts
-/// `ä` with `a`, Swedish after `z` — which is part of why one untailored table
-/// was not judged worth its bytes.
-///
-/// The relation is nonetheless a strict weak ordering (in fact a total order
-/// on distinct canonical forms), so `Array.prototype.sort` results are
-/// well-defined; `locale_compare_is_a_strict_weak_ordering` proves it over a
-/// mixed-script corpus.
+/// It is a strict weak ordering (`locale_compare_is_a_strict_weak_ordering`),
+/// so `Array.prototype.sort` results are well-defined either way.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_string_locale_compare(a: *const StringHeader, b: *const StringHeader) -> f64 {
     let a_valid = is_valid_string_ptr(a);
@@ -915,11 +947,9 @@ pub extern "C" fn js_string_locale_compare(a: *const StringHeader, b: *const Str
     // SAFETY: both pointers were just validated; the borrows do not outlive
     // the comparison, which allocates only its own scratch buffers.
     let (a, b) = unsafe { (Wtf8Str::from_header(a), Wtf8Str::from_header(b)) };
-    #[cfg(feature = "intl-collation")]
-    {
-        return crate::intl::locale_compare_with_config(0, a.bytes(), b.bytes());
+    if let Some(order) = crate::intl::collate(0, a.bytes(), b.bytes()) {
+        return f64::from(order as i8);
     }
-    #[allow(unreachable_code)]
     locale_compare_canonical(a, b, locale_compare_default)
 }
 
@@ -993,8 +1023,8 @@ fn locale_compare_numeric(a: Wtf8Str<'_>, b: Wtf8Str<'_>) -> f64 {
 }
 
 /// `String.prototype.localeCompare(other, locales, options)` after the Collator
-/// arguments were resolved by `js_string_resolve_collator_args`: `numeric` is
-/// that call's result (1 = `{ numeric: true }`, natural sort). `locales` and
+/// arguments were resolved by `js_string_resolve_collator_args`: `config` is
+/// that call's result. `locales` and
 /// `options` are NOT passed: they were read before the caller took `a` and `b`,
 /// and this function reads no JS value, so nothing can collect while it holds
 /// the two string addresses (#12539).
@@ -1002,15 +1032,18 @@ fn locale_compare_numeric(a: Wtf8Str<'_>, b: Wtf8Str<'_>) -> f64 {
 pub extern "C" fn js_string_locale_compare_resolved(
     a: *const StringHeader,
     b: *const StringHeader,
-    numeric: i32,
+    config: i32,
 ) -> f64 {
-    #[cfg(feature = "intl-collation")]
     if is_valid_string_ptr(a) && is_valid_string_ptr(b) {
-        // `numeric` is the interned Collator configuration id here.
+        // SAFETY: both pointers were just validated; nothing allocates in the
+        // heap while the borrows live.
         let (a, b) = unsafe { (Wtf8Str::from_header(a), Wtf8Str::from_header(b)) };
-        return crate::intl::locale_compare_with_config(numeric, a.bytes(), b.bytes());
+        if let Some(order) = crate::intl::collate(config, a.bytes(), b.bytes()) {
+            return f64::from(order as i8);
+        }
     }
-    if numeric == 0 || !is_valid_string_ptr(a) || !is_valid_string_ptr(b) {
+    // Without the tables only `numeric` counts, the lowest bit.
+    if config & 1 == 0 || !is_valid_string_ptr(a) || !is_valid_string_ptr(b) {
         // Invalid operands take the validity edge-cases of the default path.
         return js_string_locale_compare(a, b);
     }
@@ -1069,9 +1102,6 @@ pub extern "C" fn js_string_to_well_formed(s: *const StringHeader) -> *mut Strin
             // Lone surrogate → U+FFFD (EF BF BD)
             result.extend_from_slice(&[0xEF, 0xBF, 0xBD]);
             i += 3;
-        } else if b < 0x80 {
-            result.push(b);
-            i += 1;
         } else if b < 0xC0 {
             result.push(b);
             i += 1;
@@ -1426,7 +1456,6 @@ mod locale_compare_moving_roots_tests {
     fn moving_locale_compare_options_getter_runs_before_the_strings_are_read() {
         let _gc = crate::gc::CopyingNurseryTestGuard::new(0);
         let _triggers = crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-        let _force = crate::gc::knob_overrides::ForcedEvacuationTestGuard::on();
         crate::gc::register_runtime_handle_root_scanner_for_tests();
         crate::gc::gc_register_mutable_root_scanner(
             crate::object::shapes::scan_shape_table_rekey_mut,
@@ -1467,20 +1496,20 @@ mod locale_compare_moving_roots_tests {
         );
 
         assert_eq!(result, -1.0);
-        assert_ne!(
-            a_before,
-            a.get_raw_const_ptr::<StringHeader>() as usize,
-            "the getter's forced moving minor must relocate the first string"
+        assert!(
+            crate::gc::kept_in_place(a_before, a.get_raw_const_ptr::<StringHeader>() as usize),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
         );
-        assert_ne!(
-            b_before,
-            b.get_raw_const_ptr::<StringHeader>() as usize,
-            "the getter's forced moving minor must relocate the second string"
+        assert!(
+            crate::gc::kept_in_place(b_before, b.get_raw_const_ptr::<StringHeader>() as usize),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
         );
-        assert_ne!(
-            options_before,
-            crate::value::js_nanbox_get_pointer(options.get_nanbox_f64()) as usize,
-            "the getter's forced moving minor must relocate its options receiver"
+        assert!(
+            crate::gc::kept_in_place(
+                options_before,
+                crate::value::js_nanbox_get_pointer(options.get_nanbox_f64()) as usize
+            ),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
         );
     }
 }
@@ -1573,7 +1602,6 @@ mod search_value_moving_roots_tests {
     fn search_value_moving_roots_handle_symbol_match_getters_and_primitives() {
         let _gc = crate::gc::CopyingNurseryTestGuard::new(0);
         let _triggers = crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-        let _force = crate::gc::knob_overrides::ForcedEvacuationTestGuard::on();
         let scope = runtime_moving_gc();
 
         for answer in [
@@ -1584,9 +1612,9 @@ mod search_value_moving_roots_tests {
             let before = crate::value::js_nanbox_get_pointer(search.get_nanbox_f64()) as usize;
             assert_eq!(object_string(search.get_nanbox_f64()), "[object Object]");
             let after = crate::value::js_nanbox_get_pointer(search.get_nanbox_f64()) as usize;
-            assert_ne!(
-                before, after,
-                "Symbol.match getter must evacuate the receiver"
+            assert!(
+                crate::gc::kept_in_place(before, after),
+                "page heap: the value must name the same cell after the call, and a collection must have reached it"
             );
             assert_eq!(MATCH_GETTER.with(|state| state.get().1), 1);
         }
@@ -1597,10 +1625,12 @@ mod search_value_moving_roots_tests {
             js_string_search_value_to_string(search.get_nanbox_f64(), 0);
         })
         .expect_err("undefined Symbol.match must fall back to the RegExp internal slot");
-        assert_ne!(
-            before,
-            crate::value::js_nanbox_get_pointer(search.get_nanbox_f64()) as usize,
-            "undefined getter must evacuate the RegExp receiver"
+        assert!(
+            crate::gc::kept_in_place(
+                before,
+                crate::value::js_nanbox_get_pointer(search.get_nanbox_f64()) as usize
+            ),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
         );
         assert_eq!(MATCH_GETTER.with(|state| state.get().1), 1);
         let error = crate::value::js_nanbox_get_pointer(thrown) as *mut crate::error::ErrorHeader;
@@ -1616,9 +1646,9 @@ mod search_value_moving_roots_tests {
         })
         .expect_err("truthy Symbol.match must reject a RegExp-like search value");
         let after = crate::value::js_nanbox_get_pointer(search.get_nanbox_f64()) as usize;
-        assert_ne!(
-            before, after,
-            "truthy getter must also force receiver evacuation"
+        assert!(
+            crate::gc::kept_in_place(before, after),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
         );
         assert_eq!(MATCH_GETTER.with(|state| state.get().1), 1);
         let error = crate::value::js_nanbox_get_pointer(thrown) as *mut crate::error::ErrorHeader;

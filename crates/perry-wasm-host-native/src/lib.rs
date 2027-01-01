@@ -11,11 +11,11 @@
 //! That keeps the wasmi version surface small and lets us swap engines
 //! (wasmtime, etc.) behind the same shape later.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{
-    atomic::{AtomicI32, AtomicU64, Ordering},
     Arc,
+    atomic::{AtomicI32, AtomicU64, Ordering},
 };
 
 use wasmi::{
@@ -52,9 +52,9 @@ impl WasmVal {
     }
 }
 
-/// Opaque compiled module. Cheap to clone (Arc).
+/// Opaque compiled module. Cheap to clone.
 #[derive(Clone)]
-pub struct WasmModuleHandle(Arc<ModuleInner>);
+pub struct WasmModuleHandle(Rc<ModuleInner>);
 
 struct ModuleInner {
     /// The store generation whose engine compiled the module: its instances
@@ -86,7 +86,6 @@ static NEXT_MODULE_ID: AtomicU64 = AtomicU64::new(1);
 
 fn diagnostics_enabled() -> bool {
     std::env::var_os("PERRY_WASM_TRACE").is_some()
-        || std::env::var_os("PERRY_WASM_DIAGNOSTICS").is_some()
 }
 
 fn trace_module(module: &ModuleInner, event: &str) {
@@ -144,10 +143,6 @@ impl WasmInstanceHandle {
     fn store(&self) -> &Store<()> {
         unsafe { &*self.inner.store }
     }
-
-    fn store_mut(&mut self) -> &mut Store<()> {
-        unsafe { &mut *self.inner.store }
-    }
 }
 
 /// One resolved export: the `Func` handle, its signature, and the argument /
@@ -159,131 +154,6 @@ struct CachedExport {
     results: Box<[ValType]>,
     args: Vec<Val>,
     outs: Vec<Val>,
-}
-
-#[derive(Clone, Copy)]
-struct PendingTableValue {
-    bits: u64,
-    is_null: bool,
-    external: *mut c_void,
-}
-
-enum PendingTableOp {
-    Set {
-        name: String,
-        index: usize,
-        value: PendingTableValue,
-    },
-    Grow {
-        name: String,
-        delta: usize,
-        value: PendingTableValue,
-    },
-}
-
-struct ActiveInstanceTables {
-    instance: usize,
-    lengths: HashMap<String, usize>,
-    overrides: HashMap<(String, usize), PendingTableValue>,
-    ops: Vec<PendingTableOp>,
-}
-
-thread_local! {
-    /// JS imports may call methods on an exported table while wasmi already
-    /// has the instance Store mutably borrowed. Queue those mutations until
-    /// the Wasm call unwinds instead of re-entering the same Store through the
-    /// C ABI (which would create aliased mutable Rust references).
-    static ACTIVE_INSTANCE_TABLES: RefCell<Vec<ActiveInstanceTables>> = const { RefCell::new(Vec::new()) };
-}
-
-fn begin_instance_call(inst: &mut WasmInstanceHandle, store: &impl AsContext<Data = ()>) {
-    let instance_id = inst as *mut WasmInstanceHandle as usize;
-    let mut lengths = HashMap::new();
-    for export in inst.inner._module.0.module.exports() {
-        let ExternType::Table(_) = export.ty() else {
-            continue;
-        };
-        let Some(table) = inst.inner.instance.get_table(store, export.name()) else {
-            continue;
-        };
-        if let Ok(len) = usize::try_from(table.size(store)) {
-            lengths.insert(export.name().to_string(), len);
-        }
-    }
-    ACTIVE_INSTANCE_TABLES.with(|active| {
-        active.borrow_mut().push(ActiveInstanceTables {
-            instance: instance_id,
-            lengths,
-            overrides: HashMap::new(),
-            ops: Vec::new(),
-        });
-    });
-}
-
-fn finish_instance_call(inst: &mut WasmInstanceHandle) -> Result<(), WasmHostError> {
-    let instance_id = inst as *mut WasmInstanceHandle as usize;
-    let active = ACTIVE_INSTANCE_TABLES.with(|active| active.borrow_mut().pop());
-    let Some(active) = active else {
-        return Ok(());
-    };
-    debug_assert_eq!(active.instance, instance_id);
-    for op in active.ops {
-        match op {
-            PendingTableOp::Set { name, index, value } => {
-                let Some(table) = instance_table(inst, &name) else {
-                    return Err(WasmHostError::Runtime(format!(
-                        "table export {name:?} disappeared during imported callback"
-                    )));
-                };
-                let Some(value) = table_value(
-                    inst,
-                    table,
-                    value.bits,
-                    value.is_null as i32,
-                    value.external,
-                ) else {
-                    return Err(WasmHostError::Runtime("invalid table value".into()));
-                };
-                table
-                    .set(inst.store_mut(), index as u64, value)
-                    .map_err(|error| WasmHostError::Runtime(error.to_string()))?;
-            }
-            PendingTableOp::Grow { name, delta, value } => {
-                let Some(table) = instance_table(inst, &name) else {
-                    return Err(WasmHostError::Runtime(format!(
-                        "table export {name:?} disappeared during imported callback"
-                    )));
-                };
-                let Some(value) = table_value(
-                    inst,
-                    table,
-                    value.bits,
-                    value.is_null as i32,
-                    value.external,
-                ) else {
-                    return Err(WasmHostError::Runtime("invalid table value".into()));
-                };
-                table
-                    .grow(inst.store_mut(), delta as u64, value)
-                    .map_err(|error| WasmHostError::Runtime(error.to_string()))?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn with_active_instance_tables<R>(
-    instance: usize,
-    f: impl FnOnce(&mut ActiveInstanceTables) -> R,
-) -> Option<R> {
-    ACTIVE_INSTANCE_TABLES.with(|active| {
-        let mut active = active.borrow_mut();
-        let state = active
-            .iter_mut()
-            .rev()
-            .find(|state| state.instance == instance)?;
-        Some(f(state))
-    })
 }
 
 pub type WasmImportCallback = unsafe extern "C" fn(
@@ -351,9 +221,16 @@ pub fn validate(bytes: &[u8]) -> bool {
     with_host_runtime(|runtime| Module::new(runtime.engine, bytes).is_ok()).unwrap_or(false)
 }
 
+/// The external indices and the names of the export section, in its order.
+#[derive(Default)]
+struct ExportOrder {
+    indices: Box<[usize]>,
+    names: Box<[Box<str>]>,
+}
+
 /// The export section's external indices. wasmi's `ExportType` carries only
 /// the name and type, and an external's identity is its index.
-fn export_order(bytes: &[u8]) -> Result<(Box<[usize]>, Box<[Box<str>]>), WasmHostError> {
+fn export_order(bytes: &[u8]) -> Result<ExportOrder, WasmHostError> {
     let compile_error =
         |error: wasmparser::BinaryReaderError| WasmHostError::Compile(error.to_string());
     for payload in wasmparser::Parser::new(0).parse_all(bytes) {
@@ -365,10 +242,13 @@ fn export_order(bytes: &[u8]) -> Result<(Box<[usize]>, Box<[Box<str>]>), WasmHos
                 indices.push(export.index as usize);
                 names.push(Box::<str>::from(export.name));
             }
-            return Ok((indices.into(), names.into()));
+            return Ok(ExportOrder {
+                indices: indices.into(),
+                names: names.into(),
+            });
         }
     }
-    Ok((Box::default(), Box::default()))
+    Ok(ExportOrder::default())
 }
 
 /// Compile bytes to a module. No imports resolved at this stage.
@@ -377,15 +257,15 @@ pub fn compile(bytes: &[u8]) -> Result<WasmModuleHandle, WasmHostError> {
         let engine = runtime.engine.clone();
         let module =
             Module::new(&engine, bytes).map_err(|e| WasmHostError::Compile(e.to_string()))?;
-        let (export_indices, export_names) = export_order(bytes)?;
-        let inner = Arc::new(ModuleInner {
+        let exports = export_order(bytes)?;
+        let inner = Rc::new(ModuleInner {
             generation: host_runtime::current(),
             engine,
             module,
             diagnostic_id: NEXT_MODULE_ID.fetch_add(1, Ordering::Relaxed),
             byte_len: bytes.len(),
-            export_indices,
-            export_names,
+            export_indices: exports.indices,
+            export_names: exports.names,
         });
         trace_module(&inner, "compiled");
         Ok(WasmModuleHandle(inner))
@@ -405,7 +285,7 @@ pub fn instantiate(module: &WasmModuleHandle) -> Result<WasmInstanceHandle, Wasm
     instantiate_with_import_callbacks(module, None, None, 0)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn instantiate_with_import_callback(
     module: &WasmModuleHandle,
     import_callback: Option<WasmImportCallback>,
@@ -440,7 +320,7 @@ fn instantiate_with_import_callbacks(
                     import_kind,
                 )
             })
-            .unwrap_or(std::ptr::null_mut());
+            .unwrap_or_default();
         if !resolved.is_null() {
             let external = extern_in(resolved, module.0.generation).ok_or_else(|| {
                 WasmHostError::Link(format!(
@@ -476,10 +356,9 @@ fn instantiate_with_import_callbacks(
                         callback_module.as_str(),
                         "wasi_snapshot_preview1" | "wasi_unstable"
                     ) && callback_name == "proc_exit"
+                        && let Some(Val::I32(code)) = params.first()
                     {
-                        if let Some(Val::I32(code)) = params.first() {
-                            callback_exit_code.store(*code, Ordering::Relaxed);
-                        }
+                        callback_exit_code.store(*code, Ordering::Relaxed);
                     }
                     if let Some(callback) = import_callback {
                         let mut arg_kinds = Vec::with_capacity(params.len());
@@ -690,7 +569,7 @@ fn call_resolved_export(
     }
 
     let mut native_custody = None;
-    let call_result = host_runtime::with_generation(inst.inner.generation, |runtime| {
+    host_runtime::with_generation(inst.inner.generation, |runtime| {
         if native_gc::installed() {
             let roots = native_gc::snapshot(
                 &runtime.store,
@@ -699,7 +578,6 @@ fn call_resolved_export(
             .map_err(|error| wasmi::Error::new(error.to_string()))?;
             native_custody = native_gc::CallGuard::enter(&roots);
         }
-        begin_instance_call(inst, &runtime.store);
         // Split the borrow: the call needs the store mutably while reading the
         // cached argument buffer and filling the cached result buffer, and all
         // three are disjoint fields of the same `InstanceInner`.
@@ -717,11 +595,7 @@ fn call_resolved_export(
             ))
         },
         |result| result.map_err(|e| WasmHostError::Runtime(e.to_string())),
-    );
-    let table_result = finish_instance_call(inst);
-    call_result?;
-    table_result?;
-    Ok(())
+    )
 }
 
 /// Decode the results of the most recent [`call_resolved_export`].
@@ -774,7 +648,7 @@ pub fn call_export(
 // `perry_wasm_host_string_free`).
 // ────────────────────────────────────────────────────────────────────────
 
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{CString, c_char, c_void};
 use std::slice;
 
 fn capture_err(out_err: *mut *mut c_char, e: WasmHostError) {
@@ -790,6 +664,10 @@ fn capture_err(out_err: *mut *mut c_char, e: WasmHostError) {
 // facility; a browser realm has no WASI, so the native host refuses to create
 // a context. The entry points exist because the shared host-ops table lists
 // them.
+/// Refuses: this host has no WASI. The other parameters are not read.
+///
+/// # Safety
+/// `out_err` is null or writable for one pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn perry_wasm_host_wasi_new(
     _config: *const u8,
@@ -805,8 +683,12 @@ pub unsafe extern "C" fn perry_wasm_host_wasi_new(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn perry_wasm_host_wasi_drop(_context: *mut c_void) {}
+pub extern "C" fn perry_wasm_host_wasi_drop(_context: *mut c_void) {}
 
+/// Refuses: no WASI context exists here. The other parameters are not read.
+///
+/// # Safety
+/// `out_err` is null or writable for one pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn perry_wasm_host_wasi_call(
     _context: *mut c_void,
@@ -839,11 +721,7 @@ pub extern "C" fn perry_wasm_host_validate(bytes: *const u8, len: usize) -> i32 
         return 0;
     }
     let slice = unsafe { slice::from_raw_parts(bytes, len) };
-    if validate(slice) {
-        1
-    } else {
-        0
-    }
+    if validate(slice) { 1 } else { 0 }
 }
 
 /// Compile bytes to an opaque module handle. Returns NULL on error and writes
@@ -1209,29 +1087,97 @@ mod externals;
 // The unit tests link no runtime to register with.
 #[cfg(not(test))]
 mod ops;
-mod tables;
-pub use tables::WASM_VAL_KIND_NONE;
-use tables::*;
+/// Consume the status captured by WASI `proc_exit`, if that import ran.
+#[unsafe(no_mangle)]
+pub extern "C" fn perry_wasm_host_instance_take_exit_code(
+    inst: *mut WasmInstanceHandle,
+    out_code: *mut i32,
+) -> i32 {
+    if out_code.is_null() {
+        return 0;
+    }
+    let Some(inst) = (unsafe { inst.as_mut() }) else {
+        return 0;
+    };
+    let code = inst.inner.exit_code.swap(i32::MIN, Ordering::Relaxed);
+    if code == i32::MIN {
+        return 0;
+    }
+    unsafe { *out_code = code };
+    1
+}
+
+/// Numeric value type tags for the C ABI — must match
+/// `perry_wasm_host_call_export`'s `arg_kinds` / `ret_kind` encoding.
+pub const WASM_VAL_KIND_I32: u8 = 0;
+pub const WASM_VAL_KIND_I64: u8 = 1;
+pub const WASM_VAL_KIND_F32: u8 = 2;
+pub const WASM_VAL_KIND_F64: u8 = 3;
+pub const WASM_VAL_KIND_EXTERNREF: u8 = 4;
+pub const WASM_VAL_KIND_NONE: u8 = 0xFF;
+
+/// Call an export by name. Args are encoded as parallel arrays:
+/// `arg_kinds[i]` is the type tag, `arg_bits[i]` is the raw 64-bit payload
+/// (i32/f32 widened, i64/f64 as-is). On success writes every result into the
+/// parallel output arrays and sets `*out_count`. On error returns 0 and writes
+/// `*out_err`.
+/// Resolve an export function to a stable handle so repeated calls skip the
+/// by-name lookup and the `FuncType` clone (#9611). Returns 0 when the
+/// instance has no function export by that name; any other value is an opaque
+/// handle for [`perry_wasm_host_call_export_by_handle`].
+#[unsafe(no_mangle)]
+pub extern "C" fn perry_wasm_host_instance_export_handle(
+    inst: *mut WasmInstanceHandle,
+    name: *const c_char,
+    name_len: usize,
+) -> usize {
+    if inst.is_null() || name.is_null() {
+        return 0;
+    }
+    let inst = unsafe { &mut *inst };
+    let name_bytes = unsafe { slice::from_raw_parts(name as *const u8, name_len) };
+    let Ok(name) = std::str::from_utf8(name_bytes) else {
+        return 0;
+    };
+    resolve_export(inst, name).map_or(0, |index| index + 1)
+}
 
 const JS_NULL_BITS: u64 = 0x7FFC_0000_0000_0002;
 
+/// The arguments of a C call: parallel arrays of `count` kinds and values.
+struct CallArgs {
+    kinds: *const u8,
+    bits: *const u64,
+    count: usize,
+}
+
+/// Where a C call writes its results: parallel arrays of `capacity` kinds and
+/// values, and how many it wrote.
+struct CallResults {
+    kinds: *mut u8,
+    bits: *mut u64,
+    capacity: usize,
+    count: *mut usize,
+}
+
 /// Shared marshalling for both C call paths: decode the argument arrays, run
 /// the export, and encode the results into the caller's output arrays.
-#[allow(clippy::too_many_arguments)]
 fn call_export_c_abi(
     inst: &mut WasmInstanceHandle,
     index: usize,
-    arg_kinds: *const u8,
-    arg_bits: *const u64,
-    arg_count: usize,
-    out_kinds: *mut u8,
-    out_bits: *mut u64,
-    out_capacity: usize,
-    out_count: *mut usize,
+    call_args: CallArgs,
+    results: CallResults,
     out_err: *mut *mut c_char,
 ) -> i32 {
-    let kinds = unsafe { slice::from_raw_parts(arg_kinds, arg_count) };
-    let bits = unsafe { slice::from_raw_parts(arg_bits, arg_count) };
+    let arg_count = call_args.count;
+    let kinds = unsafe { slice::from_raw_parts(call_args.kinds, arg_count) };
+    let bits = unsafe { slice::from_raw_parts(call_args.bits, arg_count) };
+    let CallResults {
+        kinds: out_kinds,
+        bits: out_bits,
+        capacity: out_capacity,
+        count: out_count,
+    } = results;
     let mut args: Vec<WasmVal> = Vec::with_capacity(arg_count);
     for i in 0..arg_count {
         let v = match kinds[i] {
@@ -1290,7 +1236,6 @@ fn call_export_c_abi(
 /// Call an export previously resolved by
 /// [`perry_wasm_host_instance_export_handle`].
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub extern "C" fn perry_wasm_host_call_export_by_handle(
     inst: *mut WasmInstanceHandle,
     handle: usize,
@@ -1316,19 +1261,22 @@ pub extern "C" fn perry_wasm_host_call_export_by_handle(
     call_export_c_abi(
         inst,
         handle - 1,
-        arg_kinds,
-        arg_bits,
-        arg_count,
-        out_kinds,
-        out_bits,
-        out_capacity,
-        out_count,
+        CallArgs {
+            kinds: arg_kinds,
+            bits: arg_bits,
+            count: arg_count,
+        },
+        CallResults {
+            kinds: out_kinds,
+            bits: out_bits,
+            capacity: out_capacity,
+            count: out_count,
+        },
         out_err,
     )
 }
 
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub extern "C" fn perry_wasm_host_call_export(
     inst: *mut WasmInstanceHandle,
     name: *const c_char,
@@ -1370,19 +1318,24 @@ pub extern "C" fn perry_wasm_host_call_export(
     call_export_c_abi(
         inst,
         index,
-        arg_kinds,
-        arg_bits,
-        arg_count,
-        out_kinds,
-        out_bits,
-        out_capacity,
-        out_count,
+        CallArgs {
+            kinds: arg_kinds,
+            bits: arg_bits,
+            count: arg_count,
+        },
+        CallResults {
+            kinds: out_kinds,
+            bits: out_bits,
+            capacity: out_capacity,
+            count: out_count,
+        },
         out_err,
     )
 }
 
 #[cfg(test)]
 mod tests {
+    use super::externals::*;
     use super::*;
 
     /// Minimal `(module (func (export "add") (param i32 i32) (result i32)
@@ -1805,70 +1758,50 @@ mod tests {
         );
     }
 
+    /// The runtime keys a Map with the number as an `f64`, which is exact while
+    /// the upper word is the store, of which a process makes few.
+    #[test]
+    fn a_function_has_one_number() {
+        let module = compile(LIVE_MEMORY_MULTI_WASM).expect("compile");
+        let mut inst = instantiate(&module).expect("instantiate");
+        let mut number = |name: &std::ffi::CStr| {
+            let function = perry_wasm_host_instance_export_extern(
+                &mut inst,
+                name.as_ptr(),
+                name.to_bytes().len(),
+            );
+            let id = perry_wasm_host_func_id(function);
+            perry_wasm_host_extern_drop(function);
+            id
+        };
+        let (load, store) = (number(c"load"), number(c"store"));
+        assert_eq!(load, number(c"load"));
+        assert_ne!(load as u32, store as u32);
+        assert_eq!(load >> 32, store >> 32);
+    }
+
     #[test]
     fn exported_externref_table_round_trips_host_values() {
         let module = compile(EXTERNREF_TABLE_WASM).expect("compile");
         let mut inst = instantiate(&module).expect("instantiate");
-        let name = b"refs";
+        let table = perry_wasm_host_instance_export_extern(&mut inst, c"refs".as_ptr(), 4);
+        assert_eq!(perry_wasm_host_table_len(table), 2);
+        let null = std::ptr::null_mut();
+        assert_eq!(perry_wasm_host_table_set(table, 1, 0x1234, 0, null), 1);
+        let (mut bits, mut is_null) = (0, 1);
         assert_eq!(
-            perry_wasm_host_instance_table_len(
-                &mut inst,
-                name.as_ptr() as *const c_char,
-                name.len()
-            ),
-            2
-        );
-        assert_eq!(
-            perry_wasm_host_instance_table_set(
-                &mut inst,
-                name.as_ptr() as *const c_char,
-                name.len(),
-                1,
-                0x1234,
-                0,
-                std::ptr::null_mut(),
-            ),
-            1
-        );
-        let mut bits = 0;
-        let mut is_null = 1;
-        assert_eq!(
-            perry_wasm_host_instance_table_get(
-                &mut inst,
-                name.as_ptr() as *const c_char,
-                name.len(),
-                1,
-                &mut bits,
-                &mut is_null,
-                std::ptr::null_mut(),
-            ),
+            perry_wasm_host_table_get(table, 1, &mut bits, &mut is_null, std::ptr::null_mut()),
             1
         );
         assert_eq!((bits, is_null), (0x1234, 0));
 
         let mut old_len = 0;
         assert_eq!(
-            perry_wasm_host_instance_table_grow(
-                &mut inst,
-                name.as_ptr() as *const c_char,
-                name.len(),
-                3,
-                0,
-                1,
-                std::ptr::null_mut(),
-                &mut old_len,
-            ),
+            perry_wasm_host_table_grow(table, 3, 0, 1, null, &mut old_len),
             1
         );
-        assert_eq!(old_len, 2);
-        assert_eq!(
-            perry_wasm_host_instance_table_len(
-                &mut inst,
-                name.as_ptr() as *const c_char,
-                name.len()
-            ),
-            5
-        );
+        assert_eq!((old_len, perry_wasm_host_table_len(table)), (2, 5));
+        perry_wasm_host_extern_drop(table);
     }
 
     unsafe extern "C" fn reentrant_table_import_callback(
@@ -1884,72 +1817,43 @@ mod tests {
         _result_bits: *mut u64,
         _result_count: usize,
     ) -> i32 {
-        let inst = context as *mut WasmInstanceHandle;
-        let name = b"refs";
-        let mut old_len = 0;
+        let table = context as *mut c_void;
+        let null = std::ptr::null_mut();
+        let (mut old_len, mut bits, mut is_null) = (0, 0, 1);
         assert_eq!(
-            perry_wasm_host_instance_table_grow(
-                inst,
-                name.as_ptr() as *const c_char,
-                name.len(),
-                2,
-                0,
-                1,
-                std::ptr::null_mut(),
-                &mut old_len,
-            ),
+            perry_wasm_host_table_grow(table, 2, 0, 1, null, &mut old_len),
             1
         );
-        assert_eq!(old_len, 2);
+        assert_eq!((old_len, perry_wasm_host_table_len(table)), (2, 4));
+        assert_eq!(perry_wasm_host_table_set(table, 3, 0x5678, 0, null), 1);
         assert_eq!(
-            perry_wasm_host_instance_table_set(
-                inst,
-                name.as_ptr() as *const c_char,
-                name.len(),
-                3,
-                0x5678,
-                0,
-                std::ptr::null_mut(),
-            ),
+            perry_wasm_host_table_get(table, 3, &mut bits, &mut is_null, std::ptr::null_mut()),
             1
         );
+        assert_eq!((bits, is_null), (0x5678, 0));
         1
     }
 
     #[test]
-    fn table_mutations_from_import_callbacks_are_deferred_safely() {
+    fn an_import_callback_changes_the_table_of_the_running_instance() {
         let module = compile(EXTERNREF_TABLE_CYCLE_WASM).expect("compile");
         let mut inst =
             instantiate_with_import_callback(&module, Some(reentrant_table_import_callback), 0)
                 .expect("instantiate");
-        let context = &mut inst as *mut WasmInstanceHandle as usize as u64;
-        inst.inner.import_context.store(context, Ordering::Relaxed);
+        let table = perry_wasm_host_instance_export_extern(&mut inst, c"refs".as_ptr(), 4);
+        inst.inner
+            .import_context
+            .store(table as usize as u64, Ordering::Relaxed);
         call_export(&mut inst, "start", &[]).expect("start");
 
-        let name = b"refs";
+        assert_eq!(perry_wasm_host_table_len(table), 4);
+        let (mut bits, mut is_null) = (0, 1);
         assert_eq!(
-            perry_wasm_host_instance_table_len(
-                &mut inst,
-                name.as_ptr() as *const c_char,
-                name.len(),
-            ),
-            4
-        );
-        let mut bits = 0;
-        let mut is_null = 1;
-        assert_eq!(
-            perry_wasm_host_instance_table_get(
-                &mut inst,
-                name.as_ptr() as *const c_char,
-                name.len(),
-                3,
-                &mut bits,
-                &mut is_null,
-                std::ptr::null_mut(),
-            ),
+            perry_wasm_host_table_get(table, 3, &mut bits, &mut is_null, std::ptr::null_mut()),
             1
         );
         assert_eq!((bits, is_null), (0x5678, 0));
+        perry_wasm_host_extern_drop(table);
     }
 
     #[test]
@@ -2108,10 +2012,7 @@ pub use store_generations::*;
 /// This rejects a live handle or active callback instead of dropping its Store.
 #[unsafe(no_mangle)]
 pub extern "C" fn perry_wasm_host_agent_finish_v2() -> i32 {
-    if !native_gc::quiescent()
-        || !host_runtime::all_idle()
-        || ACTIVE_INSTANCE_TABLES.with(|s| !s.borrow().is_empty())
-    {
+    if !native_gc::quiescent() || !host_runtime::all_idle() || host_runtime::active().is_some() {
         return 0;
     }
     if !host_runtime::reset_agent() {

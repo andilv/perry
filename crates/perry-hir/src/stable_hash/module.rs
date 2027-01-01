@@ -1,8 +1,8 @@
 //! `SH` impls for the top-level `Module` and its imports/exports.
 //! Split out of `stable_hash.rs` (no behavior change).
 
-use super::primitives::{tag, SH};
 use super::StableHasher;
+use super::primitives::{SH, tag};
 use crate::ir::*;
 
 // --- Module ----------------------------------------------------------------
@@ -22,6 +22,7 @@ impl SH for Module {
         let Module {
             native_class_image,
             native_module_facts,
+            native_mode,
             browser_code_type,
             native_script_completion_local,
             native_function_sources,
@@ -55,7 +56,7 @@ impl SH for Module {
             extern_funcs,
             init_was_unrolled,
             has_top_level_await,
-            byte_offset: _,
+            byte_offset,
             async_init_function,
             init_kind,
             async_step_closures,
@@ -68,6 +69,8 @@ impl SH for Module {
             // Observational source metadata does not affect emitted code and
             // therefore must not invalidate the object cache.
             local_source_spans: _,
+            // Spent by the passes before the hash is taken.
+            mixed_class_locals: _,
             gen_param_prologue_len,
             requested_modules,
             locally_redeclared_imports,
@@ -77,8 +80,19 @@ impl SH for Module {
             type_augmentations: _,
             imported_globals,
         } = self;
+        h.position(*byte_offset);
         native_class_image.hash(h);
         native_module_facts.hash(h);
+        let mut typed_variables: Option<Vec<_>> =
+            native_mode.as_ref().map(|names| names.iter().collect());
+        if let Some(names) = &mut typed_variables {
+            names.sort_unstable();
+        }
+        typed_variables.is_some().hash(h);
+        for (at, name) in typed_variables.into_iter().flatten() {
+            at.hash(h);
+            name.hash(h);
+        }
         browser_code_type.map(|kind| kind as u32).hash(h);
         native_script_completion_local.hash(h);
         let mut native_sources: Vec<_> = native_function_sources.iter().collect();
@@ -118,11 +132,16 @@ impl SH for Module {
                 }
                 syntax.module_capability_uses.hash(h);
                 syntax.descriptor_capability_uses.hash(h);
+                syntax.names_module_cache.hash(h);
             }
         }
         imports.hash(h);
         exports.hash(h);
-        requested_modules.hash(h);
+        (requested_modules.len() as u64).hash(h);
+        for request in requested_modules {
+            request.specifier.hash(h);
+            request.deferred.hash(h);
+        }
         locally_redeclared_imports.hash(h);
         for g in imported_globals {
             tag(h, 0x4947);
@@ -423,7 +442,14 @@ mod family_syntax_tests {
             .as_mut()
             .unwrap()
             .module_capability_uses += 1;
-        assert_ne!(once, crate::stable_hash::hash_module(&module));
+        let used = crate::stable_hash::hash_module(&module);
+        assert_ne!(once, used);
+        module
+            .class_family_syntax
+            .as_mut()
+            .unwrap()
+            .names_module_cache = true;
+        assert_ne!(used, crate::stable_hash::hash_module(&module));
         assert_eq!(
             crate::stable_hash::hash_module(&module),
             crate::stable_hash::hash_module(&module.clone())

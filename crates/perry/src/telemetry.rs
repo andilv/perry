@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::io::IsTerminal;
 use std::sync::{Mutex, OnceLock};
 
-use crate::commands::publish::{load_config, save_config};
+use crate::commands::saved_config::{load_config, save_config};
 
 /// Pending telemetry completion signals. Each `send_event` pushes a receiver;
 /// `flush()` drains them with a timeout so the process doesn't exit too early.
@@ -138,18 +138,29 @@ pub(crate) fn generate_client_id() -> String {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
         let nanos = t.as_nanos();
-        for i in 0..16 {
-            bytes[i] = ((nanos >> (i * 4)) & 0xFF) as u8;
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = ((nanos >> (i * 4)) & 0xFF) as u8;
         }
     }
 
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3],
-        bytes[4], bytes[5],
-        bytes[6], bytes[7],
-        bytes[8], bytes[9],
-        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
     )
 }
 

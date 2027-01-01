@@ -14,15 +14,15 @@
 
 use std::collections::HashMap;
 
-use anyhow::{anyhow, bail, Context as AnyhowContext, Result};
+use anyhow::{Context as AnyhowContext, Result, anyhow, bail};
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
 use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
-use inkwell::types::BasicTypeEnum;
+use inkwell::types::{AsTypeRef, BasicTypeEnum};
 use inkwell::values::{
     AsValueRef, BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue,
-    InstructionValue, PhiValue,
+    InstructionValue, PhiValue, PointerValue,
 };
 use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
 
@@ -36,7 +36,6 @@ mod text;
 mod types;
 mod vector;
 #[cfg(test)]
-#[allow(unused_imports)]
 pub(crate) use from_text::{add_function_from_text, add_function_from_text_with};
 
 /// LLVM's numeric id for the `preserve_none` calling convention
@@ -135,6 +134,8 @@ impl<'ctx, 'm> FnStream<'ctx, 'm> {
     }
 }
 
+type PendingPhi<'ctx> = (PhiValue<'ctx>, BasicTypeEnum<'ctx>, Vec<(String, String)>);
+
 struct FnReader<'ctx, 'm> {
     ctx: &'ctx Context,
     module: &'m Module<'ctx>,
@@ -148,7 +149,7 @@ struct FnReader<'ctx, 'm> {
     vals: HashMap<String, BasicValueEnum<'ctx>>,
     /// Phi incomings deferred until every register is defined
     /// (loop-carried values are forward references at phi-build time).
-    pending_phis: Vec<(PhiValue<'ctx>, BasicTypeEnum<'ctx>, Vec<(String, String)>)>,
+    pending_phis: Vec<PendingPhi<'ctx>>,
     /// Non-phi forward references (measured in the corpus: the megamorphic
     /// `idispatch.tower` shape uses a register before its defining block
     /// appears in the text). Each unresolved `%reg` use gets a placeholder
@@ -484,10 +485,10 @@ impl<'ctx, 'm> FnReader<'ctx, 'm> {
         if let Some((ph, scratch)) = self.placeholders.remove(name) {
             rauw(name, ph, v)?;
             if let Some(inst) = ph.as_instruction_value() {
-                let _ = inst.erase_from_basic_block();
+                inst.erase_from_basic_block();
             }
             if let Some(inst) = scratch.as_instruction_value() {
-                let _ = inst.erase_from_basic_block();
+                inst.erase_from_basic_block();
             }
         }
         self.vals.insert(name.to_string(), v);
@@ -820,10 +821,17 @@ impl<'ctx, 'm> FnReader<'ctx, 'm> {
     }
 
     fn gep(&mut self, dst: &str, rest: &str) -> Result<BasicValueEnum<'ctx>> {
-        let (inbounds, rest) = match rest.strip_prefix("inbounds ") {
-            Some(r) => (true, r),
-            None => (false, rest),
-        };
+        let mut flags = 0;
+        let mut rest = rest;
+        while let Some((word, tail)) = rest.split_once(' ') {
+            flags |= match word {
+                "inbounds" => llvm_sys::LLVMGEPFlagInBounds,
+                "nusw" => llvm_sys::LLVMGEPFlagNUSW,
+                "nuw" => llvm_sys::LLVMGEPFlagNUW,
+                _ => break,
+            };
+            rest = tail;
+        }
         let parts = split_top_level(rest);
         if parts.len() < 2 {
             bail!("bad getelementptr");
@@ -838,15 +846,22 @@ impl<'ctx, 'm> FnReader<'ctx, 'm> {
             let (ity, itok) = ty_and_val(part)?;
             idx.push(self.val(basic_type(self.ctx, ity)?, itok)?.into_int_value());
         }
-        let name = dst.trim_start_matches('%');
+        let name = std::ffi::CString::new(dst.trim_start_matches('%'))?;
+        let mut idx: Vec<_> = idx.iter().map(|v| v.as_value_ref()).collect();
+        // SAFETY: the builder is positioned in this function's block, and the
+        // operands are values and types of the same context. (inkwell has no
+        // builder with these flags.)
         let v = unsafe {
-            if inbounds {
-                self.builder.build_in_bounds_gep(pointee, p, &idx, name)
-            } else {
-                self.builder.build_gep(pointee, p, &idx, name)
-            }
-        }
-        .map_err(be)?;
+            PointerValue::new(llvm_sys::core::LLVMBuildGEPWithNoWrapFlags(
+                self.builder.as_mut_ptr(),
+                pointee.as_type_ref(),
+                p.as_value_ref(),
+                idx.as_mut_ptr(),
+                idx.len() as u32,
+                name.as_ptr(),
+                flags,
+            ))
+        };
         Ok(v.into())
     }
 
@@ -931,10 +946,10 @@ impl<'ctx, 'm> FnReader<'ctx, 'm> {
         // Validate the whole prefix as a return type before committing to
         // this branch: an ordinary quoted callee or operand may itself
         // contain the substring ` asm `.
-        if let Some((ret_tok, asm_rest)) = rest.split_once(" asm ") {
-            if ret_tok == "void" || basic_type(self.ctx, ret_tok).is_ok() {
-                return self.call_asm(dst, ret_tok, asm_rest, preserve_none);
-            }
+        if let Some((ret_tok, asm_rest)) = rest.split_once(" asm ")
+            && (ret_tok == "void" || basic_type(self.ctx, ret_tok).is_ok())
+        {
+            return self.call_asm(dst, ret_tok, asm_rest, preserve_none);
         }
 
         // Return type is the first top-level token; everything from the
@@ -1826,6 +1841,7 @@ impl<'ctx, 'm> FnReader<'ctx, 'm> {
                 gc_leaf,
                 no_inline,
                 cold,
+                frame,
             } => {
                 let mut argv: Vec<BasicMetadataValueEnum> = Vec::with_capacity(args.len());
                 let mut argtys: Vec<inkwell::types::BasicMetadataTypeEnum> =
@@ -1878,6 +1894,13 @@ impl<'ctx, 'm> FnReader<'ctx, 'm> {
                         self.ctx.create_enum_attribute(id, 0),
                     );
                 }
+                if let Some(symbol) = frame {
+                    site.add_attribute(
+                        inkwell::attributes::AttributeLoc::Function,
+                        self.ctx
+                            .create_string_attribute(crate::function::COPIED_FRAME_ATTR, symbol),
+                    );
+                }
                 if *gc_leaf {
                     site.add_attribute(
                         inkwell::attributes::AttributeLoc::Function,
@@ -1899,6 +1922,7 @@ impl<'ctx, 'm> FnReader<'ctx, 'm> {
                 args,
                 gc_leaf,
                 cold,
+                frame,
             } => {
                 let mut argv: Vec<BasicMetadataValueEnum> = Vec::with_capacity(args.len());
                 let mut argtys: Vec<inkwell::types::BasicMetadataTypeEnum> =
@@ -1921,6 +1945,13 @@ impl<'ctx, 'm> FnReader<'ctx, 'm> {
                     site.add_attribute(
                         inkwell::attributes::AttributeLoc::Function,
                         self.ctx.create_enum_attribute(id, 0),
+                    );
+                }
+                if let Some(symbol) = frame {
+                    site.add_attribute(
+                        inkwell::attributes::AttributeLoc::Function,
+                        self.ctx
+                            .create_string_attribute(crate::function::COPIED_FRAME_ATTR, symbol),
                     );
                 }
                 if *gc_leaf {

@@ -1,8 +1,8 @@
 //! The native-browser lowering's direct and spread member calls.
 
 use super::build::ArgItem;
-use crate::model::*;
 use crate::r#gen::{Fx, Gen};
+use crate::model::*;
 use perry_hir::{ArrayElement, Expr};
 
 impl<'a> Gen<'a> {
@@ -36,7 +36,7 @@ impl<'a> Gen<'a> {
         };
         let o = self.expr(fx, recv);
         let i = self.expr(fx, key);
-        self.to_property_key(i);
+        self.convert_to_property_key(i);
         // The first argument's constant key, as a member call's
         // (`call_expr`: a tag a host relation maps, `createElement('p')`).
         let lit = match items.first() {
@@ -54,8 +54,9 @@ impl<'a> Gen<'a> {
             match g.read_key(mi, key) {
                 Key::Named(a) => {
                     g.m.named_calls.insert(call, (a, o));
+                    let at = g.callee_gate(fx, o);
                     g.m.cons(
-                        o,
+                        at,
                         Cons::MCall {
                             key: Key::Named(a),
                             call,
@@ -64,8 +65,9 @@ impl<'a> Gen<'a> {
                 }
                 Key::Any(_) => {
                     let shape = g.key_shape(mi, key);
+                    let at = g.callee_gate(fx, o);
                     g.m.cons(
-                        o,
+                        at,
                         Cons::IdxMCall {
                             idx: i,
                             call,

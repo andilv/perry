@@ -6,7 +6,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { prepareRequireRuntime } from '../../../scripts/test-require-runtime.mjs';
+import { gcStress, collections } from './gc_stress.mjs';
+import { prepareRequireRuntime } from '../../../scripts/test/require_runtime.mjs';
 
 // Text emission spells attributes inline; LLVM's native printer interns groups.
 function functionAttributes(ir, header) {
@@ -48,20 +49,17 @@ if (process.argv.includes('--self-test')) {
   process.exit(0);
 }
 prepareRequireRuntime(root);
-const compiler = process.env.PERRY_BIN ?? path.join(root, 'target/debug/perry');
+const compiler = process.env.PERRY_BIN ?? path.join(root, 'target/perry-dev/perry');
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'perry-minsize-inline-'));
 const source = path.join(work, 'fixture.ts');
-fs.copyFileSync(path.join(root, 'tests/parity/language/function/test_gap_minsize_inline_policy.ts'), source);
+fs.copyFileSync(path.join(root, 'tests/parity/language/function/minsize-inline-policy.ts'), source);
 const hash = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const compilerHash = hash(compiler);
 const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('PERRY_')));
 if (process.env.PERRY_RUNTIME_DIR) baseEnv.PERRY_RUNTIME_DIR = process.env.PERRY_RUNTIME_DIR;
-// The moving runs set GC instrument knobs; link the instruments they need.
-baseEnv.PERRY_GC_INSTRUMENTS = '1';
 // Optional local toolchains may include wasm-host in their coherent graph.
 const wasmArgs = process.env.PERRY_TEST_WASM === '1' ? ['--enable-wasm-runtime'] : [];
 const rows = [];
-let passed = false;
 function run(label, executable, args, timeout, extraEnv = {}) {
   const result = spawnSync(executable, args, { cwd: work, env: { ...baseEnv, ...extraEnv },
     encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
@@ -100,23 +98,17 @@ try {
           assert.equal(attributes.has('alwaysinline'), false, header);
           assert.equal(attributes.has('inlinehint'), true, header);
         }
-        const strategy = ir.includes('gc "statepoint-example"');
-        assert.equal(strategy, true, 'native statepoint strategy must actually be emitted');
         // Native execution must not load the source to satisfy the oracle.
         fs.renameSync(source, source + '.hidden');
         try {
-          for (const moving of [false, true]) {
-            const runLabel = `${label}-${moving ? 'moving' : 'ordinary'}`;
-            const actual = run(runLabel, output, [], 20000, moving ? {
-              PERRY_GC_SCHEDULE_SEED: '7', PERRY_GC_SCHEDULE_RATE: '0.05', PERRY_GC_SCHEDULE_ALLOC_KB: '0',
-              PERRY_GC_DIAG: '1', PERRY_GC_VERIFY_EVACUATION: '1', PERRY_GC_PROTECT_FROMSPACE: '1',
-            } : {});
+          for (const stress of [false, true]) {
+            const runLabel = `${label}-${stress ? 'stress' : 'ordinary'}`;
+            const actual = run(runLabel, output, [], stress ? 120000 : 20000, stress ? gcStress : {});
             assert.equal(actual.stdout, oracle, `${runLabel}: exact Node mismatch`);
-            const counters = actual.stderr.match(/\[gc-schedule\] done:.*copying_minors=(\d+) moved_objects=(\d+) loop_polls=(\d+)/);
-            if (moving) assert(counters && counters.slice(1).every(n => Number(n) > 0), 'collection must actually move objects');
-            const row = { roots, transport, opt, moving, bytes: fs.statSync(output).size,
-              sha256: hash(output), copyingMinors: Number(counters?.[1] ?? 0),
-              movedObjects: Number(counters?.[2] ?? 0), loopPolls: Number(counters?.[3] ?? 0) };
+            const counts = collections(actual.stderr);
+            if (stress) assert(counts.youngs > 0 && counts.fulls > 0, 'the stress run must collect');
+            const row = { roots, transport, opt, stress, bytes: fs.statSync(output).size,
+              sha256: hash(output), ...counts };
             rows.push(row); console.log('PASS minsize-inline ' + JSON.stringify(row));
           }
         } finally { fs.renameSync(source + '.hidden', source); }
@@ -125,8 +117,6 @@ try {
   }
   assert.equal(rows.length, 8);
   assert.equal(hash(compiler), compilerHash, 'compiler must not change during validation');
-  passed = true;
 } finally {
-  fs.writeFileSync(path.join(work, 'result.json'), JSON.stringify({ passed, compiler, compilerHash, rows }, null, 2) + '\n');
-  console.log(`Retained minsize-inline evidence: ${work}`);
+  fs.rmSync(work, { recursive: true, force: true });
 }

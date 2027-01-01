@@ -3,8 +3,8 @@
 //! (`optimized_libs::features`).
 
 use crate::feature_hooks::Hook;
-use crate::object::global_this::ConstructorStatics;
 use crate::object::ObjectHeader;
+use crate::object::global_this::ConstructorStatics;
 
 type Install = fn(*mut ObjectHeader, *mut ObjectHeader, *mut ObjectHeader);
 type Call = unsafe fn(*mut ObjectHeader, &str, *const f64, usize) -> Option<f64>;
@@ -13,8 +13,8 @@ type CallAny = unsafe fn(*mut ObjectHeader, &str, *const f64, usize, bool) -> Op
 pub(crate) static PROTOTYPES: Hook<Install> = Hook::empty();
 pub(crate) static STATICS: Hook<fn(&mut ConstructorStatics)> = Hook::empty();
 pub(crate) static NEXT: Hook<unsafe fn(*mut ObjectHeader) -> f64> = Hook::empty();
-pub(crate) static DISPATCH: Hook<unsafe fn(*mut ObjectHeader, &str, *const f64, usize) -> f64> =
-    Hook::empty();
+pub(crate) type DispatchFn = unsafe fn(*mut ObjectHeader, &str, *const f64, usize) -> f64;
+pub(crate) static DISPATCH: Hook<DispatchFn> = Hook::empty();
 static ON_BUILTIN: Hook<Call> = Hook::empty();
 static ON_ITERATOR: Hook<CallAny> = Hook::empty();
 

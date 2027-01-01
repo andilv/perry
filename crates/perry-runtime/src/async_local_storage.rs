@@ -3,13 +3,10 @@
 //! Native implementation of Node.js AsyncLocalStorage from `async_hooks`.
 //! Provides run(), getStore(), enterWith(), exit(), and disable().
 
-use crate::array::{js_array_length, ArrayHeader};
+use crate::array::{ArrayHeader, js_array_length};
 use crate::closure::JsThis;
-use crate::closure::{is_closure_ptr, js_closure_call_array, ClosureHeader};
+use crate::closure::{ClosureHeader, js_closure_call_array};
 use crate::native_payload::{self, NativePayloadFamily, PayloadMiss, PayloadPrototype};
-
-const POINTER_TAG: u64 = 0x7FFD_0000_0000_0000;
-const POINTER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 // Keep the active context in the single runtime provider. Preserve these
 // extern provider calls even when this module is linked through the native
@@ -27,22 +24,17 @@ unsafe extern "C" {
 /// #3092 — `AsyncLocalStorage#run`/`#exit` must reject a non-callable callback
 /// with a `TypeError`, matching Node (which throws through its function-apply
 /// path). Returns the validated `ClosureHeader` pointer for a callable value,
-/// or diverges via `js_throw`. The POINTER_TAG check guards `is_closure_ptr`
-/// from the short-string/double bit patterns that can otherwise look
-/// pointer-ish enough to segfault.
+/// or diverges via `js_throw`.
 unsafe fn validate_callback(callback: f64) -> *const ClosureHeader {
-    let bits = callback.to_bits();
-    if (bits & !POINTER_MASK) == POINTER_TAG {
-        let ptr = (bits & POINTER_MASK) as usize;
-        if is_closure_ptr(ptr) {
-            return ptr as *const ClosureHeader;
-        }
+    let function = crate::closure::extract_closure_ptr(callback);
+    if !function.is_null() {
+        return function;
     }
     let message = "callback is not a function";
     let scope = crate::gc::RuntimeHandleScope::new();
     let msg = crate::string::js_string_from_bytes(message.as_ptr(), message.len() as u32);
     let msg = scope.root_string_ptr(msg);
-    crate::exception::throw_core(msg.with_mut_ptr(|msg| crate::error::CoreError::type_error(msg)))
+    crate::exception::throw_core(msg.with_mut_ptr(crate::error::CoreError::type_error))
 }
 
 /// #3093 — invoke a validated callback with the forwarded rest arguments.
@@ -65,7 +57,7 @@ unsafe fn call_with_forwarded_args(cb: *const ClosureHeader, args_array: i64) ->
     let data = if arr.is_null() || len == 0 {
         std::ptr::null()
     } else {
-        crate::array::array_elements_ptr(arr as *const ArrayHeader) as *const f64
+        crate::array::array_elements_ptr(arr) as *const f64
     };
     js_closure_call_array(
         closure_env,
@@ -152,7 +144,7 @@ fn throw_invalid_receiver() -> ! {
     let scope = crate::gc::RuntimeHandleScope::new();
     let msg = crate::string::js_string_from_bytes(message.as_ptr(), message.len() as u32);
     let msg = scope.root_string_ptr(msg);
-    crate::exception::throw_core(msg.with_mut_ptr(|msg| crate::error::CoreError::type_error(msg)))
+    crate::exception::throw_core(msg.with_mut_ptr(crate::error::CoreError::type_error))
 }
 
 pub(crate) fn resolve_async_local_storage_token(receiver: i64) -> Option<i64> {
@@ -230,7 +222,7 @@ pub extern "C" fn js_async_local_storage_new() -> f64 {
 /// store, return result. `args_array` carries the `...args` packed by the
 /// codegen `NA_VARARGS` lowering (#3093).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_async_local_storage_run(
+pub(crate) unsafe extern "C" fn js_async_local_storage_run(
     receiver: i64,
     store: f64,
     callback: f64,
@@ -295,7 +287,7 @@ pub extern "C" fn js_async_local_storage_enter_with(receiver: i64, store: f64) {
 /// restore stack. `args_array` carries the `...args` packed by the codegen
 /// `NA_VARARGS` lowering (#3093).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_async_local_storage_exit(
+pub(crate) unsafe extern "C" fn js_async_local_storage_exit(
     receiver: i64,
     callback: f64,
     args_array: i64,

@@ -1,4 +1,4 @@
-use perry_hir::{types::Type, CompareOp, Expr, Function, Module, Param, Stmt, UpdateOp};
+use perry_hir::{CompareOp, Expr, Function, Module, Param, Stmt, UpdateOp, types::Type};
 
 fn scanner_ir(receiver_type: Type) -> String {
     scanner_ir_with(receiver_type, vec![])
@@ -20,6 +20,7 @@ fn scanner_ir_with(receiver_type: Type, prelude: Vec<Stmt>) -> String {
             default: None,
             decorators: vec![],
             is_rest: false,
+            optional: false,
             arguments_object: None,
         }],
         return_type: Type::Any,
@@ -156,8 +157,21 @@ fn a_rebound_parameter_has_no_cursor() {
     // reuse the first one's offsets.
     let rebind = Stmt::Expr(Expr::LocalSet(1, Box::new(Expr::String("x".into()))));
     let ir = scanner_ir_with(Type::String, vec![rebind]);
-    assert!(!ir.contains("call i32 @js_string_utf16_unit_at_cursor"));
+    assert!(!ir.contains("cca.cursor"), "{ir}");
     assert!(ir.contains("cca.slow"));
+    // The integer copy of the loop keeps a place of its own. It writes no
+    // string, and finds its start again each time the loop is entered.
+    let mut seen = 0;
+    for entry in ir.split("\nfor.int_lane.start.done").skip(1) {
+        let entry = entry.split("\n\n").next().unwrap();
+        assert!(entry.contains("store i64 "), "{entry}");
+        seen += 1;
+    }
+    assert!(seen > 0, "premise: the integer copy\n{ir}");
+    assert!(
+        !ir.contains("call i32 @js_string_utf16_unit_at_cursor"),
+        "{ir}"
+    );
 }
 
 /// `for (let i = 0; i < 20; i++) { const t = s + ""; [t = "x";] t.charCodeAt(i); }`:
@@ -208,6 +222,7 @@ fn local_scanner_ir(rebind: bool) -> String {
             default: None,
             decorators: vec![],
             is_rest: false,
+            optional: false,
             arguments_object: None,
         }],
         return_type: Type::Any,

@@ -35,8 +35,10 @@ pub(crate) unsafe fn is_array_object(obj: *const ObjectHeader) -> bool {
 ///
 /// `is_array_object` cannot tell a stub apart: it keeps
 /// `obj_type == GC_TYPE_ARRAY`, and only the `GC_FLAG_FORWARDED` bit plus the
-/// clobbered payload distinguish it — so only the chain walk can. Falls back to
-/// the raw cast when the chain does not resolve.
+/// clobbered payload distinguish it — so only the chain walk can. The caller
+/// has read `GC_TYPE_ARRAY` (or a lazy array's type) from `obj`'s header. An
+/// array the resolver refuses has no usable header: the answer is null, never
+/// the address that was refused.
 ///
 /// Numeric descriptor operations resolve this same owner for every side-table
 /// read and write; mixing an alias with the live header strands descriptor entries.
@@ -44,13 +46,12 @@ pub(crate) unsafe fn is_array_object(obj: *const ObjectHeader) -> bool {
 // cold owner walk out of line avoids duplicating clean_arr_ptr's full fallback.
 #[inline(never)]
 pub(super) unsafe fn array_header(obj: *const ObjectHeader) -> *const crate::array::ArrayHeader {
-    let raw = obj as *const crate::array::ArrayHeader;
-    let cleaned = crate::array::clean_arr_ptr(raw);
-    if cleaned.is_null() {
-        raw
-    } else {
-        cleaned
-    }
+    let arr = crate::array::clean_headed_arr_ptr(
+        obj as *const crate::array::ArrayHeader,
+        &*gc_header_for(obj),
+    );
+    debug_assert!(!arr.is_null(), "no live array behind {obj:p}");
+    arr
 }
 
 /// `*mut` sibling of [`array_header`].
@@ -230,10 +231,10 @@ pub(crate) unsafe fn array_set_length_from_descriptor(
         if has_writable && new_writable {
             return false; // can't re-enable writability on a non-configurable prop
         }
-        if let Some(n) = new_len {
-            if n != old_len {
-                return false; // can't change the value of a non-writable length
-            }
+        if let Some(n) = new_len
+            && n != old_len
+        {
+            return false; // can't change the value of a non-writable length
         }
     }
 
@@ -418,22 +419,22 @@ pub(crate) unsafe fn define_array_property(
         } else {
             None
         };
-        if let Some(cur) = cur_attrs {
-            if !cur.configurable() {
-                let cur_accessor = super::get_accessor_descriptor(current_arr() as usize, key_name);
-                let cur_value = if cur_accessor.is_none() {
-                    crate::array::js_array_get_f64(current_arr(), index)
-                } else {
-                    f64::from_bits(crate::value::TAG_UNDEFINED)
-                };
-                if !super::object_ops::nonconfigurable_redefine_allowed(
-                    cur,
-                    cur_accessor,
-                    cur_value,
-                    descriptor,
-                ) {
-                    return Some(false);
-                }
+        if let Some(cur) = cur_attrs
+            && !cur.configurable()
+        {
+            let cur_accessor = super::get_accessor_descriptor(current_arr() as usize, key_name);
+            let cur_value = if cur_accessor.is_none() {
+                crate::array::js_array_get_f64(current_arr(), index)
+            } else {
+                f64::from_bits(crate::value::TAG_UNDEFINED)
+            };
+            if !super::object_ops::nonconfigurable_redefine_allowed(
+                cur,
+                cur_accessor,
+                cur_value,
+                descriptor,
+            ) {
+                return Some(false);
             }
         }
         if desc_has_get || desc_has_set {
@@ -542,6 +543,8 @@ pub(crate) unsafe fn define_array_property(
         // Redefining an index that was previously an accessor back to a data
         // property: clear the accessor pair and publish its successor holder
         // shape, retiring every memo that still claims an accessor.
+        let was_accessor =
+            super::get_accessor_descriptor(current_arr() as usize, key_name).is_some();
         clear_accessor_descriptor(current_arr() as usize, key_name);
         // [[DefineOwnProperty]] writes the slot directly — clear any stale
         // attrs first so the extend helper's [[Set]]-side writability check
@@ -555,12 +558,13 @@ pub(crate) unsafe fn define_array_property(
                 index,
                 value_handle.get_nanbox_f64(),
             );
-        } else if !exists {
+        } else if !exists || was_accessor {
             // A NEW index defined with an attributes-only / generic descriptor
             // (`Object.defineProperty(arr, i, { enumerable: true })`, no `value`)
             // still becomes an own data property whose value defaults to
-            // `undefined`. Materialize the slot so the index counts as an own
-            // property for reflection (`hasOwnProperty`, `verifyProperty`).
+            // `undefined`, and so does one that was an accessor. Materialize the
+            // slot so the index counts as an own property for reflection
+            // (`hasOwnProperty`, `verifyProperty`).
             crate::array::js_array_set_f64_extend(
                 current_arr(),
                 index,
@@ -735,8 +739,8 @@ pub(crate) unsafe fn define_array_property(
         clear_accessor_descriptor(current_obj() as usize, key_name);
     }
 
-    // Write the value: an explicit `value` wins; a NEW property with no value
-    // defaults to `undefined`; a redefine that omits `value` keeps the current.
+    // Write the value: an explicit `value` wins; a NEW property or a former accessor
+    // with no value defaults to `undefined`; a redefine that omits `value` keeps the current.
     // Setting a new property can allocate its pairs array and relocate the
     // receiver. The descriptor-field reads below can collect again, so reload
     // the rooted receiver only after every probe has finished.
@@ -746,7 +750,7 @@ pub(crate) unsafe fn define_array_property(
             current_key(),
             value_handle.get_nanbox_f64(),
         );
-    } else if !exists {
+    } else if !exists || cur_accessor.is_some() {
         crate::array::array_named_property_set(
             current_arr(),
             current_key(),

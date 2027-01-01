@@ -43,7 +43,8 @@ pub extern "C" fn js_array_concat(
     let kind = unsafe { crate::value::addr_class::try_read_tracked_gc_header(src as usize) }
         .map(|header| unsafe { header.as_ref().obj_type });
     if kind == Some(crate::gc::GC_TYPE_SET) && crate::set::is_registered_set(src as usize) {
-        let arr = crate::set::js_set_to_array(src as *const crate::set::SetHeader);
+        let arr =
+            crate::collection_hook_slots::js_set_to_array(src as *const crate::set::SetHeader);
         return js_array_concat(dest, arr);
     }
     // Same treatment for Maps — `[...map]` materializes [key, value]
@@ -53,7 +54,7 @@ pub extern "C" fn js_array_concat(
     // companion `Array.from(map)` path goes through `js_array_clone`
     // which already has the matching Map arm.
     if kind == Some(crate::gc::GC_TYPE_MAP) && crate::map::is_registered_map(src as usize) {
-        let arr = crate::map::js_map_entries(src as *const crate::map::MapHeader);
+        let arr = crate::collection_hook_slots::js_map_entries(src as *const crate::map::MapHeader);
         return js_array_concat(dest, arr);
     }
     // Issue #578: typed-array source — materialize through the per-kind
@@ -150,14 +151,9 @@ pub extern "C" fn js_array_concat(
             return result;
         }
 
-        // Grow once, then publish only the newly appended slots through the
-        // ordinary array store protocol. The destination's existing layout
-        // and remembered-set coverage survive `js_array_grow`; rebuilding the
-        // layout from slot zero after every fixed-size append made repeated
-        // `push(...chunk)` scan the complete accumulated prefix and therefore
-        // grow quadratically. Advancing `length` one slot at a time keeps the
-        // all-pointer and homogeneous-element append proofs exact, while each
-        // new edge receives its layout note and write barrier.
+        // Grow once, then append the run. The destination's existing layout and
+        // remembered-set coverage survive `js_array_grow`, so the cost follows
+        // the appended elements and not the accumulated prefix.
         let scope = crate::gc::RuntimeHandleScope::new();
         let source_handle = scope.root_raw_const_ptr(src);
         let dest_handle = scope.root_raw_mut_ptr(dest_resolved);
@@ -180,56 +176,7 @@ pub extern "C" fn js_array_concat(
         if source.is_null() || result.is_null() {
             return result;
         }
-        let source_elements = crate::array::array_elements_ptr(source) as *const f64;
-        for i in 0..src_len as usize {
-            let source_value = *source_elements.add(i);
-            // Array iteration observes a hole as `undefined`; the internal
-            // TAG_HOLE sentinel must not escape into the destination.
-            let value = if source_value.to_bits() == crate::value::TAG_HOLE {
-                f64::from_bits(crate::value::TAG_UNDEFINED)
-            } else {
-                source_value
-            };
-            let index = (*result).length as usize;
-            // GC_STORE_AUDIT(BARRIERED): note_array_slot records layout and
-            // emits the write barrier before the slot becomes reachable.
-            note_array_slot(result, index, value.to_bits());
-            (*result).length += 1;
-        }
-        result
-    }
-}
-
-/// JS-semantic `Array.prototype.concat`: returns a NEW array with the
-/// elements of both `arr` and `other`. Neither input is mutated. This is
-/// what users get when they call `a.concat(b)`. `js_array_concat` above
-/// mutates its first argument and is reserved for the internal
-/// push-spread desugaring path.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_array_concat_new(
-    arr: *const ArrayHeader,
-    other: *const ArrayHeader,
-) -> *mut ArrayHeader {
-    let a = clean_arr_ptr(arr);
-    let b = clean_arr_ptr(other);
-    unsafe {
-        let a_len = if a.is_null() { 0 } else { (*a).length };
-        let b_len = if b.is_null() { 0 } else { (*b).length };
-        let total = a_len + b_len;
-
-        let mut result = js_array_alloc(total);
-        if !a.is_null() && a_len > 0 {
-            let src = crate::array::array_elements_ptr(a as *const ArrayHeader) as *const f64;
-            for i in 0..a_len as usize {
-                result = js_array_push_f64(result, *src.add(i));
-            }
-        }
-        if !b.is_null() && b_len > 0 {
-            let src = crate::array::array_elements_ptr(b as *const ArrayHeader) as *const f64;
-            for i in 0..b_len as usize {
-                result = js_array_push_f64(result, *src.add(i));
-            }
-        }
+        super::dense_append::append_dense_run(result, source, src_len);
         result
     }
 }
@@ -283,6 +230,8 @@ pub extern "C" fn js_array_reverse(arr: *mut ArrayHeader) -> *mut ArrayHeader {
             return reverse_array_spec_path(arr);
         }
         let elements = crate::array::array_elements_ptr(arr as *const ArrayHeader) as *mut f64;
+        // SATB: the swaps move every element inside the cell; log the old words first.
+        crate::gc::satb_log_range(elements as *const u64, len);
         let mut i = 0usize;
         let mut j = len - 1;
         while i < j {
@@ -375,7 +324,9 @@ fn reverse_array_spec_set(
         // pointer to an object moved while resolving Array.prototype.
         let value = value_handle.get_nanbox_f64();
         arr_handle.with_mut_ptr(|current| {
-            crate::array::js_array_set_f64_extend(current, index, value);
+            // `Set(O, P, V, true)`: a read-only element or a getter without a
+            // setter throws.
+            crate::array::array_spec_set(current, index, value, true);
         });
     });
 }
@@ -399,12 +350,11 @@ pub extern "C" fn js_array_reverse_value(receiver: f64) -> f64 {
 
     // #6908: a Proxy receiver routes every element move through its traps —
     // the polymorphic index reads/writes below don't decode handle-band ids.
-    if crate::proxy_hooks::proxy_is_proxy(receiver) != 0 {
-        if let Some(r) =
+    if crate::proxy_hooks::proxy_is_proxy(receiver) != 0
+        && let Some(r) =
             super::push_pop::proxy_array_mutator(receiver, "reverse", std::ptr::null(), 0)
-        {
-            return r;
-        }
+    {
+        return r;
     }
 
     // The `length` getter and the element accessors may collect: read the
@@ -545,10 +495,27 @@ unsafe fn fill_through_set(
     start: usize,
     end: usize,
 ) -> *mut ArrayHeader {
+    // An element's setter can collect between two stores.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let value = scope.root_nanbox_f64(value);
     for index in start..end {
-        arr = super::indexing::js_array_set_f64_extend_strict(arr, index as u32, value);
+        arr = super::indexing::js_array_set_f64_extend_strict(
+            arr,
+            index as u32,
+            value.get_nanbox_f64(),
+        );
     }
     arr
+}
+
+/// Whether a store in `arr` can fail or run a setter: an element has an
+/// accessor or attributes, or the array is frozen, sealed or not extensible.
+///
+/// # Safety
+/// `arr` is a live resolved head.
+unsafe fn fill_needs_set(arr: *mut ArrayHeader) -> bool {
+    crate::array::array_has_element_descriptors_resolved(arr)
+        || super::generic_object::array_has_integrity_level(arr)
 }
 
 /// `Array.prototype.fill(value)` — fills every element (0..length) with
@@ -574,7 +541,7 @@ pub extern "C" fn js_array_fill(arr: *mut ArrayHeader, value: f64) -> *mut Array
         if len == 0 {
             return arr;
         }
-        if crate::array::array_has_element_descriptors_resolved(arr) {
+        if fill_needs_set(arr) {
             return fill_through_set(arr, value, 0, len);
         }
         fill_slots(arr, 0, len, value)
@@ -593,11 +560,10 @@ pub extern "C" fn js_array_fill(arr: *mut ArrayHeader, value: f64) -> *mut Array
 ///
 /// The store is grown to `end` when that stays dense: the range starts within
 /// the indexed-store gap limit of the store's end, or covers at least as many
-/// slots as the gap it leaves, and no index property already sits past the
-/// store (reads below `capacity` skip the named table, so growing over one would
-/// hide it). Otherwise, and when growth is refused (sealed, frozen, not
-/// extensible), each index goes through the ordinary extending store, which
-/// keeps its sparse and integrity rules.
+/// slots as the gap it leaves. An index property past the store moves into its
+/// slot when the growth covers it. Otherwise, and when growth is refused
+/// (sealed, frozen, not extensible), each index goes through the ordinary
+/// extending store, which keeps its sparse and integrity rules.
 ///
 /// # Safety
 /// `arr` is a live, forwarding-resolved array and `start <= end <= length`.
@@ -615,9 +581,7 @@ unsafe fn fill_slots(
         let value_handle = scope.root_nanbox_f64(value);
         let capacity = (*arr).capacity as usize;
         let gap = start.saturating_sub(capacity);
-        if (gap <= super::indexing_support::DENSE_ARRAY_GAP_LIMIT as usize || end - start >= gap)
-            && !super::named_props::array_has_sparse_index_properties_resolved(arr)
-        {
+        if gap <= super::indexing_support::DENSE_ARRAY_GAP_LIMIT as usize || end - start >= gap {
             arr = clean_arr_ptr_mut(js_array_grow(arr, end as u32));
         }
         if end > (*arr).capacity as usize {
@@ -629,6 +593,8 @@ unsafe fn fill_slots(
         value = value_handle.get_nanbox_f64();
     }
     let elements = crate::array::array_elements_ptr(arr as *const ArrayHeader) as *mut f64;
+    // SATB: the filled range drops its elements; log the old words first.
+    crate::gc::satb_log_range(elements.add(start) as *const u64, end - start);
     for i in start..end {
         // GC_STORE_AUDIT(BARRIERED): fill slot writes are followed by layout/barrier rebuild.
         *elements.add(i) = value;
@@ -729,7 +695,7 @@ pub extern "C" fn js_array_fill_range(
         if s >= e {
             return arr;
         }
-        if crate::array::array_has_element_descriptors_resolved(arr) {
+        if fill_needs_set(arr) {
             return fill_through_set(arr, value, s as usize, e as usize);
         }
         if e > (*arr).length as i64 {

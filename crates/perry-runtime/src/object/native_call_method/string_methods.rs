@@ -1,17 +1,9 @@
 use super::*;
 use crate::feature_hooks::Hook;
+use crate::object::native_call_method::common_methods::CallRoots;
 
-pub(super) type Dispatch = unsafe fn(
-    &crate::gc::RuntimeHandleScope,
-    &crate::gc::RuntimeHandle,
-    &[crate::gc::RuntimeHandle],
-    f64,
-    &str,
-    *const i8,
-    usize,
-    *const f64,
-    usize,
-) -> Option<f64>;
+pub(super) type Dispatch =
+    unsafe fn(CallRoots<'_>, f64, &str, *const i8, usize, *const f64, usize) -> Option<f64>;
 
 /// perry installs string dispatch unless no dynamic receiver can name a string
 /// method (`optimized_libs::features`); without it a `String.prototype`
@@ -21,13 +13,16 @@ static DISPATCH: Hook<Dispatch> = Hook::empty();
 pub(crate) fn install() {
     crate::perry_install_once!({
         DISPATCH.set(dispatch_installed);
+        crate::object::global_this::member_slots::install_string();
     });
 }
 
 pub(super) unsafe fn dispatch_string(
-    root_scope: &crate::gc::RuntimeHandleScope,
-    object_handle: &crate::gc::RuntimeHandle,
-    arg_handles: &[crate::gc::RuntimeHandle],
+    CallRoots {
+        root_scope,
+        object_handle,
+        arg_handles,
+    }: CallRoots<'_>,
     object: f64,
     method_name: &str,
     method_name_ptr: *const i8,
@@ -37,9 +32,11 @@ pub(super) unsafe fn dispatch_string(
 ) -> Option<f64> {
     DISPATCH.get().and_then(|dispatch| {
         dispatch(
-            root_scope,
-            object_handle,
-            arg_handles,
+            CallRoots {
+                root_scope,
+                object_handle,
+                arg_handles,
+            },
             object,
             method_name,
             method_name_ptr,
@@ -51,9 +48,11 @@ pub(super) unsafe fn dispatch_string(
 }
 
 unsafe fn dispatch_installed(
-    root_scope: &crate::gc::RuntimeHandleScope,
-    object_handle: &crate::gc::RuntimeHandle,
-    arg_handles: &[crate::gc::RuntimeHandle],
+    CallRoots {
+        root_scope,
+        object_handle,
+        arg_handles,
+    }: CallRoots<'_>,
     object: f64,
     method_name: &str,
     method_name_ptr: *const i8,
@@ -65,7 +64,7 @@ unsafe fn dispatch_installed(
     let raw_bits = object.to_bits();
     let refreshed_args = || crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(arg_handles);
     let _ = (root_scope, object_handle, &refreshed_args, raw_bits, jsval);
-    let _ = (method_name_ptr, method_name_len);
+    let _ = (method_name_ptr, method_name_len, args_ptr);
     // Issue #514 followup: string method dispatch on any-typed receivers.
     // When `(s: any).at(-1)` / `.slice(1)` / etc. lower through the
     // dispatch tower and `s` actually holds a string, we need to route
@@ -131,105 +130,7 @@ unsafe fn dispatch_installed(
                     None => 0,
                 }
             };
-            // Read before any option getter below can move the receiver.
-            let key_meta = crate::string::asymmetric_key_meta(string_receiver);
             match method_name {
-                "toCryptoKey" if key_meta.is_some() => {
-                    let ptr = crate::value::JS_NATIVE_WEBCRYPTO_DISPATCH
-                        .load(std::sync::atomic::Ordering::SeqCst);
-                    if ptr.is_null() {
-                        return Some(f64::from_bits(JSValue::undefined().bits()));
-                    }
-                    let dispatch: unsafe extern "C" fn(*const u8, usize, *const f64, usize) -> f64 =
-                        std::mem::transmute(ptr);
-                    let key_value = f64::from_bits(JSValue::string_ptr(s_ptr as *mut _).bits());
-                    let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
-                    let dispatch_args = [
-                        key_value,
-                        arg_at(0).unwrap_or(undefined),
-                        arg_at(1).unwrap_or(undefined),
-                        arg_at(2).unwrap_or(undefined),
-                    ];
-                    return Some(dispatch(
-                        b"keyObjectToCryptoKey".as_ptr(),
-                        "keyObjectToCryptoKey".len(),
-                        dispatch_args.as_ptr(),
-                        dispatch_args.len(),
-                    ));
-                }
-                "export"
-                    if key_meta.is_some()
-                        && arg_at(0).is_some_and(|options| {
-                            super::super::buffer_dispatch::buffer_secret_export_format(options)
-                                .as_deref()
-                                == Some("jwk")
-                        }) =>
-                {
-                    // `format: "jwk"` builds a plain JWK object; the PEM-backed
-                    // surrogate cannot express it, so the stdlib encoder owns it.
-                    let ptr = crate::value::JS_NATIVE_WEBCRYPTO_DISPATCH
-                        .load(std::sync::atomic::Ordering::SeqCst);
-                    if ptr.is_null() {
-                        return Some(f64::from_bits(JSValue::undefined().bits()));
-                    }
-                    let dispatch: unsafe extern "C" fn(*const u8, usize, *const f64, usize) -> f64 =
-                        std::mem::transmute(ptr);
-                    // Reading `options.format` can run a getter, so take the
-                    // rooted receiver rather than the pre-call `s_ptr`.
-                    let key_value =
-                        f64::from_bits(JSValue::string_ptr(receiver_string() as *mut _).bits());
-                    let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
-                    let dispatch_args = [key_value, arg_at(0).unwrap_or(undefined)];
-                    return Some(dispatch(
-                        b"keyObjectExportJwk".as_ptr(),
-                        "keyObjectExportJwk".len(),
-                        dispatch_args.as_ptr(),
-                        dispatch_args.len(),
-                    ));
-                }
-                "export" if key_meta.is_some() => {
-                    // The stdlib encoder owns the PEM text: it turns an Ed25519
-                    // / X25519 surrogate into PEM and encrypts a private key.
-                    let ptr = crate::value::JS_NATIVE_WEBCRYPTO_DISPATCH
-                        .load(std::sync::atomic::Ordering::SeqCst);
-                    if ptr.is_null() {
-                        return Some(f64::from_bits(JSValue::undefined().bits()));
-                    }
-                    let dispatch: unsafe extern "C" fn(*const u8, usize, *const f64, usize) -> f64 =
-                        std::mem::transmute(ptr);
-                    let key_value =
-                        f64::from_bits(JSValue::string_ptr(receiver_string() as *mut _).bits());
-                    let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
-                    let dispatch_args = [key_value, arg_at(0).unwrap_or(undefined)];
-                    return Some(dispatch(
-                        b"keyObjectExportPem".as_ptr(),
-                        "keyObjectExportPem".len(),
-                        dispatch_args.as_ptr(),
-                        dispatch_args.len(),
-                    ));
-                }
-                "equals" if key_meta.is_some() => {
-                    let other = if args_len == 0 || args_ptr.is_null() {
-                        f64::from_bits(crate::value::TAG_UNDEFINED)
-                    } else {
-                        unsafe { *args_ptr }
-                    };
-                    let other_addr = crate::value::addr_class::object_ref_addr(other);
-                    if other_addr != 0 && crate::buffer::is_secret_key(other_addr) {
-                        return Some(f64::from_bits(JSValue::bool(false).bits()));
-                    }
-                    let other_ptr = crate::value::js_get_string_pointer_unified(other)
-                        as *const crate::StringHeader;
-                    if other_ptr.is_null() || crate::string::asymmetric_key_meta(other).is_none() {
-                        crate::validators::throw_invalid_arg_type(
-                            "otherKeyObject",
-                            "an instance of KeyObject",
-                            other,
-                        );
-                    }
-                    let eq = crate::string::js_string_equals(s_ptr, other_ptr) != 0;
-                    return Some(f64::from_bits(JSValue::bool(eq).bits()));
-                }
                 "at" => {
                     // ToIntegerOrInfinity(pos) can run user `valueOf` and move the
                     // receiver: coerce first, then read the rooted receiver.
@@ -358,10 +259,18 @@ unsafe fn dispatch_installed(
                     for i in 0..args_len {
                         let value = arg_at(i)
                             .unwrap_or_else(|| f64::from_bits(JSValue::undefined().bits()));
-                        let result = crate::string::js_string_concat_value(
-                            acc_handle.get_raw_const_ptr::<crate::StringHeader>(),
-                            value,
-                        );
+                        let is_number = JSValue::from_bits(value.to_bits()).is_number();
+                        // ToString, not the ToPrimitive(default) of `+`. It can
+                        // run user code, so it precedes the receiver's read.
+                        let text = (!is_number).then(|| {
+                            crate::builtins::reject_symbol_to_string(value);
+                            crate::value::js_jsvalue_to_string(value)
+                        });
+                        let acc = acc_handle.get_raw_const_ptr::<crate::StringHeader>();
+                        let result = match text {
+                            Some(text) => crate::string::js_string_concat(acc, text),
+                            None => crate::string::js_string_concat_value(acc, value),
+                        };
                         acc_handle.set_raw_const_ptr(result as *const crate::StringHeader);
                     }
                     let result = acc_handle.get_raw_const_ptr::<crate::StringHeader>()
@@ -432,7 +341,14 @@ unsafe fn dispatch_installed(
                                 .unwrap_or_else(|| f64::from_bits(JSValue::undefined().bits())),
                         )),
                         "includes" | "startsWith" if args_len >= 2 => Some(arg_i32(1) as f64),
-                        "endsWith" if args_len >= 2 => Some(arg_i32(1) as f64),
+                        // An undefined end position is the end of the string.
+                        "endsWith"
+                            if arg_at(1).is_some_and(|end| {
+                                !JSValue::from_bits(end.to_bits()).is_undefined()
+                            }) =>
+                        {
+                            Some(arg_i32(1) as f64)
+                        }
                         _ => None,
                     };
                     // Both coercions above can run user code and move either
@@ -644,8 +560,8 @@ unsafe fn dispatch_installed(
                     // `Construct(%Collator%, «locales, options»)` would, each option
                     // read once, BEFORE either string address is taken: the reads
                     // run user code (#12539). The comparison gets the resolved
-                    // `numeric` flag and reads no JS value.
-                    let numeric = if arg_at(1).is_some() || arg_at(2).is_some() {
+                    // configuration and reads no JS value.
+                    let config = if arg_at(1).is_some() || arg_at(2).is_some() {
                         let undef = f64::from_bits(JSValue::undefined().bits());
                         let loc = arg_at(1).unwrap_or(undef);
                         let opts = arg_at(2).unwrap_or(undef);
@@ -656,9 +572,9 @@ unsafe fn dispatch_installed(
                     let s = receiver_string();
                     let other = other_h.get_raw_const_ptr::<crate::StringHeader>();
                     // Returns a plain f64 (-1/0/1) — NOT NaN-tagged.
-                    return Some(match numeric {
-                        Some(numeric) => {
-                            crate::string::js_string_locale_compare_resolved(s, other, numeric)
+                    return Some(match config {
+                        Some(config) => {
+                            crate::string::js_string_locale_compare_resolved(s, other, config)
                         }
                         None => crate::string::js_string_locale_compare(s, other),
                     });

@@ -29,6 +29,13 @@ pub(crate) fn plan(ctx: &FnCtx<'_>, class: &Class) -> Option<Plan> {
             break;
         };
         let parent = *ctx.classes.get(parent_name)?;
+        // Modules that import each other: an imported class without a
+        // constructor extends a class of this module. Running the parent's body
+        // here skips the fields of the imported class, and the root's, which only
+        // the imported class's own symbol installs.
+        if owner.is_imported_stub() && !parent.is_imported_stub() {
+            return None;
+        }
         // Ancestor field expressions are lowered before binding the parent's
         // constructor parameters. A captured local absent from this frame
         // must stay with its defining constructor's generic entry.
@@ -196,11 +203,8 @@ pub(crate) fn call(
             plan,
             true,
             |ctx| {
-                crate::lower_call::apply_field_initializers_recursive(
-                    ctx,
-                    &class.name,
-                    crate::lower_call::FieldInitMode::AncestorsOnly,
-                )?;
+                let staged = fields_before_parent_body(ctx, class);
+                crate::lower_call::apply_field_initializers_recursive(ctx, &class.name, staged)?;
                 // Codegen's own call node, after the facts. It keeps the
                 // source `super(...)`'s position: an Error-family base marks
                 // that line where it captures the stack (ERRLINE1).
@@ -214,11 +218,42 @@ pub(crate) fn call(
     })
 }
 
+/// The fields to install before the parent body that `class`'s `super()` runs in
+/// place. That body is the nearest constructor above `class`. When it is not the
+/// root's, its own `super()` may install the root's fields itself, and staging
+/// them here as well ran every root initializer twice.
+fn fields_before_parent_body(ctx: &FnCtx<'_>, class: &Class) -> crate::lower_call::FieldInitMode {
+    let mut parent = class.extends_name.as_deref();
+    for _ in 0..64 {
+        let Some(owner) = parent.and_then(|name| ctx.classes.get(name).copied()) else {
+            break;
+        };
+        if owner.constructor.is_some() {
+            return crate::lower_call::FieldInitMode::UpToInclusive(owner.name.clone());
+        }
+        if ctx.imported_class_ctors.contains_key(&owner.name) {
+            break;
+        }
+        parent = owner.extends_name.as_deref();
+    }
+    crate::lower_call::FieldInitMode::AncestorsOnly
+}
+
 /// Share large parent bodies at a standalone default-derived entry. Its
 /// caller already packs the parent's rest/arguments ABI. Capturing parents
 /// keep the existing binding path; their snapshots are not plain arguments.
 /// Small parents retain the inline context used by the ordinary lowering.
-pub(crate) fn default_call(ctx: &mut FnCtx<'_>, class: &Class, args: &[Expr]) -> Result<String> {
+///
+/// Only the shared parent entry takes `args` as they are. Every other way
+/// packs what it is given, so it gets `list`, which spreads a packed argument
+/// (`super_constructor::forwarded_list`; `None` when there is none).
+pub(crate) fn default_call(
+    ctx: &mut FnCtx<'_>,
+    class: &Class,
+    args: &[Expr],
+    list: Option<Vec<perry_hir::CallArg>>,
+) -> Result<String> {
+    let list = list.map(Expr::SuperCallSpread);
     let parent = class
         .extends_name
         .as_deref()
@@ -236,10 +271,13 @@ pub(crate) fn default_call(ctx: &mut FnCtx<'_>, class: &Class, args: &[Expr]) ->
             return None;
         }
         (ctor.params.len() == args.len())
-            .then(|| crate::symbol_names::constructor(&ctx.strings.module_prefix(), &parent.name))
+            .then(|| crate::symbol_names::constructor(ctx.strings.module_prefix(), &parent.name))
     });
     let Some((plan, target)) = plan(ctx, class).zip(target) else {
-        return super::super_constructor::call(ctx, class, args, 0);
+        return match &list {
+            Some(list) => super::lower_expr(ctx, list),
+            None => super::super_constructor::call(ctx, class, args, 0),
+        };
     };
     branch(
         ctx,
@@ -263,7 +301,7 @@ pub(crate) fn default_call(ctx: &mut FnCtx<'_>, class: &Class, args: &[Expr]) ->
             ctx.pending_declares
                 .push((target.clone(), DOUBLE, vec![DOUBLE; args.len() + 1]));
             let result = ctx.block().call(DOUBLE, &target, &call_args);
-            super::super_constructor::bind(ctx, &result);
+            super::super_constructor::bind(ctx, &result)?;
             crate::lower_call::apply_field_initializers_recursive(
                 ctx,
                 &class.name,
@@ -271,7 +309,10 @@ pub(crate) fn default_call(ctx: &mut FnCtx<'_>, class: &Class, args: &[Expr]) ->
             )?;
             Ok(ctx.block().load(DOUBLE, &slot))
         },
-        |ctx| super::super_constructor::call_live(ctx, class, args, 0),
+        |ctx| match &list {
+            Some(list) => super::lower_expr(ctx, list),
+            None => super::super_constructor::call_live(ctx, class, args, 0),
+        },
     )
 }
 
@@ -308,7 +349,7 @@ pub(crate) fn spread(
                 if let Some(save) = save.as_ref() {
                     crate::rooting::new_target_restore(ctx, save);
                 }
-                super::super_constructor::bind(ctx, &result);
+                super::super_constructor::bind(ctx, &result)?;
                 crate::lower_call::apply_field_initializers_recursive(
                     ctx,
                     &class.name,
@@ -318,6 +359,10 @@ pub(crate) fn spread(
             },
             |ctx| {
                 let cid = super::super_constructor::lexical_class_id(ctx, class);
+                // A builtin parent takes the prototype of the instance from the
+                // ambient `new.target`. Around this call that is the class under
+                // construction, not the constructor that contains the `new`.
+                let save = crate::rooting::new_target_save_for_super(ctx);
                 let parent =
                     ctx.block()
                         .call(DOUBLE, "js_class_super_parent", &[(I32, &cid.to_string())]);
@@ -329,7 +374,10 @@ pub(crate) fn spread(
                     "js_class_super_construct_apply",
                     &[(DOUBLE, &parent), (DOUBLE, &this), (DOUBLE, &array)],
                 );
-                super::super_constructor::bind(ctx, &result);
+                if let Some(save) = save.as_ref() {
+                    crate::rooting::new_target_restore(ctx, save);
+                }
+                super::super_constructor::bind(ctx, &result)?;
                 crate::lower_call::apply_field_initializers_recursive(
                     ctx,
                     &class.name,
@@ -343,7 +391,7 @@ pub(crate) fn spread(
 
 #[cfg(test)]
 mod tests {
-    use crate::{compile_module, CompileOptions};
+    use crate::{CompileOptions, compile_module};
 
     fn ir(params: &str, statements: usize) -> String {
         let parent_body = "parentBody(value);".repeat(statements);
@@ -386,7 +434,7 @@ mod tests {
         &ir[start..start + ir[start..].find("\n}").unwrap()]
     }
 
-    fn check_shared(ir: &str) {
+    fn check_shared(ir: &str, live_call: &str) {
         let parent = body(ir, "Base");
         assert!(
             parent.contains("parentBody"),
@@ -401,16 +449,17 @@ mod tests {
                 "live edge must still be checked: {child}"
             );
             assert!(child.contains("@spx_shared__Base_constructor("), "{child}");
-            assert!(
-                child.contains("@js_class_value_super_construct_site("),
-                "{child}"
-            );
+            assert!(child.contains(live_call), "{child}");
             assert!(
                 !child.contains("parentBody"),
                 "parent body was replicated: {child}"
             );
+            // The live parent packs its own list, so that arm spreads.
+            let direct = child.find("\nsuper.checked.direct").unwrap();
+            let live = child.find("\nsuper.checked.live").unwrap();
+            assert!(direct < live, "{child}");
             assert!(
-                !child.contains("@js_array_alloc("),
+                !child[direct..live].contains("@js_array_alloc("),
                 "forwarded arrays were repacked: {child}"
             );
         }
@@ -418,12 +467,18 @@ mod tests {
 
     #[test]
     fn default_derived_entries_share_the_checked_parent_body() {
-        check_shared(&ir("value: any", 16));
+        check_shared(
+            &ir("value: any", 16),
+            "@js_class_value_super_construct_site(",
+        );
     }
 
     #[test]
     fn default_derived_entries_forward_the_parents_packed_rest_abi() {
-        check_shared(&ir("value: any, ...rest: any[]", 16));
+        check_shared(
+            &ir("value: any, ...rest: any[]", 16),
+            "@js_class_super_construct_apply(",
+        );
     }
     #[test]
     fn small_parents_keep_the_checked_inline_context() {

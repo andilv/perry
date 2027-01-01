@@ -8,7 +8,7 @@ pub(in crate::gc) fn gc_bump_malloc_trigger_with_snapshot(
     bytes_now: usize,
 ) -> bool {
     let step = GC_MALLOC_COUNT_STEP.with(|c| c.get());
-    GC_NEXT_MALLOC_TRIGGER.with(|c| c.set(current + step));
+    GC_NEXT_MALLOC_TRIGGER.with(|c| c.set_malloc_limit(current + step));
 
     let pre_suppress = GC_PRE_SUPPRESS_BYTES.with(|c| c.get());
     let parse_growth = bytes_now.saturating_sub(pre_suppress);
@@ -17,7 +17,7 @@ pub(in crate::gc) fn gc_bump_malloc_trigger_with_snapshot(
     // window's parse size, with two regimes:
     //
     //   * Tiny parses (<= 1 MB of arena growth) — the
-    //     `test_memory_json_churn` shape: 5 k iters × ~13 KB per
+    //     `language/json/memory-json-churn` shape: 5 k iters × ~13 KB per
     //     parse into a fragmented arena, where a small parse can still
     //     force one fresh 1 MB block while GC is suppressed. Allow
     //     repeated bumps here, but clamp them to the collector's
@@ -53,19 +53,16 @@ pub(in crate::gc) fn gc_bump_malloc_trigger_with_snapshot(
     let bytes_trigger = gc_bump_arena_trigger_target(bytes_now, bytes_step, is_tiny_parse);
     // Only raise — never lower — so this can't accidentally trip a
     // pending collection that the existing trigger had already armed.
-    GC_NEXT_TRIGGER_BYTES.with(|c| {
-        // Compare whole-arena bytes with their own threshold. The effective
-        // trigger also clamps to the young-generation cap; comparing with
-        // that smaller value could LOWER an armed whole-arena threshold.
-        // Keep the device-budget clamp for an unarmed initializer.
-        if bytes_trigger > next_arena_trigger_base() {
-            c.set(bytes_trigger);
-            GC_TRIGGER_ARMED.with(|a| a.set(true));
-            if !is_tiny_parse {
-                GC_TRIGGER_BUMPED.with(|b| b.set(true));
-            }
+    // Compare whole-arena bytes with their own threshold. The effective
+    // trigger also clamps to the young-generation cap; comparing with
+    // that smaller value could LOWER an armed whole-arena threshold.
+    // Keep the device-budget clamp for an unarmed initializer.
+    if bytes_trigger > next_arena_trigger_base() {
+        set_arena_trigger(bytes_trigger);
+        if !is_tiny_parse {
+            GC_TRIGGER_BUMPED.with(|b| b.set(true));
         }
-    });
+    }
     is_tiny_parse
 }
 
@@ -207,8 +204,7 @@ fn gc_rebaseline_arena_trigger_after_collection(
     // step is now scored by both and #9831's tiny-parse guard prices its
     // headroom from it — see the note above the `GC_STEP_BYTES` write below.
     let mut scored_pct_freed = 0usize;
-    if pre_in_use > 0 {
-        let pct_freed = (freed * 100) / pre_in_use;
+    if let Some(pct_freed) = (freed * 100).checked_div(pre_in_use) {
         scored_pct_freed = pct_freed;
         // 2026-05-02: widen the "double" band from `>90% || <10%` to
         // `>=85% || <10%`. ECS perf-comprehensive's two
@@ -268,7 +264,7 @@ fn gc_rebaseline_arena_trigger_after_collection(
         // carries `pct=`/`step=` for both arms so the claim is read off a
         // capture instead of estimated from a neighbour.
         GC_STEP_BYTES.with(|c| c.set(step));
-        // `[gc-step]` stays an ArenaBytes-only line: `scripts/gc_repsel_matrix.sh`
+        // `[gc-step]` stays an ArenaBytes-only line: `scripts/gc/gc_repsel_matrix.sh`
         // sums every `sweep_freed=` it can grep, so printing it for the malloc
         // arm too would double-count that arm's reclaim (already reported on its
         // `[gc-copy-minor]` line) in the ratchet. The malloc arm is attributed
@@ -276,7 +272,13 @@ fn gc_rebaseline_arena_trigger_after_collection(
         if matches!(arm, ArenaRebaselineArm::ArenaBytes) && crate::gc::diagnostic_hooks::enabled() {
             eprintln!(
                 "[gc-step] pre_in_use={} post_in_use={} sweep_freed={} block_reclaim={} pct={}% step={}→{}",
-                pre_in_use, post_in_use, sweep_freed_bytes, block_reclaim, pct_freed, old_step, step
+                pre_in_use,
+                post_in_use,
+                sweep_freed_bytes,
+                block_reclaim,
+                pct_freed,
+                old_step,
+                step
             );
         }
     }
@@ -303,18 +305,12 @@ fn gc_rebaseline_arena_trigger_after_collection(
     let stepped = new_total.saturating_add(step);
     let capped = stepped.min(gc_trigger_absolute_ceiling_bytes());
     let floor = new_total.saturating_add(gc_trigger_headroom_floor_bytes());
-    // #7742: whole-block promotion hands Eden's blocks to old-gen instead of
-    // recycling them, so the free young capacity that would have carried the
-    // mutator to the next collection is gone from `new_total`. Give it back as
-    // headroom (consumed once) rather than by re-reserving the blocks, which
-    // would map memory the program may never reach.
-    let next_trigger =
-        std::cmp::max(capped, floor).saturating_add(super::take_promoted_young_capacity_credit());
+    let next_trigger = std::cmp::max(capped, floor);
     GC_NEXT_TRIGGER_BYTES.with(|c| c.set(next_trigger));
     GC_TRIGGER_ARMED.with(|a| a.set(true));
     if crate::gc::diagnostic_hooks::enabled() {
         // Field names deliberately disjoint from the `[gc-step]` line above and
-        // from the `[gc-copy-minor]` line: `scripts/gc_repsel_matrix.sh` sums
+        // from the `[gc-copy-minor]` line: `scripts/gc/gc_repsel_matrix.sh` sums
         // every `sweep_freed=`/`freed_bytes=` it can grep, so a second line
         // carrying those keys would double-count reclaim in the ratchet.
         eprintln!(

@@ -6,7 +6,8 @@
 //! rooted `this` slot, and `this.field` nominates the literal's shape class for the
 //! guarded class-field path instead of the generic per-site IC.
 
-use crate::{compile_module, CompileOptions};
+use crate::codegen::class_declarations::DeclaredCells;
+use crate::{CompileOptions, compile_module};
 use perry_hir::types::Type;
 use perry_hir::{BinaryOp, Class, ClassField, Expr, Function, Module, Param, Stmt};
 
@@ -41,6 +42,7 @@ fn anon_shape(id: u32, name: &str, ctor_id: u32, param_base: u32) -> Class {
             default: None,
             decorators: Vec::new(),
             is_rest: false,
+            optional: false,
             arguments_object: None,
         })
         .collect();
@@ -216,11 +218,8 @@ fn entry_receiver_slot(body: &str) -> (String, String) {
         let Some((lhs, rhs)) = l.split_once(" = ") else {
             continue;
         };
-        let boxed = crate::function::root_box_operand(rhs)
-            .is_some_and(|b| names.iter().any(|n| AsRef::<str>::as_ref(n) == b));
-        if boxed
-            || (rhs.starts_with("bitcast ") || rhs.starts_with("inttoptr "))
-                && names.iter().any(|n| rhs.contains(&format!(" {n} to ")))
+        if (rhs.starts_with("bitcast ") || rhs.starts_with("inttoptr "))
+            && names.iter().any(|n| rhs.contains(&format!(" {n} to ")))
         {
             names.push(lhs.trim().to_string());
         }
@@ -231,7 +230,7 @@ fn entry_receiver_slot(body: &str) -> (String, String) {
             let l = l.trim();
             names.iter().find_map(|n| {
                 l.strip_prefix(&format!("store double {n}, ptr "))
-                    .or_else(|| l.strip_prefix(&format!("store ptr addrspace(1) {n}, ptr ")))
+                    .or_else(|| l.strip_prefix(&format!("store i64 {n}, ptr ")))
                     .map(|s| s.trim().to_string())
             })
         })
@@ -386,11 +385,13 @@ fn anon_shape_is_registered_before_its_shape_id_is_minted() {
         crate::codegen::class_keys_cell_in(&permanent, &keys).is_some(),
         "a permanent image's literal keys global is the seed list cell:\n{permanent}"
     );
-    assert!(first_line_with(
-        &permanent,
-        &["call i32 @js_object_layout_for_class_keys_static"]
-    )
-    .is_none());
+    assert!(
+        first_line_with(
+            &permanent,
+            &["call i32 @js_object_layout_for_class_keys_static"]
+        )
+        .is_none()
+    );
     let opts = CompileOptions {
         emit_ir_only: true,
         unloadable_image: true,
@@ -412,22 +413,22 @@ fn anon_shape_is_registered_before_its_shape_id_is_minted() {
 }
 
 /// Cyclic imports can invoke hoisted functions before dependency bodies finish.
-/// Literal infrastructure must be ready then, without publishing declared-class
-/// keys/prototypes/constructors ahead of their existing evaluation boundary.
+/// They may create instances of a declared class and write a module variable, so
+/// literals, class records and global roots must all be ready then.
 #[test]
-fn cyclic_literal_bootstrap_precedes_dependencies_without_prewarming_user_classes() {
+fn a_module_is_prepared_before_its_dependencies_run() {
     let mut hir = literal_module(method(METHOD, false, false));
     hir.classes.push(anon_shape(2, "Declared", 91, 70));
     let opts = CompileOptions {
         emit_ir_only: true,
         is_entry_module: false,
         module_init_deps: vec!["consumer_ts".into()],
-        module_deferred_init_deps: vec!["consumer_ts".into()],
+        module_requests: Vec::new(),
         module_deferred_readiness: vec!["consumer_ts".into()],
         program_has_tla: false,
         program_may_register_loader_hooks: false,
-        performance_now_is_clock: false,
-        process_stdio_unlinked: false,
+        performance_now_is_clock: false.into(),
+        process_stdio_unlinked: false.into(),
         module_graph_has_tla: false,
         // R-CLASS-KEYS-IMAGE: a permanent image links the literal's keys
         // global to the seed list cell, so no chunk names it; the literal
@@ -468,28 +469,32 @@ fn cyclic_literal_bootstrap_precedes_dependencies_without_prewarming_user_classe
         prepare.contains("load i8") && prepare.contains("br i1"),
         "{prepare}"
     );
-    assert!(!prepare.contains("_class_chunk"), "{prepare}");
-    let literal_chunks = ir
+    let chunks = ir
         .split("\n}\n")
         .filter(|chunk| {
             chunk.lines().any(|line| {
                 line.starts_with("define ")
-                    && line.contains("__perry_init_strings_literal_method_this_test_literal_chunk")
+                    && line.contains("__perry_init_strings_literal_method_this_test_chunk")
             })
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(literal_chunks.contains("call void @js_register_class_declaration"));
-    assert!(literal_chunks.contains("@perry_class_keys_literal_method_this_test____AnonShape_"));
-    assert!(!literal_chunks.contains("@perry_class_keys_literal_method_this_test__Declared"));
-    assert!(!literal_chunks.contains("call void @js_register_class_constructor"));
-    assert!(!literal_chunks.contains("call void @js_register_class_getter"));
+    // A dependency in a cycle may create an instance of any class through a
+    // hoisted function, so declared classes are prepared with the literals.
+    assert!(chunks.contains("call void @js_register_class_declaration"));
+    assert!(chunks.contains("@perry_class_keys_literal_method_this_test____AnonShape_"));
+    assert!(chunks.contains("@perry_class_keys_literal_method_this_test__Declared"));
+    assert!(chunks.contains("call void @js_register_class_constructor"));
     let strings = body("__perry_init_strings_literal_method_this_test");
     assert!(
-        strings.find("@__perry_prepare_literals_").unwrap() < strings.find("_class_chunk").unwrap()
+        strings.contains("@__perry_prepare_literals_") && !strings.contains("_chunk"),
+        "every chunk runs in the preparation: {strings}"
     );
-    assert!(body("literal_method_this_test__init_body")
-        .contains("call void @__perry_init_strings_literal_method_this_test()"));
+    assert!(prepare.contains("_chunk0()"), "{prepare}");
+    assert!(
+        body("literal_method_this_test__init_body")
+            .contains("call void @__perry_init_strings_literal_method_this_test()")
+    );
 }
 
 #[test]
@@ -506,9 +511,11 @@ fn even_memberless_layoutless_classes_get_compiler_role_descriptors() {
         &crate::strings::StringPool::new(),
         "empty_roles",
         &mut |_| panic!("a memberless class must not request a function body"),
-        &crate::layout_families::ProgramLayouts::default(),
-        &Default::default(),
-        &Default::default(),
+        DeclaredCells {
+            layouts: &crate::layout_families::ProgramLayouts::default(),
+            fresh: &Default::default(),
+            instance_cells: &Default::default(),
+        },
     );
     assert_eq!(
         records.len(),
@@ -553,9 +560,11 @@ fn member_names_do_not_alias_wtf8_diagnostic_spellings() {
         &pool,
         "utf8_names",
         &mut |_| panic!("getters request no function body"),
-        &crate::layout_families::ProgramLayouts::default(),
-        &Default::default(),
-        &Default::default(),
+        DeclaredCells {
+            layouts: &crate::layout_families::ProgramLayouts::default(),
+            fresh: &Default::default(),
+            instance_cells: &Default::default(),
+        },
     );
     let members = &records[0].globals[0];
     let plain = members.find("i32 200, i32 0, i8 1, i8 4, i16 -1");
@@ -601,9 +610,11 @@ fn equal_member_names_of_a_declaration_share_one_emitted_global() {
             &pool,
             prefix,
             &mut |s| format!("@{s}"),
-            &crate::layout_families::ProgramLayouts::default(),
-            &Default::default(),
-            &Default::default(),
+            DeclaredCells {
+                layouts: &crate::layout_families::ProgramLayouts::default(),
+                fresh: &Default::default(),
+                instance_cells: &Default::default(),
+            },
         );
         // `{ ptr members, i32 count, i32 birth_shape, i32 flags, ...`: the
         // initializer, past the struct type (whose tail may itself end in

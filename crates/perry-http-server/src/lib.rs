@@ -47,7 +47,7 @@
 //! which is the same rule P1 set for the net layer and P5 kept for the HTTP
 //! one. A consumer that carries handle *ids* through [`Request`] keeps that
 //! property; one that cached a `*mut` here would not, and would be invisible to
-//! `scripts/gc_root_dominance_check.py` (see
+//! `scripts/gc/gc_root_dominance_check.py` (see
 //! `docs/src/internals/gc-rooting-invariant.md`).
 
 mod conn;
@@ -62,7 +62,7 @@ pub use conn::{
     connections_of, destroy, finish, is_busy, respond, send_interim, stream_begin, stream_body,
     stream_end, write_raw,
 };
-pub use wire::{align_headers, body_forbidden, encode_head, framing_for, Framing};
+pub use wire::{Framing, align_headers, body_forbidden, encode_head, framing_for};
 
 /// A fully decoded request, handed to [`Host::on_request`].
 ///
@@ -226,8 +226,7 @@ pub(crate) struct Listener {
     /// and the connection only knows its listener.
     pub(crate) subsystem: u8,
     /// Node's idle close: `keepAliveTimeout + keepAliveTimeoutBuffer`, in ms,
-    /// with **zero meaning never** (Node 26.5.1, measured — see
-    /// `docs/turnloop/p5-report.md`).
+    /// with **zero meaning never** (measured on Node 26.5.1).
     pub(crate) idle_close_ms: u64,
 }
 
@@ -312,32 +311,39 @@ pub struct Bound {
     pub address: String,
 }
 
+/// Where and how to listen.
+#[derive(Debug, Clone, Copy)]
+pub struct ListenOptions<'a> {
+    pub bind_host: &'a str,
+    pub port: u16,
+    pub backlog: u32,
+    /// Sets `SO_REUSEPORT`: what a `cluster.fork()` worker and an explicit
+    /// `{ reusePort: true }` need. Without it a second `listen()` on the port fails with
+    /// `EADDRINUSE`, as in Node.
+    pub reuse_port: bool,
+    /// Disables Nagle on every accepted connection, which is where Node applies `noDelay` (a
+    /// server option, not a per-socket one) and what `http.createServer` defaults to true.
+    pub no_delay: bool,
+    pub idle_close_ms: u64,
+}
+
 /// Bind and start accepting.
 ///
 /// The bind is synchronous, so the bound port is correct inside a
 /// `listen(0, cb)` callback.
-///
-/// `reuse_port` sets `SO_REUSEPORT` — what a `cluster.fork()` worker and an
-/// explicit `{ reusePort: true }` need. `no_delay` disables Nagle on every
-/// accepted connection, which is where Node applies `noDelay` (a server option,
-/// not a per-socket one) and what `http.createServer` defaults to true.
-///
-/// These two are separate arguments for a reason: P5's listen path had
-/// `no_delay` sitting in `reuse_port`'s slot for its whole life, so every
-/// turnloop HTTP listener bound with `SO_REUSEPORT` on and Nagle on — a second
-/// `listen()` on the same port quietly succeeded where Node answers
-/// `EADDRINUSE`, and no connection ever got `TCP_NODELAY`. Pass them by name.
-#[allow(clippy::too_many_arguments)]
 pub fn listen(
     subsystem: u8,
     host: Arc<dyn Host>,
-    bind_host: &str,
-    port: u16,
-    backlog: u32,
-    reuse_port: bool,
-    no_delay: bool,
-    idle_close_ms: u64,
+    options: &ListenOptions<'_>,
 ) -> Result<Bound, tl::NetError> {
+    let &ListenOptions {
+        bind_host,
+        port,
+        backlog,
+        reuse_port,
+        no_delay,
+        idle_close_ms,
+    } = options;
     registered_subsystems(subsystem);
     let id = next_id();
     if id == perry_ffi::INVALID_HANDLE {

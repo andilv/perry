@@ -39,6 +39,23 @@ pub(crate) fn emit_global_value_installs(ctx: &mut FnCtx<'_>, name: &str) {
     ctx.block().call_void(sym, &[]);
 }
 
+/// The installer for `process` / `console` read as a member of a value that may
+/// be the global object: a sloppy `this`, or what a function returned. Only in
+/// a program that may hold a stdio stream, which every program whose global
+/// object escapes is (`optimized_libs::links_process_stdio`).
+pub(super) fn emit_member_value_installs(ctx: &mut FnCtx<'_>, expr: &Expr) {
+    if let Expr::PropertyGet {
+        object, property, ..
+    } = expr
+        && matches!(property.as_str(), "process" | "console")
+        && !matches!(object.as_ref(), Expr::GlobalGet(_))
+        && !(ctx.is_strict_fn && matches!(object.as_ref(), Expr::This))
+        && !ctx.process_stdio_unlinked.get()
+    {
+        emit_global_value_installs(ctx, property);
+    }
+}
+
 /// A builtin global identifier read as a VALUE (`Object`, `Array`, `Date`
 /// ...): a static read site of the global object for the name's pooled key.
 ///
@@ -135,7 +152,7 @@ fn global_entry(name: &str) -> &'static str {
 /// Test-only negative control (`PERRY_FACTS_SABOTAGE=realm_core:<name>`): the
 /// compiler reads the phase-B name `<name>` through the core entry, which is
 /// the error check mode's poison word exists to report
-/// (`scripts/test-verify-facts-s0.py`, arm `realm-phase`).
+/// (`tests/integration/facts/verify_facts.py`, arm `realm-phase`).
 fn sabotaged_core(name: &str) -> bool {
     static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     NAME.get_or_init(|| {

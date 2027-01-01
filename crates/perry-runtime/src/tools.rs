@@ -3,7 +3,7 @@
 //! `dispatch` (TypeScript) and `perry_intent_dispatch` (C, for App Intents
 //! and MCP hosts) call one by id with a JSON object of named arguments.
 
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{CStr, CString, c_char};
 use std::sync::Mutex;
 
 use crate::value::{TAG_TRUE, TAG_UNDEFINED};
@@ -16,11 +16,19 @@ struct Tool {
     params: Vec<String>,
     is_static: bool,
     /// The `tools/list` entry, absent when MCP cannot name the tool.
+    #[cfg(unix)]
     mcp: Option<serde_json::Value>,
 }
 
 per_test_global! {
     static TOOLS: Mutex<Vec<Tool>> = Mutex::new(Vec::new());
+}
+
+fn release_tools_in_freed_ranges(freed: &crate::arena::thread_exit::FreedRanges) {
+    TOOLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|tool| !freed.holds_value(tool.class));
 }
 
 /// The table is a Rust-owned container of class values.
@@ -57,6 +65,12 @@ pub extern "C" fn js_perry_tool_register(
     is_static: f64,
     mcp: f64,
 ) -> f64 {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        crate::arena::thread_exit::register_thread_exit_range_hook(release_tools_in_freed_ranges);
+    });
+    #[cfg(not(unix))]
+    let _ = mcp;
     let params = text(params);
     let tool = Tool {
         id: text(id),
@@ -68,6 +82,7 @@ pub extern "C" fn js_perry_tool_register(
             .map(String::from)
             .collect(),
         is_static: is_static.to_bits() == TAG_TRUE,
+        #[cfg(unix)]
         mcp: serde_json::from_str(&text(mcp)).ok(),
     };
     let mut tools = crate::gc::lock_gc_root_registry(&TOOLS);
@@ -105,7 +120,7 @@ fn call(id: &str, args: &str) -> Result<f64, f64> {
             crate::object::property_ops::reflect::js_reflect_get(object, key, object)
         })
     };
-    let mut argv = Vec::with_capacity(params.len());
+    let mut argv = crate::gc::RootedSlice::with_capacity(params.len());
     for param in &params {
         let own =
             crate::object::object_ops::js_object_has_own(parsed.get_nanbox_f64(), js_string(param));
@@ -212,11 +227,13 @@ fn dispatch_json(id: &str, args: &str) -> String {
     }
 }
 
+#[cfg(unix)]
 fn mcp_entries() -> Vec<serde_json::Value> {
     let tools = crate::gc::lock_gc_root_registry(&TOOLS);
     tools.iter().filter_map(|t| t.mcp.clone()).collect()
 }
 
+#[cfg(unix)]
 fn id_for_mcp_name(name: &str) -> Option<String> {
     let tools = crate::gc::lock_gc_root_registry(&TOOLS);
     tools
@@ -254,8 +271,25 @@ pub unsafe extern "C" fn perry_intent_free(json: *mut c_char) {
     }
 }
 
+#[cfg(unix)]
 #[path = "tools_mcp.rs"]
 pub mod mcp;
+
+/// The feature install of a program with `@tool` methods: runs at the end of
+/// `js_gc_init`, before any module initializes.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_runtime_install_mcp_server() {
+    if !std::env::args_os().skip(1).any(|arg| arg == "--mcp-server") {
+        return;
+    }
+    #[cfg(unix)]
+    mcp::install();
+    #[cfg(not(unix))]
+    {
+        eprintln!("--mcp-server is supported only on macOS and Linux");
+        std::process::exit(2);
+    }
+}
 
 #[cfg(test)]
 #[path = "tools_tests.rs"]

@@ -77,6 +77,12 @@ pub(crate) fn set_verify() {
     VERIFY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Is check mode on ([`set_verify`])?
+#[inline]
+pub(crate) fn verifying() -> bool {
+    VERIFY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn handle(v: f64) -> *mut ArrayHeader {
     crate::array::clean_arr_ptr_mut((v.to_bits() & crate::value::POINTER_MASK) as *mut ArrayHeader)
 }
@@ -324,11 +330,7 @@ pub extern "C" fn js_array_rest_push(
                 value,
             );
         }
-        if a == first {
-            arr
-        } else {
-            a
-        }
+        if a == first { arr } else { a }
     }
 }
 
@@ -463,8 +465,7 @@ pub extern "C" fn js_object_rest_get(obj: f64, key: f64) -> f64 {
 /// `value`.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_object_rest_set(obj: f64, key: f64, value: f64, strict: i32) -> f64 {
-    crate::object::property_ops::put_value::js_put_value_set(obj, key, value, obj, strict);
-    value
+    crate::object::property_ops::put_value::js_put_value_set(obj, key, value, obj, strict)
 }
 
 /// The I32 lanes of a class born keyless (PR C): after its field definitions
@@ -472,10 +473,10 @@ pub extern "C" fn js_object_rest_set(obj: f64, key: f64, value: f64, strict: i32
 /// Returns `obj`.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_object_rest_lanes(obj: f64, mask: i32) -> f64 {
-    if let Some(o) = object_of(obj) {
-        if unsafe { crate::object::object_is_shaped(o) } {
-            unsafe { crate::object::field_rep_store::install_i32_lanes(o, mask as u32) };
-        }
+    if let Some(o) = object_of(obj)
+        && unsafe { crate::object::object_is_shaped(o) }
+    {
+        unsafe { crate::object::field_rep_store::install_i32_lanes(o, mask as u32) };
     }
     obj
 }
@@ -601,18 +602,11 @@ mod tests {
     }
 
     #[test]
-    fn a_reserving_birth_has_its_capacity_where_it_stands_or_in_one_replacement() {
+    fn a_reserving_birth_has_its_capacity_in_one_replacement() {
         let _triggers = crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-        // Unit tests copy by default: one exact replacement.
+        // A cell has one size for life: one exact replacement.
         let v = born(8, 16);
         unsafe { assert_reserved(handle(v), 8, 16) };
-        // The most recent birth is lengthened where it stands.
-        let _in_place = crate::array::GrowInPlaceTestGuard::on();
-        let arr = crate::array::js_array_alloc_with_length(8);
-        let arr = crate::array::js_array_fill(arr, 3.0);
-        let v = js_array_rest_reserve(crate::value::js_nanbox_pointer(arr as i64), 16);
-        assert_eq!(handle(v), arr);
-        unsafe { assert_reserved(arr, 8, 16) };
         // A capacity the birth already has is kept.
         let v = born(8, 8);
         unsafe { assert_reserved(handle(v), 8, 8) };

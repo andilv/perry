@@ -3,12 +3,13 @@
 use super::*;
 use crate::regex::perex_memory::{Buffer, MemoryBudget, StorageError};
 use crate::regex::perex_owner::{GcProgram, HeapSubject};
+use crate::regex::perex_runtime::SearchLimits;
 use crate::regex::perex_runtime::{self as host, CaptureMode, EngineError};
 use crate::regex::validate_and_canonicalize_flags;
 use perex::binding::{BoundProgram, BoundSubject};
 use perex::compiler::{CompileError, Node, Range};
 use perex::executor::ExecError;
-use perex::{span::Span, Budget};
+use perex::{Budget, span::Span};
 
 fn subject<'s>(scope: &'s RuntimeHandleScope, bytes: &[u8]) -> BoundSubject<HeapSubject<'s>> {
     let ptr = crate::string::js_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
@@ -70,7 +71,6 @@ fn perex_host_compile_grows_scratch_and_reborrows_a_moving_pattern() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     register_runtime_handle_root_scanner_for_tests();
     let scope = RuntimeHandleScope::new();
     let text = "(a)".repeat(100);
@@ -99,7 +99,10 @@ fn perex_host_compile_grows_scratch_and_reborrows_a_moving_pattern() {
     )
     .unwrap();
     assert!(polls > 2, "must retry at least once before final emission");
-    assert_ne!(handle_address::<crate::StringHeader>(&observe), original);
+    assert!(
+        crate::gc::kept_in_place(handle_address::<crate::StringHeader>(&observe), original),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
     assert!(
         memory.peak_bytes() > 64 * (std::mem::size_of::<Node>() + std::mem::size_of::<Range>())
     );
@@ -113,9 +116,11 @@ fn perex_host_compile_grows_scratch_and_reborrows_a_moving_pattern() {
         &input,
         0,
         CaptureMode::All,
-        &mut budget,
-        &memory,
-        17,
+        SearchLimits {
+            budget: &mut budget,
+            memory: &memory,
+            quantum: 17,
+        },
         &mut host::poll,
     )
     .unwrap()
@@ -131,14 +136,20 @@ fn perex_host_compile_grows_scratch_and_reborrows_a_moving_pattern() {
     assert_eq!(external_side_live_bytes(), before);
 }
 
+type Case = (
+    &'static str,
+    &'static str,
+    &'static [u8],
+    &'static [Option<(usize, usize)>],
+);
+
 #[test]
 fn perex_host_search_preserves_all_captures_and_work_across_growth_and_gc() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     register_runtime_handle_root_scanner_for_tests();
-    let cases: &[(&str, &str, &[u8], &[Option<(usize, usize)>])] = &[
+    let cases: &[Case] = &[
         ("(a|(b))+", "", b"ba", &[Some((0, 2)), Some((1, 2)), None]),
         (r"(?<=(a+))b\1", "", b"aabaa", &[Some((2, 5)), Some((0, 2))]),
         (
@@ -163,15 +174,17 @@ fn perex_host_search_preserves_all_captures_and_work_across_growth_and_gc() {
             let memory = MemoryBudget::new(1 << 20);
             let before = external_side_live_bytes();
             let mut budget = Budget::new(100_000);
-            let cycles = copying_minor_cycles();
+            let cycles = crate::gc::collections_run();
             let result = host::find(
                 &program,
                 &input,
                 0,
                 CaptureMode::All,
-                &mut budget,
-                &memory,
-                quantum,
+                SearchLimits {
+                    budget: &mut budget,
+                    memory: &memory,
+                    quantum,
+                },
                 &mut || {
                     gc_collect_minor();
                     for _ in 0..4 {
@@ -193,10 +206,13 @@ fn perex_host_search_preserves_all_captures_and_work_across_growth_and_gc() {
                 );
             }
             assert_eq!(result.full, actual[0].unwrap());
-            assert!(copying_minor_cycles() > cycles);
-            assert_ne!(
-                program_before,
-                program.with_view(|p| p.words().as_ptr() as usize).unwrap()
+            assert!(crate::gc::collections_run() > cycles);
+            assert!(
+                crate::gc::kept_in_place(
+                    program_before,
+                    program.with_view(|p| p.words().as_ptr() as usize).unwrap()
+                ),
+                "page heap: the value must name the same cell after the call, and a collection must have reached it"
             );
             if let Some(reference) = remaining {
                 assert_eq!(budget.remaining(), reference);
@@ -221,7 +237,6 @@ fn perex_host_running_search_survives_reentrant_receiver_recompile() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     register_runtime_handle_root_scanner_for_tests();
     let scope = RuntimeHandleScope::new();
     let receiver = scope.root_raw_mut_ptr(crate::regex::test_alloc_nursery_regexp_for_move(
@@ -248,9 +263,11 @@ fn perex_host_running_search_survives_reentrant_receiver_recompile() {
         &input,
         0,
         CaptureMode::All,
-        &mut budget,
-        &memory,
-        1,
+        SearchLimits {
+            budget: &mut budget,
+            memory: &memory,
+            quantum: 1,
+        },
         &mut || {
             polls += 1;
             if polls == 2 {
@@ -277,18 +294,22 @@ fn perex_host_running_search_survives_reentrant_receiver_recompile() {
         &mut Budget::new(100_000),
     )
     .unwrap();
-    assert!(host::find(
-        &next,
-        &input,
-        0,
-        CaptureMode::Full,
-        &mut budget,
-        &memory,
-        1,
-        &mut host::poll
-    )
-    .unwrap()
-    .is_none());
+    assert!(
+        host::find(
+            &next,
+            &input,
+            0,
+            CaptureMode::Full,
+            SearchLimits {
+                budget: &mut budget,
+                memory: &memory,
+                quantum: 1
+            },
+            &mut host::poll
+        )
+        .unwrap()
+        .is_none()
+    );
     assert_eq!(memory.live_bytes(), 0);
 }
 
@@ -312,9 +333,11 @@ fn perex_host_failures_release_scratch_and_preserve_consumed_work() {
             &input,
             0,
             CaptureMode::All,
-            &mut Budget::new(100_000),
-            &memory,
-            1,
+            SearchLimits {
+                budget: &mut Budget::new(100_000),
+                memory: &memory,
+                quantum: 1,
+            },
             &mut host::poll,
         )
         .unwrap()
@@ -333,9 +356,11 @@ fn perex_host_failures_release_scratch_and_preserve_consumed_work() {
             &input,
             0,
             CaptureMode::All,
-            &mut Budget::new(100_000),
-            &memory,
-            1,
+            SearchLimits {
+                budget: &mut Budget::new(100_000),
+                memory: &memory,
+                quantum: 1,
+            },
             &mut host::poll,
         )
         .unwrap()
@@ -408,9 +433,11 @@ fn perex_host_failures_release_scratch_and_preserve_consumed_work() {
             &input,
             0,
             CaptureMode::All,
-            &mut work,
-            &memory,
-            1,
+            SearchLimits {
+                budget: &mut work,
+                memory: &memory,
+                quantum: 1
+            },
             &mut host::poll
         ),
         Err(EngineError::Execution(ExecError::WorkLimit))
@@ -422,9 +449,11 @@ fn perex_host_failures_release_scratch_and_preserve_consumed_work() {
             &input,
             0,
             CaptureMode::All,
-            &mut work,
-            &tiny,
-            1,
+            SearchLimits {
+                budget: &mut work,
+                memory: &tiny,
+                quantum: 1
+            },
             &mut host::poll
         ),
         Err(EngineError::Storage(StorageError::Limit))
@@ -438,9 +467,11 @@ fn perex_host_failures_release_scratch_and_preserve_consumed_work() {
             &input,
             0,
             CaptureMode::All,
-            &mut work,
-            &memory,
-            1,
+            SearchLimits {
+                budget: &mut work,
+                memory: &memory,
+                quantum: 1,
+            },
             &mut || {
                 calls += 1;
                 if calls == 2 {
@@ -476,9 +507,11 @@ fn perex_host_global_empty_matches_keep_surrogate_halves_and_share_work() {
                 &input,
                 start,
                 CaptureMode::Full,
-                &mut budget,
-                &memory,
-                1,
+                SearchLimits {
+                    budget: &mut budget,
+                    memory: &memory,
+                    quantum: 1,
+                },
                 &mut host::poll,
             )
             .unwrap()
@@ -489,18 +522,22 @@ fn perex_host_global_empty_matches_keep_surrogate_halves_and_share_work() {
             start = host::advance_empty(&input, index, flags.contains('u')).unwrap();
         }
         assert_eq!(start, 5);
-        assert!(host::find(
-            &program,
-            &input,
-            start,
-            CaptureMode::Full,
-            &mut budget,
-            &memory,
-            1,
-            &mut host::poll
-        )
-        .unwrap()
-        .is_none());
+        assert!(
+            host::find(
+                &program,
+                &input,
+                start,
+                CaptureMode::Full,
+                SearchLimits {
+                    budget: &mut budget,
+                    memory: &memory,
+                    quantum: 1
+                },
+                &mut host::poll
+            )
+            .unwrap()
+            .is_none()
+        );
         assert_eq!(memory.live_bytes(), 0);
     }
     assert_eq!(host::advance_empty(&input, 1, true).unwrap(), 2);

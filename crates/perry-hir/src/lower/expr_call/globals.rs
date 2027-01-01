@@ -2,7 +2,7 @@
 //!
 //! Extracted from `expr_call/mod.rs` as a mechanical move.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use swc_ecma_ast as ast;
 
 use crate::ir::*;
@@ -65,6 +65,7 @@ pub(super) fn try_global_builtins(
             | "isNaN" | "isFinite" | "atob" | "btoa" | "encodeURI" | "decodeURI"
             | "encodeURIComponent" | "decodeURIComponent" | "structuredClone"
                 if has_spread => {}
+            "atob" | "btoa" | "structuredClone" if args.is_empty() => {}
             // A program that may rebind one of these calls the binding
             // (`globalThis.btoa = f`; see `patched_builtins::GLOBAL_FUNCTIONS`).
             "atob" | "btoa" | "structuredClone"
@@ -196,11 +197,9 @@ pub(super) fn try_global_builtins(
             // perry refuse to compile legal JS. Lower the omitted argument to
             // `Expr::Undefined` and let the existing intrinsic produce Node's answer.
             //
-            // NOT extended to `atob`/`btoa`/`structuredClone`: those are WebIDL
-            // required-argument throws where `f()` and `f(undefined)` genuinely
-            // DIFFER (`atob()` → TypeError but `atob(undefined)` → InvalidCharacterError;
-            // `btoa()` → TypeError but `btoa(undefined)` → "dW5kZWZpbmVk"), so they
-            // cannot be modelled by padding and need real arity plumbing. See #6366.
+            // NOT extended to `atob`/`btoa`/`structuredClone`: `f()` throws
+            // ERR_MISSING_ARGS and `f(undefined)` does not, so a call without
+            // arguments declines above and reaches the function, which counts them.
             "isNaN" => {
                 let arg = arg_or_undefined(&mut args);
                 return Ok(Ok(Expr::IsNaN(Box::new(arg))));
@@ -210,18 +209,10 @@ pub(super) fn try_global_builtins(
                 return Ok(Ok(Expr::IsFinite(Box::new(arg))));
             }
             "atob" => {
-                if !args.is_empty() {
-                    return Ok(Ok(Expr::Atob(Box::new(args.remove(0)))));
-                } else {
-                    return Err(anyhow!("atob requires one argument"));
-                }
+                return Ok(Ok(Expr::Atob(Box::new(args.remove(0)))));
             }
             "btoa" => {
-                if !args.is_empty() {
-                    return Ok(Ok(Expr::Btoa(Box::new(args.remove(0)))));
-                } else {
-                    return Err(anyhow!("btoa requires one argument"));
-                }
+                return Ok(Ok(Expr::Btoa(Box::new(args.remove(0)))));
             }
             "encodeURI" => {
                 let arg = arg_or_undefined(&mut args);
@@ -240,20 +231,12 @@ pub(super) fn try_global_builtins(
                 return Ok(Ok(Expr::DecodeURIComponent(Box::new(arg))));
             }
             "structuredClone" => {
-                if !args.is_empty() {
-                    let value = args.remove(0);
-                    let options = if !args.is_empty() {
-                        args.remove(0)
-                    } else {
-                        Expr::Undefined
-                    };
-                    return Ok(Ok(Expr::StructuredClone {
-                        value: Box::new(value),
-                        options: Box::new(options),
-                    }));
-                } else {
-                    return Err(anyhow!("structuredClone requires one argument"));
-                }
+                let value = args.remove(0);
+                let options = arg_or_undefined(&mut args);
+                return Ok(Ok(Expr::StructuredClone {
+                    value: Box::new(value),
+                    options: Box::new(options),
+                }));
             }
             "queueMicrotask" => {
                 // #6718: a spread call `queueMicrotask(...[fn])` collapses the
@@ -350,7 +333,7 @@ pub(super) fn try_global_builtins(
                         _ => {
                             return Err(anyhow!(
                                 "__perry_declared_keys takes string literal keys only"
-                            ))
+                            ));
                         }
                     }
                 }
@@ -903,14 +886,14 @@ pub(super) fn try_global_builtins(
             // arm above (line ~3060) uses, so both call shapes
             // share one codegen path.
             if module_name == "crypto" {
-                if super::crypto::is_passthrough_method(func_name) {
-                    if let Some(expr) = super::crypto::lower_crypto_passthrough(
+                if super::crypto::is_passthrough_method(func_name)
+                    && let Some(expr) = super::crypto::lower_crypto_passthrough(
                         func_name,
                         std::mem::take(&mut args),
                         call.span.lo.0,
-                    ) {
-                        return Ok(Ok(expr));
-                    }
+                    )
+                {
+                    return Ok(Ok(expr));
                 }
                 match func_name {
                     // `createSecretKey(key, encoding?)` from a named
@@ -989,25 +972,26 @@ pub(super) fn try_global_builtins(
         // either `(listener)` or `(options, listener)`; mirror the
         // dotted-form positional handling: 1 arg → listener-only,
         // 2+ args → first is options, second is listener.
-        if let Some((module_name, Some(method_name))) = ctx.lookup_native_module(func_name) {
-            if module_name == "net" && method_name == "createServer" {
-                let (options, connection_listener) = if args.len() >= 2 {
-                    let mut args_iter = args.into_iter();
-                    let opts = args_iter.next().map(Box::new);
-                    let listener = args_iter.next().map(Box::new);
-                    (opts, listener)
-                } else {
-                    // 0 or 1 args — treat the single arg (if any) as
-                    // the connection listener. Matches Node's
-                    // `net.createServer(connectionListener)` shorthand.
-                    let listener = args.into_iter().next().map(Box::new);
-                    (None, listener)
-                };
-                return Ok(Ok(Expr::NetCreateServer {
-                    options,
-                    connection_listener,
-                }));
-            }
+        if let Some((module_name, Some(method_name))) = ctx.lookup_native_module(func_name)
+            && module_name == "net"
+            && method_name == "createServer"
+        {
+            let (options, connection_listener) = if args.len() >= 2 {
+                let mut args_iter = args.into_iter();
+                let opts = args_iter.next().map(Box::new);
+                let listener = args_iter.next().map(Box::new);
+                (opts, listener)
+            } else {
+                // 0 or 1 args — treat the single arg (if any) as
+                // the connection listener. Matches Node's
+                // `net.createServer(connectionListener)` shorthand.
+                let listener = args.into_iter().next().map(Box::new);
+                (None, listener)
+            };
+            return Ok(Ok(Expr::NetCreateServer {
+                options,
+                connection_listener,
+            }));
         }
 
         // Check if this is a direct call on an aliased named import

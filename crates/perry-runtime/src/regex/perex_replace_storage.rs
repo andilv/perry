@@ -9,9 +9,9 @@ use super::perex_strings::read_error;
 use crate::gc::{RuntimeHandle, RuntimeHandleScope};
 use crate::string::StringHeader;
 use crate::value::js_nanbox_string;
+use perex::Budget;
 use perex::binding::BoundSubject;
 use perex::span::{BoundSpan, ReadProgress, Span};
-use perex::Budget;
 
 pub(super) fn length(s: &RuntimeHandle<'_>) -> usize {
     s.with_const_ptr::<StringHeader, _>(|s| unsafe { (*s).utf16_len as usize })
@@ -84,7 +84,7 @@ impl<'a> List<'a> {
         })?;
         self.root.set_raw_mut_ptr(array);
         self.count += 1;
-        if self.count % api::QUANTUM == 0 {
+        if self.count.is_multiple_of(api::QUANTUM) {
             host::poll()?;
         }
         Ok(())
@@ -114,7 +114,7 @@ impl<'a> List<'a> {
             .with_mut_ptr(|array| crate::array::js_array_push_f64(array, value));
         self.root.set_raw_mut_ptr(array);
         self.count += 1;
-        if self.count % api::QUANTUM == 0 {
+        if self.count.is_multiple_of(api::QUANTUM) {
             host::poll()?;
         }
         Ok(())
@@ -139,15 +139,9 @@ pub(super) fn call_values(
         .map_err(|_| StorageError::Allocation)?;
     slots.extend(values.iter().copied().map(std::cell::UnsafeCell::new));
     let scope = RuntimeHandleScope::new();
-    for cell in &slots {
-        // SAFETY: `slots` is neither moved nor dropped before `scope`.
-        unsafe {
-            scope.root_nanbox_cell(cell);
-        }
-    }
-    let result = invoke(method, receiver, &slots, memory);
-    drop(scope);
-    result
+    // SAFETY: `slots` is neither moved nor dropped before the guard.
+    let _rooted = unsafe { scope.root_cells(&slots) };
+    invoke(method, receiver, &slots, memory)
 }
 
 /// Call `method` with the arguments held in `cells`, which the caller has
@@ -262,17 +256,22 @@ impl NativeArgs {
         Ok(())
     }
 
-    /// Root every cell in `scope`.
+    /// Root every cell in `scope`, until the guard is dropped.
     ///
     /// # Safety
-    /// The buffer is not reset, moved or dropped before `scope` is dropped,
+    /// The buffer is not reset, moved or dropped before the guard is dropped,
     /// and every cell holds a value the collector may trace (`reset` leaves
     /// `undefined`; `set` writes the rest).
-    pub(super) unsafe fn root(&self, scope: &RuntimeHandleScope) {
-        for cell in &self.slots {
-            unsafe {
-                scope.root_nanbox_cell(cell);
-            }
+    pub(super) unsafe fn root<'s>(
+        &self,
+        scope: &'s RuntimeHandleScope,
+    ) -> crate::gc::HeldBuffer<'s> {
+        // SAFETY: as this function's. The guard borrows the scope only: `set`
+        // stores through a shared borrow while it is alive.
+        unsafe {
+            let cells: &'s [std::cell::UnsafeCell<f64>] =
+                std::slice::from_raw_parts(self.slots.as_ptr(), self.slots.len());
+            scope.root_cells(cells)
         }
     }
 
@@ -305,13 +304,11 @@ pub(super) fn call_native(
     let count = args.slots.len();
     args.reset(count)?;
     let scope = RuntimeHandleScope::new();
-    // SAFETY: `args` is borrowed until `scope` is dropped below.
-    unsafe { args.root(&scope) };
+    // SAFETY: `args` is borrowed until the guard ends with this function.
+    let _rooted = unsafe { args.root(&scope) };
     let args = &*args;
     fill(&mut |i, value| args.set(i, value))?;
-    let result = invoke(method, receiver, args.cells(), memory);
-    drop(scope);
-    result
+    invoke(method, receiver, args.cells(), memory)
 }
 
 /// How many units of output pieces a replacement or split appends between GC

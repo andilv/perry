@@ -22,6 +22,7 @@
 //! for the caller's ordinary [[Get]] from that holder.
 
 use super::*;
+use crate::object::class_registry::dispatch::MethodParams;
 use crate::object::native_get::NamedRead;
 
 /// The name being called, with what its call site already proved about it.
@@ -49,6 +50,34 @@ pub(crate) struct MethodKey<'a> {
     pub(crate) callee_text: *const std::ffi::c_char,
 }
 
+/// A method name that a collection cannot move or free ([`MethodKey::keep`]).
+pub(crate) enum KeptName<'n> {
+    Static(&'n str),
+    Copied(crate::string::OwnedStringBytes),
+}
+
+impl<'n> KeptName<'n> {
+    #[inline]
+    pub(crate) fn new(name: &'n str, is_static: bool) -> Self {
+        if is_static {
+            KeptName::Static(name)
+        } else {
+            KeptName::Copied(crate::string::OwnedStringBytes::copy_from_slice(
+                name.as_bytes(),
+            ))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            KeptName::Static(name) => name,
+            // SAFETY: the bytes were copied from a `str`.
+            KeptName::Copied(bytes) => unsafe { std::str::from_utf8_unchecked(bytes.as_bytes()) },
+        }
+    }
+}
+
 impl<'a> MethodKey<'a> {
     #[inline]
     pub(crate) fn bytes(bytes: &'a [u8]) -> Self {
@@ -70,6 +99,15 @@ impl<'a> MethodKey<'a> {
             return None;
         }
         std::ffi::CStr::from_ptr(self.callee_text).to_str().ok()
+    }
+
+    /// `name`, the text of this key, for a use after code that may collect: a
+    /// name read from a heap string is copied, a descriptor's static bytes
+    /// (the key has a hash) are not.
+    #[inline]
+    pub(crate) fn keep<'n>(&self, name: &'n str) -> KeptName<'n> {
+        let is_static = self.hash.is_some() && name.as_ptr() == self.bytes.as_ptr();
+        KeptName::new(name, is_static)
     }
 
     /// The name as text: the proven `text`, else the bytes validated.
@@ -187,9 +225,9 @@ pub(crate) unsafe fn key_position(
     let atom = key.atom as u64;
     let mut sso = [0u8; crate::value::SHORT_STRING_MAX_LEN];
     for i in (0..n).rev() {
-        let bits = (*slots.add(i)).to_bits();
-        match bits >> 48 {
-            0x7FFF => {
+        let bits = crate::value::flat_string_bits((*slots.add(i)).to_bits());
+        match () {
+            _ if crate::value::is_heap_string_bits(bits) => {
                 let sp = (bits & crate::value::POINTER_MASK) as *const crate::StringHeader;
                 if sp as u64 == atom && atom != 0 {
                     return Some(i as u32);
@@ -202,7 +240,7 @@ pub(crate) unsafe fn key_position(
                     return Some(i as u32);
                 }
             }
-            0x7FF9 => {
+            _ if crate::value::is_short_string_bits(bits) => {
                 if crate::string::js_string_key_bytes(crate::JSValue::from_bits(bits), &mut sso)
                     == Some(want)
                 {
@@ -257,7 +295,7 @@ pub(crate) unsafe fn next_holder(
     if word != 0 {
         let v = crate::JSValue::from_bits(word);
         if v.is_pointer() {
-            return Ok(Some(v.as_pointer::<ObjectHeader>() as *const ObjectHeader));
+            return Ok(Some(v.as_pointer::<ObjectHeader>()));
         }
         return if word == crate::value::TAG_NULL {
             Ok(None)
@@ -343,14 +381,15 @@ unsafe fn chain_method_admitting(
         };
         // A class evaluation's copy of a family layout: the record this walk
         // reads anyway names the family (`layout_desc::family_desc_of`).
-        if !static_family && word & crate::object::layout_desc::LAYOUT_SHADOW_BIT == 0 {
-            if let Some(d) = crate::object::layout_desc::evaluation_layout_desc(
+        if !static_family
+            && word & crate::object::layout_desc::LAYOUT_SHADOW_BIT == 0
+            && let Some(d) = crate::object::layout_desc::evaluation_layout_desc(
                 record.family_desc_index_plus_one(),
-            ) {
-                family = crate::object::layout_desc::desc_own_key(d, key.bytes, key.hash);
-                if let Some(data) = family_data(family) {
-                    return data;
-                }
+            )
+        {
+            family = crate::object::layout_desc::desc_own_key(d, key.bytes, key.hash);
+            if let Some(data) = family_data(family) {
+                return data;
             }
         }
         let keys = record.keys() as usize as *const ArrayHeader;
@@ -690,7 +729,7 @@ unsafe fn guarded_class_instance_prototype(obj: *const ObjectHeader) -> *const O
 fn word_object(word: u64) -> *const ObjectHeader {
     let v = crate::JSValue::from_bits(word);
     if v.is_pointer() {
-        v.as_pointer::<ObjectHeader>() as *const ObjectHeader
+        v.as_pointer::<ObjectHeader>()
     } else {
         std::ptr::null()
     }
@@ -866,10 +905,9 @@ fn is_user_function_value(value: u64, key: &MethodKey<'_>) -> bool {
                 (*(addr as *const crate::closure::ClosureHeader))
                     .info
                     .as_ref()
-            } {
-                if info.flags & crate::codegen_abi::FN_COMPILED_BODY != 0 {
-                    return true;
-                }
+            } && info.flags & crate::codegen_abi::FN_COMPILED_BODY != 0
+            {
+                return true;
             }
         }
     }
@@ -992,9 +1030,11 @@ pub(crate) unsafe fn call_non_property_member(
         receiver,
         args_ptr,
         args_len,
-        param_count,
-        has_synthetic_arguments,
-        has_rest,
+        MethodParams {
+            param_count,
+            has_synthetic_arguments,
+            has_rest,
+        },
         None,
     ))
 }

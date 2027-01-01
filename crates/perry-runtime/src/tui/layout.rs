@@ -15,13 +15,13 @@
 
 use std::collections::HashMap;
 
-use taffy::prelude::{auto, length, percent, AvailableSpace, NodeId, Size, Style};
+use taffy::prelude::{AvailableSpace, NodeId, Size, Style, auto, length, percent};
 use taffy::{Dimension, Display, LengthPercentage, Rect as TaffyRect, TaffyTree};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::style::{AlignItems, BoxStyle, Edges, FlexDirection, JustifyContent, Length as TuiLen};
-use super::tree::{lookup, Node};
+use super::tree::{Node, lookup};
 
 /// Computed pixel-rect for one widget. Cells, not points; integer
 /// origin + size.
@@ -203,11 +203,11 @@ fn walk_layout(
             height,
         },
     );
-    if let Some(node) = lookup(handle) {
-        if let Node::Box { children, .. } = node {
-            for c in &children {
-                walk_layout(taffy, map, *c, row, col, out);
-            }
+    if let Some(node) = lookup(handle)
+        && let Node::Box { children, .. } = node
+    {
+        for c in &children {
+            walk_layout(taffy, map, *c, row, col, out);
         }
     }
 }
@@ -216,7 +216,7 @@ fn walk_layout(
 mod tests {
     use super::super::cell::Style;
     use super::super::color::Color;
-    use super::super::tree::{box_add_child, register, Node};
+    use super::super::tree::{Node, box_add_child, register};
     use super::*;
 
     #[test]
@@ -313,8 +313,10 @@ mod tests {
             bg: Color::Default,
             style: Style::default(),
         });
-        let mut row_style = BoxStyle::default();
-        row_style.flex_direction = FlexDirection::Row;
+        let row_style = BoxStyle {
+            flex_direction: FlexDirection::Row,
+            ..Default::default()
+        };
         let b = register(Node::Box {
             children: vec![],
             fg: Color::Default,
@@ -349,9 +351,11 @@ mod tests {
             bg: Color::Default,
             style: Style::default(),
         });
-        let mut s = BoxStyle::default();
-        s.flex_direction = FlexDirection::Row;
-        s.gap = 2;
+        let s = BoxStyle {
+            flex_direction: FlexDirection::Row,
+            gap: 2,
+            ..Default::default()
+        };
         let b = register(Node::Box {
             children: vec![],
             fg: Color::Default,
@@ -377,8 +381,10 @@ mod tests {
             bg: Color::Default,
             style: Style::default(),
         });
-        let mut s = BoxStyle::default();
-        s.padding = Edges::all(2);
+        let s = BoxStyle {
+            padding: Edges::all(2),
+            ..Default::default()
+        };
         let b = register(Node::Box {
             children: vec![],
             fg: Color::Default,
@@ -402,12 +408,14 @@ mod tests {
             bg: Color::Default,
             style: Style::default(),
         });
-        let mut s = BoxStyle::default();
-        s.padding = Edges {
-            top: 1,
-            right: 0,
-            bottom: 0,
-            left: 4,
+        let s = BoxStyle {
+            padding: Edges {
+                top: 1,
+                right: 0,
+                bottom: 0,
+                left: 4,
+            },
+            ..Default::default()
         };
         let b = register(Node::Box {
             children: vec![],

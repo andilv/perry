@@ -43,11 +43,26 @@ pub(crate) struct SocketFields {
     /// The `setEncoding` Buffer tag, and the bytes its last chunk left over.
     pub encoding: Option<i32>,
     pub undecoded: Vec<u8>,
+    /// The `setDefaultEncoding` Buffer tag.
+    pub default_encoding: i32,
     pub timeout_ms: u64,
+    /// The HTTP server runs its own limits on this socket's one timer, so
+    /// activity only records its time here ([`super::native_transport::inactivity_due`]).
+    pub shared_deadline: bool,
+    /// The limit the timer is set for ([`super::native_transport::deadline_arm_at`]).
+    /// `None` when that is not known: whoever moves the timer otherwise clears it.
+    pub timer_at: Option<std::time::Instant>,
+    pub active_at: Option<std::time::Instant>,
+    /// The timeout was set since [`super::native_transport::forget_timeout_set`].
+    pub timeout_set: bool,
+    /// The bytes that waited to be sent when the timeout last ended.
+    pub stuck_bytes: usize,
     pub tcp_async_id: u64,
     pub connect_async_id: u64,
     pub shutdown_async_id: u64,
     pub connecting: bool,
+    /// The last `connect()` named a path.
+    pub pipe: bool,
     pub opened: bool,
     pub read_ended: bool,
     pub read_end_emitted: bool,
@@ -61,8 +76,15 @@ pub(crate) struct SocketFields {
     /// Coalesce resume requests until the scheduled nextTick runs.
     pub resume_scheduled: bool,
     pub need_drain: bool,
+    /// The state holds the [`super::payload_provider::WRITE`] resource.
+    pub write_resource: bool,
     pub bytes_read: u64,
+    /// The bytes of the writes that completed.
     pub bytes_written: u64,
+    /// The bytes that the transport took, which it may still have to send.
+    pub submitted: u64,
+    /// The program got data.
+    pub did_read: bool,
     pub queued: usize,
     pub callback_seq: u64,
     pub cork_depth: u32,
@@ -81,6 +103,11 @@ pub(crate) struct SocketFields {
     pub held_tls_writes: Vec<(Vec<u8>, u64)>,
     pub held_tls_end: Option<u64>,
     pub type_of_service: u8,
+    /// `writableHighWaterMark`, `None` for the default.
+    pub write_high_water: Option<usize>,
+    /// The program asked for the address of the peer, which outlives the
+    /// connection only then.
+    pub peer_asked: bool,
     pub bun: bool,
     /// Explicit-close cleanup for a separately owned protocol payload.
     /// This is a static code pointer, never JS or a heap address. Its target
@@ -95,7 +122,7 @@ pub(crate) struct TlsLayer {
     pub session: Box<dyn TlsSessionOps>,
     /// Runs the session after a socket event. Set by the install functions,
     /// so the plain socket paths reach the TLS driver only through a layer.
-    pub drive: fn(f64),
+    pub drive: fn(f64, bool),
     pub servername: String,
     pub verify: bool,
     pub config: crate::TlsClientConfigData,
@@ -104,6 +131,10 @@ pub(crate) struct TlsLayer {
     pub pending: VecDeque<TlsWrite>,
     pub pending_shutdown: Option<u64>,
     pub secure_emitted: bool,
+    /// Data came with the end of the handshake and waits for the `secure`
+    /// listeners. Their writes drive the layer too, and must not report the
+    /// peer's end ahead of it.
+    pub data_waits: bool,
     /// The client's `checkServerIdentity` step is running: nothing encrypted
     /// for the peer leaves until it accepted.
     pub verifying: bool,
@@ -111,6 +142,17 @@ pub(crate) struct TlsLayer {
     pub held: Vec<u8>,
     pub closing: bool,
     pub server: bool,
+    /// When a server gives up on a client that is still handshaking. Its own
+    /// clock: neither a received byte nor `socket.setTimeout` moves it.
+    pub handshake_deadline: Option<std::time::Instant>,
+    /// Holds what the client sends until the server's callbacks answered.
+    pub asking: Option<SocketAsking>,
+}
+pub(crate) struct SocketAsking {
+    pub state: Box<crate::Asking>,
+    /// Takes the received bytes. Like `TlsLayer::drive`, set by the install
+    /// function: only a TLS server links the reader of its callbacks' contexts.
+    pub receive: fn(f64, OwnerLink, &[u8], bool),
 }
 /// The session operations the socket's TLS layer drives. Only the TLS install
 /// functions create a session, so a program without TLS reaches none of them.
@@ -119,11 +161,26 @@ pub(crate) trait TlsSessionOps {
     fn receive(&mut self, ciphertext: &[u8]);
     fn write(&mut self, plaintext: &[u8]);
     fn close_notify(&mut self);
+    /// The most plaintext of a record.
+    fn set_max_fragment(&mut self, size: usize);
     fn close_sent(&self) -> bool;
+    /// Whether a write is not encrypted yet.
+    fn writes_wait(&self) -> bool;
     fn pump(&mut self) -> crate::turnloop_tls::Progress;
     fn take_output(&mut self) -> Vec<u8>;
     fn take_plaintext(&mut self) -> Vec<u8>;
     fn failure(&self) -> Option<&str>;
+    /// The server's side of the connection.
+    fn accepted(&self) -> Option<&std::sync::Arc<crate::Accepted>>;
+    /// The callbacks of the server answered: the handshake can begin.
+    fn start(&mut self) -> Result<(), String>;
+    fn export_keying_material(
+        &self,
+        length: usize,
+        label: &[u8],
+        context: Option<&[u8]>,
+    ) -> Result<Vec<u8>, perry_tls_session::exporter::ExportError>;
+    fn other_host(&self) -> Option<crate::turnloop_tls::OtherHost>;
     fn handshake_facts(
         &self,
         servername: &str,
@@ -156,10 +213,11 @@ pub(crate) struct TlsWrite {
 
 #[derive(Default)]
 pub(crate) struct ServerFields {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub cluster: Option<perry_ffi::turnloop_net::ClusterRegistration>,
     pub local: Option<SocketAddr>,
     pub path: Option<String>,
+    pub socket_file: Option<crate::listen_args::SocketFile>,
     pub async_id: u64,
     pub allow_half_open: bool,
     pub pause_on_connect: bool,
@@ -198,6 +256,10 @@ impl SocketFields {
                     + tls.session.retained_bytes()
                     + tls.servername.capacity()
                     + tls.config.retained_bytes()
+                    + tls
+                        .asking
+                        .as_ref()
+                        .map_or(0, |it| it.state.retained_bytes())
                     + tls.pending.capacity() * size_of::<TlsWrite>()
             })
     }
@@ -247,7 +309,7 @@ pub(crate) unsafe fn account_server(link: OwnerLink) {
             return;
         };
         let fields = (*payload).ext.path.as_ref().map_or(0, String::capacity);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let fields = fields
             + (*payload)
                 .ext
@@ -417,6 +479,39 @@ pub(crate) fn record_set(record: f64, key: &str, value: f64) {
         )
     } {
         own_set(record, key, value);
+    }
+}
+
+/// The fields a kind of record is born with: one added later costs a layout of
+/// its own and a generic store.
+pub(crate) struct RecordShape {
+    /// In groups, so that a caller can name one of them.
+    keys: &'static [&'static [&'static str]],
+    packed: std::sync::OnceLock<(Vec<u8>, u32)>,
+}
+
+impl RecordShape {
+    pub(crate) const fn new(keys: &'static [&'static [&'static str]]) -> Self {
+        Self {
+            keys,
+            packed: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// A record of this shape, each field `undefined`. The caller roots it.
+    pub(crate) fn birth(&self) -> f64 {
+        let (packed, id) = self
+            .packed
+            .get_or_init(|| perry_ffi::build_object_shape(&self.keys.concat()));
+        // SAFETY: the packed names live as long as the shape.
+        boxed_addr(unsafe {
+            perry_ffi::js_object_alloc_with_shape(
+                *id,
+                self.keys.iter().map(|keys| keys.len()).sum::<usize>() as u32,
+                packed.as_ptr(),
+                packed.len() as u32,
+            )
+        } as i64)
     }
 }
 

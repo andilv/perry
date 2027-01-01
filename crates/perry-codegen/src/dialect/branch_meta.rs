@@ -3,8 +3,8 @@
 use anyhow::Result;
 use inkwell::values::InstructionValue;
 
-use super::text::attach_trailing_metadata;
 use super::FnReader;
+use super::text::attach_trailing_metadata;
 
 impl<'ctx, 'm> FnReader<'ctx, 'm> {
     /// The attachments `BranchMeta::render_into` writes on the text path,
@@ -17,10 +17,10 @@ impl<'ctx, 'm> FnReader<'ctx, 'm> {
     ) -> Result<()> {
         let Some(meta) = meta else { return Ok(()) };
         let mut parts = Vec::new();
-        if let Some(tag) = &meta.loop_tag {
-            if tag.id != 0 {
-                parts.push(format!("!llvm.loop !{}", tag.id));
-            }
+        if let Some(tag) = &meta.loop_tag
+            && tag.id != 0
+        {
+            parts.push(format!("!llvm.loop !{}", tag.id));
         }
         if meta.byte_view_version {
             parts.push("!perry.byte_view.version !{}".to_string());

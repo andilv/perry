@@ -11,8 +11,8 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use super::sink::{
-    NetCompletion, NET_ACCEPT, NET_CLOSED, NET_CONNECT, NET_DATA, NET_EOF, NET_ERROR, NET_SHUTDOWN,
-    NET_TIMER, NET_WROTE,
+    NET_ACCEPT, NET_CLOSED, NET_CONNECT, NET_DATA, NET_EOF, NET_ERROR, NET_SHUTDOWN, NET_TIMER,
+    NET_WROTE, NetCompletion,
 };
 use super::*;
 
@@ -186,6 +186,56 @@ fn tokens_round_trip_operation_class_and_id() {
     }
 }
 
+/// A connection whose accept fails is lost alone.
+#[cfg(unix)]
+#[test]
+fn a_failed_accept_leaves_a_listener_with_an_id_accepting() {
+    let _fixture = Fixture::start();
+    let (server, local) = listen_local();
+    for _ in 0..20 {
+        let client =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        client.connect(&local.into()).unwrap();
+        client.set_linger(Some(std::time::Duration::ZERO)).unwrap();
+    }
+    let last = std::net::TcpStream::connect(local).unwrap();
+    let last = last.local_addr().unwrap().port();
+    let arrived = |events: &[Event]| {
+        events
+            .iter()
+            .filter(|e| e.kind == NET_ACCEPT && e.id == server)
+            .any(|e| super::peer_addr(e.conn).is_some_and(|peer| peer.port() == last))
+    };
+    assert!(pump_until(arrived), "the last connection must arrive");
+    assert!(events().iter().all(|e| e.kind != NET_ERROR));
+}
+
+/// The deadline of a listener that waits to accept again goes with it: the next
+/// holder of the id never sees it.
+#[test]
+fn a_closed_listener_takes_its_accept_deadline_with_it() {
+    let _fixture = Fixture::start();
+    let (server, local) = listen_local();
+    let before = super::live_handles();
+    super::timer_arm(server, SUBSYSTEM, 100).expect("arm");
+    assert_eq!(super::live_handles(), before + 1, "the deadline is armed");
+    super::close(server).expect("close");
+    assert_eq!(super::live_handles(), before, "and gone at once");
+    assert!(pump_until(|e| e
+        .iter()
+        .any(|e| e.kind == NET_CLOSED && e.id == server)));
+
+    let peer = std::net::TcpListener::bind(local).unwrap();
+    super::tcp_connect(server, SUBSYSTEM, local, true).expect("the id is free");
+    let limit = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < limit {
+        pump();
+    }
+    drop(peer);
+    assert_eq!(count(NET_CONNECT, server), 1);
+    assert_eq!(count(NET_TIMER, server), 0, "{:?}", events());
+}
+
 #[test]
 fn a_full_loopback_exchange_moves_real_bytes_both_ways() {
     let _fixture = Fixture::start();
@@ -272,6 +322,23 @@ fn a_full_loopback_exchange_moves_real_bytes_both_ways() {
         0,
         "the entry is released on Closed, not before"
     );
+}
+
+/// `server.listen(port)` binds `::`, and Node serves IPv4 clients on it too.
+#[test]
+fn a_listener_on_the_ipv6_wildcard_accepts_an_ipv4_peer() {
+    let _fixture = Fixture::start();
+    let server = 1;
+    let wildcard = "[::]:0".parse().unwrap();
+    let local = super::tcp_listen(server, SUBSYSTEM, wildcard, 128, false, true)
+        .expect("bind the wildcard");
+    super::accept_start(server).expect("multishot accept");
+    let _peer = std::net::TcpStream::connect(("127.0.0.1", local.port())).expect("IPv4 connect");
+    assert!(pump_until(|events| {
+        events
+            .iter()
+            .any(|e| e.kind == NET_ACCEPT && e.id == server)
+    }));
 }
 
 #[test]
@@ -466,6 +533,57 @@ fn a_hostname_connect_resolves_and_falls_through_to_a_reachable_family() {
         let _ = super::close(id);
     }
     pump_until(|e| e.iter().filter(|e| e.kind == NET_CLOSED).count() == 2);
+}
+
+extern "C" fn refusing_sink(completion: *const NetCompletion) {
+    test_sink(completion);
+    // SAFETY: as in `test_sink`.
+    if unsafe { (*completion).kind } == super::NET_ATTEMPT {
+        super::sink::refuse_attempt();
+    }
+}
+
+/// A sink that refuses each address of a name leaves nothing to dial.
+#[test]
+fn a_refused_address_is_never_connected() {
+    const REFUSES: u8 = 5;
+    let _fixture = Fixture::start();
+    assert!(super::register_sink(REFUSES, refusing_sink, test_alloc_id));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let client = 6;
+    super::tcp_connect_host(client, REFUSES, "localhost", port, false)
+        .expect("submit resolve+connect");
+    assert!(
+        pump_until(|e| e.iter().any(|e| e.kind == NET_ERROR && e.id == client)),
+        "{:?}",
+        events()
+    );
+    assert!(count(super::NET_ATTEMPT, client) > 0, "{:?}", events());
+    assert_eq!(count(NET_CONNECT, client), 0, "{:?}", events());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(super::live_handles(), 0);
+}
+
+extern "C" fn nesting_sink(_: *const NetCompletion) {
+    super::sink::refuse_attempt();
+    let other = "127.0.0.1:1".parse().unwrap();
+    assert!(super::sink::attempt_allowed(SUBSYSTEM, 8, other, false));
+}
+
+/// An attempt that starts while a sink answers does not change that answer.
+#[test]
+fn a_nested_attempt_keeps_the_refusal_of_the_outer_one() {
+    const NESTS: u8 = 6;
+    let _fixture = Fixture::start();
+    assert!(super::register_sink(NESTS, nesting_sink, test_alloc_id));
+    let address = "127.0.0.1:1".parse().unwrap();
+    assert!(!super::sink::attempt_allowed(NESTS, 7, address, false));
+    assert!(super::sink::attempt_allowed(SUBSYSTEM, 7, address, false));
 }
 
 /// A close while the name resolves abandons the connect: the answer that
@@ -920,13 +1038,14 @@ fn a_write_burst_larger_than_the_operation_table_is_delivered_whole() {
     );
     let last = events()
         .into_iter()
-        .filter(|e| e.kind == NET_WROTE && e.id == client)
-        .last()
+        .rfind(|e| e.kind == NET_WROTE && e.id == client)
         .expect("a final write completion");
     assert_eq!(last.queued, 0, "the queue drained to zero");
-    assert!(events()
-        .iter()
-        .any(|e| e.kind == NET_SHUTDOWN && e.id == client && e.user == 7));
+    assert!(
+        events()
+            .iter()
+            .any(|e| e.kind == NET_SHUTDOWN && e.id == client && e.user == 7)
+    );
     assert!(
         !events().iter().any(|e| e.kind == NET_ERROR),
         "no write may fail: {:?}",
@@ -1226,6 +1345,42 @@ fn an_eof_read_behind_data_waits_for_the_next_check_phase() {
     pump_until(|e| e.iter().filter(|e| e.kind == NET_CLOSED).count() == 3);
 }
 
+/// Data read outside the poll phase, then an EOF that a later poll reads.
+#[test]
+fn an_eof_a_later_poll_reads_waits_only_for_a_queued_immediate() {
+    let _fixture = Fixture::start();
+    super::defer_eof::set_enabled_for_test(true);
+    let key = super::defer_eof::Key::Id(-1);
+
+    super::defer_eof::note_data(key);
+    super::poll_phase_begin();
+    assert!(!super::defer_eof::park(key, SUBSYSTEM, None));
+
+    // Another socket's parked EOF is no immediate.
+    let other = super::defer_eof::Key::Id(-2);
+    super::defer_eof::note_data(other);
+    assert!(super::defer_eof::park(other, SUBSYSTEM, None));
+    super::defer_eof::note_data(key);
+    super::poll_phase_begin();
+    assert!(!super::defer_eof::park(key, SUBSYSTEM, None));
+    super::defer_eof::purge(other, None);
+
+    extern "C" fn noop(
+        _closure: *const crate::closure::ClosureHeader,
+        _this: crate::closure::JsThis,
+    ) -> f64 {
+        f64::from_bits(crate::value::TAG_UNDEFINED)
+    }
+    super::defer_eof::note_data(key);
+    let callback = crate::closure::js_closure_alloc(crate::fn_info!(noop, 0), 0);
+    crate::timer::schedule_native_immediate(callback as i64, &[], "Immediate");
+    super::poll_phase_begin();
+    assert!(super::defer_eof::park(key, SUBSYSTEM, None));
+
+    super::defer_eof::purge(key, None);
+    crate::timer::js_event_loop_check_phase();
+}
+
 #[test]
 fn an_eof_with_no_data_before_it_is_delivered_at_once() {
     let _fixture = Fixture::start();
@@ -1310,4 +1465,92 @@ fn the_switch_off_delivers_an_eof_behind_data_at_once() {
         let _ = super::close(id);
     }
     pump_until(|e| e.iter().filter(|e| e.kind == NET_CLOSED).count() == 3);
+}
+
+/// `write(); close()` on an id socket: what the kernel can take leaves before
+/// the close, the write that waits behind the first one included.
+#[cfg(unix)]
+#[test]
+fn a_close_after_writes_does_not_take_them_back() {
+    let _fixture = Fixture::start();
+    let (server, client, conn) = connected_pair();
+    super::write(conn, b"one,".to_vec(), 0).expect("write");
+    super::write(conn, b"two,".to_vec(), 0).expect("write");
+    super::write(conn, b"three".to_vec(), 0).expect("write");
+    super::close(conn).expect("close");
+    assert!(
+        pump_until(|e| e.iter().any(|e| e.kind == NET_EOF && e.id == client)),
+        "{:?}",
+        events()
+    );
+    assert_eq!(payload(NET_DATA, client), b"one,two,three");
+    let _ = super::close(client);
+    let _ = super::close(server);
+    pump_until(|e| e.iter().filter(|e| e.kind == NET_CLOSED).count() == 3);
+}
+
+/// Send `bytes`, then a reset.
+#[cfg(unix)]
+pub(crate) fn send_then_reset(mut peer: std::net::TcpStream, bytes: &[u8]) {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    peer.write_all(bytes).expect("send");
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: a live socket and an initialized option of its own size.
+    let set = unsafe {
+        libc::setsockopt(
+            peer.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&raw const linger).cast(),
+            size_of::<libc::linger>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(set, 0);
+    drop(peer);
+    std::thread::sleep(Duration::from_millis(30));
+}
+
+/// The write that meets the reset completes before the read of what the peer
+/// sent first, but is reported after it.
+#[cfg(unix)]
+#[test]
+fn a_failed_write_is_reported_after_what_the_peer_sent() {
+    let _fixture = Fixture::start();
+    let (server, local) = listen_local();
+    let peer = std::net::TcpStream::connect(local).expect("connect");
+    assert!(pump_until(|e| e.iter().any(|e| e.kind == NET_ACCEPT)));
+    let conn = accepted_id(server).expect("connection id");
+    super::read_start(conn).expect("read");
+    turn_only();
+    send_then_reset(peer, b"hello");
+    super::write(conn, b"late".to_vec(), 7).expect("write");
+    assert!(
+        pump_until(|e| e.iter().any(|e| e.kind == NET_ERROR && e.id == conn)),
+        "{:?}",
+        events()
+    );
+    let of_conn: Vec<_> = events().into_iter().filter(|e| e.id == conn).collect();
+    let first = |kind| of_conn.iter().position(|e| e.kind == kind);
+    assert_eq!(payload(NET_DATA, conn), b"hello", "{of_conn:?}");
+    assert!(first(NET_DATA) < first(NET_ERROR), "{of_conn:?}");
+    assert!(
+        of_conn.iter().any(|e| e.kind == NET_ERROR && e.user == 7),
+        "the write's callback hears of it: {of_conn:?}"
+    );
+    let _ = super::close(conn);
+    let _ = super::close(server);
+    pump_until(|e| e.iter().filter(|e| e.kind == NET_CLOSED).count() == 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_path_in_a_missing_directory_is_refused_as_libuv_does() {
+    let _fixture = Fixture::start();
+    let path = std::env::temp_dir().join("perry-no-such-directory/s.sock");
+    let error = super::pipe_listen(1, SUBSYSTEM, &path, 128).expect_err("no directory");
+    assert_eq!((error.code, error.syscall), ("EACCES", "listen"));
 }

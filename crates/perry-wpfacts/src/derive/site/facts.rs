@@ -188,6 +188,8 @@ pub struct SiteFacts {
     /// normally at every copy ([`super::super::pure_read`]): reading it
     /// only for its effects may be left out.
     pub pure_read: bool,
+    /// R-KNOWN-READ: the one value the read gives (`super::super::known_read`).
+    pub known_read: Option<KnownRead>,
     /// MAPMIXED R-KIND-ARM ([`super::map_arm`]): a call whose every heap
     /// receiver of a cell kind other than an ordinary object is a realm-born
     /// Map on which the member is the intrinsic one; the ordinary objects
@@ -206,6 +208,10 @@ pub struct SiteFacts {
     /// Empty when a body in `targets` is a method, a body without a HIR id
     /// or the set is no set of bodies.
     pub target_bodies: Vec<crate::bindings::BodyRef>,
+    /// R-PROTO-CALL: the one body a `T0Mono` / `T0Set` call runs whose method
+    /// every receiver finds on its prototype chain (`super::proto_call`). The
+    /// receiver may also be `undefined` / `null`, never another primitive.
+    pub proto_body: Option<crate::bindings::BodyRef>,
     /// A `T0Mono` / `T0Set` call whose every receiver resolves the key to the
     /// one method its class (or an ancestor) declares under it: no own value,
     /// no write to a prototype on the way. The receiver's class alone then
@@ -215,7 +221,14 @@ pub struct SiteFacts {
     /// receiver class id, the holder class and the body the key resolves to,
     /// sorted by class id, one entry per class (`closed_methods.rs`). Empty
     /// otherwise. A switch on the receiver's class id calls these bodies.
+    /// These are not all the receiver classes where `class_absent` has some.
     pub class_targets: Vec<crate::derive::ClassTarget>,
+    /// R-ABSENT-ARM: beside `class_targets`, the receiver class ids whose
+    /// instances lack the key on themselves and their whole chain for their
+    /// life (sorted): the call throws a TypeError there after its arguments.
+    /// Only with `class_targets`, never with `closed_methods`; no class id is
+    /// in both. A `PerKind` call has targets only beside these.
+    pub class_absent: Vec<u32>,
     /// `AccessorGet` / `AccessorSet`: the program class id whose prototype
     /// holds the one accessor function in `targets` (the class template its
     /// `this` belongs to). Codegen calls that class's accessor directly.

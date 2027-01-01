@@ -34,7 +34,7 @@ fn environment() -> ProxyEnvironment {
 /// `Err` carries the message for a proxy variable that is set but unusable
 /// (not an `http://` URL); the request fails with it rather than silently
 /// going direct.
-pub(super) fn proxy_for(url: &url::Url) -> Result<Option<url::Url>, String> {
+pub(crate) fn proxy_for(url: &url::Url) -> Result<Option<url::Url>, String> {
     if !crate::node_env_proxy_enabled() {
         return Ok(None);
     }
@@ -88,16 +88,22 @@ mod tests {
             None,
             "internal.invalid,127.0.0.1",
         );
-        assert!(resolve(&e, &url("http://api.internal.invalid/"))
-            .unwrap()
-            .is_none());
+        assert!(
+            resolve(&e, &url("http://api.internal.invalid/"))
+                .unwrap()
+                .is_none()
+        );
         assert!(resolve(&e, &url("http://127.0.0.1:9/")).unwrap().is_none());
-        assert!(resolve(&e, &url("http://other.invalid/"))
-            .unwrap()
-            .is_some());
-        assert!(resolve(&e, &url("https://other.invalid/"))
-            .unwrap()
-            .is_none());
+        assert!(
+            resolve(&e, &url("http://other.invalid/"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            resolve(&e, &url("https://other.invalid/"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

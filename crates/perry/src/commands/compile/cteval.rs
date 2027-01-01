@@ -1,7 +1,8 @@
 //! CTEVAL: the candidate set, the runner unit and the capture run.
 //!
-//! On by default; `PERRY_CTEVAL=0` turns it off and `PERRY_CTEVAL=1` asks
-//! for it explicitly (perry-codegen `cteval::Mode`). `start` installs the
+//! On by default in a normal build; `PERRY_CTEVAL=0` turns it off and
+//! `PERRY_CTEVAL=1` asks for it explicitly (perry-codegen `cteval::Mode`). A
+//! debug build runs it only when asked ([`requested`]). `start` installs the
 //! codegen collector for a plain host program (no Worker, no top-level await,
 //! no `--target`, Linux x86_64 glibc, the runner archives installed). After
 //! codegen, `runner_object` solves the candidate set (perry-codegen
@@ -13,15 +14,9 @@
 //! and keeps them in the link's object directory.
 
 // The compiler reads the image the runner wrote, in the runtime's own format.
-#[allow(dead_code)]
-#[path = "../../../../perry-runtime/src/snap_image/format.rs"]
-mod format;
-#[allow(dead_code)]
-#[path = "../../../../perry-runtime/src/snap_image/format_read.rs"]
-mod format_read;
-
 use super::CompilationContext;
 use anyhow::{Context, Result};
+use perry_abi::{snap_image as format, snap_image_read as format_read};
 use perry_codegen::codegen::cteval::{self, Collector};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -56,7 +51,7 @@ fn runner_archive(archive: &Path) -> Result<PathBuf> {
 
 /// The runner archive this installation lacks, if it lacks one: the runner
 /// links `<runtime>_cteval` and `<stdlib>_cteval` beside the archives the
-/// program links (`scripts/build_cteval_runtime.sh`, shipped by the Linux
+/// program links (`scripts/build/cteval_runtime.sh`, shipped by the Linux
 /// x86_64 release packages).
 fn missing_runner_archive() -> Option<String> {
     let runtime = match super::find_runtime_library(None) {
@@ -129,16 +124,29 @@ impl AgentReach {
     }
 }
 
+/// Whether this compile asks for CTEVAL, and if so whether explicitly.
+///
+/// The image only moves the work of a module init from every start of the
+/// program into the compile: the init computes the same values without it. It
+/// costs a second link, a run of the program and, because the candidate set
+/// comes from each module's codegen, the object cache. A debug build is made
+/// for the time to the next start, so it runs CTEVAL only on request.
+fn requested(mode: cteval::Mode, debug_build: bool) -> Option<bool> {
+    match mode {
+        cteval::Mode::Explicit => Some(true),
+        cteval::Mode::Default if !debug_build => Some(false),
+        cteval::Mode::Default | cteval::Mode::Off => None,
+    }
+}
+
 pub(super) fn start(
     ctx: &CompilationContext,
     target: Option<&str>,
     agents: AgentReach,
     output_is_executable: bool,
 ) -> Result<Option<Session>> {
-    let explicit = match cteval::mode() {
-        cteval::Mode::Off => return Ok(None),
-        cteval::Mode::Default => false,
-        cteval::Mode::Explicit => true,
+    let Some(explicit) = requested(cteval::mode(), super::bootstrap::is_debug_build()) else {
+        return Ok(None);
     };
     if let Some(why) = agents.off_reason() {
         if explicit {
@@ -171,14 +179,12 @@ pub(super) fn start(
     // A default build of an installation without the runner archives
     // compiles the program as with PERRY_CTEVAL=0 and says so; an explicit
     // one fails at the runner link (`runner_libs`).
-    if !explicit {
-        if let Some(missing) = missing_runner_archive() {
-            eprintln!(
-                "perry: CTEVAL off: the runner archive {missing} is not installed \
-                 (build it with scripts/build_cteval_runtime.sh; PERRY_CTEVAL=0 turns CTEVAL off)"
-            );
-            return Ok(None);
-        }
+    if !explicit && let Some(missing) = missing_runner_archive() {
+        eprintln!(
+            "perry: CTEVAL off: the runner archive {missing} is not installed \
+                 (build it with scripts/build/cteval_runtime.sh; PERRY_CTEVAL=0 turns CTEVAL off)"
+        );
+        return Ok(None);
     }
     let collector = Arc::new(Collector::default());
     let scope = cteval::install(Arc::clone(&collector))?;
@@ -207,7 +213,7 @@ impl Session {
 
     /// The archives the runner links in place of the program's `runtime` and
     /// `stdlib`: the same archives built as the runner's runtime
-    /// (`<name>_cteval.a` beside each, `scripts/build_cteval_runtime.sh`),
+    /// (`<name>_cteval.a` beside each, `scripts/build/cteval_runtime.sh`),
     /// whose call funnels check every callee a candidate init's runtime code
     /// calls. The program's own link keeps the ordinary archives, which have
     /// no check. A missing runner archive is an error: the runner never runs
@@ -230,7 +236,7 @@ impl Session {
             anyhow::ensure!(
                 path.is_file(),
                 "CTEVAL: the runner's runtime archive {} is missing. Build it with \
-                 scripts/build_cteval_runtime.sh from the perry workspace (with \
+                 scripts/build/cteval_runtime.sh from the perry workspace (with \
                  PERRY_RUNTIME_INSTRUMENTS=1 for an instrumented compile), or set PERRY_CTEVAL=0.",
                 path.display()
             );
@@ -239,6 +245,9 @@ impl Session {
         let runtime = runner(runtime)?;
         super::runtime_compat::ensure_runtime_library_compatible(&runtime)?;
         let stdlib = stdlib.map(|s| runner(s)).transpose()?;
+        if let Some(stdlib) = &stdlib {
+            super::runtime_compat::ensure_runtime_library_compatible(stdlib)?;
+        }
         Ok((runtime, stdlib))
     }
 
@@ -330,7 +339,15 @@ impl Session {
         };
         let ms = started.elapsed().as_millis();
         if !st.success() {
-            eprintln!("perry: CTEVAL runner failed ({st}) after {ms} ms: the program is linked without an image");
+            eprintln!(
+                "perry: CTEVAL runner failed ({st}) after {ms} ms: the program is linked without an image"
+            );
+            return Ok(None);
+        }
+        if !out.is_file() {
+            eprintln!(
+                "perry: CTEVAL runner wrote no image: the program is linked without an image"
+            );
             return Ok(None);
         }
         let txt = PathBuf::from(format!("{}.txt", out.display()));
@@ -422,8 +439,11 @@ struct Plan {
     report: Vec<(String, String, usize, usize)>,
 }
 
-/// Defined global symbols of a linked binary: (address, size, name), sorted.
-fn global_symbols(exe: &Path) -> Result<(u64, Vec<(u64, u64, String)>)> {
+/// Where a binary starts, and its symbols by address: (address, size, name).
+type GlobalSymbols = (u64, Vec<(u64, u64, String)>);
+
+/// The defined global symbols of a linked binary.
+fn global_symbols(exe: &Path) -> Result<GlobalSymbols> {
     let out = std::process::Command::new("nm")
         .args(["--defined-only", "-S", "-n"])
         .arg(exe)
@@ -445,10 +465,10 @@ fn global_symbols(exe: &Path) -> Result<(u64, Vec<(u64, u64, String)>)> {
             start = Some(addr);
         }
         let global = ty.chars().next().is_some_and(|c| c.is_ascii_uppercase());
-        if let (true, Some(size)) = (global, size.and_then(|s| u64::from_str_radix(s, 16).ok())) {
-            if size > 0 {
-                syms.push((addr, size, name.to_owned()));
-            }
+        if let (true, Some(size)) = (global, size.and_then(|s| u64::from_str_radix(s, 16).ok()))
+            && size > 0
+        {
+            syms.push((addr, size, name.to_owned()));
         }
     }
     let start = start.context("the runner binary has no __executable_start")?;
@@ -519,7 +539,7 @@ fn plan(
             *slot = Some(w.val.clone());
         }
     }
-    let mut syms: Option<(u64, Vec<(u64, u64, String)>)> = None;
+    let mut syms: Option<GlobalSymbols> = None;
     let mut sym_err: Option<String> = None;
     let mut exe_name = |off: u64| -> Option<(String, u64)> {
         if syms.is_none() && sym_err.is_none() {
@@ -551,10 +571,10 @@ fn plan(
             }
             match vals[i].as_ref().map(|v| (v, image_word(v, &mut exe_name))) {
                 Some((v, Ok(w))) => {
-                    if let Val::Cell { index, .. } = v {
-                        if seen.insert(*index) {
-                            work.push(*index);
-                        }
+                    if let Val::Cell { index, .. } = v
+                        && seen.insert(*index)
+                    {
+                        work.push(*index);
                     }
                     globals.push((g.clone(), w));
                 }
@@ -576,10 +596,10 @@ fn plan(
             for (off, v) in &cell.slots {
                 match image_word(v, &mut exe_name) {
                     Ok(w) => {
-                        if let Val::Cell { index, .. } = v {
-                            if seen.insert(*index) {
-                                work.push(*index);
-                            }
+                        if let Val::Cell { index, .. } = v
+                            && seen.insert(*index)
+                        {
+                            work.push(*index);
                         }
                         ws.push((*off, w));
                     }
@@ -683,4 +703,34 @@ fn plan(
         modules,
         report,
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_debug_build_runs_cteval_only_on_request() {
+        use cteval::Mode::{Default, Explicit, Off};
+        assert_eq!(requested(Default, false), Some(false));
+        assert_eq!(requested(Default, true), None);
+        for debug_build in [false, true] {
+            assert_eq!(requested(Explicit, debug_build), Some(true));
+            assert_eq!(requested(Off, debug_build), None);
+        }
+    }
+
+    /// A program that ends without running the runner leaves no image file:
+    /// the compile goes on without an image.
+    #[test]
+    fn a_runner_that_writes_no_file_gives_no_image() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = Session {
+            collector: Arc::default(),
+            _scope: cteval::Scope,
+            explicit: false,
+        };
+        let image = session.run(Path::new("/usr/bin/true"), dir.path());
+        assert!(image.expect("no error").is_none());
+    }
 }

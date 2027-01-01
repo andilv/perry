@@ -3,7 +3,10 @@
 //! because no portable fd fails fsync deterministically.
 use super::*;
 
-const EIO: i32 = 5;
+/// What the OS reports for a device fault, and the errno Node gives it. Error 5
+/// is "access denied" on Windows, where a device fault is `ERROR_IO_DEVICE`.
+const EIO: i32 = if cfg!(windows) { 1117 } else { 5 };
+const EIO_ERRNO: f64 = if cfg!(windows) { -4070.0 } else { -5.0 };
 
 fn boxed(text: &str) -> f64 {
     crate::value::js_nanbox_string(js_string_from_bytes(text.as_ptr(), text.len() as u32) as i64)
@@ -13,12 +16,14 @@ fn undefined() -> f64 {
     f64::from_bits(crate::value::TAG_UNDEFINED)
 }
 
-/// Open a scratch file read-only; fsync needs no write permission.
-fn open_scratch(name: &str) -> i32 {
-    let path = std::env::temp_dir().join(format!("perry-fd-sync-{}-{name}", std::process::id()));
+/// Open a scratch file for writing: Windows flushes no read-only handle.
+fn open_scratch() -> (tempfile::TempDir, i32) {
+    let dir = tempfile::tempdir().expect("scratch folder");
+    let path = dir.path().join("data");
     std::fs::write(&path, b"data").expect("scratch file");
     let path_text = path.to_string_lossy().into_owned();
-    unsafe { fs_open_sync_result(boxed(&path_text), undefined()) }.expect("scratch file opens")
+    let fd = unsafe { fs_open_sync_result(boxed(&path_text), boxed("r+")) };
+    (dir, fd.expect("scratch file opens"))
 }
 
 fn inject(errno: i32) {
@@ -28,7 +33,7 @@ fn inject(errno: i32) {
 fn assert_eio(err: f64, syscall: &str) {
     unsafe {
         assert_eq!(options_string_field(err, b"code").as_deref(), Some("EIO"));
-        assert_eq!(options_number_field(err, b"errno"), Some(-(EIO as f64)));
+        assert_eq!(options_number_field(err, b"errno"), Some(EIO_ERRNO));
         assert_eq!(
             options_string_field(err, b"syscall").as_deref(),
             Some(syscall)
@@ -39,7 +44,7 @@ fn assert_eio(err: f64, syscall: &str) {
 #[test]
 fn fsync_result_reports_the_injected_eio() {
     let _global = crate::gc::global_side_table_test_lock();
-    let fd = open_scratch("fsync");
+    let (_dir, fd) = open_scratch();
     inject(EIO);
     let err = unsafe { fsync_result(fd) }.expect_err("fsync must fail with EIO");
     assert_eio(err.value(), "fsync");
@@ -50,7 +55,7 @@ fn fsync_result_reports_the_injected_eio() {
 #[test]
 fn fdatasync_result_reports_the_injected_eio() {
     let _global = crate::gc::global_side_table_test_lock();
-    let fd = open_scratch("fdatasync");
+    let (_dir, fd) = open_scratch();
     inject(EIO);
     let err = unsafe { fdatasync_result(fd) }.expect_err("fdatasync must fail with EIO");
     assert_eio(err.value(), "fdatasync");
@@ -64,7 +69,77 @@ fn unregistered_fd_is_a_no_op_without_a_syscall() {
     assert!(unsafe { fsync_result(-1) }.is_ok());
     assert!(unsafe { fdatasync_result(-1) }.is_ok());
     // Neither call reached the syscall, so the injected fault is still armed.
-    let fd = open_scratch("unregistered");
+    let (_dir, fd) = open_scratch();
     assert!(unsafe { fsync_result(fd) }.is_err());
     js_fs_close_sync(fd as f64);
+}
+
+/// An agent of the test's own: its loop, timers and pool jobs belong to no
+/// other test of this process.
+struct OwnAgent(crate::agent::AgentId);
+
+impl OwnAgent {
+    fn enter() -> Self {
+        let agent = crate::agent::enter_worker_agent();
+        crate::feature_hooks::js_runtime_install_turnloop();
+        Self(agent)
+    }
+}
+
+impl Drop for OwnAgent {
+    fn drop(&mut self) {
+        crate::agent::retire_agent(self.0);
+    }
+}
+
+/// What the request answered: `None` while it is in flight.
+type Answer = std::rc::Rc<std::cell::RefCell<Option<Option<f64>>>>;
+
+fn request(fd: i32, data_only: bool) -> Answer {
+    let answer = Answer::default();
+    let into = answer.clone();
+    request_sync(fd, data_only, undefined(), move |_, error| {
+        *into.borrow_mut() = Some(error);
+    });
+    answer
+}
+
+fn wait_for(answer: &Answer) {
+    for _ in 0..1000 {
+        if answer.borrow().is_some() {
+            return;
+        }
+        crate::turnloop_pool::turn(10);
+    }
+    panic!("the sync was never delivered");
+}
+
+#[test]
+fn a_requested_sync_runs_on_the_pool_and_survives_a_close() {
+    let _global = crate::gc::global_side_table_test_lock();
+    let _agent = OwnAgent::enter();
+    for data_only in [false, true] {
+        let (_dir, fd) = open_scratch();
+        let before = crate::turnloop_pool::outstanding();
+        let answer = request(fd, data_only);
+        assert_eq!(crate::turnloop_pool::outstanding(), before + 1);
+        assert!(answer.borrow().is_none(), "answered before the pool ran it");
+        js_fs_close_sync(fd as f64);
+        wait_for(&answer);
+        assert!(answer.borrow().unwrap().is_none(), "the sync failed");
+    }
+}
+
+#[test]
+fn a_requested_sync_reports_the_injected_eio() {
+    let _global = crate::gc::global_side_table_test_lock();
+    let _agent = OwnAgent::enter();
+    for (data_only, syscall) in [(false, "fsync"), (true, "fdatasync")] {
+        let (_dir, fd) = open_scratch();
+        inject(EIO);
+        let answer = request(fd, data_only);
+        wait_for(&answer);
+        assert_eio(answer.borrow().unwrap().expect("must fail"), syscall);
+        js_fs_close_sync(fd as f64);
+    }
 }

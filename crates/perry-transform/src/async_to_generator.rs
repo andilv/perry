@@ -57,12 +57,12 @@
 //! - **State-machine idempotency (issue #1029)**: `Stmt::PreallocateBoxes` for the
 //!   state-machine internals (the state/done/sent captures of the next/return/throw/step
 //!   closures) is prepended in `transform_generator_function_with_extra_captures`, so
-//!   captures lower to box pointers (distinct per call). Without boxes,
-//!   `js_closure_alloc_with_captures_singleton` caches on capture-VALUE bits and reuses a
-//!   stale closure. This applies uniformly to top-level async fns and to async closures.
+//!   captures lower to box pointers (distinct per call) and
+//!   the closures share what they write. This applies uniformly to top-level async fns and to async closures.
 
 use perry_hir::ir::*;
 use perry_hir::types::{LocalId, Type};
+use perry_hir::walker::module_for_each_code_root_mut;
 use std::collections::HashSet;
 
 // #5293: the max-LocalId / max-FuncId scans were copy-pasted here; route through
@@ -100,6 +100,7 @@ fn cps_mark_async_fn(func: &mut Function, next_local_id: &mut LocalId) {
 /// Run the pre-pass on every async function in the module.
 pub fn transform_async_to_generator(module: &mut Module) {
     let provenance = crate::native_function_provenance::Session::start();
+    crate::suspension_order::scan_module(module);
     // No module-wide bail to block-wait when a class has `__perry_cap_*` fields: the async-step
     // driver's fresh LocalIds cannot collide with class-method capture rebind ids, because
     // `generator::id_scan` (#5293) scans class member bodies, so `next_local_id` is always
@@ -157,102 +158,14 @@ pub fn transform_async_to_generator(module: &mut Module) {
         // `async () => { items.map(async x => await f(x)) }` are
         // handled.
         let work = module.async_step_closures.clone();
-        for func in &mut module.functions {
+        module_for_each_code_root_mut(module, &mut |root| {
             rewrite_async_closures_in_stmts(
-                &mut func.body,
+                root.stmts,
                 &work,
                 &mut next_local_id,
                 &mut next_func_id,
-            );
-        }
-        rewrite_async_closures_in_stmts(
-            &mut module.init,
-            &work,
-            &mut next_local_id,
-            &mut next_func_id,
-        );
-        for class in &mut module.classes {
-            for m in &mut class.methods {
-                rewrite_async_closures_in_stmts(
-                    &mut m.body,
-                    &work,
-                    &mut next_local_id,
-                    &mut next_func_id,
-                );
-            }
-            for m in &mut class.static_methods {
-                rewrite_async_closures_in_stmts(
-                    &mut m.body,
-                    &work,
-                    &mut next_local_id,
-                    &mut next_func_id,
-                );
-            }
-            if let Some(ctor) = &mut class.constructor {
-                rewrite_async_closures_in_stmts(
-                    &mut ctor.body,
-                    &work,
-                    &mut next_local_id,
-                    &mut next_func_id,
-                );
-            }
-            for getter in &mut class.getters {
-                rewrite_async_closures_in_stmts(
-                    &mut getter.1.body,
-                    &work,
-                    &mut next_local_id,
-                    &mut next_func_id,
-                );
-            }
-            for setter in &mut class.setters {
-                rewrite_async_closures_in_stmts(
-                    &mut setter.1.body,
-                    &work,
-                    &mut next_local_id,
-                    &mut next_func_id,
-                );
-            }
-            for member in &mut class.computed_members {
-                rewrite_async_closures_in_expr(
-                    &mut member.key_expr,
-                    &work,
-                    &mut next_local_id,
-                    &mut next_func_id,
-                );
-                rewrite_async_closures_in_stmts(
-                    &mut member.function.body,
-                    &work,
-                    &mut next_local_id,
-                    &mut next_func_id,
-                );
-            }
-            // #5854: instance + static FIELD initializers (and computed-key
-            // exprs) can hold async closures (`handler = async () => await x`);
-            // mirror the collect scan above so they are actually rewritten into
-            // the async-step state machine, not merely listed in the set.
-            for field in class
-                .fields
-                .iter_mut()
-                .chain(class.static_fields.iter_mut())
-            {
-                if let Some(init) = &mut field.init {
-                    rewrite_async_closures_in_expr(
-                        init,
-                        &work,
-                        &mut next_local_id,
-                        &mut next_func_id,
-                    );
-                }
-                if let Some(key_expr) = &mut field.key_expr {
-                    rewrite_async_closures_in_expr(
-                        key_expr,
-                        &work,
-                        &mut next_local_id,
-                        &mut next_func_id,
-                    );
-                }
-            }
-        }
+            )
+        });
     }
     provenance.finish(module);
 }
@@ -368,8 +281,8 @@ fn rewrite_async_closures_in_expr(
     } else {
         false
     };
-    if should_rewrite {
-        if let Expr::Closure {
+    if should_rewrite
+        && let Expr::Closure {
             func_id,
             params,
             body,
@@ -383,57 +296,55 @@ fn rewrite_async_closures_in_expr(
             byte_offset,
             ..
         } = expr
-        {
-            // Step A: descend into the body first to handle nested async
-            // closures bottom-up. After that, the body has no nested async
-            // closures-with-awaits remaining (they've been turned into
-            // state-machine bodies returning Promises).
-            rewrite_async_closures_in_stmts(body, work, next_local_id, next_func_id);
+    {
+        // Step A: descend into the body first to handle nested async
+        // closures bottom-up. After that, the body has no nested async
+        // closures-with-awaits remaining (they've been turned into
+        // state-machine bodies returning Promises).
+        rewrite_async_closures_in_stmts(body, work, next_local_id, next_func_id);
 
-            // Step B: hoist + await→yield over THIS closure's body.
-            hoist_awaits_in_stmts(body, next_local_id);
-            let mut had_await = false;
-            rewrite_stmts(body, &mut had_await);
-            if had_await {
-                let owned_body = std::mem::take(body);
-                let owned_params = params.clone();
-                let owned_captures = captures.clone();
-                let owned_mutable_captures = mutable_captures.clone();
-                // Issue #1021 follow-up: propagate `captures_this` +
-                // `enclosing_class` through to the synthesized state-machine
-                // helpers so `Expr::This` references in the original body
-                // (which end up inlined inside the step closure) still
-                // resolve to the outer scope's receiver. Without this, an
-                // async arrow inside a class method that uses both `this`
-                // AND `await` silently halts (the step closure has
-                // captures_this=false and Expr::This doesn't lower).
-                let owned_captures_this = *captures_this;
-                let owned_captures_new_target = *captures_new_target;
-                let owned_enclosing_class = enclosing_class.clone();
-                let synth_id = *next_func_id;
-                crate::native_function_provenance::derive(
-                    perry_hir::NativeFunctionTransform::Async,
-                    *func_id,
-                    synth_id,
-                );
-                let new_body = crate::generator::transform_plain_async_closure_body(
-                    owned_body,
-                    &owned_params,
-                    &owned_captures,
-                    &owned_mutable_captures,
-                    owned_captures_this,
-                    owned_captures_new_target,
-                    owned_enclosing_class,
-                    *is_strict,
-                    next_local_id,
-                    next_func_id,
-                    *byte_offset,
-                );
-                *body = new_body;
-                *is_async = false;
-            }
-            return;
+        // Step B: hoist + await→yield over THIS closure's body.
+        hoist_awaits_in_stmts(body, next_local_id);
+        let mut had_await = false;
+        rewrite_stmts(body, &mut had_await);
+        if had_await {
+            let owned_body = std::mem::take(body);
+            let owned_params = params.clone();
+            let owned_captures = captures.clone();
+            let owned_mutable_captures = mutable_captures.clone();
+            // Issue #1021 follow-up: propagate `captures_this` +
+            // `enclosing_class` through to the synthesized state-machine
+            // helpers so `Expr::This` references in the original body
+            // (which end up inlined inside the step closure) still
+            // resolve to the outer scope's receiver. Without this, an
+            // async arrow inside a class method that uses both `this`
+            // AND `await` silently halts (the step closure has
+            // captures_this=false and Expr::This doesn't lower).
+            let synth_id = *next_func_id;
+            crate::native_function_provenance::derive(
+                perry_hir::NativeFunctionTransform::Async,
+                *func_id,
+                synth_id,
+            );
+            let new_body = crate::generator::transform_plain_async_closure_body(
+                owned_body,
+                &owned_params,
+                crate::generator::OuterScope {
+                    captures: &owned_captures,
+                    mutable_captures: &owned_mutable_captures,
+                    captures_this: *captures_this,
+                    captures_new_target: *captures_new_target,
+                    enclosing_class: enclosing_class.clone(),
+                },
+                *is_strict,
+                next_local_id,
+                next_func_id,
+                *byte_offset,
+            );
+            *body = new_body;
+            *is_async = false;
         }
+        return;
     }
     // Otherwise descend into children. NOTE: `walk_expr_children_mut` visits a
     // Closure's PARAM DEFAULTS only, NOT its body — so for a NON-matching
@@ -600,8 +511,8 @@ fn hoist_awaits_in_stmt(mut stmt: Stmt, next_id: &mut LocalId, hoisted: &mut Vec
             update,
             body,
         } => {
-            let cond_awaits = condition.as_ref().is_some_and(|c| expr_contains_await(c));
-            let upd_awaits = update.as_ref().is_some_and(|u| expr_contains_await(u));
+            let cond_awaits = condition.as_ref().is_some_and(expr_contains_await);
+            let upd_awaits = update.as_ref().is_some_and(expr_contains_await);
             // A continue inside try{..}finally{..} is an abrupt completion:
             // the finally must run BEFORE the update (and can override it).
             // prefix_loop_continues would insert the update before the
@@ -726,36 +637,14 @@ fn hoist_awaits_in_stmt(mut stmt: Stmt, next_id: &mut LocalId, hoisted: &mut Vec
 /// Hoist all awaits in an expression INCLUDING any at the top level of
 /// the expression itself. Used for non-statement-positioned operands
 /// (If condition, While condition, Switch discriminant, etc.).
-// A scoped expression binding must become a real generator local before any
-// suspension, so both its initializer and continuation retain source ordering.
-fn lift_scoped_temp_with_await(
-    expr: &mut Expr,
-    next_id: &mut LocalId,
-    hoisted: &mut Vec<Stmt>,
-) -> bool {
-    if !matches!(expr, Expr::ScopedTemp { .. }) || !expr_contains_await(expr) {
-        return false;
-    }
-    let Expr::ScopedTemp { id, value, body } = std::mem::replace(expr, Expr::Undefined) else {
-        unreachable!()
-    };
-    let mut declaration = vec![Stmt::Let {
-        lexical: false,
-        byte_offset: 0, /*HPOS*/
-        id,
-        name: format!("__optional_base_{id}"),
-        ty: Type::Any,
-        mutable: false,
-        init: Some(*value),
-    }];
-    let declaration = hoist_awaits_in_stmt(declaration.pop().unwrap(), next_id, hoisted);
-    hoisted.push(declaration);
-    *expr = *body;
-    true
-}
-
 fn hoist_awaits_in_expr_full(expr: &mut Expr, next_id: &mut LocalId, hoisted: &mut Vec<Stmt>) {
-    if lift_scoped_temp_with_await(expr, next_id, hoisted) {
+    if crate::suspension_order::lift_scoped_temp(
+        expr,
+        next_id,
+        hoisted,
+        expr_contains_await,
+        hoist_awaits_in_stmt,
+    ) {
         hoist_awaits_in_expr_full(expr, next_id, hoisted);
         return;
     }
@@ -919,7 +808,13 @@ fn hoist_awaits_avoiding_top_level(
     next_id: &mut LocalId,
     hoisted: &mut Vec<Stmt>,
 ) {
-    if lift_scoped_temp_with_await(expr, next_id, hoisted) {
+    if crate::suspension_order::lift_scoped_temp(
+        expr,
+        next_id,
+        hoisted,
+        expr_contains_await,
+        hoist_awaits_in_stmt,
+    ) {
         hoist_awaits_avoiding_top_level(expr, next_id, hoisted);
         return;
     }
@@ -1009,6 +904,7 @@ fn lift_sequence_with_await(expr: &mut Expr, next_id: &mut LocalId, hoisted: &mu
         *expr = Expr::Undefined;
         return;
     };
+    ops.retain(|op| !crate::suspension_order::is_check_of_object(op));
     for mut op in ops {
         hoist_awaits_in_expr_full(&mut op, next_id, hoisted);
         hoisted.push(Stmt::Expr(op));
@@ -1422,10 +1318,10 @@ fn strip_in_expr(expr: &mut Expr, non_promise: &HashSet<LocalId>) {
         return;
     }
     perry_hir::walker::walk_expr_children_mut(expr, &mut |c| strip_in_expr(c, non_promise));
-    if let Expr::Await(inner, _) = expr {
-        if let Some(stripped) = try_strip_promise_resolve(inner, non_promise) {
-            **inner = stripped;
-        }
+    if let Expr::Await(inner, _) = expr
+        && let Some(stripped) = try_strip_promise_resolve(inner, non_promise)
+    {
+        **inner = stripped;
     }
 }
 
@@ -1547,52 +1443,11 @@ fn rewrite_expr(expr: &mut Expr, had_await: &mut bool) {
 fn collect_async_step_closures(module: &mut Module) {
     let mut found: std::collections::HashSet<perry_hir::types::FuncId> =
         std::collections::HashSet::new();
-    for func in &module.functions {
-        scan_stmts_for_async_closures(&func.body, &mut found);
-    }
-    for stmt in &module.init {
-        scan_stmt_for_async_closures(stmt, &mut found);
-    }
-    for class in &module.classes {
-        for m in &class.methods {
-            scan_stmts_for_async_closures(&m.body, &mut found);
-        }
-        for m in &class.static_methods {
-            scan_stmts_for_async_closures(&m.body, &mut found);
-        }
-        if let Some(ctor) = &class.constructor {
-            scan_stmts_for_async_closures(&ctor.body, &mut found);
-        }
-        for getter in &class.getters {
-            scan_stmts_for_async_closures(&getter.1.body, &mut found);
-        }
-        for setter in &class.setters {
-            scan_stmts_for_async_closures(&setter.1.body, &mut found);
-        }
-        // #5854: async closures reachable ONLY through computed-key members
-        // (`async [k]() {…}` / `[k] = async () => …`), instance FIELD
-        // initializers (`f = async () => …`), and static-field initializers.
-        // The rewrite pass walks these same containers but only rewrites a
-        // closure whose FuncId is in this set — so without scanning them here
-        // the rewrite is a no-op and the closure stays a raw block-waiting
-        // async fn (the exact dead-code the computed-members rewrite was before
-        // this scan). Safe against the #212/#5143 id-collision class:
-        // `compute_max_local_id`/`compute_max_func_id` (id_scan.rs) already
-        // scan these exact containers, so the state machine's fresh
-        // state/done/sent ids always clear a field/computed-member closure's.
-        for member in &class.computed_members {
-            scan_expr_for_async_closures(&member.key_expr, &mut found);
-            scan_stmts_for_async_closures(&member.function.body, &mut found);
-        }
-        for field in class.fields.iter().chain(class.static_fields.iter()) {
-            if let Some(init) = &field.init {
-                scan_expr_for_async_closures(init, &mut found);
-            }
-            if let Some(key_expr) = &field.key_expr {
-                scan_expr_for_async_closures(key_expr, &mut found);
-            }
-        }
-    }
+    // The places the rewrite below walks: a closure it can reach is in the set
+    // and a closure in the set is rewritten.
+    module_for_each_code_root_mut(module, &mut |root| {
+        scan_stmts_for_async_closures(root.stmts, &mut found)
+    });
     module.async_step_closures = found;
 }
 

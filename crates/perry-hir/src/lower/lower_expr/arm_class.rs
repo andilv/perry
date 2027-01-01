@@ -2,6 +2,7 @@
 //! extracted to a helper. Pure code move — no behavior change.
 
 use super::*;
+use crate::lower_decl::{define_static_over_accessor, static_accessor_can_own};
 use anyhow::Result;
 use swc_ecma_ast as ast;
 
@@ -9,10 +10,16 @@ pub(crate) fn lower_class_expr(
     ctx: &mut LoweringContext,
     class_expr: &ast::ClassExpr,
 ) -> Result<Expr> {
-    let assignment_name = ctx.assignment_inferred_name.clone();
+    // NamedEvaluation names this class only, nothing inside it.
+    let assignment_name = ctx.assignment_inferred_name.take();
+    let is_default = std::mem::take(&mut ctx.class_is_default);
     let source_inner_name = class_expr.ident.as_ref().map(|i| i.sym.to_string());
     let at_module_top = ctx.scope_depth == 0 && ctx.inside_block_scope == 0;
     let ident_name = class_expr.ident.as_ref().map(|i| i.sym.to_string());
+    // A registry key holds for the whole module: a class of a function may not
+    // take the name of a built-in that `extends` outside it still means.
+    let shadows_builtin_parent =
+        |name: &str| !at_module_top && crate::ir::is_name_keyed_builtin_parent(name);
     // A NAMED class EXPRESSION used as a VALUE whose name collides
     // with an existing module-scope class — a TOP-LEVEL `class X`
     // declaration OR an imported class binding — must NOT reuse that
@@ -34,21 +41,21 @@ pub(crate) fn lower_class_expr(
     // fresh unique name so it gets its own ClassId; the value
     // position (object property / `new` site) holds the resulting
     // ClassRef directly, so the original name is not needed at module
-    // scope. The `current_class` guard avoids renaming the rare
-    // self-referential `class C { … new C() … }` expression form.
+    // scope. The enclosing class is no exception: an expression of its name
+    // inside its body (`class C { static C = class C {…} }`) is another class.
     let (ident_name, named_display_override) = match ident_name {
         Some(n)
             if (ctx.module_class_decl_names.contains(&n)
+                || shadows_builtin_parent(&n)
                 || ctx.lookup_class(&n).is_some()
-                || ctx.lookup_imported_func(&n).is_some()
+                || ctx.names_import(&n)
                 // A named class expression's identifier is visible only in
                 // its ClassBody.  When the surrounding binding has a different
                 // name (or there is no inferred binding), never publish that
                 // inner identifier as the registry key visible to outer code.
-                || assignment_name.as_deref() != Some(n.as_str()))
-                && ctx.current_class.as_deref() != Some(n.as_str()) =>
+                || assignment_name.as_deref() != Some(n.as_str())) =>
         {
-            let synthetic = format!("{}__class_expr_{}", n, ctx.fresh_class());
+            let synthetic = format!("{}__class_expr_{}", n, ctx.fresh_class(&n));
             (Some(synthetic), Some(n))
         }
         other => (other, None),
@@ -61,7 +68,7 @@ pub(crate) fn lower_class_expr(
         Some(n) => n,
         None => {
             let inferred = if !anonymous_class_has_static_name_member(&class_expr.class) {
-                ctx.assignment_inferred_name
+                assignment_name
                     .as_ref()
                     .filter(|name| !name.is_empty())
                     .cloned()
@@ -69,9 +76,27 @@ pub(crate) fn lower_class_expr(
                 None
             };
             match inferred {
+                // The name only: its binding does not prove which class it holds.
+                Some(name)
+                    if is_default
+                        || ctx
+                            .assigned_bindings
+                            .rebound_class_exprs
+                            .contains(&class_expr.class.span.lo.0) =>
+                {
+                    ctx.inferred_class_bindings.mark_contested(&name);
+                    let key = format!("{}__default_{}", name, ctx.fresh_class(&name));
+                    display_override = Some(name);
+                    key
+                }
                 // First class expression to claim this inferred binding name —
                 // reuse it directly as the registration key (and thus `.name`).
-                Some(name) if ctx.lookup_class(&name).is_none() => {
+                // An imported name stays the import's outside this binding's scope.
+                Some(name)
+                    if ctx.lookup_class(&name).is_none()
+                        && !ctx.names_import(&name)
+                        && !shadows_builtin_parent(&name) =>
+                {
                     // Record that this binding's local holds ITS OWN class, so
                     // `new <name>()` keeps the exact static construct path
                     // (see `inferred_class_bindings`).
@@ -94,13 +119,15 @@ pub(crate) fn lower_class_expr(
                     ctx.inferred_class_bindings.insert(name.clone());
                     ctx.inferred_class_bindings.mark_contested(&name);
                     display_override = Some(name.clone());
-                    format!("{}__anon_dup_{}", name, ctx.fresh_class())
+                    format!("{}__anon_dup_{}", name, ctx.fresh_class(&name))
                 }
                 None => {
-                    // The registry key must be unique, but an uninferred
-                    // anonymous class expression has the observable name "".
-                    display_override = Some(String::new());
-                    format!("__anon_class_{}", ctx.fresh_class())
+                    // The registry key must be unique. The observable name is
+                    // that of the declarator or assignment, else "".
+                    let names = &ctx.assigned_bindings.class_expr_names;
+                    let name = names.get(&class_expr.class.span.lo.0).cloned();
+                    display_override = Some(name.unwrap_or_default());
+                    format!("__anon_class_{}", ctx.fresh_class("__anon_class_"))
                 }
             }
         }
@@ -108,13 +135,13 @@ pub(crate) fn lower_class_expr(
     // #11153: members of an anonymous class close over the enclosing local.
     // Resolve it dynamically while lowering the body, before capture analysis;
     // the inferred name is not proof that the local holds a template class.
-    if !at_module_top && source_inner_name.is_none() {
-        if let Some(name) = assignment_name.as_ref() {
-            if let Some(local) = ctx.lookup_local(name) {
-                ctx.inferred_class_bindings.remove(name);
-                ctx.inferred_class_bindings.remove_binding(local);
-            }
-        }
+    if !at_module_top
+        && source_inner_name.is_none()
+        && let Some(name) = assignment_name.as_ref()
+        && let Some(local) = ctx.lookup_local(name)
+    {
+        ctx.inferred_class_bindings.remove(name);
+        ctx.inferred_class_bindings.remove_binding(local);
     }
     // Record the source-level inner binding name for the const-assignment
     // guard (assigning to it inside the body throws a TypeError).
@@ -213,19 +240,9 @@ pub(crate) fn lower_class_expr(
             .transpose()?,
         None => None,
     };
-    // Issue #894: collect computed-Symbol-key static fields so
-    // codegen emits a `RegisterClassStaticSymbol` registration
-    // sequenced in front of the ClassRef. Without this, the
-    // registration happens at module init via
-    // `init_static_fields_late` — but the values referenced by
-    // the key/init may not be valid yet (the factory hasn't been
-    // called, so any function-local captures are zero) or the
-    // class lookup may happen BEFORE module init's late phase
-    // (within the same module's top-level expressions). Effect's
-    // `make()` factory's `static [TypeId] = variance` is the
-    // canonical case: `isSchema(C)` was called from Schema.ts's
-    // own top-level `class extends transform(...)` chains, which
-    // run before the module's `init_static_fields_late`.
+    // Computed names and static elements run here, at the evaluation of the
+    // class expression (#894: effect's `make()` returns
+    // `class { static [TypeId] = variance }`, read right after the call).
     let (computed_name_evaluations, computed_keys) =
         crate::lower_decl::prepare_ordered_class_computed_names(
             &class_expr.class.body,
@@ -304,9 +321,7 @@ pub(crate) fn lower_class_expr(
     // A class expression evaluated at module top level runs exactly
     // once, so it needs no per-evaluation freshness — route it through
     // the shared-template `ClassRef` path (identical to a class
-    // declaration), where static field/element initializers run via
-    // `init_static_fields_late` and a static method's `this` resolves
-    // to the class-ref. The `ClassExprFresh` path is reserved for class
+    // declaration), where a static method's `this` resolves to the class-ref. The `ClassExprFresh` path is reserved for class
     // expressions inside a function body (factories like effect's
     // `make()`), which produce a distinct class object per call.
     let per_evaluation_state = !at_module_top
@@ -374,13 +389,13 @@ pub(crate) fn lower_class_expr(
             // initializers can read the self-binding before ClassExprFresh
             // returns. Empty entries materialize that local without emitting a
             // capture refresh.
-            ctx.body_class_expr_captures.push((
+            ctx.body_class_expr_captures.push(ClassExprCaptures {
                 owner,
-                ids,
-                synthetic_name.clone(),
-                env_class.clone(),
-                class_expr.class.span.lo.0,
-            ));
+                captured: ids,
+                template: synthetic_name.clone(),
+                env_class: env_class.clone(),
+                byte_offset: class_expr.class.span.lo.0,
+            });
             Some(owner)
         } else if ids.is_empty() {
             None
@@ -389,13 +404,13 @@ pub(crate) fn lower_class_expr(
                 format!("__perry_class_expr_capture_owner_{synthetic_name}"),
                 crate::types::Type::Any,
             );
-            ctx.body_class_expr_captures.push((
+            ctx.body_class_expr_captures.push(ClassExprCaptures {
                 owner,
-                ids,
-                synthetic_name.clone(),
-                env_class.clone(),
-                class_expr.class.span.lo.0,
-            ));
+                captured: ids,
+                template: synthetic_name.clone(),
+                env_class: env_class.clone(),
+                byte_offset: class_expr.class.span.lo.0,
+            });
             Some(owner)
         }
     } else {
@@ -595,6 +610,10 @@ fn template_static_init(
                 let Some((name, value)) = named_statics.get(index as usize).cloned() else {
                     continue;
                 };
+                if static_accessor_can_own(&class.body, &name) {
+                    seq.push(define_static_over_accessor(&synthetic_name, &name, value));
+                    continue;
+                }
                 seq.push(Expr::StaticFieldSet {
                     byte_offset: named_static_offsets[index as usize],
                     class_name: synthetic_name.clone(),

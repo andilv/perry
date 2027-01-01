@@ -11,8 +11,8 @@ use crate::nanbox::double_literal;
 use crate::types::{DOUBLE, I32, I64};
 
 use super::{
-    lower_array_literal, lower_expr, lower_math_operand, nanbox_pointer_inline,
-    nanbox_string_inline, unbox_to_i64, FnCtx,
+    FnCtx, lower_array_literal, lower_expr, lower_math_operand, nanbox_pointer_inline,
+    nanbox_string_inline, unbox_cell_or_zero,
 };
 
 pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
@@ -101,23 +101,14 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             Ok(double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED)))
         }
         Expr::ProcessExit(code) => {
-            // `process.exit(code?)` terminates immediately. Before the
-            // explicit lowering it fell through to generic NativeMethodCall
-            // which silently no-op'd — scripts whose tail was
-            // `main().then(() => process.exit(0))` would see the callback
-            // fire, fail to exit, and hang in the event loop with any
-            // live net.Socket keeping `js_stdlib_has_active_handles`
-            // non-zero. The runtime fn calls `_exit(code as i32)`.
-            let code_val = if let Some(e) = code {
-                lower_expr(ctx, e)?
-            } else {
-                // #6666: bare `process.exit()` passes `undefined` (not `0`) so
-                // the runtime falls back to the stored `process.exitCode` —
-                // matching Node, where `process.exit()` honours a previously
-                // set `process.exitCode`. An explicit `process.exit(0)` still
-                // forces 0.
-                double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED))
-            };
+            // Node assigns a given code, also `undefined`, to `process.exitCode`.
+            // A bare `process.exit()` leaves the stored one (#6666).
+            if let Some(e) = code {
+                let given = lower_expr(ctx, e)?;
+                ctx.block()
+                    .call(DOUBLE, "js_process_exit_code_set", &[(DOUBLE, &given)]);
+            }
+            let code_val = double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
             ctx.block()
                 .call_void("js_process_exit", &[(DOUBLE, &code_val)]);
             Ok(double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED)))
@@ -315,7 +306,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         Expr::ArrayFlat { array } => {
             let arr_box = lower_expr(ctx, array)?;
             let blk = ctx.block();
-            let arr_handle = unbox_to_i64(blk, &arr_box);
+            let arr_handle = unbox_cell_or_zero(blk, &arr_box);
             let result = blk.call(I64, "js_array_flat", &[(I64, &arr_handle)]);
             Ok(nanbox_pointer_inline(blk, &result))
         }
@@ -326,7 +317,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             let arr_box = rooted_values[0].clone();
             let cb_box = rooted_values[1].clone();
             let blk = ctx.block();
-            let arr_handle = unbox_to_i64(blk, &arr_box);
+            let arr_handle = unbox_cell_or_zero(blk, &arr_box);
             // #4091: throw TypeError for a non-callable callback before iterating.
             let cb_handle = blk.call(I64, "js_validate_array_callback", &[(DOUBLE, &cb_box)]);
             let result = blk.call(
@@ -585,6 +576,9 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // encoding/fatal state and decodes `input` (BufferHeader-backed
             // value from `encoder.encode(...)` or `new Uint8Array([...])`).
             // NaN-box the result with STRING_TAG.
+            if let Some(text) = lower_decode_of_subarray(ctx, decoder, input)? {
+                return Ok(text);
+            }
             let rooted_operands: [&perry_hir::Expr; 2] = [decoder, input];
             let (rooted_values, rooted_group) =
                 crate::lower_call::lower_operand_list_rooted(ctx, &rooted_operands)?;
@@ -700,4 +694,65 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         }
         _ => unreachable!("expr/mod.rs dispatched a variant not handled by this submodule"),
     }
+}
+
+/// `decoder.decode(ta.subarray(begin, end))` for a receiver typed as a typed
+/// array: one call that decodes the range, since only the decoder ever sees
+/// the view. The runtime makes the view where it is not an ordinary one. The
+/// order is that of the two calls: decoder, receiver, its nullish test,
+/// arguments.
+fn lower_decode_of_subarray(
+    ctx: &mut FnCtx<'_>,
+    decoder: &Expr,
+    input: &Expr,
+) -> Result<Option<String>> {
+    let Expr::Call { callee, args, .. } = input else {
+        return Ok(None);
+    };
+    let Expr::PropertyGet {
+        object,
+        property,
+        byte_offset,
+        ..
+    } = callee.as_ref()
+    else {
+        return Ok(None);
+    };
+    if property != "subarray"
+        || args.len() > 2
+        || crate::verify_facts::enabled()
+        || !crate::type_analysis::is_typed_array_expr(ctx, object)
+    {
+        return Ok(None);
+    }
+    let operands: Vec<&Expr> = std::iter::once(object.as_ref()).chain(args).collect();
+    crate::rooting::with_rooted_group(ctx, 1, |ctx, group| {
+        let decoder = lower_expr(ctx, decoder)?;
+        let decoder = group.adopt_emitted(ctx, crate::rooting::Repr::Boxed, &decoder, true);
+        crate::lower_call::member_call::with_receiver_tested(
+            ctx,
+            property,
+            Some(*byte_offset),
+            &operands,
+            |ctx, vals| {
+                let decoder = group.reread_emitted(ctx, decoder);
+                let undefined =
+                    crate::nanbox::double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
+                let argc = (vals.len() - 1).to_string();
+                let blk = ctx.block();
+                let text = blk.call(
+                    I64,
+                    "js_text_decoder_decode_subarray",
+                    &[
+                        (DOUBLE, &decoder),
+                        (DOUBLE, &vals[0]),
+                        (DOUBLE, vals.get(1).unwrap_or(&undefined)),
+                        (DOUBLE, vals.get(2).unwrap_or(&undefined)),
+                        (I32, &argc),
+                    ],
+                );
+                Ok(Some(nanbox_string_inline(blk, &text)))
+            },
+        )
+    })
 }

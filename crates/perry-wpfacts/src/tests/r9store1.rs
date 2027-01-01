@@ -10,12 +10,9 @@ fn facts(src: &str) -> crate::ProgramFacts {
     let path = "a.ts".to_string();
     let module = perry_parser::parse_typescript(src, &path).expect("parses");
     let hir = perry_hir::lower_module(&module, "a", &path).expect("lowers");
-    let h = vec![(path, hir)];
+    let h = [(path, hir)];
     let list: Vec<(String, &Module)> = h.iter().map(|(p, m)| (p.clone(), m)).collect();
-    let cfg = FactsConfig {
-        unit_io: true,
-        ..Default::default()
-    };
+    let cfg = FactsConfig::default();
     crate::compute(&list, &cfg)
 }
 
@@ -116,9 +113,11 @@ fn r9store1_k5_computed_key() {
     let pf = facts(&format!(
         "function f(v: string) {{ const o: any = {{}}; o[v] = 1; o.k = v; return o; }}\n{TAIL}"
     ));
+    // `o[v] = 1` adds an own data property to the literal and nothing else
+    // (ECMA-262 10.1.9.2), so `o` is still an ordinary extensible object.
     assert!(
-        known(&pf, "k", false),
-        "K5 literal with a computed store judged known"
+        known(&pf, "k", true),
+        "K5 a computed store before it leaves the literal known"
     );
 }
 

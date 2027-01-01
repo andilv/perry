@@ -66,6 +66,8 @@ pub fn native_frontend_host_constructor_name(name: &str) -> bool {
     }
 }
 
+pub(crate) use expr_new::written_global::constructs_written_global;
+
 /// `new <callee>` constructs with the host realm's constructor
 /// ([`native_host::host_constructs`]); never without a native host.
 pub(crate) fn native_host_constructs(ctx: &LoweringContext, callee: &swc_ecma_ast::Expr) -> bool {
@@ -97,11 +99,16 @@ pub(crate) fn native_host_builds_web_object(
     }
 }
 
+pub use expr_member::is_native_dispatch_member;
 pub(crate) use expr_member::{
-    is_fetch_response_getter_name, private_storage_property, unwrap_transparent,
-    wrap_private_guard, PRIV_OP_READ, PRIV_OP_WRITE,
+    PRIV_OP_READ, PRIV_OP_WRITE, is_classic_stream_getter_name, is_fetch_response_getter_name,
+    is_http_incoming_message_runtime_property_name, is_http_server_response_runtime_property_name,
+    private_storage_property, unwrap_transparent, wrap_private_guard,
 };
 mod expr_misc;
+mod import_meta_bun_names;
+pub(crate) use expr_misc::drop_super_value;
+pub use import_meta_bun_names::{set_import_meta_bun_names, take_import_meta_bun_names_missed};
 /// The Web constructors exported by node:buffer and the argument index
 /// of their options dictionary. A bare global is a live property read,
 /// while a resolved module export holds the intrinsic.
@@ -119,11 +126,12 @@ mod expr_object;
 mod stmt;
 mod unimpl_hints;
 pub(crate) use stmt::*;
+mod collection_items;
+pub(crate) use collection_items::collection_binding_types;
 mod for_head;
 pub(crate) use for_head::{
-    for_await_head_binding_stmts, for_head_binding_stmts, guard_for_in_body, map_entry_pair,
-    map_index_fast_path_head, map_set_delete_safe_for_of, predefine_for_head,
-    resolve_for_of_iterable_type, rewrite_collection_view_for_of,
+    for_await_head_binding_stmts, for_head_binding_stmts, guard_for_in_body, new_map_type,
+    predefine_for_head, resolve_for_of_iterable_type,
 };
 pub(crate) mod for_of_guard;
 pub(crate) use for_of_guard::{lower_body_literal_for_of, lower_stmt_for_of};
@@ -145,10 +153,18 @@ pub(crate) mod dead_zone;
 mod enum_image;
 mod eval_super_scan;
 pub(crate) mod fn_ctor_env;
+mod generator_bindings;
 mod global_eval_hoist;
 mod run_once;
+mod top_level_receiver;
 pub use run_once::class_names as run_once_class_names;
+pub use top_level_receiver::{CJS_THIS, TopLevelThis, top_level_receiver_uses, top_level_this};
+mod capture_census;
+mod definition_closures;
+mod late_capture_cells;
+mod loop_head_cells;
 pub(crate) mod shared_mutable_capture;
+pub use shared_mutable_capture::receiver_local_call;
 pub(crate) mod type_widening;
 pub(crate) mod unrebound_params;
 pub(crate) use closure_analysis::*;
@@ -169,10 +185,11 @@ pub(crate) use widget_decl::*;
 // transitively when downstream files reach into `crate::lower::Name`,
 // so spelling them out keeps the public-and-internal API stable.
 mod jump_targets;
-pub(crate) use jump_targets::{jump_frame_kind, label_lowered_loop, JumpFrameKind};
+pub(crate) use jump_targets::{JumpFrameKind, jump_frame_kind, label_lowered_loop};
 mod lowering_context;
 pub(crate) use lowering_context::{
-    DeferredNamedImport, LoweringContext, MixinFn, PrivKind, PrivMember, PrivateScope, WithEnvFrame,
+    ClassExprCaptures, DeferredNamedImport, FuncDefaults, LoweringContext, MixinFn, PrivKind,
+    PrivMember, PrivateScope, WithEnvFrame,
 };
 
 mod locals;
@@ -183,29 +200,27 @@ mod typed_parse;
 pub(crate) use typed_parse::{extract_typed_parse_source_order, resolve_typed_parse_ty};
 
 mod array_fold;
-pub(crate) use array_fold::{
-    is_known_array_prototype_method, is_known_namespace_static_function,
-    is_known_object_prototype_method, is_known_string_prototype_method, try_fold_array_method_call,
-};
+pub(crate) use array_fold::{is_known_array_prototype_method, try_fold_array_method_call};
 
 pub mod class_tdz;
 mod lower_module_fn;
-mod module_assigned_bindings;
+pub(crate) mod module_assigned_bindings;
 mod module_strict;
 pub mod module_tdz;
 pub use lower_module_fn::{
-    lower_module, lower_module_full, lower_module_full_with_browser_context,
-    lower_module_full_with_platform_globals, lower_module_with_class_id,
-    lower_module_with_class_id_and_types, lower_module_with_class_id_types_and_seed,
-    lower_module_with_class_id_types_seed_and_entry,
+    LowerOptions, lower_module, lower_module_full, lower_module_full_with_class_ids,
+    lower_module_with_class_id, lower_module_with_class_id_and_types,
+    lower_module_with_class_id_types_and_seed,
 };
-pub(crate) use module_strict::{module_has_module_goal, module_has_strict_mode};
+pub(crate) use module_strict::{
+    is_sloppy_commonjs_wrap_import, module_has_module_goal, module_has_strict_mode,
+};
 
 mod lower_expr;
 pub(crate) use lower_expr::{
-    class_binding_read, lower_expr, lower_expr_assignment, strict_global_assign_existing_or_throw,
+    lower_expr, lower_expr_assignment, strict_global_assign_existing_or_throw,
     throw_reference_error_expr, try_desugar_reactive_text, unresolved_global_get_expr,
-    with_implicit_unset_let, with_set_fallback_for_ident,
+    with_set_fallback_for_ident,
 };
 
 // Re-export extracted module functions
@@ -217,11 +232,13 @@ pub(crate) use crate::lower_patterns::*;
 pub(crate) use crate::lower_types::*;
 
 #[cfg(test)]
+mod builtin_alias_dead_zone_tests;
+#[cfg(test)]
 mod builtin_proto_alias_tests;
 #[cfg(test)]
 mod bun_sql_tests;
 #[cfg(test)]
-mod collection_view_tests;
+mod collection_items_tests;
 #[cfg(test)]
 mod compound_assign_temp_type_tests;
 #[cfg(test)]
@@ -234,6 +251,12 @@ mod for_of_counter_tests;
 mod late_assigned_client_request_tests;
 #[cfg(test)]
 mod module_lexical_ids_tests;
+#[cfg(test)]
+mod new_builtin_class_dead_zone_tests;
+#[cfg(test)]
+mod optional_delete_tests;
+#[cfg(test)]
+mod param_prologue_tests;
 #[cfg(test)]
 mod proxy_binding_tests;
 #[cfg(test)]
@@ -259,7 +282,11 @@ mod typed_for_of_admission_tests;
 #[cfg(test)]
 mod wtf8_key_tests;
 
+mod class_names_outside;
 pub(crate) mod dynamic_eval;
+mod early_class_use;
+mod type_only_names;
 
 #[cfg(feature = "native-frontend-host")]
 mod native_script_completion;
+pub(crate) mod with_vars;

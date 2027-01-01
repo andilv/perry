@@ -167,6 +167,13 @@ pub const RUNTIME_FAMILIES: &[RuntimeFamily] = &[
         modules: &[],
     },
     RuntimeFamily {
+        id: "intl_collation",
+        requires: &["string_normalize"],
+        holders: &[],
+        members: &["Intl.Collator", "String.prototype.localeCompare"],
+        modules: &[],
+    },
+    RuntimeFamily {
         id: "intl_segmenter",
         requires: &[],
         holders: &[],
@@ -416,6 +423,9 @@ pub const RUNTIME_FAMILIES: &[RuntimeFamily] = &[
         modules: &[
             "bun",
             "crypto",
+            "http",
+            "http2",
+            "https",
             "perf_hooks",
             "perry/thread",
             "undici",
@@ -442,7 +452,6 @@ pub const RUNTIME_FAMILIES: &[RuntimeFamily] = &[
         // `process.stdin` hands its chunks to listeners as Buffers.
         members: &["process.stdin"],
         modules: &[
-            "better-sqlite3",
             "buffer",
             "bun",
             "bun:ffi",
@@ -530,6 +539,20 @@ pub const RUNTIME_FAMILIES: &[RuntimeFamily] = &[
         modules: &[],
     },
     RuntimeFamily {
+        id: "object_statics",
+        requires: &[],
+        holders: &[],
+        members: &[],
+        modules: &[],
+    },
+    RuntimeFamily {
+        id: "object_values",
+        requires: &[],
+        holders: &[],
+        members: &[],
+        modules: &[],
+    },
+    RuntimeFamily {
         id: "native_globals",
         requires: &[],
         holders: &[],
@@ -609,7 +632,7 @@ pub const RUNTIME_FAMILIES: &[RuntimeFamily] = &[
             "fetch",
         ],
         members: &[],
-        modules: &["node-fetch", "undici"],
+        modules: &["undici"],
     },
     RuntimeFamily {
         id: "proc_ipc",
@@ -693,6 +716,9 @@ pub const CORE_HOLDERS: &[&str] = &[
     "%NodeEnvironmentFlagEntries%",
     "%ProcessEventClone%",
     "%ReadableStatePrototype%",
+    "%ReadableStreamIteratorNext%",
+    "%ReadableStreamIteratorReturn%",
+    "%ReadableStreamIteratorSelf%",
     "%RegExpStringIteratorPrototype%",
     "%RequireResolve%",
     "%SetIteratorPrototype%",
@@ -799,24 +825,11 @@ pub const CORE_MODULES: &[&str] = &[
 /// row describes (native libraries outside the runtime, UI toolkits):
 /// every family is live in a program that names one.
 pub const OPEN_MODULES: &[&str] = &[
-    "@parcel/watcher",
-    "@parcel/watcher-darwin-arm64",
-    "@parcel/watcher-darwin-x64",
-    "@parcel/watcher-linux-arm64-glibc",
-    "@parcel/watcher-linux-arm64-musl",
-    "@parcel/watcher-linux-x64-glibc",
-    "@parcel/watcher-linux-x64-musl",
-    "@parcel/watcher-win32-arm64",
-    "@parcel/watcher-win32-x64",
-    "@perryts/pdf",
-    "argon2",
-    "bcrypt",
     "cheerio",
     "ethers",
     "ffi",
     "lodash",
     "nodemailer",
-    "perry/ads",
     "perry/audio",
     "perry/background",
     "perry/component",
@@ -832,7 +845,6 @@ pub const OPEN_MODULES: &[&str] = &[
     "perry/widget",
     "perry/workloads",
     "perry/yoga",
-    "sharp",
     "streams",
     "typescript",
 ];
@@ -861,11 +873,11 @@ pub fn install_symbol(family: &RuntimeFamily) -> String {
 /// rooted at `%TypedArray%`, `node:fs.readFileSync` at `node:fs`,
 /// `Buffer["@@species"].<get>` at `Buffer`.
 pub fn entry_root(name: &str) -> &str {
-    if let Some(rest) = name.strip_prefix('%') {
-        if let Some(end) = rest.find('%') {
-            // `%NativeNamespace:buffer.Buffer%` names module `buffer`.
-            return &name[..end + 2];
-        }
+    if let Some(rest) = name.strip_prefix('%')
+        && let Some(end) = rest.find('%')
+    {
+        // `%NativeNamespace:buffer.Buffer%` names module `buffer`.
+        return &name[..end + 2];
     }
     let end = name.find(['.', '[']).unwrap_or(name.len());
     &name[..end]

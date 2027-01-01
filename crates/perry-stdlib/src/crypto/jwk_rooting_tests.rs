@@ -26,7 +26,7 @@ pub(super) fn after_member_write(passed: usize, current: impl Fn() -> usize) {
         return;
     };
     if !stale {
-        perry_runtime::gc::js_gc_collect();
+        perry_runtime::gc::testing::collect_rooted_only(1);
     }
     let now = current();
     MEMBER_WRITES.with(|writes| {
@@ -47,17 +47,16 @@ pub(crate) fn members_survive_moving_collections(
 ) {
     std::thread::spawn(move || {
         perry_runtime::gc::gc_init();
-        let previous = perry_runtime::gc::js_gc_force_evacuation_test_override(1);
+        perry_runtime::gc::testing::poison();
         perry_runtime::gc::js_gc_write_barriers_emitted(1);
-        struct Restore(i32);
+        struct Restore;
         impl Drop for Restore {
             fn drop(&mut self) {
                 MEMBER_WRITES.with(|writes| writes.borrow_mut().take());
                 perry_runtime::gc::js_gc_write_barriers_emitted(0);
-                perry_runtime::gc::js_gc_force_evacuation_test_override(self.0);
             }
         }
-        let _restore = Restore(previous);
+        let _restore = Restore;
         MEMBER_WRITES.with(|writes| *writes.borrow_mut() = Some(Vec::new()));
         let built = build();
         let writes = MEMBER_WRITES
@@ -67,8 +66,10 @@ pub(crate) fn members_survive_moving_collections(
 
         assert_eq!(writes.len(), expected.len(), "one write per member");
         assert!(
-            writes.iter().any(|(passed, now)| passed != now),
-            "no collection moved the object, so the test exercised nothing"
+            writes
+                .iter()
+                .all(|&(passed, now)| perry_runtime::gc::testing::kept(now, passed)),
+            "every write's collection must reach the object in place"
         );
         for (index, pair) in writes.windows(2).enumerate() {
             assert_eq!(
@@ -111,7 +112,8 @@ fn p256_key() -> p256::SecretKey {
 
 fn p256_members(key: &p256::SecretKey) -> Vec<(&'static [u8], String)> {
     let point = key.public_key().to_sec1_point(false);
-    let b64u = |bytes: &[u8]| perry_base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let b64u =
+        |bytes: &[u8]| perry_codec::base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
     vec![
         (b"kty", "EC".into()),
         (b"x", b64u(&point.as_bytes()[1..33])),
@@ -160,7 +162,7 @@ fn p256_public_jwk_members_survive_a_moving_collection() {
 fn p256_private_jwk_members_survive_a_moving_collection() {
     let key = p256_key();
     let mut expected = p256_members(&key);
-    let d = perry_base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.to_bytes());
+    let d = perry_codec::base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.to_bytes());
     expected.push((b"d", d));
     members_survive_moving_collections(
         move || unsafe { ec_private_jwk_object(&EcSigningKey::P256(key.clone())) },

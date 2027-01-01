@@ -7,11 +7,11 @@
 //! byte ranges of the template, emitted as they are.
 use super::perex_api as api;
 use super::perex_memory::StorageError;
-use super::perex_output::{has_surrogate, wtf8_units, Output, Text};
+use super::perex_output::{Output, Text, has_surrogate, wtf8_units};
 use super::perex_runtime::EngineError;
 use crate::gc::{RuntimeHandle, RuntimeHandleScope};
 use crate::string::StringHeader;
-use crate::value::{js_nanbox_string, TAG_UNDEFINED};
+use crate::value::{TAG_UNDEFINED, js_nanbox_string};
 use perex::Budget;
 
 /// One piece of a template.
@@ -49,7 +49,7 @@ pub(super) fn parse(
     PARSE_CALLS.with(|n| n.set(n.get() + 1));
     // Binding proves the payload is well-formed WTF-8 (and marks it), the
     // condition for scanning and copying it as bytes.
-    api::bind_heap_subject(*template)?;
+    api::bind_heap_subject(template.dup())?;
     unsafe { template.with_string_bytes(|bytes| scan(bytes, captures, named)) }
 }
 
@@ -148,7 +148,6 @@ pub(super) trait Parts {
 
 /// Append the substitution `tokens` of `template` for one match at
 /// `position` of `input`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn emit(
     tokens: &[Token],
     template: &RuntimeHandle<'_>,

@@ -32,7 +32,11 @@ pub(crate) fn obj_value_no_extend(value: f64) -> bool {
         if let Some(owner) = crate::typedarray_props::typed_array_addr_from_value(value) {
             return crate::typedarray_props::typed_array_owner_no_extend(owner);
         }
-        let gc = gc_header_for(obj);
+        let mut gc = gc_header_for(obj);
+        // The flag is in the live header, past the one a grown array left.
+        if crate::gc_type_is_array!((*gc).obj_type) {
+            gc = gc_header_for(super::array_object_ops::array_header(obj).cast());
+        }
         (*gc)._reserved & crate::gc::OBJ_FLAG_NO_EXTEND != 0
     }
 }
@@ -165,10 +169,10 @@ pub(crate) fn obj_value_has_own_key(value: f64, key: f64) -> bool {
             // key tables out of binaries with no module imports. Unarmed +
             // matching class_id is unreachable (only the arming bootstrap
             // assigns the class id).
-            if let Some(ops) = super::nm_namespace_ops() {
-                if (ops.reflect_has_enumerable)(obj, key) {
-                    return true;
-                }
+            if let Some(ops) = super::nm_namespace_ops()
+                && (ops.reflect_has_enumerable)(obj, key)
+            {
+                return true;
             }
         }
         // #6943: the ordinary arm dereferences `obj` for its `keys_array`
@@ -188,6 +192,21 @@ pub(crate) fn obj_value_has_own_key(value: f64, key: f64) -> bool {
         }
         if super::string_wrapper::has_index_key(obj as usize, key_str) {
             return true;
+        }
+        // Index keys that live in an elements store are in no key list. The
+        // header is read first: most stores ask this of a prototype.
+        let header = gc_header_for(obj);
+        if crate::gc_type_is_object!((*header).obj_type)
+            && ((*header)._reserved & crate::gc::OBJ_FLAG_ARGUMENTS != 0 || {
+                // A1_UNPROVEN: record-first: probe receiver before its record.
+                let meta = crate::meta_read!(crate::meta_obj_runtime_born!(obj));
+                !meta.is_null() && (*meta).elements != 0
+            })
+            && let Some(view) = crate::array::subclass_elements::own_elements(obj as usize)
+            && let Some(elements_key) = crate::array::subclass_elements::key_of_header(key_str)
+                .filter(|k| view.admits(*k) && !view.keyed(*k))
+        {
+            return crate::array::subclass_elements::has_own_key(view, elements_key);
         }
         // #9190 replaced the allocating per-element `js_array_get` walk with
         // the consult-only key index below, so no handle round-trip is needed:
@@ -255,7 +274,7 @@ pub(crate) fn obj_value_attrs(value: f64, key: f64) -> Option<(bool, bool)> {
         if obj.is_null() {
             return None;
         }
-        // #6943: `key_to_rust_string` runs the GC-capable `js_string_coerce`,
+        // #6943: `js_string_coerce` can collect,
         // and `obj as usize` is the descriptor side table's OWNER KEY. A stale
         // address doesn't crash here — it silently misses, so a
         // `Reflect.defineProperty` on a non-configurable property would report
@@ -264,11 +283,17 @@ pub(crate) fn obj_value_attrs(value: f64, key: f64) -> Option<(bool, bool)> {
         let scope = crate::gc::RuntimeHandleScope::new();
         let obj_handle = scope.root_raw_mut_ptr(obj);
         let key_handle = scope.root_nanbox_f64(key);
-        let k = key_to_rust_string(key_handle.get_nanbox_f64())?;
+        let key_str = crate::builtins::js_string_coerce(key_handle.get_nanbox_f64());
+        if key_str.is_null() {
+            return None;
+        }
+        let k = crate::string::OwnedStringBytes::copy_of_key(key_str);
+        let k = k.as_bytes();
         let obj = obj_handle.get_raw_mut_ptr::<super::ObjectHeader>();
         // Lazy numeric definitions and indexed reads use the materialized
         // ArrayHeader. Resolve it after coercion, with the wrapper still rooted.
-        let lazy_index = super::canonical_array_index(&k).is_some()
+        let lazy_index = std::str::from_utf8(k)
+            .is_ok_and(|k| super::canonical_array_index(k).is_some())
             && crate::value::addr_class::try_read_tracked_gc_header(obj as usize)
                 .is_some_and(|gc| (*gc.as_ptr()).obj_type == crate::gc::GC_TYPE_LAZY_ARRAY);
         let is_array = crate::value::addr_class::try_read_gc_header(obj as usize)
@@ -278,7 +303,7 @@ pub(crate) fn obj_value_attrs(value: f64, key: f64) -> Option<(bool, bool)> {
         } else {
             obj as usize
         };
-        super::get_property_attrs(owner, &k).map(|a| (a.writable(), a.configurable()))
+        super::get_property_attrs_bytes(owner, k).map(|a| (a.writable(), a.configurable()))
     }
 }
 
@@ -332,10 +357,9 @@ pub(crate) unsafe fn nm_reflect_has_enumerable(obj: *mut super::ObjectHeader, ke
     if let (Some(module_name), Some(key_name)) = (
         super::native_module::read_native_module_name(obj),
         key_to_rust_string(key),
-    ) {
-        if super::native_module::native_namespace_has_own(&module_name, &key_name) {
-            return true;
-        }
+    ) && super::native_module::native_namespace_has_own(&module_name, &key_name)
+    {
+        return true;
     }
     false
 }

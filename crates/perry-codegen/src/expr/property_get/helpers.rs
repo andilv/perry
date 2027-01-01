@@ -18,13 +18,15 @@
 //! papered over here.
 
 use super::*;
+use crate::expr::record_value::AccessRecord;
+use crate::expr::record_value::FactsRecord;
 
 use anyhow::Result;
 use perry_hir::Expr;
 
 use crate::native_value::{BoundsState, BufferAccessMode, LoweredValue, NativeRep, SemanticKind};
 use crate::type_analysis::receiver_class_name;
-use crate::types::{DOUBLE, I64, I8, PTR};
+use crate::types::{DOUBLE, I8, I64};
 
 /// Can a member whose key the compiler does not know intercept `this.x` on an
 /// instance of `class_name`? Only an instance accessor with an evaluated key,
@@ -59,10 +61,9 @@ pub(crate) fn lower_runtime_property_get_by_name(
     let key_idx = ctx.strings.intern(property);
     let dispatch_global = ctx.strings.static_dispatch_global(key_idx);
     let blk = ctx.block();
-    let obj_bits = blk.bitcast_double_to_i64(&recv_box);
-    // The helper takes a raw `*const ObjectHeader`, so strip the NaN-box
-    // POINTER_TAG to a canonical pointer.
-    let obj_handle = blk.and(I64, &obj_bits, crate::nanbox::POINTER_MASK_I64);
+    // The helper takes a raw `*const ObjectHeader`, and the receiver's class
+    // may be known by declaration only.
+    let obj_handle = crate::expr::unbox_cell_or_zero(blk, &recv_box);
     let property_id = crate::strings::emit_static_dispatch_id(blk, &dispatch_global);
     Ok(blk.call(
         DOUBLE,
@@ -135,7 +136,7 @@ pub(crate) fn builtin_prototype_method_read<'a>(
         .then_some((builtin_name.as_str(), property))
 }
 
-pub(crate) fn is_global_builtin_value_expr(expr: &Expr, name: &str) -> bool {
+fn is_global_builtin_value_expr(expr: &Expr, name: &str) -> bool {
     matches!(
         expr,
         Expr::PropertyGet { object, property, .. }
@@ -162,31 +163,6 @@ pub(crate) fn promise_static_function_length_expr(expr: &Expr) -> Option<u32> {
     }
 }
 
-pub(crate) fn lower_global_builtin_static_value(
-    ctx: &mut FnCtx<'_>,
-    builtin: &str,
-    property: &str,
-) -> Result<String> {
-    if builtin == "Promise" {
-        let key_idx = ctx.strings.intern(property);
-        let key_bytes_global = format!("@{}", ctx.strings.entry(key_idx).bytes_global);
-        let key_len = property.len().to_string();
-        return Ok(ctx.block().call(
-            DOUBLE,
-            "js_promise_static_function_value",
-            &[(PTR, &key_bytes_global), (I64, &key_len)],
-        ));
-    }
-
-    let receiver = Expr::PropertyGet {
-        byte_end: 0,
-        object: Box::new(Expr::GlobalGet(0)),
-        property: builtin.to_string(),
-        byte_offset: 0,
-    };
-    super::lower_generic_property_get(ctx, &receiver, property, 0)
-}
-
 pub(crate) fn lower_raw_f64_class_field_get_for_number_context(
     ctx: &mut FnCtx<'_>,
     expr: &Expr,
@@ -196,23 +172,29 @@ pub(crate) fn lower_raw_f64_class_field_get_for_number_context(
         return Ok(None);
     }
     let Expr::PropertyGet {
-        object, property, ..
+        object,
+        property,
+        byte_offset,
+        ..
     } = expr
     else {
         return Ok(None);
     };
+
+    if crate::expr::wpfacts_access::known_number(ctx, expr) {
+        return crate::expr::wpfacts_access::try_lower_get(ctx, object, property, *byte_offset);
+    }
 
     // A typed class read can enter this helper before property_get::lower.
     // Consume the same exact fresh R fact there, rather than emitting an
     // ordinary class guard inside F (whose fallback can run JS and retire F).
     // Without R, the bare word may contain a box: number context must keep
     // the existing guarded/coercing path below.
-    if crate::stmt::region_loop::is_f64_read(ctx, expr) {
-        if let Some(value) =
+    if crate::stmt::region_loop::is_f64_read(ctx, expr)
+        && let Some(value) =
             crate::try_lower!(ctx, crate::stmt::region_loop::try_lower_bare_get(ctx, expr))?
-        {
-            return Ok(Some(value));
-        }
+    {
+        return Ok(Some(value));
     }
 
     // Scalar-replaced objects do not have a valid heap receiver. The general
@@ -220,151 +202,150 @@ pub(crate) fn lower_raw_f64_class_field_get_for_number_context(
     // raw class-field lowering first. Keep allocation-elided objects on their
     // scalar slots rather than feeding a dummy/uninitialized receiver into the
     // class-field guard path.
-    if let Expr::LocalGet(id) = object.as_ref() {
-        if let Some(slot) = ctx
+    if let Expr::LocalGet(id) = object.as_ref()
+        && let Some(slot) = ctx
             .scalar_replaced
             .get(id)
             .and_then(|fs| fs.get(property.as_str()))
             .cloned()
-        {
-            let declared_raw_f64 = crate::type_analysis::scalar_replaced_field_is_raw_f64(
-                ctx,
-                object.as_ref(),
-                property,
-            );
-            let raw_f64_field = crate::type_analysis::scalar_replaced_field_raw_f64_store_state(
-                ctx,
-                Some(*id),
-                property,
-                declared_raw_f64,
-            );
-            if !raw_f64_field {
-                return Ok(None);
-            }
-            let value = ctx.block().load(DOUBLE, &slot);
-            let lowered_js = LoweredValue {
-                semantic: SemanticKind::JsValue,
-                rep: NativeRep::JsValue,
-                llvm_ty: DOUBLE,
-                value: value.clone(),
-            };
-            ctx.record_lowered_value_with_access_mode(
-                "ScalarObjectFieldGet",
-                Some(*id),
-                "scalar_object_field_load",
-                &lowered_js,
-                None,
-                None,
-                None,
-                None,
-                false,
-                false,
-                vec![
+    {
+        let declared_raw_f64 =
+            crate::type_analysis::scalar_replaced_field_is_raw_f64(ctx, object.as_ref(), property);
+        let raw_f64_field = crate::type_analysis::scalar_replaced_field_raw_f64_store_state(
+            ctx,
+            Some(*id),
+            property,
+            declared_raw_f64,
+        );
+        if !raw_f64_field {
+            return Ok(None);
+        }
+        let value = ctx.block().load(DOUBLE, &slot);
+        let lowered_js = LoweredValue {
+            semantic: SemanticKind::JsValue,
+            rep: NativeRep::JsValue,
+            llvm_ty: DOUBLE,
+            value: value.clone(),
+        };
+        ctx.record_lowered_value_with_access_mode(
+            "ScalarObjectFieldGet",
+            Some(*id),
+            "scalar_object_field_load",
+            &lowered_js,
+            AccessRecord {
+                bounds_state: None,
+                alias_state: None,
+                access_mode: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![
                     format!("field={}", property),
                     format!("raw_f64_field={}", raw_f64_field as u8),
                     "number_context=true".to_string(),
                 ],
-            );
-            let lowered_f64 = LoweredValue::f64(value.clone());
-            ctx.record_lowered_value_with_access_mode(
-                "ScalarObjectFieldGet",
-                Some(*id),
-                "scalar_object_field_load.raw_f64",
-                &lowered_f64,
-                None,
-                None,
-                None,
-                None,
-                false,
-                false,
-                vec![
+            },
+        );
+        let lowered_f64 = LoweredValue::f64(value.clone());
+        ctx.record_lowered_value_with_access_mode(
+            "ScalarObjectFieldGet",
+            Some(*id),
+            "scalar_object_field_load.raw_f64",
+            &lowered_f64,
+            AccessRecord {
+                bounds_state: None,
+                alias_state: None,
+                access_mode: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![
                     format!("field={}", property),
                     "raw_f64_field=1".to_string(),
                     "number_context=true".to_string(),
                 ],
-            );
-            return Ok(Some(value));
-        }
+            },
+        );
+        return Ok(Some(value));
     }
 
     // wpfacts slice 2: the facts prove the slot always holds a canonical
     // double (an `F64` birth lane that only Numbers are ever stored into).
-    if crate::expr::wpfacts_access::proves_number(ctx, expr) {
-        if let Some(v) = crate::try_lower!(
+    if crate::expr::wpfacts_access::proves_number(ctx, expr)
+        && let Some(v) = crate::try_lower!(
             ctx,
             crate::expr::wpfacts_access::try_lower_get(ctx, object, property, 0)
-        )? {
-            return Ok(Some(v));
-        }
+        )?
+    {
+        return Ok(Some(v));
     }
 
-    if let Expr::This = object.as_ref() {
-        if let Some(target_id) = ctx.scalar_ctor_target.last().copied() {
-            if let Some(slot) = ctx
-                .scalar_replaced
-                .get(&target_id)
-                .and_then(|fs| fs.get(property.as_str()))
-                .cloned()
-            {
-                let declared_raw_f64 = crate::type_analysis::scalar_replaced_field_is_raw_f64(
-                    ctx,
-                    object.as_ref(),
-                    property,
-                );
-                let raw_f64_field = crate::type_analysis::scalar_replaced_field_raw_f64_store_state(
-                    ctx,
-                    Some(target_id),
-                    property,
-                    declared_raw_f64,
-                );
-                if !raw_f64_field {
-                    return Ok(None);
-                }
-                let value = ctx.block().load(DOUBLE, &slot);
-                let lowered_js = LoweredValue {
-                    semantic: SemanticKind::JsValue,
-                    rep: NativeRep::JsValue,
-                    llvm_ty: DOUBLE,
-                    value: value.clone(),
-                };
-                ctx.record_lowered_value_with_access_mode(
-                    "ScalarThisFieldGet",
-                    Some(target_id),
-                    "scalar_object_field_load",
-                    &lowered_js,
-                    None,
-                    None,
-                    None,
-                    None,
-                    false,
-                    false,
-                    vec![
-                        format!("field={}", property),
-                        format!("raw_f64_field={}", raw_f64_field as u8),
-                        "number_context=true".to_string(),
-                    ],
-                );
-                let lowered_f64 = LoweredValue::f64(value.clone());
-                ctx.record_lowered_value_with_access_mode(
-                    "ScalarThisFieldGet",
-                    Some(target_id),
-                    "scalar_object_field_load.raw_f64",
-                    &lowered_f64,
-                    None,
-                    None,
-                    None,
-                    None,
-                    false,
-                    false,
-                    vec![
-                        format!("field={}", property),
-                        "raw_f64_field=1".to_string(),
-                        "number_context=true".to_string(),
-                    ],
-                );
-                return Ok(Some(value));
-            }
+    if let Expr::This = object.as_ref()
+        && let Some(target_id) = ctx.scalar_ctor_target.last().copied()
+        && let Some(slot) = ctx
+            .scalar_replaced
+            .get(&target_id)
+            .and_then(|fs| fs.get(property.as_str()))
+            .cloned()
+    {
+        let declared_raw_f64 =
+            crate::type_analysis::scalar_replaced_field_is_raw_f64(ctx, object.as_ref(), property);
+        let raw_f64_field = crate::type_analysis::scalar_replaced_field_raw_f64_store_state(
+            ctx,
+            Some(target_id),
+            property,
+            declared_raw_f64,
+        );
+        if !raw_f64_field {
+            return Ok(None);
         }
+        let value = ctx.block().load(DOUBLE, &slot);
+        let lowered_js = LoweredValue {
+            semantic: SemanticKind::JsValue,
+            rep: NativeRep::JsValue,
+            llvm_ty: DOUBLE,
+            value: value.clone(),
+        };
+        ctx.record_lowered_value_with_access_mode(
+            "ScalarThisFieldGet",
+            Some(target_id),
+            "scalar_object_field_load",
+            &lowered_js,
+            AccessRecord {
+                bounds_state: None,
+                alias_state: None,
+                access_mode: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![
+                    format!("field={}", property),
+                    format!("raw_f64_field={}", raw_f64_field as u8),
+                    "number_context=true".to_string(),
+                ],
+            },
+        );
+        let lowered_f64 = LoweredValue::f64(value.clone());
+        ctx.record_lowered_value_with_access_mode(
+            "ScalarThisFieldGet",
+            Some(target_id),
+            "scalar_object_field_load.raw_f64",
+            &lowered_f64,
+            AccessRecord {
+                bounds_state: None,
+                alias_state: None,
+                access_mode: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![
+                    format!("field={}", property),
+                    "raw_f64_field=1".to_string(),
+                    "number_context=true".to_string(),
+                ],
+            },
+        );
+        return Ok(Some(value));
     }
 
     // repsel #7480 / #5093: inside the fast clone of an ELEMENT-shape
@@ -417,31 +398,33 @@ pub(crate) fn lower_raw_f64_class_field_get_for_number_context(
                 Some(arr_id),
                 "element_shape_loop.raw_f64_load",
                 &lowered,
-                Some(BoundsState::Guarded {
-                    guard_id: "element_shape_loop_preheader_check".to_string(),
-                }),
-                None,
-                Some(BufferAccessMode::CheckedNative),
-                None,
-                None,
-                None,
-                vec![raw_f64_layout_fact(
-                    Some(arr_id),
-                    "consumed",
-                    "element_shape_loop_preheader_check",
-                    None,
-                )],
-                Vec::new(),
-                false,
-                false,
-                vec![
-                    format!("field={property}"),
-                    format!("class={}", fact.class_name),
-                    "loop_versioning=element_shape".to_string(),
-                    "index_range=nonnegative_i32".to_string(),
-                    "length_range=guarded_i32".to_string(),
-                    "element_shape=homogeneous_class".to_string(),
-                ],
+                FactsRecord {
+                    bounds_state: Some(BoundsState::Guarded {
+                        guard_id: "element_shape_loop_preheader_check".to_string(),
+                    }),
+                    alias_state: None,
+                    access_mode: Some(BufferAccessMode::CheckedNative),
+                    materialization_reason: None,
+                    scalar_conversion: None,
+                    buffer_access: None,
+                    extra_consumed_facts: vec![raw_f64_layout_fact(
+                        Some(arr_id),
+                        "consumed",
+                        "element_shape_loop_preheader_check",
+                        None,
+                    )],
+                    extra_rejected_facts: Vec::new(),
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: vec![
+                        format!("field={property}"),
+                        format!("class={}", fact.class_name),
+                        "loop_versioning=element_shape".to_string(),
+                        "index_range=nonnegative_i32".to_string(),
+                        "length_range=guarded_i32".to_string(),
+                        "element_shape=homogeneous_class".to_string(),
+                    ],
+                },
             );
             // `--opt-report` consumption (#7766): the selection recorded at
             // clone emission was APPLIED here. Without this row a build under
@@ -553,30 +536,32 @@ pub(crate) fn lower_raw_f64_class_field_get_for_number_context(
             None,
             "class_field_get_number.shape_proven_load",
             &fast,
-            Some(BoundsState::Guarded {
-                guard_id: "ptr_shape_static_proof".to_string(),
-            }),
-            None,
-            Some(BufferAccessMode::CheckedNative),
-            None,
-            None,
-            None,
-            vec![raw_f64_layout_fact(
-                None,
-                "consumed",
-                "ptr_shape_static_proof",
-                None,
-            )],
-            Vec::new(),
-            false,
-            false,
-            vec![
-                format!("class={}", class_name),
-                format!("field={}", property),
-                format!("field_index={}", field_idx_str),
-                "receiver_proof=ptr_shape_local".to_string(),
-                "numeric_proven=true".to_string(),
-            ],
+            FactsRecord {
+                bounds_state: Some(BoundsState::Guarded {
+                    guard_id: "ptr_shape_static_proof".to_string(),
+                }),
+                alias_state: None,
+                access_mode: Some(BufferAccessMode::CheckedNative),
+                materialization_reason: None,
+                scalar_conversion: None,
+                buffer_access: None,
+                extra_consumed_facts: vec![raw_f64_layout_fact(
+                    None,
+                    "consumed",
+                    "ptr_shape_static_proof",
+                    None,
+                )],
+                extra_rejected_facts: Vec::new(),
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![
+                    format!("class={}", class_name),
+                    format!("field={}", property),
+                    format!("field_index={}", field_idx_str),
+                    "receiver_proof=ptr_shape_local".to_string(),
+                    "numeric_proven=true".to_string(),
+                ],
+            },
         );
         return Ok(Some(val));
     }
@@ -658,32 +643,34 @@ pub(crate) fn lower_raw_f64_class_field_get_for_number_context(
             None,
             "class_field_get_number.shape_proven_checked_load",
             &lowered,
-            Some(BoundsState::Guarded {
-                guard_id: "ptr_shape_static_proof".to_string(),
-            }),
-            None,
-            Some(BufferAccessMode::CheckedNative),
-            None,
-            None,
-            None,
-            vec![raw_f64_layout_fact(
-                None,
-                "consumed",
-                "ptr_shape_static_proof",
-                None,
-            )],
-            Vec::new(),
-            false,
-            false,
-            vec![
-                format!("class={}", class_name),
-                format!("field={}", property),
-                format!("field_index={}", field_idx_str),
-                "receiver_proof=ptr_shape_static_proof".to_string(),
-                "numeric_proven=false".to_string(),
-                "value_check=inline_plain_finite".to_string(),
-                "number_context=true".to_string(),
-            ],
+            FactsRecord {
+                bounds_state: Some(BoundsState::Guarded {
+                    guard_id: "ptr_shape_static_proof".to_string(),
+                }),
+                alias_state: None,
+                access_mode: Some(BufferAccessMode::CheckedNative),
+                materialization_reason: None,
+                scalar_conversion: None,
+                buffer_access: None,
+                extra_consumed_facts: vec![raw_f64_layout_fact(
+                    None,
+                    "consumed",
+                    "ptr_shape_static_proof",
+                    None,
+                )],
+                extra_rejected_facts: Vec::new(),
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![
+                    format!("class={}", class_name),
+                    format!("field={}", property),
+                    format!("field_index={}", field_idx_str),
+                    "receiver_proof=ptr_shape_static_proof".to_string(),
+                    "numeric_proven=false".to_string(),
+                    "value_check=inline_plain_finite".to_string(),
+                    "number_context=true".to_string(),
+                ],
+            },
         );
         return Ok(Some(merged));
     }

@@ -64,9 +64,7 @@ impl CounterRangeFacts for crate::expr::FnCtx<'_> {
     }
 
     fn is_closure_writable(&self, id: u32) -> bool {
-        self.boxed_vars.contains(&id)
-            || self.prealloc_boxes.contains(&id)
-            || self.closure_captures.contains_key(&id)
+        crate::expr::loop_carried::shared(self, id)
     }
 }
 
@@ -223,13 +221,12 @@ pub(crate) fn classify_for_counter_range<F: CounterRangeFacts + ?Sized>(
     // degenerate enclosing-loop fact — and the first two are unassignable by
     // ECMAScript, while the third is itself produced by this function, whose
     // counter guard above already rejects closure-writable counters.
-    if let Expr::LocalGet(bound_id) = right.as_ref() {
-        if expr_mutates_local(cond, *bound_id)
+    if let Expr::LocalGet(bound_id) = right.as_ref()
+        && (expr_mutates_local(cond, *bound_id)
             || update.is_some_and(|expr| expr_mutates_local(expr, *bound_id))
-            || stmts_mutate_local(body, *bound_id)
-        {
-            return None;
-        }
+            || stmts_mutate_local(body, *bound_id))
+    {
+        return None;
     }
     let bound_range = facts.int_range(right)?;
     if bound_range.min != bound_range.max {
@@ -241,12 +238,11 @@ pub(crate) fn classify_for_counter_range<F: CounterRangeFacts + ?Sized>(
 
     // A non-literal stride is re-read every iteration, so the compile-time
     // "non-negative integer" fact has to still hold on iteration N.
-    if let CounterStep::Add(stride) = step {
-        if !is_nonnegative_integer_valued(facts, stride)
-            || !operands_are_loop_invariant(facts, stride, cond, update, body)
-        {
-            return None;
-        }
+    if let CounterStep::Add(stride) = step
+        && (!is_nonnegative_integer_valued(facts, stride)
+            || !operands_are_loop_invariant(facts, stride, cond, update, body))
+    {
+        return None;
     }
 
     // Lower bound: monotone steps keep the counter at or above its initial
@@ -390,15 +386,10 @@ mod tests {
         let update = strided_update(Expr::LocalGet(STRIDE));
         let mut facts = sieve_facts();
         facts.nonnegative.remove(&STRIDE);
-        assert!(classify_for_counter_range(
-            Some(&init),
-            Some(&cond),
-            Some(&update),
-            &[],
-            &facts,
-            0
-        )
-        .is_none());
+        assert!(
+            classify_for_counter_range(Some(&init), Some(&cond), Some(&update), &[], &facts, 0)
+                .is_none()
+        );
     }
 
     /// The stride is re-read every iteration: a body that rewrites it voids
@@ -412,15 +403,17 @@ mod tests {
             STRIDE,
             Box::new(Expr::Integer(-1)),
         ))];
-        assert!(classify_for_counter_range(
-            Some(&init),
-            Some(&cond),
-            Some(&update),
-            &body,
-            &sieve_facts(),
-            0
-        )
-        .is_none());
+        assert!(
+            classify_for_counter_range(
+                Some(&init),
+                Some(&cond),
+                Some(&update),
+                &body,
+                &sieve_facts(),
+                0
+            )
+            .is_none()
+        );
     }
 
     /// A captured stride can be written by a closure declared outside the loop
@@ -432,15 +425,10 @@ mod tests {
         let update = strided_update(Expr::LocalGet(STRIDE));
         let mut facts = sieve_facts();
         facts.captured.insert(STRIDE);
-        assert!(classify_for_counter_range(
-            Some(&init),
-            Some(&cond),
-            Some(&update),
-            &[],
-            &facts,
-            0
-        )
-        .is_none());
+        assert!(
+            classify_for_counter_range(Some(&init), Some(&cond), Some(&update), &[], &facts, 0)
+                .is_none()
+        );
     }
 
     /// Same for the COUNTER: a closure that can write it is a writer the
@@ -456,15 +444,10 @@ mod tests {
         };
         let mut facts = TestFacts::default();
         facts.captured.insert(COUNTER);
-        assert!(classify_for_counter_range(
-            Some(&init),
-            Some(&cond),
-            Some(&update),
-            &[],
-            &facts,
-            0
-        )
-        .is_none());
+        assert!(
+            classify_for_counter_range(Some(&init), Some(&cond), Some(&update), &[], &facts, 0)
+                .is_none()
+        );
     }
 
     /// `for (let i = 0; i < 10; i++) { a[i]; i = -5; }` keeps looping with a
@@ -482,15 +465,17 @@ mod tests {
             COUNTER,
             Box::new(Expr::Integer(-5)),
         ))];
-        assert!(classify_for_counter_range(
-            Some(&init),
-            Some(&cond),
-            Some(&update),
-            &body,
-            &TestFacts::default(),
-            0
-        )
-        .is_none());
+        assert!(
+            classify_for_counter_range(
+                Some(&init),
+                Some(&cond),
+                Some(&update),
+                &body,
+                &TestFacts::default(),
+                0
+            )
+            .is_none()
+        );
     }
 
     /// The classic `i++` shape keeps its exact `[start, bound - 1]` fact.
@@ -526,15 +511,17 @@ mod tests {
             op: UpdateOp::Decrement,
             prefix: false,
         };
-        assert!(classify_for_counter_range(
-            Some(&init),
-            Some(&cond),
-            Some(&update),
-            &[],
-            &TestFacts::default(),
-            0
-        )
-        .is_none());
+        assert!(
+            classify_for_counter_range(
+                Some(&init),
+                Some(&cond),
+                Some(&update),
+                &[],
+                &TestFacts::default(),
+                0
+            )
+            .is_none()
+        );
     }
 
     /// A non-constant guard bound (`j < n` for unknown `n`) proves nothing
@@ -546,15 +533,10 @@ mod tests {
         let update = strided_update(Expr::Integer(1));
         let mut facts = sieve_facts();
         facts.constants.remove(&LIMIT);
-        assert!(classify_for_counter_range(
-            Some(&init),
-            Some(&cond),
-            Some(&update),
-            &[],
-            &facts,
-            0
-        )
-        .is_none());
+        assert!(
+            classify_for_counter_range(Some(&init), Some(&cond), Some(&update), &[], &facts, 0)
+                .is_none()
+        );
     }
 
     /// A fractional start would make every iterate fractional, and `a[0.5]`
@@ -564,15 +546,17 @@ mod tests {
         let init = let_stmt(COUNTER, Expr::Number(0.5));
         let cond = lt(Expr::LocalGet(COUNTER), Expr::LocalGet(LIMIT));
         let update = strided_update(Expr::LocalGet(STRIDE));
-        assert!(classify_for_counter_range(
-            Some(&init),
-            Some(&cond),
-            Some(&update),
-            &[],
-            &sieve_facts(),
-            0
-        )
-        .is_none());
+        assert!(
+            classify_for_counter_range(
+                Some(&init),
+                Some(&cond),
+                Some(&update),
+                &[],
+                &sieve_facts(),
+                0
+            )
+            .is_none()
+        );
     }
 
     /// `j = j - i` is not an `Add`, so it never reaches the stride rules.
@@ -589,15 +573,17 @@ mod tests {
                 right: Box::new(Expr::LocalGet(STRIDE)),
             }),
         );
-        assert!(classify_for_counter_range(
-            Some(&init),
-            Some(&cond),
-            Some(&update),
-            &[],
-            &sieve_facts(),
-            0
-        )
-        .is_none());
+        assert!(
+            classify_for_counter_range(
+                Some(&init),
+                Some(&cond),
+                Some(&update),
+                &[],
+                &sieve_facts(),
+                0
+            )
+            .is_none()
+        );
     }
 
     /// An update that assigns some *other* local is not a step at all.
@@ -609,14 +595,16 @@ mod tests {
             STRIDE,
             Box::new(add(Expr::LocalGet(STRIDE), Expr::Integer(1))),
         );
-        assert!(classify_for_counter_range(
-            Some(&init),
-            Some(&cond),
-            Some(&update),
-            &[],
-            &sieve_facts(),
-            0
-        )
-        .is_none());
+        assert!(
+            classify_for_counter_range(
+                Some(&init),
+                Some(&cond),
+                Some(&update),
+                &[],
+                &sieve_facts(),
+                0
+            )
+            .is_none()
+        );
     }
 }

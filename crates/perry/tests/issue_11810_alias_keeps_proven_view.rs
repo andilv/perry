@@ -13,14 +13,14 @@
 //! This pins the clone's element accesses: no typed-array runtime helper and
 //! no coercion call is left in it. The behavioural half (the same kernel plus
 //! alias, reassignment and `.buffer` cases) is
-//! `tests/parity/language/typed-array/test_gap_11810_typed_array_alias_view.ts`, compared against
+//! `tests/parity/language/typed-array/typed-array-alias-view.ts`, compared against
 //! node.
 //!
 //! The computed-length half: `new Float64Array(rows.length * 7)` is the same
 //! length form (a product is never an Object), so it gets the same clone,
 //! `$spec_ta7_*` with the length read from the header instead of a constant,
 //! and its element accesses and arithmetic must be just as native. Its
-//! behavioural half is `tests/parity/language/typed-array/test_gap_11810_computed_length_view.ts`.
+//! behavioural half is `tests/parity/language/typed-array/computed-length-view.ts`.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -54,14 +54,14 @@ fn function_body<'a>(ir: &'a str, prefix: &str) -> Option<(&'a str, &'a str)> {
     let needle = format!("@{prefix}");
     let mut offset = 0;
     for line in ir.split_inclusive('\n') {
-        if line.starts_with("define ") {
-            if let Some(at) = line.find(&needle) {
-                let open = line[at..].find('(')? + at;
-                let symbol = &line[at + 1..open];
-                let rest = &ir[offset..];
-                let end = rest.find("\n}\n").map(|i| i + 3).unwrap_or(rest.len());
-                return Some((symbol, &rest[..end]));
-            }
+        if line.starts_with("define ")
+            && let Some(at) = line.find(&needle)
+        {
+            let open = line[at..].find('(')? + at;
+            let symbol = &line[at + 1..open];
+            let rest = &ir[offset..];
+            let end = rest.find("\n}\n").map(|i| i + 3).unwrap_or(rest.len());
+            return Some((symbol, &rest[..end]));
         }
         offset += line.len();
     }
@@ -112,7 +112,7 @@ fn literal_length_spec_clone_element_access_has_no_runtime_call() {
     );
     for helper in [
         "@js_typed_array_get(",
-        "@js_typed_array_read_f64(",
+        "@js_typed_array_get_number_key(",
         "@js_number_coerce(",
         "@js_typed_array_index_get_dynamic(",
         "@lookup_registered_typed_array_kind(",
@@ -185,17 +185,18 @@ fn computed_length_spec_clone_element_access_and_arithmetic_have_no_runtime_call
     let (symbol, clone) = function_body(&ir, "perry_fn_nbodycomp_ts__advance$spec_ta7_")
         .unwrap_or_else(|| panic!("no $spec_ta7_ clone of advance in:\n{ir}"));
 
+    // `tael.rmw` is the store in place; its exit for an index outside the
+    // array is the one runtime call left.
     assert!(
-        clone.contains("load double, ptr") && clone.contains("store double"),
+        clone.contains("tael.get.load") && clone.contains("tael.rmw"),
         "{symbol}: no native element access:\n{clone}"
     );
     for helper in [
         "@js_typed_array_get(",
-        "@js_typed_array_read_f64(",
+        "@js_typed_array_get_number_key(",
         "@js_number_coerce(",
         "@js_typed_array_index_get_dynamic(",
         "@lookup_registered_typed_array_kind(",
-        "@js_dyn_index_set_strict(",
         "@js_dynamic_mul(",
         "@js_dynamic_sub(",
         "@js_dynamic_string_or_number_add(",

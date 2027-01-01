@@ -1,4 +1,5 @@
 use super::*;
+use crate::builtins::collections::calls::CbArgs;
 
 pub(super) fn run_block(
     m: &mut Model,
@@ -72,7 +73,7 @@ pub(super) fn run_block(
                         Cons::Implicit {
                             reason,
                             proto: Protocol::ToPrimitive,
-                            region: m.thrown,
+                            region: run.throws(m),
                         },
                     );
                     m.cons(operand, rule);
@@ -93,7 +94,7 @@ pub(super) fn run_block(
                     Cons::Implicit {
                         reason,
                         proto: Protocol::ToPrimitive,
-                        region: m.thrown,
+                        region: run.throws(m),
                     },
                 );
                 let dst = m.node_l("native-numeric-step");
@@ -125,9 +126,8 @@ pub(super) fn run_block(
                 let mut frame = run.clone();
                 frame.locals[usize::from(*local)] = narrowed;
                 let native = m
-                    .native_callees
-                    .last()
-                    .and_then(|&(c, function, _)| (c == call).then_some(function));
+                    .cur_native_callee
+                    .and_then(|(c, function)| (c == call).then_some(function));
                 m.declared_arm(
                     bound,
                     *kind,
@@ -160,7 +160,7 @@ pub(super) fn run_block(
                         // The elements of a value read off a slot
                         // (`elems(field(arg(0), pathname))`): a load of any
                         // key on those values, which runs their getters.
-                        [_, .., RealmSlotStep::Elems] => {
+                        [_, .., RealmSlotStep::Elems | RealmSlotStep::Got] => {
                             let v = run.slot(m, s);
                             let ek = m.elem_key();
                             let dst = m.node_l("native-elems-read");
@@ -170,7 +170,7 @@ pub(super) fn run_block(
                                     Cons::Load {
                                         key: ek,
                                         dst,
-                                        region: m.thrown,
+                                        region: run.throws(m),
                                     },
                                 );
                             }
@@ -221,7 +221,7 @@ pub(super) fn run_block(
                         Cons::Load {
                             key: Key::Named(a),
                             dst: b,
-                            region: m.thrown,
+                            region: run.throws(m),
                         },
                     );
                     let rb = m.reason(&format!("B3 {} transfers a viewed buffer", run.name));
@@ -323,6 +323,7 @@ pub(super) fn run_block(
                 construct: true,
                 ..
             } => {
+                let mut raised = run.throws(m);
                 let ret = match run.node(m, callee) {
                     Some(ctor) => {
                         let args: Vec<NodeId> = args
@@ -338,11 +339,13 @@ pub(super) fn run_block(
                             true => m.host_report,
                             false => m.extent_region(m.calls[call as usize].region),
                         };
+                        raised = thrown;
                         super::collections::cb_construct_in(m, call, ctor, args, thrown)
                     }
                     None => run.unpassed_returned(m),
                 };
                 run.returned.push(ret);
+                run.raised.push(raised);
             }
             RealmEffect::Calls {
                 callee,
@@ -387,13 +390,14 @@ pub(super) fn run_block(
                         Cons::Load {
                             key,
                             dst: method,
-                            region: m.thrown,
+                            region: run.throws(m),
                         },
                     );
                     Some(method)
                 } else {
                     run.node(m, callee)
                 };
+                let mut raised = run.throws(m);
                 let ret = match target {
                     Some(cb) => {
                         let this = run.this_arg(m, this);
@@ -439,15 +443,18 @@ pub(super) fn run_block(
                                 true => m.host_report,
                                 false => m.extent_region(m.calls[call as usize].region),
                             };
+                            raised = thrown;
                             cb_call_spread_in(
                                 m,
                                 call,
                                 cb,
-                                this,
-                                args,
-                                // An effect can describe a prefix only.
-                                ArgList::Unstated,
-                                spread,
+                                CbArgs {
+                                    this,
+                                    args,
+                                    // An effect can describe a prefix only.
+                                    arg_list: ArgList::Unstated,
+                                    spread,
+                                },
                                 thrown,
                                 first_literal,
                             )
@@ -456,6 +463,7 @@ pub(super) fn run_block(
                     None => run.unpassed_returned(m),
                 };
                 run.returned.push(ret);
+                run.raised.push(raised);
             }
             // A store under a key: into the objects of the slot the last
             // step is taken in (`islot(islot(this, signal), reason)`: the
@@ -525,12 +533,11 @@ pub(super) fn run_block(
                 );
                 if let (RealmSlotRoot::Callee, [], RealmSlotStep::Internal(k)) =
                     (dst.root, inner, st)
+                    && k != CALLEE_SELF
                 {
-                    if k != CALLEE_SELF {
-                        let at = run.callee_slot(m, k);
-                        m.edge(value, at);
-                        continue;
-                    }
+                    let at = run.callee_slot(m, k);
+                    m.edge(value, at);
+                    continue;
                 }
                 let base = if inner.is_empty() {
                     run.root(m, dst.root).nodes
@@ -553,7 +560,7 @@ pub(super) fn run_block(
                                 src: value,
                                 site,
                                 shape: 0,
-                                region: m.thrown,
+                                region: run.throws(m),
                             },
                         );
                     }
@@ -594,7 +601,7 @@ pub(super) fn run_block(
                             key,
                             src: value,
                             site,
-                            region: m.thrown,
+                            region: run.throws(m),
                         },
                     );
                 }
@@ -659,12 +666,14 @@ pub(super) fn run_block(
 
 /// The one member of the declared result union `o` a call `c` of realm
 /// function `name` returns, when its arguments fix it: node's fs
-/// readFileSync, readlinkSync and mkdtempSync return a string for an
-/// encoding and a Buffer for none or `"buffer"` (getOptions; `buffer` is
-/// the Buffer encoding). A string literal second argument (a `STRLIT`
-/// source, which never holds another value) other than `"buffer"` picks
-/// the string; no second argument, or `"buffer"`, picks the Buffer. Any
-/// other argument keeps the whole union. node's crypto.randomBytes returns
+/// readFileSync, readlinkSync, realpathSync and mkdtempSync return a string
+/// for an encoding and a Buffer for `"buffer"` (getOptions; `buffer` is the
+/// Buffer encoding). A string literal second argument (a `STRLIT` source,
+/// which never holds another value) other than `"buffer"` picks the string,
+/// `"buffer"` the Buffer. No second argument leaves the default encoding:
+/// readFileSync's is `null`, a Buffer; a path's is `utf8`, a string (node
+/// lib/fs.js; src/node_file.cc ParseEncoding with default UTF8). Any other
+/// argument keeps the whole union. node's crypto.randomBytes returns
 /// its Buffer for one argument and `undefined` for two or more (the callback
 /// form, perry-stdlib random.rs: the dispatcher picks the form by the
 /// argument count), so a call without a spread argument picks by its count.
@@ -674,11 +683,6 @@ pub(super) fn native_exact_result<'o>(
     c: &CallSite,
     o: &'o RealmOperand,
 ) -> &'o RealmOperand {
-    const ENCODED: [&str; 3] = [
-        "node:fs.readFileSync",
-        "node:fs.readlinkSync",
-        "node:fs.mkdtempSync",
-    ];
     let RealmOperand::Union(us) = o else {
         return o;
     };
@@ -692,11 +696,13 @@ pub(super) fn native_exact_result<'o>(
             .find(|u| matches!(u, RealmOperand::Prim(_)) == undefined)
             .unwrap_or(o);
     }
-    if !ENCODED.contains(&name) {
-        return o;
-    }
+    let default_is_string = match name {
+        "node:fs.readFileSync" => false,
+        "node:fs.readlinkSync" | "node:fs.realpathSync" | "node:fs.mkdtempSync" => true,
+        _ => return o,
+    };
     let string = match c.args.get(1) {
-        None => false,
+        None => default_is_string,
         Some(&n) if m.labels[n as usize] == "STRLIT" => {
             let Some(a) = m
                 .str_literals
@@ -757,19 +763,20 @@ pub(crate) fn strkey_set(
         })
     })?;
     for f in entry.effects.iter() {
-        if let RealmEffect::Coerce { slot, protocol: p } = f {
-            if slot.root == arg && slot.steps.is_empty() {
-                let reason = m.reason(&format!("{} coerces its {}", entry.name, slot_text(slot)));
-                let proto = protocol(*p);
-                m.cons(
-                    src,
-                    Cons::Implicit {
-                        reason,
-                        proto,
-                        region: m.thrown,
-                    },
-                );
-            }
+        if let RealmEffect::Coerce { slot, protocol: p } = f
+            && slot.root == arg
+            && slot.steps.is_empty()
+        {
+            let reason = m.reason(&format!("{} coerces its {}", entry.name, slot_text(slot)));
+            let proto = protocol(*p);
+            m.cons(
+                src,
+                Cons::Implicit {
+                    reason,
+                    proto,
+                    region: m.thrown,
+                },
+            );
         }
     }
     let names: Vec<String> = holder
@@ -882,6 +889,7 @@ pub(super) fn slot_text(s: &RealmSlot) -> String {
     for st in s.steps.iter() {
         out = match st {
             RealmSlotStep::Elems => format!("elems({out})"),
+            RealmSlotStep::Got => format!("got({out})"),
             RealmSlotStep::Iterated => format!("iterated({out})"),
             RealmSlotStep::OwnValues => format!("values({out})"),
             RealmSlotStep::StrKey => format!("strkey({out})"),

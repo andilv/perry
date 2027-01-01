@@ -137,25 +137,39 @@ pub(super) unsafe extern "C" fn invoke(
     invoke_for(
         &*(token as usize as *const Frame<'_>),
         None,
+        ImportCall {
+            interface,
+            interface_len,
+            function,
+            function_len,
+            args,
+            args_len,
+        },
+        output,
+    )
+}
+
+/// The import a component calls, and its arguments.
+pub(super) struct ImportCall {
+    pub(super) interface: *const u8,
+    pub(super) interface_len: usize,
+    pub(super) function: *const u8,
+    pub(super) function_len: usize,
+    pub(super) args: *const u8,
+    pub(super) args_len: usize,
+}
+
+pub(super) unsafe fn invoke_for(
+    frame: &Frame<'_>,
+    origin: Option<u64>,
+    ImportCall {
         interface,
         interface_len,
         function,
         function_len,
         args,
         args_len,
-        output,
-    )
-}
-
-pub(super) unsafe fn invoke_for(
-    frame: &Frame<'_>,
-    origin: Option<u64>,
-    interface: *const u8,
-    interface_len: usize,
-    function: *const u8,
-    function_len: usize,
-    args: *const u8,
-    args_len: usize,
+    }: ImportCall,
     output: *mut Buffer,
 ) -> i32 {
     let scope = RuntimeHandleScope::new();
@@ -164,7 +178,7 @@ pub(super) unsafe fn invoke_for(
     let mut pending = false;
     let mut input = Value::Null;
     let mut request = None;
-    let mut roots = Vec::new();
+    let mut roots = crate::gc::RootedSlice::new();
     let mut values = Vec::new();
     let outcome = crate::exception::catch_thrown(|| {
         let interface = std::str::from_utf8(std::slice::from_raw_parts(interface, interface_len))
@@ -257,10 +271,8 @@ pub(super) unsafe fn invoke_for(
             .expect("component value is JSON")
         }
     });
-    if !pending {
-        if let Some(array) = array_pointer(lifetime.get_nanbox_f64()) {
-            crate::array::js_array_set_f64(array, 0, 0.0);
-        }
+    if !pending && let Some(array) = array_pointer(lifetime.get_nanbox_f64()) {
+        crate::array::js_array_set_f64(array, 0, 0.0);
     }
     drop((input, request));
     match outcome {

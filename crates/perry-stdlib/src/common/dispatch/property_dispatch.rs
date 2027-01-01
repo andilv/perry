@@ -14,10 +14,15 @@ static PROP_HTTP_SERVER: Hook<PropertyArm> = Hook::empty();
 static PROP_HTTP_CLIENT: Hook<PropertyArm> = Hook::empty();
 static PROP_FETCH: Hook<PropertyArm> = Hook::empty();
 static PROP_CRYPTO: Hook<PropertyArm> = Hook::empty();
+static PROP_READLINE: Hook<PropertyArm> = Hook::empty();
+
+pub(crate) fn install_readline(arm: PropertyArm) {
+    PROP_READLINE.set(arm);
+}
 
 /// Dispatch a property access on a handle-based object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_handle_property_dispatch(
+pub(crate) unsafe extern "C" fn js_handle_property_dispatch(
     handle: i64,
     property_name_ptr: *const u8,
     property_name_len: usize,
@@ -47,6 +52,13 @@ pub unsafe extern "C" fn js_handle_property_dispatch(
         return v;
     }
 
+    // A Fetch id belongs to no other subsystem, so its own arm goes first.
+    let fetch =
+        usize::try_from(handle).is_ok_and(perry_runtime::value::addr_class::is_fetch_handle_band);
+    if fetch {
+        try_arm!(PROP_FETCH, handle, property_name);
+    }
+
     try_arm!(PROP_TLS, handle, property_name);
 
     try_arm!(PROP_STREAMS, handle, property_name);
@@ -66,31 +78,27 @@ pub unsafe extern "C" fn js_handle_property_dispatch(
 
     try_arm!(PROP_HTTP_CLIENT, handle, property_name);
 
-    try_arm!(PROP_FETCH, handle, property_name);
+    if !fetch {
+        try_arm!(PROP_FETCH, handle, property_name);
+    }
 
     // Issue #848: StringDecoder reads — state getters `lastNeed` /
-    // `lastTotal` / `lastChar`, the canonical `encoding` property,
-    // and the method-as-value reads `write` /
+    // `lastTotal` / `lastChar` and the method-as-value reads `write` /
     // `end` (the latter return a bound-method closure so
     // `typeof dec.write === "function"` and `const w = dec.write; w(buf)`
     // both work; see `dispatch_string_decoder_property`). Same disjoint-
     // property gate as the method-dispatch arm above.
     if matches!(
         property_name,
-        "lastNeed"
-            | "lastTotal"
-            | "lastChar"
-            | "encoding"
-            | "constructor"
-            | "write"
-            | "end"
-            | "text"
+        "lastNeed" | "lastTotal" | "lastChar" | "constructor" | "write" | "end" | "text"
     ) && crate::string_decoder::is_string_decoder_handle(handle)
     {
         return crate::string_decoder::dispatch_string_decoder_property(handle, property_name);
     }
 
     try_arm!(PROP_CRYPTO, handle, property_name);
+
+    try_arm!(PROP_READLINE, handle, property_name);
 
     // Unknown handle type - return undefined
     f64::from_bits(0x7FFC_0000_0000_0001)
@@ -136,6 +144,9 @@ unsafe fn prop_http_agent(handle: i64, property_name: &str) -> Option<f64> {
             property_name,
             "createConnection"
                 | "createSocket"
+                | "addRequest"
+                | "removeSocket"
+                | "options"
                 | "keepSocketAlive"
                 | "reuseSocket"
                 | "getName"
@@ -144,6 +155,7 @@ unsafe fn prop_http_agent(handle: i64, property_name: &str) -> Option<f64> {
                 | "maxFreeSockets"
                 | "maxTotalSockets"
                 | "totalSocketCount"
+                | "scheduling"
                 | "keepAliveMsecs"
                 | "agentKeepAliveTimeoutBuffer"
                 | "keepAlive"
@@ -154,10 +166,26 @@ unsafe fn prop_http_agent(handle: i64, property_name: &str) -> Option<f64> {
                 | "freeSockets"
                 | "requests"
                 | "_sessionCache"
-        ) && unsafe { js_ext_http_agent_is_handle(handle) } != 0
+                | "maxCachedSessions"
+                | "on"
+                | "once"
+                | "addListener"
+                | "prependListener"
+                | "prependOnceListener"
+                | "emit"
+                | "removeListener"
+                | "off"
+                | "removeAllListeners"
+                | "setMaxListeners"
+                | "getMaxListeners"
+                | "listeners"
+                | "rawListeners"
+                | "listenerCount"
+                | "eventNames"
+        ) && unsafe { crate::common::wrapper_imports::js_ext_http_agent_is_handle(handle) } != 0
         {
             return Some(unsafe {
-                js_ext_http_agent_dispatch_property(
+                crate::common::wrapper_imports::js_ext_http_agent_dispatch_property(
                     handle,
                     property_name.as_ptr(),
                     property_name.len(),
@@ -201,10 +229,10 @@ unsafe fn prop_http_server(handle: i64, property_name: &str) -> Option<f64> {
                 | "timeout"
                 | "maxHeadersCount"
                 | "maxRequestsPerSocket"
-        ) && unsafe { js_ext_http_server_is_handle(handle) } != 0
+        ) && unsafe { crate::common::wrapper_imports::js_ext_http_server_is_handle(handle) } != 0
         {
             return Some(unsafe {
-                js_ext_http_server_dispatch_property(
+                crate::common::wrapper_imports::js_ext_http_server_dispatch_property(
                     handle,
                     property_name.as_ptr(),
                     property_name.len(),
@@ -216,7 +244,6 @@ unsafe fn prop_http_server(handle: i64, property_name: &str) -> Option<f64> {
             property_name,
             "method"
                 | "url"
-                | "rawBody"
                 | "httpVersion"
                 | "httpVersionMajor"
                 | "httpVersionMinor"
@@ -243,10 +270,12 @@ unsafe fn prop_http_server(handle: i64, property_name: &str) -> Option<f64> {
                 | "destroy"
                 | "read"
                 | "constructor"
-        ) && unsafe { js_ext_http_incoming_message_is_handle(handle) } != 0
+        ) && unsafe {
+            crate::common::wrapper_imports::js_ext_http_incoming_message_is_handle(handle)
+        } != 0
         {
             return Some(unsafe {
-                js_ext_http_incoming_message_dispatch_property(
+                crate::common::wrapper_imports::js_ext_http_incoming_message_dispatch_property(
                     handle,
                     property_name.as_ptr(),
                     property_name.len(),
@@ -298,83 +327,12 @@ unsafe fn prop_http_server(handle: i64, property_name: &str) -> Option<f64> {
                 | "on"
                 | "addListener"
                 | "constructor"
-        ) && unsafe { js_ext_http_server_response_is_handle(handle) } != 0
+        ) && unsafe {
+            crate::common::wrapper_imports::js_ext_http_server_response_is_handle(handle)
+        } != 0
         {
             return Some(unsafe {
-                js_ext_http_server_response_dispatch_property(
-                    handle,
-                    property_name.as_ptr(),
-                    property_name.len(),
-                )
-            });
-        }
-
-        if matches!(
-            property_name,
-            "request"
-                | "on"
-                | "addListener"
-                | "close"
-                | "destroy"
-                | "ref"
-                | "unref"
-                | "setTimeout"
-                | "setLocalWindowSize"
-                | "ping"
-                | "settings"
-                | "goaway"
-                | "type"
-                | "encrypted"
-                | "connecting"
-                | "closed"
-                | "destroyed"
-                | "alpnProtocol"
-                | "pendingSettingsAck"
-                | "localSettings"
-                | "remoteSettings"
-                | "state"
-                | "socket"
-        ) && unsafe { js_ext_http2_session_is_handle(handle) } != 0
-        {
-            return Some(unsafe {
-                js_ext_http2_session_dispatch_property(
-                    handle,
-                    property_name.as_ptr(),
-                    property_name.len(),
-                )
-            });
-        }
-
-        if matches!(
-            property_name,
-            "on" | "addListener"
-                | "setEncoding"
-                | "respond"
-                | "end"
-                | "close"
-                | "setTimeout"
-                | "priority"
-                | "additionalHeaders"
-                | "pushStream"
-                | "respondWithFD"
-                | "respondWithFile"
-                | "sendTrailers"
-                | "id"
-                | "pending"
-                | "closed"
-                | "destroyed"
-                | "aborted"
-                | "rstCode"
-                | "headersSent"
-                | "sentHeaders"
-                | "session"
-                | "state"
-                | "bufferSize"
-                | "endAfterHeaders"
-        ) && unsafe { js_ext_http2_stream_is_handle(handle) } != 0
-        {
-            return Some(unsafe {
-                js_ext_http2_stream_dispatch_property(
+                crate::common::wrapper_imports::js_ext_http_server_response_dispatch_property(
                     handle,
                     property_name.as_ptr(),
                     property_name.len(),
@@ -563,6 +521,3 @@ pub(super) fn install_fetch() {
 pub(super) fn install_crypto() {
     PROP_CRYPTO.set(prop_crypto);
 }
-
-#[allow(unused_imports)]
-use crate::common::wrapper_imports::*;

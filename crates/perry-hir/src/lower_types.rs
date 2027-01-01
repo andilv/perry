@@ -270,10 +270,10 @@ fn url_encoding_constructor_brand(ctx: &LoweringContext, callee: &ast::Expr) -> 
             if let Some(ty) = class_type(name) {
                 return Some(ty);
             }
-            if let Some(resolved) = ctx.resolve_class_alias(name) {
-                if let Some(ty) = class_type(&resolved) {
-                    return Some(ty);
-                }
+            if let Some(resolved) = ctx.resolve_class_alias(name)
+                && let Some(ty) = class_type(&resolved)
+            {
+                return Some(ty);
             }
             ctx.lookup_native_module(name)
                 .and_then(|(module_name, method_name)| {
@@ -291,10 +291,10 @@ fn url_encoding_constructor_brand(ctx: &LoweringContext, callee: &ast::Expr) -> 
             if obj_name == "globalThis" && ctx.lookup_local("globalThis").is_none() {
                 return class_type(prop_name);
             }
-            if let Some(module_name) = ctx.lookup_builtin_module_alias(obj_name) {
-                if let Some(ty) = module_constructor_type(module_name, Some(prop_name)) {
-                    return Some(ty);
-                }
+            if let Some(module_name) = ctx.lookup_builtin_module_alias(obj_name)
+                && let Some(ty) = module_constructor_type(module_name, Some(prop_name))
+            {
+                return Some(ty);
             }
             if let Some((module_name, None)) = ctx.lookup_native_module(obj_name) {
                 return module_constructor_type(module_name, Some(prop_name));
@@ -581,11 +581,7 @@ fn infer_type_from_expr_inner(expr: &ast::Expr, ctx: &LoweringContext) -> Type {
         ast::Expr::Cond(cond) => {
             let cons = infer_type_from_expr(&cond.cons, ctx);
             let alt = infer_type_from_expr(&cond.alt, ctx);
-            if cons == alt {
-                cons
-            } else {
-                Type::Any
-            }
+            if cons == alt { cons } else { Type::Any }
         }
 
         // Parenthesized expression
@@ -643,12 +639,11 @@ fn infer_type_from_expr_inner(expr: &ast::Expr, ctx: &LoweringContext) -> Type {
                 // `_ => Type::Any` catch-all below), so `m`'s for-of fell
                 // off the Map fast path and produced 0 iterations + raw
                 // pointer-bits keys.
-                if matches!(member.obj.as_ref(), ast::Expr::This(_)) {
-                    if let Some(class_name) = &ctx.current_class {
-                        if let Some(ty) = ctx.lookup_class_field_type(class_name, prop_name) {
-                            return ty.clone();
-                        }
-                    }
+                if matches!(member.obj.as_ref(), ast::Expr::This(_))
+                    && let Some(class_name) = &ctx.current_class
+                    && let Some(ty) = ctx.lookup_class_field_type(class_name, prop_name)
+                {
+                    return ty.clone();
                 }
                 let obj_ty = infer_type_from_expr(&member.obj, ctx);
                 match (&obj_ty, prop_name) {
@@ -677,6 +672,10 @@ fn infer_type_from_expr_inner(expr: &ast::Expr, ctx: &LoweringContext) -> Type {
         // Unshadowed `new Map`, unlike the others, reads the live global
         // constructor and has no reliable instance-brand proof (#11869).
         ast::Expr::New(new_expr) => {
+            // A constructor the program replaces may construct any object.
+            if crate::lower::constructs_written_global(ctx, new_expr) {
+                return Type::Any;
+            }
             if let Some(ty) = url_encoding_constructor_type(ctx, new_expr.callee.as_ref()) {
                 return ty;
             }
@@ -819,7 +818,9 @@ fn infer_type_from_expr_inner(expr: &ast::Expr, ctx: &LoweringContext) -> Type {
                     // user classes. Typing them `Named` sends property reads
                     // down the native-class path; leave them `Any` so reads
                     // route through handle dispatch, matching createECDH().
-                    "X509Certificate" | "DiffieHellman" | "DiffieHellmanGroup" => Type::Any,
+                    "X509Certificate" => Type::Any,
+                    _ if ctx.crypto_handle_constructor(&name).is_some() => Type::Any,
+                    _ if ctx.constructed_through_export(&name).is_some() => Type::Any,
                     _ => Type::Named(name),
                 }
             } else {
@@ -1197,7 +1198,7 @@ fn ident_has_known_static_method_return(
     ) {
         return true;
     }
-    if name != "Uint8Array" && crate::ir::typed_array_kind_for_name(name).is_some() {
+    if crate::ir::typed_array_kind_for_name(name).is_some() {
         return matches!(method_name, "from" | "of");
     }
     if ctx.lookup_builtin_module_alias(name).is_some()
@@ -1372,10 +1373,10 @@ fn method_return_may_depend_on_receiver_type(
     if known_receiver_method_name(method_name) {
         return true;
     }
-    if let ast::Expr::Ident(ident) = receiver {
-        if ident_has_known_static_method_return(ctx, ident.sym.as_ref(), method_name) {
-            return true;
-        }
+    if let ast::Expr::Ident(ident) = receiver
+        && ident_has_known_static_method_return(ctx, ident.sym.as_ref(), method_name)
+    {
+        return true;
     }
     expr_may_have_typed_receiver(receiver, ctx)
 }
@@ -1444,43 +1445,43 @@ pub(crate) fn infer_call_return_type(callee: &ast::Expr, ctx: &LoweringContext) 
                 {
                     return Type::Named("Readable".to_string());
                 }
-                if method_name == "open" {
-                    if let ast::Expr::Ident(obj) = member.obj.as_ref() {
-                        let namespace_is_fs_promises = matches!(
-                            ctx.lookup_native_module(obj.sym.as_ref()),
-                            Some((module, None)) if is_fs_promises_module(module)
-                        ) || ctx
-                            .lookup_builtin_module_alias(obj.sym.as_ref())
-                            .is_some_and(is_fs_promises_module);
-                        if namespace_is_fs_promises {
-                            return Type::Promise(Box::new(filehandle_type()));
-                        }
+                if method_name == "open"
+                    && let ast::Expr::Ident(obj) = member.obj.as_ref()
+                {
+                    let namespace_is_fs_promises = matches!(
+                        ctx.lookup_native_module(obj.sym.as_ref()),
+                        Some((module, None)) if is_fs_promises_module(module)
+                    ) || ctx
+                        .lookup_builtin_module_alias(obj.sym.as_ref())
+                        .is_some_and(is_fs_promises_module);
+                    if namespace_is_fs_promises {
+                        return Type::Promise(Box::new(filehandle_type()));
                     }
                 }
-                if method_name == "opendir" {
-                    if let ast::Expr::Ident(obj) = member.obj.as_ref() {
-                        let namespace_is_fs_promises = matches!(
-                            ctx.lookup_native_module(obj.sym.as_ref()),
-                            Some((module, None)) if is_fs_promises_module(module)
-                        ) || ctx
-                            .lookup_builtin_module_alias(obj.sym.as_ref())
-                            .is_some_and(is_fs_promises_module);
-                        if namespace_is_fs_promises {
-                            return Type::Promise(Box::new(dir_type()));
-                        }
+                if method_name == "opendir"
+                    && let ast::Expr::Ident(obj) = member.obj.as_ref()
+                {
+                    let namespace_is_fs_promises = matches!(
+                        ctx.lookup_native_module(obj.sym.as_ref()),
+                        Some((module, None)) if is_fs_promises_module(module)
+                    ) || ctx
+                        .lookup_builtin_module_alias(obj.sym.as_ref())
+                        .is_some_and(is_fs_promises_module);
+                    if namespace_is_fs_promises {
+                        return Type::Promise(Box::new(dir_type()));
                     }
                 }
-                if method_name == "opendirSync" {
-                    if let ast::Expr::Ident(obj) = member.obj.as_ref() {
-                        let namespace_is_fs = matches!(
-                            ctx.lookup_native_module(obj.sym.as_ref()),
-                            Some((module, None)) if is_fs_module(module)
-                        ) || ctx
-                            .lookup_builtin_module_alias(obj.sym.as_ref())
-                            .is_some_and(is_fs_module);
-                        if namespace_is_fs {
-                            return dir_type();
-                        }
+                if method_name == "opendirSync"
+                    && let ast::Expr::Ident(obj) = member.obj.as_ref()
+                {
+                    let namespace_is_fs = matches!(
+                        ctx.lookup_native_module(obj.sym.as_ref()),
+                        Some((module, None)) if is_fs_module(module)
+                    ) || ctx
+                        .lookup_builtin_module_alias(obj.sym.as_ref())
+                        .is_some_and(is_fs_module);
+                    if namespace_is_fs {
+                        return dir_type();
                     }
                 }
                 if method_name == "toString" {
@@ -1699,9 +1700,7 @@ pub(crate) fn infer_call_return_type(callee: &ast::Expr, ctx: &LoweringContext) 
                     // local refines `arr[i]` / `arr.length` onto the typed-array
                     // fast path (like the `new TypedArray(...)` form), instead of
                     // the generic `Any` index path which reads raw f64 garbage.
-                    // Uint8Array stays a Buffer (handled above).
-                    if obj_name != "Uint8Array"
-                        && crate::ir::typed_array_kind_for_name(obj_name).is_some()
+                    if crate::ir::typed_array_kind_for_name(obj_name).is_some()
                         && matches!(method_name, "from" | "of")
                     {
                         return Type::Named(obj_name.to_string());

@@ -1,6 +1,6 @@
 //! Entry outlining must preserve module export bindings.
 use super::*;
-use perry_codegen::codegen::entry_outline::{outline_entry_module, OutlineOutcome};
+use perry_codegen::codegen::entry_outline::{OutlineOutcome, outline_entry_module};
 use perry_hir::{Module, Stmt};
 use perry_wpfacts::{FactsConfig, Verdict};
 
@@ -13,12 +13,7 @@ fn cjs(path: &str, source: &str) -> String {
     super::super::cjs_wrap::wrap_commonjs_with_addon_paths(
         source,
         Path::new(path),
-        None,
-        false,
-        None,
-        None,
-        None,
-        false,
+        crate::commands::compile::cjs_wrap::WrapOptions::default(),
         &mut Vec::new(),
         None,
     )
@@ -55,7 +50,7 @@ ts = v; if (typeof module !== "undefined" && module.exports) module.exports = v;
     } else {
         "import ts from './x.cjs'; console.log(ts.make().answer);".into()
     };
-    let mut modules = BTreeMap::from([
+    let mut modules = perry_hir::ModuleMap::from([
         (
             PathBuf::from("/fixture/x.cjs"),
             lower("/fixture/x.cjs", &cjs("/fixture/x.cjs", &body)),
@@ -132,10 +127,12 @@ ts = v; if (typeof module !== "undefined" && module.exports) module.exports = v;
         );
     }
     // Analysis cannot mutate emitted functions, calls or site coordinates.
-    assert!(!modules[Path::new("/fixture/x.cjs")]
-        .init
-        .iter()
-        .any(|s| matches!(s, Stmt::Let {name, ..} if name == "_cjs")));
+    assert!(
+        !modules[Path::new("/fixture/x.cjs")]
+            .init
+            .iter()
+            .any(|s| matches!(s, Stmt::Let {name, ..} if name == "_cjs"))
+    );
 }
 
 #[test]
@@ -158,15 +155,17 @@ fn facts_input_preserves_an_outlined_factory_scope() {
         outline_entry_module(&mut module),
         OutlineOutcome::Outlined { .. }
     ));
-    let modules = BTreeMap::from([(PathBuf::from("/fixture/factory.js"), module)]);
+    let modules = perry_hir::ModuleMap::from([(PathBuf::from("/fixture/factory.js"), module)]);
     let inputs = facts_inputs(&modules);
     assert!(
         matches!(inputs[0].1, std::borrow::Cow::Borrowed(_)),
         "a chunk called inside a factory belongs to the factory, not module scope"
     );
-    assert!(!inputs[0]
-        .1
-        .init
-        .iter()
-        .any(|s| matches!(s,Stmt::Let{name,..} if name=="item1099")));
+    assert!(
+        !inputs[0]
+            .1
+            .init
+            .iter()
+            .any(|s| matches!(s,Stmt::Let{name,..} if name=="item1099"))
+    );
 }

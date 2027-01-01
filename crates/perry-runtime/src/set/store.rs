@@ -22,6 +22,7 @@ const _: () = {
 };
 
 pub(super) unsafe fn alloc_store(capacity: usize) -> *mut SetStore {
+    crate::collection_hook_slots::set_is_born();
     alloc_store_in::<false>(capacity)
 }
 
@@ -65,23 +66,6 @@ pub(super) unsafe fn alloc_store_in<const OLD: bool>(capacity: usize) -> *mut Se
     );
     ptr::write_bytes(elements, 0, capacity);
     store
-}
-
-/// Move hook: the copy owns the native index now. Its elements alias points
-/// at its own inline payload, and the abandoned original holds no buffer a
-/// later sweep or exit walk could release a second time. The forwarding word
-/// covers payload bytes 0..8 only (the reserved receiver word).
-pub(crate) unsafe fn owned_store_moved_for_gc(old_user: usize, new_user: usize) {
-    if old_user == new_user {
-        return;
-    }
-    let new = new_user as *mut SetStore;
-    if !(*new).elements.is_null() {
-        (*new).elements = (new_user + std::mem::size_of::<SetStore>()) as *mut f64;
-    }
-    // GC_STORE_AUDIT(POINTER_FREE): ownership moved to the copy.
-    (*(old_user as *mut SetStore)).elements = ptr::null_mut();
-    crate::arena::note_owned_store_copied(new_user);
 }
 
 /// The header's elements alias names its store's inline payload; refreshed by

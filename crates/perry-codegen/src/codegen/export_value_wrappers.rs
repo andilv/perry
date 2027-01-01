@@ -12,7 +12,7 @@ use perry_hir::Module as HirModule;
 
 use crate::module::LlModule;
 use crate::strings::StringPool;
-use crate::types::{LlvmType, DOUBLE, I64};
+use crate::types::{DOUBLE, I64, LlvmType};
 
 use super::helpers::{function_body_returns_generator_object, scoped_fn_name};
 
@@ -65,7 +65,7 @@ pub(super) fn emit_export_value_wrappers(c: ExportValueWrapperCtx<'_>) {
         let Some((source, imported)) = native_origin else {
             continue;
         };
-        let getter_name = crate::symbol_names::function(&module_prefix, &exported);
+        let getter_name = crate::symbol_names::function(module_prefix, exported);
         if llmod.has_function(&getter_name) {
             continue;
         }
@@ -170,7 +170,7 @@ pub(super) fn emit_export_value_wrappers(c: ExportValueWrapperCtx<'_>) {
                 continue;
             };
             let target_wrap = format!("__perry_wrap_{}", target_name);
-            let alias_wrap = crate::symbol_names::function_wrapper(&module_prefix, &exported_name);
+            let alias_wrap = crate::symbol_names::function_wrapper(module_prefix, exported_name);
             if alias_wrap == target_wrap
                 || llmod.has_function(&alias_wrap)
                 || !emitted_aliases.insert(alias_wrap.clone())
@@ -240,7 +240,7 @@ pub(super) fn emit_export_value_wrappers(c: ExportValueWrapperCtx<'_>) {
             if local == exported {
                 continue;
             }
-            let exported_wrap = crate::symbol_names::function_wrapper(&module_prefix, &exported);
+            let exported_wrap = crate::symbol_names::function_wrapper(module_prefix, exported);
             // Skip if a wrapper with this exact name already exists — the
             // regular wrapper loop above may have produced it when the
             // *local* HIR name happens to sanitize to the same symbol.
@@ -306,8 +306,8 @@ pub(super) fn emit_export_value_wrappers(c: ExportValueWrapperCtx<'_>) {
             // getter name. Forward that name to the public getter when this is
             // not a real function alias.
             if local != exported && !func_by_local_name.contains_key(local.as_str()) {
-                let local_target = crate::symbol_names::function(&module_prefix, &local);
-                let exported_target = crate::symbol_names::function(&module_prefix, &exported);
+                let local_target = crate::symbol_names::function(module_prefix, local);
+                let exported_target = crate::symbol_names::function(module_prefix, exported);
                 if local_target != exported_target
                     && !llmod.has_function(&local_target)
                     && llmod.has_function(&exported_target)
@@ -345,8 +345,7 @@ pub(super) fn emit_export_value_wrappers(c: ExportValueWrapperCtx<'_>) {
             // emit a forwarding wrapper to that function's body (mirrors
             // the `local != exported` branch at L2792 above).
             if local == exported && !func_by_local_name.contains_key(local.as_str()) {
-                let exported_wrap =
-                    crate::symbol_names::function_wrapper(&module_prefix, &exported);
+                let exported_wrap = crate::symbol_names::function_wrapper(module_prefix, exported);
                 if !llmod.has_function(&exported_wrap)
                     && emitted_aliases.insert(exported_wrap.clone())
                 {
@@ -410,7 +409,7 @@ fn call_function_body(
         call_args.push((I64, crate::expr::body_call::JS_BODY_THIS));
         receiver_body = crate::expr::body_call::receiver_body_name(target);
         receiver_body.as_str()
-    } else if super::arguments::reads_only_argument_count(&f.params, &f.body) {
+    } else if super::arguments::argument_slot(&f.params, &f.body).is_some() {
         receiver_body = super::arguments::arguments_length_method_name(target);
         receiver_body.as_str()
     } else {
@@ -420,10 +419,11 @@ fn call_function_body(
     blk.call(DOUBLE, callee, &call_args)
 }
 
-/// R-ARGC: a value wrapper forwards its slots as they are, so it takes the
-/// count exactly when its function's body does; its generic entry passes it.
+/// R-ARGC, R-ARGV: a value wrapper forwards its slots as they are, so its
+/// trailing slot is what its function's body takes; its generic entry passes it.
 fn note_wrapper_abi(llmod: &crate::module::LlModule, wrapper: &str, f: &perry_hir::Function) {
-    if super::arguments::reads_only_argument_count(&f.params, &f.body) {
-        llmod.note_fn_info(wrapper, |info| info.argument_count = true);
+    let slot = super::arguments::argument_slot(&f.params, &f.body);
+    if slot.is_some() {
+        llmod.note_fn_info(wrapper, |info| info.argument_slot = slot);
     }
 }

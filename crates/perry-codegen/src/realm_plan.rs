@@ -299,14 +299,13 @@ pub fn cell_symbol(name: &str) -> String {
     if name == "%Global%" {
         return "perry_realm_global".into();
     }
-    if let Some(owner) = name.strip_suffix(".prototype") {
-        if !owner.is_empty()
-            && owner
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        {
-            return format!("perry_realm_{owner}_prototype");
-        }
+    if let Some(owner) = name.strip_suffix(".prototype")
+        && !owner.is_empty()
+        && owner
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return format!("perry_realm_{owner}_prototype");
     }
     format!(
         "perry_realm_cell_{}",
@@ -331,22 +330,29 @@ mod tests {
         assert!(!reach.is_full());
         let plan = RealmPlan::from_reach(&reach).unwrap();
         assert!(plan.cells.contains_key("Array.prototype"));
-        assert_eq!(plan.cells["Array"].info_symbol.as_deref(), Some(
-            "perry_fn_info_perry-runtime::crate::object::global_this::builtin_thunks::global_this_array_thunk::1::with_rest(0 );"
-        ));
+        assert_eq!(
+            plan.cells["Array"].info_symbol.as_deref(),
+            Some(
+                "perry_fn_info_perry-runtime::crate::object::global_this::builtin_thunks::global_this_array_thunk::1::with_rest(0 );"
+            )
+        );
         assert!(!plan.cells.contains_key("Map"));
         for name in plan.cells.keys().filter(|name| *name != "%Global%") {
             assert!(reach.names.contains(name), "unreached cell {name}");
         }
         let global = &plan.cells["%Global%"];
-        assert!(global
-            .properties
-            .iter()
-            .any(|property| property.key == "Array"));
-        assert!(!global
-            .properties
-            .iter()
-            .any(|property| property.key == "Map"));
+        assert!(
+            global
+                .properties
+                .iter()
+                .any(|property| property.key == "Array")
+        );
+        assert!(
+            !global
+                .properties
+                .iter()
+                .any(|property| property.key == "Map")
+        );
         assert!(plan.symbols.contains("@@iterator"));
     }
 
@@ -398,23 +404,26 @@ mod tests {
         // A string literal reaches String, whose declared matching births
         // include RegExp. Hello therefore correctly includes these layouts.
         for layout in ["REGEX_EXEC_NAMED", "REGEX_EXEC_INDICES_NAMED"] {
-            assert!(hello
-                .runtime_layouts
-                .contains_key(&format!("%Layout:{layout}%")));
+            assert!(
+                hello
+                    .runtime_layouts
+                    .contains_key(&format!("%Layout:{layout}%"))
+            );
         }
         let core = RealmPlan::from_reach(&reach("1 + 2;")).unwrap();
         // The global object is born on its layout in every program.
         assert!(core.runtime_layouts.contains_key("%Layout:GLOBAL_OBJECT%"));
-        assert!(!core
-            .runtime_layouts
-            .contains_key("%Layout:REGEX_EXEC_NAMED%"));
+        assert!(
+            !core
+                .runtime_layouts
+                .contains_key("%Layout:REGEX_EXEC_NAMED%")
+        );
         for layout in [
             "URL_COMPONENTS",
             "TIMEOUT",
             "IMMEDIATE",
             "SPAWN_SYNC_RESULT",
             "PARSE_ARGS_RESULT",
-            "SQLITE_COLUMN_METADATA",
             "RECORD_F473_0",
         ] {
             assert!(
@@ -442,9 +451,10 @@ mod tests {
         assert!(!timer.runtime_layouts.contains_key("%Layout:IMMEDIATE%"));
         let url = RealmPlan::from_reach(&reach("new URL('https://example.com');")).unwrap();
         assert!(url.runtime_layouts.contains_key("%Layout:URL_COMPONENTS%"));
-        assert!(url
-            .runtime_layouts
-            .contains_key("%Layout:URL_SEARCH_PARAMS%"));
+        assert!(
+            url.runtime_layouts
+                .contains_key("%Layout:URL_SEARCH_PARAMS%")
+        );
     }
 
     #[test]
@@ -461,12 +471,14 @@ mod tests {
             };
             assert!(plan.atoms.contains(text), "unemitted Set string {text}");
         }
-        assert!(plan.cells["process.allowedNodeEnvironmentFlags"]
-            .storage
-            .as_ref()
-            .unwrap()
-            .values()
-            .is_empty());
+        assert!(
+            plan.cells["process.allowedNodeEnvironmentFlags"]
+                .storage
+                .as_ref()
+                .unwrap()
+                .values()
+                .is_empty()
+        );
         assert_eq!(
             plan.cells["process.allowedNodeEnvironmentFlags"]
                 .storage
@@ -483,10 +495,12 @@ mod tests {
         assert!(!reach.is_full());
         let plan = RealmPlan::from_reach(&reach).unwrap();
         assert!(plan.cells.contains_key("Map"));
-        assert!(plan.cells["%Global%"]
-            .properties
-            .iter()
-            .any(|property| property.key == "Map"));
+        assert!(
+            plan.cells["%Global%"]
+                .properties
+                .iter()
+                .any(|property| property.key == "Map")
+        );
     }
 
     #[test]
@@ -505,10 +519,12 @@ mod tests {
                     declaration.properties[0].value,
                     Some(RealmValue::String(module.clone()))
                 );
-                assert!(!declaration
-                    .own_key_order
-                    .iter()
-                    .any(|key| key == "__module__"));
+                assert!(
+                    !declaration
+                        .own_key_order
+                        .iter()
+                        .any(|key| key == "__module__")
+                );
             }
             assert_eq!(
                 declaration
@@ -652,14 +668,17 @@ mod tests {
         let plan = RealmPlan::from_reach(&reach).unwrap();
         assert!(plan.cells.contains_key("process"));
         for name in ["RECORD_Q435_0", "RECORD_Q439_0", "RECORD_Q440_0"] {
-            assert!(plan
-                .runtime_layouts
-                .contains_key(&format!("%Layout:{name}%")));
+            assert!(
+                plan.runtime_layouts
+                    .contains_key(&format!("%Layout:{name}%"))
+            );
         }
         for name in ["RECORD_F427_0", "RECORD_F429_0"] {
-            assert!(!plan
-                .runtime_layouts
-                .contains_key(&format!("%Layout:{name}%")));
+            assert!(
+                !plan
+                    .runtime_layouts
+                    .contains_key(&format!("%Layout:{name}%"))
+            );
         }
     }
 
@@ -673,12 +692,47 @@ mod tests {
         assert!(!global.is_full());
         assert!(global.names.contains("node:worker_threads.Worker"));
         let plan = RealmPlan::from_reach(&global).unwrap();
-        assert!(plan
-            .runtime_layouts
-            .contains_key("%Layout:NATIVE_CTOR_EVENT_EMITTER%"));
+        assert!(
+            plan.runtime_layouts
+                .contains_key("%Layout:NATIVE_CTOR_EVENT_EMITTER%")
+        );
         // A program class named Worker is not the builtin.
         let local = reach("class Worker {} new Worker();");
         assert!(!local.names.contains("node:worker_threads.Worker"));
+    }
+
+    #[test]
+    fn bun_path_to_file_url_reaches_the_url_layout() {
+        let has_url = |source: &str| {
+            let reach = reach(source);
+            assert!(!reach.is_full(), "{source}");
+            RealmPlan::from_reach(&reach)
+                .unwrap()
+                .runtime_layouts
+                .contains_key("%Layout:URL_COMPONENTS%")
+        };
+        for source in [
+            "import * as bun from 'bun'; bun.pathToFileURL('/tmp/x');",
+            "import bun from 'bun'; bun.pathToFileURL('/tmp/x');",
+            "import { pathToFileURL } from 'bun'; pathToFileURL('/tmp/x');",
+            "import { pathToFileURL as url } from 'bun'; url('/tmp/x');",
+            "export { pathToFileURL } from 'bun';",
+            "export * from 'bun';",
+            "Bun.pathToFileURL('/tmp/x');",
+            "Bun['pathToFileURL']('/tmp/x');",
+            "const { pathToFileURL } = Bun; pathToFileURL('/tmp/x');",
+            "const o = { Bun }; o.Bun.pathToFileURL('/tmp/x');",
+            "(await import('bun')).pathToFileURL('/tmp/x');",
+        ] {
+            assert!(has_url(source), "{source}");
+        }
+        for source in [
+            "Bun.fileURLToPath('file:///tmp/x');",
+            "import { fileURLToPath } from 'bun'; fileURLToPath('file:///tmp/x');",
+            "import type { pathToFileURL } from 'bun';",
+        ] {
+            assert!(!has_url(source), "{source}");
+        }
     }
 
     #[test]
@@ -690,6 +744,10 @@ mod tests {
             "Bun.serve({ port: 0, fetch: () => new Response('ok') });",
             "import { serve } from 'bun'; serve({ port: 0, fetch: () => new Response('ok') });",
             "const B = Bun; B.serve({ port: 0, fetch: () => new Response('ok') });",
+            "const o = { Bun }; o.Bun.serve({ port: 0, fetch: () => new Response('ok') });",
+            "import('bun').then((m) => m.serve({ port: 0, fetch: () => new Response('ok') }));",
+            "export { serve } from 'bun';",
+            "export * from 'bun';",
         ] {
             let reach = reach(source);
             assert!(!reach.is_full(), "{source}");
@@ -723,6 +781,61 @@ mod tests {
     }
 
     #[test]
+    fn get_system_error_map_reaches_the_prototype_of_its_map() {
+        // The Map comes from the runtime: the program need not name `Map`.
+        for source in [
+            "import { getSystemErrorMap } from 'node:util'; getSystemErrorMap().toString();",
+            "import { getSystemErrorMap as f } from 'util'; f().toString();",
+            "import * as util from 'node:util'; util.getSystemErrorMap().toString();",
+            "import util from 'node:util'; util.getSystemErrorMap().toString();",
+        ] {
+            let plan = RealmPlan::from_reach(&reach(source)).unwrap();
+            assert!(
+                plan.runtime_layouts.contains_key("%Layout:MAP_PROTOTYPE%"),
+                "{source}"
+            );
+        }
+        let plan = RealmPlan::from_reach(&reach("console.log('hi');")).unwrap();
+        assert!(!plan.runtime_layouts.contains_key("%Layout:MAP_PROTOTYPE%"));
+    }
+
+    #[test]
+    fn servers_and_histograms_reach_the_prototype_of_their_collection() {
+        // `uniqueHeaders` of a server is a Set, `percentiles` a Map.
+        for (source, layout) in [
+            (
+                "import { createServer } from 'node:http'; createServer({});",
+                "SET",
+            ),
+            ("import http from 'http'; new http.Server({});", "SET"),
+            (
+                "import * as https from 'node:https'; https.createServer({});",
+                "SET",
+            ),
+            (
+                "import { Server } from 'node:https'; new Server({});",
+                "SET",
+            ),
+            (
+                "import { createHistogram } from 'node:perf_hooks'; createHistogram();",
+                "MAP",
+            ),
+            (
+                "import * as perf from 'node:perf_hooks'; perf.monitorEventLoopDelay();",
+                "MAP",
+            ),
+        ] {
+            let plan = RealmPlan::from_reach(&reach(source)).unwrap();
+            let layout = format!("%Layout:{layout}_PROTOTYPE%");
+            assert!(plan.runtime_layouts.contains_key(&layout), "{source}");
+        }
+        let plan = RealmPlan::from_reach(&reach("console.log('hi');")).unwrap();
+        for layout in ["%Layout:MAP_PROTOTYPE%", "%Layout:SET_PROTOTYPE%"] {
+            assert!(!plan.runtime_layouts.contains_key(layout));
+        }
+    }
+
+    #[test]
     fn a_filehandle_reaches_the_streams_its_methods_mint() {
         // FileHandle.createReadStream/createWriteStream mint fs.ReadStream and
         // fs.WriteStream, whose constructor chains end at EventEmitter.
@@ -740,6 +853,26 @@ mod tests {
                     .contains_key(&format!("%Layout:{layout}%")),
                 "missing {layout}"
             );
+        }
+    }
+
+    #[test]
+    fn a_vm_context_reaches_the_collections_its_global_births() {
+        // A context's own global births every builtin family. Map and Set fill
+        // their declared layouts, so the program has to define them.
+        for source in [
+            "import { createContext } from 'node:vm'; createContext({});",
+            "import vm from 'node:vm'; vm.runInNewContext('1');",
+            "import { Script } from 'node:vm'; new Script('1').runInNewContext();",
+        ] {
+            let plan = RealmPlan::from_reach(&reach(source)).unwrap();
+            for layout in ["MAP_PROTOTYPE", "SET_PROTOTYPE"] {
+                assert!(
+                    plan.runtime_layouts
+                        .contains_key(&format!("%Layout:{layout}%")),
+                    "{source}: missing {layout}"
+                );
+            }
         }
     }
 
@@ -771,8 +904,10 @@ mod tests {
         .unwrap();
         assert!(perf.runtime_layouts.contains_key("%Layout:RECORD_F426_0%"));
         let process = RealmPlan::from_reach(&reach("process.cpuUsage();")).unwrap();
-        assert!(process
-            .runtime_layouts
-            .contains_key("%Layout:RECORD_Q436_0%"));
+        assert!(
+            process
+                .runtime_layouts
+                .contains_key("%Layout:RECORD_Q436_0%")
+        );
     }
 }

@@ -22,13 +22,13 @@ use std::collections::{HashMap, HashSet};
 
 use perry_hir::{BinaryOp, Expr, UnaryOp};
 
-use super::{i32_chain_magnitude_bits, FlatConstInfo, I32ChainEnv};
+use super::{FlatConstInfo, I32ChainEnv, i32_chain_magnitude_bits};
 
 /// An environment whose only fact is "locals 1..=4 are integer-valued".
 struct Tables {
     i32_slots: HashMap<u32, String>,
     flat_const_arrays: HashMap<u32, FlatConstInfo>,
-    array_row_aliases: HashMap<u32, (u32, Box<Expr>)>,
+    array_row_aliases: HashMap<u32, (u32, String)>,
     integer_locals: HashSet<u32>,
     const_number_locals: HashMap<u32, f64>,
     empty_fns: HashSet<u32>,
@@ -59,6 +59,7 @@ impl Tables {
             clamp_u8_fns: &self.empty_fns,
             integer_returning_fns: &self.empty_fns,
             i32_identity_fns: &self.empty_fns,
+            unsigned_locals: &self.empty_fns,
             fact_consts: None,
         }
     }
@@ -232,7 +233,7 @@ fn shifted_operands_stay_exact() {
 /// `+ - *`, but 0 under a ToInt32 operator, which is what its i32 lowering
 /// reads. So it is an 8-bit leaf only as the direct operand of `& | ^ << >>
 /// >>>`, `~` or `Math.imul`; under arithmetic (or alone) it needs the region's
-/// bounds proof.
+/// > > > bounds proof.
 #[test]
 fn unproven_byte_reads_are_leaves_only_under_toint32() {
     assert_eq!(bits(&byte()), None);
@@ -531,4 +532,30 @@ fn a_clamp_call_needs_exact_int32_arguments() {
     assert_eq!(bits(call(20, vec![byte(), zero()])), None);
     assert_eq!(bits(call(22, vec![sum()])), Some(33));
     assert_eq!(bits(call(22, vec![])), None);
+}
+
+/// `Math.min` and `Math.max` compare their operands, so each must be an int32:
+/// `x + 1` may be 2^31, and the slot of an unsigned local holds other bits.
+#[test]
+fn a_selection_compares_int32_operands() {
+    let mut tables = Tables::new();
+    tables.i32_slots = HashMap::from([(1, "%a".into()), (2, "%b".into())]);
+    let unsigned = HashSet::from([2]);
+    let env = super::I32ChainEnv {
+        unsigned_locals: &unsigned,
+        ..tables.env()
+    };
+    let min = |a: Expr| i32_chain_magnitude_bits(&Expr::MathMin(vec![a, Expr::Integer(5)]), env);
+    let binary = |op, right| Expr::Binary {
+        byte_offset: 0,
+        op,
+        left: Box::new(x()),
+        right: Box::new(Expr::Integer(right)),
+    };
+    assert_eq!(min(x()), Some(32));
+    assert_eq!(min(binary(BinaryOp::BitOr, 0)), Some(32));
+    assert_eq!(min(binary(BinaryOp::BitAnd, 255)), Some(8));
+    assert_eq!(min(binary(BinaryOp::Add, 1)), None);
+    assert_eq!(min(Expr::LocalGet(2)), None);
+    assert_eq!(min(Expr::MathMax(vec![binary(BinaryOp::Add, 1)])), None);
 }

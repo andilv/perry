@@ -9,19 +9,19 @@ use super::*;
 /// elements are exactly what `for...of` would yield in JS:
 ///
 ///   * Array / lazy-array  → returned unchanged (no copy; the index
-///                           loop reads it directly).
+///     loop reads it directly).
 ///   * Map                 → array of `[key, value]` pair arrays
-///                           (matches `map[Symbol.iterator]()` ===
-///                           `map.entries()`), so `for (const [k,v] of
+///     (matches `map[Symbol.iterator]()` ===
+///     `map.entries()`), so `for (const [k,v] of
 ///                           m)` destructures correctly.
 ///   * Set                 → array of values.
 ///   * String              → array of code-point substrings (JS spreads
-///                           a string by code point, not UTF-16 unit).
+///     a string by code point, not UTF-16 unit).
 ///   * anything else        → drive the iterator protocol: obtain the
-///                           default iterator via `js_get_iterator`
-///                           (custom `[Symbol.iterator]`, perry
-///                           generator objects, …) and collect `.value`s
-///                           with [`js_iterator_to_array`].
+///     default iterator via `js_get_iterator`
+///     (custom `[Symbol.iterator]`, perry
+///     generator objects, …) and collect `.value`s
+///     with [`js_iterator_to_array`].
 ///
 /// Returns a NaN-boxed (POINTER_TAG) Array JSValue. Returning the boxed
 /// f64 (rather than a raw pointer) keeps the HIR `Stmt::Let` holder typed
@@ -56,8 +56,8 @@ pub extern "C" fn js_typed_array_for_of_admits(value: f64) -> f64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_for_of_to_array(val_f64: f64) -> f64 {
-    use crate::gc::{GcHeader, GC_HEADER_SIZE, GC_TYPE_LAZY_ARRAY, GC_TYPE_MAP, GC_TYPE_SET};
-    use crate::value::{js_nanbox_pointer, JSValue};
+    use crate::gc::{GC_HEADER_SIZE, GC_TYPE_LAZY_ARRAY, GC_TYPE_MAP, GC_TYPE_SET, GcHeader};
+    use crate::value::{JSValue, js_nanbox_pointer};
 
     let jsv = JSValue::from_bits(val_f64.to_bits());
     if let Some(entries) = entries_array_for_small_handle_value(val_f64) {
@@ -184,12 +184,12 @@ pub(crate) fn entries_array_for_small_handle_id(id: i64) -> Option<*mut ArrayHea
 /// payload pointer already extracted by `js_nanbox_get_pointer`.
 #[inline]
 fn js_map_entries_for_for_of(raw_ptr: i64) -> *mut ArrayHeader {
-    crate::map::js_map_entries(raw_ptr as *const crate::map::MapHeader)
+    crate::collection_hook_slots::js_map_entries(raw_ptr as *const crate::map::MapHeader)
 }
 
 #[inline]
 fn js_set_to_array_for_for_of(raw_ptr: i64) -> *mut ArrayHeader {
-    crate::set::js_set_to_array(raw_ptr as *const crate::set::SetHeader)
+    crate::collection_hook_slots::js_set_to_array(raw_ptr as *const crate::set::SetHeader)
 }
 
 fn is_callable_value(value: f64) -> bool {
@@ -198,9 +198,9 @@ fn is_callable_value(value: f64) -> bool {
 }
 
 fn named_field(value: f64, name: &[u8]) -> f64 {
-    use crate::object::{js_object_get_field_by_name, ObjectHeader};
+    use crate::object::{ObjectHeader, js_object_get_field_by_name};
     use crate::string::js_string_from_bytes;
-    use crate::value::{js_nanbox_get_pointer, TAG_UNDEFINED};
+    use crate::value::{TAG_UNDEFINED, js_nanbox_get_pointer};
 
     let ptr = js_nanbox_get_pointer(value);
     if ptr == 0 {
@@ -208,7 +208,7 @@ fn named_field(value: f64, name: &[u8]) -> f64 {
     }
     let key = js_string_from_bytes(name.as_ptr(), name.len() as u32);
     let field = js_object_get_field_by_name(ptr as *const ObjectHeader, key);
-    unsafe { f64::from_bits(std::mem::transmute::<_, u64>(field)) }
+    unsafe { f64::from_bits(std::mem::transmute::<crate::JSValue, u64>(field)) }
 }
 
 fn has_named_next(value: f64) -> bool {
@@ -328,8 +328,7 @@ extern "C" fn async_from_sync_rejected_value(
 }
 
 fn async_from_sync_continue(iter: f64, step_result: f64, close_on_rejection: bool) -> f64 {
-    let ptr = crate::value::js_nanbox_get_pointer(step_result);
-    if ptr == 0 {
+    if !crate::builtins::arithmetic::js_value_is_object(step_result) {
         iter_bt_dump("async_from_sync_continue", step_result);
         return async_from_sync_rejected(b"Iterator result is not an object");
     }
@@ -432,6 +431,7 @@ fn async_from_sync_call_raw(iter: f64, method: &[u8], args: &[f64]) -> Result<Op
     // is where `shape_is_url_search_params` faulted on a poison receiver).
     let scope = crate::gc::RuntimeHandleScope::new();
     let iter_h = scope.root_nanbox_f64(iter);
+    let args = scope.root_nanbox_f64_slice(args);
     let method_value = named_field(iter_h.get_nanbox_f64(), method);
     let method_value_h = scope.root_nanbox_f64(method_value);
     let iter = iter_h.get_nanbox_f64();
@@ -466,6 +466,7 @@ fn async_from_sync_call_raw(iter: f64, method: &[u8], args: &[f64]) -> Result<Op
 
     // Runs under the trap shim (`exception::trap`); everything after the
     // landing below is pure TLS bookkeeping.
+    let args = crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(&args);
     let outcome = crate::exception::trap(|| {
         let args_ptr = if args.is_empty() {
             std::ptr::null()
@@ -493,15 +494,15 @@ fn async_from_sync_call_raw(iter: f64, method: &[u8], args: &[f64]) -> Result<Op
             }
         }
     });
-    let result = match outcome {
+
+    match outcome {
         Some(value) => Ok(Some(value)),
         None => {
             let exc = crate::exception::js_get_exception();
             crate::exception::js_clear_exception();
             Err(exc)
         }
-    };
-    result
+    }
 }
 
 /// Invoke a pre-fetched method value with `this` = `iter`. Mirrors
@@ -536,15 +537,15 @@ fn async_from_sync_call_cached_raw(
             )
         }
     });
-    let result = match outcome {
+
+    match outcome {
         Some(value) => Ok(Some(value)),
         None => {
             let exc = crate::exception::js_get_exception();
             crate::exception::js_clear_exception();
             Err(exc)
         }
-    };
-    result
+    }
 }
 
 fn async_from_sync_close(iter: f64) {
@@ -913,7 +914,7 @@ fn spread_values_into(
     value: f64,
     dest: Option<&crate::gc::RuntimeHandle<'_>>,
 ) -> (*mut ArrayHeader, bool) {
-    use crate::value::{js_nanbox_get_pointer, JSValue, POINTER_MASK};
+    use crate::value::{JSValue, POINTER_MASK, js_nanbox_get_pointer};
 
     // #7498: the spread receiver is a GC-managed value, and this function
     // carries it across a dozen classification probes AND the whole
@@ -936,7 +937,7 @@ fn spread_values_into(
     // Root it FIRST — before anything here allocates — and SHADOW the argument
     // with readers, so the pre-collection address is not nameable below. Every
     // handle is NaN-boxed, so a read-back is `get_nanbox_f64` and this module
-    // stays out of `scripts/raw_handle_debt.py`'s ledger.
+    // stays out of `scripts/check/raw_handle_debt.py`'s ledger.
     let scope = crate::gc::RuntimeHandleScope::new();
     let value_h = scope.root_nanbox_f64(value);
     let value = &value_h;
@@ -1069,9 +1070,7 @@ fn spread_values_into(
     // not preempt the walk below for that case: `js_get_iterator`'s patched
     // branch reads the PROTOTYPE only, and would throw "not iterable" for an
     // array carrying its own method once the prototype slot has been deleted.
-    if crate::array::js_array_is_array(value.get_nanbox_f64()).to_bits() == crate::value::TAG_TRUE
-        && crate::array::array_iteration_facts() != 0
-    {
+    if crate::array::js_array_is_array(value.get_nanbox_f64()).to_bits() == crate::value::TAG_TRUE {
         let array = crate::array::clean_arr_ptr(
             js_nanbox_get_pointer(value.get_nanbox_f64()) as *const ArrayHeader
         );
@@ -1118,7 +1117,7 @@ fn spread_values_into(
             if !crate::object::iterator_prototypes::set_iteration_not_pristine() =>
         {
             return (
-                crate::set::js_set_to_array(s as *const crate::set::SetHeader),
+                crate::collection_hook_slots::js_set_to_array(s as *const crate::set::SetHeader),
                 false,
             );
         }
@@ -1126,7 +1125,7 @@ fn spread_values_into(
             if !crate::object::iterator_prototypes::map_iteration_not_pristine() =>
         {
             return (
-                crate::map::js_map_entries(m as *const crate::map::MapHeader),
+                crate::collection_hook_slots::js_map_entries(m as *const crate::map::MapHeader),
                 false,
             );
         }
@@ -1150,13 +1149,13 @@ fn spread_values_into(
     ) {
         Some(crate::object::map_set_subclass::CollectionBacking::Map(m)) => {
             return (
-                crate::map::js_map_entries(m as *const crate::map::MapHeader),
+                crate::collection_hook_slots::js_map_entries(m as *const crate::map::MapHeader),
                 false,
             );
         }
         Some(crate::object::map_set_subclass::CollectionBacking::Set(s)) => {
             return (
-                crate::set::js_set_to_array(s as *const crate::set::SetHeader),
+                crate::collection_hook_slots::js_set_to_array(s as *const crate::set::SetHeader),
                 false,
             );
         }
@@ -1188,30 +1187,10 @@ fn spread_values_into(
             false,
         );
     }
-    if raw_ptr() >= crate::gc::GC_HEADER_SIZE + 0x1000 {
-        let obj_type = unsafe {
-            let hdr = (raw_ptr() as *const u8).sub(crate::gc::GC_HEADER_SIZE)
-                as *const crate::gc::GcHeader;
-            (*hdr).obj_type
-        };
-        if crate::gc_type_is_object!(obj_type) {
-            // `try_read_as_search_params` interns its own key string, so the
-            // receiver address is re-read from the root for the entries call
-            // rather than reused from before that probe.
-            if crate::url_hooks::try_read_as_search_params(
-                raw_ptr() as *mut crate::object::ObjectHeader
-            )
-            .is_some()
-            {
-                let boxed = crate::url_hooks::url_search_params_entries_arr(
-                    raw_ptr() as *mut crate::object::ObjectHeader
-                );
-                let ptr = crate::value::js_nanbox_get_pointer(boxed) as *mut ArrayHeader;
-                if !ptr.is_null() {
-                    return (ptr, false);
-                }
-            }
-        }
+    if let Some(pairs) = crate::url_hooks::url_search_params_default_entries(
+        raw_ptr() as *mut crate::object::ObjectHeader
+    ) {
+        return (pairs, false);
     }
     // A built-in iterator object (`arr.values()`, `map.entries()`, a String
     // iterator, …) IS already an iterator: drive `.next()` via the class-id
@@ -1344,6 +1323,12 @@ pub extern "C-unwind" fn js_array_spread_append(
 }
 
 fn js_array_spread_append_impl(dest: *mut ArrayHeader, source: f64) -> *mut ArrayHeader {
+    if let Some(source) = crate::array::dense_spread_source(source) {
+        // SAFETY: `source` is a live head whose elements are its iteration.
+        if let Some(head) = unsafe { super::dense_append::append_if_plain(dest, source) } {
+            return head;
+        }
+    }
     // Materializing an intercepted iterator can allocate and move the
     // destination. Keep it rooted across that protocol walk and re-read it
     // before appending. Ordinary dense arrays need no temporary: the same
@@ -1403,10 +1388,6 @@ pub(crate) fn is_builtin_iterator_class_id(raw_ptr: usize) -> bool {
 }
 
 fn is_object_like_value(value: f64) -> bool {
-    let bits = value.to_bits();
-    if bits != 0 && bits <= 0x0000_FFFF_FFFF_FFFF {
-        return bits > 0x10000 && crate::closure::is_closure_ptr(bits as usize);
-    }
     crate::builtins::arithmetic::js_value_is_object(value)
 }
 
@@ -1494,13 +1475,6 @@ const MAX_ITERATOR_DRAIN: usize = u32::MAX as usize - 1;
 mod close;
 pub use close::*;
 
-/// Issue #1572 — same as `js_async_iterator_to_array` but reachable from
-/// the node_stream crate path so flatMap can flatten an `async function*`
-/// mapper result without duplicating the next()/done/value loop.
-pub(crate) fn async_iterator_to_array_for_flat_map(iter_f64: f64) -> *mut ArrayHeader {
-    js_async_iterator_to_array(iter_f64)
-}
-
 /// Issue #1572 — true when `value` is itself an iterator object (has a
 /// callable `.next()` own field). Used by flatMap to recognise a bare
 /// generator object that doesn't carry `[Symbol.asyncIterator]`.
@@ -1531,30 +1505,6 @@ pub(crate) fn call_symbol_async_iterator(value: f64) -> Option<f64> {
         None
     } else {
         Some(iterator)
-    }
-}
-
-fn settled_promise_value(value: f64) -> Option<f64> {
-    if crate::promise::js_value_is_promise(value) == 0 {
-        return Some(value);
-    }
-    let promise = crate::value::js_nanbox_get_pointer(value) as *mut crate::promise::Promise;
-    if promise.is_null() {
-        return None;
-    }
-    for _ in 0..10_000 {
-        if unsafe { (*promise).state } != crate::promise::PromiseState::Pending {
-            break;
-        }
-        if crate::promise::js_promise_run_microtasks() == 0 {
-            break;
-        }
-    }
-    unsafe {
-        match (*promise).state {
-            crate::promise::PromiseState::Fulfilled => Some((*promise).value),
-            crate::promise::PromiseState::Pending | crate::promise::PromiseState::Rejected => None,
-        }
     }
 }
 
@@ -1642,7 +1592,7 @@ fn drain_iterator_into(dest: *mut ArrayHeader, iter_f64: f64) -> *mut ArrayHeade
     //
     // Every handle here is NaN-boxed rather than `root_raw_*_ptr`, so reading
     // one back is a `get_nanbox_f64` at the point of use and the module stays
-    // out of `scripts/raw_handle_debt.py`'s ledger.
+    // out of `scripts/check/raw_handle_debt.py`'s ledger.
     let scope = crate::gc::RuntimeHandleScope::new();
 
     // The iterator is rooted FIRST, before anything in this function allocates:
@@ -1698,100 +1648,6 @@ fn drain_iterator_into(dest: *mut ArrayHeader, iter_f64: f64) -> *mut ArrayHeade
     }
 
     read_result()
-}
-
-/// `BindingRestElement` / `AssignmentRestElement` iterator drain for
-/// destructuring (`let [...rest] = src`, `method([...rest]) {}`). Spec §8.5.3
-/// ArrayBindingPattern step for a rest element: if the iterator is already
-/// done, the rest is an empty array; otherwise drain the remaining values into
-/// a fresh array (which leaves the iterator exhausted). `done_f64` carries the
-/// destructuring `[[Done]]` flag so a rest after an exhausted iterator
-/// (`let [a, b, ...r] = [1]`) yields `[]` without re-invoking `next()`.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_iterator_rest_to_array(iter_f64: f64, done_f64: f64) -> f64 {
-    if crate::value::js_is_truthy(done_f64) != 0 {
-        let arr = js_array_alloc(0);
-        return crate::value::js_nanbox_pointer(arr as i64);
-    }
-    let arr = js_iterator_to_array(iter_f64);
-    crate::value::js_nanbox_pointer(arr as i64)
-}
-
-fn js_async_iterator_to_array(iter_f64: f64) -> *mut ArrayHeader {
-    use crate::closure;
-    use crate::object::{js_object_get_field_by_name, ObjectHeader};
-    use crate::string::js_string_from_bytes;
-    use crate::value::{js_nanbox_get_pointer, TAG_TRUE, TAG_UNDEFINED};
-
-    let arr = js_array_alloc(8);
-    let iter_ptr = js_nanbox_get_pointer(iter_f64);
-    if iter_ptr == 0 {
-        return arr;
-    }
-    let _ = iter_ptr;
-    // OWN-field only (see sync variant): inherited built-in `.next` needs the
-    // class-id method tower to bind `this`.
-    let next_val = crate::object::js_object_get_own_field_or_undef(iter_f64, b"next".as_ptr(), 4);
-    let next_val = crate::value::JSValue::from_bits(next_val.to_bits());
-    let next_f64 = unsafe { f64::from_bits(std::mem::transmute::<_, u64>(next_val)) };
-    let next_ptr = if next_val.is_undefined() {
-        std::ptr::null::<closure::ClosureHeader>()
-    } else {
-        // #9019: same non-callable own `next` guard as `js_iterator_to_array`.
-        if !is_callable_value(next_f64) {
-            crate::closure::throw_not_callable();
-        }
-        js_nanbox_get_pointer(next_f64) as *const closure::ClosureHeader
-    };
-    let use_method_dispatch = next_ptr.is_null();
-    let done_key = js_string_from_bytes(b"done".as_ptr(), 4);
-    let value_key = js_string_from_bytes(b"value".as_ptr(), 5);
-    let mut result = arr;
-
-    for drained in 0..MAX_ITERATOR_DRAIN {
-        if drained == MAX_ITERATOR_DRAIN - 1 {
-            // Reached the cap with the iterator still producing: refuse rather
-            // than return a short array (#7562).
-            throw_iterator_too_long();
-        }
-        let step = if use_method_dispatch {
-            unsafe {
-                crate::object::js_native_call_method(
-                    iter_f64,
-                    b"next".as_ptr() as *const i8,
-                    4,
-                    std::ptr::null(),
-                    0,
-                )
-            }
-        } else {
-            // Call(next, iterator) — bind `this` for the stored-closure path
-            // (#9019), mirroring `js_iterator_to_array`.
-            closure::js_closure_call1(
-                next_ptr,
-                closure::JsThis::from_f64(iter_f64),
-                f64::from_bits(TAG_UNDEFINED),
-            )
-        };
-        let Some(step_result) = settled_promise_value(step) else {
-            break;
-        };
-        let result_ptr = js_nanbox_get_pointer(step_result);
-        if result_ptr == 0 {
-            break;
-        }
-        let result_obj = result_ptr as *const ObjectHeader;
-        let done_val = js_object_get_field_by_name(result_obj, done_key);
-        let done_bits = unsafe { std::mem::transmute::<_, u64>(done_val) };
-        if done_bits == TAG_TRUE {
-            break;
-        }
-        let val = js_object_get_field_by_name(result_obj, value_key);
-        let val_f64 = unsafe { f64::from_bits(std::mem::transmute::<_, u64>(val)) };
-        result = js_array_push_f64(result, val_f64);
-    }
-
-    result
 }
 
 /// The %AsyncFromSyncIteratorPrototype% reactions this module parks on a

@@ -147,7 +147,7 @@ impl PrivateStorageKey {
             let keys = unsafe { crate::object::object_keys(object) };
             let pos = unsafe {
                 crate::object::keys_find_private_slot_by_bytes(
-                    keys.arr(),
+                    keys,
                     keys.count(),
                     self.as_bytes(),
                 )
@@ -169,7 +169,7 @@ impl PrivateStorageKey {
             }
             let index = unsafe {
                 crate::object::keys_find_private_slot_by_bytes(
-                    keys.arr(),
+                    keys,
                     keys.count(),
                     self.as_bytes(),
                 )
@@ -230,7 +230,7 @@ impl PrivateStorageKey {
                 return false;
             }
             let Some(index) = crate::object::keys_find_private_slot_by_bytes(
-                keys.arr(),
+                keys,
                 keys.count(),
                 self.as_bytes(),
             ) else {
@@ -359,13 +359,12 @@ fn private_storage_key_by_id(
     let slot = (hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize;
     PRIVATE_STORAGE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some(entry) = &cache[slot] {
-            if entry.class_id == class_id
-                && entry.evaluation_id == evaluation_id
-                && entry.name == name
-            {
-                return entry.key.clone();
-            }
+        if let Some(entry) = &cache[slot]
+            && entry.class_id == class_id
+            && entry.evaluation_id == evaluation_id
+            && entry.name == name
+        {
+            return entry.key.clone();
         }
         let spelling = private_storage_spelling(class_id, evaluation_id, name);
         let key = std::rc::Rc::new(PrivateStorageKey {
@@ -697,7 +696,7 @@ impl IntrinsicPrivateReadSite {
         let keys = unsafe { crate::object::object_keys(object) };
         let index = unsafe {
             crate::object::keys_find_private_slot_by_bytes(
-                keys.arr(),
+                keys,
                 keys.count(),
                 self.spelling(),
             )

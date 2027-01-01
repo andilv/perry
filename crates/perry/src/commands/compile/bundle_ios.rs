@@ -16,33 +16,54 @@ use anyhow::Result;
 
 use crate::OutputFormat;
 
+use super::CompilationContext;
 use super::apple_info_plist::{
-    inject_ads_info_plist, inject_app_group_entitlement, inject_google_auth_info_plist,
-    inject_ios_deeplinks, inject_ios_push_entitlement,
+    inject_app_group_entitlement, inject_google_auth_info_plist, inject_ios_deeplinks,
+    inject_ios_push_entitlement,
 };
 use super::resources::stage_native_library_artifacts;
 use super::targets::compile_metallib_for_bundle;
 use super::widget_build;
-use super::CompilationContext;
 
-/// Build an iOS `.app` bundle. Takes individual `args` fields rather than
-/// `&CompileArgs` because the orchestrator has already partial-moved
-/// `args.output` by this point — see the feedback note in the file
-/// header. The call site picks out exactly the fields the bundle code
-/// touches.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_ios_app_bundle(
-    input: &Path,
-    app_bundle_id: Option<&str>,
-    ctx: &CompilationContext,
-    exe_path: &Path,
-    stem: &str,
-    target: Option<&str>,
-    compiled_features: &[String],
-    i18n_table: Option<&perry_transform::i18n::I18nStringTable>,
-    i18n_config: Option<&perry_transform::i18n::I18nConfig>,
-    format: OutputFormat,
-) -> Result<(PathBuf, String)> {
+/// The localized strings that a bundle carries.
+#[derive(Clone, Copy, Default)]
+pub(super) struct BundleI18n<'a> {
+    pub(super) table: Option<&'a perry_transform::i18n::I18nStringTable>,
+    pub(super) config: Option<&'a perry_transform::i18n::I18nConfig>,
+}
+
+/// The linked program that an Apple app bundle wraps.
+#[derive(Clone, Copy)]
+pub(super) struct AppBundle<'a> {
+    pub(super) exe_path: &'a Path,
+    /// Name of the entry file, for a program without a name of its own.
+    pub(super) stem: &'a str,
+    pub(super) target: Option<&'a str>,
+    pub(super) input: &'a Path,
+    /// `--app-bundle-id`.
+    pub(super) app_bundle_id: Option<&'a str>,
+    pub(super) ctx: &'a CompilationContext,
+    pub(super) i18n: BundleI18n<'a>,
+    pub(super) format: OutputFormat,
+}
+
+/// Build an iOS `.app` bundle.
+pub(super) fn build_ios_app_bundle(bundle: &AppBundle<'_>) -> Result<(PathBuf, String)> {
+    let AppBundle {
+        exe_path,
+        stem,
+        target,
+        input,
+        app_bundle_id,
+        ctx,
+        i18n,
+        format,
+    } = *bundle;
+    let BundleI18n {
+        table: i18n_table,
+        config: i18n_config,
+    } = i18n;
+
     let app_dir = exe_path.with_extension("app");
     let _ = fs::create_dir_all(&app_dir);
     let bundle_exe = app_dir.join(exe_path.file_name().unwrap_or_default());
@@ -72,28 +93,24 @@ pub(super) fn build_ios_app_bundle(
                     dir = dir.parent()?.to_path_buf();
                     // Check perry.toml first: [ios].bundle_id, then top-level bundle_id
                     let toml_path = dir.join("perry.toml");
-                    if toml_path.exists() {
-                        if let Ok(data) = fs::read_to_string(&toml_path) {
-                            if let Ok(doc) = data.parse::<toml::Table>() {
-                                let toml_bid = doc
-                                    .get("ios")
-                                    .and_then(|i| i.get("bundle_id"))
-                                    .or_else(|| doc.get("app").and_then(|a| a.get("bundle_id")))
-                                    .or_else(|| doc.get("project").and_then(|p| p.get("bundle_id")))
-                                    .or_else(|| doc.get("bundle_id"))
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string());
-                                if let Some(raw) = toml_bid {
-                                    // #999: validate before letting toml-supplied IDs reach codesign.
-                                    let label =
-                                        format!("perry.toml bundle_id at {}", toml_path.display());
-                                    return Some(
-                                        crate::commands::sanitize::validate_bundle_id_or_exit(
-                                            &raw, &label,
-                                        ),
-                                    );
-                                }
-                            }
+                    if toml_path.exists()
+                        && let Ok(data) = fs::read_to_string(&toml_path)
+                        && let Ok(doc) = data.parse::<toml::Table>()
+                    {
+                        let toml_bid = doc
+                            .get("ios")
+                            .and_then(|i| i.get("bundle_id"))
+                            .or_else(|| doc.get("app").and_then(|a| a.get("bundle_id")))
+                            .or_else(|| doc.get("project").and_then(|p| p.get("bundle_id")))
+                            .or_else(|| doc.get("bundle_id"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        if let Some(raw) = toml_bid {
+                            // #999: validate before letting toml-supplied IDs reach codesign.
+                            let label = format!("perry.toml bundle_id at {}", toml_path.display());
+                            return Some(crate::commands::sanitize::validate_bundle_id_or_exit(
+                                &raw, &label,
+                            ));
                         }
                     }
                     // Then check package.json
@@ -168,12 +185,11 @@ pub(super) fn build_ios_app_bundle(
     })()
     .unwrap_or_default();
 
-    // Game-loop apps use traditional UIApplicationMain lifecycle, not SceneDelegate.
-    // Including UIApplicationSceneManifest causes a black screen with game-loop.
-    let scene_manifest = if compiled_features.iter().any(|f| f == "ios-game-loop") {
-        String::new()
-    } else {
-        r#"    <key>UIApplicationSceneManifest</key>
+    // Every iOS app declares the scene lifecycle: linked against the iOS 27 SDK,
+    // an app without it shows no window. PerrySceneDelegate is registered by
+    // perry-ui-ios or, with `ios-game-loop`, by the native library or the
+    // runtime's fallback (perry-runtime's ios_game_loop.rs).
+    let scene_manifest = r#"    <key>UIApplicationSceneManifest</key>
 <dict>
     <key>UIApplicationSupportsMultipleScenes</key>
     <false/>
@@ -190,9 +206,7 @@ pub(super) fn build_ios_app_bundle(
         </array>
     </dict>
 </dict>
-"#
-        .to_string()
-    };
+"#;
 
     // Simulator bundles must declare iPhoneSimulator / iphonesimulator in
     // Info.plist. Mismatch against the Mach-O LC_BUILD_VERSION (which is
@@ -459,12 +473,6 @@ pub(super) fn build_ios_app_bundle(
     let info_plist =
         inject_google_auth_info_plist(&info_plist, input, format).unwrap_or(info_plist);
 
-    // #867 — `[ads]` block in perry.toml feeds the Google Mobile Ads SDK
-    // via `GADApplicationIdentifier` (+ ATT purpose string) the runtime
-    // reads from `Bundle.main.infoDictionary` at launch. Idempotent with
-    // the passes above — only adds our keys.
-    let info_plist = inject_ads_info_plist(&info_plist, input, format).unwrap_or(info_plist);
-
     fs::write(app_dir.join("Info.plist"), info_plist)?;
 
     // Read splash screen config from package.json perry.splash section
@@ -669,35 +677,34 @@ pub(super) fn build_ios_app_bundle(
     }
 
     // --- i18n: generate .lproj bundles for iOS/macOS ---
-    if let (Some(table), Some(config)) = (&i18n_table, &i18n_config) {
-        if !table.keys.is_empty() {
-            for (locale_idx, locale) in config.locales.iter().enumerate() {
-                let lproj_dir = app_dir.join(format!("{}.lproj", locale));
-                let _ = fs::create_dir_all(&lproj_dir);
-                let mut strings_content = String::new();
-                for (key_idx, key) in table.keys.iter().enumerate() {
-                    let flat_idx = locale_idx * table.keys.len() + key_idx;
-                    let value = table
-                        .translations
-                        .get(flat_idx)
-                        .cloned()
-                        .unwrap_or_else(|| key.clone());
-                    // Escape for .strings format
-                    let escaped_key = key.replace('\\', "\\\\").replace('"', "\\\"");
-                    let escaped_val = value.replace('\\', "\\\\").replace('"', "\\\"");
-                    strings_content
-                        .push_str(&format!("\"{}\" = \"{}\";\n", escaped_key, escaped_val));
-                }
-                let _ = fs::write(lproj_dir.join("Localizable.strings"), &strings_content);
+    if let (Some(table), Some(config)) = (&i18n_table, &i18n_config)
+        && !table.keys.is_empty()
+    {
+        for (locale_idx, locale) in config.locales.iter().enumerate() {
+            let lproj_dir = app_dir.join(format!("{}.lproj", locale));
+            let _ = fs::create_dir_all(&lproj_dir);
+            let mut strings_content = String::new();
+            for (key_idx, key) in table.keys.iter().enumerate() {
+                let flat_idx = locale_idx * table.keys.len() + key_idx;
+                let value = table
+                    .translations
+                    .get(flat_idx)
+                    .cloned()
+                    .unwrap_or_else(|| key.clone());
+                // Escape for .strings format
+                let escaped_key = key.replace('\\', "\\\\").replace('"', "\\\"");
+                let escaped_val = value.replace('\\', "\\\\").replace('"', "\\\"");
+                strings_content.push_str(&format!("\"{}\" = \"{}\";\n", escaped_key, escaped_val));
             }
-            match format {
-                OutputFormat::Text => println!(
-                    "  Generated {}.lproj bundles for {} locale(s)",
-                    config.locales.join(", "),
-                    config.locales.len()
-                ),
-                OutputFormat::Json => {}
-            }
+            let _ = fs::write(lproj_dir.join("Localizable.strings"), &strings_content);
+        }
+        match format {
+            OutputFormat::Text => println!(
+                "  Generated {}.lproj bundles for {} locale(s)",
+                config.locales.join(", "),
+                config.locales.len()
+            ),
+            OutputFormat::Json => {}
         }
     }
 
@@ -733,7 +740,7 @@ pub(super) fn build_ios_app_bundle(
                 // (via `perry setup ios --development`), then print the on-device
                 // install/launch path. A plain compile without those materials
                 // leaves the bundle unsigned and just prints instructions.
-                let config = crate::commands::publish::load_config();
+                let config = crate::commands::saved_config::load_config();
                 let signed =
                     crate::commands::run::try_sign_existing_dev_profile(&app_dir, &config, format)
                         .unwrap_or(false);
@@ -775,4 +782,56 @@ pub(super) fn build_ios_app_bundle(
     }
 
     Ok((app_dir, bundle_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The manifest is written whatever features the app is compiled with
+    /// (`ios-game-loop` used to drop it), and names the class the UI library
+    /// and the game-loop runtime register.
+    #[test]
+    fn info_plist_declares_the_scene_delegate() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("main.ts");
+        fs::write(&input, "").unwrap();
+        let ctx = CompilationContext::new(dir.path().to_path_buf());
+
+        for target in ["ios", "ios-simulator"] {
+            let exe = dir.path().join(target).join("main");
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(&exe, "").unwrap();
+            let (app_dir, _) = build_ios_app_bundle(&AppBundle {
+                exe_path: &exe,
+                stem: "main",
+                target: Some(target),
+                input: &input,
+                app_bundle_id: None,
+                ctx: &ctx,
+                i18n: BundleI18n::default(),
+                format: OutputFormat::Json,
+            })
+            .unwrap();
+
+            let plist = fs::read_to_string(app_dir.join("Info.plist")).unwrap();
+            let manifest = plist
+                .split_once("<key>UIApplicationSceneManifest</key>")
+                .unwrap_or_else(|| panic!("{target}: no scene manifest"))
+                .1;
+            assert!(
+                manifest.contains("<key>UIWindowSceneSessionRoleApplication</key>"),
+                "{target}"
+            );
+            let delegate = manifest
+                .split_once("<key>UISceneDelegateClassName</key>")
+                .unwrap_or_else(|| panic!("{target}: no scene delegate"))
+                .1
+                .trim_start();
+            assert!(
+                delegate.starts_with("<string>PerrySceneDelegate</string>"),
+                "{target}"
+            );
+        }
+    }
 }

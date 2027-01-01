@@ -1,364 +1,159 @@
-# HTTP & Networking
+# HTTP and networking
 
-Perry natively implements HTTP servers, clients, and WebSocket support.
-
-## Node.js compatibility — `node:http` / `node:https` / `node:http2`
-
-Perry exposes a faithful subset of Node.js's stdlib HTTP server modules
-on top of turnloop (Perry's event loop), rustls and turnloop-websocket. The whole shape — handler
-signature, IncomingMessage / ServerResponse properties + methods,
-TLS opts, ALPN-negotiated HTTP/2, WebSocket upgrade dispatch — works
-unmodified, so unmodified Node servers (Express / Koa / Polka / hono via
-`@hono/node-server` / etc.) compile and run natively (issue #577).
-
-### `http.createServer(handler)`
+This page shows servers, requests and WebSockets. `node:http`, `node:https`, `node:http2`, `node:net`,
+`node:dgram` and `fetch` need no package.
 
 ```typescript,no-test
 {{#include ../../examples/stdlib/http/snippets.ts:node-http-server}}
 ```
 
-Supported on `IncomingMessage`: `.method`, `.url`, `.headers`,
-`.rawHeaders`, `.httpVersion`, `.complete`, `.aborted`, `.destroyed`,
-`.socket.remoteAddress`, `.socket.remotePort`, `.on('data'|'end'|'close'|
-'error', cb)`, `.read()`, `.pause()`, `.resume()`, `.destroy()`.
-
-Supported on `ServerResponse`: `.statusCode` (get/set),
-`.statusMessage` (set), `.setHeader/.getHeader/.removeHeader/.hasHeader/
-.getHeaders/.getHeaderNames`, `.headersSent`, `.writableEnded`,
-`.writableFinished`, `.writeHead(status, msg?, headers?)`,
-`.write(chunk)`, `.end(chunk?)`, `.flushHeaders()`,
-`.on('finish'|'close', cb)`. Auto Content-Length on `.end()` when no
-`Transfer-Encoding` was set.
-
-`createServer({ ServerResponse: MyResponse }, handler)` constructs each HTTP/1
-response from that class. The `IncomingMessage` option is not supported yet.
-
-`server.on('clientError', (error, socket) => …)` receives parse failures
-(`HPE_*`), `ERR_HTTP_REQUEST_TIMEOUT` and socket errors, and owns the socket.
-Without a listener the server answers 400, 408 or 431 and closes.
-
-### Client responses (`http.get` / `http.request`)
-
-The `IncomingMessage` a client request's callback receives carries the Readable
-and EventEmitter members as callable methods and as property reads (`typeof`,
-`in`, a detached `const p = res.pipe; p.call(res, dest)`): `on`, `once`,
-`addListener`, `prependListener`, `prependOnceListener`, `off`,
-`removeListener`, `removeAllListeners`, `emit`, `listenerCount`, `listeners`,
-`rawListeners`, `eventNames`, `setMaxListeners`, `getMaxListeners`, `pipe`,
-`unpipe`, `read`, `pause`, `resume`, `isPaused`, `setEncoding`, `unshift` and
-`destroy`. Listeners run with `this` set to the response, `emit('error')` with
-no listener throws, and `unpipe` emits `'unpipe'` on each destination. A fresh
-response lists Node's internal `'end'` listener (`listenerCount('end')` is 1).
-
-Two members are absent (`typeof` reads `undefined`):
-
-- `res.setTimeout(ms[, cb])`. In Node it arms the socket's idle timer. On a
-  Perry client socket that timer is the exchange's deadline, and expiry ends
-  the exchange and discards the rest of the body, so `res.socket.setTimeout`
-  has the same effect.
-- `res.wrap(stream)`. It would feed a second, old-style source into a response
-  whose body already comes from its socket.
-
-Not reproduced: the `MaxListenersExceededWarning`, `'newListener'` and
-`'removeListener'` events, and the `'data'`/`'end'` listeners Node's `pipe`
-adds to the source (`listenerCount('data')` does not count pipe destinations).
-
-### Live request and response prototypes
-
-HTTP/1 handler arguments inherit from `http.IncomingMessage.prototype` and
-`http.ServerResponse.prototype`. HTTP/2 compatibility handlers use
-`http2.Http2ServerRequest.prototype` and `http2.Http2ServerResponse.prototype`.
-`Object.getPrototypeOf`, `instanceof`, and inherited `constructor` reads expose
-those identities, and helpers added to the prototypes are available on live
-messages.
-
-Prototype replacements and patched methods take precedence over inherited
-native members. `Object.setPrototypeOf(message, null)` removes inherited
-members, not own properties: for example, an HTTP/1 request retains its own
-`method`, whereas an HTTP/2 compatibility request's inherited `method` is no
-longer available. Restore the original prototype before using its methods again.
-
-### `https.createServer({ key, cert }, handler)`
-
-```typescript,no-test
-{{#include ../../examples/stdlib/http/snippets.ts:node-https-server}}
-```
-
-Both `key` and `cert` are PEM strings (PKCS#8 / RSA / EC keys + multi-cert
-chains all parse). ALPN defaults to `http/1.1` only — programs that want
-HTTP/2 should reach for `node:http2`'s `createSecureServer` (which always
-advertises `[h2, http/1.1]`).
-
-### Server certificates a client accepts
-
-`tls.connect` and `https.request` / `https.get` accept and refuse a server's
-certificate as Node does, and a refusal has Node's `err.code`:
-
-- `ca` replaces the default roots, which are the operating system's. A falsy
-  `ca` (`undefined`, `null`, `""`, `0`) keeps them; `[]` trusts nothing.
-- The chain must end in a self-signed certificate that is trusted. An
-  intermediate alone in `ca` is not enough.
-- Every issuer must be a CA whose key usage, when present, allows signing. A
-  server's own certificate may be a CA too.
-- A certificate that cannot be read, or with an extension that cannot, makes no
-  chain.
-- The host is compared with the DNS names of the certificate, or with its Common
-  Name when it lists none. One `*` may stand for part of the first label, when at
-  least two labels follow it. A `checkServerIdentity` function replaces this
-  comparison, and is called only for a trusted chain.
-- With `rejectUnauthorized: false` the connection opens and
-  `socket.authorizationError` holds the code.
-- TLS options of an `https.Agent` win over the same options of the request.
-
-Not supported: certificates with a P-521 or Ed448 key are never authorized.
-
-### `http2.createSecureServer({ key, cert }, handler)`
-
-```typescript,no-test
-{{#include ../../examples/stdlib/http/snippets.ts:node-http2-server}}
-```
-
-Driven through `hyper-util`'s `auto::Builder`, so an HTTP/1.1 client
-(curl without `--http2`) and an HTTP/2 client (curl with `--http2`)
-hit the same handler over the same port.
-
-### WebSocket upgrade — `Server.on('upgrade', (req, wsId, head) => …)`
-
-```typescript,no-test
-{{#include ../../examples/stdlib/http/snippets.ts:node-http-ws-upgrade}}
-```
-
-The HTTP/1.1 server detects `Upgrade: websocket` in the request,
-performs the handshake server-side (Sec-WebSocket-Accept derived via
-tungstenite's `derive_accept_key`), then registers the upgraded stream
-in perry-ext-ws's connection map. The TS-side `wsId` argument is
-already a fully-connected client — drive it via the standard
-`wsId.on('message', cb)` / `wsId.send(msg)` / `wsId.close()` surface
-that standalone `WebSocketServer({ port })` clients use.
-
-## Hono
-
-[Hono](https://hono.dev/) is a runtime-agnostic web framework whose only
-required interface is `app.fetch(req: Request) → Promise<Response>`. Add
-it to `perry.compilePackages` and the entire `app.fetch` surface
-including middleware (`hono/logger`, `hono/cors`, `hono/jwt`), route
-groups, and JSON responses works unchanged (issues #421, #486, #487
-closed). `app.fetch` is enough for testing, edge-runtime deployments
-(Cloudflare Workers / Vercel Edge / AWS Lambda / Deno Deploy — those
-runtimes call `app.fetch` themselves), and any scenario where some
-outer host hands you a `Request`.
-
-```typescript,no-test
-import { Hono } from "hono"
-import { logger } from "hono/logger"
-
-const app = new Hono()
-app.use("*", logger())
-app.get("/", (c) => c.json({ message: "hello", ok: true }))
-
-// app.fetch() works end-to-end — feed it a Request, get a Response.
-const res = await app.fetch(new Request("http://localhost/"))
-console.log(res.status, await res.text())
-
-export default app  // for CF Workers / similar runtimes
-```
-
-`package.json`:
-
-```json
-{
-  "perry": {
-    "compilePackages": ["hono"]
-  }
-}
-```
-
-### Long-lived HTTP server (port-listening)
-
-The canonical "deploy a hono app as a native binary on a Linux VM"
-pattern compiles and links on a stock Perry binary. A hand-rolled
-`node:http` adapter that drives `app.fetch` works directly:
-
-```typescript,no-test
-import { createServer } from "node:http";
-
-const server = createServer((req, res) => {
-  const headers = new Headers();
-  headers.set("content-type", "text/plain");
-  const fetchReq = new Request(`http://localhost${req.url}`, { method: req.method });
-  // ... await app.fetch(fetchReq), then copy status/headers/body onto `res`.
-  res.end("ok");
-});
-server.listen(3000);
-```
-
-The `node:http` server FFIs and the Web Fetch `Headers` / `Request` /
-`Response` constructors now link together (issues #589, #1652). For a
-turnkey adapter, prefer [perry's Fastify binding](#fastify-server) with a
-single catch-all route delegating to `app.fetch`.
-
-### `@perryts/hono-server`
-
-`@perryts/hono-server` (in-tree at `packages/hono-perry-server`) packages that
-catch-all-over-Fastify shim as Hono's standard `serve({ fetch, port })`
-contract — the Perry counterpart to `@hono/node-server` / `@hono/bun`:
-
-```typescript,no-test
-import { Hono } from "hono"
-import { serve } from "@perryts/hono-server"
-
-const app = new Hono()
-app.get("/", (c) => c.json({ ok: true }))
-
-serve({ fetch: app.fetch, port: 3000 }, (info) => {
-  console.log(`listening on :${info.port}`)
-})
-```
-
-It translates each Fastify request into a Web `Request`, awaits `app.fetch`,
-and copies the `Response`'s status / headers / body back onto the reply.
-Requires Perry ≥ 0.5.1027 (`Request.headers`, #1649). The adapter shipped
-under closed issue #1654.
-
-## Fastify Server
-
-```typescript,no-test
-{{#include ../../examples/stdlib/http/snippets.ts:fastify-server}}
-```
-
-Perry's Fastify implementation is API-compatible with the npm package. Routes, request/reply objects, params, query strings, and JSON body parsing all work.
-
-## Fetch API
+## Requests
 
 ```typescript,no-test
 {{#include ../../examples/stdlib/http/snippets.ts:fetch-api}}
 ```
 
-Fetch objects expose their inherited `constructor` and symbol properties.
-Own properties, including an own `constructor` set to `undefined`, take
-precedence over the prototype. Replacing a global constructor does not
-change the constructor inherited by existing instances.
+`fetch` reads a body that is a stream to its end before it sends the request. To upload a large file
+piece by piece, use `http.request`.
 
-Each call to `blob.stream()` returns a fresh `ReadableStream` of `Uint8Array`
-chunks. To unpack gzip data, pass `blob.stream().pipeThrough(new DecompressionStream("gzip"))`
-to `new Response(stream)` and await the response’s `arrayBuffer()`.
+## Encrypted servers
 
-A `ReadableStream` subclass can serve as the source or readable output of
-`pipeThrough()` and as the body of a `Response`. If you omit the constructor,
-the subclass forwards the source and queuing strategy to `ReadableStream`.
-An object created with `Object.create(ReadableStream.prototype)` has no stream
-state and cannot be piped.
-
-You can pass a `WritableStream` subclass instance directly to
-`new ReadableStream(source).pipeTo(sink)`. To keep the sink open for another
-pipe, pass `{ preventClose: true }` and await the first pipe before reusing it.
-
-With `pipeThrough({ readable, writable })`, the returned stream is the supplied
-`readable`. If both the source and that independent readable already have data,
-a fresh sink with synchronous startup receives the first write before an
-immediate `await reader.read()` resumes.
-
-`Headers` and `FormData` are iterable and can be passed to
-`Object.fromEntries`, which respects an own `Symbol.iterator` override.
-Their default `[Symbol.iterator]()` methods return iterators whose `next()`
-yields one `[name, value]` pair at a time.
-Symbol presence checks (`Symbol.iterator in headers`) do not invoke property getters.
-
-## Axios
+`node:https` takes the key and the certificate as PEM text. For HTTP/2, use `createSecureServer` of
+`node:http2`; the same port also answers HTTP/1.1:
 
 ```typescript,no-test
-{{#include ../../examples/stdlib/http/snippets.ts:axios-client}}
+{{#include ../../examples/stdlib/http/snippets.ts:node-http2-server}}
 ```
+
+A stream of a `node:http2` server sends a file with `stream.respondWithFile(path, headers, options)`, or
+with `respondWithFD()` for one that is open. It reads the file as fast as the client takes it.
+
+Own authorities, client certificates and algorithms are in [TLS and certificates](tls.md).
+
+## Blocked addresses
+
+A `net.BlockList` holds addresses, ranges and subnets. Servers of `net`, `tls`, `https` and `http2` take
+one as `blockList` and close a connection from an address that it holds. `net.connect`, `new net.Socket`,
+`http` requests and their `Agent`, and `http2.connect` to an `http:` address take it too: they dial no such
+address, and fail with `ERR_IP_BLOCKED`. A rule that you add later counts for the next connection.
+
+```typescript,no-test
+import net from "node:net";
+
+const blockList = new net.BlockList();
+blockList.addSubnet("10.0.0.0", 8);
+net.createServer({ blockList }, (socket) => socket.end("hello")).listen(8080);
+```
+
+A rule for an IPv4 address also holds for its IPv6 form, `::ffff:10.0.0.1`. For UDP,
+`dgram.createSocket` takes `receiveBlockList` and `sendBlockList`. As in Node.js, `http.createServer`,
+`tls.connect` and `https` requests do not read the option.
 
 ## WebSocket
 
-```typescript,no-test
-{{#include ../../examples/stdlib/http/snippets.ts:websocket-client}}
-```
-
-`ws` has no native binding: `import { WebSocket, WebSocketServer } from "ws"`
-compiles the real npm package from source (install it with `npm install ws`),
-so its framing, `permessage-deflate`, close handshake and the
-`WebSocketServer` modes (`{ port }`, `{ server }`, `{ noServer: true }` with
-`handleUpgrade`) are the package's own code running over Perry's `node:http`
-and `node:net`.
-
-The global `WebSocket` (no import) is the WHATWG client Node exposes, with
-its connection served by `perry-ext-ws`: an `EventTarget` that fires `open`,
-`message` (a `MessageEvent`), `error` and `close` (a `CloseEvent`) to both
-`on*` handlers and `addEventListener` listeners, with `url`, `protocol`,
-`extensions`, `readyState`, `bufferedAmount` (payload bytes not yet written),
-`binaryType` (binary messages arrive as a `Blob`, or as an `ArrayBuffer` after
-`binaryType = "arraybuffer"`), `send()` and `close(code, reason)`. The
-`ws`-style `.on()` / `.ping()` / `.terminate()` methods belong to the npm
-package's `WebSocket`, not to the global.
-
-## AWS S3 / S3-Compatible Object Storage
-
-[`@bradenmacdonald/s3-lite-client`](https://github.com/bradenmacdonald/s3-lite-client) is a zero-dependency, MIT-licensed S3 client (~1.9k LoC, derived from the official MinIO JS client without the lodash/async/xml2js baggage). It compiles natively under `perry.compilePackages` with no patches required — verified against a SigV4 presigned-URL byte-for-byte match with `bun` (issue #551).
-
-```json
-{
-  "perry": {
-    "compilePackages": ["@bradenmacdonald/s3-lite-client"]
-  }
-}
-```
+The global `WebSocket` is a client, as in browsers and Node.js:
 
 ```typescript,no-test
-import { S3Client } from "@bradenmacdonald/s3-lite-client"
-
-const s3 = new S3Client({
-    endPoint: "https://s3.us-east-1.amazonaws.com",
-    region: "us-east-1",
-    bucket: "my-bucket",
-    accessKey: process.env.AWS_ACCESS_KEY_ID,
-    secretKey: process.env.AWS_SECRET_ACCESS_KEY,
-})
-
-// Presigned GET URL (no network I/O — pure SigV4 signing)
-const url = await s3.presignedGetObject("path/to/object.png", { expirySeconds: 3600 })
-console.log(url)
-
-// Upload bytes
-await s3.putObject("path/to/object.txt", "hello world", {
-    metadata: { "x-amz-acl": "public-read" },
-})
-
-// Stream a download — returns a standard fetch Response
-const res = await s3.getObject("path/to/object.txt")
-console.log(await res.text())
-
-// Head / Delete / List
-const meta = await s3.statObject("path/to/object.txt")
-console.log(meta.size, meta.lastModified)
-
-for await (const obj of s3.listObjects({ prefix: "path/to/" })) {
-    console.log(obj.key, obj.size)
-}
-
-await s3.deleteObject("path/to/object.txt")
+const socket = new WebSocket("wss://example.com/feed");
+socket.onopen = () => socket.send("hello");
+socket.onmessage = (event) => console.log(event.data);
 ```
 
-Same code works against any S3-compatible service — only `endPoint` changes:
+For a server, use the npm package `ws`:
 
-| Service | `endPoint` |
-|---------|-----------|
-| AWS S3 | `https://s3.<region>.amazonaws.com` |
-| Cloudflare R2 | `https://<account>.r2.cloudflarestorage.com` |
-| MinIO | `http://localhost:9000` |
-| Backblaze B2 | `https://s3.<region>.backblazeb2.com` |
-| DigitalOcean Spaces | `https://<region>.digitaloceanspaces.com` |
-| Supabase Storage | `https://<project>.supabase.co/storage/v1/s3` |
-| LocalStack (testing) | `http://localhost:4566` |
+```typescript,no-test
+import { WebSocketServer } from "ws";
 
-The full SigV4 signing chain (Web Crypto HMAC-SHA-256 + SHA-256, TextEncoder, URLSearchParams, Headers iteration, typed-array byte marshalling) is exercised end-to-end. Read paths (`getObject`, `statObject`, `deleteObject`, `listObjects`, `presignedGetObject`, `presignedPostObject`) are verified byte-identical to `bun` against pinned test vectors and will authenticate against real S3.
+const server = new WebSocketServer({ port: 8080 });
+server.on("connection", (socket) => {
+  socket.on("message", (data) => socket.send(`echo: ${data}`));
+});
+```
 
-Multipart uploads (`putObject` with a `ReadableStream` source large enough to chunk) exercise additional surface — `WritableStream` / `TransformStream` subclassing per #562 — that path compiles but isn't independently verified against pinned vectors here.
+## Web frameworks
 
-For the AWS SDK v3 (`@aws-sdk/client-s3`): Perry currently can't compile it. Its dependency tree pulls in `@smithy/*` and runtime middleware registration that uses `Proxy` and dynamic property assignment, neither of which is in Perry's [TypeScript subset](../language/limitations.md). `@bradenmacdonald/s3-lite-client` covers the same surface (Put/Get/Head/Delete/List/presign + multipart) for almost every real-world need.
+Frameworks come from npm and are compiled into the program, see
+[npm packages](../packages/porting.md). Hono:
 
-## Next Steps
+```typescript,no-test
+import { Hono } from "hono";
+import { serve } from "@hono/node-server";
 
-- [Databases](database.md)
-- [Overview](overview.md) — All stdlib modules
+const app = new Hono();
+app.get("/", (c) => c.json({ ok: true }));
+serve({ fetch: app.fetch, port: 3000 });
+```
+
+Fastify:
+
+```typescript,no-test
+{{#include ../../examples/stdlib/http/snippets.ts:fastify-server}}
+```
+
+`axios` works in the same way. For object storage such as Amazon S3, Cloudflare R2 or MinIO,
+`@bradenmacdonald/s3-lite-client` is a small package that compiles without changes.
+
+## Differences from Node.js {#differences}
+
+**Servers**
+
+- `createServer` takes the option `ServerResponse`, but not `IncomingMessage`.
+- A server refuses an HTTP/1.1 request with two `Host` fields with status 400, also with
+  `requireHostHeader: false`. Node.js takes the first one.
+- `maxHeaderSize` counts the same bytes as in Node.js: the request target and the names and values of
+  the fields, 16 KiB by default, as the server has it when a connection starts. A server also refuses
+  a request with more than 128 fields, with more than 16 KiB of bytes that do not count, such as the
+  blanks ahead of a value, or with a line more than 64 bytes longer than `maxHeaderSize`, or than
+  16 KiB where `maxHeaderSize` is smaller. An `http2` server with `allowHTTP1` always uses the default.
+- `tls` and `http2` servers do not take `ipv6Only`, and cannot listen on a file descriptor or on the
+  handle of another server.
+- `http2`: an `'error'` of a session that nobody listens to does not end the program. The request and
+  response of the compatibility API keep the limit of `setMaxListeners()`, but more listeners than
+  that give no warning.
+- A stream of `http2` is a `Duplex` without `_readableState` and `_writableState`. An `emit` that the
+  program puts on a server, a session or a stream is not called for the events of Perry itself.
+  The prototypes of a server and of a stream have some members of their own, such as `on`, `write` and
+  `listen`, that Node.js inherits from `Duplex` and `net.Server`. `stream.session` keeps the session after
+  `'close'`, where Node.js reads `undefined`.
+- `http2.connect` does not call the `createConnection` of its options, and the constructors of
+  servers, sessions and streams, which `node:http2` does not export, cannot be extended.
+- A connection of an `http2` server holds at most 10,000 streams at once, also with a larger
+  `maxConcurrentStreams`; the next one is refused. `maxSessionMemory` bounds them, and the responses
+  that wait for a client, as in Node.js. Request bodies that nobody reads stop the whole connection
+  at that size, or at 100 full stream windows where that is more.
+- A session of an `http2` server or client holds at most 1000 acknowledgements of PING and SETTINGS
+  that wait to be sent, as in Node.js: one more ends it with `ERR_HTTP2_ERROR`, `errno` -904.
+- `maxSessionInvalidFrames` of an `http2` server, 1000 by default, counts the requests above
+  `maxConcurrentStreams`. A request with an invalid header ends its session at once, where Node.js
+  counts it too.
+- `maxSettings` of an `http2` server or client, 32 by default, is the most entries that a SETTINGS frame
+  of the peer may have, as in Node.js. `http2.connect(url, { settings })` names the settings of the
+  client in its first frame. `session.setLocalWindowSize()` resizes the window of the connection.
+- `session.socket` of an `http2` client has the addresses, the state and the byte counts of the
+  connection, and what the program writes to it, but no methods of a socket such as `on`.
+- `emit('connection', socket)` of an `http2` server serves a `net.Socket` that the program accepted
+  itself, also after `unshift()` put its first bytes back. A TLS socket, another `Duplex` and a server
+  of `createSecureServer` are not served: the call returns `false` when no listener of the program
+  heard it, where Node.js returns `true`.
+- The headers of an `http2` server and client have no `http2.sensitiveHeaders`, and those that a program
+  marks with it are sent as ordinary ones.
+- An invalid entry of the `origins` option of an `http2` server throws when the server
+  is made, not when the first client connects.
+- An `http2` server also takes its address from `listen({ port, hostname })`, where Node.js listens
+  on every address.
+
+**Clients**
+
+- A response has no `setTimeout` and no `wrap`. Use `request.setTimeout`.
+- There is no `MaxListenersExceededWarning` for a response, and no `'newListener'` or
+  `'removeListener'` event.
+- `maxHeaderSize`, `insecureHTTPParser` and `joinDuplicateHeaders` of a request are checked and shown
+  on `request`, but do not change how its response is read.
+- The `readableHighWaterMark` of `new net.Socket()` is checked, but has no effect.
+- The `timeout` option of `globalAgent` does not make a request emit `'timeout'`.
+- `agent._sessionCache` holds only what your program puts there.
+- A socket that your own `createConnection` returns must be a `net.Socket` or `tls.TLSSocket`.
+- An idle connection is used again only for the same host, port and TLS options, whatever `getName`
+  returns.
+- A request that takes an idle connection just as the server closes it fails with `ECONNRESET`, as in
+  Node.js. Check `request.reusedSocket` and send it again.

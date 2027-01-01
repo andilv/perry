@@ -1,4 +1,5 @@
 use super::*;
+use crate::fs::stats::StatFields;
 use crate::iter_result::iterator_result;
 // Disambiguate from the private `crate::fs::string_value` pulled in by the
 // `use crate::fs::*` glob below — this module wants the trunk's
@@ -27,7 +28,7 @@ use watch_abort::{
 };
 
 use crate::closure::{
-    js_closure_alloc, js_closure_get_capture_f64, js_closure_set_capture_f64, ClosureHeader,
+    ClosureHeader, js_closure_alloc, js_closure_get_capture_f64, js_closure_set_capture_f64,
 };
 
 const WATCH_FILE_DEFAULT_INTERVAL_MS: f64 = 5007.0;
@@ -36,6 +37,60 @@ const WATCH_FILE_DEFAULT_INTERVAL_MS: f64 = 5007.0;
 struct WatchListener {
     callback: f64,
     once: bool,
+}
+
+#[cfg(any(target_os = "wasi", test))]
+pub(super) fn poll_timer(id: usize) {
+    if FS_WATCHERS.with(|watchers| {
+        if let Some(state) = watchers.borrow_mut().get_mut(&id)
+            && let Backend::Timer(timer) = &mut state.backend
+        {
+            timer.step(id);
+            return true;
+        }
+        false
+    }) {
+        return;
+    }
+    PROMISE_WATCHERS.with(|watchers| {
+        if let Some(Backend::Timer(timer)) = watchers
+            .borrow_mut()
+            .get_mut(&id)
+            .and_then(|state| state.backend.as_mut())
+        {
+            timer.step(id);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn install_test_timer(id: usize, backend: Backend) {
+    FS_WATCHERS.with(|watchers| {
+        let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
+        watchers.borrow_mut().insert(
+            id,
+            FsWatchState {
+                path: String::new(),
+                recursive: false,
+                encoding: String::new(),
+                object_value: undefined,
+                backend,
+                refed: false,
+                listeners: HashMap::new(),
+                signal: undefined,
+                abort_listener: undefined,
+                async_ids: crate::async_hook_slots::AsyncResourceIds {
+                    async_id: 0,
+                    trigger_async_id: 0,
+                },
+            },
+        );
+    });
+}
+
+#[cfg(test)]
+pub(super) fn remove_test_timer(id: usize) {
+    FS_WATCHERS.with(|watchers| watchers.borrow_mut().remove(&id));
 }
 
 struct FsWatchState {
@@ -64,7 +119,7 @@ struct StatSnapshot {
     mode: u32,
     uid: f64,
     gid: f64,
-    nlink: f64,
+    links: FileLinks,
     atime_ms: f64,
     mtime_ms: f64,
     ctime_ms: f64,
@@ -252,7 +307,7 @@ fn remove_abort_listener(signal: f64, listener: f64) {
 }
 
 fn stat_snapshot(path: &str) -> Option<StatSnapshot> {
-    let meta = fs::metadata(path).ok()?;
+    let (meta, links) = metadata_and_links(path.as_ref(), true).ok()?;
     let ft = meta.file_type();
     #[cfg(unix)]
     let mode = meta.permissions().mode();
@@ -263,7 +318,6 @@ fn stat_snapshot(path: &str) -> Option<StatSnapshot> {
         0o666
     };
     let (uid, gid) = metadata_owner_ids(&meta);
-    let nlink = metadata_nlink(&meta);
     let (atime_ms, mtime_ms, ctime_ms, birthtime_ms) = metadata_times_ms(&meta);
     Some(StatSnapshot {
         is_file: ft.is_file(),
@@ -273,7 +327,7 @@ fn stat_snapshot(path: &str) -> Option<StatSnapshot> {
         mode,
         uid,
         gid,
-        nlink,
+        links,
         atime_ms,
         mtime_ms,
         ctime_ms,
@@ -288,9 +342,9 @@ fn zero_stat_snapshot() -> StatSnapshot {
         is_symlink: false,
         size: 0,
         mode: 0,
-        uid: -1.0,
-        gid: -1.0,
-        nlink: 0.0,
+        uid: 0.0,
+        gid: 0.0,
+        links: FileLinks::default(),
         atime_ms: 0.0,
         mtime_ms: 0.0,
         ctime_ms: 0.0,
@@ -301,18 +355,20 @@ fn zero_stat_snapshot() -> StatSnapshot {
 fn build_stat_value(snapshot: &StatSnapshot, bigint: bool) -> f64 {
     unsafe {
         build_stats_object(
-            snapshot.is_file,
-            snapshot.is_dir,
-            snapshot.is_symlink,
-            snapshot.size,
-            snapshot.mode,
-            snapshot.uid,
-            snapshot.gid,
-            snapshot.nlink,
-            snapshot.atime_ms,
-            snapshot.mtime_ms,
-            snapshot.ctime_ms,
-            snapshot.birthtime_ms,
+            StatFields {
+                is_file: snapshot.is_file,
+                is_dir: snapshot.is_dir,
+                is_symlink: snapshot.is_symlink,
+                size: snapshot.size,
+                mode: snapshot.mode,
+                uid: snapshot.uid,
+                gid: snapshot.gid,
+                links: snapshot.links,
+                atime_ms: snapshot.atime_ms,
+                mtime_ms: snapshot.mtime_ms,
+                ctime_ms: snapshot.ctime_ms,
+                birthtime_ms: snapshot.birthtime_ms,
+            },
             bigint,
             None,
         )
@@ -336,10 +392,10 @@ fn take_event_listeners(
     event: &str,
 ) -> Vec<WatchListener> {
     let snapshot = listeners.get(event).cloned().unwrap_or_default();
-    if snapshot.iter().any(|listener| listener.once) {
-        if let Some(list) = listeners.get_mut(event) {
-            list.retain(|listener| !listener.once);
-        }
+    if snapshot.iter().any(|listener| listener.once)
+        && let Some(list) = listeners.get_mut(event)
+    {
+        list.retain(|listener| !listener.once);
     }
     snapshot
 }
@@ -484,11 +540,8 @@ fn emit_watch_file_change(
     let prev_value = build_stat_value(prev, bigint);
     let args = [curr_handle.get_nanbox_f64(), prev_value];
     let arg_handles = scope.root_nanbox_f64_slice(&args);
-    let refreshed_callbacks =
-        crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(&callback_handles);
-    let refreshed_args = crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(&arg_handles);
-    for callback in refreshed_callbacks {
-        let cb = extract_closure_ptr(callback);
+    for callback in &callback_handles {
+        let cb = extract_closure_ptr(callback.get_nanbox_f64());
         if cb.is_null() {
             continue;
         }
@@ -496,8 +549,8 @@ fn emit_watch_file_change(
             crate::closure::js_closure_call2(
                 cb,
                 crate::closure::JsThis::from_f64(object_handle.get_nanbox_f64()),
-                refreshed_args[0],
-                refreshed_args[1],
+                arg_handles[0].get_nanbox_f64(),
+                arg_handles[1].get_nanbox_f64(),
             );
         });
     }
@@ -519,11 +572,16 @@ fn close_fs_watcher(id: usize) {
     } = state;
     // Release the OS watch before any user code runs.
     drop(backend);
+    // The watcher is out of its registry: nothing else names its listeners.
+    // The calls below allocate.
+    let close_listeners: crate::gc::HeldValues = take_event_listeners(&mut listeners, "close")
+        .iter()
+        .map(|listener| listener.callback)
+        .collect();
     crate::async_hook_slots::destroy(async_ids.async_id);
     remove_abort_listener(signal, abort_listener);
-    let close_listeners = take_event_listeners(&mut listeners, "close");
-    for listener in close_listeners {
-        emit_listener0(object_value, listener.callback);
+    for &callback in &close_listeners {
+        emit_listener0(object_value, callback);
     }
 }
 
@@ -541,14 +599,21 @@ fn close_watch_file_state(id: usize) {
     }
 }
 
-fn close_promise_watcher_return(id: usize) -> Vec<*mut crate::promise::Promise> {
+/// The pending promises, as values.
+fn close_promise_watcher_return(id: usize) -> crate::gc::HeldValues {
     let removed = PROMISE_WATCHERS.with(|watchers| watchers.borrow_mut().remove(&id));
     let Some(state) = removed else {
-        return Vec::new();
+        return crate::gc::HeldValues::new();
     };
+    let pending = state
+        .pending
+        .iter()
+        .copied()
+        .map(promise_value_from_ptr)
+        .collect();
     drop(state.backend);
     remove_abort_listener(state.signal, state.abort_listener);
-    state.pending.into_iter().collect()
+    pending
 }
 
 fn set_named_field(obj: *mut crate::object::ObjectHeader, name: &[u8], value: f64) {
@@ -936,9 +1001,7 @@ extern "C" fn watch_file_poll_impl(
     let id = js_closure_get_capture_f64(closure, 0) as usize;
     let delivery = WATCH_FILE_STATES.with(|states| {
         let mut states = states.borrow_mut();
-        let Some(state) = states.get_mut(&id) else {
-            return None;
-        };
+        let state = states.get_mut(&id)?;
         let current = stat_snapshot(&state.path);
         if current == state.previous {
             return None;
@@ -951,6 +1014,30 @@ extern "C" fn watch_file_poll_impl(
     });
     if let Some((object_value, callbacks, curr, prev, bigint)) = delivery {
         emit_watch_file_change(object_value, callbacks, &curr, &prev, bigint);
+    }
+    undefined_value()
+}
+
+/// The first stat of a watched file found nothing: node calls the listeners
+/// once for it, with two empty Stats. Not when a poll has seen the file since,
+/// or the watcher is gone.
+extern "C" fn watch_file_missing_impl(
+    closure: *const ClosureHeader,
+    _this: crate::closure::JsThis,
+) -> f64 {
+    let id = js_closure_get_capture_f64(closure, 0) as usize;
+    let delivery = WATCH_FILE_STATES.with(|states| {
+        let mut states = states.borrow_mut();
+        let state = states.get_mut(&id)?;
+        if state.previous.is_some() {
+            return None;
+        }
+        let callbacks = take_event_listeners(&mut state.listeners, "change");
+        Some((state.object_value, callbacks, state.bigint))
+    });
+    if let Some((object_value, callbacks, bigint)) = delivery {
+        let empty = zero_stat_snapshot();
+        emit_watch_file_change(object_value, callbacks, &empty, &empty, bigint);
     }
     undefined_value()
 }
@@ -1299,8 +1386,10 @@ extern "C" fn promise_watcher_return_impl(
 ) -> f64 {
     let id = js_closure_get_capture_f64(closure, 0) as usize;
     let pending = close_promise_watcher_return(id);
-    for promise in pending {
-        resolve_promise_done(promise);
+    for &promise in &pending {
+        resolve_promise_done(
+            crate::value::js_nanbox_get_pointer(promise) as *mut crate::promise::Promise
+        );
     }
     resolved_iterator_promise(undefined_value(), true)
 }
@@ -1496,7 +1585,7 @@ pub(crate) fn js_fs_promises_glob_iterator(pattern_value: f64, options_value: f6
     let (entries, with_file_types, validation_error) =
         match run_fs_glob_result(pattern_value, options_value) {
             Ok(run) => (run.matches, run.with_file_types, None),
-            Err(err) => (Vec::new(), false, Some(err)),
+            Err(err) => failed_glob(err),
         };
     let id = next_glob_iterator_id();
     GLOB_ITERATORS.with(|iterators| {
@@ -1518,7 +1607,7 @@ pub(crate) fn js_bun_glob_async_iterator(pattern_value: f64, options_value: f64)
     let (entries, with_file_types, validation_error) =
         match run_bun_glob_result(pattern_value, options_value) {
             Ok(run) => (run.matches, run.with_file_types, None),
-            Err(err) => (Vec::new(), false, Some(err)),
+            Err(err) => failed_glob(err),
         };
     let id = next_glob_iterator_id();
     GLOB_ITERATORS.with(|iterators| {
@@ -1680,12 +1769,16 @@ pub extern "C" fn js_fs_watch_file(path_value: f64, arg1: f64, arg2: f64) -> f64
         });
     }
     let id = next_watch_id();
-    let object_value = build_stat_watcher_object(id);
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let options = scope.root_nanbox_f64(options_value);
+    let listener = scope.root_nanbox_f64(listener);
+    let object = scope.root_nanbox_f64(build_stat_watcher_object(id));
     let async_id =
-        crate::async_hook_slots::init_resource("STATWATCHER", object_value, true).async_id;
-    let interval = option_interval_ms(options_value);
-    let persistent = option_bool_default_local(options_value, b"persistent", true);
-    let bigint = unsafe { options_bool_field(options_value, b"bigint") };
+        crate::async_hook_slots::init_resource("STATWATCHER", object.get_nanbox_f64(), true)
+            .async_id;
+    let interval = option_interval_ms(options.get_nanbox_f64());
+    let persistent = option_bool_default_local(options.get_nanbox_f64(), b"persistent", true);
+    let bigint = unsafe { options_bool_field(options.get_nanbox_f64(), b"bigint") };
     let timer_callback = poll_closure_value(
         crate::fn_info!(watch_file_poll_impl, 0; with_declared(0)),
         id,
@@ -1694,18 +1787,25 @@ pub extern "C" fn js_fs_watch_file(path_value: f64, arg1: f64, arg2: f64) -> f64
     if !persistent {
         crate::timer::js_timer_unref(timer_id);
     }
+    let previous = stat_snapshot(&path);
+    let missing = previous.is_none();
     let mut listeners = HashMap::new();
-    add_listener(&mut listeners, "change".to_string(), listener, false);
+    add_listener(
+        &mut listeners,
+        "change".to_string(),
+        listener.get_nanbox_f64(),
+        false,
+    );
     WATCH_FILE_STATES.with(|states| {
         states.borrow_mut().insert(
             id,
             WatchFileState {
                 path: path.clone(),
-                object_value,
+                object_value: object.get_nanbox_f64(),
                 timer_id,
                 async_id,
                 bigint,
-                previous: stat_snapshot(&path),
+                previous,
                 listeners,
             },
         );
@@ -1713,7 +1813,15 @@ pub extern "C" fn js_fs_watch_file(path_value: f64, arg1: f64, arg2: f64) -> f64
     WATCH_FILE_PATHS.with(|paths| {
         paths.borrow_mut().insert(path, id);
     });
-    object_value
+    if missing {
+        let report = poll_closure_value(
+            crate::fn_info!(watch_file_missing_impl, 0; with_declared(0)),
+            id,
+        );
+        // A "Timeout" as the poll is: the watcher is the one STATWATCHER.
+        crate::timer::schedule_native_callback(report as i64, &[], "Timeout");
+    }
+    object.get_nanbox_f64()
 }
 
 // The listener is compared, never called or kept.
@@ -1863,6 +1971,26 @@ pub(crate) fn scan_fs_watcher_roots_mut(visitor: &mut crate::gc::RuntimeRootVisi
             }
         }
     });
+}
+
+/// The error a glob ended with waits in its state for the first `next()`.
+fn scan_glob_iterator_roots_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
+    GLOB_ITERATORS.with(|iterators| {
+        for state in iterators.borrow_mut().values_mut() {
+            if let Some(error) = &mut state.validation_error {
+                visitor.visit_nanbox_f64_slot(error);
+            }
+        }
+    });
+}
+
+/// The state of a glob that ended with `error`.
+fn failed_glob(error: f64) -> (Vec<FsGlobMatch>, bool, Option<f64>) {
+    crate::gc::gc_register_mutable_root_scanner_named_once(
+        "crate::fs::scan_glob_iterator_roots_mut",
+        scan_glob_iterator_roots_mut,
+    );
+    (Vec::new(), false, Some(error))
 }
 
 pub(crate) fn promise_value_fs(value: f64) -> f64 {

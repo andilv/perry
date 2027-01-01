@@ -4,8 +4,7 @@
 
 This suite uses Node.js 26.5.0 as the exact oracle. The audit covers public
 `node:dgram` behavior that can run with loopback addresses, ephemeral ports,
-small payloads, and bounded event-loop turns. It does not use
-`tests/fixtures/programs/test_parity_*.ts`.
+small payloads, and bounded event-loop turns.
 
 The fixtures adapt upstream contracts instead of copying the upstream harness.
 Every network fixture closes its sockets and avoids Internet access, fixed
@@ -240,7 +239,7 @@ for name, command in {
 ```text
 
 cargo fmt --all -- --check
-./scripts/check_file_size.sh
+./scripts/check/check_file_size.sh
 python3 -m json.tool tests/parity/node_suite_baseline.json
 git diff --check
 ```

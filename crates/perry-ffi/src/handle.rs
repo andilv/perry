@@ -124,7 +124,8 @@ pub type HandleIdBuildHasher = std::hash::BuildHasherDefault<HandleIdHasher>;
 static HANDLES: Lazy<DashMap<Handle, Arc<NativePayloadCell>, HandleIdBuildHasher>> =
     Lazy::new(|| DashMap::with_hasher(HandleIdBuildHasher::default()));
 static DEFERRED: crate::DeferredCells = crate::DeferredCells::new();
-const FFI_HANDLE_ID_START: Handle = 1;
+/// 1 is the `node:readline` interface of `process.stdin`.
+const FFI_HANDLE_ID_START: Handle = 2;
 
 // ---------------------------------------------------------------------------
 // Per-type id index for rarely-instanced, frequently-enumerated types.
@@ -271,8 +272,9 @@ pub fn drain_quarantined_handles() -> usize {
     REGISTRATIONS.drain(Instant::now())
 }
 
-static ROOT_SCANNERS: Lazy<Mutex<Vec<fn(&mut dyn FnMut(f64))>>> =
-    Lazy::new(|| Mutex::new(Vec::new()));
+type RootScanner = fn(&mut dyn FnMut(f64));
+
+static ROOT_SCANNERS: Lazy<Mutex<Vec<RootScanner>>> = Lazy::new(|| Mutex::new(Vec::new()));
 static MUTABLE_ROOT_SCANNERS: Lazy<Mutex<Vec<NamedGcMutableRootScanner>>> =
     Lazy::new(|| Mutex::new(Vec::new()));
 
@@ -304,6 +306,8 @@ const FFI_ROOT_SLOT_NANBOX_U64: u32 = 5;
 unsafe extern "C" {
     fn perry_ffi_gc_register_root_scanner(scanner: PerryFfiRootScanner);
     fn perry_ffi_gc_root_visitor_is_full_mark(ctx: *mut c_void) -> bool;
+    fn perry_ffi_gc_cycle_starts() -> bool;
+    fn perry_ffi_gc_judged_edges_of(id: u64);
     fn perry_ffi_gc_register_mutable_root_scanner_named(
         source_ptr: *const u8,
         source_len: usize,
@@ -395,10 +399,33 @@ pub type GcMutableRootScanner = for<'a> fn(&mut GcRootVisitor<'a>);
 pub struct GcRootVisitor<'a> {
     visit: PerryFfiMutableRootVisitor,
     ctx: *mut c_void,
+    scan: RootScan,
     _marker: PhantomData<&'a mut ()>,
 }
 
+/// What a root scan is to the payloads only JS values own.
+#[derive(Clone, Copy)]
+pub(crate) enum RootScan {
+    /// It decides about them.
+    Full,
+    /// A young collection, the start of a marking cycle that will.
+    CycleStart,
+    Other,
+}
+
 impl<'a> GcRootVisitor<'a> {
+    pub(crate) fn scan(&self) -> RootScan {
+        self.scan
+    }
+    /// A young collection, the start of a marking cycle. It asks for the handle ids that
+    /// native code names, as a full mark does, but reads no payload: they may be visited
+    /// inside a registry walk.
+    pub fn is_cycle_start(&self) -> bool {
+        matches!(self.scan, RootScan::CycleStart)
+    }
+    pub(crate) fn judged_edges_of(&mut self, id: u64) {
+        unsafe { perry_ffi_gc_judged_edges_of(id) };
+    }
     /// Whether this visitor is performing a full reachability mark.
     pub fn is_full_mark(&self) -> bool {
         unsafe { perry_ffi_gc_root_visitor_is_full_mark(self.ctx) }
@@ -406,9 +433,17 @@ impl<'a> GcRootVisitor<'a> {
 
     #[inline]
     fn new(visit: PerryFfiMutableRootVisitor, ctx: *mut c_void) -> Self {
+        let scan = if unsafe { perry_ffi_gc_root_visitor_is_full_mark(ctx) } {
+            RootScan::Full
+        } else if unsafe { perry_ffi_gc_cycle_starts() } {
+            RootScan::CycleStart
+        } else {
+            RootScan::Other
+        };
         Self {
             visit,
             ctx,
+            scan,
             _marker: PhantomData,
         }
     }
@@ -486,11 +521,20 @@ impl<'a> GcRootVisitor<'a> {
 /// `T` must be `Send + Sync + 'static` — the registry is shared
 /// across threads (tokio workers may resolve promises that touch
 /// handle data while the main thread is also touching it).
+///
+/// This is an allocation point: a handle trace the registry owes runs here,
+/// before the registration, as a cell allocation may collect. Hold no lock a
+/// root scanner takes, and root a JS value whose only copy lies in native heap
+/// memory.
 pub fn register_handle<T: 'static + Send + Sync>(value: T) -> Handle {
+    crate::handle_lifecycle::birth_point();
     crate::event_pump::ensure_handle_tick_hook_registered();
     ensure_handle_exists_probe_registered();
     crate::handle_lifecycle::note_registration();
-    let identity = match REGISTRATIONS.begin_registration(NativeRegistrationKind::Payload) {
+    let begin = || REGISTRATIONS.begin_registration(NativeRegistrationKind::Payload);
+    let identity = match begin()
+        .or_else(|error| crate::handle_lifecycle::retry_with_freed_ids(error, begin))
+    {
         Ok(identity) => identity,
         Err(error) => {
             drop(value);
@@ -659,7 +703,7 @@ pub fn take_handle<T: 'static + Send + Sync>(handle: Handle) -> Option<T> {
     if cell(handle).is_some_and(|cell| cell.borrowed_here()) {
         return None;
     }
-    remove_payload(handle, None)
+    remove_payload(handle)
         .and_then(|boxed| boxed.downcast::<T>().ok())
         .map(|boxed| *boxed)
 }
@@ -670,24 +714,12 @@ pub fn take_handle<T: 'static + Send + Sync>(handle: Handle) -> Option<T> {
 /// payload is dropped when the outermost such closure returns. Another
 /// thread's borrow is waited for.
 pub fn drop_handle(handle: Handle) -> bool {
-    retire_payload(handle, None)
-}
-
-/// Remove the current payload and return whether a payload was removed.
-/// Its id is reused only after a full trace that began at or after `deadline`
-/// proves no value names it; retained leases do not retain the removed payload.
-/// Inside a closure of the same handle it behaves as [`drop_handle`] does.
-pub fn drop_handle_until(handle: Handle, deadline: Instant) -> bool {
-    retire_payload(handle, Some(deadline))
-}
-
-fn retire_payload(handle: Handle, deadline: Option<Instant>) -> bool {
     let Some(identity) = REGISTRATIONS.begin_retirement(handle, NativeRegistrationKind::Payload)
     else {
         return false;
     };
     let removal = unpublish(handle);
-    park(identity, deadline);
+    park(identity, None);
     match removal {
         Some(PayloadRemoval::Taken(payload)) => {
             drop(payload);
@@ -698,10 +730,10 @@ fn retire_payload(handle: Handle, deadline: Option<Instant>) -> bool {
     }
 }
 
-fn remove_payload(handle: Handle, deadline: Option<Instant>) -> Option<Box<dyn Any + Send + Sync>> {
+fn remove_payload(handle: Handle) -> Option<Box<dyn Any + Send + Sync>> {
     let identity = REGISTRATIONS.begin_retirement(handle, NativeRegistrationKind::Payload)?;
     let removal = unpublish(handle);
-    park(identity, deadline);
+    park(identity, None);
     match removal {
         Some(PayloadRemoval::Taken(payload)) => Some(payload),
         _ => None,
@@ -1293,16 +1325,20 @@ mod tests {
 
     #[test]
     fn young_survivors_do_not_raise_the_trace_trigger() {
-        use crate::handle_lifecycle::{trace_trigger_for_tests, MIN_TRIGGER};
+        use crate::handle_lifecycle::{MIN_TRIGGER, finished_full_traces, trace_trigger_for_tests};
         let _serial = recycle_serial();
         collect_unobserved();
+        // A registration answers a request for a trace with a real one. All ids exist
+        // before the first is parked, so no trace runs between the parks and every id is
+        // young in the next one.
+        let traces = finished_full_traces();
         let ids: Vec<Handle> = (0..3 * MIN_TRIGGER)
-            .map(|i| {
-                let h = register_handle(i as u32);
-                assert!(drop_handle(h));
-                h
-            })
+            .map(|i| register_handle(i as u32))
             .collect();
+        for &h in &ids {
+            assert!(drop_handle(h));
+        }
+        assert_eq!(finished_full_traces(), traces, "premise: no trace yet");
         // One trace keeps every id as young: they say nothing about what the
         // program holds, so the trigger must not grow on them.
         trace_observing(&[]);
@@ -1316,6 +1352,29 @@ mod tests {
         assert!(ids[MIN_TRIGGER..].iter().all(|&h| reissuable(h)));
         collect_unobserved();
         assert_eq!(trace_trigger_for_tests(), (MIN_TRIGGER, 0));
+    }
+
+    /// The counter-check of that premise: where registrations and parks alternate, a real
+    /// trace runs between them, so one more decides the ids parked before it.
+    #[cfg(feature = "runtime-link")]
+    #[test]
+    fn a_registration_serves_the_trace_that_parking_asked_for() {
+        use crate::handle_lifecycle::{MIN_TRIGGER, finished_full_traces};
+        let _serial = recycle_serial();
+        collect_unobserved();
+        let traces = finished_full_traces();
+        let ids: Vec<Handle> = (0..3 * MIN_TRIGGER)
+            .map(|i| {
+                let h = register_handle(i as u32);
+                assert!(drop_handle(h));
+                h
+            })
+            .collect();
+        assert!(finished_full_traces() > traces, "a real trace ran");
+        trace_observing(&[]);
+        assert!(reissuable(ids[0]), "parked before it: its second trace");
+        assert!(!reissuable(ids[ids.len() - 1]), "parked after it: young");
+        collect_unobserved();
     }
 
     #[test]
@@ -1375,11 +1434,8 @@ mod tests {
     #[test]
     fn a_grace_deadline_outlives_unobserved_traces() {
         let _serial = recycle_serial();
-        let h = register_handle(6_u8);
-        assert!(drop_handle_until(
-            h,
-            Instant::now() + Duration::from_secs(3600)
-        ));
+        let h = reserve_handle_id();
+        free_handle_id_until(h, Instant::now() + Duration::from_secs(3600));
         collect_unobserved();
         crate::handle_lifecycle::trace_phase_for_tests(0);
         assert!(crate::handle_lifecycle::is_live_for_tests(boxed(h)));
@@ -1419,10 +1475,10 @@ mod tests {
     /// binary now share RECYCLE_TEST_LOCK, so no other fixture may drain or
     /// consume a row during this interval. The existing bounded retry still
     /// distinguishes reuse from a removal path that never queues any ids.
-    fn drop_then_register_reusing<T: 'static + Send + Sync>(id: Handle, value: T) -> Handle
-    where
-        T: Clone,
-    {
+    fn drop_then_register_reusing<T: 'static + Send + Sync + Clone>(
+        id: Handle,
+        value: T,
+    ) -> Handle {
         assert!(drop_handle(id), "the id to recycle must have been live");
         for _ in 0..10_000 {
             // Promote prior-tick quarantined ids to the freelist (the host
@@ -1562,115 +1618,6 @@ mod tests {
             with_handle::<Response, _, _>(h3, |r| r.buffered_body.clone()).expect("R3 is live");
         assert_eq!(r3_body, b"request-3-body");
         drop_handle(h3);
-    }
-
-    #[test]
-    fn deadline_gated_id_survives_ticks_until_grace_then_recycles() {
-        // The LONG-ASYNC use-after-recycle regression — the residual window the
-        // one-tick quarantine does NOT cover. Models the HTTP reaper finalizing a
-        // response that never ended (`writable_ended` unset — peer disconnect or
-        // server force-close) while its handler is still suspended on a slow
-        // upstream `await`: response R1 is registered under id `h`; the reaper
-        // finalizes the request WITHOUT the handler ending the response
-        // (`drop_handle_until(h, grace_deadline)`) because the peer is gone, so
-        // `h` enters the deadline-gated quarantine; many pump ticks pass (each
-        // draining); then the handler resumes — still within the grace window —
-        // and its stale `res.write` fires carrying only the bare id `h`.
-        //
-        // With a one-tick quarantine, the first drain would have promoted `h`
-        // (and a new request could have re-minted it), so the resumed write would
-        // mutate a LIVE response — cross-request body corruption that is NOT a
-        // write-after-end (the handler never called `end()`). The deadline-gated
-        // quarantine keeps `h` parked across EVERY tick until the grace deadline
-        // passes, so the stale write no-ops against an empty slot for the whole
-        // window — then `h` recycles cleanly once the request is definitively
-        // dead.
-        let _serial = recycle_serial();
-
-        #[derive(Clone)]
-        struct Response {
-            buffered_body: Vec<u8>,
-        }
-
-        // Register R1 (the suspended handler holds this bare id).
-        let h = register_handle(Response {
-            buffered_body: b"request-1-body".to_vec(),
-        });
-
-        // The reaper finalizes WITHOUT end — defer recycling until a grace
-        // deadline well in the future (stand-in for `requestTimeout`).
-        let grace = Instant::now() + Duration::from_secs(3600);
-        assert!(drop_handle_until(h, grace));
-
-        // Several pump ticks pass. Each drain must leave `h` parked because its
-        // deadline has not elapsed — so a new request can never be handed `h`.
-        // (Fail-before: a one-tick quarantine promotes `h` on the first drain,
-        // making the assertion below fail.)
-        for _ in 0..5 {
-            collect_unobserved();
-            let probe = register_handle(0_i64);
-            assert_ne!(
-                probe, h,
-                "a deadline-gated id must not be recycled before its grace \
-                 deadline — reusing it lets a long-suspended handler corrupt a \
-                 new request's response"
-            );
-            drop_handle(probe);
-        }
-
-        // The stale write fires against `h`. While `h` is parked it maps to
-        // nothing, so the write no-ops against an empty slot — no bleed.
-        let appended = with_handle_mut::<Response, _, _>(h, |r| {
-            r.buffered_body.extend_from_slice(b"-STALE-WRITE");
-        });
-        assert!(
-            appended.is_none(),
-            "a stale write to a deadline-gated id must hit an empty slot, not a \
-             live object"
-        );
-
-        // Drain the far-future entry away so it can't leak into later tests
-        // (its deadline hasn't elapsed, so this is a no-op for `h` — but it
-        // clears the one-tick tier). Then prove the elapsed-deadline path DOES
-        // recycle: a separate id parked with an already-past deadline is
-        // promoted by the very next drain and reused cleanly, carrying no stale
-        // state. This is the post-grace tick, modeled deterministically (no
-        // sleep) with an id we fully control.
-        collect_unobserved();
-        let dead = register_handle(Response {
-            buffered_body: b"to-be-finalized".to_vec(),
-        });
-        assert!(drop_handle_until(
-            dead,
-            Instant::now() - Duration::from_secs(1)
-        ));
-        // The elapsed-deadline entry is eligible immediately; retry to absorb
-        // parallel tests racing the shared freelist (same pattern as
-        // `drop_then_register_reusing`).
-        let mut recycled = None;
-        for _ in 0..10_000 {
-            collect_unobserved();
-            let candidate = register_handle(Response {
-                buffered_body: b"request-2-body".to_vec(),
-            });
-            if candidate == dead {
-                recycled = Some(candidate);
-                break;
-            }
-            drop_handle(candidate);
-        }
-        let h2 = recycled.expect("an elapsed-deadline id must recycle once its grace passes");
-        let body = with_handle::<Response, _, _>(h2, |r| r.buffered_body.clone())
-            .expect("the recycled id resolves to the new response");
-        assert_eq!(
-            body, b"request-2-body",
-            "the recycled id carries the NEW response, never the finalized one"
-        );
-        drop_handle(h2);
-
-        // `h`'s far-future deadline entry stays parked — that is the point of
-        // the test. The freelist is bounded and the process-wide registry
-        // tolerates a held id, so this leaks nothing that matters across tests.
     }
 
     #[test]
@@ -1968,18 +1915,15 @@ fn scan_native_payload_roots(visitor: &mut GcRootVisitor<'_>) {
     // owner (`ParkedPayloadOwner::edges`); minors and relocation scans
     // rewrite every bag. The bags have their own lock and the visitor runs no
     // registry code, so the shard read locks may stay held.
-    let full_mark = visitor.is_full_mark();
     for entry in HANDLES.iter() {
-        if full_mark && !crate::handle_lifecycle::payload_edges_are_rooted(*entry.key()) {
-            continue;
-        }
-        entry.with_props_slot(|slot| visitor.visit_nanbox_u64_slot(slot));
+        visitor.payload(*entry.key(), |visitor| {
+            entry.with_props_slot(|slot| visitor.visit_nanbox_u64_slot(slot));
+        });
     }
     for (id, cell) in DEFERRED.snapshot() {
-        if full_mark && !crate::handle_lifecycle::payload_edges_are_rooted(id) {
-            continue;
-        }
-        cell.with_props_slot(|slot| visitor.visit_nanbox_u64_slot(slot));
+        visitor.payload(id, |visitor| {
+            cell.with_props_slot(|slot| visitor.visit_nanbox_u64_slot(slot));
+        });
     }
 }
 /// Called by the host's existing allocation-range teardown hook.

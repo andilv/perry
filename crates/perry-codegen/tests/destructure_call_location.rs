@@ -16,7 +16,7 @@
 //! check; with no `--debug-symbols` context, no location call is emitted (the
 //! default build stays byte-identical / overhead-free).
 
-use perry_codegen::{compile_module, AppMetadata, CompileOptions};
+use perry_codegen::{AppMetadata, CompileOptions, compile_module};
 use perry_hir::{Expr, Module, ModuleInitKind, Stmt};
 
 fn base_opts() -> CompileOptions {
@@ -53,7 +53,7 @@ fn base_opts() -> CompileOptions {
         constructor_param_counts: Default::default(),
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
-        imported_enums: Vec::new(),
+        imported_enums: Default::default(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -68,7 +68,7 @@ fn base_opts() -> CompileOptions {
         program_has_worker: false,
         program_has_thread_agents: false,
         needs_stdlib: false,
-        program_is_synchronous: false,
+        program_is_synchronous: true,
         needs_ui: false,
         needs_geisterhand: false,
         geisterhand_port: 7676,
@@ -87,10 +87,11 @@ fn base_opts() -> CompileOptions {
         module_init_deps: Vec::new(),
         program_has_tla: false,
         program_may_register_loader_hooks: false,
-        performance_now_is_clock: false,
-        process_stdio_unlinked: false,
+        performance_now_is_clock: false.into(),
+        process_stdio_unlinked: false.into(),
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
+        is_import_call_target: false,
         namespace_adopts_cjs_exports: false,
         debug_locations: false,
         module_source: None,
@@ -121,7 +122,24 @@ fn module_with_destructure_coercible() -> Module {
 
 #[test]
 fn destructure_emits_call_location_before_coercible_check() {
+    // CALLLOC1: on a target whose `Error` capture walks native frames nothing
+    // is stored per call: the destructure's line marker precedes the check, so
+    // the check's call instruction carries line 2 in the DWARF line table and
+    // `.stack` reads it from the frame. A Windows program walks no frames and
+    // stores the line.
+    let marker = "; perrydbg 2 destr.ts";
+    let store = "call void @js_set_call_location(";
+    for (target, line, absent) in [
+        ("x86_64-unknown-linux-gnu", marker, store),
+        ("x86_64-pc-windows-msvc", store, "; perrydbg 2 "),
+    ] {
+        check_line_before_coercible(target, line, absent);
+    }
+}
+
+fn check_line_before_coercible(target: &str, line: &str, absent: &str) {
     let mut opts = base_opts();
+    opts.target = Some(target.to_string());
     opts.debug_locations = true;
     // "x();\nconst {a} = o;\n" — BytePos 8 lands on line 2.
     opts.module_source = Some("x();\nconst {a} = o;\n".to_string());
@@ -129,24 +147,17 @@ fn destructure_emits_call_location_before_coercible_check() {
     let ir = String::from_utf8(compile_module(&module_with_destructure_coercible(), opts).unwrap())
         .expect("LLVM IR should be UTF-8");
 
-    // CALLLOC1: on a target whose `Error` capture walks native frames (every
-    // host this test runs on), nothing is stored per call: the destructure's
-    // line marker precedes the check, so the check's call instruction carries
-    // line 2 in the DWARF line table and `.stack` reads it from the frame.
-    let marker = ir
-        .find("; perrydbg 2 destr.ts")
-        .expect("expected the destructure's line marker under --debug-symbols:\n");
+    let at = ir
+        .find(line)
+        .unwrap_or_else(|| panic!("{target}: no `{line}` under --debug-symbols:\n{ir}"));
     let coercible = ir
         .find("call double @js_require_object_coercible")
         .expect("expected a js_require_object_coercible call in IR");
     assert!(
-        marker < coercible,
-        "the line marker must precede js_require_object_coercible:\n{ir}"
+        at < coercible,
+        "{target}: the line must precede js_require_object_coercible:\n{ir}"
     );
-    assert!(
-        !ir.contains("call void @js_set_call_location"),
-        "no per-call location store where frames are walked:\n{ir}"
-    );
+    assert!(!ir.contains(absent), "{target}: `{absent}` in\n{ir}");
 }
 
 #[test]

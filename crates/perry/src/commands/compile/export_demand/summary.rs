@@ -9,7 +9,7 @@ use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitWith};
 
 /// One module's summary.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Summary {
     /// The item count and spans the plan was made for: the second walk
     /// prunes only the same body.
@@ -17,6 +17,7 @@ pub(crate) struct Summary {
     /// False when any binding can be read by name at run time (direct
     /// `eval`, `with`) or the module is not an ES module (`export =`,
     /// a CommonJS wrap): every item stays and every import is used whole.
+    /// Also false for a native file, whose unused functions are checked too.
     pub prunable: bool,
     pub items: Vec<Item>,
     /// Locals whose value can be a function that reads `this`: a namespace
@@ -27,7 +28,7 @@ pub(crate) struct Summary {
     pub constructors: HashSet<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Item {
     pub kind: Kind,
     /// Module-scope bindings this item creates.
@@ -441,10 +442,10 @@ struct RuntimeNames {
 }
 impl Visit for RuntimeNames {
     fn visit_call_expr(&mut self, call: &ast::CallExpr) {
-        if let ast::Callee::Expr(callee) = &call.callee {
-            if matches!(&**callee, ast::Expr::Ident(id) if &*id.sym == "eval") {
-                self.found = true;
-            }
+        if let ast::Callee::Expr(callee) = &call.callee
+            && matches!(&**callee, ast::Expr::Ident(id) if &*id.sym == "eval")
+        {
+            self.found = true;
         }
         call.visit_children_with(self);
     }
@@ -513,10 +514,10 @@ impl Visit for Mentions<'_> {
     /// A Solid directive `use:focus` reads the binding `focus` once the JSX
     /// is expanded, which happens after this walk (#17238).
     fn visit_jsx_attr_name(&mut self, name: &ast::JSXAttrName) {
-        if let ast::JSXAttrName::JSXNamespacedName(n) = name {
-            if &*n.ns.sym == "use" {
-                self.ident(&n.name.sym);
-            }
+        if let ast::JSXAttrName::JSXNamespacedName(n) = name
+            && &*n.ns.sym == "use"
+        {
+            self.ident(&n.name.sym);
         }
     }
 }
@@ -780,10 +781,10 @@ fn note_this(decl: &ast::Decl, out: &mut HashSet<String>) {
         }
         ast::Decl::Var(var) => {
             for d in &var.decls {
-                if let (ast::Pat::Ident(id), Some(init)) = (&d.name, &d.init) {
-                    if var.kind != ast::VarDeclKind::Const || value_reads_this(init) {
-                        out.insert(id.id.sym.to_string());
-                    }
+                if let (ast::Pat::Ident(id), Some(init)) = (&d.name, &d.init)
+                    && (var.kind != ast::VarDeclKind::Const || value_reads_this(init))
+                {
+                    out.insert(id.id.sym.to_string());
                 }
             }
         }

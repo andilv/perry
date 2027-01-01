@@ -6,8 +6,8 @@
 use super::create_file_at_w::CreateFileAtW;
 use super::prepare_open_options_for_open;
 use crate::filesystem::primitives::{
-    errors, file_path, get_access_mode, get_creation_mode, get_flags_and_attributes,
-    FollowSymlinks, OpenOptions, OpenUncheckedError, SymlinkKind,
+    FollowSymlinks, OpenOptions, OpenUncheckedError, SymlinkKind, errors, file_path,
+    get_access_mode, get_creation_mode, get_flags_and_attributes,
 };
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -125,7 +125,6 @@ fn open_at(start: &fs::File, path: &Path, opts: &OpenOptions) -> io::Result<fs::
                 opts.ext.security_attributes,
                 get_creation_mode(opts)?,
                 get_flags_and_attributes(opts),
-                0 as HANDLE,
             )
         };
 
@@ -195,10 +194,8 @@ fn handle_open_result(
             // is expected to always succeed for normal files, but this will
             // fail if a directory was opened as directories don't support
             // truncation.
-            if manually_trunc {
-                if let Err(e) = f.set_len(0) {
-                    return Err(OpenUncheckedError::Other(e));
-                }
+            if manually_trunc && let Err(e) = f.set_len(0) {
+                return Err(OpenUncheckedError::Other(e));
             }
             Ok(f)
         }

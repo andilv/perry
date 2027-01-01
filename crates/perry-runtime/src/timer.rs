@@ -24,30 +24,31 @@
 mod async_lifecycle;
 mod mock;
 mod phases;
+use crate::timer::store::Due;
 pub use phases::timers_phase_has_run;
 mod store;
 #[cfg(all(perry_gc_instruments, target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use store::snap_pending_timers;
 
-use crate::promise::{js_promise_new, Promise};
+use crate::promise::{Promise, js_promise_new};
 use async_lifecycle::enqueue_destroy_ids;
 use mock::{
-    mock_clear_immediate, mock_clear_interval, mock_clear_timeout, schedule_mock_callback_timer,
-    schedule_mock_interval_timer,
+    mock_clear_immediate, mock_clear_interval, mock_clear_timeout, schedule_mock_abort_timeout,
+    schedule_mock_callback_timer, schedule_mock_interval_timer,
 };
 use std::any::Any;
 use std::sync::{
-    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     Mutex,
+    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 use store::{Class, Entry};
 
 pub use mock::{
+    MOCK_TIMERS_ALL_APIS, MOCK_TIMERS_API_ABORT_SIGNAL_TIMEOUT, MOCK_TIMERS_API_DATE,
+    MOCK_TIMERS_API_SET_IMMEDIATE, MOCK_TIMERS_API_SET_INTERVAL, MOCK_TIMERS_API_SET_TIMEOUT,
     js_mock_timers_date_now, js_mock_timers_enable, js_mock_timers_real_now_ms,
     js_mock_timers_reset, js_mock_timers_run_all, js_mock_timers_set_time, js_mock_timers_tick,
-    MOCK_TIMERS_ALL_APIS, MOCK_TIMERS_API_DATE, MOCK_TIMERS_API_SET_IMMEDIATE,
-    MOCK_TIMERS_API_SET_INTERVAL, MOCK_TIMERS_API_SET_TIMEOUT,
 };
 
 unsafe extern "C" {
@@ -215,6 +216,7 @@ pub extern "C" fn js_timer_tick_if_refed() -> i32 {
 /// One turn of a nested loop (`await` or the UI host). The enclosing callback
 /// yields here. Its timer has already left the heap or been rearmed, so the
 /// nested phases can run while ordinary drains inside callbacks stay guarded.
+/// The enclosing timers phase, if there is one, goes on afterwards.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_await_loop_tick_timers() -> i32 {
     let saved = TIMER_CALLBACK_DISPATCH_DEPTH.with(|depth| {
@@ -222,8 +224,12 @@ pub extern "C" fn js_await_loop_tick_timers() -> i32 {
         depth.set(0);
         v
     });
+    let outer = (saved > 0).then(|| store::with_current(|timers| timers.phase_state()));
     let fired =
         phases::run_timers_phase() + phases::run_poll_callbacks() + phases::run_check_phase();
+    if let Some(outer) = outer {
+        store::with_current(|timers| timers.restore_phase(outer));
+    }
     TIMER_CALLBACK_DISPATCH_DEPTH.with(|depth| {
         depth.set(depth.get().saturating_add(saved));
     });
@@ -266,7 +272,14 @@ pub extern "C" fn js_immediate_has_pending() -> i32 {
     if crate::turnloop_net::eof_parked() || crate::turnloop_net::close_ready() {
         return 1;
     }
-    i32::from(store::check_pending())
+    // So is a checkpoint a thrown nextTick callback held: the check phase ends it.
+    i32::from(store::check_pending() || crate::promise::microtasks::checkpoint_held())
+}
+
+/// Whether timers' own check-phase work is queued, socket work left out.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn immediate_queued() -> bool {
+    store::check_pending()
 }
 
 /// The earliest deadline this agent must wake for, as an exact `Instant`.
@@ -293,8 +306,8 @@ pub(crate) fn next_timer_deadline() -> Option<Instant> {
 }
 
 /// The legacy C deadline shape: whole milliseconds until the next deadline
-/// (0 when due), or -1 when there is none. Kept for embedders and the legacy
-/// park; the primary agent's precise park reads the `Instant` directly.
+/// (0 when due), or -1 when there is none. Kept for embedders; both parks read
+/// the `Instant` directly.
 fn whole_ms_until(at: Option<Instant>, now: Instant) -> f64 {
     match at {
         None => -1.0,
@@ -387,6 +400,17 @@ enum CallbackTimerKind {
     Immediate,
 }
 
+/// What the callback of a scheduled entry runs with as `this`.
+#[derive(Clone, Copy)]
+enum Receiver {
+    /// The `Timeout` / `Immediate` object a JS timer builder returns.
+    Handle(CallbackTimerKind),
+    /// An object: node passes its request object (`RandomBytesJob`,
+    /// `ReadFileContext`, `QueryReqWrap`).
+    Job,
+    Undefined,
+}
+
 // Shared id counter across callback timers AND intervals so a handle id is
 // globally unique. Node treats Timeout/Interval as the same internal Timer
 // type, so `clearTimeout(intervalHandle)` and `clearInterval(timeoutHandle)`
@@ -395,6 +419,7 @@ static NEXT_TIMER_ID: Mutex<i64> = Mutex::new(1);
 
 mod gc_scan;
 mod handle_object;
+mod kept_start;
 mod ref_states;
 #[cfg(test)] // #7680: not re-exported; reach via `crate::timer::test_shared_queues::`
 pub(crate) mod test_shared_queues;
@@ -417,11 +442,11 @@ use handle_object::{timer_handle_id, timer_object};
 // Unconditional is safe: that consumer exists in every cfg, so this is never an
 // unused import. `TIMEOUT_CLASS_ID` still has no lib-build consumer and stays
 // test-gated.
-pub(crate) use handle_object::timer_handle_parts;
-#[cfg(test)]
-pub(crate) use handle_object::timer_prototypes_for_tests;
 #[cfg(test)]
 pub(crate) use handle_object::TIMEOUT_CLASS_ID;
+#[cfg(test)]
+pub(crate) use handle_object::timer_prototypes_for_tests;
+pub(crate) use handle_object::{set_handle_ref, timer_handle_parts};
 
 static WARNED_NEGATIVE_TIMER_DELAY: AtomicBool = AtomicBool::new(false);
 static WARNED_NAN_TIMER_DELAY: AtomicBool = AtomicBool::new(false);
@@ -452,8 +477,8 @@ fn timer_handle_value(id: i64) -> f64 {
     crate::value::js_nanbox_pointer(id)
 }
 
-fn call_timer_callback(
-    id: i64,
+/// Call the callback of a `mock.timers` entry: node applies it to undefined.
+fn call_mock_timer_callback(
     callback: i64,
     args: &[f64],
     context: &crate::async_context::AsyncContextSnapshot,
@@ -465,13 +490,12 @@ fn call_timer_callback(
     let previous = crate::async_context::enter_context(context);
     let mut previous = previous;
     let previous_roots = crate::async_context::root_snapshot(&scope, &previous);
-    let this_handle = scope.root_nanbox_f64(timer_handle_value(id));
     let a = crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(&arg_handles);
     let cb = callback_handle.get_raw_const_ptr::<crate::closure::ClosureHeader>();
     crate::exception::with_uncaught_trap(|| unsafe {
         crate::closure::js_closure_call_array(
             cb as i64,
-            crate::closure::JsThis::from_f64(this_handle.get_nanbox_f64()),
+            crate::closure::JsThis::from_f64(f64::from_bits(crate::value::TAG_UNDEFINED)),
             a.as_ptr(),
             a.len() as i64,
         );
@@ -494,38 +518,39 @@ fn next_timer_id() -> i64 {
 /// trap and with the timer handle installed as `this`. `scope` already roots
 /// nothing of this entry's: both the closure and the arguments are rooted here,
 /// and re-read immediately before the call, because installing the receiver is
-/// itself a collecting boundary. An undefined `js_handle` falls back to the id.
+/// itself a collecting boundary. Without a `js_handle` the callback gets the
+/// boxed id for a request object ([`Receiver::Job`]), else undefined. `left`
+/// runs when the callback is over (`with_uncaught_trap_and`).
 fn call_timer_callback_entry(
     scope: &crate::gc::RuntimeHandleScope,
     id: i64,
-    callback: i64,
-    args: &[f64],
+    callback: &crate::gc::RuntimeHandle<'_>,
+    args: &[crate::gc::RuntimeHandle<'_>],
     js_handle: &crate::gc::RuntimeHandle<'_>,
+    job_receiver: bool,
+    left: impl FnOnce(),
 ) {
-    let callback_handle =
-        scope.root_raw_const_ptr(callback as *const crate::closure::ClosureHeader);
-    let arg_handles = scope.root_nanbox_f64_slice(args);
     let receiver = {
         let handle = js_handle.get_nanbox_f64();
-        if crate::value::JSValue::from_bits(handle.to_bits()).is_undefined() {
+        if job_receiver {
             timer_handle_value(id)
         } else {
             handle
         }
     };
     let this_handle = scope.root_nanbox_f64(receiver);
-    crate::exception::with_uncaught_trap(|| {
-        let a = crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(&arg_handles);
-        let cb = callback_handle.get_raw_const_ptr::<crate::closure::ClosureHeader>();
+    let call = || {
+        let a = crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(args);
         unsafe {
             crate::closure::js_closure_call_array(
-                cb as i64,
+                crate::value::js_nanbox_get_pointer(callback.get_nanbox_f64()),
                 crate::closure::JsThis::from_f64(this_handle.get_nanbox_f64()),
                 a.as_ptr(),
                 a.len() as i64,
             );
         }
-    });
+    };
+    crate::exception::with_uncaught_trap_and(call, left);
 }
 
 fn timer_delay_text(delay_ms: f64) -> String {
@@ -660,6 +685,9 @@ pub extern "C" fn js_timer_unref(timer_id: i64) {
 /// `Timeout.refresh()` semantics. For intervals, resets the next-deadline
 /// cursor to one full interval from now. The handle's ref state is left alone —
 /// Node's `refresh()` re-inserts the timer and never re-refs it.
+///
+/// This finds a timer in the store: armed, or running its callback.
+/// `kept_start::refresh` is for the timers whose callback is over.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_timer_refresh(timer_id: i64) {
     let now = loop_now(ensure_initialized());
@@ -681,14 +709,14 @@ pub extern "C" fn js_timer_refresh(timer_id: i64) {
 /// the callable case so the codegen can pass it straight to the
 /// scheduling entry without a second unbox.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_timer_validate_callback(value: f64, fn_name_idx: i32) -> i64 {
+pub(crate) unsafe extern "C" fn js_timer_validate_callback(value: f64, fn_name_idx: i32) -> i64 {
     const POINTER_TAG: u64 = 0x7FFD_0000_0000_0000;
     const POINTER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
     let bits = value.to_bits();
     if (bits & !POINTER_MASK) == POINTER_TAG {
-        let ptr = (bits & POINTER_MASK) as usize;
-        if crate::closure::is_closure_ptr(ptr) {
-            return ptr as i64;
+        let callback = crate::closure::extract_closure_ptr(value);
+        if !callback.is_null() {
+            return callback as i64;
         }
     }
     // Promise executor resolve/reject callbacks are passed through this runtime
@@ -798,7 +826,7 @@ fn schedule_callback_timer(
         type_name,
         class,
         trigger_async_id,
-        None,
+        Receiver::Undefined,
     )
     .0
 }
@@ -808,6 +836,9 @@ fn schedule_callback_timer(
 /// async_hooks `init` fires and is the `resource` that hook receives, so
 /// `init(id, "Timeout", trigger, resource)`'s `resource === setTimeout(...)`,
 /// as in Node (#11583).
+///
+/// Only these timers can belong to `mock.timers`, which replaces the functions
+/// a program calls. A built-in module's own timers and completions stay real.
 fn schedule_js_timer(
     callback: i64,
     delay_ms: f64,
@@ -817,7 +848,16 @@ fn schedule_js_timer(
     kind: CallbackTimerKind,
 ) -> i64 {
     let delay_ms = normalize_timer_delay(delay_ms);
-    schedule_callback_timer_inner(callback, delay_ms, args, type_name, class, None, Some(kind)).1
+    let mocked = if class == Class::Interval {
+        schedule_mock_interval_timer(callback, delay_ms, args.clone())
+    } else {
+        schedule_mock_callback_timer(callback, delay_ms, args.clone(), kind)
+    };
+    if let Some(id) = mocked {
+        return timer_object(id, kind);
+    }
+    let receiver = Receiver::Handle(kind);
+    schedule_callback_timer_inner(callback, delay_ms, args, type_name, class, None, receiver).1
 }
 
 /// `delay_ms` is already normalized: whole milliseconds, as node's `Timeout`
@@ -830,27 +870,38 @@ fn schedule_callback_timer_inner(
     type_name: &str,
     class: Class,
     trigger_async_id: Option<u64>,
-    js_handle: Option<CallbackTimerKind>,
+    receiver: Receiver,
 ) -> (i64, i64) {
     crate::promise::bump(if class == Class::Interval {
         &PROFILE_INTERVAL_TIMER_REGISTRATIONS
     } else {
         &PROFILE_CALLBACK_TIMER_REGISTRATIONS
     });
-    let handle_kind = match class {
-        Class::Immediate | Class::Pending => CallbackTimerKind::Immediate,
-        _ => CallbackTimerKind::Timeout,
+    queue_callback_timer(
+        callback,
+        delay_ms,
+        args,
+        type_name,
+        class,
+        trigger_async_id,
+        receiver,
+    )
+}
+
+/// The uncounted part of [`schedule_callback_timer_inner`].
+fn queue_callback_timer(
+    callback: i64,
+    delay_ms: u64,
+    args: Vec<f64>,
+    type_name: &str,
+    class: Class,
+    trigger_async_id: Option<u64>,
+    receiver: Receiver,
+) -> (i64, i64) {
+    let js_handle = match receiver {
+        Receiver::Handle(kind) => Some(kind),
+        Receiver::Job | Receiver::Undefined => None,
     };
-    let mocked = |id: i64| (id, js_handle.map_or(0, |kind| timer_object(id, kind)));
-    if class == Class::Interval {
-        if let Some(id) = schedule_mock_interval_timer(callback, delay_ms, args.clone()) {
-            return mocked(id);
-        }
-    } else if let Some(id) =
-        schedule_mock_callback_timer(callback, delay_ms, args.clone(), handle_kind)
-    {
-        return mocked(id);
-    }
     let origin = ensure_initialized();
 
     let scope = crate::gc::RuntimeHandleScope::new();
@@ -892,9 +943,8 @@ fn schedule_callback_timer_inner(
         crate::async_hook_slots::init_scheduled_resource(type_name, resource(), trigger_async_id)
     });
     // The queue entry owns the timer's state; keep it reachable until queued.
-    if let Some(state) = crate::async_hook_slots::resource_state::get(ids.async_id) {
-        scope.root_raw_mut_ptr(state);
-    }
+    let _state = crate::async_hook_slots::resource_state::get(ids.async_id)
+        .map(|state| scope.root_raw_mut_ptr(state));
     crate::async_context::refresh_snapshot_from_roots(&mut context, &context_roots);
 
     // Re-read after `init_resource*`, which can move it.
@@ -903,19 +953,21 @@ fn schedule_callback_timer_inner(
         .map_or(f64::from_bits(crate::value::TAG_UNDEFINED), |h| {
             h.get_nanbox_f64()
         });
-    let entry = Entry::callback(
-        id,
-        class,
-        deadline,
-        delay_ms,
+    let mut entry = Entry::callback(
+        Due {
+            id,
+            class,
+            deadline,
+            delay_ms,
+        },
         callback as i64,
         js_handle_value,
         crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(&arg_handles),
         context,
-        ids.async_id,
-        ids.trigger_async_id,
+        ids,
         Some(scheduled),
     );
+    entry.job_receiver = matches!(receiver, Receiver::Job);
     store::with_current(|timers| {
         match class {
             c if c.is_timer() => timers.insert_timer(entry),
@@ -927,7 +979,7 @@ fn schedule_callback_timer_inner(
     sync_loop_timer();
 
     let handle = handle.map_or(0, |handle| {
-        crate::value::js_nanbox_get_pointer(handle.get_nanbox_f64()) as i64
+        crate::value::js_nanbox_get_pointer(handle.get_nanbox_f64())
     });
     (id, handle)
 }
@@ -935,7 +987,7 @@ fn schedule_callback_timer_inner(
 /// JS-style setTimeout that takes a callback function, delay, and a buffer
 /// of trailing arguments (`setTimeout(resolve, delay, res)`; refs #665).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_set_timeout_callback_args(
+pub(crate) unsafe extern "C" fn js_set_timeout_callback_args(
     callback: i64,
     delay_ms: f64,
     args_ptr: *const f64,
@@ -952,7 +1004,7 @@ pub unsafe extern "C" fn js_set_timeout_callback_args(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_set_immediate_callback_args(
+pub(crate) unsafe extern "C" fn js_set_immediate_callback_args(
     callback: i64,
     args_ptr: *const f64,
     n_args: i32,
@@ -982,7 +1034,8 @@ unsafe fn args_from_raw(args_ptr: *const f64, n_args: i32) -> Vec<f64> {
 /// provider. Native stdlib operations use the ordinary check queue for deferred
 /// delivery, but must expose their actual provider name (for example
 /// `PBKDF2REQUEST`) and execute with that provider's async id/resource rather
-/// than masquerading as an `Immediate`.
+/// than masquerading as an `Immediate`. The callback runs with `this`
+/// undefined; [`schedule_native_job_callback`] is for the others.
 pub fn schedule_native_callback(callback: i64, args: &[f64], provider_type: &'static str) -> i64 {
     schedule_callback_timer(
         callback,
@@ -992,6 +1045,36 @@ pub fn schedule_native_callback(callback: i64, args: &[f64], provider_type: &'st
         Class::Pending,
         None,
     )
+}
+
+/// [`schedule_native_callback`] for an API whose callback node calls on its
+/// request object: `this` is an object.
+pub fn schedule_native_job_callback(
+    callback: i64,
+    args: &[f64],
+    provider_type: &'static str,
+) -> i64 {
+    let args = args.to_vec();
+    schedule_native_provider(callback, args, provider_type, None, Receiver::Job)
+}
+
+fn schedule_native_provider(
+    callback: i64,
+    args: Vec<f64>,
+    provider_type: &'static str,
+    trigger_async_id: Option<u64>,
+    receiver: Receiver,
+) -> i64 {
+    schedule_callback_timer_inner(
+        callback,
+        normalize_timer_delay(0.0),
+        args,
+        provider_type,
+        Class::Pending,
+        trigger_async_id,
+        receiver,
+    )
+    .0
 }
 
 /// Internal runtime scheduling never goes through a JS-visible builder. The
@@ -1025,7 +1108,7 @@ pub fn schedule_native_turn(callback: i64, provider_type: &'static str) -> i64 {
         provider_type,
         Class::Timeout,
         None,
-        None,
+        Receiver::Undefined,
     )
     .0
 }
@@ -1060,6 +1143,35 @@ pub fn schedule_native_timeout(callback: i64, delay_ms: f64, provider_type: &'st
     )
 }
 
+/// The timer of `AbortSignal.timeout`, an API that `mock.timers` replaces under
+/// its own name.
+pub(crate) fn schedule_abort_timeout(callback: i64, delay_ms: f64) -> i64 {
+    // Once: each call of it can emit a warning.
+    let delay_ms = normalize_timer_delay(delay_ms);
+    schedule_mock_abort_timeout(callback, delay_ms)
+        .unwrap_or_else(|| schedule_native_timeout(callback, delay_ms as f64, "Timeout"))
+}
+
+/// The timer of a `node:timers/promises` function: a node `Timeout` of `delay`
+/// milliseconds, or an `Immediate` for `None`. `mock.timers` replaces the
+/// callback forms and leaves this one real.
+pub(crate) fn schedule_promise_callback_timer(callback: i64, delay: Option<f64>) -> i64 {
+    let (delay_ms, type_name, class) = match delay {
+        Some(ms) => (normalize_timer_delay(ms), "Timeout", Class::Timeout),
+        None => (0, "Immediate", Class::Immediate),
+    };
+    schedule_callback_timer_inner(
+        callback,
+        delay_ms,
+        Vec::new(),
+        type_name,
+        class,
+        None,
+        Receiver::Undefined,
+    )
+    .0
+}
+
 /// [`schedule_native_timeout`] for extension crates (an http client request
 /// timeout: node arms the socket's internal `Timeout`). Returns the timer id.
 #[unsafe(no_mangle)]
@@ -1071,13 +1183,18 @@ pub extern "C" fn js_perry_schedule_native_timeout(callback: i64, delay_ms: f64)
 /// native preparation stages ahead of it. Node's `fs.readFile` is implemented
 /// as four chained FSREQCALLBACK operations (open, stat, read, close); Perry
 /// performs those syscalls eagerly, but the observable hook graph must retain
-/// the same four-resource ancestry.
+/// the same four-resource ancestry. `on_request`: node calls the callback on its
+/// `ReadFileContext`, so `this` is an object; else it is undefined.
 pub fn schedule_native_callback_chain(
     callback: i64,
     args: &[f64],
     provider_type: &'static str,
     resource_count: usize,
+    on_request: bool,
 ) -> i64 {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let callback = scope.root_raw_const_ptr(callback as *const crate::closure::ClosureHeader);
+    let args = scope.root_nanbox_f64_slice(args);
     let mut trigger = crate::async_hook_slots::execution_async_id_u64();
     for _ in 1..resource_count {
         let resource = crate::object::js_object_alloc_null_proto(0, 0);
@@ -1092,14 +1209,20 @@ pub fn schedule_native_callback_chain(
         crate::async_hook_slots::destroy(ids.async_id);
         trigger = ids.async_id;
     }
-    schedule_callback_timer(
-        callback,
-        0.0,
-        args.to_vec(),
-        provider_type,
-        Class::Pending,
-        Some(trigger),
-    )
+    let args: Vec<f64> = args.iter().map(|arg| arg.get_nanbox_f64()).collect();
+    callback.with_const_ptr(|callback: *const crate::closure::ClosureHeader| {
+        schedule_native_provider(
+            callback as i64,
+            args,
+            provider_type,
+            Some(trigger),
+            if on_request {
+                Receiver::Job
+            } else {
+                Receiver::Undefined
+            },
+        )
+    })
 }
 
 /// Runtime-owned intervals use the cancellation ID, not a JS handle pointer.
@@ -1131,7 +1254,7 @@ pub extern "C" fn setInterval(callback: i64, interval_ms: f64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_set_interval_callback_args(
+pub(crate) unsafe extern "C" fn js_set_interval_callback_args(
     callback: i64,
     interval_ms: f64,
     args_ptr: *const f64,
@@ -1232,6 +1355,7 @@ fn arg_to_timer_id(arg: f64) -> Option<i64> {
 /// `clearTimeout(handleOrId)` — accepts the handle or its numeric id (#1213).
 #[unsafe(no_mangle)]
 pub extern "C" fn js_clear_timeout_value(arg: f64) {
+    kept_start::take(arg);
     if let Some(id) = arg_to_timer_id(arg) {
         clearTimeout(id);
     }
@@ -1240,6 +1364,7 @@ pub extern "C" fn js_clear_timeout_value(arg: f64) {
 /// `clearInterval(handleOrId)` — accepts the handle or its numeric id (#1213).
 #[unsafe(no_mangle)]
 pub extern "C" fn js_clear_interval_value(arg: f64) {
+    kept_start::take(arg);
     if let Some(id) = arg_to_timer_id(arg) {
         clearInterval(id);
     }

@@ -22,6 +22,7 @@ const CLASS_ID_URL: u32 = 0xFFFF0063;
 #[cfg(test)]
 mod builtin_prototype_tests;
 mod dynamic_dispatch;
+mod proxy_lhs;
 mod proxy_rhs;
 pub(crate) mod shape_ancestry;
 mod static_dispatch;
@@ -258,7 +259,7 @@ pub(crate) fn global_builtin_constructor_class_id(name: &str) -> u32 {
 }
 
 #[inline]
-fn js_instanceof_dynamic_tail(value: f64, type_ref: f64) -> f64 {
+fn js_instanceof_dynamic_tail<const OPERATOR: bool>(value: f64, type_ref: f64) -> f64 {
     use crate::value::TAG_FALSE;
     if is_callable_function_value(type_ref) {
         return f64::from_bits(if ordinary_has_instance_prototype_walk(value, type_ref) {
@@ -281,8 +282,8 @@ fn js_instanceof_dynamic_tail(value: f64, type_ref: f64) -> f64 {
     // case at this site.)
     //
     // #3662: `OrdinaryHasInstance` (the `@@hasInstance` reflective path) wants
-    // `false` here, not a `TypeError`; it sets this flag for the call.
-    if SUPPRESS_INSTANCEOF_RHS_THROW.with(|c| c.get()) {
+    // `false` here, not a `TypeError`. Only the operator throws.
+    if !OPERATOR {
         return f64::from_bits(TAG_FALSE);
     }
     throw_invalid_instanceof_rhs(type_ref)
@@ -304,9 +305,6 @@ fn ordinary_has_instance_prototype_walk_rooted(
     value: &crate::gc::RuntimeHandle<'_>,
     type_ref: &crate::gc::RuntimeHandle<'_>,
 ) -> bool {
-    unsafe extern "C" {
-        fn js_object_get_prototype_of(obj_value: f64) -> f64;
-    }
     // OrdinaryHasInstance(C, O) step 3 (ECMA-262 7.3.21): "If Type(O) is not
     // Object, return false." A primitive left operand is never `instanceof`
     // anything, so guard it here BEFORE the `js_object_get_prototype_of(value)`
@@ -328,24 +326,34 @@ fn ordinary_has_instance_prototype_walk_rooted(
     // earlier fast paths: a dynamic `1.5 instanceof Number` / `instanceof
     // Object` reached this walk, ToObject-wrapped the number and matched.
     let scope = crate::gc::RuntimeHandleScope::new();
-    {
-        // These tag/header predicates are Leaf. One current operand read
-        // covers this region; refresh the handle after any later [[Get]].
-        let current = value.get_nanbox_f64();
-        let jv = crate::value::JSValue::from_bits(current.to_bits());
-        if jv.is_null()
-            || jv.is_undefined()
-            || jv.is_bool()
-            || jv.is_any_string()
-            || jv.is_bigint()
-            // A runtime-internal word is no object and no address.
-            || current.to_bits() & crate::value::TAG_MASK == crate::value::INTERNAL_WORD_TAG
-            || (jv.is_number() && value_addr(current) == 0)
-            || unsafe { crate::symbol::js_is_symbol(current) != 0 }
-        {
-            return false;
-        }
+    if is_primitive_operand(value.get_nanbox_f64()) {
+        return false;
     }
+    let target = constructor_prototype(&scope, type_ref);
+    prototype_chain_has(value, &target)
+}
+
+/// OrdinaryHasInstance steps 4-5: `C.prototype`, a TypeError unless an Object.
+#[inline(always)]
+fn constructor_prototype<'s>(
+    scope: &'s crate::gc::RuntimeHandleScope,
+    type_ref: &crate::gc::RuntimeHandle<'_>,
+) -> crate::gc::RuntimeHandle<'s> {
+    let target = read_constructor_prototype(scope, type_ref);
+    if proto_identity_addr(target.get_nanbox_f64()) == 0 {
+        // OrdinaryHasInstance step 5: "If P is not an Object, throw a
+        // TypeError" (the left operand is an object here, step 3 above).
+        throw_non_object_prototype(target.get_nanbox_f64());
+    }
+    target
+}
+
+/// OrdinaryHasInstance step 4: `C.prototype`, whatever it is.
+#[inline(always)]
+fn read_constructor_prototype<'s>(
+    scope: &'s crate::gc::RuntimeHandleScope,
+    type_ref: &crate::gc::RuntimeHandle<'_>,
+) -> crate::gc::RuntimeHandle<'s> {
     // P = type_ref.prototype (the constructor's `.prototype` data property).
     let proto = unsafe {
         crate::value::js_dynamic_object_get_property(
@@ -366,11 +374,46 @@ fn ordinary_has_instance_prototype_walk_rooted(
             target.set_nanbox_f64(materialized);
         }
     }
-    if proto_identity_addr(target.get_nanbox_f64()) == 0 {
-        // OrdinaryHasInstance step 5: "If P is not an Object, throw a
-        // TypeError" (the left operand is an object here, step 3 above).
-        throw_non_object_prototype(target.get_nanbox_f64());
+    target
+}
+
+/// Whether `value` is a primitive, or a runtime-internal word: neither has a
+/// prototype chain to walk. Reads tags and one header; nothing collects.
+fn is_primitive_operand(value: f64) -> bool {
+    let jv = crate::value::JSValue::from_bits(value.to_bits());
+    jv.is_null()
+        || jv.is_undefined()
+        || jv.is_bool()
+        || jv.is_any_string()
+        || jv.is_bigint()
+        || value.to_bits() & crate::value::TAG_MASK == crate::value::INTERNAL_WORD_TAG
+        || (jv.is_number() && value_addr(value) == 0)
+        || unsafe { crate::symbol::js_is_symbol(value) != 0 }
+}
+
+/// `Object.prototype.isPrototypeOf` (ECMA-262 20.1.3.3): whether `prototype`
+/// is a link of `value`'s `[[Prototype]]` chain. A Proxy on the chain runs its
+/// `getPrototypeOf` trap.
+pub(crate) fn js_object_is_prototype_of_value(prototype: f64, value: f64) -> bool {
+    if is_primitive_operand(value) || is_primitive_operand(prototype) {
+        return false;
     }
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let prototype = scope.root_nanbox_f64(prototype);
+    let value = scope.root_nanbox_f64(value);
+    prototype_chain_has(&value, &prototype)
+}
+
+/// Whether the object `target` is a link of the object `value`'s
+/// `[[Prototype]]` chain, `value` itself excluded.
+fn prototype_chain_has(
+    value: &crate::gc::RuntimeHandle<'_>,
+    target: &crate::gc::RuntimeHandle<'_>,
+) -> bool {
+    unsafe extern "C" {
+        fn js_object_get_prototype_of(obj_value: f64) -> f64;
+    }
+    let scope = crate::gc::RuntimeHandleScope::new();
     // A live shape's terminal link is already the complete chain. Read the
     // actual RHS prototype first, then compare DEFAULT against the realm's
     // immutable Object.prototype; NULL has no links. Physical/class links
@@ -390,6 +433,11 @@ fn ordinary_has_instance_prototype_walk_rooted(
     // Brent's cycle test keeps one rooted "tortoise" that is re-seated at
     // each power of two; comparing identities (not addresses held across a
     // call) stays correct when a collection moves the objects.
+    // A Proxy's trap can answer otherwise the next time, so a link through one
+    // closes no cycle: the test starts again there, and as in V8 an endless
+    // chain of them throws.
+    const MAX_PROXIES: usize = 100 * 1024;
+    let mut proxies = 0usize;
     let tortoise = scope.root_nanbox_f64(value.get_nanbox_f64());
     let mut power = 1usize;
     let mut lap = 0usize;
@@ -412,9 +460,21 @@ fn ordinary_has_instance_prototype_walk_rooted(
         if let Some(matches) = terminal_prototype_matches(current, target_value) {
             return matches;
         }
+        let through_proxy = crate::proxy_hooks::proxy_is_proxy(current) != 0;
+        if through_proxy {
+            proxies += 1;
+            if proxies > MAX_PROXIES {
+                let message = "Maximum call stack size exceeded";
+                let message =
+                    crate::string::js_string_from_bytes(message.as_ptr(), message.len() as u32);
+                crate::exception::throw_core(crate::error::CoreError::range_error(message));
+            }
+            tortoise.set_nanbox_f64(f64::from_bits(crate::value::TAG_NULL));
+            (power, lap, depth) = (1, 0, 0);
+        }
         // Revisiting the tortoise closes a cycle (its first stop is `value`
         // itself, so a self link is caught on the first hop).
-        if cur_addr == proto_identity_addr(tortoise.get_nanbox_f64()) {
+        else if cur_addr == proto_identity_addr(tortoise.get_nanbox_f64()) {
             return false;
         }
         if lap == power {
@@ -425,7 +485,8 @@ fn ordinary_has_instance_prototype_walk_rooted(
         let next = unsafe { js_object_get_prototype_of(current) };
         lap += 1;
         // `current` may have moved during the call; the roots are current.
-        if proto_identity_addr(next) == proto_identity_addr(cur.get_nanbox_f64()) {
+        if !through_proxy && proto_identity_addr(next) == proto_identity_addr(cur.get_nanbox_f64())
+        {
             return false;
         }
         cur.set_nanbox_f64(next);
@@ -469,7 +530,7 @@ fn terminal_prototype_id(value: f64) -> Option<u64> {
     }
     let record =
         unsafe { crate::object::shapes::object_shape_record(addr as *const ObjectHeader) }?;
-    use crate::object::shapes::{ShapeObjectKind, PROTO_ID_DEFAULT, PROTO_ID_NULL};
+    use crate::object::shapes::{PROTO_ID_DEFAULT, PROTO_ID_NULL, ShapeObjectKind};
     let proto_id = record.proto_id();
     if !matches!(proto_id, PROTO_ID_DEFAULT | PROTO_ID_NULL) {
         return None;
@@ -482,6 +543,28 @@ fn terminal_prototype_id(value: f64) -> Option<u64> {
         return None;
     }
     Some(proto_id)
+}
+
+/// Whether `value` is an ordinary object without the property `key`, its own or
+/// inherited from Object.prototype. `false` decides nothing.
+pub(crate) fn plain_object_lacks(value: f64, key: &[u8]) -> bool {
+    let lacks = |addr: usize| unsafe {
+        let keys = crate::object::object_keys(addr as *const ObjectHeader);
+        keys.arr().is_null()
+            || crate::object::keys_find_property_slot_by_bytes(keys, keys.count(), key).is_none()
+    };
+    let Some(proto_id) = terminal_prototype_id(value) else {
+        return false;
+    };
+    let addr = value_addr(value);
+    if !lacks(addr) || super::native_this_alias::alias_handle_for_object(value).is_some() {
+        return false;
+    }
+    if proto_id == crate::object::shapes::PROTO_ID_NULL {
+        return true;
+    }
+    let object_prototype = crate::object::prototype_chain::realm_default_prototype_addr(addr);
+    object_prototype != 0 && lacks(object_prototype)
 }
 
 /// Normalize a value to its heap-pointer address for prototype identity
@@ -557,8 +640,9 @@ pub(crate) extern "C" fn function_prototype_has_instance_thunk(
 /// `OrdinaryHasInstance(C, O)` without the throwing semantics of the operator:
 /// a non-callable `C` (or one whose constructor identity Perry cannot resolve)
 /// yields `false` rather than a `TypeError`. Delegates to the operator's full
-/// constructor-resolution path (`js_instanceof_dynamic`) with the unresolved-RHS
-/// throw suppressed for the duration of the call, so every constructor shape the
+/// constructor-resolution path (`instanceof_dynamic`), which asks no
+/// `@@hasInstance` of `C` in this form and does not throw for an unresolved
+/// RHS, so every constructor shape the
 /// operator understands (class objects, bound natives like `Array`/`Map`,
 /// INT32 class-refs, synthetic function class ids, …) resolves identically.
 fn ordinary_has_instance(constructor: f64, value: f64) -> bool {
@@ -567,19 +651,14 @@ fn ordinary_has_instance(constructor: f64, value: f64) -> bool {
     if crate::proxy_hooks::proxy_is_proxy(constructor) != 0 {
         return proxy_rhs::ordinary_proxy_has_instance(constructor, value);
     }
-    let prev = SUPPRESS_INSTANCEOF_RHS_THROW.with(|c| c.replace(true));
-    let result = js_instanceof_dynamic(value, constructor);
-    SUPPRESS_INSTANCEOF_RHS_THROW.with(|c| c.set(prev));
-    result.to_bits() == crate::value::TAG_TRUE
+    ordinary_dispatch(value, constructor).to_bits() == crate::value::TAG_TRUE
 }
 
-crate::perry_thread_local! {
-    /// When set, `js_instanceof_dynamic` returns `false` instead of throwing on
-    /// an unresolved / non-callable right-hand side. Used by
-    /// `OrdinaryHasInstance` (#3662), whose spec returns `false` there rather
-    /// than the `TypeError` the `instanceof` operator raises.
-    static SUPPRESS_INSTANCEOF_RHS_THROW: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
+/// OrdinaryHasInstance of a constructor that is no Proxy: the operator's own
+/// dispatch with no `@@hasInstance` asked.
+#[inline(never)]
+fn ordinary_dispatch(value: f64, constructor: f64) -> f64 {
+    dynamic_dispatch::instanceof_dynamic::<false>(value, constructor)
 }
 
 /// Whether `value` is a (non-callable) object for the purposes of the
@@ -750,14 +829,9 @@ fn is_event_emitter_async_resource_instance_value(value: f64) -> bool {
 /// so `InstanceofOperator` throws a `TypeError` ("Right-hand side ... is not
 /// callable") regardless of the LHS. The codegen recognizes these statically
 /// (they never map to a real class id) and calls this instead of the
-/// `js_instanceof(_, 0)` fold, which would wrongly return `false`. Honors the
-/// `SUPPRESS_INSTANCEOF_RHS_THROW` scope used by `Symbol.hasInstance` helpers.
+/// `js_instanceof(_, 0)` fold, which would wrongly return `false`.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_instanceof_noncallable_rhs() -> f64 {
-    const TAG_FALSE: u64 = 0x7FFC_0000_0000_0003;
-    if SUPPRESS_INSTANCEOF_RHS_THROW.with(|c| c.get()) {
-        return f64::from_bits(TAG_FALSE);
-    }
     throw_type_error(b"Right-hand side of 'instanceof' is not callable");
 }
 
@@ -794,10 +868,10 @@ pub(crate) fn class_chain_reaches(start: u32, want: u32) -> bool {
         if depth > 64 {
             return false;
         }
-        if let Some(gid) = crate::object::class_generic_origin(cur) {
-            if gid == want || class_chain_reaches_parents_only(gid, want, depth + 1) {
-                return true;
-            }
+        if let Some(gid) = crate::object::class_generic_origin(cur)
+            && (gid == want || class_chain_reaches_parents_only(gid, want, depth + 1))
+        {
+            return true;
         }
         match get_parent_class_id(cur) {
             Some(pid) if pid != 0 && pid != cur => cur = pid,
@@ -850,7 +924,6 @@ fn subclass_of_builtin_reaches(value: f64, class_id: u32) -> bool {
 /// Check if a value is an instance of a class with the given class_id
 /// Walks the inheritance chain to check parent classes
 /// Returns NaN-boxed TAG_TRUE / TAG_FALSE so the result identifies as a boolean.
-
 #[cfg(test)]
 mod null_lhs_tests {
     use super::*;
@@ -895,6 +968,53 @@ mod null_lhs_tests {
                 lhs.to_bits()
             );
         }
+    }
+}
+
+/// A class's lifted `static [Symbol.hasInstance]` gets the left operand itself:
+/// a Proxy arrives as the Proxy, through both entries.
+#[cfg(test)]
+mod lifted_hook_operand_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    const HOOKED: u32 = 61_796;
+
+    thread_local! {
+        static SEEN: Cell<u64> = const { Cell::new(0) };
+    }
+
+    extern "C" fn record_operand(value: f64) -> f64 {
+        SEEN.with(|seen| seen.set(value.to_bits()));
+        f64::from_bits(crate::value::TAG_TRUE)
+    }
+
+    #[test]
+    fn a_lifted_hook_is_handed_the_proxy() {
+        let _live = crate::gc::GcSuppressScope::new();
+        crate::object::class_registry::register_class(HOOKED, 0);
+        unsafe {
+            crate::object::js_register_class_has_instance(
+                HOOKED,
+                record_operand as *const () as i64,
+            );
+        }
+        let object =
+            || crate::value::js_nanbox_pointer(crate::object::js_object_alloc(0, 0) as i64);
+        let proxy = crate::proxy::js_proxy_new(object(), object());
+        assert_eq!(
+            js_instanceof(proxy, HOOKED).to_bits(),
+            crate::value::TAG_TRUE
+        );
+        assert_eq!(SEEN.with(Cell::get), proxy.to_bits());
+
+        SEEN.with(|seen| seen.set(0));
+        let class = crate::object::native_module::class_constructor_ref_value(HOOKED);
+        assert_eq!(
+            js_instanceof_dynamic(proxy, class).to_bits(),
+            crate::value::TAG_TRUE
+        );
+        assert_eq!(SEEN.with(Cell::get), proxy.to_bits());
     }
 }
 

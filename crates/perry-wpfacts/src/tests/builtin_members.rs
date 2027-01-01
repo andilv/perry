@@ -112,7 +112,9 @@ fn described_members_keep_their_opaque_effects() {
         f.call(tgt, \"k\", new A());
         console.log(new A().a);"
     ));
-    assert!(tmpl(&pf, "A").escape.is_some(), "{}", pf.dump_text());
+    // `tgt` is no Map: the call throws before it stores (ECMA-262 24.1.3.9
+    // step 2, RequireInternalSlot), so nothing holds the new A.
+    assert!(tmpl(&pf, "A").escape.is_none(), "{}", pf.dump_text());
     let pf = facts(&format!(
         "{CLASSES}
         // Date.getTime is described as a native; its model does not accept a B receiver.
@@ -603,4 +605,32 @@ fn inherited_has_own_property_uses_the_same_non_escaping_model() {
         h.call(new B(), 'k'); console.log(new B().b);"
     ));
     assert!(tmpl(&pf, "B").escape.is_none(), "{}", pf.dump_text());
+}
+
+/// The built-in an unknown result's `constructor` names: a definition through
+/// it reaches the built-in's own `name`, and only that built-in's.
+#[test]
+fn a_clone_and_a_new_target_name_their_constructor() {
+    let text = |make: &str| {
+        let src = format!(
+            "const c: any = {make};
+             Object.defineProperty(Object.getPrototypeOf(c).constructor, \"name\", {{ value: 5 }});
+             console.log(Set.name, WeakSet.name);"
+        );
+        facts(&src).dump_text()
+    };
+    let site = |dump: &str, of: &str| {
+        dump.lines()
+            .filter(|l| l.contains(".name ") && l.contains(&format!("{{builtin:{of}}}")))
+            .map(|l| l.contains("native:member"))
+            .collect::<Vec<_>>()
+    };
+    for make in [
+        "structuredClone(new Set([1]))",
+        "Reflect.construct(Object, [], Set)",
+    ] {
+        let dump = text(make);
+        assert_eq!(site(&dump, "Set"), [false], "{make}\n{dump}");
+        assert_eq!(site(&dump, "WeakSet"), [true], "{make}\n{dump}");
+    }
 }

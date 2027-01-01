@@ -1,3 +1,17 @@
+/// The closure address of an untyped listener argument. Any other value is
+/// node's TypeError, never an address.
+#[cfg(feature = "external-net-pump")]
+pub(crate) fn listener_address(value: f64) -> i64 {
+    // SAFETY: a null name selects the default argument name.
+    unsafe {
+        perry_runtime::fs::validate::js_validate_event_listener(
+            value.to_bits() as i64,
+            std::ptr::null(),
+            0,
+        )
+    }
+}
+
 #[cfg(feature = "external-http-client-pump")]
 const PTR_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
@@ -12,7 +26,11 @@ pub(super) unsafe fn dispatch_client_request_method(
         "end"
             | "write"
             | "setHeader"
+            | "appendHeader"
+            | "setHeaders"
+            | "addTrailers"
             | "setTimeout"
+            | "clearTimeout"
             | "listenerCount"
             | "getHeader"
             | "hasHeader"
@@ -27,6 +45,8 @@ pub(super) unsafe fn dispatch_client_request_method(
             | "uncork"
             | "setNoDelay"
             | "setSocketKeepAlive"
+            | "onSocket"
+            | "emit"
             // #4909 — listener management: `.on('finish'|'timeout'|…, cb)`
             // on an untyped receiver silently dropped the listener (the
             // ext dispatcher handles these now; the gate hid them).
@@ -41,12 +61,13 @@ pub(super) unsafe fn dispatch_client_request_method(
         return None;
     }
 
-    if unsafe { js_ext_http_client_request_is_handle(handle) } == 0 {
+    if unsafe { crate::common::wrapper_imports::js_ext_http_client_request_is_handle(handle) } == 0
+    {
         return None;
     }
 
     Some(unsafe {
-        js_ext_http_client_request_dispatch_method(
+        crate::common::wrapper_imports::js_ext_http_client_request_dispatch_method(
             handle,
             method_name.as_ptr(),
             method_name.len(),
@@ -66,7 +87,11 @@ pub(super) unsafe fn dispatch_client_request_property(
         "on" | "end"
             | "write"
             | "setHeader"
+            | "appendHeader"
+            | "setHeaders"
+            | "addTrailers"
             | "setTimeout"
+            | "clearTimeout"
             | "listenerCount"
             | "method"
             | "protocol"
@@ -85,6 +110,8 @@ pub(super) unsafe fn dispatch_client_request_property(
             | "uncork"
             | "setNoDelay"
             | "setSocketKeepAlive"
+            | "onSocket"
+            | "emit"
             | "aborted"
             | "destroyed"
             | "finished"
@@ -92,6 +119,11 @@ pub(super) unsafe fn dispatch_client_request_property(
             | "maxHeadersCount"
             | "writableEnded"
             | "writableFinished"
+            | "writableHighWaterMark"
+            | "writableNeedDrain"
+            | "writableLength"
+            | "writableCorked"
+            | "headersSent"
             | "socket"
             | "connection"
             // #4909 — listener management binds + `constructor.name`.
@@ -106,12 +138,13 @@ pub(super) unsafe fn dispatch_client_request_property(
         return None;
     }
 
-    if unsafe { js_ext_http_client_request_is_handle(handle) } == 0 {
+    if unsafe { crate::common::wrapper_imports::js_ext_http_client_request_is_handle(handle) } == 0
+    {
         return None;
     }
 
     Some(unsafe {
-        js_ext_http_client_request_dispatch_property(
+        crate::common::wrapper_imports::js_ext_http_client_request_dispatch_property(
             handle,
             property_name.as_ptr(),
             property_name.len(),
@@ -132,46 +165,57 @@ pub(super) unsafe fn dispatch_client_incoming_method(
         return None;
     }
 
-    if unsafe { js_http_is_incoming_message(handle) } == 0 {
+    if unsafe { crate::common::wrapper_imports::js_http_is_incoming_message(handle) } == 0 {
         return None;
     }
 
-    let self_ref = perry_runtime::value::js_nanbox_pointer(handle as i64);
+    let self_ref = perry_runtime::value::js_nanbox_pointer(handle);
     // String arguments go through `js_ffi_arg_ptr`, not a bare mask: an inline
     // SSO event name or encoding (`"data"`, `"end"`, `"utf8"` built at
     // runtime) has no header behind its bits (#11519). The natives copy the
-    // name out before returning.
+    // name out before returning. A value of any other type is passed as null.
+    let string_arg = |value: f64| {
+        if perry_runtime::JSValue::from_bits(value.to_bits()).is_any_string() {
+            perry_runtime::value::js_ffi_arg_ptr(value) as *const perry_runtime::StringHeader
+        } else {
+            std::ptr::null()
+        }
+    };
+    let callback_arg =
+        |value: f64| match !perry_runtime::closure::extract_closure_ptr(value).is_null() {
+            true => (value.to_bits() & PTR_MASK) as i64,
+            false => 0,
+        };
     let value = match method_name {
         "setEncoding" if !args.is_empty() => {
-            let ptr =
-                perry_runtime::value::js_ffi_arg_ptr(args[0]) as *const perry_runtime::StringHeader;
+            let ptr = string_arg(args[0]);
             unsafe {
-                js_http_incoming_message_set_encoding(handle, ptr);
+                crate::common::wrapper_imports::js_http_incoming_message_set_encoding(handle, ptr);
             }
             self_ref
         }
         "on" | "addListener" if args.len() >= 2 => {
-            let event =
-                perry_runtime::value::js_ffi_arg_ptr(args[0]) as *const perry_runtime::StringHeader;
-            let callback = (args[1].to_bits() & PTR_MASK) as i64;
+            let event = string_arg(args[0]);
+            let callback = callback_arg(args[1]);
             unsafe {
-                js_http_on(handle, event, callback);
+                crate::common::wrapper_imports::js_http_on(handle, event, callback);
             }
             self_ref
         }
         "once" if args.len() >= 2 => {
-            let event =
-                perry_runtime::value::js_ffi_arg_ptr(args[0]) as *const perry_runtime::StringHeader;
-            let callback = (args[1].to_bits() & PTR_MASK) as i64;
+            let event = string_arg(args[0]);
+            let callback = callback_arg(args[1]);
             unsafe {
-                js_http_once(handle, event, callback);
+                crate::common::wrapper_imports::js_http_once(handle, event, callback);
             }
             self_ref
         }
         // `res.pipe(dest)` — register the destination and return it (Node's
         // pipe-returns-destination contract; node-fetch reads the response
         // body via `res.pipe(new PassThrough())`).
-        "pipe" if !args.is_empty() => unsafe { js_http_incoming_message_pipe(handle, args[0]) },
+        "pipe" if !args.is_empty() => unsafe {
+            crate::common::wrapper_imports::js_http_incoming_message_pipe(handle, args[0])
+        },
         _ => f64::from_bits(0x7FFC_0000_0000_0001),
     };
     Some(value)
@@ -218,7 +262,7 @@ pub(super) unsafe fn dispatch_client_incoming_property(
         return None;
     }
 
-    if unsafe { js_http_is_incoming_message(handle) } == 0 {
+    if unsafe { crate::common::wrapper_imports::js_http_is_incoming_message(handle) } == 0 {
         return None;
     }
 
@@ -228,38 +272,39 @@ pub(super) unsafe fn dispatch_client_incoming_property(
 
     use perry_runtime::JSValue;
     let value = match property_name {
-        "statusCode" => unsafe { js_http_status_code(handle) },
-        "statusMessage" => {
-            let ptr = unsafe { js_http_status_message(handle) };
-            if ptr.is_null() {
-                f64::from_bits(0x7FFC_0000_0000_0001)
-            } else {
-                f64::from_bits(JSValue::string_ptr(ptr).bits())
-            }
-        }
-        "headers" => unsafe { js_http_response_headers(handle) },
-        "trailers" => unsafe { js_http_response_trailers(handle) },
-        "socket" | "connection" => unsafe { js_http_incoming_message_socket(handle) },
-        "req" => unsafe { js_http_incoming_message_req(handle) },
-        "rawHeaders" => unsafe { js_http_response_raw_headers(handle) },
+        "statusCode" => unsafe { crate::common::wrapper_imports::js_http_status_code(handle) },
+        "statusMessage" => unsafe {
+            crate::common::wrapper_imports::js_http_status_message(handle)
+        },
+        "headers" => unsafe { crate::common::wrapper_imports::js_http_response_headers(handle) },
+        "trailers" => unsafe { crate::common::wrapper_imports::js_http_response_trailers(handle) },
+        "socket" | "connection" => unsafe {
+            crate::common::wrapper_imports::js_http_incoming_message_socket(handle)
+        },
+        "req" => unsafe { crate::common::wrapper_imports::js_http_incoming_message_req(handle) },
+        "rawHeaders" => unsafe {
+            crate::common::wrapper_imports::js_http_response_raw_headers(handle)
+        },
         "httpVersion" => {
-            let ptr = unsafe { js_http_response_http_version(handle) };
+            let ptr =
+                unsafe { crate::common::wrapper_imports::js_http_response_http_version(handle) };
             if ptr.is_null() {
                 f64::from_bits(0x7FFC_0000_0000_0001)
             } else {
                 f64::from_bits(JSValue::string_ptr(ptr).bits())
             }
         }
-        "httpVersionMajor" => unsafe { js_http_response_http_version_major(handle) },
-        "httpVersionMinor" => unsafe { js_http_response_http_version_minor(handle) },
-        "complete" => unsafe { js_http_response_complete(handle) },
+        "httpVersionMajor" => unsafe {
+            crate::common::wrapper_imports::js_http_response_http_version_major(handle)
+        },
+        "httpVersionMinor" => unsafe {
+            crate::common::wrapper_imports::js_http_response_http_version_minor(handle)
+        },
+        "complete" => unsafe { crate::common::wrapper_imports::js_http_response_complete(handle) },
         _ => f64::from_bits(0x7FFC_0000_0000_0001),
     };
     Some(value)
 }
-
-#[allow(unused_imports)]
-use crate::common::wrapper_imports::*;
 
 #[cfg(all(test, feature = "external-http-client-pump"))]
 mod tests {

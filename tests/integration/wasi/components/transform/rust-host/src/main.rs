@@ -3,7 +3,7 @@
 mod resources;
 mod values;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use perry_wasi::{WasiCtx, WasiCtxView, WasiView};
 use wasmtime::component::{Component, ComponentType, Lift, Linker, Lower, ResourceTable};
 use wasmtime::{Config, Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder};
@@ -96,12 +96,8 @@ fn main() -> Result<()> {
         wasi.cli.inherit_stderr();
     }
     if moving_resources {
-        for name in [
-            "PERRY_GC_FORCE_EVACUATE",
-            "PERRY_GC_VERIFY_EVACUATION",
-            "PERRY_GC_DIAG",
-        ] {
-            wasi.cli.environment.push((name.into(), "1".into()));
+        for (name, value) in [("PHEAP_STRESS", "everyalloc"), ("PHEAP_POISON", "1")] {
+            wasi.cli.environment.push((name.into(), value.into()));
         }
     }
     let mut store = Store::new(

@@ -208,9 +208,7 @@ fn as_real_array_with_kind(recv: f64) -> (*mut ArrayHeader, Option<u8>) {
 
 #[inline]
 pub(super) fn is_string_value(bits: u64) -> bool {
-    let t = top16(bits);
-    // Heap string (0x7FFF) or small-string-optimised inline string (0x7FF9).
-    t == 0x7FFF || t == 0x7FF9
+    crate::value::is_string_bits(bits)
 }
 
 /// `LengthOfArrayLike(ToObject(recv))`.
@@ -493,8 +491,12 @@ pub(crate) fn al_has(recv: f64, k: i64) -> bool {
     let arr = as_real_array(recv);
     if !arr.is_null() {
         unsafe {
+            // User code can shrink the array under the captured length: a
+            // recorded prototype still answers for the index.
             if k >= (*arr).length as i64 {
-                return false;
+                return k < i64::from(u32::MAX)
+                    && real_array_uses_recorded_spec_path(arr)
+                    && crate::array::array_spec_has_index(arr, k as u32);
             }
             // Past a sparse Array's store the element lives in its named
             // layout: the complete HasProperty answers, never a raw slot.
@@ -739,7 +741,6 @@ pub extern "C" fn js_arraylike_filter(recv: f64, cb: f64, this_arg: f64) -> f64 
 /// what a method call reaches when the receiver is not a plain array, e.g. a
 /// Proxy over one (Solid's store drafts).
 #[unsafe(no_mangle)]
-#[allow(non_snake_case)] // mirrors the JS API surface
 pub extern "C" fn js_arraylike_flatMap(recv: f64, cb: f64, this_arg: f64) -> f64 {
     let scope = crate::gc::RuntimeHandleScope::new();
     let this_h = scope.root_nanbox_f64(this_arg);
@@ -796,10 +797,10 @@ pub(super) unsafe fn flatten_element(
 
 /// `Array.prototype.flat` (ECMA-262 §23.1.3.13) with the species resolution:
 /// `ArraySpeciesCreate(O, 0)`, then FlattenIntoArray to `depth` levels.
-pub(super) fn flat_with_species(receiver: f64, depth: u32) -> f64 {
+/// `len` is the receiver's length, read before `depth` was converted.
+pub(super) fn flat_with_species(receiver: f64, len: i64, depth: u32) -> f64 {
     let scope = crate::gc::RuntimeHandleScope::new();
     let recv_h = scope.root_nanbox_f64(to_object(receiver));
-    let len = al_length(recv_h.get_nanbox_f64());
     let mut sink =
         unsafe { crate::array::species::SpeciesSink::new(&scope, recv_h.get_nanbox_f64(), 0) };
     for k in 0..len {
@@ -1090,7 +1091,8 @@ pub extern "C" fn js_arraylike_reduceRight(recv: f64, cb: f64, has_init: i32, in
 pub extern "C" fn js_arraylike_indexOf(recv: f64, value: f64, from: f64, has_from: i32) -> f64 {
     // `from`'s conversion and every indexed read can run code that collects.
     let scope = crate::gc::RuntimeHandleScope::new();
-    let args = scope.root_args(&[value, from]);
+    let args_buf = [value, from];
+    let args = scope.root_args(&args_buf);
     let recv = scope.root_nanbox_f64(to_object(recv));
     let len = al_length(recv.get_nanbox_f64());
     if len == 0 {
@@ -1130,7 +1132,8 @@ pub extern "C" fn js_arraylike_indexOf(recv: f64, value: f64, from: f64, has_fro
 pub extern "C" fn js_arraylike_lastIndexOf(recv: f64, value: f64, from: f64, has_from: i32) -> f64 {
     // `from`'s conversion and every indexed read can run code that collects.
     let scope = crate::gc::RuntimeHandleScope::new();
-    let args = scope.root_args(&[value, from]);
+    let args_buf = [value, from];
+    let args = scope.root_args(&args_buf);
     let recv = scope.root_nanbox_f64(to_object(recv));
     let len = al_length(recv.get_nanbox_f64());
     if len == 0 {
@@ -1164,7 +1167,8 @@ pub extern "C" fn js_arraylike_lastIndexOf(recv: f64, value: f64, from: f64, has
 pub extern "C" fn js_arraylike_includes(recv: f64, value: f64, from: f64, has_from: i32) -> f64 {
     // `from`'s conversion and every indexed read can run code that collects.
     let scope = crate::gc::RuntimeHandleScope::new();
-    let args = scope.root_args(&[value, from]);
+    let args_buf = [value, from];
+    let args = scope.root_args(&args_buf);
     let recv = scope.root_nanbox_f64(to_object(recv));
     let len = al_length(recv.get_nanbox_f64());
     if len == 0 {
@@ -1229,7 +1233,7 @@ pub extern "C" fn js_arraylike_join(recv: f64, sep: f64) -> f64 {
     let sep = scope.root_nanbox_f64(sep);
     let recv = scope.root_nanbox_f64(to_object(recv));
     let len = al_length(recv.get_nanbox_f64());
-    let joined = super::join::join_array_like(len, sep.get_nanbox_f64(), |index| {
+    let joined = super::join::join_array_like(&recv, len, sep.get_nanbox_f64(), |index| {
         al_get(recv.get_nanbox_f64(), index)
     });
     f64::from_bits(JSValue::string_ptr(joined).bits())
@@ -1425,7 +1429,7 @@ pub fn plain_object_value(arr: *const ArrayHeader) -> Option<f64> {
     if !matches!(classify_pointer(recv), Some(PtrKind::Object)) {
         return None;
     }
-    let class_id = crate::object::js_object_get_class_id(arr as *const crate::object::ObjectHeader);
+    let class_id = crate::object::object_member_class_id(arr as *const crate::object::ObjectHeader);
     if class_id != 0
         && !unsafe {
             crate::object::shapes::object_is_plain_record(arr as *const crate::object::ObjectHeader)
@@ -1703,7 +1707,7 @@ fn classify_own_slot(v: f64, method: &str) -> OwnSlot {
             let receiver = crate::closure::js_closure_get_capture_f64(c, 0);
             let receiver = JSValue::from_bits(receiver.to_bits());
             if receiver.is_pointer()
-                && crate::object::js_object_get_class_id(receiver.as_pointer())
+                && crate::object::object_member_class_id(receiver.as_pointer())
                     == crate::object::native_module::NATIVE_MODULE_CLASS_ID
             {
                 return OwnSlot::UserMethod;
@@ -1778,7 +1782,7 @@ pub fn try_object_arraylike_mutator(
     // owns a registered class id; hijacking its same-named method would be a
     // regression, so leave those to the normal vtable dispatch.
     let raw = (object.to_bits() & 0x0000_FFFF_FFFF_FFFF) as *const crate::object::ObjectHeader;
-    let class_id = crate::object::js_object_get_class_id(raw);
+    let class_id = crate::object::object_member_class_id(raw);
     if class_id != 0
         && !unsafe { crate::object::shapes::object_is_plain_record(raw) }
         && !super::subclass::is_array_subclass_class_id(class_id)
@@ -1831,7 +1835,7 @@ pub fn run_object_mutator(
                 return Some(result);
             }
         }
-        Some(PtrKind::Object) => {}
+        Some(PtrKind::Object | PtrKind::ExpandoExotic(_)) => {}
         _ => return None,
     }
     let result = match method {

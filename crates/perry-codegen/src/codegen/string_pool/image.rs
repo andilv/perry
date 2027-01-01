@@ -90,19 +90,22 @@ pub(super) fn emit(llmod: &mut LlModule, entry: &StringEntry) -> String {
     };
     llmod.add_coalesced_global(&name, format!(
         "@{name} = weak_odr constant {ty} {{ i8 {GC_TYPE_STRING}, i8 {gc_flags}, i16 {STRING_IMAGE_MARKER}, i32 {}, i32 {units}, i32 {}, i32 {}, i32 0, i32 {flags}, [{n} x i8] {}, i64 {} }}, section \"{section}\", align 8",
-        (28 + n + 7) / 8 * 8 + 8, entry.byte_len, entry.byte_len, entry.escaped_ir, crate::nanbox::i64_literal(entry.dispatch_hash)
+        (28 + n).div_ceil(8) * 8 + 8, entry.byte_len, entry.byte_len, entry.escaped_ir, crate::nanbox::i64_literal(entry.dispatch_hash)
     ));
-    if (1..=KEY_MAX_BYTE_LEN).contains(&entry.byte_len) && flags & HAS_LONE_SURROGATES == 0 {
+    // A name with a lone surrogate too: its flags call it an atom, so the
+    // runtime stores it as a key without asking the table for it.
+    // The flags hold for a text of any length, so the record does too: a
+    // spelling with no record gets a second atom when it is a key at run time.
+    if entry.byte_len != 0 {
         key_record(llmod, &name, entry);
     }
     pointer(entry)
 }
 
-/// The longest spelling the runtime keeps in its atom table
-/// (perry-runtime `string::INTERN_MAX_BYTE_LEN`).
-pub(crate) const KEY_MAX_BYTE_LEN: usize = 64;
-/// perry-runtime `string::STRING_FLAG_HAS_LONE_SURROGATES`.
-const HAS_LONE_SURROGATES: u32 = 1;
+/// The longest text whose key record's name is its spelling. The name of a
+/// longer one's gives its hash and its image string
+/// (`stubs::long_key_record`).
+pub(crate) const KEY_SPELLED_MAX_BYTES: usize = 64;
 
 /// An image string's flags name it THE atom of its spelling, so the agent's
 /// atom table holds it from birth, before a host that runs first can create
@@ -111,10 +114,12 @@ const HAS_LONE_SURROGATES: u32 = 1;
 /// coalesced program-wide like the string itself. The birth reads these
 /// records, never the strings section.
 fn key_record(llmod: &mut LlModule, image_name: &str, entry: &StringEntry) {
-    let name = format!(
-        "perry_key_{}",
-        image_name.trim_start_matches("perry_image_literal_")
-    );
+    let text = image_name.trim_start_matches("perry_image_literal_");
+    let name = if entry.byte_len <= KEY_SPELLED_MAX_BYTES {
+        format!("perry_key_{text}")
+    } else {
+        format!("perry_key_h{:016x}_{text}", entry.dispatch_hash)
+    };
     let section = crate::layout_desc::section(
         &llmod.target_triple,
         "perry_keys",
@@ -219,10 +224,11 @@ mod tests {
         }
     }
 
-    /// A key record names every image string the atom table can hold (1 to
-    /// 64 bytes), once per spelling, in the key section.
+    /// A key record names every image string whose flags call it an atom,
+    /// whatever its length, once per spelling, in the key section; the driver
+    /// reads the string and its hash from the record's name.
     #[test]
-    fn key_records_name_the_short_literals_only() {
+    fn every_image_atom_has_a_key_record() {
         for (target, section) in [
             ("x86_64-unknown-linux-gnu", "perry_keys"),
             (
@@ -234,20 +240,41 @@ mod tests {
         ] {
             let mut pool = StringPool::with_prefix("keys".into());
             let short = pool.intern(&"k".repeat(64));
-            let long = pool.intern(&"k".repeat(65));
+            let longer = [65, 98, 256, 257, 100_000].map(|n| "k".repeat(n));
+            let longer_ids = longer.each_ref().map(|text| pool.intern(text));
             let mut module = LlModule::new(target);
             let empty = pool.intern("");
             let surrogate = pool.intern_wtf8(&[0xed, 0xa0, 0x80]);
-            for id in [short, short, long, empty, surrogate] {
+            for id in [short, short, empty, surrogate, surrogate]
+                .into_iter()
+                .chain(longer_ids)
+                .chain(longer_ids)
+            {
                 emit(&mut module, pool.entry(id));
             }
             let ir = module.to_ir();
             let key = |id| format!("@perry_key_{} = weak_odr", &name(pool.entry(id))[20..]);
-            assert_eq!(ir.matches(&key(short)).count(), 1, "{target}: {ir}");
-            assert!(ir.contains(&format!("section \"{section}\"")), "{target}");
-            for excluded in [long, empty, surrogate] {
-                assert!(!ir.contains(&key(excluded)), "{target}");
+            for named in [short, surrogate] {
+                assert_eq!(ir.matches(&key(named)).count(), 1, "{target}: {ir}");
             }
+            assert!(ir.contains(&format!("section \"{section}\"")), "{target}");
+            assert!(!ir.contains(&key(empty)), "{target}");
+            for (text, id) in longer.iter().zip(longer_ids) {
+                let image = name(pool.entry(id));
+                let hash = crate::strings::fnv1a(text.as_bytes());
+                let record = format!("perry_key_h{hash:016x}_{}", &image[20..]);
+                let definition = format!("@{record} = weak_odr");
+                assert_eq!(ir.matches(&definition).count(), 1, "{target}: {record}");
+                assert_eq!(
+                    crate::stubs::long_key_record(&record),
+                    Some((image, hash)),
+                    "{target}"
+                );
+            }
+            // No flagged string is left out: the program has as many records.
+            let strings = ir.matches(" = weak_odr constant {").count();
+            let records = ir.lines().filter(|l| l.starts_with("@perry_key_")).count();
+            assert_eq!(strings, records + 1, "{target}: all but the empty text");
         }
     }
 

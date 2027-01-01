@@ -9,7 +9,7 @@
 //! *every cell an accessor reads is a cell the collector rewrites* — and that
 //! invariant is easiest to keep true when the cells, the accessors and the
 //! scanner are the only things in the file (and it kept `indexing.rs` under
-//! `scripts/check_file_size.sh`'s 2000-line cap).
+//! `scripts/check/check_file_size.sh`'s 2000-line cap).
 //!
 //! # Why the cells are PER-THREAD (#7988)
 //!
@@ -222,10 +222,11 @@ fn function_cell(name: &str) -> Option<&'static Cell<usize>> {
 
 /// Record this realm's original global function `name` (its address).
 pub(crate) fn note_realm_function(name: &str, addr: usize) {
-    if let Some(cell) = function_cell(name) {
-        if addr != 0 && cell.get() == 0 {
-            cell.set(addr);
-        }
+    if let Some(cell) = function_cell(name)
+        && addr != 0
+        && cell.get() == 0
+    {
+        cell.set(addr);
     }
 }
 
@@ -265,6 +266,15 @@ pub(crate) fn note_realm_namespace(name: &str, addr: usize) {
     if addr != 0 && cell.get() == 0 {
         cell.set(addr);
     }
+}
+
+/// Is the object at `addr` one of this realm's original namespace objects?
+pub(crate) fn is_realm_namespace(addr: usize) -> bool {
+    let cells = &crate::state::state().realm_intrinsics.namespaces;
+    cells.iter().any(|cell| match cell.get() {
+        0 => false,
+        noted => heal_prototype_addr(cell, noted) == addr,
+    })
 }
 
 /// This realm's original namespace object `name` as a value (`%Temporal%`),
@@ -396,6 +406,7 @@ pub(crate) fn note_realm_intrinsic(
     let entry = intrinsic_entry(identity);
     if prototype != 0 && entry.prototype.get() == 0 {
         entry.prototype.set(prototype);
+        crate::object::typed_array_chain::cells::note_kind_prototype(identity, prototype);
     }
     if constructor != 0 && entry.constructor.get() == 0 {
         entry.constructor.set(constructor);
@@ -708,6 +719,9 @@ pub fn scan_prototype_addr_cache_roots_mut(visitor: &mut crate::gc::RuntimeRootV
     for cell in &crate::state::state().realm_intrinsics.functions {
         rewrite_prototype_addr_slot(cell, visitor);
     }
+    for cell in crate::object::typed_array_chain::cells::cells() {
+        rewrite_prototype_addr_slot(cell, visitor);
+    }
 }
 
 /// The per-cell half of [`scan_prototype_addr_cache_roots_mut`].
@@ -893,17 +907,29 @@ pub(crate) fn forget_object_prototype_intrinsic() {
 /// realm still owns its original constructor bindings, so reassignment before
 /// the first primitive read cannot change the intrinsic prototype identity.
 pub(crate) fn primitive_wrapper_prototype_addr(value: f64) -> usize {
+    primitive_wrapper_row(value).map_or(0, resolve_prototype_addr)
+}
+
+/// [`primitive_wrapper_prototype_addr`] if the family is born, else 0: never
+/// births it.
+pub(crate) fn primitive_wrapper_prototype_addr_if_resolved(value: f64) -> usize {
+    primitive_wrapper_row(value)
+        .and_then(|slot| memoized_prototype_addr(&prototype_addrs()[slot]))
+        .unwrap_or(0)
+}
+
+#[inline]
+fn primitive_wrapper_row(value: f64) -> Option<usize> {
     let v = crate::value::JSValue::from_bits(value.to_bits());
-    let slot = if v.is_number() {
-        NUMBER_PROTO_CACHE
+    if v.is_number() {
+        Some(NUMBER_PROTO_CACHE)
     } else if v.is_any_string() {
-        STRING_PROTO_CACHE
+        Some(STRING_PROTO_CACHE)
     } else if v.is_bool() {
-        BOOLEAN_PROTO_CACHE
+        Some(BOOLEAN_PROTO_CACHE)
     } else {
-        return 0;
-    };
-    resolve_prototype_addr(slot)
+        None
+    }
 }
 
 /// Memoize THIS realm's `%Object.prototype%` the moment it is built, so the
@@ -951,10 +977,9 @@ pub(crate) fn prime_prototype_addr_cache() {
     // global binding, including before its first primitive property read.
     // A lazy family not born yet keeps its row unresolved: its birth notes
     // it ([`note_prototype_addr_row`]); priming it here would birth it.
-    for slot in 0..PROTOTYPE_ADDR_CACHE_COUNT {
+    for (slot, builtin) in PROTOTYPE_ADDR_BUILTINS.iter().enumerate() {
         if prototype_addrs()[slot].get() == usize::MAX
-            && (slot == OBJECT_PROTO_CACHE
-                || intrinsic_prototype_addr_if_bound(PROTOTYPE_ADDR_BUILTINS[slot]) != 0)
+            && (slot == OBJECT_PROTO_CACHE || intrinsic_prototype_addr_if_bound(*builtin) != 0)
         {
             bootstrap_prototype_addr(slot);
         }
@@ -974,10 +999,9 @@ pub(crate) fn note_prototype_addr_row(
     if let Some(slot) = PROTOTYPE_ADDR_BUILTINS
         .iter()
         .position(|row| *row == identity)
+        && prototype_addrs()[slot].get() == usize::MAX
     {
-        if prototype_addrs()[slot].get() == usize::MAX {
-            prototype_addrs()[slot].set(addr);
-        }
+        prototype_addrs()[slot].set(addr);
     }
 }
 

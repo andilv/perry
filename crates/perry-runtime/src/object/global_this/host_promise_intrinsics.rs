@@ -1,6 +1,6 @@
 //! Realm-owned publication of the current Promise algorithms and birth facts.
 use super::super::global_this_tables::{
-    alloc_builtin_constructor, constructor_identity, BuiltinConstructorIdentity,
+    BuiltinConstructorIdentity, alloc_builtin_constructor, constructor_identity,
 };
 use super::super::host_objects::HostObjectResult;
 use super::host_core_intrinsics::{
@@ -102,10 +102,6 @@ pub(crate) fn inherited_property(target: f64, key: f64, receiver: f64) -> f64 {
     )
 }
 
-pub(crate) fn symbol_property(target: f64, key: f64) -> f64 {
-    symbol_property_with_receiver(target, key, target)
-}
-
 pub(crate) fn symbol_property_with_receiver(target: f64, key: f64, receiver: f64) -> f64 {
     let scope = RuntimeHandleScope::new();
     let target = scope.root_nanbox_f64(target);
@@ -179,28 +175,28 @@ pub(crate) fn property_with_receiver(target: f64, name: &str, receiver: f64) -> 
     let target = scope.root_nanbox_f64(target);
     let receiver = scope.root_nanbox_f64(receiver);
     let owner = (target.get_nanbox_u64() & crate::value::POINTER_MASK) as usize;
-    if crate::promise::js_value_is_promise(target.get_nanbox_f64()) != 0 {
-        if let Some(value) = unsafe {
+    if crate::promise::js_value_is_promise(target.get_nanbox_f64()) != 0
+        && let Some(value) = unsafe {
             crate::object::exotic_expando::exotic_get_own_property(
                 owner,
                 crate::object::exotic_expando::ExoticKind::Promise,
                 name,
                 receiver.get_nanbox_f64(),
             )
-        } {
-            return value;
         }
+    {
+        return value;
     }
     let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
     let key = scope.root_nanbox_u64(JSValue::string_ptr(key).bits());
-    if crate::promise::js_value_is_promise(target.get_nanbox_f64()) == 0 {
-        if let Some(value) = own_property_value(
+    if crate::promise::js_value_is_promise(target.get_nanbox_f64()) == 0
+        && let Some(value) = own_property_value(
             target.get_nanbox_f64(),
             key.get_nanbox_f64(),
             receiver.get_nanbox_f64(),
-        ) {
-            return value;
-        }
+        )
+    {
+        return value;
     }
     inherited_property(
         target.get_nanbox_f64(),

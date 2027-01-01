@@ -24,6 +24,7 @@
 
 use super::ObjectHeader;
 use crate::array::ArrayHeader;
+use crate::object::shapes::LayoutFacts;
 
 /// One past the highest raw numbered field the family's dispatch touches.
 /// `0` for every class id without a reserved raw-field layout. Keep each
@@ -131,7 +132,7 @@ pub(crate) unsafe fn ensure_reserved_floor_keys(obj: *mut ObjectHeader) -> bool 
     }
     // NaN-boxed handles rather than `root_raw_*_ptr`, so every reload is a
     // `get_nanbox_f64` at the point of use and this module stays out of
-    // `scripts/raw_handle_debt.py`'s ledger (same idiom as
+    // `scripts/check/raw_handle_debt.py`'s ledger (same idiom as
     // `array/iterator.rs::js_iterator_to_array`).
     let scope = crate::gc::RuntimeHandleScope::new();
     let obj_h = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(obj as i64));
@@ -196,12 +197,14 @@ unsafe fn stamp_reserved_floor_shape(
     };
     let id = shapes::publish_shape_result(shapes::shape_descriptor_ensure_with_holes(
         keys,
-        floor,
-        live,
-        generation,
-        kind,
-        floor,
-        proto_id,
+        LayoutFacts {
+            logical_key_count: floor,
+            live_inline_slot_count: live,
+            semantic_generation: generation,
+            object_kind: kind,
+            hole_count: floor,
+            proto_id,
+        },
         // The brands are the lineage's: the receiver's own shape (#11791).
         match lineage.as_ref() {
             Some(d) => shapes::receiver_facts_of_current(obj, d),
@@ -223,7 +226,7 @@ mod tests {
     use crate::object::{
         js_object_get_field, js_object_get_own_field_or_undef, js_object_set_field_by_name,
     };
-    use crate::value::{js_nanbox_get_pointer, js_nanbox_pointer, JSValue};
+    use crate::value::{JSValue, js_nanbox_get_pointer, js_nanbox_pointer};
 
     unsafe fn set_iter_with_10_20_30() -> *mut ObjectHeader {
         let set = crate::set::js_set_alloc(4);

@@ -163,24 +163,25 @@ pub(super) fn lower(
     } else {
         Ok(false)
     };
-    if matches!(result, Ok(false)) && ctx.pending_labels.is_empty() {
-        if let Expr::LocalSet(state, _) = &args[4] {
-            result = lower_array_arm(
-                ctx,
-                &values[0],
-                ArrayArm {
-                    condition: &candidate_condition,
-                    array,
-                    counter: *counter,
-                    output: *output,
-                    state: *state,
-                    length: &args[1],
-                    element: &values[2],
-                    body,
-                },
-                (condition.unwrap(), update.unwrap()),
-            );
-        }
+    if matches!(result, Ok(false))
+        && ctx.pending_labels.is_empty()
+        && let Expr::LocalSet(state, _) = &args[4]
+    {
+        result = lower_array_arm(
+            ctx,
+            &values[0],
+            ArrayArm {
+                condition: &candidate_condition,
+                array,
+                counter: *counter,
+                output: *output,
+                state: *state,
+                length: &args[1],
+                element: &values[2],
+                body,
+            },
+            (condition.unwrap(), update.unwrap()),
+        );
     }
     if !was_nonnegative {
         ctx.nonnegative_integer_locals.remove(counter);
@@ -474,7 +475,7 @@ mod tests {
         stack: bool,
     ) -> String {
         let array_id = if union { 6 } else { 0 };
-        let _pin = crate::codegen::helpers::NativeRootsPin::native();
+        let _pin = crate::codegen::helpers::NativeRootsPin::scan();
         let mut m = Module::new("record_counted");
         let mode = Expr::Compare {
             byte_offset: 0,
@@ -615,6 +616,7 @@ mod tests {
                 crate::CompileOptions {
                     emit_ir_only: true,
                     is_entry_module: true,
+                    program_is_synchronous: true,
                     target: Some("x86_64-unknown-linux-gnu".into()),
                     ..Default::default()
                 },
@@ -639,7 +641,7 @@ mod tests {
                 !fast.contains("load volatile double"),
                 "per-element record reload: {ir}"
             );
-            assert!(ir.contains("alloca [6 x ptr addrspace(1)]"), "{ir}");
+            assert!(ir.contains("alloca [6 x i64]"), "{ir}");
         }
     }
 
@@ -705,7 +707,7 @@ mod tests {
     /// record Step, and both heads enter one copy of the body.
     #[test]
     fn array_and_protocol_heads_share_one_body() {
-        let _pin = crate::codegen::helpers::NativeRootsPin::native();
+        let _pin = crate::codegen::helpers::NativeRootsPin::scan();
         let mut m = Module::new("record_arm");
         let mode = Expr::Compare {
             byte_offset: 0,
@@ -820,6 +822,7 @@ mod tests {
                 crate::CompileOptions {
                     emit_ir_only: true,
                     is_entry_module: true,
+                    program_is_synchronous: true,
                     target: Some("x86_64-unknown-linux-gnu".into()),
                     ..Default::default()
                 },
@@ -850,7 +853,7 @@ mod tests {
     /// `const x = t[k]` keeps `s += x` an unboxed Number add.
     #[test]
     fn source_walk_entry_admits_its_packed_loop_and_the_element_binding_is_a_number() {
-        let _pin = crate::codegen::helpers::NativeRootsPin::native();
+        let _pin = crate::codegen::helpers::NativeRootsPin::scan();
         let mut m = Module::new("source_walk");
         let walk = Stmt::For {
             init: Some(Box::new(local(2, Type::Number, Expr::Integer(0)))),
@@ -924,6 +927,7 @@ mod tests {
                 crate::CompileOptions {
                     emit_ir_only: true,
                     is_entry_module: true,
+                    program_is_synchronous: true,
                     target: Some("x86_64-unknown-linux-gnu".into()),
                     ..Default::default()
                 },

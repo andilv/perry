@@ -27,9 +27,12 @@
 //! (its coercion runs user code, and the body holds raw handles) runs the
 //! builtin's rooted by-name body instead.
 
-use super::builtin_proto::{pristine, redirect_or_refresh, BuiltinProto};
-use crate::string::StringHeader;
-use crate::value::{JSValue, POINTER_MASK, POINTER_TAG, STRING_TAG, TAG_UNDEFINED};
+use super::builtin_proto::{BuiltinProto, pristine, redirect_or_refresh};
+use crate::object_value_doors::object_door;
+use crate::string::growing::read as growing;
+use crate::string::{STRING_FLAG_WTF8_VALIDATED, StringHeader};
+use crate::value::{JSValue, POINTER_MASK, POINTER_TAG, SHORT_STRING_MAX_LEN, TAG_UNDEFINED};
+use std::mem::MaybeUninit;
 
 use crate::regex::hooked::{js_string_match_all_js, js_string_match_js, js_string_search_js};
 use crate::string::{
@@ -73,11 +76,11 @@ fn boolean(b: bool) -> f64 {
     f64::from_bits(JSValue::bool(b).bits())
 }
 
-/// A heap string's header (one mask, no allocation), or `None`.
+/// A heap string's header (one mask, no collection), or `None`.
 #[inline(always)]
 fn heap_string(v: f64) -> Option<*const StringHeader> {
-    let bits = v.to_bits();
-    (bits & !POINTER_MASK == STRING_TAG).then_some((bits & POINTER_MASK) as *const StringHeader)
+    let v = JSValue::from_bits(v.to_bits());
+    v.is_string().then(|| v.as_string_ptr())
 }
 
 /// The fast path's receiver header: a heap string's own, or a short string
@@ -87,11 +90,96 @@ fn heap_string(v: f64) -> Option<*const StringHeader> {
 /// own header, a number).
 #[inline(always)]
 unsafe fn fast_recv(recv: f64) -> Option<*const StringHeader> {
-    if let Some(h) = heap_string(recv) {
-        return Some(h);
+    let bits = recv.to_bits();
+    if crate::value::is_heap_string_bits(bits) {
+        return Some((bits & POINTER_MASK) as *const StringHeader);
     }
-    if JSValue::from_bits(recv.to_bits()).is_short_string() {
+    if crate::value::is_string_bits(bits) {
         return Some(js_get_string_pointer_unified(recv) as *const StringHeader);
+    }
+    None
+}
+
+/// The receiver of a body that only reads it.
+enum Read {
+    Flat(*const StringHeader),
+    /// Read where it is (`string::growing::read`), and it keeps growing.
+    Growing,
+}
+
+/// [`fast_recv`] for a body that only reads the receiver.
+#[inline(always)]
+unsafe fn read_recv(recv: f64) -> Option<Read> {
+    let bits = recv.to_bits();
+    if crate::value::is_heap_string_bits(bits) {
+        return Some(Read::Flat((bits & POINTER_MASK) as *const StringHeader));
+    }
+    if crate::value::is_growing_string_bits(bits) {
+        return Some(Read::Growing);
+    }
+    if crate::value::is_string_bits(bits) {
+        return Some(Read::Flat(
+            js_get_string_pointer_unified(recv) as *const StringHeader
+        ));
+    }
+    None
+}
+
+/// The header a heap copy of a short ASCII string would have, in the frame of
+/// the call that reads it.
+#[repr(C)]
+struct ShortOperand {
+    header: StringHeader,
+    bytes: [u8; SHORT_STRING_MAX_LEN],
+}
+
+const _: () = assert!(std::mem::offset_of!(ShortOperand, bytes) == size_of::<StringHeader>());
+
+impl ShortOperand {
+    const fn room() -> MaybeUninit<Self> {
+        MaybeUninit::uninit()
+    }
+
+    #[inline(always)]
+    fn fill(room: &mut MaybeUninit<Self>, value: f64) -> Option<*const StringHeader> {
+        let value = JSValue::from_bits(value.to_bits());
+        if !value.is_short_string() {
+            return None;
+        }
+        let mut bytes = [0; SHORT_STRING_MAX_LEN];
+        let len = value.short_string_to_buf(&mut bytes) as u32;
+        // Of another text the header's length and flags are more than its size.
+        if !bytes.is_ascii() {
+            return None;
+        }
+        let header = StringHeader {
+            utf16_len: len,
+            byte_len: len,
+            capacity: len,
+            refcount: 0,
+            flags: STRING_FLAG_WTF8_VALIDATED,
+        };
+        Some((&raw const *room.write(Self { header, bytes })).cast())
+    }
+}
+
+/// Receiver and operand of a body that only reads both. A short operand gets
+/// its header in `room`; one that is not ASCII takes the by-name body, except
+/// beside a growing receiver, whose buffer that body would close.
+#[inline(always)]
+unsafe fn read_pair(
+    recv: f64,
+    other: f64,
+    room: &mut MaybeUninit<ShortOperand>,
+) -> Option<(Read, *const StringHeader)> {
+    if let Some(other) = heap_string(other).or_else(|| ShortOperand::fill(room, other)) {
+        return Some((read_recv(recv)?, other));
+    }
+    if crate::value::is_growing_string_bits(recv.to_bits()) && is_string(other) {
+        // The operand's header is a fresh allocation: nothing may move `recv`.
+        let _no_collection = crate::gc::GcSuppressScope::new();
+        let other = js_get_string_pointer_unified(other) as *const StringHeader;
+        return Some((read_recv(recv)?, other));
     }
     None
 }
@@ -113,11 +201,7 @@ fn number_index(v: f64) -> Option<i32> {
 #[inline(always)]
 fn number_value(v: f64) -> Option<f64> {
     let jsval = JSValue::from_bits(v.to_bits());
-    if jsval.is_number() {
-        Some(v)
-    } else {
-        None
-    }
+    if jsval.is_number() { Some(v) } else { None }
 }
 
 /// An optional index operand on the fast path: absent is `default`.
@@ -136,24 +220,24 @@ fn opt_index(v: Option<f64>, default: i32) -> Option<i32> {
 #[cold]
 #[inline(never)]
 #[optimize(size)]
-unsafe fn string_by_name(recv: f64, name: &[u8], args: &[f64]) -> f64 {
+pub(crate) unsafe fn string_by_name(recv: f64, name: &[u8], args: &[f64]) -> f64 {
     // SAFETY: every name below is an ASCII literal.
     let name_str = std::str::from_utf8_unchecked(name);
     // Only a primitive string reads `String.prototype` by kind. A `String`
     // wrapper object is an ordinary object: its own `[[Prototype]]` (which
     // the program may have replaced) decides. `Get` first; the ordinary
     // dispatch only answers while the method found is still the builtin.
-    if is_string(recv) {
-        if let Some(value) = super::string_native_method(recv, name_str, args) {
-            return value;
-        }
+    if is_string(recv)
+        && let Some(value) = super::string_native_method(recv, name_str, args)
+    {
+        return value;
     }
     let mut recv = recv;
     let mut args = args.to_vec();
-    if !is_string(recv) {
-        if let Some(value) = redirect_or_refresh(&mut recv, name, &mut args) {
-            return value;
-        }
+    if !is_string(recv)
+        && let Some(value) = redirect_or_refresh(&mut recv, name, &mut args)
+    {
+        return value;
     }
     super::js_native_call_method(
         recv,
@@ -162,6 +246,64 @@ unsafe fn string_by_name(recv: f64, name: &[u8], args: &[f64]) -> f64 {
         args.as_ptr(),
         args.len(),
     )
+}
+
+/// The receiver and operands of `name` converted to what its fast path takes,
+/// for a program without objects: every conversion is of a primitive, so it
+/// runs no program code. The fast path accepts the result, so a body that
+/// calls itself with it does not come back here.
+#[cold]
+#[inline(never)]
+unsafe fn primitive_operands<const N: usize>(
+    recv: f64,
+    name: &[u8],
+    args: [f64; N],
+) -> (f64, [f64; N]) {
+    if !is_string(recv) {
+        let value = JSValue::from_bits(recv.to_bits());
+        if value.is_undefined() || value.is_null() {
+            crate::error::js_throw_type_error_property_access(
+                value.is_null() as u32,
+                name.as_ptr(),
+                name.len(),
+            );
+        }
+        crate::error::js_throw_type_error_not_a_function(
+            std::ptr::null(),
+            0,
+            name.as_ptr(),
+            name.len(),
+        );
+    }
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let recv = scope.root_nanbox_f64(recv);
+    let mut positions = 0..N;
+    let args = args.map(|value| {
+        let position = positions.next().unwrap_or(N);
+        scope.root_nanbox_f64(primitive_operand(name, position, value))
+    });
+    (recv.get_nanbox_f64(), args.map(|arg| arg.get_nanbox_f64()))
+}
+
+unsafe fn primitive_operand(name: &[u8], position: usize, value: f64) -> f64 {
+    let undefined = value.to_bits() == TAG_UNDEFINED;
+    let text = match name {
+        b"indexOf" | b"lastIndexOf" | b"includes" | b"startsWith" | b"endsWith"
+        | b"localeCompare" | b"concat" => position == 0,
+        b"padStart" | b"padEnd" => position == 1,
+        _ => false,
+    };
+    match (text, name) {
+        (true, b"padStart" | b"padEnd") if undefined => value,
+        (true, _) => {
+            let text = crate::value::js_jsvalue_to_string_coerce(value);
+            f64::from_bits(JSValue::string_ptr(text).bits())
+        }
+        // An absent end or length reaches the end of the string.
+        (false, b"slice" | b"substring" | b"substr") if undefined && position == 1 => value,
+        (false, b"endsWith") if undefined => f64::INFINITY,
+        _ => crate::builtins::js_number_coerce(value),
+    }
 }
 
 /// The failed proof: `Call(Get(recv, name), recv, args)`. `false` when the
@@ -192,6 +334,17 @@ type Body2 = unsafe extern "C-unwind" fn(f64, f64, f64) -> f64;
 #[inline(never)]
 #[optimize(size)]
 unsafe fn miss(array: bool, recv: &mut f64, name: &'static [u8], args: &mut [f64]) -> Option<f64> {
+    // Without objects nothing replaces a builtin.
+    object_door!(BUILTIN_REDIRECT, redirect_by_name)
+        .and_then(|redirect| redirect(array, recv, name, args))
+}
+
+pub(crate) unsafe fn redirect_by_name(
+    array: bool,
+    recv: &mut f64,
+    name: &'static [u8],
+    args: &mut [f64],
+) -> Option<f64> {
     let mut out = UNDEFINED;
     let redirected = if array {
         array_slow(recv, name, args, &mut out)
@@ -270,7 +423,7 @@ macro_rules! string_entries {
     ($( $m:ident / $b:ident = $name:literal, $mode:ident, $recv:ident($($a:ident),*) => $body:expr_2021; )*) => {$(
         #[unsafe(no_mangle)]
         pub unsafe extern "C-unwind" fn $b($recv: f64 $(, $a: f64)*) -> f64 {
-            string_entries!(@body $mode, $name, $recv, [$($a),*], $body)
+            string_entries!(@body $mode, $b, $name, $recv, [$($a),*], $body)
         }
 
         #[unsafe(no_mangle)]
@@ -278,23 +431,32 @@ macro_rules! string_entries {
             if !pristine(BuiltinProto::String) {
                 return cold!(false, $recv, [$($a),*], $name, $b);
             }
-            string_entries!(@body $mode, $name, $recv, [$($a),*], $body)
+            string_entries!(@body $mode, $b, $name, $recv, [$($a),*], $body)
         }
     )*};
     // The body returns `Some(value)` from its fast path, `None` for the rooted
     // by-name body.
-    (@body own, $name:literal, $recv:ident, [$($a:ident),*], $body:expr_2021) => {
+    (@body own, $b:ident, $name:literal, $recv:ident, [$($a:ident),*], $body:expr_2021) => {
         #[allow(clippy::redundant_closure_call)]
         match (|| -> Option<f64> { $body })() {
             Some(value) => value,
-            None => string_by_name($recv, $name, &[$($a),*]),
+            None => string_entries!(@general $b, $name, $recv, [$($a),*]),
         }
     };
-    (@body any, $name:literal, $recv:ident, [$($a:ident),*], $body:expr_2021) => {
+    (@body any, $b:ident, $name:literal, $recv:ident, [$($a:ident),*], $body:expr_2021) => {
         if is_string($recv) {
             $body
         } else {
-            string_by_name($recv, $name, &[$($a),*])
+            string_entries!(@general $b, $name, $recv, [$($a),*])
+        }
+    };
+    (@general $b:ident, $name:literal, $recv:ident, [$($a:ident),*]) => {
+        match object_door!(STRING_BY_NAME, string_by_name) {
+            Some(call) => call($recv, $name, &[$($a),*]),
+            None => {
+                let ($recv, [$($a),*]) = primitive_operands($recv, $name, [$($a),*]);
+                $b($recv $(, $a)*)
+            }
         }
     };
 }
@@ -306,13 +468,16 @@ unsafe fn slice_fast(
     end: Option<f64>,
     substring: bool,
 ) -> Option<f64> {
-    let h = fast_recv(recv)?;
-    let len = *(h as *const i32);
+    let recv_form = read_recv(recv)?;
+    // Every end past the last unit is the end of the string.
     let end_index = match end {
-        Some(e) if e.to_bits() == TAG_UNDEFINED => Some(len),
-        other => opt_index(other, len),
+        Some(e) if e.to_bits() == TAG_UNDEFINED => Some(i32::MAX),
+        other => opt_index(other, i32::MAX),
     }?;
     let start_index = opt_index(start, 0)?;
+    let Read::Flat(h) = recv_form else {
+        return Some(growing::slice(recv, start_index, end_index, substring));
+    };
     Some(if substring {
         js_string_substring_value(h, start_index, end_index)
     } else {
@@ -322,28 +487,31 @@ unsafe fn slice_fast(
 
 #[inline(always)]
 unsafe fn index_of_fast(recv: f64, needle: f64, from: Option<f64>) -> Option<f64> {
-    let h = fast_recv(recv)?;
-    let n = heap_string(needle)?;
-    Some(f64::from(match from {
-        None => js_string_index_of(h, n),
-        Some(f) => js_string_index_of_from(h, n, number_index(f)?),
+    let mut room = ShortOperand::room();
+    let (h, n) = read_pair(recv, needle, &mut room)?;
+    Some(f64::from(match (h, from) {
+        (Read::Flat(h), None) => js_string_index_of(h, n),
+        (Read::Flat(h), Some(f)) => js_string_index_of_from(h, n, number_index(f)?),
+        (Read::Growing, from) => growing::index_of(recv, n, opt_index(from, 0)?),
     }))
 }
 
 #[inline(always)]
 unsafe fn last_index_of_fast(recv: f64, needle: f64, pos: Option<f64>) -> Option<f64> {
-    let h = fast_recv(recv)?;
-    let n = heap_string(needle)?;
-    Some(f64::from(match pos {
-        None => js_string_last_index_of(h, n),
-        Some(p) => js_string_last_index_of_from(h, n, number_value(p)?, 1),
+    let mut room = ShortOperand::room();
+    let (h, n) = read_pair(recv, needle, &mut room)?;
+    Some(f64::from(match (h, pos) {
+        (Read::Flat(h), None) => js_string_last_index_of(h, n),
+        (Read::Flat(h), Some(p)) => js_string_last_index_of_from(h, n, number_value(p)?, 1),
+        (Read::Growing, None) => growing::last_index_of(recv, n, f64::NAN),
+        (Read::Growing, Some(p)) => growing::last_index_of(recv, n, number_value(p)?),
     }))
 }
 
 #[inline(always)]
 unsafe fn includes_fast(recv: f64, needle: f64, pos: Option<f64>) -> Option<f64> {
-    let h = fast_recv(recv)?;
-    let n = heap_string(needle)?;
+    let mut room = ShortOperand::room();
+    let (h, n) = read_pair(recv, needle, &mut room)?;
     let from = match pos {
         None => 0,
         Some(p) => {
@@ -351,13 +519,28 @@ unsafe fn includes_fast(recv: f64, needle: f64, pos: Option<f64>) -> Option<f64>
             js_string_position_to_index(p)
         }
     };
-    Some(boolean(js_string_index_of_from(h, n, from) != -1))
+    Some(boolean(
+        match h {
+            Read::Flat(h) => js_string_index_of_from(h, n, from),
+            Read::Growing => growing::index_of(recv, n, from),
+        } != -1,
+    ))
 }
 
 #[inline(always)]
 unsafe fn starts_ends_fast(recv: f64, other: f64, pos: Option<f64>, ends: bool) -> Option<f64> {
-    let h = fast_recv(recv)?;
-    let o = heap_string(other)?;
+    let mut room = ShortOperand::room();
+    let (h, o) = read_pair(recv, other, &mut room)?;
+    // An undefined end position is the end of the string.
+    let pos = pos.filter(|p| !(ends && p.to_bits() == TAG_UNDEFINED));
+    let Read::Flat(h) = h else {
+        let r = if ends {
+            growing::ends_with(recv, o, opt_index(pos, i32::MAX)?)
+        } else {
+            growing::starts_with(recv, o, opt_index(pos, 0)?)
+        };
+        return Some(boolean(r != 0));
+    };
     let r = match (pos, ends) {
         (Some(p), false) => js_string_starts_with_at(h, o, number_index(p)?),
         (Some(p), true) => js_string_ends_with_at(h, o, number_index(p)?),
@@ -378,8 +561,22 @@ enum CharOp {
 
 #[inline(always)]
 unsafe fn char_fast(recv: f64, idx: Option<f64>, op: CharOp) -> Option<f64> {
-    let h = fast_recv(recv)?;
+    let h = read_recv(recv)?;
     let i = opt_index(idx, 0)?;
+    let Read::Flat(h) = h else {
+        if let Some(byte) = growing::ascii_unit(recv, i as u32) {
+            return Some(match op {
+                CharOp::CharAt | CharOp::At => growing::ascii_char(byte),
+                CharOp::CharCodeAt | CharOp::CodePointAt => f64::from(byte),
+            });
+        }
+        return Some(match op {
+            CharOp::CharAt => growing::read_unit(recv, i, |h, i| boxed(js_string_char_at(h, i))),
+            CharOp::CharCodeAt => growing::read_unit(recv, i, js_string_char_code_at),
+            CharOp::CodePointAt => growing::read_unit(recv, i, js_string_code_point_at),
+            CharOp::At => growing::at(recv, i),
+        });
+    };
     Some(match op {
         CharOp::CharAt => boxed(js_string_char_at(h, i)),
         CharOp::CharCodeAt => js_string_char_code_at(h, i),
@@ -403,6 +600,28 @@ unsafe fn pad_fast(recv: f64, len: f64, fill: Option<f64>, end: bool) -> Option<
     } else {
         js_string_pad_start(h, len, fill)
     }))
+}
+
+#[inline(always)]
+unsafe fn substr_fast(recv: f64, start: f64, length: f64) -> Option<f64> {
+    numbers_or_undefined(&[start, length])?;
+    Some(match read_recv(recv)? {
+        Read::Flat(h) => js_string_substr_value(h, start, length),
+        Read::Growing => growing::substr(recv, start, length),
+    })
+}
+
+#[inline(always)]
+unsafe fn trim_fast(
+    recv: f64,
+    op: unsafe extern "C" fn(*const StringHeader) -> *mut StringHeader,
+    start: bool,
+    end: bool,
+) -> Option<f64> {
+    Some(match read_recv(recv)? {
+        Read::Flat(h) => boxed(op(h)),
+        Read::Growing => growing::trim(recv, start, end),
+    })
 }
 
 /// `substr` and `repeat` coerce their number operands themselves.
@@ -432,12 +651,8 @@ string_entries! {
     js_string_m_substring0 / js_string_b_substring0 = b"substring", own, recv() => slice_fast(recv, None, None, true);
     js_string_m_substring1 / js_string_b_substring1 = b"substring", own, recv(a) => slice_fast(recv, Some(a), None, true);
     js_string_m_substring2 / js_string_b_substring2 = b"substring", own, recv(a, b) => slice_fast(recv, Some(a), Some(b), true);
-    js_string_m_substr1 / js_string_b_substr1 = b"substr", own, recv(a) => {
-        numbers_or_undefined(&[a]).and_then(|()| Some(js_string_substr_value(fast_recv(recv)?, a, UNDEFINED)))
-    };
-    js_string_m_substr2 / js_string_b_substr2 = b"substr", own, recv(a, b) => {
-        numbers_or_undefined(&[a, b]).and_then(|()| Some(js_string_substr_value(fast_recv(recv)?, a, b)))
-    };
+    js_string_m_substr1 / js_string_b_substr1 = b"substr", own, recv(a) => substr_fast(recv, a, UNDEFINED);
+    js_string_m_substr2 / js_string_b_substr2 = b"substr", own, recv(a, b) => substr_fast(recv, a, b);
     js_string_m_indexOf0 / js_string_b_indexOf0 = b"indexOf", own, recv() => None;
     js_string_m_indexOf1 / js_string_b_indexOf1 = b"indexOf", own, recv(a) => index_of_fast(recv, a, None);
     js_string_m_indexOf2 / js_string_b_indexOf2 = b"indexOf", own, recv(a, b) => index_of_fast(recv, a, Some(b));
@@ -478,9 +693,9 @@ string_entries! {
     js_string_m_search1 / js_string_b_search1 = b"search", any, recv(a) => js_string_search_js(recv, a);
     js_string_m_toLowerCase0 / js_string_b_toLowerCase0 = b"toLowerCase", own, recv() => unary_fast(recv, js_string_to_lower_case);
     js_string_m_toUpperCase0 / js_string_b_toUpperCase0 = b"toUpperCase", own, recv() => unary_fast(recv, js_string_to_upper_case);
-    js_string_m_trim0 / js_string_b_trim0 = b"trim", own, recv() => unary_fast(recv, js_string_trim);
-    js_string_m_trimStart0 / js_string_b_trimStart0 = b"trimStart", own, recv() => unary_fast(recv, js_string_trim_start);
-    js_string_m_trimEnd0 / js_string_b_trimEnd0 = b"trimEnd", own, recv() => unary_fast(recv, js_string_trim_end);
+    js_string_m_trim0 / js_string_b_trim0 = b"trim", own, recv() => trim_fast(recv, js_string_trim, true, true);
+    js_string_m_trimStart0 / js_string_b_trimStart0 = b"trimStart", own, recv() => trim_fast(recv, js_string_trim_start, true, false);
+    js_string_m_trimEnd0 / js_string_b_trimEnd0 = b"trimEnd", own, recv() => trim_fast(recv, js_string_trim_end, false, true);
     js_string_m_padStart1 / js_string_b_padStart1 = b"padStart", own, recv(a) => pad_fast(recv, a, None, false);
     js_string_m_padStart2 / js_string_b_padStart2 = b"padStart", own, recv(a, b) => pad_fast(recv, a, Some(b), false);
     js_string_m_padEnd1 / js_string_b_padEnd1 = b"padEnd", own, recv(a) => pad_fast(recv, a, None, true);
@@ -490,7 +705,10 @@ string_entries! {
     };
     js_string_m_localeCompare0 / js_string_b_localeCompare0 = b"localeCompare", own, recv() => None;
     js_string_m_localeCompare1 / js_string_b_localeCompare1 = b"localeCompare", own, recv(a) => {
-        fast_recv(recv).and_then(|h| Some(js_string_locale_compare(h, heap_string(a)?)))
+        read_pair(recv, a, &mut ShortOperand::room()).map(|(h, a)| match h {
+            Read::Flat(h) => js_string_locale_compare(h, a),
+            Read::Growing => js_string_locale_compare(crate::string::growing::lend(recv.to_bits()), a),
+        })
     };
     js_string_m_normalize0 / js_string_b_normalize0 = b"normalize", own, recv() => {
         Some(boxed(js_string_normalize(fast_recv(recv)?, UNDEFINED)))
@@ -547,7 +765,8 @@ const ARRAY_NOT_DEFAULT: u16 = crate::gc::GC_ARRAY_KEY_ATTRS | crate::gc::GC_ARR
 unsafe fn may_own_named(recv: &mut f64, name: &[u8], args: &mut [f64]) -> bool {
     let scope = crate::gc::RuntimeHandleScope::new();
     let r = scope.root_nanbox_f64(*recv);
-    let rooted: Vec<_> = args.iter().map(|a| scope.root_nanbox_f64(*a)).collect();
+    let rooted: crate::gc::RootedSlice<'_> =
+        args.iter().map(|a| scope.root_nanbox_f64(*a)).collect();
     let key = crate::string::canonical_key(name);
     *recv = r.get_nanbox_f64();
     for (a, h) in args.iter_mut().zip(&rooted) {

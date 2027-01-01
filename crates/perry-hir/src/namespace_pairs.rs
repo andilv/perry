@@ -31,6 +31,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{Expr, Module, Stmt};
+use crate::patched_builtins::{NamespaceCallForm, PatchedBuiltins, namespace_call_form};
 
 /// What picks a pair's arm: the proven generic-call offsets of the module,
 /// the function ids of its bodies the program never runs, and whether the
@@ -45,6 +46,20 @@ struct Arms<'a> {
     /// MATHC5: the value calls proven to call `Math.<m>`: call byte offset
     /// to the member `m`.
     aliases: &'a BTreeMap<u32, String>,
+    /// The pick without a verdict.
+    unsolved: Option<Unsolved<'a>>,
+    /// A facts-verification build: a picked intrinsic first asks the runtime
+    /// whether the member is still the realm's ([`checked`]).
+    check: bool,
+}
+
+/// How a pair's arm is picked when no verdict stands.
+#[derive(Clone, Copy)]
+enum Unsolved<'a> {
+    /// Every pair takes its intrinsic ([`take_intrinsic_arms`]).
+    Intrinsic,
+    /// The builtin-write scan's answer ([`settle_without_facts`]).
+    Scan(&'a PatchedBuiltins),
 }
 
 impl Arms<'_> {
@@ -93,6 +108,17 @@ pub fn intrinsic_selected(offset: u32, proven: &BTreeSet<u32>) -> bool {
     offset != 0 && proven.contains(&offset)
 }
 
+/// True when a call through `callee` calls the value an expression holds. A
+/// declaration, an import binding or a closure expression names its function,
+/// and a call the compiler built (a dead-zone check) names a runtime function;
+/// such a call can start where a value call does.
+pub fn is_value_callee(callee: &Expr) -> bool {
+    !matches!(
+        callee,
+        Expr::FuncRef(_) | Expr::ExternFuncRef { .. } | Expr::Closure { .. }
+    )
+}
+
 /// MATHC5: `callee(args…)` as `(callee, <intrinsic of Math.<member>(args…)>)`
 /// when the intrinsic reads exactly the call's arguments (one operand per
 /// argument), else `None` and the call is unchanged.
@@ -103,6 +129,31 @@ fn alias_call(member: &str, callee: &Expr, args: &[Expr]) -> Option<Expr> {
     (operands == args.len()).then(|| Expr::Sequence(vec![callee.clone(), intrinsic]))
 }
 
+/// `(<question>, intrinsic)`: a facts-verification build asks, where the call
+/// reads its callee (13.3.6.1, before the arguments), whether that callee is
+/// the realm's own `<ns>.<member>`. `value` is the callee's value of a call
+/// through a value, `undefined` where the member itself is read.
+fn checked(ns: &str, member: &str, value: Expr, intrinsic: Expr, byte_offset: u32) -> Expr {
+    Expr::Sequence(vec![
+        Expr::NativeMethodCall {
+            module: "__perry_runtime".to_string(),
+            class_name: None,
+            object: None,
+            method: BUILTIN_MEMBER_PROVEN.to_string(),
+            args: vec![
+                value,
+                Expr::String(ns.to_string()),
+                Expr::String(member.to_string()),
+            ],
+            byte_offset,
+        },
+        intrinsic,
+    ])
+}
+
+/// The question [`checked`] asks (codegen `native_runtime_branch`).
+const BUILTIN_MEMBER_PROVEN: &str = "builtinMemberProven";
+
 fn pick(e: &mut Expr, proven: Arms<'_>) {
     if let Expr::Call {
         callee,
@@ -111,12 +162,19 @@ fn pick(e: &mut Expr, proven: Arms<'_>) {
         ..
     } = e
     {
-        if *byte_offset != 0 {
-            if let Some(member) = proven.aliases.get(byte_offset) {
-                if let Some(rewritten) = alias_call(member, callee, args) {
-                    *e = rewritten;
+        // `aliases` names value calls, and only their offsets.
+        if *byte_offset != 0
+            && is_value_callee(callee)
+            && let Some(member) = proven.aliases.get(byte_offset)
+            && let Some(rewritten) = alias_call(member, callee, args)
+        {
+            *e = match rewritten {
+                Expr::Sequence(mut parts) if proven.check && parts.len() == 2 => {
+                    let intrinsic = parts.remove(1);
+                    checked("Math", member, parts.remove(0), intrinsic, *byte_offset)
                 }
-            }
+                other => other,
+            };
         }
     }
     if let Expr::Conditional {
@@ -125,18 +183,47 @@ fn pick(e: &mut Expr, proven: Arms<'_>) {
         else_expr,
         ..
     } = e
+        && let Expr::NamespacePatched(ns) = condition.as_ref()
+        && let Some(offset) = pair_offset(ns, then_expr)
     {
-        if let Expr::NamespacePatched(ns) = condition.as_ref() {
-            if let Some(offset) = pair_offset(ns, then_expr) {
-                let arm = if proven.dead || intrinsic_selected(offset, proven.proven) {
-                    std::mem::replace(else_expr.as_mut(), Expr::Undefined)
-                } else {
-                    proven.kept.set(proven.kept.get() + 1);
-                    std::mem::replace(then_expr.as_mut(), Expr::Undefined)
-                };
-                *e = arm;
-                return pick(e, proven);
+        let form = match (proven.unsolved, pair_callee(ns, then_expr)) {
+            (Some(Unsolved::Scan(set)), Some(Expr::PropertyGet { property, .. })) => {
+                namespace_call_form(set, ns, property)
             }
+            (Some(Unsolved::Intrinsic), _) => NamespaceCallForm::Direct,
+            _ if proven.dead || intrinsic_selected(offset, proven.proven) => {
+                NamespaceCallForm::Direct
+            }
+            _ => NamespaceCallForm::Generic,
+        };
+        if form != NamespaceCallForm::Direct {
+            proven.kept.set(proven.kept.get() + 1);
+        }
+        // A body that never runs has no verdict to check.
+        let question = match pair_callee(ns, then_expr) {
+            Some(Expr::PropertyGet { property, .. })
+                if proven.check
+                    && form == NamespaceCallForm::Direct
+                    && intrinsic_selected(offset, proven.proven) =>
+            {
+                Some((ns.clone(), property.clone()))
+            }
+            _ => None,
+        };
+        let arm = match form {
+            NamespaceCallForm::Direct => Some(else_expr),
+            NamespaceCallForm::Generic => Some(then_expr),
+            // The pair stays, guarded by its shadow bit.
+            NamespaceCallForm::Guarded => None,
+        };
+        if let Some(arm) = arm {
+            let mut picked = std::mem::replace(arm.as_mut(), Expr::Undefined);
+            pick(&mut picked, proven);
+            *e = match question {
+                Some((ns, member)) => checked(&ns, &member, Expr::Undefined, picked, offset),
+                None => picked,
+            };
+            return;
         }
     }
     if let Expr::Closure { func_id, body, .. } = e {
@@ -242,11 +329,15 @@ fn function(f: &mut crate::ir::Function, proven: Arms<'_>) {
 /// `aliases`: the value calls of the module the facts prove to call the
 /// original `Math.<m>` (call byte offset to `m`); each becomes the intrinsic
 /// (MATHC5, module comment).
+///
+/// `check`: a facts-verification build; each proven call first asks the
+/// runtime whether its member is still the realm's.
 pub fn pick_namespace_pair_arms(
     module: &mut Module,
     proven: &BTreeSet<u32>,
     inactive: &BTreeSet<u32>,
     aliases: &BTreeMap<u32, String>,
+    check: bool,
 ) -> usize {
     let kept = std::cell::Cell::new(0);
     module_arms(
@@ -257,6 +348,8 @@ pub fn pick_namespace_pair_arms(
             dead: false,
             kept: &kept,
             aliases,
+            unsolved: None,
+            check,
         },
     );
     kept.get()
@@ -265,8 +358,26 @@ pub fn pick_namespace_pair_arms(
 /// Replace every namespace pair of `module` by its intrinsic arm: the HIR the
 /// module has without the pairs. The optional-feature scan reads this view
 /// before the facts run (MATHC4), so a pair's generic arm selects no runtime
-/// feature unless the pick keeps it.
+/// feature unless the pick keeps it. A view for that scan only: it does not ask
+/// whether the program replaces the member.
 pub fn take_intrinsic_arms(module: &mut Module) {
+    unsolved_arms(module, Unsolved::Intrinsic);
+}
+
+/// No facts came (the solve stopped at its limit, or the pass is off): settle
+/// each namespace pair of `module` as the lowering without the facts makes the
+/// call, by the same question to the builtin-write scan
+/// (`patched_builtins::namespace_call_form`). `set`: the program's finished
+/// scan, its `namespace_pairs` off. A member the program replaces, or whose
+/// namespace it hands on, is read and called; a pair guarded for a store the
+/// scan cannot name stays; every other one is the intrinsic. Returns the number
+/// of pairs that keep a generic call.
+pub fn settle_without_facts(module: &mut Module, set: &PatchedBuiltins) -> usize {
+    debug_assert!(!set.namespace_pairs);
+    unsolved_arms(module, Unsolved::Scan(set))
+}
+
+fn unsolved_arms(module: &mut Module, unsolved: Unsolved<'_>) -> usize {
     let none = BTreeSet::new();
     let kept = std::cell::Cell::new(0);
     let aliases = BTreeMap::new();
@@ -275,11 +386,14 @@ pub fn take_intrinsic_arms(module: &mut Module) {
         Arms {
             proven: &none,
             inactive: &none,
-            dead: true,
+            dead: false,
             kept: &kept,
             aliases: &aliases,
+            unsolved: Some(unsolved),
+            check: false,
         },
     );
+    kept.get()
 }
 
 fn module_arms(module: &mut Module, proven: Arms<'_>) {
@@ -313,6 +427,13 @@ fn module_arms(module: &mut Module, proven: Arms<'_>) {
             .chain(class.setters.iter_mut().map(|(_, f)| f))
         {
             function(f, proven);
+        }
+        // Codegen picks the pairs of a computed member by the same verdict; the
+        // scan's answer is given here only.
+        if matches!(proven.unsolved, Some(Unsolved::Scan(_))) {
+            for member in &mut class.computed_members {
+                function(&mut member.function, proven);
+            }
         }
     }
 }
@@ -427,6 +548,7 @@ mod tests {
             &BTreeSet::new(),
             &BTreeSet::from([never]),
             &BTreeMap::new(),
+            false,
         );
         // run: generic; never: closure intrinsic, return intrinsic.
         assert_eq!(arms(&m), ["generic", "intrinsic", "intrinsic"]);
@@ -437,13 +559,42 @@ mod tests {
     #[test]
     fn mathc3_no_inactive_body_keeps_the_verdict_pick() {
         let mut m = module();
-        pick_namespace_pair_arms(
+        let kept = pick_namespace_pair_arms(
             &mut m,
             &BTreeSet::from([10]),
             &BTreeSet::new(),
             &BTreeMap::new(),
+            false,
         );
         assert_eq!(arms(&m), ["intrinsic", "generic", "generic"]);
+        assert_eq!(kept, 2);
+    }
+
+    /// With no facts the scan picks: the intrinsic when nothing reaches the
+    /// member, the generic call when the program writes it or hands the
+    /// namespace on, and the pair where a store the scan cannot name may
+    /// replace the namespace.
+    #[test]
+    fn without_facts_each_pair_is_settled_by_the_scan() {
+        let settled = |source: &str| {
+            let ast = perry_parser::parse_typescript(source, "w.ts").expect("source parses");
+            let mut set = PatchedBuiltins::new();
+            crate::scan_patched_builtins(&ast, &mut set);
+            let mut m = module();
+            let kept = settle_without_facts(&mut m, &set);
+            (arms(&m), kept)
+        };
+        assert_eq!(settled("Math.sin(1);"), (vec!["intrinsic"; 3], 0));
+        assert_eq!(settled("Math.sin = f;"), (vec!["intrinsic"; 3], 0));
+        assert_eq!(settled("Math.cos = f;"), (vec!["generic"; 3], 3));
+        assert_eq!(
+            settled("function p(o: any) { o.cos = f; } p(Math);"),
+            (vec!["generic"; 3], 3)
+        );
+        assert_eq!(
+            settled("(globalThis as any)[process.argv[2]] = f;"),
+            (vec!["pair"; 3], 3)
+        );
     }
 
     /// MATHC5: a proven value call `c(1)` (offset 40) becomes `(c, MathCos(1))`;
@@ -467,7 +618,7 @@ mod tests {
             Stmt::Expr(call(43, vec![Expr::Number(1.0)])),
         ];
         let aliases: BTreeMap<u32, String> = [40, 41, 42].map(|o| (o, "cos".to_string())).into();
-        pick_namespace_pair_arms(&mut m, &BTreeSet::new(), &BTreeSet::new(), &aliases);
+        pick_namespace_pair_arms(&mut m, &BTreeSet::new(), &BTreeSet::new(), &aliases, false);
         let shapes: Vec<&str> = m.functions[0]
             .body
             .iter()
@@ -482,5 +633,63 @@ mod tests {
             })
             .collect();
         assert_eq!(shapes, ["intrinsic", "call", "call", "call"]);
+    }
+
+    /// The dead-zone check of `max` in `max(1, 2)` starts where the call does
+    /// and has two arguments as well: it stays the check.
+    #[test]
+    fn mathc5_the_dead_zone_check_of_the_alias_is_not_the_call() {
+        let check = crate::tdz_check::check(7, "max", 40);
+        let call = Expr::Call {
+            callee: Box::new(Expr::LocalGet(7)),
+            args: vec![Expr::Number(1.0), Expr::Number(2.0)],
+            type_args: Vec::new(),
+            byte_offset: 40,
+            byte_end: 0,
+            callee_text: None,
+        };
+        let mut m = module();
+        m.functions[0].body = vec![Stmt::Expr(Expr::Sequence(vec![check, call]))];
+        let aliases = BTreeMap::from([(40, "max".to_string())]);
+        pick_namespace_pair_arms(&mut m, &BTreeSet::new(), &BTreeSet::new(), &aliases, false);
+        let [Stmt::Expr(Expr::Sequence(parts))] = &m.functions[0].body[..] else {
+            panic!("{:#?}", m.functions[0].body);
+        };
+        let [check, Expr::Sequence(call)] = &parts[..] else {
+            panic!("{parts:#?}");
+        };
+        assert!(crate::tdz_check::is_read_check(check), "{check:#?}");
+        let [Expr::LocalGet(7), Expr::MathMax(operands)] = &call[..] else {
+            panic!("{call:#?}");
+        };
+        assert!(
+            matches!(operands[..], [Expr::Number(1.0), Expr::Number(2.0)]),
+            "{operands:#?}"
+        );
+    }
+
+    /// A facts-verification build asks before a proven call whether the member
+    /// is still the realm's, and asks nothing for a generic call.
+    #[test]
+    fn a_checked_build_asks_before_the_intrinsic() {
+        let mut m = module();
+        pick_namespace_pair_arms(
+            &mut m,
+            &BTreeSet::from([10]),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            true,
+        );
+        let text = format!("{:?}", m.functions);
+        assert_eq!(text.matches(BUILTIN_MEMBER_PROVEN).count(), 1, "{text}");
+        let [Stmt::Return(Some(Expr::Sequence(parts)), _)] = &m.functions[0].body[..] else {
+            panic!("{:#?}", m.functions[0].body);
+        };
+        assert!(
+            matches!(&parts[..], [Expr::NativeMethodCall { args, .. }, Expr::MathCos(_)]
+                if matches!(&args[..], [Expr::Undefined, Expr::String(ns), Expr::String(k)]
+                    if ns == "Math" && k == "cos")),
+            "{parts:#?}"
+        );
     }
 }

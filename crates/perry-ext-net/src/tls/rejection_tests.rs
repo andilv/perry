@@ -1,17 +1,17 @@
 use super::*;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject};
 
 // Public test certificates only: the CA leaf was signed by a distinct issuer.
 const ISSUER: &[u8] = include_bytes!("test_data/issuer.der");
 const ISSUED_LEAF: &[u8] = include_bytes!("test_data/ca-issued-leaf.der");
 
 fn self_signed_leaf() -> Vec<u8> {
-    let mut pem = std::io::Cursor::new(include_bytes!(concat!(
+    let pem = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/parity/node-suite/tls/fixtures/localhost-cert.pem"
-    )));
-    let cert = rustls_pemfile::certs(&mut pem).next().unwrap().unwrap();
+    ));
+    let cert = CertificateDer::from_pem_slice(pem).unwrap();
     cert.as_ref().to_vec()
 }
 
@@ -101,10 +101,10 @@ fn configured_ca_and_hostname_validation_remain_unchanged() {
 }
 
 fn handshake(config: Arc<rustls::ClientConfig>, leaf: &[u8], host: &str) -> (bool, Option<String>) {
-    let mut key = std::io::Cursor::new(include_bytes!(concat!(
+    let key = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/parity/node-suite/tls/fixtures/localhost-key.pem"
-    )));
+    ));
     let server = rustls::ServerConfig::builder_with_provider(
         rustls::crypto::ring::default_provider().into(),
     )
@@ -113,7 +113,7 @@ fn handshake(config: Arc<rustls::ClientConfig>, leaf: &[u8], host: &str) -> (boo
     .with_no_client_auth()
     .with_single_cert(
         vec![CertificateDer::from(leaf.to_vec())],
-        rustls_pemfile::private_key(&mut key).unwrap().unwrap(),
+        PrivateKeyDer::from_pem_slice(key).unwrap(),
     )
     .unwrap();
     run_handshake(config, server, host)
@@ -124,7 +124,7 @@ fn run_handshake(
     server: rustls::ServerConfig,
     host: &str,
 ) -> (bool, Option<String>) {
-    let mut server = crate::turnloop_tls::TlsSession::server(Arc::new(server)).unwrap();
+    let mut server = crate::turnloop_tls::TlsSession::server_over(Arc::new(server)).unwrap();
     let mut client = crate::turnloop_tls::TlsSession::client(
         config,
         ServerName::try_from(host.to_string()).unwrap(),
@@ -177,8 +177,10 @@ fn factory_session_rejection_and_trust_controls() {
         .as_slice(),
     );
     let trusted = TlsClientConfigData {
-        ca: Some(vec![pem]),
-        version_mask: 0b11,
+        context: ClientContext {
+            ca: Some(vec![pem]),
+            ..ClientContext::default()
+        },
         ..TlsClientConfigData::default()
     };
     assert_eq!(
@@ -195,12 +197,16 @@ fn factory_session_rejection_and_trust_controls() {
         "wrong.example",
     );
     assert!(!completed);
-    assert!(failure
-        .unwrap()
-        .starts_with("ERR_TLS_CERT_ALTNAME_INVALID:"));
+    assert!(
+        failure
+            .unwrap()
+            .starts_with("ERR_TLS_CERT_ALTNAME_INVALID:")
+    );
     let empty = TlsClientConfigData {
-        ca: Some(Vec::new()),
-        version_mask: 0b11,
+        context: ClientContext {
+            ca: Some(Vec::new()),
+            ..ClientContext::default()
+        },
         ..TlsClientConfigData::default()
     };
     let (completed, failure) = handshake(
@@ -245,8 +251,10 @@ fn certificate_failures_carry_node_text() {
         .as_slice(),
     );
     let trusted = TlsClientConfigData {
-        ca: Some(vec![pem]),
-        version_mask: 0b11,
+        context: ClientContext {
+            ca: Some(vec![pem]),
+            ..ClientContext::default()
+        },
         ..TlsClientConfigData::default()
     };
     for (host, reason) in [
@@ -279,7 +287,7 @@ fn fixture_chain(names: &[&str]) -> Vec<Vec<u8>> {
         .iter()
         .flat_map(|name| {
             let pem = fixture(name);
-            rustls_pemfile::certs(&mut pem.as_slice())
+            CertificateDer::pem_slice_iter(&pem)
                 .map(|cert| cert.unwrap().as_ref().to_vec())
                 .collect::<Vec<_>>()
         })
@@ -560,9 +568,7 @@ fn leaf_with_generalized_dates() -> Vec<u8> {
     let tbs = wrap(0x30, &fields.concat());
 
     let key = fixture("localhost-key.pem");
-    let key = rustls_pemfile::private_key(&mut key.as_slice())
-        .unwrap()
-        .unwrap();
+    let key = PrivateKeyDer::from_pem_slice(&key).unwrap();
     let signature = rustls::crypto::ring::sign::any_supported_type(&key)
         .unwrap()
         .choose_scheme(&[rustls::SignatureScheme::RSA_PKCS1_SHA256])
@@ -626,7 +632,7 @@ fn an_unreadable_certificate_does_not_leave_the_verdict_to_webpki() {
 #[test]
 fn permissive_and_strict_connections_share_the_system_roots() {
     let _serial = crate::test_serial();
-    let _permissive = TlsClientConfigData::default().with_audit();
+    let _permissive = TlsClientConfigData::default().with_verifier();
     let strict = system_root_store();
     assert!(!strict.is_empty(), "this host has system roots");
     let permissive = system_root_store();
@@ -656,9 +662,7 @@ fn a_permissive_client_refuses_a_peer_without_the_leaf_key() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/parity/node-suite/tls/fixtures/localhost-key.pem"
     ));
-    let own = rustls_pemfile::private_key(&mut own.as_slice())
-        .unwrap()
-        .unwrap();
+    let own = PrivateKeyDer::from_pem_slice(own).unwrap();
     let other = rustls::pki_types::PrivateKeyDer::Pkcs8(
         include_bytes!("test_data/unrelated-rsa-key.der")
             .as_slice()
@@ -698,6 +702,7 @@ fn a_permissive_client_refuses_a_peer_without_the_leaf_key() {
 #[test]
 fn a_leaf_key_this_build_cannot_check_is_never_authorized() {
     let _serial = crate::test_serial();
+    let ed448 = include_bytes!("test_data/ed448-self-signed.der").to_vec();
     let p521 = include_bytes!("test_data/p521-self-signed.der").to_vec();
     #[derive(Debug)]
     struct Trusting;
@@ -735,6 +740,155 @@ fn a_leaf_key_this_build_cannot_check_is_never_authorized() {
     let name = ServerName::try_from("localhost").unwrap();
     let judge =
         |leaf: Vec<u8>| permissive::verdict(Some(&Trusting), &[leaf], &name, UnixTime::now());
-    assert_eq!(judge(p521), Err("UNABLE_TO_VERIFY_LEAF_SIGNATURE"));
+    assert_eq!(judge(ed448), Err("UNABLE_TO_VERIFY_LEAF_SIGNATURE"));
+    assert_eq!(judge(p521), Ok(()));
     assert_eq!(judge(self_signed_leaf()), Ok(()));
+}
+
+fn der(name: &str) -> Vec<u8> {
+    let pem = fixture(&format!("{name}.pem"));
+    let certificate = CertificateDer::from_pem_slice(&pem);
+    certificate.unwrap().as_ref().to_vec()
+}
+
+/// The certificates of `getPeerCertificate(true)`, from the server's own up.
+fn reported(leaf: &str, sent: &[&str], ca: &[&str], authorized: bool) -> Vec<String> {
+    use perry_runtime::tls::certificate::{Trusted, certificate_chain_object};
+    super::lend_verifier();
+    let list = |names: &[&str]| names.iter().flat_map(|name| der(name)).collect::<Vec<u8>>();
+    let trusted = Trusted {
+        certificates: &list(ca),
+        default_roots: false,
+        authorized,
+    };
+    let scope = perry_ffi::TransientRootScope::enter();
+    let object = certificate_chain_object(&der(leaf), &list(sent), trusted);
+    let mut at = scope.root_nanbox(object);
+    let mut names = Vec::new();
+    loop {
+        let raw = unsafe { perry_ffi::runtime_get(at.get(), b"raw") };
+        let raw = perry_ffi::bytes::no_gc(|scope| {
+            perry_ffi::bytes::borrow(JsValue::from_bits(raw.to_bits()), scope).map(<[u8]>::to_vec)
+        });
+        let raw = raw.unwrap();
+        let known = [
+            "leaf-middle",
+            "middle",
+            "decoy",
+            "by-entity",
+            "entity",
+            "pinned",
+            "root",
+            "leaf-renewed",
+            "expired",
+            "renewed",
+        ];
+        let name = known
+            .iter()
+            .find(|name| der(&format!("issuer-{name}")) == raw);
+        names.push(name.unwrap().to_string());
+        let issuer = unsafe { perry_ffi::runtime_get(at.get(), b"issuerCertificate") };
+        let is_known = JsValue::from_bits(issuer.to_bits()).is_pointer();
+        if !is_known || issuer.to_bits() == at.get().to_bits() {
+            return names;
+        }
+        at = scope.root_nanbox(issuer);
+    }
+}
+
+/// Node shows the first certificate with the issuer's name, so a server could
+/// put a certificate the program pins into a chain it has no part in.
+#[test]
+fn an_issuer_is_reported_only_when_its_key_signed() {
+    let _serial = crate::test_serial();
+    let (decoy, middle) = ("issuer-decoy", "issuer-middle");
+    let (pinned, root) = ("issuer-pinned", "issuer-root");
+    let leaf = "issuer-leaf-middle";
+    for authorized in [true, false] {
+        let sent = |sent: &[&str], ca: &[&str]| reported(leaf, sent, ca, authorized).join(" ");
+        let all = "leaf-middle middle root";
+        assert_eq!(sent(&[decoy, pinned, middle], &[root]), all);
+        assert_eq!(sent(&[decoy, pinned], &[middle, root]), all);
+        assert_eq!(sent(&[decoy, pinned], &[]), "leaf-middle");
+    }
+    // The issuer's key signed, but the certificate it is in came from an end
+    // entity of the pinned CA, which may issue nothing.
+    let chain = ["issuer-by-entity", "issuer-entity", pinned];
+    assert!(
+        !reported(leaf, &chain, &[middle, root], true)
+            .iter()
+            .any(|i| i == "pinned")
+    );
+}
+
+/// The verifier and the object choose among the roots of one name and key alike.
+#[test]
+fn an_expired_root_is_not_reported_when_its_renewal_is_trusted() {
+    let _serial = crate::test_serial();
+    let (leaf, expired, renewed) = ("issuer-leaf-renewed", "issuer-expired", "issuer-renewed");
+    for roots in [[expired, renewed], [renewed, expired]] {
+        assert_eq!(
+            reported(leaf, &[], &roots, true),
+            ["leaf-renewed", "renewed"]
+        );
+        let system = roots.map(|root| CertificateDer::from(der(root)));
+        let found = openssl_chain::issuing_root(&der(leaf), &system, Some(true));
+        assert_eq!(found, Some(der(renewed).as_slice()));
+    }
+    assert_eq!(
+        reported(leaf, &[], &[expired], false),
+        ["leaf-renewed", "expired"]
+    );
+}
+
+/// The peer chooses how deep the elements of an extension are nested.
+#[test]
+fn a_deeply_nested_extension_makes_a_certificate_unusable() {
+    fn header(tag: u8, length: usize) -> Vec<u8> {
+        let bytes = length.to_be_bytes();
+        let used = &bytes[bytes.iter().take_while(|byte| **byte == 0).count()..];
+        match length {
+            short @ ..0x80 => vec![tag, short as u8],
+            _ => [&[tag, 0x80 | used.len() as u8], used].concat(),
+        }
+    }
+    fn wrap(tag: u8, contents: &[u8]) -> Vec<u8> {
+        [header(tag, contents.len()).as_slice(), contents].concat()
+    }
+    let certificate = |levels: usize| {
+        let mut length = 0;
+        let mut headers = Vec::new();
+        for _ in 0..levels {
+            headers.push(header(0x30, length));
+            length += headers[headers.len() - 1].len();
+        }
+        headers.reverse();
+        let nested = headers.concat();
+        let other = [&[6, 1, 0x2a][..], &wrap(0xa0, &nested)].concat();
+        let names = wrap(0x30, &wrap(0xa0, &other));
+        let extension = [&[6, 3, 0x55, 0x1d, 0x11][..], &wrap(4, &names)].concat();
+        let extensions = wrap(0xa3, &wrap(0x30, &wrap(0x30, &extension)));
+        let algorithm = wrap(0x30, &[6, 1, 0x2a]);
+        let time = wrap(0x17, b"260101000000Z");
+        let fields = [
+            wrap(0xa0, &[2, 1, 2]),
+            vec![2, 1, 1],
+            algorithm.clone(),
+            wrap(0x30, &[]),
+            wrap(0x30, &[time.clone(), time].concat()),
+            wrap(0x30, &[]),
+            wrap(0x30, &[algorithm.clone(), vec![3, 1, 0]].concat()),
+            extensions,
+        ];
+        let signature = vec![3, 1, 0];
+        wrap(
+            0x30,
+            &[wrap(0x30, &fields.concat()), algorithm, signature].concat(),
+        )
+    };
+    let usable =
+        |levels| !openssl_chain::sent_issuers(&[Vec::new(), certificate(levels)]).is_empty();
+    assert!(usable(10));
+    assert!(!usable(40));
+    assert!(!usable(1_000_000));
 }

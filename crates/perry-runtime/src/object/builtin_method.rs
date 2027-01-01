@@ -8,7 +8,8 @@
 //! whose shadow bit says whether the program has written it
 //! (`builtin_proto`, step 3). While neither that prototype nor
 //! `%Object.prototype%` is shadowed and the receiver owns no property of the
-//! name (its kind's own proof: a plain array header, a Map or Set with no
+//! name (its kind's own proof: a plain array header and, where it has one, a named
+//! layout without the key, a Map or Set with no
 //! own key and no own `[[Prototype]]` in its meta record, a weak collection on its birth layout, a function shape over `Function.prototype` that lacks the
 //! key), the method the call reads is that family's builtin, which the
 //! compiler names: `js_bm_<name><argc>` calls its body directly.
@@ -23,7 +24,7 @@
 //! A string receiver is never wrapped: the string entries
 //! (`builtin_proto_entries`) read the primitive itself.
 
-use super::builtin_proto::{pristine, BuiltinProto};
+use super::builtin_proto::{BuiltinProto, pristine};
 use crate::value::{JSValue, POINTER_MASK, POINTER_TAG, TAG_UNDEFINED};
 
 const UNDEFINED: f64 = f64::from_bits(TAG_UNDEFINED);
@@ -32,9 +33,13 @@ const UNDEFINED: f64 = f64::from_bits(TAG_UNDEFINED);
 /// (tested beside these bits in [`array_recv`]).
 const ARRAY_NOT_DEFAULT: u16 = crate::gc::GC_ARRAY_KEY_ATTRS | crate::gc::GC_ARRAY_CUSTOM_PROTO;
 
-/// The universal dispatcher for a receiver no family proves, naming the
-/// site's callee in its not-a-function TypeError.
-#[inline(always)]
+/// The call on a receiver no family proves. The site left a built-in value to
+/// the entry, so the probe is asked here: a function it finds is called. Any
+/// other answer, and any other receiver (a Proxy among them, which the probe
+/// never answers), takes the universal dispatcher, naming the site's callee in
+/// its not-a-function TypeError.
+#[cold]
+#[inline(never)]
 unsafe fn slow(
     site: u64,
     recv: f64,
@@ -43,6 +48,45 @@ unsafe fn slow(
     args: &[f64],
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
+    use crate::codegen_abi::METHOD_SITE_LOOKED_UP;
+    if site & METHOD_SITE_LOOKED_UP != 0
+        && let Some(result) =
+            super::method_call::call_replaced_method(recv, method_id, args, callee_text).or_else(
+                || {
+                    super::typed_array_chain::written::looked_up_builtin_call(
+                        recv,
+                        method_id,
+                        args.as_ptr(),
+                        args.len(),
+                    )
+                },
+            )
+    {
+        return result;
+    }
+    let site = site & !METHOD_SITE_LOOKED_UP;
+    let atom = (key & POINTER_MASK) as *const crate::StringHeader;
+    if super::layout_probe::family_of(recv).is_some()
+        && crate::value::is_heap_string_bits(key)
+        && crate::string::is_property_atom(atom)
+    {
+        let method = super::layout_probe::perry_probe_get_value(
+            super::shapes::ordinary_dir_addr(),
+            recv.to_bits(),
+            key,
+            crate::string::property_atom_hash(atom),
+        );
+        if method.to_bits() & !POINTER_MASK == POINTER_TAG
+            && crate::closure::is_closure_bits(method.to_bits())
+        {
+            return super::method_call::js_method_call_value(
+                method,
+                recv,
+                args.as_ptr(),
+                args.len(),
+            );
+        }
+    }
     super::method_call::js_method_call_slow_text(
         site,
         recv,
@@ -89,12 +133,13 @@ unsafe fn heap_cell_any(v: f64) -> Option<*const crate::gc::GcHeader> {
     crate::value::addr_class::pointer_value_header(v.to_bits()).map(|header| header as *const _)
 }
 
-/// A plain array (`Array.prototype` answers every key it does not hold as
-/// an element) while `Array.prototype` and `%Object.prototype%` are pristine:
+/// A plain array that owns no property `key` (`Array.prototype` answers every
+/// key an array does not hold) while `Array.prototype` and
+/// `%Object.prototype%` are pristine:
 /// the array's live head (a pre-growth alias the program still holds is
 /// answered from the head it forwards to, whose header carries the facts).
 #[inline(always)]
-unsafe fn array_recv(v: f64) -> Option<f64> {
+pub(super) unsafe fn array_recv(v: f64, key: u64) -> Option<f64> {
     let bits = v.to_bits();
     let mut header = crate::value::addr_class::pointer_value_header(bits)?;
     if crate::gc_type_is_not_array!(header.obj_type) {
@@ -112,14 +157,28 @@ unsafe fn array_recv(v: f64) -> Option<f64> {
         }
     }
     // An own named property (`a.indexOf = f`) lives in the named layout, not
-    // in a header bit: an array that has one is not answered by
-    // `Array.prototype` alone.
+    // in a header bit: that layout says whether the array owns `key`.
+    let arr = live as *const crate::array::ArrayHeader;
     (header._reserved & ARRAY_NOT_DEFAULT == 0
-        && (*(live as *const crate::array::ArrayHeader))
-            .named
-            .is_null()
+        && ((*arr).named.is_null() || named_layout_lacks(arr, key))
         && pristine(BuiltinProto::Array))
     .then(|| f64::from_bits(POINTER_TAG | live as u64))
+}
+
+/// Does the named layout of `arr` prove that `arr` owns no property `key` and
+/// that its elements are plain dense slots? One own-only presence probe of the
+/// holder's record (`layout_probe::probe_has`), which names every own string
+/// and symbol key; an answer it cannot prove is a no. The two element tests
+/// refuse what the holder also carries: descriptors on an index or `length`,
+/// and indices past the dense part. A GC leaf.
+///
+/// # Safety
+/// `arr` is a live, unforwarded array head whose `named` is not null.
+#[inline(never)]
+unsafe fn named_layout_lacks(arr: *const crate::array::ArrayHeader, key: u64) -> bool {
+    (*arr).length <= (*arr).capacity
+        && !crate::array::array_has_element_descriptors_resolved(arr)
+        && super::layout_probe::probe_has(POINTER_TAG | (*arr).named as u64, key, true) == 0
 }
 
 /// The live head a forwarded array alias names, or `None`.
@@ -174,7 +233,9 @@ const WEAKSET: u32 = crate::weakref::CLASS_ID_WEAKSET;
 mod byte_view;
 use byte_view::{byte_view_ok, is_byte_view_receiver_type};
 mod function_receiver;
+mod push_several;
 pub(super) use function_receiver::function_ok;
+pub(crate) use function_receiver::{call_enters, is_intrinsic_body as enters_body};
 pub(in crate::object) use function_receiver::{function_apply, function_call};
 
 #[inline(never)]
@@ -242,7 +303,7 @@ pub unsafe extern "C-unwind" fn js_bm_at1(
     if is_string(recv) {
         return super::builtin_proto_entries::js_string_m_at1(recv, a0);
     }
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_at1(recv, a0);
     }
     let args: [f64; 1] = [a0];
@@ -493,7 +554,7 @@ pub unsafe extern "C-unwind" fn js_bm_entries0(
     method_id: i64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_entries0(recv);
     }
     let args: [f64; 0] = [];
@@ -510,7 +571,7 @@ pub unsafe extern "C-unwind" fn js_bm_every1(
     a0: f64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_every1(recv, a0);
     }
     let args: [f64; 1] = [a0];
@@ -528,7 +589,7 @@ pub unsafe extern "C-unwind" fn js_bm_filter1(
     a0: f64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_filter1(recv, a0);
     }
     let args: [f64; 1] = [a0];
@@ -545,7 +606,7 @@ pub unsafe extern "C-unwind" fn js_bm_find1(
     a0: f64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_find1(recv, a0);
     }
     let args: [f64; 1] = [a0];
@@ -562,7 +623,7 @@ pub unsafe extern "C-unwind" fn js_bm_findIndex1(
     a0: f64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_findIndex1(recv, a0);
     }
     let args: [f64; 1] = [a0];
@@ -579,7 +640,7 @@ pub unsafe extern "C-unwind" fn js_bm_findLast1(
     a0: f64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_findLast1(recv, a0);
     }
     let args: [f64; 1] = [a0];
@@ -596,7 +657,7 @@ pub unsafe extern "C-unwind" fn js_bm_findLastIndex1(
     a0: f64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_findLastIndex1(recv, a0);
     }
     let args: [f64; 1] = [a0];
@@ -612,7 +673,7 @@ pub unsafe extern "C-unwind" fn js_bm_flat0(
     method_id: i64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_flat0(recv);
     }
     let args: [f64; 0] = [];
@@ -629,7 +690,7 @@ pub unsafe extern "C-unwind" fn js_bm_flatMap1(
     a0: f64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_flatMap1(recv, a0);
     }
     let args: [f64; 1] = [a0];
@@ -646,7 +707,7 @@ pub unsafe extern "C-unwind" fn js_bm_forEach1(
     a0: f64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_forEach1(recv, a0);
     }
     let args: [f64; 1] = [a0];
@@ -737,7 +798,7 @@ pub unsafe extern "C-unwind" fn js_bm_includes1(
     if is_string(recv) {
         return super::builtin_proto_entries::js_string_m_includes1(recv, a0);
     }
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_includes1(recv, a0);
     }
     let args: [f64; 1] = [a0];
@@ -758,7 +819,7 @@ pub unsafe extern "C-unwind" fn js_bm_includes2(
     if is_string(recv) {
         return super::builtin_proto_entries::js_string_m_includes2(recv, a0, a1);
     }
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_includes2(recv, a0, a1);
     }
     let args: [f64; 2] = [a0, a1];
@@ -794,7 +855,7 @@ pub unsafe extern "C-unwind" fn js_bm_indexOf1(
     if is_string(recv) {
         return super::builtin_proto_entries::js_string_m_indexOf1(recv, a0);
     }
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_indexOf1(recv, a0);
     }
     let args: [f64; 1] = [a0];
@@ -815,7 +876,7 @@ pub unsafe extern "C-unwind" fn js_bm_indexOf2(
     if is_string(recv) {
         return super::builtin_proto_entries::js_string_m_indexOf2(recv, a0, a1);
     }
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_indexOf2(recv, a0, a1);
     }
     let args: [f64; 2] = [a0, a1];
@@ -831,7 +892,7 @@ pub unsafe extern "C-unwind" fn js_bm_join0(
     method_id: i64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_join0(recv);
     }
     let args: [f64; 0] = [];
@@ -848,7 +909,7 @@ pub unsafe extern "C-unwind" fn js_bm_join1(
     a0: f64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_join1(recv, a0);
     }
     let args: [f64; 1] = [a0];
@@ -864,7 +925,7 @@ pub unsafe extern "C-unwind" fn js_bm_keys0(
     method_id: i64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_keys0(recv);
     }
     let args: [f64; 0] = [];
@@ -900,7 +961,7 @@ pub unsafe extern "C-unwind" fn js_bm_lastIndexOf1(
     if is_string(recv) {
         return super::builtin_proto_entries::js_string_m_lastIndexOf1(recv, a0);
     }
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_lastIndexOf1(recv, a0);
     }
     let args: [f64; 1] = [a0];
@@ -921,7 +982,7 @@ pub unsafe extern "C-unwind" fn js_bm_lastIndexOf2(
     if is_string(recv) {
         return super::builtin_proto_entries::js_string_m_lastIndexOf2(recv, a0, a1);
     }
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_lastIndexOf2(recv, a0, a1);
     }
     let args: [f64; 2] = [a0, a1];
@@ -971,7 +1032,7 @@ pub unsafe extern "C-unwind" fn js_bm_map1(
     a0: f64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_map1(recv, a0);
     }
     let args: [f64; 1] = [a0];
@@ -1156,7 +1217,7 @@ pub unsafe extern "C-unwind" fn js_bm_pop0(
     method_id: i64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return crate::array::js_array_pop_f64(raw(recv).cast());
     }
     let args: [f64; 0] = [];
@@ -1174,7 +1235,7 @@ pub unsafe extern "C-unwind" fn js_bm_push1(
     a0: f64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return array_push(recv, &[a0]);
     }
     let args: [f64; 1] = [a0];
@@ -1191,7 +1252,7 @@ pub unsafe extern "C-unwind" fn js_bm_reduce1(
     a0: f64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_reduce1(recv, a0);
     }
     let args: [f64; 1] = [a0];
@@ -1209,7 +1270,7 @@ pub unsafe extern "C-unwind" fn js_bm_reduce2(
     a1: f64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_reduce2(recv, a0, a1);
     }
     let args: [f64; 2] = [a0, a1];
@@ -1226,7 +1287,7 @@ pub unsafe extern "C-unwind" fn js_bm_reduceRight1(
     a0: f64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_reduceRight1(recv, a0);
     }
     let args: [f64; 1] = [a0];
@@ -1244,7 +1305,7 @@ pub unsafe extern "C-unwind" fn js_bm_reduceRight2(
     a1: f64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_reduceRight2(recv, a0, a1);
     }
     let args: [f64; 2] = [a0, a1];
@@ -1438,7 +1499,7 @@ pub unsafe extern "C-unwind" fn js_bm_shift0(
     method_id: i64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_shift0(recv);
     }
     let args: [f64; 0] = [];
@@ -1461,7 +1522,7 @@ pub unsafe extern "C-unwind" fn js_bm_slice0(
     slow(site, recv, key, method_id, &args, callee_text)
 }
 
-/// `recv.slice(a0)` (families AS).
+/// `recv.slice(a0)` (families AS, Buffer).
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn js_bm_slice1(
     site: u64,
@@ -1474,14 +1535,18 @@ pub unsafe extern "C-unwind" fn js_bm_slice1(
     if is_string(recv) {
         return super::builtin_proto_entries::js_string_m_slice1(recv, a0);
     }
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_slice1(recv, a0);
+    }
+    let view = crate::buffer::js_buffer_view_direct(recv, a0, UNDEFINED);
+    if view.to_bits() != crate::value::TAG_HOLE {
+        return view;
     }
     let args: [f64; 1] = [a0];
     slow(site, recv, key, method_id, &args, callee_text)
 }
 
-/// `recv.slice(a0, a1)` (families AS).
+/// `recv.slice(a0, a1)` (families AS, Buffer).
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn js_bm_slice2(
     site: u64,
@@ -1495,8 +1560,12 @@ pub unsafe extern "C-unwind" fn js_bm_slice2(
     if is_string(recv) {
         return super::builtin_proto_entries::js_string_m_slice2(recv, a0, a1);
     }
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_slice2(recv, a0, a1);
+    }
+    let view = crate::buffer::js_buffer_view_direct(recv, a0, a1);
+    if view.to_bits() != crate::value::TAG_HOLE {
+        return view;
     }
     let args: [f64; 2] = [a0, a1];
     slow(site, recv, key, method_id, &args, callee_text)
@@ -1512,7 +1581,7 @@ pub unsafe extern "C-unwind" fn js_bm_some1(
     a0: f64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_some1(recv, a0);
     }
     let args: [f64; 1] = [a0];
@@ -1529,7 +1598,7 @@ pub unsafe extern "C-unwind" fn js_bm_sort1(
     a0: f64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_sort1(recv, a0);
     }
     let args: [f64; 1] = [a0];
@@ -1749,7 +1818,7 @@ pub unsafe extern "C-unwind" fn js_bm_toReversed0(
     method_id: i64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_toReversed0(recv);
     }
     let args: [f64; 0] = [];
@@ -1765,7 +1834,7 @@ pub unsafe extern "C-unwind" fn js_bm_toSorted0(
     method_id: i64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_toSorted0(recv);
     }
     let args: [f64; 0] = [];
@@ -1782,7 +1851,7 @@ pub unsafe extern "C-unwind" fn js_bm_toSorted1(
     a0: f64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_toSorted1(recv, a0);
     }
     let args: [f64; 1] = [a0];
@@ -1862,7 +1931,7 @@ pub unsafe extern "C-unwind" fn js_bm_values0(
     method_id: i64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_values0(recv);
     }
     let args: [f64; 0] = [];
@@ -1880,7 +1949,7 @@ pub unsafe extern "C-unwind" fn js_bm_with2(
     a1: f64,
     callee_text: *const std::ffi::c_char,
 ) -> f64 {
-    if let Some(recv) = array_recv(recv) {
+    if let Some(recv) = array_recv(recv, key) {
         return super::builtin_proto_entries::js_array_b_with2(recv, a0, a1);
     }
     let args: [f64; 2] = [a0, a1];
@@ -1894,6 +1963,8 @@ const FAMILY_ARRAY: u64 = 2;
 const FAMILY_MAP: u64 = 4;
 const FAMILY_SET: u64 = 8;
 const FAMILY_BYTES: u64 = 32;
+/// A Node Buffer alone: the names `Buffer.prototype` defines itself.
+const FAMILY_BUFFER: u64 = 64;
 
 crate::cteval!(dispatch);
 /// The lookup half of a split method call (#11910) whose key names a builtin
@@ -1924,7 +1995,7 @@ pub unsafe extern "C-unwind" fn js_bm_lookup(
         // probe's lookup at once.
         let admitted = match (*h).obj_type {
             crate::gc_array_type_pat!() => {
-                families & FAMILY_ARRAY != 0 && array_recv(recv).is_some()
+                families & FAMILY_ARRAY != 0 && array_recv(recv, key_bits).is_some()
             }
             crate::gc::GC_TYPE_MAP => families & FAMILY_MAP != 0 && map_ok(recv),
             crate::gc::GC_TYPE_SET => families & FAMILY_SET != 0 && set_ok(recv),
@@ -1936,7 +2007,9 @@ pub unsafe extern "C-unwind" fn js_bm_lookup(
                     || (families & FAMILY_SET != 0 && weak_ok(recv, WEAKSET))
             }
             t if is_byte_view_receiver_type(t) => {
-                families & FAMILY_BYTES != 0 && byte_view_ok(recv)
+                (families & FAMILY_BYTES != 0 && byte_view_ok(recv))
+                    || (families & FAMILY_BUFFER != 0
+                        && crate::buffer::js_buffer_numeric_plain(recv) != 0)
             }
             _ => false,
         };
@@ -1944,8 +2017,12 @@ pub unsafe extern "C-unwind" fn js_bm_lookup(
             return direct;
         }
     }
-    super::method_call::js_method_lookup(dir, recv, key_bits, hash, method_id)
+    let looked_up = super::method_call::js_method_lookup(dir, recv, key_bits, hash, method_id);
+    // The call half's `js_bm_` entry looks the method up after the arguments.
+    super::method_call::builtin_before_arguments(looked_up, recv, method_id)
 }
 
+#[cfg(test)]
+mod named_array_tests;
 #[cfg(test)]
 mod native_constructor_tests;

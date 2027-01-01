@@ -296,7 +296,7 @@ pub enum ThreadClosureHazard {
 /// plain 64-bit copies; strings/bigints are immutable and permanently
 /// rooted when they back a module global. The input comes from structural
 /// initializer evidence, never a declared TypeScript type (#7846).
-fn is_thread_transferable_global_type(ty: &perry_hir::types::Type) -> bool {
+pub(crate) fn is_thread_transferable_global_type(ty: &perry_hir::types::Type) -> bool {
     use perry_hir::types::Type;
     match ty {
         Type::Void
@@ -324,21 +324,16 @@ fn is_thread_transferable_global_type(ty: &perry_hir::types::Type) -> bool {
 }
 
 /// Compute the set of module-global LocalIds a worker closure must not
-/// touch: ids with a backing `@perry_global_*` slot whose runtime-derived
-/// initializer proof is absent or is not a thread-transferable primitive.
-/// Missing evidence is hazardous; an erased annotation cannot admit a value
-/// into a worker heap.
+/// touch: ids with a backing `@perry_global_*` slot that are not `readable`
+/// (`StringPool::thread_readable`). Missing evidence is hazardous; an erased
+/// annotation cannot admit a value into a worker heap.
 pub fn hazardous_module_global_ids(
     module_globals: &std::collections::HashMap<u32, String>,
-    proven_types: &std::collections::HashMap<u32, perry_hir::types::Type>,
+    readable: &std::collections::HashSet<u32>,
 ) -> std::collections::HashSet<perry_hir::types::LocalId> {
     module_globals
         .keys()
-        .filter(|id| {
-            !proven_types
-                .get(id)
-                .is_some_and(is_thread_transferable_global_type)
-        })
+        .filter(|id| !readable.contains(id))
         .copied()
         .collect()
 }
@@ -508,9 +503,8 @@ mod tests {
             (1, "proven_number".to_string()),
             (2, "unproven_declared_number".to_string()),
         ]);
-        let proofs = std::collections::HashMap::from([(1, perry_hir::types::Type::Number)]);
-
-        let hazardous = hazardous_module_global_ids(&globals, &proofs);
+        let hazardous =
+            hazardous_module_global_ids(&globals, &std::collections::HashSet::from([1]));
         assert!(!hazardous.contains(&1));
         assert!(hazardous.contains(&2));
     }

@@ -9,7 +9,7 @@
 //! — but it is *catastrophically* expensive, and the cost is not a slowdown:
 //! a conservative scan makes the copying minor ineligible
 //! (`CopiedMinorFallbackReason::ConservativeStack`), so a cycle that takes it
-//! runs **no copying minor at all**. `benchmarks/gc_ratchet/README.md`
+//! runs **no copying minor at all**. `benchmarks/gates/gc_ratchet/README.md`
 //! measures the end-to-end effect of scanning on the eight ratchet probes:
 //! `heap_used_bytes` +364% to +5371%, and `minor_cycles` → **0 on all eight**.
 //!
@@ -34,8 +34,8 @@
 //!
 //! # Relationship to the explicit-safepoint contract
 //!
-//! The statepoint experiment (`exp/stackmap-viability`,
-//! `docs/statepoint-gc-experiment.md`) states the invariant this instrument
+//! The statepoint experiment (`exp/stackmap-viability`)
+//! states the invariant this instrument
 //! measures compliance with: *a collection that skips the conservative stack
 //! scan consumes only precise roots, so it may only begin at a declared
 //! safepoint (a loop back-edge poll or the outermost microtask-pump

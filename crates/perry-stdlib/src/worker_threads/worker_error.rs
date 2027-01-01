@@ -34,6 +34,7 @@ fn cloned_diagnostic(value: f64) -> Option<SerializedValue> {
     })
     .ok()
     .and_then(Result::ok)
+    .filter(|message| !matches!(message, SerializedValue::UnreadableMessage(_)))
 }
 
 fn cloned_error(thrown: f64) -> SerializedValue {
@@ -73,7 +74,12 @@ fn cloned_error(thrown: f64) -> SerializedValue {
     }
 }
 
+/// The bytes of a string value; `None` for a value of any other type, which
+/// the caller reports as what it is.
 fn diagnostic_string(value: f64) -> Option<Vec<u8>> {
+    if !JSValue::from_bits(value.to_bits()).is_any_string() {
+        return None;
+    }
     let ptr = perry_runtime::value::js_get_string_pointer_unified(value) as *const StringHeader;
     if ptr.is_null() {
         return None;
@@ -108,7 +114,7 @@ pub(super) fn worker_error_message(thrown: f64) -> WorkerErrorMessage {
     let scope = RuntimeHandleScope::new();
     let thrown = scope.root_nanbox_f64(thrown);
     perry_runtime::exception::catch_js_throw(|| {
-        properties::project(&thrown, &scope, &mut Vec::new())
+        properties::project(&thrown, &scope, &mut perry_runtime::gc::RootedSlice::new())
     })
     .ok()
     .and_then(Result::ok)
@@ -123,7 +129,7 @@ pub(super) fn run_entry(entry: WorkerEntry, is_eval: bool) {
         entry();
         return;
     }
-    if let Err(caught) = perry_runtime::exception::run_worker_body_caught(|| entry()) {
+    if let Err(caught) = perry_runtime::exception::run_worker_body_caught(entry) {
         let scope = RuntimeHandleScope::new();
         let caught = caught.root(&scope);
         // Eval's VM display-errors phase observes stack before diagnostics;

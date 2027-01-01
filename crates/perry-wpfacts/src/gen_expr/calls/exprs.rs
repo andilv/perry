@@ -1,8 +1,8 @@
 //! Call, spread-call and function-value expressions.
 
 use super::build::ArgItem;
-use crate::model::*;
 use crate::r#gen::{Fx, Gen};
+use crate::model::*;
 use perry_hir::{CallArg, Expr};
 
 impl<'a> Gen<'a> {
@@ -75,6 +75,7 @@ impl<'a> Gen<'a> {
             } => {
                 let site = Some((*byte_offset, *byte_end));
                 let result = self.call_expr(fx, callee, args, &[], site);
+                let result = self.forin_self_value(e, result);
                 self.call_kinds_at
                     .push((fx.module, *byte_offset, *byte_end, result));
                 result
@@ -97,14 +98,23 @@ impl<'a> Gen<'a> {
                     }
                     _ => None,
                 };
-                self.spread_call(fx, &items, |g, a, s| {
-                    g.call_lit_arg = lit;
-                    g.call_with(fx, callee, a, s, None)
+                self.spread_call(fx, &items, |g, a, s| match callee.as_ref() {
+                    // `super.m(...xs)` / `super[k](...xs)` in a class: the HIR
+                    // states the callee as the super reference. EvaluateCall
+                    // (ECMA-262 13.3.6.2 step 1.a.ii, GetThisValue 6.2.5.2)
+                    // calls its value with `this` = the reference's receiver.
+                    Expr::ObjectSuperPropertyGet {
+                        home,
+                        key,
+                        receiver,
+                    } if g.is_class_home(fx, home) => {
+                        g.object_super_call(fx, home, key, receiver, a, s)
+                    }
+                    _ => {
+                        g.call_lit_arg = lit;
+                        g.call_with(fx, callee, a, s, None)
+                    }
                 })
-            }
-            Expr::FuncRef(id) if self.view.is_some_and(|v| v.foreign_funcs.contains_key(id)) => {
-                let name = &self.view.expect("view").foreign_funcs[id];
-                self.extern_value(mi, name)
             }
             Expr::FuncRef(id) => {
                 let f = self.fn_by_id(mi, *id);

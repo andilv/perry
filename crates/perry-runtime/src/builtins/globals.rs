@@ -23,7 +23,7 @@ pub extern "C" fn js_text_encoder_encode(value: f64) -> i64 {
 /// Takes a raw buffer/Uint8Array pointer (i64) and returns a StringHeader pointer.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_text_decoder_decode(buf_ptr: i64) -> i64 {
-    use crate::buffer::{js_buffer_to_string, BufferHeader};
+    use crate::buffer::{BufferHeader, js_buffer_to_string};
     if buf_ptr == 0 || (buf_ptr as usize) < 0x1000 {
         return js_string_from_bytes(std::ptr::null(), 0) as i64;
     }
@@ -215,7 +215,7 @@ fn extract_string_bytes_from_nanbox(value: f64) -> ExtractedStringBytes {
         };
     }
     unsafe {
-        let header = str_ptr as *const StringHeader;
+        let header = str_ptr;
         let len = (*header).byte_len as usize;
         let flags = (*header).flags;
         let data = (header as *const u8).add(std::mem::size_of::<StringHeader>());
@@ -224,21 +224,32 @@ fn extract_string_bytes_from_nanbox(value: f64) -> ExtractedStringBytes {
     }
 }
 
-fn throw_if_lone_surrogate(input: &ExtractedStringBytes) {
+/// The bytes to encode. A throw runs no destructors, so they are freed first.
+fn without_lone_surrogate(input: ExtractedStringBytes) -> Vec<u8> {
     if input.flags & crate::string::STRING_FLAG_HAS_LONE_SURROGATES != 0 {
+        drop(input);
         throw_uri_malformed();
     }
+    input.bytes
+}
+
+/// ToString(value) percent-decoded; a malformed escape throws, with the input
+/// freed before.
+fn decode_or_throw(value: f64, reserved: Option<&[u8]>) -> Vec<u8> {
+    let input = extract_coerced_bytes(value);
+    let decoded = percent_decode(&input, reserved);
+    drop(input);
+    decoded.unwrap_or_else(|()| throw_uri_malformed())
 }
 
 /// encodeURI(string) -> string
 #[unsafe(no_mangle)]
 pub extern "C" fn js_encode_uri(value: f64) -> i64 {
-    let input = extract_string_bytes_from_nanbox(value);
-    throw_if_lone_surrogate(&input);
+    let input = without_lone_surrogate(extract_string_bytes_from_nanbox(value));
     let mut safe = Vec::with_capacity(URI_UNESCAPED.len() + URI_RESERVED.len());
     safe.extend_from_slice(URI_UNESCAPED);
     safe.extend_from_slice(URI_RESERVED);
-    let encoded = percent_encode(&input.bytes, &safe);
+    let encoded = percent_encode(&input, &safe);
     let ptr = js_string_from_bytes(encoded.as_ptr(), encoded.len() as u32);
     ptr as i64
 }
@@ -246,18 +257,14 @@ pub extern "C" fn js_encode_uri(value: f64) -> i64 {
 /// decodeURI(string) -> string
 #[unsafe(no_mangle)]
 pub extern "C" fn js_decode_uri(value: f64) -> i64 {
-    let input = extract_coerced_bytes(value);
-    let decoded =
-        percent_decode(&input, Some(URI_RESERVED)).unwrap_or_else(|_| throw_uri_malformed());
-    string_from_decoded(&decoded)
+    string_from_decoded(&decode_or_throw(value, Some(URI_RESERVED)))
 }
 
 /// encodeURIComponent(string) -> string
 #[unsafe(no_mangle)]
 pub extern "C" fn js_encode_uri_component(value: f64) -> i64 {
-    let input = extract_string_bytes_from_nanbox(value);
-    throw_if_lone_surrogate(&input);
-    let encoded = percent_encode(&input.bytes, URI_COMPONENT_UNESCAPED);
+    let input = without_lone_surrogate(extract_string_bytes_from_nanbox(value));
+    let encoded = percent_encode(&input, URI_COMPONENT_UNESCAPED);
     let ptr = js_string_from_bytes(encoded.as_ptr(), encoded.len() as u32);
     ptr as i64
 }
@@ -265,9 +272,7 @@ pub extern "C" fn js_encode_uri_component(value: f64) -> i64 {
 /// decodeURIComponent(string) -> string
 #[unsafe(no_mangle)]
 pub extern "C" fn js_decode_uri_component(value: f64) -> i64 {
-    let input = extract_coerced_bytes(value);
-    let decoded = percent_decode(&input, None).unwrap_or_else(|_| throw_uri_malformed());
-    string_from_decoded(&decoded)
+    string_from_decoded(&decode_or_throw(value, None))
 }
 
 // ============================================================
@@ -336,20 +341,21 @@ pub extern "C" fn js_unescape(value: f64) -> i64 {
     while i < chars.len() {
         if chars[i] == '%' {
             // %uXXXX
-            if i + 5 < chars.len() && chars[i + 1] == 'u' {
-                if let Some(u) = hex4_chars(&chars[i + 2..i + 6]) {
-                    units.push(u);
-                    i += 6;
-                    continue;
-                }
+            if i + 5 < chars.len()
+                && chars[i + 1] == 'u'
+                && let Some(u) = hex4_chars(&chars[i + 2..i + 6])
+            {
+                units.push(u);
+                i += 6;
+                continue;
             }
             // %XX
-            if i + 2 < chars.len() {
-                if let (Some(h), Some(l)) = (chars[i + 1].to_digit(16), chars[i + 2].to_digit(16)) {
-                    units.push((h * 16 + l) as u16);
-                    i += 3;
-                    continue;
-                }
+            if i + 2 < chars.len()
+                && let (Some(h), Some(l)) = (chars[i + 1].to_digit(16), chars[i + 2].to_digit(16))
+            {
+                units.push((h * 16 + l) as u16);
+                i += 3;
+                continue;
             }
         }
         let mut buf = [0u16; 2];
@@ -395,19 +401,22 @@ pub extern "C" fn js_structured_clone(value: f64) -> f64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_structured_clone_with_options(value: f64, options: f64) -> f64 {
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let value = scope.root_nanbox_f64(value);
-    let options = scope.root_nanbox_f64(options);
-    let outcome = crate::exception::catch_thrown(|| {
-        let list = crate::thread::structured_clone_transfer_sequence(options.get_nanbox_f64());
-        crate::messaging::port_transfer::serialize(value.get_nanbox_f64(), list, None, |list| list)
+    let outcome = {
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let value = scope.root_nanbox_f64(value);
+        let options = scope.root_nanbox_f64(options);
+        crate::exception::catch_thrown(|| {
+            let list = crate::thread::structured_clone_transfer_sequence(options.get_nanbox_f64());
+            crate::messaging::port_transfer::serialize(value.get_nanbox_f64(), list, None, |list| {
+                list
+            })
             .map(|message| {
                 f64::from_bits(unsafe {
-                    crate::thread::deserialize_nanbox_on_current_thread(&message)
+                    crate::thread::deserialize_nanbox_on_current_thread(&message.into_received())
                 })
             })
-    });
-    drop(scope);
+        })
+    };
     match outcome {
         Ok(Ok(value)) => value,
         Ok(Err(error)) => throw_data_clone_error(match error.as_str() {
@@ -494,7 +503,7 @@ fn queue_microtask_with_type(callback: i64, type_name: &str, args: Vec<f64>) {
     let scope = crate::gc::RuntimeHandleScope::new();
     let callback_handle =
         scope.root_raw_const_ptr(callback as *const crate::closure::ClosureHeader);
-    let arg_handles = scope.root_nanbox_f64_slice(&args);
+    let arg_handles = crate::node_stream::RootedArgs::new(&scope, &args);
     let mut context = crate::async_context::capture_context();
     let context_roots = crate::async_context::root_snapshot(&scope, &context);
     let resource = f64::from_bits(crate::value::TAG_HOLE);
@@ -502,9 +511,8 @@ fn queue_microtask_with_type(callback: i64, type_name: &str, args: Vec<f64>) {
         crate::async_hook_slots::init_scheduled_resource(type_name, resource, None)
     });
     // The queue entry owns the job's state; keep it reachable until queued.
-    if let Some(state) = crate::async_hook_slots::resource_state::get(ids.async_id) {
-        scope.root_raw_mut_ptr(state);
-    }
+    let _state = crate::async_hook_slots::resource_state::get(ids.async_id)
+        .map(|state| scope.root_raw_mut_ptr(state));
     crate::async_context::refresh_snapshot_from_roots(&mut context, &context_roots);
     if !context.prepare_job_enqueue() {
         return;
@@ -516,7 +524,7 @@ fn queue_microtask_with_type(callback: i64, type_name: &str, args: Vec<f64>) {
             async_id: ids.async_id,
             trigger_async_id: ids.trigger_async_id,
             resource,
-            args: crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(&arg_handles),
+            args: arg_handles.with_live(<[f64]>::to_vec),
         });
     });
 }
@@ -540,14 +548,17 @@ thread_local! {
     static QUEUED_MICROTASK_PREV_CONTEXTS: std::cell::RefCell<Vec<crate::async_context::AsyncContextSnapshot>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-pub fn restore_queued_microtask_contexts() {
+/// Returns whether a nextTick callback was running.
+pub fn restore_queued_microtask_contexts() -> bool {
     QUEUED_MICROTASK_PREV_CONTEXTS.with(|stack| {
         let mut stack = stack.borrow_mut();
+        let running = !stack.is_empty();
         while let Some(previous) = stack.pop() {
             crate::async_context::restore_context(previous);
             crate::snap_census::job_exit();
         }
-    });
+        running
+    })
 }
 
 pub(crate) fn discard_cancelled_microtasks() {
@@ -586,13 +597,12 @@ pub(crate) fn drain_queued_microtasks_count() -> i32 {
                 let scope = crate::gc::RuntimeHandleScope::new();
                 // The popped entry no longer owns the job's state: this scope
                 // does until its destroy.
-                if let Some(state) = crate::async_hook_slots::resource_state::get(async_id) {
-                    scope.root_raw_mut_ptr(state);
-                }
+                let _state = crate::async_hook_slots::resource_state::get(async_id)
+                    .map(|state| scope.root_raw_mut_ptr(state));
                 let resource_handle = scope.root_nanbox_f64(resource);
                 let callback_handle =
                     scope.root_raw_const_ptr(cb as *const crate::closure::ClosureHeader);
-                let arg_handles = scope.root_nanbox_f64_slice(&args);
+                let arg_handles = crate::node_stream::RootedArgs::new(&scope, &args);
                 #[cfg(perry_gc_instruments)]
                 crate::snap_census::job_enter(context.snap_init);
                 let previous = crate::async_context::enter_context(&context);
@@ -604,9 +614,8 @@ pub(crate) fn drain_queued_microtasks_count() -> i32 {
                     trigger_async_id,
                     resource_handle.get_nanbox_f64(),
                 );
-                let a = crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(&arg_handles);
                 let cb_ptr = callback_handle.get_raw_const_ptr::<crate::closure::ClosureHeader>();
-                match a.len() {
+                arg_handles.with_live(|a| match a.len() {
                     0 => {
                         js_closure_call0(cb_ptr, crate::closure::plain_call_receiver());
                     }
@@ -694,7 +703,7 @@ pub(crate) fn drain_queued_microtasks_count() -> i32 {
                             n as i64,
                         );
                     },
-                }
+                });
                 crate::async_hook_slots::after(async_id);
                 crate::async_hook_slots::destroy_scheduled(async_id);
                 QUEUED_MICROTASK_PREV_CONTEXTS.with(|stack| {
@@ -707,6 +716,8 @@ pub(crate) fn drain_queued_microtasks_count() -> i32 {
             }
             None => break,
         }
+        // The job's handles are gone.
+        crate::gc::HookWindow::between_callbacks();
     }
     ran
 }
@@ -833,33 +844,6 @@ pub(crate) fn test_seed_queued_microtask_previous_context(context_store: f64) {
         stack.clear();
         stack.push(context);
     });
-}
-
-#[cfg(test)]
-pub(crate) fn test_queued_microtask_snapshot() -> (usize, u64, u64) {
-    QUEUED_MICROTASKS.with(|q| {
-        let q = q.borrow();
-        let (callback, store_bits) = q
-            .front()
-            .map(|task| {
-                (
-                    task.callback as usize,
-                    crate::async_context::test_snapshot_first_store(&task.context)
-                        .map(f64::to_bits)
-                        .unwrap_or(0),
-                )
-            })
-            .unwrap_or((0, 0));
-        let previous_store_bits = QUEUED_MICROTASK_PREV_CONTEXTS.with(|stack| {
-            stack
-                .borrow()
-                .first()
-                .and_then(crate::async_context::test_snapshot_first_store)
-                .map(f64::to_bits)
-                .unwrap_or(0)
-        });
-        (callback, store_bits, previous_store_bits)
-    })
 }
 
 #[cfg(test)]

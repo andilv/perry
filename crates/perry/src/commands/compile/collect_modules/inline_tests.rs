@@ -3,9 +3,9 @@
 //! still run.
 
 use super::collect_modules;
+use crate::OutputFormat;
 use crate::commands::compile::CompilationContext;
 use crate::commands::progress::VerboseProgress;
-use crate::OutputFormat;
 use std::collections::HashSet;
 
 /// The entry module of `source` after collection.
@@ -21,11 +21,13 @@ fn collected(source: &str, inline_functions: bool) -> perry_hir::Module {
         &entry,
         &mut ctx,
         &mut HashSet::new(),
-        OutputFormat::Text,
-        None,
-        &mut 1,
-        false,
-        &progress,
+        super::WalkMode {
+            format: OutputFormat::Text,
+            target: None,
+            class_ids: &perry_hir::ClassIds::sequential(1),
+            skip_transforms: false,
+            progress: &progress,
+        },
         None,
     )
     .expect("fixture collects");

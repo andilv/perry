@@ -29,8 +29,8 @@
 use super::super::barrier::satb::SATB_LOG_SABOTAGED;
 use super::super::*;
 use super::support::*;
-use crate::object::runtime_layouts as rl;
 use crate::object::BuiltinConstructorIdentity as Id;
+use crate::object::runtime_layouts as rl;
 
 fn trace_snapshot() -> GcTriggerSnapshot {
     GcTriggerSnapshot {
@@ -364,20 +364,4 @@ fn an_event_target_born_by_realm_setup_after_the_roots_were_traced_keeps_its_pro
         When::AfterHolderTraced,
         false
     ));
-}
-
-#[test]
-fn with_the_birth_colour_and_log_sabotaged_a_post_remark_lazy_birth_is_lost() {
-    assert!(
-        !lazy_birth_during_full(Id::Map, When::AfterRemark, true),
-        "with no black birth and no log nothing keeps a prototype born after the last root observation"
-    );
-}
-
-#[test]
-fn with_the_birth_colour_and_log_sabotaged_a_post_remark_int32_array_birth_is_lost() {
-    assert!(
-        !lazy_birth_during_full(Id::Int32Array, When::AfterRemark, true),
-        "with no black birth and no log nothing keeps a kind prototype born after the last root observation"
-    );
 }

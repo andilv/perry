@@ -2,32 +2,35 @@
 //! (#15750, `perry_hir::lower::class_tdz`). A module's reads of its own class
 //! need the import cycles it takes part in, and an importer reads an imported
 //! class before its declaration only when both modules are in one cycle (a
-//! strongly connected component of the static evaluation edges), whether it
-//! imports the class from its module or through re-exports. Modules outside
+//! strongly connected component of the static request edges), whether it
+//! imports the class from its module or through re-exports. `import defer`
+//! counts: an asynchronous module below its target runs before the importer. Modules outside
 //! every cycle get no check from another module. A namespace member read by a
 //! computed key (`ns[k]`) or through reflection (`Object.keys(ns)`) is not
 //! guarded.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use perry_hir::lower::class_tdz::{self, ImportedClassRead};
 use perry_hir::{Export, Import, ImportSpecifier, Module};
 
 use super::CompilationContext;
+use super::module_pool::ModulePool;
 
 pub(super) fn apply(ctx: &mut CompilationContext) {
     let edges: HashMap<PathBuf, Vec<PathBuf>> = ctx
-        .native_modules
-        .keys()
-        .map(|path| {
-            let targets = super::init_order::static_evaluation_paths(ctx, path);
-            (path.clone(), targets)
+        .module_pool
+        .read(&ctx.native_modules, |path, _| {
+            let targets = super::init_order::static_requested_paths(ctx, path);
+            (path.to_path_buf(), targets)
         })
+        .into_iter()
         .collect();
-    let mut reexports: Reexports = HashMap::new();
-    for (path, module) in &ctx.native_modules {
+    let reexports = ctx.module_pool.read(&ctx.native_modules, |path, module| {
+        let mut resolved = Vec::new();
         for export in &module.exports {
             let (Export::ReExport { source, .. }
             | Export::ExportAll { source }
@@ -38,19 +41,27 @@ pub(super) fn apply(ctx: &mut CompilationContext) {
             if let Some((target, _)) =
                 super::resolve::resolve_import_with_context(source, path, ctx)
             {
-                reexports.insert((path.clone(), source.clone()), target);
+                resolved.push(((path.to_path_buf(), source.clone()), target));
             }
         }
-    }
-    link(&mut ctx.native_modules, &edges, &reexports);
+        resolved
+    });
+    let reexports: Reexports = reexports.into_iter().flatten().collect();
+    link(
+        &ctx.module_pool,
+        &mut ctx.native_modules,
+        &edges,
+        &reexports,
+    );
 }
 
 /// `(module, re-export source)` -> the module the source resolves to.
 type Reexports = HashMap<(PathBuf, String), PathBuf>;
 
-/// `edges`: each module's static evaluation edges.
+/// `edges`: each module's static request edges.
 fn link(
-    modules: &mut BTreeMap<PathBuf, Module>,
+    pool: &ModulePool,
+    modules: &mut perry_hir::ModuleMap,
     edges: &HashMap<PathBuf, Vec<PathBuf>>,
     reexports: &Reexports,
 ) {
@@ -60,11 +71,11 @@ fn link(
     for c in component.values() {
         *sizes.entry(*c).or_default() += 1;
     }
-    let in_cycle = |path: &PathBuf| {
+    let in_cycle = |path: &Path| {
         component.get(path).is_some_and(|c| sizes[c] > 1)
             || edges
                 .get(path)
-                .is_some_and(|targets| targets.contains(path))
+                .is_some_and(|targets| targets.iter().any(|target| target == path))
     };
 
     // (importer, read, where the class is declared, the importer's import it
@@ -72,12 +83,7 @@ fn link(
     let mut plans: Vec<(PathBuf, ImportedClassRead, Origin, Import)> = Vec::new();
     // A module's reads of its own classes through a self-import.
     let mut own_reads: HashMap<PathBuf, Vec<(ImportedClassRead, String)>> = HashMap::new();
-    let graph = Graph {
-        modules: &*modules,
-        reexports,
-        resolved: RefCell::new(HashMap::new()),
-        names: RefCell::new(HashMap::new()),
-    };
+    let graph = Graph::new(modules, reexports);
     for path in &paths {
         if !in_cycle(path) {
             continue;
@@ -97,15 +103,14 @@ fn link(
             };
             let mut reads: Vec<(ImportedClassRead, Origin)> = Vec::new();
             let members = |namespace: &str, of: &PathBuf, via: Hops, reads: &mut Vec<_>| {
-                for member in graph.names(of) {
-                    if let Some(mut origin) = graph.origin(of, &member) {
-                        origin.hops.splice(0..0, via.iter().cloned());
-                        let read = ImportedClassRead::Namespace {
-                            namespace: namespace.to_string(),
-                            member,
-                        };
-                        reads.push((read, origin));
-                    }
+                for (member, origin) in graph.members(of).iter() {
+                    let mut origin = origin.clone();
+                    origin.hops.splice(0..0, via.iter().cloned());
+                    let read = ImportedClassRead::Namespace {
+                        namespace: namespace.to_string(),
+                        member: member.clone(),
+                    };
+                    reads.push((read, origin));
                 }
             };
             for specifier in &import.specifiers {
@@ -146,10 +151,10 @@ fn link(
         if bindings.contains_key(&key) {
             continue;
         }
-        if let Some(module) = modules.get_mut(&origin.module) {
-            if let Some(name) = class_tdz::export_binding(module, &origin.class) {
-                bindings.insert(key, name);
-            }
+        if let Some(module) = modules.get_mut(&origin.module)
+            && let Some(name) = class_tdz::export_binding(module, &origin.class)
+        {
+            bindings.insert(key, name);
         }
     }
 
@@ -209,22 +214,18 @@ fn link(
         }
         by_importer.entry(importer).or_default().push((read, local));
     }
-    for (importer, reads) in by_importer {
-        if let Some(module) = modules.get_mut(&importer) {
-            class_tdz::guard_imported(module, &reads);
+    pool.edit(modules, |path, module| {
+        if let Some(reads) = by_importer.get(path) {
+            class_tdz::guard_imported(module, reads);
         }
-    }
-
-    for path in &paths {
-        let cyclic = in_cycle(path);
-        if let Some(module) = modules.get_mut(path) {
-            if let Some(reads) = own_reads.get(path) {
-                class_tdz::guard_own_classes(module, reads);
-            }
-            class_tdz::apply_local(module, cyclic);
-            class_tdz::strip_unused_markers(module);
+        if let Some(reads) = own_reads.get(path) {
+            class_tdz::guard_own_classes(module, reads);
         }
-    }
+        if in_cycle(path) {
+            class_tdz::apply_in_cycle(module);
+        }
+        class_tdz::strip_unused_markers(module);
+    });
 }
 
 /// Exported name -> class, for each exported class that has a marker.
@@ -263,15 +264,28 @@ struct Origin {
     hops: Hops,
 }
 
+/// The members of a module, each with where it is defined.
+type Members = Vec<(String, Origin)>;
+
 /// The module graph as re-exports see it.
 struct Graph<'a> {
-    modules: &'a BTreeMap<PathBuf, Module>,
+    modules: &'a perry_hir::ModuleMap,
     reexports: &'a Reexports,
-    /// `(module, name)` -> its resolution, for each one no cycle cut short,
+    /// Module -> name -> its resolution, for each one no cycle cut short,
     /// so a barrel reached by many routes resolves once.
-    resolved: RefCell<HashMap<(PathBuf, String), Resolved>>,
+    resolved: RefCell<HashMap<PathBuf, HashMap<String, Resolved>>>,
     /// Module -> every name its namespace has.
-    names: RefCell<HashMap<PathBuf, Vec<String>>>,
+    names: RefCell<HashMap<PathBuf, Rc<Names>>>,
+    /// Module -> [`exported_classes`].
+    classes: RefCell<HashMap<PathBuf, Rc<HashMap<&'a str, String>>>>,
+    /// Module -> [`Graph::members`].
+    members: RefCell<HashMap<PathBuf, Rc<Members>>>,
+}
+
+/// The names of a namespace, in export order; one may be there twice.
+struct Names {
+    in_order: Vec<String>,
+    set: HashSet<String>,
 }
 
 /// What an exported name resolves to.
@@ -284,16 +298,27 @@ enum Resolved {
     Cycle,
 }
 
-impl Graph<'_> {
-    fn reexport_target(&self, module: &PathBuf, source: &str) -> Option<PathBuf> {
+impl<'a> Graph<'a> {
+    fn new(modules: &'a perry_hir::ModuleMap, reexports: &'a Reexports) -> Self {
+        Self {
+            modules,
+            reexports,
+            resolved: RefCell::default(),
+            names: RefCell::default(),
+            classes: RefCell::default(),
+            members: RefCell::default(),
+        }
+    }
+
+    fn reexport_target(&self, module: &Path, source: &str) -> Option<PathBuf> {
         self.reexports
-            .get(&(module.clone(), source.to_string()))
+            .get(&(module.to_path_buf(), source.to_string()))
             .cloned()
     }
 
     /// The module declaring the class `module` exports as `name`, and the
     /// class, through `export { C } from`, `export *` and re-exported imports.
-    fn origin(&self, module: &PathBuf, name: &str) -> Option<Origin> {
+    fn origin(&self, module: &Path, name: &str) -> Option<Origin> {
         match self.resolve(module, name, &mut HashSet::new()).0 {
             Resolved::Class(origin) => Some(origin),
             Resolved::NotClass | Resolved::Cycle => None,
@@ -304,37 +329,48 @@ impl Graph<'_> {
     /// resolution short, so it is not reused.
     fn resolve(
         &self,
-        path: &PathBuf,
+        path: &Path,
         name: &str,
         stack: &mut HashSet<(PathBuf, String)>,
     ) -> (Resolved, bool) {
-        let key = (path.clone(), name.to_string());
-        if let Some(resolved) = self.resolved.borrow().get(&key) {
-            return (resolved.clone(), false);
+        let known = |of: &HashMap<PathBuf, HashMap<String, Resolved>>| {
+            of.get(path).and_then(|names| names.get(name)).cloned()
+        };
+        if let Some(resolved) = known(&self.resolved.borrow()) {
+            return (resolved, false);
         }
+        let key = (path.to_path_buf(), name.to_string());
         if !stack.insert(key.clone()) {
             return (Resolved::Cycle, true);
         }
         let (resolved, cut) = self.resolve_uncached(path, name, stack);
         stack.remove(&key);
         if !cut {
-            self.resolved.borrow_mut().insert(key, resolved.clone());
+            let mut known = self.resolved.borrow_mut();
+            let names = known.entry(key.0).or_default();
+            names.insert(key.1, resolved.clone());
         }
         (resolved, cut)
     }
 
     fn resolve_uncached(
         &self,
-        path: &PathBuf,
+        path: &Path,
         name: &str,
         stack: &mut HashSet<(PathBuf, String)>,
     ) -> (Resolved, bool) {
         let Some(module) = self.modules.get(path) else {
             return (Resolved::NotClass, false);
         };
-        if let Some(class) = exported_classes(module).get(name) {
+        let classes = Rc::clone(
+            self.classes
+                .borrow_mut()
+                .entry(path.to_path_buf())
+                .or_insert_with(|| Rc::new(exported_classes(module))),
+        );
+        if let Some(class) = classes.get(name) {
             let origin = Origin {
-                module: path.clone(),
+                module: path.to_path_buf(),
                 class: class.clone(),
                 hops: Vec::new(),
             };
@@ -343,7 +379,7 @@ impl Graph<'_> {
         let mut through = |source: String, target: PathBuf, imported: &str| {
             let (mut resolved, cut) = self.resolve(&target, imported, stack);
             if let Resolved::Class(origin) = &mut resolved {
-                origin.hops.insert(0, (path.clone(), source));
+                origin.hops.insert(0, (path.to_path_buf(), source));
             }
             (resolved, cut)
         };
@@ -384,7 +420,7 @@ impl Graph<'_> {
             let Some(target) = self.reexport_target(path, source) else {
                 continue;
             };
-            if !self.names(&target).iter().any(|n| n == name) {
+            if !self.names(&target).set.contains(name) {
                 continue;
             }
             let (resolved, star_cut) = through(source.clone(), target, name);
@@ -394,7 +430,7 @@ impl Graph<'_> {
                 Resolved::NotClass => return (Resolved::NotClass, cut),
                 Resolved::Class(origin) => match &found {
                     Some(f) if (&f.module, &f.class) != (&origin.module, &origin.class) => {
-                        return (Resolved::NotClass, cut)
+                        return (Resolved::NotClass, cut);
                     }
                     Some(_) => {}
                     None => found = Some(origin),
@@ -411,17 +447,17 @@ impl Graph<'_> {
     /// The module whose namespace `module` exports as `name`
     /// (`export * as name from`, possibly re-exported by name), and the
     /// re-exports leading to it.
-    fn namespace(&self, module: &PathBuf, name: &str) -> Option<(PathBuf, Hops)> {
+    fn namespace(&self, module: &Path, name: &str) -> Option<(PathBuf, Hops)> {
         self.namespace_in(module, name, &mut HashSet::new())
     }
 
     fn namespace_in(
         &self,
-        path: &PathBuf,
+        path: &Path,
         name: &str,
         seen: &mut HashSet<(PathBuf, String)>,
     ) -> Option<(PathBuf, Hops)> {
-        if !seen.insert((path.clone(), name.to_string())) {
+        if !seen.insert((path.to_path_buf(), name.to_string())) {
             return None;
         }
         self.modules
@@ -431,7 +467,7 @@ impl Graph<'_> {
             .find_map(|export| match export {
                 Export::NamespaceReExport { source, name: n } if n == name => Some((
                     self.reexport_target(path, source)?,
-                    vec![(path.clone(), source.clone())],
+                    vec![(path.to_path_buf(), source.clone())],
                 )),
                 Export::ReExport {
                     source,
@@ -440,26 +476,42 @@ impl Graph<'_> {
                 } if exported == name => {
                     let target = self.reexport_target(path, source)?;
                     let (of, mut hops) = self.namespace_in(&target, imported, seen)?;
-                    hops.insert(0, (path.clone(), source.clone()));
+                    hops.insert(0, (path.to_path_buf(), source.clone()));
                     Some((of, hops))
                 }
                 _ => None,
             })
     }
 
-    /// Every name `module`'s namespace has, through `export *`.
-    fn names(&self, module: &PathBuf) -> Vec<String> {
-        if let Some(names) = self.names.borrow().get(module) {
-            return names.clone();
+    /// The classes `module`'s namespace has, by name.
+    fn members(&self, module: &Path) -> Rc<Vec<(String, Origin)>> {
+        if let Some(members) = self.members.borrow().get(module) {
+            return Rc::clone(members);
         }
-        let mut out = Vec::new();
-        self.names_in(module, &mut HashSet::new(), &mut out);
-        self.names.borrow_mut().insert(module.clone(), out.clone());
-        out
+        let names = self.names(module);
+        let class = |name: &String| Some((name.clone(), self.origin(module, name)?));
+        let members = Rc::new(names.in_order.iter().filter_map(class).collect::<Vec<_>>());
+        let mut known = self.members.borrow_mut();
+        known.insert(module.to_path_buf(), Rc::clone(&members));
+        members
     }
 
-    fn names_in(&self, path: &PathBuf, seen: &mut HashSet<PathBuf>, out: &mut Vec<String>) {
-        if !seen.insert(path.clone()) {
+    /// Every name `module`'s namespace has, through `export *`.
+    fn names(&self, module: &Path) -> Rc<Names> {
+        if let Some(names) = self.names.borrow().get(module) {
+            return Rc::clone(names);
+        }
+        let mut in_order = Vec::new();
+        self.names_in(module, &mut HashSet::new(), &mut in_order);
+        let set = in_order.iter().cloned().collect();
+        let names = Rc::new(Names { in_order, set });
+        let mut known = self.names.borrow_mut();
+        known.insert(module.to_path_buf(), Rc::clone(&names));
+        names
+    }
+
+    fn names_in(&self, path: &Path, seen: &mut HashSet<PathBuf>, out: &mut Vec<String>) {
+        if !seen.insert(path.to_path_buf()) {
             return;
         }
         let Some(module) = self.modules.get(path) else {
@@ -572,10 +624,10 @@ pub(super) fn components(
         count: 0,
     };
     for path in paths {
-        if let Some((node, _)) = edges.get_key_value(path) {
-            if !state.index.contains_key(node) {
-                visit(&mut state, node);
-            }
+        if let Some((node, _)) = edges.get_key_value(path)
+            && !state.index.contains_key(node)
+        {
+            visit(&mut state, node);
         }
     }
     state.out
@@ -584,7 +636,7 @@ pub(super) fn components(
 #[cfg(test)]
 mod tests {
     use super::{components, link};
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::HashMap;
     use std::path::PathBuf;
 
     fn lower(path: &str, source: &str) -> perry_hir::Module {
@@ -604,8 +656,8 @@ mod tests {
         import { C } from './a';\n\
         console.log(typeof (nsA as any).C, new C());\n";
 
-    fn linked(exporter: &str, cyclic: bool) -> BTreeMap<PathBuf, perry_hir::Module> {
-        let mut modules = BTreeMap::new();
+    fn linked(exporter: &str, cyclic: bool) -> perry_hir::ModuleMap {
+        let mut modules = perry_hir::ModuleMap::new();
         modules.insert(PathBuf::from("/p/a.ts"), lower("/p/a.ts", exporter));
         modules.insert(PathBuf::from("/p/b.ts"), lower("/p/b.ts", IMPORTER));
         let mut edges = HashMap::new();
@@ -616,7 +668,7 @@ mod tests {
             Vec::new()
         };
         edges.insert(PathBuf::from("/p/a.ts"), a_edges);
-        link(&mut modules, &edges, &HashMap::new());
+        link(&Default::default(), &mut modules, &edges, &HashMap::new());
         modules
     }
 
@@ -652,8 +704,8 @@ mod tests {
 
     /// `(path, source, static edges)`: the program; re-export sources resolve
     /// like imports.
-    fn linked_program(program: &[(&str, &str, &[&str])]) -> BTreeMap<PathBuf, perry_hir::Module> {
-        let mut modules = BTreeMap::new();
+    fn linked_program(program: &[(&str, &str, &[&str])]) -> perry_hir::ModuleMap {
+        let mut modules = perry_hir::ModuleMap::new();
         let mut edges = HashMap::new();
         let mut reexports = HashMap::new();
         for (path, source, targets) in program {
@@ -672,7 +724,7 @@ mod tests {
                 targets.iter().map(PathBuf::from).collect::<Vec<_>>(),
             );
         }
-        link(&mut modules, &edges, &reexports);
+        link(&Default::default(), &mut modules, &edges, &reexports);
         modules
     }
 
@@ -788,7 +840,7 @@ mod tests {
             .expect("the reader imports the marker");
         let mut module = PathBuf::from("/p/a.ts");
         for _ in 0..4 {
-            if module == PathBuf::from("/p/owner.ts") {
+            if module == *"/p/owner.ts" {
                 break;
             }
             let (source, imported) = modules[&module]
@@ -942,6 +994,34 @@ mod tests {
         let marker = format!("{}C", perry_hir::lower::class_tdz::CLASS_BINDING_PREFIX);
         let reader = format!("{:?}", modules[&PathBuf::from("/p/reader.ts")]);
         assert!(reader.contains(&marker), "{reader}");
+    }
+
+    /// An asynchronous module below an `import defer` runs before the
+    /// importer's body, so its read of the importer's class is guarded.
+    #[test]
+    fn a_cycle_through_import_defer_guards_class_reads() {
+        let mut ctx = super::CompilationContext::new(PathBuf::from("/p"));
+        for (path, source) in [
+            (
+                "/p/m.ts",
+                "import defer * as t from './t';\nexport class C {}\nconsole.log(t);\n",
+            ),
+            (
+                "/p/t.ts",
+                "import { C } from './m';\nawait 0;\nconsole.log(new C());\n",
+            ),
+        ] {
+            ctx.native_modules
+                .insert(PathBuf::from(path), lower(path, source));
+        }
+        super::apply(&mut ctx);
+        let marker = format!(
+            "{}C__from_",
+            perry_hir::lower::class_tdz::CLASS_BINDING_PREFIX
+        );
+        let reader = format!("{:?}", ctx.native_modules[&PathBuf::from("/p/t.ts")]);
+        // The import of the marker, and the guard on the read.
+        assert_eq!(reader.matches(&marker).count(), 2, "{reader}");
     }
 
     #[test]

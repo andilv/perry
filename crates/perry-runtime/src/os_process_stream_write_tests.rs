@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::buffer::{
-    js_array_buffer_new, js_buffer_alloc, js_buffer_slice, js_data_view_new, js_uint8array_alloc,
-    BufferHeader,
+    BufferHeader, js_array_buffer_new, js_buffer_alloc, js_buffer_slice, js_data_view_new,
+    js_uint8array_alloc,
 };
 
 const UNDEFINED: f64 = f64::from_bits(crate::value::TAG_UNDEFINED);
@@ -28,7 +28,7 @@ fn fill(buf: *mut BufferHeader, bytes: &[u8]) {
 }
 
 fn written(chunk: f64, encoding: f64) -> Vec<u8> {
-    with_write_bytes(chunk, encoding, <[u8]>::to_vec)
+    with_write_bytes(chunk, string_encoding_tag(encoding, 0), <[u8]>::to_vec)
 }
 
 /// The exact bytes that tripped the Native Messaging host: a little-endian

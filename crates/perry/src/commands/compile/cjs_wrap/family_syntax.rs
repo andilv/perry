@@ -166,10 +166,10 @@ impl Visit for Scan {
                                 String::new(),
                             ));
                         }
-                    } else if let ast::ModuleExportName::Ident(id) = &n.orig {
-                        if let Some(source) = self.namespaces.get(id.sym.as_ref()) {
-                            self.writes.push((Some(source.clone()), String::new()));
-                        }
+                    } else if let ast::ModuleExportName::Ident(id) = &n.orig
+                        && let Some(source) = self.namespaces.get(id.sym.as_ref())
+                    {
+                        self.writes.push((Some(source.clone()), String::new()));
                     }
                 }
                 ast::ExportSpecifier::Namespace(_) => {
@@ -218,10 +218,10 @@ impl Visit for Scan {
 
     fn visit_pat(&mut self, p: &ast::Pat) {
         // Destructuring assignment can write through a member target too.
-        if let ast::Pat::Expr(e) = p {
-            if let ast::Expr::Member(m) = e.as_ref() {
-                self.write_member(m);
-            }
+        if let ast::Pat::Expr(e) = p
+            && let ast::Expr::Member(m) = e.as_ref()
+        {
+            self.write_member(m);
         }
         p.visit_children_with(self);
     }
@@ -237,10 +237,10 @@ impl Visit for Scan {
     }
 
     fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {
-        if u.op == ast::UnaryOp::Delete {
-            if let ast::Expr::Member(m) = u.arg.as_ref() {
-                self.write_member(m);
-            }
+        if u.op == ast::UnaryOp::Delete
+            && let Some(m) = perry_hir::patched_builtins::member_of(&u.arg)
+        {
+            self.write_member(m);
         }
         u.visit_children_with(self);
     }
@@ -352,24 +352,25 @@ fn analyze_as(source: &str, filename: &str) -> ClassFamilySyntax {
         run_once_classes: perry_hir::lower::run_once_class_names(&module),
         module_capability_uses: super::run_once_syntax::module_capability_uses(&module),
         descriptor_capability_uses: super::run_once_syntax::descriptor_capability_uses(&module),
+        names_module_cache: super::run_once_syntax::names_module_cache(&module),
         ..Default::default()
     };
     for item in &module.body {
-        if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = item {
-            if let Some(parent) = c.class.super_class.as_deref().and_then(|e| scan.parent(e)) {
-                let binding = match c.class.super_class.as_deref() {
-                    Some(ast::Expr::Ident(id)) => Some(id.sym.as_ref()),
-                    Some(ast::Expr::Member(m)) => match m.obj.as_ref() {
-                        ast::Expr::Ident(id) => Some(id.sym.as_ref()),
-                        _ => None,
-                    },
+        if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Class(c))) = item
+            && let Some(parent) = c.class.super_class.as_deref().and_then(|e| scan.parent(e))
+        {
+            let binding = match c.class.super_class.as_deref() {
+                Some(ast::Expr::Ident(id)) => Some(id.sym.as_ref()),
+                Some(ast::Expr::Member(m)) => match m.obj.as_ref() {
+                    ast::Expr::Ident(id) => Some(id.sym.as_ref()),
                     _ => None,
-                };
-                if binding.is_some_and(|n| {
-                    !scan.reassigned.contains(n) && scan.declarations.get(n).copied() == Some(1)
-                }) {
-                    result.parents.insert(c.ident.sym.to_string(), parent);
-                }
+                },
+                _ => None,
+            };
+            if binding.is_some_and(|n| {
+                !scan.reassigned.contains(n) && scan.declarations.get(n).copied() == Some(1)
+            }) {
+                result.parents.insert(c.ident.sym.to_string(), parent);
             }
         }
         let ast::ModuleItem::Stmt(ast::Stmt::Expr(s)) = item else {
@@ -418,24 +419,30 @@ mod tests {
             assert!(!warnings("/app/main.js", stem).is_empty(), "{stem}");
         }
         let syntax = analyze_path(source, std::path::Path::new("/app/main.ts"));
-        assert!(!syntax
-            .writes
-            .iter()
-            .any(|(source, key)| source.as_deref() == Some("") && key.is_empty()));
+        assert!(
+            !syntax
+                .writes
+                .iter()
+                .any(|(source, key)| source.as_deref() == Some("") && key.is_empty())
+        );
     }
 
     #[test]
     fn a_parse_failure_cannot_close_any_program_namespace() {
         let syntax = analyze("const =");
-        assert!(syntax
-            .writes
-            .iter()
-            .any(|(source, key)| source.as_deref() == Some("") && key.is_empty()));
+        assert!(
+            syntax
+                .writes
+                .iter()
+                .any(|(source, key)| source.as_deref() == Some("") && key.is_empty())
+        );
     }
 
     #[test]
     fn original_const_require_forms_name_the_export() {
-        let syntax = analyze("const {Base: Parent} = require('./base'); const m = require('./base'); class A extends Parent {} class B extends m.Base {}");
+        let syntax = analyze(
+            "const {Base: Parent} = require('./base'); const m = require('./base'); class A extends Parent {} class B extends m.Base {}",
+        );
         assert_eq!(syntax.parents["A"], ("./base".into(), "Base".into()));
         assert_eq!(syntax.parents["B"], syntax.parents["A"]);
         assert!(syntax.writes.is_empty(), "reads do not escape a namespace");
@@ -466,12 +473,16 @@ mod tests {
             "class Base {} module.exports.Base = Base; function mutate() { exports.Base = Other; }",
         );
         assert_eq!(syntax.writes.iter().filter(|(_, k)| k == "Base").count(), 2);
-        assert!(analyze("class Base {} if (ok) exports.Base = Base;")
-            .exports
-            .is_empty());
-        assert!(analyze("class Base {} exports.Base = Base; Base = Other;")
-            .exports
-            .is_empty());
+        assert!(
+            analyze("class Base {} if (ok) exports.Base = Base;")
+                .exports
+                .is_empty()
+        );
+        assert!(
+            analyze("class Base {} exports.Base = Base; Base = Other;")
+                .exports
+                .is_empty()
+        );
     }
 
     #[test]

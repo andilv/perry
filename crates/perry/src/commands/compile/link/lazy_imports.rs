@@ -126,8 +126,8 @@ fn link_name(path: &std::path::Path) -> Option<&str> {
 /// binds to `name@VER`, only to `name@@VER`).
 fn defined_functions(data: &[u8]) -> anyhow::Result<HashSet<String>> {
     use object::elf;
-    use object::read::elf::{FileHeader, Sym};
     use object::read::SymbolIndex;
+    use object::read::elf::{FileHeader, Sym};
     let header = elf::FileHeader64::<object::Endianness>::parse(data)?;
     let endian = header.endian()?;
     let sections = header.sections(endian, data)?;
@@ -147,10 +147,10 @@ fn defined_functions(data: &[u8]) -> anyhow::Result<HashSet<String>> {
                 continue;
             }
         }
-        if let Ok(name) = std::str::from_utf8(sym.name(endian, symbols.strings())?) {
-            if !name.is_empty() {
-                functions.insert(name.to_string());
-            }
+        if let Ok(name) = std::str::from_utf8(sym.name(endian, symbols.strings())?)
+            && !name.is_empty()
+        {
+            functions.insert(name.to_string());
         }
     }
     Ok(functions)
@@ -171,6 +171,21 @@ pub(crate) fn applies(target: Option<&str>) -> bool {
 /// function: the cheap first test the input scan applies to every symbol.
 pub(crate) fn is_host_function(name: &str) -> bool {
     host_libraries().functions.contains(name)
+}
+
+/// The digest of the names [`is_host_function`] knows.
+pub(crate) fn host_functions_digest() -> &'static str {
+    use sha2::{Digest, Sha256};
+    static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DIGEST.get_or_init(|| {
+        let names: BTreeSet<&String> = host_libraries().functions.iter().collect();
+        let mut digest = Sha256::new();
+        for name in names {
+            digest.update(name);
+            digest.update([0]);
+        }
+        perry_codec::hex::encode(digest.finalize())
+    })
 }
 
 /// The names to wrap: `candidates` (strongly referenced, never weakly, not
@@ -285,11 +300,11 @@ pub(super) fn stub_object(names: &[String]) -> anyhow::Result<Vec<u8>> {
     const STB_GLOBAL_NOTYPE: u8 = 1 << 4;
     const STV_HIDDEN: u8 = 2;
     symbol(&mut out, 0, 0, 0, 0, 0);
-    for i in 0..n {
+    for (i, &name) in wrap_names.iter().enumerate() {
         let size = STUB.len() as u64;
         symbol(
             &mut out,
-            wrap_names[i],
+            name,
             STB_GLOBAL_FUNC,
             STV_HIDDEN,
             text(i) as u16,

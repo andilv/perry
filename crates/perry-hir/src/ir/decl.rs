@@ -81,7 +81,7 @@ pub struct TypeAlias {
 }
 
 /// An import declaration
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Import {
     /// Source module path (e.g., "./utils" or "fs")
     pub source: String,
@@ -164,7 +164,7 @@ impl Import {
 }
 
 /// Import specifier
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ImportSpecifier {
     /// Named import: import { foo, bar as baz } from "..."
     Named { imported: String, local: String },
@@ -175,7 +175,7 @@ pub enum ImportSpecifier {
 }
 
 /// An export declaration
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Export {
     /// Named export: export { foo, bar as baz }
     Named { local: String, exported: String },
@@ -368,6 +368,17 @@ pub fn is_cjs_record_export(name: &str) -> bool {
     name == CJS_RECORD_EXPORT
 }
 
+/// The node module whose export the native parent tagged `tag` in
+/// `Class::native_extends` is. The stream classes carry the name of their
+/// runtime family there; every other tag is the module's name.
+pub fn native_parent_holder(tag: &str) -> &str {
+    match tag {
+        "node_stream" => "stream",
+        "readable_stream" | "writable_stream" | "transform_stream" => "stream/web",
+        module => module,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WebStreamBase {
     Readable,
@@ -472,6 +483,22 @@ impl Class {
     /// `%Object.prototype%`).
     pub fn declared_keys_null_proto(&self) -> bool {
         self.is_declared_keys_record() && !self.name.starts_with(DECLARED_KEYS_OBJECT_CLASS_PREFIX)
+    }
+
+    /// The own keys of a literal class ([`Class::is_literal_shape`]) when each
+    /// has a fixed slot at its place in the literal ([`literal_layout_key`],
+    /// no key twice), else `None`. The compiler's layout of such a literal and
+    /// the whole-program facts about it both follow this one rule.
+    pub fn literal_layout_keys(&self) -> Option<Vec<&str>> {
+        let mut keys: Vec<&str> = Vec::with_capacity(self.fields.len());
+        let mut seen = std::collections::HashSet::with_capacity(self.fields.len());
+        for field in &self.fields {
+            if !literal_layout_key(&field.name) || !seen.insert(field.name.as_str()) {
+                return None;
+            }
+            keys.push(&field.name);
+        }
+        Some(keys)
     }
 
     /// The shape-only class synthesized for a closed object literal. Check the
@@ -651,6 +678,11 @@ pub enum ClassFieldOrigin {
     /// [`ClassFieldOrigin::is_definition`]); this origin is the one place that
     /// says "compiler capture field": no reader looks at the name.
     Capture,
+    /// In an imported class's stub only: a private or computed-key field of
+    /// the class, at its place among the named ones. It says that
+    /// construction makes an entry there; the defining module's constructor
+    /// makes it, never the importer.
+    ImportedEntry,
 }
 
 impl ClassFieldOrigin {
@@ -697,6 +729,16 @@ pub struct ClassField {
     /// Source offset of the field's declaration (0: built by the compiler
     /// with no source member).
     pub byte_offset: u32,
+}
+
+impl ClassField {
+    /// Can this field's computed key be a string? Then it can define any
+    /// named member; a key known to be a symbol never does.
+    pub fn may_define_any_name(&self) -> bool {
+        self.key_expr
+            .as_ref()
+            .is_some_and(|key| key.known_symbol().is_none())
+    }
 }
 
 /// A global variable
@@ -802,6 +844,9 @@ pub struct Param {
     pub decorators: Vec<Decorator>,
     /// True if this is a rest parameter (...args)
     pub is_rest: bool,
+    /// True for `x?: T`. TypeScript erases the marker, so the `undefined` in
+    /// `default` is no initializer of the source and does not end `length`.
+    pub optional: bool,
     /// Metadata for the hidden raw-arguments binding used to materialize the
     /// ECMAScript `arguments` object in the callee prologue.
     pub arguments_object: Option<ArgumentsObjectMeta>,
@@ -817,4 +862,38 @@ impl Param {
         self.name.starts_with(ARRAY_PATTERN_PARAM_PREFIX)
             || self.name.starts_with(OBJECT_PATTERN_PARAM_PREFIX)
     }
+}
+
+/// A function's `length` (ECMA-262 ExpectedArgumentCount): its parameters
+/// before the first one with an initializer or the rest. The `arguments`
+/// binding and a class's capture parameters are not parameters of the source.
+pub fn expected_argument_count(params: &[Param]) -> u32 {
+    params
+        .iter()
+        .take_while(|p| {
+            (p.default.is_none() || p.optional)
+                && !p.is_rest
+                && p.arguments_object.is_none()
+                && !crate::cap_fields::is_cap_field_name(&p.name)
+        })
+        .count() as u32
+}
+
+/// Longest key a static layout names. A longer literal is an atom too, but its
+/// key has no fixed slot.
+pub const ATOM_MAX_BYTES: usize = 64;
+
+/// Whether a static layout can name `key`.
+pub fn key_is_atom(key: &str) -> bool {
+    !key.is_empty() && key.len() <= ATOM_MAX_BYTES
+}
+
+/// Whether an object literal's data key may have a fixed slot. A literal with
+/// any other birth key has no compiler-owned layout: a delete on it moves the
+/// later keys down, so no fact may claim a slot that outlives a delete. Every
+/// name an own data property can have is treated alike (`constructor` too: it
+/// is an ordinary own key of a literal); `__proto__` is no data key of the
+/// literal syntax.
+pub fn literal_layout_key(key: &str) -> bool {
+    key_is_atom(key) && key != "__proto__"
 }

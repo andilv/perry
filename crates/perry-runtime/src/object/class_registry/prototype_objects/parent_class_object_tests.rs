@@ -11,11 +11,11 @@ use super::super::{
     js_register_class_name, js_register_class_parent_dynamic, resolve_proto_chain_field,
     test_alloc_synthetic_class_id,
 };
-use crate::object::{
-    class_prototype_object_root_store, js_object_alloc, js_object_get_field_by_name,
-    js_object_set_field_by_name, ObjectHeader,
-};
 use crate::JSValue;
+use crate::object::{
+    ObjectHeader, class_prototype_object_root_store, js_object_alloc, js_object_get_field_by_name,
+    js_object_set_field_by_name,
+};
 
 unsafe fn key(name: &str) -> *mut crate::StringHeader {
     crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32)
@@ -94,6 +94,21 @@ fn an_instance_reads_the_parent_evaluations_prototype_not_the_parent_constructor
         assert!(
             leaked.is_undefined(),
             "a parent static must not surface on an instance"
+        );
+
+        // The [[Set]] walk steps to the same prototype every read does.
+        let instance_value = instance.with_const_ptr::<ObjectHeader, _>(|inst| {
+            f64::from_bits(crate::value::js_nanbox_pointer(inst as i64).to_bits())
+        });
+        let set_step = crate::object::property_ops::prototype_of_for_set(instance_value);
+        let link =
+            crate::object::js_object_get_prototype_of(instance.with_const_ptr::<ObjectHeader, _>(
+                |inst| f64::from_bits(crate::value::js_nanbox_pointer(inst as i64).to_bits()),
+            ));
+        assert_eq!(
+            set_step.map(f64::to_bits),
+            Some(link.to_bits()),
+            "a store looks for a setter on the instance's prototype"
         );
 
         // The constructor side still inherits the parent's statics.

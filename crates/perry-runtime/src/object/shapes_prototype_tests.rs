@@ -4,7 +4,7 @@ use super::*;
 use crate::object::prototype_chain::{
     object_link_class_default_prototype, object_set_user_prototype, object_static_prototype,
 };
-use crate::object::{js_object_alloc, ObjectHeader};
+use crate::object::{ObjectHeader, js_object_alloc};
 
 fn bits(obj: *mut ObjectHeader) -> u64 {
     crate::value::js_nanbox_pointer(obj as i64).to_bits()
@@ -249,7 +249,6 @@ fn a_chain_desc_string_key_follows_its_atom_through_a_minor() {
     use crate::object::layout_probe::chain_glue as g;
     let _guard = crate::gc::CopyingNurseryTestGuard::new(0);
     let _triggers = crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _forced = crate::gc::knob_overrides::ForcedEvacuationTestGuard::on();
     crate::gc::register_runtime_handle_root_scanner_for_tests();
     crate::gc::gc_register_mutable_root_scanner(crate::object::scan_object_cache_roots_mut);
     crate::gc::gc_register_mutable_root_scanner(crate::object::scan_shape_cache_roots_mut);

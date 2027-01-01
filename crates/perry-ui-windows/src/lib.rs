@@ -17,6 +17,25 @@ pub mod keyboard;
 pub mod media_playback;
 pub mod pointer;
 pub mod unsupported;
+// The host archive that provides `perry_ffi_*` is not in a unit test binary.
+#[cfg(test)]
+#[path = "../../perry-ext-net/src/test_async_shims.rs"]
+mod test_async_shims;
+/// Cargo links `windows.lib` of the XAML projection into a test binary. It names
+/// the enclave library `vertdll.dll` first for these functions, and a thread of
+/// std that waits through that one crashes. Perry does not link that file.
+#[cfg(test)]
+mod wait_on_address {
+    #[link(name = "api-ms-win-core-synch-l1-2-0", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn WaitOnAddress();
+        fn WakeByAddressSingle();
+        fn WakeByAddressAll();
+    }
+    #[used]
+    static FIRST: [unsafe extern "system" fn(); 3] =
+        [WaitOnAddress, WakeByAddressSingle, WakeByAddressAll];
+}
 
 // Install a vectored exception handler that prints crash info to stderr.
 mod crash_handler {
@@ -35,12 +54,11 @@ mod crash_handler {
     // is Rax on x64; Rip is at 0xF8 — but nothing read it, so the bug was
     // dormant. We need Rsp@0x98 to recover the call chain.)
     #[repr(C)]
-    #[allow(non_snake_case)]
     struct Context {
         _pad0: [u8; 0x98],              // → Rsp at 0x98
-        Rsp: u64,                       // 0x98
+        rsp: u64,                       // 0x98
         _pad1: [u8; 0xF8 - (0x98 + 8)], // 0xA0..0xF8
-        Rip: u64,                       // 0xF8
+        rip: u64,                       // 0xF8
     }
 
     #[repr(C)]
@@ -96,11 +114,11 @@ mod crash_handler {
                 let _ = writeln!(
                     std::io::stderr(),
                     "[CRASH] rip=0x{:X} rsp=0x{:X} module_base=0x{:X}{}",
-                    ctx.Rip as usize,
-                    ctx.Rsp as usize,
+                    ctx.rip as usize,
+                    ctx.rsp as usize,
                     base,
-                    if in_mod(ctx.Rip as usize) {
-                        format!(" rip_rva=+0x{:X}", ctx.Rip as usize - base)
+                    if in_mod(ctx.rip as usize) {
+                        format!(" rip_rva=+0x{:X}", ctx.rip as usize - base)
                     } else {
                         String::new()
                     }
@@ -109,7 +127,7 @@ mod crash_handler {
                 // values (anything inside the main module's code window). The
                 // first is the immediate caller of the bad call; the rest
                 // approximate the chain above it.
-                let sp = ctx.Rsp as *const usize;
+                let sp = ctx.rsp as *const usize;
                 let mut printed = 0;
                 let mut i = 0usize;
                 while i < 512 && printed < 24 {

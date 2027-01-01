@@ -3,7 +3,7 @@
 //! Provides the built-in Error class and its subclasses.
 
 pub use crate::exception::CoreError;
-use crate::string::{js_string_from_bytes, StringHeader};
+use crate::string::{StringHeader, js_string_from_bytes};
 
 /// `ErrorHeader`'s own leading discriminator. It is not an `ObjectHeader` tag (#8113), only
 /// `ErrorHeader`'s first field, and NOTHING may read it off an
@@ -55,12 +55,13 @@ pub(crate) unsafe fn mark_dom_exception(error: *mut ErrorHeader) {
 pub(crate) const ERROR_FLAG_HAS_MESSAGE: u32 = 1 << 0;
 pub(crate) const ERROR_FLAG_HAS_CAUSE: u32 = 1 << 1;
 const ERROR_FLAG_HAS_ERRORS: u32 = 1 << 2;
-// A native host deletes the lazy `stack` own property by this flag: no
-// tombstone map. Only the host branch of the delete hook sets it.
-const ERROR_FLAG_STACK_DELETED: u32 = 1 << 3;
+// The lazy `stack` own property was deleted.
+const ERROR_FLAG_STACK_DELETED: u32 = 1 << 4;
 /// One of Node's internal (`ERR_*`) errors, whose stack, `toString` and
 /// inspect headline name the code: `TypeError [ERR_X]: message`.
 const ERROR_FLAG_NODE_INTERNAL: u32 = 1 << 3;
+/// Made by `new repl.Recoverable(err)`: `instanceof repl.Recoverable` reads it.
+const ERROR_FLAG_REPL_RECOVERABLE: u32 = 1 << 5;
 
 /// Special class IDs for `instanceof` checks (must match perry-codegen/src/expr.rs)
 pub const CLASS_ID_ERROR: u32 = 0xFFFF0001;
@@ -225,6 +226,22 @@ fn recorded_stack_frame() -> Option<String> {
 
 unsafe fn alloc_error(
     kind: u32,
+    name: &[u8],
+    message: *mut StringHeader,
+    has_message: bool,
+) -> *mut ErrorHeader {
+    match crate::object_value_doors::object_door!(ALLOC_ERROR, alloc_error_object) {
+        Some(alloc) => alloc(kind, name, message, has_message),
+        #[cfg(target_family = "wasm")]
+        None => crate::object_value_doors::exit_with_error(name, message),
+        #[cfg(not(target_family = "wasm"))]
+        None => unreachable!(),
+    }
+}
+
+/// The body of [`alloc_error`].
+pub(crate) unsafe fn alloc_error_object(
+    kind: u32,
     name_bytes: &[u8],
     message: *mut StringHeader,
     has_message: bool,
@@ -331,6 +348,15 @@ pub(crate) unsafe fn error_is_node_internal(error: *const ErrorHeader) -> bool {
     (*error).flags & ERROR_FLAG_NODE_INTERNAL != 0
 }
 
+/// Mark `error` as a `repl.Recoverable`.
+pub(crate) unsafe fn error_mark_repl_recoverable(error: *mut ErrorHeader) {
+    (*error).flags |= ERROR_FLAG_REPL_RECOVERABLE;
+}
+
+pub(crate) unsafe fn error_is_repl_recoverable(error: *const ErrorHeader) -> bool {
+    (*error).flags & ERROR_FLAG_REPL_RECOVERABLE != 0
+}
+
 pub(crate) unsafe fn error_set_cause(error: *mut ErrorHeader, cause: f64) {
     crate::gc::runtime_store_gc_jsvalue_slot(
         error as usize,
@@ -403,19 +429,6 @@ pub(crate) fn js_error_new_with_name_message_bytes(
     message: *mut StringHeader,
 ) -> *mut ErrorHeader {
     unsafe { alloc_error(ERROR_KIND_ERROR, name, message, true) }
-}
-
-/// Create a new Error with a message and a cause (raw f64 NaN-boxed)
-#[unsafe(no_mangle)]
-pub extern "C" fn js_error_new_with_cause(
-    message: *mut StringHeader,
-    cause: f64,
-) -> *mut ErrorHeader {
-    unsafe {
-        let ptr = alloc_error(ERROR_KIND_ERROR, b"Error", message, true);
-        error_set_cause(ptr, cause);
-        ptr
-    }
 }
 
 /// Create a new TypeError with a message
@@ -599,7 +612,7 @@ impl CoreError {
     /// of a core error: every other own property the runtime writes on one
     /// (`code`, `errno`, `syscall`, `path`, ...) holds a primitive. The
     /// compiler's realm table lists each call's literal `key`
-    /// (perry-runtime-manifest `realm_core_error.rs`, read from this source;
+    /// (perry-realm-gen `realm_core_error.rs`, read from this source;
     /// a non-literal key, or an `ExoticKind::Error` write outside this
     /// function, fails the table build), and the facts solver gives the
     /// shared core-error token that own property (`CORE_ERROR_OWN`).
@@ -1002,12 +1015,6 @@ pub extern "C" fn js_error_new_kind_with_options(
     }
 }
 
-fn throw_not_iterable_type_error() -> ! {
-    let message = b"is not iterable";
-    let msg = js_string_from_bytes(message.as_ptr(), message.len() as u32);
-    crate::exception::throw_core(crate::error::CoreError::type_error(msg))
-}
-
 fn error_kind_name(kind: u32) -> (&'static [u8], u32) {
     match kind {
         ERROR_KIND_TYPE_ERROR => (b"TypeError", ERROR_KIND_TYPE_ERROR),
@@ -1055,7 +1062,8 @@ pub extern "C" fn js_error_new_with_cause_from_value(value: f64, cause: f64) -> 
     // The message conversion (a `toString` runs JS) and the error allocation
     // can run a moving collection: `cause` is read from its root after them.
     let scope = crate::gc::RuntimeHandleScope::new();
-    let cause = scope.root_args(&[cause]);
+    let cause_buf = [cause];
+    let cause = scope.root_args(&cause_buf);
     unsafe {
         let ptr = js_error_new_from_value(value);
         error_set_cause(ptr, cause.at(0));
@@ -1116,7 +1124,7 @@ pub extern "C" fn js_aggregateerror_new_full(
     let errors = errors_h.get_nanbox_f64();
     let arr = match crate::promise::combinators::combinator_iterable_to_array(errors) {
         Ok(arr) => arr,
-        Err(_) => throw_not_iterable_type_error(),
+        Err(reason) => crate::exception::throw_open(reason),
     };
     let arr_h = scope.root_raw_mut_ptr(arr);
     unsafe {
@@ -1154,8 +1162,10 @@ fn has_error_data(value: f64) -> bool {
         {
             return true;
         }
-        let header = ptr.sub(crate::gc::GC_HEADER_SIZE) as *const crate::gc::GcHeader;
-        if crate::gc_type_is_not_object!((*header).obj_type) {
+        let Some(header) = crate::value::addr_class::try_read_gc_header(ptr as usize) else {
+            return false;
+        };
+        if crate::gc_type_is_not_object!(header.obj_type) {
             return false;
         }
         let class_id = (*ptr.cast::<crate::object::ObjectHeader>()).class_id;
@@ -1202,14 +1212,16 @@ pub(crate) unsafe fn js_error_has_own_property(error: *mut ErrorHeader, key: &st
     if error.is_null() {
         return false;
     }
-    if crate::node_submodules::error_user_prop(error as usize, key).is_some() {
-        return true;
-    }
-    js_error_has_builtin_own_property(error, key)
+    // Whether it is there, not what it holds: a getter does not run.
+    crate::object::exotic_expando::exotic_has_own_property(
+        crate::object::exotic_expando::ExoticKind::Error,
+        error as usize,
+        key,
+    ) || js_error_has_builtin_own_property(error, key)
 }
 
 /// The Error cell's own builtin slots (`message`, `cause`, `errors`, `stack`).
-/// `stack` is own until a native host deletes it (no other path sets the flag).
+/// `stack` is own until a delete.
 pub(crate) unsafe fn js_error_has_builtin_own_property(error: *mut ErrorHeader, key: &str) -> bool {
     if error.is_null() {
         return false;
@@ -1221,6 +1233,20 @@ pub(crate) unsafe fn js_error_has_builtin_own_property(error: *mut ErrorHeader, 
         "stack" => ((*error).flags & ERROR_FLAG_STACK_DELETED) == 0,
         _ => false,
     }
+}
+
+/// The value of an Error cell's own builtin slot. `stack` can allocate.
+pub(crate) unsafe fn builtin_slot_value(error: *mut ErrorHeader, key: &str) -> Option<f64> {
+    if !js_error_has_builtin_own_property(error, key) {
+        return None;
+    }
+    Some(match key {
+        "message" => crate::value::js_nanbox_string(js_error_get_message(error) as i64),
+        "stack" => crate::value::js_nanbox_string(js_error_get_stack(error) as i64),
+        "cause" => (*error).cause,
+        "errors" => crate::value::js_nanbox_pointer((*error).errors as i64),
+        _ => return None,
+    })
 }
 
 /// A deleted builtin slot's payload is no longer a strong GC edge.
@@ -1251,7 +1277,7 @@ pub(crate) unsafe fn forget_builtin_payload(error: *mut ErrorHeader, key: &str) 
 }
 
 /// Clear an Error instance's spec-visible own-slot presence after a
-/// successful configurable-property deletion.
+/// successful configurable-property deletion. It can collect.
 pub(crate) unsafe fn js_error_delete_builtin_own_property(error: *mut ErrorHeader, key: &str) {
     if error.is_null() {
         return;
@@ -1271,11 +1297,46 @@ pub(crate) unsafe fn js_error_delete_builtin_own_property(error: *mut ErrorHeade
         return;
     }
     match key {
-        "message" => (*error).flags &= !ERROR_FLAG_HAS_MESSAGE,
-        "cause" => (*error).flags &= !ERROR_FLAG_HAS_CAUSE,
-        "errors" => (*error).flags &= !ERROR_FLAG_HAS_ERRORS,
+        "message" if (*error).flags & ERROR_FLAG_HAS_MESSAGE != 0 => {
+            (*error).flags &= !ERROR_FLAG_HAS_MESSAGE;
+            // The slot's readers take a string: `Error.prototype.message`.
+            let scope = crate::gc::RuntimeHandleScope::new();
+            let error = scope.root_raw_mut_ptr(error);
+            let empty = js_string_from_bytes(b"".as_ptr(), 0);
+            error.with_mut_ptr::<ErrorHeader, _>(|error| {
+                crate::gc::runtime_store_gc_ptr_slot(
+                    error as usize,
+                    std::ptr::addr_of_mut!((*error).message) as usize,
+                    empty as usize,
+                );
+            });
+        }
+        "cause" => {
+            (*error).flags &= !ERROR_FLAG_HAS_CAUSE;
+            crate::gc::runtime_store_gc_jsvalue_slot(
+                error as usize,
+                std::ptr::addr_of_mut!((*error).cause) as usize,
+                crate::value::TAG_UNDEFINED,
+            );
+        }
+        "errors" => {
+            (*error).flags &= !ERROR_FLAG_HAS_ERRORS;
+            (*error).errors = std::ptr::null_mut();
+        }
+        "stack" => (*error).flags |= ERROR_FLAG_STACK_DELETED,
         _ => {}
     }
+}
+
+/// The attributes of an Error's own builtin slot that no store or definition
+/// has given any: `{writable, configurable}`, less what an integrity level took.
+pub(crate) unsafe fn builtin_slot_attrs(error: *const ErrorHeader) -> crate::object::PropertyAttrs {
+    let flags = (*crate::gc::header_from_trusted_user_ptr(error.cast()))._reserved;
+    crate::object::PropertyAttrs::new(
+        flags & crate::gc::OBJ_FLAG_FROZEN == 0,
+        false,
+        flags & (crate::gc::OBJ_FLAG_FROZEN | crate::gc::OBJ_FLAG_SEALED) == 0,
+    )
 }
 
 /// Get the stack property of an Error.
@@ -1472,6 +1533,14 @@ pub extern "C" fn js_throw_reference_error_this_before_super() -> f64 {
     throw_reference_error_message(
         b"Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
     )
+}
+
+crate::cteval!(pure);
+/// `super()` ran a second time in one derived constructor: `this` is already
+/// bound.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_throw_reference_error_super_called_twice() -> f64 {
+    throw_reference_error_message(b"Super constructor may only be called once")
 }
 
 fn throw_capture_stack_trace_target_type_error() -> ! {
@@ -1732,10 +1801,10 @@ pub extern "C" fn js_error_get_cause(error: *mut ErrorHeader) -> f64 {
 
 /// Get the errors array of an AggregateError (raw ArrayHeader pointer).
 ///
-/// Codegen lowers EVERY `obj.errors` property read (regardless of `obj`'s
-/// static type — frequently `any`) to this accessor and then unconditionally
-/// re-applies `POINTER_TAG` to the result. That is only sound when `obj` is a
-/// genuine native error: the `errors` field lives at a fixed byte offset in
+/// `error` must come from a value whose tag names an object; compiled code
+/// reads `obj.errors` as an ordinary property. A caller that re-applies
+/// `POINTER_TAG` to the result is only sound when `obj` is a genuine native
+/// error: the `errors` field lives at a fixed byte offset in
 /// `ErrorHeader`, so applying it to a *regular* user object reads an unrelated
 /// property slot. Observed in the wild: a plain object whose `+48` slot held
 /// NaN-boxed `undefined`
@@ -1970,61 +2039,198 @@ pub(crate) fn throw_immutable_write(kind: u32, key: &str) -> ! {
     js_throw_type_error_immutable_write(kind, key.as_ptr(), key.len())
 }
 
-/// A strict write to read-only data property `key` of a frozen `obj`. Node
-/// names a class instance by its class (`'#<Account>'`), every other object
-/// `'#<Object>'`.
+/// The TypeError of a strict write that `receiver` refused: a key it does not
+/// have cannot be added to an object that is not extensible, any other key is
+/// read-only. `key` is a property key, a Symbol included.
+///
+/// A Proxy decides by its traps, which this must not run again: its write
+/// counts as read-only. A deferred namespace refuses every write, and naming its
+/// property or its `toString` would evaluate the module, which a write must not.
+#[cold]
+pub(crate) fn throw_refused_write(receiver: f64, key: f64) -> ! {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let receiver = scope.root_nanbox_f64(receiver);
+    let key = scope.root_nanbox_f64(key);
+    if crate::object::deferred_namespace::is_deferred(receiver.get_nanbox_f64()) {
+        let name = unsafe {
+            crate::object::object_ops::describe_value_for_type_error(key.get_nanbox_f64())
+        };
+        crate::collection_iter::throw_type_error(&format!(
+            "Cannot assign to property '{name}' of [object Deferred Module]"
+        ));
+    }
+    if crate::object::is_es_module_namespace(receiver.get_nanbox_f64()) {
+        let name = unsafe {
+            crate::object::object_ops::describe_value_for_type_error(key.get_nanbox_f64())
+        };
+        crate::collection_iter::throw_type_error(&format!(
+            "Cannot assign to property '{name}' of [object Module]"
+        ));
+    }
+    if let Some(holder) = getter_only_holder(receiver.get_nanbox_f64(), key.get_nanbox_f64()) {
+        throw_getter_only_of(holder, key.get_nanbox_f64());
+    }
+    let is_new = crate::proxy_hooks::proxy_is_proxy(receiver.get_nanbox_f64()) == 0
+        && crate::value::js_is_truthy(crate::object::js_object_is_extensible(
+            receiver.get_nanbox_f64(),
+        )) == 0
+        && crate::object::js_object_get_own_property_descriptor(
+            receiver.get_nanbox_f64(),
+            key.get_nanbox_f64(),
+        )
+        .to_bits()
+            == crate::value::TAG_UNDEFINED;
+    let name =
+        unsafe { crate::object::object_ops::describe_value_for_type_error(key.get_nanbox_f64()) };
+    if !is_new && let Some(noun) = object_display_name(receiver.get_nanbox_f64()) {
+        crate::collection_iter::throw_type_error(&format!(
+            "Cannot assign to read only property '{name}' of object '{noun}'"
+        ));
+    }
+    throw_immutable_write(u32::from(is_new), &name)
+}
+
+/// The TypeError of a strict write of `key` to `receiver` that an accessor
+/// without a setter refused.
+#[cold]
+pub(crate) fn throw_getter_only(receiver: f64, key: &str) -> ! {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let receiver = scope.root_nanbox_f64(receiver);
+    let key = js_string_from_bytes(key.as_ptr(), key.len() as u32);
+    let key = scope.root_nanbox_f64(crate::value::js_nanbox_string(key as i64));
+    let holder = getter_only_holder(receiver.get_nanbox_f64(), key.get_nanbox_f64())
+        .unwrap_or_else(|| receiver.get_nanbox_f64());
+    throw_getter_only_of(holder, key.get_nanbox_f64())
+}
+
+/// The object of `receiver`'s chain that holds `key`, when it holds it as an
+/// accessor without a setter. No user code runs: a Proxy ends the walk.
+#[cold]
+fn getter_only_holder(receiver: f64, key: f64) -> Option<f64> {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let cur = scope.root_nanbox_f64(receiver);
+    let key = scope.root_nanbox_f64(key);
+    for _ in 0..1000 {
+        if crate::proxy_hooks::proxy_is_proxy(cur.get_nanbox_f64()) != 0
+            || !crate::JSValue::from_bits(cur.get_nanbox_f64().to_bits()).is_pointer()
+        {
+            return None;
+        }
+        let own = crate::object::js_object_get_own_property_descriptor(
+            cur.get_nanbox_f64(),
+            key.get_nanbox_f64(),
+        );
+        if own.to_bits() != crate::value::TAG_UNDEFINED {
+            let own = scope.root_nanbox_f64(own);
+            let field = |name: &[u8]| {
+                unsafe {
+                    crate::value::js_get_property(
+                        own.get_nanbox_f64(),
+                        name.as_ptr() as i64,
+                        name.len() as i64,
+                    )
+                }
+                .to_bits()
+            };
+            return (field(b"get") != crate::value::TAG_UNDEFINED
+                && field(b"set") == crate::value::TAG_UNDEFINED)
+                .then(|| cur.get_nanbox_f64());
+        }
+        cur.set_nanbox_f64(crate::object::js_object_get_prototype_of(
+            cur.get_nanbox_f64(),
+        ));
+    }
+    None
+}
+
+#[cold]
+fn throw_getter_only_of(holder: f64, key: f64) -> ! {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let holder = scope.root_nanbox_f64(holder);
+    let name = unsafe { crate::object::object_ops::describe_value_for_type_error(key) };
+    let noun = accessor_holder_name(holder.get_nanbox_f64());
+    crate::collection_iter::throw_type_error(&format!(
+        "Cannot set property {name} of {noun} which has only a getter"
+    ))
+}
+
+/// The holder of an accessor as V8 names it: a function by its source text, an
+/// Array as `[object Array]`, any other object by [`object_display_name`].
+#[cold]
+fn accessor_holder_name(holder: f64) -> String {
+    if let Some(text) = crate::object::class_object_source_text(holder) {
+        return shortened_source(text);
+    }
+    let addr = crate::value::js_nanbox_get_pointer(holder) as usize;
+    if crate::closure::is_closure_ptr(addr) {
+        return shortened_source(crate::node_vm::function_source_for_closure(addr));
+    }
+    if crate::value::js_is_truthy(crate::array::js_array_is_array(holder)) != 0 {
+        return "[object Array]".to_string();
+    }
+    object_display_name(holder).unwrap_or_else(|| "#<Object>".to_string())
+}
+
+/// V8 keeps the first 111 and the last 2 units of a text over 128.
+fn shortened_source(text: String) -> String {
+    let count = text.chars().count();
+    if count <= 128 {
+        return text;
+    }
+    let head: String = text.chars().take(111).collect();
+    let tail: String = text.chars().skip(count - 2).collect();
+    format!("{head}...<omitted>...{tail}")
+}
+
+/// An ordinary object as Node names it: `#<Account>` by its class or the
+/// constructor it inherits, else, or with a `toString` of its own,
+/// `[object Tag]`; `None` for every other value. No user code runs.
+#[cold]
+pub(crate) fn object_display_name(receiver: f64) -> Option<String> {
+    use crate::object::property_ops::put_value::{
+        class_instance_display_name, data_to_string_tag, has_default_to_string,
+        inherited_constructor_name,
+    };
+    let value = crate::JSValue::from_bits(receiver.to_bits());
+    // SAFETY: the checked reader takes any word.
+    let is_object = value.is_pointer()
+        && unsafe {
+            crate::value::addr_class::try_read_gc_header(value.as_pointer::<u8>() as usize)
+        }
+        .is_some_and(|header| crate::gc_type_is_object!(header.obj_type));
+    if !is_object {
+        return None;
+    }
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let receiver = scope.root_nanbox_f64(receiver);
+    let name = has_default_to_string(receiver.get_nanbox_f64())
+        .then(|| {
+            class_instance_display_name(receiver.get_nanbox_f64())
+                .or_else(|| inherited_constructor_name(receiver.get_nanbox_f64()))
+        })
+        .flatten();
+    Some(match name {
+        Some(name) => format!("#<{name}>"),
+        None => {
+            let tag = data_to_string_tag(receiver.get_nanbox_f64());
+            format!("[object {}]", tag.as_deref().unwrap_or("Object"))
+        }
+    })
+}
+
+/// A strict write to read-only data property `key` of `obj`, which is named by
+/// [`object_display_name`].
 ///
 /// # Safety
 /// `obj` is a live ordinary object.
 pub(crate) unsafe fn throw_frozen_write(obj: *const crate::ObjectHeader, key: &str) -> ! {
-    let class_id = crate::object::js_object_get_class_id(obj);
-    if class_id != 0 {
-        if let Some(class_name) = crate::object::class_name_for_id(class_id) {
-            crate::collection_iter::throw_type_error(&format!(
-                "Cannot assign to read only property '{key}' of object '#<{class_name}>'"
-            ));
-        }
-    }
-    // A function-constructed instance has no class id; node names it by its
-    // constructor (`'#<H>'` for `new H()`), read through the prototype link.
-    if let Some(name) = constructor_display_name(obj) {
+    let receiver = crate::value::js_nanbox_pointer(obj as i64);
+    if let Some(noun) = object_display_name(receiver) {
         crate::collection_iter::throw_type_error(&format!(
-            "Cannot assign to read only property '{key}' of object '#<{name}>'"
+            "Cannot assign to read only property '{key}' of object '{noun}'"
         ));
     }
     throw_immutable_write(0, key)
-}
-
-/// The name of the constructor `obj` inherits (`obj.__proto__.constructor.name`)
-/// when it is a user function with a non-empty name other than `Object`;
-/// `None` otherwise. Only called on a throw.
-///
-/// # Safety
-/// `obj` is a live ordinary object.
-#[cold]
-unsafe fn constructor_display_name(obj: *const crate::ObjectHeader) -> Option<String> {
-    let receiver = crate::value::js_nanbox_pointer(obj as i64);
-    let proto = crate::object::js_object_get_prototype_of(receiver);
-    let proto_bits = crate::JSValue::from_bits(proto.to_bits());
-    if !proto_bits.is_pointer() {
-        return None;
-    }
-    let get = |value: f64, name: &str| {
-        crate::value::js_get_property(value, name.as_ptr() as i64, name.len() as i64)
-    };
-    let ctor = get(proto, "constructor");
-    if !crate::JSValue::from_bits(ctor.to_bits()).is_pointer() {
-        return None;
-    }
-    let name = get(ctor, "name");
-    let name_value = crate::JSValue::from_bits(name.to_bits());
-    if !name_value.is_any_string() {
-        return None;
-    }
-    let mut sso = [0u8; crate::value::SHORT_STRING_MAX_LEN];
-    let bytes = crate::string::js_string_key_bytes(name_value, &mut sso)?;
-    let text = std::str::from_utf8(bytes).ok()?;
-    (!text.is_empty() && text != "Object").then(|| text.to_string())
 }
 
 // #2836/#2838/#2904: keep the codegen-emitted error FFIs alive through the
@@ -2052,12 +2258,13 @@ mod stack_frames;
 #[cfg(unix)]
 pub(crate) use stack_frames::native_stack;
 pub(crate) use stack_frames::{
-    capture_frames_payload, capture_ips, describe_chain, frames_payload_to_lines, join_stack,
-    materialize_error_stack, MAX_CAPTURED_FRAMES,
+    MAX_CAPTURED_FRAMES, capture_frames_payload, capture_ips, describe_chain,
+    frames_payload_to_lines, join_stack, materialize_error_stack,
 };
 
 #[path = "error_subclass_stack.rs"]
 mod subclass_stack;
+pub(crate) use subclass_stack::has_captured_subclass_stack;
 pub use subclass_stack::js_error_subclass_capture_stack;
 #[cfg(feature = "native-host-objects")]
 pub(crate) use {

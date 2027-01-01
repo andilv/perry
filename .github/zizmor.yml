@@ -21,7 +21,6 @@ rules:
         # digest-pin these in a follow-up sweep, then delete the lines.
         dtolnay/rust-toolchain: ref-pin
         Swatinem/rust-cache: ref-pin
-        mozilla-actions/sccache-action: ref-pin
         taiki-e/install-action: ref-pin
         oven-sh/setup-bun: ref-pin
         ilammy/msvc-dev-cmd: ref-pin
@@ -47,7 +46,11 @@ rules:
 
   dangerous-triggers:
     ignore:
-      # The only workflow_run listener is Maintenance. Its observer caller runs
+      # Two workflow_run listeners. release-retry.yml runs only main's copy of
+      # its script, for scheduled release runs of this repository, and passes
+      # nothing but the run id.
+      - release-retry.yml
+      # Maintenance: its observer caller runs
       # only for the five allowlisted upstream names after route validation,
       # and the child fetches trusted main instead of upstream code/artifacts.
       # Keep this exception scoped to that one observer entrypoint.

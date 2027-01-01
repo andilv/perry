@@ -17,8 +17,8 @@
 
 use super::*;
 
-use crate::object::{js_object_alloc, js_object_get_field, js_object_set_field, ObjectHeader};
-use crate::value::{js_nanbox_get_pointer, js_nanbox_pointer, JSValue, TAG_UNDEFINED};
+use crate::object::{ObjectHeader, js_object_alloc, js_object_get_field, js_object_set_field};
+use crate::value::{JSValue, TAG_UNDEFINED, js_nanbox_get_pointer, js_nanbox_pointer};
 
 /// Class id reserved for Buffer iterators. Sits adjacent to
 /// `BUFFER_TYPE_ID` (0xFFFF0004) in the 0xFFFF prefix reserved for
@@ -32,12 +32,7 @@ const KIND_KEYS: i32 = 1;
 const KIND_ENTRIES: i32 = 2;
 
 fn unbox_buffer_ptr(value: f64) -> *mut BufferHeader {
-    let bits = value.to_bits();
-    let addr = if bits >> 48 >= 0x7FF8 {
-        bits & 0x0000_FFFF_FFFF_FFFF
-    } else {
-        bits
-    };
+    let addr = crate::value::addr_class::word_payload_addr(value.to_bits());
     if addr < 0x1000 {
         return std::ptr::null_mut();
     }
@@ -96,7 +91,7 @@ pub extern "C" fn js_buffer_entries(buf_f64: f64) -> f64 {
 /// arrives as a NaN-boxed JSValue; `done` is a JS boolean.
 // #7564: was a local five-allocation copy with unrooted intermediates.
 use crate::iter_result::{
-    emit_iter_result, make_iter_result, IterResultOrder, IterResultTarget, IteratorStep,
+    IterResultOrder, IterResultTarget, IteratorStep, emit_iter_result, make_iter_result,
 };
 
 unsafe fn make_pair_array(idx: u32, byte: u8) -> f64 {
@@ -113,7 +108,7 @@ unsafe fn make_pair_array(idx: u32, byte: u8) -> f64 {
 
 /// Dispatch `.next()` / `[Symbol.iterator]()` on a Buffer iterator
 /// object. Routed from `js_native_call_method`'s class-id check.
-pub unsafe fn dispatch_buffer_iterator_method(
+pub(crate) unsafe fn dispatch_buffer_iterator_method(
     iter_obj: *mut ObjectHeader,
     method_name: &str,
 ) -> f64 {
@@ -147,13 +142,13 @@ unsafe fn dispatch_buffer_iterator_method_inner(
         "next" => {
             // #9019: an own `next` assigned onto the iterator instance wins
             // over the builtin advance, exactly as on the Map/Set path.
-            if honor_override {
-                if let Some(result) = crate::object::call_overridden_iterator_next(
+            if honor_override
+                && let Some(result) = crate::object::call_overridden_iterator_next(
                     iter_obj(),
                     crate::array::ARRAY_ITERATOR_CLASS_ID,
-                ) {
-                    return result;
-                }
+                )
+            {
+                return result;
             }
             // Field 0: backing buffer pointer (NaN-boxed).
             let backing_field = js_object_get_field(iter_obj(), 0);

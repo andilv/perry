@@ -6,7 +6,7 @@
 //! takes today's full sequence. No arm marks the string held: a store never
 //! does (the compiled read of an append target does).
 
-use crate::testing::{past_stack_guard, NATIVE_TARGETS};
+use crate::testing::{NATIVE_TARGETS, past_stack_guard};
 use perry_hir::types::Type;
 use perry_hir::{Expr, Function, Module as HirModule, Stmt};
 
@@ -62,16 +62,16 @@ fn blocks_named(ir: &str, prefix: &str) -> Vec<String> {
     let mut blocks = Vec::new();
     let mut current: Option<Vec<&str>> = None;
     for line in ir.lines() {
-        if let Some(label) = line.strip_suffix(':') {
-            if !label.starts_with(char::is_whitespace) {
-                if let Some(done) = current.take() {
-                    blocks.push(done.join("\n"));
-                }
-                if label.starts_with(prefix) {
-                    current = Some(Vec::new());
-                }
-                continue;
+        if let Some(label) = line.strip_suffix(':')
+            && !label.starts_with(char::is_whitespace)
+        {
+            if let Some(done) = current.take() {
+                blocks.push(done.join("\n"));
             }
+            if label.starts_with(prefix) {
+                current = Some(Vec::new());
+            }
+            continue;
         }
         if let Some(body) = current.as_mut() {
             body.push(line);
@@ -136,13 +136,19 @@ fn one_header_test_and_no_note_calls(ir: &str) {
     assert_eq!(ir.matches(", 40960").count(), 1, "{ir}");
     // The admitted value goes straight to the join.
     admission_branch(ir);
-    // The slow arm is today's exact sequence.
-    let slow = block(ir, "apush.pointer_layout.bookkeeping");
-    for call in NOTE_CALLS {
+    // The slow arms make both calls: the kind note before the barrier, the
+    // layout note after it.
+    for (arm, call) in [
+        "apush.pointer_layout.bookkeeping",
+        "apush.pointer_layout.kind.",
+    ]
+    .into_iter()
+    .zip(NOTE_CALLS)
+    {
+        let slow = block(ir, arm);
         assert!(slow.contains(call), "slow arm must keep {call}:\n{slow}");
     }
-    // The barrier is untouched: still gated on the parent's header after the
-    // bookkeeping blocks.
+    // The barrier stays gated on the parent's header, between the two.
     assert!(
         ir.contains("apush.barrier."),
         "write barrier arm missing:\n{ir}"

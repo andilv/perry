@@ -19,8 +19,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[path = "support/gc_verify.rs"]
-mod gc_verify;
+#[path = "support/gc_stress.rs"]
+mod gc_stress;
 
 fn perry_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_perry"))
@@ -46,7 +46,6 @@ fn compile(dir: &Path, source: &str, constfn: Option<&str>) -> (PathBuf, String)
     let mut cmd = Command::new(perry_bin());
     clean(&mut cmd)
         .current_dir(dir)
-        .envs(gc_verify::COMPILE_ENV)
         .env("PERRY_NO_CACHE", "1")
         .env("PERRY_SAVE_LL", &ll_dir);
     if let Some(value) = constfn {
@@ -77,14 +76,14 @@ fn run(exe: &Path, envs: &[(&str, &str)]) -> (String, String) {
         cmd.env(k, v);
     }
     // A run that asks for the verifier must show it ran.
-    let verified = envs.contains(&gc_verify::COMPILE_ENV[0]);
+    let verified = envs.contains(&gc_stress::ENV[0]);
     if verified {
-        cmd.envs(gc_verify::RUN_ENV);
+        cmd.envs(gc_stress::ENV);
     }
     let out = cmd.output().expect("run");
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     if verified {
-        gc_verify::assert_verified(&stderr, &format!("{envs:?}"));
+        gc_stress::assert_ran(&stderr, &format!("{envs:?}"));
     }
     assert!(
         out.status.success(),
@@ -210,8 +209,8 @@ fn completed_shapes_call_their_body_and_every_mutation_is_seen() {
     let (exe, ll) = compile(dir.path(), MUTATIONS, None);
     let calls = static_hit_calls(&ll);
     assert!(
-        calls.len() >= 3,
-        "lit, factory and `this` sites must each get a static lane: {calls:?}"
+        calls.len() >= 2,
+        "the shorthand and the `this` site must each get a static lane: {calls:?}"
     );
     for call in &calls {
         assert!(
@@ -222,14 +221,7 @@ fn completed_shapes_call_their_body_and_every_mutation_is_seen() {
     }
     let (out, stderr) = run(&exe, &[]);
     assert_eq!(out, MUTATIONS_NODE, "{stderr}");
-    let (moved, stderr) = run(
-        &exe,
-        &[
-            ("PERRY_GC_FORCE_EVACUATE", "1"),
-            ("PERRY_GC_VERIFY_EVACUATION", "1"),
-            ("PERRY_GC_POISON_FROMSPACE", "1"),
-        ],
-    );
+    let (moved, stderr) = run(&exe, &[gc_stress::STRESS, gc_stress::POISON]);
     assert_eq!(moved, MUTATIONS_NODE, "{stderr}");
 
     let off_dir = tempfile::tempdir().unwrap();
@@ -330,21 +322,24 @@ console.log(run(10));
 /// A worker builds its own literals: the static lane's compare and body are
 /// valid in every agent, and a reassignment inside the worker is seen there.
 ///
-/// The value stored into `o.m` is one the facts cannot name a body for. Were
-/// it a closure literal, the facts would prove that `m` holds exactly the two
-/// bodies, and the site would be the proven field call
-/// (`proven_call::try_lower_proven_field_call`, tested in `proven_calls.rs`),
-/// which runs before the method site and needs no lane.
+/// The member is deleted before it is stored again. Without the delete, the
+/// facts would prove that `step` holds exactly the two bodies, and the site
+/// would be the proven field call (`proven_call::try_lower_proven_field_call`,
+/// tested in `proven_calls.rs`), which runs before the method site and needs
+/// no lane.
 #[test]
 fn static_lanes_are_valid_in_a_worker_and_see_its_reassignment() {
     let dir = tempfile::tempdir().unwrap();
     let source = r#"import { spawn } from "perry/thread";
 function drive(n: number): number {
-  const o: any = { a: 2, m(x: number) { return this.a * x; } };
+  const o: any = { a: 3, step(x: number) { return x + 1; } };
   let h = 0;
   for (let k = 0; k < n; k++) {
-    if (k === 500) o.m = (globalThis as any).noSuch ?? ((x: number) => x + 1);
-    h += o.m(k);
+    if (k === 70) {
+      delete o.step;
+      o.step = (x: number) => x * 1000;
+    }
+    h += o.step(k);
   }
   return h;
 }
@@ -361,15 +356,9 @@ main();
         !static_hit_calls(&ll).is_empty(),
         "drive's site must have a static lane"
     );
-    for envs in [
-        &[][..],
-        &[
-            ("PERRY_GC_FORCE_EVACUATE", "1"),
-            ("PERRY_GC_VERIFY_EVACUATION", "1"),
-        ][..],
-    ] {
+    for envs in [&[][..], &[gc_stress::STRESS, gc_stress::POISON][..]] {
         let (out, stderr) = run(&exe, envs);
-        assert_eq!(out, "624750 624750 624750", "{envs:?}\n{stderr}");
+        assert_eq!(out, "497087485 497087485 497087485", "{envs:?}\n{stderr}");
     }
 }
 
@@ -472,14 +461,7 @@ fn object_create_values_call_the_prototype_body_directly_and_a_wrong_candidate_m
             "{name}: the candidate dispatch must be a direct call"
         );
     }
-    for envs in [
-        &[][..],
-        &[
-            ("PERRY_GC_FORCE_EVACUATE", "1"),
-            ("PERRY_GC_VERIFY_EVACUATION", "1"),
-            ("PERRY_GC_POISON_FROMSPACE", "1"),
-        ][..],
-    ] {
+    for envs in [&[][..], &[gc_stress::STRESS, gc_stress::POISON][..]] {
         let (out, stderr) = run(&exe, envs);
         assert_eq!(out, OBJECT_CREATE_NODE, "{envs:?}\n{stderr}");
     }

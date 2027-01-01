@@ -21,6 +21,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 if [[ "${1:-}" == "--cargo-profile" ]]; then
   profile="${2:?usage: sidecars.sh --cargo-profile <profile>}"
   target_dir="${CARGO_TARGET_DIR:-$ROOT/target}"
+  # `C:\target`, or `\\?\C:\target` of a canonical path.
+  [[ "$target_dir" != [A-Za-z]:* && "$target_dir" != \\\\* ]] || target_dir="$(cygpath -u "$target_dir")"
   [[ "$target_dir" = /* ]] || target_dir="$ROOT/$target_dir"
   dir="$target_dir/$profile"
 else
@@ -42,7 +44,15 @@ gc_effects() {
     cargo run --quiet --release -p perry-gc-effects -- "$@"
   fi
 }
-gc_effects sidecars "$dir"
+sidecars=""
+if [[ -n "${GC_EFFECTS_PARALLEL:-}" ]]; then
+  # Not for release, prod or dist: there this step rewrites the archive that
+  # the next one reads.
+  gc_effects sidecars "$dir" &
+  sidecars=$!
+else
+  gc_effects sidecars "$dir"
+fi
 # R-HELD (ii): every realm body that can run a dispatch helper declares the
 # call (`perry-gc-effects held`), checked on the runtime archive just built
 # against the realm manifest of the same build. A missing declaration fails
@@ -59,3 +69,4 @@ if [[ -n "$archive" ]]; then
   fi
   gc_effects held --manifest "$manifest" --archive "$archive" | grep -E "^(held-|FAIL|    path)" >&2
 fi
+[[ -z "$sidecars" ]] || wait "$sidecars"

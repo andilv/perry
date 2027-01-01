@@ -80,7 +80,7 @@ wasm-image-selftest = []
 # wasm32-wasip1 only (a no-op elsewhere): hand freed linear-memory pages back
 # to the host through the opt-in `perry_host.discard_pages` import. Enables the
 # allocator wrapper in `wasm_discard.rs` and its call sites. Only the wasip1
-# runtime build turns it on (`scripts/wasi_build_runtime.py`); the WASIp2
+# runtime build turns it on (`scripts/wasi/wasi_build_runtime.py`); the WASIp2
 # archive has none of that code.
 wasm-discard = []
 
@@ -90,7 +90,7 @@ wasm-discard = []
 # actually needs (see optimized_libs.rs), so the heavy subsystems below
 # (regex engine, Temporal, URL/IDNA, normalize, segmenter) are *opt-in per
 # app* and absent from binaries that never use them.
-default = ["full", "regex-engine", "temporal", "url-engine", "intl-namespace", "intl-datetime", "intl-display-names", "diagnostics", "bun-cli-utils", "dyn-eval", "keepalive-anchors", "alloc-mimalloc", "gc-instruments", "hot-diag"]
+default = ["full", "regex-engine", "temporal", "url-engine", "intl-namespace", "intl-datetime", "intl-display-names", "intl-collation", "diagnostics", "bun-cli-utils", "dyn-eval", "keepalive-anchors", "alloc-mimalloc", "gc-instruments", "hot-diag"]
 # Compile the ~490 `#[used]` keep-alive anchor statics (`KEEP_*`, `keep!`,
 # `K*`/`G*` fn-pointer statics) that pin codegen-facing `#[unsafe(no_mangle)]` entry
 # points so they survive into the staticlib archive. Without these anchors,
@@ -113,28 +113,30 @@ keepalive-anchors = []
 # Route every Rust heap allocation through mimalloc (#62) — ~3-5× faster
 # per-alloc than macOS `malloc` on hot paths, at ~140 KB of binary. In
 # `default` (and force-added by the auto-optimize rebuild) so behavior is
-# unchanged everywhere; a size-optimized rebuild (`PERRY_SIZE_OPT=z|s`)
+# unchanged everywhere; a size-optimized rebuild
 # leaves it off and falls back to the system allocator. The #6882 VM-tag
 # retag rides the same gate (it only exists to label mimalloc's mappings).
 alloc-mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 
 # GC diagnostic instruments (binary size): the heap census (`PERRY_GC_CENSUS`),
-# the from-space quarantine (`PERRY_GC_PROTECT_FROMSPACE`), the seeded
-# collection schedule (`PERRY_GC_SCHEDULE_SEED`), the from-space scan
-# (`PERRY_GC_FROMSPACE_SCAN`), allocation-site sampling
-# (`PERRY_ALLOC_SITE_SAMPLE`), and the mark / page-classifier verifiers
-# (`PERRY_GC_VERIFY_MARK`, `PERRY_GC_VERIFY_CLASSIFIER`, #10572). ~210 KB that
+# the seeded collection schedule (`PERRY_GC_SCHEDULE_SEED`), allocation-site sampling
+# (`PERRY_ALLOC_SITE_SAMPLE`), and the mark verifier
+# (`PERRY_GC_VERIFY_MARK`, #10572). ~210 KB that
 # no shipped program needs. (`PERRY_GC_VERIFY_EVACUATION` is NOT here: CI
 # harnesses set it at run time on binaries compiled without it.) In
 # `default`, but the code only compiles when `build.rs` turns the
-# `perry_gc_instruments` cfg on: in debug-profile builds (`cargo test`) and in
+# `perry_gc_instruments` cfg on: in `--profile dev` builds and in
 # the instrumented prebuilt variant (`PERRY_RUNTIME_INSTRUMENTS=1`,
-# `scripts/build_instr_runtime.sh`), which perry links instead of the default
+# `scripts/build/instr_runtime.sh`), which perry links instead of the default
 # archives when one of those knobs (or `PERRY_GC_INSTRUMENTS=1`) is set at
 # compile time. A binary built without it ABORTS at startup when one of the
 # knobs is set at run time — an instrument that silently did nothing would
 # turn every gate that relies on it green (CLAUDE.md "gate unable to fail").
 gc-instruments = []
+# The collections of `gc::testing::rooted_only`, which read no stack word: the
+# runtime lists its live handles for them, a cost no shipped build may carry.
+# For test crates. Enable ONLY from [dev-dependencies].
+gc-test-hooks = []
 # wpfacts contract build (`PERRY_CHECK_CONTRACTS=1` at compile time): check
 # every dynamic operation against the program's `.perry_facts` claims and
 # abort on a contradiction. Never in `default`; release binaries carry none.
@@ -160,6 +162,11 @@ hot-diag = []
 # build. Enable it to attribute native-heap bytes to call sites; see the
 # module docs.
 alloc-census = []
+# `PHEAP_AUDIT` (`pheap::audit`): after each mark, does a word on the Rust heap
+# or in a static name a heap object that is about to be freed? OFF by default,
+# never in a shipping build: it replaces the `#[global_allocator]` with one
+# that lists every block and its allocation chain. x86-64 Linux with glibc.
+pheap-audit = []
 # DIAGNOSTIC ONLY — never in `default`, never in a shipping build.
 #
 # Builds mimalloc in secure + debug mode to hunt heap corruption that is
@@ -206,7 +213,7 @@ bun-cli-utils = [
 # compiled, in every archive. This feature does NOT gate `hot_diag`, which is
 # `hot-diag`'s. The same cfg holds the print/trace/verify-only run-time knobs
 # (PERRY_REJECTION_DIAG, PERRY_MT_PROFILE, PERRY_FAMILY_DIAG, PERRY_EH_TRACE,
-# ...; list in docs/src/cli/debugging.md): a release archive never reads them,
+# ...; list in docs/src/contributing/environment-variables.md): a release archive never reads them,
 # so their reports, strings and std's backtrace printer are not linked.
 diagnostics = []
 # Perex is the single compiler and matcher for user regular expressions.
@@ -248,8 +255,10 @@ url-engine = ["dep:url", "dep:idna"]
 # compiler enables it on any `Intl`/locale-formatting token, erring toward
 # enabling (same over-approximation contract as `temporal`).
 intl-namespace = ["dep:icu_decimal", "dep:icu_provider"]
-# CLDR-accurate Intl.DateTimeFormat / toLocaleString date-time patterns and a
-# compiled IANA database for explicit named `timeZone` options.
+# The CLDR sorting rules of every language, for `localeCompare` and
+# `Intl.Collator`, reached only through the slot
+# `js_runtime_install_intl_collation` fills. The compiler installs it on any
+# use of the two names, so other programs link none of it.
 intl-collation = ["dep:perry-intl-data", "perry-intl-data/collation", "dep:icu_provider", "dep:icu_collator", "dep:icu_normalizer"]
 # The CLDR and ICU4X name tables `Intl.DisplayNames.prototype.of` reads,
 # reached only through the slot `js_runtime_install_intl_display_names` fills.
@@ -257,6 +266,8 @@ intl-collation = ["dep:perry-intl-data", "perry-intl-data/collation", "dep:icu_p
 # link none of it (sizes: docs/src/contributing/architecture.md).
 intl-display-names = ["dep:perry-intl-data", "perry-intl-data/display-names", "dep:icu_provider", "dep:icu_experimental", "dep:tinystr", "dep:potential_utf"]
 intl-full-data = ["dep:perry-intl-data", "perry-intl-data/full", "intl-display-names", "intl-namespace", "intl-datetime", "icu_decimal/unstable", "dep:icu_list", "dep:icu_experimental", "dep:icu_properties", "dep:tinystr", "dep:potential_utf", "dep:icu_plurals", "dep:fixed_decimal"]
+# CLDR-accurate Intl.DateTimeFormat / toLocaleString date-time patterns and a
+# compiled IANA database for explicit named `timeZone` options.
 intl-datetime = ["dep:icu_datetime", "dep:icu_time", "dep:icu_calendar", "dep:timezone_provider", "dep:writeable", "dep:perry-intl-data", "perry-intl-data/intervals"]
 # `full` only opt-ins the small Node-API helpers (os.hostname / os.homedir).
 # `postgres`, `redis`, `whoami` were previously listed here but were either
@@ -264,7 +275,7 @@ intl-datetime = ["dep:icu_datetime", "dep:icu_time", "dep:icu_calendar", "dep:ti
 # whose `js_redis_*` symbols nothing in codegen ever resolved (perry-stdlib's
 # ioredis.rs is the live Redis path). Removing them drops ~1.5+ MB from every
 # Perry binary that links libperry_runtime.a.
-full = ["dep:hostname", "dep:dirs"]
+full = ["dep:dirs"]
 # Exclude perry-runtime's no-op `stdlib_stubs` module (js_stdlib_init_dispatch,
 # js_stdlib_process_pending, the fetch/ws/readline no-ops). Enabled by any crate
 # that BUNDLES perry-runtime into a staticlib AND is always co-linked with the
@@ -314,6 +325,7 @@ ohos-napi = []
 dyn-eval = ["dep:perry-parser", "dep:perry-diagnostics", "dep:swc_ecma_visit"]
 
 [dependencies]
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 # Replacement/search metadata stays inline until it outgrows the operation stack.
 smallvec = { version = "1.15", optional = true }
 num-bigint = "0.5.1"
@@ -325,15 +337,10 @@ perry-dispatch.workspace = true
 # The layout facts generated code bakes in (offsets, TLS slots), shared with
 # perry-codegen so the two cannot disagree.
 perry-abi.workspace = true
-# UI rules the web host shares with the native backends.
-perry-ui-model.workspace = true
 # Math.* as Node 26 computes it, and the C math names, so a native glibc
 # executable loads no libm.so.
 perry-math = { workspace = true, features = ["c-abi"] }
 libc.workspace = true
-# Owned single-phase unwinder (#7302 follow-up): decodes .eh_frame CFI for
-# the per-PC step cache. Read-only, no_std-capable subset.
-gimli = { version = "0.34", default-features = false, features = ["read"] }
 rand = "0.10"
 # Wide JSON objects hash untrusted property bytes once into their temporary
 # duplicate-key index. aHash keeps that index randomly keyed/DoS-resistant
@@ -352,7 +359,7 @@ ryu-js = "1.0.3"
 # public_imp: `string::provenance::is_utf8` calls the AVX2/SSE4.2 validators
 # directly instead of through simdutf8's runtime-selected function pointer.
 simdutf8 = { version = "0.1.5", features = ["public_imp"] }
-perry-base64.workspace = true
+perry-codec.workspace = true
 dirs = { workspace = true, optional = true }
 # #6559 `dyn-eval`: reuse the compiler's own SWC-based parser for runtime-
 # generated `new Function` bodies (no second parser). perry-parser depends
@@ -382,13 +389,16 @@ timezone_provider = { version = "0.2.6", default-features = false, features = ["
 serde.workspace = true
 serde_json.workspace = true
 # The Node-API host (#8523): addon manifest hashes.
-perry-hex.workspace = true
 sha2 = "0.11"
 # TLS client identity callbacks run from the external net archive, before the
 # stdlib TLS module is necessarily linked. Keep the legacy peer-certificate
 # object builder in the runtime so that callback path has no stdlib symbol
 # dependency (the DER parser is dead-stripped from programs that never use it).
-x509-cert = { version = "0.3", default-features = false }
+# `hazmat` only adds the `Raw` profile, which applies no RFC 5280 limits.
+x509-cert = { version = "0.3", default-features = false, features = ["hazmat"] }
+perry-x509.workspace = true
+# The object's SHA-1 `fingerprint`.
+sha1.workspace = true
 unicode-normalization = { version = "0.1" }
 # #4877: extended grapheme-cluster / word / sentence segmentation backing
 # Intl.Segmenter (the grapheme path is what string-width@7+/wrap-ansi@9+ use,
@@ -404,7 +414,7 @@ icu_locale_core = { version = "2" }
 # CLDR decimal grouping metadata (primary/secondary group widths and the
 # locale's minimum grouping threshold), shared by Intl.NumberFormat and
 # Number/BigInt.prototype.toLocaleString.
-perry-intl-data = { path = "../perry-intl-data", version = "0.5.1663", optional = true }
+perry-intl-data = { path = "../perry-intl-data", optional = true }
 icu_collator = { version = "2", default-features = false, features = ["compiled_data"], optional = true }
 icu_normalizer = { version = "~2.3", default-features = false, features = ["compiled_data"], optional = true }
 icu_list = { version = "2.3", default-features = false, features = ["compiled_data"], optional = true }
@@ -499,6 +509,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_SystemInformation",
 ] }
 
+[target.'cfg(not(windows))'.dependencies]
+# Owned single-phase unwinder (#7302 follow-up): decodes .eh_frame CFI for
+# the per-PC step cache. Read-only, no_std-capable subset.
+gimli = { version = "0.34", default-features = false, features = ["read"] }
+
 # #855: libc::mach_host_self is deprecated; the mach2 crate is the
 # upstream-recommended replacement. Pulled in only where we actually
 # call host_statistics64 (`js_os_freemem` on macOS / iOS). Need 0.6+
@@ -508,7 +523,7 @@ windows-sys = { version = "0.61", features = [
 # too, and gating the dependency more narrowly than the code silently drops
 # those targets into the no-section stub — i.e. a collector with no roots.
 [target.'cfg(target_vendor = "apple")'.dependencies]
-mach2 = "0.7"
+mach2 = "0.8"
 
 # build.rs auto-generates no-op `perry_ui_*` FFI stubs for the harmonyos
 # build (cfg(feature = "ohos-napi")) by reading the dispatch tables here.
@@ -520,6 +535,8 @@ perry-dispatch = { path = "../perry-dispatch" }
 # The stub list and the Node-API host export inventory, shared with the
 # compiler (which must not link this crate).
 perry-runtime-manifest = { path = "../perry-runtime-manifest" }
+# Reads the realm declarations in this crate's sources.
+perry-realm-gen = { path = "../perry-realm-gen" }
 # Build-time only: compiles the 20-line setjmp trampoline
 # (src/ffi/perry_sjlj.c) that the exception transport routes every
 # jmp_buf arm through — rustc cannot express `returns_twice` (#9305).
@@ -530,7 +547,7 @@ sha2 = "0.11"
 # Build-time only (does NOT ship in the runtime binary): generates the WHATWG
 # single-byte TextDecoder index tables so they are always spec-accurate. Only
 # the generated `[u16; 128]` arrays land in the binary. Already vetted in the
-# workspace lock (allsorts / lopdf depend on it).
+# workspace lock.
 encoding_rs = "0.8"
 
 # #9591: OS change notifications behind `fs.watch` / `fsPromises.watch`
@@ -542,7 +559,7 @@ encoding_rs = "0.8"
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 notify.workspace = true
 
-# turnloop P0 (docs/turnloop/p0-report.md): each native JS agent's event-loop
+# turnloop P0: each native JS agent's event-loop
 # wait driver (`event_pump/agent_loop.rs`). Native blocking hosts only; the web
 # and WASI targets keep their existing host integration until their backends
 # are wired per agent (P3/P4).
@@ -550,8 +567,6 @@ notify.workspace = true
 turnloop.workspace = true
 perry-component-io.workspace = true
 
-# `os.hostname()` under `full`. WASI has no hostname (the crate refuses the
-# target), so `js_os_hostname` answers "localhost" there (#11377).
 [target.'cfg(not(target_os = "wasi"))'.dependencies]
 # #4911/#8515: real node:dgram UDP sockets. socket2 creates sockets so reuse
 # and IPv6-only options are applied before bind; std::net::UdpSocket then drives
@@ -560,14 +575,13 @@ perry-component-io.workspace = true
 # Every user is `cfg(unix)`, `cfg(windows)` or `cfg(not(wasm32))`, and socket2
 # does not build for wasm32-wasip1.
 socket2 = { workspace = true, features = ["all"] }
-hostname = { version = "0.4", optional = true }
-
-[target.'cfg(target_family = "wasm")'.dependencies]
-# Constructor-based enumeration of relocated image records in linear memory.
-inventory = "=0.3.25"
 
 # The engine's custody and lease ABI uses 64-bit native pointers. The
 # renderer supplies the engine in production. Library tests link it here.
+[[example]]
+name = "pheap_wasm"
+required-features = ["wasm-image-selftest", "test-layout-descriptors"]
+
 [target.'cfg(all(not(target_family = "wasm"), target_pointer_width = "64"))'.dev-dependencies]
 perry-wasm-host-native = { path = "../perry-wasm-host-native" }
 
@@ -578,3 +592,4 @@ perry-wasm-host-native = { path = "../perry-wasm-host-native" }
 # `cfg(test)` covers only the library's own unit tests. The same mechanism
 # as every other crate whose tests link the runtime.
 perry-runtime = { path = ".", features = ["test-layout-descriptors"] }
+tempfile.workspace = true

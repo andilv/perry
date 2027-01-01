@@ -1,4 +1,4 @@
-use super::{lifecycle, scanner, InstallArgs};
+use super::{InstallArgs, lifecycle, scanner};
 use clap::Parser;
 use serde_json::json;
 use std::fs;
@@ -54,12 +54,14 @@ fn lifecycle_requires_explicit_approval_even_for_bundled_names() {
     expected.sort();
     assert_eq!(skipped, expected);
     for name in names {
-        assert!(!root
-            .path()
-            .join("node_modules")
-            .join(name)
-            .join("ran.txt")
-            .exists());
+        assert!(
+            !root
+                .path()
+                .join("node_modules")
+                .join(name)
+                .join("ran.txt")
+                .exists()
+        );
     }
 }
 
@@ -276,8 +278,7 @@ fn lifecycle_resolution_error_identifies_package_and_prior_progress() {
             "later-approved",
         ]),
     )
-    .err()
-    .expect("missing approved package must fail");
+    .expect_err("missing approved package must fail");
     let message = error.to_string();
     assert!(message.contains("later-approved@1.0.0"), "{message}");
     assert!(message.contains("completed: [first-approved]"), "{message}");
@@ -299,12 +300,14 @@ fn lifecycle_approval_uses_installed_identity_not_manifest_name() {
     assert!(summary.ran.is_empty());
     assert_eq!(summary.skipped.len(), 2);
     for name in ["approved-fixture", "untrusted-fixture"] {
-        assert!(!root
-            .path()
-            .join("node_modules")
-            .join(name)
-            .join("ran.txt")
-            .exists());
+        assert!(
+            !root
+                .path()
+                .join("node_modules")
+                .join(name)
+                .join("ran.txt")
+                .exists()
+        );
     }
 
     let summary = run(root.path(), &args(&["--run-scripts", "approved-fixture"]));
@@ -314,10 +317,12 @@ fn lifecycle_approval_uses_installed_identity_not_manifest_name() {
         fs::read_to_string(root.path().join("node_modules/approved-fixture/ran.txt")).unwrap(),
         "approved"
     );
-    assert!(!root
-        .path()
-        .join("node_modules/untrusted-fixture/ran.txt")
-        .exists());
+    assert!(
+        !root
+            .path()
+            .join("node_modules/untrusted-fixture/ran.txt")
+            .exists()
+    );
 }
 
 #[test]
@@ -361,12 +366,16 @@ fn scanner_checks_declared_names_but_overrides_use_installed_names() {
         if blocked {
             assert_eq!(report.findings.len(), 1);
             assert_eq!(report.findings[0].package, "legitimate-alias@1.0.0");
-            assert!(report.findings[0]
-                .message
-                .contains("--allow-risky legitimate-alias"));
-            assert!(report.findings[0]
-                .message
-                .contains("npmjs.com/package/expres"));
+            assert!(
+                report.findings[0]
+                    .message
+                    .contains("--allow-risky legitimate-alias")
+            );
+            assert!(
+                report.findings[0]
+                    .message
+                    .contains("npmjs.com/package/expres")
+            );
             let overridden = scanner::scan_packages(&packages, &[installed.into()], false);
             assert!(matches!(
                 overridden.verdict,
@@ -396,10 +405,12 @@ fn lifecycle_preserves_project_and_blanket_approvals() {
         fs::read_to_string(root.path().join("node_modules/@approved/alias/ran.txt")).unwrap(),
         "approved"
     );
-    assert!(!root
-        .path()
-        .join("node_modules/untrusted-fixture/ran.txt")
-        .exists());
+    assert!(
+        !root
+            .path()
+            .join("node_modules/untrusted-fixture/ran.txt")
+            .exists()
+    );
 
     let mut summary = run(root.path(), &args(&["--run-scripts-all"]));
     summary.ran.sort();

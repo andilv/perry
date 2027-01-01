@@ -53,6 +53,7 @@ pub extern "C" fn js_object_group_by(items_value: f64, callback: f64) -> f64 {
         }
         let mut str_index: HashMap<String, usize> = HashMap::new();
         let mut sym_index: HashMap<u64, usize> = HashMap::new();
+        let mut order_keep = crate::gc::RootedSlice::new();
         let mut order: Vec<GroupKey<'_>> = Vec::new();
         let mut groups: Vec<RootedValues<'_>> = Vec::new();
 
@@ -65,7 +66,9 @@ pub extern "C" fn js_object_group_by(items_value: f64, callback: f64) -> f64 {
                     None => {
                         let idx = groups.len();
                         sym_index.insert(symbol_id, idx);
-                        order.push(GroupKey::Sym(scope.root_nanbox_f64(keys.get(i))));
+                        order.push(GroupKey::Sym(
+                            scope.root_nanbox_f64(keys.get(i)).held(&mut order_keep),
+                        ));
                         groups.push(RootedValues::new(&scope));
                         idx
                     }
@@ -147,33 +150,34 @@ pub extern "C" fn js_map_group_by(items_value: f64, callback: f64) -> f64 {
         }
         let map_handle = scope.root_nanbox_f64(group_by_box_pointer(map as usize));
 
-        // Coalesce by SameValueZero. Collect groups in first-seen order, then
-        // materialize into the Map at the end so per-push array reallocation
-        // never invalidates a value stored inside the Map.
+        // Coalesce by SameValueZero through the result Map itself: until the
+        // arrays are made, a key's entry holds the number of its group, and
+        // replacing a value keeps the first-seen order.
+        let map_ptr = || {
+            crate::value::js_nanbox_get_pointer(map_handle.get_nanbox_f64())
+                as *mut crate::map::MapHeader
+        };
         let mut order = RootedValues::new(&scope);
         let mut groups: Vec<RootedValues<'_>> = Vec::new();
 
-        'outer: for i in 0..keys.len() {
-            for idx in 0..order.len() {
-                if crate::value::js_jsvalue_same_value_zero(order.get(idx), keys.get(i)) != 0 {
-                    groups[idx].push(items.get(i));
-                    continue 'outer;
-                }
+        for i in 0..keys.len() {
+            let known = crate::map::js_map_get(map_ptr(), keys.get(i));
+            if known.to_bits() != crate::value::TAG_UNDEFINED {
+                groups[known as usize].push(items.get(i));
+                continue;
             }
+            crate::map::js_map_set(map_ptr(), keys.get(i), groups.len() as f64);
             order.push(keys.get(i));
             let mut group = RootedValues::new(&scope);
             group.push(items.get(i));
             groups.push(group);
         }
 
-        for idx in 0..order.len() {
+        for (idx, group) in groups.iter().enumerate() {
             // `group_by_make_array` allocates, so read the Map and the key back
             // out of their roots afterwards, not before.
-            let arr_value =
-                group_by_box_pointer(group_by_make_array(&scope, &groups[idx]) as usize);
-            let map_ptr = crate::value::js_nanbox_get_pointer(map_handle.get_nanbox_f64())
-                as *mut crate::map::MapHeader;
-            crate::map::js_map_set(map_ptr, order.get(idx), arr_value);
+            let arr_value = group_by_box_pointer(group_by_make_array(&scope, group) as usize);
+            crate::map::js_map_set(map_ptr(), order.get(idx), arr_value);
         }
 
         map_handle.get_nanbox_f64()
@@ -244,17 +248,16 @@ unsafe fn group_by_key_string(key_val: f64) -> String {
 /// Shared grouping core for `Object.groupBy` / `Map.groupBy`.
 ///
 /// Validates `items` (nullish → TypeError) and `callback` (non-callable →
-/// TypeError), materializes `items` through the iterator protocol (so Sets,
-/// strings, and custom iterables all work), then calls
+/// TypeError), then steps `items` through the iterator protocol and calls
 /// `callback(value, index)` for each element. Returns the per-element keys and
 /// items as two parallel [`RootedValues`] — index `i` of each is one pair. The
 /// caller decides how to coalesce keys (ToPropertyKey for Object,
 /// SameValueZero for Map).
 ///
 /// #7949: the callback is user JS, so every iteration is a collection point.
-/// The materialized array, the closure, and every pair collected so far are
-/// rooted across it; the array and closure pointers are re-derived from their
-/// handles on each iteration rather than hoisted out of the loop.
+/// The source, the closure, and every pair collected so far are rooted across
+/// it; the pointers are re-derived from their handles on each iteration rather
+/// than hoisted out of the loop.
 unsafe fn group_by_collect<'scope>(
     scope: &'scope RuntimeHandleScope,
     items_value: f64,
@@ -268,43 +271,54 @@ unsafe fn group_by_collect<'scope>(
         msg.extend_from_slice(b" called on null or undefined");
         throw_group_by_type_error(&msg);
     }
-    if !group_by_value_is_callable(callback) {
-        throw_group_by_type_error(b"callback is not a function");
+    if !crate::proxy_hooks::proxy_wraps_callable(callback) {
+        let shown = crate::array::render_callback_plain(callback);
+        throw_group_by_type_error(format!("{shown} is not a function").as_bytes());
     }
 
     let callback_handle = scope.root_nanbox_f64(callback);
-    // Materialize any iterable into an Array via the iterator protocol. This
-    // can run a user iterator, so root the callback before it.
-    let array_handle = scope.root_nanbox_f64(crate::array::js_for_of_to_array(items_value));
-
-    let length = {
-        let raw = crate::value::js_nanbox_get_pointer(array_handle.get_nanbox_f64())
-            as *const ArrayHeader;
-        if raw.is_null() {
-            0
-        } else {
-            crate::array::js_array_length(raw) as usize
-        }
+    // ECMA-262 7.3.35 GroupBy: one step, one callback; a callback that throws
+    // closes the iterator.
+    use crate::collection_iter::{self as steps, ConstructorIter};
+    let source = steps::constructor_iter(items_value);
+    let (source, indexed) = match source {
+        ConstructorIter::Empty => steps::throw_not_iterable(items_value),
+        ConstructorIter::Array(array) => (scope.root_nanbox_f64(array), true),
+        ConstructorIter::Iterator(iter) => (scope.root_nanbox_f64(iter), false),
     };
+    let next = scope.root_nanbox_f64(if indexed {
+        f64::from_bits(crate::value::TAG_UNDEFINED)
+    } else {
+        steps::iterator_next_method(source.get_nanbox_f64())
+    });
 
-    let mut keys = RootedValues::with_capacity(scope, length);
-    let mut items = RootedValues::with_capacity(scope, length);
-    for i in 0..length {
-        let raw = crate::value::js_nanbox_get_pointer(array_handle.get_nanbox_f64())
-            as *const ArrayHeader;
-        // Root the item BEFORE the callback runs — `items.get(i)` below is the
-        // post-collection word, and the pair stays in sync because keys are
-        // pushed only after a successful call.
-        items.push(crate::array::js_array_get_f64(raw, i as u32));
-        let cb_ptr = crate::value::js_nanbox_get_pointer(callback_handle.get_nanbox_f64())
-            as *const crate::closure::ClosureHeader;
-        let key_val = crate::closure::js_closure_call2(
-            cb_ptr,
-            crate::closure::plain_call_receiver(),
-            items.get(i),
-            i as f64,
-        );
-        keys.push(key_val);
+    let mut keys = RootedValues::new(scope);
+    let mut items = RootedValues::new(scope);
+    loop {
+        let index = keys.len();
+        let item = if indexed {
+            steps::array_step_value(&source, index as u32)
+        } else {
+            steps::iterator_next_value(source.get_nanbox_f64(), next.get_nanbox_f64())
+        };
+        let Some(item) = item else {
+            break;
+        };
+        // Rooted before the callback runs: the pair stays in sync because keys
+        // are pushed only after a successful call.
+        items.push(item);
+        let key = steps::call_capturing_throw(|| {
+            crate::closure::call_value(
+                callback_handle.get_nanbox_f64(),
+                crate::closure::plain_call_receiver(),
+                &[items.get(index), index as f64],
+            )
+        });
+        match key {
+            Ok(key) => keys.push(key),
+            Err(thrown) if indexed => crate::exception::rethrow_caught(thrown),
+            Err(thrown) => steps::iterator_close_and_rethrow(source.get_nanbox_f64(), thrown),
+        }
     }
     (keys, items)
 }
@@ -334,12 +348,4 @@ unsafe fn group_by_make_array(
 fn throw_group_by_type_error(message: &[u8]) -> ! {
     let msg = crate::string::js_string_from_bytes(message.as_ptr(), message.len() as u32);
     crate::exception::throw_core(crate::error::CoreError::type_error(msg));
-}
-
-/// Returns true if `value` is a callable closure.
-unsafe fn group_by_value_is_callable(value: f64) -> bool {
-    let raw = crate::value::js_nanbox_get_pointer(value);
-    raw >= 0x10000
-        && !crate::closure::get_valid_func_ptr(raw as *const crate::closure::ClosureHeader)
-            .is_null()
 }

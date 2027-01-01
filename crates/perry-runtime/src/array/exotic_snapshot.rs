@@ -24,21 +24,33 @@ use super::*;
 /// result). Getters can run and collect: the receiver and the result are
 /// rooted, and the returned pointer is the result's address after the last
 /// collection point.
-#[cold]
-#[inline(never)]
 pub(super) unsafe fn exotic_snapshot(
     arr: *const ArrayHeader,
     keep_holes: bool,
 ) -> *mut ArrayHeader {
+    exotic_snapshot_to(arr, (*arr).length, keep_holes)
+}
+
+/// [`exotic_snapshot`] of the elements `[0, len)`: the length a method read
+/// before the conversion of an argument changed the receiver.
+///
+/// # Safety
+/// As for [`exotic_snapshot`].
+#[cold]
+#[inline(never)]
+pub(super) unsafe fn exotic_snapshot_to(
+    arr: *const ArrayHeader,
+    len: u32,
+    keep_holes: bool,
+) -> *mut ArrayHeader {
     let scope = crate::gc::RuntimeHandleScope::new();
     let source = scope.root_raw_mut_ptr(arr as *mut ArrayHeader);
-    let len = (*arr).length;
     let out = scope.root_raw_mut_ptr(js_array_alloc(len));
     {
         let out = out.with_mut_ptr::<ArrayHeader, _>(|out_ptr| out_ptr);
         if !keep_holes {
             // The fresh store is all holes; an absent index reads `undefined`.
-            let slots = array_elements_ptr(out as *const ArrayHeader) as *mut u64;
+            let slots = array_elements_ptr(out as *const ArrayHeader);
             for i in 0..len as usize {
                 // GC_STORE_AUDIT(POINTER_FREE): the immediate undefined tag into an unpublished array.
                 std::ptr::write(slots.add(i), crate::value::TAG_UNDEFINED);
@@ -136,6 +148,62 @@ pub(crate) unsafe fn array_for_each_own_element(
 /// As above, for every answer of `arr`.
 pub(crate) unsafe fn array_for_each_own_element_at(
     current: impl Fn() -> *const ArrayHeader,
+    visit: impl FnMut(u32, f64) -> bool,
+) {
+    array_for_each_own_element_with(
+        current,
+        |arr, key| super::named_props::array_named_property_get_by_name(arr, key),
+        visit,
+    )
+}
+
+/// [`array_for_each_own_element_at`] for a visit that asks each index for an
+/// accessor itself: no getter runs for the walk, and the value given for an
+/// index with an accessor means nothing.
+///
+/// # Safety
+/// As above.
+pub(crate) unsafe fn array_for_each_own_slot_at(
+    current: impl Fn() -> *const ArrayHeader,
+    visit: impl FnMut(u32, f64) -> bool,
+) {
+    array_for_each_own_element_with(
+        current,
+        |arr, key| {
+            if crate::object::get_accessor_descriptor(arr as usize, key).is_some() {
+                return Some(f64::from_bits(crate::value::TAG_UNDEFINED));
+            }
+            super::named_props::array_named_property_get_by_name(arr, key)
+        },
+        visit,
+    )
+}
+
+/// The own element at `index` of a plain Array; `None` for a hole, an absent
+/// index and an accessor. Runs no program code and does not collect.
+///
+/// # Safety
+/// `arr` is a live, forwarding-resolved plain Array.
+pub(crate) unsafe fn array_own_data_element(arr: *const ArrayHeader, index: u32) -> Option<f64> {
+    if index >= (*arr).length {
+        return None;
+    }
+    let is_accessor = super::array_has_element_accessors_resolved(arr)
+        && crate::object::get_accessor_descriptor(arr as usize, &index.to_string()).is_some();
+    if is_accessor {
+        return None;
+    }
+    let value = if index < (*arr).capacity {
+        f64::from_bits(*(array_elements_ptr(arr) as *const u64).add(index as usize))
+    } else {
+        super::named_props::array_named_property_get_by_name(arr, &index.to_string())?
+    };
+    (value.to_bits() != crate::value::TAG_HOLE).then_some(value)
+}
+
+unsafe fn array_for_each_own_element_with(
+    current: impl Fn() -> *const ArrayHeader,
+    far_value: impl Fn(*const ArrayHeader, &str) -> Option<f64>,
     mut visit: impl FnMut(u32, f64) -> bool,
 ) {
     let len = (*current()).length;
@@ -159,9 +227,7 @@ pub(crate) unsafe fn array_for_each_own_element_at(
         if far >= (*arr).length {
             return;
         }
-        let Some(value) =
-            super::named_props::array_named_property_get_by_name(arr, &far.to_string())
-        else {
+        let Some(value) = far_value(arr, &far.to_string()) else {
             continue;
         };
         if value.to_bits() != crate::value::TAG_HOLE && !visit(far, value) {

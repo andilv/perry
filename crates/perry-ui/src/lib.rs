@@ -1,4 +1,3 @@
-pub mod ad_banner;
 pub mod assets;
 pub mod binding;
 pub mod bottom_nav;
@@ -36,6 +35,7 @@ pub mod slots;
 pub mod sound_level;
 pub mod state;
 pub mod storage;
+pub mod style;
 pub mod styling_matrix;
 pub mod test_mode;
 pub mod toast;
@@ -47,14 +47,12 @@ pub mod webview;
 pub mod widget;
 pub mod window;
 
-use std::sync::Once;
-
 use perry_ffi::{
-    gc_register_standalone_mutable_root_scanner, GcRootVisitor, StandaloneRootScanner,
+    GcRootVisitor, StandaloneRootScanner, gc_register_standalone_mutable_root_scanner,
 };
 
-pub use keys::{KeyCode, KEY_TABLE};
-pub use perry_ui_model::{control_size::ControlSize, scroll_end};
+pub use keys::{KEY_TABLE, KeyCode};
+pub use perry_dispatch::ui_model::{control_size::ControlSize, scroll_end};
 pub use state::StateId;
 pub use widget::{WidgetHandle, WidgetKind};
 
@@ -63,16 +61,12 @@ pub fn empty_string() -> i64 {
     perry_ffi::alloc_string("").as_raw() as i64
 }
 
-static GC_REGISTERED: Once = Once::new();
-
 /// Register roots owned by the platform-independent UI dispatcher.
 ///
 /// Platform backends call this from their own GC registration path before
 /// they retain any user callback.
 pub fn ensure_gc_scanner_registered() {
-    GC_REGISTERED.call_once(|| {
-        gc_register_standalone_mutable_root_scanner::<UiRoots>();
-    });
+    gc_register_standalone_mutable_root_scanner::<UiRoots>();
 }
 
 /// Registered through the standalone path: `perry_ffi`'s shared registry sits in the archive

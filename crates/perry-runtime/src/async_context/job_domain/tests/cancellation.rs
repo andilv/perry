@@ -4,7 +4,6 @@ use super::*;
 fn cancelled_jobs_and_late_reactions_never_migrate_to_siblings_or_unowned_drains() {
     let _nursery = crate::gc::CopyingNurseryTestGuard::new(0);
     let _triggers = crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _evacuate = crate::gc::knob_overrides::ForcedEvacuationTestGuard::on();
     crate::gc::gc_init();
     let scope = RuntimeHandleScope::new();
     let log = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(
@@ -57,7 +56,10 @@ fn cancelled_jobs_and_late_reactions_never_migrate_to_siblings_or_unowned_drains
     b.take_ready();
     let before = pending.get_raw_mut_ptr::<crate::promise::Promise>();
     crate::gc::gc_collect_minor();
-    assert_ne!(before, pending.get_raw_mut_ptr());
+    assert!(
+        crate::gc::kept_in_place(before, pending.get_raw_mut_ptr::<crate::promise::Promise>()),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
     b.run(|| {
         crate::promise::js_promise_resolve(pending.get_raw_mut_ptr(), 1.0);
         assert!(
@@ -104,7 +106,7 @@ fn cancelled_deferred_destroy_notifications_are_removed_and_rejected_at_enqueue(
     crate::async_hooks::js_async_hook_enable(crate::value::js_nanbox_get_pointer(
         hook.get_nanbox_f64(),
     ));
-    let p = scope.root_raw_mut_ptr(owner.run(|| crate::promise::js_promise_new()));
+    let p = scope.root_raw_mut_ptr(owner.run(crate::promise::js_promise_new));
     let id = unsafe { (*p.get_raw_mut_ptr::<crate::promise::Promise>()).async_id };
     crate::async_hooks::enqueue_gc_destroy(id);
     owner.run(|| assert!(crate::async_hooks::gc_destroy_work_pending()));

@@ -23,14 +23,14 @@ use crate::{
     closure::{ClosureHeader, JsFunctionInfo, JsThis},
     gc::RuntimeHandleScope,
     object::{
-        host_objects::HostObjectResult, js_object_alloc, js_object_get_field, js_object_set_field,
-        layout_desc::StaticAtom, runtime_layouts, ObjectHeader,
+        ObjectHeader, host_objects::HostObjectResult, js_object_alloc, js_object_get_field,
+        js_object_set_field, layout_desc::StaticAtom, runtime_layouts,
     },
     value::{JSValue, POINTER_MASK, TAG_FALSE, TAG_TRUE, TAG_UNDEFINED},
 };
 
 /// Reserved class ids of the two internal-slot object kinds (scanned by
-/// scripts/class_id_collisions.py).
+/// scripts/check/class_id_collisions.py).
 pub(crate) const HOST_ITERATOR_HELPER_CLASS_ID: u32 = 0xFFFF_00E0;
 pub(crate) const HOST_WRAP_FOR_VALID_ITERATOR_CLASS_ID: u32 = 0xFFFF_00E1;
 

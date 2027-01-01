@@ -23,7 +23,10 @@ fn diagnostic_capture_is_observational_and_off_by_default() {
     );
     assert!(off.diagnostics.is_empty());
     assert!(!on.diagnostics.is_empty());
-    assert_eq!(off.module_digests, on.module_digests);
+    assert_eq!(
+        crate::dump::module_digests(&off),
+        crate::dump::module_digests(&on)
+    );
     assert_eq!(format!("{:?}", off.bindings), format!("{:?}", on.bindings));
     let legacy = |p: &ProgramFacts| {
         p.dump_text()
@@ -104,15 +107,17 @@ fn diagnostic_raw_callee_survives_a_failed_verdict() {
             ..Default::default()
         },
     );
-    assert!(pf
-        .sites
-        .iter()
-        .any(|s| matches!(&s.verdict, Verdict::No(_)) && s.is_call));
-    assert!(pf
-        .diagnostics
-        .iter()
-        .flat_map(|(_, l)| l)
-        .any(|l| l.contains("\"record\":\"site\"") && l.contains("\"raw\":[0")));
+    assert!(
+        pf.sites
+            .iter()
+            .any(|s| matches!(&s.verdict, Verdict::No(_)) && s.is_call)
+    );
+    assert!(
+        pf.diagnostics
+            .iter()
+            .flat_map(|(_, l)| l)
+            .any(|l| l.contains("\"record\":\"site\"") && l.contains("\"raw\":[0"))
+    );
 }
 
 #[test]
@@ -184,11 +189,13 @@ fn diagnostic_solver_call_reports_its_program_call() {
         v.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
     };
     // A runtime protocol step (`"protocol":true`, a ToPrimitive of a value
-    // the callback may return) is made for no program call.
+    // the callback may return) is made for no program call, nor is a call
+    // of a native the unseen module runs itself (`"unseen":true`).
     let calls: Vec<(u32, Option<u32>)> = lines
         .iter()
         .filter(|l| l.contains("\"record\":\"unknown-call\""))
         .filter(|l| !l.contains("\"protocol\":true"))
+        .filter(|l| !l.contains("\"unseen\":true"))
         .map(|l| (num(l, "call").unwrap(), num(l, "source")))
         .collect();
     let program_calls: Vec<u32> = lines

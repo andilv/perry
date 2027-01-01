@@ -1,8 +1,8 @@
 //! Listener methods and accepted child ownership on ordinary JS objects.
 
-use super::payload_transport::{self as p, ServerFields, SERVER};
+use super::payload_transport::{self as p, SERVER, ServerFields};
 use super::{
-    payload_closed as closed, payload_events as events, payload_provider as provider,
+    listen_args, payload_closed as closed, payload_events as events, payload_provider as provider,
     payload_socket as socket,
 };
 use perry_ffi::native_payload::{self as np, OwnerLink, PayloadMiss};
@@ -10,15 +10,13 @@ use perry_ffi::turnloop_net as tl;
 use perry_ffi::{ArrayHeader, JsThis, JsValue, RawClosureHeader, TransientRootScope};
 
 unsafe extern "C" {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn perry_cluster_is_worker() -> i32;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn perry_cluster_worker_listening(host: *const u8, len: u32, port: i32, family: i32);
     fn js_net_validate_listen_port(port: f64);
-    fn js_reflect_get(target: f64, key: f64, receiver: f64) -> f64;
     fn js_value_typeof_tag(value: f64) -> u32;
-    fn js_is_truthy(value: f64) -> i32;
-    fn js_number_from_value(value: f64) -> f64;
+    fn js_reflect_get(target: f64, key: f64, receiver: f64) -> f64;
     fn js_node_stream_method_once(owner: i64, event: f64, callback: f64) -> f64;
 }
 
@@ -48,6 +46,7 @@ pub(crate) fn initialize_server(
     } else {
         callback
     });
+    let list = crate::block_list::option(options.get()).map(|list| scope.root_nanbox(list));
     let fields = ServerFields {
         // SAFETY: The argument is a live JS value on this agent; conversions finish before any
         // payload projection, and allocating paths retain their rooted operands.
@@ -71,6 +70,7 @@ pub(crate) fn initialize_server(
     });
     let state = scope.root_nanbox(state(owner.get()));
     p::own_set(owner.get(), "_connections", 0.0);
+    crate::block_list::install(owner.get(), list.map(|list| list.get()));
     p::own_set(
         owner.get(),
         "_usingWorkers",
@@ -175,86 +175,48 @@ fn once(owner: f64, event: &str, callback: f64) {
 pub(crate) fn listen(owner: f64, args: &[f64]) -> f64 {
     let scope = TransientRootScope::enter();
     let owner = scope.root_nanbox(owner);
-    let at = |i| scope.root_nanbox(args.get(i).copied().unwrap_or_else(p::undefined));
-    let first = at(0);
-    let second = at(1);
-    let third = at(2);
-    let callback = scope.root_nanbox(args.last().copied().unwrap_or_else(p::undefined));
+    let args: Vec<_> = args.iter().map(|&arg| scope.root_nanbox(arg)).collect();
+    let args = || args.iter().map(|arg| arg.get()).collect::<Vec<_>>();
     let server = link(owner.get());
-    // Node rejects an active listener before registering the new callback.
     // SAFETY: the rooted owner retains the link. The borrow ends before any JS call.
-    if unsafe { p::server_ptr(server).is_ok_and(|payload| (*payload).ext.listening) } {
-        perry_ffi::throw_with_code(
-            "Listen method has been called more than once without closing.",
-            "ERR_SERVER_ALREADY_LISTEN",
-            perry_ffi::ErrorKind::Error,
-        );
+    let listening =
+        || unsafe { p::server_ptr(server).is_ok_and(|payload| (*payload).ext.listening) };
+    // Node rejects an active listener before registering the new callback.
+    if listening() {
+        listen_args::refuse_second_listen();
     }
-    // normalizeArgs selects the last argument when typeof is "function",
-    // including callable proxies. Registration can re-enter or throw before
-    // backlog coercion or port validation.
-    if unsafe { js_value_typeof_tag(callback.get()) } == 5 {
+    // Registration can re-enter or throw before backlog coercion or port
+    // validation.
+    if let Some(callback) = listen_args::listen_callback(&args()) {
+        let callback = scope.root_nanbox(callback);
         let event = events::string("listening");
         call_method(owner.get(), "once", &[event, callback.get()]);
     }
-    // Node accepts backlog after a path, port or host. Its first nonzero
-    // numeric candidate wins, including a numeric string.
-    let backlog_arg = || unsafe {
-        let n = js_number_from_value(second.get());
-        if n > 0.0 {
-            n
-        } else if args.len() < 3 {
-            0.0
-        } else {
-            let n = js_number_from_value(third.get());
-            if n >= 0.0 {
-                n
-            } else {
-                f64::from_bits(JsValue::FALSE.bits())
-            }
+    if let Some((fd, backlog)) = listen_args::listen_descriptor(&args()) {
+        listen_args::close_on_abort(owner.get(), &args());
+        if !listening() {
+            let null = f64::from_bits(JsValue::NULL.bits());
+            let fd = f64::from(fd);
+            let args = [null, null, null, backlog, fd, p::undefined()];
+            call_method(owner.get(), "_listen2", &args);
         }
-    };
-    let (path, requested_host, port, backlog, exclusive, flags) = unsafe {
-        let value = JsValue::from_bits(first.get().to_bits());
-        let path = crate::jsvalue_to_owned_string(first.get())
-            .filter(|_| !(js_number_from_value(first.get()) >= 0.0));
-        if let Some(path) = path {
-            (Some(path), None, -1.0, backlog_arg(), false, 0)
-        } else if value.is_pointer() && !socket::is_callback(first.get()) {
-            let path = crate::get_object_string_field(first.get(), "path");
-            let host = crate::get_object_string_field(first.get(), "host");
-            let port = crate::get_object_number_field(first.get(), "port").unwrap_or(0.0);
-            let backlog = crate::get_object_number_field(first.get(), "backlog")
-                .filter(|n| *n != 0.0)
-                .unwrap_or_else(backlog_arg);
-            let exclusive = crate::get_object_value_field(first.get(), "exclusive")
-                .is_some_and(|v| js_is_truthy(v) != 0);
-            let flag = |name| {
-                crate::get_object_value_field(first.get(), name)
-                    .is_some_and(|v| v.to_bits() == JsValue::TRUE.bits())
-            };
-            let ipv6_only = flag("ipv6Only");
-            let reuse = flag("reusePort");
-            let flags = i32::from(ipv6_only) | (i32::from(reuse) << 1);
-            (path, host, port, backlog, exclusive || reuse, flags)
-        } else {
-            let host = crate::jsvalue_to_owned_string(second.get());
-            let port = if args.is_empty() || socket::is_callback(first.get()) {
-                0.0
-            } else {
-                js_number_from_value(first.get())
-            };
-            (None, host, port, backlog_arg(), false, 0)
-        }
-    };
-    if path.is_none() {
-        // SAFETY: The validator consumes scalar arguments on this agent; no payload borrow is held
-        // when it throws.
-        unsafe {
-            js_net_validate_listen_port(port);
-        }
+        return owner.get();
     }
-    #[cfg(unix)]
+    let target = listen_args::listen_target(&args());
+    listen_args::close_on_abort(owner.get(), &args());
+    if listening() {
+        return owner.get();
+    }
+    let port = f64::from(target.port);
+    let listen_args::ListenTarget {
+        path,
+        host: requested_host,
+        backlog,
+        exclusive,
+        flags,
+        ..
+    } = target;
+    #[cfg(any(unix, windows))]
     if !exclusive && path.is_none() && unsafe { perry_cluster_is_worker() } != 0 {
         // The primary supplies a handle before the worker calls _listen2.
         let _account = p::AccountServer(server);
@@ -267,7 +229,9 @@ pub(crate) fn listen(owner: f64, args: &[f64]) -> f64 {
                 server,
                 host,
                 port as u16,
-                listen_backlog(backlog),
+                listen_args::backlog(backlog),
+                tl::BindOptions::from_node_flags(flags),
+                true,
             )
         };
         match result {
@@ -277,12 +241,12 @@ pub(crate) fn listen(owner: f64, args: &[f64]) -> f64 {
                 (*payload).ext.cluster = Some(registration);
             },
             Err(failure) => {
-                listen_error(owner.get(), host, port as i32, failure);
+                listen_error(owner.get(), Some(host), port as i32, failure);
                 return owner.get();
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let _ = exclusive;
     let (address, port, family, flags) = if let Some(path) = path {
         (events::string(&path), -1.0, -1.0, p::undefined())
@@ -304,14 +268,6 @@ pub(crate) fn listen(owner: f64, args: &[f64]) -> f64 {
         &[address, port, family, backlog, p::undefined(), flags],
     );
     owner.get()
-}
-
-fn listen_backlog(value: f64) -> u32 {
-    if value > 0.0 {
-        value as u32
-    } else {
-        511
-    }
 }
 
 fn reopen(owner: f64, server: OwnerLink) {
@@ -340,7 +296,8 @@ fn reopen(owner: f64, server: OwnerLink) {
     }
 }
 
-fn listen_error(owner: f64, address: &str, port: i32, failure: tl::NetError) {
+/// `address`: `None` for a descriptor, whose error names none.
+fn listen_error(owner: f64, address: Option<&str>, port: i32, failure: tl::NetError) {
     let scope = TransientRootScope::enter();
     let owner = scope.root_nanbox(owner);
     let errno = if failure.errno != 0 {
@@ -348,9 +305,14 @@ fn listen_error(owner: f64, address: &str, port: i32, failure: tl::NetError) {
     } else {
         tl::errno_for_code(&failure.code)
     };
-    let error =
-        super::payload_io::listen_error_value(&failure.code, errno, "listen", address, port);
-    events::queue_server(owner.get(), "error", Some(error));
+    let text = address.unwrap_or_default();
+    let error = super::payload_io::listen_error_value(&failure.code, errno, "listen", text, port);
+    let error = scope.root_nanbox(error);
+    if address.is_none() {
+        let null = f64::from_bits(JsValue::NULL.bits());
+        p::own_set(error.get(), "address", null);
+    }
+    events::queue_server(owner.get(), "error", Some(error.get()));
     // A failed bind releases its handle but never starts a server close.
     // SAFETY: the rooted owner retains the link. No payload borrow is live.
     unsafe { np::close_link(link(owner.get()), &SERVER) };
@@ -358,26 +320,38 @@ fn listen_error(owner: f64, address: &str, port: i32, failure: tl::NetError) {
 
 /// _listen2 consumes the normalized endpoint. A wrapper can call the saved
 /// method without re-registering callbacks or looking up the override again.
-pub(crate) fn setup_listen_handle(owner: f64, address: f64, port: f64, backlog: f64, flags: f64) {
+pub(crate) fn setup_listen_handle(
+    owner: f64,
+    address: f64,
+    port: f64,
+    backlog: f64,
+    fd: f64,
+    flags: f64,
+) {
     let scope = TransientRootScope::enter();
     let owner = scope.root_nanbox(owner);
     let server = link(owner.get());
     let _account = p::AccountServer(server);
     let address = unsafe { crate::jsvalue_to_owned_string(address) }.unwrap_or_else(|| "::".into());
-    let backlog = listen_backlog(backlog);
-    if port != -1.0 {
+    let backlog = listen_args::backlog(backlog);
+    let fd = JsValue::from_bits(fd.to_bits());
+    let descriptor = (fd.is_number() && fd.to_number() >= 0.0).then(|| fd.to_number() as i32);
+    if port != -1.0 && descriptor.is_none() {
         // A direct call or a forwarding wrapper can supply its own port.
         unsafe { js_net_validate_listen_port(port) };
     }
     reopen(owner.get(), server);
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let shared = unsafe { p::server_ptr(server).is_ok_and(|p| (*p).ext.cluster.is_some()) };
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let shared = false;
     // The cluster registration already owns the worker's bound listener.
     let result = unsafe {
         let core = p::server_core(server).unwrap_or_else(super::payload_prototype::throw_miss);
-        let result = if shared {
+
+        if let Some(fd) = descriptor {
+            tl::link_listen_descriptor(&mut *core, server, fd, backlog)
+        } else if shared {
             Ok(())
         } else if port == -1.0 {
             tl::link_pipe_listen(&mut *core, server, &address, backlog)
@@ -388,17 +362,24 @@ pub(crate) fn setup_listen_handle(owner: f64, address: f64, port: f64, backlog: 
                 &address,
                 port as u16,
                 backlog,
-                flags as i32 & 2 != 0,
+                tl::BindOptions::from_node_flags(flags as i32),
                 true,
             )
-        };
-        result.and_then(|_| tl::link_accept_start(&mut *core, server))
+        }
     };
-    if let Err(failure) = result {
-        listen_error(owner.get(), &address, port as i32, failure);
-        return;
-    }
-    #[cfg(unix)]
+    let on_path = port == -1.0;
+    let result = result.and_then(|_| start_accepting(server, on_path.then_some(address.as_str())));
+    let file = match result {
+        Ok(file) => file,
+        Err(failure) => {
+            let (address, port) = match descriptor {
+                Some(_) => (None, 0),
+                None => (Some(address.as_str()), port as i32),
+            };
+            return listen_error(owner.get(), address, port, failure);
+        }
+    };
+    #[cfg(any(unix, windows))]
     if shared {
         let local = unsafe {
             p::server_core(server)
@@ -416,7 +397,7 @@ pub(crate) fn setup_listen_handle(owner: f64, address: f64, port: f64, backlog: 
             }
         }
     }
-    finish_listen(owner.get(), (port == -1.0).then_some(address));
+    finish_listen(owner.get(), on_path.then_some(address), file);
 }
 
 /// The HTTP listener uses the same Server acceptance and child ownership,
@@ -427,31 +408,34 @@ pub(crate) fn listen_tcp(
     host: &str,
     port: u16,
     backlog: u32,
-    reuse_port: bool,
+    options: tl::BindOptions,
     no_delay: bool,
-    tls_config: Option<std::sync::Arc<rustls::ServerConfig>>,
+    tls_config: Option<std::sync::Arc<crate::ServerTls>>,
 ) -> Result<tl::Endpoint, tl::NetError> {
     let scope = TransientRootScope::enter();
     let owner = scope.root_nanbox(owner);
     let server = link(owner.get());
     let _account = p::AccountServer(server);
-    reopen(owner.get(), server);
-    unsafe {
-        (*p::server_ptr(server).unwrap_or_else(super::payload_prototype::throw_miss))
-            .ext
-            .tls_config = tls_config.map(|config| {
-            std::sync::Arc::new(super::payload_tls::ServerTls(config))
-                as std::sync::Arc<dyn super::payload_transport::TlsAcceptor>
-        });
-    }
+    reopen_with(owner.get(), server, tls_config);
     // SAFETY: The retained link belongs to this agent; projection checks family/open lifecycle, and
     // field/core access ends before allocation or JS.
     let endpoint = unsafe {
         let core = p::server_core(server).unwrap_or_else(super::payload_prototype::throw_miss);
-        tl::link_tcp_listen(
-            &mut *core, server, host, port, backlog, reuse_port, no_delay,
-        )?;
-        tl::link_accept_start(&mut *core, server)?;
+        // On Unix the HTTP server shares the primary's port in its own way.
+        #[cfg(windows)]
+        if perry_cluster_is_worker() != 0 {
+            let registration = tl::link_cluster_listen(
+                &mut *core, server, host, port, backlog, options, no_delay,
+            )?;
+            (*p::server_ptr(server).unwrap_or_else(super::payload_prototype::throw_miss))
+                .ext
+                .cluster = Some(registration);
+        } else {
+            tl::link_tcp_listen(&mut *core, server, host, port, backlog, options, no_delay)?;
+        }
+        #[cfg(not(windows))]
+        tl::link_tcp_listen(&mut *core, server, host, port, backlog, options, no_delay)?;
+        start_accepting(server, None)?;
         tl::link_local_address(&mut *core, server).ok_or_else(|| tl::NetError {
             code: "EBADF".into(),
             syscall: "getsockname".into(),
@@ -459,17 +443,76 @@ pub(crate) fn listen_tcp(
             no_loop: false,
         })?
     };
-    finish_listen(owner.get(), None);
+    finish_listen(owner.get(), None, None);
     Ok(endpoint)
 }
 
-fn finish_listen(owner: f64, path: Option<String>) {
+/// [`listen_tcp`] on a Unix socket or a Windows named pipe. `close()` removes
+/// the socket file.
+pub(crate) fn listen_pipe(
+    owner: f64,
+    path: &str,
+    backlog: u32,
+    tls_config: Option<std::sync::Arc<crate::ServerTls>>,
+) -> Result<(), tl::NetError> {
+    let scope = TransientRootScope::enter();
+    let owner = scope.root_nanbox(owner);
+    let server = link(owner.get());
+    let _account = p::AccountServer(server);
+    reopen_with(owner.get(), server, tls_config);
+    // SAFETY: The retained link belongs to this agent; projection checks family/open lifecycle, and
+    // field/core access ends before allocation or JS.
+    unsafe {
+        let core = p::server_core(server).unwrap_or_else(super::payload_prototype::throw_miss);
+        tl::link_pipe_listen(&mut *core, server, path, backlog)?;
+    }
+    let file = start_accepting(server, Some(path))?;
+    finish_listen(owner.get(), Some(path.to_string()), file);
+    Ok(())
+}
+
+/// Accept on the listener just bound. A failure leaves neither the listener
+/// nor the file of its socket.
+pub(crate) fn start_accepting(
+    server: OwnerLink,
+    path: Option<&str>,
+) -> Result<Option<listen_args::SocketFile>, tl::NetError> {
+    let file = path.and_then(listen_args::SocketFile::new);
+    // SAFETY: as in `listen_pipe`.
+    unsafe {
+        let core = p::server_core(server).unwrap_or_else(super::payload_prototype::throw_miss);
+        let Err(failure) = tl::link_accept_start(&mut *core, server) else {
+            return Ok(file);
+        };
+        if let Some(file) = file {
+            file.remove();
+        }
+        let _ = tl::link_close(&mut *core, server);
+        tl::issue_submitted();
+        np::close_link(server, &SERVER);
+        Err(failure)
+    }
+}
+
+fn reopen_with(owner: f64, server: OwnerLink, tls: Option<std::sync::Arc<crate::ServerTls>>) {
+    reopen(owner, server);
+    // SAFETY: as in `listen_pipe`.
+    unsafe {
+        (*p::server_ptr(server).unwrap_or_else(super::payload_prototype::throw_miss))
+            .ext
+            .tls_config = tls.map(|config| {
+            std::sync::Arc::new(config) as std::sync::Arc<dyn super::payload_transport::TlsAcceptor>
+        });
+    }
+}
+
+fn finish_listen(owner: f64, path: Option<String>, file: Option<listen_args::SocketFile>) {
     let scope = TransientRootScope::enter();
     let owner = scope.root_nanbox(owner);
     let server = link(owner.get());
     // SAFETY: The retained link belongs to this agent; projection checks family/open lifecycle, and
     // field/core access ends before allocation or JS.
-    let parts = unsafe {
+    unsafe {
         let Ok(core) = p::server_core(server) else {
             return;
         };
@@ -487,25 +530,12 @@ fn finish_listen(owner: f64, path: Option<String>) {
         let fields = &mut (*payload).ext;
         fields.local = local;
         fields.path = path;
+        fields.socket_file = file;
         fields.listening = true;
-        let Some(parts) = tl::link_handle_parts(&mut *core, server) else {
-            return;
-        };
-        parts
-    };
+    }
     let state = scope.root_nanbox(state(owner.get()));
-    let group = scope.root_nanbox(closed::record(parts));
+    let group = scope.root_nanbox(closed::empty_record());
     p::record_set(group.get(), "server", owner.get());
-    p::record_set(
-        group.get(),
-        "closing",
-        f64::from_bits(JsValue::FALSE.bits()),
-    );
-    p::record_set(
-        group.get(),
-        "listenerClosed",
-        f64::from_bits(JsValue::FALSE.bits()),
-    );
     // SAFETY: This allocation runs on the owning agent; its array result is rooted or installed
     // into a rooted record before further allocation.
     let children = unsafe { perry_ffi::js_array_alloc(0) };
@@ -581,40 +611,37 @@ pub(crate) fn close(owner: f64, callback: f64) -> f64 {
     let group = scope.root_nanbox(p::record_get(state.get(), "activeGroup"));
     // SAFETY: The retained link belongs to this agent; projection checks family/open lifecycle, and
     // field/core access ends before allocation or JS.
-    let (path, options) = unsafe {
+    let (file, options) = unsafe {
         let Ok(payload) = p::server_ptr(server) else {
             return owner.get();
         };
-        let fields = &(*payload).ext;
+        let fields = &mut (*payload).ext;
         (
-            fields.path.clone(),
+            fields.socket_file.take(),
             (fields.allow_half_open, fields.pause_on_connect),
         )
     };
     // Unlink synchronously. A late old Closed must never unlink a new bind.
-    #[cfg(unix)]
-    if let Some(path) = path {
-        let _ = std::fs::remove_file(path);
+    if let Some(file) = file {
+        file.remove();
     }
-    #[cfg(not(unix))]
-    let _ = path;
     // SAFETY: The retained link belongs to this agent; projection checks family/open lifecycle, and
     // field/core access ends before allocation or JS.
-    let owed = unsafe {
+    let result = unsafe {
         let Ok(core) = p::server_core(server) else {
             return owner.get();
         };
         tl::link_close(&mut *core, server)
     };
-    let owed = match owed {
-        Ok(owed) => owed,
-        Err(failure) => {
-            let error = socket::error(&failure.code, &failure.message());
-            events::queue_server(owner.get(), "error", Some(error));
-            return owner.get();
-        }
-    };
-    #[cfg(unix)]
+    if let Err(failure) = result {
+        let error = socket::error(&failure.code, &failure.message());
+        events::queue_server(owner.get(), "error", Some(error));
+        return owner.get();
+    }
+    // Turnloop releases the bound port as it stages Closed. Issue the close
+    // without dispatching callbacks so a next-tick reconnect sees a free port.
+    tl::issue_submitted();
+    #[cfg(any(unix, windows))]
     {
         // Release after the driver accepted close, outside every payload borrow.
         let token = unsafe {
@@ -642,18 +669,12 @@ pub(crate) fn close(owner: f64, callback: f64) -> f64 {
         f64::from_bits(JsValue::from_bool(options.1).bits()),
     );
     if JsValue::from_bits(group.get().to_bits()).is_pointer() {
-        p::record_set(group.get(), "closing", f64::from_bits(JsValue::TRUE.bits()));
-        if owed {
-            closed::append(state.get(), group.get());
-        } else {
-            p::record_set(
-                group.get(),
-                "listenerClosed",
-                f64::from_bits(JsValue::TRUE.bits()),
-            );
-            finish_group(group.get(), true);
-        }
-    } else if !owed {
+        // The listener has stopped accepting. The driver's later Closed only
+        // releases its native reference and must not delay or repeat the JS event.
+        p::record_set(state.get(), "activeGroup", p::undefined());
+        closed::append(state.get(), group.get());
+        finish_pending(owner.get());
+    } else {
         events::queue_server(owner.get(), "close", None);
     }
     owner.get()
@@ -698,7 +719,10 @@ pub(crate) fn address_json(owner: f64) -> String {
 }
 
 pub(crate) fn address(owner: f64) -> f64 {
-    let server = link(owner);
+    // As in Node, an object that is no server is not listening.
+    let Ok(server) = p::server_link(owner) else {
+        return f64::from_bits(JsValue::NULL.bits());
+    };
     // SAFETY: The retained link belongs to this agent; projection checks family/open lifecycle, and
     // field/core access ends before allocation or JS.
     let address = unsafe {
@@ -765,14 +789,23 @@ pub(crate) fn get_connections(owner: f64, callback: f64) -> f64 {
     let owner = scope.root_nanbox(owner);
     let callback = scope.root_nanbox(callback);
     let count = get(owner.get(), "_connections");
-    if socket::is_callback(callback.get()) {
-        events::queue_call(
-            owner.get(),
-            callback.get(),
-            &[f64::from_bits(JsValue::NULL.bits()), count],
+    report_connections(owner.get(), callback.get(), count);
+    owner.get()
+}
+
+/// Answers a `getConnections(callback)`. `owner` is a net.Server, or undefined
+/// for a server of another kind.
+pub fn report_connections(owner: f64, callback: f64, count: f64) {
+    // 5 is "function", which a callable proxy is too.
+    // SAFETY: It takes any live JS value.
+    if unsafe { js_value_typeof_tag(callback) } != 5 {
+        crate::server_tls::throw_received(
+            "The \"callback\" argument must be of type function.",
+            callback,
         );
     }
-    p::undefined()
+    let null = f64::from_bits(JsValue::NULL.bits());
+    events::queue_call(owner, callback, &[null, count]);
 }
 
 pub(crate) fn set_ref(owner: f64, referenced: bool) -> f64 {
@@ -800,39 +833,7 @@ fn array_ptr(value: f64) -> *mut ArrayHeader {
     JsValue::from_bits(value.to_bits()).as_pointer()
 }
 
-fn finish_group(group: f64, synthetic: bool) {
-    let scope = TransientRootScope::enter();
-    let group = scope.root_nanbox(group);
-    let children = scope.root_nanbox(p::record_get(group.get(), "children"));
-    // SAFETY: This binding-created array is reached through a rooted record; reads/shift are
-    // callback-free, with in-bounds queue entries and no retained element pointer.
-    if unsafe { perry_ffi::js_array_length(array_ptr(children.get())) } != 0 {
-        return;
-    }
-    if !JsValue::from_bits(p::record_get(group.get(), "closing").to_bits()).to_bool()
-        || !JsValue::from_bits(p::record_get(group.get(), "listenerClosed").to_bits()).to_bool()
-    {
-        return;
-    }
-    // Consume the pending close before running user listeners. This is the
-    // ordinary close callback's lifecycle, not a transport-generation latch.
-    p::record_set(
-        group.get(),
-        "closing",
-        f64::from_bits(JsValue::FALSE.bits()),
-    );
-    let owner = scope.root_nanbox(p::record_get(group.get(), "server"));
-    let resource = scope.root_nanbox(p::record_get(group.get(), provider::SERVER));
-    if synthetic {
-        events::queue_server_in(resource.get(), owner.get(), "close", None, true);
-    } else {
-        let event = events::string("close");
-        events::server_emit_in(resource.get(), owner.get(), &[event]);
-        provider::retire(resource.get());
-    }
-}
-
-fn finish_pending(owner: f64, synthetic: bool) {
+fn finish_pending(owner: f64) {
     let scope = TransientRootScope::enter();
     let owner = scope.root_nanbox(owner);
     if JsValue::from_bits(p::own_get(owner.get(), "_connections").to_bits()).to_number() != 0.0 {
@@ -843,49 +844,18 @@ fn finish_pending(owner: f64, synthetic: bool) {
     if !JsValue::from_bits(array.get().to_bits()).is_pointer() {
         return;
     }
-    // SAFETY: This binding-created array is reached through a rooted record; reads/shift are
-    // callback-free, with in-bounds queue entries and no retained element pointer.
+    // Detach all drained listener groups before scheduling their callbacks.
+    p::record_set(state.get(), "closeCallbacks", p::undefined());
+    // SAFETY: The rooted, binding-created array is read in bounds. Reload
+    // its address after each potentially allocating queue operation.
     let count = unsafe { perry_ffi::js_array_length(array_ptr(array.get())) };
-    let groups: Vec<_> = (0..count)
-        .map(|index| {
-            // SAFETY: This binding-created array is reached through a rooted record; reads/shift
-            // are callback-free, with in-bounds queue entries and no retained element pointer.
-            scope.root_nanbox(f64::from_bits(unsafe {
-                perry_ffi::js_array_get(array_ptr(array.get()), index).bits()
-            }))
-        })
-        .collect();
-    for group in groups {
-        if !JsValue::from_bits(p::record_get(group.get(), "listenerClosed").to_bits()).to_bool() {
-            continue;
-        }
-        let group = scope.root_nanbox(closed::take(state.get(), closed::parts(group.get())));
-        if JsValue::from_bits(group.get().to_bits()).is_pointer() {
-            finish_group(group.get(), synthetic);
-        }
+    for index in 0..count {
+        let group = scope.root_nanbox(f64::from_bits(unsafe {
+            perry_ffi::js_array_get(array_ptr(array.get()), index).bits()
+        }));
+        let resource = scope.root_nanbox(p::record_get(group.get(), provider::SERVER));
+        events::queue_server_in(resource.get(), owner.get(), "close", None, true);
     }
-}
-
-pub(crate) fn listener_closed(owner: f64, event: &tl::NetCompletion) {
-    let scope = TransientRootScope::enter();
-    let owner = scope.root_nanbox(owner);
-    let state = scope.root_nanbox(state(owner.get()));
-    // SAFETY: The runtime keeps the completion and its spans valid until this sink returns; these
-    // reads do not retain the borrowed metadata.
-    let Some(parts) = (unsafe { event.closed_handle_parts() }) else {
-        return;
-    };
-    let group = scope.root_nanbox(closed::take(state.get(), parts));
-    if !JsValue::from_bits(group.get().to_bits()).is_pointer() {
-        return;
-    }
-    p::record_set(
-        group.get(),
-        "listenerClosed",
-        f64::from_bits(JsValue::TRUE.bits()),
-    );
-    closed::append(state.get(), group.get());
-    finish_pending(owner.get(), false);
 }
 
 pub(crate) fn child_closed(child: f64, group: f64) {
@@ -895,46 +865,52 @@ pub(crate) fn child_closed(child: f64, group: f64) {
     if !JsValue::from_bits(group.get().to_bits()).is_pointer() {
         return;
     }
-    let children = scope.root_nanbox(p::record_get(group.get(), "children"));
-    // SAFETY: This binding-created array is reached through a rooted record; reads/shift are
-    // callback-free, with in-bounds queue entries and no retained element pointer.
-    let count = unsafe { perry_ffi::js_array_length(array_ptr(children.get())) };
-    let values: Vec<_> = (0..count)
-        .map(|index| {
-            // SAFETY: This binding-created array is reached through a rooted record; reads/shift
-            // are callback-free, with in-bounds queue entries and no retained element pointer.
-            scope.root_nanbox(f64::from_bits(unsafe {
-                perry_ffi::js_array_get(array_ptr(children.get()), index).bits()
-            }))
-        })
-        .collect();
-    let Some(index) = values
-        .iter()
-        .position(|value| value.get().to_bits() == child.get().to_bits())
-    else {
-        return;
+    let children = p::record_get(group.get(), "children");
+    // SAFETY: The binding-created array is reached through the rooted record; the
+    // removal compares words, runs no JS and cannot collect.
+    let removed = unsafe {
+        perry_ffi::js_array_remove_value(
+            array_ptr(children),
+            JsValue::from_bits(child.get().to_bits()),
+        )
     };
-    let mut remaining =
-        // SAFETY: This allocation runs on the owning agent; its array result is rooted or installed
-        // into a rooted record before further allocation.
-        scope.root_addr(unsafe { perry_ffi::js_array_alloc(count.saturating_sub(1)) } as i64);
-    for (position, value) in values.iter().enumerate() {
-        if position != index {
-            // SAFETY: The binding-created arrays and each element are rooted; push reloads their
-            // addresses and its result is rooted before another allocation.
-            remaining = scope.root_addr(unsafe {
-                perry_ffi::js_array_push(
-                    remaining.get() as *mut ArrayHeader,
-                    JsValue::from_bits(value.get().to_bits()),
-                )
-            } as i64);
-        }
+    if removed == 0 {
+        return;
     }
-    p::record_set(group.get(), "children", p::boxed_addr(remaining.get()));
     let server = scope.root_nanbox(p::record_get(group.get(), "server"));
     let count = JsValue::from_bits(p::own_get(server.get(), "_connections").to_bits()).to_number();
     p::own_set(server.get(), "_connections", (count - 1.0).max(0.0));
-    finish_pending(server.get(), true);
+    finish_pending(server.get());
+}
+
+/// The state key of a listener whose `blockList` is another object's: the
+/// server the program has.
+pub(crate) const PUBLIC_SERVER: &str = "publicServer";
+
+/// Whether the server's `blockList` refuses the peer. A pipe has no address
+/// and is not asked about; a TCP peer whose address is gone is refused.
+fn peer_refused(owner: f64, server: OwnerLink, completion: *const tl::NetCompletion) -> bool {
+    let scope = TransientRootScope::enter();
+    let owner = scope.root_nanbox(owner);
+    let public = scope.root_nanbox(p::record_get(state(owner.get()), PUBLIC_SERVER));
+    let holder = match JsValue::from_bits(public.get().to_bits()).is_undefined() {
+        true => owner,
+        false => public,
+    };
+    if !crate::block_list::is_set(holder.get()) {
+        return false;
+    }
+    // SAFETY: this sink still owns the unclaimed accept completion, and the
+    // link is projected again after the property read.
+    let (peer, is_tcp) = unsafe {
+        let is_tcp = p::server_core(server)
+            .is_ok_and(|core| tl::link_local_address(&mut *core, server).is_some());
+        (tl::accepted_addresses(&*completion), is_tcp)
+    };
+    match peer {
+        Some((_, remote)) => crate::block_list::refuses(holder.get(), &remote.address),
+        None => is_tcp,
+    }
 }
 
 pub(crate) fn accepted(owner: f64, completion: *const tl::NetCompletion) {
@@ -989,6 +965,9 @@ pub(crate) fn accepted(owner: f64, completion: *const tl::NetCompletion) {
         }
         return; // The runtime closes the accepted install slot on return.
     }
+    if peer_refused(owner.get(), server, completion) {
+        return;
+    }
     let resource = scope.root_nanbox(p::record_get(group.get(), provider::SERVER));
     let child = scope.root_nanbox(socket::new_socket_with_trigger(
         super::payload_io::ROUTE,
@@ -1028,8 +1007,8 @@ pub(crate) fn accepted(owner: f64, completion: *const tl::NetCompletion) {
         "allowHalfOpen",
         f64::from_bits(JsValue::from_bool(allow_half_open).bits()),
     );
-    p::own_set(child_state.get(), "server", owner.get());
-    p::own_set(child_state.get(), "serverGroup", group.get());
+    p::record_set(child_state.get(), "server", owner.get());
+    p::record_set(child_state.get(), "serverGroup", group.get());
     let children = scope.root_nanbox(p::record_get(group.get(), "children"));
     // SAFETY: The binding-created arrays and each element are rooted; push reloads their addresses
     // and its result is rooted before another allocation.
@@ -1040,13 +1019,16 @@ pub(crate) fn accepted(owner: f64, completion: *const tl::NetCompletion) {
         )
     };
     p::record_set(group.get(), "children", p::boxed_addr(updated as i64));
-    p::own_set(owner.get(), "_connections", count + 1.0);
-    if let Some(acceptor) = tls_config {
-        if let Err(message) = acceptor.install(child.get()) {
-            let error = socket::error("ERR_TLS_HANDSHAKE_FAILED", &message);
-            socket::destroy(child.get(), error);
-            return;
-        }
+    // An init hook that ran since the limit check can have destroyed a sibling
+    // and lowered the count, so add this socket to the current value.
+    let current = JsValue::from_bits(p::own_get(owner.get(), "_connections").to_bits()).to_number();
+    p::own_set(owner.get(), "_connections", current + 1.0);
+    if let Some(acceptor) = tls_config
+        && let Err(message) = acceptor.install(child.get())
+    {
+        let error = socket::error("ERR_TLS_HANDSHAKE_FAILED", &message);
+        socket::destroy(child.get(), error);
+        return;
     }
     // Node's constructor `read(0)`: the accepted socket reads before its
     // `connection` listeners run, so pausing there keeps the read going.

@@ -1,6 +1,6 @@
 //! Host closures whose Web IDL construct operation differs from their call body.
 use crate::gc::{GcHeader, RuntimeHandleScope};
-use crate::object::host_objects::{root_native_callback_value, HostObjectResult};
+use crate::object::host_objects::{HostObjectResult, root_native_callback_value};
 use std::sync::OnceLock;
 
 type Identify = extern "C" fn(u64) -> bool;
@@ -50,11 +50,11 @@ pub(super) unsafe fn try_construct(
         assert!(!arguments.is_null());
         std::slice::from_raw_parts(arguments, count)
     };
-    let roots: Vec<_> = scope.root_nanbox_f64_slice(input);
+    let roots = scope.root_nanbox_f64_slice(input);
     if !crate::object::class_registry::js_value_is_constructor(new_target.get_nanbox_f64()) {
         crate::object::throw_object_type_error(b"Native browser newTarget is not a constructor");
     }
-    let converted: Vec<_> = roots
+    let converted: crate::gc::RootedSlice<'_> = roots
         .iter()
         .map(|v| root_native_callback_value(&scope, v.get_nanbox_f64()))
         .collect();

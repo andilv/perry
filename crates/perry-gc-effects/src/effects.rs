@@ -22,11 +22,10 @@
 //! value) while the body can. What keeps a declaration exactly true is the
 //! behavioural test generated from it (BFX1 DESIGN section 4).
 use crate::graph::Graph;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-#[path = "../../perry-runtime-manifest/src/realm_effect.rs"]
-pub mod realm_effect;
+pub use perry_runtime_manifest::realm::realm_effect;
 use realm_effect::{RealmEffect, RealmOperand};
 
 /// Per graph node: the next hop toward a seed (`Some(i)` on the seed itself).
@@ -50,9 +49,9 @@ fn backward(
     let nn = g.nodes.len();
     let mut next = vec![None; nn];
     let mut work = VecDeque::new();
-    for i in 0..nn {
+    for (i, slot) in next.iter_mut().enumerate() {
         if seed(i) && !cut(i) {
-            next[i] = Some(i);
+            *slot = Some(i);
             work.push_back(i);
         }
     }
@@ -453,9 +452,11 @@ mod tests {
         let err = ok(&[call.clone(), returns(1)]).unwrap_err();
         assert!(err.contains("names no declared call"), "{err}");
         let read = RealmEffect::Reads(Cow::Owned(vec![slot(RealmSlotRoot::Returned(0))]));
-        assert!(ok(&[call.clone(), read])
-            .unwrap_err()
-            .contains("is a value"));
+        assert!(
+            ok(&[call.clone(), read])
+                .unwrap_err()
+                .contains("is a value")
+        );
         // A call's result may be coerced (sort: ToNumber of the comparator's result).
         let coerce = RealmEffect::Coerce {
             slot: slot(RealmSlotRoot::Returned(0)),
@@ -467,9 +468,11 @@ mod tests {
             dst: slot(RealmSlotRoot::Returned(0)),
             interface: None,
         };
-        assert!(ok(&[call, store])
-            .unwrap_err()
-            .contains("not a store destination"));
+        assert!(
+            ok(&[call, store])
+                .unwrap_err()
+                .contains("not a store destination")
+        );
         let prim = || RealmOperand::Prim(Cow::Borrowed(&[RealmPrim::Num]));
         let nested = RealmOperand::Union(Cow::Owned(vec![
             prim(),

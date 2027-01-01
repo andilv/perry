@@ -10,6 +10,9 @@ use super::*;
 /// first takes the string-hint ToPrimitive path, then stringifies with Perry's
 /// JS string conversion so numeric keys use JS spelling rather than Rust's
 /// default formatting.
+///
+/// # Safety
+/// Called by compiled code, on the thread that runs the program, with live values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_to_property_key(value: f64) -> f64 {
     // An integral Number names the key spelled by its decimal text. That key
@@ -47,17 +50,17 @@ pub unsafe extern "C" fn js_to_property_key(value: f64) -> f64 {
     // returning a Symbol yields that Symbol as the property key rather than
     // being stringified by `js_jsvalue_to_string` below (test262
     // hasOwnProperty/propertyIsEnumerable `symbol_property_{toString,valueOf}`).
-    if primitive.to_bits() == value.to_bits() {
-        if let Some(p) = ordinary_to_primitive_string_key(primitive) {
-            if crate::symbol::js_is_symbol(p) != 0 {
-                return p;
-            }
-            let key = crate::value::js_jsvalue_to_string(p);
-            if key.is_null() {
-                return f64::from_bits(crate::value::TAG_UNDEFINED);
-            }
-            return crate::value::js_nanbox_string(key as i64);
+    if primitive.to_bits() == value.to_bits()
+        && let Some(p) = ordinary_to_primitive_string_key(primitive)
+    {
+        if crate::symbol::js_is_symbol(p) != 0 {
+            return p;
         }
+        let key = crate::value::js_jsvalue_to_string(p);
+        if key.is_null() {
+            return f64::from_bits(crate::value::TAG_UNDEFINED);
+        }
+        return crate::value::js_nanbox_string(key as i64);
     }
     let key = crate::value::js_jsvalue_to_string(primitive);
     if key.is_null() {
@@ -97,7 +100,7 @@ fn integral_number(value: f64) -> Option<i64> {
 /// [`RuntimeHandleScope`]: crate::gc::RuntimeHandleScope
 #[inline]
 pub(crate) fn property_key_coercion_is_inert(key: f64) -> bool {
-    (key.to_bits() & 0xFFFF_0000_0000_0000) == crate::value::STRING_TAG
+    crate::value::is_heap_string_bits(key.to_bits())
 }
 
 /// `ToPropertyKey(key)` performed inside an existing `scope`, with both the
@@ -132,6 +135,9 @@ unsafe fn ordinary_to_primitive_string_key(value: f64) -> Option<f64> {
     }
     if extract_obj_ptr(value).is_null() {
         return None;
+    }
+    if let Some(primitive) = crate::value::to_string_array::array_to_primitive(value, 2, true) {
+        return Some(primitive);
     }
     let scope = crate::gc::RuntimeHandleScope::new();
     let value_handle = scope.root_nanbox_f64(value);
@@ -177,6 +183,9 @@ unsafe fn ordinary_to_primitive_string_key(value: f64) -> Option<f64> {
 /// a stale `value` planted a dangling pointer inside a live object, so the
 /// corruption outlived the call. Root both before the coercion and read them
 /// back through their handles afterwards.
+///
+/// # Safety
+/// Called by compiled code, on the thread that runs the program, with live values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_object_set_property_key(
     obj_value: f64,
@@ -224,7 +233,14 @@ unsafe fn set_property_key_resolved(obj_value: f64, key: f64, value: f64) -> f64
         if std::slice::from_raw_parts(name_ptr, name_len) == b"prototype" {
             crate::error::throw_immutable_write(class_id, "prototype");
         }
-        js_object_set_field_by_name(obj_value.to_bits() as *mut ObjectHeader, key_str, value);
+        return crate::typedarray_props::store_keeping_value(value, |live| {
+            js_object_set_field_by_name(obj_value.to_bits() as *mut ObjectHeader, key_str, live());
+        });
+    }
+    // The read side admits a native handle's id too.
+    let receiver = crate::value::JSValue::from_bits(obj_value.to_bits());
+    if receiver.is_handle() {
+        js_object_set_field_by_name(receiver.as_handle() as *mut ObjectHeader, key_str, value);
         return value;
     }
     let obj = extract_obj_ptr(obj_value);
@@ -234,7 +250,9 @@ unsafe fn set_property_key_resolved(obj_value: f64, key: f64, value: f64) -> f64
         if let Some(stored) = super::shape_store::try_dynamic_store(obj, key_value, value) {
             return stored;
         }
-        js_object_set_field_by_name(obj, key_str, value);
+        return crate::typedarray_props::store_keeping_value(value, |live| {
+            js_object_set_field_by_name(obj, key_str, live());
+        });
     }
     value
 }
@@ -243,6 +261,9 @@ unsafe fn set_property_key_resolved(obj_value: f64, key: f64, value: f64) -> f64
 ///
 /// #6935: the receiver is rooted across the GC-capable key coercion — see
 /// [`js_object_set_property_key`] for the full reasoning.
+///
+/// # Safety
+/// Called by compiled code, on the thread that runs the program, with live values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_object_get_property_key(obj_value: f64, key_value: f64) -> f64 {
     if property_key_coercion_is_inert(key_value) {
@@ -301,6 +322,9 @@ unsafe fn get_property_key_resolved(obj_value: f64, key: f64) -> f64 {
 /// #6935: the home object AND the closure being installed are both rooted
 /// across the GC-capable key coercion — the closure is the "stored value" here,
 /// so a stale one would be written into the object.
+///
+/// # Safety
+/// Called by compiled code, on the thread that runs the program, with live values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_object_set_property_key_method(
     obj_value: f64,
@@ -352,12 +376,53 @@ unsafe fn object_super_prototype_value(home: f64) -> Option<f64> {
     Some(f64::from_bits(proto_bits))
 }
 
+/// `super.key` for the property atom `key_bits`, when the shapes from
+/// `home`'s live `[[Prototype]]` on prove what holds the key. A changed
+/// prototype or member changes a shape this reads, so nothing is remembered.
+/// An array index may be an element, which no shape lists: `None`.
+unsafe fn shaped_super_get(home: f64, key_bits: u64, receiver: f64) -> Option<f64> {
+    use crate::object::layout_probe;
+    let key = crate::value::JSValue::from_bits(key_bits).as_string_ptr();
+    let name =
+        std::slice::from_raw_parts(crate::string::string_data(key), (*key).byte_len as usize);
+    if name.first().is_some_and(u8::is_ascii_digit)
+        && crate::object::field_get_set::canonical_array_index_bytes(name).is_some()
+    {
+        return None;
+    }
+    let base = layout_probe::native_row::super_base(home)?;
+    let value = layout_probe::native_row::member_value(
+        crate::value::js_nanbox_pointer(base as i64),
+        key_bits,
+    );
+    if value.to_bits() != crate::value::TAG_HOLE {
+        return Some(value);
+    }
+    crate::object::field_get_set::runtime_read_site::get_with_receiver(base, &[], key, receiver)
+}
+
 /// Resolve `super[key]` for object-literal methods using the method's captured
 /// home object and original receiver. The actual prototype is read at call
 /// time so `Object.setPrototypeOf(home, proto)` after literal creation is
 /// observed.
+///
+/// # Safety
+/// Called by compiled code, on the thread that runs the program, with live values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_object_super_get(home: f64, key_value: f64, receiver: f64) -> f64 {
+    // A site with a constant name passes its atom.
+    let key = crate::value::JSValue::from_bits(key_value.to_bits());
+    #[cfg(feature = "native-host-objects")]
+    let host = crate::gc::host_active();
+    #[cfg(not(feature = "native-host-objects"))]
+    let host = false;
+    if !host
+        && key.is_string()
+        && crate::string::is_property_atom(key.as_string_ptr())
+        && let Some(value) = shaped_super_get(home, key_value.to_bits(), receiver)
+    {
+        return value;
+    }
     // ToPropertyKey can call user code and collect. Keep the lexical home
     // object and dynamic receiver live while it runs, then look up the home
     // object's current prototype and preserve the original receiver through
@@ -403,6 +468,9 @@ pub unsafe extern "C" fn js_object_super_get(home: f64, key_value: f64, receiver
 /// Instance reads follow the home prototype's actual parent edge with the
 /// original receiver, for both compiled and native parents. Static reads use
 /// the parent's constructor properties, including any relinked static chain.
+///
+/// # Safety
+/// Called by compiled code, on the thread that runs the program, with live values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_super_accessor_get(home_class_id: u32, key: f64, receiver: f64) -> f64 {
     // ToPropertyKey can call user code and allocate. Resolve the home edge
@@ -439,6 +507,9 @@ pub unsafe extern "C" fn js_super_accessor_get(home_class_id: u32, key: f64, rec
 /// `super[key] = value` for object-literal methods using the captured home
 /// object. The prototype is resolved before the RHS has already been evaluated
 /// by codegen; this helper performs the final ordinary [[Set]].
+///
+/// # Safety
+/// Called by compiled code, on the thread that runs the program, with live values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_object_super_put_value_set(
     home: f64,
@@ -468,6 +539,10 @@ pub unsafe extern "C" fn js_object_super_put_value_set(
 }
 
 /// Resolve and call `super[key](...)` for object-literal methods.
+///
+/// # Safety
+/// Called by compiled code, on the thread that runs the program, with live
+/// values; `args_ptr` points at `args_len` of them.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_object_super_call(
     home: f64,
@@ -496,6 +571,53 @@ pub unsafe extern "C" fn js_object_super_call(
         args_ptr,
         args_len,
     )
+}
+
+#[cfg(test)]
+mod shaped_super_tests {
+    use super::*;
+    use crate::object::ObjectHeader;
+
+    /// `super.name` of a warm site asks the shapes alone, and each change of
+    /// the chain is in the next answer.
+    #[test]
+    fn a_super_read_follows_the_live_chain_without_the_general_lookup() {
+        crate::gc::initialize_runtime_fixture();
+        let _no_move = crate::gc::GcSuppressScope::new();
+        unsafe {
+            let name = b"shaped_super_name";
+            let hash = crate::object::key_bytes_hash(name.as_ptr(), name.len());
+            let key = crate::string::js_string_pool_atom(name.as_ptr(), name.len() as u32, hash, 0);
+            let bits = crate::value::STRING_TAG | key as u64;
+            let object = |value: Option<f64>| {
+                let object: *mut ObjectHeader = crate::object::js_object_alloc(0, 1);
+                crate::object::mark_object_plain_ordinary(object);
+                if let Some(value) = value {
+                    crate::object::js_object_set_field_by_name(object, key, value);
+                }
+                crate::value::js_nanbox_pointer(object as i64)
+            };
+            let link = |object: f64, proto: f64| {
+                crate::object::js_object_set_prototype_of(object, proto);
+            };
+            let (home, parent, root) = (object(Some(9.0)), object(Some(1.0)), object(Some(2.0)));
+            link(home, parent);
+            link(parent, root);
+            let read = || shaped_super_get(home, bits, home);
+            assert_eq!(read(), Some(1.0), "the home's own value is not super's");
+
+            let parent_object =
+                crate::value::JSValue::from_bits(parent.to_bits()).as_pointer::<ObjectHeader>();
+            crate::object::js_object_set_field_by_name(parent_object as *mut _, key, 3.0);
+            assert_eq!(read(), Some(3.0));
+            crate::object::js_object_delete_field(parent_object as *mut _, key);
+            assert_eq!(read(), Some(2.0));
+            link(home, object(Some(4.0)));
+            assert_eq!(read(), Some(4.0));
+            link(home, f64::from_bits(crate::value::TAG_NULL));
+            assert_eq!(read(), None, "no prototype: the general lookup answers");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -907,8 +1029,8 @@ mod property_key_tests {
                     f64::from_bits(crate::value::TAG_UNDEFINED),
                 )
                 .to_bits(),
-                base.get_nanbox_f64().to_bits(),
-                "public Reflect.get retains its target-default behavior"
+                crate::value::TAG_UNDEFINED,
+                "Reflect.get preserves an explicitly undefined receiver"
             );
         }
     }
@@ -969,17 +1091,17 @@ unsafe fn host_heap_to_property_key(value: f64) -> f64 {
     if crate::symbol::js_is_symbol(primitive.get_nanbox_f64()) != 0 {
         return primitive.get_nanbox_f64();
     }
-    if primitive.get_nanbox_u64() == value.get_nanbox_u64() {
-        if let Some(p) = ordinary_to_primitive_string_key(primitive.get_nanbox_f64()) {
-            if crate::symbol::js_is_symbol(p) != 0 {
-                return p;
-            }
-            let key = crate::value::js_jsvalue_to_string(p);
-            if key.is_null() {
-                return f64::from_bits(crate::value::TAG_UNDEFINED);
-            }
-            return crate::value::js_nanbox_string(key as i64);
+    if primitive.get_nanbox_u64() == value.get_nanbox_u64()
+        && let Some(p) = ordinary_to_primitive_string_key(primitive.get_nanbox_f64())
+    {
+        if crate::symbol::js_is_symbol(p) != 0 {
+            return p;
         }
+        let key = crate::value::js_jsvalue_to_string(p);
+        if key.is_null() {
+            return f64::from_bits(crate::value::TAG_UNDEFINED);
+        }
+        return crate::value::js_nanbox_string(key as i64);
     }
     let key = crate::value::js_jsvalue_to_string(primitive.get_nanbox_f64());
     if key.is_null() {

@@ -746,3 +746,41 @@ fn zero_dividend_and_wide_pow2_edges() {
     assert_eq!(read_as_i64(js_bigint_mod(a, b)), 12345);
     assert_eq!(read_as_i64(js_bigint_div(a, b)), 2);
 }
+
+#[test]
+fn value_hash_is_that_of_the_value_not_of_its_limb_count() {
+    let hash = crate::fast_hash::signed_words_hash;
+    let ones = u64::MAX;
+    assert_eq!(hash(&[5]), hash(&[5, 0, 0, 0]));
+    assert_eq!(hash(&[ones]), hash(&[ones, ones, ones]));
+    assert_eq!(hash(&[1 << 63]), hash(&[1 << 63, ones, ones]));
+    // Words that carry the value, not only its sign, count.
+    let different = [
+        hash(&[0]),
+        hash(&[ones]),
+        hash(&[5]),
+        hash(&[5, 1]),
+        hash(&[0, 5]),
+        hash(&[1 << 63, 0]),
+        hash(&[1 << 63]),
+        hash(&[ones, 0]),
+        hash(&[5, ones]),
+    ];
+    for (i, a) in different.iter().enumerate() {
+        assert!(different[i + 1..].iter().all(|b| a != b), "{i}");
+    }
+}
+
+#[test]
+fn a_saturating_string_is_exact_at_the_64_bit_bounds() {
+    let read = crate::bigint_hooks::string_to_bigint_saturating;
+    assert_eq!(read("18446744073709551615"), Some(i128::from(u64::MAX)));
+    assert_eq!(read("-9223372036854775809"), Some(i128::from(i64::MIN) - 1));
+    assert_eq!(read(" 0xff "), Some(255));
+    assert_eq!(read(""), Some(0));
+    assert_eq!(read(&"9".repeat(60)), Some(i128::MAX));
+    assert_eq!(read(&format!("-{}", "9".repeat(60))), Some(-i128::MAX));
+    for text in ["1.5", "1n", "-0x1", "+", "x"] {
+        assert_eq!(read(text), None, "{text}");
+    }
+}

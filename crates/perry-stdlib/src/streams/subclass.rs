@@ -50,7 +50,7 @@ pub(super) unsafe fn attach_handle_to_this(this_bits: f64, handle_id: usize) {
 /// Falls back to the input when it holds none — the caller's downstream FFI
 /// then no-ops on a 0-or-bogus handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_stream_unwrap_handle(value: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_stream_unwrap_handle(value: f64) -> f64 {
     let bits = value.to_bits();
     let top16 = bits >> 48;
     if top16 != 0x7FFD {
@@ -208,7 +208,7 @@ pub(crate) unsafe fn dispatch_stream_method(
     if objects::class_id_of(handle) == perry_runtime::native_class_ids::WEB_RS_BYOB_REQUEST {
         let requested = state::byob_request_stream(handle);
         return match method {
-            "respond" => Some(super::byob::byob_request_respond(requested, arg0)),
+            "respond" => Some(super::byob::byob_request_respond(handle, arg0)),
             "respondWithNewView" => Some(super::byob::byob_request_respond_with_new_view(
                 requested, arg0,
             )),
@@ -227,7 +227,7 @@ pub(crate) unsafe fn dispatch_stream_method(
             "read" if !args.is_empty() => {
                 return Some(box_promise(super::byob::js_reader_read_with_view(
                     handle, arg0,
-                )))
+                )));
             }
             "read" => return Some(box_promise(js_reader_read(handle))),
             "releaseLock" => return Some(js_reader_release_lock(handle)),
@@ -253,7 +253,7 @@ pub(crate) unsafe fn dispatch_stream_method(
     if is_readable {
         match method {
             "getReader" => return Some(js_readable_stream_get_reader_with_options(handle, arg0)),
-            "values" | "@@asyncIterator" => return Some(js_readable_stream_values(handle)),
+            "values" | "@@asyncIterator" => return Some(js_readable_stream_values(handle, arg0)),
             "cancel" => return Some(box_promise(js_readable_stream_cancel(handle, arg0))),
             "tee" => return Some(js_readable_stream_tee(handle)),
             "pipeTo" => {
@@ -302,16 +302,14 @@ pub(crate) unsafe fn dispatch_stream_method(
     if kind != 0 {
         match method {
             "enqueue" => return Some(js_readable_stream_controller_enqueue(handle, arg0)),
-            "close" if kind != 7 => return Some(js_readable_stream_controller_close(handle)),
+            "close" if kind != 7 => {
+                return Some(super::controller::program_controller_close(handle));
+            }
             "terminate" if kind == 7 => {
-                let result = js_readable_stream_controller_close(handle);
-                if let Some(writable_id) = transform_writable_for_readable(controlled) {
-                    let reason = f64::from_bits(make_type_error_with_message(
-                        "Invalid state: TransformStream has been terminated",
-                    ));
-                    let _ = js_writable_stream_abort_inner(stream_value(writable_id), reason, true);
+                if let Some(t) = state::transform_of_readable(RsRef(controlled)) {
+                    transform::terminate(t);
                 }
-                return Some(result);
+                return Some(f64::from_bits(TAG_UNDEFINED));
             }
             "error" => return Some(js_readable_stream_controller_error(handle, arg0)),
             _ => return None,
@@ -352,7 +350,7 @@ pub(crate) unsafe fn dispatch_stream_property(handle: f64, name: &str) -> f64 {
         (6..=8, "desiredSize") => return js_readable_stream_controller_desired_size(handle),
         // Non-null only while a BYOB read is parked on this byte stream (#4915).
         (8, "byobRequest") => {
-            return super::byob::js_readable_stream_controller_byob_request(handle)
+            return super::byob::js_readable_stream_controller_byob_request(handle);
         }
         (2, "locked") => return js_writable_stream_locked(handle),
         (3 | 9, "closed") => return box_promise(js_reader_closed(handle)),
@@ -365,7 +363,7 @@ pub(crate) unsafe fn dispatch_stream_property(handle: f64, name: &str) -> f64 {
         (11, "signal") => {
             return super::writable::writable_controller_signal(state::writable_controller_stream(
                 handle,
-            ))
+            ));
         }
         _ => {}
     }
@@ -430,7 +428,7 @@ unsafe fn super_args<const N: usize>(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_readable_stream_subclass_init(
+pub(crate) unsafe extern "C" fn js_readable_stream_subclass_init(
     this: f64,
     args: *const f64,
     len: usize,
@@ -448,7 +446,7 @@ pub unsafe extern "C" fn js_readable_stream_subclass_init(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_writable_stream_subclass_init(
+pub(crate) unsafe extern "C" fn js_writable_stream_subclass_init(
     this: f64,
     args: *const f64,
     len: usize,
@@ -462,7 +460,7 @@ pub unsafe extern "C" fn js_writable_stream_subclass_init(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_transform_stream_subclass_init(
+pub(crate) unsafe extern "C" fn js_transform_stream_subclass_init(
     this: f64,
     args: *const f64,
     len: usize,
@@ -476,8 +474,12 @@ pub unsafe extern "C" fn js_transform_stream_subclass_init(
 }
 
 /// A Fetch body chunk's bytes. Unlike `read_bytes_from_chunk`, a string chunk
-/// (valid in an async-iterable body) is UTF-8 encoded rather than dropped.
-pub(super) unsafe fn body_chunk_bytes(chunk_bits: u64) -> Option<Vec<u8>> {
+/// (valid in an async-iterable body) is UTF-8 encoded rather than dropped. A
+/// key is dropped: it is neither.
+pub(crate) unsafe fn body_chunk_bytes(chunk_bits: u64) -> Option<Vec<u8>> {
+    if perry_runtime::validators::is_key(f64::from_bits(chunk_bits)) {
+        return None;
+    }
     if JSValue::from_bits(chunk_bits).is_any_string() {
         let mut scratch = [0u8; perry_runtime::value::SHORT_STRING_MAX_LEN];
         let (ptr, len) = perry_runtime::string::str_bytes_from_jsvalue(
@@ -487,7 +489,8 @@ pub(super) unsafe fn body_chunk_bytes(chunk_bits: u64) -> Option<Vec<u8>> {
         return Some(if ptr.is_null() {
             Vec::new()
         } else {
-            std::slice::from_raw_parts(ptr, len as usize).to_vec()
+            perry_runtime::codegen_abi::wtf8::to_utf8(std::slice::from_raw_parts(ptr, len as usize))
+                .into_owned()
         });
     }
     read_bytes_from_chunk(chunk_bits)
@@ -508,7 +511,7 @@ pub(crate) fn drain_readable_into_bytes(stream: RsRef) -> Vec<u8> {
         let done_key = scope.root_string_ptr(js_string_from_bytes(b"done".as_ptr(), 4));
         let value_key = scope.root_string_ptr(js_string_from_bytes(b"value".as_ptr(), 5));
         let mut out = Vec::new();
-        for _ in 0..1_000_000 {
+        loop {
             // Keep only the current promise/result alive across producer
             // callbacks; previous chunks have already become native bytes.
             let pull_scope = perry_runtime::gc::RuntimeHandleScope::new();

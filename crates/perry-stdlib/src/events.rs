@@ -12,23 +12,19 @@
 //! no listener state lives anywhere but the emitter's own `_events`.
 
 use perry_runtime::{
-    js_array_length, js_nanbox_get_pointer, js_nanbox_pointer, js_nanbox_string,
-    js_object_get_field_by_name_f64, js_string_from_bytes, ArrayHeader, JSValue, ObjectHeader,
-    StringHeader,
+    ArrayHeader, JSValue, ObjectHeader, StringHeader, js_array_length, js_nanbox_get_pointer,
+    js_nanbox_pointer, js_nanbox_string, js_object_get_field_by_name_f64, js_string_from_bytes,
 };
 
 mod once_helpers;
-pub use once_helpers::js_events_once;
+pub(crate) use once_helpers::js_events_once;
 
 mod events_on;
-pub use events_on::js_events_on;
+pub(crate) use events_on::js_events_on;
 
 mod module_helpers;
-pub use module_helpers::{
-    js_events_add_abort_listener, js_events_get_event_listeners, js_events_get_max_listeners,
-    js_events_init, js_events_listener_count, js_events_native_dispatch,
-    js_events_set_max_listeners,
-};
+pub use module_helpers::js_events_init;
+pub(crate) use module_helpers::js_events_native_dispatch;
 
 const TAG_FALSE_F64: f64 = f64::from_bits(0x7FFC_0000_0000_0003);
 const TAG_TRUE_F64: f64 = f64::from_bits(0x7FFC_0000_0000_0004);
@@ -66,21 +62,22 @@ unsafe fn event_target_ptr(value: f64) -> Option<*mut ObjectHeader> {
     }
 }
 
-/// node's emitter test for its helpers: an object whose `on` is callable (a
-/// `net.Socket` handle answers through the handle dispatch).
+/// node's emitter test for its helpers: an object or a native handle (a client
+/// request or response, an Agent) whose `on` is callable.
 unsafe fn event_helper_target(value: f64) -> Option<EventHelperTarget> {
     if let Some(target) = event_target_ptr(value) {
         return Some(EventHelperTarget::EventTarget(target));
     }
     let jsval = JSValue::from_bits(value.to_bits());
-    if !jsval.is_pointer() {
+    if !jsval.is_pointer() && !jsval.is_handle() {
         return None;
     }
     let addr = (value.to_bits() & POINTER_MASK_BITS) as i64;
-    if !perry_runtime::value::addr_class::is_above_handle_band(addr as usize) {
-        let is_socket = perry_runtime::object::net_socket_handle_probe()
+    let is_socket = !perry_runtime::value::addr_class::is_above_handle_band(addr as usize)
+        && perry_runtime::object::net_socket_handle_probe()
             .is_some_and(|probe| unsafe { probe(addr) });
-        return is_socket.then_some(EventHelperTarget::Emitter(value));
+    if is_socket {
+        return Some(EventHelperTarget::Emitter(value));
     }
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let value = scope.root_nanbox_f64(value);
@@ -143,8 +140,8 @@ fn result_array(value: f64) -> *mut ArrayHeader {
 fn invalid_arg_type_error(message: &str) -> perry_runtime::error::CoreError {
     let msg = js_string_from_bytes(message.as_ptr(), message.len() as u32);
     perry_runtime::node_submodules::register_error_code_pub(msg, "ERR_INVALID_ARG_TYPE");
-    let err = perry_runtime::error::CoreError::type_error(msg);
-    err
+
+    perry_runtime::error::CoreError::type_error(msg)
 }
 
 fn throw_invalid_arg_type(message: &str) -> ! {
@@ -286,12 +283,8 @@ fn closure_ptr_from_value(value: f64) -> Option<i64> {
     if (bits & !POINTER_MASK_BITS) != POINTER_TAG_BITS {
         return None;
     }
-    let ptr = (bits & POINTER_MASK_BITS) as usize;
-    if ptr >= MIN_HEAP_POINTER as usize && perry_runtime::closure::is_closure_ptr(ptr) {
-        Some(ptr as i64)
-    } else {
-        None
-    }
+    let callback = perry_runtime::closure::extract_closure_ptr(value);
+    (!callback.is_null()).then_some(callback as i64)
 }
 
 fn validate_listener_arg(value: f64, name: &str) -> i64 {

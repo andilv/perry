@@ -9,11 +9,11 @@ use perry_hir::Expr;
 
 use crate::nanbox::double_literal;
 use crate::rooting::{
-    any_operand_may_collect, with_rooted_accumulator, with_rooted_group, Arg, Repr,
+    Arg, Repr, any_operand_may_collect, with_rooted_accumulator, with_rooted_group,
 };
 use crate::types::{DOUBLE, I32, I64, PTR};
 
-use super::{emit_root_nanbox_store_for_expr, lower_expr, nanbox_pointer_inline, FnCtx};
+use super::{FnCtx, emit_root_nanbox_store_for_expr, lower_expr, nanbox_pointer_inline};
 
 /// Initialize a class evaluation's lexical self-binding `owner` with the
 /// evaluated class value `class_box`. `evaluation` is the `ClassExprFresh`
@@ -81,7 +81,7 @@ fn static_field_name_bytes(ctx: &mut FnCtx<'_>, field_name: &str) -> (String, St
 
 /// `C.x` through its compiled alias, unless the alias is detached
 /// (`TAG_HOLE` — see `class_static_alias_sync`): then the generic [[Get]].
-fn emit_detached_static_get(
+pub(super) fn emit_detached_static_get(
     ctx: &mut FnCtx<'_>,
     class_id: u32,
     field_name: &str,
@@ -118,13 +118,13 @@ fn emit_detached_static_get(
 /// `C.x = v`: when the compiled alias is detached, the generic [[Set]] runs in
 /// its own block and joins; the caller emits the attached store in the
 /// current block and then branches to the returned join block.
-fn emit_detached_static_put(
+pub(super) fn emit_detached_static_put(
     ctx: &mut FnCtx<'_>,
     class_id: u32,
     field_name: &str,
     global_name: &str,
     value: &str,
-) -> usize {
+) -> (usize, String, String) {
     let current = ctx.block().load(DOUBLE, &format!("@{global_name}"));
     let bits = ctx.block().bitcast_double_to_i64(&current);
     let detached = ctx
@@ -139,18 +139,21 @@ fn emit_detached_static_put(
     ctx.block().cond_br(&detached, &slow_l, &fast_l);
     ctx.current_block = slow_idx;
     let (bytes, len) = static_field_name_bytes(ctx, field_name);
-    ctx.block().call_void(
-        "js_class_static_field_put",
-        &[
-            (crate::types::I32, &(class_id as i32).to_string()),
-            (PTR, &bytes),
-            (crate::types::I64, &len),
-            (DOUBLE, value),
-        ],
-    );
+    let (_, kept) = super::helpers::store_keeping_value(ctx, value, true, |ctx| {
+        ctx.block().call_void(
+            "js_class_static_field_put",
+            &[
+                (crate::types::I32, &(class_id as i32).to_string()),
+                (PTR, &bytes),
+                (crate::types::I64, &len),
+                (DOUBLE, value),
+            ],
+        );
+    });
+    let slow_end = ctx.current_block_label();
     ctx.block().br(&join_l);
     ctx.current_block = fast_idx;
-    join_idx
+    (join_idx, kept, slow_end)
 }
 
 fn private_static_storage_name(class_id: u32, field_name: &str) -> String {
@@ -221,7 +224,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             {
                 let g_ref = format!("@{}", global_name);
                 // GC_STORE_AUDIT(ROOT): static field global slot is registered as a mutable GC root
-                // (register_module_globals_as_gc_roots walks ctx.static_field_globals).
+                // (`ModuleRoots` holds every static field global).
                 emit_root_nanbox_store_for_expr(ctx, &v, &g_ref, value);
             }
             // v0.5.747: also register the static field in the runtime
@@ -262,10 +265,14 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     ],
                 );
             }
-            if let Some(join_idx) = join_idx {
+            if let Some((join_idx, kept, detached_end)) = join_idx {
                 let join_l = ctx.block_label(join_idx);
+                let attached_end = ctx.current_block_label();
                 ctx.block().br(&join_l);
                 ctx.current_block = join_idx;
+                return Ok(ctx
+                    .block()
+                    .phi(DOUBLE, &[(&kept, &detached_end), (&v, &attached_end)]));
             }
             Ok(v)
         }
@@ -314,14 +321,14 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 None
             };
             let val = lower_expr(ctx, parent_expr)?;
-            if let Some(&class_id) = ctx.class_ids.get(class_name) {
-                if class_id != 0 {
-                    let cid_str = class_id.to_string();
-                    ctx.block().call_void(
-                        "js_register_class_parent_dynamic",
-                        &[(crate::types::I32, &cid_str), (DOUBLE, &val)],
-                    );
-                }
+            if let Some(&class_id) = ctx.class_ids.get(class_name)
+                && class_id != 0
+            {
+                let cid_str = class_id.to_string();
+                ctx.block().call_void(
+                    "js_register_class_parent_dynamic",
+                    &[(crate::types::I32, &cid_str), (DOUBLE, &val)],
+                );
             }
             if let Some(join_idx) = join {
                 let join_l = ctx.block_label(join_idx);
@@ -362,32 +369,33 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 lowered.push(v);
             }
             ctx.block().call_void("js_tdz_suppress_end", &[]);
-            if let Some(&class_id) = ctx.class_ids.get(class_name) {
-                if class_id != 0 && !lowered.is_empty() {
-                    let n = lowered.len();
-                    let buf = ctx.func.alloca_entry_array(DOUBLE, n);
-                    for (i, v) in lowered.iter().enumerate() {
-                        let slot =
-                            ctx.block()
-                                .gep(DOUBLE, &buf, &[(crate::types::I64, &i.to_string())]);
-                        ctx.block().store(DOUBLE, v, &slot);
-                    }
-                    let ptr_reg = ctx.block().next_reg();
-                    ctx.block().emit_raw(format!(
-                        "{} = getelementptr [{} x double], ptr {}, i64 0, i64 0",
-                        ptr_reg, n, buf
-                    ));
-                    let cid_str = class_id.to_string();
-                    let len_str = n.to_string();
-                    ctx.block().call_void(
-                        "js_class_register_capture_values",
-                        &[
-                            (crate::types::I32, &cid_str),
-                            (crate::types::PTR, &ptr_reg),
-                            (crate::types::I64, &len_str),
-                        ],
-                    );
+            if let Some(&class_id) = ctx.class_ids.get(class_name)
+                && class_id != 0
+                && !lowered.is_empty()
+            {
+                let n = lowered.len();
+                let buf = ctx.func.alloca_entry_array(DOUBLE, n);
+                for (i, v) in lowered.iter().enumerate() {
+                    let slot =
+                        ctx.block()
+                            .gep(DOUBLE, &buf, &[(crate::types::I64, &i.to_string())]);
+                    ctx.block().store(DOUBLE, v, &slot);
                 }
+                let ptr_reg = ctx.block().next_reg();
+                ctx.block().emit_raw(format!(
+                    "{} = getelementptr [{} x double], ptr {}, i64 0, i64 0",
+                    ptr_reg, n, buf
+                ));
+                let cid_str = class_id.to_string();
+                let len_str = n.to_string();
+                ctx.block().call_void(
+                    "js_class_register_capture_values",
+                    &[
+                        (crate::types::I32, &cid_str),
+                        (crate::types::PTR, &ptr_reg),
+                        (crate::types::I64, &len_str),
+                    ],
+                );
             }
             Ok(double_literal(f64::from_bits(0x7FFC_0000_0000_0001)))
         }
@@ -522,6 +530,9 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             fallback,
             prefer_fallback,
         } => {
+            if super::instance_capture::is_instance_capture(expr) {
+                return super::instance_capture::lower(ctx, expr);
+            }
             // The fallback (a synthesized `__perry_cap_*` ctor param) must be
             // lowered FIRST so its value is available regardless of whether the
             // class id resolves — and so its side-effect-free read happens in
@@ -605,18 +616,18 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 crate::lower_call::lower_operand_list_rooted(ctx, &rooted_operands)?;
             let key_v = rooted_values[0].clone();
             let val_v = rooted_values[1].clone();
-            if let Some(&class_id) = ctx.class_ids.get(class_name) {
-                if class_id != 0 {
-                    let cid_str = class_id.to_string();
-                    ctx.block().call_void(
-                        "js_class_register_static_symbol",
-                        &[
-                            (crate::types::I32, &cid_str),
-                            (DOUBLE, &key_v),
-                            (DOUBLE, &val_v),
-                        ],
-                    );
-                }
+            if let Some(&class_id) = ctx.class_ids.get(class_name)
+                && class_id != 0
+            {
+                let cid_str = class_id.to_string();
+                ctx.block().call_void(
+                    "js_class_register_static_symbol",
+                    &[
+                        (crate::types::I32, &cid_str),
+                        (DOUBLE, &key_v),
+                        (DOUBLE, &val_v),
+                    ],
+                );
             }
             let rooted_result = double_literal(f64::from_bits(0x7FFC_0000_0000_0001));
             rooted_group.release(ctx);
@@ -649,21 +660,19 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 .get(template)
                 .copied()
                 .filter(|cid| ctx.program_layouts.run_once_evaluated.contains(cid))
-            {
-                if let Expr::ClassExprFresh {
+                && let Expr::ClassExprFresh {
                     evaluated_parent: Some(parent),
                     ..
                 } = expr
-                {
-                    lower_expr(
-                        ctx,
-                        &Expr::RegisterClassParentDynamic {
-                            class_name: template.clone(),
-                            parent_expr: parent.clone(),
-                        },
-                    )?;
-                    return Ok(super::emit_class_value_cached(ctx, cid));
-                }
+            {
+                lower_expr(
+                    ctx,
+                    &Expr::RegisterClassParentDynamic {
+                        class_name: template.clone(),
+                        parent_expr: parent.clone(),
+                    },
+                )?;
+                return Ok(super::emit_class_value_cached(ctx, cid));
             }
             // #11759 (c′): the first evaluation is the shared class; the
             // fresh class object below is every later one.
@@ -865,7 +874,27 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 crate::lower_call::lower_operand_list_rooted(ctx, &rooted_operands)?;
             let key_v = rooted_values[0].clone();
             let val_v = rooted_values[1].clone();
-            if let Some(&class_id) = ctx.class_ids.get(class_name) {
+            // The name of a declared field also has its compiled alias.
+            let alias = match key.as_ref() {
+                Expr::String(name) => ctx
+                    .static_field_globals
+                    .get(&(class_name.clone(), name.clone()))
+                    .map(|global| (name.clone(), format!("@{global}"))),
+                _ => None,
+            };
+            if let (Some(&class_id), Some((name, slot))) = (ctx.class_ids.get(class_name), &alias) {
+                let (bytes, len) = static_field_name_bytes(ctx, name);
+                ctx.block().call_void(
+                    "js_class_register_static_field",
+                    &[
+                        (I32, &class_id.to_string()),
+                        (PTR, &bytes),
+                        (I64, &len),
+                        (DOUBLE, &val_v),
+                        (PTR, slot),
+                    ],
+                );
+            } else if let Some(&class_id) = ctx.class_ids.get(class_name) {
                 let cid_str = class_id.to_string();
                 ctx.block().call_void(
                     "js_class_register_static_symbol",
@@ -981,10 +1010,11 @@ fn static_this_store_slots(
             },
             _ => None,
         };
-        if let Some((object, name)) = stored {
-            if is_class(object) && !out.contains(&name) {
-                out.push(name);
-            }
+        if let Some((object, name)) = stored
+            && is_class(object)
+            && !out.contains(&name)
+        {
+            out.push(name);
         }
         perry_hir::walker::walk_expr_children(expr, &mut |child| names(child, is_class, out));
     }
@@ -1335,6 +1365,8 @@ pub(crate) fn lower_class_evaluation_object(ctx: &mut FnCtx<'_>, expr: &Expr) ->
             // Static fields and blocks execute only after every computed
             // name has been resolved, then in their original ClassBody
             // order. Each vector index is recorded by HIR lowering.
+            let has_static_accessor =
+                (ctx.classes.get(template)).is_some_and(|c| !c.static_accessor_names.is_empty());
             for step in static_init_order {
                 match step {
                     perry_hir::ClassFreshStaticInit::Named(index) => {
@@ -1351,6 +1383,17 @@ pub(crate) fn lower_class_evaluation_object(ctx: &mut FnCtx<'_>, expr: &Expr) ->
                             format!("@{}", ctx.strings.entry(key_idx).handle_global);
                         let value = lower_expr(ctx, init)?;
                         let obj = group.reread_emitted(ctx, rooted);
+                        if !name.starts_with('#') && has_static_accessor {
+                            let obj_box = nanbox_pointer_inline(ctx.block(), &obj);
+                            let key_box = ctx.block().load(DOUBLE, &key_handle_global);
+                            // DefineField: the field replaces an accessor.
+                            ctx.block().call(
+                                DOUBLE,
+                                "js_class_field_add",
+                                &[(DOUBLE, &obj_box), (DOUBLE, &key_box), (DOUBLE, &value)],
+                            );
+                            continue;
+                        }
                         let blk = ctx.block();
                         let key_box = blk.load(DOUBLE, &key_handle_global);
                         let key_bits = blk.bitcast_double_to_i64(&key_box);
@@ -1380,9 +1423,10 @@ pub(crate) fn lower_class_evaluation_object(ctx: &mut FnCtx<'_>, expr: &Expr) ->
                             "js_object_get_own_field_or_undef",
                             &[(DOUBLE, &obj_box), (PTR, &key_bytes), (I64, &key_len)],
                         );
+                        // DefineField: an inherited setter does not run.
                         ctx.block().call(
                             DOUBLE,
-                            "js_object_set_property_key",
+                            "js_class_field_add",
                             &[
                                 (DOUBLE, &obj_box),
                                 (DOUBLE, &resolved_key),
@@ -1457,78 +1501,78 @@ pub(crate) fn lower_computed_member_registration(
                 return Ok(double_literal(f64::from_bits(0x7FFC_0000_0000_0001)));
             }
             let key_v = lower_expr(ctx, key_expr)?;
-            if let Some(&class_id) = ctx.class_ids.get(class_name) {
-                if class_id != 0 {
-                    let registry_name = if *is_static {
-                        // A plain-named static registered in source order is
-                        // its declaration: one body, one `JsFunctionInfo`
-                        // (the one `CLASS_STATIC_METHODS` records).
-                        let declared = ctx
-                            .classes
-                            .get(class_name)
-                            .and_then(|c| {
-                                c.computed_members
-                                    .iter()
-                                    .find(|m| m.function.name == *method_name)
-                            })
-                            .and_then(|m| m.declared_static_method())
-                            .map(str::to_string);
-                        crate::codegen::static_method_registry_key(
-                            declared.as_deref().unwrap_or(method_name),
-                        )
+            if let Some(&class_id) = ctx.class_ids.get(class_name)
+                && class_id != 0
+            {
+                let registry_name = if *is_static {
+                    // A plain-named static registered in source order is
+                    // its declaration: one body, one `JsFunctionInfo`
+                    // (the one `CLASS_STATIC_METHODS` records).
+                    let declared = ctx
+                        .classes
+                        .get(class_name)
+                        .and_then(|c| {
+                            c.computed_members
+                                .iter()
+                                .find(|m| m.function.name == *method_name)
+                        })
+                        .and_then(|m| m.declared_static_method())
+                        .map(str::to_string);
+                    crate::codegen::static_method_registry_key(
+                        declared.as_deref().unwrap_or(method_name),
+                    )
+                } else {
+                    method_name.clone()
+                };
+                if let Some(llvm_name) = ctx.methods.get(&(class_name.clone(), registry_name)) {
+                    let func_ref = format!("@{}", llvm_name);
+                    let func_i64 = ctx.block().ptrtoint(&func_ref, I64);
+                    let cid_str = class_id.to_string();
+                    let param_count_str = param_count.to_string();
+                    let is_static_str = (*is_static as i64).to_string();
+                    let has_rest_str = (*has_rest as i64).to_string();
+                    let definition_order_str = definition_order.to_string();
+                    // A static one's own function object runs its
+                    // closure-convention entry's `JsFunctionInfo` (string pool).
+                    // An instance one names its `__eclo` entry exactly when
+                    // the string pool defines one
+                    // (`emit_computed_generator_entries`): a generator, or a
+                    // home-reading body of a per-evaluation class (`owner`).
+                    // A declaration's super-reading body shares its direct
+                    // body and has no such entry.
+                    let generator = ctx.classes.get(class_name).is_some_and(|c| {
+                        c.computed_members.iter().any(|m| {
+                            m.function.name == *method_name
+                                && crate::codegen::helpers::body_needs_explicit_method_owner(
+                                    &m.function.body,
+                                    owner.is_some(),
+                                )
+                        })
+                    });
+                    let entry_i64 = if !*is_static && generator {
+                        let info = ctx.block().fn_info_ref(&format!("{llvm_name}__eclo"));
+                        ctx.block().ptrtoint(&info, I64)
+                    } else if *is_static {
+                        let info = ctx.block().fn_info_ref(&format!("{llvm_name}__clo"));
+                        ctx.block().ptrtoint(&info, I64)
                     } else {
-                        method_name.clone()
+                        "0".to_string()
                     };
-                    if let Some(llvm_name) = ctx.methods.get(&(class_name.clone(), registry_name)) {
-                        let func_ref = format!("@{}", llvm_name);
-                        let func_i64 = ctx.block().ptrtoint(&func_ref, I64);
-                        let cid_str = class_id.to_string();
-                        let param_count_str = param_count.to_string();
-                        let is_static_str = (*is_static as i64).to_string();
-                        let has_rest_str = (*has_rest as i64).to_string();
-                        let definition_order_str = definition_order.to_string();
-                        // A static one's own function object runs its
-                        // closure-convention entry's `JsFunctionInfo` (string pool).
-                        // An instance one names its `__eclo` entry exactly when
-                        // the string pool defines one
-                        // (`emit_computed_generator_entries`): a generator, or a
-                        // home-reading body of a per-evaluation class (`owner`).
-                        // A declaration's super-reading body shares its direct
-                        // body and has no such entry.
-                        let generator = ctx.classes.get(class_name).is_some_and(|c| {
-                            c.computed_members.iter().any(|m| {
-                                m.function.name == *method_name
-                                    && crate::codegen::helpers::body_needs_explicit_method_owner(
-                                        &m.function.body,
-                                        owner.is_some(),
-                                    )
-                            })
-                        });
-                        let entry_i64 = if !*is_static && generator {
-                            let info = ctx.block().fn_info_ref(&format!("{llvm_name}__eclo"));
-                            ctx.block().ptrtoint(&info, I64)
-                        } else if *is_static {
-                            let info = ctx.block().fn_info_ref(&format!("{llvm_name}__clo"));
-                            ctx.block().ptrtoint(&info, I64)
-                        } else {
-                            "0".to_string()
-                        };
-                        let owner_v = owner.map_or_else(undefined, |owner| owner(ctx));
-                        ctx.block().call_void(
-                            "js_register_class_computed_method",
-                            &[
-                                (I64, &cid_str),
-                                (DOUBLE, &key_v),
-                                (I64, &func_i64),
-                                (I64, &param_count_str),
-                                (I64, &is_static_str),
-                                (I64, &has_rest_str),
-                                (I64, &definition_order_str),
-                                (I64, &entry_i64),
-                                (DOUBLE, &owner_v),
-                            ],
-                        );
-                    }
+                    let owner_v = owner.map_or_else(undefined, |owner| owner(ctx));
+                    ctx.block().call_void(
+                        "js_register_class_computed_method",
+                        &[
+                            (I64, &cid_str),
+                            (DOUBLE, &key_v),
+                            (I64, &func_i64),
+                            (I64, &param_count_str),
+                            (I64, &is_static_str),
+                            (I64, &has_rest_str),
+                            (I64, &definition_order_str),
+                            (I64, &entry_i64),
+                            (DOUBLE, &owner_v),
+                        ],
+                    );
                 }
             }
             Ok(double_literal(f64::from_bits(0x7FFC_0000_0000_0001)))
@@ -1546,55 +1590,55 @@ pub(crate) fn lower_computed_member_registration(
                 return Ok(double_literal(f64::from_bits(0x7FFC_0000_0000_0001)));
             }
             let key_v = lower_expr(ctx, key_expr)?;
-            if let Some(&class_id) = ctx.class_ids.get(class_name) {
-                if class_id != 0 {
-                    let getter_i64 = getter_name
-                        .as_ref()
-                        .and_then(|name| {
-                            let registry_name = if *is_static {
-                                crate::codegen::static_method_registry_key(name)
-                            } else {
-                                name.clone()
-                            };
-                            ctx.methods.get(&(class_name.clone(), registry_name))
-                        })
-                        .map(|llvm_name| {
-                            let func_ref = format!("@{}", llvm_name);
-                            ctx.block().ptrtoint(&func_ref, I64)
-                        })
-                        .unwrap_or_else(|| "0".to_string());
-                    let setter_i64 = setter_name
-                        .as_ref()
-                        .and_then(|name| {
-                            let registry_name = if *is_static {
-                                crate::codegen::static_method_registry_key(name)
-                            } else {
-                                name.clone()
-                            };
-                            ctx.methods.get(&(class_name.clone(), registry_name))
-                        })
-                        .map(|llvm_name| {
-                            let func_ref = format!("@{}", llvm_name);
-                            ctx.block().ptrtoint(&func_ref, I64)
-                        })
-                        .unwrap_or_else(|| "0".to_string());
-                    let cid_str = class_id.to_string();
-                    let is_static_str = (*is_static as i64).to_string();
-                    let definition_order_str = definition_order.to_string();
-                    let owner_v = owner.map_or_else(undefined, |owner| owner(ctx));
-                    ctx.block().call_void(
-                        "js_register_class_computed_accessor",
-                        &[
-                            (I64, &cid_str),
-                            (DOUBLE, &key_v),
-                            (I64, &getter_i64),
-                            (I64, &setter_i64),
-                            (I64, &is_static_str),
-                            (I64, &definition_order_str),
-                            (DOUBLE, &owner_v),
-                        ],
-                    );
-                }
+            if let Some(&class_id) = ctx.class_ids.get(class_name)
+                && class_id != 0
+            {
+                let getter_i64 = getter_name
+                    .as_ref()
+                    .and_then(|name| {
+                        let registry_name = if *is_static {
+                            crate::codegen::static_method_registry_key(name)
+                        } else {
+                            name.clone()
+                        };
+                        ctx.methods.get(&(class_name.clone(), registry_name))
+                    })
+                    .map(|llvm_name| {
+                        let func_ref = format!("@{}", llvm_name);
+                        ctx.block().ptrtoint(&func_ref, I64)
+                    })
+                    .unwrap_or_else(|| "0".to_string());
+                let setter_i64 = setter_name
+                    .as_ref()
+                    .and_then(|name| {
+                        let registry_name = if *is_static {
+                            crate::codegen::static_method_registry_key(name)
+                        } else {
+                            name.clone()
+                        };
+                        ctx.methods.get(&(class_name.clone(), registry_name))
+                    })
+                    .map(|llvm_name| {
+                        let func_ref = format!("@{}", llvm_name);
+                        ctx.block().ptrtoint(&func_ref, I64)
+                    })
+                    .unwrap_or_else(|| "0".to_string());
+                let cid_str = class_id.to_string();
+                let is_static_str = (*is_static as i64).to_string();
+                let definition_order_str = definition_order.to_string();
+                let owner_v = owner.map_or_else(undefined, |owner| owner(ctx));
+                ctx.block().call_void(
+                    "js_register_class_computed_accessor",
+                    &[
+                        (I64, &cid_str),
+                        (DOUBLE, &key_v),
+                        (I64, &getter_i64),
+                        (I64, &setter_i64),
+                        (I64, &is_static_str),
+                        (I64, &definition_order_str),
+                        (DOUBLE, &owner_v),
+                    ],
+                );
             }
             Ok(double_literal(f64::from_bits(0x7FFC_0000_0000_0001)))
         }

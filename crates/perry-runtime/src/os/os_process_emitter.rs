@@ -2,6 +2,7 @@
 //! semantics) extracted from `os.rs` to keep it under the 2000-line cap.
 //! `use super::*` preserves parent visibility; os.rs re-exports via glob.
 use super::*;
+use crate::os_hook_slots::UncaughtSource;
 
 #[derive(Clone, Copy)]
 struct ProcessListener {
@@ -14,6 +15,10 @@ struct ProcessEmitter {
     events: HashMap<String, Vec<ProcessListener>>,
     event_order: Vec<String>,
     max_listeners: f64,
+    /// `process.setUncaughtExceptionCaptureCallback`; null when none is set.
+    capture: *const crate::closure::ClosureHeader,
+    /// `process.addUncaughtExceptionCaptureCallback`, oldest first.
+    auxiliary_captures: Vec<*const crate::closure::ClosureHeader>,
 }
 
 impl ProcessEmitter {
@@ -22,6 +27,8 @@ impl ProcessEmitter {
             events: HashMap::new(),
             event_order: Vec::new(),
             max_listeners: 10.0,
+            capture: std::ptr::null(),
+            auxiliary_captures: Vec::new(),
         }
     }
 
@@ -62,6 +69,10 @@ pub(crate) fn process_emitter_root_scanner(visitor: &mut crate::gc::RuntimeRootV
                 visitor.visit_raw_const_ptr_slot(&mut listener.callback);
                 visitor.visit_raw_const_ptr_slot(&mut listener.raw_wrapper);
             }
+        }
+        visitor.visit_raw_const_ptr_slot(&mut emitter.capture);
+        for callback in &mut emitter.auxiliary_captures {
+            visitor.visit_raw_const_ptr_slot(callback);
         }
     });
 }
@@ -114,16 +125,8 @@ fn validate_listener(listener_bits: i64) -> *const crate::closure::ClosureHeader
 /// the lookup-style methods (`removeListener`/`off`/`listenerCount`) where
 /// Node simply finds no match for a non-callable rather than raising. A
 /// non-closure value yields a null pointer that matches no stored listener.
-fn listener_lookup_ptr(listener_bits: i64) -> *const crate::closure::ClosureHeader {
-    let value = f64::from_bits(listener_bits as u64);
-    let jv = crate::value::JSValue::from_bits(value.to_bits());
-    if jv.is_pointer() {
-        let ptr = jv.as_pointer::<u8>() as usize;
-        if crate::closure::is_closure_ptr(ptr) {
-            return ptr as *const crate::closure::ClosureHeader;
-        }
-    }
-    std::ptr::null()
+pub(crate) fn listener_lookup_ptr(listener_bits: i64) -> *const crate::closure::ClosureHeader {
+    crate::closure::extract_closure_ptr(f64::from_bits(listener_bits as u64))
 }
 
 extern "C" fn process_once_raw_wrapper(
@@ -166,7 +169,7 @@ extern "C" fn process_once_raw_wrapper(
         };
     }
     let len = crate::array::js_array_length(arr) as usize;
-    let mut args = Vec::with_capacity(len);
+    let mut args = crate::gc::HeldValues::with_capacity(len);
     for i in 0..len {
         args.push(crate::array::js_array_get_f64(arr, i as u32));
     }
@@ -248,14 +251,16 @@ fn register_process_listener(
         return process_namespace_value();
     };
 
+    // Made before the borrow: its allocations can collect, and the root
+    // scanner borrows the emitter.
+    let raw_wrapper = if once {
+        create_process_once_raw_wrapper(callback)
+    } else {
+        std::ptr::null()
+    };
     PROCESS_EMITTER.with(|emitter| {
         let mut emitter = emitter.borrow_mut();
         emitter.ensure_event_order(&event);
-        let raw_wrapper = if once {
-            create_process_once_raw_wrapper(callback)
-        } else {
-            std::ptr::null()
-        };
         let listener = ProcessListener {
             callback,
             raw_wrapper,
@@ -352,38 +357,104 @@ fn listener_array(event_bits: i64, raw: bool) -> *mut ArrayHeader {
     arr
 }
 
-pub(crate) fn emit_process_event(event: &str, args: &[f64]) -> bool {
-    let listeners = PROCESS_EMITTER.with(|emitter| {
+/// Take a `once` listener out of the list, right before it runs. `false`: a
+/// nested emit of the same event has already run it.
+fn claim_once_listener(event: &str, raw_wrapper: *const crate::closure::ClosureHeader) -> bool {
+    let target = crate::closure::js_closure_get_capture_f64(raw_wrapper, 0);
+    if !crate::value::JSValue::from_bits(target.to_bits()).is_pointer() {
+        return false;
+    }
+    crate::closure::js_closure_set_capture_f64(
+        raw_wrapper as *mut crate::closure::ClosureHeader,
+        0,
+        f64::from_bits(crate::value::TAG_UNDEFINED),
+    );
+    PROCESS_EMITTER.with(|emitter| {
         let mut emitter = emitter.borrow_mut();
-        let Some(listeners) = emitter.events.get_mut(event) else {
-            return Vec::new();
-        };
-        let snapshot = listeners.clone();
-        if snapshot.iter().any(|listener| listener.once) {
-            listeners.retain(|listener| !listener.once);
+        if let Some(listeners) = emitter.events.get_mut(event) {
+            listeners.retain(|listener| listener.raw_wrapper != raw_wrapper);
         }
         emitter.prune_event_if_empty(event);
-        snapshot
     });
+    true
+}
+
+pub(crate) fn emit_process_event(event: &str, args: &[f64]) -> bool {
+    emit_process_event_from(event, args, false) == Some(true)
+}
+
+extern "C" fn next_turn(
+    _closure: *const crate::closure::ClosureHeader,
+    _this: crate::closure::JsThis,
+) -> f64 {
+    f64::from_bits(crate::value::TAG_UNDEFINED)
+}
+
+/// Emit `event` and report whether it had a listener.
+///
+/// `by_host`: an event of the process itself. A listener's throw is then an
+/// uncaught exception, and `None` is returned; out of a program's own `emit` it
+/// reaches the caller.
+pub(crate) fn emit_process_event_from(event: &str, args: &[f64], by_host: bool) -> Option<bool> {
+    let listeners = PROCESS_EMITTER
+        .with(|emitter| emitter.borrow().events.get(event).cloned())
+        .unwrap_or_default();
 
     if listeners.is_empty() {
         if event == "error" {
             throw_unhandled_error_event(args);
         }
-        return false;
+        return Some(false);
     }
 
-    for listener in listeners {
-        unsafe {
-            crate::closure::js_closure_call_array(
-                listener.callback as i64,
-                crate::closure::plain_call_receiver(),
-                args.as_ptr(),
-                args.len() as i64,
-            );
+    // A listener can collect: the ones after it are called at their current
+    // address, with the current arguments.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let _buffer = unsafe { scope.hold_buffer(args.as_ptr(), args.len()) };
+    let args = scope.root_args(args);
+    let mut callbacks_keep = crate::gc::RootedSlice::new();
+    let callbacks: Vec<_> = listeners
+        .iter()
+        .map(|listener| {
+            let wrapper = scope
+                .root_raw_const_ptr(listener.raw_wrapper)
+                .held(&mut callbacks_keep);
+            (
+                scope
+                    .root_raw_const_ptr(listener.callback)
+                    .held(&mut callbacks_keep),
+                wrapper,
+            )
+        })
+        .collect();
+    for ((callback, wrapper), listener) in callbacks.iter().zip(&listeners) {
+        if listener.once && !wrapper.with_const_ptr(|wrapper| claim_once_listener(event, wrapper)) {
+            continue;
+        }
+        let args = args.to_vec();
+        let call = || {
+            callback.with_const_ptr(|callback: *const crate::closure::ClosureHeader| unsafe {
+                crate::closure::js_closure_call_array(
+                    callback as i64,
+                    crate::closure::plain_call_receiver(),
+                    args.as_ptr(),
+                    args.len() as i64,
+                )
+            })
+        };
+        if !by_host {
+            call();
+        } else if crate::exception::run_host_callback(call).is_none() {
+            if event == "beforeExit" {
+                // Node runs one more turn of the loop after a handled error,
+                // and 'beforeExit' again behind it.
+                let turn = crate::closure::js_closure_alloc(crate::fn_info!(next_turn, 0), 0);
+                crate::timer::schedule_native_immediate(turn as i64, &[], "Immediate");
+            }
+            return None;
         }
     }
-    true
+    Some(true)
 }
 
 /// process.on(event, listener) — register an event listener.
@@ -493,6 +564,12 @@ pub extern "C" fn js_process_emit_exit(code: f64) {
     let _ = emit_process_event("exit", &[code]);
 }
 
+/// Let the natural exit emit `exit` after an earlier emit that ended in an
+/// error the program caught.
+pub(crate) fn rearm_process_exit_event() {
+    PROCESS_EXIT_EVENT_EMITTED.with(|emitted| emitted.set(false));
+}
+
 /// Whether the one-shot `exit` emit has already happened on this thread.
 pub(crate) fn process_exit_event_emitted() -> bool {
     PROCESS_EXIT_EVENT_EMITTED.with(|emitted| emitted.get())
@@ -510,7 +587,11 @@ pub extern "C" fn js_process_signal_drain() -> i32 {
             // Node refreshes the TTY streams' size before user listeners run.
             crate::os::refresh_tty_stream_sizes();
         }
-        if emit_process_event(event, &[]) {
+        // Node calls a signal listener with the signal's name and number.
+        let name = js_string_from_bytes(event.as_ptr(), event.len() as u32);
+        let name = crate::value::js_nanbox_string(name as i64);
+        let number = f64::from(super::signal::process_signal_number(event));
+        if emit_process_event_from(event, &[name, number], true) != Some(false) {
             count += 1;
         }
         sync_process_signal_listener(event);
@@ -541,13 +622,12 @@ pub extern "C" fn js_process_remove_listener(event_bits: i64, listener_bits: i64
     if let Some(event) = coerce_event_name(event_bits) {
         PROCESS_EMITTER.with(|emitter| {
             let mut emitter = emitter.borrow_mut();
-            if let Some(listeners) = emitter.events.get_mut(&event) {
-                if let Some(pos) = listeners
+            if let Some(listeners) = emitter.events.get_mut(&event)
+                && let Some(pos) = listeners
                     .iter()
                     .rposition(|listener| process_listener_matches(listener, handler))
-                {
-                    listeners.remove(pos);
-                }
+            {
+                listeners.remove(pos);
             }
             emitter.prune_event_if_empty(&event);
         });
@@ -704,35 +784,115 @@ pub(crate) fn test_seed_process_event_listener_root(
     });
 }
 
-#[cfg(test)]
-pub(crate) fn test_process_event_listener_root_snapshot() -> usize {
-    PROCESS_EMITTER.with(|emitter| {
-        emitter
-            .borrow()
-            .events
-            .get("__test__")
-            .and_then(|listeners| listeners.first())
-            .map(|listener| listener.callback as usize)
-            .unwrap_or(0)
-    })
+pub(crate) fn has_uncaught_capture() -> bool {
+    PROCESS_EMITTER.with(|emitter| !emitter.borrow().capture.is_null())
 }
 
-/// Report `error` to 'uncaughtException' listeners; with none, end the
-/// process. A listener that throws ends it too (Node's `_fatalException`):
-/// its error never reaches the listeners, so a listener that always throws
-/// cannot loop.
-pub fn emit_process_uncaught_exception(error: f64) {
-    let mut handled = false;
-    if crate::exception::trap(|| handled = emit_process_event("uncaughtException", &[error]))
-        .is_none()
-    {
-        let thrown = crate::exception::js_get_exception();
-        crate::exception::js_clear_exception();
-        crate::exception::exit_on_uncaught_listener_throw(thrown);
+/// Set the capture callback, or clear it with null.
+pub(crate) fn set_uncaught_capture(callback: *const crate::closure::ClosureHeader) {
+    PROCESS_EMITTER.with(|emitter| emitter.borrow_mut().capture = callback);
+}
+
+pub(crate) fn add_uncaught_capture(callback: *const crate::closure::ClosureHeader) {
+    PROCESS_EMITTER.with(|emitter| emitter.borrow_mut().auxiliary_captures.push(callback));
+}
+
+/// Offer an uncaught `error` to the program: Node's `process._fatalException`.
+/// `true`: a capture callback or an 'uncaughtException' listener took it.
+/// A callback that throws ends the process: its error never reaches the
+/// listeners, so a listener that always throws cannot loop.
+pub(crate) fn take_uncaught_exception(error: f64, source: UncaughtSource) -> bool {
+    match crate::exception::catch_js_throw(|| offer_uncaught_exception(error, source)) {
+        Ok(taken) => taken,
+        Err(thrown) => crate::exception::exit_on_uncaught_listener_throw(thrown),
     }
-    if !handled {
-        crate::exception::exit_on_uncaught(error);
+}
+
+fn offer_uncaught_exception(error: f64, source: UncaughtSource) -> bool {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let error = scope.root_nanbox_f64(error);
+    let origin = match source {
+        UncaughtSource::Rejection => "unhandledRejection",
+        // Node raises the entry's rejection as a plain exception when a capture
+        // callback is set; the auxiliary callbacks do not count.
+        UncaughtSource::EsmEntry if !has_uncaught_capture() => "unhandledRejection",
+        UncaughtSource::EsmEntry | UncaughtSource::Throw => "uncaughtException",
+    };
+    let origin = crate::string::js_string_from_bytes(origin.as_ptr(), origin.len() as u32);
+    let origin = scope.root_nanbox_f64(crate::value::js_nanbox_string(origin as i64));
+    let args = || [error.get_nanbox_f64(), origin.get_nanbox_f64()];
+    emit_process_event("uncaughtExceptionMonitor", &args());
+
+    let capture = |callback: *const crate::closure::ClosureHeader| {
+        let error = error.get_nanbox_f64();
+        let this = crate::closure::plain_call_receiver();
+        unsafe { crate::closure::js_closure_call_array(callback as i64, this, &error, 1) }
+    };
+    let (primary, count) = PROCESS_EMITTER.with(|emitter| {
+        let emitter = emitter.borrow();
+        (emitter.capture, emitter.auxiliary_captures.len())
+    });
+    if !primary.is_null() {
+        capture(primary);
+        return true;
     }
+    for i in (0..count).rev() {
+        let callback = PROCESS_EMITTER.with(|emitter| emitter.borrow().auxiliary_captures[i]);
+        if capture(callback).to_bits() == crate::value::TAG_TRUE {
+            return true;
+        }
+    }
+    emit_process_event("uncaughtException", &args())
+}
+
+/// What an unhandled rejection raises as an uncaught exception: `reason` itself
+/// when it is an error, else an `ERR_UNHANDLED_REJECTION` that names it (Node's
+/// `throwUnhandledRejectionsMode`). Node's `isErrorLike` asks for an own
+/// `stack`; an object that only inherits from `Error` counts here too, since
+/// an `AssertionError` has no own `stack` in Perry.
+pub(crate) fn unhandled_rejection_error(reason: f64) -> f64 {
+    let value = crate::value::JSValue::from_bits(reason.to_bits());
+    let function =
+        value.is_pointer() && crate::closure::is_closure_ptr(value.as_pointer::<u8>() as usize);
+    let object =
+        value.is_pointer() && !function && unsafe { crate::symbol::js_is_symbol(reason) } == 0;
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let reason = scope.root_nanbox_f64(reason);
+    if object {
+        let stack = crate::string::js_string_from_bytes(b"stack".as_ptr(), 5);
+        let stack = crate::value::js_nanbox_string(stack as i64);
+        let own = crate::object::js_object_has_own(reason.get_nanbox_f64(), stack);
+        if own.to_bits() == crate::value::TAG_TRUE
+            || crate::error::is_error_like(reason.get_nanbox_f64())
+        {
+            return reason.get_nanbox_f64();
+        }
+    }
+    let bits = reason.get_nanbox_f64().to_bits();
+    let named = if function {
+        let closure = (bits & crate::value::POINTER_MASK) as usize;
+        crate::node_vm::function_source_for_closure(closure)
+    } else {
+        crate::object::render_incompatible_receiver(bits)
+    };
+    let message = format!(
+        "This error originated either by throwing inside of an async function without a catch \
+         block, or by rejecting a promise which was not handled with .catch(). The promise \
+         rejected with the reason \"{named}\"."
+    );
+    let message = crate::string::js_string_from_bytes(message.as_ptr(), message.len() as u32);
+    let error = crate::error::CoreError::named(b"UnhandledPromiseRejection", message);
+    let error = scope.root_nanbox_f64(error.value());
+    for (key, text) in [
+        ("code", "ERR_UNHANDLED_REJECTION"),
+        ("name", "UnhandledPromiseRejection"),
+    ] {
+        let text = crate::string::js_string_from_bytes(text.as_ptr(), text.len() as u32);
+        let text = crate::value::js_nanbox_string(text as i64);
+        let address = crate::value::js_nanbox_get_pointer(error.get_nanbox_f64()) as usize;
+        crate::node_submodules::set_error_user_prop(address, key, text);
+    }
+    error.get_nanbox_f64()
 }
 
 use crate::process::tick_args::collect_emit_args;

@@ -13,15 +13,8 @@ pub extern "C" fn js_buffer_to_string_range(
     start: i32,
     end: i32,
 ) -> *mut StringHeader {
-    let buf_ptr = {
-        let bits = buf_ptr as u64;
-        let top16 = bits >> 48;
-        if top16 >= 0x7FF8 {
-            (bits & 0x0000_FFFF_FFFF_FFFF) as *const BufferHeader
-        } else {
-            buf_ptr
-        }
-    };
+    let buf_ptr =
+        crate::value::addr_class::word_payload_addr(buf_ptr as u64) as *const BufferHeader;
     if buf_ptr.is_null() || (buf_ptr as usize) < 0x1000 {
         return js_string_from_bytes(ptr::null(), 0);
     }
@@ -54,15 +47,8 @@ pub extern "C" fn js_buffer_to_string(
     // NaN-boxes Buffer pointers with POINTER_TAG (0x7FFD), and the dispatch
     // path in `js_value_to_string_with_encoding` below passes the raw bits
     // straight through.
-    let buf_ptr = {
-        let bits = buf_ptr as u64;
-        let top16 = bits >> 48;
-        if top16 >= 0x7FF8 {
-            (bits & 0x0000_FFFF_FFFF_FFFF) as *const BufferHeader
-        } else {
-            buf_ptr
-        }
-    };
+    let buf_ptr =
+        crate::value::addr_class::word_payload_addr(buf_ptr as u64) as *const BufferHeader;
     if buf_ptr.is_null() || (buf_ptr as usize) < 0x1000 {
         return js_string_from_bytes(ptr::null(), 0);
     }
@@ -81,13 +67,19 @@ pub extern "C" fn js_buffer_to_string(
 
 /// A decode whose result would exceed `MAX_STRING_LENGTH` UTF-16 units: the
 /// caller throws `ERR_STRING_TOO_LONG` once nothing Rust-owned is pending.
-pub(crate) struct StringTooLong;
+pub struct StringTooLong;
+
+impl StringTooLong {
+    pub fn throw(self) -> ! {
+        crate::string::throw_string_too_long()
+    }
+}
 
 /// Decode `bytes` in `encoding` (0 = utf8, 1 = hex, 2 = base64,
 /// 3 = base64url, 4 = latin1, 5 = ascii, 6 = utf16le). The result length is
 /// known from the encoding before anything is built; UTF-8 is measured after
 /// decoding (see [`try_utf8_string`]).
-pub(crate) fn decode_bytes_to_string(
+pub fn decode_bytes_to_string(
     bytes: &[u8],
     encoding: i32,
 ) -> Result<*mut StringHeader, StringTooLong> {
@@ -148,8 +140,10 @@ fn ascii_bytes_to_string(bytes: &[u8]) -> *mut StringHeader {
 /// is built as WTF-8 (#15735).
 fn utf16le_bytes_to_string(bytes: &[u8]) -> *mut StringHeader {
     let units = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair));
     let mut out = Vec::with_capacity(bytes.len() / 2 * 3);
     let mut buf = [0u8; 4];
     for unit in char::decode_utf16(units) {
@@ -218,28 +212,39 @@ fn encodes_on_to_string(addr: usize) -> bool {
         && super::buffer_brand(addr) != Some(super::BufferBrand::Uint8Array)
 }
 
+/// Is the `toString` of the Node Buffer at `addr` still the builtin of
+/// `Buffer.prototype`? The buffer has neither a `toString` nor a `[[Prototype]]`
+/// of its own, both of which live only in its property bag, and the program has
+/// not written `Buffer.prototype`.
+fn to_string_is_builtin(addr: usize) -> bool {
+    use crate::object::builtin_proto::{BuiltinProto, prototype_unwritten};
+    // SAFETY: the caller proved `addr` a live byte cell.
+    let bag = unsafe { super::store::bag(addr) };
+    prototype_unwritten(BuiltinProto::Buffer)
+        && (bag.is_null()
+            || (!super::buffer_has_own_prop(addr, "toString")
+                && crate::object::prototype_chain::object_static_prototype(addr).is_none()))
+}
+
 /// The buffer behind `value` when `value.toString(arg)` reads `arg` as an
-/// encoding. A buffer is `POINTER_TAG`-boxed or a raw heap word; the payload of
-/// any other tag (the bytes of a short string, a string header) is no buffer
-/// address and must not be dereferenced as one.
+/// encoding: its method is the builtin ([`to_string_is_builtin`]). A buffer is
+/// `POINTER_TAG`-boxed; any other word is no buffer address.
 fn encoding_receiver(value: f64) -> Option<*const BufferHeader> {
     let bits = value.to_bits();
     let addr = if crate::value::JSValue::from_bits(bits).is_pointer() {
         (bits & 0x0000_FFFF_FFFF_FFFF) as usize
-    } else if bits >> 48 == 0 && bits >= 0x1000 && super::header_is_owned(bits as usize) {
-        // Raw word: the allocator vouches before the brand read (#10694).
-        bits as usize
     } else {
         return None;
     };
-    encodes_on_to_string(addr).then_some(addr as *const BufferHeader)
+    (encodes_on_to_string(addr) && to_string_is_builtin(addr))
+        .then_some(addr as *const BufferHeader)
 }
 
 /// Universal `.toString(encoding?)` dispatch used by the LLVM backend's
 /// `lower_call.rs` for chained `.toString(arg)` calls where the receiver
 /// type is not statically known.
 ///
-/// - If the receiver is a byte-indexed buffer (POINTER_TAG-boxed or raw),
+/// - If the receiver is a byte-indexed buffer (POINTER_TAG-boxed),
 ///   route to `js_buffer_to_string` with the encoding tag.
 /// - Otherwise fall through to `js_jsvalue_to_string` (encoding ignored,
 ///   matches Node behavior for non-Buffer values like numbers/objects).
@@ -261,8 +266,9 @@ crate::cteval!(pure);
 /// radix (ECMAScript coerces a string radix via ToNumber — `(255).toString("16")`
 /// === `"ff"`, #2864). We can only disambiguate at runtime by the receiver's
 /// type, so codegen passes both the pre-parsed encoding `enc_tag` and the raw
-/// NaN-boxed `arg` value. Buffers use the encoding; every other receiver is
-/// `js_value_to_string_method_arg`'s.
+/// NaN-boxed `arg` value. Buffers whose `toString` is the builtin use the
+/// encoding; every other receiver is `js_value_to_string_method_arg`'s, the
+/// ordinary method call.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_value_to_string_with_encoding_or_radix(
     value: f64,
@@ -272,6 +278,25 @@ pub extern "C" fn js_value_to_string_with_encoding_or_radix(
     if let Some(buffer) = encoding_receiver(value) {
         let text = js_buffer_to_string(buffer, enc_tag);
         return f64::from_bits(crate::value::JSValue::string_ptr(text).bits());
+    }
+    crate::value::js_value_to_string_method_arg(value, arg)
+}
+
+/// `value.toString(arg)` whose method was read before `arg` was evaluated, and
+/// was the builtin of a number or of a Buffer: what `arg` did to the receiver or
+/// to its prototype does not count.
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn js_builtin_to_string_arg(value: f64, arg: f64) -> f64 {
+    let bits = value.to_bits();
+    let addr = (bits & crate::value::POINTER_MASK) as usize;
+    if crate::value::JSValue::from_bits(bits).is_pointer() && encodes_on_to_string(addr) {
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let args = [arg];
+        let args = scope.root_args(&args);
+        // SAFETY: a live Buffer, held by the caller's root of `value`.
+        return unsafe {
+            crate::object::buffer_dispatch::buffer_to_string_call(addr as *mut BufferHeader, args)
+        };
     }
     crate::value::js_value_to_string_method_arg(value, arg)
 }
@@ -316,15 +341,8 @@ crate::cteval!(pure);
 #[unsafe(no_mangle)]
 pub extern "C" fn js_buffer_length(buf_ptr: *const BufferHeader) -> i32 {
     // Strip NaN-boxing tags if present (POINTER_TAG-boxed buffer pointers).
-    let buf_ptr = {
-        let bits = buf_ptr as u64;
-        let top16 = bits >> 48;
-        if top16 >= 0x7FF8 {
-            (bits & 0x0000_FFFF_FFFF_FFFF) as *const BufferHeader
-        } else {
-            buf_ptr
-        }
-    };
+    let buf_ptr =
+        crate::value::addr_class::word_payload_addr(buf_ptr as u64) as *const BufferHeader;
     if buf_ptr.is_null() || (buf_ptr as usize) < 0x1000 {
         return 0;
     }
@@ -337,14 +355,8 @@ pub extern "C" fn js_buffer_length(buf_ptr: *const BufferHeader) -> i32 {
 /// values rather than the byte buffer reinterpreted as f64s. Issue #578.
 pub fn buffer_to_array(buf_ptr: *const BufferHeader) -> *mut ArrayHeader {
     // Strip NaN-box if present.
-    let buf_ptr = {
-        let bits = buf_ptr as u64;
-        if (bits >> 48) >= 0x7FF8 {
-            (bits & 0x0000_FFFF_FFFF_FFFF) as *const BufferHeader
-        } else {
-            buf_ptr
-        }
-    };
+    let buf_ptr =
+        crate::value::addr_class::word_payload_addr(buf_ptr as u64) as *const BufferHeader;
     if buf_ptr.is_null() || (buf_ptr as usize) < 0x1000 {
         return crate::array::js_array_alloc(0);
     }

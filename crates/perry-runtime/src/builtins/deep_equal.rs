@@ -38,12 +38,17 @@ struct Walk<'a> {
 }
 
 pub(crate) fn deep_equal(left: f64, right: f64, mode: Mode) -> bool {
-    Walk { mode, open: None }.values(left, right)
+    Walk { mode, open: None }.equal_values(left, right)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_util_is_deep_strict_equal(left: f64, right: f64) -> f64 {
-    f64::from_bits(JSValue::bool(deep_equal(left, right, Mode::Strict)).bits())
+pub extern "C" fn js_util_is_deep_strict_equal(left: f64, right: f64, skip_prototype: f64) -> f64 {
+    let mode = if crate::value::js_is_truthy(skip_prototype) != 0 {
+        Mode::SkipPrototype
+    } else {
+        Mode::Strict
+    };
+    f64::from_bits(JSValue::bool(deep_equal(left, right, mode)).bits())
 }
 
 /// What a value is, as far as the walk treats it apart. `Opaque` values equal
@@ -156,13 +161,13 @@ fn kind(object: &RuntimeHandle<'_>) -> Kind {
                 Kind::Arguments
             } else {
                 Kind::Array
-            }
+            };
         }
         Some(crate::gc::GC_TYPE_MAP) => return Kind::Map,
         Some(crate::gc::GC_TYPE_SET) => return Kind::Set,
         _ => {}
     }
-    use crate::object::map_set_subclass::{subclass_backing_of, CollectionBacking};
+    use crate::object::map_set_subclass::{CollectionBacking, subclass_backing_of};
     if is_true(crate::array::js_array_is_array(value)) {
         return Kind::Array;
     }
@@ -185,7 +190,7 @@ fn kind(object: &RuntimeHandle<'_>) -> Kind {
         Kind::Boxed
     } else if !is_undefined(crate::url::url_class::js_url_href_if_url(value)) {
         Kind::Url
-    } else if crate::buffer::crypto_key_meta(address(value)).is_some() {
+    } else if crate::crypto_key::crypto_key_meta(value).is_some() {
         Kind::CryptoKey
     } else if is_true(crate::object::js_util_types_is_promise(value))
         || is_true(crate::object::js_util_types_is_weak_map(value))
@@ -247,13 +252,10 @@ fn builtin_tag(kind: Kind, object: &RuntimeHandle<'_>) -> &'static str {
 
 impl Walk<'_> {
     /// Node's `innerDeepEqual`.
-    fn values(self, left: f64, right: f64) -> bool {
+    fn equal_values(self, left: f64, right: f64) -> bool {
         if identical(left, right) {
-            // `0 === -0`, but only `Loose` takes them for equal. A KeyObject
-            // is a branded string: the brand tells it from its text.
-            return (left != 0.0 || left.to_bits() == right.to_bits() || self.mode == Mode::Loose)
-                && crate::string::asymmetric_key_meta(left)
-                    == crate::string::asymmetric_key_meta(right);
+            // `0 === -0`, but only `Loose` takes them for equal.
+            return left != 0.0 || left.to_bits() == right.to_bits() || self.mode == Mode::Loose;
         }
         match (is_object(left), is_object(right)) {
             (true, true) => self.objects(left, right),
@@ -273,14 +275,9 @@ impl Walk<'_> {
     /// Node's `objectComparisonStart`, for two different objects.
     fn objects(self, left: f64, right: f64) -> bool {
         crate::stack_guard::check_native_stack();
-        let key = |value| {
-            (crate::string::asymmetric_key_meta(value).is_some()
-                || crate::buffer::is_secret_key(address(value)))
-            .then_some(value)
-        };
+        let key = |value| crate::key_object::is_key_object(value).then_some(value);
         match (key(left), key(right)) {
-            // Asymmetric keys with one text were identical.
-            (Some(_), Some(_)) => return same_secret(left, right),
+            (Some(_), Some(_)) => return crate::key_object::same_key(left, right),
             (None, None) => {}
             _ => return false,
         }
@@ -421,10 +418,7 @@ impl Walk<'_> {
                     )
             }
             Kind::CryptoKey => {
-                let meta = |key: &RuntimeHandle<'_>| {
-                    crate::buffer::crypto_key_meta(address(key.get_nanbox_f64()))
-                };
-                meta(a) == meta(b) && same_secret(a.get_nanbox_f64(), b.get_nanbox_f64())
+                crate::crypto_key::same_crypto_key(a.get_nanbox_f64(), b.get_nanbox_f64())
             }
             Kind::Opaque => false,
             Kind::Object if !tagged => true,
@@ -460,7 +454,7 @@ impl Walk<'_> {
             a,
             b,
             |object| get(object, name),
-            |left, right| self.values(left, right),
+            |left, right| self.equal_values(left, right),
         )
     }
 
@@ -517,10 +511,10 @@ impl Walk<'_> {
         let scope = RuntimeHandleScope::new();
         let b_keys = Keys::of(&scope, b, self.mode);
         let a_keys = (self.mode != Mode::Partial).then(|| Keys::of(&scope, a, self.mode));
-        if let Some(a_keys) = &a_keys {
-            if a_keys.names.len != b_keys.names.len || a_keys.len() != b_keys.len() {
-                return false;
-            }
+        if let Some(a_keys) = &a_keys
+            && (a_keys.names.len != b_keys.names.len || a_keys.len() != b_keys.len())
+        {
+            return false;
         }
         if b_keys.len() == 0
             && match members {
@@ -544,8 +538,8 @@ impl Walk<'_> {
             return left_open && right_open;
         }
         let pair = Open {
-            left: *a,
-            right: *b,
+            left: a.dup(),
+            right: b.dup(),
             outer: self.open,
         };
         let inner = Walk {
@@ -567,7 +561,7 @@ impl Walk<'_> {
                 a,
                 b,
                 |object| crate::value::js_dyn_index_get(object.get_nanbox_f64(), b_keys.at(i)),
-                |left, right| inner.values(left, right),
+                |left, right| inner.equal_values(left, right),
             ) {
                 return false;
             }
@@ -606,7 +600,7 @@ impl Walk<'_> {
                 (is_undefined(left) && has_own(a, f64::from(i))) || (loose && is_null(left))
             } else {
                 // In `Loose` Node takes anything for equal to a null element.
-                (loose && is_null(right)) || (!is_undefined(left) && self.values(left, right))
+                (loose && is_null(right)) || (!is_undefined(left) && self.equal_values(left, right))
             };
             if !equal {
                 return false;
@@ -631,7 +625,7 @@ impl Walk<'_> {
                         |array| {
                             crate::value::js_dyn_index_get(array.get_nanbox_f64(), b_keys.at(i))
                         },
-                        |left, right| self.values(left, right),
+                        |left, right| self.equal_values(left, right),
                     )
             })
     }
@@ -654,7 +648,7 @@ impl Walk<'_> {
                 let scope = RuntimeHandleScope::new();
                 let left = scope.root_nanbox_f64(element(a, at));
                 let right = element(b, i);
-                let found = self.values(left.get_nanbox_f64(), right);
+                let found = self.equal_values(left.get_nanbox_f64(), right);
                 at += 1;
                 if found {
                     break;
@@ -686,7 +680,7 @@ impl Walk<'_> {
                 let scope = RuntimeHandleScope::new();
                 let left = scope.root_nanbox_f64(left);
                 let right = crate::value::js_dyn_index_get(b.get_nanbox_f64(), b_keys.at(i));
-                if self.values(left.get_nanbox_f64(), right) {
+                if self.equal_values(left.get_nanbox_f64(), right) {
                     return true;
                 }
             }
@@ -724,22 +718,6 @@ fn element(array: &RuntimeHandle<'_>, i: u32) -> f64 {
     }
 }
 
-fn same_secret(left: f64, right: f64) -> bool {
-    let secret = |value| {
-        crate::string::asymmetric_key_meta(value)
-            .is_none()
-            .then(|| address(value) as *const crate::buffer::BufferHeader)
-    };
-    match (secret(left), secret(right)) {
-        (Some(left), Some(right)) => {
-            crate::buffer::is_secret_key(left as usize)
-                == crate::buffer::is_secret_key(right as usize)
-                && crate::buffer::js_buffer_equals(left, right) != 0
-        }
-        _ => false,
-    }
-}
-
 /// A JS array of keys.
 struct List<'s> {
     keys: RuntimeHandle<'s>,
@@ -749,7 +727,7 @@ struct List<'s> {
 impl<'s> List<'s> {
     fn new(scope: &'s RuntimeHandleScope, keys: *const crate::array::ArrayHeader) -> Self {
         let keys = scope.root_raw_const_ptr(keys);
-        let len = keys.with_const_ptr(|keys| crate::array::js_array_length(keys));
+        let len = keys.with_const_ptr(crate::array::js_array_length);
         Self { keys, len }
     }
 
@@ -764,7 +742,7 @@ impl<'s> List<'s> {
     }
 
     fn filter(self, scope: &'s RuntimeHandleScope, keep: impl Fn(f64) -> bool) -> Self {
-        let kept: Vec<_> = (0..self.len)
+        let kept: crate::gc::RootedSlice<'_> = (0..self.len)
             .filter(|&i| keep(self.at(i)))
             .map(|i| scope.root_nanbox_f64(self.at(i)))
             .collect();

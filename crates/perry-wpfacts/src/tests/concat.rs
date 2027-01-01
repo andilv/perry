@@ -1,5 +1,5 @@
 //! R-CONCAT at the HIR boundary, including the two operand wake-ups.
-use crate::model::{prim, STRS_SET0};
+use crate::model::{STRS_SET0, prim};
 
 fn result(body: &str) -> Option<Vec<String>> {
     let source = format!("function result() {{ {body} }} console.log(result());");
@@ -92,13 +92,13 @@ fn swizzle_loop_defines_all_four_letter_names() {
     "#;
     let ast = perry_parser::parse_typescript(src, "t.ts").unwrap();
     let hir = perry_hir::lower_module(&ast, "t", "t.ts").unwrap();
-    let mut cfg = crate::FactsConfig::default();
-    cfg.max_work = Some(50_000_000);
+    let cfg = crate::FactsConfig {
+        max_work: Some(50_000_000),
+        ..Default::default()
+    };
     let (mut g, _, _) = crate::generate(
         &[("t.ts", &hir)],
         &cfg,
-        None,
-        None,
         None,
         crate::Hold::Midway,
         std::time::Instant::now(),
@@ -127,10 +127,12 @@ fn uuid_table_and_pg_delta_templates_stay_open() {
         .map(|i| format!("lut[(d >> {}) & 255]", 8 * (i % 4)))
         .collect::<Vec<_>>()
         .join("+");
-    assert!(result(&format!(
-        "const lut=[{lut}]; const d=Math.random()*4294967296|0; return {uuid};"
-    ))
-    .is_none());
+    assert!(
+        result(&format!(
+            "const lut=[{lut}]; const d=Math.random()*4294967296|0; return {uuid};"
+        ))
+        .is_none()
+    );
 
     // pg-delta extract/scope.ts, in substitution order. Only the sizes of
     // the sets and the intervening constant parts matter for this test.

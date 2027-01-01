@@ -8,7 +8,6 @@ use super::string_value;
 // helpers are named explicitly so a glob that skips privates can't drop them.
 
 #[cfg(feature = "regex-engine")]
-use crate::agent_state::fs;
 #[cfg(feature = "regex-engine")]
 use std::collections::BTreeMap;
 #[cfg(feature = "regex-engine")]
@@ -17,9 +16,13 @@ use std::path::Path;
 use std::path::PathBuf;
 
 #[cfg(feature = "regex-engine")]
+use super::glob_walk::{Found, Visitor, WalkOptions, walk};
+#[cfg(feature = "regex-engine")]
 use crate::gc::{RuntimeHandle, RuntimeHandleScope};
 #[cfg(feature = "regex-engine")]
-use crate::regex::perex_glob::{js_error as glob_engine_error, GlobProgram};
+use crate::regex::perex_glob::GlobProgram;
+#[cfg(feature = "regex-engine")]
+pub(super) use crate::regex::perex_glob::js_error as glob_engine_error;
 
 /// The same GC-owned Perex program used by ordinary RegExp operations.
 /// Its mutable root belongs to the enclosing filesystem operation scope.
@@ -29,8 +32,8 @@ type GlobExcludeRegex<'s> = GlobProgram<'s>;
 #[derive(Clone)]
 pub(crate) struct FsGlobMatch {
     output: String,
-    // Only consulted by the regex-engine-gated exclude-pattern filter; with the
-    // engine off no `FsGlobMatch` is ever built, so the field is absent.
+    // Only `Bun.Glob` reads it; with the engine off no `FsGlobMatch` is ever
+    // built, so the field is absent.
     #[cfg(feature = "regex-engine")]
     actual_path: String,
     dirent_name: String,
@@ -50,6 +53,8 @@ struct FsGlobOptions<'s> {
     with_file_types: bool,
     follow_symlinks: bool,
     exclude_patterns: Vec<GlobExcludeRegex<'s>>,
+    /// Roots the programs of `exclude_patterns`, which are on the Rust heap.
+    _programs: crate::gc::RootedSlice<'s>,
     exclude_fn: Option<RuntimeHandle<'s>>,
 }
 
@@ -61,12 +66,8 @@ struct BunGlobOptions<'s> {
     absolute: bool,
     follow_symlinks: bool,
     ignore_patterns: Vec<GlobExcludeRegex<'s>>,
-}
-
-#[cfg(feature = "regex-engine")]
-struct GlobCandidate {
-    actual_path: String,
-    kind: DirentKind,
+    /// Roots the programs of `ignore_patterns`, which are on the Rust heap.
+    _programs: crate::gc::RootedSlice<'s>,
 }
 
 #[cfg(feature = "regex-engine")]
@@ -84,11 +85,7 @@ fn current_dir_slashes() -> String {
 #[cfg(feature = "regex-engine")]
 fn trim_trailing_slashes(path: &str) -> &str {
     let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
-        path
-    } else {
-        trimmed
-    }
+    if trimmed.is_empty() { path } else { trimmed }
 }
 
 #[cfg(feature = "regex-engine")]
@@ -96,7 +93,7 @@ fn join_slash(base: &str, child: &str) -> String {
     if child.is_empty() || child == "." {
         return normalize_slashes(base);
     }
-    if Path::new(child).is_absolute() {
+    if Path::new(child).has_root() {
         return normalize_slashes(child);
     }
     let base = trim_trailing_slashes(base);
@@ -112,7 +109,7 @@ fn join_slash(base: &str, child: &str) -> String {
 #[cfg(feature = "regex-engine")]
 fn absolutize_slash(path: &str) -> String {
     let normalized = normalize_slashes(path);
-    if Path::new(&normalized).is_absolute() {
+    if Path::new(&normalized).has_root() {
         normalized
     } else {
         join_slash(&current_dir_slashes(), &normalized)
@@ -182,17 +179,7 @@ fn decode_string_or_file_url(value: f64) -> Option<String> {
     if protocol != "file:" {
         return None;
     }
-    unsafe {
-        crate::fs::validate::validate_file_url_path_object(obj);
-    }
-    let pathname = crate::url::href::component_of(
-        obj as *mut crate::object::ObjectHeader,
-        crate::url::href::Component::Pathname,
-    );
-    if pathname.is_empty() {
-        return None;
-    }
-    Some(crate::string::form_codec::url_decode(&pathname))
+    Some(crate::url_hooks::file_url_to_path_string(value))
 }
 
 fn array_ptr_from_value(value: f64) -> Option<*const crate::array::ArrayHeader> {
@@ -204,11 +191,7 @@ fn array_ptr_from_value(value: f64) -> Option<*const crate::array::ArrayHeader> 
         return None;
     }
     let ptr = jsval.as_pointer::<crate::array::ArrayHeader>();
-    if ptr.is_null() {
-        None
-    } else {
-        Some(ptr)
-    }
+    if ptr.is_null() { None } else { Some(ptr) }
 }
 
 fn glob_pattern_string_error(arg_name: &str, value: f64) -> f64 {
@@ -255,6 +238,7 @@ fn compile_exclude_patterns_result<'s>(
     scope: &'s RuntimeHandleScope,
     exclude_value: f64,
     cwd_actual: &str,
+    programs: &mut crate::gc::RootedSlice<'s>,
 ) -> Result<Vec<GlobExcludeRegex<'s>>, f64> {
     let Some(arr) = array_ptr_from_value(exclude_value) else {
         let message = format!(
@@ -267,7 +251,7 @@ fn compile_exclude_patterns_result<'s>(
         ));
     };
     let arr = scope.root_raw_const_ptr(arr);
-    let len = arr.with_const_ptr(|p| crate::array::js_array_length(p)) as usize;
+    let len = arr.with_const_ptr(crate::array::js_array_length) as usize;
     let mut patterns = Vec::with_capacity(len);
     for i in 0..len {
         // Re-read each iteration: decoding below may allocate.
@@ -283,12 +267,13 @@ fn compile_exclude_patterns_result<'s>(
             ));
         };
         let normalized = normalize_slashes(&pattern);
-        let absolute = if Path::new(&normalized).is_absolute() {
+        let absolute = if Path::new(&normalized).has_root() {
             normalized
         } else {
             join_slash(cwd_actual, &normalized)
         };
-        if let Some(re) = glob_regex_from_pattern(scope, &absolute)? {
+        if let Some(re) = glob_segment_regex(scope, &absolute, IGNORE_CASE)? {
+            programs.push(re.root());
             patterns.push(re);
         }
     }
@@ -330,6 +315,7 @@ fn glob_options_from_value_result<'s>(
     let follow_symlinks =
         unsafe { options_bool_field(options.get_nanbox_f64(), b"followSymlinks") };
     let mut exclude_patterns = Vec::new();
+    let mut programs = crate::gc::RootedSlice::new();
     let mut exclude_fn = None;
     unsafe {
         if let Some(exclude) = options_field_value(options.get_nanbox_f64(), b"exclude") {
@@ -337,8 +323,12 @@ fn glob_options_from_value_result<'s>(
             if !is_nullish(exclude_value) {
                 let callable = extract_closure_ptr(exclude_value);
                 if callable.is_null() {
-                    exclude_patterns =
-                        compile_exclude_patterns_result(scope, exclude_value, &cwd_actual)?;
+                    exclude_patterns = compile_exclude_patterns_result(
+                        scope,
+                        exclude_value,
+                        &cwd_actual,
+                        &mut programs,
+                    )?;
                 } else {
                     exclude_fn = Some(scope.root_nanbox_f64(exclude_value));
                 }
@@ -351,6 +341,7 @@ fn glob_options_from_value_result<'s>(
         with_file_types,
         follow_symlinks,
         exclude_patterns,
+        _programs: programs,
         exclude_fn,
     })
 }
@@ -385,6 +376,7 @@ fn bun_glob_cwd_result(options_value: f64) -> Result<String, f64> {
 fn bun_ignore_patterns_result<'s>(
     scope: &'s RuntimeHandleScope,
     options_value: f64,
+    programs: &mut crate::gc::RootedSlice<'s>,
 ) -> Result<Vec<GlobExcludeRegex<'s>>, f64> {
     let options = scope.root_nanbox_f64(options_value);
     if is_nullish(options_value) || decode_string_value(options_value).is_some() {
@@ -405,6 +397,7 @@ fn bun_ignore_patterns_result<'s>(
     let mut compiled = Vec::new();
     for pattern in patterns {
         if let Some(program) = glob_regex_from_pattern(scope, &pattern)? {
+            programs.push(program.root());
             compiled.push(program);
         }
     }
@@ -435,13 +428,17 @@ fn bun_glob_options_from_value_result<'s>(
     } else {
         (true, false, false, false)
     };
+    let mut programs = crate::gc::RootedSlice::new();
+    let ignore_patterns =
+        bun_ignore_patterns_result(scope, options.get_nanbox_f64(), &mut programs)?;
     Ok(BunGlobOptions {
         cwd_actual,
         only_files,
         dot,
         absolute,
         follow_symlinks,
-        ignore_patterns: bun_ignore_patterns_result(scope, options.get_nanbox_f64())?,
+        ignore_patterns,
+        _programs: programs,
     })
 }
 
@@ -457,7 +454,7 @@ fn regex_escape_char(out: &mut String, ch: char) {
 }
 
 #[cfg(feature = "regex-engine")]
-fn split_top_level(input: &str, separator: char) -> Vec<String> {
+pub(super) fn split_top_level(input: &str, separator: char) -> Vec<String> {
     let chars: Vec<char> = input.chars().collect();
     let mut parts = Vec::new();
     let mut start = 0usize;
@@ -489,7 +486,12 @@ fn split_top_level(input: &str, separator: char) -> Vec<String> {
 }
 
 #[cfg(feature = "regex-engine")]
-fn take_balanced(chars: &[char], pos: &mut usize, open: char, close: char) -> Option<String> {
+pub(super) fn take_balanced(
+    chars: &[char],
+    pos: &mut usize,
+    open: char,
+    close: char,
+) -> Option<String> {
     let mut depth = 1i32;
     let start = *pos;
     let mut i = *pos;
@@ -613,17 +615,32 @@ fn parse_glob_chars(chars: &[char], pos: &mut usize) -> Option<String> {
     Some(out)
 }
 
+/// Node matches names without case on the systems whose file names have none.
 #[cfg(feature = "regex-engine")]
-pub(crate) fn glob_regex_from_pattern<'s>(
+const IGNORE_CASE: bool = cfg!(any(target_os = "macos", windows));
+
+#[cfg(feature = "regex-engine")]
+fn glob_regex_from_pattern<'s>(
     scope: &'s RuntimeHandleScope,
     pattern: &str,
 ) -> Result<Option<GlobExcludeRegex<'s>>, f64> {
-    let normalized = normalize_slashes(pattern);
-    let Some(body) = glob_fragment_to_regex(&normalized) else {
+    glob_segment_regex(scope, &normalize_slashes(pattern), false)
+}
+
+/// The program that matches all of a text against `pattern`, `None` when that
+/// is no valid glob.
+#[cfg(feature = "regex-engine")]
+pub(super) fn glob_segment_regex<'s>(
+    scope: &'s RuntimeHandleScope,
+    pattern: &str,
+    ignore_case: bool,
+) -> Result<Option<GlobExcludeRegex<'s>>, f64> {
+    let Some(body) = glob_fragment_to_regex(pattern) else {
         return Ok(None);
     };
+    let flags = if ignore_case { "iu" } else { "u" };
     // Absolute-end assertion: ECMAScript `$` also accepts a final line break.
-    match GlobProgram::new(scope, &format!(r"^{body}(?![\s\S])")) {
+    match GlobProgram::new_with_flags(scope, &format!(r"^{body}(?![\s\S])"), flags) {
         Ok(program) => Ok(Some(program)),
         Err(crate::regex::perex_runtime::EngineError::Compile(
             perex::compiler::CompileError::Syntax { .. },
@@ -633,94 +650,46 @@ pub(crate) fn glob_regex_from_pattern<'s>(
 }
 
 #[cfg(feature = "regex-engine")]
-fn first_glob_meta(pattern: &str) -> usize {
-    let chars: Vec<(usize, char)> = pattern.char_indices().collect();
-    for (idx, (byte_idx, ch)) in chars.iter().enumerate() {
-        if matches!(ch, '*' | '?' | '[' | '{') {
-            return *byte_idx;
-        }
-        if matches!(ch, '@' | '+' | '!') && chars.get(idx + 1).map(|(_, next)| *next) == Some('(') {
-            return *byte_idx;
-        }
+fn glob_match(found: Found, cwd_display: &str) -> FsGlobMatch {
+    fn text(part: Option<&std::ffi::OsStr>) -> std::borrow::Cow<'_, str> {
+        part.unwrap_or_default().to_string_lossy()
     }
-    pattern.len()
-}
-
-#[cfg(feature = "regex-engine")]
-pub(crate) fn glob_search_root(pattern: &str) -> String {
-    let normalized = normalize_slashes(pattern);
-    let first_meta = first_glob_meta(&normalized);
-    let prefix = &normalized[..first_meta];
-    match prefix.rfind('/') {
-        Some(0) => "/".to_string(),
-        Some(idx) => prefix[..idx].to_string(),
-        None => ".".to_string(),
+    let is_absolute = Path::new(&found.path).has_root();
+    // The cwd itself and what lies above it are named by their real place.
+    let outside = found.path == "." || found.path.starts_with("..");
+    let named = Path::new(if outside { &found.actual } else { &found.path });
+    let parent = text(named.parent().map(Path::as_os_str)).replace('\\', "/");
+    FsGlobMatch {
+        dirent_name: text(named.file_name()).into_owned(),
+        dirent_parent: if is_absolute || outside {
+            parent
+        } else {
+            parent_display_for_relative(cwd_display, &parent)
+        },
+        output: found.path,
+        actual_path: found.actual,
+        kind: found.kind,
     }
 }
 
+/// The walk joins with `/`; `fs.glob` answers with the separator of the system.
 #[cfg(feature = "regex-engine")]
-fn walk_paths_for_glob(dir: &Path, follow_symlinks: bool, out: &mut Vec<GlobCandidate>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut entries: Vec<_> = entries.flatten().collect();
-    crate::cold_sort::sort_by_key(&mut entries, |a| a.path());
-    for entry in entries {
-        let path = entry.path();
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        let kind = DirentKind::from_file_type(&ft);
-        out.push(GlobCandidate {
-            actual_path: path.to_string_lossy().replace('\\', "/"),
-            kind,
-        });
-        if ft.is_dir() || (follow_symlinks && crate::agent_state::fs::is_dir(&path)) {
-            walk_paths_for_glob(&path, follow_symlinks, out);
-        }
-    }
-}
-
-#[cfg(feature = "regex-engine")]
-fn glob_match_from_candidate(
-    candidate: &GlobCandidate,
-    pattern_is_absolute: bool,
-    options: &FsGlobOptions<'_>,
-) -> Option<FsGlobMatch> {
-    let actual_path = normalize_slashes(&candidate.actual_path);
-    let rel_output = relative_to_base(&actual_path, &options.cwd_actual);
-    let output = if pattern_is_absolute {
-        actual_path.clone()
+fn native_separators(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('/', "\\")
     } else {
-        rel_output.clone()
-    };
-    let name = Path::new(&actual_path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("")
-        .to_string();
-    if name.is_empty() {
-        return None;
+        path.to_string()
     }
-    let dirent_parent = if pattern_is_absolute {
-        Path::new(&actual_path)
-            .parent()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|| ".".to_string())
-    } else {
-        let rel_parent = Path::new(&rel_output)
-            .parent()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|| ".".to_string());
-        parent_display_for_relative(&options.cwd_display, &rel_parent)
-    };
-    Some(FsGlobMatch {
-        output,
-        actual_path,
-        dirent_name: name,
-        dirent_parent,
-        kind: candidate.kind,
-    })
+}
+
+#[cfg(feature = "regex-engine")]
+fn fs_glob_match(found: Found, cwd_display: &str) -> FsGlobMatch {
+    let entry = glob_match(found, cwd_display);
+    FsGlobMatch {
+        output: native_separators(&entry.output),
+        dirent_parent: native_separators(&entry.dirent_parent),
+        ..entry
+    }
 }
 
 #[cfg(feature = "regex-engine")]
@@ -733,25 +702,27 @@ fn excluded_by_patterns(path: &str, options: &FsGlobOptions<'_>) -> Result<bool,
     Ok(false)
 }
 
+/// The answer of the `exclude` callback for a path or name, or for the Dirent.
 #[cfg(feature = "regex-engine")]
-fn excluded_by_function(entry: &FsGlobMatch, options: &FsGlobOptions<'_>) -> Result<bool, f64> {
+fn excluded_by_function(
+    text: &str,
+    found: &Found,
+    options: &FsGlobOptions<'_>,
+) -> Result<bool, f64> {
     let Some(callback) = &options.exclude_fn else {
         return Ok(false);
     };
     let scope = RuntimeHandleScope::new();
     let result = crate::exception::catch_js_throw(|| {
         let arg = if options.with_file_types {
-            unsafe {
-                build_dirent_object(
-                    entry.dirent_name.as_bytes(),
-                    false,
-                    entry.dirent_parent.as_bytes(),
-                    false,
-                    entry.kind,
-                )
-            }
+            let found = Found {
+                path: found.path.clone(),
+                actual: found.actual.clone(),
+                kind: found.kind,
+            };
+            glob_entry_value(&fs_glob_match(found, &options.cwd_display), true)
         } else {
-            string_value(entry.output.as_bytes())
+            string_value(native_separators(text).as_bytes())
         };
         let arg = scope.root_nanbox_f64(arg);
         crate::closure::js_closure_call1(
@@ -761,6 +732,39 @@ fn excluded_by_function(entry: &FsGlobMatch, options: &FsGlobOptions<'_>) -> Res
         )
     });
     result.map(|value| crate::value::js_is_truthy(value) != 0)
+}
+
+/// Collects the matches of `fs.glob*` that its `exclude` option leaves.
+#[cfg(feature = "regex-engine")]
+struct FsGlobVisitor<'a, 's> {
+    options: &'a FsGlobOptions<'s>,
+    matches: BTreeMap<String, FsGlobMatch>,
+}
+
+#[cfg(feature = "regex-engine")]
+impl Visitor for FsGlobVisitor<'_, '_> {
+    fn found(&mut self, found: Found) -> Result<(), f64> {
+        if !self.matches.contains_key(&found.path)
+            && !excluded_by_patterns(&found.actual, self.options)?
+        {
+            let path = found.path.clone();
+            let entry = fs_glob_match(found, &self.options.cwd_display);
+            self.matches.insert(path, entry);
+        }
+        Ok(())
+    }
+
+    /// `a/**` excludes what lies below `a`, so nothing there is read.
+    fn enter(&mut self, found: &Found) -> Result<bool, f64> {
+        Ok(!excluded_by_patterns(&found.actual, self.options)?
+            && !(found.kind.is_dir()
+                && excluded_by_patterns(&format!("{}/", found.actual), self.options)?)
+            && !excluded_by_function(&found.path, found, self.options)?)
+    }
+
+    fn accept_name(&mut self, name: &str, found: &Found) -> Result<bool, f64> {
+        Ok(!excluded_by_function(name, found, self.options)?)
+    }
 }
 
 pub(crate) fn glob_entry_value(entry: &FsGlobMatch, with_file_types: bool) -> f64 {
@@ -786,53 +790,21 @@ pub(crate) fn run_fs_glob_result(pattern_value: f64, options_value: f64) -> Resu
     let options_value = scope.root_nanbox_f64(options_value);
     let patterns = glob_patterns_from_value_result(pattern_value.get_nanbox_f64())?;
     let options = glob_options_from_value_result(&scope, options_value.get_nanbox_f64())?;
-    let mut matches: BTreeMap<String, FsGlobMatch> = BTreeMap::new();
+    let mut visitor = FsGlobVisitor {
+        options: &options,
+        matches: BTreeMap::new(),
+    };
+    let walk_options = WalkOptions {
+        cwd: &options.cwd_actual,
+        follow_symlinks: options.follow_symlinks,
+        dot: false,
+        ignore_case: IGNORE_CASE,
+    };
     for pattern in patterns {
-        let pattern_scope = RuntimeHandleScope::new();
-        let pattern_is_absolute = Path::new(&pattern).is_absolute();
-        let pattern_for_match = if pattern_is_absolute {
-            normalize_slashes(&pattern)
-        } else {
-            normalize_slashes(&pattern)
-        };
-        let Some(re) = glob_regex_from_pattern(&pattern_scope, &pattern_for_match)? else {
-            continue;
-        };
-        let root = glob_search_root(&pattern_for_match);
-        let root_actual = if pattern_is_absolute {
-            root
-        } else {
-            join_slash(&options.cwd_actual, &root)
-        };
-        let mut candidates = Vec::new();
-        walk_paths_for_glob(
-            Path::new(&root_actual),
-            options.follow_symlinks,
-            &mut candidates,
-        );
-        for candidate in &candidates {
-            let target = if pattern_is_absolute {
-                candidate.actual_path.clone()
-            } else {
-                relative_to_base(&candidate.actual_path, &options.cwd_actual)
-            };
-            if !re.is_match(&target).map_err(glob_engine_error)? {
-                continue;
-            }
-            let Some(entry) = glob_match_from_candidate(candidate, pattern_is_absolute, &options)
-            else {
-                continue;
-            };
-            if excluded_by_patterns(&entry.actual_path, &options)?
-                || excluded_by_function(&entry, &options)?
-            {
-                continue;
-            }
-            matches.entry(entry.output.clone()).or_insert(entry);
-        }
+        walk(&pattern, &walk_options, &mut visitor)?;
     }
     Ok(FsGlobRun {
-        matches: matches.into_values().collect(),
+        matches: visitor.matches.into_values().collect(),
         with_file_types: options.with_file_types,
     })
 }
@@ -841,6 +813,17 @@ pub(crate) fn run_fs_glob_result(pattern_value: f64, options_value: f64) -> Resu
 fn bun_path_is_hidden(path: &str) -> bool {
     path.split('/')
         .any(|part| part.starts_with('.') && part != "." && part != ".." && !part.is_empty())
+}
+
+#[cfg(feature = "regex-engine")]
+struct BunGlobVisitor(Vec<Found>);
+
+#[cfg(feature = "regex-engine")]
+impl Visitor for BunGlobVisitor {
+    fn found(&mut self, found: Found) -> Result<(), f64> {
+        self.0.push(found);
+        Ok(())
+    }
 }
 
 /// Bun.Glob's scanner over Perry's native glob walker. Bun differs from
@@ -864,43 +847,24 @@ pub(crate) fn run_bun_glob_result(
     };
     let pattern = normalize_slashes(&pattern);
     let options = bun_glob_options_from_value_result(&scope, options_value.get_nanbox_f64())?;
-    let Some(re) = glob_regex_from_pattern(&scope, &pattern)? else {
-        return Ok(FsGlobRun {
-            matches: Vec::new(),
-            with_file_types: false,
-        });
-    };
-    let pattern_is_absolute = Path::new(&pattern).is_absolute();
-    let root = glob_search_root(&pattern);
-    let root_actual = if pattern_is_absolute {
-        root
-    } else {
-        join_slash(&options.cwd_actual, &root)
-    };
-    let mut candidates = Vec::new();
-    walk_paths_for_glob(
-        Path::new(&root_actual),
-        options.follow_symlinks,
-        &mut candidates,
-    );
     let pattern_mentions_hidden = pattern
         .split('/')
         .any(|part| part.starts_with('.') && part != "." && part != "..");
+    let walk_options = WalkOptions {
+        cwd: &options.cwd_actual,
+        follow_symlinks: options.follow_symlinks,
+        dot: options.dot || pattern_mentions_hidden,
+        ignore_case: false,
+    };
+    let mut found = BunGlobVisitor(Vec::new());
+    walk(&pattern, &walk_options, &mut found)?;
     let mut matches: BTreeMap<String, FsGlobMatch> = BTreeMap::new();
-    for candidate in &candidates {
-        if options.only_files && !candidate.kind.is_file() {
+    for found in found.0 {
+        if found.path == "." || (options.only_files && !found.kind.is_file()) {
             continue;
         }
-        let relative = relative_to_base(&candidate.actual_path, &options.cwd_actual);
-        let target = if pattern_is_absolute {
-            candidate.actual_path.clone()
-        } else {
-            relative.clone()
-        };
+        let relative = relative_to_base(&found.actual, &options.cwd_actual);
         if !options.dot && !pattern_mentions_hidden && bun_path_is_hidden(&relative) {
-            continue;
-        }
-        if !re.is_match(&target).map_err(glob_engine_error)? {
             continue;
         }
         let mut ignored = false;
@@ -913,22 +877,9 @@ pub(crate) fn run_bun_glob_result(
         if ignored {
             continue;
         }
-        let Some(mut entry) = glob_match_from_candidate(
-            candidate,
-            pattern_is_absolute || options.absolute,
-            &FsGlobOptions {
-                cwd_actual: options.cwd_actual.clone(),
-                cwd_display: ".".to_string(),
-                with_file_types: false,
-                follow_symlinks: options.follow_symlinks,
-                exclude_patterns: Vec::new(),
-                exclude_fn: None,
-            },
-        ) else {
-            continue;
-        };
-        if options.absolute && !pattern_is_absolute {
-            entry.output = normalize_slashes(&candidate.actual_path);
+        let mut entry = glob_match(found, ".");
+        if options.absolute {
+            entry.output = entry.actual_path.clone();
         }
         matches.entry(entry.output.clone()).or_insert(entry);
     }
@@ -988,12 +939,6 @@ pub(crate) fn run_fs_glob_result(
         matches: Vec::new(),
         with_file_types: false,
     })
-}
-
-/// `fs.globSync(pattern)` — deterministic Node-compatible glob subset.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_fs_glob_sync(pattern_value: f64) -> f64 {
-    js_fs_glob_sync_options(pattern_value, f64::from_bits(crate::value::TAG_UNDEFINED))
 }
 
 #[unsafe(no_mangle)]

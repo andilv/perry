@@ -3,7 +3,7 @@ use super::*;
 use anyhow::Result;
 use swc_ecma_ast as ast;
 
-use super::super::super::{lower_expr, LoweringContext};
+use super::super::super::{LoweringContext, lower_expr};
 
 #[cfg(test)]
 mod tests;
@@ -60,14 +60,6 @@ pub(crate) fn try_require_literal(
     // member access (`require("node:os").platform()`) dispatches off the
     // `NativeModuleRef` exactly like a namespace import would.
     if let Some(module) = crate::destructuring::resolvable_native_module_for_spec(spec) {
-        if crate::is_bs3_owner(&module) {
-            return Ok(Some(Expr::PropertyGet {
-                byte_end: 0,
-                byte_offset: call.span.lo.0,
-                object: Box::new(Expr::NativeModuleRef(module)),
-                property: "default".into(),
-            }));
-        }
         let native_source = if module == "process" {
             "process.namespace".to_string()
         } else {
@@ -239,27 +231,22 @@ pub(crate) fn try_import_meta_require(
         return Ok(None);
     }
     if call.args.len() != 1 || call.args[0].spread.is_some() {
-        crate::lower_bail!(call.span, "import.meta.require requires one non-spread path argument for ahead-of-time module resolution");
+        crate::lower_bail!(
+            call.span,
+            "import.meta.require requires one non-spread path argument for ahead-of-time module resolution"
+        );
     }
     let arg = strip_require_wrappers(&call.args[0].expr);
-    if let ast::Expr::Lit(ast::Lit::Str(specifier)) = arg {
-        if let Some(module) = crate::destructuring::resolvable_native_module_for_spec(
+    if let ast::Expr::Lit(ast::Lit::Str(specifier)) = arg
+        && let Some(module) = crate::destructuring::resolvable_native_module_for_spec(
             specifier.value.as_str().unwrap_or(""),
-        ) {
-            if crate::is_bs3_owner(&module) {
-                return Ok(Some(Expr::PropertyGet {
-                    byte_end: 0,
-                    byte_offset: call.span.lo.0,
-                    object: Box::new(Expr::NativeModuleRef(module)),
-                    property: "default".into(),
-                }));
-            }
-            return Ok(Some(Expr::NativeModuleRef(if module == "process" {
-                "process.namespace".into()
-            } else {
-                module
-            })));
-        }
+        )
+    {
+        return Ok(Some(Expr::NativeModuleRef(if module == "process" {
+            "process.namespace".into()
+        } else {
+            module
+        })));
     }
     Ok(Some(Expr::DynamicImport {
         paths: Vec::new(),

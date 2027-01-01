@@ -1,5 +1,7 @@
 use super::*;
 use crate::codegen_abi::{LayoutWord, ShapeId};
+use crate::object::shapes::LaneFacts;
+use crate::object::shapes::LayoutFacts;
 
 #[test]
 fn scalar_reverse_edges_do_not_allocate_or_masquerade_as_owned_extensions() {
@@ -123,7 +125,7 @@ fn locate_names_the_band_and_index_at_every_boundary() {
 #[test]
 fn the_agent_directory_is_the_agent_slab_and_an_absent_id_reads_empty() {
     use super::super::{
-        alloc_exotic_shape_id, alloc_shape_id, shape_record_by_id, shape_rep_by_id, SHAPE_ID_END,
+        SHAPE_ID_END, alloc_exotic_shape_id, alloc_shape_id, shape_record_by_id, shape_rep_by_id,
     };
     fn absent(id: u32) {
         // SAFETY: `agent_record` never returns null.
@@ -434,55 +436,71 @@ fn special_body_identity_uses_record_owned_extension() {
     );
     assert!(special.facts_match_proto_with_special(
         0x40,
-        1,
-        1,
-        0,
-        ShapeObjectKind::Ordinary,
-        0,
-        0,
-        0,
-        rep,
-        &a,
-        &[]
+        LayoutFacts {
+            logical_key_count: 1,
+            live_inline_slot_count: 1,
+            semantic_generation: 0,
+            object_kind: ShapeObjectKind::Ordinary,
+            hole_count: 0,
+            proto_id: 0
+        },
+        LaneFacts {
+            summary: 0,
+            rep,
+            infos: &a,
+            brands: &[]
+        }
     ));
     assert!(!special.facts_match_proto_with_special(
         0x40,
-        1,
-        1,
-        0,
-        ShapeObjectKind::Ordinary,
-        0,
-        0,
-        0,
-        rep,
-        &b,
-        &[]
+        LayoutFacts {
+            logical_key_count: 1,
+            live_inline_slot_count: 1,
+            semantic_generation: 0,
+            object_kind: ShapeObjectKind::Ordinary,
+            hole_count: 0,
+            proto_id: 0
+        },
+        LaneFacts {
+            summary: 0,
+            rep,
+            infos: &b,
+            brands: &[]
+        }
     ));
     let hash_a = facts_key_proto_with_special(
         0x40,
-        1,
-        1,
-        0,
-        ShapeObjectKind::Ordinary,
-        0,
-        0,
-        0,
-        rep,
-        &a,
-        &[],
+        LayoutFacts {
+            logical_key_count: 1,
+            live_inline_slot_count: 1,
+            semantic_generation: 0,
+            object_kind: ShapeObjectKind::Ordinary,
+            hole_count: 0,
+            proto_id: 0,
+        },
+        LaneFacts {
+            summary: 0,
+            rep,
+            infos: &a,
+            brands: &[],
+        },
     );
     let hash_b = facts_key_proto_with_special(
         0x40,
-        1,
-        1,
-        0,
-        ShapeObjectKind::Ordinary,
-        0,
-        0,
-        0,
-        rep,
-        &b,
-        &[],
+        LayoutFacts {
+            logical_key_count: 1,
+            live_inline_slot_count: 1,
+            semantic_generation: 0,
+            object_kind: ShapeObjectKind::Ordinary,
+            hole_count: 0,
+            proto_id: 0,
+        },
+        LaneFacts {
+            summary: 0,
+            rep,
+            infos: &b,
+            brands: &[],
+        },
     );
     assert_ne!(hash_a, hash_b);
     // #11791: brands are identity too, and a brandless list keeps the old key.
@@ -494,49 +512,73 @@ fn special_body_identity_uses_record_owned_extension() {
     assert_eq!(branded.brands(), &[7, 1 << 63 | 3]);
     assert!(branded.facts_match_proto_with_special(
         0x40,
-        1,
-        1,
-        0,
-        ShapeObjectKind::Ordinary,
-        0,
-        0,
-        0,
-        0,
-        &[],
-        &[7, 1 << 63 | 3]
+        LayoutFacts {
+            logical_key_count: 1,
+            live_inline_slot_count: 1,
+            semantic_generation: 0,
+            object_kind: ShapeObjectKind::Ordinary,
+            hole_count: 0,
+            proto_id: 0
+        },
+        LaneFacts {
+            summary: 0,
+            rep: 0,
+            infos: &[],
+            brands: &[7, 1 << 63 | 3]
+        }
     ));
     assert!(!branded.facts_match_proto_with_special(
         0x40,
-        1,
-        1,
-        0,
-        ShapeObjectKind::Ordinary,
-        0,
-        0,
-        0,
-        0,
-        &[],
-        &[7]
+        LayoutFacts {
+            logical_key_count: 1,
+            live_inline_slot_count: 1,
+            semantic_generation: 0,
+            object_kind: ShapeObjectKind::Ordinary,
+            hole_count: 0,
+            proto_id: 0
+        },
+        LaneFacts {
+            summary: 0,
+            rep: 0,
+            infos: &[],
+            brands: &[7]
+        }
     ));
     let key = |brands: &[u64]| {
         facts_key_proto_with_special(
             0x40,
-            1,
-            1,
-            0,
-            ShapeObjectKind::Ordinary,
-            0,
-            0,
-            0,
-            0,
-            &[],
-            brands,
+            LayoutFacts {
+                logical_key_count: 1,
+                live_inline_slot_count: 1,
+                semantic_generation: 0,
+                object_kind: ShapeObjectKind::Ordinary,
+                hole_count: 0,
+                proto_id: 0,
+            },
+            LaneFacts {
+                summary: 0,
+                rep: 0,
+                infos: &[],
+                brands,
+            },
         )
     };
     assert_ne!(key(&[7]), key(&[8]));
     assert_eq!(
         key(&[]),
-        facts_key_proto(0x40, 1, 1, 0, ShapeObjectKind::Ordinary, 0, 0, 0, 0)
+        facts_key_proto(
+            0x40,
+            LayoutFacts {
+                logical_key_count: 1,
+                live_inline_slot_count: 1,
+                semantic_generation: 0,
+                object_kind: ShapeObjectKind::Ordinary,
+                hole_count: 0,
+                proto_id: 0
+            },
+            0,
+            0
+        )
     );
     assert!(!brands_are_sorted(&[3, 3]));
     // SAFETY: this synthetic record is the unique owner of its box.
@@ -559,7 +601,19 @@ fn an_all_any_rep_keeps_the_pre_rep_facts_key() {
             h = fold(h, word);
         }
         let pre_rep = h ^ (h >> 32);
-        let key = facts_key_proto(0x1111_2222_3333_4444, 7, 3, 9, kind, 2, 0x77, 0, 0);
+        let key = facts_key_proto(
+            0x1111_2222_3333_4444,
+            LayoutFacts {
+                logical_key_count: 7,
+                live_inline_slot_count: 3,
+                semantic_generation: 9,
+                object_kind: kind,
+                hole_count: 2,
+                proto_id: 0x77,
+            },
+            0,
+            0,
+        );
         assert_eq!(key, pre_rep, "an all-Any shape must keep its key");
     }
 }
@@ -568,11 +622,24 @@ fn an_all_any_rep_keeps_the_pre_rep_facts_key() {
 /// collision must never hand an F64 shape to an all-`Any` request.
 #[test]
 fn facts_match_compares_the_rep_identity() {
-    use crate::object::field_rep::{with_slot_rep, REP_F64, REP_F64_DEPRECATED};
+    use crate::object::field_rep::{REP_F64, REP_F64_DEPRECATED, with_slot_rep};
     let f64_at_0 = with_slot_rep(0, 0, REP_F64);
     let record = ShapeRecord::new(0x40, 1, 1, 0, ShapeObjectKind::Ordinary, 0).with_rep(f64_at_0);
-    let facts =
-        |rep| record.facts_match_proto(0x40, 1, 1, 0, ShapeObjectKind::Ordinary, 0, 0, 0, rep);
+    let facts = |rep| {
+        record.facts_match_proto(
+            0x40,
+            LayoutFacts {
+                logical_key_count: 1,
+                live_inline_slot_count: 1,
+                semantic_generation: 0,
+                object_kind: ShapeObjectKind::Ordinary,
+                hole_count: 0,
+                proto_id: 0,
+            },
+            0,
+            rep,
+        )
+    };
     assert!(facts(f64_at_0));
     assert!(!facts(0), "same facts, all-Any rep: not this shape");
     assert!(
@@ -627,12 +694,14 @@ fn facts_key_folds_every_field() {
     }
     let rep = facts_key_proto(
         0x1111_2222_3333_4444,
-        7,
-        3,
-        9,
-        ShapeObjectKind::Ordinary,
-        0,
-        0,
+        LayoutFacts {
+            logical_key_count: 7,
+            live_inline_slot_count: 3,
+            semantic_generation: 9,
+            object_kind: ShapeObjectKind::Ordinary,
+            hole_count: 0,
+            proto_id: 0,
+        },
         0,
         crate::object::field_rep::REP_F64,
     );
@@ -1089,7 +1158,7 @@ fn cold_integrity_preserves_packed_facts_and_existing_weak_relationships() {
 
 #[test]
 fn empty_body_mask_proves_absence_and_nonempty_masks_keep_exact_identity() {
-    use crate::object::field_rep::{with_slot_rep, REP_SPECIAL};
+    use crate::object::field_rep::{REP_SPECIAL, with_slot_rep};
     for brands in [&[][..], &[7][..]] {
         let record = ShapeRecord::new(0x40, 32, 32, 0, ShapeObjectKind::Ordinary, 0)
             .with_special_facts(0, &[], brands);
@@ -1097,16 +1166,20 @@ fn empty_body_mask_proves_absence_and_nonempty_masks_keep_exact_identity() {
         assert!(record.constfn_infos().is_empty());
         assert!(record.facts_match_proto_with_special(
             0x40,
-            32,
-            32,
-            0,
-            ShapeObjectKind::Ordinary,
-            0,
-            0,
-            0,
-            0,
-            &[],
-            brands,
+            LayoutFacts {
+                logical_key_count: 32,
+                live_inline_slot_count: 32,
+                semantic_generation: 0,
+                object_kind: ShapeObjectKind::Ordinary,
+                hole_count: 0,
+                proto_id: 0
+            },
+            LaneFacts {
+                summary: 0,
+                rep: 0,
+                infos: &[],
+                brands
+            },
         ));
         unsafe { record.release_extras() };
     }
@@ -1120,7 +1193,7 @@ fn empty_body_mask_proves_absence_and_nonempty_masks_keep_exact_identity() {
             slot,
             info: bodies[1],
         }];
-        let rep = with_slot_rep(0, slot as u32, REP_SPECIAL);
+        let rep = with_slot_rep(0, slot, REP_SPECIAL);
         let record = ShapeRecord::new(0x40, 32, 32, 0, ShapeObjectKind::Ordinary, 0)
             .with_special_facts(rep, &infos, &[]);
         assert_ne!(record.special_constfn_mask(), 0);
@@ -1128,16 +1201,20 @@ fn empty_body_mask_proves_absence_and_nonempty_masks_keep_exact_identity() {
         let matches = |bodies: &[ConstFnSlotInfo]| {
             record.facts_match_proto_with_special(
                 0x40,
-                32,
-                32,
-                0,
-                ShapeObjectKind::Ordinary,
-                0,
-                0,
-                0,
-                rep,
-                bodies,
-                &[],
+                LayoutFacts {
+                    logical_key_count: 32,
+                    live_inline_slot_count: 32,
+                    semantic_generation: 0,
+                    object_kind: ShapeObjectKind::Ordinary,
+                    hole_count: 0,
+                    proto_id: 0,
+                },
+                LaneFacts {
+                    summary: 0,
+                    rep,
+                    infos: bodies,
+                    brands: &[],
+                },
             )
         };
         assert!(matches(&infos));
@@ -1179,16 +1256,20 @@ fn constfn_lane_past_word_zero_is_identity_and_deprecates() {
     let matches = |bodies: &[ConstFnSlotInfo]| {
         record.facts_match_proto_with_special(
             0x40,
-            64,
-            64,
-            0,
-            ShapeObjectKind::Ordinary,
-            0,
-            0,
-            0,
-            0,
-            bodies,
-            &[],
+            LayoutFacts {
+                logical_key_count: 64,
+                live_inline_slot_count: 64,
+                semantic_generation: 0,
+                object_kind: ShapeObjectKind::Ordinary,
+                hole_count: 0,
+                proto_id: 0,
+            },
+            LaneFacts {
+                summary: 0,
+                rep: 0,
+                infos: bodies,
+                brands: &[],
+            },
         )
     };
     assert!(matches(&a));
@@ -1197,16 +1278,20 @@ fn constfn_lane_past_word_zero_is_identity_and_deprecates() {
     let key_of = |bodies: &[ConstFnSlotInfo]| {
         facts_key_proto_with_special(
             0x40,
-            64,
-            64,
-            0,
-            ShapeObjectKind::Ordinary,
-            0,
-            0,
-            0,
-            0,
-            bodies,
-            &[],
+            LayoutFacts {
+                logical_key_count: 64,
+                live_inline_slot_count: 64,
+                semantic_generation: 0,
+                object_kind: ShapeObjectKind::Ordinary,
+                hole_count: 0,
+                proto_id: 0,
+            },
+            LaneFacts {
+                summary: 0,
+                rep: 0,
+                infos: bodies,
+                brands: &[],
+            },
         )
     };
     assert_ne!(key_of(&a), key_of(&[]));
@@ -1348,87 +1433,4 @@ fn plain_seed_keys_read_as_the_plain_list_facts() {
             assert_eq!(imaged, read, "{names:?}");
         }
     }
-}
-
-/// R-LEAF-NO-SCAN, the record's half: every live lane non-pointer, no ConstFn
-/// lane, no boxed extras, and a keys edge the minor's table roots with the
-/// old-carrier note a no-op (`holds_no_minor_edge`). Each condition alone
-/// turns the answer to no.
-#[test]
-fn a_record_holds_no_minor_edge_only_when_every_condition_holds() {
-    use crate::object::field_rep::{
-        with_slot_rep, REP_ANY, REP_F64, REP_F64_DEPRECATED, REP_SPECIAL,
-    };
-    const NOTED: u8 = RECORD_FLAG_OLD_CARRIER | RECORD_FLAG_OLD_CARRIER_SEEN;
-    let lanes =
-        |n: u32, lane: u64| (0..n).fold(REP_ANY, |rep, slot| with_slot_rep(rep, slot, lane));
-    let record = |n: u32, rep: u64, flags: u8| {
-        let mut r = ShapeRecord::new(0x1000, n, n, 0, ShapeObjectKind::Ordinary, 0).with_rep(rep);
-        r.set(flags, true);
-        r
-    };
-    // (5): unflagged, nothing roots the keys edge.
-    let bare = record(3, lanes(3, REP_F64), 0);
-    assert!(!bare.holds_no_minor_edge(true) && !bare.holds_no_minor_edge(false));
-    // A copy that stays young needs only the table root's gate.
-    for flag in [
-        RECORD_FLAG_EXTERNAL_CARRIER,
-        RECORD_FLAG_CACHE_CARRIER,
-        RECORD_FLAG_OLD_CARRIER,
-    ] {
-        let r = record(3, lanes(3, REP_F64), flag);
-        assert!(
-            r.holds_no_minor_edge(true),
-            "flag {flag:#x} roots the keys of a young copy"
-        );
-        assert!(
-            !r.holds_no_minor_edge(false),
-            "flag {flag:#x} alone leaves the old-carrier note to make"
-        );
-    }
-    // Any other receiver needs the note to be a no-op: both old-carrier flags.
-    assert!(!record(3, lanes(3, REP_F64), RECORD_FLAG_OLD_CARRIER_SEEN).holds_no_minor_edge(false));
-    let noted = record(3, lanes(3, REP_F64), NOTED);
-    assert!(noted.holds_no_minor_edge(false) && noted.holds_no_minor_edge(true));
-    // (2)-(3): lanes. Zero slots, deprecated F64 and NoPointer specials are leaves.
-    assert!(record(0, 0, NOTED).holds_no_minor_edge(false));
-    assert!(record(32, lanes(32, REP_F64), NOTED).holds_no_minor_edge(false));
-    assert!(record(4, lanes(4, REP_F64_DEPRECATED), NOTED).holds_no_minor_edge(false));
-    let mut special = ShapeRecord::new(0x1000, 2, 2, 0, ShapeObjectKind::Ordinary, 0)
-        .with_special_facts(lanes(2, REP_SPECIAL), &[], &[]);
-    special.set(NOTED, true);
-    assert!(
-        special.holds_no_minor_edge(false),
-        "a NoPointer special lane holds no pointer"
-    );
-    // One Any lane anywhere, a slot past the 32 lanes, or a ConstFn lane: not a leaf.
-    for any in 0..5 {
-        let rep = with_slot_rep(lanes(5, REP_F64), any, REP_ANY);
-        assert!(
-            !record(5, rep, NOTED).holds_no_minor_edge(false),
-            "Any lane {any}"
-        );
-    }
-    assert!(!record(33, lanes(32, REP_F64), NOTED).holds_no_minor_edge(false));
-    let mut constfn = ShapeRecord::new(0x1000, 2, 2, 0, ShapeObjectKind::Ordinary, 0)
-        .with_special_facts(
-            lanes(2, REP_SPECIAL),
-            &[ConstFnSlotInfo { slot: 1, info: 1 }],
-            &[],
-        );
-    constfn.set(NOTED, true);
-    assert!(
-        !constfn.holds_no_minor_edge(false),
-        "a ConstFn lane holds a function"
-    );
-    unsafe { constfn.release_extras() };
-    // (4): a tagged rollback parent is no holder; boxed extras (brands) may be.
-    let mut tagged = record(3, lanes(3, REP_F64), NOTED);
-    tagged.note_rollback_parent(LayoutWord(SHAPE_ID_BASE));
-    assert!(!tagged.has_boxed_extras() && tagged.holds_no_minor_edge(false));
-    let mut branded = ShapeRecord::new(0x1000, 3, 3, 0, ShapeObjectKind::Ordinary, 0)
-        .with_special_facts(lanes(3, REP_F64), &[], &[17]);
-    branded.set(NOTED, true);
-    assert!(branded.has_boxed_extras() && !branded.holds_no_minor_edge(false));
-    unsafe { branded.release_extras() };
 }

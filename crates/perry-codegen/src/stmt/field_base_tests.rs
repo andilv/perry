@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use perry_hir::{Expr, Module, Stmt};
 
-use super::field_base::{stmts_read, Paths};
+use super::field_base::{Paths, stmts_read};
 use crate::codegen::{
     ElisionFacts, FactsArrRep, FactsClass, FactsElemRep, FactsField, FactsFieldReadCall, FactsRecv,
     FactsRep, ProgramFactsView,
 };
-use crate::{compile_module, CompileOptions};
+use crate::{CompileOptions, compile_module};
 
 fn lower(src: &str) -> Module {
     let src = src.to_string();
@@ -157,6 +157,7 @@ fn ir(rep: FactsRep) -> String {
                 declared: false,
                 reserved: false,
                 adds_past_hole: false,
+                cedes_slot: false,
                 fns: Vec::new(),
                 classes: Vec::new(),
                 nullable: false,
@@ -232,6 +233,8 @@ fn method(ir: &str, name: &str) -> String {
 
 #[test]
 fn a_loop_whose_every_iteration_reads_the_board_holds_its_base() {
+    // Loop polls exist only in the shadow lowering.
+    let _shadow = crate::codegen::helpers::NativeRootsPin::shadow();
     let ir = ir(FactsRep::Arr(GROWABLE));
     let f = method(&ir, "ray");
     // N2: the loop is the body's whole held suffix, so the function-level

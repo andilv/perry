@@ -24,10 +24,10 @@
 use std::collections::{HashMap, HashSet};
 
 use swc_ecma_ast as ast;
-use swc_ecma_visit::{noop_visit_type, Visit, VisitWith};
+use swc_ecma_visit::{Visit, VisitWith, noop_visit_type};
 
-use super::module_tdz::DeadAccesses;
 use super::LoweringContext;
+use super::module_tdz::DeadAccesses;
 use crate::ir::{Stmt, SwitchCase};
 use crate::lower_decl::{collect_lexical_decl_names, direct_lexical_idents, hidden_name};
 use crate::types::{LocalId, Type};
@@ -346,7 +346,7 @@ impl LoweringContext {
         self.dead_bindings.extend(hidden);
     }
 
-    fn rename_binding(&mut self, id: LocalId, from: &str, to: String) {
+    pub(crate) fn rename_binding(&mut self, id: LocalId, from: &str, to: String) {
         let position = self
             .locals
             .iter_named(from)

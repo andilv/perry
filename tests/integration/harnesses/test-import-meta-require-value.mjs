@@ -5,15 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { prepareRequireRuntime } from '../../../scripts/test-require-runtime.mjs';
+import { prepareRequireRuntime } from '../../../scripts/test/require_runtime.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 prepareRequireRuntime(root);
-const compiler = process.env.PERRY_BIN ?? path.join(root, 'target/debug/perry');
+const compiler = process.env.PERRY_BIN ?? path.join(root, 'target/perry-dev/perry');
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'perry-import-meta-require-value-'));
-let passed = false;
 try {
-  for (const fixture of ["import_meta_require_value"]) {
+  for (const fixture of ["import_meta_require_value", "import_meta_require_computed_name"]) {
     const source = path.join(root, 'tests/integration/modules', fixture, 'main.js');
     
     for (const opt of (process.env.PERRY_TEST_OPT_LEVELS ?? '0,s,z').split(',')) {
@@ -40,8 +39,6 @@ try {
       console.log('PASS O' + opt + ': ' + fixture);
     }
   }
-  passed = true;
 } finally {
-  if (passed) fs.rmSync(work, { recursive: true });
-  else console.error('Retained regression diagnostics: ' + work);
+  fs.rmSync(work, { recursive: true, force: true });
 }

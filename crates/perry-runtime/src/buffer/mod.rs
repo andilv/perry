@@ -4,7 +4,7 @@ use std::ptr;
 
 use crate::array::ArrayHeader;
 use crate::string::{
-    js_string_alloc_ascii_uninit, js_string_from_ascii_bytes, js_string_from_bytes, StringHeader,
+    StringHeader, js_string_alloc_ascii_uninit, js_string_from_ascii_bytes, js_string_from_bytes,
 };
 
 mod access;
@@ -38,8 +38,13 @@ pub(crate) mod header;
 #[cfg(test)]
 mod header_brand_tests;
 mod iter;
+mod member_direct;
 mod mutate;
+pub(crate) use member_direct::js_buffer_view_direct;
+pub(crate) mod named_key;
 mod numeric;
+mod numeric_direct;
+pub(crate) use numeric_direct::js_buffer_numeric_plain;
 mod numeric_offset;
 mod numeric_read;
 mod numeric_write;
@@ -52,7 +57,10 @@ mod resizable;
 mod resizable_tests;
 pub(crate) mod store;
 mod transcode;
+mod transfer_view;
 mod u8_codec;
+#[cfg(test)]
+mod u8_codec_tests;
 pub mod validate;
 pub(crate) mod view;
 #[cfg(test)]
@@ -68,22 +76,18 @@ pub(crate) use view::resolve_data_ptr as resolve_span_data_ptr;
 // ---- Re-exports: types & constants ----
 #[cfg(test)]
 pub(crate) use header::buffer_alloc_foreign;
-pub(crate) use header::buffer_payload_size;
-pub use header::{BufferHeader, BUFFER_TYPE_ID, NODE_BUFFER_CLASS_ID, SMALL_BUF_THRESHOLD};
+pub use header::{BUFFER_TYPE_ID, BufferHeader, NODE_BUFFER_CLASS_ID, SMALL_BUF_THRESHOLD};
 
 // ---- Re-exports: allocation / registry helpers ----
-pub(crate) use header::is_small_buf_slab_addr;
-// #9342: primed by `typedarray::js_u8_buffer_read_f64` (codegen slow arm).
 pub(crate) use access::{
     admitted_u8_read, admitted_u8_write, is_admitted_u8_cell, js_buffer_set_value,
 };
+pub(crate) use header::is_small_buf_slab_addr;
 // #10694: the brand is the cell's GC type byte; see `header`'s module note.
 pub use header::{
     buffer_alloc, buffer_backing_array_buffer, buffer_byte_offset, buffer_data, buffer_data_mut,
-    crypto_key_meta, ensure_buffer_ab_alias, external_registries_hold_for_test,
-    is_any_array_buffer, is_array_buffer, is_data_view, is_key_cell, is_registered_buffer,
-    is_secret_key, is_shared_array_buffer, is_uint8array_buffer, js_set_crypto_key_death_hook,
-    register_buffer, set_crypto_key_meta, CryptoKeyDeathHookFn,
+    ensure_buffer_ab_alias, is_any_array_buffer, is_array_buffer, is_data_view,
+    is_registered_buffer, is_shared_array_buffer, is_uint8array_buffer, register_buffer,
 };
 pub(crate) use header::{buffer_family_type_owned, header_is_owned};
 pub(crate) use header::{
@@ -95,16 +99,24 @@ pub(crate) use header::{
 // crate-internal; only the side-effect-free `is_detached_buffer` probe is
 // part of the public surface.
 pub use detach::is_detached_buffer;
-pub(crate) use detach::{array_buffer_transfer, detach_array_buffer, is_untransferable_buffer};
+pub(crate) use detach::{
+    DETACHED, array_buffer_transfer, detach_array_buffer, is_untransferable_buffer,
+};
 pub use own_props::{
     buffer_define_own_data_prop, buffer_delete_own_prop, buffer_get_own_prop, buffer_has_own_prop,
     buffer_inherited_get, buffer_inherited_has, buffer_own_prop_names, buffer_read_own_prop,
     buffer_set_own_prop,
 };
+pub(crate) use transfer_view::view_as_buffer;
+// The validated detach entry point outside this crate (WHATWG byte streams).
+pub use transfer_view::{
+    TransferAs, TransferRefusal, UNTRANSFERABLE_MESSAGE, is_shared_view, transfer_view,
+    view_extent, view_prefix, view_range,
+};
 // ---- Re-exports: resizable ArrayBuffer (#10873) ----
 pub use header::resizable_max_byte_length;
-pub(crate) use header::{resizable_info, set_resizable, ResizableInfo};
-#[cfg(all(test, not(feature = "native-host-objects")))]
+pub(crate) use header::{ResizableInfo, resizable_info, set_resizable};
+#[cfg(not(feature = "native-host-objects"))]
 pub(crate) use resizable::alloc_resizable_array_buffer;
 #[cfg(feature = "native-host-objects")]
 pub use resizable::alloc_resizable_array_buffer;
@@ -123,37 +135,37 @@ pub use view::host::is_length_tracking;
 // buffer registry with `Buffer` / `Uint8Array` but have NO integer-indexed own
 // properties. See `exotic_view`.
 pub use exotic_view::{
-    buffer_brand, canonical_index_key, is_byte_indexed_buffer, is_node_buffer,
-    is_non_indexed_buffer_view, is_uint8_view_buffer, BufferBrand,
+    BufferBrand, buffer_brand, canonical_index_key, is_byte_indexed_buffer, is_node_buffer,
+    is_non_indexed_buffer_view, is_uint8_view_buffer,
 };
 
 // ---- Re-exports: Buffer.from / alloc / concat (FFI) ----
+pub(crate) use access::set_from_value;
+pub(crate) use from::fill_value_range;
 pub use from::string_bytes_in_encoding;
 pub use from::{
     js_array_buffer_new, js_array_buffer_new_value, js_buffer_alloc, js_buffer_alloc_fill_value,
     js_buffer_alloc_unsafe, js_buffer_alloc_unsafe_slow, js_buffer_concat,
-    js_buffer_concat_with_length, js_buffer_fill, js_buffer_fill_range, js_buffer_fill_value_range,
-    js_buffer_from_array, js_buffer_from_arraybuffer_slice, js_buffer_from_string,
-    js_buffer_from_value, js_data_view_new, js_encoding_tag_from_value, js_shared_array_buffer_new,
+    js_buffer_concat_with_length, js_buffer_fill_range, js_buffer_fill_value_range,
+    js_buffer_from_args, js_buffer_from_array, js_buffer_from_string, js_buffer_from_value,
+    js_data_view_new, js_encoding_tag_from_value, js_shared_array_buffer_new,
     js_shared_array_buffer_new_value, js_uint8array_alloc, js_uint8array_from_array,
-    js_uint8array_new, js_uint8array_view,
+    js_uint8array_new, js_uint8array_view, view_over_array_buffer,
 };
 
 // ---- Re-exports: predicates / byteLength (FFI) ----
 pub use query::{
-    js_buffer_byte_length, js_buffer_byte_length_value, js_buffer_is_ascii, js_buffer_is_buffer,
-    js_buffer_is_encoding, js_buffer_is_node_buffer, js_buffer_is_utf8, js_native_buffer_byte_len,
-    js_native_buffer_data_ptr, js_value_buffer_or_typedarray_data,
+    js_buffer_byte_length_value, js_buffer_is_ascii, js_buffer_is_buffer, js_buffer_is_encoding,
+    js_buffer_is_node_buffer, js_buffer_is_utf8, js_native_buffer_byte_len,
+    js_native_buffer_data_ptr, js_value_buffer_or_typedarray_data, object_address,
 };
 
 // ---- Re-exports: toString / print / length / to-array ----
-pub use encode::utf8_string_or_too_long_error;
-pub(crate) use encode::{
-    buf_bytes_to_utf8_string, decode_bytes_to_string, try_utf8_string, StringTooLong,
-};
+pub use encode::{StringTooLong, decode_bytes_to_string, utf8_string_or_too_long_error};
+pub(crate) use encode::{buf_bytes_to_utf8_string, try_utf8_string};
 pub use encode::{
     buffer_to_array, js_buffer_length, js_buffer_print, js_buffer_to_string,
-    js_buffer_to_string_range, js_value_to_string_with_encoding,
+    js_buffer_to_string_range, js_builtin_to_string_arg, js_value_to_string_with_encoding,
     js_value_to_string_with_encoding_or_radix,
 };
 
@@ -164,24 +176,27 @@ pub use u8_codec::{
 };
 
 // ---- Re-exports: indexed access / slice / Uint8Array.set ----
-pub(crate) use access::{buffer_at, buffer_slice_copy, copy_byte_range};
+pub(crate) use access::{
+    buffer_at, copy_byte_range, slice_copy_after_conversions, subarray_after_conversions,
+    subarray_length,
+};
 pub use access::{
     js_buffer_get, js_buffer_index_get_value, js_buffer_set, js_buffer_set_from,
     js_buffer_set_from_value, js_buffer_slice,
 };
 
 // ---- Re-exports: DataView numeric accessors (#2878) ----
-pub use dataview::{js_data_view_get, js_data_view_set, DataViewKind};
+pub use dataview::{DataViewKind, js_data_view_get, js_data_view_set};
 
 // ---- Re-exports: copy / write ----
 pub use copy_bytes::js_buffer_copy_bytes_from;
 pub use copy_write::{js_buffer_copy, js_buffer_write, js_buffer_write_len};
 
 // ---- Re-exports: compare / search ----
-pub(crate) use cmp::{buffer_index_of_in, buffer_last_index_of_in, SEARCH_TO_END};
+pub(crate) use cmp::{SEARCH_TO_END, buffer_index_of_in, buffer_last_index_of_in};
 pub use cmp::{
-    js_buffer_compare, js_buffer_compare_range, js_buffer_equals, js_buffer_includes,
-    js_buffer_includes_enc, js_buffer_index_of, js_buffer_index_of_enc, js_buffer_last_index_of,
+    js_buffer_compare, js_buffer_compare_range, js_buffer_compare_values, js_buffer_equals,
+    js_buffer_index_of, js_buffer_index_of_enc, js_buffer_last_index_of,
     js_buffer_last_index_of_enc, js_buffer_to_json, unbox_buffer_ptr,
 };
 
@@ -192,22 +207,15 @@ pub use mutate::{js_buffer_swap16, js_buffer_swap32, js_buffer_swap64};
 pub use numeric::{
     js_buffer_read_bigint64_be, js_buffer_read_bigint64_le, js_buffer_read_biguint64_be,
     js_buffer_read_biguint64_le, js_buffer_read_double_be, js_buffer_read_double_le,
-    js_buffer_read_float_be, js_buffer_read_float_le, js_buffer_read_int16_be,
-    js_buffer_read_int16_le, js_buffer_read_int32_be, js_buffer_read_int32_le, js_buffer_read_int8,
-    js_buffer_read_int_be, js_buffer_read_int_le, js_buffer_read_uint16_be,
-    js_buffer_read_uint16_le, js_buffer_read_uint32_be, js_buffer_read_uint32_le,
-    js_buffer_read_uint8, js_buffer_read_uint_be, js_buffer_read_uint_le,
-    js_buffer_write_bigint64_be, js_buffer_write_bigint64_le, js_buffer_write_biguint64_be,
-    js_buffer_write_biguint64_le, js_buffer_write_double_be, js_buffer_write_double_le,
-    js_buffer_write_float_be, js_buffer_write_float_le, js_buffer_write_int16_be,
-    js_buffer_write_int16_le, js_buffer_write_int32_be, js_buffer_write_int32_le,
-    js_buffer_write_int8, js_buffer_write_int_be, js_buffer_write_int_le,
-    js_buffer_write_uint16_be, js_buffer_write_uint16_le, js_buffer_write_uint32_be,
-    js_buffer_write_uint32_le, js_buffer_write_uint8, js_buffer_write_uint_be,
-    js_buffer_write_uint_le,
+    js_buffer_read_float_be, js_buffer_read_float_le, js_buffer_read_int_be, js_buffer_read_int_le,
+    js_buffer_read_int8, js_buffer_read_int16_be, js_buffer_read_int16_le, js_buffer_read_int32_be,
+    js_buffer_read_int32_le, js_buffer_read_uint_be, js_buffer_read_uint_le, js_buffer_read_uint8,
+    js_buffer_read_uint16_be, js_buffer_read_uint16_le, js_buffer_read_uint32_be,
+    js_buffer_read_uint32_le, js_buffer_write_bigint64_be, js_buffer_write_bigint64_le,
+    js_buffer_write_uint16_le,
 };
 pub(crate) use numeric_read::dispatch_numeric_read;
-pub(crate) use numeric_write::dispatch_numeric_write;
+pub(crate) use numeric_write::{dispatch_numeric_write, to_primitive_number};
 
 // ---- Re-exports: hex / base64 codec helpers ----
 pub use coding::{
@@ -222,16 +230,14 @@ pub use transcode::js_buffer_transcode;
 pub use validate::{js_buffer_validate_concat_list, js_buffer_validate_size};
 
 // ---- Re-exports: iterator surface (FFI + dispatch hook) ----
-pub use iter::{
-    dispatch_buffer_iterator_method, js_buffer_entries, js_buffer_keys, js_buffer_values,
-    BUFFER_ITERATOR_CLASS_ID,
-};
+pub(crate) use iter::dispatch_buffer_iterator_method;
+pub use iter::{BUFFER_ITERATOR_CLASS_ID, js_buffer_entries, js_buffer_keys, js_buffer_values};
 pub(crate) use iter::{dispatch_buffer_iterator_method_builtin, dispatch_buffer_iterator_step};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perry_base64::Engine as _;
+    use perry_codec::base64::Engine as _;
 
     #[test]
     fn null_array_factories_keep_their_final_brand() {
@@ -243,45 +249,6 @@ mod tests {
         let buffer = js_buffer_from_array(array);
         assert!(is_node_buffer(buffer as usize));
         assert_eq!(js_buffer_length(buffer), 0);
-    }
-
-    /// The GC buffer sweep must drop the CryptoKey/secret-key side tables
-    /// along with the buffer identity ones. They are plain `addr -> metadata`
-    /// maps that never rooted the `BufferHeader`, so leaving them behind both
-    /// leaked an entry per key and let a recycled address inherit CryptoKey
-    /// identity (`crypto_key_meta`/`is_secret_key` gate `instanceof CryptoKey`,
-    /// `util.types.isCryptoKey`, `KeyObject.from`, `.export()` …) — the #6080
-    /// ABA class this finalizer exists to prevent.
-    #[test]
-    fn test_dead_buffer_finalize_prunes_crypto_key_side_tables() {
-        let buf = store::alloc_test(crate::gc::GC_TYPE_BUFFER_CRYPTO_KEY, 32);
-        assert!(!buf.is_null());
-        let addr = buf as usize;
-
-        // Shape a WebCrypto secret CryptoKey: HMAC / SHA-256 / secret. Its
-        // brand is the cell's type byte (#10694); the metadata is the
-        // attribute table this finalizer must drop.
-        set_crypto_key_meta(addr, 1, 2, 1);
-
-        assert!(crypto_key_meta(addr).is_some(), "meta registered");
-        assert!(
-            is_uint8array_buffer(addr),
-            "a CryptoKey is Uint8Array-backed"
-        );
-        assert!(is_registered_buffer(addr), "buffer brand");
-
-        // Exactly what the sweep's ByteStore finalize hook runs for a
-        // dead cell.
-        finalize_collected_dead_buffer(addr);
-
-        // The cell itself is still allocated here (the test called the
-        // finalizer directly), so its brand still reads CryptoKey; what must
-        // be gone is the attribute entry a recycled address would inherit.
-        assert!(
-            !header::test_crypto_key_meta_registered(addr),
-            "dead buffer must not keep CryptoKey metadata — a recycled address \
-             would answer to instanceof CryptoKey / KeyObject.from()"
-        );
     }
 
     #[test]
@@ -566,14 +533,14 @@ mod tests {
     #[test]
     fn test_base64_encode_decode() {
         let original = b"Hello, World!";
-        let encoded = perry_base64::engine::general_purpose::STANDARD.encode(original);
+        let encoded = perry_codec::base64::engine::general_purpose::STANDARD.encode(original);
         let decoded = decode_base64(encoded.as_bytes());
         assert_eq!(decoded, original);
     }
 
     #[test]
     fn base64_strings_match_the_shared_codec_for_every_tail_length() {
-        use perry_base64::engine::general_purpose::{
+        use perry_codec::base64::engine::general_purpose::{
             STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD,
         };
         for len in 0..=10u8 {
@@ -675,10 +642,10 @@ mod tests {
                  so this test proves nothing"
             );
 
-            for i in 0..elem_size {
+            for (i, byte) in backing.iter().enumerate() {
                 assert_eq!(
                     js_data_view_get(dv, i as f64, DataViewKind::Uint8, false),
-                    backing[i] as f64,
+                    *byte as f64,
                     "kind={kind}: DataView byte {i} lags the typed-array write"
                 );
             }

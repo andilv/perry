@@ -2,6 +2,7 @@
 //! object literals, proven `this` methods, cross-module type fix-ups, type
 //! aliases, source need and the whole-program facts.
 
+use super::super::pass_results::{FactsOf, Identities};
 use super::*;
 
 /// Program-wide facts gathered before the HIR is frozen.
@@ -12,7 +13,7 @@ pub(super) struct Prepass {
     pub(super) exported_object_literals:
         BTreeMap<(String, String), perry_codegen::ExportedObjectLiteralCapability>,
     pub(super) object_literal_writes: BTreeMap<PathBuf, Vec<(String, String)>>,
-    pub(super) all_type_aliases: std::sync::Arc<HashMap<String, perry_hir::types::Type>>,
+    pub(super) all_type_aliases: std::sync::Arc<perry_codegen::TypeAliases>,
     pub(super) need: perry_codegen::codegen::source_need::flow::Need,
     pub(super) dropped_source: super::super::source_need::Dropped,
     pub(super) source_need_seconds: f64,
@@ -22,7 +23,7 @@ pub(super) struct Prepass {
 
 pub(super) fn run(
     activation: Option<perry_wpfacts::Activation>,
-    activation_roots: &Vec<PathBuf>,
+    activation_roots: &[PathBuf],
     args: &CompileArgs,
     ctx: &mut CompilationContext,
 ) -> Result<Prepass> {
@@ -53,9 +54,15 @@ pub(super) fn run(
         std::collections::HashMap::new();
     let mut class_proven_this_tower_methods: std::collections::HashMap<usize, Vec<String>> =
         std::collections::HashMap::new();
-    for hir_module in ctx.native_modules.values() {
-        let (by_name, tower_by_name) =
-            perry_codegen::exported_proven_this_method_capabilities(hir_module);
+    let kept = ctx.pass_results.clone();
+    let identities = Identities::now(kept.as_deref(), &ctx.native_modules);
+    let facts = kept.as_deref().map(|kept| &kept.facts);
+    let in_program = |path: &Path| ctx.native_modules.contains_key(path);
+    let methods = facts.map(|facts| &facts.methods);
+    for (path, hir_module) in &ctx.native_modules {
+        let (by_name, tower_by_name) = FactsOf::of(methods, path, identities.get(path), || {
+            perry_codegen::exported_proven_this_method_capabilities(hir_module)
+        })?;
         for class in &hir_module.classes {
             if let Some(methods) = by_name.get(&class.name) {
                 class_proven_this_methods
@@ -68,6 +75,10 @@ pub(super) fn run(
         }
     }
 
+    if let Some(methods) = methods {
+        methods.finish("proven methods", in_program);
+    }
+
     // Immutable object-literal method capabilities are keyed exactly like the
     // other producer facts below. Import resolution later follows barrels to
     // this defining path/name before installing a consumer-local binding.
@@ -76,19 +87,26 @@ pub(super) fn run(
         perry_codegen::ExportedObjectLiteralCapability,
     > = BTreeMap::new();
     let mut object_literal_writes = BTreeMap::new();
+    let literals = facts.map(|facts| &facts.literals);
     for (path, hir_module) in &ctx.native_modules {
         let path_str = path.to_string_lossy().to_string();
-        let (capabilities, writes) =
-            perry_codegen::exported_object_literal_method_facts(hir_module);
+        let (capabilities, writes) = FactsOf::of(literals, path, identities.get(path), || {
+            perry_codegen::exported_object_literal_method_facts(hir_module)
+        })?;
         object_literal_writes.insert(path.clone(), writes);
         for (export_name, capability) in capabilities {
             exported_object_literals.insert((path_str.clone(), export_name), capability);
         }
     }
 
+    if let Some(literals) = literals {
+        literals.finish("object literals", in_program);
+    }
+    drop(identities);
+
     // Propagate enum re-exports: when module A has `export * from "./B"`,
     // all enums exported from B should also be accessible via A's path.
-    cross_module_types::propagate_enum_reexports(&ctx, &mut exported_enums);
+    cross_module_types::propagate_enum_reexports(ctx, &mut exported_enums);
 
     // Fix imported enum references in all modules BEFORE building exported_classes
     // (exported_classes holds references into ctx.native_modules, so we need to do
@@ -111,9 +129,9 @@ pub(super) fn run(
     super::super::fn_infer::apply(&mut ctx.native_modules);
     // Array births carry the layout of their named properties; codegen, and
     // every clone of the HIR it makes, reads it from the birth.
-    for hir_module in ctx.native_modules.values_mut() {
-        perry_codegen::assign_birth_layouts(hir_module);
-    }
+    ctx.module_pool.edit(&mut ctx.native_modules, |_, module| {
+        perry_codegen::assign_birth_layouts(module);
+    });
     // Collect all non-generic type aliases from all modules.
     // These are passed to each module's compiler so type_to_abi can resolve
     // Named("BlockTag") -> Union([...]) for correct ABI types in function signatures.
@@ -129,9 +147,8 @@ pub(super) fn run(
     // One map for the program, shared by every module's options: all modules'
     // options are prepared before codegen starts, so a copy per module held
     // the whole program's aliases once per module.
-    let all_type_aliases: std::sync::Arc<
-        std::collections::HashMap<String, perry_hir::types::Type>,
-    > = std::sync::Arc::new(all_type_aliases.into_iter().collect());
+    let all_type_aliases: std::sync::Arc<perry_codegen::TypeAliases> =
+        std::sync::Arc::new(all_type_aliases.into_iter().collect());
 
     // All class-producing transforms have finished. Install the image interval
     // before exported_classes borrows stable class identities below, and before
@@ -143,7 +160,7 @@ pub(super) fn run(
     // dropped now, before the object-cache key hashes each module's HIR (its
     // text is part of it).
     let source_need_started = Instant::now();
-    let need = super::super::source_need::compute(&ctx, args.output_type != "executable");
+    let need = super::super::source_need::compute(ctx, args.output_type != "executable");
     let dropped_source = super::super::source_need::drop_unread_source(ctx, &need);
     let source_need_seconds = source_need_started.elapsed().as_secs_f64();
 
@@ -160,6 +177,7 @@ pub(super) fn run(
     // libraries ship for this target. A native-browser compile with facts
     // needs one.
     let host_surfaces: Vec<PathBuf> = args
+        .native_host
         .host_surface
         .iter()
         .cloned()
@@ -170,44 +188,55 @@ pub(super) fn run(
         )
         .collect();
     super::host_surface_guard::require_host_surface(
-        args.native_browser_code_type.is_some(),
-        perry_wpfacts::enabled_from_env(),
+        args.native_host.native_browser_code_type.is_some(),
+        perry_wpfacts::enabled(),
         &host_surfaces,
     )?;
     let host = super::host_surface_guard::load(&host_surfaces, args.target.as_deref())?;
     let program_facts = super::super::program_facts::run(
-        &ctx.native_modules,
-        super::super::program_facts::export_sources(&ctx),
-        // The dyn-eval interpreter is installed (E14 possible): the same
-        // condition that selects `perry-runtime/dyn-eval` for the installer.
-        optimized_libs::installs_dyn_eval(&ctx),
-        // A computed data-URL import (interpreted at no site of the model;
-        // every other source site runs where its body runs, DECISIONS 235).
-        ctx.uses_data_url_dynamic_import,
-        &ctx.patched_builtins.dynamic_code_reach,
+        super::super::program_facts::ProgramInputs {
+            modules: &ctx.native_modules,
+            export_sources: super::super::program_facts::export_sources(ctx),
+            // The dyn-eval interpreter is installed (E14 possible): the same
+            // condition that selects `perry-runtime/dyn-eval` for the installer.
+            dynamic_code: optimized_libs::installs_dyn_eval(ctx),
+            // A computed data-URL import (interpreted at no site of the model;
+            // every other source site runs where its body runs, DECISIONS 235).
+            data_url_import: ctx.uses_data_url_dynamic_import,
+            dynamic_code_reach: &ctx.patched_builtins.dynamic_code_reach,
+            roots: activation_roots
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            // perry installs the Node-API host, the only loader of a `.node`
+            // file, for a program with an approved native addon.
+            node_addons: !ctx.native_addons.is_empty(),
+            native_externs: super::super::program_facts::native_functions(ctx)?,
+            cache_dir: &ctx.cache_dir,
+            target: args.target.as_deref(),
+        },
         &ctx.cjs_wrap_debug_sources,
-        activation_roots
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect(),
-        &ctx.cache_dir,
         activation,
-        super::super::program_facts::native_externs(&ctx.native_libraries),
-        // perry installs the Node-API host, the only loader of a `.node`
-        // file, for a program with an approved native addon.
-        !ctx.native_addons.is_empty(),
         host,
-        args.target.as_deref(),
-    );
+    )?;
+    ctx.analysis_out_of_memory = super::super::facts_memory::take_left_out();
     // A facts phase that claims nothing (production mode past its budget,
-    // owner 2026-12-17) leaves the program as the pass off has it: each
-    // namespace pair made for the facts takes its intrinsic arm, the HIR
-    // without the pairs (MATHC4), and no pair is left for codegen.
-    if program_facts.is_none() && ctx.patched_builtins.namespace_pairs {
-        for module in ctx.native_modules.values_mut() {
-            perry_hir::namespace_pairs::take_intrinsic_arms(module);
+    // owner 2026-12-17) leaves the program as the pass off has it: the
+    // builtin-write scan settles each namespace pair made for the facts
+    // (MATHC4), as the lowering without them does, and the calls it binds to
+    // the builtin are guarded like the ones bound at lowering. A module that
+    // keeps a generic call is scanned for its features again (below).
+    let mut generic_kept = Vec::new();
+    if program_facts.is_none() {
+        let paired = std::mem::take(&mut ctx.patched_builtins.namespace_pairs);
+        for (path, module) in ctx.native_modules.iter_mut() {
+            if perry_hir::namespace_pairs::settle_without_facts(module, &ctx.patched_builtins) > 0 {
+                generic_kept.push(path.clone());
+            }
         }
-        ctx.patched_builtins.namespace_pairs = false;
+        if paired {
+            super::hir_finish::guard_bound_members(ctx);
+        }
     }
     {
         let (index, methods) =
@@ -219,15 +248,17 @@ pub(super) fn run(
     }
     // NXETAG1: the program the facts describe has `| 0` on every write of a
     // TRUNC-ONLY local (`program_facts::trunc_locals`).
-    for (path, module) in ctx.native_modules.iter_mut() {
-        let locals = super::super::program_facts::trunc_locals(&program_facts, path);
-        perry_hir::trunc_writes::wrap_trunc_writes(module, &locals);
-    }
+    ctx.module_pool
+        .edit(&mut ctx.native_modules, |path, module| {
+            let locals = super::super::program_facts::trunc_locals(&program_facts, path);
+            perry_hir::trunc_writes::wrap_trunc_writes(module, &locals);
+            perry_hir::collection_items::untrust_items(module);
+            perry_hir::collection_items::mark_reads(module);
+        });
     // The optional-feature scan read each pair as its intrinsic arm
     // (`feature_detect::detect_program_optional_feature_usage`); a module
     // whose pick keeps a generic call, or whose pairs stay for codegen, is
     // scanned again so its generic calls select their features.
-    let mut generic_kept = Vec::new();
     if ctx.patched_builtins.namespace_pairs_by_verdict() {
         for (path, module) in ctx.native_modules.iter_mut() {
             let proven = super::super::program_facts::namespace_pair_proven(&program_facts, path);
@@ -235,17 +266,24 @@ pub(super) fn run(
                 super::super::program_facts::namespace_pair_inactive(&program_facts, path);
             let aliases = super::super::program_facts::alias_intrinsic_calls(&program_facts, path);
             if perry_hir::namespace_pairs::pick_namespace_pair_arms(
-                module, &proven, &inactive, &aliases,
+                module,
+                &proven,
+                &inactive,
+                &aliases,
+                perry_codegen::verify_facts::enabled(),
             ) > 0
             {
                 generic_kept.push(path.clone());
             }
         }
-    } else if ctx.patched_builtins.namespace_pairs {
-        generic_kept.extend(ctx.native_modules.keys().cloned());
     }
     super::super::program_facts::link_imported_consts(&program_facts, &mut ctx.native_modules);
-    collect_modules::feature_detect::detect_kept_generic_calls(ctx, &generic_kept);
+    collect_modules::feature_detect::detect_kept_generic_calls(ctx, &generic_kept)?;
+    // The HIR is final: every pass from here on, and the module jobs, read the
+    // modules under these identities.
+    ctx.final_identities = Identities::now(ctx.pass_results.as_deref(), &ctx.native_modules);
+    // The facts pass is the last to set a switch that an object key names.
+    ctx.object_env = Some(super::super::object_cache::ObjectEnv::now());
     Ok(Prepass {
         exported_enums,
         class_proven_this_methods,

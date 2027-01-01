@@ -1,6 +1,6 @@
 // Auto-generated from Perry's API manifest (#465). Do not edit by hand.
 // Source: perry-api-manifest::API_MANIFEST
-// Coverage: 2197 entries across 106 modules
+// Coverage: 2149 entries across 89 modules
 
 type PerryI8 = number & { readonly __perryI8?: never };
 type PerryI16 = number & { readonly __perryI16?: never };
@@ -64,79 +64,6 @@ declare module "@lydell/node-pty" {
   export default _default;
   /** stdlib */
   export function spawn(...args: any[]): any;
-}
-
-declare module "@parcel/watcher" {
-  /** stdlib */
-  export function __nativeEventCount(): number;
-  /** stdlib */
-  export function getEventsSince(dir: string, snapshot: string, options: any): Promise<any>;
-  /** stdlib */
-  export function subscribe(dir: string, callback: any, options: any): Promise<any>;
-  /** stdlib */
-  export function unsubscribe(dir: string, callback: any, options: any): Promise<any>;
-  /** stdlib */
-  export function writeSnapshot(dir: string, snapshot: string, options: any): Promise<any>;
-}
-
-declare module "@parcel/watcher-darwin-arm64" {
-  /** stdlib */
-  export function subscribe(...args: any[]): any;
-}
-
-declare module "@parcel/watcher-darwin-x64" {
-  /** stdlib */
-  export function subscribe(...args: any[]): any;
-}
-
-declare module "@parcel/watcher-linux-arm64-glibc" {
-  /** stdlib */
-  export function subscribe(...args: any[]): any;
-}
-
-declare module "@parcel/watcher-linux-arm64-musl" {
-  /** stdlib */
-  export function subscribe(...args: any[]): any;
-}
-
-declare module "@parcel/watcher-linux-x64-glibc" {
-  /** stdlib */
-  export function subscribe(...args: any[]): any;
-}
-
-declare module "@parcel/watcher-linux-x64-musl" {
-  /** stdlib */
-  export function subscribe(...args: any[]): any;
-}
-
-declare module "@parcel/watcher-win32-arm64" {
-  /** stdlib */
-  export function subscribe(...args: any[]): any;
-}
-
-declare module "@parcel/watcher-win32-x64" {
-  /** stdlib */
-  export function subscribe(...args: any[]): any;
-}
-
-declare module "@perryts/pdf" {
-  /** stdlib */
-  export function createPdf(opts: any): number;
-  /** stdlib */
-  export function pdfAddLine(...args: any[]): any;
-  /** stdlib */
-  export function pdfAddText(...args: any[]): any;
-  /** stdlib */
-  export function pdfNewPage(...args: any[]): any;
-  /** stdlib */
-  export function pdfSave(...args: any[]): any;
-}
-
-declare module "argon2" {
-  /** stdlib */
-  export function hash(password: string): any;
-  /** stdlib */
-  export function verify(hash: string, password: string): any;
 }
 
 declare module "assert" {
@@ -255,26 +182,6 @@ declare module "async_hooks" {
   export function executionAsyncResource(...args: any[]): any;
   /** stdlib */
   export function triggerAsyncId(...args: any[]): any;
-}
-
-declare module "bcrypt" {
-  /** stdlib */
-  export function compare(plaintext: string, hash: string): any;
-  /** stdlib */
-  export function compareSync(plaintext: string, hash: string): boolean;
-  /** stdlib */
-  export function genSalt(rounds?: number): any;
-  /** stdlib */
-  export function genSaltSync(rounds?: number): string;
-  /** stdlib */
-  export function hash(password: string, saltOrRounds: any): any;
-  /** stdlib */
-  export function hashSync(password: string, saltOrRounds: any): string;
-}
-
-declare module "better-sqlite3" {
-  /** stdlib */
-  export default function (p0: string): any;
 }
 
 declare module "buffer" {
@@ -811,6 +718,8 @@ declare module "constants" {
   /** stdlib */
   export const RSA_PSS_SALTLEN_MAX_SIGN: any;
   /** stdlib */
+  export const RSA_SSLV23_PADDING: any;
+  /** stdlib */
   export const RSA_X931_PADDING: any;
   /** stdlib */
   export const RTLD_DEEPBIND: any;
@@ -1010,6 +919,14 @@ declare module "constants" {
   export const UV_FS_COPYFILE_FICLONE_FORCE: any;
   /** stdlib */
   export const UV_FS_O_FILEMAP: any;
+  /** stdlib */
+  export const UV_FS_O_RANDOM: any;
+  /** stdlib */
+  export const UV_FS_O_SEQUENTIAL: any;
+  /** stdlib */
+  export const UV_FS_O_SHORT_LIVED: any;
+  /** stdlib */
+  export const UV_FS_O_TEMPORARY: any;
   /** stdlib */
   export const UV_FS_SYMLINK_DIR: any;
   /** stdlib */
@@ -1846,9 +1763,13 @@ declare module "http" {
   /** stdlib */
   export class ClientRequest { [key: string]: any; }
   /** stdlib */
+  export class CloseEvent { [key: string]: any; }
+  /** stdlib */
   export class IncomingMessage { [key: string]: any; }
   /** stdlib */
   export class IncomingMessage { [key: string]: any; }
+  /** stdlib */
+  export class MessageEvent { [key: string]: any; }
   /** stdlib */
   export class OutgoingMessage { [key: string]: any; }
   /** stdlib */
@@ -1970,10 +1891,22 @@ declare module "inspector/promises" {
   /** stdlib */
   export class Session { [key: string]: any; }
   /** stdlib */
+  export const Network: any;
+  /** stdlib */
+  export const console: any;
+  /** stdlib */
   const _default: any;
   export default _default;
   /** stdlib */
   export function Session(...args: any[]): any;
+  /** stdlib */
+  export function close(...args: any[]): any;
+  /** stdlib @perryStub accepts port/host but binds no real WebSocket inspector endpoint; sessions are in-process fakes (#4916) */
+  export function open(...args: any[]): any;
+  /** stdlib @perryStub always undefined: Perry never exposes a real inspector endpoint (#4916) */
+  export function url(...args: any[]): any;
+  /** stdlib @perryStub returns immediately after open(); there is no debugger to wait for (#4916) */
+  export function waitForDebugger(...args: any[]): any;
 }
 
 declare module "module" {
@@ -2091,21 +2024,6 @@ declare module "net" {
   export function setDefaultAutoSelectFamily(...args: any[]): any;
   /** stdlib */
   export function setDefaultAutoSelectFamilyAttemptTimeout(...args: any[]): any;
-}
-
-declare module "node-fetch" {
-  /** stdlib */
-  export class Blob { [key: string]: any; }
-  /** stdlib */
-  export class FormData { [key: string]: any; }
-  /** stdlib */
-  export class Headers { [key: string]: any; }
-  /** stdlib */
-  export class Request { [key: string]: any; }
-  /** stdlib */
-  export class Response { [key: string]: any; }
-  /** stdlib */
-  export default function (...args: any[]): any;
 }
 
 declare module "node-pty" {
@@ -2327,23 +2245,6 @@ declare module "perry" {
   export function embeddedFiles(...args: any[]): any;
   /** stdlib */
   export function readEmbedded(path: string): Buffer;
-}
-
-declare module "perry/ads" {
-  /** stdlib */
-  export function js_ads_banner_create(...args: any[]): any;
-  /** stdlib */
-  export function js_ads_banner_destroy(...args: any[]): any;
-  /** stdlib */
-  export function js_ads_interstitial_load(...args: any[]): any;
-  /** stdlib */
-  export function js_ads_interstitial_show(...args: any[]): any;
-  /** stdlib */
-  export function js_ads_request_consent(...args: any[]): any;
-  /** stdlib */
-  export function js_ads_rewarded_load(...args: any[]): any;
-  /** stdlib */
-  export function js_ads_rewarded_show(...args: any[]): any;
 }
 
 declare module "perry/audio" {
@@ -2622,7 +2523,7 @@ declare module "perry/native" {
   /** stdlib */
   export function i32(value: number): number;
   /** stdlib */
-  export function i64(value: number): number;
+  export function i64(value: any): bigint;
   /** stdlib */
   export function i8(value: number): number;
   /** stdlib */
@@ -2636,7 +2537,7 @@ declare module "perry/native" {
   /** stdlib */
   export function u32(value: number): number;
   /** stdlib */
-  export function u64(value: number): number;
+  export function u64(value: any): bigint;
   /** stdlib */
   export function u8(value: number): number;
   /** stdlib */
@@ -2897,8 +2798,6 @@ declare module "perry/tui" {
 }
 
 declare module "perry/ui" {
-  /** stdlib */
-  export function AdBanner(...args: any[]): any;
   /** stdlib */
   export function App(...args: any[]): any;
   /** stdlib */
@@ -3567,47 +3466,6 @@ declare module "perry/ui" {
   export function widgetSetWidth(...args: any[]): any;
 }
 
-declare module "perry/updater" {
-  /** stdlib */
-  export function clearSentinel(...args: any[]): any;
-  /** stdlib */
-  export function compareVersions(...args: any[]): any;
-  /** stdlib */
-  export function computeFileSha256(...args: any[]): any;
-  /** stdlib */
-  export function embeddedCheckHeaders(...args: any[]): any;
-  /** stdlib */
-  export function embeddedCheckUrl(...args: any[]): any;
-  /** stdlib */
-  export function embeddedRefreshDue(...args: any[]): any;
-  /** stdlib */
-  export function getBackupPath(...args: any[]): any;
-  /** stdlib */
-  export function getEmbeddedConfig(...args: any[]): any;
-  /** stdlib */
-  export function getExePath(...args: any[]): any;
-  /** stdlib */
-  export function getSentinelPath(...args: any[]): any;
-  /** stdlib */
-  export function installUpdate(...args: any[]): any;
-  /** stdlib */
-  export function performRollback(...args: any[]): any;
-  /** stdlib */
-  export function readSentinel(...args: any[]): any;
-  /** stdlib */
-  export function recordEmbeddedResponse(...args: any[]): any;
-  /** stdlib */
-  export function relaunch(...args: any[]): any;
-  /** stdlib */
-  export function verifyHash(...args: any[]): any;
-  /** stdlib */
-  export function verifySignature(...args: any[]): any;
-  /** stdlib */
-  export function verifySignatureV2(...args: any[]): any;
-  /** stdlib */
-  export function writeSentinel(...args: any[]): any;
-}
-
 declare module "perry/widget" {
   /** stdlib */
   export function Widget(...args: any[]): any;
@@ -3870,6 +3728,8 @@ declare module "querystring" {
 
 declare module "readline" {
   /** stdlib */
+  export class Interface { [key: string]: any; }
+  /** stdlib */
   export const promises: any;
   /** stdlib */
   export function clearLine(...args: any[]): any;
@@ -3930,13 +3790,6 @@ declare module "sea" {
   export function getRawAsset(...args: any[]): any;
   /** stdlib */
   export function isSea(...args: any[]): any;
-}
-
-declare module "sharp" {
-  /** stdlib */
-  export default function (p0: string): any;
-  /** stdlib */
-  export function sharp(p0: string): any;
 }
 
 declare module "sqlite" {
@@ -4283,7 +4136,7 @@ declare module "tls" {
   /** stdlib */
   export const rootCertificates: any;
   /** stdlib */
-  export function SecureContext(options: any): any;
+  export function SecureContext(secureProtocol: any, secureOptions: any, minVersion: any, maxVersion: any): any;
   /** stdlib */
   export function Server(options: any, secureConnectionListener: any): any;
   /** stdlib */

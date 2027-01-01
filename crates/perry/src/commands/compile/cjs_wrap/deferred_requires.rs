@@ -5,15 +5,17 @@ use std::collections::{HashMap, HashSet};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitWith};
 
+use super::dead_branches::BranchEnv;
+
 /// Synthetic imports collect the target, but must not evaluate it before a
 /// conditional branch or a function actually calls `require`. A specifier with
 /// any unconditional occurrence keeps the existing eager/alias-adoption path.
 /// Use the AST: brace scanning misses concise arrows, unbraced branches, and
 /// short-circuit expressions. On a parse failure retain the existing scanner's
 /// function-local classification (some CJS sources need wrapping to parse).
-#[cfg(test)]
-fn deferred_require_specs(source: &str) -> HashSet<String> {
-    analyze(source, std::path::Path::new(""), &mut Vec::new(), None).deferred
+pub(in crate::commands::compile) fn deferred_require_specs(source: &str) -> HashSet<String> {
+    let path = std::path::Path::new("");
+    analyze(source, path, None, &mut Vec::new(), None).deferred
 }
 
 /// Recoverable parse warnings go to `messages` and computed-require warnings
@@ -23,10 +25,11 @@ fn deferred_require_specs(source: &str) -> HashSet<String> {
 pub(super) fn deferred_require_specs_for_path(
     source: &str,
     path: &std::path::Path,
+    branches: Option<&BranchEnv>,
     messages: &mut Vec<String>,
     computed_require_warnings: Option<&mut Vec<String>>,
 ) -> RequireSites {
-    analyze(source, path, messages, computed_require_warnings)
+    analyze(source, path, branches, messages, computed_require_warnings)
 }
 
 /// What one parse of a CommonJS source says about its literal requires.
@@ -54,11 +57,23 @@ pub(super) struct RequireSites {
     /// forwards eight arguments; an ESM `const { EventEmitter } = ev` in a
     /// function shows it on main), so these keep the `require` function.
     pub(super) destructured_calls: Vec<(usize, usize)>,
+    /// Specifiers only branches that cannot run in this build require. Empty
+    /// on a parse failure.
+    pub(super) dead: HashSet<String>,
+    /// Names the module body declares as a function, in any block, or in more
+    /// than one `var` ([`BodyVars`]).
+    pub(super) redeclared: HashSet<String>,
+    /// The identifiers of a source that has a `\u` escape, which can hide a
+    /// name from a search of the text. Empty for any other source.
+    pub(super) escaped_names: Vec<String>,
+    /// How the module body reads its top-level `this`.
+    pub(super) top_level_this: perry_hir::lower::TopLevelThis,
 }
 
 fn analyze(
     source: &str,
     path: &std::path::Path,
+    branches: Option<&BranchEnv>,
     messages: &mut Vec<String>,
     computed_require_warnings: Option<&mut Vec<String>>,
 ) -> RequireSites {
@@ -73,6 +88,10 @@ fn analyze(
             capability_uses: u32::MAX,
             function_bindings: Vec::new(),
             destructured_calls: Vec::new(),
+            dead: HashSet::new(),
+            redeclared: HashSet::new(),
+            escaped_names: Vec::new(),
+            top_level_this: Default::default(),
         };
     };
     let mut visitor = Requires::default();
@@ -90,6 +109,11 @@ fn analyze(
             ));
         }
     }
+    // Only a deferred call can stand in a branch.
+    let dead = branches
+        .filter(|_| visitor.sites.values().any(|deferred| *deferred))
+        .map(|branches| branches.dead_specs(&module, visitor.sites.keys().map(String::as_str)))
+        .unwrap_or_default();
     let function_bindings = visitor
         .bindings
         .iter()
@@ -131,6 +155,74 @@ fn analyze(
             .iter()
             .map(|(lo, hi)| (lo.saturating_sub(1) as usize, hi.saturating_sub(1) as usize))
             .collect(),
+        dead,
+        redeclared: BodyVars::redeclared(&module),
+        escaped_names: if source.contains("\\u") {
+            let mut names = Names::default();
+            module.visit_with(&mut names);
+            names.0
+        } else {
+            Vec::new()
+        },
+        top_level_this: if source.contains("this") {
+            perry_hir::lower::top_level_this(&module)
+        } else {
+            Default::default()
+        },
+    }
+}
+
+#[derive(Default)]
+struct Names(Vec<String>);
+
+impl Visit for Names {
+    fn visit_ident(&mut self, id: &ast::Ident) {
+        self.0.push(id.sym.to_string());
+    }
+}
+
+/// The names the module body binds in its own variable scope: each `var`, and
+/// each function declaration, which a sloppy body also binds there from inside
+/// a block (ECMA-262 B.3.2). A `require` alias with such a second declaration
+/// cannot move out of the body: what is left behind would hide it.
+#[derive(Default)]
+struct BodyVars {
+    in_var: bool,
+    vars: HashSet<String>,
+    redeclared: HashSet<String>,
+}
+
+impl BodyVars {
+    fn redeclared(module: &ast::Module) -> HashSet<String> {
+        let mut names = Self::default();
+        module.visit_with(&mut names);
+        names.redeclared
+    }
+}
+
+impl Visit for BodyVars {
+    // Another function has a variable scope of its own.
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+    fn visit_class(&mut self, _: &ast::Class) {}
+    fn visit_object_lit(&mut self, _: &ast::ObjectLit) {}
+
+    fn visit_fn_decl(&mut self, decl: &ast::FnDecl) {
+        self.redeclared.insert(decl.ident.sym.to_string());
+    }
+
+    fn visit_var_decl(&mut self, decl: &ast::VarDecl) {
+        self.in_var = decl.kind == ast::VarDeclKind::Var;
+        for declarator in &decl.decls {
+            declarator.name.visit_with(self);
+        }
+        self.in_var = false;
+    }
+
+    fn visit_binding_ident(&mut self, id: &ast::BindingIdent) {
+        if self.in_var && !self.vars.insert(id.id.sym.to_string()) {
+            self.redeclared.insert(id.id.sym.to_string());
+        }
     }
 }
 
@@ -195,22 +287,20 @@ impl Visit for Requires {
                         || !matches!(arg.expr.as_ref(), ast::Expr::Lit(ast::Lit::Str(_)))
                 });
             }
-            if matches!(callee.as_ref(), ast::Expr::Ident(name) if name.sym == *"require") {
-                if let [arg] = call.args.as_slice() {
-                    if arg.spread.is_none() {
-                        if let ast::Expr::Lit(ast::Lit::Str(specifier)) = arg.expr.as_ref() {
-                            self.calls.push((
-                                call.span.lo.0,
-                                call.span.hi.0,
-                                specifier.value.to_string_lossy().into_owned(),
-                            ));
-                            self.sites
-                                .entry(specifier.value.to_string_lossy().into_owned())
-                                .and_modify(|deferred| *deferred &= self.deferred)
-                                .or_insert(self.deferred);
-                        }
-                    }
-                }
+            if matches!(callee.as_ref(), ast::Expr::Ident(name) if name.sym == *"require")
+                && let [arg] = call.args.as_slice()
+                && arg.spread.is_none()
+                && let ast::Expr::Lit(ast::Lit::Str(specifier)) = arg.expr.as_ref()
+            {
+                self.calls.push((
+                    call.span.lo.0,
+                    call.span.hi.0,
+                    specifier.value.to_string_lossy().into_owned(),
+                ));
+                self.sites
+                    .entry(specifier.value.to_string_lossy().into_owned())
+                    .and_modify(|deferred| *deferred &= self.deferred)
+                    .or_insert(self.deferred);
             }
         }
         call.visit_children_with(self);
@@ -252,11 +342,11 @@ impl Visit for Requires {
     }
 
     fn visit_var_declarator(&mut self, d: &ast::VarDeclarator) {
-        if !matches!(d.name, ast::Pat::Ident(_)) {
-            if let Some(ast::Expr::Call(call)) = d.init.as_deref() {
-                self.destructured_calls
-                    .push((call.span.lo.0, call.span.hi.0));
-            }
+        if !matches!(d.name, ast::Pat::Ident(_))
+            && let Some(ast::Expr::Call(call)) = d.init.as_deref()
+        {
+            self.destructured_calls
+                .push((call.span.lo.0, call.span.hi.0));
         }
         d.visit_children_with(self);
     }
@@ -379,6 +469,7 @@ mod tests {
         let sites = super::deferred_require_specs_for_path(
             source,
             std::path::Path::new("/app/main.ts"),
+            None,
             &mut messages,
             None,
         );
@@ -394,6 +485,7 @@ mod tests {
         let sites = super::deferred_require_specs_for_path(
             source,
             std::path::Path::new("/app/view.jsx"),
+            None,
             &mut messages,
             None,
         );

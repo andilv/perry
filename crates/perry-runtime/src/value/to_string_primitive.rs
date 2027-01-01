@@ -8,6 +8,7 @@
 
 use super::to_string_class_ref::custom_to_primitive;
 use super::*;
+use crate::object::field_get_set::runtime_read_site::{self, Key};
 
 /// Re-entrancy bound for the user `toString`/`valueOf`/`@@toPrimitive` calls
 /// of a conversion. A method whose body coerces `this` back
@@ -67,7 +68,7 @@ pub(crate) fn to_primitive_levels_unwind_to(sp: usize) {
     });
 }
 
-#[cfg(any(test, target_os = "wasi"))]
+#[cfg(any(target_os = "wasi", all(test, not(windows))))]
 pub(crate) fn to_primitive_levels_restore_depth(depth: usize) {
     TO_PRIMITIVE_LEVELS.with(|levels| levels.borrow_mut().restore_depth(depth));
 }
@@ -261,14 +262,14 @@ pub(crate) unsafe fn ordinary_to_primitive_with_invoker(
     };
     for name in order {
         let recv = value_handle.get_nanbox_f64();
-        // #10510: a runtime-spelled literal — reuse the interned key instead
-        // of allocating a fresh string on every conversion.
-        let key_ptr = crate::string::canonical_key(name);
-        let key = f64::from_bits(crate::value::js_nanbox_string(key_ptr as i64).to_bits());
         // `Get(O, name)` — fires accessor getters and walks the prototype chain,
         // exactly like the spec's abstract `Get` (so `{ get valueOf() {…} }` is
         // observed and a getter throw propagates).
-        let method = crate::proxy::js_reflect_get(recv, key, recv);
+        let method = runtime_read_site::layout_data(recv, Key::Name(name)).unwrap_or_else(|| {
+            let key_ptr = crate::string::canonical_key(name);
+            let key = f64::from_bits(crate::value::js_nanbox_string(key_ptr as i64).to_bits());
+            crate::proxy::js_reflect_get(recv, key, recv)
+        });
         if !crate::collection_iter::is_callable(method) {
             // Non-callable (or absent) — skip to the next name.
             continue;
@@ -318,12 +319,11 @@ pub(crate) unsafe fn exotic_instance_to_primitive(
         2 => b"string",
         _ => b"default",
     };
-    if !to_primitive_ran {
-        if let Some(primitive) =
+    if !to_primitive_ran
+        && let Some(primitive) =
             custom_to_primitive(value_handle.get_nanbox_f64(), hint_name).primitive_or_throw()
-        {
-            return primitive;
-        }
+    {
+        return primitive;
     }
     // Bound the recursion as `ordinary_to_primitive_string` does: a method
     // that coerces `this` again re-enters here.
@@ -376,14 +376,13 @@ pub(crate) unsafe fn function_to_string_via_prototype(value: f64) -> FunctionToS
             result = Some(js_jsvalue_to_string(ret));
         }
     }
-    if result.is_none() {
-        if let FunctionMethodOutcome::Value(ret) =
+    if result.is_none()
+        && let FunctionMethodOutcome::Value(ret) =
             call_function_method(&scope, &value_handle, b"valueOf")
-        {
-            tried_custom_method = true;
-            if is_primitive_value(ret) {
-                result = Some(js_jsvalue_to_string(ret));
-            }
+    {
+        tried_custom_method = true;
+        if is_primitive_value(ret) {
+            result = Some(js_jsvalue_to_string(ret));
         }
     }
     drop(level);
@@ -406,7 +405,7 @@ pub(crate) unsafe fn function_chain_reaches_function_prototype(value: f64) -> bo
     let mut cur = value;
     loop {
         let proto = crate::object::object_ops::get_prototype_of_resolved(cur);
-        if !JSValue::from_bits(proto.to_bits()).is_pointer() {
+        if !JSValue::from_bits(proto.to_bits()).is_reference() {
             return false;
         }
         if crate::proxy_hooks::proxy_is_proxy(proto) != 0
@@ -579,10 +578,9 @@ unsafe fn exotic_own_to_string_inner(
     // primitive value").
     if let Some(own_value_of) =
         crate::object::exotic_expando::exotic_get_own_property(addr, kind, "valueOf", receiver)
+        && let Some(primitive) = call_own_method_for_primitive(own_value_of, receiver)
     {
-        if let Some(primitive) = call_own_method_for_primitive(own_value_of, receiver) {
-            return ExoticOwnOutcome::Primitive(primitive);
-        }
+        return ExoticOwnOutcome::Primitive(primitive);
     }
     ExoticOwnOutcome::NoPrimitive
 }
@@ -658,6 +656,9 @@ pub(crate) unsafe fn ordinary_to_primitive_number_for_add(
     // answers first. `Symbol.toPrimitive` was already consulted by the caller
     // (`js_to_primitive`).
     if (value.to_bits() & 0xFFFF_0000_0000_0000) == POINTER_TAG {
+        if let Some(primitive) = super::to_string_array::array_to_primitive(value, 0, true) {
+            return OrdinaryToPrimitiveOutcome::Primitive(primitive);
+        }
         let addr = (value.to_bits() & POINTER_MASK) as usize;
         if crate::typedarray_hook_slots::lookup_typed_array_kind(addr).is_some() {
             // `valueOf` then `toString`, each through [[Get]]: an own or a
@@ -738,6 +739,13 @@ unsafe fn call_method_for_primitive(
     if !receiver_is_handle && (obj_ptr.is_null() || (obj_ptr as usize) < 0x10000) {
         return MethodOutcome::Absent;
     }
+    // A callable the layouts list is the method. Any other answer leaves
+    // presence open, which the complete read below decides.
+    if let Some(method) = runtime_read_site::layout_data(recv, Key::Name(method_name))
+        && crate::closure::is_closure_ptr(addr_class::object_ref_addr(method))
+    {
+        return call_for_primitive(value_handle, method.to_bits());
+    }
     let key = crate::string::canonical_key(method_name);
     let key_handle = scope.root_string_ptr(key);
     // Presence is independent from the value returned by Get. In particular,
@@ -760,6 +768,23 @@ unsafe fn call_method_for_primitive(
     let method = key_handle.with_const_ptr::<crate::string::StringHeader, _>(|key_ptr| {
         crate::object::js_object_get_field_by_name(obj_ptr, key_ptr)
     });
+    // A Proxy with a callable target is a method; its apply trap runs.
+    let method_value = f64::from_bits(method.bits());
+    if crate::proxy_hooks::proxy_is_proxy(method_value) == 1 {
+        if !crate::proxy_hooks::proxy_wraps_callable(method_value) {
+            return MethodOutcome::NonPrimitive;
+        }
+        let ret = crate::proxy_hooks::call_proxy_value_with_this(
+            method_value,
+            value_handle.get_nanbox_f64(),
+            &[],
+        );
+        return if is_primitive_value(ret) {
+            MethodOutcome::Primitive(ret)
+        } else {
+            MethodOutcome::NonPrimitive
+        };
+    }
     // Must be a callable closure value (POINTER_TAG + CLOSURE_MAGIC).
     let method_bits = method.bits();
     if (method_bits & 0xFFFF_0000_0000_0000) != POINTER_TAG {
@@ -777,6 +802,15 @@ unsafe fn call_method_for_primitive(
             MethodOutcome::Absent
         };
     }
+    call_for_primitive(value_handle, method_bits)
+}
+
+/// Call the closure `method_bits` on the receiver, for
+/// [`call_method_for_primitive`].
+unsafe fn call_for_primitive(
+    value_handle: &crate::gc::RuntimeHandle<'_>,
+    method_bits: u64,
+) -> MethodOutcome {
     // Rebind `this` to the receiver: an INHERITED object-literal method
     // (`Object.create(proto)`) bakes its reserved `this` slot to the
     // prototype at construction time, and a bound-method closure carries the
@@ -878,10 +912,9 @@ pub(crate) unsafe fn function_to_primitive_for_add(value: f64) -> f64 {
     let value_handle = scope.root_nanbox_f64(value);
     if let FunctionMethodOutcome::Value(ret) =
         call_function_method(&scope, &value_handle, b"valueOf")
+        && is_primitive_value(ret)
     {
-        if is_primitive_value(ret) {
-            return ret;
-        }
+        return ret;
     }
     if let FunctionMethodOutcome::Value(ret) =
         call_function_method(&scope, &value_handle, b"toString")

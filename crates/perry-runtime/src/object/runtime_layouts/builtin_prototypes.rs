@@ -191,7 +191,7 @@ use collection_prototype_atoms::*;
 pub(crate) use native_constructor_atoms::NC_ATOM_PROTOTYPE as BP_ATOM_PROTOTYPE;
 
 /// `Symbol.hasInstance` as a layout key (a well-known symbol atom).
-#[used(linker)]
+#[cfg_attr(not(target_family = "wasm"), used(linker))]
 #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__perry_atoms"))]
 #[cfg_attr(target_os = "windows", unsafe(link_section = ".perryatm$m"))]
 #[cfg_attr(
@@ -207,11 +207,10 @@ static ATOM_SYMBOL_HAS_INSTANCE: StaticAtom = StaticAtom {
     _pad: [0; 3],
     index: WELL_KNOWN_SYMBOL_HAS_INSTANCE,
 };
-wasm_atom!(ATOM_SYMBOL_HAS_INSTANCE);
 const WELL_KNOWN_SYMBOL_HAS_INSTANCE: u32 = 2;
 
 /// `Symbol.toStringTag` as a layout key (a well-known symbol atom).
-#[used(linker)]
+#[cfg_attr(not(target_family = "wasm"), used(linker))]
 #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__perry_atoms"))]
 #[cfg_attr(target_os = "windows", unsafe(link_section = ".perryatm$m"))]
 #[cfg_attr(
@@ -227,7 +226,6 @@ static ATOM_SYMBOL_TO_STRING_TAG: StaticAtom = StaticAtom {
     _pad: [0; 3],
     index: WELL_KNOWN_SYMBOL_TO_STRING_TAG,
 };
-wasm_atom!(ATOM_SYMBOL_TO_STRING_TAG);
 const WELL_KNOWN_SYMBOL_TO_STRING_TAG: u32 = 4;
 const _: () = assert!(
     crate::codegen_abi::WELL_KNOWN_SYMBOLS[WELL_KNOWN_SYMBOL_TO_STRING_TAG as usize].len() == 11,
@@ -235,7 +233,7 @@ const _: () = assert!(
 );
 
 /// `Symbol.unscopables` as a layout key (a well-known symbol atom).
-#[used(linker)]
+#[cfg_attr(not(target_family = "wasm"), used(linker))]
 #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__perry_atoms"))]
 #[cfg_attr(target_os = "windows", unsafe(link_section = ".perryatm$m"))]
 #[cfg_attr(
@@ -251,7 +249,6 @@ static ATOM_SYMBOL_UNSCOPABLES: StaticAtom = StaticAtom {
     _pad: [0; 3],
     index: WELL_KNOWN_SYMBOL_UNSCOPABLES,
 };
-wasm_atom!(ATOM_SYMBOL_UNSCOPABLES);
 const WELL_KNOWN_SYMBOL_UNSCOPABLES: u32 = 12;
 const _: () = assert!(
     crate::codegen_abi::WELL_KNOWN_SYMBOLS[WELL_KNOWN_SYMBOL_UNSCOPABLES as usize].len() == 11,
@@ -373,10 +370,11 @@ runtime_layout!(MAP_PROTOTYPE, untyped, kind = LAYOUT_KIND_UNMARKED, 0x5254_0013
     CP_ATOM_GET_OR_INSERT_COMPUTED => BUILTIN_METHOD,
     ATOM_SYMBOL_TO_STRING_TAG => BUILTIN_READ_ONLY,
     ATOM_SYMBOL_ITERATOR => BUILTIN_METHOD,
-], realm = ["Map.prototype"], chain_image = MAP_PROTOTYPE);
+], realm = ["Map.prototype", "performance.createHistogram", "performance.monitorEventLoopDelay", "node:sys.getSystemErrorMap"], chain_image = MAP_PROTOTYPE);
 
 // `%Set.prototype%` (ECMA-262 §24.2.4 and the set-methods proposal), in the
-// realm's own-key order. `values` and `@@iterator` are `keys` itself.
+// realm's own-key order. `values` and `@@iterator` are `keys` itself. An HTTP
+// server keeps its `uniqueHeaders` in a Set.
 runtime_layout!(SET_PROTOTYPE, untyped, kind = LAYOUT_KIND_UNMARKED, 0x5254_0014, 0,
     crate::object::layout_desc::LAYOUT_PROTO_OBJECT, [
     BP_ATOM_CONSTRUCTOR => BUILTIN_METHOD,
@@ -398,7 +396,7 @@ runtime_layout!(SET_PROTOTYPE, untyped, kind = LAYOUT_KIND_UNMARKED, 0x5254_0014
     BP_ATOM_VALUES => BUILTIN_METHOD,
     ATOM_SYMBOL_TO_STRING_TAG => BUILTIN_READ_ONLY,
     ATOM_SYMBOL_ITERATOR => BUILTIN_METHOD,
-], realm = ["Set.prototype"], chain_image = SET_PROTOTYPE);
+], realm = ["Set.prototype", "node:http.Server", "node:http.createServer", "node:https.Server", "node:https.createServer"], chain_image = SET_PROTOTYPE);
 
 /// The fixed slot of `Symbol.iterator` in [`ARRAY_PROTOTYPE_NAMED`].
 pub(crate) const ARRAY_PROTOTYPE_ITERATOR_SLOT: u32 = 0;

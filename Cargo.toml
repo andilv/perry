@@ -2,8 +2,7 @@
 resolver = "2"
 members = [
     "crates/perry-gc-effects",
-    "crates/perry-hex",
-    "crates/perry-base64",
+    "crates/perry-codec",
     "crates/perry",
     "crates/perry-parser",
     "crates/perry-api-manifest",
@@ -14,28 +13,23 @@ members = [
     "crates/perry-codegen",
     "crates/perry-dispatch",
     "crates/perry-runtime-manifest",
+    "crates/perry-realm-gen",
     "crates/perry-abi",
     "crates/perry-runtime",
+    "crates/perry-runtime-contract-tests",
     "crates/perry-math",
+    "crates/perry-x509",
     "crates/perry-intl-data",
     "crates/perry-ffi",
     "crates/perry-tls-session",
     "crates/perry-http-client",
     "crates/perry-http-server",
     "crates/perry-native-registration",
-    "crates/perry-ext-bcrypt",
-    "crates/perry-ext-argon2",
     "crates/perry-perex",
-    "crates/perry-ext-better-sqlite3",
     "crates/perry-ext-zlib",
-    "crates/perry-ext-sharp",
-
     "crates/perry-ext-ws",
     "crates/perry-ext-net",
     "crates/perry-ext-http",
-    "crates/perry-ext-pdf",
-    "crates/perry-ext-ads",
-    "crates/perry-ext-parcel-watcher",
     "crates/perry-ext-bun",
     "crates/perry-wasm-host",
     "crates/perry-wit",
@@ -45,11 +39,9 @@ members = [
     "crates/perry-wasm-host-native",
 
     "crates/perry-container-compose",
-    "crates/perry-container-e2e",
     "crates/perry-stdlib",
     "crates/perry-diagnostics",
     "crates/perry-ui",
-    "crates/perry-ui-model",
     "crates/perry-ui-macos",
     "crates/perry-ui-ios",
     "crates/perry-ui-visionos",
@@ -62,16 +54,12 @@ members = [
     "crates/perry-ui-watchos",
     "crates/perry-ui-tvos",
     "crates/perry-ui-geisterhand",
-    "crates/perry-codegen-js",
-    "crates/perry-codegen-swiftui",
+    "crates/perry-codegen-widget",
     "crates/perry-codegen-arkts",
-    "crates/perry-codegen-glance",
-    "crates/perry-codegen-wear-tiles",
     "crates/perry-codegen-wasm",
     "crates/perry-ui-test",
     "crates/perry-doc-tests",
     "crates/perry-updater",
-    "crates/perry-update-manifest",
     "crates/perry-runtime-static",
     "crates/perry-stdlib-static",
     "docs/examples/_fixtures/native-libraries/my-bindings",
@@ -93,7 +81,6 @@ members = [
 exclude = [
     "third_party/perry-wasmi",
     "third_party/windows-winui",
-    "third_party/wac-graph",
     "third_party/url",
     "third_party/libmimalloc-sys",
     "tests/integration/wasi/p1-host",
@@ -115,12 +102,6 @@ default-members = [
     "crates/perry-runtime-static",
     "crates/perry-stdlib-static",
     "crates/perry-wasm-host",
-    "crates/perry-ext-ads",
-    "crates/perry-ext-argon2",
-    "crates/perry-ext-better-sqlite3",
-    "crates/perry-ext-parcel-watcher",
-    "crates/perry-ext-pdf",
-    "crates/perry-ext-sharp",
     "crates/perry-ext-bun",
 ]
 
@@ -224,6 +205,8 @@ codegen-units = 1
 # The realm generator runs in the perry-runtime and perry-realm-table build
 # scripts, which cargo compiles at opt-level 0 unless their package says
 # otherwise; unoptimized, each run takes ~17 s instead of ~5 s.
+[profile.release.package.perry-realm-gen]
+opt-level = 3
 [profile.release.package.perry-runtime-manifest]
 opt-level = 3
 
@@ -251,9 +234,8 @@ codegen-units = 1
 [profile.release.package.perry-ext-ws]
 codegen-units = 1
 
-# Fast developer profile. Keep Cargo's standard `dev` profile genuinely quick
-# and debuggable; `perry-dev` remains as a compatibility profile for CI and
-# scripts that rely on its established target/perry-dev artifact directory.
+# The plain debug profile (`--profile dev`): quick to compile and debuggable. A
+# bare cargo command uses `perry-dev` (`[build] profile` in .cargo/config.toml).
 # Debug info and assertions stay enabled, but panic=abort keeps compiled Perry
 # runtime archives on the same exception-transport strategy as production.
 [profile.dev]
@@ -266,14 +248,20 @@ strip = false
 opt-level = 0
 panic = "abort"
 
+# Not 0: a native export body inlines the dispatch of its whole module with the
+# method name constant, and only an optimized build drops the arms of the other
+# methods. `perry-gc-effects held` (scripts/gc_call_effects/sidecars.sh) reads
+# those bodies and refuses an archive in which `console.table` can publish.
 [profile.dev.package.perry-runtime]
-opt-level = 0
+opt-level = 1
 codegen-units = 256
 
 [profile.dev.package.perry-stdlib]
 opt-level = 0
 
-# See `profile.release.package.perry-runtime-manifest`.
+# See `profile.release.package.perry-realm-gen`.
+[profile.dev.package.perry-realm-gen]
+opt-level = 3
 [profile.dev.package.perry-runtime-manifest]
 opt-level = 3
 
@@ -292,7 +280,7 @@ debug-assertions = false
 opt-level = 3
 debug-assertions = false
 
-# Optimized local developer profile retained for existing tests and CI.
+# The local developer profile, and the default of a bare cargo command.
 [profile.perry-dev]
 inherits = "release"
 debug = "line-tables-only"
@@ -310,13 +298,63 @@ opt-level = 1
 opt-level = 1
 codegen-units = 256
 
+# The same reason: these inherit 1 or 16 units from `release`, so an edited
+# line makes LLVM compile most of the crate again.
+[profile.perry-dev.package.perry]
+codegen-units = 256
+[profile.perry-dev.package.perry-stdlib]
+codegen-units = 256
+[profile.perry-dev.package.perry-ext-http]
+codegen-units = 256
+[profile.perry-dev.package.perry-ext-net]
+codegen-units = 256
+[profile.perry-dev.package.perry-ext-ws]
+codegen-units = 256
+
 # `perry compile` hashes the perry binary and the runtime archives for the
 # link cache on every run; at opt-level 1 SHA-256 is ~40% of its CPU.
 [profile.perry-dev.package.sha2]
 opt-level = 3
 
+# scripts/gc_call_effects/sidecars.sh runs this analyzer after every build.
+[profile.perry-dev.package.perry-gc-effects]
+opt-level = 3
+
 [profile.perry-dev.package.memchr]
 opt-level = 3
+
+# Release code generation without LTO, for unit tests and correctness runs whose
+# time goes into rebuilding perry: `cargo build --profile lane -p perry
+# -p perry-runtime-static -p perry-stdlib-static`, artifacts in target/lane.
+# Not for performance comparisons, instruction counts, size reports or anything
+# that ships. Both sides of a comparison must be built with one profile, the two
+# runtime archives included. Set PERRY_RUNTIME_DIR to the directory of the
+# archives you mean: started in a checkout that has a target/release, perry
+# links those archives before the ones beside itself.
+# With RUSTC_WRAPPER="$PWD/scripts/build/rustc_cutoff.py" a crate whose inputs
+# all have the content of its last build is not compiled again.
+[profile.lane]
+inherits = "release"
+lto = false
+codegen-units = 16
+
+# `inherits` brings the package overrides of `release` along, opt levels and
+# `strip = false` included. The ones that ask for one unit are lifted here: the
+# runtime is the longest unit of the build, and the crates of one build must all
+# use one count (#5928). #5140, the reason for the wrappers' single unit, is about
+# LTO dropping their exported C API.
+[profile.lane.package.perry-runtime]
+codegen-units = 16
+[profile.lane.package.perry-runtime-static]
+codegen-units = 16
+[profile.lane.package.perry-stdlib-static]
+codegen-units = 16
+[profile.lane.package.perry-ext-http]
+codegen-units = 16
+[profile.lane.package.perry-ext-net]
+codegen-units = 16
+[profile.lane.package.perry-ext-ws]
+codegen-units = 16
 
 # Optimized production build. It inherits release/distribution settings and
 # package overrides except for its parallel codegen-unit count, while writing
@@ -411,7 +449,8 @@ codegen-units = 1
 codegen-units = 1
 
 [workspace.package]
-version = "0.5.1663"
+# The one place that holds the version. Change it with scripts/release/set_version.sh.
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/PerryTS/perry"
@@ -441,8 +480,7 @@ unimplemented = "deny"
 not_unsafe_ptr_arg_deref = "allow"
 
 [workspace.dependencies]
-perry-hex = { path = "crates/perry-hex" }
-perry-base64 = { path = "crates/perry-base64" }
+perry-codec = { path = "crates/perry-codec" }
 # SWC for TypeScript parsing
 swc_ecma_parser = "48.0"
 swc_ecma_ast = "31.0"
@@ -452,8 +490,8 @@ swc_ecma_codegen = "34.0"
 swc_bundler = "59.0"
 swc_ecma_loader = "29.0"
 swc_ecma_transforms_base = "52.0"
-swc_ecma_transforms_react = "58.0"
-swc_ecma_transforms_typescript = "58.0"
+swc_ecma_transforms_react = "59.0"
+swc_ecma_transforms_typescript = "59.0"
 
 # Runtime dependencies
 # bdwgc for garbage collection (Boehm GC)
@@ -482,20 +520,19 @@ memchr = "2"
 # 0.1.18 walks one-pass captures off the lazy automaton in fewer instructions.
 # It retains format 16, complete captures and exact work charging.
 perex = { version = "0.1.22", features = ["selectable-unicode"] }
-# The per-agent event-loop driver. beta.2 carries every provider API Perry uses
-# (owned TCP connect, live socket controls, cancellation-safe shutdown, the h2
+# The per-agent event-loop driver, with every provider API Perry uses (owned TCP
+# connect, live socket controls, cancellation-safe shutdown, the h2
 # unsolicited-PING-ack switch, strict RFC 7932 Brotli, no epoll_pwait2 probe on
-# Android, whose seccomp filter kills it) in the published crates.
-# Release source: turnloop main 0df1277 (turnloop PR #137). Resolved once on
-# 2026-11-08 with CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow before this
-# release clears the 7-day publish-age window (bounded exception for exactly the
-# turnloop, turnloop-io, turnloop-http, turnloop-tls, turnloop-websocket,
-# turnloop-wasi-random and turnloop-zstd-decoder 0.1.0-beta.2 artifacts, first-party
-# turnloop release, owner-approved 2026-11-08; published 2026-11-08T20:22Z, expires
-# 2026-11-15T20:22Z). The global window is unchanged. Cargo.lock pins the published
-# artifacts; turnloop SHA256:
-# 49e2f1ca53e1247f717acf892f0f36d25b962f865e4e9d6b3c579ddc93d1b40f
-turnloop = "=0.1.0-beta.2"
+# Android, whose seccomp filter kills it) in the published crates. beta.3 asks the
+# kernel for fewer socket events per small request.
+# Release source: turnloop main bcaca052 (turnloop PR #140). Cargo.lock pins the
+# published first-party artifacts of turnloop, turnloop-io, turnloop-http,
+# turnloop-tls, turnloop-websocket, turnloop-wasi-random and
+# turnloop-zstd-decoder 0.1.0-beta.3 (published 2026-12-31T10:12Z, inside the
+# 7-day publish-age window until 2027-01-07; the global window is unchanged).
+# turnloop SHA256:
+# f1b1e56f7275ba4a786f0c1ce1d4b5d06de377e91821ef7353dff1df1fdccfe5
+turnloop = "=0.1.0-beta.3"
 
 # The component provider uses its own LocalExecutor on the I/O owner thread.
 
@@ -506,7 +543,7 @@ turnloop = "=0.1.0-beta.2"
 # which owns its OWN `Driver` and drops every completion whose token it did not
 # issue; Perry already owns a `turnloop::Loop` and routes P1/P2/P3 tokens
 # through it, so the codecs are driven sans-I/O over the P1 socket layer
-# instead (docs/turnloop/p5-report.md, "Why sans-I/O").
+# instead.
 #
 # `ring` is EXPLICIT here because alpha.7 made it an optional-but-default
 # feature of turnloop-tls (turnloop-http's `ring` only forwards to it and has no
@@ -524,17 +561,17 @@ turnloop = "=0.1.0-beta.2"
 # rustls process-default provider, failing at RUNTIME ("no rustls crypto
 # provider") rather than at compile time. So this line restores exactly what
 # alpha.6 gave Perry; it does not opt into anything new.
-turnloop-http = { version = "=0.1.0-beta.2", default-features = false }
-turnloop-tls = { version = "=0.1.0-beta.2", default-features = false, features = [
+turnloop-http = { version = "=0.1.0-beta.3", default-features = false }
+turnloop-tls = { version = "=0.1.0-beta.3", default-features = false, features = [
     "ring",
 ] }
 # turnloop WS lane: the sans-I/O WebSocket protocol + HTTP-upgrade helpers that
 # replace tokio-tungstenite everywhere in the tree. Default features only --
 # the `turnloop` feature pulls turnloop-io's LocalExecutor, which Perry cannot
 # adopt for the same reason P5 recorded (it builds its own Driver and drops
-# every completion it did not issue). See docs/turnloop/ws-report.md.
-turnloop-websocket = { version = "=0.1.0-beta.2", default-features = false }
-# turnloop P7 (docs/turnloop/p7-report.md): the sans-I/O database protocol
+# every completion it did not issue).
+turnloop-websocket = { version = "=0.1.0-beta.3", default-features = false }
+# turnloop P7: the sans-I/O database protocol
 # cores that replace sqlx on the
 # paths Perry's bindings own. Default features only, for the same reason as the
 # two above — with the `turnloop` feature off these crates depend on neither
@@ -563,7 +600,7 @@ notify = "9.0"
 # HTTP. No tokio-ecosystem crate is declared here any more: `tokio`,
 # `tokio-tungstenite`, `tokio-rustls`, `reqwest`, `hyper` and `hyper-util` were
 # removed with tokio (final tokio lane) — every socket, TLS session and HTTP
-# exchange runs on turnloop. `python3 scripts/tokio_inventory.py` fails if any
+# exchange runs on turnloop. `python3 scripts/check/tokio_inventory.py` fails if any
 # tokio package reappears in Cargo.lock.
 # The `http` types crate. Already in the graph via hyper/reqwest/turnloop-http;
 # named here so perry-stdlib can reach `StatusCode::canonical_reason` directly.
@@ -576,7 +613,6 @@ http = "1"
 # `ring::default_provider`, which fails `-D warnings` in every TLS crate, and
 # puts P-384 ahead of X25519 in ring's default key exchange groups.
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
-rustls-pemfile = "2"
 socket2 = "0.6"
 # url 2.5.9 (Cargo.lock) fixes RUSTSEC-2026-0592 in 2.5.8. Published
 # 2026-11-20T23:03Z, inside the 7-day soak; locked once with the owner-approved
@@ -610,9 +646,11 @@ perry-transform = { path = "crates/perry-transform" }
 perry-codegen = { path = "crates/perry-codegen" }
 perry-dispatch = { path = "crates/perry-dispatch" }
 perry-runtime-manifest = { path = "crates/perry-runtime-manifest" }
-perry-abi = { path = "crates/perry-abi", version = "0.5.1654" }
+perry-realm-gen = { path = "crates/perry-realm-gen" }
+perry-abi = { path = "crates/perry-abi" }
 # Math.* as Node computes it; perry-runtime adds the C math names (`c-abi`).
 perry-math = { path = "crates/perry-math" }
+perry-x509 = { path = "crates/perry-x509" }
 perry-component-io = { path = "crates/perry-component-io" }
 # #1112: `perry-ffi` is published for external native wrappers. Its optional
 # `runtime-link` edge supplies runtime symbols to in-tree adapter tests.
@@ -628,9 +666,9 @@ perry-component-io = { path = "crates/perry-component-io" }
 # still builds perry-runtime as a *selected* package, so its own `default`
 # applies — tests and the shipped prebuilt keep every engine. This mirrors why
 # `wasm-host` must stay out of `default`, generalized to all heavy features.
-perry-runtime = { path = "crates/perry-runtime", version = "0.5.1011", default-features = false }
-perry-ffi = { path = "crates/perry-ffi", version = "0.6.0" }
-# turnloop P11 (docs/turnloop/p11-report.md): the one copy of P6's outbound TLS
+perry-runtime = { path = "crates/perry-runtime", default-features = false }
+perry-ffi = { path = "crates/perry-ffi" }
+# turnloop P11: the one copy of P6's outbound TLS
 # client session — no socket, no loop, no I/O — shared by perry-stdlib's fetch
 # and SMTP engines (which drive it from a completion sink) and by
 # perry-http-client (which drives it from a blocking call on a loop it owns).
@@ -647,8 +685,7 @@ perry-http-client = { path = "crates/perry-http-client" }
 # framework server). See its lib.rs header for why the core moved down into a
 # crate instead of those bindings taking an edge to perry-ext-http.
 perry-http-server = { path = "crates/perry-http-server" }
-perry-native-registration = { path = "crates/perry-native-registration", version = "0.5.1534" }
-perry-ext-bcrypt = { path = "crates/perry-ext-bcrypt" }
+perry-native-registration = { path = "crates/perry-native-registration" }
 perry-perex = { path = "crates/perry-perex" }
 # The sidecar format only (no analyzer): see crates/perry-gc-effects/Cargo.toml.
 perry-gc-effects = { path = "crates/perry-gc-effects", default-features = false }
@@ -659,16 +696,11 @@ perry-ext-ws = { path = "crates/perry-ext-ws" }
 perry-ext-net = { path = "crates/perry-ext-net" }
 perry-diagnostics = { path = "crates/perry-diagnostics" }
 perry-ui-apple = { path = "crates/perry-ui-apple" }
-perry-ui-model = { path = "crates/perry-ui-model" }
-perry-codegen-js = { path = "crates/perry-codegen-js" }
-perry-codegen-swiftui = { path = "crates/perry-codegen-swiftui" }
+perry-codegen-widget = { path = "crates/perry-codegen-widget" }
 perry-codegen-arkts = { path = "crates/perry-codegen-arkts" }
-perry-codegen-glance = { path = "crates/perry-codegen-glance" }
-perry-codegen-wear-tiles = { path = "crates/perry-codegen-wear-tiles" }
 perry-codegen-wasm = { path = "crates/perry-codegen-wasm" }
 perry-audio-miniaudio = { path = "crates/perry-audio-miniaudio" }
 perry-updater = { path = "crates/perry-updater" }
-perry-update-manifest = { path = "crates/perry-update-manifest" }
 
 # Release codegen with debug assertions ON, for the GC root-scanning guards
 # that only exist under `cfg(debug_assertions)` — above all

@@ -25,7 +25,7 @@ pub enum Write {
 }
 pub fn io_error(e: native_io::Error) -> io::Error {
     if e.0.os != 0 {
-        return io::Error::from_raw_os_error(e.0.os);
+        return perry_component_io::os_error(e.0.os);
     }
     let kind = match e.0.kind {
         abi::ERR_WOULD_BLOCK => io::ErrorKind::WouldBlock,
@@ -162,7 +162,7 @@ impl Connection {
             Write::Pending(_) => {
                 return Err(StreamError::Trap(wasmtime::format_err!(
                     "write without available permit"
-                )))
+                )));
             }
             Write::Closed => return Err(StreamError::Closed),
             Write::Failed(_) => {

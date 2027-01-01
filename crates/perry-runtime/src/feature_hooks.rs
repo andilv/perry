@@ -179,6 +179,10 @@ pub(crate) fn run_feature_installer() {
         }
     }
     if ran {
+        #[allow(
+            clippy::needless_return,
+            reason = "a test or debug build continues below"
+        )]
         return;
     }
     #[cfg(test)]
@@ -205,7 +209,9 @@ pub extern "C" fn js_runtime_install_compiled() {
     js_runtime_install_iterator_helpers();
     js_runtime_install_string_dispatch();
     js_runtime_install_collection_dispatch();
+    js_runtime_install_object_statics();
     js_runtime_install_native_globals();
+    js_runtime_install_object_values();
     #[cfg(feature = "dyn-eval")]
     js_runtime_install_dyn_eval();
     #[cfg(feature = "bun-cli-utils")]
@@ -225,6 +231,8 @@ pub extern "C" fn js_runtime_install_compiled() {
     #[cfg(feature = "url-engine")]
     js_runtime_install_url_engine();
     js_runtime_install_string_normalize();
+    #[cfg(feature = "intl-collation")]
+    js_runtime_install_intl_collation();
     js_runtime_install_intl_segmenter();
     js_runtime_install_intl_locale();
     js_runtime_install_turnloop();
@@ -279,8 +287,9 @@ pub(crate) static HEAP_SNAPSHOT_JSON: Hook<fn(crate::gc::HeapSnapshotFormat) -> 
 pub(crate) static PROCESS_REPORT_JSON: Hook<fn(&str, Option<&str>) -> String> = Hook::empty();
 
 pub(crate) static NODE_API_ROOT_SCANNER: Hook<crate::gc::MutableRootScanner> = Hook::empty();
+pub(crate) type NodeApiWeakPruneFn = fn(&dyn Fn(usize) -> bool);
 /// Clears Node-API weak references whose targets died; set when the host installs.
-pub(crate) static NODE_API_WEAK_PRUNE: Hook<fn(&dyn Fn(usize) -> bool)> = Hook::empty();
+pub(crate) static NODE_API_WEAK_PRUNE: Hook<NodeApiWeakPruneFn> = Hook::empty();
 
 /// `gc::dead_owner` entry for Node-API weak references: a no-op until the
 /// Node-API host is installed (its TLS storage does not exist before that).
@@ -296,11 +305,13 @@ pub(crate) static NODE_TEST_ROOT_SCANNER: Hook<crate::gc::MutableRootScanner> = 
 /// Node-API addon hosting (#8523): `process.dlopen`, `require` of an
 /// allowlisted `.node` addon, and the addon environment's pump, roots and
 /// shutdown. perry installs it for a program with an approved native addon.
+/// BigInt comes with it: an element of a `BigInt64Array` that an addon made is
+/// a BigInt that the source never names. The stdio streams do not: an addon
+/// gets one only from a program that names it.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_runtime_install_node_api_host() {
     js_runtime_install_bigint();
     js_runtime_install_turnloop();
-    js_runtime_install_process_stdio();
     perry_install_once!({
         crate::node_api_host::install();
     });
@@ -448,6 +459,14 @@ pub extern "C" fn js_runtime_install_url_engine() {
 pub extern "C" fn js_runtime_install_string_normalize() {
     perry_install_once!({
         crate::string::normalize_hooked::install();
+    });
+}
+
+#[cfg(feature = "intl-collation")]
+#[unsafe(no_mangle)]
+pub extern "C" fn js_runtime_install_intl_collation() {
+    perry_install_once!({
+        crate::intl::install_collation();
     });
 }
 
@@ -600,15 +619,14 @@ pub extern "C" fn js_runtime_install_proxy() {
 /// Formatting can stringify without publishing a JSON namespace.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_runtime_install_json_format() {
-    // Cache roots are per thread; the formatting slot is process-global.
-    crate::json_hooks::register_roots();
+    crate::json_hooks::install_roots();
     crate::builtins::install_json_format();
 }
 
 /// JSON value operations required by native producers (IPC, fetch, module
 /// data), independently of exposing the global namespace member table.
 pub(crate) fn install_json_engine() {
-    crate::json_hooks::register_roots();
+    crate::json_hooks::install_roots();
     crate::perry_install_once!({
         crate::builtins::install_json_format();
         crate::json_hooks::install();
@@ -704,8 +722,18 @@ pub extern "C" fn js_runtime_install_collection_dispatch() {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn js_runtime_install_object_statics() {
+    crate::object::global_this::member_slots::install_object();
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn js_runtime_install_native_globals() {
     crate::object::native_module::global_hooks::install();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_runtime_install_object_values() {
+    crate::object_value_doors::install();
 }
 
 #[cfg(test)]

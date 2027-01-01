@@ -20,10 +20,8 @@ pub extern "C" fn js_object_define_properties(target: f64, properties: f64) -> f
             throw_object_type_error(b"Object.defineProperties called on non-object");
         }
         let scope = crate::gc::RuntimeHandleScope::new();
-        // Legacy raw object operands are admitted at this public boundary only;
-        // normalize them before any enumeration or descriptor callback.
-        let target = scope.root_nanbox_f64(normalize_descriptor_operand(target));
-        let properties = scope.root_nanbox_f64(normalize_descriptor_operand(properties));
+        let target = scope.root_nanbox_f64(target);
+        let properties = scope.root_nanbox_f64(properties);
         let value = f64::from_bits(properties.get_nanbox_u64());
         if matches!(
             value.to_bits(),
@@ -36,6 +34,17 @@ pub extern "C" fn js_object_define_properties(target: f64, properties: f64) -> f
         } else {
             super::super::js_object_coerce(value).to_bits()
         });
+        if crate::builtin_write_guard::guards(target.get_nanbox_f64()) {
+            // What is defined is what was checked, read once.
+            properties.set_nanbox_u64(
+                crate::builtin_write_guard::snapshot(properties.get_nanbox_f64()).to_bits(),
+            );
+            crate::builtin_write_guard::check_copy(
+                target.get_nanbox_f64(),
+                properties.get_nanbox_f64(),
+                false,
+            );
+        }
         let current_properties = &properties;
         let proxy =
             crate::proxy_hooks::proxy_is_proxy(f64::from_bits(current_properties.get_nanbox_u64()))
@@ -75,7 +84,8 @@ pub extern "C" fn js_object_define_properties(target: f64, properties: f64) -> f
         let key_count = name_count + symbols.as_ref().map(length_of).unwrap_or(0);
         // Per-key work runs in its own scope; only the finished record is
         // pushed into `scope`, so records sit back to back from `base`.
-        let base = crate::gc::runtime_handle_stack_len();
+        let records = crate::gc::StackRoots::new();
+        let base = records.base();
         let mut entries = 0usize;
         for index in 0..key_count {
             let words = {
@@ -125,12 +135,12 @@ pub extern "C" fn js_object_define_properties(target: f64, properties: f64) -> f
                     ))
                 };
                 let descriptor = decode_property_descriptor(&key_scope, &bag);
-                let words = descriptor.collected_words(key.get_nanbox_u64());
-                words
+
+                descriptor.collected_words(key.get_nanbox_u64())
             };
             // No allocation between reading the words and rooting them.
             for word in words {
-                scope.root_nanbox_u64(word);
+                records.push_nanbox_u64(word);
             }
             entries += 1;
         }
@@ -246,10 +256,17 @@ pub extern "C" fn js_object_set_prototype_of(obj_value: f64, proto: f64) -> f64 
     if crate::object::obj_value_no_extend(obj_value) {
         let current = js_object_get_prototype_of(obj_value);
         if current.to_bits() != proto_bits {
-            throw_object_type_error(b"#<Object> is not extensible");
+            let noun = crate::error::object_display_name(obj_value)
+                .unwrap_or_else(|| "#<Object>".to_string());
+            crate::collection_iter::throw_type_error(&format!("{noun} is not extensible"));
         }
         return obj_value;
     }
+
+    // The built-in-member guard: a static that a direct call takes from the
+    // prototype. The check can collect.
+    let (obj_value, proto) = crate::builtin_write_guard::checked_relink(obj_value, proto);
+    let (obj_bits, proto_bits) = (obj_value.to_bits(), proto.to_bits());
 
     // OrdinarySetPrototypeOf step 7: detect prototype cycles.
     // Walk the prototype chain of the proposed new prototype; if any ancestor

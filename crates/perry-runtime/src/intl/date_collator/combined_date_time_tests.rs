@@ -15,27 +15,153 @@ use super::*;
 #[test]
 fn numeric_date_with_time_uses_the_locale_glue() {
     check(&[
-        ("zh-TW", r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","hourCycle":"h23","timeZone":"Asia/Taipei"}"#, 1769877005000.0, "2026/02/01\u{2009}00:30", "year=2026;literal=/;month=02;literal=/;day=01;literal=\u{2009};hour=00;literal=:;minute=30"),
-        ("en-US", r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","hourCycle":"h23","timeZone":"Asia/Taipei"}"#, 1769877005000.0, "02/01/2026, 00:30", "month=02;literal=/;day=01;literal=/;year=2026;literal=, ;hour=00;literal=:;minute=30"),
-        ("ja-JP", r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","hourCycle":"h23","timeZone":"Asia/Taipei"}"#, 1769877005000.0, "2026/02/01 00:30", "year=2026;literal=/;month=02;literal=/;day=01;literal= ;hour=00;literal=:;minute=30"),
-        ("de-DE", r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","hourCycle":"h23","timeZone":"Asia/Taipei"}"#, 1769877005000.0, "01.02.2026, 00:30", "day=01;literal=.;month=02;literal=.;year=2026;literal=, ;hour=00;literal=:;minute=30"),
-        ("ko-KR", r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","hourCycle":"h23","timeZone":"Asia/Taipei"}"#, 1769877005000.0, "2026. 02. 01. 00:30", "year=2026;literal=. ;month=02;literal=. ;day=01;literal=. ;hour=00;literal=:;minute=30"),
-        ("fr-FR", r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","hourCycle":"h23","timeZone":"Asia/Taipei"}"#, 1769877005000.0, "01/02/2026 00:30", "day=01;literal=/;month=02;literal=/;year=2026;literal= ;hour=00;literal=:;minute=30"),
-        ("zh-TW", r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","second":"2-digit","timeZone":"Asia/Taipei"}"#, 1769877005000.0, "2026/02/01\u{2009}上午12:30:05", "year=2026;literal=/;month=02;literal=/;day=01;literal=\u{2009};dayPeriod=上午;hour=12;literal=:;minute=30;literal=:;second=05"),
-        ("en-US", r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","second":"2-digit","timeZone":"Asia/Taipei"}"#, 1769877005000.0, "02/01/2026, 12:30:05 AM", "month=02;literal=/;day=01;literal=/;year=2026;literal=, ;hour=12;literal=:;minute=30;literal=:;second=05;literal= ;dayPeriod=AM"),
-        ("de-DE", r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","second":"2-digit","timeZone":"Asia/Taipei"}"#, 1769877005000.0, "01.02.2026, 00:30:05", "day=01;literal=.;month=02;literal=.;year=2026;literal=, ;hour=00;literal=:;minute=30;literal=:;second=05"),
-        ("ko-KR", r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","second":"2-digit","timeZone":"Asia/Taipei"}"#, 1769877005000.0, "2026. 02. 01. 오전 12:30:05", "year=2026;literal=. ;month=02;literal=. ;day=01;literal=. ;dayPeriod=오전;literal= ;hour=12;literal=:;minute=30;literal=:;second=05"),
-        ("zh-TW", r#"{"year":"numeric","month":"numeric","day":"numeric","hour":"numeric","minute":"2-digit","timeZone":"Asia/Taipei"}"#, 1769877005000.0, "2026/2/1\u{2009}上午12:30", "year=2026;literal=/;month=2;literal=/;day=1;literal=\u{2009};dayPeriod=上午;hour=12;literal=:;minute=30"),
-        ("en-US", r#"{"year":"numeric","month":"numeric","day":"numeric","hour":"numeric","minute":"2-digit","timeZone":"Asia/Taipei"}"#, 1769877005000.0, "2/1/2026, 12:30 AM", "month=2;literal=/;day=1;literal=/;year=2026;literal=, ;hour=12;literal=:;minute=30;literal= ;dayPeriod=AM"),
-        ("ja-JP", r#"{"year":"numeric","month":"numeric","day":"numeric","hour":"numeric","minute":"2-digit","timeZone":"Asia/Taipei"}"#, 1769877005000.0, "2026/2/1 0:30", "year=2026;literal=/;month=2;literal=/;day=1;literal= ;hour=0;literal=:;minute=30"),
-        ("de-DE", r#"{"year":"numeric","month":"numeric","day":"numeric","hour":"numeric","minute":"2-digit","timeZone":"Asia/Taipei"}"#, 1769877005000.0, "1.2.2026, 0:30", "day=1;literal=.;month=2;literal=.;year=2026;literal=, ;hour=0;literal=:;minute=30"),
-        ("ko-KR", r#"{"year":"numeric","month":"numeric","day":"numeric","hour":"numeric","minute":"2-digit","timeZone":"Asia/Taipei"}"#, 1769877005000.0, "2026. 2. 1. 오전 12:30", "year=2026;literal=. ;month=2;literal=. ;day=1;literal=. ;dayPeriod=오전;literal= ;hour=12;literal=:;minute=30"),
-        ("zh-TW", r#"{"hour":"2-digit","minute":"2-digit","hourCycle":"h23","timeZone":"Asia/Taipei"}"#, 1769877005000.0, "00:30", "hour=00;literal=:;minute=30"),
-        ("en-US", r#"{"hour":"2-digit","minute":"2-digit","hourCycle":"h23","timeZone":"Asia/Taipei"}"#, 1769877005000.0, "00:30", "hour=00;literal=:;minute=30"),
-        ("ko-KR", r#"{"hour":"2-digit","minute":"2-digit","hourCycle":"h23","timeZone":"Asia/Taipei"}"#, 1769877005000.0, "00:30", "hour=00;literal=:;minute=30"),
-        ("de-DE", r#"{"hour":"2-digit","minute":"2-digit","hourCycle":"h12","timeZone":"UTC"}"#, 1769877005000.0, "04:30 PM", "hour=04;literal=:;minute=30;literal= ;dayPeriod=PM"),
-        ("ja-JP", r#"{"hour":"2-digit","minute":"2-digit","hourCycle":"h12","timeZone":"UTC"}"#, 1769877005000.0, "午後04:30", "dayPeriod=午後;hour=04;literal=:;minute=30"),
-        ("zh-HK", r#"{"hour":"numeric","minute":"2-digit","timeZone":"UTC"}"#, 1769877005000.0, "下午4:30", "dayPeriod=下午;hour=4;literal=:;minute=30"),
+        (
+            "zh-TW",
+            r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","hourCycle":"h23","timeZone":"Asia/Taipei"}"#,
+            1769877005000.0,
+            "2026/02/01\u{2009}00:30",
+            "year=2026;literal=/;month=02;literal=/;day=01;literal=\u{2009};hour=00;literal=:;minute=30",
+        ),
+        (
+            "en-US",
+            r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","hourCycle":"h23","timeZone":"Asia/Taipei"}"#,
+            1769877005000.0,
+            "02/01/2026, 00:30",
+            "month=02;literal=/;day=01;literal=/;year=2026;literal=, ;hour=00;literal=:;minute=30",
+        ),
+        (
+            "ja-JP",
+            r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","hourCycle":"h23","timeZone":"Asia/Taipei"}"#,
+            1769877005000.0,
+            "2026/02/01 00:30",
+            "year=2026;literal=/;month=02;literal=/;day=01;literal= ;hour=00;literal=:;minute=30",
+        ),
+        (
+            "de-DE",
+            r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","hourCycle":"h23","timeZone":"Asia/Taipei"}"#,
+            1769877005000.0,
+            "01.02.2026, 00:30",
+            "day=01;literal=.;month=02;literal=.;year=2026;literal=, ;hour=00;literal=:;minute=30",
+        ),
+        (
+            "ko-KR",
+            r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","hourCycle":"h23","timeZone":"Asia/Taipei"}"#,
+            1769877005000.0,
+            "2026. 02. 01. 00:30",
+            "year=2026;literal=. ;month=02;literal=. ;day=01;literal=. ;hour=00;literal=:;minute=30",
+        ),
+        (
+            "fr-FR",
+            r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","hourCycle":"h23","timeZone":"Asia/Taipei"}"#,
+            1769877005000.0,
+            "01/02/2026 00:30",
+            "day=01;literal=/;month=02;literal=/;year=2026;literal= ;hour=00;literal=:;minute=30",
+        ),
+        (
+            "zh-TW",
+            r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","second":"2-digit","timeZone":"Asia/Taipei"}"#,
+            1769877005000.0,
+            "2026/02/01\u{2009}上午12:30:05",
+            "year=2026;literal=/;month=02;literal=/;day=01;literal=\u{2009};dayPeriod=上午;hour=12;literal=:;minute=30;literal=:;second=05",
+        ),
+        (
+            "en-US",
+            r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","second":"2-digit","timeZone":"Asia/Taipei"}"#,
+            1769877005000.0,
+            "02/01/2026, 12:30:05 AM",
+            "month=02;literal=/;day=01;literal=/;year=2026;literal=, ;hour=12;literal=:;minute=30;literal=:;second=05;literal= ;dayPeriod=AM",
+        ),
+        (
+            "de-DE",
+            r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","second":"2-digit","timeZone":"Asia/Taipei"}"#,
+            1769877005000.0,
+            "01.02.2026, 00:30:05",
+            "day=01;literal=.;month=02;literal=.;year=2026;literal=, ;hour=00;literal=:;minute=30;literal=:;second=05",
+        ),
+        (
+            "ko-KR",
+            r#"{"year":"numeric","month":"2-digit","day":"2-digit","hour":"2-digit","minute":"2-digit","second":"2-digit","timeZone":"Asia/Taipei"}"#,
+            1769877005000.0,
+            "2026. 02. 01. 오전 12:30:05",
+            "year=2026;literal=. ;month=02;literal=. ;day=01;literal=. ;dayPeriod=오전;literal= ;hour=12;literal=:;minute=30;literal=:;second=05",
+        ),
+        (
+            "zh-TW",
+            r#"{"year":"numeric","month":"numeric","day":"numeric","hour":"numeric","minute":"2-digit","timeZone":"Asia/Taipei"}"#,
+            1769877005000.0,
+            "2026/2/1\u{2009}上午12:30",
+            "year=2026;literal=/;month=2;literal=/;day=1;literal=\u{2009};dayPeriod=上午;hour=12;literal=:;minute=30",
+        ),
+        (
+            "en-US",
+            r#"{"year":"numeric","month":"numeric","day":"numeric","hour":"numeric","minute":"2-digit","timeZone":"Asia/Taipei"}"#,
+            1769877005000.0,
+            "2/1/2026, 12:30 AM",
+            "month=2;literal=/;day=1;literal=/;year=2026;literal=, ;hour=12;literal=:;minute=30;literal= ;dayPeriod=AM",
+        ),
+        (
+            "ja-JP",
+            r#"{"year":"numeric","month":"numeric","day":"numeric","hour":"numeric","minute":"2-digit","timeZone":"Asia/Taipei"}"#,
+            1769877005000.0,
+            "2026/2/1 0:30",
+            "year=2026;literal=/;month=2;literal=/;day=1;literal= ;hour=0;literal=:;minute=30",
+        ),
+        (
+            "de-DE",
+            r#"{"year":"numeric","month":"numeric","day":"numeric","hour":"numeric","minute":"2-digit","timeZone":"Asia/Taipei"}"#,
+            1769877005000.0,
+            "1.2.2026, 0:30",
+            "day=1;literal=.;month=2;literal=.;year=2026;literal=, ;hour=0;literal=:;minute=30",
+        ),
+        (
+            "ko-KR",
+            r#"{"year":"numeric","month":"numeric","day":"numeric","hour":"numeric","minute":"2-digit","timeZone":"Asia/Taipei"}"#,
+            1769877005000.0,
+            "2026. 2. 1. 오전 12:30",
+            "year=2026;literal=. ;month=2;literal=. ;day=1;literal=. ;dayPeriod=오전;literal= ;hour=12;literal=:;minute=30",
+        ),
+        (
+            "zh-TW",
+            r#"{"hour":"2-digit","minute":"2-digit","hourCycle":"h23","timeZone":"Asia/Taipei"}"#,
+            1769877005000.0,
+            "00:30",
+            "hour=00;literal=:;minute=30",
+        ),
+        (
+            "en-US",
+            r#"{"hour":"2-digit","minute":"2-digit","hourCycle":"h23","timeZone":"Asia/Taipei"}"#,
+            1769877005000.0,
+            "00:30",
+            "hour=00;literal=:;minute=30",
+        ),
+        (
+            "ko-KR",
+            r#"{"hour":"2-digit","minute":"2-digit","hourCycle":"h23","timeZone":"Asia/Taipei"}"#,
+            1769877005000.0,
+            "00:30",
+            "hour=00;literal=:;minute=30",
+        ),
+        (
+            "de-DE",
+            r#"{"hour":"2-digit","minute":"2-digit","hourCycle":"h12","timeZone":"UTC"}"#,
+            1769877005000.0,
+            "04:30 PM",
+            "hour=04;literal=:;minute=30;literal= ;dayPeriod=PM",
+        ),
+        (
+            "ja-JP",
+            r#"{"hour":"2-digit","minute":"2-digit","hourCycle":"h12","timeZone":"UTC"}"#,
+            1769877005000.0,
+            "午後04:30",
+            "dayPeriod=午後;hour=04;literal=:;minute=30",
+        ),
+        (
+            "zh-HK",
+            r#"{"hour":"numeric","minute":"2-digit","timeZone":"UTC"}"#,
+            1769877005000.0,
+            "下午4:30",
+            "dayPeriod=下午;hour=4;literal=:;minute=30",
+        ),
     ]);
 }
 
@@ -215,7 +341,8 @@ fn an_era_only_instant_formats_as_the_date_of_the_same_instant() {
         options.get_nanbox_f64(),
         TemporalLocaleCtx::Instant,
     ));
-    assert_eq!(instant, date, "Temporal.Instant.prototype.toLocaleString");
+    // The era is a field of an Instant, so it needs no default fields.
+    assert_eq!(instant, "A", "Temporal.Instant.prototype.toLocaleString");
     let global = crate::object::js_get_global_this();
     let ctor = unsafe {
         let intl = crate::value::js_get_property(global, "Intl".as_ptr() as i64, 4);
@@ -235,15 +362,15 @@ fn an_era_only_instant_formats_as_the_date_of_the_same_instant() {
     );
     let kind = Some(crate::temporal::TemporalKind::Instant);
     assert_eq!(
-        format_ms_with_dtf_obj(obj, 0.0, kind),
-        date,
+        format_ms_with_dtf_obj(&dtf_slots(obj), 0.0, kind),
+        "A",
         "format(Instant)"
     );
-    let parts: String = format_parts_with_dtf_obj(obj, 0.0, kind)
+    let parts: String = format_parts_with_dtf_obj(&dtf_slots(obj), 0.0, kind)
         .into_iter()
         .map(|(_, v)| v)
         .collect();
-    assert_eq!(parts, date, "formatToParts(Instant)");
+    assert_eq!(parts, "A", "formatToParts(Instant)");
 }
 
 /// A component time formats with the `a` period (zh-TW `上午`), while its
@@ -260,9 +387,24 @@ fn a_component_time_range_writes_the_flexible_day_period() {
         "dayPeriod=上午;hour=12;literal=:;minute=00",
     )]);
     let cases: &[(&str, f64, &str, &str)] = &[
-        (hm, 3600000.0, "凌晨12:00至1:00", "shared:dayPeriod=凌晨;startRange:hour=12;startRange:literal=:;startRange:minute=00;shared:literal=至;endRange:hour=1;endRange:literal=:;endRange:minute=00"),
-        (h, 3600000.0, "凌晨12時至1時", "shared:dayPeriod=凌晨;startRange:hour=12;shared:literal=時至;endRange:hour=1;shared:literal=時"),
-        (hm, 46800000.0, "凌晨12:00至下午1:00", "startRange:dayPeriod=凌晨;startRange:hour=12;startRange:literal=:;startRange:minute=00;shared:literal=至;endRange:dayPeriod=下午;endRange:hour=1;endRange:literal=:;endRange:minute=00"),
+        (
+            hm,
+            3600000.0,
+            "凌晨12:00至1:00",
+            "shared:dayPeriod=凌晨;startRange:hour=12;startRange:literal=:;startRange:minute=00;shared:literal=至;endRange:hour=1;endRange:literal=:;endRange:minute=00",
+        ),
+        (
+            h,
+            3600000.0,
+            "凌晨12時至1時",
+            "shared:dayPeriod=凌晨;startRange:hour=12;shared:literal=時至;endRange:hour=1;shared:literal=時",
+        ),
+        (
+            hm,
+            46800000.0,
+            "凌晨12:00至下午1:00",
+            "startRange:dayPeriod=凌晨;startRange:hour=12;startRange:literal=:;startRange:minute=00;shared:literal=至;endRange:dayPeriod=下午;endRange:hour=1;endRange:literal=:;endRange:minute=00",
+        ),
     ];
     for &(options, end, text, parts) in cases {
         let got = super::locale_time_tests::range_and_parts("zh-TW", options, end);
@@ -284,7 +426,7 @@ fn an_instant_takes_the_locale_pattern_and_the_time_zone() {
         f64::from_bits(unsafe { crate::json::js_json_parse(ptr) }.bits())
     };
     let locales = scope.root_nanbox_f64(string_value("en"));
-    let options = scope.root_nanbox_f64(json(r#"{"era":"short","timeZone":"Asia/Taipei"}"#));
+    let options = scope.root_nanbox_f64(json(r#"{"timeZone":"Asia/Taipei"}"#));
     let instant = value_to_string(super::temporal::temporal_locale_string(
         0.0,
         locales.get_nanbox_f64(),
@@ -293,14 +435,9 @@ fn an_instant_takes_the_locale_pattern_and_the_time_zone() {
     ));
     assert_eq!(
         instant,
-        date_to_locale(
-            "toLocaleString",
-            "en",
-            r#"{"era":"short","timeZone":"Asia/Taipei"}"#,
-            0.0
-        )
+        date_to_locale("toLocaleString", "en", r#"{"timeZone":"Asia/Taipei"}"#, 0.0)
     );
-    assert_eq!(instant, "1/1/1970 AD, 8:00:00 AM");
+    assert_eq!(instant, "1/1/1970, 8:00:00 AM");
 
     let global = crate::object::js_get_global_this();
     let ctor = unsafe {
@@ -322,8 +459,11 @@ fn an_instant_takes_the_locale_pattern_and_the_time_zone() {
         KIND_DATE_TIME,
     );
     let kind = Some(crate::temporal::TemporalKind::Instant);
-    assert_eq!(format_ms_with_dtf_obj(obj, 0.0, kind), "1.1.1970, 00:00:00");
-    let parts: Vec<String> = format_parts_with_dtf_obj(obj, 0.0, kind)
+    assert_eq!(
+        format_ms_with_dtf_obj(&dtf_slots(obj), 0.0, kind),
+        "1.1.1970, 00:00:00"
+    );
+    let parts: Vec<String> = format_parts_with_dtf_obj(&dtf_slots(obj), 0.0, kind)
         .into_iter()
         .map(|(kind, value)| format!("{kind}={value}"))
         .collect();

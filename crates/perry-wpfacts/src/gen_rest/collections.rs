@@ -175,33 +175,6 @@ impl<'a> Gen<'a> {
                 self.m.edge(it, fa);
                 n
             }
-            // Rule MAP-KV: a typed Map's `[k, v]` for-of reads the key and
-            // the value of each entry apart (`Cons::MapEntryAt`); `undefined`
-            // for a value that is no collection.
-            Expr::MapEntryKeyAt { map, idx } | Expr::MapEntryValueAt { map, idx } => {
-                let value = matches!(e, Expr::MapEntryValueAt { .. });
-                let m = self.expr(fx, map);
-                let _ = self.expr(fx, idx);
-                let out = self.tmp("map-entry");
-                self.m.cons(m, Cons::MapEntryAt { value, dst: out });
-                self.m.add_prim(out, prim::UNDEF);
-                out
-            }
-            Expr::SetValueAt { set: map, idx } => {
-                // The for-of index walk over a typed Map or Set (HIR
-                // `lower_decl/body_stmt.rs`): the runtime reads the
-                // collection's own entry list at a live index
-                // (`js_set_value_at`, `js_map_entry_key_at` / `_value_at`),
-                // `undefined` for a value that is no collection. No [[Get]]
-                // runs, so no prototype member is read: it is the element
-                // read of the contents, as `values()` (`SetValues`) is.
-                let m = self.expr(fx, map);
-                let _ = self.expr(fx, idx);
-                let ek = self.m.elem_key();
-                let out = self.load(m, ek);
-                self.m.add_prim(out, prim::UNDEF);
-                out
-            }
             Expr::MapEntries(x) => {
                 // Rule MAP-KV: each entry of the materialized Map is
                 // CreateArrayFromList(« key, value ») (ECMA-262 24.1.5.1):
@@ -354,25 +327,12 @@ impl<'a> Gen<'a> {
                 let record = matches!(x.as_ref(), Expr::LocalGet(s)
                     if matches!(e, Expr::GetIterator(_))
                         && self.record_locals.contains(&(mi, *s)));
-                let v = if record { self.record_entry(v) } else { v };
-                // The iterator yields what iterating `v` yields (holes
-                // included, `Model::hole` of `v`), and nothing else.
-                let (it, returned) = self.iterate_closed_with_iterator(v);
-                let (tm, out) = self.new_dense_arr_tmpl(mi, "iterator", &[it]);
-                if matches!(e, Expr::GetIterator(_)) {
-                    self.m.get_iterator_src.insert(tm, v);
-                }
-                // R-ITER-SELF (`Cons::IterSelf`): the iterator is what `v`'s
-                // `@@iterator` returned (`iterate_with` calls it), and `v`
-                // itself only where that read may find no function (the
-                // runtime then steps `v`, `js_get_iterator`). A record's
-                // payload (`arrayRecordPayload`) is that iterator too: its
-                // steps read `next` off it (`Cons::IterNext`).
-                let own = self.tmp("get-iterator-self");
-                self.m.cons(v, crate::model::Cons::IterSelf { dst: own });
-                self.m.edge(own, out);
-                self.m.edge(returned, out);
-                out
+                let v = if record {
+                    self.record_entry(v, crate::model::RecordOf::Array)
+                } else {
+                    v
+                };
+                self.get_iterator_node(mi, v, matches!(e, Expr::GetIterator(_)))
             }
             // `Object(value)` (ECMA-262 20.1.1.1; perry-runtime
             // `js_object_coerce`): for `undefined` / `null` a new ordinary

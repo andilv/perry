@@ -15,9 +15,9 @@
 //! Everything else gets call-site `noinline`, like a site [`prepare`] refuses
 //! for want of a stack map: the call stays a call with its own frame.
 
+use llvm_sys::LLVMLinkage;
 use llvm_sys::core::*;
 use llvm_sys::prelude::*;
-use llvm_sys::LLVMLinkage;
 use std::collections::{HashMap, HashSet};
 
 /// Hot instructions of a body (with what is inlined into it) a site copies.
@@ -131,10 +131,11 @@ impl Shape {
             for (k, &s) in succ[i].iter().enumerate() {
                 let e = unlikely_in.entry(s).or_insert((0, 0));
                 e.1 += 1;
-                if let Some(w) = &w {
-                    if total > 0 && w[k].saturating_mul(UNLIKELY_RATIO) <= total {
-                        e.0 += 1;
-                    }
+                if let Some(w) = &w
+                    && total > 0
+                    && w[k].saturating_mul(UNLIKELY_RATIO) <= total
+                {
+                    e.0 += 1;
                 }
             }
         }
@@ -153,20 +154,17 @@ impl Shape {
         }
         loop {
             let mut grew = false;
-            for i in 0..n {
-                if !cold.contains(&i)
-                    && !succ[i].is_empty()
-                    && succ[i].iter().all(|s| cold.contains(s))
-                {
+            for (i, next) in succ.iter().enumerate() {
+                if !cold.contains(&i) && !next.is_empty() && next.iter().all(|s| cold.contains(s)) {
                     cold.insert(i);
                     grew = true;
                 }
             }
             // Entered only from cold blocks.
-            for s in 0..n {
+            for (s, before) in preds.iter().enumerate() {
                 if !cold.contains(&s)
-                    && !preds[s].is_empty()
-                    && preds[s].iter().all(|p| cold.contains(p))
+                    && !before.is_empty()
+                    && before.iter().all(|p| cold.contains(p))
                 {
                     cold.insert(s);
                     grew = true;
@@ -292,8 +290,8 @@ pub(super) fn sccs(nodes: &[usize], edges: &dyn Fn(usize) -> Vec<usize>) -> Vec<
             if *pos < succ.len() {
                 let w = succ[*pos];
                 *pos += 1;
-                if !index.contains_key(&w) {
-                    index.insert(w, next);
+                if let std::collections::hash_map::Entry::Vacant(e) = index.entry(w) {
+                    e.insert(next);
                     low.insert(w, next);
                     next += 1;
                     stack.push(w);
@@ -488,7 +486,9 @@ pub(super) fn admit(
             candidates.push((iteration.unwrap_or(0), copy, site.call as usize));
         }
     }
-    candidates.sort();
+    // Equal sites in program order: the budget may not reach all of them, and
+    // the address of a call differs from one compile to the next.
+    candidates.sort_by_key(|&(iteration, copy, _)| (iteration, copy));
     for &(_, copy, call) in &candidates {
         if copy <= budget {
             budget -= copy;
@@ -651,5 +651,51 @@ define void @user() {
         assert!(copy_replaces_body(body("once")));
         assert!(!copy_replaces_body(body("twice")));
         assert!(!copy_replaces_body(body("public")));
+    }
+
+    /// Two sites that weigh the same and a budget for one: the first in the
+    /// order given is inlined, wherever the calls lie in memory.
+    #[test]
+    fn equal_sites_are_admitted_in_program_order() {
+        let ctx = Context::create();
+        let ir = r#"
+declare void @g()
+define void @body() {
+  call void @g()
+  ret void
+}
+define void @user(i1 %c) {
+entry:
+  br label %one
+one:
+  call void @body()
+  br i1 %c, label %one, label %two
+two:
+  call void @body()
+  br i1 %c, label %two, label %done
+done:
+  ret void
+}
+"#;
+        let module = parse_ir_text(&ctx, ir, "inline_pays_order").unwrap();
+        let function = |n: &str| module.get_function(n).unwrap().as_value_ref();
+        let (body, user) = (function("body"), function("user"));
+        let limits = Limits {
+            permille: 0,
+            floor: instruction_count(body),
+            ..Limits::from_env()
+        };
+        let calls = calls(user);
+        for order in [[0, 1], [1, 0]] {
+            let sites = order.map(|i| Site {
+                caller: user,
+                call: calls[i],
+                callee: body,
+                recursive: false,
+            });
+            let llvm = unsafe { LLVMGetModuleContext(module.as_mut_ptr()) };
+            let (admitted, _) = admit(llvm, &[body, user], &sites, &HashMap::new(), &limits, false);
+            assert_eq!(admitted, HashSet::from([calls[order[0]] as usize]));
+        }
     }
 }

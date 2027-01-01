@@ -29,17 +29,15 @@ mod node_core_util;
 mod node_dns;
 mod node_domain;
 mod node_misc;
-mod parcel_watcher;
 mod thread_lodash;
 mod tls_events;
 mod tui;
-mod utils_crypto;
 mod ws_events;
 mod yoga;
 
 // ============================================================================
-// Native stdlib module dispatch (fastify, ws,
-// better-sqlite3, etc.). Ported from the old Cranelift codegen's dispatch
+// Native stdlib module dispatch (http, zlib,
+// bun:sqlite, etc.). Ported from the old Cranelift codegen's dispatch
 // table that was lost in the v0.5.0 LLVM cutover.
 // ============================================================================
 
@@ -48,10 +46,13 @@ mod yoga;
 pub(super) enum NativeArgKind {
     /// NaN-boxed f64 — pass as-is (objects, generic JSValues).
     F64,
+    /// Like `F64`, but an argument the call does not give arrives as the hole
+    /// value, so that the callee can tell it from an explicit `undefined`.
+    F64OrHole,
     /// NaN-boxed value → extract/stringify to a raw i64 StringHeader pointer.
     /// Use for Rust signatures like `*const StringHeader`.
     StrPtr,
-    /// NaN-boxed closure/pointer → unbox to i64 via the standard mask.
+    /// NaN-boxed closure/pointer → its address, `0` for any other value.
     PtrI64,
     /// Pass the NaN-boxed JSValue bits as-is (bitcast f64 → i64, no
     /// unboxing). Use for Rust signatures where the function receives
@@ -81,6 +82,9 @@ pub(super) enum NativeRetKind {
     NullableGcPtr,
     /// Returns an integer registry id or provider sentinel.
     HandleId,
+    /// Returns a Perry allocation or a registry id: a class with objects of
+    /// both kinds. The address range tells them apart.
+    Reference,
     /// Returns i64 promise handle → NaN-box as POINTER, but record the async
     /// boundary separately from generic native handles.
     Promise,
@@ -123,6 +127,7 @@ pub(super) struct NativeModSig {
 // Visibility note: `pub(super)` (not file-private) so the row tables in
 // each sibling sub-module can reach them via `use super::*;`.
 pub(super) const NA_F64: NativeArgKind = NativeArgKind::F64;
+pub(super) const NA_F64_OR_HOLE: NativeArgKind = NativeArgKind::F64OrHole;
 pub(super) const NA_STR: NativeArgKind = NativeArgKind::StrPtr;
 pub(super) const NA_PTR: NativeArgKind = NativeArgKind::PtrI64;
 pub(super) const NA_JSV: NativeArgKind = NativeArgKind::JsvalI64;
@@ -130,6 +135,7 @@ pub(super) const NA_VARARGS: NativeArgKind = NativeArgKind::VarArgsAsArray;
 pub(super) const NR_GCPTR: NativeRetKind = NativeRetKind::GcPtr;
 pub(super) const NR_NULLABLE_GCPTR: NativeRetKind = NativeRetKind::NullableGcPtr;
 pub(super) const NR_HANDLE_ID: NativeRetKind = NativeRetKind::HandleId;
+pub(super) const NR_REFERENCE: NativeRetKind = NativeRetKind::Reference;
 pub(super) const NR_PROMISE: NativeRetKind = NativeRetKind::Promise;
 pub(super) const NR_STR: NativeRetKind = NativeRetKind::Str;
 pub(super) const NR_OBJ_FROM_JSON_STR: NativeRetKind = NativeRetKind::ObjFromJsonStr;
@@ -165,11 +171,9 @@ pub(super) static NATIVE_MODULE_TABLE: LazyLock<Vec<NativeModSig>> = LazyLock::n
     v.extend_from_slice(tls_events::TLS_EVENTS_ROWS);
     v.extend_from_slice(node_misc::NODE_MISC_ROWS);
     v.extend_from_slice(async_hooks::ASYNC_HOOKS_ROWS);
-    v.extend_from_slice(utils_crypto::UTILS_CRYPTO_ROWS);
     v.extend_from_slice(thread_lodash::THREAD_LODASH_ROWS);
     v.extend_from_slice(media::MEDIA_ROWS);
     v.extend_from_slice(native_profile::NATIVE_PROFILE_ROWS);
-    v.extend_from_slice(parcel_watcher::PARCEL_WATCHER_ROWS);
     v.extend_from_slice(tui::TUI_ROWS);
     v.extend_from_slice(yoga::YOGA_ROWS);
     v.extend_from_slice(extras::EXTRAS_ROWS);
@@ -188,7 +192,6 @@ pub(super) static NATIVE_MODULE_TABLE: LazyLock<Vec<NativeModSig>> = LazyLock::n
 /// `NATIVE_MODULE_TABLE`. Returns args/ret as opaque tag strings so
 /// downstream crates (perry-api-manifest's drift test) don't have to
 /// know about `NativeArgKind` / `NativeRetKind` (#512).
-#[allow(clippy::type_complexity)]
 pub(crate) fn iter_native_module_table() -> impl Iterator<
     Item = (
         &'static str,
@@ -233,6 +236,7 @@ fn arg_kinds_for(args: &'static [NativeArgKind]) -> &'static [&'static str] {
 fn arg_kind_tag(a: &NativeArgKind) -> &'static str {
     match a {
         NativeArgKind::F64 => "NA_F64",
+        NativeArgKind::F64OrHole => "NA_F64_OR_HOLE",
         NativeArgKind::StrPtr => "NA_STR",
         NativeArgKind::PtrI64 => "NA_PTR",
         NativeArgKind::JsvalI64 => "NA_JSV",
@@ -245,6 +249,7 @@ fn ret_kind_tag(r: &NativeRetKind) -> &'static str {
         NativeRetKind::GcPtr => "NR_GCPTR",
         NativeRetKind::NullableGcPtr => "NR_NULLABLE_GCPTR",
         NativeRetKind::HandleId => "NR_HANDLE_ID",
+        NativeRetKind::Reference => "NR_REFERENCE",
         NativeRetKind::Promise => "NR_PROMISE",
         NativeRetKind::Str => "NR_STR",
         NativeRetKind::ObjFromJsonStr => "NR_OBJ_FROM_JSON_STR",

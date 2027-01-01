@@ -47,6 +47,9 @@
 //!
 //! # Fallback
 //!
+//! A body that takes its arguments in place is resolved once too: its loop
+//! calls it with the arguments on the stack.
+//!
 //! `resolve` answers `None` for a bound method/function, a rest parameter, a
 //! declared arity above the call arity, and an invalid closure pointer. Those
 //! calls go through `js_closure_callN` unchanged, which keeps the
@@ -55,20 +58,10 @@
 
 use super::*;
 
-/// Resolve a closure ONCE for a fixed call arity: `Some(func_ptr)` when every
-/// call at `arity` can jump straight to the compiled body (no bound-method
-/// routing, no rest bundling, no undefined-padding). See the module docs for
-/// why the answer is invariant.
-#[inline]
-pub(crate) fn resolve_direct_func_ptr(
-    closure: *const ClosureHeader,
-    arity: u32,
-) -> Option<*const u8> {
-    resolve_direct_info(closure, arity).map(|info| info.code)
-}
-
-/// [`resolve_direct_func_ptr`]'s info: `Some` when every call at `arity` can
-/// jump straight to the body's code.
+/// Resolve a closure ONCE for a fixed call arity: `Some` when every call at
+/// `arity` can jump straight to the body's code (no bound-method routing, no
+/// rest bundling, no undefined-padding). See the module docs for why the
+/// answer is invariant.
 #[inline]
 pub(crate) fn resolve_direct_info(
     closure: *const ClosureHeader,
@@ -151,10 +144,19 @@ pub extern "C" fn js_closure_resolve_versioned_loop_direct_call(
     target.func_ptr
 }
 
+/// May a loop enter this body without the dispatcher? On wasm a collection
+/// starts at a point of compiled code or in the dispatcher's
+/// `gc::value_call_point`: a loop that enters a native body directly would
+/// pass neither, however much that body allocates.
+#[inline]
+fn polls_for_itself(info: &crate::closure::JsFunctionInfo) -> bool {
+    !cfg!(target_family = "wasm") || info.flags & crate::codegen_abi::FN_COMPILED_BODY != 0
+}
+
 macro_rules! define_direct_call_site {
     (
         $(#[$meta:meta])*
-        $site:ident, $arity:literal, $entry:ident, $slow:ident, $($arg:ident),+
+        $site:ident, $arity:literal, $entry:ident, $slow:ident, $native:ident, $($arg:ident),+
     ) => {
         /// The fallback, a JS body: the full dispatcher with the receiver it
         /// is handed.
@@ -164,6 +166,21 @@ macro_rules! define_direct_call_site {
             $($arg: f64),+
         ) -> f64 {
             $entry(closure, this, $($arg),+)
+        }
+
+        /// A body that takes its arguments in place (`FN_REST_NATIVE_ARGS`).
+        extern "C" fn $native(
+            closure: *const ClosureHeader,
+            this: crate::closure::JsThis,
+            $($arg: f64),+
+        ) -> f64 {
+            crate::stack_guard::check_native_stack();
+            // SAFETY: `resolve` names this entry for a live closure of such a
+            // body only.
+            unsafe {
+                let code = (*(*closure).info).code;
+                crate::closure::registry::call_native_args_body(closure, code, this, &[$($arg),+])
+            }
         }
 
         $(#[$meta])*
@@ -179,9 +196,18 @@ macro_rules! define_direct_call_site {
                 if cfg!(perry_cteval_runner) {
                     return $site($slow);
                 }
-                $site(resolve_direct_func_ptr(closure, $arity).map_or($slow, |func_ptr| unsafe {
-                    crate::closure::body_call::js_body_fn!(func_ptr; $($arg),+)
-                }))
+                if let Some(info) = resolve_direct_info(closure, $arity)
+                    && polls_for_itself(info)
+                {
+                    return $site(unsafe {
+                        crate::closure::body_call::js_body_fn!(info.code; $($arg),+)
+                    });
+                }
+                let native = crate::closure::closure_info(closure).is_some_and(|info| {
+                    info.flags & crate::codegen_abi::FN_REST_NATIVE_ARGS != 0
+                        && polls_for_itself(info)
+                });
+                $site(if native { $native } else { $slow })
             }
 
             /// Invoke with the CURRENT closure address (see the module docs on
@@ -195,6 +221,8 @@ macro_rules! define_direct_call_site {
                 this: crate::closure::JsThis,
                 $($arg: f64),+
             ) -> f64 {
+                #[cfg(feature = "pheap-audit")]
+                crate::pheap::audit::held::entering();
                 // SAFETY: `self.0` is the resolved body of `closure` at this
                 // arity, or the dispatcher fallback.
                 unsafe { (self.0)(closure, this, $($arg),+) }
@@ -219,6 +247,7 @@ define_direct_call_site!(
     1,
     js_closure_call1,
     direct_call1_fallback,
+    direct_call1_native_args,
     arg0
 );
 
@@ -229,6 +258,7 @@ define_direct_call_site!(
     2,
     js_closure_call2,
     direct_call2_fallback,
+    direct_call2_native_args,
     arg0,
     arg1
 );
@@ -241,10 +271,56 @@ define_direct_call_site!(
     3,
     js_closure_call3,
     direct_call3_fallback,
+    direct_call3_native_args,
     arg0,
     arg1,
     arg2
 );
+
+impl DirectCall3 {
+    /// Resolve the callback of a `forEach` that passes `this_arg` as its
+    /// receiver. `None` when [`native_call_value_this`] would do more than
+    /// enter the body: a class, a Proxy or another exotic callee, a bound
+    /// function, a rest or padded call, a method whose captured `this` it
+    /// rebinds, or a builtin, whose body has no stack check of its own
+    /// (`stack_guard`). Allocates nothing.
+    pub(crate) fn resolve_value(callback: f64, this_arg: f64) -> Option<Self> {
+        let value = crate::value::JSValue::from_bits(callback.to_bits());
+        if cfg!(perry_cteval_runner)
+            || !value.is_pointer()
+            || rebind_explicit_this_allocates(callback, this_arg)
+        {
+            return None;
+        }
+        let info = resolve_direct_info(value.as_pointer(), 3)?;
+        if info.flags & crate::codegen_abi::FN_COMPILED_BODY == 0 {
+            return None;
+        }
+        Some(Self(unsafe {
+            crate::closure::body_call::js_body_fn!(info.code; arg0, arg1, arg2)
+        }))
+    }
+}
+
+/// One call of a `forEach` callback, for which [`DirectCall3::resolve_value`]
+/// returned `direct`: into that body, else through the general value call.
+///
+/// # Safety
+/// `callback` and `args` are live values.
+#[inline(always)]
+pub(crate) unsafe fn call_loop_callback(
+    callback: f64,
+    direct: &Option<DirectCall3>,
+    this: crate::closure::JsThis,
+    args: [f64; 3],
+) {
+    if let Some(direct) = direct {
+        let closure = crate::value::JSValue::from_bits(callback.to_bits()).as_pointer();
+        direct.call(closure, this, args[0], args[1], args[2]);
+    } else {
+        crate::closure::native_call_value_this(callback, this, args.as_ptr(), args.len());
+    }
+}
 
 define_direct_call_site!(
     /// A 4-argument callback — `(accumulator, element, index, array)`, the
@@ -253,6 +329,7 @@ define_direct_call_site!(
     4,
     js_closure_call4,
     direct_call4_fallback,
+    direct_call4_native_args,
     arg0,
     arg1,
     arg2,
@@ -341,7 +418,7 @@ mod tests {
         value
     }
 
-    use crate::closure::{JsFunctionInfo, FN_ARROW};
+    use crate::closure::{FN_ARROW, JsFunctionInfo};
     use crate::codegen_abi::{JsBody1, JsBody2, JsBody3};
     type C = ClosureHeader;
 
@@ -480,6 +557,36 @@ mod tests {
         );
         // ...and the same body at its own arity still resolves.
         assert!(DirectCall3::resolve(c).is_direct());
+    }
+
+    /// The general value call gives the same output, so only this test shows a
+    /// `forEach` that resolves no callback.
+    #[test]
+    fn a_foreach_callback_resolves_only_when_the_body_is_the_whole_call() {
+        static COMPILED: JsFunctionInfo =
+            JsFunctionInfo::of(add3 as JsBody3<C>).with_flags(crate::codegen_abi::FN_COMPILED_BODY);
+        let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
+        let boxed = |closure: *const ClosureHeader| crate::value::js_nanbox_pointer(closure as i64);
+        let callback = boxed(closure_for(&COMPILED));
+        let site = DirectCall3::resolve_value(callback, undefined).expect("a compiled body");
+        let closure = crate::value::JSValue::from_bits(callback.to_bits()).as_pointer();
+        assert_eq!(
+            site.call(
+                closure,
+                crate::closure::plain_call_receiver(),
+                1.0,
+                2.0,
+                3.0
+            ),
+            123.0
+        );
+        // A body without the compiled-body record may be an exotic callee, and
+        // a builtin relies on the general call for its stack check.
+        static BUILTIN: JsFunctionInfo = JsFunctionInfo::of(add3 as JsBody3<C>)
+            .with_flags(crate::closure::FN_BUILTIN | crate::closure::FN_NON_CONSTRUCTOR);
+        for info in [&ADD3_ARROW, &BUILTIN] {
+            assert!(DirectCall3::resolve_value(boxed(closure_for(info)), undefined).is_none());
+        }
     }
 
     #[test]

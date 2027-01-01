@@ -1,16 +1,16 @@
 // Adapted from Wasmtime 48.0.5; Apache-2.0 WITH LLVM-exception. See PROVENANCE.md.
+use crate::p2::SocketError;
 use crate::p2::bindings::sockets::network::{
     self, ErrorCode, IpAddress, IpSocketAddress, Ipv4SocketAddress, Ipv6SocketAddress,
 };
-use crate::p2::SocketError;
 use crate::sockets::{
-    from_ipv4_addr, from_ipv6_addr, to_ipv4_addr, to_ipv6_addr, WasiSocketsCtxView,
+    WasiSocketsCtxView, from_ipv4_addr, from_ipv6_addr, to_ipv4_addr, to_ipv6_addr,
 };
 #[cfg(unix)]
 use rustix::io::Errno;
 use std::io;
-use wasmtime::component::Resource;
 use wasmtime::Error;
+use wasmtime::component::Resource;
 
 impl network::Host for WasiSocketsCtxView<'_> {
     fn convert_error_code(&mut self, error: SocketError) -> wasmtime::Result<ErrorCode> {
@@ -51,6 +51,25 @@ impl From<&io::Error> for ErrorCode {
         #[cfg(unix)]
         if let Some(errno) = Errno::from_io_error(value) {
             return errno.into();
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Networking::WinSock::*;
+            match value.raw_os_error() {
+                Some(WSAEALREADY) => return ErrorCode::ConcurrencyConflict,
+                Some(WSAEISCONN | WSAEDESTADDRREQ) => return ErrorCode::InvalidState,
+                Some(WSAEMFILE) => return ErrorCode::NewSocketLimit,
+                Some(WSAEMSGSIZE) => return ErrorCode::DatagramTooLarge,
+                Some(WSAENOBUFS) => return ErrorCode::OutOfMemory,
+                Some(WSAEHOSTUNREACH | WSAEHOSTDOWN | WSAENETDOWN | WSAENETUNREACH) => {
+                    return ErrorCode::RemoteUnreachable;
+                }
+                Some(
+                    WSAEOPNOTSUPP | WSAENOPROTOOPT | WSAEPFNOSUPPORT | WSAEPROTONOSUPPORT
+                    | WSAEPROTOTYPE | WSAESOCKTNOSUPPORT | WSAEAFNOSUPPORT,
+                ) => return ErrorCode::NotSupported,
+                _ => {}
+            }
         }
 
         match value.kind() {

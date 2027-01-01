@@ -43,9 +43,9 @@
 //! a constant condition too, so the lookup goes with the check.
 
 use inkwell::module::Module;
+use llvm_sys::LLVMIntPredicate;
 use llvm_sys::core::*;
 use llvm_sys::prelude::*;
-use llvm_sys::LLVMIntPredicate;
 use std::collections::HashMap;
 
 /// `PERRY_PROLOGUE_COST` (default on). `=0`/`off`/`false` keeps every check.
@@ -1001,16 +1001,6 @@ ok:
         assert_eq!(
             count, 6,
             "inlined, both_arms, rejoining_arm, loops, hot_tls, lookup_block_does_work"
-        );
-    }
-
-    /// The two-part run is the one pass string, cut after the inlining.
-    #[test]
-    fn the_split_pipeline_is_the_statepoint_pipeline() {
-        use crate::linker::*;
-        assert_eq!(
-            format!("{STATEPOINT_INLINE_PASS},{STATEPOINT_REWRITE_AFTER_INLINE}"),
-            STATEPOINT_REWRITE_PASSES
         );
     }
 

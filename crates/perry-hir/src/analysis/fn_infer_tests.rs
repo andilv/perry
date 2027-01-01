@@ -1,8 +1,8 @@
 //! fninfer unit tests: signatures inferred for plain JavaScript.
 
-use super::fn_infer::{dump_module, infer_module, InferConfig};
-use crate::lower_module;
+use super::fn_infer::{InferConfig, dump_module, infer_module};
 use crate::Module;
+use crate::lower_module;
 use perry_diagnostics::SourceCache;
 use perry_parser::parse_typescript_with_cache;
 
@@ -185,4 +185,19 @@ fn birth_layouts_and_family_slots() {
     assert!(has("p0.kind=2"), "{l:?}");
     assert!(!has("p0.emitNode="), "{l:?}");
     assert!(has("this.b=1") && has("this.a=0"), "{l:?}");
+}
+
+#[test]
+fn a_birth_layout_does_not_depend_on_the_class_form() {
+    // Reserved constructor stores are no declared fields; `d = 0` is one.
+    let body = "{ constructor(k, p) { this.pos = p; this.kind = k; if (p) this.late = 1; } }";
+    for class in [
+        format!("class Nd {body}"),
+        format!("var Nd = class {body};"),
+    ] {
+        let l = layout_lines(&format!("{class}\nconsole.log(new Nd(1, 2));"));
+        assert!(l.iter().any(|x| x == "Nd 0 pos,kind"), "{class}: {l:?}");
+    }
+    let l = layout_lines("class Nd { d = 0; constructor() { this.a = 1; } }\nnew Nd();");
+    assert!(!l.iter().any(|x| x.starts_with("Nd ")), "{l:?}");
 }

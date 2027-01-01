@@ -44,12 +44,12 @@ use anyhow::Result;
 use perry_hir::Expr;
 
 use super::guarded_array::{
-    emit_array_guard_word, HEAP_POINTER_BAND_BASE_I64, HEAP_POINTER_BAND_SPAN_I64,
+    HEAP_POINTER_BAND_BASE_I64, HEAP_POINTER_BAND_SPAN_I64, emit_array_guard_word,
 };
-use super::{branch, FnCtx};
+use super::{FnCtx, branch};
 use crate::codegen::{FactsArrRep, FactsElemRep, FactsRep};
 use crate::nanbox::{POINTER_MASK_I64, TAG_HOLE_I64};
-use crate::types::{DOUBLE, I1, I32, I64, I8};
+use crate::types::{DOUBLE, I1, I8, I32, I64};
 
 /// `perry_abi::GC_TYPE_ARRAY` in the header word's low byte.
 const TYPE_MASK_I32: &str = "255";
@@ -392,7 +392,7 @@ fn elem_test(
             let not_negative_zero = ctx.block().icmp_ne(I64, raw, "-9223372036854775808");
             let mut ok = ctx.block().and(I1, &exact, &not_negative_zero);
             // −0 tolerance (wpfacts PR D): a tolerated element may be `-0`.
-            if ctx.wpfacts.zero_tolerant_elems {
+            if ctx.wpfacts.zero_tolerant_elems.get() {
                 ok = ctx.block().or(I1, &ok, &exact);
             }
             ctx.block().cond_br(&ok, next_l, miss_l);

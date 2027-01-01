@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use crate::codegen::{ElisionFacts, ProgramFactsView};
-use crate::{compile_module, CompileOptions};
+use crate::{CompileOptions, compile_module};
 
 const SRC: &str = "export function g(a: any): any { return a.length + a[1]; }\n\
                    export function h(a: any): number { return a[0] * 2; }\n";
@@ -160,7 +160,7 @@ fn one_arm_only_with_the_fact(body: &str, form: Option<&str>) -> String {
     unit.extend(form);
     unit.push("arm");
     assert!(
-        !found.is_empty() && found.len() % unit.len() == 0,
+        !found.is_empty() && found.len().is_multiple_of(unit.len()),
         "{found:?}\n{with}"
     );
     assert!(

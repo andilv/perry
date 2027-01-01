@@ -1,5 +1,5 @@
 // Adapted from Wasmtime 48.0.5; Apache-2.0 WITH LLVM-exception. See PROVENANCE.md.
-#[cfg(not(target_os = "wasi"))]
+#[cfg(not(any(windows, target_os = "wasi")))]
 use crate::filesystem::primitives::DirOptionsExt;
 
 /// Options and flags which can be used to configure how a directory is
@@ -8,17 +8,16 @@ use crate::filesystem::primitives::DirOptionsExt;
 /// This is to `create_dir` what to `OpenOptions` is to `open`.
 #[derive(Debug, Clone)]
 pub struct DirOptions {
-    #[cfg(not(target_os = "wasi"))]
+    #[cfg(not(any(windows, target_os = "wasi")))]
     pub(crate) ext: DirOptionsExt,
 }
 
 impl DirOptions {
     /// Creates a blank new set of options ready for configuration.
-    #[allow(clippy::new_without_default)]
     #[inline]
     pub const fn new() -> Self {
         Self {
-            #[cfg(not(target_os = "wasi"))]
+            #[cfg(not(any(windows, target_os = "wasi")))]
             ext: DirOptionsExt::new(),
         }
     }

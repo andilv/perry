@@ -1,27 +1,52 @@
 //! Guarded module initialization, shared by dependencies and worker program entries.
 
 use super::*;
+use crate::collectors::hir_facts::RegionFactInputs;
 
-#[allow(clippy::too_many_arguments)]
+/// The module tables an initializer reads.
+pub(crate) struct InitTables<'a> {
+    pub(crate) func_names: &'a HashMap<u32, String>,
+    pub(crate) strings: &'a mut StringPool,
+    pub(crate) classes: &'a HashMap<String, &'a perry_hir::Class>,
+    pub(crate) methods: &'a HashMap<(String, String), String>,
+    pub(crate) module_globals: &'a HashMap<u32, String>,
+    pub(crate) import_function_prefixes: &'a HashMap<String, String>,
+    pub(crate) enums: &'a crate::EnumTable,
+    pub(crate) static_field_globals: &'a HashMap<(String, String), String>,
+    pub(crate) class_ids: &'a HashMap<String, u32>,
+    pub(crate) func_signatures: &'a HashMap<u32, (usize, bool, bool)>,
+    pub(crate) func_synthetic_arguments: &'a std::collections::HashSet<u32>,
+    pub(crate) module_prefix: &'a str,
+    pub(crate) is_entry: bool,
+    /// Only `main` evaluates the entry body, once.
+    pub(crate) main_only_body: bool,
+    pub(crate) module_boxed_vars: &'a std::collections::HashSet<u32>,
+    pub(crate) closure_rest_params: &'a HashMap<u32, usize>,
+    pub(crate) cross_module: &'a CrossModuleCtx<'a>,
+}
+
 pub(super) fn compile_module_init(
     llmod: &mut LlModule,
     hir: &HirModule,
-    func_names: &HashMap<u32, String>,
-    strings: &mut StringPool,
-    classes: &HashMap<String, &perry_hir::Class>,
-    methods: &HashMap<(String, String), String>,
-    module_globals: &HashMap<u32, String>,
-    import_function_prefixes: &HashMap<String, String>,
-    enums: &HashMap<(String, String), perry_hir::EnumValue>,
-    static_field_globals: &HashMap<(String, String), String>,
-    class_ids: &HashMap<String, u32>,
-    func_signatures: &HashMap<u32, (usize, bool, bool)>,
-    func_synthetic_arguments: &std::collections::HashSet<u32>,
-    module_prefix: &str,
-    is_entry: bool,
-    module_boxed_vars: &std::collections::HashSet<u32>,
-    closure_rest_params: &HashMap<u32, usize>,
-    cross_module: &CrossModuleCtx,
+    InitTables {
+        func_names,
+        strings,
+        classes,
+        methods,
+        module_globals,
+        import_function_prefixes,
+        enums,
+        static_field_globals,
+        class_ids,
+        func_signatures,
+        func_synthetic_arguments,
+        module_prefix,
+        is_entry,
+        main_only_body,
+        module_boxed_vars,
+        closure_rest_params,
+        cross_module,
+    }: InitTables<'_>,
     output_type: &str,
     // [`crate::CompileOptions::permanent_image`]: whether the namespace has a
     // layout (`layout_desc::namespace_layout`).
@@ -71,7 +96,7 @@ pub(super) fn compile_module_init(
         // It has external linkage because a module that folded a `const` of
         // this one reads it (`folded_owners`).
         llmod.add_module_state_global(&done_global, I64, "0");
-        if super::ns_populate::standalone(hir, cross_module) {
+        if super::ns_populate::builder(hir, cross_module, module_prefix).is_some() {
             super::ns_populate::declare_guard(llmod, module_prefix);
         }
         let init_name = if browser_eval {
@@ -124,8 +149,8 @@ pub(super) fn compile_module_init(
                 if let Some(check) = &folded_owners {
                     blk.call_void(check, &[]);
                 }
-                blk.store(I8, "1", &format!("@{}", done_global));
                 if browser_eval {
+                    blk.store(I8, "1", &format!("@{}", done_global));
                     // Browser V2 evaluation returns the script completion value
                     // to the native host, which owns the exception boundary; the
                     // dependency and body calls therefore stay direct instead of
@@ -146,17 +171,7 @@ pub(super) fn compile_module_init(
                     blk.store(I8, "2", &format!("@{}", done_global));
                     blk.ret(DOUBLE, &completion);
                 } else {
-                    // The registry owns failed evaluation records. On a throw the
-                    // runtime clears this existing reentry guard before propagating it,
-                    // so the next call replays the failure instead of returning early.
-                    let evaluate_addr = format!("ptrtoint (ptr @{} to i64)", evaluate_name);
-                    let guard_addr = format!("ptrtoint (ptr @{} to i64)", done_global);
-                    blk.call_void(
-                        "js_run_module_init_guarded",
-                        &[(I64, &evaluate_addr), (I64, &guard_addr)],
-                    );
-                    blk.store(I8, "2", &format!("@{}", done_global));
-                    blk.ret_void();
+                    emit_guarded_evaluation(blk, module_prefix, &evaluate_name);
                 }
             }
         }
@@ -169,6 +184,10 @@ pub(super) fn compile_module_init(
             {
                 let blk = evaluate_fn.block_mut(0).unwrap();
                 emit_module_eval_prologue(blk, module_prefix);
+                if super::ns_populate::before_evaluation(cross_module) {
+                    let build = super::ns_populate::builder(hir, cross_module, module_prefix);
+                    blk.call_void(&build.expect("a namespace built ahead has a builder"), &[]);
+                }
                 // Trigger init of static-dep + re-export source modules
                 // before the body runs. Each `<dep>__init` is itself
                 // wrapped by the same guard pattern, so this short-
@@ -243,7 +262,7 @@ pub(super) fn compile_module_init(
     if let Some(flag) = &cteval_attach {
         llmod.add_weak_global(flag, I8, "0");
     }
-    let ic_base = llmod.ic_counter;
+    let birth_table_base = llmod.birth_table_counter;
     let buffer_alias_scopes = llmod.buffer_alias_scope_allocator();
     // A browser V2 body returns its script completion value to the host.
     let body_return = if cross_module.program_has_tla || browser_eval {
@@ -264,6 +283,12 @@ pub(super) fn compile_module_init(
     // Keep the body symbol available to the legacy direct-body worker path.
     // Worker programs use the guarded wrapper, whose state is per thread.
     init_fn.linkage = "external".to_string();
+    if main_only_body {
+        // Inlined into `main` the body would have no frame of its own, and it
+        // runs on the main thread only.
+        init_fn.no_inline = true;
+        init_fn.set_thread_guards(None);
+    }
     if is_dylib && !is_entry {
         init_fn.add_pre_return_void_call("js_typed_feedback_maybe_dump_trace");
     }
@@ -272,6 +297,8 @@ pub(super) fn compile_module_init(
         let blk = init_fn.block_mut(0).unwrap();
         if write_barriers_enabled() {
             blk.call_void("js_gc_write_barriers_emitted", &[(I32, "1")]);
+        } else {
+            blk.call_void("js_gc_write_barriers_omitted", &[]);
         }
         // Each non-entry module runs its own string pool init at
         // the start of its module init function. The entry main
@@ -319,21 +346,23 @@ pub(super) fn compile_module_init(
     let init_native_facts = crate::collectors::collect_native_region_fact_graph(
         &hir.init,
         &[],
-        &flat_const_ids,
-        &clamp_fn_ids,
-        &cross_module.clamp3_functions,
-        &init_boxed_vars,
-        module_globals,
-        // Module scope IS this body — see the `main` fact graph above (#6369).
-        &HashMap::new(),
-        classes,
-        &cross_module.compile_time_constants,
-        &cross_module.module_dispatch,
-        // #9363: module-scope views need their construction proofs here
-        // too — passing an empty map kept top-level accumulator loops on
-        // the rooted/guarded path while in-function ones were clean.
-        &cross_module.module_global_proven_types,
-        crate::codegen::facts_int32_locals::none(),
+        RegionFactInputs {
+            flat_const_ids: &flat_const_ids,
+            clamp_fn_ids: &clamp_fn_ids,
+            arg_dependent_clamp_fn_ids: &cross_module.clamp3_functions,
+            boxed_vars: &init_boxed_vars,
+            module_globals,
+            // Module scope IS this body — see the `main` fact graph above (#6369).
+            binding_types: &HashMap::new(),
+            classes,
+            compile_time_constants: &cross_module.compile_time_constants,
+            module_dispatch: &cross_module.module_dispatch,
+            // #9363: module-scope views need their construction proofs here
+            // too — passing an empty map kept top-level accumulator loops on
+            // the rooted/guarded path while in-function ones were clean.
+            module_global_proven_types: &cross_module.module_global_proven_types,
+            proven_int32: crate::codegen::facts_int32_locals::none(),
+        },
     );
     // #9363: the same redundant-shadow-slot pruning `codegen/function.rs`
     // does, which module init never got. The shadow map is built above
@@ -394,7 +423,7 @@ pub(super) fn compile_module_init(
         for_in: Default::default(),
         numeric_order_functions: cross_module.numeric_order_functions,
         numeric_order_closures: cross_module.numeric_order_closures,
-        numeric_order_ready: Default::default(),
+        initialized_lets: Default::default(),
         program_has_worker: cross_module.program_has_worker,
         program_has_tla: cross_module.program_has_tla,
         program_may_register_loader_hooks: cross_module.program_may_register_loader_hooks,
@@ -468,7 +497,7 @@ pub(super) fn compile_module_init(
         inline_ctor_return: Vec::new(),
         recv_run: None,
         recv_run_store_member: false,
-        fn_ctor_run: None,
+        this_run: Default::default(),
         new_target_stack: Vec::new(),
         class_stack: Vec::new(),
         in_static_member: false,
@@ -482,9 +511,10 @@ pub(super) fn compile_module_init(
         import_function_node_submodule: &cross_module.import_function_node_submodule,
         namespace_node_submodules: &cross_module.namespace_node_submodules,
         namespace_v8_specifiers: &cross_module.namespace_v8_specifiers,
-        closure_captures: HashMap::new(),
+        closure_captures: Default::default(),
         current_closure_ptr: None,
         current_closure_slot: None,
+        step_cells: None,
         enums,
         is_async_fn: false,
         // #9423: an ESM is strict code (ES2024 SS11.2.2) and so is a Script
@@ -518,11 +548,13 @@ pub(super) fn compile_module_init(
         loop_pushed_arrays: &cross_module.loop_pushed_arrays,
         pushed_array_birth: 0,
         non_escaping_read_of: None,
+        non_escaping_import: None,
         closure_rest_params,
         local_closure_func_ids: HashMap::new(),
-        guard_free_closure_bindings: std::collections::HashSet::new(),
+        immutable_closure_bindings: None,
         local_closure_param_counts: HashMap::new(),
         resolved_plain_callback_targets: HashMap::new(),
+        entry_callee_slots: HashMap::new(),
         resolved_versioned_loop_callback_targets: HashMap::new(),
         trusted_box_captures: false,
         fixed_generator_state: false,
@@ -572,6 +604,7 @@ pub(super) fn compile_module_init(
         pending_helpers: Vec::new(),
         array_record_length_local: None,
         array_stack_records: Default::default(),
+        collection_loop: None,
         integer_locals: init_native_facts.integer_locals(),
         int_valued_i64_locals: init_native_facts.int_valued_i64_locals(),
         not_bigint_locals: init_native_facts.not_bigint_locals(),
@@ -616,6 +649,7 @@ pub(super) fn compile_module_init(
         nopoll_private: None,
         nopoll_resumed_init: None,
         ta_held: Default::default(),
+        ta_resolves: Default::default(),
         ta_hold_regions: Vec::new(),
         ta_int_cmp_off: false,
         nopoll_live: Default::default(),
@@ -722,16 +756,20 @@ pub(super) fn compile_module_init(
         nonnegative_index_methods: &cross_module.nonnegative_index_methods,
         trusted_array_param_handles: HashMap::new(),
         versioned_indexed_loop_facts: Vec::new(),
+        in_rare_loop_copy: false,
         stable_packed_loop_facts: Vec::new(),
         pshape_tower_routable: &cross_module.pshape_tower_routable,
         proven_this: None,
         guarded_this_class: None,
         proven_shape_params: std::collections::HashMap::new(),
         typed_i32_methods: &cross_module.typed_i32_methods,
+        typed_f64_receiver_methods: &cross_module.typed_f64_receiver_methods,
         typed_i1_methods: &cross_module.typed_i1_methods,
         typed_string_methods: &cross_module.typed_string_methods,
         typed_i1_method_param_reps: &cross_module.typed_i1_method_param_reps,
         typed_f64_closures: &cross_module.typed_f64_closures,
+        env_free_closures: &cross_module.env_free_closures,
+        closure_object_unread: false,
         closure_signatures: &cross_module.closure_signatures,
         typed_i32_closures: &cross_module.typed_i32_closures,
         typed_i1_closures: &cross_module.typed_i1_closures,
@@ -739,7 +777,7 @@ pub(super) fn compile_module_init(
         typed_string_closures: &cross_module.typed_string_closures,
         typed_closure_capture_reps: &cross_module.typed_closure_capture_reps,
         was_unrolled: hir.init_was_unrolled,
-        ic_site_counter: ic_base,
+        birth_table_counter: birth_table_base,
         ic_globals: Vec::new(),
         born_let: None,
         typed_parse_rodata: Vec::new(),
@@ -763,6 +801,7 @@ pub(super) fn compile_module_init(
         int_range_facts: Vec::new(),
         next_loop_proof_scope_id: 0,
         nonnegative_integer_locals: HashSet::new(),
+        nonnegative_integer_starts: HashSet::new(),
         elided_arguments: HashMap::new(),
         native_rep_records: Vec::new(),
         known_noalias_buffer_locals: init_native_facts.known_noalias_buffer_locals(),
@@ -770,13 +809,6 @@ pub(super) fn compile_module_init(
         late_exposed_buffer_locals: init_native_facts.late_exposed_buffer_locals(),
         buffer_alias_scopes,
     };
-    // Register every module-level global's ADDRESS as a GC root —
-    // same reason as the entry-module branch above (issue #36). For
-    // non-entry modules the registration runs inside their __init
-    // function, which the entry main calls in topological order
-    // right after js_gc_init, so by the time any user code executes
-    // every module's globals are already GC-rooted.
-    register_module_globals_as_gc_roots(&mut ctx, module_globals);
     // Issue #894: split into early/late around top-level lowering so a
     // computed-Symbol-key static field whose key/init reference
     // top-level module lets (e.g. effect's `make()` factory:
@@ -839,7 +871,9 @@ pub(super) fn compile_module_init(
     // See the same reasoning in the entry emitter: a module that
     // namespace-imports itself must have its namespace populated before its
     // own body runs.
+    let built_ahead = super::ns_populate::before_evaluation(cross_module);
     let self_namespace_populated = cross_module.namespace_self_import
+        && !built_ahead
         && (!cross_module.namespace_entries.is_empty() || cross_module.is_dynamic_import_target)
         && !ctx.block().is_terminated();
     super::ns_populate::define(
@@ -850,12 +884,10 @@ pub(super) fn compile_module_init(
         module_prefix,
         permanent_image,
     );
-    let ns_standalone = super::ns_populate::standalone(hir, cross_module);
-    let populate = |ctx: &mut FnCtx<'_>| match ns_standalone {
-        true => ctx
-            .block()
-            .call_void(&format!("{module_prefix}__ns_populate"), &[]),
-        false => emit_namespace_populator(
+    let ns_builder = super::ns_populate::builder(hir, cross_module, module_prefix);
+    let populate = |ctx: &mut FnCtx<'_>| match &ns_builder {
+        Some(build) => ctx.block().call_void(build, &[]),
+        None => emit_namespace_populator(
             ctx,
             &cross_module.namespace_entries,
             namespace_key_globals,
@@ -878,6 +910,7 @@ pub(super) fn compile_module_init(
         (attached, attached_label)
     });
     crate::expr::agent_ptr::begin_activation(&mut ctx);
+    let _once = crate::verify_facts::run_once(ctx.func);
     stmt::lower_top_level_stmts(&mut ctx, &hir.init)
         .with_context(|| format!("lowering init statements of module '{}'", hir.name))?;
     debug_assert_eq!(
@@ -885,9 +918,6 @@ pub(super) fn compile_module_init(
         "a checked loop copy was left open"
     );
     crate::expr::agent_ptr::finish_activation(&mut ctx);
-    if hir.async_init_function.is_none() {
-        init_static_fields_late(&mut ctx, hir)?;
-    }
     if let Some((attached, label)) = attached {
         if !ctx.block().is_terminated() {
             ctx.block().br(&label);
@@ -909,6 +939,7 @@ pub(super) fn compile_module_init(
     // → an empty NaN-boxed object → stored into `@__perry_ns_<prefix>`,
     // satisfying the consumer-side extern reference.
     if !self_namespace_populated
+        && !built_ahead
         && (!cross_module.namespace_entries.is_empty() || cross_module.is_dynamic_import_target)
         && !ctx.block().is_terminated()
     {
@@ -933,13 +964,13 @@ pub(super) fn compile_module_init(
     }
     let ic_globals = std::mem::take(&mut ctx.ic_globals);
     let typed_parse_rodata = std::mem::take(&mut ctx.typed_parse_rodata);
-    let ic_end = ctx.ic_site_counter;
+    let birth_table_end = ctx.birth_table_counter;
     let pending = std::mem::take(&mut ctx.pending_declares);
     let helpers = std::mem::take(&mut ctx.pending_helpers);
     let buffer_alias_scopes = std::mem::take(&mut ctx.buffer_alias_scopes);
     let native_rep_records = std::mem::take(&mut ctx.native_rep_records);
     drop(ctx);
-    llmod.ic_counter = ic_end;
+    llmod.birth_table_counter = birth_table_end;
     llmod.commit_buffer_alias_scopes(buffer_alias_scopes);
     llmod.publish_native_rep_records(native_rep_records);
     for helper in helpers {
@@ -954,20 +985,42 @@ pub(super) fn compile_module_init(
     // A dylib's top-level plugin exports live in its entry module, and the
     // three symbols must be defined exactly once per shared library.
     for ic_name in &ic_globals {
-        llmod.add_raw_global(crate::expr::inline_cache_global_definition(ic_name));
+        llmod.add_site_global(crate::expr::inline_cache_global_definition(ic_name));
     }
     for raw in &typed_parse_rodata {
-        llmod.add_raw_global(raw.clone());
+        llmod.add_site_global(raw.clone());
     }
     Ok(())
+}
+
+/// Evaluates a module that has not started, as `evaluate_name` does it, and
+/// returns. The registry owns failed evaluation records. On a throw the runtime
+/// clears the guard before propagating it, so the next call of `<prefix>__init`
+/// replays the failure instead of returning early.
+pub(super) fn emit_guarded_evaluation(
+    blk: &mut crate::block::LlBlock,
+    module_prefix: &str,
+    evaluate_name: &str,
+) {
+    let guard = format!("@__perry_init_done_{module_prefix}");
+    blk.store(I8, "1", &guard);
+    blk.call_void(
+        "js_run_module_init_guarded",
+        &[
+            (I64, &format!("ptrtoint (ptr @{evaluate_name} to i64)")),
+            (I64, &format!("ptrtoint (ptr {guard} to i64)")),
+        ],
+    );
+    blk.store(I8, "2", &guard);
+    blk.ret_void();
 }
 
 /// Work that precedes dependency evaluation in a module's evaluate step,
 /// shared by the guarded evaluate record and the browser V2 eval entry.
 fn emit_module_eval_prologue(blk: &mut crate::block::LlBlock, module_prefix: &str) {
     // Cyclic dependencies may call our hoisted functions before
-    // our body. Prepare literal infrastructure without evaluating
-    // declared classes or any user statement ahead of dependencies.
+    // our body. Prepare the module's literals, class records and roots
+    // without evaluating any user statement ahead of dependencies.
     let prepare_addr = format!(
         "ptrtoint (ptr @__perry_prepare_literals_{} to i64)",
         module_prefix

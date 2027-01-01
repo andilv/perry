@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
 
 use super::{CompilationContext, GeneratedAssetModule};
@@ -331,17 +331,19 @@ export async function ui() {
         .unwrap();
 
         let mut visited = HashSet::new();
-        let mut next_class_id: perry_hir::ClassId = 1;
+        let class_ids = perry_hir::ClassIds::sequential(1);
         let progress = VerboseProgress::new(OutputFormat::Json, 0);
         super::super::collect_modules(
             &entry,
             &mut ctx,
             &mut visited,
-            OutputFormat::Json,
-            None,
-            &mut next_class_id,
-            false,
-            &progress,
+            crate::commands::compile::collect_modules::WalkMode {
+                format: OutputFormat::Json,
+                target: None,
+                class_ids: &class_ids,
+                skip_transforms: false,
+                progress: &progress,
+            },
             None,
         )
         .unwrap();

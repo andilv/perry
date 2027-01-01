@@ -28,15 +28,15 @@ fn inactive_is_the_complement_of_reach_for_classified_bodies() {
     assert!(!pf.body_reach.inactive(&ident(live)), "live runs");
     // A new or unknown identity is active, never inactive.
     assert!(!pf.body_reach.inactive(&ident(9_999)));
-    assert!(!pf
-        .body_reach
-        .inactive(&("other.ts".to_string(), dead, String::new())));
+    assert!(
+        !pf.body_reach
+            .inactive(&("other.ts".to_string(), dead, String::new()))
+    );
 }
 
 #[test]
 fn an_incomplete_reach_marks_nothing_inactive() {
     // A zero wall-clock budget interrupts this graph before it can classify bodies.
-    // (The points-to bound switches to the finite fallback instead.)
     let big = format!(
         "{SRC}function f(x: any) {{ return x.k; }} {}",
         "console.log(f({k: 1}));".repeat(256)
@@ -163,11 +163,7 @@ fn numeric_and_named_redefinitions_keep_the_getter_reachable() {
         ("define-redefined", fixture!("define-redefined.ts"), 45),
         ("for-in", fixture!("for-in.ts"), 46),
         ("reflect-get", fixture!("reflect-get.ts"), 47),
-        (
-            "arguments-original",
-            fixture!("test_arguments_original.cjs"),
-            42,
-        ),
+        ("arguments-original", fixture!("arguments-original.cjs"), 42),
     ] {
         // mark is reachable exactly when the final getter's body is.
         let body = format!("return {value};");
@@ -635,4 +631,19 @@ console.log(\"ok\");\n";
         "Base runs\n{}",
         pf.dump_text()
     );
+}
+
+/// `P.resolve(3)` constructs a `P`. Its class has no instance field, so the
+/// construction runs no initializer body and the walk skips it: that is no
+/// claim that the body never runs.
+#[test]
+fn an_empty_field_initializer_is_not_called_inactive() {
+    let id = |c: &str| ("t.ts".to_string(), u32::MAX, format!("t.ts:{c}::<fields>"));
+    let pf = facts(
+        "class P extends Promise<any> { z() { return 1; } } const p: any = (P as any).resolve(3); console.log(p.z());\n\
+         class D { x: any = 1; } function dead() { return new D(); }\n",
+    );
+    assert!(pf.body_reach.complete);
+    assert!(!pf.body_reach.inactive(&id("P")));
+    assert!(pf.body_reach.inactive(&id("D")), "{:?}", pf.body_reach.seen);
 }

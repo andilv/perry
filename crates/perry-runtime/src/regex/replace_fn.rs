@@ -2,7 +2,7 @@ use super::*;
 // `js_nanbox_string` is re-exported from the parent only when the regex engine
 // is on (it's part of the gated engine `use` cluster). The string-replacement
 // helpers below are always compiled, so import it directly here.
-use crate::string::wtf8::{match_positions, Wtf8Str};
+use crate::string::wtf8::{Wtf8Str, match_positions};
 use crate::value::js_nanbox_string;
 
 pub(super) unsafe fn call_replace_callback(callback: f64, args: &[f64]) -> Vec<u8> {
@@ -467,7 +467,7 @@ fn replacement_is_callable(value: f64) -> bool {
 /// re-read, so two receivers compose by NESTING: the inner call runs `coerce`
 /// and re-reads `b`, the outer then re-reads `a`. Neither pre-call address is
 /// ever bound, which is the property `across_*` exists to provide (#7341) and
-/// the one `scripts/raw_handle_debt.py` counts. `path::value_args`'
+/// the one `scripts/check/raw_handle_debt.py` counts. `path::value_args`'
 /// `with_two_headers` uses the same nesting for the same reason.
 ///
 /// Both receivers are rooted BEFORE `coerce` runs, so a collection inside it
@@ -545,16 +545,10 @@ pub extern "C" fn js_string_replace_all_string_dyn(
 /// `None` when the value isn't a RegExp.
 #[cfg(feature = "regex-engine")]
 fn needle_regex_ptr(needle: f64) -> Option<*const crate::regex::RegExpHeader> {
-    let bits = needle.to_bits();
-    let top16 = bits >> 48;
-    let addr = if top16 == 0x7FFD {
-        (bits & crate::value::POINTER_MASK) as usize
-    } else if top16 == 0 {
-        // Module-level slots store heap pointers as raw I64 bits.
-        bits as usize
-    } else {
+    let addr = crate::value::addr_class::object_ref_addr(needle);
+    if addr == 0 {
         return None;
-    };
+    }
     if crate::regex::regexp_data_of(crate::value::js_nanbox_pointer((addr as *const u8) as i64))
         .is_some()
     {

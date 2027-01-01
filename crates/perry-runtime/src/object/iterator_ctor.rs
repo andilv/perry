@@ -2,8 +2,8 @@
 //! `prototype` is the realm's existing `%IteratorPrototype%` — the object every
 //! built-in iterator family already inherits from — never a second object.
 
-use super::iterator_prototypes::{ensure_iterator_prototypes, ITERATOR_PROTOTYPE_PTR};
 use super::ObjectHeader;
+use super::iterator_prototypes::{ITERATOR_PROTOTYPE_PTR, ensure_iterator_prototypes};
 use crate::closure::{ClosureHeader, JsThis};
 use crate::value::JSValue;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -209,7 +209,7 @@ fn set_ignoring_prototype(this: JsThis, key: f64, value: f64) -> f64 {
             "Iterator.prototype setter called on non-object",
         );
     }
-    if jv.as_pointer::<ObjectHeader>() as *mut ObjectHeader == iterator_prototype_object() {
+    if std::ptr::eq(jv.as_pointer::<ObjectHeader>(), iterator_prototype_object()) {
         return super::property_ops::throw_type_error(
             "Cannot assign to read only property of Iterator.prototype",
         );

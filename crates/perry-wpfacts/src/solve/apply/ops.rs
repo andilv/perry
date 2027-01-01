@@ -50,7 +50,7 @@ impl Model {
                             && nd.prim & prim::NUM != 0
                             && nd.prim & !(prim::NUM | prim::STR) == 0
                         {
-                            nd.range
+                            nd.range()
                         } else {
                             m.range_input(x)
                         }
@@ -132,17 +132,8 @@ impl Model {
                     0
                 };
                 let objs = prim::NUM | big;
-                // A described parameter's marker is no value (DECISIONS 74);
-                // an argument marker is none while it stands for such
-                // markers alone, and adds the kinds if it leaves (75).
-                if toks.iter().any(|&t| !self.beside_values(t)) {
+                if !toks.is_empty() {
                     out |= objs;
-                } else {
-                    for &t in toks {
-                        if self.beside_markers.contains(&t) {
-                            self.beside_arith.entry(t).or_default().push((dst, objs));
-                        }
-                    }
                 }
                 if prim & prim::BIGINT != 0 {
                     out |= big;
@@ -201,18 +192,42 @@ impl Model {
                 // 15 uses the builtin tag for a @@toStringTag that is not
                 // a String. The read gives `undefined` beside the inherited
                 // member while the own key is not surely present.
+                // Rule R-KEY-OBJECT (`OBJKEY_PROBE`): hint string calls
+                // `toString` first; only a `toString` that may be no
+                // function lets `valueOf` run (7.1.1.1 step 3), which is
+                // probed from then on (`objkey_probe_value_of`).
+                let for_key = key & crate::model::OBJKEY_PROBE != 0;
+                let key = key & !crate::model::OBJKEY_PROBE;
+                if for_key && key == 1 && prim != 0 {
+                    self.objkey_probe_value_of(t);
+                }
                 let prim_ok = match key {
                     0 => prim::UNDEF | prim::NULL,
                     3 => !prim::STR,
                     _ => !0,
                 };
-                let name = if key == 1 { "toString" } else { "valueOf" };
+                let own = key == crate::model::OWN_TO_STRING_PROBE;
+                let name = if key == 1 || own {
+                    "toString"
+                } else {
+                    "valueOf"
+                };
+                // Rule R-DEFKEY-CONV: a function that is not relinked
+                // inherits its `toString` from %Function.prototype%
+                // (20.2.3.5), a member the lock keeps (perry-abi lock.rs:
+                // neither replaced nor deleted). The chain read also gives
+                // %Object.prototype.toString%, which that member shadows; the
+                // function's own `toString` is probed beside it.
+                let func = (key == 1 || own) && matches!(self.toks[t as usize], TokKind::Func(..));
                 let ok = prim & !prim_ok == 0
-                    && toks
-                        .iter()
-                        .all(|&f| (key == 1 || key == 2) && self.object_proto_native(f, name));
-                if !ok {
-                    self.objtag_widen(t);
+                    && toks.iter().all(|&f| {
+                        (key == 1 || key == 2) && self.object_proto_native(f, name)
+                            || func && self.proto_native(f, "Function", name)
+                    });
+                match (ok, for_key) {
+                    (true, _) => {}
+                    (false, true) => self.objkey_widen(t),
+                    (false, false) => self.objtag_widen(t),
                 }
             }
             Cons::CaseMap { dst, upper } => {
@@ -227,7 +242,7 @@ impl Model {
     /// both operands, and a TypeError when one is a BigInt and the other a
     /// Number. `other` (a binary operator's other operand) may be a BigInt
     /// after ToNumeric when it holds a BigInt or any value whose
-    /// ToPrimitive may return one (an object, ⊤, a marker); `NO_NODE` (a
+    /// ToPrimitive may return one (an object, ⊤); `NO_NODE` (a
     /// unary operator) puts no condition.
     pub(in crate::solve) fn may_be_bigint(&self, other: NodeId) -> bool {
         if other == NO_NODE {

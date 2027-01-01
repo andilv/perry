@@ -1,11 +1,11 @@
 //! Shared byte-cell admission, representation, numeric coercion and views.
 use crate::typedarray::{
-    TypedArrayHeader, CLASS_ID_BIGINT64_ARRAY, CLASS_ID_BIGUINT64_ARRAY, CLASS_ID_FLOAT16_ARRAY,
-    CLASS_ID_FLOAT32_ARRAY, CLASS_ID_FLOAT64_ARRAY, CLASS_ID_INT16_ARRAY, CLASS_ID_INT32_ARRAY,
-    CLASS_ID_INT8_ARRAY, CLASS_ID_UINT16_ARRAY, CLASS_ID_UINT32_ARRAY, CLASS_ID_UINT8_ARRAY,
-    CLASS_ID_UINT8_CLAMPED_ARRAY, KIND_BIGINT64, KIND_BIGUINT64, KIND_FLOAT16, KIND_FLOAT32,
-    KIND_FLOAT64, KIND_INT16, KIND_INT32, KIND_INT8, KIND_UINT16, KIND_UINT32, KIND_UINT8,
-    KIND_UINT8_CLAMPED,
+    CLASS_ID_BIGINT64_ARRAY, CLASS_ID_BIGUINT64_ARRAY, CLASS_ID_FLOAT16_ARRAY,
+    CLASS_ID_FLOAT32_ARRAY, CLASS_ID_FLOAT64_ARRAY, CLASS_ID_INT8_ARRAY, CLASS_ID_INT16_ARRAY,
+    CLASS_ID_INT32_ARRAY, CLASS_ID_UINT8_ARRAY, CLASS_ID_UINT8_CLAMPED_ARRAY,
+    CLASS_ID_UINT16_ARRAY, CLASS_ID_UINT32_ARRAY, KIND_BIGINT64, KIND_BIGUINT64, KIND_FLOAT16,
+    KIND_FLOAT32, KIND_FLOAT64, KIND_INT8, KIND_INT16, KIND_INT32, KIND_UINT8, KIND_UINT8_CLAMPED,
+    KIND_UINT16, KIND_UINT32, TypedArrayHeader,
 };
 use crate::typedarray_half::{f16_bits_to_f64, f64_to_f16_bits};
 use std::ptr;
@@ -255,12 +255,7 @@ pub(crate) fn typed_array_has_shared_backing(ptr: *const TypedArrayHeader) -> bo
 
 #[inline]
 pub(crate) fn strip_nanbox(p: u64) -> usize {
-    let top16 = p >> 48;
-    if top16 >= 0x7FF8 {
-        (p & 0x0000_FFFF_FFFF_FFFF) as usize
-    } else {
-        p as usize
-    }
+    crate::value::addr_class::word_payload_addr(p)
 }
 
 #[inline]
@@ -306,10 +301,9 @@ pub fn clean_ta_ptr(ptr: *const TypedArrayHeader) -> *const TypedArrayHeader {
 /// POINTER-tagged, which is what `js_is_symbol` separates.
 ///
 /// The registry is the authority for "is a typed array", the same gate
-/// `js_typed_array_read_int32` and `strict_typed_array_from_raw` already
-/// use. A `GC_TYPE_TYPED_ARRAY` / `GC_TYPE_NATIVE_TYPED_VIEW` header still
-/// wins on a registry miss, so a lookup failure can only cost the diversion,
-/// never the element read.
+/// `strict_typed_array_from_raw` uses. A `GC_TYPE_TYPED_ARRAY` /
+/// `GC_TYPE_NATIVE_TYPED_VIEW` header still wins on a registry miss, so a
+/// lookup failure can only cost the diversion, never the element read.
 pub(crate) fn classify_element_read_receiver(raw: u64) -> ElementReadReceiver {
     // No hand-rolled address floor: every probe below is either a side-table
     // lookup (safe for any bit pattern) or `try_read_gc_header`, which
@@ -411,50 +405,6 @@ pub(crate) fn owning_u32_addr(receiver: f64) -> usize {
 #[inline]
 pub(crate) fn data_ptr_mut(ta: *mut TypedArrayHeader) -> *mut u8 {
     data_ptr(ta) as *mut u8
-}
-
-/// Return the byte view for a registered typed array.
-///
-/// Native arena views do not store their bytes after `TypedArrayHeader`; this
-/// helper routes through `data_ptr`, which validates disposed native views and
-/// returns the external backing pointer.
-pub unsafe fn typed_array_bytes<'a>(ta: *const TypedArrayHeader) -> Option<&'a [u8]> {
-    let ta = typed_array_for_byte_helper(ta)? as *const TypedArrayHeader;
-    let data = data_ptr(ta);
-    let len = (crate::typedarray::element_length(ta) as usize).saturating_mul(
-        crate::typedarray::elem_size_for_kind(crate::typedarray::element_kind(ta)) as usize,
-    );
-    if len == 0 {
-        return Some(std::slice::from_raw_parts(
-            ptr::NonNull::<u8>::dangling().as_ptr(),
-            0,
-        ));
-    }
-    if data.is_null() {
-        return None;
-    }
-    Some(std::slice::from_raw_parts(data, len))
-}
-
-/// Return the mutable byte view for a registered typed array.
-///
-/// See [`typed_array_bytes`] for the native-view layout invariant.
-pub unsafe fn typed_array_bytes_mut<'a>(ta: *mut TypedArrayHeader) -> Option<&'a mut [u8]> {
-    let ta = typed_array_for_byte_helper(ta as *const TypedArrayHeader)?;
-    let data = data_ptr_mut(ta);
-    let len = (crate::typedarray::element_length(ta) as usize).saturating_mul(
-        crate::typedarray::elem_size_for_kind(crate::typedarray::element_kind(ta)) as usize,
-    );
-    if len == 0 {
-        return Some(std::slice::from_raw_parts_mut(
-            ptr::NonNull::<u8>::dangling().as_ptr(),
-            0,
-        ));
-    }
-    if data.is_null() {
-        return None;
-    }
-    Some(std::slice::from_raw_parts_mut(data, len))
 }
 
 pub fn typed_array_to_array_buffer(
@@ -624,7 +574,7 @@ pub(crate) fn jsvalue_to_f64(v: f64) -> f64 {
     // Strings (heap or inline SSO, #11519): the shared StringToNumber, so
     // `"0x10"` is 16, `"inf"` is NaN and `"  "` is 0 as in every other
     // ToNumber (Rust's float parser disagrees on all three).
-    if top16 == 0x7FFF || top16 == 0x7FF9 {
+    if crate::value::is_string_bits(bits) {
         return crate::builtins::js_number_coerce(v);
     }
     // POINTER_TAG object (Symbols already threw above; BigInt handled above):
@@ -675,12 +625,9 @@ pub(crate) fn to_uint8_clamp(value: f64) -> u8 {
     } else {
         let f = value.floor();
         let frac = value - f;
-        let rounded = if frac > 0.5 {
-            f + 1.0
-        } else if frac < 0.5 {
+        // Half rounds to even.
+        let rounded = if frac < 0.5 || (frac == 0.5 && f % 2.0 == 0.0) {
             f
-        } else if f % 2.0 == 0.0 {
-            f // round half to even
         } else {
             f + 1.0
         };
@@ -691,11 +638,13 @@ pub(crate) fn to_uint8_clamp(value: f64) -> u8 {
 /// Extract the low 64 bits to write into a `BigInt64`/`BigUint64` slot. The
 /// element-set path hands us an already-`ToBigInt`-coerced, NaN-boxed BigInt
 /// (so reads round-trip the raw bits); internal `load_at`→`store_at` copies do
-/// the same. The value must not be a bare Number: a positive one would truncate through
-/// `as i64`, but a negative one has tag-range top bits and would be read as a pointer.
+/// the same. A bare Number truncates through `as i64`; its bits are never a pointer.
 pub(crate) fn bigint_slot_bits(value: f64) -> u64 {
     let bits = value.to_bits();
-    if (bits >> 48) >= 0x7FF8 {
+    if matches!(
+        bits & crate::value::TAG_MASK,
+        crate::value::BIGINT_TAG | crate::value::POINTER_TAG
+    ) {
         let ptr = (bits & 0x0000_FFFF_FFFF_FFFF) as *const crate::bigint::BigIntHeader;
         let cleaned = crate::bigint::clean_bigint_ptr(ptr);
         if cleaned.is_null() {

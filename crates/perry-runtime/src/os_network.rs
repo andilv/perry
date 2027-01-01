@@ -19,10 +19,12 @@ struct OsNetworkAddress {
     scopeid: Option<u32>,
 }
 
+#[cfg(any(unix, test))]
 fn prefix_len_ipv4(netmask: Ipv4Addr) -> u32 {
     u32::from(netmask).count_ones()
 }
 
+#[cfg(any(unix, test))]
 fn prefix_len_ipv6(netmask: Ipv6Addr) -> u32 {
     netmask.octets().iter().map(|byte| byte.count_ones()).sum()
 }
@@ -320,8 +322,8 @@ unsafe fn collect_windows_adapters(
 fn collect_network_interfaces() -> HashMap<String, Vec<OsNetworkAddress>> {
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
     };
     use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 

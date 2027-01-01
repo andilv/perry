@@ -1,5 +1,5 @@
 //! Ordered execution-prefix evidence, streamed through native storage.
-use super::{read_ir, top_init, State};
+use super::{State, read_ir, top_init};
 use std::fmt::Write as _;
 
 pub(super) struct Record {
@@ -248,9 +248,11 @@ pub(super) fn changed_word(st: &mut State, word: usize, pc: usize) {
     }
     let external = st.globals.contains(word as u64)
         || (st.realm.0 <= word && word < st.realm.1)
+        // Between the cells lie the headers of pages and regions, which the
+        // allocator writes: no program word.
         || st
             .cells
-            .object_start(word)
+            .holder(word)
             .and_then(|h| st.cells.born_by.get(h as u64))
             .is_some_and(|(owner, _)| owner as usize != id);
     if external {
@@ -523,10 +525,12 @@ impl Value for *mut crate::ArrayHeader {
             if i != 0 {
                 out.push(',');
             }
-            if value >> 48 == 0x7fff {
-                let ptr = (value & 0x0000_ffff_ffff_ffff) as *mut crate::StringHeader;
-                out.push_str(&ptr.input_value());
-            } else {
+            if crate::string::with_string_bytes(f64::from_bits(value), |bytes| {
+                out.push_str("string:");
+                out.push_str(&hex(bytes));
+            })
+            .is_none()
+            {
                 let _ = write!(out, "bits:{value:016x}");
             }
         }

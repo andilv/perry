@@ -25,6 +25,17 @@ pub(crate) fn ebadf_os_error() -> std::io::Error {
     }
 }
 
+/// An OS "invalid argument" error: on Windows `libc::EINVAL` (22) is
+/// `ERROR_BAD_COMMAND`, which libuv translates to `EIO`.
+pub(crate) fn einval_os_error() -> std::io::Error {
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    std::io::Error::from_raw_os_error(if cfg!(windows) {
+        ERROR_INVALID_PARAMETER
+    } else {
+        libc::EINVAL
+    })
+}
+
 /// A failed file read (`readFile`, a read stream): the OS error plus the
 /// syscall Node reports it under. Node opens before it reads, so a missing file
 /// fails the `open` and names the path, while a directory opens fine and fails
@@ -67,7 +78,6 @@ impl FsReadFailure {
     /// A read failure carries the opened path as Rust-owned metadata, so an
     /// async error never decodes a possibly moved JS input after allocation.
     /// Sync reads and numeric descriptors keep a pathless read diagnostic.
-
     pub(crate) unsafe fn async_core_error(&self) -> crate::error::CoreError {
         match self.path.as_ref().or(self.read_path.as_ref()) {
             Some(path) => fs_error(&self.err, self.syscall, path),
@@ -96,6 +106,8 @@ pub(crate) unsafe fn fs_callback_read_error(path_value: f64, syscall: &'static s
     let path = decode_path_value(path_value)?;
     match fs::metadata(&path) {
         Ok(_) => None,
+        #[cfg(windows)]
+        Err(err) if super::stats::is_null_device_path(&path, &err) => None,
         Err(err) => Some(build_fs_error_value(&err, syscall, &path)),
     }
 }
@@ -108,6 +120,8 @@ pub(crate) unsafe fn fs_callback_lstat_error(
     let path = decode_path_value(path_value)?;
     match fs::symlink_metadata(&path) {
         Ok(_) => None,
+        #[cfg(windows)]
+        Err(err) if super::stats::is_null_device_path(&path, &err) => None,
         Err(err) => Some(build_fs_error_value(&err, syscall, &path)),
     }
 }
@@ -135,14 +149,18 @@ pub(crate) unsafe fn fs_callback_write_parent_error(
     }
 }
 
-#[cfg(test)]
+pub(crate) use crate::io_error::{
+    build_fs_error_value, build_fs_error_value_no_path, build_fs_error_value_with_dest, fs_error,
+    fs_error_no_path, fs_error_with_dest,
+};
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::io_error::fs_error_description;
 
     /// #10451: an fs error message carries libuv's description of the errno,
     /// as Node's does, not Rust's "No such file or directory (os error 2)".
-    #[cfg(unix)]
     #[test]
     fn fs_error_description_uses_libuv_text() {
         let described = |errno| fs_error_description(&std::io::Error::from_raw_os_error(errno));
@@ -158,7 +176,6 @@ mod tests {
     /// whose failures are errors, never a bare `None` the Buffer forms would return as
     /// `null`/`undefined`. A missing file must fail the `open` and name the path;
     /// a directory opens and must fail the `read`, which Node reports pathless.
-    #[cfg(unix)]
     #[test]
     fn read_file_failures_keep_the_os_error_and_failing_syscall() {
         let _global = crate::gc::global_side_table_test_lock();
@@ -176,8 +193,7 @@ mod tests {
         let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
 
         let failure = read_file_bytes_with_options(path_value(&missing), undefined)
-            .err()
-            .expect("a missing file must fail");
+            .expect_err("a missing file must fail");
         assert_eq!(failure.err.raw_os_error(), Some(libc::ENOENT));
         assert_eq!(
             (failure.syscall, failure.path.as_deref()),
@@ -185,8 +201,7 @@ mod tests {
         );
 
         let failure = read_file_bytes_with_options(path_value(&dir), undefined)
-            .err()
-            .expect("a directory must fail");
+            .expect_err("a directory must fail");
         assert_eq!(failure.err.raw_os_error(), Some(libc::EISDIR));
         assert_eq!((failure.syscall, failure.path.as_deref()), ("read", None));
 
@@ -197,8 +212,3 @@ mod tests {
         let _ = crate::agent_state::fs::remove_dir_all(&dir);
     }
 }
-
-pub(crate) use crate::io_error::{
-    build_fs_error_value, build_fs_error_value_no_path, build_fs_error_value_with_dest, fs_error,
-    fs_error_no_path, fs_error_with_dest,
-};

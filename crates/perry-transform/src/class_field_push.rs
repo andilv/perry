@@ -16,10 +16,10 @@ pub fn run(module: &mut Module) {
         .classes
         .iter()
         .flat_map(|c| {
-            c.fields.iter().filter_map(|f| {
-                (f.key_expr.is_none() && matches!(f.ty, Type::Array(_)))
-                    .then(|| ((c.name.clone(), f.name.clone()), f.ty.clone()))
-            })
+            c.fields
+                .iter()
+                .filter(|&f| f.key_expr.is_none() && matches!(f.ty, Type::Array(_)))
+                .map(|f| ((c.name.clone(), f.name.clone()), f.ty.clone()))
         })
         .collect();
     let mut next = crate::generator::compute_max_local_id(module).saturating_add(1);
@@ -209,28 +209,34 @@ mod tests {
             ("DocNode".into(), "children".into()),
             Type::Array(Box::new(Type::Any)),
         )]);
-        assert!(candidate(
-            &call(Expr::LocalGet(1), vec![Expr::Number(1.0)]),
-            &types,
-            &fields
-        )
-        .is_none());
+        assert!(
+            candidate(
+                &call(Expr::LocalGet(1), vec![Expr::Number(1.0)]),
+                &types,
+                &fields
+            )
+            .is_none()
+        );
         let types = HashMap::from([(1, Type::Named("DocNode".into()))]);
-        assert!(candidate(
-            &call(
-                Expr::LocalGet(1),
-                vec![Expr::Number(1.0), Expr::Number(2.0)]
-            ),
-            &types,
-            &fields
-        )
-        .is_none());
+        assert!(
+            candidate(
+                &call(
+                    Expr::LocalGet(1),
+                    vec![Expr::Number(1.0), Expr::Number(2.0)]
+                ),
+                &types,
+                &fields
+            )
+            .is_none()
+        );
         assert!(candidate(&call(Expr::This, vec![Expr::Number(1.0)]), &types, &fields).is_none());
-        assert!(candidate(
-            &call(Expr::LocalGet(1), vec![Expr::Number(1.0)]),
-            &types,
-            &HashMap::new()
-        )
-        .is_none());
+        assert!(
+            candidate(
+                &call(Expr::LocalGet(1), vec![Expr::Number(1.0)]),
+                &types,
+                &HashMap::new()
+            )
+            .is_none()
+        );
     }
 }

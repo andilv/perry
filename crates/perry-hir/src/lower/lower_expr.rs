@@ -14,7 +14,7 @@
 //! were `pub(super)` — bumped to `pub(crate)` so the mod.rs named
 //! re-exports can propagate them.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use swc_common::Spanned;
 use swc_ecma_ast as ast;
 
@@ -37,8 +37,11 @@ mod stream_module_value_tests;
 
 pub(crate) use arm_bin::lower_bin_expr;
 pub(crate) use arm_class::lower_class_expr;
-pub(crate) use arm_ident::{class_binding_read, lower_ident_expr};
-pub(crate) use arm_optchain::lower_opt_chain_expr;
+pub(crate) use arm_ident::lower_ident_expr;
+pub(crate) use arm_optchain::{
+    lower_chain_reference_call, lower_opt_chain_expr, lower_optional_delete,
+    parenthesized_chain_member,
+};
 pub(crate) use arm_unary::lower_unary_expr;
 pub(crate) use assignment::lower_expr_assignment;
 #[cfg(test)]
@@ -48,8 +51,8 @@ pub(crate) use helpers::{
     global_script_this_enabled, is_fetch_global_value_name, is_known_global_identifier_name,
     lower_expr_with_json_parse_type_hint, native_module_binding_value, opt_call_func_nullish_guard,
     opt_call_receiver_repeatable, relower_trace, strict_global_assign_existing_or_throw,
-    throw_reference_error_expr, unresolved_global_get_expr, with_implicit_unset_let,
-    with_set_fallback_for_ident, wrap_with_gets,
+    throw_reference_error_expr, unresolved_global_get_expr, with_set_fallback_for_ident,
+    wrap_with_gets,
 };
 pub(crate) use reactive_text::try_desugar_reactive_text;
 
@@ -224,10 +227,10 @@ pub(crate) fn lower_expr(ctx: &mut LoweringContext, expr: &ast::Expr) -> Result<
 }
 
 fn lower_expr_impl(ctx: &mut LoweringContext, expr: &ast::Expr) -> Result<Expr> {
-    if matches!(expr, ast::Expr::Object(_) | ast::Expr::Array(_)) {
-        if let Some(value) = json_literal::lower_large_json_literal(expr) {
-            return Ok(value);
-        }
+    if matches!(expr, ast::Expr::Object(_) | ast::Expr::Array(_))
+        && let Some(value) = json_literal::lower_large_json_literal(expr)
+    {
+        return Ok(value);
     }
     match expr {
         ast::Expr::Lit(lit) => lower_lit(lit),
@@ -296,7 +299,12 @@ fn lower_expr_impl(ctx: &mut LoweringContext, expr: &ast::Expr) -> Result<Expr> 
             }
         }
         ast::Expr::Object(obj) => expr_object::lower_object(ctx, obj),
-        ast::Expr::This(_) => {
+        ast::Expr::This(this) => {
+            if ctx.cjs_this_reads.contains(&this.span.lo.0)
+                && let Some(id) = ctx.lookup_local(super::CJS_THIS)
+            {
+                return Ok(Expr::LocalGet(id));
+            }
             if ctx.browser_code_type == Some(crate::BrowserCodeType::Script)
                 && ctx.scope_depth == 0
                 && ctx.current_class.is_none()
@@ -366,6 +374,7 @@ fn lower_expr_impl(ctx: &mut LoweringContext, expr: &ast::Expr) -> Result<Expr> 
         ast::Expr::Tpl(tpl) => expr_misc::lower_tpl(ctx, tpl),
         ast::Expr::OptChain(opt_chain) => {
             let mut lowered = lower_opt_chain_expr(ctx, opt_chain)?;
+            expr_call::env_method_receiver(&mut lowered);
             if let ast::OptChainBase::Call(call) = opt_chain.base.as_ref() {
                 super::call_site_text::attach_callee_text(&call.callee, &mut lowered);
             }
@@ -505,15 +514,33 @@ fn lower_expr_impl(ctx: &mut LoweringContext, expr: &ast::Expr) -> Result<Expr> 
                 call_args.push(lower_expr(ctx, e)?);
             }
 
+            if let ast::Expr::SuperProp(super_prop) =
+                expr_call::unwrap_call_callee_ts_wrappers(&tagged.tag)
+                && let Some(home) = expr_call::super_call_home(ctx, &super_prop.prop)
+            {
+                let args = call_args.into_iter().map(CallArg::Expr).collect();
+                let at = tagged.span.lo.0;
+                return expr_call::lower_super_member_call(ctx, super_prop, home, args, at);
+            }
+
+            if let Some(chain) = parenthesized_chain_member(&tagged.tag) {
+                let args = call_args.iter().cloned().map(CallArg::Expr).collect();
+                if let Some(call) = lower_chain_reference_call(ctx, chain, args)? {
+                    return Ok(call);
+                }
+            }
+
             let callee = lower_expr(ctx, &tagged.tag)?;
-            Ok(Expr::Call {
+            let mut lowered = Expr::Call {
                 byte_end: tagged.span.hi.0,
                 callee: Box::new(callee),
                 args: call_args,
                 type_args: vec![],
                 byte_offset: tagged.span.lo.0,
                 callee_text: None,
-            })
+            };
+            expr_call::env_method_receiver(&mut lowered);
+            Ok(lowered)
         }
         // Class expression used as a value (not in `new` context) —
         // refs #740. JS semantics: a class expression evaluates to the

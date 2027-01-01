@@ -9,13 +9,12 @@ const UNDEFINED: u64 = 0x7FFC_0000_0000_0001;
 /// Two full collections: the first ages every parked id past its young
 /// epoch, the second decides by reachability alone.
 fn collect() {
-    perry_runtime::gc::js_gc_collect();
-    perry_runtime::gc::js_gc_collect();
+    perry_runtime::gc::testing::collect_rooted_only(2);
 }
 
 /// Each test runs on its own mutator: the GC, its roots and the parked set
 /// are per-thread.
-fn on_mutator(f: impl FnOnce() + Send + 'static) {
+pub(crate) fn on_mutator(f: impl FnOnce() + Send + 'static) {
     let _serial = crate::tests::GC_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -34,43 +33,14 @@ extern "C" fn noop_listener(_: *const RawClosureHeader, _: perry_ffi::JsThis) ->
 
 /// A request whose listener closure captures the request itself, the cycle
 /// every `req.on('x', () => req...)` creates.
-fn request(closed: bool) -> Handle {
+pub(crate) fn request(closed: bool) -> Handle {
     let request = register_handle(ClientRequestHandle {
-        surface: client_request_surface::ClientRequestSurfaceState::default(),
-        owner_agent: perry_ffi::agent_post::current_agent(),
-        async_id: 0,
-        method: "GET".to_string(),
-        url: "http://localhost/".to_string(),
-        headers: HashMap::new(),
-        body: Vec::new(),
-        response_callback: 0,
-        response_raw_wrapper: 0,
-        listeners: HashMap::new(),
-        timeout_ms: None,
         ended: true,
-        flushed_early: false,
-        pending_write_callbacks: Vec::new(),
-        end_callback: 0,
         completed: closed,
-        timeout_fired: false,
         close_emitted: closed,
-        agent_handle: 0,
         agent_key: "localhost::".to_string(),
-        request_create_connection: 0,
-        agent_active: false,
-        agent_queued: false,
-        reused_socket: false,
-        socket_handle: 0,
-        socket_snapshot: None,
-        abort_signal_bits: 0,
-        abort_listener_bits: 0,
-        connect_options_bits: 0,
-        tls: crate::tls_client::TlsOptions::default(),
-        refused_identity_bits: 0,
-        incoming_handle: 0,
-        expects_continue: false,
-        continue_body_pending: false,
-        agent_false: false,
+        connection: crate::agent::Connection::Native,
+        ..ClientRequestHandle::new("GET".to_string(), "http://localhost/".to_string())
     });
     let listener = perry_ffi::alloc_closure(perry_ffi::js_function_info!(noop_listener, 0), 1);
     unsafe {
@@ -92,7 +62,7 @@ fn response(request: Handle) -> Handle {
         status_code: 200,
         status_message: "OK".to_string(),
         headers: vec![("x-kept".to_string(), "yes".to_string())],
-        trailers: HashMap::new(),
+        trailers: Vec::new(),
         body: b"body".to_vec(),
         listeners: HashMap::new(),
         encoding: None,
@@ -182,12 +152,35 @@ fn a_held_request_keeps_its_response() {
 }
 
 #[test]
+fn a_held_request_keeps_its_agent_value() {
+    on_mutator(|| {
+        let scope = RuntimeHandleScope::new();
+        let req = request(true);
+        // Any reclaimable handle stands for a JS agent `req.agent` names.
+        let agent = request(true);
+        with_handle_mut::<ClientRequestHandle, _, _>(req, |request| {
+            request.agent_bits = client_payloads::handle_word(agent);
+        });
+        let root = scope.root_nanbox_u64(client_payloads::handle_word(req));
+        client_payloads::park_client_exchange(agent);
+        client_payloads::park_client_exchange(req);
+        collect();
+        collect();
+        assert!(handle_exists(req) && handle_exists(agent));
+        root.set_nanbox_u64(UNDEFINED);
+        collect();
+        assert!(!handle_exists(req) && !handle_exists(agent));
+    });
+}
+
+#[test]
 fn a_queued_event_names_its_parked_request() {
     on_mutator(|| {
         let req = request(true);
         client_payloads::park_client_exchange(req);
         push_event(PendingHttpEvent::ResponseEnd {
             request_handle: req,
+            trailers: Vec::new(),
         });
         collect();
         collect();
@@ -306,5 +299,153 @@ fn a_fired_once_listener_leaves_no_once_target() {
             Some((0, 0)),
             "the fired wrapper and its target are gone"
         );
+    });
+}
+
+#[test]
+fn a_request_the_program_connects_never_dials() {
+    on_mutator(|| {
+        let undefined = f64::from_bits(UNDEFINED);
+        let refusal = f64::from_bits(client_payloads::handle_word(request(true)));
+        for error in [None, Some(undefined), Some(refusal)] {
+            let request = request(false);
+            with_handle_mut::<ClientRequestHandle, _, _>(request, |req| {
+                req.connection = crate::agent::Connection::Waiting;
+            });
+            let before = client_turnloop::accepted_total();
+            unsafe {
+                dispatch_request(request);
+                if let Some(error) = error {
+                    crate::agent::connect::settle(request, undefined, error);
+                    dispatch_request(request);
+                }
+            }
+            assert_eq!(client_turnloop::accepted_total(), before);
+            let failed = HTTP_PENDING_EVENTS
+                .lock()
+                .unwrap()
+                .drain(..)
+                .any(|(_, event)| {
+                    matches!(
+                        event,
+                        PendingHttpEvent::ProgramError { .. } | PendingHttpEvent::CodedError { .. }
+                    )
+                });
+            assert_eq!(failed, error.is_some());
+        }
+    });
+}
+
+fn options(fields: &[(&str, f64)]) -> f64 {
+    let fields: Vec<_> = fields
+        .iter()
+        .map(|(name, value)| (*name, perry_ffi::JsValue::from_bits(value.to_bits())))
+        .collect();
+    f64::from_bits(perry_ffi::alloc_null_proto_object(&fields).bits())
+}
+
+fn text(value: &str) -> f64 {
+    let text = perry_ffi::alloc_string(value);
+    f64::from_bits(perry_ffi::JsValue::from_string_ptr(text.as_raw()).bits())
+}
+
+#[test]
+fn the_programs_headers_keep_their_order_and_win_over_nodes_own() {
+    on_mutator(|| {
+        let scope = perry_ffi::TransientRootScope::enter();
+        let headers = scope.root_nanbox(options(&[
+            ("X-B", text("1")),
+            ("host", text("")),
+            ("authorization", text("own")),
+        ]));
+        let options = scope.root_nanbox(options(&[("headers", headers.get())]));
+        let mut given = request_headers::Given::read(&scope, options.get());
+        given.add(&scope, "Host", "h:1");
+        given.add(&scope, "Authorization", &request_headers::basic("foo:bar"));
+        given.add(&scope, "X-A", "2");
+        let headers = given.headers();
+        let names: Vec<_> = headers.names().collect();
+        assert_eq!(names, ["X-B", "Host", "authorization", "X-A"]);
+        assert_eq!(headers.text("HOST").as_deref(), Some("h:1"));
+        assert_eq!(headers.text("Authorization").as_deref(), Some("own"));
+        assert_eq!(request_headers::basic("foo:bar"), "Basic Zm9vOmJhcg==");
+    });
+}
+
+#[test]
+fn a_late_answer_closes_only_a_socket_nobody_has() {
+    on_mutator(|| {
+        use crate::agent::connect::settle;
+        use perry_ext_net::native_transport as net;
+        crate::test_runtime::install();
+        let undefined = f64::from_bits(UNDEFINED);
+        let scope = perry_ffi::TransientRootScope::enter();
+        let socket = scope.root_nanbox(net::new_socket(net::ROUTE, undefined));
+        let destroyed = || {
+            let destroyed = net::get(socket.get(), "destroyed");
+            perry_ffi::JsValue::from_bits(destroyed.to_bits()).to_bool()
+        };
+        let waiting = |over: bool| {
+            let request = request(over);
+            with_handle_mut::<ClientRequestHandle, _, _>(request, |req| {
+                req.ended = false;
+                req.connection = crate::agent::Connection::Waiting;
+            });
+            request
+        };
+        let (owner, late, later) = (waiting(false), waiting(true), waiting(true));
+        unsafe {
+            settle(owner, socket.get(), undefined);
+            settle(late, socket.get(), undefined);
+            assert!(!destroyed(), "another request waits to use it");
+            crate::agent::connect::fail(owner, undefined);
+            settle(late, socket.get(), undefined);
+            assert!(!destroyed(), "only the first answer counts");
+            settle(later, socket.get(), undefined);
+        }
+        assert!(destroyed());
+    });
+}
+
+/// `toString` of an object that is `a` the first time and holds a line break after.
+extern "C" fn changing_text(_: *const RawClosureHeader, _: perry_ffi::JsThis) -> f64 {
+    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let first = CALLS
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .is_multiple_of(2);
+    let text = perry_ffi::alloc_string(if first { "a" } else { "a\r\nX-B: 1" });
+    f64::from_bits(perry_ffi::JsValue::from_string_ptr(text.as_raw()).bits())
+}
+
+#[test]
+fn a_header_value_is_checked_in_the_text_that_is_sent() {
+    on_mutator(|| {
+        let scope = RuntimeHandleScope::new();
+        let object = scope.root_raw_mut_ptr(perry_runtime::object::js_object_alloc(0, 0));
+        let method = perry_ffi::alloc_closure(perry_ffi::js_function_info!(changing_text, 0), 0);
+        let method = scope.root_nanbox_f64(f64::from_bits(
+            perry_ffi::JsValue::from_object_ptr(method).bits(),
+        ));
+        let key = perry_ffi::alloc_string("toString").as_raw();
+        perry_runtime::object::js_object_set_field_by_name(
+            object.get_raw_mut_ptr(),
+            key as *const _,
+            method.get_nanbox_f64(),
+        );
+        let object = scope.root_nanbox_f64(f64::from_bits(
+            perry_ffi::JsValue::from_object_ptr(
+                object.get_raw_mut_ptr::<perry_runtime::object::ObjectHeader>(),
+            )
+            .bits(),
+        ));
+        let request = request(false);
+        let refused = perry_ffi::catch_throw(|| {
+            client_request_surface::set_header(request, "X-A", object.get_nanbox_f64());
+            client_stream::render_head(request, None);
+            f64::from_bits(UNDEFINED)
+        });
+        assert!(refused.is_err());
+        let request = get_handle::<ClientRequestHandle>(request).unwrap();
+        assert!(!request.out.rendered());
     });
 }

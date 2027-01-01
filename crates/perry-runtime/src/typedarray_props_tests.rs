@@ -29,18 +29,12 @@ extern "C" fn counting_value_of(
 struct MovingGc {
     _nursery: crate::gc::CopyingNurseryTestGuard,
     _triggers: crate::gc::GcTriggerThresholdTestGuard,
-    _evacuate: crate::gc::knob_overrides::ForcedEvacuationTestGuard,
-    _poison: crate::arena::ProtectionModeGuard,
 }
 
 fn moving_gc() -> MovingGc {
     let guards = MovingGc {
         _nursery: crate::gc::CopyingNurseryTestGuard::new(0),
         _triggers: crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers(),
-        _evacuate: crate::gc::knob_overrides::ForcedEvacuationTestGuard::on(),
-        _poison: crate::arena::ProtectionModeGuard::set(
-            crate::arena::FromSpaceProtection::PoisonOnly,
-        ),
     };
     crate::gc::register_runtime_handle_root_scanner_for_tests();
     crate::gc::gc_register_mutable_root_scanner(crate::object::shapes::scan_shape_table_rekey_mut);
@@ -132,10 +126,9 @@ fn a_store_returns_its_value_after_the_conversion_moved_it() {
             let named = slot == 5;
             assert_eq!(calls, u32::from(!named), "kind {kind} key {slot}");
             if !named {
-                assert_ne!(
-                    value.get_nanbox_f64().to_bits(),
-                    before,
-                    "kind {kind}: the value must move in the collection"
+                assert!(
+                    crate::gc::kept_in_place(value.get_nanbox_f64().to_bits(), before),
+                    "page heap: the value must name the same cell after the call, and a collection must have reached it"
                 );
             }
             assert_eq!(
@@ -183,6 +176,8 @@ fn is_undefined(v: f64) -> bool {
     v.to_bits() == crate::value::TAG_UNDEFINED
 }
 
+type Store<'a> = (&'static str, Box<dyn Fn(f64, f64) + 'a>);
+
 /// Every generic store entry and load entry on `ta` (a Float64Array cell or
 /// view of `len` elements): one proof each, the element lands, an
 /// out-of-range store is dropped and an out-of-range load is `undefined`.
@@ -190,7 +185,7 @@ fn assert_one_proof_per_element_op(ta: usize, len: u32, what: &str) {
     let ptr = ta as *mut crate::typedarray::TypedArrayHeader;
     let boxed = boxed_cell(ta);
     let last = f64::from(len - 1);
-    let stores: [(&str, Box<dyn Fn(f64, f64)>); 3] = [
+    let stores: [Store<'_>; 3] = [
         (
             "[[Set]] number key",
             Box::new(|i, v| assert!(typed_array_set_number_key(ta, i, v))),
@@ -313,6 +308,8 @@ fn value_with_mutating_value_of(scope: &RuntimeHandleScope) -> crate::gc::Runtim
     )
 }
 
+type NumberStore = (&'static str, fn(usize, f64, f64));
+
 #[test]
 fn a_value_of_that_detaches_or_shrinks_is_seen_by_the_bound() {
     // TypedArraySetElement converts BEFORE it validates the index, and the
@@ -322,7 +319,7 @@ fn a_value_of_that_detaches_or_shrinks_is_seen_by_the_bound() {
     let _lock = crate::gc::global_side_table_test_lock();
     let scope = RuntimeHandleScope::new();
     let value = value_with_mutating_value_of(&scope);
-    let entries: [(&str, fn(usize, f64, f64)); 2] = [
+    let entries: [NumberStore; 2] = [
         ("[[Set]] number key", |ta, i, v| {
             assert!(typed_array_set_number_key(ta, i, v));
         }),
@@ -384,6 +381,203 @@ fn a_value_of_that_detaches_or_shrinks_is_seen_by_the_bound() {
 }
 
 #[test]
+fn native_memory_fill_writes_only_what_the_conversion_left() {
+    let _lock = crate::gc::global_side_table_test_lock();
+    let scope = RuntimeHandleScope::new();
+    let value = value_with_mutating_value_of(&scope);
+    let buf = crate::buffer::alloc_resizable_array_buffer(16, 16) as usize;
+    let view = crate::typedarray_view::js_typed_array_view(
+        crate::typedarray::KIND_UINT32 as i32,
+        crate::value::js_nanbox_pointer(buf as i64),
+        0.0,
+        f64::from_bits(crate::value::TAG_UNDEFINED),
+    );
+    MUTATED_CELL.with(|c| c.set(buf));
+    MUTATE_ON_VALUE_OF.with(|m| {
+        m.set(Some(|| {
+            crate::buffer::array_buffer_resize(MUTATED_CELL.with(Cell::get), &[8.0]);
+        }))
+    });
+    crate::typedarray::js_native_memory_fill_u32(view as u64, value.get_nanbox_f64());
+    MUTATE_ON_VALUE_OF.with(|m| m.set(None));
+    let words = unsafe {
+        std::slice::from_raw_parts(crate::buffer::store::owner_data(buf) as *const u32, 4)
+    };
+    assert_eq!(words, [9, 9, 0, 0]);
+}
+
+#[test]
+fn native_memory_fill_writes_the_whole_view_after_a_collection() {
+    // The view is read after the conversion, which can collect. The caller holds
+    // the view and the value in roots, as compiled code does.
+    crate::pheap::scan::test_force_scan();
+    let _gc = moving_gc();
+    let scope = RuntimeHandleScope::new();
+    // 16 bytes in the cell, and 8192 bytes outside it.
+    for len in [4, 2048] {
+        // A value born for this length: the page heap ages a cell in place, so
+        // it is new until a collection reaches it.
+        let value = value_with_value_of(&scope);
+        let view = scope.root_raw_mut_ptr(crate::typedarray::typed_array_alloc(
+            crate::typedarray::KIND_UINT32,
+            len,
+        ));
+        let generation = || {
+            let value = crate::value::js_nanbox_get_pointer(value.get_nanbox_f64()) as usize;
+            crate::pheap::cell_of(value).map(|cell| cell.generation)
+        };
+        assert_eq!(generation(), Some(crate::pheap::Gen::New));
+        COLLECT.with(|collect| collect.set(true));
+        view.with_mut_ptr::<crate::typedarray::TypedArrayHeader, _>(|view| {
+            crate::typedarray::js_native_memory_fill_u32(view as u64, value.get_nanbox_f64())
+        });
+        assert!(
+            matches!(
+                generation(),
+                Some(crate::pheap::Gen::Survivor | crate::pheap::Gen::Old)
+            ),
+            "the conversion must collect"
+        );
+        view.with_const_ptr::<crate::typedarray::TypedArrayHeader, _>(|view| {
+            for i in 0..len as i32 {
+                assert_eq!(crate::typedarray::js_typed_array_get(view, i), 3.0);
+            }
+        });
+    }
+}
+
+thread_local! {
+    static MOVED_BUFFER: Cell<f64> = const { Cell::new(0.0) };
+}
+
+#[test]
+fn native_memory_fill_leaves_the_buffer_that_took_the_bytes_alone() {
+    // A transfer moves bytes that live outside the cell without a copy: the
+    // address from before the conversion belongs to the new buffer after it.
+    let _lock = crate::gc::global_side_table_test_lock();
+    let scope = RuntimeHandleScope::new();
+    let value = value_with_mutating_value_of(&scope);
+    let buf = crate::buffer::alloc_resizable_array_buffer(8192, 8192) as usize;
+    let before = unsafe { crate::buffer::store::owner_data(buf) };
+    let view = crate::typedarray_view::js_typed_array_view(
+        crate::typedarray::KIND_UINT32 as i32,
+        crate::value::js_nanbox_pointer(buf as i64),
+        16.0,
+        f64::from_bits(crate::value::TAG_UNDEFINED),
+    );
+    MUTATED_CELL.with(|c| c.set(buf));
+    MUTATE_ON_VALUE_OF.with(|m| {
+        m.set(Some(|| {
+            let moved =
+                crate::buffer::array_buffer_transfer(MUTATED_CELL.with(Cell::get), &[], true);
+            MOVED_BUFFER.with(|m| m.set(moved));
+        }))
+    });
+    crate::typedarray::js_native_memory_fill_u32(view as u64, value.get_nanbox_f64());
+    MUTATE_ON_VALUE_OF.with(|m| m.set(None));
+    let moved = crate::value::js_nanbox_get_pointer(MOVED_BUFFER.with(Cell::get)) as usize;
+    let after = unsafe { crate::buffer::store::owner_data(moved) };
+    assert_eq!(after, before, "the transfer must move the bytes");
+    let words = unsafe { std::slice::from_raw_parts(after as *const u32, 2048) };
+    assert!(words.iter().all(|&word| word == 0));
+}
+
+#[test]
+fn a_native_arena_disposed_in_the_conversion_is_a_type_error() {
+    // Every access through a view of a disposed arena throws: a search does not
+    // answer -1, and a fill does not end as if it had nothing to write.
+    let _lock = crate::gc::global_side_table_test_lock();
+    let scope = RuntimeHandleScope::new();
+    let operand = value_with_mutating_value_of(&scope);
+    let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
+    type Run = fn(*const crate::array::ArrayHeader, f64, f64);
+    let runs: [(&str, Run); 4] = [
+        ("indexOf", |view, needle, from| {
+            crate::array::js_array_indexOf_jsvalue(view, needle, from, 1);
+        }),
+        ("lastIndexOf", |view, needle, from| {
+            crate::array::js_array_last_index_of_jsvalue(view, needle, from, 1);
+        }),
+        ("includes", |view, needle, from| {
+            crate::array::js_array_includes_jsvalue(view, needle, from, 1);
+        }),
+        ("fillU32", |view, _, value| {
+            crate::typedarray::js_native_memory_fill_u32(view as u64, value);
+        }),
+    ];
+    for (name, run) in runs {
+        let owner = crate::native_arena::js_native_arena_alloc(64);
+        let view = crate::native_arena::js_native_arena_view(
+            owner as u64,
+            crate::typedarray::KIND_UINT32 as i32,
+            4,
+            12,
+        );
+        MUTATED_CELL.with(|c| c.set(owner as usize));
+        MUTATE_ON_VALUE_OF.with(|m| {
+            m.set(Some(|| {
+                crate::native_arena::js_native_arena_dispose(MUTATED_CELL.with(Cell::get) as u64)
+            }))
+        });
+        let error = crate::exception::catch_js_throw(|| {
+            run(view.cast(), undefined, operand.get_nanbox_f64())
+        })
+        .expect_err(name);
+        MUTATE_ON_VALUE_OF.with(|m| m.set(None));
+        let error = crate::value::js_nanbox_get_pointer(error) as *const crate::error::ErrorHeader;
+        assert_eq!(
+            unsafe { (*error).error_kind },
+            crate::error::ERROR_KIND_TYPE_ERROR,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_data_view_is_checked_against_the_buffer_that_the_conversion_left() {
+    // `mutating_value_of` answers 9: the view of 9 bytes fits the 64 bytes from
+    // before the conversion of byteLength.
+    let _lock = crate::gc::global_side_table_test_lock();
+    let scope = RuntimeHandleScope::new();
+    let length = value_with_mutating_value_of(&scope);
+    let construct = |offset: f64, mutate: fn()| {
+        let buf = crate::buffer::alloc_resizable_array_buffer(64, 64) as usize;
+        MUTATED_CELL.with(|c| c.set(buf));
+        MUTATE_ON_VALUE_OF.with(|m| m.set(Some(mutate)));
+        let made = crate::exception::catch_js_throw(|| {
+            crate::buffer::js_data_view_new(
+                crate::value::js_nanbox_pointer(buf as i64),
+                offset,
+                length.get_nanbox_f64(),
+            )
+        });
+        MUTATE_ON_VALUE_OF.with(|m| m.set(None));
+        made.map(|_| "a view").unwrap_or_else(|error| {
+            let error =
+                crate::value::js_nanbox_get_pointer(error) as *const crate::error::ErrorHeader;
+            crate::error::error_kind_constructor_name(unsafe { (*error).error_kind })
+        })
+    };
+    let shrink: fn() = || {
+        crate::buffer::array_buffer_resize(MUTATED_CELL.with(Cell::get), &[16.0]);
+    };
+    let detach: fn() = || crate::buffer::detach_array_buffer(MUTATED_CELL.with(Cell::get));
+
+    assert_eq!(construct(0.0, shrink), "a view", "9 bytes at 0 fit in 16");
+    assert_eq!(construct(8.0, shrink), "RangeError", "the end is past 16");
+    assert_eq!(
+        construct(17.0, shrink),
+        "RangeError",
+        "the start is past 16"
+    );
+    assert_eq!(
+        construct(0.0, detach),
+        "TypeError",
+        "the buffer is detached"
+    );
+}
+
+#[test]
 fn a_collection_between_two_element_stores_moves_nothing_the_witness_names() {
     // A moving collection inside the first store's valueOf: the cell is
     // rooted across the conversion and admitted again at its post-collection
@@ -411,4 +605,50 @@ fn a_collection_between_two_element_stores_moves_nothing_the_witness_names() {
         assert_eq!(crate::typedarray::js_typed_array_get(ta, 0), 3.0);
         assert_eq!(crate::typedarray::js_typed_array_get(ta, 1), 4.5);
     });
+}
+
+#[test]
+fn numeric_put_value_returns_the_object_moved_by_conversion() {
+    let _gc = moving_gc();
+    let scope = RuntimeHandleScope::new();
+    for dynamic in [false, true] {
+        let view = scope.root_raw_mut_ptr(crate::typedarray::typed_array_alloc(
+            crate::typedarray::KIND_INT16,
+            1,
+        ));
+        let value = value_with_value_of(&scope);
+        let before = value.get_nanbox_f64().to_bits();
+        let receiver = crate::value::js_nanbox_pointer(
+            view.get_raw_mut_ptr::<crate::typedarray::TypedArrayHeader>() as i64,
+        );
+        COLLECT.with(|collect| collect.set(true));
+        VALUE_OF_CALLS.with(|calls| calls.set(0));
+        let result = if dynamic {
+            unsafe {
+                crate::object::property_ops::put_value::js_put_value_set_dynamic(
+                    crate::object::shapes::ordinary_dir_addr(),
+                    receiver,
+                    0.0,
+                    value.get_nanbox_f64(),
+                    1,
+                )
+            }
+        } else {
+            crate::proxy::js_put_value_set(receiver, 0.0, value.get_nanbox_f64(), receiver, 1)
+        };
+        COLLECT.with(|collect| collect.set(false));
+        assert_eq!(VALUE_OF_CALLS.with(Cell::get), 1);
+        assert!(
+            crate::gc::kept_in_place(before, value.get_nanbox_f64().to_bits()),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
+        );
+        assert_eq!(
+            result.to_bits(),
+            value.get_nanbox_f64().to_bits(),
+            "dynamic={dynamic}"
+        );
+        view.with_const_ptr::<crate::typedarray::TypedArrayHeader, _>(|ta| {
+            assert_eq!(crate::typedarray::js_typed_array_get(ta, 0), 3.0);
+        });
+    }
 }

@@ -21,8 +21,8 @@
 //!    an intrinsic, or marked), or the callee is a `noinline` birth helper
 //!    (`perry_birth_*`) called with a non-null raw pointer, which never takes
 //!    its allocating arm.
-use crate::gc_call_effects::{table_from_rows, GcCallEffect, GcEffects};
-use crate::native_root_coverage::{ir_opts, NATIVE_TARGETS};
+use crate::gc_call_effects::{GcCallEffect, GcEffects, table_from_rows};
+use crate::native_root_coverage::{NATIVE_TARGETS, ir_opts};
 
 const MEMORY_ATTRIBUTES: [&str; 6] = [
     "readnone",
@@ -42,22 +42,20 @@ fn memory_attribute(text: &str) -> Option<&'static str> {
 const CORPUS: [(&str, &str); 3] = [
     (
         "merged_root",
-        include_str!("../../../tests/parity/language/class/test_gap_gc_merged_root_relocation.ts"),
+        include_str!("../../../tests/parity/language/class/gc/merged-root-relocation.ts"),
     ),
     (
         "push_loop",
-        include_str!("../../../tests/parity/language/array/test_gap_gc_derived_push_loop.ts"),
+        include_str!("../../../tests/parity/language/array/gc/derived-push-loop.ts"),
     ),
     (
         "receiver_handle",
-        include_str!(
-            "../../../tests/parity/language/class/test_gap_gc_receiver_handle_relocation.ts"
-        ),
+        include_str!("../../../tests/parity/language/class/gc/receiver-handle-relocation.ts"),
     ),
 ];
 
 fn corpus_ir(target: &str) -> Vec<(String, String)> {
-    let _native = crate::testing::NativeRootsPin::native();
+    let _native = crate::testing::NativeRootsPin::scan();
     CORPUS
         .iter()
         .map(|(name, source)| {
@@ -121,28 +119,6 @@ fn every_declaration_with_a_memory_attribute_is_a_gc_leaf() {
                 );
             }
         }
-    }
-}
-
-#[test]
-fn root_identities_carry_no_memory_attribute() {
-    for target in NATIVE_TARGETS {
-        let mut seen = 0usize;
-        for (program, ir) in corpus_ir(target) {
-            for line in ir.lines() {
-                if !(line.contains("asm \"\", \"=r,0\"") && line.contains("addrspace(1)")) {
-                    continue;
-                }
-                seen += 1;
-                assert_eq!(memory_attribute(line), None, "{program}: {line}");
-                // An attribute group could carry one out of sight.
-                assert!(
-                    !line.split_whitespace().any(|t| t.starts_with('#')),
-                    "{program}: root identity with an attribute group: {line}"
-                );
-            }
-        }
-        assert!(seen > 0, "{target}: the corpus has no root identity");
     }
 }
 

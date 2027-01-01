@@ -22,9 +22,11 @@
 //!   eagerly (`retire_owned_shape_siblings`).
 
 use super::{
-    ShapeDescriptor, ShapeObjectKind, EXOTIC_SHAPE_ID_BASE, SHAPE_ID_BASE, SITE_SHAPE_ID_END,
+    EXOTIC_SHAPE_ID_BASE, SHAPE_ID_BASE, SITE_SHAPE_ID_END, ShapeDescriptor, ShapeObjectKind,
 };
 use crate::codegen_abi::{LayoutRow, LayoutWord, PublishedShape, ShapeId};
+use crate::object::shapes::LaneFacts;
+use crate::object::shapes::LayoutFacts;
 use std::cell::UnsafeCell;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,6 +43,7 @@ mod extras;
 #[path = "key_add_edge.rs"]
 pub(crate) mod key_add_edge;
 pub(super) use extras::ShapeExtras;
+pub(crate) use extras::{SpreadKeys, SpreadNames, SpreadStep, SpreadTarget};
 
 pub(crate) use perry_abi::shape_record::ConstFnSlotInfo;
 use perry_abi::shape_record::IMAGE_EXTRAS;
@@ -468,45 +471,16 @@ const _: () = assert!(LEAF_LANES[32] == 0x5555_5555_5555_5555);
 const _: () = assert!(crate::object::field_rep::REP_SLOTS as usize + 1 == LEAF_LANES.len());
 
 impl ShapeRecord {
-    /// R-LEAF-NO-SCAN (MINORCOST1 S1), the record's half: would a copying
-    /// minor's scan of a receiver carrying this record visit no slot and make
-    /// no note? True iff
-    /// * every one of its `n <= 32` live inline lanes is non-pointer and no
-    ///   lane is a ConstFn (the payload selection is pointer-free);
-    /// * it names no evaluation holder (`extras` is 0 or a tagged rollback
-    ///   parent: no boxed brands);
-    /// * its keys edge is rooted by the shape table for this minor and the
-    ///   old-carrier note would change nothing. A copy that stays young
-    ///   (`copy_young`: the scan makes no note for a nursery receiver) needs
-    ///   only the gate of the minor's table root, `OLD_CARRIER || cache_carrier`
-    ///   (`family_has_root_carrier`); every other receiver needs the note to
-    ///   be a no-op, both old-carrier flags set
-    ///   (`old_generation_carrier_already_noted`), which also roots the keys.
-    ///
-    /// The header and meta conditions are the collector's half
-    /// (`gc::copying_parent_facts::object_is_minor_leaf`).
+    /// The live inline lanes whose words tell whether a receiver on this
+    /// record holds a reference: the low bit of each two-bit `rep` lane that
+    /// is not proven a non-pointer. `None` when lanes and extras do not cover
+    /// the receiver's edges: more slots than `rep` describes, a ConstFn lane,
+    /// or boxed extras (which can name an evaluation holder).
     #[inline(always)]
-    pub(crate) fn holds_no_minor_edge(&self, copy_young: bool) -> bool {
-        let Some(&lanes) = LEAF_LANES.get(self.live_inline_slot_count as usize) else {
-            return false;
-        };
-        #[cfg(test)]
-        let lanes = leaf_sabotage::lanes(lanes);
-        const NOTED: u8 = RECORD_FLAG_OLD_CARRIER | RECORD_FLAG_OLD_CARRIER_SEEN;
-        const ROOTED: u8 =
-            RECORD_FLAG_OLD_CARRIER | RECORD_FLAG_CACHE_CARRIER | RECORD_FLAG_EXTERNAL_CARRIER;
-        let flags = self.flags();
-        let rooted = if copy_young {
-            flags & ROOTED != 0
-        } else {
-            flags & NOTED == NOTED
-        };
-        #[cfg(test)]
-        let rooted = rooted || leaf_sabotage::claims_rooted();
-        (self.rep | self.rep >> 1) & lanes == lanes
-            && self.special_constfn_mask == 0
-            && (self.extras == 0 || self.extras & 1 != 0)
-            && rooted
+    pub(super) fn lanes_to_read(&self) -> Option<u64> {
+        let &lanes = LEAF_LANES.get(self.live_inline_slot_count as usize)?;
+        (self.special_constfn_mask == 0 && (self.extras == 0 || self.extras & 1 != 0))
+            .then_some(lanes & !(self.rep | self.rep >> 1))
     }
 
     /// The class family descriptor index plus one (see `family_and_enum`).
@@ -678,20 +652,22 @@ impl ShapeRecord {
     /// list keeps no slots of its own. Equal to [`Self::with_seed_row`] field
     /// for field (asserted in debug builds and by
     /// `template_and_row_are_the_written_record`).
-    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     pub(super) fn with_plain_row(
         mut self,
-        keys: u64,
-        count: u32,
-        live: u32,
-        rep: u64,
-        node: u32,
-        id: ShapeId,
-        word: LayoutWord,
-        colour_mask: [u64; 2],
-        colour_store_mask: [u64; 2],
+        seed: perry_abi::shape_record::PlainSeed,
     ) -> ShapeRecord {
+        let perry_abi::shape_record::PlainSeed {
+            keys,
+            count,
+            live,
+            rep,
+            node,
+            id,
+            word,
+            colour_mask,
+            colour_store_mask,
+        } = seed;
         debug_assert!(count != 0 && count < 1 << 28 && keys != 0);
         self.keys = keys;
         self.logical_key_count = count;
@@ -720,20 +696,19 @@ impl ShapeRecord {
     /// derives from the list is derived here by the record's own refreshes;
     /// the prototype cell and runtime base stay 0 (a default prototype, a
     /// list with no symbol key).
-    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    pub(super) fn with_seed_row(
-        mut self,
-        keys: u64,
-        count: u32,
-        live: u32,
-        rep: u64,
-        node: u32,
-        id: ShapeId,
-        word: LayoutWord,
-        colour_mask: [u64; 2],
-        colour_store_mask: [u64; 2],
-    ) -> ShapeRecord {
+    pub(super) fn with_seed_row(mut self, seed: perry_abi::shape_record::PlainSeed) -> ShapeRecord {
+        let perry_abi::shape_record::PlainSeed {
+            keys,
+            count,
+            live,
+            rep,
+            node,
+            id,
+            word,
+            colour_mask,
+            colour_store_mask,
+        } = seed;
         self.keys = keys;
         self.logical_key_count = count;
         self.live_inline_slot_count = live;
@@ -1149,50 +1124,58 @@ impl ShapeRecord {
 
     /// [`ShapeRecord::facts_match`] including the prototype identity — the
     /// test every production interning path uses.
-    #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(super) fn facts_match_proto(
         &self,
         keys: u64,
-        logical_key_count: u32,
-        live_inline_slot_count: u32,
-        semantic_generation: u64,
-        object_kind: ShapeObjectKind,
-        hole_count: u32,
-        proto_id: u64,
-        summary: u8,
-        rep: u64,
-    ) -> bool {
-        self.facts_match_proto_with_special(
-            keys,
+        LayoutFacts {
             logical_key_count,
             live_inline_slot_count,
             semantic_generation,
             object_kind,
             hole_count,
             proto_id,
-            summary,
-            rep,
-            &[],
-            &[],
+        }: LayoutFacts,
+        summary: u8,
+        rep: u64,
+    ) -> bool {
+        self.facts_match_proto_with_special(
+            keys,
+            LayoutFacts {
+                logical_key_count,
+                live_inline_slot_count,
+                semantic_generation,
+                object_kind,
+                hole_count,
+                proto_id,
+            },
+            LaneFacts {
+                summary,
+                rep,
+                infos: &[],
+                brands: &[],
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     pub(super) fn facts_match_proto_with_special(
         &self,
         keys: u64,
-        logical_key_count: u32,
-        live_inline_slot_count: u32,
-        semantic_generation: u64,
-        object_kind: ShapeObjectKind,
-        hole_count: u32,
-        proto_id: u64,
-        summary: u8,
-        rep: u64,
-        infos: &[ConstFnSlotInfo],
-        brands: &[u64],
+        LayoutFacts {
+            logical_key_count,
+            live_inline_slot_count,
+            semantic_generation,
+            object_kind,
+            hole_count,
+            proto_id,
+        }: LayoutFacts,
+        LaneFacts {
+            summary,
+            rep,
+            infos,
+            brands,
+        }: LaneFacts<'_>,
     ) -> bool {
         let Some(mask) = constfn_mask(infos, live_inline_slot_count) else {
             return false;
@@ -1249,16 +1232,20 @@ impl ShapeRecord {
         integrity_facts_key(
             facts_key_proto_with_special(
                 list_identity(self.keys_node(), keys),
-                self.logical_key_count,
-                self.live_inline_slot_count,
-                self.semantic_generation,
-                self.object_kind(),
-                self.hole_count,
-                self.proto_id,
-                self.summary(),
-                self.rep,
-                self.constfn_infos(),
-                self.brands(),
+                LayoutFacts {
+                    logical_key_count: self.logical_key_count,
+                    live_inline_slot_count: self.live_inline_slot_count,
+                    semantic_generation: self.semantic_generation,
+                    object_kind: self.object_kind(),
+                    hole_count: self.hole_count,
+                    proto_id: self.proto_id,
+                },
+                LaneFacts {
+                    summary: self.summary(),
+                    rep: self.rep,
+                    infos: self.constfn_infos(),
+                    brands: self.brands(),
+                },
             ),
             self.integrity_flags(),
         )
@@ -1314,12 +1301,14 @@ pub(super) fn facts_key(
 ) -> u64 {
     facts_key_proto(
         keys,
-        logical_key_count,
-        live_inline_slot_count,
-        semantic_generation,
-        object_kind,
-        hole_count,
-        0,
+        LayoutFacts {
+            logical_key_count,
+            live_inline_slot_count,
+            semantic_generation,
+            object_kind,
+            hole_count,
+            proto_id: 0,
+        },
         0,
         0,
     )
@@ -1327,31 +1316,36 @@ pub(super) fn facts_key(
 
 /// The identity facts, the prototype identity, the attribute summary and the
 /// field representation included.
-#[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) fn facts_key_proto(
     keys: u64,
-    logical_key_count: u32,
-    live_inline_slot_count: u32,
-    semantic_generation: u64,
-    object_kind: ShapeObjectKind,
-    hole_count: u32,
-    proto_id: u64,
-    summary: u8,
-    rep: u64,
-) -> u64 {
-    facts_key_proto_with_special(
-        keys,
+    LayoutFacts {
         logical_key_count,
         live_inline_slot_count,
         semantic_generation,
         object_kind,
         hole_count,
         proto_id,
-        summary,
-        rep,
-        &[],
-        &[],
+    }: LayoutFacts,
+    summary: u8,
+    rep: u64,
+) -> u64 {
+    facts_key_proto_with_special(
+        keys,
+        LayoutFacts {
+            logical_key_count,
+            live_inline_slot_count,
+            semantic_generation,
+            object_kind,
+            hole_count,
+            proto_id,
+        },
+        LaneFacts {
+            summary,
+            rep,
+            infos: &[],
+            brands: &[],
+        },
     )
 }
 
@@ -1417,35 +1411,38 @@ pub(super) fn list_identity(node: u32, keys: u64) -> u64 {
 /// exact old fold; ConstFn adds a domain-separated ordered body list. Every
 /// word folded is an ordinal or a heap address ([`list_identity`]; a ConstFn
 /// body as its metadata owner and entry ordinal), never an image address.
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) fn facts_key_proto_with_special(
     list: u64,
-    logical_key_count: u32,
-    live_inline_slot_count: u32,
-    semantic_generation: u64,
-    object_kind: ShapeObjectKind,
-    hole_count: u32,
-    proto_id: u64,
-    summary: u8,
-    rep: u64,
-    infos: &[ConstFnSlotInfo],
-    brands: &[u64],
+    LayoutFacts {
+        logical_key_count,
+        live_inline_slot_count,
+        semantic_generation,
+        object_kind,
+        hole_count,
+        proto_id,
+    }: LayoutFacts,
+    LaneFacts {
+        summary,
+        rep,
+        infos,
+        brands,
+    }: LaneFacts<'_>,
 ) -> u64 {
     // SEEDLINK S3: the scalar facts fold with the driver's seed image rows
     // (`perry_abi::facts`); the kind folds as its DISCRIMINANT (`code`), so
     // every kind hashes apart, and `facts_match` re-checks the enum anyway.
-    let mut h = perry_abi::facts::facts_fold_scalars(
+    let mut h = perry_abi::facts::facts_fold_scalars(perry_abi::facts::ScalarFacts {
         list,
         logical_key_count,
         live_inline_slot_count,
         semantic_generation,
-        object_kind.code(),
+        kind_code: object_kind.code(),
         hole_count,
         proto_id,
         summary,
         rep,
-    );
+    });
     if !infos.is_empty() {
         h = fold_constfn_infos(h, infos);
     }
@@ -1588,12 +1585,21 @@ impl<T: Level> Slot<T> {
     #[inline]
     fn owned(&self) -> Option<&T> {
         // SAFETY: an owned slot points at a live allocation of this slab.
-        (!self.is_shared()).then(|| unsafe { self.0.as_ref() })
+        if self.is_shared() {
+            // No reference to the shared empty, not even an unused one.
+            None
+        } else {
+            Some(unsafe { self.0.as_ref() })
+        }
     }
     #[inline]
     fn owned_mut(&mut self) -> Option<&mut T> {
         // SAFETY: as `owned`; `&mut self` is the slab's exclusive borrow.
-        (!self.is_shared()).then(|| unsafe { self.0.as_mut() })
+        if self.is_shared() {
+            None
+        } else {
+            Some(unsafe { self.0.as_mut() })
+        }
     }
     /// The owned allocation, allocating it first if this is the shared empty.
     #[inline]
@@ -1963,25 +1969,6 @@ fn note_removal(elems_moved: usize) {
     });
 }
 
-/// One `[gc-idlist]` line per copying minor under `PERRY_GC_DIAG=1`,
-/// cumulative. `elems_moved` is the rig falsifier for this change.
-pub(crate) fn id_list_report() {
-    if !crate::gc::diagnostic_hooks::enabled() {
-        return;
-    }
-    let st = ID_LIST_OP_STATS.with(std::cell::Cell::get);
-    if st.removals == 0 {
-        return;
-    }
-    eprintln!(
-        "[gc-idlist] removals={} elems_moved={} bytes_moved={} positions_scanned={}",
-        st.removals,
-        st.elems_moved,
-        st.elems_moved * 4,
-        st.positions_scanned,
-    );
-}
-
 /// A spilled id list: the ids, plus an `id -> index` map built once the list
 /// is large enough for a linear scan to cost more than a hash probe.
 ///
@@ -2168,8 +2155,10 @@ impl Clone for IdList {
                 ids: self.ids,
             },
             Some(v) => {
-                let mut out = IdList::default();
-                out.len = SPILLED;
+                let mut out = IdList {
+                    len: SPILLED,
+                    ids: [LayoutWord(0); 3],
+                };
                 out.set_spill_ptr(Box::into_raw(Box::new(v.clone())));
                 out
             }
@@ -2562,59 +2551,4 @@ impl OwnedChunks {
 #[cfg(test)]
 pub(super) fn snap_image_chunks_next_cell() -> usize {
     CHUNKS.next.as_ptr() as usize
-}
-
-/// Test-only sabotage of [`ShapeRecord::holds_no_minor_edge`]. Witness:
-/// `gc::tests::copying_leaf_queue`.
-#[cfg(test)]
-pub(crate) mod leaf_sabotage {
-    use std::cell::Cell;
-
-    thread_local! {
-        static IGNORE_TOP_LANE: Cell<bool> = const { Cell::new(false) };
-        static CLAIM_ROOTED: Cell<bool> = const { Cell::new(false) };
-    }
-
-    /// The lane mask, minus its top lane when sabotaged: a pointer lane at
-    /// the end of the object reads as non-pointer.
-    pub(super) fn lanes(lanes: u64) -> u64 {
-        if IGNORE_TOP_LANE.with(Cell::get) && lanes != 0 {
-            lanes & !(1u64 << (63 - lanes.leading_zeros()))
-        } else {
-            lanes
-        }
-    }
-
-    /// Every record reads as rooted and noted.
-    pub(super) fn claims_rooted() -> bool {
-        CLAIM_ROOTED.with(Cell::get)
-    }
-
-    pub(crate) struct IgnoreTopLane(bool);
-
-    impl IgnoreTopLane {
-        pub(crate) fn arm() -> Self {
-            Self(IGNORE_TOP_LANE.with(|c| c.replace(true)))
-        }
-    }
-
-    impl Drop for IgnoreTopLane {
-        fn drop(&mut self) {
-            IGNORE_TOP_LANE.with(|c| c.set(self.0));
-        }
-    }
-
-    pub(crate) struct ClaimRooted(bool);
-
-    impl ClaimRooted {
-        pub(crate) fn arm() -> Self {
-            Self(CLAIM_ROOTED.with(|c| c.replace(true)))
-        }
-    }
-
-    impl Drop for ClaimRooted {
-        fn drop(&mut self) {
-            CLAIM_ROOTED.with(|c| c.set(self.0));
-        }
-    }
 }

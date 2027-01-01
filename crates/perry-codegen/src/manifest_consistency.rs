@@ -7,11 +7,11 @@
 //!
 //! It is a unit test so that `cargo-test` runs it whenever this crate is tested. An
 //! integration suite runs on a PR only when the diff names it or touches a source path
-//! mapped to it (`scripts/ci_e2e_scope.py`). `tests/manifest_consistency.rs` therefore
+//! mapped to it (`scripts/ci/ci_e2e_scope.py`). `tests/manifest_consistency.rs` therefore
 //! carries no copy of this check; its other checks (the parameter counts, the reverse
 //! module/binding direction) stay there.
 
-use perry_api_manifest::{ApiKind, API_MANIFEST};
+use perry_api_manifest::{API_MANIFEST, ApiKind};
 
 #[test]
 fn every_dispatch_entry_has_manifest_counterpart() {

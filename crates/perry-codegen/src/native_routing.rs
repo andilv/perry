@@ -315,8 +315,8 @@ mod tests {
         assert!(!flip_off().unprovided("fs"));
         // Bundled, and the registry names no symbol only the wrapper defines:
         // the stdlib's own implementation serves it.
-        let bundled_bcrypt = NativeRouting::new([("bcrypt".into(), bundled("perry_ext_bcrypt"))]);
-        assert!(!bundled_bcrypt.unprovided("bcrypt"));
+        let symbolless = NativeRouting::new([("example".into(), bundled("perry_ext_example"))]);
+        assert!(!symbolless.unprovided("example"));
         // Prefix-registry owners count too.
         let bundled_bun =
             NativeRouting::new([("perry/bun-transpiler".into(), bundled("perry_ext_bun"))]);
@@ -338,16 +338,20 @@ mod tests {
         ] {
             assert!(error.contains(expected), "missing {expected}: {error}");
         }
-        assert!(flip_on()
-            .unprovided_symbol_diagnostic("js_bun_serve", Some("Bun.serve"))
-            .is_none());
+        assert!(
+            flip_on()
+                .unprovided_symbol_diagnostic("js_bun_serve", Some("Bun.serve"))
+                .is_none()
+        );
 
         let disabled_bun =
             NativeRouting::new([("perry/bun-transpiler".into(), bundled("perry_ext_bun"))]);
-        assert!(disabled_bun
-            .unprovided_symbol_diagnostic("js_bun_transpiler_new", None)
-            .unwrap()
-            .contains("perry_ext_bun"));
+        assert!(
+            disabled_bun
+                .unprovided_symbol_diagnostic("js_bun_transpiler_new", None)
+                .unwrap()
+                .contains("perry_ext_bun")
+        );
     }
 
     #[test]
@@ -383,8 +387,10 @@ mod tests {
             flip_off().wrapper_install_hooks(modules),
             vec!["js_ext_net_nm_install"]
         );
-        assert!(flip_on()
-            .wrapper_install_hooks(["fs", "path", "events"])
-            .is_empty());
+        assert!(
+            flip_on()
+                .wrapper_install_hooks(["fs", "path", "events"])
+                .is_empty()
+        );
     }
 }

@@ -1,6 +1,6 @@
 // Adapted from Wasmtime 48.0.5; Apache-2.0 WITH LLVM-exception. See PROVENANCE.md.
 use crate::filesystem::primitives::OpenOptionsExt;
-use crate::filesystem::primitives::{errors, OpenOptions};
+use crate::filesystem::primitives::{OpenOptions, errors};
 use std::ffi::OsString;
 use std::ops::Deref;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -69,12 +69,6 @@ pub(crate) fn dir_options() -> OpenOptions {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .clone()
-}
-
-/// Like `dir_options`, but additionally request the ability to read the
-/// directory entries.
-pub(crate) fn readdir_options() -> OpenOptions {
-    dir_options().readdir_required(true).clone()
 }
 
 /// Open a directory named by a bare path, using the host process' ambient

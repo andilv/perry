@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::process::{Command, Stdio};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
     Mutex,
+    atomic::{AtomicU64, Ordering},
 };
 
 use crate::object::ObjectHeader;
@@ -170,7 +170,7 @@ pub extern "C" fn js_child_process_spawn_background(
             }
         }
 
-        match command.spawn() {
+        match super::default_signals::spawn(&mut command) {
             Ok(child) => {
                 let pid = child.id() as f64;
                 let handle_id = NEXT_HANDLE_ID.fetch_add(1, Ordering::SeqCst);
@@ -232,7 +232,7 @@ pub fn spawn_detached_command(cmd: &str, args: &[&str], cwd: Option<&str>) -> Op
         command.creation_flags(0x00000008 | 0x00000200);
     }
 
-    match command.spawn() {
+    match super::default_signals::spawn(&mut command) {
         Ok(child) => {
             let pid = child.id();
             // Drop the Child handle without wait() — the OS reaps it.
@@ -331,11 +331,11 @@ pub extern "C" fn js_child_process_get_process_status(handle_id_val: f64) -> *mu
 #[unsafe(no_mangle)]
 pub extern "C" fn js_child_process_kill_process(handle_id_val: f64) -> i32 {
     let handle_id = handle_id_val as u64;
-    if let Ok(mut registry) = PROCESS_REGISTRY.lock() {
-        if let Some(mut child) = registry.remove(&handle_id) {
-            let _ = child.kill();
-            return 1;
-        }
+    if let Ok(mut registry) = PROCESS_REGISTRY.lock()
+        && let Some(mut child) = registry.remove(&handle_id)
+    {
+        let _ = child.kill();
+        return 1;
     }
     0
 }

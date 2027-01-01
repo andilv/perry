@@ -1,5 +1,5 @@
 use super::*;
-use crate::codegen_abi::{WordSplit, LAYOUT_BAND_EXOTIC, LAYOUT_KIND_PLAIN, NATIVE_LAYOUT_ROWS};
+use crate::codegen_abi::{LAYOUT_BAND_EXOTIC, LAYOUT_KIND_PLAIN, NATIVE_LAYOUT_ROWS, WordSplit};
 
 fn record() -> ShapeRecord {
     ShapeRecord::new(0, 0, 0, 0, ShapeObjectKind::Ordinary, 0)
@@ -10,9 +10,10 @@ fn reservation_and_identity_absence_never_commit_records() {
     let mut slab = ShapeSlab::new();
     assert_eq!(slab.region.committed_bytes(), 0);
     assert!(slab.record_ptr(ShapeId(SHAPE_ID_BASE + 123)).is_none());
-    assert!(slab
-        .record_ptr(ShapeId(EXOTIC_SHAPE_ID_BASE + 17))
-        .is_none());
+    assert!(
+        slab.record_ptr(ShapeId(EXOTIC_SHAPE_ID_BASE + 17))
+            .is_none()
+    );
     assert_eq!(slab.region.committed_bytes(), 0);
     let id = ShapeId(EXOTIC_SHAPE_ID_BASE + 17);
     let word = LayoutWord::new(LayoutRow(1), LAYOUT_BAND_EXOTIC, LAYOUT_KIND_PLAIN).unwrap();
@@ -41,7 +42,7 @@ fn page_boundary_keeps_partial_page_and_a_slab_without_generations_never_reuses_
         .publish_dynamic(ShapeId(SHAPE_ID_BASE + 6), record())
         .unwrap();
     let start = first.word.row().0;
-    assert!(start >= NATIVE_LAYOUT_ROWS && start % super::DYNAMIC_CHUNK_ROWS == 0);
+    assert!(start >= NATIVE_LAYOUT_ROWS && start.is_multiple_of(super::DYNAMIC_CHUNK_ROWS));
     assert_eq!(second.word.row().0, start + 1);
     slab.remove(first.identity).unwrap();
     assert!(slab.region.committed_bytes() != 0);
@@ -66,9 +67,10 @@ fn page_boundary_keeps_partial_page_and_a_slab_without_generations_never_reuses_
     let low = ShapeId(SHAPE_ID_BASE + 100 + boundary - 1);
     slab.remove(low).unwrap();
     assert!(slab.record_ptr(low).is_none());
-    assert!(slab
-        .record_ptr(ShapeId(SHAPE_ID_BASE + 100 + boundary))
-        .is_some());
+    assert!(
+        slab.record_ptr(ShapeId(SHAPE_ID_BASE + 100 + boundary))
+            .is_some()
+    );
 }
 
 #[test]
@@ -629,12 +631,16 @@ fn agents_reuse_only_their_own_rows() {
     }
     for p in &a_again {
         let row = ShapeSlab::<3>::row_of(p.word);
-        assert!(a_words
-            .iter()
-            .any(|q| ShapeSlab::<3>::row_of(q.word) == row));
-        assert!(b_words
-            .iter()
-            .all(|q| ShapeSlab::<3>::row_of(q.word) != row));
+        assert!(
+            a_words
+                .iter()
+                .any(|q| ShapeSlab::<3>::row_of(q.word) == row)
+        );
+        assert!(
+            b_words
+                .iter()
+                .all(|q| ShapeSlab::<3>::row_of(q.word) != row)
+        );
     }
     // Another agent's word is no row of this one's: it is not issued here.
     assert!(a.handle_record_ptr(b_words[0].word).is_none());
@@ -681,8 +687,17 @@ fn image_constfn_extras_survive_restart_retirement_and_reseeding() {
     }];
     let id = ShapeId(EXOTIC_SHAPE_ID_BASE + 17);
     let word = LayoutWord::new(LayoutRow(1), LAYOUT_BAND_EXOTIC, LAYOUT_KIND_PLAIN).unwrap();
-    let mut image = ShapeRecord::plain_seed_list_templates()[1]
-        .with_plain_row(0x1000, 41, 41, 0, 1, id, word, [0; 2], [0; 2]);
+    let mut image = ShapeRecord::plain_seed_list_templates()[1].with_plain_row(
+        perry_abi::shape_record::PlainSeed {
+            keys: 0x1000,
+            count: 41,
+            live: 41,
+            node: 1,
+            id,
+            word,
+            ..Default::default()
+        },
+    );
     let fresh = image.with_special_facts(0, &infos, &[]);
     // A non-heap header with exactly the image lifetime. A Box free here
     // would be invalid even on the first retirement.
@@ -743,8 +758,17 @@ fn a_copied_record_that_keeps_its_extension_word_is_caught() {
         let id = ShapeId(EXOTIC_SHAPE_ID_BASE + 17 + n);
         let word =
             LayoutWord::new(LayoutRow(1 + n), LAYOUT_BAND_EXOTIC, LAYOUT_KIND_PLAIN).unwrap();
-        ShapeRecord::plain_seed_list_templates()[1]
-            .with_plain_row(0x1000, 41, 41, 0, 1, id, word, [0; 2], [0; 2])
+        ShapeRecord::plain_seed_list_templates()[1].with_plain_row(
+            perry_abi::shape_record::PlainSeed {
+                keys: 0x1000,
+                count: 41,
+                live: 41,
+                node: 1,
+                id,
+                word,
+                ..Default::default()
+            },
+        )
     };
     let boxed = || new_extras(&infos, &[]);
     let mut headers =
@@ -796,8 +820,17 @@ fn retiring_one_image_record_leaves_the_other_header_alone() {
         let word =
             LayoutWord::new(LayoutRow(1 + n), LAYOUT_BAND_EXOTIC, LAYOUT_KIND_PLAIN).unwrap();
         n += 1;
-        let mut row = ShapeRecord::plain_seed_list_templates()[1]
-            .with_plain_row(0x1000, 41, 41, 0, 1, id, word, [0; 2], [0; 2]);
+        let mut row = ShapeRecord::plain_seed_list_templates()[1].with_plain_row(
+            perry_abi::shape_record::PlainSeed {
+                keys: 0x1000,
+                count: 41,
+                live: 41,
+                node: 1,
+                id,
+                word,
+                ..Default::default()
+            },
+        );
         row.extras = (&raw mut *header) as usize as u64 | IMAGE_EXTRAS;
         row
     });

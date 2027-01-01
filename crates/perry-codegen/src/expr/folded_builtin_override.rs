@@ -25,11 +25,12 @@
 //! * arguments are lowered inside each arm, because a diamond runs one arm.
 
 use anyhow::Result;
-use perry_hir::folded_call::{folded_call, FoldedCall, Receiver};
 use perry_hir::Expr;
+use perry_hir::folded_call::{FoldedCall, Receiver, folded_call};
 use std::cell::Cell;
 
-use super::{lower_expr, FnCtx};
+use super::{FnCtx, lower_expr};
+use crate::lower_call::lookup_first;
 use crate::lower_call::property_get::own_override_guard::{
     emit_annotated_array_branch, emit_own_override_branch,
 };
@@ -129,7 +130,7 @@ fn annotated_array_receiver(
 /// The builtin-prototype family a folded node's method belongs to (#11915):
 /// the receiver kind the fold proved. Every row of [`guarded_call`] that is
 /// not a Map, Set or Array method is a Date method.
-fn folded_family(expr: &Expr) -> Option<crate::builtin_proto::BuiltinProto> {
+pub(super) fn folded_family(expr: &Expr) -> Option<crate::builtin_proto::BuiltinProto> {
     use crate::builtin_proto::BuiltinProto;
     guarded_call(expr)?;
     Some(match expr {
@@ -180,6 +181,12 @@ pub(crate) fn try_lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Strin
     if SUPPRESSED_NODE.with(|s| s.get()) == node {
         return Ok(None);
     }
+    if let Some(value) = crate::try_lower!(
+        ctx,
+        crate::lower_call::native::field_head::try_lower_with_owner(ctx, expr)
+    )? {
+        return Ok(Some(value));
+    }
     match expr {
         Expr::ArrayPush { array_id, .. } => crate::method_site::census_inline_tier(
             ctx,
@@ -223,7 +230,8 @@ pub(crate) fn try_lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Strin
         receiver_expr,
         call.method,
     )? {
-        return emit_generic(ctx, receiver_expr, call.method, &call.args).map(Some);
+        return lookup_first::lower_generic(ctx, receiver_expr, call.method, &call.args, 0)
+            .map(Some);
     }
     // An Array method node whose site the facts prove (`method_site`: every
     // receiver value an Array, the member the realm's built-in on each) is
@@ -238,29 +246,45 @@ pub(crate) fn try_lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Strin
             call.method,
         )
     {
-        if !crate::verify_facts::enabled() {
+        let checked = crate::verify_facts::enabled();
+        let free_reread = matches!(call.receiver, Receiver::Local(_))
+            || matches!(receiver_expr, Expr::LocalGet(_) | Expr::This);
+        // The native push arm lowers its arguments before its receiver. An
+        // argument that may assign the field (`this.items.push(this.reset())`)
+        // must find it read already, so the receiver is held across them.
+        let read_first = is_native_push
+            && !free_reread
+            && call.args.iter().any(|arg| {
+                crate::expr::method_site::args_may_observe_lookup(ctx, std::slice::from_ref(*arg))
+            });
+        if !checked {
             crate::method_site::witness_array_member(ctx, "", call.method);
-            return Ok(None);
+            if !read_first {
+                return Ok(None);
+            }
         }
         let key = receiver_expr as *const Expr as usize;
         let method = call.method;
         let emit = |ctx: &mut FnCtx<'_>| -> Result<String> {
-            let recv = match rooting::materialized_receiver_reread(ctx, key) {
-                Some(value) => value,
-                None => lower_expr(ctx, receiver_expr)?,
-            };
-            crate::method_site::witness_array_member(ctx, &recv, method);
+            if checked {
+                let recv = match rooting::materialized_receiver_reread(ctx, key) {
+                    Some(value) => value,
+                    None => lower_expr(ctx, receiver_expr)?,
+                };
+                crate::method_site::witness_array_member(ctx, &recv, method);
+            }
             let _suppressed = Suppressed::enter(node);
             lower_expr(ctx, expr)
         };
-        let free_reread = matches!(call.receiver, Receiver::Local(_))
-            || matches!(receiver_expr, Expr::LocalGet(_) | Expr::This);
         let value = if free_reread {
             emit(ctx)?
         } else {
             let receiver_value = lower_expr(ctx, receiver_expr)?;
             rooting::with_materialized_receiver(ctx, key, &receiver_value, emit)?
         };
+        return Ok(Some(value));
+    }
+    if let Some(value) = proven_map_entry(ctx, expr, &call, receiver_expr)? {
         return Ok(Some(value));
     }
     // A callback loop makes the checked entry's admission itself, and an arrow
@@ -377,7 +401,7 @@ pub(crate) fn try_lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Strin
         }
 
         ctx.current_block = generic_idx;
-        let generic_value = emit_generic(ctx, receiver_expr, method, &call.args)?;
+        let generic_value = lookup_first::lower_generic(ctx, receiver_expr, method, &call.args, 0)?;
         let generic_end = ctx.block().label.clone();
         ctx.block().br(&merge_label);
 
@@ -408,6 +432,53 @@ pub(crate) fn try_lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Strin
     Ok(Some(value))
 }
 
+/// A folded Map node whose site the facts prove (every receiver value a
+/// realm-born Map, the member the realm's built-in on each) is the kind-typed
+/// entry, with no test of its receiver: what the same call lowers to without
+/// the annotation that made the HIR fold it. A get-then-set pair keeps its
+/// one lookup (`map_entry_fusion`); check mode keeps the tests.
+fn proven_map_entry(
+    ctx: &mut FnCtx<'_>,
+    expr: &Expr,
+    call: &FoldedCall<'_>,
+    receiver_expr: &Expr,
+) -> Result<Option<String>> {
+    use perry_hir::folded_call::{SITE_MAP, SITE_MAP_MEMBER_OR_NULLISH, receiver_site};
+    const PROVEN: u16 = SITE_MAP | SITE_MAP_MEMBER_OR_NULLISH;
+    if folded_family(expr) != Some(crate::builtin_proto::BuiltinProto::Map)
+        || ctx.wpfacts_off
+        || !super::collection_brand::enabled()
+        || crate::verify_facts::enabled()
+        || super::map_entry_fusion::is_fused(ctx, expr)
+    {
+        return Ok(None);
+    }
+    let proven = receiver_site(&call.receiver).is_some_and(|site| {
+        ctx.wpfacts
+            .method_sites
+            .get(&(site, call.method.to_string()))
+            .is_some_and(|flags| flags & PROVEN == PROVEN)
+    });
+    if !proven {
+        return Ok(None);
+    }
+    crate::facts_consumed::used();
+    let operands: Vec<&Expr> = std::iter::once(receiver_expr)
+        .chain(call.args.iter().copied())
+        .collect();
+    rooting::with_operands_rooted(ctx, &operands, |ctx, vals| {
+        let blk = ctx.block();
+        let map = crate::expr::unbox_to_i64(blk, &vals[0]);
+        Ok(crate::lower_call::property_get::emit_map_kind_entry(
+            blk,
+            call.method,
+            &map,
+            &vals[1..],
+        ))
+    })
+    .map(Some)
+}
+
 /// The checked entry a folded Array node calls instead of its guard
 /// (#11915), when it has one for its arity, its arguments are order-free
 /// (`args_may_observe_lookup`), and its fold is a plain runtime call.
@@ -422,10 +493,10 @@ fn folded_array_entry(
     // A certified sort selects its operation after the method-identity
     // guard. The shared checked entry would erase the HIR certificate and
     // always call comparator sorting.
-    if let Expr::ArraySort { comparator, .. } = expr {
-        if super::numeric_order::numeric_order(ctx, comparator).is_some() {
-            return None;
-        }
+    if let Expr::ArraySort { comparator, .. } = expr
+        && super::numeric_order::numeric_order(ctx, comparator).is_some()
+    {
+        return None;
     }
     let entry = crate::builtin_proto::array_entry(call.method, call.args.len())?;
     let observing = call
@@ -438,18 +509,18 @@ fn folded_array_entry(
 /// A folded Array method whose arguments could observe WHEN the method is
 /// read (#11915): the receiver, then the proof — the own-override test with
 /// the Array byte, as the guard has it — BEFORE the arguments, which are then
-/// evaluated ONCE; a failed proof takes one generic call, a held one the
-/// unchecked body `js_array_b_<method><argc>`.
+/// evaluated ONCE; a failed proof reads the method there and calls it, a held
+/// one takes the unchecked body `js_array_b_<method><argc>`.
 fn lower_pre_read_entry(
     ctx: &mut FnCtx<'_>,
     receiver_expr: &Expr,
     call: &FoldedCall<'_>,
     entry: &str,
 ) -> Result<String> {
-    use crate::rooting::{open_rooted_group, Repr};
+    use crate::rooting::{Repr, open_rooted_group};
     let receiver_is_array = crate::type_analysis::is_array_expr(ctx, receiver_expr);
     let receiver_value = lower_expr(ctx, receiver_expr)?;
-    let mut group = open_rooted_group(call.args.len() + 1);
+    let mut group = open_rooted_group(call.args.len() + 2);
     // The own-override predicate behind the test may allocate.
     let rooted_recv = group.adopt_emitted(ctx, Repr::Boxed, &receiver_value, true);
     let recv = group.reread_emitted(ctx, rooted_recv);
@@ -480,19 +551,30 @@ fn lower_pre_read_entry(
         );
     }
     ctx.current_block = failed_idx;
+    // The test may have collected.
+    let recv = group.reread_emitted(ctx, rooted_recv);
+    let read = lookup_first::emit_prepare_name(ctx, &recv, call.method);
+    let failed_end = ctx.block().label.clone();
     ctx.block().br(&args_label);
     ctx.current_block = held_idx;
     ctx.block().br(&args_label);
     ctx.current_block = args_idx;
     let patched = ctx.block().phi(
         crate::types::I1,
-        &[("true", &failed_label), ("false", &held_label)],
+        &[("true", &failed_end), ("false", &held_label)],
     );
+    let undefined = crate::nanbox::double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
+    let method = ctx
+        .block()
+        .phi(DOUBLE, &[(&read, &failed_end), (&undefined, &held_label)]);
+    let collects = rooting::any_operand_may_collect(ctx, call.args.iter().copied());
+    let rooted_method = group.adopt_emitted(ctx, Repr::Boxed, &method, collects);
     for (i, arg) in call.args.iter().enumerate() {
         let collects = rooting::any_operand_may_collect(ctx, call.args[i + 1..].iter().copied());
         group.lower(ctx, arg, collects)?;
     }
     let recv = group.reread_emitted(ctx, rooted_recv);
+    let method = group.reread_emitted(ctx, rooted_method);
     let args = group.reread_all(ctx)?;
 
     let generic_idx = ctx.new_cold_block("arrentry.generic");
@@ -504,13 +586,7 @@ fn lower_pre_read_entry(
     ctx.block().cond_br(&patched, &generic_label, &direct_label);
 
     ctx.current_block = generic_idx;
-    let generic_value = crate::builtin_proto::emit_generic_call(
-        ctx,
-        crate::builtin_proto::GenericRead::Receiver,
-        &recv,
-        call.method,
-        &args,
-    );
+    let generic_value = lookup_first::emit_read_call(ctx, call.method, &method, &recv, &args);
     let generic_end = ctx.block().label.clone();
     ctx.block().br(&merge_label);
 
@@ -532,32 +608,6 @@ fn lower_pre_read_entry(
     );
     group.release(ctx);
     Ok(value)
-}
-
-/// The guard's generic arm: the receiver (re-read) and the arguments, each
-/// rooted across the next, then ONE call into the shared runtime helper
-/// (`builtin_proto::emit_generic_call`): the real `Get` — an own property, a
-/// replaced prototype method — and call; the builtin itself continues by name
-/// in the runtime.
-fn emit_generic(
-    ctx: &mut FnCtx<'_>,
-    receiver: &Expr,
-    method: &str,
-    args: &[&Expr],
-) -> Result<String> {
-    let mut operands: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
-    operands.push(receiver);
-    operands.extend(args.iter().copied());
-    rooting::with_operands_rooted(ctx, &operands, |ctx, values| {
-        let (recv, arg_vals) = values.split_first().expect("the receiver is operand 0");
-        Ok(crate::builtin_proto::emit_generic_call(
-            ctx,
-            crate::builtin_proto::GenericRead::Receiver,
-            recv,
-            method,
-            arg_vals,
-        ))
-    })
 }
 
 #[cfg(test)]

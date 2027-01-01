@@ -55,7 +55,7 @@ use super::*;
 use crate::codegen::{FactsArrRep, FactsElemRep, FactsRep};
 use crate::expr::index_get::branch;
 use crate::nanbox::POINTER_MASK_I64;
-use crate::types::{I1, I32, I64, I8, PTR};
+use crate::types::{I1, I8, I32, I64, PTR};
 
 /// The most elements an unrolled walk has.
 const MAX_UNROLL: usize = 8;
@@ -119,12 +119,14 @@ fn walk<'a>(cond: &Expr, then_branch: &'a [Stmt]) -> Option<Walk<'a>> {
     let (prelude, lp) = then_branch.split_at(then_branch.len().checked_sub(1)?);
     let array = match prelude {
         [] => source,
-        [Stmt::Let {
-            id,
-            mutable: false,
-            init: Some(Expr::LocalGet(from)),
-            ..
-        }] if *from == source => *id,
+        [
+            Stmt::Let {
+                id,
+                mutable: false,
+                init: Some(Expr::LocalGet(from)),
+                ..
+            },
+        ] if *from == source => *id,
         _ => return None,
     };
     let Stmt::For {
@@ -304,7 +306,9 @@ fn decide<'a>(ctx: &FnCtx<'_>, cond: &Expr, then_branch: &'a [Stmt]) -> Option<D
     if !rep.im || !ctx.wpfacts.immutable_arrays.contains(&w.source) {
         return None;
     }
-    if crate::expr::array_program_facts(&ctx.wpfacts) != 0 {
+    if crate::expr::array_program_facts(&ctx.wpfacts) != 0
+        || crate::expr::array_iteration::walk_asks(&ctx.wpfacts, Some(w.source))
+    {
         return None;
     }
     let consts = ctx
@@ -452,6 +456,7 @@ fn witness(
         return Ok(());
     }
     let recv = lower_expr(ctx, &Expr::LocalGet(w.source))?;
+    crate::expr::array_iteration::check_walk(ctx, &recv, Some(w.source));
     let miss = ctx.new_cold_block("forof.im.verify_miss");
     let next = ctx.new_block("forof.im.admitted");
     let (miss_l, next_l) = (ctx.block_label(miss), ctx.block_label(next));

@@ -20,16 +20,16 @@ pub(crate) fn resolve_path_to_file_url_posix(path: &str) -> String {
     resolved
 }
 
-/// Percent-encode a file-URL path component (after separator normalization),
-/// keeping the WHATWG path-safe set plus `/` and `:` (drive-letter colon).
+/// Percent-encode a file-URL path (after separator normalization) as Node's
+/// `pathToFileURL`: the WHATWG path percent-encode set, and the characters that
+/// a URL parser would read as a query, a fragment, an escape or a separator.
 pub(crate) fn encode_file_url_path(path: &str) -> String {
     let mut encoded = String::new();
     for b in path.bytes() {
         match b {
-            b'/' | b':' => encoded.push(b as char),
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                encoded.push(b as char)
-            }
+            b'"' | b'#' | b'%' | b'<' | b'>' | b'?' | b'[' | b'\\' | b']' | b'^' | b'`' | b'{'
+            | b'|' | b'}' | b'~' => encoded.push_str(&format!("%{b:02X}")),
+            b'!'..=b'}' => encoded.push(b as char),
             _ => encoded.push_str(&format!("%{b:02X}")),
         }
     }
@@ -56,7 +56,7 @@ pub(crate) fn path_to_file_url_string(path: &str, windows: bool) -> String {
             // inputs pass through resolution unchanged (modulo
             // normalization).
             let preserve_trailing_sep = path.ends_with('\\') || path.ends_with('/');
-            let mut resolved = crate::path::resolve_win32_str(&path);
+            let mut resolved = crate::path::resolve_win32_str(path);
             if preserve_trailing_sep && !resolved.ends_with('\\') {
                 resolved.push('\\');
             }
@@ -69,7 +69,7 @@ pub(crate) fn path_to_file_url_string(path: &str, windows: bool) -> String {
             }
         }
     } else {
-        let resolved = resolve_path_to_file_url_posix(&path);
+        let resolved = resolve_path_to_file_url_posix(path);
         let encoded = encode_file_url_path(&resolved);
         if encoded.starts_with('/') {
             format!("file://{}", encoded)
@@ -90,19 +90,25 @@ pub(crate) fn module_base_to_path(base_f64: f64) -> Option<String> {
         let s = string_from_js_value(base_f64);
         if s.starts_with("file:") {
             return Some(
-                String::from_utf8_lossy(&crate::url_hooks::file_url_to_path_bytes(base_f64, false))
-                    .into_owned(),
+                String::from_utf8_lossy(&crate::url_hooks::file_url_to_path_bytes(
+                    base_f64,
+                    cfg!(windows),
+                ))
+                .into_owned(),
             );
         }
         return Some(s);
     }
-    if let Some(obj) = object_from_f64(base_f64) {
-        if is_url_object_shape(obj) {
-            return Some(
-                String::from_utf8_lossy(&crate::url_hooks::file_url_to_path_bytes(base_f64, false))
-                    .into_owned(),
-            );
-        }
+    if let Some(obj) = object_from_f64(base_f64)
+        && is_url_object_shape(obj)
+    {
+        return Some(
+            String::from_utf8_lossy(&crate::url_hooks::file_url_to_path_bytes(
+                base_f64,
+                cfg!(windows),
+            ))
+            .into_owned(),
+        );
     }
     None
 }

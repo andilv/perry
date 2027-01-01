@@ -19,12 +19,15 @@ impl Model {
             if at == NO_NODE {
                 *p.phase.entry(ph).or_default() += w;
             } else {
-                *p.node.entry(at).or_default() += w;
+                while p.node.len() <= at as usize {
+                    p.node.push(0);
+                }
+                p.node[at as usize] += w;
             }
         }
         p.at = (n, wt, phase);
         if wt >= p.next_curve {
-            p.next_curve = (wt / WorkProfile::STEP + 1) * WorkProfile::STEP;
+            p.next_curve = (wt / WorkProfile::step() + 1) * WorkProfile::step();
             let cons: usize = self.nodes.iter().map(|n| n.cons.len()).sum();
             let succ: usize = self.nodes.iter().map(|n| n.succ.len()).sum();
             let stored_entries = self
@@ -57,10 +60,14 @@ impl Model {
         let Some(p) = self.prof.take() else { return };
         let mut ph: Vec<_> = p.phase.iter().collect();
         ph.sort_by(|a, b| b.1.cmp(a.1));
-        let in_pops: u64 = p.node.values().sum();
+        let in_pops: u64 = p.node.iter().sum();
         eprintln!(
             "perry: wpfacts work total={} in pops={in_pops} phases={ph:?} steps pop-charge={} fast-copy={} copy={} copy-extra={}",
-            self.work_total(), p.step[0], p.step[1], p.step[2], p.step[3]
+            self.work_total(),
+            p.step[0],
+            p.step[1],
+            p.step[2],
+            p.step[3]
         );
         let [sites, shaped, no_ctor] = self.key_shape_census;
         eprintln!(
@@ -74,6 +81,18 @@ impl Model {
             "perry: wpfacts sets logical={logical} stored={stored} distinct={distinct} copies={}",
             self.sets.copies
         );
+        let [learnt, hits, emptied, most] = self.sets.subset_stats;
+        eprintln!(
+            "perry: wpfacts subset memo learnt={learnt} hits={hits} emptied={emptied} most={most} bytes<={}",
+            most.next_power_of_two().max(4) * 8 / 7 * 17
+        );
+        let [learnt, hits, emptied, most, at_pops] = self.sets.offered_stats;
+        eprintln!(
+            "perry: wpfacts offered memo learnt={learnt} hits={hits} at_pops={at_pops} emptied={emptied} most={most} bytes<={}",
+            (most * 8 / 7).next_power_of_two().max(4) * 17
+        );
+        let [deliveries, values] = self.esc_pop_stats;
+        eprintln!("perry: wpfacts escaped at pops deliveries={deliveries} values={values}");
         let mut natives: Vec<_> = p.natives.iter().collect();
         natives.sort_by(|a, b| a.0.cmp(b.0));
         for (name, (runs, sites)) in natives {
@@ -106,13 +125,19 @@ impl Model {
             }
         }
         let mut ks: Vec<_> = p.kind.iter().collect();
-        ks.sort_by(|a, b| (b.1 .1 + b.1 .3).cmp(&(a.1 .1 + a.1 .3)));
+        ks.sort_by_key(|a| std::cmp::Reverse(a.1.1 + a.1.3));
         for (k, (n, w, rn, rw)) in ks.iter().take(25) {
             eprintln!(
                 "perry: wpfacts kindwork {k} applies={n} work={w} attach={rn} attachwork={rw}"
             );
         }
-        let mut ns: Vec<_> = p.node.iter().map(|(n, w)| (*w, *n)).collect();
+        let mut ns: Vec<_> = p
+            .node
+            .iter()
+            .enumerate()
+            .filter(|&(_, &w)| w != 0)
+            .map(|(n, &w)| (w, n as NodeId))
+            .collect();
         ns.sort_unstable_by(|a, b| b.cmp(a));
         for (w, n) in ns.into_iter().take(20) {
             let node = &self.nodes[n as usize];
@@ -121,7 +146,7 @@ impl Model {
                 *kinds.entry(c.kind_name()).or_default() += 1;
             }
             let mut kinds: Vec<_> = kinds.into_iter().collect();
-            kinds.sort_by(|a, b| b.1.cmp(&a.1));
+            kinds.sort_by_key(|a| std::cmp::Reverse(a.1));
             kinds.truncate(6);
             let some: Vec<String> = node
                 .pts
@@ -147,7 +172,7 @@ impl Model {
         let cons: usize = self.nodes.iter().map(|n| n.cons.len()).sum();
         let succ: usize = self.nodes.iter().map(|n| n.succ.len()).sum();
         let pts: usize = self.nodes.iter().map(|n| n.pts.len()).sum();
-        let delta: usize = self.nodes.iter().map(|n| n.delta.len()).sum();
+        let delta: usize = self.nodes.iter().map(|n| self.pending.len(&n.delta)).sum();
         let rss_mb = std::fs::read_to_string("/proc/self/statm")
             .ok()
             .and_then(|t| t.split_whitespace().nth(1)?.parse::<u64>().ok())
@@ -155,7 +180,7 @@ impl Model {
             .unwrap_or(0);
         let succ_cap: usize = self.nodes.iter().map(|n| n.succ.capacity()).sum();
         let delta_cap = self.pending.retained_bytes() / std::mem::size_of::<u32>();
-        let big: usize = self.nodes.iter().filter(|n| n.pts.is_hashed()).count();
+        let big: usize = self.nodes.iter().filter(|n| n.pts.is_large()).count();
         let mut hubs: Vec<(usize, usize)> = self
             .nodes
             .iter()
@@ -230,7 +255,7 @@ impl Model {
     }
 
     /// `PERRY_WPF_FILTER_CHECK`: a token new at the output of a
-    /// `Cons::FieldTruthy` (not ⊤, not a marker) must be in one of its
+    /// `Cons::FieldTruthy` (not ⊤) must be in one of its
     /// hosts' sets now; the first 5 that are not are printed.
     pub(super) fn filter_check(&mut self, n: NodeId, toks: Tokens<'_>) {
         let Some(hosts) = self.ft_check.as_ref().and_then(|m| m.get(&n)) else {
@@ -238,7 +263,7 @@ impl Model {
         };
         let mut bad = Vec::new();
         for &t in toks.iter() {
-            if t == TOP || self.is_marker(t) || self.nodes[n as usize].pts.contains_tok(t) {
+            if t == TOP || self.nodes[n as usize].pts.contains_tok(t) {
                 continue;
             }
             if !hosts
@@ -262,14 +287,14 @@ impl Model {
             let mut rules = Vec::new();
             for &h in &hosts {
                 for c in self.nodes[h as usize].cons.iter() {
-                    if let Cons::FieldTruthy { key, test, dst } = *c {
-                        if dst == n {
-                            rules.push(format!(
-                                "fieldtruthy host {h} key {} test {test} (body {})",
-                                self.key_name(key),
-                                body(self, h)
-                            ));
-                        }
+                    if let Cons::FieldTruthy { key, test, dst } = *c
+                        && dst == n
+                    {
+                        rules.push(format!(
+                            "fieldtruthy host {h} key {} test {test} (body {})",
+                            self.key_name(key),
+                            body(self, h)
+                        ));
                     }
                 }
             }

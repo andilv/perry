@@ -538,7 +538,7 @@ fn test_string_last_index_of_from() {
     assert_eq!(js_string_last_index_of_from(s, c, 0.0, 1), -1); // no 'c' at/before 0
     assert_eq!(js_string_last_index_of_from(s, c, 100.0, 1), 5); // clamp to end
     assert_eq!(js_string_last_index_of_from(s, c, -5.0, 1), -1); // negative → 0
-                                                                 // Not found.
+    // Not found.
     let z = js_string_from_bytes(b"z".as_ptr(), 1);
     assert_eq!(js_string_last_index_of_from(s, z, 100.0, 1), -1);
     // Empty needle → min(position, length).
@@ -918,7 +918,7 @@ fn string_compare_value_heap_and_sso_mixes() {
     assert_eq!(js_string_compare_value(42.0, sso("42")), 0);
     assert_eq!(js_string_compare_value(sso("41"), 42.0), -1);
     assert_eq!(js_string_compare_value(1.5, 2.5), -1); // both numbers coerce
-                                                       // non-string, non-number operands rank as invalid
+    // non-string, non-number operands rank as invalid
     let undef = f64::from_bits(crate::value::JSValue::undefined().bits());
     assert_eq!(js_string_compare_value(undef, heap("x")), -1);
     assert_eq!(js_string_compare_value(heap("x"), undef), 1);
@@ -1579,7 +1579,7 @@ mod split_empty_delimiter_code_units {
         unsafe {
             let part = (crate::array::js_array_get_f64(arr, index as u32).to_bits() & POINTER_MASK)
                 as *const StringHeader;
-            (*part).flags as u32
+            (*part).flags
         }
     }
 
@@ -1846,8 +1846,8 @@ fn ascii_prefix_with_trailing_lone_surrogate_preserves_flag_and_bytes() {
     assert!(!string_as_bytes_for_test(s).is_ascii());
 
     for (out, expect_ascii) in [
-        (js_string_to_lower_case(s), [b'a', b'b', b'c']),
-        (js_string_to_upper_case(s), [b'A', b'B', b'C']),
+        (js_string_to_lower_case(s), *b"abc"),
+        (js_string_to_upper_case(s), *b"ABC"),
     ] {
         let out_bytes = string_as_bytes_for_test(out);
         assert_eq!(&out_bytes[..3], &expect_ascii);

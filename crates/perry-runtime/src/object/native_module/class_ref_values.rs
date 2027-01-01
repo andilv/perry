@@ -11,6 +11,7 @@
 // `class_method_values.rs`), so every item keeps the module path and visibility
 // it had before -- hence line comments, not `//!` inner docs, which are illegal
 // away from the top of a module.
+
 pub(crate) const CLASS_PROTOTYPE_REF_FLAG: u64 = 1u64 << 32;
 
 /// The VALUE of class `class_id`'s constructor: its function object.
@@ -95,13 +96,18 @@ pub(crate) fn class_has_own_method(class_id: u32, method_name: &str) -> bool {
 pub(crate) fn class_has_own_method_bytes(class_id: u32, method_name: &[u8]) -> bool {
     let _no_move = crate::gc::GcSuppressScope::new();
     if crate::object::native_call_method::class_holder::name_is_not_a_prototype_method(method_name)
+        && let Ok(method_name) = std::str::from_utf8(method_name)
+        && class_non_property_method_value(class_id, method_name).is_some()
     {
-        if let Ok(method_name) = std::str::from_utf8(method_name) {
-            if class_non_property_method_value(class_id, method_name).is_some() {
-                return true;
-            }
-        }
+        return true;
     }
+    class_own_data_value(class_id, method_name).is_some()
+}
+
+/// The value of the data property `name` of the class's prototype object. The
+/// caller reads it before it allocates.
+pub(crate) fn class_own_data_value(class_id: u32, name: &[u8]) -> Option<u64> {
+    let _no_move = crate::gc::GcSuppressScope::new();
     let selected = crate::object::class_registry::decl_prototype_identity_id(class_id);
     let word = crate::object::class_holder_word_selected(selected);
     let existing = crate::JSValue::from_bits(word);
@@ -110,15 +116,21 @@ pub(crate) fn class_has_own_method_bytes(class_id: u32, method_name: &[u8]) -> b
             crate::object::class_registry::class_decl_prototype_value_selected(selected).to_bits(),
         );
         if !proto.is_pointer() {
-            return false;
+            return None;
         }
-        proto.as_pointer::<ObjectHeader>() as *const ObjectHeader
+        proto.as_pointer::<ObjectHeader>()
     } else {
-        existing.as_pointer::<ObjectHeader>() as *const ObjectHeader
+        existing.as_pointer::<ObjectHeader>()
     };
-    let key = crate::object::native_call_method::class_holder::MethodKey::bytes(method_name);
-    matches!(unsafe { crate::object::native_call_method::class_holder::chain_method(start, &key) },
-        crate::object::native_call_method::class_holder::ChainMethod::Data { holder, .. } if holder == start)
+    let key = crate::object::native_call_method::class_holder::MethodKey::bytes(name);
+    match unsafe { crate::object::native_call_method::class_holder::chain_method(start, &key) } {
+        crate::object::native_call_method::class_holder::ChainMethod::Data {
+            value,
+            holder,
+            ..
+        } if holder == start => Some(value),
+        _ => None,
+    }
 }
 
 /// A method membership query is a data slot read from the actual chain.
@@ -132,9 +144,9 @@ pub(crate) fn class_instance_has_method(class_id: u32, name: &str) -> bool {
         if !proto.is_pointer() {
             return false;
         }
-        proto.as_pointer::<ObjectHeader>() as *const ObjectHeader
+        proto.as_pointer::<ObjectHeader>()
     } else {
-        existing.as_pointer::<ObjectHeader>() as *const ObjectHeader
+        existing.as_pointer::<ObjectHeader>()
     };
     let key = crate::object::native_call_method::class_holder::MethodKey::bytes(name.as_bytes());
     !matches!(
@@ -217,11 +229,13 @@ pub(crate) fn class_prototype_method_value_at(
     let value = class_method_declaration_value_bytes(
         class_method_home_word(class_id),
         method_name,
-        body,
-        params,
-        synthetic,
-        rest,
-        entry,
+        MethodBody {
+            body,
+            params,
+            synthetic,
+            rest,
+            entry,
+        },
         computed_name,
     );
     // The immutable declaration input distinguishes a literal alias-looking
@@ -249,7 +263,7 @@ pub(crate) fn class_prototype_method_value_at(
 /// has one kind (`proto_member_has_no_string_key` decides it, as the store
 /// below does).
 fn class_kept_method_value(class_id: u32, name: &[u8], known: Option<u32>) -> Option<u64> {
-    use crate::object::class_registry::{class_declaration_value_known, ClassDeclarationValueKind};
+    use crate::object::class_registry::{ClassDeclarationValueKind, class_declaration_value_known};
     let kind =
         if crate::object::class_registry::proto_member_has_no_string_key_bytes(class_id, name) {
             ClassDeclarationValueKind::NonPropertyMethod
@@ -269,6 +283,15 @@ pub(crate) fn class_non_property_method_value(class_id: u32, name: &str) -> Opti
     )
 }
 
+/// The compiled body of a method and its parameters.
+pub(crate) struct MethodBody {
+    pub(crate) body: usize,
+    pub(crate) params: u32,
+    pub(crate) synthetic: bool,
+    pub(crate) rest: bool,
+    pub(crate) entry: usize,
+}
+
 /// The function object of declared class `class_id`'s method `name` whose
 /// closure-convention entry is `code` (its JsFunctionInfo): capture 0 is
 /// `C.prototype`'s ref. Built once per method (the caller caches it), which
@@ -282,21 +305,25 @@ pub(crate) fn class_non_property_method_value(class_id: u32, name: &str) -> Opti
 pub(crate) fn class_method_declaration_value(
     home: f64,
     name: impl AsRef<[u8]>,
-    body: usize,
-    params: u32,
-    synthetic: bool,
-    rest: bool,
-    entry: usize,
-    computed_name: bool,
-) -> f64 {
-    class_method_declaration_value_bytes(
-        home,
-        name.as_ref(),
+    MethodBody {
         body,
         params,
         synthetic,
         rest,
         entry,
+    }: MethodBody,
+    computed_name: bool,
+) -> f64 {
+    class_method_declaration_value_bytes(
+        home,
+        name.as_ref(),
+        MethodBody {
+            body,
+            params,
+            synthetic,
+            rest,
+            entry,
+        },
         computed_name,
     )
 }
@@ -305,11 +332,13 @@ pub(crate) fn class_method_declaration_value(
 pub(crate) fn class_method_declaration_value_bytes(
     home: f64,
     name: &[u8],
-    body: usize,
-    params: u32,
-    synthetic: bool,
-    rest: bool,
-    entry: usize,
+    MethodBody {
+        body,
+        params,
+        synthetic,
+        rest,
+        entry,
+    }: MethodBody,
     computed_name: bool,
 ) -> f64 {
     let scope = crate::gc::RuntimeHandleScope::new();
@@ -407,11 +436,13 @@ pub(crate) fn class_method_entry_declaration_value(class_id: u32, entry: usize, 
     class_method_declaration_value_bytes(
         home,
         &name,
-        body,
-        params,
-        synthetic,
-        rest,
-        entry,
+        MethodBody {
+            body,
+            params,
+            synthetic,
+            rest,
+            entry,
+        },
         computed_name,
     )
 }
@@ -437,9 +468,11 @@ unsafe extern "C" fn native_class_method(
         this.as_f64(),
         args,
         len,
-        params,
-        synthetic,
-        rest,
+        MethodParams {
+            param_count: params,
+            has_synthetic_arguments: synthetic,
+            has_rest: rest,
+        },
         brand,
     )
 }
@@ -534,11 +567,13 @@ mod method_birth_tests {
                 super::class_method_declaration_value(
                     f64::from_bits(crate::value::TAG_UNDEFINED),
                     name,
-                    entry as *const () as usize,
-                    1,
-                    false,
-                    false,
-                    &INFO.info as *const _ as usize,
+                    crate::object::native_module::MethodBody {
+                        body: entry as *const () as usize,
+                        params: 1,
+                        synthetic: false,
+                        rest: false,
+                        entry: &INFO.info as *const _ as usize,
+                    },
                     computed,
                 )
             };

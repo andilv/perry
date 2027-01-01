@@ -5,7 +5,7 @@
 //! had finished collecting. The sweep that followed it moved every other
 //! argument-lowering loop onto `lower_call_args_rooted` /
 //! `lower_operands_rooted` / `lower_operand_list_rooted` (all one
-//! `RootedGroup`). The runtime witnesses are `test_gap_gc_11789_*`; this file
+//! `RootedGroup`). The runtime witnesses are the `*-call-args` cases in `gc/` folders; this file
 //! covers the sites a Linux gap test cannot reach (the `perry/ui` and
 //! `perry/tui` tables) and pins the rest at the IR level.
 //!
@@ -16,7 +16,7 @@
 //! slot and that the consuming call read it back out of that slot.
 
 use crate::testing::temp_slots::{assert_rooted_across, first_call_result};
-use crate::{compile_module, CompileOptions};
+use crate::{CompileOptions, compile_module};
 use perry_hir::types::Type;
 use perry_hir::{Expr, Function, Module, Stmt};
 

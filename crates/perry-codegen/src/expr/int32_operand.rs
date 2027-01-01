@@ -39,12 +39,7 @@ use crate::types::{DOUBLE, I1, I32, I64};
 
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_INT32_OPERANDS").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_INT32_OPERANDS"))
 }
 
 fn int32_literal(e: &Expr) -> bool {
@@ -128,25 +123,30 @@ fn admitted(ctx: &FnCtx<'_>, op: BinaryOp, left: &Expr, right: &Expr) -> bool {
 /// Check mode: the double `value` of a proven operand is an exact int32
 /// double or `-0`.
 fn witness(ctx: &mut FnCtx<'_>, value: &str) {
+    witness_int32(ctx, value, "int32 operand", true);
+}
+
+/// Check mode: the double `value` is an exact int32 double, or `-0` where
+/// `zero_sign_free` (the consumer cannot see the sign of a zero).
+pub(super) fn witness_int32(ctx: &mut FnCtx<'_>, value: &str, what: &str, zero_sign_free: bool) {
     if !crate::verify_facts::enabled() {
         return;
     }
     let bits = ctx.block().bitcast_double_to_i64(value);
     let exact = crate::codegen::emit_typed_i32_plain_guard_and_raw(ctx.block(), value, &bits).0;
-    let nz = ctx.block().icmp_eq(I64, &bits, "-9223372036854775808");
-    let ok = ctx.block().or(I1, &exact, &nz);
+    let ok = if zero_sign_free {
+        let nz = ctx.block().icmp_eq(I64, &bits, "-9223372036854775808");
+        ctx.block().or(I1, &exact, &nz)
+    } else {
+        exact
+    };
     crate::verify_facts::tick(ctx);
     let miss = ctx.new_cold_block("int32.operand.verify_miss");
     let next = ctx.new_block("int32.operand.admitted");
     let (miss_l, next_l) = (ctx.block_label(miss), ctx.block_label(next));
     ctx.block().cond_br(&ok, &next_l, &miss_l);
     ctx.current_block = miss;
-    let site = crate::verify_facts::site_arg(
-        ctx,
-        "int32 operand",
-        crate::verify_facts::Fact::Int32Input,
-        &[],
-    );
+    let site = crate::verify_facts::site_arg(ctx, what, crate::verify_facts::Fact::Int32Input, &[]);
     let _ = crate::verify_facts::check(
         ctx,
         I32,
@@ -163,10 +163,10 @@ fn lower(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<String> {
     if let Expr::Integer(n) = e {
         return Ok((*n as i32).to_string());
     }
-    if super::rest_fields::is_int32_read(ctx, e) {
-        if let Some(word) = crate::try_lower!(ctx, super::rest_fields::try_lower_i32(ctx, e))? {
-            return Ok(word);
-        }
+    if super::rest_fields::is_int32_read(ctx, e)
+        && let Some(word) = crate::try_lower!(ctx, super::rest_fields::try_lower_i32(ctx, e))?
+    {
+        return Ok(word);
     }
     if let Some(word) = super::int32_shadow::load(ctx, e) {
         return Ok(word);
@@ -174,10 +174,9 @@ fn lower(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<String> {
     if let Expr::Binary {
         op, left, right, ..
     } = e
+        && admitted(ctx, *op, left, right)
     {
-        if admitted(ctx, *op, left, right) {
-            return lower_bitwise(ctx, *op, left, right);
-        }
+        return lower_bitwise(ctx, *op, left, right);
     }
     let value = super::lower_expr(ctx, e)?;
     witness(ctx, &value);

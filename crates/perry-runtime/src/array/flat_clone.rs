@@ -78,13 +78,83 @@ pub(crate) fn dense_spread_source(value: f64) -> Option<*const ArrayHeader> {
     if crate::gc_type_is_not_array!(header.obj_type) {
         return None;
     }
-    if crate::array::array_iteration_is_exotic(arr) {
+    // SAFETY: `arr` is the live head just resolved, and its header names it an
+    // Array, which no registered Buffer or typed array is.
+    if unsafe { crate::array::array_iteration_is_exotic_resolved(arr) } {
         return None;
     }
     if !unsafe { super::iterator_step::array_iteration_is_intrinsic(arr) } {
         return None;
     }
     Some(arr)
+}
+
+/// Hand `each` the leading elements of `arr` that are plain Numbers, and
+/// return how many there were. Below the length of a dense array without
+/// element descriptors, `Get` of a Number is its slot, so this runs no program
+/// code and allocates nothing as long as `each` does neither. The caller reads
+/// on from there with the ordinary `Get`; the count is 0 for any other array.
+#[inline]
+pub(crate) fn dense_number_prefix(arr: *const ArrayHeader, each: impl FnMut(f64)) -> u32 {
+    // SAFETY: the resolver's answer.
+    unsafe { dense_prefix(crate::array::clean_arr_ptr(arr), is_number, each) }
+}
+
+/// [`dense_number_prefix`] of any values, up to the first hole, whose `Get`
+/// asks the prototype. `arr` is an answer of `clean_arr_ptr`, or null.
+#[inline(always)]
+pub(crate) unsafe fn dense_value_prefix(arr: *const ArrayHeader, each: impl FnMut(f64)) -> u32 {
+    let no_hole = |value: f64| value.to_bits() != crate::value::TAG_HOLE;
+    dense_prefix(arr, no_hole, each)
+}
+
+fn is_number(value: f64) -> bool {
+    crate::value::JSValue::from_bits(value.to_bits()).is_number()
+}
+
+/// `arr` is an answer of `clean_arr_ptr`.
+#[inline(always)]
+unsafe fn dense_prefix(
+    arr: *const ArrayHeader,
+    takes: impl Fn(f64) -> bool,
+    each: impl FnMut(f64),
+) -> u32 {
+    if arr.is_null() || super::header::receiver_may_be_registered_exotic(arr) {
+        return 0;
+    }
+    // `arr` is a live, forwarding-resolved plain Array, `length` slots are
+    // inside its store, and nothing below can collect or resize it.
+    let len = (*arr).length;
+    if len > (*arr).capacity || crate::array::array_has_element_descriptors_resolved(arr) {
+        return 0;
+    }
+    prefix_resolved(arr, takes, each)
+}
+
+/// [`dense_number_prefix`] of an array [`dense_spread_source`] answered.
+///
+/// # Safety
+/// `arr` is that answer, and `each` neither collects nor resizes it.
+#[inline]
+pub(crate) unsafe fn number_prefix_resolved(arr: *const ArrayHeader, each: impl FnMut(f64)) -> u32 {
+    prefix_resolved(arr, is_number, each)
+}
+
+#[inline(always)]
+unsafe fn prefix_resolved(
+    arr: *const ArrayHeader,
+    takes: impl Fn(f64) -> bool,
+    mut each: impl FnMut(f64),
+) -> u32 {
+    let elements = crate::array::array_elements_ptr(arr) as *const f64;
+    for i in 0..(*arr).length {
+        let value = *elements.add(i as usize);
+        if !takes(value) {
+            return i;
+        }
+        each(value);
+    }
+    (*arr).length
 }
 
 /// Cheap call-spread admission for the overwhelmingly common plain Array.
@@ -95,7 +165,7 @@ pub(crate) fn dense_spread_source(value: f64) -> Option<*const ArrayHeader> {
 /// `%Array.prototype%`. That is the same one-word shape test used by the other
 /// array fast paths. Every mismatch is deliberately inconclusive and falls
 /// through to [`dense_spread_source`]'s complete proof.
-#[inline]
+#[inline(always)]
 pub(crate) fn plain_call_spread_source(value: f64) -> Option<*const ArrayHeader> {
     if crate::array::array_iteration_facts() & 3 != 0 {
         return None;
@@ -132,69 +202,13 @@ pub extern "C" fn js_array_destructure_needs_iterator(value: f64) -> i32 {
     i32::from(dense_spread_source(value).is_none())
 }
 
-/// Element-copy an array [`dense_spread_source`] has already proven ordinary.
-///
-/// `value` is the NaN-boxed receiver rather than a raw pointer because
-/// `js_array_alloc` below is a collection point, so an address read before it may be
-/// retired from-space. Root first, allocate, then re-read BOTH
-/// addresses from their handles.
-///
-/// Holes are the one place a raw copy and the iterator drain disagree: the drain
-/// reads `arr[i]`, which yields `undefined` for a hole, while the slot itself
-/// holds `TAG_HOLE`. Normalize on the way out so `[...[1, , 3]]` stays
-/// `[1, undefined, 3]` and `1 in [...[1, , 3]]` stays `true`.
-///
-/// Both reads of the source go through `clean_arr_ptr`, so a `js_array_grow`
-/// forwarding header (#233) is followed rather than mistaken for the array.
+/// Element-copy an array [`dense_spread_source`] has already proven ordinary
+/// (any other value copies as an empty array). A hole copies as `undefined`,
+/// which is what the iterator reads for it.
 pub(crate) fn dense_spread_copy(value: f64) -> *mut ArrayHeader {
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let src_h = scope.root_nanbox_f64(value);
-    let read_src = || {
-        clean_arr_ptr(
-            crate::value::js_nanbox_get_pointer(src_h.get_nanbox_f64()) as *const ArrayHeader
-        )
-    };
-    unsafe {
-        let src = read_src();
-        if src.is_null() {
-            return js_array_alloc(0);
-        }
-        let len = (*src).length;
-        let result_h =
-            scope.root_nanbox_f64(crate::value::js_nanbox_pointer(js_array_alloc(len) as i64));
-        // Re-read AFTER the allocation: `js_array_alloc` is a collection point,
-        // so an address read before it points into retired from-space.
-        let src = read_src();
-        let array =
-            crate::value::js_nanbox_get_pointer(result_h.get_nanbox_f64()) as *mut ArrayHeader;
-        if src.is_null() || array.is_null() {
-            return js_array_alloc(0);
-        }
-        if len > 0 {
-            let src_elements =
-                crate::array::array_elements_ptr(src as *const ArrayHeader) as *const u64;
-            let dst_elements =
-                crate::array::array_elements_ptr(array as *const ArrayHeader) as *mut u64;
-            // GC_STORE_AUDIT(BARRIERED): bulk copy into an unpublished array,
-            // followed by the exact layout/barrier rebuild below.
-            ptr::copy_nonoverlapping(src_elements, dst_elements, len as usize);
-            // The source's dense prefix (`ek_prefix`, element_kind.rs) proves
-            // `[0, P)` holds no hole, so only `[P, len)` can need the
-            // conversion: a hole-free array copies exactly like
-            // `js_array_clone`, a holey one still reads `undefined` per hole.
-            let prefix = (*src).ek_prefix.min(len) as usize;
-            for i in prefix..len as usize {
-                if ptr::read(dst_elements.add(i)) == crate::value::TAG_HOLE {
-                    // GC_STORE_AUDIT(POINTER_FREE): replaces a hole word with the immediate undefined tag in the fresh clone; no heap edge is stored or overwritten.
-                    ptr::write(dst_elements.add(i), crate::value::TAG_UNDEFINED);
-                }
-            }
-            (*array).length = len;
-            rebuild_array_layout_exact(array);
-            // After the conversion no slot is a hole: the copy is dense.
-            crate::array::ek_birth_prefix(array, len);
-        }
-        array
+    match dense_spread_source(value) {
+        Some(source) => super::dense_append::dense_spread_birth(source, 0),
+        None => js_array_alloc(0),
     }
 }
 
@@ -258,7 +272,10 @@ pub extern "C" fn js_array_flat_depth(arr: *const ArrayHeader, depth: f64) -> *m
         return js_array_alloc(0);
     }
     let scope = crate::gc::RuntimeHandleScope::new();
-    let arr_handle = scope.root_raw_mut_ptr(arr as *mut ArrayHeader);
+    let array = RootedIterArray::new(&scope, arr);
+    // Read before the depth is converted, which can run program code.
+    // SAFETY: `clean_arr_ptr` returned a live array head.
+    let len = unsafe { (*arr).length };
     // ToIntegerOrInfinity(depth): `flat("2")` spreads two levels, and an
     // explicit `undefined` is the default of one.
     let depth = if depth.to_bits() == crate::value::TAG_UNDEFINED {
@@ -267,21 +284,16 @@ pub extern "C" fn js_array_flat_depth(arr: *const ArrayHeader, depth: f64) -> *m
         crate::builtins::js_number_coerce(depth)
     };
     let levels = flat_levels(depth);
-    let arr = arr_handle.with_mut_ptr::<ArrayHeader, _>(|arr| arr as *const ArrayHeader);
-    let recv_value = f64::from_bits(crate::value::JSValue::pointer(arr as *const u8).bits());
+    let recv_value = array.receiver();
     if !unsafe { crate::array::species::default_species_is_certain(recv_value) } {
         // An own `constructor`, a recorded prototype or a `constructor`
         // accessor: the species resolution can run user code and the result
         // may be any object.
-        let result = super::generic::flat_with_species(recv_value, levels);
+        let result = super::generic::flat_with_species(recv_value, len as i64, levels);
         return crate::value::js_nanbox_get_pointer(result) as *mut ArrayHeader;
     }
     let result = js_array_alloc(0);
-    unsafe {
-        arr_handle.with_mut_ptr::<ArrayHeader, _>(|arr_handle_ptr| {
-            js_array_flat_into(result, arr_handle_ptr, levels)
-        })
-    }
+    unsafe { js_array_flat_into(result, array.arr(), len, levels) }
 }
 
 /// Generic `Array.prototype.flat.call(receiver, depth?)` entry. The receiver is
@@ -295,6 +307,8 @@ pub extern "C" fn js_arraylike_flat(receiver: f64, depth: f64) -> f64 {
     // before depth's valueOf runs; boxing allocates, so depth is rooted first.
     let depth_handle = scope.root_nanbox_f64(depth);
     let receiver_handle = scope.root_nanbox_f64(super::generic::to_object(receiver));
+    // Read before the depth is converted, which can run program code.
+    let len = super::generic::al_length(receiver_handle.get_nanbox_f64());
     let depth = depth_handle.get_nanbox_f64();
     let depth = if depth.to_bits() == crate::value::TAG_UNDEFINED {
         1.0
@@ -303,7 +317,7 @@ pub extern "C" fn js_arraylike_flat(receiver: f64, depth: f64) -> f64 {
     };
     // ArraySpeciesCreate(O, 0) on the receiver itself (an Array-subclass
     // instance bears an instance of its species), then FlattenIntoArray.
-    super::generic::flat_with_species(receiver_handle.get_nanbox_f64(), flat_levels(depth))
+    super::generic::flat_with_species(receiver_handle.get_nanbox_f64(), len, flat_levels(depth))
 }
 
 /// ToIntegerOrInfinity(depth) as the number of levels to spread.
@@ -323,44 +337,26 @@ fn flat_levels(depth: f64) -> u32 {
 unsafe fn js_array_flat_into(
     mut result: *mut ArrayHeader,
     src: *const ArrayHeader,
+    len: u32,
     depth_left: u32,
 ) -> *mut ArrayHeader {
-    // A push into `result` can allocate and move `src`; keep the source rooted
-    // and derive its live address for every observable indexed operation.
+    crate::stack_guard::check_native_stack();
+    // A push into `result` can collect, which moves `src`, and a getter can
+    // change it: each element is read from the array as it is now.
     let scope = crate::gc::RuntimeHandleScope::new();
-    let src_handle = scope.root_raw_mut_ptr(src as *mut ArrayHeader);
+    let src = RootedIterArray::new(&scope, src);
     // An exotic read can run a getter, which can collect and move the result.
     let result_handle = scope.root_raw_mut_ptr(result);
-    let len = (*src_handle.get_raw_mut_ptr::<ArrayHeader>()).length as usize;
-    let exotic = crate::array::array_iteration_is_exotic(src);
-    for i in 0..len {
-        let live_src = src_handle.get_raw_mut_ptr::<ArrayHeader>();
-        let element = if exotic {
-            if !crate::array::array_spec_has_index(live_src, i as u32) {
-                continue;
-            }
-            crate::array::array_spec_get(live_src, i as u32)
-        } else {
-            // Slots at or past capacity (a pre-sized `new Array(n)` above the
-            // dense limit) are holes: stop at the backing store.
-            if i >= (*live_src).capacity as usize {
-                break;
-            }
-            let elements =
-                crate::array::array_elements_ptr(live_src as *const ArrayHeader) as *const f64;
-            let element = *elements.add(i);
-            // Per FlattenIntoArray, holes are absent and skipped.
-            if element.to_bits() == crate::value::TAG_HOLE {
-                continue;
-            }
-            element
-        };
+    let mut next = 0;
+    // Per FlattenIntoArray, holes are absent and skipped.
+    while let Some((index, element)) = src.next_present(next, len) {
+        next = index + 1;
         result = result_handle.get_raw_mut_ptr::<ArrayHeader>();
         let mut pushed = false;
         if depth_left > 0 {
             let sub_arr = flattenable_array_ptr(element);
             if !sub_arr.is_null() {
-                result = js_array_flat_into(result, sub_arr, depth_left - 1);
+                result = js_array_flat_into(result, sub_arr, (*sub_arr).length, depth_left - 1);
                 pushed = true;
             }
         }
@@ -396,7 +392,10 @@ crate::cteval!(pure);
 /// `crates/perry-codegen/src/expr/objects_arrays_lit.rs`.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_array_clone_for_spread(boxed: f64) -> *mut ArrayHeader {
-    super::iterator::array_from_spread_value(boxed)
+    match dense_spread_source(boxed) {
+        Some(source) => super::dense_append::dense_spread_birth(source, 0),
+        None => super::iterator::array_from_spread_value(boxed),
+    }
 }
 
 /// Clone an array from a NaN-boxed f64 pointer value.
@@ -405,16 +404,12 @@ pub extern "C" fn js_array_clone_for_spread(boxed: f64) -> *mut ArrayHeader {
 /// Also handles Sets (via registry check) — converts Set to Array transparently.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_array_clone(src: *const ArrayHeader) -> *mut ArrayHeader {
+    let src = crate::value::flat_string_bits(src as u64) as *const ArrayHeader;
     // Strip a NaN-box tag for the registry/string checks below; the
     // raw_addr path is reused for typed-array / Buffer / string
     // detection. Plain-pointer call sites already pass a clean ptr.
     let raw_addr = if !src.is_null() {
-        let bits = src as u64;
-        if (bits >> 48) >= 0x7FF8 {
-            (bits & 0x0000_FFFF_FFFF_FFFF) as usize
-        } else {
-            bits as usize
-        }
+        crate::value::addr_class::word_payload_addr(src as u64)
     } else {
         0
     };
@@ -444,8 +439,7 @@ pub extern "C" fn js_array_clone(src: *const ArrayHeader) -> *mut ArrayHeader {
     // OR via the GC header's obj_type byte when the receiver arrived
     // as a raw pointer (e.g. through a typed-Any local).
     let is_string_src = {
-        let top16 = (src as u64) >> 48;
-        if top16 == 0x7FFF {
+        if crate::value::is_heap_string_bits(src as u64) {
             true
         } else if crate::value::addr_class::is_above_handle_band(raw_addr) {
             unsafe {
@@ -482,11 +476,11 @@ pub extern "C" fn js_array_clone(src: *const ArrayHeader) -> *mut ArrayHeader {
 
     // Check if this is actually a Set (type unknown at compile time)
     if !src.is_null() && crate::set::is_registered_set(src as usize) {
-        return crate::set::js_set_to_array(src as *const crate::set::SetHeader);
+        return crate::collection_hook_slots::js_set_to_array(src as *const crate::set::SetHeader);
     }
     // Check if this is a Map (for Array.from(map) → array of [key, value] pairs)
     if !src.is_null() && crate::map::is_registered_map(src as usize) {
-        return crate::map::js_map_entries(src as *const crate::map::MapHeader);
+        return crate::collection_hook_slots::js_map_entries(src as *const crate::map::MapHeader);
     }
 
     // `Array.from({length: N, 0: ..., 1: ...})` (array-like object) per
@@ -501,19 +495,8 @@ pub extern "C" fn js_array_clone(src: *const ArrayHeader) -> *mut ArrayHeader {
         };
         if crate::gc_type_is_object!(obj_type) {
             let obj = raw_addr as *mut crate::ObjectHeader;
-            // #1668: `[...searchParams]` / `Array.from(searchParams)` yield the
-            // `[key, value]` entry pairs. Detect a URLSearchParams by its shape
-            // (its private entries slot leads the keys array) and return its entries array.
-            // The previous heuristic required `keys_array.length == 1`, but a
-            // URL-adopted URLSearchParams also carries an owner key (2 keys),
-            // so spread fell through to the array-like path and produced `[]`.
-            if crate::url_hooks::try_read_as_search_params(obj).is_some() {
-                let boxed = crate::url_hooks::url_search_params_entries_arr(obj);
-                let bits = boxed.to_bits();
-                let ptr = (bits & 0x0000_FFFF_FFFF_FFFF) as *mut ArrayHeader;
-                if !ptr.is_null() {
-                    return ptr;
-                }
+            if let Some(pairs) = crate::url_hooks::url_search_params_default_entries(obj) {
+                return pairs;
             }
             // #321: per ECMA-262 §23.1.2.1, `Array.from` prefers the ITERATOR
             // protocol (`obj[Symbol.iterator]`) over the array-like `.length`
@@ -587,8 +570,8 @@ pub extern "C" fn js_array_clone(src: *const ArrayHeader) -> *mut ArrayHeader {
     // Strip NaN-box first so the registry lookup sees the real address.
     if !src.is_null() {
         let bits = src as u64;
-        let raw_addr = if (bits >> 48) >= 0x7FF8 {
-            (bits & 0x0000_FFFF_FFFF_FFFF) as usize
+        let raw_addr = if (bits >> 48) != 0 {
+            crate::value::addr_class::word_payload_addr(bits)
         } else if crate::buffer::header_is_owned(bits as usize) {
             // #10694: a raw word must be allocator-owned before the typed-array
             // probe reads its header.
@@ -629,8 +612,7 @@ pub extern "C" fn js_array_clone(src: *const ArrayHeader) -> *mut ArrayHeader {
         let array =
             crate::value::js_nanbox_get_pointer(result_h.get_nanbox_f64()) as *mut ArrayHeader;
         if len > 0 {
-            let src_elements =
-                crate::array::array_elements_ptr(src as *const ArrayHeader) as *const f64;
+            let src_elements = crate::array::array_elements_ptr(src) as *const f64;
             let dst_elements =
                 crate::array::array_elements_ptr(array as *const ArrayHeader) as *mut f64;
             // GC_STORE_AUDIT(BARRIERED): clone bulk copy is followed by exact layout/barrier rebuild.
@@ -660,11 +642,15 @@ pub extern "C" fn js_array_entries(arr: *const ArrayHeader) -> *mut ArrayHeader 
         // reinterpreting its buffer as an Array (#321 effect Context/Layer).
         match receiver_gc_type(arr) {
             t if t == crate::gc::GC_TYPE_MAP => {
-                return crate::map::js_map_entries(arr as *const crate::map::MapHeader);
+                return crate::collection_hook_slots::js_map_entries(
+                    arr as *const crate::map::MapHeader,
+                );
             }
             t if t == crate::gc::GC_TYPE_SET => {
                 // Set entries yield `[value, value]` pairs in JS.
-                let values = crate::set::js_set_to_array(arr as *const crate::set::SetHeader);
+                let values = crate::collection_hook_slots::js_set_to_array(
+                    arr as *const crate::set::SetHeader,
+                );
                 let len = (*values).length;
                 let array = js_array_alloc(len);
                 (*array).length = len;
@@ -688,8 +674,7 @@ pub extern "C" fn js_array_entries(arr: *const ArrayHeader) -> *mut ArrayHeader 
         let array = js_array_alloc(len);
         (*array).length = len;
         clear_array_numeric_layout(array);
-        let src_elements =
-            crate::array::array_elements_ptr(arr as *const ArrayHeader) as *const f64;
+        let src_elements = crate::array::array_elements_ptr(arr) as *const f64;
         let dst_elements =
             crate::array::array_elements_ptr(array as *const ArrayHeader) as *mut f64;
         for i in 0..len as usize {
@@ -729,7 +714,9 @@ pub extern "C" fn js_array_keys(arr: *const ArrayHeader) -> *mut ArrayHeader {
             }
             t if t == crate::gc::GC_TYPE_SET => {
                 // Set `.keys()` is an alias for `.values()`.
-                return crate::set::js_set_to_array(arr as *const crate::set::SetHeader);
+                return crate::collection_hook_slots::js_set_to_array(
+                    arr as *const crate::set::SetHeader,
+                );
             }
             _ => {}
         }
@@ -763,7 +750,9 @@ pub extern "C" fn js_array_values(arr: *const ArrayHeader) -> *mut ArrayHeader {
                 return crate::map::js_map_values(arr as *const crate::map::MapHeader);
             }
             t if t == crate::gc::GC_TYPE_SET => {
-                return crate::set::js_set_to_array(arr as *const crate::set::SetHeader);
+                return crate::collection_hook_slots::js_set_to_array(
+                    arr as *const crate::set::SetHeader,
+                );
             }
             _ => {}
         }
@@ -778,8 +767,7 @@ pub extern "C" fn js_array_values(arr: *const ArrayHeader) -> *mut ArrayHeader {
         let array =
             crate::value::js_nanbox_get_pointer(result_h.get_nanbox_f64()) as *mut ArrayHeader;
         if len > 0 {
-            let src_elements =
-                crate::array::array_elements_ptr(arr as *const ArrayHeader) as *const f64;
+            let src_elements = crate::array::array_elements_ptr(arr) as *const f64;
             let dst_elements =
                 crate::array::array_elements_ptr(array as *const ArrayHeader) as *mut f64;
             // GC_STORE_AUDIT(BARRIERED): values bulk copy is followed by layout/barrier rebuild.

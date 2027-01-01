@@ -6,11 +6,15 @@ use super::perex_match_search::{advance, scan_flags, subject};
 use super::perex_memory::{MemoryBudget, StorageError};
 use super::perex_output::{Offsets, Output, Text};
 use super::perex_replace_storage::{
-    boxed, call_native, call_values, invoke, length, text, List, NativeArgs,
+    List, NativeArgs, boxed, call_native, call_values, invoke, length, text,
 };
 use super::perex_runtime::{self as host, EngineError};
-use super::perex_substitution::{emit, parse, Parts};
+use super::perex_substitution::{Parts, emit, parse};
 use crate::gc::{RuntimeHandle, RuntimeHandleScope};
+use crate::regex::perex_replace_direct::Operands;
+use crate::regex::perex_replace_direct::ReplaceFlags;
+use crate::regex::perex_replace_direct::Replacement;
+use crate::regex::perex_runtime::Limits;
 use crate::string::StringHeader;
 use crate::value::{TAG_NULL, TAG_UNDEFINED};
 use perex::Budget;
@@ -155,21 +159,26 @@ pub(crate) fn regexp_owned(
             None => dispatch::set_last_index(&receiver, 0.0)?,
         }
     }
-    let bound = subject(input)?;
-    let reuse = api::Reuse::new(&scope, &receiver, input, &bound, &mut budget);
+    let bound = subject(input.dup())?;
+    let reuse = api::Reuse::new(&scope, &receiver, input.dup(), &bound, &mut budget);
     if super::perex_replace_direct::admissible(&receiver, &reuse) {
         return super::perex_replace_direct::replace(
             &scope,
-            &receiver,
-            &input,
+            Operands {
+                receiver: &receiver,
+                input: &input,
+            },
             &bound,
             &reuse,
-            global,
-            unicode,
-            &replacement,
-            template.as_ref(),
-            &mut budget,
-            &memory,
+            ReplaceFlags { global, unicode },
+            Replacement {
+                replacement: &replacement,
+                template: template.as_ref(),
+            },
+            Limits {
+                budget: &mut budget,
+                memory: &memory,
+            },
         );
     }
     // Only the general path collects results; the direct one never did. The
@@ -186,8 +195,10 @@ pub(crate) fn regexp_owned(
             &receiver,
             &input,
             true,
-            &mut budget,
-            &memory,
+            Limits {
+                budget: &mut budget,
+                memory: &memory,
+            },
             &mut host::poll,
             Some(&reuse),
             owner.as_ref(),
@@ -250,7 +261,7 @@ pub(crate) fn regexp_owned(
         args.reset(count + 4)?;
         // SAFETY: `args` is not reset again before `local` is dropped at the
         // end of this iteration (or by an early return).
-        unsafe { args.root(&local) };
+        let _rooted = unsafe { args.root(&local) };
         args.set(0, boxed(&matched));
         for capture in 1..=count {
             let capture_scope = RuntimeHandleScope::new();
@@ -469,8 +480,8 @@ pub(crate) fn string(
     } else {
         Some(text(&scope, &replacement)?)
     };
-    let source = subject(input)?;
-    let pattern = subject(needle)?;
+    let source = subject(input.dup())?;
+    let pattern = subject(needle.dup())?;
     let mut positions = Offsets::new();
     super::perex_literal_search::positions(
         &source,

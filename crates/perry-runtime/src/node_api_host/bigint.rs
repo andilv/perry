@@ -31,7 +31,7 @@ fn twos_complement(limbs: &mut [u64]) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_bigint_words(
+pub(crate) unsafe extern "C" fn napi_create_bigint_words(
     env: NapiEnv,
     sign_bit: i32,
     word_count: usize,
@@ -69,7 +69,7 @@ pub unsafe extern "C" fn napi_create_bigint_words(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_value_bigint_words(
+pub(crate) unsafe extern "C" fn napi_get_value_bigint_words(
     env: NapiEnv,
     value: NapiValue,
     sign_bit: *mut i32,
@@ -86,7 +86,7 @@ pub unsafe extern "C" fn napi_get_value_bigint_words(
     let mut limbs = match bigint_limbs(env, value) {
         Ok(limbs) => limbs,
         Err(NapiStatus::BigintExpected) => {
-            return set_status(env, NapiStatus::BigintExpected, "value must be a BigInt")
+            return set_status(env, NapiStatus::BigintExpected, "value must be a BigInt");
         }
         Err(status) => return set_status(env, status, "value is not a live handle"),
     };

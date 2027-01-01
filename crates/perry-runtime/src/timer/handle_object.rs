@@ -1,7 +1,7 @@
 //! The JS-visible `Timeout` / `Immediate` handle object (#340/#341).
 //!
 //! Split out of `timer.rs` to keep that file under the 2000-line size gate
-//! (`scripts/check_file_size.sh`). The boundary is the whole of the handle's
+//! (`scripts/check/check_file_size.sh`). The boundary is the whole of the handle's
 //! object model and nothing else: its two class ids, the packed
 //! `ObjectMeta.native_state` word, the per-realm prototype singletons and
 //! their GC root scan, the prototype/constructor installers, the receiver
@@ -25,7 +25,8 @@ use super::*;
 // `Symbol.toPrimitive`. The registry id rides in `ObjectMeta.native_state`, so
 // the id stays the runtime's internal currency.
 //
-// State word: bit 0 present, bit 1 immediate, bits 8.. the timer id.
+// State word: bit 0 present, bit 1 immediate, bit 2 `unref()` was the last of
+// `ref()` and `unref()`, bits 8.. the timer id.
 // ===========================================================================
 
 /// Class ids in the web-builtin block. `0x2401..=0x2406` are
@@ -36,6 +37,7 @@ pub(crate) const IMMEDIATE_CLASS_ID: u32 = crate::native_class_ids::IMMEDIATE;
 
 const TIMER_STATE_PRESENT: u64 = 1;
 const TIMER_STATE_IMMEDIATE: u64 = 1 << 1;
+const TIMER_STATE_UNREF: u64 = 1 << 2;
 const TIMER_STATE_ID_SHIFT: u32 = 8;
 
 crate::perry_thread_local! {
@@ -107,6 +109,49 @@ pub(crate) fn timer_handle_parts(value: f64) -> Option<(i64, bool)> {
     }
 }
 
+/// The metadata record of a value [`timer_handle_parts`] accepts.
+pub(super) fn timer_state_ptr(value: f64) -> Option<*mut crate::object::ObjectMeta> {
+    timer_handle_parts(value)?;
+    let obj = (value.to_bits() & crate::value::POINTER_MASK) as *mut crate::object::ObjectHeader;
+    // `timer_handle_parts` has read this record, so it is not null.
+    Some(unsafe { crate::meta_read!(crate::meta_obj_runtime_born!(obj)) })
+}
+
+/// `ref()`/`unref()` through the handle. The handle remembers it too: the
+/// registry forgets the id of a timer that ended after 65,536 others.
+pub(crate) fn set_handle_ref(handle: f64, id: i64, has_ref: bool) {
+    if let Some(meta) = timer_state_ptr(handle) {
+        unsafe {
+            if has_ref {
+                (*meta).native_state &= !TIMER_STATE_UNREF;
+            } else {
+                (*meta).native_state |= TIMER_STATE_UNREF;
+            }
+        }
+    }
+    if has_ref {
+        js_timer_ref(id);
+    } else {
+        js_timer_unref(id);
+    }
+}
+
+pub(super) fn handle_has_ref(handle: f64, id: i64) -> bool {
+    let unref = timer_state_ptr(handle)
+        .is_some_and(|meta| unsafe { (*meta).native_state & TIMER_STATE_UNREF != 0 });
+    !unref && js_timer_has_ref(id) != 0
+}
+
+/// Give a `Timeout` that starts again its new id. The ref state stays.
+pub(super) fn set_timeout_id(handle: f64, id: i64) {
+    if let Some(meta) = timer_state_ptr(handle) {
+        unsafe {
+            let unref = (*meta).native_state & TIMER_STATE_UNREF;
+            (*meta).native_state = timer_state_word(id, CallbackTimerKind::Timeout) | unref;
+        }
+    }
+}
+
 /// The timer id behind a JS value, for `clearTimeout` and friends.
 pub(super) fn timer_handle_id(value: f64) -> Option<i64> {
     timer_handle_parts(value).map(|(id, _)| id)
@@ -147,7 +192,7 @@ extern "C" fn timer_proto_ref_thunk(
 ) -> f64 {
     let (this, id) = timer_receiver(_this);
     if let Some(id) = id {
-        js_timer_ref(id);
+        set_handle_ref(this, id, true);
     }
     this
 }
@@ -158,7 +203,7 @@ extern "C" fn timer_proto_unref_thunk(
 ) -> f64 {
     let (this, id) = timer_receiver(_this);
     if let Some(id) = id {
-        js_timer_unref(id);
+        set_handle_ref(this, id, false);
     }
     this
 }
@@ -167,9 +212,9 @@ extern "C" fn timer_proto_has_ref_thunk(
     _c: *const crate::closure::ClosureHeader,
     this: crate::closure::JsThis,
 ) -> f64 {
-    let (_, id) = timer_receiver(this);
+    let (this, id) = timer_receiver(this);
     match id {
-        Some(id) if js_timer_has_ref(id) != 0 => {
+        Some(id) if handle_has_ref(this, id) => {
             f64::from_bits(crate::value::JSValue::bool(true).bits())
         }
         Some(_) => f64::from_bits(crate::value::JSValue::bool(false).bits()),
@@ -183,10 +228,68 @@ extern "C" fn timer_proto_refresh_thunk(
     _this: crate::closure::JsThis,
 ) -> f64 {
     let (this, id) = timer_receiver(_this);
-    if let Some(id) = id {
-        js_timer_refresh(id);
+    match id {
+        Some(id) => kept_start::refresh(this, id),
+        None => this,
     }
-    this
+}
+
+/// `t._idleStart`: in Node an own field that `insert` writes. Next.js reads it
+/// after `setTimeout` and gives a group of timers one start, so that nothing
+/// runs between them; without a number there it warns and leaves them apart.
+/// A timer that was cleared has none here.
+/// An earlier start also runs the timer earlier; Node looks at it only when the
+/// first timer of the same delay is due.
+extern "C" fn timer_proto_idle_start_getter_thunk(
+    _c: *const crate::closure::ClosureHeader,
+    this: crate::closure::JsThis,
+) -> f64 {
+    let (this, id) = timer_receiver(this);
+    id.and_then(|id| {
+        let origin = ensure_initialized();
+        store::with_current(|timers| timers.idle_start(id, origin))
+            .or_else(|| kept_start::idle_start(this))
+    })
+    .unwrap_or(f64::from_bits(crate::value::TAG_UNDEFINED))
+}
+
+extern "C" fn timer_proto_idle_start_setter_thunk(
+    _c: *const crate::closure::ClosureHeader,
+    this: crate::closure::JsThis,
+    value: f64,
+) -> f64 {
+    let (_, id) = timer_receiver(this);
+    let start = crate::value::JSValue::from_bits(value.to_bits());
+    if let Some(id) = id
+        && start.is_number()
+        && value.is_finite()
+    {
+        let origin = ensure_initialized();
+        if store::with_current(|timers| timers.set_idle_start(id, origin, value)) {
+            sync_loop_timer();
+        }
+    }
+    f64::from_bits(crate::value::TAG_UNDEFINED)
+}
+
+/// One accessor on the prototype costs a timer nothing; an own field would.
+fn install_idle_start(proto: *mut crate::object::ObjectHeader) {
+    let get = crate::closure::js_closure_alloc(
+        crate::fn_info!(timer_proto_idle_start_getter_thunk, 0; with_name("get _idleStart"), with_declared(0)),
+        0,
+    );
+    let set = crate::closure::js_closure_alloc(
+        crate::fn_info!(timer_proto_idle_start_setter_thunk, 1; with_name("set _idleStart"), with_declared(1)),
+        0,
+    );
+    if get.is_null() || set.is_null() {
+        return;
+    }
+    for (closure, name, length) in [(get, "get _idleStart", 0), (set, "set _idleStart", 1)] {
+        crate::object::native_module::set_bound_native_closure_metadata(closure, name, length);
+    }
+    let bits = |closure| crate::value::js_nanbox_pointer(closure as i64).to_bits();
+    unsafe { crate::object::install_builtin_accessor(proto, "_idleStart", bits(get), bits(set)) };
 }
 
 /// #10522: `t.ref()` / `t.unref()` / `t.hasRef()` / `t.refresh()` answered
@@ -278,22 +381,20 @@ pub(crate) unsafe fn try_timer_method_fast_dispatch(object: f64, name: &[u8]) ->
     // The thunks' bodies, with the receiver already in hand.
     Some(match name {
         b"unref" => {
-            js_timer_unref(id);
+            set_handle_ref(object, id, false);
             object
         }
         b"ref" => {
-            js_timer_ref(id);
+            set_handle_ref(object, id, true);
             object
         }
-        b"hasRef" => f64::from_bits(crate::value::JSValue::bool(js_timer_has_ref(id) != 0).bits()),
-        _ => {
-            js_timer_refresh(id);
-            object
-        }
+        b"hasRef" => f64::from_bits(crate::value::JSValue::bool(handle_has_ref(object, id)).bits()),
+        _ => kept_start::refresh(object, id),
     })
 }
 
-fn clear_every_kind(id: i64) {
+fn clear_every_kind(timer: f64, id: i64) {
+    kept_start::take(timer);
     clearTimeout(id);
     clearInterval(id);
     clearImmediate(id);
@@ -305,7 +406,7 @@ extern "C" fn timer_proto_close_thunk(
 ) -> f64 {
     let (this, id) = timer_receiver(_this);
     if let Some(id) = id {
-        clear_every_kind(id);
+        clear_every_kind(this, id);
     }
     this
 }
@@ -315,9 +416,9 @@ extern "C" fn timer_proto_dispose_thunk(
     _c: *const crate::closure::ClosureHeader,
     this: crate::closure::JsThis,
 ) -> f64 {
-    let (_, id) = timer_receiver(this);
+    let (this, id) = timer_receiver(this);
     if let Some(id) = id {
-        clear_every_kind(id);
+        clear_every_kind(this, id);
     }
     f64::from_bits(crate::value::TAG_UNDEFINED)
 }
@@ -459,6 +560,9 @@ fn build_timer_prototypes() {
             );
         }
         install_timer_constructor(proto, name);
+        if !is_immediate {
+            install_idle_start(proto);
+        }
         install_timer_symbol_method(
             proto,
             "dispose",

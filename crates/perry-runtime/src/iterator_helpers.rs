@@ -11,12 +11,12 @@
 //! underlying iterator through such a record, or directly through a helper
 //! whose `next` is the intrinsic one, without allocating result objects.
 
-use crate::closure::{is_closure_ptr, ClosureHeader, JsThis};
+use crate::closure::{ClosureHeader, JsThis, is_closure_ptr};
 // #7564: `make_iter_result` is the one rooted, shared-shape constructor in
 // `crate::iter_result`.
 use crate::iter_result::make_iter_result;
-use crate::object::{js_object_alloc, js_object_get_field, js_object_set_field, ObjectHeader};
-use crate::value::{js_nanbox_get_pointer, js_nanbox_pointer, JSValue, TAG_UNDEFINED};
+use crate::object::{ObjectHeader, js_object_alloc, js_object_get_field, js_object_set_field};
+use crate::value::{JSValue, TAG_UNDEFINED, js_nanbox_get_pointer, js_nanbox_pointer};
 use std::cell::Cell;
 
 pub(crate) mod hooks;
@@ -24,9 +24,10 @@ mod proto_methods;
 mod statics;
 mod zip;
 pub(crate) use proto_methods::install_prototype_methods;
-pub use proto_methods::{
-    dispatch_iterator_helper_method, is_iterator_helper_method,
-    maybe_dispatch_helper_on_builtin_iterator, maybe_dispatch_helper_on_iterator,
+pub use proto_methods::is_iterator_helper_method;
+pub(crate) use proto_methods::{
+    dispatch_iterator_helper_method, maybe_dispatch_helper_on_builtin_iterator,
+    maybe_dispatch_helper_on_iterator,
 };
 pub use statics::js_iterator_from;
 pub(crate) use statics::{
@@ -96,7 +97,7 @@ const GEN_RUNNING: f64 = 2.0;
 const GEN_DONE: f64 = 3.0;
 
 pub fn is_iterator_helper_addr(addr: usize) -> bool {
-    if addr < 0x1000 || (addr as u64) >> 48 != 0 {
+    if !crate::value::addr_class::is_plausible_heap_addr(addr) {
         return false;
     }
     unsafe {
@@ -113,8 +114,9 @@ fn undefined() -> f64 {
     f64::from_bits(TAG_UNDEFINED)
 }
 
-/// ECMAScript "is an Object" (functions included).
-pub(crate) fn is_object(value: f64) -> bool {
+/// Is a slot of a helper set to a record or helper of this module? The test of
+/// ECMAScript for an Object is [`statics::is_js_object`].
+fn holds_record(value: f64) -> bool {
     JSValue::from_bits(value.to_bits()).is_pointer()
 }
 
@@ -284,7 +286,7 @@ pub(crate) unsafe fn close_normal(iterated: f64) {
     if !crate::object::value_is_callable(ret) {
         type_error("Iterator return method is not a function");
     }
-    if !is_object(call(ret, target.get_nanbox_f64(), &[])) {
+    if !statics::is_js_object(call(ret, target.get_nanbox_f64(), &[])) {
         type_error("Iterator result is not an object");
     }
 }
@@ -412,7 +414,7 @@ unsafe fn run_op(
         }
         OP_FLATMAP => loop {
             let inner = field(h(), F_STATE);
-            if is_object(inner) {
+            if holds_record(inner) {
                 close.set(true);
                 if let Some(value) = helper_step(inner) {
                     return Some(value);
@@ -430,7 +432,7 @@ unsafe fn run_op(
         // A step error is not closed: only the active inner iterator is open.
         OP_CONCAT => loop {
             let inner = field(h(), F_STATE);
-            if is_object(inner) {
+            if holds_record(inner) {
                 if let Some(value) = helper_step(inner) {
                     return Some(value);
                 }
@@ -445,7 +447,7 @@ unsafe fn run_op(
             let item = crate::array::js_array_get_f64(list, index * 2);
             let method = crate::array::js_array_get_f64(list, index * 2 + 1);
             let iter = call(method, item, &[]);
-            if !is_object(iter) {
+            if !statics::is_js_object(iter) {
                 type_error("Iterator is not an object");
             }
             set_field(h(), F_STATE, get_iterator_direct(iter));
@@ -515,18 +517,19 @@ pub(crate) unsafe fn helper_return(obj: *mut ObjectHeader) -> f64 {
         }
         let inner = field(h(), F_STATE);
         if op == OP_CONCAT {
-            if is_object(inner) {
+            if holds_record(inner) {
                 close_normal(inner);
             }
             return;
         }
-        if op == OP_FLATMAP && is_object(inner) {
-            if let Err(error) = crate::exception::catch_thrown(|| close_normal(inner)) {
-                let scope = crate::gc::RuntimeHandleScope::new();
-                let error = error.root(&scope);
-                close_quietly(field(h(), F_ITERATED));
-                crate::exception::rethrow_caught(error.caught());
-            }
+        if op == OP_FLATMAP
+            && holds_record(inner)
+            && let Err(error) = crate::exception::catch_thrown(|| close_normal(inner))
+        {
+            let scope = crate::gc::RuntimeHandleScope::new();
+            let error = error.root(&scope);
+            close_quietly(field(h(), F_ITERATED));
+            crate::exception::rethrow_caught(error.caught());
         }
         close_normal(field(h(), F_ITERATED));
     });

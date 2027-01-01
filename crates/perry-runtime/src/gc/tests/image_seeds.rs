@@ -12,6 +12,9 @@ use crate::array::ArrayHeader;
 use crate::codegen_abi::{LayoutWord, PerryStaticLayoutRequestV1, PerryStaticSeedV1};
 use crate::gc::*;
 use crate::object::layout_desc::PerryLayoutKey;
+use crate::object::shapes::LaneFacts;
+use crate::object::shapes::LayoutFacts;
+use crate::object::shapes::layout_registration::DeclaredRow;
 use crate::object::static_shapes::fixtures::fixture_word;
 use crate::object::{shapes, static_shapes};
 
@@ -251,6 +254,7 @@ fn a_cell_that_does_not_hold_the_atoms_strings_stops_startup() {
 /// and a by-names walk of the same keys still answers the cell.
 #[test]
 fn an_object_born_from_the_cell_keeps_its_identity_through_collections() {
+    crate::pheap::scan::test_force_scan();
     let _list = hold_list();
     crate::test_support::bootstrap_test_thread();
     // The handle scope is the object's only root. A full collection traces
@@ -515,7 +519,7 @@ fn born_seed_rows_walk(
             ck::seed_image_node_keys(&ck::SharedLayout::shape_cache_entry(), 1, list, 2, true);
         (
             born && !again,
-            seeded.node() == 2 && seeded.view().arr() as usize == list as usize,
+            seeded.node() == 2 && std::ptr::eq(seeded.view().arr(), list),
         )
     };
     let (born, published) = match sabotage {
@@ -599,17 +603,12 @@ fn born_seed_record(
         node: 1,
         flags: SEED_KEYS_PLAIN | SEED_RECORD_IMAGED,
         facts: f::integrity_facts_key(
-            f::facts_finish(f::facts_fold_scalars(
-                f::list_identity(2, 0),
-                2,
-                2,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            )),
+            f::facts_finish(f::facts_fold_scalars(perry_abi::facts::ScalarFacts {
+                list: f::list_identity(2, 0),
+                logical_key_count: 2,
+                live_inline_slot_count: 2,
+                ..Default::default()
+            })),
             0,
         ),
         // A bit this agent did not seed: birth must drop it.
@@ -944,17 +943,15 @@ fn born_constfn_seed_record(
         node: 1,
         flags: SEED_KEYS_PLAIN | SEED_RECORD_IMAGED,
         facts: perry_abi::facts::facts_finish(perry_abi::facts::facts_fold_constfn(
-            perry_abi::facts::facts_fold_scalars(
-                perry_abi::facts::list_identity(2, 0),
-                2,
-                2,
-                0,
-                perry_abi::ShapeObjectKind::Ordinary.code(),
-                0,
-                perry_abi::facts::PROTO_ID_DEFAULT,
-                0,
-                row.rep,
-            ),
+            perry_abi::facts::facts_fold_scalars(perry_abi::facts::ScalarFacts {
+                list: perry_abi::facts::list_identity(2, 0),
+                logical_key_count: 2,
+                live_inline_slot_count: 2,
+                kind_code: perry_abi::ShapeObjectKind::Ordinary.code(),
+                proto_id: perry_abi::facts::PROTO_ID_DEFAULT,
+                rep: row.rep,
+                ..Default::default()
+            }),
             [(1, 0)].into_iter(),
         )),
         colour_mask: [0; 2],
@@ -990,16 +987,20 @@ fn born_constfn_seed_record(
             ck::seed_image_node_keys(&ck::SharedLayout::shape_cache_entry(), 1, list, 2, true);
         let got = shapes::intern_static_layout(
             keys.view(),
-            2,
-            2,
-            0,
-            shapes::ShapeObjectKind::Ordinary,
-            0,
-            shapes::PROTO_ID_DEFAULT,
-            0,
-            row.rep,
-            &infos,
-            &[],
+            LayoutFacts {
+                logical_key_count: 2,
+                live_inline_slot_count: 2,
+                semantic_generation: 0,
+                object_kind: shapes::ShapeObjectKind::Ordinary,
+                hole_count: 0,
+                proto_id: shapes::PROTO_ID_DEFAULT,
+            },
+            LaneFacts {
+                summary: 0,
+                rep: row.rep,
+                infos: &infos,
+                brands: &[],
+            },
             crate::codegen_abi::PublishedShape {
                 identity: crate::codegen_abi::ShapeId(seed.request.shape_id),
                 word,
@@ -1089,7 +1090,7 @@ fn band_for(
     use crate::codegen_abi::{
         PerryBandEdgeV1, PerryBandNodeV1, PerryStaticBandV1, SEED_IMAGE_NO_NODE,
     };
-    use perry_abi::facts::{edge_slot_hash, NO_NODE};
+    use perry_abi::facts::{NO_NODE, edge_slot_hash};
     use perry_abi::{PerryBandFactsV1, PerryBandIdListV1, PerryBandNodeShapesV1};
     let mut nodes = vec![PerryBandNodeV1 {
         addr: std::ptr::null(),
@@ -1431,17 +1432,12 @@ fn value_done_nodes(
 fn value_done_facts() -> u64 {
     use perry_abi::facts as f;
     f::integrity_facts_key(
-        f::facts_finish(f::facts_fold_scalars(
-            f::list_identity(2, 0),
-            2,
-            2,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        )),
+        f::facts_finish(f::facts_fold_scalars(perry_abi::facts::ScalarFacts {
+            list: f::list_identity(2, 0),
+            logical_key_count: 2,
+            live_inline_slot_count: 2,
+            ..Default::default()
+        })),
         0,
     )
 }
@@ -1496,10 +1492,12 @@ fn born_desc_row_from(
             word,
             0,
             keys.view(),
-            2,
-            2,
-            shapes::PROTO_ID_DEFAULT,
-            0,
+            DeclaredRow {
+                key_count: 2,
+                slot_count: 2,
+                proto_id: shapes::PROTO_ID_DEFAULT,
+                rep: 0,
+            },
             &row,
             image.as_ref(),
         );
@@ -1756,9 +1754,11 @@ fn a_restart_reseeds_on_the_kept_image_records() {
         let owners = shapes::verify_extras_owners();
         assert!(owners.1 >= 2, "both records are image-owned: {owners:?}");
         // The second record learns through its header; the first does not.
-        assert!(shapes::shape_record_for_word(words[1])
-            .unwrap()
-            .deprecate_special_to_any(1));
+        assert!(
+            shapes::shape_record_for_word(words[1])
+                .unwrap()
+                .deprecate_special_to_any(1)
+        );
         assert_eq!(to_any(), [0, 2]);
         crate::image_restart::perry_image_restart_v1();
         for row in rows {

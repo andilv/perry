@@ -186,6 +186,41 @@ static mut LITERAL_FAMILY: PerryLayoutDesc = PerryLayoutDesc {
     _tail_pad: [0; crate::object::layout_desc::LAYOUT_DESC_TAIL_PAD],
 };
 
+/// A class family instance with every slot the hole, and two of its keys: a
+/// late one and a declared one.
+pub(crate) unsafe fn class_family_object() -> (*mut ObjectHeader, [*const crate::StringHeader; 2]) {
+    crate::gc::initialize_runtime_fixture();
+    let desc = std::ptr::addr_of!(CLASS_HOLEY);
+    let object = crate::object::layout_desc::perry_alloc_layout(desc);
+    (object, [H_A.string, H_B.string])
+}
+
+/// Three layouts of the keys a, b, c, d: optional and required keys in
+/// position order, the same with permuted slots, and optional keys alone.
+pub(crate) fn hole_layouts() -> ([*const PerryLayoutDesc; 3], [*const crate::StringHeader; 4]) {
+    (
+        [
+            HOLEY::desc(),
+            HOLEY_PERMUTED::desc(),
+            LITERAL_OPTIONAL::desc(),
+        ],
+        [H_A.string, H_B.string, H_C.string, H_D.string],
+    )
+}
+
+/// An object whose keys a, b, c, d live in slots 3, 2, 0, 1, holding the
+/// positions set in `present`.
+pub(crate) unsafe fn permuted_object(present: u32) -> *mut ObjectHeader {
+    crate::gc::initialize_runtime_fixture();
+    let obj = crate::object::layout_desc::perry_alloc_layout(HOLEY_PERMUTED::desc());
+    for (position, key) in [&H_A, &H_B, &H_C, &H_D].into_iter().enumerate() {
+        if present & (1 << position) != 0 {
+            js_object_set_field_by_name(obj, key.string, position as f64);
+        }
+    }
+    obj
+}
+
 const TRUE: u64 = crate::value::TAG_TRUE;
 
 unsafe fn string(value: crate::JSValue) -> String {
@@ -321,6 +356,7 @@ unsafe fn born(
 
 #[test]
 fn layout_holes_are_absent_for_every_reader() {
+    crate::pheap::scan::test_force_scan();
     crate::gc::initialize_runtime_fixture();
     for desc in [HOLEY::desc(), HOLEY_PERMUTED::desc()] {
         soft_ne!(
@@ -475,22 +511,16 @@ fn layout_hole_reads_answer_per_object() {
             soft_eq!(read(obj, b"holes_a").to_bits(), crate::value::TAG_UNDEFINED)
         });
         // The entry a site's declined probe calls.
-        full.with_mut_ptr(|obj| {
+        full.with_mut_ptr(|obj: *mut ObjectHeader| {
             soft_eq!(
-                crate::object::field_get_set::js_object_get_field_slow(
-                    obj as *mut ObjectHeader as i64,
-                    H_A.string
-                ),
+                crate::object::field_get_set::js_object_get_field_slow(obj as i64, H_A.string),
                 1.0
             )
         });
-        holey.with_mut_ptr(|obj| {
+        holey.with_mut_ptr(|obj: *mut ObjectHeader| {
             soft_eq!(
-                crate::object::field_get_set::js_object_get_field_slow(
-                    obj as *mut ObjectHeader as i64,
-                    H_A.string
-                )
-                .to_bits(),
+                crate::object::field_get_set::js_object_get_field_slow(obj as i64, H_A.string)
+                    .to_bits(),
                 crate::value::TAG_UNDEFINED
             )
         });
@@ -565,8 +595,8 @@ fn deleting_absent_class_family_keys_preserves_birth_word() {
 fn a_class_family_primes_a_loop_region_word_with_the_presence_test() {
     crate::gc::initialize_runtime_fixture();
     use crate::object::shapes::{
-        js_region_loop_prime, object_shape_stamp, REGION_GUARD_WORD_EMPTY,
-        REGION_LOOP_WORD_PRESENCE_TEST, REGION_LOOP_WORD_VALUE_TEST,
+        REGION_GUARD_WORD_EMPTY, REGION_LOOP_WORD_PRESENCE_TEST, REGION_LOOP_WORD_VALUE_TEST,
+        js_region_loop_prime, object_shape_stamp,
     };
     let _global = crate::gc::global_side_table_test_lock();
     let _gc = crate::gc::GcSuppressScope::new();
@@ -662,7 +692,7 @@ fn absent_layout_methods_throw_or_resolve_an_inherited_method() {
         let own_method = scope.root_raw_mut_ptr(crate::closure::js_closure_alloc(
             crate::fn_info!(return_receiver, 0),
             0,
-        ) as *mut crate::closure::ClosureHeader);
+        ));
         object.with_mut_ptr(|obj| {
             js_object_set_field_by_name(
                 obj,
@@ -696,7 +726,7 @@ fn absent_layout_methods_throw_or_resolve_an_inherited_method() {
         let method = scope.root_raw_mut_ptr(crate::closure::js_closure_alloc(
             crate::fn_info!(return_receiver, 0),
             0,
-        ) as *mut crate::closure::ClosureHeader);
+        ));
         prototype.with_mut_ptr(|ptr| {
             js_object_set_field_by_name(
                 ptr,
@@ -851,9 +881,11 @@ fn classless_optional_family_keeps_shape_and_routes_unknown_keys_to_overflow() {
             0,
             "the immutable layout alone would incorrectly admit this store"
         );
-        assert!(!crate::object::get_property_attrs(obj as usize, "holes_a")
-            .unwrap()
-            .writable());
+        assert!(
+            !crate::object::get_property_attrs(obj as usize, "holes_a")
+                .unwrap()
+                .writable()
+        );
         let atom = crate::string::property_atom(H_A.string);
         assert_eq!(
             crate::object::layout_probe::perry_probe_set(
@@ -905,7 +937,7 @@ mod first_birth {
         not(any(target_vendor = "apple", target_os = "windows")),
         unsafe(link_section = "perry_literal_layouts")
     )]
-    static mut LITERAL: PerryLayoutDesc = PerryLayoutDesc {
+    static mut UNUSED_LITERAL: PerryLayoutDesc = PerryLayoutDesc {
         image_keys: std::ptr::null_mut(),
         shape_id: std::sync::atomic::AtomicU32::new(0),
         gc_plan: 0,
@@ -932,7 +964,7 @@ mod first_birth {
     #[test]
     fn unused_literal_stays_static_and_first_birth_installs_each_agents_record() {
         crate::gc::initialize_runtime_fixture();
-        let desc = std::ptr::addr_of!(LITERAL);
+        let desc = std::ptr::addr_of!(UNUSED_LITERAL);
         unsafe {
             assert_eq!(
                 (*desc).shape_id.load(std::sync::atomic::Ordering::Acquire),
@@ -963,7 +995,7 @@ mod first_birth {
             });
             std::thread::spawn(move || {
                 crate::gc::initialize_runtime_fixture();
-                let desc = std::ptr::addr_of!(LITERAL);
+                let desc = std::ptr::addr_of!(UNUSED_LITERAL);
                 assert_eq!(crate::object::layout_desc::load_layout_id(desc), id);
                 assert!(
                     crate::object::shapes::shape_descriptor_for_word(perry_abi::LayoutWord(id))
@@ -1370,12 +1402,75 @@ fn a_defined_hole_fill_keeps_the_field_guard_bit_clear() {
     });
 }
 
+/// The fields of an HTTP head: a reserved key without a value is none of them,
+/// the others come in order, and a key outside the layout is not proven plain.
+#[test]
+fn http_head_fields_leave_out_a_reserved_key_without_a_value() {
+    crate::gc::initialize_runtime_fixture();
+    let fields = |obj: *mut ObjectHeader| unsafe {
+        let mut out = [0u64; 8];
+        let value = crate::js_nanbox_pointer(obj as i64);
+        let count = crate::object::node_http_plain_fields::js_node_http_plain_fields(
+            value,
+            out.as_mut_ptr(),
+            4,
+        );
+        (count >= 0).then(|| {
+            out[..2 * count as usize]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| {
+                    let name = crate::JSValue::from_bits(pair[0]).as_string_ptr();
+                    (
+                        name == H_A.string,
+                        name == H_B.string,
+                        f64::from_bits(pair[1]),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let [object, later_first] = [(), ()].map(|()| {
+        scope.root_raw_mut_ptr(unsafe {
+            crate::object::layout_desc::perry_alloc_literal_layout(std::ptr::addr_of!(
+                LITERAL_FAMILY
+            ))
+        })
+    });
+    object.with_mut_ptr(|obj: *mut ObjectHeader| {
+        assert_eq!(fields(obj), Some(vec![]));
+        js_object_set_field_by_name(obj, H_A.string, 23.0);
+        assert_eq!(fields(obj), Some(vec![(true, false, 23.0)]));
+        js_object_set_field_by_name(obj, H_B.string, 29.0);
+        assert_eq!(
+            fields(obj),
+            Some(vec![(true, false, 23.0), (false, true, 29.0)])
+        );
+    });
+    // Filled out of order, a key keeps its slot apart from its place.
+    later_first.with_mut_ptr(|obj: *mut ObjectHeader| {
+        js_object_set_field_by_name(obj, H_B.string, 23.0);
+        assert_eq!(fields(obj), None);
+    });
+    let extra = scope.root_string_ptr(crate::string::js_string_from_bytes(
+        b"holes_extra".as_ptr(),
+        11,
+    ));
+    object.with_mut_ptr(|obj: *mut ObjectHeader| {
+        extra.with_const_ptr(|name| js_object_set_field_by_name(obj, name, 31.0));
+    });
+    object.with_mut_ptr(|obj: *mut ObjectHeader| assert_eq!(fields(obj), None));
+}
+
 /// An out-of-order fill of an optional key (a later key present) steps the
 /// object to the sibling key list that lists the filled key last, every key
 /// at its slot (`shapes::fill_last`): no overflow, node's order, and the
 /// next object in the same order follows the same edge.
 #[test]
 fn an_out_of_order_optional_fill_steps_to_the_fill_last_sibling() {
+    crate::pheap::scan::test_force_scan();
     crate::gc::initialize_runtime_fixture();
     for desc in [HOLEY::desc(), HOLEY_PERMUTED::desc()] {
         let scope = crate::gc::RuntimeHandleScope::new();
@@ -1430,4 +1525,5 @@ fn an_out_of_order_optional_fill_steps_to_the_fill_last_sibling() {
 
 mod define_fill_last_tests;
 mod delete_lanes_tests;
+mod family_steps_tests;
 mod word_admits_tests;

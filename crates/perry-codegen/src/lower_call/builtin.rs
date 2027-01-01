@@ -17,8 +17,7 @@ use anyhow::Result;
 use perry_hir::Expr;
 
 use crate::expr::{
-    lower_array_literal, lower_expr, nanbox_pointer_inline, unbox_pointer_or_null, unbox_to_i64,
-    FnCtx,
+    FnCtx, lower_array_literal, lower_expr, nanbox_pointer_inline, unbox_pointer_or_null,
 };
 use crate::nanbox::double_literal;
 use crate::rooting::{self, RootedGroup};
@@ -95,74 +94,37 @@ fn adopt_two_leading_args_discard_rest<'a>(
     Ok((v0, v1))
 }
 
-/// The shared argument shape of `new ReadableStream` / `WritableStream` /
-/// `TransformStream`: a first argument that is either an inline literal whose
-/// named members are callbacks (`start`, `pull`, ...) or any runtime value
-/// standing for the underlying source/sink/transformer, followed by
-/// `extra_count` strategy arguments.
-///
-/// #11789 sweep: every callback and strategy is lowered and rooted FIRST, in
-/// source order, each across the ones after it (each callback is a closure
-/// allocation), and they are read back together below the last. Returns, in
-/// `names` order, each named callback (`undefined` when absent), the runtime
-/// source object when the first argument was not a literal, and the strategy
-/// arguments that were present. The literal is only ANALYSED before anything
-/// is lowered.
+/// The first arguments of `new ReadableStream` / `WritableStream` /
+/// `TransformStream`: the underlying source, sink or transformer (`undefined`
+/// when absent), then one strategy per entry of `defaults`. The object is
+/// passed whole, a literal too: it is `this` of its callbacks.
 fn lower_stream_ctor_args(
     ctx: &mut FnCtx<'_>,
     args: &[Expr],
-    names: &[&str],
-    extra_count: usize,
-) -> Result<(Vec<String>, Option<String>, Vec<Option<String>>)> {
-    let props_opt = match args.first() {
-        Some(first) => extract_options_fields(ctx, first),
-        None => None,
-    };
-    let mut group =
-        rooting::open_rooted_group(props_opt.as_ref().map_or(1, Vec::len) + extra_count);
-    // (name index | None for a discarded member, root)
-    let mut member_roots: Vec<(Option<usize>, usize)> = Vec::new();
-    let mut object_root: Option<usize> = None;
-    let extras: Vec<&Expr> = args.iter().skip(1).take(extra_count).collect();
-    match (&props_opt, args.first()) {
-        (Some(props), _) => {
-            for (i, (k, vexpr)) in props.iter().enumerate() {
-                let collects = !extras.is_empty()
-                    || rooting::any_operand_may_collect(
-                        ctx,
-                        props[i + 1..].iter().map(|(_, later)| later),
-                    );
-                let root = group.lower(ctx, vexpr, collects)?;
-                member_roots.push((names.iter().position(|n| *n == k.as_str()), root));
-            }
-        }
-        (None, Some(first)) => {
-            object_root = Some(group.lower(ctx, first, !extras.is_empty())?);
-        }
-        (None, None) => {}
-    }
-    let mut extra_roots: Vec<usize> = Vec::with_capacity(extras.len());
-    for (i, extra) in extras.iter().enumerate() {
-        let collects = rooting::any_operand_may_collect(ctx, extras[i + 1..].iter().copied());
-        extra_roots.push(group.lower(ctx, extra, collects)?);
-    }
-    let undef = || double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
-    let mut named: Vec<String> = names.iter().map(|_| undef()).collect();
-    for (slot, root) in member_roots {
-        if let Some(slot) = slot {
-            named[slot] = group.reread(ctx, root)?;
-        }
-    }
-    let object = match object_root {
-        Some(root) => Some(group.reread(ctx, root)?),
-        None => None,
-    };
-    let mut extra_values: Vec<Option<String>> = vec![None; extra_count];
-    for (i, root) in extra_roots.into_iter().enumerate() {
-        extra_values[i] = Some(group.reread(ctx, root)?);
-    }
+    defaults: &[f64],
+) -> Result<Vec<String>> {
+    let count = 1 + defaults.len();
+    let mut group = rooting::open_rooted_group(count);
+    let used = &args[..args.len().min(count)];
+    let roots = (0..used.len())
+        .map(|i| {
+            let collects = rooting::any_operand_may_collect(ctx, used[i + 1..].iter());
+            group.lower(ctx, &used[i], collects)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut values = roots
+        .into_iter()
+        .map(|root| group.reread(ctx, root))
+        .collect::<Result<Vec<_>>>()?;
     group.release(ctx);
-    Ok((named, object, extra_values))
+    let undefined = f64::from_bits(crate::nanbox::TAG_UNDEFINED);
+    let absent = std::iter::once(&undefined).chain(defaults);
+    values.extend(
+        absent
+            .skip(values.len())
+            .map(|value| double_literal(*value)),
+    );
+    Ok(values)
 }
 
 /// The Blob constructor's steps before it reads an option
@@ -220,33 +182,17 @@ fn blob_literal_parts_endings(
     Ok((group.reread_emitted(ctx, prepared), native))
 }
 
-pub(super) fn lower_sqlite_database_ctor<'a>(
-    ctx: &mut FnCtx<'_>,
-    args: &'a [Expr],
-    group: &mut RootedGroup<'a>,
-) -> Result<String> {
-    let path = if args.is_empty() {
-        "0".to_string()
-    } else {
-        let filename = adopt_leading_arg_discard_rest(ctx, args, group)?;
-        super::raw_string_ptr_of(ctx, &filename)
-    };
-    let blk = ctx.block();
-    let handle = blk.call(I64, "js_sqlite_open", &[(I64, &path)]);
-    Ok(crate::expr::nanbox_inline::nanbox_handle_inline(
-        blk, &handle,
-    ))
-}
-
+/// `binding` is the local name in the source, which an import may have given.
 pub(super) fn lower_builtin_new<'a>(
     ctx: &mut FnCtx<'_>,
     class_name: &str,
+    binding: &str,
     args: &'a [Expr],
     group: &mut RootedGroup<'a>,
 ) -> Result<Option<String>> {
     // Issue #602: ambiguously-named built-in constructors (Client / Pool /
     // Database / Decimal) collide with bindings from
-    // unrelated packages — `import Client from "better-sqlite3"` would
+    // unrelated packages — `import Client from "bun:sqlite"` would
     // otherwise dispatch through pg's Client arm and emit an undefined
     // `js_pg_client_new` reference at link time. None of these names is a
     // Node global, so the arm fires ONLY on positive evidence: a recorded
@@ -262,15 +208,19 @@ pub(super) fn lower_builtin_new<'a>(
         .get(class_name)
         .map(|s| s.as_str());
     let required_sources: Option<&[&str]> = match class_name {
-        "Database" => Some(&["better-sqlite3"]),
         "DatabaseSync" | "Session" | "StatementSync" => Some(&["sqlite", "node:sqlite"]),
         "Transpiler" => Some(&["bun"]),
         _ => None,
     };
-    if let Some(sources) = required_sources {
-        if !import_src.is_some_and(|src| sources.contains(&src)) {
-            return Ok(None);
-        }
+    let binding_src = ctx.imported_class_sources.get(binding);
+    let other_export = ctx
+        .imported_class_original_names
+        .get(binding)
+        .is_some_and(|original| original != class_name && original != "default");
+    if let Some(sources) = required_sources
+        && (other_export || !binding_src.is_some_and(|src| sources.contains(&src.as_str())))
+    {
+        return Ok(None);
     }
     match class_name {
         "Transpiler" => {
@@ -788,9 +738,9 @@ pub(super) fn lower_builtin_new<'a>(
             let result = ctx.block().call(DOUBLE, runtime_fn, &[(DOUBLE, &opts_box)]);
             Ok(Some(result))
         }
-        // bun:sqlite Database — distinct internal name avoids colliding with
-        // better-sqlite3's exported `Database` while preserving full JS values
-        // for Bun's optional filename and flags object.
+        // bun:sqlite Database — the internal name cannot collide with a class
+        // of the program. Full JS values reach the runtime for Bun's optional
+        // filename and flags object.
         "BunSqliteDatabase" => {
             let path_idx = adopt_optional_arg(ctx, args, 0, group)?;
             let options_idx = adopt_optional_arg(ctx, args, 1, group)?;
@@ -812,9 +762,6 @@ pub(super) fn lower_builtin_new<'a>(
             Ok(Some(crate::expr::nanbox_inline::nanbox_handle_inline(
                 blk, &handle,
             )))
-        }
-        "Database" if !perry_hir::bs3_owner() => {
-            lower_sqlite_database_ctor(ctx, args, group).map(Some)
         }
         // node:sqlite DatabaseSync — keep full NaN-boxed values for path and
         // options so the runtime can preserve Node-shaped validation errors.
@@ -897,22 +844,19 @@ pub(super) fn lower_builtin_new<'a>(
         }
         // #1367: `new crypto.X509Certificate(pem | der)` — parse the cert
         // into a handle exposing subject/issuer/validFrom/validTo/
-        // serialNumber/fingerprint/fingerprint256/ca/raw. The arg is a PEM
-        // string or DER Buffer; unbox to its raw pointer for the runtime
-        // parser (`js_crypto_x509_new` returns an already-NaN-boxed handle).
+        // serialNumber/fingerprint/fingerprint256/ca/raw. The runtime checks
+        // that the arg is a PEM string or DER bytes.
         "X509Certificate" => {
-            let input = if let Some(arg) = args.first() {
-                lower_expr(ctx, arg)?
-            } else {
-                double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED))
-            };
-            let blk = ctx.block();
-            let input_handle = unbox_to_i64(blk, &input);
-            Ok(Some(blk.call(
-                DOUBLE,
-                "js_crypto_x509_new",
-                &[(I64, &input_handle)],
-            )))
+            let (values, args_group) = super::lower_call_args_rooted(ctx, args)?;
+            let input = values
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED)));
+            let cert = ctx
+                .block()
+                .call(DOUBLE, "js_crypto_x509_new", &[(DOUBLE, &input)]);
+            args_group.release(ctx);
+            Ok(Some(cert))
         }
         "AsyncResource" => {
             // #6986: `type_value` was held in a bare SSA register across
@@ -1014,9 +958,10 @@ pub(super) fn lower_builtin_new<'a>(
         }
         "Response" => {
             // new Response(body?, init?) — init = { status?, statusText?, headers? }
-            // The body's conversion leaves part of it (bytes, stream, content
-            // type) in per-thread state for js_response_new, so it runs after
-            // the init: a Response or Request built there would consume it.
+            // As in node, the body's `toString` runs before the init is read.
+            // The extraction runs last: it leaves part of the body (bytes,
+            // stream, content type) in per-thread state for js_response_new,
+            // which a Response or Request built by the init would consume.
             let has_init = args.len() >= 2;
             let body_root = match args.first() {
                 Some(body) => Some(group.lower(ctx, body, has_init)?),
@@ -1024,27 +969,34 @@ pub(super) fn lower_builtin_new<'a>(
             };
 
             // Default init: status=200, statusText=null, headers=0
-            let (status_val, status_text_ptr, headers_handle) = if has_init {
-                super::options::lower_response_init(ctx, &args[1])?
+            let (body, status_val, status_text_ptr, headers_handle) = if has_init {
+                super::options::lower_response_init(ctx, &args[1], |ctx| {
+                    let Some(root) = body_root else {
+                        return Ok(None);
+                    };
+                    let body = group.reread(ctx, root)?;
+                    let convert = "js_response_body_convert";
+                    Ok(Some(ctx.block().call(DOUBLE, convert, &[(DOUBLE, &body)])))
+                })?
             } else {
-                ("200.0".to_string(), "0".to_string(), "0.0".to_string())
+                let body = body_root.map(|root| group.reread(ctx, root)).transpose()?;
+                let (text, headers) = ("0".to_string(), "0.0".to_string());
+                (body, "200.0".to_string(), text, headers)
             };
-            // The conversion can run the body's `toString`.
+            // The extraction of a body can allocate, and run an override of
+            // `toString` on a URLSearchParams.
             let status_root = group.adopt_emitted(ctx, rooting::Repr::Boxed, &status_val, has_init);
             let text_root =
                 group.adopt_emitted(ctx, rooting::Repr::Ptr, &status_text_ptr, has_init);
             let headers_root =
                 group.adopt_emitted(ctx, rooting::Repr::Boxed, &headers_handle, has_init);
 
-            ctx.block().call(DOUBLE, "js_response_body_init_reset", &[]);
-            // js_response_body_init_ptr, not the plain string coercion, so a
-            // ReadableStream body (Hono's `new Response(res.body, res)` header
-            // re-wrap) is taken as a stream, not stringified to its handle.
-            let body_ptr = match body_root {
-                Some(root) => {
-                    let v = group.reread(ctx, root)?;
+            // Not the plain string coercion, so a ReadableStream body (Hono's
+            // `new Response(res.body, res)` header re-wrap) is taken as a stream.
+            let body_ptr = match body {
+                Some(body) => {
                     ctx.block()
-                        .call(I64, "js_response_body_init_ptr", &[(DOUBLE, &v)])
+                        .call(I64, "js_response_body_init_ptr", &[(DOUBLE, &body)])
                 }
                 None => "0".to_string(),
             };
@@ -1303,13 +1255,13 @@ pub(super) fn lower_builtin_new<'a>(
             // Initializer evaluation and string coercion can collect, so keep
             // that emitted value in the surrounding constructor root group and
             // re-read it at every use below.  In particular, a dynamic header
-            // value may run `toString()` before `js_headers_set` consumes the
+            // value may run `toString()` before `js_headers_append` consumes the
             // handle (#8087's native statepoint corpus caught this window).
             let h_root = group.adopt_emitted(ctx, rooting::Repr::Boxed, &h, !args.is_empty());
             if !args.is_empty() {
                 if let Some(props) = extract_options_fields(ctx, &args[0]) {
                     for (k, vexpr) in &props {
-                        // Both operands reach `js_headers_set` boxed; the
+                        // Both operands reach `js_headers_append` boxed; the
                         // value's coercion runs there with the object rooted.
                         let pair = [Expr::String(k.clone()), vexpr.clone()];
                         let (kv, pair_group) =
@@ -1317,7 +1269,7 @@ pub(super) fn lower_builtin_new<'a>(
                         let h = group.reread_emitted(ctx, h_root);
                         ctx.block().call(
                             DOUBLE,
-                            "js_headers_set",
+                            "js_headers_append",
                             &[(DOUBLE, &h), (DOUBLE, &kv[0]), (DOUBLE, &kv[1])],
                         );
                         pair_group.release(ctx);
@@ -1358,37 +1310,16 @@ pub(super) fn lower_builtin_new<'a>(
         // objects accept `start` / `pull` / `cancel` / `write` / `close` /
         // `abort` / `transform` / `flush` callbacks; missing ones are passed
         // as TAG_UNDEFINED so the runtime can no-op cleanly.
+        // The runtime takes each strategy as a highWaterMark number or as a
+        // strategy object, and reads highWaterMark and size() from it.
         "ReadableStream" => {
-            // #11789 sweep: the callbacks (each a closure allocation) and the
-            // strategy are lowered and rooted in source order, each across the
-            // ones after it, and read back together below the last.
-            let (named, source_object, extra) =
-                lower_stream_ctor_args(ctx, args, &["start", "pull", "cancel", "type"], 1)?;
-            let [start, pull, cancel, source_type]: [String; 4] =
-                named.try_into().expect("four named stream options");
-            let strategy = extra[0]
-                .clone()
-                .unwrap_or_else(|| double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED)));
-            if let Some(source) = source_object {
-                let h = ctx.block().call(
-                    DOUBLE,
-                    "js_readable_stream_new_from_source_object",
-                    &[(DOUBLE, &source), (DOUBLE, &strategy)],
-                );
-                return Ok(Some(h));
-            }
-            let h = ctx.block().call(
+            let undefined = f64::from_bits(crate::nanbox::TAG_UNDEFINED);
+            let values = lower_stream_ctor_args(ctx, args, &[undefined])?;
+            Ok(Some(ctx.block().call(
                 DOUBLE,
-                "js_readable_stream_new_with_strategy_and_source_type",
-                &[
-                    (DOUBLE, &start),
-                    (DOUBLE, &pull),
-                    (DOUBLE, &cancel),
-                    (DOUBLE, &strategy),
-                    (DOUBLE, &source_type),
-                ],
-            );
-            Ok(Some(h))
+                "js_readable_stream_new_from_source_object",
+                &[(DOUBLE, &values[0]), (DOUBLE, &values[1])],
+            )))
         }
 
         "WritableStream" => {
@@ -1401,77 +1332,26 @@ pub(super) fn lower_builtin_new<'a>(
                     .call(DOUBLE, "js_writable_stream_throw_invalid_sink", &[]);
                 return Ok(Some(h));
             }
-            // #11789 sweep: as for `ReadableStream` above. #4915: the whole
-            // strategy value passes through -- the runtime accepts a plain
-            // highWaterMark number or a strategy object (e.g.
-            // ByteLengthQueuingStrategy) and reads highWaterMark + size() from it.
-            let (named, sink_object, extra) = lower_stream_ctor_args(
-                ctx,
-                args,
-                &["start", "write", "close", "abort", "type"],
-                1,
-            )?;
-            let [start, write, close, abort, sink_type]: [String; 5] =
-                named.try_into().expect("five named stream options");
-            let hwm = extra[0].clone().unwrap_or_else(|| double_literal(1.0));
-            if let Some(sink) = sink_object {
-                let h = ctx.block().call(
-                    DOUBLE,
-                    "js_writable_stream_new_from_sink_object",
-                    &[(DOUBLE, &sink), (DOUBLE, &hwm)],
-                );
-                return Ok(Some(h));
-            }
-            let h = ctx.block().call(
+            let values = lower_stream_ctor_args(ctx, args, &[1.0])?;
+            Ok(Some(ctx.block().call(
                 DOUBLE,
-                "js_writable_stream_new_with_sink_type",
-                &[
-                    (DOUBLE, &start),
-                    (DOUBLE, &write),
-                    (DOUBLE, &close),
-                    (DOUBLE, &abort),
-                    (DOUBLE, &hwm),
-                    (DOUBLE, &sink_type),
-                ],
-            );
-            Ok(Some(h))
+                "js_writable_stream_new_from_sink_object",
+                &[(DOUBLE, &values[0]), (DOUBLE, &values[1])],
+            )))
         }
 
         "TransformStream" => {
-            // #11789 sweep: as for `ReadableStream` above. #4915:
-            // writableStrategy (arg 1) / readableStrategy (arg 2) -- each may be
-            // a plain highWaterMark number or a strategy object; the runtime
-            // parses either form.
-            let (named, transformer_object, extra) =
-                lower_stream_ctor_args(ctx, args, &["start", "transform", "flush"], 2)?;
-            let [start, transform, flush]: [String; 3] =
-                named.try_into().expect("three named stream options");
-            let writable_strategy = extra[0].clone().unwrap_or_else(|| double_literal(1.0));
-            let readable_strategy = extra[1].clone().unwrap_or_else(|| double_literal(0.0));
-            if let Some(transformer) = transformer_object {
-                let h = ctx.block().call(
-                    DOUBLE,
-                    "js_transform_stream_new_from_transformer_object",
-                    &[
-                        (DOUBLE, &transformer),
-                        (DOUBLE, &writable_strategy),
-                        (DOUBLE, &readable_strategy),
-                    ],
-                );
-                return Ok(Some(h));
-            }
-            let h = ctx.block().call(
+            // The writable strategy comes before the readable one.
+            let values = lower_stream_ctor_args(ctx, args, &[1.0, 0.0])?;
+            Ok(Some(ctx.block().call(
                 DOUBLE,
-                "js_transform_stream_new",
+                "js_transform_stream_new_from_transformer_object",
                 &[
-                    (DOUBLE, &start),
-                    (DOUBLE, &transform),
-                    (DOUBLE, &flush),
-                    (DOUBLE, &writable_strategy),
-                    (DOUBLE, &readable_strategy),
+                    (DOUBLE, &values[0]),
+                    (DOUBLE, &values[1]),
+                    (DOUBLE, &values[2]),
                 ],
-            );
-            Ok(Some(h))
+            )))
         }
 
         "TextEncoderStream" => {
@@ -1662,7 +1542,7 @@ pub(crate) fn lower_global_intrinsic_new(
         return Ok(None);
     }
     let mut group = rooting::open_rooted_group(args.len() + 1);
-    let result = lower_builtin_new(ctx, class_name, args, &mut group);
+    let result = lower_builtin_new(ctx, class_name, class_name, args, &mut group);
     group.release(ctx);
     result
 }

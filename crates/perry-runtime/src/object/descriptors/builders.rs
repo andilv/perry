@@ -31,15 +31,8 @@ pub(crate) unsafe fn handle_own_names_raw_array(
     enumerable_only: bool,
 ) -> *mut crate::array::ArrayHeader {
     let names = crate::object::handle_expando::handle_expando_own_keys(hid, enumerable_only);
-    // Exact capacity, so `js_array_push` cannot reallocate under us (the same
-    // contract `js_object_get_own_property_names`' own name-array builder relies
-    // on a few lines up).
-    let arr = crate::array::js_array_alloc(names.len() as u32);
-    for name in &names {
-        let s = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-        crate::array::js_array_push(arr, JSValue::string_ptr(s));
-    }
-    arr
+    crate::value::js_nanbox_get_pointer(super::names_array(&names))
+        as *mut crate::array::ArrayHeader
 }
 
 /// `[[GetOwnProperty]]` for a SYMBOL key, from the symbol side tables.
@@ -141,24 +134,30 @@ pub(super) unsafe fn string_primitive_descriptor(str_value: f64, key_value: f64)
         Some((p, b)) if !p.is_null() => (p, b),
         _ => return f64::from_bits(crate::value::TAG_UNDEFINED),
     };
-    let utf16_len = crate::string::compute_utf16_len(sptr, sblen);
+    // A heap string keeps its length: no scan of the text for each key.
+    let str_js = crate::JSValue::from_bits(str_value.to_bits());
+    let utf16_len = if str_js.is_string() {
+        crate::string::js_string_length(str_js.as_string_ptr())
+    } else {
+        crate::string::compute_utf16_len(sptr, sblen)
+    };
 
     if name == "length" {
         return build_data_descriptor(utf16_len as f64, false, false, false);
     }
 
-    if let Some(index) = super::canonical_array_index(name) {
-        if index < utf16_len {
-            // String exotic indices are UTF-16 code units, including lone
-            // surrogate halves. Use the same read path as s[index]; `.chars()`
-            // counts Unicode scalars and returned the wrong descriptors.
-            let string = crate::value::js_get_string_pointer_unified(f64::from_bits(
-                str_handle.get_nanbox_u64(),
-            )) as *const crate::StringHeader;
-            let cstr = crate::string::js_string_char_at(string, index as i32);
-            let char_val = f64::from_bits(JSValue::string_ptr(cstr).bits());
-            return build_data_descriptor(char_val, false, true, false);
-        }
+    if let Some(index) = super::canonical_array_index(name)
+        && index < utf16_len
+    {
+        // String exotic indices are UTF-16 code units, including lone
+        // surrogate halves. Use the same read path as s[index]; `.chars()`
+        // counts Unicode scalars and returned the wrong descriptors.
+        let string = crate::value::js_get_string_pointer_unified(f64::from_bits(
+            str_handle.get_nanbox_u64(),
+        )) as *const crate::StringHeader;
+        let cstr = crate::string::js_string_char_at(string, index as i32);
+        let char_val = f64::from_bits(JSValue::string_ptr(cstr).bits());
+        return build_data_descriptor(char_val, false, true, false);
     }
     f64::from_bits(crate::value::TAG_UNDEFINED)
 }

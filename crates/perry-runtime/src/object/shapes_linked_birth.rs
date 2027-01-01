@@ -10,6 +10,9 @@
 
 use super::*;
 use crate::codegen_abi::LayoutWord;
+use crate::object::shapes::LaneFacts;
+use crate::object::shapes::LayoutFacts;
+use crate::object::shapes::StaticBirth;
 
 /// Stamp fresh, unobserved `obj` with the shape of `keys[0..count]` (a
 /// canonical list carrying its attribute entries), [[Prototype]] identity
@@ -79,31 +82,37 @@ pub(crate) unsafe fn stamp_linked_final_shape_requested(
     shapes_prototype::write_identity_word(proto_id, proto_bits);
     let Ok(id) = shape_descriptor_intern_with_special_mode(
         shape_keys,
-        count,
-        count,
-        if requested.is_some() {
-            (1u64 << 63) | u64::from((*obj).class_id)
-        } else {
-            0
+        LayoutFacts {
+            logical_key_count: count,
+            live_inline_slot_count: count,
+            semantic_generation: if requested.is_some() {
+                (1u64 << 63) | u64::from((*obj).class_id)
+            } else {
+                0
+            },
+            object_kind: store_kind::mint_kind(birth.object_kind, obj),
+            hole_count: 0,
+            proto_id,
         },
-        store_kind::mint_kind(birth.object_kind, obj),
-        0,
-        proto_id,
-        summary,
-        rep,
-        &infos,
-        // The receiver's private brands carry over (#11791).
-        birth.brands(),
+        LaneFacts {
+            summary,
+            rep,
+            infos: &infos,
+            // The receiver's private brands carry over (#11791).
+            brands: birth.brands(),
+        },
         requested.map(|r| r.identity),
-        requested,
-        true,
+        StaticBirth {
+            static_request: requested,
+            static_constfn: true,
+        },
         0,
     ) else {
         return false;
     };
     if !crate::meta_read!(crate::meta_obj_from_kind!(obj as *mut _, proto_id)).is_null() {
         let meta = crate::meta_read!(crate::meta_obj_from_kind!(obj as *mut _, proto_id));
-        crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).prototype) as *const u64);
+        crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).prototype));
         (*meta).prototype = proto_bits;
         // GC_STORE_AUDIT(BARRIERED): the meta may have promoted while the
         // holder was marked. Its prototype slot must be rewritten by minors.
@@ -183,7 +192,7 @@ pub(crate) fn shape_is_evaluation_layout_of(id: LayoutWord, family: LayoutWord) 
             && r.logical_key_count == f.logical_key_count
             && r.live_inline_slot_count == f.live_inline_slot_count
             && r.hole_count == f.hole_count
-            && r.same_kind_as(&f)
+            && r.same_kind_as(f)
             && r.summary() == f.summary()
             && r.special_constfn_mask() == f.special_constfn_mask()
             && r.has_tail_constfn() == f.has_tail_constfn()
@@ -225,6 +234,34 @@ pub(crate) fn note_evaluation_layout(id: LayoutWord, family: LayoutWord) {
     }
 }
 
+/// The reserved declaration identity carries complete keys, rather than an
+/// out-of-shape descriptor epoch. It admits the same positional reads as zero.
+#[inline]
+pub(crate) fn complete_layout_generation(generation: u64) -> bool {
+    generation == 0 || generation >> 32 == 0x8000_0000
+}
+
+/// Hash-based mutation epochs must never enter the declaration namespace.
+#[inline]
+pub(crate) fn mutation_generation(hash: u64) -> u64 {
+    let generation = hash | (1u64 << 63);
+    if generation >> 32 == 0x8000_0000 {
+        generation ^ (1u64 << 32)
+    } else {
+        generation
+    }
+}
+
+/// A static declaration birth still has every key its declaration supplied.
+/// A key deletion leaves that reserved birth id; an Any value write need not.
+#[inline]
+pub(crate) unsafe fn pristine_declaration_holder(obj: *const crate::object::ObjectHeader) -> bool {
+    let id = object_shape_stamp(obj);
+    is_static_layout_word(id.0)
+        && (*ShapeSlab::agent_record_for_word(id)).semantic_generation
+            == ((1u64 << 63) | u64::from((*obj).class_id))
+}
+
 #[cfg(test)]
 mod readpath_decl_class_identity_tests {
     use super::*;
@@ -261,32 +298,4 @@ mod readpath_decl_class_identity_tests {
             assert_eq!(declaration_parent_identity(holder, recorded), Some(pid));
         }
     }
-}
-
-/// The reserved declaration identity carries complete keys, rather than an
-/// out-of-shape descriptor epoch. It admits the same positional reads as zero.
-#[inline]
-pub(crate) fn complete_layout_generation(generation: u64) -> bool {
-    generation == 0 || generation >> 32 == 0x8000_0000
-}
-
-/// Hash-based mutation epochs must never enter the declaration namespace.
-#[inline]
-pub(crate) fn mutation_generation(hash: u64) -> u64 {
-    let generation = hash | (1u64 << 63);
-    if generation >> 32 == 0x8000_0000 {
-        generation ^ (1u64 << 32)
-    } else {
-        generation
-    }
-}
-
-/// A static declaration birth still has every key its declaration supplied.
-/// A key deletion leaves that reserved birth id; an Any value write need not.
-#[inline]
-pub(crate) unsafe fn pristine_declaration_holder(obj: *const crate::object::ObjectHeader) -> bool {
-    let id = object_shape_stamp(obj);
-    is_static_layout_word(id.0)
-        && (*ShapeSlab::agent_record_for_word(id)).semantic_generation
-            == ((1u64 << 63) | u64::from((*obj).class_id))
 }

@@ -4,7 +4,7 @@ use super::*;
 use crate::feature_hooks::Hook;
 
 pub(super) static MINOR_COLLECTION: Hook<
-    fn(GcTriggerSnapshot, FullEscalation, CopyingFastPath, FallbackMoves) -> GcCollectOutcome,
+    fn(GcTriggerSnapshot, FullEscalation) -> GcCollectOutcome,
 > = Hook::empty();
 
 type CycleStep = fn(&mut GcCycleState, GcWorkBudget) -> GcCycleStepResult;
@@ -36,17 +36,15 @@ fn emit_trace_impl(trace: GcCycleTrace) {
 
 static SITE_TRIGGER_DECISION: Hook<fn(&'static str, &'static str)> = Hook::empty();
 pub(super) fn site_trigger_decision(site: &'static str, kind: &'static str) {
-    match SITE_TRIGGER_DECISION.get() {
-        Some(f) => f(site, kind),
-        None => (),
+    if let Some(f) = SITE_TRIGGER_DECISION.get() {
+        f(site, kind)
     }
 }
 
 static SITE_SET_FULL_SITE: Hook<fn(&'static str)> = Hook::empty();
 pub(super) fn site_set_full_site(site: &'static str) {
-    match SITE_SET_FULL_SITE.get() {
-        Some(f) => f(site),
-        None => (),
+    if let Some(f) = SITE_SET_FULL_SITE.get() {
+        f(site)
     }
 }
 
@@ -60,9 +58,8 @@ pub(super) fn site_take_full_site() -> &'static str {
 
 static SITE_FULL_STARTED: Hook<fn(&'static str, GcTriggerKind)> = Hook::empty();
 pub(super) fn site_full_started(site: &'static str, trigger: GcTriggerKind) {
-    match SITE_FULL_STARTED.get() {
-        Some(f) => f(site, trigger),
-        None => (),
+    if let Some(f) = SITE_FULL_STARTED.get() {
+        f(site, trigger)
     }
 }
 
@@ -73,49 +70,43 @@ pub(super) fn site_budgeted_started(
     collection: GcCollectionKind,
     progress: GcProgressKind,
 ) {
-    match SITE_BUDGETED_STARTED.get() {
-        Some(f) => f(trigger, collection, progress),
-        None => (),
+    if let Some(f) = SITE_BUDGETED_STARTED.get() {
+        f(trigger, collection, progress)
     }
 }
 
 static SITE_BUDGETED_STEP_DONE: Hook<fn(u32, u64, usize)> = Hook::empty();
 pub(super) fn site_budgeted_step_done(phase_code: u32, elapsed_us: u64, units: usize) {
-    match SITE_BUDGETED_STEP_DONE.get() {
-        Some(f) => f(phase_code, elapsed_us, units),
-        None => (),
+    if let Some(f) = SITE_BUDGETED_STEP_DONE.get() {
+        f(phase_code, elapsed_us, units)
     }
 }
 
 static SITE_BUDGETED_COMPLETED: Hook<fn(u64)> = Hook::empty();
 pub(super) fn site_budgeted_completed(freed_bytes: u64) {
-    match SITE_BUDGETED_COMPLETED.get() {
-        Some(f) => f(freed_bytes),
-        None => (),
+    if let Some(f) = SITE_BUDGETED_COMPLETED.get() {
+        f(freed_bytes)
     }
 }
 
 static SITE_REPORT_CHARGES: Hook<fn(&str)> = Hook::empty();
 pub(super) fn site_report_charges(label: &str) {
-    match SITE_REPORT_CHARGES.get() {
-        Some(f) => f(label),
-        None => (),
+    if let Some(f) = SITE_REPORT_CHARGES.get() {
+        f(label)
     }
 }
 
 static SITE_PRIMITIVE_DISPATCH: Hook<fn(&[u8], &str, u64)> = Hook::empty();
 pub(crate) fn site_primitive_dispatch(builtin: &[u8], method: &str, recv_chars: u64) {
-    match SITE_PRIMITIVE_DISPATCH.get() {
-        Some(f) => f(builtin, method, recv_chars),
-        None => (),
+    if let Some(f) = SITE_PRIMITIVE_DISPATCH.get() {
+        f(builtin, method, recv_chars)
     }
 }
 
 static SITE_REPORT_PRIMITIVE_DISPATCH: Hook<fn(&str)> = Hook::empty();
 pub(super) fn site_report_primitive_dispatch(label: &str) {
-    match SITE_REPORT_PRIMITIVE_DISPATCH.get() {
-        Some(f) => f(label),
-        None => (),
+    if let Some(f) = SITE_REPORT_PRIMITIVE_DISPATCH.get() {
+        f(label)
     }
 }
 
@@ -148,9 +139,8 @@ pub(super) fn start_trace(
 
 static BEFORE_COLLECTION: Hook<fn()> = Hook::empty();
 pub(super) fn before_collection() {
-    match BEFORE_COLLECTION.get() {
-        Some(f) => f(),
-        None => (),
+    if let Some(f) = BEFORE_COLLECTION.get() {
+        f()
     }
 }
 
@@ -178,9 +168,8 @@ pub(super) fn collection_log(
 
 static EMIT_TRACE: Hook<fn(GcCycleTrace)> = Hook::empty();
 pub(super) fn emit_trace(trace: GcCycleTrace) {
-    match EMIT_TRACE.get() {
-        Some(f) => f(trace),
-        None => (),
+    if let Some(f) = EMIT_TRACE.get() {
+        f(trace)
     }
 }
 
@@ -199,9 +188,8 @@ pub(super) fn end_charge(
     units: usize,
     kind: super::diag_sites::ChargeKind,
 ) {
-    match END_CHARGE.get() {
-        Some(f) => f(probe, units, kind),
-        None => (),
+    if let Some(f) = END_CHARGE.get() {
+        f(probe, units, kind)
     }
 }
 
@@ -209,19 +197,46 @@ pub(super) fn log_burst_boundary(arm: &'static str) {
     super::allocation_pacing::report_burst_boundary(arm);
 }
 
-// LIFE G1 (`wpfacts_check/life.rs`): a copied minor reached a young object
-// (old and new user address), and the brackets of each copied minor. Compiled
-// only into the instrumented variant (`perry_gc_instruments`), which a
-// `PERRY_VERIFY_FACTS=1` compile links; the default archives carry no life hook
-// and no life check (`wpfacts_check/life.rs` is compiled out with them, so a
-// check build linked against them fails to link instead of running unchecked).
-// Filled at the first lifetime death, together with the diagnostic minor.
+// LIFE G1 (`wpfacts_check/life.rs`): the two points of a collection that
+// decide a lifetime claim. Compiled only into the instrumented variant
+// (`perry_gc_instruments`), which a `PERRY_VERIFY_FACTS=1` compile links; the
+// default archives carry no life hook and no life check
+// (`wpfacts_check/life.rs` is compiled out with them, so a check build linked
+// against them fails to link instead of running unchecked). Filled at the
+// first lifetime death.
+//
+// * ROOTS MARKED: the trace from every root that is not a word of the native
+//   stack has run to its end, in one pause with the root scan. A mark is a
+//   reference the program or the runtime holds.
+// * SWEEP: marks are final (stack words, weak references, pins), the page
+//   pass has not run. A cell without a mark is freed by it.
+//
+// Both get `true` for a young collection.
 #[cfg(perry_gc_instruments)]
-static LIFE_REACHED: Hook<fn(usize, usize)> = Hook::empty();
+static LIFE_ROOTS_MARKED: Hook<fn(bool)> = Hook::empty();
 #[cfg(perry_gc_instruments)]
-static LIFE_BEFORE_MINOR: Hook<fn()> = Hook::empty();
+static LIFE_SWEEP: Hook<fn(bool)> = Hook::empty();
+
+/// Is a lifetime check armed? A synchronous collection then reads the native
+/// stack after the trace of all other roots (`cycle.rs`, `life_split`).
 #[cfg(perry_gc_instruments)]
-static LIFE_AFTER_MINOR: Hook<fn()> = Hook::empty();
+pub(super) fn life_armed() -> bool {
+    LIFE_ROOTS_MARKED.get().is_some()
+}
+
+#[cfg(perry_gc_instruments)]
+pub(super) fn life_roots_marked(young: bool) {
+    if let Some(f) = LIFE_ROOTS_MARKED.get() {
+        f(young);
+    }
+}
+
+#[cfg(perry_gc_instruments)]
+pub(super) fn life_sweep(young: bool) {
+    if let Some(f) = LIFE_SWEEP.get() {
+        f(young);
+    }
+}
 
 // LIFE I1 (`wpfacts_check/life_measure.rs`): a synchronous full cycle has
 // complete marks (beside the census's pass 1).
@@ -241,57 +256,17 @@ pub(crate) fn install_life_full(marked: fn()) {
     LIFE_FULL_MARKED.set(marked);
 }
 
-/// Are the life hooks armed (check mode or lifetime measurement)? Their
-/// subject is the copied minor's trace: a cycle that reaches nothing would
-/// read every claimed object as unreached (freed), so an untraced promotion
-/// is vetoed while they are (`copying.rs`, `untraced_promotion_instrument_veto`).
-#[cfg(perry_gc_instruments)]
-pub(super) fn life_hooks_armed() -> bool {
-    LIFE_REACHED.get().is_some()
-}
-
-#[cfg(perry_gc_instruments)]
-pub(super) fn life_reached(old: usize, new: usize) {
-    if let Some(f) = LIFE_REACHED.get() {
-        f(old, new);
-    }
-}
-#[cfg(perry_gc_instruments)]
-pub(super) fn life_before_copied_minor() {
-    if let Some(f) = LIFE_BEFORE_MINOR.get() {
-        f();
-    }
-}
-#[cfg(perry_gc_instruments)]
-pub(super) fn life_after_copied_minor() {
-    if let Some(f) = LIFE_AFTER_MINOR.get() {
-        f();
-    }
-}
-
-/// The holder the copied minor is following now: its walk phase and, for a
-/// native stack-map slot, the owning frame (function address, ip, slot).
-#[cfg(perry_gc_instruments)]
-pub(crate) fn life_holder() -> (Option<&'static str>, Option<(usize, usize, usize)>) {
-    (
-        super::pin::copying_walk_phase(),
-        super::pin::native_root_slot_context().map(|c| (c.function_address, c.ip, c.slot_addr)),
-    )
-}
-
 /// The collections run so far (minor and full).
 #[cfg(perry_gc_instruments)]
 pub(crate) fn life_collection_count() -> u64 {
     super::GC_STATS.with(|s| s.borrow().collection_count)
 }
 
-/// Check mode for lifetime claims: the diagnostic minor and the life hooks.
+/// Check mode for lifetime claims: the life hooks.
 #[cfg(perry_gc_instruments)]
-pub(crate) fn install_life(reached: fn(usize, usize), before: fn(), after: fn()) {
-    MINOR_COLLECTION.set(super::gc_collect_minor_with_diagnostics::<true>);
-    LIFE_REACHED.set(reached);
-    LIFE_BEFORE_MINOR.set(before);
-    LIFE_AFTER_MINOR.set(after);
+pub(crate) fn install_life(roots_marked: fn(bool), sweep: fn(bool)) {
+    LIFE_ROOTS_MARKED.set(roots_marked);
+    LIFE_SWEEP.set(sweep);
 }
 
 /// The observers: the `[gc-log]` line, the trigger-site and charge reports,

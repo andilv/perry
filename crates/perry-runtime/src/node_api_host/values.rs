@@ -94,8 +94,17 @@ fn create_string(env: NapiEnv, bytes: &[u8], wtf8: bool, result: *mut NapiValue)
     write_handle(env, string_bits(ptr), result)
 }
 
+/// The addon's string data; a null pointer is the empty string at length 0.
+unsafe fn input_units<'a, T>(ptr: *const T, length: usize) -> &'a [T] {
+    if length == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(ptr, length)
+    }
+}
+
 fn input_len(ptr: *const c_char, length: usize) -> Result<usize, NapiStatus> {
-    if ptr.is_null() {
+    if ptr.is_null() && length != 0 {
         return Err(NapiStatus::InvalidArg);
     }
     let length = if length == NAPI_AUTO_LENGTH {
@@ -270,12 +279,7 @@ fn named_set(object: f64, key: f64, value: f64) -> f64 {
 /// primitive receiver stores nothing.
 fn node_api_set(object: f64, key: f64, value: f64) -> f64 {
     if crate::object::property_ops::reflect_value_is_object(object) {
-        crate::object::property_ops::reflect::js_reflect_set(
-            object,
-            key,
-            value,
-            f64::from_bits(crate::value::TAG_UNDEFINED),
-        );
+        crate::object::property_ops::reflect::js_reflect_set(object, key, value, object);
     }
     value
 }
@@ -311,17 +315,23 @@ fn named_call(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_undefined(env: NapiEnv, result: *mut NapiValue) -> NapiStatus {
+pub(crate) unsafe extern "C" fn napi_get_undefined(
+    env: NapiEnv,
+    result: *mut NapiValue,
+) -> NapiStatus {
     write_handle(env, crate::value::TAG_UNDEFINED, result)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_null(env: NapiEnv, result: *mut NapiValue) -> NapiStatus {
+pub(crate) unsafe extern "C" fn napi_get_null(env: NapiEnv, result: *mut NapiValue) -> NapiStatus {
     write_handle(env, crate::value::TAG_NULL, result)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_global(env: NapiEnv, result: *mut NapiValue) -> NapiStatus {
+pub(crate) unsafe extern "C" fn napi_get_global(
+    env: NapiEnv,
+    result: *mut NapiValue,
+) -> NapiStatus {
     if pending_exception(env).is_some() {
         return set_status(env, NapiStatus::PendingException, "an exception is pending");
     }
@@ -330,7 +340,7 @@ pub unsafe extern "C" fn napi_get_global(env: NapiEnv, result: *mut NapiValue) -
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_boolean(
+pub(crate) unsafe extern "C" fn napi_get_boolean(
     env: NapiEnv,
     value: bool,
     result: *mut NapiValue,
@@ -339,7 +349,10 @@ pub unsafe extern "C" fn napi_get_boolean(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_object(env: NapiEnv, result: *mut NapiValue) -> NapiStatus {
+pub(crate) unsafe extern "C" fn napi_create_object(
+    env: NapiEnv,
+    result: *mut NapiValue,
+) -> NapiStatus {
     // Node's `napi_create_object` is `{}`: an ordinary object with ordinary
     // [[Set]] from birth, born through the literal's plain-ordinary funnel
     // (its shape is `Ordinary`, the one kind the store probe admits).
@@ -348,13 +361,16 @@ pub unsafe extern "C" fn napi_create_object(env: NapiEnv, result: *mut NapiValue
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_array(env: NapiEnv, result: *mut NapiValue) -> NapiStatus {
+pub(crate) unsafe extern "C" fn napi_create_array(
+    env: NapiEnv,
+    result: *mut NapiValue,
+) -> NapiStatus {
     let array = crate::array::js_array_alloc(0);
     write_handle(env, pointer_bits(array.cast()), result)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_array_with_length(
+pub(crate) unsafe extern "C" fn napi_create_array_with_length(
     env: NapiEnv,
     length: usize,
     result: *mut NapiValue,
@@ -367,7 +383,7 @@ pub unsafe extern "C" fn napi_create_array_with_length(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_double(
+pub(crate) unsafe extern "C" fn napi_create_double(
     env: NapiEnv,
     value: f64,
     result: *mut NapiValue,
@@ -383,7 +399,7 @@ pub unsafe extern "C" fn napi_create_double(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_int32(
+pub(crate) unsafe extern "C" fn napi_create_int32(
     env: NapiEnv,
     value: i32,
     result: *mut NapiValue,
@@ -394,7 +410,7 @@ pub unsafe extern "C" fn napi_create_int32(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_uint32(
+pub(crate) unsafe extern "C" fn napi_create_uint32(
     env: NapiEnv,
     value: u32,
     result: *mut NapiValue,
@@ -403,7 +419,7 @@ pub unsafe extern "C" fn napi_create_uint32(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_int64(
+pub(crate) unsafe extern "C" fn napi_create_int64(
     env: NapiEnv,
     value: i64,
     result: *mut NapiValue,
@@ -412,7 +428,7 @@ pub unsafe extern "C" fn napi_create_int64(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_value_double(
+pub(crate) unsafe extern "C" fn napi_get_value_double(
     env: NapiEnv,
     value: NapiValue,
     result: *mut f64,
@@ -424,7 +440,7 @@ pub unsafe extern "C" fn napi_get_value_double(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_value_int32(
+pub(crate) unsafe extern "C" fn napi_get_value_int32(
     env: NapiEnv,
     value: NapiValue,
     result: *mut i32,
@@ -436,7 +452,7 @@ pub unsafe extern "C" fn napi_get_value_int32(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_value_uint32(
+pub(crate) unsafe extern "C" fn napi_get_value_uint32(
     env: NapiEnv,
     value: NapiValue,
     result: *mut u32,
@@ -448,7 +464,7 @@ pub unsafe extern "C" fn napi_get_value_uint32(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_value_int64(
+pub(crate) unsafe extern "C" fn napi_get_value_int64(
     env: NapiEnv,
     value: NapiValue,
     result: *mut i64,
@@ -460,7 +476,7 @@ pub unsafe extern "C" fn napi_get_value_int64(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_value_bool(
+pub(crate) unsafe extern "C" fn napi_get_value_bool(
     env: NapiEnv,
     value: NapiValue,
     result: *mut bool,
@@ -481,7 +497,7 @@ pub unsafe extern "C" fn napi_get_value_bool(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_typeof(
+pub(crate) unsafe extern "C" fn napi_typeof(
     env: NapiEnv,
     value: NapiValue,
     result: *mut NapiValueType,
@@ -525,7 +541,7 @@ pub unsafe extern "C" fn napi_typeof(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_string_utf8(
+pub(crate) unsafe extern "C" fn napi_create_string_utf8(
     env: NapiEnv,
     value: *const c_char,
     length: usize,
@@ -534,12 +550,12 @@ pub unsafe extern "C" fn napi_create_string_utf8(
     let Ok(length) = input_len(value, length) else {
         return set_status(env, NapiStatus::InvalidArg, "string data must not be null");
     };
-    let bytes = std::slice::from_raw_parts(value.cast::<u8>(), length);
+    let bytes = input_units(value.cast::<u8>(), length);
     create_string(env, bytes, false, result)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_string_latin1(
+pub(crate) unsafe extern "C" fn napi_create_string_latin1(
     env: NapiEnv,
     value: *const c_char,
     length: usize,
@@ -548,7 +564,7 @@ pub unsafe extern "C" fn napi_create_string_latin1(
     let Ok(length) = input_len(value, length) else {
         return set_status(env, NapiStatus::InvalidArg, "string data must not be null");
     };
-    let input = std::slice::from_raw_parts(value.cast::<u8>(), length);
+    let input = input_units(value.cast::<u8>(), length);
     let mut utf8 = Vec::with_capacity(length);
     for &byte in input {
         push_wtf8(byte as u32, &mut utf8);
@@ -557,13 +573,13 @@ pub unsafe extern "C" fn napi_create_string_latin1(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_string_utf16(
+pub(crate) unsafe extern "C" fn napi_create_string_utf16(
     env: NapiEnv,
     value: *const u16,
     length: usize,
     result: *mut NapiValue,
 ) -> NapiStatus {
-    if value.is_null() {
+    if value.is_null() && length != 0 {
         return set_status(env, NapiStatus::InvalidArg, "string data must not be null");
     }
     let length = if length == NAPI_AUTO_LENGTH {
@@ -585,14 +601,14 @@ pub unsafe extern "C" fn napi_create_string_utf16(
             "encoded string length may exceed u32",
         );
     }
-    let wtf8 = utf16_to_wtf8(std::slice::from_raw_parts(value, length));
+    let wtf8 = utf16_to_wtf8(input_units(value, length));
     create_string(env, &wtf8, true, result)
 }
 
 // Node creates a property key as an internalized V8 string. Perry strings have
 // no separate internalized form, so a key is an ordinary string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn node_api_create_property_key_latin1(
+pub(crate) unsafe extern "C" fn node_api_create_property_key_latin1(
     env: NapiEnv,
     value: *const c_char,
     length: usize,
@@ -602,7 +618,7 @@ pub unsafe extern "C" fn node_api_create_property_key_latin1(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn node_api_create_property_key_utf8(
+pub(crate) unsafe extern "C" fn node_api_create_property_key_utf8(
     env: NapiEnv,
     value: *const c_char,
     length: usize,
@@ -612,7 +628,7 @@ pub unsafe extern "C" fn node_api_create_property_key_utf8(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn node_api_create_property_key_utf16(
+pub(crate) unsafe extern "C" fn node_api_create_property_key_utf16(
     env: NapiEnv,
     value: *const u16,
     length: usize,
@@ -654,7 +670,7 @@ unsafe fn finish_copied_external_string(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn node_api_create_external_string_latin1(
+pub(crate) unsafe extern "C" fn node_api_create_external_string_latin1(
     env: NapiEnv,
     value: *mut c_char,
     length: usize,
@@ -675,7 +691,7 @@ pub unsafe extern "C" fn node_api_create_external_string_latin1(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn node_api_create_external_string_utf16(
+pub(crate) unsafe extern "C" fn node_api_create_external_string_utf16(
     env: NapiEnv,
     value: *mut u16,
     length: usize,
@@ -696,7 +712,7 @@ pub unsafe extern "C" fn node_api_create_external_string_utf16(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_value_string_utf8(
+pub(crate) unsafe extern "C" fn napi_get_value_string_utf8(
     env: NapiEnv,
     value: NapiValue,
     buffer: *mut c_char,
@@ -726,7 +742,7 @@ pub unsafe extern "C" fn napi_get_value_string_utf8(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_value_string_latin1(
+pub(crate) unsafe extern "C" fn napi_get_value_string_latin1(
     env: NapiEnv,
     value: NapiValue,
     buffer: *mut c_char,
@@ -759,7 +775,7 @@ pub unsafe extern "C" fn napi_get_value_string_latin1(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_value_string_utf16(
+pub(crate) unsafe extern "C" fn napi_get_value_string_utf16(
     env: NapiEnv,
     value: NapiValue,
     buffer: *mut u16,
@@ -789,7 +805,7 @@ pub unsafe extern "C" fn napi_get_value_string_utf16(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_coerce_to_bool(
+pub(crate) unsafe extern "C" fn napi_coerce_to_bool(
     env: NapiEnv,
     value: NapiValue,
     result: *mut NapiValue,
@@ -805,7 +821,7 @@ pub unsafe extern "C" fn napi_coerce_to_bool(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_coerce_to_number(
+pub(crate) unsafe extern "C" fn napi_coerce_to_number(
     env: NapiEnv,
     value: NapiValue,
     result: *mut NapiValue,
@@ -817,12 +833,12 @@ pub unsafe extern "C" fn napi_coerce_to_number(
         crate::builtins::js_number_coerce(f64::from_bits(bits))
     }) {
         Ok(value) => write_handle(env, value.to_bits(), result),
-        Err(status) => status,
+        Err(_) => set_status(env, NapiStatus::NumberExpected, "the conversion threw"),
     }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_coerce_to_string(
+pub(crate) unsafe extern "C" fn napi_coerce_to_string(
     env: NapiEnv,
     value: NapiValue,
     result: *mut NapiValue,
@@ -831,16 +847,16 @@ pub unsafe extern "C" fn napi_coerce_to_string(
         return set_status(env, NapiStatus::InvalidArg, "value is not a live handle");
     };
     match catch_value_call(env, || {
-        let ptr = crate::value::js_jsvalue_to_string(f64::from_bits(bits));
+        let ptr = crate::builtins::js_template_string_coerce(f64::from_bits(bits));
         f64::from_bits(string_bits(ptr))
     }) {
         Ok(value) => write_handle(env, value.to_bits(), result),
-        Err(status) => status,
+        Err(_) => set_status(env, NapiStatus::StringExpected, "the conversion threw"),
     }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_coerce_to_object(
+pub(crate) unsafe extern "C" fn napi_coerce_to_object(
     env: NapiEnv,
     value: NapiValue,
     result: *mut NapiValue,
@@ -857,7 +873,7 @@ pub unsafe extern "C" fn napi_coerce_to_object(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_set_property(
+pub(crate) unsafe extern "C" fn napi_set_property(
     env: NapiEnv,
     object: NapiValue,
     key: NapiValue,
@@ -875,7 +891,7 @@ pub unsafe extern "C" fn napi_set_property(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_property(
+pub(crate) unsafe extern "C" fn napi_get_property(
     env: NapiEnv,
     object: NapiValue,
     key: NapiValue,
@@ -890,7 +906,7 @@ pub unsafe extern "C" fn napi_get_property(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_has_property(
+pub(crate) unsafe extern "C" fn napi_has_property(
     env: NapiEnv,
     object: NapiValue,
     key: NapiValue,
@@ -911,7 +927,7 @@ pub unsafe extern "C" fn napi_has_property(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_has_own_property(
+pub(crate) unsafe extern "C" fn napi_has_own_property(
     env: NapiEnv,
     object: NapiValue,
     key: NapiValue,
@@ -932,7 +948,7 @@ pub unsafe extern "C" fn napi_has_own_property(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_delete_property(
+pub(crate) unsafe extern "C" fn napi_delete_property(
     env: NapiEnv,
     object: NapiValue,
     key: NapiValue,
@@ -952,7 +968,7 @@ pub unsafe extern "C" fn napi_delete_property(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_set_named_property(
+pub(crate) unsafe extern "C" fn napi_set_named_property(
     env: NapiEnv,
     object: NapiValue,
     name: *const c_char,
@@ -982,7 +998,7 @@ pub unsafe extern "C" fn napi_set_named_property(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_named_property(
+pub(crate) unsafe extern "C" fn napi_get_named_property(
     env: NapiEnv,
     object: NapiValue,
     name: *const c_char,
@@ -1000,7 +1016,7 @@ pub unsafe extern "C" fn napi_get_named_property(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_has_named_property(
+pub(crate) unsafe extern "C" fn napi_has_named_property(
     env: NapiEnv,
     object: NapiValue,
     name: *const c_char,
@@ -1030,7 +1046,7 @@ fn element_key(env: NapiEnv, index: u32) -> Result<NapiValue, NapiStatus> {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_set_element(
+pub(crate) unsafe extern "C" fn napi_set_element(
     env: NapiEnv,
     object: NapiValue,
     index: u32,
@@ -1043,7 +1059,7 @@ pub unsafe extern "C" fn napi_set_element(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_element(
+pub(crate) unsafe extern "C" fn napi_get_element(
     env: NapiEnv,
     object: NapiValue,
     index: u32,
@@ -1056,7 +1072,7 @@ pub unsafe extern "C" fn napi_get_element(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_has_element(
+pub(crate) unsafe extern "C" fn napi_has_element(
     env: NapiEnv,
     object: NapiValue,
     index: u32,
@@ -1069,7 +1085,7 @@ pub unsafe extern "C" fn napi_has_element(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_delete_element(
+pub(crate) unsafe extern "C" fn napi_delete_element(
     env: NapiEnv,
     object: NapiValue,
     index: u32,
@@ -1082,7 +1098,7 @@ pub unsafe extern "C" fn napi_delete_element(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_is_array(
+pub(crate) unsafe extern "C" fn napi_is_array(
     env: NapiEnv,
     value: NapiValue,
     result: *mut bool,
@@ -1099,7 +1115,7 @@ pub unsafe extern "C" fn napi_is_array(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_array_length(
+pub(crate) unsafe extern "C" fn napi_get_array_length(
     env: NapiEnv,
     value: NapiValue,
     result: *mut u32,
@@ -1124,7 +1140,7 @@ pub unsafe extern "C" fn napi_get_array_length(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_strict_equals(
+pub(crate) unsafe extern "C" fn napi_strict_equals(
     env: NapiEnv,
     lhs: NapiValue,
     rhs: NapiValue,
@@ -1141,7 +1157,7 @@ pub unsafe extern "C" fn napi_strict_equals(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_prototype(
+pub(crate) unsafe extern "C" fn napi_get_prototype(
     env: NapiEnv,
     object: NapiValue,
     result: *mut NapiValue,
@@ -1158,7 +1174,7 @@ pub unsafe extern "C" fn napi_get_prototype(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_property_names(
+pub(crate) unsafe extern "C" fn napi_get_property_names(
     env: NapiEnv,
     object: NapiValue,
     result: *mut NapiValue,
@@ -1206,7 +1222,7 @@ fn create_error_kind(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_error(
+pub(crate) unsafe extern "C" fn napi_create_error(
     env: NapiEnv,
     code: NapiValue,
     message: NapiValue,
@@ -1222,7 +1238,7 @@ pub unsafe extern "C" fn napi_create_error(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_type_error(
+pub(crate) unsafe extern "C" fn napi_create_type_error(
     env: NapiEnv,
     code: NapiValue,
     message: NapiValue,
@@ -1232,7 +1248,7 @@ pub unsafe extern "C" fn napi_create_type_error(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_range_error(
+pub(crate) unsafe extern "C" fn napi_create_range_error(
     env: NapiEnv,
     code: NapiValue,
     message: NapiValue,
@@ -1242,7 +1258,7 @@ pub unsafe extern "C" fn napi_create_range_error(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn node_api_create_syntax_error(
+pub(crate) unsafe extern "C" fn node_api_create_syntax_error(
     env: NapiEnv,
     code: NapiValue,
     message: NapiValue,
@@ -1252,7 +1268,7 @@ pub unsafe extern "C" fn node_api_create_syntax_error(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_is_error(
+pub(crate) unsafe extern "C" fn napi_is_error(
     env: NapiEnv,
     value: NapiValue,
     result: *mut bool,
@@ -1269,7 +1285,7 @@ pub unsafe extern "C" fn napi_is_error(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_bigint_int64(
+pub(crate) unsafe extern "C" fn napi_create_bigint_int64(
     env: NapiEnv,
     value: i64,
     result: *mut NapiValue,
@@ -1282,7 +1298,7 @@ pub unsafe extern "C" fn napi_create_bigint_int64(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_bigint_uint64(
+pub(crate) unsafe extern "C" fn napi_create_bigint_uint64(
     env: NapiEnv,
     value: u64,
     result: *mut NapiValue,
@@ -1307,7 +1323,7 @@ fn bigint_value(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_value_bigint_int64(
+pub(crate) unsafe extern "C" fn napi_get_value_bigint_int64(
     env: NapiEnv,
     value: NapiValue,
     result: *mut i64,
@@ -1336,7 +1352,7 @@ pub unsafe extern "C" fn napi_get_value_bigint_int64(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_value_bigint_uint64(
+pub(crate) unsafe extern "C" fn napi_get_value_bigint_uint64(
     env: NapiEnv,
     value: NapiValue,
     result: *mut u64,
@@ -1363,7 +1379,7 @@ pub unsafe extern "C" fn napi_get_value_bigint_uint64(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_symbol(
+pub(crate) unsafe extern "C" fn napi_create_symbol(
     env: NapiEnv,
     description: NapiValue,
     result: *mut NapiValue,
@@ -1404,7 +1420,7 @@ pub unsafe extern "C" fn napi_create_symbol(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn node_api_symbol_for(
+pub(crate) unsafe extern "C" fn node_api_symbol_for(
     env: NapiEnv,
     description: *const c_char,
     length: usize,
@@ -1432,7 +1448,7 @@ pub unsafe extern "C" fn node_api_symbol_for(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_date(
+pub(crate) unsafe extern "C" fn napi_create_date(
     env: NapiEnv,
     time: f64,
     result: *mut NapiValue,
@@ -1446,7 +1462,7 @@ pub unsafe extern "C" fn napi_create_date(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_is_date(
+pub(crate) unsafe extern "C" fn napi_is_date(
     env: NapiEnv,
     value: NapiValue,
     result: *mut bool,
@@ -1462,7 +1478,7 @@ pub unsafe extern "C" fn napi_is_date(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_date_value(
+pub(crate) unsafe extern "C" fn napi_get_date_value(
     env: NapiEnv,
     value: NapiValue,
     result: *mut f64,
@@ -1512,7 +1528,7 @@ fn throw_c_error(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_throw_error(
+pub(crate) unsafe extern "C" fn napi_throw_error(
     env: NapiEnv,
     code: *const c_char,
     message: *const c_char,
@@ -1521,7 +1537,7 @@ pub unsafe extern "C" fn napi_throw_error(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_throw_type_error(
+pub(crate) unsafe extern "C" fn napi_throw_type_error(
     env: NapiEnv,
     code: *const c_char,
     message: *const c_char,
@@ -1530,7 +1546,7 @@ pub unsafe extern "C" fn napi_throw_type_error(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_throw_range_error(
+pub(crate) unsafe extern "C" fn napi_throw_range_error(
     env: NapiEnv,
     code: *const c_char,
     message: *const c_char,
@@ -1539,7 +1555,7 @@ pub unsafe extern "C" fn napi_throw_range_error(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn node_api_throw_syntax_error(
+pub(crate) unsafe extern "C" fn node_api_throw_syntax_error(
     env: NapiEnv,
     code: *const c_char,
     message: *const c_char,
@@ -1548,7 +1564,7 @@ pub unsafe extern "C" fn node_api_throw_syntax_error(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_instanceof(
+pub(crate) unsafe extern "C" fn napi_instanceof(
     env: NapiEnv,
     object: NapiValue,
     constructor: NapiValue,
@@ -1561,6 +1577,29 @@ pub unsafe extern "C" fn napi_instanceof(
     else {
         return set_status(env, NapiStatus::InvalidArg, "values must be live handles");
     };
+    *result = false;
+    let right = JSValue::from_bits(constructor);
+    if right.is_undefined() || right.is_null() {
+        let _ = catch_value_call(env, || {
+            crate::collection_iter::throw_type_error("Cannot convert undefined or null to object")
+        });
+        return set_status(env, NapiStatus::ObjectExpected, "constructor is nullish");
+    }
+    if !matches!(
+        crate::builtins::arithmetic::classify_value_typeof(f64::from_bits(constructor)),
+        crate::builtins::arithmetic::ValueTypeofTag::Function
+    ) {
+        let _ = napi_throw_type_error(
+            env,
+            c"ERR_NAPI_CONS_FUNCTION".as_ptr(),
+            c"Constructor must be a function".as_ptr(),
+        );
+        return set_status(
+            env,
+            NapiStatus::FunctionExpected,
+            "constructor is no function",
+        );
+    }
     match catch_value_call(env, || {
         crate::object::js_instanceof_dynamic(f64::from_bits(object), f64::from_bits(constructor))
     }) {
@@ -1573,7 +1612,7 @@ pub unsafe extern "C" fn napi_instanceof(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_external(
+pub(crate) unsafe extern "C" fn napi_create_external(
     env: NapiEnv,
     data: *mut c_void,
     finalize_cb: NapiFinalize,
@@ -1589,7 +1628,7 @@ pub unsafe extern "C" fn napi_create_external(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_object_freeze(env: NapiEnv, object: NapiValue) -> NapiStatus {
+pub(crate) unsafe extern "C" fn napi_object_freeze(env: NapiEnv, object: NapiValue) -> NapiStatus {
     let Ok(bits) = value_bits(env, object) else {
         return set_status(env, NapiStatus::InvalidArg, "object is not a live handle");
     };
@@ -1605,7 +1644,7 @@ pub unsafe extern "C" fn napi_object_freeze(env: NapiEnv, object: NapiValue) -> 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_object_seal(env: NapiEnv, object: NapiValue) -> NapiStatus {
+pub(crate) unsafe extern "C" fn napi_object_seal(env: NapiEnv, object: NapiValue) -> NapiStatus {
     let Ok(bits) = value_bits(env, object) else {
         return set_status(env, NapiStatus::InvalidArg, "object is not a live handle");
     };

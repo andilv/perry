@@ -105,7 +105,7 @@ fn throw_dataview_detached() -> ! {
 /// Non-allocating `ToIndex` subset used by the numeric setter fast path.
 #[inline(always)]
 fn numeric_byte_offset(value: f64) -> Option<i64> {
-    (value >= 0.0 && value <= 9_007_199_254_740_991.0 && value.trunc() == value)
+    ((0.0..=9_007_199_254_740_991.0).contains(&value) && value.trunc() == value)
         .then_some(value as i64)
 }
 
@@ -271,7 +271,7 @@ pub fn js_data_view_get(buf_f64: f64, offset_value: f64, kind: DataViewKind, lit
         None => {
             // `valueOf` can collect: the view (which does not move) stays alive.
             let scope = crate::gc::RuntimeHandleScope::new();
-            scope.root_nanbox_f64(buf_f64);
+            let _kept = scope.root_nanbox_f64(buf_f64);
             to_byte_offset(offset_value)
         }
     };
@@ -375,12 +375,13 @@ pub fn js_data_view_set(
     // below can allocate, invoke JavaScript, collect, or move/reclaim `buf`.
     // Avoid publishing a transient GC root; the write resolves the data
     // pointer from the view cell and its current owner.
-    if !kind.is_bigint() && crate::value::JSValue::from_bits(value.to_bits()).is_number() {
-        if let Some(offset) = numeric_byte_offset(offset_value) {
-            let buf = unbox_buffer_ptr(buf_f64.to_bits()) as *mut BufferHeader;
-            unsafe { write_number(buf, offset, value, kind, little) };
-            return f64::from_bits(crate::value::TAG_UNDEFINED);
-        }
+    if !kind.is_bigint()
+        && crate::value::JSValue::from_bits(value.to_bits()).is_number()
+        && let Some(offset) = numeric_byte_offset(offset_value)
+    {
+        let buf = unbox_buffer_ptr(buf_f64.to_bits()) as *mut BufferHeader;
+        unsafe { write_number(buf, offset, value, kind, little) };
+        return f64::from_bits(crate::value::TAG_UNDEFINED);
     }
 
     let scope = crate::gc::RuntimeHandleScope::new();
@@ -436,7 +437,7 @@ fn data_view_direct_receiver(recv: f64, method_name: &str) -> Option<usize> {
         let bag = super::store::bag(addr);
         if !bag.is_null()
             && (super::store::bag_holds(bag, method_name.as_bytes())
-                || super::store::bag_holds(bag, super::store::PROTOTYPE_KEY.as_bytes()))
+                || super::store::bag_holds(bag, super::store::PROTOTYPE_KEY))
         {
             return None;
         }
@@ -490,7 +491,8 @@ unsafe fn data_view_direct_fallback(recv: f64, method_name: &str, args: &[f64]) 
 /// (TAG_UNDEFINED when absent — truthiness matches the generic path's
 /// `args.len() >= 3 && truthy(args[2])`). `argc` is the source-level
 /// argument count, forwarded so a fallback dispatch preserves the
-/// callee-visible arity.
+/// callee-visible arity. With `DATA_VIEW_LOOKED_UP` in it, `recv` is a DataView
+/// whose member was the builtin before the arguments ran.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_data_view_get_direct(
     recv: f64,
@@ -504,7 +506,8 @@ pub extern "C" fn js_data_view_get_direct(
     };
     let mut name_buf = [0u8; 16];
     let method_name = data_view_method_name(&mut name_buf, "get", kind);
-    if data_view_direct_receiver(recv, method_name).is_some() {
+    let looked_up = argc & crate::codegen_abi::DATA_VIEW_LOOKED_UP != 0;
+    if looked_up || data_view_direct_receiver(recv, method_name).is_some() {
         let little = crate::value::js_is_truthy(little_value) != 0;
         return js_data_view_get(recv, offset, kind, little);
     }
@@ -528,7 +531,8 @@ pub extern "C" fn js_data_view_set_direct(
     };
     let mut name_buf = [0u8; 16];
     let method_name = data_view_method_name(&mut name_buf, "set", kind);
-    if data_view_direct_receiver(recv, method_name).is_some() {
+    let looked_up = argc & crate::codegen_abi::DATA_VIEW_LOOKED_UP != 0;
+    if looked_up || data_view_direct_receiver(recv, method_name).is_some() {
         let little = crate::value::js_is_truthy(little_value) != 0;
         return js_data_view_set(recv, offset, value, kind, little);
     }
@@ -579,11 +583,7 @@ pub(crate) fn wrap_to_u64(n: f64, bits: u32) -> u64 {
         let raw = magnitude.to_bits();
         let e = ((raw >> 52) & 0x7ff) as i64 - 1075;
         let m = (raw & ((1u64 << 52) - 1)) | (1u64 << 52);
-        if e >= 64 {
-            0
-        } else {
-            m << e
-        }
+        if e >= 64 { 0 } else { m << e }
     };
     let wrapped = if truncated < 0.0 {
         low.wrapping_neg()
@@ -608,8 +608,7 @@ fn to_bigint_raw_or_throw(value: f64) -> u64 {
     // particular, object values must run @@toPrimitive/valueOf/toString and
     // propagate abrupt completion before the DataView bounds check.
     let coerced = crate::typedarray_hook_slots::bigint::to_bigint_for_store(value);
-    let bi = crate::value::JSValue::from_bits(coerced.to_bits()).as_bigint_ptr()
-        as *const crate::bigint::BigIntHeader;
+    let bi = crate::value::JSValue::from_bits(coerced.to_bits()).as_bigint_ptr();
     let bi = crate::bigint::clean_bigint_ptr(bi);
     if bi.is_null() {
         return 0;

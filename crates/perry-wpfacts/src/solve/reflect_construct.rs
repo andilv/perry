@@ -53,6 +53,32 @@ impl Model {
         out
     }
 
+    /// Rules PXNEWT and NEWTB, after the prototype: a `Map`, `Set`,
+    /// `WeakMap` or `WeakSet` constructor fills the object it made through
+    /// the `set` / `add` it reads on it (24.1.1.1 steps 5-7), which is the
+    /// new target's when its prototype has one. A `URLSearchParams`
+    /// constructor reads that object's `Symbol.iterator`.
+    fn new_target_adder(&mut self, call: CallId, target: Tok, made: NodeId) {
+        if crate::builtins::is_search_params_ctor(self, target) {
+            self.with_native(call, |m, call| {
+                crate::builtins::search_params_own_iterator(m, call, made);
+            });
+            return;
+        }
+        let TokKind::Builtin(
+            ns @ (BuiltinNs::Map | BuiltinNs::WeakMap | BuiltinNs::Set | BuiltinNs::WeakSet),
+        ) = self.toks[target as usize]
+        else {
+            return;
+        };
+        if self.new_target_adder_sabotage {
+            return;
+        }
+        self.with_native(call, |m, call| {
+            crate::builtins::new_target_collection_adder(m, ns, target, call, made);
+        });
+    }
+
     fn new_target_unknown(&mut self, call: CallId, new_target: Tok) {
         if !self.reach_new_target || new_target == TOP {
             return;
@@ -76,6 +102,17 @@ impl Model {
             "Reflect.construct: prototype of the new target of an object the model holds as unknown",
         );
         self.sink_node(protos, r);
+        // The object is unknown, its prototype is not: it is the one the new
+        // target gives (10.1.14), so what a read finds on that chain (a
+        // built-in's `constructor`) is named beside the unknown value.
+        let made = self.node_l("reflect-new-target-object");
+        self.nodes[made as usize].frame = run;
+        let inst = crate::builtins::native_new_instance(self, call);
+        self.add_tok(made, inst);
+        let objects = self.new_target_proto(call, new_target);
+        self.cons(made, Cons::ProtoFrom { src: objects });
+        let ret = self.calls[call as usize].ret;
+        self.edge(made, ret);
     }
 
     pub(crate) fn reflect_construct(&mut self, call: CallId, target: Tok, new_target: Tok) {
@@ -142,6 +179,7 @@ impl Model {
                     site: c.site,
                     region: self.calls[call as usize].region,
                     fwd_of: None,
+                    own_to: None,
                 },
             ) else {
                 return;
@@ -164,13 +202,6 @@ impl Model {
             self.toks[target as usize],
             TokKind::ClassObj(_) | TokKind::Func(_, _)
         ) {
-            if self.bare_marker(target) {
-                self.mark_escape_why(target, &|_| {
-                    "Reflect.construct: unknown constructor target".into()
-                });
-                self.reflect_construct(call, TOP, new_target);
-                return;
-            }
             // Rule PXNEWT: a builtin target with a Proxy newTarget: the
             // builtin's own construct, its object given the prototype
             // Get(newTarget, "prototype") returns (a superset: the
@@ -179,6 +210,7 @@ impl Model {
                 self.construct(call, target);
                 let pr = self.proxy_nt_proto(np);
                 self.cons(c.ret, Cons::ProtoFrom { src: pr });
+                self.new_target_adder(call, target, c.ret);
                 return;
             }
             // Rule NEWTB: a builtin target with a program function or class
@@ -197,6 +229,7 @@ impl Model {
                 self.construct(call, target);
                 let pr = self.new_target_proto(call, new_target);
                 self.cons(c.ret, Cons::ProtoFrom { src: pr });
+                self.new_target_adder(call, target, c.ret);
                 return;
             }
             self.new_target_unknown(call, new_target);
@@ -226,10 +259,9 @@ impl Model {
             // `new F` layout (its prototype read from F's `prototype`
             // field). F's body does not run; the new target's instances
             // are E11 (`Cons::NewTargetHard`), so no layout fact of F's
-            // body is claimed for them. Another unit's contract function
-            // has its owner's layout, which this unit cannot allocate.
+            // body is claimed for them.
             // `PERRY_FACTS_NEWTFN=0` turns the rule off.
-            TokKind::Func(f, _) if newtfn_on() && !self.foreign_ctor.contains_key(&f) => {
+            TokKind::Func(f, _) if newtfn_on() => {
                 let tm = self.fn_inst_template(f);
                 let ctx = self.birth_ctx(call);
                 let inst = self.site_tok(tm, ctx);
@@ -252,20 +284,10 @@ impl Model {
         match self.toks[target as usize] {
             TokKind::ClassObj(tm) => {
                 self.run_ctor_chain(call, tm, inst);
-                if self.chain_has_foreign_returning_ctor(tm) {
-                    self.add_top(c.ret, |_| {
-                        "Reflect.construct of a class whose constructor (another unit's) returns an object".into()
-                    });
-                }
             }
-            TokKind::Func(f, _) => {
+            TokKind::Func(..) => {
                 self.call_tok(call, target, Some(inst));
                 self.ctor_ret_objects(call, target, c.ret);
-                if self.foreign_ctor.contains_key(&f) {
-                    self.add_top(c.ret, |_| {
-                        "Reflect.construct of another unit's constructor function that returns an object".into()
-                    });
-                }
             }
             _ => unreachable!("constructor target checked above"),
         }

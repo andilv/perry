@@ -2,8 +2,16 @@
 use super::CompilationContext;
 use std::borrow::Cow;
 
-fn links_foreign_native_code(ctx: &CompilationContext) -> bool {
+pub(super) fn links_foreign_native_code(ctx: &CompilationContext) -> bool {
     !ctx.native_addons.is_empty() || !ctx.native_libraries.is_empty()
+}
+
+/// Code that this compiler did not build may decode the words of this program's
+/// values: a linked package, or a plugin that the program loads while it runs.
+/// `bun:ffi` and an addon loaded at run time stay out: the runtime converts
+/// what they get.
+pub(super) fn may_decode_values(ctx: &CompilationContext) -> bool {
+    links_foreign_native_code(ctx) || ctx.needs_plugins
 }
 
 pub(super) fn census(ctx: &CompilationContext) -> Cow<'_, perry_hir::ProtoCensus> {
@@ -20,13 +28,15 @@ pub(super) fn census(ctx: &CompilationContext) -> Cow<'_, perry_hir::ProtoCensus
     Cow::Owned(census)
 }
 
-/// Install the program's census for lowering as [`census`] reads it, without
-/// copying it per module. True when an installed answer changed.
-pub(super) fn install_for_lowering(ctx: &CompilationContext) -> bool {
-    perry_hir::install_lowering_proto_census_linked(
-        &ctx.proto_census,
-        links_foreign_native_code(ctx),
-    )
+/// Install the program's census, with the module `added` in, for lowering as
+/// [`census`] reads it, without copying it per module. `linked`: the program
+/// links foreign native code. True when an installed answer changed.
+pub(super) fn install_for_lowering(
+    proto: &perry_hir::ProtoCensus,
+    added: &perry_hir::ProtoCensus,
+    linked: bool,
+) -> bool {
+    perry_hir::install_lowering_proto_census_linked(proto, added, linked)
 }
 
 pub(super) fn report(census: &perry_hir::ProtoCensus) {
@@ -118,6 +128,17 @@ mod tests {
             c.method_is_constant("inherited"),
             "keep the guarded candidate"
         );
+    }
+
+    /// Foreign code may be built with a `perry-ffi` that does not know every
+    /// form of a string word.
+    #[test]
+    fn only_code_that_decodes_words_turns_growing_strings_off() {
+        assert!(!may_decode_values(&context(false)));
+        assert!(may_decode_values(&context(true)));
+        let mut ctx = context(false);
+        ctx.needs_plugins = true;
+        assert!(may_decode_values(&ctx));
     }
 
     #[test]

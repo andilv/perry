@@ -4,7 +4,6 @@
 //! abort-signal wiring (split out of node_stream_constructors.rs for the
 //! 2000-line file-size gate, #1987).
 use super::*;
-use crate::closure::{js_closure_alloc, js_closure_set_capture_ptr};
 use crate::value::JSValue;
 
 // ─────────────────────────────────────────────────────────────────
@@ -22,6 +21,7 @@ use crate::value::JSValue;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_node_stream_is_disturbed(stream: f64) -> f64 {
+    follow_replaced_state(stream);
     // Node: `readableDidRead || readableAborted` (#11212).
     if get_hidden_value(stream, hidden_disturbed_key())
         .is_some_and(|v| crate::value::js_is_truthy(v) != 0)
@@ -35,6 +35,8 @@ pub extern "C" fn js_node_stream_is_disturbed(stream: f64) -> f64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_node_stream_is_errored(stream: f64) -> f64 {
+    follow_replaced_state(stream);
+    // node asks `errorEmitted` first: false until the 'error' event ran.
     if readable_hidden_error(stream).is_some() {
         f64::from_bits(TAG_TRUE)
     } else {
@@ -49,14 +51,15 @@ pub extern "C" fn js_node_stream_is_errored(stream: f64) -> f64 {
 /// flag at construction and the ended/errored bits as methods run.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_node_stream_is_readable(stream: f64) -> f64 {
+    follow_replaced_state(stream);
     if get_hidden_value(stream, hidden_readable_flag_key()).is_none() {
         return f64::from_bits(TAG_NULL);
     }
     // node: readable until `'end'` was emitted (`endEmitted`, not the EOF
     // push), the stream was destroyed or it errored.
     let ended = has_truthy_hidden(stream, hidden_end_emitted_key());
-    let errored = readable_hidden_error(stream).is_some();
-    if ended || errored || stream_destroyed(stream) {
+    let errored = errored_value(stream).is_some();
+    if ended || errored || writable_destroyed(stream) || stream_destroyed(stream) {
         f64::from_bits(TAG_FALSE)
     } else {
         f64::from_bits(TAG_TRUE)
@@ -73,8 +76,8 @@ pub extern "C" fn js_node_stream_is_writable(stream: f64) -> f64 {
         return f64::from_bits(TAG_NULL);
     }
     let ended = writable_side_ended(stream);
-    let errored = readable_hidden_error(stream).is_some();
-    if ended || errored {
+    let errored = writable_errored_value(stream).is_some();
+    if ended || errored || writable_destroyed(stream) {
         f64::from_bits(TAG_FALSE)
     } else {
         f64::from_bits(TAG_TRUE)
@@ -88,7 +91,7 @@ pub extern "C" fn js_node_stream_is_destroyed(stream: f64) -> f64 {
     if !is_classic_stream_instance_value(stream) {
         return f64::from_bits(TAG_NULL);
     }
-    f64::from_bits(if stream_destroyed(stream) {
+    f64::from_bits(if writable_destroyed(stream) {
         TAG_TRUE
     } else {
         TAG_FALSE
@@ -105,11 +108,7 @@ fn stream_value_addr(value: f64) -> Option<usize> {
         return None;
     }
     let addr = (value.to_bits() & crate::value::POINTER_MASK) as usize;
-    if addr < 0x10000 {
-        None
-    } else {
-        Some(addr)
-    }
+    if addr < 0x10000 { None } else { Some(addr) }
 }
 
 /// #2685: `stream._isArrayBufferView(value)` aliases Node's stream-local
@@ -170,7 +169,7 @@ pub extern "C" fn js_node_stream_uint8_array_to_buffer(value: f64) -> f64 {
 }
 
 /// #1537: `stream.getDefaultHighWaterMark(objectMode)` returns the current
-/// platform-default highWaterMark — 65536 for byte streams, 16 for
+/// platform-default highWaterMark — `STREAM_HIGH_WATER_MARK` for byte streams, 16 for
 /// objectMode (both settable via `setDefaultHighWaterMark`).
 #[unsafe(no_mangle)]
 pub extern "C" fn js_node_stream_get_default_hwm(object_mode: f64) -> f64 {
@@ -200,23 +199,52 @@ pub(crate) fn attach_abort_signal(signal: f64, stream: f64) {
         );
         crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE");
     }
-    if signal_is_aborted(signal) {
-        destroy_stream(stream, abort_error());
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let signal = scope.root_nanbox_f64(signal);
+    let stream = scope.root_nanbox_f64(stream);
+    if signal_is_aborted(signal.get_nanbox_f64()) {
+        let error = abort_error_of(signal.get_nanbox_f64());
+        abort_stream(stream.get_nanbox_f64(), error);
         return;
     }
-    let Some(signal_obj) = object_ptr_from_value(signal) else {
+    let listener = rooted_closure(
+        &scope,
+        crate::fn_info!(ns_stream_abort_listener, 0; with_declared(0)),
+        &[&stream, &signal],
+    );
+    let abort = literal_string_value(b"abort");
+    let Some(signal_obj) = object_ptr_from_value(signal.get_nanbox_f64()) else {
         return;
     };
-    let listener = js_closure_alloc(
-        crate::fn_info!(ns_stream_abort_listener, 0; with_declared(0)),
-        1,
-    );
-    js_closure_set_capture_ptr(listener, 0, stream.to_bits() as i64);
     crate::event_target_hook_slots::js_abort_signal_add_listener(
         signal_obj,
-        literal_string_value(b"abort"),
-        box_pointer(listener as *const u8),
+        abort,
+        listener.get_nanbox_f64(),
     );
+    // node's `eos(stream, disposable[SymbolDispose])`: a finished stream leaves
+    // the signal, and its abort error counts as handled.
+    let let_go = rooted_closure(
+        &scope,
+        crate::fn_info!(ns_stream_let_go_of_signal, 0; with_declared(0)),
+        &[&signal, &listener],
+    );
+    eos::eos(&stream, &eos::EosOptions::ALL, None, &let_go);
+}
+
+extern "C" fn ns_stream_let_go_of_signal(
+    closure: *const crate::closure::ClosureHeader,
+    _this: crate::closure::JsThis,
+) -> f64 {
+    let signal = crate::closure::js_closure_get_capture_f64(closure, 0);
+    let listener = crate::closure::js_closure_get_capture_f64(closure, 1);
+    if let Some(signal) = object_ptr_from_value(signal) {
+        crate::event_target_hook_slots::js_abort_signal_remove_listener(
+            signal,
+            literal_string_value(b"abort"),
+            listener,
+        );
+    }
+    f64::from_bits(TAG_UNDEFINED)
 }
 
 /// #1541: `stream.addAbortSignal(signal, stream)` — wire an AbortSignal so
@@ -224,6 +252,8 @@ pub(crate) fn attach_abort_signal(signal: f64, stream: f64) {
 /// stream for chaining.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_node_stream_add_abort_signal(signal: f64, stream: f64) -> f64 {
-    attach_abort_signal(signal, stream);
-    stream
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let stream = scope.root_nanbox_f64(stream);
+    attach_abort_signal(signal, stream.get_nanbox_f64());
+    stream.get_nanbox_f64()
 }

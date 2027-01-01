@@ -2,7 +2,7 @@ use super::*;
 #[test]
 fn ffi_driver_future_resource_payloads_keep_identity_through_private_disposal() {
     unsafe {
-        let source="package test:producer; interface data { resource thing; make: async func() -> future<own<thing>>; drops: func() -> u32; consume: func(value: own<thing>); } world plugin { export data; }";
+        let source = "package test:producer; interface data { resource thing; make: async func() -> future<own<thing>>; drops: func() -> u32; consume: func(value: own<thing>); } world plugin { export data; }";
         let mut state = State::default();
         new(
             &mut state,
@@ -32,7 +32,7 @@ fn ffi_driver_future_resource_payloads_keep_identity_through_private_disposal() 
         finish(&mut state);
     }
 }
-const WORLD:&str="package test:borrowed; interface items { resource item; } world plugin { import items; use items.{item}; import loan: async func(value: borrow<item>, ticket: u64); import ping: func(value: borrow<item>) -> u32; export run: async func(owner: own<item>, value: u64) -> u64; export inspect: func(value: borrow<item>) -> u32; }";
+const WORLD: &str = "package test:borrowed; interface items { resource item; } world plugin { import items; use items.{item}; import loan: async func(value: borrow<item>, ticket: u64); import ping: func(value: borrow<item>) -> u32; export run: async func(owner: own<item>, value: u64) -> u64; export inspect: func(value: borrow<item>) -> u32; }";
 unsafe fn borrowed_imports(state: &mut State) {
     unsafe {
         new(state, WORLD, &borrowed_text());
@@ -58,7 +58,8 @@ fn borrowed_text() -> String {
     let start = original.find("  (core func $return").unwrap();
     let heap =
         include_str!("../../../async_values/heap.wat").replacen("(module", "(core module $heap", 1);
-    let text=format!("{prefix}{}",&original[start..]).replace(";; HEAP",&heap)
+
+    format!("{prefix}{}",&original[start..]).replace(";; HEAP",&heap)
         .replace("(core module $code","(core module $code (import \"host\" \"drop-item\" (func $drop-item (param i32)))")
         .replace("(import \"host\" \"wait\" (func $wait (param i64)","(import \"host\" \"wait\" (func $wait (param i32 i64)")
         .replace("(export \"get\" (func $get))","(export \"drop-item\" (func $drop-item)) (export \"get\" (func $get))")
@@ -66,8 +67,7 @@ fn borrowed_text() -> String {
         .replace("(func (export \"run\") async (param \"value\" u64)","(func (export \"run\") async (param \"owner\" (own $item)) (param \"value\" u64)")
         .replace("(call $alloc (i32.const 16))","(call $alloc (i32.const 24))")
         .replace("(local.set $status (call $wait (local.get $value)))","(i32.store offset=16 (local.get $frame) (local.get $owner)) (local.set $status (call $wait (i32.load offset=16 (local.get $frame)) (local.get $value)))")
-        .replace("(call $return (i64.load (local.get $frame)))","(call $drop-item (i32.load offset=16 (local.get $frame))) (call $return (i64.load (local.get $frame)))");
-    text
+        .replace("(call $return (i64.load (local.get $frame)))","(call $drop-item (i32.load offset=16 (local.get $frame))) (call $return (i64.load (local.get $frame)))")
 }
 #[test]
 fn ffi_driver_async_import_borrows_can_be_forwarded_until_their_individual_import_settles() {
@@ -291,9 +291,11 @@ fn ffi_driver_retiring_pending_import_borrows_cancels_forwarding_and_drops_owner
             .filter(|(e, _, _)| e["kind"] == "drop")
             .collect();
         assert_eq!(drops.len(), 2);
-        assert!(drops
-            .iter()
-            .all(|(_, origin, frame)| *origin == 0 && *frame == 1020));
+        assert!(
+            drops
+                .iter()
+                .all(|(_, origin, frame)| *origin == 0 && *frame == 1020)
+        );
         for request in requests.into_values() {
             let mut out = Buffer::default();
             let status = perry_component_host_async_import_resolve(
@@ -391,11 +393,13 @@ fn ffi_driver_wasi_resource_import_borrows_use_native_aliases_until_forwarding_f
                 42
             );
             assert_eq!(done["retired"], false);
-            assert!(submit(
-                state.host,
-                json!({"op":"call","interface":"","function":"inspect","args":[loan]})
-            )
-            .is_err());
+            assert!(
+                submit(
+                    state.host,
+                    json!({"op":"call","interface":"","function":"inspect","args":[loan]})
+                )
+                .is_err()
+            );
         }
         finish(&mut state);
     }

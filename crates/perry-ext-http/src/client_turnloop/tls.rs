@@ -10,24 +10,23 @@
 //!
 //! # Configs are cached, and that is load-bearing
 //!
-//! rustls keeps its TLS session-resumption store inside the `ClientConfig`.
-//! reqwest's per-agent client cache is what let a second request resume the
-//! first one's session (`tls_compat.rs`), so a fresh config per request would
-//! silently disable resumption. Configs are therefore memoized per
-//! option-identity for the life of the process, like the reqwest clients were.
+//! rustls resumes a session only under the verifier and client identity that
+//! made it, compared by address, so a fresh config per request would silently
+//! disable resumption. Configs are therefore memoized per option identity for
+//! the life of the process. The sessions themselves belong to the request's
+//! Agent ([`TlsPlan::with_resumption`]).
 //!
 //! # ALPN
 //!
-//! None is offered. Node's `https` client sends no ALPN extension by default
-//! and only ever speaks HTTP/1.1, while reqwest's default connector offered
-//! `h2` — so a server that also spoke HTTP/2 used to negotiate it and report
-//! `res.httpVersion === '2.0'` where Node reports `'1.1'`.
+//! Only `ALPNProtocols` from the request or its Agent is offered. Without it
+//! Node's `https` client sends no ALPN extension: this lane speaks HTTP/1.1, so
+//! offering `h2` would let a server pick a protocol it cannot run.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rustls::client::danger::ServerCertVerifier;
+use perry_ext_net::NodeVerifier;
 use rustls::pki_types::ServerName;
 
 use crate::tls_client::TlsOptions;
@@ -41,6 +40,14 @@ pub(crate) struct TlsPlan {
 }
 
 impl TlsPlan {
+    /// Resume from, and save to, `store` instead of the shared config's own.
+    pub(super) fn with_resumption(mut self, store: rustls::client::Resumption) -> Self {
+        let mut config = (*self.config).clone();
+        config.resumption = store;
+        self.config = Arc::new(config);
+        self
+    }
+
     /// The host `checkServerIdentity` is asked about: the `servername`, or the
     /// URL host when it is empty.
     pub(super) fn verified_host(&self) -> String {
@@ -51,12 +58,9 @@ impl TlsPlan {
     }
 }
 
-/// A config and, when it accepts any chain, the verifier that decides
-/// `socket.authorized`. Both depend on the same options.
-type Config = (
-    Arc<rustls::ClientConfig>,
-    Option<Arc<dyn ServerCertVerifier>>,
-);
+/// A config and the verifier of a rejecting request, which also decides
+/// `socket.authorized` when the config accepts any chain.
+type Config = (Arc<rustls::ClientConfig>, Arc<NodeVerifier>);
 
 fn configs() -> &'static Mutex<HashMap<u64, Config>> {
     static CONFIGS: OnceLock<Mutex<HashMap<u64, Config>>> = OnceLock::new();
@@ -70,18 +74,19 @@ pub(super) fn identity(options: &TlsOptions) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     let environment = perry_ffi::node_tls_client_environment();
     if options.needs_custom_client() {
-        // `rejectUnauthorized: true` is the default spelled out; it builds the
-        // same verifier as leaving it unset, so it must not split the store.
+        // An option that asks for the default builds the same verifier as
+        // leaving it unset, so it must not split the store.
         let mut canonical = options.clone();
-        if canonical.reject_unauthorized == Some(true) {
-            canonical.reject_unauthorized = None;
+        canonical.reject_unauthorized = Some(!options.accept_invalid_certs());
+        // protocol_versions treats an unspecified mask as both supported versions.
+        if canonical.context.version_mask == 0 {
+            canonical.context.version_mask = 0b11;
         }
         // The verifier only knows whether there is a callback, whose address
         // changes when the collector moves it.
         canonical.check_server_identity_callback =
             i64::from(canonical.check_server_identity_callback != 0);
         canonical.hash(&mut hasher);
-        environment.accepts_invalid_certificates().hash(&mut hasher);
         environment.ca_pems().hash(&mut hasher);
     } else {
         // Every request with no TLS customization shares one config, the way
@@ -100,15 +105,16 @@ pub(crate) fn plan(options: &TlsOptions, url_host: &str) -> Result<TlsPlan, Stri
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
         .cloned();
-    let (config, audit) = match cached {
+    let (config, verifier) = match cached {
         Some(cached) => cached,
         None => {
-            let mut built = options.client_config()?;
+            let verifier = Arc::new(options.node_verifier());
+            let mut built = options.client_config(verifier.clone())?;
             // `servername: ''` is Node's way of sending no SNI at all.
             if options.servername.as_deref() == Some("") {
                 built.enable_sni = false;
             }
-            let built = (Arc::new(built), options.audit());
+            let built = (Arc::new(built), verifier);
             configs()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -135,8 +141,8 @@ pub(crate) fn plan(options: &TlsOptions, url_host: &str) -> Result<TlsPlan, Stri
                 .clone()
                 .unwrap_or_else(|| name.to_string()),
             verify: !options.accept_invalid_certs(),
-            audit,
-            certificate_pem: options.client_certificate_pem()?,
+            verifier,
+            certificate_pem: options.context.certificate_pem().to_vec(),
         },
     })
 }
@@ -162,6 +168,33 @@ mod tests {
             ..TlsOptions::default()
         };
         assert_ne!(identity(&a), identity(&custom));
+    }
+
+    /// The identity also decides which idle connection a request may take.
+    #[test]
+    fn a_config_made_under_other_versions_is_not_shared() {
+        let with = |version_mask| TlsOptions {
+            context: perry_ext_net::ClientContext {
+                version_mask,
+                ..Default::default()
+            },
+            ..TlsOptions::default()
+        };
+        assert_eq!(identity(&with(0b11)), identity(&TlsOptions::default()));
+        assert_ne!(identity(&with(0b01)), identity(&with(0b11)));
+        assert_ne!(identity(&with(0b01)), identity(&with(0b10)));
+
+        // A server name forces the custom config path even without a CA bundle.
+        let custom = |mask| TlsOptions {
+            servername: Some("example.org".into()),
+            ..with(mask)
+        };
+        assert_eq!(identity(&custom(0)), identity(&custom(0b11)));
+        assert_ne!(identity(&custom(0b01)), identity(&custom(0b10)));
+        assert_ne!(
+            identity(&custom(0)),
+            identity(&custom(perry_ffi::TLS_VERSIONS_NONE))
+        );
     }
 
     #[test]

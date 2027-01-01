@@ -1,6 +1,7 @@
 //! Step 4b regions: the guard (receiver test, shape compare, store admission, prime).
 
 use super::*;
+use crate::layout_ordinals::word_cells;
 
 // ---------------------------------------------------------------- lowering
 
@@ -44,8 +45,8 @@ pub(super) fn store_admission(ctx: &mut FnCtx<'_>, handle: &str, with_kind: bool
     let admitted = ctx.block().icmp_eq(I16, &admit_bits, CLASSLESS_ADMIT_I16);
     let classless = ctx.block().icmp_eq(I32, &class_id, "0");
     let plain = ctx.block().and(I1, &admitted, &classless);
-    let kind_ok = ctx.block().or(I1, &has_class, &plain);
-    kind_ok
+
+    ctx.block().or(I1, &has_class, &plain)
 }
 
 /// Emit the full guard for one receiver from the CURRENT block. Returns the
@@ -123,6 +124,14 @@ pub(super) fn emit_guard_word(ctx: &mut FnCtx<'_>, rv: &mut Receiver) -> (Sites,
     (sites, word)
 }
 
+/// Where the guard goes on.
+#[derive(Clone, Copy)]
+pub(crate) struct BodyGuardExits<'a> {
+    pub(crate) inline_l: &'a str,
+    pub(crate) spill_l: &'a str,
+    pub(crate) fail_l: &'a str,
+}
+
 /// A single-receiver BODY region's guard, emitted as control flow straight
 /// into its F copies: the all-inline word's match branches to `inline_l`, the
 /// spill word's to `spill_l`, anything else to `fail_l`. Run every iteration,
@@ -135,9 +144,11 @@ pub(super) fn emit_body_guard_direct(
     sites: &Sites,
     word: &str,
     entry_tests: &[u32],
-    inline_l: &str,
-    spill_l: &str,
-    fail_l: &str,
+    BodyGuardExits {
+        inline_l,
+        spill_l,
+        fail_l,
+    }: BodyGuardExits<'_>,
     tested_words_enter: bool,
 ) -> Result<()> {
     let live = ctx.block().icmp_ne(I64, word, RETIRED_WORD);
@@ -289,20 +300,24 @@ pub(super) fn static_keys_served(
         .is_some_and(|g| crate::codegen::static_region_slots(g, keys, boxed_mask).is_some())
 }
 
-fn static_region_word(ctx: &FnCtx<'_>, rv: &Receiver) -> Option<(u64, Vec<u32>, u32, u32, bool)> {
+/// The region word is spelled as `StaticWord::wide` spells it.
+fn static_region_word(
+    ctx: &FnCtx<'_>,
+    rv: &Receiver,
+) -> Option<(String, Vec<u32>, u32, u32, bool)> {
     // A body binding can be nominated before its Let is lowered. Keep that
     // supplier fixed when deriving Number flow; only its live ShapeId guard
     // will license the nominated slots and representations.
-    if let Some(slots) = &rv.static_slots {
-        if let Ok(word) = rv.word.parse::<i64>() {
-            return Some((
-                word as u64,
-                slots.clone(),
-                rv.r_mask,
-                rv.vt_mask,
-                rv.uses_ptr_shape_class,
-            ));
-        }
+    if let Some(slots) = &rv.static_slots
+        && word_cells::is_wide_operand(&rv.word)
+    {
+        return Some((
+            rv.word.clone(),
+            slots.clone(),
+            rv.r_mask,
+            rv.vt_mask,
+            rv.uses_ptr_shape_class,
+        ));
     }
     let class_name = static_class_name(ctx, rv.recv, None)?;
     static_word_for_class(ctx, rv, &class_name)
@@ -312,7 +327,7 @@ fn static_word_for_class(
     ctx: &FnCtx<'_>,
     rv: &Receiver,
     class_name: &str,
-) -> Option<(u64, Vec<u32>, u32, u32, bool)> {
+) -> Option<(String, Vec<u32>, u32, u32, bool)> {
     let keys_global = ctx.class_keys_globals.get(class_name)?;
     let (id, slots, f64_lanes) =
         crate::codegen::static_region_slots(keys_global, &rv.keys, rv.boxed_mask)?;
@@ -325,12 +340,8 @@ fn static_word_for_class(
     // word carries only the id and the value-test bit, and a receiver may
     // name more keys than a learned word can address.
     let tested = rv.r_mask & rv.vt_mask & !f64_lanes & !rv.boxed_mask;
-    let mut word = u64::from(id);
-    if tested != 0 {
-        word |= VALUE_TEST_BIT;
-    }
     Some((
-        word,
+        id.wide(if tested != 0 { VALUE_TEST_BIT } else { 0 }),
         slots,
         f64_lanes | tested,
         tested,
@@ -365,7 +376,7 @@ pub(super) fn nominate_static_supplier(ctx: &FnCtx<'_>, rv: &mut Receiver, body:
     if let Some((word, slots, r_mask, tested, provenance)) =
         nominated.and_then(|c| static_word_for_class(ctx, rv, &c))
     {
-        rv.word = (word as i64).to_string();
+        rv.word = word;
         rv.static_slots = Some(slots);
         rv.r_mask = r_mask;
         rv.vt_mask = tested;
@@ -606,13 +617,8 @@ pub(super) fn emit_static_body_guard_direct(
     ctx.current_block = check;
     let handle = crate::expr::receiver_range::emit_handle(ctx.block(), &test.biased);
     let sid = field_i32(ctx, &handle, 4);
-    let word = rv.word.parse::<i64>().expect("nominated static supplier") as u64;
-    let eq = crate::typed_shape::emit_compatible_shape_eq(
-        ctx.block(),
-        &sid,
-        &(word as u32).to_string(),
-        &[],
-    );
+    let word = word_cells::word_of_wide(&rv.word);
+    let eq = crate::typed_shape::emit_compatible_shape_eq(ctx.block(), &sid, &word, &[]);
     if may_value_test(rv) {
         let values = ctx.new_block("rloop.guard.static.values");
         let values_l = ctx.block_label(values);
@@ -634,7 +640,7 @@ pub(super) fn emit_static_body_guard_direct(
 fn emit_static_guard(
     ctx: &mut FnCtx<'_>,
     rv: &mut Receiver,
-    word: u64,
+    word: String,
 ) -> Result<(String, String, String)> {
     note(ctx, Route::RloopGuard);
     let chk = ctx.new_block("rloop.guard.static");
@@ -653,7 +659,7 @@ fn emit_static_guard(
     ctx.current_block = chk;
     let handle = crate::expr::receiver_range::emit_handle(ctx.block(), &test.biased);
     let sid = field_i32(ctx, &handle, 4);
-    let expected = (word as u32).to_string();
+    let expected = word_cells::word_of_wide(&word);
     // Region slots remain identical. Refuse a raw write to any CF lane;
     // other completed shapes retain the same numeric/boxed slot facts.
     let written_slots: Vec<u32> = if rv.has_store {
@@ -692,7 +698,7 @@ fn emit_static_guard(
     let mut shape_edges: Vec<(&str, &str)> = miss_edges.iter().map(|l| ("0", l.as_str())).collect();
     shape_edges.push((sid.as_str(), hit_end.as_str()));
     rv.expected_shape = Some(ctx.block().phi(I32, &shape_edges));
-    Ok(((word as i64).to_string(), pass, "false".to_string()))
+    Ok((word, pass, "false".to_string()))
 }
 
 /// Whether `rv`'s guard takes the static supplier (DESIGN §4.1). Every guard

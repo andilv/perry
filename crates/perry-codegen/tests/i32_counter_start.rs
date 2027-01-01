@@ -6,7 +6,7 @@
 //! behaviour at the edges (-0, NaN, fractions, 2^31) is pinned by
 //! `tests/parity/i32_counter_start.ts`.
 
-use perry_codegen::{compile_module, CompileOptions};
+use perry_codegen::{CompileOptions, compile_module};
 use perry_diagnostics::SourceCache;
 use perry_hir::lower_module;
 use perry_parser::parse_typescript_with_cache;
@@ -52,8 +52,20 @@ fn has_i32_copy(body: &str) -> bool {
 
 /// The entry test that admits a non-literal start rejects -0 bitwise.
 fn has_negative_zero_test(body: &str) -> bool {
+    negative_zero_tests(body) != 0
+}
+
+fn negative_zero_tests(body: &str) -> usize {
     body.lines()
-        .any(|l| l.contains("icmp ne i64") && l.contains("9223372036854775808"))
+        .filter(|l| l.contains("icmp ne i64") && l.contains("9223372036854775808"))
+        .count()
+}
+
+/// The int32 copies of the loop.
+fn i32_copies(body: &str) -> usize {
+    body.lines()
+        .filter(|l| l.starts_with("for.iv.fast.preheader."))
+        .count()
 }
 
 #[test]
@@ -70,7 +82,7 @@ export function fromLocal(a: number[], n: number): number {
         "fromLocal",
     );
     assert!(has_i32_copy(&body), "{body}");
-    assert!(has_negative_zero_test(&body), "{body}");
+    assert_eq!(i32_copies(&body), negative_zero_tests(&body), "{body}");
 }
 
 #[test]

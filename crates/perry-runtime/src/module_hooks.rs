@@ -30,12 +30,10 @@ static DGRAM_NEXT_WAKE: Hook<fn() -> f64> = Hook::empty();
 #[cfg(target_os = "wasi")]
 static DGRAM_INTEREST: Hook<fn(&mut Vec<i32>, &mut Vec<u8>)> = Hook::empty();
 
-/// `dgram.createSocket(...)` through the native-module dispatch table.
-pub(crate) fn dgram_create_socket(args: *const ArrayHeader) -> f64 {
-    match DGRAM_CREATE_SOCKET.get() {
-        Some(create) => create(args),
-        None => f64::from_bits(crate::value::TAG_UNDEFINED),
-    }
+/// `dgram.createSocket(...)` through the native-module dispatch table; `None`
+/// when the program does not link the sockets.
+pub(crate) fn dgram_create_socket(args: *const ArrayHeader) -> Option<f64> {
+    DGRAM_CREATE_SOCKET.get().map(|create| create(args))
 }
 
 /// #4911: deliver queued UDP datagrams as `'message'` events. Zero-cost (one
@@ -114,7 +112,8 @@ static HTTP2_SCAN_ROOTS: Hook<for<'a, 'b> fn(&'a mut crate::gc::RuntimeRootVisit
     Hook::empty();
 static HTTP2_SENSITIVE_HEADERS: Hook<fn() -> f64> = Hook::empty();
 static HTTP2_CONSTANT: Hook<fn(&str) -> Option<f64>> = Hook::empty();
-static HTTP2_KEYS: Hook<fn(&str) -> Option<&'static [&'static [u8]]>> = Hook::empty();
+type Http2KeysFn = fn(&str) -> Option<&'static [&'static [u8]]>;
+static HTTP2_KEYS: Hook<Http2KeysFn> = Hook::empty();
 
 /// #6468: the `sensitiveHeaders` symbol slot's root, present once installed.
 pub(crate) fn http2_scan_roots(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {

@@ -116,11 +116,13 @@ fn by_name_inherited_and_absent_reads_follow_live_prototypes() {
             ),
             2.0,
         );
-        assert!(js_object_get_field_by_name(
-            rooted_pointer(1) as *const ObjectHeader,
-            rooted_pointer(3) as *const crate::StringHeader,
-        )
-        .is_undefined());
+        assert!(
+            js_object_get_field_by_name(
+                rooted_pointer(1) as *const ObjectHeader,
+                rooted_pointer(3) as *const crate::StringHeader,
+            )
+            .is_undefined()
+        );
     }
     crate::object::js_object_set_field_by_name(
         rooted_pointer(0) as *mut ObjectHeader,
@@ -166,7 +168,7 @@ fn plain_object_miss_skips_set_and_symbol_registries() {
     let _set = crate::set::js_set_alloc(4);
     let object = crate::object::js_object_alloc(0, 0) as usize;
 
-    let invalid = 0x8000_0000_0000usize;
+    let invalid = crate::value::addr_class::HEAP_ADDR_END as usize;
     assert!(
         !crate::value::addr_class::is_plausible_heap_addr(invalid),
         "test premise: the upper-bound address is not dereferenceable"

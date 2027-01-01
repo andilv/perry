@@ -37,6 +37,7 @@ pub mod tree_view;
 pub mod vstack;
 pub mod zstack;
 
+use perry_ui::style::Gradient;
 pub use perry_ui_apple::widgets::{
     click::{set_on_click, set_on_double_click},
     date::calendar,
@@ -63,8 +64,8 @@ use objc2::runtime::{AnyClass, AnyObject};
 use objc2_app_kit::{NSControlSize, NSStackView, NSStackViewGravity, NSView};
 use objc2_foundation::NSObjectProtocol;
 use objc2_foundation::NSString;
-use perry_ui::geisterhand::{self, Event, Frame, Widget};
 use perry_ui::ControlSize;
+use perry_ui::geisterhand::{self, Event, Frame, Widget};
 use std::cell::RefCell;
 
 thread_local! {
@@ -243,22 +244,22 @@ pub fn set_hidden(handle: i64, hidden: bool) {
 
             if needs_reattach {
                 let parent_info = PARENT_MAP.with(|m| m.borrow().get(&handle).copied());
-                if let Some((parent_handle, index)) = parent_info {
-                    if let Some(parent) = get_widget(parent_handle) {
-                        let is_stack = AnyClass::get(c"NSStackView")
-                            .map(|cls| parent.isKindOfClass(cls))
-                            .unwrap_or(false);
-                        if is_stack {
-                            let stack: &NSStackView =
-                                unsafe { &*(Retained::as_ptr(&parent) as *const NSStackView) };
-                            let count = stack.viewsInGravity(NSStackViewGravity::Top).len();
-                            stack.insertView_atIndex_inGravity(
-                                &view,
-                                index.min(count),
-                                NSStackViewGravity::Top,
-                            );
-                            refresh_stack_parent_map(parent_handle, stack);
-                        }
+                if let Some((parent_handle, index)) = parent_info
+                    && let Some(parent) = get_widget(parent_handle)
+                {
+                    let is_stack = AnyClass::get(c"NSStackView")
+                        .map(|cls| parent.isKindOfClass(cls))
+                        .unwrap_or(false);
+                    if is_stack {
+                        let stack: &NSStackView =
+                            unsafe { &*(Retained::as_ptr(&parent) as *const NSStackView) };
+                        let count = stack.viewsInGravity(NSStackViewGravity::Top).len();
+                        stack.insertView_atIndex_inGravity(
+                            &view,
+                            index.min(count),
+                            NSStackViewGravity::Top,
+                        );
+                        refresh_stack_parent_map(parent_handle, stack);
                     }
                 }
             }
@@ -376,13 +377,12 @@ pub fn add_child_at(parent_handle: i64, child_handle: i64, index: i64) {
         if is_stack {
             // A move must detach from the previous arranged-view list.
             let previous = PARENT_MAP.with(|parents| parents.borrow().get(&child_handle).copied());
-            if let Some((old_handle, _)) = previous {
-                if let Some(old_view) = get_widget(old_handle) {
-                    let old_stack =
-                        unsafe { &*(Retained::as_ptr(&old_view) as *const NSStackView) };
-                    old_stack.removeView(&child);
-                    refresh_stack_parent_map(old_handle, old_stack);
-                }
+            if let Some((old_handle, _)) = previous
+                && let Some(old_view) = get_widget(old_handle)
+            {
+                let old_stack = unsafe { &*(Retained::as_ptr(&old_view) as *const NSStackView) };
+                old_stack.removeView(&child);
+                refresh_stack_parent_map(old_handle, old_stack);
             }
             child.removeFromSuperview();
             let stack = unsafe { &*(Retained::as_ptr(&parent) as *const NSStackView) };
@@ -530,20 +530,8 @@ fn apply_background_color(handle: i64, r: f64, g: f64, b: f64, a: f64) {
 }
 
 /// Below 0.5 the gradient runs from top to bottom, otherwise from left to right.
-#[allow(clippy::too_many_arguments)]
-pub fn set_background_gradient(
-    handle: i64,
-    r1: f64,
-    g1: f64,
-    b1: f64,
-    a1: f64,
-    r2: f64,
-    g2: f64,
-    b2: f64,
-    a2: f64,
-    direction: f64,
-) {
-    gradient::set_background(handle, [r1, g1, b1, a1], [r2, g2, b2, a2], direction);
+pub fn set_background_gradient(handle: i64, gradient: Gradient) {
+    gradient::set_background(handle, gradient.from, gradient.to, gradient.direction);
 }
 
 /// Set the border color on any widget via its layer.
@@ -563,46 +551,6 @@ pub fn set_edge_insets(handle: i64, top: f64, left: f64, bottom: f64, right: f64
 pub fn set_width(handle: i64, width: f64) {
     max_width::clear_cap(handle);
     size::set_width(handle, width);
-}
-
-/// Pin a child view's width to match its containing NSStackView.
-/// Walks the superview chain to find the nearest NSStackView, then pins
-/// the child's widthAnchor to that stack's widthAnchor. Useful for VStack
-/// children (especially embedded NSViews) that should stretch horizontally.
-pub fn match_stack_width(child_handle: i64) {
-    if let Some(child) = get_layout_widget(child_handle) {
-        unsafe {
-            // Walk up the superview chain to find the NSStackView.
-            // NSStackView may wrap arranged subviews in intermediate views.
-            let stack_cls = AnyClass::get(c"NSStackView");
-            if stack_cls.is_none() {
-                eprintln!("match_parent_width: NSStackView class not found");
-                return;
-            }
-            let stack_cls = stack_cls.unwrap();
-            let mut sv: *const NSView = msg_send![&*child, superview];
-            let mut found_stack: *const NSView = std::ptr::null();
-            let mut depth = 0;
-            while !sv.is_null() && depth < 10 {
-                let is_stack: bool = msg_send![sv, isKindOfClass: stack_cls];
-                if is_stack {
-                    found_stack = sv;
-                    break;
-                }
-                sv = msg_send![sv, superview];
-                depth += 1;
-            }
-            if found_stack.is_null() {
-                eprintln!("match_parent_width: no NSStackView ancestor found");
-                return;
-            }
-            let child_width: Retained<AnyObject> = msg_send![&*child, widthAnchor];
-            let stack_width: Retained<AnyObject> = msg_send![found_stack, widthAnchor];
-            let c: Retained<AnyObject> =
-                msg_send![&*child_width, constraintEqualToAnchor: &*stack_width];
-            let _: () = msg_send![&*c, setActive: true];
-        }
-    }
 }
 
 /// Fill the height of the parent.
@@ -688,10 +636,10 @@ pub fn set_control_size(handle: i64, size: ControlSize) {
         ControlSize::Regular => NSControlSize::Regular,
         ControlSize::Large => NSControlSize::Large,
     };
-    if let Some(view) = get_widget(handle) {
-        if view.respondsToSelector(objc2::sel!(setControlSize:)) {
-            let _: () = unsafe { msg_send![&*view, setControlSize: size] };
-        }
+    if let Some(view) = get_widget(handle)
+        && view.respondsToSelector(objc2::sel!(setControlSize:))
+    {
+        let _: () = unsafe { msg_send![&*view, setControlSize: size] };
     }
 }
 

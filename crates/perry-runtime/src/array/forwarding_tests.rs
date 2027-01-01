@@ -22,7 +22,7 @@ fn growth_of_old_array_keeps_forwarding_target_out_of_copying_nursery() {
     unsafe {
         (*initial).length = 0;
         (*initial).capacity = capacity;
-        let elements = crate::array::array_elements_ptr(initial as *const ArrayHeader) as *mut u64;
+        let elements = crate::array::array_elements_ptr(initial as *const ArrayHeader);
         for i in 0..capacity as usize {
             // GC_STORE_AUDIT(INIT): initialize unpublished fresh array storage
             // with the non-pointer hole sentinel before exposing the array.
@@ -234,6 +234,7 @@ fn growth_preserves_the_custom_prototype_record_when_its_header_bit_is_set() {
 
 #[test]
 fn retired_growth_payload_pages_are_dead_but_alias_and_gc_reachability_survive() {
+    crate::pheap::scan::test_force_scan();
     crate::gc::initialize_runtime_fixture();
     let _global = crate::gc::global_side_table_test_lock();
     let _triggers = crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();

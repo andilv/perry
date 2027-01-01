@@ -597,7 +597,7 @@ pub extern "C" fn js_closure_alloc_init(
                 captures_ptr,
                 false,
                 shape_id,
-            )
+            );
         }
     };
     let ptr = raw as *mut ClosureHeader;
@@ -878,19 +878,17 @@ unsafe fn closure_install_fresh_capture_words(
     } else {
         crate::gc::layout_init_from_slots(closure as *mut u8, slots, count)
     };
-    if pointer_layout {
-        if crate::gc::newborn_parent_needs_barrier(closure as usize) {
-            crate::gc::runtime_write_barrier_newborn_slots(
-                closure as usize,
-                slots as *const u64,
-                count,
-            );
-        }
+    if pointer_layout && crate::gc::newborn_parent_needs_barrier(closure as usize) {
+        crate::gc::runtime_write_barrier_newborn_slots(
+            closure as usize,
+            slots as *const u64,
+            count,
+        );
     }
 }
 
 #[inline]
-pub unsafe fn closure_capture_slots_mut(closure: *mut ClosureHeader) -> *mut u64 {
+pub(crate) unsafe fn closure_capture_slots_mut(closure: *mut ClosureHeader) -> *mut u64 {
     (closure as *mut u8).add(std::mem::size_of::<ClosureHeader>()) as *mut u64
 }
 
@@ -900,7 +898,7 @@ unsafe fn closure_capture_slots(closure: *const ClosureHeader) -> *const u64 {
 }
 
 #[inline]
-pub unsafe fn note_closure_capture_slot(
+pub(crate) unsafe fn note_closure_capture_slot(
     closure: *mut ClosureHeader,
     index: usize,
     value_bits: u64,
@@ -918,7 +916,10 @@ pub unsafe fn note_closure_capture_slot(
 }
 
 #[inline]
-pub unsafe fn rebuild_closure_layout_and_barriers(closure: *mut ClosureHeader, slot_count: usize) {
+pub(crate) unsafe fn rebuild_closure_layout_and_barriers(
+    closure: *mut ClosureHeader,
+    slot_count: usize,
+) {
     let slots = closure_capture_slots_mut(closure);
     crate::gc::layout_rebuild_from_slots(closure as *mut u8, slots as *const u64, slot_count);
     for i in 0..slot_count {
@@ -1165,6 +1166,14 @@ pub fn scan_singleton_closure_roots_mut(visitor: &mut crate::gc::RuntimeRootVisi
     });
 }
 
+/// A full collection starts: forget the cached closures with captures. The cache is a root, so an
+/// entry kept its captures alive for as long as the program ran: the step closure of an async call
+/// holds that activation's cells, and with them the last value it awaited. A closure still in use
+/// has its own references; the next evaluation of a forgotten literal makes a fresh one.
+pub(crate) fn forget_captured_singletons() {
+    SINGLETON_CAPTURED_CLOSURES.with(|s| s.borrow_mut().clear());
+}
+
 #[cfg(test)]
 pub(crate) fn test_clear_singleton_closure_caches() {
     perry_closure_forget_singletons_v1();
@@ -1303,7 +1312,7 @@ pub extern "C" fn js_closure_alloc_with_captures_singleton(
     if streak == CAPTURED_DISABLED_SENTINEL {
         crate::promise::bump(&CLOSURE_CAP_SINGLETON_MISS);
         let capture_scope = crate::gc::RuntimeHandleScope::new();
-        let capture_handles: Vec<_> = captures_slice
+        let capture_handles: crate::gc::RootedSlice<'_> = captures_slice
             .iter()
             .map(|bits| capture_scope.root_nanbox_u64(*bits))
             .collect();
@@ -1346,7 +1355,7 @@ pub extern "C" fn js_closure_alloc_with_captures_singleton(
     // Slow path: allocate, populate captures, and insert with a fresh usage
     // timestamp. If the entry list is full, replace its oldest timestamp.
     let capture_scope = crate::gc::RuntimeHandleScope::new();
-    let capture_handles: Vec<_> = captures_slice
+    let capture_handles: crate::gc::RootedSlice<'_> = captures_slice
         .iter()
         .map(|bits| capture_scope.root_nanbox_u64(*bits))
         .collect();
@@ -1542,10 +1551,7 @@ pub fn closure_set_capture_ref(closure: *mut ClosureHeader, index: u32, addr: i6
 pub fn closure_capture_ref(closure: *const ClosureHeader, index: u32) -> i64 {
     let bits = js_closure_get_capture_bits(closure, index);
     let tag = bits & crate::value::TAG_MASK;
-    if tag == crate::value::POINTER_TAG
-        || tag == crate::value::STRING_TAG
-        || tag == crate::value::BIGINT_TAG
-    {
+    if crate::value::is_heap_ref_bits(bits) {
         (bits & crate::value::POINTER_MASK) as i64
     } else if tag == 0 {
         bits as i64

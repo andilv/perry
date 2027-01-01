@@ -37,8 +37,8 @@ use perry_hir::{Expr, Stmt};
 
 use crate::codegen::FactsArrRep;
 use crate::collectors::{FieldBase, RegionEnder};
-use crate::expr::index_get::field_base as emit;
 use crate::expr::FnCtx;
+use crate::expr::index_get::field_base as emit;
 use crate::types::I64;
 
 /// The fields a loop installed, for [`end`].
@@ -260,30 +260,28 @@ pub(super) fn reads_in_expr(ctx: &FnCtx<'_>, e: &Expr, out: &mut Vec<Read>) {
     if matches!(e, Expr::Closure { .. }) {
         return;
     }
-    if let Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. } = e {
-        if let Some(read) =
+    if let Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. } = e
+        && let Some(read) =
             crate::lower_call::field_read_call::field_read_call_at(ctx, callee, args)
-        {
-            if let Some(s) = emit::servable(ctx, &read) {
-                let site = match callee.as_ref() {
-                    Expr::PropertyGet { byte_offset, .. } => *byte_offset,
-                    _ => 0,
-                };
-                let in_floor = ctx
-                    .wpfacts
-                    .field_read_calls
-                    .get(&site)
-                    .is_some_and(|f| f.in_floor.is_some());
-                out.push(Read {
-                    call: addr(e),
-                    callee: addr(callee),
-                    field: s.field.to_string(),
-                    rep: s.rep,
-                    field_read: s.field_read.clone(),
-                    in_floor,
-                });
-            }
-        }
+        && let Some(s) = emit::servable(ctx, &read)
+    {
+        let site = match callee.as_ref() {
+            Expr::PropertyGet { byte_offset, .. } => *byte_offset,
+            _ => 0,
+        };
+        let in_floor = ctx
+            .wpfacts
+            .field_read_calls
+            .get(&site)
+            .is_some_and(|f| f.in_floor.is_some());
+        out.push(Read {
+            call: addr(e),
+            callee: addr(callee),
+            field: s.field.to_string(),
+            rep: s.rep,
+            field_read: s.field_read.clone(),
+            in_floor,
+        });
     }
     perry_hir::walker::walk_expr_children(e, &mut |c| reads_in_expr(ctx, c, out));
 }
@@ -484,11 +482,7 @@ fn stmt_read(s: &Stmt, trusted: &dyn Fn(&Expr) -> bool) -> Paths {
                 .as_deref()
                 .is_some_and(|i| stmt_read(i, trusted) == Paths::READ)
                 || condition.as_ref().is_some_and(|c| expr_reads(c, trusted));
-            if first {
-                Paths::READ
-            } else {
-                nested(body)
-            }
+            if first { Paths::READ } else { nested(body) }
         }
         Stmt::DoWhile { body, .. } => nested(body),
         Stmt::Switch {

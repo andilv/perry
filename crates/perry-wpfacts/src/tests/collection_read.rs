@@ -1,7 +1,7 @@
 //! A collection's intrinsic members come from its own prototype chain.
 use crate::builtins::tok_load;
-use crate::model::{prim, Key, Native, TokKind};
 use crate::r#gen::Gen;
+use crate::model::{Key, Native, TokKind, prim};
 
 #[test]
 fn reads_resolve_on_the_concrete_collection_chain() {
@@ -51,7 +51,7 @@ fn reads_resolve_on_the_concrete_collection_chain() {
         // Rule R-FAM: under an unknown key the member is the family
         // summary that denotes it.
         let summarized = m.nodes[n].pts.to_sorted().into_iter().any(|t| {
-            crate::builtins::summary_natives(&m, t).contains(&Native::Member {
+            crate::builtins::summary_natives(m, t).contains(&Native::Member {
                 identity,
                 holder: None,
             })

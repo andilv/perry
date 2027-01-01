@@ -3,6 +3,7 @@
 //! Routes Proxy traps, integer-indexed exotics, exotic expando cells, and
 //! the ordinary receiver-aware `[[Set]]` walk.
 
+use super::primitive_base::{PrimitiveBase, put_on_primitive};
 use super::*;
 use crate::codegen_abi::LayoutWord;
 
@@ -53,6 +54,7 @@ pub extern "C" fn js_put_value_set(
     // A Number target with clear top 16 bits (a denormal, or +0) is not a
     // raw object pointer: see `number_receiver_for_dispatch`.
     let same_receiver = target.to_bits() == receiver.to_bits();
+    let given_target = target;
     let target = crate::value::addr_class::number_receiver_for_dispatch(target);
     let receiver = if same_receiver { target } else { receiver };
     // Short strings and heap strings name the same property. Reuse the
@@ -104,7 +106,7 @@ pub extern "C" fn js_put_value_set(
     }
     if target_bits == receiver.to_bits()
         && (target_bits & !POINTER_MASK) == POINTER_TAG
-        && (key_bits & !POINTER_MASK) == crate::value::STRING_TAG
+        && crate::value::is_heap_string_bits(key_bits)
     {
         let obj = (target_bits & POINTER_MASK) as *mut crate::ObjectHeader;
         let key_ptr = (key_bits & POINTER_MASK) as *const crate::StringHeader;
@@ -122,29 +124,28 @@ pub extern "C" fn js_put_value_set(
         if unsafe { crate::object::shape_store::try_own_store(obj, key_ptr, value) } {
             return value;
         }
-    } else if dense_array::try_set(target, key, value, receiver) {
+    } else if let Some(stored) = dense_array::try_set(target, key, value, receiver) {
         // A Number index needs no observable ToPropertyKey. The array's
         // header and slot answer [[Set]] without constructing a String key.
         // The preceding arm's String key cannot hit this lane: named-field
         // misses continue straight to their key-add proof below.
-        return value;
+        return stored;
     }
     let (target, key, value, receiver) = {
         let mut refreshed = None;
         if target_bits == receiver.to_bits()
             && (target_bits & !POINTER_MASK) == POINTER_TAG
-            && (key_bits & !POINTER_MASK) == crate::value::STRING_TAG
-        {
-            if let Some(stored) = unsafe {
+            && crate::value::is_heap_string_bits(key_bits)
+            && let Some(stored) = unsafe {
                 crate::object::shape_store::try_warm_transition(
                     (target_bits & POINTER_MASK) as *mut crate::ObjectHeader,
                     (key_bits & POINTER_MASK) as *const crate::StringHeader,
                     value,
                     &mut refreshed,
                 )
-            } {
-                return stored;
             }
+        {
+            return stored;
         }
         match refreshed {
             Some((t, k, v)) => (t, k, v, t),
@@ -164,11 +165,20 @@ pub extern "C" fn js_put_value_set(
     // ToPropertyKey ran program code) is never the source literal: its
     // converted key `"__proto__"` stops a program compiled under the
     // assumption. A string key is checked by codegen at a computed site.
-    if key.to_bits() & crate::value::TAG_MASK != crate::value::STRING_TAG {
+    if !crate::value::is_heap_string_bits(key.to_bits()) {
         crate::proto_key_guard::armed_check(
             property_key,
             "a computed property key converted to \"__proto__\" in an assignment",
         );
+        // A short string may be a name the compiler read; a converted key is not.
+        if !crate::JSValue::from_bits(key.to_bits()).is_short_string() {
+            // The store lands on the receiver (`super[k] = v`).
+            crate::builtin_write_guard::checked_set(
+                receiver_handle.get_nanbox_f64(),
+                property_key,
+                value_handle.get_nanbox_f64(),
+            );
+        }
     }
     // #8495: read the operands AFTER `js_to_property_key`, never before it.
     // ToPropertyKey runs user code (`toString`/`Symbol.toPrimitive`), which
@@ -181,13 +191,29 @@ pub extern "C" fn js_put_value_set(
     // `gc_property_key_operand_rooting_6935`), i.e. exactly the #6935
     // contract, re-broken by reading through the handles too early.
     let target = target_handle.get_nanbox_f64();
+    let property_key = property_key_handle.get_nanbox_f64();
     let value = value_handle.get_nanbox_f64();
     let receiver = receiver_handle.get_nanbox_f64();
 
+    if same_receiver && target.to_bits() & !POINTER_MASK != POINTER_TAG {
+        // A Number is not a heap value: the one given is still current.
+        let base = if crate::JSValue::from_bits(given_target.to_bits()).is_number() {
+            given_target
+        } else {
+            target
+        };
+        if let Some(kind) = PrimitiveBase::of(base) {
+            return put_on_primitive(kind, base, property_key, value, strict);
+        }
+    }
+
     let (target, property_key, value, receiver) = if target.to_bits() == receiver.to_bits()
         && target.to_bits() & !POINTER_MASK == POINTER_TAG
-        && property_key.to_bits() & !POINTER_MASK == crate::value::STRING_TAG
+        && crate::value::is_heap_string_bits(property_key.to_bits())
     {
+        if unsafe { crate::object::named_setter::try_set(target, property_key, value) } {
+            return value_handle.get_nanbox_f64();
+        }
         let mut may_move = false;
         if let Some(stored) = unsafe {
             crate::object::shape_store::try_store_with_refresh(
@@ -221,15 +247,16 @@ pub extern "C" fn js_put_value_set(
         if set_integer_indexed_exotic(target, property_key, value) {
             return value_handle.get_nanbox_f64();
         }
-        if target.to_bits() == receiver.to_bits() {
-            if let Some(stored) = set_nonindexed_buffer_named_self(target, property_key, value) {
-                if !stored && strict != 0 {
-                    let key_name =
-                        key_to_rust_string(property_key).unwrap_or_else(|| "property".to_string());
-                    crate::error::throw_immutable_write(0, &key_name);
-                }
-                return value_handle.get_nanbox_f64();
+        if target.to_bits() == receiver.to_bits()
+            && let Some(stored) = set_nonindexed_buffer_named_self(target, property_key, value)
+        {
+            if !stored && strict != 0 {
+                crate::error::throw_refused_write(
+                    receiver_handle.get_nanbox_f64(),
+                    property_key_handle.get_nanbox_f64(),
+                );
             }
+            return value_handle.get_nanbox_f64();
         }
         // Integer-Indexed exotic objects: a key that is *not* a CanonicalNumeric
         // index does OrdinarySet, creating/looking-up a normal own property on
@@ -260,8 +287,10 @@ pub extern "C" fn js_put_value_set(
                 // accessor such as `length`, a read-only property, a new key
                 // on a non-extensible typed array) throws in strict code.
                 if !stored && strict != 0 {
-                    let msg = format!("Cannot assign to read only property '{name}' of object");
-                    return throw_type_error(&msg);
+                    crate::error::throw_refused_write(
+                        receiver_handle.get_nanbox_f64(),
+                        property_key_handle.get_nanbox_f64(),
+                    );
                 }
                 return value_handle.get_nanbox_f64();
             }
@@ -288,12 +317,10 @@ pub extern "C" fn js_put_value_set(
             if let (Some(probe), Some(setter)) = (
                 crate::object::stream_handle_probe(),
                 crate::object::stream_expando_set(),
-            ) {
-                if unsafe { probe(id) } {
-                    if let Some(name) = key_to_rust_string(property_key) {
-                        unsafe { setter(id, name.as_ptr(), name.len(), value) };
-                    }
-                }
+            ) && unsafe { probe(id) }
+                && let Some(name) = key_to_rust_string(property_key)
+            {
+                unsafe { setter(id, name.as_ptr(), name.len(), value) };
             }
             // A stream-band id is a reserved handle, never a settable
             // object — stop here rather than falling through to the
@@ -311,10 +338,8 @@ pub extern "C" fn js_put_value_set(
             // value after `sub.length = 1`. Run the Array-exotic
             // `Set(O, "length", n, true)`, which deletes the truncated indices.
             if crate::array::is_array_subclass_value(target) {
-                crate::array::array_object_set_length(
-                    target,
-                    crate::builtins::js_number_coerce(value),
-                );
+                let number = crate::builtins::js_number_coerce(value);
+                crate::array::array_object_set_length(target_handle.get_nanbox_f64(), number);
                 return value_handle.get_nanbox_f64();
             }
             if let Some(arr) = array_ptr_from_value(target) {
@@ -333,6 +358,11 @@ pub extern "C" fn js_put_value_set(
 
     if target_bits == TAG_NULL || target_bits == TAG_UNDEFINED {
         return throw_nullish_base_access(target_bits, property_key, true);
+    }
+    // A Symbol is the one primitive that is a heap pointer.
+    if target.to_bits() == receiver.to_bits() && unsafe { crate::symbol::js_is_symbol(target) } != 0
+    {
+        return put_on_primitive(PrimitiveBase::Symbol, target, property_key, value, strict);
     }
     let ok = if lookup(target).is_some() {
         // A proxy in the prototype chain is the [[Set]] target, but the
@@ -366,31 +396,17 @@ pub extern "C" fn js_put_value_set(
         stored
     };
     if !ok && strict != 0 {
-        // `ordinary_set_with_receiver` above may have evaluated a deferred
-        // namespace and moved the heap; read the key back through its handle
-        // rather than the pre-set local.
-        let key_name = key_to_rust_string(property_key_handle.get_nanbox_f64())
-            .unwrap_or_else(|| "property".to_string());
-        let receiver = receiver_handle.get_nanbox_f64();
-        if let Some(class_name) = getter_only_accessor_owner_name(receiver, &key_name) {
-            crate::collection_iter::throw_type_error(&format!(
-                "Cannot set property {key_name} of #<{class_name}> which has only a getter"
-            ));
-        }
-        // Node names a class instance by its class: `#<Account>`.
-        if let Some(class_name) = class_instance_display_name(receiver) {
-            crate::collection_iter::throw_type_error(&format!(
-                "Cannot assign to read only property '{key_name}' of object '#<{class_name}>'"
-            ));
-        }
-        crate::error::throw_immutable_write(0, &key_name);
+        crate::error::throw_refused_write(
+            receiver_handle.get_nanbox_f64(),
+            property_key_handle.get_nanbox_f64(),
+        );
     }
     value_handle.get_nanbox_f64()
 }
 
 /// The class name of a compiled class instance, for error texts; `None` for
 /// every other value.
-fn class_instance_display_name(receiver: f64) -> Option<String> {
+pub(crate) fn class_instance_display_name(receiver: f64) -> Option<String> {
     let recv = crate::JSValue::from_bits(receiver.to_bits());
     if !recv.is_pointer() {
         return None;
@@ -403,46 +419,11 @@ fn class_instance_display_name(receiver: f64) -> Option<String> {
     if !is_object || !unsafe { crate::object::object_is_shaped(object) } {
         return None;
     }
-    let class_id = crate::object::js_object_get_class_id(object);
+    let class_id = crate::object::object_member_class_id(object);
     if class_id == 0 {
         return None;
     }
     crate::object::class_name_for_id(class_id)
-}
-
-/// For a refused strict write: when the key resolves on `receiver`'s chain to
-/// an accessor with no setter, the receiver's constructor name for node's
-/// "which has only a getter" message. Cold (only on a throw).
-#[cold]
-fn getter_only_accessor_owner_name(receiver: f64, key: &str) -> Option<String> {
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let cur = scope.root_nanbox_f64(receiver);
-    for _ in 0..64 {
-        let v = cur.get_nanbox_f64();
-        let js = crate::JSValue::from_bits(v.to_bits());
-        if !js.is_pointer() {
-            return None;
-        }
-        let addr = js.as_pointer::<u8>() as usize;
-        if let Some(acc) = crate::object::get_accessor_descriptor(addr, key) {
-            if acc.set != 0 {
-                return None;
-            }
-            let recv = crate::JSValue::from_bits(receiver.to_bits());
-            let class_id =
-                crate::object::js_object_get_class_id(recv.as_pointer::<crate::ObjectHeader>());
-            return Some(
-                crate::object::class_name_for_id(class_id)
-                    .or_else(|| inherited_constructor_name(receiver))
-                    .unwrap_or_else(|| "Object".to_string()),
-            );
-        }
-        if crate::object::get_property_attrs(addr, key).is_some() {
-            return None;
-        }
-        cur.set_nanbox_f64(crate::object::js_object_get_prototype_of(v));
-    }
-    None
 }
 
 /// The `name` of the function a receiver's chain holds as its data
@@ -462,6 +443,7 @@ pub(crate) fn inherited_constructor_name(receiver: f64) -> Option<String> {
         )
     });
     if !crate::JSValue::from_bits(constructor.get_nanbox_f64().to_bits()).is_pointer()
+        || !crate::object::value_is_callable(constructor.get_nanbox_f64())
         || chain_may_run_user_code(constructor.get_nanbox_f64(), "name")
     {
         return None;
@@ -473,6 +455,55 @@ pub(crate) fn inherited_constructor_name(receiver: f64) -> Option<String> {
         return None;
     }
     key_to_rust_string(name).filter(|name| !name.is_empty())
+}
+
+/// Whether the `toString` that `receiver` has or inherits is the one of
+/// `%Object.prototype%`. Never runs an accessor or a Proxy trap.
+#[cold]
+pub(crate) fn has_default_to_string(receiver: f64) -> bool {
+    let read = |value: f64| unsafe {
+        crate::value::js_get_property(value, b"toString".as_ptr() as i64, 8)
+    };
+    if chain_may_run_user_code(receiver, "toString") {
+        return false;
+    }
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let own = scope.root_nanbox_f64(read(receiver));
+    let prototype = crate::array::object_prototype_addr();
+    let default = read(crate::value::js_nanbox_pointer(prototype as i64));
+    own.get_nanbox_f64().to_bits() == default.to_bits()
+}
+
+/// The string that `receiver`'s chain holds as its data `Symbol.toStringTag`.
+/// Never runs an accessor or a Proxy trap.
+#[cold]
+pub(crate) fn data_to_string_tag(receiver: f64) -> Option<String> {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let cur = scope.root_nanbox_f64(receiver);
+    for _ in 0..64 {
+        if crate::proxy_hooks::proxy_is_proxy(cur.get_nanbox_f64()) != 0
+            || !crate::JSValue::from_bits(cur.get_nanbox_f64().to_bits()).is_pointer()
+        {
+            return None;
+        }
+        let symbol = crate::symbol::well_known_symbol("toStringTag");
+        let own = crate::object::js_object_get_own_property_descriptor(
+            cur.get_nanbox_f64(),
+            crate::value::js_nanbox_pointer(symbol as i64),
+        );
+        if own.to_bits() != crate::value::TAG_UNDEFINED {
+            // The descriptor of an accessor has no `value`.
+            let tag = unsafe { crate::value::js_get_property(own, b"value".as_ptr() as i64, 5) };
+            return crate::JSValue::from_bits(tag.to_bits())
+                .is_any_string()
+                .then(|| key_to_rust_string(tag))
+                .flatten();
+        }
+        cur.set_nanbox_f64(crate::object::js_object_get_prototype_of(
+            cur.get_nanbox_f64(),
+        ));
+    }
+    None
 }
 
 /// Whether reading `key` through `value`'s chain may run user code: an
@@ -540,8 +571,9 @@ pub unsafe extern "C" fn js_put_value_set_dynamic(
     else {
         return set_dynamic_unresolved(target, key, value, strict);
     };
-    match unsafe { crate::object::layout_probe::own_set(dir, target.to_bits(), atom, hash, value) }
-    {
+    match unsafe {
+        crate::object::layout_probe::own_set::<true>(dir, target.to_bits(), atom, hash, value)
+    } {
         OwnSet::Stored => value,
         OwnSet::Slot(obj, address, slot) => set_dynamic_slot_any(obj, address, slot, value),
         OwnSet::Table(t, address) => set_dynamic_table_barrier(t, address, value),
@@ -550,6 +582,26 @@ pub unsafe extern "C" fn js_put_value_set_dynamic(
         OwnSet::OverflowMiss(r) => set_dynamic_overflow_miss(target, value, atom, hash, r, strict),
         OwnSet::Rest => set_dynamic_rest_atom(target, atom, hash, value, strict),
     }
+}
+
+/// [`js_put_value_set_dynamic`] for a key that is one of the names the
+/// compiler read for this store (`X[c ? "from" : "of"] = f`): the
+/// built-in-member guard (`builtin_write_guard`) does not ask.
+///
+/// # Safety
+/// As [`js_put_value_set_dynamic`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn js_put_value_set_dynamic_named(
+    dir: *const u8,
+    target: f64,
+    key: f64,
+    value: f64,
+    strict: i32,
+) -> f64 {
+    if crate::builtin_write_guard::may_name(key) && crate::builtin_write_guard::guards(target) {
+        return js_put_value_set(target, key, value, target, strict);
+    }
+    js_put_value_set_dynamic(dir, target, key, value, strict)
 }
 
 /// [`js_put_value_set_dynamic`]'s barriered own-slot store
@@ -613,10 +665,10 @@ fn set_dynamic_absent(
         if crate::object::layout_probe::table_add_admitted(obj, r, atom, hash) {
             return table_first_append(obj, r, atom, hash, value);
         }
-        if crate::object::layout_probe::keyed_add_admitted(obj, r, atom, hash) {
-            if let Some(stored) = keyed_append(obj, atom, value) {
-                return stored;
-            }
+        if crate::object::layout_probe::keyed_add_admitted(obj, r, atom, hash)
+            && let Some(stored) = keyed_append(obj, atom, value)
+        {
+            return stored;
         }
     }
     set_dynamic_complete(target, f64::from_bits(atom), value, strict)
@@ -640,33 +692,56 @@ fn set_dynamic_overflow_miss(
         if let Some(stored) = crate::object::layout_probe::table_append(obj, r, atom, hash, value) {
             return stored;
         }
-        if crate::object::layout_probe::keyed_overflow_append(obj, r, atom, hash) {
-            if let Some(stored) = keyed_append(obj, atom, value) {
-                return stored;
-            }
+        if crate::object::layout_probe::keyed_overflow_append(obj, r, atom, hash)
+            && let Some(stored) = keyed_append(obj, atom, value)
+        {
+            return stored;
         }
     }
     set_dynamic_complete(target, f64::from_bits(atom), value, strict)
+}
+
+/// The built-in-member guard ahead of the keyed store's probe, which stores
+/// into an own key of the realm global (the leaf leaves a sealed intrinsic to
+/// it): one bit test on the key's hash, the holder is read only on a hit.
+#[inline(always)]
+fn checked_atom_set(target: f64, atom: u64, hash: u64, value: f64) -> (f64, u64, f64) {
+    if crate::builtin_write_guard::hash_names(hash) {
+        let (target, key, value) =
+            crate::builtin_write_guard::checked_named_set(target, f64::from_bits(atom), value);
+        return (target, key.to_bits(), value);
+    }
+    (target, atom, value)
 }
 
 /// [`js_put_value_set_dynamic`] for a key the leaf resolved no atom for:
 /// the complete resolution, then the keyed store.
 #[inline(never)]
 fn set_dynamic_unresolved(target: f64, key: f64, value: f64, strict: i32) -> f64 {
-    let store = unsafe {
-        crate::object::layout_probe::probe_store_keyed_complete(
-            target.to_bits(),
-            key.to_bits(),
-            value,
-        )
+    // A Number key on an array or a typed array is an index, answered before
+    // the ordinary-object steps below read the receiver as an ObjectHeader.
+    if let Some(stored) = dense_array::try_set(target, key, value, target) {
+        return stored;
+    }
+    let dir = crate::object::shapes::ordinary_dir_addr();
+    let Some((atom, hash)) =
+        (unsafe { crate::object::layout_probe::keyed_complete(dir, key.to_bits()) })
+    else {
+        let store = crate::object::layout_probe::KeyedStore::Unresolved;
+        return set_dynamic_after(store, target, key, value, strict);
     };
-    set_dynamic_after(store, target, key, value, strict)
+    let (target, atom, value) = checked_atom_set(target, atom, hash, value);
+    let store = unsafe {
+        crate::object::layout_probe::probe_store_atom(dir, target.to_bits(), atom, hash, value)
+    };
+    set_dynamic_after(store, target, f64::from_bits(atom), value, strict)
 }
 
 /// [`js_put_value_set_dynamic`] for every case the leaf hands back with the
 /// key's atom resolved: the keyed store from the atom.
 #[inline(never)]
 fn set_dynamic_rest_atom(target: f64, atom: u64, hash: u64, value: f64, strict: i32) -> f64 {
+    let (target, atom, value) = checked_atom_set(target, atom, hash, value);
     let dir = crate::object::shapes::ordinary_dir_addr();
     let store = unsafe {
         crate::object::layout_probe::probe_store_atom(dir, target.to_bits(), atom, hash, value)
@@ -693,24 +768,10 @@ fn set_dynamic_after(
             None => (target, f64::from_bits(atom), value),
         },
         KeyedStore::Complete(key) => (target, f64::from_bits(key), value),
-        KeyedStore::Unresolved => {
-            // A Number key on a typed array is its numeric index, answered
-            // before the ordinary-object steps below read the receiver as an
-            // ObjectHeader. (A string or symbol key is never a Number key.)
-            if (target.to_bits() & !POINTER_MASK) == POINTER_TAG
-                && crate::typedarray_props::typed_array_set_number_key(
-                    (target.to_bits() & POINTER_MASK) as usize,
-                    key,
-                    value,
-                )
-            {
-                return value;
-            }
-            match unsafe { store_minting_key(target, key, value) } {
-                Ok(stored) => return stored,
-                Err(operands) => operands,
-            }
-        }
+        KeyedStore::Unresolved => match unsafe { store_minting_key(target, key, value) } {
+            Ok(stored) => return stored,
+            Err(operands) => operands,
+        },
     };
     set_dynamic_complete(target, key, value, strict)
 }
@@ -745,6 +806,11 @@ fn set_dynamic_complete(target: f64, key: f64, value: f64, strict: i32) -> f64 {
             return stored;
         }
     }
+    // The built-in-member guard: this entry's key is a run-time one. The steps
+    // above store into ordinary objects only; a built-in function or a native
+    // namespace gets here, and the realm global was asked before its probe
+    // ([`checked_atom_set`]).
+    let (target, key, value) = crate::builtin_write_guard::checked_set(target, key, value);
     js_put_value_set(target, key, value, target, strict)
 }
 
@@ -840,6 +906,9 @@ unsafe fn store_minting_key(target: f64, key: f64, value: f64) -> Result<f64, (f
     let value_h = scope.root_nanbox_f64(value);
     let atom = crate::string::property_atom_from_value(key.to_bits());
     let (target, value) = (target_h.get_nanbox_f64(), value_h.get_nanbox_f64());
+    let (target, key, value) =
+        crate::builtin_write_guard::checked_set(target, f64::from_bits(atom), value);
+    let atom = key.to_bits();
     match crate::object::layout_probe::probe_store_keyed(target.to_bits(), atom, value) {
         KeyedStore::Stored => Ok(value),
         KeyedStore::Append(obj, atom) => match keyed_append(obj, atom, value) {
@@ -958,8 +1027,7 @@ mod tests {
         assert_eq!(crate::object::shapes::test_cached_transition_stamps(), 0);
         // The first receiver's entry is its own.
         assert_eq!(
-            first_handle
-                .with_mut_ptr::<crate::ObjectHeader, _>(|first_handle_ptr| read(first_handle_ptr)),
+            first_handle.with_mut_ptr::<crate::ObjectHeader, _>(&read),
             11.0
         );
 
@@ -978,9 +1046,7 @@ mod tests {
             47.0
         );
         assert_eq!(
-            user_class_handle.with_mut_ptr::<crate::ObjectHeader, _>(|user_class_handle_ptr| read(
-                user_class_handle_ptr
-            )),
+            user_class_handle.with_mut_ptr::<crate::ObjectHeader, _>(read),
             47.0
         );
         assert_eq!(crate::object::test_transition_fast_hits(), 0);
@@ -1015,6 +1081,12 @@ fn object_array_numeric_write_slots(
     receiver_start: u32,
     receiver_end: u32,
 ) -> Option<[u16; 4]> {
+    // SATB: the call-free clone stores numbers with no barrier, and a slot it
+    // overwrites may hold a reference. While a cycle marks, the ordinary loop
+    // (whose stores log) runs instead. The clone has no collection point.
+    if crate::gc::satb_marking() {
+        return None;
+    }
     // Reuse the process gate js_gc_init disables for typed-feedback tracing,
     // typed-layout verification, and the explicit inline-field escape hatch.
     // This loop bypasses the same observations/checks as the class-field
@@ -1075,8 +1147,8 @@ fn object_array_numeric_write_slots(
     // handle is sufficient; requiring INTERNED here made eligibility depend
     // accidentally on whether some unrelated site had interned the same name.
     let decode_key = |boxed: f64| -> Option<*const crate::StringHeader> {
-        let bits = boxed.to_bits();
-        if (bits & !POINTER_MASK) != crate::value::STRING_TAG {
+        let bits = crate::value::flat_string_bits(boxed.to_bits());
+        if !crate::value::is_heap_string_bits(bits) {
             return None;
         }
         let ptr = (bits & POINTER_MASK) as *const crate::StringHeader;
@@ -1104,7 +1176,7 @@ fn object_array_numeric_write_slots(
     ) -> Option<(
         *mut crate::ObjectHeader,
         u32,
-        *mut crate::array::ArrayHeader,
+        crate::object::ObjectKeys,
         u32,
         u32,
     )> {
@@ -1141,31 +1213,25 @@ fn object_array_numeric_write_slots(
         Some((
             obj,
             shape_id.0,
-            keys,
+            shape.keys_view(),
             shape.logical_key_count,
             shape.live_inline_slot_count,
         ))
     }
 
     unsafe fn find_slot(
-        keys: *mut crate::array::ArrayHeader,
+        keys: crate::object::ObjectKeys,
         key_count: u32,
         key: *const crate::StringHeader,
     ) -> Option<u32> {
         if key_count > 4096 {
             return None;
         }
-        crate::object::keys_find_slot_by_key_ptr(
-            crate::object::ObjectKeys::new(keys, key_count),
-            key_count,
-            key,
-        )
-        .map(|position| crate::object::key_attrs::key_storage_slot(keys, position))
+        crate::object::keys_find_slot_by_key_ptr(keys, key_count, key)
+            .map(|position| keys.storage_slot(position))
     }
 
-    let elements = unsafe {
-        crate::array::array_elements_ptr(arr as *const crate::array::ArrayHeader) as *const f64
-    };
+    let elements = unsafe { crate::array::array_elements_ptr(arr) as *const f64 };
     let first_bits = unsafe { (*elements.add(receiver_start as usize)).to_bits() };
     if first_bits == crate::value::TAG_HOLE {
         trace_object_array_numeric_write_rejection("first receiver is a hole");
@@ -1327,13 +1393,30 @@ pub extern "C" fn js_object_array_keytable_write_guard(
     {
         return 0;
     }
-    if unsafe { (*(kt_addr as *const crate::array::ArrayHeader)).length } < required_len {
+    let table = kt_addr as *const crate::array::ArrayHeader;
+    // The raw loop never reads the table again, and a refusal makes the
+    // ordinary loop read it from the start: reading it here must run no user
+    // code. So every key is a value in its own slot, not an accessor nor a
+    // hole, which reads the prototype chain.
+    // SAFETY: a live array head by the header checks above; nothing here
+    // allocates, and the slots read are within its capacity.
+    let keys_are_own_values = unsafe {
+        (*table).length.min((*table).capacity) >= required_len
+            && !crate::array::array_has_element_accessors_resolved(table)
+            && std::slice::from_raw_parts(
+                crate::array::array_elements_ptr(table) as *const u64,
+                required_len as usize,
+            )
+            .iter()
+            .all(|&bits| bits != crate::value::TAG_HOLE)
+    };
+    if !keys_are_own_values {
         return 0;
     }
     let scope = crate::gc::RuntimeHandleScope::new();
     let array_handle = scope.root_nanbox_f64(array);
     let table_handle = scope.root_nanbox_f64(key_table);
-    let mut key_handles = Vec::with_capacity(required_len as usize);
+    let mut key_handles = crate::gc::RootedSlice::with_capacity(required_len as usize);
     for i in 0..required_len {
         let table_now = table_handle.get_nanbox_f64();
         let table_ptr = (table_now.to_bits() & POINTER_MASK) as *const crate::array::ArrayHeader;
@@ -1354,8 +1437,7 @@ pub extern "C" fn js_object_array_keytable_write_guard(
     else {
         return 0;
     };
-    for i in 0..required_len as usize {
-        let lane = slots[i];
+    for (i, &lane) in slots.iter().enumerate().take(required_len as usize) {
         let low = (lane & 0x7FFF) as i64 + 1;
         let flag = (lane & 0x8000) as i64;
         unsafe {

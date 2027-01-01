@@ -5,7 +5,7 @@ mod async_values;
 mod asynchronous;
 mod driver;
 pub use async_values::AsyncValueType;
-pub use asynchronous::origin::{current_invocation, InvocationId};
+pub use asynchronous::origin::{InvocationId, current_invocation};
 pub use driver::{Driver, DriverCall, DriverClient, DriverHttpCall};
 mod imports;
 pub use asynchronous::{AsyncImport, AsyncImports};
@@ -25,11 +25,11 @@ mod transport;
 pub use host_resources::{ResourceEvent, ResourceHook, ResourceRef};
 mod sync_wasi;
 mod wasi;
-pub use sync_wasi::{add_to_linker as add_wasi_to_linker, State as WasiState};
+pub use sync_wasi::{State as WasiState, add_to_linker as add_wasi_to_linker};
 mod wire;
 pub use wasi::{Address, Network, Preopen, WasiOptions};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use perry_wit::World;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -102,6 +102,14 @@ impl Interrupt {
     }
 }
 
+/// The world a component is linked against and what provides its imports.
+#[derive(Clone, Copy)]
+struct Linkage<'a> {
+    world: &'a World,
+    imports: &'a Imports,
+    async_imports: &'a AsyncImports,
+}
+
 impl Host {
     pub fn new(bytes: &[u8], world: &World, imports: &Imports, options: &Options) -> Result<Self> {
         Self::new_with_resource_hook(bytes, world, imports, options, Arc::new(|_| Ok(Vec::new())))
@@ -155,9 +163,11 @@ impl Host {
     ) -> Result<Self> {
         Self::new_prepared(
             bytes,
-            world,
-            imports,
-            async_imports,
+            Linkage {
+                world,
+                imports,
+                async_imports,
+            },
             options,
             resource_hook,
             dispatcher,
@@ -178,9 +188,11 @@ impl Host {
     ) -> Result<Self> {
         Self::new_prepared(
             bytes,
-            world,
-            imports,
-            async_imports,
+            Linkage {
+                world,
+                imports,
+                async_imports,
+            },
             options,
             resource_hook,
             Some(Arc::new(asynchronous::dispatch::Dispatcher::default())),
@@ -188,17 +200,19 @@ impl Host {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn new_prepared(
         bytes: &[u8],
-        world: &World,
-        imports: &Imports,
-        async_imports: &AsyncImports,
+        linkage: Linkage<'_>,
         options: &Options,
         resource_hook: ResourceHook,
         dispatcher: Option<Arc<asynchronous::dispatch::Dispatcher>>,
         disposal: bool,
     ) -> Result<Self> {
+        let Linkage {
+            world,
+            imports,
+            async_imports,
+        } = linkage;
         ensure!(
             options.memory_bytes > 0 && options.fuel > 0 && options.instances > 0,
             "component limits must be positive"

@@ -101,6 +101,7 @@ fn param(id: u32, name: &str, ty: Type) -> Param {
         default: None,
         decorators: Vec::new(),
         is_rest: false,
+        optional: false,
         arguments_object: None,
     }
 }
@@ -110,12 +111,24 @@ fn param(id: u32, name: &str, ty: Type) -> Param {
 /// Counted under BOTH root lowerings on purpose, because which one runs is an
 /// platform decision, and a test that silently measured zero under the
 /// other would be a gate that cannot fail. Under the statepoint lowering — the
-/// default — a root slot is an `alloca ptr addrspace(1)`; under the
+/// default — a root slot is an `alloca i64`; under the
 /// shadow-stack lowering it is a `js_shadow_slot_bind`. Both arms of each
 /// comparison are compiled in the same process with the same settings, so only
 /// the difference is read.
+/// `line` stores a value into a typed home (`store i64 %xnr.bN, ptr %s`) and
+/// that value is not the zero that seeds and releases a pooled slot.
+fn is_home_value_store(ir: &str, line: &str) -> bool {
+    line.trim()
+        .strip_prefix("store i64 ")
+        .and_then(|rest| rest.split_once(", ptr "))
+        .is_some_and(|(word, _)| {
+            word.starts_with("%xnr.b")
+                && !ir.contains(&format!("  {word} = bitcast double 0.0 to i64\n"))
+        })
+}
+
 fn root_slots(ir: &str) -> usize {
-    ir.matches("alloca ptr addrspace(1)").count() + ir.matches("@js_shadow_slot_bind(").count()
+    ir.matches("alloca i64").count() + ir.matches("@js_shadow_slot_bind(").count()
 }
 
 /// Assert that one specific operand consumed by `callee` is stored to a native
@@ -134,7 +147,7 @@ fn assert_call_operand_rooted_across_operand(
     let reload = producer_line(ir, &protected);
     let reload_line = ir.lines().nth(reload).expect("producer line exists");
     assert!(
-        reload_line.contains("load ptr addrspace(1), ptr "),
+        reload_line.contains("load i64, ptr "),
         "{what}: {callee} operand {protected_operand} ({protected}) is not reloaded from a \
          native root slot after the collecting operand:\n{ir}"
     );
@@ -156,8 +169,7 @@ fn assert_call_operand_rooted_across_operand(
         .enumerate()
         .take(window_line)
         .filter(|(_, line)| {
-            line.contains("store ptr addrspace(1)")
-                && !line.contains(" null,")
+            is_home_value_store(ir, line)
                 && line
                     .rsplit_once(", ptr ")
                     .is_some_and(|(_, tail)| tail.split(',').next().unwrap_or(tail).trim() == slot)
@@ -233,8 +245,14 @@ fn assert_operands_rooted_only_when_the_window_collects(
     callee: &str,
     build: impl Fn(Expr) -> Vec<Stmt>,
 ) {
-    let hot = compile_body(&format!("{label}_hot"), build(allocating_value()));
-    let cold = compile_body(&format!("{label}_cold"), build(inert_value()));
+    assert_store_window(label, callee, true, build);
+}
+
+fn assert_store_window(label: &str, callee: &str, strict: bool, build: impl Fn(Expr) -> Vec<Stmt>) {
+    let compile =
+        |name: &str, value| compile_body_with_params_and_strict(name, vec![], build(value), strict);
+    let hot = compile(&format!("{label}_hot"), allocating_value());
+    let cold = compile(&format!("{label}_cold"), inert_value());
 
     // Subject liveness first: a frame width measured over a store that never
     // got emitted proves nothing (CLAUDE.md hazard 4).
@@ -300,38 +318,41 @@ fn arr_length_store_roots_the_receiver_across_an_allocating_rhs() {
 /// setter a pre-move `StringHeader*`.
 #[test]
 fn array_string_key_store_roots_both_operands_across_an_allocating_rhs() {
-    assert_operands_rooted_only_when_the_window_collects(
+    let build = |value| {
+        vec![
+            Stmt::Let {
+                lexical: false,
+                byte_offset: 0,
+                id: 1,
+                name: "arr".to_string(),
+                ty: Type::Array(Box::new(Type::Any)),
+                mutable: false,
+                init: Some(Expr::Array(vec![Expr::Number(1.0)], None)),
+            },
+            Stmt::Let {
+                lexical: false,
+                byte_offset: 0,
+                id: 2,
+                name: "key".to_string(),
+                ty: Type::String,
+                mutable: false,
+                init: Some(Expr::String("k".to_string())),
+            },
+            Stmt::Expr(Expr::index_set_at(
+                Box::new(Expr::LocalGet(1)),
+                Box::new(Expr::LocalGet(2)),
+                Box::new(value),
+                0,
+            )),
+        ]
+    };
+    assert_store_window(
         "array_string_key",
         "js_typed_feedback_array_set_string_key",
-        |value| {
-            vec![
-                Stmt::Let {
-                    lexical: false,
-                    byte_offset: 0,
-                    id: 1,
-                    name: "arr".to_string(),
-                    ty: Type::Array(Box::new(Type::Any)),
-                    mutable: false,
-                    init: Some(Expr::Array(vec![Expr::Number(1.0)], None)),
-                },
-                Stmt::Let {
-                    lexical: false,
-                    byte_offset: 0,
-                    id: 2,
-                    name: "key".to_string(),
-                    ty: Type::String,
-                    mutable: false,
-                    init: Some(Expr::String("k".to_string())),
-                },
-                Stmt::Expr(Expr::index_set_at(
-                    Box::new(Expr::LocalGet(1)),
-                    Box::new(Expr::LocalGet(2)),
-                    Box::new(value),
-                    0,
-                )),
-            ]
-        },
+        false,
+        build,
     );
+    assert_store_window("strict_array_string_key", "js_put_value_set", true, build);
 }
 
 /// #7639 arm 1 — the polymorphic `o[k] = f()` fallback, reached when nothing
@@ -378,7 +399,7 @@ fn polymorphic_index_store_roots_both_operands_across_an_allocating_rhs() {
 /// consumes the receiver.
 #[test]
 fn typed_array_runtime_key_read_roots_receiver_only_when_key_collects() {
-    let _native_roots = crate::codegen::helpers::NativeRootsPin::native();
+    let _native_roots = crate::codegen::helpers::NativeRootsPin::scan();
     let compile = |label: &str, key: Expr| {
         compile_body_with_params(
             label,
@@ -421,7 +442,7 @@ fn typed_array_runtime_key_read_roots_receiver_only_when_key_collects() {
 /// after all three JavaScript operands have been evaluated.
 #[test]
 fn typed_array_runtime_key_store_roots_operands_only_when_rhs_collects() {
-    let _native_roots = crate::codegen::helpers::NativeRootsPin::native();
+    let _native_roots = crate::codegen::helpers::NativeRootsPin::scan();
     let compile = |label: &str, value: Expr| {
         compile_body_with_params(
             label,
@@ -473,7 +494,7 @@ fn typed_array_runtime_key_store_roots_operands_only_when_rhs_collects() {
 /// is consumed by the guard diamond.
 #[test]
 fn erased_receiver_inline_store_roots_receiver_and_key_across_rhs() {
-    let _native_roots = crate::codegen::helpers::NativeRootsPin::native();
+    let _native_roots = crate::codegen::helpers::NativeRootsPin::scan();
     let compile = |label: &str, value: Expr| {
         compile_body_with_params(
             label,
@@ -526,7 +547,7 @@ fn erased_receiver_inline_store_roots_receiver_and_key_across_rhs() {
 /// the reference's flag rather than substituting the container function's.
 #[test]
 fn put_value_index_fast_path_preserves_explicit_module_strictness() {
-    let _native_roots = crate::codegen::helpers::NativeRootsPin::native();
+    let _native_roots = crate::codegen::helpers::NativeRootsPin::scan();
     let receiver = Expr::LocalGet(1);
     let ir = compile_body_with_params_and_strict(
         "strict_put_value_index_fast_path",
@@ -1172,7 +1193,7 @@ fn function_prototype_registration_roots_the_function_across_an_allocating_value
     let reload = producer_line(&ir, &func);
     let reload_line = ir.lines().nth(reload).expect("producer line exists");
     assert!(
-        reload_line.contains("load ptr addrspace(1), ptr "),
+        reload_line.contains("load i64, ptr "),
         "the function operand ({func}) is not reloaded from a root slot:\n{ir}"
     );
     assert!(
@@ -1185,16 +1206,34 @@ fn function_prototype_registration_roots_the_function_across_an_allocating_value
         .map(|(_, tail)| tail.split(',').next().unwrap_or(tail).trim())
         .expect("a root reload names its slot");
     assert!(
-        ir.lines()
-            .take(alloc)
-            .any(|l| l.contains("store ptr addrspace(1)")
-                && !l.contains(" null,")
-                && l.rsplit_once(", ptr ").is_some_and(|(_, tail)| tail
-                    .split(',')
-                    .next()
-                    .unwrap_or(tail)
-                    .trim()
-                    == slot)),
+        ir.lines().take(alloc).any(|l| is_home_value_store(&ir, l)
+            && l.rsplit_once(", ptr ").is_some_and(|(_, tail)| tail
+                .split(',')
+                .next()
+                .unwrap_or(tail)
+                .trim()
+                == slot)),
         "root slot {slot} has no store above the value's allocation:\n{ir}"
     );
+}
+
+/// `root_slots` reads the scan spelling of a home and nothing else.
+#[test]
+fn root_slots_counts_homes_and_shadow_binds_only_computed_store() {
+    let ir = "  %a = alloca double\n  %b = alloca i64\n  %c = alloca i32\n  %d = alloca ptr\n  call void @js_shadow_slot_bind(i32 0, ptr %b)\n";
+    assert_eq!(root_slots(ir), 2);
+    assert_eq!(
+        root_slots("  %a = alloca double\n  %c = alloca [6 x i64]\n"),
+        0
+    );
+}
+
+/// A value store is told from the zero that seeds and releases a home, and from a store of another type.
+#[test]
+fn is_home_value_store_tells_a_value_from_the_release_zero() {
+    let ir = "  %xnr.b1 = bitcast double %v to i64\n  store i64 %xnr.b1, ptr %s\n  %xnr.b2 = bitcast double 0.0 to i64\n  store i64 %xnr.b2, ptr %s\n";
+    assert!(is_home_value_store(ir, "  store i64 %xnr.b1, ptr %s"));
+    assert!(!is_home_value_store(ir, "  store i64 %xnr.b2, ptr %s"));
+    assert!(!is_home_value_store(ir, "  store double %v, ptr %s"));
+    assert!(!is_home_value_store(ir, "  store i64 %n, ptr %s"));
 }

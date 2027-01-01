@@ -11,7 +11,7 @@ use turnloop_http::client::{self as tlc, Acquire, PoolKey, RedirectMode};
 use turnloop_http::compression::StreamingDecoder;
 use turnloop_http::http1;
 
-use super::exchange;
+use super::{exchange, field_bytes};
 
 /// The ids this engine names turnloop handles with must not collide with the
 /// two handle registries that both run `[1, 0x40000)` — perry-ffi's (which
@@ -25,16 +25,18 @@ fn ids_are_disjoint_from_the_binding_bands() {
         super::ID_BASE > common_end,
         "the HTTP client band must start above the handle registries' shared range"
     );
-    assert!(
-        super::ID_CEILING < (1i64 << 56),
-        "an id must fit turnloop_net's 56-bit token field"
-    );
-    assert!(super::SUBSYSTEM != 0, "slot 0 belongs to perry-ext-net");
-    assert!(
-        (super::SUBSYSTEM as usize) < perry_runtime::turnloop_net::MAX_SUBSYSTEMS,
-        "register_sink refuses an out-of-range slot, and a binding that picked \
-         one would look like a socket that never produces events"
-    );
+    const {
+        assert!(
+            super::ID_CEILING < (1i64 << 56),
+            "an id must fit turnloop_net's 56-bit token field"
+        );
+        assert!(super::SUBSYSTEM != 0, "slot 0 belongs to perry-ext-net");
+        assert!(
+            (super::SUBSYSTEM as usize) < perry_runtime::turnloop_net::MAX_SUBSYSTEMS,
+            "register_sink refuses an out-of-range slot, and a binding that picked \
+             one would look like a socket that never produces events"
+        );
+    }
 }
 
 /// A complete, correctly framed response must reach `Event::End` — and it takes
@@ -127,16 +129,25 @@ fn start_get() -> tlc::Http1Connection {
 /// and reqwest both put on the wire.
 #[test]
 fn body_framing_matches_the_shape_both_engines_send() {
-    let empty_get = exchange::body_length_for_test("GET", 0);
+    let empty_get = exchange::body_length_for_test("GET", 0, false);
     assert!(matches!(empty_get, http1::BodyLength::Empty));
-    let empty_post = exchange::body_length_for_test("POST", 0);
+    let empty_post = exchange::body_length_for_test("POST", 0, false);
     assert!(matches!(empty_post, http1::BodyLength::Known(0)));
-    let sized = exchange::body_length_for_test("POST", 7);
+    let sized = exchange::body_length_for_test("POST", 7, false);
     assert!(matches!(sized, http1::BodyLength::Known(7)));
     // A bodyless DELETE sends no content-length, the same as a GET.
     assert!(matches!(
-        exchange::body_length_for_test("DELETE", 0),
+        exchange::body_length_for_test("DELETE", 0, false),
         http1::BodyLength::Empty
+    ));
+    // A declared 0 is no length for a method without a payload.
+    assert!(matches!(
+        exchange::body_length_for_test("DELETE", 7, true),
+        http1::BodyLength::Chunked
+    ));
+    assert!(matches!(
+        exchange::body_length_for_test("POST", 7, true),
+        http1::BodyLength::Known(7)
     ));
 
     // And the encoder really writes what that implies.
@@ -190,23 +201,31 @@ fn redirects_rewrite_and_strip_the_way_fetch_requires() {
 
     // `manual` exposes the 3xx as-is, and a non-redirect status is never one.
     let mut request = tlc::Request::new("http://a.test/one", "GET").expect("url");
-    assert!(!request
-        .redirect(302, Some("/two"), RedirectMode::Manual, 20)
-        .expect("manual"));
-    assert!(!request
-        .redirect(200, None, RedirectMode::Follow, 20)
-        .expect("not a redirect"));
+    assert!(
+        !request
+            .redirect(302, Some("/two"), RedirectMode::Manual, 20)
+            .expect("manual")
+    );
+    assert!(
+        !request
+            .redirect(200, None, RedirectMode::Follow, 20)
+            .expect("not a redirect")
+    );
 
     // The hop limit is enforced rather than looping.
     let mut request = tlc::Request::new("http://a.test/one", "GET").expect("url");
     for _ in 0..3 {
-        assert!(request
-            .redirect(302, Some("/next"), RedirectMode::Follow, 3)
-            .expect("under the limit"));
+        assert!(
+            request
+                .redirect(302, Some("/next"), RedirectMode::Follow, 3)
+                .expect("under the limit")
+        );
     }
-    assert!(request
-        .redirect(302, Some("/next"), RedirectMode::Follow, 3)
-        .is_err());
+    assert!(
+        request
+            .redirect(302, Some("/next"), RedirectMode::Follow, 3)
+            .is_err()
+    );
 }
 
 /// The pool reuses an idle connection for the same origin, refuses to overbook,
@@ -525,7 +544,7 @@ fn an_unsupported_url_is_refused_by_the_policy_layer() {
 /// released — so a host that admits waiters only on release is admitting them
 /// on the rarer of the two events.
 ///
-/// The end-to-end half of this is `test_gap_turnloop_fetch_pool_wait.ts`, which
+/// The end-to-end half of this is `node-suite/fetch/turnloop-fetch-pool-wait.ts`, which
 /// asserts the process exits; this half pins the pool behaviour the engine
 /// reasons from, so a `turnloop-http` change that altered it would fail here
 /// rather than as a hang in a fixture.
@@ -638,6 +657,29 @@ fn a_tunnelled_tls_session_names_the_target_not_the_proxy() {
         (peer.as_str(), port, tls_host.as_str()),
         ("origin.test", 8443, "origin.test")
     );
+}
+
+#[test]
+fn ipv6_url_strips_brackets_for_tls_servername() {
+    let target = url::Url::parse("https://[::1]:8443/x").expect("ipv6 target url");
+    let proxy = url::Url::parse("http://127.0.0.1:3128").expect("proxy url");
+    let ipv6_proxy = url::Url::parse("http://[::1]:3128").expect("ipv6 proxy url");
+
+    let (direct_peer, port, tls_host) = super::exchange::peer_and_tls_host(&target, None);
+    assert_eq!(direct_peer, "::1");
+    assert_eq!(port, 8443);
+    assert_eq!(tls_host, "::1");
+    assert!(crate::turnloop_tls_client::server_name(&tls_host).is_ok());
+
+    let (peer, proxy_port, proxied_tls_host) =
+        super::exchange::peer_and_tls_host(&target, Some(&proxy));
+    assert_eq!((peer.as_str(), proxy_port), ("127.0.0.1", 3128));
+    assert_eq!(proxied_tls_host, "::1");
+
+    let (ipv6_peer, ipv6_proxy_port, ipv6_proxied_tls_host) =
+        super::exchange::peer_and_tls_host(&target, Some(&ipv6_proxy));
+    assert_eq!((ipv6_peer.as_str(), ipv6_proxy_port), ("::1", 3128));
+    assert_eq!(ipv6_proxied_tls_host, "::1");
 }
 
 /// An `http` target behind the same proxy must NOT tunnel: it goes to the proxy
@@ -1043,53 +1085,126 @@ fn a_posted_submission_runs_on_start_on_the_owner() {
 /// signal's new address would miss and `controller.abort()` would not cancel.
 #[test]
 fn abort_keys_follow_a_signal_moved_by_a_copying_minor() {
-    // The scanner is the signal's only root, and its address stays off the
-    // native stack (masked, dead stack zeroed): a conservative scan that saw
-    // it would pin the signal and the minor would move nothing.
-    const MASK: usize = 0x5A5A_0000_0000_0000;
-    const MOVED_SIGNAL_CLASS_ID: u32 = 0x5157;
-    #[inline(never)]
+    // The scanner is the signal's only root.
+    const SIGNAL_CLASS_ID: u32 = 0x5157;
     fn bind_fresh_signal() -> usize {
-        let signal = perry_runtime::object::js_object_alloc(MOVED_SIGNAL_CLASS_ID, 0) as usize;
+        let signal = perry_runtime::object::js_object_alloc(SIGNAL_CLASS_ID, 0) as usize;
         super::ENGINE.with(|e| e.borrow_mut().aborts.insert(signal, vec![7]));
-        std::hint::black_box(signal) ^ MASK
+        signal
     }
-    #[inline(never)]
-    fn scrub_dead_stack() {
-        let mut words = [0u64; 8192];
-        std::hint::black_box(&mut words);
-    }
-    struct RestoreGc(i32);
+    struct RestoreGc;
     impl Drop for RestoreGc {
         fn drop(&mut self) {
             perry_runtime::gc::js_gc_write_barriers_emitted(0);
-            perry_runtime::gc::js_gc_force_evacuation_test_override(self.0);
         }
     }
-    let _restore = RestoreGc(perry_runtime::gc::js_gc_force_evacuation_test_override(1));
+    let _restore = RestoreGc;
+    perry_runtime::gc::testing::poison();
     perry_runtime::gc::js_gc_write_barriers_emitted(1);
     perry_runtime::gc::gc_register_mutable_root_scanner_named(
         "stdlib:turnloop_client",
         super::scan_abort_key_roots_mut,
     );
-    let masked_before = bind_fresh_signal();
-    scrub_dead_stack();
+    let before = bind_fresh_signal();
 
-    perry_runtime::gc::gc_collect_minor();
+    perry_runtime::gc::testing::rooted_only(perry_runtime::gc::gc_collect_minor);
 
     let aborts = super::ENGINE.with(|e| std::mem::take(&mut e.borrow_mut().aborts));
     let keys: Vec<usize> = aborts.keys().copied().collect();
     assert_eq!(keys.len(), 1);
     let after = keys[0];
-    assert_ne!(
-        after,
-        masked_before ^ MASK,
-        "the minor must move the signal, or this test proves nothing"
+    assert!(
+        perry_runtime::gc::testing::kept(after, before),
+        "the minor must reach the signal through its abort key"
     );
     let class_id = unsafe { (*(after as *const perry_runtime::object::ObjectHeader)).class_id };
     assert_eq!(
-        class_id, MOVED_SIGNAL_CLASS_ID,
-        "the rewritten key must name the moved signal"
+        class_id, SIGNAL_CLASS_ID,
+        "the key must still name the signal"
     );
     assert_eq!(aborts[&after], vec![7]);
+}
+
+/// `fetch` allocates its body stream before it submits. A collection there can
+/// move the signal, and the engine must be given the address it has afterwards.
+#[test]
+fn a_fetch_submits_its_signals_address_after_the_stream_allocation() {
+    use crate::streams::pipe_gc::{Point, arm, armed};
+    let _owner = super::become_the_owner_for_test();
+    crate::test_runtime::initialize();
+    struct RestoreGc;
+    impl Drop for RestoreGc {
+        fn drop(&mut self) {
+            perry_runtime::gc::js_gc_write_barriers_emitted(0);
+        }
+    }
+    let _restore = RestoreGc;
+    perry_runtime::gc::testing::poison();
+    perry_runtime::gc::js_gc_write_barriers_emitted(1);
+
+    // Accepts nothing: the request only has to be in flight.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", server.local_addr().unwrap());
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let url = scope.root_string_ptr(perry_runtime::js_string_from_bytes(
+        url.as_ptr(),
+        url.len() as u32,
+    ));
+    use perry_runtime::event_target_hook_slots as events;
+    let controller = scope.root_raw_mut_ptr(events::js_abort_controller_new());
+    let signal = scope.root_raw_mut_ptr(events::js_abort_controller_signal(
+        controller.get_raw_mut_ptr(),
+    ));
+    let address = || signal.get_raw_mut_ptr::<perry_runtime::ObjectHeader>() as usize;
+    let before = address();
+    unsafe extern "C" {
+        fn js_fetch_set_pending_signal(signal: f64);
+    }
+    arm(Point::NativeReadable);
+    unsafe {
+        js_fetch_set_pending_signal(perry_runtime::value::js_nanbox_pointer(before as i64));
+        crate::fetch::js_fetch_with_options(
+            url.get_raw_const_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+    }
+    assert!(!armed(), "the fetch must reach the collection point");
+    assert!(
+        perry_runtime::gc::testing::kept(address(), before),
+        "the collection must reach the signal"
+    );
+    assert_eq!(
+        super::abort_signal(address(), 0),
+        1,
+        "an abort must find the request under the signal's address"
+    );
+}
+
+#[test]
+fn an_idle_connection_is_given_up_before_its_server_closes_it() {
+    let idle = |keep_alive: Option<&str>| {
+        exchange::idle_time(&http1::Head {
+            method: String::new(),
+            target: String::new(),
+            status: 200,
+            version: 1,
+            headers: keep_alive
+                .map(|value| http1::Header::new("keep-alive", value))
+                .into_iter()
+                .collect(),
+            keep_alive: true,
+        })
+    };
+    assert_eq!(idle(None), Some(Duration::from_secs(4)));
+    assert_eq!(idle(Some("max=3")), Some(Duration::from_secs(4)));
+    assert_eq!(idle(Some("timeout=5, max=3")), Some(Duration::from_secs(3)));
+    assert_eq!(idle(Some("timeout=2")), None);
+    assert_eq!(idle(Some("timeout=9000")), Some(Duration::from_secs(600)));
+}
+
+#[test]
+fn a_field_has_a_byte_for_each_character() {
+    assert_eq!(field_bytes("caf\u{e9}"), b"caf\xe9");
+    assert_eq!(field_bytes("\u{10a}"), "\u{10a}".as_bytes());
 }

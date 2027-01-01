@@ -240,7 +240,7 @@ fn let_elem_ty(id: u32, name: &str, arr: u32, idx: u32, ty: Type) -> Stmt {
     }
 }
 
-fn classes_of<'a>(cs: &'a [Class]) -> HashMap<String, &'a Class> {
+fn classes_of(cs: &[Class]) -> HashMap<String, &Class> {
     cs.iter().map(|c| (c.name.clone(), c)).collect()
 }
 
@@ -299,6 +299,7 @@ fn callback_param(id: u32, ty: Type) -> Param {
         default: None,
         decorators: Vec::new(),
         is_rest: false,
+        optional: false,
         arguments_object: None,
     }
 }
@@ -1624,8 +1625,7 @@ fn an_empty_region_answers_no_query() {
 /// evacuating minor would move the object without rewriting it.
 ///
 /// Sabotage: make `array_type_keeps_element_slot` return `true` and this
-/// fails — with a silent wrong answer under `PERRY_GC_FORCE_EVACUATE`, not a
-/// compile error.
+/// fails.
 #[test]
 fn a_number_typed_array_annotation_denies_the_fact() {
     let c = class_c();

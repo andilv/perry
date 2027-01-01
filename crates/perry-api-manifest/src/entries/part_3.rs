@@ -14,6 +14,10 @@ pub(crate) const API_MANIFEST_PART_3: &[ApiEntry] = &[
     property("constants", "O_APPEND"),
     property("constants", "O_EXCL"),
     property("constants", "UV_FS_O_FILEMAP"),
+    property("constants", "UV_FS_O_TEMPORARY"),
+    property("constants", "UV_FS_O_SHORT_LIVED"),
+    property("constants", "UV_FS_O_SEQUENTIAL"),
+    property("constants", "UV_FS_O_RANDOM"),
     property("constants", "UV_FS_SYMLINK_DIR"),
     property("constants", "UV_FS_SYMLINK_JUNCTION"),
     property("constants", "UV_FS_COPYFILE_EXCL"),
@@ -214,6 +218,7 @@ pub(crate) const API_MANIFEST_PART_3: &[ApiEntry] = &[
     property("constants", "DH_CHECK_P_NOT_PRIME"),
     property("constants", "DH_UNABLE_TO_CHECK_GENERATOR"),
     property("constants", "DH_NOT_SUITABLE_GENERATOR"),
+    property("constants", "RSA_SSLV23_PADDING"),
     property("constants", "RSA_NO_PADDING"),
     property("constants", "RSA_PKCS1_OAEP_PADDING"),
     property("constants", "RSA_X931_PADDING"),
@@ -554,7 +559,7 @@ pub(crate) const API_MANIFEST_PART_3: &[ApiEntry] = &[
     method("querystring", "unescapeBuffer", false, None),
     method("querystring", "parse", false, None),
     method("querystring", "stringify", false, None),
-    // `decode` / `encode` are aliases the test_parity_querystring fixture
+    // `decode` / `encode` are aliases the node-suite/querystring/module-surface fixture
     // verifies are *identity-equal* to parse/stringify. Native dispatch
     // routes both names to the same runtime symbol so the closures live
     // at the same address.

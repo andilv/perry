@@ -14,7 +14,7 @@
 
 use crate::strings::StringPool;
 
-use super::spec_function_length;
+use perry_hir::expected_argument_count;
 
 /// The LLVM type of one runtime `ClassMemberDecl`.
 const MEMBER_TYPE: &str = "{ ptr, ptr, ptr, i32, i32, i32, i8, i8, i16 }";
@@ -25,6 +25,8 @@ const FLAG_SYNTHETIC_ARGUMENTS: u8 = 1;
 const FLAG_REST: u8 = 2;
 const FLAG_NAME_UTF8: u8 = perry_abi::layouts::CLASS_MEMBER_NAME_UTF8;
 const FLAG_NAME_SYMBOL: u8 = perry_abi::layouts::CLASS_MEMBER_NAME_SYMBOL;
+const FLAG_AT_HOME: u8 = perry_abi::layouts::CLASS_MEMBER_AT_HOME;
+const FLAG_READS_CAPTURES: u8 = perry_abi::layouts::CLASS_MEMBER_READS_CAPTURES;
 /// Runtime `CLASS_DECL_RECORD`: the declaration is the class's static record
 /// (R-CLASS-RECORD-STATIC). Its class id counts as registered, its `length`
 /// field is the class `.length`, a named method's definition order is its
@@ -32,34 +34,13 @@ const FLAG_NAME_SYMBOL: u8 = perry_abi::layouts::CLASS_MEMBER_NAME_SYMBOL;
 /// init emits none of those registrations (`string_pool`).
 const DECL_RECORD: u32 = 64;
 
-/// The class `.length`: the constructor's formal parameters before the first
-/// rest or default one (compiler cap fields are not parameters). The one
-/// formula for the record and for a registration.
+/// The class `.length`: its constructor's. The one formula for the record and
+/// for a registration.
 pub(crate) fn class_spec_length(class: &perry_hir::Class) -> u32 {
     class
         .constructor
         .as_ref()
-        .map(|ctor| {
-            ctor.params
-                .iter()
-                .take_while(|p| {
-                    !p.is_rest
-                        && p.default.is_none()
-                        && !perry_hir::cap_fields::is_cap_field_name(&p.name)
-                })
-                .count() as u32
-        })
-        .unwrap_or(0)
-}
-
-/// A method's spec `.length`: the parameters before the first rest, default
-/// or synthesized `arguments` one. The one formula for the record and for a
-/// registration.
-pub(crate) fn method_spec_length(params: &[perry_hir::Param]) -> u32 {
-    params
-        .iter()
-        .take_while(|p| p.arguments_object.is_none() && !p.is_rest && p.default.is_none())
-        .count() as u32
+        .map_or(0, |ctor| expected_argument_count(&ctor.params))
 }
 
 /// The record slot of a method's spec `.length`, when it fits (`i16`); a
@@ -109,6 +90,15 @@ pub(crate) fn declared_symbol_member<'a>(
     member.known_symbol()
 }
 
+/// The layouts and instance cells of the declared classes.
+pub(crate) struct DeclaredCells<'a> {
+    pub(crate) layouts: &'a crate::layout_families::ProgramLayouts,
+    pub(crate) fresh: &'a std::collections::HashSet<u32>,
+    /// R-CLASS-KEY-CELL: per local class id, the seed list cell its keys
+    /// global holds, that global's field count and the birth rep.
+    pub(crate) instance_cells: &'a std::collections::HashMap<u32, (String, u32, u64)>,
+}
+
 /// The declaration constants of `local_classes` (classes this module
 /// defines, keyed by their ClassId). `info_ref` names (and requests) the
 /// `JsFunctionInfo` global of a body. A class with no instance member and no
@@ -119,16 +109,16 @@ pub(super) fn class_declaration_globals(
     strings: &StringPool,
     module_prefix: &str,
     info_ref: &mut dyn FnMut(&str) -> String,
-    layouts: &crate::layout_families::ProgramLayouts,
-    fresh: &std::collections::HashSet<u32>,
-    // R-CLASS-KEY-CELL: per local class id, the seed list cell its keys
-    // global holds, that global's field count and the birth rep.
-    instance_cells: &std::collections::HashMap<u32, (String, u32, u64)>,
+    DeclaredCells {
+        layouts,
+        fresh,
+        instance_cells,
+    }: DeclaredCells<'_>,
 ) -> Vec<ClassDeclarationGlobal> {
     let mut out = Vec::new();
     for &(cid, class) in local_classes {
         let method_symbol =
-            |name: &str| crate::symbol_names::method(&module_prefix, &class.name, &name);
+            |name: &str| crate::symbol_names::method(module_prefix, &class.name, name);
         let named = |name: &str| {
             strings.lookup(name).map(|e| {
                 let utf8 = std::str::from_utf8(&e.bytes).is_ok();
@@ -140,6 +130,20 @@ pub(super) fn class_declaration_globals(
             })
         };
         let mut members: Vec<Member> = Vec::new();
+        let reads_captures = |body: &perry_hir::Function| {
+            if super::string_pool::method_entries::reads_instance_captures(body) {
+                FLAG_READS_CAPTURES
+            } else {
+                0
+            }
+        };
+        let at_home = |half: &perry_hir::Function| {
+            if fresh.contains(&cid) && super::string_pool::method_entries::reads_home(half) {
+                FLAG_AT_HOME | reads_captures(half)
+            } else {
+                0
+            }
+        };
         for method in &class.methods {
             let Some((name, name_len, name_flag)) = named(&method.name) else {
                 continue;
@@ -169,8 +173,9 @@ pub(super) fn class_declaration_globals(
                     FLAG_SYNTHETIC_ARGUMENTS
                 } else {
                     0
-                } | if rest { FLAG_REST } else { 0 },
-                set_length: record_method_length(method_spec_length(&method.params))
+                } | if rest { FLAG_REST } else { 0 }
+                    | reads_captures(method),
+                set_length: record_method_length(expected_argument_count(&method.params))
                     .map_or(-1, i32::from),
             });
         }
@@ -190,7 +195,7 @@ pub(super) fn class_declaration_globals(
                 entry: "ptr null".to_string(),
                 param_count: 0,
                 kind: KIND_GETTER,
-                flags: 0,
+                flags: at_home(getter),
                 set_length: -1,
             });
         }
@@ -210,8 +215,8 @@ pub(super) fn class_declaration_globals(
                 entry: "ptr null".to_string(),
                 param_count: 1,
                 kind: KIND_SETTER,
-                flags: 0,
-                set_length: spec_function_length(&setter.params) as i32,
+                flags: at_home(setter),
+                set_length: expected_argument_count(&setter.params) as i32,
             });
         }
         for member in class.computed_members.iter().filter(|m| !m.is_static) {
@@ -245,10 +250,12 @@ pub(super) fn class_declaration_globals(
                 },
                 param_count: f.params.len(),
                 kind,
-                flags: if kind == KIND_METHOD && f.params.last().is_some_and(|p| p.is_rest) {
-                    FLAG_REST
+                flags: if kind != KIND_METHOD {
+                    at_home(f)
+                } else if f.params.last().is_some_and(|p| p.is_rest) {
+                    FLAG_REST | reads_captures(f)
                 } else {
-                    0
+                    reads_captures(f)
                 },
                 set_length: -1,
             });
@@ -256,7 +263,7 @@ pub(super) fn class_declaration_globals(
         let birth_shape =
             super::static_shape_ids::static_prototype_identity(cid).map_or(0, |(id, _)| id);
         let birth_layout_word = if birth_shape == 0 {
-            0
+            crate::layout_ordinals::StaticWord::immediate(0)
         } else {
             crate::layout_ordinals::static_word(birth_shape)
         };
@@ -304,7 +311,9 @@ pub(super) fn class_declaration_globals(
             .collect::<Vec<_>>()
             .join(", ");
         let members_global = if members.is_empty() {
-            format!("@{members_symbol} = private unnamed_addr constant [0 x {MEMBER_TYPE}] zeroinitializer")
+            format!(
+                "@{members_symbol} = private unnamed_addr constant [0 x {MEMBER_TYPE}] zeroinitializer"
+            )
         } else {
             format!(
                 "@{members_symbol} = private unnamed_addr constant [{} x {MEMBER_TYPE}] [{body}]",
@@ -322,6 +331,16 @@ pub(super) fn class_declaration_globals(
         } | 32
             | DECL_RECORD
             | if default_derived { 4 } else { 0 }
+            | if super::string_pool::method_entries::has_instance_captures(class) {
+                perry_abi::layouts::CLASS_DECL_INSTANCE_CAPTURES
+            } else {
+                0
+            }
+            | if constructs_only_super(class) {
+                perry_abi::layouts::CLASS_DECL_ONLY_SUPER
+            } else {
+                0
+            }
             | u32::from(members.iter().any(|m| m.kind != KIND_METHOD))
             | if members
                 .iter()
@@ -330,7 +349,12 @@ pub(super) fn class_declaration_globals(
                 2
             } else {
                 0
-            };
+            }
+            | crate::lower_call::new_alloc::unlisted_inline_width_in(class, &|name| {
+                hir_module.classes.iter().find(|c| c.name == name)
+            })
+            .min(perry_abi::layouts::CLASS_DECL_INLINE_WIDTH_MAX)
+                << perry_abi::layouts::CLASS_DECL_INLINE_WIDTH_SHIFT;
         // R-CLASS-PROTO-IMAGE: the prototype's key records and their image
         // list cell, when this module emitted them for its static content
         // (`layout_desc::emit_prototype_key_lists`).
@@ -357,12 +381,15 @@ pub(super) fn class_declaration_globals(
         // R-CLASS-DECL-IMAGE: the program table names an imaged class's
         // declaration from the seed unit, so its constant is hidden there.
         let linkage = if crate::layout_ordinals::class_decl_imaged(cid) {
-            "hidden constant"
+            "hidden"
         } else {
-            "private unnamed_addr constant"
+            "private unnamed_addr"
         };
+        // The field after the members pointer and three `i32`s.
+        let birth_word = birth_layout_word.field(&symbol, 8 + 3 * 4);
+        let kind = birth_layout_word.data_kind();
         let decl_global = format!(
-            "@{symbol} = {linkage} {{ ptr, i32, i32, i32, i32, ptr, ptr, ptr, ptr, ptr, i32, i32, ptr, i64, ptr }} {{ ptr @{members_symbol}, i32 {}, i32 {birth_shape}, i32 {flags}, i32 {birth_layout_word}, ptr {layout}, ptr {variants}, ptr {initializer}, ptr {proto_keys}, ptr {proto_list}, i32 {length}, i32 {instance_fc}, ptr {instance_keys}, i64 {instance_rep}, ptr {instance_node} }}",
+            "@{symbol} = {linkage} {kind} {{ ptr, i32, i32, i32, i32, ptr, ptr, ptr, ptr, ptr, i32, i32, ptr, i64, ptr }} {{ ptr @{members_symbol}, i32 {}, i32 {birth_shape}, i32 {flags}, i32 {birth_word}, ptr {layout}, ptr {variants}, ptr {initializer}, ptr {proto_keys}, ptr {proto_list}, i32 {length}, i32 {instance_fc}, ptr {instance_keys}, i64 {instance_rep}, ptr {instance_node} }}",
             members.len()
         );
         out.push(ClassDeclarationGlobal {
@@ -373,4 +400,56 @@ pub(super) fn class_declaration_globals(
         });
     }
     out
+}
+
+/// See [`perry_abi::layouts::CLASS_DECL_ONLY_SUPER`].
+fn constructs_only_super(class: &perry_hir::Class) -> bool {
+    let accessors = class.getters.iter().chain(&class.setters);
+    class.is_default_derived()
+        && class.fields.is_empty()
+        && class.decorators.is_empty()
+        && !class.methods.iter().any(|m| m.name.starts_with('#'))
+        && !accessors.map(|(name, _)| name).any(|n| n.starts_with('#'))
+        && !super::string_pool::method_entries::has_instance_captures(class)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::constructs_only_super;
+    use crate::codegen::class_hierarchy::tests::class;
+
+    #[test]
+    fn only_a_derived_class_with_nothing_of_its_own_constructs_only_super() {
+        assert!(constructs_only_super(&class("C", Some("P"))));
+        assert!(!constructs_only_super(&class("C", None)));
+        let method = |name: &str| perry_hir::Function {
+            id: 0,
+            byte_offset: 0,
+            name: name.to_string(),
+            type_params: Vec::new(),
+            params: Vec::new(),
+            return_type: perry_hir::types::Type::Any,
+            body: Vec::new(),
+            is_async: false,
+            is_generator: false,
+            is_strict: true,
+            construct_only: false,
+            is_exported: false,
+            captures: Vec::new(),
+            decorators: Vec::new(),
+            was_plain_async: false,
+            was_unrolled: false,
+        };
+        let with = |change: &dyn Fn(&mut perry_hir::Class)| {
+            let mut class = class("C", Some("P"));
+            change(&mut class);
+            constructs_only_super(&class)
+        };
+        assert!(with(&|c| c.methods.push(method("open"))));
+        assert!(!with(&|c| c.methods.push(method("#hidden"))));
+        assert!(!with(&|c| c
+            .getters
+            .push(("#hidden".to_string(), method("get")))));
+        assert!(!with(&|c| c.constructor = Some(method("constructor"))));
+    }
 }

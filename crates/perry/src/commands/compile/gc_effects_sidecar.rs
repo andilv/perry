@@ -6,38 +6,43 @@
 //! built (`scripts/gc_call_effects/sidecars.sh`); perry only reads it. Its key
 //! is the size and digest of every archive of the link combination (all of it
 //! but the contents of debug sections, which no table row depends on), recomputed
-//! here on every compile: a stamp or an mtime would be a cache, and a cache can
-//! be stale. The table is the one of the archive that links, for its target
+//! here in every process: a stamp or an mtime on disk would be a cache, and a
+//! cache can be stale. The builds of one `perry dev` session read an archive
+//! once and again when its size or modification time changed
+//! (`PERRY_DEV_VERIFY` reads it every time). The table is the one of the archive that links, for its target
 //! and variant (default or instrumented): nothing else is consulted.
 //!
 //! A sidecar that is missing, unreadable or keyed to other bytes is a hard
 //! error in a perry that runs from its workspace (the fix is one command). An
 //! installed perry compiles under the all-unsafe table instead and says so
 //! once: sound, slower, and only reachable by replacing shipped files. A
-//! compilation with no prebuilt runtime archive to describe (WASI, a
+//! compilation with no prebuilt runtime archive to describe (a
 //! `--no-link` compile with no archive, Geisterhand's cargo-built runtime, the
 //! runtime copy inside an Android/watchOS/visionOS UI library) compiles under
-//! the all-unsafe table: no table speaks for what links.
+//! the all-unsafe table: no table speaks for what links. WASI has its own, of one row.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use perry_codegen::GcEffects;
 use perry_gc_effects::sidecar::{
-    archive_key, combination_name, sidecar_path, ArchiveKey, Mismatch, Sidecar,
+    ArchiveKey, Mismatch, Sidecar, archive_key, combination_name, sidecar_path,
 };
 
-use super::library_search::{locate_runtime_library, locate_stdlib_library, LocatedLibrary};
+use super::dev_session::verify_requested;
+use super::library_search::{LocatedLibrary, locate_runtime_library, locate_stdlib_library};
+use super::link::{ByStamp, file_stamp};
 
 /// What a compilation links, as far as the effects table is concerned.
 pub(super) enum EffectsLinkSet {
-    /// A runtime no sidecar describes: no native link set (a standalone WASI
-    /// build), Geisterhand's runtime (cargo builds it after codegen, with the
+    /// A runtime no sidecar describes: Geisterhand's runtime (cargo builds it after codegen, with the
     /// `geisterhand` feature), or the runtime copy bundled in the UI library
     /// on Android/watchOS/visionOS (`link::ui_lib_provides_runtime`). The
     /// table proves nothing.
     Undescribed(&'static str),
+    /// A standalone WASI build ([`GcEffects::wasi`]).
+    Wasi,
     /// The prebuilt runtime archive (variant chosen before codegen), and the
     /// stdlib archive when the link line carries it.
     Prebuilt { with_stdlib: bool },
@@ -76,6 +81,7 @@ pub(super) fn compilation_gc_effects(
             }
             return Ok(Arc::new(GcEffects::all_unsafe()));
         }
+        EffectsLinkSet::Wasi => return Ok(Arc::new(GcEffects::wasi())),
         EffectsLinkSet::Prebuilt { with_stdlib } => with_stdlib,
     };
     // No runtime archive at all: there is no link set to bind a table to. A
@@ -111,6 +117,43 @@ pub(super) fn compilation_gc_effects(
     }
 }
 
+/// [`archive_key`], read once per process while the archive has the same size and
+/// modification time. The link cache and the build cache name an archive by it
+/// too, so that a compile hashes each one once.
+pub(super) fn known_archive_key(path: &Path) -> Result<ArchiveKey> {
+    static KNOWN: ByStamp<ArchiveKey> = ByStamp::new();
+    let stamp = file_stamp(path);
+    if let Some(key) = stamp.and_then(|stamp| KNOWN.get(path, stamp)) {
+        if verify_requested() {
+            anyhow::ensure!(
+                archive_key(path)? == key,
+                "dev session: the kept digest of {} is not that of its bytes",
+                path.display()
+            );
+        }
+        return Ok(key);
+    }
+    let text = super::kept_digests::kept(path, "digest", || {
+        archive_key(path).map(|key| format!("{} {} {}", key.size, key.sha256, key.name))
+    })?;
+    let kept = || {
+        let mut fields = text.splitn(3, ' ');
+        Some(ArchiveKey {
+            size: fields.next()?.parse().ok()?,
+            sha256: fields.next()?.to_string(),
+            name: fields.next()?.to_string(),
+        })
+    };
+    let key = match kept() {
+        Some(key) => key,
+        None => archive_key(path)?,
+    };
+    if let Some(stamp) = stamp {
+        KNOWN.put(path, stamp, key.clone());
+    }
+    Ok(key)
+}
+
 /// The table of the sidecar beside `runtime` for the linked combination, once
 /// every archive's bytes match its key.
 fn read_verified(
@@ -130,7 +173,7 @@ fn read_verified(
     let keys: Vec<ArchiveKey> = std::thread::scope(|scope| {
         let handles: Vec<_> = links
             .iter()
-            .map(|p| scope.spawn(move || archive_key(p)))
+            .map(|p| scope.spawn(move || known_archive_key(p)))
             .collect();
         handles
             .into_iter()

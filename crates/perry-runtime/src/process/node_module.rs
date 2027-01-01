@@ -286,6 +286,8 @@ fn module_node_module_paths_vec(from: &str) -> Vec<String> {
             .unwrap_or_else(|_| std::path::PathBuf::from("."))
             .join(current);
     }
+    // One spelling of the separator, also where the caller's text has another.
+    current = current.components().collect();
     let mut out = Vec::new();
     loop {
         out.push(current.join("node_modules").to_string_lossy().into_owned());
@@ -298,19 +300,19 @@ fn module_node_module_paths_vec(from: &str) -> Vec<String> {
 
 fn module_resolve_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
     if path.is_file() {
-        return Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+        return Some(crate::fs::real_path(path).unwrap_or_else(|_| path.to_path_buf()));
     }
     for ext in ["js", "json", "node"] {
         let candidate = path.with_extension(ext);
         if candidate.is_file() {
-            return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+            return Some(crate::fs::real_path(&candidate).unwrap_or(candidate));
         }
     }
     if path.is_dir() {
         for ext in ["js", "json", "node"] {
             let candidate = path.join(format!("index.{ext}"));
             if candidate.is_file() {
-                return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+                return Some(crate::fs::real_path(&candidate).unwrap_or(candidate));
             }
         }
     }
@@ -366,9 +368,11 @@ pub extern "C" fn js_module_resolve_lookup_paths(request: f64, parent: f64) -> f
         return module_null();
     }
     if request.starts_with("./") || request.starts_with("../") || request.starts_with('/') {
-        return module_cjs_string_array(vec![module_parent_base_dir(parent)
-            .to_string_lossy()
-            .into_owned()]);
+        return module_cjs_string_array(vec![
+            module_parent_base_dir(parent)
+                .to_string_lossy()
+                .into_owned(),
+        ]);
     }
     let mut paths = module_parent_lookup_paths(parent).unwrap_or_else(|| {
         module_node_module_paths_vec(&module_parent_base_dir(parent).to_string_lossy())
@@ -491,7 +495,7 @@ pub extern "C" fn js_module_instance_load(this: crate::closure::JsThis, filename
     let cache = scope.root_nanbox_f64(crate::object::module_cjs_cache_value());
     let key = js_string_from_bytes(filename_string.as_ptr(), filename_string.len() as u32);
     crate::object::js_object_delete_field(
-        module_object_ptr(cache.get_nanbox_f64()).unwrap_or(std::ptr::null()) as *mut _,
+        module_object_ptr(cache.get_nanbox_f64()).unwrap_or_default() as *mut _,
         key,
     );
     module_set_field(
@@ -644,13 +648,11 @@ fn find_nearest_package_json(specifier: &str, base: &str) -> Option<String> {
                 .join(&package_name)
                 .join("package.json");
             if candidate.is_file() {
-                let canonical = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                let canonical = crate::fs::real_path(&candidate).unwrap_or(candidate);
                 return Some(canonical.to_string_lossy().into_owned());
             }
-            match dir.parent() {
-                Some(parent) => dir = parent.to_path_buf(),
-                None => return None,
-            }
+            let parent = dir.parent()?;
+            dir = parent.to_path_buf()
         }
     }
 
@@ -673,13 +675,12 @@ fn find_nearest_package_json(specifier: &str, base: &str) -> Option<String> {
     loop {
         let candidate = dir.join("package.json");
         if candidate.is_file() {
+            // Node leaves the `\\?\` of Windows on this one.
             let canonical = std::fs::canonicalize(&candidate).unwrap_or(candidate);
             return Some(canonical.to_string_lossy().into_owned());
         }
-        match dir.parent() {
-            Some(parent) => dir = parent.to_path_buf(),
-            None => return None,
-        }
+        let parent = dir.parent()?;
+        dir = parent.to_path_buf()
     }
 }
 
@@ -1026,7 +1027,7 @@ extern "C" fn module_loader_next_load(
 }
 
 fn module_loader_callback(
-    slot: &'static std::thread::LocalKey<Cell<*const crate::closure::ClosureHeader>>,
+    slot: &'static crate::tls_hot::LocalKey<Cell<*const crate::closure::ClosureHeader>>,
     name: &str,
     func: *const crate::closure::JsFunctionInfo,
 ) -> f64 {
@@ -1143,14 +1144,14 @@ fn module_loader_build_hook_chain(
 /// Perry's static import model.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_module_dynamic_import_apply_hooks(specifier: f64) -> f64 {
-    let entries = MODULE_LOADER_HOOKS.with(|hooks| {
-        hooks
-            .borrow()
-            .iter()
-            .copied()
-            .filter(|entry| entry.active)
-            .collect::<Vec<_>>()
-    });
+    let active = || {
+        MODULE_LOADER_HOOKS.with(|hooks| {
+            let hooks = hooks.borrow();
+            let active = hooks.iter().copied().filter(|entry| entry.active);
+            active.collect::<Vec<_>>()
+        })
+    };
+    let entries = active();
     if entries.is_empty() {
         return specifier;
     }
@@ -1188,8 +1189,10 @@ pub extern "C" fn js_module_dynamic_import_apply_hooks(specifier: f64) -> f64 {
         "nextLoad",
         crate::fn_info!(module_loader_next_load, 2; with_declared(2), with_length(2)),
     );
+    // Read again: a resolve hook can deregister hooks, which releases their
+    // functions, and those do not load.
     let load_chain = scope.root_nanbox_f64(module_loader_build_hook_chain(
-        &entries,
+        &active(),
         load_terminal,
         false,
     ));

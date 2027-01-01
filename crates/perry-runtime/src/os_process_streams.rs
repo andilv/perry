@@ -1,4 +1,6 @@
-use super::process_stream_write::{with_write_bytes, write_stderr, write_stdout};
+use super::process_stream_write::{
+    string_encoding_tag, with_write_bytes, write_stderr, write_stdout,
+};
 use crate::string::StringHeader;
 use std::cell::RefCell;
 
@@ -18,17 +20,11 @@ use std::cell::RefCell;
 /// Pick the trailing callback and schedule it on the next tick (matching Node's
 /// async completion contract). A missing/non-function arg is a no-op.
 fn schedule_write_callback(arg2: f64, arg3: f64) {
-    // `write(chunk, cb)` puts the callback at arg2; `write(chunk, encoding, cb)`
-    // at arg3. Prefer the later slot, falling back to arg2.
-    let cb_ptr = match callable_closure_ptr(arg3) {
-        0 => callable_closure_ptr(arg2),
-        p => p,
-    };
-    if cb_ptr != 0 {
-        // `js_queue_next_tick` takes the raw closure pointer (drained as
-        // `*const ClosureHeader`); no error argument is forwarded, so on the
-        // JS side `cb(err)` sees `err === undefined` and reports success.
-        crate::builtins::js_queue_next_tick(cb_ptr as i64);
+    // `write(chunk, cb)` or `write(chunk, encoding, cb)`.
+    let callable = crate::object::value_is_callable;
+    if let Some(callback) = [arg3, arg2].into_iter().find(|arg| callable(*arg)) {
+        let null = f64::from_bits(crate::value::TAG_NULL);
+        crate::node_stream::queue_write_error_callback(callback, null);
     }
 }
 
@@ -61,6 +57,11 @@ fn singleton_write_fd(this: f64) -> Option<i32> {
     None
 }
 
+/// `value` is `process.stdout` or `process.stderr`.
+pub(crate) fn is_process_output_stream(value: f64) -> bool {
+    singleton_write_fd(value).is_some()
+}
+
 /// The fd a `write` call lands on, from its receiver: a singleton's own fd,
 /// and for any other receiver (a derived stream, a Proxy, `Reflect.apply`
 /// with a foreign `this`) its `fd` property when that is 2, else fd 1. The
@@ -77,20 +78,87 @@ fn write_receiver_fd(this: f64) -> i32 {
         (bits & crate::value::POINTER_MASK) as *const crate::object::ObjectHeader,
         string_key(b"fd"),
     );
-    if fd == 2.0 {
-        2
-    } else {
-        1
+    if fd == 2.0 { 2 } else { 1 }
+}
+
+crate::perry_thread_local! {
+    /// The Buffer tag that `setDefaultEncoding()` gave `process.stdout` and
+    /// `process.stderr`.
+    static STDIO_DEFAULT_ENCODING: [std::cell::Cell<i32>; 2] =
+        const { [std::cell::Cell::new(0), std::cell::Cell::new(0)] };
+}
+
+/// Keep `encoding`, a name `Buffer` knows, when `stream` is a stdio singleton.
+pub(crate) fn set_stdio_default_encoding(stream: f64, encoding: f64) {
+    if let Some(fd) = singleton_write_fd(stream) {
+        let tag = crate::buffer::js_encoding_tag_from_value(encoding);
+        STDIO_DEFAULT_ENCODING.with(|tags| tags[usize::from(fd == 2)].set(tag));
     }
 }
 
-/// Write `chunk` to `fd` (2 is stderr, anything else stdout) and schedule the
-/// optional completion callback, as every stream `write` does.
+/// The default encoding of a `write` receiver that is no singleton itself: that
+/// of the first stream on its prototype chain, whatever its `fd` says. A
+/// constructed `tty.WriteStream` has UTF-8. A Proxy stands for its target, and
+/// no trap runs. `fd` names the stream when the chain holds none.
+fn write_receiver_default(receiver: f64, fd: i32) -> i32 {
+    let mut value = receiver;
+    for _ in 0..32 {
+        if crate::proxy_hooks::proxy_is_proxy(value) != 0 {
+            value = crate::proxy_hooks::proxy_target(value);
+            continue;
+        }
+        if !crate::value::JSValue::from_bits(value.to_bits()).is_pointer() {
+            break;
+        }
+        if let Some(fd) = singleton_write_fd(value) {
+            return stdio_default_encoding(fd);
+        }
+        if crate::tty::is_tty_stream_instance(value, "WriteStream") {
+            return 0;
+        }
+        value = crate::object::js_object_get_prototype_of(value);
+    }
+    stdio_default_encoding(fd)
+}
+
+fn stdio_default_encoding(fd: i32) -> i32 {
+    STDIO_DEFAULT_ENCODING.with(|tags| tags[usize::from(fd == 2)].get())
+}
+
+/// [`write_chunk_in_encoding`] for `process.stdout` and `process.stderr`, with
+/// the default encoding the program gave them.
 pub(crate) fn write_chunk_to_fd(fd: i32, chunk: f64, arg2: f64, arg3: f64) -> f64 {
+    write_chunk_in_encoding(fd, stdio_default_encoding(fd), chunk, arg2, arg3)
+}
+
+/// Write `chunk` to `fd` (2 is stderr, anything else stdout) and schedule the
+/// optional completion callback, as every stream `write` does. `default` is
+/// the Buffer tag a string is read in when the call names no encoding.
+pub(crate) fn write_chunk_in_encoding(
+    fd: i32,
+    default: i32,
+    chunk: f64,
+    arg2: f64,
+    arg3: f64,
+) -> f64 {
+    crate::validators::refuse_key_chunk(chunk);
+    crate::validators::validate_write_encoding(chunk, arg2);
+    if end::is_ending(fd) {
+        let callback = match callable_closure_ptr(arg3) {
+            0 => arg2,
+            _ => arg3,
+        };
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let callback = scope.root_nanbox_f64(callback);
+        let error = crate::node_stream::writable_write_after_end_error();
+        crate::node_stream::queue_write_error_callback(callback.get_nanbox_f64(), error);
+        return f64::from_bits(crate::value::TAG_FALSE);
+    }
+    let encoding = string_encoding_tag(arg2, default);
     if fd == 2 {
-        with_write_bytes(chunk, arg2, write_stderr);
+        with_write_bytes(chunk, encoding, write_stderr);
     } else {
-        with_write_bytes(chunk, arg2, write_stdout);
+        with_write_bytes(chunk, encoding, write_stdout);
     }
     schedule_write_callback(arg2, arg3);
     f64::from_bits(crate::value::TAG_TRUE)
@@ -114,18 +182,12 @@ extern "C" fn process_stream_write_stub(
     }
     // The receiver's `fd` getter is user code that can move the arguments.
     let scope = crate::gc::RuntimeHandleScope::new();
-    let (chunk, arg2, arg3) = (
-        scope.root_nanbox_f64(chunk),
-        scope.root_nanbox_f64(arg2),
-        scope.root_nanbox_f64(arg3),
-    );
-    let fd = write_receiver_fd(this.as_f64());
-    write_chunk_to_fd(
-        fd,
-        chunk.get_nanbox_f64(),
-        arg2.get_nanbox_f64(),
-        arg3.get_nanbox_f64(),
-    )
+    let [receiver, chunk, arg2, arg3] =
+        [this.as_f64(), chunk, arg2, arg3].map(|value| scope.root_nanbox_f64(value));
+    let fd = write_receiver_fd(receiver.get_nanbox_f64());
+    let default = write_receiver_default(receiver.get_nanbox_f64(), fd);
+    let [chunk, arg2, arg3] = [chunk, arg2, arg3].map(|value| value.get_nanbox_f64());
+    write_chunk_in_encoding(fd, default, chunk, arg2, arg3)
 }
 
 /// The shared `write` closure value, stored on the stdio and tty prototypes.
@@ -154,16 +216,18 @@ pub(super) fn process_stdio_prototype_bits() -> u64 {
     }
     let scope = crate::gc::RuntimeHandleScope::new();
     let writable = scope.root_nanbox_f64(crate::node_stream::stream_prototype_value("Writable"));
-    let keys = b"write\0";
+    let keys = b"write\0end\0";
     let proto = scope.root_raw_mut_ptr(crate::realm_decl! { birth crate::object::js_object_alloc_with_shape(
         0x7FFF_FF2A,
-        1,
+        2,
         keys.as_ptr(),
         keys.len() as u32,
-    ); realm { "process.stdio.<prototype>", extends = "node:stream.Writable.prototype", members = { write, attrs = writable | enumerable | configurable; }; } });
+    ); realm { "process.stdio.<prototype>", extends = "node:stream.Writable.prototype", members = { write, attrs = writable | enumerable | configurable; end, attrs = writable | enumerable | configurable; }; } });
     let write = process_stream_write_value();
+    let end = end::process_stream_end_value();
     let proto = proto.with_mut_ptr::<crate::object::ObjectHeader, _>(|p| {
         crate::object::js_object_set_field(p, 0, crate::value::JSValue::from_bits(write.to_bits()));
+        crate::object::js_object_set_field(p, 1, crate::value::JSValue::from_bits(end.to_bits()));
         crate::object::prototype_chain::object_set_static_prototype(
             p as usize,
             writable.get_nanbox_u64(),
@@ -296,6 +360,8 @@ thread_local! {
 
 crate::perry_thread_local! {
     static STDIO_PROTOTYPE: RefCell<usize> = const { RefCell::new(0) };
+    /// `end()` of stdout and of stderr waits for its tick.
+    static STDIO_ENDING: std::cell::Cell<[bool; 2]> = const { std::cell::Cell::new([false; 2]) };
 }
 
 fn string_key(key: &[u8]) -> *mut StringHeader {
@@ -838,7 +904,8 @@ static STDIN_REMOVE_ALL_FN: std::sync::atomic::AtomicPtr<()> =
 
 /// Encoding set via `process.stdin.setEncoding(enc)`. `None` — Node's default —
 /// means `data` chunks arrive as **Buffers**, not strings.
-static STDIN_ENCODING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Otherwise the encoding's buffer tag (`js_encoding_tag_from_value`).
+static STDIN_ENCODING: std::sync::Mutex<Option<i32>> = std::sync::Mutex::new(None);
 
 /// True once `setEncoding` has been called; readline's pump consults this too, so
 /// both stdin delivery paths agree on Buffer-vs-string.
@@ -846,52 +913,51 @@ pub fn stdin_has_encoding() -> bool {
     STDIN_ENCODING.lock().map(|e| e.is_some()).unwrap_or(false)
 }
 
-/// Incremental UTF-8 decode state for `process.stdin`, live once
+/// Incremental decode state for `process.stdin`, live once
 /// `setEncoding` has been called (#9490).
 ///
 /// `process.stdin` is a process-global stream, so one decoder serves both
 /// delivery paths (the runtime's own pump and perry-stdlib's readline pump)
 /// and `read()`. Only one of those is ever active for a given program, and
-/// sharing the state is what lets a code point split across a chunk boundary
+/// sharing the state is what lets a character split across a chunk boundary
 /// survive whichever path picks the halves up.
 static STDIN_DECODER: std::sync::Mutex<crate::utf8_stream_decoder::Utf8StreamDecoder> =
     std::sync::Mutex::new(crate::utf8_stream_decoder::Utf8StreamDecoder::new());
 
 /// Decode raw stdin bytes under the active `setEncoding`, holding back a
-/// trailing incomplete sequence for the next chunk. Returns `None` when the
-/// whole chunk was absorbed into the held partial — Node emits no `'data'`
-/// event for that.
-fn stdin_decode_encoded(chunk: &[u8]) -> Option<String> {
-    let decoded = match STDIN_DECODER.lock() {
-        Ok(mut d) => d.write(chunk),
-        // A poisoned decoder must not silently drop input; fall back to the
-        // one-shot lossy decode, which is correct except across a boundary.
-        Err(_) => String::from_utf8_lossy(chunk).into_owned(),
+/// trailing incomplete group for the next chunk unless this is the `end`.
+/// Returns `None` when there is no text: Node emits no `'data'` event for that.
+fn stdin_decode_encoded(chunk: &[u8], end: bool) -> Option<f64> {
+    use crate::utf8_stream_decoder::Grouping;
+    let encoding = STDIN_ENCODING.lock().ok().and_then(|encoding| *encoding)?;
+    let bytes = match Grouping::of_encoding(encoding) {
+        Some(grouping) => {
+            let mut decoder = STDIN_DECODER
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if end {
+                decoder.take_all(chunk, grouping)
+            } else {
+                decoder.take_complete(chunk, grouping)
+            }
+        }
+        None => chunk.into(),
     };
-    if decoded.is_empty() {
-        None
-    } else {
-        Some(decoded)
+    if bytes.is_empty() {
+        return None;
     }
+    let text = crate::buffer::decode_bytes_to_string(&bytes, encoding)
+        .unwrap_or_else(|error| error.throw());
+    Some(f64::from_bits(
+        crate::value::JSValue::string_ptr(text).bits(),
+    ))
 }
 
-fn string_jsvalue(s: &str) -> f64 {
-    let sh = crate::string::js_string_from_bytes(s.as_ptr(), s.len() as u32);
-    f64::from_bits(crate::value::JSValue::string_ptr(sh).bits())
-}
-
-/// End-of-stream flush: a held incomplete sequence becomes one U+FFFD,
-/// delivered as its own final `'data'` chunk before `'end'` (Node's
+/// End-of-stream flush: the text of a held incomplete group, delivered as its
+/// own final `'data'` chunk before `'end'` (Node's
 /// `StringDecoder.prototype.end`, and how Node's Readable emits it).
 pub fn stdin_encoding_flush_jsvalue() -> Option<f64> {
-    if !stdin_has_encoding() {
-        return None;
-    }
-    let flushed = STDIN_DECODER.lock().ok()?.end(None);
-    if flushed.is_empty() {
-        return None;
-    }
-    Some(string_jsvalue(&flushed))
+    stdin_decode_encoded(&[], true)
 }
 
 /// A `data` chunk as Node delivers it: a Buffer by default, a decoded string
@@ -899,25 +965,12 @@ pub fn stdin_encoding_flush_jsvalue() -> Option<f64> {
 /// the bytes were absorbed into the decoder's held partial.
 pub fn stdin_chunk_jsvalue_opt(chunk: &[u8]) -> Option<f64> {
     if stdin_has_encoding() {
-        return stdin_decode_encoded(chunk).map(|s| string_jsvalue(&s));
+        return stdin_decode_encoded(chunk, false);
     }
-    Some(stdin_chunk_jsvalue(chunk))
-}
-
-/// A `data` chunk as Node delivers it: a Buffer by default, a string once an
-/// encoding is set.
-///
-/// #9490: the encoded arm used to hand the raw bytes to
-/// `js_string_from_bytes`, which validates nothing — it memcpy's them into
-/// the string payload and counts UTF-16 units with a WTF-8-shaped walk. Bytes
-/// 0..255 therefore came out as 158 code units with zero U+FFFD, high bytes
-/// passed through raw, where Node yields 256 units and 128 replacements.
-pub fn stdin_chunk_jsvalue(chunk: &[u8]) -> f64 {
-    if stdin_has_encoding() {
-        let decoded = stdin_decode_encoded(chunk).unwrap_or_default();
-        return string_jsvalue(&decoded);
-    }
-    crate::buffer::bytes::from_slice(crate::buffer::bytes::Brand::Buffer, chunk)
+    Some(crate::buffer::bytes::from_slice(
+        crate::buffer::bytes::Brand::Buffer,
+        chunk,
+    ))
 }
 
 /// `process.stdin.setEncoding(enc)`. Was a no-op stub, which forced every `data`
@@ -932,7 +985,11 @@ extern "C" fn process_stdin_set_encoding(
 ) -> f64 {
     let name = stdin_event_name(encoding).unwrap_or_default();
     if let Ok(mut e) = STDIN_ENCODING.lock() {
-        *e = if name.is_empty() { None } else { Some(name) };
+        *e = (!name.is_empty()).then(|| crate::buffer::js_encoding_tag_from_value(encoding));
+    }
+    // A new encoding starts a new decoder.
+    if let Ok(mut decoder) = STDIN_DECODER.lock() {
+        decoder.reset();
     }
     stdin_this_value()
 }
@@ -987,13 +1044,16 @@ fn stdin_flow_op(slot: &std::sync::atomic::AtomicPtr<()>) -> Option<extern "C" f
     Some(unsafe { std::mem::transmute::<*mut (), extern "C" fn()>(p) })
 }
 
-/// True when readline owns the stdin listener registry (it always does once
-/// perry-stdlib is linked).
-fn stdin_ops_provider() -> Option<(
+/// Add, remove and remove all listeners of an event.
+type StdinOps = (
     extern "C" fn(*const u8, usize, i64, i32),
     extern "C" fn(*const u8, usize, i64),
     extern "C" fn(*const u8, usize, i32),
-)> {
+);
+
+/// True when readline owns the stdin listener registry (it always does once
+/// perry-stdlib is linked).
+fn stdin_ops_provider() -> Option<StdinOps> {
     let on = STDIN_ON_FN.load(std::sync::atomic::Ordering::Acquire);
     let off = STDIN_OFF_FN.load(std::sync::atomic::Ordering::Acquire);
     let remove_all = STDIN_REMOVE_ALL_FN.load(std::sync::atomic::Ordering::Acquire);
@@ -1028,14 +1088,16 @@ pub extern "C" fn js_migrate_stdin_listeners_to_provider() {
             .lock()
             .map(|mut listeners| std::mem::take(&mut *listeners))
             .unwrap_or_default();
-        let callbacks: Vec<_> = listeners
-            .into_iter()
-            .map(|l| {
-                let handle = scope.root_raw_const_ptr(l.cb as *const crate::closure::ClosureHeader);
-                (handle, if l.once { STDIN_LISTENER_ONCE } else { 0 })
-            })
+        let callbacks: crate::gc::RootedSlice<'_> = listeners
+            .iter()
+            .map(|l| scope.root_raw_const_ptr(l.cb as *const crate::closure::ClosureHeader))
             .collect();
-        for (callback, flags) in callbacks {
+        for (callback, listener) in callbacks.iter().zip(&listeners) {
+            let flags = if listener.once {
+                STDIN_LISTENER_ONCE
+            } else {
+                0
+            };
             callback.with_const_ptr::<crate::closure::ClosureHeader, _>(|callback| {
                 on(name.as_ptr(), name.len(), callback as i64, flags)
             });
@@ -1194,7 +1256,7 @@ extern "C" fn process_stdin_remove_listener(
         let stream = scope.root_nanbox_f64(stdin_this_value());
         let event = scope.root_nanbox_f64(event);
         let callback = scope.root_nanbox_f64(callback);
-        let stream_raw = crate::value::js_nanbox_get_pointer(stream.get_nanbox_f64()) as i64;
+        let stream_raw = crate::value::js_nanbox_get_pointer(stream.get_nanbox_f64());
         if stream_raw != 0 {
             let _ = crate::node_stream::js_node_stream_method_remove_listener(
                 stream_raw,
@@ -1262,7 +1324,7 @@ extern "C" fn process_stdin_remove_all_listeners(
     let stream = scope.root_nanbox_f64(stdin_this_value());
     let event = scope.root_nanbox_f64(event);
     let stream_value = stream.get_nanbox_f64();
-    let stream_raw = crate::value::js_nanbox_get_pointer(stream_value) as i64;
+    let stream_raw = crate::value::js_nanbox_get_pointer(stream_value);
     if stream_raw != 0 {
         let _ = crate::node_stream::js_node_stream_method_remove_all_listeners(
             stream_raw,
@@ -1288,7 +1350,7 @@ extern "C" fn process_stdin_listeners(
     let scope = crate::gc::RuntimeHandleScope::new();
     let stream = scope.root_nanbox_f64(stdin_this_value());
     let event = scope.root_nanbox_f64(event);
-    let stream_raw = crate::value::js_nanbox_get_pointer(stream.get_nanbox_f64()) as i64;
+    let stream_raw = crate::value::js_nanbox_get_pointer(stream.get_nanbox_f64());
     if stream_raw != 0 {
         let listeners =
             crate::node_stream::js_node_stream_method_listeners(stream_raw, event.get_nanbox_f64());
@@ -1444,7 +1506,7 @@ fn register_generic_stdin_keypress_listener(event: f64, callback: f64, flags: i3
     let stream = scope.root_nanbox_f64(stdin_this_value());
     let event = scope.root_nanbox_f64(event);
     let callback = scope.root_nanbox_f64(callback);
-    let stream_raw = crate::value::js_nanbox_get_pointer(stream.get_nanbox_f64()) as i64;
+    let stream_raw = crate::value::js_nanbox_get_pointer(stream.get_nanbox_f64());
     if stream_raw == 0 {
         return;
     }
@@ -1511,21 +1573,20 @@ extern "C" fn process_stdin_read(
     if bytes.is_empty() {
         // EOF with an incomplete sequence still held: Node's last `read()`
         // yields the decoder's flush rather than `null` (#9490).
-        if STDIN_EOF_SEEN.load(std::sync::atomic::Ordering::Acquire) {
-            if let Some(flushed) = stdin_encoding_flush_jsvalue() {
-                return flushed;
-            }
+        if STDIN_EOF_SEEN.load(std::sync::atomic::Ordering::Acquire)
+            && let Some(flushed) = stdin_encoding_flush_jsvalue()
+        {
+            return flushed;
         }
         return f64::from_bits(crate::value::TAG_NULL);
     }
-    // #9490: pull mode ("readable" + read()) shares the stream decoder, so a
-    // code point split across two reads is reassembled instead of becoming
-    // two replacement characters.
-    let s = if stdin_has_encoding() {
-        stdin_decode_encoded(&bytes).unwrap_or_default()
-    } else {
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
+    // Pull mode ("readable" + read()) shares the stream decoder, so a
+    // character split across two reads is reassembled.
+    if stdin_has_encoding() {
+        return stdin_decode_encoded(&bytes, false)
+            .unwrap_or(f64::from_bits(crate::value::TAG_NULL));
+    }
+    let s = String::from_utf8_lossy(&bytes).into_owned();
     let sh = crate::string::js_string_from_bytes(s.as_ptr(), s.len() as u32);
     // Nanbox as a STRING value (not a generic object pointer) so JS sees a
     // real string from `read()` — `typeof` / `+` / `!== null` all rely on this.
@@ -1628,6 +1689,14 @@ mod reader_lifecycle_tests;
 mod stdin_on_provider_tests;
 
 #[cfg(test)]
+#[path = "os_process_streams/held_listeners_tests.rs"]
+mod held_listeners_tests;
+
+#[cfg(test)]
+#[path = "os_process_streams/birth_collects_tests.rs"]
+mod birth_collects_tests;
+
+#[cfg(test)]
 #[path = "os_process_streams/write_receiver_tests.rs"]
 mod write_receiver_tests;
 
@@ -1689,24 +1758,21 @@ fn maybe_fire_stdin_end() {
     if has_bytes {
         return;
     }
-    // #9490: a sequence left incomplete at EOF is flushed as one U+FFFD, in
-    // its own final `'data'` event, BEFORE `'end'`.
+    // A group left incomplete at EOF is flushed in its own final `'data'` event, BEFORE `'end'`.
     //
     // Only when a `data` listener exists to receive it: in pull mode the
     // flush belongs to the consumer's last `read()`, and taking it here would
-    // consume the decoder state and drop the replacement character.
+    // consume the decoder state and drop its text.
     let has_data_listener = STDIN_DATA_LISTENERS
         .lock()
         .map(|l| !l.is_empty())
         .unwrap_or(false);
-    if has_data_listener {
-        if let Some(flushed) = stdin_encoding_flush_jsvalue() {
-            let flush_scope = crate::gc::RuntimeHandleScope::new();
-            let flush_handle = flush_scope.root_nanbox_f64(flushed);
-            emit_stdin_listeners(&STDIN_DATA_LISTENERS, |closure, this| {
-                crate::closure::js_closure_call1(closure, this, flush_handle.get_nanbox_f64());
-            });
-        }
+    if has_data_listener && let Some(flushed) = stdin_encoding_flush_jsvalue() {
+        let flush_scope = crate::gc::RuntimeHandleScope::new();
+        let flush_handle = flush_scope.root_nanbox_f64(flushed);
+        emit_stdin_listeners(&STDIN_DATA_LISTENERS, |closure, this| {
+            crate::closure::js_closure_call1(closure, this, flush_handle.get_nanbox_f64());
+        });
     }
     let has_end_listener = STDIN_END_LISTENERS
         .lock()
@@ -1737,20 +1803,17 @@ fn emit_stdin_listeners(
 ) {
     let snapshot = list.lock().map(|l| l.clone()).unwrap_or_default();
     let scope = crate::gc::RuntimeHandleScope::new();
-    let handles: Vec<_> = snapshot
+    let handles: crate::gc::RootedSlice<'_> = snapshot
         .iter()
-        .map(|l| {
-            let handle = scope.root_raw_const_ptr(l.cb as *const crate::closure::ClosureHeader);
-            (handle, l.once)
-        })
+        .map(|l| scope.root_raw_const_ptr(l.cb as *const crate::closure::ClosureHeader))
         .collect();
-    for (handle, once) in handles {
+    for (handle, listener) in handles.iter().zip(&snapshot) {
         // Node calls stream listeners with `this === stream`. Re-read the
         // singleton per listener: the previous listener was user code, so it
         // may have moved (#9445).
         let this = crate::closure::JsThis::from_f64(stdin_this_value());
         handle.with_const_ptr::<crate::closure::ClosureHeader, _>(|closure| {
-            if once {
+            if listener.once {
                 remove_fired_once(list, closure as i64);
             }
             call(closure, this);
@@ -1805,21 +1868,39 @@ pub fn scan_process_stream_singleton_roots_mut(visitor: &mut crate::gc::RuntimeR
     }
 }
 
+/// The stream in `slot`, built by `birth` if there is none yet, and whether
+/// this call built it.
+///
+/// `birth` allocates, so it can collect, and
+/// `scan_process_stream_singleton_roots_mut` borrows the slot: `birth` runs
+/// while the slot is not borrowed.
+fn stream_or_birth(
+    slot: &'static crate::tls_hot::LocalKey<RefCell<usize>>,
+    birth: impl FnOnce() -> *mut crate::object::ObjectHeader,
+) -> (*mut crate::object::ObjectHeader, bool) {
+    let born = slot.with(|slot| *slot.borrow());
+    if born != 0 {
+        return (born as *mut crate::object::ObjectHeader, false);
+    }
+    let built = birth();
+    slot.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        debug_assert_eq!(*slot, 0, "the birth of a stream built the same stream");
+        *slot = built as usize;
+    });
+    (built, true)
+}
+
 /// process.stdin -> stream object whose `.write(...)` is a no-op.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_process_stdin() -> f64 {
     use crate::value::JSValue;
-    let (obj, fresh) = STDIN_STREAM_SINGLETON.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let fresh = *slot == 0;
-        if fresh {
-            *slot = build_stream_object_with_write(
-                Some(crate::fn_info!(#[realm(process.stdin.write, provider = closure_alloc)] export crate::os::process_streams::process_stdin_write_noop_stub, 3)),
-                0.0,
-                f64::from_bits(crate::value::TAG_UNDEFINED),
-            ) as usize;
-        }
-        (*slot as *mut crate::object::ObjectHeader, fresh)
+    let (obj, fresh) = stream_or_birth(&STDIN_STREAM_SINGLETON, || {
+        build_stream_object_with_write(
+            Some(crate::fn_info!(#[realm(process.stdin.write, provider = closure_alloc)] export crate::os::process_streams::process_stdin_write_noop_stub, 3)),
+            0.0,
+            f64::from_bits(crate::value::TAG_UNDEFINED),
+        )
     });
     let value = f64::from_bits(JSValue::pointer(obj as *const u8).bits());
     if !fresh {
@@ -1846,8 +1927,8 @@ pub extern "C" fn js_process_stdin() -> f64 {
 
 /// Write `text()` through a user-replaced `write` of `process.stdout` (`fd`
 /// 1) or `process.stderr` (`fd` 2), as Node's global console does, and
-/// return true; return false, without building the text, while `write` is
-/// not replaced so the caller prints to the fd itself.
+///    return true; return false, without building the text, while `write` is
+///    not replaced so the caller prints to the fd itself.
 ///
 /// `write` counts as replaced when the stream's `write` (own or inherited) is
 /// present and is not the native stub, callable or not: Node's console calls it and
@@ -1940,20 +2021,14 @@ pub(crate) fn write_through_stream_override(fd: u8, text: impl FnOnce() -> Strin
 pub extern "C" fn js_process_stdout() -> f64 {
     use crate::value::JSValue;
     #[cfg(test)]
-    if STDOUT_STREAM_SINGLETON.with(|slot| *slot.borrow() == 0) {
-        if let Some(hook) = BIRTH_TEST_HOOK.with(std::cell::Cell::get) {
-            // Test seam: a collection at the start of the stdout birth.
-            hook();
-        }
+    if STDOUT_STREAM_SINGLETON.with(|slot| *slot.borrow() == 0)
+        && let Some(hook) = BIRTH_TEST_HOOK.with(std::cell::Cell::get)
+    {
+        // Test seam: a collection at the start of the stdout birth.
+        hook();
     }
-    let obj = STDOUT_STREAM_SINGLETON.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if *slot == 0 {
-            *slot =
-                build_stream_object_with_write(None, 1.0, f64::from_bits(crate::value::TAG_TRUE))
-                    as usize;
-        }
-        *slot as *mut crate::object::ObjectHeader
+    let (obj, _) = stream_or_birth(&STDOUT_STREAM_SINGLETON, || {
+        build_stream_object_with_write(None, 1.0, f64::from_bits(crate::value::TAG_TRUE))
     });
     f64::from_bits(JSValue::pointer(obj as *const u8).bits())
 }
@@ -1974,20 +2049,16 @@ pub(crate) fn refresh_tty_stream_sizes() {
 #[unsafe(no_mangle)]
 pub extern "C" fn js_process_stderr() -> f64 {
     use crate::value::JSValue;
-    let obj = STDERR_STREAM_SINGLETON.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if *slot == 0 {
-            *slot =
-                build_stream_object_with_write(None, 2.0, f64::from_bits(crate::value::TAG_TRUE))
-                    as usize;
-        }
-        *slot as *mut crate::object::ObjectHeader
+    let (obj, _) = stream_or_birth(&STDERR_STREAM_SINGLETON, || {
+        build_stream_object_with_write(None, 2.0, f64::from_bits(crate::value::TAG_TRUE))
     });
     f64::from_bits(JSValue::pointer(obj as *const u8).bits())
 }
 
 #[path = "os_process_streams_build.rs"]
 mod build;
+#[path = "os_process_streams_end.rs"]
+pub(crate) mod end;
 use build::build_stream_object_with_write;
 
 #[path = "os_process_streams_unborn.rs"]

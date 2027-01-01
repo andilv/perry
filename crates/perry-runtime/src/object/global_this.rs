@@ -4,7 +4,7 @@ use super::*;
 
 #[path = "global_this_webassembly.rs"]
 mod global_this_webassembly;
-pub(crate) use global_this_webassembly::{install_engine as install_wasm_engine, WasmEngine};
+pub(crate) use global_this_webassembly::{WasmEngine, install_engine as install_wasm_engine};
 pub(crate) use global_this_webassembly::{
     is_registered_wasm_module, webassembly_error_ctor_instanceof, webassembly_value_ctor_instanceof,
 };
@@ -19,7 +19,7 @@ pub(crate) use global_this_webassembly::{
 // Topical sub-modules split out of the original monolithic `global_this.rs`
 // (pure code move; see the per-module re-exports below for the resolving paths).
 
-mod array_error;
+pub(crate) mod array_error;
 mod bigint_promise;
 pub(super) mod builtin_thunks;
 pub(super) mod ctor_thunks;
@@ -83,9 +83,10 @@ pub(crate) mod host_regexp_intrinsics;
 pub(crate) mod host_string_intrinsics;
 pub(crate) use function_intrinsic::ensure_function_intrinsics;
 mod object_intrinsic;
-pub(super) mod phase_rows;
+pub(crate) mod phase_rows;
 mod populate;
 pub(crate) use populate::learn_prototype_lanes;
+pub(crate) mod member_slots;
 mod proto_methods;
 pub(crate) mod proto_room;
 mod typed_array;
@@ -115,6 +116,12 @@ pub(crate) fn function_prototype_intrinsic_of(func: *const u8) -> Option<&'stati
     }
 }
 
+/// Is `func` the body of `Reflect.apply`?
+#[cfg(feature = "dyn-eval")]
+pub(crate) fn is_reflect_apply_code(func: *const u8) -> bool {
+    func == bigint_promise::reflect_apply_thunk as *const u8
+}
+
 #[cfg(test)]
 pub(crate) fn function_prototype_call_thunk_for_test() -> *const crate::closure::JsFunctionInfo {
     crate::fn_info!(native_args array_error::js_function_prototype_call_body, 1; with_flags(crate::closure::FN_BUILTIN))
@@ -139,15 +146,15 @@ pub(crate) use async_generator_state::install_async_generator_requests;
 pub(crate) use async_generator_state::is_async_generator_instance_value;
 pub use async_generator_state::js_async_generator_create;
 pub(crate) use bigint_promise::{
-    bigint_as_n_dispatch, number_parse_float_thunk, number_parse_int_thunk,
-    promise_static_function_spec,
+    bigint_as_n_dispatch, is_promise_static_function, number_parse_float_thunk,
+    number_parse_int_thunk, promise_static_function_spec,
 };
 pub use bigint_promise::{js_bigint_as_int_n_call, js_bigint_as_uint_n_call};
+pub(crate) use builtin_thunks::function_from_value;
 pub use builtin_thunks::js_function_ctor_from_strings;
 pub(crate) use builtin_thunks::{
-    global_this_array_thunk, global_this_error_prepare_stack_trace_thunk,
+    ARRAY_CONSTRUCTOR_INFO, global_this_array_thunk, global_this_error_prepare_stack_trace_thunk,
     global_this_parse_float_thunk, global_this_parse_int_thunk, js_math_round_value,
-    ARRAY_CONSTRUCTOR_INFO,
 };
 pub use ctor_thunks::builtin_constructor_value;
 pub use ctor_thunks::js_webcrypto_illegal_constructor;
@@ -159,6 +166,8 @@ pub(crate) use ctor_thunks::{
 #[cfg(test)]
 pub(crate) use fetch_globals::collect_before_global_this_alloc_for_test;
 pub(crate) use fetch_globals::forget_module_top_this;
+pub(crate) use fetch_globals::is_global_eval;
+pub(crate) use fetch_globals::js_fetch_or_value_super;
 #[cfg(feature = "temporal")]
 pub(crate) use fetch_globals::temporal_subclass_super;
 #[cfg(all(perry_gc_instruments, target_os = "linux", target_arch = "x86_64"))]
@@ -168,12 +177,11 @@ pub(crate) use fetch_globals::{
     global_this_blob_thunk, global_this_builtin_noop_thunk, global_this_file_thunk,
     global_this_headers_thunk, global_this_is_materialized, global_this_request_thunk,
     global_this_response_thunk, is_thread_realm_global, realm_core, realm_family_phase,
-    realm_is_complete,
+    realm_is_complete, thread_realm_global,
 };
 pub use fetch_globals::{
-    js_fetch_or_value_super, js_get_global_binding_object, js_get_global_core, js_get_global_this,
-    js_global_or_console_property_by_name, js_module_top_this, js_realm_complete,
-    js_realm_family_phase, js_request_subclass_init, js_response_subclass_init,
+    js_get_global_binding_object, js_get_global_core, js_get_global_this, js_module_top_this,
+    js_realm_complete, js_realm_family_phase, js_request_subclass_init, js_response_subclass_init,
     perry_realm_complete, perry_realm_core_entry, perry_realm_family_phase,
 };
 #[cfg(test)]
@@ -181,6 +189,7 @@ pub(crate) use generator::append_async_function_root_snapshot;
 #[cfg(test)]
 pub(crate) use generator::ensure_generator_intrinsics;
 pub(crate) use generator::function_kind_prototype_unwritten;
+pub(crate) use generator::refuse_function_kind_constructor;
 pub(crate) use generator::{
     generator_function_constructor_of, generator_function_proto_of,
     generator_function_prototype_of, generator_original_prototype, set_intrinsic_data_prop,
@@ -188,24 +197,27 @@ pub(crate) use generator::{
 };
 pub(crate) use generator::{intrinsic_sync_step_kind, resume_intrinsic_sync_step};
 pub use generator::{js_generator_attach_closure_prototype, js_generator_attach_prototype};
+pub(crate) use generator_state::js_generator_set_slot;
 pub(crate) use generator_state::{
-    fixed_generator_state, install_class_symbol_method, STEP_DONE, STEP_INNER_RESULT,
+    STEP_DONE, STEP_INNER_RESULT, fixed_generator_state, install_class_symbol_method,
 };
 pub(crate) use generator_state::{
     generator_observe_record_prototype, generator_original_prototype_key,
     generator_record_prototype_word, sync_generator_next_owner,
 };
-pub use generator_state::{js_generator_create, js_generator_result, js_generator_set_slot};
+pub use generator_state::{js_generator_create, js_generator_result};
 pub use install_static::js_promise_static_function_value;
 pub(crate) use install_static::{
-    builtin_species_getter_thunk, create_builtin_method, create_builtin_rest_method,
-    install_atomics_namespace_members, install_builtin_constructor_statics,
-    install_builtin_species_accessor, install_constructor_static, install_proto_method,
-    install_proto_method_alias, install_proto_method_rest, install_proto_method_rest_with_captures,
+    ConstructorStatics, builtin_species_getter_thunk, create_builtin_method,
+    create_builtin_rest_method, install_atomics_namespace_members,
+    install_builtin_constructor_statics, install_builtin_species_accessor,
+    install_constructor_static, install_proto_method, install_proto_method_alias,
+    install_proto_method_rest, install_proto_method_rest_with_captures,
     install_proto_method_rest_with_length, subtle_crypto_decapsulate_bits_thunk,
     subtle_crypto_decapsulate_key_thunk, subtle_crypto_encapsulate_bits_thunk,
-    subtle_crypto_encapsulate_key_thunk, ConstructorStatics,
+    subtle_crypto_encapsulate_key_thunk,
 };
+pub(crate) use install_static::{install_map_statics, install_promise_statics};
 #[cfg(feature = "temporal")]
 pub(crate) use math_temporal::install_temporal_namespace;
 #[cfg(feature = "temporal")]
@@ -220,15 +232,16 @@ pub(crate) use object_intrinsic::{
     unborn_object_prototype_lacks_hash,
 };
 pub(crate) use populate::{
-    bind_without_realm_global, birth_lazy_family, birth_unborn_family_of,
-    birth_without_realm_global, default_prepare_stack_trace_func_ptr, is_unborn_lazy_constructor,
-    namespace_without_realm_global, populate_global_this_builtins, populate_realm_core,
-    populate_realm_rest, scan_error_constructor_root_mut, unborn_declared_statics_of, RealmPhases,
-    ERROR_CONSTRUCTOR_PTR,
+    ERROR_CONSTRUCTOR_PTR, RealmPhases, bind_without_realm_global, birth_lazy_family,
+    birth_unborn_family_of, birth_without_realm_global, default_prepare_stack_trace_func_ptr,
+    family_is_unborn, is_unborn_lazy_constructor, namespace_without_realm_global,
+    populate_global_this_builtins, populate_realm_core, populate_realm_rest,
+    scan_error_constructor_root_mut, unborn_declared_statics_of,
 };
 pub(crate) use proto_methods::{
-    install_builtin_well_known_symbol_method, install_builtin_well_known_symbol_value,
-    install_error_prototype_data_properties, populate_builtin_prototype_methods, RESTRICTED_ACCESS,
+    RESTRICTED_ACCESS, install_builtin_well_known_symbol_method,
+    install_builtin_well_known_symbol_value, install_error_prototype_data_properties,
+    install_promise_prototype, populate_builtin_prototype_methods,
 };
 pub(crate) use typed_array::{
     ensure_typed_array_intrinsic, install_function_has_instance_symbol,

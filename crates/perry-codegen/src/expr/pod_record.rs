@@ -1,18 +1,20 @@
+use crate::expr::record_value::AccessRecord;
+use crate::expr::record_value::ValueRecord;
 use anyhow::Result;
 
-use perry_hir::{types::Type, Expr};
+use perry_hir::{Expr, types::Type};
 
-use crate::nanbox::{double_literal, POINTER_MASK_I64, TAG_UNDEFINED_I64};
+use crate::nanbox::{POINTER_MASK_I64, TAG_UNDEFINED_I64, double_literal};
 use crate::native_value::{
-    field_expected_rep, llvm_type_for_native_rep, materialize_js_value, BufferAccessMode,
-    LoweredValue, MaterializationReason, NativeRep, NativeValueState, PodLayoutField,
-    PodLayoutManifest, PodLocal, SemanticKind,
+    BufferAccessMode, LoweredValue, MaterializationReason, NativeRep, NativeValueState,
+    PodLayoutField, PodLayoutManifest, PodLocal, SemanticKind, field_expected_rep,
+    llvm_type_for_native_rep, materialize_js_value,
 };
 use crate::type_analysis::expr_may_return_boxed_value_from_raw_f64_fallback;
-use crate::types::{DOUBLE, F32, I16, I32, I64, I8};
+use crate::types::{DOUBLE, F32, I8, I16, I32, I64};
 
 use super::{
-    emit_root_nanbox_store_on_block, lower_expr, lower_expr_native, nanbox_pointer_inline, FnCtx,
+    FnCtx, emit_root_nanbox_store_on_block, lower_expr, lower_expr_native, nanbox_pointer_inline,
 };
 
 pub(crate) fn copy_pod_local(
@@ -35,11 +37,9 @@ pub(crate) fn copy_pod_local(
     let data_slot = ctx
         .func
         .alloca_entry_bytes_aligned(source.layout.size, source.layout.alignment);
-    let materialized_slot = ctx.func.alloca_entry(DOUBLE);
-    let undef = double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
-    ctx.func
-        .entry_allocas_push_store(DOUBLE, &undef, &materialized_slot);
+    let materialized_slot = new_materialized_slot(ctx);
 
+    sync_assigned_pod_global(ctx, source_id, &source.materialized_slot);
     let current = ctx.block().load(DOUBLE, &source.materialized_slot);
     let current_bits = ctx.block().bitcast_double_to_i64(&current);
     let source_is_native = ctx.block().icmp_eq(I64, &current_bits, TAG_UNDEFINED_I64);
@@ -95,17 +95,19 @@ pub(crate) fn copy_pod_local(
         Some(destination_id),
         "pod_record_value_copy",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        vec![
-            format!("layout_id={}", source.layout.layout_id),
-            format!("source_local={source_id}"),
-            "assignment_semantics=copy".to_string(),
-            "source_representation=native_or_materialized".to_string(),
-        ],
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![
+                format!("layout_id={}", source.layout.layout_id),
+                format!("source_local={source_id}"),
+                "assignment_semantics=copy".to_string(),
+                "source_representation=native_or_materialized".to_string(),
+            ],
+        },
     );
     if let Some(record) = ctx.native_rep_records.last_mut() {
         record.pod_layout = Some(source.layout.clone());
@@ -115,6 +117,32 @@ pub(crate) fn copy_pod_local(
         data_slot,
         materialized_slot,
     }))
+}
+
+/// The slot of the object that a record becomes when it leaves native storage,
+/// `undefined` until then. A declaration in a loop starts each round without one.
+pub(crate) fn new_materialized_slot(ctx: &mut FnCtx<'_>) -> String {
+    let slot = ctx.func.alloca_entry(DOUBLE);
+    let undef = double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
+    ctx.func.entry_allocas_push_store(DOUBLE, &undef, &slot);
+    ctx.block().store(DOUBLE, &undef, &slot);
+    slot
+}
+
+/// A function assigns a module variable through its global, where the record's
+/// object is from the declaration on. The top level takes it from there.
+/// The check allocates only when it throws, so the value stays valid across it.
+pub(crate) fn sync_assigned_pod_global(ctx: &mut FnCtx<'_>, local_id: u32, slot: &str) {
+    if !ctx.reassigned_locals.contains(&local_id) {
+        return;
+    }
+    let Some(global) = ctx.module_globals.get(&local_id).cloned() else {
+        return;
+    };
+    let value = ctx.block().load(DOUBLE, &format!("@{global}"));
+    ctx.block()
+        .call(I64, "js_native_abi_check_pod_object", &[(DOUBLE, &value)]);
+    ctx.block().store(DOUBLE, &value, slot);
 }
 
 fn load_materialized_pod_field_path(
@@ -182,6 +210,9 @@ fn strict_pod_copy_field(ctx: &mut FnCtx<'_>, value: &str, field: &PodLayoutFiel
             "js_native_abi_check_u64",
             &[(DOUBLE, value)],
         )),
+        NativeRep::BigU64 | NativeRep::BigI64 => {
+            super::i32_fast_path::check_bigint64(ctx, field.native_rep.clone(), value)
+        }
         NativeRep::ISize => LoweredValue::isize(ctx.block().call(
             I64,
             "js_native_abi_check_isize",
@@ -235,6 +266,13 @@ pub(crate) fn materialize_pod_local(
 }
 
 pub(crate) fn materialize_pod_value_copy(ctx: &mut FnCtx<'_>, local_id: u32) -> Result<String> {
+    if let Some(slot) = ctx
+        .pod_records
+        .get(&local_id)
+        .map(|p| p.materialized_slot.clone())
+    {
+        sync_assigned_pod_global(ctx, local_id, &slot);
+    }
     let value = materialize_pod_local(ctx, local_id, MaterializationReason::PodMaterialization)?;
     let cloned = ctx
         .block()
@@ -245,13 +283,15 @@ pub(crate) fn materialize_pod_value_copy(ctx: &mut FnCtx<'_>, local_id: u32) -> 
         Some(local_id),
         "pod_record_materialized_value_copy",
         &lowered,
-        None,
-        None,
-        Some(BufferAccessMode::DynamicFallback),
-        Some(MaterializationReason::PodMaterialization),
-        false,
-        false,
-        vec!["value_semantics=copy_at_managed_boundary".to_string()],
+        AccessRecord {
+            bounds_state: None,
+            alias_state: None,
+            access_mode: Some(BufferAccessMode::DynamicFallback),
+            materialization_reason: Some(MaterializationReason::PodMaterialization),
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec!["value_semantics=copy_at_managed_boundary".to_string()],
+        },
     );
     Ok(cloned)
 }
@@ -274,6 +314,7 @@ pub(crate) fn try_lower_pod_field_get(
         return Ok(None);
     };
 
+    sync_assigned_pod_global(ctx, local_id, &local.materialized_slot);
     let current = ctx.block().load(DOUBLE, &local.materialized_slot);
     let current_bits = ctx.block().bitcast_double_to_i64(&current);
     let is_unmaterialized = ctx.block().icmp_eq(I64, &current_bits, TAG_UNDEFINED_I64);
@@ -348,6 +389,7 @@ pub(crate) fn try_lower_pod_field_set(
     };
 
     let value_js = lower_expr(ctx, value)?;
+    sync_assigned_pod_global(ctx, local_id, &local.materialized_slot);
     let current = ctx.block().load(DOUBLE, &local.materialized_slot);
     let current_bits = ctx.block().bitcast_double_to_i64(&current);
     let is_unmaterialized = ctx.block().icmp_eq(I64, &current_bits, TAG_UNDEFINED_I64);
@@ -376,6 +418,13 @@ pub(crate) fn try_lower_pod_field_set(
     ctx.block().br(&merge_label);
 
     ctx.current_block = dynamic_idx;
+    let mut roots = crate::rooting::open_rooted_group(1);
+    let slot = roots.adopt_emitted(
+        ctx,
+        crate::rooting::Repr::Boxed,
+        &value_js,
+        !super::expr_produces_non_pointer_bits_by_construction(ctx, value),
+    );
     let materialized = materialize_pod_parts(
         ctx,
         local_id,
@@ -386,16 +435,19 @@ pub(crate) fn try_lower_pod_field_set(
     );
     let key_handle = interned_key_handle(ctx, property);
     let obj_handle = unbox_object_handle(ctx, &materialized);
+    let live = roots.reread_emitted(ctx, slot);
     ctx.block().call_void(
         "js_object_set_field_by_name",
-        &[(I64, &obj_handle), (I64, &key_handle), (DOUBLE, &value_js)],
+        &[(I64, &obj_handle), (I64, &key_handle), (DOUBLE, &live)],
     );
+    let dynamic = roots.reread_emitted(ctx, slot);
+    roots.release(ctx);
     record_pod_dynamic_fallback(
         ctx,
         "PodRecordFieldSet",
         Some(local_id),
         "pod_record_field_set_dynamic_value",
-        &value_js,
+        &dynamic,
         MaterializationReason::PodDynamicMutation,
         vec![
             format!("layout_id={}", local.layout.layout_id),
@@ -410,16 +462,23 @@ pub(crate) fn try_lower_pod_field_set(
     ctx.current_block = fallback_idx;
     let key_handle = interned_key_handle(ctx, property);
     let obj_handle = unbox_object_handle(ctx, &current);
-    ctx.block().call_void(
-        "js_object_set_field_by_name",
-        &[(I64, &obj_handle), (I64, &key_handle), (DOUBLE, &value_js)],
+    let (_, fallback) = super::helpers::store_keeping_value(
+        ctx,
+        &value_js,
+        !super::expr_produces_non_pointer_bits_by_construction(ctx, value),
+        |ctx| {
+            ctx.block().call_void(
+                "js_object_set_field_by_name",
+                &[(I64, &obj_handle), (I64, &key_handle), (DOUBLE, &value_js)],
+            );
+        },
     );
     record_pod_dynamic_fallback(
         ctx,
         "PodRecordFieldSet",
         Some(local_id),
         "pod_record_field_set_materialized_object",
-        &value_js,
+        &fallback,
         MaterializationReason::PodMaterialization,
         vec![
             format!("layout_id={}", local.layout.layout_id),
@@ -434,29 +493,48 @@ pub(crate) fn try_lower_pod_field_set(
         DOUBLE,
         &[
             (&value_js, &native_end),
-            (&value_js, &dynamic_end),
-            (&value_js, &fallback_end),
+            (&dynamic, &dynamic_end),
+            (&fallback, &fallback_end),
         ],
     )))
 }
 
+/// Assignment copies the value into the record's native storage, like
+/// [`copy_pod_local`]. Every field is read and checked before the first is
+/// written: a getter or a failed check leaves the record as it was.
 pub(crate) fn lower_pod_local_reassignment(
     ctx: &mut FnCtx<'_>,
     local_id: u32,
     value: &Expr,
 ) -> Result<Option<String>> {
-    if !ctx.pod_records.contains_key(&local_id) {
+    let Some(local) = ctx.pod_records.get(&local_id).cloned() else {
         return Ok(None);
-    }
+    };
     let value_js = lower_expr(ctx, value)?;
-    ctx.pod_records.remove(&local_id);
-    if let Some(slot) = ctx.locals.get(&local_id).cloned() {
-        ctx.block().store(DOUBLE, &value_js, &slot);
+    let mut roots = crate::rooting::open_rooted_group(2);
+    let kept = roots.adopt_emitted(ctx, crate::rooting::Repr::Boxed, &value_js, true);
+    let handle = ctx.block().call(
+        I64,
+        "js_native_abi_check_pod_object",
+        &[(DOUBLE, &value_js)],
+    );
+    let object = roots.adopt_emitted(ctx, crate::rooting::Repr::Ptr, &handle, true);
+    let mut fields = Vec::with_capacity(local.layout.fields.len());
+    for field in &local.layout.fields {
+        let handle = roots.reread_emitted(ctx, object);
+        let value = load_materialized_pod_field_path(ctx, &handle, &field.path);
+        fields.push(strict_pod_copy_field(ctx, &value, field));
     }
-    if let Some(global_name) = ctx.module_globals.get(&local_id).cloned() {
-        let global_ref = format!("@{}", global_name);
-        emit_root_nanbox_store_on_block(ctx.block(), &value_js, &global_ref);
+    for (field, native) in local.layout.fields.iter().zip(&fields) {
+        store_pod_field_native(ctx, local_id, &local.data_slot, field, native);
     }
+    let undef = double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
+    ctx.block().store(DOUBLE, &undef, &local.materialized_slot);
+    if ctx.module_globals.contains_key(&local_id) {
+        materialize_pod_local(ctx, local_id, MaterializationReason::PodMaterialization)?;
+    }
+    let value_js = roots.reread_emitted(ctx, kept);
+    roots.release(ctx);
     record_pod_dynamic_fallback(
         ctx,
         "PodRecordLocalSet",
@@ -489,8 +567,12 @@ pub(crate) fn load_pod_field_native(
         NativeRep::F32 => crate::expr::nanbox_inline::canonicalize_lane_f32(ctx.block(), &value),
         _ => value,
     };
+    let semantic = match field.native_rep {
+        NativeRep::BigU64 | NativeRep::BigI64 => SemanticKind::BigInt,
+        _ => SemanticKind::JsNumber,
+    };
     let lowered = LoweredValue {
-        semantic: SemanticKind::JsNumber,
+        semantic,
         rep: field.native_rep.clone(),
         llvm_ty,
         value,
@@ -500,15 +582,17 @@ pub(crate) fn load_pod_field_native(
         Some(local_id),
         consumer,
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        vec![
-            format!("field={}", field.name),
-            format!("offset={}", field.offset),
-        ],
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![
+                format!("field={}", field.name),
+                format!("offset={}", field.offset),
+            ],
+        },
     );
     lowered
 }
@@ -531,15 +615,17 @@ pub(crate) fn store_pod_field_native(
         Some(local_id),
         "pod_record_field_store",
         lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        vec![
-            format!("field={}", field.name),
-            format!("offset={}", field.offset),
-        ],
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![
+                format!("field={}", field.name),
+                format!("offset={}", field.offset),
+            ],
+        },
     );
 }
 
@@ -573,8 +659,11 @@ fn materialize_pod_parts(
     let obj_handle = ctx
         .block()
         .call(I64, "js_object_alloc", &[(I32, "0"), (I32, &field_count)]);
-    let mut nested_objects = std::collections::HashMap::<Vec<String>, String>::new();
-    nested_objects.insert(Vec::new(), obj_handle.clone());
+    // Every parent stays live across later child allocations and field setters.
+    let mut roots = crate::rooting::open_rooted_group(layout.fields.len() + 1);
+    let root = roots.adopt_emitted(ctx, crate::rooting::Repr::Ptr, &obj_handle, true);
+    let mut nested_objects = std::collections::HashMap::new();
+    nested_objects.insert(Vec::<String>::new(), root);
     for field in &layout.fields {
         let mut parent_path = Vec::new();
         for part in field.path.iter().take(field.path.len().saturating_sub(1)) {
@@ -585,10 +674,8 @@ fn materialize_pod_parts(
                     ctx.block()
                         .call(I64, "js_object_alloc", &[(I32, "0"), (I32, &field_count)]);
                 let child_value = nanbox_pointer_inline(ctx.block(), &child);
-                let parent = nested_objects
-                    .get(&parent_path)
-                    .expect("POD materialization parent exists")
-                    .clone();
+                let child = roots.adopt_emitted(ctx, crate::rooting::Repr::Ptr, &child, true);
+                let parent = roots.reread_emitted(ctx, nested_objects[&parent_path]);
                 let key = interned_key_handle(ctx, part);
                 ctx.block().call_void(
                     "js_object_set_field_by_name",
@@ -598,12 +685,7 @@ fn materialize_pod_parts(
             }
             parent_path = child_path;
         }
-        let parent = nested_objects
-            .get(&parent_path)
-            .expect("POD materialization object exists")
-            .clone();
         let property = field.path.last().unwrap_or(&field.name);
-        let key_handle = interned_key_handle(ctx, property);
         let value_js = load_pod_field_as_js(
             ctx,
             local_id,
@@ -612,26 +694,34 @@ fn materialize_pod_parts(
             reason.clone(),
             "pod_record_materialize_field",
         );
+        // Read after the value, which can be a new `bigint`.
+        let key_handle = interned_key_handle(ctx, property);
+        let parent = roots.reread_emitted(ctx, nested_objects[&parent_path]);
         ctx.block().call_void(
             "js_object_set_field_by_name",
             &[(I64, &parent), (I64, &key_handle), (DOUBLE, &value_js)],
         );
     }
+    let obj_handle = roots.reread_emitted(ctx, root);
+    roots.release(ctx);
     let created_value = nanbox_pointer_inline(ctx.block(), &obj_handle);
     ctx.block().store(DOUBLE, &created_value, materialized_slot);
+    super::root_entry_alloca(ctx, materialized_slot);
     let materialized = LoweredValue::js_value(created_value.clone());
     ctx.record_lowered_value_with_access_mode(
         "PodRecordMaterialize",
         Some(local_id),
         "pod_record_materialize_object",
         &materialized,
-        None,
-        None,
-        Some(BufferAccessMode::DynamicFallback),
-        Some(reason),
-        false,
-        false,
-        vec![format!("layout_id={}", layout.layout_id)],
+        AccessRecord {
+            bounds_state: None,
+            alias_state: None,
+            access_mode: Some(BufferAccessMode::DynamicFallback),
+            materialization_reason: Some(reason),
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![format!("layout_id={}", layout.layout_id)],
+        },
     );
     let create_end = ctx.current_block_label();
     ctx.block().br(&merge_label);
@@ -711,6 +801,9 @@ fn coerce_js_double_to_native(
     field: &PodLayoutField,
 ) -> LoweredValue {
     let value = match field.native_rep {
+        NativeRep::BigU64 | NativeRep::BigI64 => {
+            return super::i32_fast_path::check_bigint64(ctx, field.native_rep.clone(), value_js);
+        }
         NativeRep::I8 => ctx.block().fptosi(DOUBLE, value_js, I8),
         NativeRep::I16 => ctx.block().fptosi(DOUBLE, value_js, I16),
         NativeRep::U8 => ctx.block().fptoui(DOUBLE, value_js, I8),
@@ -765,6 +858,8 @@ fn pod_scalar_guard_rep_id(rep: &NativeRep) -> i32 {
         NativeRep::BufferLen => 8,
         NativeRep::HandleId => 9,
         NativeRep::ISize => 14,
+        NativeRep::BigU64 => 15,
+        NativeRep::BigI64 => 16,
         _ => 0,
     }
 }
@@ -807,13 +902,15 @@ fn record_pod_dynamic_fallback(
         local_id,
         consumer,
         &lowered,
-        None,
-        None,
-        Some(BufferAccessMode::DynamicFallback),
-        Some(reason),
-        false,
-        false,
-        notes,
+        AccessRecord {
+            bounds_state: None,
+            alias_state: None,
+            access_mode: Some(BufferAccessMode::DynamicFallback),
+            materialization_reason: Some(reason),
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes,
+        },
     );
     if let Some(record) = ctx.native_rep_records.last_mut() {
         record.native_value_state = NativeValueState::DynamicFallback;

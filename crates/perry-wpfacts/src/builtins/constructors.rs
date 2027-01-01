@@ -5,65 +5,139 @@ use super::*;
 /// `Map`, `WeakMap`, `Set`, or `WeakSet` reads `this.set` / `this.add` on the
 /// subclass instance `origin` and invokes it for each item of `iterable`.
 pub(crate) fn super_collection_adder(m: &mut Model, ns: BuiltinNs, call: CallId, origin: Tok) {
-    let c = m.calls[call as usize].clone();
-    if c.args.is_empty() && c.spread.is_empty() {
+    let Some((_, args)) = adder_operands(m, ns, call) else {
         return;
-    }
-    let src = arg(m, call, 0).unwrap_or_else(|| all_arg_values(m, call));
-    let is_map = matches!(ns, BuiltinNs::Map | BuiltinNs::WeakMap);
-    let vals = iterate(m, call, src);
-    let args = if is_map {
-        let zero = Key::Named(m.atom("0"));
-        let one = Key::Named(m.atom("1"));
-        let k = m.node_l("super-map-key");
-        let v = m.node_l("super-map-val");
-        m.cons(
-            vals,
-            Cons::Load {
-                key: zero,
-                dst: k,
-                region: m.thrown,
-            },
-        );
-        m.cons(
-            vals,
-            Cons::Load {
-                key: one,
-                dst: v,
-                region: m.thrown,
-            },
-        );
-        vec![k, v]
-    } else {
-        vec![vals]
     };
     let recv = m.node_l("super-coll-this");
     m.add_tok(recv, origin);
     let ret = m.node_l("super-coll-adder-ret");
-    let adder_call = m.solver_call(
-        call,
-        CallSite {
-            arg_list: crate::model::ArgList::Complete,
-            ordered_spreads: Vec::new(),
-            first_arg_fixed: false,
-            spread_pos: None,
-            this: ThisArg::Tok(origin),
-            args,
-            spread: vec![],
-            ret,
-            site: c.site,
-            region: c.region,
-            fwd_of: None,
-        },
-    );
-    let adder = Key::Named(m.atom(if is_map { "set" } else { "add" }));
+    let site = adder_site(m, call, ThisArg::Tok(origin), args, ret);
+    let adder_call = m.solver_call(call, site);
+    call_adder(m, ns, recv, adder_call);
+}
+
+/// The same steps of `Reflect.construct(ns, [iterable], newTarget)` with
+/// another new target: the object it made (`made`, its prototype read from
+/// the new target, 10.1.14) is what `set` / `add` is read on and called on.
+/// An iterable that is `undefined` or `null` ends the constructor before the
+/// read (24.1.1.1 step 4).
+pub(crate) fn new_target_collection_adder(
+    m: &mut Model,
+    ns: BuiltinNs,
+    target: Tok,
+    call: CallId,
+    made: NodeId,
+) {
+    let Some((src, args)) = adder_operands(m, ns, call) else {
+        return;
+    };
+    let run = m.call_run(call);
+    let given = m.node_l("new-target-coll-iterable");
+    m.set_native_frame(given, run);
+    m.cons(src, Cons::Objects { dst: given });
     m.cons(
-        recv,
-        Cons::MCall {
-            key: adder,
-            call: adder_call,
+        src,
+        Cons::TypeIs {
+            mask: prim::ALL & !(prim::UNDEF | prim::NULL),
+            unknown: true,
+            dst: given,
         },
     );
+    let recv = m.node_l("new-target-coll-this");
+    m.set_native_frame(recv, run);
+    m.cons(
+        given,
+        Cons::TopIfAny {
+            dst: recv,
+            from: made,
+            reason: None,
+        },
+    );
+    let ret = m.node_l("new-target-coll-adder-ret");
+    m.set_native_frame(ret, run);
+    let site = adder_site(m, call, ThisArg::Node(recv), args, ret);
+    let key = (crate::summary::MK_NEW_TARGET_ADDER, target, 0);
+    if let Some(adder_call) = m.solver_call_keyed(call, key, Some(recv), site) {
+        call_adder(m, ns, recv, adder_call);
+    }
+}
+
+/// Is `ctor` the realm's `URLSearchParams` constructor?
+pub(crate) fn is_search_params_ctor(m: &Model, ctor: Tok) -> bool {
+    matches!(
+        m.toks[ctor as usize],
+        TokKind::BuiltinFn(Native::Member {
+            identity: "URLSearchParams",
+            ..
+        })
+    )
+}
+
+/// Node's `URLSearchParams` constructor compares the `Symbol.iterator` of an
+/// object it is given with the one of the object it fills, in `made` (the
+/// instance under construction, or what `Reflect.construct` makes): a getter
+/// a subclass defines runs, and nothing else is done with the value.
+pub(crate) fn search_params_own_iterator(m: &mut Model, call: CallId, made: NodeId) {
+    let c = &m.calls[call as usize];
+    if !c.args.is_empty() || !c.spread.is_empty() {
+        string_methods::read_only(m, made, WK_ITERATOR);
+    }
+}
+
+/// The iterable of a collection constructor's `call` and what the adder gets
+/// for each item (24.1.1.2 AddEntriesFromIterable step 3.e-h: an entry's "0"
+/// and "1"; 24.2.1.1 step 8.d: the item). `None`: no argument, no adder.
+fn adder_operands(m: &mut Model, ns: BuiltinNs, call: CallId) -> Option<(NodeId, Vec<NodeId>)> {
+    let c = &m.calls[call as usize];
+    if c.args.is_empty() && c.spread.is_empty() {
+        return None;
+    }
+    let src = arg(m, call, 0).unwrap_or_else(|| all_arg_values(m, call));
+    let vals = iterate(m, call, src);
+    if !matches!(ns, BuiltinNs::Map | BuiltinNs::WeakMap) {
+        return Some((src, vec![vals]));
+    }
+    let args = [("0", "coll-adder-key"), ("1", "coll-adder-val")].map(|(key, what)| {
+        let key = Key::Named(m.atom(key));
+        let dst = m.node_l(what);
+        m.set_native_frame(dst, m.call_run(call));
+        m.cons(
+            vals,
+            Cons::Load {
+                key,
+                dst,
+                region: m.thrown,
+            },
+        );
+        dst
+    });
+    Some((src, args.to_vec()))
+}
+
+fn adder_site(m: &Model, call: CallId, this: ThisArg, args: Vec<NodeId>, ret: NodeId) -> CallSite {
+    let c = &m.calls[call as usize];
+    CallSite {
+        arg_list: crate::model::ArgList::Complete,
+        ordered_spreads: Vec::new(),
+        first_arg_fixed: false,
+        spread_pos: None,
+        this,
+        args,
+        spread: vec![],
+        ret,
+        site: c.site,
+        // What the adder throws, the constructor throws (after closing the
+        // iterator, `iterate`).
+        region: c.region,
+        fwd_of: None,
+        own_to: None,
+    }
+}
+
+fn call_adder(m: &mut Model, ns: BuiltinNs, recv: NodeId, call: CallId) {
+    let is_map = matches!(ns, BuiltinNs::Map | BuiltinNs::WeakMap);
+    let key = Key::Named(m.atom(if is_map { "set" } else { "add" }));
+    m.cons(recv, Cons::MCall { key, call });
 }
 
 pub fn new_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
@@ -104,6 +178,7 @@ pub fn new_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
             site: c.site,
             region: c.region,
             fwd_of: None,
+            own_to: None,
         });
         m.why_mint(c2, None, u32::MAX);
         return new_builtin_ns(m, ns, c2);
@@ -189,7 +264,6 @@ pub fn new_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
                 m.add_tok(rn, res);
                 let jn = m.node_l("rejecter");
                 m.add_tok(jn, rej);
-                let ret = m.node_l("executor-ret");
                 let call2 = m.calls.len() as CallId;
                 let _call2 = m.chain_call(
                     call,
@@ -203,10 +277,12 @@ pub fn new_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
                         this: ThisArg::Undef,
                         args: vec![rn, jn],
                         spread: vec![],
-                        ret,
+                        // 27.2.3.1 step 9: only a throw of it is read.
+                        ret: crate::model::NO_NODE,
                         site: call2,
                         region: pr,
                         fwd_of: None,
+                        own_to: None,
                     },
                     move |m, tg, call2| m.cons(tg, Cons::Call { call: call2 }),
                 );
@@ -376,15 +452,15 @@ pub fn new_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
                 true => site_tmpl(m, call, what),
                 false => site_view(m, call, what),
             };
-            if ns == BuiltinNs::DataView {
-                if let TokKind::Obj(tm, _) = m.toks[o as usize] {
-                    crate::dv_watch::born(m, call, tm);
-                }
+            if ns == BuiltinNs::DataView
+                && let TokKind::Obj(tm, _) = m.toks[o as usize]
+            {
+                crate::dv_watch::born(m, call, tm);
             }
-            if let BuiltinNs::TypedArrayKind(name) = ns {
-                if let TokKind::Obj(tm, _) = m.toks[o as usize] {
-                    crate::ta_slice::site_kind(m, tm, name);
-                }
+            if let BuiltinNs::TypedArrayKind(name) = ns
+                && let TokKind::Obj(tm, _) = m.toks[o as usize]
+            {
+                crate::ta_slice::site_kind(m, tm, name);
             }
             // A view's buffer: an ArrayBuffer argument (23.2.5.1.3
             // InitializeTypedArrayFromArrayBuffer, 25.3.2.1 DataView), else
@@ -451,14 +527,10 @@ pub fn new_builtin_ns(m: &mut Model, ns: BuiltinNs, call: CallId) {
         // so `new Number(x)` and `new C(x)` with C = Number are one model.
         BuiltinNs::Number | BuiltinNs::String | BuiltinNs::Boolean => {
             let c = m.calls[call as usize].clone();
-            if ns != BuiltinNs::Boolean {
-                if let Some(&a) = c.arg(0) {
-                    string_methods::to_prim(
-                        m,
-                        a,
-                        "primitive wrapper constructor ToNumeric/ToString",
-                    );
-                }
+            if ns != BuiltinNs::Boolean
+                && let Some(&a) = c.arg(0)
+            {
+                string_methods::to_prim(m, a, "primitive wrapper constructor ToNumeric/ToString");
             }
             // The wrapper records its kind (its realm prototype and slot).
             let what = match ns {
@@ -597,18 +669,14 @@ pub(crate) fn construct_realm(m: &mut Model, name: &str, call: CallId, by_name: 
         // to the body of node:async_hooks' constructor (perry-codegen
         // lower_call/builtin.rs: `js_async_local_storage_new`): what its
         // declaration says.
-        "AsyncLocalStorage"
-            if !m.unit_mode && super::effects::declared_construct(ALS).is_some() =>
-        {
+        "AsyncLocalStorage" if super::effects::declared_construct(ALS).is_some() => {
             let e = super::effects::declared_construct(ALS).expect("guarded");
             super::effects::run_construct(m, e, call);
         }
         // The same for `new AsyncResource(type, opts)` and the fold of
         // `new async_hooks.AsyncResource(..)` (perry-codegen
         // lower_call/builtin.rs: `js_async_resource_new(type, opts)`).
-        "AsyncResource"
-            if !m.unit_mode && super::effects::declared_construct(ASYNC_RESOURCE).is_some() =>
-        {
+        "AsyncResource" if super::effects::declared_construct(ASYNC_RESOURCE).is_some() => {
             let e = super::effects::declared_construct(ASYNC_RESOURCE).expect("guarded");
             super::effects::run_construct(m, e, call);
         }
@@ -618,8 +686,8 @@ pub(crate) fn construct_realm(m: &mut Model, name: &str, call: CallId, by_name: 
             // later in the solve: the replay) is the unknown constructor
             // again; a delete only makes the binding absent, whose `new`
             // throws the realm's ReferenceError (`native_value_written`).
-            Some(e) if !m.unit_mode && !by_name => super::effects::run_construct(m, e, call),
-            Some(e) if !m.unit_mode => {
+            Some(e) if !by_name => super::effects::run_construct(m, e, call),
+            Some(e) => {
                 let g = m.tok(TokKind::Builtin(BuiltinNs::GlobalThis));
                 let a = m.atom(name);
                 if super::native_protocol::native_value_written(m, g, a) {

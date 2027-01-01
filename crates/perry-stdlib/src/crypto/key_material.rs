@@ -13,6 +13,10 @@ pub(super) const TOO_LARGE_FOR_KEY: KeyRefusal = (
     "error:0200006E:rsa routines::data too large for key size",
     "ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE",
 );
+pub(super) const CONTEXT_UNSUPPORTED: KeyRefusal = (
+    "Context parameter is unsupported",
+    "ERR_CRYPTO_OPERATION_FAILED",
+);
 const DIGEST_TOO_BIG: KeyRefusal = (
     "error:02000070:rsa routines::digest too big for rsa key",
     "ERR_OSSL_RSA_DIGEST_TOO_BIG_FOR_RSA_KEY",
@@ -61,10 +65,13 @@ impl PrivateKeyMaterial {
 
     /// The private key of a key argument. As
     /// [`crypto_key_input_to_private_pem`], it can run getters and throw, and
-    /// it throws for a value that holds no private key.
+    /// it throws for a value that holds no private key that Perry can use.
     pub(super) unsafe fn from_argument(value: f64, arg: KeyArg) -> Self {
-        let key = Self::parse(&crypto_key_input_to_private_pem(value, arg));
-        key.unwrap_or_else(|| throw_key_refusal(UNSUPPORTED_KEY))
+        let key = {
+            let pem = crypto_key_input_to_private_pem(value, arg);
+            Self::parse(&pem).ok_or_else(|| key_refusal(&pem))
+        };
+        key.unwrap_or_else(|refusal| throw_key_refusal(refusal))
     }
 
     pub(super) fn asym_type(&self) -> u8 {
@@ -74,6 +81,15 @@ impl PrivateKeyMaterial {
             Self::Ed25519(_) => 3,
             Self::X25519(_) => 4,
             Self::Pq(algorithm, _) => algorithm.asym_type(),
+        }
+    }
+
+    /// Whether the key signs with a context string.
+    pub(super) fn takes_context(&self) -> bool {
+        match self {
+            Self::Ed25519(_) => true,
+            Self::Pq(algorithm, _) => algorithm.is_signature(),
+            _ => false,
         }
     }
 
@@ -98,7 +114,8 @@ impl PrivateKeyMaterial {
                 .sign(alg, data, options.ieee_p1363)
                 .ok_or(UNSUPPORTED_OPERATION),
             Self::Rsa(key) if options.rsa_pss => {
-                sign_rsa_pss_data(alg, key, data, options.salt_len(alg)).ok_or(TOO_LARGE_FOR_KEY)
+                let salt_len = options.signed_salt_len(alg, &key)?;
+                sign_rsa_pss_data(alg, key, data, salt_len).ok_or(TOO_LARGE_FOR_KEY)
             }
             Self::Rsa(key) => sign_rsa_data(alg, key, data).ok_or(DIGEST_TOO_BIG),
             key => Err(no_prehash(key.signs())),
@@ -124,7 +141,16 @@ impl PublicKeyMaterial {
     /// [`PrivateKeyMaterial::from_argument`] for the public key, which a
     /// private one also names.
     pub(super) unsafe fn from_argument(value: f64, arg: KeyArg) -> Self {
-        let key = Self::parse(&crypto_key_input_to_public_pem(value, arg));
+        Self::from_argument_after(value, arg, || ())
+    }
+
+    /// [`Self::from_argument`] with the `check` of [`key_input_pem_after`].
+    pub(super) unsafe fn from_argument_after(
+        value: f64,
+        arg: KeyArg,
+        check: impl FnOnce(),
+    ) -> Self {
+        let key = Self::parse(&crypto_key_input_to_public_pem_after(value, arg, check));
         key.unwrap_or_else(|| throw_key_refusal(UNSUPPORTED_KEY))
     }
 
@@ -135,6 +161,15 @@ impl PublicKeyMaterial {
             Self::Ed25519(_) => 3,
             Self::X25519(_) => 4,
             Self::Pq(algorithm, _) => algorithm.asym_type(),
+        }
+    }
+
+    /// Whether the key signs with a context string.
+    pub(super) fn takes_context(&self) -> bool {
+        match self {
+            Self::Ed25519(_) => true,
+            Self::Pq(algorithm, _) => algorithm.is_signature(),
+            _ => false,
         }
     }
 
@@ -157,13 +192,18 @@ impl PublicKeyMaterial {
     ) -> Result<bool, KeyRefusal> {
         match self {
             Self::Ec(key) => Ok(key.verify(alg, data, signature, options.ieee_p1363)),
-            Self::Rsa(key) if options.rsa_pss => Ok(RsaPssSignature::from_bytes_with_max_len(
-                signature,
-                RSA_MAX_SIGNATURE_LEN,
-            )
-            .is_ok_and(|signature| {
-                verify_rsa_pss_data(alg, key, data, &signature, options.salt_len(alg))
-            })),
+            Self::Rsa(key) if options.rsa_pss => {
+                let salt_len = options.verified_salt_len(alg, &key)?;
+                if salt_len > longest_salt(alg, &key) {
+                    return Ok(false);
+                }
+                Ok(
+                    RsaPssSignature::from_bytes_with_max_len(signature, RSA_MAX_SIGNATURE_LEN)
+                        .is_ok_and(|signature| {
+                            verify_rsa_pss_data(alg, key, data, &signature, salt_len)
+                        }),
+                )
+            }
             Self::Rsa(key) => Ok(RsaPkcs1v15Signature::from_bytes_with_max_len(
                 signature,
                 RSA_MAX_SIGNATURE_LEN,

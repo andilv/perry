@@ -14,7 +14,7 @@
 //!   only an IR census catches the regression: the class fast path would just
 //!   get slower.
 
-use crate::{compile_module, CompileOptions, ImportedClass};
+use crate::{CompileOptions, ImportedClass, compile_module};
 use perry_hir::types::Type;
 use perry_hir::{Expr, Module, Stmt};
 
@@ -49,6 +49,7 @@ fn imported_class(name: &str, class_id: u32) -> ImportedClass {
         source_prefix: "lib_ts".to_string(),
         constructor_param_count: 0,
         constructor_has_synthetic_arguments: false,
+        constructor_reads_new_target: true,
         has_own_constructor: true,
         constructor_has_rest: false,
         has_instance_fields: false,
@@ -71,7 +72,9 @@ fn imported_class(name: &str, class_id: u32) -> ImportedClass {
         getter_return_types: Vec::new(),
         setter_names: Vec::new(),
         parent_name: None,
+        parent_is_global: false,
         field_names: Vec::new(),
+        unlisted_fields: Vec::new(),
         field_types: Vec::new(),
         source_class_id: Some(class_id),
         return_shape_imports: Vec::new(),

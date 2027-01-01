@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 
 use crate::OutputFormat;
 
-use super::resolve::resolve_import_with_context;
 use super::CompilationContext;
+use super::resolve::resolve_import_with_context;
 
 /// Issue #753: reachability classification for eager vs deferred init.
 /// Modules reachable from the entry through any static-import or
@@ -85,13 +85,12 @@ pub(super) fn classify_eager_modules(ctx: &mut CompilationContext, entry_path: &
                 }
             }
             for src in reexport_sources {
-                if let Some((resolved_path, _)) = resolve_import_with_context(&src, path, ctx) {
-                    if ctx.native_modules.contains_key(&resolved_path)
-                        && !eager.contains(&resolved_path)
-                    {
-                        eager.insert(resolved_path);
-                        changed = true;
-                    }
+                if let Some((resolved_path, _)) = resolve_import_with_context(&src, path, ctx)
+                    && ctx.native_modules.contains_key(&resolved_path)
+                    && !eager.contains(&resolved_path)
+                {
+                    eager.insert(resolved_path);
+                    changed = true;
                 }
             }
         }
@@ -177,18 +176,85 @@ fn program_cjs_support(ctx: &CompilationContext) -> Option<PathBuf> {
         .filter(|path| ctx.native_modules.contains_key(path))
 }
 
+/// `keys` (CommonJS cache keys) in the order a run loads their modules: a
+/// preorder of the import graph from `entry` in source order, then the
+/// modules it does not reach, as given. A module publishes its record before
+/// its body requires anything, so loads in this order fill the cache's
+/// declared keys front to back; a fill behind a later present key costs time
+/// linear in the keys after it.
+pub(super) fn cjs_load_order(
+    ctx: &CompilationContext,
+    entry: &Path,
+    keys: &[String],
+) -> Vec<String> {
+    let mut unplaced: HashSet<&str> = keys.iter().map(String::as_str).collect();
+    let mut order = Vec::with_capacity(keys.len());
+    let mut seen = HashSet::new();
+    let mut stack = vec![entry.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Some(module) = ctx.native_modules.get(&path) else {
+            continue;
+        };
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let key = perry_hir::source_remap::baked_path_of(&path);
+        if unplaced.remove(&*key) {
+            order.push(key.into_owned());
+        }
+        // A require edge is `is_deferred_require`, so it counts here.
+        let mut edges: Vec<(PathBuf, &str, bool)> = module
+            .imports
+            .iter()
+            .filter(|i| !i.is_dynamic && !i.type_only && !i.runtime_erased)
+            .filter_map(|i| {
+                let target = PathBuf::from(i.resolved_path.as_ref()?);
+                Some((target, i.source.as_str(), i.is_deferred))
+            })
+            .collect();
+        for export in &module.exports {
+            let source = match export {
+                perry_hir::Export::ExportAll { source }
+                | perry_hir::Export::ReExport { source, .. }
+                | perry_hir::Export::NamespaceReExport { source, .. } => source,
+                perry_hir::Export::Named { .. } => continue,
+            };
+            if let Some((target, _)) = resolve_import_with_context(source, &path, ctx) {
+                edges.push((target, source, false));
+            }
+        }
+        let edges = esm_request_order(edges, &module.requested_modules);
+        stack.extend(edges.into_iter().rev().map(|(target, _)| target));
+    }
+    order.extend(
+        keys.iter()
+            .filter(|k| unplaced.contains(k.as_str()))
+            .cloned(),
+    );
+    order
+}
+
 /// Order a module's dependency edges the way ESM evaluation visits them:
 /// by the module's [[RequestedModules]] (source order across imports and
 /// re-exports). Edges no source declaration requested (synthesized
 /// requires, …) keep their relative order after the requested ones.
-fn esm_request_order(mut edges: Vec<(PathBuf, &str)>, requested: &[String]) -> Vec<PathBuf> {
-    edges.sort_by_key(|(_, spec)| {
+///
+/// An edge is its target, the specifier that requested it and whether that was
+/// an `import defer`; the answer keeps the target and the phase.
+fn esm_request_order(
+    mut edges: Vec<(PathBuf, &str, bool)>,
+    requested: &[perry_hir::ModuleRequest],
+) -> Vec<(PathBuf, bool)> {
+    edges.sort_by_key(|(_, spec, deferred)| {
         requested
             .iter()
-            .position(|r| r == spec)
+            .position(|r| r.specifier == *spec && r.deferred == *deferred)
             .unwrap_or(requested.len())
     });
-    edges.into_iter().map(|(path, _)| path).collect()
+    edges
+        .into_iter()
+        .map(|(path, _, deferred)| (path, deferred))
+        .collect()
 }
 
 /// Collect non-entry module names for init function calls.
@@ -214,8 +280,8 @@ pub(super) fn topo_sort_non_entry_modules(
         path_to_name.insert(path.clone(), hir_module.name.clone());
         name_to_path.insert(hir_module.name.clone(), path.clone());
 
-        // (dependency, the specifier that requested it)
-        let mut module_deps: Vec<(PathBuf, &str)> = Vec::new();
+        // (dependency, the specifier that requested it, never `import defer`)
+        let mut module_deps: Vec<(PathBuf, &str, bool)> = Vec::new();
         for import in &hir_module.imports {
             // Issue #680: skip whole-decl type-only imports
             // (`import type * as X`, `import type { Foo } from "..."`).
@@ -249,7 +315,7 @@ pub(super) fn topo_sort_non_entry_modules(
             if let Some(ref resolved) = import.resolved_path {
                 let resolved_path = PathBuf::from(resolved);
                 if resolved_path != *entry_path && ctx.native_modules.contains_key(&resolved_path) {
-                    module_deps.push((resolved_path, import.source.as_str()));
+                    module_deps.push((resolved_path, import.source.as_str(), false));
                 }
             }
         }
@@ -266,19 +332,20 @@ pub(super) fn topo_sort_non_entry_modules(
                 perry_hir::Export::NamespaceReExport { source, .. } => Some(source),
                 perry_hir::Export::Named { .. } => None,
             };
-            if let Some(src) = source {
-                if let Some((resolved_path, _)) = resolve_import_with_context(src, path, ctx) {
-                    if resolved_path != *entry_path
-                        && ctx.native_modules.contains_key(&resolved_path)
-                    {
-                        module_deps.push((resolved_path, src.as_str()));
-                    }
-                }
+            if let Some(src) = source
+                && let Some((resolved_path, _)) = resolve_import_with_context(src, path, ctx)
+                && resolved_path != *entry_path
+                && ctx.native_modules.contains_key(&resolved_path)
+            {
+                module_deps.push((resolved_path, src.as_str(), false));
             }
         }
         deps.insert(
             path.clone(),
-            esm_request_order(module_deps, &hir_module.requested_modules),
+            esm_request_order(module_deps, &hir_module.requested_modules)
+                .into_iter()
+                .map(|(target, _)| target)
+                .collect(),
         );
     }
 
@@ -391,7 +458,7 @@ pub(super) fn topo_sort_non_entry_modules(
         );
     }
 
-    if matches!(format, OutputFormat::Text) && verbose > 0 {
+    if matches!(format, OutputFormat::Text) && verbose > 0 && !sorted.is_empty() {
         eprintln!("\nModule init order ({} modules):", sorted.len());
         for (i, name) in sorted.iter().enumerate() {
             eprintln!("  [{}] {}", i, name);
@@ -414,23 +481,58 @@ mod esm_request_order_tests {
         // (line 78). Edges follow source order: visiting imports first would make
         // performance.ts read `timestamp` before performanceCore.ts initialized it.
         let edges = vec![
-            (PathBuf::from("/p/ts.performance.ts"), "./ts.performance.js"),
-            (PathBuf::from("/p/synthetic.ts"), "./synthetic.js"),
+            (
+                PathBuf::from("/p/ts.performance.ts"),
+                "./ts.performance.js",
+                false,
+            ),
+            (PathBuf::from("/p/synthetic.ts"), "./synthetic.js", false),
             (
                 PathBuf::from("/p/performanceCore.ts"),
                 "../performanceCore.js",
+                false,
             ),
         ];
-        let requested = vec![
-            "../performanceCore.js".to_string(),
-            "./ts.performance.js".to_string(),
+        let requested = [
+            request("../performanceCore.js", false),
+            request("./ts.performance.js", false),
         ];
         assert_eq!(
             esm_request_order(edges, &requested),
             vec![
-                PathBuf::from("/p/performanceCore.ts"),
-                PathBuf::from("/p/ts.performance.ts"),
-                PathBuf::from("/p/synthetic.ts"),
+                (PathBuf::from("/p/performanceCore.ts"), false),
+                (PathBuf::from("/p/ts.performance.ts"), false),
+                (PathBuf::from("/p/synthetic.ts"), false),
+            ]
+        );
+    }
+
+    fn request(specifier: &str, deferred: bool) -> perry_hir::ModuleRequest {
+        perry_hir::ModuleRequest {
+            specifier: specifier.to_string(),
+            deferred,
+        }
+    }
+
+    #[test]
+    fn a_module_requested_in_both_phases_keeps_both_places() {
+        // `import defer * as a from "./a"; import "./b"; import "./a";`
+        let edges = vec![
+            (PathBuf::from("/p/a.ts"), "./a", false),
+            (PathBuf::from("/p/a.ts"), "./a", true),
+            (PathBuf::from("/p/b.ts"), "./b", false),
+        ];
+        let requested = [
+            request("./a", true),
+            request("./b", false),
+            request("./a", false),
+        ];
+        assert_eq!(
+            esm_request_order(edges, &requested),
+            vec![
+                (PathBuf::from("/p/a.ts"), true),
+                (PathBuf::from("/p/b.ts"), false),
+                (PathBuf::from("/p/a.ts"), false),
             ]
         );
     }
@@ -490,17 +592,17 @@ pub(super) fn direct_requested_module_dependencies(
 
 /// Runtime static edges in [[RequestedModules]] order, including SCC back-edges.
 pub(super) fn static_requested_paths(ctx: &CompilationContext, path: &Path) -> Vec<PathBuf> {
-    requested_paths(ctx, path, true)
+    let mut seen = HashSet::new();
+    static_requests(ctx, path)
+        .into_iter()
+        .map(|(target, _)| target)
+        .filter(|target| seen.insert(target.clone()))
+        .collect()
 }
 
-/// Evaluation edges only: a `defer` request keeps its target out of this
-/// module's evaluation list, so an asynchronous scheduler never runs a
-/// deferred provider before the importer's body. Readiness still walks it.
-pub(super) fn static_evaluation_paths(ctx: &CompilationContext, path: &Path) -> Vec<PathBuf> {
-    requested_paths(ctx, path, false)
-}
-
-fn requested_paths(ctx: &CompilationContext, path: &Path, include_deferred: bool) -> Vec<PathBuf> {
+/// The module's requests in source order: each target once in each phase it is
+/// requested in, `true` for `import defer`.
+pub(super) fn static_requests(ctx: &CompilationContext, path: &Path) -> Vec<(PathBuf, bool)> {
     let Some(module) = ctx.native_modules.get(path) else {
         return Vec::new();
     };
@@ -513,11 +615,9 @@ fn requested_paths(ctx: &CompilationContext, path: &Path, include_deferred: bool
         {
             continue;
         }
-        if import.is_deferred && !include_deferred {
-            continue;
-        }
         if let Some(target) = &import.resolved_path {
-            edges.push((PathBuf::from(target), import.source.as_str()));
+            let source = import.source.as_str();
+            edges.push((PathBuf::from(target), source, import.is_deferred));
         }
     }
     for export in &module.exports {
@@ -528,28 +628,43 @@ fn requested_paths(ctx: &CompilationContext, path: &Path, include_deferred: bool
             perry_hir::Export::Named { .. } => continue,
         };
         if let Some((target, _)) = resolve_import_with_context(source, path, ctx) {
-            edges.push((target, source));
+            edges.push((target, source, false));
         }
     }
     let mut ordered = esm_request_order(edges, &module.requested_modules);
     let mut seen = HashSet::new();
-    ordered.retain(|p| ctx.native_modules.contains_key(p) && seen.insert(p.clone()));
+    ordered.retain(|request| {
+        ctx.native_modules.contains_key(&request.0) && seen.insert(request.clone())
+    });
     ordered
 }
 
-/// Require rejects the graph by its executable static edges, never annotations.
-pub(super) fn graph_has_tla(ctx: &CompilationContext, path: &Path) -> bool {
-    fn visit(ctx: &CompilationContext, path: &Path, seen: &mut HashSet<PathBuf>) -> bool {
-        if !seen.insert(path.to_owned()) {
-            return false;
-        }
-        let Some(module) = ctx.native_modules.get(path) else {
-            return false;
-        };
-        module.has_top_level_await
-            || static_requested_paths(ctx, path)
-                .iter()
-                .any(|dep| visit(ctx, dep, seen))
+/// The modules whose static requests lead to a module with top-level await,
+/// those modules included; empty exactly when the program has none. Require
+/// rejects such a graph by its executable static edges, never annotations.
+pub(super) fn modules_reaching_tla(ctx: &CompilationContext) -> HashSet<PathBuf> {
+    let modules = ctx.native_modules.iter();
+    let awaiting = modules.filter(|(_, module)| module.has_top_level_await);
+    let mut pending: Vec<PathBuf> = awaiting.map(|(path, _)| path.clone()).collect();
+    if pending.is_empty() {
+        return HashSet::new();
     }
-    visit(ctx, path, &mut HashSet::new())
+    let mut requested_by: HashMap<PathBuf, Vec<&PathBuf>> = HashMap::new();
+    for path in ctx.native_modules.keys() {
+        for target in static_requested_paths(ctx, path) {
+            requested_by.entry(target).or_default().push(path);
+        }
+    }
+    let mut reaching = HashSet::new();
+    while let Some(path) = pending.pop() {
+        // Taken out, so a cycle ends.
+        let importers = requested_by.remove(&path).unwrap_or_default();
+        pending.extend(importers.into_iter().cloned());
+        reaching.insert(path);
+    }
+    reaching
 }
+
+#[cfg(test)]
+#[path = "init_order_tests.rs"]
+mod tests;

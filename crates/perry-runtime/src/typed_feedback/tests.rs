@@ -1,5 +1,10 @@
+use super::guards::{
+    js_closure_exact_func_guard, js_typed_feedback_class_field_get_guard,
+    js_typed_feedback_closure_direct_call_guard, js_typed_feedback_method_direct_call_guard,
+};
 use super::*;
 use crate::codegen_abi::LayoutWord;
+use crate::object::shapes::LayoutFacts;
 
 // Keep the two direct-call fixtures distinguishable under MSVC's identical
 // COMDAT folding: their different Rust signatures otherwise lower to the same
@@ -98,7 +103,7 @@ fn class_instance(
 /// Restamp `obj` with its shape's sibling whose only non-`Any` lane is an
 /// `F64` lane at `slot` (the slot must hold a Number), and return that id.
 fn stamp_f64_lane(obj: *mut crate::object::ObjectHeader, slot: u32) -> u32 {
-    use crate::object::field_rep::{with_slot_rep, REP_ANY, REP_F64};
+    use crate::object::field_rep::{REP_ANY, REP_F64, with_slot_rep};
     use crate::object::shapes::{
         object_shape_stamp, publish_shape_result, shape_descriptor_ensure_with_rep,
         shape_descriptor_for_word, stamp_object_shape_id_with_carrier_note,
@@ -107,12 +112,14 @@ fn stamp_f64_lane(obj: *mut crate::object::ObjectHeader, slot: u32) -> u32 {
         let d = shape_descriptor_for_word(object_shape_stamp(obj)).expect("live shape");
         let id = publish_shape_result(shape_descriptor_ensure_with_rep(
             d.keys as usize as *const crate::array::ArrayHeader,
-            d.logical_key_count,
-            d.live_inline_slot_count,
-            d.semantic_generation,
-            d.object_kind,
-            d.hole_count,
-            d.proto_id,
+            LayoutFacts {
+                logical_key_count: d.logical_key_count,
+                live_inline_slot_count: d.live_inline_slot_count,
+                semantic_generation: d.semantic_generation,
+                object_kind: d.object_kind,
+                hole_count: d.hole_count,
+                proto_id: d.proto_id,
+            },
             crate::object::shapes::ReceiverFacts::of_descriptor(&d, d.summary),
             with_slot_rep(REP_ANY, slot, REP_F64),
             None,
@@ -186,6 +193,7 @@ impl CurrentDirGuard {
         let lock = crate::test_support::process_cwd_test_lock();
         let previous = std::env::current_dir().expect("current dir");
         std::env::set_current_dir(path).expect("set current dir");
+        crate::agent_state::process_dir_changed();
         Self {
             previous,
             _lock: lock,
@@ -196,6 +204,7 @@ impl CurrentDirGuard {
 impl Drop for CurrentDirGuard {
     fn drop(&mut self) {
         let _ = std::env::set_current_dir(&self.previous);
+        crate::agent_state::process_dir_changed();
     }
 }
 
@@ -306,7 +315,7 @@ fn typed_feedback_property_and_method_keys_ignore_receiver_identity() {
                 source: ObservationSource::Property,
 
                 shape_id: LayoutWord(0xCAFE),
-                key_hash: 0xA11C_E,
+                key_hash: 0x000A_11CE,
                 class_id: 7,
                 heap_type: crate::gc::GC_TYPE_OBJECT as u16,
                 aux: 0,
@@ -331,10 +340,12 @@ fn typed_feedback_property_and_method_keys_ignore_receiver_identity() {
 
     let snapshot = typed_feedback_snapshot();
     assert_eq!(snapshot.by_state["monomorphic"], 2);
-    assert!(snapshot
-        .sites
-        .iter()
-        .all(|site| site.observed_count == 2 && site.observation_count == 1));
+    assert!(
+        snapshot
+            .sites
+            .iter()
+            .all(|site| site.observed_count == 2 && site.observation_count == 1)
+    );
 }
 
 #[test]
@@ -775,13 +786,11 @@ fn typed_feedback_boxed_set_fallback_does_not_truncate_fractional_array_like_key
     assert_eq!(crate::map::js_map_size(map), 2);
     assert_eq!(crate::map::js_map_entry_key_at(map, 1), 20.0);
 
-    let map_handle = map_box.to_bits() as i64;
-    js_typed_feedback_object_set_index_polymorphic(74, map_handle, 1.5, 55.0);
+    js_typed_feedback_object_set_index_polymorphic(74, map_box, 1.5, 55.0);
     assert_eq!(crate::map::js_map_size(map), 2);
     assert_eq!(crate::map::js_map_entry_key_at(map, 1), 20.0);
 
-    let set_handle = set_box.to_bits() as i64;
-    js_typed_feedback_object_set_index_polymorphic(74, set_handle, 1.5, 44.0);
+    js_typed_feedback_object_set_index_polymorphic(74, set_box, 1.5, 44.0);
     assert_eq!(crate::set::js_set_size(set), 2);
     assert_eq!(crate::set::js_set_value_at(set, 1), 20.0);
 

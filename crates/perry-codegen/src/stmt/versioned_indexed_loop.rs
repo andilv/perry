@@ -8,6 +8,7 @@
 //! fingerprints before any effect; failure resumes the unchanged generic loop
 //! at the current counter.
 
+use crate::lower_call::direct_method_guard::ExpectedShape;
 use std::collections::{BTreeSet, HashMap};
 
 use anyhow::Result;
@@ -17,7 +18,7 @@ use crate::expr::{
     FnCtx, VersionedIndexedArrayFact, VersionedIndexedGuardMode, VersionedIndexedLoopFact,
     VersionedIndexedMethodFact,
 };
-use crate::types::{DOUBLE, I1, I128, I16, I32, I64, I8};
+use crate::types::{DOUBLE, I1, I8, I16, I32, I64, I128};
 
 #[derive(Clone)]
 struct Candidate {
@@ -132,6 +133,8 @@ fn match_candidate(
         || ctx.reassigned_locals.contains(&bound_id)
         || ctx.boxed_vars.contains(&bound_id)
         || !super::loops::local_has_readable_slot(ctx, bound_id)
+        // A BigInt in an i64 slot: no bound for an int32 counter.
+        || crate::expr::int64_local::bigint_fit(ctx, bound_id).is_some()
     {
         return None;
     }
@@ -463,6 +466,10 @@ pub(super) fn lower(
         return Ok(false);
     };
 
+    // The fast copies count in an int32 slot. It is set before the first
+    // branch to the slow preheader, which takes the counter from it.
+    let narrowed = crate::expr::int64_local::narrow(ctx, candidate.counter_id);
+
     // A cold callback arm may collect and then throw. Keep the specialized
     // call out of an active EH scope: a local catch/finally could otherwise
     // observe caller roots across the call's unwind edge. Ordinary guarded
@@ -491,16 +498,31 @@ pub(super) fn lower(
     let guarded_pre_label = ctx.block_label(guarded_pre_idx);
     let slow_pre_label = ctx.block_label(slow_pre_idx);
     let merge_label = ctx.block_label(merge_idx);
+    // Where a fast copy that ran to its end goes.
+    let done_idx = match narrowed {
+        Some(_) => ctx.new_block("versioned_index.loop.done"),
+        None => merge_idx,
+    };
+    let done_label = ctx.block_label(done_idx);
     let convert_label = ctx.block_label(convert_idx);
 
-    // A canonical int32 bound is its i32 slot; any other bound is a boxed
-    // value that must be proven an int32 first.
-    let bound_i32 = if let Some((bound_i32_slot, crate::expr::SlotRep::I32)) =
+    // The slot of a bound held as an integer is its only storage. A uint32
+    // above int32 reads as negative here, which the test below sends to the
+    // slow loop. An i64 slot (an `arr.length` the facts proved) is tested
+    // for the int32 range. Any other bound is a boxed value that must be
+    // proven an int32 first.
+    let bound_i32 = if let Some((bound_i32_slot, _rep)) =
         crate::expr::canonical_local_i32_slot(ctx, candidate.bound_id)
     {
         ctx.block().br(&convert_label);
         ctx.current_block = convert_idx;
         ctx.block().load(I32, &bound_i32_slot)
+    } else if let Some(wide) = crate::expr::int64_local::load(ctx, candidate.bound_id) {
+        let max = i32::MAX.to_string();
+        let fits = ctx.block().icmp_ule(I64, &wide, &max);
+        ctx.block().cond_br(&fits, &convert_label, &slow_pre_label);
+        ctx.current_block = convert_idx;
+        ctx.block().trunc(I64, &wide, I32)
     } else {
         let bound_slot = ctx
             .locals
@@ -564,11 +586,9 @@ pub(super) fn lower(
             .clone();
         let filter_box = ctx.block().load(DOUBLE, &filter_slot);
         let filter_bits = ctx.block().bitcast_double_to_i64(&filter_box);
-        let filter_is_undefined = ctx.block().icmp_eq(
-            I64,
-            &filter_bits,
-            &crate::nanbox::TAG_UNDEFINED_I64.to_string(),
-        );
+        let filter_is_undefined =
+            ctx.block()
+                .icmp_eq(I64, &filter_bits, crate::nanbox::TAG_UNDEFINED_I64);
         let filter_ok_idx = ctx.new_block("versioned_index.filter.falsy");
         let filter_ok_label = ctx.block_label(filter_ok_idx);
         ctx.block()
@@ -599,9 +619,11 @@ pub(super) fn lower(
     crate::lower_call::emit_inline_direct_method_shape_guard(
         ctx,
         &this_box,
-        &expected_class_id,
-        &expected_shape_id,
-        &holder_ok,
+        ExpectedShape {
+            expected_class_id: &expected_class_id,
+            expected_shape_id: &expected_shape_id,
+            holder_ok: &holder_ok,
+        },
         &fast_pre_label,
         &slow_pre_label,
         true,
@@ -680,14 +702,19 @@ pub(super) fn lower(
             let resume_idx = ctx.new_block("versioned_index.loop.callback.resume");
             let resume_label = ctx.block_label(resume_idx);
             ctx.block()
-                .cond_br(&completed_without_deopt, &merge_label, &resume_label);
+                .cond_br(&completed_without_deopt, &done_label, &resume_label);
 
             ctx.current_block = resume_idx;
             let resume_i32 = ctx.block().trunc(I64, &resume, I32);
             ctx.block().store(I32, &resume_i32, &counter_i32_slot);
             if let Some(counter_slot) = ctx.locals.get(&candidate.counter_id).cloned() {
                 let resume_f64 = ctx.block().sitofp(I32, &resume_i32, DOUBLE);
-                ctx.block().store(DOUBLE, &resume_f64, &counter_slot);
+                crate::expr::int_or_miss::store_number(
+                    ctx,
+                    candidate.counter_id,
+                    &resume_f64,
+                    &counter_slot,
+                );
             }
             ctx.block().br(&slow_pre_label);
         }
@@ -715,10 +742,16 @@ pub(super) fn lower(
     )?;
     ctx.versioned_indexed_loop_facts.pop();
     if !ctx.block().is_terminated() {
+        ctx.block().br(&done_label);
+    }
+    if narrowed.is_some() {
+        ctx.current_block = done_idx;
+        crate::expr::int64_local::widen(ctx, candidate.counter_id, narrowed.as_ref());
         ctx.block().br(&merge_label);
     }
 
     ctx.current_block = slow_pre_idx;
+    crate::expr::int64_local::widen(ctx, candidate.counter_id, narrowed.as_ref());
     super::loops::lower_for_after_init(
         ctx,
         init,

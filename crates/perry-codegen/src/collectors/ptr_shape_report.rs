@@ -749,10 +749,8 @@ fn scan_stmts(
                     scan_expr(a, depth, ctx, out);
                 }
             }
-            Stmt::Let { init, .. } => {
-                if let Some(e) = init {
-                    scan_expr(e, depth, "initializer", out);
-                }
+            Stmt::Let { init: Some(e), .. } => {
+                scan_expr(e, depth, "initializer", out);
             }
             Stmt::Expr(e) => scan_expr(e, depth, ctx, out),
             Stmt::Throw(e) => scan_expr(e, depth, "throw", out),
@@ -978,7 +976,7 @@ pub(super) fn admission_cause(
         if !class.getters.is_empty() || !class.setters.is_empty() {
             return Some(ADMIT_ACCESSOR);
         }
-        if class.has_evaluated_members() || class.fields.iter().any(|f| f.key_expr.is_some()) {
+        if class.has_evaluated_members() || class.fields.iter().any(|f| f.may_define_any_name()) {
             return Some(ADMIT_COMPUTED);
         }
         if class.extends_expr.is_some()
@@ -990,6 +988,15 @@ pub(super) fn admission_cause(
         if class.native_extends.is_some() {
             return Some(ADMIT_NATIVE_BASE);
         }
+    }
+    // A symbol key names no field, but a field defined after one has no slot
+    // (`type_analysis::class_field_slot`), and the learned site word serves its
+    // accesses better than this proof's fallback.
+    let mut entries = chain.iter().rev().flat_map(|class| &class.fields);
+    if entries.any(|f| f.key_expr.is_some())
+        && entries.any(|f| f.key_expr.is_none() && !f.is_private)
+    {
+        return Some(ADMIT_COMPUTED);
     }
     let class = chain[0];
     if super::this_as_value::class_chain_extends_builtin_error(class, classes)

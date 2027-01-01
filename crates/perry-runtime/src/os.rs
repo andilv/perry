@@ -2,7 +2,7 @@
 
 use crate::array::ArrayHeader;
 use crate::object::ObjectHeader;
-use crate::string::{js_string_from_bytes, StringHeader};
+use crate::string::{StringHeader, js_string_from_bytes};
 use std::cell::RefCell;
 use std::collections::HashMap;
 #[cfg(unix)]
@@ -141,29 +141,48 @@ pub extern "C" fn js_os_machine() -> *mut StringHeader {
     js_string_from_bytes(bytes.as_ptr(), bytes.len() as u32)
 }
 
+#[cfg(all(feature = "full", unix))]
+fn host_name() -> Option<String> {
+    // The longest name is 255 bytes (macOS), and the NUL.
+    let mut name = [0u8; 256];
+    if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } != 0 {
+        return None;
+    }
+    let name = name.split(|byte| *byte == 0).next()?;
+    Some(String::from_utf8_lossy(name).into_owned())
+}
+
+#[cfg(all(feature = "full", windows))]
+fn host_name() -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNamePhysicalDnsHostname, GetComputerNameExW,
+    };
+    let mut len = 0;
+    // Without a buffer the call only reports the length, with the NUL.
+    unsafe {
+        GetComputerNameExW(
+            ComputerNamePhysicalDnsHostname,
+            std::ptr::null_mut(),
+            &mut len,
+        )
+    };
+    let mut name = vec![0u16; len as usize];
+    let ok =
+        unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, name.as_mut_ptr(), &mut len) };
+    // On success `len` leaves the NUL out.
+    (ok != 0).then(|| String::from_utf16_lossy(&name[..len as usize]))
+}
+
 /// Get the hostname of the operating system
 #[unsafe(no_mangle)]
 pub extern "C" fn js_os_hostname() -> *mut StringHeader {
-    #[cfg(all(feature = "full", not(target_os = "wasi")))]
-    {
-        match hostname::get() {
-            Ok(hostname) => {
-                let hostname_str = hostname.to_string_lossy();
-                let bytes = hostname_str.as_bytes();
-                js_string_from_bytes(bytes.as_ptr(), bytes.len() as u32)
-            }
-            Err(_) => {
-                let default = "localhost";
-                js_string_from_bytes(default.as_ptr(), default.len() as u32)
-            }
-        }
-    }
+    #[cfg(all(feature = "full", any(unix, windows)))]
+    let name = host_name();
     // WASI has no hostname (#11377).
-    #[cfg(not(all(feature = "full", not(target_os = "wasi"))))]
-    {
-        let default = "localhost";
-        js_string_from_bytes(default.as_ptr(), default.len() as u32)
-    }
+    #[cfg(not(all(feature = "full", any(unix, windows))))]
+    let name: Option<String> = None;
+    let name = name.as_deref().unwrap_or("localhost");
+    js_string_from_bytes(name.as_ptr(), name.len() as u32)
 }
 
 /// Get the home directory for the current user
@@ -308,30 +327,7 @@ pub extern "C" fn js_os_totalmem() -> f64 {
     }
     #[cfg(target_os = "windows")]
     {
-        #[repr(C)]
-        struct MEMORYSTATUSEX {
-            dw_length: u32,
-            dw_memory_load: u32,
-            ull_total_phys: u64,
-            ull_avail_phys: u64,
-            ull_total_page_file: u64,
-            ull_avail_page_file: u64,
-            ull_total_virtual: u64,
-            ull_avail_virtual: u64,
-            ull_avail_extended_virtual: u64,
-        }
-        unsafe extern "system" {
-            fn GlobalMemoryStatusEx(lpBuffer: *mut MEMORYSTATUSEX) -> i32;
-        }
-        unsafe {
-            let mut statex: MEMORYSTATUSEX = std::mem::zeroed();
-            statex.dw_length = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-            if GlobalMemoryStatusEx(&mut statex) != 0 {
-                statex.ull_total_phys as f64
-            } else {
-                0.0
-            }
-        }
+        windows_memory().map_or(0.0, |memory| memory.ullTotalPhys as f64)
     }
     #[cfg(not(any(
         target_os = "macos",
@@ -344,16 +340,23 @@ pub extern "C" fn js_os_totalmem() -> f64 {
     }
 }
 
+#[cfg(windows)]
+fn windows_memory() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
+}
+
 /// Get the amount of free system memory in bytes
 #[unsafe(no_mangle)]
 pub extern "C" fn js_os_freemem() -> f64 {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
-        // #855: libc::mach_host_self is deprecated upstream — call
-        // `mach2::mach_init::mach_host_self()` instead. The rest of
-        // the host-statistics surface (host_statistics64,
-        // vm_statistics64, HOST_VM_INFO64) is still libc-provided
-        // because mach2 hasn't surfaced it yet (as of mach2 0.6).
+        // The host port comes from mach2: libc deprecates its own. The flavor
+        // HOST_VM_INFO64 exists only in libc.
         unsafe {
             let mut vm_info: libc::vm_statistics64 = std::mem::zeroed();
             let mut count = (std::mem::size_of::<libc::vm_statistics64>()
@@ -381,30 +384,7 @@ pub extern "C" fn js_os_freemem() -> f64 {
     }
     #[cfg(target_os = "windows")]
     {
-        #[repr(C)]
-        struct MEMORYSTATUSEX {
-            dw_length: u32,
-            dw_memory_load: u32,
-            ull_total_phys: u64,
-            ull_avail_phys: u64,
-            ull_total_page_file: u64,
-            ull_avail_page_file: u64,
-            ull_total_virtual: u64,
-            ull_avail_virtual: u64,
-            ull_avail_extended_virtual: u64,
-        }
-        unsafe extern "system" {
-            fn GlobalMemoryStatusEx(lpBuffer: *mut MEMORYSTATUSEX) -> i32;
-        }
-        unsafe {
-            let mut statex: MEMORYSTATUSEX = std::mem::zeroed();
-            statex.dw_length = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-            if GlobalMemoryStatusEx(&mut statex) != 0 {
-                statex.ull_avail_phys as f64
-            } else {
-                0.0
-            }
-        }
+        windows_memory().map_or(0.0, |memory| memory.ullAvailPhys as f64)
     }
     #[cfg(not(any(
         target_os = "macos",
@@ -599,7 +579,7 @@ static PROCESS_ENTRY_PATH: OnceLock<String> = OnceLock::new();
 /// Seed the source entry used for `process.argv[1]` in a compiled executable.
 /// Generated `main` calls this before any module initialization.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_set_process_entry_path(ptr: *const u8, len: u32) {
+pub(crate) unsafe extern "C" fn js_set_process_entry_path(ptr: *const u8, len: u32) {
     if ptr.is_null() {
         return;
     }
@@ -648,6 +628,26 @@ pub(crate) fn allocate_process_argv(capacity: u32) -> *mut ArrayHeader {
     }
 }
 
+/// Node's argv shape: `[execPath, entry, ...user args]`. `args` is the host
+/// command line (`args[0]` the launch name). Both leading entries are present
+/// even when the host passed nothing, as for the Android and HarmonyOS shared
+/// library entries, which are called without argc/argv (#17133). A WASI host
+/// that grants no arguments gets none: a component must not see any.
+fn node_argv(args: &[String], exec_path: String, entry: Option<&str>) -> Vec<String> {
+    if args.is_empty() && cfg!(target_family = "wasm") {
+        return Vec::new();
+    }
+    let entry = entry
+        .or(args.first().map(String::as_str))
+        .unwrap_or(&exec_path)
+        .to_string();
+    let mut out = Vec::with_capacity(args.len().max(1) + 1);
+    out.push(exec_path);
+    out.push(entry);
+    out.extend(args.iter().skip(1).cloned());
+    out
+}
+
 /// `process.argv`: the one array of this thread, built at the first read
 /// (see `process::argv_once`), so identity and mutations hold like in node.
 #[unsafe(no_mangle)]
@@ -662,99 +662,34 @@ fn build_process_argv() -> *mut ArrayHeader {
     {
         return crate::snap_census::input_call("argv", &format!("{:?}", ()), || {
             crate::snap_host_value!(1);
-            crate::effect!(host_read, argv);
-            use crate::array::js_array_push_f64;
-            use crate::value::js_nanbox_string;
-
-            // #9401: never `std::env::args()` — it panics on a non-UTF-8 argument.
-            let args: Vec<String> = crate::process::process_args_lossy().collect();
-            // Match Node.js behavior: argv[0] = binary path (like node path),
-            // argv[1] = source entry path (like script path), argv[2+] = user args.
-            // Node.js: ["/usr/bin/node", "/path/to/script.js", ...user_args]
-            // Compiled: ["/path/to/binary", "/path/to/entry.ts", ...user_args]
-            // If an older/foreign codegen does not seed the entry path, retain the
-            // historical binary-path fallback while keeping user args at index 2+.
-            let arr = allocate_process_argv((args.len() + 1) as u32);
-
-            let mut result = arr;
-            if let Some(binary_path) = args.first() {
-                // Node exposes execPath here; argv0 separately retains the launch name.
-                let exec_path = crate::process::process_exec_path_string();
-                let bytes = exec_path.as_bytes();
-                let str_ptr = js_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
-                let nanboxed = js_nanbox_string(str_ptr as i64);
-                result = js_array_push_f64(result, nanboxed);
-                // argv[1]: compiler-seeded source entry path.
-                let configured_entry = crate::agent_state::entry_path();
-                let entry_path = configured_entry
-                    .as_deref()
-                    .or_else(|| PROCESS_ENTRY_PATH.get().map(String::as_str))
-                    .unwrap_or(binary_path);
-                let entry_bytes = entry_path.as_bytes();
-                let str_ptr2 = js_string_from_bytes(entry_bytes.as_ptr(), entry_bytes.len() as u32);
-                let nanboxed2 = js_nanbox_string(str_ptr2 as i64);
-                result = js_array_push_f64(result, nanboxed2);
-            }
-            // argv[2+]: user arguments
-            for arg in args.iter().skip(1) {
-                let bytes = arg.as_bytes();
-                let str_ptr = js_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
-                let nanboxed = js_nanbox_string(str_ptr as i64);
-                result = js_array_push_f64(result, nanboxed);
-            }
-
-            result
+            read_process_argv()
         });
     }
     #[cfg(not(all(perry_gc_instruments, target_os = "linux", target_arch = "x86_64")))]
-    {
-        #[cfg(not(all(perry_gc_instruments, target_os = "linux", target_arch = "x86_64")))]
-        {
-            crate::effect!(host_read, argv);
-            use crate::array::js_array_push_f64;
-            use crate::value::js_nanbox_string;
-
-            // #9401: never `std::env::args()` — it panics on a non-UTF-8 argument.
-            let args: Vec<String> = crate::process::process_args_lossy().collect();
-            // Match Node.js behavior: argv[0] = binary path (like node path),
-            // argv[1] = source entry path (like script path), argv[2+] = user args.
-            // Node.js: ["/usr/bin/node", "/path/to/script.js", ...user_args]
-            // Compiled: ["/path/to/binary", "/path/to/entry.ts", ...user_args]
-            // If an older/foreign codegen does not seed the entry path, retain the
-            // historical binary-path fallback while keeping user args at index 2+.
-            let arr = allocate_process_argv((args.len() + 1) as u32);
-
-            let mut result = arr;
-            if let Some(binary_path) = args.first() {
-                // Node exposes execPath here; argv0 separately retains the launch name.
-                let exec_path = crate::process::process_exec_path_string();
-                let bytes = exec_path.as_bytes();
-                let str_ptr = js_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
-                let nanboxed = js_nanbox_string(str_ptr as i64);
-                result = js_array_push_f64(result, nanboxed);
-                // argv[1]: compiler-seeded source entry path.
-                let configured_entry = crate::agent_state::entry_path();
-                let entry_path = configured_entry
-                    .as_deref()
-                    .or_else(|| PROCESS_ENTRY_PATH.get().map(String::as_str))
-                    .unwrap_or(binary_path);
-                let entry_bytes = entry_path.as_bytes();
-                let str_ptr2 = js_string_from_bytes(entry_bytes.as_ptr(), entry_bytes.len() as u32);
-                let nanboxed2 = js_nanbox_string(str_ptr2 as i64);
-                result = js_array_push_f64(result, nanboxed2);
-            }
-            // argv[2+]: user arguments
-            for arg in args.iter().skip(1) {
-                let bytes = arg.as_bytes();
-                let str_ptr = js_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
-                let nanboxed = js_nanbox_string(str_ptr as i64);
-                result = js_array_push_f64(result, nanboxed);
-            }
-
-            result
-        }
-    }
+    read_process_argv()
 }
+
+fn read_process_argv() -> *mut ArrayHeader {
+    crate::effect!(host_read, argv);
+    use crate::array::js_array_push_f64;
+    use crate::value::js_nanbox_string;
+
+    // #9401: never `std::env::args()` — it panics on a non-UTF-8 argument.
+    let args: Vec<String> = crate::process::process_args_lossy().collect();
+    let entry = crate::agent_state::entry_path().or_else(|| PROCESS_ENTRY_PATH.get().cloned());
+    let items = node_argv(
+        &args,
+        crate::process::process_exec_path_string(),
+        entry.as_deref(),
+    );
+    let mut result = allocate_process_argv(items.len() as u32);
+    for item in &items {
+        let str_ptr = js_string_from_bytes(item.as_ptr(), item.len() as u32);
+        result = js_array_push_f64(result, js_nanbox_string(str_ptr as i64));
+    }
+    result
+}
+
 /// The OS process id for names and log lines. `std::process::id()` panics on
 /// wasm32-wasi, which has no process ids; there it is 0, like `process.pid`.
 pub(crate) fn current_process_id() -> u32 {
@@ -877,11 +812,11 @@ pub extern "C" fn js_process_version() -> *mut StringHeader {
 /// report `"0"`.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_process_versions() -> f64 {
-    use crate::value::{js_nanbox_string, JSValue};
+    use crate::value::{JSValue, js_nanbox_string};
 
     // Fill the declared record slots. Order MUST match the
     // js_object_set_field calls below — slot indices are positional.
-    crate::realm_decl! { record obj, RECORD_F411_0; realm { process.versions, kind = namespace, members = { node = release(NODE_SEMVER), attrs = writable | enumerable | configurable; v8 = release(V8_VERSION), attrs = writable | enumerable | configurable; perry = "0.4.71", attrs = writable | enumerable | configurable; uv = release(UV_VERSION), attrs = writable | enumerable | configurable; modules = release(NODE_MODULE_VERSION), attrs = writable | enumerable | configurable; openssl = "0", attrs = writable | enumerable | configurable; zlib = "1.3.0", attrs = writable | enumerable | configurable; ares = "0", attrs = writable | enumerable | configurable; icu = "0", attrs = writable | enumerable | configurable; unicode = "16.0", attrs = writable | enumerable | configurable; napi = release(NAPI_VERSION_STRING), attrs = writable | enumerable | configurable; llhttp = "0", attrs = writable | enumerable | configurable; nghttp2 = "0", attrs = writable | enumerable | configurable; undici = "0", attrs = writable | enumerable | configurable; }; "node:process.versions", kind = namespace, members = { node = release(NODE_SEMVER), attrs = writable | enumerable | configurable; v8 = release(V8_VERSION), attrs = writable | enumerable | configurable; perry = "0.4.71", attrs = writable | enumerable | configurable; uv = release(UV_VERSION), attrs = writable | enumerable | configurable; modules = release(NODE_MODULE_VERSION), attrs = writable | enumerable | configurable; openssl = "0", attrs = writable | enumerable | configurable; zlib = "1.3.0", attrs = writable | enumerable | configurable; ares = "0", attrs = writable | enumerable | configurable; icu = "0", attrs = writable | enumerable | configurable; unicode = "16.0", attrs = writable | enumerable | configurable; napi = release(NAPI_VERSION_STRING), attrs = writable | enumerable | configurable; llhttp = "0", attrs = writable | enumerable | configurable; nghttp2 = "0", attrs = writable | enumerable | configurable; undici = "0", attrs = writable | enumerable | configurable; }; } };
+    crate::realm_decl! { record obj, RECORD_F411_0; realm { process.versions, kind = namespace, members = { node = release(NODE_SEMVER), attrs = writable | enumerable | configurable; v8 = release(V8_VERSION), attrs = writable | enumerable | configurable; perry = release(PERRY_VERSION), attrs = writable | enumerable | configurable; uv = release(UV_VERSION), attrs = writable | enumerable | configurable; modules = release(NODE_MODULE_VERSION), attrs = writable | enumerable | configurable; openssl = "0", attrs = writable | enumerable | configurable; zlib = "1.3.0", attrs = writable | enumerable | configurable; ares = "0", attrs = writable | enumerable | configurable; icu = "0", attrs = writable | enumerable | configurable; unicode = "16.0", attrs = writable | enumerable | configurable; napi = release(NAPI_VERSION_STRING), attrs = writable | enumerable | configurable; llhttp = "0", attrs = writable | enumerable | configurable; nghttp2 = "0", attrs = writable | enumerable | configurable; undici = "0", attrs = writable | enumerable | configurable; }; "node:process.versions", kind = namespace, members = { node = release(NODE_SEMVER), attrs = writable | enumerable | configurable; v8 = release(V8_VERSION), attrs = writable | enumerable | configurable; perry = release(PERRY_VERSION), attrs = writable | enumerable | configurable; uv = release(UV_VERSION), attrs = writable | enumerable | configurable; modules = release(NODE_MODULE_VERSION), attrs = writable | enumerable | configurable; openssl = "0", attrs = writable | enumerable | configurable; zlib = "1.3.0", attrs = writable | enumerable | configurable; ares = "0", attrs = writable | enumerable | configurable; icu = "0", attrs = writable | enumerable | configurable; unicode = "16.0", attrs = writable | enumerable | configurable; napi = release(NAPI_VERSION_STRING), attrs = writable | enumerable | configurable; llhttp = "0", attrs = writable | enumerable | configurable; nghttp2 = "0", attrs = writable | enumerable | configurable; undici = "0", attrs = writable | enumerable | configurable; }; } };
 
     let nb = |s: &str| -> JSValue {
         let bytes = s.as_bytes();
@@ -892,7 +827,7 @@ pub extern "C" fn js_process_versions() -> f64 {
     use perry_abi::node_release as node;
     obj.set(0, nb(node::NODE_SEMVER));
     obj.set(1, nb(node::V8_VERSION));
-    obj.set(2, nb("0.4.71"));
+    obj.set(2, nb(node::PERRY_VERSION));
     obj.set(3, nb(node::UV_VERSION)); // uv (the release's; Perry doesn't link libuv)
     obj.set(4, nb(node::NODE_MODULE_VERSION)); // modules (the release's addon ABI)
     obj.set(5, nb("0")); // openssl (Perry's TLS uses rustls; no OpenSSL link)
@@ -1120,24 +1055,26 @@ mod process_stream_write;
 #[path = "os_process_streams.rs"]
 pub(crate) mod process_streams;
 pub use process_streams::process_stdin_is_owned_here;
-pub(crate) use process_streams::process_stdin_needs_pump;
 pub(crate) use process_streams::refresh_tty_stream_sizes;
 #[cfg(test)]
 pub(crate) use process_streams::test_set_stdin_data_listener;
 #[cfg(not(feature = "ohos-napi"))]
 pub(crate) use process_streams::write_through_stream_override;
 pub use process_streams::{
+    STDIN_LISTENER_ONCE, STDIN_LISTENER_PREPEND, StdinListener, StdinListeners,
     add_stdin_listener_entry, disable_process_stdin_keypress_events,
     enable_process_stdin_keypress_events, ensure_process_stdin_reader, is_process_stdin_handle,
     js_process_stderr, js_process_stdin, js_process_stdout, mark_process_stdin_destroyed,
     note_process_stdin_listener, note_process_stdin_paused, note_process_stdin_resumed,
     pump_process_stdin, remove_fired_once, reset_process_stdin_liveness_for_tests,
-    scan_process_stream_singleton_roots_mut, set_process_stdin_raw_state, stdin_chunk_jsvalue,
-    stdin_chunk_jsvalue_opt, stdin_encoding_flush_jsvalue, stdin_has_encoding, stdin_is_detached,
+    scan_process_stream_singleton_roots_mut, set_process_stdin_raw_state, stdin_chunk_jsvalue_opt,
+    stdin_encoding_flush_jsvalue, stdin_has_encoding, stdin_is_detached,
     stdin_keypress_events_enabled, stdin_listeners_keep_loop_alive, stdin_push_bytes,
-    StdinListener, StdinListeners, STDIN_LISTENER_ONCE, STDIN_LISTENER_PREPEND,
 };
-pub(crate) use process_streams::{process_stream_write_value, write_chunk_to_fd};
+pub(crate) use process_streams::{is_process_output_stream, process_stdin_needs_pump};
+pub(crate) use process_streams::{
+    process_stream_write_value, set_stdio_default_encoding, write_chunk_in_encoding,
+};
 #[cfg(target_os = "wasi")]
 pub(crate) use process_streams::{wasi_stdin_ready, wasi_stdin_wanted};
 
@@ -1240,7 +1177,7 @@ pub extern "C" fn js_os_eol() -> *mut StringHeader {
 #[unsafe(no_mangle)]
 pub extern "C" fn js_os_cpus() -> *mut ArrayHeader {
     use crate::array::{js_array_alloc, js_array_push};
-    use crate::value::{js_nanbox_string, JSValue};
+    use crate::value::{JSValue, js_nanbox_string};
 
     #[derive(Clone, Copy, Default)]
     struct CpuTimes {
@@ -1651,6 +1588,30 @@ fn js_os_user_info_impl(buffer_encoding: bool) -> *mut ObjectHeader {
 mod tests {
     use super::*;
 
+    /// #17133: a host that hands over no arguments (the Android and
+    /// HarmonyOS library entries) still gets execPath and the entry path.
+    #[test]
+    fn node_argv_keeps_exec_path_and_entry_without_host_args() {
+        let exec = "/system/bin/app_process64".to_string();
+        assert_eq!(
+            node_argv(&[], exec.clone(), Some("/app/main.ts")),
+            [exec.as_str(), "/app/main.ts"]
+        );
+        assert_eq!(
+            node_argv(&[], exec.clone(), None),
+            [exec.as_str(), exec.as_str()]
+        );
+        let args = ["/bin/app".to_string(), "x".to_string()];
+        assert_eq!(
+            node_argv(&args, exec.clone(), Some("/app/main.ts")),
+            [exec.as_str(), "/app/main.ts", "x"]
+        );
+        assert_eq!(
+            node_argv(&args, exec.clone(), None),
+            [exec.as_str(), "/bin/app", "x"]
+        );
+    }
+
     /// #9403: the shared exit sequence must publish the status only on the
     /// paths where Node does. On natural drain and a bare `process.exit()`,
     /// `process.exitCode` stays `undefined` while listeners run — Node prints
@@ -1704,6 +1665,29 @@ mod tests {
         crate::process::js_process_exit_code_set(saved);
     }
 
+    /// An uncaught error of an `exit` listener keeps the status of the exit
+    /// under way; one before any exit leaves with 1.
+    #[test]
+    fn a_fatal_exit_keeps_the_status_of_an_exit_under_way() {
+        let saved = crate::process::js_process_exit_code_get();
+        let undefined = f64::from_bits(crate::value::JSValue::undefined().bits());
+        for (code, under_way, status) in [
+            (undefined, false, 1),
+            (5.0, false, 1),
+            (undefined, true, 1),
+            (5.0, true, 5),
+        ] {
+            crate::os::os_process_emitter::reset_process_exit_event_emitted_for_test();
+            crate::process::js_process_exit_code_set(code);
+            if under_way {
+                crate::os::js_process_emit_exit(0.0);
+            }
+            assert_eq!(crate::process::run_fatal_exit_sequence(1), status);
+        }
+        crate::os::os_process_emitter::reset_process_exit_event_emitted_for_test();
+        crate::process::js_process_exit_code_set(saved);
+    }
+
     /// The guard is what stops an `exit` listener that calls `process.exit()`
     /// — or throws — from re-running the listeners that already ran.
     #[test]
@@ -1734,6 +1718,13 @@ mod tests {
     fn test_os_hostname() {
         let hostname = js_os_hostname();
         assert!(!hostname.is_null());
+        #[cfg(all(feature = "full", unix))]
+        {
+            let mut system: libc::utsname = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::uname(&mut system) }, 0);
+            let node = unsafe { CStr::from_ptr(system.nodename.as_ptr()) };
+            assert_eq!(host_name().unwrap(), node.to_string_lossy());
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! userdata of runtime handles.
 
 use super::*;
-use perry_runtime::buffer::bytes::{from_slice, Brand};
+use perry_runtime::buffer::bytes::{Brand, from_slice};
 use perry_runtime::buffer::{is_any_array_buffer, is_data_view, is_registered_buffer};
 use perry_runtime::closure::{ClosureHeader, JsThis};
 use perry_runtime::gc::RuntimeHandleScope;
@@ -43,6 +43,11 @@ pub(crate) struct NodeSession {
     cell: Rc<SessionCell>,
     serial: OpenSerial,
 }
+/// Its drop deletes the session on the shared connection.
+impl perry_runtime::native_payload::Payload for NodeSession {
+    const RELEASE: perry_runtime::native_payload::ReleaseKind =
+        perry_runtime::native_payload::ReleaseKind::Foreign;
+}
 
 impl Drop for NodeSession {
     fn drop(&mut self) {
@@ -51,12 +56,12 @@ impl Drop for NodeSession {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_node_sqlite_session_call(_arg0: f64, _arg1: f64) -> f64 {
+pub extern "C" fn js_node_sqlite_session_call(_arg0: f64, _arg1: f64) -> f64 {
     throw_illegal_constructor()
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_node_sqlite_session_new(_arg0: f64, _arg1: f64) -> f64 {
+pub extern "C" fn js_node_sqlite_session_new(_arg0: f64, _arg1: f64) -> f64 {
     throw_illegal_constructor()
 }
 
@@ -83,7 +88,7 @@ pub(crate) unsafe fn new_session(db: f64, options_value: f64) -> f64 {
     let table_ptr = table_name_c
         .as_ref()
         .map(|name| name.as_ptr())
-        .unwrap_or(std::ptr::null());
+        .unwrap_or_default();
     let rc = ffi::sqlite3session_attach(raw_session, table_ptr);
     if rc != ffi::SQLITE_OK {
         let error = capture_error(raw);
@@ -199,21 +204,19 @@ fn install_session_prototype(proto: &mut PayloadPrototype) {
 
 pub(crate) unsafe fn changeset_bytes_from_value(value: f64) -> Vec<u8> {
     let addr = raw_addr_from_value(value);
-    if addr != 0 {
-        if (is_registered_buffer(addr) && !is_any_array_buffer(addr) && !is_data_view(addr))
+    if addr != 0
+        && ((is_registered_buffer(addr) && !is_any_array_buffer(addr) && !is_data_view(addr))
             || perry_runtime::typedarray_hook_slots::lookup_typed_array_kind(addr)
-                == Some(perry_runtime::typedarray_hook_slots::KIND_UINT8)
-        {
-            let bytes = perry_runtime::buffer::bytes::no_gc(|scope| {
-                let value =
-                    f64::from_bits(perry_runtime::JSValue::pointer(addr as *const u8).bits());
-                perry_runtime::buffer::bytes::bytes(value, scope)
-                    .ok()
-                    .map(<[u8]>::to_vec)
-            });
-            if let Some(bytes) = bytes {
-                return bytes;
-            }
+                == Some(perry_runtime::typedarray_hook_slots::KIND_UINT8))
+    {
+        let bytes = perry_runtime::buffer::bytes::no_gc(|scope| {
+            let value = f64::from_bits(perry_runtime::JSValue::pointer(addr as *const u8).bits());
+            perry_runtime::buffer::bytes::bytes(value, scope)
+                .ok()
+                .map(<[u8]>::to_vec)
+        });
+        if let Some(bytes) = bytes {
+            return bytes;
         }
     }
     throw_type("The \"changeset\" argument must be a Uint8Array.");

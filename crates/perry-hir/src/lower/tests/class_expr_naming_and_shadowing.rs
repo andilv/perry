@@ -254,11 +254,13 @@ fn nested_class_shadowing_outer_var_constructs_the_class_not_the_local() {
     let module = perry_parser::parse_typescript(source, "t.ts").expect("source parses");
     let hir = super::lower_module(&module, "t", "t.ts").expect("source lowers");
 
-    let mk = hir
+    // The class shares its name with the `var`, so it has a name of its own.
+    let class = hir
         .classes
         .iter()
-        .find(|c| c.name == "A")
-        .expect("class A is lowered")
+        .find(|c| c.name.starts_with("A$"))
+        .expect("class A is lowered");
+    let mk = class
         .static_methods
         .iter()
         .find(|m| m.name == "mk")
@@ -266,12 +268,12 @@ fn nested_class_shadowing_outer_var_constructs_the_class_not_the_local() {
     let body = format!("{:#?}", mk.body);
 
     assert!(
-        constructs_only_through_own_evaluation(&mk.body, "A"),
+        constructs_only_through_own_evaluation(&mk.body, &class.name),
         "`new A()` inside A's own method must not construct through an \
          enclosing-scope local slot: {body}"
     );
     assert!(
-        body.contains("class_name: \"A\""),
+        body.contains(&format!("class_name: {:?}", class.name)),
         "`new A()` inside A's own method must construct class A: {body}"
     );
 }
@@ -373,8 +375,17 @@ fn typeof_named_class_expr_inner_binding_uses_the_current_class() {
 /// A sibling class declaration is already a known lexical binding while an
 /// earlier class method is lowered, even though its registry entry is emitted
 /// later. The unresolved-constructor guard must preserve that forward binding.
+/// `new Child()` where `Child` is declared after the class: the constructor is
+/// read from the cell the class holds, not named statically.
+fn constructs_through_a_cell(body: &[crate::Stmt]) -> bool {
+    let text: String = format!("{body:?}").split_whitespace().collect();
+    text.contains("NewDynamic{callee:")
+        && text.contains("IndexGet{")
+        && !text.contains("New{class_name:")
+}
+
 #[test]
-fn nested_method_constructs_forward_declared_sibling_class() {
+fn nested_method_constructs_forward_declared_sibling_class_through_its_binding() {
     let source = r#"
         function make() {
             class Base {
@@ -399,12 +410,8 @@ fn nested_method_constructs_forward_declared_sibling_class() {
         .expect("makeChild method is lowered");
 
     assert!(
-        matches!(
-            make_child.body.as_slice(),
-            [crate::Stmt::Return(Some(crate::Expr::New { class_name, .. }), _)]
-                if class_name == "Child"
-        ),
-        "forward sibling construction must remain a static class construct: {:#?}",
+        constructs_through_a_cell(&make_child.body),
+        "the later sibling is constructed through its binding: {:#?}",
         make_child.body
     );
 }
@@ -413,7 +420,7 @@ fn nested_method_constructs_forward_declared_sibling_class() {
 /// class may use a collision-safe registration name. Constructor resolution
 /// must compare the source identifier before rejecting the forward binding.
 #[test]
-fn nested_method_constructs_collision_renamed_forward_sibling_class() {
+fn nested_method_constructs_collision_renamed_forward_sibling_class_through_its_binding() {
     let source = r#"
         function first() {
             class Child {}
@@ -442,12 +449,8 @@ fn nested_method_constructs_collision_renamed_forward_sibling_class() {
         .expect("makeChild method is lowered");
 
     assert!(
-        matches!(
-            make_child.body.as_slice(),
-            [crate::Stmt::Return(Some(crate::Expr::New { class_name, .. }), _)]
-                if class_name.starts_with("Child$")
-        ),
-        "collision-renamed forward sibling construction must remain a static class construct: {:#?}",
+        constructs_through_a_cell(&make_child.body),
+        "the later sibling is constructed through its binding: {:#?}",
         make_child.body
     );
 }
@@ -510,7 +513,7 @@ fn fresh_class_declaration_collision_keeps_lexical_binding() {
 /// snapshot. Refreshing with `cell[0]` stores the scalar value, while lifted
 /// members still read the constructor capture as `capture[0]`.
 #[test]
-fn fresh_class_refresh_keeps_shared_capture_cell_handle() {
+fn fresh_class_holds_the_shared_capture_cell_and_is_not_refreshed() {
     let source = r#"
         const exported = (() => {
             let dep;
@@ -529,23 +532,13 @@ fn fresh_class_refresh_keeps_shared_capture_cell_handle() {
         .filter(|ch| !ch.is_whitespace())
         .collect();
 
-    let mut remainder = compact.as_str();
-    let mut refreshes = 0usize;
-    while let Some(offset) = remainder.find("RefreshClassExprCaptures{") {
-        remainder = &remainder[offset + "RefreshClassExprCaptures{".len()..];
-        let captures = remainder
-            .find("captures:[")
-            .map(|index| &remainder[index + "captures:[".len()..])
-            .expect("refresh includes a captures vector");
-        assert!(
-            captures.starts_with("LocalGet("),
-            "fresh-class refresh must carry the shared cell handle, not an indexed value: {captures}"
-        );
-        refreshes += 1;
-    }
     assert!(
-        refreshes > 0,
-        "fixture must emit at least one fresh-class refresh"
+        compact.contains("captured_args:[LocalGet("),
+        "the class holds the cell itself, not the value in it: {compact}"
+    );
+    assert!(
+        !compact.contains("RefreshClassExprCaptures{"),
+        "a class that holds the cell needs no refresh: {compact}"
     );
 }
 
@@ -705,12 +698,12 @@ fn first_of_several_same_named_nested_classes_constructs_itself() {
     let module = perry_parser::parse_typescript(source, "t.ts").expect("source parses");
     let hir = super::lower_module(&module, "t", "t.ts").expect("source lowers");
 
-    // The first `class i` keeps the bare name; the duplicate is renamed.
+    // Each `class i` has a name of its own; the first is lowered first.
     let first = hir
         .classes
         .iter()
-        .find(|c| c.name == "i")
-        .expect("the first class keeps the bare name `i`");
+        .find(|c| c.name.starts_with("i$"))
+        .expect("the first class i is lowered");
     let mk = first
         .static_methods
         .iter()
@@ -719,12 +712,12 @@ fn first_of_several_same_named_nested_classes_constructs_itself() {
     let body = format!("{:#?}", mk.body);
 
     assert!(
-        constructs_only_through_own_evaluation(&mk.body, "i"),
+        constructs_only_through_own_evaluation(&mk.body, &first.name),
         "`new i()` inside i's own method must not construct through the \
          enclosing binding's slot: {body}"
     );
     assert!(
-        body.contains("class_name: \"i\""),
+        body.contains(&format!("class_name: {:?}", first.name)),
         "`new i()` inside i's own method must construct class i: {body}"
     );
 }
@@ -804,10 +797,10 @@ fn constructs_only_through_own_evaluation(body: &[crate::ir::Stmt], class_name: 
     for stmt in body {
         crate::walker::stmt_any_expr(stmt, &mut |e| {
             visit(e, &mut |x| {
-                if let Expr::NewDynamic { callee, .. } = x {
-                    if !reads_own(callee) {
-                        ok = false;
-                    }
+                if let Expr::NewDynamic { callee, .. } = x
+                    && !reads_own(callee)
+                {
+                    ok = false;
                 }
             });
             false
@@ -827,6 +820,81 @@ fn class_expression_forward_reads_use_the_lexical_tdz() {
         !early.contains("New { class_name"),
         "construction must read the lexical value: {early}"
     );
+}
+
+/// The home of `super[key]` follows the member it stands in: the class in a
+/// static block, its prototype in a field or constructor, also where the class
+/// is in a static method of another one.
+#[test]
+fn a_computed_super_key_has_the_home_of_its_own_member() {
+    let lower = |src: &str| {
+        let ast = perry_parser::parse_typescript(src, "home.ts").unwrap();
+        let hir = super::lower_module(&ast, "home", "home.ts").unwrap();
+        format!("{hir:?}")
+    };
+    // Per call: is the home a prototype, and not the class?
+    let homes = |text: &str| {
+        text.split("ObjectSuperMethodCall { ")
+            .skip(1)
+            .map(|call| {
+                let home = call.split_once("home: ").unwrap().1;
+                let home = home.split_once(", key: ").unwrap().0;
+                home.contains("is_static: false")
+            })
+            .collect::<Vec<_>>()
+    };
+    let block = lower(
+        "const k: any = 'm'; class B {}\n\
+         class C extends B { static { super[k](); } static f = super[k](); }",
+    );
+    let block_homes = homes(&block);
+    assert!(block_homes.len() >= 2, "{block}");
+    assert!(!block_homes.contains(&true), "{block}");
+    let nested = lower(
+        "const k: any = 'm'; class B {}\n\
+         class O { static s() { class C extends B {\n\
+           f = super[k](); #p = super[k](); constructor() { super(); super[k](); }\n\
+         } return C; } }",
+    );
+    let nested_homes = homes(&nested);
+    assert!(nested_homes.len() >= 3, "{nested}");
+    assert!(!nested_homes.contains(&false), "{nested}");
+}
+
+/// A private method or accessor binds its own home, so that neither its
+/// `super` nor that of its arrows is the one of a member around the class.
+#[test]
+fn a_private_member_has_its_own_super_home() {
+    let private = |is_static: &str| {
+        format!(
+            "{is_static} #m() {{ return super.x; }}\n\
+             {is_static} get #g() {{ return () => super.x; }}\n\
+             {is_static} set #g(v) {{ super.x(v); }}\n\
+             {is_static} all() {{ this.#g = this.#g; return this.#m(); }}"
+        )
+    };
+    for (is_static, flag) in [("", "false"), ("static", "true")] {
+        let src = format!(
+            "class B {{}} class O extends B {{ m() {{ super.x;\n\
+             class C extends B {{ {} }} return C; }} }}",
+            private(is_static)
+        );
+        let ast = perry_parser::parse_typescript(&src, "home.ts").unwrap();
+        let hir = super::lower_module(&ast, "home", "home.ts").unwrap();
+        let text = format!("{hir:?}");
+        // One home for `O.m`, and one for each private member.
+        let own = format!("is_static: {flag} }}");
+        let count = text
+            .split("ClassMethodHome { ")
+            .skip(1)
+            .filter(|home| {
+                home.split_once('}')
+                    .is_some_and(|(h, _)| format!("{h}}}").ends_with(&own))
+            })
+            .count();
+        assert!(count >= 3 + usize::from(flag == "false"), "{src}\n{text}");
+        assert!(!text.contains("SuperPropertyGet { property"), "{text}");
+    }
 }
 
 #[test]

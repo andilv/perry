@@ -53,10 +53,10 @@ thread_local! {
 pub(crate) fn scan_winui_app_gc_roots(visitor: &mut perry_ffi::GcRootVisitor<'_>) {
     for slot in [&ON_ACTIVATE, &ON_TERMINATE] {
         slot.with(|slot| {
-            if let Some(callback) = slot.borrow_mut().as_mut() {
-                if *callback != 0 {
-                    visitor.visit_usize_slot(callback);
-                }
+            if let Some(callback) = slot.borrow_mut().as_mut()
+                && *callback != 0
+            {
+                visitor.visit_usize_slot(callback);
             }
         });
     }
@@ -190,7 +190,7 @@ pub fn app_run(app_handle: i64) {
             });
             host.set_presenter(presenter(restored));
             if restored == WindowState::Maximized {
-                use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWMAXIMIZED};
+                use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWMAXIMIZED, ShowWindow};
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
                 }
@@ -265,6 +265,7 @@ pub fn set_frame_autosave_name(app_handle: i64, name: Option<String>) {
 }
 
 pub fn set_timer(interval_ms: f64, callback: f64) {
+    crate::gc::ensure_registered();
     if !is_fluent() {
         perry_ui_windows::app::set_timer(interval_ms, callback);
         return;
@@ -314,6 +315,7 @@ pub(crate) fn start_runtime_pump() {
 }
 
 pub fn on_activate(callback: f64) {
+    crate::gc::ensure_registered();
     if is_fluent() {
         ON_ACTIVATE.with(|slot| *slot.borrow_mut() = Some(closure_ptr(callback)));
     } else {
@@ -322,6 +324,7 @@ pub fn on_activate(callback: f64) {
 }
 
 pub fn on_terminate(callback: f64) {
+    crate::gc::ensure_registered();
     if is_fluent() {
         ON_TERMINATE.with(|slot| *slot.borrow_mut() = Some(closure_ptr(callback)));
     } else {

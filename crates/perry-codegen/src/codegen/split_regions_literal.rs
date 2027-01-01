@@ -30,7 +30,7 @@ use perry_hir::types::Type;
 use perry_hir::{Expr, Module as HirModule, Stmt};
 
 use super::facts::{closure_captured_ids, let_counts, ref_counts, ref_set};
-use super::{names_of, report_enabled, sanitize_tsv, try_extract, BodyCtx, ModuleFacts, Shared};
+use super::{BodyCtx, ModuleFacts, Shared, names_of, report_enabled, sanitize_tsv, try_extract};
 
 /// Slots that never move: the birth representation word (`BirthShape::rep`,
 /// two bits per slot in a `u64`) describes slots `0..32`, and their lanes
@@ -349,9 +349,9 @@ pub(super) fn chunk_init_literals(
     // Bindings a value may read: declared once, with a value, earlier at the
     // top level, never written, no cell (captured or preallocated).
     let mut settled: HashSet<u32> = HashSet::new();
-    for i in 0..init.len() {
+    for stmt in init.iter_mut() {
         chunk_giant_literal(
-            &mut init[i],
+            stmt,
             &mut ctx,
             sh,
             &HashSet::new(),
@@ -360,16 +360,14 @@ pub(super) fn chunk_init_literals(
         );
         if let Stmt::Let {
             id, init: Some(_), ..
-        } = &init[i]
+        } = stmt
+            && ctx.decl_counts.get(id) == Some(&1)
+            && !facts.writes.contains(id)
+            && !facts.prealloc.contains(id)
+            && !facts.prealloc_tdz.contains(id)
+            && !ctx.captured.contains(id)
         {
-            if ctx.decl_counts.get(id) == Some(&1)
-                && !facts.writes.contains(id)
-                && !facts.prealloc.contains(id)
-                && !facts.prealloc_tdz.contains(id)
-                && !ctx.captured.contains(id)
-            {
-                settled.insert(*id);
-            }
+            settled.insert(*id);
         }
     }
 }

@@ -21,7 +21,7 @@ mod external_bytes;
 pub(crate) mod test_host;
 pub(crate) use external_bytes::host_note_external_bytes;
 #[cfg(test)]
-pub(crate) use external_bytes::{perry_gc_set_host_external_bytes_v1, HostExternalBytesV1};
+pub(crate) use external_bytes::{HostExternalBytesV1, perry_gc_set_host_external_bytes_v1};
 type EdgeCallback = unsafe extern "C" fn(*mut c_void, usize);
 type SuppressionCallback = unsafe extern "C" fn(u32);
 struct RootContext {
@@ -209,10 +209,12 @@ pub(super) fn host_precise_safepoint() -> bool {
     if !super::policy::host_precise_safepoint_allowed() {
         return false;
     }
+    let collected = super::policy::run_request_owed_to_safepoint();
     // Native drops the host finalizer deferred run here, outside every
     // no-collect region. With external bytes installed, service() below
-    // clears the pending word the finalizer armed; a remainder keeps it armed.
-    if crate::native_handle::drain_deferred_releases()
+    // clears the pending word the finalizer or a hook window armed; a
+    // remainder keeps it armed.
+    if (crate::native_handle::drain_deferred_releases() || collected)
         && !crate::native_handle::deferred_releases_pending()
         && !external_bytes::is_installed()
     {
@@ -802,11 +804,7 @@ mod tests {
         };
         let addr = &cell.word as *const u64 as usize;
         unsafe extern "C" fn dead(context: *mut c_void, addr: usize) -> u32 {
-            if context as usize == addr {
-                2
-            } else {
-                0
-            }
+            if context as usize == addr { 2 } else { 0 }
         }
         unsafe extern "C" fn alive(_: *mut c_void, _: usize) -> u32 {
             1

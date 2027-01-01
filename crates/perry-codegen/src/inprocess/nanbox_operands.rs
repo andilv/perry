@@ -29,9 +29,9 @@
 //! executable), so the hidden reference always resolves.
 
 use inkwell::module::Module;
+use llvm_sys::LLVMOpcode;
 use llvm_sys::core::*;
 use llvm_sys::prelude::*;
-use llvm_sys::LLVMOpcode;
 
 /// The function attribute codegen stamps on every function whose module may
 /// read the table (`function.rs`, `LlModule::read_nanbox_operands_from_runtime`).
@@ -50,6 +50,14 @@ fn table_index(value: u64) -> Option<usize> {
 pub(crate) fn apply(module: &Module<'_>, effective_target: &str) -> usize {
     if !effective_target.starts_with("x86_64") {
         return 0;
+    }
+    #[cfg(not(windows))]
+    if std::env::var_os("PERRY_OWNER_CHECK").is_some() {
+        unsafe extern "C" {
+            fn perry_llvm_owner_check_operands(values: *const u64, count: usize);
+        }
+        // SAFETY: `TABLE` is a constant; every call passes the same one.
+        unsafe { perry_llvm_owner_check_operands(TABLE.as_ptr(), TABLE.len()) };
     }
     // SAFETY: plain LLVM C API walks and edits of a module this thread owns;
     // every handle comes from the module and is used while it is alive.
@@ -133,9 +141,8 @@ unsafe fn table_operand(op: LLVMValueRef, i64t: LLVMTypeRef) -> Option<usize> {
 
 /// Operand indices of `inst` that may hold a table value: both operands of an
 /// integer operation or compare, the two values of a select, the value a
-/// store writes, and the arguments of a call to a non-intrinsic function (of
-/// a `gc.statepoint`, the wrapped call's arguments only). Never an operand
-/// bundle (`gc-live`, `deopt`), never an intrinsic's argument (an `immarg`
+/// store writes, and the arguments of a call to a non-intrinsic function. Never an operand
+/// bundle, never an intrinsic's argument (an `immarg`
 /// must stay a constant), never a phi's incoming value or a switch case.
 unsafe fn rewritable_operands(inst: LLVMValueRef) -> std::ops::Range<u32> {
     unsafe {
@@ -168,20 +175,7 @@ unsafe fn call_arguments(inst: LLVMValueRef) -> std::ops::Range<u32> {
         if LLVMGetIntrinsicID(callee) == 0 {
             return 0..args;
         }
-        // `gc.statepoint(i64 id, i32 patch, ptr target, i32 n, i32 flags,
-        // <n call args>, i32 0, i32 0)`: only the wrapped call's arguments.
-        let mut len = 0usize;
-        let name = LLVMGetValueName2(callee, &mut len);
-        let name = std::slice::from_raw_parts(name.cast::<u8>(), len);
-        if !name.starts_with(b"llvm.experimental.gc.statepoint") || args < 5 {
-            return 0..0;
-        }
-        let n = LLVMGetOperand(inst, 3);
-        if LLVMIsAConstantInt(n).is_null() {
-            return 0..0;
-        }
-        let n = LLVMConstIntGetZExtValue(n) as u32;
-        5..(5 + n).min(args)
+        0..0
     }
 }
 

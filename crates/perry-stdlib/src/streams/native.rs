@@ -118,12 +118,50 @@ pub(crate) fn release_native(ctx: usize) {
     token.unpin();
 }
 
+/// The bytes of a chunk, or the error that a consumer rejects with when it is
+/// none of what the consumer takes.
+pub(crate) type ChunkBytes = unsafe fn(u64) -> Result<Vec<u8>, f64>;
+
+/// What the body methods take: a Uint8Array and nothing else.
+pub(crate) unsafe fn uint8_chunk(bits: u64) -> Result<Vec<u8>, f64> {
+    let value = f64::from_bits(bits);
+    if perry_runtime::object::js_util_types_is_uint8_array(value).to_bits() != TAG_TRUE {
+        let error = make_type_error_with_message("Received non-Uint8Array chunk");
+        return Err(f64::from_bits(error));
+    }
+    Ok(subclass::body_chunk_bytes(bits).unwrap_or_default())
+}
+
+/// What a socket takes, for the body of a request: a string or any view.
+pub(crate) unsafe fn upload_chunk(bits: u64) -> Result<Vec<u8>, f64> {
+    let value = f64::from_bits(bits);
+    if JSValue::from_bits(bits).is_any_string()
+        || perry_runtime::object::js_util_types_is_array_buffer_view(value).to_bits() == TAG_TRUE
+    {
+        return Ok(subclass::body_chunk_bytes(bits).unwrap_or_default());
+    }
+    Err(f64::from_bits(not_a_chunk(value)))
+}
+
+/// Node's error for a chunk that a byte stream or a codec refuses.
+pub(super) unsafe fn not_a_chunk(value: f64) -> u64 {
+    let received = perry_runtime::validators::js_runtime_describe_received(value);
+    let received = super::readable::js_string_value_to_string(received, false).unwrap_or_default();
+    let message = format!(
+        "The \"chunk\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received {received}"
+    );
+    make_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE")
+}
+
 /// A whole-body consumer (`text()`, `arrayBuffer()`, ..). Its promise is the
 /// stream's BODY_CONSUMER_PROMISE slot.
 pub(super) struct BodyConsumer {
     bytes: Vec<u8>,
     metadata: String,
+    chunk: ChunkBytes,
     finish: fn(Vec<u8>, String) -> Result<f64, f64>,
+    /// Nobody waits for the bytes: read them without keeping them.
+    discard: bool,
 }
 
 pub(super) const BODY_READER: usize = usize::MAX - 1;
@@ -142,6 +180,8 @@ pub(crate) fn alloc_native_readable(
     dropped: Option<Rc<Cell<u32>>>,
 ) -> (RsRef, usize) {
     ensure_gc_registered();
+    #[cfg(test)]
+    super::pipe_gc::collect_at(super::pipe_gc::Point::NativeReadable);
     let stream = RsRef(alloc_readable_with_type(
         0,
         0,
@@ -225,9 +265,9 @@ pub(super) fn cancel_native(id: usize) {
 
 pub(crate) unsafe fn native_enqueue(stream: RsRef, bytes: &[u8]) {
     let id = stream.0;
-    let usable = rs_rec(RsRef(id))
-        .as_deref()
-        .is_some_and(|s| s.state == ReadableState::Readable);
+    let usable = rs_rec(RsRef(id)).as_deref().is_some_and(|s| {
+        s.state == ReadableState::Readable && s.pending_error_after_chunks().is_none()
+    });
     if !usable || bytes.is_empty() {
         return;
     }
@@ -237,10 +277,14 @@ pub(crate) unsafe fn native_enqueue(stream: RsRef, bytes: &[u8]) {
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let held = state::Held::new(&scope, id);
     let chunk = scope.root_nanbox_u64(alloc_uint8array_from_bytes(bytes));
-    js_readable_stream_controller_enqueue(
+    super::controller::controller_enqueue(
         controller_value(held.id()),
         f64::from_bits(chunk.get_nanbox_u64()),
+        false,
     );
+    if super::byob::has_pending(held.id()) {
+        super::maybe_pull(held.id());
+    }
 }
 
 pub(super) fn collect_bytes(id: usize, bytes: &[u8]) -> bool {
@@ -248,7 +292,9 @@ pub(super) fn collect_bytes(id: usize, bytes: &[u8]) -> bool {
         .as_deref_mut()
         .and_then(|s| s.body_consumer.as_mut())
     {
-        c.bytes.extend_from_slice(bytes);
+        if !c.discard {
+            c.bytes.extend_from_slice(bytes);
+        }
         true
     } else {
         false
@@ -256,16 +302,33 @@ pub(super) fn collect_bytes(id: usize, bytes: &[u8]) -> bool {
 }
 
 pub(super) unsafe fn collect_chunk(id: usize, bits: u64) -> bool {
-    if !rs_rec(RsRef(id))
+    let consumer = rs_rec(RsRef(id))
         .as_deref()
-        .is_some_and(|s| s.body_consumer.is_some())
-    {
+        .and_then(|s| s.body_consumer.as_ref())
+        .map(|c| (c.chunk, c.discard));
+    let Some((chunk, discard)) = consumer else {
         return false;
+    };
+    if discard {
+        return true;
     }
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let held = state::Held::new(&scope, id);
-    if let Some(bytes) = subclass::body_chunk_bytes(bits) {
-        collect_bytes(held.id(), &bytes);
+    match chunk(bits) {
+        Ok(bytes) => {
+            collect_bytes(held.id(), &bytes);
+        }
+        Err(error) => {
+            let promise = rs_rec(RsRef(held.id())).as_deref_mut().map(|s| {
+                s.body_consumer = None;
+                let promise = s.body_consumer_promise();
+                s.set_body_consumer_promise(std::ptr::null_mut());
+                promise
+            });
+            if let Some(promise) = promise.filter(|promise| !promise.is_null()) {
+                js_promise_reject(promise, error);
+            }
+        }
     }
     true
 }
@@ -276,6 +339,7 @@ pub(crate) unsafe fn collect_body(
     stream: RsRef,
     promise: *mut Promise,
     metadata: String,
+    chunk: ChunkBytes,
     finish: fn(Vec<u8>, String) -> Result<f64, f64>,
 ) {
     let id = stream.0;
@@ -286,12 +350,42 @@ pub(crate) unsafe fn collect_body(
             s.set_body_consumer_promise(promise);
             s.body_consumer = Some(BodyConsumer {
                 metadata,
+                chunk,
                 finish,
                 bytes: Vec::new(),
+                discard: false,
             });
         }
     }
     advance_body(id);
+}
+
+/// Cancel the source of a body that its consumer gave up. One that failed is
+/// left as it is.
+pub(crate) unsafe fn cancel_body(stream: RsRef) {
+    let undefined = f64::from_bits(TAG_UNDEFINED);
+    let canceled =
+        super::readable::js_readable_stream_cancel_inner(stream.value(), undefined, true);
+    js_promise_mark_internally_handled(canceled);
+}
+
+/// Drop the bytes a whole-body consumer holds and those still to come. The
+/// source is read on, as in Node: cancelling a `node:http` request would close
+/// the socket its response needs.
+pub(crate) fn discard_body(stream: RsRef) {
+    if let Some(c) = rs_rec(stream)
+        .as_deref_mut()
+        .and_then(|s| s.body_consumer.as_mut())
+    {
+        c.bytes = Vec::new();
+        c.discard = true;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn collected_len(stream: RsRef) -> Option<usize> {
+    let record = rs_rec(stream);
+    Some(record.as_deref()?.body_consumer.as_ref()?.bytes.len())
 }
 
 pub(super) unsafe fn advance_body(id: usize) {
@@ -345,9 +439,7 @@ pub(super) unsafe fn advance_body(id: usize) {
         .as_deref()
         .is_some_and(|s| s.body_consumer.is_some())
     {
-        // Whole-body consumption signals demand just like a reader. A
-        // transform with a zero high-water mark cannot write until then.
-        super::transform::transform_release_writes(held.id());
-        maybe_pull_force(held.id());
+        // Whole-body consumption signals demand just like a reader.
+        maybe_pull(held.id());
     }
 }

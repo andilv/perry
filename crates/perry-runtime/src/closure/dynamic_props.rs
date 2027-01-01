@@ -180,10 +180,7 @@ pub fn is_closure_ptr(ptr: usize) -> bool {
     if !ptr.is_multiple_of(std::mem::align_of::<ClosureHeader>()) {
         return false;
     }
-    let in_arena = !matches!(
-        crate::arena::classify_heap_generation(ptr),
-        crate::arena::HeapGeneration::Unknown
-    );
+    let in_arena = crate::arena::classify_cell_base(ptr).is_some();
     let tracked_header = if in_arena {
         None
     } else {
@@ -210,20 +207,20 @@ pub fn is_closure_ptr(ptr: usize) -> bool {
 }
 
 /// [`is_closure_ptr`] for a NaN-boxed value. A `POINTER_TAG` word names a
-/// GC-headed object (honest pointers), so the header type byte decides; raw
-/// untagged words keep the allocator proof.
+/// GC-headed object (honest pointers), so the header type byte decides; no
+/// other word names one.
 #[inline]
 pub fn is_closure_bits(bits: u64) -> bool {
     if let Some(header) = crate::value::addr_class::pointer_value_header(bits) {
         return header.obj_type == crate::gc::GC_TYPE_CLOSURE
             && header.gc_flags & crate::gc::GC_FLAG_FORWARDED == 0;
     }
-    bits >> 48 == 0 && is_closure_ptr(bits as usize)
+    false
 }
 
 /// C-ABI predicate: returns 1 when `value_bits` (a NaN-boxed JSValue passed as
-/// raw bits) is a closure/function — a `POINTER_TAG` value whose pointee
-/// is a `GC_TYPE_CLOSURE` cell — and 0 for objects, arrays, strings, numbers, and
+/// raw bits) is a callback — a `POINTER_TAG` value that names a closure or a
+/// Proxy around a function, see [`super::extract_closure_ptr`] — and 0 for objects, arrays, strings, numbers, and
 /// everything else. Exposed for external wrapper crates that link the runtime
 /// only by C ABI (e.g. perry-ext-http's `parse_listen_args`, #2041),
 /// which need to tell a callback argument apart from an options-object
@@ -236,7 +233,7 @@ pub extern "C" fn js_value_is_closure(value_bits: i64) -> i32 {
     if (bits & !POINTER_MASK) != POINTER_TAG {
         return 0;
     }
-    i32::from(is_closure_bits(bits))
+    i32::from(!super::extract_closure_ptr(f64::from_bits(bits)).is_null())
 }
 
 /// Get a dynamic property stored on a closure.
@@ -381,10 +378,10 @@ pub(crate) fn closure_get_dynamic_prop_keyed(
     // SAFETY: `ptr` is a proven, live closure cell.
     unsafe { crate::object::birth_unborn_family_of(ptr) };
     if let Some(proto_bits) = closure_static_prototype(ptr) {
-        if prop == "__proto__" {
-            if let Some(v) = inherited_dunder_proto(proto_bits) {
-                return v;
-            }
+        if prop == "__proto__"
+            && let Some(v) = inherited_dunder_proto(proto_bits)
+        {
+            return v;
         }
         if let Some(v) = closure_proto_chain_get(ptr, proto_bits, prop, key) {
             return v;
@@ -835,9 +832,7 @@ pub(crate) fn closure_set_via_function_prototype_descriptor(
 fn set_via_own_descriptor(ptr: usize, prop: &str, value: f64, receiver: f64) -> Option<bool> {
     if let Some(acc) = crate::object::get_accessor_descriptor(ptr, prop) {
         if acc.set == 0 {
-            crate::collection_iter::throw_type_error(&format!(
-                "Cannot set property {prop} of #<Function> which has only a getter"
-            ));
+            crate::error::throw_getter_only(receiver, prop);
         }
         unsafe { crate::object::invoke_accessor_setter(acc.set, receiver, value) };
         return Some(true);
@@ -913,10 +908,10 @@ pub fn closure_define_first_props(ptr: usize, entries: &[(&str, f64)]) -> bool {
     closure_define_first_props_with_attrs(ptr, entries, &[])
 }
 
-/// A fresh function's bag born whole on its runtime layout (`bag`, from
-/// `perry_build_runtime_record`, holding the intrinsic `length` and `name`
-/// first): installed, and the closure's shape names its keys. False, with
-/// nothing done, when the function already has a bag.
+/// A fresh function's bag born whole on the once wrapper's layout (`bag`,
+/// holding the intrinsic `length` and `name` first): installed, and the
+/// closure's shape names its keys. False, with nothing done, when the function
+/// already has a bag.
 pub(crate) fn closure_install_born_bag(ptr: usize, bag: *mut crate::object::ObjectHeader) -> bool {
     if ptr == 0 || !is_closure_ptr(ptr) {
         return false;
@@ -928,7 +923,8 @@ pub(crate) fn closure_install_born_bag(ptr: usize, bag: *mut crate::object::Obje
         }
         super::props::install_bag(ptr, bag);
     }
-    super::shape::refresh_closure_shape(ptr);
+    // SAFETY: as above.
+    unsafe { super::shape::stamp_once_wrapper_shape(ptr) };
     true
 }
 
@@ -1179,20 +1175,12 @@ pub(crate) unsafe fn closure_reads_this_from_capture(header: *const ClosureHeade
 /// `crates/perry-runtime/src/symbol.rs::js_object_set_symbol_method` — both use the LAST
 /// capture slot, i.e. `real_count - 1`, as the `this` slot for `captures_this` closures).
 pub(crate) fn clone_closure_rebind_this(closure_bits: u64, recv_box: f64) -> u64 {
-    let tag = closure_bits & 0xFFFF_0000_0000_0000;
-    if tag != 0x7FFD_0000_0000_0000 {
+    // A handle is no `POINTER_TAG` value, and such a value names an object with
+    // a header: its kind decides, without a search for the address.
+    if !is_closure_bits(closure_bits) {
         return closure_bits;
     }
     let ptr = (closure_bits & 0x0000_FFFF_FFFF_FFFF) as usize;
-    // Validate the payload is a real heap closure BEFORE any header read.
-    // `is_closure_ptr` rejects the native/fetch/proxy small-handle band, any
-    // address outside the platform heap range, misaligned pointers, AND
-    // confirms CLOSURE_MAGIC — so a mis-boxed POINTER_TAG value (a fetch handle,
-    // or an `i32 << 32` style value above the band) can't SIGSEGV the probe
-    // (#4740, #wall2). This subsumes the old hand-rolled band + magic checks.
-    if !is_closure_ptr(ptr) {
-        return closure_bits;
-    }
     unsafe {
         let header = ptr as *const ClosureHeader;
         if !closure_reads_this_from_capture(header) {

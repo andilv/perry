@@ -40,10 +40,10 @@ fn blocks(ir: &str) -> Blocks {
     for line in function.lines() {
         if !line.starts_with(char::is_whitespace) && line.ends_with(':') {
             out.push((line.trim_end_matches(':').into(), Vec::new()));
-        } else if let Some((_, body)) = out.last_mut() {
-            if !line.trim().is_empty() {
-                body.push(line.trim().into());
-            }
+        } else if let Some((_, body)) = out.last_mut()
+            && !line.trim().is_empty()
+        {
+            body.push(line.trim().into());
         }
     }
     out
@@ -73,6 +73,7 @@ fn calls<'a>(blocks: &'a Blocks, callee: &str) -> Vec<(&'a str, &'a str)> {
 
 #[test]
 fn shared_refusal_joins_the_receiver_failure_and_probe_decline() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
     for target in [
         "x86_64-unknown-linux-gnu",
         "aarch64-apple-darwin",
@@ -126,9 +127,9 @@ fn shared_refusal_joins_the_receiver_failure_and_probe_decline() {
             .split(',')
             .next()
             .unwrap();
-        assert!(blocks.iter().flat_map(|(_, b)| b).any(|line| line
-            .starts_with(&format!("{bits} = bitcast double "))
-            && line.ends_with(" to i64")));
+        assert!(blocks.iter().flat_map(|(_, b)| b).any(|line| {
+            line.starts_with(&format!("{bits} = bitcast double ")) && line.ends_with(" to i64")
+        }));
         assert!(
             !slow.iter().any(|line| line.contains("add i64")),
             "no receiver handle on this join: {slow:?}"
@@ -177,6 +178,7 @@ fn shared_refusal_joins_the_receiver_failure_and_probe_decline() {
 
 #[test]
 fn shared_refusal_is_per_site_and_keeps_the_colored_shape_proof_inline() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
     let ir = emit(&["value"], true, "x86_64-unknown-linux-gnu");
     let b = blocks(&ir);
     for prefix in ["l2c.word.", "l2c.record.", "l2c.load.", "l2c.hit."] {
@@ -188,14 +190,18 @@ fn shared_refusal_is_per_site_and_keeps_the_colored_shape_proof_inline() {
             "proof/hit must not collect: {body:?}"
         );
     }
-    assert!(block(&b, "l2c.word.")
-        .1
-        .iter()
-        .any(|line| line.contains("load i32")));
-    assert!(block(&b, "l2c.record.")
-        .1
-        .iter()
-        .any(|line| line.contains("and i64")));
+    assert!(
+        block(&b, "l2c.word.")
+            .1
+            .iter()
+            .any(|line| line.contains("load i32"))
+    );
+    assert!(
+        block(&b, "l2c.record.")
+            .1
+            .iter()
+            .any(|line| line.contains("and i64"))
+    );
     let slot = block(&b, "l2c.load.")
         .1
         .iter()
@@ -219,11 +225,13 @@ fn shared_refusal_is_per_site_and_keeps_the_colored_shape_proof_inline() {
 
 #[test]
 fn shared_refusal_preserves_length_and_required_global_entries() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
     let ir = emit(&["length"], false, "x86_64-unknown-linux-gnu");
     let b = blocks(&ir);
     assert!(calls(&b, "js_object_get_field_value").is_empty());
     assert_eq!(calls(&b, "js_object_get_field_slow").len(), 1);
-    assert_eq!(calls(&b, "js_value_length_property_f64").len(), 1);
+    // The refusal, and a growing string in the inline-string arm.
+    assert_eq!(calls(&b, "js_value_length_property_f64").len(), 2);
     assert_eq!(calls(&b, "perry_probe_get_length").len(), 1);
     for prefix in ["pget.recv_sso.", "pget.strlen_heap.", "pget.array_length."] {
         block(&b, prefix);
@@ -244,9 +252,9 @@ fn shared_refusal_preserves_length_and_required_global_entries() {
 
 #[test]
 fn shared_refusal_keeps_collection_and_binding_probe_semantics() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
     for (key, probe) in [
         ("size", "perry_probe_get"),
-        ("0", "perry_probe_get_binding"),
         ("#private", "perry_probe_get_binding"),
     ] {
         let ir = emit(&[key], false, "x86_64-unknown-linux-gnu");
@@ -258,11 +266,26 @@ fn shared_refusal_keeps_collection_and_binding_probe_semantics() {
             block(&b, "pget.collection_kind.");
             let (_, body) = block(&b, "pget.collection_size.");
             assert!(body.iter().any(|line| line.contains("load i32")));
-            assert!(!body
-                .iter()
-                .any(|line| line.contains("@js_object_get_field")));
+            assert!(
+                !body
+                    .iter()
+                    .any(|line| line.contains("@js_object_get_field"))
+            );
         }
     }
+}
+
+/// An Array lists an index with attributes (`Object.freeze`,
+/// `defineProperty`) in its named layout without the value: the probe's hit
+/// there is no answer, so an index name goes to the complete read.
+#[test]
+fn an_index_name_is_read_by_the_complete_read_only() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
+    let ir = emit(&["0"], false, "x86_64-unknown-linux-gnu");
+    let b = blocks(&ir);
+    assert!(calls(&b, "perry_probe_get_binding").is_empty());
+    assert!(calls(&b, "perry_probe_get").is_empty());
+    assert_eq!(calls(&b, "js_object_get_field_value").len(), 1);
 }
 
 /// `.size` on a native Map/Set answers from the storage word only while that
@@ -272,6 +295,7 @@ fn shared_refusal_keeps_collection_and_binding_probe_semantics() {
 /// size load has no other way in.
 #[test]
 fn collection_size_storage_answer_requires_the_intrinsic_chain() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
     // wasm32 is the one 32-bit layout codegen emits, and only with its feature.
     let wasm = cfg!(feature = "target-wasi").then_some("wasm32-wasip1");
     let lp64 = [
@@ -307,9 +331,10 @@ fn collection_size_storage_answer_requires_the_intrinsic_chain() {
             meta.iter().any(|l| l.contains(&format!("load {width}"))),
             "{target}: {meta:?}"
         );
-        assert!(meta
-            .iter()
-            .any(|l| l.contains(&format!("icmp eq {width}")) && l.ends_with(", 0")));
+        assert!(
+            meta.iter()
+                .any(|l| l.contains(&format!("icmp eq {width}")) && l.ends_with(", 0"))
+        );
         let meta_exit = meta.last().unwrap();
         assert!(
             names(meta_exit, intrinsic_label) && names(meta_exit, other_label),
@@ -362,4 +387,41 @@ fn collection_meta_offsets_match_the_runtime() {
         pinned(set, "offset_of!(SetHeader, meta) == "),
         [set64, set32]
     );
+}
+
+/// The runtime defines the atom of `name` too, and the link may keep that one,
+/// which has no colour. `label` is a key that only the program has.
+#[test]
+fn every_coloured_key_has_a_record_that_only_codegen_defines() {
+    for target in [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        #[cfg(feature = "target-wasi")]
+        "wasm32-wasip1",
+        #[cfg(feature = "target-wasi")]
+        "wasm32-wasip2",
+    ] {
+        for (key, record) in [
+            ("name", "@perry_colour_atom_6e616d65 ="),
+            ("label", "@perry_colour_atom_6c6162656c ="),
+        ] {
+            let ir = emit(&[key], true, target);
+            let atom = record.replace("colour_", "");
+            for (symbol, flags) in [
+                (record, "[i8 1, i8 1, i8 0]"),
+                (&atom[..], "[i8 1, i8 0, i8 0]"),
+            ] {
+                let mut rows = ir.lines().filter(|line| line.starts_with(symbol));
+                assert!(
+                    rows.next().is_some_and(|line| line.contains(flags)),
+                    "{target}: {symbol}"
+                );
+                assert!(rows.next().is_none(), "{target}: duplicate {symbol}");
+            }
+            assert!(
+                !emit(&[key], false, target).contains(record),
+                "{target}: {key}"
+            );
+        }
+    }
 }

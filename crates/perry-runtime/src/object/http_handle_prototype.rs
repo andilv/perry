@@ -4,7 +4,7 @@
 //! properties follow the effective prototype, including explicit null links.
 use crate::value::JSValue;
 
-use super::class_registry::{http_server_handle_kind_probe, HttpServerHandleKind};
+use super::class_registry::{HttpServerHandleKind, http_server_handle_kind_probe};
 use crate::feature_hooks::Hook;
 
 /// `node_stream::is_builtin_stream_method`. Filled where perry-ext-http
@@ -64,7 +64,7 @@ pub(crate) fn inherited_field(
     }
     .to_vec();
     let mut proto = scope.root_nanbox_f64(of_handle(handle_id)?);
-    let receiver = f64::from_bits(crate::value::HANDLE_TAG | handle_id as u64);
+    let receiver = f64::from_bits(crate::value::JSValue::handle(handle_id).bits());
     loop {
         let value = proto.get_nanbox_f64();
         if !JSValue::from_bits(value.to_bits()).is_pointer() {
@@ -149,7 +149,16 @@ pub(crate) fn field(handle_id: usize, key: *const crate::StringHeader) -> Option
         ),
         HttpServerHandleKind::Http2ServerRequest => matches!(
             name,
-            "_events" | "_readableState" | "_maxListeners" | "_eventsCount"
+            "_events"
+                | "_readableState"
+                | "_maxListeners"
+                | "_eventsCount"
+                // Readable accessors whose state lives in the native request.
+                | "readable"
+                | "readableEnded"
+                | "destroyed"
+                | "closed"
+                | "errored"
         ),
         HttpServerHandleKind::Http2ServerResponse => matches!(
             name,
@@ -168,7 +177,9 @@ pub(crate) fn field(handle_id: usize, key: *const crate::StringHeader) -> Option
         let is_builtin_stream_method = IS_BUILTIN_STREAM_METHOD.get().expect(
             "an http server handle in a program compiled without the stream runtime family",
         );
-        if is_builtin_stream_method(f64::from_bits(value.bits()), name) {
+        // `off` is `removeListener` under a second name.
+        let builtin = |name| is_builtin_stream_method(f64::from_bits(value.bits()), name);
+        if builtin(name) || (name == "off" && builtin("removeListener")) {
             return Some(native());
         }
         return Some(value);
@@ -176,12 +187,10 @@ pub(crate) fn field(handle_id: usize, key: *const crate::StringHeader) -> Option
     let canonical = scope.root_nanbox_f64(native_prototype(handle_id)?);
     let effective = scope.root_nanbox_f64(of_handle(handle_id)?);
     let reaches_native = canonical.get_nanbox_u64() == effective.get_nanbox_u64()
-        || unsafe {
-            super::native_call_method::js_object_is_prototype_of_value(
-                canonical.get_nanbox_f64(),
-                effective.get_nanbox_f64(),
-            )
-        };
+        || super::js_object_is_prototype_of_value(
+            canonical.get_nanbox_f64(),
+            effective.get_nanbox_f64(),
+        );
     Some(if reaches_native {
         native()
     } else {
@@ -190,16 +199,30 @@ pub(crate) fn field(handle_id: usize, key: *const crate::StringHeader) -> Option
 }
 
 /// `handle.constructor` once the handle dispatch answered `dispatched`: the
-/// constructor a dispatcher knows (an http server handle's, #13802), else the
-/// empty stub every other registry handle reads, so `data.constructor.name`
-/// duck-typing stays safe.
-pub(crate) fn constructor_or_stub(dispatched: f64) -> JSValue {
+/// constructor a dispatcher knows (an http server handle's, #13802) or a program
+/// stored, else the one the handle's prototype has, else the empty stub, so
+/// `data.constructor.name` duck-typing stays safe on a handle without a class.
+/// A program can store undefined too.
+pub(crate) fn constructor_or_stub(handle_id: usize, dispatched: f64) -> JSValue {
     let value = JSValue::from_bits(dispatched.to_bits());
-    if value.is_pointer() {
-        value
-    } else {
-        JSValue::from_bits(super::null_stub_value().to_bits())
+    if !value.is_undefined()
+        || super::handle_expando::handle_expando_has(handle_id as i64, "constructor")
+    {
+        return value;
     }
+    let handle = f64::from_bits(crate::value::JSValue::handle(handle_id).bits());
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let proto = scope.root_nanbox_f64(super::object_ops::get_prototype_of_resolved(handle));
+    if JSValue::from_bits(proto.get_nanbox_u64()).is_pointer() {
+        let key = crate::string::canonical_key(b"constructor");
+        let key = crate::value::js_nanbox_string(key as i64);
+        let inherited = crate::proxy::js_reflect_get(proto.get_nanbox_f64(), key, handle);
+        let inherited = JSValue::from_bits(inherited.to_bits());
+        if !inherited.is_undefined() {
+            return inherited;
+        }
+    }
+    JSValue::from_bits(super::null_stub_value().to_bits())
 }
 
 #[cfg(test)]

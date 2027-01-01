@@ -6,10 +6,11 @@
 //! reached — fails here rather than only in the gap suite.
 
 use crate::temp_root_coverage::main_ir_for;
-use crate::{compile_module, CompileOptions};
+use crate::{CompileOptions, compile_module};
 use perry_hir::types::Type;
 use perry_hir::{
-    BinaryOp, CompareOp, Expr, Function, Module, Param, Stmt, SwitchCase, UnaryOp, UpdateOp,
+    BinaryOp, CompareOp, Expr, Function, Module, ObjectPart, Param, Stmt, SwitchCase, UnaryOp,
+    UpdateOp,
 };
 
 const X: u32 = 1;
@@ -80,6 +81,7 @@ fn param(id: u32, ty: Type) -> Param {
         default: None,
         decorators: Vec::new(),
         is_rest: false,
+        optional: false,
         arguments_object: None,
     }
 }
@@ -279,6 +281,56 @@ fn literal_cases_are_tested_inline_and_other_cases_keep_the_helper() {
     );
 }
 
+/// A case expression can collect, and a property's value has no root of its
+/// own: each comparison reads the discriminant from its root, below the case
+/// expression, and one block releases that root on every way out of the tests.
+#[test]
+fn a_switch_value_is_read_from_its_root_after_every_collecting_case() {
+    let read = |id, name: &str| Expr::PropertyGet {
+        byte_offset: 0,
+        byte_end: 0,
+        object: Box::new(Expr::LocalGet(id)),
+        property: name.to_string(),
+    };
+    let switch = |tests| {
+        vec![
+            let_any(R, "r", Expr::Undefined),
+            switch_on(read(X, "url"), tests),
+        ]
+    };
+    let ir = init_ir(
+        "switch_collecting_cases",
+        switch(vec![read(Y, "a"), read(Y, "b")]),
+    );
+    let lines: Vec<&str> = ir.lines().map(str::trim).collect();
+    let mut compared = 0;
+    for (at, line) in lines.iter().enumerate() {
+        let Some((_, args)) = line.split_once("call i32 @js_switch_strict_equals(double ") else {
+            continue;
+        };
+        compared += 1;
+        let value = args.split(',').next().unwrap();
+        let defined = lines[..at]
+            .iter()
+            .rposition(|line| line.starts_with(&format!("{value} = ")))
+            .unwrap_or_else(|| panic!("no definition of {value}:\n{ir}"));
+        assert!(
+            !lines[defined..at]
+                .iter()
+                .any(|line| line.contains("@js_object_get_field")),
+            "the switch value {value} is older than the case value:\n{ir}"
+        );
+    }
+    assert_eq!(compared, 2, "{ir}");
+    assert!(ir.contains("switch.chosen"), "{ir}");
+
+    let ir = init_ir(
+        "switch_literal_cases",
+        switch(vec![Expr::String("a".to_string()), Expr::Bool(true)]),
+    );
+    assert!(!ir.contains("switch.chosen"), "{ir}");
+}
+
 // ---------------------------------------------------------------------------
 // Math.max / Math.min
 // ---------------------------------------------------------------------------
@@ -320,7 +372,7 @@ fn two_argument_math_max_min_use_intrinsics_behind_a_plain_double_test() {
         )],
     );
     assert!(
-        !ir.contains("@js_math_max_array("),
+        !ir.contains("call double @js_math_minmax_spread("),
         "proven numbers need no helper:\n{ir}"
     );
 }
@@ -343,10 +395,7 @@ fn nary_math_max_min_fold_inline_without_an_array() {
             ),
         ],
     );
-    assert!(
-        !ir.contains("@js_math_min_array(") && !ir.contains("@js_math_max_array("),
-        "{ir}"
-    );
+    assert!(!ir.contains("call double @js_math_minmax_spread("), "{ir}");
     assert!(!ir.contains("@js_array_alloc("), "{ir}");
     assert_eq!(
         ir.matches("@llvm.maximum.f64(").count()
@@ -366,7 +415,7 @@ fn nary_math_max_min_fold_inline_without_an_array() {
             ]),
         )],
     );
-    assert!(!ir.contains("@js_math_min_array("), "{ir}");
+    assert!(!ir.contains("call double @js_math_minmax_spread("), "{ir}");
     assert!(!ir.contains("@js_array_alloc("), "{ir}");
     assert!(
         ir.contains("@js_math_min_3("),
@@ -594,4 +643,106 @@ fn empty_literal_builders_start_with_an_ordinary_shape() {
     );
     assert!(ir.contains("call i64 @js_object_alloc_plain("), "{ir}");
     assert!(!ir.contains("call i64 @js_object_alloc("), "{ir}");
+}
+
+/// `{ k: 1, ...x, <key>: <last> }`.
+fn spread(key: &str, last: Expr) -> Stmt {
+    let parts = vec![
+        ObjectPart::Define("k".into(), Expr::Integer(1)),
+        ObjectPart::Spread(Expr::LocalGet(X)),
+        ObjectPart::Define(key.into(), last),
+    ];
+    let_any(R, "r", Expr::ObjectSpread { parts })
+}
+
+fn spread_ir(key: &str, last: Expr) -> String {
+    init_ir("spread_around.ts", vec![spread(key, last)])
+}
+
+/// The value after the spread collects: its store owes the barrier. The census
+/// reads the functions that follow a line break.
+pub(super) fn spread_after_ir() -> String {
+    let ir = spread_ir("m", Expr::Array(vec![Expr::LocalGet(Y)], None));
+    format!("\n{ir}")
+}
+
+/// One copy with the keys around the spread, looked up in the agent's table.
+/// The place of the spread owns a constant and no state. Only an ELF
+/// executable names the class states of the page heap by their symbol.
+#[cfg(not(feature = "native-frontend-host"))]
+#[test]
+fn a_spread_copies_with_the_keys_around_it_and_keeps_no_state() {
+    for (target, states) in [
+        (
+            "x86_64-unknown-linux-gnu",
+            "@llvm.threadlocal.address.p0(ptr @PERRY_PHEAP_STATES)",
+        ),
+        ("x86_64-pc-windows-msvc", "call ptr @js_pheap_states()"),
+    ] {
+        spread_keeps_no_state(target, states);
+    }
+}
+
+#[cfg(not(feature = "native-frontend-host"))]
+fn spread_keeps_no_state(target: &str, states: &str) {
+    let mut module = Module::new("spread_around.ts");
+    module.init = vec![
+        let_any(X, "x", Expr::Undefined),
+        spread("m", Expr::Integer(2)),
+    ];
+    let mut options = super::class_field_barrier_tests::ir_opts();
+    options.target = Some(target.into());
+    let ir = compile_module(&module, options).expect("module compiles");
+    let ir = String::from_utf8(ir).expect("LLVM IR is UTF-8");
+    assert_eq!(
+        ir.matches("call i64 @perry_object_spread_copy(").count(),
+        1,
+        "{ir}"
+    );
+    let fallback = block_body(&ir, "spread.runtime");
+    assert!(fallback.contains("@js_object_spread_keys("), "{fallback}");
+    // The result is born in the page heap, as a literal is: the shared state
+    // never opens, and a copy that bumps it always ends in the runtime.
+    assert!(ir.contains(states), "{target}: {ir}");
+    assert!(!ir.contains("p0(ptr @PERRY_INLINE_ARENA_STATE)"), "{ir}");
+    assert!(!ir.contains("call ptr @js_inline_arena_state("), "{ir}");
+    let foreign = block_body(&ir, "spread.foreign");
+    assert!(!foreign.contains("call "), "{foreign}");
+    assert!(!ir.contains("call i64 @js_object_alloc_plain("), "{ir}");
+    let constant = ir.lines().find(|line| line.contains("_spread = "));
+    assert!(
+        constant.is_none_or(|line| line.contains(" constant ")),
+        "{ir}"
+    );
+}
+
+/// An image that can be unloaded names no keys by an address of its own.
+#[test]
+fn a_spread_in_an_unloadable_image_defines_its_keys_by_name() {
+    let mut module = Module::new("spread_unloadable.ts");
+    module.init = vec![
+        let_any(X, "x", Expr::Undefined),
+        spread("m", Expr::Integer(2)),
+    ];
+    for (unloadable, defined) in [(false, 0), (true, 2)] {
+        let mut options = super::class_field_barrier_tests::ir_opts();
+        options.unloadable_image = unloadable;
+        let ir = compile_module(&module, options).expect("module compiles");
+        let ir = String::from_utf8(ir).expect("LLVM IR is UTF-8");
+        let calls = ir.matches("call double @js_object_literal_define(").count();
+        assert_eq!(calls, defined, "{ir}");
+        let unnamed = ir.contains("_spread = private constant { ptr, i64 } { ptr null,");
+        assert_eq!(unnamed, unloadable, "{ir}");
+    }
+}
+
+/// A copy takes 65,535 bytes of names, `k`, the terminators and the key after
+/// the spread together. A key past that is defined by name.
+#[test]
+fn a_spread_leaves_a_key_that_its_name_bytes_cannot_hold() {
+    for (length, by_name) in [(65_532, false), (65_533, true)] {
+        let ir = spread_ir(&"m".repeat(length), Expr::Integer(2));
+        let defined = ir.contains("call double @js_object_literal_define(");
+        assert_eq!(defined, by_name, "a key of {length} bytes");
+    }
 }

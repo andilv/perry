@@ -12,7 +12,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use super::{store_at, typed_array_alloc, TypedArrayHeader, KIND_BIGINT64, KIND_BIGUINT64};
+use super::{KIND_BIGINT64, KIND_BIGUINT64, TypedArrayHeader, store_at, typed_array_alloc};
 
 #[inline]
 pub(super) fn validate_copy_kinds(dst_kind: u8, src_kind: u8) {
@@ -108,12 +108,11 @@ pub(crate) fn to_bigint_for_store(value: f64) -> f64 {
         // expando runs it first (test262 ctors-bigint/object-arg/
         // throws-setting-obj-* — the patch may throw, observably).
         let addr = (value.to_bits() & 0x0000_FFFF_FFFF_FFFF) as usize;
-        if crate::typedarray::lookup_typed_array_kind(addr).is_some() {
-            if let Some(p) =
+        if crate::typedarray::lookup_typed_array_kind(addr).is_some()
+            && let Some(p) =
                 unsafe { crate::typedarray_props::typed_array_own_to_primitive_number(addr, value) }
-            {
-                return to_bigint_for_store(p);
-            }
+        {
+            return to_bigint_for_store(p);
         }
     }
     crate::bigint_coerce::to_bigint_not_typed_array(value)

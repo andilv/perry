@@ -3,7 +3,7 @@ use anyhow::Result;
 use swc_ecma_ast as ast;
 
 use crate::ir::*;
-use crate::lower::{lower_expr, LoweringContext};
+use crate::lower::{LoweringContext, lower_expr};
 use crate::lower_patterns::*;
 use crate::lower_types::*;
 
@@ -22,6 +22,8 @@ fn canonical_native_parent_name<'a>(ctx: &'a LoweringContext, name: &str) -> Opt
             "stream/web" | "node:stream/web",
             Some(class @ ("ReadableStream" | "WritableStream" | "TransformStream")),
         )) => Some(class),
+        // `module.exports` of `node:events` is the `EventEmitter` constructor.
+        Some(("events", Some("default"))) => Some("EventEmitter"),
         _ => None,
     }
 }
@@ -46,17 +48,30 @@ fn is_genuine_node_stream_parent(ctx: &LoweringContext, name: &str) -> bool {
     }
 }
 
-/// `AsyncResource` and `AsyncLocalStorage` are exports of `node:async_hooks`,
-/// not globals. A parent with one of these names is the native class only when
-/// its binding is that export: an import, or a destructuring of
-/// `require("async_hooks")` (recorded even inside a CJS wrapper). Any other
-/// binding with the same name (a program class, a stub) is an ordinary parent.
-fn binds_async_hooks_export(ctx: &LoweringContext, name: &str, export: &str) -> bool {
+/// The node module that exports heritage class `export`, which is no global.
+fn native_parent_module(export: &str) -> Option<&'static str> {
+    match export {
+        "EventEmitter" | "EventEmitterAsyncResource" => Some("events"),
+        "AsyncLocalStorage" | "AsyncResource" => Some("async_hooks"),
+        _ => None,
+    }
+}
+
+/// A parent named like a module's class (`native_parent_module`) is the
+/// native class only when its binding is that export: an import, or a
+/// destructuring of the module's `require` (recorded even inside a CJS
+/// wrapper). Any other binding with the same name (a program class, a stub,
+/// the default import of a package or of the module) is an ordinary parent,
+/// read at the class definition.
+fn binds_native_parent_export(ctx: &LoweringContext, name: &str, export: &str) -> bool {
+    let Some(owner) = native_parent_module(export) else {
+        return false;
+    };
     let imported = matches!(
         ctx.lookup_native_module(name),
         Some((module, Some(e))) if e == export
-            && module.strip_prefix("node:").unwrap_or(module) == "async_hooks"
-    );
+            && module.strip_prefix("node:").unwrap_or(module) == owner
+    ) || canonical_native_parent_name(ctx, name) == Some(export);
     imported
         || ctx
             .require_destructured_native_locals
@@ -64,7 +79,76 @@ fn binds_async_hooks_export(ctx: &LoweringContext, name: &str, export: &str) -> 
             .is_some_and(|key| key == export)
 }
 
+/// `name` is the Web Streams class `export`: the global of that name, or an
+/// import of `stream/web`'s export. (A lexical local wins over every native
+/// parent, `locally_shadowed`.)
+fn binds_web_stream(ctx: &LoweringContext, name: &str, export: &str) -> bool {
+    if let Some((module, imported)) = ctx.lookup_builtin_named_import(name) {
+        return module.strip_prefix("node:").unwrap_or(module) == "stream/web"
+            && imported == export;
+    }
+    canonical_native_parent_name(ctx, name) == Some(export)
+        || name == export
+            && ctx.lookup_native_module(name).is_none()
+            && ctx.lookup_imported_func(name).is_none()
+            && ctx.lookup_class(name).is_none()
+}
+
+/// The `(module, class)` tag of a class whose parent identifier `name` is
+/// the native class `export` (`canonical_native_parent_name`), for the
+/// runtime's subclass initializers (codegen `Expr::SuperCall`). The parent's
+/// name stays in `extends_name` beside it.
+pub(crate) fn native_class_parent(
+    ctx: &LoweringContext,
+    name: &str,
+    export: &str,
+) -> Option<(String, String)> {
+    let module = match export {
+        "EventEmitter" | "EventEmitterAsyncResource" | "AsyncLocalStorage" | "AsyncResource"
+            if binds_native_parent_export(ctx, name, export) =>
+        {
+            native_parent_module(export)?
+        }
+        // The Web Streams classes are globals and exports of `stream/web`.
+        "ReadableStream" | "WritableStream" | "TransformStream"
+            if binds_web_stream(ctx, name, export) =>
+        {
+            match export {
+                "ReadableStream" => "readable_stream",
+                "WritableStream" => "writable_stream",
+                _ => "transform_stream",
+            }
+        }
+        // A classic node:stream class. The dynamic parent registration would
+        // refuse it: the export is callable but no registered class.
+        "Readable" | "Writable" | "Duplex" | "Transform" | "PassThrough"
+            if is_genuine_node_stream_parent(ctx, name) =>
+        {
+            "node_stream"
+        }
+        _ => return None,
+    };
+    Some((module.to_string(), export.to_string()))
+}
+
+/// `name` spells a class of a node module but binds something else: codegen
+/// must not find the native class under it, so the class keeps no static
+/// parent name.
+fn hides_native_parent(ctx: &LoweringContext, name: &str) -> bool {
+    native_parent_module(name).is_some()
+        && !binds_native_parent_export(ctx, name, name)
+        && ctx.lookup_class(name).is_none()
+}
+
+/// Codegen finds a native parent by the name of its export (`extends_name`), and
+/// a class of the program with that name takes its place there. Such a parent is
+/// evaluated at the class definition instead, as any binding is.
+fn native_parent_is_displaced(ctx: &LoweringContext, native: bool, export: &str) -> bool {
+    native && ctx.program_class_names.contains(export)
+}
+
 mod class_heritage;
+mod class_reservations;
 mod decl_self_binding;
 pub(crate) use decl_self_binding::{
     annotate_cjs_class_ref, declared_static_field_names, fresh_class_decl_self_binding,
@@ -78,6 +162,7 @@ pub(crate) use class_heritage::lower_class_heritage_expr;
 use class_heritage::*;
 pub(crate) use from_ast::lower_class_from_ast;
 pub(crate) use member_helpers::capture_class_source;
+pub(super) use member_helpers::static_method_key;
 use member_helpers::{
     define_named_method, generic_computed_member_key, lower_generic_computed_class_member,
     noncomputed_member_registration_name, record_class_accessor, runtime_instance_accessor_names,
@@ -107,12 +192,11 @@ pub(super) fn collect_this_field_assigns(expr: &ast::Expr, out: &mut Vec<String>
             // `this.a`, so collect the RHS first to keep Object.keys in
             // the same insertion order Node produces (`b` then `a`).
             collect_this_field_assigns(&assign.right, out);
-            if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(mem)) = &assign.left {
-                if let ast::Expr::This(_) = &*mem.obj {
-                    if let ast::MemberProp::Ident(prop_ident) = &mem.prop {
-                        out.push(prop_ident.sym.to_string());
-                    }
-                }
+            if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(mem)) = &assign.left
+                && let ast::Expr::This(_) = &*mem.obj
+                && let ast::MemberProp::Ident(prop_ident) = &mem.prop
+            {
+                out.push(prop_ident.sym.to_string());
             }
         }
         ast::Expr::Seq(seq) => {
@@ -305,17 +389,28 @@ pub fn lower_class_decl(
     class_decl: &ast::ClassDecl,
     is_exported: bool,
 ) -> Result<Class> {
+    ctx.in_class_code(|ctx| lower_class_decl_strict(ctx, class_decl, is_exported))
+}
+
+fn lower_class_decl_strict(
+    ctx: &mut LoweringContext,
+    class_decl: &ast::ClassDecl,
+    is_exported: bool,
+) -> Result<Class> {
     // Resolve through any active scope-local rename so a disambiguated
     // duplicate class registers (and self-references) under its unique name.
     let name = ctx.resolve_class_name(class_decl.ident.sym.as_str());
+    let with_body = |class: ast::Class| ast::ClassDecl {
+        ident: class_decl.ident.clone(),
+        declare: class_decl.declare,
+        class: Box::new(class),
+    };
+    let last_definitions =
+        super::repeated_member_keys::with_last_definitions(&class_decl.class).map(with_body);
+    let class_decl = last_definitions.as_ref().unwrap_or(class_decl);
     let synthesized =
-        super::class_field_assign::with_synthesized_constructor(ctx, &class_decl.class).map(
-            |class| ast::ClassDecl {
-                ident: class_decl.ident.clone(),
-                declare: class_decl.declare,
-                class: Box::new(class),
-            },
-        );
+        super::class_field_assign::with_synthesized_constructor(ctx, &class_decl.class)
+            .map(with_body);
     let class_decl = synthesized.as_ref().unwrap_or(class_decl);
     let field_inits = super::class_field_assign::assigned_field_inits(ctx, &class_decl.class);
     // #11157: consume the declaration arm's request before anything below can
@@ -327,7 +422,7 @@ pub fn lower_class_decl(
     let class_id = match ctx.lookup_class(&name) {
         Some(id) => id,
         None => {
-            let id = ctx.fresh_class();
+            let id = ctx.fresh_class(&name);
             ctx.register_class(name.clone(), id);
             id
         }
@@ -352,29 +447,27 @@ pub fn lower_class_decl(
     const CJS_ANONYMOUS_DEFAULT: &str = "__perry_cjs_default__";
     if class_decl.ident.sym.as_ref() == CJS_ANONYMOUS_DEFAULT {
         ctx.class_display_names.insert(class_id, String::new());
-        if let Some(source) = ctx.class_source_text.get_mut(&class_id) {
-            if let Some(after_class) = source.strip_prefix("class") {
-                let trimmed = after_class.trim_start();
-                if let Some(after_name) = trimmed.strip_prefix(CJS_ANONYMOUS_DEFAULT) {
-                    let name_is_complete = after_name.as_bytes().first().is_none_or(|byte| {
-                        !byte.is_ascii_alphanumeric() && *byte != b'_' && *byte != b'$'
-                    });
-                    if name_is_complete {
-                        *source = format!("class{after_name}").into();
-                    }
+        if let Some(source) = ctx.class_source_text.get_mut(&class_id)
+            && let Some(after_class) = source.strip_prefix("class")
+        {
+            let trimmed = after_class.trim_start();
+            if let Some(after_name) = trimmed.strip_prefix(CJS_ANONYMOUS_DEFAULT) {
+                let name_is_complete = after_name.as_bytes().first().is_none_or(|byte| {
+                    !byte.is_ascii_alphanumeric() && *byte != b'_' && *byte != b'$'
+                });
+                if name_is_complete {
+                    *source = format!("class{after_name}").into();
                 }
             }
         }
     }
-    if let Some(ast::Expr::Ident(parent)) = class_decl.class.super_class.as_deref() {
-        if let Some(crate::lower::fn_ctor_env::FnCtorShape::DynCtor(kind)) =
+    if let Some(ast::Expr::Ident(parent)) = class_decl.class.super_class.as_deref()
+        && let Some(crate::lower::fn_ctor_env::FnCtorShape::DynCtor(kind)) =
             ctx.fn_ctor_env.entries.get(parent.sym.as_ref()).cloned()
-        {
-            if let Some(forward_args) = dynamic_function_forwarding_mode(&class_decl.class) {
-                ctx.dynamic_function_subclasses
-                    .insert(name.clone(), (kind, forward_args));
-            }
-        }
+        && let Some(forward_args) = dynamic_function_forwarding_mode(&class_decl.class)
+    {
+        ctx.dynamic_function_subclasses
+            .insert(name.clone(), (kind, forward_args));
     }
 
     // Set current class for arrow function `this` capture tracking
@@ -464,58 +557,7 @@ pub fn lower_class_decl(
                 let canonical_parent_name = canonical_native_parent_name(ctx, &parent_name)
                     .unwrap_or(&parent_name)
                     .to_string();
-                // First check if it's a native module class
-                let native_parent = match canonical_parent_name.as_str() {
-                    "EventEmitter" => Some(("events".to_string(), "EventEmitter".to_string())),
-                    "EventEmitterAsyncResource" => Some((
-                        "events".to_string(),
-                        "EventEmitterAsyncResource".to_string(),
-                    )),
-                    export @ ("AsyncLocalStorage" | "AsyncResource")
-                        if binds_async_hooks_export(ctx, &parent_name, export) =>
-                    {
-                        Some(("async_hooks".to_string(), export.to_string()))
-                    }
-                    // Issue #562: user classes extending the Web Streams
-                    // base classes get a runtime-side subclass-init shim
-                    // wired through `Expr::SuperCall` (codegen). The
-                    // `extends_name` is also retained so the existing
-                    // `native_extends.is_some()` branch below still
-                    // populates it for the inheritance walks elsewhere
-                    // (vtable, hasOwn, etc.) that key on the parent name.
-                    "ReadableStream" => {
-                        Some(("readable_stream".to_string(), "ReadableStream".to_string()))
-                    }
-                    "WritableStream" => {
-                        Some(("writable_stream".to_string(), "WritableStream".to_string()))
-                    }
-                    "TransformStream" => Some((
-                        "transform_stream".to_string(),
-                        "TransformStream".to_string(),
-                    )),
-                    // #1545: classic node:stream base classes. Recognising them
-                    // as native parents (rather than letting the unknown-Ident
-                    // arm capture `extends_expr`) avoids the dynamic
-                    // parent-registration throw ("Class extends value is not a
-                    // constructor") — a node:stream export is a callable but not
-                    // a registered class constructor. The `super(opts)` codegen
-                    // arm (`lower_node_stream_super_init`) and the runtime
-                    // `js_node_stream_*_subclass_init` helpers, which install the
-                    // native stream methods directly onto `this`, were already
-                    // built; this is the missing HIR wiring. Keep in lockstep
-                    // with the parallel arm in `lower_class_from_ast` below.
-                    //
-                    // Gate the classic node:stream names on `is_genuine_node_stream_parent`
-                    // so a userland stream-shim binding (readable-stream's
-                    // `Transform`, winston) falls through to the dynamic
-                    // `extends_expr` parent path and runs its real constructor.
-                    "Readable" | "Writable" | "Duplex" | "Transform" | "PassThrough"
-                        if is_genuine_node_stream_parent(ctx, &parent_name) =>
-                    {
-                        Some(("node_stream".to_string(), canonical_parent_name.clone()))
-                    }
-                    _ => None,
-                };
+                let native_parent = native_class_parent(ctx, &parent_name, &canonical_parent_name);
                 // A lexical local shadowing the parent name must win over the native
                 // parent — the in-scope local IS the real parent value. Check it
                 // BEFORE `native_parent` so `const EventEmitter = …; class X extends
@@ -547,7 +589,12 @@ pub fn lower_class_decl(
                     .is_some_and(|key| *key == canonical_parent_name);
                 let locally_shadowed = ctx.heritage_ident_is_lexical_local(&parent_name)
                     && !require_native_reexport
-                    && shared_first_parent.is_none();
+                    && shared_first_parent.is_none()
+                    || native_parent_is_displaced(
+                        ctx,
+                        native_parent.is_some() || require_native_reexport,
+                        &canonical_parent_name,
+                    );
                 if native_parent.is_some() && !locally_shadowed {
                     // Keep `extends_name` populated alongside `native_extends`
                     // so SuperCall codegen + downstream chain walks still
@@ -604,7 +651,11 @@ pub fn lower_class_decl(
                         // but extends_expr takes precedence on the
                         // method-dispatch path.
                         match lower_class_heritage_expr(ctx, super_class) {
-                            Ok(expr) => (None, Some(parent_name), None, Some(Box::new(expr))),
+                            Ok(expr) => {
+                                let name = (!hides_native_parent(ctx, &parent_name))
+                                    .then_some(parent_name);
+                                (None, name, None, Some(Box::new(expr)))
+                            }
                             Err(_) => (None, Some(parent_name), None, None),
                         }
                     } else {
@@ -619,14 +670,8 @@ pub fn lower_class_decl(
                 // its evaluated constructor, but never a static/name self-link
                 // (#4908: codegen parent-chain walks would loop forever).
                 if parent_name == name {
-                    if member_heritage_is_http_agent(ctx, member, &parent_name) {
-                        // Native HTTP Agent super construction is not supported;
-                        // retain the #4908 fallback for its four node:http tests.
-                        (None, None, None, None)
-                    } else {
-                        let parent = lower_class_heritage_expr(ctx, super_class)?;
-                        (None, None, None, Some(Box::new(parent)))
-                    }
+                    let parent = lower_class_heritage_expr(ctx, super_class)?;
+                    (None, None, None, Some(Box::new(parent)))
                 } else if parent_name == "default" {
                     // `class X extends _mod.default` — the interop ESM
                     // default-export-class pattern (Next.js `NextNodeServer
@@ -887,6 +932,10 @@ pub fn lower_class_decl(
                 .map(|v| infer_type_from_expr(v, ctx))
                 .unwrap_or(Type::Any),
         };
+        if let Some(map) = initializer.and_then(|v| crate::lower::new_map_type(ctx, v)) {
+            ctx.new_map_fields
+                .insert((name.clone(), field_name.clone()), map);
+        }
         early_field_types.push((field_name, ty));
     }
     // TypeScript constructor parameter properties (`constructor(readonly
@@ -953,7 +1002,9 @@ pub fn lower_class_decl(
     for (member_index, member) in class_decl.class.body.iter().enumerate() {
         match member {
             ast::ClassMember::Constructor(ctor) => {
-                constructor = Some(lower_constructor(ctx, &name, ctor, &field_inits)?);
+                constructor = Some(with_static_member_context(ctx, false, |ctx| {
+                    lower_constructor(ctx, &name, ctor, &field_inits)
+                })?);
             }
             ast::ClassMember::Method(method) => {
                 // Skip TypeScript overload declarations (no body)
@@ -1076,7 +1127,7 @@ pub fn lower_class_decl(
                         // The dispose family needs no silent-drop fallback: the hidden-field rewrite that lets
                         // `log() { captured.push(...) }` work (issue #212) also lets
                         // `[Symbol.dispose]() { disposed.push(...) }` work. See
-                        // `test_issue_154_using_dispose.ts` for the regression test.
+                        // `language/scope/using-dispose.ts` for the regression test.
                         // `*[Symbol.iterator]()` — install the generator itself
                         // under the computed `Symbol.iterator` key, keeping the
                         // ordinary method receiver (#5128, #11170). See the
@@ -1134,7 +1185,9 @@ pub fn lower_class_decl(
                 // static-computed-key pattern; codegen's `init_static_fields`
                 // detects `key_expr.is_some()` and emits a runtime
                 // registration into the class-static-symbol side table.
-                let field = lower_class_prop(ctx, prop)?;
+                let field = with_static_member_context(ctx, prop.is_static, |ctx| {
+                    lower_class_prop(ctx, prop)
+                })?;
                 if prop.is_static {
                     static_fields.push(field);
                 } else {
@@ -1142,7 +1195,9 @@ pub fn lower_class_decl(
                 }
             }
             ast::ClassMember::PrivateProp(prop) => {
-                let field = lower_private_prop(ctx, prop)?;
+                let field = with_static_member_context(ctx, prop.is_static, |ctx| {
+                    lower_private_prop(ctx, prop)
+                })?;
                 if prop.is_static {
                     static_fields.push(field);
                 } else {
@@ -1242,238 +1297,30 @@ pub fn lower_class_decl(
         }
     }
 
-    // Detect fields from TypeScript parameter properties (e.g., constructor(public name: string)).
-    // SWC represents these as TsParamProp in the AST. They must be registered as class fields
-    // so that `this.name` access in methods can find them by field index.
-    {
-        let declared_field_names: std::collections::HashSet<String> =
-            fields.iter().map(|f| f.name.clone()).collect();
-        // Defined fields: TypeScript (ES2022+) declares parameter properties
-        // ahead of every class field, so their keys come first.
-        let mut param_prop_fields = Vec::new();
-        for member in &class_decl.class.body {
-            if let ast::ClassMember::Constructor(ctor) = member {
-                for param in &ctor.params {
-                    if let ast::ParamOrTsParamProp::TsParamProp(ts_prop) = param {
-                        let (param_name, param_type) = match &ts_prop.param {
-                            ast::TsParamPropParam::Ident(ident) => {
-                                let pname = ident.id.sym.to_string();
-                                let ty = ident
-                                    .type_ann
-                                    .as_ref()
-                                    .map(|ann| extract_ts_type_with_ctx(&ann.type_ann, Some(ctx)))
-                                    .unwrap_or(Type::Any);
-                                (pname, ty)
-                            }
-                            ast::TsParamPropParam::Assign(assign) => {
-                                let pname = get_pat_name(&assign.left).unwrap_or_default();
-                                let ty = extract_param_type_with_ctx(&assign.left, Some(ctx));
-                                (pname, ty)
-                            }
-                        };
-                        if !param_name.is_empty() && !declared_field_names.contains(&param_name) {
-                            // Assigned fields: the parameter property's store
-                            // creates the key (`class_field_assign`).
-                            let origin = if ctx.assign_class_fields {
-                                crate::ClassFieldOrigin::ConstructorStore
-                            } else {
-                                crate::ClassFieldOrigin::Definition
-                            };
-                            param_prop_fields.push(ClassField {
-                                byte_offset: ts_prop.span.lo.0,
-                                origin,
-                                name: param_name,
-                                key_expr: None,
-                                ty: param_type,
-                                init: None,
-                                is_private: false,
-                                is_readonly: ts_prop.readonly,
-                                decorators: lower_decorators(ctx, &ts_prop.decorators),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        if ctx.assign_class_fields {
-            fields.extend(param_prop_fields);
-        } else {
-            fields.splice(0..0, param_prop_fields);
-        }
-    }
+    class_reservations::reserve_constructor_stores(
+        ctx,
+        &class_decl.class,
+        &name,
+        extends_name.as_deref(),
+        &mut fields,
+    );
 
-    // Reserve layout facts for constructor `this.xxx = ...` stores (#12327).
-    // These entries are not definitions; their keys appear at the actual store.
-    // JavaScript classes (e.g., transpiled from TypeScript) often don't have ClassProp
-    // declarations; instead they assign to `this` in the constructor body.
-    //
-    // IMPORTANT: Also exclude fields inherited from parent classes. If the parent already
-    // declares `kind` and the subclass writes `this.kind = ...`, the subclass must NOT
-    // add `kind` as a new own field. Otherwise, codegen's resolve_class_fields later
-    // merges parent and own indices and the subclass's shadow `kind` gets a different
-    // offset from the parent's, leaving TWO `kind` slots that disagree at runtime.
-    {
-        // Collect inherited field names by walking the parent chain via the extends_name.
-        // Previous lower_class_decl calls have registered each class's full (own+inherited)
-        // field set, so a single lookup on the direct parent yields the complete chain.
-        let mut inherited_field_names: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        if let Some(ref parent_name) = extends_name {
-            if let Some(parent_fields) = ctx.lookup_class_field_names(parent_name) {
-                for f in parent_fields {
-                    inherited_field_names.insert(f.clone());
-                }
-            }
-        }
-
-        // Issue #665 (sixth pass): collect own + inherited accessor (getter+setter)
-        // property names. Real-world packages like rate-limiter-flexible
-        // declare a `set points(v)` accessor AND write `this.points = opts.points`
-        // from the constructor body. Pre-fix the bare-this scan below
-        // mis-categorised `points` as an own data field, allocating an
-        // inline slot that surfaced via `Object.keys` and shadowed the
-        // accessor when a subclass instance's `.points` was read across
-        // modules (the runtime's setter dispatch walks the class vtable
-        // chain correctly, but the spurious own-data slot wins lookup).
-        let mut accessor_names = runtime_instance_accessor_names(&class_decl.class.body);
-        // Pull in accessor names from the parent chain. The parent's
-        // registration stored the own+inherited union, so a single lookup
-        // on the direct parent suffices.
-        if let Some(ref parent_name) = extends_name {
-            if let Some(parent_accessors) = ctx.lookup_class_accessor_names(parent_name) {
-                accessor_names.extend_from(parent_accessors);
-            }
-        }
-
-        // Own instance method names. A constructor `this.method = this.method.bind(this)`
-        // (zod's `ZodType` ctor self-binds ~20 methods; React class components do the
-        // same) is a METHOD OVERRIDE, not a new data field — the assignment creates a
-        // runtime own property handled by the method-override dispatch path. Allocating
-        // an inline field slot for it makes the codegen field branch shadow the method on
-        // every read, so `this.method` reads the uninitialised slot (`undefined`) BEFORE
-        // the assignment runs — exactly what made `this.parse.bind(this)` throw "Bind must
-        // be called on a function" in zod. Mirrors the accessor exclusion (#665).
-        //
-        // Instance methods only: a static method is an own property of the
-        // class object (ECMA-262 15.7.14 ClassDefinitionEvaluation step 27:
-        // static elements are defined on F, instance methods on proto). An
-        // instances key space never meets the class objects, so a
-        // constructor store `this.value = ..` beside `static value()` is a
-        // plain own data field, as without the static.
-        let mut method_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for member in &class_decl.class.body {
-            match member {
-                ast::ClassMember::Method(m)
-                    if !m.is_static && matches!(m.kind, ast::MethodKind::Method) =>
-                {
-                    let key = match &m.key {
-                        ast::PropName::Ident(i) => i.sym.to_string(),
-                        ast::PropName::Str(s) => s.value.as_str().unwrap_or("").to_string(),
-                        _ => continue,
-                    };
-                    method_names.insert(key);
-                }
-                ast::ClassMember::PrivateMethod(m)
-                    if !m.is_static && matches!(m.kind, ast::MethodKind::Method) =>
-                {
-                    method_names.insert(format!("#{}", m.key.name));
-                }
-                _ => {}
-            }
-        }
-        // Issue #10487: pull in the parent chain's own+inherited method
-        // names too, mirroring the accessor union just above. A subclass
-        // constructor's `this.close = …` overriding a PARENT method (not
-        // redeclared on this class) must be recognized as a method
-        // override, not a new own data field, or the field wins the
-        // dynamic-dispatch lookup and instance reads see `undefined`
-        // until the assignment statement runs.
-        if let Some(ref parent_name) = extends_name {
-            if let Some(parent_methods) = ctx.lookup_class_method_names(parent_name) {
-                for m in parent_methods {
-                    method_names.insert(m.clone());
-                }
-            }
-        }
-
-        let declared_field_names: std::collections::HashSet<String> =
-            fields.iter().map(|f| f.name.clone()).collect();
-        // The constructor's stores in first-store order, branches included
-        // (`constructor_store_keys`): the class's reservation order.
-        let mut names: Vec<String> = Vec::new();
-        for member in &class_decl.class.body {
-            if let ast::ClassMember::Constructor(ctor) = member {
-                if let Some(ref body) = ctor.body {
-                    constructor_store_keys_of(Some(&class_decl.class), &body.stmts, &mut names);
-                }
-            }
-        }
-        for fname in names {
-            if !declared_field_names.contains(&fname)
-                && !inherited_field_names.contains(&fname)
-                && !accessor_names.contains_any(&fname)
-                && !method_names.contains(&fname)
-            {
-                fields.push(ClassField {
-                    // No source member: a constructor store reserves it, and
-                    // that store carries its own position.
-                    byte_offset: 0,
-                    origin: crate::ClassFieldOrigin::ConstructorStore,
-                    name: fname,
-                    key_expr: None,
-                    ty: Type::Any,
-                    init: None,
-                    is_private: false,
-                    is_readonly: false,
-                    decorators: Vec::new(),
-                });
-            }
-        }
-        // Dedup fields: keep first occurrence of each name
-        let mut seen = std::collections::HashSet::new();
-        fields.retain(|f| seen.insert(f.name.clone()));
-        super::class_field_assign::settle_reservations(ctx, &class_decl.class, &mut fields);
-
-        // Register this class's complete field set (own + inherited) so subclasses that
-        // extend it can see the full inheritance chain during their own lowering.
-        let mut complete_field_names: Vec<String> = inherited_field_names.into_iter().collect();
-        for f in &fields {
-            if !complete_field_names.contains(&f.name) {
-                complete_field_names.push(f.name.clone());
-            }
-        }
-        ctx.register_class_field_names(name.clone(), complete_field_names);
-
-        // Issue #665: register own+inherited accessor names so subclasses
-        // lowered after this one can also skip them when scanning ctor
-        // bodies. `accessor_names` already contains the getter/setter names
-        // from the parent-chain lookup above.
-        ctx.register_class_accessor_names(name.clone(), accessor_names);
-
-        // Issue #10487: register this class's complete (own + inherited)
-        // method-name set, mirroring the accessor registration just above,
-        // so a further subclass lowered after this one sees the full
-        // chain in one lookup.
-        ctx.register_class_method_names(name.clone(), method_names.into_iter().collect());
-
-        // Issue #302: also register field TYPES so the for-of arm can
-        // detect `for (... of this.someMap)` patterns. Only own fields are
-        // registered here; inherited field types fall through to whichever
-        // ancestor class registered them (sub-class lookups walk via the
-        // class hierarchy elsewhere if needed).
-        let field_types: Vec<(String, Type)> = fields
-            .iter()
-            .map(|f| (f.name.clone(), f.ty.clone()))
-            .collect();
-        ctx.register_class_field_types(name.clone(), field_types);
-    }
+    // Issue #302: also register field TYPES so the for-of arm can
+    // detect `for (... of this.someMap)` patterns. Only own fields are
+    // registered here; inherited field types fall through to whichever
+    // ancestor class registered them (sub-class lookups walk via the
+    // class hierarchy elsewhere if needed).
+    let field_types: Vec<(String, Type)> = fields
+        .iter()
+        .map(|f| (f.name.clone(), f.ty.clone()))
+        .collect();
+    ctx.register_class_field_types(name.clone(), field_types);
 
     // `this` in a STATIC field initializer is the class constructor per
     // ClassDefinitionEvaluation. Substitute lexically — including inside
     // arrow / this-capturing closure BODIES (which compile from these very
-    // exprs) — so every consumer (the inline init stmts at the class-decl
-    // source position, init_static_fields_late) evaluates with the right
-    // receiver. Without the in-place rewrite, a stmt-level clone substitution
+    // exprs) — so the inline init stmts at the class-decl source position
+    // evaluate with the right receiver. Without the in-place rewrite, a stmt-level clone substitution
     // desyncs the closure creation site from the compiled body (the body is
     // compiled from this original) and `static f = () => this` returned the
     // unpatched capture slot (test262 static-field-init-this-inside-arrow).
@@ -1520,20 +1367,24 @@ pub fn lower_class_decl(
     synthesize_class_captures(
         ctx,
         &name,
-        class_decl.class.span.lo.0,
-        capture_parent_name.as_deref(),
-        extends.is_some()
-            || extends_name.is_some()
-            || native_extends.is_some()
-            || extends_expr.is_some(),
-        &mut fields,
-        &mut methods,
-        &mut getters,
-        &mut setters,
-        &mut computed_members,
-        &mut constructor,
-        &mut static_methods,
-        &static_accessor_fn_ids,
+        ClassHeritage {
+            class_offset: class_decl.class.span.lo.0,
+            extends_name: capture_parent_name.as_deref(),
+            has_heritage: extends.is_some()
+                || extends_name.is_some()
+                || native_extends.is_some()
+                || extends_expr.is_some(),
+        },
+        ClassMembers {
+            fields: &mut fields,
+            methods: &mut methods,
+            getters: &mut getters,
+            setters: &mut setters,
+            computed_members: &mut computed_members,
+            constructor: &mut constructor,
+            static_methods: &mut static_methods,
+            static_accessor_fn_ids: &static_accessor_fn_ids,
+        },
         crate::lower_decl::CaptureDefinition::classify(
             ctx.class_definition_runs_once(class_decl.class.span),
             later_evaluations_fresh,

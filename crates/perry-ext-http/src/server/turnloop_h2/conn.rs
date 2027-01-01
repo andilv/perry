@@ -71,10 +71,13 @@ use perry_ffi::turnloop_net as tl;
 use turnloop_http::http1::Header;
 use turnloop_http::http2::{self, Event, HeadersKind, Role};
 
+use crate::server::http2_server::{Http2PendingEvent, origin_frames, push_h2_event};
 use crate::server::http2_session_settings::Http2SettingsState;
 
+use super::budget::{PeerBudget, SettingsEntries, WaitingAcks};
 use super::stream::{self, H2Stream};
 use super::target::Target;
+use super::window;
 
 /// Node's `settingsTimeout`: how long a peer has to acknowledge our SETTINGS.
 const SETTINGS_TIMEOUT_MS: u64 = 10_000;
@@ -206,13 +209,26 @@ pub(crate) struct ClientTls {
     pub(crate) servername: String,
     /// Node's `rejectUnauthorized`. `false` accepts any certificate.
     pub(crate) verify: bool,
-    /// Node's `ca`, as PEM blobs. Empty keeps the platform roots.
-    pub(crate) ca: Vec<Vec<u8>>,
+    /// What the secure context of the options decides.
+    pub(crate) context: perry_ext_net::ClientContext,
+    /// The program's `checkServerIdentity` judges the name instead.
+    pub(crate) custom_identity: bool,
+}
+
+/// What the options of `http2.connect()` decide.
+#[derive(Default)]
+pub(crate) struct ClientOptions {
+    pub(crate) tls: Option<ClientTls>,
+    /// [`perry_ext_net::single_family`] of the options.
+    pub(crate) single_family: Option<u8>,
+    pub(crate) settings: Http2SettingsState,
+    pub(crate) entries: SettingsEntries,
 }
 
 pub(crate) struct H2Conn {
     /// A phase-C client transport id; zero for a Socket-owned server codec.
     pub(crate) id: i64,
+    /// Whole frames on their way to the transport, oldest first.
     pub(super) wire: Vec<Vec<u8>>,
     pub(super) deadline: Option<Option<u64>>,
     pub(crate) role: Role,
@@ -231,23 +247,41 @@ pub(crate) struct H2Conn {
     /// What a `https://` client session installs once the socket is up. Taken
     /// by `on_connect`; `None` on a server connection, whose TLS configuration
     /// belongs to the listener and is installed at accept time instead.
-    pub(crate) client_tls: Option<ClientTls>,
+    pub(crate) client_tls: Option<Box<ClientTls>>,
     pub(crate) tls_session: Option<perry_ext_net::turnloop_tls::TlsSession>,
     pub(crate) alpn: Option<Vec<u8>>,
     pub(crate) peer_address: String,
     pub(crate) peer_port: u16,
-    /// Undispatched inbound body bytes held by this connection — the quantity
-    /// `maxSessionMemory` bounds, and the only thing that stops the receive
-    /// window from being reopened eagerly.
-    pub(crate) buffered: usize,
-    pub(crate) max_session_memory: usize,
+    /// What the session's `blockList` said of the first address it was asked
+    /// about: `Err` has the address that it refused.
+    pub(crate) first_address: Option<Result<(), String>>,
+    /// The addresses of the peer's name that failed, with the code of each.
+    pub(crate) failed_attempts: Vec<(String, tl::Endpoint)>,
+    /// Of `failed_attempts`, the error tells only the first of this family (0
+    /// for any) when the options ask for one address.
+    pub(crate) single_family: Option<u8>,
     pub(crate) timer: Timer,
     pub(crate) draining: bool,
     pub(crate) closing: bool,
     pub(crate) read_eof: bool,
     pub(crate) destroyed: bool,
-    /// A client's requests issued before the transport was ready.
-    pub(crate) queued_opens: Vec<stream::QueuedOpen>,
+    /// `session.close()` waits for the client streams that are not open yet.
+    pub(crate) shutdown_due: bool,
+    /// Counts the placeholder ids of those streams.
+    pub(crate) last_pending: u32,
+    /// The newest stream the peer opened, or zero.
+    pub(crate) last_peer: u32,
+    /// The last stream this side opened, zero for none.
+    pub(crate) last_own: u32,
+    /// The GOAWAY of a `session.close()` is sent.
+    pub(crate) said_goodbye: bool,
+    /// The last GOAWAY, which Node sends when it destroys the session, is sent.
+    pub(crate) said_farewell: bool,
+    pub(crate) leaving: Leaving,
+    pub(crate) idle: perry_ext_net::native_transport::Inactivity,
+    /// The last stream that a GOAWAY of the program named: a later one names
+    /// no higher.
+    pub(crate) goaway_last: u32,
     /// `allowHTTP1` for a server connection that negotiates `http/1.1`.
     pub(crate) allow_http1: bool,
     pub(crate) settings: Http2SettingsState,
@@ -261,6 +295,8 @@ pub(crate) struct H2Conn {
     /// SETTINGS frames this module wrote out of band (`session.settings()`)
     /// whose acknowledgement has not arrived. See the module docs.
     pub(crate) owed_settings_acks: u32,
+    /// Our preface and first SETTINGS, which leave with the first flush.
+    pub(crate) opening: Vec<u8>,
     /// GOAWAY opaque data captured by the pre-scan, for the `'goaway'` event.
     /// `Event::Goaway` gained a `debug` field in turnloop-http alpha.7; this
     /// remains the source (see the module docs' pre-scan note).
@@ -274,12 +310,40 @@ pub(crate) struct H2Conn {
     ///
     /// `http2.connect()` returns a session object synchronously and Node lets
     /// `settings()` / `ping()` / `goaway()` be called on it immediately — which
-    /// is what `test_gap_gc_http2_pending_event_callback_rooting.ts` does on its
+    /// is what `node-suite/http2/gc/http2-pending-event-callback-rooting.ts` does on its
     /// first tick. Writing such a frame straight to a socket that has not
     /// finished connecting puts it on the wire **before the client preface**,
     /// and the peer answers a connection error.
     pub(crate) pending_controls: Vec<PendingControl>,
+    /// The bytes of HTTP/2 that a client got and sent.
+    pub(crate) traffic: [u64; 2],
+    /// What the peer of a server may still take.
+    pub(crate) budget: PeerBudget,
+    pub(crate) acks: WaitingAcks,
+    pub(super) window: window::Window,
+    /// The peer broke a limit that the core does not enforce: the pump stops
+    /// here, and the connection ends with this error.
+    pub(crate) broken: Option<Broken>,
+    pub(super) file_reads: super::file_body::FileReads,
 }
+
+/// How far a server is with the socket of a closed session. As in Node it waits
+/// for the end of the client: to close while the client still sends would reset
+/// the connection, and lose what the client has not read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Leaving {
+    #[default]
+    No,
+    /// The last bytes of a stream and the end are on their way.
+    Sending,
+    /// The goodbye and the end are.
+    Parting,
+    /// They left.
+    Sent,
+}
+
+/// A GOAWAY code, its name and the debug data that tells the peer why.
+pub(crate) type Broken = (u32, &'static str, &'static str);
 
 /// A connection-level frame queued until `NET_CONNECT` (and, on a secure
 /// client, until ALPN) has produced a core to encode it with.
@@ -291,6 +355,8 @@ pub(crate) enum PendingControl {
         last_stream: u32,
         opaque: Vec<u8>,
     },
+    /// A whole frame.
+    Frame(Vec<u8>),
     Close,
 }
 
@@ -299,8 +365,9 @@ pub(crate) fn transport_ready(c: &H2Conn) -> bool {
     c.core.is_some() && !c.connecting && !c.handshaking && !c.destroyed
 }
 
-fn conns() -> &'static Mutex<HashMap<i64, H2Conn>> {
-    static CONNS: OnceLock<Mutex<HashMap<i64, H2Conn>>> = OnceLock::new();
+/// Boxed: a check-out moves a pointer.
+fn conns() -> &'static Mutex<HashMap<i64, Box<H2Conn>>> {
+    static CONNS: OnceLock<Mutex<HashMap<i64, Box<H2Conn>>>> = OnceLock::new();
     CONNS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -328,10 +395,10 @@ pub(crate) fn insert(conn: H2Conn) {
     conns()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(conn.id, conn);
+        .insert(conn.id, Box::new(conn));
 }
 
-fn forget(id: i64) -> Option<H2Conn> {
+fn forget(id: i64) -> Option<Box<H2Conn>> {
     owned_ids()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -382,7 +449,7 @@ pub(crate) fn peek<R>(id: impl Into<Target>, f: impl FnOnce(&H2Conn) -> R) -> Op
     match id.into() {
         Target::Client(id) => {
             let map = conns().lock().unwrap_or_else(|e| e.into_inner());
-            map.get(&id).map(f)
+            map.get(&id).map(|conn| f(conn))
         }
         Target::Session(session) => super::native_server::peek_session(session, f),
     }
@@ -397,10 +464,35 @@ pub(crate) fn intercept(c: &tl::NetCompletion) -> bool {
     }
     match c.kind {
         tl::NET_CONNECT => on_connect(c.id),
+        tl::NET_ATTEMPT if c.user == tl::NET_ATTEMPT_START => {
+            // SAFETY: as for the data.
+            let address = String::from_utf8_lossy(unsafe { c.bytes() }).into_owned();
+            if address_refused(c.id, &address) {
+                tl::refuse_attempt();
+            }
+        }
+        tl::NET_ATTEMPT if c.user == tl::NET_ATTEMPT_FAILED => {
+            // SAFETY: as for the data; the code is a `'static` string.
+            let (bytes, code) = unsafe { (c.bytes(), c.code()) };
+            let address = String::from_utf8_lossy(bytes).into_owned();
+            let family = if address.contains(':') { 6 } else { 4 };
+            let target = tl::Endpoint {
+                address,
+                port: c.conn as u16,
+                family,
+            };
+            let code = code.unwrap_or("ECONNREFUSED").to_string();
+            with_owned(c.id, |conn| conn.failed_attempts.push((code, target)));
+        }
         // SAFETY: valid for the duration of this sink call.
         tl::NET_DATA => on_data(c.id, unsafe { c.bytes() }),
         tl::NET_EOF => on_eof(c.id),
-        tl::NET_WROTE => {}
+        tl::NET_WROTE => {
+            with_owned(c.id, |conn| {
+                conn.acks.sent();
+                stream::announce_drains(conn);
+            });
+        }
         tl::NET_SHUTDOWN => on_shutdown(c.id),
         tl::NET_CLOSED => on_closed(c.id, c.flags & tl::NET_FLAG_TEARDOWN != 0),
         tl::NET_TIMER => on_timer(c.id),
@@ -418,22 +510,40 @@ pub(crate) fn intercept(c: &tl::NetCompletion) -> bool {
 /// HTTP/2's, which P5's `on_error` would otherwise treat as a connection.
 /// Build the protocol core and queue our own preface + SETTINGS.
 pub(super) fn start_core(c: &mut H2Conn) -> bool {
-    let mut limits = http2::Limits::default();
-    // `Limits::streams` is both the SETTINGS_MAX_CONCURRENT_STREAMS we
-    // advertise and the size of the core's stream table, so it is clamped to
-    // something a connection can actually hold rather than Node's `u32::MAX`
-    // default. 128 is Node's own effective server default.
-    limits.streams = clamp_streams(c.settings.max_concurrent_streams);
-    limits.frame_size = c.settings.max_frame_size.clamp(16_384, 0xff_ffff) as usize;
-    limits.header_list = c.settings.max_header_list_size.max(4_096) as usize;
+    let most = c.settings.max_concurrent_streams.min(MOST_STREAMS);
+    let limits = http2::Limits {
+        // The core makes room for so many streams at once, and takes more when
+        // its own SETTINGS name more.
+        streams: most.clamp(1, 100) as usize,
+        frame_size: c.settings.max_frame_size.clamp(16_384, 0xff_ffff) as usize,
+        header_list: header_list_limit(&c.settings) as usize,
+        ..Default::default()
+    };
     let mut named = http2::Settings::new();
-    for (id, value) in advertised_settings(&c.settings, c.role).named() {
+    let advertised = advertised_settings(&c.settings, c.role);
+    for (id, value) in advertised.named() {
         named.set(id, value);
+    }
+    named.set(http2::Settings::MAX_CONCURRENT_STREAMS, most);
+    if advertised.names(6) {
+        let limit = header_list_limit(&advertised);
+        named.set(http2::Settings::MAX_HEADER_LIST_SIZE, limit);
     }
     match http2::Connection::with_settings(c.role, limits, &named) {
         Ok(mut core) => {
             // Node fails the session on a PING ack it never asked for.
             core.set_reject_unsolicited_ping_ack(true);
+            // The peer hears only of the limits that the program named.
+            let _ = core.consume_output(core.output().len());
+            let mut head = match c.role {
+                Role::Client => http2::PREFACE.to_vec(),
+                Role::Server => Vec::new(),
+            };
+            let settings = super::control::settings_payload(c.role == Role::Client, &advertised);
+            if http2::encode_frame(4, 0, 0, &settings, &mut head).is_err() {
+                return false;
+            }
+            c.opening = head;
             c.core = Some(core);
             // Only a server reads a client preface; a client goes straight to
             // frames, so the pre-scan may start immediately.
@@ -445,6 +555,15 @@ pub(super) fn start_core(c: &mut H2Conn) -> bool {
     }
 }
 
+/// The size of a header list that the core takes: one that fits in 4,096 bytes
+/// always passes, and a limit that nobody named is this side's own.
+pub(super) fn header_list_limit(advertised: &Http2SettingsState) -> u32 {
+    match advertised.names(6) {
+        true => advertised.max_header_list_size.max(4_096),
+        false => 65_535,
+    }
+}
+
 /// The SETTINGS this connection's core actually advertises, after `Limits`
 /// clamping — what `session.localSettings` must report, rather than the
 /// unclamped option object JS passed in.
@@ -453,10 +572,10 @@ pub(crate) fn advertised_settings(
     role: Role,
 ) -> Http2SettingsState {
     let mut out = requested.clone();
-    out.max_concurrent_streams = clamp_streams(requested.max_concurrent_streams) as u32;
+    if requested.names(3) {
+        out.max_concurrent_streams = requested.max_concurrent_streams.min(MOST_STREAMS);
+    }
     out.max_frame_size = requested.max_frame_size.clamp(16_384, 0xff_ffff);
-    out.max_header_list_size = requested.max_header_list_size.max(4_096);
-    out.max_header_size = out.max_header_list_size;
     // Only a client invites pushes; a server never offers them.
     if role == Role::Server {
         out.enable_push = false;
@@ -486,39 +605,15 @@ fn peek_frame(conn: &H2Conn) -> Option<(u8, u8, u32, usize)> {
 /// Decode a peer SETTINGS payload into the shape `session.remoteSettings`
 /// reports. Unknown identifiers are ignored, exactly as the core ignores them.
 fn decode_settings(payload: &[u8]) -> Http2SettingsState {
-    let mut out = Http2SettingsState {
-        // A peer that omits a setting is at the RFC 9113 default, which is what
-        // `Http2SettingsState::default` already carries — except
-        // MAX_CONCURRENT_STREAMS, whose protocol default is "unlimited".
-        ..Default::default()
-    };
-    for chunk in payload.chunks_exact(6) {
-        let id = u16::from_be_bytes([chunk[0], chunk[1]]);
-        let value = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
-        match id {
-            1 => out.header_table_size = value,
-            2 => out.enable_push = value != 0,
-            3 => out.max_concurrent_streams = value,
-            4 => out.initial_window_size = value,
-            5 => out.max_frame_size = value,
-            6 => {
-                out.max_header_list_size = value;
-                out.max_header_size = value;
-            }
-            8 => out.enable_connect_protocol = value != 0,
-            _ => {}
-        }
-    }
+    let mut out = Http2SettingsState::default();
+    out.apply_records(payload);
+    out.custom.clear();
     out
 }
 
-fn clamp_streams(requested: u32) -> usize {
-    if requested == 0 || requested == u32::MAX {
-        128
-    } else {
-        requested.min(10_000) as usize
-    }
-}
+/// The core searches its streams one by one, so a connection holds no more than
+/// this, whatever limit it advertises.
+pub(super) const MOST_STREAMS: u32 = 10_000;
 
 fn arm_settings_timeout(c: &mut H2Conn) {
     let Some(core) = c.core.as_mut() else { return };
@@ -571,8 +666,9 @@ pub(crate) fn connect_client(
     session_handle: i64,
     host: &str,
     port: u16,
-    tls: Option<ClientTls>,
+    options: ClientOptions,
 ) -> Option<i64> {
+    let tls = options.tls;
     let id = super::next_id();
     if id == perry_ffi::INVALID_HANDLE {
         return None;
@@ -594,41 +690,129 @@ pub(crate) fn connect_client(
         // ServerHello or an HTTP/2 preface.
         handshaking: tls.is_some(),
         connecting: true,
-        client_tls: tls,
+        client_tls: tls.map(Box::new),
         tls_session: None,
         alpn: None,
         // The host until the connect lands and names the real peer; a failed
         // connect's error reports it.
         peer_address: host.to_string(),
         peer_port: port,
-        buffered: 0,
+        first_address: None,
+        failed_attempts: Vec::new(),
+        single_family: options.single_family,
         // Node's `maxSessionMemory` default, in bytes.
-        max_session_memory: 10 * 1024 * 1024,
         timer: Timer::None,
         draining: false,
         closing: false,
         read_eof: false,
         destroyed: false,
-        queued_opens: Vec::new(),
+        shutdown_due: false,
+        last_pending: 0,
+        last_peer: 0,
+        last_own: 0,
+        said_goodbye: false,
+        said_farewell: false,
+        leaving: Default::default(),
+        idle: Default::default(),
+        goaway_last: u32::MAX,
         allow_http1: false,
         // What this connection's core will actually advertise, so
         // `clamp_to_core` in `control.rs` has something truthful to clamp a
         // later `session.settings()` against.
-        settings: advertised_settings(&Http2SettingsState::default(), Role::Client),
+        settings: advertised_settings(&options.settings, Role::Client),
         preface_done: false,
         core_settings_acked: false,
         owed_settings_acks: 0,
+        opening: Vec::new(),
         goaway_opaque: Vec::new(),
         peer_settings: None,
         pending_controls: Vec::new(),
+        traffic: [0; 2],
+        budget: PeerBudget {
+            entries: options.entries,
+            ..Default::default()
+        },
+        acks: Default::default(),
+        window: Default::default(),
+        broken: None,
+        file_reads: Default::default(),
     });
     // Node sets TCP_NODELAY on an HTTP/2 client socket.
-    if tl::tcp_connect(id, super::SUBSYSTEM, host, port, true).is_err() {
+    if block_list(session_handle).is_some() {
+        // A rule that the program adds right after the connect counts too.
+        let tick = perry_ffi::alloc_closure(
+            perry_ffi::js_function_info!(dial_tick, 0; with_flags(perry_ffi::FN_BUILTIN)),
+            1,
+        );
+        // SAFETY: the closure was made just now with room for one capture.
+        unsafe {
+            perry_ffi::set_closure_capture_f64(tick, 0, id as f64);
+            js_queue_next_tick(tick as i64);
+        }
+    } else if tl::tcp_connect(id, super::SUBSYSTEM, host, port, true).is_err() {
         forget(id);
         perry_ffi::free_handle_id(id);
         return None;
     }
     Some(id)
+}
+
+unsafe extern "C" {
+    fn js_queue_next_tick(callback: i64);
+}
+
+fn block_list(session: i64) -> Option<f64> {
+    use crate::server::http2_server::Http2SessionHandle;
+    perry_ffi::get_handle::<Http2SessionHandle>(session)
+        .map(|session| session.block_list)
+        .filter(|list| !perry_ffi::JsValue::from_bits(list.to_bits()).is_undefined())
+}
+
+/// Whether the client session's `blockList` refuses an address of its connect.
+fn address_refused(id: i64, address: &str) -> bool {
+    let Some(list) = peek(id, |conn| conn.session_handle).and_then(block_list) else {
+        return false;
+    };
+    let refused = perry_ext_net::block_list::refused_by(list, address);
+    with_owned(id, |conn| {
+        conn.first_address.get_or_insert(match refused {
+            true => Err(address.to_string()),
+            false => Ok(()),
+        });
+    });
+    refused
+}
+
+/// The dial of a session with a `blockList`: an IP host is asked about here,
+/// each address of a name when its attempt starts.
+unsafe extern "C" fn dial_tick(
+    closure: *const perry_ffi::RawClosureHeader,
+    _: perry_ffi::JsThis,
+) -> f64 {
+    // SAFETY: `connect_client` made the closure with this capture.
+    let id = unsafe { perry_ffi::closure_capture_f64(closure, 0) } as i64;
+    let undefined = f64::from_bits(perry_ffi::JsValue::UNDEFINED.bits());
+    let target = peek(id, |conn| {
+        (!conn.destroyed).then(|| (conn.peer_address.clone(), conn.peer_port))
+    });
+    let Some((host, port)) = target.flatten() else {
+        return undefined;
+    };
+    // The WASI transport resolves and dials in one step, with no attempt to refuse.
+    #[cfg(target_arch = "wasm32")]
+    let host = {
+        use std::net::ToSocketAddrs;
+        let found = (host.as_str(), port).to_socket_addrs();
+        found.map_or(host, |mut found| {
+            found.next().map_or(String::new(), |at| at.ip().to_string())
+        })
+    };
+    if host.parse::<std::net::IpAddr>().is_ok() && address_refused(id, &host) {
+        on_error(id, None, Some("connect"));
+    } else if let Err(error) = tl::tcp_connect(id, super::SUBSYSTEM, &host, port, true) {
+        on_error(id, Some(&error.code), Some(&error.syscall));
+    }
+    undefined
 }
 
 fn on_connect(id: i64) {
@@ -653,6 +837,9 @@ fn on_connect(id: i64) {
             Started::Waiting
         }
     });
+    if matches!(ready, Some(Started::Ready)) && refuse_settings(id) {
+        return;
+    }
     match ready {
         Some(Started::Ready) => {
             if tl::read_start(id).is_err() {
@@ -677,7 +864,8 @@ fn on_connect(id: i64) {
                 &tls.servername,
                 tls.verify,
                 client_alpn(),
-                tls.ca,
+                tls.context,
+                tls.custom_identity,
             );
             let output = with_owned(id, |conn| {
                 let mut session = session?;
@@ -704,13 +892,28 @@ fn on_connect(id: i64) {
     }
 }
 
+/// As in Node, settings that `http2.connect()` cannot send end the session once
+/// it is connected. Whether they did.
+fn refuse_settings(id: i64) -> bool {
+    use crate::server::http2_server::{message_of, refuse_turnloop_session, settings_error};
+    let session = peek(id, |c| c.session_handle).unwrap_or(0);
+    let Some(error) = settings_error(session) else {
+        return false;
+    };
+    let message = message_of(error);
+    cancel_requests(id, message.as_deref());
+    refuse_turnloop_session(session, || settings_error(session).unwrap_or(error));
+    destroy_connection(id);
+    true
+}
+
 /// What `on_connect` decided, so the TLS install happens outside the table
 /// borrow: the installer writes to the socket and can destroy the connection.
 enum Started {
     /// Cleartext, core running — announce `'connect'`.
     Ready,
     /// Install this client session; ALPN decides the rest.
-    Tls(Option<ClientTls>),
+    Tls(Option<Box<ClientTls>>),
     /// Cleartext, but the core could not start.
     Waiting,
 }
@@ -730,18 +933,11 @@ fn client_transport_ready(id: i64) {
     }
     with_owned(id, |c| {
         super::control::drain_pending(c);
-        let queued = std::mem::take(&mut c.queued_opens);
-        for open in queued {
-            stream::open_client_stream(c, open);
-        }
+        stream::open_pending(c);
     });
     flush_id(id);
     // A close() queued before the connect ends an already idle session now.
-    if peek(id, |c| {
-        c.draining && c.core.as_ref().is_some_and(|core| core.is_drained())
-    })
-    .unwrap_or(false)
-    {
+    if peek(id, is_drained).unwrap_or(false) {
         graceful_close(id);
     }
 }
@@ -789,7 +985,15 @@ fn on_data(id: i64, bytes: &[u8]) {
         // ALPN handoff that kept only `conn.input` would lose the request that
         // decided the handoff. Measured: `curl --http1.1` against
         // `createSecureServer({ allowHTTP1: true })` hung, every time.
-        if !finish_handshake(id, &text) {
+        let peer = with_owned(id, |conn| {
+            let peer = conn.tls_session.as_ref()?.peer_to_judge()?;
+            conn.handshaking = false;
+            Some((conn.session_handle, peer))
+        });
+        if let Some((session, peer)) = peer.flatten() {
+            // Without a core what arrives meanwhile waits in the input.
+            crate::server::http2_server::queue_turnloop_identity(session, peer);
+        } else if !finish_handshake(id, &text) {
             return;
         }
     }
@@ -807,6 +1011,9 @@ fn on_data(id: i64, bytes: &[u8]) {
 ///
 /// Returns false when the connection is no longer ours.
 fn finish_handshake(id: i64, _pending: &[u8]) -> bool {
+    if refuse_settings(id) {
+        return false;
+    }
     let alpn = peek(id, |conn| {
         conn.tls_session
             .as_ref()
@@ -857,6 +1064,15 @@ fn finish_handshake(id: i64, _pending: &[u8]) -> bool {
     }
 }
 
+/// `checkServerIdentity` took the server: the handshake counts as done.
+pub(crate) fn accept_server(id: i64) {
+    if peek(id, |conn| conn.core.is_none() && !conn.closing) == Some(true)
+        && finish_handshake(id, &[])
+    {
+        feed(id, &[]);
+    }
+}
+
 enum Handshake {
     Http2,
     Http1,
@@ -870,7 +1086,11 @@ enum Handshake {
 pub(super) fn feed(id: impl Into<Target>, bytes: &[u8]) {
     let id = id.into();
     let ready = with_owned(id, |conn| {
+        if conn.leaving != Leaving::No || conn.broken.is_some() {
+            return false;
+        }
         conn.input.extend_from_slice(bytes);
+        conn.traffic[0] += bytes.len() as u64;
         conn.core.is_some() && !conn.destroyed
     });
     if ready == Some(true) {
@@ -895,7 +1115,7 @@ enum Prescan {
 ///
 /// See the module docs for why the second decode is not redundant.
 fn prescan(conn: &mut H2Conn) -> Prescan {
-    let Some((kind, flags, _stream, len)) = peek_frame(conn) else {
+    let Some((kind, flags, stream, len)) = peek_frame(conn) else {
         return Prescan::Pass;
     };
     match kind {
@@ -908,14 +1128,36 @@ fn prescan(conn: &mut H2Conn) -> Prescan {
                 return Prescan::Consumed;
             }
         }
+        4 if !conn.budget.entries.take(len) => {
+            conn.input.clear();
+            conn.broken = Some((
+                11,
+                "ENHANCE_YOUR_CALM",
+                "SETTINGS: too many setting entries",
+            ));
+            return Prescan::Consumed;
+        }
         4 => {
             conn.peer_settings = Some(decode_settings(&conn.input[9..9 + len]));
+        }
+        // RST_STREAM. The core's own event also tells of a stream it refused.
+        // Each is counted once: the core takes a whole frame in one step.
+        3 if conn.role == Role::Server && !conn.budget.resets.take(Instant::now()) => {
+            conn.broken = Some((stream::INTERNAL_ERROR, "INTERNAL_ERROR", ""));
         }
         // GOAWAY: everything past the 8-byte header is Node's `opaqueData`.
         7 if len > 8 => {
             conn.goaway_opaque = conn.input[9 + 8..9 + len].to_vec();
         }
         7 => conn.goaway_opaque.clear(),
+        origin_frames::ALTSVC | origin_frames::ORIGIN if conn.role == Role::Client => {
+            if let Some(received) = origin_frames::decode(kind, stream, &conn.input[9..9 + len]) {
+                push_h2_event(Http2PendingEvent::SessionExtension {
+                    session_handle: conn.session_handle,
+                    received,
+                });
+            }
+        }
         _ => {}
     }
     Prescan::Pass
@@ -923,15 +1165,22 @@ fn prescan(conn: &mut H2Conn) -> Prescan {
 
 fn pump(id: impl Into<Target>) {
     let id = id.into();
+    let in_socket = id.queued_bytes();
     let outcome = with_owned(id, |conn| {
         let mut fatal = None;
+        conn.budget.memory.in_socket = in_socket;
         loop {
             if conn.destroyed {
                 return Outcome::Gone;
             }
             if prescan(conn) == Prescan::Consumed {
+                if let Some(error) = end_broken(conn) {
+                    fatal = Some(error);
+                    break;
+                }
                 continue;
             }
+            let kind = peek_frame(conn).map(|frame| frame.0);
             let (consumed, event) = {
                 let H2Conn { core, input, .. } = &mut *conn;
                 let Some(core) = core.as_mut() else {
@@ -943,12 +1192,13 @@ fn pump(id: impl Into<Target>) {
                         // `receive` has already queued the GOAWAY carrying this
                         // error's code. Consume nothing, stop, and let the
                         // caller flush before the connection goes down.
-                        fatal = Some(err.code);
+                        fatal = Some((err.code, fault_text(kind, err.message)));
                         (0, None)
                     }
                 }
             };
-            if fatal.is_some() {
+            if let Some((_, text)) = fatal {
+                explain_goaway(conn, text);
                 break;
             }
             if consumed > 0 {
@@ -970,28 +1220,147 @@ fn pump(id: impl Into<Target>) {
             }
             let progressed = consumed > 0 || event.is_some();
             if let Some(event) = event {
-                apply(conn, event);
+                if is_acknowledged(&event) && !conn.acks.add() {
+                    // As in Node, what waits is dropped, and the GOAWAY is all
+                    // that the peer still gets.
+                    if let Some(core) = conn.core.as_mut() {
+                        let _ = core.consume_output(core.output().len());
+                    }
+                    conn.broken = Some((stream::INTERNAL_ERROR, FLOODED, ""));
+                } else if let (Some(8), Owned::Reset { stream, code }) = (kind, &event) {
+                    window::refuse_update(conn, *stream, *code);
+                } else if matches!(kind, Some(1 | 9)) && exceeds_told_limit(conn, &event) {
+                    take_back(conn, RST_STREAM_LEN);
+                    conn.broken = Some((
+                        1,
+                        "PROTOCOL_ERROR",
+                        "request HEADERS: max concurrent streams exceeded",
+                    ));
+                } else if matches!(kind, Some(1 | 9))
+                    && matches!(event, Owned::Reset { .. })
+                    && !conn.budget.invalid.add()
+                {
+                    conn.broken = Some((stream::INTERNAL_ERROR, TOO_MANY_INVALID, ""));
+                } else {
+                    apply(conn, event);
+                }
+            }
+            if let Some(error) = end_broken(conn) {
+                fatal = Some(error);
+                break;
             }
             if !progressed {
                 break;
             }
         }
         stream::pump_outbox(conn);
+        stream::open_pending(conn);
+        if in_socket == 0 {
+            // No write is ahead of these acknowledgements.
+            conn.acks.sent();
+        }
         match fatal {
-            Some(code) => Outcome::Fatal(code),
-            None => Outcome::Ok,
+            Some((code, _)) => Outcome::Fatal(code),
+            None => {
+                if is_drained(conn) {
+                    say_farewell(conn);
+                }
+                Outcome::Ok
+            }
         }
     });
     match outcome {
         Some(Outcome::Fatal(code)) => {
             flush_id(id);
             fail_connection(id, code);
+            if matches!(code, FLOODED | TOO_MANY_INVALID) && in_socket > 0 {
+                // The shutdown waits for a peer that reads; Node does not.
+                id.fail(false);
+            }
         }
         Some(Outcome::Ok) => {
             flush_id(id);
+            with_owned(id, stream::announce_drains);
             settle(id);
         }
         _ => {}
+    }
+}
+
+/// Tell the peer of a [`Broken`] connection, whose name and text this returns.
+fn end_broken(conn: &mut H2Conn) -> Option<(&'static str, &'static str)> {
+    let (code, name, text) = conn.broken?;
+    super::control::write_goaway(conn, code, 0, text.as_bytes());
+    Some((name, text))
+}
+
+pub(super) const RST_STREAM_LEN: usize = 13;
+
+/// Node's name for a session with too many [`WaitingAcks`].
+pub(crate) const FLOODED: &str = "FLOODED";
+
+/// Node's name for a session with too many [`super::budget::InvalidFrames`].
+pub(crate) const TOO_MANY_INVALID: &str = "TOO_MANY_INVALID_FRAMES";
+
+/// Whether the core answered with an acknowledgement.
+fn is_acknowledged(event: &Owned) -> bool {
+    matches!(event, Owned::Settings | Owned::Ping { ack: false, .. })
+}
+
+/// Whether the core refused a stream above the limit that the program set and
+/// the peer acknowledged, which nghttp2 takes for an error of the connection.
+fn exceeds_told_limit(conn: &H2Conn, event: &Owned) -> bool {
+    matches!(event, Owned::Reset { .. })
+        && conn.role == Role::Server
+        && conn.core_settings_acked
+        && conn.settings.names(3)
+}
+
+/// Drop the frame of `len` bytes that the core queued last.
+pub(super) fn take_back(conn: &mut H2Conn, len: usize) {
+    stage(conn);
+    if let Some(last) = conn.wire.last_mut() {
+        last.truncate(last.len().saturating_sub(len));
+    }
+    conn.wire.retain(|frames| !frames.is_empty());
+}
+
+/// What nghttp2 tells the peer of a frame of `kind` that failed the connection
+/// with `message`, or nothing.
+fn fault_text(kind: Option<u8>, message: &str) -> &'static str {
+    match (kind, message) {
+        (Some(0), "DATA on connection") => "DATA: stream_id == 0",
+        (Some(0), "unknown or idle stream") => "DATA: stream in idle",
+        (Some(1), "HEADERS on connection") => "request HEADERS: stream_id == 0",
+        (Some(3), "RST_STREAM on connection") => "RST_STREAM: stream_id == 0",
+        (Some(3), "unknown or idle stream") => "RST_STREAM: stream in idle",
+        (Some(4), "SETTINGS on stream") => "SETTINGS: stream_id != 0",
+        (Some(6), "PING on stream") => "PING: stream_id != 0",
+        (Some(7), "GOAWAY on stream") => "GOAWAY: stream_id != 0",
+        (Some(8), "zero WINDOW_UPDATE") => window::ZERO,
+        (Some(8), "unknown or idle stream") => "WINDOW_UPDATE to idle stream",
+        (Some(9), "unexpected CONTINUATION") => "CONTINUATION: unexpected",
+        _ => "",
+    }
+}
+
+/// The GOAWAY that a failed core queued last, with `text` as its debug data.
+fn explain_goaway(conn: &mut H2Conn, text: &str) {
+    const GOAWAY_LEN: usize = 17;
+    if text.is_empty() || conn.role != Role::Server {
+        return;
+    }
+    stage(conn);
+    let Some(frames) = conn.wire.last_mut() else {
+        return;
+    };
+    let Some(at) = frames.len().checked_sub(GOAWAY_LEN) else {
+        return;
+    };
+    if frames[at + 3] == 7 {
+        let len = (8 + text.len()) as u32;
+        frames[at..at + 3].copy_from_slice(&len.to_be_bytes()[1..]);
+        frames.extend_from_slice(text.as_bytes());
     }
 }
 
@@ -1029,11 +1398,10 @@ fn apply(conn: &mut H2Conn, event: Owned) {
         // itself, and before alpha.7 made this an event the decoder stepped
         // over it silently. Ignoring it keeps that exact behaviour.
         Owned::SettingsAck => {}
-        // A peer window opened: retry whatever stalled. Which window — the
-        // connection's or one stream's — does not matter, because
-        // `pump_outbox` walks every stream and `send_data` answers zero for
-        // any that is still shut.
-        Owned::WindowUpdate => stream::pump_outbox(conn),
+        // The pump retries whatever stalled once it has read every frame: a
+        // walk over the streams for each update would let a peer buy a lot of
+        // work with a few bytes.
+        Owned::WindowUpdate => {}
         // A client may decline any promise with RST_STREAM(CANCEL) (RFC 9113
         // section 8.4.2). Until pushed streams have a JS surface, that is the
         // whole answer; the core has already kept HPACK in step.
@@ -1043,6 +1411,12 @@ fn apply(conn: &mut H2Conn, event: Owned) {
             }
         }
     }
+}
+
+/// Whether a connection that ends has no stream left. A `goaway()` of the
+/// program alone does not end it.
+pub(super) fn is_drained(conn: &H2Conn) -> bool {
+    conn.draining && conn.core.as_ref().is_some_and(|core| core.is_drained())
 }
 
 /// Post-pump bookkeeping: cancel a satisfied SETTINGS deadline and close a
@@ -1063,7 +1437,7 @@ fn settle(id: impl Into<Target>) {
                 let _ = tl::timer_cancel(conn.id);
             }
         }
-        conn.core.as_ref().is_some_and(|core| core.is_drained())
+        is_drained(conn)
     });
     if action == Some(true) {
         graceful_close(id);
@@ -1091,49 +1465,50 @@ fn client_tls_write(conn: &mut H2Conn, bytes: &[u8]) -> Result<usize, String> {
     Ok(bytes.len())
 }
 
-pub(crate) fn flush(conn: &mut H2Conn) {
-    if conn.role == Role::Server {
-        if let Some(core) = conn.core.as_mut() {
-            let bytes = core.output().to_vec();
-            if !bytes.is_empty() {
-                let n = bytes.len();
-                conn.wire.push(bytes);
-                let _ = core.consume_output(n);
-            }
+/// Take the frames the core produced, behind those already on their way.
+pub(super) fn stage(conn: &mut H2Conn) {
+    let Some(core) = conn.core.as_mut() else {
+        return;
+    };
+    if !conn.opening.is_empty() {
+        conn.wire.push(std::mem::take(&mut conn.opening));
+    }
+    let bytes = core.output().to_vec();
+    if !bytes.is_empty() {
+        let _ = core.consume_output(bytes.len());
+        // The core's own frame stays the last one: `take_back` and
+        // `explain_goaway` look for it there.
+        let bytes = window::take_updates(conn, bytes);
+        if !bytes.is_empty() {
+            conn.wire.push(bytes);
         }
+    }
+}
+
+/// The staged frames as one write.
+pub(super) fn joined(mut wire: Vec<Vec<u8>>) -> Vec<u8> {
+    match wire.len() {
+        1 => wire.remove(0),
+        _ => wire.concat(),
+    }
+}
+
+/// A server codec's frames leave with its socket's (`native_server`).
+pub(crate) fn flush(conn: &mut H2Conn) {
+    stage(conn);
+    if conn.role == Role::Server || conn.wire.is_empty() {
         return;
     }
-    loop {
-        let bytes = match conn.core.as_ref() {
-            Some(core) => core.output().to_vec(),
-            None => return,
-        };
-        if bytes.is_empty() {
-            return;
-        }
-        let written = if conn.secure {
-            client_tls_write(conn, &bytes)
-                .map(|_| bytes.len())
-                .map_err(|_| ())
-        } else {
-            tl::write(conn.id, &bytes, 0)
-                .map(|_| bytes.len())
-                .map_err(|_| ())
-        };
-        match written {
-            Ok(n) => {
-                if let Some(core) = conn.core.as_mut() {
-                    if core.consume_output(n).is_err() {
-                        return;
-                    }
-                }
-            }
-            Err(()) => {
-                conn.destroyed = true;
-                let _ = tl::close(conn.id);
-                return;
-            }
-        }
+    let bytes = joined(std::mem::take(&mut conn.wire));
+    conn.traffic[1] += bytes.len() as u64;
+    let written = if conn.secure {
+        client_tls_write(conn, &bytes).is_ok()
+    } else {
+        tl::write(conn.id, &bytes, 0).is_ok()
+    };
+    if !written {
+        conn.destroyed = true;
+        let _ = tl::close(conn.id);
     }
 }
 
@@ -1155,20 +1530,9 @@ pub(crate) fn write_raw(conn: &mut H2Conn, frame: &[u8]) {
     if frame.is_empty() || conn.destroyed {
         return;
     }
+    stage(conn);
+    conn.wire.push(frame.to_vec());
     flush(conn);
-    if conn.role == Role::Server {
-        conn.wire.push(frame.to_vec());
-        return;
-    }
-    let written = if conn.secure {
-        client_tls_write(conn, frame).map(|_| ()).map_err(|_| ())
-    } else {
-        tl::write(conn.id, frame, 0).map(|_| ()).map_err(|_| ())
-    };
-    if written.is_err() {
-        conn.destroyed = true;
-        let _ = tl::close(conn.id);
-    }
 }
 
 // ── Terminal paths ──────────────────────────────────────────────────────────
@@ -1178,11 +1542,26 @@ pub(crate) fn write_raw(conn: &mut H2Conn, frame: &[u8]) {
 /// connection closes.
 fn fail_connection(id: impl Into<Target>, code: &'static str) {
     let id = id.into();
+    use crate::server::http2_server::{codec_error, fail_server_session, nghttp_error};
+    match peek(id, |conn| {
+        (conn.role, conn.session_handle, conn.preface_done)
+    }) {
+        Some((Role::Client, session, _)) => {
+            crate::server::http2_server::queue_turnloop_protocol_error(session, code);
+        }
+        Some((Role::Server, session, false)) => fail_server_session(session, || {
+            nghttp_error("Received bad client magic byte string", -903.0)
+        }),
+        // Limits of our own, which no error of Node names.
+        Some((Role::Server, _, _)) if matches!(code, "INTERNAL_ERROR" | "SETTINGS_TIMEOUT") => {}
+        Some((Role::Server, session, _)) => fail_server_session(session, || codec_error(code)),
+        None => {}
+    }
     let terminated = with_owned(id, |conn| {
         if let Some(core) = conn.core.as_mut() {
             core.eof();
         }
-        let mut ids = Vec::new();
+        let mut ids: Vec<u32> = conn.window.wronged.take().into_iter().collect();
         while let Some(stream_id) = conn
             .core
             .as_mut()
@@ -1195,28 +1574,91 @@ fn fail_connection(id: impl Into<Target>, code: &'static str) {
     .unwrap_or_default();
     for stream_id in terminated {
         with_owned(id, |conn| {
-            stream::terminate(conn, stream_id, Some(code));
+            stream::terminate(conn, stream_id, true);
         });
     }
+    end_client_streams(id);
     with_owned(id, |conn| {
         crate::server::http2_server::mark_turnloop_session_closed(conn.session_handle);
     });
     finish_and_close(id);
 }
 
-/// Node's `session.close()` and the drained end of `session.goaway()`: the
-/// GOAWAY has gone, every stream has finished, so end the write side.
+/// A client's streams that the core does not name end with their connection
+/// too: those it closed on its side only, and those that never opened.
+fn end_client_streams(id: Target) {
+    with_owned(id, |conn| {
+        if conn.role == Role::Client {
+            let left: Vec<u32> = conn.streams.iter().map(|s| s.h2_id).collect();
+            for stream_id in left {
+                stream::terminate(conn, stream_id, true);
+            }
+        }
+    });
+}
+
+/// The last GOAWAY of a session that closes now. Queued with the frames before
+/// it, it leaves in the same write.
+pub(super) fn say_farewell(conn: &mut H2Conn) {
+    if !conn.said_farewell && !conn.closing && transport_ready(conn) {
+        conn.said_farewell = true;
+        super::control::write_goaway(conn, 0, 0, &[]);
+    }
+}
+
+/// Every stream of a closed session has finished: like Node, which destroys the
+/// session then, send the last GOAWAY and end the write side.
 pub(crate) fn graceful_close(id: impl Into<Target>) {
     let id = id.into();
+    // A drained connection stays drained, and a second shutdown fails.
+    if peek(id, |conn| conn.closing).unwrap_or(false) {
+        return;
+    }
+    let owes = id
+        .socket()
+        .is_some_and(|socket| perry_ext_net::native_transport::queued_bytes(socket.value()) != 0);
     with_owned(id, |conn| {
+        say_farewell(conn);
         crate::server::http2_server::mark_turnloop_session_closed(conn.session_handle);
+        if conn.role == Role::Server {
+            conn.leaving = match owes {
+                true => Leaving::Sending,
+                false => Leaving::Parting,
+            };
+        }
+        conn.idle = Default::default();
     });
     finish_and_close(id);
 }
 
-/// `session.destroy()` / a transport error: no GOAWAY, no drain.
+/// The end of a server's socket left: whether the socket can close.
+pub(super) fn end_left(conn: &mut H2Conn) -> bool {
+    if conn.leaving == Leaving::No {
+        return true;
+    }
+    conn.leaving = Leaving::Sent;
+    conn.read_eof
+}
+
+/// `session.destroy()`: no GOAWAY, no drain.
 pub(crate) fn destroy_connection(id: impl Into<Target>) {
     let id = id.into();
+    end_connection(id);
+    id.fail(false);
+}
+
+/// [`destroy_connection`] for `session.destroy()`, whose GOAWAY the peer reads.
+/// Windows resets a closed socket that data still arrives at, and the reset
+/// takes the GOAWAY from the peer. The end of the shutdown closes instead.
+pub(super) fn destroy_after_goaway(id: Target) {
+    end_connection(id);
+    match id {
+        Target::Client(client) if cfg!(windows) && tl::shutdown(client, 0).is_ok() => {}
+        _ => id.fail(false),
+    }
+}
+
+fn end_connection(id: Target) {
     let existed = with_owned(id, |conn| {
         conn.closing = true;
         conn.destroyed = true;
@@ -1227,13 +1669,12 @@ pub(crate) fn destroy_connection(id: impl Into<Target>) {
     if let Some((session, live)) = existed {
         for stream_id in live {
             with_owned(id, |conn| {
-                stream::terminate(conn, stream_id, Some("ECONNRESET"));
+                stream::terminate(conn, stream_id, true);
             });
         }
         crate::server::http2_server::mark_turnloop_session_closed(session);
     }
     id.cancel_timer();
-    id.destroy();
 }
 
 /// End the write side and close once it has drained. turnloop orders a
@@ -1243,6 +1684,7 @@ fn finish_and_close(id: impl Into<Target>) {
     let id = id.into();
     let secure = with_owned(id, |conn| {
         conn.closing = true;
+        conn.timer = Timer::None;
         conn.secure
     });
     id.cancel_timer();
@@ -1282,6 +1724,9 @@ pub(super) fn on_eof(id: impl Into<Target>) {
     let already = with_owned(id, |conn| {
         std::mem::replace(&mut conn.read_eof, true) || conn.closing
     });
+    if peek(id, |conn| conn.leaving == Leaving::Sent) == Some(true) {
+        return id.fail(false);
+    }
     if already != Some(false) {
         return;
     }
@@ -1291,6 +1736,21 @@ pub(super) fn on_eof(id: impl Into<Target>) {
             id,
             "ECONNRESET: Client network socket disconnected before secure TLS connection was established",
         );
+        return;
+    }
+    if let Target::Session(session) = id {
+        let server = peek(id, |conn| conn.server_handle).unwrap_or(0);
+        if super::defer_end(server, session) {
+            return;
+        }
+    }
+    end_session(id);
+}
+
+/// The peer sends nothing more: abort the streams still open and end the
+/// connection, unless it is closing already.
+pub(super) fn end_session(id: Target) {
+    if peek(id, |conn| conn.closing) != Some(false) {
         return;
     }
     // The transport is gone: the core produces one terminal per open stream.
@@ -1313,9 +1773,10 @@ pub(super) fn on_eof(id: impl Into<Target>) {
     .unwrap_or_default();
     for stream_id in terminated {
         with_owned(id, |conn| {
-            stream::terminate(conn, stream_id, Some("ECONNRESET"));
+            stream::terminate(conn, stream_id, true);
         });
     }
+    end_client_streams(id);
     with_owned(id, |conn| {
         crate::server::http2_server::mark_turnloop_session_ended(conn.session_handle);
         crate::server::http2_server::mark_turnloop_session_closed(conn.session_handle);
@@ -1355,11 +1816,11 @@ pub(super) fn release(id: i64, teardown: bool) -> i64 {
         conn.destroyed = true;
         let live: Vec<u32> = conn.streams.iter().map(|s| s.h2_id).collect();
         for stream_id in live.into_iter().filter(|_| !teardown) {
-            stream::terminate(&mut conn, stream_id, Some("ECONNRESET"));
+            stream::terminate(&mut conn, stream_id, true);
         }
         crate::server::http2_server::mark_turnloop_session_closed(conn.session_handle);
         if conn.server_handle != 0 {
-            crate::server::server::turnloop_connection_closed(id);
+            crate::server::http_server::turnloop_connection_closed(id);
         }
     }
     session
@@ -1371,17 +1832,35 @@ pub(super) fn on_timer(id: impl Into<Target>) {
         if conn.timer != Timer::Settings {
             return false;
         }
-        conn.timer = Timer::None;
-        conn.core
-            .as_mut()
-            .and_then(|core| core.handle_timeout(Instant::now()))
-            .is_some()
+        let now = Instant::now();
+        let core = conn.core.as_mut();
+        let expired = core.and_then(|core| core.handle_timeout(now)).is_some();
+        // The one timer of a server's socket can have gone off for its idle
+        // timeout.
+        match settings_due(conn).filter(|_| !expired && conn.role == Role::Server) {
+            Some(at) => {
+                let left = at.saturating_duration_since(now).as_millis() as u64;
+                conn.deadline = Some(Some(left + 1));
+            }
+            None => conn.timer = Timer::None,
+        }
+        expired
     });
     if expired == Some(true) {
         // `handle_timeout` queued the SETTINGS_TIMEOUT GOAWAY.
         flush_id(id);
         fail_connection(id, "SETTINGS_TIMEOUT");
+    } else if let Target::Session(session) = id {
+        super::native_server::idle(session);
     }
+}
+
+/// When the peer has to have acknowledged our SETTINGS.
+pub(super) fn settings_due(conn: &H2Conn) -> Option<Instant> {
+    let core = conn.core.as_ref()?;
+    (conn.timer == Timer::Settings)
+        .then(|| core.next_timeout())
+        .flatten()
 }
 
 /// The TLS session failed: a client session's `'error'` carries the cause
@@ -1389,21 +1868,24 @@ pub(super) fn on_timer(id: impl Into<Target>) {
 fn fail_tls(id: impl Into<Target>, failure: &str) {
     let id = id.into();
     if peek(id, |conn| conn.role == Role::Client).unwrap_or(false) {
-        let session = peek(id, |conn| conn.session_handle).unwrap_or(0);
-        cancel_queued_opens(id, &perry_ext_net::turnloop_tls::node_failure(failure).1);
-        crate::server::http2_server::queue_turnloop_session_tls_error(session, failure);
+        let found = peek(id, |conn| {
+            let tls = conn.tls_session.as_ref();
+            (conn.session_handle, tls.and_then(|tls| tls.other_host()))
+        });
+        let (session, other_host) = found.unwrap_or_default();
+        cancel_requests(
+            id,
+            Some(&perry_ext_net::turnloop_tls::node_failure(failure).1),
+        );
+        crate::server::http2_server::queue_turnloop_session_tls_error(session, failure, other_host);
     }
     destroy_connection(id);
 }
 
-/// The transport failed before it came up. Each `session.request()` still
-/// waiting for it is cancelled with `ERR_HTTP2_STREAM_CANCEL`, and that stream's
-/// `'error'` comes before the session's, as in Node.
-fn cancel_queued_opens(id: impl Into<Target>, cause: &str) {
-    let queued = with_owned(id, |conn| std::mem::take(&mut conn.queued_opens)).unwrap_or_default();
-    for open in queued {
-        crate::server::http2_server::queue_turnloop_stream_cancel(open.stream_handle, cause);
-    }
+/// The transport failed before these requests opened. Each is cancelled, and
+/// that stream's `'error'` comes before the session's, as in Node.
+pub(crate) fn cancel_requests(id: impl Into<Target>, cause: Option<&str>) {
+    with_owned(id, |conn| stream::cancel_all_pending(conn, cause));
 }
 
 /// The socket failed. The session's `'error'` is the `Error` a `net.Socket`
@@ -1412,17 +1894,62 @@ fn cancel_queued_opens(id: impl Into<Target>, cause: &str) {
 /// for the transport is cancelled naming that message.
 pub(super) fn on_error(id: impl Into<Target>, code: Option<&str>, syscall: Option<&str>) {
     let id = id.into();
+    if syscall == Some("shutdown") && code == Some("ENOTCONN") {
+        // The peer closed first, and there is nothing left to end.
+        return id.destroy();
+    }
+    let leaving = peek(id, |conn| conn.leaving);
+    if matches!(leaving, Some(Leaving::Sent | Leaving::Parting)) {
+        // No stream lost a byte, so the session has no error to tell.
+        return id.fail(false);
+    }
     let session = peek(id, |conn| conn.session_handle).unwrap_or(0);
     if session != 0 {
         let code = code.unwrap_or("ECONNRESET");
         let syscall = syscall.unwrap_or("read");
-        let target = match id {
-            Target::Client(client) if syscall == "connect" => connect_target(client),
-            _ => None,
+        if let Target::Session(_) = id {
+            crate::server::http2_server::fail_server_session(session, || {
+                perry_ext_net::socket_error_value(syscall, code, None)
+            });
+            end_connection(id);
+            return id.fail(true);
+        }
+        if let Some(Some(Err(address))) = peek(id, |conn| conn.first_address.clone())
+            && syscall == "connect"
+        {
+            let message = perry_ext_net::block_list::error_message(&address);
+            cancel_requests(id, Some(&message));
+            crate::server::http2_server::queue_turnloop_session_blocked(session, message);
+            return destroy_connection(id);
+        }
+        let (mut attempts, single) = peek(id, |conn| {
+            (conn.failed_attempts.clone(), conn.single_family)
+        })
+        .unwrap_or_default();
+        if let Some(family) = single {
+            attempts.retain(|(_, target)| family == 0 || target.family == i32::from(family));
+            attempts.truncate(1);
+        }
+        if syscall == "connect" && attempts.len() > 1 {
+            cancel_requests(id, Some(""));
+            crate::server::http2_server::queue_turnloop_session_unreachable(session, attempts);
+            return destroy_connection(id);
+        }
+        let attempt = attempts.pop().filter(|_| syscall == "connect");
+        let (code, target) = match (&attempt, id) {
+            (Some((code, target)), _) => (code.as_str(), Some(target.clone())),
+            (None, Target::Client(client)) if syscall == "connect" => {
+                (code, connect_target(client))
+            }
+            _ => (code, None),
         };
-        cancel_queued_opens(
+        cancel_requests(
             id,
-            &perry_ext_net::socket_error_message(syscall, code, target.as_ref()),
+            Some(&perry_ext_net::socket_error_message(
+                syscall,
+                code,
+                target.as_ref(),
+            )),
         );
         crate::server::http2_server::queue_turnloop_session_error(session, syscall, code, target);
     }
@@ -1479,22 +2006,38 @@ mod prescan_tests {
             alpn: None,
             peer_address: String::new(),
             peer_port: 0,
-            buffered: 0,
-            max_session_memory: 10 * 1024 * 1024,
+            first_address: None,
+            failed_attempts: Vec::new(),
+            single_family: None,
             timer: Timer::None,
             draining: false,
             closing: false,
             read_eof: false,
             destroyed: false,
-            queued_opens: Vec::new(),
+            shutdown_due: false,
+            last_pending: 0,
+            last_peer: 0,
+            last_own: 0,
+            said_goodbye: false,
+            said_farewell: false,
+            leaving: Default::default(),
+            idle: Default::default(),
+            goaway_last: u32::MAX,
             allow_http1: false,
             settings: Http2SettingsState::default(),
             preface_done: true,
             core_settings_acked: core_acked,
             owed_settings_acks: owed,
+            opening: Vec::new(),
             goaway_opaque: Vec::new(),
             peer_settings: None,
             pending_controls: Vec::new(),
+            traffic: [0; 2],
+            budget: PeerBudget::default(),
+            acks: Default::default(),
+            window: Default::default(),
+            broken: None,
+            file_reads: Default::default(),
         }
     }
 
@@ -1503,24 +2046,19 @@ mod prescan_tests {
     /// the transport with that message as the cause.
     #[test]
     fn a_refused_connect_errors_the_session_with_the_socket_error() {
-        use crate::server::http2_server::{Http2PendingEvent, H2_PENDING_EVENTS};
+        use crate::server::http2_server::{H2_PENDING_EVENTS, Http2PendingEvent};
         let session =
             perry_ffi::register_handle(crate::server::http2_server::test_client_session(0));
         let id = perry_ffi::reserve_handle_id();
         let mut connection = conn(0, false);
         connection.id = id;
+        connection.connecting = true;
         connection.role = Role::Client;
         connection.session_handle = session;
         connection.peer_address = "127.0.0.1".to_string();
         connection.peer_port = 9;
-        connection
-            .queued_opens
-            .push(super::super::stream::QueuedOpen {
-                stream_handle: i64::MAX - 15_400,
-                headers: Vec::new(),
-                body: Vec::new(),
-            });
         insert(connection);
+        stream::request(id.into(), i64::MAX - 15_400, Vec::new(), true);
 
         on_error(id, Some("ECONNREFUSED"), Some("connect"));
 
@@ -1529,20 +2067,18 @@ mod prescan_tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cancel: Vec<&str> = events
             .iter()
-            .filter_map(|event| match event {
-                Http2PendingEvent::ClientError {
-                    handle, message, ..
-                } if *handle == i64::MAX - 15_400 => Some(message.as_str()),
+            .filter_map(|(_, event)| match event {
+                Http2PendingEvent::ClientStreamCancel {
+                    stream_handle,
+                    cause: Some(cause),
+                } if *stream_handle == i64::MAX - 15_400 => Some(cause.as_str()),
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            cancel,
-            vec!["The pending stream has been canceled (caused by: connect ECONNREFUSED 127.0.0.1:9)"]
-        );
+        assert_eq!(cancel, vec!["connect ECONNREFUSED 127.0.0.1:9"]);
         let session_error: Vec<String> = events
             .iter()
-            .filter_map(|event| match event {
+            .filter_map(|(_, event)| match event {
                 Http2PendingEvent::SessionSocketError {
                     session_handle,
                     syscall,
@@ -1586,6 +2122,20 @@ mod prescan_tests {
         out
     }
 
+    #[test]
+    fn a_reset_budget_refills_each_second_up_to_its_burst() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut budget = crate::server::turnloop_h2::budget::ResetBudget::new(3, 2);
+        let mut taken = |ms, n| (0..n).filter(|_| budget.take(at(ms))).count();
+        assert_eq!(taken(0, 5), 3);
+        assert_eq!(taken(900, 1), 0);
+        assert_eq!(taken(1900, 5), 2);
+        // The rest of that second counts for the next.
+        assert_eq!(taken(2000, 5), 2);
+        assert_eq!(taken(60_000, 9), 3);
+    }
+
     /// The handshake's own acknowledgement belongs to the core. Eating it would
     /// leave `settings_awaiting_ack` set forever and the SETTINGS deadline
     /// would fail the connection ten seconds later, somewhere else entirely.
@@ -1613,6 +2163,31 @@ mod prescan_tests {
         assert_eq!(c.owed_settings_acks, 0);
         assert!(prescan(&mut c) == Prescan::Pass);
         assert_eq!(c.input.len(), 9, "the third ack is the core's");
+    }
+
+    /// Only a frame that the core answers with an acknowledgement counts for
+    /// [`WaitingAcks`], and one it refuses does not.
+    #[test]
+    fn what_the_core_acknowledges_counts() {
+        for (kind, len, counts) in [(6, 8, 1), (4, 0, 1), (6, 0, 0), (4, 5, 0), (8, 4, 0)] {
+            let mut c = conn(0, true);
+            assert!(start_core(&mut c));
+            let mut input = http2::PREFACE.to_vec();
+            input.extend(frame(4, 0, 0, &[]));
+            input.extend(frame(kind, 0, 0, &[1; 8][..len]));
+            let core = c.core.as_mut().expect("started");
+            let mut acknowledged = 0;
+            while let Ok(step) = core.receive(&input) {
+                let used = step.consumed;
+                let event = step.event.map(own_event);
+                acknowledged += usize::from(event.as_ref().is_some_and(is_acknowledged));
+                if used == 0 && event.is_none() {
+                    break;
+                }
+                input.drain(..used);
+            }
+            assert_eq!(acknowledged, 1 + counts, "type {kind}, {len} bytes");
+        }
     }
 
     /// A SETTINGS ack with a payload is a FRAME_SIZE_ERROR, and only the core

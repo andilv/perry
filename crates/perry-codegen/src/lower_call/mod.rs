@@ -2,10 +2,10 @@
 //!
 //! Contains `lower_call`, `lower_new`, and `lower_native_method_call`.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use perry_hir::Expr;
 
-use crate::expr::{variant_name, FnCtx};
+use crate::expr::{FnCtx, variant_name};
 
 // Tier 1.3 (v0.5.332): the perry/ui, perry/ui-instance, perry/system,
 // perry/i18n dispatch tables moved to `perry_dispatch` so the JS and
@@ -40,7 +40,12 @@ mod atomics_inline_tests;
 pub(crate) mod birth_lanes;
 #[cfg(test)]
 mod birth_lanes_tests;
+#[cfg(test)]
+mod birth_target_tests;
 pub(crate) mod buffer_intrinsic;
+mod buffer_numeric;
+#[cfg(test)]
+mod buffer_numeric_tests;
 mod builtin;
 mod builtin_table_gate;
 mod capture_writeback;
@@ -49,11 +54,13 @@ mod closure_analysis;
 /// the array path; function-value wrappers keep every declared param.
 #[cfg(test)]
 mod closure_call_arity_tests;
-mod console_promise;
+pub(crate) mod console_promise;
 pub(crate) mod field_read_call;
+pub(crate) mod member_call;
 #[cfg(test)]
 mod nested_new_this_tests;
 pub(crate) mod unborn_site;
+mod using_call;
 /// CALLFLOOR2: the keyed array-element arm and the coloured method site.
 #[cfg(test)]
 mod value_call_tests;
@@ -88,6 +95,9 @@ pub(crate) mod imported_call;
 pub(crate) mod index_split;
 #[cfg(test)]
 mod pipeline_call_tests;
+mod proto_call;
+#[cfg(test)]
+mod proto_call_tests;
 pub(crate) mod proven_call;
 #[cfg(test)]
 mod proven_call_tests;
@@ -114,7 +124,7 @@ mod conversion_window_tests;
 #[cfg(test)]
 mod named_import_install_tests;
 mod namespace_call;
-mod native;
+pub(crate) mod native;
 #[cfg(test)]
 mod native_abi_tests;
 mod native_module_dispatch;
@@ -133,9 +143,11 @@ mod new_builtin_shadow_tests;
 mod new_ctor_args;
 mod new_error_init;
 mod new_helpers;
-pub(crate) use new_helpers::emit_ctor_return_override;
+pub(crate) use new_helpers::{builtin_parent_name, emit_ctor_return_override};
 #[cfg(test)]
 mod class_birth_rep_tests;
+#[cfg(test)]
+mod new_imported_native_parent_tests;
 mod omitted_native_params;
 mod options;
 mod private_method;
@@ -158,6 +170,7 @@ mod ui_styling;
 mod ui_tables;
 pub(crate) mod web_ffi;
 mod web_storage;
+mod written_member;
 
 use buffer_intrinsic::{try_emit_buffer_equals_intrinsic, try_emit_buffer_read_intrinsic};
 use builtin::lower_builtin_new;
@@ -175,7 +188,7 @@ use options::{
 // arg/ret kind types. The dispatch consumers below
 // (`native_module_lookup`, `lower_native_module_dispatch`) live in
 // `native_module_dispatch.rs` now and pull these in via `super::`.
-use native_table::{NativeArgKind, NativeModSig, NativeRetKind, NATIVE_MODULE_TABLE};
+use native_table::{NATIVE_MODULE_TABLE, NativeArgKind, NativeModSig, NativeRetKind};
 use ui_styling::apply_inline_style;
 
 // Re-export `ui_tables.rs` items under their pre-split `super::<name>`
@@ -194,8 +207,8 @@ pub(super) use native_module_dispatch::{lower_native_module_dispatch, native_mod
 // And the closure-analysis helpers — `native.rs` uses them via
 // `super::` for the perry/thread thread-safety check.
 pub(super) use closure_analysis::{
-    collect_closure_introduced_ids, find_outer_writes_stmt, find_thread_hazard_in_body,
-    hazardous_module_global_ids, ThreadClosureHazard,
+    ThreadClosureHazard, collect_closure_introduced_ids, find_outer_writes_stmt,
+    find_thread_hazard_in_body, hazardous_module_global_ids, is_thread_transferable_global_type,
 };
 
 // Re-export pub(crate) so callers outside this module (e.g.
@@ -206,12 +219,15 @@ pub(crate) use native::lower_native_method_call;
 // (codegen.rs / expr.rs / stmt.rs) so `crate::lower_call::lower_new`
 // etc. keep resolving after the split.
 pub(crate) use builtin::lower_global_intrinsic_new;
-pub(crate) use field_init::{apply_field_initializers_recursive, FieldInitMode};
+pub(crate) use field_init::{
+    FieldInitMode, apply_field_initializers_recursive, root_fields_follow_super,
+};
 pub(crate) use new::{
     emit_class_capture_writeback, lower_new, lower_new_checked, lower_new_member_captured,
 };
 pub(crate) use new_ctor_args::{
-    bind_inline_constructor_params, restore_inline_constructor_scope, CaptureFill,
+    CaptureFill, bind_inline_constructor_params, box_inline_constructor_params,
+    call_imported_parent_ctor, restore_inline_constructor_scope, store_inline_constructor_param,
 };
 // The derived-ctor no-super static-throw predicates (shared with the
 // standalone-ctor-symbol path in `codegen/method.rs`, which is the default
@@ -219,9 +235,10 @@ pub(crate) use new_ctor_args::{
 // symbol instead of inlining). Refs class/subclass/builtin-objects/*/
 // super-must-be-called.
 pub(crate) use new_helpers::{
-    ctor_body_calls_super, ctor_body_closure_calls_super, ctor_body_has_value_return,
-    ctor_body_lexically_contains_arrow, ctor_body_uses_this, ctor_chain_can_replace_this,
-    ctor_chain_has_value_return, default_ctor_dynamic_parent_owner,
+    check_derived_completion, check_stored_this, ctor_body_calls_super,
+    ctor_body_closure_calls_super, ctor_body_has_value_return, ctor_body_lexically_contains_arrow,
+    ctor_body_uses_new_target, ctor_chain_can_replace_this, ctor_chain_has_value_return,
+    default_ctor_dynamic_parent_owner,
 };
 // #6325 / #6326: the class-chain walk to a native base whose surface perry
 // stamps onto the instance, plus its init emitter. Shared by the implicit
@@ -229,8 +246,8 @@ pub(crate) use new_helpers::{
 // `expr/this_super_call.rs`, which are the two places a derived constructor can
 // reach the base.
 pub(crate) use new_helpers::{
-    emit_native_instance_base_init, exotic_builtin_base_in_chain, native_instance_base_in_chain,
-    NativeInstanceBase,
+    NativeInstanceBase, emit_native_instance_base_init, exotic_builtin_base_in_chain,
+    native_instance_base_in_chain,
 };
 // `extract_options_fields` is consumed by `expr.rs` as
 // `crate::lower_call::extract_options_fields` — keep that path stable.
@@ -282,12 +299,24 @@ pub(crate) fn lower_call_args_rooted<'a>(
     ctx: &mut FnCtx<'_>,
     args: &'a [Expr],
 ) -> Result<(Vec<String>, crate::rooting::RootedGroup<'a>)> {
+    lower_call_args_rooted_across(ctx, args, false)
+}
+
+/// [`lower_call_args_rooted`] for a caller that may collect between the last
+/// argument and the call (`marshal`: it packs arguments into arrays). Every
+/// argument is then rooted, and the caller re-reads each one from the group.
+pub(crate) fn lower_call_args_rooted_across<'a>(
+    ctx: &mut FnCtx<'_>,
+    args: &'a [Expr],
+    marshal: bool,
+) -> Result<(Vec<String>, crate::rooting::RootedGroup<'a>)> {
     let mut group = crate::rooting::open_rooted_group(args.len());
     for (i, arg) in args.iter().enumerate() {
         // The window is "can anything between this argument and the consuming
         // call collect?", which for a plain direct call is the arguments that
         // follow it.
-        let collects = crate::rooting::any_operand_may_collect(ctx, args[i + 1..].iter());
+        let collects =
+            marshal || crate::rooting::any_operand_may_collect(ctx, args[i + 1..].iter());
         // R-HEAL-ARG: a holder of a moved Array passes the live head and
         // keeps it (`heal_holder::heal_argument`). The value is the same
         // Array, and an argument expression is never re-lowered (only a
@@ -336,6 +365,9 @@ pub(crate) fn lower_operands_rooted<'a>(
     lower_operands_rooted_checked(ctx, first, args, None)
 }
 
+/// Runs on the value of the leading operand before the first argument is evaluated.
+pub(crate) type OperandCheck<'a> = Option<&'a mut dyn FnMut(&mut FnCtx<'_>, &str)>;
+
 /// [`lower_operands_rooted`] with `check` run on the leading operand's value
 /// after it is evaluated and before the first argument is: a receiver whose
 /// member read throws (ToObject of `null`/`undefined`, ECMA-262 13.3.6.1
@@ -345,7 +377,7 @@ pub(crate) fn lower_operands_rooted_checked<'a>(
     ctx: &mut FnCtx<'_>,
     first: &'a Expr,
     args: &'a [Expr],
-    check: Option<&mut dyn FnMut(&mut FnCtx<'_>, &str)>,
+    check: OperandCheck<'_>,
 ) -> Result<(String, Vec<String>, crate::rooting::RootedGroup<'a>)> {
     let mut group = crate::rooting::open_rooted_group(1 + args.len());
     let collects = crate::rooting::any_operand_may_collect(ctx, args.iter());
@@ -542,7 +574,7 @@ fn emit_plain_body_call(
     decline_l: &str,
     merge_l: &str,
 ) -> (String, String) {
-    use crate::types::{I16, I64, I8, PTR};
+    use crate::types::{I8, I16, I64, PTR};
     let info_offset = crate::target_layout::closure_info_offset_bytes(ctx.target_triple);
     let plain_idx = ctx.new_block("ccall.plain");
     let plain_l = ctx.block_label(plain_idx);
@@ -806,10 +838,14 @@ pub(crate) fn lower_call(ctx: &mut FnCtx<'_>, callee: &Expr, args: &[Expr]) -> R
     if let Some(value) = crate::expr::accessor_literal::try_lower(ctx, callee, args)? {
         return Ok(value);
     }
+    if let Some(value) = using_call::try_lower(ctx, callee, args)? {
+        return Ok(value);
+    }
     // `performance.now()` in a program that reads `performance` no other way
     // and links no perf_hooks family is the clock
     // (`CompileOptions::performance_now_is_clock`).
-    if ctx.performance_now_is_clock && perry_hir::folded_call::global_performance_now(callee, args)
+    if perry_hir::folded_call::global_performance_now(callee, args)
+        && ctx.performance_now_is_clock.get()
     {
         return Ok(ctx
             .block()
@@ -832,23 +868,21 @@ fn lower_call_ordinary(ctx: &mut FnCtx<'_>, callee: &Expr, args: &[Expr]) -> Res
         byte_offset,
         ..
     } = callee
+        && !ctx.wpfacts_off
+        && matches!(object.as_ref(), Expr::LocalGet(_))
+        && ctx
+            .wpfacts
+            .method_calls
+            .get(&(*byte_offset, property.clone()))
+            .is_some_and(|record| record.5)
     {
-        if !ctx.wpfacts_off
-            && matches!(object.as_ref(), Expr::LocalGet(_))
-            && ctx
-                .wpfacts
-                .method_calls
-                .get(&(*byte_offset, property.clone()))
-                .is_some_and(|record| record.5)
-        {
-            let value = property_get::try_lower_proven_method_call(ctx, callee, args)?;
-            debug_assert!(
-                value.is_some(),
-                "imported receiver must have a materialized public entry"
-            );
-            if let Some(value) = value {
-                return Ok(value);
-            }
+        let value = property_get::try_lower_proven_method_call(ctx, callee, args)?;
+        debug_assert!(
+            value.is_some(),
+            "imported receiver must have a materialized public entry"
+        );
+        if let Some(value) = value {
+            return Ok(value);
         }
     }
     if let Some(value) = property_get::try_lower_certified_map(ctx, callee, args)? {
@@ -863,31 +897,8 @@ fn lower_call_ordinary(ctx: &mut FnCtx<'_>, callee: &Expr, args: &[Expr]) -> Res
     {
         return Ok(value);
     }
-    if let Expr::PropertyGet {
-        object,
-        property,
-        byte_offset,
-        ..
-    } = callee
-    {
-        use perry_hir::folded_call::{
-            direct_array_call, Site, SITE_ARRAY_MEMBER, SITE_DIRECT_ARRAY,
-        };
-        if !ctx.wpfacts_off
-            && direct_array_call(callee, args.len())
-            && ctx
-                .wpfacts
-                .method_sites
-                .get(&(Site::Callee(*byte_offset), property.clone()))
-                .is_some_and(|flags| flags & SITE_DIRECT_ARRAY != 0)
-        {
-            debug_assert!(
-                ctx.wpfacts.method_sites[&(Site::Callee(*byte_offset), property.clone())]
-                    & SITE_ARRAY_MEMBER
-                    != 0
-            );
-            return crate::lower_array_method::lower_array_method(ctx, object, property, args);
-        }
+    if let Some(value) = member_call::try_lower(ctx, callee, args)? {
+        return Ok(value);
     }
     // b1: a call the facts prove a field element read is that read.
     if let Some(value) = field_read_call::try_lower(ctx, callee, args)? {
@@ -921,6 +932,14 @@ fn lower_call_ordinary(ctx: &mut FnCtx<'_>, callee: &Expr, args: &[Expr]) -> Res
     }
     // ONCHANGE2: a call the facts prove runs one class method body calls it.
     if let Some(value) = property_get::try_lower_proven_method_call(ctx, callee, args)? {
+        return Ok(value);
+    }
+    // R-PROTO-CALL: one that runs one function expression stored on a
+    // prototype calls that body.
+    if let Some(value) =
+        index_split::with_call_site(callee, || proto_call::try_lower(ctx, callee, args))?
+    {
+        crate::codegen::facts_rep::witness_number_call(ctx, callee, &value);
         return Ok(value);
     }
     // The call's site offset, for every route that consults the call-site
@@ -971,12 +990,11 @@ fn lower_call_routes(ctx: &mut FnCtx<'_>, callee: &Expr, args: &[Expr]) -> Resul
         if name == "js_native_module_named_esm_export_value"
             && !ctx.import_function_prefixes.contains_key(name)
         {
-            if let [Expr::String(module), Expr::String(property)] = args {
-                if let Some(export) =
+            if let [Expr::String(module), Expr::String(property)] = args
+                && let Some(export) =
                     crate::native_export_value::prepare(ctx.strings, module, property, false)
-                {
-                    return Ok(export.emit(ctx.block()));
-                }
+            {
+                return Ok(export.emit(ctx.block()));
             }
             if let Some(Expr::String(module)) = args.first() {
                 if let Some(install) = crate::nm_install::nm_install_symbol(module) {
@@ -987,19 +1005,17 @@ fn lower_call_routes(ctx: &mut FnCtx<'_>, callee: &Expr, args: &[Expr]) -> Resul
                 // otherwise fs.promises snapshots an unresolved stub.
                 if module.strip_prefix("node:").unwrap_or(module) == "fs"
                     && matches!(args.get(1), Some(Expr::String(property)) if property == "promises")
-                {
-                    if let Some(install) =
+                    && let Some(install) =
                         crate::nm_install::nm_submod_install_symbol("fs_promises")
-                    {
-                        ctx.block().call_void(install, &[]);
-                    }
+                {
+                    ctx.block().call_void(install, &[]);
                 }
             }
         }
-        if name == "js_global_get_optional" {
-            if let [Expr::String(key)] = args {
-                return crate::expr::property_get::globalget::lower_optional_global_read(ctx, key);
-            }
+        if name == "js_global_get_optional"
+            && let [Expr::String(key)] = args
+        {
+            return crate::expr::property_get::globalget::lower_optional_global_read(ctx, key);
         }
         if name == "js_global_get_or_throw_unresolved" {
             let off = ctx.strings.pending_call_offset();
@@ -1076,6 +1092,19 @@ fn lower_call_routes(ctx: &mut FnCtx<'_>, callee: &Expr, args: &[Expr]) -> Resul
 
     // #10501: `recv.#m(args)` — guard, then a direct vtable call.
     if let Some(v) = private_method::try_lower_private_method_call(ctx, callee, args)? {
+        return Ok(v);
+    }
+
+    // `recv.#f(args)` of a private field or accessor: its value is called,
+    // never a method found by name.
+    if crate::expr::private_field_site::private_callee(ctx, callee).is_some()
+        && let Some(v) = console_promise::try_lower_closure_call_fallthrough(ctx, callee, args)?
+    {
+        return Ok(v);
+    }
+
+    // A member of a node module or of a builtin that the program writes.
+    if let Some(v) = written_member::try_lower_written_member_call(ctx, callee, args)? {
         return Ok(v);
     }
 

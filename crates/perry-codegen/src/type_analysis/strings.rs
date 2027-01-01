@@ -22,15 +22,14 @@ pub(crate) fn is_set_expr(ctx: &FnCtx<'_>, e: &Expr) -> bool {
         Expr::PropertyGet {
             object, property, ..
         } => {
-            if let Some(cls_name) = receiver_class_name(ctx, object) {
-                if let Some(cls) = ctx.classes.get(&cls_name) {
-                    if let Some(field) = cls.fields.iter().find(|f| f.name == *property) {
-                        return matches!(
-                            field.ty,
-                            HirType::Generic { ref base, .. } if base == "Set"
-                        );
-                    }
-                }
+            if let Some(cls_name) = receiver_class_name(ctx, object)
+                && let Some(cls) = ctx.classes.get(&cls_name)
+                && let Some(field) = cls.fields.iter().find(|f| f.name == *property)
+            {
+                return matches!(
+                    field.ty,
+                    HirType::Generic { ref base, .. } if base == "Set"
+                );
             }
             false
         }
@@ -216,7 +215,8 @@ pub(crate) fn is_url_search_params_expr(ctx: &FnCtx<'_>, e: &Expr) -> bool {
         Expr::UrlSearchParamsNew(_) => true,
         Expr::LocalGet(id) => matches!(
             ctx.stable_local_type_proof(id),
-            Some(HirType::Named(name)) if name == "URLSearchParams"
+            Some(HirType::Named(name))
+                if name == "URLSearchParams" && !ctx.classes.contains_key(name)
         ),
         Expr::UrlGetSearchParams(_) => true,
         // `urlInstance.searchParams` — the HIR keeps this as a generic
@@ -229,7 +229,8 @@ pub(crate) fn is_url_search_params_expr(ctx: &FnCtx<'_>, e: &Expr) -> bool {
             if let Expr::LocalGet(id) = object.as_ref() {
                 return matches!(
                     ctx.stable_local_type_proof(id),
-                    Some(HirType::Named(name)) if name == "URL"
+                    Some(HirType::Named(name))
+                        if name == "URL" && !ctx.classes.contains_key(name)
                 );
             }
             matches!(object.as_ref(), Expr::UrlNew { .. })
@@ -257,7 +258,7 @@ pub(crate) fn class_name_extends_url_search_params(ctx: &FnCtx<'_>, name: &str) 
         }
         match ctx.classes.get(&c) {
             Some(cd) => {
-                if cd.extends_name.as_deref() == Some("URLSearchParams") {
+                if crate::lower_call::builtin_parent_name(ctx, cd) == Some("URLSearchParams") {
                     return true;
                 }
                 cur = cd.extends_name.clone();
@@ -292,15 +293,14 @@ pub(crate) fn is_map_expr(ctx: &FnCtx<'_>, e: &Expr) -> bool {
         Expr::PropertyGet {
             object, property, ..
         } => {
-            if let Some(cls_name) = receiver_class_name(ctx, object) {
-                if let Some(cls) = ctx.classes.get(&cls_name) {
-                    if let Some(field) = cls.fields.iter().find(|f| f.name == *property) {
-                        return matches!(
-                            field.ty,
-                            HirType::Generic { ref base, .. } if base == "Map"
-                        );
-                    }
-                }
+            if let Some(cls_name) = receiver_class_name(ctx, object)
+                && let Some(cls) = ctx.classes.get(&cls_name)
+                && let Some(field) = cls.fields.iter().find(|f| f.name == *property)
+            {
+                return matches!(
+                    field.ty,
+                    HirType::Generic { ref base, .. } if base == "Map"
+                );
             }
             false
         }
@@ -501,13 +501,12 @@ pub(crate) fn is_declared_string_expr(ctx: &FnCtx<'_>, e: &Expr) -> bool {
     if let Expr::PropertyGet {
         object, property, ..
     } = e
-    {
-        if matches!(
+        && matches!(
             super::refine::declared_property_type_from_annotation(ctx, object, property),
             Some(HirType::String | HirType::StringLiteral(_))
-        ) {
-            return true;
-        }
+        )
+    {
+        return true;
     }
     matches!(
         e,
@@ -677,6 +676,75 @@ pub(crate) fn string_proof_is_declared_only(ctx: &FnCtx<'_>, e: &Expr) -> bool {
     is_definitely_string_expr(ctx, e) && !string_value_is_runtime_guaranteed(ctx, e)
 }
 
+/// A value that is a string by its declared type only: `list[i]` with `list`
+/// declared a `string[]` or a `string`, and the result of a string method on
+/// such a value. Nothing checks a store into the array, and either read is
+/// `undefined` past the end, so a lowering that uses this tests the tag of the
+/// value. It asks the type of the receiver of a read, not of the read like
+/// [`is_declared_string_expr`], to cover `text[i]`. [`is_string_expr`] is false
+/// for each of these values.
+pub(crate) fn is_string_claim(ctx: &FnCtx<'_>, e: &Expr) -> bool {
+    if let Some(receiver) = string_method_receiver(e) {
+        return is_string_claim(ctx, receiver);
+    }
+    let (Expr::IndexGet { object, .. } | Expr::RegionOut { object, .. }) = e else {
+        return false;
+    };
+    match static_type_of(ctx, object) {
+        Some(HirType::String) => true,
+        Some(HirType::Array(element)) => matches!(*element, HirType::String),
+        _ => false,
+    }
+}
+
+/// A string by proof or by claim: for a lowering that tests the tag of the
+/// value, and so needs no proof.
+pub(crate) fn reads_as_string(ctx: &FnCtx<'_>, e: &Expr) -> bool {
+    is_string_expr(ctx, e) || is_string_claim(ctx, e)
+}
+
+/// `r` of a call `r.trim()`, of a string method that returns a string.
+pub(super) fn string_method_receiver(e: &Expr) -> Option<&Expr> {
+    let (Expr::Call { callee, .. } | Expr::RegionCall { callee, .. }) = e else {
+        return None;
+    };
+    let Expr::PropertyGet {
+        property, object, ..
+    } = callee.as_ref()
+    else {
+        return None;
+    };
+    matches!(
+        property.as_str(),
+        "toString"
+            | "toLowerCase"
+            | "toUpperCase"
+            | "trim"
+            | "trimStart"
+            | "trimEnd"
+            | "slice"
+            | "substring"
+            | "substr"
+            | "charAt"
+            | "repeat"
+            | "replace"
+            | "replaceAll"
+            | "padStart"
+            | "padEnd"
+            | "concat"
+            | "normalize"
+            | "at"
+            | "toWellFormed"
+    )
+    .then_some(object)
+}
+
+/// A property key that reads as a string, but may hold any value: no string is
+/// constructed for it. An element is one whatever its array was made from.
+pub(crate) fn is_claimed_string_key(ctx: &FnCtx<'_>, key: &Expr) -> bool {
+    is_string_claim(ctx, key) || !string_value_is_runtime_guaranteed(ctx, key)
+}
+
 /// Resolve the declared type of `<object>.<field>` when `object` is a
 /// known user class or interface that declares (or inherits) a field
 /// named `field`. Returns `None` when the receiver isn't a tracked
@@ -708,19 +776,6 @@ pub(crate) fn is_string_expr(ctx: &FnCtx<'_>, e: &Expr) -> bool {
                             .iter()
                             .all(|m| is_string(m) || matches!(m, HirType::Null | HirType::Void))
                 }
-                _ => false,
-            }
-        }
-        // arr[i] where arr is Array<string> → element is a string.
-        // Lets `this.parts[i].length` use the string fast path inline
-        // without needing an intermediate let binding. Also str[i] on
-        // a string-typed receiver returns a single-character string,
-        // so the tokenizer pattern `input[pos] >= "0"` routes through
-        // string comparison.
-        Expr::IndexGet { object, .. } | Expr::RegionOut { object, .. } => {
-            match static_type_of(ctx, object) {
-                Some(HirType::Array(elem)) if matches!(*elem, HirType::String) => true,
-                Some(HirType::String) => true,
                 _ => false,
             }
         }
@@ -815,20 +870,13 @@ pub(crate) fn is_string_expr(ctx: &FnCtx<'_>, e: &Expr) -> bool {
         | Expr::OsVersion => true,
         // A chained string method needs evidence about the receiver.
         Expr::Call { callee, .. } | Expr::RegionCall { callee, .. }
-            if matches!(
-                callee.as_ref(),
-                Expr::PropertyGet { property, object, .. } if matches!(
-                    property.as_str(),
-                    "toString" | "toLowerCase" | "toUpperCase" | "trim"
-                        | "trimStart" | "trimEnd" | "slice" | "substring"
-                        | "substr" | "charAt" | "repeat" | "replace"
-                        | "replaceAll" | "padStart" | "padEnd" | "concat"
-                        | "normalize" | "at" | "toWellFormed"
-                ) && (
-                    is_string_expr(ctx, object)
-                        || (property == "toString" && is_numeric_expr(ctx, object))
-                )
-            ) =>
+            if string_method_receiver(e).is_some_and(|object| {
+                is_string_expr(ctx, object)
+                    || matches!(
+                        callee.as_ref(),
+                        Expr::PropertyGet { property, .. } if property == "toString"
+                    ) && is_numeric_expr(ctx, object)
+            }) =>
         {
             true
         }
@@ -867,18 +915,6 @@ pub(crate) fn is_string_expr(ctx: &FnCtx<'_>, e: &Expr) -> bool {
         // `import * as process from "node:process"; process.version.startsWith("v")`.
         Expr::PropertyGet { object, property, .. }
             if is_process_namespace_version_property(object, property) =>
-        {
-            true
-        }
-        // Perry's native crypto.generateKeyPairSync returns a plain object
-        // with PEM string fields. Refining these fields keeps
-        // `pair.publicKey.includes(...)` on the string fast path.
-        Expr::PropertyGet { object, property, .. }
-            if matches!(property.as_str(), "publicKey" | "privateKey")
-                && matches!(
-                    static_type_of(ctx, object),
-                    Some(HirType::Named(ref name)) if name == "CryptoKeyPair"
-                ) =>
         {
             true
         }

@@ -8,9 +8,9 @@ use super::perex_runtime::{self as host, EngineError};
 use super::{RegExpData, RegExpHeader};
 use crate::gc::{RuntimeHandle, RuntimeHandleScope};
 use crate::string::StringHeader;
-use crate::value::{js_nanbox_pointer, js_nanbox_string, JSValue};
-use perex::binding::BoundSubject;
+use crate::value::{JSValue, js_nanbox_pointer, js_nanbox_string};
 use perex::Budget;
+use perex::binding::BoundSubject;
 
 fn string<'s>(scope: &'s RuntimeHandleScope, value: &RuntimeHandle<'_>) -> RuntimeHandle<'s> {
     let text = if JSValue::from_bits(value.get_nanbox_f64().to_bits()).is_undefined() {
@@ -42,7 +42,7 @@ fn compile<'s>(
     flags: CanonicalFlags,
 ) -> Result<GcProgram<'s>, EngineError> {
     super::perex_cache::get_or_compile(scope, &source, flags, || {
-        compile_uncached(scope, source, flags)
+        compile_uncached(scope, source.dup(), flags)
     })
 }
 
@@ -142,15 +142,15 @@ pub(super) fn new_data<'s>(
     // Root both arguments before either default/canonical string allocates.
     let source = scope.root_string_ptr(source);
     let flags = scope.root_string_ptr(flags);
-    if !source.with_const_ptr::<StringHeader, _>(|p| super::is_valid_ptr(p)) {
+    if !source.with_const_ptr::<StringHeader, _>(super::is_valid_ptr) {
         source.set_raw_const_ptr(super::js_string_from_str(""));
     }
-    if !flags.with_const_ptr::<StringHeader, _>(|p| super::is_valid_ptr(p)) {
+    if !flags.with_const_ptr::<StringHeader, _>(super::is_valid_ptr) {
         flags.set_raw_const_ptr(super::js_string_from_str(""));
     }
-    let (canonical, flags) = canonical(&scope, flags)?;
+    let (canonical, flags) = canonical(scope, flags)?;
     match super::perex_cache::data_or_compile(scope, &source, canonical, || {
-        compile_uncached(scope, source, canonical)
+        compile_uncached(scope, source.dup(), canonical)
     })? {
         super::perex_cache::Construction::Data(data) => Ok(data),
         super::perex_cache::Construction::Program(program) => {
@@ -212,9 +212,8 @@ fn new_data_miss<'s>(
 #[cfg(test)]
 pub(crate) unsafe fn test_install_program(receiver: &RuntimeHandle<'_>, program: &GcProgram<'_>) {
     let scope = RuntimeHandleScope::new();
-    let old = scope.root_raw_const_ptr(
-        receiver.with_const_ptr::<RegExpHeader, _>(|r| super::regexp_data_ptr(r)),
-    );
+    let old = scope
+        .root_raw_const_ptr(receiver.with_const_ptr::<RegExpHeader, _>(super::regexp_data_ptr));
     let data = crate::arena::arena_alloc_gc_realmless(
         std::mem::size_of::<RegExpData>(),
         std::mem::align_of::<RegExpData>(),

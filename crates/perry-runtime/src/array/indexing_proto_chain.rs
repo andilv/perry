@@ -38,6 +38,16 @@ pub(crate) fn array_holes_are_absent(arr: *const ArrayHeader) -> bool {
 /// Spec `[[HasProperty]]`(O, ToString(index)) for an ordinary Array receiver:
 /// own property OR inherited indexed property from `Array.prototype`.
 pub(crate) fn array_spec_has_index(arr: *const ArrayHeader, index: u32) -> bool {
+    array_index_present::<false>(arr, index)
+}
+
+/// Is `index` an own property of the Array `arr`, whatever a prototype holds?
+pub(crate) fn array_own_index_present(arr: *const ArrayHeader, index: u32) -> bool {
+    array_index_present::<true>(arr, index)
+}
+
+#[inline(always)]
+fn array_index_present<const OWN: bool>(arr: *const ArrayHeader, index: u32) -> bool {
     let arr = clean_arr_ptr(arr);
     if arr.is_null() {
         return false;
@@ -49,12 +59,14 @@ pub(crate) fn array_spec_has_index(arr: *const ArrayHeader, index: u32) -> bool 
         if array_holes_are_absent(arr) {
             return index < (*arr).length
                 && ptr::read(
-                    (crate::array::array_elements_ptr(arr as *const ArrayHeader) as *const u64)
-                        .add(index as usize),
+                    (crate::array::array_elements_ptr(arr) as *const u64).add(index as usize),
                 ) != crate::value::TAG_HOLE;
         }
         if array_has_own_index(arr, index) {
             return true;
+        }
+        if OWN {
+            return false;
         }
         // An explicit `Object.setPrototypeOf(arr, p)` REPLACES the default
         // chain. Every custom prototype answers the whole lookup, including
@@ -62,7 +74,7 @@ pub(crate) fn array_spec_has_index(arr: *const ArrayHeader, index: u32) -> bool 
         match array_custom_prototype(arr) {
             Some(ArrayCustomProto::Null) => return false,
             Some(ArrayCustomProto::Other(bits)) => {
-                return array_object_proto_index_has(bits, index)
+                return array_object_proto_index_has(bits, index);
             }
             Some(ArrayCustomProto::Array(proto_arr)) => {
                 return array_spec_has_index(proto_arr, index);
@@ -77,12 +89,8 @@ pub(crate) fn array_spec_has_index(arr: *const ArrayHeader, index: u32) -> bool 
                 return array_spec_has_index(proto as *const ArrayHeader, index);
             }
         }
-        if OBJECT_PROTO_HAS_INDEX.load(Ordering::Relaxed)
+        OBJECT_PROTO_HAS_INDEX.load(Ordering::Relaxed)
             && crate::array::object_prototype_has_index_prop(index)
-        {
-            return true;
-        }
-        false
     }
 }
 
@@ -110,20 +118,15 @@ pub(crate) enum ArrayCustomProto {
 /// `__proto__` / `Reflect.setPrototypeOf` recorded for `arr`. `None` when the
 /// array still carries the default `Array.prototype` chain.
 pub(crate) unsafe fn array_custom_prototype(arr: *const ArrayHeader) -> Option<ArrayCustomProto> {
-    let bits =
-        crate::object::prototype_chain::object_static_prototype(arr as usize).or_else(|| {
-            #[cfg(feature = "native-host-objects")]
-            {
-                crate::object::global_this::host_core_intrinsics::default_prototype_for_owner(
-                    arr as usize,
-                    2,
-                )
-            }
-            #[cfg(not(feature = "native-host-objects"))]
-            {
-                None
-            }
-        })?;
+    let bits = crate::object::prototype_chain::object_static_prototype(arr as usize);
+    #[cfg(feature = "native-host-objects")]
+    let bits = bits.or_else(|| {
+        crate::object::global_this::host_core_intrinsics::default_prototype_for_owner(
+            arr as usize,
+            2,
+        )
+    });
+    let bits = bits?;
     if bits == crate::value::TAG_NULL {
         return Some(ArrayCustomProto::Null);
     }
@@ -153,11 +156,7 @@ fn pointer_bits_of_recorded_prototype(bits: u64) -> Option<usize> {
     } else {
         return None;
     };
-    if raw == 0 {
-        None
-    } else {
-        Some(raw)
-    }
+    if raw == 0 { None } else { Some(raw) }
 }
 
 /// A custom `[[Prototype]]` installed on `arr` via `Object.setPrototypeOf`
@@ -187,7 +186,7 @@ unsafe fn array_custom_array_prototype_from_bits(
     // the forwarding pointer's low 32 bits as a garbage `length`, making
     // inherited-index reads silently miss (nondeterministic copyWithin output).
     let resolved = clean_arr_ptr(raw as *const ArrayHeader);
-    if resolved.is_null() || resolved as usize == arr as usize {
+    if resolved.is_null() || std::ptr::eq(resolved, arr) {
         return None;
     }
     let hdr = (resolved as *const u8).sub(crate::gc::GC_HEADER_SIZE) as *const crate::gc::GcHeader;
@@ -371,12 +370,12 @@ unsafe fn array_index_get_walk(
             let arr = crate::value::resolve_forwarding(arr as usize) as *const ArrayHeader;
             holder.set_raw_const_ptr(arr);
             let flags = array_object_flags_resolved(arr);
-            if check_own && super::array_has_element_descriptors_resolved(arr) {
-                if let Some(value) = array_index_accessor_get(arr, index, receiver.get_nanbox_f64())
-                {
-                    // A getter may collect. Return without using arr again.
-                    return Step::Value(value);
-                }
+            if check_own
+                && super::array_has_element_descriptors_resolved(arr)
+                && let Some(value) = array_index_accessor_get(arr, index, receiver.get_nanbox_f64())
+            {
+                // A getter may collect. Return without using arr again.
+                return Step::Value(value);
             }
             if check_own && index < (*arr).length {
                 if index < (*arr).capacity {
@@ -394,10 +393,10 @@ unsafe fn array_index_get_walk(
             if !array_index_fast_path_invalid_for(flags) {
                 return Step::Value(undefined);
             }
-            if flags & crate::gc::GC_ARRAY_CUSTOM_PROTO != 0 {
-                if let Some(proto) = array_custom_prototype(arr) {
-                    return Step::Custom(proto);
-                }
+            if flags & crate::gc::GC_ARRAY_CUSTOM_PROTO != 0
+                && let Some(proto) = array_custom_prototype(arr)
+            {
+                return Step::Custom(proto);
             }
             Step::DefaultPrototype
         });

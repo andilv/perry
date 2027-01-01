@@ -1,4 +1,5 @@
 use super::*;
+use crate::crypto::util::with_key;
 use ml_kem::kem::Decapsulate;
 
 pub(super) unsafe fn reject_type_error_with_code(
@@ -44,6 +45,17 @@ pub(super) unsafe fn nth_arg(args_ptr: *const f64, args_len: usize, index: usize
     } else {
         *args_ptr.add(index)
     }
+}
+
+/// A call's arguments, rooted before the first allocation can move one.
+unsafe fn root_args<'scope>(
+    scope: &'scope perry_runtime::gc::RuntimeHandleScope,
+    args_ptr: *const f64,
+    args_len: usize,
+) -> perry_runtime::gc::RootedSlice<'scope> {
+    (0..args_len)
+        .map(|n| scope.root_nanbox_f64(nth_arg(args_ptr, args_len, n)))
+        .collect()
 }
 
 pub(super) fn ml_kem_encapsulate(algo: KeyAlgo, public_der: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -122,7 +134,7 @@ unsafe fn key_material_arg(
     usage: u32,
     usage_message: &'static str,
     invalid_type_message: &'static str,
-) -> Result<Vec<u8>, *mut Promise> {
+) -> Result<zeroize::Zeroizing<Vec<u8>>, *mut Promise> {
     let key_addr = strip_ptr(key_bits);
     let Some(mat) = lookup_crypto_key(key_addr) else {
         return Err(reject_type_error_with_code(
@@ -145,7 +157,7 @@ unsafe fn key_material_arg(
     if let Err((name, message)) = require_usage(mat, usage, usage_message) {
         return Err(reject_with_dom_exception(name, message));
     }
-    Ok(bytes_from_jsvalue(key_bits))
+    Ok(crypto_key_bytes(key_bits))
 }
 
 unsafe fn object_with_two_buffers(first_bytes: &[u8], second_bytes: &[u8]) -> *mut Promise {
@@ -168,14 +180,17 @@ unsafe fn object_with_two_buffers(first_bytes: &[u8], second_bytes: &[u8]) -> *m
     resolve_with_bits(JSValue::pointer(obj.cast()).bits())
 }
 
-unsafe fn import_shared_secret_key(
+/// The shared secret as a CryptoKey with `usages`, for the `algorithm` and
+/// `extractable` arguments, rooted in `scope`.
+unsafe fn import_shared_secret_key<'scope>(
+    scope: &'scope perry_runtime::gc::RuntimeHandleScope,
     key_bytes: &[u8],
-    algo_bits: u64,
-    extractable_bits: u64,
-    usages_bits: u64,
-) -> Result<*mut BufferHeader, *mut Promise> {
-    let extractable = bool_from_jsvalue(extractable_bits);
-    let Some(name) = extract_algo_name(algo_bits) else {
+    algorithm: &perry_runtime::gc::RuntimeHandle<'_>,
+    extractable: &perry_runtime::gc::RuntimeHandle<'_>,
+    usages: u32,
+) -> Result<perry_runtime::gc::RuntimeHandle<'scope>, *mut Promise> {
+    let extractable = bool_from_jsvalue(extractable.get_nanbox_u64());
+    let Some(name) = extract_algo_name(algorithm.get_nanbox_u64()) else {
         return Err(reject_with_dom_exception(
             "NotSupportedError",
             "Unrecognized algorithm name",
@@ -183,13 +198,13 @@ unsafe fn import_shared_secret_key(
     };
     let (key_algo, hash) = match name.to_ascii_uppercase().as_str() {
         "HMAC" => {
-            let hash = match extract_hmac_hash(algo_bits) {
+            let hash = match extract_hmac_hash(algorithm.get_nanbox_u64()) {
                 Some(h) => h,
                 None => {
                     return Err(reject_with_dom_exception(
                         "OperationError",
                         "The operation failed",
-                    ))
+                    ));
                 }
             };
             (KeyAlgo::Hmac, hash)
@@ -203,13 +218,13 @@ unsafe fn import_shared_secret_key(
             return Err(reject_with_dom_exception(
                 "OperationError",
                 "The operation failed",
-            ))
+            ));
         }
     };
     let usages = match validate_key_usages(
         key_algo,
         KeyKind::Secret,
-        usages_bits,
+        usages,
         false,
         "Usages cannot be empty when importing a secret key.",
         "Unsupported key usage for the requested algorithm",
@@ -217,56 +232,30 @@ unsafe fn import_shared_secret_key(
         Ok(u) => u,
         Err((name, message)) => return Err(reject_with_dom_exception(name, message)),
     };
-    let buf = alloc_crypto_key_from_slice(key_bytes);
-    if buf.is_null() {
-        return Err(reject_with_dom_exception(
-            "OperationError",
-            "The operation failed",
-        ));
-    }
-    register_crypto_key(
-        buf as usize,
+    Ok(new_crypto_key(
+        scope,
+        key_bytes,
         CryptoKeyMaterial::new(key_algo, hash, KeyKind::Secret, extractable, usages),
-    );
-    Ok(buf)
+    ))
 }
 
-unsafe fn object_with_ciphertext_and_key(
-    ciphertext: &[u8],
-    key: *mut BufferHeader,
-) -> *mut Promise {
-    let ciphertext_buf = alloc_uint8array_from_slice(ciphertext);
-    if ciphertext_buf.is_null() || key.is_null() {
-        return reject_with_dom_exception("OperationError", "The operation failed");
-    }
-    let obj = js_object_alloc(0, 2);
-    if obj.is_null() {
-        return reject_with_dom_exception("OperationError", "The operation failed");
-    }
-    let ciphertext_key = perry_runtime::js_string_from_bytes(b"ciphertext".as_ptr(), 10);
-    let shared_key = perry_runtime::js_string_from_bytes(b"sharedKey".as_ptr(), 9);
-    js_object_set_field_by_name(
-        obj,
-        ciphertext_key,
-        f64::from_bits(JSValue::pointer(ciphertext_buf as *const u8).bits()),
-    );
-    js_object_set_field_by_name(
-        obj,
-        shared_key,
-        f64::from_bits(JSValue::pointer(key as *const u8).bits()),
-    );
-    resolve_with_bits(JSValue::pointer(obj as *const u8).bits())
-}
-
+/// # Safety
+/// `args_ptr` points at `args_len` live values.
 pub unsafe fn js_webcrypto_encapsulate_bits(args_ptr: *const f64, args_len: usize) -> *mut Promise {
+    rejecting(|| encapsulate_bits(args_ptr, args_len))
+}
+
+unsafe fn encapsulate_bits(args_ptr: *const f64, args_len: usize) -> *mut Promise {
     if let Some(promise) = check_required_args("encapsulateBits", 2, args_len) {
         return promise;
     }
-    let algo = match ml_kem_algo_arg(nth_arg(args_ptr, args_len, 0).to_bits()) {
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let args = root_args(&scope, args_ptr, args_len);
+    let algo = match ml_kem_algo_arg(args[0].get_nanbox_u64()) {
         Ok(algo) => algo,
         Err(promise) => return promise,
     };
-    let public_bits = nth_arg(args_ptr, args_len, 1).to_bits();
+    let public_bits = args[1].get_nanbox_u64();
     let public_bytes = match key_material_arg(
         public_bits,
         algo,
@@ -285,15 +274,27 @@ pub unsafe fn js_webcrypto_encapsulate_bits(args_ptr: *const f64, args_len: usiz
     object_with_two_buffers(&shared, &ciphertext)
 }
 
+/// # Safety
+/// `args_ptr` points at `args_len` live values.
 pub unsafe fn js_webcrypto_decapsulate_bits(args_ptr: *const f64, args_len: usize) -> *mut Promise {
+    rejecting(|| decapsulate_bits(args_ptr, args_len))
+}
+
+unsafe fn decapsulate_bits(args_ptr: *const f64, args_len: usize) -> *mut Promise {
     if let Some(promise) = check_required_args("decapsulateBits", 3, args_len) {
         return promise;
     }
-    let algo = match ml_kem_algo_arg(nth_arg(args_ptr, args_len, 0).to_bits()) {
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let args = root_args(&scope, args_ptr, args_len);
+    if let Some(rejection) = reject_unless_bytes("decapsulateBits", "3rd", args[2].get_nanbox_f64())
+    {
+        return rejection;
+    }
+    let algo = match ml_kem_algo_arg(args[0].get_nanbox_u64()) {
         Ok(algo) => algo,
         Err(promise) => return promise,
     };
-    let private_bits = nth_arg(args_ptr, args_len, 1).to_bits();
+    let private_bits = args[1].get_nanbox_u64();
     let private_bytes = match key_material_arg(
         private_bits,
         algo,
@@ -305,7 +306,7 @@ pub unsafe fn js_webcrypto_decapsulate_bits(args_ptr: *const f64, args_len: usiz
         Ok(bytes) => bytes,
         Err(promise) => return promise,
     };
-    let ciphertext = bytes_from_jsvalue(nth_arg(args_ptr, args_len, 2).to_bits());
+    let ciphertext = bytes_from_jsvalue(args[2].get_nanbox_u64());
     let shared = match ml_kem_decapsulate(algo, &private_bytes, &ciphertext) {
         Some(shared) => shared,
         None => return reject_with_dom_exception("OperationError", "The operation failed"),
@@ -313,15 +314,23 @@ pub unsafe fn js_webcrypto_decapsulate_bits(args_ptr: *const f64, args_len: usiz
     resolve_with_bytes(&shared)
 }
 
+/// # Safety
+/// `args_ptr` points at `args_len` live values.
 pub unsafe fn js_webcrypto_encapsulate_key(args_ptr: *const f64, args_len: usize) -> *mut Promise {
+    rejecting(|| encapsulate_key(args_ptr, args_len))
+}
+
+unsafe fn encapsulate_key(args_ptr: *const f64, args_len: usize) -> *mut Promise {
     if let Some(promise) = check_required_args("encapsulateKey", 5, args_len) {
         return promise;
     }
-    let algo = match ml_kem_algo_arg(nth_arg(args_ptr, args_len, 0).to_bits()) {
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let args = root_args(&scope, args_ptr, args_len);
+    let algo = match ml_kem_algo_arg(args[0].get_nanbox_u64()) {
         Ok(algo) => algo,
         Err(promise) => return promise,
     };
-    let public_bits = nth_arg(args_ptr, args_len, 1).to_bits();
+    let public_bits = args[1].get_nanbox_u64();
     let public_bytes = match key_material_arg(
         public_bits,
         algo,
@@ -333,31 +342,52 @@ pub unsafe fn js_webcrypto_encapsulate_key(args_ptr: *const f64, args_len: usize
         Ok(bytes) => bytes,
         Err(promise) => return promise,
     };
+    let usages = match key_usages_argument(&args[4], "encapsulateKey", "5th") {
+        Ok(usages) => usages,
+        Err(rejection) => return rejection,
+    };
     let (ciphertext, shared) = match ml_kem_encapsulate(algo, &public_bytes) {
         Some(result) => result,
         None => return reject_with_dom_exception("OperationError", "The operation failed"),
     };
-    let shared_key = match import_shared_secret_key(
-        &shared,
-        nth_arg(args_ptr, args_len, 2).to_bits(),
-        nth_arg(args_ptr, args_len, 3).to_bits(),
-        nth_arg(args_ptr, args_len, 4).to_bits(),
-    ) {
+    // Reading the algorithm can throw.
+    let shared_key = with_key(shared, |shared| {
+        import_shared_secret_key(&scope, shared, &args[2], &args[3], usages)
+    });
+    let shared_key = match shared_key {
         Ok(key) => key,
         Err(promise) => return promise,
     };
-    object_with_ciphertext_and_key(&ciphertext, shared_key)
+    let ciphertext = alloc_uint8array_from_slice(&ciphertext);
+    let ciphertext = scope.root_nanbox_u64(JSValue::pointer(ciphertext as *const u8).bits());
+    resolve_with_members(&[(b"ciphertext", ciphertext), (b"sharedKey", shared_key)])
 }
 
+/// # Safety
+/// `args_ptr` points at `args_len` live values.
 pub unsafe fn js_webcrypto_decapsulate_key(args_ptr: *const f64, args_len: usize) -> *mut Promise {
+    rejecting(|| decapsulate_key(args_ptr, args_len))
+}
+
+unsafe fn decapsulate_key(args_ptr: *const f64, args_len: usize) -> *mut Promise {
     if let Some(promise) = check_required_args("decapsulateKey", 6, args_len) {
         return promise;
     }
-    let algo = match ml_kem_algo_arg(nth_arg(args_ptr, args_len, 0).to_bits()) {
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let args = root_args(&scope, args_ptr, args_len);
+    if let Some(rejection) = reject_unless_bytes("decapsulateKey", "3rd", args[2].get_nanbox_f64())
+    {
+        return rejection;
+    }
+    let algo = match ml_kem_algo_arg(args[0].get_nanbox_u64()) {
         Ok(algo) => algo,
         Err(promise) => return promise,
     };
-    let private_bits = nth_arg(args_ptr, args_len, 1).to_bits();
+    let usages = match key_usages_argument(&args[5], "decapsulateKey", "6th") {
+        Ok(usages) => usages,
+        Err(rejection) => return rejection,
+    };
+    let private_bits = args[1].get_nanbox_u64();
     let private_bytes = match key_material_arg(
         private_bits,
         algo,
@@ -369,21 +399,21 @@ pub unsafe fn js_webcrypto_decapsulate_key(args_ptr: *const f64, args_len: usize
         Ok(bytes) => bytes,
         Err(promise) => return promise,
     };
-    let ciphertext = bytes_from_jsvalue(nth_arg(args_ptr, args_len, 2).to_bits());
+    let ciphertext = bytes_from_jsvalue(args[2].get_nanbox_u64());
     let shared = match ml_kem_decapsulate(algo, &private_bytes, &ciphertext) {
         Some(shared) => shared,
         None => return reject_with_dom_exception("OperationError", "The operation failed"),
     };
-    let shared_key = match import_shared_secret_key(
-        &shared,
-        nth_arg(args_ptr, args_len, 3).to_bits(),
-        nth_arg(args_ptr, args_len, 4).to_bits(),
-        nth_arg(args_ptr, args_len, 5).to_bits(),
-    ) {
+    drop(private_bytes);
+    // Reading the algorithm can throw.
+    let shared_key = with_key(shared, |shared| {
+        import_shared_secret_key(&scope, shared, &args[3], &args[4], usages)
+    });
+    let shared_key = match shared_key {
         Ok(key) => key,
         Err(promise) => return promise,
     };
-    resolve_with_bits(JSValue::pointer(shared_key as *const u8).bits())
+    resolve_with_bits(shared_key.get_nanbox_u64())
 }
 
 #[cfg(test)]

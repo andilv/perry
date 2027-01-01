@@ -10,14 +10,23 @@ pub(crate) fn array_from_args(args: &[f64]) -> f64 {
     f64::from_bits(POINTER_TAG | ((a as u64) & POINTER_MASK))
 }
 
+/// Node reports the offending value: `1 is not a constructor`, and a Proxy by
+/// its target, without running a trap.
+#[cold]
+fn throw_not_a_constructor(mut value: f64) -> f64 {
+    while lookup(value).is_some() {
+        value = crate::proxy_hooks::proxy_target(value);
+    }
+    throw_type_error(&format!(
+        "{} is not a constructor",
+        value_display_string(value)
+    ))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn js_reflect_construct(target: f64, args_like: f64, new_target: f64) -> f64 {
     if !is_constructor_function(target) {
-        // Node reports the offending value: `1 is not a constructor`.
-        return throw_type_error(&format!(
-            "{} is not a constructor",
-            value_display_string(target)
-        ));
+        return throw_not_a_constructor(target);
     }
     let nt = if new_target.to_bits() == TAG_UNDEFINED {
         target
@@ -25,10 +34,7 @@ pub extern "C" fn js_reflect_construct(target: f64, args_like: f64, new_target: 
         new_target
     };
     if !is_constructor_function(nt) {
-        return throw_type_error(&format!(
-            "{} is not a constructor",
-            value_display_string(nt)
-        ));
+        return throw_not_a_constructor(nt);
     }
     let args = create_list_from_array_like(args_like);
     if lookup(target).is_some() {
@@ -79,13 +85,13 @@ pub extern "C" fn js_reflect_own_keys(target: f64) -> f64 {
         return keys.get_nanbox_f64();
     }
     let symbols = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(symbols));
-    let array = |handle: crate::gc::RuntimeHandle<'_>| {
+    let array = |handle: &crate::gc::RuntimeHandle<'_>| {
         crate::value::js_nanbox_get_pointer(handle.get_nanbox_f64())
             as *mut crate::array::ArrayHeader
     };
-    for i in 0..crate::array::js_array_length(array(symbols)) {
-        let symbol = crate::array::js_array_get(array(symbols), i);
-        let grown = crate::array::js_array_push_f64(array(keys), f64::from_bits(symbol.bits()));
+    for i in 0..crate::array::js_array_length(array(&symbols)) {
+        let symbol = crate::array::js_array_get(array(&symbols), i);
+        let grown = crate::array::js_array_push_f64(array(&keys), f64::from_bits(symbol.bits()));
         keys.set_nanbox_f64(crate::value::js_nanbox_pointer(grown as i64));
     }
     keys.get_nanbox_f64()
@@ -189,12 +195,8 @@ pub extern "C" fn js_reflect_define_property(obj: f64, key: f64, bag: f64) -> f6
             return reflect_non_object_typeerror("defineProperty");
         }
         let scope = crate::gc::RuntimeHandleScope::new();
-        // Public operands can use the admitted legacy raw object ABI. Convert
-        // them allocation-free before the collecting ToPropertyKey call.
-        let receiver =
-            scope.root_nanbox_f64(crate::object::object_ops::normalize_descriptor_operand(obj));
-        let bag =
-            scope.root_nanbox_f64(crate::object::object_ops::normalize_descriptor_operand(bag));
+        let receiver = scope.root_nanbox_f64(obj);
+        let bag = scope.root_nanbox_f64(bag);
         let key = scope.root_nanbox_f64(crate::object::js_to_property_key(key));
         let descriptor = crate::object::object_ops::decode_property_descriptor(&scope, &bag);
         // DEC 250: a definition the lock refuses is a failed
@@ -285,6 +287,9 @@ pub extern "C" fn js_reflect_prevent_extensions(target: f64) -> f64 {
     }
     if !reflect_value_is_object(target) {
         return reflect_non_object_typeerror("preventExtensions");
+    }
+    if crate::process::is_process_env_object(target) {
+        return nanbox_bool(false);
     }
     crate::object::js_object_prevent_extensions(target);
     nanbox_bool(true)

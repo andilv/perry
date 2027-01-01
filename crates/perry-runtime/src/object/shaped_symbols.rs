@@ -1,6 +1,7 @@
 //! Symbol data properties use the ordinary object's shape and property slots.
 //! A private entry is runtime-only and is excluded from reflection.
 use super::*;
+use crate::object::shapes::LayoutFacts;
 
 pub(crate) const PRIVATE_ENTRY: u8 = 0x40;
 
@@ -16,7 +17,8 @@ pub(crate) unsafe fn owner(addr: usize) -> Option<KeyTarget> {
         match descriptor_state::holder_target(addr) {
             KeyTarget::Object(bag) => bag,
             KeyTarget::Function(p) => {
-                return crate::closure::props::fn_has_key_store(p).then_some(KeyTarget::Function(p))
+                return crate::closure::props::fn_has_key_store(p)
+                    .then_some(KeyTarget::Function(p));
             }
         }
     } else {
@@ -43,10 +45,101 @@ pub(crate) unsafe fn position(obj: *const ObjectHeader, symbol: usize) -> Option
 pub(crate) unsafe fn position_in(keys: ObjectKeys, symbol: usize) -> Option<u32> {
     let bits = crate::value::POINTER_TAG | symbol as u64;
     let (slots, count) = keys.dense_slots();
+    if count > SCANNED_KEYS && super::overflow::is_table(keys.arr()) {
+        let table = keys.arr() as *const super::overflow::Table;
+        let found = super::overflow::find(table, bits);
+        // The index names no private entry: only the scan below finds one.
+        if found.is_some() || (*table).summary & u32::from(key_attrs::SUMMARY_PRIVATE) == 0 {
+            return found.filter(|&i| (i as usize) < count);
+        }
+    }
+    note_scan(count);
     (0..count)
         .rev()
         .find(|&i| (*slots.add(i)).to_bits() == bits)
         .map(|i| i as u32)
+}
+
+/// Lists up to this long are scanned: cheaper than asking whether the list is
+/// an overflow table and hashing the symbol.
+const SCANNED_KEYS: usize = 32;
+
+#[cfg(test)]
+thread_local! {
+    /// Keys the scans of [`position_in`] had before them.
+    pub(crate) static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline(always)]
+fn note_scan(_keys: usize) {
+    #[cfg(test)]
+    SCANNED.with(|scanned| scanned.set(scanned.get() + _keys));
+}
+
+/// An object's own `@@species`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Species {
+    /// Not there.
+    Absent,
+    /// The accessor every builtin constructor is born with: it returns `this`.
+    Intrinsic,
+    /// Anything else.
+    Other,
+}
+
+/// [`Species`] of `obj`. Where a layout keeps the key is remembered by layout
+/// word: an ordinary word names one key list and one inline bound for ever.
+pub(crate) unsafe fn species_of(obj: *const ObjectHeader) -> Species {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    const NOT_LISTED: u32 = u32::MAX;
+    const SITES: usize = 64;
+    // The layout word, then the slot and the inline bound (16 bits each). An
+    // empty site is no layout word.
+    static LISTED: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
+
+    let word = shapes::object_shape_stamp(obj).0;
+    let site = &LISTED[word as usize % SITES];
+    let known = site.load(Relaxed);
+    let value = if word != 0 && (known >> 32) as u32 == word {
+        let place = known as u32;
+        if place == NOT_LISTED {
+            return Species::Absent;
+        }
+        object_field_at_with_live(obj, place >> 16, place & 0xffff)
+    } else {
+        let learn = |place: u32| {
+            if shapes::is_site_matchable_layout_word(word) {
+                site.store(u64::from(word) << 32 | u64::from(place), Relaxed);
+            }
+        };
+        let symbol = crate::symbol::well_known_symbol("species") as usize;
+        let (keys, live) = object_keys_and_live_slot_count(obj);
+        let Some(at) = position_in(keys, symbol) else {
+            learn(NOT_LISTED);
+            return Species::Absent;
+        };
+        if !key_attrs::key_is_accessor_at(keys.arr(), at) {
+            return Species::Other;
+        }
+        if let Some(slot) = key_attrs::list_storage_slot(keys.arr(), at)
+            && slot < 0xffff
+            && live <= 0xffff
+        {
+            learn(slot << 16 | live);
+        }
+        object_key_field_at_with_keys(obj, keys.arr(), at, live)
+    };
+    let value = value.bits();
+    if value == crate::value::TAG_HOLE {
+        return Species::Absent;
+    }
+    let getter = accessor_pair::pair_of_value(value).map_or(0, |pair| pair.get);
+    let getter = (getter & crate::value::POINTER_MASK) as *const crate::closure::ClosureHeader;
+    let intrinsic = super::global_this::builtin_species_getter_thunk as *const u8;
+    match crate::closure::closure_info(getter) {
+        Some(info) if info.code == intrinsic => Species::Intrinsic,
+        _ => Species::Other,
+    }
 }
 
 pub(crate) unsafe fn get(addr: usize, symbol: usize) -> Option<u64> {
@@ -65,14 +158,26 @@ pub(crate) unsafe fn get(addr: usize, symbol: usize) -> Option<u64> {
 /// key an object was born with at index 0 costs one compare.
 #[inline]
 pub(crate) unsafe fn own_private(obj: *const ObjectHeader, symbol: usize) -> Option<u64> {
+    own_private_at(obj, symbol, 0)
+}
+
+/// [`own_private`] of a key that is usually at position `likely`.
+///
+/// # Safety
+/// As [`own_private`].
+pub(crate) unsafe fn own_private_at(
+    obj: *const ObjectHeader,
+    symbol: usize,
+    likely: usize,
+) -> Option<u64> {
     let (keys, live) = object_keys_and_live_slot_count(obj);
     let bits = crate::value::POINTER_TAG | symbol as u64;
     let (slots, count) = keys.dense_slots();
-    if count == 0 {
+    if count <= likely {
         return None;
     }
-    let index = if (*slots.add(0)).to_bits() == bits {
-        0
+    let index = if (*slots.add(likely)).to_bits() == bits {
+        likely as u32
     } else {
         position_in(keys, symbol)?
     };
@@ -144,7 +249,7 @@ pub(crate) unsafe fn define(addr: usize, symbol: usize, bits: u64, entry: u8) ->
     let obj = match owner(addr) {
         Some(KeyTarget::Object(o)) => o,
         Some(KeyTarget::Function(p)) => {
-            return crate::closure::props::fn_sym_define(p, symbol, bits, entry)
+            return crate::closure::props::fn_sym_define(p, symbol, bits, entry);
         }
         None => return false,
     };
@@ -326,7 +431,7 @@ pub(crate) unsafe fn entries(addr: usize, include_private: bool) -> Vec<(usize, 
     let obj = match owner(addr) {
         Some(KeyTarget::Object(o)) => o,
         Some(KeyTarget::Function(p)) => {
-            return crate::closure::props::fn_sym_entries(p, include_private)
+            return crate::closure::props::fn_sym_entries(p, include_private);
         }
         None => return Vec::new(),
     };
@@ -369,7 +474,7 @@ pub(crate) unsafe fn set_entry(addr: usize, symbol: usize, entry: u8) {
     let obj = match owner(addr) {
         Some(KeyTarget::Object(o)) => o,
         Some(KeyTarget::Function(p)) => {
-            return crate::closure::props::fn_sym_set_entry(p, symbol, entry)
+            return crate::closure::props::fn_sym_set_entry(p, symbol, entry);
         }
         None => return,
     };
@@ -383,7 +488,7 @@ pub(crate) unsafe fn set_entry_on(obj: *mut ObjectHeader, symbol: usize, entry: 
     };
     let table = super::overflow::table(obj);
     if !table.is_null() {
-        super::overflow::set_entry_attrs(obj as *mut ObjectHeader, table, pos, entry);
+        super::overflow::set_entry_attrs(obj, table, pos, entry);
         return;
     }
     let _no_move = crate::gc::GcSuppressScope::new();
@@ -393,11 +498,7 @@ pub(crate) unsafe fn set_entry_on(obj: *mut ObjectHeader, symbol: usize, entry: 
     }
     if let Some(proof) = canonical_keys::SharedLayout::of_receiver(obj) {
         let next = canonical_keys::rebuild_with_entries(&proof, keys, pos, |i, _, old| {
-            if i == pos {
-                entry
-            } else {
-                old
-            }
+            if i == pos { entry } else { old }
         });
         set_object_keys(obj, next.view());
     } else {
@@ -424,7 +525,7 @@ pub(crate) unsafe fn define_accessor(addr: usize, symbol: usize, get: u64, set: 
     let owner = match owner(addr) {
         Some(KeyTarget::Object(o)) => o,
         Some(KeyTarget::Function(p)) => {
-            return crate::closure::props::fn_sym_define_accessor(p, symbol, get, set)
+            return crate::closure::props::fn_sym_define_accessor(p, symbol, get, set);
         }
         None => return false,
     };
@@ -531,10 +632,7 @@ pub(crate) unsafe fn delete_on(addr: usize, obj: *mut ObjectHeader, symbol: usiz
             return true;
         }
     }
-    if !super::overflow::delete_key_bits(obj, crate::value::POINTER_TAG | symbol as u64) {
-        return false;
-    }
-    true
+    super::overflow::delete_key_bits(obj, crate::value::POINTER_TAG | symbol as u64)
 }
 
 /// The entry of `obj`'s own present symbol key `symbol`, read from `obj`'s
@@ -596,27 +694,55 @@ pub(crate) unsafe fn store_own_data(
     bits: u64,
     private: bool,
 ) -> bool {
-    let Some((index, entry, _)) = own_listed(obj, symbol) else {
+    let Some((slot, _)) = own_writable_slot(obj, symbol, private) else {
         return false;
     };
+    let _no_move = crate::gc::GcSuppressScope::new();
+    super::store_object_field_slot(obj, slot as usize, bits);
+    true
+}
+
+/// The inline slot [`store_own_data`] writes, and the value it holds.
+///
+/// # Safety
+/// As [`own_listed`].
+#[inline]
+pub(crate) unsafe fn own_writable_slot(
+    obj: *const ObjectHeader,
+    symbol: usize,
+    private: bool,
+) -> Option<(u32, u64)> {
+    let (index, entry, value) = own_listed(obj, symbol)?;
     if entry & key_attrs::ENTRY_ACCESSOR != 0 {
-        return false;
+        return None;
     }
     if !private {
         let gc = crate::gc::header_from_trusted_user_ptr(obj as *const u8);
         if entry & key_attrs::ENTRY_NON_WRITABLE != 0
             || (*gc)._reserved & crate::gc::OBJ_FLAG_FROZEN != 0
         {
-            return false;
+            return None;
         }
     }
     let slot = object_keys(obj).storage_slot(index);
-    if slot >= object_inline_capacity(obj) {
-        return false;
-    }
-    let _no_move = crate::gc::GcSuppressScope::new();
-    super::store_object_field_slot(obj, slot as usize, bits);
-    true
+    (slot < object_inline_capacity(obj)).then_some((slot, value))
+}
+
+/// The value of `slot`, which [`own_writable_slot`] found in `obj`, while
+/// `obj` still has the unshadowed layout word it had then and is not frozen.
+/// The word names the key list with its attributes, so it pins the slot.
+///
+/// # Safety
+/// As [`own_listed`]; `slot` was found under `word`.
+#[inline]
+pub(crate) unsafe fn held_writable_slot(
+    obj: *const ObjectHeader,
+    word: u32,
+    slot: u32,
+) -> Option<u64> {
+    let gc = crate::gc::header_from_trusted_user_ptr(obj as *const u8);
+    ((*obj).parent_class_id == word && (*gc)._reserved & crate::gc::OBJ_FLAG_FROZEN == 0)
+        .then(|| super::object_field_at_with_live(obj, slot, slot + 1).bits())
 }
 
 /// Mint the declared instance layout of a runtime family whose prototype
@@ -661,12 +787,14 @@ pub(crate) unsafe fn declare_instance_layout(
     let summary = key_attrs::keys_summary(list.as_ptr(), count);
     let word = shapes::publish_shape_result(shapes::shape_descriptor_intern_with_rep(
         list.view(),
-        count,
-        count,
-        0,
-        shapes::ShapeObjectKind::Ordinary,
-        0,
-        proto_id,
+        LayoutFacts {
+            logical_key_count: count,
+            live_inline_slot_count: count,
+            semantic_generation: 0,
+            object_kind: shapes::ShapeObjectKind::Ordinary,
+            hole_count: 0,
+            proto_id,
+        },
         summary,
         field_rep::REP_ANY,
         &[],
@@ -691,7 +819,7 @@ pub(crate) unsafe fn born_on_layout(
     values: &[u64],
 ) -> *mut ObjectHeader {
     let obj = super::object_alloc_unpublished(class_id, values.len() as u32);
-    if crate::arena::pointer_in_nursery(obj as usize) {
+    if crate::arena::cell_in_nursery(obj) {
         // GC_STORE_AUDIT(POINTER_FREE): a ShapeId, never a heap reference.
         super::layout_desc::debug_assert_word_admits(obj, 0, word);
         (*obj).parent_class_id = word.0;
@@ -699,7 +827,7 @@ pub(crate) unsafe fn born_on_layout(
     } else {
         shapes::stamp_object_shape_id_with_carrier_note(obj, word);
     }
-    let fields = crate::meta_slots_of!(crate::meta_obj_runtime_born!(obj)) as *mut u64;
+    let fields = crate::meta_slots_of!(crate::meta_obj_runtime_born!(obj));
     for (i, &bits) in values.iter().enumerate() {
         debug_assert!(!crate::value::JSValue::from_bits(bits).is_pointer());
         crate::gc::runtime_store_jsvalue_slot_layout_deferred(
@@ -783,3 +911,5 @@ pub(crate) fn define_internal_slots(
 
 #[cfg(test)]
 mod internal_slot_tests;
+#[cfg(test)]
+mod many_keys_tests;

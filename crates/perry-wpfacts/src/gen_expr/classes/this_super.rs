@@ -1,7 +1,8 @@
 //! `this` and `super` calls, reads and stores.
 
-use crate::model::*;
 use crate::r#gen::{Fx, Gen};
+use crate::gen_expr::properties::stores::StoreOwner;
+use crate::model::*;
 use perry_hir::Expr;
 
 impl<'a> Gen<'a> {
@@ -46,7 +47,17 @@ impl<'a> Gen<'a> {
             Expr::SuperPropertySet { key, value, .. } => {
                 let k = self.super_key(fx, key);
                 let v = self.expr(fx, value);
-                self.store(fx, fx.this, k, v, "super.x=".into(), None, false);
+                self.store(
+                    fx,
+                    fx.this,
+                    k,
+                    v,
+                    "super.x=".into(),
+                    StoreOwner {
+                        owner: None,
+                        birth: false,
+                    },
+                );
                 let homes = self.super_homes(fx);
                 self.super_access(homes, fx.this, k, ChainAct::Store(v, self.region()));
                 v

@@ -1,4 +1,7 @@
 use super::*;
+use crate::object::shapes::LayoutFacts;
+use crate::object::shapes::layout_registration::DeclaredFacts;
+use crate::object::shapes::layout_registration::DeclaredRow;
 
 /// The startup registrar of a runtime with no compiled entry (Rust tests).
 #[cfg(test)]
@@ -312,12 +315,11 @@ pub(super) unsafe fn register_bound(
         Some(word.load(Ordering::Acquire)).filter(|&id| id != 0)
     };
     let local = binding_symbol_keys(&*desc);
-    if let Some(id) = existing {
-        if (local != 0 && bound.is_empty())
-            || super::super::shapes::shape_descriptor_by_id(ShapeId(id)).is_some()
-        {
-            return (*desc).layout_id;
-        }
+    if let Some(id) = existing
+        && ((local != 0 && bound.is_empty())
+            || super::super::shapes::shape_descriptor_by_id(ShapeId(id)).is_some())
+    {
+        return (*desc).layout_id;
     }
     if local != 0 && !bound.is_empty() && bound.len() != local {
         return 0;
@@ -503,12 +505,14 @@ pub(super) unsafe fn register_bound(
         let word = super::super::shapes::publish_shape_result(
             super::super::shapes::shape_descriptor_intern_with_rep(
                 list_keys,
-                key_count,
-                slot_count,
-                generation,
-                kind,
-                0,
-                proto_id,
+                LayoutFacts {
+                    logical_key_count: key_count,
+                    live_inline_slot_count: slot_count,
+                    semantic_generation: generation,
+                    object_kind: kind,
+                    hole_count: 0,
+                    proto_id,
+                },
                 summary,
                 rep,
                 &[],
@@ -558,23 +562,41 @@ pub(super) unsafe fn register_bound(
         }
     };
     install_desc_record(
-        desc, id, list_keys, key_count, kind, proto_id, summary, generation,
+        desc,
+        id,
+        list_keys,
+        key_count,
+        RecordFacts {
+            kind,
+            proto_id,
+            summary,
+            generation,
+        },
     );
     (*desc).layout_id
 }
 
+/// The facts of the record besides its key list.
+struct RecordFacts {
+    kind: super::super::shapes::ShapeObjectKind,
+    proto_id: u64,
+    summary: u8,
+    generation: u64,
+}
+
 /// The record of `desc` under `id` (unless one is present) and its carrier
 /// note: the computed walk's and a band descriptor row's one install.
-#[allow(clippy::too_many_arguments)]
 unsafe fn install_desc_record(
     desc: *const PerryLayoutDesc,
     id: u32,
     list_keys: super::super::ObjectKeys,
     key_count: u32,
-    kind: super::super::shapes::ShapeObjectKind,
-    proto_id: u64,
-    summary: u8,
-    generation: u64,
+    RecordFacts {
+        kind,
+        proto_id,
+        summary,
+        generation,
+    }: RecordFacts,
 ) {
     if super::super::shapes::shape_descriptor_by_id(ShapeId(id)).is_none() {
         super::super::shapes::install_declared_layout(
@@ -582,13 +604,15 @@ unsafe fn install_desc_record(
             LayoutWord((*desc).layout_id),
             family_desc_index_plus_one(desc),
             list_keys,
-            key_count,
-            (*desc).slot_count,
-            kind,
-            proto_id,
-            summary,
-            (*desc).rep,
-            (*desc).integrity as u16,
+            DeclaredFacts {
+                key_count,
+                slot_count: (*desc).slot_count,
+                kind,
+                proto_id,
+                summary,
+                rep: (*desc).rep,
+                integrity: (*desc).integrity as u16,
+            },
             generation,
         );
     }
@@ -655,7 +679,7 @@ pub(crate) unsafe fn birth_band_desc_rows(
             .and_then(|images| images.get(i))
             .filter(|image| image.flags_and_kind & 1 != 0);
         let addr = row.desc as usize;
-        if addr < start || addr >= end || (addr - start) % size != 0 {
+        if addr < start || addr >= end || !(addr - start).is_multiple_of(size) {
             continue;
         }
         let desc = row.desc as *mut PerryLayoutDesc;
@@ -725,9 +749,7 @@ unsafe fn birth_desc_row(
     {
         return None;
     }
-    let Some(requested) = layout_id_of_index(index) else {
-        return None;
-    };
+    let requested = layout_id_of_index(index)?;
     let word = &(*desc).shape_id;
     if requested >= super::super::shapes::STATIC_SHAPE_ID_END || word.load(Ordering::Acquire) != 0 {
         return None;
@@ -741,13 +763,11 @@ unsafe fn birth_desc_row(
     }
     let key_count = d.key_count;
     let _no_gc = crate::gc::GcSuppressScope::new();
-    let Some(list_keys) = super::super::canonical_keys::static_seed::band_desc_node_keys(
+    let list_keys = super::super::canonical_keys::static_seed::band_desc_node_keys(
         node,
         d.image_keys,
         key_count,
-    ) else {
-        return None;
-    };
+    )?;
     let list_keys = list_keys.view();
     if word
         .compare_exchange(0, requested, Ordering::AcqRel, Ordering::Acquire)
@@ -765,10 +785,12 @@ unsafe fn birth_desc_row(
             LayoutWord(d.layout_id),
             family_desc_index_plus_one(desc),
             list_keys,
-            key_count,
-            d.slot_count,
-            proto_id,
-            d.rep,
+            DeclaredRow {
+                key_count,
+                slot_count: d.slot_count,
+                proto_id,
+                rep: d.rep,
+            },
             row,
             image,
         )
@@ -777,7 +799,16 @@ unsafe fn birth_desc_row(
     }
     let summary = super::super::key_attrs::keys_summary(list_keys.arr(), key_count);
     install_desc_record(
-        desc, requested, list_keys, key_count, kind, proto_id, summary, 0,
+        desc,
+        requested,
+        list_keys,
+        key_count,
+        RecordFacts {
+            kind,
+            proto_id,
+            summary,
+            generation: 0,
+        },
     );
     Some(false)
 }

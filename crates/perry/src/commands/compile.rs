@@ -9,11 +9,13 @@ use crate::OutputFormat;
 // `compile/` directory. The `compile.rs` orchestrator stays as the
 // public API surface; helpers move to focused modules so unrelated
 // changes don't churn this file.
+mod analysis_cache;
 pub(crate) mod android_target;
 mod app_intents_build;
 mod app_metadata;
 mod apple_codesign;
 mod apple_info_plist;
+mod archive_answers;
 mod asset_manifest;
 mod asset_modules;
 mod audit_manifest;
@@ -23,15 +25,20 @@ mod bundle_apple;
 mod bundle_ios;
 mod bundle_macos;
 mod cache_files;
+mod class_numbering;
 mod compile_env;
+mod debug_facts_budget;
 mod defines;
+mod disk_space;
 mod lowered_program;
 mod module_aliases;
+mod module_pool;
 mod module_prefixes;
 pub(crate) mod sync_program;
 // `pub(crate)` so `commands::deps` can reuse `cjs_wrap::detect`'s
 // comment/string masker for its source scans (D005) instead of duplicating a
 // subtle scanner.
+mod c_arenas;
 mod cjs_link;
 pub(crate) mod cjs_wrap;
 mod class_imports;
@@ -42,12 +49,14 @@ mod collect_modules_helpers;
 mod component_host;
 mod compressed_libs;
 mod cteval;
+mod dev_memory;
+mod dev_session;
 mod dynamic_code;
 mod dynamic_reach;
 mod embed;
 mod env_fold;
-mod export_analysis;
 mod export_demand;
+mod facts_memory;
 mod fallback_diag;
 mod fn_infer;
 mod foreign_native_census;
@@ -55,10 +64,17 @@ mod gc_effects_sidecar;
 mod geisterhand;
 mod harmonyos_shim;
 mod host_config;
+mod host_memory;
+mod huge_pages;
 mod i18n_emit;
 mod import_consts;
 mod import_cycles;
+mod import_meta_bun_names;
+mod incr_verify;
 mod init_order;
+mod kept_answers;
+mod kept_build;
+mod kept_digests;
 mod layout_bands;
 mod library_search;
 mod link;
@@ -70,20 +86,25 @@ mod module_tdz;
 mod native_addon_deps;
 mod native_addon_sidecar;
 mod native_class_ids;
+mod native_files;
 mod object_cache;
 mod object_staging;
 mod optimized_libs;
 mod output_path;
+mod package_wildcard;
 mod parse_cache;
+mod pass_results;
 mod post_link;
 mod precompile_capture;
 mod program_facts;
 mod reach_report;
 mod reachability;
+mod require_scan;
 mod size_report;
 mod solid_config;
 mod source_need;
 pub(crate) mod target_packages;
+mod thread_reach;
 mod tiny_program;
 mod typed_feedback_profile;
 mod update_config;
@@ -115,6 +136,7 @@ pub mod well_known;
 pub(crate) mod widget_build;
 use android_target::{android_target, is_android_target};
 use app_metadata::rust_target_triple;
+pub(crate) use object_staging::remove_current as remove_staged_objects;
 // apple_info_plist helpers used through bundle_ios (no direct uses in
 // compile.rs anymore now that the iOS bundle code moved out).
 pub(crate) use audit_manifest::allowlist_matches;
@@ -123,12 +145,14 @@ use bootstrap::{
     maybe_init_type_checker, rerun_collect_with_class_field_types, run_native_instance_fixups,
     run_post_collect_preflight,
 };
+pub(crate) use bootstrap::{debug_knob_env, detach_program, is_debug_build};
+pub(crate) use debug_facts_budget::use_dev_budget;
 // HarmonyOS ArkTS harvest only exists when the arkts backend is compiled in.
 #[cfg(feature = "backend-arkts")]
 use bootstrap::harvest_harmonyos_index_ets;
 use build_cache::BuildCacheProbe;
 use bundle_apple::{bundle_for_tvos, bundle_for_visionos, bundle_for_watchos};
-use bundle_ios::build_ios_app_bundle;
+use bundle_ios::{AppBundle, BundleI18n, build_ios_app_bundle};
 #[cfg(test)]
 use collect_modules::collect_modules;
 use harmonyos_shim::emit_harmonyos_arkts_stubs;
@@ -143,7 +167,7 @@ use library_search::{
     find_ui_library, find_wasm_host_library, find_windows_archiver, windows_archiver_command,
     windows_default_output_extension, windows_pe_subsystem_flag, windows_subsystem_needs_ui,
 };
-use link::{build_and_run_link, write_link_cache_manifest};
+use link::{LinkInvocation, LinkPlatform, build_and_run_link, keep_link};
 pub use lock_scan::collect_native_archives_for_lock;
 pub(crate) use lock_scan::run_lock_verify_for_compile;
 use native_addon_sidecar::stage_native_addon_sidecar;
@@ -151,14 +175,15 @@ pub use object_cache::ObjectCache;
 pub use object_cache::{cache_dir_override, resolve_cache_dir};
 use object_cache::{compute_object_cache_key, djb2_hash};
 pub(crate) use optimized_libs::gc_collector_diagnostics_requested;
-use optimized_libs::{build_optimized_libs, OptimizedLibs};
-use parse_cache::parse_cached;
+use optimized_libs::{OptimizedLibs, build_optimized_libs};
 pub use parse_cache::ParseCache;
+use parse_cache::parse_cached;
 use post_link::{
-    cleanup_intermediates, emit_attestation_sidecar, print_binary_size, strip_final_binary,
-    summarize_codegen_cache_stats,
+    cleanup_intermediates, emit_attestation_sidecar, kept_symbol_table, print_binary_size,
+    strip_final_binary, summarize_codegen_cache_stats,
 };
 pub use resolve::find_perry_workspace_root;
+#[cfg(feature = "native-cli")]
 pub(crate) use resolve::validate_native_library_manifest_value;
 use resolve::{
     cached_resolve_import, compute_module_prefix, declaration_sidecar_for_resolved_import,
@@ -168,23 +193,22 @@ use resolve::{
     parse_native_library_manifest, parse_package_specifier, resolve_import_with_context,
 };
 pub(crate) use runtime_compat::{
-    ensure_runtime_library_compatible, runtime_library_diagnostic, runtime_library_status,
-    RuntimeLibraryStatus,
+    RuntimeLibraryStatus, ensure_runtime_library_compatible, runtime_library_diagnostic,
+    runtime_library_status,
 };
 use size_report::emit_size_report;
 use strip_dedup::{
-    dedup_native_lib_for_tier3, dedup_runtime_for_tier3, dedup_stdlib_for_tier3,
+    StdlibEvidence, dedup_native_lib_for_tier3, dedup_runtime_for_tier3, dedup_stdlib_for_tier3,
     dedup_ui_lib_against_linked_libs, localize_bundled_jni_in_stdlib, localize_stdlib_stub_symbols,
     strip_bundled_runtime_from_well_known_lib, strip_bundled_shared_deps_from_well_known_lib,
     strip_duplicate_objects_from_lib_with_evidence, strip_duplicate_objects_from_well_known_lib,
-    StdlibEvidence,
 };
 use targets::{
     apple_sdk_version, find_visionos_swift_runtime, find_watchos_swift_runtime,
     generate_embedded_js_object, generate_js_bundle,
 };
 use windows_target::{
-    is_native_windows_target, is_windows_target, windows_target_arch, WindowsTargetArch,
+    WindowsTargetArch, is_native_windows_target, is_windows_target, windows_target_arch,
 };
 // Codegen-backend entrypoints (#5422) — only present when their backend feature
 // is compiled in. The matching `--target` routing below errors cleanly when a
@@ -210,13 +234,12 @@ pub use types::*;
 mod helpers;
 mod run_pipeline;
 
-#[cfg(windows)]
-pub(crate) use helpers::is_windows_reserved_file_stem;
+pub use dev_session::{DevSession, compare_units, verify_requested};
 pub(crate) use helpers::{
-    apply_libc_to_target, canonical_class_source_prefix, native_object_file_stem,
-    object_cache_project_root, print_deferred_eval_notice, NativeObjectArtifact,
+    NativeObjectArtifact, apply_libc_to_target, canonical_class_source_prefix,
+    native_object_file_stem, object_cache_project_root, print_deferred_eval_notice,
 };
-pub use run_pipeline::run_with_parse_cache;
+pub use run_pipeline::{run_in_session, run_with_parse_cache};
 
 // `inject_ios_deeplinks`, `inject_google_auth_info_plist`, and
 // `lookup_bundle_id_from_info_plist` moved to `apple_info_plist.rs`.
@@ -242,16 +265,19 @@ pub fn run(
     let result = run_with_parse_cache(args, Some(&mut parse_cache), format, use_color, verbose)?;
     // Batch builds retain a parse cache too. Report their object-cache
     // statistics here, as dev does for its separate long-lived parse cache.
-    if std::env::var("PERRY_DEV_VERBOSE").ok().as_deref() == Some("1") {
-        if let Some((hits, misses, _, _)) = result.codegen_cache_stats {
-            let total = hits + misses;
-            if total > 0 {
-                eprintln!("  • codegen cache: {hits}/{total} hit ({misses} miss)");
-            }
+    if std::env::var("PERRY_DEV_VERBOSE").ok().as_deref() == Some("1")
+        && let Some((hits, misses, _, _)) = result.codegen_cache_stats
+    {
+        let total = hits + misses;
+        if total > 0 {
+            eprintln!("  • codegen cache: {hits}/{total} hit ({misses} miss)");
         }
     }
     Ok(result)
 }
+
+#[cfg(test)]
+mod output_type_tests;
 
 #[cfg(test)]
 mod windows_link_tests;

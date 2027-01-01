@@ -123,7 +123,7 @@ fn iterator_values<'s>(
     scope: &'s RuntimeHandleScope,
     source: f64,
     method: f64,
-) -> Vec<crate::gc::RuntimeHandle<'s>> {
+) -> crate::gc::RootedSlice<'s> {
     let source = scope.root_nanbox_f64(source);
     let method = scope.root_nanbox_f64(method);
     let iterator = scope.root_nanbox_f64(invoke(
@@ -135,7 +135,7 @@ fn iterator_values<'s>(
         fail(b"Iterator must be an object")
     }
     let next = scope.root_nanbox_f64(named(iterator.get_nanbox_f64(), "next"));
-    let mut values = Vec::new();
+    let mut values = crate::gc::RootedSlice::new();
     loop {
         // A nested scope truncates the shared handle stack at exit. Publish
         // retained values only after it exits, otherwise that exit also removes
@@ -733,7 +733,7 @@ pub(crate) fn get_property(target: f64, key: f64, receiver: f64) -> Option<f64> 
     let key =
         scope.root_nanbox_f64(unsafe { crate::object::js_to_property_key(key.get_nanbox_f64()) });
     if (family_id == 15 || is_typed_brand_family(family_id))
-        && key.get_nanbox_u64() & crate::value::TAG_MASK == crate::value::STRING_TAG
+        && crate::value::is_heap_string_bits(key.get_nanbox_u64())
     {
         let string = (key.get_nanbox_u64() & POINTER_MASK) as *const crate::StringHeader;
         let bytes = unsafe {

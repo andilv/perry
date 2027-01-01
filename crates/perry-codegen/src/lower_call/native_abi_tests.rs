@@ -1,6 +1,6 @@
 //! #11408: check emitted calls, including omitted optional arguments, rather
 //! than relying only on the source-level signature audit.
-use crate::{compile_module, CompileOptions};
+use crate::{CompileOptions, compile_module};
 use perry_hir::types::Type;
 use perry_hir::{Expr, Function, Module, Stmt};
 
@@ -177,7 +177,7 @@ fn native_abi_dynamic_array_assignment_passes_its_own_strictness() {
                 }),
             ],
         );
-        let call = call_line(&ir, "i64 @js_typed_feedback_array_set_index_or_string");
+        let call = call_line(&ir, "double @js_typed_feedback_array_set_index_or_string");
         assert!(
             call.contains(&format!(", i32 {})", i32::from(strict))),
             "{call}"

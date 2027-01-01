@@ -1,22 +1,24 @@
 //! i32-native expression fast path (flat-const 2D tables: `flat_const`)
 //! (extracted from `expr.rs`, issue #1098). Pure move — no logic changes.
 
-use anyhow::{bail, Result};
+use crate::expr::record_value::FactsRecord;
+use crate::expr::record_value::ValueRecord;
+use anyhow::{Result, bail};
 use perry_hir::{BinaryOp, Expr, UnaryOp};
 
 use super::{
-    array_kind_fact, lower_expr, raw_f64_layout_fact, unbox_str_handle, unbox_to_i64,
-    FlatConstInfo, FnCtx, PackedNumericLoopKind,
+    FlatConstInfo, FnCtx, PackedNumericLoopKind, array_kind_fact, lower_expr, raw_f64_layout_fact,
+    unbox_str_handle, unbox_to_i64,
 };
 use crate::native_value::{
-    materialize_js_value_bits, BoundsState, BufferAccessMode, ExpectedNativeRep, LoweredValue,
-    MaterializationReason, NativeRep,
+    BoundsState, BufferAccessMode, ExpectedNativeRep, LoweredValue, MaterializationReason,
+    NativeRep, materialize_js_value, materialize_js_value_bits,
 };
 use crate::type_analysis::{
     expr_may_return_boxed_value_from_raw_f64_fallback, is_numeric_expr,
     string_value_is_runtime_guaranteed,
 };
-use crate::types::{DOUBLE, F32, I16, I32, I64, I8};
+use crate::types::{DOUBLE, F32, I8, I16, I32, I64};
 
 #[cfg(test)]
 mod bits_tests;
@@ -29,15 +31,23 @@ pub(crate) mod temps;
 
 mod flat_const;
 pub(crate) use flat_const::{
-    flat_const_index_get_target, try_flat_const_2d_int, try_lower_flat_const_index_get,
+    bind_flat_const_row, flat_const_index_get_target, try_flat_const_2d_int,
+    try_lower_flat_const_index_get,
 };
 mod int_slot;
+mod lowered;
 use int_slot::int_slot_operand_bits;
 pub(crate) use int_slot::lower_ushr_u32;
+use lowered::{
+    buffer_len_lowered, f32_lowered, f64_lowered, handle_id_lowered, i1_lowered, i8_lowered,
+    i16_lowered, i32_lowered, i64_lowered, isize_lowered, js_value_bits_lowered,
+    string_ref_lowered, u8_lowered, u16_lowered, u32_lowered, u64_lowered, usize_lowered,
+};
+mod element_sum;
 
 use native_narrow::{
-    lower_expr_native_i16, lower_expr_native_i8, lower_expr_native_isize, lower_expr_native_u16,
-    lower_expr_native_u8,
+    lower_expr_native_i8, lower_expr_native_i16, lower_expr_native_isize, lower_expr_native_u8,
+    lower_expr_native_u16,
 };
 
 /// Returns true if `e` is proven to fit a signed i32 at this program point.
@@ -124,10 +134,10 @@ pub(crate) fn imul_operand_i32_lowerable_in_current_region(ctx: &FnCtx<'_>, e: &
 /// stays a clean `mul i32` with a constant operand instead of a fold-only
 /// `fptosi`; every other operand routes through the normal i32-native lowering.
 pub(crate) fn lower_imul_operand_i32(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<String> {
-    if let Expr::Integer(n) = e {
-        if integer_is_i32_bit_representable(*n) {
-            return Ok((*n as i32).to_string());
-        }
+    if let Expr::Integer(n) = e
+        && integer_is_i32_bit_representable(*n)
+    {
+        return Ok((*n as i32).to_string());
     }
     if !can_lower_expr_as_i32_in_current_region(ctx, e) && super::exact_local::imul_operand(ctx, e)
     {
@@ -229,13 +239,15 @@ fn const_number_magnitude_bits(v: f64) -> Option<u32> {
 struct I32ChainEnv<'a> {
     i32_slots: &'a std::collections::HashMap<u32, String>,
     flat_const_arrays: &'a std::collections::HashMap<u32, FlatConstInfo>,
-    array_row_aliases: &'a std::collections::HashMap<u32, (u32, Box<Expr>)>,
+    array_row_aliases: &'a std::collections::HashMap<u32, (u32, String)>,
     integer_locals: &'a std::collections::HashSet<u32>,
     const_number_locals: &'a std::collections::HashMap<u32, f64>,
     clamp3_fns: &'a std::collections::HashSet<u32>,
     clamp_u8_fns: &'a std::collections::HashSet<u32>,
     integer_returning_fns: &'a std::collections::HashSet<u32>,
     i32_identity_fns: &'a std::collections::HashSet<u32>,
+    /// The locals whose i32 slot is read unsigned.
+    unsigned_locals: &'a std::collections::HashSet<u32>,
     /// R-CONST-LEAF: the bindings the facts prove one integer Number
     /// ([`FactConstLeaf`]); `None` where no function context is at hand.
     fact_consts: Option<&'a dyn FactConstLeaf>,
@@ -245,11 +257,19 @@ struct I32ChainEnv<'a> {
 /// ([`super::literals_vars::facts_const_number::leaf`]).
 trait FactConstLeaf {
     fn fact_const_leaf(&self, id: u32) -> Option<i64>;
+    /// Is the value of `e` proven an int32 at this point ([`temps::exact`])?
+    fn exact_int32(&self, _e: &Expr) -> bool {
+        false
+    }
 }
 
 impl FactConstLeaf for FnCtx<'_> {
     fn fact_const_leaf(&self, id: u32) -> Option<i64> {
         super::literals_vars::facts_const_number::leaf(self, id)
+    }
+
+    fn exact_int32(&self, e: &Expr) -> bool {
+        temps::exact(self, e)
     }
 }
 
@@ -483,6 +503,21 @@ fn byte_read_is_bounds_proven(ctx: &FnCtx<'_>, e: &Expr) -> bool {
         && super::bounds_for_buffer_access_width(ctx, *id, index, 1).allows_inbounds()
 }
 
+/// The locals and functions known to hold an i32.
+#[derive(Clone, Copy)]
+pub(crate) struct I32LoweringFacts<'a> {
+    pub(crate) i32_slots: &'a std::collections::HashMap<u32, String>,
+    pub(crate) flat_const_arrays: &'a std::collections::HashMap<u32, FlatConstInfo>,
+    pub(crate) array_row_aliases: &'a std::collections::HashMap<u32, (u32, String)>,
+    pub(crate) integer_locals: &'a std::collections::HashSet<u32>,
+    pub(crate) const_number_locals: &'a std::collections::HashMap<u32, f64>,
+    pub(crate) clamp3_fns: &'a std::collections::HashSet<u32>,
+    pub(crate) clamp_u8_fns: &'a std::collections::HashSet<u32>,
+    pub(crate) integer_returning_fns: &'a std::collections::HashSet<u32>,
+    pub(crate) i32_identity_fns: &'a std::collections::HashSet<u32>,
+    pub(crate) unsigned_locals: &'a std::collections::HashSet<u32>,
+}
+
 /// (Issue #49) Return `true` if `e` can be lowered as an i32-native
 /// expression. Used by the `LocalSet` fast path to decide whether the rhs can
 /// bypass the fp round-trip.
@@ -492,18 +527,20 @@ fn byte_read_is_bounds_proven(ctx: &FnCtx<'_>, e: &Expr) -> bool {
 /// requires — so returning `false` is always the safe direction. We only commit
 /// to the fast path when every leaf is recognizably int-sourced AND the whole
 /// chain is provably f64-exact ([`i32_chain_magnitude_bits`]).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn can_lower_expr_as_i32(
     e: &Expr,
-    i32_slots: &std::collections::HashMap<u32, String>,
-    flat_const_arrays: &std::collections::HashMap<u32, FlatConstInfo>,
-    array_row_aliases: &std::collections::HashMap<u32, (u32, Box<Expr>)>,
-    integer_locals: &std::collections::HashSet<u32>,
-    const_number_locals: &std::collections::HashMap<u32, f64>,
-    clamp3_fns: &std::collections::HashSet<u32>,
-    clamp_u8_fns: &std::collections::HashSet<u32>,
-    integer_returning_fns: &std::collections::HashSet<u32>,
-    i32_identity_fns: &std::collections::HashSet<u32>,
+    I32LoweringFacts {
+        i32_slots,
+        flat_const_arrays,
+        array_row_aliases,
+        integer_locals,
+        const_number_locals,
+        clamp3_fns,
+        clamp_u8_fns,
+        integer_returning_fns,
+        i32_identity_fns,
+        unsigned_locals,
+    }: I32LoweringFacts<'_>,
 ) -> bool {
     i32_chain_magnitude_bits(
         e,
@@ -517,6 +554,7 @@ pub(crate) fn can_lower_expr_as_i32(
             clamp_u8_fns,
             integer_returning_fns,
             i32_identity_fns,
+            unsigned_locals,
             fact_consts: None,
         },
     )
@@ -692,7 +730,7 @@ fn lower_checked_typed_array_i32_load(
         let idx_i64 = blk.zext(I32, &idx_i32, I64);
         let shift = elem_size.trailing_zeros().to_string();
         let off = blk.shl(I64, &idx_i64, &shift);
-        let addr = blk.add(I64, &data_base, &off);
+        let addr = blk.add(I64, data_base, &off);
         let ptr = blk.inttoptr(I64, &addr);
         let raw_elem =
             super::byte_cell::lane_load(blk, super::byte_cell::LaneMem::shared(), elem_ty, &ptr);
@@ -781,6 +819,7 @@ fn ctx_i32_chain_env<'a>(ctx: &'a FnCtx<'_>) -> I32ChainEnv<'a> {
         clamp_u8_fns: ctx.clamp_u8_functions,
         integer_returning_fns: ctx.integer_returning_functions,
         i32_identity_fns: ctx.i32_identity_functions,
+        unsigned_locals: ctx.unsigned_i32_locals,
         fact_consts: Some(ctx),
     }
 }
@@ -794,6 +833,13 @@ pub(crate) fn region_i32_chain_bits(ctx: &FnCtx<'_>, e: &Expr) -> Option<u32> {
 
 pub(crate) fn can_lower_expr_as_i32_in_current_region(ctx: &FnCtx<'_>, e: &Expr) -> bool {
     region_i32_chain_magnitude_bits(ctx, e).is_some()
+}
+
+/// Is `e` a `Math.min` or `Math.max` the chain takes with the range proofs of
+/// this point? The ctx-free chain knows no range for `x + 1`.
+pub(crate) fn selection_lowers_as_i32(ctx: &FnCtx<'_>, e: &Expr) -> bool {
+    matches!(e, Expr::MathMin(_) | Expr::MathMax(_))
+        && can_lower_expr_as_i32_in_current_region(ctx, e)
 }
 
 /// Region-aware [`i32_chain_magnitude_bits`]: the ctx-free leaf set plus the
@@ -1089,39 +1135,37 @@ fn number_local_bitwise_leaf(ctx: &FnCtx<'_>, op: BinaryOp, e: &Expr) -> bool {
 /// operand path (spec ToInt32), every other operand through the chain.
 fn lower_chain_operand_i32(ctx: &mut FnCtx<'_>, op: BinaryOp, e: &Expr) -> Result<String> {
     // R-I32-NEG-CLZ: `-x` under a ToInt32 operator is `0 - ToInt32(x)`.
-    if let Some(x) = neg_under_toint32(op, e) {
-        if region_chain_operand_bits(ctx, op, x).is_some() {
-            let v = lower_chain_operand_i32(ctx, op, x)?;
-            return Ok(ctx.block().sub(I32, "0", &v));
-        }
+    if let Some(x) = neg_under_toint32(op, e)
+        && region_chain_operand_bits(ctx, op, x).is_some()
+    {
+        let v = lower_chain_operand_i32(ctx, op, x)?;
+        return Ok(ctx.block().sub(I32, "0", &v));
     }
     // R-U32-LANE: an integer-slot local ([`int_slot_operand_bits`]) is the
     // low 32 bits of its integer under every chain operator.
-    if let Expr::LocalGet(id) = e {
-        if int_slot_operand_bits(ctx, e).is_some() {
-            if let Some(v) = super::int64_local::load_low32(ctx, *id) {
-                return Ok(v);
-            }
-        }
+    if let Expr::LocalGet(id) = e
+        && int_slot_operand_bits(ctx, e).is_some()
+        && let Some(v) = super::int64_local::load_low32(ctx, *id)
+    {
+        return Ok(v);
     }
     // R-INT-OR-MISS: a local with a pair under a ToInt32 operator.
-    if is_toint32_operand_op(op) {
-        if let Some(v) = super::int_or_miss::lower_local_toint32(ctx, e)? {
-            return Ok(v);
-        }
+    if is_toint32_operand_op(op)
+        && let Some(v) = super::int_or_miss::lower_local_toint32(ctx, e)?
+    {
+        return Ok(v);
     }
     // R-TOINT32-LOCAL: a lane local under a ToInt32 operator is its lane.
-    if is_toint32_operand_op(op) {
-        if let Expr::LocalGet(id) = e {
-            if let Some(v) = super::u8_arith::lower_local_toint32(ctx, *id)? {
-                return Ok(v);
-            }
-        }
+    if is_toint32_operand_op(op)
+        && let Expr::LocalGet(id) = e
+        && let Some(v) = super::u8_arith::lower_local_toint32(ctx, *id)?
+    {
+        return Ok(v);
     }
-    if number_local_bitwise_leaf(ctx, op, e) {
-        if let Some(v) = super::lower_bitwise_operand_i32(ctx, e)? {
-            return Ok(v);
-        }
+    if number_local_bitwise_leaf(ctx, op, e)
+        && let Some(v) = super::lower_bitwise_operand_i32(ctx, e)?
+    {
+        return Ok(v);
     }
     // R-DV-LANE: the operands only a ToInt32 operator admits. A chain node
     // (a selection of chains included) keeps the chain's lowering.
@@ -1211,6 +1255,8 @@ pub(crate) fn lower_expr_native(
         ExpectedNativeRep::U16 => lower_expr_native_u16(ctx, e),
         ExpectedNativeRep::U32 => lower_expr_native_u32(ctx, e),
         ExpectedNativeRep::U64 => lower_expr_native_u64(ctx, e),
+        ExpectedNativeRep::BigU64 => lower_expr_native_bigint64(ctx, e, NativeRep::BigU64),
+        ExpectedNativeRep::BigI64 => lower_expr_native_bigint64(ctx, e, NativeRep::BigI64),
         ExpectedNativeRep::USize => lower_expr_native_usize(ctx, e),
         ExpectedNativeRep::ISize => lower_expr_native_isize(ctx, e),
         ExpectedNativeRep::I1 => lower_expr_native_i1(ctx, e),
@@ -1228,74 +1274,6 @@ pub(crate) fn lower_expr_native(
 /// `can_lower_expr_as_i32` returned true for the same expression.
 pub(crate) fn lower_expr_as_i32(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<String> {
     Ok(lower_expr_native(ctx, e, ExpectedNativeRep::I32)?.value)
-}
-
-fn i32_lowered(value: String) -> LoweredValue {
-    LoweredValue::i32(value)
-}
-
-fn i8_lowered(value: String) -> LoweredValue {
-    LoweredValue::i8(value)
-}
-
-fn i16_lowered(value: String) -> LoweredValue {
-    LoweredValue::i16(value)
-}
-
-fn i64_lowered(value: String) -> LoweredValue {
-    LoweredValue::i64(value)
-}
-
-fn u32_lowered(value: String) -> LoweredValue {
-    LoweredValue::u32(value)
-}
-
-fn u8_lowered(value: String) -> LoweredValue {
-    LoweredValue::u8(value)
-}
-
-fn u16_lowered(value: String) -> LoweredValue {
-    LoweredValue::u16(value)
-}
-
-fn u64_lowered(value: String) -> LoweredValue {
-    LoweredValue::u64(value)
-}
-
-fn usize_lowered(value: String) -> LoweredValue {
-    LoweredValue::usize(value)
-}
-
-fn isize_lowered(value: String) -> LoweredValue {
-    LoweredValue::isize(value)
-}
-
-fn i1_lowered(value: String) -> LoweredValue {
-    LoweredValue::i1(value)
-}
-
-fn f64_lowered(value: String) -> LoweredValue {
-    LoweredValue::f64(value)
-}
-
-fn f32_lowered(value: String) -> LoweredValue {
-    LoweredValue::f32(value)
-}
-
-fn string_ref_lowered(value: String) -> LoweredValue {
-    LoweredValue::string_ref(value)
-}
-
-fn buffer_len_lowered(value: String) -> LoweredValue {
-    LoweredValue::buffer_len(value)
-}
-
-fn handle_id_lowered(value: String) -> LoweredValue {
-    LoweredValue::handle_id(value)
-}
-
-fn js_value_bits_lowered(value: String) -> LoweredValue {
-    LoweredValue::js_value_bits(value)
 }
 
 fn native_expr_kind(e: &Expr) -> &'static str {
@@ -1416,6 +1394,9 @@ fn lower_toint32_leaf(ctx: &mut FnCtx<'_>, e: &Expr, left: &Expr) -> Result<Stri
     // R-ATOMICS-I32: `Atomics.load(r, i) | 0`, the operator right after it.
     if let Some(args) = crate::lower_call::atomics_inline::load_leaf(ctx, left) {
         return crate::lower_call::atomics_inline::lower_load_i32(ctx, args);
+    }
+    if let Some(sum) = element_sum::try_lower_int32_element_sum(ctx, left)? {
+        return Ok(sum);
     }
     let d = lower_expr(ctx, e)?;
     Ok(ctx.block().fptosi(DOUBLE, &d, I32))
@@ -1613,27 +1594,29 @@ fn lower_packed_i32_loop_index_get(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<Opti
         Some(*arr_id),
         "packed_i32_loop_load",
         &lowered,
-        Some(BoundsState::Guarded {
-            guard_id: guard_id.clone(),
-        }),
-        None,
-        Some(BufferAccessMode::CheckedNative),
-        None,
-        None,
-        None,
-        vec![
-            array_kind_fact(Some(*arr_id), "consumed", "packed_i32", None),
-            raw_f64_layout_fact(Some(*arr_id), "consumed", &guard_id, None),
-        ],
-        Vec::new(),
-        false,
-        false,
-        vec![
-            "index_range=nonnegative_i32".to_string(),
-            "length_range=guarded_i32".to_string(),
-            "storage_layout=raw_f64_numeric_slots".to_string(),
-            "integer_materialization=fptosi_guarded_packed_i32".to_string(),
-        ],
+        FactsRecord {
+            bounds_state: Some(BoundsState::Guarded {
+                guard_id: guard_id.clone(),
+            }),
+            alias_state: None,
+            access_mode: Some(BufferAccessMode::CheckedNative),
+            materialization_reason: None,
+            scalar_conversion: None,
+            buffer_access: None,
+            extra_consumed_facts: vec![
+                array_kind_fact(Some(*arr_id), "consumed", "packed_i32", None),
+                raw_f64_layout_fact(Some(*arr_id), "consumed", &guard_id, None),
+            ],
+            extra_rejected_facts: Vec::new(),
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![
+                "index_range=nonnegative_i32".to_string(),
+                "length_range=guarded_i32".to_string(),
+                "storage_layout=raw_f64_numeric_slots".to_string(),
+                "integer_materialization=fptosi_guarded_packed_i32".to_string(),
+            ],
+        },
     );
     Ok(Some(lowered))
 }
@@ -1676,33 +1659,36 @@ pub(crate) fn lower_packed_u32_loop_index_get(
         Some(*arr_id),
         "packed_u32_loop_load",
         &lowered,
-        Some(BoundsState::Guarded {
-            guard_id: guard_id.clone(),
-        }),
-        None,
-        Some(BufferAccessMode::CheckedNative),
-        None,
-        None,
-        None,
-        vec![
-            array_kind_fact(Some(*arr_id), "consumed", "packed_u32", None),
-            raw_f64_layout_fact(Some(*arr_id), "consumed", &guard_id, None),
-        ],
-        Vec::new(),
-        false,
-        false,
-        vec![
-            "index_range=nonnegative_i32".to_string(),
-            "length_range=guarded_i32".to_string(),
-            "storage_layout=raw_f64_numeric_slots".to_string(),
-            "integer_materialization=fptoui_guarded_packed_u32".to_string(),
-        ],
+        FactsRecord {
+            bounds_state: Some(BoundsState::Guarded {
+                guard_id: guard_id.clone(),
+            }),
+            alias_state: None,
+            access_mode: Some(BufferAccessMode::CheckedNative),
+            materialization_reason: None,
+            scalar_conversion: None,
+            buffer_access: None,
+            extra_consumed_facts: vec![
+                array_kind_fact(Some(*arr_id), "consumed", "packed_u32", None),
+                raw_f64_layout_fact(Some(*arr_id), "consumed", &guard_id, None),
+            ],
+            extra_rejected_facts: Vec::new(),
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![
+                "index_range=nonnegative_i32".to_string(),
+                "length_range=guarded_i32".to_string(),
+                "storage_layout=raw_f64_numeric_slots".to_string(),
+                "integer_materialization=fptoui_guarded_packed_u32".to_string(),
+            ],
+        },
     );
     Ok(Some(lowered))
 }
 
 fn lower_expr_native_i1(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> {
     if matches!(e, Expr::IterResultGetValue) {
+        super::step_cells::publish(ctx);
         let value_i32 = ctx.block().call(I32, "js_iter_result_get_value_i1", &[]);
         let value = ctx.block().icmp_ne(I32, &value_i32, "0");
         let lowered = i1_lowered(value);
@@ -1711,33 +1697,40 @@ fn lower_expr_native_i1(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> {
             None,
             "compiler_private_async_iter_result_get_i1",
             &lowered,
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec!["slot_kind=raw_i1_or_truthy_jsvalue".to_string()],
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec!["slot_kind=raw_i1_or_truthy_jsvalue".to_string()],
+            },
         );
         return Ok(lowered);
     }
-    if let Some(lowered) = crate::expr::lower_expr_value(ctx, e)? {
+    let boxed = if let Some(lowered) = crate::expr::lower_expr_value(ctx, e)? {
         if matches!(lowered.rep, NativeRep::I1) {
             ctx.record_lowered_value(
                 native_expr_kind(e),
                 None,
                 "lower_expr_native_i1.proven",
                 &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                Vec::new(),
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: Vec::new(),
+                },
             );
             return Ok(lowered);
         }
-    }
-    let boxed = lower_expr(ctx, e)?;
+        // `e` is emitted: lowering it below would evaluate it again.
+        materialize_js_value(ctx, lowered, MaterializationReason::RuntimeApi)
+    } else {
+        lower_expr(ctx, e)?
+    };
     let value = crate::lower_conditional::lower_truthy(ctx, &boxed, e);
     let lowered = i1_lowered(value);
     ctx.record_lowered_value(
@@ -1745,18 +1738,21 @@ fn lower_expr_native_i1(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> {
         None,
         "lower_expr_native_i1.truthy_fallback",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        Vec::new(),
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: Vec::new(),
+        },
     );
     Ok(lowered)
 }
 
 fn lower_expr_native_i32(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> {
     if matches!(e, Expr::IterResultGetValue) {
+        super::step_cells::publish(ctx);
         let value = ctx.block().call(I32, "js_iter_result_get_value_i32", &[]);
         let lowered = i32_lowered(value);
         ctx.record_lowered_value(
@@ -1764,12 +1760,14 @@ fn lower_expr_native_i32(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> 
             None,
             "compiler_private_async_iter_result_get_i32",
             &lowered,
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec!["slot_kind=raw_i32_or_toint32_jsvalue".to_string()],
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec!["slot_kind=raw_i32_or_toint32_jsvalue".to_string()],
+            },
         );
         return Ok(lowered);
     }
@@ -1780,13 +1778,12 @@ fn lower_expr_native_i32(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> 
         right,
         ..
     } = e
-    {
-        if let Some(value) = crate::try_lower!(
+        && let Some(value) = crate::try_lower!(
             ctx,
             super::rest_elems::try_lower_default_i32(ctx, left, right)
-        )? {
-            return Ok(i32_lowered(value));
-        }
+        )?
+    {
+        return Ok(i32_lowered(value));
     }
     if let Some(floor) = super::rest_elems::read_floor(ctx, e) {
         let want = super::rest_elems::Want::I32;
@@ -1805,79 +1802,81 @@ fn lower_expr_native_i32(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> 
     if let Expr::PropertyGet {
         object, property, ..
     } = e
+        && let (Expr::LocalGet(id), "length") = (object.as_ref(), property.as_str())
+        && let Some(len) = super::dispatch::for_in_bound_slot(ctx, *id)
     {
-        if let (Expr::LocalGet(id), "length") = (object.as_ref(), property.as_str()) {
-            if let Some(len) = super::dispatch::for_in_bound_slot(ctx, *id) {
-                let n = ctx.block().load(crate::types::I64, &len);
-                return Ok(i32_lowered(ctx.block().trunc(crate::types::I64, &n, I32)));
-            }
-        }
+        let n = ctx.block().load(crate::types::I64, &len);
+        return Ok(i32_lowered(ctx.block().trunc(crate::types::I64, &n, I32)));
     }
     // R-I32-NEG-CLZ: this lowering is ToInt32 of `e` (callers that need the
     // exact value prove the chain first, and a bare `-x` is no chain node),
     // and ToInt32(-x) = 0 - ToInt32(x).
-    if let Some(x) = neg_under_toint32(BinaryOp::BitOr, e) {
-        if region_chain_operand_bits(ctx, BinaryOp::BitOr, x).is_some() {
-            let v = lower_chain_operand_i32(ctx, BinaryOp::BitOr, x)?;
-            return Ok(i32_lowered(ctx.block().sub(I32, "0", &v)));
-        }
+    if let Some(x) = neg_under_toint32(BinaryOp::BitOr, e)
+        && region_chain_operand_bits(ctx, BinaryOp::BitOr, x).is_some()
+    {
+        let v = lower_chain_operand_i32(ctx, BinaryOp::BitOr, x)?;
+        return Ok(i32_lowered(ctx.block().sub(I32, "0", &v)));
     }
-    if can_lower_expr_as_i32_in_current_region(ctx, e) {
-        if let Some(value) = crate::try_lower!(ctx, try_lower_expr_native_i32_structural(ctx, e))? {
-            let lowered = i32_lowered(value);
-            ctx.record_lowered_value(
-                native_expr_kind(e),
-                None,
-                "lower_expr_native_i32.structural",
-                &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                Vec::new(),
-            );
-            return Ok(lowered);
-        }
+    if can_lower_expr_as_i32_in_current_region(ctx, e)
+        && let Some(value) = crate::try_lower!(ctx, try_lower_expr_native_i32_structural(ctx, e))?
+    {
+        let lowered = i32_lowered(value);
+        ctx.record_lowered_value(
+            native_expr_kind(e),
+            None,
+            "lower_expr_native_i32.structural",
+            &lowered,
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: Vec::new(),
+            },
+        );
+        return Ok(lowered);
     }
     if let Some(lowered) = crate::expr::lower_expr_value(ctx, e)? {
         let value = match lowered.rep {
-            NativeRep::I32 | NativeRep::U32 | NativeRep::BufferLen => Some(lowered.value),
-            NativeRep::U8 | NativeRep::I1 => {
-                Some(ctx.block().zext(lowered.llvm_ty, &lowered.value, I32))
-            }
+            NativeRep::I32 | NativeRep::U32 | NativeRep::BufferLen => lowered.value,
+            NativeRep::U8 | NativeRep::I1 => ctx.block().zext(lowered.llvm_ty, &lowered.value, I32),
             NativeRep::F64 => {
                 // Index/internal i32 materialization — packed-store RHS and
                 // numeric-index consumers prove their ranges upstream, so
                 // keep the lean guard here (see toint32 vs toint32_wrap).
                 if is_known_i32_range(ctx, e) {
-                    Some(ctx.block().toint32_fast(&lowered.value))
+                    ctx.block().toint32_fast(&lowered.value)
                 } else {
-                    Some(ctx.block().toint32(&lowered.value))
+                    ctx.block().toint32(&lowered.value)
                 }
             }
             NativeRep::F32 => {
                 let widened = ctx.block().fpext(F32, &lowered.value, DOUBLE);
-                Some(ctx.block().toint32(&widened))
+                ctx.block().toint32(&widened)
             }
-            _ => None,
+            // `e` is emitted: lowering it below would evaluate it again.
+            _ => {
+                let boxed = materialize_js_value(ctx, lowered, MaterializationReason::RuntimeApi);
+                ctx.block().toint32(&boxed)
+            }
         };
-        if let Some(value) = value {
-            let lowered = i32_lowered(value);
-            ctx.record_lowered_value(
-                native_expr_kind(e),
-                None,
-                "lower_expr_native_i32.from_lowered_value",
-                &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                Vec::new(),
-            );
-            return Ok(lowered);
-        }
+        let lowered = i32_lowered(value);
+        ctx.record_lowered_value(
+            native_expr_kind(e),
+            None,
+            "lower_expr_native_i32.from_lowered_value",
+            &lowered,
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: Vec::new(),
+            },
+        );
+        return Ok(lowered);
     }
     let value = match e {
         Expr::Integer(n) => (*n as i32).to_string(),
@@ -2034,12 +2033,14 @@ fn lower_expr_native_i32(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> 
         None,
         "lower_expr_native_i32",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        Vec::new(),
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: Vec::new(),
+        },
     );
     Ok(lowered)
 }
@@ -2094,12 +2095,14 @@ fn lower_expr_native_js_value_bits(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<Lowe
         None,
         "lower_expr_native_js_value_bits",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        Vec::new(),
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: Vec::new(),
+        },
     );
     Ok(lowered)
 }
@@ -2108,43 +2111,45 @@ fn lower_expr_native_u32(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> 
     if let Some(lowered) = lower_packed_u32_loop_index_get(ctx, e)? {
         return Ok(lowered);
     }
-    if let Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. } = e {
-        if let Some(lowered) = crate::try_lower!(
+    if let Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. } = e
+        && let Some(lowered) = crate::try_lower!(
             ctx,
             super::try_lower_proven_view_checked_u32_load(ctx, object, index)
-        )? {
-            return Ok(lowered);
-        }
+        )?
+    {
+        return Ok(lowered);
     }
     if let Some(lowered) = crate::expr::lower_expr_value(ctx, e)? {
         let value = match lowered.rep {
-            NativeRep::I32 | NativeRep::U32 | NativeRep::BufferLen => Some(lowered.value),
-            NativeRep::U8 | NativeRep::I1 => {
-                Some(ctx.block().zext(lowered.llvm_ty, &lowered.value, I32))
-            }
-            NativeRep::F64 => Some(ctx.block().toint32(&lowered.value)),
+            NativeRep::I32 | NativeRep::U32 | NativeRep::BufferLen => lowered.value,
+            NativeRep::U8 | NativeRep::I1 => ctx.block().zext(lowered.llvm_ty, &lowered.value, I32),
+            NativeRep::F64 => ctx.block().toint32(&lowered.value),
             NativeRep::F32 => {
                 let widened = ctx.block().fpext(F32, &lowered.value, DOUBLE);
-                Some(ctx.block().toint32(&widened))
+                ctx.block().toint32(&widened)
             }
-            _ => None,
+            // `e` is emitted: lowering it below would evaluate it again.
+            _ => {
+                let boxed = materialize_js_value(ctx, lowered, MaterializationReason::RuntimeApi);
+                ctx.block().toint32(&boxed)
+            }
         };
-        if let Some(value) = value {
-            let lowered = u32_lowered(value);
-            ctx.record_lowered_value(
-                native_expr_kind(e),
-                None,
-                "lower_expr_native_u32.from_lowered_value",
-                &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                Vec::new(),
-            );
-            return Ok(lowered);
-        }
+        let lowered = u32_lowered(value);
+        ctx.record_lowered_value(
+            native_expr_kind(e),
+            None,
+            "lower_expr_native_u32.from_lowered_value",
+            &lowered,
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: Vec::new(),
+            },
+        );
+        return Ok(lowered);
     }
     let value = match e {
         Expr::Integer(n) if *n >= 0 && u32::try_from(*n).is_ok() => (*n as u32).to_string(),
@@ -2178,12 +2183,14 @@ fn lower_expr_native_u32(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> 
         None,
         "lower_expr_native_u32",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        Vec::new(),
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: Vec::new(),
+        },
     );
     Ok(lowered)
 }
@@ -2202,12 +2209,14 @@ fn lower_expr_native_i64(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> 
         None,
         "lower_expr_native_i64",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        Vec::new(),
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: Vec::new(),
+        },
     );
     Ok(lowered)
 }
@@ -2226,12 +2235,49 @@ fn lower_expr_native_u64(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> 
         None,
         "lower_expr_native_u64",
         &lowered,
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: Vec::new(),
+        },
+    );
+    Ok(lowered)
+}
+
+/// The 64 bits of a `bigint`; any other value throws, and so does one that
+/// does not fit `rep`.
+pub(crate) fn check_bigint64(ctx: &mut FnCtx<'_>, rep: NativeRep, value: &str) -> LoweredValue {
+    let helper = match rep {
+        NativeRep::BigI64 => "js_native_abi_check_bigint_i64",
+        _ => "js_native_abi_check_bigint_u64",
+    };
+    let bits = ctx.block().call(I64, helper, &[(DOUBLE, value)]);
+    LoweredValue::bigint64(rep, bits)
+}
+
+fn lower_expr_native_bigint64(
+    ctx: &mut FnCtx<'_>,
+    e: &Expr,
+    rep: NativeRep,
+) -> Result<LoweredValue> {
+    let value = lower_expr(ctx, e)?;
+    let lowered = check_bigint64(ctx, rep, &value);
+    ctx.record_lowered_value(
+        native_expr_kind(e),
         None,
-        None,
-        None,
-        false,
-        false,
-        Vec::new(),
+        "lower_expr_native_bigint64",
+        &lowered,
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: Vec::new(),
+        },
     );
     Ok(lowered)
 }
@@ -2244,18 +2290,21 @@ fn lower_expr_native_usize(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue
         None,
         "lower_expr_native_usize",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        Vec::new(),
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: Vec::new(),
+        },
     );
     Ok(lowered)
 }
 
 fn lower_expr_native_f64(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> {
     if matches!(e, Expr::IterResultGetValue) {
+        super::step_cells::publish(ctx);
         let value = ctx
             .block()
             .call(DOUBLE, "js_iter_result_get_value_f64", &[]);
@@ -2265,12 +2314,14 @@ fn lower_expr_native_f64(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> 
             None,
             "compiler_private_async_iter_result_get_f64",
             &lowered,
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec!["slot_kind=raw_f64_or_coerced_jsvalue".to_string()],
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec!["slot_kind=raw_f64_or_coerced_jsvalue".to_string()],
+            },
         );
         return Ok(lowered);
     }
@@ -2287,12 +2338,14 @@ fn lower_expr_native_f64(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> 
             None,
             "lower_expr_native_f64.class_field_number_context",
             &lowered,
-            None,
-            None,
-            None,
-            false,
-            false,
-            Vec::new(),
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: Vec::new(),
+            },
         );
         return Ok(lowered);
     }
@@ -2315,12 +2368,14 @@ fn lower_expr_native_f64(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> 
         None,
         "lower_expr_native_f64",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        Vec::new(),
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: Vec::new(),
+        },
     );
     Ok(lowered)
 }
@@ -2346,12 +2401,14 @@ fn lower_expr_native_f32(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValue> 
         None,
         "lower_expr_native_f32",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        Vec::new(),
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: Vec::new(),
+        },
     );
     Ok(lowered)
 }
@@ -2364,12 +2421,14 @@ fn lower_expr_native_buffer_len(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<Lowered
         None,
         "lower_expr_native_buffer_len",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        Vec::new(),
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: Vec::new(),
+        },
     );
     Ok(lowered)
 }
@@ -2382,12 +2441,14 @@ fn lower_expr_native_handle_id(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredV
         None,
         "lower_expr_native_handle_id",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        Vec::new(),
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: Vec::new(),
+        },
     );
     Ok(lowered)
 }
@@ -2401,12 +2462,14 @@ fn lower_expr_native_handle(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<LoweredValu
         None,
         "lower_expr_native_native_handle",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        Vec::new(),
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: Vec::new(),
+        },
     );
     Ok(lowered)
 }
@@ -2420,12 +2483,14 @@ fn lower_expr_native_promise_boundary(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<L
         None,
         "lower_expr_native_promise_boundary",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        Vec::new(),
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: Vec::new(),
+        },
     );
     Ok(lowered)
 }

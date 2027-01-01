@@ -1,6 +1,6 @@
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{define_class, msg_send, DefinedClass};
+use objc2::{DefinedClass, define_class, msg_send};
 use objc2_app_kit::{NSEvent, NSSecureTextFieldCell, NSText, NSTextFieldCell, NSView};
 use objc2_core_foundation::CGRect;
 use objc2_foundation::{NSEdgeInsets, NSObjectProtocol, NSString};
@@ -235,12 +235,12 @@ pub(crate) fn set_edge_insets(view: &NSView, top: f64, left: f64, bottom: f64, r
         right,
     };
     unsafe {
-        if let Some(cls) = AnyClass::get(c"NSStackView") {
-            if view.isKindOfClass(cls) {
-                let _: () = msg_send![view, setEdgeInsets: insets];
-                super::max_width::refresh_children(view);
-                return;
-            }
+        if let Some(cls) = AnyClass::get(c"NSStackView")
+            && view.isKindOfClass(cls)
+        {
+            let _: () = msg_send![view, setEdgeInsets: insets];
+            super::max_width::refresh_children(view);
+            return;
         }
 
         if AnyClass::get(c"NSButton").is_some_and(|cls| view.isKindOfClass(cls)) {
@@ -248,46 +248,45 @@ pub(crate) fn set_edge_insets(view: &NSView, top: f64, left: f64, bottom: f64, r
             return;
         }
 
-        if let Some(cls) = AnyClass::get(c"NSTextField") {
-            if view.isKindOfClass(cls) {
-                let cell: *mut AnyObject = msg_send![view, cell];
-                if !cell.is_null() {
-                    let selector =
-                        objc2::runtime::Sel::register(c"setPerryInsetsTop:left:bottom:right:");
-                    let responds: bool = msg_send![cell, respondsToSelector: selector];
-                    if responds {
-                        let _: () = msg_send![cell, setPerryInsetsTop: top, left: left, bottom: bottom, right: right];
-                        let _: () = msg_send![view, invalidateIntrinsicContentSize];
-                        let _: () = msg_send![view, setNeedsDisplay: true];
-                        return;
-                    }
+        if let Some(cls) = AnyClass::get(c"NSTextField")
+            && view.isKindOfClass(cls)
+        {
+            let cell: *mut AnyObject = msg_send![view, cell];
+            if !cell.is_null() {
+                let selector =
+                    objc2::runtime::Sel::register(c"setPerryInsetsTop:left:bottom:right:");
+                let responds: bool = msg_send![cell, respondsToSelector: selector];
+                if responds {
+                    let _: () = msg_send![cell, setPerryInsetsTop: top, left: left, bottom: bottom, right: right];
+                    let _: () = msg_send![view, invalidateIntrinsicContentSize];
+                    let _: () = msg_send![view, setNeedsDisplay: true];
+                    return;
                 }
             }
         }
 
-        if let Some(cls) = AnyClass::get(c"NSTextView") {
-            if view.isKindOfClass(cls) {
-                let symmetric =
-                    objc2_core_foundation::CGSize::new((left + right) / 2.0, (top + bottom) / 2.0);
-                let _: () = msg_send![view, setTextContainerInset: symmetric];
-                return;
-            }
+        if let Some(cls) = AnyClass::get(c"NSTextView")
+            && view.isKindOfClass(cls)
+        {
+            let symmetric =
+                objc2_core_foundation::CGSize::new((left + right) / 2.0, (top + bottom) / 2.0);
+            let _: () = msg_send![view, setTextContainerInset: symmetric];
+            return;
         }
 
-        if let Some(cls) = AnyClass::get(c"NSScrollView") {
-            if view.isKindOfClass(cls) {
-                // TextArea is registered as its enclosing NSScrollView, and
-                // NSScrollView's four-sided contentInsets preserve asymmetry.
-                let _: () = msg_send![view, setContentInsets: insets];
-                return;
-            }
+        if let Some(cls) = AnyClass::get(c"NSScrollView")
+            && view.isKindOfClass(cls)
+        {
+            // TextArea is registered as its enclosing NSScrollView, and
+            // NSScrollView's four-sided contentInsets preserve asymmetry.
+            let _: () = msg_send![view, setContentInsets: insets];
+        } else if cfg!(debug_assertions) {
+            eprintln!(
+                "[perry/ui] setPadding is not supported for {}; place the widget in a padded stack",
+                view.class()
+            );
         }
     }
-    #[cfg(debug_assertions)]
-    eprintln!(
-        "[perry/ui] setPadding is not supported for {}; place the widget in a padded stack",
-        view.class()
-    );
 }
 
 #[cfg(test)]

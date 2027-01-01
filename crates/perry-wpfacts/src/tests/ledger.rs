@@ -112,6 +112,7 @@ fn every_seed_text_has_a_cause() {
             ("let why = ", 120, false),
             ("reason(\"", 10, true),
             ("to_sink(", 120, true),
+            ("unknown_method(", 40, true),
             ("reason(&format!(\"", 24, true),
         ] {
             for (at, _) in s.match_indices(needle) {
@@ -482,7 +483,7 @@ cause_test!(
 /// their member.
 #[test]
 fn buffer_aliasing() {
-    use crate::ledger::{classify, Unknown};
+    use crate::ledger::{Unknown, classify};
     assert_eq!(
         classify("field of escaped array: B1 typed array over a shared buffer"),
         Some(Unknown::BufferAliasing)

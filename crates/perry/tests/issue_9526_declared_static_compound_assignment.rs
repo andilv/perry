@@ -1,6 +1,9 @@
 //! Regression for #9526: runtime member writes to a declared class static must
 //! update the LLVM global used by direct `C.field` reads.
 
+#[path = "support/gc_stress.rs"]
+mod gc_stress;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Once;
@@ -13,8 +16,8 @@ const GC_ENV_OVERRIDES: &[&str] = &[
     "PERRY_GC_SCAVENGE_NURSERY_MB",
     "PERRY_GC_MOVING_SAFEPOINT",
     "PERRY_GC_MOVING_LOOP_POLLS",
-    "PERRY_GC_FORCE_EVACUATE",
-    "PERRY_GC_VERIFY_EVACUATION",
+    "PHEAP_STRESS",
+    "PHEAP_POISON",
     "PERRY_CONSERVATIVE_STACK_SCAN",
     "PERRY_WRITE_BARRIERS",
     "PERRY_GC_INCREMENTAL",
@@ -40,6 +43,9 @@ fn workspace_root() -> PathBuf {
 
 fn runtime_dir() -> PathBuf {
     static BUILD_RUNTIME: Once = Once::new();
+    let binary = perry_bin();
+    let dir = binary.parent().expect("Perry binary directory");
+    let profile = dir.file_name().and_then(|name| name.to_str()).unwrap();
     BUILD_RUNTIME.call_once(|| {
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
         let mut command = Command::new(cargo);
@@ -49,6 +55,10 @@ fn runtime_dir() -> PathBuf {
             "perry-runtime-static",
             "-p",
             "perry-stdlib-static",
+        ]);
+        command.args([
+            "--profile",
+            if profile == "debug" { "dev" } else { profile },
         ]);
         remove_gc_env_overrides(&mut command);
         let build = command.output().expect("build static runtime archives");
@@ -66,16 +76,13 @@ fn runtime_dir() -> PathBuf {
                     env!("CARGO_MANIFEST_DIR"),
                     "/../../scripts/gc_call_effects/sidecars.sh"
                 ))
-                .args(["--cargo-profile", "debug"])
+                .args(["--cargo-profile", profile])
                 .status()
                 .is_ok_and(|status| status.success()),
             "scripts/gc_call_effects/sidecars.sh failed"
         );
     });
-    perry_bin()
-        .parent()
-        .expect("Perry binary directory")
-        .to_path_buf()
+    dir.to_path_buf()
 }
 
 fn write_fixture(path: &Path, strict: bool) {
@@ -153,8 +160,7 @@ fn run(binary: &Path, force_evacuation: bool) -> Output {
         command
             .env("PERRY_GC_SCAVENGE", "1")
             .env("PERRY_GC_SCAVENGE_NURSERY_MB", "1")
-            .env("PERRY_GC_FORCE_EVACUATE", "1")
-            .env("PERRY_GC_VERIFY_EVACUATION", "1")
+            .envs(gc_stress::ENV)
             .env("PERRY_GC_INCREMENTAL", "0");
     }
     command.output().expect("run static compound fixture")
@@ -178,6 +184,9 @@ fn declared_static_compound_writes_share_the_direct_read_cell_in_both_modes() {
                 String::from_utf8_lossy(&result.stdout),
                 String::from_utf8_lossy(&result.stderr)
             );
+            if force_evacuation {
+                gc_stress::assert_ran(&String::from_utf8_lossy(&result.stderr), label);
+            }
             assert_eq!(
                 String::from_utf8_lossy(&result.stdout),
                 EXPECTED,

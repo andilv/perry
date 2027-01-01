@@ -1,4 +1,5 @@
-//! Response whole-body methods share the same asynchronous stream consumer.
+//! Request and Response whole-body methods share the same asynchronous stream
+//! consumer.
 use super::*;
 
 pub(super) enum Kind {
@@ -8,6 +9,50 @@ pub(super) enum Kind {
     Bytes,
     Blob,
     FormData,
+}
+
+type Finish = fn(Vec<u8>, String) -> Result<f64, f64>;
+
+impl Kind {
+    fn finish(&self) -> Finish {
+        match self {
+            Kind::Text => text,
+            Kind::Json => json,
+            Kind::ArrayBuffer => array_buffer,
+            Kind::Bytes => bytes,
+            Kind::Blob => blob,
+            Kind::FormData => form_data,
+        }
+    }
+}
+
+fn settle(promise: *mut perry_runtime::Promise, result: Result<f64, f64>) {
+    match result {
+        Ok(value) => perry_runtime::js_promise_resolve(promise, value),
+        Err(error) => perry_runtime::js_promise_reject(promise, error),
+    }
+}
+
+pub(super) unsafe fn read_request(handle: f64, kind: Kind) -> *mut perry_runtime::Promise {
+    let _roots = lifecycle::pin_handles(&[handle]);
+    let promise = perry_runtime::js_promise_new_cross_thread();
+    let metadata = if matches!(kind, Kind::Blob | Kind::FormData) {
+        body_metadata::request_content_type(handle)
+    } else {
+        String::new()
+    };
+    match consume_request_body(handle_id(handle)) {
+        Ok(RequestBody::Bytes(body)) => settle(promise, kind.finish()(body, metadata)),
+        Ok(RequestBody::Stream(stream)) => crate::streams::collect_body(
+            stream,
+            promise,
+            metadata,
+            crate::streams::uint8_chunk,
+            kind.finish(),
+        ),
+        Err(message) => reject_fetch_type_error(promise, message),
+    }
+    promise
 }
 
 pub(super) unsafe fn read(handle: f64, kind: Kind) -> *mut perry_runtime::Promise {
@@ -40,39 +85,31 @@ pub(super) unsafe fn read(handle: f64, kind: Kind) -> *mut perry_runtime::Promis
     } else {
         String::new()
     };
-    let finish = match kind {
-        Kind::Text => text,
-        Kind::Json => json,
-        Kind::ArrayBuffer => array_buffer,
-        Kind::Bytes => bytes,
-        Kind::Blob => blob,
-        Kind::FormData => form_data,
-    };
-    if present {
-        if let Some(stream) = stream {
-            FETCH_RESPONSES
-                .lock()
-                .unwrap()
-                .get_mut(&id)
-                .unwrap()
-                .body_used = true;
-            crate::streams::collect_body(stream, promise, metadata, finish);
-            return promise;
-        }
+    let finish = kind.finish();
+    if present && let Some(stream) = stream {
+        FETCH_RESPONSES
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .body_used = true;
+        crate::streams::collect_body(
+            stream,
+            promise,
+            metadata,
+            crate::streams::uint8_chunk,
+            finish,
+        );
+        return promise;
     }
-    // Bun reads a `Bun.file` body when it is consumed: a missing file rejects
-    // every reader with the read's error except `blob()`, which is lazy.
-    if !matches!(kind, Kind::Blob) {
-        if let Some(error) = take_response_file_error(id) {
-            perry_runtime::js_promise_reject(promise, error);
-            return promise;
-        }
+    // Bun's `blob()` is lazy and its Blob rejects later; a Blob here holds its
+    // bytes, so `blob()` rejects like every other reader.
+    if let Some(error) = take_response_file_error(id) {
+        perry_runtime::js_promise_reject(promise, error);
+        return promise;
     }
     let body = consume_response_body(handle).unwrap_or_default();
-    match finish(body, metadata) {
-        Ok(value) => perry_runtime::js_promise_resolve(promise, value),
-        Err(error) => perry_runtime::js_promise_reject(promise, error),
-    }
+    settle(promise, finish(body, metadata));
     promise
 }
 
@@ -125,8 +162,7 @@ mod tests {
     use super::*;
     #[test]
     fn array_buffer_adopts_the_body_allocation() {
-        let mut body = Vec::with_capacity(1024 * 1024);
-        body.resize(1024 * 1024, 0);
+        let mut body = vec![0; 1024 * 1024];
         body[..3].copy_from_slice(&[37, 91, 7]);
         let original = body.as_ptr();
         let value = array_buffer(body, String::new()).unwrap();

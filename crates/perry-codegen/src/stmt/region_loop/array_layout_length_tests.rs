@@ -1,6 +1,6 @@
 //! Length/counter semantic inputs ported from removed array-region proofs.
 use super::*;
-use perry_hir::{types::Type, Function, Module, Param, UpdateOp};
+use perry_hir::{Function, Module, Param, UpdateOp, types::Type};
 
 fn bin(op: BinaryOp, left: Expr, right: Expr) -> Expr {
     Expr::Binary {
@@ -158,6 +158,7 @@ fn ir(op: CompareOp, offset: Expr, other: bool, exposure: u8, recheck: bool) -> 
             default: None,
             decorators: vec![],
             is_rest: false,
+            optional: false,
             arguments_object: None,
         }],
         return_type: Type::Number,
@@ -192,7 +193,8 @@ fn ir(op: CompareOp, offset: Expr, other: bool, exposure: u8, recheck: bool) -> 
             construct_only: false,
         });
     }
-    let output = String::from_utf8(
+
+    String::from_utf8(
         crate::compile_module(
             &m,
             crate::CompileOptions {
@@ -204,8 +206,7 @@ fn ir(op: CompareOp, offset: Expr, other: bool, exposure: u8, recheck: bool) -> 
         )
         .expect("length region compiles"),
     )
-    .unwrap();
-    output
+    .unwrap()
 }
 
 fn check_view(ir: &str) {
@@ -285,6 +286,7 @@ fn a_typed_annotation_does_not_hoist_a_possible_length_getter() {
             default: None,
             decorators: vec![],
             is_rest: false,
+            optional: false,
             arguments_object: None,
         }],
         return_type: Type::Number,

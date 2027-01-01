@@ -40,17 +40,20 @@ pub extern "C" fn js_value_length_f64(value: f64) -> f64 {
     }
 
     // SHORT_STRING_TAG stores a byte count; JS length counts UTF-16 units.
-    if top16 == 0x7FF9 {
+    if crate::value::is_short_string_bits(bits) {
         return JSValue::from_bits(bits).short_string_utf16_len() as f64;
     }
 
     // STRING_TAG — length is code-unit count from js_string_length.
-    if top16 == 0x7FFF {
+    if crate::value::is_heap_string_bits(bits) {
         let ptr = (bits & POINTER_MASK) as *const crate::string::StringHeader;
         if ptr.is_null() || (ptr as usize) < 0x10000 {
             return 0.0;
         }
         return crate::string::js_string_length(ptr) as f64;
+    }
+    if is_growing_string_bits(bits) {
+        return crate::string::growing::utf16_len(bits) as f64;
     }
 
     // POINTER_TAG — Buffer / TypedArray via registries first (they
@@ -85,11 +88,11 @@ pub extern "C" fn js_value_length_f64(value: f64) -> f64 {
         }
         if crate::buffer::is_registered_buffer(handle) {
             let buf = handle as *const crate::buffer::BufferHeader;
-            return unsafe { crate::buffer::store::raw_length(buf as usize) as f64 };
+            return unsafe { crate::buffer::store::length(buf as usize) as f64 };
         }
         if crate::typedarray_hook_slots::lookup_typed_array_kind(handle).is_some() {
             let ta = handle as *const crate::typedarray_hook_slots::TypedArrayHeader;
-            return unsafe { crate::buffer::store::raw_length(ta as usize) as f64 };
+            return unsafe { crate::buffer::store::length(ta as usize) as f64 };
         }
         let gc_header = (handle - crate::gc::GC_HEADER_SIZE) as *const crate::gc::GcHeader;
         let obj_type = unsafe { (*gc_header).obj_type };
@@ -160,36 +163,6 @@ pub extern "C" fn js_value_length_f64(value: f64) -> f64 {
         }
     }
 
-    // Raw pointer bitcast to f64 (no NaN-box tag — top16 == 0).
-    // TypedArrays are allocated via `std::alloc` and the codegen
-    // sometimes hands their pointer through as `bitcast i64 → double`
-    // without a POINTER_TAG. Without this path, `Int32Array.length`
-    // returned 0 because the value's top16 was 0, not 0x7FFD.
-    // #1136: use the same canonical platform range for raw-pointer-bitcast
-    // values too, so a Buffer/TypedArray pointer handed through as
-    // `bitcast i64 → double` resolves to its real length on every target.
-    // A raw word is also what a subnormal number looks like, and the probes
-    // below read the cell's header (#10694), so the allocator vouches first.
-    if top16 == 0
-        && is_length_heap_addr(bits as usize)
-        && crate::buffer::header_is_owned(bits as usize)
-    {
-        let handle = bits as usize;
-        if let Some(value) = unsafe {
-            crate::typedarray_props::typed_array_get_property_value_by_name(handle, "length")
-        } {
-            return value;
-        }
-        if crate::buffer::is_registered_buffer(handle) {
-            let buf = handle as *const crate::buffer::BufferHeader;
-            return unsafe { crate::buffer::store::raw_length(buf as usize) as f64 };
-        }
-        if crate::typedarray_hook_slots::lookup_typed_array_kind(handle).is_some() {
-            let ta = handle as *const crate::typedarray_hook_slots::TypedArrayHeader;
-            return unsafe { crate::buffer::store::raw_length(ta as usize) as f64 };
-        }
-    }
-
     // Everything else — undefined, null, booleans, int32, plain
     // doubles, BigInt pointers — has no `.length`.
     0.0
@@ -213,6 +186,10 @@ crate::cteval!(pure);
 /// lookup rather than a second `.length` implementation.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_value_length_property_f64(value: f64) -> f64 {
+    // Emitted code reads the length of every other string itself.
+    if is_growing_string_bits(value.to_bits()) {
+        return crate::string::growing::utf16_len(value.to_bits()) as f64;
+    }
     value_length_property(value)
 }
 
@@ -234,6 +211,9 @@ pub extern "C" fn js_value_length_property_key_f64(
     }
     if jsval.is_short_string() {
         return jsval.short_string_utf16_len() as f64;
+    }
+    if is_growing_string_bits(jsval.bits()) {
+        return crate::string::growing::utf16_len(jsval.bits()) as f64;
     }
     if let Some(length) = crate::array::array_value_length(value) {
         return length;
@@ -280,6 +260,7 @@ fn lazy_array_length(value: f64) -> Option<f64> {
     Some(crate::array::js_array_length(raw as *const crate::array::ArrayHeader) as f64)
 }
 
+#[inline(never)]
 fn value_length_property(value: f64) -> f64 {
     let jsval = JSValue::from_bits(value.to_bits());
     if jsval.is_undefined() || jsval.is_null() {
@@ -294,27 +275,44 @@ fn value_length_property(value: f64) -> f64 {
     if let Some(length) = crate::array::array_value_length(value) {
         return length;
     }
+    if jsval.is_string() {
+        if is_growing_string_bits(jsval.bits()) {
+            return crate::string::growing::utf16_len(jsval.bits()) as f64;
+        }
+        return crate::string::js_string_length(jsval.as_string_ptr()) as f64;
+    }
+    if jsval.is_short_string() {
+        return jsval.short_string_utf16_len() as f64;
+    }
+
+    match crate::object_value_doors::object_door!(LENGTH_GET, object_length_property) {
+        Some(get) => get(value),
+        // A Number or a Boolean has no `length`.
+        None => f64::from_bits(crate::value::TAG_UNDEFINED),
+    }
+}
+
+/// `value.length` where neither an Array nor a String answers it.
+pub(crate) fn object_length_property(value: f64) -> f64 {
+    let jsval = JSValue::from_bits(value.to_bits());
     // A typed array on its default chain: its live length, from structure.
     if let Some(length) = unsafe { crate::typedarray_named::try_get(jsval, b"length") } {
         return length;
     }
 
-    if jsval.is_string() {
-        return crate::string::js_string_length(jsval.as_string_ptr()) as f64;
-    }
     if jsval.is_number() || jsval.is_bool() {
         // The live prototype shapes prove absence. A user-installed length
         // or accessor still takes ordinary Get with the primitive as `this`.
         let prototype = crate::array::primitive_wrapper_prototype_addr(value);
-        if prototype != 0 {
-            if let Some(value) = unsafe {
+        if prototype != 0
+            && let Some(value) = unsafe {
                 crate::object::native_get::try_data_lookup_bytes(
                     JSValue::pointer(prototype as *mut u8),
                     b"length",
                 )
-            } {
-                return f64::from_bits(value.unwrap_or_else(JSValue::undefined).bits());
             }
+        {
+            return f64::from_bits(value.unwrap_or_else(JSValue::undefined).bits());
         }
         // The dynamic-object dispatcher does not implement primitive
         // prototype Get. Declined proofs must use the named getter, which
@@ -323,17 +321,13 @@ fn value_length_property(value: f64) -> f64 {
         return crate::object::field_get_set::get_field_by_name_of_value(value, key);
     }
 
-    if let Some((_, payload)) = crate::builtins::boxed_primitive_payload(value) {
-        if matches!(
+    if let Some((_, payload)) = crate::builtins::boxed_primitive_payload(value)
+        && matches!(
             crate::builtins::boxed_primitive_to_string_tag(value),
             Some("String")
-        ) {
-            return value_length_property(payload);
-        }
-    }
-
-    if jsval.is_short_string() {
-        return jsval.short_string_utf16_len() as f64;
+        )
+    {
+        return value_length_property(payload);
     }
 
     if let Some(length) = lazy_array_length(value) {
@@ -354,6 +348,13 @@ fn value_length_property(value: f64) -> f64 {
 
 /// Unified object property access that handles both JS handle objects and native objects.
 /// Also handles strings for property access like `.length`.
+///
+/// `property_name_len` is the length of the name: 0 is the property `""`, whose
+/// pointer is not read (an empty Rust slice has a dangling one).
+///
+/// # Safety
+/// `obj_value` must be a live JavaScript value, and `property_name_ptr` must be readable
+/// for `property_name_len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_dynamic_object_get_property(
     obj_value: f64,
@@ -438,19 +439,23 @@ pub unsafe extern "C" fn js_dynamic_object_get_property(
             .expect("native Error dynamic Get");
         }
     }
-    if !property_name_ptr.is_null() && property_name_len != 0 {
-        let name = std::slice::from_raw_parts(property_name_ptr as *const u8, property_name_len);
-        if let Some(value) =
-            crate::typedarray_named::try_get(JSValue::from_bits(obj_value.to_bits()), name)
-        {
-            return value;
-        }
-        if let Some(value) = crate::object::native_get::try_data_get_bytes(
-            JSValue::from_bits(obj_value.to_bits()),
-            name,
-        ) {
-            return f64::from_bits(value.bits());
-        }
+    let name_slice: &[u8] = if property_name_len == 0 {
+        &[]
+    } else if property_name_ptr.is_null() {
+        return f64::from_bits(TAG_UNDEFINED);
+    } else {
+        std::slice::from_raw_parts(property_name_ptr as *const u8, property_name_len)
+    };
+    if let Some(value) =
+        crate::typedarray_named::try_get(JSValue::from_bits(obj_value.to_bits()), name_slice)
+    {
+        return value;
+    }
+    if let Some(value) = crate::object::native_get::try_data_get_bytes(
+        JSValue::from_bits(obj_value.to_bits()),
+        name_slice,
+    ) {
+        return f64::from_bits(value.bits());
     }
     // A revocable Proxy value reaching this generic dynamic getter must go
     // through the Proxy's `get` trap. Without this branch the
@@ -464,21 +469,13 @@ pub unsafe extern "C" fn js_dynamic_object_get_property(
     // in `js_object_get_field_by_name`. `js_proxy_is_proxy` confirms a
     // *registered* proxy so a real heap object with a small address isn't
     // misrouted.
-    if !property_name_ptr.is_null() {
-        let addr = js_nanbox_get_pointer(obj_value);
-        if addr != 0 && crate::value::addr_class::is_proxy_cell(addr as usize) {
-            let boxed = f64::from_bits(crate::value::POINTER_TAG | (addr as u64 & POINTER_MASK));
-            if crate::proxy_hooks::proxy_is_proxy(boxed) != 0 {
-                let name_slice = if property_name_len > 0 {
-                    std::slice::from_raw_parts(property_name_ptr as *const u8, property_name_len)
-                } else {
-                    std::ffi::CStr::from_ptr(property_name_ptr as *const std::ffi::c_char)
-                        .to_bytes()
-                };
-                let key = crate::string::intern_ascii_literal(name_slice);
-                let key_f64 = crate::value::js_nanbox_string(key as i64);
-                return crate::proxy_hooks::proxy_get(boxed, key_f64);
-            }
+    let addr = js_nanbox_get_pointer(obj_value);
+    if addr != 0 && crate::value::addr_class::is_proxy_cell(addr as usize) {
+        let boxed = f64::from_bits(crate::value::POINTER_TAG | (addr as u64 & POINTER_MASK));
+        if crate::proxy_hooks::proxy_is_proxy(boxed) != 0 {
+            let key = crate::string::intern_ascii_literal(name_slice);
+            let key_f64 = crate::value::js_nanbox_string(key as i64);
+            return crate::proxy_hooks::proxy_get(boxed, key_f64);
         }
     }
 
@@ -500,31 +497,15 @@ pub unsafe extern "C" fn js_dynamic_object_get_property(
     // below cannot see it, and the pointer path further down unboxes it to 0.
     let sso = crate::value::JSValue::from_bits(bits);
     if sso.is_short_string() {
-        if property_name_ptr.is_null() {
-            return f64::from_bits(TAG_UNDEFINED);
-        }
-        let name_slice = if property_name_len > 0 {
-            std::slice::from_raw_parts(property_name_ptr as *const u8, property_name_len)
-        } else {
-            std::ffi::CStr::from_ptr(property_name_ptr as *const std::ffi::c_char).to_bytes()
-        };
         if name_slice == b"length" {
             return sso.short_string_utf16_len() as f64;
         }
         return f64::from_bits(TAG_UNDEFINED);
     }
-    if (bits & TAG_MASK) == STRING_TAG {
+    let bits = crate::value::flat_string_bits(bits);
+    if crate::value::is_heap_string_bits(bits) {
         let str_ptr = (bits & POINTER_MASK) as *const crate::string::StringHeader;
         if !str_ptr.is_null() {
-            // Get the property name
-            let name_slice = if property_name_ptr.is_null() {
-                return f64::from_bits(TAG_UNDEFINED);
-            } else if property_name_len > 0 {
-                std::slice::from_raw_parts(property_name_ptr as *const u8, property_name_len)
-            } else {
-                std::ffi::CStr::from_ptr(property_name_ptr as *const std::ffi::c_char).to_bytes()
-            };
-
             // Handle string properties
             if name_slice == b"length" {
                 let len = crate::string::js_string_length(str_ptr);
@@ -543,13 +524,6 @@ pub unsafe extern "C" fn js_dynamic_object_get_property(
     // inherited builtin static. The plain pointer path below can't see class
     // refs and would return `undefined`.
     if crate::object::class_ref_id(obj_value).is_some() {
-        let name_slice = if property_name_ptr.is_null() {
-            return f64::from_bits(TAG_UNDEFINED);
-        } else if property_name_len > 0 {
-            std::slice::from_raw_parts(property_name_ptr as *const u8, property_name_len)
-        } else {
-            std::ffi::CStr::from_ptr(property_name_ptr as *const std::ffi::c_char).to_bytes()
-        };
         let key = crate::string::intern_ascii_literal(name_slice);
         let class_ref_obj = obj_value.to_bits() as *const crate::object::ObjectHeader;
         return crate::object::js_object_get_field_by_name_f64(class_ref_obj, key);
@@ -565,34 +539,23 @@ pub unsafe extern "C" fn js_dynamic_object_get_property(
     // Check if this is a handle-based object (small integer, not a real heap pointer)
     if JSValue::from_bits(obj_value.to_bits()).is_handle() {
         if let Some(dispatch) = crate::object::handle_property_dispatch() {
-            return dispatch(ptr, property_name_ptr as *const u8, property_name_len);
+            return dispatch(ptr, name_slice.as_ptr(), name_slice.len());
         }
         return f64::from_bits(TAG_UNDEFINED);
     }
 
-    // Get the key string
-    let name_slice = if property_name_ptr.is_null() {
-        return f64::from_bits(TAG_UNDEFINED);
-    } else if property_name_len > 0 {
-        std::slice::from_raw_parts(property_name_ptr as *const u8, property_name_len)
-    } else {
-        // Null-terminated C string
-        std::ffi::CStr::from_ptr(property_name_ptr as *const std::ffi::c_char).to_bytes()
-    };
-
-    if crate::typedarray_named::is_metadata_name(name_slice) {
-        if let Some(header) = crate::value::addr_class::try_read_gc_header(ptr as usize) {
-            if crate::gc::is_byte_family_type(header.obj_type) {
-                let scope = crate::gc::RuntimeHandleScope::new();
-                let receiver = scope.root_nanbox_f64(obj_value);
-                let key = crate::string::intern_ascii_literal(name_slice);
-                let bits = receiver.get_nanbox_f64().to_bits();
-                return crate::object::js_object_get_field_by_name_f64(
-                    bits as *const crate::object::ObjectHeader,
-                    key,
-                );
-            }
-        }
+    if crate::typedarray_named::is_metadata_name(name_slice)
+        && let Some(header) = crate::value::addr_class::try_read_gc_header(ptr as usize)
+        && crate::gc::is_byte_family_type(header.obj_type)
+    {
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let receiver = scope.root_nanbox_f64(obj_value);
+        let key = crate::string::intern_ascii_literal(name_slice);
+        let bits = receiver.get_nanbox_f64().to_bits();
+        return crate::object::js_object_get_field_by_name_f64(
+            bits as *const crate::object::ObjectHeader,
+            key,
+        );
     }
 
     let property_name = match std::str::from_utf8(name_slice) {
@@ -625,10 +588,7 @@ pub unsafe extern "C" fn js_dynamic_object_get_property(
             scope.root_raw_const_ptr(ptr as *const crate::typedarray_hook_slots::TypedArrayHeader);
         let (key, typed) =
             receiver.across_const(|| crate::string::intern_ascii_literal(name_slice));
-        return crate::object::js_object_get_field_by_name_f64(
-            typed as *const crate::object::ObjectHeader,
-            key,
-        );
+        return crate::object::js_object_get_field_by_name_f64(typed, key);
     }
 
     // Check if this is a ClosureHeader (CLOSURE_MAGIC at offset 12).
@@ -643,10 +603,9 @@ pub unsafe extern "C" fn js_dynamic_object_get_property(
                 ptr as *const crate::closure::ClosureHeader,
             )
             && !crate::closure::props::has_store(ptr as usize)
+            && let Some(prototype) = crate::object::generator_function_prototype_of(ptr as usize)
         {
-            if let Some(prototype) = crate::object::generator_function_prototype_of(ptr as usize) {
-                return prototype;
-            }
+            return prototype;
         }
         return crate::closure::closure_get_dynamic_prop(ptr as usize, property_name);
     }
@@ -668,7 +627,7 @@ pub unsafe extern "C" fn js_dynamic_object_get_property(
                 return f64::from_bits(TAG_UNDEFINED);
             }
             "length" | "byteLength" => {
-                return crate::buffer::store::raw_length(buf as usize) as f64;
+                return crate::buffer::store::length(buf as usize) as f64;
             }
             "byteOffset" | "offset" => {
                 return crate::buffer::buffer_byte_offset(ptr as usize) as f64;
@@ -683,22 +642,14 @@ pub unsafe extern "C" fn js_dynamic_object_get_property(
         }
     }
 
-    // Check if this is a registered Map
-    if crate::map::is_registered_map(ptr as usize) {
-        let map_ptr = ptr as *const crate::map::MapHeader;
-        if name_slice == b"size" {
-            return (*map_ptr).size as f64;
-        }
-        return f64::from_bits(TAG_UNDEFINED);
-    }
-
-    // Check if this is a registered Set
-    if crate::set::is_registered_set(ptr as usize) {
-        let set_ptr = ptr as *const crate::set::SetHeader;
-        if name_slice == b"size" {
-            return (*set_ptr).size as f64;
-        }
-        return f64::from_bits(TAG_UNDEFINED);
+    // A Map or a Set: the ordinary [[Get]], own properties first. Creating the
+    // key may collect, so the receiver is read from its root after it.
+    if crate::map::is_registered_map(ptr as usize) || crate::set::is_registered_set(ptr as usize) {
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let receiver = scope.root_raw_const_ptr(ptr as *const crate::object::ObjectHeader);
+        let (key, collection) =
+            receiver.across_const(|| crate::string::intern_ascii_literal(name_slice));
+        return crate::object::js_object_get_field_by_name_f64(collection, key);
     }
 
     // #1545: Promise `then`/`catch`/`finally` value-reads return a bound
@@ -734,13 +685,13 @@ pub unsafe extern "C" fn js_dynamic_object_get_property(
             ) {
                 return v;
             }
-            if matches!(property_name, "then" | "catch" | "finally") {
-                if let Some(v) = crate::promise::js_promise_bound_method(
+            if matches!(property_name, "then" | "catch" | "finally")
+                && let Some(v) = crate::promise::js_promise_bound_method(
                     ptr as *mut crate::promise::Promise,
                     property_name,
-                ) {
-                    return v;
-                }
+                )
+            {
+                return v;
             }
             // A Promise is a `GC_TYPE_PROMISE` cell, not an `ObjectHeader`;
             // never fall through to the field/vtable path below (it would
@@ -796,6 +747,9 @@ pub unsafe extern "C" fn js_dynamic_object_get_property(
                 let name = crate::error::js_error_get_name(error_ptr);
                 return js_nanbox_string(name as i64);
             }
+            "stack" if !crate::error::js_error_has_builtin_own_property(error_ptr, "stack") => {
+                return f64::from_bits(TAG_UNDEFINED);
+            }
             "stack" => {
                 let stack = crate::error::js_error_get_stack(error_ptr);
                 return js_nanbox_string(stack as i64);
@@ -835,84 +789,10 @@ pub unsafe extern "C" fn js_dynamic_object_get_property(
     crate::object::js_object_get_field_by_name_f64(obj_ptr, key_ptr)
 }
 
-/// Dynamic method dispatch for Map/Set collection types.
-/// Checks the magic tag of the object and dispatches known methods.
-/// Returns TAG_UNDEFINED if the object is not a Map/Set or method is unknown.
-/// This handles cases like `map.get(key).add(value)` where the intermediate
-/// result type is unknown at codegen time.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_collection_method_dispatch(
-    obj_value: f64,
-    method_ptr: *const u8,
-    method_len: usize,
-    arg0: f64,
-    arg1: f64,
-) -> f64 {
-    let ptr = js_nanbox_get_pointer(obj_value);
-    if ptr == 0 || ptr < 0x10000 {
-        return f64::from_bits(TAG_UNDEFINED);
-    }
-
-    let method = std::slice::from_raw_parts(method_ptr, method_len);
-
-    // Check if this is a registered Map
-    if crate::map::is_registered_map(ptr as usize) {
-        let map = ptr as *mut crate::map::MapHeader;
-        return match method {
-            b"get" => crate::map::js_map_get(map, arg0),
-            b"set" => {
-                let result = crate::map::js_map_set(map, arg0, arg1);
-                js_nanbox_pointer(result as i64)
-            }
-            b"has" => crate::map::js_map_has(map, arg0) as f64,
-            b"delete" => crate::map::js_map_delete(map, arg0) as f64,
-            b"size" => crate::map::js_map_size(map) as f64,
-            b"clear" => {
-                crate::map::js_map_clear(map);
-                f64::from_bits(TAG_UNDEFINED)
-            }
-            b"entries" => {
-                let arr = crate::map::js_map_entries(map);
-                js_nanbox_pointer(arr as i64)
-            }
-            b"keys" => {
-                let arr = crate::map::js_map_keys(map);
-                js_nanbox_pointer(arr as i64)
-            }
-            b"values" => {
-                let arr = crate::map::js_map_values(map);
-                js_nanbox_pointer(arr as i64)
-            }
-            _ => f64::from_bits(TAG_UNDEFINED),
-        };
-    }
-
-    // Check if this is a registered Set
-    if crate::set::is_registered_set(ptr as usize) {
-        let set = ptr as *mut crate::set::SetHeader;
-        return match method {
-            b"add" => {
-                let result = crate::set::js_set_add(set, arg0);
-                js_nanbox_pointer(result as i64)
-            }
-            b"has" => crate::set::js_set_has(set, arg0) as f64,
-            b"delete" => crate::set::js_set_delete(set, arg0) as f64,
-            b"size" => crate::set::js_set_size(set) as f64,
-            b"clear" => {
-                crate::set::js_set_clear(set);
-                f64::from_bits(TAG_UNDEFINED)
-            }
-            _ => f64::from_bits(TAG_UNDEFINED),
-        };
-    }
-
-    f64::from_bits(TAG_UNDEFINED)
-}
-
 /// Dynamic Object.keys() that handles both regular objects and Error objects.
 /// Takes a raw pointer (extracted from NaN-boxed value) and returns array of keys.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_dynamic_object_keys(ptr: i64) -> *mut crate::array::ArrayHeader {
+pub(crate) unsafe extern "C" fn js_dynamic_object_keys(ptr: i64) -> *mut crate::array::ArrayHeader {
     if ptr == 0 {
         return crate::array::js_array_alloc(0);
     }
@@ -960,6 +840,10 @@ pub unsafe extern "C" fn js_dynamic_object_keys(ptr: i64) -> *mut crate::array::
 /// - name_len: i64 length of the property name
 ///
 /// Returns: NaN-boxed f64 containing the property value (or undefined)
+///
+/// # Safety
+/// `object` must be a live JavaScript value, and `name_ptr` must be readable for `name_len`
+/// bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_get_property(object: f64, name_ptr: i64, name_len: i64) -> f64 {
     js_dynamic_object_get_property(object, name_ptr as *const i8, name_len as usize)
@@ -1008,7 +892,7 @@ mod length_handle_band_tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn low_macos_allocation_reaches_both_length_dispatch_paths() {
+    fn low_macos_allocation_reaches_length_dispatch() {
         let _lock = crate::gc::global_side_table_test_lock();
         crate::gc::initialize_runtime_fixture();
         let scope = crate::gc::RuntimeHandleScope::new();
@@ -1032,8 +916,34 @@ mod length_handle_band_tests {
         );
         assert_eq!(
             js_value_length_f64(f64::from_bits(addr as u64)),
-            37.0,
-            "raw-bitcast length dispatch must accept the same allocation"
+            0.0,
+            "a Number with the allocation's address as its bits has no length"
+        );
+    }
+
+    /// An empty Rust slice has a dangling pointer: a name of length 0 is the
+    /// property `""`, and its pointer is not read.
+    #[test]
+    fn an_empty_property_name_is_read_without_its_pointer() {
+        let _lock = crate::gc::global_side_table_test_lock();
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let object = scope.root_raw_mut_ptr(crate::object::js_object_alloc(0, 0));
+        let read = || unsafe {
+            let name: &[u8] = &[];
+            let receiver = object.with_mut_ptr(|o: *mut crate::object::ObjectHeader| {
+                crate::value::js_nanbox_pointer(o as i64)
+            });
+            js_get_property(receiver, name.as_ptr() as i64, 0)
+        };
+        assert_eq!(read().to_bits(), TAG_UNDEFINED);
+        let key = crate::string::intern_ascii_literal(b"");
+        object.with_mut_ptr(|o| crate::object::js_object_set_field_by_name(o, key, 7.0));
+        assert_eq!(read(), 7.0);
+        let text = crate::string::js_string_from_bytes(b"abcdefgh".as_ptr(), 8);
+        let text = crate::value::js_nanbox_string(text as i64);
+        assert_eq!(
+            unsafe { js_get_property(text, 1, 0) }.to_bits(),
+            TAG_UNDEFINED
         );
     }
 

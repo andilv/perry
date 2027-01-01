@@ -4,12 +4,16 @@
 //! Pure mechanical move — match arm bodies are verbatim copies, called from
 //! `lower_expr`'s outer dispatch.
 
-use anyhow::{anyhow, Result};
+use crate::expr::NumberKeyFallback;
+use crate::expr::NumberKeySelected;
+use crate::expr::TypedValueFallback;
+use crate::expr::TypedValueSelected;
+use anyhow::{Result, anyhow};
 use perry_hir::types::Type as HirType;
 use perry_hir::{BinaryOp, Expr};
 
-use crate::nanbox::{double_literal, POINTER_MASK_I64};
-use crate::rooting::{operand_may_collect, with_rooted_group, RootedGroup};
+use crate::nanbox::{POINTER_MASK_I64, double_literal};
+use crate::rooting::{RootedGroup, operand_may_collect, with_rooted_group};
 use crate::type_analysis::{
     is_bigint_expr, set_static_type_args, string_value_is_runtime_guaranteed,
 };
@@ -19,11 +23,11 @@ use super::math_simple::{
     can_lower_i32_for_collection_value, is_perry_f32_type, is_perry_u32_type, literal_f64,
 };
 use super::{
-    i32_bool_to_nanbox, lower_array_literal, lower_expr, lower_expr_native, nanbox_bigint_inline,
-    nanbox_pointer_inline, record_collection_number_key_fallback,
+    FnCtx, i32_bool_to_nanbox, lower_array_literal, lower_expr, lower_expr_native,
+    nanbox_bigint_inline, nanbox_pointer_inline, record_collection_number_key_fallback,
     record_collection_number_key_selected, record_collection_string_key_fallback,
     record_collection_string_key_selected, record_collection_typed_value_fallback,
-    record_collection_typed_value_selected, unbox_collection_receiver, unbox_to_i64, FnCtx,
+    record_collection_typed_value_selected, unbox_cell_or_zero, unbox_collection_receiver,
 };
 
 fn number_coerce_operand_is_already_primitive_number(ctx: &FnCtx<'_>, operand: &Expr) -> bool {
@@ -106,10 +110,12 @@ fn guarded_set_number_add(ctx: &mut FnCtx<'_>, set_handle: &str, value_box: &str
         "SetAdd",
         "collection_number_value.set_add",
         &value_raw,
-        "set",
-        "number_value_helper",
-        "js_set_add_number",
-        "value",
+        NumberKeySelected {
+            receiver_kind: "set",
+            fact_suffix: "number_value_helper",
+            helper: "js_set_add_number",
+            key_label: "value",
+        },
     );
     let after_fast = ctx.block().label.clone();
     if !ctx.block().is_terminated() {
@@ -125,11 +131,13 @@ fn guarded_set_number_add(ctx: &mut FnCtx<'_>, set_handle: &str, value_box: &str
         "SetAdd",
         "collection_number_value.set_add_generic",
         value_box,
-        "set",
-        "number_value_helper",
-        "js_set_add",
-        "runtime_value_guard_failed",
-        "value",
+        NumberKeyFallback {
+            receiver_kind: "set",
+            fact_suffix: "number_value_helper",
+            helper: "js_set_add",
+            reason: "runtime_value_guard_failed",
+            key_label: "value",
+        },
     );
     let after_fallback = ctx.block().label.clone();
     if !ctx.block().is_terminated() {
@@ -217,10 +225,12 @@ fn guarded_set_number_has(ctx: &mut FnCtx<'_>, set_handle: &str, value_box: &str
         "SetHas",
         "collection_number_value.set_has",
         &value_raw,
-        "set",
-        "number_value_helper",
-        "js_set_has_number",
-        "value",
+        NumberKeySelected {
+            receiver_kind: "set",
+            fact_suffix: "number_value_helper",
+            helper: "js_set_has_number",
+            key_label: "value",
+        },
     );
     let after_fast = ctx.block().label.clone();
     if !ctx.block().is_terminated() {
@@ -236,11 +246,13 @@ fn guarded_set_number_has(ctx: &mut FnCtx<'_>, set_handle: &str, value_box: &str
         "SetHas",
         "collection_number_value.set_has_generic",
         value_box,
-        "set",
-        "number_value_helper",
-        "js_set_has",
-        "runtime_value_guard_failed",
-        "value",
+        NumberKeyFallback {
+            receiver_kind: "set",
+            fact_suffix: "number_value_helper",
+            helper: "js_set_has",
+            reason: "runtime_value_guard_failed",
+            key_label: "value",
+        },
     );
     let after_fallback = ctx.block().label.clone();
     if !ctx.block().is_terminated() {
@@ -284,10 +296,12 @@ fn guarded_set_number_delete(ctx: &mut FnCtx<'_>, set_handle: &str, value_box: &
         "SetDelete",
         "collection_number_value.set_delete",
         &value_raw,
-        "set",
-        "number_value_helper",
-        "js_set_delete_number",
-        "value",
+        NumberKeySelected {
+            receiver_kind: "set",
+            fact_suffix: "number_value_helper",
+            helper: "js_set_delete_number",
+            key_label: "value",
+        },
     );
     let after_fast = ctx.block().label.clone();
     if !ctx.block().is_terminated() {
@@ -305,11 +319,13 @@ fn guarded_set_number_delete(ctx: &mut FnCtx<'_>, set_handle: &str, value_box: &
         "SetDelete",
         "collection_number_value.set_delete_generic",
         value_box,
-        "set",
-        "number_value_helper",
-        "js_set_delete",
-        "runtime_value_guard_failed",
-        "value",
+        NumberKeyFallback {
+            receiver_kind: "set",
+            fact_suffix: "number_value_helper",
+            helper: "js_set_delete",
+            reason: "runtime_value_guard_failed",
+            key_label: "value",
+        },
     );
     let after_fallback = ctx.block().label.clone();
     if !ctx.block().is_terminated() {
@@ -398,6 +414,16 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             exclude_keys,
             computed_keys,
         } => {
+            if computed_keys.is_empty()
+                && let Some(names) = super::object_spread::rest_names(ctx, exclude_keys)
+            {
+                let source = lower_expr(ctx, object)?;
+                return Ok(ctx.block().call(
+                    DOUBLE,
+                    "js_object_rest_keys",
+                    &[(DOUBLE, &source), (PTR, &names)],
+                ));
+            }
             // `exclude_keys` holds the statically named keys, each built as a
             // literal `Expr::String`. `computed_keys` holds a `{ [k]: v, ...rest }`
             // pattern's computed keys, each a local already holding its
@@ -445,23 +471,11 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 let bits = blk.bitcast_double_to_i64(&keys_arr_boxed);
                 blk.and(I64, &bits, POINTER_MASK_I64)
             };
-            // `js_object_rest` takes an object POINTER. The source is any
-            // value: only a heap pointer (POINTER_TAG / STRING_TAG) is
-            // masked down to one; a primitive (a Number above all, whose
-            // low bits are no address) has no own properties to copy and is
-            // passed as null, which answers the empty object.
-            let obj_handle = {
-                let bits = blk.bitcast_double_to_i64(&obj_box);
-                let top16 = blk.lshr(I64, &bits, "48");
-                let masked_tag = blk.and(I64, &top16, "65533"); // 0xFFFD
-                let is_heap_ptr = blk.icmp_eq(I64, &masked_tag, "32765"); // 0x7FFD
-                let masked = blk.and(I64, &bits, POINTER_MASK_I64);
-                blk.select(crate::types::I1, &is_heap_ptr, I64, &masked, "0")
-            };
+            // The source is any value: a string has its characters to copy.
             let rest_ptr = blk.call(
                 I64,
                 "js_object_rest",
-                &[(I64, &obj_handle), (I64, &keys_arr)],
+                &[(DOUBLE, &obj_box), (I64, &keys_arr)],
             );
             let boxed = nanbox_pointer_inline(blk, &rest_ptr);
             rest_group.release(ctx);
@@ -530,7 +544,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             let arr_box = rooted_values[0].clone();
             let cmp_box = rooted_values[1].clone();
             let blk = ctx.block();
-            let arr_handle = unbox_to_i64(blk, &arr_box);
+            let arr_handle = unbox_cell_or_zero(blk, &arr_box);
             // #2796: validate the comparator (function | undefined) before
             // sorting — throws TypeError for any other value, returns 0
             // (default sort) for undefined.
@@ -544,11 +558,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                         perry_hir::analysis::NumericOrder::Ascending => "1",
                         perry_hir::analysis::NumericOrder::Descending => "-1",
                         perry_hir::analysis::NumericOrder::Keyed { descending, .. } => {
-                            if descending {
-                                "-1"
-                            } else {
-                                "1"
-                            }
+                            if descending { "-1" } else { "1" }
                         }
                     };
                     if key.is_some() {
@@ -613,7 +623,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 ctx.block()
                     .call(I64, "js_validate_array_callback", &[(DOUBLE, &cb_box)]);
             let arr_box = rooted_group.reread(ctx, 0)?;
-            let arr_handle = unbox_to_i64(ctx.block(), &arr_box);
+            let arr_handle = unbox_cell_or_zero(ctx.block(), &arr_box);
             let (has_init, init_use) = if initial.is_some() {
                 ("1", rooted_group.reread(ctx, 2)?)
             } else {
@@ -630,7 +640,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 &[
                     (I64, &arr_handle),
                     (I64, &cb_handle),
-                    (I32, &has_init),
+                    (I32, has_init),
                     (DOUBLE, &init_use),
                 ],
             );
@@ -732,10 +742,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     "SetAdd",
                     "collection_typed_value.set_add_i32",
                     &value_i32,
-                    "set",
-                    "int32_value_helper",
-                    "js_set_add_i32",
-                    "set_slot",
+                    TypedValueSelected {
+                        receiver_kind: "set",
+                        fact_suffix: "int32_value_helper",
+                        helper: "js_set_add_i32",
+                        slot_boundary: "set_slot",
+                    },
                 );
                 new_handle
             } else if use_u32_set {
@@ -756,10 +768,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     "SetAdd",
                     "collection_typed_value.set_add_u32",
                     &value_u32,
-                    "set",
-                    "uint32_value_helper",
-                    "js_set_add_u32",
-                    "set_slot",
+                    TypedValueSelected {
+                        receiver_kind: "set",
+                        fact_suffix: "uint32_value_helper",
+                        helper: "js_set_add_u32",
+                        slot_boundary: "set_slot",
+                    },
                 );
                 new_handle
             } else if use_f32_set {
@@ -780,10 +794,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     "SetAdd",
                     "collection_typed_value.set_add_f32",
                     &value_f32,
-                    "set",
-                    "float32_value_helper",
-                    "js_set_add_f32",
-                    "set_slot",
+                    TypedValueSelected {
+                        receiver_kind: "set",
+                        fact_suffix: "float32_value_helper",
+                        helper: "js_set_add_f32",
+                        slot_boundary: "set_slot",
+                    },
                 );
                 new_handle
             } else if use_boolean_set {
@@ -805,10 +821,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     "SetAdd",
                     "collection_typed_value.set_add_bool",
                     &value_i1,
-                    "set",
-                    "boolean_value_helper",
-                    "js_set_add_bool",
-                    "set_slot",
+                    TypedValueSelected {
+                        receiver_kind: "set",
+                        fact_suffix: "boolean_value_helper",
+                        helper: "js_set_add_bool",
+                        slot_boundary: "set_slot",
+                    },
                 );
                 new_handle
             } else if use_number_set {
@@ -832,12 +850,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     )?;
                     let new_handle = {
                         let blk = ctx.block();
-                        let new_handle = blk.call(
+
+                        blk.call(
                             I64,
                             "js_set_add_string",
                             &[(I64, &set_handle), (I64, &value_ref.value)],
-                        );
-                        new_handle
+                        )
                     };
                     record_collection_string_key_selected(
                         ctx,
@@ -852,10 +870,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                         "SetAdd",
                         "collection_typed_value.set_add_string",
                         &value_ref,
-                        "set",
-                        "string_value_helper",
-                        "js_set_add_string",
-                        "set_slot",
+                        TypedValueSelected {
+                            receiver_kind: "set",
+                            fact_suffix: "string_value_helper",
+                            helper: "js_set_add_string",
+                            slot_boundary: "set_slot",
+                        },
                     );
                     new_handle
                 } else {
@@ -875,10 +895,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                             "SetAdd",
                             "collection_typed_value.set_add_generic",
                             &v,
-                            "set",
-                            "int32_value_helper",
-                            "js_set_add",
-                            "value_expr_not_native_i32",
+                            TypedValueFallback {
+                                receiver_kind: "set",
+                                fact_suffix: "int32_value_helper",
+                                helper: "js_set_add",
+                                reason: "value_expr_not_native_i32",
+                            },
                         );
                     } else if receiver_u32_set {
                         record_collection_typed_value_fallback(
@@ -886,10 +908,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                             "SetAdd",
                             "collection_typed_value.set_add_generic",
                             &v,
-                            "set",
-                            "uint32_value_helper",
-                            "js_set_add",
-                            "value_expr_not_native_u32",
+                            TypedValueFallback {
+                                receiver_kind: "set",
+                                fact_suffix: "uint32_value_helper",
+                                helper: "js_set_add",
+                                reason: "value_expr_not_native_u32",
+                            },
                         );
                     } else if receiver_f32_set {
                         record_collection_typed_value_fallback(
@@ -897,10 +921,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                             "SetAdd",
                             "collection_typed_value.set_add_generic",
                             &v,
-                            "set",
-                            "float32_value_helper",
-                            "js_set_add",
-                            "value_expr_not_native_f32",
+                            TypedValueFallback {
+                                receiver_kind: "set",
+                                fact_suffix: "float32_value_helper",
+                                helper: "js_set_add",
+                                reason: "value_expr_not_native_f32",
+                            },
                         );
                     } else if receiver_boolean_set {
                         record_collection_typed_value_fallback(
@@ -908,10 +934,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                             "SetAdd",
                             "collection_typed_value.set_add_generic",
                             &v,
-                            "set",
-                            "boolean_value_helper",
-                            "js_set_add",
-                            "value_expr_not_native_i1",
+                            TypedValueFallback {
+                                receiver_kind: "set",
+                                fact_suffix: "boolean_value_helper",
+                                helper: "js_set_add",
+                                reason: "value_expr_not_native_i1",
+                            },
                         );
                     } else if receiver_number_set {
                         record_collection_number_key_fallback(
@@ -919,11 +947,13 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                             "SetAdd",
                             "collection_number_value.set_add_generic",
                             &v,
-                            "set",
-                            "number_value_helper",
-                            "js_set_add",
-                            "value_expr_not_numeric",
-                            "value",
+                            NumberKeyFallback {
+                                receiver_kind: "set",
+                                fact_suffix: "number_value_helper",
+                                helper: "js_set_add",
+                                reason: "value_expr_not_numeric",
+                                key_label: "value",
+                            },
                         );
                     } else {
                         record_collection_string_key_fallback(
@@ -1003,10 +1033,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                         "SetHas",
                         "collection_typed_value.set_has_i32",
                         &value_i32,
-                        "set",
-                        "int32_value_helper",
-                        "js_set_has_i32",
-                        "set_slot",
+                        TypedValueSelected {
+                            receiver_kind: "set",
+                            fact_suffix: "int32_value_helper",
+                            helper: "js_set_has_i32",
+                            slot_boundary: "set_slot",
+                        },
                     );
                     i32_v
                 } else if use_u32_set {
@@ -1026,10 +1058,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                         "SetHas",
                         "collection_typed_value.set_has_u32",
                         &value_u32,
-                        "set",
-                        "uint32_value_helper",
-                        "js_set_has_u32",
-                        "set_slot",
+                        TypedValueSelected {
+                            receiver_kind: "set",
+                            fact_suffix: "uint32_value_helper",
+                            helper: "js_set_has_u32",
+                            slot_boundary: "set_slot",
+                        },
                     );
                     i32_v
                 } else if use_f32_set {
@@ -1049,10 +1083,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                         "SetHas",
                         "collection_typed_value.set_has_f32",
                         &value_f32,
-                        "set",
-                        "float32_value_helper",
-                        "js_set_has_f32",
-                        "set_slot",
+                        TypedValueSelected {
+                            receiver_kind: "set",
+                            fact_suffix: "float32_value_helper",
+                            helper: "js_set_has_f32",
+                            slot_boundary: "set_slot",
+                        },
                     );
                     i32_v
                 } else if use_boolean_set {
@@ -1073,10 +1109,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                         "SetHas",
                         "collection_typed_value.set_has_bool",
                         &value_i1,
-                        "set",
-                        "boolean_value_helper",
-                        "js_set_has_bool",
-                        "set_slot",
+                        TypedValueSelected {
+                            receiver_kind: "set",
+                            fact_suffix: "boolean_value_helper",
+                            helper: "js_set_has_bool",
+                            slot_boundary: "set_slot",
+                        },
                     );
                     i32_v
                 } else if use_number_set {
@@ -1093,12 +1131,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                         let s_handle = reread_set_receiver(ctx, group, &s_handle_unrooted, "has")?;
                         let i32_v = {
                             let blk = ctx.block();
-                            let i32_v = blk.call(
+
+                            blk.call(
                                 I32,
                                 "js_set_has_string",
                                 &[(I64, &s_handle), (I64, &value_ref.value)],
-                            );
-                            i32_v
+                            )
                         };
                         record_collection_string_key_selected(
                             ctx,
@@ -1113,10 +1151,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                             "SetHas",
                             "collection_typed_value.set_has_string",
                             &value_ref,
-                            "set",
-                            "string_value_helper",
-                            "js_set_has_string",
-                            "set_slot",
+                            TypedValueSelected {
+                                receiver_kind: "set",
+                                fact_suffix: "string_value_helper",
+                                helper: "js_set_has_string",
+                                slot_boundary: "set_slot",
+                            },
                         );
                         i32_v
                     } else {
@@ -1132,10 +1172,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                                 "SetHas",
                                 "collection_typed_value.set_has_generic",
                                 &v_box,
-                                "set",
-                                "int32_value_helper",
-                                "js_set_has",
-                                "value_expr_not_native_i32",
+                                TypedValueFallback {
+                                    receiver_kind: "set",
+                                    fact_suffix: "int32_value_helper",
+                                    helper: "js_set_has",
+                                    reason: "value_expr_not_native_i32",
+                                },
                             );
                         } else if receiver_u32_set {
                             record_collection_typed_value_fallback(
@@ -1143,10 +1185,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                                 "SetHas",
                                 "collection_typed_value.set_has_generic",
                                 &v_box,
-                                "set",
-                                "uint32_value_helper",
-                                "js_set_has",
-                                "value_expr_not_native_u32",
+                                TypedValueFallback {
+                                    receiver_kind: "set",
+                                    fact_suffix: "uint32_value_helper",
+                                    helper: "js_set_has",
+                                    reason: "value_expr_not_native_u32",
+                                },
                             );
                         } else if receiver_f32_set {
                             record_collection_typed_value_fallback(
@@ -1154,10 +1198,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                                 "SetHas",
                                 "collection_typed_value.set_has_generic",
                                 &v_box,
-                                "set",
-                                "float32_value_helper",
-                                "js_set_has",
-                                "value_expr_not_native_f32",
+                                TypedValueFallback {
+                                    receiver_kind: "set",
+                                    fact_suffix: "float32_value_helper",
+                                    helper: "js_set_has",
+                                    reason: "value_expr_not_native_f32",
+                                },
                             );
                         } else if receiver_boolean_set {
                             record_collection_typed_value_fallback(
@@ -1165,10 +1211,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                                 "SetHas",
                                 "collection_typed_value.set_has_generic",
                                 &v_box,
-                                "set",
-                                "boolean_value_helper",
-                                "js_set_has",
-                                "value_expr_not_native_i1",
+                                TypedValueFallback {
+                                    receiver_kind: "set",
+                                    fact_suffix: "boolean_value_helper",
+                                    helper: "js_set_has",
+                                    reason: "value_expr_not_native_i1",
+                                },
                             );
                         } else if receiver_number_set {
                             record_collection_number_key_fallback(
@@ -1176,11 +1224,13 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                                 "SetHas",
                                 "collection_number_value.set_has_generic",
                                 &v_box,
-                                "set",
-                                "number_value_helper",
-                                "js_set_has",
-                                "value_expr_not_numeric",
-                                "value",
+                                NumberKeyFallback {
+                                    receiver_kind: "set",
+                                    fact_suffix: "number_value_helper",
+                                    helper: "js_set_has",
+                                    reason: "value_expr_not_numeric",
+                                    key_label: "value",
+                                },
                             );
                         } else {
                             record_collection_string_key_fallback(
@@ -1256,10 +1306,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                         "SetDelete",
                         "collection_typed_value.set_delete_i32",
                         &value_i32,
-                        "set",
-                        "int32_value_helper",
-                        "js_set_delete_i32",
-                        "set_slot",
+                        TypedValueSelected {
+                            receiver_kind: "set",
+                            fact_suffix: "int32_value_helper",
+                            helper: "js_set_delete_i32",
+                            slot_boundary: "set_slot",
+                        },
                     );
                     i32_v
                 } else if use_u32_set {
@@ -1279,10 +1331,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                         "SetDelete",
                         "collection_typed_value.set_delete_u32",
                         &value_u32,
-                        "set",
-                        "uint32_value_helper",
-                        "js_set_delete_u32",
-                        "set_slot",
+                        TypedValueSelected {
+                            receiver_kind: "set",
+                            fact_suffix: "uint32_value_helper",
+                            helper: "js_set_delete_u32",
+                            slot_boundary: "set_slot",
+                        },
                     );
                     i32_v
                 } else if use_f32_set {
@@ -1302,10 +1356,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                         "SetDelete",
                         "collection_typed_value.set_delete_f32",
                         &value_f32,
-                        "set",
-                        "float32_value_helper",
-                        "js_set_delete_f32",
-                        "set_slot",
+                        TypedValueSelected {
+                            receiver_kind: "set",
+                            fact_suffix: "float32_value_helper",
+                            helper: "js_set_delete_f32",
+                            slot_boundary: "set_slot",
+                        },
                     );
                     i32_v
                 } else if use_boolean_set {
@@ -1326,10 +1382,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                         "SetDelete",
                         "collection_typed_value.set_delete_bool",
                         &value_i1,
-                        "set",
-                        "boolean_value_helper",
-                        "js_set_delete_bool",
-                        "set_slot",
+                        TypedValueSelected {
+                            receiver_kind: "set",
+                            fact_suffix: "boolean_value_helper",
+                            helper: "js_set_delete_bool",
+                            slot_boundary: "set_slot",
+                        },
                     );
                     i32_v
                 } else if use_number_set {
@@ -1347,12 +1405,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                             reread_set_receiver(ctx, group, &s_handle_unrooted, "delete")?;
                         let i32_v = {
                             let blk = ctx.block();
-                            let i32_v = blk.call(
+
+                            blk.call(
                                 I32,
                                 "js_set_delete_string",
                                 &[(I64, &s_handle), (I64, &value_ref.value)],
-                            );
-                            i32_v
+                            )
                         };
                         record_collection_string_key_selected(
                             ctx,
@@ -1367,10 +1425,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                             "SetDelete",
                             "collection_typed_value.set_delete_string",
                             &value_ref,
-                            "set",
-                            "string_value_helper",
-                            "js_set_delete_string",
-                            "set_slot",
+                            TypedValueSelected {
+                                receiver_kind: "set",
+                                fact_suffix: "string_value_helper",
+                                helper: "js_set_delete_string",
+                                slot_boundary: "set_slot",
+                            },
                         );
                         i32_v
                     } else {
@@ -1387,10 +1447,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                                 "SetDelete",
                                 "collection_typed_value.set_delete_generic",
                                 &v_box,
-                                "set",
-                                "int32_value_helper",
-                                "js_set_delete",
-                                "value_expr_not_native_i32",
+                                TypedValueFallback {
+                                    receiver_kind: "set",
+                                    fact_suffix: "int32_value_helper",
+                                    helper: "js_set_delete",
+                                    reason: "value_expr_not_native_i32",
+                                },
                             );
                         } else if receiver_u32_set {
                             record_collection_typed_value_fallback(
@@ -1398,10 +1460,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                                 "SetDelete",
                                 "collection_typed_value.set_delete_generic",
                                 &v_box,
-                                "set",
-                                "uint32_value_helper",
-                                "js_set_delete",
-                                "value_expr_not_native_u32",
+                                TypedValueFallback {
+                                    receiver_kind: "set",
+                                    fact_suffix: "uint32_value_helper",
+                                    helper: "js_set_delete",
+                                    reason: "value_expr_not_native_u32",
+                                },
                             );
                         } else if receiver_f32_set {
                             record_collection_typed_value_fallback(
@@ -1409,10 +1473,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                                 "SetDelete",
                                 "collection_typed_value.set_delete_generic",
                                 &v_box,
-                                "set",
-                                "float32_value_helper",
-                                "js_set_delete",
-                                "value_expr_not_native_f32",
+                                TypedValueFallback {
+                                    receiver_kind: "set",
+                                    fact_suffix: "float32_value_helper",
+                                    helper: "js_set_delete",
+                                    reason: "value_expr_not_native_f32",
+                                },
                             );
                         } else if receiver_boolean_set {
                             record_collection_typed_value_fallback(
@@ -1420,10 +1486,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                                 "SetDelete",
                                 "collection_typed_value.set_delete_generic",
                                 &v_box,
-                                "set",
-                                "boolean_value_helper",
-                                "js_set_delete",
-                                "value_expr_not_native_i1",
+                                TypedValueFallback {
+                                    receiver_kind: "set",
+                                    fact_suffix: "boolean_value_helper",
+                                    helper: "js_set_delete",
+                                    reason: "value_expr_not_native_i1",
+                                },
                             );
                         } else if receiver_number_set {
                             record_collection_number_key_fallback(
@@ -1431,11 +1499,13 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                                 "SetDelete",
                                 "collection_number_value.set_delete_generic",
                                 &v_box,
-                                "set",
-                                "number_value_helper",
-                                "js_set_delete",
-                                "value_expr_not_numeric",
-                                "value",
+                                NumberKeyFallback {
+                                    receiver_kind: "set",
+                                    fact_suffix: "number_value_helper",
+                                    helper: "js_set_delete",
+                                    reason: "value_expr_not_numeric",
+                                    key_label: "value",
+                                },
                             );
                         } else {
                             record_collection_string_key_fallback(

@@ -19,7 +19,7 @@
 //! `strip_dedup.rs` also uses `find_library`, `find_llvm_tool`, and
 //! `find_stdlib_library` via `super::`.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -29,8 +29,8 @@ use std::process::Command;
 #[cfg(target_os = "windows")]
 use super::is_native_windows_target;
 use super::{
-    android_target, is_android_target, is_windows_target, rust_target_triple, windows_target_arch,
-    WindowsTargetArch,
+    WindowsTargetArch, android_target, is_android_target, is_windows_target, rust_target_triple,
+    windows_target_arch,
 };
 
 /// The host's Rust target triple: the target this compiler was built for
@@ -201,12 +201,12 @@ pub(super) fn find_llvm_tool(tool_name: &str) -> Option<PathBuf> {
     } else {
         "which"
     };
-    if let Ok(output) = Command::new(which_cmd).arg(tool_name).output() {
-        if output.status.success() {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !path.is_empty() {
-                return Some(PathBuf::from(path.lines().next().unwrap_or(&path)));
-            }
+    if let Ok(output) = Command::new(which_cmd).arg(tool_name).output()
+        && output.status.success()
+    {
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !path.is_empty() {
+            return Some(PathBuf::from(path.lines().next().unwrap_or(&path)));
         }
     }
 
@@ -320,35 +320,34 @@ pub(super) fn find_msvc_link_exe(target: Option<&str>) -> Option<PathBuf> {
         PathBuf::from(r"C:\Program Files\Microsoft Visual Studio\Installer\vswhere.exe"),
     ];
     for vswhere in &vswhere_paths {
-        if vswhere.exists() {
-            if let Ok(output) = Command::new(vswhere)
+        if vswhere.exists()
+            && let Ok(output) = Command::new(vswhere)
                 .args(msvc_vswhere_installation_path_args(target_arch))
                 .output()
-            {
-                let install_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !install_path.is_empty() {
-                    // Prefer a linker native to the host, but allow the other
-                    // host binary because Windows can run x64 tools on ARM64.
-                    let msvc_dir = PathBuf::from(&install_path).join(r"VC\Tools\MSVC");
-                    if let Ok(entries) = std::fs::read_dir(&msvc_dir) {
-                        let mut versions: Vec<_> = entries.filter_map(|e| e.ok()).collect();
-                        versions.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
-                        let host_dirs = if cfg!(target_arch = "aarch64") {
-                            ["Hostarm64", "Hostx64"]
-                        } else {
-                            ["Hostx64", "Hostarm64"]
-                        };
-                        for entry in versions {
-                            for host_dir in host_dirs {
-                                let link = entry
-                                    .path()
-                                    .join("bin")
-                                    .join(host_dir)
-                                    .join(target_arch.msvc_dir())
-                                    .join("link.exe");
-                                if link.exists() {
-                                    return Some(link);
-                                }
+        {
+            let install_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !install_path.is_empty() {
+                // Prefer a linker native to the host, but allow the other
+                // host binary because Windows can run x64 tools on ARM64.
+                let msvc_dir = PathBuf::from(&install_path).join(r"VC\Tools\MSVC");
+                if let Ok(entries) = std::fs::read_dir(&msvc_dir) {
+                    let mut versions: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+                    versions.sort_by_key(|entry| std::cmp::Reverse(entry.file_name()));
+                    let host_dirs = if cfg!(target_arch = "aarch64") {
+                        ["Hostarm64", "Hostx64"]
+                    } else {
+                        ["Hostx64", "Hostarm64"]
+                    };
+                    for entry in versions {
+                        for host_dir in host_dirs {
+                            let link = entry
+                                .path()
+                                .join("bin")
+                                .join(host_dir)
+                                .join(target_arch.msvc_dir())
+                                .join("link.exe");
+                            if link.exists() {
+                                return Some(link);
                             }
                         }
                     }
@@ -386,14 +385,14 @@ pub(super) fn find_lld_link() -> Option<PathBuf> {
         return Some(standalone);
     }
     // PATH fallback.
-    if let Ok(output) = Command::new("where").arg("lld-link").output() {
-        if output.status.success() {
-            let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if let Some(first) = s.lines().next() {
-                let p = PathBuf::from(first);
-                if p.exists() {
-                    return Some(p);
-                }
+    if let Ok(output) = Command::new("where").arg("lld-link").output()
+        && output.status.success()
+    {
+        let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if let Some(first) = s.lines().next() {
+            let p = PathBuf::from(first);
+            if p.exists() {
+                return Some(p);
             }
         }
     }
@@ -413,14 +412,14 @@ pub(super) fn find_msvc_lib_exe() -> Option<PathBuf> {
             return Some(lib);
         }
     }
-    if let Ok(output) = Command::new("where").arg("lib.exe").output() {
-        if output.status.success() {
-            let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if let Some(first) = s.lines().next() {
-                let p = PathBuf::from(first.trim());
-                if p.exists() {
-                    return Some(p);
-                }
+    if let Ok(output) = Command::new("where").arg("lib.exe").output()
+        && output.status.success()
+    {
+        let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if let Some(first) = s.lines().next() {
+            let p = PathBuf::from(first.trim());
+            if p.exists() {
+                return Some(p);
             }
         }
     }
@@ -510,18 +509,14 @@ pub(super) fn find_perry_windows_sdk() -> Option<PathBuf> {
         .ok()
         .map(PathBuf::from);
     let default = dirs::data_local_dir().map(|p| p.join("perry").join("windows-sdk"));
-    for candidate in [explicit, default].into_iter().flatten() {
+    [explicit, default].into_iter().flatten().find(|candidate| {
         // Sanity-check: xwin splat populates crt/lib/x86_64 (or crt/lib/x64 with
         // --preserve-ms-arch-notation). If neither exists, the directory isn't a
         // completed xwin output — skip it.
-        if ["x86_64", "x64", "aarch64", "arm64"]
+        ["x86_64", "x64", "aarch64", "arm64"]
             .iter()
             .any(|arch| candidate.join("crt").join("lib").join(arch).exists())
-        {
-            return Some(candidate);
-        }
-    }
-    None
+    })
 }
 
 /// Returns the `/SUBSYSTEM:…` flag for MSVC `link.exe` / `lld-link`.
@@ -665,7 +660,7 @@ pub(super) fn find_msvc_lib_paths(target: Option<&str>) -> Option<String> {
                     let msvc_dir = PathBuf::from(&install_path).join(r"VC\Tools\MSVC");
                     if let Ok(entries) = std::fs::read_dir(&msvc_dir) {
                         let mut versions: Vec<_> = entries.filter_map(|e| e.ok()).collect();
-                        versions.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+                        versions.sort_by_key(|entry| std::cmp::Reverse(entry.file_name()));
                         if let Some(entry) = versions.first() {
                             let lib_path = entry.path().join("lib").join(target_arch.msvc_dir());
                             if lib_path.exists() {
@@ -710,7 +705,7 @@ pub(super) fn find_msvc_lib_paths(target: Option<&str>) -> Option<String> {
     for sdk_root in &sdk_roots {
         if let Ok(entries) = std::fs::read_dir(sdk_root) {
             let mut versions: Vec<_> = entries.filter_map(|e| e.ok()).collect();
-            versions.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+            versions.sort_by_key(|entry| std::cmp::Reverse(entry.file_name()));
             if let Some(entry) = versions.first() {
                 let um_path = entry.path().join("um").join(target_arch.msvc_dir());
                 let ucrt_path = entry.path().join("ucrt").join(target_arch.msvc_dir());
@@ -795,14 +790,6 @@ fn read_registry_kits_root_10() -> Option<PathBuf> {
             }
         }
     }
-    None
-}
-
-// #854: cfg-symmetric stub — the Windows build calls this (line ~482); the
-// non-Windows build keeps the same signature so callers compile cross-platform.
-#[allow(dead_code)]
-#[cfg(not(target_os = "windows"))]
-fn read_registry_kits_root_10() -> Option<PathBuf> {
     None
 }
 
@@ -1127,6 +1114,14 @@ fn push_executable_relative_host_candidates(
     }
 }
 
+/// Goes after the executable's own directory: a compiler built with one profile
+/// must not link what an earlier build with the other one left in the checkout.
+fn push_development_candidates(candidates: &mut Vec<PathBuf>, name: &str) {
+    for profile in ["perry-dev", "debug"] {
+        candidates.push(PathBuf::from(format!("target/{profile}/{name}")));
+    }
+}
+
 /// The resolved binary, then the invoked path when that is a symlink to it:
 /// `current_exe()` on macOS returns the link, and the archives ship beside
 /// the real binary. Resolved first so a link's directory holding another
@@ -1151,7 +1146,7 @@ pub(super) fn package_kind_for(
     name: &str,
     triple: &str,
 ) -> Option<super::target_packages::PackageKind> {
-    use super::target_packages::{PackageKind, HOST_TRIPLE};
+    use super::target_packages::{HOST_TRIPLE, PackageKind};
     let stem = name
         .strip_suffix(".a")
         .or_else(|| name.strip_suffix(".lib"))
@@ -1182,7 +1177,7 @@ fn push_package_candidates(
     exe: Option<&Path>,
     home: Option<&Path>,
 ) {
-    use super::target_packages::{discover, PerryIdentity};
+    use super::target_packages::{PerryIdentity, discover};
     let Some(kind) = package_kind_for(name, triple) else {
         return;
     };
@@ -1231,7 +1226,7 @@ pub(super) fn locate_or_fetch_from(
         &str,
     ) -> Option<crate::commands::target::PackageFetch>,
 ) -> Result<LocatedLibrary, Missed> {
-    use super::target_packages::{discover, PerryIdentity, HOST_TRIPLE};
+    use super::target_packages::{HOST_TRIPLE, PerryIdentity, discover};
     use crate::commands::target::PackageFetch;
     let searched = match locate_among(
         collect_library_candidates_from(name, target, exe, home),
@@ -1293,23 +1288,38 @@ pub(super) fn collect_library_candidates_from(
     exe: Option<&Path>,
     home: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
+    collect_library_candidates_with(name, target, exe, home, &override_dirs())
+}
 
-    // Env-var overrides: users can point at an out-of-tree build dir (e.g. when
-    // the perry binary is copied to /usr/local/bin but the source tree lives
-    // elsewhere). Checked first so an explicit override always wins.
-    for env_var in ["PERRY_RUNTIME_DIR", "PERRY_LIB_DIR"] {
-        if let Ok(dir) = std::env::var(env_var) {
-            if !dir.is_empty() {
-                candidates.push(PathBuf::from(&dir).join(name));
-            }
-        }
-    }
+/// The directories the environment names. Users can point at an out-of-tree
+/// build dir (e.g. when the perry binary is copied to /usr/local/bin but the
+/// source tree lives elsewhere).
+fn override_dirs() -> Vec<PathBuf> {
+    ["PERRY_RUNTIME_DIR", "PERRY_LIB_DIR"]
+        .into_iter()
+        .filter_map(|env_var| std::env::var(env_var).ok())
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// [`collect_library_candidates_from`] with the override directories injected.
+/// They are checked first so an explicit override always wins, and the
+/// directory of the running perry comes next.
+fn collect_library_candidates_with(
+    name: &str,
+    target: Option<&str>,
+    exe: Option<&Path>,
+    home: Option<&Path>,
+    overrides: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = overrides.iter().map(|dir| dir.join(name)).collect();
 
     // For cross-compilation targets, ONLY search target-specific directories
     // to avoid linking host-platform libraries into the wrong target
     if let Some(triple) = rust_target_triple(target) {
         candidates.push(PathBuf::from(format!("target/{}/release/{}", triple, name)));
+        candidates.push(PathBuf::from(format!("target/{triple}/perry-dev/{name}")));
         candidates.push(PathBuf::from(format!("target/{}/debug/{}", triple, name)));
         // When targeting the host platform (e.g. --target windows on Windows),
         // also check the default target/release/ directory since native builds
@@ -1317,13 +1327,11 @@ pub(super) fn collect_library_candidates_from(
         #[cfg(target_os = "windows")]
         if is_native_windows_target(target) {
             candidates.push(PathBuf::from(format!("target/release/{}", name)));
-            candidates.push(PathBuf::from(format!("target/debug/{}", name)));
             candidates.extend(winget_lib_candidates(name));
         }
         #[cfg(target_os = "linux")]
         if is_native_linux_target(target) {
             candidates.push(PathBuf::from(format!("target/release/{}", name)));
-            candidates.push(PathBuf::from(format!("target/debug/{}", name)));
         }
         // #6716: `--target macos` on a macOS host is host-native, not a
         // cross-compile — `cargo build --release -p perry-ui-macos` (the
@@ -1335,7 +1343,6 @@ pub(super) fn collect_library_candidates_from(
         #[cfg(target_os = "macos")]
         if matches!(target, Some("macos")) {
             candidates.push(PathBuf::from(format!("target/release/{}", name)));
-            candidates.push(PathBuf::from(format!("target/debug/{}", name)));
         }
         // Also check directories relative to the perry executable.
         for exe in &executable_paths(exe) {
@@ -1360,6 +1367,7 @@ pub(super) fn collect_library_candidates_from(
                 // `target/aarch64-apple-ios-sim/release/`.
                 if let Some(target_dir) = dir.parent() {
                     candidates.push(target_dir.join(triple).join("release").join(name));
+                    candidates.push(target_dir.join(triple).join("perry-dev").join(name));
                     candidates.push(target_dir.join(triple).join("debug").join(name));
                 }
                 // When cargo install'd, check the original source tree's target dir
@@ -1422,14 +1430,17 @@ pub(super) fn collect_library_candidates_from(
                 }
             }
         }
+        if candidates.contains(&PathBuf::from(format!("target/release/{name}"))) {
+            push_development_candidates(&mut candidates, name);
+        }
         push_package_candidates(&mut candidates, name, triple, exe, home);
     } else {
         // Host build: search host directories
         candidates.push(PathBuf::from(format!("target/release/{}", name)));
-        candidates.push(PathBuf::from(format!("target/debug/{}", name)));
         for exe in &executable_paths(exe) {
             push_executable_relative_host_candidates(&mut candidates, exe, name);
         }
+        push_development_candidates(&mut candidates, name);
         // When cargo install'd, check the original source tree's target dir
         let source_target = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/release")
@@ -1448,6 +1459,22 @@ pub(super) fn collect_library_candidates_from(
         );
     }
 
+    // A `target/release` under the cwd may be another build's, so the archive
+    // beside the running perry goes before it. That one is built for the
+    // host: a cross target keeps its order.
+    let host = rust_target_triple(target)
+        .is_none_or(|triple| triple == super::target_packages::HOST_TRIPLE);
+    let own = executable_paths(exe)
+        .first()
+        .filter(|_| host)
+        .map(|exe| exe.with_file_name(name));
+    let searched = &mut candidates[overrides.len()..];
+    if let Some(at) = searched
+        .iter()
+        .position(|candidate| Some(candidate) == own.as_ref())
+    {
+        searched[..=at].rotate_right(1);
+    }
     candidates
 }
 
@@ -1457,7 +1484,7 @@ fn instrumented_hint() -> &'static str {
     if super::optimized_libs::instrumented_variant_requested() {
         "\n- This compile sets a GC/diagnostic instrument knob (or PERRY_GC_TRACE / \
          PERRY_CHECK_CONTRACTS), so it links the instrumented archives. Build them with \
-         scripts/build_instr_runtime.sh <target-triple> from the perry workspace, or unset \
+         scripts/build/instr_runtime.sh <target-triple> from the perry workspace, or unset \
          the knob to link the default (instrument-free) archives."
     } else {
         ""
@@ -1510,8 +1537,8 @@ pub(super) fn locate_runtime_library(target: Option<&str>) -> Result<LocatedLibr
                 );
             }
         }
-        let extra = if target.is_some() {
-            format!(" (for target {:?})", target.unwrap())
+        let extra = if let Some(target) = target {
+            format!(" (for target {:?})", target)
         } else {
             String::new()
         };
@@ -1535,16 +1562,50 @@ pub(super) fn locate_runtime_library(target: Option<&str>) -> Result<LocatedLibr
     })
 }
 
+/// The stdlib of the build that made the archive at `runtime`: beside it, in
+/// the same variant (`_instr`, `_ios_sim`, ...).
+fn stdlib_beside(runtime: &Path) -> PathBuf {
+    let name = runtime
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    runtime.with_file_name(name.replace("perry_runtime", "perry_stdlib"))
+}
+
+/// Where the stdlib for the runtime at `runtime` may be: beside it only. The
+/// stdlib holds its own copy of the runtime, so one from another directory
+/// would mix two builds. A runtime from an override directory may take it
+/// from the other one: the environment then names both places.
+fn stdlib_candidates(runtime: &Path, overrides: &[PathBuf]) -> Vec<PathBuf> {
+    let beside = stdlib_beside(runtime);
+    let mut candidates = vec![beside.clone()];
+    if let Some(name) = beside.file_name()
+        && overrides
+            .iter()
+            .any(|dir| Some(dir.as_path()) == runtime.parent())
+    {
+        candidates.extend(
+            overrides
+                .iter()
+                .map(|dir| dir.join(name))
+                .filter(|other| *other != beside),
+        );
+    }
+    candidates
+}
+
 /// Find the stdlib library for linking (optional - only needed for native modules)
 pub(super) fn find_stdlib_library(target: Option<&str>) -> Option<PathBuf> {
     locate_stdlib_library(target).map(|l| l.link)
 }
 
 /// [`find_stdlib_library`], keeping the candidate path (sidecar lookup).
+/// Follows the runtime ([`stdlib_candidates`]), whose lookup also fetches the
+/// package that holds both and reports a refused fetch.
 pub(super) fn locate_stdlib_library(target: Option<&str>) -> Option<LocatedLibrary> {
-    // A refused fetch is the runtime lookup's to report: every cross link
-    // needs the runtime from the same package, and a stdlib is optional.
-    locate_or_fetch(&stdlib_archive_name(target), target).ok()
+    let runtime = locate_runtime_library(target).ok()?;
+    let candidates = stdlib_candidates(&runtime.candidate, &override_dirs());
+    locate_among(candidates, &stdlib_archive_name(target), target).ok()
 }
 
 fn stdlib_archive_name(target: Option<&str>) -> String {
@@ -1559,26 +1620,8 @@ fn default_stdlib_name(target: Option<&str>) -> &'static str {
     }
 }
 
-/// The error for a program that needs the stdlib when a cross link found no
-/// archive for its target. The Android and HarmonyOS linkers only warn about
-/// the symbols it would define, so the link must not run without it.
-pub(super) fn check_missing_stdlib(target: Option<&str>) -> Result<()> {
-    let Some(triple) =
-        rust_target_triple(target).filter(|t| *t != super::target_packages::HOST_TRIPLE)
-    else {
-        return Ok(());
-    };
-    let name = stdlib_archive_name(target);
-    Err(anyhow!(
-        "this program links `{name}`, which was not found for target `{}` ({triple}).\n\
-         Searched:\n{}\n\
-         Build it:\n  {}{}",
-        target.unwrap_or_default(),
-        searched_report(&collect_library_candidates(&name, target)),
-        super::target_packages::source_build_commands(default_stdlib_name(target), Some(triple)),
-        instrumented_hint(),
-    ))
-}
+mod missing_stdlib;
+pub(super) use missing_stdlib::report_missing_stdlib;
 
 /// An archive only some programs link (`program` says which: a perry/ui or
 /// a WebAssembly program), fetching the package that carries it on a miss
@@ -1593,7 +1636,7 @@ fn locate_optional_archive(name: &str, target: Option<&str>, program: &str) -> O
             ..
         }) => {
             eprintln!("error: {program} links `{name}`; {message}");
-            std::process::exit(1);
+            crate::compile_line::exit(1);
         }
         Err(Missed { refused: None, .. }) => None,
     }
@@ -1686,10 +1729,10 @@ pub(super) fn find_harmonyos_sdk() -> Option<PathBuf> {
         None
     }
 
-    if let Ok(env_path) = std::env::var("OHOS_SDK_HOME") {
-        if let Some(sdk) = normalize(PathBuf::from(env_path)) {
-            return Some(sdk);
-        }
+    if let Ok(env_path) = std::env::var("OHOS_SDK_HOME")
+        && let Some(sdk) = normalize(PathBuf::from(env_path))
+    {
+        return Some(sdk);
     }
 
     let home = std::env::var("HOME").ok().map(PathBuf::from);
@@ -1907,6 +1950,9 @@ mod linux_host_candidate_tests;
 
 #[cfg(all(test, unix))]
 mod symlinked_exe_candidate_tests;
+
+#[cfg(test)]
+mod own_build_tests;
 
 #[cfg(all(test, target_os = "windows"))]
 mod windows_toolchain_tests;

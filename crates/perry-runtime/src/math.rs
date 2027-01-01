@@ -63,13 +63,6 @@ pub extern "C" fn js_math_pow(base: f64, exp: f64) -> f64 {
     perry_math::js_pow(base, exp)
 }
 
-/// Floating-point modulo using the C library's fmod
-/// This is often faster than the inline computation a - trunc(a/b) * b
-#[unsafe(no_mangle)]
-pub extern "C" fn js_math_fmod(a: f64, b: f64) -> f64 {
-    a % b // Rust's % operator maps to libm fmod
-}
-
 /// Math.log(x) -> number (natural logarithm)
 #[unsafe(no_mangle)]
 pub extern "C" fn js_math_log(x: f64) -> f64 {
@@ -316,70 +309,106 @@ pub extern "C" fn js_math_random() -> f64 {
     }
 }
 
-/// Math.min(...array) -> number — find minimum value in an array
+/// `Math.min(...value)` when `is_min` is not 0, else `Math.max(...value)`.
 #[unsafe(no_mangle)]
-pub extern "C" fn js_math_min_array(arr_ptr: i64) -> f64 {
-    if arr_ptr == 0 {
-        return f64::INFINITY;
+pub extern "C" fn js_math_minmax_spread(value: f64, is_min: i32) -> f64 {
+    let is_min = is_min != 0;
+    if let Some(arr) = crate::array::dense_spread_source(value) {
+        let mut acc = MinMax::new(is_min);
+        // SAFETY: nothing ran since `arr` was answered, and `add` only compares.
+        let (done, len) = unsafe {
+            (
+                crate::array::number_prefix_resolved(arr, |n| acc.add(n)),
+                (*arr).length,
+            )
+        };
+        if done == len {
+            return acc.finish();
+        }
+        return math_minmax_from(acc, arr, done, len);
     }
-    let arr = arr_ptr as *const crate::ArrayHeader;
-    let len = crate::array::js_array_length(arr) as usize;
-    if len == 0 {
-        return f64::INFINITY;
-    }
-    // Spec (sec-math.min) step 2: ToNumber EVERY arg first (observable via
-    // valueOf), then reduce. A NaN must not short-circuit before later args are
-    // coerced (test262 min/Math.min_each-element-coerced).
-    let mut result = f64::INFINITY;
-    let mut saw_nan = false;
-    for i in 0..len {
-        let num = crate::builtins::js_number_coerce(crate::array::js_array_get_f64(arr, i as u32));
-        if num.is_nan() {
-            saw_nan = true;
-        } else if num < result || (num == 0.0 && result == 0.0 && num.is_sign_negative()) {
-            // ECMAScript Math.min treats -0 as smaller than +0; IEEE `<` treats
-            // them as equal, so add an explicit sign-of-zero tiebreaker.
-            result = num;
+    let list = crate::object::js_array_like_to_array(value);
+    math_minmax_array(list as i64, is_min)
+}
+
+/// The running result of `Math.min` / `Math.max` (sec-math.min step 4). NaN
+/// wins, but only at the end: every argument is converted first, observably
+/// (test262 min/Math.min_each-element-coerced).
+struct MinMax {
+    is_min: bool,
+    result: f64,
+    saw_nan: bool,
+}
+
+impl MinMax {
+    #[inline(always)]
+    fn new(is_min: bool) -> Self {
+        let result = if is_min {
+            f64::INFINITY
+        } else {
+            f64::NEG_INFINITY
+        };
+        Self {
+            is_min,
+            result,
+            saw_nan: false,
         }
     }
-    if saw_nan {
-        f64::NAN
-    } else {
-        result
+
+    /// -0 is smaller than +0 here; IEEE `<` and `>` treat them as equal.
+    #[inline(always)]
+    fn add(&mut self, num: f64) {
+        let result = self.result;
+        if num.is_nan() {
+            self.saw_nan = true;
+        } else if self.is_min {
+            if num < result || (num == 0.0 && result == 0.0 && num.is_sign_negative()) {
+                self.result = num;
+            }
+        } else if num > result || (num == 0.0 && result == 0.0 && num.is_sign_positive()) {
+            self.result = num;
+        }
+    }
+
+    #[inline(always)]
+    fn finish(self) -> f64 {
+        if self.saw_nan { f64::NAN } else { self.result }
     }
 }
 
-/// Math.max(...array) -> number — find maximum value in an array
-#[unsafe(no_mangle)]
-pub extern "C" fn js_math_max_array(arr_ptr: i64) -> f64 {
+/// `Math.min` / `Math.max` over the elements of an array a spread passes.
+fn math_minmax_array(arr_ptr: i64, is_min: bool) -> f64 {
+    let mut acc = MinMax::new(is_min);
     if arr_ptr == 0 {
-        return f64::NEG_INFINITY;
+        return acc.finish();
     }
     let arr = arr_ptr as *const crate::ArrayHeader;
-    let len = crate::array::js_array_length(arr) as usize;
-    if len == 0 {
-        return f64::NEG_INFINITY;
+    let len = crate::array::js_array_length(arr);
+    let done = crate::array::dense_number_prefix(arr, |n| acc.add(n));
+    if done == len {
+        return acc.finish();
     }
-    // Spec (sec-math.max) step 2: ToNumber EVERY arg first (observable via
-    // valueOf), then reduce — a NaN must not short-circuit before later args
-    // are coerced (test262 max/Math.max_each-element-coerced).
-    let mut result = f64::NEG_INFINITY;
-    let mut saw_nan = false;
-    for i in 0..len {
-        let num = crate::builtins::js_number_coerce(crate::array::js_array_get_f64(arr, i as u32));
-        if num.is_nan() {
-            saw_nan = true;
-        } else if num > result || (num == 0.0 && result == 0.0 && num.is_sign_positive()) {
-            // ECMAScript Math.max treats +0 as greater than -0; IEEE `>` treats
-            // them as equal, so add an explicit sign-of-zero tiebreaker.
-            result = num;
-        }
+    math_minmax_from(acc, arr, done, len)
+}
+
+/// Goes on from `acc`, the result over the first `done` of the `len` elements
+/// of `arr`, which were Numbers. The elements are the arguments: all are read
+/// before the first is converted. A `valueOf` can collect and can change the
+/// array, so the rest is listed first, in roots.
+fn math_minmax_from(mut acc: MinMax, arr: *const crate::ArrayHeader, done: u32, len: u32) -> f64 {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let source = scope.root_raw_const_ptr(arr);
+    let values: crate::gc::RootedSlice<'_> = (done..len)
+        .map(|i| {
+            scope.root_nanbox_f64(source.with_const_ptr::<crate::ArrayHeader, _>(|arr| {
+                crate::array::js_array_get_f64(arr, i)
+            }))
+        })
+        .collect();
+    for value in &values {
+        acc.add(crate::builtins::js_number_coerce(value.get_nanbox_f64()));
     }
-    if saw_nan {
-        f64::NAN
-    } else {
-        result
-    }
+    acc.finish()
 }
 
 /// ToNumber over `n` already-evaluated arguments, in order, then the spec
@@ -390,13 +419,9 @@ pub extern "C" fn js_math_max_array(arr_ptr: i64) -> f64 {
 #[inline(never)]
 unsafe fn math_minmax_n(args: *const f64, n: u32, is_min: bool) -> f64 {
     use crate::gc::{js_gc_temp_root_get, js_gc_temp_root_push, js_gc_temp_root_truncate};
-    let mut result = if is_min {
-        f64::INFINITY
-    } else {
-        f64::NEG_INFINITY
-    };
+    let mut acc = MinMax::new(is_min);
     if n == 0 {
-        return result;
+        return acc.finish();
     }
     let mut base = 0;
     for i in 0..n as usize {
@@ -405,25 +430,13 @@ unsafe fn math_minmax_n(args: *const f64, n: u32, is_min: bool) -> f64 {
             base = idx;
         }
     }
-    let mut saw_nan = false;
     for i in 0..n {
-        let num = crate::builtins::js_number_coerce(f64::from_bits(js_gc_temp_root_get(base + i)));
-        if num.is_nan() {
-            saw_nan = true;
-        } else if is_min {
-            if num < result || (num == 0.0 && result == 0.0 && num.is_sign_negative()) {
-                result = num;
-            }
-        } else if num > result || (num == 0.0 && result == 0.0 && num.is_sign_positive()) {
-            result = num;
-        }
+        acc.add(crate::builtins::js_number_coerce(f64::from_bits(
+            js_gc_temp_root_get(base + i),
+        )));
     }
     js_gc_temp_root_truncate(base);
-    if saw_nan {
-        f64::NAN
-    } else {
-        result
-    }
+    acc.finish()
 }
 
 /// `Math.min(a1..an)` over `n` NaN-boxed values at `args` (see [`math_minmax_n`]).

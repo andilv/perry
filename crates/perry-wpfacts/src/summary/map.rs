@@ -41,6 +41,17 @@ pub fn map_cons(
             region: n(region),
         },
         ProtoKey { key, dst } => ProtoKey { key, dst: n(dst) },
+        JsonOwn {
+            t,
+            reason,
+            region,
+            reads,
+        } => JsonOwn {
+            t,
+            reason,
+            region: n(region),
+            reads: n(reads),
+        },
         OwnValues { dst, region } => OwnValues {
             dst: n(dst),
             region: n(region),
@@ -122,6 +133,7 @@ pub fn map_cons(
         },
         Meta { op, reason } => Meta { op, reason },
         LenIndex { lo, hi } => LenIndex { lo, hi },
+        RestLen { lo, hi } => RestLen { lo, hi },
         LenPermuted { t } => LenPermuted { t },
         CopyLen { out } => CopyLen { out },
         ClassBindingGet { dst } => ClassBindingGet { dst: n(dst) },
@@ -144,7 +156,11 @@ pub fn map_cons(
             this,
         },
         New { call } => New { call: k(call) },
-        NewProgram { call } => NewProgram { call: k(call) },
+        NewViewSpecies { call, view } => NewViewSpecies {
+            call: k(call),
+            view,
+        },
+        NewProgram { call, own } => NewProgram { call: k(call), own },
         FromArrayLike { dst } => FromArrayLike { dst: n(dst) },
         ReflectNew { call, new_target } => ReflectNew {
             call: k(call),
@@ -169,43 +185,6 @@ pub fn map_cons(
         Raise { region } => Raise { region: n(region) },
         HandRaise { region } => HandRaise { region: n(region) },
         RuntimeStore { reason, retained } => RuntimeStore { reason, retained },
-        HandOver { reason, ctor, arg } => HandOver { reason, ctor, arg },
-        OwnOnly { f, dst } => OwnOnly { f, dst: n(dst) },
-        CallerValue { dst, reason } => CallerValue {
-            dst: n(dst),
-            reason,
-        },
-        StoreOut {
-            f,
-            dst,
-            reach,
-            via,
-            key,
-            reason,
-            at,
-            to,
-        } => StoreOut {
-            f,
-            dst,
-            reach,
-            via,
-            key,
-            reason,
-            at,
-            to,
-        },
-        ContractThis {
-            tmpl,
-            reason,
-            statics,
-            this,
-        } => ContractThis {
-            tmpl,
-            reason,
-            statics,
-            this,
-        },
-        OverrideThis { tmpl, key, reason } => OverrideThis { tmpl, key, reason },
         Guard { test, from, dst } => Guard {
             test,
             from: n(from),
@@ -223,13 +202,31 @@ pub fn map_cons(
         Falsy { dst } => Falsy { dst: n(dst) },
         NotUndefined { dst } => NotUndefined { dst: n(dst) },
         NotNull { dst } => NotNull { dst: n(dst) },
-        RecordEntry { dst } => RecordEntry { dst: n(dst) },
+        RecordEntry { dst, of } => RecordEntry { dst: n(dst), of },
         ArrayRecordEntry { dst } => ArrayRecordEntry { dst: n(dst) },
         SpreadOther { dst } => SpreadOther { dst: n(dst) },
         SpreadPosSrc { dst } => SpreadPosSrc { dst: n(dst) },
         EventsPart { part, dst } => EventsPart { part, dst: n(dst) },
         SpreadForeign { tm, dst } => SpreadForeign { tm, dst: n(dst) },
-        TypeIs { mask, dst } => TypeIs { mask, dst: n(dst) },
+        RestSpread {
+            src,
+            joined,
+            foreign,
+            d,
+            region,
+        } => RestSpread {
+            src: n(src),
+            joined: n(joined),
+            foreign: n(foreign),
+            d,
+            region: n(region),
+        },
+        TypeIs { mask, unknown, dst } => TypeIs {
+            mask,
+            unknown,
+            dst: n(dst),
+        },
+        StrEqual { strs, dst } => StrEqual { strs, dst: n(dst) },
         ProtoObjects { dst } => ProtoObjects { dst: n(dst) },
         NotRegExp { dst } => NotRegExp { dst: n(dst) },
         NotBuffer { shared, dst } => NotBuffer {
@@ -239,6 +236,7 @@ pub fn map_cons(
         CallableValues { dst } => CallableValues { dst: n(dst) },
         StackOverride { dst } => StackOverride { dst: n(dst) },
         NotObjectProto { dst } => NotObjectProto { dst: n(dst) },
+        PlainProto { ns, dst } => PlainProto { ns, dst: n(dst) },
         MemberOf {
             src,
             arr,
@@ -254,12 +252,18 @@ pub fn map_cons(
             dst: n(dst),
             includes,
         },
+        Meet { arg, part, dst } => Meet {
+            arg: n(arg),
+            part: n(part),
+            dst: n(dst),
+        },
         NotInstance { ns, hook, dst } => NotInstance {
             ns,
             hook: n(hook),
             dst: n(dst),
         },
         Objects { dst } => Objects { dst: n(dst) },
+        KeySplit { split } => KeySplit { split },
         TypeofObject { function, dst } => TypeofObject {
             function,
             dst: n(dst),
@@ -280,10 +284,20 @@ pub fn map_cons(
             reason,
         },
         Hard { kind, reason } => Hard { kind, reason },
-        Miss { key } => Miss { key },
         DeleteKey { key, reason } => DeleteKey { key, reason },
         AddsKeys => AddsKeys,
-        DefineKey { key, data, reason } => DefineKey { key, data, reason },
+        DefineKey {
+            key,
+            data,
+            reason,
+            en,
+        } => DefineKey {
+            key,
+            data,
+            reason,
+            en: if en == NO_NODE { NO_NODE } else { n(en) },
+        },
+        NoGetter { key, get } => NoGetter { key, get: n(get) },
         DefineAll {
             o,
             descs,
@@ -612,10 +626,12 @@ pub fn map_cons(
             o,
             reason,
             accessor,
+            en,
         } => DefineKeyed {
             o: n(o),
             reason,
             accessor,
+            en: if en == NO_NODE { NO_NODE } else { n(en) },
         },
         DeleteKeyed {
             o,
@@ -647,27 +663,33 @@ pub fn map_cons(
             src: n(src),
             site,
             subj: if subj == NO_NODE { NO_NODE } else { n(subj) },
-            copy: copy.map(|mut k| {
-                k.path_gate = k.path_gate.map(&mut n);
-                k
-            }),
+            copy: copy
+                .get()
+                .map(|mut k| {
+                    k.path_gate = k.path_gate.map(&mut n);
+                    k.part = k.part.map(&mut n);
+                    k
+                })
+                .into(),
         },
         EnumKeyStore {
             o,
             src,
             site,
             from,
-            copy,
+            idx,
+            gate,
+            origin,
+            shape,
         } => EnumKeyStore {
             o: n(o),
             src: n(src),
             site,
             from,
-            copy: copy.map(|mut c| {
-                c.idx = n(c.idx);
-                c.key.path_gate = c.key.path_gate.map(&mut n);
-                c
-            }),
+            idx: if idx == NO_NODE { NO_NODE } else { n(idx) },
+            gate: gate.get().map(&mut n).into(),
+            origin,
+            shape,
         },
         EnumKeyAny { o, src, site } => EnumKeyAny {
             o: n(o),
@@ -698,9 +720,10 @@ pub fn map_cons(
             value,
             get,
             set,
-            site,
-            reason,
+            at,
             accessor,
+            annexb,
+            by_value,
             desc,
         } => DefineAnyKey {
             o: n(o),
@@ -708,9 +731,10 @@ pub fn map_cons(
             value: n(value),
             get: n(get),
             set: n(set),
-            site,
-            reason,
+            at,
             accessor,
+            annexb,
+            by_value,
             desc: if desc == NO_NODE { NO_NODE } else { n(desc) },
         },
         Arith { dst, other } => Arith {
@@ -745,6 +769,12 @@ pub fn map_cons(
         },
         ArrayLenArg { dst } => ArrayLenArg { dst: n(dst) },
         CaseMap { dst, upper } => CaseMap { dst: n(dst), upper },
+        TextOp { dst, recv, arg, op } => TextOp {
+            dst: n(dst),
+            recv: n(recv),
+            arg: if arg == NO_NODE { NO_NODE } else { n(arg) },
+            op,
+        },
         ConsoleFormat {
             reason,
             agg,
@@ -766,11 +796,18 @@ pub fn map_cons(
             recv,
             search,
             repl,
+            direct,
         } => StrReplace {
             dst: n(dst),
             recv: n(recv),
             search: n(search),
             repl: n(repl),
+            direct,
+        },
+        StrSplit { dst, recv, sep } => StrSplit {
+            dst: n(dst),
+            recv: n(recv),
+            sep: if sep == NO_NODE { NO_NODE } else { n(sep) },
         },
         StrIndex {
             dst,
@@ -794,6 +831,11 @@ pub fn map_cons(
             start: if start == NO_NODE { NO_NODE } else { n(start) },
             end: if end == NO_NODE { NO_NODE } else { n(end) },
         },
+        StrAt { dst, recv, key } => StrAt {
+            dst: n(dst),
+            recv: n(recv),
+            key: n(key),
+        },
         ClassReplace { dst, tok, repl } => ClassReplace {
             dst: n(dst),
             tok,
@@ -804,12 +846,6 @@ pub fn map_cons(
         BoundCall { reason, bound } => BoundCall { reason, bound },
         ThisTo { origin } => ThisTo { origin },
         CallArgs { call } => CallArgs { call: k(call) },
-        RetInto { call, run } => RetInto { call: k(call), run },
-        ArgInto { call, run, i } => ArgInto {
-            call: k(call),
-            run,
-            i,
-        },
         Spread { into, site } => Spread {
             into: n(into),
             site,
@@ -837,7 +873,6 @@ pub fn map_cons(
         },
         ThisInst { call, ft } => ThisInst { call: k(call), ft },
         NativeThis { call, f } => NativeThis { call: k(call), f },
-        WalkLive => WalkLive,
         BuiltinCallee => BuiltinCallee,
         ProxyCallee { p } => ProxyCallee { p },
         HolderStep { key, pass, stop } => HolderStep {
@@ -890,6 +925,10 @@ pub fn map_call(c: &CallSite, mut n: impl FnMut(NodeId) -> NodeId) -> CallSite {
         site: c.site,
         region: n(c.region),
         fwd_of: None,
+        own_to: c
+            .own_to
+            .as_ref()
+            .map(|to| to.iter().map(|&(i, t, p)| (i, n(t), n(p))).collect()),
     }
 }
 
@@ -977,6 +1016,7 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
             | Store { .. }
             | Call { .. }
             | New { .. }
+            | NewViewSpecies { .. }
             | NewProgram { .. }
             | FromArrayLike { .. }
             | ReflectNew { .. }
@@ -986,9 +1026,6 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
             | TopSink { .. }
             | Raise { .. }
             | RuntimeStore { .. }
-            | HandOver { .. }
-            | ContractThis { .. }
-            | OverrideThis { .. }
             | TopIfAny { .. }
             | RequireSpec { .. }
             | ImportSpec { .. }
@@ -1003,8 +1040,10 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
             | CallableValues { .. }
             | StackOverride { .. }
             | NotObjectProto { .. }
+            | PlainProto { .. }
             | NotInstance { .. }
             | MemberOf { .. }
+            | Meet { .. }
             | NotRegExp { .. }
             | ProtoObjects { .. }
             | NotNull { .. }
@@ -1014,16 +1053,18 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
             | SpreadPosSrc { .. }
             | EventsPart { .. }
             | SpreadForeign { .. }
+            | RestSpread { .. }
             | TypeIs { .. }
+            | StrEqual { .. }
             | Objects { .. }
             | TypeofObject { .. }
             | PrimEqual { .. }
+            | IntegerEqual { .. }
             | PrimNoneOf { .. }
             | TypeofValue { .. }
             | Brand { .. }
             | NotUndefined { .. }
             | Hard { .. }
-            | Miss { .. }
             | DeleteKey { .. }
             // Rule PXINV: what a Proxy receiver does under a computed key
             // (`delete o[k]`, `Object.hasOwn(o, k)`) and the tests an
@@ -1033,6 +1074,7 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
             | OwnProp { .. }
             | Meta { .. }
             | DefineKey { .. }
+            | NoGetter { .. }
             | DefineAll { .. }
             | AddsKeys
             | Implicit { .. }
@@ -1062,9 +1104,11 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
             | Arith { .. }
             | Range { .. }
             | LenIndex { .. }
+            | RestLen { .. }
             | Plus { .. }
             | ArrayLenArg { .. }
             | CaseMap { .. }
+            | TextOp { .. }
             | IterNext { .. }
             | ProtoOf { .. }
             | ThisFrom { .. }
@@ -1079,8 +1123,10 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
             | Captures { .. }
             | ObjTagProbe { .. }
             | StrReplace { .. }
+            | StrSplit { .. }
             | StrIndex { .. }
             | StrSubstring { .. }
+            | StrAt { .. }
             | ClassReplace { .. }
             | RegExpPattern { .. }
             | ViewedBuffer { .. }
@@ -1093,8 +1139,9 @@ pub(super) fn gen_kind(c: &Cons) -> bool {
     )
 }
 
-/// Read rules: their only output is `dst`; per-token effects (getters,
-/// protocols) are the same for every call. (`Plus` has two outputs and is
+/// Read rules, and the copies a condition lets through (`Guard`, `Meet`):
+/// their only output is `dst`; per-token effects (getters, protocols) are
+/// the same for every call. (`Plus` has two outputs and is
 /// none here: it is never dropped as a dead read.)
 pub(super) fn read_dst(c: &Cons) -> Option<NodeId> {
     use Cons::*;
@@ -1120,14 +1167,19 @@ pub(super) fn read_dst(c: &Cons) -> Option<NodeId> {
         | Range { dst, .. }
         | ArrayLenArg { dst }
         | CaseMap { dst, .. }
+        | TextOp { dst, .. }
         | StrReplace { dst, .. }
+        | StrSplit { dst, .. }
         | StrIndex { dst, .. }
         | StrSubstring { dst, .. }
+        | StrAt { dst, .. }
         | ClassReplace { dst, .. }
         | IterNext { dst }
         | FromArrayLike { dst }
         | ProtoOf { dst }
-        | ProtoValues { dst } => Some(dst),
+        | ProtoValues { dst }
+        | Guard { dst, .. }
+        | Meet { dst, .. } => Some(dst),
         _ => None,
     }
 }

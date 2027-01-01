@@ -278,6 +278,14 @@ pub(crate) fn valid_runtime_guard_helper(kind: &str, helper: &str) -> bool {
         "u32" | "buffer_len" => helper == "js_native_abi_check_u32",
         "u64" => helper == "js_native_abi_check_u64",
         "usize" => helper == "js_native_abi_check_usize",
+        "bigint_u64" => matches!(
+            helper,
+            "js_native_abi_check_bigint_u64" | "js_native_abi_to_bigint_u64"
+        ),
+        "bigint_i64" => matches!(
+            helper,
+            "js_native_abi_check_bigint_i64" | "js_native_abi_to_bigint_i64"
+        ),
         "isize" => helper == "js_native_abi_check_isize",
         "f32" => helper == "js_native_abi_check_f32",
         "f64" => helper == "js_native_abi_check_f64",
@@ -294,6 +302,8 @@ pub(crate) fn valid_runtime_guard_helper(kind: &str, helper: &str) -> bool {
             )
         }
         "handle" => helper == "js_native_handle_unwrap",
+        "native_object" => helper == "js_native_object_address",
+        "number_array" => helper == "js_native_number_array",
         "promise" => helper == "js_native_abi_check_promise",
         "pod" => helper == "js_native_abi_check_pod_object",
         "void" => false,

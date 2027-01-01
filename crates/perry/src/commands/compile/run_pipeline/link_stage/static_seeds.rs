@@ -1,20 +1,39 @@
 //! The static shape seed object the entry's layout image names.
 
+use super::super::super::archive_answers;
+use super::super::super::pass_results::{PassResult, PassResults};
 use super::super::*;
+use super::TailContext;
 
-#[allow(clippy::too_many_arguments)]
+/// The program's layouts, as the seed unit names them.
+pub(super) struct LayoutRows<'a> {
+    pub(super) ordinals: &'a std::sync::Arc<perry_codegen::ProgramLayoutOrdinals>,
+    pub(super) layouts: &'a std::sync::Arc<perry_codegen::ProgramLayouts>,
+    pub(super) static_seeds: std::sync::Mutex<BTreeMap<u32, perry_codegen::BirthShape>>,
+    pub(super) desc_rows: &'a [perry_codegen::layout_ordinals::DescBandRow],
+}
+
 pub(super) fn write_object(
-    args: &CompileArgs,
-    format: OutputFormat,
-    object_output_dir: &PathBuf,
-    program_layout_ordinals: &std::sync::Arc<perry_codegen::ProgramLayoutOrdinals>,
-    program_layouts: &std::sync::Arc<perry_codegen::ProgramLayouts>,
-    program_static_seeds: std::sync::Mutex<BTreeMap<u32, perry_codegen::BirthShape>>,
-    desc_rows: &[perry_codegen::layout_ordinals::DescBandRow],
-    row_colours: perry_codegen::stubs::RowColours,
-    target: &Option<String>,
-    verbose: u8,
+    cx: &TailContext<'_>,
+    rows: LayoutRows<'_>,
+    link_plan: &super::plan::LinkPlan,
+    census: &mut Option<CensusInputs<'_>>,
 ) -> Result<Option<PathBuf>> {
+    let TailContext {
+        args,
+        format,
+        object_output_dir,
+        target,
+        verbose,
+        ..
+    } = *cx;
+    let LayoutRows {
+        ordinals: program_layout_ordinals,
+        layouts: program_layouts,
+        static_seeds: program_static_seeds,
+        desc_rows,
+    } = rows;
+
     let program_static_seeds: Vec<(u32, perry_codegen::BirthShape)> = program_static_seeds
         .into_inner()
         .unwrap_or_else(|e| e.into_inner())
@@ -36,18 +55,52 @@ pub(super) fn write_object(
         if matches!(format, OutputFormat::Text) && verbose > 0 {
             eprintln!("  static shape seeds: {}", program_static_seeds.len());
         }
-        let seed_bytes = perry_codegen::stubs::generate_static_shape_seed_object_with_plan(
-            &program_static_seeds,
-            &program_layout_ordinals,
-            target.as_deref(),
-            perry_codegen::CompileOptions::image_is_permanent(
-                &args.output_type,
-                args.unloadable_image,
-            ),
-            &program_layouts,
-            desc_rows,
-            seed_image(args, program_layout_ordinals.dynamic_layouts, target),
-            row_colours,
+        let image = seed_image(args, program_layout_ordinals.dynamic_layouts, target);
+        let inputs = census.as_ref().map(CensusInputs::identity);
+        let mut tables = String::new();
+        if inputs.is_some() {
+            tables = super::plan::Inputs::digest(|key| {
+                key.debug("seeds", &program_static_seeds)
+                    .field("ordinals", &program_layout_ordinals.cache_key())
+                    .debug("layouts", &**program_layouts)
+                    .debug("desc-rows", &desc_rows)
+                    .debug("seed-image", &image);
+            });
+        }
+        let seed_bytes = link_plan.product_of_read(
+            "seeds",
+            |key| {
+                key.field("tables", &tables);
+                inputs.is_some_and(|census| census.feed(key))
+            },
+            || {
+                let census = match census.as_mut() {
+                    Some(census) => census.read()?,
+                    None => None,
+                };
+                Ok(census.and_then(|census| census.row_colours().cloned()))
+            },
+            Some(&|key, row_colours| {
+                key.field("tables", &tables)
+                    .debug("row-colours", row_colours);
+            }),
+            |row_colours| {
+                perry_codegen::stubs::generate_static_shape_seed_object_with_plan(
+                    &program_static_seeds,
+                    program_layout_ordinals,
+                    target.as_deref(),
+                    perry_codegen::stubs::SeedObject {
+                        permanent_image: perry_codegen::CompileOptions::image_is_permanent(
+                            &args.output_type,
+                            args.unloadable_image,
+                        ),
+                        layouts: program_layouts,
+                        desc_rows,
+                        seed_image: image,
+                        row_colours: row_colours.as_ref(),
+                    },
+                )
+            },
         )?;
         let seed_path = object_output_dir.join("_perry_static_shape_seeds.o");
         fs::write(&seed_path, &seed_bytes)?;
@@ -108,27 +161,81 @@ fn seed_image_verify() -> bool {
 /// installs).
 pub(super) fn write_atom_image(
     args: &CompileArgs,
-    census: Option<LinkCensus>,
+    link_plan: &super::plan::LinkPlan,
+    census: Option<CensusInputs<'_>>,
     obj_paths: &[PathBuf],
-    object_output_dir: &PathBuf,
+    object_output_dir: &Path,
     target: &Option<String>,
 ) -> Result<Option<PathBuf>> {
-    let Some(mut census) = census else {
+    let Some(census) = census else {
         return Ok(None);
     };
-    if !census.add_objects(&obj_paths[census.objects..]) || census.keys.is_empty() {
+    let inputs = census.identity();
+    let since = &obj_paths[inputs.objects.len()..];
+    // No bytes: this program has no atom image.
+    let bytes = link_plan.product_of_read(
+        "atoms",
+        |key| inputs.feed(key) && key.files("since", since),
+        || atom_image(args, census, since),
+        Some(&|key, image| {
+            key.debug("image", image);
+        }),
+        |image| {
+            let Some(image) = image else {
+                return Ok(Vec::new());
+            };
+            perry_codegen::stubs::generate_atom_image_object(
+                &image.keys,
+                &image.long_keys,
+                seed_image_verify(),
+                image.runtime_atoms,
+                target.as_deref(),
+            )
+        },
+    )?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let path = object_output_dir.join("_perry_atom_image.o");
+    fs::write(&path, &bytes)?;
+    Ok(Some(path))
+}
+
+/// All the atom image object is made from.
+#[derive(Debug)]
+struct AtomImage {
+    keys: BTreeSet<(bool, Vec<u8>)>,
+    long_keys: BTreeSet<(String, u64)>,
+    runtime_atoms: Option<perry_codegen::stubs::RuntimeAtoms>,
+}
+
+/// What [`write_atom_image`]'s object holds, `None` for a program without one.
+fn atom_image(
+    args: &CompileArgs,
+    inputs: CensusInputs<'_>,
+    since: &[PathBuf],
+) -> Result<Option<AtomImage>> {
+    let Some(mut census) = inputs.into_census()? else {
+        return Ok(None);
+    };
+    if !census.add_objects(since, &[], None)?
+        || census.objects.keys.is_empty() && census.objects.long_keys.is_empty()
+    {
         return Ok(None);
     }
     let LinkCensus {
-        census,
-        keys,
+        objects:
+            ObjectCensus {
+                atoms,
+                keys,
+                long_keys,
+            },
         entry_layout,
         row_colours,
         ..
     } = census;
-    let verify = seed_image_verify();
     let colours = row_colours.as_ref().map(|_| {
-        let colours = census.colours(&keys);
+        let colours = atoms.colours(&keys);
         (
             colours.iter().map(|row| row.bytes.clone()).collect(),
             colours,
@@ -136,39 +243,105 @@ pub(super) fn write_atom_image(
     });
     // R-ROW-COLOUR-FINAL: the seed unit's rows carry the colouring decided
     // before it; the objects since must not change it.
-    if let (Some(kept), Some((linked, _))) = (&row_colours, &colours) {
-        if kept != linked {
-            let linked: &std::collections::BTreeSet<Vec<u8>> = linked;
-            return Err(anyhow!(
-                "internal error: the link's colouring differs from the seed rows' ({} coloured keys kept before the seed unit, {} after)",
-                kept.len(),
-                linked.len()
-            ));
-        }
+    if let (Some(kept), Some((linked, _))) = (&row_colours, &colours)
+        && kept != linked
+    {
+        let linked: &std::collections::BTreeSet<Vec<u8>> = linked;
+        return Err(anyhow!(
+            "internal error: the link's colouring differs from the seed rows' ({} coloured keys kept before the seed unit, {} after)",
+            kept.len(),
+            linked.len()
+        ));
     }
     let runtime_atoms = entry_layout.map(|(entry_bytes, entry_align)| {
         perry_codegen::stubs::RuntimeAtoms {
-            bound: census.atoms_beyond(&keys),
+            bound: atoms.atoms_beyond(&keys),
             entry_bytes,
             entry_align,
-            named: census.named.clone(),
+            named: atoms.named.clone(),
             // R-ATOM-PLACED: only an executable's link is the whole link
             // the driver saw (a staticlib's host links objects of its own).
-            complete: args.output_type == "executable" && census.places_every_atom(&keys),
+            complete: args.output_type == "executable" && atoms.places_every_atom(&keys),
             // R-COLOUR-CONST: likewise only an executable's colouring is
             // decided by the inputs the driver read.
             colours: colours.map(|(_, rows)| rows),
         }
     });
-    let bytes = perry_codegen::stubs::generate_atom_image_object(
-        &keys,
-        verify,
+    Ok(Some(AtomImage {
+        keys,
+        long_keys,
         runtime_atoms,
-        target.as_deref(),
-    )?;
-    let path = object_output_dir.join("_perry_atom_image.o");
-    fs::write(&path, &bytes)?;
-    Ok(Some(path))
+    }))
+}
+
+/// What [`begin_atom_census`] reads, and the census once something asked for
+/// it: a build whose link plan holds the seed unit and the atom image reads
+/// no object.
+pub(super) struct CensusInputs<'a> {
+    inputs: CensusIdentity<'a>,
+    args: &'a CompileArgs,
+    dynamic_layouts: bool,
+    /// What a `perry dev` session read in the objects of its last build.
+    kept: Option<&'a AtomCensuses>,
+    census: Option<Option<LinkCensus>>,
+}
+
+/// The census inputs as a link product names them.
+#[derive(Clone)]
+pub(super) struct CensusIdentity<'a> {
+    objects: Vec<PathBuf>,
+    fingerprints: Vec<Option<String>>,
+    archives: &'a [PathBuf],
+}
+
+impl CensusIdentity<'_> {
+    fn feed(&self, key: &mut super::plan::Inputs) -> bool {
+        key.objects(&self.objects, &self.fingerprints) && key.files("archive", self.archives)
+    }
+}
+
+impl<'a> CensusInputs<'a> {
+    pub(super) fn new(
+        args: &'a CompileArgs,
+        objects: &[PathBuf],
+        fingerprints: &[Option<String>],
+        dynamic_layouts: bool,
+        archives: &'a [PathBuf],
+        kept: Option<&'a AtomCensuses>,
+    ) -> Self {
+        Self {
+            inputs: CensusIdentity {
+                objects: objects.to_vec(),
+                fingerprints: fingerprints.to_vec(),
+                archives,
+            },
+            args,
+            dynamic_layouts,
+            kept,
+            census: None,
+        }
+    }
+
+    fn identity(&self) -> CensusIdentity<'a> {
+        self.inputs.clone()
+    }
+
+    fn read(&mut self) -> Result<Option<&LinkCensus>> {
+        if self.census.is_none() {
+            self.census = Some(begin_atom_census(
+                self.args,
+                &self.inputs,
+                self.dynamic_layouts,
+                self.kept,
+            )?);
+        }
+        Ok(self.census.as_ref().and_then(Option::as_ref))
+    }
+
+    fn into_census(mut self) -> Result<Option<LinkCensus>> {
+        self.read()?;
+        Ok(self.census.flatten())
+    }
 }
 
 /// R-STATIC-BAND S4.5 (R-ROW-COLOUR-FINAL): the atom census of the link as
@@ -179,12 +352,31 @@ pub(super) fn write_atom_image(
 /// carries an atom record of every coloured key (and the colour record of a
 /// declared global or prototype key, `perry-codegen` `layout_desc`), and
 /// the runtime's strong records are the archives'.
-pub(super) fn begin_atom_census(
+///
+/// Every census a session keeps is added here, so it keeps those of one
+/// program: the inputs of its last build that read any.
+fn begin_atom_census(
     args: &CompileArgs,
-    obj_paths: &[PathBuf],
+    inputs: &CensusIdentity<'_>,
     dynamic_layouts: bool,
-    archives: &[PathBuf],
-) -> Option<LinkCensus> {
+    kept: Option<&AtomCensuses>,
+) -> Result<Option<LinkCensus>> {
+    let mut census = LinkCensus::default();
+    let complete = read_census(&mut census, args, inputs, dynamic_layouts, kept);
+    if let Some(kept) = kept {
+        kept.finish("atom census", |input| census.used.contains(input));
+    }
+    Ok(complete?.then_some(census))
+}
+
+/// [`begin_atom_census`]'s reading; false where it finds none.
+fn read_census(
+    census: &mut LinkCensus,
+    args: &CompileArgs,
+    inputs: &CensusIdentity<'_>,
+    dynamic_layouts: bool,
+    kept: Option<&AtomCensuses>,
+) -> Result<bool> {
     if dynamic_layouts
         || !matches!(args.output_type.as_str(), "executable" | "staticlib")
         || !perry_codegen::CompileOptions::image_is_permanent(
@@ -192,46 +384,89 @@ pub(super) fn begin_atom_census(
             args.unloadable_image,
         )
     {
-        return None;
+        return Ok(false);
     }
-    let mut census = LinkCensus {
-        census: AtomCensus::default(),
-        keys: Default::default(),
-        objects: 0,
-        entry_layout: None,
-        row_colours: None,
-    };
-    if !census.add_objects(obj_paths) {
-        return None;
+    if !census.add_objects(&inputs.objects, &inputs.fingerprints, kept)? {
+        return Ok(false);
     }
     census.entry_layout = census
-        .census
-        .add_archives(archives)
-        .then(|| census.census.entry_layout())
+        .add_archives(inputs.archives, kept)?
+        .then(|| census.objects.atoms.entry_layout())
         .flatten();
     // R-COLOUR-CONST: only an executable's colouring is the driver's (with
     // the runtime atoms it is emitted beside).
     if args.output_type == "executable" && census.entry_layout.is_some() {
         census.row_colours = Some(
             census
-                .census
-                .colours(&census.keys)
+                .objects
+                .atoms
+                .colours(&census.objects.keys)
                 .into_iter()
                 .map(|row| row.bytes)
                 .collect(),
         );
     }
-    Some(census)
+    Ok(true)
 }
 
-/// [`begin_atom_census`]'s census, the key records read so far, and what the
-/// runtime archives said.
+/// The census of one object, of the runtime archives, or of all of them.
+#[derive(Default, Debug, PartialEq)]
+pub(crate) struct ObjectCensus {
+    atoms: AtomCensus,
+    /// Every key record the objects define (none of an archive's), by the
+    /// spelling of its text.
+    keys: BTreeSet<(bool, Vec<u8>)>,
+    /// The key records of longer texts: the image string and its hash.
+    long_keys: BTreeSet<(String, u64)>,
+}
+
+/// What each link input says, kept by a `perry dev` session under the input's
+/// identity: an object's fingerprint, the archives' content.
+pub(crate) type AtomCensuses = PassResults<(), (), std::sync::Arc<ObjectCensus>>;
+
+impl ObjectCensus {
+    /// The object at `path`; false when it cannot be read.
+    fn add_file(&mut self, path: &Path) -> bool {
+        use object::{Object, ObjectSymbol};
+        let Ok(bytes) = fs::read(path) else {
+            return false;
+        };
+        let Ok(file) = object::File::parse(&*bytes) else {
+            return false;
+        };
+        self.atoms.add_object(&file);
+        for symbol in file.symbols().filter(|s| s.is_definition()) {
+            let Ok(name) = symbol.name() else {
+                continue;
+            };
+            if let Some(key) = perry_codegen::stubs::key_record_spelling(name) {
+                self.keys.insert(key);
+            } else if let Some(key) = perry_codegen::stubs::long_key_record(name) {
+                self.long_keys.insert(key);
+            }
+        }
+        true
+    }
+
+    /// The inputs `next` counted, read after these.
+    fn add(&mut self, next: &Self) {
+        self.atoms.add(&next.atoms);
+        for key in &next.keys {
+            if !self.keys.contains(key) {
+                self.keys.insert(key.clone());
+            }
+        }
+        self.long_keys.extend(next.long_keys.iter().cloned());
+    }
+}
+
+/// [`begin_atom_census`]'s census and what the runtime archives said.
+#[derive(Default)]
 pub(super) struct LinkCensus {
-    census: AtomCensus,
-    /// Every key record the objects read so far define.
-    keys: std::collections::BTreeSet<(bool, Vec<u8>)>,
-    /// How many of the link's objects were read.
-    objects: usize,
+    /// Of all inputs read so far.
+    objects: ObjectCensus,
+    /// The identities of the inputs whose census is kept.
+    used: HashSet<PathBuf>,
     /// SEEDEXT1: the runtime archives' atom table entry layout, `None`
     /// without a readable archive that says one.
     entry_layout: Option<(u32, u32)>,
@@ -247,28 +482,73 @@ impl LinkCensus {
     }
 
     /// Read `paths` into the census; false when one cannot be read.
-    fn add_objects(&mut self, paths: &[PathBuf]) -> bool {
-        use object::{Object, ObjectSymbol};
-        for path in paths {
-            let Ok(bytes) = fs::read(path) else {
-                return false;
-            };
-            let Ok(file) = object::File::parse(&*bytes) else {
-                return false;
-            };
-            self.census.add_object(&file);
-            for symbol in file.symbols().filter(|s| s.is_definition()) {
-                if let Some(key) = symbol
-                    .name()
-                    .ok()
-                    .and_then(perry_codegen::stubs::key_record_spelling)
-                {
-                    self.keys.insert(key);
+    fn add_objects(
+        &mut self,
+        paths: &[PathBuf],
+        fingerprints: &[Option<String>],
+        kept: Option<&AtomCensuses>,
+    ) -> Result<bool> {
+        for (index, path) in paths.iter().enumerate() {
+            let fingerprint = fingerprints.get(index).and_then(Option::as_ref);
+            let read = match (kept, fingerprint) {
+                (Some(kept), Some(fingerprint)) => {
+                    self.add_kept(kept, fingerprint.into(), |census| census.add_file(path))?
                 }
+                _ => self.objects.add_file(path),
+            };
+            if !read {
+                return Ok(false);
             }
-            self.objects += 1;
         }
-        true
+        Ok(true)
+    }
+
+    /// [`AtomCensus::add_archives`].
+    fn add_archives(&mut self, archives: &[PathBuf], kept: Option<&AtomCensuses>) -> Result<bool> {
+        if let Some(kept) = kept {
+            let mut readable = true;
+            let content = super::plan::Inputs::digest(|key| {
+                readable = key.files("archive", archives);
+            });
+            if readable {
+                return self.add_kept(kept, content.into(), |census| {
+                    census.atoms.add_archives(archives)
+                });
+            }
+        }
+        Ok(self.objects.atoms.add_archives(archives))
+    }
+
+    /// Add what `read` counts in the `input` of that identity, or what an
+    /// earlier build of the session counted in it. An input `read` cannot read
+    /// is not kept.
+    fn add_kept(
+        &mut self,
+        kept: &AtomCensuses,
+        input: PathBuf,
+        read: impl FnOnce(&mut ObjectCensus) -> bool,
+    ) -> Result<bool> {
+        let mut unreadable = false;
+        let census = kept.result(
+            &input,
+            (),
+            |()| true,
+            || {
+                let mut census = ObjectCensus::default();
+                unreadable = !read(&mut census);
+                anyhow::ensure!(!unreadable, "cannot read a link input");
+                Ok(PassResult {
+                    questions: (),
+                    result: std::sync::Arc::new(census),
+                })
+            },
+        );
+        if unreadable {
+            return Ok(false);
+        }
+        self.objects.add(&*census?);
+        self.used.insert(input);
+        Ok(true)
     }
 }
 
@@ -279,7 +559,10 @@ impl LinkCensus {
 /// birth tables anyway. Any other named record counts once per name, a record
 /// without a name once. Derived from the link's own inputs, never a tuning
 /// number.
-#[derive(Default)]
+///
+/// What the archives said is kept between runs: raise [`CENSUS_VERSION`] when
+/// a field, its meaning or what is read for it changes.
+#[derive(Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct AtomCensus {
     /// Spellings, and `\u{1}` + the name of a record named otherwise.
     spellings: std::collections::HashSet<Vec<u8>>,
@@ -300,6 +583,7 @@ struct AtomCensus {
     /// R-COLOUR-CONST: the colour `(bit, slot)` of each spelling a coloured
     /// atom record names (codegen marks one with `_pad[0] = 1`, `index = bit |
     /// slot << 8`; `perry-codegen` `layout_desc::atom`, `colour_record`).
+    #[serde(with = "as_list")]
     colour_of: std::collections::BTreeMap<Vec<u8>, (u32, u32)>,
     /// The spellings of string records `perry_atom_<hex>` defined strongly:
     /// such a record wins the link over codegen's weak coloured one.
@@ -308,10 +592,107 @@ struct AtomCensus {
     /// `perry_image_literal_0_<hex>` carries, by spelling (key-length
     /// spellings only); `u32::MAX` for a definition whose bytes the census
     /// cannot read.
+    #[serde(with = "as_list")]
     image_colours: std::collections::HashMap<Vec<u8>, std::collections::BTreeSet<u32>>,
 }
 
+const CENSUS_VERSION: u32 = 1;
+
+/// A map as a list of pairs: a JSON object has only text for keys.
+mod as_list {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<'a, M, K, V, S>(map: &'a M, to: S) -> Result<S::Ok, S::Error>
+    where
+        &'a M: IntoIterator<Item = (&'a K, &'a V)>,
+        K: Serialize + 'a,
+        V: Serialize + 'a,
+        S: Serializer,
+    {
+        to.collect_seq(map)
+    }
+
+    pub(super) fn deserialize<'de, M, K, V, D>(from: D) -> Result<M, D::Error>
+    where
+        M: IntoIterator<Item = (K, V)> + FromIterator<(K, V)>,
+        K: Deserialize<'de>,
+        V: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        Ok(Vec::<(K, V)>::deserialize(from)?.into_iter().collect())
+    }
+}
+
+/// A file that notes when it could not be read: the readers of an object take
+/// such a failure for a part the object does not have.
+struct NotedFile<'a> {
+    file: fs::File,
+    failed: &'a std::cell::Cell<bool>,
+}
+
+impl std::io::Read for NotedFile<'_> {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.file.read(to);
+        self.failed.set(self.failed.get() || read.is_err());
+        read
+    }
+}
+
+impl std::io::Seek for NotedFile<'_> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let at = self.file.seek(to);
+        self.failed.set(self.failed.get() || at.is_err());
+        at
+    }
+}
+
 impl AtomCensus {
+    /// The inputs `next` counted, read after these.
+    fn add(&mut self, next: &Self) {
+        let Self {
+            spellings,
+            unnamed,
+            entry_layouts,
+            named,
+            coloured,
+            unnamed_strings,
+            colour_of,
+            strong_named,
+            image_colours,
+        } = next;
+        self.unnamed += unnamed;
+        self.unnamed_strings += unnamed_strings;
+        self.entry_layouts.extend(entry_layouts);
+        for (all, more) in [
+            (&mut self.spellings, spellings),
+            (&mut self.strong_named, strong_named),
+        ] {
+            for spelling in more {
+                if !all.contains(spelling) {
+                    all.insert(spelling.clone());
+                }
+            }
+        }
+        for (all, more) in [(&mut self.named, named), (&mut self.coloured, coloured)] {
+            for spelling in more {
+                if !all.contains(spelling) {
+                    all.insert(spelling.clone());
+                }
+            }
+        }
+        for (spelling, colour) in colour_of {
+            self.colour_of.insert(spelling.clone(), *colour);
+        }
+        for (spelling, colours) in image_colours {
+            match self.image_colours.get_mut(spelling) {
+                Some(all) => all.extend(colours),
+                None => {
+                    self.image_colours.insert(spelling.clone(), colours.clone());
+                }
+            }
+        }
+    }
+
     /// The records of one object's atoms sections (ELF `perry_atoms`, Mach-O
     /// `__perry_atoms`, COFF `.perryatm$m`).
     fn add_object<'d, R: object::ReadRef<'d>>(&mut self, file: &object::File<'d, R>) {
@@ -377,10 +758,10 @@ impl AtomCensus {
                     .strip_prefix("perry_atom_")
                     .or_else(|| bare.strip_prefix("perry_colour_atom_"))
                     .and_then(hex_spelling);
-                if let (Some(spelling), Some(section)) = (spelling, section.as_ref()) {
-                    if let Some(colour) = record_colour(section, offset, file.is_little_endian()) {
-                        self.colour_of.insert(spelling, colour);
-                    }
+                if let (Some(spelling), Some(section)) = (spelling, section.as_ref())
+                    && let Some(colour) = record_colour(section, offset, file.is_little_endian())
+                {
+                    self.colour_of.insert(spelling, colour);
                 }
             }
             match bare.strip_prefix("perry_atom_").and_then(hex_spelling) {
@@ -531,16 +912,40 @@ impl AtomCensus {
 
     /// Every member of the runtime `archives`; a member that two archives
     /// both hold (the stdlib archive embeds the runtime crate's objects under
-    /// the same member names) is read once. False without a readable archive.
+    /// the same member names) is read once, so the answer kept between runs is
+    /// about the list. False without a readable archive.
     fn add_archives(&mut self, archives: &[PathBuf]) -> bool {
+        let question = archive_answers::Question {
+            name: "atoms",
+            version: CENSUS_VERSION,
+            given: String::new(),
+            archives,
+        };
+        let (census, read_any) = archive_answers::kept(&question, || {
+            let mut census = Self::default();
+            let (read_any, whole) = census.read_archives(archives);
+            ((census, read_any), whole)
+        });
+        self.add(&census);
+        read_any
+    }
+
+    /// Whether an archive could be read, and whether all of all of them was.
+    fn read_archives(&mut self, archives: &[PathBuf]) -> (bool, bool) {
         let mut seen = std::collections::HashSet::new();
         let mut read_any = false;
+        let failed = std::cell::Cell::new(false);
         for archive in archives {
             let Ok(file) = fs::File::open(archive) else {
+                failed.set(true);
                 continue;
             };
-            let data = object::ReadCache::new(file);
+            let data = object::ReadCache::new(NotedFile {
+                file,
+                failed: &failed,
+            });
             let Ok(members) = object::read::archive::ArchiveFile::parse(&data) else {
+                failed.set(true);
                 continue;
             };
             read_any = true;
@@ -557,7 +962,7 @@ impl AtomCensus {
                 }
             }
         }
-        read_any
+        (read_any, !failed.get())
     }
 
     /// The runtime's atom table entry layout: the one every archive that
@@ -589,8 +994,8 @@ impl AtomCensus {
 /// from the member the archive's symbol index names (Mach-O and 32-bit COFF
 /// spell it with a leading `_`). None when the archive does not define it.
 fn entry_layout_in<'d>(
-    data: &'d object::ReadCache<fs::File>,
-    archive: &object::read::archive::ArchiveFile<'d, &'d object::ReadCache<fs::File>>,
+    data: &'d object::ReadCache<NotedFile<'_>>,
+    archive: &object::read::archive::ArchiveFile<'d, &'d object::ReadCache<NotedFile<'_>>>,
 ) -> Option<(u32, u32)> {
     use object::{Object, ObjectSection, ObjectSymbol};
     let wanted = perry_abi::ATOM_ENTRY_LAYOUT_SYMBOL.as_bytes();
@@ -645,8 +1050,8 @@ fn record_is_string<'d, 'f, R: object::ReadRef<'d>>(
                 .any(|&b| b != 0))
 }
 
-/// The longest spelling an atom table keeps (perry-runtime
-/// `string::INTERN_MAX_BYTE_LEN`): a longer image string is no key's atom.
+/// The longest spelling the program colours (perry-codegen
+/// `layout_families_colouring`).
 const KEY_MAX_BYTES: usize = 64;
 
 /// R-COLOUR-CONST: the colour `(bit, slot)` of the coloured atom record at
@@ -770,7 +1175,7 @@ mod atom_census_tests {
             [(false, b"name".to_vec())].into_iter().collect();
         let named = format!("@perry_atom_637764 = global {STRING}");
         let census = census_of(&[&named, &format!("@wk = private global {WELL_KNOWN}")]);
-        assert!(census.named.contains(&b"cwd".to_vec()));
+        assert!(census.named.contains(b"cwd".as_slice()));
         assert_eq!(census.unnamed_strings, 0);
         assert!(census.places_every_atom(&keys));
 
@@ -899,6 +1304,113 @@ mod atom_census_tests {
         let record = coloured_record("perry_colour_atom_63776473", "weak_odr", 7, 0);
         add_globals(&mut census, &[(record.as_str(), "perry_atoms")]);
         assert_eq!(census.colours(&keys), vec![row(b"cwds", 7, 0, true)]);
+    }
+
+    /// The censuses of single objects, added in link order, are the census of
+    /// all of them: the later object's colour of a spelling counts.
+    #[test]
+    fn a_census_adds_up_from_the_objects() {
+        let strong = "@perry_atom_63776473 = global { i64, ptr, i8, [3 x i8], i32 } { i64 1, ptr @text, i8 0, [3 x i8] zeroinitializer, i32 0 }";
+        let globals = [
+            (
+                coloured_record("perry_atom_63776473", "weak_odr", 7, 0),
+                "perry_atoms",
+            ),
+            (strong.to_string(), "perry_atoms"),
+            (
+                coloured_record("perry_colour_atom_63776473", "weak_odr", 6, 1),
+                "perry_atoms",
+            ),
+            (
+                image_string("63776473", "cwds", "weak_odr", 28 << 16),
+                "perry_strings",
+            ),
+            (
+                image_string("63776473", "cwds", "weak_odr", 29 << 16),
+                "perry_strings",
+            ),
+            (format!("@anonymous = global {STRING}"), "perry_atoms"),
+        ];
+        let mut all = AtomCensus::default();
+        let mut sum = AtomCensus::default();
+        for (global, section) in &globals {
+            let global = [(global.as_str(), *section)];
+            add_globals(&mut all, &global);
+            let mut one = AtomCensus::default();
+            add_globals(&mut one, &global);
+            sum.add(&one);
+        }
+        assert_eq!(sum, all);
+        // What an archive said is written down and read back between runs.
+        all.entry_layouts.insert((16, 8));
+        all.colour_of.insert(vec![0xff], (1, 2));
+        let text = serde_json::to_string(&all).unwrap();
+        assert_eq!(serde_json::from_str::<AtomCensus>(&text).unwrap(), all);
+        assert_eq!(sum.colour_of[&b"cwds"[..]], (6, 1));
+        assert_eq!(sum.image_colours[&b"cwds"[..]].len(), 2);
+        assert!(sum.strong_named.contains(&b"cwds"[..]) && sum.unnamed_strings == 1);
+    }
+
+    /// A session keeps the censuses of the program it linked last, also when
+    /// one of its objects cannot be read.
+    #[test]
+    fn the_census_of_an_object_that_left_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let object = |name: &str| {
+            let bytes = perry_codegen::linker::compile_ll_to_object(
+                "@object = global i32 0\n",
+                Some("x86_64-unknown-linux-gnu"),
+            );
+            let path = dir.path().join(name);
+            fs::write(&path, bytes.unwrap()).unwrap();
+            path
+        };
+        let (a, b, gone) = (object("a.o"), object("b.o"), dir.path().join("gone.o"));
+        let kept = AtomCensuses::default();
+        let build = |objects: &[&PathBuf]| {
+            let objects: Vec<_> = objects.iter().map(|path| path.to_path_buf()).collect();
+            let names: Vec<_> = objects
+                .iter()
+                .map(|path| Some(path.display().to_string()))
+                .collect();
+            let mut census = LinkCensus::default();
+            let complete = census.add_objects(&objects, &names, Some(&kept)).unwrap();
+            kept.finish("atom census", |input| census.used.contains(input));
+            complete
+        };
+        assert!(build(&[&a, &b]));
+        assert!(kept.keeps(&a) && kept.keeps(&b));
+        assert!(build(&[&b]));
+        assert!(!kept.keeps(&a) && kept.keeps(&b));
+        assert!(!build(&[&a, &gone, &b]));
+        assert!(kept.keeps(&a) && !kept.keeps(&gone) && !kept.keeps(&b));
+    }
+
+    /// Only a census of all that the archives hold may be kept.
+    #[test]
+    fn a_census_says_whether_it_read_every_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let (good, gone) = (dir.path().join("a.a"), dir.path().join("gone.a"));
+        fs::write(&good, "!<arch>\n").unwrap();
+        let read = |archives: &[&PathBuf]| {
+            let archives: Vec<PathBuf> = archives.iter().map(|path| path.to_path_buf()).collect();
+            AtomCensus::default().read_archives(&archives)
+        };
+        assert_eq!(read(&[&good]), (true, true));
+        assert_eq!(read(&[&good, &gone]), (true, false));
+        let junk = dir.path().join("junk.a");
+        fs::write(&junk, "junk").unwrap();
+        assert_eq!(read(&[&good, &junk]), (true, false));
+        assert_eq!(read(&[&good, &dir.path().to_path_buf()]), (true, false));
+
+        // A file that opens and cannot be read. Windows opens no directory.
+        let failed = std::cell::Cell::new(false);
+        let file = fs::OpenOptions::new().write(true).open(&junk).unwrap();
+        let mut file = NotedFile {
+            file,
+            failed: &failed,
+        };
+        assert!(std::io::Read::read(&mut file, &mut [0]).is_err() && failed.get());
     }
 
     /// SEEDEXT1: the slot array is laid out only for the one entry layout

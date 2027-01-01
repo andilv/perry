@@ -5,15 +5,15 @@
 //! [`archive_key`] of every archive in the combination. The archive file names
 //! in the directory are the only input: no variant list exists anywhere.
 #[cfg(feature = "analyzer")]
-use crate::{analyze, Classification, Rule};
-use crate::{archive_digest::archive_digest, parse_table, table::table_text, Table};
-use anyhow::{bail, Context, Result};
+use crate::{Classification, Rule, analyze};
+use crate::{Table, archive_digest::archive_digest, parse_table, table::table_text};
+use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 #[cfg(feature = "analyzer")]
 use std::time::Instant;
 
 /// First line of every sidecar. A different version reads as a missing sidecar.
-pub const SIDECAR_MAGIC: &str = "# perry-gc-effects sidecar v3";
+pub const SIDECAR_MAGIC: &str = "# perry-gc-effects sidecar v4";
 /// File name extension appended to the runtime archive file name.
 pub const SIDECAR_SUFFIX: &str = ".gc-effects";
 
@@ -46,6 +46,10 @@ pub fn sidecar_path(archive: &Path) -> PathBuf {
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+/// Which bytes [`archive_key`] covers and how. Raised with every change of that:
+/// perry keeps digests between runs and takes one only at the same version.
+pub const ARCHIVE_DIGEST_VERSION: u32 = 1;
+
 /// Size and digest of the archive, debug section contents aside.
 pub fn archive_key(path: &Path) -> Result<ArchiveKey> {
     let (size, digest) =
@@ -217,8 +221,8 @@ impl Sidecar {
                     sha256: hash.to_owned(),
                 });
             } else {
-                if !l.starts_with('#') && !l.trim().is_empty() && l.split('\t').count() != 5 {
-                    bail!("{label}: a row must carry throw_class and passes: {l:?}");
+                if !l.starts_with('#') && !l.trim().is_empty() && l.split('\t').count() != 6 {
+                    bail!("{label}: a row must carry throw_class, passes and births_native: {l:?}");
                 }
                 cur.2.push_str(l);
                 cur.2.push('\n');
@@ -472,21 +476,21 @@ mod tests {
     fn format_round_trips_and_has_no_target_or_archives_header() {
         let s = sample();
         let text = s.render();
-        assert!(text.starts_with("# perry-gc-effects sidecar v3\n# analyzer 0.5.0 abc123\n# target linux-x86_64\n[combination runtime]\narchive libperry_runtime.a 10 sha256:"));
+        assert!(text.starts_with("# perry-gc-effects sidecar v4\n# analyzer 0.5.0 abc123\n# target linux-x86_64\n[combination runtime]\narchive libperry_runtime.a 10 sha256:"));
         assert_eq!(
             text.matches("# target").count(),
             1,
             "table header target line dropped"
         );
         assert!(!text.contains("# archives:"));
-        assert!(text.contains("js_a\tLeaf\tno\topen\t-\njs_b\tReenters\tyes\topen\t-\n"));
+        assert!(text.contains("js_a\tLeaf\tno\topen\t-\tno\njs_b\tReenters\tyes\topen\t-\tno\n"));
         assert_eq!(Sidecar::parse(&text, "t").unwrap(), s);
         assert_eq!(Sidecar::parse(&text, "t").unwrap().render(), text);
     }
     #[test]
     fn other_versions_and_damage_do_not_parse() {
         let text = sample().render();
-        assert!(Sidecar::parse(&text.replace("sidecar v3", "sidecar v999"), "t").is_err());
+        assert!(Sidecar::parse(&text.replace("sidecar v4", "sidecar v999"), "t").is_err());
         assert!(Sidecar::parse("", "t").is_err());
         assert!(Sidecar::parse(&text.replace("sha256:", "md5:"), "t").is_err());
         assert!(Sidecar::parse(&text.replace("js_a\tLeaf\tno", "js_a\tLeaf"), "t").is_err());
@@ -547,9 +551,10 @@ mod tests {
         ));
         let mut resized = k_rt.clone();
         resized.size += 1;
-        assert!(s
-            .verified_table("runtime", &[(rt.as_path(), &resized)])
-            .is_err());
+        assert!(
+            s.verified_table("runtime", &[(rt.as_path(), &resized)])
+                .is_err()
+        );
         assert!(matches!(
             s.verified_table("runtime+instr", &[(rt.as_path(), &k_rt)]),
             Err(Mismatch::NoCombination(_))
@@ -559,12 +564,13 @@ mod tests {
             Err(Mismatch::ArchiveCount { .. })
         ));
         // The order is the link order: runtime first.
-        assert!(s
-            .verified_table(
+        assert!(
+            s.verified_table(
                 "runtime+stdlib",
                 &[(st.as_path(), &k_st), (rt.as_path(), &k_rt)],
             )
-            .is_err());
+            .is_err()
+        );
         assert_eq!(combination_name(false), "runtime");
         assert_eq!(combination_name(true), "runtime+stdlib");
     }

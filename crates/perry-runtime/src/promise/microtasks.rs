@@ -8,6 +8,15 @@ use super::*;
 struct MicrotaskRunDepths {
     pump: u32,
     jobs: u32,
+    held: bool,
+}
+
+impl MicrotaskRunDepths {
+    const IDLE: Self = Self {
+        pump: 0,
+        jobs: 0,
+        held: false,
+    };
 }
 
 /// The frame of a dispatched job while it runs: the words of its popped
@@ -68,8 +77,12 @@ crate::perry_thread_local! {
     /// it deliberately ends before rejection processing and timer phases, as
     /// work queued there needs to wake an immediately-following event-loop
     /// wait. Keep both counters in this already-audited TLS holder.
+    /// `held`: a nextTick callback threw, which ended its checkpoint. The jobs
+    /// left wait for the checkpoint after the next callback, or for the end of
+    /// the check phase: Node leaves `processTicksAndRejections` and queues an
+    /// immediate to come back to it.
     static MICROTASK_RUN_DEPTH: std::cell::Cell<MicrotaskRunDepths> = const {
-        std::cell::Cell::new(MicrotaskRunDepths { pump: 0, jobs: 0 })
+        std::cell::Cell::new(MicrotaskRunDepths::IDLE)
     };
 
     /// One-shot: the entry module is ESM and its evaluation checkpoint has
@@ -78,6 +91,9 @@ crate::perry_thread_local! {
     /// (Node runs ESM evaluation as a job inside a microtask checkpoint, so
     /// ticks queued at top level wait for the checkpoint to finish; #788).
     static ESM_EVAL_CHECKPOINT_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// How many `process.nextTick` jobs of this thread ended in a throw.
+    static TICK_THROWS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 
     /// Saved `ASYNC_BOX_EXECUTION_REFS` and `RUNNING_JOBS` depths for nested
     /// microtask runners.
@@ -345,20 +361,6 @@ pub(super) fn test_set_running_jobs(frames: &[(*mut Promise, ClosurePtr, f64, *m
     });
 }
 
-#[cfg(test)]
-pub(super) fn test_running_job(index: usize) -> Option<(usize, usize, u64, usize)> {
-    RUNNING_JOBS.with(|jobs| {
-        jobs.borrow().get(index).map(|j| {
-            (
-                j.promise as usize,
-                j.callback as usize,
-                j.value.to_bits(),
-                j.next as usize,
-            )
-        })
-    })
-}
-
 /// Whether this thread is already executing a microtask pump, including its
 /// rejection and timer phases. Used by the event-path profiler.
 #[inline(always)]
@@ -448,8 +450,10 @@ pub extern "C" fn js_promise_run_before_exit_checkpoint() -> i32 {
         // A rejection listener can queue more jobs after the ordinary job
         // drain. Finish those here too; microtasks alone must not re-emit
         // beforeExit as if a new timer/I/O turn had occurred.
-        if !super::job_queue::eligible_task_pending()
-            && !crate::builtins::queued_microtasks_pending()
+        // The jobs behind a thrown tick wait for that turn.
+        if checkpoint_held()
+            || !super::job_queue::eligible_task_pending()
+                && !crate::builtins::queued_microtasks_pending()
         {
             return ran;
         }
@@ -460,6 +464,21 @@ pub extern "C" fn js_promise_run_before_exit_checkpoint() -> i32 {
 #[used(compiler)]
 static KEEP_PROMISE_RUN_BEFORE_EXIT_CHECKPOINT: extern "C" fn() -> i32 =
     js_promise_run_before_exit_checkpoint;
+
+/// [`run_poll_callback_checkpoint`] for a native library's callback. Returns 1
+/// when one of the ticks threw, which node's `MakeCallback` reports to its
+/// caller. No timer runs here, so none of its ticks is counted.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_run_native_callback_checkpoint() -> i32 {
+    let before = TICK_THROWS.with(|count| count.get());
+    run_poll_callback_checkpoint();
+    i32::from(TICK_THROWS.with(|count| count.get()) != before)
+}
+
+#[cfg(feature = "keepalive-anchors")]
+#[used(compiler)]
+static KEEP_RUN_NATIVE_CALLBACK_CHECKPOINT: extern "C" fn() -> i32 =
+    js_run_native_callback_checkpoint;
 
 // The entry event loop is generated code, so nothing in the Rust runtime
 // references this symbol — anchor it like the other codegen-only hooks so the
@@ -488,6 +507,26 @@ pub fn js_promise_run_microtasks_checkpoint() -> i32 {
 pub fn run_poll_callback_checkpoint() {
     if empty::poll_checkpoint_has_work() {
         run_microtasks(MicrotaskDrainMode::PollCallback);
+    }
+}
+
+/// Whether a thrown nextTick callback held its checkpoint.
+pub(crate) fn checkpoint_held() -> bool {
+    MICROTASK_RUN_DEPTH.with(|depth| depth.get().held)
+}
+
+fn hold_checkpoint(held: bool) {
+    MICROTASK_RUN_DEPTH.with(|depth| {
+        let current = depth.get();
+        depth.set(MicrotaskRunDepths { held, ..current });
+    });
+}
+
+/// The end of the check phase: the checkpoint a thrown nextTick callback held.
+pub(crate) fn run_held_checkpoint() {
+    if checkpoint_held() {
+        hold_checkpoint(false);
+        run_poll_callback_checkpoint();
     }
 }
 
@@ -558,7 +597,7 @@ enum MicrotaskDrainMode {
 /// NaN-box a possibly-null promise pointer so it can be parked in a
 /// `RuntimeHandleScope` (#7497). NaN-boxed rather than `root_raw_*_ptr` because
 /// reading a raw handle back needs `get_raw_*_ptr`, which
-/// `scripts/raw_handle_debt.py` counts; the NaN-boxed round trip is free and is
+/// `scripts/check/raw_handle_debt.py` counts; the NaN-boxed round trip is free and is
 /// the RE-READ these sites exist for.
 #[inline]
 fn boxed_promise(p: *mut Promise) -> f64 {
@@ -628,14 +667,19 @@ fn run_microtasks(mode: MicrotaskDrainMode) -> i32 {
         // async execution-reference stack is needed. The GC/box boundary is
         // still required: synchronous allocation can leave collection work
         // pending even though every callback queue is empty.
-        MICROTASK_RUN_DEPTH.with(|depth| depth.set(MicrotaskRunDepths { pump: 1, jobs: 0 }));
+        MICROTASK_RUN_DEPTH.with(|depth| {
+            depth.set(MicrotaskRunDepths {
+                pump: 1,
+                ..MicrotaskRunDepths::IDLE
+            })
+        });
         // The ordinary callback-timer phase stamps this even with no timers.
         // Keep nodeTiming.loopStart/eventLoopUtilization observable on beforeExit.
         if matches!(mode, MicrotaskDrainMode::EventLoop) {
             crate::perf_hook_slots::note_event_loop_start();
         }
         finish_gc_boundary();
-        MICROTASK_RUN_DEPTH.with(|depth| depth.set(MicrotaskRunDepths { pump: 0, jobs: 0 }));
+        MICROTASK_RUN_DEPTH.with(|depth| depth.set(MicrotaskRunDepths::IDLE));
         bump(&MT_EMPTY_DRAIN_COUNT);
         return 0;
     }
@@ -761,6 +805,8 @@ mod termination;
 pub use termination::abandon_drains_after_termination;
 
 mod empty;
+#[cfg(test)]
+mod job_error_tests;
 
 #[cfg(test)]
 pub(crate) fn empty_checkpoint_eligible_for_test() -> bool {
@@ -768,6 +814,14 @@ pub(crate) fn empty_checkpoint_eligible_for_test() -> bool {
 }
 
 fn finish_gc_boundary() {
+    collect_at_gc_boundary();
+    // A native release the boundary ran can throw, and the loop may end here.
+    if crate::node_submodules::diagnostics::uncaught_work_pending() {
+        crate::node_submodules::diagnostics_channel_drain_uncaught();
+    }
+}
+
+fn collect_at_gc_boundary() {
     let outermost = MICROTASK_RUN_DEPTH.with(|depth| depth.get().pump) == 1;
     let _burst_boundary = outermost.then(crate::gc::allocation_pacing::BurstBoundaryGuard::enter);
     if !(crate::gc::gc_moving_safepoint_enabled() && outermost) {
@@ -809,6 +863,9 @@ fn finish_gc_boundary() {
 /// survive a landing lives behind `ran`'s reference or in TLS, never in
 /// a local.
 fn pump_protected(mode: MicrotaskDrainMode, reentrant: bool, landed: bool, ran: &mut i32) {
+    // A promise or queueMicrotask job threw: the drain goes on inside the
+    // microtask queue, ahead of any tick.
+    let mut resumes_jobs = false;
     if landed {
         // A job that threw while running in the active context (see
         // `enter_job_context`) left any `enterWith` entries there. Drop them
@@ -831,7 +888,7 @@ fn pump_protected(mode: MicrotaskDrainMode, reentrant: bool, landed: bool, ran: 
             crate::snap_census::job_exit();
         }
         restore_all_microtask_contexts();
-        crate::builtins::restore_queued_microtask_contexts();
+        let in_tick = crate::builtins::restore_queued_microtask_contexts();
         // A microtask's callback threw and unwound here. Read the
         // exception, clear it, and reject the `next` promise of the
         // microtask that was running. The caller runs this recovery under
@@ -860,6 +917,10 @@ fn pump_protected(mode: MicrotaskDrainMode, reentrant: bool, landed: bool, ran: 
             jobs.truncate(base.jobs as usize);
             thrower
         });
+        resumes_jobs = thrower.is_some();
+        if in_tick && thrower.is_none() {
+            TICK_THROWS.with(|count| count.set(count.get().wrapping_add(1)));
+        }
         INLINE_TRAP.with(|c| c.set(thrower.map_or(InlineTrap::empty(), |t| t.saved_trap)));
         unwind_async_box_execution_refs(base.box_refs as usize);
         let cur = thrower.map_or(std::ptr::null_mut(), |t| t.promise);
@@ -882,13 +943,34 @@ fn pump_protected(mode: MicrotaskDrainMode, reentrant: bool, landed: bool, ran: 
                         exc.value(),
                     );
                 } else {
-                    crate::node_submodules::diagnostics::schedule_uncaught(
+                    let ends_checkpoint = in_tick
+                        && thrower.is_none()
+                        && !reentrant
+                        && crate::async_context::job_domain::current().is_none()
+                        && matches!(
+                            mode,
+                            MicrotaskDrainMode::EventLoop
+                                | MicrotaskDrainMode::BeforeExit
+                                | MicrotaskDrainMode::MicrotasksOnly
+                                | MicrotaskDrainMode::PollCallback
+                        );
+                    hold_checkpoint(ends_checkpoint);
+                    crate::node_submodules::diagnostics::report_job_uncaught(
                         crate::node_submodules::diagnostics::UncaughtError::Caught(exc),
                     );
                 }
                 *ran += 1;
             }
         }
+    }
+
+    // Only the event loop's own checkpoint waits for the callback that releases
+    // a held one; every other checkpoint follows a callback or has no event
+    // loop to wait for.
+    let mut held = checkpoint_held();
+    if held && !landed && !matches!(mode, MicrotaskDrainMode::EventLoop) {
+        hold_checkpoint(false);
+        held = false;
     }
 
     // Cached profile flag — set once by mt_profile_register() above.
@@ -918,13 +1000,16 @@ fn pump_protected(mode: MicrotaskDrainMode, reentrant: bool, landed: bool, ran: 
         crate::async_hook_slots::init_esm_evaluation_promise();
     }
     let mut esm_defer_tick_drain = if ticks_allowed {
-        esm_checkpoint || (reentrant && mid_promise_job)
+        esm_checkpoint || resumes_jobs || (reentrant && mid_promise_job)
     } else {
         // PromiseJobsOnly never drains ticks; leave the one-shot ESM flag
         // for the first real checkpoint to consume.
         false
     };
     loop {
+        if held {
+            break;
+        }
         let ran_before_checkpoint = *ran;
 
         // Node runs process.nextTick jobs before regular microtasks, while
@@ -934,6 +1019,11 @@ fn pump_protected(mode: MicrotaskDrainMode, reentrant: bool, landed: bool, ran: 
         }
 
         loop {
+            // After a callback of this drain; this frame holds no heap address
+            // between two jobs. A host heap has its own policy.
+            if *ran != ran_before_checkpoint && !native_mode(mode) {
+                crate::gc::HookWindow::between_callbacks();
+            }
             let t0 = if prof {
                 Some(std::time::Instant::now())
             } else {
@@ -1220,9 +1310,8 @@ fn pump_protected(mode: MicrotaskDrainMode, reentrant: bool, landed: bool, ran: 
                     // before the context switch and the hooks, which can
                     // collect; the popped entry is no longer a scanned root.
                     let scope = crate::gc::RuntimeHandleScope::new();
-                    if let Some(state) = crate::async_hook_slots::resource_state::get(async_id) {
-                        scope.root_raw_mut_ptr(state);
-                    }
+                    let _state = crate::async_hook_slots::resource_state::get(async_id)
+                        .map(|state| scope.root_raw_mut_ptr(state));
                     let outer_handle = scope.root_raw_mut_ptr(outer);
                     let inner_handle = scope.root_nanbox_f64(inner);
                     enter_microtask_context(context);
@@ -1460,6 +1549,7 @@ fn pump_protected(mode: MicrotaskDrainMode, reentrant: bool, landed: bool, ran: 
             | MicrotaskDrainMode::BeforeExit
             | MicrotaskDrainMode::PollCallback
     ) && !reentrant
+        && !held
     {
         super::rejection::process_rejections();
     }
@@ -1530,37 +1620,8 @@ fn propagate_callback_result(result: f64, next: *mut Promise) {
     if next.is_null() {
         return;
     }
-    // The result-capability's [[Resolve]] is the Promise Resolve Function
-    // (27.2.1.3.2). Two spec steps the old direct-store path skipped:
-    //
-    //   step 6 — SameValue(resolution, promise): a reaction that returns its own
-    //     chained promise is a cycle → reject `next` with a TypeError.
-    //   steps 8-12 — Get(resolution, "then") and, if callable, assimilate the
-    //     thenable (running its `then` as a job) rather than fulfilling with the
-    //     thenable object verbatim. A throwing `then` getter rejects `next`.
-    //
-    // `promise_resolve_assimilating` performs steps 8-12 (and keeps the native-
-    // promise fast adopt path, so the steady-state async case is unchanged).
-    let bits = result.to_bits();
-    if (bits & crate::value::TAG_MASK) == crate::value::POINTER_TAG {
-        let ptr = (bits & crate::value::POINTER_MASK) as usize;
-        if ptr == next as usize {
-            // #5437: `result == next` is only a genuine chaining cycle when
-            // `next` is still PENDING (`p = x.then(() => p)`). In the async-step
-            // steady state, `js_async_step_done` already resolved this result
-            // promise before the thunk returned it, so `next` is already
-            // fulfilled and re-resolving it with itself is a harmless no-op,
-            // NOT a cycle. Only reject when still pending.
-            if unsafe { (*next).state } != PromiseState::Pending {
-                return;
-            }
-            let msg = b"Chaining cycle detected for promise #<Promise>";
-            let s = crate::string::js_string_from_bytes(msg.as_ptr(), msg.len() as u32);
-            let err_ptr = crate::error::js_typeerror_new(s);
-            let err = f64::from_bits(crate::value::JSValue::pointer(err_ptr as *const u8).bits());
-            js_promise_reject(next, err);
-            return;
-        }
-    }
+    // The result capability's [[Resolve]] (27.2.1.3.2). A `next` that is already
+    // settled stays as it is: an async step settles its result promise before
+    // the thunk returns that same promise.
     crate::promise::assimilate::promise_resolve_assimilating(next, result);
 }

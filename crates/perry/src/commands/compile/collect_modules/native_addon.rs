@@ -1,21 +1,24 @@
 //! Authorize and collect Node-API addon inputs for the authenticated sidecar.
 
 use anyhow::Result;
+use perry_parser::reads::{self, AskPath};
 mod discovery;
 mod imports;
+mod settings;
 pub(in crate::commands::compile) use discovery::collect_declared_addons;
-use std::fs;
+pub(super) use settings::refuse_unapproved_addon_package;
 use std::path::PathBuf;
 
 // Parent (`collect_modules`) private imports are visible to this child module.
+use super::ModuleWalk;
 use super::has_perry_native_library;
-use super::CompilationContext;
-use crate::commands::compile::NativeAddonModule;
+use super::static_require_transform::exported_requests;
+use crate::commands::compile::{NativeAddonModule, host_config};
 
 fn nearest_package_root(path: &std::path::Path) -> Option<PathBuf> {
     let mut dir = path.parent();
     while let Some(candidate) = dir {
-        if candidate.join("package.json").exists() {
+        if candidate.join("package.json").ask_exists() {
             return Some(candidate.to_path_buf());
         }
         dir = candidate.parent();
@@ -24,11 +27,10 @@ fn nearest_package_root(path: &std::path::Path) -> Option<PathBuf> {
 }
 
 fn package_root_for_compile_package(
-    ctx: &CompilationContext,
+    ctx: &ModuleWalk<'_>,
     path: &std::path::Path,
 ) -> Option<PathBuf> {
-    ctx.compile_package_dirs
-        .iter()
+    ctx.compile_package_dirs()
         .filter(|dir| path.starts_with(dir))
         .max_by_key(|dir| dir.components().count())
         .cloned()
@@ -36,7 +38,7 @@ fn package_root_for_compile_package(
 }
 
 fn package_name_from_package_json(package_root: &std::path::Path) -> Option<String> {
-    let package_json = fs::read_to_string(package_root.join("package.json")).ok()?;
+    let package_json = reads::read_to_string(package_root.join("package.json")).ok()?;
     let parsed = serde_json::from_str::<serde_json::Value>(&package_json).ok()?;
     parsed
         .get("name")
@@ -45,7 +47,7 @@ fn package_name_from_package_json(package_root: &std::path::Path) -> Option<Stri
 }
 
 fn package_identity_from_package_json(package_root: &std::path::Path) -> Option<(String, String)> {
-    let package_json = fs::read_to_string(package_root.join("package.json")).ok()?;
+    let package_json = reads::read_to_string(package_root.join("package.json")).ok()?;
     let parsed = serde_json::from_str::<serde_json::Value>(&package_json).ok()?;
     let name = parsed.get("name")?.as_str()?.to_string();
     let version = parsed
@@ -73,11 +75,11 @@ fn package_path(node_modules: &std::path::Path, name: &str) -> PathBuf {
 /// every directory above the payload; only the wrapper's own `node_modules`
 /// links it.
 fn approved_owner_package(
-    ctx: &CompilationContext,
+    ctx: &ModuleWalk<'_>,
     package_root: &std::path::Path,
     actual_name: &str,
 ) -> Option<String> {
-    if ctx.native_addon_packages.contains(actual_name) {
+    if ctx.config.native_addon_packages.contains(actual_name) {
         return Some(actual_name.to_string());
     }
     for node_modules in package_root.ancestors().filter(|ancestor| {
@@ -85,9 +87,9 @@ fn approved_owner_package(
             .file_name()
             .is_some_and(|name| name == "node_modules")
     }) {
-        for allowed in &ctx.native_addon_packages {
+        for allowed in ctx.config.native_addon_packages {
             let manifest =
-                fs::read_to_string(package_path(node_modules, allowed).join("package.json"))
+                reads::read_to_string(package_path(node_modules, allowed).join("package.json"))
                     .ok()
                     .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
             let declares_payload = manifest.as_ref().is_some_and(|manifest| {
@@ -105,37 +107,111 @@ fn approved_owner_package(
             }
         }
     }
-    let payload = package_root.canonicalize().ok()?;
-    ctx.native_addon_wrapper_roots.iter().find_map(|wrapper| {
-        declared_dependencies(wrapper)
-            .iter()
-            .any(|dependency| {
-                dependency == actual_name
-                    && resolve_package_from(wrapper, dependency).as_deref()
-                        == Some(payload.as_path())
-            })
-            .then(|| package_name_from_package_json(wrapper))
-            .flatten()
-    })
+    let payload = package_root.ask_canonicalize().ok()?;
+    ctx.native_addon_wrapper_roots()
+        .into_iter()
+        .find_map(|wrapper| {
+            declared_dependencies(wrapper)
+                .iter()
+                .any(|dependency| {
+                    dependency == actual_name
+                        && resolve_package_from(wrapper, dependency).as_deref()
+                            == Some(payload.as_path())
+                })
+                .then(|| package_name_from_package_json(wrapper))
+                .flatten()
+        })
+}
+
+/// The package that `payload`, a platform package, belongs to: the one whose
+/// name it extends (`@scope/addon` for `@scope/addon-linux-x64-gnu`) and that
+/// declares it.
+fn addon_wrapper(payload_root: &std::path::Path, payload: &str) -> Option<String> {
+    payload
+        .match_indices('-')
+        .map(|(at, _)| &payload[..at])
+        .find(|wrapper| {
+            resolve_package_from(payload_root, wrapper)
+                .is_some_and(|root| declared_dependencies(&root).iter().any(|d| d == payload))
+        })
+        .map(str::to_string)
 }
 
 /// Record the package root of a walked module when it is an allowlisted
 /// Node-API wrapper, so its platform payloads can be approved through it.
-pub(super) fn note_native_addon_wrapper(ctx: &mut CompilationContext, module: &std::path::Path) {
-    if ctx.native_addon_packages.is_empty() {
+pub(super) fn note_native_addon_wrapper(ctx: &mut ModuleWalk<'_>, module: &std::path::Path) {
+    if ctx.config.native_addon_packages.is_empty() {
         return;
     }
     let Some(root) = nearest_package_root(module) else {
         return;
     };
-    if ctx.native_addon_wrapper_roots.contains(&root) {
+    if ctx.view.native_addon_wrapper_roots().contains(&root) {
         return;
     }
     if package_name_from_package_json(&root)
-        .is_some_and(|name| ctx.native_addon_packages.contains(&name))
+        .is_some_and(|name| ctx.config.native_addon_packages.contains(&name))
     {
-        ctx.native_addon_wrapper_roots.insert(root);
+        ctx.out.native_addon_wrapper_roots.insert(root);
     }
+}
+
+/// The modules that `module`, a file of an approved package, may load by a name
+/// computed for its platform, so that no import edge leads to them: the
+/// JavaScript that stands for an addon (`"./addon.node": "./index.cjs"` in
+/// `exports`) and the JSON that a platform package exports. The approved package
+/// may itself be the platform package: one that names an `os` or a `cpu`.
+pub(super) fn platform_package_modules(
+    ctx: &ModuleWalk<'_>,
+    module: &std::path::Path,
+) -> Vec<PathBuf> {
+    if ctx.config.native_addon_packages.is_empty() {
+        return Vec::new();
+    }
+    let Some(root) = nearest_package_root(module).filter(|root| {
+        package_name_from_package_json(root)
+            .is_some_and(|name| ctx.config.native_addon_packages.contains(&name))
+    }) else {
+        return Vec::new();
+    };
+    let platform = dependencies_in(&root, &["optionalDependencies"]);
+    wrapper_packages(&root)
+        .into_iter()
+        .flat_map(|(name, package)| {
+            let data = platform.contains(&name) || (name.is_empty() && names_a_platform(&package));
+            exported_requests(&package)
+                .into_iter()
+                .filter(move |(request, file)| {
+                    match file.extension().and_then(|extension| extension.to_str()) {
+                        Some("node") => false,
+                        Some("json") => data,
+                        _ => request.ends_with(".node"),
+                    }
+                })
+        })
+        .map(|(_, file)| file)
+        .collect()
+}
+
+fn names_a_platform(package_root: &std::path::Path) -> bool {
+    reads::read_to_string(package_root.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .is_some_and(|manifest| manifest.get("os").or(manifest.get("cpu")).is_some())
+}
+
+/// The approved package at `root` and the packages it declares, by name.
+pub(in crate::commands::compile) fn wrapper_packages(
+    root: &std::path::Path,
+) -> Vec<(String, PathBuf)> {
+    declared_dependencies(root)
+        .into_iter()
+        .filter_map(|name| {
+            let package = resolve_package_from(root, &name)?;
+            Some((name, package))
+        })
+        .chain([(String::new(), root.to_path_buf())])
+        .collect()
 }
 
 /// The canonical root of package `name` as Node resolves it from package
@@ -143,18 +219,22 @@ pub(super) fn note_native_addon_wrapper(ctx: &mut CompilationContext, module: &s
 fn resolve_package_from(from: &std::path::Path, name: &str) -> Option<PathBuf> {
     from.ancestors()
         .map(|ancestor| package_path(&ancestor.join("node_modules"), name))
-        .find(|candidate| candidate.join("package.json").is_file())
-        .and_then(|candidate| candidate.canonicalize().ok())
+        .find(|candidate| candidate.join("package.json").ask_is_file())
+        .and_then(|candidate| candidate.ask_canonicalize().ok())
 }
 
 fn declared_dependencies(package_root: &std::path::Path) -> Vec<String> {
-    let Some(manifest) = fs::read_to_string(package_root.join("package.json"))
+    dependencies_in(package_root, &["dependencies", "optionalDependencies"])
+}
+
+fn dependencies_in(package_root: &std::path::Path, sections: &[&str]) -> Vec<String> {
+    let Some(manifest) = reads::read_to_string(package_root.join("package.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
     else {
         return Vec::new();
     };
-    ["dependencies", "optionalDependencies"]
+    sections
         .iter()
         .filter_map(|section| manifest.get(section).and_then(|value| value.as_object()))
         .flat_map(|dependencies| dependencies.keys().cloned())
@@ -192,7 +272,7 @@ fn validate_node_api_binary(
     std::collections::BTreeSet<perry_runtime_manifest::NodeApiReach>,
     std::collections::BTreeSet<String>,
 )> {
-    let bytes = fs::read(path)?;
+    let bytes = reads::read(path)?;
     let file = object::File::parse(&*bytes).map_err(|error| {
         anyhow::anyhow!(
             "approved Node-API addon `{}` is not a supported Mach-O, ELF, or PE binary: {error}",
@@ -226,17 +306,28 @@ fn path_is_inside_node_modules(path: &std::path::Path) -> bool {
     })
 }
 
+/// Whether the project lets this `.node` file run.
+pub(super) fn is_approved_addon(ctx: &ModuleWalk<'_>, canonical: &std::path::Path) -> bool {
+    ctx.config.native_addon_paths.contains_key(canonical)
+        || nearest_package_root(canonical).is_some_and(|root| {
+            path_is_inside_node_modules(&root)
+                && package_name_from_package_json(&root)
+                    .is_some_and(|name| approved_owner_package(ctx, &root, &name).is_some())
+        })
+}
+
 /// Record an approved `.node` graph member or emit the existing actionable
 /// unsupported-addon diagnostic. The returned logical id is the only path
 /// that generated code may pass to the authenticated runtime loader.
 pub(super) fn collect_node_addon_request(
-    ctx: &mut CompilationContext,
+    ctx: &mut ModuleWalk<'_>,
     canonical: &std::path::Path,
+    target: Option<&str>,
 ) -> Result<Option<String>> {
     if canonical.extension().and_then(|ext| ext.to_str()) != Some("node") {
         return Ok(None);
     }
-    if let Some(project_path) = ctx.native_addon_paths.get(canonical).cloned() {
+    if let Some(project_path) = ctx.config.native_addon_paths.get(canonical).cloned() {
         // Keep project entries in a namespace that cannot collide with the
         // existing `<package>/<entry>` logical-id scheme.
         let logical_id = format!("$project/{project_path}");
@@ -249,7 +340,8 @@ pub(super) fn collect_node_addon_request(
             .file_name()
             .map(PathBuf::from)
             .ok_or_else(|| anyhow::anyhow!("Node-API addon path has no filename"))?;
-        ctx.native_addons
+        ctx.out
+            .native_addons
             .entry(logical_id.clone())
             .or_insert_with(|| NativeAddonModule {
                 logical_id: logical_id.clone(),
@@ -266,14 +358,9 @@ pub(super) fn collect_node_addon_request(
             });
         return Ok(Some(logical_id));
     }
-    let package_root = nearest_package_root(canonical);
-    if package_root
-        .as_deref()
-        .is_some_and(|root| parcel_facade_without_approval(ctx, root))
-    {
-        return Ok(None);
-    }
-    let Some(package_root) = package_root.filter(|root| path_is_inside_node_modules(root)) else {
+    let Some(package_root) =
+        nearest_package_root(canonical).filter(|root| path_is_inside_node_modules(root))
+    else {
         anyhow::bail!(
             "`{}` is a project-owned Node native addon and is not authorized. Add its exact project-relative path to `perry.nativeAddonPaths` (for example `\"nativeAddonPaths\": [\"native/addon.node\"]`).",
             canonical.display()
@@ -282,13 +369,13 @@ pub(super) fn collect_node_addon_request(
     let (actual_package, version) = package_identity_from_package_json(&package_root)
         .unwrap_or_else(|| (package_root.display().to_string(), "0.0.0".to_string()));
     let Some(owner_package) = approved_owner_package(ctx, &package_root, &actual_package) else {
+        let package =
+            addon_wrapper(&package_root, &actual_package).unwrap_or_else(|| actual_package.clone());
+        settings::refuse_target_without_addons(&package, target)?;
         anyhow::bail!(
-            "`{}` is a Node native addon (`{}`).\n\
-             Perry executes `.node` / Node-API addons only when the host project lists the owning package in `perry.nativeAddons`. \
-             Add an exact `{}` entry, choose a pure JS/TS package, or replace the native boundary with a Perry native binding (`perry.nativeLibrary` / perry-ffi).",
-            actual_package,
+            "`{actual_package}` is a Node native addon (`{}`).\n{}",
             canonical.display(),
-            actual_package,
+            settings::lines_to_add(&package, target),
         );
     };
     let (reach, node_api_imports) = validate_node_api_binary(canonical)?;
@@ -301,7 +388,8 @@ pub(super) fn collect_node_addon_request(
         actual_package,
         normalized_relative(&entry_relative)
     );
-    ctx.native_addons
+    ctx.out
+        .native_addons
         .entry(logical_id.clone())
         .or_insert_with(|| NativeAddonModule {
             logical_id: logical_id.clone(),
@@ -324,7 +412,7 @@ pub(super) fn collect_node_addon_request(
 /// archives. Its logical id is the native one, `<package>/<entry>`, so the same
 /// requests resolve to it; no `.node` file needs to exist.
 pub(super) fn collect_linked_wasm_addon(
-    ctx: &mut CompilationContext,
+    ctx: &mut ModuleWalk<'_>,
     package_root: &std::path::Path,
     entry: &str,
     _archives: Vec<PathBuf>,
@@ -340,7 +428,8 @@ pub(super) fn collect_linked_wasm_addon(
         actual_package,
         normalized_relative(&entry_relative)
     );
-    ctx.native_addons
+    ctx.out
+        .native_addons
         .entry(logical_id.clone())
         .or_insert_with(|| NativeAddonModule {
             logical_id,
@@ -362,19 +451,16 @@ pub(super) fn collect_linked_wasm_addon(
 /// Returns true exactly for `.node` inputs handled as sidecar graph members so
 /// the caller can stop before attempting to parse native bytes as source.
 pub(super) fn collect_or_refuse_node_addon(
-    ctx: &mut CompilationContext,
+    ctx: &mut ModuleWalk<'_>,
     canonical: &std::path::Path,
     target: Option<&str>,
 ) -> Result<bool> {
     if canonical.extension().and_then(|ext| ext.to_str()) == Some("node")
-        && (nearest_package_root(canonical)
-            .as_deref()
-            .is_some_and(|root| parcel_facade_without_approval(ctx, root))
-            || is_other_target_package_addon(ctx, canonical, target))
+        && is_other_target_package_addon(ctx, canonical, target)
     {
         return Ok(true);
     }
-    collect_node_addon_request(ctx, canonical).map(|request| request.is_some())
+    collect_node_addon_request(ctx, canonical, target).map(|request| request.is_some())
 }
 
 /// A package's prebuilt binary for another platform is not part of this
@@ -384,11 +470,11 @@ pub(super) fn collect_or_refuse_node_addon(
 /// edge is left unresolved, so its `require` throws the same way. Exact
 /// project paths (`perry.nativeAddonPaths`) keep their target check.
 pub(super) fn is_other_target_package_addon(
-    ctx: &CompilationContext,
+    ctx: &ModuleWalk<'_>,
     canonical: &std::path::Path,
     target: Option<&str>,
 ) -> bool {
-    if ctx.native_addon_paths.contains_key(canonical)
+    if ctx.config.native_addon_paths.contains_key(canonical)
         || !nearest_package_root(canonical)
             .as_deref()
             .is_some_and(path_is_inside_node_modules)
@@ -398,38 +484,30 @@ pub(super) fn is_other_target_package_addon(
     discovery::is_other_target_addon(canonical, target)
 }
 
-fn parcel_facade_without_approval(ctx: &CompilationContext, root: &std::path::Path) -> bool {
-    package_is_parcel_watcher_facade(root)
-        && package_name_from_package_json(root)
-            .is_none_or(|name| approved_owner_package(ctx, root, &name).is_none())
-}
-
-fn package_is_parcel_watcher_facade(package_root: &std::path::Path) -> bool {
-    package_name_from_package_json(package_root)
-        .is_some_and(|name| name == "@parcel/watcher" || name.starts_with("@parcel/watcher-"))
-}
-
 fn find_node_addon_file(dir: &std::path::Path, max_depth: usize) -> Option<PathBuf> {
     if max_depth == 0 {
         return None;
     }
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(entries) = reads::read_dir(dir) else {
         return None;
     };
-    for entry in entries.flatten() {
+    for entry in entries {
         let path = entry.path();
         let file_name = entry.file_name();
         let file_name = file_name.to_string_lossy();
         if file_name == "node_modules" || file_name == ".git" {
             continue;
         }
-        if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("node") {
+        // The name first: each question to the disk is asked again before a kept
+        // build is used, and a wildcard looks at every installed package.
+        if path.extension().and_then(|ext| ext.to_str()) == Some("node") && path.ask_is_file() {
             return Some(path);
         }
-        if path.is_dir() {
-            if let Some(found) = find_node_addon_file(&path, max_depth - 1) {
-                return Some(found);
-            }
+        if max_depth > 1
+            && path.ask_is_dir()
+            && let Some(found) = find_node_addon_file(&path, max_depth - 1)
+        {
+            return Some(found);
         }
     }
     None
@@ -453,34 +531,34 @@ fn node_addon_marker(package_root: &std::path::Path) -> Option<(&'static str, St
 /// that are actually selected explicitly.
 fn wildcard_node_addon_marker(package_root: &std::path::Path) -> Option<(&'static str, String)> {
     let binding_gyp = package_root.join("binding.gyp");
-    if binding_gyp.exists() {
+    if binding_gyp.ask_exists() {
         return Some(("binding.gyp", binding_gyp.display().to_string()));
     }
     let prebuilds = package_root.join("prebuilds");
-    if prebuilds.is_dir() {
+    if prebuilds.ask_is_dir() {
         return Some(("prebuilds/", prebuilds.display().to_string()));
     }
     let package_json_path = package_root.join("package.json");
-    if let Ok(package_json) = fs::read_to_string(&package_json_path) {
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&package_json) {
-            if parsed
-                .get("gypfile")
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false)
-            {
-                return Some((
-                    "package.json gypfile",
-                    package_json_path.display().to_string(),
-                ));
-            }
-            if package_json_dependency_uses_native_addon_loader(&parsed, "node-gyp-build")
-                || package_json_dependency_uses_native_addon_loader(&parsed, "bindings")
-            {
-                return Some((
-                    "native addon loader dependency",
-                    package_json_path.display().to_string(),
-                ));
-            }
+    if let Ok(package_json) = reads::read_to_string(&package_json_path)
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&package_json)
+    {
+        if parsed
+            .get("gypfile")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            return Some((
+                "package.json gypfile",
+                package_json_path.display().to_string(),
+            ));
+        }
+        if package_json_dependency_uses_native_addon_loader(&parsed, "node-gyp-build")
+            || package_json_dependency_uses_native_addon_loader(&parsed, "bindings")
+        {
+            return Some((
+                "native addon loader dependency",
+                package_json_path.display().to_string(),
+            ));
         }
     }
     if let Some(node_file) = find_node_addon_file(package_root, 1) {
@@ -497,9 +575,7 @@ fn wildcard_node_addon_marker(package_root: &std::path::Path) -> Option<(&'stati
 pub(in crate::commands::compile) fn package_has_unsupported_node_addon(
     package_root: &std::path::Path,
 ) -> bool {
-    !has_perry_native_library(package_root)
-        && !package_is_parcel_watcher_facade(package_root)
-        && wildcard_node_addon_marker(package_root).is_some()
+    !has_perry_native_library(package_root) && wildcard_node_addon_marker(package_root).is_some()
 }
 
 fn package_json_dependency_uses_native_addon_loader(
@@ -529,8 +605,9 @@ fn package_json_dependency_uses_native_addon_loader(
 /// `.node` file and a package.json) can be reached without its root ever being
 /// classified. Guard the read itself so the diagnostic is the same either way.
 pub(super) fn refuse_compile_package_native_addon(
-    ctx: &mut CompilationContext,
+    ctx: &mut ModuleWalk<'_>,
     canonical: &std::path::Path,
+    target: Option<&str>,
 ) -> Result<()> {
     let Some(package_root) = package_root_for_compile_package(ctx, canonical) else {
         return Ok(());
@@ -541,19 +618,13 @@ pub(super) fn refuse_compile_package_native_addon(
     // `.node` edge is collected, so scanning the host root here would reject
     // an authorized addon merely because Bun-root routing selected the host
     // JS. Keep checking symlinked/file: dependency roots outside node_modules.
-    if ctx.cache_root.starts_with(&package_root) {
+    if ctx.config.cache_root.starts_with(&package_root) {
         return Ok(());
     }
-    if !ctx
-        .checked_compile_package_native_addon_roots
-        .insert(package_root.clone())
-    {
+    if !ctx.check_native_addon_root(&package_root) {
         return Ok(());
     }
     if has_perry_native_library(&package_root) {
-        return Ok(());
-    }
-    if package_is_parcel_watcher_facade(&package_root) {
         return Ok(());
     }
     if package_name_from_package_json(&package_root)
@@ -566,18 +637,15 @@ pub(super) fn refuse_compile_package_native_addon(
     };
     let package_name = package_name_from_package_json(&package_root)
         .unwrap_or_else(|| package_root.display().to_string());
+    settings::refuse_target_without_addons(&package_name, target)?;
     anyhow::bail!(
-        "package `{}` is in `perry.compilePackages` but uses a Node native addon ({}) at {}.\n\
-         Perry loads `.node` / Node-API addons only through an explicit host policy. \
-         Add an exact `{}` entry to `perry.nativeAddons`, remove the package from \
-         `perry.compilePackages`, choose a pure JS/TS package, or replace the native \
-         boundary with a Perry native binding (`perry.nativeLibrary` / perry-ffi).",
-        package_name,
-        marker,
-        marker_path,
-        package_name
+        "package `{package_name}` is in `perry.compilePackages` but uses a Node native addon \
+         ({marker}) at {marker_path}.\n{}",
+        settings::lines_to_add(&package_name, target)
     );
 }
 
 #[cfg(test)]
 mod binary_tests;
+#[cfg(test)]
+mod scan_tests;

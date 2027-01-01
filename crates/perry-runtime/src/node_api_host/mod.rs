@@ -1,4 +1,3 @@
-#![allow(clippy::missing_safety_doc)]
 //! Node-API host core (#8523).
 //!
 //! Addons see opaque `napi_value` tokens, never Perry heap addresses. A token
@@ -31,20 +30,20 @@ mod tsfn;
 mod values;
 
 use std::cell::RefCell;
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{CStr, c_char, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use async_work::*;
-pub use bigint::*;
+pub(crate) use bigint::*;
 pub use buffers::*;
 pub use functions::*;
 pub use lifecycle::*;
 pub use loader::*;
 pub use metadata::*;
-pub use modules::*;
-pub use promises::*;
+pub(crate) use modules::*;
+pub(crate) use promises::*;
 pub use properties::*;
-pub use scopes::*;
+pub(crate) use scopes::*;
 pub use tsfn::*;
 pub use values::*;
 
@@ -95,6 +94,39 @@ pub enum NapiStatus {
     CannotRunJs = 23,
 }
 
+impl NapiStatus {
+    /// Node's text for the status (`error_messages` in `js_native_api_v8.cc`).
+    /// node-addon-api throws it as the message of an `Error`.
+    const fn text(self) -> Option<&'static CStr> {
+        Some(match self {
+            Self::Ok => return None,
+            Self::InvalidArg => c"Invalid argument",
+            Self::ObjectExpected => c"An object was expected",
+            Self::StringExpected => c"A string was expected",
+            Self::NameExpected => c"A string or symbol was expected",
+            Self::FunctionExpected => c"A function was expected",
+            Self::NumberExpected => c"A number was expected",
+            Self::BooleanExpected => c"A boolean was expected",
+            Self::ArrayExpected => c"An array was expected",
+            Self::GenericFailure => c"Unknown failure",
+            Self::PendingException => c"An exception is pending",
+            Self::Cancelled => c"The async work item was cancelled",
+            Self::EscapeCalledTwice => c"napi_escape_handle already called on scope",
+            Self::HandleScopeMismatch => c"Invalid handle scope usage",
+            Self::CallbackScopeMismatch => c"Invalid callback scope usage",
+            Self::QueueFull => c"Thread-safe function queue is full",
+            Self::Closing => c"Thread-safe function handle is closing",
+            Self::BigintExpected => c"A bigint was expected",
+            Self::DateExpected => c"A date was expected",
+            Self::ArraybufferExpected => c"An arraybuffer was expected",
+            Self::DetachableArraybufferExpected => c"A detachable arraybuffer was expected",
+            Self::WouldDeadlock => c"Main thread would deadlock",
+            Self::NoExternalBuffersAllowed => c"External buffers are not allowed",
+            Self::CannotRunJs => c"Cannot run JavaScript",
+        })
+    }
+}
+
 #[repr(C)]
 pub struct NapiExtendedErrorInfo {
     pub error_message: *const c_char,
@@ -138,7 +170,17 @@ fn decode_handle(handle: *mut c_void) -> Option<(usize, u32)> {
     Some((index, (word >> HANDLE_INDEX_BITS) as u32))
 }
 
+/// The name an addon holds for a reference or an async work item. It is never
+/// given out twice, so one that was deleted cannot name a later record, as the
+/// address of a freed record could. A multiple of 16, the spacing the
+/// pointer-keyed maps expect.
+fn fresh_token() -> usize {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    (NEXT.fetch_add(1, Ordering::Relaxed) as usize) << 4
+}
+
 pub(crate) struct ReferenceRecord {
+    token: usize,
     env_serial: u64,
     value_bits: u64,
     /// `value_bits` is held weakly: the count is 0 and the value is an object
@@ -148,7 +190,6 @@ pub(crate) struct ReferenceRecord {
     /// Primitive values cannot be weak targets and stay strong at count 0.
     weak: bool,
     refcount: u32,
-    deleted: bool,
     /// A rooted WeakRef to the metadata payload and its scalar finalizer id;
     /// neither the object address nor the native payload is retained strongly.
     finalizer_link: Option<(u64, u64)>,
@@ -159,6 +200,10 @@ pub(crate) struct NativeCallbackRecord {
     pub data: usize,
     /// The addon that created the function; see [`modules::ModuleRecord`].
     pub module: Option<u32>,
+    /// The class of a constructor or of a prototype method: the index of the
+    /// constructor's own record. V8 binds such a method to its class with a
+    /// signature; accessors and static methods have none.
+    pub class: Option<usize>,
 }
 
 pub(crate) struct CallbackInfoRecord {
@@ -223,20 +268,14 @@ pub(crate) struct Env {
     cleanup_order: u64,
     external_memory: i64,
     pending_exception_bits: Option<u64>,
-    /// The last call's status and message: two stores per call. The
-    /// NUL-terminated copy `napi_get_last_error_info` hands out is made there,
-    /// its only reader, and only when the message changed.
+    /// The last call's status, published by `napi_get_last_error_info`.
     last_status: NapiStatus,
-    last_message: &'static str,
-    /// The message `last_error_message` holds a copy of.
-    copied_message: &'static str,
-    last_error_message: CString,
     error_info: NapiExtendedErrorInfo,
 }
 
 impl Env {
     fn new(serial: u64) -> Self {
-        let mut env = Self {
+        Self {
             serial,
             slots: Vec::new(),
             handle_top: 0,
@@ -269,38 +308,29 @@ impl Env {
             external_memory: 0,
             pending_exception_bits: None,
             last_status: NapiStatus::Ok,
-            last_message: "napi_ok",
-            copied_message: "napi_ok",
-            last_error_message: CString::new("napi_ok").unwrap(),
             error_info: NapiExtendedErrorInfo {
                 error_message: std::ptr::null(),
                 engine_reserved: std::ptr::null_mut(),
                 engine_error_code: 0,
                 error_code: NapiStatus::Ok,
             },
-        };
-        env.refresh_error_info();
-        env
+        }
     }
 
-    /// Publish the last status as `napi_extended_error_info`. A message is
-    /// named by its address: the copy is redone only when the call recorded a
-    /// different message (an equal text at another address copies once more,
-    /// which is still correct).
+    /// Publish the last status as `napi_extended_error_info`.
     fn refresh_error_info(&mut self) {
-        if !std::ptr::eq(self.copied_message, self.last_message) {
-            self.copied_message = self.last_message;
-            self.last_error_message =
-                CString::new(self.last_message).expect("static N-API error has no NUL");
-        }
-        self.error_info.error_message = self.last_error_message.as_ptr();
+        self.error_info.error_message = self
+            .last_status
+            .text()
+            .map_or(std::ptr::null(), CStr::as_ptr);
         self.error_info.error_code = self.last_status;
     }
 
+    /// `_reason` tells the reader of the call what failed. The addon gets the
+    /// text of the status, as in Node.
     #[inline]
-    fn set_status(&mut self, status: NapiStatus, message: &'static str) -> NapiStatus {
+    fn set_status(&mut self, status: NapiStatus, _reason: &'static str) -> NapiStatus {
         self.last_status = status;
-        self.last_message = message;
         status
     }
 
@@ -388,7 +418,7 @@ impl Env {
         self.references
             .get(index)
             .map(Box::as_ref)
-            .filter(|record| record.env_serial == self.serial && !record.deleted)
+            .filter(|record| record.env_serial == self.serial)
     }
 
     fn reference_mut(&mut self, reference: NapiRef) -> Option<&mut ReferenceRecord> {
@@ -399,7 +429,31 @@ impl Env {
         self.references
             .get_mut(index)
             .map(Box::as_mut)
-            .filter(|record| record.env_serial == self.serial && !record.deleted)
+            .filter(|record| record.env_serial == self.serial)
+    }
+
+    /// Deleting ends a reference (Node frees it): its record leaves the list,
+    /// which every collection walks, and the record that took its place is
+    /// re-indexed. Returns the record.
+    fn take_reference(&mut self, reference: NapiRef) -> Option<Box<ReferenceRecord>> {
+        self.reference(reference)?;
+        let index = self.reference_lookup.remove(&(reference as usize))?;
+        let record = self.references.swap_remove(index);
+        if let Some(moved) = self.references.get(index) {
+            self.reference_lookup.insert(moved.token, index);
+        }
+        Some(record)
+    }
+
+    /// `napi_delete_async_work` ends a work item in the same way. A completion
+    /// already queued holds its own share of the item.
+    fn take_async_work(&mut self, handle: NapiAsyncWork) -> Option<Box<AsyncWorkRecord>> {
+        let index = self.async_work_lookup.remove(&(handle as usize))?;
+        let record = self.async_works.swap_remove(index);
+        if let Some(moved) = self.async_works.get(index) {
+            self.async_work_lookup.insert(moved.token, index);
+        }
+        Some(record)
     }
 
     fn deferred(&self, deferred: NapiDeferred) -> Option<&DeferredRecord> {
@@ -494,9 +548,10 @@ pub fn current_env() -> NapiEnv {
     NODE_API_ENV.with(|cell| {
         let mut env = cell.borrow_mut();
         if env.is_none() {
-            *env = Some(Box::new(Env::new(
+            let new = env.insert(Box::new(Env::new(
                 NEXT_ENV_SERIAL.fetch_add(1, Ordering::Relaxed),
             )));
+            scopes::forget_foreign_releases(&raw mut **new as NapiEnv);
         }
         env.as_deref_mut().unwrap() as *mut Env as NapiEnv
     })
@@ -624,15 +679,8 @@ pub fn scan_node_api_roots_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) 
             visitor.visit_nanbox_u64_slot(&mut addon.exports_bits);
         }
         for reference in &mut env.references {
-            if reference.deleted {
-                continue;
-            }
-            if reference.weak {
-                let mut target = f64::from_bits(reference.value_bits);
-                if visitor.visit_metadata_nanbox_f64_slot(&mut target) {
-                    reference.value_bits = target.to_bits();
-                }
-            } else {
+            // A weak reference is not a root and nothing moves: no visit.
+            if !reference.weak {
                 visitor.visit_nanbox_u64_slot(&mut reference.value_bits);
             }
             if let Some((holder, _)) = reference.finalizer_link.as_mut() {
@@ -644,11 +692,10 @@ pub fn scan_node_api_roots_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) 
 
 /// The heap address a weak reference's target occupies, if it has one.
 fn weak_target_addr(bits: u64) -> Option<usize> {
-    use crate::value::{BIGINT_TAG, POINTER_MASK, POINTER_TAG, STRING_TAG, TAG_MASK};
-    if !matches!(bits & TAG_MASK, POINTER_TAG | STRING_TAG | BIGINT_TAG) {
+    if !crate::value::is_heap_ref_bits(bits) {
         return None;
     }
-    let addr = (bits & POINTER_MASK) as usize;
+    let addr = crate::value::heap_ref_addr(bits);
     (addr != 0 && !crate::value::addr_class::is_handle_band(addr)).then_some(addr)
 }
 
@@ -662,8 +709,17 @@ pub(crate) fn prune_dead_weak_references(is_dead: &dyn Fn(usize) -> bool) {
             return;
         };
         for reference in &mut env.references {
-            if reference.deleted || !reference.weak {
+            if !reference.weak {
                 continue;
+            }
+            // An array that grew is judged, and kept, at its current address:
+            // no owner is dead at a growth stub, yet a full frees the stub.
+            if reference.value_bits & crate::value::TAG_MASK == crate::value::POINTER_TAG
+                && weak_target_addr(reference.value_bits).is_some()
+                && !crate::weakref::growth_stub_judged_at_itself()
+            {
+                reference.value_bits = crate::value::POINTER_TAG
+                    | crate::value::resolve_value_forwarding(reference.value_bits) as u64;
             }
             if weak_target_addr(reference.value_bits).is_some_and(is_dead) {
                 reference.value_bits = crate::value::TAG_UNDEFINED;
@@ -676,6 +732,7 @@ pub(crate) fn prune_dead_weak_references(is_dead: &dyn Fn(usize) -> bool) {
 /// worker handoff. Called from the ordinary event pump.
 pub fn process_pending() -> i32 {
     metadata::drain_pending_finalizers()
+        .saturating_add(scopes::drain_foreign_releases())
         .saturating_add(async_work::drain_async_completions())
         .saturating_add(tsfn::drain_threadsafe_functions())
 }
@@ -687,7 +744,7 @@ pub fn has_active_work() -> bool {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_last_error_info(
+pub(crate) unsafe extern "C" fn napi_get_last_error_info(
     env: NapiEnv,
     result: *mut *const NapiExtendedErrorInfo,
 ) -> NapiStatus {
@@ -707,7 +764,7 @@ pub unsafe extern "C" fn napi_get_last_error_info(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_version(env: NapiEnv, result: *mut u32) -> NapiStatus {
+pub(crate) unsafe extern "C" fn napi_get_version(env: NapiEnv, result: *mut u32) -> NapiStatus {
     if result.is_null() {
         return set_status(env, NapiStatus::InvalidArg, "result must not be null");
     }
@@ -720,6 +777,14 @@ pub(crate) fn reset_env_for_test() {
     NODE_API_ENV.with(|cell| *cell.borrow_mut() = None);
 }
 
+#[cfg(test)]
+mod async_shutdown_tests;
+#[cfg(test)]
+mod foreign_release_tests;
+#[cfg(test)]
+mod null_argument_tests;
+#[cfg(test)]
+mod record_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

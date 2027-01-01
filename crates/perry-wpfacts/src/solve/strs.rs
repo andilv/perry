@@ -2,9 +2,12 @@
 //! value lattice beside `prim`. A string literal is a source node holding
 //! its one atom (`Gen::str_literal`); copy edges and the filters that pass a
 //! string join sets; every other string birth is any string (`STRS_TOP`),
-//! the default of `add_prim`. A set past `STRS_K` atoms is any string.
+//! the default of `add_prim`. Constant sets
+//! are exact, whatever their size: interned sets keep the join cheap.
 use crate::model::*;
-use crate::pts::{mix, FxHashMap};
+use crate::pts::{FxHashMap, mix};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// The spelling of a rule-M3 prefix entry: `\u{1}...` is never a program
 /// constant (`str_const_atom`).
@@ -34,7 +37,7 @@ pub(crate) const EXCL_MARK: &str = "\u{1}excl\u{1}";
 /// prefix entry of `p` (`atom_prefix`) and an exclusion entry of
 /// `E \ chars(p)` and `s` (`atom_excl`) at once.
 pub(crate) const PFXEXCL_MARK: &str = "\u{1}pfxexcl\u{1}";
-const PLUS_PREFIXES_K: usize = 256;
+pub(super) const PLUS_PREFIXES_K: usize = 256;
 /// ToString of `undefined`, `null`, `true` and `false` (ECMA-262 7.1.17).
 const NAMED_TEXTS: [&str; 4] = ["undefined", "null", "true", "false"];
 /// Every character of a Number's text (ECMA-262 6.1.6.1.20: digits, the
@@ -52,13 +55,53 @@ const ASCII_LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy
 
 /// The ASCII characters of `s` (bit c for c).
 pub(crate) fn ascii_mask(s: &str) -> u128 {
-    s.chars()
-        .filter(|c| c.is_ascii())
-        .fold(0, |m, c| m | 1u128 << c as u32)
+    // Every byte of a character beyond ASCII is 0x80 or more.
+    let mut m = [0u64; 2];
+    for &b in s.as_bytes() {
+        if b < 0x80 {
+            m[(b >> 6) as usize] |= 1 << (b & 63);
+        }
+    }
+    u128::from(m[1]) << 64 | u128::from(m[0])
+}
+
+/// Appends the lowest `digits` hexadecimal digits of `v`, leading zeros
+/// written.
+fn push_hex(out: &mut String, v: u128, digits: u32) {
+    for i in (0..digits).rev() {
+        out.push(char::from(
+            b"0123456789abcdef"[(v >> (4 * i)) as usize & 15],
+        ));
+    }
 }
 
 #[cfg(test)]
 type StringPart = Result<String, (u128, String)>;
+
+/// The value of `s`, hexadecimal digits as `push_hex` writes them (at most
+/// 32; `None`: another character).
+fn read_hex(s: &str) -> Option<u128> {
+    const DIGIT: [u8; 256] = {
+        let mut t = [0xff; 256];
+        let mut i = 0;
+        while i < 16 {
+            t[b"0123456789abcdef"[i] as usize] = i as u8;
+            i += 1;
+        }
+        t
+    };
+    let (mut v, mut bad) = (0, 0);
+    for half in s.as_bytes().chunks(16) {
+        let mut x = 0u64;
+        for &b in half {
+            let d = DIGIT[b as usize];
+            bad |= d;
+            x = x << 4 | u64::from(d & 15);
+        }
+        v = v << (4 * half.len()) | u128::from(x);
+    }
+    (bad < 16).then_some(v)
+}
 
 /// A text the `+` rules read in place: bytes `start..end` of an atom's
 /// spelling (a constant, or the prefix or suffix inside an entry), or a
@@ -72,6 +115,85 @@ pub(crate) enum Txt {
 /// A concatenation part (`excl_parts`): a constant (`Ok`) or an exclusion
 /// entry `(E, s)` (`Err`), its texts read in place.
 type Part = Result<Txt, (u128, Txt)>;
+
+/// The inputs of one `Model::m3_products` beside the two sets: may the
+/// right operand be any other text, its parts with their `gated`, and may
+/// two constants give their concatenation (rule R-SUM-CONST-PART).
+#[derive(PartialEq, Eq)]
+struct SumRight {
+    open: bool,
+    exact: bool,
+    parts: Option<Arc<[Part]>>,
+    gated: bool,
+}
+
+type PartsAround = (Vec<Part>, Vec<Part>, Arc<[Part]>);
+
+type SumOf = (SumRight, (StrSet, bool));
+
+/// Results of the `+` rules over large operand sets. The copies of one
+/// sum in a context-sensitive function see the same sets one after the
+/// other, and each result is a function of the key alone: atoms and
+/// interned sets never change.
+#[derive(Default)]
+pub struct SumMemo {
+    /// `Model::excl_parts`: per set, the parts of the other values before
+    /// and after the set's own, and the result.
+    parts: FxHashMap<StrSet, Vec<PartsAround>>,
+    /// `Model::plus_strs_m3`: per pair of sets.
+    sums: FxHashMap<(StrSet, StrSet), Vec<SumOf>>,
+}
+
+/// The products of one sum past the product limit, by head (`None`: no known
+/// start) and suffix: what every product of the pair excludes, and the
+/// single masks while the result may still name them all.
+///
+/// Rule SUM-ONE-MASK, ECMA-262 13.15.3 ApplyStringOrNumericBinaryOperator
+/// (string-concatenation) and 6.1.4: a result of more than
+/// `PLUS_PREFIXES_K` entries holds one entry `h X s` per pair, X free of
+/// what all its products exclude. A string free of `E1` is free of every
+/// subset of `E1`, so that entry spells every string its products spell.
+/// Heads and suffixes are bounded by the operands' texts, but a sum that
+/// feeds its own left operand (`flow += name + '\n'` in a loop) made one
+/// mask per set of names passed on the way.
+#[derive(Default)]
+struct PastLimit {
+    pairs: BTreeMap<(Option<String>, String), (u128, BTreeSet<u128>)>,
+    /// The masks held over all pairs; past `PLUS_PREFIXES_K` none is added.
+    masks: usize,
+}
+
+impl PastLimit {
+    fn add(&mut self, head: Option<&str>, e: u128, s: &str) {
+        let pair = (head.map(str::to_string), s.to_string());
+        let (all, masks) = self.pairs.entry(pair).or_insert((!0, BTreeSet::new()));
+        *all &= e;
+        if self.masks <= PLUS_PREFIXES_K && masks.insert(e) {
+            self.masks += 1;
+        }
+    }
+
+    /// The entries (head, mask, suffix) of a result that holds `others`
+    /// entries beside them.
+    fn entries(self, others: usize, sabotage: bool) -> Vec<(Option<String>, u128, String)> {
+        let join = self.masks + others > PLUS_PREFIXES_K;
+        let mut out = Vec::new();
+        for ((h, s), (all, masks)) in self.pairs {
+            if join {
+                let lost = masks.first().filter(|_| sabotage).map_or(0, |m| !m);
+                out.push((h, all | lost, s));
+            } else {
+                out.extend(masks.into_iter().map(|e| (h.clone(), e, s.clone())));
+            }
+        }
+        out
+    }
+}
+
+/// `Model::str_set_class`: the set holds a span (R-SUBSTR-SPAN).
+pub(crate) const SET_SPAN: u8 = 1;
+/// `Model::str_set_class`: the set holds an entry that is no span.
+pub(crate) const SET_ENTRY: u8 = 2;
 
 /// The spelling of the prefix entry of `p` (`Model::prefix_atom`).
 fn prefix_key(p: &str) -> String {
@@ -92,7 +214,13 @@ fn pfx_excl_key(p: &str, e: u128, s: &str) -> String {
     if e == 0 && s.is_empty() {
         return prefix_key(p);
     }
-    format!("{PFXEXCL_MARK}{e:032x}{:08x}{p}{s}", p.len())
+    let mut k = String::with_capacity(PFXEXCL_MARK.len() + 40 + p.len() + s.len());
+    k.push_str(PFXEXCL_MARK);
+    push_hex(&mut k, e, 32);
+    push_hex(&mut k, p.len() as u128, 8);
+    k.push_str(p);
+    k.push_str(s);
+    k
 }
 
 #[derive(Default)]
@@ -325,25 +453,38 @@ impl StrSetIndex {
 /// keys a program writes are (`Model::spelled_atoms`).
 pub(crate) const NUMBER_KEY_NAMES: [&str; 3] = ["NaN", "Infinity", "-Infinity"];
 
+/// Rule R-KEY-UNION: the keys the entries of one string set name. A computed
+/// key is one of the set's Strings (ECMA-262 7.1.19: a String key is itself),
+/// so a read, store or call under it is one under each of `keys`, all with
+/// one destination or value.
+///
+/// A constant is its own name. The solver entries (`p*`, `*s`, `X s`, `*c*`)
+/// are one shape, which admits a name when one of them does: what the
+/// operation does under the union is what it does under every entry, since
+/// each lookup asks a shape only which names it may spell
+/// (`Model::key_may_name`, `shapes_meet`). An operation that keeps no names
+/// apart for one entry covers there what the others name too.
+#[derive(Default)]
+pub(crate) struct EntryKeys {
+    /// The constants, then the union of the solver entries.
+    pub(crate) keys: Vec<Key>,
+    /// An entry may spell any key.
+    pub(crate) any: bool,
+}
+
+pub(crate) type EntryKeysRef = Arc<EntryKeys>;
+
 impl Model {
-    /// The interned set of `atoms` (sorted, distinct; `STRS_TOP` past
-    /// `STRS_K`).
-    // `STRS_K` is a tuning bound; at `usize::MAX` the cap is off and the
-    // comparison is always false, which clippy flags.
-    #[allow(clippy::absurd_extreme_comparisons)]
+    /// The interned set of `atoms` (sorted, distinct).
     pub(crate) fn str_set(&mut self, atoms: &[Atom]) -> StrSet {
         let hash = atoms.iter().fold(0u64, |h, &a| h.wrapping_add(mix(a)));
         self.str_set_hashed(atoms, hash)
     }
 
     /// `str_set` of `atoms` whose content hash (`StrSetIndex`) is `hash`.
-    #[allow(clippy::absurd_extreme_comparisons)]
     fn str_set_hashed(&mut self, atoms: &[Atom], hash: u64) -> StrSet {
         if atoms.is_empty() {
             return STRS_NONE;
-        }
-        if atoms.len() > STRS_K {
-            return STRS_TOP;
         }
         let sets = &self.str_sets;
         if let Some(s) = self
@@ -353,6 +494,14 @@ impl Model {
             return STRS_SET0 + s;
         }
         let s = self.str_sets.len() as StrSet;
+        let class = atoms.iter().fold(0, |c, &a| {
+            c | match (self.atom_is_mark(a), self.atom_span(a)) {
+                (_, Some(_)) => SET_SPAN,
+                (true, None) => SET_ENTRY,
+                (false, None) => 0,
+            }
+        });
+        self.str_set_class.push(class);
         self.str_sets.push(atoms.into());
         self.str_set_index.insert(hash, s);
         STRS_SET0 + s
@@ -421,8 +570,6 @@ impl Model {
     }
 
     /// The join (union) of two sets.
-    // See `str_set`: the `STRS_K` comparison is always false while the cap is off.
-    #[allow(clippy::absurd_extreme_comparisons)]
     /// The result carries `STRS_RUN` when either side does.
     ///
     /// P-PROTOKEY excludes a class's own prototype for an unknown birth.
@@ -434,19 +581,6 @@ impl Model {
         }
         if a == STRS_NONE {
             return b;
-        }
-        // Finite fallback: two finite sets join to their union (below), a set
-        // of atoms the solve already holds, so the sets are subsets of that
-        // finite atom universe (DESIGN 2, key 7). Any other join is the
-        // unrestricted element, which covers every name any entry supplies.
-        if self.finite_fallback {
-            let (x, y) = (a & !STRS_RUN, b & !STRS_RUN);
-            if x == y {
-                return a | b;
-            }
-            if x < STRS_SET0 || y < STRS_SET0 {
-                return STRS_ALL;
-            }
         }
         if strs_unrestricted(a) || strs_unrestricted(b) {
             let other = if strs_unrestricted(a) { b } else { a };
@@ -507,24 +641,9 @@ impl Model {
                 (None, None) => unreachable!(),
             };
             v.push(next);
-            if v.len() > STRS_K {
-                // Past the bound: any String, a reflective key's entry kept.
-                return if self.strs_reflective(a) || self.strs_reflective(b) {
-                    self.reflective_key_strs()
-                } else if self.strs_can_spell(a, "prototype") || self.strs_can_spell(b, "prototype")
-                {
-                    STRS_ALL
-                } else {
-                    STRS_TOP
-                };
-            }
         }
         let s = self.str_set_hashed(&v, hash);
-        if s >= STRS_SET0 {
-            s | run
-        } else {
-            s
-        }
+        if s >= STRS_SET0 { s | run } else { s }
     }
 
     /// Joins `s` into `n`'s strings; true when they grew.
@@ -701,6 +820,15 @@ impl Model {
         Txt::Atom(a, 0, self.atoms[a as usize].len() as u32)
     }
 
+    /// `SET_SPAN` and `SET_ENTRY` of `s` (0: constants only, or no set).
+    pub(crate) fn strs_class(&self, s: StrSet) -> u8 {
+        let s = s & !STRS_RUN;
+        if s < STRS_SET0 {
+            return 0;
+        }
+        self.str_set_class[(s - STRS_SET0) as usize]
+    }
+
     /// The known prefix an entry stands for (`None`: a constant).
     pub(crate) fn atom_prefix(&self, a: Atom) -> Option<&str> {
         self.atoms[a as usize]
@@ -718,8 +846,8 @@ impl Model {
     /// entry.
     pub(crate) fn atom_pfx_excl(&self, a: Atom) -> Option<(&str, u128, &str)> {
         let r = self.atoms[a as usize].strip_prefix(PFXEXCL_MARK)?;
-        let e = u128::from_str_radix(r.get(..32)?, 16).ok()?;
-        let n = usize::from_str_radix(r.get(32..40)?, 16).ok()?;
+        let e = read_hex(r.get(..32)?)?;
+        let n = read_hex(r.get(32..40)?)? as usize;
         let r = r.get(40..)?;
         Some((r.get(..n)?, e, r.get(n..)?))
     }
@@ -955,9 +1083,6 @@ impl Model {
     /// keeps its infix entries (`infix_strs`); any other receiver gives any
     /// string.
     pub(crate) fn case_map_strs(&mut self, n: NodeId, upper: bool) -> StrSet {
-        if self.finite_fallback {
-            return STRS_ALL;
-        }
         let node = &self.nodes[n as usize];
         let (p, bare, s) = (node.prim, node.pts.is_empty(), node.strs);
         if p == prim::STR && bare && s >= STRS_SET0 {
@@ -1053,8 +1178,8 @@ impl Model {
     /// May the set hold a string that is no constant of it (⊤, or a known
     /// prefix)? Every reader of constants asks this, not `== STRS_TOP`.
     /// Rule CONSOLE-PCT: may `n` hold a String that contains `%`, the one
-    /// character `js_util_format` parses a specifier at? ⊤ and a bare
-    /// marker may be any String; else each string entry: a constant by its
+    /// character js_util_format parses a specifier at? TOP admits every String.
+    /// Check a constant by its
     /// text, an exclusion entry (also of a prefix-and-free one) unless `%`
     /// is excluded and its known texts hold none, every other entry (a
     /// prefix, infix or suffix: its unknown part is any text) may.
@@ -1081,12 +1206,7 @@ impl Model {
 
     pub(crate) fn may_hold_percent(&self, n: NodeId) -> bool {
         let node = &self.nodes[n as usize];
-        if node
-            .pts
-            .to_sorted()
-            .into_iter()
-            .any(|t| t == TOP || self.bare_marker(t))
-        {
+        if node.pts.to_sorted().into_iter().any(|t| t == TOP) {
             return true;
         }
         if node.prim & prim::STR == 0 {
@@ -1121,7 +1241,7 @@ impl Model {
             .pts
             .to_sorted()
             .into_iter()
-            .filter(|&t| t == TOP || self.bare_marker(t))
+            .filter(|&t| t == TOP)
             .map(|t| {
                 if t == TOP {
                     "TOP".to_string()
@@ -1221,34 +1341,62 @@ impl Model {
     /// names and the elements, never every member of the chain. A reader
     /// that has no numeric part of its own (`define_shaped_key`) checks
     /// the Number bits itself.
-    pub(crate) fn key_entry_shapes(&mut self, n: NodeId) -> Option<Vec<(Atom, KeyShapeId)>> {
+    pub(crate) fn key_entry_shapes(&mut self, n: NodeId) -> Option<EntryKeysRef> {
         let node = &self.nodes[n as usize];
         let mut named = prim::STR | prim::BOOL | prim::NULL | prim::UNDEF;
         if !self.mixed_key_sabotage {
             named |= prim::NUM | prim::BIGINT;
         }
-        if node.prim & prim::STR == 0
-            || node.prim & !named != 0
-            || !node.pts.is_empty()
-            || node.strs < STRS_SET0
-        {
+        // Rule R-KEY-OBJECT: an object key its side node answers for
+        // (`key_objects`) is no part of this node's key.
+        let objs = !node.pts.is_empty()
+            && node
+                .pts
+                .to_sorted()
+                .iter()
+                .any(|&t| !self.objkey_done.contains(&(n, t)));
+        if node.prim & prim::STR == 0 || node.prim & !named != 0 || objs || node.strs < STRS_SET0 {
             return None;
         }
+        let strs = node.strs;
+        Some(self.strs_keys(strs)).filter(|k| !k.any)
+    }
+
+    /// The keys the entries of string set `strs` name (`EntryKeys`), built
+    /// once per set.
+    pub(crate) fn strs_keys(&mut self, strs: StrSet) -> EntryKeysRef {
+        let id = strs & !STRS_RUN;
+        if let Some(keys) = self.strs_keys.get(&id) {
+            return keys.clone();
+        }
+        let mut out = EntryKeys::default();
+        let mut shapes = Vec::new();
         // R-SUBSTR-SPAN: a key names each member itself (listed).
-        let atoms = self.flat_atoms(node.strs);
-        let mut out = Vec::with_capacity(atoms.len());
-        for a in atoms {
+        for a in self.flat_atoms(id) {
             // Rule NUM-CONST-KEY: a program constant names itself (7.1.19),
             // also one that spells a Number key ("1", "1e1"), for which
             // `key_shape` keeps no shape (`may_be_numeric`): only a solver
             // spelling (`atom_is_mark`) is read by its shape, and one with
             // no shape is any key.
+            if !self.atom_is_mark(a) {
+                out.keys.push(Key::Named(a));
+                continue;
+            }
             match self.entry_key_shape(a) {
-                0 if self.atom_is_mark(a) => return None,
-                s => out.push((a, s)),
+                0 => out.any = true,
+                s => shapes.push(s),
             }
         }
-        Some(out)
+        self.charge_step(shapes.len() as u64);
+        if self.key_union_sabotage == 1 {
+            out.keys.extend(shapes.drain(..).map(Key::Any));
+        } else if self.key_union_sabotage == 2 && shapes.len() > 1 {
+            shapes.pop();
+        }
+        out.keys.extend(self.union_shapes(shapes).map(Key::Any));
+        let out = EntryKeysRef::new(out);
+        self.strs_keys.insert(id, out.clone());
+        out
     }
 
     /// Rule STORE-ENTRY (with M3, K7, EXCL-KEY, M4; ECMA-262 7.1.19: a
@@ -1265,11 +1413,11 @@ impl Model {
         // substitution, `String(x)`) is the exclusion entry `X s`: it names
         // the keys rule EXCL-KEY names, not glob `*` (any key).
         // `PERRY_FACTS_EMPTY_PFX=0` (sabotage): glob `*`.
-        if let Some(("", e, s)) = self.atom_pfx_excl(a).filter(|_| empty_pfx_exact()) {
-            if e != 0 || !s.is_empty() {
-                let s = s.to_string();
-                return self.free_shape(e, &s);
-            }
+        if let Some(("", e, s)) = self.atom_pfx_excl(a).filter(|_| empty_pfx_exact())
+            && (e != 0 || !s.is_empty())
+        {
+            let s = s.to_string();
+            return self.free_shape(e, &s);
         }
         // A known prefix names its glob `p*`, and the elements and numeric
         // keys only when `p` may begin ToString of a Number
@@ -1319,31 +1467,19 @@ impl Model {
             if x.strs < STRS_SET0 {
                 return None;
             }
+            // An entry has no text, whatever stands beside it.
+            let class = self.strs_class(x.strs);
+            if class & SET_ENTRY != 0 {
+                return None;
+            }
             let atoms = self.str_atoms(x.strs);
-            let literal_atom = |a: &Atom| {
-                self.str_literals.contains_key(a)
-                    || NAMED_TEXTS.contains(&self.atoms[*a as usize].as_str())
+            // R-SUBSTR-SPAN: a member is listed once.
+            let spans: Vec<_> = if class & SET_SPAN != 0 {
+                atoms.iter().filter_map(|&a| self.atom_span(a)).collect()
+            } else {
+                Vec::new()
             };
-            let literal = |t: &str| {
-                self.atom_index
-                    .get(t)
-                    .is_some_and(|a| self.str_literals.contains_key(a))
-                    || NAMED_TEXTS.contains(&t)
-            };
-            // R-SUBSTR-SPAN: a span holds two members or more; each member
-            // is tested as its atom was (the first that is no literal
-            // ends the test), and listed once.
-            let spans: Vec<_> = atoms.iter().filter_map(|&a| self.atom_span(a)).collect();
-            if bounded
-                && x.strs & STRS_RUN != 0
-                && (atoms.len() > 1 || !spans.is_empty())
-                && !(atoms
-                    .iter()
-                    .all(|a| self.atom_span(*a).is_some() || literal_atom(a))
-                    && spans
-                        .iter()
-                        .all(|sp| sp.windows().all(|(f, t)| literal(self.span_text(sp, f, t)))))
-            {
+            if bounded && self.run_texts(x.strs) {
                 return None;
             }
             if spans.is_empty() {
@@ -1379,6 +1515,44 @@ impl Model {
             }
         }
         Some(out)
+    }
+
+    /// Rule M5b's bound: a rule made `set` (`STRS_RUN`), and it holds
+    /// several constants of which one is neither a program literal's text
+    /// nor one of the four names. A sum that takes its own results as an
+    /// operand meets such a set after two rounds at most (its first text
+    /// and the longer one), so it composes none of them again.
+    fn run_texts(&self, set: StrSet) -> bool {
+        if set < STRS_SET0 || set & STRS_RUN == 0 {
+            return false;
+        }
+        let literal = |t: &str| {
+            self.atom_index
+                .get(t)
+                .is_some_and(|a| self.str_literals.contains_key(a))
+                || NAMED_TEXTS.contains(&t)
+        };
+        let (mut texts, mut literals) = (0usize, true);
+        for &a in self.str_atoms(set) {
+            if let Some(sp) = self.atom_span(a) {
+                // R-SUBSTR-SPAN: two members or more, each tested as an
+                // atom of its own.
+                texts += 2;
+                literals = literals
+                    && sp
+                        .windows()
+                        .all(|(f, t)| literal(self.span_text(&sp, f, t)));
+            } else if !self.atom_is_mark(a) {
+                texts += 1;
+                literals = literals
+                    && (self.str_literals.contains_key(&a)
+                        || NAMED_TEXTS.contains(&self.atoms[a as usize].as_str()));
+            }
+            if texts > 1 && !literals {
+                return true;
+            }
+        }
+        false
     }
 
     /// The String constants of `texts` as one set (`None`: one is a
@@ -1442,14 +1616,12 @@ impl Model {
         nested: [bool; 2],
         key: bool,
     ) -> (StrSet, bool) {
-        if key && !self.finite_fallback {
-            if let Some(s) = self.plus_key_concat(l, r) {
-                if self.key_concat_sabotage && s != STRS_NONE {
-                    let wrong = self.atom("wrong-key");
-                    return (self.str_set(&[wrong]), false);
-                }
-                return (s, false);
+        if key && let Some(s) = self.plus_key_concat(l, r) {
+            if self.key_concat_sabotage && s != STRS_NONE {
+                let wrong = self.atom("wrong-key");
+                return (self.str_set(&[wrong]), false);
             }
+            return (s, false);
         }
         self.plus_strs(l, r, nested)
     }
@@ -1513,13 +1685,6 @@ impl Model {
     /// `.1`: the result used a text that holds only while no unknown code
     /// exists (rule M8's builtin-function form, `excl_parts`).
     pub(crate) fn plus_strs(&mut self, l: NodeId, r: NodeId, nested: [bool; 2]) -> (StrSet, bool) {
-        if self.finite_fallback {
-            let empty = [l, r].into_iter().any(|n| {
-                let v = &self.nodes[n as usize];
-                v.prim == 0 && v.pts.is_empty()
-            });
-            return (if empty { STRS_NONE } else { STRS_ALL }, false);
-        }
         if let Some(s) = self
             .plus_const(l, r)
             .or_else(|| self.plus_named(l, r, nested))
@@ -1536,7 +1701,7 @@ impl Model {
         {
             return (s, false);
         }
-        let m3 = self.plus_strs_m3(l, r);
+        let m3 = self.plus_strs_m3(l, r, nested);
         if m3.0 != STRS_TOP {
             return m3;
         }
@@ -1578,7 +1743,7 @@ impl Model {
     /// `valueOf` on `Object.prototype` either (the `valueOf` that hint
     /// tries first is inherited from there and returns the function).
     pub(crate) fn native_fn_text(&mut self, t: Tok, number: bool) -> bool {
-        if self.unseen_builtin_writer() || t == TOP || self.is_marker(t) {
+        if self.unseen_builtin_writer() || t == TOP {
             return false;
         }
         let callable = match self.toks[t as usize] {
@@ -1622,7 +1787,13 @@ impl Model {
     pub(crate) fn no_frac_number(&mut self, x: NodeId, numeric: bool) -> bool {
         let (p, toks, rg, frac, cr) = {
             let nd = &self.nodes[x as usize];
-            (nd.prim, nd.pts.to_sorted(), nd.range, nd.frac(), nd.crange)
+            (
+                nd.prim,
+                nd.pts.to_sorted(),
+                nd.range(),
+                nd.frac(),
+                nd.crange.iv(),
+            )
         };
         if p & prim::NUM != 0
             && frac
@@ -1655,9 +1826,16 @@ impl Model {
     /// (perry-abi lock.rs): no `toString` replaced, no `@@toPrimitive` or
     /// `@@toStringTag` added; the program writes none of the four there
     /// either. The chain, or `None` (any string: arrays join, functions
-    /// show their source, builtin and host objects, ⊤, markers).
+    /// show their source, builtin and host objects, ⊤).
     pub(crate) fn object_tag_chain(&mut self, t: Tok) -> Option<Vec<Tok>> {
-        if t == TOP || self.is_marker(t) {
+        self.object_tag_chain_of(t, false)
+    }
+
+    /// `object_tag_chain` for ToString (`key` false: hint default or
+    /// string, all four members) or for ToPropertyKey (`key` true, rule
+    /// R-KEY-OBJECT: hint string, so `valueOf` is never read).
+    pub(crate) fn object_tag_chain_of(&mut self, t: Tok, key: bool) -> Option<Vec<Tok>> {
+        if t == TOP {
             return None;
         }
         let ordinary = match self.toks[t as usize] {
@@ -1682,7 +1860,10 @@ impl Model {
             if self.is_escaped(h)
                 || self.hard.contains_key(&h)
                 || self.super_relink.contains(&h)
-                || self.objtag_open.contains(&h)
+                || match key {
+                    true => self.objkey_open.contains(&h),
+                    false => self.objtag_open.contains(&h),
+                }
             {
                 return None;
             }
@@ -1704,6 +1885,9 @@ impl Model {
             }
         }
         for k in OBJECT_TAG_KEYS {
+            if key && k == "valueOf" {
+                continue;
+            }
             let a = self.atom(k);
             if crate::builtins::native_written(self, op, a) {
                 return None;
@@ -1715,13 +1899,42 @@ impl Model {
     /// The four [[Get]]s OrdinaryToPrimitive and Object.prototype.toString
     /// make on `t` (`Cons::ObjTagProbe`), once per object.
     fn objtag_probe(&mut self, t: Tok) {
-        if !self.objtag_probed.insert(t) {
+        self.objtag_probe_of(t, false)
+    }
+
+    /// The probes of `t` for ToString, or (`for_key`, rule R-KEY-OBJECT)
+    /// the three [[Get]]s ToPropertyKey makes (`OBJKEY_PROBE` in the
+    /// probe's position).
+    pub(super) fn objtag_probe_of(&mut self, t: Tok, for_key: bool) {
+        let fresh = match for_key {
+            true => self.objkey_probed.insert(t),
+            false => self.objtag_probed.insert(t),
+        };
+        if !fresh {
             return;
         }
+        let func = matches!(self.toks[t as usize], TokKind::Func(..));
         let recv = self.node_l("objtag-recv");
         for (i, k) in OBJECT_TAG_KEYS.into_iter().enumerate() {
+            // A function's text reads no @@toStringTag (R-DEFKEY-CONV).
+            if for_key && (k == "valueOf" || func && k == crate::model::WK_TO_STRING_TAG) {
+                continue;
+            }
+            let i = match for_key {
+                true => i | crate::model::OBJKEY_PROBE as usize,
+                false => i,
+            };
             let key = Key::Named(self.atom(k));
             let dst = self.node_l("objtag-read");
+            if for_key && func && k == "toString" {
+                let own = self.node_l("objkey-own-tostring");
+                let key = crate::model::OBJKEY_PROBE | crate::model::OWN_TO_STRING_PROBE;
+                self.cons(own, Cons::ObjTagProbe { t, key });
+                let a = self.atom(k);
+                for f in [self.field_r(t, a), self.field_any(t)] {
+                    self.edge(f, own);
+                }
+            }
             self.cons(dst, Cons::ObjTagProbe { t, key: i as u8 });
             self.cons(
                 recv,
@@ -1734,526 +1947,19 @@ impl Model {
         }
         self.add_tok(recv, t);
     }
+}
 
-    /// Is `f` %Object.prototype.<name>%?
-    pub(crate) fn object_proto_native(&self, f: Tok, name: &str) -> bool {
-        let want = format!("Object.prototype.{name}");
-        match self.toks[f as usize] {
-            TokKind::BuiltinFn(Native::Member { identity, .. }) => identity == want,
-            TokKind::Builtin(ns) => crate::builtins::ns_by_name(&want) == Some(ns),
-            _ => false,
-        }
-    }
+#[path = "strs_keys.rs"]
+mod keys;
 
-    /// ToString of object `t` may be any string: every String node that
-    /// took its "[object Object]" is any string.
-    pub(crate) fn objtag_widen(&mut self, t: Tok) {
-        if !self.objtag_open.insert(t) {
-            return;
-        }
-        for d in self.objtag_watch.remove(&t).unwrap_or_default() {
-            self.add_s(d, &[], prim::STR, STRS_ALL);
-        }
-    }
-
-    fn excl_parts(&mut self, n: NodeId) -> Option<(Vec<Part>, bool)> {
-        let (p, toks, strs, rg) = {
-            let x = &self.nodes[n as usize];
-            (x.prim, x.pts.to_sorted(), x.strs, x.range)
-        };
-        let mut out = Vec::new();
-        // Rule NUM-TEXT, ECMA-262 6.1.6.1.20 Number::toString(x, 10): the
-        // text is "NaN", "Infinity", "-Infinity" or digits with `-`, `.`,
-        // `e` and `+`; for an integer of magnitude below 10^21 digits and
-        // `-` alone. The interval (`range::Iv`, every Number an integer,
-        // never NaN or an infinity) within ±2^53 says the latter.
-        // 6.1.6.2.14 BigInt::toString: digits and `-`.
-        if p & prim::NUM != 0 {
-            let int = !rg.is_empty() && rg.lo >= -(1i64 << 53) && rg.hi <= 1i64 << 53;
-            let chars = if int {
-                INT_TEXT_CHARS
-            } else if !self.nodes[n as usize].frac() {
-                INT_NAN_TEXT_CHARS
-            } else {
-                NUM_TEXT_CHARS
-            };
-            out.push(Err((!ascii_mask(chars), Txt::Lit(""))));
-        }
-        if p & prim::BIGINT != 0 {
-            out.push(Err((!ascii_mask(INT_TEXT_CHARS), Txt::Lit(""))));
-        }
-        let mut gated = false;
-        if p & prim::STR != 0 {
-            if strs < STRS_SET0 {
-                return None;
-            }
-            for a in self.flat_atoms(strs) {
-                match self
-                    .atom_excl(a)
-                    .or_else(|| self.atom_suffix(a).map(|s| (0, s)))
-                {
-                    Some((e, s)) => out.push(Err((e, self.txt_in(a, s)))),
-                    None if self.atom_is_mark(a) => return None,
-                    None => out.push(Ok(self.txt_of(a))),
-                }
-            }
-        }
-        for (bit, text) in [
-            (prim::UNDEF, "undefined"),
-            (prim::NULL, "null"),
-            (prim::TRUE, "true"),
-            (prim::FALSE, "false"),
-        ] {
-            if p & bit != 0 {
-                out.push(Ok(Txt::Lit(text)));
-            }
-        }
-        // Rule OBJECT-TO-STRING: an ordinary object whose ToPrimitive
-        // reaches only %Object.prototype.toString% is "[object Object]"
-        // (`object_tag_chain`); a builtin function its NativeFunction text.
-        let (mut native, mut plain) = (false, false);
-        for t in toks {
-            if let Some(chain) = self
-                .objtag_sink
-                .and_then(|d| self.object_tag_chain(t).map(|c| (d, c)))
-            {
-                let (d, chain) = chain;
-                self.objtag_probe(t);
-                for c in chain {
-                    let w = self.objtag_watch.entry(c).or_default();
-                    if !w.contains(&d) {
-                        w.push(d);
-                    }
-                }
-                plain = true;
-            } else if self.native_fn_text(t, false) {
-                native = true;
-            } else {
-                return None;
-            }
-        }
-        if native {
-            out.push(Err((0, Txt::Lit(NATIVE_CODE_TAIL))));
-            gated = true;
-        }
-        if plain {
-            out.push(Ok(Txt::Lit("[object Object]")));
-        }
-        // A part whose strings another part all holds adds no string: `c`
-        // is in `X·s` when `c` ends with `s` and its head holds no character
-        // of E, `X1·s1` in `X2·s2` when `s1` is `h s2`, E1 holds E2 and `h`
-        // holds no character of E2. Dropping it keeps the
-        // same set of strings (equal parts: the first stays), so rule M8
-        // sees one part where the strings are one entry's.
-        let keep = canonical_keep(
-            &out.iter()
-                .map(|&p| match p {
-                    Ok(t) => Ok(self.txt(t)),
-                    Err((e, t)) => Err((e, self.txt(t))),
-                })
-                .collect::<Vec<_>>(),
-        );
-        let out = out
-            .into_iter()
-            .zip(keep)
-            .filter_map(|(part, keep)| keep.then_some(part))
-            .collect();
-        Some((out, gated))
-    }
-
-    /// `excl_parts` with its texts spelled out.
-    #[cfg(test)]
-    fn excl_parts_text(&mut self, n: NodeId) -> Option<(Vec<StringPart>, bool)> {
-        let (parts, gated) = self.excl_parts(n)?;
-        let parts = parts
-            .into_iter()
-            .map(|p| match p {
-                Ok(t) => Ok(self.txt(t).to_string()),
-                Err((e, t)) => Err((e, self.txt(t).to_string())),
-            })
-            .collect();
-        Some((parts, gated))
-    }
-
-    /// Rule M8, ECMA-262 13.15.3 (two Strings give their concatenation):
-    /// with an exclusion entry on either side and only constants and
-    /// exclusion entries on both, `X·s + t` is `X·(s t)`; `c + X·s` is
-    /// `(c X)·s`, whose head holds no character of E that `c` lacks;
-    /// `X1·s1 + X2·s2` is `(X1 s1 X2)·s2`, whose head holds no character
-    /// excluded on both sides and absent from `s1`; `X·s + t` of a left
-    /// operand with more values is `(X s)·t` likewise. Exact for the first,
-    /// a superset for the others. Suffixes grow only from a left entry
-    /// with an empty suffix or from the left operand's one value (a node
-    /// holds one value alone during one stretch at most, sets only grow),
-    /// so loops end; two constants are rule M5's, a pair of constants
-    /// beside exclusion entries `c·t`.
-    fn excl_plus(&mut self, l: NodeId, r: NodeId) -> Option<(StrSet, bool)> {
-        let (lp, lg) = self.excl_parts(l)?;
-        let (rp, rg) = self.excl_parts(r)?;
-        if lp.iter().chain(&rp).all(|p| p.is_ok()) {
-            // Rule OBJECT-TO-STRING: constants beside an object's
-            // "[object Object]" (`excl_parts`) are the concatenations of
-            // the texts; constants alone are rule M3's (`plus_const`).
-            if !lp
-                .iter()
-                .chain(&rp)
-                .any(|&p| p.is_ok_and(|c| self.txt(c) == "[object Object]"))
-            {
-                return None;
-            }
-            let mut out = Vec::new();
-            for a in &lp {
-                for b in &rp {
-                    if let (&Ok(c), &Ok(t)) = (a, b) {
-                        let k = format!("{}{}", self.txt(c), self.txt(t));
-                        out.push(self.atom(&k));
-                    }
-                }
-            }
-            out.sort_unstable();
-            out.dedup();
-            return Some((self.str_set(&out), lg || rg));
-        }
-        // Rule M5b's bound on rule M8: beside an operand holding a set a
-        // rule made (`STRS_RUN`) of several strings, the entries of one
-        // suffix are one entry whose excluded set is what all of them
-        // exclude (a superset: each entry's strings are that entry's). A
-        // product of two exclusion entries mints the mask
-        // `e1 & e2 & !mask(s1)`, so products of many entries mint ever more
-        // masks (the suffix argument above bounds suffixes, not masks), and
-        // a `+` beside its own earlier results would mint more every round.
-        // Joined, the mask of a suffix only shrinks from round to round, so
-        // loops end.
-        let many_run = |m: &Self, n: NodeId| {
-            let x = &m.nodes[n as usize];
-            x.strs & STRS_RUN != 0 && (m.str_atoms(x.strs).len() > 1 || m.strs_has_span(x.strs))
-        };
-        let join = many_run(self, l) || many_run(self, r);
-        let alone = lp.len() == 1;
-        let mut out = Vec::new();
-        for &a in &lp {
-            for &b in &rp {
-                let k = match (a, b) {
-                    (Err((e, s)), Ok(t)) if self.txt(s).is_empty() || alone => {
-                        excl_key(e, &format!("{}{}", self.txt(s), self.txt(t)))
-                    }
-                    (Err((e, s)), Ok(t)) => excl_key(e & !ascii_mask(self.txt(s)), self.txt(t)),
-                    (Ok(c), Err((e, s))) => excl_key(e & !ascii_mask(self.txt(c)), self.txt(s)),
-                    (Err((e1, s1)), Err((e2, s2))) => {
-                        excl_key(e1 & e2 & !ascii_mask(self.txt(s1)), self.txt(s2))
-                    }
-                    // Two constants beside exclusion entries: `c t` is
-                    // `c·t`, whose head `c` holds no character it lacks (a
-                    // suffix only from a right constant, so loops end).
-                    (Ok(c), Ok(t)) => excl_key(!ascii_mask(self.txt(c)), self.txt(t)),
-                };
-                out.push(self.atom(&k?));
-            }
-        }
-        if join {
-            let mut by_suffix: std::collections::BTreeMap<String, u128> = Default::default();
-            for &a in &out {
-                let (e, s) = self
-                    .atom_excl(a)
-                    .or_else(|| self.atom_suffix(a).map(|s| (0, s)))?;
-                *by_suffix.entry(s.to_string()).or_insert(e) &= e;
-            }
-            out.clear();
-            for (s, e) in by_suffix {
-                out.push(self.excl_atom(e, &s)?);
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-        Some((self.str_set(&out), lg || rg))
-    }
-
-    /// Is `t` an object of the RegExp family (a literal's or a
-    /// constructor's)?
-    pub(super) fn is_regexp_tok(&self, t: Tok) -> bool {
-        t != TOP
-            && matches!(self.toks[t as usize], TokKind::Obj(tm, _)
-                if matches!(self.tmpls[tm as usize].kind, TmplKind::BObj { what: "RegExp", .. }))
-    }
-
-    /// Is `t` a native Error (a runtime ErrorHeader: `builtins::error_tok`,
-    /// `Gen::error_obj`, `Model::runtime_error`)? A subclass instance, a
-    /// Proxy, a marker and ⊤ are not.
-    pub(super) fn native_error_tok(&self, t: Tok) -> bool {
-        t != TOP
-            && matches!(self.toks[t as usize], TokKind::Obj(tm, _)
-                if matches!(self.tmpls[tm as usize].kind, TmplKind::BObj { what: "Error", .. }))
-    }
-
-    /// Rule M9, ECMA-262 22.2.6.11 RegExp.prototype[@@replace] with a
-    /// global regex `t` whose pattern is one class (or character) C and a
-    /// String replacement `r` with no `$` (GetSubstitution is `r` itself)
-    /// and no ASCII character of C: every match is one C character, and
-    /// each one is replaced, so the result holds no ASCII character of C
-    /// (an exclusion entry). Only while no unknown code exists and nothing
-    /// writes what @@replace reads (`REGEXP_REPLACE_READS`) on
-    /// RegExp.prototype or `t`; else any string. `None` while an operand
-    /// holds no value yet.
-    pub(crate) fn class_replace_strs(&mut self, t: Tok, repl: NodeId) -> Option<StrSet> {
-        let empty = |m: &Self, n: NodeId| {
-            let x = &m.nodes[n as usize];
-            x.prim == 0 && x.pts.is_empty()
-        };
-        if empty(self, repl) {
-            return None;
-        }
-        if self.finite_fallback || self.unseen_builtin_writer() {
-            return Some(STRS_TOP);
-        }
-        let lit = match self.toks[t as usize] {
-            TokKind::Obj(tm, _) => self.regexp_class_of.get(&tm).copied(),
-            _ => None,
-        };
-        let mask = match (lit, self.regexp_ctor_args.get(&t).copied()) {
-            (Some(mk), _) => mk,
-            (None, Some((p, f))) => {
-                if empty(self, p) || empty(self, f) {
-                    return None;
-                }
-                let (Some(pa), Some(fa)) = (self.one_str_const(p), self.one_str_const(f)) else {
-                    return Some(STRS_TOP);
-                };
-                let (ps, fs) = (
-                    self.atoms[pa as usize].clone(),
-                    self.atoms[fa as usize].clone(),
-                );
-                match crate::builtins::regex_tail::global_class(&ps, &fs) {
-                    Some(mk) => mk,
-                    None => return Some(STRS_TOP),
-                }
-            }
-            _ => return Some(STRS_TOP),
-        };
-        let np = crate::builtins::native_proto(self, "RegExp");
-        for key in crate::builtins::string_methods::REGEXP_REPLACE_READS {
-            let a = self.atom(key);
-            let f = self.field(t, a);
-            if crate::builtins::native_written(self, np, a) || !empty(self, f) {
-                return Some(STRS_TOP);
-            }
-        }
-        let Some(r) = self
-            .one_str_const(repl)
-            .map(|a| self.atoms[a as usize].clone())
-        else {
-            return Some(STRS_TOP);
-        };
-        if r.contains('$') || ascii_mask(&r) & mask != 0 {
-            return Some(STRS_TOP);
-        }
-        match self.excl_atom(mask, "") {
-            Some(a) => Some(self.str_set(&[a])),
-            None => Some(STRS_TOP),
-        }
-    }
-
-    /// Rule M4, ECMA-262 13.15.3: when the right operand `r` holds only
-    /// Strings, each a non-empty constant or a known suffix, `l + r` is
-    /// ToString(l) followed by one of them: it ends with it.
-    fn suffix_strs(&mut self, r: NodeId) -> Option<StrSet> {
-        let node = &self.nodes[r as usize];
-        if node.prim != prim::STR || !node.pts.is_empty() || node.strs < STRS_SET0 {
-            return None;
-        }
-        let mut out = Vec::new();
-        for a in self.str_atoms(node.strs).to_vec() {
-            if let Some(sp) = self.atom_span(a) {
-                // R-SUBSTR-SPAN: "ends with m" for every member m is the
-                // union, per end t, of "ends with" the shortest member
-                // ending at t (a longer one ending there ends with it);
-                // an empty member is no suffix (as a "" constant).
-                if sp.may_empty() {
-                    return None;
-                }
-                for (f, t) in self.span_shortest_by_end(&sp) {
-                    let c = self.span_text(&sp, f, t).to_string();
-                    out.push(self.suffix_atom(&c));
-                }
-                continue;
-            }
-            if self.atom_suffix(a).is_some() {
-                out.push(a);
-            } else if let Some((_, s)) = self.atom_excl(a).filter(|x| !x.1.is_empty()) {
-                let s = s.to_string();
-                out.push(self.suffix_atom(&s));
-            } else if self.atom_is_mark(a) || self.atoms[a as usize].is_empty() {
-                return None;
-            } else {
-                let c = self.atoms[a as usize].clone();
-                out.push(self.suffix_atom(&c));
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-        Some(self.str_set(&out))
-    }
-
-    /// The one constant a String-only node holds when it holds exactly one
-    /// (no prefix, infix or suffix entry, no other value).
-    pub(crate) fn one_str_const(&self, n: NodeId) -> Option<Atom> {
-        self.one_str_const_but(n, 0)
-    }
-
-    /// `one_str_const` of the node's values other than the primitives
-    /// `but` (values the caller's operation throws on).
-    pub(crate) fn one_str_const_but(&self, n: NodeId, but: u16) -> Option<Atom> {
-        let x = &self.nodes[n as usize];
-        if x.prim & !but != prim::STR || !x.pts.is_empty() || x.strs < STRS_SET0 {
-            return None;
-        }
-        match self.str_atoms(x.strs) {
-            &[a] if !self.atom_is_mark(a) => Some(a),
-            _ => None,
-        }
-    }
-
-    /// Rule M5, ECMA-262 13.15.3 (ApplyStringOrNumericBinaryOperator: two
-    /// Strings give their concatenation): a left operand that holds only
-    /// the String `c` and a right operand that holds only the String `d`
-    /// give the one String `cd`. Finite with no bound: sets only grow, so a
-    /// node holds one constant alone during one stretch at most, and each
-    /// `+` makes at most one constant by this rule; every other pair is
-    /// rule M3's (prefixes) and M4's (suffixes).
-    fn plus_const(&mut self, l: NodeId, r: NodeId) -> Option<StrSet> {
-        let (a, b) = (self.one_str_const(l)?, self.one_str_const(r)?);
-        let s = format!("{}{}", self.atoms[a as usize], self.atoms[b as usize]);
-        let c = self.str_const_atom(&s)?;
-        Some(self.str_set(&[c]))
-    }
-
-    /// The one integer Number `n` holds (nothing else), within ±2^53.
-    fn one_int_point(&self, n: NodeId) -> Option<i64> {
-        let x = &self.nodes[n as usize];
-        let iv = x.range;
-        (x.prim == prim::NUM
-            && x.pts.is_empty()
-            && !x.frac()
-            && iv.lo == iv.hi
-            && iv.lo >= -(1i64 << 53)
-            && iv.lo <= 1i64 << 53)
-            .then_some(iv.lo)
-    }
-
-    /// The String constants of `n` (no marks) when every other value is a
-    /// primitive that is not a BigInt or a Symbol (no object).
-    fn str_consts_prims(&mut self, n: NodeId) -> Option<Vec<Atom>> {
-        let x = &self.nodes[n as usize];
-        if !x.pts.is_empty()
-            || x.prim & prim::STR == 0
-            || x.strs < STRS_SET0
-            || x.prim & (prim::BIGINT | prim::SYMBOL) != 0
-        {
-            return None;
-        }
-        let strs = x.strs;
-        let v = self.flat_atoms(strs);
-        // Rule M5b's bound: a set a rule made (`STRS_RUN`) folds only as one
-        // constant (rule M5's argument: sets only grow, so a node holds one
-        // constant alone during one stretch); a set of several constants
-        // folds only when each is a copy of a program literal (finitely
-        // many). A value that depends on itself through `+` (`s = s + 1`)
-        // holds its own earlier result, a set a rule made, so it ends.
-        if strs & STRS_RUN != 0 && v.len() > 1 {
-            return None;
-        }
-        (!v.iter().any(|&a| self.atom_is_mark(a))).then_some(v)
-    }
-
-    /// Rule M5b, ECMA-262 13.15.3 ApplyStringOrNumericBinaryOperator
-    /// (step 1.c/1.d): a left operand of String constants (beside primitives
-    /// that are not Strings, BigInts or Symbols) and a right operand that is
-    /// only the integer Number `k` give, as Strings, each constant followed
-    /// by Number::toString(k) (6.1.6.1.20: decimal digits, `-` when
-    /// negative, "0" for -0); the other primitives with `k` give Numbers.
-    /// Finite: one String per constant.
-    fn plus_const_num(&mut self, l: NodeId, r: NodeId) -> Option<StrSet> {
-        let k = self.one_int_point(r)?;
-        let left = self.str_consts_prims(l)?;
-        let mut out = Vec::new();
-        for a in left {
-            let t = format!("{}{k}", self.atoms[a as usize]);
-            out.push(self.str_const_atom(&t)?);
-        }
-        out.sort_unstable();
-        out.dedup();
-        Some(self.str_set(&out))
-    }
-
-    /// Rule M5b with the operands swapped: Number::toString(k) followed by
-    /// each constant.
-    fn plus_const_num_rev(&mut self, l: NodeId, r: NodeId) -> Option<StrSet> {
-        let k = self.one_int_point(l)?;
-        let right = self.str_consts_prims(r)?;
-        let mut out = Vec::new();
-        for a in right {
-            let t = format!("{k}{}", self.atoms[a as usize]);
-            out.push(self.str_const_atom(&t)?);
-        }
-        out.sort_unstable();
-        out.dedup();
-        Some(self.str_set(&out))
-    }
-
-    /// Rule M6, ECMA-262 22.1.3.19 `String.prototype.replace(searchValue,
-    /// replaceValue)` on a String receiver with a String searchValue (a
-    /// primitive has no own @@replace; a program @@replace on
-    /// String.prototype is the `sym_call` result beside this) and a String
-    /// replaceValue (not callable): the first occurrence of the search
-    /// string (StringIndexOf from 0) replaced by GetSubstitution
-    /// (22.1.3.19.1 with no captures and namedCaptures undefined: `$$`,
-    /// `$&`, `` $` ``, `$'` substitute; every other `$` is itself); no
-    /// occurrence gives the receiver. Exact when each operand holds one
-    /// ASCII constant (code units are bytes); else any string. `None` while
-    /// an operand holds no value yet (its arrival runs the rule again).
-    pub(crate) fn replace_strs(
-        &mut self,
-        recv: NodeId,
-        search: NodeId,
-        repl: NodeId,
-    ) -> Option<StrSet> {
-        if [recv, search, repl].iter().any(|&n| {
-            let x = &self.nodes[n as usize];
-            x.prim == 0 && x.pts.is_empty()
-        }) {
-            return None;
-        }
-        // Step 2: a search value of RegExp objects only is their
-        // @@replace's call (rule M9, `sym_call`), not this rule's.
-        let sx = &self.nodes[search as usize];
-        if sx.prim == 0
-            && sx
-                .pts
-                .to_sorted()
-                .into_iter()
-                .all(|t| self.is_regexp_tok(t))
-        {
-            return None;
-        }
-        if self.finite_fallback {
-            return Some(STRS_ALL);
-        }
-        // Step 1 RequireObjectCoercible: an undefined or null receiver
-        // throws, it gives no result.
-        let one = |m: &Self, n: NodeId, but: u16| {
-            m.one_str_const_but(n, but)
-                .map(|a| m.atoms[a as usize].clone())
-                .filter(|s| s.is_ascii())
-        };
-        let nullish = prim::UNDEF | prim::NULL;
-        let (Some(s), Some(q), Some(r)) = (
-            one(self, recv, nullish),
-            one(self, search, 0),
-            one(self, repl, 0),
-        ) else {
-            return Some(STRS_TOP);
-        };
-        let out = match s.find(q.as_str()) {
-            None => s,
+/// 22.1.3.19 String.prototype.replace of a String search value: the first
+/// occurrence of `q` in `s` replaced by GetSubstitution (22.1.3.19.1) of
+/// the template `r` with no captures (`$$`, `$&`, `` $` ``, `$'`; any other
+/// `$` stays as written).
+fn replace_first(s: &str, q: &str, r: &str) -> String {
+    {
+        match s.find(q) {
+            None => s.to_string(),
             Some(p) => {
                 let (head, rest) = (&s[..p], &s[p + q.len()..]);
                 let mut o = String::from(head);
@@ -2263,7 +1969,7 @@ impl Model {
                     if b[i] == b'$' && i + 1 < b.len() {
                         let sub = match b[i + 1] {
                             b'$' => Some("$"),
-                            b'&' => Some(q.as_str()),
+                            b'&' => Some(q),
                             b'`' => Some(head),
                             b'\'' => Some(rest),
                             _ => None,
@@ -2280,13 +1986,11 @@ impl Model {
                 o.push_str(rest);
                 o
             }
-        };
-        Some(match self.str_const_atom(&out) {
-            Some(a) => self.str_set(&[a]),
-            None => STRS_TOP,
-        })
+        }
     }
+}
 
+impl Model {
     /// The constants of a String-only node, the primitives `but` aside
     /// (values the operation throws on): `None` while it holds no value,
     /// `Some(None)` when it may hold anything else (an object, another
@@ -2300,23 +2004,7 @@ impl Model {
         if x.prim & !but != prim::STR || !x.pts.is_empty() || x.strs < STRS_SET0 {
             return Some(None);
         }
-        let mut out = Vec::new();
-        for &a in self.str_atoms(x.strs) {
-            if let Some(sp) = self.atom_span(a) {
-                // R-SUBSTR-SPAN: each member (of an ASCII receiver).
-                out.extend(
-                    sp.windows()
-                        .map(|(f, t)| self.span_text(&sp, f, t).to_string()),
-                );
-                continue;
-            }
-            let s = &self.atoms[a as usize];
-            if self.atom_is_mark(a) || !s.is_ascii() {
-                return Some(None);
-            }
-            out.push(s.clone());
-        }
-        Some(Some(out))
+        Some(self.ascii_str_members(n))
     }
 
     /// A Number-, String- or undefined operand of a String method
@@ -2342,7 +2030,7 @@ impl Model {
             return Some(None);
         }
         let num = x.prim & prim::NUM != 0;
-        let mut iv = if num { x.range } else { Iv::EMPTY };
+        let mut iv = if num { x.range() } else { Iv::EMPTY };
         if num && iv.is_top() {
             return Some(None);
         }
@@ -2443,10 +2131,6 @@ impl Model {
         let (Some(a), Some(b)) = (self.int_operand(start), self.int_operand(end)) else {
             return;
         };
-        if self.finite_fallback {
-            self.add_s(dst, &[], prim::STR, STRS_ALL);
-            return;
-        }
         // Each operand as its pieces: the `undefined` default (0 for the
         // start, the length for the end) and the clamped interval.
         let pieces = |(iv, undef): (crate::model::Iv, bool), dflt: u32, len: u32| {
@@ -2536,7 +2220,7 @@ impl Model {
         n
     }
 
-    fn plus_strs_m3(&mut self, l: NodeId, r: NodeId) -> (StrSet, bool) {
+    fn plus_strs_m3(&mut self, l: NodeId, r: NodeId, nested: [bool; 2]) -> (StrSet, bool) {
         let (ln, rn) = (&self.nodes[l as usize], &self.nodes[r as usize]);
         let (lp, lt, ls) = (ln.prim, !ln.pts.is_empty(), ln.strs);
         let (rp, rt, rs) = (rn.prim, !rn.pts.is_empty(), rn.strs);
@@ -2553,13 +2237,66 @@ impl Model {
         if ls == STRS_TOP || ls < STRS_SET0 {
             return (STRS_TOP, false);
         }
+        // May the right operand be a text its set does not name?
+        let open = rp & !prim::STR != 0 || rt || rs == STRS_TOP || rs < STRS_SET0;
+        // Rule R-SUM-CONST-PART's bound, rule M5b's as in PLUS-NAMED: a
+        // direct child sum's texts descend one expression tree, any other
+        // operand may be on a path back from this sum.
+        let exact = (nested[0] || !self.run_texts(ls))
+            && (nested[1] || rp & prim::STR == 0 || !self.run_texts(rs));
+        let (rs, ls) = (self.flat_strs(rs), self.flat_strs(ls));
+        // Rule PREFIX-AND-FREE, ECMA-262 13.15.3: ToString(r) as
+        // concatenation parts (`excl_parts`; `None` when one may be any
+        // string or holds only while no unknown code exists), and the
+        // characters none of them holds: every Ok(c) lacks those not in
+        // `c`, every Err((e, s)) those of `e` not in `s`.
+        let (rparts, rgated) = match self.excl_parts(r) {
+            Some((ps, g)) => (Some(ps), g),
+            None => (None, false),
+        };
+        let atoms = self.str_atoms(ls).len() + self.str_atoms(rs).len();
+        let right = SumRight {
+            open,
+            exact: exact && self.sum_const_sabotage != Some("sumconst"),
+            parts: rparts,
+            gated: rgated,
+        };
+        let size = right.parts.as_ref().map_or(0, |p| p.len());
+        if atoms <= PLUS_PREFIXES_K || size * 8 > atoms {
+            return self.m3_products(ls, rs, &right);
+        }
+        let key = (ls & !STRS_RUN, rs & !STRS_RUN);
+        let of = self.sum_memo.sums.get(&key);
+        if let Some((_, r)) = of.and_then(|v| v.iter().find(|x| x.0 == right)) {
+            return *r;
+        }
+        let r = self.m3_products(ls, rs, &right);
+        let of = self.sum_memo.sums.entry(key).or_default();
+        of.push((right, r));
+        r
+    }
+
+    /// Rule M3's strings for the sets `ls` and `rs` (no spans).
+    fn m3_products(&mut self, ls: StrSet, rs: StrSet, right: &SumRight) -> (StrSet, bool) {
+        let (rparts, rgated) = (right.parts.as_deref(), right.gated);
+        let left = self.str_atoms(ls).to_vec();
+        self.charge_step(left.len() as u64 + self.str_atoms(rs).len() as u64);
+        let mut gated = false;
+        let e_r = rparts.map_or(0, |ps| {
+            ps.iter().fold(!0u128, |m, &p| match p {
+                Ok(c) => m & !ascii_mask(self.txt(c)),
+                Err((e, s)) => m & e & !ascii_mask(self.txt(s)),
+            })
+        });
         // The right operand's known heads: its constants and prefixes, and
-        // "" when it may be anything else.
+        // "" when it may be anything else; "" alone past the limit.
+        let heads = self.str_atoms(rs).len() + usize::from(right.open);
+        let trunc = left.len().saturating_mul(heads) > PLUS_PREFIXES_K;
         let mut tails: Vec<Txt> = Vec::new();
-        if rp & !prim::STR != 0 || rt || rs == STRS_TOP || rs < STRS_SET0 {
+        if trunc || right.open {
             tails.push(Txt::Lit(""));
         }
-        for a in self.flat_atoms(rs) {
+        for &a in self.str_atoms(rs).iter().filter(|_| !trunc) {
             let t = match self.atom_prefix(a) {
                 Some(p) => self.txt_in(a, p),
                 None if self.atom_infix(a).is_some()
@@ -2572,43 +2309,25 @@ impl Model {
             };
             tails.push(t);
         }
-        let left = self.flat_atoms(ls);
-        // Rule PREFIX-AND-FREE, ECMA-262 13.15.3: ToString(r) as
-        // concatenation parts (`excl_parts`; `None` when one may be any
-        // string or holds only while no unknown code exists), and the
-        // characters none of them holds: every Ok(c) lacks those not in
-        // `c`, every Err((e, s)) those of `e` not in `s`.
-        let (rparts, rgated) = match self.excl_parts(r) {
-            Some((ps, g)) => (Some(ps), g),
-            None => (None, false),
-        };
-        let mut gated = false;
-        let e_r = rparts.as_ref().map_or(0, |ps| {
-            ps.iter().fold(!0u128, |m, &p| match p {
-                Ok(c) => m & !ascii_mask(self.txt(c)),
-                Err((e, s)) => m & e & !ascii_mask(self.txt(s)),
-            })
-        });
-        let trunc = left.len().saturating_mul(tails.len()) > PLUS_PREFIXES_K;
-        if trunc {
-            tails = vec![Txt::Lit("")];
-        }
         // Left PREFIX-AND-FREE entries of one (E, s) only: as in rule M8
         // (`excl_plus`) a suffix grows only then, or from an empty one; the
         // (E, s) parts of a node only grow, so they are one during one
         // stretch at most and loops end.
-        let mut es: Vec<(u128, String)> = left
+        let mut es = left
             .iter()
-            .filter_map(|&a| self.atom_pfx_excl(a).map(|x| (x.1, x.2.to_string())))
-            .collect();
-        es.sort_unstable();
-        es.dedup();
-        let alone = es.len() == 1;
+            .filter_map(|&a| self.atom_pfx_excl(a).map(|x| (x.1, x.2)));
+        let alone = es.next().is_some_and(|first| es.all(|x| x == first));
         // Rule R-PFX-COMMON-HEAD: the head of `left`, read at the first
         // entry that needs it.
         let mut head: Option<usize> = None;
+        // The masks whose products are made (see below).
+        let mut done: crate::pts::FxHashSet<u128> = Default::default();
         let mut out: Vec<Atom> = Vec::new();
+        let mut past = PastLimit::default();
         for a in left.iter().copied() {
+            if self.stopped() {
+                break;
+            }
             // Rule PREFIX-AND-FREE: `p X s + r` starts with `p`, followed by
             // `X s` and ToString(r): with each part of r known, `p X (s t)`
             // (an empty `s` or one (E, s)), `p (X s) t` or `p (X s Y) s2`
@@ -2619,7 +2338,7 @@ impl Model {
                 .atom_pfx_excl(a)
                 .map(|(p, e, s)| (self.txt_in(a, p), e, self.txt_in(a, s)))
             {
-                let Some(ps) = rparts.as_ref() else {
+                let Some(ps) = rparts else {
                     let k = prefix_key(self.txt(p));
                     out.push(self.atom(&k));
                     continue;
@@ -2631,8 +2350,9 @@ impl Model {
                 // entry starts with (`common_head`), and the entry is
                 // `h X' s2` per (E, s2) of rule M8, X' free of what E
                 // excludes and the rest of `p` lacks (`p x s` is
-                // `h (p' x) s`). The same entry count as M8's alone, which
-                // it is when the left entries share no head.
+                // `h (p' x) s`). The same products as M8's alone when the
+                // left entries share no head. How many masks one head and
+                // suffix keep is rule SUM-ONE-MASK's (`PastLimit`).
                 let keep = left.len().saturating_mul(ps.len()) <= PLUS_PREFIXES_K;
                 let h = match (keep, head) {
                     (true, _) => 0,
@@ -2644,9 +2364,25 @@ impl Model {
                     }
                 };
                 if !keep && self.txt(s).is_empty() {
-                    let k = pfx_excl_key(self.txt(p), e & e_r, "");
-                    out.push(self.atom(&k));
+                    past.add(Some(self.txt(p)), e & e_r, "");
                     continue;
+                }
+                // Past the limit every left entry gives the same head `h`,
+                // and its products depend on what is left of `e` alone: `e`
+                // without the rest of `p` and (every product but the one
+                // `alone` allows, whose `s` is every entry's) without `s`.
+                // An entry with a mask seen before repeats that entry's
+                // products: a set of many suffixes over few masks costs its
+                // size plus that of the result, not the full product.
+                if !keep {
+                    let (ptext, stext) = (self.txt(p), self.txt(s));
+                    let mut m = e & !ascii_mask(&ptext[h..]);
+                    if !alone {
+                        m &= !ascii_mask(stext);
+                    }
+                    if !done.insert(m) {
+                        continue;
+                    }
                 }
                 for &b in ps {
                     let (ptext, stext) = (self.txt(p), self.txt(s));
@@ -2659,16 +2395,12 @@ impl Model {
                         Ok(t) => (e & !ascii_mask(stext), self.txt(t)),
                         Err((e2, s2)) => (e & e2 & !ascii_mask(stext), self.txt(s2)),
                     };
-                    let k = if keep {
-                        Some(pfx_excl_key(ptext, e2, s2))
-                    } else if h != 0 {
-                        Some(pfx_excl_key(&ptext[..h], e2 & !ascii_mask(&ptext[h..]), s2))
+                    if keep {
+                        let k = pfx_excl_key(ptext, e2, s2);
+                        out.push(self.atom(&k));
                     } else {
-                        excl_key(e2 & !ascii_mask(ptext), s2)
-                    };
-                    match k {
-                        Some(k) => out.push(self.atom(&k)),
-                        None => return (STRS_TOP, false),
+                        let head = (h != 0).then_some(&ptext[..h]);
+                        past.add(head, e2 & !ascii_mask(&ptext[h..]), s2);
                     }
                 }
                 continue;
@@ -2688,16 +2420,33 @@ impl Model {
             // `c X s` per exclusion entry, each keeping what that part
             // excludes. A prefix entry `c t` or `c` would lose it (`'' +
             // '.'` is `.`, and `. + r` must still exclude what r excludes).
-            // Both read back as exclusion entries (`atom_excl` folds `c`
+            // Rule R-SUM-CONST-PART, 13.15.3 step 1.d: `c` and a constant
+            // part `t` give `c t` alone (the entry `c X t` reads back with
+            // `c` folded into its head, so a text around the seam, the dot
+            // of `name + '.' + path`, is lost). Only while neither operand
+            // holds this sum's own results (`SumRight::exact`): those keep
+            // the entry, so no constant grows. A `c t` that is a solver
+            // spelling keeps the entry too (`str_const_atom`).
+            // Both entries read back as exclusion entries (`atom_excl` folds `c`
             // into the head) and keep `c` as their prefix (`atom_prefix`:
             // a key that begins with `c` names only the keys of glob `c*`,
             // `entry_key_shape`); with `c` empty `X t`. On the left they are
             // rule PREFIX-AND-FREE's (`c` stays, only (E, s) grows as in
             // rule M8) or M8's (`excl_plus`), so no prefix grows and loops
             // end.
-            if let (false, Some(ps)) = (trunc, rparts.as_ref()) {
+            if let (false, Some(ps)) = (trunc, rparts) {
                 gated |= rgated;
                 for &b in ps {
+                    let ctext = self.txt(c);
+                    if let (true, false, Ok(t)) = (right.exact, ctext.is_empty(), b) {
+                        let k = format!("{ctext}{}", self.txt(t));
+                        if let Some(at) = self.str_const_atom(&k) {
+                            if self.sum_const_sabotage != Some("sumconst-drop") {
+                                out.push(at);
+                            }
+                            continue;
+                        }
+                    }
                     let ctext = self.txt(c);
                     let (k, empty) = match b {
                         Ok(t) if !ctext.is_empty() => (pfx_excl_key(ctext, !0, self.txt(t)), false),
@@ -2732,6 +2481,20 @@ impl Model {
         }
         out.sort_unstable();
         out.dedup();
+        if !past.pairs.is_empty() {
+            for (h, e, s) in past.entries(out.len(), self.one_mask_sabotage) {
+                let k = match &h {
+                    Some(h) => Some(pfx_excl_key(h, e, &s)),
+                    None => excl_key(e, &s),
+                };
+                match k {
+                    Some(k) => out.push(self.atom(&k)),
+                    None => return (STRS_TOP, false),
+                }
+            }
+            out.sort_unstable();
+            out.dedup();
+        }
         (self.str_set(&out), gated)
     }
 
@@ -2761,6 +2524,26 @@ pub(crate) fn index_string(s: &str) -> bool {
     s.parse::<u64>().is_ok_and(|v| v < u32::MAX as u64)
 }
 
+/// A WhiteSpace or LineTerminator code point (ECMA-262 12.2, 12.3), what
+/// TrimString (22.1.3.32.1) and StringToNumber strip.
+pub(super) fn str_white_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{9}'
+            | '\u{b}'
+            | '\u{c}'
+            | '\u{feff}'
+            | '\u{a}'
+            | '\u{d}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{20}'
+            | '\u{a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+    )
+}
+
 /// ToIntegerOrInfinity(ToNumber(s)) of a String (ECMA-262 7.1.5, 7.1.4.1.1
 /// StringToNumber, 7.1.4.1.2 RoundMVResult): StrWhiteSpaceChar trimmed;
 /// empty is 0; StrNumericLiteral (a NonDecimalIntegerLiteral with no
@@ -2770,24 +2553,7 @@ pub(crate) fn index_string(s: &str) -> bool {
 /// safe range: callers clamp to a String length, so the same).
 fn str_to_integer(s: &str) -> i64 {
     const LIM: f64 = 9007199254740992.0;
-    let ws = |c: char| {
-        matches!(
-            c,
-            '\u{9}'
-                | '\u{b}'
-                | '\u{c}'
-                | '\u{feff}'
-                | '\u{a}'
-                | '\u{d}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{20}'
-                | '\u{a0}'
-                | '\u{1680}'
-                | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
-        )
-    };
-    let t = s.trim_matches(ws);
+    let t = s.trim_matches(str_white_space);
     let sat = |f: f64| -> i64 {
         if f.is_nan() {
             0

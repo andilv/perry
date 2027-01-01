@@ -10,11 +10,11 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use super::blob::blob_value_from_bytes;
 use super::fs_promises::{promise_rejected, promise_value};
 use crate::closure::{
-    js_closure_alloc, js_closure_get_capture_f64, js_closure_get_capture_ptr,
-    js_closure_set_capture_f64, js_closure_set_capture_ptr, ClosureHeader,
+    ClosureHeader, js_closure_alloc, js_closure_get_capture_f64, js_closure_get_capture_ptr,
+    js_closure_set_capture_f64, js_closure_set_capture_ptr,
 };
-use crate::object::{js_object_get_field_by_name_f64, ObjectHeader};
-use crate::string::{js_string_from_bytes, StringHeader};
+use crate::object::{ObjectHeader, js_object_get_field_by_name_f64};
+use crate::string::{StringHeader, js_string_from_bytes};
 use crate::value::JSValue;
 
 pub(crate) fn buffer_from_bytes(
@@ -121,11 +121,7 @@ pub extern "C" fn js_register_stream_consumer_callbacks(
 
 impl CollectMethod {
     fn from_i64(value: i64) -> Self {
-        if value == 1 {
-            Self::Read
-        } else {
-            Self::Next
-        }
+        if value == 1 { Self::Read } else { Self::Next }
     }
 
     fn name(self) -> &'static [u8] {
@@ -147,7 +143,7 @@ fn is_undefined_value(value: f64) -> bool {
 
 #[inline]
 pub(crate) fn raw_ptr_from_value(value: f64) -> usize {
-    let bits = value.to_bits();
+    let bits = crate::value::flat_string_bits(value.to_bits());
     let jsval = JSValue::from_bits(bits);
     if jsval.is_pointer() || jsval.is_string() || jsval.is_bigint() {
         return (bits & crate::value::POINTER_MASK) as usize;
@@ -453,11 +449,11 @@ fn call_collector_method(
     step: *const ClosureHeader,
     reject: *const ClosureHeader,
 ) {
-    if let CollectMethod::Read = method {
-        if let Some(promise) = registered_reader_read_promise(receiver) {
-            crate::promise::js_promise_then(promise, step, reject);
-            return;
-        }
+    if let CollectMethod::Read = method
+        && let Some(promise) = registered_reader_read_promise(receiver)
+    {
+        crate::promise::js_promise_then(promise, step, reject);
+        return;
     }
 
     let name = method.name();
@@ -519,14 +515,14 @@ fn call_symbol_async_iterator(stream: f64) -> Option<f64> {
 }
 
 fn async_consumer_promise(kind: ConsumerKind, stream: f64) -> Option<f64> {
-    if let Some(iterator) = call_symbol_async_iterator(stream) {
-        if has_named_callable(iterator, b"next") {
-            return Some(collect_by_method_promise(
-                kind,
-                iterator,
-                CollectMethod::Next,
-            ));
-        }
+    if let Some(iterator) = call_symbol_async_iterator(stream)
+        && has_named_callable(iterator, b"next")
+    {
+        return Some(collect_by_method_promise(
+            kind,
+            iterator,
+            CollectMethod::Next,
+        ));
     }
     if has_named_callable(stream, b"next") {
         return Some(collect_by_method_promise(kind, stream, CollectMethod::Next));
@@ -553,6 +549,9 @@ fn async_consumer_promise(kind: ConsumerKind, stream: f64) -> Option<f64> {
 }
 
 fn consume_stream(kind: ConsumerKind, stream: f64) -> f64 {
+    if let Some(iterator) = crate::node_stream::async_iterator::live_readable_iterator(stream) {
+        return collect_by_method_promise(kind, iterator, CollectMethod::Next);
+    }
     if let Some(chunks) = crate::node_stream::js_node_stream_collect_chunks_result(stream) {
         return promise_from_consumer_chunks(kind, chunks);
     }

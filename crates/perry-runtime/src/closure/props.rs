@@ -130,6 +130,21 @@ pub(crate) unsafe fn fn_sym_has(ptr: usize, symbol: usize) -> bool {
     crate::object::shaped_symbols::position(born_bag_of(ptr), symbol).is_some()
 }
 
+/// What the function's store says about `@@species`. A lazy constructor that
+/// is not born yet answers `Other`.
+#[inline]
+pub(crate) unsafe fn fn_species(ptr: usize) -> crate::object::shaped_symbols::Species {
+    use crate::object::shaped_symbols::{Species, species_of};
+    let bag = bag_of(ptr);
+    if !bag.is_null() {
+        species_of(bag)
+    } else if fn_has_key_store(ptr) {
+        Species::Other
+    } else {
+        Species::Absent
+    }
+}
+
 /// Learn the ConstFn lanes of a native prototype function's own store.
 #[inline(never)]
 pub(crate) unsafe fn fn_learn_constfn(ptr: usize) {
@@ -177,11 +192,7 @@ pub(crate) unsafe fn is_declared_static(ptr: usize, key: &[u8]) -> bool {
 #[inline(always)]
 pub(crate) unsafe fn born_bag_of(ptr: usize) -> *mut ObjectHeader {
     let bag = bag_of(ptr);
-    if bag.is_null() {
-        unborn_bag(ptr)
-    } else {
-        bag
-    }
+    if bag.is_null() { unborn_bag(ptr) } else { bag }
 }
 
 /// [`born_bag_of`]'s slow path: births the family of an unborn lazy
@@ -290,10 +301,12 @@ unsafe fn bag_born<const ROOM: u32>(ptr: usize, entries: &[(&str, f64)], attrs: 
     {
         return false;
     }
-    debug_assert!(entries
-        .iter()
-        .enumerate()
-        .all(|(i, (a, _))| entries[..i].iter().all(|(b, _)| a != b)));
+    debug_assert!(
+        entries
+            .iter()
+            .enumerate()
+            .all(|(i, (a, _))| entries[..i].iter().all(|(b, _)| a != b))
+    );
     // A function's intrinsic data slots precede subsequently defined keys.
     // Materializing them at bag birth preserves their creation order when
     // a later definition makes either slot enumerable. Classes already birth
@@ -491,35 +504,30 @@ unsafe fn object_own_get(obj: *const ObjectHeader, key: &[u8]) -> Option<f64> {
     // One shape lookup for an ordinary bag: keys, count and inline bound all
     // come from the same descriptor. The layout answers alone unless the
     // shadow bit says the bag's own keys extend past it (§3.6).
-    if let Some(d) = crate::object::shapes::object_shape_descriptor(obj) {
-        if d.object_kind.is_ordinary_layout()
-            && d.keys != 0
-            && !crate::object::overflow::shadowed(obj)
+    if let Some(d) = crate::object::shapes::object_shape_descriptor(obj)
+        && d.object_kind.is_ordinary_layout()
+        && d.keys != 0
+        && !crate::object::overflow::shadowed(obj)
+    {
+        let keys = d.keys as usize as *const crate::array::ArrayHeader;
+        let slot = crate::object::keys_find_property_slot_by_bytes(
+            d.keys_view(),
+            d.logical_key_count,
+            key,
+        )?;
+        // An accessor key's slot holds its getter/setter pair, never a
+        // data value.
+        if d.summary & crate::object::key_attrs::SUMMARY_ACCESSOR != 0
+            && crate::object::key_attrs::key_is_accessor_at(keys, slot)
         {
-            let keys = d.keys as usize as *const crate::array::ArrayHeader;
-            let slot = crate::object::keys_find_property_slot_by_bytes(
-                d.keys_view(),
-                d.logical_key_count,
-                key,
-            )?;
-            // An accessor key's slot holds its getter/setter pair, never a
-            // data value.
-            if d.summary & crate::object::key_attrs::SUMMARY_ACCESSOR != 0
-                && crate::object::key_attrs::key_is_accessor_at(keys, slot as u32)
-            {
-                return None;
-            }
-            let value = crate::object::object_key_field_at_with_keys(
-                obj,
-                keys,
-                slot,
-                d.live_inline_slot_count,
-            );
-            if value.bits() == crate::value::TAG_HOLE {
-                return None;
-            }
-            return Some(f64::from_bits(value.bits()));
+            return None;
         }
+        let value =
+            crate::object::object_key_field_at_with_keys(obj, keys, slot, d.live_inline_slot_count);
+        if value.bits() == crate::value::TAG_HOLE {
+            return None;
+        }
+        return Some(f64::from_bits(value.bits()));
     }
     // With an overflow, the entry's position is not a field slot: the entry
     // holds the value or a reference to its fixed slot (§3.4).
@@ -541,7 +549,7 @@ unsafe fn object_own_get(obj: *const ObjectHeader, key: &[u8]) -> Option<f64> {
         return None;
     }
     let slot = crate::object::keys_find_property_slot_by_bytes(keys, keys.count(), key)?;
-    if crate::object::key_attrs::key_is_accessor_at(arr, slot as u32) {
+    if crate::object::key_attrs::key_is_accessor_at(arr, slot) {
         return None;
     }
     let live = crate::object::object_live_slot_count(obj);
@@ -754,10 +762,10 @@ unsafe fn prototype_slot_set(ptr: usize, key: &[u8], value: f64) -> bool {
 pub(crate) unsafe fn bag_get(ptr: usize, key: &[u8]) -> Option<f64> {
     // Only a nine-byte key can be `prototype`: every other key takes the
     // bag path with one length compare.
-    if key.len() == 9 {
-        if let Some(value) = prototype_slot_get(ptr, key) {
-            return Some(value);
-        }
+    if key.len() == 9
+        && let Some(value) = prototype_slot_get(ptr, key)
+    {
+        return Some(value);
     }
     let mut bag = bag_of(ptr);
     if bag.is_null() {
@@ -843,12 +851,11 @@ pub(crate) unsafe fn bag_define_value_in_bag(ptr: usize, key: &[u8], value: f64)
     let _no_move = crate::gc::GcSuppressScope::new();
     // Only a new bag needs a UTF-8 key for its birth declaration. Existing
     // bags use byte keys below, so their updates need no UTF-8 validation.
-    if bag_of(ptr).is_null() {
-        if let Ok(key) = std::str::from_utf8(key) {
-            if bag_born_with_attrs(ptr, &[(key, value)], &[]) {
-                return;
-            }
-        }
+    if bag_of(ptr).is_null()
+        && let Ok(key) = std::str::from_utf8(key)
+        && bag_born_with_attrs(ptr, &[(key, value)], &[])
+    {
+        return;
     }
     let declared = crate::object::class_value::holds_declared_static_method_bytes(ptr, key);
     let bag = bag_ensure(ptr);
@@ -897,6 +904,8 @@ pub(crate) unsafe fn bag_define_data_with_attrs_bytes(
         } else {
             let slot = prototype_slot(ptr);
             if !slot.is_null() {
+                // SATB: the function's old prototype leaves the slot; log it first.
+                crate::gc::satb_pre_store(slot as *const u64);
                 *slot = crate::value::TAG_HOLE;
             }
         }
@@ -904,16 +913,15 @@ pub(crate) unsafe fn bag_define_data_with_attrs_bytes(
     let _no_move = crate::gc::GcSuppressScope::new();
     // UTF-8 is required only by the bag's birth declaration. Once the
     // function owns a bag, its shape and byte-key operations are sufficient.
-    if bag_of(ptr).is_null() {
-        if let Ok(key) = std::str::from_utf8(key) {
-            if bag_born_with_attrs(
-                ptr,
-                &[(key, value)],
-                &[crate::object::key_attrs::attr_bits_to_entry(attrs)],
-            ) {
-                return;
-            }
-        }
+    if bag_of(ptr).is_null()
+        && let Ok(key) = std::str::from_utf8(key)
+        && bag_born_with_attrs(
+            ptr,
+            &[(key, value)],
+            &[crate::object::key_attrs::attr_bits_to_entry(attrs)],
+        )
+    {
+        return;
     }
     let entry = crate::object::key_attrs::attr_bits_to_entry(attrs);
     let declared = crate::object::class_value::holds_declared_static_method_bytes(ptr, key);
@@ -996,7 +1004,7 @@ pub(crate) unsafe fn bag_has_own(ptr: usize, key: &[u8]) -> bool {
     else {
         return false;
     };
-    crate::object::key_attrs::key_is_accessor_at(arr, slot as u32)
+    crate::object::key_attrs::key_is_accessor_at(arr, slot)
         || crate::object::object_key_field_at_with_keys(
             bag,
             arr,
@@ -1146,7 +1154,7 @@ unsafe fn state_of(ptr: usize) -> *mut ObjectHeader {
     if bag.is_null() {
         return std::ptr::null_mut();
     }
-    crate::object::cell_expando_get(bag as usize).unwrap_or(std::ptr::null_mut())
+    crate::object::cell_expando_get(bag as usize).unwrap_or_default()
 }
 
 unsafe fn state_ensure(ptr: usize) -> Option<*mut ObjectHeader> {
@@ -1168,7 +1176,7 @@ unsafe fn state_ensure(ptr: usize) -> Option<*mut ObjectHeader> {
     let state = crate::object::js_object_alloc_null_proto(0, 0);
     let meta = crate::meta_read!(crate::meta_obj_runtime_born!(bag as *mut _));
     let boxed = crate::value::js_nanbox_pointer(state as i64).to_bits();
-    crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).expando) as *const u64);
+    crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).expando));
     // GC_STORE_AUDIT(BARRIERED): metadata-record slot store + object barrier.
     (*meta).expando = boxed;
     crate::gc::runtime_write_barrier_slot(
@@ -1636,7 +1644,9 @@ pub(crate) unsafe fn seal_to_layout(
     let built = crate::value::js_nanbox_pointer(old as i64);
     let Some(image) = crate::object::layout_desc::prototype_image(&*desc, built, serial, &[])
     else {
-        eprintln!("Perry internal error: native constructor bag {module}.{name} differs from its static layout");
+        eprintln!(
+            "Perry internal error: native constructor bag {module}.{name} differs from its static layout"
+        );
         std::process::abort();
     };
     let bag = crate::value::js_nanbox_get_pointer(image) as *mut crate::object::ObjectHeader;
@@ -1645,7 +1655,7 @@ pub(crate) unsafe fn seal_to_layout(
     if !crate::meta_read!(crate::meta_obj_runtime_born!(old as *mut _)).is_null() {
         let state = (*crate::meta_read!(crate::meta_obj_runtime_born!(old as *mut _))).expando;
         let meta = crate::meta_read!(crate::meta_obj_runtime_born!(bag as *mut _));
-        crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).expando) as *const u64);
+        crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).expando));
         // GC_STORE_AUDIT(BARRIERED): metadata-record child edge.
         (*meta).expando = state;
         crate::gc::runtime_write_barrier_slot(
@@ -1711,15 +1721,14 @@ pub(crate) unsafe fn own_lookup(ptr: usize, key_bits: u64, hash: u64) -> Result<
                 let atom = crate::object::runtime_layouts::BP_ATOM_PROTOTYPE.string as usize as u64
                     | crate::value::STRING_TAG;
                 let mut scratch = [0u8; crate::value::SHORT_STRING_MAX_LEN];
-                if key_bits == atom
+                if (key_bits == atom
                     || crate::string::js_string_key_bytes(
                         crate::JSValue::from_bits(key_bits),
                         &mut scratch,
-                    ) == Some(b"prototype".as_slice())
+                    ) == Some(b"prototype".as_slice()))
+                    && let Some(v) = prototype_slot_value(ptr)
                 {
-                    if let Some(v) = prototype_slot_value(ptr) {
-                        return Ok(v);
-                    }
+                    return Ok(v);
                 }
             }
             Err(miss)

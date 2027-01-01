@@ -4,7 +4,7 @@
 //! The user-facing diagnostics (heap snapshots, `process.report`) are not
 //! instruments: every archive carries them.
 //!
-//! The instrumented archives are built by `scripts/build_instr_runtime.sh`
+//! The instrumented archives are built by `scripts/build/instr_runtime.sh`
 //! (CI builds them next to the default ones).
 
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ fn perry_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_perry"))
 }
 
-/// Every environment variable that selects the instrumented variant.
+/// The live environment variables that select the instrumented variant.
 const VARIANT_KNOBS: &[&str] = &[
     "PERRY_GC_INSTRUMENTS",
     "PERRY_GC_TRACE",
@@ -22,8 +22,6 @@ const VARIANT_KNOBS: &[&str] = &[
     "PERRY_GC_SCHEDULE_SEED",
     "PERRY_GC_SCHEDULE_RATE",
     "PERRY_GC_CENSUS",
-    "PERRY_GC_PROTECT_FROMSPACE",
-    "PERRY_GC_FROMSPACE_SCAN",
     "PERRY_GC_VERIFY_MARK",
     "PERRY_REGEX_DIAG",
     "PERRY_ENUM_DIAG",

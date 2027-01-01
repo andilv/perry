@@ -1,9 +1,8 @@
 use super::*;
 
-use perry_hir::types::Type as HirType;
 use perry_hir::Expr;
+use perry_hir::types::Type as HirType;
 
-use crate::nanbox::double_literal;
 use crate::type_analysis::static_type_of;
 use crate::types::{DOUBLE, I32, I64, PTR};
 
@@ -90,32 +89,6 @@ pub(crate) fn emit_validate_crypto_key_arg(ctx: &mut FnCtx<'_>, value_box: &str,
     );
 }
 
-/// #2013/#3146: emit a setup-time `validateInteger(value, name, min, max)`
-/// call. Used for `pbkdf2*` iterations/keylen and `scryptSync` keylen, which
-/// node validates as integers in a fixed range before deriving. Emitted in
-/// node's argument order so the first bad argument reports the matching error.
-pub(crate) fn emit_validate_integer_arg(
-    ctx: &mut FnCtx<'_>,
-    value_box: &str,
-    name: &str,
-    min: f64,
-    max: f64,
-) {
-    let name_label = emit_string_literal_global(ctx, name);
-    let name_len = name.len();
-    let blk = ctx.block();
-    blk.call_void(
-        "js_runtime_validate_integer_arg",
-        &[
-            (DOUBLE, value_box),
-            (PTR, &name_label),
-            (I32, &name_len.to_string()),
-            (DOUBLE, &double_literal(min)),
-            (DOUBLE, &double_literal(max)),
-        ],
-    );
-}
-
 /// Whether a `createHash(...).update(e)` / `createHmac(alg, e)` argument is a
 /// Buffer / Uint8Array — either a direct buffer-producing expression or a
 /// local/field whose static type is `Buffer` / `Uint8Array`. Such inputs must
@@ -134,31 +107,21 @@ pub(crate) fn hash_input_is_buffer(ctx: &FnCtx<'_>, e: &Expr) -> bool {
     ) {
         return true;
     }
-    // `crypto.createSecretKey(...)` / `crypto.generateKeySync(...)` /
     // `crypto.pbkdf2Sync(...)` / `crypto.scryptSync(...)` / `crypto.hkdfSync(...)`
     // all return a BufferHeader (Uint8Array-marked) — the HIR cannot infer
-    // that statically without this hint, so without it `createHmac(secretKey, ...)`
+    // that statically without this hint, so without it `createHmac(derivedKey, ...)`
     // would route to the string fast-path that misreads buffer bytes as UTF-8.
-    if let Expr::Call { callee, .. } | Expr::RegionCall { callee, .. } = e {
-        if let Expr::PropertyGet {
+    if let Expr::Call { callee, .. } | Expr::RegionCall { callee, .. } = e
+        && let Expr::PropertyGet {
             object, property, ..
         } = callee.as_ref()
-        {
-            if matches!(object.as_ref(), Expr::NativeModuleRef(n) if n == "crypto")
-                && matches!(
-                    property.as_str(),
-                    "createSecretKey"
-                        | "generateKeySync"
-                        | "pbkdf2Sync"
-                        | "scryptSync"
-                        | "hkdfSync"
-                        | "randomBytes"
-                        | "randomFillSync"
-                )
-            {
-                return true;
-            }
-        }
+        && matches!(object.as_ref(), Expr::NativeModuleRef(n) if n == "crypto")
+        && matches!(
+            property.as_str(),
+            "pbkdf2Sync" | "scryptSync" | "hkdfSync" | "randomBytes" | "randomFillSync"
+        )
+    {
+        return true;
     }
     matches!(
         static_type_of(ctx, e),

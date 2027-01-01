@@ -13,14 +13,14 @@ use std::collections::HashMap;
 
 use crate::array::ArrayHeader;
 use crate::closure::{
-    js_closure_alloc, js_closure_get_capture_f64, js_closure_set_capture_f64,
-    js_closure_set_capture_ptr, ClosureHeader,
+    ClosureHeader, js_closure_alloc, js_closure_get_capture_f64, js_closure_set_capture_f64,
+    js_closure_set_capture_ptr,
 };
 use crate::object::{
-    js_object_alloc, js_object_get_field_by_name_f64, js_object_set_field_by_name, ObjectHeader,
+    ObjectHeader, js_object_alloc, js_object_get_field_by_name_f64, js_object_set_field_by_name,
 };
 use crate::value::{
-    js_nanbox_pointer, JSValue, POINTER_MASK, TAG_FALSE, TAG_NULL, TAG_TRUE, TAG_UNDEFINED,
+    JSValue, POINTER_MASK, TAG_FALSE, TAG_NULL, TAG_TRUE, TAG_UNDEFINED, js_nanbox_pointer,
 };
 
 mod ffi;
@@ -36,40 +36,39 @@ pub(crate) use record::Slot;
 // path (used by `object::native_module_dispatch`) keeps resolving.
 pub use ffi::{
     js_dgram_create_socket, js_dgram_socket_add_membership, js_dgram_socket_add_source_membership,
-    js_dgram_socket_address, js_dgram_socket_bind, js_dgram_socket_chain, js_dgram_socket_close,
-    js_dgram_socket_connect, js_dgram_socket_disconnect, js_dgram_socket_drop_membership,
+    js_dgram_socket_address, js_dgram_socket_bind, js_dgram_socket_close, js_dgram_socket_connect,
+    js_dgram_socket_disconnect, js_dgram_socket_drop_membership,
     js_dgram_socket_drop_source_membership, js_dgram_socket_emit, js_dgram_socket_event_names,
     js_dgram_socket_get_recv_buffer_size, js_dgram_socket_get_send_buffer_size,
-    js_dgram_socket_listener_count, js_dgram_socket_noop, js_dgram_socket_on, js_dgram_socket_once,
-    js_dgram_socket_ref, js_dgram_socket_remote_address, js_dgram_socket_remove_listener,
-    js_dgram_socket_send, js_dgram_socket_sendto, js_dgram_socket_set_broadcast,
-    js_dgram_socket_set_multicast_interface, js_dgram_socket_set_multicast_loopback,
-    js_dgram_socket_set_multicast_ttl, js_dgram_socket_set_recv_buffer_size,
-    js_dgram_socket_set_send_buffer_size, js_dgram_socket_set_ttl, js_dgram_socket_unref,
-    js_dgram_socket_zero,
+    js_dgram_socket_listener_count, js_dgram_socket_on, js_dgram_socket_once, js_dgram_socket_ref,
+    js_dgram_socket_remote_address, js_dgram_socket_remove_listener, js_dgram_socket_send,
+    js_dgram_socket_sendto, js_dgram_socket_set_broadcast, js_dgram_socket_set_multicast_interface,
+    js_dgram_socket_set_multicast_loopback, js_dgram_socket_set_multicast_ttl,
+    js_dgram_socket_set_recv_buffer_size, js_dgram_socket_set_send_buffer_size,
+    js_dgram_socket_set_ttl, js_dgram_socket_unref, js_dgram_socket_zero,
 };
 
 // Listener storage / emit (used by trunk SOCKET_METHODS thunks + FFI siblings).
 pub(crate) use listeners::{
-    add_listener, emit_event, emit_event_value, event_names_impl, listener_snapshot,
+    add_listener, emit_event, emit_event_value, emit_on_tick, event_names_impl, listener_snapshot,
     remove_listener,
 };
 
 // Networking helpers + `dgram_emit_message` (the latter is called from
 // `crate::dgram_reactor`).
 pub(crate) use net::{
-    bind_socket, build_address_info, build_rinfo, complete_send, deterministic, dgram_emit_message,
-    emit_error_deferred, emit_socket_error, ensure_bound, finish_send, live_udp,
-    lookup_bound_socket, make_buffer, message_bytes, parse_multicast_v4, parse_multicast_v6,
-    reactor_id, real_bind, real_send_bytes, ref_impl, remove_bound_socket, socket_error_value,
+    SendTarget, bind_socket, build_address_info, build_rinfo, complete_send, deterministic,
+    dgram_emit_message, emit_error_deferred, emit_socket_error, ensure_bound, finish_send, is_udp6,
+    live_udp, lookup_bound_socket, make_buffer, message_bytes, parse_multicast_v4,
+    parse_multicast_v6, reactor_id, real_bind, real_send_bytes, ref_impl, remove_bound_socket,
     with_udp,
 };
 
 // Socket operation implementations (used by thunks + FFI siblings).
 pub(crate) use ops::{
-    address_impl, bind_impl, close_impl, connect_impl, create_socket_impl, disconnect_impl,
-    get_buffer_size_impl, membership_impl, remote_address_impl, send_impl, sendto_impl,
-    set_broadcast_impl, set_buffer_size_impl, set_multicast_interface_impl,
+    address_impl, bind_impl, blocked, blocked_error, close_impl, connect_impl, create_socket_impl,
+    disconnect_impl, get_buffer_size_impl, membership_impl, remote_address_impl, send_impl,
+    sendto_impl, set_broadcast_impl, set_buffer_size_impl, set_multicast_interface_impl,
     set_multicast_loopback_impl, set_multicast_ttl_impl, set_ttl_impl, source_membership_impl,
 };
 
@@ -94,6 +93,7 @@ pub(crate) const KEY_ADDRESS: Slot = Slot::Address;
 pub(crate) const KEY_FAMILY: Slot = Slot::Family;
 pub(crate) const KEY_PORT: Slot = Slot::Port;
 pub(crate) const KEY_CONNECTED: Slot = Slot::Connected;
+pub(crate) const KEY_CONNECTING: Slot = Slot::Connecting;
 pub(crate) const KEY_REMOTE_ADDRESS: Slot = Slot::RemoteAddress;
 pub(crate) const KEY_REMOTE_FAMILY: Slot = Slot::RemoteFamily;
 pub(crate) const KEY_REMOTE_PORT: Slot = Slot::RemotePort;
@@ -103,6 +103,7 @@ pub(crate) const KEY_REUSE_ADDR: Slot = Slot::ReuseAddr;
 pub(crate) const KEY_IPV6_ONLY: Slot = Slot::Ipv6Only;
 pub(crate) const KEY_LOOKUP: Slot = Slot::Lookup;
 pub(crate) const KEY_SEND_BLOCK_LIST: Slot = Slot::SendBlockList;
+pub(crate) const KEY_RECEIVE_BLOCK_LIST: Slot = Slot::ReceiveBlockList;
 pub(crate) const KEY_BIND_ATTEMPTED: Slot = Slot::BindAttempted;
 pub(crate) const KEY_ABORT_SIGNAL: Slot = Slot::AbortSignal;
 pub(crate) const KEY_ABORT_LISTENER: Slot = Slot::AbortListener;
@@ -347,7 +348,7 @@ pub(crate) fn str_value(value: &str) -> f64 {
 }
 
 pub(crate) fn raw_ptr_from_value(value: f64) -> usize {
-    let bits = value.to_bits();
+    let bits = crate::value::flat_string_bits(value.to_bits());
     let jsval = JSValue::from_bits(bits);
     if jsval.is_pointer() || jsval.is_string() || jsval.is_bigint() {
         return (bits & POINTER_MASK) as usize;
@@ -362,7 +363,7 @@ pub(crate) unsafe fn gc_type_for_ptr(raw: usize) -> Option<u8> {
     // be a fetch/zlib/proxy/common-registry handle id, not a heap object.
     // The old floor (0x1008) sits below every handle band and used the
     // local name `raw`, which also made it invisible to
-    // `scripts/addr_class_inventory.py`'s `handle-floor` regex (it only
+    // `scripts/check/addr_class_inventory.py`'s `handle-floor` regex (it only
     // matches `ptr`/`addr`/`bits`-shaped identifiers) -- this site was debt
     // the ratchet could not even see.
     // A magnitude check alone does not prove that arbitrary receiver bits are
@@ -414,15 +415,6 @@ pub(crate) fn get_prop(value: f64, name: &str) -> Option<f64> {
     }
 }
 
-pub(crate) fn dynamic_prop(value: f64, name: &[u8]) -> Option<f64> {
-    // `js_get_property` may invoke user code and allocate. Callers that reuse
-    // the receiver or result across another runtime call must keep them in
-    // `RuntimeHandleScope` roots and read the refreshed values from the handles.
-    let result =
-        unsafe { crate::value::js_get_property(value, name.as_ptr() as i64, name.len() as i64) };
-    (result.to_bits() != TAG_UNDEFINED).then_some(result)
-}
-
 pub(crate) fn string_to_rust(value: f64) -> Option<String> {
     let jsval = JSValue::from_bits(value.to_bits());
     if !jsval.is_any_string() {
@@ -435,7 +427,9 @@ pub(crate) fn string_to_rust(value: f64) -> Option<String> {
     unsafe {
         let len = (*ptr).byte_len as usize;
         let data = (ptr as *const u8).add(std::mem::size_of::<crate::StringHeader>());
-        Some(String::from_utf8_lossy(std::slice::from_raw_parts(data, len)).to_string())
+        Some(crate::string::to_owned_utf8(std::slice::from_raw_parts(
+            data, len,
+        )))
     }
 }
 
@@ -447,26 +441,25 @@ pub(crate) fn string_eq(value: f64, expected: &[u8]) -> bool {
 }
 
 pub(crate) fn is_callable_value(value: f64) -> bool {
-    let raw = raw_ptr_from_value(value);
-    raw >= 0x10000 && !crate::closure::get_valid_func_ptr(raw as *const ClosureHeader).is_null()
+    !crate::closure::extract_closure_ptr(value).is_null()
 }
 
-pub(crate) fn collect_args(args: *const ArrayHeader) -> Vec<f64> {
+pub(crate) fn collect_args(args: *const ArrayHeader) -> crate::gc::HeldValues {
     if args.is_null() {
-        return Vec::new();
+        return crate::gc::HeldValues::new();
     }
     let len = crate::array::js_array_length(args);
-    let mut out = Vec::with_capacity(len as usize);
+    let mut out = crate::gc::HeldValues::with_capacity(len as usize);
     for i in 0..len {
         out.push(crate::array::js_array_get_f64(args, i));
     }
     out
 }
 
-pub(crate) fn collect_rest_args(rest: f64) -> Vec<f64> {
+pub(crate) fn collect_rest_args(rest: f64) -> crate::gc::HeldValues {
     let raw = raw_ptr_from_value(rest);
     if raw < 0x10000 {
-        return Vec::new();
+        return crate::gc::HeldValues::new();
     }
     collect_args(raw as *const ArrayHeader)
 }
@@ -567,9 +560,26 @@ extern "C" fn dgram_async_dispose(
     closure: *const ClosureHeader,
     this: crate::closure::JsThis,
 ) -> f64 {
-    close_impl(this_value(closure, this), &[]);
-    let promise = crate::promise::js_promise_resolved(undefined_value());
-    boxed_pointer(promise as *const u8)
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let socket = scope.root_nanbox_f64(this_value(closure, this));
+    if is_truthy_hidden(socket.get_nanbox_f64(), KEY_CLOSED) {
+        let promise = crate::promise::js_promise_resolved(undefined_value());
+        return boxed_pointer(promise as *const u8);
+    }
+    let promise = crate::promise::js_promise_new();
+    let promise = scope.root_nanbox_f64(boxed_pointer(promise as *const u8));
+    let closed = js_closure_alloc(crate::fn_info!(dgram_disposed, 0; with_declared(0)), 1);
+    js_closure_set_capture_f64(closed, 0, promise.get_nanbox_f64());
+    let closed = boxed_pointer(closed as *const u8);
+    close_impl(socket.get_nanbox_f64(), &[closed]);
+    promise.get_nanbox_f64()
+}
+
+extern "C" fn dgram_disposed(closure: *const ClosureHeader, _this: crate::closure::JsThis) -> f64 {
+    let promise = js_closure_get_capture_f64(closure, 0);
+    let promise = crate::value::js_nanbox_get_pointer(promise) as *mut crate::promise::Promise;
+    crate::promise::js_promise_resolve(promise, undefined_value());
+    undefined_value()
 }
 
 fn async_dispose_method(socket: f64) -> f64 {
@@ -645,11 +655,7 @@ pub(crate) fn is_number_like(value: f64) -> bool {
 
 pub(crate) fn number_value(value: f64) -> Option<f64> {
     let jsval = JSValue::from_bits(value.to_bits());
-    if jsval.is_number() {
-        Some(value)
-    } else {
-        None
-    }
+    if jsval.is_number() { Some(value) } else { None }
 }
 
 pub(crate) fn port_from_value(value: f64, allow_zero: bool) -> u16 {
@@ -684,12 +690,19 @@ pub(crate) fn throw_bad_socket_type(value: f64) -> ! {
     crate::fs::validate::throw_type_error_with_code(&message, "ERR_SOCKET_BAD_TYPE")
 }
 
-pub(crate) fn throw_invalid_message(value: f64) -> ! {
-    let message = format!(
-        "The \"msg\" argument must be an instance of Buffer, TypedArray, DataView, or a string. Received {}",
-        crate::fs::validate::describe_received(value)
-    );
-    crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE")
+/// `send` names a wrong list; `sendto` takes no list and does not.
+pub(crate) fn throw_invalid_message(value: f64, takes_list: bool) -> ! {
+    let list =
+        takes_list && crate::array::js_array_is_array(value).to_bits() == crate::value::TAG_TRUE;
+    crate::validators::throw_invalid_arg_type(
+        if list {
+            "buffer list arguments"
+        } else {
+            "buffer"
+        },
+        "of type string or an instance of Buffer, TypedArray, or DataView",
+        value,
+    )
 }
 
 pub(crate) fn throw_invalid_listener(value: f64) -> ! {
@@ -804,7 +817,7 @@ pub(crate) fn call_function(callback: f64, this: f64, args: &[f64]) -> f64 {
 #[cfg(test)]
 mod gc_type_for_ptr_tests {
     use super::object_ptr_from_value;
-    use crate::value::{addr_class, JSValue};
+    use crate::value::{JSValue, addr_class};
 
     /// #7531: `object_ptr_from_value` (via `gc_type_for_ptr`) is reachable
     /// with any receiver a caller passes -- including a Socket method

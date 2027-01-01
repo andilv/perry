@@ -1,12 +1,13 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use super::{host_target_triple, rust_target_triple, CompilationContext, NativeAddonModule};
+use super::collect_modules::{exported_requests, wrapper_packages};
+use super::{CompilationContext, NativeAddonModule, host_target_triple, rust_target_triple};
 
 pub(super) const NODE_API_POLICY_VERSION: u32 = 1;
 pub(super) const NODE_API_VERSION: u32 = 10;
@@ -22,6 +23,7 @@ struct SidecarManifest {
     allowlist: Vec<String>,
     path_allowlist: Vec<String>,
     addons: Vec<ManifestAddon>,
+    module_requests: BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -41,9 +43,9 @@ struct ManifestFile {
     size: u64,
 }
 
-// Platform packages commonly expose their .node binary as package.json main.
-// Record that exact entry at compile time; never consult build-machine package
-// metadata at runtime. Packages with exports keep their exports policy.
+// Platform packages commonly expose their .node binary as package.json main or
+// through exports. Record that exact entry at compile time; never consult
+// build-machine package metadata at runtime.
 fn package_entry_aliases(addon: &NativeAddonModule) -> Vec<String> {
     if !addon.ship_package_payload {
         return Vec::new();
@@ -55,7 +57,11 @@ fn package_entry_aliases(addon: &NativeAddonModule) -> Vec<String> {
         return Vec::new();
     };
     if manifest.get("exports").is_some() {
-        return Vec::new();
+        return exported_requests(&addon.package_dir)
+            .into_iter()
+            .filter(|(_, file)| *file == addon.source_path)
+            .map(|(request, _)| request)
+            .collect();
     }
     let Some(name) = manifest.get("name").and_then(|v| v.as_str()) else {
         return Vec::new();
@@ -71,6 +77,26 @@ fn package_entry_aliases(addon: &NativeAddonModule) -> Vec<String> {
     } else {
         Vec::new()
     }
+}
+
+/// The requests that an approved package and its dependencies answer with a
+/// compiled module, and that module's path from `node_modules` on. The program
+/// knows its modules by their build paths; what a request names is in the
+/// `exports` of the package only.
+fn module_requests(ctx: &CompilationContext) -> BTreeMap<String, String> {
+    ctx.native_addon_wrapper_roots
+        .iter()
+        .flat_map(|root| wrapper_packages(root))
+        .flat_map(|(_, package)| exported_requests(&package))
+        .filter(|(_, file)| ctx.native_modules.contains_key(file))
+        .filter_map(|(request, file)| {
+            let modules = file
+                .ancestors()
+                .find(|dir| dir.file_name().is_some_and(|name| name == "node_modules"))?;
+            let module = portable_path(file.strip_prefix(modules).ok()?);
+            Some((request, module))
+        })
+        .collect()
 }
 
 fn resolve_main_file(path: &Path) -> Option<PathBuf> {
@@ -98,16 +124,14 @@ pub(super) fn sidecar_root(executable: &Path) -> Result<PathBuf> {
         .parent()
         .and_then(Path::file_name)
         .is_some_and(|name| name == "MacOS")
-    {
-        if let Some(contents) = executable
+        && let Some(contents) = executable
             .parent()
             .and_then(Path::parent)
             .filter(|path| path.file_name().is_some_and(|name| name == "Contents"))
-        {
-            return Ok(contents
-                .join("Frameworks")
-                .join(format!("{file_name}.perry-native")));
-        }
+    {
+        return Ok(contents
+            .join("Frameworks")
+            .join(format!("{file_name}.perry-native")));
     }
     Ok(executable.with_file_name(format!("{file_name}.perry-native")))
 }
@@ -124,7 +148,7 @@ fn portable_path(path: &Path) -> String {
 
 fn payload_key(addon: &NativeAddonModule) -> String {
     let digest = Sha256::digest(addon.logical_id.as_bytes());
-    perry_hex::encode(&digest[..8])
+    perry_codec::hex::encode(&digest[..8])
 }
 
 /// Keep runtime data and shared libraries, including versioned filenames. Only
@@ -379,7 +403,7 @@ fn copy_and_hash_file(source: &Path, destination: &Path) -> Result<(String, u64)
         hash.update(&buffer[..count]);
         size += count as u64;
     }
-    Ok((perry_hex::encode(hash.finalize()), size))
+    Ok((perry_codec::hex::encode(hash.finalize()), size))
 }
 
 fn target_tuple(target: Option<&str>) -> String {
@@ -473,6 +497,7 @@ pub(super) fn stage_native_addon_sidecar(
         allowlist: ctx.native_addon_packages.iter().cloned().collect(),
         path_allowlist: ctx.native_addon_paths.values().cloned().collect(),
         addons: manifest_addons,
+        module_requests: module_requests(ctx),
     };
     fs::write(
         temporary.join("manifest.json"),
@@ -622,19 +647,23 @@ mod tests {
             r#"{"perry":{"nativeAddonFiles":{"demo":["../escape"]}}}"#,
         )
         .unwrap();
-        assert!(addon_payload_files(&ctx, &addon)
-            .unwrap_err()
-            .to_string()
-            .contains("inside"));
+        assert!(
+            addon_payload_files(&ctx, &addon)
+                .unwrap_err()
+                .to_string()
+                .contains("inside")
+        );
         fs::write(
             dir.path().join("package.json"),
             r#"{"perry":{"nativeAddonFiles":{"demo":["missing.dat"]}}}"#,
         )
         .unwrap();
-        assert!(addon_payload_files(&ctx, &addon)
-            .unwrap_err()
-            .to_string()
-            .contains("missing"));
+        assert!(
+            addon_payload_files(&ctx, &addon)
+                .unwrap_err()
+                .to_string()
+                .contains("missing")
+        );
     }
 
     #[test]
@@ -689,15 +718,17 @@ mod tests {
             fs::set_permissions(&source, fs::Permissions::from_mode(0o744)).unwrap();
         }
         #[cfg(target_os = "macos")]
-        assert!(std::process::Command::new("xattr")
-            .args(["-w", "com.perry.payload-test", "retained"])
-            .arg(&source)
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            std::process::Command::new("xattr")
+                .args(["-w", "com.perry.payload-test", "retained"])
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
         let (hash, size) = copy_and_hash_file(&source, &destination).unwrap();
         assert_eq!(size, bytes.len() as u64);
-        assert_eq!(hash, perry_hex::encode(Sha256::digest(&bytes)));
+        assert_eq!(hash, perry_codec::hex::encode(Sha256::digest(&bytes)));
         assert_eq!(fs::read(&destination).unwrap(), bytes);
         #[cfg(unix)]
         {
@@ -862,7 +893,9 @@ mod tests {
         let entry = addon_pkg.join("lib/sharp-linux-x64-0.35.3.node");
         let addon_elf = synthetic_elf64_shared_object(
             &["libvips-cpp.so.8.18.3", "libc.so.6"],
-            Some("$ORIGIN/../../sharp-libvips-linux-x64/lib:$ORIGIN/../../../node_modules/@img/sharp-libvips-linux-x64/lib"),
+            Some(
+                "$ORIGIN/../../sharp-libvips-linux-x64/lib:$ORIGIN/../../../node_modules/@img/sharp-libvips-linux-x64/lib",
+            ),
             None,
         );
         fs::write(&entry, &addon_elf).unwrap();
@@ -991,7 +1024,9 @@ mod tests {
         let addon_elf = synthetic_elf64_shared_object(
             &["libdep.so.1", "libescape.so.1"],
             Some("$ORIGIN/../../wrong-rpath/lib"),
-            Some("${ORIGIN}/../../../../node_modules/@scope/dep-linux-x64/lib:${ORIGIN}/../../../../../outside"),
+            Some(
+                "${ORIGIN}/../../../../node_modules/@scope/dep-linux-x64/lib:${ORIGIN}/../../../../../outside",
+            ),
         );
         fs::write(&entry, &addon_elf).unwrap();
         fs::write(

@@ -38,8 +38,7 @@ pub(crate) fn replay_old_parent_slot_range_barriers(
 /// (the pointer-store count the counters exist to expose) is unchanged.
 #[inline(always)]
 pub(crate) fn barrier_scalar_child_skips(bits: u64) -> bool {
-    let tag = bits & TAG_MASK;
-    (bits >> 48) != 0 && tag != POINTER_TAG && tag != STRING_TAG && tag != BIGINT_TAG
+    (bits >> 48) != 0 && !crate::value::is_heap_ref_bits(bits)
 }
 
 pub(crate) fn runtime_write_barrier_slot(parent_addr: usize, slot_addr: usize, child_bits: u64) {
@@ -97,6 +96,23 @@ pub(crate) fn runtime_store_jsvalue_slot_layout_deferred(
     super::layout::layout_pointer_bearing_bits(value_bits)
 }
 
+/// The first store into slot `slot_addr` of a newborn: the caller's birth left
+/// the slot unwritten and writes it once, so there is no old word to log
+/// ([`runtime_store_jsvalue_slot_layout_deferred`] reads one). The child is
+/// recorded as for any store.
+#[inline]
+pub(crate) fn runtime_store_newborn_jsvalue_slot(
+    parent_user: usize,
+    slot_addr: usize,
+    value_bits: u64,
+) {
+    unsafe {
+        // GC_STORE_AUDIT(BARRIERED): the newborn's slot barrier follows.
+        std::ptr::write(slot_addr as *mut u64, value_bits);
+        runtime_write_barrier_resolved_slot(parent_user, slot_addr, value_bits);
+    }
+}
+
 /// Object-inline owner store. Retire the numeric-prefix proof before
 /// writing any bits, then perform string alias demotion and the generational
 /// barrier. Object tracing reads the ShapeId rep, so it needs no layout note.
@@ -137,9 +153,7 @@ pub(crate) fn runtime_store_jsvalue_slot(
 /// The minor-collection half of such an edge is the shape table's
 /// old-carrier gate, so no remembered-set entry is recorded.
 pub(crate) fn runtime_shade_external_edge(value_bits: u64) {
-    if barrier_scalar_child_skips(value_bits) {
-        return;
-    }
+    if barrier_scalar_child_skips(value_bits) {}
     // GCCONC slice 3: a record edge is written once, at the record's birth;
     // the value was reachable at the snapshot or born after it. Nothing owed.
 }
@@ -176,6 +190,9 @@ pub(crate) fn runtime_write_barrier_gc_slot(parent_addr: usize, slot_addr: usize
     // again for its bitmap.
     let pointer_field = super::barrier::child_may_name_pointer_field(child_bits);
     if !pointer_field {
+        if super::barrier::paged_parent_store(parent_addr, slot_addr, child_addr) {
+            return;
+        }
         if let Some(bits) = crate::arena::remembered_bits_for_old(parent_addr) {
             super::barrier::old_arena_parent_store(bits, parent_addr, slot_addr, child_addr);
             return;
@@ -264,7 +281,7 @@ macro_rules! validated_parent_hit_test {
         // itself is out of line (`satb::satb_log_slot`).
         unsafe { super::barrier::satb_pre_store(slot_addr as *const u64) };
         let tag = child & TAG_MASK;
-        if tag != POINTER_TAG && tag != STRING_TAG && tag != BIGINT_TAG {
+        if !crate::value::is_heap_ref_bits(child) {
             // `decode_heap_addr`'s non-heap arms: a double that cannot be an
             // address and the inline tags (short string, internal word,
             // primitive) owe nothing; a handle, an address-shaped word or a
@@ -289,13 +306,12 @@ macro_rules! validated_parent_hit_test {
             }
             return;
         }
-        let child_addr = (child & POINTER_MASK) as usize;
+        let child_addr = crate::value::heap_ref_addr(child);
         if child_addr == 0
             || parent_user == 0
             || !super::barrier::incremental_mark_barrier_globally_idle()
             || !super::policy::gc_trace_known_off()
             || !barrier_remembering_armed()
-            || super::leaf_escape::store_needs_probe(child_addr)
         {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             {
@@ -306,7 +322,20 @@ macro_rules! validated_parent_hit_test {
                 return validated_parent_store_general(parent_user, slot_addr, child);
             }
         }
-        let Some(bits) = crate::arena::remembered_bits_for_old(parent_user as usize) else {
+        let settled = super::barrier::paged_store_settled(
+            parent_user as usize,
+            slot_addr as usize,
+            child_addr,
+        );
+        if settled == Some(true) {
+            return;
+        }
+        // A page-heap parent has no block bitmap: the general entry.
+        let bits = match settled {
+            None => crate::arena::remembered_bits_for_old(parent_user as usize),
+            Some(_) => None,
+        };
+        let Some(bits) = bits else {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             {
                 become validated_parent_store_general(parent_user, slot_addr, child);
@@ -348,8 +377,10 @@ macro_rules! validated_parent_hit_test {
 /// The body is the hit test only, a leaf: a store that leaves nothing to do
 /// (a word that is no address, or a heap child stored into an old slot whose
 /// remembered bit is already set, with no cycle, trace or escape probe owed)
-/// returns without a call or a register save. A clear bit goes straight to
-/// the remembered-set half; every other case takes
+/// returns without a call or a register save. So does a store into a page-heap
+/// parent that owes nothing, or whose record is one bit
+/// ([`paged_store_settled`](super::barrier::paged_store_settled)). A clear bit goes
+/// straight to the remembered-set half; every other case takes
 /// [`validated_parent_store_general`], the full barrier.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_write_barrier_slot_validated_parent(
@@ -367,9 +398,12 @@ pub extern "C" fn js_write_barrier_slot_validated_parent(
 
 crate::cteval!(pure);
 /// [`js_write_barrier_slot_validated_parent`] for an array ELEMENT store the
-/// emitted code just made: `parent_user` is a live, non-forwarded
-/// `GC_TYPE_ARRAY` and `slot_addr` one of its inline elements below
-/// `capacity` (the push lowering, `emit_write_barrier_slot_generation_tested`).
+/// emitted code is about to make: the slot still holds the word the store
+/// drops (the hole at `length` for an append), which the SATB half logs, and
+/// nothing here reads the stored child back from it. `parent_user` is a live,
+/// non-forwarded `GC_TYPE_ARRAY` and `slot_addr` one of its inline elements
+/// below `capacity` (the push lowering,
+/// `emit_write_barrier_slot_generation_tested`).
 /// Such a slot is an in-body strong word of a parent with no rewrite hook
 /// that is never a weak holder, which is everything
 /// `slot_takes_remembered_bit` asks of the parent. So the insert for a clear

@@ -74,7 +74,15 @@ impl<'de> Deserialize<'de> for RealmName {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum RealmSlotStep {
+    /// The elements present: what a Get finds at an index HasProperty held
+    /// for, or the elements as a store destination.
     Elems,
+    /// What Get(O, k) finds at an index below the length the native read at
+    /// its entry, with no HasProperty test before it (`got(s)`: ECMA-262
+    /// 23.1.3.12.1 FindViaPredicate step 4.b): the elements, and
+    /// `undefined` where the index is absent. A value only: no store goes
+    /// there.
+    Got,
     /// The values iterating the slot yields (`iterated(s)`): GetIterator,
     /// then each IteratorStepValue (ECMA-262 7.4.3, 7.4.10), as a WebIDL
     /// `sequence<T>` conversion reads them; the iteration protocol calls
@@ -135,6 +143,10 @@ pub enum RealmProtocol {
     /// `[util.inspect.custom]` hook and the few labels printed before the
     /// depth check; no own value is read.
     ShallowInspect,
+    /// Node's `util.inspect(v)` at its default depth (the received value in
+    /// an `ERR_OUT_OF_RANGE` message that is no Number or BigInt): the
+    /// `[util.inspect.custom]` hook of the value and of each value shown.
+    Inspect,
     /// HTML 2.7.3 StructuredSerialize, the poster's side of a message
     /// (`postMessage(v)`, `structuredClone(v)`): a [[Get]] of every own
     /// enumerable String key, deep, so own getters run at the posting
@@ -232,7 +244,9 @@ pub enum RealmOperand {
     Str(Cow<'static, str>),
     Integer(i32),
     Slot(RealmSlot),
-    /// An array literal in the declaration, with its source offset and elements in order.
+    /// An array literal in the declaration, with its elements in order. `site`
+    /// tells the literals of one declaration apart: the source offset in the
+    /// runtime's `realm-v1.json`, a number from 0 in the compiler table.
     Array {
         site: usize,
         items: Cow<'static, [RealmOperand]>,
@@ -633,10 +647,10 @@ mod store_source {
 impl RealmSlot {
     fn validate(&self, at: &str) -> Result<(), String> {
         for step in self.steps.iter() {
-            if let RealmSlotStep::Field(key) | RealmSlotStep::Internal(key) = step {
-                if key.is_empty() {
-                    return Err(format!("{at}: effect field key is empty"));
-                }
+            if let RealmSlotStep::Field(key) | RealmSlotStep::Internal(key) = step
+                && key.is_empty()
+            {
+                return Err(format!("{at}: effect field key is empty"));
             }
         }
         Ok(())
@@ -1125,7 +1139,7 @@ pub fn validate_realm_wide<'a>(
                 Some((first, f)) if *f != &fields[..] => {
                     return Err(format!(
                         "{at}: interned({family}) defines other fields than at {first}"
-                    ))
+                    ));
                 }
                 Some(_) => {}
                 None => {
@@ -1619,7 +1633,9 @@ fn effect_block(
                         || !matches!(this, RealmOperand::Slot(s) if s.root == callee.root && s.steps.is_empty())
                         || !matches!(args.get(usize::from(*i)), Some(RealmOperand::Slot(s)) if s.steps.is_empty())
                     {
-                        return Err(format!("{at}: if_callable requires a receiver method and a checked argument slot"));
+                        return Err(format!(
+                            "{at}: if_callable requires a receiver method and a checked argument slot"
+                        ));
                     }
                 }
                 // A function the result holds may be called later (a
@@ -1710,6 +1726,11 @@ fn effect_block(
                         "{at}: `proto(..)` is a value, not a store destination"
                     ));
                 }
+                if dst.steps.contains(&RealmSlotStep::Got) {
+                    return Err(format!(
+                        "{at}: `got(..)` is a value, not a store destination"
+                    ));
+                }
             }
             // Both are inputs of the call: values, never its result.
             RealmEffect::SetsProto { obj, proto } => {
@@ -1788,6 +1809,7 @@ pub mod emit {
         };
         let steps = list(&s.steps, |step| match step {
             RealmSlotStep::Elems => format!("{p}RealmSlotStep::Elems"),
+            RealmSlotStep::Got => format!("{p}RealmSlotStep::Got"),
             RealmSlotStep::Iterated => format!("{p}RealmSlotStep::Iterated"),
             RealmSlotStep::OwnValues => format!("{p}RealmSlotStep::OwnValues"),
             RealmSlotStep::StrKey => format!("{p}RealmSlotStep::StrKey"),
@@ -1811,13 +1833,18 @@ pub mod emit {
                 "{p}RealmOperand::Prim({})",
                 list(kinds, |k| format!("{p}RealmPrim::{k:?}"))
             ),
-            RealmOperand::Str(s) => format!("{p}RealmOperand::Str(::std::borrow::Cow::Borrowed({s:?}))"),
+            RealmOperand::Str(s) => {
+                format!("{p}RealmOperand::Str(::std::borrow::Cow::Borrowed({s:?}))")
+            }
             RealmOperand::Slot(s) => format!("{p}RealmOperand::Slot({})", slot(p, s)),
             RealmOperand::Bound => format!("{p}RealmOperand::Bound"),
             RealmOperand::Json => format!("{p}RealmOperand::Json"),
             RealmOperand::RuntimeError => format!("{p}RealmOperand::RuntimeError"),
             RealmOperand::Clone(RealmCloneOf::Slot(s)) => {
-                format!("{p}RealmOperand::Clone({p}RealmCloneOf::Slot({}))", slot(p, s))
+                format!(
+                    "{p}RealmOperand::Clone({p}RealmCloneOf::Slot({}))",
+                    slot(p, s)
+                )
             }
             RealmOperand::Clone(RealmCloneOf::Any(protos)) => format!(
                 "{p}RealmOperand::Clone({p}RealmCloneOf::Any({}))",
@@ -1835,7 +1862,8 @@ pub mod emit {
                 let field = |f: &RealmField| {
                     format!(
                         "{p}RealmField {{ unique_symbol: {:?}, key: ::std::borrow::Cow::Borrowed({:?}), value: {} }}",
-                        f.unique_symbol, f.key,
+                        f.unique_symbol,
+                        f.key,
                         operand(p, &f.value)
                     )
                 };
@@ -1843,13 +1871,25 @@ pub mod emit {
                     "{p}RealmOperand::Fresh {{ proto: ::std::borrow::Cow::Borrowed({proto:?}), elems: {}, fields: {}, slots: {}, optional: {} }}",
                     list(elems, |e| operand(p, e)),
                     list(fields, |f| match f {
-                        RealmFreshField::Data(data) => format!("{p}RealmFreshField::Data({})", field(data)),
-                        RealmFreshField::Accessor { key, accessor, enumerable, configurable } => {
+                        RealmFreshField::Data(data) =>
+                            format!("{p}RealmFreshField::Data({})", field(data)),
+                        RealmFreshField::Accessor {
+                            key,
+                            accessor,
+                            enumerable,
+                            configurable,
+                        } => {
                             let side = |path: &Option<Cow<'static, str>>| match path {
-                                Some(path) => format!("Some(::std::borrow::Cow::Borrowed({path:?}))"),
+                                Some(path) => {
+                                    format!("Some(::std::borrow::Cow::Borrowed({path:?}))")
+                                }
                                 None => "None".to_owned(),
                             };
-                            format!("{p}RealmFreshField::Accessor {{ key: ::std::borrow::Cow::Borrowed({key:?}), accessor: {p}RealmAccessor {{ get: {}, set: {} }}, enumerable: {enumerable}, configurable: {configurable} }}", side(&accessor.get), side(&accessor.set))
+                            format!(
+                                "{p}RealmFreshField::Accessor {{ key: ::std::borrow::Cow::Borrowed({key:?}), accessor: {p}RealmAccessor {{ get: {}, set: {} }}, enumerable: {enumerable}, configurable: {configurable} }}",
+                                side(&accessor.get),
+                                side(&accessor.set)
+                            )
                         }
                     }),
                     list(slots, field),
@@ -1867,23 +1907,28 @@ pub mod emit {
             RealmOperand::Namespace(path) => {
                 format!("{p}RealmOperand::Namespace(::std::borrow::Cow::Borrowed({path:?}))")
             }
-            RealmOperand::Species { of, args, elems, indices } => format!(
+            RealmOperand::Species {
+                of,
+                args,
+                elems,
+                indices,
+            } => format!(
                 "{p}RealmOperand::Species {{ of: {}, args: {}, elems: {}, indices: {indices} }}",
                 slot(p, of),
                 list(args, |a| operand(p, a)),
                 list(elems, |s| slot(p, s))
             ),
             RealmOperand::Array { site, items } => format!(
-                "{p}RealmOperand::Array {{ site: {site}, items: {} }}", list(items, |i| operand(p, i))
+                "{p}RealmOperand::Array {{ site: {site}, items: {} }}",
+                list(items, |i| operand(p, i))
             ),
             RealmOperand::Union(members) => format!(
                 "{p}RealmOperand::Union({})",
                 list(members, |m| operand(p, m))
             ),
-            RealmOperand::Or(members) => format!(
-                "{p}RealmOperand::Or({})",
-                list(members, |m| operand(p, m))
-            ),
+            RealmOperand::Or(members) => {
+                format!("{p}RealmOperand::Or({})", list(members, |m| operand(p, m)))
+            }
             RealmOperand::Is { slot: s, interface } => format!(
                 "{p}RealmOperand::Is {{ slot: {}, interface: ::std::borrow::Cow::Borrowed({interface:?}) }}",
                 slot(p, s)
@@ -1902,7 +1947,8 @@ pub mod emit {
                 "{p}RealmOperand::Interned {{ family: ::std::borrow::Cow::Borrowed({family:?}), prefix: ::std::borrow::Cow::Borrowed({prefix:?}), suffix: ::std::borrow::Cow::Borrowed({suffix:?}), fields: {} }}",
                 list(fields, |f: &RealmField| format!(
                     "{p}RealmField {{ unique_symbol: {:?}, key: ::std::borrow::Cow::Borrowed({:?}), value: {} }}",
-                    f.unique_symbol, f.key,
+                    f.unique_symbol,
+                    f.key,
                     operand(p, &f.value)
                 ))
             ),
@@ -1987,12 +2033,16 @@ pub mod emit {
     }
 }
 
-fn no_slots(slots: &Cow<'static, [RealmField]>) -> bool {
+fn no_slots(slots: &[RealmField]) -> bool {
     slots.is_empty()
 }
 
-fn no_keys(keys: &Cow<'static, [Cow<'static, str>]>) -> bool {
+fn no_keys(keys: &[Cow<'static, str>]) -> bool {
     keys.is_empty()
+}
+
+fn not_host(host: &bool) -> bool {
+    !*host
 }
 
 #[cfg(test)]
@@ -2022,6 +2072,31 @@ mod operand_tests {
             items: vec![array].into(),
         };
         assert!(validate_effects("f", &[RealmEffect::Returns(nested)], &|_| true).is_err());
+    }
+
+    /// `got(s)` is what a Get found: `elems(s)` is the store destination.
+    #[test]
+    fn got_is_a_value_and_no_store_destination() {
+        let store = |step| {
+            [RealmEffect::Stores {
+                src: RealmOperand::Slot(RealmSlot {
+                    root: RealmSlotRoot::Arg(0),
+                    steps: Cow::Borrowed(&[]),
+                }),
+                dst: RealmSlot {
+                    root: RealmSlotRoot::This,
+                    steps: vec![step].into(),
+                },
+                interface: None,
+            }]
+        };
+        let names = |_: &str| true;
+        assert_eq!(
+            validate_effects("t", &store(RealmSlotStep::Elems), &names),
+            Ok(())
+        );
+        let refused = validate_effects("t", &store(RealmSlotStep::Got), &names).unwrap_err();
+        assert!(refused.contains("not a store destination"), "{refused}");
     }
 
     #[test]
@@ -2088,8 +2163,10 @@ mod operand_tests {
             any,
             RealmOperand::Clone(RealmCloneOf::Any(Cow::Borrowed(&[])))
         );
-        assert!(super::emit::effects("p::", &[RealmEffect::Returns(any)])
-            .contains("p::RealmOperand::Clone(p::RealmCloneOf::Any("));
+        assert!(
+            super::emit::effects("p::", &[RealmEffect::Returns(any)])
+                .contains("p::RealmOperand::Clone(p::RealmCloneOf::Any(")
+        );
         assert!(serde_json::from_str::<RealmOperand>(r#"{"clone":"all"}"#).is_err());
         assert!(serde_json::from_str::<RealmOperand>(r#"{"clone":{"any":["A"],"x":1}}"#).is_err());
         let e: RealmEffect = serde_json::from_str(
@@ -2214,8 +2291,4 @@ mod operand_tests {
             );
         }
     }
-}
-
-fn not_host(host: &bool) -> bool {
-    !*host
 }

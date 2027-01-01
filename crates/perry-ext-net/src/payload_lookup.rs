@@ -55,6 +55,15 @@ impl Default for Wanted {
     }
 }
 
+/// The family of the one address that `options` let a connect try, 0 for any,
+/// and `None` when it tries every address.
+pub fn single_family(options: f64) -> Option<u8> {
+    match wanted(options) {
+        Wanted::All(_) => None,
+        Wanted::One(family) => Some(family),
+    }
+}
+
 pub(crate) fn wanted(options: f64) -> Wanted {
     let scope = TransientRootScope::enter();
     let options = scope.root_nanbox(options);
@@ -229,27 +238,41 @@ pub(crate) fn connect_options(options: Option<f64>, port: u16, host: &str) -> f6
     connect.get()
 }
 
+const RESOLUTION: [(&str, &[u8]); 5] = [
+    ("lookup", b"lookup"),
+    ("family", b"family"),
+    ("hints", b"hints"),
+    ("autoSelectFamily", b"autoSelectFamily"),
+    (
+        "autoSelectFamilyAttemptTimeout",
+        b"autoSelectFamilyAttemptTimeout",
+    ),
+];
+
 /// A copy of `options`' resolution options, which later changes to the
-/// caller's object do not reach.
-pub(crate) fn resolution_options(options: f64) -> f64 {
+/// caller's object do not reach. `None` when it sets none.
+pub(crate) fn resolution_options(options: f64) -> Option<f64> {
     let scope = TransientRootScope::enter();
     let options = scope.root_nanbox(options);
-    let copy = scope.root_nanbox(f64::from_bits(perry_ffi::alloc_object().bits()));
-    copy_resolution(options.get(), copy.get());
-    copy.get()
+    let mut copy = None;
+    for (key, name) in RESOLUTION {
+        // SAFETY: `options` is a live value of this agent.
+        let value = scope.root_nanbox(unsafe { perry_ffi::runtime_get(options.get(), name) });
+        if !JsValue::from_bits(value.get().to_bits()).is_undefined() {
+            let copy = copy.get_or_insert_with(|| {
+                scope.root_nanbox(f64::from_bits(perry_ffi::alloc_object().bits()))
+            });
+            p::own_set(copy.get(), key, value.get());
+        }
+    }
+    copy.map(|copy| copy.get())
 }
 
 fn copy_resolution(from: f64, into: f64) {
     let scope = TransientRootScope::enter();
     let from = scope.root_nanbox(from);
     let into = scope.root_nanbox(into);
-    for key in [
-        "lookup",
-        "family",
-        "hints",
-        "autoSelectFamily",
-        "autoSelectFamilyAttemptTimeout",
-    ] {
+    for (key, _) in RESOLUTION {
         let value = scope.root_nanbox(field(from.get(), key));
         if !JsValue::from_bits(value.get().to_bits()).is_undefined() {
             p::own_set(into.get(), key, value.get());
@@ -334,16 +357,7 @@ unsafe extern "C" fn answer(
         let family = scope.root_nanbox(family);
         let host_text = string(host.get()).unwrap_or_default();
         if let Wanted::All(_) = wanted {
-            answer_all(
-                &scope,
-                &attempt,
-                &host,
-                &host_text,
-                port,
-                wanted,
-                &err,
-                address.get(),
-            );
+            answer_all(&scope, &attempt, &host, port, wanted, &err, address.get());
         } else {
             events::emit(
                 attempt.owner.get(),
@@ -403,7 +417,6 @@ fn answer_all(
     scope: &TransientRootScope,
     attempt: &Attempt,
     host: &TransientRootedNanbox,
-    host_text: &str,
     port: u16,
     wanted: Wanted,
     err: &TransientRootedNanbox,
@@ -422,6 +435,7 @@ fn answer_all(
         attempt.fail(err.get());
         return;
     }
+    let host_text = string(host.get()).unwrap_or_default();
     let addresses = scope.root_nanbox(addresses);
     // SAFETY: The classifier reads a rooted JS value without allocating.
     let is_array =
@@ -475,7 +489,7 @@ fn answer_all(
             );
         }
         let (address, family) = entry(0);
-        if let Some(problem) = invalid(address.get(), family.get(), host_text, port) {
+        if let Some(problem) = invalid(address.get(), family.get(), &host_text, port) {
             attempt.fail(problem);
         }
         return;
@@ -523,6 +537,10 @@ fn connect(owner: f64, endpoints: &[SocketAddr], wanted: Wanted) {
         if !is_current(owner.get(), token.get()) {
             return;
         }
+        let ip = first.ip().to_string();
+        if refused(owner.get(), token.get(), &ip) {
+            return;
+        }
     } else {
         // SAFETY: Allocation runs on this agent; each array is installed before the next.
         let attempted = scope.root_addr(unsafe { perry_ffi::js_array_alloc(0) } as i64);
@@ -531,15 +549,61 @@ fn connect(owner: f64, endpoints: &[SocketAddr], wanted: Wanted) {
         let state = scope.root_nanbox(socket::state(owner.get()));
         p::record_set(state.get(), ERRORS, p::boxed_addr(errors.get()));
     }
-    let Ok(link) = socket::transport_link(owner.get()) else {
-        return;
+    #[cfg(target_arch = "wasm32")]
+    let allowed = if timeout == 0 {
+        endpoints.to_vec()
+    } else {
+        endpoints
+            .iter()
+            .copied()
+            .filter(|endpoint| !attempt_refused(owner.get(), endpoint.ip(), endpoint.port()))
+            .collect()
     };
-    let _account = p::AccountSocket(link);
+    #[cfg(target_arch = "wasm32")]
+    let endpoints = {
+        if !is_current(owner.get(), token.get()) {
+            return;
+        }
+        if allowed.is_empty() {
+            let error = connect_error(owner.get(), undefined(), None);
+            socket::destroy(owner.get(), error.unwrap_or_else(undefined));
+            return;
+        }
+        &allowed[..]
+    };
     let endpoints = if timeout == 0 {
         &endpoints[..1]
     } else {
         endpoints
     };
+    dial(owner.get(), endpoints, timeout);
+}
+
+/// Whether the socket's `blockList` refuses the single address of `token`'s
+/// connect. The refusal destroys the socket.
+fn refused(owner: f64, token: f64, ip: &str) -> bool {
+    let scope = TransientRootScope::enter();
+    let owner = scope.root_nanbox(owner);
+    let token = scope.root_nanbox(token);
+    let refused = crate::block_list::refuses(owner.get(), ip);
+    // The check runs JS, which can have ended this connect.
+    if !is_current(owner.get(), token.get()) {
+        return true;
+    }
+    if refused {
+        socket::destroy(owner.get(), crate::block_list::error(ip));
+    }
+    refused
+}
+
+/// Hand the transport the addresses it dials.
+fn dial(owner: f64, endpoints: &[SocketAddr], timeout: u32) {
+    let scope = TransientRootScope::enter();
+    let owner = scope.root_nanbox(owner);
+    let Ok(link) = socket::transport_link(owner.get()) else {
+        return;
+    };
+    let _account = p::AccountSocket(link);
     // SAFETY: The retained link belongs to this agent. The runtime may report an attempt, and so
     // run listeners that close the socket, before the call returns; only the raw core pointer
     // crosses it.
@@ -568,7 +632,13 @@ unsafe extern "C" fn attempt_tick(closure: *const RawClosureHeader, _: JsThis) -
                     perry_ffi::closure_capture_f64(closure, 4),
                 ],
             );
-            if is_current(owner.get(), token.get()) {
+            let ip = string(address.get()).unwrap_or_default();
+            if is_current(owner.get(), token.get()) && !refused(owner.get(), token.get(), &ip) {
+                let held = perry_ffi::closure_capture_f64(closure, 5) != 0.0;
+                let port = perry_ffi::closure_capture_f64(closure, 3) as u16;
+                if let Some(endpoint) = held.then(|| endpoint(address.get(), port)).flatten() {
+                    dial(owner.get(), &[endpoint], 0);
+                }
                 tl::issue_submitted();
             }
         }
@@ -579,16 +649,17 @@ unsafe extern "C" fn attempt_tick(closure: *const RawClosureHeader, _: JsThis) -
 /// An IP host's attempt, reported and issued on the next tick as Node's
 /// `internalConnect` runs there, and only while that connect is still pending:
 /// a socket destroyed in the tick that created it never reaches the peer.
-pub(crate) fn queue_attempt(owner: f64, address: &str, port: f64, family: i32) {
+/// `held` is for a connect the transport does not know the address of yet.
+pub(crate) fn queue_attempt(owner: f64, address: &str, port: f64, family: i32, held: bool) {
     let scope = TransientRootScope::enter();
     let owner = scope.root_nanbox(owner);
     let token = scope.root_nanbox(connection(owner.get()));
     let address = scope.root_nanbox(events::string(address));
     let job = scope.root_addr(perry_ffi::alloc_closure(
         perry_ffi::js_function_info!(attempt_tick, 0; with_flags(perry_ffi::FN_BUILTIN)),
-        5,
+        6,
     ) as i64);
-    // SAFETY: The rooted job was allocated above with five capture slots, which trace the
+    // SAFETY: The rooted job was allocated above with six capture slots, which trace the
     // owner, token and address until it runs.
     unsafe {
         let job_ptr = job.get() as *mut RawClosureHeader;
@@ -597,6 +668,7 @@ pub(crate) fn queue_attempt(owner: f64, address: &str, port: f64, family: i32) {
         perry_ffi::set_closure_capture_f64(job_ptr, 2, address.get());
         perry_ffi::set_closure_capture_f64(job_ptr, 3, port);
         perry_ffi::set_closure_capture_f64(job_ptr, 4, f64::from(family));
+        perry_ffi::set_closure_capture_f64(job_ptr, 5, f64::from(u8::from(held)));
         js_queue_next_tick(job.get());
     }
 }
@@ -608,11 +680,7 @@ const ATTEMPTED: &str = "autoSelectFamilyAttemptedAddresses";
 pub(crate) const ERRORS: &str = "attemptErrors";
 
 fn ip_family(endpoint: &SocketAddr) -> f64 {
-    if endpoint.is_ipv4() {
-        4.0
-    } else {
-        6.0
-    }
+    if endpoint.is_ipv4() { 4.0 } else { 6.0 }
 }
 
 fn push(array_holder: f64, key: &str, record: bool, value: f64) {
@@ -657,6 +725,12 @@ pub(crate) fn attempted(owner: f64, event: &tl::NetCompletion) {
     let address = scope.root_nanbox(events::string(&ip));
     let port_value = f64::from(port);
     if event.user == tl::NET_ATTEMPT_START {
+        if let Ok(parsed) = ip.parse()
+            && attempt_refused(owner.get(), parsed, port)
+        {
+            tl::refuse_attempt();
+            return;
+        }
         let attempted = scope.root_nanbox(events::string(&format!("{ip}:{port}")));
         push(owner.get(), ATTEMPTED, false, attempted.get());
         events::emit(
@@ -703,6 +777,30 @@ pub(crate) fn attempted(owner: f64, event: &tl::NetCompletion) {
             &[address.get(), port_value, family, error.get()],
         );
     }
+}
+
+/// Whether the socket's `blockList` refuses an address of a racing connect,
+/// which then counts as a failed attempt that never started.
+fn attempt_refused(owner: f64, ip: IpAddr, port: u16) -> bool {
+    let scope = TransientRootScope::enter();
+    let owner = scope.root_nanbox(owner);
+    let token = scope.root_nanbox(connection(owner.get()));
+    let text = ip.to_string();
+    if !crate::block_list::refuses(owner.get(), &text) {
+        return false;
+    }
+    if is_current(owner.get(), token.get()) {
+        let error = scope.root_nanbox(crate::block_list::error(&text));
+        push(socket::state(owner.get()), ERRORS, true, error.get());
+        let address = scope.root_nanbox(events::string(&text));
+        let family = if ip.is_ipv4() { 4.0 } else { 6.0 };
+        events::emit(
+            owner.get(),
+            "connectionAttemptFailed",
+            &[address.get(), f64::from(port), family, error.get()],
+        );
+    }
+    true
 }
 
 /// A racing connect destroyed mid-attempt reports that attempt as failed
@@ -769,37 +867,67 @@ pub(crate) fn connect_error(owner: f64, error: f64, target: Option<&tl::Endpoint
         let token = scope.root_nanbox(connection(owner.get()));
         if let Some(target) = target {
             let address = scope.root_nanbox(events::string(&target.address));
+            let (port, family) = match target.family {
+                0 => (undefined(), undefined()),
+                family => (f64::from(target.port), f64::from(family)),
+            };
             events::emit(
                 owner.get(),
                 "connectionAttemptFailed",
-                &[
-                    address.get(),
-                    f64::from(target.port),
-                    f64::from(target.family),
-                    error.get(),
-                ],
+                &[address.get(), port, family, error.get()],
             );
         }
         return is_current(owner.get(), token.get()).then(|| error.get());
     }
+    let aggregate = scope.root_nanbox(aggregate_error(errors.get()));
+    // The race is over: no attempt is left for a destroy to cancel.
+    p::record_set(state.get(), ERRORS, undefined());
+    Some(aggregate.get())
+}
+
+/// Node's `AggregateError` of the array `errors`, with the code of the first.
+fn aggregate_error(errors: f64) -> f64 {
+    let scope = TransientRootScope::enter();
+    let errors = scope.root_nanbox(errors);
+    let array = || JsValue::from_bits(errors.get().to_bits());
     // SAFETY: The errors array is a live array on this agent; the read cannot collect.
     let first = scope.root_nanbox(f64::from_bits(
-        unsafe { perry_ffi::js_array_get(errors_value.as_pointer(), 0) }.bits(),
+        unsafe { perry_ffi::js_array_get(array().as_pointer(), 0) }.bits(),
     ));
     let message = scope.root_addr(perry_ffi::alloc_string("").as_raw() as i64);
     // SAFETY: Both operands are rooted; the constructor roots the array across its allocation.
     let aggregate = scope.root_addr(unsafe {
         js_aggregateerror_new(
-            errors_value.as_pointer(),
+            array().as_pointer(),
             message.get() as *mut perry_ffi::StringHeader,
         )
     } as i64);
     let aggregate = scope.root_nanbox(p::boxed_addr(aggregate.get()));
     let code = scope.root_nanbox(p::own_get(first.get(), "code"));
     p::own_set(aggregate.get(), "code", code.get());
-    // The race is over: no attempt is left for a destroy to cancel.
-    p::record_set(state.get(), ERRORS, undefined());
-    Some(aggregate.get())
+    aggregate.get()
+}
+
+/// The error of a connect for which each of `attempts`, a code and the address
+/// that it is of, failed. The caller roots the result before allocating again.
+pub fn connect_attempts_error(attempts: &[(String, tl::Endpoint)]) -> f64 {
+    let scope = TransientRootScope::enter();
+    // SAFETY: This allocation runs on the owning agent and its result is rooted.
+    let empty = unsafe { perry_ffi::js_array_alloc(0) };
+    let mut errors = scope.root_nanbox(p::boxed_addr(empty as i64));
+    for (code, target) in attempts {
+        let error = super::payload_io::socket_error_value("connect", code, Some(target));
+        // SAFETY: the array is rooted and read after the error's allocation;
+        // the push roots its operands and the moved array is rooted at once.
+        let grown = unsafe {
+            perry_ffi::js_array_push(
+                JsValue::from_bits(errors.get().to_bits()).as_pointer(),
+                JsValue::from_bits(error.to_bits()),
+            )
+        };
+        errors = scope.root_nanbox(p::boxed_addr(grown as i64));
+    }
+    aggregate_error(errors.get())
 }
 
 /// The socket state key holding the current connect's token, a fresh object
@@ -913,7 +1041,7 @@ fn family_number(family: f64) -> Option<u8> {
     }
 }
 
-fn display(value: f64) -> String {
+pub(crate) fn display(value: f64) -> String {
     // SAFETY: ToString runs on this agent and returns a live string header.
     unsafe { crate::string_from_header_i64(js_jsvalue_to_string(value)) }.unwrap_or_default()
 }

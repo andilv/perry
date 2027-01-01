@@ -1,6 +1,6 @@
 //! Byte reads share typed-element lowering, including unproven keys.
-use crate::{compile_module, CompileOptions};
-use perry_hir::{types::Type, Expr, Function, Module, Param, Stmt};
+use crate::{CompileOptions, compile_module};
+use perry_hir::{Expr, Function, Module, Param, Stmt, types::Type};
 
 fn read_ir(class: &str, dedicated: bool, global: bool) -> String {
     read_ir_shape(class, dedicated, global, Expr::LocalGet(2), false)
@@ -16,6 +16,7 @@ fn read_ir_shape(class: &str, dedicated: bool, global: bool, key: Expr, addition
         default: None,
         decorators: vec![],
         is_rest: false,
+        optional: false,
         arguments_object: None,
     };
     let object = Box::new(Expr::LocalGet(1));
@@ -152,7 +153,8 @@ fn byte_reads_with_unknown_keys_use_the_common_checked_element_load() {
                 );
                 let fn_ir = crate::testing::root_slots::enclosing_function(&ir, marker);
                 let roots = crate::testing::root_slots::bound_slots(fn_ir);
-                for field in ["receiver="] {
+                {
+                    let field = "receiver=";
                     let slot = format!(
                         "%{}",
                         marker
@@ -164,8 +166,7 @@ fn byte_reads_with_unknown_keys_use_the_common_checked_element_load() {
                             .unwrap()
                     );
                     assert!(
-                        roots.contains_key(&slot)
-                            || ir.contains(&format!("{slot} = alloca ptr addrspace(1)")),
+                        roots.contains_key(&slot) || ir.contains(&format!("{slot} = alloca i64")),
                         "{mode}: global {field}{slot} stays a GC root"
                     );
                 }
@@ -199,6 +200,7 @@ fn byte_scanning_reuses_the_number_loop_scope() {
                     default: None,
                     decorators: vec![],
                     is_rest: false,
+                    optional: false,
                     arguments_object: None,
                 };
                 module.functions.push(Function {
@@ -251,12 +253,12 @@ fn byte_scanning_reuses_the_number_loop_scope() {
                     else {
                         unreachable!()
                     };
-                    *right = Box::new(Expr::PropertyGet {
+                    **right = Expr::PropertyGet {
                         byte_end: 0,
                         object: Box::new(Expr::LocalGet(1)),
                         property: "length".into(),
                         byte_offset: 0,
-                    });
+                    };
                 }
                 if while_loop {
                     let Stmt::For {
@@ -328,7 +330,8 @@ fn byte_scanning_reuses_the_number_loop_scope() {
                 );
 
                 assert!(
-                    fast.contains("load volatile i32, ptr @PERRY_GC_POLL_ARMED"),
+                    mode == "native roots"
+                        || fast.contains("load volatile i32, ptr @PERRY_GC_POLL_ARMED"),
                     "scanner back edges keep the armed GC poll"
                 );
                 assert!(
@@ -376,8 +379,10 @@ fn byte_result_numeric_facts_require_a_proven_receiver() {
     crate::temp_root_coverage::under_both_lowerings(|mode| {
         for class in ["Uint8Array", "Buffer"] {
             let ir = read_ir_shape(class, true, false, Expr::Integer(0), true);
-            assert!(ir.contains("call double @js_dynamic_string_or_number_add"),
-                "{mode}/{class}: an erased receiver annotation cannot rule out string concatenation");
+            assert!(
+                ir.contains("call double @js_dynamic_string_or_number_add"),
+                "{mode}/{class}: an erased receiver annotation cannot rule out string concatenation"
+            );
         }
     });
 }

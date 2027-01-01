@@ -26,11 +26,10 @@ fn workspace_root() -> PathBuf {
 }
 
 fn profile() -> &'static str {
-    if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    }
+    Path::new(env!("CARGO_BIN_EXE_perry"))
+        .parent()
+        .and_then(|dir| dir.file_name()?.to_str())
+        .expect("Perry binary directory")
 }
 
 fn runtime_dir() -> PathBuf {
@@ -40,11 +39,7 @@ fn runtime_dir() -> PathBuf {
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace_root().join("target"));
-    if cfg!(windows) {
-        target.join("x86_64-pc-windows-msvc").join(profile())
-    } else {
-        target.join(profile())
-    }
+    target.join(profile())
 }
 
 fn assert_success(label: &str, output: &Output) {
@@ -75,12 +70,11 @@ fn ensure_runtime_archive() {
                 "-p",
                 "perry-stdlib-static",
             ]);
-            if profile() == "release" {
-                command.arg("--release");
-            }
-            if cfg!(windows) {
-                command.args(["--target", "x86_64-pc-windows-msvc"]);
-            }
+            let profile = profile();
+            command.args([
+                "--profile",
+                if profile == "debug" { "dev" } else { profile },
+            ]);
             let build = command.output().expect("build static runtime archives");
             assert_success("static runtime build", &build);
         }
@@ -88,7 +82,10 @@ fn ensure_runtime_archive() {
         // without one in the workspace.
         assert!(
             Command::new("bash")
-                .arg(workspace_root().join("scripts/gc_call_effects/sidecars.sh"))
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../scripts/gc_call_effects/sidecars.sh"
+                ))
                 .args(["--cargo-profile", profile()])
                 .status()
                 .is_ok_and(|status| status.success()),
@@ -127,8 +124,7 @@ fn a_generic_clone_calls_json_parse_without_reading_the_global_object() {
     let temp = tempfile::tempdir().expect("tempdir");
     let dir = temp.path();
     std::fs::copy(
-        workspace_root()
-            .join("tests/parity/language/function/test_generic_clone_namespace_call.ts"),
+        workspace_root().join("tests/parity/language/function/generic-clone-namespace-call.ts"),
         dir.join("main.ts"),
     )
     .expect("copy fixture");

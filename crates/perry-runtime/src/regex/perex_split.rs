@@ -8,14 +8,16 @@ use super::perex_output::Output;
 use super::perex_owner::GcProgram;
 use super::perex_owner::HeapSubject;
 use super::perex_replace::{callable, index_property};
-use super::perex_replace_storage::{boxed, call_values, length, text, List, Units};
+use super::perex_replace_storage::{List, Units, boxed, call_values, length, text};
 use super::perex_runtime::{self as host, CaptureMode, EngineError};
 use super::perex_strings::SpanCopies;
 use crate::gc::{RuntimeHandle, RuntimeHandleScope};
-use crate::value::{js_nanbox_pointer, TAG_NULL, TAG_UNDEFINED};
+use crate::regex::perex_runtime::Limits;
+use crate::regex::perex_runtime::SearchLimits;
+use crate::value::{TAG_NULL, TAG_UNDEFINED, js_nanbox_pointer};
+use perex::Budget;
 use perex::binding::{BoundProgram, BoundSubject, SubjectError};
 use perex::input::Position;
-use perex::Budget;
 
 /// Literal String operations also accept Perry's raw Buffer/FFI payloads.
 /// An encoding error selects byte coordinates for that host operation only;
@@ -110,7 +112,6 @@ fn forward_program<'s>(
 
 /// Split's forward search over `bound`, from the start (#10165). The caller
 /// has established that nothing can observe the skipped sticky attempts.
-#[allow(clippy::too_many_arguments)]
 fn forward_split(
     scope: &RuntimeHandleScope,
     input: &RuntimeHandle<'_>,
@@ -118,8 +119,7 @@ fn forward_split(
     forward: &BoundProgram<GcProgram<'_>>,
     lim: usize,
     unicode: bool,
-    budget: &mut Budget,
-    memory: &MemoryBudget,
+    Limits { budget, memory }: Limits<'_, '_>,
 ) -> Result<f64, EngineError> {
     let mut output = List::new(scope)?;
     let mut units = Units::new(bound)?;
@@ -158,9 +158,11 @@ fn forward_split(
             q,
             near,
             mode,
-            budget,
-            memory,
-            api::QUANTUM,
+            SearchLimits {
+                budget,
+                memory,
+                quantum: api::QUANTUM,
+            },
             &mut host::poll,
         )?;
         // The automaton answers without a position; keep the last one.
@@ -273,7 +275,7 @@ fn canonical_split(
     let Ok(forward) = forward else {
         return Ok(None);
     };
-    let bound = subject(*input)?;
+    let bound = subject(input.dup())?;
     forward_split(
         scope,
         input,
@@ -281,8 +283,10 @@ fn canonical_split(
         &forward,
         lim,
         unicode,
-        &mut budget,
-        &memory,
+        Limits {
+            budget: &mut budget,
+            memory: &memory,
+        },
     )
     .map(Some)
 }
@@ -315,7 +319,7 @@ pub(crate) fn regexp_owned(
     let mut unicode = false;
     let mut sticky = false;
     {
-        let bound = subject(flags)?;
+        let bound = subject(flags.dup())?;
         let mut units = Units::new(&bound)?;
         for index in 0..length(&flags) {
             match units.at(index, &mut budget)? {
@@ -356,8 +360,10 @@ pub(crate) fn regexp_owned(
             &splitter,
             &input,
             true,
-            &mut budget,
-            &memory,
+            Limits {
+                budget: &mut budget,
+                memory: &memory,
+            },
             &mut host::poll,
             None,
             owner.as_ref(),
@@ -368,8 +374,8 @@ pub(crate) fn regexp_owned(
         }
         return Ok(output.value());
     }
-    let bound = subject(input)?;
-    let reuse = api::Reuse::new(&scope, &splitter, input, &bound, &mut budget);
+    let bound = subject(input.dup())?;
+    let reuse = api::Reuse::new(&scope, &splitter, input.dup(), &bound, &mut budget);
     if let Some(forward) = forward_program(&scope, constructor.as_ref(), &splitter, &mut budget) {
         return forward_split(
             &scope,
@@ -378,8 +384,10 @@ pub(crate) fn regexp_owned(
             &forward,
             lim,
             unicode,
-            &mut budget,
-            &memory,
+            Limits {
+                budget: &mut budget,
+                memory: &memory,
+            },
         );
     }
     let mut units = Units::new(&bound)?;
@@ -392,8 +400,10 @@ pub(crate) fn regexp_owned(
             &splitter,
             &input,
             true,
-            &mut budget,
-            &memory,
+            Limits {
+                budget: &mut budget,
+                memory: &memory,
+            },
             &mut host::poll,
             Some(&reuse),
             owner.as_ref(),
@@ -570,8 +580,8 @@ fn string_via_engine(receiver: f64, separator: f64, limit_value: f64) -> Result<
         output.push(boxed(&input), &mut budget)?;
         return Ok(output.value());
     }
-    let bound = literal_subject(input)?;
-    let pattern = literal_subject(needle)?;
+    let bound = literal_subject(input.dup())?;
+    let pattern = literal_subject(needle.dup())?;
     let (Some(bound), Some(pattern)) = (bound, pattern) else {
         super::perex_literal_bytes::split(&input, &needle, lim, &mut output, &mut budget, &memory)?;
         return Ok(output.value());

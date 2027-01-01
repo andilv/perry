@@ -11,7 +11,7 @@ use flate2::read::{DeflateEncoder, ZlibEncoder};
 use flate2::{Compression, GzBuilder};
 use perry_ffi::ErrorKind;
 #[cfg(test)]
-use perry_ffi::{alloc_buffer, BufferHeader};
+use perry_ffi::{BufferHeader, alloc_buffer};
 use std::io::{Error as IoError, ErrorKind as IoErrorKind, Read};
 
 // #1843 — Transform-stream objects (`createGzip`/`createDeflate`/… with
@@ -610,7 +610,7 @@ pub unsafe extern "C" fn js_ext_zlib_native_dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perry_ffi::{alloc_closure, read_buffer_bytes, JsValue, RawClosureHeader};
+    use perry_ffi::{JsValue, RawClosureHeader, alloc_closure, read_buffer_bytes};
     use std::cell::Cell;
 
     thread_local! {
@@ -925,7 +925,7 @@ mod static_record_layout_tests {
         perry_ffi::initialize_runtime_fixture();
         let roots = perry_ffi::TransientRootScope::enter();
         let record =
-            roots.root_addr(perry_ffi::runtime_layouts::RECORD_PCHECKED031::alloc_record() as i64);
+            roots.root_addr(perry_ffi::runtime_layouts::RECORD_PCHECKED031.alloc_record() as i64);
         let pointer = record.get() as *const perry_ffi::ObjectHeader;
         assert!(!pointer.is_null());
         unsafe {

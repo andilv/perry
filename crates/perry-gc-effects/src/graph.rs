@@ -1,7 +1,7 @@
-use crate::instructions::{rx, Format};
+use crate::instructions::{Format, rx};
 use crate::rules::Rule;
-use crate::table::{native_stems, perry_member, Class, Entry, Table};
-use anyhow::{bail, Result};
+use crate::table::{Class, Entry, Table, native_stems, perry_member};
+use anyhow::{Result, bail};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::Path,
@@ -60,37 +60,26 @@ pub(crate) fn crate_of(obj: &str) -> Option<&str> {
     if !member.contains(".rcgu.") {
         return None;
     }
-    let parts: Vec<_> = member.split('.').collect();
-    if parts.len() < 3 {
-        return None;
-    }
-    // Newer rustc versions put the crate name and disambiguator before the
-    // first dot (`perry_runtime-<hash>.<codegen-unit>.<hash>.rcgu.o`). Older
-    // archives use `<prefix>.<crate-name>.<hash>.rcgu.o`. Check both layouts;
-    // otherwise codegen-unit IDs are mistaken for crate names and runtime
-    // exports disappear from the GC effects table.
-    if let Some((crate_name, hash)) = parts[0].rsplit_once('-') {
-        if hash.len() == 16
+    fn disambiguated(part: &str) -> Option<&str> {
+        let (name, hash) = part.rsplit_once('-')?;
+        (hash.len() == 16
             && hash
                 .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
-            return Some(crate_name);
-        }
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        .then_some(name)
     }
-    Some(if let Some((head, hash)) = parts[1].rsplit_once('-') {
-        if hash.len() == 16
-            && hash
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
-            head
-        } else {
-            parts[1]
-        }
-    } else {
-        parts[1]
-    })
+
+    let mut parts = member.split('.');
+    let outer = parts.next()?;
+    let unit = parts.next()?;
+    let name = parts.next()?;
+    let inner = disambiguated(unit);
+    // ThinLTO wraps an entire dependency member in the staticlib's name.
+    // Only the inner crate owns that code. An ordinary CGU ID is opaque.
+    if member.ends_with(".rcgu.o.rcgu.o") && inner == Some(name) {
+        return inner;
+    }
+    disambiguated(outer).or(inner).or(Some(unit))
 }
 pub struct Graph {
     pub nodes: Vec<Node>,
@@ -116,6 +105,10 @@ pub struct Graph {
     pub loose: Vec<bool>,
     /// Per global data symbol: the functions its own section names.
     pub held_by_symbol: HashMap<String, Vec<usize>>,
+    /// Per data symbol that holds no address the archives know (a hook slot,
+    /// a counter), demangled: the functions whose code names it, or names
+    /// data that does.
+    pub users_of_data: HashMap<String, Vec<usize>>,
     /// Per node: a std `LocalKey<T>` method that names a thread-local key's
     /// own code or storage (its key was a constant: `crate::local_key`).
     pub key_code: Vec<bool>,
@@ -127,6 +120,19 @@ pub struct DataSection {
     pub obj: std::sync::Arc<str>,
     pub names: Vec<String>,
     pub targets: Vec<String>,
+}
+/// The symbol a reference to data names: a relocation against a local symbol
+/// names its section (`.bss.<symbol>#<index>`). LLVM splits a static into its
+/// fields (`<symbol>.0`): each part is the static.
+fn symbol_of_data(name: &str) -> &str {
+    let name = rx!(r"^\.(bss|data|data\.rel\.ro|rodata|tbss|tdata)\.")
+        .find(name)
+        .map_or(name, |m| &name[m.end()..]);
+    let name = plain_llvm(name.split('#').next().unwrap_or(name));
+    name.trim_end_matches(|c: char| c.is_ascii_digit())
+        .strip_suffix('.')
+        .filter(|whole| !whole.is_empty())
+        .unwrap_or(name)
 }
 fn plain_llvm(s: &str) -> &str {
     rx!(r"(\s*\(\.llvm\.\d+\)|\.llvm\.\d+)$")
@@ -225,6 +231,7 @@ impl Graph {
         // Per data section: the functions and the data sections it names.
         let mut data_fns: Vec<Vec<usize>> = vec![Vec::new(); held.len()];
         let mut data_sub: Vec<Vec<usize>> = vec![Vec::new(); held.len()];
+        let mut data_plain: Vec<Vec<&str>> = vec![Vec::new(); held.len()];
         let mut in_data = vec![false; nodes.len()];
         for (d, sec) in held.iter().enumerate() {
             for t in &sec.targets {
@@ -235,12 +242,15 @@ impl Graph {
                     }
                 } else if let Some(ds) = data_of(&data_local, &data_global, &sec.obj, t) {
                     data_sub[d].extend(ds.iter().copied().filter(|&s| s != d));
+                } else {
+                    data_plain[d].push(t);
                 }
             }
         }
         let mut taken = vec![false; nodes.len()];
         let mut taken_by: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
         let mut data_seen = vec![false; held.len()];
+        let mut plain_data: HashMap<&str, Vec<usize>> = HashMap::new();
         for (i, n) in nodes.iter().enumerate() {
             let mut mine: BTreeSet<usize> = BTreeSet::new();
             let mut visited: HashSet<usize> = HashSet::new();
@@ -253,6 +263,8 @@ impl Graph {
                     }
                 } else if let Some(ds) = data_of(&data_local, &data_global, &n.obj, t) {
                     stack.extend(ds.iter().copied());
+                } else {
+                    plain_data.entry(t).or_default().push(i);
                 }
             }
             // An address the data this code names holds, at any depth.
@@ -262,6 +274,9 @@ impl Graph {
                 }
                 data_seen[d] = true;
                 mine.extend(data_fns[d].iter().copied());
+                for t in &data_plain[d] {
+                    plain_data.entry(t).or_default().push(i);
+                }
                 stack.extend(data_sub[d].iter().copied());
             }
             mine.remove(&i);
@@ -297,6 +312,13 @@ impl Graph {
                 .map(|d| format!("{d:#}"))
                 .unwrap_or_else(|_| s.to_owned())
         };
+        let mut users_of_data: HashMap<String, Vec<usize>> = HashMap::new();
+        for (name, users) in plain_data {
+            users_of_data
+                .entry(demangled(symbol_of_data(name)))
+                .or_default()
+                .extend(users);
+        }
         let key_code = nodes
             .iter()
             .map(|n| {
@@ -343,6 +365,7 @@ impl Graph {
             taken_by,
             loose,
             held_by_symbol,
+            users_of_data,
             key_code,
         })
     }
@@ -458,11 +481,11 @@ impl Classification {
                 break;
             }
             let mut why = self.reason[m][n].as_deref().unwrap_or("?").to_owned();
-            if why.starts_with("indirect") {
-                if let Some(site) = g.nodes[n].sites.first() {
-                    why.push_str(" @");
-                    why.push_str(site);
-                }
+            if why.starts_with("indirect")
+                && let Some(site) = g.nodes[n].sites.first()
+            {
+                why.push_str(" @");
+                why.push_str(site);
             }
             out.push(format!(
                 "{why:>28}  {}",
@@ -619,14 +642,14 @@ fn classify_inner(
             }
         }
         for e in &n.externs {
-            if !extern_ok.contains(e) {
-                if let Some(r) = match_any(
+            if !extern_ok.contains(e)
+                && let Some(r) = match_any(
                     &ext_rules,
                     &[e.as_str(), g.dem.get(e).unwrap_or(e).as_str()],
-                ) {
-                    extern_ok.insert(e.clone());
-                    *hits.entry(r.line).or_default() += 1;
-                }
+                )
+            {
+                extern_ok.insert(e.clone());
+                *hits.entry(r.line).or_default() += 1;
             }
         }
     }
@@ -641,7 +664,7 @@ fn classify_inner(
                 .map(|t| (r.line, matching_nodes(g, &spell, t)))
         })
         .collect();
-    for &(&i, ref rule) in &ordered {
+    for &(&i, rule) in &ordered {
         if let Some(targets) = target_matches.get(&rule.line) {
             if targets.is_empty() {
                 bail!(
@@ -984,6 +1007,8 @@ fn classify_inner(
                 throw_reach.class[i]
             },
             passes,
+            // `native_births::mark` sets it over the finished table.
+            births_native: false,
         }
     };
     // The join of the definitions: the weaker class and the OR of throws, so
@@ -1074,6 +1099,17 @@ mod tests {
             super::crate_of("foreign_crate-abcdef0123456789.cgu.0.rcgu.o"),
             Some("foreign_crate")
         );
+    }
+
+    #[test]
+    fn thin_lto_uses_the_inner_crate_only_for_a_wrapped_member() {
+        for name in ["alloc", "perry_abi", "turnloop"] {
+            let member = format!(
+                "perry_runtime-234b0520566b6ae1.{name}-5a17a46265322e03.{name}.2f2a1d3261459e1a-cgu.0.rcgu.o"
+            );
+            assert_eq!(super::crate_of(&member), Some("perry_runtime"));
+            assert_eq!(super::crate_of(&format!("{member}.rcgu.o")), Some(name));
+        }
     }
 
     #[test]

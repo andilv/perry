@@ -1,11 +1,8 @@
 //! turnloop P2: a child's readable pipes as loop entries.
 //!
 //! Split out of `reactor.rs` only to keep that file under the repository's
-//! 2000-line cap (`scripts/check_file_size.sh`); the reader call sites are
+//! 2000-line cap (`scripts/check/check_file_size.sh`); the reader call sites are
 //! still there and this is the same subject.
-//!
-//! See `docs/turnloop/p2-report.md` for what this deletes: two threads per
-//! child with piped stdio, plus one per extra `stdio` descriptor.
 
 #[cfg(windows)]
 use std::fs::File as ChildStdout;
@@ -15,7 +12,7 @@ use std::io::Read;
 #[cfg(not(windows))]
 use std::process::{ChildStderr, ChildStdout};
 
-use super::{cp_live_lock, cp_push_event, CpEvent, CpReader};
+use super::{CpEvent, CpReader, cp_live_lock, cp_push_event};
 
 /// One readable child pipe, still owned by its platform descriptor.
 ///

@@ -18,18 +18,18 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::core::HSTRING;
 use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
 use windows::Storage::StorageFile;
 use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::InvalidateRect;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::HSTRING;
 
-use super::{alloc_control_id, register_widget, WidgetKind};
+use super::{WidgetKind, alloc_control_id, register_widget};
 use perry_ffi::copy_string_from_raw as str_from_header;
 
 const PDF_SUBCLASS_ID: usize = 0x70_64_66_76; // "pdfv"
@@ -365,10 +365,10 @@ fn schedule_render(handle: i64) {
         let hwnd = HWND(hwnd_value as *mut _);
         let posted =
             unsafe { PostMessageW(Some(hwnd), PDF_RENDERED_MSG, WPARAM(request), LPARAM(0)) };
-        if posted.is_err() {
-            if let Ok(mut completed) = completed_renders().lock() {
-                completed.remove(&request);
-            }
+        if posted.is_err()
+            && let Ok(mut completed) = completed_renders().lock()
+        {
+            completed.remove(&request);
         }
     });
 }
@@ -479,10 +479,10 @@ unsafe extern "system" fn pdf_subclass_proc(
                     .map(|state| state.pending_request)
                     .unwrap_or(0)
             });
-            if pending != 0 {
-                if let Ok(mut completed) = completed_renders().lock() {
-                    completed.remove(&pending);
-                }
+            if pending != 0
+                && let Ok(mut completed) = completed_renders().lock()
+            {
+                completed.remove(&pending);
             }
             let _ = RemoveWindowSubclass(hwnd, Some(pdf_subclass_proc), PDF_SUBCLASS_ID);
         }

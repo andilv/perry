@@ -9,8 +9,8 @@
 use anyhow::Result;
 use perry_hir::{Expr, Stmt};
 
-use crate::expr::{lower_expr, FnCtx};
-use crate::nanbox::{double_literal, POINTER_MASK_I64};
+use crate::expr::{FnCtx, lower_expr};
+use crate::nanbox::{POINTER_MASK_I64, double_literal};
 use crate::types::{DOUBLE, I32, I64, PTR};
 
 /// Monomorphization changes the instance layout, not the lexical private-name
@@ -64,7 +64,7 @@ fn private_element_class_id(ctx: &FnCtx<'_>, class_name: &str) -> u32 {
 /// assignment is reached before anything that could read the field.
 ///
 /// **What the elided write is NOT** (the obvious objection, and it is
-/// measurably wrong — `tests/parity/language/class/test_class_field_init_proto_setter.ts`): it
+/// measurably wrong — `tests/parity/language/class/class-field-init-proto-setter.ts`): it
 /// is not an observable `[[Set]]`, so eliding it cannot change how many times
 /// an accessor runs. A class field declaration is a `CreateDataProperty` — a
 /// DEFINE — per `ClassFieldDefinitionRecord` evaluation, so it never consults
@@ -103,7 +103,6 @@ fn prologue_assigned_field<'a>(
             key,
             value,
             receiver,
-            strict: _,
             ..
         }) if matches!(target.as_ref(), Expr::This)
             && matches!(receiver.as_ref(), Expr::This)
@@ -405,8 +404,8 @@ fn ctor_prologue_assigned_fields_inner(
 ///   this same check when the chain is walked from the leaf.)
 /// * **An early `return` would skip a later assignment**, leaving a raw-f64
 ///   field unwritten, so any `Return` anywhere in the body is rejected.
-/// Per-class prologue sets for `leaf`'s whole inheritance chain, root → leaf,
-/// or `None` if ANY class on it is disqualified.
+///   Per-class prologue sets for `leaf`'s whole inheritance chain, root → leaf,
+///   or `None` if ANY class on it is disqualified.
 pub(crate) fn chain_prologue_assigned_fields(
     classes: &std::collections::HashMap<String, &perry_hir::Class>,
     leaf: &str,
@@ -423,10 +422,10 @@ pub(crate) fn chain_prologue_assigned_fields(
             // A named parent this module cannot resolve is a class whose
             // constructor we cannot analyse — refuse rather than assume it is
             // inert.
-            Some(parent) => match classes.get(parent).copied() {
-                Some(pc) => Some(pc),
-                None => return None,
-            },
+            Some(parent) => {
+                let pc = classes.get(parent).copied()?;
+                Some(pc)
+            }
             None => None,
         };
     }
@@ -481,7 +480,8 @@ pub(crate) enum FieldInitMode {
     /// Apply every class after the root ancestor through the leaf. Used
     /// when a default-derived constructor chain has no explicit inherited
     /// constructor body, so there is no SuperCall site to apply intermediate
-    /// class fields.
+    /// class fields. A root that extends a native constructor is included:
+    /// nothing staged it (`root_fields_follow_super`).
     AfterRoot,
     /// Apply the named class and every descendant through the leaf. Used when
     /// a constructor-free static chain reaches a dynamic-parent edge: the
@@ -530,7 +530,8 @@ fn root_fields_run_at_own_super(ctx: &FnCtx<'_>, root: &str) -> bool {
 }
 
 /// Does `class_name`'s own constructor reach its parent ONLY through
-/// `super(...spread)` lowered to `js_super_construct_apply`?
+/// `super(...spread)` lowered to `js_super_construct_apply`, or through a body
+/// run in place whose own `super()` is live?
 ///
 /// That runtime helper runs the parent's registered standalone constructor on
 /// the same `this` (every local class registers one), and that constructor
@@ -601,6 +602,18 @@ pub(crate) fn ctor_super_reruns_parent_ctor(ctx: &FnCtx<'_>, class_name: &str) -
                     };
                     ancestor = next.to_string();
                 }
+                // The body that runs in place next may have a live `super()`:
+                // `class C extends B { constructor() { super(); } }` over the
+                // same form of `B`, whose parent has fields, no constructor and
+                // a builtin or dynamic parent. That `super()` runs the parent's
+                // whole constructor, the root's fields included.
+                if ctx
+                    .classes
+                    .get(&ancestor)
+                    .is_some_and(|body| crate::expr::super_constructor::requires_live(ctx, body))
+                {
+                    return true;
+                }
                 current = ancestor;
             }
             _ => return false,
@@ -609,14 +622,47 @@ pub(crate) fn ctor_super_reruns_parent_ctor(ctx: &FnCtx<'_>, class_name: &str) -
     false
 }
 
+/// Modules that import each other: is a class of `chain` (root first) imported
+/// and its root a class of this module? The constructor function of the
+/// imported class then installs the root's fields.
+fn imported_constructor_installs_root(ctx: &FnCtx<'_>, chain: &[String]) -> bool {
+    let local = |name: &String| {
+        ctx.classes
+            .get(name)
+            .is_some_and(|class| !class.is_imported_stub())
+    };
+    local(&chain[0])
+        && chain[1..].iter().any(|name| {
+            !local(name)
+                && ctx
+                    .imported_class_ctors
+                    .get(name)
+                    .is_some_and(|ctor| ctor.stops_constructor_walk())
+        })
+}
+
+/// Do the fields of `root`, the first class of its chain, follow the `super()`
+/// it does not write? It is a class of this module with a default derived
+/// constructor, and no class above it, so that `super(...args)` runs a native
+/// or run-time parent. Its fields are never staged: whoever runs that
+/// constructor applies them (`AfterRoot`, or the walk after `Expr::SuperCall`).
+pub(crate) fn root_fields_follow_super(ctx: &FnCtx<'_>, root: &str) -> bool {
+    ctx.classes
+        .get(root)
+        .is_some_and(|class| !class.is_imported_stub() && class.is_default_derived())
+}
+
 /// The classes a constructor-owning `leaf` must stage BEFORE its body runs:
 /// the chain root only (every later class is installed by the body's
-/// `super()` — see `AncestorsOnly`), and not even the root when the root
-/// installs its own fields at its own `super()` (#10443) or when the leaf's
-/// `super(...spread)` re-runs the whole parent constructor (#11120).
+/// `super()` — see `AncestorsOnly`), and not even the root when it extends a
+/// native constructor (`root_fields_follow_super`, or #10443 when it writes
+/// a constructor) or when the leaf's `super(...spread)` re-runs the whole
+/// parent constructor (#11120).
 fn staged_before_ctor_body(ctx: &FnCtx<'_>, chain: &[String], leaf: &str) -> Vec<String> {
     if chain.len() <= 1
+        || imported_constructor_installs_root(ctx, chain)
         || root_fields_run_at_own_super(ctx, &chain[0])
+        || root_fields_follow_super(ctx, &chain[0])
         || ctor_super_reruns_parent_ctor(ctx, leaf)
     {
         Vec::new()
@@ -666,7 +712,7 @@ pub(crate) fn apply_field_initializers_recursive(
     //   SelfOnly: keep only the leaf
     //   UpToInclusive(stop_at): keep chain[0..=index_of(stop_at)]
     //   BetweenExclusiveTo(stop_at): keep chain[index_of(stop_at)+1..]
-    //   AfterRoot: keep chain[1..]
+    //   AfterRoot: keep chain[1..], or all when the root extends a native
     //   FromInclusive(start_at): keep chain[index_of(start_at)..]
     let chain: Vec<String> = match &mode {
         FieldInitMode::All => chain,
@@ -757,7 +803,10 @@ pub(crate) fn apply_field_initializers_recursive(
             }
         }
         FieldInitMode::AfterRoot => {
-            if chain.len() > 1 {
+            if chain.len() > 1
+                && (imported_constructor_installs_root(ctx, &chain)
+                    || !root_fields_follow_super(ctx, &chain[0]))
+            {
                 chain[1..].to_vec()
             } else {
                 // The leaf directly extends a NON-user parent (a built-in like
@@ -848,21 +897,27 @@ pub(crate) fn apply_field_initializers_recursive(
         // slot of a computed key the compiler cannot name).
         let mut init_pairs: Vec<(String, Expr, bool, Option<String>)> = Vec::new();
         // An imported stub's fields are the defining class's key names, all
-        // `Definition` here. A static family's keys are constructor stores
-        // (`layout_families::own_keys` admits no declared field): its own
-        // constructor adds them, as at the defining module's `new`. Defining
-        // them here first would add every key at birth (the overflow of a
-        // family object, whose keys are holes until stored).
-        let family_stub = ctx
+        // `Definition` here. The constructor of the defining module makes
+        // them, as at its own `new`. Defining them here first would add every
+        // key at birth: before the computed keys and the keys of a parent
+        // this module does not know, which come first in the class's order,
+        // and into the overflow of a family object, whose keys are holes
+        // until stored.
+        let made_by_definer = ctx
             .classes
             .get(&class_name_in_chain)
             .is_some_and(|class| class.is_imported_stub())
-            && ctx
-                .class_ids
-                .get(&class_name_in_chain)
-                .is_some_and(|cid| ctx.program_layouts.families.contains_key(cid));
+            && (ctx.imported_class_ctors.contains_key(&class_name_in_chain)
+                || ctx
+                    .class_ids
+                    .get(&class_name_in_chain)
+                    .is_some_and(|cid| ctx.program_layouts.families.contains_key(cid)));
         for field in &class_fields {
-            if field.origin.is_reservation() || family_stub {
+            // The defining module's constructor makes an imported entry.
+            if field.origin.is_reservation()
+                || field.origin == perry_hir::ClassFieldOrigin::ImportedEntry
+                || made_by_definer
+            {
                 continue;
             }
             // Closed literals publish their positional keys and undefined fills
@@ -1038,20 +1093,18 @@ pub(crate) fn apply_field_initializers_recursive(
             // lowering bypasses PropertySet, so route public named initializers
             // to those allocas directly as well. Otherwise `js_class_field_add`
             // receives the uninitialized dummy `this` value.
-            if !is_private {
-                if let Some(target_id) = ctx.scalar_ctor_target.last().copied() {
-                    let slot = ctx
-                        .scalar_replaced
-                        .get(&target_id)
-                        .and_then(|fields| fields.get(&prop))
-                        .cloned();
-                    let value = lower_expr(ctx, &init_expr)?;
-                    if let Some(slot) = slot {
-                        ctx.block().store(DOUBLE, &value, &slot);
-                        crate::expr::root_scalar_replaced_slot(ctx, &slot, &init_expr);
-                    }
-                    continue;
+            if !is_private && let Some(target_id) = ctx.scalar_ctor_target.last().copied() {
+                let slot = ctx
+                    .scalar_replaced
+                    .get(&target_id)
+                    .and_then(|fields| fields.get(&prop))
+                    .cloned();
+                let value = lower_expr(ctx, &init_expr)?;
+                if let Some(slot) = slot {
+                    ctx.block().store(DOUBLE, &value, &slot);
+                    crate::expr::root_scalar_replaced_slot(ctx, &slot, &init_expr);
                 }
+                continue;
             }
             if is_private {
                 // A private add changes the receiver: the run ends here.
@@ -1177,13 +1230,9 @@ pub(crate) fn apply_field_initializers_recursive(
                 .unwrap_or_else(|| double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED)));
             let fill = plan.and_then(|plan| {
                 let this_bits = ctx.block().bitcast_double_to_i64(&this_val);
-                let run = crate::expr::layout_read::field_run_arm(
-                    ctx,
-                    plan,
-                    &this_bits,
-                    &prop,
-                    &mut field_run,
-                );
+                let (arm, run) =
+                    crate::expr::layout_read::family_run_arm(ctx, plan, &this_bits, &prop);
+                field_run = Some(run);
                 let value_bits = ctx.block().bitcast_double_to_i64(&value);
                 crate::expr::layout_read::begin_family_init_store(
                     ctx,
@@ -1191,7 +1240,7 @@ pub(crate) fn apply_field_initializers_recursive(
                     &value,
                     &value_bits,
                     false,
-                    run.as_ref(),
+                    arm.as_ref(),
                 )
             });
             let key_idx = ctx.strings.intern(&prop);
@@ -1212,11 +1261,9 @@ pub(crate) fn apply_field_initializers_recursive(
         ctx.class_stack.pop();
     }
     lanes_after &= defined;
-    if lanes_after {
-        if let Some(slot) = ctx.this_stack.last().cloned() {
-            let this_val = ctx.block().load(DOUBLE, &slot);
-            crate::expr::rest_fields::emit_lanes(ctx, class_name, &this_val);
-        }
+    if lanes_after && let Some(slot) = ctx.this_stack.last().cloned() {
+        let this_val = ctx.block().load(DOUBLE, &slot);
+        crate::expr::rest_fields::emit_lanes(ctx, class_name, &this_val);
     }
     Ok(())
 }

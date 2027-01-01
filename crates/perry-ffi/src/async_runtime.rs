@@ -1,7 +1,7 @@
 //! Async-runtime bridge for native bindings (added in v0.5.1 of
 //! the perry-ffi v0.5 surface — non-breaking; pure additions).
 //!
-//! Many wrappers (bcrypt, argon2, sharp, …) need to do CPU-bound or
+//! Many wrappers need to do CPU-bound or
 //! blocking work without stalling Perry's main thread. perry-stdlib
 //! owns a main-thread-pumped resolution queue and routes blocking work
 //! to turnloop's shared worker sets; this module exposes that surface
@@ -36,7 +36,7 @@
 
 use std::ffi::c_void;
 
-use crate::{alloc_string, NativeAsyncCompletion, Promise, StringHeader};
+use crate::{NativeAsyncCompletion, Promise, StringHeader, alloc_string};
 
 unsafe extern "C" {
     fn perry_ffi_promise_new() -> *mut Promise;
@@ -133,6 +133,12 @@ pub struct JsPromise(*mut Promise);
 // below; the underlying Promise object is reference-counted by the
 // runtime and synchronizes its own state.
 unsafe impl Send for JsPromise {}
+
+impl Default for JsPromise {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl JsPromise {
     /// Allocate a fresh, unresolved Promise.
@@ -283,6 +289,12 @@ pub struct JsNativeAsyncCompletion(*mut NativeAsyncCompletion);
 // SAFETY: the runtime token owns synchronization and exposes only atomic
 // completion plus main-thread-pumped settlement.
 unsafe impl Send for JsNativeAsyncCompletion {}
+
+impl Default for JsNativeAsyncCompletion {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl JsNativeAsyncCompletion {
     /// Allocate a token with default `thread: "any"` completion policy.

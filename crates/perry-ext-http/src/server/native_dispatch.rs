@@ -28,6 +28,7 @@ type HttpDispatchFn =
 unsafe extern "C" {
     fn js_set_native_http_dispatch(f: HttpDispatchFn);
     fn js_nm_install_http();
+    fn js_json_parse(text: *const perry_ffi::StringHeader) -> u64;
 }
 
 /// Install the runtime's http dispatch bucket together with this crate's
@@ -89,7 +90,7 @@ unsafe fn client_overload(module: &str, method: &str, args: Args) -> i64 {
         let array = array.get();
         match (module, method) {
             ("http", "get") => crate::js_http_get_overload(array),
-            ("http", "request") => crate::js_http_request_overload(array),
+            ("http", "request" | "ClientRequest") => crate::js_http_request_overload(array),
             ("https", "get") => crate::js_https_get_overload(array),
             _ => crate::js_https_request_overload(array),
         }
@@ -97,7 +98,7 @@ unsafe fn client_overload(module: &str, method: &str, args: Args) -> i64 {
 }
 
 /// HTTP/2 factories pass the handler pointer separately from options.
-unsafe fn create_server(module: &str, method: &str, args: Args) -> i64 {
+unsafe fn create_http2_server(secure: bool, args: Args) -> f64 {
     unsafe {
         let mut handler_ptr: i64 = 0;
         let mut options = f64::from_bits(TAG_UNDEFINED);
@@ -110,12 +111,9 @@ unsafe fn create_server(module: &str, method: &str, args: Args) -> i64 {
             }
         }
         let handler = handle_value(handler_ptr);
-        match module {
-            "http2" if method == "createSecureServer" => {
-                super::js_node_http2_create_secure_server(options, handler_ptr)
-            }
-            "http2" => super::js_node_http2_create_server(options, handler),
-            _ => 0,
+        match secure {
+            true => super::js_node_http2_create_secure_server(options, handler_ptr),
+            false => super::js_node_http2_create_server(options, handler),
         }
     }
 }
@@ -175,26 +173,37 @@ pub unsafe extern "C" fn js_ext_http_native_dispatch(
         let handle = match (module, method) {
             ("bun", "serve") => super::bun_server::js_bun_serve(arg(0)),
             ("http", "createServer") => {
-                return super::js_node_http_create_server_with_options(arg(0), arg(1))
+                return super::js_node_http_create_server_with_options(arg(0), arg(1));
             }
             ("http", "Server") => return super::js_node_http_server_new(arg(0), arg(1)),
             ("https", "createServer") => return super::js_node_https_create_server(arg(0), arg(1)),
             ("https", "Server") => return super::js_node_https_server_new(arg(0), arg(1)),
-            ("tls", "#Server.prototype") => {
-                super::https_server::install_prototype(arg(0));
-                return arg(0);
+            ("#tls-server", _) => {
+                return super::https_server::tls_method(arg(0), method, arg(1), arg(2));
             }
             ("http" | "https", "#Server.prototype") => {
-                super::server::object::install_prototype(arg(0), module == "https");
+                super::http_server::object::install_prototype(arg(0), module == "https");
+                return arg(0);
+            }
+            ("http", "#Agent.prototype") => {
+                crate::agent::install_http_prototype(arg(0));
+                return arg(0);
+            }
+            ("https", "#Agent.prototype") => {
+                crate::agent::install_prototype(arg(0));
+                return arg(0);
+            }
+            ("http" | "https", "#Agent.listen") => {
+                crate::agent::connect::listen(arg(0));
                 return arg(0);
             }
             ("http" | "https", "#Server.call") => {
-                return super::server::object::call_server(
+                return super::http_server::object::call_server(
                     arg(0),
                     arg(1),
                     arg(2),
                     module == "https",
-                )
+                );
             }
             ("http", "OutgoingMessage" | "IncomingMessage" | "ServerResponse") => {
                 http_native_construct(method, args)
@@ -215,11 +224,49 @@ pub unsafe extern "C" fn js_ext_http_native_dispatch(
                 let receiver = super::request_payload::construct_this(arg(0), arg(1));
                 (receiver.to_bits() & POINTER_MASK) as i64
             }
-            ("http" | "https", "get" | "request") => client_overload(module, method, args),
+            ("http" | "https", "get" | "request") | ("http", "ClientRequest") => {
+                client_overload(module, method, args)
+            }
             ("http", "Agent") => crate::js_http_agent_new(arg(0)),
             ("https", "Agent") => crate::js_https_agent_new(arg(0)),
-            ("http", "ClientRequest") => crate::js_http_client_request_standalone_new(arg(0)),
-            ("http2", _) => create_server(module, method, args),
+            ("http" | "https", "#Agent.new") => {
+                crate::agent::js_agent_new_for_instance(arg(0), module == "https")
+            }
+            ("http2", "connect") => {
+                // The listener may take the place of the options.
+                let listener = match js_value_is_closure(arg(2).to_bits() as i64) {
+                    0 => 0,
+                    _ => (arg(2).to_bits() & POINTER_MASK) as i64,
+                };
+                return super::http2_server::js_node_http2_connect(arg(0), arg(1), listener);
+            }
+            ("http2", "getDefaultSettings") => {
+                return super::http2_settings::js_node_http2_get_default_settings();
+            }
+            ("http2", "getPackedSettings") => {
+                let bits = arg(0).to_bits() as i64;
+                super::http2_settings::js_node_http2_get_packed_settings(bits) as i64
+            }
+            ("http2", "getUnpackedSettings") => {
+                let bits = arg(0).to_bits() as i64;
+                let options = arg(1).to_bits() as i64;
+                let text =
+                    super::http2_settings::js_node_http2_get_unpacked_settings(bits, options);
+                return f64::from_bits(js_json_parse(text));
+            }
+            ("http2", "#prototype") => {
+                let name = JsValue::from_bits(arg(1).to_bits())
+                    .to_owned_string()
+                    .unwrap_or_default();
+                super::http2_server::prototypes::install(arg(0), &name);
+                return arg(0);
+            }
+            ("http2", "createServer" | "#Http2Server") => {
+                return create_http2_server(false, args);
+            }
+            ("http2", "createSecureServer" | "#Http2SecureServer") => {
+                return create_http2_server(true, args);
+            }
             _ => 0,
         };
         handle_value(handle)

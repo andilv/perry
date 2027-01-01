@@ -205,10 +205,10 @@ pub fn unroll_static_loops(module: &mut Module) {
     // the original source. Apply the mappings in production order: nested
     // loops may clone an id that was itself minted by an earlier unroll.
     for (old_id, new_id) in source_span_remaps {
-        if old_id != new_id {
-            if let Some(span) = module.local_source_spans.get(&old_id).copied() {
-                module.local_source_spans.insert(new_id, span);
-            }
+        if old_id != new_id
+            && let Some(span) = module.local_source_spans.get(&old_id).copied()
+        {
+            module.local_source_spans.insert(new_id, span);
         }
     }
 }
@@ -264,7 +264,18 @@ fn unroll_in_stmts_rec(
     source_span_remaps: &mut Vec<(LocalId, LocalId)>,
 ) {
     let mut i = 0;
+    // Between the borders of a loop helper's copy, which keeps its loops.
+    let mut copied = false;
     while i < stmts.len() {
+        match perry_hir::CopiedFrame::of(&stmts[i]) {
+            Some(perry_hir::CopiedFrame::Start(_)) => copied = true,
+            Some(_) => copied = false,
+            None => {}
+        }
+        if copied {
+            i += 1;
+            continue;
+        }
         // Recurse into nested control flow first so an inner unrollable
         // loop becomes N copies in its parent's body BEFORE the parent's
         // unroll pass clones the parent's body N more times. This ordering
@@ -765,11 +776,11 @@ fn substitute_localget_with_int_in_stmt(stmt: &mut Stmt, iv_id: LocalId, value: 
 }
 
 fn substitute_localget_with_int(expr: &mut Expr, iv_id: LocalId, value: i64) {
-    if let Expr::LocalGet(id) = expr {
-        if *id == iv_id {
-            *expr = Expr::Integer(value);
-            return;
-        }
+    if let Expr::LocalGet(id) = expr
+        && *id == iv_id
+    {
+        *expr = Expr::Integer(value);
+        return;
     }
     walk_expr_children_mut(expr, &mut |child| {
         substitute_localget_with_int(child, iv_id, value);
@@ -1647,13 +1658,13 @@ mod tests {
         assert!(changed, "expected unroll to fire");
 
         for s in &stmts {
-            if let Stmt::Let { name, id, .. } = s {
-                if name == "value" {
-                    assert_eq!(
-                        *id, value,
-                        "all copies of a hoisted var must address its function slot"
-                    );
-                }
+            if let Stmt::Let { name, id, .. } = s
+                && name == "value"
+            {
+                assert_eq!(
+                    *id, value,
+                    "all copies of a hoisted var must address its function slot"
+                );
             }
         }
     }
@@ -1840,9 +1851,11 @@ mod tests {
         let loop_stmt = make_for(1, 0, 1, vec![Stmt::Expr(ivar(1)); 300], CompareOp::Lt);
         let unrolled = try_unroll(&loop_stmt).expect("one copy has no code growth");
         assert_eq!(unrolled.len(), 300);
-        assert!(unrolled
-            .iter()
-            .all(|stmt| matches!(stmt, Stmt::Expr(Expr::Integer(0)))));
+        assert!(
+            unrolled
+                .iter()
+                .all(|stmt| matches!(stmt, Stmt::Expr(Expr::Integer(0))))
+        );
     }
 
     #[test]

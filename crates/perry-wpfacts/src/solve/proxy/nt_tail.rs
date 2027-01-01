@@ -1,6 +1,44 @@
 use super::*;
 
 impl Model {
+    /// [[GetOwnProperty]] of Proxy `p` (10.5.5; `None`: of every own key),
+    /// the parts of its result into `fields` (`Cons::OwnDescriptor`).
+    fn proxy_descriptor_read(&mut self, p: u32, key: Option<Key>, fields: [NodeId; 3]) {
+        if self.proxy_made(p, ProxyOp::Descriptor(key, fields)) {
+            return;
+        }
+        let desc = match key {
+            Some(key) => {
+                let op = ProxyOp::DescriptorResult(key);
+                if let Some(&d) = self.proxies[p as usize].ops.get(&op) {
+                    d
+                } else {
+                    let d = self.proxy_own_prop(p, key, NO_NODE);
+                    self.proxies[p as usize].ops.insert(op, d);
+                    d
+                }
+            }
+            None => {
+                let r = self.reason("Object.getOwnPropertyDescriptors of a Proxy");
+                self.proxy_own_props(p, r);
+                self.proxies[p as usize].ops[&ProxyOp::OwnDesc]
+            }
+        };
+        for (name, dst) in ["value", "get", "set"].into_iter().zip(fields) {
+            let a = self.atom(name);
+            self.cons(
+                desc,
+                Cons::Load {
+                    key: Key::Named(a),
+                    dst,
+                    region: self.read_region(),
+                },
+            );
+        }
+        let target = self.proxy_forward(p, "getOwnPropertyDescriptor", None);
+        self.cons(target, Cons::OwnDescriptor { key, fields });
+    }
+
     /// Rule PXNEWT: GetPrototypeFromConstructor(p, intrinsicDefaultProto)
     /// (10.1.14) for Proxy newTarget `p`: the Objects p.[[Get]]("prototype")
     /// returns (its `get` trap and the forward); a non-Object gives the
@@ -21,6 +59,7 @@ impl Model {
             pr,
             Cons::TypeIs {
                 mask: prim::ALL,
+                unknown: true,
                 dst: prim_pr,
             },
         );
@@ -80,9 +119,6 @@ impl Model {
             TokKind::Func(f, _) => self.fn_inst_template(f),
             _ => return None,
         };
-        if self.foreign.contains_key(&tm) {
-            return None;
-        }
         let birth = self.node_l("proxy-new-target-birth");
         let ctx = self.proxy_fwd_call(call, ThisArg::Undef, birth);
         let inst = self.site_tok(tm, ctx);
@@ -160,15 +196,18 @@ impl Model {
         if !self.proxy_made(p, ProxyOp::OwnProp(key, NO_NODE)) {
             self.proxy_own_prop(p, key, NO_NODE);
         }
-        self.proxy_define(p, key, src, region);
+        // Rule R-PX-ARM: that definition is made by the target's [[Set]],
+        // which only the forward arm of this [[Set]] runs.
+        let stored = self.proxy_forward_value(p, "set", src);
+        self.proxy_define(p, key, stored, region);
     }
 
     pub(crate) fn proxy_apply(&mut self, n: NodeId, c: &Cons, p: u32) {
         match *c {
             // Holds the global object only, never a Proxy.
             Cons::InterpRuns { .. } => {}
-            // FB-WALK-SITE: a Proxy is a value too; the walk feeds its sites.
-            Cons::WalkLive => self.walk_live(n),
+            // Holds a run's rest arrays only (R-SPREAD-REST), never a Proxy.
+            Cons::RestSpread { .. } => {}
             Cons::Load { key, dst, .. } | Cons::ExportsLoad { key, dst, .. } if self.internal_read_atom(key, dst).is_some() => {
                 let t = self.tok(TokKind::Proxy(p));
                 self.load_from(t, t, key, dst);
@@ -282,11 +321,27 @@ impl Model {
                 region,
             } if self.define_site(site) => self.proxy_define_value(p, key, src, site, region),
             // Rule PXDEFP: the definition's key class, the target's.
-            Cons::DefineKey { key, data, reason } => {
+            Cons::DefineKey {
+                key, data, reason, ..
+            } => {
                 if !self.proxy_made(p, ProxyOp::DefineKey(key, data)) {
-                    let t = self.proxies[p as usize].target;
-                    self.cons(t, Cons::DefineKey { key, data, reason });
+                    let t = self.proxy_forward(p, "defineProperty", None);
+                    // Made once per (key, kind), whatever the descriptor.
+                    self.cons(
+                        t,
+                        Cons::DefineKey {
+                            key,
+                            data,
+                            reason,
+                            en: NO_NODE,
+                        },
+                    );
                 }
+            }
+            // Rule PXDEFP: the missing getter of the definition, the target's.
+            Cons::NoGetter { key, get } => {
+                let t = self.proxy_forward(p, "defineProperty", None);
+                self.cons(t, Cons::NoGetter { key, get });
             }
             // Rule PXDEFP: an accessor the definition installs.
             Cons::AccessorInstall {
@@ -308,7 +363,7 @@ impl Model {
                 let v = self.proxies[p as usize].ops[&ProxyOp::DefineTrap(Key::any())];
                 self.add_prim(v, prim::UNDEF);
                 if !self.proxy_made(p, ProxyOp::HardFwd(Hard::E5DefineProperty)) {
-                    let t = self.proxies[p as usize].target;
+                    let t = self.proxy_forward(p, "defineProperty", None);
                     self.cons(
                         t,
                         Cons::Hard {
@@ -318,36 +373,15 @@ impl Model {
                     );
                 }
             }
-            // Rule PXPROTO: [[SetPrototypeOf]] (10.5.2) with V = what `src`
-            // holds (`Object.setPrototypeOf`, `Reflect.setPrototypeOf`,
-            // the `__proto__` setter): trap `setPrototypeOf( t, V )`; the
-            // forward t.[[SetPrototypeOf]](V), the same rule on the target.
+            // Rule PXPROTO: `Object.setPrototypeOf`, `Reflect.setPrototypeOf`.
             // The operation's E6 mark forwards with it (below).
-            Cons::ProtoFrom { src } => {
-                if !self.proxy_made(p, ProxyOp::SetProto(src)) {
-                    let t = self.proxies[p as usize].target;
-                    let ret = self.node_l("proxy-setprototypeof-ret");
-                    self.proxy_trap(p, "setPrototypeOf", None, vec![t, src], ret);
-                    // Steps 9-ff: IsExtensible(target), then
-                    // target.[[GetPrototypeOf]]() compared with V.
-                    self.proxy_inv(p, None, true);
-                    let r = self.reason("Proxy invariant check: target.[[GetPrototypeOf]]");
-                    self.cons(
-                        t,
-                        Cons::Meta {
-                            op: MetaOp::ProtoOf,
-                            reason: r,
-                        },
-                    );
-                    self.cons(t, Cons::ProtoFrom { src });
-                }
-            }
+            Cons::ProtoFrom { src } => self.proxy_set_proto(p, src),
             Cons::Hard {
                 kind: Hard::E6SetPrototypeOf,
                 reason,
             } => {
                 if !self.proxy_made(p, ProxyOp::HardFwd(Hard::E6SetPrototypeOf)) {
-                    let t = self.proxies[p as usize].target;
+                    let t = self.proxy_forward(p, "setPrototypeOf", None);
                     self.cons(
                         t,
                         Cons::Hard {
@@ -366,7 +400,7 @@ impl Model {
                 reason,
             } => {
                 if !self.proxy_made(p, ProxyOp::HardFwd(Hard::E7Delete)) {
-                    let t = self.proxies[p as usize].target;
+                    let t = self.proxy_forward(p, "deleteProperty", None);
                     self.cons(
                         t,
                         Cons::Hard {
@@ -407,7 +441,8 @@ impl Model {
                     let k = self.proxy_key_arg(Key::any(), idx);
                     self.proxy_trap(p, "deleteProperty", Some(Key::any()), vec![t, k], ret);
                     self.proxy_inv(p, Some((Key::any(), idx)), true);
-                    self.cons(t, Cons::DeleteIdx { idx, reason });
+                    let fwd = self.proxy_forward(p, "deleteProperty", None);
+                    self.cons(fwd, Cons::DeleteIdx { idx, reason });
                 }
             }
             // Rule PXINV: the internal methods an invariant check or a test
@@ -418,12 +453,13 @@ impl Model {
                     self.proxy_proto_trap(p);
                 }
                 MetaOp::OwnKeys => self.proxy_keys_trap(p, reason),
+                MetaOp::Descriptor { key, fields } => self.proxy_descriptor_read(p, key, fields),
             },
             // [[GetPrototypeOf]] (10.5.1): `Object.getPrototypeOf`,
             // `Reflect.getPrototypeOf`, the prototype a `super` home reads.
             Cons::ProtoOf { dst } => {
-                let pn = self.proxy_proto_trap(p);
-                self.edge(pn, dst);
+                let t = self.tok(TokKind::Proxy(p));
+                self.proto_value(t, dst);
             }
             // Rule PXINT: an integrity level (`proxy_integrity`).
             Cons::Hard {
@@ -488,8 +524,9 @@ impl Model {
                 let ret = self.node_l("proxy-has-ret");
                 self.proxy_trap(p, "has", Some(key), vec![t, k], ret);
                 self.proxy_inv(p, Some((key, idx)), true);
+                let fwd = self.proxy_forward(p, "has", None);
                 self.cons(
-                    t,
+                    fwd,
                     Cons::HasProp {
                         key,
                         idx,
@@ -516,7 +553,8 @@ impl Model {
                     self.proxy_inv(p, Some((Key::Named(key), NO_NODE)), true);
                 }
                 if !self.proxy_made(p, ProxyOp::DelFwd(key, reason)) {
-                    self.cons(t, Cons::DeleteKey { key, reason });
+                    let fwd = self.proxy_forward(p, "deleteProperty", None);
+                    self.cons(fwd, Cons::DeleteKey { key, reason });
                 }
             }
             // Rule PXCHAIN: the Proxy as a link of a prototype chain. Every
@@ -571,6 +609,7 @@ impl Model {
             Cons::Call { .. }
             | Cons::CallThis { .. }
             | Cons::New { .. }
+            | Cons::NewViewSpecies { .. }
             | Cons::NewProgram { .. }
             | Cons::ReflectNew { .. }
             | Cons::ReflectNewTarget { .. }
@@ -608,8 +647,10 @@ impl Model {
  | Cons::EventsPart { .. }
  | Cons::SpreadForeign { .. }
             | Cons::TypeIs { .. }
+            | Cons::StrEqual { .. }
             | Cons::Falsy { .. }
             | Cons::Objects { .. }
+            | Cons::KeySplit { .. }
             | Cons::TypeofObject { .. }
             | Cons::Brand { .. }
             // Rule G1/G2 (`x && x.key`, `x.key === b`): the test reads
@@ -640,6 +681,9 @@ impl Model {
             // the Proxy, and an object receiver gives any String in the
             // ordinary rule (`case_map_strs`), as for any other object.
             | Cons::CaseMap { .. }
+            // Rule R-HTML-WRAP: likewise the result of the String receivers;
+            // the ToString of an attribute value is its own `Cons::Implicit`.
+            | Cons::TextOp { .. }
             // The KEY of a computed store `o[proxy] = v` (the rule sits on
             // the key node): ToPropertyKey (7.1.19) is ToPrimitive with hint
             // String, its own rule (`Cons::Implicit` on every computed key,
@@ -678,6 +722,7 @@ impl Model {
             // the value only. `ThisInst`: the run binds `this` = the Proxy;
             // the body's reads of `this` reach the Load arm (the get trap).
             Cons::LenIndex { .. }
+            | Cons::RestLen { .. }
             | Cons::LenPermuted { .. }
             | Cons::CopyLen { .. }
             | Cons::IndexHole
@@ -687,8 +732,10 @@ impl Model {
             | Cons::CallableValues { .. }
             | Cons::StackOverride { .. }
             | Cons::NotObjectProto { .. }
+            | Cons::PlainProto { .. }
             | Cons::NotInstance { .. }
             | Cons::MemberOf { .. }
+            | Cons::Meet { .. }
             | Cons::ObjTagProbe { .. }
             | Cons::TopIfAny { .. }
             | Cons::TopIfTop { .. }
@@ -750,17 +797,15 @@ impl Model {
             // replaceValue (step 6, `replace_value`).
             Cons::StrIndex { .. }
             | Cons::StrSubstring { .. }
+            | Cons::StrAt { .. }
             | Cons::StrReplace { .. }
+            | Cons::StrSplit { .. }
             | Cons::ClassReplace { .. }
             | Cons::Captures { .. }
-            // A run's argument and result relays (DECISIONS 44 (b)): the
-            // Proxy is a value that flows to the call's result; only the
-            // markers there map families.
-            | Cons::ArgInto { .. }
-            | Cons::RetInto { .. }
             // Rule PXASSIGN: the Proxy as a value of a copied unnamed key
             // (`fa_s` of a copy source): the Set of it on the target is the
             // ordinary rule; no internal method of the Proxy runs.
+            | Cons::JsonOwn { .. }
             | Cons::UnnamedSet { .. } => {
                 let t = self.tok(TokKind::Proxy(p));
                 self.apply_inner(n, c, Tokens::Slice(&[t]), 0);
@@ -781,9 +826,9 @@ impl Model {
             // console argument (`proxy_inspect`).
             Cons::Implicit {
                 reason,
-                proto: Protocol::Json,
+                proto: proto @ (Protocol::Json | Protocol::JsonValue),
                 region,
-            } => self.shared_scope(|m| m.proxy_json(p, reason, region)),
+            } => self.shared_scope(|m| m.proxy_json(p, reason, proto, region)),
             Cons::Implicit {
                 reason,
                 proto: Protocol::Inspect(at),
@@ -853,6 +898,7 @@ impl Model {
                     | Protocol::BufferFrom
                     | Protocol::HasInstance
                     | Protocol::ShallowInspect
+                    | Protocol::InspectTag
                     | Protocol::InspectTarget(_)),
                 region,
             } => {
@@ -950,34 +996,7 @@ impl Model {
                 self.proxy_own_props(p, r);
                 self.add_prim(dst, prim::STR);
             }
-            Cons::OwnDescriptor { key, fields } => {
-                if self.proxy_made(p, ProxyOp::Descriptor(key, fields)) {
-                    return;
-                }
-                let desc = match key {
-                    Some(key) => {
-                        let op = ProxyOp::DescriptorResult(key);
-                        if let Some(&d) = self.proxies[p as usize].ops.get(&op) {
-                            d
-                        } else {
-                            let d = self.proxy_own_prop(p, key, NO_NODE);
-                            self.proxies[p as usize].ops.insert(op, d);
-                            d
-                        }
-                    }
-                    None => {
-                        let r = self.reason("Object.getOwnPropertyDescriptors of a Proxy");
-                        self.proxy_own_props(p, r);
-                        self.proxies[p as usize].ops[&ProxyOp::OwnDesc]
-                    }
-                };
-                for (name, dst) in ["value", "get", "set"].into_iter().zip(fields) {
-                    let a = self.atom(name);
-                    self.cons(desc, Cons::Load { key: Key::Named(a), dst, region: self.read_region() });
-                }
-                let target = self.proxies[p as usize].target;
-                self.cons(target, *c);
-            }
+            Cons::OwnDescriptor { key, fields } => self.proxy_descriptor_read(p, key, fields),
             // The merged descriptor reads the Proxy (`OwnDescriptor` above).
             Cons::OwnDescs { .. } => {
                 let t = self.tok(TokKind::Proxy(p));
@@ -1232,16 +1251,34 @@ impl Model {
             // getOwnPropertyDescriptor / getPrototypeOf traps and the walk on,
             // `proxy_own_keys`); the keys it yields are the ownKeys trap's
             // Strings: the store under any String key (`enum_key_any`).
-            Cons::EnumKeyStore { o, src, site, copy, .. } => {
+            Cons::EnumKeyStore { o, src, site, from, .. } => {
+                let (from, copy) = (from.get(), c.same_copy());
                 let r = self.reason("for-in: the enumerated object is a Proxy");
                 self.proxy_own_keys(p, r);
+                // R-FNPROTO-NOENUM (b): in `for (k in X) X[k] = v` the
+                // Proxy enumerated is the Proxy stored into
+                // (`enum_pair_store`).
+                let o = match from.is_none()
+                    && self.enum_self_sites.contains(&site)
+                    && !self.enum_pair_of.contains_key(&o)
+                {
+                    true => {
+                        let t = self.tok(TokKind::Proxy(p));
+                        self.enum_pair_recv(t)
+                    }
+                    false => o,
+                };
                 match copy {
                     // FORIN-SAMEKEY: what `S[k]` reads off this Proxy (its
                     // get trap), not the read's every value.
                     Some(c) => {
                         let v = self.node_l("forin-copy-proxy-get");
-                        self.proxy_get_into(p, Key::Any(c.key.shape), c.idx, v);
-                        self.enum_key_any(o, v, site);
+                        let key = match self.key_nodes.get(&c.idx) {
+                            Some(&a) => Key::Named(a),
+                            None => Key::Any(c.key.shape),
+                        };
+                        self.proxy_get_into(p, key, c.idx, v);
+                        self.forin_copy_any(o, v, site, c);
                     }
                     None => self.enum_key_any(o, src, site),
                 }
@@ -1250,14 +1287,14 @@ impl Model {
             // body store or definition. ToPropertyKey( p ) (7.1.19) is
             // ToPrimitive( p, string ): its @@toPrimitive / toString /
             // valueOf get traps and calls are the key node's own
-            // `Implicit ToPrimitive` rule (`Gen::to_property_key`,
+            // `Implicit ToPrimitive` rule (`Gen::convert_to_property_key`,
             // `proxy_to_primitive`); its result is a String or Symbol the
             // program's code chose: the store / install under any key, as
             // for an object key of a computed store (`StoreIndexed`).
             Cons::StoreKeyed {
                 o, src, site, region, ..
             } => {
-                if self.keyed_once(n, src, 4).is_some() {
+                if self.keyed_once(n, KeyedRule::StoreAny { o, src, site }).is_some() {
                     self.cons(
                         o,
                         Cons::Store {
@@ -1270,7 +1307,7 @@ impl Model {
                 }
             }
             Cons::AccessorKeyed { holder, f, setter } => {
-                if self.keyed_once(n, f, 5 + setter as u8).is_some() {
+                if self.keyed_once(n, KeyedRule::AccessorAny { holder, f, setter }).is_some() {
                     let key = self.atom(crate::STAR_KEY);
                     self.cons(
                         f,
@@ -1290,26 +1327,20 @@ impl Model {
             // method of the Proxy: its escape, the rule named in the reason
             // (`proxy_escape`: each trap with unknown operands, the target's
             // own escape), and the rule's result is unknown.
-            Cons::AddsKeys { .. }
+            Cons::AddsKeys
             | Cons::BoundCall { .. }
-            | Cons::CallerValue { .. }
             | Cons::DescriptorKey { .. }
             | Cons::ClassBindingGet { .. }
             | Cons::ClassBindingSet { .. }
             | Cons::CjsPublish { .. }
-            | Cons::ContractThis { .. }
             | Cons::ForInBody { .. }
-            | Cons::HandOver { .. }
-            | Cons::Miss { .. }
             | Cons::NativeParent { .. }
             | Cons::NativeThis { .. }
             | Cons::NewNamed { .. }
             | Cons::NotBuffer { .. }
             | Cons::NotRegExp { .. }
-            | Cons::OverrideThis { .. }
             | Cons::OwnComputedKey { .. }
             | Cons::OwnGate { .. }
-            | Cons::OwnOnly { .. }
             | Cons::OwnTest { .. }
             | Cons::OwnProtoKey { .. }
             | Cons::RegExpPattern { .. }
@@ -1317,7 +1348,6 @@ impl Model {
             | Cons::ImportSpec { .. }
             | Cons::ShareBuffer { .. }
             | Cons::ConvBufferWatch { .. }
-            | Cons::StoreOut { .. }
             | Cons::SuperCtor { .. }
             | Cons::SuperCtorParent { .. }
             | Cons::ThisFrom { .. }

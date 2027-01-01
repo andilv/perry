@@ -11,7 +11,7 @@
 //! gets garbage back (see anvil README §48 bug hunt).
 
 use crate::module::LlModule;
-use crate::types::{DOUBLE, F32, I1, I16, I32, I64, I8, PTR, VOID};
+use crate::types::{DOUBLE, F32, I1, I8, I16, I32, I64, PTR, VOID};
 
 mod arrays;
 mod objects;
@@ -41,11 +41,15 @@ pub(crate) use strings_part2::declare_phase_b_strings_part2;
 pub fn declare_phase1(module: &mut LlModule) {
     // GC / runtime bootstrap.
     module.declare_function("js_gc_init_with_layouts", VOID, &[PTR]);
-    // `PERRY_STORE_CENSUS` builds only (`expr/store_census.rs`).
-    module.declare_function("perry_store_census_arm", VOID, &[]);
     // DECISIONS 217 prototype-pollution guard (`expr/proto_key_guard.rs`).
     module.declare_function("js_proto_key_guard_arm", VOID, &[]);
+    module.declare_function("js_process_note_foreign_code", VOID, &[]);
+    // `set_program_growing_strings_off`.
+    module.declare_function("js_growing_strings_off", VOID, &[]);
     module.declare_function("js_proto_key_guard", VOID, &[DOUBLE]);
+    // The built-in-member write guard (`expr/builtin_write_guard.rs`).
+    module.declare_function("js_builtin_write_guard_arm", VOID, &[PTR, I64]);
+    module.declare_function("js_builtin_write_check", VOID, &[DOUBLE, DOUBLE, DOUBLE]);
     module.declare_function("js_typed_feedback_maybe_dump_trace", VOID, &[]);
     // Executable entry metadata: generated `main` seeds the source module path
     // before any module init can observe `process.argv`.
@@ -132,6 +136,10 @@ pub fn declare_phase1(module: &mut LlModule) {
         &[DOUBLE, I64, I32, I32, I32],
     );
 
+    module.declare_function("js_native_object_handle", DOUBLE, &[I64, I64, PTR, I64]);
+    module.declare_function("js_native_object_address", I64, &[DOUBLE, I64, I32]);
+    module.declare_function("js_native_number_array", I64, &[DOUBLE, I32, I32, PTR]);
+
     // Strings (enough to produce string literals for later phases).
     module.declare_function("js_string_from_bytes", I64, &[PTR, I32]);
     module.declare_function("js_string_from_wtf8_bytes", I64, &[PTR, I32]);
@@ -169,6 +177,10 @@ pub fn declare_phase1(module: &mut LlModule) {
     module.declare_function("js_native_abi_check_u16", I16, &[DOUBLE]);
     module.declare_function("js_native_abi_check_u32", I32, &[DOUBLE]);
     module.declare_function("js_native_abi_check_u64", I64, &[DOUBLE]);
+    module.declare_function("js_native_abi_check_bigint_u64", I64, &[DOUBLE]);
+    module.declare_function("js_native_abi_check_bigint_i64", I64, &[DOUBLE]);
+    module.declare_function("js_native_abi_to_bigint_u64", I64, &[DOUBLE]);
+    module.declare_function("js_native_abi_to_bigint_i64", I64, &[DOUBLE]);
     module.declare_function("js_native_abi_check_usize", I64, &[DOUBLE]);
     module.declare_function("js_native_abi_check_isize", I64, &[DOUBLE]);
     module.declare_function("js_native_abi_materialize_i64", DOUBLE, &[I64]);
@@ -187,11 +199,29 @@ pub fn declare_phase1(module: &mut LlModule) {
         I64,
         &[DOUBLE],
     );
+    module.declare_function("js_native_declared_array", I64, &[DOUBLE]);
+    module.declare_function("js_native_declared_array_data", PTR, &[I64]);
     module.declare_function("js_native_abi_check_promise", I64, &[DOUBLE]);
     module.declare_function("js_native_abi_check_pod_object", I64, &[DOUBLE]);
 
     // Phase 2.1: timing primitives.
     declare_phase2_1(module);
+}
+
+/// Declare every runtime function in `module` ([`declare_phase1`]), through the
+/// table the compilation's modules share. The conditions are every switch the
+/// `declare_*` functions read besides the target and the effect table.
+pub(crate) fn install(module: &mut LlModule) {
+    module.install_runtime_declarations(
+        vec![
+            crate::codegen::helpers::jscvt_enabled(),
+            crate::verify_facts::dce_enabled(),
+            crate::verify_facts::life_measure_on(),
+            crate::verify_facts::enabled(),
+            crate::expr::snap_env_site::census_compile(),
+        ],
+        declare_phase1,
+    );
 }
 
 /// Phase 2.1 additions: just `js_date_now()` for in-program timing harnesses.
@@ -217,6 +247,38 @@ pub fn declare_phase_a_strings(module: &mut LlModule) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A module that takes the shared table prints what one that declares
+    /// every function itself prints: the same lines in the same order, for
+    /// one unit and for a split module.
+    #[test]
+    fn the_shared_table_renders_like_the_modules_own_declarations() {
+        use crate::types::{DOUBLE, I64};
+        let render = |declare: fn(&mut LlModule)| {
+            let mut module = LlModule::new("x86_64-unknown-linux-gnu");
+            declare(&mut module);
+            // Declared again by a lowering, and one only this module has.
+            module.declare_function("js_string_concat", I64, &[I64, I64]);
+            module.declare_function("only_here", DOUBLE, &[]);
+            for name in ["a", "b"] {
+                let f = module.define_function(name, DOUBLE, vec![]);
+                let entry = f.create_block("entry");
+                entry.call(I64, "js_string_concat", &[(I64, "0"), (I64, "0")]);
+                entry.call(DOUBLE, "only_here", &[]);
+                let r = entry.call(DOUBLE, "js_date_now", &[]);
+                entry.ret(DOUBLE, &r);
+            }
+            assert!(module.is_declared("js_date_now") && !module.is_declared("nowhere"));
+            (
+                module.to_ir(),
+                module.skeleton_ir(),
+                module.render_codegen_units(2),
+            )
+        };
+        let own = render(declare_phase1);
+        assert!(own == render(install), "first use of the table");
+        assert!(own == render(install), "second use of the table");
+    }
 
     /// A lowering that introduces a new runtime call needs one test that
     /// reaches the DECLARATION, not just the HIR.

@@ -136,7 +136,6 @@ pub extern "C" fn perry_host_promise_is_internal_callback_v1(bits: u64) -> bool 
         || super::combinators::native_promise_internal_shape(code, captures)
         || super::spec_combinators::native_promise_internal_shape(code, captures)
         || super::then::native_promise_internal_shape(code, captures)
-        || super::scanners::native_promise_internal_shape(code, captures)
         || crate::array::async_from_sync_internal_shape(code, captures)
         || crate::object::global_this::async_generator_internal_shape(code, captures)
 }
@@ -153,7 +152,7 @@ pub(crate) unsafe fn call_method(
     if super::host_jobs::active() {
         let scope = crate::gc::RuntimeHandleScope::new();
         let receiver = scope.root_nanbox_f64(receiver);
-        let roots: Vec<_> = (0..count)
+        let roots: crate::gc::RootedSlice<'_> = (0..count)
             .map(|i| scope.root_nanbox_f64(*args.add(i)))
             .collect();
         let target =

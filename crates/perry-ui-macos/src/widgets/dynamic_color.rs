@@ -5,7 +5,7 @@
 use crate::srgb;
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{NSAppearance, NSAppearanceCustomization, NSButton, NSColor, NSView};
 use objc2_foundation::{MainThreadMarker, NSArray, NSPoint, NSRect, NSSize, NSString};
 use std::cell::RefCell;
@@ -163,9 +163,9 @@ pub fn set_text(handle: i64, light: [f64; 4], dark: [f64; 4]) {
     super::text::set_ns_color(handle, &color(light, dark));
 }
 pub fn set_button_tint(handle: i64, light: [f64; 4], dark: [f64; 4]) {
-    if let Some(view) = super::get_widget(handle) {
-        if let Some(button) = view.downcast_ref::<NSButton>() {
-            button.setContentTintColor(Some(&color(light, dark)));
-        }
+    if let Some(view) = super::get_widget(handle)
+        && let Some(button) = view.downcast_ref::<NSButton>()
+    {
+        button.setContentTintColor(Some(&color(light, dark)));
     }
 }

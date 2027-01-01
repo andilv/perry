@@ -255,7 +255,7 @@ pub(crate) unsafe fn mark_exotic_read_receiver_then(
                 crate::object::shapes::object_shape_stamp(object),
             );
             if word != 0 {
-                crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).prototype) as *const u64);
+                crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).prototype));
                 (*meta).prototype = word;
                 // GC_STORE_AUDIT(BARRIERED): meta-record prototype slot store
                 // (parent = the meta record), as in the prototype funnel.
@@ -285,12 +285,11 @@ pub(crate) unsafe fn mark_exotic_read_receiver_then(
 /// `obj` is a live heap address, or 0.
 #[inline]
 pub(crate) unsafe fn object_is_exotic_read_receiver(obj: usize) -> bool {
-    if let Some(header) = crate::value::addr_class::try_read_gc_header(obj) {
-        if crate::object_has_meta_word!(header.obj_type)
-            && header._reserved & crate::gc::OBJ_FLAG_ARGUMENTS != 0
-        {
-            return true;
-        }
+    if let Some(header) = crate::value::addr_class::try_read_gc_header(obj)
+        && crate::object_has_meta_word!(header.obj_type)
+        && header._reserved & crate::gc::OBJ_FLAG_ARGUMENTS != 0
+    {
+        return true;
     }
     meta_flag_is_set(obj, crate::object::OBJECT_META_FLAG_EXOTIC_READ_RECEIVER)
 }
@@ -389,6 +388,8 @@ unsafe fn ensure_meta_for_mark(obj: usize, flag: u64) -> Option<*mut crate::obje
         });
         let born = flag == crate::object::OBJECT_META_FLAG_IS_PROTOTYPE
             && crate::object::shapes::object_on_born_prototype_lineage(object);
+        let before = crate::layout_slot::verifying()
+            .then(|| crate::object::shapes::object_shape_stamp(object));
         let (_, object) = handle.across_mut::<crate::object::ObjectHeader, _>(|| {
             if born {
                 crate::object::shapes::object_shape_stamp(object)
@@ -398,6 +399,12 @@ unsafe fn ensure_meta_for_mark(obj: usize, flag: u64) -> Option<*mut crate::obje
                 crate::object::shapes::transition_object_shape_semantics(object)
             }
         });
+        if let Some(before) = before {
+            crate::object::shapes::note_mark_step(
+                before,
+                crate::object::shapes::object_shape_stamp(object),
+            );
+        }
         let meta = crate::meta_read!(crate::meta_obj_from_type!(
             object as *mut _,
             header.obj_type
@@ -443,7 +450,7 @@ unsafe fn keep_prototype_in_record(
     // to keep. A property holder's record slot is its owner's [[Prototype]]
     // (`prototype_chain::object_static_prototype`), never the bag's own null.
     if word != 0 && word != crate::value::TAG_NULL {
-        crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).prototype) as *const u64);
+        crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).prototype));
         (*meta).prototype = word;
         // GC_STORE_AUDIT(BARRIERED): meta-record prototype slot store (parent
         // = the meta record), as in the prototype funnel.

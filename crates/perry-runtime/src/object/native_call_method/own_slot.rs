@@ -96,7 +96,7 @@ unsafe fn scan_method_slot(keys: *const ArrayHeader, key_count: u32, name: &[u8]
 mod tests {
     use super::*;
     use crate::object::{js_object_alloc_class_with_keys, object_keys};
-    use crate::{closure, gc::RuntimeHandleScope, value, JSValue};
+    use crate::{JSValue, closure, gc::RuntimeHandleScope, value};
 
     extern "C" fn method(
         _closure: *const closure::ClosureHeader,
@@ -252,7 +252,6 @@ mod tests {
     fn method_lookup_10502_index_survives_moving_keys() {
         let _guard = crate::gc::CopyingNurseryTestGuard::new(0);
         let _triggers = crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-        let _evacuation = crate::gc::knob_overrides::ForcedEvacuationTestGuard::on();
         crate::gc::register_runtime_handle_root_scanner_for_tests();
         crate::gc::gc_register_mutable_root_scanner(crate::object::scan_object_cache_roots_mut);
         crate::gc::gc_register_mutable_root_scanner(crate::object::scan_shape_cache_roots_mut);

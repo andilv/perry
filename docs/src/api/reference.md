@@ -2,29 +2,16 @@
 
 This page is auto-generated from Perry's compile-time API manifest (`perry-api-manifest::API_MANIFEST`). It is the source of truth for what `perry compile` accepts; references to symbols not listed here produce `R005 UnimplementedApi` (issue #463). Stubs (#464) are flagged ⚠ — they link cleanly but no-op at runtime on the chosen target.
 
-Total: 2945 entries across 108 modules.
+Total: 2893 entries across 92 modules.
 
 ## Modules
 
 - [`@lydell/node-pty`](#lydellnode-pty)
-- [`@parcel/watcher`](#parcelwatcher)
-- [`@parcel/watcher-darwin-arm64`](#parcelwatcher-darwin-arm64)
-- [`@parcel/watcher-darwin-x64`](#parcelwatcher-darwin-x64)
-- [`@parcel/watcher-linux-arm64-glibc`](#parcelwatcher-linux-arm64-glibc)
-- [`@parcel/watcher-linux-arm64-musl`](#parcelwatcher-linux-arm64-musl)
-- [`@parcel/watcher-linux-x64-glibc`](#parcelwatcher-linux-x64-glibc)
-- [`@parcel/watcher-linux-x64-musl`](#parcelwatcher-linux-x64-musl)
-- [`@parcel/watcher-win32-arm64`](#parcelwatcher-win32-arm64)
-- [`@parcel/watcher-win32-x64`](#parcelwatcher-win32-x64)
-- [`@perryts/pdf`](#perrytspdf)
 - [`__disposable__`](#__disposable__)
 - [`__websocket__`](#__websocket__)
-- [`argon2`](#argon2)
 - [`assert`](#assert)
 - [`assert/strict`](#assertstrict)
 - [`async_hooks`](#async_hooks)
-- [`bcrypt`](#bcrypt)
-- [`better-sqlite3`](#better-sqlite3)
 - [`buffer`](#buffer)
 - [`bun`](#bun)
 - [`bun-pty`](#bun-pty)
@@ -53,7 +40,6 @@ Total: 2945 entries across 108 modules.
 - [`inspector/promises`](#inspectorpromises)
 - [`module`](#module)
 - [`net`](#net)
-- [`node-fetch`](#node-fetch)
 - [`node-pty`](#node-pty)
 - [`os`](#os)
 - [`path`](#path)
@@ -61,7 +47,6 @@ Total: 2945 entries across 108 modules.
 - [`path/win32`](#pathwin32)
 - [`perf_hooks`](#perf_hooks)
 - [`perry`](#perry)
-- [`perry/ads`](#perryads)
 - [`perry/audio`](#perryaudio)
 - [`perry/background`](#perrybackground)
 - [`perry/component`](#perrycomponent)
@@ -90,7 +75,6 @@ Total: 2945 entries across 108 modules.
 - [`readline/promises`](#readlinepromises)
 - [`repl`](#repl)
 - [`sea`](#sea)
-- [`sharp`](#sharp)
 - [`sqlite`](#sqlite)
 - [`stream`](#stream)
 - [`stream/consumers`](#streamconsumers)
@@ -127,74 +111,6 @@ Total: 2945 entries across 108 modules.
 
 - `default`
 
-## `@parcel/watcher`
-
-### Methods
-
-- `__nativeEventCount` — module
-- `getEventsSince` — module
-- `subscribe` — module
-- `unsubscribe` — module
-- `writeSnapshot` — module
-
-## `@parcel/watcher-darwin-arm64`
-
-### Methods
-
-- `subscribe` — module
-
-## `@parcel/watcher-darwin-x64`
-
-### Methods
-
-- `subscribe` — module
-
-## `@parcel/watcher-linux-arm64-glibc`
-
-### Methods
-
-- `subscribe` — module
-
-## `@parcel/watcher-linux-arm64-musl`
-
-### Methods
-
-- `subscribe` — module
-
-## `@parcel/watcher-linux-x64-glibc`
-
-### Methods
-
-- `subscribe` — module
-
-## `@parcel/watcher-linux-x64-musl`
-
-### Methods
-
-- `subscribe` — module
-
-## `@parcel/watcher-win32-arm64`
-
-### Methods
-
-- `subscribe` — module
-
-## `@parcel/watcher-win32-x64`
-
-### Methods
-
-- `subscribe` — module
-
-## `@perryts/pdf`
-
-### Methods
-
-- `createPdf` — module
-- `pdfAddLine` — module
-- `pdfAddText` — module
-- `pdfNewPage` — module
-- `pdfSave` — module
-
 ## `__disposable__`
 
 ### Methods
@@ -218,13 +134,6 @@ Total: 2945 entries across 108 modules.
 - `pong` — instance *(class: `Client`)*
 - `send` — instance *(class: `Client`)*
 - `terminate` — instance *(class: `Client`)*
-
-## `argon2`
-
-### Methods
-
-- `hash` — module
-- `verify` — module
 
 ## `assert`
 
@@ -326,36 +235,6 @@ Total: 2945 entries across 108 modules.
 
 - `asyncWrapProviders`
 - `default`
-
-## `bcrypt`
-
-### Methods
-
-- `compare` — module
-- `compareSync` — module
-- `genSalt` — module
-- `genSaltSync` — module
-- `hash` — module
-- `hashSync` — module
-
-## `better-sqlite3`
-
-### Methods
-
-- `all` — instance
-- `close` — instance
-- `columns` — instance
-- `default` — module
-- `exec` — instance
-- `get` — instance
-- `iterate` — instance
-- `pluck` — instance
-- `pragma` — instance
-- `prepare` — instance
-- `raw` — instance
-- `run` — instance
-- `safeIntegers` — instance
-- `transaction` — instance
 
 ## `buffer`
 
@@ -713,6 +592,7 @@ Total: 2945 entries across 108 modules.
 - `RSA_PSS_SALTLEN_AUTO`
 - `RSA_PSS_SALTLEN_DIGEST`
 - `RSA_PSS_SALTLEN_MAX_SIGN`
+- `RSA_SSLV23_PADDING`
 - `RSA_X931_PADDING`
 - `RTLD_DEEPBIND`
 - `RTLD_GLOBAL`
@@ -813,6 +693,10 @@ Total: 2945 entries across 108 modules.
 - `UV_FS_COPYFILE_FICLONE`
 - `UV_FS_COPYFILE_FICLONE_FORCE`
 - `UV_FS_O_FILEMAP`
+- `UV_FS_O_RANDOM`
+- `UV_FS_O_SEQUENTIAL`
+- `UV_FS_O_SHORT_LIVED`
+- `UV_FS_O_TEMPORARY`
 - `UV_FS_SYMLINK_DIR`
 - `UV_FS_SYMLINK_JUNCTION`
 - `W_OK`
@@ -1435,8 +1319,10 @@ Total: 2945 entries across 108 modules.
 
 - `Agent`
 - `ClientRequest`
+- `CloseEvent`
 - `IncomingMessage`
 - `IncomingMessage`
+- `MessageEvent`
 - `OutgoingMessage`
 - `OutgoingMessage`
 - `Server`
@@ -1454,8 +1340,6 @@ Total: 2945 entries across 108 modules.
 - `__get_complete` — instance *(class: `IncomingMessage`)*
 - `__get_connection` — instance *(class: `IncomingMessage`)*
 - `__get_connection` — instance *(class: `ClientRequest`)*
-- `__get_createConnection` — instance *(class: `Agent`)*
-- `__get_createSocket` — instance *(class: `Agent`)*
 - `__get_defaultPort` — instance *(class: `Agent`)*
 - `__get_destroyed` — instance *(class: `Agent`)*
 - `__get_destroyed` — instance *(class: `ClientRequest`)*
@@ -1503,8 +1387,6 @@ Total: 2945 entries across 108 modules.
 - `__get_writableEnded` — instance *(class: `ServerResponse`)*
 - `__get_writableFinished` — instance *(class: `ClientRequest`)*
 - `__get_writableFinished` — instance *(class: `ServerResponse`)*
-- `__set_createConnection` — instance *(class: `Agent`)*
-- `__set_createSocket` — instance *(class: `Agent`)*
 - `__set_headersTimeout` — instance *(class: `HttpServer`)*
 - `__set_keepAlive` — instance *(class: `Agent`)*
 - `__set_keepAliveMsecs` — instance *(class: `Agent`)*
@@ -1530,6 +1412,7 @@ Total: 2945 entries across 108 modules.
 - `addTrailers` — instance *(class: `ServerResponse`)*
 - `address` — instance *(class: `HttpServer`)*
 - `appendHeader` — instance *(class: `ServerResponse`)*
+- `clearTimeout` — instance *(class: `ClientRequest`)*
 - `close` — instance *(class: `Agent`)*
 - `close` — instance *(class: `HttpServer`)*
 - `closeAllConnections` — instance *(class: `HttpServer`)*
@@ -1754,15 +1637,21 @@ Total: 2945 entries across 108 modules.
 ### Methods
 
 - `Session` — module
+- `close` — module
 - `connect` — instance *(class: `Session`)*
 - `connectToMainThread` — instance *(class: `Session`)*
 - `disconnect` — instance *(class: `Session`)*
 - `on` — instance *(class: `Session`)*
 - `once` — instance *(class: `Session`)*
+- `open` — module ⚠ **stub** — accepts port/host but binds no real WebSocket inspector endpoint; sessions are in-process fakes (#4916)
 - `post` — instance *(class: `Session`)*
+- `url` — module ⚠ **stub** — always undefined: Perry never exposes a real inspector endpoint (#4916)
+- `waitForDebugger` — module ⚠ **stub** — returns immediately after open(); there is no debugger to wait for (#4916)
 
 ### Properties
 
+- `Network`
+- `console`
 - `default`
 
 ## `module`
@@ -1937,25 +1826,12 @@ Total: 2945 entries across 108 modules.
 - `uncork` — instance *(class: `Socket`)*
 - `unpipe` — instance *(class: `Socket`)*
 - `unref` — instance *(class: `Socket`)*
+- `unshift` — instance *(class: `Socket`)*
 - `upgradeToTLS` — instance *(class: `Socket`)*
 - `writable` — instance
 - `writableCorked` — instance *(class: `Socket`)*
 - `writableEnded` — instance
 - `write` — instance *(class: `Socket`)*
-
-## `node-fetch`
-
-### Classes
-
-- `Blob`
-- `FormData`
-- `Headers`
-- `Request`
-- `Response`
-
-### Methods
-
-- `default` — module
 
 ## `node-pty`
 
@@ -2115,18 +1991,6 @@ Total: 2945 entries across 108 modules.
 ### Properties
 
 - `isStandaloneExecutable`
-
-## `perry/ads`
-
-### Methods
-
-- `js_ads_banner_create` — module
-- `js_ads_banner_destroy` — module
-- `js_ads_interstitial_load` — module
-- `js_ads_interstitial_show` — module
-- `js_ads_request_consent` — module
-- `js_ads_rewarded_load` — module
-- `js_ads_rewarded_show` — module
 
 ## `perry/audio`
 
@@ -2481,7 +2345,6 @@ Total: 2945 entries across 108 modules.
 
 ### Methods
 
-- `AdBanner` — module
 - `App` — module
 - `AttributedText` — module
 - `BloomView` — module
@@ -2820,6 +2683,7 @@ Total: 2945 entries across 108 modules.
 
 ### Methods
 
+- `checkForUpdate` — module
 - `clearSentinel` — module
 - `compareVersions` — module
 - `computeFileSha256` — module
@@ -2830,7 +2694,9 @@ Total: 2945 entries across 108 modules.
 - `getEmbeddedConfig` — module
 - `getExePath` — module
 - `getSentinelPath` — module
+- `initUpdater` — module
 - `installUpdate` — module
+- `markHealthy` — module
 - `performRollback` — module
 - `readSentinel` — module
 - `recordEmbeddedResponse` — module
@@ -3006,24 +2872,42 @@ Total: 2945 entries across 108 modules.
 
 ## `readline`
 
+### Classes
+
+- `Interface`
+
 ### Methods
 
+- `addListener` — instance
 - `clearLine` — module
 - `clearScreenDown` — module
 - `close` — instance
 - `createInterface` — module
 - `cursorTo` — module
+- `emit` — instance
 - `emitKeypressEvents` — module
+- `eventNames` — instance
 - `getCursorPos` — instance
+- `getMaxListeners` — instance
 - `getPrompt` — instance
 - `iterator` — instance
 - `line` — instance
+- `listenerCount` — instance
+- `listeners` — instance
 - `moveCursor` — module
+- `off` — instance
 - `on` — instance
+- `once` — instance
 - `pause` — instance
+- `prependListener` — instance
+- `prependOnceListener` — instance
 - `prompt` — instance
 - `question` — instance
+- `rawListeners` — instance
+- `removeAllListeners` — instance
+- `removeListener` — instance
 - `resume` — instance
+- `setMaxListeners` — instance
 - `setPrompt` — instance
 - `terminal` — instance
 - `write` — instance
@@ -3087,34 +2971,6 @@ Total: 2945 entries across 108 modules.
 ### Properties
 
 - `default`
-
-## `sharp`
-
-### Methods
-
-- `autoOrient` — instance
-- `avif` — instance
-- `blur` — instance
-- `composite` — instance
-- `default` — module
-- `extend` — instance
-- `extract` — instance
-- `flip` — instance
-- `flop` — instance
-- `grayscale` — instance
-- `height` — instance
-- `jpeg` — instance
-- `metadata` — instance
-- `png` — instance
-- `resize` — instance
-- `rotate` — instance
-- `sharp` — module
-- `sharpen` — instance
-- `toBuffer` — instance
-- `toFile` — instance
-- `trim` — instance
-- `webp` — instance
-- `width` — instance
 
 ## `sqlite`
 

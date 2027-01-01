@@ -11,15 +11,16 @@
 //! the calls they replace decide, and the slow arm is the ordinary lowering
 //! on the evaluated operands, so a wrong annotation changes no answer.
 
+use crate::lower_call::property_get::StringMethodCall;
 use anyhow::Result;
 use perry_hir::Expr;
 
 use super::{
-    certified_string_proof, emit_string_entry_call, lower_string_receiver, string_proof_for,
-    EntryGuard, StringProof,
+    EntryGuard, StringProof, certified_string_proof, emit_string_entry_call, lower_string_receiver,
+    string_proof_for,
 };
-use crate::expr::{lower_expr, FnCtx};
-use crate::rooting::{open_rooted_group, operand_may_collect, Repr};
+use crate::expr::{FnCtx, lower_expr};
+use crate::rooting::{Repr, open_rooted_group, operand_may_collect};
 use crate::type_analysis::{is_string_expr, receiver_class_name, static_type_of};
 use crate::types::{DOUBLE, I1, I32, I64};
 
@@ -73,11 +74,19 @@ fn try_index(ctx: &mut FnCtx<'_>, left: &Expr, right: &Expr) -> Result<Option<St
     if !is_claimed_string(ctx, object) || is_string_expr(ctx, index) {
         return Ok(None);
     }
-    crate::rooting::with_operands_rooted(ctx, &[object.as_ref(), index.as_ref()], |ctx, vals| {
-        let (recv, idx) = (vals[0].clone(), vals[1].clone());
-        Ok(super::char_code_at::lower_index_is_inline(
-            ctx, object, &recv, &idx, unit,
-        ))
+    let operands = std::slice::from_ref(index.as_ref());
+    let entry = crate::expr::index_get::string_index_entry(ctx, index);
+    crate::expr::with_character_read(ctx, object, operands, |ctx| {
+        crate::rooting::with_operands_rooted(
+            ctx,
+            &[object.as_ref(), index.as_ref()],
+            |ctx, vals| {
+                let (recv, idx) = (vals[0].clone(), vals[1].clone());
+                Ok(super::char_code_at::lower_index_is_inline(
+                    ctx, object, &recv, &idx, entry, unit,
+                ))
+            },
+        )
     })
 }
 
@@ -208,7 +217,17 @@ fn try_range(
     } else {
         let enclosing = ctx.strings.replace_pending_callee_text(callee_text.clone());
         let value = crate::lower_call::property_get::emit_tag_guarded_string_call(
-            ctx, object, property, args, 0, &recv, &values, pre_read,
+            ctx,
+            StringMethodCall {
+                object,
+                property,
+                args,
+                call_byte_offset: 0,
+            },
+            &recv,
+            &values,
+            pre_read,
+            None,
         );
         ctx.strings.replace_pending_callee_text(enclosing);
         value?

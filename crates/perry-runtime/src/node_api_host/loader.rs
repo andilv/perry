@@ -49,6 +49,10 @@ struct SidecarManifest {
     shipping_model: String,
     target: String,
     addons: Vec<ManifestAddon>,
+    /// Requests that an addon package or a dependency of it answers with a
+    /// compiled module, and the module's path from `node_modules` on.
+    #[serde(default)]
+    module_requests: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -138,16 +142,14 @@ fn sidecar_root() -> Result<PathBuf, String> {
         .parent()
         .and_then(Path::file_name)
         .is_some_and(|name| name == "MacOS")
-    {
-        if let Some(contents) = executable
+        && let Some(contents) = executable
             .parent()
             .and_then(Path::parent)
             .filter(|path| path.file_name().is_some_and(|name| name == "Contents"))
-        {
-            return Ok(contents
-                .join("Frameworks")
-                .join(format!("{file_name}.perry-native")));
-        }
+    {
+        return Ok(contents
+            .join("Frameworks")
+            .join(format!("{file_name}.perry-native")));
     }
     Ok(executable.with_file_name(format!("{file_name}.perry-native")))
 }
@@ -286,14 +288,13 @@ fn manifest_entry_for<'a>(
     {
         return Ok(addon);
     }
-    if let Some((_, package_path)) = request.rsplit_once("/node_modules/") {
-        if let Some(addon) = manifest
+    if let Some((_, package_path)) = request.rsplit_once("/node_modules/")
+        && let Some(addon) = manifest
             .addons
             .iter()
             .find(|addon| addon.logical_id == package_path)
-        {
-            return Ok(addon);
-        }
+    {
+        return Ok(addon);
     }
     let mut suffix_matches = manifest.addons.iter().filter(|addon| {
         request == addon.entry
@@ -307,8 +308,10 @@ fn manifest_entry_for<'a>(
                 })
     });
     let first = suffix_matches.next();
-    if first.is_some() && suffix_matches.next().is_none() {
-        return Ok(first.unwrap());
+    if let Some(first) = first
+        && suffix_matches.next().is_none()
+    {
+        return Ok(first);
     }
     Err(format!(
         "Node-API addon `{request}` is not authorized by this executable's compile-time manifest"
@@ -321,6 +324,48 @@ pub fn resolve_addon_request(request: &str) -> Result<PathBuf, String> {
     let manifest = program_manifest()?;
     let addon = manifest_entry_for(&manifest.data, request)?;
     payload_path(&manifest, addon)
+}
+
+/// What the manifest answers without loading an addon.
+struct Listing {
+    module_requests: std::collections::BTreeMap<String, String>,
+    logical_ids: Vec<String>,
+}
+
+/// Loaders probe for packages and directories that are not there, one after
+/// another, so the manifest is read once for them.
+fn listing() -> &'static Listing {
+    static LISTING: std::sync::OnceLock<Listing> = std::sync::OnceLock::new();
+    LISTING.get_or_init(|| {
+        let (module_requests, addons) = program_manifest()
+            .map(|manifest| (manifest.data.module_requests, manifest.data.addons))
+            .unwrap_or_default();
+        Listing {
+            module_requests,
+            logical_ids: addons.into_iter().map(|addon| addon.logical_id).collect(),
+        }
+    })
+}
+
+/// The compiled module that stands for `request` in an addon's package.
+pub fn module_of_request(request: &str) -> Option<String> {
+    listing().module_requests.get(request).cloned()
+}
+
+/// The addons under `path`, a directory of a package that is not on disk. A
+/// loader such as `node-gyp-build` lists `prebuilds/` to choose its binary; the
+/// name it then requires is resolved and authenticated like any other.
+pub(crate) fn read_absent_dir(
+    path: &str,
+    recursive: bool,
+) -> Option<Vec<crate::embedded::EmbeddedDirEntry>> {
+    let request = normalize_request(path);
+    let (_, directory) = request.rsplit_once("/node_modules/")?;
+    if crate::agent_state::fs::path_exists(path) {
+        return None;
+    }
+    let addons = listing().logical_ids.iter().map(String::as_str);
+    crate::embedded::entries_under(addons, directory, path, recursive)
 }
 
 /// The module filename of an addon: its verified sidecar file, or (linked
@@ -397,7 +442,7 @@ fn verify_addon_payload(root: &Path, addon: &ManifestAddon) -> Result<PathBuf, S
                     return Err(format!(
                         "cannot read Node-API sidecar payload {}: {error}",
                         path.display()
-                    ))
+                    ));
                 }
             };
             if count == 0 {
@@ -412,7 +457,7 @@ fn verify_addon_payload(root: &Path, addon: &ManifestAddon) -> Result<PathBuf, S
                 path.display()
             ));
         }
-        let actual = perry_hex::encode(hash.finalize());
+        let actual = perry_codec::hex::encode(hash.finalize());
         if actual != file.sha256 {
             return Err(format!(
                 "Node-API sidecar payload {} failed its SHA-256 check",
@@ -473,7 +518,7 @@ unsafe fn close_library(handle: usize) {
 unsafe fn open_library(path: &Path, _binding: SymbolBinding) -> Result<usize, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{
-        LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
     };
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let handle = LoadLibraryExW(
@@ -514,6 +559,36 @@ unsafe fn find_symbol(_handle: usize, _name: &[u8]) -> Option<usize> {
 #[cfg(not(any(unix, windows)))]
 unsafe fn close_library(_handle: usize) {}
 
+/// A library that registered itself, with the descriptor it gave.
+#[cfg(not(target_os = "wasi"))]
+struct SelfRegistered {
+    library: usize,
+    descriptor: usize,
+}
+
+/// The constructor of such a library runs once per process, so an environment
+/// that opens it later finds the descriptor here. Locked across the open: a
+/// second thread must not see the library before its descriptor.
+#[cfg(not(target_os = "wasi"))]
+static SELF_REGISTERED: std::sync::Mutex<Vec<SelfRegistered>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(not(target_os = "wasi"))]
+fn self_registered() -> std::sync::MutexGuard<'static, Vec<SelfRegistered>> {
+    SELF_REGISTERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Give a library back, unless it registered itself: the platform need not run
+/// its constructor again at the next open, and its descriptor lies inside it.
+unsafe fn release_library(handle: usize) {
+    #[cfg(not(target_os = "wasi"))]
+    if self_registered().iter().any(|own| own.library == handle) {
+        return;
+    }
+    close_library(handle);
+}
+
 #[cfg(not(target_os = "wasi"))]
 fn begin_legacy_capture(path: &Path) -> Result<(), String> {
     LEGACY_CAPTURE.with(|capture| {
@@ -547,7 +622,7 @@ fn end_legacy_capture() -> Result<Option<usize>, String> {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_module_register(module: *mut NapiModule) {
+pub(crate) unsafe extern "C" fn napi_module_register(module: *mut NapiModule) {
     LEGACY_CAPTURE.with(|capture| {
         let mut capture = capture.borrow_mut();
         if capture.active_path.is_none() || module.is_null() {
@@ -576,6 +651,7 @@ unsafe fn open_addon(
     // portable file handle retained by verification. A local writer can
     // therefore race this open after hashing; the accepted trust boundary
     // and deployment mitigation are documented in node-api-host.md.
+    let mut known = self_registered();
     let handle = match open_library(path, binding) {
         Ok(handle) => handle,
         Err(error) => {
@@ -586,13 +662,32 @@ unsafe fn open_addon(
             ));
         }
     };
+    let registered = end_legacy_capture();
+    if let Ok(Some(descriptor)) = registered {
+        known.push(SelfRegistered {
+            library: handle,
+            descriptor,
+        });
+    }
+    let known_descriptor = known
+        .iter()
+        .find(|own| own.library == handle)
+        .map(|own| own.descriptor);
+    if known_descriptor.is_some() && matches!(registered, Ok(None)) {
+        // The reference of the first open keeps the library for good.
+        close_library(handle);
+    }
+    drop(known);
     let entries = (|| {
-        let legacy = end_legacy_capture()?;
+        let legacy = registered?.or(known_descriptor);
         let version = find_symbol(handle, b"node_api_module_get_api_version_v1")
             .map(|version| std::mem::transmute::<usize, VersionFn>(version));
         let register: RegisterFn =
             if let Some(register) = find_symbol(handle, b"napi_register_module_v1") {
-                std::mem::transmute(register)
+                std::mem::transmute::<
+                    usize,
+                    unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void) -> *mut libc::c_void,
+                >(register)
             } else if let Some(legacy) = legacy {
                 let descriptor = &*(legacy as *const NapiModule);
                 if descriptor.nm_version != 1 {
@@ -617,7 +712,7 @@ unsafe fn open_addon(
         })
     })();
     if entries.is_err() {
-        close_library(handle);
+        release_library(handle);
     }
     entries.map_err(|error| {
         format!(
@@ -696,6 +791,7 @@ unsafe fn initialize_addon(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SymbolBinding {
     Lazy,
+    #[cfg(unix)]
     Now,
 }
 
@@ -753,12 +849,14 @@ fn load_addon_with_binding(request: &str, binding: SymbolBinding) -> Result<f64,
     if !entered {
         return Err("nested Node-API addon initialization is not supported".to_string());
     }
+    // An addon that is linked in (WASI) can write the environment too.
+    crate::process::note_foreign_code();
     let load_result = (|| {
         let entries = unsafe { open_addon(&manifest, addon, &path, binding) }?;
         match unsafe { initialize_addon(env, &path, &entries) } {
             Ok(bits) => Ok((entries.handle, bits)),
             Err(error) => {
-                unsafe { close_library(entries.handle) };
+                unsafe { release_library(entries.handle) };
                 Err(format!(
                     "failed to initialize Node-API addon {}: {error}",
                     path.display()
@@ -784,7 +882,7 @@ pub(crate) fn close_loaded_addons(env: NapiEnv) {
         with_env_mut(env, |env| std::mem::take(&mut env.loaded_addons)).unwrap_or_default();
     for addon in addons.into_iter().rev() {
         let _ = addon.canonical_path;
-        unsafe { close_library(addon.handle) };
+        unsafe { release_library(addon.handle) };
     }
 }
 
@@ -809,12 +907,62 @@ pub(crate) unsafe fn js_string_value(value: f64) -> Option<String> {
         .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
 }
 
+/// `process.dlopen(module, filename, flags)`: load an approved addon into
+/// `module.exports` (`js_process_dlopen` reaches it through `hooks`).
+pub(crate) fn process_dlopen(module: f64, filename: f64, flags: f64) -> f64 {
+    use crate::string::js_string_from_bytes;
+    use crate::value::JSValue;
+    unsafe {
+        let Some(filename) = js_string_value(filename) else {
+            crate::fs::validate::throw_type_error_with_code(
+                "process.dlopen(module, filename) expects filename to be a string",
+                "ERR_INVALID_ARG_TYPE",
+            );
+        };
+        let flags_value = JSValue::from_bits(flags.to_bits());
+        let mut binding = SymbolBinding::Lazy;
+        if !flags_value.is_undefined() && !flags_value.is_null() {
+            if !flags_value.is_number() || !matches!(flags_value.as_number() as i64, 0..=2) {
+                crate::fs::validate::throw_error_with_code(
+                    "process.dlopen only supports RTLD_LAZY or RTLD_NOW with local symbol scope",
+                    "ERR_DLOPEN_FAILED",
+                );
+            }
+            binding = SymbolBinding::from_dlopen_flags(flags_value.as_number() as i64);
+        }
+        let module_value = JSValue::from_bits(module.to_bits());
+        if !crate::object::object_ops::value_is_object_like(module) {
+            crate::fs::validate::throw_type_error_with_code(
+                "process.dlopen(module, filename) expects module to be an object",
+                "ERR_INVALID_ARG_TYPE",
+            );
+        }
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let module = scope
+            .root_raw_mut_ptr(module_value.as_pointer::<crate::object::ObjectHeader>()
+                as *mut crate::object::ObjectHeader);
+        let exports = scope.root_nanbox_f64(load_addon_with_binding_or_throw(&filename, binding));
+        let key = scope.root_string_ptr(js_string_from_bytes(b"exports".as_ptr(), 7));
+        module.with_mut_ptr(|module| {
+            key.with_const_ptr(|key| {
+                crate::object::js_object_set_field_by_name(module, key, exports.get_nanbox_f64())
+            })
+        });
+        exports.get_nanbox_f64()
+    }
+}
+
+pub(super) fn install_legacy_storage() {
+    crate::native_finalizer_hook::set_legacy_storage(legacy_storage::resolve);
+}
+
 #[cfg(test)]
 mod request_tests {
     use super::*;
 
     fn manifest(ids: &[&str]) -> SidecarManifest {
         SidecarManifest {
+            module_requests: Default::default(),
             schema_version: 1,
             policy_version: 1,
             napi_version: 10,
@@ -896,7 +1044,7 @@ mod request_tests {
             entry: "addon.node".into(),
             files: vec![ManifestFile {
                 path: "addon.node".into(),
-                sha256: perry_hex::encode(Sha256::digest(&bytes)),
+                sha256: perry_codec::hex::encode(Sha256::digest(&bytes)),
                 size: bytes.len() as u64,
             }],
         };
@@ -908,13 +1056,17 @@ mod request_tests {
         let last = tampered.len() - 1;
         tampered[last] ^= 1;
         std::fs::write(&path, tampered).unwrap();
-        assert!(verify_addon_payload(&root, &addon)
-            .unwrap_err()
-            .contains("SHA-256"));
+        assert!(
+            verify_addon_payload(&root, &addon)
+                .unwrap_err()
+                .contains("SHA-256")
+        );
         addon.files[0].size += 1;
-        assert!(verify_addon_payload(&root, &addon)
-            .unwrap_err()
-            .contains("has size"));
+        assert!(
+            verify_addon_payload(&root, &addon)
+                .unwrap_err()
+                .contains("has size")
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -927,53 +1079,4 @@ mod request_tests {
         assert!(manifest_entry_for(&manifest, "/gone/sub/native/addon.node").is_err());
         assert!(manifest_entry_for(&manifest, "$project/sub/native/addon.node").is_ok());
     }
-}
-
-/// `process.dlopen(module, filename, flags)`: load an approved addon into
-/// `module.exports` (`js_process_dlopen` reaches it through `hooks`).
-pub(crate) fn process_dlopen(module: f64, filename: f64, flags: f64) -> f64 {
-    use crate::string::js_string_from_bytes;
-    use crate::value::JSValue;
-    unsafe {
-        let Some(filename) = js_string_value(filename) else {
-            crate::fs::validate::throw_type_error_with_code(
-                "process.dlopen(module, filename) expects filename to be a string",
-                "ERR_INVALID_ARG_TYPE",
-            );
-        };
-        let flags_value = JSValue::from_bits(flags.to_bits());
-        let mut binding = SymbolBinding::Lazy;
-        if !flags_value.is_undefined() && !flags_value.is_null() {
-            if !flags_value.is_number() || !matches!(flags_value.as_number() as i64, 0 | 1 | 2) {
-                crate::fs::validate::throw_error_with_code(
-                    "process.dlopen only supports RTLD_LAZY or RTLD_NOW with local symbol scope",
-                    "ERR_DLOPEN_FAILED",
-                );
-            }
-            binding = SymbolBinding::from_dlopen_flags(flags_value.as_number() as i64);
-        }
-        let module_value = JSValue::from_bits(module.to_bits());
-        if !crate::object::object_ops::value_is_object_like(module) {
-            crate::fs::validate::throw_type_error_with_code(
-                "process.dlopen(module, filename) expects module to be an object",
-                "ERR_INVALID_ARG_TYPE",
-            );
-        }
-        let scope = crate::gc::RuntimeHandleScope::new();
-        let module = scope
-            .root_raw_mut_ptr(module_value.as_pointer::<crate::object::ObjectHeader>()
-                as *mut crate::object::ObjectHeader);
-        let exports = scope.root_nanbox_f64(load_addon_with_binding_or_throw(&filename, binding));
-        let key = scope.root_string_ptr(js_string_from_bytes(b"exports".as_ptr(), 7));
-        module.with_mut_ptr(|module| {
-            key.with_const_ptr(|key| {
-                crate::object::js_object_set_field_by_name(module, key, exports.get_nanbox_f64())
-            })
-        });
-        exports.get_nanbox_f64()
-    }
-}
-
-pub(super) fn install_legacy_storage() {
-    crate::native_finalizer_hook::set_legacy_storage(legacy_storage::resolve);
 }

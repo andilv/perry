@@ -33,7 +33,6 @@ pub(crate) fn native_factory_result_class(
         // live under module "http" for both schemes.
         ("http" | "https", "request" | "get") => return Some(("http", "ClientRequest")),
         ("tls", "createServer" | "Server") => "Server",
-        ("http2", "createSecureServer") => "Http2SecureServer",
         // readline.createInterface() returns a handle whose .question/.on/
         // .close dispatch via the ("readline", class "Interface") rows.
         ("readline", "createInterface") => "Interface",
@@ -137,7 +136,6 @@ fn module_static(module: &str) -> Option<&'static str> {
         "http" => "http",
         "https" => "https",
         "tls" => "tls",
-        "http2" => "http2",
         "readline" => "readline",
         "perry/tui" => "perry/tui",
         _ => return None,
@@ -171,6 +169,38 @@ mod tests {
         let hir =
             crate::lower::lower_module(&module, "factory", "factory.ts").expect("source lowers");
         format!("{hir:?}")
+    }
+
+    /// Under the catch-all tag a zero-argument call on a handle assigned after
+    /// the declaration of its variable would read the method, not call it.
+    #[test]
+    fn an_assigned_handle_never_gets_the_catch_all_tag() {
+        for (module, call, method) in [
+            ("http2", "connect(\"http://localhost\")", "close"),
+            ("http2", "createServer()", "close"),
+            ("tls", "createServer({})", "address"),
+            ("crypto", "createECDH(\"prime256v1\")", "generateKeys"),
+        ] {
+            let import = format!("import * as m from \"node:{module}\";\n");
+            let assigned = lower(&format!(
+                "{import}let h: any;\nh = m.{call};\nh.{method}();\n"
+            ));
+            assert!(
+                !assigned.contains("class_name: Some(\"Instance\")"),
+                "{assigned}"
+            );
+            let declared = lower(&format!(
+                "{import}const h: any = m.{call};\nh.{method}();\n"
+            ));
+            let calls = |hir: &str| {
+                hir.contains(&format!("method: \"{method}\", args: []"))
+                    || hir.contains(&format!("property: \"{method}\""))
+            };
+            assert!(
+                calls(&declared) && calls(&assigned),
+                "{declared}\n{assigned}"
+            );
+        }
     }
 
     /// #11568: the chained receiver gets the same class tag as the bound one,

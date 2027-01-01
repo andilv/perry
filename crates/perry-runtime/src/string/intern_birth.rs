@@ -18,7 +18,7 @@ impl AtomTable {
     /// re-entry into `ATOMS`, which is being initialised by this call).
     pub(super) fn born() -> Self {
         let mut table = Self::new();
-        // On wasm the image constructors that list the runtime's atoms run
+        // On wasm start-up lists the runtime's atoms (`object_value_doors`)
         // late: the static seed fills the table there ([`agent_atoms_born`]).
         #[cfg(not(target_family = "wasm"))]
         // SAFETY: every string seeded is an immutable, immortal image string.
@@ -34,13 +34,13 @@ impl AtomTable {
 
     /// The runtime's one-character strings, the atoms section (the
     /// runtime's own image strings and the program's key atoms), then the
-    /// key records: one per short image string codegen emitted (the
+    /// key records: one per image string codegen emitted (the
     /// program's literals, realm values and layout keys). The first image of
     /// a spelling is its atom; the linker folds equal images under one symbol
     /// anyway.
     pub(super) unsafe fn seed_program_names(&mut self) {
         use crate::object::layout_desc::{atom_bytes, image_atoms};
-        use crate::object::runtime_layouts::{atom_hash, PERRY_ASCII_CHARS};
+        use crate::object::runtime_layouts::{PERRY_ASCII_CHARS, atom_hash};
         let keys = key_records();
         self.reserve(PERRY_ASCII_CHARS.0.len() + image_atoms().count() + keys.len());
         for (byte, &string) in PERRY_ASCII_CHARS.0.iter().enumerate() {
@@ -51,14 +51,13 @@ impl AtomTable {
         for atom in image_atoms() {
             if let Some(bytes) = atom_bytes(atom)
                 && !bytes.is_empty()
-                && bytes.len() <= INTERN_MAX_BYTE_LEN as usize
             {
                 self.seed_if_absent(bytes, (*atom).hash, (*atom).string);
             }
         }
-        // Codegen writes a key record only for a string of 1..=64 bytes
-        // without lone surrogates (`string_pool/image.rs`); zero words are
-        // the sentinel, COFF's markers and padding.
+        // Codegen writes a key record for every string but the empty one
+        // (`string_pool/image.rs`); zero words are the sentinel, COFF's
+        // markers and padding.
         for &string in keys.iter().filter(|s| !s.is_null()) {
             let bytes =
                 std::slice::from_raw_parts(string_data(string), (*string).byte_len as usize);
@@ -90,8 +89,8 @@ impl AtomTable {
         image: &crate::codegen_abi::PerryAtomImageV5,
         claimed: &std::sync::atomic::AtomicBool,
     ) {
-        use crate::object::layout_desc::{atom_bytes, image_atoms, StaticAtom};
-        use crate::object::runtime_layouts::{atom_hash, PERRY_ASCII_CHARS};
+        use crate::object::layout_desc::{StaticAtom, atom_bytes, image_atoms};
+        use crate::object::runtime_layouts::{PERRY_ASCII_CHARS, atom_hash};
         let keys = key_records();
         let runtime = image.runtime_atoms();
         let complete = image.runtime_complete != 0;
@@ -145,7 +144,6 @@ impl AtomTable {
             for atom in image_atoms() {
                 if let Some(bytes) = atom_bytes(atom)
                     && !bytes.is_empty()
-                    && bytes.len() <= INTERN_MAX_BYTE_LEN as usize
                 {
                     self.seed_if_absent(bytes, (*atom).hash, (*atom).string);
                 }
@@ -163,7 +161,7 @@ impl AtomTable {
                 self.seed_if_absent(bytes, property_atom_hash(string), string);
             }
         }
-        // The image's names are 1..=64 bytes: the empty text is absent and
+        // The image has no record of the empty text, so it is absent and
         // placed without a probe.
         self.insert(
             crate::object::runtime_layouts::atom_hash(&[]),
@@ -365,8 +363,8 @@ fn program_atom_image() -> Option<&'static crate::codegen_abi::PerryAtomImageV5>
 /// R-COLOUR-CONST: the program's colouring as the driver decided it, when
 /// its atom image carries one (`layout_probe::seed_colours` takes it), and
 /// whether the image asks birth to check it against the computed one.
-pub(crate) fn program_colour_image(
-) -> Option<(&'static crate::codegen_abi::PerryColourImageV1, bool)> {
+pub(crate) fn program_colour_image()
+-> Option<(&'static crate::codegen_abi::PerryColourImageV1, bool)> {
     #[cfg(not(target_family = "wasm"))]
     {
         let image = program_atom_image()?;
@@ -443,8 +441,8 @@ fn key_bounds() -> (usize, usize) {
 }
 
 /// Give this agent its atom table now, holding the program's names: born
-/// with them, or on wasm filled here (the static seed runs after the image
-/// constructors and before any program code).
+/// with them, or on wasm filled here (the static seed runs after start-up
+/// lists the runtime's atoms and before any program code).
 pub(crate) fn agent_atoms_born() {
     let _ = ATOMS.try_with(|_table| {
         #[cfg(target_family = "wasm")]
@@ -585,11 +583,7 @@ mod tests {
             let Some(bytes) = (unsafe { crate::object::layout_desc::atom_bytes(atom) }) else {
                 continue;
             };
-            if bytes.len() > 1
-                && bytes.len() <= INTERN_MAX_BYTE_LEN as usize
-                && !entries.contains(bytes)
-                && seen.insert(bytes)
-            {
+            if bytes.len() > 1 && !entries.contains(bytes) && seen.insert(bytes) {
                 rows.push((unsafe { (*atom).hash }, atom as u64));
             }
         }
@@ -652,7 +646,7 @@ mod tests {
         words[0] = entries.len() as u64 | ((covered.min(records) as u64) << 32);
         words[3] = rows.len() as u64 | (u64::from(runtime_rows != RuntimeRows::None) << 32);
         if let Some(bound) = runtime_bound {
-            use crate::object::runtime_layouts::{atom_hash, PERRY_ASCII_CHARS};
+            use crate::object::runtime_layouts::{PERRY_ASCII_CHARS, atom_hash};
             let hashes = (0..PERRY_ASCII_CHARS.0.len())
                 .map(|b| atom_hash(&[b as u8]))
                 .chain(entries.iter().map(|&(hash, _)| hash))
@@ -957,10 +951,12 @@ mod tests {
                 "worker holds {} foreign atoms",
                 foreign.len()
             );
-            assert!(!worker
-                .slots
-                .iter()
-                .any(|e| primary_atoms.contains(&e.string_ptr)));
+            assert!(
+                !worker
+                    .slots
+                    .iter()
+                    .any(|e| primary_atoms.contains(&e.string_ptr))
+            );
         }
     }
 

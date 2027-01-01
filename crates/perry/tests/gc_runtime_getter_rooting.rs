@@ -4,20 +4,20 @@
 //! reached from inside a runtime function that goes on using the receiver or
 //! the key after the getter returns:
 //!
-//! * `test_gap_gc_class_getter_method_site`: a class getter read at a
+//! * `language/class/gc/class-getter-method-site`: a class getter read at a
 //!   method-call site runs inside the class prototype chain walk of
 //!   `get_field_by_name_object_tail`, which then checked the template's lost
 //!   methods on the receiver it held before the getter.
-//! * `test_gap_gc_spawn_options_getter`: `spawnSync` validates its options
+//! * `node-suite/child_process/gc/spawn-options-getter`: `spawnSync` validates its options
 //!   bag field by field (`cp_validate_options`), each field a Get through a
 //!   getter, holding one copy of the bag across all of them.
-//! * `test_gap_gc_exec_sync_options_getters`: the sync forms then read the
+//! * `node-suite/child_process/gc/exec-sync-options-getters`: the sync forms then read the
 //!   same bag again to build the command (`cp_apply_options`, its `env` loop,
 //!   `cp_read_run_options`, ...).
-//! * `test_gap_gc_sync_args_getters`: the sync forms check and copy the
+//! * `node-suite/child_process/gc/sync-args-getters`: the sync forms check and copy the
 //!   argument list element by element, each element a Get that can run an
 //!   accessor (`cp_validate_args`, `cp_args_from_value`).
-//! * `test_gap_gc_child_process_spawn_validation`: `ChildProcess#spawn` checks
+//! * `node-suite/child_process/gc/child-process-spawn-validation`: `ChildProcess#spawn` checks
 //!   `file`, then `args`, on one copy of the options.
 //!
 //! Each is compiled with the evacuation verifier and run under the stress line
@@ -27,9 +27,8 @@
 //! nothing. A stale receiver or key faults on the protected from-space.
 use std::process::Command;
 
-#[path = "support/gc_verify.rs"]
-mod gc_verify;
-use gc_verify::Verify;
+#[path = "support/gc_stress.rs"]
+mod gc_stress;
 
 /// Collector knobs a developer's shell could export. Cleared before every
 /// compile and run, then this test's own are set.
@@ -39,13 +38,10 @@ const GC_ENV_OVERRIDES: &[&str] = &[
     "PERRY_GC_SCAVENGE_NURSERY_MB",
     "PERRY_GC_MOVING_SAFEPOINT",
     "PERRY_GC_MOVING_LOOP_POLLS",
-    "PERRY_GC_FORCE_EVACUATE",
-    "PERRY_GC_VERIFY_EVACUATION",
+    "PHEAP_STRESS",
+    "PHEAP_POISON",
     "PERRY_GC_DIAG",
     "PERRY_GC_STACK_MAP_CROSSCHECK",
-    "PERRY_GC_NATIVE_SLOT_VERIFY",
-    "PERRY_GC_PROTECT_FROMSPACE",
-    "PERRY_GC_PROTECT_FROMSPACE_DEPTH",
     "PERRY_CONSERVATIVE_STACK_SCAN",
     "PERRY_WRITE_BARRIERS",
     "PERRY_GC_INCREMENTAL",
@@ -54,24 +50,12 @@ const GC_ENV_OVERRIDES: &[&str] = &[
     "PERRY_GC_SCHEDULE_RATE",
 ];
 
-/// The stress line beside the schedule `Verify` sets.
+/// The stress line of a run.
 const STRESS_RUN_ENV: &[(&str, &str)] = &[
-    ("PERRY_GC_FORCE_EVACUATE", "1"),
-    ("PERRY_GC_PROTECT_FROMSPACE", "1"),
+    gc_stress::STRESS,
+    gc_stress::POISON,
     ("PERRY_GC_MOVING_LOOP_POLLS", "1"),
 ];
-
-/// The sum of `field=` over the schedule's exit summaries.
-fn schedule_total(stderr: &str, field: &str) -> u64 {
-    let key = format!("{field}=");
-    stderr
-        .lines()
-        .filter_map(|line| line.strip_prefix("[gc-schedule] done: "))
-        .flat_map(str::split_whitespace)
-        .filter_map(|f| f.strip_prefix(key.as_str()))
-        .filter_map(|n| n.parse::<u64>().ok())
-        .sum()
-}
 
 fn run_fixture(source: &str, node_oracle: &str) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -91,9 +75,7 @@ fn run_fixture(source: &str, node_oracle: &str) {
         compile.env_remove(key);
     }
     // The seed only picks the run's schedule; every seed compiles the same.
-    compile
-        .envs(Verify::Scheduled { seed: 1 }.compile_env())
-        .env("PERRY_GC_MOVING_LOOP_POLLS", "1");
+    compile.env("PERRY_GC_MOVING_LOOP_POLLS", "1");
     let compiled = compile.output().expect("run perry compile");
     assert!(
         compiled.status.success(),
@@ -102,42 +84,33 @@ fn run_fixture(source: &str, node_oracle: &str) {
         String::from_utf8_lossy(&compiled.stderr),
     );
 
-    for seed in [1, 2] {
-        let mut run = Command::new(&output);
-        run.current_dir(dir.path());
-        for key in GC_ENV_OVERRIDES {
-            run.env_remove(key);
-        }
-        run.envs(Verify::Scheduled { seed }.run_env())
-            .envs(STRESS_RUN_ENV.iter().copied());
-        let ran = run.output().expect("run compiled binary");
-        let stderr = String::from_utf8_lossy(&ran.stderr);
-        assert!(
-            ran.status.success(),
-            "[seed {seed}] compiled binary failed (exit {:?})\nstderr (tail):\n{}",
-            ran.status.code(),
-            stderr.lines().rev().take(40).collect::<Vec<_>>().join("\n")
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&ran.stdout),
-            node_oracle,
-            "[seed {seed}] a runtime read used a moved object's old copy\nstderr:\n{stderr}"
-        );
-        assert!(
-            schedule_total(&stderr, "moved_objects") > 0,
-            "[seed {seed}] no collection moved anything:\n{stderr}"
-        );
-        gc_verify::assert_verified(&stderr, &format!("seed {seed}"));
+    let mut run = Command::new(&output);
+    run.current_dir(dir.path());
+    for key in GC_ENV_OVERRIDES {
+        run.env_remove(key);
     }
+    run.envs(STRESS_RUN_ENV.iter().copied());
+    let ran = run.output().expect("run compiled binary");
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert!(
+        ran.status.success(),
+        "compiled binary failed (exit {:?})\nstderr (tail):\n{}",
+        ran.status.code(),
+        stderr.lines().rev().take(40).collect::<Vec<_>>().join("\n")
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        node_oracle,
+        "a runtime read used a freed object\nstderr:\n{stderr}"
+    );
+    gc_stress::assert_ran(&stderr, "stress run");
 }
 
 #[test]
 fn class_getter_at_a_method_site_follows_the_moved_receiver() {
     run_fixture(
-        include_str!(
-            "../../../tests/parity/language/class/test_gap_gc_class_getter_method_site.ts"
-        ),
-        // node tests/parity/language/class/test_gap_gc_class_getter_method_site.ts
+        include_str!("../../../tests/parity/language/class/gc/class-getter-method-site.ts"),
+        // node tests/parity/language/class/gc/class-getter-method-site.ts
         "27\n",
     );
 }
@@ -145,33 +118,38 @@ fn class_getter_at_a_method_site_follows_the_moved_receiver() {
 #[test]
 fn spawn_options_getters_follow_the_moved_bag() {
     run_fixture(
-        include_str!(
-            "../../../tests/parity/node-suite/child_process/test_gap_gc_spawn_options_getter.ts"
-        ),
-        // node tests/parity/node-suite/child_process/test_gap_gc_spawn_options_getter.ts
-        "9\n",
+        include_str!("../../../tests/parity/node-suite/child_process/gc/spawn-options-getter.ts"),
+        // node tests/parity/node-suite/child_process/gc/spawn-options-getter.ts;
+        // on Windows, without a `/tmp`, nothing starts and `stdout` is undefined.
+        if cfg!(windows) { "27\n" } else { "9\n" },
     );
 }
 
+// The command of the fixture is for a POSIX shell.
+#[cfg(unix)]
 #[test]
 fn sync_child_process_options_follow_the_moved_bag() {
+    // The fixture's shell prints its working directory with the symlinks
+    // resolved, and `/tmp` is one on macOS.
+    let tmp = std::fs::canonicalize("/tmp").expect("resolve /tmp");
+    let tmp = tmp.to_str().expect("UTF-8 path");
     run_fixture(
         include_str!(
-            "../../../tests/parity/node-suite/child_process/test_gap_gc_exec_sync_options_getters.ts"
+            "../../../tests/parity/node-suite/child_process/gc/exec-sync-options-getters.ts"
         ),
-        // node tests/parity/node-suite/child_process/test_gap_gc_exec_sync_options_getters.ts
-        "one0 two0 /tmp\none0 two0 /tmp0\none0 two0 /tmp0\n\
-         one1 two1 /tmp\none1 two1 /tmp1\none1 two1 /tmp1\n",
+        // node tests/parity/node-suite/child_process/gc/exec-sync-options-getters.ts
+        &format!(
+            "one0 two0 {tmp}\none0 two0 {tmp}0\none0 two0 {tmp}0\n\
+             one1 two1 {tmp}\none1 two1 {tmp}1\none1 two1 {tmp}1\n"
+        ),
     );
 }
 
 #[test]
 fn sync_child_process_arguments_follow_the_moved_list() {
     run_fixture(
-        include_str!(
-            "../../../tests/parity/node-suite/child_process/test_gap_gc_sync_args_getters.ts"
-        ),
-        // node tests/parity/node-suite/child_process/test_gap_gc_sync_args_getters.ts
+        include_str!("../../../tests/parity/node-suite/child_process/gc/sync-args-getters.ts"),
+        // node tests/parity/node-suite/child_process/gc/sync-args-getters.ts
         "got00 got10 third0 fourth0\ngot00 got10 third0 fourth0\n\
          got01 got11 third1 fourth1\ngot01 got11 third1 fourth1\n",
     );
@@ -181,9 +159,9 @@ fn sync_child_process_arguments_follow_the_moved_list() {
 fn child_process_spawn_checks_follow_the_moved_options() {
     run_fixture(
         include_str!(
-            "../../../tests/parity/node-suite/child_process/test_gap_gc_child_process_spawn_validation.ts"
+            "../../../tests/parity/node-suite/child_process/gc/child-process-spawn-validation.ts"
         ),
-        // node tests/parity/node-suite/child_process/test_gap_gc_child_process_spawn_validation.ts
+        // node tests/parity/node-suite/child_process/gc/child-process-spawn-validation.ts
         "ERR_INVALID_ARG_TYPE ERR_INVALID_ARG_TYPE ERR_INVALID_ARG_TYPE\n",
     );
 }

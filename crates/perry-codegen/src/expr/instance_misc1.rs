@@ -58,19 +58,23 @@
 //! taxonomy's case (d), and `RootedGroup::adopt_emitted` closes it, gated on
 //! `is_provably_not_bigint` so a typed-array element pays nothing.
 
+#[cfg(test)]
+#[path = "claimed_string_key_tests.rs"]
+mod claimed_string_key_tests;
+
 use anyhow::Result;
 use perry_hir::{Expr, WithSetFallback};
 
-use crate::nanbox::{double_literal, POINTER_MASK_I64};
+use crate::nanbox::{POINTER_MASK_I64, double_literal};
 use crate::rooting;
-use crate::type_analysis::is_string_expr;
+use crate::type_analysis::{is_claimed_string_key, reads_as_string};
 use crate::types::{DOUBLE, I1, I32, I64, PTR};
 
 use super::{
-    emit_root_nanbox_store_on_block, emit_shadow_slot_bind_for_local, emit_string_literal_global,
-    extract_array_of_object_shape, i32_bool_to_nanbox, lower_array_literal, lower_expr,
-    lower_js_args_array, nanbox_pointer_inline, nanbox_string_inline, unbox_str_handle,
-    unbox_to_i64, FnCtx,
+    FnCtx, emit_root_nanbox_store_on_block, emit_shadow_slot_bind_for_local,
+    emit_string_literal_global, extract_array_of_object_shape, i32_bool_to_nanbox,
+    lower_array_literal, lower_expr, lower_js_args_array, nanbox_pointer_inline,
+    nanbox_string_inline, unbox_cell_or_zero, unbox_str_handle, unbox_to_i64,
 };
 
 /// Reserved runtime class id for a built-in constructor usable as a class
@@ -231,6 +235,23 @@ fn emit_with_key(ctx: &mut FnCtx<'_>, property: &str) -> (String, String) {
     (key_box, key_raw)
 }
 
+/// `value`, re-read after a dead-zone check of `id` when `id` is the seeded
+/// cell of a `let` or `const` that code before its declaration can reach: a
+/// read of such a cell throws while the declaration has not run.
+fn after_dead_zone_check(ctx: &mut FnCtx<'_>, id: u32, value: &str) -> Result<String> {
+    if !ctx.strings.tdz_seeded.contains(&id)
+        || !(ctx.closure_captures.contains_key(&id) || ctx.boxed_vars.contains(&id))
+    {
+        return Ok(value.to_string());
+    }
+    rooting::with_rooted_group(ctx, 1, |ctx, group| {
+        // The read can collect, on its throwing path.
+        let value = group.adopt_emitted(ctx, rooting::Repr::Boxed, value, true);
+        lower_expr(ctx, &Expr::LocalGet(id))?;
+        Ok(group.reread_emitted(ctx, value))
+    })
+}
+
 fn store_prelowered_local(ctx: &mut FnCtx<'_>, id: u32, value: &str) -> Result<String> {
     super::invalidate_local_write_facts(ctx, id);
     if crate::scope_env::access::write_back_boxed_local(ctx, id, value)? {
@@ -327,7 +348,49 @@ fn path_resolve_operands<'e>(expr: &'e Expr, operands: &mut Vec<&'e Expr>) {
     operands.extend(last);
 }
 
-pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
+/// `delete obj[key]` of a string key, as an `i32`.
+fn delete_string_key(ctx: &mut FnCtx<'_>, obj_box: &str, key_box: &str) -> String {
+    let blk = ctx.block();
+    // SSO-safe key unbox — `js_object_delete_field`
+    // dereferences the key as `*StringHeader`. #214 class.
+    let key_handle = unbox_str_handle(blk, key_box);
+    // Raw receiver: primitive `delete prim[k]` no-ops to `true`.
+    blk.call(
+        I32,
+        "js_object_delete_field_value",
+        &[(DOUBLE, obj_box), (I64, &key_handle)],
+    )
+}
+
+/// [`delete_string_key`] of a key that is only declared a string: a value of
+/// another kind takes the delete for any key.
+fn delete_claimed_string_key(ctx: &mut FnCtx<'_>, obj_box: &str, key_box: &str) -> String {
+    let is_string = crate::lower_call::property_get::emit_is_string_tag(ctx, key_box);
+    let string_idx = ctx.new_block("delkey.string");
+    let other_idx = ctx.new_cold_block("delkey.other");
+    let merge_idx = ctx.new_block("delkey.merge");
+    let string_l = ctx.block_label(string_idx);
+    let other_l = ctx.block_label(other_idx);
+    let merge_l = ctx.block_label(merge_idx);
+    ctx.block().cond_br(&is_string, &string_l, &other_l);
+    ctx.current_block = string_idx;
+    let deleted = delete_string_key(ctx, obj_box, key_box);
+    let string_end = ctx.block().label.clone();
+    ctx.block().br(&merge_l);
+    ctx.current_block = other_idx;
+    let other = ctx.block().call(
+        I32,
+        "js_object_delete_dynamic_value",
+        &[(DOUBLE, obj_box), (DOUBLE, key_box)],
+    );
+    let other_end = ctx.block().label.clone();
+    ctx.block().br(&merge_l);
+    ctx.current_block = merge_idx;
+    ctx.block()
+        .phi(I32, &[(&deleted, &string_end), (&other, &other_end)])
+}
+
+pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> Result<String> {
     match expr {
         Expr::WithGet {
             object,
@@ -388,7 +451,16 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // BELOW the re-read; the HasBinding probe still runs after the RHS.
             rooting::with_operands_rooted(ctx, &[object, value], |ctx, vals| {
                 let (obj, value_reg) = (vals[0].clone(), vals[1].clone());
-                let (key_box, key_raw) = emit_with_key(ctx, property);
+                // HasBinding can run a proxy trap or a Symbol.unscopables getter.
+                let mut roots = rooting::open_rooted_group(2);
+                let owner = roots.adopt_emitted(ctx, rooting::Repr::Boxed, &obj, true);
+                let rhs = roots.adopt_emitted(
+                    ctx,
+                    rooting::Repr::Boxed,
+                    &value_reg,
+                    !super::expr_produces_non_pointer_bits_by_construction(ctx, value),
+                );
+                let (_, key_raw) = emit_with_key(ctx, property);
                 // HasBinding probe AFTER the RHS evaluates — matches V8/node
                 // (`with (o) { var x = delete o.x; }` writes the hoisted var,
                 // not o.x — test262 variable/binding-resolution.js judges
@@ -398,6 +470,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     "js_with_has_binding",
                     &[(DOUBLE, &obj), (I64, &key_raw)],
                 );
+                let obj = roots.reread_emitted(ctx, owner);
+                let value_reg = roots.reread_emitted(ctx, rhs);
+                roots.release(ctx);
+                let (key_box, key_raw) = emit_with_key(ctx, property);
                 let had_bool = ctx.block().icmp_ne(I32, &had, "0");
 
                 let hit_idx = ctx.new_block("with.set.hit");
@@ -427,19 +503,24 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
 
                 ctx.current_block = miss_idx;
                 let miss = match fallback {
-                    WithSetFallback::Local(id) | WithSetFallback::SloppyImplicit(id) => {
-                        store_prelowered_local(ctx, *id, &value_reg)?
+                    WithSetFallback::Local(id) => {
+                        let value = after_dead_zone_check(ctx, *id, &value_reg)?;
+                        store_prelowered_local(ctx, *id, &value)?
                     }
                     WithSetFallback::ThrowReferenceError => ctx.block().call(
                         DOUBLE,
                         "js_throw_reference_error_unresolvable_assignment",
                         &[(DOUBLE, &key_box)],
                     ),
-                    WithSetFallback::ThrowConstAssignment => ctx.block().call(
-                        DOUBLE,
-                        "js_throw_type_error_const_assignment",
-                        &[(DOUBLE, &key_box)],
-                    ),
+                    WithSetFallback::ThrowConstAssignment(id) => {
+                        after_dead_zone_check(ctx, *id, &value_reg)?;
+                        let (key_box, _) = emit_with_key(ctx, property);
+                        ctx.block().call(
+                            DOUBLE,
+                            "js_throw_type_error_const_assignment",
+                            &[(DOUBLE, &key_box)],
+                        )
+                    }
                     WithSetFallback::Ignore => value_reg.clone(),
                 };
                 let miss_after = ctx.block().label.clone();
@@ -480,35 +561,34 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 });
             }
             let v = lower_expr(ctx, e)?;
-            if let Some((submod_key, exported_name)) = ctx.import_function_node_submodule.get(ty) {
-                if submod_key == "diagnostics_channel"
-                    && matches!(exported_name.as_str(), "Channel" | "BoundedChannel")
-                {
-                    let install_sym = crate::nm_install::nm_submod_install_symbol(submod_key);
-                    let submod_label = emit_string_literal_global(ctx, submod_key);
-                    let name_label = emit_string_literal_global(ctx, exported_name);
-                    let submod_len = submod_key.len();
-                    let name_len = exported_name.len();
-                    let blk = ctx.block();
-                    if let Some(s) = install_sym {
-                        blk.call_void(s, &[]);
-                    }
-                    let ty_v = blk.call(
-                        DOUBLE,
-                        "js_node_submodule_export_as_function",
-                        &[
-                            (PTR, &submod_label),
-                            (I32, &submod_len.to_string()),
-                            (PTR, &name_label),
-                            (I32, &name_len.to_string()),
-                        ],
-                    );
-                    return Ok(blk.call(
-                        DOUBLE,
-                        "js_instanceof_dynamic",
-                        &[(DOUBLE, &v), (DOUBLE, &ty_v)],
-                    ));
+            if let Some((submod_key, exported_name)) = ctx.import_function_node_submodule.get(ty)
+                && submod_key == "diagnostics_channel"
+                && matches!(exported_name.as_str(), "Channel" | "BoundedChannel")
+            {
+                let install_sym = crate::nm_install::nm_submod_install_symbol(submod_key);
+                let submod_label = emit_string_literal_global(ctx, submod_key);
+                let name_label = emit_string_literal_global(ctx, exported_name);
+                let submod_len = submod_key.len();
+                let name_len = exported_name.len();
+                let blk = ctx.block();
+                if let Some(s) = install_sym {
+                    blk.call_void(s, &[]);
                 }
+                let ty_v = blk.call(
+                    DOUBLE,
+                    "js_node_submodule_export_as_function",
+                    &[
+                        (PTR, &submod_label),
+                        (I32, &submod_len.to_string()),
+                        (PTR, &name_label),
+                        (I32, &name_len.to_string()),
+                    ],
+                );
+                return Ok(blk.call(
+                    DOUBLE,
+                    "js_instanceof_dynamic",
+                    &[(DOUBLE, &v), (DOUBLE, &ty_v)],
+                ));
             }
             // A known non-constructor built-in namespace RHS (`Math`, `JSON`,
             // `Reflect`, `Atomics`) has no [[Call]]/[[Construct]], so
@@ -773,10 +853,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     // doesn't have. Strip the namespace prefix and
                     // re-lookup by the bare class name when the prefix
                     // matches a known namespace import.
-                    if let Some((ns, cls)) = ty.split_once('.') {
-                        if ctx.namespace_imports.contains(ns) {
-                            return ctx.class_ids.get(cls).copied().unwrap_or(0);
-                        }
+                    if let Some((ns, cls)) = ty.split_once('.')
+                        && ctx.namespace_imports.contains(ns)
+                    {
+                        return ctx.class_ids.get(cls).copied().unwrap_or(0);
                     }
                     0
                 }),
@@ -869,9 +949,8 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     Ok(blk.bitcast_i64_to_double(crate::nanbox::TAG_TRUE_I64))
                 }
                 Expr::EnvGetDynamic(name_expr) => {
-                    let key_box = lower_expr(ctx, name_expr)?;
+                    let key_handle = super::helpers::env_key_handle(ctx, name_expr)?;
                     let blk = ctx.block();
-                    let key_handle = unbox_str_handle(blk, &key_box);
                     blk.call_void("js_removeenv", &[(I64, &key_handle)]);
                     Ok(blk.bitcast_i64_to_double(crate::nanbox::TAG_TRUE_I64))
                 }
@@ -950,8 +1029,9 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     Ok(blk.call(DOUBLE, "js_delete_result", &[(I32, &i32_v), (I32, strict)]))
                 }
                 Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. }
-                    if is_string_expr(ctx, index) =>
+                    if reads_as_string(ctx, index) =>
                 {
+                    let claimed_key = is_claimed_string_key(ctx, index);
                     // #7615 slice 2: the receiver is live across the key's
                     // lowering, and the key is unboxed to a raw `StringHeader*`
                     // below it — slice 1b's `BufferSlice` shape.
@@ -966,17 +1046,14 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                             "js_require_object_coercible",
                             &[(DOUBLE, &obj_box)],
                         );
+                        super::builtin_write_guard::check(ctx, index, &obj_box, &key_box, None);
                         let strict = if ctx.is_strict_fn { "1" } else { "0" };
+                        let i32_v = if claimed_key {
+                            delete_claimed_string_key(ctx, &obj_box, &key_box)
+                        } else {
+                            delete_string_key(ctx, &obj_box, &key_box)
+                        };
                         let blk = ctx.block();
-                        // SSO-safe key unbox — `js_object_delete_field`
-                        // dereferences the key as `*StringHeader`. #214 class.
-                        let key_handle = unbox_str_handle(blk, &key_box);
-                        // Raw receiver: primitive `delete prim[k]` no-ops to `true`.
-                        let i32_v = blk.call(
-                            I32,
-                            "js_object_delete_field_value",
-                            &[(DOUBLE, &obj_box), (I64, &key_handle)],
-                        );
                         Ok(blk.call(DOUBLE, "js_delete_result", &[(I32, &i32_v), (I32, strict)]))
                     })
                 }
@@ -992,6 +1069,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                             "js_require_object_coercible",
                             &[(DOUBLE, &obj_box)],
                         );
+                        super::builtin_write_guard::check(ctx, index, &obj_box, &idx_box, None);
                         let strict = if ctx.is_strict_fn { "1" } else { "0" };
                         let blk = ctx.block();
                         // Raw receiver: primitive `delete prim[expr]` no-ops to `true`.
@@ -1016,11 +1094,16 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         // Evaluate every sub-expression in order, return the last.
         Expr::Sequence(exprs) => {
             let mut last = double_literal(0.0);
+            let mut this_runs = super::layout_read::this_run::List::default();
             for (i, e) in exprs.iter().enumerate() {
-                // Every operand but the last is evaluated for its effect only
-                // (`FnCtx::discard_this_expr`).
-                ctx.discard_this_expr = i + 1 < exprs.len();
-                last = lower_expr(ctx, e)?;
+                this_runs.before(ctx, i);
+                last = super::layout_read::this_run::step(ctx, Some(e), |ctx| {
+                    // Every operand but the last is evaluated for its effect only
+                    // (`FnCtx::discard_this_expr`); the last is the list's value.
+                    ctx.discard_this_expr = value_discarded || i + 1 < exprs.len();
+                    lower_expr(ctx, e)
+                })?;
+                this_runs.after(ctx, i);
             }
             Ok(last)
         }
@@ -1109,7 +1192,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         Expr::TemplateRaw(obj) => {
             let obj_box = lower_expr(ctx, obj)?;
             let blk = ctx.block();
-            let obj_handle = unbox_to_i64(blk, &obj_box);
+            let obj_handle = unbox_cell_or_zero(blk, &obj_box);
             let raw_handle = blk.call(I64, "js_template_raw", &[(I64, &obj_handle)]);
             // If the side-table missed (raw_handle == 0), return undefined;
             // otherwise NaN-box as a pointer.
@@ -1452,7 +1535,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     None => (v.clone(), "0"),
                 };
                 let blk = ctx.block();
-                let arr_handle = unbox_to_i64(blk, &vals[0]);
+                let arr_handle = unbox_cell_or_zero(blk, &vals[0]);
                 // Use `js_array_includes_jsvalue` which does deep-value
                 // equality (string content, not pointer identity). The
                 // `*_f64` variant compares raw f64 bits which fails for
@@ -1519,7 +1602,6 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 let out_slot = ctx.func.alloca_entry(I64);
                 let blk = ctx.block();
                 blk.store(I64, "0", &out_slot);
-                let arr_handle = unbox_to_i64(blk, &arr_box);
                 // The runtime converts both operands (clamped: `fptosi` of an
                 // infinite index is poison, test262 splice/S15.4.4.12_A2.1_T3),
                 // with the array, the count and the items rooted.
@@ -1528,28 +1610,32 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 // when there are none).
                 let (items_ptr, items_count_str) = lower_js_args_array(ctx, &item_vals);
 
-                // Note: js_array_splice's return value is the DELETED
-                // array; the modified-in-place arr is written to *out_arr.
-                let deleted_handle = ctx.block().call(
-                    I64,
-                    "js_array_splice_values",
-                    &[
-                        (I64, &arr_handle),
-                        (DOUBLE, &start_d),
-                        (DOUBLE, &count_d),
-                        (PTR, &items_ptr),
-                        (I32, &items_count_str),
-                        (PTR, &out_slot),
-                    ],
-                );
-                // Read the modified array from the out slot and write it
-                // back to the source local.
-                let modified_handle = ctx.block().load(I64, &out_slot);
-                let modified_box = nanbox_pointer_inline(ctx.block(), &modified_handle);
-                crate::lower_array_method::emit_grow_mutator_writeback(
+                // The call returns the DELETED elements and reports the array's
+                // head in *out_arr. An operand or its `valueOf` may have
+                // assigned the variable, so the head goes back to it only
+                // while it still holds the array the call worked on.
+                let mut deleted_handle = String::new();
+                crate::lower_array_method::emit_mutator_with_writeback(
                     ctx,
-                    *array_id,
-                    &modified_box,
+                    &array_get,
+                    &arr_box,
+                    |ctx| {
+                        let blk = ctx.block();
+                        deleted_handle = blk.call(
+                            I64,
+                            "js_array_splice_values",
+                            &[
+                                (DOUBLE, &arr_box),
+                                (DOUBLE, &start_d),
+                                (DOUBLE, &count_d),
+                                (PTR, &items_ptr),
+                                (I32, &items_count_str),
+                                (PTR, &out_slot),
+                            ],
+                        );
+                        let modified_handle = blk.load(I64, &out_slot);
+                        nanbox_pointer_inline(blk, &modified_handle)
+                    },
                 )?;
                 // Return the deleted array (NaN-boxed) as the splice
                 // expression's value.
@@ -1674,6 +1760,8 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // the heap), so it also fixes the #214 SIGSEGV that a bare
             // `unbox_to_i64` of an SSO short-string caused.
             let s_handle = blk.call(I64, "js_json_text_to_string", &[(DOUBLE, &s_box)]);
+            crate::stmt::walk_end::collects_first(ctx);
+            let blk = ctx.block();
             let result_i64 = blk.call(I64, "js_json_parse", &[(I64, &s_handle)]);
             Ok(blk.bitcast_i64_to_double(&result_i64))
         }
@@ -1712,9 +1800,8 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     // Emit a per-call-site rodata constant. The IR
                     // byte-escape format matches what
                     // `add_named_string_constant` produces elsewhere.
-                    let idx = ctx.ic_site_counter;
-                    ctx.ic_site_counter += 1;
-                    let gname = format!("perry_typed_parse_keys_{}", idx);
+                    let idx = ctx.next_site();
+                    let gname = ctx.site_global("perry_typed_parse_keys_", idx);
                     let bytes_len = packed_bytes.len();
                     let mut lit = String::with_capacity(bytes_len + 8);
                     lit.push('c');
@@ -1741,7 +1828,8 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     blk.emit_raw(format!("{} = ptrtoint ptr @{} to i64", ptr_reg, gname));
                     let len_lit = format!("{}", bytes_len);
                     let fc_lit = format!("{}", field_count);
-                    blk.call(
+                    crate::stmt::walk_end::collects_first(ctx);
+                    ctx.block().call(
                         I64,
                         "js_json_parse_typed_array",
                         &[
@@ -1754,7 +1842,8 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 }
                 _ => {
                     // Fall through to generic parse for unhandled shapes.
-                    blk.call(I64, "js_json_parse", &[(I64, &s_handle)])
+                    crate::stmt::walk_end::collects_first(ctx);
+                    ctx.block().call(I64, "js_json_parse", &[(I64, &s_handle)])
                 }
             };
             let blk = ctx.block();

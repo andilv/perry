@@ -7,11 +7,12 @@
 //! `js_new_function_construct`.
 
 use crate::object::class_image::{ConstructorFlagTable, ConstructorTable, ImageTable};
+use crate::object::class_registry::dispatch::MethodParams;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-use super::class_registry::call_vtable_method;
 use super::ObjectHeader;
+use super::class_registry::call_vtable_method;
 
 mod entry;
 use entry::{call_class_object_captured_entry, call_class_object_constructor_entry};
@@ -39,7 +40,42 @@ pub extern "C" fn js_class_object_refresh_capture_values(
     if object.is_null() {
         return;
     }
+    // The capture list is no property of the program: `Object.freeze(C)` does
+    // not fix it. A frozen class object keeps its array and takes the values.
+    let frozen = unsafe {
+        crate::value::addr_class::try_read_gc_header(object as usize)
+            .is_some_and(|header| header._reserved & crate::gc::OBJ_FLAG_FROZEN != 0)
+    };
+    if frozen {
+        if let (Some(held), Some(current)) = (capture_array(class_value), array_of(captures)) {
+            let len =
+                crate::array::js_array_length(held).min(crate::array::js_array_length(current));
+            for index in 0..len {
+                let value = crate::array::js_array_get_f64(current, index);
+                crate::array::js_array_set_f64(held, index, value);
+            }
+        }
+        return;
+    }
     super::js_object_set_field_by_name(object, key as *const crate::StringHeader, captures);
+}
+
+fn array_of(value: f64) -> Option<*mut crate::array::ArrayHeader> {
+    let value = crate::value::JSValue::from_bits(value.to_bits());
+    if !value.is_pointer() {
+        return None;
+    }
+    let array = value.as_pointer::<crate::array::ArrayHeader>();
+    (!array.is_null()).then_some(array as *mut crate::array::ArrayHeader)
+}
+
+/// The capture list a class object carries.
+fn capture_array(class_value: f64) -> Option<*mut crate::array::ArrayHeader> {
+    array_of(super::js_object_get_own_field_or_undef(
+        class_value,
+        b"__perry_ctor_caps".as_ptr(),
+        17,
+    ))
 }
 
 /// Read a static method capture from the actual receiver when it is a fresh
@@ -78,14 +114,19 @@ pub extern "C" fn js_class_capture_value_for_receiver(
     // it, and when none is reachable use the declaration snapshot -- never
     // another class's array.
     let candidates = [
-        super::field_get_set::current_private_lexical_brand_value(class_id),
-        super::static_private_owner_current(),
+        super::field_get_set::running_evaluation_value(class_id, receiver),
+        super::static_private_owner_for(receiver, class_id),
         Some(receiver),
     ];
     for candidate in candidates.into_iter().flatten() {
         if let Some(owner) = capture_owner_for_template(candidate, class_id) {
-            return class_object_capture_slot(owner, index)
-                .unwrap_or_else(|| js_class_capture_value(class_id, index));
+            // The first evaluation is no class object: its captures are the
+            // declaration snapshot.
+            return (owner.to_bits() == candidate.to_bits()
+                || super::class_registry::is_class_object_value(owner))
+            .then(|| class_object_capture_slot(owner, index))
+            .flatten()
+            .unwrap_or_else(|| js_class_capture_value(class_id, index));
         }
     }
     js_class_capture_value(class_id, index)
@@ -95,18 +136,20 @@ pub extern "C" fn js_class_capture_value_for_receiver(
 /// a declaration ClassRef) is, or inherits from. Each hop prefers the
 /// per-evaluation pinned parent and falls back to the template-keyed dynamic
 /// heritage, the same order `instanceof`'s `class_chain_reaches_dynamic` walks.
-/// A ClassRef of `class_id` itself answers `None`: a declaration's captures
-/// live in its decl-site snapshot, not on an object.
+/// A ClassRef of `class_id` as `start` answers `None`: a declaration's captures
+/// live in its decl-site snapshot, not on an object. As an ancestor it is the
+/// evaluation the heritage names when it is the declaration's first one; `None`
+/// would let the caller go on to a parent of another evaluation.
 pub(crate) fn capture_owner_for_template(start: f64, class_id: u32) -> Option<f64> {
     let mut current = start;
-    for _ in 0..64 {
+    for hop in 0..64 {
         let cid = if super::class_registry::is_class_object_value(current) {
             let object =
                 crate::value::JSValue::from_bits(current.to_bits()).as_pointer::<ObjectHeader>();
             if object.is_null() {
                 return None;
             }
-            let cid = super::js_object_get_class_id(object);
+            let cid = crate::object::object_member_class_id(object);
             if cid == class_id {
                 return Some(current);
             }
@@ -118,7 +161,8 @@ pub(crate) fn capture_owner_for_template(start: f64, class_id: u32) -> Option<f6
         } else {
             let cid = super::class_ref_id(current)?;
             if cid == class_id {
-                return None;
+                return (hop > 0 && super::class_value::class_value_is_first_evaluation(cid))
+                    .then(|| super::class_value::class_value(cid));
             }
             cid
         };
@@ -139,17 +183,28 @@ pub(crate) fn capture_owner_for_template(start: f64, class_id: u32) -> Option<f6
 /// (`capture_owner_for_template` only answers with one), so this does not
 /// repeat that registry check on the static-method prologue's hot path.
 fn class_object_capture_slot(class_value: f64, index: u32) -> Option<f64> {
-    let caps_value =
-        super::js_object_get_own_field_or_undef(class_value, b"__perry_ctor_caps".as_ptr(), 17);
-    let caps = crate::value::JSValue::from_bits(caps_value.to_bits());
-    if !caps.is_pointer() {
-        return None;
-    }
-    let array = caps.as_pointer::<crate::array::ArrayHeader>();
-    if array.is_null() || index >= crate::array::js_array_length(array) {
+    let array = capture_array(class_value)?;
+    if index >= crate::array::js_array_length(array) {
         return None;
     }
     Some(crate::array::js_array_get_f64(array, index))
+}
+
+pub(crate) fn class_object_capture_count(class_value: f64) -> u32 {
+    capture_array(class_value).map_or(0, |array| crate::array::js_array_length(array))
+}
+
+pub(crate) fn class_capture_count(class_id: u32) -> u32 {
+    CLASS_CAPTURE_VALUES.with(|m| m.borrow().get(&class_id).map_or(0, |v| v.len() as u32))
+}
+
+/// Capture `index` of the evaluation of `class_id` that `evaluation` names: a
+/// class object, or the class's own value for the first one.
+pub(crate) fn evaluation_capture_value(evaluation: f64, class_id: u32, index: u32) -> f64 {
+    super::class_registry::is_class_object_value(evaluation)
+        .then(|| class_object_capture_slot(evaluation, index))
+        .flatten()
+        .unwrap_or_else(|| js_class_capture_value(class_id, index))
 }
 
 /// #1787: per-template constructor function pointers, keyed by the
@@ -185,7 +240,7 @@ pub static CLASS_CONSTRUCTORS: ImageTable<RwLock<Option<ConstructorTable>>> =
 /// (extends-expr refs join the capture union): the subtraction ate user args
 /// (`new WrappedLogged("alpha")` bound the mixin ctor's `seed` to undefined).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_register_class_constructor(
+pub(crate) unsafe extern "C" fn js_register_class_constructor(
     class_id: i64,
     func_ptr: i64,
     param_count: i64,
@@ -294,7 +349,7 @@ unsafe fn constructor_user_arg_slots(
     user_params: usize,
     args_ptr: *const f64,
     args_len: usize,
-) -> Vec<f64> {
+) -> crate::gc::HeldValues {
     let undef = f64::from_bits(crate::value::TAG_UNDEFINED);
     let arg = |i: usize| {
         if !args_ptr.is_null() && i < args_len {
@@ -315,7 +370,7 @@ unsafe fn constructor_user_arg_slots(
     };
 
     let scope = crate::gc::RuntimeHandleScope::new();
-    let supplied: Vec<f64> = (0..args_len).map(arg).collect();
+    let supplied: crate::gc::HeldValues = (0..args_len).map(arg).collect();
     let supplied_handles = scope.root_nanbox_f64_slice(&supplied);
     let user_rest = has_rest.then(|| {
         let refreshed =
@@ -329,7 +384,7 @@ unsafe fn constructor_user_arg_slots(
         scope.root_nanbox_f64(crate::closure::build_rest_array(&refreshed, true))
     });
 
-    let mut slots = Vec::with_capacity(user_params);
+    let mut slots = crate::gc::HeldValues::with_capacity(user_params);
     for i in 0..fixed {
         slots.push(
             supplied_handles
@@ -416,7 +471,60 @@ pub(crate) fn forget_class_capture_values_in_range(begin: u32, end: u32) -> usiz
 
 /// The decl-site capture snapshot for `class_id`, if one was registered.
 fn class_capture_values(class_id: u32) -> Option<Vec<u64>> {
+    let values = class_capture_words(class_id)?;
+    for bits in &values {
+        crate::thread::refuse_other_agent_capture(f64::from_bits(*bits));
+    }
+    Some(values)
+}
+
+/// Whether the own constructor of `class_id` takes its arguments one by one,
+/// with no array built for a rest parameter or `arguments`, and is not the
+/// implicit derived one.
+pub(crate) fn constructor_takes_plain_arguments(class_id: u32) -> bool {
+    lookup_class_constructor_flags(class_id).2.is_none()
+        && super::class_registry::declarations::class_declaration(class_id).is_none_or(|d| {
+            d.flags & super::class_registry::declarations::CLASS_DECL_DEFAULT_DERIVED == 0
+        })
+}
+
+/// Fill `slots` from the capture snapshot of `class_id`, `undefined` past its
+/// end.
+pub(crate) fn copy_class_captures(class_id: u32, slots: &mut [f64]) {
+    let foreign = CLASS_CAPTURE_VALUES.with(|m| {
+        let m = m.borrow();
+        let values = m.get(&class_id).map_or(&[][..], |v| v.as_slice());
+        for (i, slot) in slots.iter_mut().enumerate() {
+            *slot = f64::from_bits(
+                values
+                    .get(i)
+                    .copied()
+                    .unwrap_or(crate::value::TAG_UNDEFINED),
+            );
+        }
+        values.contains(&crate::codegen_abi::TAG_OTHER_AGENT)
+    });
+    if foreign {
+        // Throws, with the snapshot no longer borrowed.
+        crate::thread::refuse_other_agent_capture(f64::from_bits(
+            crate::codegen_abi::TAG_OTHER_AGENT,
+        ));
+    }
+}
+
+/// The same with the words a perry/thread worker may not read.
+pub(crate) fn class_capture_words(class_id: u32) -> Option<Vec<u64>> {
     CLASS_CAPTURE_VALUES.with(|m| m.borrow().get(&class_id).cloned())
+}
+
+/// Append slot `index` to the snapshot a perry/thread worker starts with.
+pub(crate) fn set_class_capture_value(class_id: u32, index: usize, bits: u64) {
+    CLASS_CAPTURE_VALUES.with(|m| {
+        let mut m = m.borrow_mut();
+        let values = m.entry(class_id).or_default();
+        values.truncate(index);
+        values.push(bits);
+    });
 }
 
 /// Codegen FFI: read one slot of a class's decl-site capture snapshot —
@@ -424,13 +532,14 @@ fn class_capture_values(class_id: u32) -> Option<Vec<u64>> {
 /// `__perry_cap_*` fields). Absent snapshot/slot reads `undefined`.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_class_capture_value(class_id: u32, index: u32) -> f64 {
-    CLASS_CAPTURE_VALUES.with(|m| {
+    let value = CLASS_CAPTURE_VALUES.with(|m| {
         m.borrow()
             .get(&class_id)
             .and_then(|v| v.get(index as usize).copied())
             .map(f64::from_bits)
             .unwrap_or(f64::from_bits(crate::value::TAG_UNDEFINED))
-    })
+    });
+    crate::thread::refuse_other_agent_capture(value)
 }
 
 /// #5437: read one slot of a class's decl-site capture snapshot, falling back
@@ -450,7 +559,7 @@ pub extern "C" fn js_class_capture_value(class_id: u32, index: u32) -> f64 {
 /// the snapshot-less case.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_class_capture_value_or(class_id: u32, index: u32, fallback: f64) -> f64 {
-    CLASS_CAPTURE_VALUES.with(|m| {
+    let value = CLASS_CAPTURE_VALUES.with(|m| {
         match m.borrow().get(&class_id) {
             // A snapshot exists for this class. The recorded slot is
             // authoritative WHEN IT HOLDS A REAL VALUE (W6: the bundle's
@@ -525,7 +634,8 @@ pub extern "C" fn js_class_capture_value_or(class_id: u32, index: u32, fallback:
                 }
             }
         }
-    })
+    });
+    crate::thread::refuse_other_agent_capture(value)
 }
 
 /// #5437 (cross-module member-`new`, param-first): inverse of
@@ -558,13 +668,14 @@ pub extern "C" fn js_param_or_class_capture_value(param: f64, class_id: u32, ind
     // param is `undefined` (cross-module construct dropped the cap arg):
     // recover from the decl-site snapshot when one is registered for this
     // class; otherwise stay `undefined`.
-    CLASS_CAPTURE_VALUES.with(|m| {
+    let value = CLASS_CAPTURE_VALUES.with(|m| {
         m.borrow()
             .get(&class_id)
             .and_then(|v| v.get(index as usize).copied())
             .map(f64::from_bits)
             .unwrap_or(param)
-    })
+    });
+    crate::thread::refuse_other_agent_capture(value)
 }
 
 /// A legitimate JSValue is either NaN-boxed (top 16 bits ≥ 0x7FF9 — the boxed
@@ -603,6 +714,7 @@ static KEEP_JS_PARAM_OR_CLASS_CAPTURE_VALUE: extern "C" fn(f64, u32, u32) -> f64
 /// `args_array` (dynamic count; the inline-super path needs a static arg
 /// list). The ancestor's trailing `__perry_cap_*` params are filled from
 /// its decl-site snapshot, mirroring `replay_registered_class_constructor`.
+/// Returns what that constructor returned: an object replaces `this`.
 ///
 /// # Safety
 /// `this_value`/`args_array` must be valid NaN-boxed heap pointers.
@@ -635,31 +747,33 @@ pub unsafe extern "C-unwind" fn js_super_construct_apply(
         } else {
             crate::array::js_array_length(arr)
         } as usize;
-        let args: Vec<f64> = (0..n)
+        let args: crate::gc::HeldValues = (0..n)
             .map(|i| crate::array::js_array_get_f64(arr, i as u32))
             .collect();
         if crate::object::class_registry::is_class_object_value(parent_value) {
             let parent_ptr = crate::value::JSValue::from_bits(parent_value.to_bits())
                 .as_pointer::<ObjectHeader>();
             if !parent_ptr.is_null() {
-                let parent_cid = super::js_object_get_class_id(parent_ptr);
+                let parent_cid = crate::object::object_member_class_id(parent_ptr);
                 if parent_cid != 0 {
-                    let _ = replay_class_object_super_constructor(
+                    return replay_class_object_super_constructor(
                         parent_value,
                         parent_cid,
                         this_raw as *mut ObjectHeader,
                         args.as_ptr(),
                         args.len(),
                     );
-                    return undef;
                 }
             }
         }
         let parent_cid = crate::object::class_registry::dynamic_value_class_id(parent_value);
         if parent_cid != 0 {
-            let _ =
-                run_class_constructor_on_this_flat(parent_cid, this_raw, args.as_ptr(), args.len());
-            return undef;
+            return run_class_constructor_on_this_flat(
+                parent_cid,
+                this_raw,
+                args.as_ptr(),
+                args.len(),
+            );
         }
     }
     let mut cur = crate::object::get_parent_class_id(child_cid).unwrap_or(0);
@@ -707,7 +821,8 @@ pub unsafe extern "C-unwind" fn js_super_construct_apply(
                 // cleanly — forward all spread args flat and let
                 // `call_vtable_method` pack the trailing synthesized-`arguments`
                 // (from index 0) or user-rest (from the rest position) slot.
-                let mut fa: Vec<f64> = Vec::with_capacity(user_params.max(n));
+                let mut fa: crate::gc::HeldValues =
+                    crate::gc::HeldValues::with_capacity(user_params.max(n));
                 if has_synth || has_rest_flag {
                     for i in 0..n {
                         fa.push(crate::array::js_array_get_f64(arr, i as u32));
@@ -731,7 +846,7 @@ pub unsafe extern "C-unwind" fn js_super_construct_apply(
                 // would swallow) — then append exactly `sig_caps` snapshot
                 // values. Call with synth/rest OFF since we packed the trailing
                 // slot manually.
-                let spread: Vec<f64> = (0..n)
+                let spread: crate::gc::HeldValues = (0..n)
                     .map(|i| crate::array::js_array_get_f64(arr, i as u32))
                     .collect();
                 let mut fa =
@@ -741,7 +856,7 @@ pub unsafe extern "C-unwind" fn js_super_construct_apply(
                 }
                 (fa, false, false)
             };
-            let _ = call_vtable_method(
+            return call_vtable_method(
                 ctor_ptr,
                 this_raw,
                 final_args.as_ptr(),
@@ -750,7 +865,6 @@ pub unsafe extern "C-unwind" fn js_super_construct_apply(
                 call_synth,
                 call_rest,
             );
-            return undef;
         }
         // A spread super call must initialize the same receiver as a direct
         // call. Only the terminal native constructor owns this initialization;
@@ -828,7 +942,7 @@ pub unsafe extern "C-unwind" fn js_super_construct_apply(
             } else {
                 crate::array::js_array_length(arr)
             } as usize;
-            let mut flat: Vec<f64> = Vec::with_capacity(n);
+            let mut flat: crate::gc::HeldValues = crate::gc::HeldValues::with_capacity(n);
             for i in 0..n {
                 flat.push(crate::array::js_array_get_f64(arr, i as u32));
             }
@@ -857,7 +971,7 @@ pub unsafe extern "C-unwind" fn js_super_construct_apply(
             } else {
                 crate::array::js_array_length(arr)
             } as usize;
-            let mut flat: Vec<f64> = Vec::with_capacity(n);
+            let mut flat: crate::gc::HeldValues = crate::gc::HeldValues::with_capacity(n);
             for i in 0..n {
                 flat.push(crate::array::js_array_get_f64(arr, i as u32));
             }
@@ -905,7 +1019,7 @@ pub unsafe extern "C" fn js_super_method_call_dynamic(
     let scope = crate::gc::RuntimeHandleScope::new();
     let receiver = scope.root_nanbox_f64(this_value);
     let args = if args_ptr.is_null() || args_len == 0 {
-        Vec::new()
+        crate::gc::RootedSlice::new()
     } else {
         scope.root_nanbox_f64_slice(std::slice::from_raw_parts(args_ptr, args_len))
     };
@@ -1019,7 +1133,7 @@ pub unsafe extern "C" fn js_super_method_call_key_apply(
     } else {
         crate::array::js_array_length(arr) as usize
     };
-    let mut flat: Vec<f64> = Vec::with_capacity(n);
+    let mut flat: crate::gc::HeldValues = crate::gc::HeldValues::with_capacity(n);
     for i in 0..n {
         flat.push(crate::array::js_array_get_f64(arr, i as u32));
     }
@@ -1137,58 +1251,6 @@ pub(crate) unsafe fn run_class_constructor_on_this_flat(
     undef
 }
 
-/// Append the spread of `value` to `target` (array handle), handling BOTH
-/// real arrays AND array-likes (Perry's `arguments` object is an
-/// ObjectHeader with "0".."n-1" + "length" props — `super(...arguments)`
-/// spreads it). Returns the (possibly reallocated) target handle.
-///
-/// # Safety
-/// `target` must be a valid ArrayHeader pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_array_push_spread_any(
-    target: *mut crate::array::ArrayHeader,
-    value: f64,
-) -> *mut crate::array::ArrayHeader {
-    let jv = crate::value::JSValue::from_bits(value.to_bits());
-    if !jv.is_pointer() && !jv.is_string() {
-        return target;
-    }
-    let raw = (value.to_bits() & crate::value::POINTER_MASK) as *const u8;
-    if raw.is_null() {
-        return target;
-    }
-    // Real array → bulk append.
-    let as_arr = crate::array::clean_arr_ptr(raw as *const crate::array::ArrayHeader);
-    if !as_arr.is_null() {
-        return crate::array::js_array_push_spread_f64(target, as_arr);
-    }
-    // Array-like object (arguments): read `length`, copy indexed props.
-    let obj = raw as *const ObjectHeader;
-    let len_key = crate::string::js_string_from_bytes(b"length".as_ptr(), 6);
-    let len_v = crate::object::js_object_get_field_by_name(obj, len_key);
-    let len_f = f64::from_bits(len_v.bits());
-    if !len_f.is_finite() || len_f < 0.0 {
-        return target;
-    }
-    let n = len_f as u32;
-    let mut cur = target;
-    for i in 0..n {
-        let idx = i.to_string();
-        let key = crate::string::js_string_from_bytes(idx.as_ptr(), idx.len() as u32);
-        let v = crate::object::js_object_get_field_by_name(obj, key);
-        cur = crate::array::js_array_push_f64(cur, f64::from_bits(v.bits()));
-    }
-    cur
-}
-
-/// Keepalive anchor (generated-code-only callee).
-#[cfg(feature = "keepalive-anchors")]
-#[used(compiler)]
-static KEEP_JS_ARRAY_PUSH_SPREAD_ANY: unsafe extern "C" fn(
-    *mut crate::array::ArrayHeader,
-    f64,
-) -> *mut crate::array::ArrayHeader = js_array_push_spread_any;
-
 /// #1787: replay a class expression's constructor on a freshly-allocated
 /// instance. `classobj_value` is the NaN-boxed heap class object the `new`
 /// callee resolved to; `class_cid` is its (template) class_id; `inst` is the
@@ -1246,6 +1308,9 @@ unsafe fn default_error_init_for_implicit_chain(
 /// `Error.prototype.message` (""). Set non-enumerable, matching the built-in
 /// (test262 NativeError/*-message). `name` remains inherited from the
 /// terminating Error-family prototype (#9440).
+///
+/// # Safety
+/// `this_val` and `msg` must be live JavaScript values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_error_subclass_default_init(this_val: f64, msg: f64) {
     let bits = this_val.to_bits();
@@ -1286,7 +1351,7 @@ pub unsafe extern "C" fn js_error_subclass_default_init(this_val: f64, msg: f64)
 /// Default Error forwarding must preserve the options argument even when
 /// message is undefined (effect's YieldableError -> Data.Error chain).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_error_subclass_default_init_with_options(
+pub(crate) unsafe extern "C" fn js_error_subclass_default_init_with_options(
     this_val: f64,
     msg: f64,
     options: f64,
@@ -1323,7 +1388,7 @@ pub(crate) fn pinned_class_object_for_ancestor(start: f64, target_cid: u32) -> O
         if object.is_null() {
             return None;
         }
-        if super::js_object_get_class_id(object) == target_cid {
+        if crate::object::object_member_class_id(object) == target_cid {
             return Some(current);
         }
         current = super::class_registry::class_object_pinned_parent(object)?;
@@ -1343,8 +1408,7 @@ pub(crate) unsafe fn replay_class_object_constructor(
         classobj_value,
         class_cid,
         inst,
-        args_ptr,
-        args_len,
+        ReplayArgs { args_ptr, args_len },
         true,
         None,
         None,
@@ -1362,8 +1426,7 @@ unsafe fn replay_class_object_super_constructor(
         classobj_value,
         class_cid,
         inst,
-        args_ptr,
-        args_len,
+        ReplayArgs { args_ptr, args_len },
         false,
         None,
         None,
@@ -1392,51 +1455,54 @@ pub(crate) unsafe fn construct_class_object_resolved(
     // The construction boundary owns roots for this exact evaluation and
     // receiver, and has installed its heritage pin and private brand. A
     // validated own entry needs no replay setup or duplicate brand lookup.
-    if let Some((ctor_ptr, total_params, 0)) = entry {
-        if lookup_class_constructor_flags(class_cid) == (false, false, None) {
-            return call_class_object_constructor_entry(
-                classobj_value,
-                inst,
-                args_ptr,
-                args_len,
-                ctor_ptr,
-                total_params,
-            );
-        }
+    if let Some((ctor_ptr, total_params, 0)) = entry
+        && lookup_class_constructor_flags(class_cid) == (false, false, None)
+    {
+        return call_class_object_constructor_entry(
+            classobj_value,
+            inst,
+            args_ptr,
+            args_len,
+            ctor_ptr,
+            total_params,
+        );
     }
-    if let (Some(entry), Some(capture_slot)) = (entry, capture_slot) {
-        if lookup_class_constructor_flags(class_cid) == (false, false, None) {
-            if let Some(result) = call_class_object_captured_entry(
-                classobj_value,
-                class_cid,
-                inst,
-                args_ptr,
-                args_len,
-                entry,
-                capture_slot,
-            ) {
-                return result;
-            }
-        }
+    if let (Some(entry), Some(capture_slot)) = (entry, capture_slot)
+        && lookup_class_constructor_flags(class_cid) == (false, false, None)
+        && let Some(result) = call_class_object_captured_entry(
+            classobj_value,
+            class_cid,
+            inst,
+            args_ptr,
+            args_len,
+            entry,
+            capture_slot,
+        )
+    {
+        return result;
     }
     replay_class_object_constructor_impl(
         classobj_value,
         class_cid,
         inst,
-        args_ptr,
-        args_len,
+        ReplayArgs { args_ptr, args_len },
         false,
         entry,
         capture_slot,
     )
 }
 
+/// The argument vector of the construction.
+struct ReplayArgs {
+    args_ptr: *const f64,
+    args_len: usize,
+}
+
 unsafe fn replay_class_object_constructor_impl(
     classobj_value: f64,
     class_cid: u32,
     inst: *mut ObjectHeader,
-    args_ptr: *const f64,
-    args_len: usize,
+    ReplayArgs { args_ptr, args_len }: ReplayArgs,
     pin_constructing_class: bool,
     entry: Option<(usize, u32, u32)>,
     capture_slot: Option<(u32, u32)>,
@@ -1479,6 +1545,20 @@ unsafe fn replay_class_object_constructor_impl(
             );
         }
     });
+    // A `super(...)` into a class without a constructor: its compiled body takes
+    // a fixed number of parameters, so a parent that counts its arguments
+    // (`Array`) would not see how many were passed.
+    if let Some(value) = inst_handle.with_mut_ptr::<ObjectHeader, _>(|inst| {
+        super::default_derived_constructor::try_construct(
+            class_cid,
+            Some(classobj_handle.get_nanbox_f64()),
+            crate::value::js_nanbox_pointer(inst as i64),
+            args_ptr,
+            args_len,
+        )
+    }) {
+        return value;
+    }
     // Spec: a derived class with no own `constructor` gets the implicit
     // `constructor(...args) { super(...args) }` — the nearest ancestor's ctor
     // must run with the same argument list. `lookup_class_constructor` holds
@@ -1531,22 +1611,22 @@ unsafe fn replay_class_object_constructor_impl(
         });
     }
 
-    if ctor_cid == class_cid && lookup_class_constructor_flags(ctor_cid) == (false, false, None) {
-        if let Some(capture_slot) = capture_slot {
-            if let Some(result) = inst_handle.with_mut_ptr::<ObjectHeader, _>(|inst| {
-                call_class_object_captured_entry(
-                    classobj_handle.get_nanbox_f64(),
-                    class_cid,
-                    inst,
-                    args_ptr,
-                    args_len,
-                    (ctor_ptr, total_params, sig_caps),
-                    capture_slot,
-                )
-            }) {
-                return result;
-            }
-        }
+    if ctor_cid == class_cid
+        && lookup_class_constructor_flags(ctor_cid) == (false, false, None)
+        && let Some(capture_slot) = capture_slot
+        && let Some(result) = inst_handle.with_mut_ptr::<ObjectHeader, _>(|inst| {
+            call_class_object_captured_entry(
+                classobj_handle.get_nanbox_f64(),
+                class_cid,
+                inst,
+                args_ptr,
+                args_len,
+                (ctor_ptr, total_params, sig_caps),
+                capture_slot,
+            )
+        })
+    {
+        return result;
     }
 
     // Read the snapshotted captures (an own array, in capture-param order).
@@ -1642,7 +1722,7 @@ unsafe fn replay_class_object_constructor_impl(
     // pinned heritage rather than the template's last-wins stash. `capture_owner`
     // is the class object that owns `ctor_ptr` — the same object whose captured
     // environment fills the trailing cap params — so it is also the object whose
-    // heritage that constructor's `super()` means. The guard pops on unwind.
+    // heritage that constructor's `super()` means.
     let _active_evaluation =
         super::class_registry::push_active_class_evaluation(capture_owner_handle.get_nanbox_f64());
     inst_handle.with_mut_ptr::<ObjectHeader, _>(|inst| {
@@ -1651,11 +1731,13 @@ unsafe fn replay_class_object_constructor_impl(
             inst as i64,
             final_args.as_ptr(),
             final_args.len(),
-            total_params,
-            false,
-            // Capture-forwarding constructor args are materialized positionally
-            // above (including any caps), so no trailing rest re-packing here.
-            false,
+            MethodParams {
+                param_count: total_params,
+                has_synthetic_arguments: false,
+                // Capture-forwarding constructor args are materialized positionally
+                // above (including any caps), so no trailing rest re-packing here.
+                has_rest: false,
+            },
             capture_owner_handle.get_nanbox_f64(),
         )
     })
@@ -1680,6 +1762,15 @@ pub(crate) unsafe fn construct_registered_class_resolved(
         args_len,
     ) {
         return value;
+    }
+    // This constructor is the class value's own: an evaluation of the same
+    // template that constructs it must not answer for its `super`. Without one
+    // there is no guard, so the constructor is a tail call and a throw has one
+    // frame less to walk.
+    if super::class_registry::class_evaluation_is_active() {
+        let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
+        let _hidden = super::class_registry::push_active_class_evaluation(undefined);
+        return construct_registered_class_resolved(class_cid, inst, args_ptr, args_len, entry);
     }
     // Spec: a derived class with no own `constructor` gets the implicit
     // `constructor(...args) { super(...args) }` — the nearest ancestor's ctor
@@ -1768,6 +1859,43 @@ mod construct_entry_tests {
 
     extern "C" fn root_count(_: f64) -> f64 {
         crate::gc::RuntimeHandleScope::active_len_for_tests() as f64
+    }
+
+    extern "C" fn sees_an_evaluation(_: f64) -> f64 {
+        let active =
+            super::super::class_registry::evaluation_heritage::active_class_evaluation_value(
+                0x6f25,
+            );
+        f64::from(u8::from(active.is_some()))
+    }
+
+    /// A later evaluation whose constructor constructs the class of the first
+    /// one does not answer for it.
+    #[test]
+    fn a_class_constructed_by_id_hides_the_evaluation_around_it() {
+        unsafe {
+            let cid = 0x6f25;
+            let code = sees_an_evaluation as *const () as usize;
+            js_register_class_constructor(cid as i64, code as i64, 0, 0);
+            let scope = crate::gc::RuntimeHandleScope::new();
+            let class = scope.root_raw_mut_ptr(crate::object::js_object_alloc(cid, 0));
+            let instance = scope.root_raw_mut_ptr(crate::object::js_object_alloc(cid, 0));
+            class.with_mut_ptr::<ObjectHeader, _>(|p| {
+                crate::object::class_registry::js_object_mark_class(p as i64)
+            });
+            let outer = class
+                .with_mut_ptr::<ObjectHeader, _>(|p| crate::value::js_nanbox_pointer(p as i64));
+            let _outer = super::super::class_registry::push_active_class_evaluation(outer);
+            assert_eq!(
+                sees_an_evaluation(0.0),
+                1.0,
+                "fixture: the outer one is active"
+            );
+            let seen = instance.with_mut_ptr::<ObjectHeader, _>(|p| {
+                construct_registered_class_resolved(cid, p, std::ptr::null(), 0, None)
+            });
+            assert_eq!(seen, 0.0);
+        }
     }
 
     #[test]

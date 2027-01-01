@@ -1,11 +1,11 @@
 //! Minimal node:domain surface on an ordinary native-payload object.
 
-use perry_runtime::array::{js_array_alloc, js_array_length, js_array_push_f64, ArrayHeader};
+use perry_runtime::array::{ArrayHeader, js_array_alloc, js_array_length, js_array_push_f64};
 use perry_runtime::closure::{ClosureHeader, JsThis};
 use perry_runtime::native_payload::{self, NativePayloadFamily, PayloadPrototype};
 use perry_runtime::object::ObjectHeader;
-use perry_runtime::string::{js_string_from_bytes, StringHeader};
-use perry_runtime::value::{js_nanbox_get_pointer, js_nanbox_pointer, JSValue};
+use perry_runtime::string::{StringHeader, js_string_from_bytes};
+use perry_runtime::value::{JSValue, js_nanbox_get_pointer, js_nanbox_pointer};
 use std::cell::{Cell, RefCell};
 
 const TAG_UNDEFINED: u64 = 0x7FFC_0000_0000_0001;
@@ -13,6 +13,11 @@ const TAG_NULL: u64 = 0x7FFC_0000_0000_0002;
 
 #[derive(Default)]
 struct DomainPayload;
+/// No state.
+impl perry_runtime::native_payload::Payload for DomainPayload {
+    const RELEASE: perry_runtime::native_payload::ReleaseKind =
+        perry_runtime::native_payload::ReleaseKind::Leaf;
+}
 
 static DOMAIN_FAMILY: NativePayloadFamily = NativePayloadFamily {
     class_id: perry_runtime::native_class_ids::DOMAIN,
@@ -119,9 +124,9 @@ fn scan_domain_roots_mut(visitor: &mut perry_runtime::gc::RuntimeRootVisitor<'_>
     });
 }
 
-unsafe fn collect_array_args(args: *const ArrayHeader) -> Vec<f64> {
+unsafe fn collect_array_args(args: *const ArrayHeader) -> perry_runtime::gc::HeldValues {
     if args.is_null() {
-        return Vec::new();
+        return perry_runtime::gc::HeldValues::new();
     }
     (0..js_array_length(args))
         .map(|i| perry_runtime::array::js_array_get_f64(args, i))
@@ -160,7 +165,7 @@ fn active_stack_value() -> f64 {
     let values = ACTIVE_DOMAINS.with(|stack| stack.borrow().clone());
     let values = scope.root_nanbox_f64_slice(&values);
     let mut array = scope.root_nanbox_f64(js_nanbox_pointer(perry_runtime::realm_decl! { birth perry_runtime::array::realm_array_alloc(0, perry_runtime::array::ArrayElements::Scalars, false); realm { "node:domain._stack"; "node:domain.default._stack"; } } as i64));
-    for domain in values {
+    for domain in values.iter() {
         let next = js_array_push_f64(
             js_nanbox_get_pointer(array.get_nanbox_f64()) as *mut ArrayHeader,
             domain.get_nanbox_f64(),
@@ -256,31 +261,11 @@ unsafe fn emit_domain_event(domain: f64, event: &str, args: &[f64]) -> bool {
         event.as_ptr(),
         event.len() as u32,
     ) as i64);
-    let mut call_args = Vec::with_capacity(args.len() + 1);
+    let mut call_args = perry_runtime::gc::HeldValues::with_capacity(args.len() + 1);
     call_args.push(event_value);
     call_args.extend(perry_runtime::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(&args));
     perry_runtime::value::js_is_truthy(event_method(domain.get_nanbox_f64(), b"emit", &call_args))
         != 0
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_domain_emit_error(
-    receiver: i64,
-    error: f64,
-    emitter: f64,
-    domain_thrown: bool,
-) -> bool {
-    let scope = perry_runtime::gc::RuntimeHandleScope::new();
-    let domain = scope.root_nanbox_f64(receiver_value(receiver));
-    let error = scope.root_nanbox_f64(error);
-    annotate_error(
-        domain.get_nanbox_f64(),
-        error.get_nanbox_f64(),
-        emitter,
-        undefined(),
-        domain_thrown,
-    );
-    emit_domain_event(domain.get_nanbox_f64(), "error", &[error.get_nanbox_f64()])
 }
 
 unsafe fn call_with_domain(domain: f64, callback: f64, args: &[f64]) -> f64 {
@@ -336,8 +321,11 @@ pub extern "C" fn js_domain_create() -> f64 {
     domain.get_nanbox_f64()
 }
 
+/// # Safety
+/// `receiver` is the unboxed address of a live domain. `callback` is a live value of the
+/// calling agent. `args` is null or a live runtime array.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_domain_run(
+pub(crate) unsafe extern "C" fn js_domain_run(
     receiver: i64,
     callback: f64,
     args: *const ArrayHeader,
@@ -349,8 +337,11 @@ pub unsafe extern "C" fn js_domain_run(
     )
 }
 
+/// # Safety
+/// `receiver` is the unboxed address of a live domain. `callback` is a live value of the
+/// calling agent.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_domain_bind(receiver: i64, callback: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_domain_bind(receiver: i64, callback: f64) -> f64 {
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let domain = scope.root_nanbox_f64(receiver_value(receiver));
     let callback = scope.root_nanbox_f64(callback);
@@ -363,8 +354,11 @@ pub unsafe extern "C" fn js_domain_bind(receiver: i64, callback: f64) -> f64 {
     js_nanbox_pointer(closure as i64)
 }
 
+/// # Safety
+/// `receiver` is the unboxed address of a live domain. `callback` is a live value of the
+/// calling agent.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_domain_intercept(receiver: i64, callback: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_domain_intercept(receiver: i64, callback: f64) -> f64 {
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let domain = scope.root_nanbox_f64(receiver_value(receiver));
     let callback = scope.root_nanbox_f64(callback);
@@ -377,8 +371,11 @@ pub unsafe extern "C" fn js_domain_intercept(receiver: i64, callback: f64) -> f6
     js_nanbox_pointer(closure as i64)
 }
 
+/// # Safety
+/// `receiver` is the unboxed address of a live domain. `member` is a live value of the calling
+/// agent.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_domain_add(receiver: i64, member: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_domain_add(receiver: i64, member: f64) -> f64 {
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let domain = scope.root_nanbox_f64(receiver_value(receiver));
     let member = scope.root_nanbox_f64(member);
@@ -413,31 +410,34 @@ pub unsafe extern "C" fn js_domain_add(receiver: i64, member: f64) -> f64 {
     undefined()
 }
 
+/// # Safety
+/// `receiver` is the unboxed address of a live domain. `member` is a live value of the calling
+/// agent.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_domain_remove(receiver: i64, member: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_domain_remove(receiver: i64, member: f64) -> f64 {
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
     let domain = scope.root_nanbox_f64(receiver_value(receiver));
     let member = scope.root_nanbox_f64(member);
     object_set(member.get_nanbox_f64(), "domain", null());
-    if let Some(mut members) = members_array(domain.get_nanbox_f64()) {
-        if let Some(index) = (0..js_array_length(members)).position(|i| {
+    if let Some(mut members) = members_array(domain.get_nanbox_f64())
+        && let Some(index) = (0..js_array_length(members)).position(|i| {
             perry_runtime::array::js_array_get_f64(members, i).to_bits()
                 == member.get_nanbox_f64().to_bits()
-        }) {
-            let _ = perry_runtime::array::js_array_splice(
-                members,
-                index as i32,
-                1,
-                std::ptr::null(),
-                0,
-                &mut members,
-            );
-            object_set(
-                domain.get_nanbox_f64(),
-                "members",
-                js_nanbox_pointer(members as i64),
-            );
-        }
+        })
+    {
+        let _ = perry_runtime::array::js_array_splice(
+            members,
+            index as i32,
+            1,
+            std::ptr::null(),
+            0,
+            &mut members,
+        );
+        object_set(
+            domain.get_nanbox_f64(),
+            "members",
+            js_nanbox_pointer(members as i64),
+        );
     }
     undefined()
 }
@@ -614,8 +614,11 @@ extern "C" fn domain_intercept_thunk(_c: *const ClosureHeader, this: JsThis, cb:
     unsafe { js_domain_intercept(receiver_raw(this), cb) }
 }
 
+/// # Safety
+/// `method_ptr` points at `method_len` readable bytes. `args` points at `args_len` live
+/// values.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_domain_native_dispatch(
+pub(crate) unsafe extern "C" fn js_domain_native_dispatch(
     method_ptr: *const u8,
     method_len: usize,
     args: *const f64,

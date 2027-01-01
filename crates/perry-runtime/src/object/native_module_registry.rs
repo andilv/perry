@@ -4,7 +4,7 @@
 //! exports instead reference their own specialized bodies, so unused exports strip.
 //! NOTHING here names all buckets together (that would re-pin everything).
 use super::native_module_dispatch::{
-    nm_dispatch_assert, nm_dispatch_async_hooks, nm_dispatch_bigint, nm_dispatch_buffer,
+    NmCtx, nm_dispatch_assert, nm_dispatch_async_hooks, nm_dispatch_bigint, nm_dispatch_buffer,
     nm_dispatch_bun, nm_dispatch_bun_ffi, nm_dispatch_child_process, nm_dispatch_cluster,
     nm_dispatch_console, nm_dispatch_crypto, nm_dispatch_dgram, nm_dispatch_dns,
     nm_dispatch_domain, nm_dispatch_events, nm_dispatch_fs, nm_dispatch_http,
@@ -13,15 +13,15 @@ use super::native_module_dispatch::{
     nm_dispatch_querystring, nm_dispatch_readline, nm_dispatch_repl, nm_dispatch_sea,
     nm_dispatch_sqlite, nm_dispatch_stream, nm_dispatch_timers, nm_dispatch_tls, nm_dispatch_tty,
     nm_dispatch_url, nm_dispatch_util, nm_dispatch_v8, nm_dispatch_vm, nm_dispatch_wasi,
-    nm_dispatch_zlib, NmCtx,
+    nm_dispatch_zlib,
 };
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use perry_dispatch::native_module_bucket::{
-    native_module_bucket as nm_module_index, NativeModuleBucket as NmBucket,
+    NativeModuleBucket as NmBucket, native_module_bucket as nm_module_index,
 };
 
-type NmDispatchFn = unsafe fn(&NmCtx, &str, &str) -> f64;
+pub(crate) type NmDispatchFn = unsafe fn(&NmCtx, &str, &str) -> f64;
 
 const NM_BUCKET_COUNT: usize = 41;
 // #6580 merge: inserting BunFfi shifted every later NmBucket up one; keep this array
@@ -208,6 +208,10 @@ pub extern "C" fn js_nm_install_console() {
         nm_dispatch_console as NmDispatchFn as *mut (),
         Ordering::Relaxed,
     );
+    nm_register_const(
+        NmBucket::Console,
+        super::native_module::constants::nm_const_console,
+    );
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn js_nm_install_crypto() {
@@ -278,16 +282,22 @@ pub extern "C" fn js_nm_install_events() {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn js_nm_install_fs() {
+    // The root scanners belong to the calling thread, the rest to the process.
+    crate::fs::register_roots();
+    if nm_attached(NmBucket::Fs) {
+        js_nm_install_stream();
+        return;
+    }
     super::native_module::constant_getters::fs();
     crate::fs::install_roots();
     js_nm_install_stream();
+    NM_DISPATCH_REGISTRY[NmBucket::Fs as usize]
+        .store(nm_dispatch_fs as NmDispatchFn as *mut (), Ordering::Relaxed);
+    nm_register_ctor(NmBucket::Fs, nm_ctor_fs);
     nm_register_attach(
         NmBucket::Fs,
         super::native_module::constructor_shapes::nm_attach_fs,
     );
-    NM_DISPATCH_REGISTRY[NmBucket::Fs as usize]
-        .store(nm_dispatch_fs as NmDispatchFn as *mut (), Ordering::Relaxed);
-    nm_register_ctor(NmBucket::Fs, nm_ctor_fs);
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn js_nm_install_http() {
@@ -494,20 +504,26 @@ pub extern "C" fn js_nm_install_sqlite() {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn js_nm_install_stream() {
+    if nm_attached(NmBucket::Stream) {
+        // A thread older than the first run of `js_nm_install_async_hooks` has
+        // no root scanner for it from `gc_init`.
+        crate::async_hook_slots::register_installed_roots();
+        return;
+    }
     super::native_module::constant_getters::stream();
     js_nm_install_events();
     crate::stream_hooks::install();
     super::native_module::install_nm_ee_ops();
-    nm_register_attach(
-        NmBucket::Stream,
-        super::native_module::constructor_shapes::nm_attach_stream,
-    );
     NM_DISPATCH_REGISTRY[NmBucket::Stream as usize].store(
         nm_dispatch_stream as NmDispatchFn as *mut (),
         Ordering::Relaxed,
     );
     nm_register_ctor(NmBucket::Stream, nm_ctor_stream);
     install_stream_constructor_metadata();
+    nm_register_attach(
+        NmBucket::Stream,
+        super::native_module::constructor_shapes::nm_attach_stream,
+    );
 }
 
 /// Explicit-this construction belongs to each stream constructor, including
@@ -572,6 +588,14 @@ pub extern "C" fn js_nm_install_url() {
         Ordering::Relaxed,
     );
 }
+/// Whether the program has read an export of `node:util` as a value, so the
+/// function objects of its exports can be called.
+pub(crate) fn nm_util_installed() -> bool {
+    !NM_DISPATCH_REGISTRY[NmBucket::Util as usize]
+        .load(Ordering::Relaxed)
+        .is_null()
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn js_nm_install_util() {
     super::native_module::constant_getters::util();
@@ -584,13 +608,14 @@ pub extern "C" fn js_nm_install_util() {
         Ordering::Relaxed,
     );
 }
-pub(crate) fn nm_register_v8_constructor_hooks() {
-    nm_register_ctor(NmBucket::V8, crate::node_v8::serde_constructor);
-    nm_register_attach(NmBucket::V8, crate::node_v8::attach_v8_constructor);
-}
 #[unsafe(no_mangle)]
 pub extern "C" fn js_nm_install_v8() {
-    nm_register_v8_constructor_hooks();
+    nm_register_ctor(NmBucket::V8, crate::node_v8::serde_constructor);
+    nm_register_attach(NmBucket::V8, crate::node_v8::attach_v8_constructor);
+    // `black_box`: the only value the slot ever holds, see
+    // `install_stream_constructor_metadata`.
+    let init = std::hint::black_box(crate::node_v8::serde_subclass_init as NmV8SubclassInitFn);
+    NM_V8_SUBCLASS_INIT.store(init as *mut (), Ordering::Relaxed);
     super::native_module::constant_getters::v8();
     crate::feature_hooks::install_json_engine();
     NM_DISPATCH_REGISTRY[NmBucket::V8 as usize]
@@ -806,6 +831,30 @@ pub(crate) fn nm_stream_subclass_init(method: &str, this: f64, opts: f64) -> boo
     f(method, this, opts)
 }
 
+type NmV8SubclassInitFn = unsafe fn(&str, f64, *const f64, usize) -> bool;
+
+/// The v8 bucket's subclass init (`super(...)` onto `v8.Serializer` and the
+/// other codec classes). Every read of one of those constructors runs
+/// `js_nm_install_v8`, so a program without them links no codec through the
+/// always-linked `super` path.
+static NM_V8_SUBCLASS_INIT: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Give `this` the state of the v8 codec class `name`, constructed with the
+/// `args_len` values at `args`. False when `name` is no codec class.
+pub(crate) unsafe fn nm_v8_subclass_init(
+    name: &str,
+    this: f64,
+    args: *const f64,
+    args_len: usize,
+) -> bool {
+    let p = NM_V8_SUBCLASS_INIT.load(Ordering::Relaxed);
+    if p.is_null() {
+        return false;
+    }
+    let init = std::mem::transmute::<*mut (), NmV8SubclassInitFn>(p);
+    init(name, this, args, args_len)
+}
+
 /// Per-module callable-export "attach" handlers: prototype/statics decoration
 /// for bound module exports (`stream.Readable`'s prototype tower,
 /// `sqlite.DatabaseSync`'s methods, `AsyncLocalStorage.bind`, …). A per-module ladder
@@ -845,7 +894,15 @@ pub(crate) fn nm_attach_lookup(module: &str) -> Option<NmAttachFn> {
 /// Register a bucket's attach fn (runtime-indexed array slot — not
 /// speculatively devirtualizable, same as the ctor registry).
 fn nm_register_attach(b: NmBucket, f: NmAttachFn) {
-    NM_ATTACH_REGISTRY[b as usize].store(f as *mut (), Ordering::Relaxed);
+    NM_ATTACH_REGISTRY[b as usize].store(f as *mut (), Ordering::Release);
+}
+
+/// Did an install that registers `b`'s attach fn last run to its end, on any
+/// thread? What that install stored before is then visible here.
+fn nm_attached(b: NmBucket) -> bool {
+    !NM_ATTACH_REGISTRY[b as usize]
+        .load(Ordering::Acquire)
+        .is_null()
 }
 
 /// Per-module constant/value-export resolvers for `get_native_module_constant`
@@ -886,9 +943,43 @@ fn nm_register_const(b: NmBucket, f: NmConstFn) {
     NM_CONST_REGISTRY[b as usize].store(f as *mut (), Ordering::Relaxed);
 }
 
+/// The legacy aggregate constants module has no method-dispatch bucket.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_nm_install_constants() {
+    super::native_module::constant_getters::constants();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A later setup of `fs` or `stream` stores nothing again, but it still
+    /// registers the root scanners of the thread it runs on. A thread that ran
+    /// `gc_init` before the first setup has none of them. The installs of a
+    /// test build are per thread, so this one stands in for such a thread by
+    /// dropping its scanners after the first setup.
+    #[test]
+    fn a_later_fs_or_stream_setup_registers_the_thread_scanners() {
+        const ASYNC_HOOKS: &str = "async_hooks_mutable_root_scanner";
+        const FS: &str = "crate::fs::scan_fs_handle_roots_mut";
+        std::thread::spawn(|| {
+            js_nm_install_fs();
+            for (setup, scanners) in [
+                (js_nm_install_stream as extern "C" fn(), &[ASYNC_HOOKS][..]),
+                (js_nm_install_fs, &[ASYNC_HOOKS, FS][..]),
+            ] {
+                assert!(nm_attached(NmBucket::Fs) && nm_attached(NmBucket::Stream));
+                crate::gc::drop_mutable_root_scanners_for_test();
+                setup();
+                let names = crate::gc::mutable_root_scanner_names_for_test();
+                for name in scanners {
+                    assert!(names.contains(name), "{name} is missing after the setup");
+                }
+            }
+        })
+        .join()
+        .unwrap();
+    }
 
     /// #6924 acceptance: minting the global `Buffer` constructor value must arm
     /// the buffer dispatch bucket ITSELF. `Buffer` is a global — a program that
@@ -898,7 +989,7 @@ mod tests {
     /// Before the fix nothing armed the bucket on that path, so every such call
     /// silently returned `undefined`.
     ///
-    /// The gap-suite twin (`test_gap_6924_extends_buffer_statics.ts`) covers
+    /// The gap-suite twin (`node-suite/buffer/extends-buffer-statics.ts`) covers
     /// the end-to-end program shape but is tag-gated; this test is the per-PR
     /// gate. Three resets make the assertion non-vacuous (sabotage-verified:
     /// removing the mint's install call turns this red):
@@ -908,8 +999,8 @@ mod tests {
     /// - the `cfg(test)` lazy install-all (RAII-suppressed), else the
     ///   `nm_attach_lookup` the mint performs self-heals the whole registry
     ///   and the test cannot fail.
-    /// The brief null window on the process-global slot is unobservable under
-    /// CI's serial `RUST_TEST_THREADS=1` mode.
+    ///   The brief null window on the process-global slot is unobservable under
+    ///   CI's serial `RUST_TEST_THREADS=1` mode.
     #[test]
     fn buffer_constructor_mint_arms_the_buffer_dispatch_bucket() {
         struct LazyInstallGuard;
@@ -1021,10 +1112,4 @@ mod tests {
              node:test emits no js_nm_install_stream of its own"
         );
     }
-}
-
-/// The legacy aggregate constants module has no method-dispatch bucket.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_nm_install_constants() {
-    super::native_module::constant_getters::constants();
 }

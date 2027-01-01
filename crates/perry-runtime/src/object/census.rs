@@ -1,7 +1,7 @@
 //! `PERRY_GC_CENSUS` reporting for the per-thread object side tables.
 //!
 //! Split out of `object/mod.rs` to keep that file under the 2000-line size
-//! gate (`scripts/check_file_size.sh`). This is the whole of the object
+//! gate (`scripts/check/check_file_size.sh`). This is the whole of the object
 //! module's census surface: it reads `RuntimeState`'s object tables and the
 //! two fixed-size caches and renders them as `gc::census::SideTableRow`s. It
 //! is a reporting leaf — nothing in the object module calls it, and its only
@@ -12,16 +12,16 @@ use super::*;
 /// `PERRY_GC_CENSUS`: per-thread object tables (`RuntimeState`): the fixed
 /// shape and transition caches.
 pub(crate) fn object_tables_census() -> Vec<crate::gc::census::SideTableRow> {
-    let mut rows: Vec<crate::gc::census::SideTableRow> = Vec::new();
-    rows.push((
-        "object.transition_cache(fixed)",
-        TRANSITION_CACHE_SIZE,
-        TRANSITION_CACHE_SIZE * std::mem::size_of::<TransitionEntry>(),
-    ));
-    rows.push((
-        "object.shape_inline_cache(fixed)",
-        SHAPE_INLINE_CACHE_SIZE,
-        SHAPE_INLINE_CACHE_SIZE * std::mem::size_of::<ShapeCacheEntry>(),
-    ));
-    rows
+    vec![
+        (
+            "object.transition_cache(fixed)",
+            TRANSITION_CACHE_SIZE,
+            TRANSITION_CACHE_SIZE * std::mem::size_of::<TransitionEntry>(),
+        ),
+        (
+            "object.shape_inline_cache(fixed)",
+            SHAPE_INLINE_CACHE_SIZE,
+            SHAPE_INLINE_CACHE_SIZE * std::mem::size_of::<ShapeCacheEntry>(),
+        ),
+    ]
 }

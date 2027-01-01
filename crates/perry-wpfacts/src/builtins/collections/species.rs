@@ -1,6 +1,6 @@
 //! SpeciesConstructor and the results a builtin constructs with it.
 
-use super::calls::{cb_call_in, to_prim};
+use super::calls::{cb_run_in, to_prim};
 use super::iteration::WK_PREFIX;
 use crate::builtins::*;
 
@@ -74,9 +74,16 @@ pub(super) fn regexp_species_constructor(m: &mut Model, t: Tok, call: CallId) {
             site: c.site,
             region: m.calls[call as usize].region,
             fwd_of: None,
+            own_to: None,
         },
     );
-    m.cons(sp, Cons::NewProgram { call: mc });
+    m.cons(
+        sp,
+        Cons::NewProgram {
+            call: mc,
+            own: None,
+        },
+    );
     let r = m.reason("regexp a program species constructor made for a RegExp builtin");
     m.cons(
         made,
@@ -135,9 +142,16 @@ pub(super) fn promise_species(m: &mut Model, t: Tok, call: CallId, executor: Tok
             site: c.site,
             region: m.thrown,
             fwd_of: None,
+            own_to: None,
         },
     );
-    m.cons(sp, Cons::NewProgram { call: mc });
+    m.cons(
+        sp,
+        Cons::NewProgram {
+            call: mc,
+            own: None,
+        },
+    );
     sp
 }
 
@@ -167,7 +181,7 @@ pub(in crate::builtins) fn capability_executor(
     m.add_prim(ret, prim::UNDEF);
     m.executors.insert((settled, rejected), tok);
     let thrown = m.thrown;
-    let _ = cb_call_in(
+    cb_run_in(
         m,
         by,
         res,
@@ -176,7 +190,7 @@ pub(in crate::builtins) fn capability_executor(
         ArgList::Complete,
         thrown,
     );
-    let _ = cb_call_in(
+    cb_run_in(
         m,
         by,
         rej,
@@ -225,8 +239,8 @@ fn synthetic_fn(m: &mut Model, name: &str, params: Vec<NodeId>) -> (Tok, FnIdx, 
         forwards_super: false,
         at_most_once: None,
         parent: NO_FN,
-        forwarded: false,
-        ret_param: None,
+        ret_own: Vec::new(),
+        ret_rest: crate::model::NO_NODE,
     });
     (tok, fx, ret)
 }
@@ -276,9 +290,16 @@ pub(super) fn then_finally(
             site: c.site,
             region: m.thrown,
             fwd_of: None,
+            own_to: None,
         },
     );
-    m.cons(sp, Cons::NewProgram { call: mc });
+    m.cons(
+        sp,
+        Cons::NewProgram {
+            call: mc,
+            own: None,
+        },
+    );
     m.edge(made, cres);
     let (vt, _, vret) = synthetic_fn(m, "<finally valueThunk>", vec![]);
     m.edge(v, vret);
@@ -306,6 +327,7 @@ pub(super) fn then_finally(
             site,
             region: m.thrown,
             fwd_of: None,
+            own_to: None,
         },
         move |m, tg, call| {
             m.cons(
@@ -319,8 +341,9 @@ pub(super) fn then_finally(
     );
 }
 /// The result `made` of a call `mc` a builtin makes its array `out` with:
-/// `mc` constructs the program constructors in `ctor` (`Cons::NewProgram`;
-/// `%Array%` is `out` itself), and the builtin defines `out`'s elements on
+/// `mc` constructs the constructors in `ctor` (`Cons::NewProgram`;
+/// `%Array%` is `out` itself, every other value is constructed as `new`
+/// constructs it: rule R-SPECIES-REALM), and the builtin defines `out`'s elements on
 /// what it makes and sets its `length` (ECMA-262 23.1.2.1, 23.1.3.21: the
 /// elements by CreateDataPropertyOrThrow, the length by Set). `made` flows
 /// into the builtin's result `ret`.
@@ -333,7 +356,13 @@ pub(crate) fn construct_into(
     ret: NodeId,
 ) {
     if let Some(mc) = mc {
-        m.cons(ctor, Cons::NewProgram { call: mc });
+        m.cons(
+            ctor,
+            Cons::NewProgram {
+                call: mc,
+                own: Some(BuiltinNs::Array),
+            },
+        );
     }
     let site = m.anon_post_site("elements of an array a program constructor made");
     let elems = m.field_any(out);
@@ -394,6 +423,7 @@ fn species_construct(m: &mut Model, out: Tok, sc: NodeId, call: CallId, args: Op
             site: c.site,
             region: m.calls[call as usize].region,
             fwd_of: None,
+            own_to: None,
         },
     );
     construct_into(m, sc, Some(mc), out, made, c.ret);
@@ -428,11 +458,7 @@ fn species_link(m: &mut Model, tm: TmplId, cn: NodeId) -> bool {
         }
     };
     let node = &m.nodes[cn as usize];
-    let linked = match &node.succ_set {
-        Some(s) => s.contains(&sc),
-        None => node.succ.contains(&sc),
-    };
-    if linked {
+    if node.succ.linked(sc) {
         return made;
     }
     m.edge(cn, sc);
@@ -459,6 +485,12 @@ pub(in crate::builtins) fn species_from(
     call: CallId,
     args: Option<Vec<NodeId>>,
 ) {
+    // ArraySpeciesCreate steps 1-2 (10.4.2.3): a receiver that is no Array
+    // (an `arguments` object, a plain object) gives ArrayCreate; its
+    // `constructor` is never read.
+    if m.no_array(t) {
+        return;
+    }
     let tm = m.tmpl_of(out).expect("site template");
     let cn = match m.species_ctor.get(&t) {
         Some(&n) => n,

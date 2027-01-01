@@ -7,24 +7,32 @@
 //! `promise/{then,microtasks,async_step}.rs` fires them on allocation, callback
 //! entry/exit, and settlement.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex};
 
 use crate::closure::{
-    js_closure_alloc, js_closure_call1, js_closure_call2, js_closure_get_capture_ptr, ClosureHeader,
+    ClosureHeader, js_closure_alloc, js_closure_call1, js_closure_call2, js_closure_get_capture_ptr,
 };
-use crate::object::{js_object_get_field_by_name, ObjectHeader};
+use crate::object::{ObjectHeader, js_object_get_field_by_name};
 use crate::promise::Promise;
-use crate::string::{js_string_from_bytes, StringHeader};
+use crate::registry_latch::RegistryLatch;
+use crate::string::{StringHeader, js_string_from_bytes};
 use crate::value::{JSValue, POINTER_MASK, POINTER_TAG, TAG_MASK, TAG_UNDEFINED};
 
 const TAG_UNDEFINED_F64: f64 = f64::from_bits(TAG_UNDEFINED);
 
-static PROMISE_HOOKS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
-static PROMISE_HOOKS: LazyLock<Mutex<Vec<PromiseHookRecord>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+// Per thread: every Worker is a realm with its own heap, and a promise hook
+// sees the promises of its own realm only. A record holds closures of the
+// thread that installed it; no other thread may call or move them.
+// The latch is process-wide: set by the first hook of any thread, it answers
+// the gate without a thread-local access in a program that has none.
+static ANY_PROMISE_HOOK: RegistryLatch = RegistryLatch::new();
+
+crate::perry_thread_local! {
+    static PROMISE_HOOKS_ACTIVE: Cell<usize> = const { Cell::new(0) };
+    static PROMISE_HOOKS: RefCell<Vec<PromiseHookRecord>> =
+        const { RefCell::new(Vec::new()) };
+}
 
 #[derive(Clone, Copy)]
 struct PromiseHookCallbacks {
@@ -33,9 +41,6 @@ struct PromiseHookCallbacks {
     after: *const ClosureHeader,
     settled: *const ClosureHeader,
 }
-
-unsafe impl Send for PromiseHookCallbacks {}
-unsafe impl Sync for PromiseHookCallbacks {}
 
 impl PromiseHookCallbacks {
     fn empty() -> Self {
@@ -66,7 +71,7 @@ thread_local! {
 
 #[inline]
 pub fn promise_hooks_active() -> bool {
-    PROMISE_HOOKS_ACTIVE.load(Ordering::Relaxed) != 0
+    !ANY_PROMISE_HOOK.is_idle() && PROMISE_HOOKS_ACTIVE.with(Cell::get) != 0
 }
 
 fn promise_value(promise: *mut Promise) -> f64 {
@@ -146,12 +151,28 @@ fn optional_hook(options: f64, property: &[u8], label: &'static str) -> *const C
 }
 
 fn callbacks_from_options(options: f64) -> PromiseHookCallbacks {
-    PromiseHookCallbacks {
-        init: optional_hook(options, b"init", "initHook"),
-        before: optional_hook(options, b"before", "beforeHook"),
-        after: optional_hook(options, b"after", "afterHook"),
-        settled: optional_hook(options, b"settled", "settledHook"),
-    }
+    // Each member can be an accessor.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let options = scope.root_nanbox_f64(options);
+    let member = |property: &[u8], label| {
+        scope.root_raw_const_ptr(optional_hook(options.get_nanbox_f64(), property, label))
+    };
+    let init = member(b"init", "initHook");
+    let before = member(b"before", "beforeHook");
+    let after = member(b"after", "afterHook");
+    let settled = member(b"settled", "settledHook");
+    init.with_const_ptr(|init| {
+        before.with_const_ptr(|before| {
+            after.with_const_ptr(|after| {
+                settled.with_const_ptr(|settled| PromiseHookCallbacks {
+                    init,
+                    before,
+                    after,
+                    settled,
+                })
+            })
+        })
+    })
 }
 
 fn register_stop_trampoline_once() {
@@ -189,68 +210,71 @@ fn make_stop_function(index: usize) -> f64 {
 }
 
 fn install_promise_hook(callbacks: PromiseHookCallbacks) -> f64 {
-    // #11541: the table's only insert, so the thread-exit hook is registered
-    // here rather than named in `arena::thread_exit`'s dispatcher (which
-    // linked it into every binary).
-    static REGISTER: std::sync::Once = std::sync::Once::new();
-    REGISTER.call_once(|| {
-        crate::arena::thread_exit::register_thread_exit_range_hook(
-            release_promise_hooks_in_freed_ranges,
-        );
-    });
-    let mut hooks = PROMISE_HOOKS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let index = hooks.len();
     let enabled = callbacks.has_any();
-    hooks.push(PromiseHookRecord { callbacks, enabled });
+    let index = PROMISE_HOOKS.with(|hooks| {
+        let mut hooks = hooks.borrow_mut();
+        hooks.push(PromiseHookRecord { callbacks, enabled });
+        hooks.len() - 1
+    });
     if enabled {
-        PROMISE_HOOKS_ACTIVE.fetch_add(1, Ordering::Relaxed);
+        ANY_PROMISE_HOOK.arm();
+        PROMISE_HOOKS_ACTIVE.with(|count| count.set(count.get() + 1));
     }
     make_stop_function(index)
 }
 
 fn disable_promise_hook(index: usize) {
-    let mut hooks = PROMISE_HOOKS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(record) = hooks.get_mut(index) else {
-        return;
-    };
-    if record.enabled && record.callbacks.has_any() {
-        PROMISE_HOOKS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
-    }
-    record.enabled = false;
-    record.callbacks = PromiseHookCallbacks::empty();
+    PROMISE_HOOKS.with(|hooks| {
+        let mut hooks = hooks.borrow_mut();
+        let Some(record) = hooks.get_mut(index) else {
+            return;
+        };
+        if record.enabled && record.callbacks.has_any() {
+            PROMISE_HOOKS_ACTIVE.with(|count| count.set(count.get() - 1));
+        }
+        record.enabled = false;
+        record.callbacks = PromiseHookCallbacks::empty();
+    });
 }
 
 fn enabled_callbacks() -> Vec<PromiseHookCallbacks> {
     if !promise_hooks_active() {
         return Vec::new();
     }
-    PROMISE_HOOKS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .iter()
-        .filter(|hook| hook.enabled)
-        .map(|hook| hook.callbacks)
-        .collect()
+    PROMISE_HOOKS.with(|hooks| {
+        hooks
+            .borrow()
+            .iter()
+            .filter(|hook| hook.enabled)
+            .map(|hook| hook.callbacks)
+            .collect()
+    })
 }
 
-fn with_promise_hook_callbacks(mut f: impl FnMut(PromiseHookCallbacks)) {
-    if !promise_hooks_active() {
+/// Call `f` with the `phase` member of every enabled record. The callers sit
+/// inside promise operations: see [`crate::gc::HookWindow`].
+fn with_promise_hook_callbacks(
+    phase: impl Fn(&PromiseHookCallbacks) -> *const ClosureHeader,
+    mut f: impl FnMut(*const ClosureHeader),
+) {
+    if !promise_hooks_active() || IN_PROMISE_HOOK_CALLBACK.with(|guard| guard.replace(true)) {
         return;
     }
-    IN_PROMISE_HOOK_CALLBACK.with(|guard| {
-        if guard.get() {
-            return;
-        }
-        guard.set(true);
-        for callbacks in enabled_callbacks() {
-            f(callbacks);
-        }
-        guard.set(false);
-    });
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let callbacks: crate::gc::RootedSlice<'_> = enabled_callbacks()
+        .iter()
+        .map(&phase)
+        .filter(|callback| !callback.is_null())
+        .map(|callback| scope.root_raw_const_ptr(callback))
+        .collect();
+    crate::gc::HookWindow::run(
+        || {
+            for callback in callbacks.iter() {
+                callback.with_const_ptr(&mut f);
+            }
+        },
+        || IN_PROMISE_HOOK_CALLBACK.with(|guard| guard.set(false)),
+    );
 }
 
 #[unsafe(no_mangle)]
@@ -297,25 +321,24 @@ pub(crate) fn promise_hook_init(promise: *mut Promise, parent: *mut Promise) {
     let scope = crate::gc::RuntimeHandleScope::new();
     let promise_handle = scope.root_raw_mut_ptr(promise);
     let parent_handle = scope.root_raw_mut_ptr(parent);
-    with_promise_hook_callbacks(|callbacks| {
-        if callbacks.init.is_null() {
-            return;
-        }
-        let callback_handle = scope.root_raw_const_ptr(callbacks.init);
-        let promise_arg = promise_value(promise_handle.get_raw_mut_ptr::<Promise>());
-        let parent_ptr = parent_handle.get_raw_mut_ptr::<Promise>();
-        let parent_arg = if parent_ptr.is_null() {
-            TAG_UNDEFINED_F64
-        } else {
-            promise_value(parent_ptr)
-        };
-        js_closure_call2(
-            callback_handle.get_raw_const_ptr(),
-            crate::closure::plain_call_receiver(),
-            promise_arg,
-            parent_arg,
-        );
-    });
+    with_promise_hook_callbacks(
+        |callbacks| callbacks.init,
+        |callback| {
+            let promise_arg = promise_value(promise_handle.get_raw_mut_ptr::<Promise>());
+            let parent_ptr = parent_handle.get_raw_mut_ptr::<Promise>();
+            let parent_arg = if parent_ptr.is_null() {
+                TAG_UNDEFINED_F64
+            } else {
+                promise_value(parent_ptr)
+            };
+            js_closure_call2(
+                callback,
+                crate::closure::plain_call_receiver(),
+                promise_arg,
+                parent_arg,
+            );
+        },
+    );
 }
 
 pub(crate) fn promise_hook_before(promise: *mut Promise) {
@@ -324,17 +347,16 @@ pub(crate) fn promise_hook_before(promise: *mut Promise) {
     }
     let scope = crate::gc::RuntimeHandleScope::new();
     let promise_handle = scope.root_raw_mut_ptr(promise);
-    with_promise_hook_callbacks(|callbacks| {
-        if callbacks.before.is_null() {
-            return;
-        }
-        let callback_handle = scope.root_raw_const_ptr(callbacks.before);
-        js_closure_call1(
-            callback_handle.get_raw_const_ptr(),
-            crate::closure::plain_call_receiver(),
-            promise_value(promise_handle.get_raw_mut_ptr::<Promise>()),
-        );
-    });
+    with_promise_hook_callbacks(
+        |callbacks| callbacks.before,
+        |callback| {
+            js_closure_call1(
+                callback,
+                crate::closure::plain_call_receiver(),
+                promise_value(promise_handle.get_raw_mut_ptr::<Promise>()),
+            );
+        },
+    );
 }
 
 pub(crate) fn promise_hook_after(promise: *mut Promise) {
@@ -343,17 +365,16 @@ pub(crate) fn promise_hook_after(promise: *mut Promise) {
     }
     let scope = crate::gc::RuntimeHandleScope::new();
     let promise_handle = scope.root_raw_mut_ptr(promise);
-    with_promise_hook_callbacks(|callbacks| {
-        if callbacks.after.is_null() {
-            return;
-        }
-        let callback_handle = scope.root_raw_const_ptr(callbacks.after);
-        js_closure_call1(
-            callback_handle.get_raw_const_ptr(),
-            crate::closure::plain_call_receiver(),
-            promise_value(promise_handle.get_raw_mut_ptr::<Promise>()),
-        );
-    });
+    with_promise_hook_callbacks(
+        |callbacks| callbacks.after,
+        |callback| {
+            js_closure_call1(
+                callback,
+                crate::closure::plain_call_receiver(),
+                promise_value(promise_handle.get_raw_mut_ptr::<Promise>()),
+            );
+        },
+    );
 }
 
 pub(crate) fn promise_hook_settled(promise: *mut Promise) {
@@ -362,86 +383,32 @@ pub(crate) fn promise_hook_settled(promise: *mut Promise) {
     }
     let scope = crate::gc::RuntimeHandleScope::new();
     let promise_handle = scope.root_raw_mut_ptr(promise);
-    with_promise_hook_callbacks(|callbacks| {
-        if callbacks.settled.is_null() {
-            return;
-        }
-        let callback_handle = scope.root_raw_const_ptr(callbacks.settled);
-        js_closure_call1(
-            callback_handle.get_raw_const_ptr(),
-            crate::closure::plain_call_receiver(),
-            promise_value(promise_handle.get_raw_mut_ptr::<Promise>()),
-        );
-    });
+    with_promise_hook_callbacks(
+        |callbacks| callbacks.settled,
+        |callback| {
+            js_closure_call1(
+                callback,
+                crate::closure::plain_call_receiver(),
+                promise_value(promise_handle.get_raw_mut_ptr::<Promise>()),
+            );
+        },
+    );
 }
 
 pub fn scan_v8_promise_hook_roots_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
-    let mut hooks = PROMISE_HOOKS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for hook in hooks.iter_mut() {
-        visitor.visit_raw_const_ptr_slot(&mut hook.callbacks.init);
-        visitor.visit_raw_const_ptr_slot(&mut hook.callbacks.before);
-        visitor.visit_raw_const_ptr_slot(&mut hook.callbacks.after);
-        visitor.visit_raw_const_ptr_slot(&mut hook.callbacks.settled);
-    }
-}
-
-/// #11471: disable every `v8.promiseHooks` record holding a callback from an
-/// exiting thread's arena. `PROMISE_HOOKS` is process-global while the hook
-/// can be installed from any thread, so a left-behind record would have every
-/// other thread's promise machinery call a freed (or reused) closure, and the
-/// root scanner visit it. The record stays in place (its stop function
-/// captures its index) and is disabled exactly as `disable_promise_hook` does,
-/// keeping `PROMISE_HOOKS_ACTIVE` consistent.
-pub(crate) fn release_promise_hooks_in_freed_ranges(
-    freed: &crate::arena::thread_exit::FreedRanges,
-) {
-    let mut hooks = PROMISE_HOOKS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for record in hooks.iter_mut() {
-        let callbacks = record.callbacks;
-        let dead = [
-            callbacks.init,
-            callbacks.before,
-            callbacks.after,
-            callbacks.settled,
-        ]
-        .iter()
-        .any(|callback| freed.contains(*callback as usize));
-        if !dead {
-            continue;
+    PROMISE_HOOKS.with(|hooks| {
+        for hook in hooks.borrow_mut().iter_mut() {
+            visitor.visit_raw_const_ptr_slot(&mut hook.callbacks.init);
+            visitor.visit_raw_const_ptr_slot(&mut hook.callbacks.before);
+            visitor.visit_raw_const_ptr_slot(&mut hook.callbacks.after);
+            visitor.visit_raw_const_ptr_slot(&mut hook.callbacks.settled);
         }
-        if record.enabled && callbacks.has_any() {
-            PROMISE_HOOKS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
-        }
-        record.enabled = false;
-        record.callbacks = PromiseHookCallbacks::empty();
-    }
-}
-
-/// #11471 test probe: does any `v8.promiseHooks` record hold `callback`?
-#[doc(hidden)]
-pub fn promise_hook_callback_registered_for_test(callback: usize) -> bool {
-    PROMISE_HOOKS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .iter()
-        .any(|record| {
-            let c = record.callbacks;
-            [c.init, c.before, c.after, c.settled]
-                .iter()
-                .any(|p| *p as usize == callback)
-        })
+    });
 }
 
 #[cfg(test)]
 pub fn reset_for_tests() {
-    PROMISE_HOOKS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clear();
-    PROMISE_HOOKS_ACTIVE.store(0, Ordering::Relaxed);
+    PROMISE_HOOKS.with(|hooks| hooks.borrow_mut().clear());
+    PROMISE_HOOKS_ACTIVE.with(|c| c.set(0));
     IN_PROMISE_HOOK_CALLBACK.with(|c| c.set(false));
 }

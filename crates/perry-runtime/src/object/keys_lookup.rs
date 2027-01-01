@@ -107,11 +107,10 @@ pub(crate) fn key_bytes_hash(name_ptr: *const u8, name_len: usize) -> u64 {
 /// key string every evaluation, so the pointer-keyed read plan in front of those walks never
 /// hits and every access pays the scan (~60 element reads per access).
 ///
-/// Strategy: the shared shape index (`shape_slot_lookup`, content-validated,
-/// built once per shape) answers in O(1) for receivers at or above
-/// `KEYS_INDEX_THRESHOLD`; below it — and as a correctness fallback if the
-/// index declines — a linear scan over the DENSE raw slots
-/// (`keys_array_dense_slots`, no per-element accessor) does the compare.
+/// Strategy: from `KEYS_INDEX_THRESHOLD` keys on, [`key_list_position`]
+/// answers from the list's own index; below it a linear scan over the DENSE
+/// raw slots (`keys_array_dense_slots`, no per-element accessor) does the
+/// compare.
 pub(crate) unsafe fn keys_find_slot_by_bytes(
     view: super::ObjectKeys,
     key_count: u32,
@@ -125,26 +124,10 @@ pub(crate) unsafe fn keys_find_slot_by_bytes(
 
     if key_count >= KEYS_INDEX_THRESHOLD {
         let h = key_bytes_hash(key_bytes.as_ptr(), key_bytes.len());
-        // build=false — consult-only. These call sites run on delete-churn
-        // workloads where every delete drops the index; rebuilding it on the
-        // next access (500 hashes) to use it once DOUBLED delete-heavy time
-        // (1570 -> 3064 ms measured). Appends maintain the index incrementally
-        // (shape_note_append), so stable-shape workloads still hit; churny
-        // ones fall back to the raw dense scan below instead of thrashing.
-        match shapes::shape_slot_lookup_verdict(view, key_bytes, h, key_count, false) {
-            shapes::KeysIndexVerdict::Found(slot) => return Some(slot),
-            // A COMPLETE index (indexed_len == key_count) proves absence:
-            // every present key is indexed, holes index as nothing, and a
-            // stale bucket entry for a tombstoned key fails its content
-            // validation without disproving completeness. Skipping the
-            // backstop here is what makes tombstone-delete churn cheap — the
-            // re-add's find-before-append otherwise linear-scanned up to 2x
-            // the live keys per delete (60.4% of the flag-on
-            // bench_populated_delete profile in one symbol).
-            shapes::KeysIndexVerdict::Absent => return None,
-            shapes::KeysIndexVerdict::Unindexed => {}
-        }
+        return key_list_position(view, key_count, 0, key_bytes, h);
     }
+    #[cfg(test)]
+    note_list_walk(key_count);
     let (slots, slot_len) = keys_array_dense_slots(keys);
     if slots.is_null() {
         return None;
@@ -166,13 +149,53 @@ pub(crate) unsafe fn keys_find_slot_by_bytes(
     // shadowing) case where a name occurs once.
     for i in (0..n).rev() {
         let v = crate::JSValue::from_bits((*slots.add(i)).to_bits());
-        if let Some(stored) = crate::string::js_string_key_bytes(v, &mut sso) {
-            if crate::string::key_bytes_equal(stored, key_bytes) {
-                return Some(i as u32);
-            }
+        if let Some(stored) = crate::string::js_string_key_bytes(v, &mut sso)
+            && crate::string::key_bytes_equal(stored, key_bytes)
+        {
+            return Some(i as u32);
         }
     }
     None
+}
+
+/// The position of `name` among the first `count` keys of a record of the
+/// runtime or of a binding, whose names are all different. The runtime asks
+/// such records for the same few names again and again, so the position it
+/// found last is tried first. It only counts when the key there is `name`
+/// and no private field: a position from another record, or a race with
+/// another thread, costs a search and never gives a wrong answer.
+///
+/// # Safety
+/// As [`keys_find_slot_by_bytes`].
+#[inline]
+pub(crate) unsafe fn record_key_position(
+    keys: super::ObjectKeys,
+    count: u32,
+    name: &[u8],
+    search: impl FnOnce() -> Option<u32>,
+) -> Option<u32> {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static LAST_POSITION: [AtomicU8; 64] = [const { AtomicU8::new(0) }; 64];
+    let at = name.as_ptr() as usize;
+    let last = &LAST_POSITION[(at ^ (at >> 6)) % LAST_POSITION.len()];
+    let i = last.load(Relaxed);
+    let (slots, len) = keys.dense_slots();
+    if (i as usize) < (count as usize).min(len) {
+        let key = crate::JSValue::from_bits((*slots.add(i as usize)).to_bits());
+        if crate::string::js_string_key_matches_bytes(key, name)
+            && !super::key_attrs::entry_is_private(super::key_attrs::keys_entry(
+                keys.arr(),
+                i as u32,
+            ))
+        {
+            return Some(i as u32);
+        }
+    }
+    let found = search();
+    if let Some(Ok(i)) = found.map(u8::try_from) {
+        last.store(i, Relaxed);
+    }
+    found
 }
 
 /// [`keys_array_dense_slots`] for a keys array the caller read out of a LIVE
@@ -287,8 +310,21 @@ pub(crate) unsafe fn keys_find_slots_by_bytes_resolved<const N: usize>(
     found
 }
 
-/// The same descriptor-owned lookup when its caller has already computed
-/// the byte hash (for example, for an accessor Bloom check).
+/// THE lookup of a name in a key list: the position of the text `key_bytes`,
+/// whose `key_bytes_hash` is `hash`, among the first `key_count` keys of
+/// `view`. `None` is definite: the list does not hold the name.
+///
+/// From `KEYS_INDEX_THRESHOLD` keys on the list's own hash index answers. A
+/// canonical list's index lives on its trie node, which the view carries; it
+/// is built on the first lookup and freed with the list, and because a shared
+/// prefix never changes it stays complete. An owned list (no node) is only
+/// asked for the index it already has: a delete drops it, and rebuilding it
+/// for one access doubled delete-heavy time (1570 -> 3064 ms measured), so it
+/// is built only from `KEYS_INDEX_BUILD_THRESHOLD` keys on. The walk answers
+/// for that list, and for every list below the threshold.
+///
+/// A name declared twice answers its highest position, the most-derived
+/// declaration (#10595), by either way.
 ///
 /// # Safety
 /// As keys_array_dense_slots_resolved; hash is key_bytes_hash(key_bytes).
@@ -303,17 +339,25 @@ pub(crate) unsafe fn keys_find_slots_by_bytes_resolved<const N: usize>(
 /// of the same text (two strings flagged as atoms, one text). So identity is
 /// tried word by word inside the one back-to-front scan, never as a pass ahead
 /// of it.
-pub(crate) unsafe fn keys_find_slot_by_bytes_resolved_hashed(
+pub(crate) unsafe fn key_list_position(
     view: super::ObjectKeys,
     key_count: u32,
     key_word: u64,
     key_bytes: &[u8],
     hash: u64,
 ) -> Option<u32> {
-    let list: super::shapes::ShapeKeys = view.into();
-    let keys = list.arr();
+    let keys = view.arr();
     if key_count >= KEYS_INDEX_THRESHOLD {
-        match shapes::shape_slot_lookup_verdict(view, key_bytes, hash, key_count, false) {
+        if super::overflow::is_table(keys) {
+            return super::overflow::find_bytes(keys.cast(), key_bytes);
+        }
+        match shapes::shape_slot_lookup_verdict(
+            view,
+            key_bytes,
+            hash,
+            key_count,
+            key_count >= KEYS_INDEX_BUILD_THRESHOLD,
+        ) {
             shapes::KeysIndexVerdict::Found(slot) => return Some(slot),
             shapes::KeysIndexVerdict::Absent => return None,
             shapes::KeysIndexVerdict::Unindexed => {}
@@ -329,7 +373,14 @@ unsafe fn keys_find_slot_by_bytes_dense_resolved(
     key_word: u64,
     key_bytes: &[u8],
 ) -> Option<u32> {
-    let (slots, slot_len) = keys_array_dense_slots_resolved(keys);
+    #[cfg(test)]
+    note_list_walk(key_count);
+    let (slots, slot_len) = if key_count >= KEYS_INDEX_THRESHOLD {
+        // An owned wide list may have been reallocated: follow it.
+        keys_array_dense_slots(keys)
+    } else {
+        keys_array_dense_slots_resolved(keys)
+    };
     if slots.is_null() {
         return None;
     }
@@ -347,14 +398,46 @@ unsafe fn keys_find_slot_by_bytes_dense_resolved(
         if key_word != 0 && bits == key_word {
             return Some(i as u32);
         }
-        let v = crate::JSValue::from_bits(bits);
-        if let Some(stored) = crate::string::js_string_key_bytes(v, &mut sso) {
-            if crate::string::key_bytes_equal(stored, key_bytes) {
-                return Some(i as u32);
+        // Names of one family differ in their length or at their end: most
+        // are told apart here, without a comparison of their text.
+        if crate::value::is_heap_string_bits(bits) && bits & crate::value::POINTER_MASK != 0 {
+            let stored = (bits & crate::value::POINTER_MASK) as *const crate::StringHeader;
+            let len = (*stored).byte_len as usize;
+            if len != key_bytes.len()
+                || (len != 0
+                    && *crate::string::string_data(stored).add(len - 1) != key_bytes[len - 1])
+            {
+                continue;
             }
+        }
+        let v = crate::JSValue::from_bits(bits);
+        if let Some(stored) = crate::string::js_string_key_bytes(v, &mut sso)
+            && crate::string::key_bytes_equal(stored, key_bytes)
+        {
+            return Some(i as u32);
         }
     }
     None
+}
+
+#[cfg(test)]
+thread_local! {
+    static WIDE_LIST_WALKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A name lookup is about to compare a list's keys one by one.
+#[cfg(test)]
+fn note_list_walk(key_count: u32) {
+    if key_count >= KEYS_INDEX_THRESHOLD {
+        WIDE_LIST_WALKS.with(|n| n.set(n.get() + 1));
+    }
+}
+
+/// How often this thread walked a list of `KEYS_INDEX_THRESHOLD` keys or more
+/// for a name, since the last call.
+#[cfg(test)]
+pub(crate) fn take_wide_list_walks() -> u32 {
+    WIDE_LIST_WALKS.with(|n| n.replace(0))
 }
 
 /// [`keys_find_slot_by_bytes`] for a key held as a `StringHeader`.
@@ -453,6 +536,111 @@ pub(crate) fn keys_index_insert(
     shapes::shape_note_append(keys, new_count, key_hash, slot);
 }
 
+// Property strings and private names occupy separate namespaces even when
+// their diagnostic spellings are equal. These variants are for property
+// operations; the unfiltered lookup remains for layout and private storage.
+#[inline]
+pub(crate) unsafe fn keys_find_property_slot_by_bytes(
+    view: super::ObjectKeys,
+    count: u32,
+    bytes: &[u8],
+) -> Option<u32> {
+    let list: super::shapes::ShapeKeys = view.into();
+    let keys = list.arr();
+    let slot = keys_find_slot_by_bytes(view, count, bytes)?;
+    if !super::key_attrs::entry_is_private(super::key_attrs::keys_entry(keys, slot)) {
+        return Some(slot);
+    }
+    keys_find_slot_in_namespace(keys, count, bytes, false)
+}
+
+#[inline]
+pub(crate) unsafe fn keys_find_private_slot_by_bytes(
+    view: super::ObjectKeys,
+    count: u32,
+    bytes: &[u8],
+) -> Option<u32> {
+    let keys = view.arr();
+    // The overflow's hash index holds the property namespace only.
+    if super::overflow::is_table(keys) {
+        return keys_find_slot_in_namespace(keys, count, bytes, true);
+    }
+    let slot = keys_find_slot_by_bytes(view, count, bytes)?;
+    if super::key_attrs::entry_is_private(super::key_attrs::keys_entry(keys, slot)) {
+        return Some(slot);
+    }
+    keys_find_slot_in_namespace(keys, count, bytes, true)
+}
+
+unsafe fn keys_find_slot_in_namespace(
+    keys: *const crate::array::ArrayHeader,
+    count: u32,
+    bytes: &[u8],
+    private: bool,
+) -> Option<u32> {
+    #[cfg(test)]
+    note_list_walk(count);
+    let (slots, len) = keys_array_dense_slots(keys);
+    if slots.is_null() {
+        return None;
+    }
+    let mut sso = [0u8; crate::value::SHORT_STRING_MAX_LEN];
+    for i in (0..(count as usize).min(len)).rev() {
+        if super::key_attrs::entry_is_private(super::key_attrs::keys_entry(keys, i as u32))
+            != private
+        {
+            continue;
+        }
+        let value = crate::JSValue::from_bits((*slots.add(i)).to_bits());
+        if crate::string::js_string_key_bytes(value, &mut sso)
+            .is_some_and(|key| crate::string::key_bytes_equal(key, bytes))
+        {
+            return Some(i as u32);
+        }
+    }
+    None
+}
+
+#[inline]
+pub(crate) unsafe fn keys_find_property_slot_by_key_ptr(
+    view: super::ObjectKeys,
+    count: u32,
+    key: *const crate::StringHeader,
+) -> Option<u32> {
+    let list: super::shapes::ShapeKeys = view.into();
+    let keys = list.arr();
+    let slot = keys_find_slot_by_key_ptr(view, count, key)?;
+    if !super::key_attrs::entry_is_private(super::key_attrs::keys_entry(keys, slot)) {
+        return Some(slot);
+    }
+    keys_find_property_slot_by_bytes(
+        view,
+        count,
+        std::slice::from_raw_parts(string_header_payload(key), (*key).byte_len as usize),
+    )
+}
+
+// A caller already hashing for an accessor Bloom check need not hash again
+// for the same shape's wide key index. Namespace filtering still inspects
+// the selected live key entry, including same-spelling private/public keys.
+/// # Safety
+/// As keys_array_dense_slots_resolved; hash is key_bytes_hash(bytes).
+pub(crate) unsafe fn keys_find_property_slot_by_bytes_resolved_hashed(
+    view: super::ObjectKeys,
+    count: u32,
+    key_word: u64,
+    bytes: &[u8],
+    hash: u64,
+) -> Option<u32> {
+    let list: super::shapes::ShapeKeys = view.into();
+    let keys = list.arr();
+    let slot = key_list_position(view, count, key_word, bytes, hash)?;
+    if !super::key_attrs::entry_is_private(super::key_attrs::keys_entry(keys, slot)) {
+        return Some(slot);
+    }
+    keys_find_slot_in_namespace(keys, count, bytes, false)
+}
+
 #[cfg(test)]
 mod tests_10595 {
     use super::*;
@@ -547,108 +735,76 @@ mod tests_10595 {
     }
 }
 
-// Property strings and private names occupy separate namespaces even when
-// their diagnostic spellings are equal. These variants are for property
-// operations; the unfiltered lookup remains for layout and private storage.
-#[inline]
-pub(crate) unsafe fn keys_find_property_slot_by_bytes(
-    view: super::ObjectKeys,
-    count: u32,
-    bytes: &[u8],
-) -> Option<u32> {
-    let list: super::shapes::ShapeKeys = view.into();
-    let keys = list.arr();
-    let slot = keys_find_slot_by_bytes(view, count, bytes)?;
-    if !super::key_attrs::entry_is_private(super::key_attrs::keys_entry(keys, slot)) {
-        return Some(slot);
-    }
-    keys_find_slot_in_namespace(keys, count, bytes, false)
-}
+#[cfg(test)]
+mod record_position_tests {
+    use super::*;
 
-#[inline]
-pub(crate) unsafe fn keys_find_private_slot_by_bytes(
-    keys: *const crate::array::ArrayHeader,
-    count: u32,
-    bytes: &[u8],
-) -> Option<u32> {
-    // The overflow's hash index holds the property namespace only.
-    if super::overflow::is_table(keys) {
-        return keys_find_slot_in_namespace(keys, count, bytes, true);
-    }
-    let slot = keys_find_slot_by_bytes(
-        crate::object::ObjectKeys::new(keys as *mut _, count),
-        count,
-        bytes,
-    )?;
-    if super::key_attrs::entry_is_private(super::key_attrs::keys_entry(keys, slot)) {
-        return Some(slot);
-    }
-    keys_find_slot_in_namespace(keys, count, bytes, true)
-}
-
-unsafe fn keys_find_slot_in_namespace(
-    keys: *const crate::array::ArrayHeader,
-    count: u32,
-    bytes: &[u8],
-    private: bool,
-) -> Option<u32> {
-    let (slots, len) = keys_array_dense_slots(keys);
-    if slots.is_null() {
-        return None;
-    }
-    let mut sso = [0u8; crate::value::SHORT_STRING_MAX_LEN];
-    for i in (0..(count as usize).min(len)).rev() {
-        if super::key_attrs::entry_is_private(super::key_attrs::keys_entry(keys, i as u32))
-            != private
-        {
-            continue;
+    unsafe fn record(names: &[&[u8]]) -> *mut ObjectHeader {
+        let obj = crate::object::js_object_alloc(0, 4);
+        for (i, name) in names.iter().enumerate() {
+            let key = crate::string::intern_ascii_literal(name);
+            crate::object::js_object_set_field_by_name(obj, key, i as f64);
         }
-        let value = crate::JSValue::from_bits((*slots.add(i)).to_bits());
-        if crate::string::js_string_key_bytes(value, &mut sso)
-            .is_some_and(|key| crate::string::key_bytes_equal(key, bytes))
-        {
-            return Some(i as u32);
+        obj
+    }
+
+    unsafe fn read(obj: *mut ObjectHeader, name: &[u8]) -> Option<f64> {
+        let value = crate::object::field_get_set::js_object_record_get_by_bytes(
+            obj,
+            name.as_ptr(),
+            name.len(),
+        );
+        (!value.is_undefined()).then(|| value.to_number())
+    }
+
+    /// The same name at another position, at none, and past what the table
+    /// remembers: the answer is the one a search gives.
+    #[test]
+    fn a_remembered_position_never_answers_for_another_record() {
+        crate::gc::initialize_runtime_fixture();
+        let _no_move = crate::gc::GcSuppressScope::new();
+        let name: &'static [u8] = b"wanted";
+        unsafe {
+            let first = record(&[b"wanted", b"a", b"b"]);
+            let last = record(&[b"a", b"b", b"wanted"]);
+            let without = record(&[b"a", b"b", b"c"]);
+            let empty = record(&[]);
+            for _ in 0..3 {
+                assert_eq!(read(first, name), Some(0.0));
+                assert_eq!(read(last, name), Some(2.0));
+                assert_eq!(read(last, name), Some(2.0));
+                assert_eq!(read(without, name), None);
+                assert_eq!(read(empty, name), None);
+            }
+            let names: Vec<String> = (0..300).map(|i| format!("key{i}")).collect();
+            let mut keys: Vec<&[u8]> = names.iter().map(|n| n.as_bytes()).collect();
+            keys.push(name);
+            let wide = record(&keys);
+            for _ in 0..2 {
+                assert_eq!(read(wide, name), Some(300.0));
+                assert_eq!(read(first, name), Some(0.0));
+            }
         }
     }
-    None
-}
 
-#[inline]
-pub(crate) unsafe fn keys_find_property_slot_by_key_ptr(
-    view: super::ObjectKeys,
-    count: u32,
-    key: *const crate::StringHeader,
-) -> Option<u32> {
-    let list: super::shapes::ShapeKeys = view.into();
-    let keys = list.arr();
-    let slot = keys_find_slot_by_key_ptr(view, count, key)?;
-    if !super::key_attrs::entry_is_private(super::key_attrs::keys_entry(keys, slot)) {
-        return Some(slot);
+    /// A name asked for again is found where it was, without a search.
+    #[test]
+    fn a_name_asked_for_again_needs_no_search() {
+        crate::gc::initialize_runtime_fixture();
+        let _no_move = crate::gc::GcSuppressScope::new();
+        unsafe {
+            let obj = record(&[b"x", b"y", b"z"]);
+            let keys = crate::object::object_keys(obj);
+            let mut searches = 0;
+            // Another test may use the same entry in between: ask a few times.
+            for _ in 0..10 {
+                let found = record_key_position(keys, 3, b"y", || {
+                    searches += 1;
+                    Some(1)
+                });
+                assert_eq!(found, Some(1));
+            }
+            assert!(searches < 10);
+        }
     }
-    keys_find_property_slot_by_bytes(
-        view,
-        count,
-        std::slice::from_raw_parts(string_header_payload(key), (*key).byte_len as usize),
-    )
-}
-
-// A caller already hashing for an accessor Bloom check need not hash again
-// for the same shape's wide key index. Namespace filtering still inspects
-// the selected live key entry, including same-spelling private/public keys.
-/// # Safety
-/// As keys_array_dense_slots_resolved; hash is key_bytes_hash(bytes).
-pub(crate) unsafe fn keys_find_property_slot_by_bytes_resolved_hashed(
-    view: super::ObjectKeys,
-    count: u32,
-    key_word: u64,
-    bytes: &[u8],
-    hash: u64,
-) -> Option<u32> {
-    let list: super::shapes::ShapeKeys = view.into();
-    let keys = list.arr();
-    let slot = keys_find_slot_by_bytes_resolved_hashed(view, count, key_word, bytes, hash)?;
-    if !super::key_attrs::entry_is_private(super::key_attrs::keys_entry(keys, slot)) {
-        return Some(slot);
-    }
-    keys_find_slot_in_namespace(keys, count, bytes, false)
 }

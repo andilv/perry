@@ -56,7 +56,21 @@
 //! - a hold is served once one iteration reaches one of its sites: with no
 //!   call on the main path (above) nothing refreshes it, so the entry
 //!   computation (a few loads, paid once per entry) replaces the receiver
-//!   test, length load and base select of every access after the first.
+//!   test, length load and base select of every access after the first;
+//! - R-TA-HOLD-COND: a loop whose calls all stand in a branch (the arms of an
+//!   `if`, the cases of a `switch`; never a loop condition or update, an
+//!   `if` test at the top of the trip, or a loop inside the trip) is a live
+//!   region when one trip can save more than it can pay (`trip_price`), in
+//!   instructions: every site of a served hold outside the inner loops saves
+//!   its header path (`SITE_*`), every inner loop that reads a hold saves the
+//!   entry computation it would make as a region of its own (`COMPUTE_*`),
+//!   a hold carried across an inner loop that does not read it costs its two
+//!   slots (`ACROSS_LOOP`); against that every call the trip can make pays
+//!   the refresh of every served hold (`COMPUTE_OWNER`, `REFRESH_VIEW`).
+//!   Both sides take the most one path reaches, as the site count above
+//!   does. The price decides only whether the region opens: the refresh and
+//!   the region proof are those of every other region.
+//!   `PERRY_TA_HOLD_COND=0` keeps such loops refused (A/B arm).
 //!
 //! **Refresh.** While a region is open, on the returning edge of every call
 //! that may collect or write (`LlBlock::refresh_ta_holds_after_call`, reached
@@ -79,9 +93,12 @@
 //! was open):
 //! every call or invoke in it that is not an intrinsic, inline asm or on the
 //! skip list must be followed by the stores of both slots of every served
-//! hold before the next call. A call that misses them (a raw call line, a new
-//! emitter) is a compile error, in every build: no second lowering without
-//! holds, which no test would exercise.
+//! hold before the next call. When a call misses them (a raw call line, a new
+//! emitter), the region's holds are given back: every read of a slot computes
+//! the pair first, as an access without a hold does. A check build
+//! (`PERRY_VERIFY_FACTS=1`) stops instead, and
+//! `PERRY_TA_HOLD_SABOTAGE=refuse` gives every region back, so that tests can
+//! run that code.
 //!
 //! Nothing else changes a held pair: an owner is never resized, detaching or
 //! externalizing it is a runtime call, a collection runs only at a call
@@ -100,20 +117,23 @@
 //! `tests/parity/language/typed-array/ta-hold-rebind.ts`, whose held global
 //! is replaced by a valueOf running inside a call of the loop, must then
 //! differ from node. A collection alone never makes a held pair stale: byte
-//! cells are old-arena cells and never move (`ta-hold-gc.ts` is a stress case).
+//! cells never move (`BYTE_CELLS_MOVE`; `ta-hold-gc.ts` is a stress case).
 use std::collections::BTreeMap;
 
 use perry_hir::{Expr, Stmt};
 
-use super::receiver_range::{emit_field_ptr, emit_fused_receiver_test, HANDLE_FLOOR};
 use super::FnCtx;
+use super::receiver_range::{HANDLE_FLOOR, emit_field_ptr, emit_fused_receiver_test};
 use crate::block::TaHold;
-use crate::types::{DOUBLE, I1, I32, I64, I8};
+use crate::types::{DOUBLE, I1, I8, I32, I64};
 
-/// The zeroed frame cell a non-owner addresses at the inline entry
-/// computation: the handle sits this far into it.
+/// The zeroed cell a non-owner addresses at the inline entry computation:
+/// the handle sits this far into it.
 const EMPTY_HANDLE_OFFSET: i64 = 16;
 const EMPTY_BYTES: u32 = 64;
+/// Name prefix of the module's constant empty cell ([`empty_cell_global`]).
+const EMPTY_CELL: &str = "perry_ta_hold_empty";
+const _: () = assert!(!crate::runtime_abi::BYTE_CELLS_MOVE);
 const _: () = assert!(crate::target_layout::GC_HEADER_SIZE_BYTES as i64 <= EMPTY_HANDLE_OFFSET);
 const _: () =
     assert!(crate::runtime_abi::BYTES_STORE as i64 + 8 + EMPTY_HANDLE_OFFSET <= EMPTY_BYTES as i64);
@@ -140,13 +160,52 @@ fn const_enabled() -> bool {
     )
 }
 
-fn diag() -> bool {
+/// `PERRY_TA_HOLD_RMW=0`: a read-modify-write takes no held slots and
+/// `x[k]++` is no hold site: main before R-TA-HOLD covered them (A/B arm).
+pub(crate) fn rmw_enabled() -> bool {
+    !matches!(
+        std::env::var("PERRY_TA_HOLD_RMW").ok().as_deref(),
+        Some("0") | Some("off") | Some("false")
+    )
+}
+
+/// `PERRY_TA_HOLD_COND=0`: a loop with a call in a branch is no live region
+/// (R-TA-HOLD-COND off: the A/B arm).
+fn cond_enabled() -> bool {
+    !matches!(
+        std::env::var("PERRY_TA_HOLD_COND").ok().as_deref(),
+        Some("0") | Some("off") | Some("false")
+    )
+}
+
+/// R-TA-HOLD-COND prices, in instructions (x86-64, counted on the emitted
+/// code of the two forms). The header path a held access leaves out: binding
+/// load, handle test, length load, storage flag test and base load of an
+/// owner; a site a view may reach also tests the view bit.
+const SITE_OWNER: i64 = 9;
+const SITE_VIEW: i64 = 11;
+/// `emit_compute` of an owner hold: the entry computation and the refresh.
+const COMPUTE_OWNER: i64 = 18;
+/// `view_pair` inline (the entry of a view hold) and through its helper
+/// (the refresh: the call, the helper's body, two extracts, two stores).
+const COMPUTE_VIEW: i64 = 100;
+const REFRESH_VIEW: i64 = 108;
+/// A held pair kept across an inner loop that does not read it: two slots
+/// stored before the loop and loaded after it.
+const ACROSS_LOOP: i64 = 4;
+
+pub(super) fn diag() -> bool {
     std::env::var("PERRY_TA_HOLD_DIAG").as_deref() == Ok("1")
 }
 
 /// Negative control: no refresh after calls (entry computation kept).
 pub(crate) fn sabotaged_norefresh() -> bool {
     std::env::var("PERRY_TA_HOLD_SABOTAGE").as_deref() == Ok("norefresh")
+}
+
+/// Control: every region is given back as if its proof had failed.
+fn sabotaged_refuse() -> bool {
+    std::env::var("PERRY_TA_HOLD_SABOTAGE").as_deref() == Ok("refuse")
 }
 
 /// An element site `id[..]` with its element offset.
@@ -203,6 +262,13 @@ fn site(e: &Expr) -> Option<(u32, u32)> {
             element_offset,
             ..
         } => (object, *element_offset),
+        // `id[k]++`: its admitted arm reads and writes the element through
+        // the held slots (`typed_element::rmw_held`).
+        Expr::IndexUpdate {
+            object,
+            element_offset,
+            ..
+        } if rmw_enabled() => (object, *element_offset),
         // `a[i] = v` where `a` has no static type: the computed store keeps
         // its PutValue form and reaches the same proven element store
         // (`proxy_reflect` -> `index_set`) with `target` as the receiver.
@@ -233,6 +299,27 @@ fn element_receiver(e: &Expr) -> Option<&Expr> {
         | Expr::PutValueSet { target: object, .. } => Some(object),
         _ => None,
     }
+}
+
+/// An element site of `id` stands in a loop of `stmts`.
+fn site_in_loop(stmts: &[Stmt], id: u32) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::For { .. } => {
+            sites_in(std::slice::from_ref(s), id) > 0
+        }
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            site_in_loop(then_branch, id)
+                || else_branch.as_ref().is_some_and(|b| site_in_loop(b, id))
+        }
+        Stmt::Switch { cases, .. } => cases.iter().any(|c| site_in_loop(&c.body, id)),
+        Stmt::Labeled { body, .. } => site_in_loop(std::slice::from_ref(body.as_ref()), id),
+        // A body with a `try` holds and resolves nothing (`install`).
+        _ => false,
+    })
 }
 
 /// A loop statement somewhere in `stmts` (not inside a closure body).
@@ -311,17 +398,17 @@ pub(crate) fn install(
     {
         let c: &FnCtx<'_> = ctx;
         crate::collectors::for_each_expr_in_stmts(body, &mut |e| {
-            if let Some((id, offset)) = site(e) {
-                if let Some(kind) = super::typed_element::hold_site_kind(c, offset) {
-                    // A site that may receive a view (R-TA-VIEW) makes the
-                    // hold a view hold (`emit_compute_view`).
-                    if c.wpfacts.ta_view_elements.contains(&offset) {
-                        views.insert(id);
-                    }
-                    let entry = kinds.entry(id).or_insert(Some(kind));
-                    if *entry != Some(kind) {
-                        *entry = None;
-                    }
+            if let Some((id, offset)) = site(e)
+                && let Some(kind) = super::typed_element::hold_site_kind(c, offset)
+            {
+                // A site that may receive a view (R-TA-VIEW) makes the
+                // hold a view hold (`emit_compute_view`).
+                if c.wpfacts.ta_view_elements.contains(&offset) {
+                    views.insert(id);
+                }
+                let entry = kinds.entry(id).or_insert(Some(kind));
+                if *entry != Some(kind) {
+                    *entry = None;
                 }
             }
         });
@@ -366,6 +453,17 @@ pub(crate) fn install(
         };
         if !source.is_empty() && binding_written(body, id) {
             continue;
+        }
+        // R-TA-RESOLVE-ONCE takes the binding out of the loops' hands.
+        if !views.contains(&id) && site_in_loop(body, id) {
+            let global = ctx.module_globals.contains_key(&id);
+            if !source.is_empty() && !global {
+                if super::ta_resolve::param(ctx, id, kind, &source) {
+                    continue;
+                }
+            } else if !global && const_let_once(body, id) {
+                super::ta_resolve::expect_let(ctx, id, kind);
+            }
         }
         // The frame slots are made when a region first serves the hold
         // (`enter_loop`): a hold no loop serves costs the frame nothing.
@@ -604,7 +702,7 @@ fn writes_of(stmts: &[Stmt], id: u32) -> u32 {
 /// descriptor, a scalar-replaced object, array or uppercase source (their
 /// `locals` entry is a dummy slot), or a box made after `install` (boxes,
 /// scope objects, TDZ boxes).
-fn local_home(ctx: &FnCtx<'_>, id: u32) -> Option<String> {
+pub(super) fn local_home(ctx: &FnCtx<'_>, id: u32) -> Option<String> {
     let slot = ctx.locals.get(&id)?;
     let other_rep = ctx.pod_records.contains_key(&id)
         || ctx.array_stack_records.contains_key(&id)
@@ -693,19 +791,28 @@ fn sites_in(stmts: &[Stmt], id: u32) -> u32 {
     n
 }
 
-fn sites_in_expr(e: &Expr, id: u32) -> u32 {
-    sites_in(&[Stmt::Expr(e.clone())], id)
+/// What a path through one trip adds up: `plain` for the statements and
+/// conditions of the trip itself, `nested` for a loop inside it.
+struct Count<'a> {
+    plain: &'a dyn Fn(&[Stmt]) -> i64,
+    nested: &'a dyn Fn(&Stmt) -> i64,
 }
 
-/// The most sites of `id` one path reaches: `through` falls off the end,
-/// `out` leaves by break/continue/return/throw. `None`: no such path.
+impl Count<'_> {
+    fn expr(&self, e: &Expr) -> i64 {
+        (self.plain)(&[Stmt::Expr(e.clone())])
+    }
+}
+
+/// The most one path adds up: `through` falls off the end, `out` leaves by
+/// break/continue/return/throw. `None`: no such path.
 #[derive(Clone, Copy)]
 struct Paths {
-    through: Option<u32>,
-    out: Option<u32>,
+    through: Option<i64>,
+    out: Option<i64>,
 }
 
-fn max_opt(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+fn max_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, None) => a,
@@ -713,33 +820,33 @@ fn max_opt(a: Option<u32>, b: Option<u32>) -> Option<u32> {
     }
 }
 
-fn seq_paths(stmts: &[Stmt], id: u32) -> Paths {
-    let mut through = Some(0u32);
+fn seq_paths(stmts: &[Stmt], count: &Count<'_>) -> Paths {
+    let mut through = Some(0i64);
     let mut out = None;
     for s in stmts {
         let Some(before) = through else { break };
-        let p = stmt_paths(s, id);
+        let p = stmt_paths(s, count);
         out = max_opt(out, p.out.map(|o| before + o));
         through = p.through.map(|t| before + t);
     }
     Paths { through, out }
 }
 
-fn stmt_paths(s: &Stmt, id: u32) -> Paths {
+fn stmt_paths(s: &Stmt, count: &Count<'_>) -> Paths {
     match s {
         Stmt::If {
             condition,
             then_branch,
             else_branch,
         } => {
-            let c = sites_in_expr(condition, id);
-            let t = seq_paths(then_branch, id);
+            let c = count.expr(condition);
+            let t = seq_paths(then_branch, count);
             let e = else_branch.as_ref().map_or(
                 Paths {
                     through: Some(0),
                     out: None,
                 },
-                |b| seq_paths(b, id),
+                |b| seq_paths(b, count),
             );
             Paths {
                 through: max_opt(t.through, e.through).map(|n| n + c),
@@ -752,26 +859,22 @@ fn stmt_paths(s: &Stmt, id: u32) -> Paths {
         },
         Stmt::Return(..) | Stmt::Throw(..) => Paths {
             through: None,
-            out: Some(sites_in(std::slice::from_ref(s), id)),
+            out: Some((count.plain)(std::slice::from_ref(s))),
         },
-        // A nested loop repeats its sites.
-        Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::For { .. } => {
-            let n = 2 * sites_in(std::slice::from_ref(s), id);
-            Paths {
-                through: Some(n),
-                out: None,
-            }
-        }
-        Stmt::Labeled { body, .. } => stmt_paths(body, id),
+        Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::For { .. } => Paths {
+            through: Some((count.nested)(s)),
+            out: None,
+        },
+        Stmt::Labeled { body, .. } => stmt_paths(body, count),
         Stmt::Switch {
             discriminant,
             cases,
             ..
         } => {
-            let c = sites_in_expr(discriminant, id);
-            let mut best = Some(0u32);
+            let c = count.expr(discriminant);
+            let mut best = Some(0i64);
             for case in cases {
-                let p = seq_paths(&case.body, id);
+                let p = seq_paths(&case.body, count);
                 best = max_opt(best, max_opt(p.through, p.out));
             }
             Paths {
@@ -780,17 +883,17 @@ fn stmt_paths(s: &Stmt, id: u32) -> Paths {
             }
         }
         _ => Paths {
-            through: Some(sites_in(std::slice::from_ref(s), id)),
+            through: Some((count.plain)(std::slice::from_ref(s))),
             out: None,
         },
     }
 }
 
-/// The most sites of `id` one iteration of `stmt` (a loop) reaches.
-fn per_iteration(stmt: &Stmt, id: u32) -> u32 {
-    let (head, body): (u32, &[Stmt]) = match stmt {
+/// The most one iteration of `stmt` (a loop) adds up.
+fn trip_most(stmt: &Stmt, count: &Count<'_>) -> i64 {
+    let (head, body): (i64, &[Stmt]) = match stmt {
         Stmt::While { condition, body } | Stmt::DoWhile { body, condition } => {
-            (sites_in_expr(condition, id), body)
+            (count.expr(condition), body)
         }
         Stmt::For {
             condition,
@@ -798,14 +901,147 @@ fn per_iteration(stmt: &Stmt, id: u32) -> u32 {
             body,
             ..
         } => (
-            condition.as_ref().map_or(0, |c| sites_in_expr(c, id))
-                + update.as_ref().map_or(0, |u| sites_in_expr(u, id)),
+            condition.as_ref().map_or(0, |c| count.expr(c))
+                + update.as_ref().map_or(0, |u| count.expr(u)),
             body,
         ),
         _ => return 0,
     };
-    let p = seq_paths(body, id);
+    let p = seq_paths(body, count);
     head + max_opt(p.through, p.out).unwrap_or(0)
+}
+
+/// The most sites of `id` one iteration of `stmt` (a loop) reaches. A nested
+/// loop repeats its sites.
+fn per_iteration(stmt: &Stmt, id: u32) -> u32 {
+    trip_most(
+        stmt,
+        &Count {
+            plain: &|stmts| i64::from(sites_in(stmts, id)),
+            nested: &|s| 2 * i64::from(sites_in(std::slice::from_ref(s), id)),
+        },
+    ) as u32
+}
+
+/// Calls (`main_path_call`) anywhere in `stmts`.
+fn calls_in(ctx: &FnCtx<'_>, stmts: &[Stmt]) -> u32 {
+    let mut n = 0;
+    crate::collectors::for_each_expr_in_stmts(stmts, &mut |e| {
+        if main_path_call(ctx, e) {
+            n += 1;
+        }
+    });
+    n
+}
+
+/// R-TA-HOLD-COND: the most calls one pass over `stmts` makes when every
+/// call stands in a branch (`in_branch`: these statements are an arm of an
+/// `if` or a `switch` case already). `None`: a call runs outside every
+/// branch, or inside a loop of the trip (any number of times).
+fn branch_calls(ctx: &FnCtx<'_>, stmts: &[Stmt], in_branch: bool) -> Option<u32> {
+    let mut most = 0u32;
+    for s in stmts {
+        most += match s {
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let test = calls_in(ctx, &[Stmt::Expr(condition.clone())]);
+                if test > 0 && !in_branch {
+                    return None;
+                }
+                let then = branch_calls(ctx, then_branch, true)?;
+                let other = match else_branch {
+                    Some(b) => branch_calls(ctx, b, true)?,
+                    None => 0,
+                };
+                test + then.max(other)
+            }
+            Stmt::Switch { cases, .. } => {
+                // A case can fall into the next one: the cases add up. A
+                // call that is in no case body is in the discriminant or in
+                // a case test and runs before the branch.
+                let mut in_bodies = 0;
+                let mut bodies = 0;
+                for case in cases {
+                    in_bodies += calls_in(ctx, &case.body);
+                    bodies += branch_calls(ctx, &case.body, true)?;
+                }
+                let before = calls_in(ctx, std::slice::from_ref(s)) - in_bodies;
+                if before > 0 && !in_branch {
+                    return None;
+                }
+                before + bodies
+            }
+            Stmt::Labeled { body, .. } => {
+                branch_calls(ctx, std::slice::from_ref(body.as_ref()), in_branch)?
+            }
+            Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::For { .. } => {
+                if calls_in(ctx, std::slice::from_ref(s)) > 0 {
+                    return None;
+                }
+                0
+            }
+            other => {
+                let n = calls_in(ctx, std::slice::from_ref(other));
+                if n > 0 && !in_branch {
+                    return None;
+                }
+                n
+            }
+        };
+    }
+    Some(most)
+}
+
+/// R-TA-HOLD-COND: what one trip of the loop `stmt` can save with `holds`
+/// served and what it can pay for their refreshes (module docs, admission).
+/// `None`: a call of the loop does not stand in a branch.
+fn trip_price(ctx: &FnCtx<'_>, stmt: &Stmt, holds: &[(u32, bool)]) -> Option<(i64, i64)> {
+    let calls = match stmt {
+        Stmt::While { condition, body } | Stmt::DoWhile { body, condition } => {
+            if calls_in(ctx, &[Stmt::Expr(condition.clone())]) > 0 {
+                return None;
+            }
+            branch_calls(ctx, body, false)?
+        }
+        Stmt::For { body, .. } => {
+            let mut head = stmt.clone();
+            if let Stmt::For { body, .. } = &mut head {
+                body.clear();
+            }
+            if calls_in(ctx, std::slice::from_ref(&head)) > 0 {
+                return None;
+            }
+            branch_calls(ctx, body, false)?
+        }
+        _ => return None,
+    };
+    let mut saved = 0i64;
+    let mut refresh = 0i64;
+    for (id, view) in holds {
+        let (site, compute) = if *view {
+            (SITE_VIEW, COMPUTE_VIEW)
+        } else {
+            (SITE_OWNER, COMPUTE_OWNER)
+        };
+        saved += trip_most(
+            stmt,
+            &Count {
+                plain: &|stmts| site * i64::from(sites_in(stmts, *id)),
+                nested: &|s| {
+                    if sites_in(std::slice::from_ref(s), *id) > 0 {
+                        compute
+                    } else {
+                        -ACROSS_LOOP
+                    }
+                },
+            },
+        );
+        refresh += if *view { REFRESH_VIEW } else { COMPUTE_OWNER };
+    }
+    Some((saved, i64::from(calls) * refresh))
 }
 
 /// Before a loop statement is lowered: open a live region when this is the
@@ -828,22 +1064,23 @@ pub(crate) fn enter_loop(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> bool {
             if call.is_none() && main_path_call(c, e) {
                 call = Some(format!("{e:?}").chars().take(160).collect());
             }
-            if let Some((id, offset)) = site(e) {
-                if let (Some(kind), Some((held_kind, hold))) = (
+            if let Some((id, offset)) = site(e)
+                && let (Some(kind), Some((held_kind, hold))) = (
                     super::typed_element::hold_site_kind(c, offset),
                     c.ta_held.get(&id),
-                ) {
-                    if *held_kind == kind && !candidates.iter().any(|(i, _)| *i == id) {
-                        let mut hold = hold.clone();
-                        if hold.source.is_empty() {
-                            match local_home(c, id) {
-                                Some(slot) => hold.source = slot,
-                                None => return,
-                            }
-                        }
-                        candidates.push((id, hold));
+                )
+                && *held_kind == kind
+                && !candidates.iter().any(|(i, _)| *i == id)
+                && !super::ta_resolve::is_resolved(c, id)
+            {
+                let mut hold = hold.clone();
+                if hold.source.is_empty() {
+                    match local_home(c, id) {
+                        Some(slot) => hold.source = slot,
+                        None => return,
                     }
                 }
+                candidates.push((id, hold));
             }
         });
     }
@@ -871,6 +1108,22 @@ pub(crate) fn enter_loop(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> bool {
         })
         .map(|(id, _)| *id)
         .collect();
+    // R-TA-HOLD-COND: calls in branches only, and a trip saves more than
+    // their refreshes cost.
+    let mut price = None;
+    if call.is_some() && cond_enabled() {
+        let holds: Vec<(u32, bool)> = serving_ids
+            .iter()
+            .filter_map(|id| {
+                let (_, hold) = candidates.iter().find(|(c, _)| c == id)?;
+                Some((*id, hold.view))
+            })
+            .collect();
+        price = trip_price(ctx, stmt, &holds);
+        if price.is_some_and(|(saved, paid)| saved > paid) {
+            call = None;
+        }
+    }
     let admitted = !serving_ids.is_empty() && call.is_none() && !ctx.block().is_terminated();
     let mut serving: Vec<TaHold> = Vec::new();
     for id in &serving_ids {
@@ -892,7 +1145,7 @@ pub(crate) fn enter_loop(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> bool {
     }
     if diag() {
         eprintln!(
-            "[perry ta hold loop] fn={} candidates={} serving={} per_iter={:?} call={}",
+            "[perry ta hold loop] fn={} candidates={} serving={} per_iter={:?} price={:?} call={}",
             ctx.func.name,
             candidates.len(),
             serving.len(),
@@ -900,6 +1153,7 @@ pub(crate) fn enter_loop(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> bool {
                 .iter()
                 .map(|(id, _)| (*id, per_iteration(stmt, *id)))
                 .collect::<Vec<_>>(),
+            price,
             call.as_deref().unwrap_or("-")
         );
     }
@@ -941,8 +1195,44 @@ pub(crate) fn enter_loop(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> bool {
     true
 }
 
+/// R-TA-HOLD-EMPTY: `PERRY_TA_HOLD_EMPTY=0` keeps the empty cell in the frame
+/// of every function with a hold, zeroed at its entry.
+fn constant_empty_cell() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_TA_HOLD_EMPTY"))
+}
+
+/// The module's empty cell (no `@`). It carries the module prefix for the
+/// reason `LlModule::null_guard_global` does.
+fn empty_cell_global(module_prefix: &str) -> String {
+    format!("{EMPTY_CELL}_{module_prefix}")
+}
+
+/// Define the module's empty cell; a module without a hold drops it.
+///
+/// It is a constant: nothing may write it. The held base of a non-owner lies
+/// inside the cell (its flags are zero, so the elements count as inline), and
+/// its held length is 0. A store through a held base therefore
+/// - tested its index below that length, or
+/// - is an in-bounds site (R-TA-INBOUNDS), or
+/// - tested its index below a constant length (R-TA-LEN-CONST).
+///
+/// The last two do not see a held length of 0. Their site's proof carries
+/// them: every value of the binding is an owner of that length. A `var` or an
+/// unassigned `let` keeps `undefined` among its values and has no such proof,
+/// and a `const` or `let` read before its declaration ran throws in front of
+/// the access (`typed-array/fixed-length-before-birth.ts`).
+pub(crate) fn define_empty_cell(module: &mut crate::module::LlModule, module_prefix: &str) {
+    if constant_empty_cell() {
+        module.add_raw_global(format!(
+            "@{} = internal constant [{EMPTY_BYTES} x i8] zeroinitializer, align 8",
+            empty_cell_global(module_prefix)
+        ));
+    }
+}
+
 /// The frame slots of the hold of `id`, made on its first served region. One
-/// zeroed empty cell per function, shared by every hold.
+/// zeroed empty cell, shared by every hold.
 fn materialize_slots(ctx: &mut FnCtx<'_>, id: u32) {
     if ctx
         .ta_held
@@ -953,6 +1243,9 @@ fn materialize_slots(ctx: &mut FnCtx<'_>, id: u32) {
     }
     let empty = match ctx.ta_held.values().find(|(_, h)| !h.empty.is_empty()) {
         Some((_, h)) => h.empty.clone(),
+        None if constant_empty_cell() => {
+            format!("@{}", empty_cell_global(ctx.strings.module_prefix()))
+        }
         None => {
             let cell = ctx.func.alloca_entry_bytes_aligned(EMPTY_BYTES, 8);
             ctx.func
@@ -1157,22 +1450,56 @@ fn restore_entry(ctx: &mut FnCtx<'_>, index: usize) {
 
 /// Run the region proof (`prove_region`) on every live region of the
 /// function, once its lowering is finished (after the stack guard moved).
+///
+/// A refused region is a mistake in the compiler, not in the program: its
+/// holds are given back (`give_back`) and the body compiles. Only a check
+/// build (`PERRY_VERIFY_FACTS=1`), which looks for such mistakes, stops.
 pub(crate) fn prove_regions(ctx: &mut FnCtx<'_>) -> anyhow::Result<()> {
     let regions = std::mem::take(&mut ctx.ta_hold_regions);
-    if regions.is_empty() || sabotaged_norefresh() {
+    if sabotaged_norefresh() {
         // The negative control drops every refresh on purpose.
         return Ok(());
     }
     for region in &regions {
-        prove_region(ctx.func.blocks(), ctx.func.reg_counter(), region).map_err(|why| {
-            anyhow::anyhow!(
+        let proof = prove_region(ctx.func.blocks(), ctx.func.reg_counter(), region);
+        let why = match proof {
+            Err(why) => format!(
                 "R-TA-HOLD region proof failed in {}: {why} (a call that does not pass \
                  LlBlock's call emitters inside a live typed-array hold region)",
                 ctx.func.name
-            )
-        })?;
+            ),
+            Ok(()) if sabotaged_refuse() => "PERRY_TA_HOLD_SABOTAGE=refuse".to_string(),
+            Ok(()) => continue,
+        };
+        if crate::verify_facts::enabled() && !sabotaged_refuse() {
+            anyhow::bail!("{why}");
+        }
+        if diag() {
+            eprintln!("[ta-hold] given back: {why}");
+        }
+        for block in ctx.func.blocks_mut() {
+            give_back(block, region);
+        }
     }
     Ok(())
+}
+
+/// Compute the holds of `region` from their bindings in front of every read
+/// of their slots: what an access does without a hold. No call lies between
+/// the two, so it does not matter which call is missing its refresh, or
+/// where an `invoke` returns.
+fn give_back(block: &mut crate::block::LlBlock, region: &Region) {
+    for at in (0..block.insts().len()).rev() {
+        for hold in &region.holds {
+            let slots = [hold.len_slot.as_str(), hold.data_slot.as_str()];
+            if reads_slot(&block.insts()[at], &slots) {
+                block.emit_before(at, |b| {
+                    b.emit_raw("; ta.hold.given_back");
+                    emit_refresh(b, hold);
+                });
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1310,7 +1637,7 @@ fn call_in_line(t: &str) -> LineCall<'_> {
     }
     let callee = rest.match_indices('@').find_map(|(at, _)| {
         let name = &rest[at + 1..];
-        let end = name.find(|c: char| c == '(' || c == ' ' || c == ',')?;
+        let end = name.find(['(', ' ', ','])?;
         (name.as_bytes()[end] == b'(').then(|| &name[..end])
     });
     if callee.is_some_and(|c| c.starts_with("llvm.")) {
@@ -1322,6 +1649,22 @@ fn call_in_line(t: &str) -> LineCall<'_> {
     match callee {
         Some(c) => LineCall::Direct(c),
         None => LineCall::Indirect,
+    }
+}
+
+/// The callee of the call one rendered IR line makes, when it may collect
+/// (the filter of `LlBlock::keep_byte_owners_after_call`).
+pub(super) fn collecting_call(counter: &crate::block::RegCounter, t: &str) -> Option<String> {
+    match call_in_line(t) {
+        LineCall::None => None,
+        LineCall::Invoke | LineCall::Indirect => Some(t.chars().take(120).collect()),
+        LineCall::Direct(callee) => {
+            // A call marked as a leaf gets no safepoint (the module's own
+            // helpers: the view refresh, the index normalization).
+            let leaf =
+                t.contains("\"gc-leaf-function\"") || crate::block::never_collects(counter, callee);
+            (!leaf).then(|| callee.to_owned())
+        }
     }
 }
 
@@ -1386,8 +1729,8 @@ fn emit_compute(blk: &mut crate::block::LlBlock, hold: &TaHold) {
 /// storage can move, at a call, and every call in the live region is
 /// followed by the refresh. Anything else: length 0 (every access takes the
 /// one slow exit). Every load addresses a cell the previous select admitted
-/// or the zeroed frame cell (a zero link and a zero owner word select the
-/// frame cell again), so nothing dereferences a non-cell.
+/// or the zeroed empty cell (a zero link and a zero owner word select the
+/// empty cell again), so nothing dereferences a non-cell.
 fn emit_compute_view(blk: &mut crate::block::LlBlock, hold: &TaHold) {
     let value = blk.load(DOUBLE, &hold.source);
     let (len, data) = view_pair(blk, &value, &hold.empty, &hold.brands);

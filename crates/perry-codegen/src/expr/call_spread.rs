@@ -47,7 +47,7 @@ use crate::rooting::{self, Arg, Repr};
 use crate::type_analysis::receiver_class_name;
 use crate::types::{DOUBLE, I32, I64, PTR};
 
-use super::{downgrade_buffer_aliases_in_expr, lower_expr, nanbox_pointer_inline, FnCtx};
+use super::{FnCtx, downgrade_buffer_aliases_in_expr, lower_expr, nanbox_pointer_inline};
 
 /// The expression a call argument carries, whatever its spread-ness.
 fn call_arg_expr(a: &CallArg) -> &Expr {
@@ -112,6 +112,13 @@ pub(crate) fn bundle_args_rooted<'f, R>(
     )
 }
 
+/// Does [`emit_spread_append`] pass `operand`'s value to the runtime's drain,
+/// with no form of its own for it?
+pub(crate) fn spread_takes_the_drain(ctx: &FnCtx<'_>, operand: &Expr) -> bool {
+    !crate::codegen::arguments::is_elided_arguments_spread(ctx, operand)
+        && crate::proto_constants::iterator_member_site(ctx, operand).is_none()
+}
+
 /// Append spread operand `operand` (its value `part_box`) to the rooted
 /// argument accumulator: `js_array_spread_append`, the complete drain. When
 /// the operand is an instance of a known class whose `[Symbol.iterator]` is a
@@ -163,6 +170,59 @@ pub(crate) fn emit_spread_append(
     ctx.current_block = merge;
 }
 
+/// The array `js_closure_call_apply_with_spread` reads the values of the
+/// spread operand `operand` (its value `value`) from: an Array nobody can
+/// observe the iteration of is that array itself, not a copy.
+pub(crate) fn emit_last_spread_handle(ctx: &mut FnCtx<'_>, operand: &Expr, value: &str) -> String {
+    if crate::codegen::arguments::is_elided_arguments_spread(ctx, operand) {
+        // G8: the bundle itself when the walk is the element copy (the
+        // consumer copies the elements out), else the drain over the rebuilt
+        // Arguments object.
+        return emit_elided_arguments_spread_handle(ctx, value);
+    }
+    ctx.block()
+        .call(I64, "js_array_like_to_array", &[(DOUBLE, value)])
+}
+
+/// Call the function value `callee` with the arguments `regular`, then the
+/// elements of the array `spread_handle`.
+pub(crate) fn emit_closure_apply(
+    ctx: &mut FnCtx<'_>,
+    callee: &str,
+    this: &str,
+    regular: &[String],
+    spread_handle: &str,
+) -> String {
+    let count = regular.len();
+    let regs_ptr = if count == 0 {
+        "null".to_string()
+    } else {
+        let buf_reg = ctx.func.alloca_entry_array(DOUBLE, count);
+        for (idx, v) in regular.iter().enumerate() {
+            let slot = ctx
+                .block()
+                .gep(DOUBLE, &buf_reg, &[(I64, &idx.to_string())]);
+            ctx.block().store(DOUBLE, v, &slot);
+        }
+        let ptr_reg = ctx.block().next_reg();
+        ctx.block().emit_raw(format!(
+            "{ptr_reg} = getelementptr [{count} x double], ptr {buf_reg}, i64 0, i64 0"
+        ));
+        ptr_reg
+    };
+    crate::lower_call::call_naming_callee(
+        ctx,
+        "js_closure_call_apply_with_spread",
+        &[
+            (DOUBLE, callee),
+            (I64, this),
+            (crate::types::PTR, &regs_ptr),
+            (I64, &count.to_string()),
+            (I64, spread_handle),
+        ],
+    )
+}
+
 /// G8, the closure-callee arm's single spread source: the handle
 /// `js_closure_call_apply_with_spread` copies its spread arguments from.
 fn emit_elided_arguments_spread_handle(ctx: &mut FnCtx<'_>, bundle: &str) -> String {
@@ -202,6 +262,12 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
     let value = lower_call_spread(ctx, expr);
     ctx.strings.replace_pending_callee_text(enclosing_text);
     value
+}
+
+/// The id of a by-name spread call whose method was read before the arguments.
+pub(crate) fn looked_up_id(ctx: &mut FnCtx<'_>, method_id: &str) -> String {
+    let bit = (crate::runtime_abi::METHOD_SITE_LOOKED_UP as i64).to_string();
+    ctx.block().or(I64, method_id, &bit)
 }
 
 /// The by-name apply call of `recv.method(...args)`: the entry that takes the
@@ -251,6 +317,12 @@ fn lower_call_spread(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 }
             }
 
+            if let Some(value) =
+                crate::lower_array_method::try_lower_proven_spread_push(ctx, callee, args)?
+            {
+                return Ok(value);
+            }
+
             if let Expr::ObjectSuperPropertyGet { receiver, .. } = callee.as_ref() {
                 return rooting::with_rooted_group(ctx, 2, |ctx, group| {
                     let recv = group.lower(ctx, receiver, true)?;
@@ -267,59 +339,72 @@ fn lower_call_spread(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 });
             }
 
+            if let Some(site) = super::private_field_site::private_callee(ctx, callee) {
+                return rooting::with_rooted_group(ctx, 2, |ctx, group| {
+                    let recv = group.lower(ctx, site.receiver(), true)?;
+                    let object = group.reread(ctx, recv)?;
+                    let function = site.read(ctx, &object)?;
+                    let function = group.adopt(ctx, callee, &function, true);
+                    bundle_args_rooted(ctx, args, false, |ctx, array| {
+                        let function = group.reread(ctx, function)?;
+                        let receiver = group.reread(ctx, recv)?;
+                        Ok(ctx.block().call(
+                            DOUBLE,
+                            "js_method_call_value_apply",
+                            &[(DOUBLE, &function), (DOUBLE, &receiver), (I64, array)],
+                        ))
+                    })
+                });
+            }
+
             if let Expr::PropertyGet {
                 object, property, ..
             } = callee.as_ref()
-            {
-                if let [CallArg::Expr(receiver), CallArg::Spread(list)] = args.as_slice() {
-                    if property == "call"
-                        && matches!(crate::type_analysis::static_type_of(ctx, list),
+                && let [CallArg::Expr(receiver), CallArg::Spread(list)] = args.as_slice()
+                && property == "call"
+                && matches!(crate::type_analysis::static_type_of(ctx, list),
                         Some(perry_hir::types::Type::Named(name)) if name == "__perry_arguments_object")
-                        && super::method_site::method_site_enabled(ctx, property, 2)
-                    {
-                        let bundle =
-                            crate::codegen::arguments::is_elided_arguments_spread(ctx, list);
-                        return rooting::with_rooted_group(ctx, 4, |ctx, group| {
-                            let target = group.lower(ctx, object, true)?;
-                            let target_value = group.reread(ctx, target)?;
-                            let key = ctx.strings.intern(property);
-                            let global = ctx.strings.static_dispatch_global(key);
-                            let method_id =
-                                crate::strings::emit_static_dispatch_id(ctx.block(), &global);
-                            let lookup = super::method_site::emit_method_site_lookup(
-                                ctx,
-                                property,
-                                &target_value,
-                                &method_id,
-                                &[],
-                            );
-                            let method = group.adopt_emitted(ctx, Repr::Boxed, &lookup.value, true);
-                            let receiver = group.lower(ctx, receiver, true)?;
-                            let list = group.lower(ctx, list, true)?;
-                            let target = group.reread(ctx, target)?;
-                            let method = group.reread_emitted(ctx, method);
-                            let receiver = group.reread(ctx, receiver)?;
-                            let list = group.reread(ctx, list)?;
-                            // G8: an elided binding's operand is its bundle.
-                            let helper = if bundle {
-                                "js_arguments_bundle_call_spread"
-                            } else {
-                                "js_arguments_call_spread"
-                            };
-                            Ok(ctx.block().call(
-                                DOUBLE,
-                                helper,
-                                &[
-                                    (DOUBLE, &method),
-                                    (DOUBLE, &target),
-                                    (I64, &method_id),
-                                    (DOUBLE, &receiver),
-                                    (DOUBLE, &list),
-                                ],
-                            ))
-                        });
-                    }
-                }
+                && super::method_site::method_site_enabled(ctx, property, 2)
+            {
+                let bundle = crate::codegen::arguments::is_elided_arguments_spread(ctx, list);
+                return rooting::with_rooted_group(ctx, 4, |ctx, group| {
+                    let target = group.lower(ctx, object, true)?;
+                    let target_value = group.reread(ctx, target)?;
+                    let key = ctx.strings.intern(property);
+                    let global = ctx.strings.static_dispatch_global(key);
+                    let method_id = crate::strings::emit_static_dispatch_id(ctx.block(), &global);
+                    let lookup = super::method_site::emit_method_site_lookup(
+                        ctx,
+                        property,
+                        &target_value,
+                        &method_id,
+                        &[],
+                    );
+                    let method = group.adopt_emitted(ctx, Repr::Boxed, &lookup.value, true);
+                    let receiver = group.lower(ctx, receiver, true)?;
+                    let list = group.lower(ctx, list, true)?;
+                    let target = group.reread(ctx, target)?;
+                    let method = group.reread_emitted(ctx, method);
+                    let receiver = group.reread(ctx, receiver)?;
+                    let list = group.reread(ctx, list)?;
+                    // G8: an elided binding's operand is its bundle.
+                    let helper = if bundle {
+                        "js_arguments_bundle_call_spread"
+                    } else {
+                        "js_arguments_call_spread"
+                    };
+                    Ok(ctx.block().call(
+                        DOUBLE,
+                        helper,
+                        &[
+                            (DOUBLE, &method),
+                            (DOUBLE, &target),
+                            (I64, &method_id),
+                            (DOUBLE, &receiver),
+                            (DOUBLE, &list),
+                        ],
+                    ))
+                });
             }
             let spread_count = args
                 .iter()
@@ -352,43 +437,41 @@ fn lower_call_spread(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             if let Expr::PropertyGet {
                 object, property, ..
             } = callee.as_ref()
+                && matches!(object.as_ref(), Expr::GlobalGet(_))
+                && matches!(
+                    property.as_str(),
+                    "log" | "info" | "warn" | "error" | "debug"
+                )
             {
-                if matches!(object.as_ref(), Expr::GlobalGet(_))
-                    && matches!(
-                        property.as_str(),
-                        "log" | "info" | "warn" | "error" | "debug"
-                    )
-                {
-                    if !crate::builtin_proto::console_intrinsic_proven(ctx, callee) {
-                        // The real call: `globalThis.console.<m>(...args)`.
-                        let real = Expr::CallSpread {
-                            byte_offset: 0,
-                            byte_end: 0,
-                            callee: Box::new(Expr::property_get_unsited(
-                                Box::new(Expr::property_get_unsited(
-                                    Box::new(Expr::GlobalThisExpr),
-                                    "console".to_string(),
-                                )),
-                                property.clone(),
+                if !crate::builtin_proto::console_intrinsic_proven(ctx, callee) {
+                    // The real call: `globalThis.console.<m>(...args)`.
+                    let real = Expr::CallSpread {
+                        byte_offset: 0,
+                        byte_end: 0,
+                        callee: Box::new(Expr::property_get_unsited(
+                            Box::new(Expr::property_get_unsited(
+                                Box::new(Expr::GlobalThisExpr),
+                                "console".to_string(),
                             )),
-                            args: args.to_vec(),
-                            type_args: Vec::new(),
-                            callee_text: None,
-                        };
-                        return lower_expr(ctx, &real);
-                    }
-                    let runtime_fn = match property.as_str() {
-                        "info" => "js_console_info_spread",
-                        "debug" => "js_console_debug_spread",
-                        "warn" => "js_console_warn_spread",
-                        "error" => "js_console_error_spread",
-                        _ => "js_console_log_spread",
+                            property.clone(),
+                        )),
+                        args: args.to_vec(),
+                        type_args: Vec::new(),
+                        callee_text: None,
                     };
-                    return bundle_args_rooted(ctx, args, false, |ctx, acc| {
-                        ctx.block().call_void(runtime_fn, &[(I64, acc)]);
-                        Ok(double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED)))
-                    });
+                    return lower_expr(ctx, &real);
                 }
+                let runtime_fn = match property.as_str() {
+                    "info" => "js_console_info_spread",
+                    "debug" => "js_console_debug_spread",
+                    "warn" => "js_console_warn_spread",
+                    "error" => "js_console_error_spread",
+                    _ => "js_console_log_spread",
+                };
+                return bundle_args_rooted(ctx, args, false, |ctx, acc| {
+                    ctx.block().call_void(runtime_fn, &[(I64, acc)]);
+                    Ok(double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED)))
+                });
             }
 
             // THR2: `f(...args)` on a module function is the plain call with
@@ -396,29 +479,46 @@ fn lower_call_spread(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // parameters come from the admitted source or from the drain's
             // fresh vector, and a rest or `arguments` array is never the
             // caller's source.
-            if let Expr::FuncRef(fid) = callee.as_ref() {
-                if let (Some(fname), Some((declared, has_rest, synthetic_is_rest))) = (
+            // A local bound to such a function is called as the function.
+            let function = match callee.as_ref() {
+                Expr::FuncRef(fid) => Some(*fid),
+                Expr::LocalGet(id) => ctx.local_func_ref_ids.get(id).copied(),
+                _ => None,
+            };
+            if let Some(fid) = &function
+                && let (Some(fname), Some((declared, has_rest, synthetic_is_rest))) = (
                     ctx.func_names.get(fid).cloned(),
                     ctx.func_signatures.get(fid).copied(),
-                ) {
-                    // `(fixed, rest, arguments)`, the plain call's ABI
-                    // (`lower_call/func_ref.rs`): the fixed parameters, then
-                    // the `...rest` array, then the synthetic `arguments`.
-                    let abi = match (ctx.func_synthetic_arguments.contains(fid), has_rest) {
-                        (false, false) => Some((declared, false, false)),
-                        (false, true) => Some((declared.saturating_sub(1), true, false)),
-                        (true, true) if synthetic_is_rest => {
-                            Some((declared.saturating_sub(1), false, true))
-                        }
-                        (true, true) => Some((declared.saturating_sub(2), true, true)),
-                        (true, false) => None,
-                    };
-                    if let Some((fixed, rest, arguments)) = abi {
-                        return crate::lower_call::property_get::lower_function_spread_call(
-                            ctx, &fname, args, fixed, rest, arguments,
-                        );
+                )
+            {
+                // `(fixed, rest, arguments)`, the plain call's ABI
+                // (`lower_call/func_ref.rs`): the fixed parameters, then
+                // the `...rest` array, then the synthetic `arguments`.
+                let abi = match (ctx.func_synthetic_arguments.contains(fid), has_rest) {
+                    (false, false) => Some((declared, false, false)),
+                    (false, true) => Some((declared.saturating_sub(1), true, false)),
+                    (true, true) if synthetic_is_rest => {
+                        Some((declared.saturating_sub(1), false, true))
                     }
+                    (true, true) => Some((declared.saturating_sub(2), true, true)),
+                    (true, false) => None,
+                };
+                if let Some((fixed, rest, arguments)) = abi {
+                    if let Expr::LocalGet(id) = callee.as_ref() {
+                        super::tdz_module_check::lower_read_of_known_local(ctx, *id)?;
+                    }
+                    return crate::lower_call::property_get::lower_function_spread_call(
+                        ctx, &fname, args, fixed, rest, arguments,
+                    );
                 }
+            }
+
+            if let Expr::LocalGet(id) = callee.as_ref()
+                && let Some(body) = crate::lower_call::proven_call::SoleBody::of_local(ctx, *id)
+            {
+                return crate::lower_call::property_get::lower_value_spread_call(
+                    ctx, callee, &body, args,
+                );
             }
 
             // Method-call shape `recv.method(...args)` on an any-typed receiver
@@ -484,8 +584,8 @@ fn lower_call_spread(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 if !skip {
                     // THR2: the plain call's dispatch, method selected before
                     // the arguments, with the spread argument producer.
-                    if !accessor {
-                        if let Some(result) =
+                    if !accessor
+                        && let Some(result) =
                             crate::lower_call::property_get::try_lower_instance_method_spread_call(
                                 ctx,
                                 object,
@@ -494,9 +594,8 @@ fn lower_call_spread(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                                 *byte_offset,
                                 callee,
                             )?
-                        {
-                            return Ok(result);
-                        }
+                    {
+                        return Ok(result);
                     }
                     // #11910: the method is read before arguments that can
                     // observe it. A static getter can write the spread array.
@@ -512,7 +611,7 @@ fn lower_call_spread(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                             ctx, args,
                         );
                     if observes {
-                        use crate::lower_call::lookup_first::{lower, Args, Key};
+                        use crate::lower_call::lookup_first::{Args, Key, lower};
                         return lower(
                             ctx,
                             object,
@@ -525,6 +624,7 @@ fn lower_call_spread(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                                     ctx.block(),
                                     &dispatch_global,
                                 );
+                                let method_id = looked_up_id(ctx, &method_id);
                                 emit_method_apply_by_id(ctx, &p.recv, &method_id, &p.array)
                             },
                         );
@@ -563,10 +663,15 @@ fn lower_call_spread(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // binds `this = recv`; a receiver whose read nothing can observe
             // takes `js_native_call_method_value_apply`. An array element
             // (`fns[i](...args)`) is a property reference too.
-            if let Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. } =
-                callee.as_ref()
+            // So is a member of a binding known to hold a Proxy.
+            if let Expr::IndexGet { object, index, .. }
+            | Expr::RegionOut { object, index, .. }
+            | Expr::ProxyGet {
+                proxy: object,
+                key: index,
+            } = callee.as_ref()
             {
-                use crate::lower_call::lookup_first::{lower, Args, Key};
+                use crate::lower_call::lookup_first::{Args, Key, lower};
                 return lower(
                     ctx,
                     object,
@@ -574,8 +679,8 @@ fn lower_call_spread(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     Args::Spread(args),
                     |ctx, p| {
                         let key = p.key.as_deref().expect("computed key");
-                        ctx.block().call(
-                            DOUBLE,
+                        crate::lower_call::call_naming_callee(
+                            ctx,
                             "js_native_call_method_value_apply",
                             &[(DOUBLE, &p.recv), (DOUBLE, key), (I64, &p.array)],
                         )
@@ -676,7 +781,7 @@ fn lower_call_spread(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 .map(|fs| args[fs + 1..].iter().any(|a| matches!(a, CallArg::Expr(_))))
                 .unwrap_or(false);
 
-            let (regs_ptr, regs_len, spread_handle) = if interleaved {
+            let (regs, spread_handle) = if interleaved {
                 // Build one array containing every arg in source order, then
                 // apply it as the entire argument list.
                 //
@@ -687,7 +792,7 @@ fn lower_call_spread(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 // between this `if` and that call has to root the handle again.
                 let acc_handle =
                     bundle_args_rooted(ctx, args, false, |_ctx, acc| Ok(acc.to_string()))?;
-                ("null".to_string(), "0".to_string(), acc_handle)
+                (Vec::new(), acc_handle)
             } else {
                 // Regular args are evaluated first, in source order, and each
                 // is rooted across the ones after it AND across the spread
@@ -716,42 +821,19 @@ fn lower_call_spread(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                         })
                         .expect("spread_count == 1 guarantees one Spread");
                     let arr_box = lower_expr(ctx, spread_expr)?;
-                    if crate::codegen::arguments::is_elided_arguments_spread(ctx, spread_expr) {
-                        // G8: the bundle itself when the walk is the element
-                        // copy (the helper below copies the elements out),
-                        // else the drain over the rebuilt Arguments object.
-                        emit_elided_arguments_spread_handle(ctx, &arr_box)
-                    } else {
-                        let blk = ctx.block();
-                        blk.call(I64, "js_array_like_to_array", &[(DOUBLE, &arr_box)])
-                    }
+                    emit_last_spread_handle(ctx, spread_expr, &arr_box)
                 } else {
                     // Concat all spread sources into a fresh array. Same
                     // escaped-register argument as the interleaved arm above:
                     // the consuming call is the next emission.
                     bundle_args_rooted(ctx, args, true, |_ctx, acc| Ok(acc.to_string()))?
                 };
-                // Marshal the regular args into a stack buffer (or null/0 if none).
-                let (regs_ptr, regs_len) = if regular_count == 0 {
-                    ("null".to_string(), "0".to_string())
-                } else {
-                    let buf_reg = ctx.func.alloca_entry_array(DOUBLE, regular_count);
-                    for (idx, root) in regs_roots.iter().enumerate() {
-                        let v = regs_group.reread(ctx, *root)?;
-                        let slot = ctx
-                            .block()
-                            .gep(DOUBLE, &buf_reg, &[(I64, &format!("{}", idx))]);
-                        ctx.block().store(DOUBLE, &v, &slot);
-                    }
-                    let ptr_reg = ctx.block().next_reg();
-                    ctx.block().emit_raw(format!(
-                        "{} = getelementptr [{} x double], ptr {}, i64 0, i64 0",
-                        ptr_reg, regular_count, buf_reg
-                    ));
-                    (ptr_reg, regular_count.to_string())
-                };
+                let regs = regs_roots
+                    .iter()
+                    .map(|root| regs_group.reread(ctx, *root))
+                    .collect::<Result<Vec<String>>>()?;
                 regs_group.release(ctx);
-                (regs_ptr, regs_len, spread_handle)
+                (regs, spread_handle)
             };
 
             // Re-read below every allocation above: the slot is a mutable root
@@ -765,17 +847,7 @@ fn lower_call_spread(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 // `f(...xs)`: a plain call.
                 None => crate::expr::body_call::JS_THIS_UNDEFINED.to_string(),
             };
-            let result = crate::lower_call::call_naming_callee(
-                ctx,
-                "js_closure_call_apply_with_spread",
-                &[
-                    (DOUBLE, &cb_box),
-                    (I64, &this),
-                    (crate::types::PTR, &regs_ptr),
-                    (I64, &regs_len),
-                    (I64, &spread_handle),
-                ],
-            );
+            let result = emit_closure_apply(ctx, &cb_box, &this, &regs, &spread_handle);
             // After the call: the helper allocates while it reads the slot.
             callee_group.release(ctx);
             Ok(result)

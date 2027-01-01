@@ -128,10 +128,12 @@ fn arguments_come_only_from_own_properties() {
     );
 }
 
+#[cfg(unix)]
 fn mcp(line: &str) -> Option<String> {
     super::mcp::reply(line)
 }
 
+#[cfg(unix)]
 #[test]
 fn the_mcp_server_initializes_and_lists_named_tools() {
     register_calc();
@@ -153,6 +155,7 @@ fn the_mcp_server_initializes_and_lists_named_tools() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn the_mcp_server_calls_tools_through_the_table() {
     register_calc();
@@ -191,4 +194,15 @@ fn the_mcp_server_calls_tools_through_the_table() {
         mcp(r#"{"jsonrpc":"2.0","method":"notifications/cancelled"}"#),
         None
     );
+}
+
+#[test]
+fn retiring_an_arena_removes_only_its_tool_receivers() {
+    register_calc();
+    let class = TOOLS.lock().unwrap()[0].class;
+    let addr = (class.to_bits() & crate::value::POINTER_MASK) as usize;
+    crate::arena::thread_exit::release_freed_ranges(&[(addr + 8, addr + 16)]);
+    assert_eq!(TOOLS.lock().unwrap().len(), 3);
+    crate::arena::thread_exit::release_freed_ranges(&[(addr, addr + 8)]);
+    assert!(TOOLS.lock().unwrap().is_empty());
 }

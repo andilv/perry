@@ -42,6 +42,7 @@
 //! result is [`SubpathImportOutcome::NotDefined`]) — consistent with
 //! `resolve_package_entry`'s pruned-target tolerance.
 
+use perry_parser::reads::{self, AskPath};
 use std::cmp::Ordering;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -175,12 +176,12 @@ pub(crate) fn resolve_subpath_import(
     let mut dir = importer_path.parent();
     while let Some(d) = dir {
         let pkg_json_path = d.join("package.json");
-        if pkg_json_path.is_file() {
-            if let Some(imports) = read_imports_map(&pkg_json_path) {
-                // Nearest package.json WITH an `imports` object wins; its
-                // verdict is final (no further walking).
-                return resolve_imports_field(specifier, d, &pkg_json_path, &imports, conditions);
-            }
+        if pkg_json_path.ask_is_file()
+            && let Some(imports) = read_imports_map(&pkg_json_path)
+        {
+            // Nearest package.json WITH an `imports` object wins; its
+            // verdict is final (no further walking).
+            return resolve_imports_field(specifier, d, &pkg_json_path, &imports, conditions);
         }
         // Never cross a node_modules boundary into an outer package's scope.
         if d.file_name().is_some_and(|n| n == "node_modules") {
@@ -193,7 +194,7 @@ pub(crate) fn resolve_subpath_import(
 
 /// Read the `"imports"` object from a package.json, if present and an object.
 fn read_imports_map(pkg_json_path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let content = std::fs::read_to_string(pkg_json_path).ok()?;
+    let content = reads::read_to_string(pkg_json_path).ok()?;
     let json: serde_json::Value = serde_json::from_str(&content).ok()?;
     match json.get("imports") {
         Some(serde_json::Value::Object(map)) => Some(map.clone()),
@@ -211,19 +212,19 @@ fn resolve_imports_field(
     conditions: &[&str],
 ) -> Result<SubpathImportOutcome, SubpathImportError> {
     // Exact (non-pattern) key.
-    if !specifier.contains('*') {
-        if let Some(target) = imports.get(specifier) {
-            return Ok(resolve_target(
-                specifier,
-                package_dir,
-                package_json,
-                target,
-                "",
-                false,
-                conditions,
-            )?
-            .unwrap_or(SubpathImportOutcome::NotDefined));
-        }
+    if !specifier.contains('*')
+        && let Some(target) = imports.get(specifier)
+    {
+        return Ok(resolve_target(
+            specifier,
+            package_dir,
+            package_json,
+            target,
+            "",
+            false,
+            conditions,
+        )?
+        .unwrap_or(SubpathImportOutcome::NotDefined));
     }
 
     // Wildcard keys: best match = longest prefix before the `*`, ties broken
@@ -338,8 +339,8 @@ fn resolve_target(
         // that fails to resolve falls through to the next condition.
         serde_json::Value::Object(map) => {
             for cond in conditions {
-                if let Some(value) = map.get(*cond) {
-                    if let Some(outcome) = resolve_target(
+                if let Some(value) = map.get(*cond)
+                    && let Some(outcome) = resolve_target(
                         key,
                         package_dir,
                         package_json,
@@ -347,9 +348,9 @@ fn resolve_target(
                         captured,
                         pattern,
                         conditions,
-                    )? {
-                        return Ok(Some(outcome));
-                    }
+                    )?
+                {
+                    return Ok(Some(outcome));
                 }
             }
             Ok(None)
@@ -449,7 +450,7 @@ fn resolve_target_string(
     // `index` files) like the relative-import and tsconfig-paths resolvers do.
     match resolve_with_extensions(&normalized) {
         Some(found) => {
-            let canonical = found.canonicalize().unwrap_or(found);
+            let canonical = found.ask_canonicalize().unwrap_or(found);
             Ok(Some(SubpathImportOutcome::File(canonical)))
         }
         None => Ok(None),

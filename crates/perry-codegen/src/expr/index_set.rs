@@ -20,30 +20,39 @@
 //! across BOTH the key and the value — falls out of the list order instead of
 //! being a hand-written `recv_collects`, which is easy to get wrong (#7638, #7639).
 
+use crate::expr::index::IndexSetMode;
+use crate::expr::index_set_guarded::InboundsStoreMode;
+use crate::expr::index_set_packed_loop::PackedStoreMode;
+use crate::expr::record_value::AccessRecord;
+use crate::expr::record_value::FactsRecord;
+use crate::expr::record_value::ValueRecord;
 use anyhow::Result;
 use perry_hir::{BinaryOp, Expr};
 
-use crate::nanbox::{double_literal, POINTER_MASK_I64};
+use crate::nanbox::{POINTER_MASK_I64, double_literal};
 use crate::native_value::{
     BoundsState, BufferAccessMode, ExpectedNativeRep, LoweredValue, MaterializationReason,
     NativeRep, SemanticKind,
 };
 use crate::rooting;
-use crate::type_analysis::{is_array_expr, is_numeric_expr, is_string_expr, receiver_class_name};
+use crate::type_analysis::{
+    is_array_expr, is_claimed_string_key, is_numeric_expr, is_string_expr, receiver_class_name,
+};
 use crate::types::{DOUBLE, I32, I64};
 
 use super::index_get::load_packed_loop_index_i32;
 pub(super) use super::index_get::packed_f64_loop_fact;
+use super::index_set_head::{emit_local_box_writeback, may_assign, store_into_assignable};
 use super::index_set_packed_loop::lower_packed_numeric_loop_index_set;
 use super::index_set_typed_array::lower_inline_dyn_typed_array_set;
 use super::{
-    array_store_needs_layout_note, array_store_needs_write_barrier,
+    BufferAccessSpec, FnCtx, PackedF64LoopFact, PackedNumericLoopKind, TypedFeedbackContract,
+    TypedFeedbackKind, array_store_needs_layout_note, array_store_needs_write_barrier,
     attach_buffer_view_pointer_state_for_expr, buffer_access_materialization_reason,
-    emit_root_nanbox_store_on_block, emit_typed_feedback_register_site, emit_write_barrier,
+    emit_root_nanbox_store_on_block, emit_typed_feedback_register_site,
     expr_has_numeric_pointer_free_array_layout, int_range_expr, lower_buffer_store, lower_expr,
     lower_expr_native, lower_index_set_fast, lower_typed_array_store, materialize_js_value,
-    nanbox_pointer_inline, raw_f64_layout_fact, unbox_str_handle, unbox_to_i64, BufferAccessSpec,
-    FnCtx, PackedF64LoopFact, PackedNumericLoopKind, TypedFeedbackContract, TypedFeedbackKind,
+    nanbox_pointer_inline, raw_f64_layout_fact, unbox_str_handle, unbox_to_i64,
 };
 
 pub(super) fn canonicalize_raw_f64_numeric_store_value(
@@ -70,13 +79,15 @@ fn lower_value_for_optional_barrier(
             None,
             "write_barrier.elided_non_pointer_child",
             &lowered_js,
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec!["reason=statically_non_pointer_child".to_string()],
+            AccessRecord {
+                bounds_state: None,
+                alias_state: None,
+                access_mode: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec!["reason=statically_non_pointer_child".to_string()],
+            },
         );
         return Ok((value_double, None));
     }
@@ -99,12 +110,14 @@ fn lower_value_for_dynamic_index_set(
         None,
         consumer,
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        vec![format!("boxed_at={boxed_at}")],
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![format!("boxed_at={boxed_at}")],
+        },
     );
     Ok((value_double, value_bits))
 }
@@ -179,8 +192,11 @@ fn numeric_index_has_integer_array_index_proof(ctx: &FnCtx<'_>, index: &Expr) ->
         Expr::Integer(i) => (0..=i32::MAX as i64).contains(i),
         Expr::Number(n) => n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= i32::MAX as f64,
         Expr::Binary {
-            op, left, right, ..
-        } if matches!(op, BinaryOp::BitAnd) => bitand_has_nonnegative_i32_mask(left, right),
+            op: BinaryOp::BitAnd,
+            left,
+            right,
+            ..
+        } => bitand_has_nonnegative_i32_mask(left, right),
         Expr::LocalGet(id) => {
             ctx.integer_locals.contains(id)
                 && ctx.i32_counter_slots.contains_key(id)
@@ -269,34 +285,48 @@ fn typed_array_index_needs_runtime_key(ctx: &FnCtx<'_>, object: &Expr, index: &E
         && !numeric_index_has_loop_array_index_proof(ctx, object, index)
 }
 
+/// How the store is named and what is known of it.
+pub(crate) struct RuntimeKeyStore<'a> {
+    pub(crate) source_label: &'a str,
+    /// #9394: the assignment's own `Throw` flag, carried to the runtime helper
+    /// so a rejected element write is a TypeError only in strict code.
+    pub(crate) assignment_strict: bool,
+    /// Key signs: what the facts prove of this store's key (`index_key::
+    /// store_key_fact`).
+    pub(crate) key: Option<super::index_key::KeyFact>,
+    /// The receiver's rep when the rep-keyed store takes the site
+    /// (`index_set_rep::fact`).
+    pub(crate) rep: Option<super::index_get::proven_array::RepRead>,
+}
+
+/// The rep-keyed store's value proof (`index_set_rep::emit`): native fp
+/// arithmetic, or a value the facts prove a Number, is a plain double.
+fn rep_value_is_plain(ctx: &FnCtx<'_>, value: &Expr) -> bool {
+    crate::type_analysis::expr_produces_canonical_raw_f64(ctx, value)
+        || super::facts_canonical::of(ctx, value) == Some(super::facts_canonical::Num::Number)
+}
+
 fn lower_array_index_set_via_runtime_key(
     ctx: &mut FnCtx<'_>,
     object: &Expr,
     index: &Expr,
     value: &Expr,
-    source_label: &str,
-    // #9394: the assignment's own `Throw` flag, carried to the runtime helper
-    // so a rejected element write is a TypeError only in strict code.
-    assignment_strict: bool,
-    // Key signs: what the facts prove of this store's key (`index_key::
-    // store_key_fact`).
-    key: Option<super::index_key::KeyFact>,
-    // The receiver's rep when the rep-keyed store takes the site
-    // (`index_set_rep::fact`).
-    rep: Option<super::index_get::proven_array::RepRead>,
+    RuntimeKeyStore {
+        source_label,
+        assignment_strict,
+        key,
+        rep,
+    }: RuntimeKeyStore<'_>,
 ) -> Result<String> {
     let layout_note_needed = array_store_needs_layout_note(ctx, object, value);
+    let may_assign = matches!(object, Expr::LocalGet(id) if may_assign(ctx, *id, &[index, value]));
     // A value the facts prove a Number (`a[j] ?? 0` over an Array of
     // Numbers whose static type says nothing) selects the guarded store's
     // number-over-number arm as a statically numeric one does: the arm
     // tests the value itself, so this is a choice of code, not a proof.
     let value_is_numeric = is_numeric_expr(ctx, value)
         || super::facts_canonical::of(ctx, value) == Some(super::facts_canonical::Num::Number);
-    // The rep-keyed store's value proof (`index_set_rep::emit`): native fp
-    // arithmetic, or a value the facts prove a Number, is a plain double.
-    let value_plain = rep.is_some()
-        && (crate::type_analysis::expr_produces_canonical_raw_f64(ctx, value)
-            || super::facts_canonical::of(ctx, value) == Some(super::facts_canonical::Num::Number));
+    let value_plain = rep.is_some() && rep_value_is_plain(ctx, value);
     // #7341, same hazard as the packed path: the receiver is live across both
     // `index` and `value` lowering, and an allocating RHS is a collection
     // point. Without this the store writes through a pre-evacuation address.
@@ -319,15 +349,15 @@ fn lower_array_index_set_via_runtime_key(
                 lower_expr(ctx, index)?
             };
             let value_needs_barrier = array_store_needs_write_barrier(ctx, value);
-            let (val_double, val_bits) = lower_value_for_dynamic_index_set(
+            let (val_double, _) = lower_value_for_dynamic_index_set(
                 ctx,
                 value,
                 "index_set.array_runtime_key_value_bits",
                 "array_runtime_key_set_helper_edge",
             )?;
-            Ok((idx_double, value_needs_barrier, val_double, val_bits))
+            Ok((idx_double, value_needs_barrier, val_double))
         },
-        |ctx, vals, (idx_double, value_needs_barrier, val_double, val_bits)| {
+        |ctx, vals, (idx_double, value_needs_barrier, val_double)| {
             let arr_box = vals[0].clone();
             // The key is only statically NUMERIC: a fractional, negative,
             // non-finite or >i32 value names a property, not an element, so it
@@ -349,11 +379,13 @@ fn lower_array_index_set_via_runtime_key(
                 emit_array_runtime_key_store(
                     ctx,
                     object,
-                    &arr_box,
-                    &idx_double,
-                    &val_double,
-                    &val_bits,
-                    value_needs_barrier,
+                    may_assign,
+                    LoweredKeyStore {
+                        arr_box: &arr_box,
+                        idx_double: &idx_double,
+                        val_double: &val_double,
+                        value_needs_barrier,
+                    },
                     source_label,
                     assignment_strict,
                 )
@@ -367,10 +399,14 @@ fn lower_array_index_set_via_runtime_key(
                     &guard_idx_i32,
                     &val_double,
                     "idxset.runtime_key",
-                    layout_note_needed,
-                    value_needs_barrier,
-                    value_is_numeric,
-                    super::index_set_guarded::AppendGrow::for_receiver(object),
+                    InboundsStoreMode {
+                        layout_note_needed,
+                        write_barrier_needed: value_needs_barrier,
+                        value_is_numeric,
+                        append_grow: super::index_set_guarded::AppendGrow::for_receiver(
+                            object, may_assign,
+                        ),
+                    },
                     exact,
                 )
             };
@@ -388,7 +424,7 @@ fn lower_array_index_set_via_runtime_key(
                         value_plain,
                         read,
                         guarded,
-                    )?
+                    )
                 }
                 Some(read) => super::index_set_rep::emit(
                     ctx,
@@ -398,10 +434,9 @@ fn lower_array_index_set_via_runtime_key(
                     value_plain,
                     read,
                     exact,
-                )?,
-                None => guarded(ctx)?,
+                ),
+                None => guarded(ctx),
             }
-            Ok(val_double)
         },
     )
 }
@@ -438,102 +473,84 @@ fn try_lower_loop_proven_array_store(
     // in-window `store double`, no guard, no value check, no
     // barrier. Mirrors the masked-window read lane in
     // `index_get.rs`.
-    if let Expr::LocalGet(arr_id) = object {
-        if let Some(fact) =
+    if let Expr::LocalGet(arr_id) = object
+        && let Some(fact) =
             super::masked_window::masked_window_store_fact_for_index(ctx, *arr_id, index)
-        {
-            if super::masked_window::masked_store_rhs_is_genuine_f64(ctx, value) {
-                let arr_box = lower_expr(ctx, object)?;
-                let idx_i32 = super::lower_expr_as_i32(ctx, index)?;
-                let val_double = lower_expr(ctx, value)?;
-                super::masked_window::lower_masked_window_index_set(
-                    ctx,
-                    *arr_id,
-                    &arr_box,
-                    &idx_i32,
-                    &val_double,
-                    &fact,
-                );
-                return Ok(Some(val_double));
-            }
-        }
+        && super::masked_window::masked_store_rhs_is_genuine_f64(ctx, value)
+    {
+        let arr_box = lower_expr(ctx, object)?;
+        let idx_i32 = super::lower_expr_as_i32(ctx, index)?;
+        let val_double = lower_expr(ctx, value)?;
+        super::masked_window::lower_masked_window_index_set(
+            ctx,
+            *arr_id,
+            &arr_box,
+            &idx_i32,
+            &val_double,
+            &fact,
+        );
+        return Ok(Some(val_double));
     }
     // The packed-loop store: the copy's entry guard proved the receiver; an
     // offset or hole-tolerant store takes the fact's side exit.
-    if let Expr::LocalGet(arr_id) = object {
-        if let Some((fact, idx_id, offset)) = packed_f64_loop_fact_for_index(ctx, *arr_id, index) {
-            // Packed-U32 typed-slot stores are not implemented; rather
-            // than abort codegen, let U32 facts fall through to the
-            // generic/bounded array-store path below (correct, just
-            // not the packed fast path).
-            // A dense range copy has no side exit to take: an
-            // iteration must run entirely in one copy, because a
-            // multi-statement body may already have stored. The
-            // matcher admits a store there only with a statically
-            // genuine RHS (`dense_masked_store_rhs_is_admissible`,
-            // this predicate's match-time twin); a store that
-            // reaches here without that proof is matcher/lowering
-            // drift and must not get a side-exiting store.
-            let dense_copy = !fact.allow_holes && fact.window_validated && !fact.affine_indices;
-            let side_exit_forbidden_but_needed =
-                dense_copy && !super::masked_window::masked_store_rhs_is_genuine_f64(ctx, value);
-            debug_assert!(
-                !side_exit_forbidden_but_needed,
-                "dense range store without a genuine-f64 RHS proof"
-            );
-            if !matches!(fact.array_kind, PackedNumericLoopKind::U32)
-                && !side_exit_forbidden_but_needed
-            {
-                if let Some(i32_slot) = ctx.i32_counter_slots.get(&idx_id).cloned() {
-                    let idx_i32 = load_packed_loop_index_i32(ctx, &i32_slot, offset);
-                    return lower_packed_numeric_loop_index_set(
-                        ctx,
-                        *arr_id,
-                        &idx_i32,
-                        value,
-                        &fact.guard_id,
-                        &fact.store_side_exit_label,
-                        fact.array_kind,
-                        fact.allow_holes,
-                    )
-                    .map(Some);
-                }
-            }
+    if let Expr::LocalGet(arr_id) = object
+        && let Some((fact, idx_id, offset)) = packed_f64_loop_fact_for_index(ctx, *arr_id, index)
+    {
+        // Packed-U32 typed-slot stores are not implemented; rather
+        // than abort codegen, let U32 facts fall through to the
+        // generic/bounded array-store path below (correct, just
+        // not the packed fast path).
+        // A dense range copy has no side exit to take: an
+        // iteration must run entirely in one copy, because a
+        // multi-statement body may already have stored. The
+        // matcher admits a store there only with a statically
+        // genuine RHS (`dense_masked_store_rhs_is_admissible`,
+        // this predicate's match-time twin); a store that
+        // reaches here without that proof is matcher/lowering
+        // drift and must not get a side-exiting store.
+        let dense_copy = !fact.allow_holes && fact.window_validated && !fact.affine_indices;
+        let side_exit_forbidden_but_needed =
+            dense_copy && !super::masked_window::masked_store_rhs_is_genuine_f64(ctx, value);
+        debug_assert!(
+            !side_exit_forbidden_but_needed,
+            "dense range store without a genuine-f64 RHS proof"
+        );
+        if !matches!(fact.array_kind, PackedNumericLoopKind::U32)
+            && !side_exit_forbidden_but_needed
+            && let Some(i32_slot) = ctx.i32_counter_slots.get(&idx_id).cloned()
+        {
+            let idx_i32 = load_packed_loop_index_i32(ctx, &i32_slot, offset);
+            return lower_packed_numeric_loop_index_set(
+                ctx,
+                *arr_id,
+                &idx_i32,
+                value,
+                PackedStoreMode {
+                    guard_id: &fact.guard_id,
+                    side_exit_label: &fact.store_side_exit_label,
+                    array_kind: fact.array_kind,
+                    allow_holes: fact.allow_holes,
+                },
+            )
+            .map(Some);
         }
     }
     Ok(None)
 }
 
-/// Write the live array head `new_handle` back to the binding of local `id`:
-/// through its box, else its stack slot, else its module-global root. A
-/// binding with none of these (a closure capture) is left alone and keeps
-/// reaching the array through the forwarding stub. The exact store below and
-/// the guarded tier's append grow (`index_set_guarded::AppendGrow::Local`)
-/// share this chain.
-pub(super) fn emit_local_head_writeback(
-    ctx: &mut FnCtx<'_>,
-    id: u32,
-    new_handle: &str,
-) -> Result<()> {
-    if ctx.boxed_vars.contains(&id) {
-        // Through the box (or, for a boxed id with no box in this context,
-        // the capture / slot / global it falls through to).
-        let new_box = nanbox_pointer_inline(ctx.block(), new_handle);
-        super::array_push::emit_push_writeback(ctx, id, &new_box, "IndexSet")?;
-    } else if let Some(slot) = ctx.locals.get(&id).cloned() {
-        let new_box = nanbox_pointer_inline(ctx.block(), new_handle);
-        ctx.block().store(DOUBLE, &new_box, &slot);
-    } else if let Some(global_name) = ctx.module_globals.get(&id).cloned() {
-        let new_box = nanbox_pointer_inline(ctx.block(), new_handle);
-        let g_ref = format!("@{}", global_name);
-        emit_root_nanbox_store_on_block(ctx.block(), &new_box, &g_ref);
-    }
-    Ok(())
+/// The lowered operands of the store.
+#[derive(Clone, Copy)]
+pub(crate) struct LoweredKeyStore<'a> {
+    pub(crate) arr_box: &'a str,
+    pub(crate) idx_double: &'a str,
+    pub(crate) val_double: &'a str,
+    pub(crate) value_needs_barrier: bool,
 }
 
 /// The exact store for a numeric key the inline tier declined: the helper
 /// resolves `ToPropertyKey`, extends/reallocates, and returns the live head,
-/// which is written back to the receiver's binding.
+/// which is written back to the receiver's binding; with `may_assign`
+/// (`index_set_head::may_assign`) only while that still holds the array.
 ///
 /// #11335: the write-back goes through `emit_push_writeback`, the one storage
 /// chain `push` / `unshift` already use. Storing the new head straight into
@@ -541,22 +558,19 @@ pub(super) fn emit_local_head_writeback(
 /// module-level `var` of a CommonJS module): that slot holds the box pointer, not the value,
 /// so the grown array pointer would overwrite it and later reads would decode an array as a
 /// box.
-#[allow(clippy::too_many_arguments)]
 fn emit_array_runtime_key_store(
     ctx: &mut FnCtx<'_>,
     object: &Expr,
-    arr_box: &str,
-    idx_double: &str,
-    val_double: &str,
-    val_bits: &str,
-    value_needs_barrier: bool,
+    may_assign: bool,
+    LoweredKeyStore {
+        arr_box,
+        idx_double,
+        val_double,
+        value_needs_barrier,
+    }: LoweredKeyStore<'_>,
     source_label: &str,
     assignment_strict: bool,
-) -> Result<()> {
-    let arr_handle = {
-        let blk = ctx.block();
-        unbox_to_i64(blk, arr_box)
-    };
+) -> Result<String> {
     let site_id = emit_typed_feedback_register_site(
         ctx,
         TypedFeedbackKind::ArrayElement,
@@ -564,25 +578,29 @@ fn emit_array_runtime_key_store(
         TypedFeedbackContract::array_set_index_or_string(),
     );
     let strict_flag = if assignment_strict { "1" } else { "0" };
-    let new_handle = ctx.block().call(
-        I64,
-        "js_typed_feedback_array_set_index_or_string",
-        &[
-            (I64, &site_id),
-            (I64, &arr_handle),
-            (DOUBLE, idx_double),
-            (DOUBLE, val_double),
-            (I32, strict_flag),
-        ],
-    );
+    let store = |ctx: &mut FnCtx<'_>| {
+        super::helpers::store_keeping_value(ctx, val_double, value_needs_barrier, |ctx| {
+            ctx.block().call(
+                DOUBLE,
+                "js_typed_feedback_array_set_index_or_string",
+                &[
+                    (I64, &site_id),
+                    (DOUBLE, arr_box),
+                    (DOUBLE, idx_double),
+                    (DOUBLE, val_double),
+                    (I32, strict_flag),
+                ],
+            )
+        })
+    };
+    if let (Expr::LocalGet(id), true) = (object, may_assign) {
+        return Ok(store_into_assignable(ctx, *id, arr_box, store)?.1);
+    }
+    let (new_box, kept) = store(ctx);
     if let Expr::LocalGet(id) = object {
-        emit_local_head_writeback(ctx, *id, &new_handle)?;
+        emit_local_box_writeback(ctx, *id, &new_box)?;
     }
-    if value_needs_barrier {
-        let arr_bits = ctx.block().bitcast_double_to_i64(arr_box);
-        emit_write_barrier(ctx, &arr_bits, val_bits);
-    }
-    Ok(())
+    Ok(kept)
 }
 
 /// #9459: the SLOPPY object-by-name tail for `Expr::IndexSet`.
@@ -646,6 +664,7 @@ fn lower_object_index_set_put_value(
                 // no raw handle is derived from it before this.
                 |ctx| unbox_str_handle(ctx.block(), &key_box),
             );
+            super::builtin_write_guard::check(ctx, index, &obj_box, &key_box, Some(&val_double));
             let strict_flag = if assignment_strict { "1" } else { "0" };
             // The value the runtime kept across an inherited setter.
             Ok(ctx.block().call(
@@ -759,7 +778,8 @@ fn lower_unguarded(
             // persistent global-this singleton (see the matching IndexGet
             // arm above for context).
             if matches!(object.as_ref(), Expr::GlobalGet(_))
-                && (matches!(index.as_ref(), Expr::String(_)) || is_string_expr(ctx, index))
+                && is_string_expr(ctx, index)
+                && !is_claimed_string_key(ctx, index)
             {
                 let global_box = ctx.block().call(DOUBLE, "js_get_global_this", &[]);
                 // #7640 section A: `key_box` is a heap string by construction
@@ -777,6 +797,13 @@ fn lower_unguarded(
                     let val_double = lower_expr(ctx, value)?;
                     let key_box = group.reread(ctx, key_idx)?;
                     let global_box = group.reread_emitted(ctx, global_idx);
+                    super::builtin_write_guard::check(
+                        ctx,
+                        index,
+                        &global_box,
+                        &key_box,
+                        Some(&val_double),
+                    );
                     let (obj_handle, key_handle) = {
                         let blk = ctx.block();
                         // #7640 section D: key first — `unbox_str_handle` can
@@ -792,16 +819,23 @@ fn lower_unguarded(
                         "globalThis[index]",
                         TypedFeedbackContract::object_set_by_name(),
                     );
-                    ctx.block().call_void(
-                        "js_typed_feedback_object_set_field_by_name",
-                        &[
-                            (I64, &site_id),
-                            (I64, &obj_handle),
-                            (I64, &key_handle),
-                            (DOUBLE, &val_double),
-                        ],
+                    let (_, kept) = super::helpers::store_keeping_value(
+                        ctx,
+                        &val_double,
+                        !value_discarded && array_store_needs_write_barrier(ctx, value),
+                        |ctx| {
+                            ctx.block().call_void(
+                                "js_typed_feedback_object_set_field_by_name",
+                                &[
+                                    (I64, &site_id),
+                                    (I64, &obj_handle),
+                                    (I64, &key_handle),
+                                    (DOUBLE, &val_double),
+                                ],
+                            );
+                        },
                     );
-                    Ok(val_double)
+                    Ok(kept)
                 });
             }
             if is_width_tracked_typed_array_receiver(ctx, object) {
@@ -925,13 +959,19 @@ fn lower_unguarded(
                                 None,
                                 "TypedArraySet.slow_path",
                                 &slow,
-                                Some(BoundsState::Unknown),
-                                None,
-                                Some(BufferAccessMode::DynamicFallback),
-                                Some(buffer_access_materialization_reason(ctx, object)),
-                                false,
-                                false,
-                                vec!["typed_array_fallback=untracked_or_unproven".to_string()],
+                                AccessRecord {
+                                    bounds_state: Some(BoundsState::Unknown),
+                                    alias_state: None,
+                                    access_mode: Some(BufferAccessMode::DynamicFallback),
+                                    materialization_reason: Some(
+                                        buffer_access_materialization_reason(ctx, object),
+                                    ),
+                                    emitted_inbounds: false,
+                                    emitted_noalias: false,
+                                    notes: vec![
+                                        "typed_array_fallback=untracked_or_unproven".to_string(),
+                                    ],
+                                },
                             );
                             attach_buffer_view_pointer_state_for_expr(ctx, object);
                             Ok(result)
@@ -960,13 +1000,17 @@ fn lower_unguarded(
                         None,
                         "TypedArraySet.slow_path",
                         &slow,
-                        Some(BoundsState::Unknown),
-                        None,
-                        Some(BufferAccessMode::DynamicFallback),
-                        Some(buffer_access_materialization_reason(ctx, object)),
-                        false,
-                        false,
-                        vec!["typed_array_fallback=untracked_or_unproven".to_string()],
+                        AccessRecord {
+                            bounds_state: Some(BoundsState::Unknown),
+                            alias_state: None,
+                            access_mode: Some(BufferAccessMode::DynamicFallback),
+                            materialization_reason: Some(buffer_access_materialization_reason(
+                                ctx, object,
+                            )),
+                            emitted_inbounds: false,
+                            emitted_noalias: false,
+                            notes: vec!["typed_array_fallback=untracked_or_unproven".to_string()],
+                        },
                     );
                     attach_buffer_view_pointer_state_for_expr(ctx, object);
                     Ok(result)
@@ -1037,13 +1081,27 @@ fn lower_unguarded(
             // every statically-typed array / typed-array / object fast path below
             // is preserved.
             let recv_ty = crate::type_analysis::static_type_of(ctx, object);
+            let recv_untyped = matches!(
+                recv_ty,
+                None | Some(perry_hir::types::Type::Any) | Some(perry_hir::types::Type::Unknown)
+            );
             // A receiver the facts give an Arr rep with Number elements takes
             // the rep-keyed store (`index_set_rep`) below, whatever its key.
             let rep_store = super::index_set_rep::fact(ctx, object.as_ref(), expr);
-            let recv_unknown = matches!(
-                recv_ty,
-                None | Some(perry_hir::types::Type::Any) | Some(perry_hir::types::Type::Unknown)
-            ) && rep_store.is_none();
+            // The entry guard of a loop copy tests the array itself, so its
+            // store needs no declared type. The dynamic store and a rep-keyed
+            // store with a test keep a runtime call, and a copy that holds one
+            // is never entered. A rep-keyed store without a test is the
+            // cheapest of all and stays.
+            if recv_untyped
+                && !rep_store.is_some_and(|rep| {
+                    super::index_set_rep::is_test_free(rep, rep_value_is_plain(ctx, value))
+                })
+                && let Some(value) = try_lower_loop_proven_array_store(ctx, object, index, value)?
+            {
+                return Ok(value);
+            }
+            let recv_unknown = recv_untyped && rep_store.is_none();
             // The index may be numeric, a runtime string, or (rarely) a runtime
             // symbol — `js_dyn_index_set` triages all three. We only keep the
             // statically-known string-literal / symbol keys on their dedicated
@@ -1100,16 +1158,21 @@ fn lower_unguarded(
                     },
                 );
             }
-            // Issue #637 / hono r2 followup: `arr[stringKey] = val` where
-            // the index is statically string-typed (e.g. `for (const i in
-            // sparseArr)` produces string i; then `out[i] = val`). Pre-fix
-            // the array fast path below ran `fptosi(double, i32)` on the
-            // NaN-boxed string, producing garbage indices that collapsed
-            // every iteration's write onto slot 0. Route to the runtime
-            // helper which parses the string as an integer and dispatches
-            // to `js_array_set_f64_extend`, falling back to object-property
-            // set on non-numeric keys per spec.
             if is_array_expr(ctx, object) && is_string_expr(ctx, index) {
+                // The raw string-key helper has a silent rejection contract.
+                // Strict writes need OrdinarySet's Throw flag even for "length".
+                // It also takes a string pointer, and a claimed key may hold
+                // any value: that one goes through ToPropertyKey.
+                if assignment_strict || is_claimed_string_key(ctx, index) {
+                    return lower_object_index_set_put_value(
+                        ctx,
+                        object,
+                        index,
+                        value,
+                        assignment_strict,
+                        "array[string_index]",
+                    );
+                }
                 // #7638: neither operand was guarded. The receiver AND the key
                 // are lowered before the value, and the key is a heap string by
                 // construction on this arm (`is_string_expr`) with no
@@ -1123,38 +1186,32 @@ fn lower_unguarded(
                     &[object.as_ref(), index.as_ref()],
                     &[value.as_ref()],
                     |ctx| lower_value_for_optional_barrier(ctx, value, value_needs_barrier),
-                    |ctx, vals, (val_double, val_bits)| {
+                    |ctx, vals, (val_double, _val_bits)| {
                         let (arr_box, key_box) = (vals[0].clone(), vals[1].clone());
-                        let (arr_handle, key_handle) = {
-                            let blk = ctx.block();
-                            // #7640 section D: key first (see the globalThis arm).
-                            let key_handle = unbox_str_handle(blk, &key_box);
-                            let arr_handle = unbox_to_i64(blk, &arr_box);
-                            (arr_handle, key_handle)
-                        };
+                        let key_handle = unbox_str_handle(ctx.block(), &key_box);
                         let site_id = emit_typed_feedback_register_site(
                             ctx,
                             TypedFeedbackKind::ArrayElement,
                             "array[string_index]",
                             TypedFeedbackContract::array_set_string_key(),
                         );
-                        ctx.block().call(
-                            I64,
-                            "js_typed_feedback_array_set_string_key",
-                            &[
-                                (I64, &site_id),
-                                (I64, &arr_handle),
-                                (I64, &key_handle),
-                                (DOUBLE, &val_double),
-                            ],
+                        let (_, kept) = super::helpers::store_keeping_value(
+                            ctx,
+                            &val_double,
+                            value_needs_barrier,
+                            |ctx| {
+                                ctx.block().call_void(
+                                    "js_typed_feedback_array_set_string_key",
+                                    &[
+                                        (I64, &site_id),
+                                        (DOUBLE, &arr_box),
+                                        (I64, &key_handle),
+                                        (DOUBLE, &val_double),
+                                    ],
+                                )
+                            },
                         );
-                        if value_needs_barrier {
-                            let arr_bits = ctx.block().bitcast_double_to_i64(&arr_box);
-                            let val_bits = val_bits
-                                .unwrap_or_else(|| ctx.block().bitcast_double_to_i64(&val_double));
-                            emit_write_barrier(ctx, &arr_bits, &val_bits);
-                        }
-                        Ok(val_double)
+                        Ok(kept)
                     },
                 );
             }
@@ -1185,10 +1242,6 @@ fn lower_unguarded(
                 let value_needs_barrier = array_store_needs_write_barrier(ctx, value);
                 return rooting::with_operands_rooted(ctx, &[object, index, value], |ctx, vals| {
                     let (arr_box, idx_double, val_double) = (&vals[0], &vals[1], &vals[2]);
-                    let arr_handle = {
-                        let blk = ctx.block();
-                        unbox_to_i64(blk, arr_box)
-                    };
                     let site_id = emit_typed_feedback_register_site(
                         ctx,
                         TypedFeedbackKind::ArrayElement,
@@ -1196,23 +1249,25 @@ fn lower_unguarded(
                         TypedFeedbackContract::array_set_index_or_string(),
                     );
                     let strict_flag = if assignment_strict { "1" } else { "0" };
-                    ctx.block().call(
-                        I64,
-                        "js_typed_feedback_array_set_index_or_string",
-                        &[
-                            (I64, &site_id),
-                            (I64, &arr_handle),
-                            (DOUBLE, idx_double),
-                            (DOUBLE, val_double),
-                            (I32, strict_flag),
-                        ],
+                    let (_, kept) = super::helpers::store_keeping_value(
+                        ctx,
+                        val_double,
+                        value_needs_barrier,
+                        |ctx| {
+                            ctx.block().call(
+                                DOUBLE,
+                                "js_typed_feedback_array_set_index_or_string",
+                                &[
+                                    (I64, &site_id),
+                                    (DOUBLE, arr_box),
+                                    (DOUBLE, idx_double),
+                                    (DOUBLE, val_double),
+                                    (I32, strict_flag),
+                                ],
+                            )
+                        },
                     );
-                    if value_needs_barrier {
-                        let val_bits = ctx.block().bitcast_double_to_i64(val_double);
-                        let arr_bits = ctx.block().bitcast_double_to_i64(arr_box);
-                        emit_write_barrier(ctx, &arr_bits, &val_bits);
-                    }
-                    Ok(val_double.clone())
+                    Ok(kept)
                 });
             }
             if is_bigint_typed_array_receiver(ctx, object)
@@ -1234,10 +1289,10 @@ fn lower_unguarded(
                     )
                 });
             }
-            if is_array_expr(ctx, object) {
-                if let Some(value) = try_lower_loop_proven_array_store(ctx, object, index, value)? {
-                    return Ok(value);
-                }
+            if is_array_expr(ctx, object)
+                && let Some(value) = try_lower_loop_proven_array_store(ctx, object, index, value)?
+            {
+                return Ok(value);
             }
             if rep_store.is_some() && !is_string_expr(ctx, index)
                 || is_array_expr(ctx, object)
@@ -1248,10 +1303,12 @@ fn lower_unguarded(
                     object.as_ref(),
                     index.as_ref(),
                     value.as_ref(),
-                    "array[dynamic_numeric_index]",
-                    assignment_strict,
-                    super::index_key::store_key_fact(ctx, expr),
-                    super::index_set_rep::fact(ctx, object.as_ref(), expr),
+                    RuntimeKeyStore {
+                        source_label: "array[dynamic_numeric_index]",
+                        assignment_strict,
+                        key: super::index_key::store_key_fact(ctx, expr),
+                        rep: super::index_set_rep::fact(ctx, object.as_ref(), expr),
+                    },
                 );
             }
             // Same dispatch tree as IndexGet: known array → fast inline,
@@ -1269,118 +1326,125 @@ fn lower_unguarded(
                 // IndexSet at `arr[i]` is statically inbounds.
                 if let (Expr::LocalGet(arr_id), Expr::LocalGet(idx_id)) =
                     (object.as_ref(), index.as_ref())
+                    && ctx.receiver_descriptors.has_bounded_index(*arr_id, *idx_id)
                 {
-                    if ctx.receiver_descriptors.has_bounded_index(*arr_id, *idx_id) {
-                        let Some(i32_slot) = ctx.i32_counter_slots.get(idx_id).cloned() else {
-                            return lower_array_index_set_via_runtime_key(
-                                ctx,
-                                object.as_ref(),
-                                index.as_ref(),
-                                value.as_ref(),
-                                "array[dynamic_numeric_index]",
+                    let Some(i32_slot) = ctx.i32_counter_slots.get(idx_id).cloned() else {
+                        return lower_array_index_set_via_runtime_key(
+                            ctx,
+                            object.as_ref(),
+                            index.as_ref(),
+                            value.as_ref(),
+                            RuntimeKeyStore {
+                                source_label: "array[dynamic_numeric_index]",
                                 assignment_strict,
-                                super::index_key::store_key_fact(ctx, expr),
-                                super::index_set_rep::fact(ctx, object.as_ref(), expr),
+                                key: super::index_key::store_key_fact(ctx, expr),
+                                rep: super::index_set_rep::fact(ctx, object.as_ref(), expr),
+                            },
+                        );
+                    };
+                    let layout_note_needed = array_store_needs_layout_note(ctx, object, value);
+                    let write_barrier_needed = array_store_needs_write_barrier(ctx, value);
+                    let value_is_numeric = is_numeric_expr(ctx, value);
+                    let require_numeric_layout = guarded_numeric_array_store_candidate(ctx, value)
+                        && expr_has_numeric_pointer_free_array_layout(ctx, object);
+                    // #7640 section A: the receiver was lowered, then the
+                    // index, then — the hazard — the VALUE, with no
+                    // rooting decision at all. `classify_for_length_hoist`'s
+                    // body predicate accepts an allocating RHS
+                    // (`Expr::Object` / `Array` / `ArraySpread`) at exactly
+                    // this call site, so `for (let i=0;i<a.length;i++) a[i]
+                    // = {v:i};` left `arr_box` a bare SSA register across
+                    // the object literal's allocation — sharpened by
+                    // sitting immediately above the generic array-store arm
+                    // #7341 already closed. Root [object, index, value] in
+                    // one group; `idx_i32` is a plain loop-counter i32 read
+                    // (never GC-managed) and stays exactly where it was —
+                    // between the index and value lowerings — so the
+                    // counter's observed value is unchanged even if `value`
+                    // has side effects.
+                    return rooting::with_rooted_group(ctx, 3, |ctx, group| {
+                        let recv_idx = group.lower(ctx, object, true)?;
+                        let index_idx = group.lower(ctx, index, true)?;
+                        let idx_i32 = ctx.block().load(I32, &i32_slot);
+                        let value_idx = group.lower(ctx, value, true)?;
+                        let arr_box = group.reread(ctx, recv_idx)?;
+                        let idx_double = group.reread(ctx, index_idx)?;
+                        let val_double = group.reread(ctx, value_idx)?;
+                        if require_numeric_layout {
+                            let feedback_site_id = emit_typed_feedback_register_site(
+                                ctx,
+                                TypedFeedbackKind::ArrayElement,
+                                "array[index]=",
+                                TypedFeedbackContract::numeric_array_set_index(),
                             );
-                        };
-                        let layout_note_needed = array_store_needs_layout_note(ctx, object, value);
-                        let write_barrier_needed = array_store_needs_write_barrier(ctx, value);
-                        let value_is_numeric = is_numeric_expr(ctx, value);
-                        let require_numeric_layout =
-                            guarded_numeric_array_store_candidate(ctx, value)
-                                && expr_has_numeric_pointer_free_array_layout(ctx, object);
-                        // #7640 section A: the receiver was lowered, then the
-                        // index, then — the hazard — the VALUE, with no
-                        // rooting decision at all. `classify_for_length_hoist`'s
-                        // body predicate accepts an allocating RHS
-                        // (`Expr::Object` / `Array` / `ArraySpread`) at exactly
-                        // this call site, so `for (let i=0;i<a.length;i++) a[i]
-                        // = {v:i};` left `arr_box` a bare SSA register across
-                        // the object literal's allocation — sharpened by
-                        // sitting immediately above the generic array-store arm
-                        // #7341 already closed. Root [object, index, value] in
-                        // one group; `idx_i32` is a plain loop-counter i32 read
-                        // (never GC-managed) and stays exactly where it was —
-                        // between the index and value lowerings — so the
-                        // counter's observed value is unchanged even if `value`
-                        // has side effects.
-                        return rooting::with_rooted_group(ctx, 3, |ctx, group| {
-                            let recv_idx = group.lower(ctx, object, true)?;
-                            let index_idx = group.lower(ctx, index, true)?;
-                            let idx_i32 = ctx.block().load(I32, &i32_slot);
-                            let value_idx = group.lower(ctx, value, true)?;
-                            let arr_box = group.reread(ctx, recv_idx)?;
-                            let idx_double = group.reread(ctx, index_idx)?;
-                            let val_double = group.reread(ctx, value_idx)?;
-                            if require_numeric_layout {
-                                let feedback_site_id = emit_typed_feedback_register_site(
-                                    ctx,
-                                    TypedFeedbackKind::ArrayElement,
-                                    "array[index]=",
-                                    TypedFeedbackContract::numeric_array_set_index(),
+                            let fast_idx = ctx.new_block("idxset.bounded_numeric_fast");
+                            let fallback_idx =
+                                ctx.new_cold_block("idxset.bounded_numeric_fallback");
+                            let merge_idx = ctx.new_block("idxset.bounded_numeric_merge");
+                            let fast_label = ctx.block_label(fast_idx);
+                            let fallback_label = ctx.block_label(fallback_idx);
+                            let merge_label = ctx.block_label(merge_idx);
+
+                            let guard_ok = {
+                                let blk = ctx.block();
+                                let guard_i32 = blk.call(
+                                    I32,
+                                    "js_typed_feedback_numeric_array_index_set_guard",
+                                    &[
+                                        (I64, &feedback_site_id),
+                                        (DOUBLE, &arr_box),
+                                        (I32, &idx_i32),
+                                        (DOUBLE, &val_double),
+                                        (I32, "1"),
+                                    ],
                                 );
-                                let fast_idx = ctx.new_block("idxset.bounded_numeric_fast");
-                                let fallback_idx =
-                                    ctx.new_cold_block("idxset.bounded_numeric_fallback");
-                                let merge_idx = ctx.new_block("idxset.bounded_numeric_merge");
-                                let fast_label = ctx.block_label(fast_idx);
-                                let fallback_label = ctx.block_label(fallback_idx);
-                                let merge_label = ctx.block_label(merge_idx);
+                                blk.icmp_ne(I32, &guard_i32, "0")
+                            };
+                            ctx.block().cond_br(&guard_ok, &fast_label, &fallback_label);
 
-                                let guard_ok = {
-                                    let blk = ctx.block();
-                                    let guard_i32 = blk.call(
-                                        I32,
-                                        "js_typed_feedback_numeric_array_index_set_guard",
-                                        &[
-                                            (I64, &feedback_site_id),
-                                            (DOUBLE, &arr_box),
-                                            (I32, &idx_i32),
-                                            (DOUBLE, &val_double),
-                                            (I32, "1"),
-                                        ],
-                                    );
-                                    blk.icmp_ne(I32, &guard_i32, "0")
+                            ctx.current_block = fallback_idx;
+                            let (fallback_value, fallback_end);
+                            {
+                                let strict_flag = if assignment_strict { "1" } else { "0" };
+                                let fallback_box = ctx.block().call(
+                                    DOUBLE,
+                                    "js_typed_feedback_array_index_set_fallback_boxed",
+                                    &[
+                                        (I64, &feedback_site_id),
+                                        (DOUBLE, &arr_box),
+                                        (DOUBLE, &idx_double),
+                                        (DOUBLE, &val_double),
+                                        (I32, strict_flag),
+                                    ],
+                                );
+                                if let Some(slot) = ctx.locals.get(arr_id).cloned() {
+                                    ctx.block().store(DOUBLE, &fallback_box, &slot);
+                                }
+                                fallback_value = group.reread(ctx, value_idx)?;
+                                fallback_end = ctx.current_block_label();
+                                ctx.block().br(&merge_label);
+                                let fallback = LoweredValue {
+                                    semantic: SemanticKind::JsValue,
+                                    rep: NativeRep::JsValue,
+                                    llvm_ty: DOUBLE,
+                                    value: fallback_box,
                                 };
-                                ctx.block().cond_br(&guard_ok, &fast_label, &fallback_label);
-
-                                ctx.current_block = fallback_idx;
-                                {
-                                    let strict_flag = if assignment_strict { "1" } else { "0" };
-                                    let fallback_box = ctx.block().call(
-                                        DOUBLE,
-                                        "js_typed_feedback_array_index_set_fallback_boxed",
-                                        &[
-                                            (I64, &feedback_site_id),
-                                            (DOUBLE, &arr_box),
-                                            (DOUBLE, &idx_double),
-                                            (DOUBLE, &val_double),
-                                            (I32, strict_flag),
-                                        ],
-                                    );
-                                    if let Some(slot) = ctx.locals.get(arr_id).cloned() {
-                                        ctx.block().store(DOUBLE, &fallback_box, &slot);
-                                    }
-                                    ctx.block().br(&merge_label);
-                                    let fallback = LoweredValue {
-                                        semantic: SemanticKind::JsValue,
-                                        rep: NativeRep::JsValue,
-                                        llvm_ty: DOUBLE,
-                                        value: fallback_box,
-                                    };
-                                    ctx.record_lowered_value_with_access_mode_and_facts(
-                                        "NumericArrayIndexSet",
-                                        Some(*arr_id),
-                                        "js_typed_feedback_array_index_set_fallback_boxed",
-                                        &fallback,
-                                        Some(BoundsState::Unknown),
-                                        None,
-                                        Some(BufferAccessMode::DynamicFallback),
-                                        Some(MaterializationReason::RuntimeApi),
-                                        None,
-                                        None,
-                                        Vec::new(),
-                                        vec![
+                                ctx.record_lowered_value_with_access_mode_and_facts(
+                                    "NumericArrayIndexSet",
+                                    Some(*arr_id),
+                                    "js_typed_feedback_array_index_set_fallback_boxed",
+                                    &fallback,
+                                    FactsRecord {
+                                        bounds_state: Some(BoundsState::Unknown),
+                                        alias_state: None,
+                                        access_mode: Some(BufferAccessMode::DynamicFallback),
+                                        materialization_reason: Some(
+                                            MaterializationReason::RuntimeApi,
+                                        ),
+                                        scalar_conversion: None,
+                                        buffer_access: None,
+                                        extra_consumed_facts: Vec::new(),
+                                        extra_rejected_facts: vec![
                                             raw_f64_layout_fact(
                                                 Some(*arr_id),
                                                 "rejected",
@@ -1394,138 +1458,140 @@ fn lower_unguarded(
                                                 Some(MaterializationReason::RuntimeApi),
                                             ),
                                         ],
-                                        false,
-                                        false,
-                                        Vec::new(),
-                                    );
-                                }
+                                        emitted_inbounds: false,
+                                        emitted_noalias: false,
+                                        notes: Vec::new(),
+                                    },
+                                );
+                            }
 
-                                ctx.current_block = fast_idx;
-                                let value_is_canonical_raw_f64 =
-                                    crate::type_analysis::expr_produces_canonical_raw_f64(
-                                        ctx, value,
-                                    );
-                                {
-                                    let blk = ctx.block();
-                                    let arr_bits = blk.bitcast_double_to_i64(&arr_box);
-                                    let arr_handle = blk.and(I64, &arr_bits, POINTER_MASK_I64);
-                                    // The numeric-array set guard above was called with
-                                    // `in_bounds=true`, so it has already proved a live,
-                                    // non-forwarded plain Array in raw-f64 layout, a numeric
-                                    // RHS, and an in-bounds index. Store the f64 slot inline
-                                    // instead of calling the helper that re-validates the same
-                                    // facts before doing this store.
-                                    let idx_i64 = blk.zext(I32, &idx_i32, I64);
-                                    let byte_offset = blk.shl(I64, &idx_i64, "3");
-                                    let elements_addr = blk.array_elements_addr(&arr_handle);
-                                    let element_addr = blk.add(I64, &elements_addr, &byte_offset);
-                                    let element_ptr = blk.inttoptr(I64, &element_addr);
-                                    // GC_STORE_AUDIT(POINTER_FREE): guarded raw-f64
-                                    // numeric store — the (canonical) value is a
-                                    // plain f64, never a GC pointer, so no barrier.
-                                    if value_is_canonical_raw_f64 {
-                                        // Repsel 4a.0: canonical by construction —
-                                        // skip js_array_numeric_value_to_raw_f64.
-                                        blk.store(DOUBLE, &val_double, &element_ptr);
-                                    } else {
-                                        let numeric_value =
-                                            canonicalize_raw_f64_numeric_store_value(
-                                                blk,
-                                                &val_double,
-                                            );
-                                        // GC_STORE_AUDIT(POINTER_FREE): the
-                                        // canonicalizer returns a plain unboxed
-                                        // f64, never a GC pointer — no barrier.
-                                        blk.store(DOUBLE, &numeric_value, &element_ptr);
-                                    }
-                                    blk.br(&merge_label);
+                            ctx.current_block = fast_idx;
+                            let value_is_canonical_raw_f64 =
+                                crate::type_analysis::expr_produces_canonical_raw_f64(ctx, value);
+                            {
+                                let blk = ctx.block();
+                                let arr_bits = blk.bitcast_double_to_i64(&arr_box);
+                                let arr_handle = blk.and(I64, &arr_bits, POINTER_MASK_I64);
+                                // The numeric-array set guard above was called with
+                                // `in_bounds=true`, so it has already proved a live,
+                                // non-forwarded plain Array in raw-f64 layout, a numeric
+                                // RHS, and an in-bounds index. Store the f64 slot inline
+                                // instead of calling the helper that re-validates the same
+                                // facts before doing this store.
+                                let idx_i64 = blk.zext(I32, &idx_i32, I64);
+                                let byte_offset = blk.shl(I64, &idx_i64, "3");
+                                let elements_addr = blk.array_elements_addr(&arr_handle);
+                                let element_addr = blk.add(I64, &elements_addr, &byte_offset);
+                                let element_ptr = blk.inttoptr(I64, &element_addr);
+                                // GC_STORE_AUDIT(POINTER_FREE): guarded raw-f64
+                                // numeric store — the (canonical) value is a
+                                // plain f64, never a GC pointer, so no barrier.
+                                if value_is_canonical_raw_f64 {
+                                    // Repsel 4a.0: canonical by construction —
+                                    // skip js_array_numeric_value_to_raw_f64.
+                                    blk.store(DOUBLE, &val_double, &element_ptr);
+                                } else {
+                                    let numeric_value =
+                                        canonicalize_raw_f64_numeric_store_value(blk, &val_double);
+                                    // GC_STORE_AUDIT(POINTER_FREE): the
+                                    // canonicalizer returns a plain unboxed
+                                    // f64, never a GC pointer — no barrier.
+                                    blk.store(DOUBLE, &numeric_value, &element_ptr);
                                 }
-                                let stored = LoweredValue {
-                                    semantic: SemanticKind::JsNumber,
-                                    rep: NativeRep::F64,
-                                    llvm_ty: DOUBLE,
-                                    value: val_double.clone(),
-                                };
-                                ctx.record_lowered_value_with_access_mode_and_facts(
-                                    "NumericArrayIndexSet",
-                                    Some(*arr_id),
-                                    "js_array_numeric_set_f64_unboxed",
-                                    &stored,
-                                    Some(BoundsState::Guarded {
+                                blk.br(&merge_label);
+                            }
+                            let stored = LoweredValue {
+                                semantic: SemanticKind::JsNumber,
+                                rep: NativeRep::F64,
+                                llvm_ty: DOUBLE,
+                                value: val_double.clone(),
+                            };
+                            ctx.record_lowered_value_with_access_mode_and_facts(
+                                "NumericArrayIndexSet",
+                                Some(*arr_id),
+                                "js_array_numeric_set_f64_unboxed",
+                                &stored,
+                                FactsRecord {
+                                    bounds_state: Some(BoundsState::Guarded {
                                         guard_id: "numeric_array_index_set_guard".to_string(),
                                     }),
-                                    None,
-                                    Some(BufferAccessMode::CheckedNative),
-                                    None,
-                                    None,
-                                    None,
-                                    vec![raw_f64_layout_fact(
+                                    alias_state: None,
+                                    access_mode: Some(BufferAccessMode::CheckedNative),
+                                    materialization_reason: None,
+                                    scalar_conversion: None,
+                                    buffer_access: None,
+                                    extra_consumed_facts: vec![raw_f64_layout_fact(
                                         Some(*arr_id),
                                         "consumed",
                                         "numeric_array_index_set_guard",
                                         None,
                                     )],
-                                    Vec::new(),
-                                    false,
-                                    false,
-                                    Vec::new(),
-                                );
-
-                                ctx.current_block = merge_idx;
-                                return Ok(val_double);
-                            }
-                            // #11891: the bounded counter proves only
-                            // `i < receiver.length`; the declared `T[]` type
-                            // does not prove an ArrayHeader layout. Use the
-                            // ordinary guarded in-bounds store so a Proxy
-                            // handle (and every other non-array shape) reaches
-                            // the boxed [[Set]] fallback before any header or
-                            // element address is read.
-                            let feedback_site_id = emit_typed_feedback_register_site(
-                                ctx,
-                                TypedFeedbackKind::ArrayElement,
-                                "array[index]=",
-                                TypedFeedbackContract::array_set_index(),
+                                    extra_rejected_facts: Vec::new(),
+                                    emitted_inbounds: false,
+                                    emitted_noalias: false,
+                                    notes: Vec::new(),
+                                },
                             );
-                            let arr_box_c = arr_box.clone();
-                            let idx_double_c = idx_double.clone();
-                            let val_double_c = val_double.clone();
-                            let feedback_site_id_c = feedback_site_id.clone();
-                            let strict_flag = if assignment_strict { "1" } else { "0" };
-                            let local_slot = ctx.locals.get(arr_id).cloned();
-                            super::index_set_guarded::emit_guarded_inbounds_array_store(
-                                ctx,
-                                &arr_box,
-                                &idx_i32,
-                                &val_double,
-                                "idxset.bounded",
+
+                            let fast_end = ctx.current_block_label();
+                            ctx.current_block = merge_idx;
+                            return Ok(ctx.block().phi(
+                                DOUBLE,
+                                &[(&val_double, &fast_end), (&fallback_value, &fallback_end)],
+                            ));
+                        }
+                        // #11891: the bounded counter proves only
+                        // `i < receiver.length`; the declared `T[]` type
+                        // does not prove an ArrayHeader layout. Use the
+                        // ordinary guarded in-bounds store so a Proxy
+                        // handle (and every other non-array shape) reaches
+                        // the boxed [[Set]] fallback before any header or
+                        // element address is read.
+                        let feedback_site_id = emit_typed_feedback_register_site(
+                            ctx,
+                            TypedFeedbackKind::ArrayElement,
+                            "array[index]=",
+                            TypedFeedbackContract::array_set_index(),
+                        );
+                        let arr_box_c = arr_box.clone();
+                        let idx_double_c = idx_double.clone();
+                        let val_double_c = val_double.clone();
+                        let feedback_site_id_c = feedback_site_id.clone();
+                        let strict_flag = if assignment_strict { "1" } else { "0" };
+                        let local_slot = ctx.locals.get(arr_id).cloned();
+                        super::index_set_guarded::emit_guarded_inbounds_array_store(
+                            ctx,
+                            &arr_box,
+                            &idx_i32,
+                            &val_double,
+                            "idxset.bounded",
+                            InboundsStoreMode {
                                 layout_note_needed,
                                 write_barrier_needed,
                                 value_is_numeric,
                                 // The bounded key is below `length`: never an
                                 // append.
-                                super::index_set_guarded::AppendGrow::Off,
-                                move |ctx| {
-                                    let fallback_box = ctx.block().call(
-                                        DOUBLE,
-                                        "js_typed_feedback_array_index_set_fallback_boxed",
-                                        &[
-                                            (I64, &feedback_site_id_c),
-                                            (DOUBLE, &arr_box_c),
-                                            (DOUBLE, &idx_double_c),
-                                            (DOUBLE, &val_double_c),
-                                            (I32, strict_flag),
-                                        ],
-                                    );
-                                    if let Some(slot) = &local_slot {
-                                        ctx.block().store(DOUBLE, &fallback_box, slot);
-                                    }
-                                    Ok(())
-                                },
-                            )?;
-                            Ok(val_double)
-                        });
-                    }
+                                append_grow: super::index_set_guarded::AppendGrow::Off,
+                            },
+                            |ctx| {
+                                let fallback_box = ctx.block().call(
+                                    DOUBLE,
+                                    "js_typed_feedback_array_index_set_fallback_boxed",
+                                    &[
+                                        (I64, &feedback_site_id_c),
+                                        (DOUBLE, &arr_box_c),
+                                        (DOUBLE, &idx_double_c),
+                                        (DOUBLE, &val_double_c),
+                                        (I32, strict_flag),
+                                    ],
+                                );
+                                if let Some(slot) = &local_slot {
+                                    ctx.block().store(DOUBLE, &fallback_box, slot);
+                                }
+                                group.reread(ctx, value_idx)
+                            },
+                        )
+                    });
                 }
 
                 let layout_note_needed = array_store_needs_layout_note(ctx, object, value);
@@ -1590,7 +1656,16 @@ fn lower_unguarded(
                     // every `arr[i] = v` against a `const A: T[] = []`
                     // declared empty was a silent no-op, both the value
                     // and the implicit length update vanishing.
+                    let store = AnnotatedStore {
+                        arr_box: &arr_box,
+                        feedback_site_id: &feedback_site_id,
+                        val_double: &val_double,
+                        receiver_test,
+                        strict: assignment_strict,
+                        protect: !value_discarded && write_barrier_needed,
+                    };
                     if let Some(id) = local_id {
+                        let may_assign = may_assign(ctx, id, &[index, value]);
                         // #11335: a BOXED local's slot holds the box pointer,
                         // not the array head, so it cannot take the slot
                         // write-back `lower_index_set_fast` does on growth —
@@ -1607,14 +1682,17 @@ fn lower_unguarded(
                                 &idx_double,
                                 &val_double,
                                 id,
-                                layout_note_needed,
-                                write_barrier_needed,
-                                value_is_numeric,
-                                require_numeric_layout,
-                                value_is_canonical_raw_f64,
-                                assignment_strict,
-                                &feedback_site_id,
-                            )?;
+                                IndexSetMode {
+                                    layout_note_needed,
+                                    write_barrier_needed,
+                                    value_is_numeric,
+                                    require_numeric_layout,
+                                    value_is_canonical_raw_f64,
+                                    assignment_strict,
+                                    feedback_site_id: &feedback_site_id,
+                                    may_assign,
+                                },
+                            )
                         } else if let Some(global_name) = ctx.module_globals.get(&id).cloned() {
                             // A module-global receiver took a bare extend call
                             // on EVERY store — the only receiver shape with no
@@ -1630,31 +1708,28 @@ fn lower_unguarded(
                                 let blk = ctx.block();
                                 blk.fptosi(DOUBLE, &idx_double, I32)
                             };
-                            let arr_box_c = arr_box.clone();
-                            let val_double_c = val_double.clone();
-                            let idx_i32_c = idx_i32.clone();
-                            let feedback_site_id_c = feedback_site_id.clone();
+
                             // R-APPEND-GROW: the grown head goes to the global
                             // root, as the slow arm's does.
                             let append_grow = super::index_set_guarded::AppendGrow::for_receiver(
                                 &Expr::LocalGet(id),
+                                may_assign,
                             );
-                            let slow_store = move |ctx: &mut FnCtx<'_>| -> Result<()> {
-                                let new_box = emit_annotated_set_extend(
-                                    ctx,
-                                    &arr_box_c,
-                                    &feedback_site_id_c,
-                                    &idx_i32_c,
-                                    &val_double_c,
-                                    receiver_test,
-                                    assignment_strict,
-                                );
+                            let slow_store = |ctx: &mut FnCtx<'_>| -> Result<String> {
+                                if may_assign {
+                                    let stored = store_into_assignable(ctx, id, &arr_box, |ctx| {
+                                        emit_annotated_set_extend(ctx, &store, &idx_i32)
+                                    })?;
+                                    return Ok(stored.1);
+                                }
+                                let (new_box, kept) =
+                                    emit_annotated_set_extend(ctx, &store, &idx_i32);
                                 let g_ref = format!("@{}", global_name);
                                 // GC_STORE_AUDIT(ROOT): module global array slot is a registered mutable GC root.
                                 emit_root_nanbox_store_on_block(ctx.block(), &new_box, &g_ref);
                                 // The extending runtime setter barriers the actual
                                 // destination slot on every pointer-bearing store.
-                                Ok(())
+                                Ok(kept)
                             };
                             if !super::typed_feedback_emission_enabled() {
                                 super::index_set_guarded::emit_guarded_inbounds_array_store(
@@ -1663,16 +1738,18 @@ fn lower_unguarded(
                                     &idx_i32,
                                     &val_double,
                                     "idxset.recv_global",
-                                    layout_note_needed,
-                                    write_barrier_needed,
-                                    value_is_numeric,
-                                    append_grow,
+                                    InboundsStoreMode {
+                                        layout_note_needed,
+                                        write_barrier_needed,
+                                        value_is_numeric,
+                                        append_grow,
+                                    },
                                     slow_store,
-                                )?;
+                                )
                             } else {
                                 // Feedback-emission builds keep the out-of-line
                                 // call so observation stays complete.
-                                slow_store(ctx)?;
+                                slow_store(ctx)
                             }
                         } else {
                             // Closure-captured array, or local without a
@@ -1698,10 +1775,7 @@ fn lower_unguarded(
                                 let blk = ctx.block();
                                 blk.fptosi(DOUBLE, &idx_double, I32)
                             };
-                            let arr_box_c = arr_box.clone();
-                            let val_double_c = val_double.clone();
-                            let idx_i32_c = idx_i32.clone();
-                            let feedback_site_id_c = feedback_site_id.clone();
+
                             // #11335: a boxed binding gets the grown head
                             // written back through its box (the same chain
                             // `push` uses), so no reader depends on the old
@@ -1710,22 +1784,22 @@ fn lower_unguarded(
                             // R-APPEND-GROW: the grown head goes where the
                             // slow arm's goes (the box), else stays forwarded.
                             let append_grow = if write_back_boxed {
-                                super::index_set_guarded::AppendGrow::for_receiver(&Expr::LocalGet(
-                                    id,
-                                ))
+                                super::index_set_guarded::AppendGrow::for_receiver(
+                                    &Expr::LocalGet(id),
+                                    may_assign,
+                                )
                             } else {
                                 super::index_set_guarded::AppendGrow::forwarded()
                             };
-                            let slow_store = move |ctx: &mut FnCtx<'_>| -> Result<()> {
-                                let new_box = emit_annotated_set_extend(
-                                    ctx,
-                                    &arr_box_c,
-                                    &feedback_site_id_c,
-                                    &idx_i32_c,
-                                    &val_double_c,
-                                    receiver_test,
-                                    assignment_strict,
-                                );
+                            let slow_store = |ctx: &mut FnCtx<'_>| -> Result<String> {
+                                if write_back_boxed && may_assign {
+                                    let stored = store_into_assignable(ctx, id, &arr_box, |ctx| {
+                                        emit_annotated_set_extend(ctx, &store, &idx_i32)
+                                    })?;
+                                    return Ok(stored.1);
+                                }
+                                let (new_box, kept) =
+                                    emit_annotated_set_extend(ctx, &store, &idx_i32);
                                 if write_back_boxed {
                                     super::array_push::emit_push_writeback(
                                         ctx, id, &new_box, "IndexSet",
@@ -1733,7 +1807,7 @@ fn lower_unguarded(
                                 }
                                 // The extending runtime setter barriers the actual
                                 // destination slot on every pointer-bearing store.
-                                Ok(())
+                                Ok(kept)
                             };
                             if !super::typed_feedback_emission_enabled() {
                                 super::index_set_guarded::emit_guarded_inbounds_array_store(
@@ -1742,14 +1816,16 @@ fn lower_unguarded(
                                     &idx_i32,
                                     &val_double,
                                     "idxset.recv_captured",
-                                    layout_note_needed,
-                                    write_barrier_needed,
-                                    value_is_numeric,
-                                    append_grow,
+                                    InboundsStoreMode {
+                                        layout_note_needed,
+                                        write_barrier_needed,
+                                        value_is_numeric,
+                                        append_grow,
+                                    },
                                     slow_store,
-                                )?;
+                                )
                             } else {
-                                slow_store(ctx)?;
+                                slow_store(ctx)
                             }
                         }
                     } else {
@@ -1766,35 +1842,25 @@ fn lower_unguarded(
                         // extend helper below. Feedback-emission builds keep
                         // the out-of-line call so observation stays complete.
                         if !super::typed_feedback_emission_enabled() {
-                            let arr_box = arr_box.clone();
-                            let val_double = val_double.clone();
-                            let idx_i32c = idx_i32.clone();
-                            let feedback_site_id = feedback_site_id.clone();
-                            super::index_set_guarded::emit_guarded_inbounds_array_store(
+                            return super::index_set_guarded::emit_guarded_inbounds_array_store(
                                 ctx,
                                 &arr_box,
                                 &idx_i32,
                                 &val_double,
                                 "idxset.recv_prop",
-                                layout_note_needed,
-                                write_barrier_needed,
-                                value_is_numeric,
-                                super::index_set_guarded::AppendGrow::forwarded(),
-                                |ctx| {
-                                    emit_annotated_set_extend(
-                                        ctx,
-                                        &arr_box,
-                                        &feedback_site_id,
-                                        &idx_i32c,
-                                        &val_double,
-                                        receiver_test,
-                                        assignment_strict,
-                                    );
-                                    // The helper owns the precise slot barrier.
-                                    Ok(())
+                                InboundsStoreMode {
+                                    layout_note_needed,
+                                    write_barrier_needed,
+                                    value_is_numeric,
+                                    append_grow: super::index_set_guarded::AppendGrow::forwarded(),
                                 },
-                            )?;
-                            return Ok(val_double);
+                                |ctx| {
+                                    let (_, kept) =
+                                        emit_annotated_set_extend(ctx, &store, &idx_i32);
+                                    // The helper owns the precise slot barrier.
+                                    Ok(kept)
+                                },
+                            );
                         }
                         // Issue #637 followup / hono r2: use the extend variant
                         // so `arr[i] = X` for i >= length grows the array per
@@ -1807,23 +1873,9 @@ fn lower_unguarded(
                         // length 0 inside the closure, so `for (const i in
                         // indexReplacementMap)` outside the closure iterated
                         // zero times and `handlerMap` ended up empty.
-                        emit_annotated_set_extend(
-                            ctx,
-                            &arr_box,
-                            &feedback_site_id,
-                            &idx_i32,
-                            &val_double,
-                            receiver_test,
-                            assignment_strict,
-                        );
-                        // The extending runtime setter owns the precise slot
-                        // barrier; a second opaque parent/child barrier here
-                        // would repeat both pointer decodes.
+                        let (_, kept) = emit_annotated_set_extend(ctx, &store, &idx_i32);
+                        Ok(kept)
                     }
-                    // The group is released after `body` returns, never before:
-                    // every branch above ends in a helper that can itself allocate
-                    // (element-array growth, the extend path's realloc).
-                    Ok(val_double)
                 });
             }
             if let Some(property) = super::proxy_reflect::static_string_write_key(ctx, index) {
@@ -1836,11 +1888,12 @@ fn lower_unguarded(
                 // `o["k"] += v`) reach here as `IndexSet`. The receiver is
                 // evaluated once and rooted across the value
                 // (`property_set::lower_static_key_store`).
+                let value = super::proxy_reflect::value_after_static_key(ctx, index, value);
                 return super::property_set::lower_put_value_property_set_by_name(
                     ctx,
                     object,
                     &property,
-                    value,
+                    &value,
                     assignment_strict,
                 );
             }
@@ -1875,7 +1928,7 @@ fn lower_unguarded(
             // so an evacuating minor in the RHS lands the write on a stale
             // object under a stale key. `m[k] = f()` on an `any`-typed `m`
             // reaches it.
-            return rooting::with_operands_rooted_across(
+            rooting::with_operands_rooted_across(
                 ctx,
                 &[object.as_ref(), index.as_ref()],
                 &[value.as_ref()],
@@ -1891,16 +1944,6 @@ fn lower_unguarded(
                     let (obj_box, idx_box) = (vals[0].clone(), vals[1].clone());
                     let obj_bits = ctx.block().bitcast_double_to_i64(&obj_box);
                     super::property_set::emit_nullish_write_guard(ctx, &obj_bits, "index", "iset");
-                    let static_classref =
-                        super::index_get::index_object_is_class_or_proto_ref(ctx, object.as_ref());
-                    let obj_handle = {
-                        let blk = ctx.block();
-                        super::index_get::classref_preserving_handle(
-                            blk,
-                            &obj_bits,
-                            static_classref,
-                        )
-                    };
                     let feedback_site_id = emit_typed_feedback_register_site(
                         ctx,
                         TypedFeedbackKind::ArrayElement,
@@ -1923,15 +1966,18 @@ fn lower_unguarded(
                     ctx.block().cond_br(&is_sym_bit, &sym_lbl, &nonsym_lbl);
                     // Symbol key → side-table set.
                     ctx.current_block = sym_set;
-                    ctx.block().call(
+                    let strict = i32::from(assignment_strict).to_string();
+                    let symbol_value = ctx.block().call(
                         DOUBLE,
-                        "js_object_set_symbol_property",
+                        "js_dyn_index_set_strict",
                         &[
                             (DOUBLE, &obj_box),
                             (DOUBLE, &idx_box),
                             (DOUBLE, &val_double),
+                            (I32, &strict),
                         ],
                     );
+                    let symbol_end = ctx.current_block_label();
                     ctx.block().br(&merge_lbl);
                     // Not a symbol — recompute idx_bits in this block (LLVM SSA, no
                     // dominance issue: each branch starts fresh).
@@ -1939,6 +1985,7 @@ fn lower_unguarded(
                     let blk = ctx.block();
                     let idx_bits = blk.bitcast_double_to_i64(&idx_box);
                     let top16 = blk.lshr(I64, &idx_bits, "48");
+                    // Emitted inline for speed; `value/string_word.rs` is the runtime's copy.
                     // STRING_TAG (0x7FFF) heap pointer + SHORT_STRING_TAG (0x7FF9) SSO.
                     // See IndexGet path comment / issue #434 for the SSO rationale.
                     let is_str_tag_heap = blk.icmp_eq(I64, &top16, "32767");
@@ -1956,34 +2003,26 @@ fn lower_unguarded(
                     // on captured arrays whose static type was lost across the
                     // closure boundary (forEach callbacks, replace callbacks, etc.).
                     ctx.current_block = str_set;
-                    // #7640 section D, the cross-block half. `unbox_str_handle`
-                    // can allocate (SSO materialisation), and the entry block's
-                    // `obj_handle` is a RAW `i64` computed two conditional
-                    // branches above it — nothing can name it across that
-                    // allocation. Re-derive it here, below the key unbox.
-                    // A distinct name, not a shadow: the NUMERIC sibling block
-                    // below uses the entry block's `obj_handle`, which a
-                    // definition in THIS block does not dominate.
-                    let (key_handle, str_obj_handle) = {
-                        let blk = ctx.block();
-                        let key_handle = unbox_str_handle(blk, &idx_box);
-                        let str_obj_handle = super::index_get::classref_preserving_handle(
-                            blk,
-                            &obj_bits,
-                            static_classref,
-                        );
-                        (key_handle, str_obj_handle)
-                    };
-                    ctx.block().call(
-                        I64,
-                        "js_typed_feedback_array_set_string_key",
-                        &[
-                            (I64, &feedback_site_id),
-                            (I64, &str_obj_handle),
-                            (I64, &key_handle),
-                            (DOUBLE, &val_double),
-                        ],
+                    // The receiver goes over whole, as a value: the unbox of the
+                    // key can allocate, and a raw address would not survive it.
+                    let key_handle = unbox_str_handle(ctx.block(), &idx_box);
+                    let (_, string_value) = super::helpers::store_keeping_value(
+                        ctx,
+                        &val_double,
+                        !value_discarded && array_store_needs_write_barrier(ctx, value),
+                        |ctx| {
+                            ctx.block().call_void(
+                                "js_typed_feedback_array_set_string_key",
+                                &[
+                                    (I64, &feedback_site_id),
+                                    (DOUBLE, &obj_box),
+                                    (I64, &key_handle),
+                                    (DOUBLE, &val_double),
+                                ],
+                            );
+                        },
                     );
+                    let string_end = ctx.current_block_label();
                     ctx.block().br(&merge_lbl);
                     // Numeric key → polymorphic dispatch.
                     //
@@ -2009,26 +2048,36 @@ fn lower_unguarded(
                     // that the previous code's inline-vs-fwd branch did is now
                     // inside js_array_set_f64_extend's clean_arr_ptr_mut.
                     ctx.current_block = num_set;
-                    {
-                        let blk = ctx.block();
-                        blk.call_void(
-                            "js_typed_feedback_object_set_index_polymorphic",
-                            &[
-                                (I64, &feedback_site_id),
-                                (I64, &obj_handle),
-                                (DOUBLE, &idx_box),
-                                (DOUBLE, &val_double),
-                            ],
-                        );
-                    }
+                    let (_, numeric_value) = super::helpers::store_keeping_value(
+                        ctx,
+                        &val_double,
+                        !value_discarded && array_store_needs_write_barrier(ctx, value),
+                        |ctx| {
+                            let blk = ctx.block();
+                            blk.call_void(
+                                "js_typed_feedback_object_set_index_polymorphic",
+                                &[
+                                    (I64, &feedback_site_id),
+                                    (DOUBLE, &obj_box),
+                                    (DOUBLE, &idx_box),
+                                    (DOUBLE, &val_double),
+                                ],
+                            );
+                        },
+                    );
+                    let numeric_end = ctx.current_block_label();
                     ctx.block().br(&merge_lbl);
-                    // The group is released after `body` returns, which lands the
-                    // truncate in the merge block — below every arm's setter, each of
-                    // which can run a user setter and therefore collect.
                     ctx.current_block = set_merge;
-                    Ok(val_double)
+                    Ok(ctx.block().phi(
+                        DOUBLE,
+                        &[
+                            (&symbol_value, &symbol_end),
+                            (&string_value, &string_end),
+                            (&numeric_value, &numeric_end),
+                        ],
+                    ))
                 },
-            );
+            )
         }
 
         // `obj.field = v` — generic object field write.
@@ -2036,9 +2085,19 @@ fn lower_unguarded(
     }
 }
 
+#[derive(Clone, Copy)]
+struct AnnotatedStore<'a> {
+    arr_box: &'a str,
+    feedback_site_id: &'a str,
+    val_double: &'a str,
+    receiver_test: bool,
+    strict: bool,
+    protect: bool,
+}
+
 /// `js_typed_feedback_array_set_f64_extend` for an element store whose
 /// receiver was chosen as an Array from its ANNOTATION, returning the new head
-/// box. The entry takes the receiver's ADDRESS; a String, `null` or a Number
+/// box and the live assignment result. The entry takes the receiver's ADDRESS; a String, `null` or a Number
 /// behind the annotation has none (a short string's payload is its bytes), so
 /// unless the facts prove the receiver an Array (`receiver_test` false: its
 /// Arr rep, or the switch off) a receiver that is no heap pointer
@@ -2046,28 +2105,38 @@ fn lower_unguarded(
 /// own `Throw` flag) and the head stays the receiver.
 fn emit_annotated_set_extend(
     ctx: &mut FnCtx<'_>,
-    arr_box: &str,
-    feedback_site_id: &str,
+    store: &AnnotatedStore<'_>,
     idx_i32: &str,
-    val_double: &str,
-    receiver_test: bool,
-    strict: bool,
-) -> String {
+) -> (String, String) {
+    let AnnotatedStore {
+        arr_box,
+        feedback_site_id,
+        val_double,
+        receiver_test,
+        strict,
+        protect,
+    } = *store;
     let call = |ctx: &mut FnCtx<'_>| {
-        let blk = ctx.block();
-        let arr_bits = blk.bitcast_double_to_i64(arr_box);
-        let arr_handle = blk.and(I64, &arr_bits, POINTER_MASK_I64);
-        let new_handle = blk.call(
-            I64,
-            "js_typed_feedback_array_set_f64_extend",
-            &[
-                (I64, feedback_site_id),
-                (I64, &arr_handle),
-                (I32, idx_i32),
-                (DOUBLE, val_double),
-            ],
-        );
-        nanbox_pointer_inline(blk, &new_handle)
+        super::helpers::store_keeping_value(ctx, val_double, protect, |ctx| {
+            let blk = ctx.block();
+            let arr_bits = blk.bitcast_double_to_i64(arr_box);
+            let arr_handle = blk.and(I64, &arr_bits, POINTER_MASK_I64);
+            let new_handle = blk.call(
+                I64,
+                if strict {
+                    "js_typed_feedback_array_set_f64_extend"
+                } else {
+                    "js_typed_feedback_array_set_f64_extend_sloppy"
+                },
+                &[
+                    (I64, feedback_site_id),
+                    (I64, &arr_handle),
+                    (I32, idx_i32),
+                    (DOUBLE, val_double),
+                ],
+            );
+            nanbox_pointer_inline(blk, &new_handle)
+        })
     };
     if !receiver_test {
         return call(ctx);
@@ -2096,10 +2165,11 @@ fn emit_annotated_set_extend(
         blk.cond_br(&heap, &heap_label, &other_label);
     }
     ctx.current_block = heap_idx;
-    let new_box = call(ctx);
+    let (new_box, heap_value) = call(ctx);
     let heap_end = ctx.block().label.clone();
     ctx.block().br(&join_label);
     ctx.current_block = other_idx;
+    let other_value;
     {
         // The shape directory first (`perry_probe_get_keyed`'s argument):
         // the store's hit path names no thread-local.
@@ -2110,7 +2180,7 @@ fn emit_annotated_set_extend(
         );
         let blk = ctx.block();
         let idx_double = blk.sitofp(I32, idx_i32, DOUBLE);
-        let _ = blk.call(
+        other_value = blk.call(
             DOUBLE,
             "js_put_value_set_dynamic",
             &[
@@ -2126,10 +2196,19 @@ fn emit_annotated_set_extend(
     // The directory read may end in its own join block (Apple TSD).
     let other_end = ctx.block_label(ctx.current_block);
     ctx.current_block = join_idx;
-    ctx.block()
-        .phi(DOUBLE, &[(&new_box, &heap_end), (arr_box, &other_end)])
+    let head = ctx
+        .block()
+        .phi(DOUBLE, &[(&new_box, &heap_end), (arr_box, &other_end)]);
+    let kept = ctx.block().phi(
+        DOUBLE,
+        &[(&heap_value, &heap_end), (&other_value, &other_end)],
+    );
+    (head, kept)
 }
 
+#[cfg(test)]
+#[path = "packed_loop_untyped_store_tests.rs"]
+mod packed_loop_untyped_store_tests;
 #[cfg(test)]
 #[path = "index_set_static_key_tests.rs"]
 mod static_key_tests;

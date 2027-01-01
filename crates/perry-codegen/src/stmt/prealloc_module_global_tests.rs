@@ -19,7 +19,7 @@
 //! that reads the binding through the global sees the `undefined` it was
 //! defined with.
 //!
-//! The user-visible shape (tests/parity/node-suite/diagnostics_channel/test_gap_diagchannel_3082_3084_3085_3086.ts,
+//! The user-visible shape (tests/parity/node-suite/diagnostics_channel/diagchannel.ts,
 //! and any ES module at all after #7105 started emitting `PreallocateBoxes` for
 //! module-top-level blocks):
 //!
@@ -35,7 +35,7 @@
 //! that stores somewhere else (CLAUDE.md: "a gate must assert its subject was
 //! live").
 
-use crate::{compile_module, AppMetadata, CompileOptions};
+use crate::{AppMetadata, CompileOptions, compile_module};
 use perry_hir::types::Type;
 use perry_hir::{Expr, Module, ModuleInitKind, Param, Stmt};
 
@@ -74,7 +74,7 @@ pub(super) fn ir_opts() -> CompileOptions {
         constructor_param_counts: Default::default(),
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
-        imported_enums: Vec::new(),
+        imported_enums: Default::default(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -89,7 +89,7 @@ pub(super) fn ir_opts() -> CompileOptions {
         program_has_worker: false,
         program_has_thread_agents: false,
         needs_stdlib: false,
-        program_is_synchronous: false,
+        program_is_synchronous: true,
         needs_ui: false,
         needs_geisterhand: false,
         geisterhand_port: 7676,
@@ -106,14 +106,15 @@ pub(super) fn ir_opts() -> CompileOptions {
         dynamic_import_path_to_prefix: std::collections::HashMap::new(),
         deferred_module_prefixes: Default::default(),
         module_init_deps: Vec::new(),
-        module_deferred_init_deps: Vec::new(),
+        module_requests: Vec::new(),
         module_deferred_readiness: Vec::new(),
         program_has_tla: false,
         program_may_register_loader_hooks: false,
-        performance_now_is_clock: false,
-        process_stdio_unlinked: false,
+        performance_now_is_clock: false.into(),
+        process_stdio_unlinked: false.into(),
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
+        is_import_call_target: false,
         namespace_adopts_cjs_exports: false,
         debug_locations: false,
         module_source: None,
@@ -149,6 +150,7 @@ fn hoisted_writer(fn_local: u32, target: u32) -> Stmt {
                 default: None,
                 decorators: Vec::new(),
                 is_rest: false,
+                optional: false,
                 arguments_object: None,
             }],
             return_type: Type::Any,

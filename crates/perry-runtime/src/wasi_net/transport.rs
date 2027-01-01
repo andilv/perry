@@ -21,6 +21,10 @@ pub struct TransportPayload<E> {
     pub core: TransportCore,
     pub ext: E,
 }
+/// A transport: a descriptor, TLS state and the driver's records.
+impl<E: 'static> crate::native_payload::Payload for TransportPayload<E> {
+    const RELEASE: crate::native_payload::ReleaseKind = crate::native_payload::ReleaseKind::Foreign;
+}
 
 pub const HANDLE_SNAPSHOT_WORDS: usize = 4;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,7 +67,8 @@ unsafe fn bind<'a>(
     link: OwnerLink,
     syscall: &'static str,
 ) -> NetResult<&'a mut TransportCore> {
-    if core.is_null() || link.0 == 0 || np::link_open_payload(link) != core.cast::<c_void>() {
+    if core.is_null() || link.as_raw() == 0 || np::link_open_payload(link) != core.cast::<c_void>()
+    {
         return Err(bad(syscall));
     }
     let core = &mut *core;
@@ -109,13 +114,13 @@ pub unsafe fn tcp_listen(
     link: OwnerLink,
     addr: SocketAddr,
     backlog: u32,
-    reuse_port: bool,
+    options: impl Into<super::abi::BindOptions>,
     nodelay: bool,
 ) -> NetResult<SocketAddr> {
     let core = bind(core, link, "listen")?;
     idle(core, "listen")?;
     let id = next_id();
-    let local = super::tcp_listen(id, core.route, addr, backlog, reuse_port, nodelay)?;
+    let local = super::tcp_listen(id, core.route, addr, backlog, options, nodelay)?;
     attach(core, link, id);
     Ok(local)
 }
@@ -160,6 +165,11 @@ pub unsafe fn pipe_connect(core: *mut TransportCore, link: OwnerLink, _: &Path) 
     bind(core, link, "connect")?;
     Err(errors::unsupported("connect"))
 }
+/// WASI sockets have no linger option: the caller closes normally.
+pub unsafe fn reset_on_close(core: *mut TransportCore, link: OwnerLink) -> NetResult<()> {
+    bind(core, link, "reset")?;
+    Err(errors::unsupported("reset"))
+}
 pub unsafe fn adopt_stream(core: *mut TransportCore, link: OwnerLink, fd: i32) -> NetResult<()> {
     // Ownership transfers on every outcome, including invalid owner/core pairs.
     let handle = Handle::new(fd, 0);
@@ -190,14 +200,18 @@ pub unsafe fn read_stop(core: *mut TransportCore, link: OwnerLink) -> NetResult<
     let id = bind(core, link, "read")?.id.ok_or_else(|| bad("read"))?;
     super::read_stop(id)
 }
-pub unsafe fn write(
+/// Queues `head` and `bytes` behind it as one write with one completion;
+/// returns the socket's total queued bytes. The pump writes after this call,
+/// so both are copied.
+pub unsafe fn write_two(
     core: *mut TransportCore,
     link: OwnerLink,
-    bytes: Vec<u8>,
+    head: &[u8],
+    bytes: &[u8],
     user: u64,
 ) -> NetResult<usize> {
     let id = bind(core, link, "write")?.id.ok_or_else(|| bad("write"))?;
-    super::write(id, bytes, user)
+    super::write(id, [head, bytes].concat(), user)
 }
 pub unsafe fn shutdown(core: *mut TransportCore, link: OwnerLink, user: u64) -> NetResult<()> {
     let id = bind(core, link, "shutdown")?
@@ -245,6 +259,20 @@ pub unsafe fn queued_bytes(core: *mut TransportCore, link: OwnerLink) -> usize {
         .and_then(|c| c.id)
         .map_or(0, super::queued_bytes)
 }
+pub unsafe fn has_pending_read(core: *mut TransportCore, link: OwnerLink) -> bool {
+    let Some(id) = bind(core, link, "read").ok().and_then(|c| c.id) else {
+        return false;
+    };
+    STATE.with(|state| {
+        state
+            .borrow()
+            .handles
+            .get(&id)
+            .is_some_and(|h| !h.listener && !h.connecting && read_ready(h.fd))
+    })
+}
+/// Only Windows turns a close with unread bytes into a reset.
+pub unsafe fn discard_unread(_: *mut TransportCore, _: OwnerLink) {}
 pub unsafe fn retained_bytes(core: *mut TransportCore, link: OwnerLink) -> usize {
     let Some(id) = bind(core, link, "memory").ok().and_then(|c| c.id) else {
         return 0;
@@ -320,9 +348,9 @@ pub unsafe fn dispatch_plaintext(
     let route = bind(core, link, "plaintext")?.route;
     let pin = Pin::new(link);
     let mut event = if eof {
-        NetCompletion::eof(link.0 as i64)
+        NetCompletion::eof(link.as_raw() as i64)
     } else {
-        NetCompletion::data(link.0 as i64, bytes)
+        NetCompletion::data(link.as_raw() as i64, bytes)
     }
     .linked();
     event.flags |= sink::NET_FLAG_PLAINTEXT;
@@ -357,7 +385,7 @@ pub(super) fn emit(route: u8, mut event: NetCompletion, pin: Option<&Pin>) {
             return;
         }
     }
-    event.id = pin.0 .0 as i64;
+    event.id = pin.0.as_raw() as i64;
     event = event.linked();
     let parts = parts(id);
     if event.kind == sink::NET_CLOSED {
@@ -381,8 +409,12 @@ pub(super) fn accepted(_route: u8, id: i64, handle: Handle, pin: &Pin) {
     }
     let route = core.route;
     let mut slot = AcceptSlot(Some(handle));
-    let event =
-        NetCompletion::accept(pin.0 .0 as i64, &mut slot as *mut AcceptSlot as i64, None).linked();
+    let event = NetCompletion::accept(
+        pin.0.as_raw() as i64,
+        &mut slot as *mut AcceptSlot as i64,
+        None,
+    )
+    .linked();
     sink::emit(route, event); // An unclaimed Handle is closed by Drop.
 }
 pub(super) unsafe fn accepted_addr(slot: i64, peer: bool) -> Option<SocketAddr> {

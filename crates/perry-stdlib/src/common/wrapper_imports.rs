@@ -16,10 +16,9 @@
 #[cfg(not(all(test, any(target_env = "msvc", target_os = "android"))))]
 macro_rules! wrapper_symbols {
     ($(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;)*) => {
-        // Every wrapper is declared; each build calls the subset its modules use.
-        #[allow(dead_code, improper_ctypes, clippy::too_many_arguments)]
+        // Public, because each build calls only the ones its features use.
         unsafe extern "C" {
-            $(pub(crate) fn $name($($arg: $ty),*) $(-> $ret)?;)*
+            $(pub fn $name($($arg: $ty),*) $(-> $ret)?;)*
         }
     };
 }
@@ -28,11 +27,12 @@ macro_rules! wrapper_symbols {
 macro_rules! wrapper_symbols {
     ($(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;)*) => {
         $(
-            // macro-emitted weak stub; each build calls the subset its modules use
-            #[allow(dead_code, unused_variables, clippy::too_many_arguments)]
+            /// # Safety
+            /// None to uphold: it only aborts.
             #[unsafe(no_mangle)]
             #[linkage = "weak"]
-            pub(crate) unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? {
+            pub unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? {
+                let _ = ($($arg,)*);
                 wrapper_not_linked(stringify!($name))
             }
         )*
@@ -47,12 +47,6 @@ fn wrapper_not_linked(symbol: &str) -> ! {
 }
 
 wrapper_symbols! {
-    fn js_ext_http2_session_dispatch_method(handle: i64, method_ptr: *const u8, method_len: usize, args_ptr: *const f64, args_len: usize) -> f64;
-    fn js_ext_http2_session_dispatch_property(handle: i64, property_ptr: *const u8, property_len: usize) -> f64;
-    fn js_ext_http2_session_is_handle(handle: i64) -> i32;
-    fn js_ext_http2_stream_dispatch_method(handle: i64, method_ptr: *const u8, method_len: usize, args_ptr: *const f64, args_len: usize) -> f64;
-    fn js_ext_http2_stream_dispatch_property(handle: i64, property_ptr: *const u8, property_len: usize) -> f64;
-    fn js_ext_http2_stream_is_handle(handle: i64) -> i32;
     fn js_ext_http_agent_dispatch_method(handle: i64, method_ptr: *const u8, method_len: usize, args_ptr: *const f64, args_len: usize) -> f64;
     fn js_ext_http_agent_dispatch_property(handle: i64, property_ptr: *const u8, property_len: usize) -> f64;
     fn js_ext_http_agent_dispatch_property_set(handle: i64, property_ptr: *const u8, property_len: usize, value: f64) -> i32;
@@ -107,7 +101,7 @@ wrapper_symbols! {
     fn js_http_response_raw_headers(handle: i64) -> f64;
     fn js_http_response_trailers(handle: i64) -> f64;
     fn js_http_status_code(handle: i64) -> f64;
-    fn js_http_status_message(handle: i64) -> *mut perry_runtime::StringHeader;
+    fn js_http_status_message(handle: i64) -> f64;
     fn js_net_block_list_add_address(handle: i64, address_ptr: i64, family_ptr: i64) -> f64;
     fn js_net_block_list_add_range(handle: i64, start_ptr: i64, end_ptr: i64, family_ptr: i64) -> f64;
     fn js_net_block_list_add_subnet(handle: i64, address_ptr: i64, prefix: f64, family_ptr: i64) -> f64;

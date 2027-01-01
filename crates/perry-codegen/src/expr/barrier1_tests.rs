@@ -11,7 +11,7 @@ use std::sync::Arc;
 use perry_hir::Module;
 
 use crate::codegen::{ElisionFacts, FactsClass, FactsField, FactsRecv, FactsRep, ProgramFactsView};
-use crate::{compile_module, CompileOptions};
+use crate::{CompileOptions, compile_module};
 
 const SRC: &str = "export class B {\n\
   n: any = 0;\n\
@@ -52,6 +52,7 @@ fn field(key: &str, slot: u32, kind_mask: u16) -> FactsField {
         declared: false,
         reserved: false,
         adds_past_hole: false,
+        cedes_slot: false,
         fns: Vec::new(),
         classes: Vec::new(),
         nullable: false,

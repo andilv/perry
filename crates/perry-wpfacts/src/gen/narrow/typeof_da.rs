@@ -125,6 +125,13 @@ pub(super) fn not_instance_on() -> bool {
     *ON.get_or_init(|| std::env::var("PERRY_FACTS_NOT_INSTANCE").as_deref() != Ok("0"))
 }
 
+/// `PERRY_FACTS_PROTO_EQ=0`: rule PROTO-EQ off (`Object.getPrototypeOf(x)
+/// === Object.prototype` narrows nothing).
+pub(super) fn proto_eq_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PERRY_FACTS_PROTO_EQ").as_deref() != Ok("0"))
+}
+
 /// `PERRY_FACTS_TYPEOF_CALL=0`: rule TYPEOF-CALL off (`Presence::ObjectOr`
 /// keeps every object, callable or not).
 pub(super) fn typeof_call_on() -> bool {
@@ -308,6 +315,8 @@ pub(crate) fn asserts_of(f: &perry_hir::Function) -> Option<(&[perry_hir::Param]
     (!guards.is_empty()).then_some((f.params.as_slice(), guards))
 }
 
+type DiffGuard = (u32, Bound, u32, usize);
+
 /// Rule ALIAS-GUARD: the `(v, x)` pairs of the statements `let v = x` (`x`
 /// a local) in the run right before the early-exit guard `ss[i]` of such
 /// lets and early-exit guards (no `else`) whose tests write nothing; empty
@@ -356,7 +365,7 @@ pub(crate) fn guard_aliases(
     i: usize,
     own: &dyn Fn(u32) -> bool,
     run_sabotage: bool,
-) -> (Vec<(u32, u32)>, Vec<(u32, Bound, u32, usize)>) {
+) -> (Vec<(u32, u32)>, Vec<DiffGuard>) {
     let writes = |c: &Expr| {
         expr_has(c, &mut |x| {
             written_local(x).is_some() || matches!(x, Expr::Closure { .. })
@@ -538,11 +547,7 @@ pub(super) fn da_switch(cases: &[perry_hir::SwitchCase], x: u32) -> Da {
             _ => return Da::Through,
         }
     }
-    if all_exit {
-        Da::Exits
-    } else {
-        Da::Assigns
-    }
+    if all_exit { Da::Exits } else { Da::Assigns }
 }
 
 /// Rule DA-G: an `if` one arm of which writes `x` on every normal
@@ -647,10 +652,11 @@ impl<'a> Gen<'a> {
         };
         let mut ids: Vec<u32> = Vec::new();
         stmt_has(s, &mut |e| {
-            if let Expr::LocalSet(l, _) = e {
-                if scope.contains(l) && !ids.contains(l) {
-                    ids.push(*l);
-                }
+            if let Expr::LocalSet(l, _) = e
+                && scope.contains(l)
+                && !ids.contains(l)
+            {
+                ids.push(*l);
             }
             false
         });

@@ -8,8 +8,6 @@ use std::ptr;
 mod growth;
 use growth::initialize_growth_slack;
 pub(super) use growth::install_array_growth_forwarding_with;
-#[cfg(test)]
-pub(crate) use growth::GrowInPlaceTestGuard;
 
 #[path = "push_pop/guards.rs"]
 mod guards;
@@ -79,17 +77,14 @@ crate::cteval!(pure);
 /// room, so a regrowth no longer pays the generic push (`push_spec_if_plain`,
 /// the descriptor guard, a handle scope, the classifying slot store).
 ///
-/// The head returned has `capacity > length`, and is either `arr` itself
-/// (extended in place, see [`growth::try_extend_in_place`]) or a young
-/// replacement with a forwarding stub left at `arr`. Null means "declined,
+/// The head returned has `capacity > length`, and is a young replacement with a forwarding stub left at `arr`. Null means "declined,
 /// nothing changed": anything this would have to collect for, a receiver the
 /// cheap header re-check does not admit, an old or large source. The caller
 /// then takes its complete push.
 ///
 /// Never collects, never runs JavaScript, never throws: the caller's value and
-/// receiver registers stay valid across the call. Not a GC leaf: a large grow
-/// births young-large storage, which arms the loop poll
-/// (`arm_young_after_large_birth`), so its class is `AllocOnly`.
+/// receiver registers stay valid across the call. Its class is `Leaf` (at most
+/// `AllocOnly`): the birth may take a slice of the marker, never a collection.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_array_grow_for_push(arr: *mut ArrayHeader) -> *mut ArrayHeader {
     let Some(header) = (unsafe { value::addr_class::try_read_gc_header(arr as usize) }) else {
@@ -108,12 +103,6 @@ pub extern "C" fn js_array_grow_for_push(arr: *mut ArrayHeader) -> *mut ArrayHea
         // is declined here with every other receiver that has one.
         if length != (*arr).capacity || length >= 100_000_000 || !(*arr).named.is_null() {
             return ptr::null_mut();
-        }
-        // The in-place arm first, on the header just read: it needs none of
-        // `grow_backing`'s re-classification.
-        let header = (arr as *mut u8).sub(gc::GC_HEADER_SIZE) as *mut gc::GcHeader;
-        if growth::try_extend_in_place(arr, header, grown_capacity(length, length + 1)) {
-            return arr;
         }
         grow_backing::<false>(arr, length + 1)
     }
@@ -185,6 +174,21 @@ unsafe fn grow_backing_to<const MAY_COLLECT: bool>(
         return arr;
     }
     unsafe { grow_backing_unguarded::<MAY_COLLECT>(arr, min_capacity, exact) }
+}
+
+/// Is the array young, so that its replacement may be? Asked before the
+/// replacement's birth, and again after a collection that may have aged it.
+///
+/// # Safety
+/// `arr` is a live, forwarding-resolved array head.
+#[inline(always)]
+unsafe fn young_growth_source(arr: *mut ArrayHeader) -> bool {
+    let header = arr.cast::<u8>().sub(gc::GC_HEADER_SIZE) as *const gc::GcHeader;
+    (*header).gc_flags & gc::GC_FLAG_TENURED == 0
+        && matches!(
+            crate::arena::classify_heap_generation(arr as usize),
+            crate::arena::HeapGeneration::Nursery
+        )
 }
 
 /// [`grow_backing_to`] without the integrity refusal: the store of a sealed
@@ -269,17 +273,6 @@ unsafe fn grow_backing_unguarded<const MAY_COLLECT: bool>(
         // in front of logical element 0, so `capacity` excludes them on both
         // sides and the element copy below is verbatim at the same byte offset.
         let old_header = (arr as *mut u8).sub(gc::GC_HEADER_SIZE) as *mut gc::GcHeader;
-        // The common case of a loop filling a fresh array: nothing was
-        // allocated after it, so the open nursery block can lengthen it where
-        // it stands. No copy, no forwarding stub, no new address for an alias
-        // to chase (see `try_extend_in_place`).
-        if growth::try_extend_in_place(arr, old_header, new_capacity) {
-            return if sparse_source {
-                growth::adopt_sparse_indices(arr)
-            } else {
-                arr
-            };
-        }
         let reserve = crate::array::key_attrs_reserve(arr);
         // The source is a live allocation, so its size is within the ceiling.
         // The no-collect form declined a target past it above; only the
@@ -313,12 +306,9 @@ unsafe fn grow_backing_unguarded<const MAY_COLLECT: bool>(
         // forwarding word is a root every collector visits, copies through and
         // rewrites (`gc::image_cells::install_image_forwarding`), so a young
         // target is as safe behind it as behind any remembered image slot.
-        let source_generation = crate::arena::classify_heap_generation(arr as usize);
         let source_is_image =
             growth::growth_stub_source(arr as usize) == growth::GrowthStubSource::Image;
-        let source_requires_old_target = !source_is_image
-            && ((*old_header).gc_flags & gc::GC_FLAG_TENURED != 0
-                || !matches!(source_generation, crate::arena::HeapGeneration::Nursery));
+        let source_requires_old_target = !source_is_image && !young_growth_source(arr);
         if !MAY_COLLECT
             && (source_requires_old_target
                 || crate::gc_type_is_not_array!((*old_header).obj_type)
@@ -346,10 +336,24 @@ unsafe fn grow_backing_unguarded<const MAY_COLLECT: bool>(
         } else {
             let scope = gc::RuntimeHandleScope::new();
             let source = scope.root_raw_mut_ptr(arr);
-            let target =
-                crate::arena::arena_alloc_gc_old_born_tenured(new_size, 8, gc::GC_TYPE_ARRAY)
-                    as *mut ArrayHeader;
-            (target, source.get_raw_mut_ptr::<ArrayHeader>())
+            let mut target = ptr::null_mut();
+            if !source_requires_old_target {
+                // The young birth declined because a collection may be owed:
+                // ask here, then keep a source that is still young young.
+                gc::gc_check_trigger();
+                if source_is_image || source.with_mut_ptr(|arr| young_growth_source(arr)) {
+                    target =
+                        crate::arena::arena_alloc_gc_young_owing(new_size, 8, gc::GC_TYPE_ARRAY);
+                }
+            }
+            if target.is_null() {
+                target =
+                    crate::arena::arena_alloc_gc_old_born_tenured(new_size, 8, gc::GC_TYPE_ARRAY);
+            }
+            (
+                target as *mut ArrayHeader,
+                source.get_raw_mut_ptr::<ArrayHeader>(),
+            )
         };
         let shifted = array_front_offset(arr) != reserve;
         (*new_ptr).length = (*arr).length;
@@ -445,17 +449,12 @@ unsafe fn grow_backing_unguarded<const MAY_COLLECT: bool>(
         // handles, synthetic pointers, and unrelated allocations are rejected
         // before a header dereference.
         let installed =
-            install_array_growth_forwarding_with(arr as usize, new_ptr as *mut u8, |addr| {
-                if matches!(source_generation, crate::arena::HeapGeneration::Unknown) {
-                    // The resolver has a native-storage exception; keep the
-                    // ownership classifier when no R2 region proved this head.
-                    value::addr_class::try_read_tracked_gc_header(addr)
-                } else {
-                    // R2 proved ownership, and any collecting allocation
-                    // refreshed the source through its handle.
-                    std::ptr::NonNull::new(old_header)
-                }
-            });
+            // The canonical tracked-header read proves ownership for every source.
+            install_array_growth_forwarding_with(
+                arr as usize,
+                new_ptr as *mut u8,
+                |addr| value::addr_class::try_read_tracked_gc_header(addr),
+            );
         // The installer admits by the source's shape (`growth_stub_source`):
         // an arena cell or an image cell; anything else is not an Array this
         // runtime births, so a refusal here is a broken invariant.
@@ -495,7 +494,7 @@ unsafe fn grow_backing_unguarded<const MAY_COLLECT: bool>(
         }
 
         if sparse_source {
-            return growth::adopt_sparse_indices(new_ptr);
+            return growth::adopt_sparse_indices(new_ptr, old_capacity);
         }
         new_ptr
     }
@@ -982,8 +981,7 @@ pub extern "C" fn js_array_push_f64(arr: *mut ArrayHeader, value: f64) -> *mut A
             return arr;
         }
         if let Some(recv) = crate::array::subclass::array_object_receiver(arr) {
-            crate::array::subclass::array_object_method(recv, "push", &[value]);
-            return arr;
+            return array_like_method(arr, recv, "push", &[value]);
         }
         return js_array_alloc(0);
     }
@@ -1043,7 +1041,10 @@ fn object_backed_push_fast(arr: *mut ArrayHeader, value: f64) -> bool {
 /// guarded u31 entry reuse the resolved header instead of classifying it a
 /// second time through `js_array_push_f64`.
 #[inline]
-unsafe fn js_array_push_f64_resolved(arr: *mut ArrayHeader, value: f64) -> *mut ArrayHeader {
+pub(super) unsafe fn js_array_push_f64_resolved(
+    arr: *mut ArrayHeader,
+    value: f64,
+) -> *mut ArrayHeader {
     // One resolved header word answers every policy/layout question below.
     // Re-entering the public helpers here would run `clean_arr_ptr` (and its
     // allocator-ownership proof) once for each individual bit test.
@@ -1077,6 +1078,36 @@ unsafe fn js_array_push_f64_resolved(arr: *mut ArrayHeader, value: f64) -> *mut 
     arr
 }
 
+/// The argument array of one console call, with room for `count` values.
+///
+/// A distinct entry from `js_array_alloc`: a program whose only arrays come
+/// from here holds none of its own (`perry`'s `link::primitive_program`).
+#[unsafe(no_mangle)]
+pub extern "C" fn js_console_args_alloc(count: u32) -> *mut ArrayHeader {
+    js_array_alloc(count)
+}
+
+/// Append an argument to an array of [`js_console_args_alloc`]. The room was
+/// allocated with it, so the array does not move.
+///
+/// # Safety
+/// `args` is live and has had fewer than `count` arguments appended.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn js_console_args_push(args: *mut ArrayHeader, value: f64) {
+    let length = (*args).length;
+    assert!(length < (*args).capacity, "console argument array is full");
+    // GC_STORE_AUDIT(BARRIERED): the resolved store performs the layout note
+    // and write barrier as part of the slot write.
+    store_array_slot_resolved(
+        args,
+        length as usize,
+        value,
+        array_object_flags_resolved(args),
+    );
+    (*args).length = length + 1;
+    crate::array::ek_note_published(args, length as usize);
+}
+
 /// A receiver an append can store into through [`js_array_push_f64_resolved`]
 /// without the tracked-allocation resolver or the complete exotic predicate:
 /// a live, non-forwarded, sane ordinary Array whose own header carries no
@@ -1088,7 +1119,7 @@ unsafe fn js_array_push_f64_resolved(arr: *mut ArrayHeader, value: f64) -> *mut 
 /// lazy/external receivers, Proxies, subclasses, typed arrays — returns `None`
 /// and keeps its complete route.
 #[inline(always)]
-fn direct_plain_push_receiver(arr: *mut ArrayHeader) -> Option<*mut ArrayHeader> {
+pub(super) fn direct_plain_push_receiver(arr: *mut ArrayHeader) -> Option<*mut ArrayHeader> {
     unsafe { value::addr_class::try_read_gc_header(arr as usize) }
         .filter(|header| {
             crate::gc_type_is_array!(header.obj_type)
@@ -1240,10 +1271,10 @@ pub(crate) fn push_spec_declined(arr: *mut ArrayHeader, value: f64) -> *mut Arra
     // Object-backed Array subclass: the dense append needs neither the tracked
     // resolver nor the exotic probe (both are classification misses for an
     // OBJECT header).
-    if crate::gc_type_is_object!(crate::array::array_receiver_gc_tag(arr).0) {
-        if crate::array::subclass::array_subclass_fast_push_one_raw(arr, value).is_some() {
-            return arr;
-        }
+    if crate::gc_type_is_object!(crate::array::array_receiver_gc_tag(arr).0)
+        && crate::array::subclass::array_subclass_fast_push_one_raw(arr, value).is_some()
+    {
+        return arr;
     }
     let cleaned = clean_arr_ptr_mut(arr);
     if cleaned.is_null() {
@@ -1252,7 +1283,74 @@ pub(crate) fn push_spec_declined(arr: *mut ArrayHeader, value: f64) -> *mut Arra
     if crate::array::array_iteration_is_exotic(cleaned) {
         return push_array_spec_path(cleaned, value);
     }
+    // As in `push_spec_if_plain`, which declines an array with named
+    // properties: the internal append below leaves such a receiver as it is.
+    if array_is_sealed_or_no_extend(cleaned) && !array_is_frozen(cleaned) {
+        throw_non_extensible_array_push(cleaned);
+    }
     js_array_push_f64(cleaned, value)
+}
+
+/// `arr.push(...items)` with any number of items, for a receiver proven an
+/// Array whose `push` is the realm's (23.1.3.23): one length read, one Set per
+/// item, one length Set. Returns the (possibly reallocated) head. An
+/// integrity level or a read-only `length` throws before anything is written.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_array_push_variadic(
+    arr: *mut ArrayHeader,
+    items: *const f64,
+    count: u32,
+) -> *mut ArrayHeader {
+    let arr = clean_arr_ptr_mut(arr);
+    if arr.is_null() {
+        crate::collection_iter::throw_type_error("Array.prototype.push called on no Array");
+    }
+    // The items are read once, into roots, before anything can collect.
+    let scope = gc::RuntimeHandleScope::new();
+    let arr_handle = scope.root_raw_mut_ptr(arr);
+    let args = super::generic_object::root_args(&scope, items, count as usize);
+    if crate::array::array_iteration_is_exotic(arr) {
+        // An indexed accessor or prototype index can run code between the
+        // Sets: the generic algorithm, over one length read.
+        let values: Vec<f64> = args.iter().map(|a| a.get_nanbox_f64()).collect();
+        let recv = f64::from_bits(crate::value::JSValue::pointer(arr as *mut u8).bits());
+        push_guard(arr, count);
+        super::generic_object::object_push(recv, values.as_ptr(), values.len());
+        return clean_arr_ptr_mut(arr_handle.get_raw_mut_ptr::<ArrayHeader>());
+    }
+    push_guard(arr, count);
+    for arg in &args {
+        let head = js_array_push_f64_spec(
+            arr_handle.get_raw_mut_ptr::<ArrayHeader>(),
+            arg.get_nanbox_f64(),
+        );
+        arr_handle.set_raw_mut_ptr(head);
+    }
+    arr_handle.get_raw_mut_ptr::<ArrayHeader>()
+}
+
+/// [`js_array_push_variadic`] over the elements of `list`, the argument list
+/// a spread call collected (a dense array no program code has seen).
+#[unsafe(no_mangle)]
+pub extern "C" fn js_array_push_list(
+    arr: *mut ArrayHeader,
+    list: *const ArrayHeader,
+) -> *mut ArrayHeader {
+    let list = clean_arr_ptr(list);
+    if list.is_null() {
+        return js_array_push_variadic(arr, ptr::null(), 0);
+    }
+    // SAFETY: the resolved list is dense and holds what the call collected.
+    if let Some(head) = unsafe { super::dense_append::append_if_plain(arr, list) } {
+        return head;
+    }
+    let (items, count) = unsafe {
+        (
+            crate::array::array_elements_ptr(list) as *const f64,
+            (*list).length,
+        )
+    };
+    js_array_push_variadic(arr, items, count)
 }
 
 /// The observable Set/Set-length path for push when indexed descriptors,
@@ -1261,7 +1359,7 @@ fn push_array_spec_path(arr: *mut ArrayHeader, value: f64) -> *mut ArrayHeader {
     let scope = gc::RuntimeHandleScope::new();
     let arr_handle = scope.root_raw_mut_ptr(arr);
     let value_handle = scope.root_nanbox_f64(value);
-    let length = unsafe { (*arr_handle.get_raw_mut_ptr::<ArrayHeader>()).length };
+    let length = arr_handle.with_const_ptr(|arr: *const ArrayHeader| unsafe { (*arr).length });
 
     if length == u32::MAX {
         // 2^32-1 is a named property, not an Array index. The element Set is
@@ -1290,19 +1388,13 @@ fn push_array_spec_path(arr: *mut ArrayHeader, value: f64) -> *mut ArrayHeader {
     if !next.is_null() {
         arr_handle.set_raw_mut_ptr(next);
     }
-    unsafe {
-        let current = clean_arr_ptr_mut(arr_handle.get_raw_mut_ptr::<ArrayHeader>());
-        arr_handle.set_raw_mut_ptr(current);
-        // An inherited setter above can change either integrity condition.
-        if array_is_frozen(current) {
-            push_guard(current, 1);
-        }
-        guard_writable_length(current);
-        (*current).length = length + 1;
-        crate::array::ek_note_published(current, length as usize);
-        rebuild_array_layout(current);
-        current
+    let current = clean_arr_ptr_mut(arr_handle.get_raw_mut_ptr::<ArrayHeader>());
+    arr_handle.set_raw_mut_ptr(current);
+    // An inherited setter can freeze the array.
+    if array_is_frozen(current) {
+        push_guard(current, 1);
     }
+    finish_spec_length(&arr_handle, length + 1)
 }
 
 #[unsafe(no_mangle)]
@@ -1358,68 +1450,6 @@ static KEEP_JS_ARRAY_NUMERIC_PUSH_F64_UNBOXED: extern "C" fn(
     *mut ArrayHeader,
     f64,
 ) -> *mut ArrayHeader = js_array_numeric_push_f64_unboxed;
-
-/// Push every element of `source` to the end of `target`, growing as needed.
-/// Returns a pointer to the (possibly reallocated) target. Refs #488
-/// drizzle-sqlite: drizzle's `mergeQueries` does
-/// `result.params.push(...query.params)` which the HIR lowers to
-/// `NativeMethodCall { module: "array", method: "push_spread" }` —
-/// pre-fix, codegen had no arm for `push_spread`, falling through to the
-/// "Unknown native method" catch-all that lowered receiver+args for side
-/// effects and returned the `0.0` sentinel. The push never happened and
-/// SQL queries went out with 0 params, so INSERT silently inserted
-/// nothing and SELECT returned `count=0`. This helper plus the
-/// matching codegen arm in `lower_native_method_call` does the actual
-/// push loop.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_array_push_spread_f64(
-    target: *mut ArrayHeader,
-    source: *const ArrayHeader,
-) -> *mut ArrayHeader {
-    let source = clean_arr_ptr(source);
-    if source.is_null() {
-        return target;
-    }
-    // Use the shared dense-source proof and iterator materializer so
-    // own/prototype overrides, accessors, holes and abrupt completion cannot
-    // diverge from the typed-local path. Keep pushing through the public
-    // helper because a generic receiver may be a Proxy or object-backed Array
-    // subclass rather than a plain dense Array.
-    let scope = gc::RuntimeHandleScope::new();
-    let target_handle = scope.root_raw_mut_ptr(target);
-    let boxed = value::js_nanbox_pointer(source as i64);
-    // Materializing the spread source allocates, so take the destination's
-    // address from the rooted slot AFTER that call rather than before it.
-    let (source, target) = target_handle.across_mut::<ArrayHeader, _>(|| {
-        match crate::array::dense_spread_source(boxed) {
-            Some(source) => source,
-            None => crate::array::js_array_clone_for_spread(boxed) as *const ArrayHeader,
-        }
-    });
-    if source.is_null() {
-        return target;
-    }
-    let source_handle = scope.root_raw_const_ptr(source);
-    unsafe {
-        let src_len = (*source).length;
-        let mut current = target;
-        for i in 0..src_len as usize {
-            let source = clean_arr_ptr(source_handle.get_raw_const_ptr::<ArrayHeader>());
-            if source.is_null() {
-                break;
-            }
-            let elements = crate::array::array_elements_ptr(source) as *const f64;
-            let source_value = *elements.add(i);
-            let value = if source_value.to_bits() == value::TAG_HOLE {
-                f64::from_bits(value::TAG_UNDEFINED)
-            } else {
-                source_value
-            };
-            current = js_array_push_f64(current, value);
-        }
-        current
-    }
-}
 
 /// Pop an element from the end of an array.
 /// Returns the removed element, or `undefined` if the array is empty (per
@@ -1644,7 +1674,7 @@ fn try_truncate_plain_array_to_zero(arr: *mut ArrayHeader) -> bool {
         if cur == 0 {
             return true;
         }
-        let elements = crate::array::array_elements_ptr(arr as *const ArrayHeader) as *mut u64;
+        let elements = crate::array::array_elements_ptr(arr as *const ArrayHeader);
         // GCCONC slice 3 (SATB): every element leaves the object.
         crate::gc::satb_log_range(elements, cur as usize);
         for i in 0..cur {
@@ -1750,7 +1780,14 @@ fn array_set_length(arr: *mut ArrayHeader, new_length: f64) -> Result<(), u32> {
     if arr.is_null() {
         return Ok(());
     }
-    let n = array_length_from_property_value_or_throw(new_length);
+    let (arr, n) = if crate::value::JSValue::from_bits(new_length.to_bits()).is_number() {
+        (arr, array_length_from_property_value_or_throw(new_length))
+    } else {
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let receiver = scope.root_raw_mut_ptr(arr);
+        let n = array_length_from_property_value_or_throw(new_length);
+        (receiver.with_mut_ptr(clean_arr_ptr_mut), n)
+    };
     unsafe {
         let cur = (*arr).length;
         // The head was resolved a line ago; read its flags directly when the
@@ -1802,33 +1839,26 @@ fn array_set_length(arr: *mut ArrayHeader, new_length: f64) -> Result<(), u32> {
             // With no indexed descriptors and no side-table properties, every
             // own index in the truncated suffix is an ordinary dense slot.
             // ArraySetLength has no observable per-index operation in this
-            // case, so clear the suffix in one runtime region and rebuild the
-            // live-prefix GC layout once. This preserves the holes required if
-            // the array grows again without paying String construction and
-            // three descriptor/expando probes for every removed element.
+            // case, so clear the suffix in one runtime region. This preserves
+            // the holes required if the array grows again without paying String
+            // construction and three descriptor/expando probes per element.
             if !array_has_element_descriptors(arr)
                 && cur <= capacity
                 && !array_has_named_properties_resolved(arr)
             {
                 // Plain shrink: nothing below can run user code or allocate
-                // on the GC heap (hole stores, a length write, a layout
-                // rebuild from the surviving slots), so the head needs no
-                // handle scope. `pooled.length = 0` in an object pool is this
-                // branch every time.
-                let elements =
-                    crate::array::array_elements_ptr(arr as *const ArrayHeader) as *mut u64;
-                // GCCONC slice 3 (SATB): the suffix leaves the object.
-                crate::gc::satb_log_range(elements.add(n as usize), (cur - n) as usize);
-                for i in n..cur {
-                    // GC_STORE_AUDIT(BARRIERED): the suffix becomes unreachable
-                    // when length is published below; rebuild_array_layout then
-                    // rebuilds the complete live-prefix layout/barrier state.
-                    ptr::write(elements.add(i as usize), value::TAG_HOLE);
+                // on the GC heap (hole stores, a length write, at most a
+                // layout rebuild), so the head needs no handle scope.
+                // `pooled.length = 0` in an object pool is this branch every
+                // time.
+                // As `pop` does: every layout claim over `[0, length)` still holds
+                // for a prefix, so a short suffix costs only what it removes.
+                crate::array::array_truncate_length(arr, n);
+                // A rebuild may recover a tighter layout; take it only when the
+                // removed slots pay for reading the survivors.
+                if n <= cur - n {
+                    rebuild_array_layout(arr);
                 }
-                (*arr).length = n;
-                // EK §3.1 `length = n`: the prefix stops at the new length.
-                crate::array::ek_lower_prefix(arr, n);
-                rebuild_array_layout(arr);
                 return Ok(());
             }
             let scope = gc::RuntimeHandleScope::new();
@@ -1957,10 +1987,10 @@ pub extern "C" fn js_array_delete(arr: *mut ArrayHeader, index: u32) -> i32 {
             return 1; // delete on out-of-bounds always returns true in JS
         }
         let key = index.to_string();
-        if let Some(attrs) = crate::object::get_property_attrs(arr as usize, &key) {
-            if !attrs.configurable() {
-                return 0;
-            }
+        if let Some(attrs) = crate::object::get_property_attrs(arr as usize, &key)
+            && !attrs.configurable()
+        {
+            return 0;
         }
         if index < (*arr).capacity {
             note_array_slot(arr, index as usize, value::TAG_HOLE);
@@ -1984,13 +2014,14 @@ pub extern "C" fn js_array_delete(arr: *mut ArrayHeader, index: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn js_array_shift_f64(arr: *mut ArrayHeader) -> f64 {
     const TAG_UNDEFINED_F64: f64 = f64::from_bits(0x7FFC_0000_0000_0001u64);
-    // Borrowed array-like receiver — see `js_array_pop_f64`.
-    if let Some(recv) = crate::array::plain_object_value(arr) {
-        return crate::array::generic_object_shift(recv);
-    }
-    let arr = clean_arr_ptr_mut(arr);
+    let recv = arr;
+    let arr = clean_arr_ptr_mut(recv);
     if arr.is_null() {
-        return TAG_UNDEFINED_F64;
+        // Borrowed array-like receiver — see `js_array_pop_f64`.
+        return match crate::array::subclass::array_object_receiver(object_word(recv)) {
+            Some(recv) => crate::array::generic_object_shift(recv),
+            None => TAG_UNDEFINED_F64,
+        };
     }
     unsafe {
         let length = (*arr).length;
@@ -2007,11 +2038,7 @@ pub extern "C" fn js_array_shift_f64(arr: *mut ArrayHeader) -> f64 {
         // descriptors and prototype properties require the specified live
         // HasProperty/Get/Set/Delete order; their accessors can also freeze the
         // receiver or make `length` non-writable before the final length Set.
-        if crate::array::array_iteration_is_exotic(arr)
-            || (crate::object::prototype_chain::array_static_proto_recorded()
-                && array_custom_prototype(arr).is_some())
-            || array_object_flags_resolved(arr) & (gc::OBJ_FLAG_FROZEN | gc::OBJ_FLAG_SEALED) != 0
-        {
+        if !super::storage::shift_is_dense(arr) {
             return shift_array_spec_path(arr);
         }
         super::storage::shift_dense(arr)
@@ -2060,10 +2087,8 @@ unsafe fn shift_array_spec_path(arr: *mut ArrayHeader) -> f64 {
         if array_is_frozen(current) {
             throw_frozen_array_mutation();
         }
-        guard_writable_length(current);
-        crate::array::array_truncate_length(current, len - 1);
-        rebuild_array_layout(current);
     });
+    finish_spec_length(&arr_handle, len - 1);
     first_handle.get_nanbox_f64()
 }
 
@@ -2144,6 +2169,8 @@ pub extern "C" fn js_array_unshift_f64(arr: *mut ArrayHeader, value: f64) -> *mu
         // Shift all elements up
         // GC_STORE_AUDIT(BARRIERED): the dense-move finisher translates
         // survivor dirty pages and barriers the inserted slot below.
+        // SATB: every element moves up one slot; log the old words first.
+        crate::gc::satb_log_range(elements_ptr as *const u64, length as usize);
         ptr::copy(elements_ptr, elements_ptr.add(1), length as usize);
         // Write new element at beginning
         ptr::write(elements_ptr, value);
@@ -2162,14 +2189,6 @@ pub extern "C" fn js_array_unshift_f64(arr: *mut ArrayHeader, value: f64) -> *mu
         );
         arr
     }
-}
-
-/// Unshift an element as raw JSValue bits (u64), for object/pointer values
-/// Returns a pointer to the (possibly reallocated) array
-#[unsafe(no_mangle)]
-pub extern "C" fn js_array_unshift_jsvalue(arr: *mut ArrayHeader, value: u64) -> *mut ArrayHeader {
-    let bits_as_f64 = f64::from_bits(value);
-    js_array_unshift_f64(arr, bits_as_f64)
 }
 
 /// `arr.unshift(...items)` (#2814) — insert zero or more elements at the front
@@ -2233,7 +2252,7 @@ pub extern "C" fn js_array_unshift_variadic(
     // Give every item a mutable runtime root before growth can allocate.
     let item_handles = unsafe {
         if items.is_null() {
-            Vec::new()
+            crate::gc::RootedSlice::new()
         } else {
             scope.root_nanbox_f64_slice(std::slice::from_raw_parts(items, count as usize))
         }
@@ -2253,6 +2272,8 @@ pub extern "C" fn js_array_unshift_variadic(
         // Shift existing elements up by `n`.
         // GC_STORE_AUDIT(BARRIERED): the dense-move finisher translates
         // survivor dirty pages and barriers the inserted slots below.
+        // SATB: every element moves up `n` slots; log the old words first.
+        crate::gc::satb_log_range(elements_ptr as *const u64, length as usize);
         ptr::copy(elements_ptr, elements_ptr.add(n), length as usize);
         // Write items in source order at the front. #5552: demote each
         // uniquely-owned string before it aliases its slot (no-op for SSO /
@@ -2290,23 +2311,48 @@ pub extern "C" fn js_array_unshift_variadic(
 /// #7574 arm of [`js_array_push_f64`]; the fresh empty array returned here
 /// before replaced the binding and dropped the call.
 fn unshift_non_array_receiver(recv: *mut ArrayHeader, items: &[f64]) -> *mut ArrayHeader {
-    match crate::array::subclass::array_object_receiver(recv) {
-        Some(obj) => {
-            crate::array::subclass::array_object_method(obj, "unshift", items);
-            recv
-        }
+    match crate::array::subclass::array_object_receiver(object_word(recv)) {
+        Some(obj) => array_like_method(recv, obj, "unshift", items),
         None => js_array_alloc(0),
     }
+}
+
+/// Run a growing method on the array-like object `obj` and return `recv`, the
+/// same receiver as the caller passed it. Accessors on the receiver may
+/// collect, so it is returned from its root; `recv` is a tagged value or a raw
+/// address, and each is rooted as what it is.
+#[cold]
+#[inline(never)]
+fn array_like_method(
+    recv: *mut ArrayHeader,
+    obj: f64,
+    method: &str,
+    items: &[f64],
+) -> *mut ArrayHeader {
+    let scope = gc::RuntimeHandleScope::new();
+    let run = || crate::array::subclass::array_object_method(obj, method, items);
+    if recv as u64 & !value::POINTER_MASK == 0 {
+        scope.root_raw_mut_ptr(recv).across_mut(run).1
+    } else {
+        let receiver = scope.root_nanbox_f64(f64::from_bits(recv as u64));
+        receiver.across_nanbox(run).1.to_bits() as *mut ArrayHeader
+    }
+}
+
+/// The receiver word of the array-like arms: null for a value whose kind is no
+/// object.
+fn object_word(recv: *mut ArrayHeader) -> *const ArrayHeader {
+    crate::array::array_receiver_addr(recv) as *const ArrayHeader
 }
 
 fn unshift_array_spec_path(arr: *mut ArrayHeader, items: &[f64]) -> *mut ArrayHeader {
     let scope = gc::RuntimeHandleScope::new();
     let arr_handle = scope.root_raw_mut_ptr(arr);
-    let item_handles: Vec<_> = items
+    let item_handles: crate::gc::RootedSlice<'_> = items
         .iter()
         .map(|value| scope.root_nanbox_f64(*value))
         .collect();
-    let length = unsafe { (*arr_handle.get_raw_mut_ptr::<ArrayHeader>()).length };
+    let length = arr_handle.with_const_ptr(|arr: *const ArrayHeader| unsafe { (*arr).length });
     let count = u32::try_from(item_handles.len()).unwrap_or_else(|_| {
         crate::array::array_length_range_error();
     });
@@ -2333,21 +2379,39 @@ fn unshift_array_spec_path(arr: *mut ArrayHeader, items: &[f64]) -> *mut ArrayHe
         shift_array_spec_set(&arr_handle, index as u32, value);
     }
 
-    unsafe {
-        let current = clean_arr_ptr_mut(arr_handle.get_raw_mut_ptr::<ArrayHeader>());
-        arr_handle.set_raw_mut_ptr(current);
-        // Getters/setters in the indexed moves may have changed this state.
-        if array_is_frozen(current) {
-            throw_frozen_array_mutation();
-        }
-        guard_writable_length(current);
-        (*current).length = new_length;
-        rebuild_array_layout(current);
-        current
+    let current = clean_arr_ptr_mut(arr_handle.get_raw_mut_ptr::<ArrayHeader>());
+    arr_handle.set_raw_mut_ptr(current);
+    // Getters/setters in the indexed moves may have changed this state.
+    if array_is_frozen(current) {
+        throw_frozen_array_mutation();
     }
+    finish_spec_length(&arr_handle, new_length)
+}
+
+/// The final `Set(O, "length", n, true)` of `push` / `shift` / `unshift` on
+/// the spec path. A getter or setter that ran during the indexed steps may
+/// have made the array longer than `n`, moved it or replaced its store, so
+/// this is the ordinary length store: it deletes what lies past `n`, also
+/// past the store, and keeps `ek_prefix <= length`.
+pub(super) fn finish_spec_length(arr_handle: &gc::RuntimeHandle<'_>, n: u32) -> *mut ArrayHeader {
+    arr_handle.with_mut_ptr(|arr| js_array_set_length_strict(arr, f64::from(n)));
+    let current = arr_handle.with_mut_ptr(clean_arr_ptr_mut);
+    // SAFETY: the resolved live head of the rooted array.
+    unsafe { rebuild_array_layout(current) };
+    current
 }
 
 #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)]
 static KEEP_UNSHIFT_VARIADIC: extern "C" fn(*mut ArrayHeader, *const f64, u32) -> *mut ArrayHeader =
     js_array_unshift_variadic;
+
+#[cfg(feature = "keepalive-anchors")]
+#[used(compiler)]
+static KEEP_PUSH_VARIADIC: extern "C" fn(*mut ArrayHeader, *const f64, u32) -> *mut ArrayHeader =
+    js_array_push_variadic;
+
+#[cfg(feature = "keepalive-anchors")]
+#[used(compiler)]
+static KEEP_PUSH_LIST: extern "C" fn(*mut ArrayHeader, *const ArrayHeader) -> *mut ArrayHeader =
+    js_array_push_list;

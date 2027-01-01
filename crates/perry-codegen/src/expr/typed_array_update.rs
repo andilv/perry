@@ -59,6 +59,7 @@
 //! released inside the arm, so no slot outlives the diamond. The fast arm holds
 //! only Numbers.
 
+use crate::expr::typed_element::RmwElement;
 use anyhow::Result;
 use perry_hir::{BinaryOp, Expr};
 
@@ -81,16 +82,26 @@ fn eligible(ctx: &FnCtx<'_>, object: &Expr, index: &Expr) -> bool {
         && !super::compare::is_proven_symbol_expr(ctx, index)
 }
 
+/// The operator of an update and its result.
+#[derive(Clone, Copy)]
+pub(crate) struct UpdateForm {
+    pub(crate) op: BinaryOp,
+    pub(crate) prefix: bool,
+    pub(crate) strict: bool,
+    pub(crate) result_may_be_heap: bool,
+}
+
 /// Lower a typed-array element update, or return `None` for the generic path.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn try_lower(
     ctx: &mut FnCtx<'_>,
     object: &Expr,
     index: &Expr,
-    op: BinaryOp,
-    prefix: bool,
-    strict: bool,
-    result_may_be_heap: bool,
+    UpdateForm {
+        op,
+        prefix,
+        strict,
+        result_may_be_heap,
+    }: UpdateForm,
     element_offset: u32,
 ) -> Result<Option<String>> {
     if let Some((kind, proven)) =
@@ -101,10 +112,12 @@ pub(super) fn try_lower(
                 ctx,
                 object,
                 index,
-                op,
-                prefix,
-                strict,
-                result_may_be_heap,
+                UpdateForm {
+                    op,
+                    prefix,
+                    strict,
+                    result_may_be_heap,
+                },
                 kind,
                 proven,
                 form,
@@ -115,10 +128,12 @@ pub(super) fn try_lower(
             ctx,
             object,
             index,
-            op,
-            prefix,
-            strict,
-            result_may_be_heap,
+            UpdateForm {
+                op,
+                prefix,
+                strict,
+                result_may_be_heap,
+            },
             kind,
             proven,
         )
@@ -180,8 +195,10 @@ pub(super) fn try_lower(
             &old,
             step_arg,
             strict_i32,
-            prefix,
-            result_may_be_heap,
+            StepResult {
+                prefix,
+                result_may_be_heap,
+            },
         )?;
         let slow_pred = ctx.block().label.clone();
         ctx.block().br(&merge_label);
@@ -195,10 +212,16 @@ pub(super) fn try_lower(
     .map(Some)
 }
 
+/// What the update returns.
+#[derive(Clone, Copy)]
+pub(crate) struct StepResult {
+    pub(crate) prefix: bool,
+    pub(crate) result_may_be_heap: bool,
+}
+
 /// The generic steps on a value `old` read by a complete `[[Get]]` or a
 /// declined fast arm: ToNumeric, the numeric step, the complete `[[Set]]`.
 /// Returns the expression's value (`new` for prefix, `old_num` for postfix).
-#[allow(clippy::too_many_arguments)]
 fn emit_generic_step(
     ctx: &mut FnCtx<'_>,
     group: &rooting::RootedGroup<'_>,
@@ -206,8 +229,10 @@ fn emit_generic_step(
     old: &str,
     step_arg: &str,
     strict_i32: &str,
-    prefix: bool,
-    result_may_be_heap: bool,
+    StepResult {
+        prefix,
+        result_may_be_heap,
+    }: StepResult,
 ) -> Result<String> {
     emit_generic_step_with(
         ctx,
@@ -269,15 +294,16 @@ fn emit_generic_step_with<'f>(
 /// owner, another kind, a lying annotation) runs the complete `[[Get]]` and
 /// then the generic steps above, so its ToPropertyKey runs twice like
 /// GetValue + PutValue, and a BigInt stays a BigInt.
-#[allow(clippy::too_many_arguments)]
 fn lower_kind(
     ctx: &mut FnCtx<'_>,
     object: &Expr,
     index: &Expr,
-    op: BinaryOp,
-    prefix: bool,
-    strict: bool,
-    result_may_be_heap: bool,
+    UpdateForm {
+        op,
+        prefix,
+        strict,
+        result_may_be_heap,
+    }: UpdateForm,
     kind: u8,
     proven: super::typed_element::Proof,
 ) -> Result<String> {
@@ -285,6 +311,7 @@ fn lower_kind(
     let decrement = matches!(op, BinaryOp::Sub);
     let step_arg = if decrement { "0" } else { "1" };
     let integer_index = super::index_get::numeric_index_has_integer_array_index_proof(ctx, index);
+    let held = super::typed_element::rmw_held(ctx, object, kind, proven);
     rooting::with_rooted_group(ctx, 2, |ctx, group| {
         let obj = group.lower(ctx, object, true)?;
         let idx = group.lower(ctx, index, true)?;
@@ -301,9 +328,12 @@ fn lower_kind(
                 ctx,
                 &obj_box,
                 &super::typed_element::Lane::Num(idx_box),
-                kind,
-                integer_index,
-                proven,
+                RmwElement {
+                    kind,
+                    integer_index,
+                    proven,
+                    held: held.as_ref(),
+                },
                 decrement,
                 &slow_label,
             )
@@ -328,8 +358,10 @@ fn lower_kind(
             &generic_old,
             step_arg,
             strict_i32,
-            prefix,
-            result_may_be_heap,
+            StepResult {
+                prefix,
+                result_may_be_heap,
+            },
         )?;
         let slow_pred = ctx.block().label.clone();
         ctx.block().br(&merge_label);
@@ -374,15 +406,16 @@ fn lane_update_sabotaged() -> bool {
 /// The receiver is the operand group's, re-read at the head of the exit
 /// (its hot re-read does not dominate that block) and again at the
 /// `[[Set]]`; the rooting depth is the same at the exit and at the join.
-#[allow(clippy::too_many_arguments)]
 fn lower_kind_lane(
     ctx: &mut FnCtx<'_>,
     object: &Expr,
     index: &Expr,
-    op: BinaryOp,
-    prefix: bool,
-    strict: bool,
-    result_may_be_heap: bool,
+    UpdateForm {
+        op,
+        prefix,
+        strict,
+        result_may_be_heap,
+    }: UpdateForm,
     kind: u8,
     proven: super::typed_element::Proof,
     form: super::typed_element::UpdateKey,
@@ -391,6 +424,7 @@ fn lower_kind_lane(
     let strict_i32 = if strict { "1" } else { "0" };
     let decrement = matches!(op, BinaryOp::Sub);
     let step_arg = if decrement { "0" } else { "1" };
+    let held = super::typed_element::rmw_held(ctx, object, kind, proven);
     rooting::with_operands_rooted_across_reread(
         ctx,
         &[object],
@@ -426,9 +460,12 @@ fn lower_kind_lane(
                 ctx,
                 &values[0],
                 &key,
-                kind,
-                true,
-                proven,
+                RmwElement {
+                    kind,
+                    integer_index: true,
+                    proven,
+                    held: held.as_ref(),
+                },
                 decrement,
                 &key_exit_label,
             );

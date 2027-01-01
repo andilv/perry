@@ -4,8 +4,8 @@
 use perry_runtime_manifest::NodeApiReach;
 use std::collections::BTreeSet;
 
-use super::super::dynamic_code::DynamicGroup;
 use super::super::CompilationContext;
+use super::super::dynamic_code::DynamicGroup;
 
 /// Whether a run-time string can reach `group`: an interpreted body,
 /// `process.getBuiltinModule`, or a `globalThis` value used by a run-time key.
@@ -44,8 +44,9 @@ pub(crate) fn links_perf_hooks(ctx: &CompilationContext) -> bool {
 /// `process-stdio` install, only when the program can hold one as a value:
 /// a module's shape says so (`perry_hir::stdio_reach`), the program
 /// resolves builtins at run time (dynamic code, `getBuiltinModule`), the
-/// global object escapes, a native addon reaches the world, or it imports a
-/// module that hands out stdio streams. Otherwise the streams are never
+/// global object escapes, a native addon reaches the world, or hands out its
+/// receiver (the global object of a plain call) to a read of `process` or
+/// `console`, or it imports a module that hands out stdio streams. Otherwise the streams are never
 /// born, and `process.stdout.write(...)` is the builtin write on fd 1
 /// (`CompileOptions::process_stdio_unlinked`).
 pub(crate) fn links_process_stdio(ctx: &CompilationContext) -> bool {
@@ -53,6 +54,7 @@ pub(crate) fn links_process_stdio(ctx: &CompilationContext) -> bool {
         || super::resolves_builtins_at_run_time(ctx)
         || ctx.global_object_escapes
         || ctx.native_addons_reach(NodeApiReach::World)
+        || (ctx.reads_console_or_process_member && !ctx.native_addons.is_empty())
         || ctx.native_module_imports.iter().any(|m| {
             matches!(
                 m.strip_prefix("node:").unwrap_or(m),
@@ -89,17 +91,14 @@ fn needs_node_test(ctx: &CompilationContext) -> bool {
 /// (pinned by `gc_instrument_knobs_match_the_runtime`).
 pub(crate) const GC_INSTRUMENT_KNOBS: &[&str] = &[
     "PERRY_GC_CENSUS",
-    "PERRY_GC_PROTECT_FROMSPACE",
     "PERRY_GC_PROTECT_OLD_SWEEP",
     "PERRY_GC_BUDGETED_OLD_RECLAIM",
     "PERRY_GC_SCHEDULE_SEED",
-    "PERRY_GC_FROMSPACE_SCAN",
-    "PERRY_GC_FROMSPACE_SCAN_ABORT",
     "PERRY_ALLOC_SITE_SAMPLE",
     "PERRY_GC_VERIFY_MARK",
-    "PERRY_GC_VERIFY_CLASSIFIER",
     "PERRY_STACK_SYMBOLS",
     "PERRY_FIELD_REPR_VERIFY",
+    "PERRY_GROWING_STRINGS",
 ];
 
 fn all_instruments_requested() -> bool {
@@ -201,7 +200,7 @@ pub(crate) fn gc_trace_requested() -> bool {
 
 /// Whether this compile links the instrumented prebuilt archives
 /// (`libperry_runtime_instr.a` and its stdlib / wrapper siblings, built by
-/// `scripts/build_instr_runtime.sh`) instead of the default ones. The default
+/// `scripts/build/instr_runtime.sh`) instead of the default ones. The default
 /// archives carry no GC/diagnostic instruments, so the choice is made here,
 /// before codegen, from the same knobs the instruments answer to: any
 /// instrument or hot-diag knob set while compiling, `PERRY_GC_INSTRUMENTS=1`,
@@ -381,6 +380,7 @@ pub(crate) fn auto_optimized_cross_features(
         || ctx.uses_worker_threads
         || (ctx.needs_ui && !ctx.web_dom_is_closed)
         || ctx.needs_plugins
+        // Also a closed one: it can replace `flags` of a RegExp it is handed.
         || !ctx.native_addons.is_empty()
         || ctx
             .native_module_imports
@@ -409,6 +409,10 @@ pub(crate) fn auto_optimized_cross_features(
     }
     if ctx.uses_string_normalize {
         cross_features.push("perry-runtime/string-normalize".to_string());
+    }
+    // As for `Intl.DisplayNames` below, dynamic code does not select the tables.
+    if ctx.uses_collation {
+        cross_features.push("perry-runtime/intl-collation".to_string());
     }
     if ctx.uses_intl_segmenter {
         cross_features.push("perry-runtime/intl-segmenter".to_string());
@@ -454,6 +458,8 @@ pub(crate) fn auto_optimized_cross_features(
     if features.contains("crypto")
         || features.contains("database-sqlite")
         || ctx.uses_bigint
+        // `bytes[k](0)` and `view[k](0)` can read a 64-bit integer.
+        || (ctx.uses_typedarray && ctx.uses_computed_member_keys)
         || ipc_channel_possible(ctx)
         || super::resolves_builtins_at_run_time(ctx)
         || ctx.uses_temporal
@@ -548,7 +554,16 @@ pub(crate) fn auto_optimized_cross_features(
         || ctx.native_module_imports.iter().any(|m| {
             matches!(
                 m.as_str(),
-                "perf_hooks" | "crypto" | "worker_threads" | "undici" | "bun" | "perry/thread"
+                // `req.signal` of the http modules is an AbortSignal.
+                "http"
+                    | "https"
+                    | "http2"
+                    | "perf_hooks"
+                    | "crypto"
+                    | "worker_threads"
+                    | "undici"
+                    | "bun"
+                    | "perry/thread"
             )
         })
     {
@@ -621,6 +636,9 @@ pub(crate) fn auto_optimized_cross_features(
     if ctx.uses_collections || ctx.uses_computed_member_keys || values_from_outside(ctx) {
         cross_features.push("perry-runtime/collection-dispatch".to_string());
     }
+    if ctx.uses_object_statics || ctx.uses_computed_member_keys || values_from_outside(ctx) {
+        cross_features.push("perry-runtime/object-statics".to_string());
+    }
     // Only the closed-DOM proof rules out every read of a global.
     if !ctx.web_dom_is_closed {
         cross_features.push("perry-runtime/native-globals".to_string());
@@ -657,7 +675,14 @@ pub(crate) fn auto_optimized_cross_features(
     {
         cross_features.push("perry-runtime/async-hooks".to_string());
     }
-    if ctx.uses_proxy || super::resolves_builtins_at_run_time(ctx) || addon_world {
+    // `mock.property` of `node:test` and `session.socket` of `node:http2` are
+    // Proxies that the runtime makes.
+    if ctx.uses_proxy
+        || needs_node_test(ctx)
+        || needs_http2_constants(ctx)
+        || super::resolves_builtins_at_run_time(ctx)
+        || addon_world
+    {
         cross_features.push("perry-runtime/proxy".to_string());
     }
     if ctx.uses_turnloop

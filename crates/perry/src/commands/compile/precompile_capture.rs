@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 
 use super::{CompilationContext, CompileArgs};
 use crate::OutputFormat;
@@ -70,8 +70,12 @@ fn run_capture(args: &CompileArgs, format: OutputFormat) -> Result<HashMap<(Stri
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_bin =
-        std::env::temp_dir().join(format!("perry_precompile_{}_{}", std::process::id(), stamp));
+    // The linker adds `.exe` on Windows, and `cleanup` needs the real name.
+    let tmp_bin = std::env::temp_dir().join(format!(
+        "perry_precompile_{}_{stamp}{}",
+        std::process::id(),
+        std::env::consts::EXE_SUFFIX
+    ));
 
     // Stage 1a — compile the entry in capture mode.
     let compile = Command::new(&exe)
@@ -79,6 +83,9 @@ fn run_capture(args: &CompileArgs, format: OutputFormat) -> Result<HashMap<(Stri
         .arg(&args.input)
         .arg("-o")
         .arg(&tmp_bin)
+        .args(super::compile_env::options_for_helper())
+        // The steps ran before this one, or the user said no.
+        .arg("--no-codegen")
         .env(CAPTURE_ENV, "1")
         // Keep the build-time helper fast and faithful to source.
         .env("PERRY_NO_AUTO_OPTIMIZE", "1")

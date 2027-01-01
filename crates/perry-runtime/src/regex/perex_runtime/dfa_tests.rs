@@ -2,8 +2,10 @@
 //! program: every search the automaton answers must give the evaluator's match.
 
 use super::*;
+use crate::regex::perex_runtime::NearEntry;
+use crate::regex::perex_runtime::SearchLimits;
 use crate::regex::tests::make_string;
-use crate::regex::{js_regexp_new, RegExpHeader};
+use crate::regex::{RegExpHeader, js_regexp_new};
 
 const WORK: usize = usize::MAX;
 
@@ -48,9 +50,11 @@ fn both(
         start,
         None,
         mode,
-        &mut budget,
-        &memory,
-        64,
+        SearchLimits {
+            budget: &mut budget,
+            memory: &memory,
+            quantum: 64,
+        },
         &mut poll,
     )
     .unwrap();
@@ -65,13 +69,17 @@ fn both(
             subject: &subject,
         },
         &(),
-        registers,
-        start,
-        None,
+        NearEntry {
+            registers,
+            start,
+            near: None,
+        },
         mode,
-        &mut budget,
-        &memory,
-        64,
+        SearchLimits {
+            budget: &mut budget,
+            memory: &memory,
+            quantum: 64,
+        },
         &mut captures,
         &mut poll,
     )
@@ -164,9 +172,11 @@ fn searched(
                 0,
                 None,
                 mode,
-                &mut budget,
-                &memory,
-                64,
+                SearchLimits {
+                    budget: &mut budget,
+                    memory: &memory,
+                    quantum: 64,
+                },
                 &mut poll,
             )
             .unwrap();
@@ -201,7 +211,7 @@ fn only_eligible_programs_carry_a_cache() {
             .with_const_ptr::<RegExpHeader, _>(|re| unsafe { GcProgram::from_regexp(&scope, re) })
             .unwrap();
         let program = super::super::perex_api::bind_program(owner, &mut Budget::new(WORK)).unwrap();
-        let initial = program.with_view(|p| dfa::initial_words(p)).unwrap();
+        let initial = program.with_view(dfa::initial_words).unwrap();
         assert_eq!(initial.is_some(), eligible, "/{pattern}/");
         let runs = searched(pattern, "", &["zzz", "xaab", "ab"], CaptureMode::Full);
         for (_, words) in &runs {

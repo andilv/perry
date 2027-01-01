@@ -110,7 +110,7 @@ fn a_scan_establishes_the_invariant_for_an_array_built_outside_the_funnels() {
     // fresh allocation: nothing establishes the invariant on the way in.
     let arr = js_array_alloc(4);
     unsafe {
-        let elements = crate::array::array_elements_ptr(arr as *const ArrayHeader) as *mut u64;
+        let elements = crate::array::array_elements_ptr(arr as *const ArrayHeader);
         for i in 0..4 {
             // GC_STORE_AUDIT(INIT): fresh `js_array_alloc(4)` slots, filled the
             // way an inline array literal's codegen fills them — the point of
@@ -337,7 +337,14 @@ fn a_length_change_behind_the_runtimes_back_fails_the_proof_closed() {
     // `pop` and codegen's inline append safe without call sites of their own.
     let arr = built_from_pushes(CLASS_A, 4);
     assert!(proof(arr).is_some());
-    unsafe { (*arr).length = 3 };
+    // No funnel: the length word and the hole past it, written by hand.
+    unsafe {
+        // GC_STORE_AUDIT(POINTER_FREE): `TAG_HOLE` names nothing.
+        crate::array::array_elements_ptr(arr)
+            .add(3)
+            .write(crate::value::TAG_HOLE);
+        (*arr).length = 3;
+    }
     assert!(
         proof(arr).is_none(),
         "a length that no longer matches the verified prefix must fail closed"

@@ -261,29 +261,17 @@ fn async_generator_header_yield_awaits_its_operand() {
             condition: comma_yield(1.0),
             body: vec![],
         }];
-        let mut states = Vec::new();
-        let mut current = Vec::new();
-        let mut state_num = 0;
         let mut next_id = 100;
-        let mut catches = Vec::new();
-        let mut finallys = Vec::new();
-        linearize_body(
-            &body,
-            &mut states,
-            &mut current,
-            &mut state_num,
-            90,
-            &mut next_id,
-            91,
-            &mut catches,
-            &mut finallys,
-        );
+        let mut m = Linearizer::new(90, 91, &mut next_id);
+        linearize_body(&body, &mut m);
         super::linearize::set_linearize_async_generator(false);
-        let await_state = states
+        let await_state = m
+            .states
             .iter()
             .find(|s| matches!(s.exit, StateExit::Await { .. }))
             .map(|s| s.num);
-        let yield_state = states
+        let yield_state = m
+            .states
             .iter()
             .find(|s| matches!(s.exit, StateExit::Yield { .. }))
             .map(|s| s.num)
@@ -300,8 +288,8 @@ fn async_generator_header_yield_awaits_its_operand() {
     }
 }
 
-/// Async `yield*`: both delegated pulls (`await next.call(iter, v)`) must be
-/// `StateExit::Await` suspend points. Left as inline `Expr::Await` inside a
+/// Async `yield*`: the inner result (`await next.call(iter, v)`) must be a
+/// `StateExit::Await` suspend point. Left as inline `Expr::Await` inside a
 /// state body they lowered to codegen's busy-wait await, which never settles
 /// under an embedder event loop (the fixture hung in `yield*` delegation).
 #[test]
@@ -312,31 +300,18 @@ fn async_generator_yield_star_pulls_are_await_states() {
         value: Some(Box::new(Expr::GlobalGet(0))),
         delegate: true,
     })];
-    let mut states = Vec::new();
-    let mut current = Vec::new();
-    let mut state_num = 0;
     let mut next_id = 100;
-    let mut catches = Vec::new();
-    let mut finallys = Vec::new();
-    linearize_body(
-        &body,
-        &mut states,
-        &mut current,
-        &mut state_num,
-        90,
-        &mut next_id,
-        91,
-        &mut catches,
-        &mut finallys,
-    );
+    let mut m = Linearizer::new(90, 91, &mut next_id);
+    linearize_body(&body, &mut m);
     super::linearize::set_linearize_async_generator(false);
-    let awaits = states
+    let awaits = m
+        .states
         .iter()
         .filter(|s| matches!(s.exit, StateExit::Await { .. }))
         .count();
-    assert_eq!(awaits, 2, "the initial and the in-loop pull each suspend");
-    let inline = format!("{:?}", states.iter().map(|s| &s.body).collect::<Vec<_>>())
-        + &format!("{current:?}");
+    assert_eq!(awaits, 1, "one state awaits every inner result");
+    let inline = format!("{:?}", m.states.iter().map(|s| &s.body).collect::<Vec<_>>())
+        + &format!("{:?}", m.current);
     assert!(
         !inline.contains("Await("),
         "no delegated pull may remain an inline await"
@@ -361,6 +336,7 @@ fn header_builder_locals_outlive_the_yield() {
             default: None,
             decorators: Vec::new(),
             is_rest: false,
+            optional: false,
             arguments_object: None,
         }],
         return_type: Type::Any,
@@ -399,4 +375,69 @@ fn header_builder_locals_outlive_the_yield() {
             .any(|s| matches!(s, Stmt::Let { id, .. } if *id == seed)),
         "the generator frame must hold the seed: {out:?}"
     );
+}
+
+/// A finally whose error an enclosing `try` handles becomes states, where a
+/// throw is routed like any other; the outermost one stays inlined. Closing a
+/// `for...of` never throws into a plain async function's handler.
+#[test]
+fn a_finally_with_an_enclosing_handler_is_linearized() {
+    let guarded = |body, forof_completion| Stmt::Try {
+        byte_offset: 0,
+        body,
+        catch: None,
+        finally: Some(vec![Stmt::Expr(Expr::Integer(1))]),
+        forof_completion,
+    };
+    let linearized = |plain_async, forof| {
+        super::linearize::set_linearize_plain_async(plain_async);
+        let suspend = Stmt::Expr(Expr::Yield {
+            byte_offset: 0,
+            value: None,
+            delegate: false,
+        });
+        let inner = guarded(vec![suspend], forof);
+        let mut next_id = 100;
+        let mut m = Linearizer::new(90, 91, &mut next_id);
+        linearize_body(&[guarded(vec![inner], None)], &mut m);
+        super::linearize::set_linearize_plain_async(false);
+        m.finallys.iter().map(|f| f.linearized).collect::<Vec<_>>()
+    };
+    // Innermost first.
+    assert_eq!(linearized(false, None), [true, false]);
+    assert_eq!(linearized(false, Some(7)), [true, false]);
+    assert_eq!(linearized(true, None), [true, false]);
+    assert_eq!(linearized(true, Some(7)), [false, false]);
+}
+
+/// A suspending `finally` inside a suspending `finally` has a completion
+/// record of its own; one after it takes the record of the first again.
+#[test]
+fn a_nested_suspending_finally_has_its_own_record() {
+    let suspend = || {
+        Stmt::Expr(Expr::Yield {
+            byte_offset: 0,
+            value: None,
+            delegate: false,
+        })
+    };
+    let guarded = |finally| Stmt::Try {
+        byte_offset: 0,
+        body: vec![suspend()],
+        catch: None,
+        finally: Some(finally),
+        forof_completion: None,
+    };
+    let mut next_id = 100;
+    let mut m = Linearizer::new(90, 91, &mut next_id);
+    linearize_body(
+        &[
+            guarded(vec![guarded(vec![suspend()])]),
+            guarded(vec![suspend()]),
+        ],
+        &mut m,
+    );
+    // Innermost first.
+    let depths: Vec<_> = m.finallys.iter().map(|f| f.depth).collect();
+    assert_eq!(depths, [1, 0, 0]);
 }

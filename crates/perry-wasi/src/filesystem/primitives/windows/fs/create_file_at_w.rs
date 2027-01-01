@@ -6,16 +6,16 @@ use std::os::windows::io::HandleOrInvalid;
 use std::ptr::null_mut;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    NtCreateFile, FILE_CREATE, FILE_DELETE_ON_CLOSE, FILE_NON_DIRECTORY_FILE,
-    FILE_NO_INTERMEDIATE_BUFFERING, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_IF,
-    FILE_OPEN_REPARSE_POINT, FILE_OVERWRITE, FILE_OVERWRITE_IF, FILE_RANDOM_ACCESS,
-    FILE_SEQUENTIAL_ONLY, FILE_SYNCHRONOUS_IO_NONALERT, FILE_WRITE_THROUGH,
+    FILE_CREATE, FILE_DELETE_ON_CLOSE, FILE_NO_INTERMEDIATE_BUFFERING, FILE_NON_DIRECTORY_FILE,
+    FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_OVERWRITE,
+    FILE_OVERWRITE_IF, FILE_RANDOM_ACCESS, FILE_SEQUENTIAL_ONLY, FILE_SYNCHRONOUS_IO_NONALERT,
+    FILE_WRITE_THROUGH, NtCreateFile,
 };
 use windows_sys::Win32::Foundation::{
-    RtlNtStatusToDosError, SetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS,
-    ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, GENERIC_ALL, GENERIC_READ,
-    GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, STATUS_OBJECT_NAME_COLLISION, STATUS_PENDING,
-    STATUS_SUCCESS, SUCCESS, UNICODE_STRING,
+    ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER,
+    ERROR_NOT_SUPPORTED, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    RtlNtStatusToDosError, STATUS_OBJECT_NAME_COLLISION, STATUS_PENDING, STATUS_SUCCESS, SUCCESS,
+    SetLastError, UNICODE_STRING,
 };
 use windows_sys::Win32::Foundation::{OBJ_CASE_INSENSITIVE, OBJ_INHERIT};
 use windows_sys::Win32::Security::{
@@ -25,23 +25,23 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_ALWAYS, CREATE_NEW, DELETE, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_COMPRESSED,
     FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_EA, FILE_ATTRIBUTE_ENCRYPTED,
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_INTEGRITY_STREAM, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_NO_SCRUB_DATA, FILE_ATTRIBUTE_OFFLINE,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_INTEGRITY_STREAM, FILE_ATTRIBUTE_NO_SCRUB_DATA,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_OFFLINE,
     FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
     FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
     FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TEMPORARY, FILE_ATTRIBUTE_UNPINNED,
-    FILE_ATTRIBUTE_VIRTUAL, FILE_CREATION_DISPOSITION, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_NO_BUFFERING,
-    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
-    FILE_FLAG_POSIX_SEMANTICS, FILE_FLAG_RANDOM_ACCESS, FILE_FLAG_SEQUENTIAL_SCAN,
-    FILE_FLAG_SESSION_AWARE, FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES, FILE_SHARE_MODE,
+    FILE_ATTRIBUTE_VIRTUAL, FILE_CREATION_DISPOSITION, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_NO_RECALL,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_FLAG_POSIX_SEMANTICS,
+    FILE_FLAG_RANDOM_ACCESS, FILE_FLAG_SEQUENTIAL_SCAN, FILE_FLAG_SESSION_AWARE,
+    FILE_FLAG_WRITE_THROUGH, FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES, FILE_SHARE_MODE,
     OPEN_ALWAYS, OPEN_EXISTING, SECURITY_CONTEXT_TRACKING, SECURITY_EFFECTIVE_ONLY,
     SECURITY_SQOS_PRESENT, SYNCHRONIZE, TRUNCATE_EXISTING,
 };
-use windows_sys::Win32::System::WindowsProgramming::{
-    FILE_OPENED, FILE_OPEN_NO_RECALL, FILE_OPEN_REMOTE_INSTANCE, FILE_OVERWRITTEN,
-};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::WindowsProgramming::{
+    FILE_OPEN_NO_RECALL, FILE_OPEN_REMOTE_INSTANCE, FILE_OPENED, FILE_OVERWRITTEN,
+};
 
 // All currently known `FILE_ATTRIBUTE_*` constants, according to
 // windows-sys' documentation.
@@ -69,7 +69,7 @@ const FILE_ATTRIBUTE_VALID_FLAGS: FILE_FLAGS_AND_ATTRIBUTES = FILE_ATTRIBUTE_EA
     | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
 
 /// Like Windows' `CreateFileW`, but takes a `dir` argument to use as the
-/// root directory.
+/// root directory, and no template file: extended attributes are not implemented.
 ///
 /// Also, the `lpfilename` is a Rust slice instead of a C-style NUL-terminated
 /// array, because that's what our callers have and it's closer to what
@@ -83,7 +83,6 @@ pub unsafe fn CreateFileAtW(
     lpsecurityattributes: *const SECURITY_ATTRIBUTES,
     dwcreationdisposition: FILE_CREATION_DISPOSITION,
     dwflagsandattributes: FILE_FLAGS_AND_ATTRIBUTES,
-    htemplatefile: HANDLE,
 ) -> HandleOrInvalid {
     // Absolute paths are not yet implemented here.
     //
@@ -97,12 +96,6 @@ pub unsafe fn CreateFileAtW(
     //
     // [unofficial blog posts]: https://mecanik.dev/en/posts/convert-dos-and-nt-paths-using-rtl-functions/
     assert!(dir != 0 as HANDLE);
-
-    // Extended attributes are not implemented yet.
-    if htemplatefile != 0 as HANDLE {
-        SetLastError(ERROR_NOT_SUPPORTED);
-        return HandleOrInvalid::from_raw_handle(INVALID_HANDLE_VALUE as _);
-    }
 
     // Convert `dwcreationdisposition` to the `createdisposition` argument
     // to `NtCreateFile`. Do this before converting `lpfilename` so that
@@ -120,7 +113,7 @@ pub unsafe fn CreateFileAtW(
     };
 
     // Convert `lpfilename` to a `UNICODE_STRING`.
-    let byte_length = lpfilename.len() * mem::size_of::<u16>();
+    let byte_length = mem::size_of_val(lpfilename);
     let length: u16 = match byte_length.try_into() {
         Ok(length) => length,
         Err(_) => {
@@ -147,10 +140,10 @@ pub unsafe fn CreateFileAtW(
     // the expected behavior on Windows.
     let mut attributes = 0;
     if dwflagsandattributes & FILE_FLAG_POSIX_SEMANTICS != 0 {
-        attributes |= OBJ_CASE_INSENSITIVE as u32;
+        attributes |= OBJ_CASE_INSENSITIVE;
     };
     if !lpsecurityattributes.is_null() && (*lpsecurityattributes).bInheritHandle != 0 {
-        attributes |= OBJ_INHERIT as u32;
+        attributes |= OBJ_INHERIT;
     }
 
     // Compute the `objectattributes` argument to `NtCreateFile`.
@@ -243,7 +236,7 @@ pub unsafe fn CreateFileAtW(
     let status = NtCreateFile(
         &mut handle,
         desiredaccess,
-        &mut objectattributes,
+        &objectattributes,
         &mut iostatusblock,
         null_mut(),
         fileattributes,

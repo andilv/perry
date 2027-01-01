@@ -145,12 +145,15 @@ fn run_process_finalization_callbacks(kind: ProcessFinalizationKind) {
     let scope = crate::gc::RuntimeHandleScope::new();
     let event_handle =
         scope.root_nanbox_f64(module_string_value(process_finalization_event_name(kind)));
+    let mut handles_keep = crate::gc::RootedSlice::new();
     let handles = entries
         .iter()
         .map(|entry| {
             (
-                scope.root_nanbox_f64(entry.obj),
-                scope.root_nanbox_f64(entry.callback),
+                scope.root_nanbox_f64(entry.obj).held(&mut handles_keep),
+                scope
+                    .root_nanbox_f64(entry.callback)
+                    .held(&mut handles_keep),
             )
         })
         .collect::<Vec<_>>();
@@ -237,6 +240,14 @@ pub(crate) fn run_process_finalization_exit_callbacks() {
 /// `reallyExit` ends the process without freeing the environment.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_process_run_finalization_exit() {
+    use crate::object_value_doors::object_door;
+    if let Some(run) = object_door!(FINALIZATION_EXIT, run_finalization_exit) {
+        run();
+    }
+}
+
+/// The body of [`js_process_run_finalization_exit`].
+pub(crate) fn run_finalization_exit() {
     run_process_finalization_exit_callbacks();
     crate::node_api_host::hooks::shutdown_current_env();
 }

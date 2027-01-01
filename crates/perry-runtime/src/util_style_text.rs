@@ -5,8 +5,8 @@
 //! `{ validateStream: false }` forces ANSI output, which is the stable way
 //! tests and libraries request coloring independent of stdout TTY state.
 
-use crate::array::{js_array_get_f64, js_array_length, ArrayHeader};
-use crate::object::{js_object_get_field_by_name_f64, ObjectHeader};
+use crate::array::{ArrayHeader, js_array_get_f64, js_array_length};
+use crate::object::{ObjectHeader, js_object_get_field_by_name_f64};
 use crate::string::js_string_from_bytes;
 use crate::value::{JSValue, TAG_FALSE, TAG_TRUE, TAG_UNDEFINED};
 
@@ -317,7 +317,7 @@ const VALID_FORMATS_MESSAGE: &str = "'reset', 'bold', 'dim', 'italic', 'underlin
     'faint', 'crossedout', 'strikeThrough', 'crossedOut', 'conceal', \
     'swapColors', 'swapcolors', 'doubleUnderline'";
 
-fn style_for(name: &str) -> Option<AnsiStyle> {
+pub(crate) fn style_for(name: &str) -> Option<AnsiStyle> {
     INSPECT_COLOR_STYLES
         .iter()
         .chain(STYLE_ALIASES.iter())
@@ -334,47 +334,30 @@ fn string_value(value: &str) -> f64 {
     f64::from_bits(JSValue::string_ptr(ptr).bits())
 }
 
-fn received_for_invalid_value(value: f64) -> String {
-    if let Some(s) = js_string_content(value) {
-        return format!("'{s}'");
-    }
-    let jsvalue = JSValue::from_bits(value.to_bits());
-    if jsvalue.is_number() && value.is_finite() {
-        return value.to_string();
-    }
-    crate::fs::validate::describe_received(value)
-}
-
 fn throw_invalid_format(value: f64) -> ! {
-    let message = format!(
-        "The argument 'format' must be one of: {VALID_FORMATS_MESSAGE}. Received {}",
-        received_for_invalid_value(value)
-    );
-    crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_VALUE")
+    let reason = format!("must be one of: {VALID_FORMATS_MESSAGE}");
+    crate::validators::throw_invalid_arg_value_inspected("format", &reason, value)
 }
 
 fn throw_invalid_text(value: f64) -> ! {
-    let message = format!(
-        "The \"text\" argument must be of type string. Received {}",
-        crate::fs::validate::describe_received(value)
-    );
-    crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE")
+    crate::fs::validate::throw_received_type_error(
+        "The \"text\" argument must be of type string. Received ",
+        value,
+    )
 }
 
 fn throw_invalid_options(value: f64) -> ! {
-    let message = format!(
-        "The \"options\" argument must be of type object. Received {}",
-        crate::fs::validate::describe_received(value)
-    );
-    crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE")
+    crate::fs::validate::throw_received_type_error(
+        "The \"options\" argument must be of type object. Received ",
+        value,
+    )
 }
 
 fn throw_invalid_validate_stream(value: f64) -> ! {
-    let message = format!(
-        "The \"options.validateStream\" property must be of type boolean. Received {}",
-        crate::fs::validate::describe_received(value)
-    );
-    crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE")
+    crate::fs::validate::throw_received_type_error(
+        "The \"options.validateStream\" property must be of type boolean. Received ",
+        value,
+    )
 }
 
 #[inline(never)]

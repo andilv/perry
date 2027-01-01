@@ -1,5 +1,5 @@
 use super::*;
-use crate::closure::{js_closure_alloc, JsFunctionInfo};
+use crate::closure::{JsFunctionInfo, js_closure_alloc};
 use crate::codegen_abi::{JsBody0, JsBody2};
 use crate::{gc, string, value};
 
@@ -49,11 +49,7 @@ fn call_with(id: i32, words: &[f64]) -> (i32, u64) {
 }
 
 extern "C" fn pair(_: *const ClosureHeader, this: JsThis, a: f64, b: f64) -> f64 {
-    if this.bits() == value::TAG_TRUE {
-        b
-    } else {
-        a
-    }
+    if this.bits() == value::TAG_TRUE { b } else { a }
 }
 static PAIR: JsFunctionInfo = JsFunctionInfo::of(pair as JsBody2<ClosureHeader>).with_declared(2);
 
@@ -72,7 +68,6 @@ static SEVEN: JsFunctionInfo = JsFunctionInfo::of(seven as JsBody0<ClosureHeader
 fn a_closure_keeps_one_id_and_marked_strings_round_trip() {
     let _nursery = gc::CopyingNurseryTestGuard::new(0);
     let _triggers = gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _evacuation = gc::knob_overrides::ForcedEvacuationTestGuard::on();
     gc::register_runtime_handle_root_scanner_for_tests();
 
     let f = closure(&PAIR);
@@ -87,7 +82,10 @@ fn a_closure_keeps_one_id_and_marked_strings_round_trip() {
     assert_eq!(roots(f), 1);
     gc::gc_collect_minor();
     let moved = super::closure(id).unwrap();
-    assert_ne!(moved.to_bits(), f.to_bits());
+    assert!(
+        crate::gc::kept_in_place(moved.to_bits(), f.to_bits()),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
     assert_eq!(mark(moved), marker);
     assert_eq!(perry_web_ffi_closure(id), moved.to_bits());
 
@@ -108,7 +106,6 @@ fn a_closure_keeps_one_id_and_marked_strings_round_trip() {
 fn a_call_passes_this_and_rooted_arguments() {
     let _nursery = gc::CopyingNurseryTestGuard::new(0);
     let _triggers = gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _evacuation = gc::knob_overrides::ForcedEvacuationTestGuard::on();
     gc::register_runtime_handle_root_scanner_for_tests();
 
     let (id, _) = hand_out(closure(&PAIR)).unwrap();
@@ -120,7 +117,10 @@ fn a_call_passes_this_and_rooted_arguments() {
     gc::gc_collect_minor();
     let result = f64::from_bits(perry_web_ffi_call(id));
     assert_eq!(perry_web_ffi_status(), 0);
-    assert_ne!(result.to_bits(), first.to_bits());
+    assert!(
+        crate::gc::kept_in_place(result, first),
+        "the queued argument is rooted across the collection"
+    );
     assert_eq!(
         text_of(result),
         "the first argument, long enough for the heap"
@@ -143,9 +143,9 @@ static COLLECTING_NAME: JsFunctionInfo =
 
 #[test]
 fn an_error_survives_a_collection_while_it_is_described() {
+    crate::pheap::scan::test_force_scan();
     let _nursery = gc::CopyingNurseryTestGuard::new(0);
     let _triggers = gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _evacuation = gc::knob_overrides::ForcedEvacuationTestGuard::on();
     gc::register_runtime_handle_root_scanner_for_tests();
 
     let scope = RuntimeHandleScope::new();
@@ -180,7 +180,7 @@ fn a_throw_reports_an_error_by_class_and_any_other_value_as_itself() {
 
 /// A page whose object 1 is a promise and which records what it is told to release.
 pub mod page {
-    use crate::web_ffi::{hold, Settled};
+    use crate::web_ffi::{Settled, hold};
     use std::cell::RefCell;
 
     crate::perry_thread_local! {
@@ -243,8 +243,10 @@ fn a_page_object_is_released_once_the_program_drops_it() {
     gc::register_runtime_handle_root_scanner_for_tests();
 
     let scope = RuntimeHandleScope::new();
-    let promise = scope.root_nanbox_f64(f64::from_bits(perry_web_ffi_page_new()));
-    let kept = scope.root_nanbox_f64(f64::from_bits(perry_web_ffi_page_new()));
+    let mut held_objects = crate::gc::RootedSlice::new();
+    held_objects.push(scope.root_nanbox_f64(f64::from_bits(perry_web_ffi_page_new())));
+    held_objects.push(scope.root_nanbox_f64(f64::from_bits(perry_web_ffi_page_new())));
+    let (promise, kept) = (&held_objects[0], &held_objects[1]);
     for _ in 2..MIN_SWEEP {
         perry_web_ffi_page_new();
     }
@@ -301,7 +303,7 @@ fn the_page_answers_what_the_program_side_does_not() {
     assert_eq!(typeof_of(object.get_nanbox_f64()), "object");
 
     // The fake page returns the callee's id plus the argument count, minus it for `new`.
-    let args = [boxed("a"), boxed("b")];
+    let args = [1.0, 2.0];
     let called = unsafe {
         crate::closure::native_call_value_this(
             function.get_nanbox_f64(),
@@ -311,6 +313,19 @@ fn the_page_answers_what_the_program_side_does_not() {
         )
     };
     assert_eq!(called, 3.0);
+    unsafe {
+        use crate::object::method_call::{js_method_call_value_text, member_value_is_callable};
+        assert!(member_value_is_callable(function.get_nanbox_f64()));
+        assert!(!member_value_is_callable(object.get_nanbox_f64()));
+        let called = js_method_call_value_text(
+            function.get_nanbox_f64(),
+            object.get_nanbox_f64(),
+            args.as_ptr(),
+            args.len(),
+            c"o.greet.call".as_ptr(),
+        );
+        assert_eq!(called, 3.0);
+    }
     let constructed =
         unsafe { members::call_page(function.get_nanbox_f64(), 0.0, args.as_ptr(), 2, true) };
     assert_eq!(constructed, Some(-1.0));
@@ -374,7 +389,7 @@ fn what_the_program_has_answers_first_and_its_getters_still_ask_the_page() {
     let made = unsafe {
         crate::object::js_native_call_method_str_key(
             object.get_nanbox_f64(),
-            value::js_nanbox_get_pointer(name) as i64,
+            value::js_nanbox_get_pointer(name),
             args.as_ptr(),
             1,
         )
@@ -382,6 +397,9 @@ fn what_the_program_has_answers_first_and_its_getters_still_ask_the_page() {
     assert_eq!(made, 2.0);
 
     assert!(members::iterator(object.get_nanbox_f64()).is_some());
+    assert!(crate::symbol::iterator_of(object.get_nanbox_f64()).is_some());
+    let own = value::js_nanbox_pointer(crate::object::js_object_alloc(0, 0) as i64);
+    assert_eq!(crate::symbol::iterator_of(own), None);
     let iterator = crate::symbol::well_known_symbol("iterator");
     let iterator = f64::from_bits(value::JSValue::pointer(iterator as *const u8).bits());
     value::js_dyn_index_set(object.get_nanbox_f64(), iterator, closure(&LOCAL_NAME));
@@ -548,13 +566,13 @@ fn an_array_that_inherits_to_json_crosses_as_its_result() {
 
 #[test]
 fn page_objects_keep_their_ids_and_one_shape_across_a_moving_collection() {
+    crate::pheap::scan::test_force_scan();
     let _nursery = gc::CopyingNurseryTestGuard::new(0);
     let _triggers = gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _evacuation = gc::knob_overrides::ForcedEvacuationTestGuard::on();
     gc::register_runtime_handle_root_scanner_for_tests();
 
     let scope = RuntimeHandleScope::new();
-    let objects: Vec<_> = (0..4)
+    let objects: crate::gc::RootedSlice<'_> = (0..4)
         .map(|_| scope.root_nanbox_f64(f64::from_bits(perry_web_ffi_page_new())))
         .collect();
     let shape = |bits: u64| unsafe {
@@ -588,7 +606,9 @@ fn every_dropped_page_object_is_released_and_no_kept_one() {
     gc::register_runtime_handle_root_scanner_for_tests();
 
     let scope = RuntimeHandleScope::new();
-    let kept = scope.root_nanbox_f64(f64::from_bits(perry_web_ffi_page_new()));
+    let mut held_objects = crate::gc::RootedSlice::new();
+    held_objects.push(scope.root_nanbox_f64(f64::from_bits(perry_web_ffi_page_new())));
+    let kept = &held_objects[0];
     for _ in 1..(2 * MIN_SWEEP) {
         perry_web_ffi_page_new();
     }

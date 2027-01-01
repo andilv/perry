@@ -36,13 +36,13 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
-use windows::core::{Interface, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BOOL, Interface, PCWSTR, PWSTR};
 
-use super::{alloc_control_id, register_widget, WidgetKind};
+use super::{WidgetKind, alloc_control_id, register_widget};
 
 use perry_ffi::copy_string_from_raw as str_from_header;
 
@@ -67,7 +67,7 @@ fn pcwstr_to_string(ptr: PWSTR) -> String {
 /// which are fine for our purposes (we just need an STA to exist).
 fn ensure_com_sta() {
     use std::sync::Once;
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
     static COM_INIT: Once = Once::new();
     COM_INIT.call_once(|| unsafe {
         // Result intentionally ignored: S_OK on first init, S_FALSE if already
@@ -81,7 +81,6 @@ struct WebViewState {
     host_hwnd: HWND,
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
-    user_data_dir: Option<PathBuf>,
     /// Pending URL captured by `create()`'s url arg — applied once the
     /// controller resolves.
     pending_url: Option<String>,
@@ -171,7 +170,6 @@ pub fn create(url_ptr: *const u8, width: f64, height: f64, ephemeral_hint: f64) 
                 host_hwnd: host,
                 controller: None,
                 webview: None,
-                user_data_dir: Some(user_data_dir.clone()),
                 pending_url: if url.is_empty() {
                     None
                 } else {
@@ -209,14 +207,14 @@ fn persistent_user_data_dir() -> PathBuf {
     let mut p = std::env::var("LOCALAPPDATA")
         .ok()
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir());
+        .unwrap_or_else(std::env::temp_dir);
     p.push("PerryWebView");
     p.push("persistent");
     let _ = std::fs::create_dir_all(&p);
     p
 }
 
-fn init_webview2_sync(handle: i64, user_data_dir: &PathBuf) -> windows::core::Result<()> {
+fn init_webview2_sync(handle: i64, user_data_dir: &std::path::Path) -> windows::core::Result<()> {
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -243,10 +241,8 @@ fn init_webview2_sync(handle: i64, user_data_dir: &PathBuf) -> windows::core::Re
 
     let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
         move |error_code, environment| {
-            if error_code.is_err() {
-                env_done_clone.set(Some(Err(windows::core::Error::from(
-                    error_code.unwrap_err(),
-                ))));
+            if let Err(e) = error_code {
+                env_done_clone.set(Some(Err(e)));
             } else if let Some(env) = environment {
                 env_done_clone.set(Some(Ok(env)));
             } else {
@@ -287,10 +283,8 @@ fn init_webview2_sync(handle: i64, user_data_dir: &PathBuf) -> windows::core::Re
 
     let ctrl_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
         move |error_code, controller| {
-            if error_code.is_err() {
-                ctrl_done_clone.set(Some(Err(windows::core::Error::from(
-                    error_code.unwrap_err(),
-                ))));
+            if let Err(e) = error_code {
+                ctrl_done_clone.set(Some(Err(e)));
             } else if let Some(c) = controller {
                 ctrl_done_clone.set(Some(Ok(c)));
             } else {
@@ -459,7 +453,6 @@ fn navigate(handle: i64, url: &str) {
                 }
             } else {
                 // Controller not ready yet — re-queue.
-                drop(st);
             }
         }
     });
@@ -493,11 +486,11 @@ pub fn load_url(handle: i64, url_ptr: *const u8) {
 
 pub fn reload(handle: i64) {
     WEBVIEW_STATES.with(|s| {
-        if let Some(st) = s.borrow().get(&handle) {
-            if let Some(wv) = &st.webview {
-                unsafe {
-                    let _ = wv.Reload();
-                }
+        if let Some(st) = s.borrow().get(&handle)
+            && let Some(wv) = &st.webview
+        {
+            unsafe {
+                let _ = wv.Reload();
             }
         }
     });
@@ -505,11 +498,11 @@ pub fn reload(handle: i64) {
 
 pub fn go_back(handle: i64) {
     WEBVIEW_STATES.with(|s| {
-        if let Some(st) = s.borrow().get(&handle) {
-            if let Some(wv) = &st.webview {
-                unsafe {
-                    let _ = wv.GoBack();
-                }
+        if let Some(st) = s.borrow().get(&handle)
+            && let Some(wv) = &st.webview
+        {
+            unsafe {
+                let _ = wv.GoBack();
             }
         }
     });
@@ -517,30 +510,29 @@ pub fn go_back(handle: i64) {
 
 pub fn go_forward(handle: i64) {
     WEBVIEW_STATES.with(|s| {
-        if let Some(st) = s.borrow().get(&handle) {
-            if let Some(wv) = &st.webview {
-                unsafe {
-                    let _ = wv.GoForward();
-                }
+        if let Some(st) = s.borrow().get(&handle)
+            && let Some(wv) = &st.webview
+        {
+            unsafe {
+                let _ = wv.GoForward();
             }
         }
     });
 }
 
 pub fn can_go_back(handle: i64) -> i64 {
-    let v = WEBVIEW_STATES.with(|s| {
-        if let Some(st) = s.borrow().get(&handle) {
-            if let Some(wv) = &st.webview {
-                let mut can = BOOL(0);
-                unsafe {
-                    let _ = wv.CanGoBack(&mut can);
-                }
-                return if can.as_bool() { 1 } else { 0 };
+    WEBVIEW_STATES.with(|s| {
+        if let Some(st) = s.borrow().get(&handle)
+            && let Some(wv) = &st.webview
+        {
+            let mut can = BOOL(0);
+            unsafe {
+                let _ = wv.CanGoBack(&mut can);
             }
+            return if can.as_bool() { 1 } else { 0 };
         }
         0
-    });
-    return v;
+    })
 }
 
 pub fn evaluate_js(handle: i64, js_ptr: *const u8, callback: f64) {
@@ -604,18 +596,15 @@ pub fn clear_cookies(handle: i64) {
 pub fn set_user_agent(handle: i64, ua_ptr: *const u8) {
     let ua = unsafe { str_from_header(ua_ptr) }.to_string();
     WEBVIEW_STATES.with(|s| {
-        if let Some(st) = s.borrow().get(&handle) {
-            if let Some(wv) = &st.webview {
-                if let Ok(v2) = wv.cast::<ICoreWebView2_2>() {
-                    if let Ok(settings) = unsafe { v2.Settings() } {
-                        if let Ok(s2) = settings.cast::<ICoreWebView2Settings2>() {
-                            let wide = to_wide(&ua);
-                            unsafe {
-                                let _ = s2.SetUserAgent(PCWSTR(wide.as_ptr()));
-                            }
-                        }
-                    }
-                }
+        if let Some(st) = s.borrow().get(&handle)
+            && let Some(wv) = &st.webview
+            && let Ok(v2) = wv.cast::<ICoreWebView2_2>()
+            && let Ok(settings) = unsafe { v2.Settings() }
+            && let Ok(s2) = settings.cast::<ICoreWebView2Settings2>()
+        {
+            let wide = to_wide(&ua);
+            unsafe {
+                let _ = s2.SetUserAgent(PCWSTR(wide.as_ptr()));
             }
         }
     });

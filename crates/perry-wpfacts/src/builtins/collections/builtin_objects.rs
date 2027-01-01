@@ -2,8 +2,10 @@
 //! DataView, Worker, ...).
 
 use super::arrays::array_method;
-use super::calls::{cb_call, cb_call_in, maybe_absent, method_call, to_prim};
-use super::iteration::{entry_pairs, iter_over, iterate, iterator_method, WK_ITERATOR};
+use super::calls::{
+    cb_call, cb_call_in, cb_call_read, cb_run_in, maybe_absent, method_call, to_prim,
+};
+use super::iteration::{WK_ITERATOR, entry_pairs, iter_over, iterate, iterator_method};
 use super::species::{
     capability_executor, promise_species, regexp_species, regexp_species_constructor, then_finally,
 };
@@ -97,12 +99,13 @@ pub(in crate::builtins) fn bobj_method(
             // iterator yields CreateArrayFromList(« key, value ») only
             // (24.1.5.1), never a key or a value itself; Set.prototype
             // [@@iterator] is values (24.2.3.11): the elements.
-            let vals = match m.keyed_collection(t) {
-                true => {
+            let vals = match (kind, m.keyed_collection(t)) {
+                (_, true) => {
                     let (keys, vals) = (m.map_keys(t), m.map_vals(t));
                     entry_pairs(m, call, Some(keys), vals)
                 }
-                false => {
+                ("Set", false) => elems,
+                (_, false) => {
                     let pairs = entry_pairs(m, call, Some(elems), elems);
                     let vals = m.node_l("coll-iter");
                     m.edge(elems, vals);
@@ -113,7 +116,9 @@ pub(in crate::builtins) fn bobj_method(
             let it = iter_over(m, call, members::collection_iterator(kind), vals);
             ret_tok(m, call, it);
         }
-        (_, None) => ret_tok(m, call, t),
+        // No caller passes a key without its name; a member nothing names
+        // is unknown code, never the receiver.
+        (_, None) => unknown_method(m, call, &format!("argument of an unnamed method of {kind}")),
         ("Collection", Some("set" | "add")) => {
             // The key is compared by SameValueZero (identity for objects).
             if let Some(&k) = c.arg(0) {
@@ -203,14 +208,8 @@ pub(in crate::builtins) fn bobj_method(
                     "Map" => m.map_vals(t),
                     _ => elems,
                 };
-                let _ = cb_call(
-                    m,
-                    call,
-                    cb,
-                    this,
-                    vec![first, elems, recv],
-                    ArgList::Complete,
-                );
+                let args = vec![first, elems, recv];
+                cb_call_read(m, call, cb, this, args, ArgList::Complete, false);
             }
             ret_prim(m, call, prim::UNDEF);
         }
@@ -369,6 +368,7 @@ pub(in crate::builtins) fn bobj_method(
                     site: nested,
                     region: m.calls[call as usize].region,
                     fwd_of: None,
+                    own_to: None,
                 },
                 move |m, tg, nested| {
                     m.cons(
@@ -421,7 +421,8 @@ pub(in crate::builtins) fn bobj_method(
                     .copied()
                     .map(ThisArg::Node)
                     .unwrap_or(ThisArg::Undef);
-                let _ = cb_call(m, call, cb, this, vec![text, text, recv], ArgList::Complete);
+                let args = vec![text, text, recv];
+                cb_call_read(m, call, cb, this, args, ArgList::Complete, false);
             }
             ret_prim(m, call, prim::UNDEF);
         }
@@ -484,7 +485,7 @@ pub(in crate::builtins) fn bobj_method(
         (
             "BoxedNumber" | "BoxedString" | "BoxedBoolean" | "BoxedSymbol" | "BoxedBigInt",
             Some(n),
-        ) => wrapper_method(m, t, &what, n, call),
+        ) => wrapper_method(m, t, what, n, call),
         ("RegExp", Some(n)) if string_methods::regexp_described(n) => {
             string_methods::regexp_method(m, t, n, call)
         }
@@ -505,8 +506,32 @@ pub(in crate::builtins) fn bobj_method(
         // member its prototype does not own (`onUpdate`, `then`) is
         // `Object.prototype`'s or absent, and the absent call throws before
         // any argument is used.
-        ("URL" | "URLSearchParams", Some(n)) if members::url_inherited(&what, n).is_some() => {
-            let p = members::url_inherited(&what, n).expect("inherited");
+        ("URL" | "URLSearchParams", Some(n)) if members::url_inherited(what, n).is_some() => {
+            let p = members::url_inherited(what, n).expect("inherited");
+            realm_born_method(m, t, p, n, call, &format!("argument of {what}.{n}"))
+        }
+        // A member its chain declares as an accessor or a primitive
+        // (`view.length()`): EvaluateCall (13.3.6.2) reads it and calls
+        // what the read gave.
+        (_, Some(n)) if members::declared_value_member(what, n) => {
+            let recv = m.node_l("member-value-receiver");
+            let read = m.node_l("member-value");
+            let key = Key::Named(m.atom(n));
+            let region = m.thrown;
+            m.cons(
+                recv,
+                Cons::Load {
+                    key,
+                    dst: read,
+                    region,
+                },
+            );
+            m.cons(read, Cons::Call { call });
+            m.add_tok(recv, t);
+        }
+        // The same for a view, a TextEncoder, a TextDecoder and a Timeout.
+        (_, Some(n)) if members::object_proto_inherited(what, n).is_some() => {
+            let p = members::object_proto_inherited(what, n).expect("inherited");
             realm_born_method(m, t, p, n, call, &format!("argument of {what}.{n}"))
         }
         (
@@ -525,11 +550,18 @@ pub(in crate::builtins) fn bobj_method(
             if what == "RegExp" && regexp_species(n) {
                 regexp_species_constructor(m, t, call);
             }
-            ret_prim(m, call, prim::ALL);
-            let pb = site_tmpl(m, call, "primbox");
-            ret_tok(m, call, pb);
-            if matches!(n, "unref" | "ref" | "refresh") {
-                ret_tok(m, call, t);
+            match (what, n) {
+                // 22.2.6.17: the source and the flags, joined.
+                ("RegExp", "toString") => ret_prim(m, call, prim::STR),
+                // B.2.4.1 step 4: RegExpInitialize returns the receiver.
+                ("RegExp", "compile") => ret_tok(m, call, t),
+                // ECMA-402 20.4.1 - 20.4.3: FormatDateTime.
+                ("Date", "toLocaleString" | "toLocaleDateString" | "toLocaleTimeString") => {
+                    ret_prim(m, call, prim::STR)
+                }
+                // 21.4.4.45: OrdinaryToPrimitive, never an object.
+                ("Date", "@@__perry_wk_toPrimitive") => ret_prim(m, call, prim::ALL),
+                _ => ret_undescribed(m, call),
             }
         }
         // A view of the receiver's bytes: a Buffer, as the receiver is (not
@@ -569,9 +601,7 @@ pub(in crate::builtins) fn bobj_method(
         ("Buffer", _) => {
             anyfall("buffer method argument", &what, &name);
             implicit_args(m, call, "buffer method argument", Protocol::Any);
-            ret_prim(m, call, prim::ALL);
-            let pb = site_tmpl(m, call, "primbox");
-            ret_tok(m, call, pb);
+            ret_undescribed(m, call);
         }
         ("TypedArray", Some(n)) if typed_array_methods::method(m, t, n, call) => {}
         ("ArrayBuffer", Some("slice")) if c.spread.is_empty() => {
@@ -582,12 +612,25 @@ pub(in crate::builtins) fn bobj_method(
         }
         (
             "TypedArray" | "ArrayBuffer" | "SharedArrayBuffer",
-            Some("transfer" | "transferToFixedLength" | "resize" | "grow"),
+            Some(n @ ("transfer" | "transferToFixedLength" | "resize" | "grow")),
         ) => {
             let r = m.reason("B2 buffer transfer/resize");
             m.mark_hard(t, Hard::B2BufferResize, r);
-            ret_tok(m, call, t);
             implicit_args(m, call, "buffer resize argument", Protocol::ToPrimitive);
+            if matches!(n, "resize" | "grow") {
+                // 25.1.6.6, 25.2.5.3: `undefined`.
+                ret_prim(m, call, prim::UNDEF);
+            } else {
+                // ArrayBufferCopyAndDetach (25.1.3.3) allocates the result:
+                // a new ArrayBuffer without the receiver's properties.
+                // `transfer` keeps a resizable receiver's maximum length.
+                let out = site_tmpl(m, call, "ArrayBuffer");
+                if n == "transfer" {
+                    let r = m.reason("B4 transfer keeps resizability");
+                    m.mark_hard(out, Hard::B4Resizable, r);
+                }
+                ret_tok(m, call, out);
+            }
         }
         // DataView.prototype get*/set* (ECMA-262 25.3.4.5-25.3.4.26, GetViewValue
         // and SetViewValue 25.3.1.5/25.3.1.6): ToIndex of the offset and
@@ -649,22 +692,20 @@ pub(in crate::builtins) fn bobj_method(
         // for a Date: `Object.prototype.toLocaleString` (20.1.3.5) invokes
         // `this.toString()` and uses no argument.
         ("DataView" | "ArrayBuffer" | "SharedArrayBuffer", Some(n))
-            if members::ownless_inherited(&what, n).is_some() =>
+            if members::ownless_inherited(what, n).is_some() =>
         {
-            let p = members::ownless_inherited(&what, n).expect("inherited");
+            let p = members::ownless_inherited(what, n).expect("inherited");
             realm_born_method(m, t, p, n, call, &format!("argument of {what}.{n}"))
         }
         // A method the buffer's or DataView's prototype chain declares
         // (`slice` spread, `toString`): its arguments converted,
-        // its result a primitive.
+        // its result unknown.
         ("DataView" | "ArrayBuffer" | "SharedArrayBuffer", Some(n))
             if !crate::builtins::loads::buffer_member_absent(m, Some(what), n) =>
         {
             anyfall("buffer method argument", &what, &n);
             implicit_args(m, call, "buffer method argument", Protocol::Any);
-            ret_prim(m, call, prim::ALL);
-            let pb = site_tmpl(m, call, "primbox");
-            ret_tok(m, call, pb);
+            ret_undescribed(m, call);
         }
         // A key neither the buffer's own prototype nor `Object.prototype`
         // declares (`buffer_member_absent`; `@@iterator` among them: a
@@ -680,15 +721,22 @@ pub(in crate::builtins) fn bobj_method(
         ("TypedArray", Some(n)) if crate::builtins::loads::typed_array_member_absent(m, n) => {}
         ("TypedArray", Some(_)) => {
             implicit_args(m, call, "typed array method argument", Protocol::Any);
-            if name == Some("toString") {
-                // Array.prototype.toString calls the receiver's `join`.
-                let recv = m.node_l("typed-array");
-                m.add_tok(recv, t);
-                method_call(m, call, recv, "join", vec![]);
+            match name {
+                // 23.2.3.34, the function `Array.prototype.toString`
+                // (23.1.3.36): what the receiver's `join` returns, or
+                // %Object.prototype.toString% of it.
+                Some("toString") => {
+                    let recv = m.node_l("typed-array");
+                    m.add_tok(recv, t);
+                    let joined = method_call(m, call, recv, "join", vec![]);
+                    let ret = m.calls[call as usize].ret;
+                    m.edge(joined, ret);
+                    ret_prim(m, call, prim::STR);
+                }
+                // 23.2.3.31: the elements' texts, joined.
+                Some("toLocaleString") => ret_prim(m, call, prim::STR),
+                _ => ret_undescribed(m, call),
             }
-            ret_prim(m, call, prim::ALL);
-            let pb = site_tmpl(m, call, "primbox");
-            ret_tok(m, call, pb);
         }
         (
             "primbox" | "arraybox" | "keys" | "json" | "descriptor" | "descriptors" | "groups"
@@ -877,7 +925,7 @@ fn worker_method(m: &mut Model, t: Tok, n: &str, call: CallId) -> bool {
             m.add_prim(this, prim::UNDEF);
             if let Some(&cb) = c.arg(1) {
                 let host = m.host_report;
-                let _ = cb_call_in(
+                cb_run_in(
                     m,
                     call,
                     cb,

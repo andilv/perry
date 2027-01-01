@@ -31,22 +31,24 @@
 //! * `Reflect.construct`'s capture write-back reads the call's own result, so
 //!   it needs no operand root — it is below every lowering.
 
+#[cfg(test)]
+mod constant_key_store_tests;
+
 use anyhow::Result;
 use perry_hir::Expr;
 
-use crate::nanbox::{double_literal, POINTER_MASK_I64};
+use crate::nanbox::{POINTER_MASK_I64, double_literal};
 use crate::native_value::MaterializationReason;
-use crate::rooting::{any_operand_may_collect, with_operands_rooted, with_rooted_group, Repr};
-use crate::type_analysis::{is_array_expr, is_string_expr, receiver_class_name};
-use crate::types::{LlvmType, DOUBLE, I32, I64, PTR};
+use crate::rooting::{Repr, any_operand_may_collect, with_operands_rooted, with_rooted_group};
+use crate::type_analysis::{is_array_expr, reads_as_string, receiver_class_name};
+use crate::types::{DOUBLE, I32, I64, LlvmType, PTR};
 
 use super::{
-    downgrade_buffer_aliases_in_expr, lower_expr, nanbox_pointer_inline, unbox_str_handle,
-    unbox_to_i64, FnCtx,
+    FnCtx, downgrade_buffer_aliases_in_expr, lower_expr, nanbox_pointer_inline, unbox_to_i64,
 };
 
-/// Runtime write-PIC flags that force the miss path. Class-vs-instance kind is
-/// encoded by the authoritative ShapeId and therefore owns no header flag.
+// Runtime write-PIC flags that force the miss path. Class-vs-instance kind is
+// encoded by the authoritative ShapeId and therefore owns no header flag.
 // The runtime prime accepts only an Ordinary ShapeId; a proof sibling
 // cannot match an existing cached token. The transition cache also declines
 // proof predecessors, so a generated transition hit cannot bypass retirement.
@@ -56,7 +58,6 @@ use super::{
 // per KEY, that the receiver's keys record the key as a plain writable data
 // property (`key_attrs::entry_is_plain_writable_data`), and every attribute or
 // integrity change moves the ShapeId, so the token compare proves it.
-
 /// The NaN-boxed `undefined` literal, for an absent optional operand.
 fn undefined_literal() -> String {
     double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED))
@@ -67,7 +68,7 @@ fn undefined_literal() -> String {
 /// Every helper in this file takes NaN-boxed operands and nothing else, so the
 /// argument vector is always this and the per-arm code is the callee name plus
 /// the operand list.
-fn boxed_args<'v>(values: &'v [String]) -> Vec<(LlvmType, &'v str)> {
+fn boxed_args(values: &[String]) -> Vec<(LlvmType, &str)> {
     values.iter().map(|v| (DOUBLE, v.as_str())).collect()
 }
 
@@ -232,19 +233,19 @@ pub(crate) fn try_lower_proxy_method_call(
     downgrade_unknown_call_args(ctx, args);
     // #11910: the `get` trap runs before arguments that can observe it.
     if crate::expr::method_site::args_may_observe_lookup(ctx, args) {
-        use crate::lower_call::lookup_first::{lower, Args, Key};
+        use crate::lower_call::lookup_first::{Args, Key, lower};
         return lower(
             ctx,
             proxy,
             Key::Name(method_name),
-            Args::List(args),
+            Args::List(&args.iter().collect::<Vec<_>>()),
             |ctx, p| {
                 let method_idx = ctx.strings.intern(method_name);
                 let entry = ctx.strings.entry(method_idx);
                 let bytes_global = format!("@{}", entry.bytes_global);
                 let name_len = entry.byte_len.to_string();
-                ctx.block().call(
-                    DOUBLE,
+                crate::lower_call::call_naming_callee(
+                    ctx,
                     "js_native_call_method",
                     &[
                         (DOUBLE, p.recv.as_str()),
@@ -284,8 +285,8 @@ pub(crate) fn try_lower_proxy_method_call(
         let entry = ctx.strings.entry(method_idx);
         let bytes_global = format!("@{}", entry.bytes_global);
         let name_len = entry.byte_len.to_string();
-        Ok(ctx.block().call(
-            DOUBLE,
+        Ok(crate::lower_call::call_naming_callee(
+            ctx,
             "js_native_call_method",
             &[
                 (DOUBLE, recv_box.as_str()),
@@ -418,15 +419,21 @@ fn guarded_declared_class_property_candidate(ctx: &FnCtx<'_>, target: &Expr) -> 
 /// A same-receiver dynamic-key store `t[k] = v`
 /// (`js_put_value_set_dynamic`): a layout key is stored in its slot, any
 /// other computed key goes to the receiver's overflow (§3.3), and everything
-/// else is the complete strict-aware `[[Set]]`. No site state.
+/// else is the complete strict-aware `[[Set]]`. No site state. `named`: the
+/// key is one of the names the builtin-write scan read for this store
+/// (`builtin_write_flag::named_key`), so the built-in-member guard does not ask.
 pub(crate) fn lower_put_value_dyn_ic_inline(
     ctx: &mut FnCtx<'_>,
     t: &str,
     k: &str,
     v: &str,
     strict_i32: &str,
+    named: bool,
 ) -> Result<String> {
-    let _decision = crate::fallback_diag::decision("computed-key store has no fixed key/slot; runtime layout and ordinary Set dispatch required", "runtime key coercion/layout/presence/store admission");
+    let _decision = crate::fallback_diag::decision(
+        "computed-key store has no fixed key/slot; runtime layout and ordinary Set dispatch required",
+        "runtime key coercion/layout/presence/store admission",
+    );
     // The shape directory first, as `perry_probe_get_keyed` takes it.
     let dir = crate::expr::agent_ptr::emit_agent_ptr_or(
         ctx,
@@ -435,7 +442,11 @@ pub(crate) fn lower_put_value_dyn_ic_inline(
     );
     Ok(ctx.block().call(
         DOUBLE,
-        "js_put_value_set_dynamic",
+        if named {
+            "js_put_value_set_dynamic_named"
+        } else {
+            "js_put_value_set_dynamic"
+        },
         &[
             (crate::types::PTR, &dir),
             (DOUBLE, t),
@@ -458,15 +469,33 @@ pub(crate) fn static_string_write_key(ctx: &FnCtx<'_>, key: &Expr) -> Option<Str
     }
 }
 
+/// The value operand of the store `o[key] = value` that a
+/// [`static_write_key`] turned into a store by name. The key is evaluated
+/// after the receiver and before the value, so the dead-zone check of a key
+/// whose read can throw stands in front of the value.
+pub(crate) fn value_after_static_key<'a>(
+    ctx: &FnCtx<'_>,
+    key: &Expr,
+    value: &'a Expr,
+) -> std::borrow::Cow<'a, Expr> {
+    match key {
+        Expr::LocalGet(id) if super::tdz_module_check::read_can_throw(ctx, *id) => {
+            let name = &ctx.strings.tdz_binding_names[id];
+            let check = perry_hir::tdz_check::check(*id, name, 0);
+            std::borrow::Cow::Owned(Expr::Sequence(vec![check, value.clone()]))
+        }
+        _ => std::borrow::Cow::Borrowed(value),
+    }
+}
+
 pub(crate) fn static_write_key(ctx: &FnCtx<'_>, key: &Expr) -> Option<String> {
     static_string_write_key(ctx, key).or_else(|| match key {
         // #6812 (w13): `o[7] = v` — a constant integer key is the canonical
-        // numeric-string property key ("7"; i64 formatting is canonical for
-        // every integer, including negatives). Real arrays never take the IC
+        // numeric-string property key ("7"). Real arrays never take the IC
         // hit path: the miss handler and the emitted guards validate the
         // receiver as a REGULAR heap object, so array receivers fall to the
         // generic write, which performs the element store.
-        Expr::Integer(n) => Some(n.to_string()),
+        Expr::Integer(n) => Some(perry_hir::js_number_to_string(*n as f64)),
         _ => None,
     })
 }
@@ -645,7 +674,9 @@ pub(crate) fn put_value_index_fast_path(
     // Array type. `IndexSet::lower` evaluates that base once. A genuinely
     // distinct receiver (including a call with different arguments) still
     // fails closed to the explicit-receiver runtime path.
-    if !same_put_value_receiver_expr(target, receiver) {
+    if !same_put_value_receiver_expr(target, receiver)
+        || perry_hir::builtin_write_flag::is_named_key(key)
+    {
         return false;
     }
     if is_array_expr(ctx, target) {
@@ -684,7 +715,7 @@ pub(crate) fn put_value_index_fast_path(
     let key_is_static_string_or_symbol = matches!(
         key,
         Expr::String(_) | Expr::WtfString(_) | Expr::SymbolFor(_) | Expr::WellKnownSymbol(_)
-    ) || is_string_expr(ctx, key);
+    ) || reads_as_string(ctx, key);
     // Representation-selection Phase 2: a receiver statically typed as a
     // numeric typed array also belongs on `index_set::lower`'s typed-array
     // arm — that file carries the proven-view / checked-native element-store
@@ -755,8 +786,16 @@ fn try_lower_process_env_put_value_set(
         let blk = ctx.block();
         let key_box = blk.load(DOUBLE, &key_handle_global);
         let key_handle = unbox_to_i64(blk, &key_box);
-        blk.call_void("js_setenv", &[(I64, &key_handle), (DOUBLE, &val_double)]);
-        return Ok(Some(val_double));
+        let (_, kept) = super::helpers::store_keeping_value(
+            ctx,
+            &val_double,
+            !super::expr_produces_non_pointer_bits_by_construction(ctx, value),
+            |ctx| {
+                let blk = ctx.block();
+                blk.call_void("js_setenv", &[(I64, &key_handle), (DOUBLE, &val_double)]);
+            },
+        );
+        return Ok(Some(kept));
     }
     // Computed key. `js_to_property_key` must run ABOVE the value's evaluation
     // — ES2022 moved `ToPropertyKey` before the RHS — so the value that has to
@@ -772,10 +811,20 @@ fn try_lower_process_env_put_value_set(
         let val_double = lower_expr(ctx, value)?;
         // The strip happens BELOW the window, never above it.
         let key_box = g.reread_emitted(ctx, key_slot);
-        let key_handle = unbox_str_handle(ctx.block(), &key_box);
-        ctx.block()
-            .call_void("js_setenv", &[(I64, &key_handle), (DOUBLE, &val_double)]);
-        Ok(Some(val_double))
+        // ToString of a property key: a string stays, a Symbol throws.
+        let key_handle = ctx
+            .block()
+            .call(I64, "js_template_string_coerce", &[(DOUBLE, &key_box)]);
+        let (_, kept) = super::helpers::store_keeping_value(
+            ctx,
+            &val_double,
+            !super::expr_produces_non_pointer_bits_by_construction(ctx, value),
+            |ctx| {
+                ctx.block()
+                    .call_void("js_setenv", &[(I64, &key_handle), (DOUBLE, &val_double)]);
+            },
+        );
+        Ok(Some(kept))
     })
 }
 
@@ -806,10 +855,15 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> R
             downgrade_unknown_call_expr(ctx, key);
             downgrade_unknown_call_expr(ctx, value);
             with_operands_rooted(ctx, &[proxy, key, value], |ctx, v| {
-                let _ = ctx.block().call(DOUBLE, "js_proxy_set", &boxed_args(v));
-                // The assignment's value is `value` as the trap OBSERVED it, so
-                // it is the re-read register rather than the pre-call one.
-                Ok(v[2].clone())
+                let (_, kept) = super::helpers::store_keeping_value(
+                    ctx,
+                    &v[2],
+                    !super::expr_produces_non_pointer_bits_by_construction(ctx, value),
+                    |ctx| {
+                        let _ = ctx.block().call(DOUBLE, "js_proxy_set", &boxed_args(v));
+                    },
+                );
+                Ok(kept)
             })
         }
         Expr::ProxyHas { proxy, key } => {
@@ -878,13 +932,17 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> R
             key,
             receiver,
         } => {
-            // #2766: pass the optional receiver through; the runtime defaults
-            // an `undefined` receiver to the target and binds it as `this` for
-            // accessor getters.
-            downgrade_unknown_call_expr(ctx, target);
-            downgrade_unknown_call_expr(ctx, key);
-            downgrade_unknown_call_expr(ctx, receiver);
-            lower_boxed_operand_call(ctx, "js_reflect_get", &[target, key, receiver])
+            // The receiver is `this` for an accessor.
+            let mut operands: Vec<&Expr> = vec![target, key];
+            operands.extend(receiver.as_deref());
+            for operand in &operands {
+                downgrade_unknown_call_expr(ctx, operand);
+            }
+            with_operands_rooted(ctx, &operands, |ctx, v| {
+                let receiver = v.get(2).unwrap_or(&v[0]);
+                let args = [(DOUBLE, &*v[0]), (DOUBLE, &*v[1]), (DOUBLE, &**receiver)];
+                Ok(ctx.block().call(DOUBLE, "js_reflect_get", &args))
+            })
         }
         Expr::ReflectSet {
             target,
@@ -892,14 +950,14 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> R
             value,
             receiver,
         } => {
-            // Pass the optional receiver through; the runtime defaults an
-            // `undefined` receiver to the target. A receiver distinct from an
-            // Integer-Indexed target redirects the write to the receiver per
-            // OrdinarySet (test262 internals/Set/key-is-valid-index-reflect-set).
-            downgrade_unknown_call_expr(ctx, target);
-            downgrade_unknown_call_expr(ctx, key);
-            downgrade_unknown_call_expr(ctx, value);
-            downgrade_unknown_call_expr(ctx, receiver);
+            // A receiver distinct from an Integer-Indexed target redirects the
+            // write to the receiver per OrdinarySet (test262
+            // internals/Set/key-is-valid-index-reflect-set).
+            let mut operands: Vec<&Expr> = vec![target, key, value];
+            operands.extend(receiver.as_deref());
+            for operand in &operands {
+                downgrade_unknown_call_expr(ctx, operand);
+            }
             // DECISIONS 217: a literal `"__proto__"` key (`perry_hir::proto_key`)
             // runs the setter unchecked; any other key is checked by the
             // runtime after ToPropertyKey.
@@ -908,7 +966,21 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> R
             } else {
                 "js_reflect_set"
             };
-            lower_boxed_operand_call(ctx, entry, &[target, key, value, receiver])
+            with_operands_rooted(ctx, &operands, |ctx, v| {
+                super::builtin_write_guard::check(ctx, key, &v[0], &v[1], Some(&v[2]));
+                // The store lands on an explicit receiver.
+                if let Some(receiver) = v.get(3) {
+                    super::builtin_write_guard::check(ctx, key, receiver, &v[1], Some(&v[2]));
+                }
+                let receiver = v.get(3).unwrap_or(&v[0]);
+                let args = [
+                    (DOUBLE, &*v[0]),
+                    (DOUBLE, &*v[1]),
+                    (DOUBLE, &*v[2]),
+                    (DOUBLE, &**receiver),
+                ];
+                Ok(ctx.block().call(DOUBLE, entry, &args))
+            })
         }
         Expr::PutValueSet {
             target,
@@ -919,14 +991,13 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> R
             element_offset,
             ..
         } => {
-            if let Expr::String(k) = key.as_ref() {
-                if same_put_value_receiver_expr(target, receiver)
-                    && super::property_set::attributed_class_key(ctx, target, k)
-                {
-                    return super::property_set::lower_runtime_property_set_by_name(
-                        ctx, target, k, value, *strict,
-                    );
-                }
+            if let Expr::String(k) = key.as_ref()
+                && same_put_value_receiver_expr(target, receiver)
+                && super::property_set::attributed_class_key(ctx, target, k)
+            {
+                return super::property_set::lower_runtime_property_set_by_name(
+                    ctx, target, k, value, *strict,
+                );
             }
             // Value records' check mode: a store into a copy.
             super::record_witness::store_into_copy(ctx, target)?;
@@ -942,12 +1013,12 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> R
             if let Some(floor) = super::rest_elems::write_floor(ctx, expr) {
                 return super::rest_elems::lower_write(ctx, target, key, value, floor);
             }
-            if matches!(receiver.as_ref(), Expr::This) {
-                if let Some(result) = crate::layout_desc::function_families::lower_symbol_store(
+            if matches!(receiver.as_ref(), Expr::This)
+                && let Some(result) = crate::layout_desc::function_families::lower_symbol_store(
                     ctx, target, key, value, *strict,
-                )? {
-                    return Ok(result);
-                }
+                )?
+            {
+                return Ok(result);
             }
             if let Some(value) = crate::try_lower!(
                 ctx,
@@ -956,61 +1027,57 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> R
                 return Ok(value);
             }
             // Step 4b: a planned-bare store inside a region's F-body.
-            if same_put_value_receiver_expr(target, receiver) {
-                if let Expr::String(k) = key.as_ref() {
-                    // ACCBUILD2 P3: a store proven to call one setter.
-                    if let Some(v) = super::property_set::try_lower_proven_setter(
-                        ctx,
-                        target,
-                        k,
-                        value,
-                        *element_offset,
-                    )? {
-                        return Ok(v);
-                    }
-                    // Object model step 1: adding an `Object.create(P)` family's key.
-                    if let Some(add) = crate::layout_desc::create_families::add_site(ctx, target, k)
-                    {
-                        return crate::layout_desc::create_families::lower_add(
-                            ctx, &add, target, value, *strict,
-                        );
-                    }
-                    // Object model step 1: adding a literal family's key.
-                    if let Some(site) = super::family_slot::site(ctx, target, k, true) {
-                        return super::family_slot::lower_set(
-                            ctx, &site, target, k, value, *strict,
-                        );
-                    }
-                    if let Some(v) = crate::try_lower!(
-                        ctx,
-                        crate::stmt::region_loop::try_lower_bare_put(ctx, expr, target, k, value)
-                    )? {
-                        return Ok(v);
-                    }
+            if same_put_value_receiver_expr(target, receiver)
+                && let Expr::String(k) = key.as_ref()
+            {
+                // ACCBUILD2 P3: a store proven to call one setter.
+                if let Some(v) = super::property_set::try_lower_proven_setter(
+                    ctx,
+                    target,
+                    k,
+                    value,
+                    *element_offset,
+                )? {
+                    return Ok(v);
                 }
-                // #10741: a planned-bare element store (`a[i] = v`).
-            }
-            if let Expr::String(property) = key.as_ref() {
-                if matches!(property.as_str(), "caller" | "arguments")
-                    && same_side_effect_free_receiver(target, receiver)
-                {
-                    return super::property_set::lower(
-                        ctx,
-                        &Expr::PropertySet {
-                            object: target.clone(),
-                            property: property.clone(),
-                            value: value.clone(),
-                            byte_offset: 0,
-                            byte_end: 0,
-                        },
-                        // #9459: the reference's own `Throw` flag, not the
-                        // enclosing function's -- module init is a synthetic
-                        // function whose strictness is `Module::init_is_strict`
-                        // (#9458), and `PutValueSet` already carries the right
-                        // answer for every reference it desugars.
-                        *strict,
+                // Object model step 1: adding an `Object.create(P)` family's key.
+                if let Some(add) = crate::layout_desc::create_families::add_site(ctx, target, k) {
+                    return crate::layout_desc::create_families::lower_add(
+                        ctx, &add, target, value, *strict,
                     );
                 }
+                // Object model step 1: adding a literal family's key.
+                if let Some(site) = super::family_slot::site(ctx, target, k, true) {
+                    return super::family_slot::lower_set(ctx, &site, target, k, value, *strict);
+                }
+                if let Some(v) = crate::try_lower!(
+                    ctx,
+                    crate::stmt::region_loop::try_lower_bare_put(ctx, expr, target, k, value)
+                )? {
+                    return Ok(v);
+                }
+            }
+            // #10741: a planned-bare element store (`a[i] = v`).
+            if let Expr::String(property) = key.as_ref()
+                && matches!(property.as_str(), "caller" | "arguments")
+                && same_side_effect_free_receiver(target, receiver)
+            {
+                return super::property_set::lower(
+                    ctx,
+                    &Expr::PropertySet {
+                        object: target.clone(),
+                        property: property.clone(),
+                        value: value.clone(),
+                        byte_offset: 0,
+                        byte_end: 0,
+                    },
+                    // #9459: the reference's own `Throw` flag, not the
+                    // enclosing function's -- module init is a synthetic
+                    // function whose strictness is `Module::init_is_strict`
+                    // (#9458), and `PutValueSet` already carries the right
+                    // answer for every reference it desugars.
+                    *strict,
+                );
             }
             if let Some(property) =
                 put_value_static_property_fast_path(ctx, target, key, receiver, *strict)
@@ -1060,46 +1127,51 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> R
             // reshapes the receiver is handled by order, not refused. A
             // computed key never reaches here (`static_write_key` admits only
             // a literal, an immutable `const` string local, or an integer
-            // literal — none of which has evaluation-order side effects).
-            if let Some(property) = static_write_key(ctx, key) {
-                if same_put_value_receiver_expr(target, receiver) {
-                    // CLS D3: a receiver the facts prove (prefix-stable
-                    // classes, a definite data birth field, no accessor)
-                    // stores into the proven slot; the proven store is the
-                    // same `[[Set]]` as the by-name site for such a receiver.
-                    if super::wpfacts_access::prove(
+            // literal; the read of a local that can throw is kept in its
+            // place by `value_after_static_key`).
+            if let Some(property) = static_write_key(ctx, key)
+                && same_put_value_receiver_expr(target, receiver)
+            {
+                let value = value_after_static_key(ctx, key, value);
+                // CLS D3: a receiver the facts prove (prefix-stable
+                // classes, a definite data birth field, no accessor)
+                // stores into the proven slot; the proven store is the
+                // same `[[Set]]` as the by-name site for such a receiver.
+                if super::wpfacts_access::prove(
+                    ctx,
+                    target,
+                    &property,
+                    super::wpfacts_access::Access::Set,
+                )
+                .is_some()
+                {
+                    let owned = Box::new(value.as_ref().clone());
+                    super::layout_read::this_run::copied(ctx, &value, &owned);
+                    return super::property_set::lower(
                         ctx,
-                        target,
-                        &property,
-                        super::wpfacts_access::Access::Set,
-                    )
-                    .is_some()
-                    {
-                        return super::property_set::lower(
-                            ctx,
-                            &Expr::PropertySet {
-                                object: target.clone(),
-                                property,
-                                value: value.clone(),
-                                byte_offset: 0,
-                                byte_end: 0,
-                            },
-                            *strict,
-                        );
-                    }
-                    downgrade_unknown_call_expr(ctx, target);
-                    downgrade_unknown_call_expr(ctx, value);
-                    downgrade_unknown_call_expr(ctx, receiver);
-                    return super::property_set::lower_put_value_property_set_by_name(
-                        ctx, target, &property, value, *strict,
+                        &Expr::PropertySet {
+                            object: target.clone(),
+                            property,
+                            value: owned,
+                            byte_offset: 0,
+                            byte_end: 0,
+                        },
+                        *strict,
                     );
                 }
+                downgrade_unknown_call_expr(ctx, target);
+                downgrade_unknown_call_expr(ctx, &value);
+                downgrade_unknown_call_expr(ctx, receiver);
+                return super::property_set::lower_put_value_property_set_by_name(
+                    ctx, target, &property, &value, *strict,
+                );
             }
             downgrade_unknown_call_expr(ctx, target);
             downgrade_unknown_call_expr(ctx, key);
             downgrade_unknown_call_expr(ctx, value);
             downgrade_unknown_call_expr(ctx, receiver);
             let strict_i32 = if *strict { "1" } else { "0" };
+            let named = perry_hir::builtin_write_flag::is_named_key(key);
             // #6812 (w12) inline path: evaluation order k → v → t. The
             // target's late materialization is valid only when key/value
             // evaluation cannot rebind it. Otherwise the outlined rooted
@@ -1132,7 +1204,7 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> R
                     // Released by the group below the store: the outlined
                     // helper allocates while reading the key (interning,
                     // keys-array growth, shape transition).
-                    lower_put_value_dyn_ic_inline(ctx, &t, &k, &v, strict_i32)
+                    lower_put_value_dyn_ic_inline(ctx, &t, &k, &v, strict_i32, named)
                 });
             }
             // #7201, outlined arms: `t` is lowered FIRST here, so it is live
@@ -1161,13 +1233,14 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> R
                 if same_put_value_receiver_expr(target, receiver) {
                     let k = g.reread(ctx, key_slot)?;
                     let t = g.reread(ctx, recv_slot)?;
-                    lower_put_value_dyn_ic_inline(ctx, &t, &k, &v, strict_i32)
+                    lower_put_value_dyn_ic_inline(ctx, &t, &k, &v, strict_i32, named)
                 } else {
                     // The explicit-receiver form lowers a FOURTH operand, so the
                     // re-reads have to sit below it, not above.
                     let r = lower_expr(ctx, receiver)?;
                     let k = g.reread(ctx, key_slot)?;
                     let t = g.reread(ctx, recv_slot)?;
+                    super::builtin_write_guard::check(ctx, key, &r, &k, Some(&v));
                     Ok(ctx.block().call(
                         DOUBLE,
                         "js_put_value_set",
@@ -1190,7 +1263,12 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> R
         Expr::ReflectDelete { target, key } => {
             downgrade_unknown_call_expr(ctx, target);
             downgrade_unknown_call_expr(ctx, key);
-            lower_boxed_operand_call(ctx, "js_reflect_delete", &[target, key])
+            with_operands_rooted(ctx, &[target, key], |ctx, v| {
+                super::builtin_write_guard::check(ctx, key, &v[0], &v[1], None);
+                Ok(ctx
+                    .block()
+                    .call(DOUBLE, "js_reflect_delete", &boxed_args(v)))
+            })
         }
         Expr::ReflectOwnKeys(target) => {
             // One operand, consumed by the very next emission: no window.
@@ -1235,12 +1313,12 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> R
                     .cloned(),
                 _ => None,
             };
-            if let Some(cn) = class_name {
-                if let Some(class) = ctx.classes.get(cn.as_str()).copied() {
-                    let bits = ctx.block().bitcast_double_to_i64(&result);
-                    let inst_handle = ctx.block().and(I64, &bits, POINTER_MASK_I64);
-                    crate::lower_call::emit_class_capture_writeback(ctx, class, &inst_handle, &[])?;
-                }
+            if let Some(cn) = class_name
+                && let Some(class) = ctx.classes.get(cn.as_str()).copied()
+            {
+                let bits = ctx.block().bitcast_double_to_i64(&result);
+                let inst_handle = ctx.block().and(I64, &bits, POINTER_MASK_I64);
+                crate::lower_call::emit_class_capture_writeback(ctx, class, &inst_handle, &[])?;
             }
             Ok(result)
         }
@@ -1252,11 +1330,12 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> R
             downgrade_unknown_call_expr(ctx, target);
             downgrade_unknown_call_expr(ctx, key);
             downgrade_unknown_call_expr(ctx, descriptor);
-            lower_boxed_operand_call(
-                ctx,
-                "js_reflect_define_property",
-                &[target, key, descriptor],
-            )
+            with_operands_rooted(ctx, &[target, key, descriptor], |ctx, v| {
+                super::builtin_write_guard::check(ctx, key, &v[0], &v[1], None);
+                Ok(ctx
+                    .block()
+                    .call(DOUBLE, "js_reflect_define_property", &boxed_args(v)))
+            })
         }
         Expr::ReflectGetOwnPropertyDescriptor { target, key } => {
             downgrade_unknown_call_expr(ctx, target);

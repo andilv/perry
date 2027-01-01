@@ -113,7 +113,7 @@ pub(crate) unsafe fn prepend(handle: Handle, args: &[f64], once: bool) -> f64 {
             handle,
             &event,
             callback.get(),
-            false,
+            true,
         )
     } else {
         callback.get()
@@ -181,13 +181,13 @@ pub(crate) fn listeners(handle: Handle, args: &[f64], raw: bool) -> f64 {
     };
     let entries = with_handle_mut::<IncomingMessageHandle, _, _>(handle, |im| {
         let mut entries: Vec<i64> = internal.into_iter().collect();
-        entries.extend(im.listeners.get(&event).into_iter().flatten().map(|entry| {
-            if raw {
-                *entry
-            } else {
-                original_of(im, *entry)
-            }
-        }));
+        entries.extend(
+            im.listeners
+                .get(&event)
+                .into_iter()
+                .flatten()
+                .map(|entry| if raw { *entry } else { original_of(im, *entry) }),
+        );
         entries
     })
     .unwrap_or_default();
@@ -287,8 +287,22 @@ pub(crate) fn describe_received(value: f64) -> String {
         .unwrap_or_default()
 }
 
-/// `res.setMaxListeners(n)`, validated as Node's `validateNumber(n, ..., 0)`.
-pub(crate) fn set_max_listeners(handle: Handle, args: &[f64]) -> f64 {
+/// Whether `value` is a KeyObject or CryptoKey. It is stored as a string or a
+/// buffer, so a body would take its key for text or bytes.
+pub(crate) fn is_key(value: f64) -> bool {
+    unsafe extern "C" {
+        fn js_util_types_is_key_object(value: f64) -> f64;
+        fn js_util_types_is_crypto_key(value: f64) -> f64;
+    }
+    unsafe {
+        js_util_types_is_key_object(value).to_bits() == TAG_TRUE
+            || js_util_types_is_crypto_key(value).to_bits() == TAG_TRUE
+    }
+}
+
+/// The number given to `setMaxListeners(n)`, validated as Node's
+/// `validateNumber(n, ..., 0)`.
+pub(crate) fn max_listeners_arg(args: &[f64]) -> f64 {
     let value = args
         .first()
         .copied()
@@ -307,6 +321,12 @@ pub(crate) fn set_max_listeners(handle: Handle, args: &[f64]) -> f64 {
     if n.is_nan() || n < 0.0 {
         crate::agent::throw_out_of_range("setMaxListeners", ">= 0", n);
     }
+    n
+}
+
+/// `res.setMaxListeners(n)`.
+pub(crate) fn set_max_listeners(handle: Handle, args: &[f64]) -> f64 {
+    let n = max_listeners_arg(args);
     with_handle_mut::<IncomingMessageHandle, _, _>(handle, |im| {
         im.read.max_listeners = Some(n);
     });

@@ -8,7 +8,7 @@
 //! calls of element tokens (13.38M tokens). `PERRY_FACTS_SABOTAGE=freshroot`
 //! restores one site per token: the fold test goes red.
 
-use crate::model::{Model, TokKind, NO_CTX};
+use crate::model::{Model, NO_CTX, TokKind};
 
 const T_DOM: &str = include_str!("host_surface/t-dom.json");
 
@@ -72,15 +72,14 @@ fn events(m: &Model) -> (usize, usize) {
     let mut tms = std::collections::BTreeSet::new();
     let mut n = 0;
     for i in 0..m.toks.len() {
-        if let TokKind::Obj(tm, c) = m.toks[i] {
-            if c != NO_CTX
-                && m.tmpls[tm as usize]
-                    .display
-                    .contains("MouseEvent.prototype")
-            {
-                n += 1;
-                tms.insert(tm);
-            }
+        if let TokKind::Obj(tm, c) = m.toks[i]
+            && c != NO_CTX
+            && m.tmpls[tm as usize]
+                .display
+                .contains("MouseEvent.prototype")
+        {
+            n += 1;
+            tms.insert(tm);
         }
     }
     (n, tms.len())
@@ -91,7 +90,7 @@ fn a_setter_birth_of_many_receivers_is_one_per_program_site() {
     let n = 12;
     let (toks, tms) = events(&solved(&program(n), false));
     assert!(
-        toks >= 1 && toks <= 2 && tms <= 2,
+        (1..=2).contains(&toks) && tms <= 2,
         "MouseEvent for {n} receivers: {toks} tokens, {tms} templates"
     );
 }

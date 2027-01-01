@@ -11,6 +11,7 @@
 //! A state's traced native_state edge names its stream; no hidden string key
 //! affects reflection or JSON. Prototype accessors project the private flags.
 use super::*;
+use crate::gc::{RuntimeHandle, RuntimeHandleScope};
 use crate::object::runtime_layouts::{READABLE_STATE_PROTO, WRITABLE_STATE_PROTO};
 use crate::object::{AccessorDescriptor, ObjectHeader, PropertyAttrs};
 use std::cell::{Cell, RefCell};
@@ -282,7 +283,7 @@ fn view_owner(this: crate::closure::JsThis) -> Option<f64> {
 }
 
 /// The stream a state view `obj` belongs to (its traced native_state edge).
-fn state_owner(obj: *mut ObjectHeader) -> Option<f64> {
+pub(super) fn state_owner(obj: *mut ObjectHeader) -> Option<f64> {
     // A1_UNPROVEN: record-first: stream object layout word (kind-A/B question for S0f).
     let meta = unsafe { crate::meta_read!(crate::meta_obj_runtime_born!(obj as *mut _)) };
     if meta.is_null() {
@@ -290,6 +291,23 @@ fn state_owner(obj: *mut ObjectHeader) -> Option<f64> {
     }
     let owner = unsafe { (*meta).native_state };
     crate::native_payload::is_payload_state_word(owner).then_some(f64::from_bits(owner))
+}
+
+/// Make `stream` the owner of the state view `obj`, which has a meta record.
+pub(super) fn set_state_owner(obj: *mut ObjectHeader, stream: f64) {
+    let owner = stream.to_bits();
+    // The existing MetaOnly visitor traces every pointer-tagged native_state.
+    unsafe {
+        // A1_UNPROVEN: record-first: stream object layout word (kind-A/B question for S0f).
+        let meta = crate::meta_read!(crate::meta_obj_runtime_born!(obj as *mut _));
+        crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).native_state));
+        (*meta).native_state = owner;
+        crate::gc::runtime_write_barrier_slot(
+            meta as usize,
+            std::ptr::addr_of_mut!((*meta).native_state) as usize,
+            owner,
+        );
+    }
 }
 
 /// Whether `state` is the state view of `stream`.
@@ -325,7 +343,7 @@ fn readable_field(stream: f64, field: &str) -> f64 {
         "length" => get_hidden_value(stream, hidden_buffered_key()).unwrap_or(0.0),
         "pipes" => hidden_array_or_empty(stream, hidden_stream_pipes_key()),
         "pipesCount" => array_len_value(hidden_array_or_empty(stream, hidden_stream_pipes_key())),
-        "flowing" => readable_flowing_value(stream),
+        "flowing" => super::readable_from_iterator::reported_flowing(stream),
         // `ended` is "EOF was pushed"; `readableEnded` is the readable side's
         // own flag (a Duplex's writable `end()` must not set it).
         "ended" => bool_bits(has_truthy_hidden(stream, Slot::ReadableEnded)),
@@ -363,18 +381,23 @@ fn writable_field(stream: f64, field: &str) -> f64 {
             .unwrap_or_else(|| bool_bits(true)),
         "defaultEncoding" => get_hidden_value(stream, hidden_writable_default_encoding_key())
             .unwrap_or_else(|| literal_string_value(b"utf8")),
+        "destroyed" => bool_bits(writable_destroyed(stream)),
+        "closed" => bool_bits(has_truthy_hidden(stream, Slot::Closed)),
+        "closeEmitted" => bool_bits(has_truthy_hidden(stream, STREAM_CLOSE_EMITTED_KEY)),
+        "errored" => writable_errored_value(stream).unwrap_or(f64::from_bits(TAG_NULL)),
+        "errorEmitted" => bool_bits(get_hidden_value(stream, hidden_error_key()).is_some()),
         _ => common_field(stream, field),
     }
 }
 
-/// Fields both sides share: they live once on the stream in Perry, exactly as
-/// Node keeps them in sync across a Duplex's two states.
+/// Fields both states have. Perry keeps one copy for the two sides, as Node
+/// keeps them in sync, until the readable side is given another state.
 fn common_field(stream: f64, field: &str) -> f64 {
     match field {
         "destroyed" => bool_bits(stream_destroyed(stream)),
-        "closed" => bool_bits(has_truthy_hidden(stream, Slot::Closed)),
-        "closeEmitted" => bool_bits(has_truthy_hidden(stream, STREAM_CLOSE_EMITTED_KEY)),
-        "errored" => readable_hidden_error(stream).unwrap_or(f64::from_bits(TAG_NULL)),
+        "closed" => bool_bits(readable_side_flag(stream, Slot::Closed)),
+        "closeEmitted" => bool_bits(readable_side_flag(stream, STREAM_CLOSE_EMITTED_KEY)),
+        "errored" => errored_value(stream).unwrap_or(f64::from_bits(TAG_NULL)),
         "errorEmitted" => bool_bits(readable_hidden_error(stream).is_some()),
         "emitClose" => bool_bits(stream_emit_close_enabled(stream)),
         "autoDestroy" => bool_bits(stream_auto_destroy_enabled(stream)),
@@ -434,29 +457,35 @@ extern "C" fn writable_state_get(
     state_get(WRITABLE_KIND, closure, this)
 }
 
-/// Only `ReadableState.dataEmitted` (the disturbed flag) and `readingMore` write;
-/// every other state setter accepts and drops the value.
+/// Only `ReadableState.dataEmitted` (the disturbed flag), `readingMore` and
+/// `destroyed` write; every other state setter accepts and drops the value.
 extern "C" fn readable_state_set(
     closure: *const ClosureHeader,
     this: crate::closure::JsThis,
     value: f64,
 ) -> f64 {
-    if captured_field(closure, READABLE_KIND) == Some("dataEmitted") {
-        if let Some(stream) = view_owner(this) {
-            let scope = crate::gc::RuntimeHandleScope::new();
-            let stream = scope.root_nanbox_f64(stream);
-            let emitted = crate::value::js_is_truthy(value) != 0;
-            let key = hidden_disturbed_key();
-            set_hidden_value(stream.get_nanbox_f64(), key, bool_bits(emitted));
-            set_visible_readable_did_read(stream.get_nanbox_f64(), emitted);
-        }
+    if captured_field(closure, READABLE_KIND) == Some("dataEmitted")
+        && let Some(stream) = view_owner(this)
+    {
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let stream = scope.root_nanbox_f64(stream);
+        let emitted = crate::value::js_is_truthy(value) != 0;
+        let key = hidden_disturbed_key();
+        set_hidden_value(stream.get_nanbox_f64(), key, bool_bits(emitted));
+        set_visible_readable_did_read(stream.get_nanbox_f64(), emitted);
     }
     // node's setter: the kReadingMore bit takes the value's truthiness.
-    if captured_field(closure, READABLE_KIND) == Some("readingMore") {
-        if let Some(stream) = view_owner(this) {
-            let on = crate::value::js_is_truthy(value) != 0;
-            set_hidden_value(stream, Slot::ReadableReadingMore, bool_bits(on));
-        }
+    if captured_field(closure, READABLE_KIND) == Some("readingMore")
+        && let Some(stream) = view_owner(this)
+    {
+        let on = crate::value::js_is_truthy(value) != 0;
+        set_hidden_value(stream, Slot::ReadableReadingMore, bool_bits(on));
+    }
+    if captured_field(closure, READABLE_KIND) == Some("destroyed")
+        && let Some(stream) = view_owner(this)
+    {
+        let on = crate::value::js_is_truthy(value) != 0;
+        super::state_record::set_state_destroyed(stream, on);
     }
     f64::from_bits(TAG_UNDEFINED)
 }
@@ -584,17 +613,7 @@ pub(crate) fn set_reading_more_on_sealed_state(state: f64, value: f64) -> bool {
     let Some(obj) = object_ptr_from_value(state) else {
         return false;
     };
-    let word = crate::object::runtime_layouts::READABLE_STATE::WORD;
-    // SAFETY: a live ordinary object; its word matched the layout, so the
-    // layout was born and naming its descriptor defines nothing.
-    let intrinsic = unsafe {
-        (*obj).parent_class_id == word
-            && crate::object::native_instance_layout::sealed_chain(
-                f64::from_bits(crate::object::shapes::object_prototype_word(obj)),
-                crate::object::runtime_layouts::READABLE_STATE::desc(),
-            )
-    };
-    if !intrinsic {
+    if !is_sealed_readable_state(obj) {
         return false;
     }
     if let Some(stream) = state_owner(obj) {
@@ -604,35 +623,28 @@ pub(crate) fn set_reading_more_on_sealed_state(state: f64, value: f64) -> bool {
     true
 }
 
+/// `obj`, a live ordinary object, is a `_readableState` with no key but its own
+/// data fields, and its prototypes are as the runtime made them.
+pub(super) fn is_sealed_readable_state(obj: *mut ObjectHeader) -> bool {
+    let word = crate::object::runtime_layouts::READABLE_STATE::WORD;
+    // SAFETY: a live ordinary object; its word matched the layout, so the
+    // layout was born and naming its descriptor defines nothing.
+    unsafe {
+        (*obj).parent_class_id == word
+            && crate::object::native_instance_layout::sealed_chain(
+                f64::from_bits(crate::object::shapes::object_prototype_word(obj)),
+                crate::object::runtime_layouts::READABLE_STATE::desc(),
+            )
+    }
+}
+
 /// Internal reads use the very shape that birthed the public state. A changed
 /// descriptor, deletion, key addition or replacement stops this proof; the
 /// caller then performs the same ordinary Get through its existing read site.
 /// Each side reads its declared layout id directly (a GC leaf: no call).
 #[inline]
 pub(super) fn read_birth_data(obj: *const ObjectHeader, data: StateData) -> Option<f64> {
-    use crate::object::runtime_layouts::{READABLE_STATE as read, WRITABLE_STATE as write};
-    use crate::object::slot_value::LayoutKey;
-    let index = match data {
-        StateData::ReadableHwm => read::ATOM_0::SLOT,
-        StateData::ReadableChunks => read::ATOM_1::SLOT,
-        StateData::ReadableBuffered => read::ATOM_3::SLOT,
-        StateData::Pipes => read::ATOM_4::SLOT,
-        StateData::WritableHwm => write::ATOM_0::SLOT,
-        StateData::WritableLength => write::ATOM_3::SLOT,
-        StateData::WritableCorked => write::ATOM_6::SLOT,
-        StateData::WritableWriteLen => write::ATOM_8::SLOT,
-    } as usize;
-    // Identity is the layout's fixed word: a program that reaches no stream
-    // defines neither state descriptor, and naming one is a birth.
-    let word = if data.readable() {
-        crate::object::runtime_layouts::READABLE_STATE::WORD
-    } else {
-        crate::object::runtime_layouts::WRITABLE_STATE::WORD
-    };
-    // SAFETY: the caller validated this live ordinary state receiver.
-    if unsafe { (*obj).parent_class_id } != word {
-        return None;
-    }
+    let index = birth_slot(obj, data)?;
     // This declared family has all its public data slots inline.
     let bits = unsafe {
         // A1_UNPROVEN: record-first: no proof of the object form at this slot read (kind-A/B question for S0f).
@@ -641,6 +653,57 @@ pub(super) fn read_birth_data(obj: *const ObjectHeader, data: StateData) -> Opti
         *fields.add(index)
     };
     Some(f64::from_bits(bits))
+}
+
+/// Store `data` under the same proof, when the state is not frozen either.
+/// False changes nothing; the caller makes the ordinary Set.
+#[inline]
+pub(super) fn write_birth_data(obj: *mut ObjectHeader, data: StateData, value: f64) -> bool {
+    let Some(index) = birth_slot(obj, data) else {
+        return false;
+    };
+    // SAFETY: the caller validated this live ordinary state receiver, and the
+    // layout has the slot inline.
+    unsafe {
+        let header = crate::gc::header_from_trusted_user_ptr(obj.cast());
+        if (*header)._reserved & crate::gc::OBJ_FLAG_FROZEN != 0 {
+            return false;
+        }
+        crate::object::store_object_field_slot(obj, index, value.to_bits());
+    }
+    true
+}
+
+/// The inline slot of `data` on the birth shape.
+#[inline(always)]
+pub(super) const fn data_slot(data: StateData) -> usize {
+    use crate::object::runtime_layouts::{READABLE_STATE as read, WRITABLE_STATE as write};
+    use crate::object::slot_value::LayoutKey;
+    (match data {
+        StateData::ReadableHwm => read::ATOM_0::SLOT,
+        StateData::ReadableChunks => read::ATOM_1::SLOT,
+        StateData::ReadableBuffered => read::ATOM_3::SLOT,
+        StateData::Pipes => read::ATOM_4::SLOT,
+        StateData::WritableHwm => write::ATOM_0::SLOT,
+        StateData::WritableLength => write::ATOM_3::SLOT,
+        StateData::WritableCorked => write::ATOM_6::SLOT,
+        StateData::WritableWriteLen => write::ATOM_8::SLOT,
+    }) as usize
+}
+
+/// The inline slot of `data` in a state on its birth shape.
+#[inline]
+fn birth_slot(obj: *const ObjectHeader, data: StateData) -> Option<usize> {
+    let index = data_slot(data);
+    // Identity is the layout's fixed word: a program that reaches no stream
+    // defines neither state descriptor, and naming one is a birth.
+    let word = if data.readable() {
+        crate::object::runtime_layouts::READABLE_STATE::WORD
+    } else {
+        crate::object::runtime_layouts::WRITABLE_STATE::WORD
+    };
+    // SAFETY: the caller validated this live ordinary state receiver.
+    (unsafe { (*obj).parent_class_id } == word).then_some(index)
 }
 
 /// `state.highWaterMark` of a `_readableState` still on its birth shape.
@@ -658,14 +721,25 @@ fn install_state_view(stream: f64, kind: usize, property: crate::runtime_state_k
     super::constructors::birth::stream_birth_field!(stream.get_nanbox_f64(), property, view);
 }
 
-/// A `_readableState` for `stream`, from the values its record holds.
-pub(super) fn new_readable_state_view(stream: f64) -> f64 {
-    new_state_view(stream, READABLE_KIND)
+/// Request birth still holds the record's inputs, rooted across view allocation.
+pub(super) fn new_readable_state_view<'scope>(
+    scope: &'scope RuntimeHandleScope,
+    stream: &RuntimeHandle<'_>,
+    hwm: f64,
+    pipes: &RuntimeHandle<'_>,
+    buffer: &RuntimeHandle<'_>,
+) -> RuntimeHandle<'scope> {
+    let view = allocate_state_view(scope, stream, READABLE_KIND);
+    fill_readable_view(&view, hwm, pipes.get_nanbox_f64(), buffer.get_nanbox_f64());
+    super::state_record::hold_readable_state(stream.get_nanbox_f64(), view.get_nanbox_f64());
+    view
 }
 
-fn new_state_view(stream: f64, kind: usize) -> f64 {
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let stream = scope.root_nanbox_f64(stream);
+fn allocate_state_view<'scope>(
+    scope: &'scope RuntimeHandleScope,
+    stream: &RuntimeHandle<'_>,
+    kind: usize,
+) -> RuntimeHandle<'scope> {
     // Materialize the shared prototype identity before the newborn escapes.
     let _proto = scope.root_nanbox_f64(state_proto(kind));
     let desc = if kind == READABLE_KIND {
@@ -684,47 +758,57 @@ fn new_state_view(stream: f64, kind: usize) -> f64 {
         )
     };
     let obj = object_ptr_from_value(view.get_nanbox_f64()).unwrap();
-    // A1_UNPROVEN: record-first: stream object layout word (kind-A/B question for S0f).
-    let meta = unsafe { crate::meta_read!(crate::meta_obj_runtime_born!(obj as *mut _)) };
-    let owner = stream.get_nanbox_u64();
-    // The existing MetaOnly visitor traces every pointer-tagged native_state.
-    unsafe {
-        crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).native_state) as *const u64);
-        (*meta).native_state = owner;
-        crate::gc::runtime_write_barrier_slot(
-            meta as usize,
-            std::ptr::addr_of_mut!((*meta).native_state) as usize,
-            owner,
-        );
+    set_state_owner(obj, stream.get_nanbox_f64());
+    view
+}
+
+fn fill_readable_view(view: &RuntimeHandle<'_>, hwm: f64, pipes: f64, buffer: f64) {
+    use crate::object::runtime_layouts::READABLE_STATE as read;
+    use crate::object::slot_value::{LayoutKey, Num, Obj, SlotValue, Untyped};
+
+    fn field<K: LayoutKey>(value: K::Value) -> (u32, u64) {
+        (K::SLOT, value.bits().to_bits())
     }
-    use crate::object::runtime_layouts::{READABLE_STATE as read, WRITABLE_STATE as write};
-    use crate::object::slot_value::{init_key, Num, Obj, Untyped};
+
+    let obj = object_ptr_from_value(view.get_nanbox_f64()).unwrap();
+    for (slot, bits) in [
+        field::<read::ATOM_0>(Num(hwm)),
+        field::<read::ATOM_1>(Obj::of(buffer)),
+        field::<read::ATOM_2>(Num(0.0)),
+        field::<read::ATOM_3>(Num(0.0)),
+        field::<read::ATOM_31>(Untyped(f64::from_bits(TAG_NULL))),
+        field::<read::ATOM_32>(Untyped(f64::from_bits(TAG_NULL))),
+        field::<read::ATOM_33>(Untyped(f64::from_bits(TAG_NULL))),
+        field::<read::ATOM_4>(Untyped(pipes)),
+        field::<read::ATOM_5>(Untyped(f64::from_bits(TAG_NULL))),
+    ] {
+        // SAFETY: the unpublished READABLE_STATE has all declared slots
+        // inline and live. No store can grow it or run a program hook.
+        unsafe { crate::object::store_object_field_slot(obj, slot as usize, bits) }
+    }
+}
+
+fn new_state_view(stream: f64, kind: usize) -> f64 {
+    use crate::object::runtime_layouts::WRITABLE_STATE as write;
+    use crate::object::slot_value::{Num, Untyped, init_key};
+    let scope = RuntimeHandleScope::new();
+    let stream = scope.root_nanbox_f64(stream);
+    let view = allocate_state_view(&scope, &stream, kind);
     if kind == READABLE_KIND {
-        let buffer = scope.root_nanbox_f64(box_pointer(crate::array::js_array_alloc(0).cast()));
-        set_hidden_value(
+        super::state_record::hold_readable_state(stream.get_nanbox_f64(), view.get_nanbox_f64());
+        // The words the constructor stored; nothing after this one can collect.
+        let buffer = super::state_record::constructor_data(
             stream.get_nanbox_f64(),
             StateData::ReadableChunks,
-            buffer.get_nanbox_f64(),
-        );
+        )
+        .unwrap_or_else(|| box_pointer(crate::array::js_array_alloc(0).cast()));
         let hwm =
             super::state_record::constructor_data(stream.get_nanbox_f64(), StateData::ReadableHwm)
                 .unwrap_or(default_hwm(false));
         let pipes =
             super::state_record::constructor_data(stream.get_nanbox_f64(), StateData::Pipes)
                 .unwrap_or(f64::from_bits(TAG_UNDEFINED));
-        let obj = object_ptr_from_value(view.get_nanbox_f64()).unwrap();
-        // SAFETY: this branch allocated the READABLE_STATE view above.
-        unsafe {
-            init_key::<read::ATOM_0>(obj, Num(hwm));
-            init_key::<read::ATOM_1>(obj, Obj::of(buffer.get_nanbox_f64()));
-            init_key::<read::ATOM_2>(obj, Num(0.0));
-            init_key::<read::ATOM_3>(obj, Num(0.0));
-            init_key::<read::ATOM_31>(obj, Untyped(f64::from_bits(TAG_NULL)));
-            init_key::<read::ATOM_32>(obj, Untyped(f64::from_bits(TAG_NULL)));
-            init_key::<read::ATOM_33>(obj, Untyped(f64::from_bits(TAG_NULL)));
-            init_key::<read::ATOM_4>(obj, Untyped(pipes));
-            init_key::<read::ATOM_5>(obj, Untyped(f64::from_bits(TAG_NULL)));
-        }
+        fill_readable_view(&view, hwm, pipes, buffer);
     } else {
         let callback =
             scope.root_raw_mut_ptr(js_closure_alloc(crate::fn_info!(state_onwrite, 1), 1));
@@ -752,6 +836,9 @@ fn new_state_view(stream: f64, kind: usize) -> f64 {
 
 extern "C" fn state_onwrite(c: *const ClosureHeader, _: crate::closure::JsThis, err: f64) -> f64 {
     let stream = js_closure_get_capture_f64(c, 0);
+    if super::steps::onwrite(stream, err) {
+        return f64::from_bits(TAG_UNDEFINED);
+    }
     let scope = crate::gc::RuntimeHandleScope::new();
     let stream = scope.root_nanbox_f64(stream);
     let err = scope.root_nanbox_f64(err);
@@ -784,9 +871,18 @@ pub(super) fn install_writable_state_view(stream: f64) {
 }
 
 /// Node sets `closeEmitted` right before `'close'` would be emitted, whether
-/// or not `emitClose` lets the event itself out.
-pub(super) fn note_close_emitted(stream: f64) {
+/// or not `emitClose` lets the event itself out. The 'close' that follows 'end'
+/// comes there before the program can react to 'end', so it is not one of a
+/// state given to the stream since.
+pub(super) fn note_close_emitted(stream: f64, after_end: bool) {
+    if after_end && !stream_destroyed(stream) {
+        if js_node_stream_has_writable_side(stream) {
+            set_hidden_value(stream, STREAM_CLOSE_EMITTED_KEY, bool_bits(true));
+        }
+        return;
+    }
     set_hidden_value(stream, STREAM_CLOSE_EMITTED_KEY, bool_bits(true));
+    super::state_record::note_side_closed(stream, STREAM_CLOSE_EMITTED_KEY);
 }
 
 #[cfg(test)]

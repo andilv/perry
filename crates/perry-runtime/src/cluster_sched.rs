@@ -21,21 +21,21 @@
 //! `SCHED_NONE` keeps the #4914 SO_REUSEPORT path (kernel-balanced) and just
 //! layers the shared-port round-trip on top.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::collections::HashMap;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::collections::VecDeque;
 #[cfg(unix)]
 use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::{Condvar, Mutex};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::time::Duration;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) mod indexed;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct Reply {
     port: i32,
     descriptor: Option<indexed::ListenerDescriptor>,
@@ -65,14 +65,40 @@ pub fn compute_key_id(host: &str, port: u16, address_type: i32) -> u32 {
     hash
 }
 
+/// What a worker asks of the primary's listener. On the wire and in the C ABI it
+/// is one number: 1 for `rr`, 2 for `ipv6_only`.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+pub struct ListenMode {
+    /// The primary owns the socket and passes the connections.
+    pub rr: bool,
+    pub ipv6_only: bool,
+}
+
+#[cfg(unix)]
+impl ListenMode {
+    pub(crate) fn from_bits(bits: i32) -> Self {
+        ListenMode {
+            rr: bits & 1 != 0,
+            ipv6_only: bits & 2 != 0,
+        }
+    }
+
+    fn bits(self) -> i32 {
+        i32::from(self.rr) | i32::from(self.ipv6_only) << 1
+    }
+}
+
 /// `reqKey` echoed in the queryServer round-trip so a worker can match a reply
 /// to the exact (possibly port-0) listen it issued. The scheduling mode is part
 /// of the key so an RR query never reuses a non-RR primary entry (which would
 /// return a port but spawn no accept thread, hanging the RR worker).
 #[cfg(unix)]
-fn req_key(host: &str, req_port: i32, address_type: i32, rr: bool) -> String {
+fn req_key(host: &str, req_port: i32, address_type: i32, mode: ListenMode) -> String {
+    let ListenMode { rr, ipv6_only } = mode;
     let mode = if rr { "rr" } else { "n" };
-    format!("{address_type}:{mode}:{host}:{req_port}")
+    let only = if ipv6_only { "only" } else { "" };
+    format!("{address_type}{only}:{mode}:{host}:{req_port}")
 }
 
 // ---------------------------------------------------------------------------
@@ -91,7 +117,7 @@ struct FdInbox {
     closed: bool,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct WorkerState {
     /// IPC correlation sequence, shared by all pending indexed requests.
     next_request: std::sync::atomic::AtomicU64,
@@ -99,24 +125,28 @@ struct WorkerState {
     /// the primary replies).
     queries: Mutex<HashMap<String, Option<Reply>>>,
     query_cv: Condvar,
+    #[cfg(unix)]
     fd_inbox: Mutex<FdInbox>,
+    #[cfg(unix)]
     fd_cv: Condvar,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl WorkerState {
     fn new() -> Self {
         Self {
             next_request: std::sync::atomic::AtomicU64::new(1),
             queries: Mutex::new(HashMap::new()),
             query_cv: Condvar::new(),
+            #[cfg(unix)]
             fd_inbox: Mutex::new(FdInbox::default()),
+            #[cfg(unix)]
             fd_cv: Condvar::new(),
         }
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn worker_state() -> &'static WorkerState {
     use std::sync::OnceLock;
     static WS: OnceLock<WorkerState> = OnceLock::new();
@@ -138,20 +168,34 @@ pub fn worker_sched_is_rr() -> bool {
 /// on timeout/failure. `rr` selects fd-passing (primary owns the socket) vs the
 /// reuseport reservation used by SCHED_NONE and the non-injectable listeners.
 #[cfg(unix)]
-pub fn worker_query_listen(host: &str, req_port: i32, address_type: i32, rr: bool) -> Option<u16> {
-    let key = req_key(host, req_port, address_type, rr);
+pub fn worker_query_listen(
+    host: &str,
+    req_port: i32,
+    address_type: i32,
+    mode: ListenMode,
+) -> Option<u16> {
+    let key = req_key(host, req_port, address_type, mode);
     let json = format!(
         "{{\"cmd\":\"NODE_CLUSTER\",\"act\":\"queryServer\",\"reqKey\":\"{}\",\"host\":\"{}\",\"port\":{},\"addressType\":{},\"rr\":{}}}",
         key.replace('\\', "\\\\").replace('"', "\\\""),
         host.replace('\\', "\\\\").replace('"', "\\\""),
         req_port,
         address_type,
-        if rr { 1 } else { 0 }
+        mode.bits()
     );
     u16::try_from(round_trip(&key, &json).ok()?.port).ok()
 }
 
+/// What `io::Error` holds when the primary is gone, and when it does not answer.
 #[cfg(unix)]
+const CHANNEL_ERRORS: (i32, i32) = (libc::EPIPE, libc::ETIMEDOUT);
+#[cfg(windows)]
+const CHANNEL_ERRORS: (i32, i32) = (
+    windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE as i32,
+    windows_sys::Win32::Networking::WinSock::WSAETIMEDOUT,
+);
+
+#[cfg(any(unix, windows))]
 fn round_trip(key: &str, message: &str) -> std::io::Result<Reply> {
     worker_state()
         .queries
@@ -160,7 +204,7 @@ fn round_trip(key: &str, message: &str) -> std::io::Result<Reply> {
         .insert(key.to_owned(), None);
     if !crate::process::ipc::process_ipc_send_raw_json(message) {
         worker_state().queries.lock().unwrap().remove(key);
-        return Err(std::io::Error::from_raw_os_error(libc::EPIPE));
+        return Err(std::io::Error::from_raw_os_error(CHANNEL_ERRORS.0));
     }
     // Absolute deadline: spurious/early wakeups must not extend the total wait
     // past the 10s cap (a per-iteration `wait_timeout(10s)` would).
@@ -174,7 +218,7 @@ fn round_trip(key: &str, message: &str) -> std::io::Result<Reply> {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
             q.remove(key);
-            return Err(std::io::Error::from_raw_os_error(libc::ETIMEDOUT));
+            return Err(std::io::Error::from_raw_os_error(CHANNEL_ERRORS.1));
         }
         q = worker_state()
             .query_cv
@@ -296,24 +340,41 @@ pub fn worker_recv_loop(
             libc::close(fd);
         }
     }
-    {
-        let mut queries = worker_state().queries.lock().unwrap();
-        for reply in queries.values_mut().filter(|reply| reply.is_none()) {
-            *reply = Some(Reply {
-                port: -libc::EPIPE,
-                descriptor: None,
-            });
-        }
-    }
-    worker_state().query_cv.notify_all();
+    fail_pending_queries();
     on_closed();
 }
 
+/// The channel closed: nobody answers the queries that still wait.
+#[cfg(any(unix, windows))]
+fn fail_pending_queries() {
+    let mut queries = worker_state().queries.lock().unwrap();
+    for reply in queries.values_mut().filter(|reply| reply.is_none()) {
+        *reply = Some(Reply {
+            port: -CHANNEL_ERRORS.0,
+            descriptor: None,
+        });
+    }
+    drop(queries);
+    worker_state().query_cv.notify_all();
+}
+
+/// Give `reply` to the caller that waits for `key`. Without one its descriptor closes here.
+#[cfg(any(unix, windows))]
+fn answer_query(key: &str, reply: Reply) {
+    let mut queries = worker_state().queries.lock().unwrap();
+    if let Some(slot) = queries.get_mut(key) {
+        *slot = Some(reply);
+        drop(queries);
+        worker_state().query_cv.notify_all();
+    }
+}
+
 /// A queryListener reply carries its request sequence and the assigned port
-/// (or negative errno). Only a successful reply carries an SCM_RIGHTS fd.
-#[cfg(unix)]
+/// (or negative errno). Only a successful reply carries an SCM_RIGHTS fd; on
+/// Windows the socket's description follows every reply.
+#[cfg(any(unix, windows))]
 const LISTENER_REPLY_TAG: u8 = 0xFD;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const LISTENER_REPLY_LEN: usize = 1 + 8 + 4 + 1;
 
 #[cfg(unix)]
@@ -345,12 +406,17 @@ fn receive_listener_reply(frame: &[u8], fds: &mut VecDeque<RawFd>) {
             indexed::ListenerDescriptor::ListeningSocket(fd)
         }
     });
-    let mut queries = worker_state().queries.lock().unwrap();
-    if let Some(slot) = queries.get_mut(&request.to_string()) {
-        *slot = Some(Reply { port, descriptor });
-        worker_state().query_cv.notify_all();
-    }
-    // A reply after the caller cancelled drops its descriptor here.
+    answer_query(&request.to_string(), Reply { port, descriptor });
+}
+
+#[cfg(any(unix, windows))]
+fn listener_reply(request: u64, result: i32, rr: bool) -> [u8; LISTENER_REPLY_LEN] {
+    let mut frame = [0; LISTENER_REPLY_LEN];
+    frame[0] = LISTENER_REPLY_TAG;
+    frame[1..9].copy_from_slice(&request.to_be_bytes());
+    frame[9..13].copy_from_slice(&result.to_be_bytes());
+    frame[13] = u8::from(rr);
+    frame
 }
 
 #[cfg(unix)]
@@ -362,11 +428,7 @@ pub(crate) fn send_listener_reply(
     rr: bool,
 ) -> bool {
     use std::io::Write;
-    let mut frame = [0; LISTENER_REPLY_LEN];
-    frame[0] = LISTENER_REPLY_TAG;
-    frame[1..9].copy_from_slice(&request.to_be_bytes());
-    frame[9..13].copy_from_slice(&result.to_be_bytes());
-    frame[13] = u8::from(rr);
+    let frame = listener_reply(request, result, rr);
     match fd {
         Some(fd) => send_rights(socket, &frame, fd, 0).is_ok(),
         None => socket.write_all(&frame).is_ok(),
@@ -416,10 +478,11 @@ fn drain_json_frames(
         match acc[pos..].iter().position(|&b| b == b'\n') {
             Some(rel) => {
                 let line = &acc[pos..pos + rel];
-                if !line.is_empty() && !try_consume_query_reply(line) {
-                    if let Ok(s) = std::str::from_utf8(line) {
-                        on_message(s.to_string());
-                    }
+                if !line.is_empty()
+                    && !try_consume_query_reply(line)
+                    && let Ok(s) = std::str::from_utf8(line)
+                {
+                    on_message(s.to_string());
                 }
                 pos += rel + 1;
             }
@@ -580,8 +643,10 @@ impl<'a> FlatV8Reader<'a> {
                     return None;
                 }
                 let units = bytes
-                    .chunks_exact(2)
-                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&pair| u16::from_le_bytes(pair))
                     .collect::<Vec<_>>();
                 String::from_utf16(&units).ok()
             }
@@ -715,13 +780,14 @@ struct PrimaryKeyInner {
     rr_index: usize,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 enum Binding {
+    #[cfg(unix)]
     Legacy(std::sync::Arc<PrimaryKey>),
     Indexed(indexed::Group),
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn primary_keys() -> &'static Mutex<HashMap<String, Binding>> {
     use std::sync::OnceLock;
     static KEYS: OnceLock<Mutex<HashMap<String, Binding>>> = OnceLock::new();
@@ -737,9 +803,10 @@ pub fn primary_handle_query(
     host: &str,
     req_port: i32,
     address_type: i32,
-    rr: bool,
+    mode: ListenMode,
 ) -> Option<u16> {
-    let key = req_key(host, req_port, address_type, rr);
+    let rr = mode.rr;
+    let key = req_key(host, req_port, address_type, mode);
     let mut map = primary_keys().lock().unwrap();
     if let Some(Binding::Legacy(existing)) = map.get(&key) {
         let mut inner = existing.inner.lock().unwrap();
@@ -759,7 +826,7 @@ pub fn primary_handle_query(
         "0.0.0.0"
     };
     let bind_port = req_port.max(0) as u16;
-    let listener = bind_primary_listener(bind_host, bind_port, address_type, rr)?;
+    let listener = bind_primary_listener(bind_host, bind_port, address_type, mode)?;
     let actual_port = listener.local_addr().ok()?.port();
     let key_id = compute_key_id(host, actual_port, address_type);
 
@@ -791,22 +858,22 @@ pub fn primary_handle_query(
 
 /// Drop a dead worker from every key's rotation so the accept loop stops
 /// targeting it. Called from the cluster `exit` path.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn primary_remove_worker(worker_handle: u64) {
     let mut map = primary_keys().lock().unwrap();
-    map.retain(|_, binding| {
-        let entry = match binding {
-            Binding::Indexed(group) => return !group.remove(worker_handle, None),
-            Binding::Legacy(entry) => entry,
-        };
-        let mut inner = entry.inner.lock().unwrap();
-        if let Some(pos) = inner.workers.iter().position(|h| *h == worker_handle) {
-            inner.workers.remove(pos);
-            if inner.rr_index >= inner.workers.len().max(1) {
-                inner.rr_index = 0;
+    map.retain(|_, binding| match binding {
+        Binding::Indexed(group) => !group.remove(worker_handle, None),
+        #[cfg(unix)]
+        Binding::Legacy(entry) => {
+            let mut inner = entry.inner.lock().unwrap();
+            if let Some(pos) = inner.workers.iter().position(|h| *h == worker_handle) {
+                inner.workers.remove(pos);
+                if inner.rr_index >= inner.workers.len().max(1) {
+                    inner.rr_index = 0;
+                }
             }
+            true
         }
-        true
     });
 }
 
@@ -815,7 +882,7 @@ fn bind_primary_listener(
     host: &str,
     port: u16,
     address_type: i32,
-    rr: bool,
+    ListenMode { rr, ipv6_only }: ListenMode,
 ) -> Option<std::net::TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     use std::net::ToSocketAddrs;
@@ -839,6 +906,9 @@ fn bind_primary_listener(
         Some(Protocol::TCP),
     )
     .ok()?;
+    if ipv6_only && sock_addr.is_ipv6() {
+        socket.set_only_v6(true).ok()?;
+    }
     socket.set_reuse_address(true).ok()?;
     if !rr {
         // Reserve the port in a way that coexists with the workers' own
@@ -1001,13 +1071,14 @@ pub extern "C" fn perry_cluster_worker_sched_is_rr() -> i32 {
 }
 
 /// queryServer round-trip → resolved port, or -1 on timeout/failure/non-unix.
+/// `mode` is a [`ListenMode`].
 #[unsafe(no_mangle)]
 pub extern "C" fn perry_cluster_worker_query_listen(
     host_ptr: *const u8,
     host_len: u32,
     port: i32,
     address_type: i32,
-    rr: i32,
+    mode: i32,
 ) -> i32 {
     #[cfg(unix)]
     {
@@ -1015,14 +1086,14 @@ pub extern "C" fn perry_cluster_worker_query_listen(
             return -1;
         }
         let host = unsafe { read_host(host_ptr, host_len) };
-        match worker_query_listen(&host, port, address_type, rr != 0) {
+        match worker_query_listen(&host, port, address_type, ListenMode::from_bits(mode)) {
             Some(p) => p as i32,
             None => -1,
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = (host_ptr, host_len, port, address_type, rr);
+        let _ = (host_ptr, host_len, port, address_type, mode);
         -1
     }
 }

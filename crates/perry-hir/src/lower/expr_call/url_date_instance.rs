@@ -10,16 +10,17 @@ use super::static_receiver::static_receiver_class;
 use super::url_search_params::build_url_search_params_method_call;
 use crate::ir::*;
 
-use super::super::{lower_expr, LoweringContext};
+use super::super::{LoweringContext, lower_expr};
 
 fn new_callee_name(ctx: &LoweringContext, new_expr: &ast::NewExpr) -> Option<String> {
+    if crate::lower::constructs_written_global(ctx, new_expr) {
+        return None;
+    }
     match new_expr.callee.as_ref() {
         ast::Expr::Ident(class_ident) => {
             let raw = class_ident.sym.as_ref();
-            Some(
-                ctx.resolve_class_alias(raw)
-                    .unwrap_or_else(|| raw.to_string()),
-            )
+            ctx.resolve_class_alias(raw)
+                .or_else(|| (!ctx.shadows_unqualified_global(raw)).then(|| raw.to_string()))
         }
         ast::Expr::Member(member)
             if matches!(member.obj.as_ref(), ast::Expr::Ident(obj) if obj.sym.as_ref() == "globalThis")
@@ -46,18 +47,16 @@ pub(super) fn try_url_date_weakref_instance(
         // doesn't fire and `.toString()` falls through to
         // Object.prototype.toString printing `"[object Object]"`.
         // Refs #575.
-        if let ast::Expr::New(new_expr) = member.obj.as_ref() {
-            if let Some(class_name) = new_callee_name(ctx, new_expr) {
-                if class_name == "URLSearchParams" {
-                    if let ast::MemberProp::Ident(method_ident) = &member.prop {
-                        let method_name = method_ident.sym.as_ref();
-                        let recv = lower_expr(ctx, &member.obj)?;
-                        match build_url_search_params_method_call(recv, method_name, args) {
-                            Ok(expr) => return Ok(Ok(expr)),
-                            Err(returned_args) => args = returned_args,
-                        }
-                    }
-                }
+        if let ast::Expr::New(new_expr) = member.obj.as_ref()
+            && let Some(class_name) = new_callee_name(ctx, new_expr)
+            && class_name == "URLSearchParams"
+            && let ast::MemberProp::Ident(method_ident) = &member.prop
+        {
+            let method_name = method_ident.sym.as_ref();
+            let recv = lower_expr(ctx, &member.obj)?;
+            match build_url_search_params_method_call(recv, method_name, args) {
+                Ok(expr) => return Ok(Ok(expr)),
+                Err(returned_args) => args = returned_args,
             }
         }
 
@@ -68,19 +67,17 @@ pub(super) fn try_url_date_weakref_instance(
         // backed by an opaque ObjectHeader). Rewrite the inner
         // `url.searchParams` access to `UrlGetSearchParams(url)` so
         // the URLSearchParams method dispatch fires.
-        if let ast::Expr::Member(inner) = member.obj.as_ref() {
-            if matches!(&inner.prop, ast::MemberProp::Ident(p) if p.sym.as_ref() == "searchParams")
-                && static_receiver_class(ctx, inner.obj.as_ref()) == Some("URL")
-            {
-                if let ast::MemberProp::Ident(method_ident) = &member.prop {
-                    let method_name = method_ident.sym.as_ref();
-                    let url_expr = lower_expr(ctx, &inner.obj)?;
-                    let recv = Expr::UrlGetSearchParams(Box::new(url_expr));
-                    match build_url_search_params_method_call(recv, method_name, args) {
-                        Ok(expr) => return Ok(Ok(expr)),
-                        Err(returned_args) => args = returned_args,
-                    }
-                }
+        if let ast::Expr::Member(inner) = member.obj.as_ref()
+            && matches!(&inner.prop, ast::MemberProp::Ident(p) if p.sym.as_ref() == "searchParams")
+            && static_receiver_class(ctx, inner.obj.as_ref()) == Some("URL")
+            && let ast::MemberProp::Ident(method_ident) = &member.prop
+        {
+            let method_name = method_ident.sym.as_ref();
+            let url_expr = lower_expr(ctx, &inner.obj)?;
+            let recv = Expr::UrlGetSearchParams(Box::new(url_expr));
+            match build_url_search_params_method_call(recv, method_name, args) {
+                Ok(expr) => return Ok(Ok(expr)),
+                Err(returned_args) => args = returned_args,
             }
         }
 
@@ -282,7 +279,7 @@ pub(super) fn try_url_date_weakref_instance(
                         let date_expr = lower_expr(ctx, &member.obj)?;
                         return Ok(Ok(Expr::DateToTimeString(Box::new(date_expr))));
                     }
-                    "toUTCString" | "toGMTString" => {
+                    "toUTCString" => {
                         let date_expr = lower_expr(ctx, &member.obj)?;
                         return Ok(Ok(Expr::DateToUTCString(Box::new(date_expr))));
                     }
@@ -434,12 +431,12 @@ pub(super) fn try_url_date_weakref_instance(
             let method_name = method_ident.sym.as_ref();
             if let ast::Expr::Ident(recv_ident) = member.obj.as_ref() {
                 let recv_name = recv_ident.sym.to_string();
-                if ctx.weakref_locals.contains(&recv_name) && method_name == "deref" {
+                if ctx.is_weakref_local(&recv_name) && method_name == "deref" {
                     return Ok(Ok(Expr::WeakRefDeref(Box::new(Expr::LocalGet(
                         ctx.lookup_local(&recv_name).unwrap_or(0),
                     )))));
                 }
-                if ctx.finreg_locals.contains(&recv_name) {
+                if ctx.is_finreg_local(&recv_name) {
                     let registry_id = ctx.lookup_local(&recv_name).unwrap_or(0);
                     match method_name {
                         "register" => {

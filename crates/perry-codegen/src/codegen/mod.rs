@@ -34,6 +34,15 @@ pub mod reach_report;
 pub(crate) mod realm_image;
 pub mod source_need;
 
+use crate::codegen::class_birth_tables::ClassMaps;
+use crate::codegen::class_key_tables::ImportedStubs;
+use crate::codegen::function::FnTables;
+use crate::codegen::method_abi_routes::MethodAbiCandidates;
+use crate::codegen::method_registry::MethodOwners;
+use crate::codegen::module_globals_emit::GlobalTraits;
+use crate::codegen::spec_abi_selection::SpecAbiTables;
+use crate::layout_desc::ModuleLayoutInputs;
+use crate::layout_desc::function_families::FamilySources;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -44,7 +53,7 @@ use perry_hir::Module as HirModule;
 use crate::module::LlModule;
 use crate::runtime_decls;
 use crate::strings::StringPool;
-use crate::types::{LlvmType, DOUBLE, I32, I64};
+use crate::types::{DOUBLE, I32, I64, LlvmType};
 
 mod class_birth_tables;
 mod class_key_tables;
@@ -53,8 +62,11 @@ mod imported_class_stubs;
 mod method_abi_routes;
 mod method_signature_tables;
 mod module_constants;
+pub use module_constants::platform_number;
 mod typed_clone_sets;
 pub(super) use compile_progress::CompileProgress;
+pub use compile_progress::{JobProgress, phase_lines, with_job_progress};
+pub(crate) use compile_progress::{note, report_job};
 
 #[cfg(test)]
 mod argument_shape_clone_tests;
@@ -77,17 +89,20 @@ mod closure_captures;
 mod closure_collect;
 mod constructor_contracts;
 mod deferred_namespace;
+pub(crate) mod direct_body;
 #[cfg(test)]
 mod fetch_userland_tests;
 #[cfg(test)]
 mod number_local_root_tests;
 #[cfg(test)]
 mod param_cell_root_order_tests;
+pub(crate) mod param_registers;
 mod shared_class_method_bodies;
 pub use constructor_contracts::{ConstructorContracts, ResolvedConstructorContracts};
 mod ctor_arity;
+pub(crate) use ctor_arity::imported_parent_ctor;
 pub use ctor_arity::{
-    context_free_ctor_abi, context_free_ctor_param_count, CtorAbi, UNRESOLVED_PARENT_FWD_ARITY,
+    CtorAbi, UNRESOLVED_PARENT_FWD_ARITY, context_free_ctor_abi, context_free_ctor_param_count,
 };
 #[cfg(test)]
 mod buffer_alias_metadata_tests;
@@ -98,6 +113,7 @@ mod declared_string_add_tests;
 mod emission_order_tests;
 mod entry;
 pub mod entry_outline;
+mod env_free;
 mod export_value_wrappers;
 pub(crate) mod facts_const_length;
 pub(crate) mod facts_int32_locals;
@@ -121,6 +137,7 @@ pub(crate) mod index_entry;
 #[cfg(test)]
 mod index_method_clone_tests;
 mod indexed_method_artifacts;
+pub(crate) mod int_arg;
 mod integer_contract;
 #[cfg(test)]
 mod literal_method_this_tests;
@@ -149,6 +166,10 @@ mod method;
 mod method_registry;
 mod method_trampolines;
 mod module_globals_emit;
+pub use module_globals_emit::thread_refused_variables;
+pub(crate) use module_globals_emit::{
+    module_bindings, module_global_runtime_type, slot_declarations,
+};
 pub(crate) mod namespace_value_getters;
 mod native_browser_entry;
 mod native_class_image;
@@ -161,12 +182,13 @@ pub(crate) mod new_target;
 mod number_exactness_tests;
 mod opts;
 mod program_facts_view;
+pub(crate) mod thread_guard;
 pub use program_facts_view::{
-    AccessorKind, DirectAbi, ElisionFacts, FactsArrRep, FactsBody, FactsClass, FactsElemRep,
-    FactsElementRead, FactsEnc, FactsField, FactsFieldReadCall, FactsIndexedOwner,
+    AccessorKind, ClassMethodCall, DirectAbi, ElisionFacts, FactsArrRep, FactsBody, FactsClass,
+    FactsElemRep, FactsElementRead, FactsEnc, FactsField, FactsFieldReadCall, FactsIndexedOwner,
     FactsNumericExpr, FactsNumericFunction, FactsRecRep, FactsRecordBirth, FactsRecordFn,
     FactsRecordLanes, FactsRecordLayout, FactsRecv, FactsRep, FactsResume, FactsSignature,
-    ProgramFactsView,
+    FactsTable, ProgramFactsView,
 };
 #[cfg(test)]
 mod ordinary_param_guard_tests;
@@ -188,9 +210,9 @@ pub(crate) mod static_private_class;
 pub(crate) mod static_prototype;
 pub(crate) mod static_shape_ids;
 pub use static_shape_ids::{
-    assign_static_shape_ids, decode_static_seed, encode_static_seed, take_module_static_seeds,
     BirthProto, BirthShape, ConstFnBirth, DefinedClassShape, ModuleBirth, ProgramClassShapeIds,
-    TypedMasks, STATIC_SEED_FORMAT,
+    STATIC_SEED_FORMAT, TypedMasks, assign_sparse_static_shape_ids, assign_static_shape_ids,
+    decode_static_seed, encode_static_seed, take_module_static_seeds,
 };
 pub(crate) use static_shape_ids::{
     compatible_final_layout_words, compatible_final_layouts, key_may_be_constfn_at,
@@ -207,7 +229,7 @@ pub(crate) fn string_pool_image_pointer(entry: &crate::strings::StringEntry) -> 
 #[cfg(test)]
 pub(crate) use string_pool::class_keys_cell_in;
 pub(crate) use string_pool::{
-    emit_image_record, image_record_symbol, image_record_symbol_of, KEY_MAX_BYTE_LEN,
+    KEY_SPELLED_MAX_BYTES, emit_image_record, image_record_symbol, image_record_symbol_of,
 };
 pub(crate) mod numeric_remainder;
 #[cfg(test)]
@@ -224,36 +246,37 @@ pub(crate) use typed_entry::{
 #[cfg(test)]
 mod unknown_func_tests;
 
+pub use closed_targets::copied_frames_named;
 pub(crate) use closure::emit_typed_capture_guard;
 pub(crate) use function::arena_threaded_function_body_name;
+pub use helpers::{TARGET_NAMES, resolve_target_triple, target_os_of};
 pub(crate) use helpers::{
     decide_codegen_units, decide_full_outline_ic, default_target_triple, full_outline_ic_enabled,
     module_callable_count, set_full_outline_ic, write_barriers_enabled,
 };
-pub use helpers::{resolve_target_triple, target_os_of, TARGET_NAMES};
 pub use opts::{
-    cjs_class_ref_key, cjs_class_ref_namespace, is_nextjs_runtime_module,
-    namespace_member_class_key, namespace_member_func_key, namespace_member_var_key, AppMetadata,
-    CompileOptions, ExportReceiver, ExportedObjectLiteralCapability, FpContractMode, ImportedClass,
-    ImportedObjectLiteral, ImportedObjectLiteralMethod, NamespaceEntry, NamespaceEntryKind,
-    ObjectLiteralMethodCandidate,
+    AppMetadata, CompileOptions, ExportReceiver, ExportedObjectLiteralCapability, FpContractMode,
+    ImportedClass, ImportedObjectLiteral, ImportedObjectLiteralMethod, NamespaceEntry,
+    NamespaceEntryKind, ObjectLiteralMethodCandidate, UnlistedField, cjs_class_ref_key,
+    cjs_class_ref_namespace, imported_append_key, is_nextjs_runtime_module,
+    namespace_member_class_key, namespace_member_func_key, namespace_member_var_key,
 };
-pub(crate) use opts::{CrossModuleCtx, ImportedCtor};
+pub(crate) use opts::{CrossModuleCtx, ImportedCtor, PerformanceClock, StdioUnlinked};
 pub(crate) use param_guard::scalar_descriptor_rep;
 pub(crate) use spec_abi::{
-    spec_abi_enabled, spec_entry_name, spec_function_name, SpecDispatch, SpecFnPlan,
+    SpecDispatch, SpecFnPlan, is_spec_entry, spec_abi_enabled, spec_entry_name, spec_function_name,
 };
 pub(crate) use typed_abi::{
-    emit_typed_arg_guard, emit_typed_arg_to_raw, emit_typed_f64_guard, emit_typed_i1_guard,
-    emit_typed_i32_plain_guard_and_raw, generic_closure_body_name, generic_function_body_name,
+    TypedParamRep, TypedReceiverMethodInfo, emit_typed_arg_guard, emit_typed_arg_to_raw,
+    emit_typed_f64_guard, emit_typed_i1_guard, emit_typed_i32_plain_guard_and_raw,
+    emit_typed_string_guard, generic_closure_body_name, generic_function_body_name,
     generic_method_body_name, nonnegative_index_fast_array_method_name,
     nonnegative_index_fast_array_params, nonnegative_index_method_name,
     typed_arg_is_guard_candidate, typed_f64_closure_name, typed_f64_function_name,
-    typed_f64_method_name, typed_f64_receiver_method_info, typed_f64_receiver_method_name,
-    typed_i1_closure_name, typed_i1_function_name, typed_i1_method_name, typed_i32_closure_name,
-    typed_i32_function_name, typed_i32_method_name, typed_param_reps_match_args,
-    typed_string_closure_name, typed_string_function_name, typed_string_method_name, TypedParamRep,
-    TypedReceiverMethodInfo,
+    typed_f64_method_name, typed_f64_receiver_method_name, typed_i1_closure_name,
+    typed_i1_function_name, typed_i1_method_name, typed_i32_closure_name, typed_i32_function_name,
+    typed_i32_method_name, typed_param_reps_match_args, typed_string_closure_name,
+    typed_string_function_name, typed_string_method_name,
 };
 
 use artifact_context::ModuleArtifactsCtx;
@@ -271,13 +294,6 @@ use helpers::{
 // module-wide pre-walk passes that consumed them moved into the
 // `boxed_locals` / `closure_collect` / `module_globals_emit` siblings, which
 // import them directly; the trunk no longer references them.
-
-pub(super) fn spec_function_length(params: &[perry_hir::Param]) -> usize {
-    params
-        .iter()
-        .take_while(|p| !p.is_rest && p.default.is_none())
-        .count()
-}
 
 pub(crate) fn static_method_registry_key(method_name: &str) -> String {
     format!("__perry_static__{}", method_name)
@@ -299,7 +315,7 @@ mod module_compile;
 pub use module_compile::{compile_module, compile_module_owned, module_birth_shapes};
 
 fn ensure_layout_plan(hir: &HirModule, opts: &mut CompileOptions) -> Result<()> {
-    if !opts.program_layout_ordinals.entries.is_empty() {
+    if crate::layout_ordinals::plan_supplied(&opts.program_layout_ordinals) {
         return Ok(());
     }
     let births = module_birth_shapes(hir, opts.clone())?;
@@ -364,6 +380,7 @@ fn lower_module(
     // VR-3a: the facts' record bindings are their fields by
     // value (`value_records`); every lowering below sees the rewritten body.
     let mut opts = opts;
+    entry::ns_populate::defer_classes(&mut opts);
     let records_hir = crate::value_records::rewrite_module(hir, &mut opts.program_facts.elision);
     let hir = records_hir.as_ref().unwrap_or(hir);
     // The driver supplies whole-program ownership in opts. Direct callers
@@ -404,6 +421,7 @@ fn lower_module(
     // afresh for every module — including the `false` case, to clear any prior
     // module's decision on this thread.
     set_full_outline_ic(decide_full_outline_ic(module_callable_count(hir)));
+    crate::verify_facts::set_run_once_functions(entry_outline::run_once_functions(hir));
     // Initial-exec TLS only in an image that is never `dlopen`ed.
     crate::expr::agent_ptr::set_output_is_executable(opts.output_type == "executable");
     // #8595: report the module-entry outlining analysis when asked. Pure
@@ -417,7 +435,7 @@ fn lower_module(
     helpers::set_js_text_section_for_target(&triple);
     // Native roots are the default lowering wherever the runtime can walk the
     // frames, and the shadow stack elsewhere. Same per-module discipline.
-    helpers::set_native_roots_for_target(&triple);
+    helpers::set_scan_target(&triple);
     // CALLLOC1: whether --debug-symbols reads .stack lines from return addresses.
     helpers::set_error_frames_for_target(&triple);
     helpers::set_debug_frames_kept(opts.debug_locations && helpers::error_frames_walked());
@@ -459,7 +477,7 @@ fn lower_module(
         llmod.add_metadata_line("!perry.no_workers = !{!0}".to_string());
     }
     llmod.set_gc_effects(std::sync::Arc::clone(&opts.gc_effects));
-    runtime_decls::declare_phase1(&mut llmod);
+    runtime_decls::install(&mut llmod);
 
     // Derive a per-module symbol prefix from the HIR module name:
     //
@@ -490,6 +508,7 @@ fn lower_module(
     // (`perry_null_guard_zero_<prefix>`) — split units export it strong on
     // ELF/COFF, exactly like the string constants above.
     llmod.add_internal_global(&llmod.null_guard_global(), crate::types::I32, "0");
+    crate::expr::ta_hold::define_empty_cell(&mut llmod, &module_prefix);
 
     // Imports are no longer a hard error — Phase F.1 supports multi-
     // module compilation. Cross-module function CALLS via ExternFuncRef
@@ -522,14 +541,14 @@ fn lower_module(
     // call-dispatch throw path, but only under `--debug-symbols` (which sets
     // `opts.debug_locations` + `opts.module_source`). Off by default — no
     // source clone, no per-call emission.
-    if opts.debug_locations {
-        if let Some(src) = opts.module_source.clone() {
-            strings.set_debug_location_ctx(Some((hir.name.clone(), src)));
-            // #5247 (CJS-wrap coordinate skew): `src` is the WRAPPED source for
-            // a CommonJS module; subtract the wrapper-prefix line count when
-            // resolving offsets so the rendered line is in original coordinates.
-            strings.set_debug_source_line_offset(opts.debug_source_line_offset);
-        }
+    if opts.debug_locations
+        && let Some(src) = opts.module_source.clone()
+    {
+        strings.set_debug_location_ctx(Some((hir.name.clone(), src)));
+        // #5247 (CJS-wrap coordinate skew): `src` is the WRAPPED source for
+        // a CommonJS module; subtract the wrapper-prefix line count when
+        // resolving offsets so the rendered line is in original coordinates.
+        strings.set_debug_source_line_offset(opts.debug_source_line_offset);
     }
 
     // Class lookup table for `Expr::New`. Indexed by class name —
@@ -572,30 +591,9 @@ fn lower_module(
         }
     }
 
-    // Enum lookup table for `Expr::EnumMember`. Each (enum_name,
-    // member_name) maps to its EnumValue, which the codegen lowers
-    // to either a numeric or string constant. Built once here.
-    let mut enum_table: HashMap<(String, String), perry_hir::EnumValue> = hir
-        .enums
-        .iter()
-        .flat_map(|e| {
-            e.members
-                .iter()
-                .map(move |m| ((e.name.clone(), m.name.clone()), m.value.clone()))
-        })
-        .collect();
-
-    // ── Phase F: merge imported cross-module definitions ──────────
-    //
-    // Imported enums: add their members to the enum_table so
-    // `Expr::EnumMember` can resolve them in this module.
-    for (enum_name, members) in &opts.imported_enums {
-        for (member_name, value) in members {
-            enum_table
-                .entry((enum_name.clone(), member_name.clone()))
-                .or_insert_with(|| value.clone());
-        }
-    }
+    // Enum lookup table for `Expr::EnumMember`, which codegen lowers to a
+    // numeric or string constant: the module's own enums and the imported.
+    let enum_table = crate::EnumTable::new(&hir.enums, std::mem::take(&mut opts.imported_enums));
 
     let imported_class_stubs::ImportedClassStubs {
         imported_class_stubs,
@@ -618,8 +616,7 @@ fn lower_module(
         std::collections::HashSet::new();
     let mut funcs_reading_dynamic_this: std::collections::HashSet<u32> =
         std::collections::HashSet::new();
-    let mut funcs_counting_arguments: std::collections::HashSet<u32> =
-        std::collections::HashSet::new();
+    let mut funcs_counting_arguments = arguments::ArgumentSlots::new();
     for f in &hir.functions {
         // Include both truly-async functions and those transformed from
         // async to generator (was_plain_async=true, is_async=false after
@@ -637,8 +634,8 @@ fn lower_module(
         if perry_hir::analysis::body_reads_dynamic_this(&f.body) {
             funcs_reading_dynamic_this.insert(f.id);
         }
-        if arguments::reads_only_argument_count(&f.params, &f.body) {
-            funcs_counting_arguments.insert(f.id);
+        if let Some(slot) = arguments::argument_slot(&f.params, &f.body) {
+            funcs_counting_arguments.insert(f.id, slot);
         }
     }
 
@@ -654,9 +651,11 @@ fn lower_module(
         &mut llmod,
         &mut strings,
         &class_ids,
-        &imported_class_stubs,
-        &imported_stub_prefixes,
-        &shadowed_parent_stubs,
+        ImportedStubs {
+            imported_class_stubs: &imported_class_stubs,
+            imported_stub_prefixes: &imported_stub_prefixes,
+            shadowed_parent_stubs: &shadowed_parent_stubs,
+        },
     );
 
     let platform_number = module_constants::platform_number(&triple);
@@ -702,23 +701,29 @@ fn lower_module(
         typed_string_functions,
         typed_i1_function_param_reps,
     } = typed_clone_sets::classify_typed_functions(hir, &mut typed_clone_rejection_records);
-    let nonnegative_index_methods: std::collections::HashMap<(String, String), Vec<u32>> = hir
-        .classes
-        .iter()
-        .flat_map(|class| {
-            class.methods.iter().filter_map(|method| {
-                let params = typed_abi::nonnegative_index_method_params(method);
-                (!params.is_empty()).then(|| ((class.name.clone(), method.name.clone()), params))
+    // The classes whose methods may get a second, specialized body.
+    let versioned_classes: &[perry_hir::Class] = if crate::linker::builds_for_speed() {
+        &hir.classes
+    } else {
+        &[]
+    };
+    let nonnegative_index_methods: std::collections::HashMap<(String, String), Vec<u32>> =
+        versioned_classes
+            .iter()
+            .flat_map(|class| {
+                class.methods.iter().filter_map(|method| {
+                    let params = typed_abi::nonnegative_index_method_params(method);
+                    (!params.is_empty())
+                        .then(|| ((class.name.clone(), method.name.clone()), params))
+                })
             })
-        })
-        .collect();
+            .collect();
     // One bounded full-body version per eligible method. The erased optional
     // annotation only nominates a candidate; the public wrapper emitted in
     // `codegen/method.rs` guards the actual argument bits before the clone can
     // consume a `Type::Void` proof. Keep the module-wide cap explicit so a
     // source file with many optional loop filters cannot grow without bound.
-    let guarded_undefined_method_candidates: Vec<_> = hir
-        .classes
+    let guarded_undefined_method_candidates: Vec<_> = versioned_classes
         .iter()
         .flat_map(|class| {
             class.methods.iter().filter_map(move |method| {
@@ -732,8 +737,7 @@ fn lower_module(
             })
         })
         .collect();
-    let guarded_falsy_field_default_candidates: Vec<_> = hir
-        .classes
+    let guarded_falsy_field_default_candidates: Vec<_> = versioned_classes
         .iter()
         .flat_map(|class| {
             class.methods.iter().filter_map(|method| {
@@ -768,7 +772,11 @@ fn lower_module(
     module_dispatch_facts.install_imported_return_shapes(imported_return_shapes);
     module_dispatch_facts.install_array_record_protocol_dead(
         crate::expr::array_iteration_facts(&opts.program_facts.elision) == 0
-            && opts.program_facts.elision.array_iterator_close_unwritten,
+            && opts
+                .program_facts
+                .elision
+                .array_iterator_close_unwritten
+                .get(),
     );
     let method_abi_routes::MethodAbiRoutes {
         typed_f64_methods,
@@ -788,9 +796,11 @@ fn lower_module(
         &class_table,
         &mut module_dispatch_facts,
         &mut typed_clone_rejection_records,
-        &nonnegative_index_methods,
-        guarded_undefined_method_candidates,
-        guarded_falsy_field_default_candidates,
+        MethodAbiCandidates {
+            nonnegative_index_methods: &nonnegative_index_methods,
+            guarded_undefined_method_candidates,
+            guarded_falsy_field_default_candidates,
+        },
     );
     let mut compiler_private_async_i32_control_locals = std::collections::HashSet::new();
     let mut compiler_private_async_i1_control_locals = std::collections::HashSet::new();
@@ -858,11 +868,13 @@ fn lower_module(
     } = class_birth_tables::build_class_birth_tables(
         hir,
         &opts,
-        &class_table,
-        &class_ids,
-        &class_keys_globals_map,
-        &class_field_counts_map,
-        &class_init_chains_map,
+        ClassMaps {
+            class_table: &class_table,
+            class_ids: &class_ids,
+            class_keys_globals_map: &class_keys_globals_map,
+            class_field_counts_map: &class_field_counts_map,
+            class_init_chains_map: &class_init_chains_map,
+        },
         &imported_class_stubs,
         &module_dispatch_facts,
         &module_prefix,
@@ -973,7 +985,9 @@ fn lower_module(
         if let Some(id) = requested.filter(|_| !collect_births) {
             crate::layout_ordinals::emit_request(&mut llmod, id);
             let word = crate::layout_ordinals::static_word(id);
-            llmod.add_raw_global(format!("@{shape_global} = constant i32 {word}, align 4"));
+            let kind = word.data_kind();
+            let value = word.field(&shape_global, 0);
+            llmod.add_raw_global(format!("@{shape_global} = {kind} i32 {value}, align 4"));
             if let Some(&(cid, packed, live)) = class_header_image_inits.get(keys) {
                 let birth = static_shape_ids::static_birth_content(keys).expect("static content");
                 let deferred = !matches!(birth.proto, BirthProto::Literal)
@@ -988,9 +1002,11 @@ fn lower_module(
                     word
                 };
                 let image = crate::typed_shape::header_image_global_name_from_keys_global(keys);
-                let header = u64::from(cid) | (u64::from(image_word) << 32);
+                // The word is the high half of the second element.
+                let kind = image_word.data_kind();
+                let header = u64::from(cid) | (u64::from(image_word.field(&image, 12)) << 32);
                 llmod.add_raw_global(format!(
-                    "@{image} = internal constant <2 x i64> <i64 {packed}, i64 {header}>, align 8"
+                    "@{image} = internal {kind} <2 x i64> <i64 {packed}, i64 {header}>, align 8"
                 ));
             }
         } else {
@@ -1037,11 +1053,11 @@ fn lower_module(
                 .insert((candidate.source_prefix.clone(), candidate.source_global_id));
         }
     }
+    let mut imported_object_slots = Vec::new();
     for (source_prefix, source_global_id) in &imported_object_producers {
-        llmod.add_external_module_state_global(
-            &format!("perry_global_{source_prefix}__{source_global_id}"),
-            DOUBLE,
-        );
+        let slot = format!("perry_global_{source_prefix}__{source_global_id}");
+        llmod.add_external_module_state_global(&slot, DOUBLE);
+        imported_object_slots.push(slot);
     }
 
     // #8772: declare the opaque ShapeId slots published by concrete classes
@@ -1067,7 +1083,7 @@ fn lower_module(
             .filter(|id| {
                 helpers::inline_arena_enabled()
                     && !funcs_reading_dynamic_this.contains(id)
-                    && !funcs_counting_arguments.contains(id)
+                    && !funcs_counting_arguments.contains_key(id)
             })
             .collect();
     let collected = closure_collect::collect_module_closures(hir);
@@ -1076,16 +1092,23 @@ fn lower_module(
         llmod.declare_function(
             "js_async_module_configure",
             crate::types::VOID,
-            &[I64, I64, I64, I64, I64, I64],
+            &[I64, I64, I64, I64, I64],
         );
         llmod.declare_function(
-            "js_async_module_visit",
+            "js_async_module_request",
             crate::types::VOID,
-            &[I64, I64, I64],
+            &[I64, I64, I32],
         );
         llmod.declare_function("js_async_module_import", DOUBLE, &[I64]);
+        llmod.declare_function("js_async_module_import_defer", DOUBLE, &[I64, DOUBLE]);
+        llmod.declare_function("js_async_module_deferred_evaluate", DOUBLE, &[I64]);
         llmod.declare_function("js_async_module_require", crate::types::VOID, &[I64]);
         llmod.declare_function("js_async_module_entry", crate::types::VOID, &[I64]);
+        llmod.declare_function(
+            "js_async_module_entry_reporting",
+            crate::types::VOID,
+            &[I64, I32],
+        );
         for prefix in opts.dynamic_import_path_to_prefix.values() {
             if !prefix.starts_with("__node_submod__") && !prefix.starts_with("__native_mod__") {
                 llmod.declare_function(&format!("{prefix}__async_record"), I64, &[]);
@@ -1111,7 +1134,7 @@ fn lower_module(
         wpfacts: opts.program_facts.elision.clone(),
         capture_type_proofs: Default::default(),
         program_layouts: Arc::clone(&opts.program_layouts),
-        receiver_families: Arc::new(crate::layout_families::receiver_candidates(
+        receiver_families: Arc::new(crate::layout_families::receiver_groups(
             hir,
             &opts.program_layouts,
         )),
@@ -1186,6 +1209,7 @@ fn lower_module(
                         has_instance_fields: ic.has_instance_fields,
                         has_rest: ic.constructor_has_rest,
                         has_synthetic_arguments: ic.constructor_has_synthetic_arguments,
+                        reads_new_target: ic.constructor_reads_new_target,
                     },
                 )
             })
@@ -1288,6 +1312,7 @@ fn lower_module(
         pshape_arg_methods,
         pshape_tower_routable,
         typed_f64_closures: std::collections::HashSet::new(),
+        env_free_closures: std::collections::HashSet::new(),
         closure_signatures: std::collections::HashMap::new(),
         typed_i32_closures: std::collections::HashSet::new(),
         typed_i1_closures: std::collections::HashSet::new(),
@@ -1308,78 +1333,36 @@ fn lower_module(
             // Issue #50: fold module-level `const X: number[][] = [[int, ...], ...]`
             // into a flat `[N x i32]` LLVM constant so `X[i][j]` / `krow[j]` can
             // load directly from `.rodata` instead of chasing the arena array
-            // header. Qualifying locals are `Let { mutable: false }`, have a
-            // rectangular int-literal 2D init, and are used only by direct
-            // element reads or read-only row aliases. Any observable row value
-            // or write keeps the normal heap representation authoritative.
+            // header. Admitted only when every use in the module is an element
+            // read with both keys proven in range (`flat_const_tables`); any
+            // other use keeps the heap array authoritative for every read.
+            let facts = |id: u32| opts.program_facts.elision.int32_ranges.get(&id).copied();
             let mut map: std::collections::HashMap<u32, crate::expr::FlatConstInfo> =
                 std::collections::HashMap::new();
-            for s in logical_entry_stmts.iter().copied() {
-                if let perry_hir::Stmt::Let {
-                    id,
-                    init: Some(init),
-                    mutable: false,
-                    ..
-                } = s
-                {
-                    if let Some((rows, cols, vals)) = crate::expr::try_flat_const_2d_int(init) {
-                        let mut safe =
-                            crate::collectors::flat_const_array_uses_are_read_only(&hir.init, *id);
-                        if safe {
-                            for f in &hir.functions {
-                                if !crate::collectors::flat_const_array_uses_are_read_only(
-                                    &f.body, *id,
-                                ) {
-                                    safe = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if safe {
-                            'outer: for c in &hir.classes {
-                                for m in &c.methods {
-                                    if !crate::collectors::flat_const_array_uses_are_read_only(
-                                        &m.body, *id,
-                                    ) {
-                                        safe = false;
-                                        break 'outer;
-                                    }
-                                }
-                                if let Some(ctor) = &c.constructor {
-                                    if !crate::collectors::flat_const_array_uses_are_read_only(
-                                        &ctor.body, *id,
-                                    ) {
-                                        safe = false;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if safe {
-                            let gname = format!("perry_flat_{}__{}", module_prefix, id);
-                            let init_str = format!(
-                                "[{}]",
-                                vals.iter()
-                                    .map(|v| format!("i32 {}", v))
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            );
-                            let ty = format!("[{} x i32]", rows * cols);
-                            llmod.add_raw_global(format!(
-                                "@{} = private unnamed_addr constant {} {}",
-                                gname, ty, init_str
-                            ));
-                            map.insert(
-                                *id,
-                                crate::expr::FlatConstInfo {
-                                    global_name: gname,
-                                    rows,
-                                    cols,
-                                },
-                            );
-                        }
-                    }
-                }
+            for table in crate::collectors::flat_const_tables(hir, &logical_entry_stmts, &facts) {
+                let gname = format!("perry_flat_{}__{}", module_prefix, table.id);
+                let init_str = format!(
+                    "[{}]",
+                    table
+                        .vals
+                        .iter()
+                        .map(|v| format!("i32 {}", v))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                let ty = format!("[{} x i32]", table.rows * table.cols);
+                llmod.add_raw_global(format!(
+                    "@{} = private unnamed_addr constant {} {}",
+                    gname, ty, init_str
+                ));
+                map.insert(
+                    table.id,
+                    crate::expr::FlatConstInfo {
+                        global_name: gname,
+                        rows: table.rows,
+                        cols: table.cols,
+                    },
+                );
             }
             map
         },
@@ -1404,7 +1387,7 @@ fn lower_module(
         // `lower_builtin_new` consults this to gate ambiguously-named
         // built-in arms (Client / Pool / Database /
         // Decimal) on the import source — `import Client from
-        // "better-sqlite3"` should not dispatch through pg's Client arm.
+        // "bun:sqlite"` should not dispatch through pg's Client arm.
         // See issue #602.
         imported_class_sources: {
             let mut map: std::collections::HashMap<String, String> =
@@ -1422,8 +1405,7 @@ fn lower_module(
             }
             map
         },
-        // Preserve the export identity of aliased constructors. The default
-        // SQLite constructor has no named export to recover from its local name.
+        // Preserve the export identity of aliased constructors.
         imported_class_original_names: {
             let mut map = HashMap::new();
             for import in &hir.imports {
@@ -1433,12 +1415,6 @@ fn lower_module(
                             if local != imported =>
                         {
                             map.insert(local.clone(), imported.clone());
-                        }
-                        perry_hir::ImportSpecifier::Default { local }
-                            if import.has_native_value_bindings()
-                                && import.source == "better-sqlite3" =>
-                        {
-                            map.insert(local.clone(), "default".to_string());
                         }
                         _ => {}
                     }
@@ -1457,7 +1433,7 @@ fn lower_module(
         lazy_path_init_modules: opts.lazy_path_init_modules.clone(),
         deferred_module_prefixes: opts.deferred_module_prefixes.clone(),
         module_init_deps: opts.module_init_deps.clone(),
-        module_deferred_init_deps: opts.module_deferred_init_deps.clone(),
+        module_requests: opts.module_requests.clone(),
         module_deferred_readiness: opts.module_deferred_readiness.clone(),
         program_has_tla: opts.program_has_tla,
         program_may_register_loader_hooks: opts.program_may_register_loader_hooks,
@@ -1465,38 +1441,62 @@ fn lower_module(
         process_stdio_unlinked: opts.process_stdio_unlinked,
         module_graph_has_tla: opts.module_graph_has_tla,
         is_dynamic_import_target: opts.is_dynamic_import_target,
+        is_import_call_target: opts.is_import_call_target,
         namespace_adopts_cjs_exports: opts.namespace_adopts_cjs_exports,
     };
 
+    if thread_guard::enabled(thread_agents, &triple) {
+        let executable =
+            crate::expr::agent_ptr::program_tls_is_local_exec(&triple, &opts.output_type);
+        thread_guard::install(&mut llmod, executable);
+        for slot in &imported_object_slots {
+            let what = "a file-level variable of an imported module";
+            llmod.guard_slot(slot, what, thread_guard::ReadGuard::Heap);
+        }
+        let namespaces = cross_module.dynamic_import_path_to_prefix.values();
+        let namespaces = namespaces.chain(cross_module.namespace_source_prefixes.values());
+        deferred_namespace::guard_slots(&mut llmod, &module_prefix, namespaces);
+    }
+    cross_module.string_accumulator_locals = crate::collectors::string_accumulator_locals(hir);
     let module_globals_emit::ModuleGlobals {
         module_globals,
         module_global_types,
         module_global_proven_types,
         static_field_globals,
         module_global_transfers,
+        thread_readable_globals,
     } = module_globals_emit::emit_module_globals(
         &mut llmod,
         hir,
         &opts.imported_classes,
+        &class_ids,
         &cross_module.compile_time_constants,
         &module_prefix,
-        &cjs_property_exports,
-        global_transfer::enabled(thread_agents, opts.program_has_worker),
-        cteval::session_active() && !opts.is_entry_module && !opts.program_has_worker,
+        GlobalTraits {
+            cjs_property_exports: &cjs_property_exports,
+            string_appends: &cross_module.string_accumulator_locals,
+            thread_transfer: global_transfer::enabled(thread_agents, opts.program_has_worker),
+            cteval_weak: cteval::session_active()
+                && !opts.is_entry_module
+                && !opts.program_has_worker,
+        },
     );
     cross_module.module_global_proven_types = module_global_proven_types;
     cross_module.module_global_transfers = module_global_transfers;
+    strings.thread_readable = thread_readable_globals;
 
     // Method registry + cross-module method/getter/setter/ctor/static
     // extern declares. See `method_registry::build_method_names`.
     let mut method_names = method_registry::build_method_names(
         &mut llmod,
         hir,
-        &opts.imported_classes,
-        &class_table,
-        &class_ids,
-        &imported_class_prefix,
-        &imported_class_source_name,
+        MethodOwners {
+            imported_classes: &opts.imported_classes,
+            class_table: &class_table,
+            class_ids: &class_ids,
+            imported_class_prefix: &imported_class_prefix,
+            imported_class_source_name: &imported_class_source_name,
+        },
         &module_prefix,
     );
     inherited_accessors::register(
@@ -1525,6 +1525,18 @@ fn lower_module(
         func_signatures,
         func_synthetic_arguments,
     } = func_registry::build_func_registry(hir, &module_prefix);
+    // Function bindings initialized at link time (16.2.1.7.3.1): their value
+    // is stored by the literal preparation every module runs before the first
+    // module body, not by their declaration statement.
+    strings.link_function_bindings = hir
+        .link_time_function_bindings_in(entry_outline::logical_entry_stmts(hir))
+        .into_iter()
+        .filter_map(|(local, func)| {
+            let global = module_globals.get(&local)?.clone();
+            let wrapper = format!("__perry_wrap_{}", func_names.get(&func)?);
+            Some((local, (func, global, wrapper)))
+        })
+        .collect();
     // Every body's kind bits before the first body compiles: a closure's
     // birth sizes its own slots from them (`body_kinds`).
     body_kinds::note_body_kinds(&llmod, hir, &module_prefix, &func_names, &closures);
@@ -1557,7 +1569,37 @@ fn lower_module(
         );
         cross_module.scope_map.admit_int_cells(cells);
     }
-    cross_module.string_accumulator_locals = crate::collectors::string_accumulator_locals(hir);
+    crate::layout_desc::function_families::collect(
+        hir,
+        &cross_module.wpfacts.constructed,
+        FamilySources {
+            func_names: &func_names,
+            prefix_name: &module_prefix,
+            globals: &module_globals,
+            closures: &closures,
+            boxed: &module_boxed_vars,
+            scopes: &cross_module.scope_map,
+        },
+        permanent_image && crate::target_layout::inline_births_admitted(&triple),
+    );
+    // The births pre-pass ends here: the analyses below serve the bodies, and
+    // the layouts read none of them.
+    if collect_births {
+        crate::layout_desc::emit_module_layouts(
+            &mut llmod,
+            &mut strings,
+            hir,
+            &module_prefix,
+            ModuleLayoutInputs {
+                permanent_image,
+                layouts: &opts.program_layouts,
+                is_entry_module: opts.is_entry_module,
+                namespace: &opts.namespace_entries,
+                adopts_cjs_exports: cross_module.namespace_adopts_cjs_exports,
+            },
+        );
+        return Ok(None);
+    }
     cross_module.contents_stable_bindings = crate::collectors::contents_stable_bindings(hir);
     cross_module.option_stable_bindings = crate::collectors::option_stable_bindings(hir);
     cross_module.loop_pushed_arrays = crate::collectors::loop_pushed_arrays(hir);
@@ -1644,30 +1686,6 @@ fn lower_module(
     // inside an arrow callback. Lazy emission tracks declares at the
     // actual emission point so any path the lowering reaches is covered.
 
-    crate::layout_desc::function_families::collect(
-        hir,
-        &module_prefix,
-        &module_globals,
-        &closures,
-        &module_boxed_vars,
-        &cross_module.scope_map,
-        crate::layout_desc::layouts_enabled(permanent_image, &triple)
-            && crate::target_layout::inline_births_admitted(&triple),
-    );
-    if collect_births {
-        crate::layout_desc::emit_module_layouts(
-            &mut llmod,
-            &mut strings,
-            hir,
-            &module_prefix,
-            permanent_image,
-            &opts.program_layouts,
-            opts.is_entry_module,
-            &opts.namespace_entries,
-            cross_module.namespace_adopts_cjs_exports,
-        );
-        return Ok(None);
-    }
     // Step 5C: a method site whose static lane names one of these bodies
     // calls it directly, so it needs each body's exact parameter count.
     static_constfn::set_module_body_arities(&module_prefix, &collected.closure_arities);
@@ -1734,6 +1752,9 @@ fn lower_module(
         &cross_module.scope_map,
     );
 
+    cross_module.env_free_closures =
+        env_free::env_free_closures(&closures, &module_globals, &cross_module.scope_map);
+
     // ---- Representation-selection Phase 2: specialized-ABI plan selection.
     // Runs AFTER the typed_abi clone sets so mutual exclusion is decidable;
     // the entries themselves are emitted below in the pre-public loop.
@@ -1746,11 +1767,13 @@ fn lower_module(
             &mut llmod,
             &mut typed_clone_rejection_records,
             &module_prefix,
-            &class_table,
-            &class_ids,
-            &func_names,
-            &func_synthetic_arguments,
-            &triple,
+            SpecAbiTables {
+                class_table: &class_table,
+                class_ids: &class_ids,
+                func_names: &func_names,
+                func_synthetic_arguments: &func_synthetic_arguments,
+                triple: &triple,
+            },
         );
     }
 
@@ -1824,24 +1847,25 @@ fn lower_module(
         compile_function(
             &mut llmod,
             f,
-            &func_names,
-            &mut strings,
-            &class_table,
-            &method_names,
-            &module_globals,
-            &module_global_types,
-            &opts.import_function_prefixes,
-            &enum_table,
-            &static_field_globals,
-            &class_ids,
-            &func_signatures,
-            &func_synthetic_arguments,
-            &module_boxed_vars,
-            &collected.closure_rest_params,
-            &cross_module,
+            FnTables {
+                func_names: &func_names,
+                strings: &mut strings,
+                classes: &class_table,
+                methods: &method_names,
+                module_globals: &module_globals,
+                module_global_types: &module_global_types,
+                import_function_prefixes: &opts.import_function_prefixes,
+                enums: &enum_table,
+                static_field_globals: &static_field_globals,
+                class_ids: &class_ids,
+                func_signatures: &func_signatures,
+                func_synthetic_arguments: &func_synthetic_arguments,
+                module_boxed_vars: &module_boxed_vars,
+                closure_rest_params: &collected.closure_rest_params,
+                cross_module: &cross_module,
+            },
             None,
             Some(&plan),
-            None,
         )
         .with_context(|| format!("lowering specialized entry for function '{}'", f.name))?;
         llmod.reclaim_completed_functions_since(&mut reclaimed_functions)?;
@@ -1876,23 +1900,24 @@ fn lower_module(
             compile_function(
                 llmod,
                 f,
-                &func_names,
-                strings,
-                &class_table,
-                &method_names,
-                &module_globals,
-                &module_global_types,
-                &opts.import_function_prefixes,
-                &enum_table,
-                &static_field_globals,
-                &class_ids,
-                &func_signatures,
-                &func_synthetic_arguments,
-                &module_boxed_vars,
-                &collected.closure_rest_params,
-                &cross_module,
+                FnTables {
+                    func_names: &func_names,
+                    strings,
+                    classes: &class_table,
+                    methods: &method_names,
+                    module_globals: &module_globals,
+                    module_global_types: &module_global_types,
+                    import_function_prefixes: &opts.import_function_prefixes,
+                    enums: &enum_table,
+                    static_field_globals: &static_field_globals,
+                    class_ids: &class_ids,
+                    func_signatures: &func_signatures,
+                    func_synthetic_arguments: &func_synthetic_arguments,
+                    module_boxed_vars: &module_boxed_vars,
+                    closure_rest_params: &collected.closure_rest_params,
+                    cross_module: &cross_module,
+                },
                 typed_public_trampoline,
-                None,
                 None,
             )
             .with_context(|| format!("lowering function '{}'", f.name))?;
@@ -1902,6 +1927,7 @@ fn lower_module(
             if done == hir.functions.len() || done % function_bodies_progress_step == 0 {
                 progress.items(
                     "top-level function bodies",
+                    0.2..0.65,
                     done,
                     hir.functions.len(),
                     function_bodies_started,
@@ -1909,57 +1935,7 @@ fn lower_module(
             }
         },
     )?;
-    llmod.report_native_rep_retention(progress.enabled(), &hir.name);
-
-    // A native module phase must not be represented by an empty HIR function:
-    // the inliner would erase its call before the backend emits the real work.
-    if hir.async_init_function.is_some() {
-        let id = entry_outline::max_func_id(hir) + 1;
-        // The completion phase stands at the module construct, like the
-        // resumable body it finishes.
-        let finish = perry_hir::Function {
-            byte_offset: hir.byte_offset,
-            id,
-            name: "async module completion".into(),
-            type_params: Vec::new(),
-            params: Vec::new(),
-            return_type: perry_hir::types::Type::Any,
-            body: Vec::new(),
-            is_async: false,
-            is_generator: false,
-            is_strict: hir.init_is_strict,
-            is_exported: false,
-            captures: Vec::new(),
-            decorators: Vec::new(),
-            was_plain_async: false,
-            was_unrolled: false,
-            construct_only: false,
-        };
-        let mut finish_names = func_names.clone();
-        finish_names.insert(id, format!("{module_prefix}__async_finish"));
-        compile_function(
-            &mut llmod,
-            &finish,
-            &finish_names,
-            &mut strings,
-            &class_table,
-            &method_names,
-            &module_globals,
-            &module_global_types,
-            &opts.import_function_prefixes,
-            &enum_table,
-            &static_field_globals,
-            &class_ids,
-            &func_signatures,
-            &func_synthetic_arguments,
-            &module_boxed_vars,
-            &collected.closure_rest_params,
-            &cross_module,
-            None,
-            None,
-            Some(hir),
-        )?;
-    }
+    llmod.report_native_rep_retention(progress.detailed(), &hir.name);
 
     // Closes #460: emit forwarding wrappers for `export { local as exported }`
     // renames where the exported name differs from the function's local HIR
@@ -1979,7 +1955,7 @@ fn lower_module(
             };
             // Publish the exported spelling through the same constructor used
             // by importers. The function registry owns the local body symbol.
-            let alias_sym = crate::symbol_names::function(&module_prefix, &exported_name);
+            let alias_sym = crate::symbol_names::function(&module_prefix, exported_name);
             let target_sym = match func_names.get(func_id) {
                 Some(s) => s.clone(),
                 None => continue,
@@ -2135,6 +2111,9 @@ fn lower_module(
 
     reclaimed_functions = llmod.function_count();
 
+    if llmod.has_thread_guards() {
+        thread_guard::emit_walker(&mut llmod, &module_prefix);
+    }
     // The graph's first prefix owns its only preparation callback. All launch
     // sites reference that symbol, including launches in other modules. With
     // no graph, only a local launcher emits a local-only callback. Neither path
@@ -2172,6 +2151,9 @@ fn lower_module(
             blk.call_void(&format!("__perry_prepare_agent_strings_{}", prefix), &[]);
         }
         blk.ret_void();
+        if llmod.has_thread_guards() {
+            thread_guard::emit_program_walker(&mut llmod, &module_prefix, &prefixes);
+        }
     }
 
     // One `JsFunctionInfo` per body a function object runs (`crate::fn_info`),
@@ -2221,6 +2203,7 @@ fn lower_module(
     llmod.reclaim_completed_functions_since(&mut reclaimed_functions)?;
     llmod.prune_private_capabilities(&accessor_bodies);
     llmod.emit_fn_infos(constfn_body_metadata);
+    crate::layout_ordinals::word_cells::finish_module(&mut llmod, &module_prefix);
 
     // Emit the buffer alias-scope metadata once per module, covering every
     // scope id allocated across compile_function / compile_closure /
@@ -2270,7 +2253,7 @@ fn lower_module(
 }
 
 mod emit_lowered;
-use emit_lowered::{emit_lowered_module, EmissionOptions, LoweredModule};
+use emit_lowered::{EmissionOptions, LoweredModule, emit_lowered_module};
 
 #[cfg(test)]
 mod memory_ownership_tests;

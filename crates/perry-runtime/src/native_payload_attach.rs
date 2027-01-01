@@ -6,7 +6,7 @@ use super::*;
 /// half of the pattern: a source-compiled subclass keeps its own class id and
 /// prototype, while its payload slot owns the same typed cell as a direct
 /// instance.
-pub fn attach_to_object<T: 'static>(
+pub fn attach_to_object<T: Payload>(
     value: f64,
     family: &'static NativePayloadFamily,
     payload: T,
@@ -26,7 +26,7 @@ pub fn attach_stream_to_object<T: StreamPayload>(
     attach_to_object_with(value, family, payload, hooked_vtable::<T>(), external_bytes)
 }
 
-pub(super) fn attach_to_object_with<T: 'static>(
+pub(super) fn attach_to_object_with<T: Payload>(
     value: f64,
     family: &'static NativePayloadFamily,
     payload: T,
@@ -46,7 +46,7 @@ pub(super) fn attach_to_object_with<T: 'static>(
     true
 }
 
-pub(super) fn attach_rooted<T: 'static>(
+pub(super) fn attach_rooted<T: Payload>(
     obj: &crate::gc::RuntimeHandle<'_>,
     family: &'static NativePayloadFamily,
     payload: Option<T>,
@@ -134,7 +134,7 @@ impl RootedPayloadCell<'_> {
 
 /// [`new_external_cell`] for an in-tree family's Rust payload (`None`: a
 /// closed cell, whose first attach establishes `T`).
-pub(super) fn new_cell<T: 'static>(
+pub(super) fn new_cell<T: Payload>(
     family: &'static NativePayloadFamily,
     payload: Option<T>,
     vtable: &'static PayloadVTable,
@@ -227,13 +227,11 @@ fn link_cell_with_callbacks(
     if links_owner {
         obj.with_mut_ptr::<ObjectHeader, _>(|obj| unsafe {
             let owner = crate::value::js_nanbox_pointer(obj as i64).to_bits();
-            crate::gc::satb_pre_store(std::ptr::addr_of!((*cell).owner) as *const u64);
+            crate::gc::satb_pre_store(std::ptr::addr_of!((*cell).owner));
             // GC_STORE_AUDIT(BARRIERED): malloc cell -> nursery owner.
             (*cell).owner = owner;
-            if owner_callbacks {
-                if let Some(state) = raw_js_state(obj) {
-                    store_callbacks(cell, raw_field(state, b"callbacks"));
-                }
+            if owner_callbacks && let Some(state) = raw_js_state(obj) {
+                store_callbacks(cell, raw_field(state, b"callbacks"));
             }
             #[cfg(test)]
             if callback_sabotage("barrier") {

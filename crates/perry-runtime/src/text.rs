@@ -19,8 +19,8 @@
 use std::sync::Mutex;
 
 use crate::buffer::BufferHeader;
-use crate::object::{js_object_alloc, js_object_set_field_by_name, ObjectHeader};
-use crate::string::{js_string_from_bytes, StringHeader};
+use crate::object::{ObjectHeader, js_object_alloc, js_object_set_field_by_name};
+use crate::string::{StringHeader, js_string_from_bytes};
 
 // WHATWG single-byte index tables + `resolve_single_byte()`, generated in
 // build.rs from encoding_rs (only the `[u16; 128]` arrays ship in the binary).
@@ -123,6 +123,10 @@ fn intern_encoding(encoding: DecoderEncoding, label: &'static str) -> u64 {
 }
 
 fn encoding_at(index: u64) -> (DecoderEncoding, &'static str) {
+    // The table is born with this row, and nearly every decoder names it.
+    if index == 0 {
+        return (DecoderEncoding::Utf8, "utf-8");
+    }
     ENCODINGS
         .lock()
         .unwrap()
@@ -347,20 +351,22 @@ pub extern "C" fn js_text_decoder_new(label: f64, fatal: f64, ignore_bom: f64) -
     if label_jsval.is_undefined() {
         return register_decoder(DecoderEncoding::Utf8, "utf-8", fatal, ignore_bom);
     }
-    let label_str = if crate::string::asymmetric_key_meta(label).is_some() {
-        "[object KeyObject]".to_string()
-    } else {
-        let ptr = crate::value::js_jsvalue_to_string(label) as *const StringHeader;
-        text_string_header_to_string(ptr)
-    };
+    let ptr = crate::value::js_jsvalue_to_string(label) as *const StringHeader;
+    let label_str = text_string_header_to_string(ptr);
 
     let (encoding, canonical) = match resolve_decoder_label(&label_str) {
         Some(pair) => pair,
         None => {
-            let message = format!("The \"{label_str}\" encoding is not supported");
+            // The label's own bytes: `label_str` has lost a lone surrogate.
+            let mut message = b"The \"".to_vec();
+            let label = f64::from_bits(crate::JSValue::string_ptr(ptr.cast_mut()).bits());
+            crate::string::with_string_value_bytes(label, |label| message.extend_from_slice(label));
+            message.extend_from_slice(b"\" encoding is not supported");
             // WHATWG (and Node) throw a RangeError for an unknown label, not a
             // TypeError — `RangeError [ERR_ENCODING_NOT_SUPPORTED]`.
-            crate::fs::validate::throw_range_error_named(&message, "ERR_ENCODING_NOT_SUPPORTED");
+            let message = js_string_from_bytes(message.as_ptr(), message.len() as u32);
+            crate::node_submodules::register_error_code_pub(message, "ERR_ENCODING_NOT_SUPPORTED");
+            crate::exception::throw_core(crate::error::CoreError::range_error(message))
         }
     };
 
@@ -439,28 +445,21 @@ pub extern "C" fn js_text_encoder_encode_llvm(value: f64) -> i64 {
     // allocation relocates the string and the copy reads retired from-space —
     // the same stale-`memmove` fault as `js_buffer_from_string`.
     let _no_move = crate::gc::GcSuppressScope::new();
-    let (data_ptr, len) = unsafe {
+    let bytes = unsafe {
         let l = (*str_ptr).byte_len as usize;
         let d = (str_ptr as *const u8).add(std::mem::size_of::<StringHeader>());
-        (d, l)
+        crate::string::wire_payload(str_ptr, std::slice::from_raw_parts(d, l))
     };
 
     crate::value::JSValue::from_bits(
-        crate::buffer::bytes::from_slice(crate::buffer::bytes::Brand::Uint8Array, unsafe {
-            std::slice::from_raw_parts(data_ptr, len)
-        })
-        .to_bits(),
+        crate::buffer::bytes::from_slice(crate::buffer::bytes::Brand::Uint8Array, &bytes).to_bits(),
     )
     .as_pointer::<BufferHeader>() as i64
 }
 
 fn text_value_pointer_addr(value: f64) -> usize {
     let ptr = crate::value::js_nanbox_get_pointer(value);
-    if ptr <= 0 {
-        0
-    } else {
-        ptr as usize
-    }
+    if ptr <= 0 { 0 } else { ptr as usize }
 }
 
 fn text_string_header_to_string(ptr: *const StringHeader) -> String {
@@ -614,10 +613,11 @@ pub extern "C" fn js_text_encoder_encode_into_llvm(source: f64, dest: f64) -> i6
         let src_len = (*str_ptr).byte_len as usize;
         let src_data = (str_ptr as *const u8).add(std::mem::size_of::<StringHeader>());
         let src = std::slice::from_raw_parts(src_data, src_len);
+        let src = crate::string::wire_payload(str_ptr, src);
         let Ok(bytes) = crate::buffer::bytes::bytes_mut(dest, scope) else {
             return (0, 0);
         };
-        let (read, written) = text_encoder_prefix_len(src, bytes.len());
+        let (read, written) = text_encoder_prefix_len(&src, bytes.len());
         bytes[..written].copy_from_slice(&src[..written]);
         (read, written)
     });
@@ -796,6 +796,41 @@ pub extern "C" fn js_text_decoder_decode_llvm(handle: f64, value: f64) -> i64 {
     text_decoder_decode(handle, value, false)
 }
 
+/// `decoder.decode(recv.subarray(begin, end))` at a site that names both
+/// calls: a short range is decoded without making the view nobody else sees.
+/// `argc` is the number of arguments `subarray` has at the site.
+///
+/// # Safety
+/// `handle`, `recv`, `begin` and `end` are NaN-boxed values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn js_text_decoder_decode_subarray(
+    handle: f64,
+    recv: f64,
+    begin: f64,
+    end: f64,
+    argc: i32,
+) -> i64 {
+    let mut copy = [0u8; SHORT_INPUT];
+    let bytes = crate::object::typed_array_chain::subarray_call_bytes(recv, begin, end, argc);
+    if let Some((data, len)) = bytes
+        && let Some(copy) = copy.get_mut(..len)
+    {
+        std::ptr::copy_nonoverlapping(data, copy.as_mut_ptr(), len);
+        let state = decoder_state_of(handle);
+        let word = text_native_state(handle, TEXT_DECODER_CLASS_ID).unwrap_or(0);
+        let decoded = decode_with_state(&state, word, copy, false);
+        return finish_decode(handle, &state, word, decoded);
+    }
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let handle = scope.root_nanbox_f64(handle);
+    let view =
+        crate::object::typed_array_chain::js_typed_array_subarray_call(recv, begin, end, argc);
+    text_decoder_decode(handle.get_nanbox_f64(), view, false)
+}
+
+/// Input up to this many bytes is decoded from a copy on the stack.
+const SHORT_INPUT: usize = 128;
+
 /// `decoder.decode(input, { stream })`: the shared body of both entry points.
 fn text_decoder_decode(handle: f64, value: f64, stream: bool) -> i64 {
     // Pull the decoder state (encoding / fatal). Unknown handle → utf-8,
@@ -810,7 +845,7 @@ fn text_decoder_decode(handle: f64, value: f64, stream: bool) -> i64 {
     //   - ArrayBuffer / SharedArrayBuffer / DataView / TypedArray view →
     //     decode exactly the bytes in the relevant view range.
     let jsval = crate::value::JSValue::from_bits(value.to_bits());
-    let (decoded, next) = if jsval.is_undefined() {
+    let decoded = if jsval.is_undefined() {
         decode_with_state(&state, word, &[], stream)
     } else {
         let bits = value.to_bits();
@@ -831,28 +866,50 @@ fn text_decoder_decode(handle: f64, value: f64, stream: bool) -> i64 {
         }
 
         let value = crate::value::js_nanbox_pointer(ptr_usize as i64);
-        match crate::buffer::bytes::pin(value) {
-            Ok(pin) => decode_with_state(
-                &state,
-                word,
-                unsafe { std::slice::from_raw_parts(pin.as_ptr(), pin.len()) },
-                stream,
-            ),
-            Err(
-                crate::buffer::bytes::NotBytes::UnstableForeign
-                | crate::buffer::bytes::NotBytes::Frozen,
-            ) => {
-                // Foreign engines have no retain protocol. Copy in a borrow scope
-                // before decoding can allocate the returned JavaScript string.
-                let input = crate::buffer::bytes::no_gc(|scope| {
-                    crate::buffer::bytes::bytes(value, scope).map(<[u8]>::to_vec)
-                })
-                .unwrap_or_else(|_| throw_invalid_decode_input());
-                decode_with_state(&state, word, &input, stream)
+        // Short input is copied out: that is cheaper than pinning its owner
+        // for the birth of the string.
+        let mut copy = [0u8; SHORT_INPUT];
+        let short = crate::buffer::bytes::no_gc(|scope| {
+            let input = crate::buffer::bytes::bytes(value, scope).ok()?;
+            copy.get_mut(..input.len())?.copy_from_slice(input);
+            Some(input.len())
+        });
+        if let Some(len) = short {
+            decode_with_state(&state, word, &copy[..len], stream)
+        } else {
+            match crate::buffer::bytes::pin(value) {
+                Ok(pin) => decode_with_state(
+                    &state,
+                    word,
+                    unsafe { std::slice::from_raw_parts(pin.as_ptr(), pin.len()) },
+                    stream,
+                ),
+                Err(
+                    crate::buffer::bytes::NotBytes::UnstableForeign
+                    | crate::buffer::bytes::NotBytes::Frozen,
+                ) => {
+                    // Foreign engines have no retain protocol. Copy in a borrow scope
+                    // before decoding can allocate the returned JavaScript string.
+                    let input = crate::buffer::bytes::no_gc(|scope| {
+                        crate::buffer::bytes::bytes(value, scope).map(<[u8]>::to_vec)
+                    })
+                    .unwrap_or_else(|_| throw_invalid_decode_input());
+                    decode_with_state(&state, word, &input, stream)
+                }
+                Err(_) => throw_invalid_decode_input(),
             }
-            Err(_) => throw_invalid_decode_input(),
         }
     };
+    finish_decode(handle, &state, word, decoded)
+}
+
+/// Keeps what the decoder has to remember, and returns the string or throws.
+fn finish_decode(
+    handle: f64,
+    state: &DecoderState,
+    word: u64,
+    (decoded, next): (Result<i64, DecodeFailure>, u64),
+) -> i64 {
     if next != word {
         store_decoder_word(handle, next);
     }
@@ -897,14 +954,19 @@ fn decode_bytes(
 ) -> Result<i64, DecodeFailure> {
     let decoded = match encoding {
         DecoderEncoding::Utf8 => {
-            if fatal {
-                let s = std::str::from_utf8(bytes).map_err(|_| DecodeFailure::Malformed)?;
-                decoded_string(s)?
+            if fatal && !bytes.is_ascii() {
+                match crate::string::js_string_from_utf8_if_valid(
+                    bytes,
+                    crate::string::MAX_STRING_LENGTH,
+                ) {
+                    Some(Ok(s)) => s as i64,
+                    Some(Err(())) => return Err(DecodeFailure::TooLong),
+                    None => return Err(DecodeFailure::Malformed),
+                }
             } else {
                 // Lossy decode: invalid sequences become U+FFFD, exactly
                 // like Node's non-fatal TextDecoder.
-                let s = String::from_utf8_lossy(bytes);
-                decoded_string(&s)?
+                crate::buffer::try_utf8_string(bytes).map_err(|_| DecodeFailure::TooLong)? as i64
             }
         }
         DecoderEncoding::SingleByte(table) => {
@@ -931,9 +993,9 @@ fn decode_bytes(
                 DecoderEncoding::Utf16Be => u16::from_be_bytes,
                 _ => u16::from_le_bytes,
             };
-            let pairs = bytes.chunks_exact(2);
-            let odd_byte = !pairs.remainder().is_empty();
-            let mut units: Vec<u16> = pairs.map(|p| to_unit([p[0], p[1]])).collect();
+            let (pairs, rest) = bytes.as_chunks::<2>();
+            let odd_byte = !rest.is_empty();
+            let mut units: Vec<u16> = pairs.iter().map(|&pair| to_unit(pair)).collect();
             let s = match String::from_utf16(&units) {
                 Ok(s) if !odd_byte => s,
                 _ if fatal => return Err(DecodeFailure::Malformed),
@@ -969,6 +1031,15 @@ static KEEP_TEXT_DECODER_NEW: extern "C" fn(f64, f64, f64) -> i64 = js_text_deco
 static KEEP_TEXT_DECODER_DECODE: extern "C" fn(f64, f64) -> i64 = js_text_decoder_decode_llvm;
 #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)]
+static KEEP_TEXT_DECODER_DECODE_SUBARRAY: unsafe extern "C-unwind" fn(
+    f64,
+    f64,
+    f64,
+    f64,
+    i32,
+) -> i64 = js_text_decoder_decode_subarray;
+#[cfg(feature = "keepalive-anchors")]
+#[used(compiler)]
 static KEEP_TEXT_DECODER_ENCODING: extern "C" fn(f64) -> *mut StringHeader =
     js_text_decoder_encoding;
 #[cfg(feature = "keepalive-anchors")]
@@ -977,13 +1048,6 @@ static KEEP_TEXT_DECODER_FATAL: extern "C" fn(f64) -> f64 = js_text_decoder_fata
 #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)]
 static KEEP_TEXT_DECODER_IGNORE_BOM: extern "C" fn(f64) -> f64 = js_text_decoder_ignore_bom;
-
-/// TextDecoder / TextEncoder registry-handle property surface for VALUE
-/// reads (`K.decode.bind(K)` — the shape a minified SDK's cached decodeText
-/// helper takes; pre-fix the read returned undefined and `.bind` threw
-/// "Bind must be called on a function"). Methods reify as bound methods —
-/// the dynamic-call arm in `native_call_method.rs` executes them on call —
-/// and accessors return their values directly.
 // ---------------------------------------------------------------------------
 // Prototype thunks.
 //
@@ -994,7 +1058,6 @@ static KEEP_TEXT_DECODER_IGNORE_BOM: extern "C" fn(f64) -> f64 = js_text_decoder
 // `TextDecoder.prototype.decode.call({})` throws a TypeError exactly as node
 // does, instead of silently decoding as utf-8.
 // ---------------------------------------------------------------------------
-
 fn require_text_brand(value: f64, class_id: u32, message: &[u8]) {
     if text_native_state(value, class_id).is_none() {
         throw_type_error(message);

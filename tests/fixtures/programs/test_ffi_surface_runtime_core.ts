@@ -99,7 +99,6 @@ crates/perry-runtime/src/child_process.rs:
   - js_child_process_spawn_detached
   - js_child_process_spawn_sync
 crates/perry-runtime/src/closure.rs:
-  - js_argon2_hash_options
   - js_await_js_promise
   - js_closure_call10
   - js_closure_call11
@@ -121,9 +120,6 @@ crates/perry-runtime/src/closure.rs:
   - js_lodash_upper_first
   - js_new_from_handle
   - js_ratelimit_create
-  - js_sharp_negate
-  - js_sharp_quality
-  - js_sharp_to_format
 crates/perry-runtime/src/color_parse.rs:
   - js_color_parse_channel
 crates/perry-runtime/src/date.rs:

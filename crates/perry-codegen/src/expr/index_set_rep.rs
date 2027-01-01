@@ -92,22 +92,21 @@
 use anyhow::Result;
 use perry_hir::Expr;
 
-use super::index_get::guarded_array::emit_array_guard_word;
-use super::index_get::proven_array::{rep_read, RepRead};
 use super::FnCtx;
+use super::index_get::guarded_array::emit_array_guard_word;
+use super::index_get::proven_array::{RepRead, rep_read};
 use crate::codegen::FactsElemRep;
 use crate::nanbox::{POINTER_MASK_I64, TAG_HOLE_I64};
-use crate::types::{DOUBLE, I1, I16, I32, I64, I8};
+use crate::types::{DOUBLE, I1, I8, I16, I32, I64};
 
 /// `perry_abi::GC_FLAG_FORWARDED` in the header word's second byte.
 const FORWARDED_I32: &str = "32768";
-/// The raw-f64 element-kind bits in the Array's `_reserved` half-word
-/// (`GC_ARRAY_RAW_F64_LAYOUT | GC_ARRAY_RAW_F64_HOLES`).
-const ARRAY_F64_KIND_BITS_I16: &str = "4224"; // 0x1080
 /// The header bits a layout note clears (`GC_LAYOUT_ALL_POINTERS | GC_ARRAY_ELEMENT_SHAPE`,
 /// 0x2000 | 0x0800): an element add must find both clear, else the guarded store notes.
 const ARRAY_NOTE_BITS_I16: &str = "10240"; // 0x2800
-/// Kind bits and note bits in one mask (0x1080 | 0x2800), the Boxed arm's one test.
+/// The raw-f64 element-kind bits in the Array's `_reserved` half-word
+/// (`GC_ARRAY_RAW_F64_LAYOUT | GC_ARRAY_RAW_F64_HOLES`, 0x1080) and the note bits in
+/// one mask (0x1080 | 0x2800), the Boxed arm's one test.
 const ARRAY_KIND_AND_NOTE_BITS_I16: &str = "14464"; // 0x3880
 /// The top 16 bits of the singleton specials (`TAG_UNDEFINED` .. `TAG_HOLE`).
 const SPECIAL_TAG16_I64: &str = "32764"; // 0x7FFC
@@ -115,12 +114,7 @@ const SPECIAL_TAG16_I64: &str = "32764"; // 0x7FFC
 /// `PERRY_FACTS_ARRAY_STORE=0` (`off`, `false`) turns the tier off.
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_FACTS_ARRAY_STORE").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_FACTS_ARRAY_STORE"))
 }
 
 /// The receiver's rep for the element store `e` (`object[k] = v`), when the
@@ -177,6 +171,18 @@ fn diag(ctx: &FnCtx<'_>, read: RepRead, tested: bool) {
     }
 }
 
+/// The store of a plain double (`plain_value`) under `read` needs no test, so
+/// it has no cold arm: `emit` writes the address and the raw store.
+pub(super) fn is_test_free(read: RepRead, plain_value: bool) -> bool {
+    let r = read.rep;
+    r.elem != FactsElemRep::Boxed
+        && r.unmoved()
+        && read.in_floor
+        && r.floor > 0
+        && r.dense
+        && plain_value
+}
+
 /// Store `val_double` at `arr_box[idx_i32]` under `read` (module docs).
 /// `fallback` emits the site's exact store into the miss block.
 pub(super) fn emit(
@@ -186,10 +192,10 @@ pub(super) fn emit(
     val_double: &str,
     value_plain: bool,
     read: RepRead,
-    fallback: impl FnOnce(&mut FnCtx<'_>) -> Result<()>,
-) -> Result<()> {
+    fallback: impl FnOnce(&mut FnCtx<'_>) -> Result<String>,
+) -> Result<String> {
     if ctx.block().is_terminated() {
-        return Ok(());
+        return Ok(val_double.to_owned());
     }
     let r = read.rep;
     crate::verify_facts::consumed(
@@ -222,9 +228,8 @@ pub(super) fn emit(
     // no element is ever a pointer (R-NOPTR-ELEM).
     let boxed = r.elem == FactsElemRep::Boxed;
     let old_tested = boxed && !r.noptr;
-    if !boxed && r.unmoved() && floor_key && r.dense && plain_value {
+    if is_test_free(read, plain_value) {
         // No test is left: the store is the address and the raw store.
-        super::store_census::bump(ctx, super::store_census::ELEM_STORE_INBOUNDS);
         let blk = ctx.block();
         let bits = blk.bitcast_double_to_i64(arr_box);
         let handle = blk.and(I64, &bits, POINTER_MASK_I64);
@@ -239,7 +244,7 @@ pub(super) fn emit(
         let slot = blk.inttoptr(I64, &addr);
         // GC_STORE_AUDIT(POINTER_FREE): as below.
         blk.store(DOUBLE, val_double, &slot);
-        return Ok(());
+        return Ok(val_double.to_owned());
     }
     let cold_idx = ctx.new_cold_block("arep.set.cold");
     let merge_idx = ctx.new_block("arep.set.merge");
@@ -345,6 +350,7 @@ pub(super) fn emit(
     // facts prove it (`ArrRep` D, L: a dense key below the floor). A hole is
     // an element add ([`emit_add`]).
     let tested_old = (!(floor_key && r.dense) || old_tested).then(|| ctx.block().load(I64, &slot));
+    let mut add_end = None;
     if !(floor_key && r.dense) {
         let old = tested_old.clone().expect("a hole test loads the old slot");
         let hole = ctx.block().icmp_eq(I64, &old, TAG_HOLE_I64);
@@ -355,15 +361,18 @@ pub(super) fn emit(
         ctx.current_block = add_idx;
         emit_add(
             ctx,
-            &handle,
-            idx_i32,
-            val_double,
-            &slot,
+            AddOperands {
+                handle: &handle,
+                idx_i32,
+                val_double,
+                slot: &slot,
+            },
             floor_key,
             reserved_word.as_deref(),
             &cold_label,
             &merge_label,
         );
+        add_end = Some(ctx.current_block_label());
         ctx.current_block = store_idx;
     }
     if old_tested && plain_value {
@@ -389,7 +398,6 @@ pub(super) fn emit(
         let special = blk.icmp_eq(I64, &tag, SPECIAL_TAG16_I64);
         step(ctx, &special, "arep.set.special");
     }
-    super::store_census::bump(ctx, super::store_census::ELEM_STORE_INBOUNDS);
     {
         let blk = ctx.block();
         let stored = val_double.to_string();
@@ -402,12 +410,29 @@ pub(super) fn emit(
         blk.store(DOUBLE, &stored, &slot);
         blk.br(&merge_label);
     }
+    let fast_end = ctx.current_block_label();
     ctx.current_block = cold_idx;
-    super::store_census::bump(ctx, super::store_census::ELEM_STORE_FALLBACK);
-    fallback(ctx)?;
+    let kept = fallback(ctx)?;
+    let slow_end = ctx.current_block_label();
     ctx.block().br(&merge_label);
     ctx.current_block = merge_idx;
-    Ok(())
+    if kept == val_double {
+        return Ok(kept);
+    }
+    let mut incoming = vec![(val_double, fast_end.as_str()), (&kept, slow_end.as_str())];
+    if let Some(label) = &add_end {
+        incoming.push((val_double, label));
+    }
+    Ok(ctx.block().phi(DOUBLE, &incoming))
+}
+
+/// The lowered operands of an add.
+#[derive(Clone, Copy)]
+pub(crate) struct AddOperands<'a> {
+    pub(crate) handle: &'a str,
+    pub(crate) idx_i32: &'a str,
+    pub(crate) val_double: &'a str,
+    pub(crate) slot: &'a str,
 }
 
 /// R-ELEM-ADD: the store of a plain double into the hole `slot` at
@@ -426,13 +451,14 @@ pub(super) fn emit(
 /// layout, so it requires `_reserved & 0x2800 == 0` (all-pointer claim and
 /// element-shape proof both absent). Any other add
 /// (past the length, an index on the default chain) takes `cold_label`.
-#[allow(clippy::too_many_arguments)]
 fn emit_add(
     ctx: &mut FnCtx<'_>,
-    handle: &str,
-    idx_i32: &str,
-    val_double: &str,
-    slot: &str,
+    AddOperands {
+        handle,
+        idx_i32,
+        val_double,
+        slot,
+    }: AddOperands<'_>,
     floor_key: bool,
     reserved: Option<&str>,
     cold_label: &str,
@@ -482,7 +508,6 @@ fn emit_add(
         let at_length = ctx.block().icmp_eq(I32, idx_i32, &length);
         ctx.block().cond_br(&at_length, &append_l, &fill_l);
         ctx.current_block = append;
-        super::store_census::bump(ctx, super::store_census::ELEM_STORE_APPEND);
         let blk = ctx.block();
         let next = blk.add(I32, idx_i32, "1");
         let ptr = blk.inttoptr(I64, handle);
@@ -493,7 +518,6 @@ fn emit_add(
         ctx.block().br(&fill_l);
     }
     ctx.current_block = fill;
-    super::store_census::bump(ctx, super::store_census::ELEM_STORE_INBOUNDS);
     let bits = {
         let blk = ctx.block();
         // GC_STORE_AUDIT(POINTER_FREE): a plain double (or, the Boxed arm,

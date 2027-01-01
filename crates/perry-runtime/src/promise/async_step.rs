@@ -4,6 +4,7 @@
 //! transform calls per `await`.
 
 use super::*;
+use crate::async_hook_slots::AsyncResourceIds;
 
 // ── PERRY_TRACE_ASYNC: lost-continuation diagnostics ──────────────────────
 // Opt-in (`PERRY_TRACE_ASYNC=1`). Logs each `await`-SUSPEND on a *pending*
@@ -75,7 +76,7 @@ pub(crate) fn trace_async_settle(promise: *const Promise, how: &str) {
 /// #7497: NaN-box a possibly-null promise / closure pointer so it can be parked
 /// in a `RuntimeHandleScope`, and read it back. NaN-boxed rather than
 /// `root_raw_*_ptr` because reading a raw handle back needs `get_raw_*_ptr`,
-/// which `scripts/raw_handle_debt.py` counts.
+/// which `scripts/check/raw_handle_debt.py` counts.
 #[inline]
 fn boxed_promise_or_undef(p: *mut Promise) -> f64 {
     if p.is_null() {
@@ -184,8 +185,8 @@ pub extern "C" fn js_promise_resolved(value: f64) -> *mut Promise {
         let promise = js_promise_new();
         // When lifecycle hooks are active, go through the real resolve path so
         // `settled`/`before`/`after` fire (instead of poking the state field).
-        // A `settled` hook can collect, so the promise is reread after it.
         if crate::v8::promise_hooks_active() || crate::async_hook_slots::promise_hooks_active() {
+            // Resolving can allocate: the promise is reread after it.
             let scope = crate::gc::RuntimeHandleScope::new();
             let promise = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(promise as i64));
             js_promise_resolve(
@@ -536,6 +537,10 @@ pub extern "C" fn js_async_step_chain(value: f64, step_closure: ClosurePtr) -> *
     if let Some(next) = super::settled_step::try_enqueue(value, step_closure) {
         return next;
     }
+    if let Some(next) = super::await_reaction::try_suspend_plain(value, step_closure) {
+        bump(&MT_STEP_CHAIN_REUSE_MISS);
+        return next;
+    }
     // PR #1004 followup: if `value` is a JS_HANDLE_TAG handle to a V8
     // Promise (the common case for `await <V8-fallback-call>(...)` —
     // e.g. `await new SignJWT(...).sign(key)` in jose), convert it to
@@ -572,6 +577,22 @@ pub extern "C" fn js_async_step_chain(value: f64, step_closure: ClosurePtr) -> *
         }
     };
     let value = adapt_foreign_promise_value(value);
+    let primitive = is_definitely_primitive(value);
+    // Whether a promise has a `then` of its own can take a getter: asked before
+    // any address below is read.
+    let (awaits_plain_promise, value) = if primitive {
+        (false, value)
+    } else {
+        let value = step_scope.root_nanbox_f64(value);
+        value.across_nanbox(|| {
+            let value = value.get_nanbox_f64();
+            js_value_is_promise(value) != 0
+                && super::then::promise_inherited_user_then(
+                    (value.to_bits() & 0x0000_FFFF_FFFF_FFFF) as usize,
+                )
+                .is_none()
+        })
+    };
     let step_closure = rooted_step();
 
     // Reuse predicate. `next` reuse is sound only when AsyncStepChain
@@ -590,8 +611,7 @@ pub extern "C" fn js_async_step_chain(value: f64, step_closure: ClosurePtr) -> *
     let trap_next = trap.trap_next;
 
     let async_hooks_active = crate::async_hook_slots::promise_hooks_active();
-    let (next, queued_value, is_error, direct_trigger_async_id) = if is_definitely_primitive(value)
-    {
+    let (next, queued_value, is_error, direct_trigger_async_id) = if primitive {
         // Primitive value: enqueue Task::AsyncStep directly.
         bump(&MT_FAST_PATH_HIT);
         // The optimized path skips the `PromiseResolve(%Promise%, value)`
@@ -624,13 +644,7 @@ pub extern "C" fn js_async_step_chain(value: f64, step_closure: ClosurePtr) -> *
             false,
             awaited_async_id,
         )
-    } else if js_value_is_promise(value) != 0
-        && super::then::promise_inherited_user_then(
-            (value.to_bits() & 0x0000_FFFF_FFFF_FFFF) as usize,
-        )
-        .is_none()
-        && !promise_reads_own_constructor(value)
-    {
+    } else if awaits_plain_promise && !promise_reads_own_constructor(value) {
         let inner = crate::value::js_nanbox_get_pointer(value) as *mut Promise;
         if !inner.is_null() {
             let inner_state = unsafe { (*inner).state };
@@ -699,7 +713,7 @@ pub extern "C" fn js_async_step_chain(value: f64, step_closure: ClosurePtr) -> *
                         trap_next,
                         trap.box_activation,
                         inner,
-                        || std::ptr::null_mut(),
+                        std::ptr::null_mut,
                     );
                 }
             }
@@ -790,8 +804,10 @@ pub extern "C" fn js_async_step_chain(value: f64, step_closure: ClosurePtr) -> *
         is_error,
         context,
         trap.box_activation,
-        step_async_id,
-        step_trigger_id,
+        AsyncResourceIds {
+            async_id: step_async_id,
+            trigger_async_id: step_trigger_id,
+        },
     );
     crate::event_pump::js_notify_promise_progress();
     // A registered native host wake may re-enter before returning.
@@ -825,19 +841,34 @@ pub extern "C" fn js_async_step_chain(value: f64, step_closure: ClosurePtr) -> *
 pub extern "C" fn js_async_fn_result(value: f64) -> *mut Promise {
     let value = adapt_foreign_promise_value(value);
     if js_value_is_promise(value) != 0 {
-        let inner = crate::value::js_nanbox_get_pointer(value) as *mut Promise;
-        if !inner.is_null() {
-            let scope = crate::gc::RuntimeHandleScope::new();
-            let inner = scope.root_raw_mut_ptr(inner);
-            let fresh = scope.root_raw_mut_ptr(js_promise_new());
-            super::assimilate::enqueue_native_adoption_job(
-                fresh.get_raw_mut_ptr(),
-                inner.get_raw_mut_ptr(),
-            );
-            return fresh.get_raw_mut_ptr();
-        }
+        return fresh_promise_resolved_with(value);
     }
     js_promise_resolved(value)
+}
+
+/// A new promise resolved with the native promise `value`: what an async
+/// function returns for it.
+fn fresh_promise_resolved_with(value: f64) -> *mut Promise {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let value = scope.root_nanbox_f64(value);
+    let fresh = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(js_promise_new() as i64));
+    let value = value.get_nanbox_f64();
+    if has_program_layout(value) {
+        super::assimilate::promise_resolve_assimilating(unboxed_promise(&fresh), value);
+    } else {
+        let inner = crate::value::js_nanbox_get_pointer(value) as *mut Promise;
+        super::assimilate::enqueue_native_adoption_job(unboxed_promise(&fresh), inner);
+    }
+    unboxed_promise(&fresh)
+}
+
+/// Is `value` a native promise that the program gave properties or another
+/// prototype? Its `then` may not be the intrinsic one, so it has to be read.
+fn has_program_layout(value: f64) -> bool {
+    js_value_is_promise(value) != 0
+        && !super::then::promise_has_intrinsic_layout(
+            crate::value::js_nanbox_get_pointer(value) as usize
+        )
 }
 
 #[unsafe(no_mangle)]
@@ -855,6 +886,14 @@ pub extern "C" fn js_async_step_done(value: f64, step_closure: ClosurePtr) -> *m
     crate::r#box::finish_async_box_activation(trap.box_activation);
     if !trap.trap_next.is_null() && trap.current_step == step_closure as usize {
         bump(&MT_STEP_DONE_REUSE_HIT);
+        // A primitive adopts nothing, and this settlement collects nothing:
+        // the address of the result promise is still the current one.
+        if is_definitely_primitive(value)
+            && unsafe { (*trap.trap_next).state == PromiseState::Pending }
+            && super::await_reaction::try_fulfil_plain(trap.trap_next, value)
+        {
+            return trap.trap_next;
+        }
         // Issue #4828: an async fn whose tail is `return <promise>` must
         // ADOPT the returned promise/thenable's eventual state into its
         // own result promise (`trap_next`), not store the promise object
@@ -888,22 +927,7 @@ pub extern "C" fn js_async_step_done(value: f64, step_closure: ClosurePtr) -> *m
         // the inner promise via the two-tick job (V8 hop parity; hops.js
         // `asyncfn-return-resolved-promise` = t0 t1 t2 X in Node).
         if js_value_is_promise(value) != 0 {
-            let inner = crate::value::js_nanbox_get_pointer(value) as *mut Promise;
-            if !inner.is_null() {
-                // #7497: `js_promise_new` allocates and `inner` is its adoption
-                // source, so root `inner` across it and re-read; likewise the
-                // fresh promise across `enqueue_native_adoption_job`.
-                let scope = crate::gc::RuntimeHandleScope::new();
-                let inner_h = scope.root_nanbox_f64(value);
-                let fresh_h =
-                    scope.root_nanbox_f64(crate::value::js_nanbox_pointer(js_promise_new() as i64));
-                super::assimilate::enqueue_native_adoption_job(
-                    crate::value::js_nanbox_get_pointer(fresh_h.get_nanbox_f64()) as *mut Promise,
-                    crate::value::js_nanbox_get_pointer(inner_h.get_nanbox_f64()) as *mut Promise,
-                );
-                return crate::value::js_nanbox_get_pointer(fresh_h.get_nanbox_f64())
-                    as *mut Promise;
-            }
+            return fresh_promise_resolved_with(value);
         }
         js_promise_resolved(value)
     }
@@ -922,37 +946,27 @@ fn resolve_trap_next_with_adoption(target: *mut Promise, value: f64) {
         js_promise_resolve(target, value);
         return;
     }
+    if has_program_layout(value) {
+        super::assimilate::promise_resolve_assimilating(target, value);
+        return;
+    }
     // Native Promise: adopt via the native job — `return <promise>` from an
     // async fn is observable two ticks later in V8 (hop parity; see
     // `enqueue_native_adoption_job`).
     if js_value_is_promise(value) != 0 {
         let inner = crate::value::js_nanbox_get_pointer(value) as *mut Promise;
-        if !inner.is_null() && inner != target {
+        if inner == target {
+            super::assimilate::reject_self_resolution(target, "Promise");
+            return;
+        }
+        if !inner.is_null() {
             super::assimilate::enqueue_native_adoption_job(target, inner);
             return;
         }
     }
-    // User thenable (e.g. Drizzle QueryPromise, #586): assimilate, then
-    // chain the wrapper promise into `target`.
-    //
-    // #7497: `js_assimilate_thenable` runs the user `then` getter and allocates,
-    // and `target` is the RECEIVER of both settlements below. Root it (and the
-    // value) across the call and re-read.
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let target_h = scope.root_nanbox_f64(boxed_promise_or_undef(target));
-    let value_h = scope.root_nanbox_f64(value);
-    let assim = js_assimilate_thenable(value_h.get_nanbox_f64());
-    let target = unboxed_promise(&target_h);
-    let value = value_h.get_nanbox_f64();
-    if assim.to_bits() != value.to_bits() && js_value_is_promise(assim) != 0 {
-        let inner = crate::value::js_nanbox_get_pointer(assim) as *mut Promise;
-        if !inner.is_null() && inner != target {
-            super::assimilate::enqueue_native_adoption_job(target, inner);
-            return;
-        }
-    }
-    // Plain object / non-thenable value: store as-is.
-    js_promise_resolve(target, value);
+    // Any other object: its `then` runs from a job, which settles `target`
+    // itself. A wrapper promise in between would be seen one tick later.
+    super::assimilate::promise_resolve_assimilating(target, value);
 }
 
 /// #691 Phase 2 helper. Returns the currently-dispatching step
@@ -1076,13 +1090,11 @@ pub fn scan_async_step_thunk_cache(mark: &mut dyn FnMut(f64)) {
 
 pub fn scan_async_step_thunk_cache_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
     LAST_ASYNC_STEP_THUNKS.with(|c| {
-        let (mut key, mut fulfill, mut reject) = c.get();
-        let mut changed = visitor.visit_metadata_usize_slot(&mut key);
-        changed |= visitor.visit_raw_mut_ptr_slot(&mut fulfill);
-        changed |= visitor.visit_raw_mut_ptr_slot(&mut reject);
-        if changed {
-            c.set((key, fulfill, reject));
-        }
+        // The key is an identity, not an owner; nothing moves, so the
+        // visits write nothing back.
+        let (_, mut fulfill, mut reject) = c.get();
+        visitor.visit_raw_mut_ptr_slot(&mut fulfill);
+        visitor.visit_raw_mut_ptr_slot(&mut reject);
     });
 }
 
@@ -1173,7 +1185,10 @@ fn call_async_step_body(
         push_async_box_execution_ref(box_activation);
     }
     let scope = crate::gc::RuntimeHandleScope::new();
-    let captured_h = scope.root_nanbox_f64(boxed_promise_or_undef(captured_trap_next));
+    // A first call has no result promise yet: nothing to keep, nothing to
+    // forward a rejection to.
+    let captured_h = (!captured_trap_next.is_null())
+        .then(|| scope.root_nanbox_f64(boxed_promise_or_undef(captured_trap_next)));
 
     // #691 Phase 2: when this thunk is invoked from the pending-Promise
     // fallback in js_async_step_chain (await of a still-pending inner),
@@ -1202,7 +1217,6 @@ fn call_async_step_body(
         value,
         is_error,
     );
-    let result_h = scope.root_nanbox_f64(result);
     INLINE_TRAP.with(|c| {
         c.set(InlineTrap {
             trap_next: unboxed_promise(&prev_trap_h),
@@ -1210,8 +1224,14 @@ fn call_async_step_body(
             box_activation: prev.box_activation,
         })
     });
-    forward_swallowed_rejection(result_h.get_nanbox_f64(), unboxed_promise(&captured_h));
-    let result = result_h.get_nanbox_f64();
+    let result = match captured_h {
+        None => result,
+        Some(captured_h) => {
+            let result_h = scope.root_nanbox_f64(result);
+            forward_swallowed_rejection(result, unboxed_promise(&captured_h));
+            result_h.get_nanbox_f64()
+        }
+    };
     if !box_activation.is_null() {
         pop_async_box_execution_ref(box_activation);
     }
@@ -1345,17 +1365,16 @@ fn render_from_async_callback(value: f64) -> String {
     string_header_to_owned(crate::value::js_jsvalue_to_string(value))
 }
 
-fn resolve_from_async_map_fn(map_fn: f64) -> Result<Option<*const crate::ClosureHeader>, f64> {
-    if map_fn.to_bits() == crate::value::TAG_UNDEFINED {
-        return Ok(None);
+/// The refusal of a `mapFn` that is neither `undefined` nor callable.
+fn invalid_from_async_map_fn(map_fn: f64) -> Option<f64> {
+    if map_fn.to_bits() == crate::value::TAG_UNDEFINED
+        || super::spec_combinators::is_callable_value(map_fn)
+    {
+        return None;
     }
-    let raw = crate::value::js_nanbox_get_pointer(map_fn) as usize;
-    if raw >= 0x10000 && crate::closure::is_closure_ptr(raw) {
-        return Ok(Some(raw as *const crate::ClosureHeader));
-    }
-    Err(type_error_value(&format!(
+    Some(type_error_value(&format!(
         "{} is not a function",
-        render_from_async_callback(map_fn)
+        crate::array::render_callback_plain(map_fn)
     )))
 }
 
@@ -1438,11 +1457,9 @@ pub(crate) fn array_from_async_full(c: f64, input: f64, map_fn: f64, this_arg: f
     if let Some(rejected) = array_from_async_nullish_error(input) {
         return rejected;
     }
-    let map_fn = match resolve_from_async_map_fn(map_fn) {
-        Ok(Some(_)) => map_fn,
-        Ok(None) => undefined_value(),
-        Err(reason) => return boxed_promise(js_promise_rejected(reason)),
-    };
+    if let Some(reason) = invalid_from_async_map_fn(map_fn) {
+        return boxed_promise(js_promise_rejected(reason));
+    }
 
     // The iterator probes and `Construct(C)` run user code.
     let scope = crate::gc::RuntimeHandleScope::new();
@@ -1697,12 +1714,26 @@ fn array_from_async_finish(closure: *const crate::closure::ClosureHeader) {
 }
 
 fn array_from_async_await_value(closure: *const crate::closure::ClosureHeader, value: f64) {
-    let value_closure = crate::closure::closure_capture_ref(closure, AFA_VALUE_CLOSURE)
-        as *const crate::closure::ClosureHeader;
-    let reject = crate::closure::closure_capture_ref(closure, AFA_REJECT_CLOSURE)
-        as *const crate::closure::ClosureHeader;
+    // PromiseResolve can run a getter of `value`.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let state = scope.root_raw_const_ptr(closure);
     let promise = js_promise_resolved(value);
-    js_promise_then(promise, value_closure, reject);
+    state.with_const_ptr(|state| {
+        then_with_captured(promise, state, AFA_VALUE_CLOSURE, AFA_REJECT_CLOSURE)
+    });
+}
+
+/// `promise.then(on_fulfilled, on_rejected)` with two closures `state` captures.
+fn then_with_captured(
+    promise: *mut Promise,
+    state: *const crate::closure::ClosureHeader,
+    on_fulfilled: u32,
+    on_rejected: u32,
+) {
+    let captured = |index| {
+        crate::closure::closure_capture_ref(state, index) as *const crate::closure::ClosureHeader
+    };
+    js_promise_then(promise, captured(on_fulfilled), captured(on_rejected));
 }
 
 extern "C" fn array_from_async_value_step(
@@ -1726,20 +1757,29 @@ fn array_from_async_map_or_push(closure: *const crate::closure::ClosureHeader, v
     }
 
     let index = crate::closure::js_closure_get_capture_f64(closure, AFA_INDEX);
-    let this_arg = crate::closure::js_closure_get_capture_f64(closure, AFA_THIS_ARG);
+    // The map function is user code.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let state = scope.root_raw_const_ptr(closure);
+    let map_fn = scope.root_nanbox_f64(map_fn);
+    let this_arg = scope.root_nanbox_f64(crate::closure::js_closure_get_capture_f64(
+        closure,
+        AFA_THIS_ARG,
+    ));
     let args = [value, index];
     let args_arr = crate::array::js_array_from_f64(args.as_ptr(), args.len() as u32);
     let mapped_promise = super::combinators::promise_try_this(
-        map_fn,
-        crate::closure::JsThis::from_f64(this_arg),
+        map_fn.get_nanbox_f64(),
+        crate::closure::JsThis::from_f64(this_arg.get_nanbox_f64()),
         args_arr,
     );
-
-    let mapped_closure = crate::closure::closure_capture_ref(closure, AFA_MAPPED_CLOSURE)
-        as *const crate::closure::ClosureHeader;
-    let abrupt = crate::closure::closure_capture_ref(closure, AFA_ABRUPT_CLOSURE)
-        as *const crate::closure::ClosureHeader;
-    js_promise_then(mapped_promise, mapped_closure, abrupt);
+    state.with_const_ptr(|state| {
+        then_with_captured(
+            mapped_promise,
+            state,
+            AFA_MAPPED_CLOSURE,
+            AFA_ABRUPT_CLOSURE,
+        )
+    });
 }
 
 extern "C" fn array_from_async_mapped_step(
@@ -1870,188 +1910,6 @@ extern "C" fn array_from_async_rethrow(
         crate::closure::js_closure_get_capture_f64(closure, 1),
     );
     0.0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    crate::perry_thread_local! {
-        // Test-only pre-forwarding addresses intentionally have no mutable-root
-        // scanner: rewriting them would defeat this relocation fixture. The
-        // test also mutates INLINE_TRAP and must run in the runtime suite's
-        // required single-threaded mode (`RUST_TEST_THREADS=1`).
-        static RELOCATION_CASE: std::cell::Cell<[usize; 7]> = const {
-            std::cell::Cell::new([0; 7])
-        };
-    }
-
-    unsafe fn copy_promise_to_old(source: *mut Promise) -> *mut Promise {
-        let destination = crate::arena::arena_alloc_gc_old(
-            std::mem::size_of::<Promise>(),
-            std::mem::align_of::<Promise>(),
-            crate::gc::GC_TYPE_PROMISE,
-        ) as *mut Promise;
-        std::ptr::copy_nonoverlapping(source, destination, 1);
-        destination
-    }
-
-    unsafe fn copy_closure_to_old(
-        source: *const crate::closure::ClosureHeader,
-    ) -> *mut crate::closure::ClosureHeader {
-        let size = crate::closure::closure_payload_size(
-            (*source).capture_count as usize + crate::closure::closure_own_slot_count(source),
-        );
-        let destination = crate::arena::arena_alloc_gc_old(
-            size,
-            std::mem::align_of::<crate::closure::ClosureHeader>(),
-            crate::gc::GC_TYPE_CLOSURE,
-        ) as *mut crate::closure::ClosureHeader;
-        std::ptr::copy_nonoverlapping(source as *const u8, destination as *mut u8, size);
-        destination
-    }
-
-    unsafe fn forward(source: *mut u8, destination: *mut u8) {
-        let header = source.sub(crate::gc::GC_HEADER_SIZE) as *mut crate::gc::GcHeader;
-        crate::gc::set_forwarding_address(header, destination);
-    }
-
-    extern "C" fn relocating_step(
-        _closure: *const crate::closure::ClosureHeader,
-        _this: crate::closure::JsThis,
-        _value: f64,
-        _is_error: f64,
-    ) -> f64 {
-        let [captured_from, captured_to, previous_from, previous_to, step_from, step_to, rejected] =
-            RELOCATION_CASE.with(|case| case.get());
-        unsafe {
-            forward(captured_from as *mut u8, captured_to as *mut u8);
-            forward(previous_from as *mut u8, previous_to as *mut u8);
-            forward(step_from as *mut u8, step_to as *mut u8);
-        }
-
-        crate::gc::test_rewrite_runtime_handles_for_forwarded_objects();
-
-        // The real promise-root scanner rewrites the currently installed trap
-        // during a copying collection. Only the saved `prev` value is outside
-        // that scanner, which is the lifetime this test isolates.
-        INLINE_TRAP.with(|slot| {
-            let mut active = slot.get();
-            active.trap_next = captured_to as *mut Promise;
-            slot.set(active);
-        });
-
-        crate::value::js_nanbox_pointer(rejected as i64)
-    }
-
-    struct TrapGuard {
-        original_trap: InlineTrap,
-        forwarded_sources: [(*mut u8, usize); 3],
-    }
-
-    impl Drop for TrapGuard {
-        fn drop(&mut self) {
-            unsafe {
-                for (source, first_word) in self.forwarded_sources {
-                    // GC_STORE_AUDIT(POINTER_FREE): test restores Promise state
-                    // or a native closure function word, never a GC edge.
-                    source.cast::<usize>().write(first_word);
-                    let header = source.sub(crate::gc::GC_HEADER_SIZE) as *mut crate::gc::GcHeader;
-                    (*header).gc_flags &= !crate::gc::GC_FLAG_FORWARDED;
-                }
-            }
-            INLINE_TRAP.with(|slot| slot.set(self.original_trap));
-            RELOCATION_CASE.with(|case| case.set([0; 7]));
-        }
-    }
-
-    #[test]
-    fn resumed_step_rereads_captured_and_saved_trap_roots_after_relocation() {
-        unsafe {
-            let captured_from = js_promise_new();
-            let captured_to = copy_promise_to_old(captured_from);
-            let previous_from = js_promise_new();
-            let previous_to = copy_promise_to_old(previous_from);
-            let previous_step_from =
-                crate::closure::js_closure_alloc(crate::fn_info!(relocating_step, 2), 0);
-            let previous_step_to = copy_closure_to_old(previous_step_from);
-            let rejected = js_promise_rejected(73.0);
-
-            let step = crate::closure::js_closure_alloc(crate::fn_info!(relocating_step, 2), 0);
-            let thunk =
-                crate::closure::js_closure_alloc(crate::fn_info!(async_step_fulfill_thunk, 1), 4);
-            crate::closure::closure_set_capture_ref(thunk, 0, step as i64);
-            crate::closure::closure_set_capture_ref(thunk, 1, captured_from as i64);
-            crate::closure::closure_set_capture_word(thunk, 2, 0);
-            crate::closure::js_closure_set_capture_f64(thunk, 3, 0.0);
-
-            let original = INLINE_TRAP.with(|slot| {
-                let original = slot.get();
-                slot.set(InlineTrap {
-                    trap_next: previous_from,
-                    current_step: previous_step_from as usize,
-                    box_activation: std::ptr::null_mut(),
-                });
-                original
-            });
-            let forwarded_sources = [
-                captured_from as *mut u8,
-                previous_from as *mut u8,
-                previous_step_from as *mut u8,
-            ];
-            let forwarded_sources_with_words = forwarded_sources.map(|source| {
-                let first_word = source.cast::<usize>().read();
-                (source, first_word)
-            });
-            let guard = TrapGuard {
-                original_trap: original,
-                forwarded_sources: forwarded_sources_with_words,
-            };
-            RELOCATION_CASE.with(|case| {
-                case.set([
-                    captured_from as usize,
-                    captured_to as usize,
-                    previous_from as usize,
-                    previous_to as usize,
-                    previous_step_from as usize,
-                    previous_step_to as usize,
-                    rejected as usize,
-                ])
-            });
-
-            async_step_fulfill_thunk(thunk, crate::closure::plain_call_receiver(), 41.0);
-
-            assert_eq!(
-                (*captured_to).state,
-                PromiseState::Rejected,
-                "rejection forwarding must target the relocated activation promise"
-            );
-            let restored = INLINE_TRAP.with(|slot| slot.get());
-            assert_eq!(
-                restored.trap_next, previous_to,
-                "the restored trap promise must use its relocated address"
-            );
-            assert_eq!(
-                restored.current_step, previous_step_to as usize,
-                "the restored step closure must use its relocated address"
-            );
-
-            drop(guard);
-            for (source, first_word) in forwarded_sources_with_words {
-                assert_eq!(
-                    source.cast::<usize>().read(),
-                    first_word,
-                    "test teardown must restore the source object's first payload word"
-                );
-                let header = source.sub(crate::gc::GC_HEADER_SIZE) as *mut crate::gc::GcHeader;
-                assert_eq!(
-                    (*header).gc_flags & crate::gc::GC_FLAG_FORWARDED,
-                    0,
-                    "test teardown must clear the synthetic forwarding flag"
-                );
-            }
-        }
-    }
 }
 
 // Exact current runtime endpoints and their real allocation capture layouts.

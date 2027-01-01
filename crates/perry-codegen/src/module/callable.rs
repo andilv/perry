@@ -17,9 +17,11 @@ pub(crate) struct CallableModuleOutput {
     functions: Vec<OwnedFunction>,
     declarations: Vec<(String, String)>,
     globals: Vec<String>,
+    birth_tables: Vec<String>,
     constants: Vec<String>,
-    string_count: u32,
-    ic_count: u32,
+    /// The content of each `add_string_constant` line, by its name here.
+    literals: HashMap<String, String>,
+    birth_table_count: u32,
     metadata_count: u32,
     alias_scopes: Vec<u32>,
     coalesced: HashMap<String, String>,
@@ -66,9 +68,14 @@ impl LlModule {
             functions,
             declarations: self.declarations,
             globals: self.globals,
+            birth_tables: self.birth_tables,
             constants: self.string_constants,
-            string_count: self.string_counter,
-            ic_count: self.ic_counter,
+            literals: self
+                .literal_names
+                .into_iter()
+                .map(|(value, name)| (name, value))
+                .collect(),
+            birth_table_count: self.birth_table_counter,
             metadata_count: self.next_metadata_id - 1,
             alias_scopes: self.buffer_alias_scopes,
             coalesced: self.coalesced_definitions,
@@ -78,21 +85,33 @@ impl LlModule {
                 .into_inner(),
         }
     }
+    /// Returns the renames, for what the worker recorded outside its module.
     pub(crate) fn merge_callable(
         &mut self,
         output: CallableModuleOutput,
         input: &CallableModuleInput,
         mut symbols: HashMap<String, String>,
-    ) {
+    ) -> crate::codegen::callable_reloc::Relocations {
         use crate::codegen::callable_reloc::Relocations;
-        let mut reloc = Relocations::new(
-            &self.symbol_prefix,
-            self.ic_counter,
-            self.next_metadata_id - 1,
-            self.string_counter,
-        );
-        for line in output.globals.iter().chain(&output.constants) {
-            reloc.add_definition(line, &mut symbols);
+        let mut reloc = Relocations::new(self.birth_table_counter, self.next_metadata_id - 1);
+        // A literal another group already brought keeps its one definition.
+        let mut repeated = HashSet::new();
+        for line in &output.constants {
+            let Some(name) = global_symbol_name(line).map(|name| name.trim_start_matches('@'))
+            else {
+                continue;
+            };
+            if let Some(value) = output.literals.get(name) {
+                let hash = crate::strings::fnv1a(value.as_bytes());
+                let (merged, new) = self.literal_name(value, hash);
+                if !new {
+                    repeated.insert(name.to_string());
+                }
+                symbols.insert(name.to_string(), merged);
+            }
+        }
+        for name in &output.birth_tables {
+            reloc.add_birth_table(name, &mut symbols);
         }
         reloc.symbols = symbols;
         for f in output.functions {
@@ -102,7 +121,8 @@ impl LlModule {
             self.add_outlined_helper(f);
         }
         for (name, mut line) in output.declarations {
-            if self.declared_names.insert(name.clone()) {
+            if !self.is_declared(&name) {
+                self.declared_names.insert(name.clone());
                 reloc.text(&mut line);
                 self.declarations.push((name, line));
             }
@@ -128,15 +148,19 @@ impl LlModule {
             }
         }
         for mut line in output.constants {
+            if global_symbol_name(&line)
+                .is_some_and(|name| repeated.contains(name.trim_start_matches('@')))
+            {
+                continue;
+            }
             reloc.text(&mut line);
             self.string_constants.push(line);
         }
-        self.ic_counter += output.ic_count;
+        self.birth_table_counter += output.birth_table_count;
         let metadata_base = self.next_metadata_id - 1;
         self.buffer_alias_scopes
             .extend(output.alias_scopes.into_iter().map(|id| id + metadata_base));
         self.next_metadata_id += output.metadata_count;
-        self.string_counter += output.string_count;
         let mut records = output.records;
         for record in &mut records {
             reloc.text(&mut record.llvm_value);
@@ -147,12 +171,103 @@ impl LlModule {
         self.fn_infos
             .borrow_mut()
             .merge_callable(&input.infos, output.infos);
+        reloc
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A site global is named by its function, so groups cannot clash and the
+    /// merge leaves it alone. A birth table still carries a number.
+    #[test]
+    fn callable_merge_numbers_birth_tables_only() {
+        let mut module = LlModule::new("x86_64-unknown-linux-gnu");
+        let input = module.callable_input();
+        for function in ["f", "g"] {
+            let mut local = input.module();
+            local.add_site_global(format!("@perry_ic_{function}__0 = private global ptr null"));
+            local.add_site_global("@perry_births_h_0 = private constant [1 x i32] [i32 7]".into());
+            local.add_site_global(
+                "@perry_births_h_0_captures = private constant [1 x i32] [i32 1]".into(),
+            );
+            local.birth_table_counter = 1;
+            let f = local.define_function(function, crate::types::VOID, vec![]);
+            f.create_block("entry").emit_raw(format!(
+                "; @perry_ic_{function}__0, @perry_births_h_0, @perry_births_h_0_captures"
+            ));
+            module.merge_callable(local.into_callable_output(), &input, HashMap::new());
+        }
+        module.check_sites().unwrap();
+        let ir = module.to_ir();
+        assert!(ir.contains("; @perry_ic_f__0, @perry_births_h_0, @perry_births_h_0_captures"));
+        assert!(ir.contains("; @perry_ic_g__0, @perry_births_h_1, @perry_births_h_1_captures"));
+    }
+
+    #[test]
+    fn two_sites_with_one_name_fail_the_build() {
+        let mut module = LlModule::new("x86_64-unknown-linux-gnu");
+        module.add_site_global("@perry_ic_f__0 = private global ptr null".into());
+        module.add_site_global("@perry_ic_f__1 = private global ptr null".into());
+        module.check_sites().unwrap();
+        // The same name as a site that lost its ordinal would give.
+        module.add_site_global("@perry_ic_f__0 = private global ptr null".into());
+        let error = module.check_sites().unwrap_err().to_string();
+        assert!(error.contains("@perry_ic_f__0 twice"), "{error}");
+    }
+
+    #[test]
+    fn two_sites_with_one_operand_fail_the_build() {
+        let mut module = LlModule::new("x86_64-unknown-linux-gnu");
+        for function in ["f", "g"] {
+            let f = module.define_function(function, crate::types::VOID, vec![]);
+            assert_eq!((f.next_site(), f.next_site()), (0, 1));
+        }
+        module.check_sites().unwrap();
+        // Two bodies of one symbol claim the same ordinals.
+        let twin = module.define_function("f", crate::types::VOID, vec![]);
+        twin.next_site();
+        let error = module.check_sites().unwrap_err().to_string();
+        assert!(error.contains("one of them in f"), "{error}");
+    }
+
+    /// Literals are named by content, so groups that share one share its name
+    /// already. The merge keeps one definition, and every function still names
+    /// the literal it named, also when the merge has to rename it.
+    #[test]
+    fn callable_merge_keeps_one_literal_per_content() {
+        let mut module = LlModule::new("x86_64-unknown-linux-gnu");
+        // Holds the digits of "shared", so the merge has to rename it.
+        let hash = crate::strings::fnv1a(b"shared");
+        let (taken, _) = module.literal_name("other", hash);
+        let input = module.callable_input();
+        let mut own_names = Vec::new();
+        for own in ["one", "two"] {
+            let mut local = input.module();
+            let (shared, _) = local.add_string_constant("shared");
+            assert_eq!(shared, taken, "the group cannot know the clash");
+            let (own_name, _) = local.add_string_constant(own);
+            let f = local.define_function(format!("f_{own}"), crate::types::VOID, vec![]);
+            f.create_block("entry")
+                .emit_raw(format!("; {own} uses @{shared}, @{own_name},"));
+            own_names.push(own_name);
+            module.merge_callable(local.into_callable_output(), &input, HashMap::new());
+        }
+        let (merged, new) = module.literal_name("shared", hash);
+        assert!(!new);
+        assert_ne!(merged, taken);
+        let ir = module.to_ir();
+        assert_eq!(ir.matches("c\"shared\\00\"").count(), 1, "{ir}");
+        assert_eq!(ir.matches(&format!("@{merged} = ")).count(), 1, "{ir}");
+        for (own, name) in ["one", "two"].into_iter().zip(own_names) {
+            assert_eq!(ir.matches(&format!("@{name} = ")).count(), 1, "{ir}");
+            assert!(
+                ir.contains(&format!("; {own} uses @{merged}, @{name},")),
+                "{ir}"
+            );
+        }
+    }
 
     #[test]
     fn callable_merge_preserves_alias_ids_and_coalesced_definitions() {

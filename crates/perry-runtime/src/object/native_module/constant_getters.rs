@@ -86,10 +86,12 @@ pub(super) unsafe fn get(module: &str, property: &str, namespace: f64) -> Option
         base.unwrap_or(module)
     };
     // Modules with no constants still have a CJS default export.
-    if property == "default" && !is_default && module != "process" {
-        if let Some(value) = super::cjs_default_export_value(module) {
-            return Some(value);
-        }
+    if property == "default"
+        && !is_default
+        && module != "process"
+        && let Some(value) = super::cjs_default_export_value(module)
+    {
+        return Some(value);
     }
     macro_rules! selected {
         ($name:literal) => {
@@ -99,6 +101,7 @@ pub(super) unsafe fn get(module: &str, property: &str, namespace: f64) -> Option
     // These modules already select their value providers through other slots.
     match module {
         "process" => selected!("process"),
+        "console" => selected!("console"),
         "process.namespace" => selected!("process.namespace"),
         "inspector" => selected!("inspector"),
         "inspector/promises" => selected!("inspector/promises"),
@@ -114,6 +117,12 @@ pub(super) unsafe fn get(module: &str, property: &str, namespace: f64) -> Option
         "timers/promises" => selected!("timers/promises"),
         _ => installed(module, property, namespace, is_default),
     }
+}
+
+/// Selected when compiled code exposes a loader capability to computed reads.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_nm_install_all_constants() {
+    install_all();
 }
 
 #[cfg(test)]
@@ -195,10 +204,4 @@ mod tests {
             crate::node_submodules::commonjs_value("timers_promises").to_bits()
         );
     }
-}
-
-/// Selected when compiled code exposes a loader capability to computed reads.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_nm_install_all_constants() {
-    install_all();
 }

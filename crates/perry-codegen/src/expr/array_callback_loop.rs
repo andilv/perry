@@ -29,7 +29,7 @@
 use anyhow::Result;
 use perry_hir::Expr;
 
-use crate::expr::{nanbox_pointer_inline, unbox_to_i64, FnCtx};
+use crate::expr::{FnCtx, nanbox_pointer_inline, unbox_to_i64};
 use crate::nanbox::{TAG_FALSE_I64, TAG_HOLE_I64, TAG_TRUE_I64};
 use crate::rooting::{self, Arg, Repr, RootedAcc, RootedGroup};
 use crate::types::{DOUBLE, I32, I64};
@@ -174,6 +174,7 @@ fn lower(
             }
             None => (Repr::Ptr, "0".to_string()),
         };
+        let _in_loop = crate::verify_facts::in_loop(ctx.func);
         let out = std::cell::OnceCell::<String>::new();
         rooting::with_rooted_accumulator(
             ctx,
@@ -182,7 +183,17 @@ fn lower(
             method.accumulates(),
             |ctx, acc| {
                 let value = emit_loop(
-                    ctx, group, acc, method, callback, arr_idx, cb_idx, init_idx, arrow,
+                    ctx,
+                    group,
+                    acc,
+                    method,
+                    callback,
+                    LoopRoots {
+                        arr_idx,
+                        cb_idx,
+                        init_idx,
+                    },
+                    arrow,
                 )?;
                 out.set(value).expect("built once");
                 Ok(())
@@ -192,16 +203,25 @@ fn lower(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The rooted operands of the loop.
+#[derive(Clone, Copy)]
+pub(crate) struct LoopRoots {
+    pub(crate) arr_idx: usize,
+    pub(crate) cb_idx: Option<usize>,
+    pub(crate) init_idx: Option<usize>,
+}
+
 fn emit_loop<'a>(
     ctx: &mut FnCtx<'_>,
     group: &mut RootedGroup<'a>,
     acc: &mut RootedAcc,
     method: Method,
     callback: &'a Expr,
-    arr_idx: usize,
-    cb_idx: Option<usize>,
-    init_idx: Option<usize>,
+    LoopRoots {
+        arr_idx,
+        cb_idx,
+        init_idx,
+    }: LoopRoots,
     arrow: &InlineCallback,
 ) -> Result<String> {
     let arr_box = group.reread(ctx, arr_idx)?;

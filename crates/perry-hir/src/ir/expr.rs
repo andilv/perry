@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::types::{FuncId, GlobalId, LocalId, Type};
-use std::borrow::Cow;
 
 /// The layout an array birth's named properties are born in: the keys whose
 /// writes reach this birth through value flow, in the order of their first
@@ -39,9 +38,10 @@ pub enum ArrayLikeSource {
 pub enum WithSetFallback {
     Local(LocalId),
     ThrowReferenceError,
-    ThrowConstAssignment,
+    /// The binding is a `const`: a ReferenceError in its dead zone, the
+    /// TypeError after it.
+    ThrowConstAssignment(LocalId),
     Ignore,
-    SloppyImplicit(LocalId),
 }
 
 /// One source-ordered static initialization step on a per-evaluation class
@@ -516,8 +516,8 @@ pub enum Expr {
         /// every other `new` site — non-capturing classes, member-callee
         /// `new ns.C(...)` (caps filled from the decl-site snapshot instead),
         /// synthesized options-object shapes, and transform-created nodes.
-        /// Excluded from stable-hashing (derived metadata, like `byte_offset`;
-        /// the appended `LocalGet` args it counts are themselves hashed).
+        /// Part of the stable hash: the appended args are hashed, but not that
+        /// they are appended.
         cap_args_appended: u32,
         /// Diagnostic source coordinates (SWC 1-based, end exclusive); ignored by stable hashing.
         byte_end: u32,
@@ -611,10 +611,9 @@ pub enum Expr {
         byte_offset: u32,
     },
 
-    // Static computed-key Symbol field assignment, e.g.
-    // `class C { static [Symbol.for("k")] = "v" }`. Lowered at runtime
-    // through `js_class_register_static_symbol(class_id, key, value)`.
-    // Refs #420.
+    // DefineField of a static field by the value of its key, a Symbol or any
+    // other: a computed key (`static [Symbol.for("k")] = "v"`), or the name of
+    // a field that replaces a static accessor.
     ClassStaticSymbolSet {
         class_name: String,
         key: Box<Expr>,
@@ -1600,8 +1599,8 @@ pub enum Expr {
     /// `crypto.subtle.wrapKey(format, key, wrappingKey, wrapAlgorithm)`
     /// → Promise<Uint8Array>. Initial implementation covers AES-KW
     /// + AES-GCM wrap (the shape jose's `wrapKey` reaches for);
-    /// asymmetric (RSA-OAEP) wrap is a TODO follow-up tracked
-    /// alongside #561.
+    ///   asymmetric (RSA-OAEP) wrap is a TODO follow-up tracked
+    ///   alongside #561.
     WebCryptoWrapKey {
         format: Box<Expr>,
         key: Box<Expr>,
@@ -2120,19 +2119,6 @@ pub enum Expr {
     MapEntries(Box<Expr>),      // map.entries() -> Array<[key, value]>
     MapKeys(Box<Expr>),         // map.keys() -> Array<key>
     MapValues(Box<Expr>),       // map.values() -> Array<value>
-    /// `js_map_entry_key_at(map, idx)` — read the key at flat entry
-    /// index `idx`. Used by the `for (const [k, v] of mapExpr)` fast
-    /// path so the loop reads entries directly without allocating a
-    /// pair Array per iteration. Caller bounds the loop with `MapSize`.
-    MapEntryKeyAt {
-        map: Box<Expr>,
-        idx: Box<Expr>,
-    },
-    /// Companion to `MapEntryKeyAt` — read the value at `idx`.
-    MapEntryValueAt {
-        map: Box<Expr>,
-        idx: Box<Expr>,
-    },
 
     // Set operations
     SetNew,                     // new Set() -> empty set
@@ -2152,14 +2138,6 @@ pub enum Expr {
     SetSize(Box<Expr>),         // set.size -> number
     SetClear(Box<Expr>),        // set.clear() -> void
     SetValues(Box<Expr>),       // set.values() -> Array (via js_set_to_array)
-    /// `js_set_value_at(set, idx)` — read the i-th element in insertion
-    /// order. Used by the `for (const x of setExpr)` fast path so the loop
-    /// reads elements directly without materializing the buffer into an
-    /// Array via `js_set_to_array`. Caller bounds the loop with `SetSize`.
-    SetValueAt {
-        set: Box<Expr>,
-        idx: Box<Expr>,
-    },
 
     // Sequence expression (comma operator)
     Sequence(Vec<Expr>),
@@ -2283,7 +2261,7 @@ pub enum Expr {
     DateToString(Box<Expr>),     // date.toString() / String(date) -> full date string
     DateToDateString(Box<Expr>), // date.toDateString() -> string
     DateToTimeString(Box<Expr>), // date.toTimeString() -> string
-    DateToUTCString(Box<Expr>),  // date.toUTCString() / toGMTString() -> string
+    DateToUTCString(Box<Expr>),  // date.toUTCString() -> string
     DateToLocaleDateString(Box<Expr>), // date.toLocaleDateString() -> string
     DateToLocaleTimeString(Box<Expr>), // date.toLocaleTimeString() -> string
     DateToLocaleString(Box<Expr>), // date.toLocaleString() -> string
@@ -2918,9 +2896,9 @@ pub enum Expr {
     ReflectGet {
         target: Box<Expr>,
         key: Box<Expr>,
-        /// #2766: optional `receiver` argument (the `this` binding for accessor
-        /// getters). Lowering supplies `target` when the call omits it.
-        receiver: Box<Expr>,
+        /// Optional `receiver` argument (the `this` binding for accessor
+        /// getters). `None` when the call omits it: the target stands in.
+        receiver: Option<Box<Expr>>,
     },
     ReflectSet {
         target: Box<Expr>,
@@ -2928,9 +2906,9 @@ pub enum Expr {
         value: Box<Expr>,
         /// Optional `receiver` argument (4th): the object actually written
         /// when the target's own/inherited descriptor allows it (observable
-        /// for Integer-Indexed exotic targets). Lowering supplies `target`
-        /// when the call omits it.
-        receiver: Box<Expr>,
+        /// for Integer-Indexed exotic targets). `None` when the call omits
+        /// it: the target stands in.
+        receiver: Option<Box<Expr>>,
     },
     /// Assignment PutValue for property references. Evaluates target/key/value
     /// in source order, performs ordinary [[Set]] with an explicit receiver,
@@ -3061,6 +3039,8 @@ pub enum Expr {
         /// rather than failing the whole build. `None` is the normal case
         /// (`paths` resolved to a finite set). In strict mode such a site is a
         /// compile error instead and never produces a node with this set.
+        /// With non-empty `paths` the site loads those modules, and `msg` is
+        /// the error of a run-time address that names none of them.
         deferred_error: Option<String>,
         /// #5389 Tier 2: `true` when this node came from a **synchronous**
         /// CommonJS `require(expr)` in a compiled external/compilePackages
@@ -3128,98 +3108,104 @@ pub enum PathWin32Method {
     MatchesGlob,
 }
 
-impl Expr {
-    /// The spelling of the symbol this expression names when the compiler knows
-    /// it: `@@__perry_wk_<name>` for a well-known symbol, the registry key for
-    /// `Symbol.for("key")`. A registry key in the well-known form has no
-    /// spelling, so a spelling names one symbol.
-    pub fn known_symbol(&self) -> Option<Cow<'_, str>> {
-        const WELL_KNOWN: &str = "@@__perry_wk_";
-        match self {
-            Expr::WellKnownSymbol(name) => Some(Cow::Owned(format!("{WELL_KNOWN}{name}"))),
-            Expr::SymbolFor(key) => match key.as_ref() {
-                Expr::String(key) if !key.starts_with(WELL_KNOWN) => Some(Cow::Borrowed(key)),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    /// Source byte offset of the expression, for the variants that carry one
-    /// (the construct's own position; 0 = built by the compiler with none).
-    pub fn byte_offset(&self) -> Option<u32> {
-        match self {
-            Expr::Binary { byte_offset, .. }
-            | Expr::Compare { byte_offset, .. }
-            | Expr::Call { byte_offset, .. }
-            | Expr::CallSpread { byte_offset, .. }
-            | Expr::NativeMethodCall { byte_offset, .. }
-            | Expr::PropertyGet { byte_offset, .. }
-            | Expr::PropertySet { byte_offset, .. }
-            | Expr::PropertyUpdate { byte_offset, .. }
-            | Expr::IndexGet { byte_offset, .. }
-            | Expr::IndexSet { byte_offset, .. }
-            | Expr::IndexUpdate { byte_offset, .. }
-            | Expr::Yield { byte_offset, .. }
-            | Expr::New { byte_offset, .. }
-            | Expr::NewDynamic { byte_offset, .. }
-            | Expr::NewDynamicSpread { byte_offset, .. }
-            | Expr::Closure { byte_offset, .. }
-            | Expr::Conditional { byte_offset, .. }
-            | Expr::StaticFieldSet { byte_offset, .. }
-            | Expr::Logical { byte_offset, .. }
-            | Expr::PutValueSet { byte_offset, .. }
-            | Expr::DynamicImport { byte_offset, .. }
-            | Expr::StaticMethodCall { byte_offset, .. }
-            | Expr::ObjectSuperMethodCall { byte_offset, .. } => Some(*byte_offset),
-            Expr::Await(_, o) | Expr::SuperCall(_, o) => Some(*o),
-            _ => None,
-        }
-    }
-}
+#[path = "expr_sources.rs"]
+mod sources;
 
 impl Expr {
-    /// A compound `o.k op= v` (13.15.3): the `PropertySet` whose value is a
-    /// `Binary` with a read of the same key at the same offset on its left.
-    /// That read is the compound's GetValue (step 2), its `UpdateGet` site;
-    /// the store is its PutValue. `None` for every other expression. A site
-    /// is (module, start, kind): the GetValue shares its start with the
-    /// store, and with any ordinary read standing at the same member start,
-    /// so a lookup tells them apart by this kind, never by the offset alone.
-    pub fn compound_get(&self) -> Option<&Expr> {
-        let Expr::PropertySet {
-            object,
-            property,
-            value,
-            byte_offset,
-            ..
-        } = self
-        else {
-            return None;
-        };
-        if *byte_offset == 0 || matches!(object.as_ref(), Expr::PrivateGuard { .. }) {
-            return None;
-        }
-        let Expr::Binary { left, .. } = value.as_ref() else {
-            return None;
-        };
-        match left.as_ref() {
-            Expr::PropertyGet {
-                property: p,
-                byte_offset: at,
-                ..
-            } if p == property && at == byte_offset => Some(left.as_ref()),
-            _ => None,
-        }
+    /// A closure literal with an empty capture list, as an object literal's
+    /// method often has. Its body can still use module-level bindings.
+    /// Evaluating it only makes a function object, so codegen may lower it at
+    /// more than one site.
+    pub fn is_standalone_function_literal(&self) -> bool {
+        matches!(self, Expr::Closure {
+            captures, captures_this: false, captures_new_target: false,
+            is_arrow: false, params, ..
+        } if captures.is_empty() && params.iter().all(|p| p.default.is_none()))
     }
-}
 
-impl Expr {
     /// The callable global fetch used by ordinary and spread-call lowering.
     /// Imported or locally shadowed functions named fetch are not this callee.
     pub fn is_global_fetch_callee(&self) -> bool {
         matches!(self, Expr::PropertyGet { object, property, .. }
             if matches!(object.as_ref(), Expr::GlobalGet(0)) && property == "fetch")
+    }
+}
+
+/// The kinds of value a program expression may evaluate to, as a bit set: the
+/// ECMA-262 language types (6.1) with `true` and `false` apart, an Object as
+/// a function, an Array, an ArrayBufferView or any other object. The solve
+/// (`perry-wpfacts` `value_kinds`) writes it, the check-mode witness reads it.
+pub struct ValueKinds;
+
+impl ValueKinds {
+    pub const NUMBER: u16 = 1 << 0;
+    pub const STRING: u16 = 1 << 1;
+    pub const TRUE: u16 = 1 << 2;
+    pub const NULL: u16 = 1 << 3;
+    pub const UNDEFINED: u16 = 1 << 4;
+    pub const BIGINT: u16 = 1 << 5;
+    pub const SYMBOL: u16 = 1 << 6;
+    pub const FALSE: u16 = 1 << 7;
+    pub const FUNCTION: u16 = 1 << 8;
+    pub const ARRAY: u16 = 1 << 9;
+    pub const VIEW: u16 = 1 << 10;
+    pub const OTHER: u16 = 1 << 11;
+    pub const OBJECTS: u16 = Self::FUNCTION | Self::ARRAY | Self::VIEW | Self::OTHER;
+    pub const ALL: u16 = (1 << 12) - 1;
+}
+
+impl Expr {
+    /// The site of a source [[Get]] or [[Call]] whose value the facts
+    /// describe: its position and what tells it from the other sites there.
+    /// The reads and calls of one member chain start at one offset, so a read
+    /// names its key, an element read `[]`, a call `key()`. `None`: another
+    /// expression, one the compiler built with no position, or a call that
+    /// returns the state of a hash chain (`crypto_chain`).
+    /// Neither is a dead-zone operation (`tdz_check`): it starts where a read
+    /// or call of the program does, and is none.
+    pub fn value_site(&self) -> Option<(u32, String)> {
+        if crate::tdz_check::is_dead_zone_op(self) {
+            return None;
+        }
+        let (offset, key) = match self {
+            Expr::PropertyGet {
+                property,
+                byte_offset,
+                ..
+            } => (*byte_offset, property.clone()),
+            Expr::IndexGet { element_offset, .. } => (*element_offset, "[]".to_string()),
+            Expr::Call {
+                callee,
+                byte_offset,
+                ..
+            }
+            | Expr::CallSpread {
+                callee,
+                byte_offset,
+                ..
+            } => match callee.as_ref() {
+                Expr::PropertyGet {
+                    object, property, ..
+                } if crate::crypto_chain::returns_chain_state(property)
+                    && matches!(object.as_ref(), Expr::NativeModuleRef(m) if m == "crypto") =>
+                {
+                    return None;
+                }
+                Expr::PropertyGet {
+                    property,
+                    byte_offset,
+                    ..
+                } => (*byte_offset, format!("{property}()")),
+                _ => (*byte_offset, "()".to_string()),
+            },
+            Expr::NativeMethodCall {
+                method,
+                byte_offset,
+                ..
+            } => (*byte_offset, format!("{method}()")),
+            _ => return None,
+        };
+        (offset != 0).then_some((offset, key))
     }
 }
 

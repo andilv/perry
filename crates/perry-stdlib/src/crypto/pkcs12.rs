@@ -19,12 +19,11 @@ unsafe fn validated_arguments(bundle: f64, options: f64) -> (Vec<u8>, Zeroizing<
         return (der, Zeroizing::default());
     }
     perry_runtime::validators::validate_object(options, "options");
-    let passphrase = match object_field_bits(options.to_bits(), b"passphrase") {
-        None => Zeroizing::default(),
-        Some(bits) if JSValue::from_bits(bits).is_undefined() => Zeroizing::default(),
-        Some(bits) => {
-            let value = f64::from_bits(bits);
-            let bytes = Zeroizing::new(match string_from_jsvalue(bits) {
+    let passphrase = match object_field_value(options.to_bits(), b"passphrase") {
+        value if value.is_undefined() => Zeroizing::default(),
+        value => {
+            let value = f64::from_bits(value.bits());
+            let bytes = Zeroizing::new(match string_from_jsvalue(value.to_bits()) {
                 Some(text) => text.into_bytes(),
                 None => buffer_source_bytes(value).unwrap_or_else(|| {
                     perry_runtime::validators::throw_invalid_arg_type(
@@ -220,23 +219,20 @@ mod openssl_backend {
 /// A `KeyObject` of type `private` for `pem` (or a surrogate), as
 /// `createPrivateKey` makes it.
 unsafe fn private_key_value(pem: &str) -> f64 {
-    let ptr = js_string_from_bytes(pem.as_ptr(), pem.len() as u32);
-    if let Some(asym_type) = classify_private_key_surrogate(pem) {
-        mark_keyobject_string(ptr, KeyKind::Private, asym_type);
-    }
-    nanbox_str(ptr)
+    let asym_type = classify_private_key_surrogate(pem).unwrap_or(0);
+    new_key_object(pem, KeyKind::Private, asym_type)
 }
 
 /// An `X509Certificate` for `der`.
 unsafe fn certificate_value(der: &[u8]) -> f64 {
     let buffer = alloc_buffer_from_slice(der);
-    js_crypto_x509_new(buffer as i64)
+    js_crypto_x509_new(perry_runtime::js_nanbox_pointer(buffer as i64))
 }
 
 /// `crypto.parsePKCS12(bundle[, options])` ->
 /// `{ privateKey, certificate, additionalCertificates }`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_crypto_parse_pkcs12(bundle: f64, options: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_crypto_parse_pkcs12(bundle: f64, options: f64) -> f64 {
     let (der, passphrase) = validated_arguments(bundle, options);
     let parts = parse(&der, &passphrase);
     let null = f64::from_bits(JSValue::null().bits());
@@ -286,7 +282,9 @@ mod zeroize_tests {
     /// #15740: the passphrase and the exported private key text clear on drop.
     #[test]
     fn passphrase_and_private_key_text_are_cleared_on_drop() {
-        let _: unsafe fn(f64, f64) -> (Vec<u8>, Zeroizing<Vec<u8>>) = validated_arguments;
+        type Bundle = Vec<u8>;
+        type Passphrase = Zeroizing<Vec<u8>>;
+        let _: unsafe fn(f64, f64) -> (Bundle, Passphrase) = validated_arguments;
         let _: fn(&Parts) -> Option<&Zeroizing<String>> = |parts| parts.private_key.as_ref();
     }
 }

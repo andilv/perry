@@ -101,7 +101,17 @@ pub(crate) unsafe fn nm_ctor_vm(
             crate::node_vm::js_vm_script_new(code, options),
         ));
     }
-    None
+    let arg = |index| nm_ctor_arg(args_ptr, args_len, index);
+    match method {
+        "Module" => Some(crate::node_vm::js_vm_module_constructor_error()),
+        "SourceTextModule" => Some(crate::node_vm::js_vm_source_text_module_new(arg(0), arg(1))),
+        "SyntheticModule" => Some(crate::node_vm::js_vm_synthetic_module_new(
+            arg(0),
+            arg(1),
+            arg(2),
+        )),
+        _ => None,
+    }
 }
 
 #[inline(always)]
@@ -112,9 +122,13 @@ pub(crate) unsafe fn nm_ctor_tls(
     args_len: usize,
 ) -> Option<f64> {
     if method == "SecureContext" {
-        return Some(crate::tls::js_tls_secure_context_new(nm_ctor_arg(
-            args_ptr, args_len, 0,
-        )));
+        let arg = |index| nm_ctor_arg(args_ptr, args_len, index);
+        return Some(crate::tls::js_tls_secure_context_new(
+            arg(0),
+            arg(1),
+            arg(2),
+            arg(3),
+        ));
     }
     crate::tls::construct_registered_tls_class(method, args_ptr, args_len)
 }
@@ -141,6 +155,10 @@ pub(crate) unsafe fn nm_ctor_readline(
     args_ptr: *const f64,
     args_len: usize,
 ) -> Option<f64> {
+    if module == "readline" && method == "Interface" {
+        let construct = crate::readline_helpers::CONSTRUCT_INTERFACE.get()?;
+        return Some(construct(args_ptr, args_len));
+    }
     if module == "readline/promises" && method == "Readline" {
         let output = nm_ctor_arg(args_ptr, args_len, 0);
         let options = nm_ctor_arg(args_ptr, args_len, 1);

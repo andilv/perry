@@ -264,10 +264,12 @@ pub(crate) unsafe fn selected_normalized_constant(
         }
     }
 
-    if property == "default" && !is_cjs_default_object && module_name != "process" {
-        if let Some(value) = cjs_default_export_value(module_name) {
-            return Some(value);
-        }
+    if property == "default"
+        && !is_cjs_default_object
+        && module_name != "process"
+        && let Some(value) = cjs_default_export_value(module_name)
+    {
+        return Some(value);
     }
 
     let module_name = if module_name == "process.namespace" {
@@ -360,6 +362,8 @@ pub(crate) unsafe fn selected_normalized_constant(
         // and `performance.nodeTiming`.
         "perf_hooks" => match property {
             "performance" => Some(crate::perf_hook_slots::performance_namespace()),
+            // The members of `performance`: the exports object lacks them.
+            "timeOrigin" | "nodeTiming" if is_cjs_default_object => None,
             "timeOrigin" => Some(crate::perf_clock::time_origin_ms()),
             "nodeTiming" => Some(crate::perf_hook_slots::js_perf_node_timing()),
             // `constants` is its own namespace in Node: sharing the `perf_hooks` tag would make
@@ -404,8 +408,8 @@ pub(crate) unsafe fn selected_normalized_constant(
         // (see `nm_const_*` below): this hub is live in every binary, so a
         // direct arm here would link that module's surface into programs
         // that never import it.
-        "process" | "inspector" | "inspector/promises" | "tls" | "zlib" | "zlib.constants"
-        | "http" | "https" | "cluster" => {
+        "process" | "console" | "inspector" | "inspector/promises" | "tls" | "zlib"
+        | "zlib.constants" | "http" | "https" | "cluster" => {
             let f = super::super::native_module_registry::nm_const_lookup(module_name)?;
             f(module_name, property, namespace_obj, is_cjs_default_object)
         }
@@ -415,9 +419,9 @@ pub(crate) unsafe fn selected_normalized_constant(
                 cjs_default_export_value("dns/promises")
             }
             _ => dns_lookup_flag_constant(property)
-                .or_else(|| dns_error_alias(property).map(&str_val)),
+                .or_else(|| dns_error_alias(property).map(str_val)),
         },
-        "dns/promises" => dns_error_alias(property).map(&str_val),
+        "dns/promises" => dns_error_alias(property).map(str_val),
         "async_hooks" => match property {
             "default" if !is_cjs_default_object => cjs_default_export_value("async_hooks"),
             "asyncWrapProviders" => {
@@ -511,9 +515,10 @@ pub(crate) unsafe fn selected_normalized_constant(
             // `const { open } = fs.promises` (and FileHandle dispatch) work.
             "promises" => Some(crate::node_submodules::commonjs_value("fs_promises")),
             // Platform-gated, so absent from the static callable table; the
-            // bound callable dispatches through the `fs` bucket.
+            // bound callable dispatches through the `fs` bucket. The compiled
+            // import installs that bucket: installing it here would link it
+            // into each program that reads a property of any builtin module.
             "lchmod" | "lchmodSync" if crate::fs::lchmod_is_callable_on_this_platform() => {
-                super::super::native_module_registry::js_nm_install_fs();
                 Some(bound_native_callable_export_value("fs", property))
             }
             _ => fs_const(property).or_else(|| fs_const_tail(property)),
@@ -828,6 +833,14 @@ pub(crate) fn native_module_constant_is_live(module_name: &str, property: &str) 
 
 /// The `fs.constants` values `fs_const_tail_lookup` does not hold.
 fn fs_const_head(prop: &str) -> Option<f64> {
+    // The CRT has no such flag, and only the owner's read and write bits.
+    #[cfg(windows)]
+    if prop == "O_NOFOLLOW"
+        || matches!(prop, "S_IXUSR" | "S_IRGRP" | "S_IWGRP" | "S_IXGRP")
+        || matches!(prop, "S_IROTH" | "S_IWOTH" | "S_IXOTH")
+    {
+        return None;
+    }
     let o_nofollow: f64 = {
         #[cfg(target_os = "macos")]
         {
@@ -849,7 +862,7 @@ fn fs_const_head(prop: &str) -> Option<f64> {
         }
         #[cfg(not(unix))]
         {
-            0x200 as f64
+            crate::fs::open_bits::O_CREAT as f64
         }
     };
     let o_trunc = {
@@ -859,7 +872,7 @@ fn fs_const_head(prop: &str) -> Option<f64> {
         }
         #[cfg(not(unix))]
         {
-            0x400 as f64
+            crate::fs::open_bits::O_TRUNC as f64
         }
     };
     let o_append = {
@@ -869,7 +882,7 @@ fn fs_const_head(prop: &str) -> Option<f64> {
         }
         #[cfg(not(unix))]
         {
-            0x8 as f64
+            crate::fs::open_bits::O_APPEND as f64
         }
     };
     let o_excl = {
@@ -879,7 +892,7 @@ fn fs_const_head(prop: &str) -> Option<f64> {
         }
         #[cfg(not(unix))]
         {
-            0x800 as f64
+            crate::fs::open_bits::O_EXCL as f64
         }
     };
 
@@ -959,9 +972,11 @@ pub(crate) fn os_dlopen_const_lookup(prop: &str) -> Option<f64> {
 static FS_CONST_TAIL_TABLE: &[(&str, f64)] = &[
     #[cfg(target_os = "linux")]
     ("O_DIRECT", (libc::O_DIRECT as i64) as f64),
+    #[cfg(windows)]
+    ("O_DIRECT", (0x0200_0000) as f64),
     #[cfg(unix)]
     ("O_DIRECTORY", (libc::O_DIRECTORY as i64) as f64),
-    #[cfg(all(not(unix), not(any(unix))))]
+    #[cfg(not(any(unix, windows)))]
     ("O_DIRECTORY", (0x10000) as f64),
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     ("O_DSYNC", (0x400000) as f64),
@@ -970,25 +985,29 @@ static FS_CONST_TAIL_TABLE: &[(&str, f64)] = &[
         not(any(any(target_os = "macos", target_os = "ios")))
     ))]
     ("O_DSYNC", (libc::O_DSYNC as i64) as f64),
+    #[cfg(windows)]
+    ("O_DSYNC", (0x0400_0000) as f64),
     #[cfg(target_os = "linux")]
     ("O_NOATIME", (libc::O_NOATIME as i64) as f64),
     #[cfg(unix)]
     ("O_NOCTTY", (libc::O_NOCTTY as i64) as f64),
-    #[cfg(all(not(unix), not(any(unix))))]
+    #[cfg(not(any(unix, windows)))]
     ("O_NOCTTY", (0) as f64),
     #[cfg(unix)]
     ("O_NONBLOCK", (libc::O_NONBLOCK as i64) as f64),
-    #[cfg(all(not(unix), not(any(unix))))]
+    #[cfg(not(any(unix, windows)))]
     ("O_NONBLOCK", (0x800) as f64),
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     ("O_SYMLINK", (0x200000) as f64),
     #[cfg(unix)]
     ("O_SYNC", (libc::O_SYNC as i64) as f64),
-    #[cfg(all(not(unix), not(any(unix))))]
+    #[cfg(windows)]
+    ("O_SYNC", (0x0800_0000) as f64),
+    #[cfg(not(any(unix, windows)))]
     ("O_SYNC", (0x101000) as f64),
     #[cfg(unix)]
     ("S_IFBLK", (libc::S_IFBLK as i64) as f64),
-    #[cfg(all(not(unix), not(any(unix))))]
+    #[cfg(not(any(unix, windows)))]
     ("S_IFBLK", (0x6000) as f64),
     #[cfg(unix)]
     ("S_IFCHR", (libc::S_IFCHR as i64) as f64),
@@ -1016,10 +1035,13 @@ static FS_CONST_TAIL_TABLE: &[(&str, f64)] = &[
     ("S_IFREG", (0x8000) as f64),
     #[cfg(unix)]
     ("S_IFSOCK", (libc::S_IFSOCK as i64) as f64),
-    #[cfg(all(not(unix), not(any(unix))))]
+    #[cfg(not(any(unix, windows)))]
     ("S_IFSOCK", (0xC000) as f64),
+    #[cfg(not(windows))]
     ("S_IRWXG", (0o070) as f64),
+    #[cfg(not(windows))]
     ("S_IRWXO", (0o007) as f64),
+    #[cfg(not(windows))]
     ("S_IRWXU", (0o700) as f64),
     ("UV_DIRENT_BLOCK", (7) as f64),
     ("UV_DIRENT_CHAR", (6) as f64),
@@ -1064,7 +1086,6 @@ fn fs_const_tail_lookup(prop: &str) -> Option<f64> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unnecessary_cast)]
 fn fs_const_tail_reference(prop: &str) -> Option<f64> {
     let v: Option<i64> = match prop {
         // libuv dirent types (uv.h `uv_dirent_type_t`).
@@ -1103,8 +1124,11 @@ fn fs_const_tail_reference(prop: &str) -> Option<f64> {
             Some(0)
         }
         // POSIX combined rwx permission masks (stable across platforms).
+        #[cfg(not(windows))]
         "S_IRWXU" => Some(0o700),
+        #[cfg(not(windows))]
         "S_IRWXG" => Some(0o070),
+        #[cfg(not(windows))]
         "S_IRWXO" => Some(0o007),
         // POSIX file-type masks (S_IFMT family) — stable across Linux/macOS.
         #[cfg(unix)]
@@ -1131,13 +1155,13 @@ fn fs_const_tail_reference(prop: &str) -> Option<f64> {
         "S_IFDIR" => Some(0x4000),
         #[cfg(not(unix))]
         "S_IFCHR" => Some(0x2000),
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         "S_IFBLK" => Some(0x6000),
         #[cfg(not(unix))]
         "S_IFIFO" => Some(0x1000),
         #[cfg(not(unix))]
         "S_IFLNK" => Some(0xA000),
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         "S_IFSOCK" => Some(0xC000),
         // OS-specific open() flags.
         #[cfg(unix)]
@@ -1160,13 +1184,19 @@ fn fs_const_tail_reference(prop: &str) -> Option<f64> {
         "O_DIRECT" => Some(libc::O_DIRECT as i64),
         #[cfg(target_os = "linux")]
         "O_NOATIME" => Some(libc::O_NOATIME as i64),
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         "O_DIRECTORY" => Some(0x10000),
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         "O_NOCTTY" => Some(0),
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         "O_NONBLOCK" => Some(0x800),
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        "O_SYNC" => Some(0x0800_0000),
+        #[cfg(windows)]
+        "O_DSYNC" => Some(0x0400_0000),
+        #[cfg(windows)]
+        "O_DIRECT" => Some(0x0200_0000),
+        #[cfg(not(any(unix, windows)))]
         "O_SYNC" => Some(0x101000),
         _ => None,
     };
@@ -1184,6 +1214,21 @@ pub(crate) unsafe fn nm_const_process(
     _is_cjs_default_object: bool,
 ) -> Option<f64> {
     crate::process::process_metadata_property(property)
+}
+
+/// `console._stdout` / `console._stderr`, registered by `js_nm_install_console()`.
+/// Undefined in a program that can hold no stdio stream.
+pub(crate) unsafe fn nm_const_console(
+    _module_name: &str,
+    property: &str,
+    _namespace_obj: f64,
+    _is_cjs_default_object: bool,
+) -> Option<f64> {
+    match property {
+        "_stdout" => crate::os_hook_slots::js_process_stdout_if_linked(),
+        "_stderr" => crate::os_hook_slots::js_process_stderr_if_linked(),
+        _ => None,
+    }
 }
 
 /// `node:inspector` constants/value exports — registered by `js_nm_install_inspector()` and
@@ -1248,7 +1293,6 @@ pub(crate) unsafe fn nm_const_tls(
     #[allow(unused_variables)] namespace_obj: f64,
     #[allow(unused_variables)] is_cjs_default_object: bool,
 ) -> Option<f64> {
-    #[allow(unused_variables)]
     let str_val = |s: &str| -> f64 {
         let ptr = crate::string::js_string_from_bytes(s.as_ptr(), s.len() as u32);
         f64::from_bits(JSValue::string_ptr(ptr).bits())
@@ -1332,7 +1376,9 @@ pub(crate) unsafe fn nm_const_http(
             "globalAgent" => Some(unsafe { http_global_agent_object() }),
             // #2519: `http.STATUS_CODES` maps status codes to reason phrases.
             "STATUS_CODES" => Some(unsafe { http_status_codes_object() }),
-            "WebSocket" => Some(crate::object::builtin_constructor_value("WebSocket")),
+            "WebSocket" | "CloseEvent" | "MessageEvent" => {
+                Some(crate::object::builtin_constructor_value(property))
+            }
             // #4974: `require('_http_server').kConnectionsCheckingInterval`
             // (the module aliases to "http" in cjs_wrap). Node exports a
             // Symbol used as `server[k]` to reach the connections-checking
@@ -1413,51 +1459,51 @@ mod fs_const_tail_table_tests {
 /// platforms). The verbatim reference + literal-universe oracle below runs
 /// on EVERY platform in CI, covering the sides not testable locally.
 static SQLITE_CONST_TABLE: &[(&str, f64)] = &[
-    ("SQLITE_ALTER_TABLE", (26.0) as f64),
-    ("SQLITE_ANALYZE", (28.0) as f64),
-    ("SQLITE_ATTACH", (24.0) as f64),
-    ("SQLITE_CHANGESET_ABORT", (2.0) as f64),
-    ("SQLITE_CHANGESET_CONFLICT", (3.0) as f64),
-    ("SQLITE_CHANGESET_CONSTRAINT", (4.0) as f64),
-    ("SQLITE_CHANGESET_DATA", (1.0) as f64),
-    ("SQLITE_CHANGESET_FOREIGN_KEY", (5.0) as f64),
-    ("SQLITE_CHANGESET_NOTFOUND", (2.0) as f64),
-    ("SQLITE_CHANGESET_OMIT", (0.0) as f64),
-    ("SQLITE_CHANGESET_REPLACE", (1.0) as f64),
-    ("SQLITE_COPY", (0.0) as f64),
-    ("SQLITE_CREATE_INDEX", (1.0) as f64),
-    ("SQLITE_CREATE_TABLE", (2.0) as f64),
-    ("SQLITE_CREATE_TEMP_INDEX", (3.0) as f64),
-    ("SQLITE_CREATE_TEMP_TABLE", (4.0) as f64),
-    ("SQLITE_CREATE_TEMP_TRIGGER", (5.0) as f64),
-    ("SQLITE_CREATE_TEMP_VIEW", (6.0) as f64),
-    ("SQLITE_CREATE_TRIGGER", (7.0) as f64),
-    ("SQLITE_CREATE_VIEW", (8.0) as f64),
-    ("SQLITE_CREATE_VTABLE", (29.0) as f64),
-    ("SQLITE_DELETE", (9.0) as f64),
-    ("SQLITE_DENY", (1.0) as f64),
-    ("SQLITE_DETACH", (25.0) as f64),
-    ("SQLITE_DROP_INDEX", (10.0) as f64),
-    ("SQLITE_DROP_TABLE", (11.0) as f64),
-    ("SQLITE_DROP_TEMP_INDEX", (12.0) as f64),
-    ("SQLITE_DROP_TEMP_TABLE", (13.0) as f64),
-    ("SQLITE_DROP_TEMP_TRIGGER", (14.0) as f64),
-    ("SQLITE_DROP_TEMP_VIEW", (15.0) as f64),
-    ("SQLITE_DROP_TRIGGER", (16.0) as f64),
-    ("SQLITE_DROP_VIEW", (17.0) as f64),
-    ("SQLITE_DROP_VTABLE", (30.0) as f64),
-    ("SQLITE_FUNCTION", (31.0) as f64),
-    ("SQLITE_IGNORE", (2.0) as f64),
-    ("SQLITE_INSERT", (18.0) as f64),
-    ("SQLITE_OK", (0.0) as f64),
-    ("SQLITE_PRAGMA", (19.0) as f64),
-    ("SQLITE_READ", (20.0) as f64),
-    ("SQLITE_RECURSIVE", (33.0) as f64),
-    ("SQLITE_REINDEX", (27.0) as f64),
-    ("SQLITE_SAVEPOINT", (32.0) as f64),
-    ("SQLITE_SELECT", (21.0) as f64),
-    ("SQLITE_TRANSACTION", (22.0) as f64),
-    ("SQLITE_UPDATE", (23.0) as f64),
+    ("SQLITE_ALTER_TABLE", 26.0_f64),
+    ("SQLITE_ANALYZE", 28.0_f64),
+    ("SQLITE_ATTACH", 24.0_f64),
+    ("SQLITE_CHANGESET_ABORT", 2.0_f64),
+    ("SQLITE_CHANGESET_CONFLICT", 3.0_f64),
+    ("SQLITE_CHANGESET_CONSTRAINT", 4.0_f64),
+    ("SQLITE_CHANGESET_DATA", 1.0_f64),
+    ("SQLITE_CHANGESET_FOREIGN_KEY", 5.0_f64),
+    ("SQLITE_CHANGESET_NOTFOUND", 2.0_f64),
+    ("SQLITE_CHANGESET_OMIT", 0.0_f64),
+    ("SQLITE_CHANGESET_REPLACE", 1.0_f64),
+    ("SQLITE_COPY", 0.0_f64),
+    ("SQLITE_CREATE_INDEX", 1.0_f64),
+    ("SQLITE_CREATE_TABLE", 2.0_f64),
+    ("SQLITE_CREATE_TEMP_INDEX", 3.0_f64),
+    ("SQLITE_CREATE_TEMP_TABLE", 4.0_f64),
+    ("SQLITE_CREATE_TEMP_TRIGGER", 5.0_f64),
+    ("SQLITE_CREATE_TEMP_VIEW", 6.0_f64),
+    ("SQLITE_CREATE_TRIGGER", 7.0_f64),
+    ("SQLITE_CREATE_VIEW", 8.0_f64),
+    ("SQLITE_CREATE_VTABLE", 29.0_f64),
+    ("SQLITE_DELETE", 9.0_f64),
+    ("SQLITE_DENY", 1.0_f64),
+    ("SQLITE_DETACH", 25.0_f64),
+    ("SQLITE_DROP_INDEX", 10.0_f64),
+    ("SQLITE_DROP_TABLE", 11.0_f64),
+    ("SQLITE_DROP_TEMP_INDEX", 12.0_f64),
+    ("SQLITE_DROP_TEMP_TABLE", 13.0_f64),
+    ("SQLITE_DROP_TEMP_TRIGGER", 14.0_f64),
+    ("SQLITE_DROP_TEMP_VIEW", 15.0_f64),
+    ("SQLITE_DROP_TRIGGER", 16.0_f64),
+    ("SQLITE_DROP_VIEW", 17.0_f64),
+    ("SQLITE_DROP_VTABLE", 30.0_f64),
+    ("SQLITE_FUNCTION", 31.0_f64),
+    ("SQLITE_IGNORE", 2.0_f64),
+    ("SQLITE_INSERT", 18.0_f64),
+    ("SQLITE_OK", 0.0_f64),
+    ("SQLITE_PRAGMA", 19.0_f64),
+    ("SQLITE_READ", 20.0_f64),
+    ("SQLITE_RECURSIVE", 33.0_f64),
+    ("SQLITE_REINDEX", 27.0_f64),
+    ("SQLITE_SAVEPOINT", 32.0_f64),
+    ("SQLITE_SELECT", 21.0_f64),
+    ("SQLITE_TRANSACTION", 22.0_f64),
+    ("SQLITE_UPDATE", 23.0_f64),
 ];
 
 fn sqlite_const_lookup(prop: &str) -> Option<f64> {
@@ -1468,7 +1514,6 @@ fn sqlite_const_lookup(prop: &str) -> Option<f64> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unnecessary_cast)]
 fn sqlite_const_reference(prop: &str) -> Option<f64> {
     Some(match prop {
         "SQLITE_CHANGESET_DATA" => 1.0,

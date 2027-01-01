@@ -98,7 +98,7 @@ jobs:
           toolchain: 'nightly-2026-10-04'
           targets: ${{ matrix.target }}
 
-      - uses: ./.github/actions/setup-llvm22
+      - uses: ./.github/actions/setup-llvm23
         if: steps.filter.outputs.run == 'true'
 
       - uses: Swatinem/rust-cache@v2

@@ -3,7 +3,7 @@
 //! `RUST_TEST_THREADS=1`, like every perry-runtime test.
 
 use super::*;
-use crate::embedded_agent::{perry_embedded_agent_run_v2, EmbeddedMain};
+use crate::embedded_agent::{EmbeddedMain, perry_embedded_agent_run_v2};
 use std::ffi::CString;
 use std::path::Path;
 use std::sync::Mutex;
@@ -437,7 +437,12 @@ fn a_child_process_starts_in_the_agent_directory_with_the_agent_environment() {
     let mut lines = out.lines();
     assert_eq!(
         lines.next().map(|l| l.trim().to_lowercase()),
-        Some(base.to_string_lossy().to_lowercase())
+        // A child started in a verbatim directory reports the plain one.
+        Some(
+            base.to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_lowercase()
+        )
     );
     assert_eq!(lines.next().map(str::trim), Some("agent-env"));
     let _ = std::fs::remove_dir_all(&base);
@@ -544,11 +549,7 @@ mod claimed {
     }
 
     pub(super) unsafe extern "C" fn host_exit_code(_data: *mut c_void, child: *mut c_void) -> i32 {
-        if child as usize == 77 {
-            5
-        } else {
-            -1
-        }
+        if child as usize == 77 { 5 } else { -1 }
     }
 
     pub(super) unsafe extern "C" fn host_kill(

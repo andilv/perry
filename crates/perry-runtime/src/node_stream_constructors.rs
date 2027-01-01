@@ -45,12 +45,10 @@ pub(super) fn normalized_hwm(
     let mut value = crate::runtime_state_key!(b"highWaterMark").read_value(opts.get_nanbox_f64());
     let mut name = "options.highWaterMark";
     let mut selected = crate::runtime_state_key!(b"highWaterMark");
-    if value.to_bits() == TAG_UNDEFINED || value.to_bits() == TAG_NULL {
-        if duplex {
-            value = specific.read_value(opts.get_nanbox_f64());
-            name = specific_name;
-            selected = specific;
-        }
+    if (value.to_bits() == TAG_UNDEFINED || value.to_bits() == TAG_NULL) && duplex {
+        value = specific.read_value(opts.get_nanbox_f64());
+        name = specific_name;
+        selected = specific;
     }
     if value.to_bits() == TAG_UNDEFINED || value.to_bits() == TAG_NULL {
         #[cfg(test)]
@@ -60,10 +58,12 @@ pub(super) fn normalized_hwm(
         return default_hwm(object_mode);
     }
     value = selected.read_value(opts.get_nanbox_f64());
-    if let Some(n) = jsvalue_as_f64(value) {
-        if n.is_finite() && n >= 0.0 && n.floor() == n {
-            return n;
-        }
+    if let Some(n) = jsvalue_as_f64(value)
+        && n.is_finite()
+        && n >= 0.0
+        && n.floor() == n
+    {
+        return n;
     }
     let message = format!(
         "The value of \"{name}\" is out of range. It must be >= 0. Received {}",
@@ -80,27 +80,16 @@ fn normalized_default_encoding(opts: &RuntimeHandle<'_>) -> f64 {
     validate_stream_encoding(value);
     value
 }
-fn validate_stream_encoding(value: f64) {
-    if crate::buffer::js_buffer_is_encoding(value) == 0 {
-        let scope = crate::gc::RuntimeHandleScope::new();
-        let value = scope.root_nanbox_f64(value);
-        let text = crate::value::js_jsvalue_to_string(value.get_nanbox_f64());
-        let text = crate::object::encoding_name(f64::from_bits(JSValue::string_ptr(text).bits()));
-        crate::fs::validate::throw_type_error_with_code(
-            &format!("Unknown encoding: {text}"),
-            "ERR_UNKNOWN_ENCODING",
-        );
-    }
-}
-
+pub(super) use crate::validators::validate_encoding as validate_stream_encoding;
 // #1537: the platform-default highWaterMark, settable at runtime via
 // `stream.setDefaultHighWaterMark(objectMode, value)`. Node's defaults are
-// 65536 bytes for byte streams and 16 for objectMode; both are mutable for
+// `STREAM_HIGH_WATER_MARK` for byte streams and 16 for objectMode; both are mutable for
 // the lifetime of the process (Perry tracks them per-thread, matching its
 // per-thread runtime model). Streams constructed without an explicit
 // `highWaterMark` inherit the current default for their mode.
 thread_local! {
-    static DEFAULT_HWM_BYTE: std::cell::Cell<f64> = const { std::cell::Cell::new(65536.0) };
+    static DEFAULT_HWM_BYTE: std::cell::Cell<f64> =
+        const { std::cell::Cell::new(perry_abi::STREAM_HIGH_WATER_MARK as f64) };
     static DEFAULT_HWM_OBJECT: std::cell::Cell<f64> = const { std::cell::Cell::new(16.0) };
 }
 
@@ -151,12 +140,20 @@ pub(super) fn readable_encoding_value(stream: f64) -> f64 {
     get_hidden_value(stream, Slot::ReadableEncoding).unwrap_or(f64::from_bits(TAG_NULL))
 }
 
+/// The encoding of node's `new StringDecoder(encoding)`: none is UTF-8, and one
+/// that nobody knows throws.
 pub(super) fn normalize_readable_encoding(encoding: f64) -> f64 {
-    if JSValue::from_bits(encoding.to_bits()).is_any_string() {
-        encoding
-    } else {
-        f64::from_bits(TAG_NULL)
+    let value = JSValue::from_bits(encoding.to_bits());
+    if value.is_null()
+        || value.is_undefined()
+        || value.is_any_string() && crate::value::js_is_truthy(encoding) == 0
+    {
+        return super::literal_string_value(b"utf8");
     }
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let encoding = scope.root_nanbox_f64(encoding);
+    crate::validators::validate_encoding(encoding.get_nanbox_f64());
+    encoding.get_nanbox_f64()
 }
 
 pub(super) fn set_visible_readable_encoding(stream: f64, encoding: f64) {
@@ -213,6 +210,9 @@ pub(super) fn mark_writable_finished(stream: f64) {
 pub(super) fn set_visible_closed(stream: f64, closed: bool) {
     let value = if closed { TAG_TRUE } else { TAG_FALSE };
     set_hidden_value(stream, Slot::Closed, f64::from_bits(value));
+    if closed {
+        super::state_record::note_side_closed(stream, Slot::Closed);
+    }
 }
 
 pub(super) fn mark_stream_closed(stream: f64) {
@@ -259,6 +259,7 @@ pub(super) fn init_readable_state(
         f64::from_bits(TAG_NULL)
     });
     let pipes = scope.root_nanbox_f64(box_pointer(crate::array::js_array_alloc(0).cast()));
+    let buffer = scope.root_nanbox_f64(box_pointer(crate::array::js_array_alloc(0).cast()));
     let bool_value = |on| f64::from_bits(if on { TAG_TRUE } else { TAG_FALSE });
     super::state_record::initialize_slots(
         stream.get_nanbox_f64(),
@@ -280,6 +281,7 @@ pub(super) fn init_readable_state(
             (StateData::ReadableBuffered, 0.0),
             (StateData::ReadableHwm, hwm),
             (StateData::Pipes, pipes.get_nanbox_f64()),
+            (StateData::ReadableChunks, buffer.get_nanbox_f64()),
         ],
     );
     install_readable_state_view(stream.get_nanbox_f64());
@@ -450,7 +452,9 @@ mod pipeline;
 #[path = "node_stream_constructors/web_adapter.rs"]
 mod web_adapter;
 
-pub(crate) use builders::{ensure_lazy_stream, event_emitter_init, init_readable_native};
+pub(crate) use builders::{
+    StreamInit, ensure_lazy_stream, event_emitter_init, init_readable_native, reads_a_source,
+};
 pub use builders::{
     init_transform_in_place, init_writable_payload_in_place,
     js_event_emitter_async_resource_subclass_init, js_event_emitter_subclass_init,
@@ -468,6 +472,7 @@ pub use event_emitter_new::{
     js_event_emitter_object_new,
 };
 pub(crate) use native_birth::init_readable_in_slots;
+pub use native_birth::js_node_stream_is_own_instance;
 
 pub use introspection::{
     js_node_stream_add_abort_signal, js_node_stream_get_default_hwm,
@@ -481,21 +486,23 @@ pub use introspection::{
 // `use super::*`. Re-export both so those paths resolve.
 pub(crate) use introspection::{attach_abort_signal, bool_value};
 
+pub(crate) use pipeline::pipeline_with_options;
+pub(super) use pipeline::read_function_stage;
 pub use pipeline::{
     js_node_stream_compose, js_node_stream_compose_args, js_node_stream_duplex_from_options,
     js_node_stream_duplex_pair, js_node_stream_finished, js_node_stream_pipeline,
 };
 
+pub use web_adapter::{
+    async_iterable_to_web, js_node_stream_duplex_from_web, js_node_stream_duplex_to_web,
+    js_node_stream_from_web, js_node_stream_readable_from_web, js_node_stream_readable_to_web,
+    js_node_stream_to_web, js_node_stream_writable_from_web, js_node_stream_writable_to_web,
+    js_register_node_stream_web_adapter_callbacks, js_register_web_compression_stream_constructors,
+    js_register_web_stream_constructors,
+};
 pub(crate) use web_adapter::{
     construct_web_stream, js_node_stream_duplex_to_web_method_value,
     js_node_stream_readable_to_web_method_value, js_node_stream_writable_to_web_method_value,
-};
-pub use web_adapter::{
-    js_node_stream_duplex_from_web, js_node_stream_duplex_to_web, js_node_stream_from_web,
-    js_node_stream_readable_from_web, js_node_stream_readable_to_web, js_node_stream_to_web,
-    js_node_stream_writable_from_web, js_node_stream_writable_to_web,
-    js_register_node_stream_web_adapter_callbacks, js_register_web_compression_stream_constructors,
-    js_register_web_stream_constructors,
 };
 
 pub use crate::array::subclass_init::js_array_subclass_init;

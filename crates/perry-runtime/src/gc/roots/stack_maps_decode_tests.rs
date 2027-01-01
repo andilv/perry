@@ -41,15 +41,13 @@ mod tests {
         }
     }
 
+    type DerivedRecord = (u32, Vec<(u16, i32)>, Vec<(u32, u16, i32)>, bool);
+
     /// Build one compact blob, mirroring `perry-codegen/src/gc_map.rs` (v4).
     /// `records` is `(instruction_offset, roots, derived, repeat)` — roots as
     /// `(dwarf_reg, offset)`, derived as `(base_index, dwarf_reg, offset)`;
     /// empty lists with `repeat` set encode the repeat flag.
-    #[allow(clippy::type_complexity)]
-    fn one_map_with_derived(
-        function: u64,
-        records: &[(u32, Vec<(u16, i32)>, Vec<(u32, u16, i32)>, bool)],
-    ) -> &'static [u8] {
+    fn one_map_with_derived(function: u64, records: &[DerivedRecord]) -> &'static [u8] {
         let mut offsets = Vec::new();
         let mut stream = Vec::new();
         for (instruction_offset, roots, derived, repeat) in records {
@@ -85,9 +83,11 @@ mod tests {
         super::super::lazy::test_section_at(0, &[(function, 32, offsets, stream)])
     }
 
+    type RootRecord = (u32, Vec<(u16, i32)>, bool);
+
     /// The v3-shaped builder every existing test uses: roots only.
-    fn one_map(function: u64, records: &[(u32, Vec<(u16, i32)>, bool)]) -> &'static [u8] {
-        let with_derived: Vec<(u32, Vec<(u16, i32)>, Vec<(u32, u16, i32)>, bool)> = records
+    fn one_map(function: u64, records: &[RootRecord]) -> &'static [u8] {
+        let with_derived: Vec<DerivedRecord> = records
             .iter()
             .map(|(off, roots, repeat)| (*off, roots.clone(), Vec::new(), *repeat))
             .collect();
@@ -101,7 +101,7 @@ mod tests {
     #[test]
     fn decodes_frame_location() {
         let bytes = simple(0x1000, 0x10, -8);
-        let (records, roots, _) = parse_gc_map(&bytes, 0).expect("valid map");
+        let (records, roots, _) = parse_gc_map(bytes, 0).expect("valid map");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].pc, 0x1010);
         assert_eq!(records[0].function_address, 0x1000);
@@ -150,7 +150,7 @@ mod tests {
                 ((origin + 0x40) as u64, 32, vec![(0x10, vec![(29, -16)])]),
             ],
         );
-        let (records, _, _) = parse_gc_map(&blob, origin).expect("valid map");
+        let (records, _, _) = parse_gc_map(blob, origin).expect("valid map");
         let starts: Vec<usize> = records.iter().map(|r| r.function_address).collect();
         assert_eq!(starts, [origin - 0x3000, origin + 0x40]);
 
@@ -168,9 +168,9 @@ mod tests {
         let mut records = Vec::new();
         let mut roots = Vec::new();
         let mut derived = Vec::new();
-        append_gc_map_section(&mut records, &mut roots, &mut derived, &first, 0)
+        append_gc_map_section(&mut records, &mut roots, &mut derived, first, 0)
             .expect("first image map");
-        append_gc_map_section(&mut records, &mut roots, &mut derived, &second, 0)
+        append_gc_map_section(&mut records, &mut roots, &mut derived, second, 0)
             .expect("second image map");
 
         assert_eq!(records.len(), 2);
@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn an_older_initializer_finishing_last_cannot_replace_a_newer_snapshot() {
-        use std::sync::{mpsc, Arc};
+        use std::sync::{Arc, mpsc};
 
         fn index_for(function: u64) -> StackMapIndex {
             let mut records = Vec::new();
@@ -193,7 +193,7 @@ mod tests {
                 &mut records,
                 &mut roots,
                 &mut derived,
-                &simple(function, 0x20, -8),
+                simple(function, 0x20, -8),
                 0,
             )
             .expect("valid test map");
@@ -459,7 +459,7 @@ mod tests {
                 (0x30, vec![], true),
             ],
         );
-        let (records, roots, _) = parse_gc_map(&bytes, 0).expect("valid map");
+        let (records, roots, _) = parse_gc_map(bytes, 0).expect("valid map");
         assert_eq!(records.len(), 3);
         assert_eq!(roots.len(), 2, "the repeats must not append new roots");
         for record in &records {
@@ -482,7 +482,7 @@ mod tests {
                 (0x20, vec![], vec![], true),
             ],
         );
-        let (records, roots, derived) = parse_gc_map(&bytes, 0).expect("valid map");
+        let (records, roots, derived) = parse_gc_map(bytes, 0).expect("valid map");
         assert_eq!(records.len(), 2);
         assert_eq!(roots.len(), 2);
         assert_eq!(
@@ -512,7 +512,7 @@ mod tests {
         let bytes =
             one_map_with_derived(0x1000, &[(0x10, vec![(29, -8)], vec![(1, 31, 24)], false)]);
         assert!(
-            parse_gc_map(&bytes, 0).is_none(),
+            parse_gc_map(bytes, 0).is_none(),
             "base index 1 of 1 roots must not decode"
         );
     }
@@ -520,7 +520,7 @@ mod tests {
     #[test]
     fn decodes_negative_and_ascending_root_offsets() {
         let bytes = one_map(0x1000, &[(0, vec![(29, -64), (29, -8), (31, 24)], false)]);
-        let (_, roots, _) = parse_gc_map(&bytes, 0).expect("valid map");
+        let (_, roots, _) = parse_gc_map(bytes, 0).expect("valid map");
         assert_eq!(
             roots,
             vec![
@@ -546,7 +546,7 @@ mod tests {
         // stack allocation — 66 root slots in one real module. A single FP/SP
         // bit cannot express that, which is what forced the 2-bit base tag.
         let bytes = one_map(0x1000, &[(0x10, vec![(19, -40), (29, -8)], false)]);
-        let (_, roots, _) = parse_gc_map(&bytes, 0).expect("valid map");
+        let (_, roots, _) = parse_gc_map(bytes, 0).expect("valid map");
         assert_eq!(
             roots,
             vec![
@@ -690,8 +690,8 @@ mod tests {
     }
 
     /// A safepoint at the end of A must not be matched for an `ip` early in B
-    /// just because it falls inside the ±16 window: the walker would use A's
-    /// frame offsets against B's frame and rewrite unrelated words.
+    /// just because it is close: the walker would use A's frame offsets
+    /// against B's frame and rewrite unrelated words.
     #[test]
     fn rejects_a_record_from_an_adjacent_function() {
         let blob = super::super::lazy::test_blob_multi(&[
@@ -704,14 +704,42 @@ mod tests {
             index.match_records(0x2004).is_none(),
             "a record from the previous function must not match"
         );
-        // A same-function near-match is still accepted — requiring an exact pc
-        // would drop it, and the measured suite has one.
-        let matched = index
-            .match_records(0x2038)
-            .expect("same-function near match");
+        // Close to a record of its own function is not a match either: that
+        // record describes another call.
+        for ip in [0x2038usize, 0x203f, 0x2041, 0x2048] {
+            assert!(index.match_records(ip).is_none(), "ip {ip:#x}");
+        }
+        let matched = index.match_records(0x2040).expect("the record's own pc");
         assert_eq!(index.materialise(Some(&matched)).len(), 1);
         // Below every mapped function there is nothing to match.
         assert!(index.match_records(0x800).is_none());
+    }
+
+    /// A function without records is absent from the map, so an `ip` in it is
+    /// looked up in the mapped function before it. That function's last call
+    /// does not return, so its record sits at its end address, the unmapped
+    /// function's first byte. A wrapper's first call returns 9 bytes in on
+    /// x86-64 (`push rbp; mov rbp, rsp; call`) and 12 on aarch64 (`stp; mov;
+    /// bl`): a different call, and no record. Both indexes answer the same.
+    #[test]
+    fn a_function_without_records_borrows_none_from_the_one_before_it() {
+        let blob = super::super::lazy::test_blob_multi(&[
+            (0x1000, 32, vec![(0x100, vec![(29, -8)])]),
+            (0x2000, 32, vec![(0x40, vec![(29, -8)])]),
+        ]);
+        let index = super::super::build_index_from_sections(
+            vec![blob],
+            &[0],
+            super::super::IndexMode::CrossCheck,
+        );
+        // The mapped function's own trailing call still has its record.
+        assert!(index.match_records(0x1100).is_some());
+        for ip in [0x1109usize, 0x110c] {
+            assert!(
+                index.match_records(ip).is_none(),
+                "ip {ip:#x} is a call of the unmapped function"
+            );
+        }
     }
 
     /// TWO function-table entries can carry the SAME relocated address — one
@@ -889,7 +917,7 @@ mod fp_offset_trailing_sub_tests {
     const NOP: u32 = 0xD503_201F;
 
     // The three prologue words #7394 was measured on, read out of
-    // `perry_fn_test_gap_gc_call_argument_rooting_ts__run` at +0x20:
+    // `perry_fn_call_argument_rooting_ts__run` at +0x20:
     //
     //     9101c3fd   add x29, sp, #0x70
     //     d14007ff   sub sp, sp, #0x1, lsl #12
@@ -989,7 +1017,7 @@ mod fp_offset_trailing_sub_tests {
 /// #7984: the prologue shape LLVM emits when SVE is on.
 ///
 /// Every word here was read out of a real aarch64-Linux binary with
-/// `objdump -d` — `benchmarks/gc_ratchet/probes/01_nursery_churn.ts` built by
+/// `objdump -d` — `benchmarks/gates/gc_ratchet/probes/01_nursery_churn.ts` built by
 /// this compiler with `PERRY_TARGET_CPU=neoverse-n2`, function `main`, which is
 /// the module body and carries 100 stack-map records. The same probe built
 /// `-mcpu=neoverse-n1` produces neither the interleaved stores nor the `addvl`,
@@ -1172,7 +1200,7 @@ mod sve_prologue_tests {
 #[cfg(test)]
 mod cross_check_tests {
     use super::super::{
-        build_index_from_sections, lazy, IndexMode, StackMapIndex, StackMapLocation,
+        IndexMode, StackMapIndex, StackMapLocation, build_index_from_sections, lazy,
     };
 
     fn two_function_index() -> StackMapIndex {
@@ -1231,7 +1259,7 @@ mod cross_check_tests {
     /// trailing record and found nothing for every ip in B; the lazy index
     /// attributed A's trailing frame to B.
     ///
-    /// Here B has a record 8 bytes in, inside the window of its start, so a
+    /// Here B has a record 8 bytes in. A
     /// lookup of A's trailing return address by "the function containing ip"
     /// gets B's live set — B's slots read and rewritten in A's frame.
     fn trailing_call_index() -> StackMapIndex {

@@ -72,8 +72,7 @@ pub(crate) const INTERNAL_WORD_TAG: u64 = 0x7FFE_0000_0000_0000;
 /// String pointer tag: 0x7FFF_XXXX_XXXX_XXXX (48 bits for string pointer)
 pub(crate) const STRING_TAG: u64 = 0x7FFF_0000_0000_0000;
 
-/// Small String Optimization (SSO) — tier 1 #2 per
-/// `docs/memory-perf-roadmap.md`. A string of length 0..=5 bytes
+/// Small String Optimization (SSO). A string of length 0..=5 bytes
 /// encodes inline in the 48-bit NaN-box payload instead of
 /// allocating a `StringHeader`. Layout:
 ///
@@ -101,13 +100,18 @@ pub(crate) const STRING_TAG: u64 = 0x7FFF_0000_0000_0000;
 /// accepts BOTH tags) + `string_bytes()` (which decodes either
 /// form to a (ptr, len) slice view).
 pub(crate) const SHORT_STRING_TAG: u64 = 0x7FF9_0000_0000_0000;
+/// A growing string (`string::growing`): payload bit 47, then the address of
+/// its cell shifted right by [`GROWING_STRING_ADDR_SHIFT`]. An inline string's
+/// length byte is at most 5, so bit 47 tells the two apart. The shift is what
+/// makes room for that bit: a Linux AArch64 address uses all 48.
+pub(crate) const GROWING_STRING_TAG: u64 = SHORT_STRING_TAG | (1 << 47);
+pub(crate) const GROWING_STRING_ADDR_SHIFT: u32 = 3;
 pub(crate) const SHORT_STRING_LEN_SHIFT: u64 = 40;
 // Length byte at bits 40..=47 (byte index 5 from LSB). Not
 // 0x00FF_0000_0000_0000 — that would be byte 6, overlapping the
 // tag.
 pub(crate) const SHORT_STRING_LEN_MASK: u64 = 0x0000_FF00_0000_0000;
 // Data bytes at bits 0..=39 (5 bytes, byte indices 0..=4 from LSB).
-pub(crate) const SHORT_STRING_DATA_MASK: u64 = 0x0000_00FF_FFFF_FFFF;
 pub const SHORT_STRING_MAX_LEN: usize = 5;
 
 /// BigInt pointer tag: 0x7FFA_XXXX_XXXX_XXXX (48 bits for bigint pointer)
@@ -128,47 +132,6 @@ pub(crate) const TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
 #[unsafe(no_mangle)]
 pub static PERRY_NANBOX_OPERANDS: [u64; crate::codegen_abi::NANBOX_OPERANDS.len()] =
     crate::codegen_abi::NANBOX_OPERANDS;
-
-#[cfg(test)]
-mod nanbox_operand_tests {
-    use super::*;
-
-    #[test]
-    fn the_operand_table_holds_this_files_tags() {
-        let table = &PERRY_NANBOX_OPERANDS;
-        let pointer_floor = POINTER_TAG + crate::codegen_abi::RECEIVER_HANDLE_FLOOR as u64;
-        for (name, value) in [
-            ("POINTER_TAG", POINTER_TAG),
-            ("TAG_HOLE", TAG_HOLE),
-            ("TAG_MASK", TAG_MASK),
-            ("TAG_UNDEFINED", TAG_UNDEFINED),
-            ("-TAG_UNDEFINED", TAG_UNDEFINED.wrapping_neg()),
-            ("-POINTER_TAG", POINTER_TAG.wrapping_neg()),
-            ("STRING_TAG", STRING_TAG),
-            ("SHORT_STRING_TAG", SHORT_STRING_TAG),
-            (
-                "-(POINTER_TAG + handle floor)",
-                pointer_floor.wrapping_neg(),
-            ),
-            ("TAG_TRUE", TAG_TRUE),
-            ("INTERNAL_WORD_TAG", INTERNAL_WORD_TAG),
-            ("BIGINT_TAG", BIGINT_TAG),
-            ("TAG_TDZ", TAG_TDZ),
-            ("TAG_FALSE", TAG_FALSE),
-            ("TAG_NULL", TAG_NULL),
-            ("TAG_MARKER", TAG_MARKER),
-            ("canonical NaN", f64::NAN.to_bits()),
-        ] {
-            assert!(
-                table.contains(&value),
-                "PERRY_NANBOX_OPERANDS lost {name} ({value:#018x})"
-            );
-        }
-        // The rest are `perry_abi`'s documented spans and site-word masks;
-        // the table must hold exactly the list codegen maps operands to.
-        assert_eq!(table, &crate::codegen_abi::NANBOX_OPERANDS);
-    }
-}
 
 // ----- JS handle function-pointer types (used by handle.rs FFI setters) -----
 
@@ -309,3 +272,44 @@ pub static JS_NATIVE_ASYNC_LOCAL_STORAGE_SUBCLASS_INIT: AtomicPtr<()> =
 pub(crate) type JsNativeSubclassInitFn =
     unsafe extern "C" fn(*const u8, usize, *const u8, usize, f64, *const f64, usize) -> f64;
 pub static JS_NATIVE_SUBCLASS_INIT: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+#[cfg(test)]
+mod nanbox_operand_tests {
+    use super::*;
+
+    #[test]
+    fn the_operand_table_holds_this_files_tags() {
+        let table = &PERRY_NANBOX_OPERANDS;
+        let pointer_floor = POINTER_TAG + crate::codegen_abi::RECEIVER_HANDLE_FLOOR as u64;
+        for (name, value) in [
+            ("POINTER_TAG", POINTER_TAG),
+            ("TAG_HOLE", TAG_HOLE),
+            ("TAG_MASK", TAG_MASK),
+            ("TAG_UNDEFINED", TAG_UNDEFINED),
+            ("-TAG_UNDEFINED", TAG_UNDEFINED.wrapping_neg()),
+            ("-POINTER_TAG", POINTER_TAG.wrapping_neg()),
+            ("STRING_TAG", STRING_TAG),
+            ("SHORT_STRING_TAG", SHORT_STRING_TAG),
+            (
+                "-(POINTER_TAG + handle floor)",
+                pointer_floor.wrapping_neg(),
+            ),
+            ("TAG_TRUE", TAG_TRUE),
+            ("INTERNAL_WORD_TAG", INTERNAL_WORD_TAG),
+            ("BIGINT_TAG", BIGINT_TAG),
+            ("TAG_TDZ", TAG_TDZ),
+            ("TAG_FALSE", TAG_FALSE),
+            ("TAG_NULL", TAG_NULL),
+            ("TAG_MARKER", TAG_MARKER),
+            ("canonical NaN", f64::NAN.to_bits()),
+        ] {
+            assert!(
+                table.contains(&value),
+                "PERRY_NANBOX_OPERANDS lost {name} ({value:#018x})"
+            );
+        }
+        // The rest are `perry_abi`'s documented spans and site-word masks;
+        // the table must hold exactly the list codegen maps operands to.
+        assert_eq!(table, &crate::codegen_abi::NANBOX_OPERANDS);
+    }
+}

@@ -1,5 +1,5 @@
 //! Native internal methods and rooted Set/TestIntegrityLevel algorithms.
-use super::host_objects::{perry_host_object_is_v1, HostObjectResult};
+use super::host_objects::{HostObjectResult, perry_host_object_is_v1};
 use crate::gc::RuntimeHandleScope;
 use crate::value::{TAG_FALSE, TAG_NULL, TAG_TRUE, TAG_UNDEFINED};
 
@@ -55,7 +55,6 @@ pub(crate) fn operation(target: f64, kind: u32, argument: f64) -> Option<f64> {
         }
     }
     let value = value.get_nanbox_f64();
-    drop(scope);
     if result.status == 1 {
         crate::exception::throw_open(value);
     }

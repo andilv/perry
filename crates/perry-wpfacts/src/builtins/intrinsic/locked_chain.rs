@@ -25,6 +25,12 @@ pub(crate) fn object_proto_lacks(name: &str) -> bool {
     members::member(members::Family::Object, name).is_none()
 }
 
+/// Is a builtin object of kind `what` born with a null [[Prototype]] (a
+/// match's `groups`, a null-prototype realm record)?
+pub(crate) fn born_without_proto(what: &str) -> bool {
+    members::bobj_family(what) == Family::Box && members::box_chain(what) == members::BoxChain::Null
+}
+
 /// OHOP: `%Object.prototype%`'s intrinsic description holds `name` as a
 /// method (`hasOwnProperty`, `toString`, ...; `constructor` and the
 /// `__proto__` accessor are none): `derive::object_proto_member`.
@@ -55,10 +61,12 @@ pub(crate) fn family_chain_lacks(fam: NativeFamily, name: &str) -> bool {
 /// any of them is a write this lookup sees, with or without the realm held.
 pub(crate) fn native_chain(holder: &str) -> Vec<String> {
     // Each prototype under its constructor's name (`realm_proto_value`).
-    let mut out = vec![holder
-        .strip_suffix(".prototype")
-        .unwrap_or(holder)
-        .to_string()];
+    let mut out = vec![
+        holder
+            .strip_suffix(".prototype")
+            .unwrap_or(holder)
+            .to_string(),
+    ];
     let own = native_chain_start(holder);
     let mut at = own.and_then(|e| e.proto).and_then(members::realm_entry);
     while let Some(e) = at {
@@ -186,7 +194,9 @@ pub(crate) fn locked_chain_read(m: &Model, t: Tok, a: Atom) -> bool {
     // A Map or Set iterator, a RegExp, a Date: past its own keys the chain
     // reaches `%MapIteratorPrototype%` / `%SetIteratorPrototype%` /
     // `RegExp.prototype` / `Date.prototype`, whose declared image members
-    // are locked (DEC 250); every other key may be added there: not final.
+    // are locked (DEC 250), and so is the absence of `return` on an iterator's
+    // (`LockHolder::close_locked`); every other key may be added there: not
+    // final.
     if let Some(holder) = what.and_then(members::image_locked_prototype) {
         return image_member(m, holder, &m.atoms[a as usize]);
     }
@@ -207,16 +217,15 @@ pub(crate) fn locked_chain_defines(m: &Model, t: Tok, a: Atom) -> bool {
     // A RegExp, a Date, a Map/Set/String iterator: the locked prototype
     // (`members::image_locked_prototype`) defines `a` when its declaration
     // holds it (a locked absent key is final too, and defines nothing).
-    if let TokKind::Obj(tm, _) = m.toks[t as usize] {
-        if let TmplKind::BObj { what, .. } = m.tmpls[tm as usize].kind {
-            if let Some((holder, _)) = members::image_locked_prototype(what) {
-                return m.declarations.named(holder, m).is_some_and(|h| {
-                    m.declarations
-                        .property(h, &m.atoms[a as usize], m)
-                        .is_some()
-                });
-            }
-        }
+    if let TokKind::Obj(tm, _) = m.toks[t as usize]
+        && let TmplKind::BObj { what, .. } = m.tmpls[tm as usize].kind
+        && let Some((holder, _)) = members::image_locked_prototype(what)
+    {
+        return m.declarations.named(holder, m).is_some_and(|h| {
+            m.declarations
+                .property(h, &m.atoms[a as usize], m)
+                .is_some()
+        });
     }
     lock_family(m, t).is_some_and(|f| members::member(f, &m.atoms[a as usize]).is_some())
 }
@@ -225,22 +234,38 @@ pub(crate) fn locked_chain_defines(m: &Model, t: Tok, a: Atom) -> bool {
 /// `holder` is its realm-table name (`%GeneratorPrototype%`,
 /// `%MapIteratorPrototype%` …, the same declaration the runtime seals) and
 /// its lock holder; the lock's one decision (`perry_abi::lock::final_on`)
-/// classes the key: `constructor` stays writable, an image member is locked,
-/// an absent key may be added.
+/// classes the key ([`lock_key`]): `constructor` and a member its row declares
+/// replaceable stay writable, any other image member is locked, an absent key
+/// may be added (`return` not on every one: `LockHolder::close_locked`).
 fn image_member(m: &Model, (holder, lock): (&str, LockHolder), name: &str) -> bool {
-    use perry_abi::lock::{final_on, LockKey};
-    let key = if name == "constructor" {
-        LockKey::Constructor
-    } else if m
+    let image = m
         .declarations
         .named(holder, m)
-        .is_some_and(|h| m.declarations.property(h, name, m).is_some())
-    {
-        LockKey::Image
-    } else {
-        LockKey::Absent
-    };
-    final_on(lock, key)
+        .is_some_and(|h| m.declarations.property(h, name, m).is_some());
+    perry_abi::lock::final_on(lock, lock_key(lock, holder, name, image))
+}
+
+/// The lock's class of key `name` of the declared intrinsic prototype `holder`
+/// (`image`: the realm declares the member), as the runtime that builds the
+/// prototype from the same realm rows treats it.
+pub(crate) fn lock_key(
+    lock: LockHolder,
+    holder: &str,
+    name: &str,
+    image: bool,
+) -> perry_abi::lock::LockKey {
+    use perry_abi::lock::{LockKey, read_by_close, read_by_protocol};
+    match image {
+        _ if name == "constructor" => LockKey::Constructor,
+        true if members::replaceable(holder, name)
+            || (matches!(lock, LockHolder::Runtime(_)) && read_by_protocol(name)) =>
+        {
+            LockKey::Replaceable
+        }
+        true => LockKey::Image,
+        false if read_by_close(name) => LockKey::Close,
+        false => LockKey::Absent,
+    }
 }
 
 /// The family whose intrinsic chain the lock sees on `t`: `seed_family`'s,
@@ -253,7 +278,7 @@ fn image_member(m: &Model, (holder, lock): (&str, LockHolder), name: &str) -> bo
 fn lock_family(m: &Model, t: Tok) -> Option<Family> {
     match &m.toks[t as usize] {
         TokKind::ClassObj(c) => program_class_chain(m, *c).then_some(Family::Function),
-        TokKind::Obj(tm, _) if !m.virt_protos.contains_key(&t) => match &m.tmpls[*tm as usize] {
+        TokKind::Obj(tm, _) => match &m.tmpls[*tm as usize] {
             tm if matches!(tm.kind, TmplKind::Class { .. }) => {
                 (tm.parent.is_none() && tm.native_parent.is_none() && tm.parent_value.is_none())
                     .then_some(Family::Object)

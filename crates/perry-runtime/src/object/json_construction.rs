@@ -23,9 +23,11 @@ unsafe fn finish_inline_json_object(
     fields: &[(JSValue, JSValue)],
 ) -> *mut ObjectHeader {
     debug_assert!(crate::gc::gc_is_suppressed());
-    debug_assert!(fields
-        .iter()
-        .all(|(_, value)| !value.is_pointer() && !value.is_string()));
+    debug_assert!(
+        fields
+            .iter()
+            .all(|(_, value)| !value.is_pointer() && !value.is_string())
+    );
 
     let count = fields.len();
     let capacity = count.max(INLINE_SLOT_FLOOR);
@@ -241,7 +243,8 @@ pub(crate) unsafe fn object_from_json_fields_preinstalled(
             // final layout and old-to-young pages are published below.
             slots.add(index).write(value);
             let tag = value.bits() & crate::value::TAG_MASK;
-            saw_pointer |= tag == crate::value::POINTER_TAG || tag == crate::value::STRING_TAG;
+            saw_pointer |=
+                tag == crate::value::POINTER_TAG || crate::value::is_heap_string_bits(value.bits());
         }
     }
     // Initialize only physical slack, not fields that we immediately replace.
@@ -249,10 +252,8 @@ pub(crate) unsafe fn object_from_json_fields_preinstalled(
         // GC_STORE_AUDIT(INIT): physical slack is not a live shape field.
         slots.add(index).write(JSValue::undefined());
     }
-    if saw_pointer {
-        if let Some(batch) = batch {
-            batch.finish_json_slots(obj.cast(), slots.cast(), count);
-        }
+    if saw_pointer && let Some(batch) = batch {
+        batch.finish_json_slots(obj.cast(), slots.cast(), count);
     }
     obj
 }

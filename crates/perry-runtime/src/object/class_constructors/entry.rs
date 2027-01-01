@@ -1,6 +1,7 @@
 //! Compiled class entry and argument extraction from the current evaluation.
 use super::*;
 use crate::codegen_abi::LayoutWord;
+use crate::object::class_registry::dispatch::MethodParams;
 
 /// Fixed-arity captures occupy their compiled parameter slots. The memo names
 /// a data slot, never an environment: refresh the evaluation after allocation,
@@ -43,37 +44,37 @@ pub(super) unsafe fn call_class_object_captured_entry(
     // With no safepoint between extraction and entry, use the same flat
     // argument ABI as a declared constructor. The caller owns class/receiver
     // roots; the compiled body roots its live formal parameters before GC.
-    if let Some(dense) = crate::array::plain_call_spread_source(f64::from_bits(caps.bits())) {
-        if (*dense).capacity >= sig_caps {
-            let undef = f64::from_bits(crate::value::TAG_UNDEFINED);
-            let mut slots = [undef; INLINE_ARGS];
-            for (i, slot) in slots[..user_params].iter_mut().enumerate() {
-                *slot = if !args_ptr.is_null() && i < args_len {
-                    *args_ptr.add(i)
-                } else {
-                    undef
-                };
-            }
-            let words = crate::array::array_elements_ptr(dense) as *const f64;
-            let captures = &mut slots[user_params..total_params as usize];
-            for (i, slot) in captures.iter_mut().enumerate() {
-                *slot = *words.add(i);
-            }
-            // A hole needs the generic prototype-aware read, even in an
-            // otherwise canonical array. No values were published yet.
-            if captures
-                .iter()
-                .all(|slot| slot.to_bits() != crate::value::TAG_HOLE)
-            {
-                return Some(call_class_object_constructor_entry(
-                    classobj_value,
-                    inst,
-                    slots.as_ptr(),
-                    total_params as usize,
-                    ctor_ptr,
-                    total_params,
-                ));
-            }
+    if let Some(dense) = crate::array::plain_call_spread_source(f64::from_bits(caps.bits()))
+        && (*dense).capacity >= sig_caps
+    {
+        let undef = f64::from_bits(crate::value::TAG_UNDEFINED);
+        let mut slots = [undef; INLINE_ARGS];
+        for (i, slot) in slots[..user_params].iter_mut().enumerate() {
+            *slot = if !args_ptr.is_null() && i < args_len {
+                *args_ptr.add(i)
+            } else {
+                undef
+            };
+        }
+        let words = crate::array::array_elements_ptr(dense) as *const f64;
+        let captures = &mut slots[user_params..total_params as usize];
+        for (i, slot) in captures.iter_mut().enumerate() {
+            *slot = *words.add(i);
+        }
+        // A hole needs the generic prototype-aware read, even in an
+        // otherwise canonical array. No values were published yet.
+        if captures
+            .iter()
+            .all(|slot| slot.to_bits() != crate::value::TAG_HOLE)
+        {
+            return Some(call_class_object_constructor_entry(
+                classobj_value,
+                inst,
+                slots.as_ptr(),
+                total_params as usize,
+                ctor_ptr,
+                total_params,
+            ));
         }
     }
     let undef = f64::from_bits(crate::value::TAG_UNDEFINED);
@@ -89,9 +90,7 @@ pub(super) unsafe fn call_class_object_captured_entry(
             undef
         };
     }
-    for slot in &slots[..total_params as usize] {
-        scope.root_nanbox_cell(slot);
-    }
+    let _slots = scope.root_cells(&slots[..total_params as usize]);
     for i in 0..sig_caps as usize {
         *slots[user_params + i].get() =
             captures.with_const_ptr::<crate::array::ArrayHeader, _>(|array| {
@@ -125,9 +124,11 @@ pub(super) unsafe fn call_class_object_constructor_entry(
         inst as i64,
         args_ptr,
         args_len,
-        total_params,
-        false,
-        false,
+        MethodParams {
+            param_count: total_params,
+            has_synthetic_arguments: false,
+            has_rest: false,
+        },
         classobj_value,
     )
 }

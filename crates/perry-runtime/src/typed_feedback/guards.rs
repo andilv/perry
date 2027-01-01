@@ -4,9 +4,10 @@ use crate::codegen_abi::LayoutWord;
 // Public method receivers are JSValues. Unlike internal raw-address probes,
 // an ordinary positive subnormal must not be interpreted as a heap address.
 fn boxed_method_receiver_addr(bits: u64) -> usize {
-    match bits & TAG_MASK {
-        POINTER_TAG | STRING_TAG | BIGINT_TAG => normalize_raw_object_addr(bits),
-        _ => 0,
+    if crate::value::is_heap_ref_bits(bits) {
+        normalize_raw_object_addr(bits)
+    } else {
+        0
     }
 }
 
@@ -92,7 +93,7 @@ fn method_direct_call_contract(
     method_name_len: usize,
     expected_func_ptr: *const u8,
 ) -> (LayoutWord, u32, u16, u64, bool) {
-    let object_addr = normalize_raw_object_addr(receiver.to_bits());
+    let object_addr = boxed_method_receiver_addr(receiver.to_bits());
     let (shape_id, class_id, gc_type) = object_shape(object_addr);
     let Some(method_bytes) = method_name_bytes(method_name_ptr, method_name_len) else {
         return (shape_id, class_id, gc_type, 0, false);
@@ -176,7 +177,7 @@ fn class_field_get_contract(
     expected_field_index: u32,
     require_raw_f64: bool,
 ) -> (LayoutWord, u32, u16, bool) {
-    let object_addr = normalize_raw_object_addr(receiver.to_bits());
+    let object_addr = boxed_method_receiver_addr(receiver.to_bits());
     if object_addr == 0
         || expected_class_id == 0
         || !crate::object::shapes::is_layout_word(expected_shape_id.0)
@@ -235,7 +236,7 @@ fn class_field_fast_contract(
     expected_field_index: u32,
     require_raw_f64: bool,
 ) -> bool {
-    let object_addr = normalize_raw_object_addr(receiver.to_bits());
+    let object_addr = boxed_method_receiver_addr(receiver.to_bits());
     if object_addr == 0
         || expected_class_id == 0
         || !crate::object::shapes::is_layout_word(expected_shape_id.0)
@@ -358,7 +359,7 @@ pub extern "C" fn js_class_field_set_fallback(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_typed_feedback_native_call_method(
+pub(crate) unsafe extern "C-unwind" fn js_typed_feedback_native_call_method(
     site_id: u64,
     object: f64,
     method_name_ptr: *const i8,
@@ -447,7 +448,7 @@ pub(crate) unsafe fn native_call_method_at_site(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_typed_feedback_native_call_method_by_id(
+pub(crate) unsafe extern "C-unwind" fn js_typed_feedback_native_call_method_by_id(
     site_id: u64,
     object: f64,
     method_id: i64,
@@ -509,7 +510,7 @@ pub(crate) unsafe fn native_call_method_at_site_by_id(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_typed_feedback_native_call_method_apply(
+pub(crate) unsafe extern "C-unwind" fn js_typed_feedback_native_call_method_apply(
     site_id: u64,
     object: f64,
     method_name_ptr: *const i8,
@@ -582,7 +583,7 @@ pub unsafe extern "C-unwind" fn js_typed_feedback_native_call_method_apply_by_id
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_typed_feedback_method_direct_call_guard(
+pub(crate) unsafe extern "C" fn js_typed_feedback_method_direct_call_guard(
     site_id: u64,
     receiver: f64,
     expected_class_id: u32,
@@ -657,7 +658,7 @@ pub unsafe extern "C" fn js_method_direct_shape_class(
     if !out_shape_id.is_null() {
         *out_shape_id = 0;
     }
-    let object_addr = normalize_raw_object_addr(receiver.to_bits());
+    let object_addr = boxed_method_receiver_addr(receiver.to_bits());
     if object_addr == 0 {
         return 0;
     }
@@ -719,8 +720,6 @@ pub extern "C" fn js_typed_feedback_closure_direct_call_guard(
     let bits = closure_value.to_bits();
     let raw_ptr = if (bits & TAG_MASK) == POINTER_TAG {
         (bits & POINTER_MASK) as *const crate::closure::ClosureHeader
-    } else if (bits >> 48) == 0 && bits >= 0x10000 {
-        bits as *const crate::closure::ClosureHeader
     } else {
         std::ptr::null()
     };
@@ -776,8 +775,6 @@ pub extern "C" fn js_typed_feedback_closure_direct_call_guard(
 fn closure_ptr_from_value_bits(bits: u64) -> *const crate::closure::ClosureHeader {
     let addr = if (bits & TAG_MASK) == POINTER_TAG {
         (bits & POINTER_MASK) as usize
-    } else if bits >> 48 == 0 && crate::value::addr_class::is_above_handle_band(bits as usize) {
-        bits as usize
     } else {
         0
     };

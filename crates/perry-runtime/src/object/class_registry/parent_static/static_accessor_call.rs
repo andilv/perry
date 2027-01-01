@@ -74,7 +74,7 @@ pub(crate) unsafe fn try_static_accessor_value_call(
     }
     let scope = crate::gc::RuntimeHandleScope::new();
     let arg_handles = if args_ptr.is_null() || args_len == 0 {
-        Vec::new()
+        crate::gc::RootedSlice::new()
     } else {
         scope.root_nanbox_f64_slice(std::slice::from_raw_parts(args_ptr, args_len))
     };
@@ -137,8 +137,10 @@ pub(crate) unsafe fn class_static_accessor_getter_value_bytes(
         // chain, `receiver` is the class it was found on (the capture/private
         // owner); `this` is the class the read started from, stashed as the
         // accessor-receiver override (effect's `static get ast()`, #10891).
-        if let Some((acc, _, _)) =
-            crate::object::class_value::class_static_own_accessor_bytes(cid, name)
+        // An evaluation's class object owns its accessors, or deleted them.
+        if let Some((acc, _, _)) = (!evaluation_owns_statics(cid, receiver))
+            .then(|| crate::object::class_value::class_static_own_accessor_bytes(cid, name))
+            .flatten()
         {
             return Some(crate::object::class_value::class_static_accessor_call_get(
                 acc, receiver,
@@ -215,10 +217,10 @@ pub(crate) unsafe fn class_static_accessor_setter_apply_bytes(
     receiver: f64,
     value: f64,
 ) -> bool {
-    if let Ok(name_str) = std::str::from_utf8(name) {
-        if name_str.starts_with('#') {
-            return private_static_accessor_setter_apply(class_id, name_str, receiver, value);
-        }
+    if let Ok(name_str) = std::str::from_utf8(name)
+        && name_str.starts_with('#')
+    {
+        return private_static_accessor_setter_apply(class_id, name_str, receiver, value);
     }
     let mut cid = class_id;
     let mut depth = 0usize;
@@ -227,15 +229,17 @@ pub(crate) unsafe fn class_static_accessor_setter_apply_bytes(
             class_dynamic_static_accessor_setter_apply_bytes(cid, name, receiver, value)
         {
             if !applied {
-                throw_static_getter_only_bytes(class_id, name);
+                crate::error::throw_getter_only(receiver, &String::from_utf8_lossy(name));
             }
             return true;
         }
-        if let Some((acc, _, _)) =
-            crate::object::class_value::class_static_own_accessor_bytes(cid, name)
+        // An evaluation's class object owns its accessors, or deleted them.
+        if let Some((acc, _, _)) = (!evaluation_owns_statics(cid, receiver))
+            .then(|| crate::object::class_value::class_static_own_accessor_bytes(cid, name))
+            .flatten()
         {
             if !crate::object::class_value::class_static_accessor_call_set(acc, receiver, value) {
-                throw_static_getter_only_bytes(class_id, name);
+                crate::error::throw_getter_only(receiver, &String::from_utf8_lossy(name));
             }
             return true;
         }
@@ -248,23 +252,6 @@ pub(crate) unsafe fn class_static_accessor_setter_apply_bytes(
         }
     }
     false
-}
-
-fn throw_static_getter_only(class_id: u32, name: &str) -> ! {
-    let class_name = class_name_for_id(class_id).unwrap_or_default();
-    crate::collection_iter::throw_type_error(&format!(
-        "Cannot set property {name} of [class {class_name}] which has only a getter"
-    ))
-}
-
-fn throw_static_getter_only_bytes(class_id: u32, name: &[u8]) -> ! {
-    if let Ok(name) = std::str::from_utf8(name) {
-        throw_static_getter_only(class_id, name);
-    }
-    let class_name = class_name_for_id(class_id).unwrap_or_default();
-    crate::collection_iter::throw_type_error(&format!(
-        "Cannot set property of [class {class_name}] which has only a getter"
-    ))
 }
 
 unsafe fn private_static_accessor_setter_apply(

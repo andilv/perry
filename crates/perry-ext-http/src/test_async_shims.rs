@@ -120,16 +120,20 @@ pub extern "C" fn perry_ffi_native_async_attach_handle(
     0
 }
 
-// #10428: the client handle-dispatch extension registered from
-// `ensure_gc_scanner_registered` references the Agent's `createConnection`
-// path, which retains perry-ext-net's TLS connect and its host-provided
-// SNI/ALPN preflight hook. Same no-op shim perry-ext-net's own tests use.
+/// Refused, as on a thread without a loop: the caller runs the job itself.
 #[unsafe(no_mangle)]
-pub extern "C" fn js_tls_client_preflight(
-    _port: f64,
-    _servername_ptr: *const u8,
-    _servername_len: usize,
-    _options: f64,
-) -> i32 {
+pub extern "C" fn perry_ffi_pool_submit(
+    _ctx: *mut c_void,
+    _run_on_pool: extern "C" fn(*mut c_void),
+    _deliver_on_owner: extern "C" fn(*mut c_void, i32),
+) -> u64 {
     0
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn perry_ffi_pool_cancel(_job: u64) -> i32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn perry_ffi_pool_turn(_budget_ms: u64) {}

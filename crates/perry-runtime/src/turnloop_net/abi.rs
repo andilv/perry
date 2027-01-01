@@ -16,8 +16,8 @@ use std::ffi::c_void;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use super::sink::{AllocFn, NetCompletion, SinkFn};
 use super::NodeError;
+use super::sink::{AllocFn, NetCompletion, SinkFn};
 
 /// Success.
 pub const PERRY_NET_OK: i32 = 0;
@@ -202,6 +202,33 @@ pub extern "C" fn js_perry_net_register_sink(subsystem: i32, sink: SinkFn, alloc
     i32::from(super::register_sink(subsystem as u8, sink, alloc))
 }
 
+/// Who may use the address a listener binds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BindOptions {
+    /// `SO_REUSEPORT`.
+    pub reuse_port: bool,
+    /// An IPv6 listener takes no IPv4 client.
+    pub ipv6_only: bool,
+}
+
+/// The value of `reuse_port`.
+impl From<bool> for BindOptions {
+    fn from(reuse_port: bool) -> Self {
+        BindOptions {
+            reuse_port,
+            ipv6_only: false,
+        }
+    }
+}
+
+/// The `options` of a listen: 1 for `SO_REUSEPORT`, 2 for IPv6 clients only.
+fn bind_options(bits: i32) -> BindOptions {
+    BindOptions {
+        reuse_port: bits & 1 != 0,
+        ipv6_only: bits & 2 != 0,
+    }
+}
+
 /// Bind and listen on `host:port`. Synchronous; a bind failure is reported
 /// here, not as a completion.
 ///
@@ -216,7 +243,7 @@ pub unsafe extern "C" fn js_perry_net_tcp_listen(
     host_len: usize,
     port: u16,
     backlog: u32,
-    reuse_port: i32,
+    options: i32,
     nodelay: i32,
     err: *mut PerryNetError,
 ) -> i32 {
@@ -239,7 +266,7 @@ pub unsafe extern "C" fn js_perry_net_tcp_listen(
         subsystem.max(0) as u8,
         addr,
         backlog,
-        reuse_port != 0,
+        bind_options(options),
         nodelay != 0,
     ) {
         Ok(_) => PERRY_NET_OK,
@@ -555,6 +582,12 @@ pub extern "C" fn js_perry_net_issue_submitted() {
     crate::event_pump::issue_submitted();
 }
 
+/// Skip the address of the `NET_ATTEMPT_START` whose sink is running.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_perry_net_refuse_attempt() {
+    super::sink::refuse_attempt();
+}
+
 /// Write one endpoint into `out` as text, returning its port.
 ///
 /// Returns [`PERRY_NET_ERR`] when the handle has no such endpoint. `out_len`
@@ -731,7 +764,7 @@ pub unsafe extern "C" fn js_perry_net_core_drop(core: *mut c_void) {
 }
 
 fn link_arg(link: usize) -> OwnerLink {
-    OwnerLink(link)
+    OwnerLink::of_token(link)
 }
 
 /// Link form of [`js_perry_net_tcp_listen`].
@@ -746,7 +779,7 @@ pub unsafe extern "C" fn js_perry_net_link_tcp_listen(
     host_len: usize,
     port: u16,
     backlog: u32,
-    reuse_port: i32,
+    options: i32,
     nodelay: i32,
     err: *mut PerryNetError,
 ) -> i32 {
@@ -771,7 +804,7 @@ pub unsafe extern "C" fn js_perry_net_link_tcp_listen(
             link_arg(link),
             addr,
             backlog,
-            reuse_port != 0,
+            bind_options(options),
             nodelay != 0,
         )
     };
@@ -779,15 +812,17 @@ pub unsafe extern "C" fn js_perry_net_link_tcp_listen(
 }
 
 /// Join a primary-managed listen on this link.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_perry_net_link_cluster_listen(
+pub(crate) unsafe extern "C" fn js_perry_net_link_cluster_listen(
     core: *mut c_void,
     link: usize,
     host: *const u8,
     host_len: usize,
     port: u16,
     backlog: u32,
+    options: i32,
+    nodelay: i32,
     token: *mut *mut c_void,
     bytes: *mut usize,
     err: *mut PerryNetError,
@@ -797,7 +832,15 @@ pub unsafe extern "C" fn js_perry_net_link_cluster_listen(
     let bind_host = if host.is_empty() { "::" } else { host };
     let result = match parse_bind_addr(bind_host, port) {
         Ok(addr) => unsafe {
-            transport::cluster_listen(core.cast(), link_arg(link), addr, !host.is_empty(), backlog)
+            transport::cluster_listen(
+                core.cast(),
+                link_arg(link),
+                addr,
+                !host.is_empty(),
+                backlog,
+                bind_options(options).ipv6_only,
+                nodelay != 0,
+            )
         },
         Err(()) => Err(super::errors::invalid_input("listen")),
     };
@@ -815,9 +858,9 @@ pub unsafe extern "C" fn js_perry_net_link_cluster_listen(
 }
 
 /// Explicit listener close on the owning JS agent.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_perry_net_cluster_listener_release(token: *mut c_void) {
+pub(crate) unsafe extern "C" fn js_perry_net_cluster_listener_release(token: *mut c_void) {
     // SAFETY: explicit close consumes the unique registration box.
     let registration =
         unsafe { Box::from_raw(token.cast::<crate::cluster_sched::indexed::Registration>()) };
@@ -826,11 +869,13 @@ pub unsafe extern "C" fn js_perry_net_cluster_listener_release(token: *mut c_voi
 
 /// Memory-only worker teardown. Child exit removes primary membership and
 /// the module heap is retired wholesale. No driver, IPC or GC operation.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_perry_net_cluster_listener_drop(token: *mut c_void) {
+pub(crate) unsafe extern "C" fn js_perry_net_cluster_listener_drop(token: *mut c_void) {
     // SAFETY: the payload still owns this box when its worker is torn down.
-    drop(unsafe { Box::from_raw(token.cast::<crate::cluster_sched::indexed::Registration>()) });
+    let registration =
+        unsafe { Box::from_raw(token.cast::<crate::cluster_sched::indexed::Registration>()) };
+    registration.forget();
 }
 
 /// Link form of [`js_perry_net_pipe_listen`].
@@ -1059,6 +1104,38 @@ pub unsafe extern "C" fn js_perry_net_link_adopt_stream(
     }
 }
 
+/// `server.listen({ fd })` (see [`transport::listen_descriptor`]). Windows has
+/// no listener behind a descriptor: `EINVAL`, as in Node.
+///
+/// # Safety
+/// As [`js_perry_net_link_tcp_listen`]; nothing else may use or close `fd`
+/// after a successful call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn js_perry_net_link_listen_descriptor(
+    core: *mut c_void,
+    link: usize,
+    fd: i32,
+    backlog: u32,
+    err: *mut PerryNetError,
+) -> i32 {
+    #[cfg(unix)]
+    {
+        finish(
+            unsafe { transport::listen_descriptor(core.cast(), link_arg(link), fd, backlog) },
+            err,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (core, link, fd, backlog);
+        #[cfg(windows)]
+        let refused = transport::bad("listen");
+        #[cfg(not(windows))]
+        let refused = super::errors::unsupported("listen");
+        finish(Err(refused), err)
+    }
+}
+
 /// `new net.Socket({ fd })`: the socket takes ownership of the program's
 /// descriptor `fd` (see [`transport::adopt_descriptor`]).
 ///
@@ -1118,7 +1195,8 @@ pub unsafe extern "C" fn js_perry_net_link_read_stop(
     )
 }
 
-/// Link form of [`js_perry_net_write`] (the bytes are copied).
+/// Link form of [`js_perry_net_write`]: `head` and `bytes` behind it as one
+/// write. What the kernel does not take at once is copied.
 ///
 /// # Safety
 /// As [`js_perry_net_link_tcp_listen`] and [`js_perry_net_write`].
@@ -1126,19 +1204,24 @@ pub unsafe extern "C" fn js_perry_net_link_read_stop(
 pub unsafe extern "C" fn js_perry_net_link_write(
     core: *mut c_void,
     link: usize,
+    head: *const u8,
+    head_len: usize,
     bytes: *const u8,
     len: usize,
     user: u64,
     out_queued: *mut usize,
     err: *mut PerryNetError,
 ) -> i32 {
-    let owned = if bytes.is_null() || len == 0 {
-        Vec::new()
-    } else {
-        // SAFETY: the caller promises a readable range for `len` bytes.
-        unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec()
+    let range = |bytes: *const u8, len: usize| {
+        if bytes.is_null() || len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: the caller promises a readable range for `len` bytes.
+            unsafe { std::slice::from_raw_parts(bytes, len) }
+        }
     };
-    match unsafe { transport::write(core.cast(), link_arg(link), owned, user) } {
+    let (head, bytes) = (range(head, head_len), range(bytes, len));
+    match unsafe { transport::write_two(core.cast(), link_arg(link), head, bytes, user) } {
         Ok(queued) => {
             if !out_queued.is_null() {
                 // SAFETY: the caller supplies a writable `usize`.
@@ -1218,6 +1301,36 @@ pub unsafe extern "C" fn js_perry_net_link_set_ref(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_perry_net_link_queued_bytes(core: *mut c_void, link: usize) -> usize {
     unsafe { transport::queued_bytes(core.cast(), link_arg(link)) }
+}
+
+/// 1 when a read of this connection would not block.
+///
+/// # Safety
+/// As [`js_perry_net_link_tcp_listen`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn js_perry_net_link_has_pending_read(core: *mut c_void, link: usize) -> i32 {
+    i32::from(unsafe { transport::has_pending_read(core.cast(), link_arg(link)) })
+}
+
+/// Drop what the peer sent, before a close whose last bytes it has to get.
+///
+/// # Safety
+/// As [`js_perry_net_link_tcp_listen`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn js_perry_net_link_discard_unread(core: *mut c_void, link: usize) {
+    unsafe { transport::discard_unread(core.cast(), link_arg(link)) }
+}
+
+/// Make the close of this TCP connection discard unsent bytes and send RST.
+///
+/// # Safety
+/// As [`js_perry_net_link_tcp_listen`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn js_perry_net_link_reset_on_close(core: *mut c_void, link: usize) -> i32 {
+    match unsafe { transport::reset_on_close(core.cast(), link_arg(link)) } {
+        Ok(()) => PERRY_NET_OK,
+        Err(_) => PERRY_NET_ERR,
+    }
 }
 
 /// Arm or move the socket's deadline (link form of [`js_perry_net_timer_arm`]).

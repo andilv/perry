@@ -135,6 +135,22 @@ fn write_pointer_handle(env: NapiEnv, pointer: *const u8, result: *mut NapiValue
     }
 }
 
+/// Hand out a cell over an addon's bytes. The bytes count as external memory
+/// until their finalizer is queued, so a program that makes many such buffers
+/// reaches a collection; the birth point comes last, when a handle names the
+/// complete cell.
+fn publish_external(
+    env: NapiEnv,
+    buffer: *mut BufferHeader,
+    finalizer: Option<super::metadata::FinalizerRecord>,
+    result: *mut NapiValue,
+) -> NapiStatus {
+    crate::buffer::set_foreign_finalizer(buffer, finalizer);
+    let status = write_pointer_handle(env, buffer.cast(), result);
+    crate::gc::external_birth_point();
+    status
+}
+
 unsafe fn initialize_buffer(
     env: NapiEnv,
     length: usize,
@@ -161,7 +177,7 @@ unsafe fn initialize_buffer(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_buffer(
+pub(crate) unsafe extern "C" fn napi_create_buffer(
     env: NapiEnv,
     length: usize,
     data: *mut *mut c_void,
@@ -171,7 +187,7 @@ pub unsafe extern "C" fn napi_create_buffer(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_buffer_copy(
+pub(crate) unsafe extern "C" fn napi_create_buffer_copy(
     env: NapiEnv,
     length: usize,
     data: *const c_void,
@@ -196,7 +212,7 @@ pub unsafe extern "C" fn napi_create_buffer_copy(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_external_buffer(
+pub(crate) unsafe extern "C" fn napi_create_external_buffer(
     env: NapiEnv,
     length: usize,
     data: *mut c_void,
@@ -222,15 +238,12 @@ pub unsafe extern "C" fn napi_create_external_buffer(
         length,
         crate::buffer::store::Init::Foreign(data.cast()),
     );
-    crate::buffer::set_foreign_finalizer(
-        buffer,
-        super::metadata::finalizer(finalize_cb, data, finalize_hint),
-    );
-    write_pointer_handle(env, buffer.cast(), result)
+    let finalizer = super::metadata::finalizer(finalize_cb, data, finalize_hint);
+    publish_external(env, buffer, finalizer, result)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_is_buffer(
+pub(crate) unsafe extern "C" fn napi_is_buffer(
     env: NapiEnv,
     value: NapiValue,
     result: *mut bool,
@@ -243,7 +256,7 @@ pub unsafe extern "C" fn napi_is_buffer(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_buffer_info(
+pub(crate) unsafe extern "C" fn napi_get_buffer_info(
     env: NapiEnv,
     value: NapiValue,
     data: *mut *mut c_void,
@@ -265,7 +278,7 @@ pub unsafe extern "C" fn napi_get_buffer_info(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_arraybuffer(
+pub(crate) unsafe extern "C" fn napi_create_arraybuffer(
     env: NapiEnv,
     byte_length: usize,
     data: *mut *mut c_void,
@@ -281,7 +294,7 @@ pub unsafe extern "C" fn napi_create_arraybuffer(
                 env,
                 NapiStatus::InvalidArg,
                 "ArrayBuffer length exceeds Perry's i32 limit",
-            )
+            );
         }
     };
     let (value, pin) = crate::buffer::bytes::new_bytes(
@@ -297,7 +310,7 @@ pub unsafe extern "C" fn napi_create_arraybuffer(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_external_arraybuffer(
+pub(crate) unsafe extern "C" fn napi_create_external_arraybuffer(
     env: NapiEnv,
     external_data: *mut c_void,
     byte_length: usize,
@@ -326,11 +339,8 @@ pub unsafe extern "C" fn napi_create_external_arraybuffer(
         crate::buffer::store::Init::Foreign(external_data.cast()),
     );
 
-    crate::buffer::set_foreign_finalizer(
-        buffer,
-        super::metadata::finalizer(finalize_cb, external_data, finalize_hint),
-    );
-    write_pointer_handle(env, buffer.cast(), result)
+    let finalizer = super::metadata::finalizer(finalize_cb, external_data, finalize_hint);
+    publish_external(env, buffer, finalizer, result)
 }
 
 /// A Buffer view over `byte_length` bytes of an ArrayBuffer, sharing its
@@ -338,7 +348,7 @@ pub unsafe extern "C" fn napi_create_external_arraybuffer(
 /// non-ArrayBuffer is `napi_invalid_arg`, and an out-of-range window throws
 /// `ERR_OUT_OF_RANGE` and returns that throw's status.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn node_api_create_buffer_from_arraybuffer(
+pub(crate) unsafe extern "C" fn node_api_create_buffer_from_arraybuffer(
     env: NapiEnv,
     arraybuffer: NapiValue,
     byte_offset: usize,
@@ -373,16 +383,12 @@ pub unsafe extern "C" fn node_api_create_buffer_from_arraybuffer(
         );
     };
     // Nothing has allocated since the owner was read from its live handle.
-    let view = crate::buffer::js_buffer_from_arraybuffer_slice(
-        JSValue::pointer(owner as *const u8).bits() as i64,
-        offset,
-        length,
-    );
+    let view = crate::buffer::view_over_array_buffer(owner, offset as u32, length as u32);
     write_pointer_handle(env, view.cast(), result)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_is_arraybuffer(
+pub(crate) unsafe extern "C" fn napi_is_arraybuffer(
     env: NapiEnv,
     value: NapiValue,
     result: *mut bool,
@@ -395,7 +401,7 @@ pub unsafe extern "C" fn napi_is_arraybuffer(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_arraybuffer_info(
+pub(crate) unsafe extern "C" fn napi_get_arraybuffer_info(
     env: NapiEnv,
     arraybuffer: NapiValue,
     data: *mut *mut c_void,
@@ -408,7 +414,7 @@ pub unsafe extern "C" fn napi_get_arraybuffer_info(
                 env,
                 NapiStatus::ArraybufferExpected,
                 "value must be an ArrayBuffer",
-            )
+            );
         }
     };
     if !data.is_null() {
@@ -421,7 +427,7 @@ pub unsafe extern "C" fn napi_get_arraybuffer_info(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_typedarray(
+pub(crate) unsafe extern "C" fn napi_create_typedarray(
     env: NapiEnv,
     kind: i32,
     length: usize,
@@ -480,7 +486,7 @@ pub unsafe extern "C" fn napi_create_typedarray(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_is_typedarray(
+pub(crate) unsafe extern "C" fn napi_is_typedarray(
     env: NapiEnv,
     value: NapiValue,
     result: *mut bool,
@@ -496,7 +502,7 @@ pub unsafe extern "C" fn napi_is_typedarray(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_typedarray_info(
+pub(crate) unsafe extern "C" fn napi_get_typedarray_info(
     env: NapiEnv,
     typedarray: NapiValue,
     kind: *mut NapiTypedarrayType,
@@ -529,8 +535,8 @@ pub unsafe extern "C" fn napi_get_typedarray_info(
             }
             NapiTypedArrayOwner::Uint8Buffer(_) => crate::buffer::buffer_backing_array_buffer(addr),
         };
-        *arraybuffer = add_handle(env, JSValue::pointer(backing as *const u8).bits())
-            .unwrap_or(ptr::null_mut());
+        *arraybuffer =
+            add_handle(env, JSValue::pointer(backing as *const u8).bits()).unwrap_or_default();
     }
     if !kind.is_null() {
         *kind = reported_kind;
@@ -552,7 +558,7 @@ pub unsafe extern "C" fn napi_get_typedarray_info(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_create_dataview(
+pub(crate) unsafe extern "C" fn napi_create_dataview(
     env: NapiEnv,
     length: usize,
     arraybuffer: NapiValue,
@@ -587,7 +593,7 @@ pub unsafe extern "C" fn napi_create_dataview(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_is_dataview(
+pub(crate) unsafe extern "C" fn napi_is_dataview(
     env: NapiEnv,
     value: NapiValue,
     result: *mut bool,
@@ -600,7 +606,7 @@ pub unsafe extern "C" fn napi_is_dataview(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_dataview_info(
+pub(crate) unsafe extern "C" fn napi_get_dataview_info(
     env: NapiEnv,
     dataview: NapiValue,
     byte_length: *mut usize,
@@ -626,13 +632,13 @@ pub unsafe extern "C" fn napi_get_dataview_info(
     if !arraybuffer.is_null() {
         let backing = info.map_or(owner, |info| info.backing);
         *arraybuffer =
-            add_handle(env, JSValue::pointer(backing as *mut u8).bits()).unwrap_or(ptr::null_mut());
+            add_handle(env, JSValue::pointer(backing as *mut u8).bits()).unwrap_or_default();
     }
     ok(env)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_detach_arraybuffer(
+pub(crate) unsafe extern "C" fn napi_detach_arraybuffer(
     env: NapiEnv,
     arraybuffer: NapiValue,
 ) -> NapiStatus {
@@ -648,7 +654,7 @@ pub unsafe extern "C" fn napi_detach_arraybuffer(
                 env,
                 NapiStatus::DetachableArraybufferExpected,
                 "value must be a detachable ArrayBuffer",
-            )
+            );
         }
     };
     crate::buffer::detach_array_buffer(owner);
@@ -656,7 +662,7 @@ pub unsafe extern "C" fn napi_detach_arraybuffer(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_is_detached_arraybuffer(
+pub(crate) unsafe extern "C" fn napi_is_detached_arraybuffer(
     env: NapiEnv,
     value: NapiValue,
     result: *mut bool,
@@ -671,7 +677,7 @@ pub unsafe extern "C" fn napi_is_detached_arraybuffer(
                 env,
                 NapiStatus::ArraybufferExpected,
                 "value must be an ArrayBuffer",
-            )
+            );
         }
     };
     *result = crate::buffer::is_detached_buffer(owner);

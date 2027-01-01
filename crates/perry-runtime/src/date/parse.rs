@@ -76,7 +76,7 @@ fn parse_tz_offset(rest: &str) -> Option<i64> {
     let (hh, mm) = if let Some((h, m)) = body.split_once(':') {
         (h, m)
     } else if body.len() == 4 {
-        (&body[0..2], &body[2..4])
+        (body.get(0..2)?, body.get(2..4)?)
     } else if body.len() == 2 {
         (body, "0")
     } else {
@@ -333,7 +333,7 @@ fn parse_iso8601(s: &str, padded: bool) -> Option<f64> {
         if b.len() < idx + 3 {
             return None;
         }
-        month1 = s[idx + 1..idx + 3].parse().ok()?;
+        month1 = s.get(idx + 1..idx + 3)?.parse().ok()?;
         if !(1..=12).contains(&month1) {
             return None;
         }
@@ -342,7 +342,7 @@ fn parse_iso8601(s: &str, padded: bool) -> Option<f64> {
             if b.len() < idx + 3 {
                 return None;
             }
-            day = s[idx + 1..idx + 3].parse().ok()?;
+            day = s.get(idx + 1..idx + 3)?.parse().ok()?;
             if !(1..=31).contains(&day) {
                 return None;
             }
@@ -435,7 +435,7 @@ fn month_from_name(tok: &str) -> Option<u32> {
     if t.len() < 3 {
         return None;
     }
-    let abbr = &t[..3];
+    let abbr = t.get(..3)?;
     FULL_MONTHS
         .iter()
         .position(|m| m.starts_with(abbr) && t.len() <= m.len() && m.starts_with(&t))
@@ -493,20 +493,20 @@ fn parse_rfc_or_named(s: &str) -> Option<f64> {
             continue;
         }
         if let Some(stripped) = tok.strip_prefix("GMT").or_else(|| tok.strip_prefix("UTC")) {
-            if let Some(off) = parse_tz_offset(stripped) {
-                if off != i64::MAX {
-                    tz_minutes_east = Some(off);
-                }
+            if let Some(off) = parse_tz_offset(stripped)
+                && off != i64::MAX
+            {
+                tz_minutes_east = Some(off);
             }
             continue;
         }
-        if (tok.starts_with('+') || tok.starts_with('-')) && tok.len() >= 3 {
-            if let Some(off) = parse_tz_offset(tok) {
-                if off != i64::MAX {
-                    tz_minutes_east = Some(off);
-                    continue;
-                }
-            }
+        if (tok.starts_with('+') || tok.starts_with('-'))
+            && tok.len() >= 3
+            && let Some(off) = parse_tz_offset(tok)
+            && off != i64::MAX
+        {
+            tz_minutes_east = Some(off);
+            continue;
         }
         // Pure number → day or year. A 4+-digit number is unambiguously the
         // year; otherwise it's the day-of-month if one hasn't been seen yet
@@ -721,11 +721,7 @@ fn parse_slash_date(s: &str) -> Option<f64> {
                 return None;
             }
             hour = if is_pm {
-                if hour == 12 {
-                    12
-                } else {
-                    hour + 12
-                }
+                if hour == 12 { 12 } else { hour + 12 }
             } else if hour == 12 {
                 0
             } else {

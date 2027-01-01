@@ -1,9 +1,9 @@
 //! #7274 — `fs.readdir`'s options object must survive the allocation that the
 //! `withFileTypes` lookup performs.
 //!
-//! `fs/dirent.rs::options_with_file_types` roots `options_value` before it allocates the key
-//! and decodes the refreshed value afterwards. Without that handle a minor landing on the key
-//! allocation either sweeps the object or evacuates it and leaves the decoded pointer naming
+//! `fs/dirent.rs::options_field_value` roots the options value before `options_get`
+//! allocates the key, and decodes the refreshed value afterwards. Without that handle a
+//! minor landing on the key allocation either sweeps the object or evacuates it and leaves the decoded pointer naming
 //! retired from-space.
 //!
 //! `{ withFileTypes: true }` is a fresh object literal at every call site, so
@@ -12,7 +12,7 @@
 //!
 //! ## Why this lives in a Rust unit test rather than a `.ts` witness
 //!
-//! `scripts/gc_root_dominance_check.py` reads emitted LLVM IR and this
+//! `scripts/gc/gc_root_dominance_check.py` reads emitted LLVM IR and this
 //! function is hand-written Rust the compiler never sees, so the static gate is
 //! structurally blind to it (CLAUDE.md, "a runtime-side cache of a raw heap
 //! pointer is a GC root, and the static checker cannot see it"). A `.ts`
@@ -50,7 +50,7 @@
 //! test never installs it in a shadow slot and it is not reachable from any
 //! registered root. So the only thing that can keep it alive and correct
 //! across the key allocation is the `RuntimeHandleScope` inside
-//! `options_with_file_types` itself.
+//! `options_field_value` itself.
 //!
 //! And the collection is asserted to have MOVED something — a separately
 //! rooted sentinel allocated in the same nursery must come back at a different
@@ -62,23 +62,27 @@
 //! sentinel never moves and the file certifies nothing. That was observed, not
 //! assumed.
 //!
-//! SABOTAGE RECORD: changing `options_with_file_types` to decode, then allocate, then
+//! SABOTAGE RECORD: changing `options_field_value` to decode, then allocate, then
 //! dereference fails `readdir_options_object_survives_the_with_file_types_key_allocation` and
 //! leaves the negative test green — the negative one is a regression guard, not
 //! a discriminator, and is labelled as such below.
 
 use super::*;
 
-/// Build `{ withFileTypes: true }` in the nursery and return it NaN-boxed.
+/// Build an options object that inherits `withFileTypes: true` in the nursery and
+/// return it NaN-boxed. An own data property is read from its slot and allocates
+/// nothing; an inherited one goes through the key allocation this file is about.
 ///
 /// Runs under suppressed triggers: `js_object_set_field_by_name` allocates the
 /// keys array, and a collection there would move `obj` — which this function
 /// holds as a bare local — out from under the setup, failing the test for a
 /// reason that has nothing to do with the subject.
 fn with_file_types_options_object(_trigger_guard: &GcTriggerThresholdTestGuard) -> (f64, usize) {
-    let obj = crate::object::js_object_alloc(0, 1);
+    let proto = crate::object::js_object_alloc(0, 1);
     let key = crate::string::js_string_from_bytes(b"withFileTypes".as_ptr(), 13);
-    crate::object::js_object_set_field_by_name(obj, key, f64::from_bits(crate::value::TAG_TRUE));
+    crate::object::js_object_set_field_by_name(proto, key, f64::from_bits(crate::value::TAG_TRUE));
+    let created = crate::object::js_object_create(f64::from_bits(ptr_bits(proto as usize)));
+    let obj = crate::value::js_nanbox_get_pointer(created) as *mut crate::object::ObjectHeader;
     assert!(
         crate::arena::pointer_in_nursery(obj as usize),
         "the options object must be a movable nursery object or the test \
@@ -99,7 +103,7 @@ fn readdir_options_object_survives_the_with_file_types_key_allocation() {
     // correctly refuses to certify an empty run. `force_alloc_point_minor_pacing`
     // is the combination this test was written against and the only one in which
     // both halves hold. The moving default's rooting coverage for these helpers
-    // is the gap suite's `test_gap_gc_*_rooting.ts` cases plus the rate-1 schedule +
+    // is the program cases in `gc/` folders plus the rate-1 schedule +
     // from-space-protect runs, not this vehicle.
     let _alloc_point_pacing = crate::gc::policy::force_alloc_point_minor_pacing();
     let _guard = CopyingNurseryTestGuard::new(1);
@@ -116,7 +120,8 @@ fn readdir_options_object_survives_the_with_file_types_key_allocation() {
     let sentinel_before = sentinel.get_raw_mut_ptr::<crate::object::ObjectHeader>() as usize;
 
     force_next_general_arena_alloc_slow();
-    trigger_guard.make_arena_trigger_due();
+    crate::gc::testing::poison();
+    arm_birth_collection(&trigger_guard);
     let before = gc_collection_count();
 
     // SUBJECT. The `js_string_from_bytes` inside this call is the collection
@@ -127,10 +132,9 @@ fn readdir_options_object_survives_the_with_file_types_key_allocation() {
     drain_scheduled_minor_gc(before, "withFileTypes key allocation");
 
     let sentinel_after = sentinel.get_raw_mut_ptr::<crate::object::ObjectHeader>() as usize;
-    assert_ne!(
-        sentinel_after, sentinel_before,
-        "the minor did not evacuate — no object moved, so nothing here was \
-         exercised and a green result would be meaningless"
+    assert!(
+        crate::gc::kept_in_place(sentinel_after, sentinel_before),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
     );
     assert!(
         with_file_types,
@@ -148,7 +152,7 @@ fn readdir_options_object_survives_the_with_file_types_key_allocation() {
 /// NOT A DISCRIMINATOR — it stays green under the pre-fix code, because a
 /// stale read yields not-truthy just as readily as a correct one. It is here as
 /// a regression guard on the `None`/false arms of the rewritten decode
-/// (`options_object_ptr` returning `None`, the handle-band floor), which the
+/// (a value that is no object, an absent field), which the
 /// positive test never reaches. Recorded rather than deleted so nobody later
 /// reads its passing as evidence about the rooting.
 #[test]
@@ -163,7 +167,7 @@ fn readdir_options_without_the_field_stays_false_across_the_key_allocation() {
     // correctly refuses to certify an empty run. `force_alloc_point_minor_pacing`
     // is the combination this test was written against and the only one in which
     // both halves hold. The moving default's rooting coverage for these helpers
-    // is the gap suite's `test_gap_gc_*_rooting.ts` cases plus the rate-1 schedule +
+    // is the program cases in `gc/` folders plus the rate-1 schedule +
     // from-space-protect runs, not this vehicle.
     let _alloc_point_pacing = crate::gc::policy::force_alloc_point_minor_pacing();
     let _guard = CopyingNurseryTestGuard::new(1);
@@ -192,10 +196,12 @@ fn readdir_options_without_the_field_stays_false_across_the_key_allocation() {
 
     drain_scheduled_minor_gc(before, "withFileTypes key allocation");
 
-    assert_ne!(
-        sentinel.get_raw_mut_ptr::<crate::object::ObjectHeader>() as usize,
-        sentinel_before,
-        "the minor did not evacuate — nothing here was exercised"
+    assert!(
+        crate::gc::kept_in_place(
+            sentinel.get_raw_mut_ptr::<crate::object::ObjectHeader>() as usize,
+            sentinel_before
+        ),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
     );
     assert!(
         !with_file_types,

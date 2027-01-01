@@ -72,7 +72,7 @@ fn native_callable_export_arity_reference(module: &str, prop: &str) -> Option<u3
         }
         ("tls", "checkServerIdentity") => Some(2),
         ("tls", "convertALPNProtocols") => Some(2),
-        ("tls", "SecureContext") => Some(1),
+        ("tls", "SecureContext") => Some(4),
         // #3726: `crypto.Cipheriv` / `crypto.Decipheriv` constructor exports —
         // `(cipher, key, iv, options)` arity matches Node's length 4.
         ("crypto", "Cipheriv" | "Decipheriv") => Some(4),
@@ -114,6 +114,7 @@ fn native_callable_export_arity_reference(module: &str, prop: &str) -> Option<u3
             | "_getActiveHandles"
             | "_getActiveRequests"
             | "openStdin"
+            | "loadEnvFile"
             | "_kill",
         ) => Some(0),
         ("process", "_fatalException") => Some(2),
@@ -175,7 +176,7 @@ fn native_callable_export_arity_reference(module: &str, prop: &str) -> Option<u3
             | "isDestroyed",
         ) => Some(1),
         ("stream", "setDefaultHighWaterMark" | "addAbortSignal") => Some(2),
-        ("net", "connect" | "createConnection") => Some(3),
+        ("net", "connect" | "createConnection") => Some(0),
         ("net", "createServer" | "Server") => Some(2),
         ("net", "Socket") => Some(1),
         ("net", "BlockList" | "SocketAddress") => Some(0),
@@ -187,6 +188,17 @@ fn native_callable_export_arity_reference(module: &str, prop: &str) -> Option<u3
         // createServer(options,handler)=2.
         ("http2", "connect") => Some(3),
         ("http2", "createServer" | "createSecureServer") => Some(2),
+        (
+            "http2",
+            "#Http2Server"
+            | "#Http2SecureServer"
+            | "#ClientHttp2Session"
+            | "#Http2Stream"
+            | "Http2ServerResponse",
+        ) => Some(2),
+        ("http2", "#Http2Session" | "#ServerHttp2Session") => Some(3),
+        ("http2", "#ClientHttp2Stream" | "Http2ServerRequest") => Some(4),
+        ("http2", "#ServerHttp2Stream") => Some(5),
         ("http", "OutgoingMessage") => Some(1),
         // #4904: Node `.length` — Agent(options)=1, ClientRequest(input,
         // options, cb)=3, IncomingMessage(socket)=1, ServerResponse(req)=1.
@@ -246,6 +258,7 @@ fn native_callable_export_arity_reference(module: &str, prop: &str) -> Option<u3
         ("fs", "mkdtempDisposableSync") => Some(2),
         ("fs", "openAsBlob" | "openAsBlobSync") => Some(1),
         ("events", "init") => Some(1),
+        ("readline", "Interface") => Some(4),
         ("repl", "Recoverable") => Some(1),
         ("repl", "REPLServer" | "start") => Some(6),
         ("wasi", "WASI") => Some(0),
@@ -275,7 +288,7 @@ fn native_callable_export_arity_reference(module: &str, prop: &str) -> Option<u3
         ("module", "stripTypeScriptTypes") => Some(1),
         ("module", "syncBuiltinESMExports") => Some(0),
         ("module", "runMain") => Some(0),
-        ("tls", "connect") => Some(4),
+        ("tls", "connect") => Some(0),
         ("tls", "createServer" | "Server") => Some(2),
         ("tls", "TLSSocket") => Some(2),
         ("child_process", "_forkChild") => Some(2),
@@ -480,6 +493,16 @@ fn native_callable_export_arity_reference(module: &str, prop: &str) -> Option<u3
     (
         "http2",
         &[
+            ("#ClientHttp2Session", 2),
+            ("#ClientHttp2Stream", 4),
+            ("#Http2SecureServer", 2),
+            ("#Http2Server", 2),
+            ("#Http2Session", 3),
+            ("#Http2Stream", 2),
+            ("#ServerHttp2Session", 3),
+            ("#ServerHttp2Stream", 5),
+            ("Http2ServerRequest", realm_native_http2_Http2ServerRequest_metadata!(length)),
+            ("Http2ServerResponse", realm_native_http2_Http2ServerResponse_metadata!(length)),
             ("connect", realm_native_http2_connect_metadata!(length)),
             ("createSecureServer", realm_native_http2_createSecureServer_metadata!(length)),
             ("createServer", realm_native_http2_createServer_metadata!(length)),
@@ -561,8 +584,8 @@ fn native_callable_export_arity_reference(module: &str, prop: &str) -> Option<u3
             ("SocketAddress", 0),
             ("_createServerHandle", realm_native_net_createServerHandle_metadata!(length)),
             ("_normalizeArgs", realm_native_net_normalizeArgs_metadata!(length)),
-            ("connect", realm_native_net_connect_metadata!(length)),
-            ("createConnection", realm_native_net_createConnection_metadata!(length)),
+            ("connect", 0),
+            ("createConnection", 0),
             ("createServer", realm_native_net_createServer_metadata!(length)),
         ],
     ),
@@ -599,6 +622,7 @@ fn native_callable_export_arity_reference(module: &str, prop: &str) -> Option<u3
             ("execve", realm_native_process_execve_metadata!(length)),
             ("getBuiltinModule", 1),
             ("hasUncaughtExceptionCaptureCallback", 0),
+            ("loadEnvFile", 0),
             ("openStdin", 0),
             ("reallyExit", 0),
             ("ref", realm_native_process_ref_metadata!(length)),
@@ -616,6 +640,10 @@ fn native_callable_export_arity_reference(module: &str, prop: &str) -> Option<u3
             ("unescape", realm_native_querystring_unescape_metadata!(length)),
             ("unescapeBuffer", realm_native_querystring_unescapeBuffer_metadata!(length)),
         ],
+    ),
+    (
+        "readline",
+        &[("Interface", realm_native_readline_Interface_metadata!(length))],
     ),
     (
         "repl",
@@ -659,7 +687,7 @@ fn native_callable_export_arity_reference(module: &str, prop: &str) -> Option<u3
             ("Server", realm_native_tls_Server_metadata!(length)),
             ("TLSSocket", realm_native_tls_TLSSocket_metadata!(length)),
             ("checkServerIdentity", realm_native_tls_checkServerIdentity_metadata!(length)),
-            ("connect", realm_native_tls_connect_metadata!(length)),
+            ("connect", 0),
             ("convertALPNProtocols", realm_native_tls_convertALPNProtocols_metadata!(length)),
             ("createSecureContext", realm_native_tls_createSecureContext_metadata!(length)),
             ("createServer", realm_native_tls_createServer_metadata!(length)),

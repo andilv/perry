@@ -20,10 +20,21 @@ pub(crate) mod layout;
 use crate::object::ObjectHeader;
 use crate::value::JSValue;
 
-pub(crate) const ARRAY_BUFFER_KEY: &str = "#<perry:array-buffer>";
-pub(crate) const VIEW_OWNER_KEY: &str = "#<perry:view-owner>";
-pub(crate) const PIN_OVERFLOW_KEY: &str = "#<perry:pin-overflow>";
-pub(crate) const PROTOTYPE_KEY: &str = "#<perry:prototype>";
+/// The first byte of an engine-owned bag key, which is no UTF-8. A property
+/// name reaches a bag as `&str`, never as raw bytes, so the two sets of keys
+/// have no key in common. `get_property_attrs_bytes`, which takes bytes,
+/// answers `None` for this byte on a byte cell.
+pub(crate) const ENGINE_KEY_LEAD: u8 = 0xff;
+pub(crate) const ARRAY_BUFFER_KEY: &[u8] = b"\xffarray-buffer";
+pub(crate) const VIEW_OWNER_KEY: &[u8] = b"\xffview-owner";
+pub(crate) const PIN_OVERFLOW_KEY: &[u8] = b"\xffpin-overflow";
+pub(crate) const PROTOTYPE_KEY: &[u8] = b"\xffprototype";
+const _: () = assert!(
+    ARRAY_BUFFER_KEY[0] == ENGINE_KEY_LEAD
+        && VIEW_OWNER_KEY[0] == ENGINE_KEY_LEAD
+        && PIN_OVERFLOW_KEY[0] == ENGINE_KEY_LEAD
+        && PROTOTYPE_KEY[0] == ENGINE_KEY_LEAD
+);
 
 const _: () = assert!(std::mem::size_of::<BufferHeader>() == crate::codegen_abi::BYTES_STORE);
 const _: () = assert!(std::mem::offset_of!(BufferHeader, link) == crate::codegen_abi::BYTES_LINK);
@@ -97,6 +108,7 @@ pub(crate) unsafe fn bag_holds_each<const N: usize>(
 ///
 /// # Safety
 /// `bag` is a live property bag.
+#[inline(always)]
 pub(crate) unsafe fn bag_lacks_each<const N: usize>(
     bag: *const ObjectHeader,
     keys: [&[u8]; N],
@@ -127,9 +139,40 @@ pub(crate) unsafe fn bag_lacks_each<const N: usize>(
     })
 }
 
-pub(crate) unsafe fn bag_get(addr: usize, key: &str) -> Option<f64> {
+/// Whether every string key of `bag` (non-null) is one of the engine's, and
+/// none of them a `[[Prototype]]`: the cell then reads its members as one
+/// without a bag. A Buffer whose `.buffer` was read has such a bag.
+/// Allocation-free.
+///
+/// # Safety
+/// `bag` is a live property bag.
+unsafe fn bag_is_engine_only(bag: *const ObjectHeader) -> bool {
+    if crate::object::overflow::has_overflow(bag) {
+        return false;
+    }
+    let Some(d) = crate::object::shapes::object_shape_descriptor(bag) else {
+        return false;
+    };
+    if d.keys == 0 || d.logical_key_count == 0 {
+        return true;
+    }
+    let (slots, len) =
+        crate::object::keys_array_dense_slots(d.keys as usize as *const crate::array::ArrayHeader);
+    if slots.is_null() || len < d.logical_key_count as usize {
+        return false;
+    }
+    let mut sso = [0u8; crate::value::SHORT_STRING_MAX_LEN];
+    (0..d.logical_key_count as usize).all(|i| {
+        let key = JSValue::from_bits((*slots.add(i)).to_bits());
+        crate::string::js_string_key_bytes(key, &mut sso).is_none_or(|stored| {
+            stored.first() == Some(&ENGINE_KEY_LEAD) && stored != PROTOTYPE_KEY
+        })
+    })
+}
+
+pub(crate) unsafe fn bag_get(addr: usize, key: &[u8]) -> Option<f64> {
     let obj = bag(addr);
-    let slot = own_slot(obj, key.as_bytes())?;
+    let slot = own_slot(obj, key)?;
     let value = crate::object::field_get_set::js_object_get_key_field(obj, slot);
     (value.bits() != crate::value::TAG_HOLE).then(|| f64::from_bits(value.bits()))
 }
@@ -155,7 +198,7 @@ pub(crate) unsafe fn bag_ensure(addr: usize) -> *mut ObjectHeader {
             // Planted fault: another key is born first, so the owner is not
             // at `BYTES_VIEW_BAG_OWNER`.
             let obj = crate::object::js_object_alloc_null_proto(0, 0);
-            object_define(obj, "sabotage", 0.0, false);
+            object_define(obj, b"sabotage", 0.0, false);
             object_define(
                 obj,
                 VIEW_OWNER_KEY,
@@ -200,25 +243,23 @@ fn hidden_attrs() -> u8 {
     crate::object::PropertyAttrs::new(writable, false, writable).bits
 }
 
-pub(crate) unsafe fn object_define(obj: *mut ObjectHeader, key: &str, value: f64, hidden: bool) {
+pub(crate) unsafe fn object_define(obj: *mut ObjectHeader, key: &[u8], value: f64, hidden: bool) {
     let name = crate::string::js_string_from_bytes(key.as_ptr(), key.len() as u32);
     crate::object::object_ops::define_property_force_store_value(obj, name, value);
     if hidden {
         crate::object::descriptor_state::note_descriptor_target_edits(
             obj as usize,
             &[crate::object::key_attrs::AttrsEdit::Data(
-                key.as_bytes(),
-                // Engine-owned keys remain ordinary shaped properties, but
-                // public assignment/redefinition cannot replace an owner
-                // edge or pin count. Trusted updates use the force-store
-                // funnel above, including after freeze/preventExtensions.
+                key,
+                // Updates of an engine-owned key use the force-store funnel
+                // above, including after freeze/preventExtensions.
                 hidden_attrs(),
             )],
         );
     }
 }
 
-pub(crate) unsafe fn bag_set(addr: usize, key: &str, value: f64, hidden: bool) {
+pub(crate) unsafe fn bag_set(addr: usize, key: &[u8], value: f64, hidden: bool) {
     let _suppress = crate::gc::GcSuppressScope::new();
     let obj = bag_ensure(addr);
     object_define(obj, key, value, hidden);
@@ -300,11 +341,36 @@ pub(super) unsafe fn subarray_length(addr: usize) -> usize {
     match checked_length(addr) {
         Ok(len) => len,
         Err(InvalidExtent::Detached) => invalid_view(),
-        Err(InvalidExtent::Offset) => {
+        Err(InvalidExtent::Offset) if !is_shrunk_node_buffer(addr) => {
             crate::byte_cell_support::throw_range_error(b"Invalid typed array offset")
         }
-        Err(InvalidExtent::Length) => 0,
+        Err(InvalidExtent::Offset | InvalidExtent::Length) => 0,
     }
+}
+
+/// Whether `addr` is a Node `Buffer` whose store shrank below it. Its offset and
+/// its length read 0, and node's `Buffer.prototype.slice` starts from those;
+/// `%TypedArray%.prototype.subarray` starts from the view's own offset.
+unsafe fn is_shrunk_node_buffer(addr: usize) -> bool {
+    !super::is_uint8array_buffer(addr)
+        && matches!(
+            checked_length(addr),
+            Err(InvalidExtent::Offset | InvalidExtent::Length)
+        )
+}
+
+/// The byte offset in its owner that a subarray of `addr` starts from.
+pub(super) unsafe fn view_offset(addr: usize) -> u32 {
+    if is_view(addr) && !is_shrunk_node_buffer(addr) {
+        (*(addr as *const BufferHeader)).capacity
+    } else {
+        0
+    }
+}
+
+/// [`view_offset`], and the owner's bytes now.
+pub(super) unsafe fn view_window(addr: usize) -> (usize, usize) {
+    (view_offset(addr) as usize, owner_byte_length(owner(addr)))
 }
 
 enum InvalidExtent {
@@ -403,11 +469,9 @@ pub(crate) fn new_view(
             offset,
             b"Invalid typed array length",
         );
-        let cell = crate::arena::arena_alloc_gc_old(
-            crate::codegen_abi::BYTES_STORE,
-            8,
-            (brand & !0x20) | 0x20,
-        ) as *mut BufferHeader;
+        let cell =
+            super::header::alloc_cell(crate::codegen_abi::BYTES_STORE, (brand & !0x20) | 0x20)
+                as *mut BufferHeader;
         (*cell).length = length;
         (*cell).capacity = offset;
         (*cell).link = owning;
@@ -419,6 +483,8 @@ pub(crate) fn new_view(
             std::ptr::addr_of!((*cell).link) as usize,
             owning as u64,
         );
+        // Asked inside the no-collect region: its end runs what is owed.
+        crate::gc::old_birth_point();
         cell
     }
 }
@@ -524,6 +590,8 @@ fn store_alloc_cell(brand: u8, len: u32, init: Init<'_>) -> *mut BufferHeader {
             ptr
         }
     };
+    // The cell and its bytes are complete, and `ptr` is in this frame.
+    crate::gc::old_birth_point();
     ptr
 }
 
@@ -578,11 +646,6 @@ pub(crate) unsafe fn gc_link_slot(addr: usize) -> Option<*mut usize> {
 }
 
 #[cfg(test)]
-pub(crate) unsafe fn set_test_capacity(addr: usize, cap: u32) {
-    (*(addr as *mut BufferHeader)).capacity = cap;
-}
-
-#[cfg(test)]
 pub(crate) unsafe fn sabotage_inline_copy(value: f64, input: &[u8]) {
     // Restore the old +8 copy so the witness detects pointer-word corruption.
     let cell = JSValue::from_bits(value.to_bits())
@@ -608,6 +671,26 @@ pub(crate) fn store_alloc(brand: u8, len: u32, init: Init<'_>) -> *mut BufferHea
     store_alloc_cell(brand, len, init)
 }
 
+/// Only the memory may detach this ArrayBuffer. This is independent of
+/// Node's `markAsUntransferable`, which JavaScript can query.
+const WASM_MEMORY: u16 = 1 << 6;
+
+pub(crate) fn wasm_memory_buffer(data: *mut u8, len: u32) -> *mut BufferHeader {
+    let buffer = store_alloc(
+        crate::gc::GC_TYPE_BUFFER_ARRAY_BUFFER,
+        len,
+        Init::Foreign(data),
+    );
+    assert!(!buffer.is_null(), "a foreign ArrayBuffer cell");
+    unsafe { (*header(buffer as usize))._reserved |= WASM_MEMORY };
+    buffer
+}
+
+pub(crate) fn is_wasm_memory_buffer(addr: usize) -> bool {
+    layout::byte_cell_type(addr) == Some(crate::gc::GC_TYPE_BUFFER_ARRAY_BUFFER)
+        && unsafe { (*header(addr))._reserved & WASM_MEMORY != 0 }
+}
+
 /// A zeroed typed-array cell that is a private workspace of the runtime and
 /// is never handed to JavaScript: the two buffers of a comparator sort of more
 /// than 64 elements (`array::sort`, the only module that can build the
@@ -626,4 +709,33 @@ pub(crate) fn store_alloc_scratch(
         len,
         Init::Zero,
     )
+}
+
+/// The bytes of the cell at `addr` when it owns no property a program can see
+/// and its owner is unshared JavaScript memory of a fixed length that is still
+/// attached.
+#[inline(always)]
+pub(super) unsafe fn plain_span(addr: usize) -> Option<(*mut u8, usize)> {
+    use crate::codegen_abi::{BYTES_DETACHED, BYTES_RESIZABLE, BYTES_TYPE_BASE};
+    let cell = &*(addr as *const BufferHeader);
+    let view = is_view(addr);
+    let mut owner = if view { cell.link } else { addr };
+    // The link is a view's owner cell, or a property bag.
+    if cell.link != 0 && crate::gc_type_is_object!((*header(cell.link)).obj_type) {
+        if !bag_is_engine_only(cell.link as *const ObjectHeader) {
+            return None;
+        }
+        if view {
+            owner = view_bag_owner(cell.link);
+        }
+    }
+    let offset = if view { cell.capacity as usize } else { 0 };
+    let owner_header = &*header(owner);
+    let plain = owner_header.obj_type & 0xe0 == BYTES_TYPE_BASE
+        && owner_header._reserved & (BYTES_RESIZABLE | BYTES_DETACHED) == 0
+        && !matches!(
+            owner_header.obj_type,
+            crate::gc::GC_TYPE_BUFFER_SHARED_ARRAY_BUFFER | crate::gc::GC_TYPE_NATIVE_ARENA_OWNER
+        );
+    plain.then(|| (owner_data(owner).add(offset), cell.length as usize))
 }

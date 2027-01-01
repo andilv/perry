@@ -2,7 +2,7 @@
 //! full cycle marks, and the log keeps an object whose last snapshot path is
 //! cut after the mark passed its new holder (the lost-object case).
 
-use super::super::barrier::satb::{satb_logged_for_tests, SATB_LOG_SABOTAGED};
+use super::super::barrier::satb::{SATB_LOG_SABOTAGED, satb_logged_for_tests};
 use super::super::*;
 use super::support::*;
 
@@ -62,6 +62,27 @@ fn a_store_logs_the_dropped_word_only_while_a_full_cycle_marks() {
         assert!(!satb_marking());
         assert!(satb_logged_for_tests().is_empty());
     }
+}
+
+/// The marking byte is process-wide: a store on a thread that marks nothing
+/// must log nothing, or its next mark starts from a word whose cell may be
+/// gone by then.
+#[test]
+fn a_store_logs_nothing_while_only_another_thread_marks() {
+    let _guard = GcTestIsolationGuard::new();
+    incremental_mark_barrier_disable();
+    let valid_ptrs = ValidPointerSet::new();
+    let _marking = IncrementalMarkBarrierTestGuard::new(&valid_ptrs);
+    std::thread::spawn(|| unsafe {
+        let (parent, fields) = alloc_old_test_object(1);
+        let (child, _) = alloc_old_test_object(0);
+        fields.write(ptr_bits(child as usize));
+        assert!(satb_marking(), "premise: the other thread marks");
+        runtime_store_jsvalue_slot(parent as usize, fields as usize, 0, NUMBER);
+        assert!(satb_logged_for_tests().is_empty());
+    })
+    .join()
+    .unwrap();
 }
 
 #[test]
@@ -299,6 +320,35 @@ fn a_strict_number_store_over_a_pointer_element_logs_the_dropped_word() {
         );
         assert_eq!(crate::array::js_array_get_f64(arr, 1), 42.0);
         assert_eq!(satb_logged_for_tests(), vec![child_bits]);
+    }
+}
+
+/// The array of `[...a]` is born over memory that no one cleared. What an
+/// earlier object left there is no dropped edge, and may point to freed memory.
+#[test]
+fn a_spread_birth_does_not_log_what_its_memory_held() {
+    let _guard = GcTestIsolationGuard::new();
+    incremental_mark_barrier_disable();
+    unsafe {
+        let mut source = crate::array::js_array_alloc(3);
+        for value in [1.0, 2.0, 3.0] {
+            source = crate::array::js_array_push_f64(source, value);
+        }
+        let source = f64::from_bits(ptr_bits(source as usize));
+        let first = crate::array::js_array_clone_for_spread(source) as *mut u8;
+        let size = (*header_from_user_ptr(first)).size as usize;
+        let next = first.add(size);
+        let (stale, _) = alloc_old_test_object(0);
+        let slots = next.sub(GC_HEADER_SIZE).cast::<u64>();
+        for i in 0..size / 8 {
+            slots.add(i).write(ptr_bits(stale as usize));
+        }
+        let valid_ptrs = ValidPointerSet::new();
+        let _marking = IncrementalMarkBarrierTestGuard::new(&valid_ptrs);
+        let born = crate::array::js_array_clone_for_spread(source);
+        assert_eq!(born as *mut u8, next, "premise: born over the stale words");
+        assert_eq!(crate::array::js_array_get_f64(born, 2), 3.0);
+        assert!(satb_logged_for_tests().is_empty());
     }
 }
 

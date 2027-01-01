@@ -100,9 +100,7 @@ unsafe fn ordinary_receiver(addr: usize) -> Option<*const ObjectHeader> {
     // the kind, and its summary says whether the layout can have holes, whose
     // optional keys are own or absent per object (`key_view`): no site
     // learns from such a receiver.
-    let Some(record) = super::shapes::shape_record_of_receiver((*obj).shape_word()) else {
-        return None;
-    };
+    let record = super::shapes::shape_record_of_receiver((*obj).shape_word())?;
     if !record.object_kind().is_ordinary_layout()
         || super::key_view::summary_may_have_holes(record.summary())
         || super::overflow::has_overflow(obj)
@@ -130,7 +128,7 @@ unsafe fn ordinary_receiver(addr: usize) -> Option<*const ObjectHeader> {
 
 fn address_is_prime_stable(addr: usize) -> bool {
     crate::value::addr_class::is_plausible_heap_addr(addr)
-        && crate::arena::classify_heap_generation(addr) != crate::arena::HeapGeneration::Unknown
+        && crate::arena::classify_cell_base(addr).is_some()
 }
 
 /// The next prototype the way the inherited-read walk resolves it: the meta
@@ -146,7 +144,7 @@ unsafe fn next_prototype(obj: *const ObjectHeader) -> *const ObjectHeader {
         return p.as_pointer();
     }
     let class_id = (*obj).class_id;
-    let synthetic = class_id >= 0x8000_0000
+    let synthetic = class_id >= super::class_registry::SYNTHETIC_CLASS_ID_BASE
         && class_id < super::NEXT_SYNTHETIC_CLASS_ID.load(std::sync::atomic::Ordering::Relaxed);
     if !synthetic || !super::class_decl_prototype_object(class_id).is_null() {
         return std::ptr::null();

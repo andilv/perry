@@ -27,20 +27,22 @@
 //! - `discover_extension_entries`, `compute_module_prefix` —
 //!   supporting helpers.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use perry_hir::ModuleKind;
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
+use perry_parser::reads::{self, AskPath};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use super::CompilationContext;
+use super::types::GeneratedAssetModule;
 #[cfg(test)]
 use super::{NativeBackend, NativeLibraryManifest};
 
+pub(in crate::commands::compile) mod edges;
 mod native_library;
 mod solid;
-pub(super) use solid::resolve_import_with_context;
+pub(super) use solid::{ResolveScope, resolve_import_with_context};
 // pub(crate): the `check --check-deps` dependency checker (commands/deps.rs)
 // consults both resolvers so `#` subpath imports and tsconfig-aliased
 // specifiers stop reporting false R003 "not found in node_modules" errors.
@@ -48,6 +50,7 @@ pub(crate) mod subpath_imports;
 pub(crate) mod tsconfig_paths;
 #[cfg(test)]
 use native_library::split_module_spec;
+#[cfg(feature = "native-cli")]
 pub(crate) use native_library::validate_native_library_manifest_value;
 pub(super) use native_library::{
     ergonomic_export_alias, has_perry_native_library, has_perry_native_module,
@@ -57,7 +60,8 @@ pub(super) use native_library::{
 /// True when `dir` is the root of the Perry workspace (carries the
 /// marker crates the auto-optimize relink reaches for).
 fn is_perry_workspace_root(dir: &Path) -> bool {
-    dir.join("crates/perry-runtime").is_dir() && dir.join("crates/perry-ui-geisterhand").is_dir()
+    dir.join("crates/perry-runtime").ask_is_dir()
+        && dir.join("crates/perry-ui-geisterhand").ask_is_dir()
 }
 
 /// Locate the workspace root by walking up from the perry executable.
@@ -71,7 +75,7 @@ fn is_perry_workspace_root(dir: &Path) -> bool {
 /// whose auto-optimize fix the symlink defeated). Canonicalize the exe
 /// first so the walk starts from the real `target/release/perry`.
 fn workspace_root_from_exe(exe: &Path) -> Option<PathBuf> {
-    let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let exe = exe.ask_canonicalize().unwrap_or_else(|_| exe.to_path_buf());
     let dir = exe.parent()?;
     // Binary in target/release/ → workspace is ../../
     for ancestor in [
@@ -82,10 +86,10 @@ fn workspace_root_from_exe(exe: &Path) -> Option<PathBuf> {
     ] {
         // A missing/uncanonicalizable ancestor must be skipped, not abort
         // the whole search — otherwise the cwd fallback below never runs.
-        if let Ok(candidate) = std::fs::canonicalize(&ancestor) {
-            if is_perry_workspace_root(&candidate) {
-                return Some(candidate);
-            }
+        if let Ok(candidate) = ancestor.ask_canonicalize()
+            && is_perry_workspace_root(&candidate)
+        {
+            return Some(candidate);
         }
     }
     None
@@ -125,7 +129,7 @@ fn workspace_root_from_build_record(root: &Path) -> Option<PathBuf> {
         return None;
     }
     let manifest: toml::Value =
-        toml::from_str(&fs::read_to_string(root.join("Cargo.toml")).ok()?).ok()?;
+        toml::from_str(&reads::read_to_string(root.join("Cargo.toml")).ok()?).ok()?;
     let version = manifest
         .get("workspace")?
         .get("package")?
@@ -135,11 +139,11 @@ fn workspace_root_from_build_record(root: &Path) -> Option<PathBuf> {
         return None;
     }
     let compiler: toml::Value =
-        toml::from_str(&fs::read_to_string(root.join("crates/perry/Cargo.toml")).ok()?).ok()?;
+        toml::from_str(&reads::read_to_string(root.join("crates/perry/Cargo.toml")).ok()?).ok()?;
     if compiler.get("package")?.get("name")?.as_str()? != "perry" {
         return None;
     }
-    root.canonicalize().ok()
+    root.ask_canonicalize().ok()
 }
 
 fn workspace_root_from_locations(
@@ -195,7 +199,7 @@ pub(super) fn is_in_perry_native_package(path: &Path) -> bool {
     let mut current = path.parent();
     while let Some(dir) = current {
         let pkg_json = dir.join("package.json");
-        if pkg_json.exists() {
+        if pkg_json.ask_exists() {
             return has_perry_native_library(dir);
         }
         // Stop at node_modules boundary
@@ -321,7 +325,7 @@ pub(super) fn ancestor_node_modules_dirs(start: &Path) -> Vec<PathBuf> {
         // `node_modules/node_modules` join below would never exist.
         if !current.file_name().is_some_and(|n| n == "node_modules") {
             let node_modules = current.join("node_modules");
-            if node_modules.is_dir() {
+            if node_modules.ask_is_dir() {
                 dirs.push(node_modules);
             }
         }
@@ -349,21 +353,19 @@ pub(super) fn find_file_dep_in_package_json(start: &Path, package_name: &str) ->
     let mut dir = start.to_path_buf();
     loop {
         let pkg_json = dir.join("package.json");
-        if pkg_json.exists() {
-            if let Ok(content) = fs::read_to_string(&pkg_json) {
-                if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content) {
-                    for dep_section in &["dependencies", "devDependencies"] {
-                        if let Some(deps) = pkg.get(*dep_section).and_then(|d| d.as_object()) {
-                            if let Some(dep_val) = deps.get(package_name) {
-                                if let Some(dep_str) = dep_val.as_str() {
-                                    if let Some(file_path) = dep_str.strip_prefix("file:") {
-                                        // Trim trailing slash so dir.join() works cleanly
-                                        let resolved = dir.join(file_path.trim_end_matches('/'));
-                                        return Some(resolved);
-                                    }
-                                }
-                            }
-                        }
+        if pkg_json.ask_exists() {
+            if let Ok(content) = reads::read_to_string(&pkg_json)
+                && let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content)
+            {
+                for dep_section in &["dependencies", "devDependencies"] {
+                    if let Some(deps) = pkg.get(*dep_section).and_then(|d| d.as_object())
+                        && let Some(dep_val) = deps.get(package_name)
+                        && let Some(dep_str) = dep_val.as_str()
+                        && let Some(file_path) = dep_str.strip_prefix("file:")
+                    {
+                        // Trim trailing slash so dir.join() works cleanly
+                        let resolved = dir.join(file_path.trim_end_matches('/'));
+                        return Some(resolved);
                     }
                 }
             }
@@ -435,17 +437,67 @@ fn append_extension(stem: &Path, ext: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// All extensions in order of preference (TypeScript sources first, then
+/// their JS counterparts, then data). `.cts` sits with the other TS
+/// extensions so a bare specifier resolves to a `.cts` source directly,
+/// consistent with `.mts`/`.ts` — not only via the `.cjs` counterpart fallback.
+const IMPORT_EXTENSIONS: [&str; 8] = [
+    ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json",
+];
+
+/// The same for `require`: Node appends `.js` and `.json` there and never
+/// `.mjs` or `.cjs`.
+const REQUIRE_EXTENSIONS: [&str; 6] = [".ts", ".tsx", ".mts", ".cts", ".js", ".json"];
+
 /// Try to resolve a path with common extensions
 /// Prefers TypeScript source files over JavaScript for native compilation
 pub(super) fn resolve_with_extensions(base: &Path) -> Option<PathBuf> {
-    // All extensions in order of preference (TypeScript sources first, then
-    // their JS counterparts, then data). `.cts` sits with the other TS
-    // extensions so a bare specifier resolves to a `.cts` source directly,
-    // consistent with `.mts`/`.ts` — not only via the `.cjs` counterpart fallback.
-    let all_extensions = [
-        ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json",
-    ];
+    resolve_in_order(base, &IMPORT_EXTENSIONS)
+}
 
+fn resolve_in_order(base: &Path, all_extensions: &[&str]) -> Option<PathBuf> {
+    if let Some(file) = load_as_file(base, all_extensions) {
+        return Some(file);
+    }
+    // A directory is its `package.json` "main", else its index file (node's
+    // LOAD_AS_DIRECTORY).
+    if base.ask_is_dir() {
+        let main = reads::read_to_string(base.join("package.json"))
+            .ok()
+            .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+            .and_then(|pkg| pkg.get("main")?.as_str().map(str::to_string));
+        return main
+            .and_then(|main| load_main_target(base, &main, all_extensions))
+            .or_else(|| load_index(base, all_extensions));
+    }
+
+    None
+}
+
+/// What a `package.json` "main" names: a file, else a directory's index file.
+/// Node reads no second `package.json` here, so a "main" that names its own
+/// directory, or another one whose "main" points back, ends. An empty "main"
+/// names nothing.
+fn load_main_target(dir: &Path, main: &str, all_extensions: &[&str]) -> Option<PathBuf> {
+    if main.is_empty() {
+        return None;
+    }
+    // Drops `.` segments and a trailing slash, which the extensions would
+    // otherwise be appended to.
+    let target: PathBuf = dir.join(main).components().collect();
+    load_as_file(&target, all_extensions).or_else(|| load_index(&target, all_extensions))
+}
+
+/// The index file of a directory (node's LOAD_INDEX).
+fn load_index(dir: &Path, all_extensions: &[&str]) -> Option<PathBuf> {
+    all_extensions
+        .iter()
+        .map(|ext| dir.join(format!("index{}", ext)))
+        .find(|index| index.ask_exists())
+}
+
+/// `base` itself, or `base` with an extension (node's LOAD_AS_FILE).
+fn load_as_file(base: &Path, all_extensions: &[&str]) -> Option<PathBuf> {
     // Check if the path has an explicit JS extension - if so, try its TS source
     // counterpart(s) first (`.cjs`→`.cts`, `.mjs`→`.mts`, `.js`→`.ts`/`.tsx`).
     if let Some(ext) = base.extension().and_then(|e| e.to_str()) {
@@ -455,19 +507,19 @@ pub(super) fn resolve_with_extensions(base: &Path) -> Option<PathBuf> {
             let stem = base.with_extension("");
             for ts_ext in counterparts {
                 let ts_path = append_extension(&stem, ts_ext);
-                if ts_path.exists() && ts_path.is_file() {
+                if ts_path.ask_exists() && ts_path.ask_is_file() {
                     return Some(ts_path);
                 }
             }
             // If no TS source found, fall back to the original JS file
-            if base.exists() && base.is_file() {
+            if base.ask_exists() && base.ask_is_file() {
                 return Some(base.to_path_buf());
             }
         }
     }
 
     // If it already exists as-is (and not a JS file that we already handled above)
-    if base.exists() && base.is_file() {
+    if base.ask_exists() && base.ask_is_file() {
         // Even if it exists, check for a TS source counterpart first
         if let Some(ext) = base.extension().and_then(|e| e.to_str()) {
             let counterparts = ts_source_counterparts(ext);
@@ -475,7 +527,7 @@ pub(super) fn resolve_with_extensions(base: &Path) -> Option<PathBuf> {
                 let stem = base.with_extension("");
                 for ts_ext in counterparts {
                     let ts_path = append_extension(&stem, ts_ext);
-                    if ts_path.exists() && ts_path.is_file() {
+                    if ts_path.ask_exists() && ts_path.ask_is_file() {
                         return Some(ts_path);
                     }
                 }
@@ -514,13 +566,13 @@ pub(super) fn resolve_with_extensions(base: &Path) -> Option<PathBuf> {
     for ext in all_extensions {
         // APPEND: `./stream-ops.web` + `.js` -> `./stream-ops.web.js`.
         let appended = PathBuf::from(format!("{}{}", path_str, ext));
-        if appended.exists() && appended.is_file() {
+        if appended.ask_exists() && appended.ask_is_file() {
             // If we landed on a JS file, prefer its co-located TS source.
             let counterparts = ts_source_counterparts(ext.trim_start_matches('.'));
             if !counterparts.is_empty() {
                 for ts_ext in counterparts {
                     let ts_path = PathBuf::from(format!("{}{}", path_str, ts_ext));
-                    if ts_path.exists() && ts_path.is_file() {
+                    if ts_path.ask_exists() && ts_path.ask_is_file() {
                         return Some(ts_path);
                     }
                 }
@@ -533,30 +585,8 @@ pub(super) fn resolve_with_extensions(base: &Path) -> Option<PathBuf> {
         // dotted filenames so we never resolve to a sibling module.
         if base_ext_is_module {
             let replaced = base.with_extension(ext.trim_start_matches('.'));
-            if replaced.exists() && replaced.is_file() {
+            if replaced.ask_exists() && replaced.ask_is_file() {
                 return Some(replaced);
-            }
-        }
-    }
-
-    // A directory is its `package.json` "main", else its index file (node's
-    // LOAD_AS_DIRECTORY).
-    if base.is_dir() {
-        let main = fs::read_to_string(base.join("package.json"))
-            .ok()
-            .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
-            .and_then(|pkg| pkg.get("main")?.as_str().map(PathBuf::from));
-        if let Some(entry) = main.map(|main| base.join(main)) {
-            if !entry.components().eq(base.components()) {
-                if let Some(resolved) = resolve_with_extensions(&entry) {
-                    return Some(resolved);
-                }
-            }
-        }
-        for ext in all_extensions {
-            let index = base.join(format!("index{}", ext));
-            if index.exists() {
-                return Some(index);
             }
         }
     }
@@ -567,12 +597,12 @@ pub(super) fn resolve_with_extensions(base: &Path) -> Option<PathBuf> {
 /// Resolve package.json entry point
 pub(super) fn resolve_package_entry(package_dir: &Path, subpath: Option<&str>) -> Option<PathBuf> {
     let package_json = package_dir.join("package.json");
-    if !package_json.exists() {
+    if !package_json.ask_exists() {
         // Fall back to index.js
         return resolve_with_extensions(&package_dir.join("index"));
     }
 
-    let content = fs::read_to_string(&package_json).ok()?;
+    let content = reads::read_to_string(&package_json).ok()?;
     let pkg: serde_json::Value = serde_json::from_str(&content).ok()?;
 
     // Try "exports" field first (modern packages), for both main and subpaths
@@ -592,7 +622,7 @@ pub(super) fn resolve_package_entry(package_dir: &Path, subpath: Option<&str>) -
         let candidates = resolve_exports_candidates(exports, &export_key);
         for entry in &candidates {
             let entry_path = package_dir.join(entry);
-            if entry_path.exists() {
+            if entry_path.ask_exists() {
                 return Some(entry_path);
             }
         }
@@ -624,7 +654,7 @@ pub(super) fn resolve_package_entry(package_dir: &Path, subpath: Option<&str>) -
             let types_file = package_dir.join(types_path);
             let ts_file = types_file.with_extension("ts");
             // Skip .d.ts declaration files - they're type-only, not real source
-            if ts_file.exists() && !ts_file.to_string_lossy().ends_with(".d.ts") {
+            if ts_file.ask_exists() && !ts_file.to_string_lossy().ends_with(".d.ts") {
                 return Some(ts_file);
             }
         }
@@ -633,15 +663,16 @@ pub(super) fn resolve_package_entry(package_dir: &Path, subpath: Option<&str>) -
     // Try "module" field (ESM)
     if let Some(module) = pkg.get("module").and_then(|v| v.as_str()) {
         let module_path = package_dir.join(module);
-        if module_path.exists() {
+        if module_path.ask_exists() {
             return Some(module_path);
         }
     }
 
     // Try "main" field (CommonJS)
-    if let Some(main) = pkg.get("main").and_then(|v| v.as_str()) {
-        let main_path = package_dir.join(main);
-        return resolve_with_extensions(&main_path);
+    if let Some(main) = pkg.get("main").and_then(|v| v.as_str())
+        && let Some(entry) = load_main_target(package_dir, main, &IMPORT_EXTENSIONS)
+    {
+        return Some(entry);
     }
 
     // Fall back to index files
@@ -708,11 +739,25 @@ pub(super) fn is_ts_file(path: &Path) -> bool {
     }
 }
 
+/// JSON is data: the walk compiles it for every package, listed or not.
+fn is_json_file(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "json")
+}
+
 pub(super) fn resolve_relative_import_path(
     import_source: &str,
     importer_path: &Path,
 ) -> Option<PathBuf> {
     resolve_relative_import_paths(import_source, importer_path)
+        .map(|resolved| resolved.canonical_path)
+}
+
+/// The file a relative `require` names.
+pub(super) fn resolve_relative_require_path(
+    specifier: &str,
+    source_path: &Path,
+) -> Option<PathBuf> {
+    resolve_relative_paths_in_order(specifier, source_path, &REQUIRE_EXTENSIONS)
         .map(|resolved| resolved.canonical_path)
 }
 
@@ -725,6 +770,14 @@ pub(super) fn resolve_relative_import_paths(
     import_source: &str,
     importer_path: &Path,
 ) -> Option<ResolvedPath> {
+    resolve_relative_paths_in_order(import_source, importer_path, &IMPORT_EXTENSIONS)
+}
+
+fn resolve_relative_paths_in_order(
+    import_source: &str,
+    importer_path: &Path,
+    extensions: &[&str],
+) -> Option<ResolvedPath> {
     if !is_relative_specifier(import_source) {
         return None;
     }
@@ -735,14 +788,14 @@ pub(super) fn resolve_relative_import_paths(
     // the filesystem about "a/../b" can follow the symlink before applying ".."
     // and accidentally probe the canonical sibling.
     let lexical = normalize_path_lexically(&resolved);
-    let source_path = resolve_with_extensions(&lexical).or_else(|| {
+    let source_path = resolve_in_order(&lexical, extensions).or_else(|| {
         if lexical == resolved {
             None
         } else {
-            resolve_with_extensions(&resolved)
+            resolve_in_order(&resolved, extensions)
         }
     })?;
-    let canonical_path = source_path.canonicalize().ok()?;
+    let canonical_path = source_path.ask_canonicalize().ok()?;
     Some(ResolvedPath {
         source_path,
         canonical_path,
@@ -754,7 +807,7 @@ pub(super) fn resolve_absolute_import_paths(import_source: &str) -> Option<Resol
         return None;
     }
     let source_path = resolve_with_extensions(&PathBuf::from(import_source))?;
-    let canonical_path = source_path.canonicalize().ok()?;
+    let canonical_path = source_path.ask_canonicalize().ok()?;
     Some(ResolvedPath {
         source_path,
         canonical_path,
@@ -780,10 +833,10 @@ pub(super) fn bunfs_mapped_path(import_source: &str, root: &Path) -> Option<Path
 /// root, using Perry's ordinary extension/index lookup while retaining one
 /// canonical identity for real-path and virtual-path imports of the same file.
 pub(super) fn resolve_bunfs_import_path(import_source: &str, root: &Path) -> Option<PathBuf> {
-    let canonical_root = root.canonicalize().ok()?;
+    let canonical_root = root.ask_canonicalize().ok()?;
     let mapped = bunfs_mapped_path(import_source, &canonical_root)?;
     let source_path = resolve_with_extensions(&mapped)?;
-    let canonical = source_path.canonicalize().ok()?;
+    let canonical = source_path.ask_canonicalize().ok()?;
     canonical.starts_with(&canonical_root).then_some(canonical)
 }
 
@@ -936,7 +989,7 @@ pub(super) fn resolve_import_with_bunfs(
             // Spec-defined hard errors (`#` / `#/…`, escaping targets, …)
             // must be surfaced, not silently degraded to tsconfig aliasing.
             Err(err) => {
-                eprintln!(
+                perry_parser::say_once!(
                     "warning: cannot resolve '{}' (imported from {}): {}",
                     import_source,
                     importer_path.display(),
@@ -987,7 +1040,7 @@ pub(super) fn resolve_import_with_bunfs(
     if is_absolute_specifier(import_source) {
         let resolved = PathBuf::from(import_source);
         if let Some(path) = resolve_with_extensions(&resolved) {
-            let canonical = path.canonicalize().ok()?;
+            let canonical = path.ask_canonicalize().ok()?;
             // #1721: same node_modules-gated rule as relative imports.
             let in_node_modules = canonical.to_string_lossy().contains("node_modules");
             let kind = if is_js_file(&canonical) && in_node_modules {
@@ -1013,7 +1066,7 @@ pub(super) fn resolve_import_with_bunfs(
     for start in search_paths.iter().flatten() {
         for node_modules in ancestor_node_modules_dirs(start) {
             let package_dir = node_modules.join(&package_name);
-            if !package_dir.is_dir() {
+            if !package_dir.ask_is_dir() {
                 continue;
             }
             let Some(entry) = resolve_package_entry(&package_dir, subpath.as_deref()) else {
@@ -1021,12 +1074,12 @@ pub(super) fn resolve_import_with_bunfs(
             };
             // Packages with perry.nativeLibrary are compiled natively (Rust FFI)
             if has_perry_native_library(&package_dir) {
-                return Some((entry.canonicalize().ok()?, ModuleKind::NativeCompiled));
+                return Some((entry.ask_canonicalize().ok()?, ModuleKind::NativeCompiled));
             }
             // Packages with perry.nativeModule: true contain Perry-compatible
             // TypeScript that must be compiled natively (e.g. perry-react).
             if has_perry_native_module(&package_dir) {
-                return Some((entry.canonicalize().ok()?, ModuleKind::NativeCompiled));
+                return Some((entry.ask_canonicalize().ok()?, ModuleKind::NativeCompiled));
             }
             // Packages listed in perry.compilePackages are compiled natively
             if compile_packages.contains(&package_name) {
@@ -1034,28 +1087,31 @@ pub(super) fn resolve_import_with_bunfs(
                 if let Some(src_entry) =
                     resolve_package_source_entry(&package_dir, subpath.as_deref())
                 {
-                    return Some((src_entry.canonicalize().ok()?, ModuleKind::NativeCompiled));
+                    return Some((
+                        src_entry.ask_canonicalize().ok()?,
+                        ModuleKind::NativeCompiled,
+                    ));
                 }
                 // Fall back to normal resolution but still mark as NativeCompiled
                 if let Some(fallback_entry) =
                     resolve_package_entry(&package_dir, subpath.as_deref())
                 {
                     return Some((
-                        fallback_entry.canonicalize().ok()?,
+                        fallback_entry.ask_canonicalize().ok()?,
                         ModuleKind::NativeCompiled,
                     ));
                 }
                 // The entry resolved above is the same package instance and is
                 // kept as the final fallback for unusual package metadata.
-                return Some((entry.canonicalize().ok()?, ModuleKind::NativeCompiled));
+                return Some((entry.ask_canonicalize().ok()?, ModuleKind::NativeCompiled));
             }
             // For other node_modules packages, classify by file
-            // extension. `.ts` / `.tsx` sources are compiled natively.
+            // extension. `.ts` / `.tsx` sources and JSON are compiled natively.
             // `.js` / `.mjs` / `.cjs` and other shapes stay Interpreted;
             // reaching one of these is a hard error surfaced by the V8-free gate after
             // module collection.
-            let canonical = entry.canonicalize().ok()?;
-            let kind = if is_ts_file(&canonical) {
+            let canonical = entry.ask_canonicalize().ok()?;
+            let kind = if is_ts_file(&canonical) || is_json_file(&canonical) {
                 ModuleKind::NativeCompiled
             } else {
                 ModuleKind::Interpreted
@@ -1083,44 +1139,43 @@ pub(super) fn resolve_import_with_bunfs(
     //      real package root (with its perry.nativeLibrary / perry.nativeModule
     //      marker) so `has_perry_native_library` can read it without traversing a
     //      potentially-confusing symlink chain.
-    if let Some(file_dep_dir) = find_file_dep_in_package_json(project_root, &package_name) {
-        if file_dep_dir.is_dir() {
-            if let Some(entry) = resolve_package_entry(&file_dep_dir, subpath.as_deref()) {
-                if has_perry_native_library(&file_dep_dir) {
-                    return Some((entry.canonicalize().ok()?, ModuleKind::NativeCompiled));
-                }
-                if has_perry_native_module(&file_dep_dir) {
-                    return Some((entry.canonicalize().ok()?, ModuleKind::NativeCompiled));
-                }
-                if compile_packages.contains(&package_name) {
-                    if let Some(src_entry) =
-                        resolve_package_source_entry(&file_dep_dir, subpath.as_deref())
-                    {
-                        return Some((src_entry.canonicalize().ok()?, ModuleKind::NativeCompiled));
-                    }
-                    if let Some(fallback_entry) =
-                        resolve_package_entry(&file_dep_dir, subpath.as_deref())
-                    {
-                        return Some((
-                            fallback_entry.canonicalize().ok()?,
-                            ModuleKind::NativeCompiled,
-                        ));
-                    }
-                }
-                // `.ts`/`.tsx` → NativeCompiled, as the node_modules fallback
-                // above. #1721: `file:` deps live outside node_modules (user
-                // code), so their `.js` also compiles natively; only genuine
-                // node_modules JS stays Interpreted.
-                let canonical = entry.canonicalize().ok()?;
-                let in_node_modules = canonical.to_string_lossy().contains("node_modules");
-                let kind = if is_ts_file(&canonical) || !in_node_modules {
-                    ModuleKind::NativeCompiled
-                } else {
-                    ModuleKind::Interpreted
-                };
-                return Some((canonical, kind));
+    if let Some(file_dep_dir) = find_file_dep_in_package_json(project_root, &package_name)
+        && file_dep_dir.ask_is_dir()
+        && let Some(entry) = resolve_package_entry(&file_dep_dir, subpath.as_deref())
+    {
+        if has_perry_native_library(&file_dep_dir) {
+            return Some((entry.ask_canonicalize().ok()?, ModuleKind::NativeCompiled));
+        }
+        if has_perry_native_module(&file_dep_dir) {
+            return Some((entry.ask_canonicalize().ok()?, ModuleKind::NativeCompiled));
+        }
+        if compile_packages.contains(&package_name) {
+            if let Some(src_entry) = resolve_package_source_entry(&file_dep_dir, subpath.as_deref())
+            {
+                return Some((
+                    src_entry.ask_canonicalize().ok()?,
+                    ModuleKind::NativeCompiled,
+                ));
+            }
+            if let Some(fallback_entry) = resolve_package_entry(&file_dep_dir, subpath.as_deref()) {
+                return Some((
+                    fallback_entry.ask_canonicalize().ok()?,
+                    ModuleKind::NativeCompiled,
+                ));
             }
         }
+        // `.ts`/`.tsx` → NativeCompiled, as the node_modules fallback
+        // above. #1721: `file:` deps live outside node_modules (user
+        // code), so their `.js` also compiles natively; only genuine
+        // node_modules JS stays Interpreted.
+        let canonical = entry.ask_canonicalize().ok()?;
+        let in_node_modules = canonical.to_string_lossy().contains("node_modules");
+        let kind = if is_ts_file(&canonical) || is_json_file(&canonical) || !in_node_modules {
+            ModuleKind::NativeCompiled
+        } else {
+            ModuleKind::Interpreted
+        };
+        return Some((canonical, kind));
     }
 
     // Final additive fallback (#5214): tsconfig `compilerOptions.paths` /
@@ -1153,17 +1208,17 @@ pub(super) fn resolve_import_with_bunfs(
 pub(super) fn discover_extension_entries(dir: &Path) -> Result<Vec<(PathBuf, String)>> {
     let mut entries = Vec::new();
 
-    if !dir.is_dir() {
+    if !dir.ask_is_dir() {
         return Err(anyhow!(
             "--bundle-extensions path is not a directory: {}",
             dir.display()
         ));
     }
 
-    for entry in fs::read_dir(dir)? {
+    for entry in reads::read_dir_entries(dir)? {
         let entry = entry?;
         let subdir = entry.path();
-        if !subdir.is_dir() {
+        if !subdir.ask_is_dir() {
             continue;
         }
 
@@ -1174,9 +1229,9 @@ pub(super) fn discover_extension_entries(dir: &Path) -> Result<Vec<(PathBuf, Str
             .to_string();
 
         let pkg_json_path = subdir.join("package.json");
-        if pkg_json_path.exists() {
+        if pkg_json_path.ask_exists() {
             // Read package.json and look for openclaw.extensions
-            let pkg_contents = fs::read_to_string(&pkg_json_path)
+            let pkg_contents = reads::read_to_string(&pkg_json_path)
                 .map_err(|e| anyhow!("Failed to read {}: {}", pkg_json_path.display(), e))?;
             let pkg: serde_json::Value = serde_json::from_str(&pkg_contents)
                 .map_err(|e| anyhow!("Failed to parse {}: {}", pkg_json_path.display(), e))?;
@@ -1190,7 +1245,7 @@ pub(super) fn discover_extension_entries(dir: &Path) -> Result<Vec<(PathBuf, Str
                 for ext_entry in ext_array {
                     if let Some(rel_path) = ext_entry.as_str() {
                         let entry_path = subdir.join(rel_path.trim_start_matches("./"));
-                        if entry_path.exists() {
+                        if entry_path.ask_exists() {
                             entries.push((entry_path, plugin_id.clone()));
                         }
                     }
@@ -1198,14 +1253,14 @@ pub(super) fn discover_extension_entries(dir: &Path) -> Result<Vec<(PathBuf, Str
             } else {
                 // Fallback: look for index.ts
                 let index_path = subdir.join("index.ts");
-                if index_path.exists() {
+                if index_path.ask_exists() {
                     entries.push((index_path, plugin_id));
                 }
             }
         } else {
             // No package.json — try index.ts directly
             let index_path = subdir.join("index.ts");
-            if index_path.exists() {
+            if index_path.ask_exists() {
                 entries.push((index_path, plugin_id));
             }
         }
@@ -1245,24 +1300,61 @@ pub(super) fn compute_module_prefix(
     perry_codegen::symbol_names::module_prefix(&source_module_name)
 }
 
-/// Cached wrapper around resolve_import to avoid redundant I/O
+/// The module generated for an asset that `import_source` names.
+pub(super) fn generated_asset_module(
+    import_source: &str,
+    generated: &BTreeMap<String, GeneratedAssetModule>,
+) -> Option<(PathBuf, ModuleKind)> {
+    let generated = generated.get(import_source)?;
+    Some((generated.source_path.clone(), ModuleKind::NativeCompiled))
+}
+
+/// An edge resolves the same from every file of one directory.
+pub(super) fn resolve_cache_key(import_source: &str, importer_path: &Path) -> (String, PathBuf) {
+    let importer_dir = importer_path.parent().unwrap_or(importer_path);
+    (import_source.to_string(), importer_dir.to_path_buf())
+}
+
+/// Cached wrapper around resolve_import to avoid redundant I/O. A module of
+/// the walk asks [`super::collect_modules::ModuleWalk::resolve_import`].
 pub(super) fn cached_resolve_import(
     import_source: &str,
     importer_path: &Path,
     ctx: &mut CompilationContext,
 ) -> Option<(PathBuf, ModuleKind)> {
-    if let Some(generated) = ctx.generated_asset_modules.get(import_source) {
-        return Some((generated.source_path.clone(), ModuleKind::NativeCompiled));
+    match known_import(import_source, importer_path, ctx) {
+        Ok(known) => known,
+        Err(cache_key) => {
+            let result = resolve_import_with_context(import_source, importer_path, ctx);
+            ctx.resolve_cache.insert(cache_key, result.clone());
+            result
+        }
     }
-    let importer_dir = importer_path
-        .parent()
-        .unwrap_or(importer_path)
-        .to_path_buf();
-    let cache_key = (import_source.to_string(), importer_dir);
-    if let Some(cached) = ctx.resolve_cache.get(&cache_key) {
-        return cached.clone();
+}
+
+/// What [`cached_resolve_import`] answers, for a reader that keeps the answer
+/// itself.
+pub(super) fn resolve_import_known(
+    import_source: &str,
+    importer_path: &Path,
+    ctx: &CompilationContext,
+) -> Option<(PathBuf, ModuleKind)> {
+    known_import(import_source, importer_path, ctx)
+        .unwrap_or_else(|_| resolve_import_with_context(import_source, importer_path, ctx))
+}
+
+/// The resolution `ctx` holds, or the key it has none under.
+fn known_import(
+    import_source: &str,
+    importer_path: &Path,
+    ctx: &CompilationContext,
+) -> Result<Option<(PathBuf, ModuleKind)>, (String, PathBuf)> {
+    if let Some(generated) = generated_asset_module(import_source, &ctx.generated_asset_modules) {
+        return Ok(Some(generated));
     }
-    let result = resolve_import_with_context(import_source, importer_path, ctx);
-    ctx.resolve_cache.insert(cache_key, result.clone());
-    result
+    let cache_key = resolve_cache_key(import_source, importer_path);
+    match ctx.resolve_cache.get(&cache_key) {
+        Some(cached) => Ok(cached.clone()),
+        None => Err(cache_key),
+    }
 }

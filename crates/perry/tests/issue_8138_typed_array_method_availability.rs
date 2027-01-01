@@ -23,6 +23,7 @@ fn runtime_dir() -> PathBuf {
         let build = Command::new(cargo)
             .current_dir(workspace_root())
             .arg("build")
+            .arg("--profile=dev")
             .arg("-p")
             .arg("perry-runtime-static")
             .arg("-p")
@@ -170,10 +171,14 @@ report("control", control, () => { throw new TypeError("control"); });
             "{name} must throw TypeError without changing the receiver (got:\n{stdout})"
         );
     }
-    assert!(stdout
-        .lines()
-        .any(|line| line.trim() == "own-flat:42:1,2,3"));
-    assert!(stdout
-        .lines()
-        .any(|line| line.trim() == "prototype-flat:43:1,2,3"));
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.trim() == "own-flat:42:1,2,3")
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.trim() == "prototype-flat:43:1,2,3")
+    );
 }

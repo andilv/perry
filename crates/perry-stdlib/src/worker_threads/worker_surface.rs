@@ -68,16 +68,10 @@ pub(super) fn worker_id_from_receiver(receiver: i64) -> Option<u64> {
     perry_runtime::messaging::worker_id(perry_runtime::value::js_nanbox_pointer(receiver))
 }
 
+/// Is `value` a Worker the rows of the class take?
 #[unsafe(no_mangle)]
-pub extern "C" fn js_worker_threads_worker_post_message(
-    receiver: i64,
-    value: f64,
-    transfer: f64,
-) -> f64 {
-    let Some(worker_id) = worker_id_from_receiver(receiver) else {
-        return js_undefined();
-    };
-    worker_post_message_by_id(worker_id, value, transfer)
+pub extern "C" fn js_worker_threads_is_worker(value: f64) -> i32 {
+    i32::from(perry_runtime::messaging::worker_id(value).is_some())
 }
 
 #[unsafe(no_mangle)]
@@ -362,9 +356,63 @@ pub(super) fn install_web_worker_globals() {
         perry_runtime::fn_info!(#[realm("%WorkerGlobal%.close", provider = closure_alloc)] export crate::worker_threads::worker_surface::web_worker_close, 0; with_declared(0), with_length(0)),
     ));
     set_object_field(global(), "close", close_h.get_nanbox_f64());
-    set_object_field(global(), "onmessage", js_null());
+    install_message_handler_accessor(&scope, &global_h);
     set_object_field(global(), "onmessageerror", js_null());
     set_object_field(global(), "onerror", js_null());
+}
+
+/// `onmessage` as an accessor, so that the listeners learn when its handler is
+/// taken away ([`set_global_onmessage`]). Its value, null at first, is whatever
+/// was assigned: the property reads as the data property the realm declares.
+fn install_message_handler_accessor<'s>(
+    scope: &'s perry_runtime::gc::RuntimeHandleScope,
+    global: &perry_runtime::gc::RuntimeHandle<'s>,
+) {
+    use perry_runtime::closure::{
+        js_closure_alloc, js_closure_set_capture_f64, js_closure_set_capture_ptr,
+    };
+    let getter = js_closure_alloc(
+        perry_runtime::fn_info!(get_global_onmessage, 0; with_name("get onmessage")),
+        1,
+    );
+    js_closure_set_capture_f64(getter, 0, js_null());
+    let getter = scope.root_nanbox_f64(perry_runtime::value::js_nanbox_pointer(getter as i64));
+    let setter = js_closure_alloc(
+        perry_runtime::fn_info!(set_global_onmessage, 1; with_declared(1), with_name("set onmessage")),
+        1,
+    );
+    js_closure_set_capture_ptr(setter, 0, getter.get_nanbox_f64().to_bits() as i64);
+    let setter = scope.root_nanbox_f64(perry_runtime::value::js_nanbox_pointer(setter as i64));
+    let key = string_value("onmessage");
+    perry_runtime::object::js_object_define_accessor(
+        global.get_nanbox_f64(),
+        key,
+        getter.get_nanbox_f64(),
+        setter.get_nanbox_f64(),
+    );
+}
+
+extern "C" fn get_global_onmessage(
+    closure: *const ClosureHeader,
+    _this: perry_runtime::closure::JsThis,
+) -> f64 {
+    perry_runtime::closure::js_closure_get_capture_f64(closure, 0)
+}
+
+/// A new handler takes the place of the old one among the listeners. After
+/// `onmessage = null` there is none to take: the next one runs last.
+extern "C" fn set_global_onmessage(
+    closure: *const ClosureHeader,
+    _this: perry_runtime::closure::JsThis,
+    value: f64,
+) -> f64 {
+    let getter = perry_runtime::closure::js_closure_get_capture_f64(closure, 0);
+    let getter = perry_runtime::value::js_nanbox_get_pointer(getter) as *mut ClosureHeader;
+    perry_runtime::closure::js_closure_set_capture_f64(getter, 0, value);
+    if callback_bits_from_value(value).is_none() {
+        message_port::forget_handler_place(parent_port::id());
+    }
+    js_undefined()
 }
 
 /// The worker global's `on<type>` handler: the runtime's by-name global read
@@ -374,6 +422,11 @@ pub(super) fn web_worker_global_handler(name: &str) -> Option<u64> {
         name.as_ptr(),
         name.len(),
     ))
+}
+
+pub(super) fn has_global_message_handler() -> bool {
+    web_worker_global_handler("onmessage").is_some()
+        || web_worker_global_handler("onmessageerror").is_some()
 }
 
 extern "C" fn web_worker_post_message(
@@ -393,7 +446,7 @@ extern "C" fn web_worker_add_event_listener(
     options: f64,
 ) -> f64 {
     parent_port::worker_parent_port_object();
-    message_port::add_event_listener(parent_port::id(), event, callback, options, true)
+    message_port::add_event_listener(parent_port::id(), event, callback, options)
 }
 
 extern "C" fn web_worker_remove_event_listener(

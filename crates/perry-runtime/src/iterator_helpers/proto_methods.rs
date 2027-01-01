@@ -3,14 +3,14 @@
 //! when the receiver would resolve the builtin itself.
 
 use super::{
-    call, call_back, close_normal, close_quietly, drain_to_array, get, get_iterator_direct,
-    helper_step, is_object, new_helper, range_error, truthy, type_error, undefined, OP_DROP,
-    OP_FILTER, OP_FLATMAP, OP_MAP, OP_TAKE,
+    OP_DROP, OP_FILTER, OP_FLATMAP, OP_MAP, OP_TAKE, call, call_back, close_normal, close_quietly,
+    drain_to_array, get, get_iterator_direct, helper_step, new_helper, range_error, truthy,
+    type_error, undefined,
 };
-use crate::closure::{is_closure_ptr, ClosureHeader, JsThis};
+use crate::closure::{ClosureHeader, JsThis, is_closure_ptr};
 use crate::gc::RuntimeHandleScope;
 use crate::object::ObjectHeader;
-use crate::value::{js_nanbox_get_pointer, js_nanbox_pointer, JSValue, TAG_FALSE, TAG_TRUE};
+use crate::value::{JSValue, TAG_FALSE, TAG_TRUE, js_nanbox_get_pointer, js_nanbox_pointer};
 use std::cell::Cell;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -294,7 +294,7 @@ pub(crate) fn install_prototype_methods(
 extern "C" fn helper_return_thunk(_closure: *const ClosureHeader, this: JsThis) -> f64 {
     let this = this.as_f64();
     let p = js_nanbox_get_pointer(this) as usize;
-    if !is_object(this)
+    if !super::statics::is_js_object(this)
         || !super::is_iterator_helper_addr(p)
         || !unsafe { super::is_helper_op(this) }
     {
@@ -305,7 +305,7 @@ extern "C" fn helper_return_thunk(_closure: *const ClosureHeader, this: JsThis) 
 
 /// `Iterator.prototype.<m>` called with `this` and `args`.
 unsafe fn run_iterator_method(m: Method, this: f64, args: &[f64]) -> f64 {
-    if !is_object(this) {
+    if !super::statics::is_js_object(this) {
         type_error(&format!(
             "Iterator.prototype.{} called on non-object",
             m.name()
@@ -376,27 +376,29 @@ unsafe fn join(this: f64, separator: f64) -> f64 {
     });
     let first = Cell::new(true);
     let close = Cell::new(false);
-    let completion = crate::exception::catch_thrown(|| loop {
-        close.set(false);
-        let Some(value) = helper_step(iterated.get_nanbox_f64()) else {
-            return crate::js_nanbox_string(crate::string::js_string_from_bytes(
-                result.as_ptr(),
-                result.len() as u32,
-            ) as i64);
-        };
-        close.set(true);
-        let step_scope = RuntimeHandleScope::new();
-        let value = step_scope.root_nanbox_f64(value);
-        if !first.replace(false) {
-            result.extend_from_slice(&separator_bytes);
-        }
-        let jsval = JSValue::from_bits(value.get_nanbox_f64().to_bits());
-        if !jsval.is_null() && !jsval.is_undefined() {
-            let string = crate::value::js_jsvalue_to_string_coerce(value.get_nanbox_f64());
-            let string = step_scope.root_nanbox_f64(crate::js_nanbox_string(string as i64));
-            crate::string::with_string_value_bytes(string.get_nanbox_f64(), |bytes| {
-                result.extend_from_slice(bytes)
-            });
+    let completion = crate::exception::catch_thrown(|| {
+        loop {
+            close.set(false);
+            let Some(value) = helper_step(iterated.get_nanbox_f64()) else {
+                return crate::js_nanbox_string(crate::string::js_string_from_bytes(
+                    result.as_ptr(),
+                    result.len() as u32,
+                ) as i64);
+            };
+            close.set(true);
+            let step_scope = RuntimeHandleScope::new();
+            let value = step_scope.root_nanbox_f64(value);
+            if !first.replace(false) {
+                result.extend_from_slice(&separator_bytes);
+            }
+            let jsval = JSValue::from_bits(value.get_nanbox_f64().to_bits());
+            if !jsval.is_null() && !jsval.is_undefined() {
+                let string = crate::value::js_jsvalue_to_string_coerce(value.get_nanbox_f64());
+                let string = step_scope.root_nanbox_f64(crate::js_nanbox_string(string as i64));
+                crate::string::with_string_value_bytes(string.get_nanbox_f64(), |bytes| {
+                    result.extend_from_slice(bytes)
+                });
+            }
         }
     });
     match completion {
@@ -440,24 +442,28 @@ unsafe fn includes(this: f64, search: f64, skipped_elements: f64) -> f64 {
     let iterated = scope.root_nanbox_f64(get_iterator_direct(this.get_nanbox_f64()));
     let mut skipped = 0.0;
     let close = Cell::new(false);
-    let completion = crate::exception::catch_thrown(|| loop {
-        close.set(false);
-        let Some(value) = helper_step(iterated.get_nanbox_f64()) else {
-            return f64::from_bits(TAG_FALSE);
-        };
-        close.set(true);
-        let step_scope = RuntimeHandleScope::new();
-        let value = step_scope.root_nanbox_f64(value);
-        if skipped < to_skip {
-            skipped += 1.0;
-            continue;
-        }
-        if crate::value::js_jsvalue_same_value_zero(value.get_nanbox_f64(), search.get_nanbox_f64())
-            != 0
-        {
+    let completion = crate::exception::catch_thrown(|| {
+        loop {
             close.set(false);
-            close_normal(iterated.get_nanbox_f64());
-            return f64::from_bits(TAG_TRUE);
+            let Some(value) = helper_step(iterated.get_nanbox_f64()) else {
+                return f64::from_bits(TAG_FALSE);
+            };
+            close.set(true);
+            let step_scope = RuntimeHandleScope::new();
+            let value = step_scope.root_nanbox_f64(value);
+            if skipped < to_skip {
+                skipped += 1.0;
+                continue;
+            }
+            if crate::value::js_jsvalue_same_value_zero(
+                value.get_nanbox_f64(),
+                search.get_nanbox_f64(),
+            ) != 0
+            {
+                close.set(false);
+                close_normal(iterated.get_nanbox_f64());
+                return f64::from_bits(TAG_TRUE);
+            }
         }
     });
     match completion {
@@ -633,7 +639,7 @@ unsafe fn call_resolved(
 /// #2874: a helper name called on an ordinary object that inherits it (a
 /// generator, an `Iterator` subclass instance). `has_own_field` keeps the
 /// caller's own-method precedence. `None` falls through to ordinary method lookup.
-pub unsafe fn maybe_dispatch_helper_on_iterator(
+pub(crate) unsafe fn maybe_dispatch_helper_on_iterator(
     obj: *mut ObjectHeader,
     method_name: &str,
     args_ptr: *const f64,
@@ -650,7 +656,7 @@ pub unsafe fn maybe_dispatch_helper_on_iterator(
 /// #9068: a helper name called on a runtime builtin iterator (array, Map,
 /// Set, String, RegExp-string, helper), whose class-id dispatchers only
 /// implement the protocol methods.
-pub unsafe fn maybe_dispatch_helper_on_builtin_iterator(
+pub(crate) unsafe fn maybe_dispatch_helper_on_builtin_iterator(
     obj: *mut ObjectHeader,
     method_name: &str,
     args_ptr: *const f64,
@@ -662,7 +668,7 @@ pub unsafe fn maybe_dispatch_helper_on_builtin_iterator(
 
 /// Dispatch a method call on a helper iterator object. `args_ptr`/`args_len`
 /// carry the NaN-boxed call arguments.
-pub unsafe fn dispatch_iterator_helper_method(
+pub(crate) unsafe fn dispatch_iterator_helper_method(
     obj: *mut ObjectHeader,
     method_name: &str,
     args_ptr: *const f64,

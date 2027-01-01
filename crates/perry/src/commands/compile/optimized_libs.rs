@@ -20,7 +20,6 @@ pub(crate) use features::{
     gc_instruments_requested, gc_trace_requested, hot_diag_requested,
     instrumented_variant_requested, links_perf_hooks, links_process_stdio, variant_archive_name,
 };
-pub(crate) use wrapper_libs::links_better_sqlite3;
 
 pub(crate) use paths::android_global_dynamic_tls_rustflag;
 
@@ -314,10 +313,10 @@ pub(crate) fn installs_dyn_eval(ctx: &CompilationContext) -> bool {
 }
 
 /// Whether the program can name a builtin module by a run-time string: a
-/// `process.getBuiltinModule` call the feature scan saw, or interpreted source
-/// it cannot see.
+/// `process.getBuiltinModule` call the feature scan saw, a loader of
+/// `node:module` used as a value, or interpreted source it cannot see.
 pub(crate) fn resolves_builtins_at_run_time(ctx: &CompilationContext) -> bool {
-    ctx.uses_get_builtin_module || installs_dyn_eval(ctx)
+    ctx.uses_get_builtin_module || ctx.loads_builtins_by_value || installs_dyn_eval(ctx)
 }
 
 /// The modules whose wrapper install hooks the entry prologue calls: the
@@ -358,9 +357,12 @@ pub(crate) fn program_module_set(ctx: &CompilationContext) -> BTreeSet<String> {
 pub(crate) fn well_known_iteration_set(ctx: &CompilationContext) -> BTreeSet<String> {
     let mut iteration_set = program_module_set(ctx);
     if ctx.uses_child_process
-        || iteration_set
-            .iter()
-            .any(|m| m.strip_prefix("node:").unwrap_or(m) == "child_process")
+        || iteration_set.iter().any(|m| {
+            matches!(
+                m.strip_prefix("node:").unwrap_or(m),
+                "child_process" | "cluster"
+            )
+        })
     {
         iteration_set.insert("net".to_string());
     }
@@ -398,18 +400,14 @@ pub(crate) fn wrapper_is_sole_provider(module: &str) -> bool {
 /// and wrapper archives it links.
 pub(crate) fn native_routing() -> perry_codegen::NativeRouting {
     let flip = well_known_flip_enabled();
-    perry_codegen::NativeRouting::new(
-        super::well_known::iter_well_known()
-            .filter(|binding| !perry_hir::is_bs3_owner(&binding.package))
-            .map(|binding| {
-                let provider = if flip || wrapper_is_sole_provider(&binding.package) {
-                    perry_codegen::NativeProvider::Wrapper(binding.lib.clone())
-                } else {
-                    perry_codegen::NativeProvider::Bundled(binding.lib.clone())
-                };
-                (binding.package.clone(), provider)
-            }),
-    )
+    perry_codegen::NativeRouting::new(super::well_known::iter_well_known().map(|binding| {
+        let provider = if flip || wrapper_is_sole_provider(&binding.package) {
+            perry_codegen::NativeProvider::Wrapper(binding.lib.clone())
+        } else {
+            perry_codegen::NativeProvider::Bundled(binding.lib.clone())
+        };
+        (binding.package.clone(), provider)
+    }))
 }
 
 /// The program's native modules ([`well_known_iteration_set`]) that the
@@ -455,13 +453,13 @@ pub(crate) fn check_native_providers(ctx: &CompilationContext) -> anyhow::Result
 /// diagnostic. Return one deterministic message per missing archive.
 pub(crate) fn missing_ext_archive_diagnostics(
     emitted_undefined: &BTreeSet<String>,
-    linked_definitions: &HashSet<String>,
+    linked_definitions: &HashSet<&str>,
     resolved_ext_libs: &[PathBuf],
     target: Option<&str>,
 ) -> Vec<String> {
     let mut missing: BTreeMap<String, (&str, &str)> = BTreeMap::new();
     for symbol in emitted_undefined {
-        if linked_definitions.contains(symbol) {
+        if linked_definitions.contains(symbol.as_str()) {
             continue;
         }
         let Some(owner) = perry_codegen::ext_registry::well_known_owner_for_symbol(symbol) else {

@@ -4,9 +4,9 @@
 //! Shared mutable captures use a compiler cell, initialized to [undefined]
 //! with a synthetic store and reads of index zero (shared_mutable_capture).
 
-use super::{addr, ModuleExports, Refs};
+use super::{ModuleExports, Refs, addr};
 use crate::pts::{FxHashMap, FxHashSet};
-use perry_hir::{tdz_check, Expr, Module, Stmt};
+use perry_hir::{Expr, Module, Stmt, tdz_check};
 
 type Slot = (String, u32);
 
@@ -108,10 +108,9 @@ pub(super) fn captures(module: &Module, refs: &Refs, out: &mut ModuleExports) {
                 fallback: Some(f),
                 ..
             } = v.as_ref()
+                && local(f) == Some(*id)
             {
-                if local(f) == Some(*id) {
-                    ctor.insert(*id, (class_name.clone(), *index));
-                }
+                ctor.insert(*id, (class_name.clone(), *index));
             }
         }
         _ => {}

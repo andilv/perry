@@ -4,16 +4,16 @@
 // toolkit stays whole.
 //
 // LOWERING (#7493): one test here — `loop_length_bound_does_not_prove_
-// multibyte_buffer_read_inbounds` — pins `NativeRootsPin::native()`. It proves
+// multibyte_buffer_read_inbounds` — pins `NativeRootsPin::scan()`. It proves
 // the absence of a native buffer GEP with a module-wide
 // `!ir.contains("getelementptr inbounds i8")`, and the shadow-stack lowering's
 // own inline slot addressing emits that instruction for unrelated reasons, so
-// under `PERRY_RS4GC=0` it reports a proof leak that is not there. Same shape,
+// under that lowering it reports a proof leak that is not there. Same shape,
 // same reasoning and the same durable fix as the `invalidation` module: #7505.
 #![allow(dead_code)]
 
 use perry_codegen::testing::NativeRootsPin;
-use perry_codegen::{compile_module, AppMetadata, CompileOptions};
+use perry_codegen::{AppMetadata, CompileOptions, compile_module};
 use perry_hir::types::{FunctionType, ObjectType, PropertyInfo, Type};
 use perry_hir::{
     BinaryOp, Class, ClassField, CompareOp, Expr, Function, Module, Param, Stmt, UpdateOp,
@@ -22,8 +22,8 @@ use perry_hir::{
 #[path = "native_proof_support/mod.rs"]
 mod native_proof_support;
 use native_proof_support::{
-    artifact_env_lock, artifact_for_module, assert_no_native_buffer_element_access, probe_body,
-    NativeRepsEnv,
+    NativeRepsEnv, artifact_env_lock, artifact_for_module, assert_no_native_buffer_element_access,
+    probe_body,
 };
 
 #[path = "native_proof_buffer_views/runtime_fallback.rs"]
@@ -70,7 +70,7 @@ fn empty_opts() -> CompileOptions {
         constructor_param_counts: Default::default(),
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
-        imported_enums: Vec::new(),
+        imported_enums: Default::default(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -85,7 +85,7 @@ fn empty_opts() -> CompileOptions {
         program_has_worker: false,
         program_has_thread_agents: false,
         needs_stdlib: false,
-        program_is_synchronous: false,
+        program_is_synchronous: true,
         needs_ui: false,
         needs_geisterhand: false,
         geisterhand_port: 7676,
@@ -106,10 +106,11 @@ fn empty_opts() -> CompileOptions {
         module_init_deps: Vec::new(),
         program_has_tla: false,
         program_may_register_loader_hooks: false,
-        performance_now_is_clock: false,
-        process_stdio_unlinked: false,
+        performance_now_is_clock: false.into(),
+        process_stdio_unlinked: false.into(),
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
+        is_import_call_target: false,
         namespace_adopts_cjs_exports: false,
         debug_locations: false,
         module_source: None,
@@ -178,23 +179,19 @@ fn compile_artifact_json_for_module_with_opts(
 ) -> serde_json::Value {
     let name = module.name.clone();
     let _guard = artifact_env_lock();
-    let dir = std::env::temp_dir().join(format!(
-        "perry_native_reps_test_{}_{}",
-        std::process::id(),
-        name.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
 
     let compile_result = {
         // Restored before any fallible step below, and on an unwind out of
         // `compile_module` itself.
-        let _env = NativeRepsEnv::install(&dir, false);
+        let _env = NativeRepsEnv::install(dir.path(), false);
         compile_module(&module, opts)
     };
 
-    compile_result.unwrap();
-    artifact_for_module(&dir, &name)
+    // A panic aborts and runs no `Drop`, so the folder goes before the caller asserts.
+    let artifact = compile_result.map(|_| artifact_for_module(dir.path(), &name));
+    drop(dir);
+    artifact.unwrap()
 }
 
 fn assert_typed_array_get_fallback_reason(artifact: &serde_json::Value, reason: &str) {
@@ -226,6 +223,7 @@ fn param(id: u32, name: &str, ty: Type) -> Param {
         default: None,
         decorators: Vec::new(),
         is_rest: false,
+        optional: false,
         arguments_object: None,
     }
 }
@@ -783,7 +781,7 @@ fn loop_length_bound_does_not_prove_multibyte_buffer_read_inbounds() {
     ] {
         let ir = {
             let _pin = if pin_native {
-                NativeRootsPin::native()
+                NativeRootsPin::scan()
             } else {
                 NativeRootsPin::shadow()
             };
@@ -1256,9 +1254,9 @@ fn artifact_records_native_owned_typed_array_facts() {
         }),
         "expected native-owned f64 typed-array store record:\n{artifact:#}"
     );
-    // Each access records its view and its element: the store once, the read
-    // once in each copy of its loop (generic and poll-free).
-    assert_eq!(artifact["summary"]["native_owned_view_count"], 2 * (1 + 2));
+    // Each access records its view and its element: the store once and the
+    // read once (its loop has one copy).
+    assert_eq!(artifact["summary"]["native_owned_view_count"], 2 * (1 + 1));
 }
 
 #[test]
@@ -2018,8 +2016,9 @@ fn bounded_buffer_read_modify_write_keeps_inline_byte_store() {
     for (copy, label, access) in [
         (&ir[fast_at..slow_at], "bufacc.inbounds.", " = load i8, "),
         (&ir[fast_at..slow_at], "bufacc.inbounds.", "  store i8 "),
-        (&ir[slow_at..], "u8c.getv.load.", " = load i8, "),
-        (&ir[slow_at..], "u8c.set.store.", "  store i8 "),
+        // The backing store may be shared, so these are `unordered`.
+        (&ir[slow_at..], "u8c.getv.load.", " = load atomic i8, "),
+        (&ir[slow_at..], "u8c.set.store.", "  store atomic i8 "),
     ] {
         let block = copy
             .split("\n\n")

@@ -7,8 +7,8 @@
 //! gate. Pure code movement — no logic changes.
 
 use super::{
-    find_export, js_node_submod_install_stream_promises, js_node_submodule_export_as_function,
-    js_node_submodule_namespace_member, special_export_value, SubmoduleSpec,
+    SubmoduleSpec, find_export, js_node_submod_install_stream_promises,
+    js_node_submodule_export_as_function, js_node_submodule_namespace_member, special_export_value,
 };
 
 /// #6692: the `node:stream/promises` `pipeline` / `finished` callable — the
@@ -28,6 +28,33 @@ pub(crate) fn stream_promises_export_callable(name: &str) -> f64 {
             name.len() as u32,
         )
     }
+}
+
+/// The `node:timers/promises` function that `util.promisify` gives for the
+/// callback form `fn_value` (`setTimeout`, `setImmediate`), whether it was read
+/// from the global object or from `node:timers`.
+pub(crate) fn promisified_timer(fn_value: f64) -> Option<f64> {
+    use crate::object::global_this::array_error::{
+        global_this_set_immediate_thunk, global_this_set_timeout_thunk,
+    };
+    let closure = crate::value::js_nanbox_get_pointer(fn_value) as *const crate::ClosureHeader;
+    let code = crate::closure::closure_info(closure)?.code;
+    let is = |thunks: [*const u8; 2]| thunks.contains(&code);
+    let name = if is([
+        global_this_set_timeout_thunk as *const u8,
+        super::timers::timers_ns_set_timeout as *const u8,
+    ]) {
+        "setTimeout"
+    } else if is([
+        global_this_set_immediate_thunk as *const u8,
+        super::timers::timers_ns_set_immediate as *const u8,
+    ]) {
+        "setImmediate"
+    } else {
+        return None;
+    };
+    super::js_node_submod_install_timers_promises();
+    registry_backed_module_export("timers/promises", name)
 }
 
 /// The submodule registry key of a Node module id that has no method-dispatch

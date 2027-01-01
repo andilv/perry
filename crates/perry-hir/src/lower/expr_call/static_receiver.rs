@@ -41,12 +41,11 @@ pub(super) fn static_receiver_class(
         if matches!(cur, ast::Expr::Array(_)) {
             return Some("Array");
         }
-        if let ast::Expr::Ident(ident) = cur {
-            if let Some(ty) = ctx.lookup_local_type(ident.sym.as_ref()) {
-                if matches!(ty, Type::Array(_) | Type::Tuple(_)) {
-                    return Some("Array");
-                }
-            }
+        if let ast::Expr::Ident(ident) = cur
+            && let Some(ty) = ctx.lookup_local_type(ident.sym.as_ref())
+            && matches!(ty, Type::Array(_) | Type::Tuple(_))
+        {
+            return Some("Array");
         }
     }
     if let ast::Expr::New(new_expr) = obj {
@@ -58,6 +57,9 @@ pub(super) fn static_receiver_class(
         // forms into the same shadow check below, incorrectly downgrading
         // `new globalThis.URL()` to "Object" whenever a local `URL` shadowed
         // the bare name.
+        if crate::lower::constructs_written_global(ctx, new_expr) {
+            return Some("Object");
+        }
         let (class_name, is_global_qualified) = match new_expr.callee.as_ref() {
             ast::Expr::Ident(ident) => (Some(ident.sym.as_ref()), false),
             ast::Expr::Member(member)
@@ -112,20 +114,20 @@ pub(super) fn static_receiver_class(
                 _ => None,
             };
         }
-        if let ast::Expr::Member(member) = new_expr.callee.as_ref() {
-            if let ast::MemberProp::Ident(prop) = &member.prop {
-                let module_name = match member.obj.as_ref() {
-                    ast::Expr::Ident(obj) => ctx.lookup_builtin_module_alias(obj.sym.as_ref()),
-                    _ => None,
+        if let ast::Expr::Member(member) = new_expr.callee.as_ref()
+            && let ast::MemberProp::Ident(prop) = &member.prop
+        {
+            let module_name = match member.obj.as_ref() {
+                ast::Expr::Ident(obj) => ctx.lookup_builtin_module_alias(obj.sym.as_ref()),
+                _ => None,
+            };
+            if module_name == Some("net")
+                && matches!(prop.sym.as_ref(), "BlockList" | "SocketAddress")
+            {
+                return match prop.sym.as_ref() {
+                    "BlockList" => Some("BlockList"),
+                    _ => Some("SocketAddress"),
                 };
-                if module_name == Some("net")
-                    && matches!(prop.sym.as_ref(), "BlockList" | "SocketAddress")
-                {
-                    return match prop.sym.as_ref() {
-                        "BlockList" => Some("BlockList"),
-                        _ => Some("SocketAddress"),
-                    };
-                }
             }
         }
     }
@@ -138,25 +140,24 @@ pub(super) fn static_receiver_class(
     if matches!(obj, ast::Expr::Object(_)) {
         return Some("Object");
     }
-    if let ast::Expr::Call(call) = obj {
-        if let ast::Callee::Expr(callee) = &call.callee {
-            if let ast::Expr::Member(m) = callee.as_ref() {
-                if matches!(m.obj.as_ref(), ast::Expr::Ident(o) if o.sym.as_ref() == "Object")
-                    && matches!(&m.prop, ast::MemberProp::Ident(p) if p.sym.as_ref() == "create")
-                {
-                    return Some("Object");
-                }
-                // #1387: `performance.mark(...).toJSON()` /
-                // `performance.measure(...).toJSON()` — the entry is a plain
-                // shaped object, not a Date. Classify as "Object" so the
-                // ambiguous-Date arms are skipped and the call reaches the
-                // synthesized PerformanceEntry#toJSON.
-                if matches!(m.obj.as_ref(), ast::Expr::Ident(o) if o.sym.as_ref() == "performance")
-                    && matches!(&m.prop, ast::MemberProp::Ident(p) if p.sym.as_ref() == "mark" || p.sym.as_ref() == "measure")
-                {
-                    return Some("Object");
-                }
-            }
+    if let ast::Expr::Call(call) = obj
+        && let ast::Callee::Expr(callee) = &call.callee
+        && let ast::Expr::Member(m) = callee.as_ref()
+    {
+        if matches!(m.obj.as_ref(), ast::Expr::Ident(o) if o.sym.as_ref() == "Object")
+            && matches!(&m.prop, ast::MemberProp::Ident(p) if p.sym.as_ref() == "create")
+        {
+            return Some("Object");
+        }
+        // #1387: `performance.mark(...).toJSON()` /
+        // `performance.measure(...).toJSON()` — the entry is a plain
+        // shaped object, not a Date. Classify as "Object" so the
+        // ambiguous-Date arms are skipped and the call reaches the
+        // synthesized PerformanceEntry#toJSON.
+        if matches!(m.obj.as_ref(), ast::Expr::Ident(o) if o.sym.as_ref() == "performance")
+            && matches!(&m.prop, ast::MemberProp::Ident(p) if p.sym.as_ref() == "mark" || p.sym.as_ref() == "measure")
+        {
+            return Some("Object");
         }
     }
     if let ast::Expr::Ident(ident) = obj {
@@ -171,12 +172,15 @@ pub(super) fn static_receiver_class(
                 _ => None,
             };
             if let Some(n) = named {
-                // Issue #5912: the local's inferred type name can legitimately
-                // be "URL" because it holds an instance of a REAL user class
-                // named `URL` (shadowing the global) — not perry's native
-                // WHATWG URL. Route those through generic dispatch too, same
+                // Issue #5912: the type name can be "URL" because the local
+                // holds an instance of the program's own class, declared here
+                // or imported. Route those through generic dispatch too, same
                 // as the `New`-expression branch above.
-                if ctx.lookup_class(n).is_some() {
+                if ctx.shadows_unqualified_global(n) {
+                    return Some("Object");
+                }
+                // An annotation `Date` is no proof once the program replaces it.
+                if crate::patched_builtins::global_constructor_written(n) {
                     return Some("Object");
                 }
                 return match n {

@@ -72,7 +72,7 @@ pub use raw_upgrade::register_http_upgrade_reader;
 mod turnloop_io;
 pub mod turnloop_link;
 mod web_socket;
-pub use host_upgrade::{accept_http_upgrade, drive_http_upgraded, Refusal, HTTP_SERVER_TRANSPORT};
+pub use host_upgrade::{HTTP_SERVER_TRANSPORT, Refusal, accept_http_upgrade, drive_http_upgraded};
 
 #[cfg(test)]
 mod test_async_shims;
@@ -80,10 +80,10 @@ mod test_async_shims;
 mod upgrade_tests;
 
 use perry_ffi::{
-    alloc_set, alloc_string, gc_register_mutable_root_scanner_named, get_handle_mut,
-    iter_handles_of_mut, notify_main_thread, register_agent_event_pump, register_handle, set_add,
-    set_delete, take_handle, GcRootVisitor, Handle, JsClosure, JsString, JsValue, RawClosureHeader,
-    StringHeader, TransientRootScope,
+    GcRootVisitor, Handle, JsClosure, JsString, JsValue, RawClosureHeader, StringHeader,
+    TransientRootScope, alloc_set, alloc_string, gc_register_mutable_root_scanner_named,
+    get_handle_mut, iter_handles_of_mut, notify_main_thread, register_agent_event_pump,
+    register_handle, set_add, set_delete, take_handle,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -101,7 +101,7 @@ unsafe fn read_str(ptr: *const StringHeader) -> Option<String> {
             return None;
         }
         let h = JsString::from_raw(ptr as *mut StringHeader);
-        perry_ffi::read_string(h).map(String::from)
+        perry_ffi::read_utf8(h).map(|text| String::from_utf8_lossy(&text).into_owned())
     }
 }
 
@@ -440,10 +440,10 @@ fn scan_ws_roots(visitor: &mut GcRootVisitor<'_>) {
     let current = perry_ffi::agent_post::current_agent();
     if let Ok(mut connections) = WS_CONNECTIONS.lock() {
         for connection in connections.values_mut() {
-            if let WsTransport::Socket { owner, agent } = &mut connection.transport {
-                if *agent == current {
-                    visitor.visit_nanbox_f64_slot(owner);
-                }
+            if let WsTransport::Socket { owner, agent } = &mut connection.transport
+                && *agent == current
+            {
+                visitor.visit_nanbox_f64_slot(owner);
             }
         }
     }
@@ -846,10 +846,11 @@ fn track_server_client(server_handle: Handle, ws_id: usize) {
     // Do not hold a handle-registry guard across a runtime collection point:
     // Set growth can notify the GC, whose ws scanner walks this same registry.
     let updated = set_add(JsValue::from_bits(clients_bits), client_js_value(ws_id));
-    if !updated.is_undefined() && updated.bits() != clients_bits {
-        if let Some(server) = get_handle_mut::<WsServerHandle>(server_handle) {
-            server.clients_bits = updated.bits();
-        }
+    if !updated.is_undefined()
+        && updated.bits() != clients_bits
+        && let Some(server) = get_handle_mut::<WsServerHandle>(server_handle)
+    {
+        server.clients_bits = updated.bits();
     }
 }
 
@@ -911,11 +912,9 @@ pub unsafe extern "C" fn js_ws_connect(url_ptr: *const StringHeader) -> *mut per
 #[unsafe(no_mangle)]
 pub extern "C" fn js_ws_connect_start(url_nanboxed: f64) -> f64 {
     ensure_runtime_hooks_registered();
-    let bits = url_nanboxed.to_bits();
-    let string_tag = 0x7FFF_0000_0000_0000u64;
-    let url = if (bits & TAG_MASK) == string_tag {
-        let ptr = (bits & POINTER_MASK) as *const StringHeader;
-        unsafe { read_str(ptr) }
+    let url = perry_ffi::JsValue::from_abi(url_nanboxed);
+    let url = if url.is_string() {
+        unsafe { read_str(url.as_string_ptr()) }
     } else {
         None
     };
@@ -995,13 +994,13 @@ pub(crate) fn outgoing_from_value(value: f64) -> Option<WsOutgoing> {
     }
     // A Buffer / TypedArray / ArrayBuffer resolves to its backing bytes; a
     // string does not, which is how the two cases are told apart.
-    if !value.is_any_string() {
-        if let Some(outgoing) = perry_ffi::bytes::no_gc(|scope| {
+    if !value.is_any_string()
+        && let Some(outgoing) = perry_ffi::bytes::no_gc(|scope| {
             perry_ffi::value_byte_slice(value, scope)
                 .map(|bytes| WsOutgoing::Binary(bytes.to_vec()))
-        }) {
-            return Some(outgoing);
-        }
+        })
+    {
+        return Some(outgoing);
     }
     js_string_of(value).map(WsOutgoing::Text)
 }
@@ -1055,7 +1054,10 @@ fn binary_option(options: f64) -> Option<bool> {
 /// argument codegen proved a string.
 ///
 /// # Safety
-/// `message_ptr` must be null or a Perry-runtime `StringHeader`.
+/// Send one text message to a client of a server.
+///
+/// # Safety
+/// `message_ptr` is null or a live runtime string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_ws_send(handle: i64, message_ptr: *const StringHeader) {
     unsafe {
@@ -1131,8 +1133,6 @@ fn close_args(code: f64, reason: f64) -> (Option<u16>, String) {
     };
     (code, reason)
 }
-
-/// # Safety
 // `js_ws_send_to_client_i64` / `js_ws_close_client_i64` /
 // `js_ws_on_client_i64` are the Phase 4 receiver-method variants.
 // Receivers from NATIVE_MODULE_TABLE dispatch arrive as raw i64
@@ -1141,11 +1141,13 @@ fn close_args(code: f64, reason: f64) -> (Option<u16>, String) {
 // / `js_ws_on` but they exist as separate symbols so the codegen
 // dispatch table can pin Client-class entries without colliding
 // with the existing receiver-less / module-method-call entries.
-
 /// Issue #577 Phase 4 — `wsId.send(msg)` on an upgrade-path Client.
 ///
 /// # Safety
-/// `message_ptr` must be null or a Perry-runtime `StringHeader`.
+/// Send one text message to a client of a server.
+///
+/// # Safety
+/// `message_ptr` is null or a live runtime string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_ws_send_client_i64(handle: i64, message_ptr: *const StringHeader) {
     unsafe {
@@ -1226,7 +1228,10 @@ pub unsafe extern "C" fn js_ws_on_client_i64(
     }
 }
 
-/// `message_ptr` must be null or a Perry-runtime `StringHeader`.
+/// Send one text message to a client of a server.
+///
+/// # Safety
+/// `message_ptr` is null or a live runtime string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_ws_send_to_client(handle_f64: f64, message_ptr: *const StringHeader) {
     unsafe {
@@ -1285,14 +1290,18 @@ pub extern "C" fn js_ws_message_count(handle: i64) -> f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn js_ws_receive(handle: i64) -> *mut StringHeader {
     let id = handle as usize;
-    let mut g = WS_CONNECTIONS.lock().unwrap();
-    if let Some(c) = g.get_mut(&id) {
-        if !c.messages.is_empty() {
-            let msg = c.messages.remove(0);
-            return alloc_string(&payload_text(&msg)).as_raw();
-        }
+    match take_message(id) {
+        Some(msg) => alloc_string(&payload_text(&msg)).as_raw(),
+        None => std::ptr::null_mut(),
     }
-    std::ptr::null_mut()
+}
+
+/// The oldest message the connection holds. The lock ends here: the string made
+/// of it can collect, and the root scanner takes the same lock on this thread.
+fn take_message(id: usize) -> Option<WsPayload> {
+    let mut connections = WS_CONNECTIONS.lock().unwrap();
+    let messages = &mut connections.get_mut(&id)?.messages;
+    (!messages.is_empty()).then(|| messages.remove(0))
 }
 
 /// `js_ws_receive` / `js_ws_wait_for_message` are Perry-only string APIs that
@@ -1309,16 +1318,13 @@ fn payload_text(payload: &WsPayload) -> String {
 /// `timeout_ms` milliseconds for a buffered message; returns the
 /// message string or null on timeout.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_ws_wait_for_message(handle: i64, timeout_ms: f64) -> *mut StringHeader {
+pub extern "C" fn js_ws_wait_for_message(handle: i64, timeout_ms: f64) -> *mut StringHeader {
     let id = handle as usize;
     let timeout = std::time::Duration::from_millis(timeout_ms.max(0.0) as u64);
     let start = std::time::Instant::now();
     loop {
-        if let Some(c) = WS_CONNECTIONS.lock().unwrap().get_mut(&id) {
-            if !c.messages.is_empty() {
-                let msg = c.messages.remove(0);
-                return alloc_string(&payload_text(&msg)).as_raw();
-            }
+        if let Some(msg) = take_message(id) {
+            return alloc_string(&payload_text(&msg)).as_raw();
         }
         if start.elapsed() >= timeout {
             return std::ptr::null_mut();
@@ -1367,30 +1373,28 @@ pub unsafe extern "C" fn js_ws_on(
         // Client and server ids share the handle allocator, so routing is unambiguous.
         let ws_id = handle as usize;
         let is_client = WS_CONNECTIONS.lock().unwrap().contains_key(&ws_id);
-        if !is_client {
-            if let Some(server) = get_handle_mut::<WsServerHandle>(handle) {
-                // If the server has already bound and its `Listening` event has
-                // already been drained, re-emit it so a late-registered callback
-                // fires on the next event-loop pump instead of never.
-                //
-                // Only once drained: the standalone server binds synchronously
-                // and queues `Listening` in its constructor, so a listener
-                // registered in the same tick is reached by that event, and a
-                // replay on top of it fired every `'listening'` listener twice
-                // (#11309).
-                let already_listening = event_name == "listening"
-                    && server.is_listening
-                    && !replay_is_pending(ReplayKey::Listening(handle));
-                server
-                    .listeners
-                    .entry(event_name)
-                    .or_insert_with(Vec::new)
-                    .push(callback_ptr);
-                if already_listening {
-                    push_ws_event(PendingWsEvent::Listening(handle));
-                }
-                return handle;
+        if !is_client && let Some(server) = get_handle_mut::<WsServerHandle>(handle) {
+            // If the server has already bound and its `Listening` event has
+            // already been drained, re-emit it so a late-registered callback
+            // fires on the next event-loop pump instead of never.
+            //
+            // Only once drained: the standalone server binds synchronously
+            // and queues `Listening` in its constructor, so a listener
+            // registered in the same tick is reached by that event, and a
+            // replay on top of it fired every `'listening'` listener twice
+            // (#11309).
+            let already_listening = event_name == "listening"
+                && server.is_listening
+                && !replay_is_pending(ReplayKey::Listening(handle));
+            server
+                .listeners
+                .entry(event_name)
+                .or_insert_with(Vec::new)
+                .push(callback_ptr);
+            if already_listening {
+                push_ws_event(PendingWsEvent::Listening(handle));
             }
+            return handle;
         }
         // Issue #606: same race fix as listening — if the client has
         // already opened by the time the user registers an "open"
@@ -1920,11 +1924,7 @@ pub extern "C" fn js_ws_has_pending() -> i32 {
         .unwrap()
         .values()
         .any(|c| c.agent == agent && connection_is_live(c));
-    if any_live {
-        1
-    } else {
-        0
-    }
+    if any_live { 1 } else { 0 }
 }
 
 /// Whether this connection should keep the event loop alive.
@@ -1969,7 +1969,7 @@ mod static_record_layout_tests {
         perry_ffi::initialize_runtime_fixture();
         let roots = perry_ffi::TransientRootScope::enter();
         let record =
-            roots.root_addr(perry_ffi::runtime_layouts::RECORD_F37_0::alloc_record() as i64);
+            roots.root_addr(perry_ffi::runtime_layouts::RECORD_F37_0.alloc_record() as i64);
         for slot in 0..3 {
             assert_eq!(
                 unsafe {

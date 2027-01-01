@@ -66,21 +66,29 @@ const RUNTIME_BUILD_INPUTS: &[&str] = &[
     "crates/perry-abi/src",
     "crates/perry-api-manifest/Cargo.toml",
     "crates/perry-api-manifest/src",
-    "crates/perry-base64/Cargo.toml",
-    "crates/perry-base64/src",
+    "crates/perry-codec/Cargo.toml",
+    "crates/perry-codec/src",
+    "crates/perry-component-io/Cargo.toml",
+    "crates/perry-component-io/src",
     "crates/perry-diagnostics/Cargo.toml",
     "crates/perry-diagnostics/src",
     "crates/perry-dispatch/Cargo.toml",
     "crates/perry-dispatch/src",
-    "crates/perry-hex/Cargo.toml",
-    "crates/perry-hex/src",
+    "crates/perry-intl-data/Cargo.toml",
+    "crates/perry-intl-data/src",
+    "crates/perry-math/Cargo.toml",
+    "crates/perry-math/src",
     "crates/perry-parser/Cargo.toml",
     "crates/perry-parser/src",
+    "crates/perry-realm-gen/Cargo.toml",
+    "crates/perry-realm-gen/src",
     "crates/perry-runtime-manifest/Cargo.toml",
     "crates/perry-runtime-manifest/src",
     "crates/perry-runtime/Cargo.toml",
     "crates/perry-runtime/build.rs",
     "crates/perry-runtime/src",
+    "crates/perry-x509/Cargo.toml",
+    "crates/perry-x509/src",
 ];
 
 /// `cargo package` builds the crate from an isolated directory without the
@@ -439,7 +447,8 @@ fn generate_single_byte_encodings(out_dir: &str) {
     );
     let mut resolver = String::from(
         "/// Map a trimmed+lowercased label to (high-half table, canonical `.encoding`).\n\
-         pub(crate) fn resolve_single_byte(label: &str) -> Option<(&'static [u16; 128], &'static str)> {\n    match label {\n");
+         pub(crate) fn resolve_single_byte(label: &str) -> Option<(&'static [u16; 128], &'static str)> {\n    match label {\n",
+    );
     for (canonical, labels) in SINGLE_BYTE {
         // iso-8859-8-i shares ISO-8859-8's decode table; encoding_rs collapses
         // the label, so fall back to the base for the table lookup.
@@ -496,7 +505,7 @@ fn generate_single_byte_encodings(out_dir: &str) {
 /// `perry_diagnostics` / `perry_gc_instruments` / `perry_hot_diag` cfgs.
 /// They are OFF in a release or production build and ON when
 /// `PERRY_RUNTIME_INSTRUMENTS=1` (the instrumented prebuilt variant,
-/// `scripts/build_instr_runtime.sh`) or when the build is a debug-profile one
+/// `scripts/build/instr_runtime.sh`) or when the build is a debug-profile one
 /// (`cargo build` / `cargo test`, whose unit tests exercise them).
 ///
 /// An env var rather than a feature: a feature can only be added by Cargo's
@@ -530,7 +539,7 @@ fn emit_instrument_cfgs() -> bool {
     variant
 }
 
-/// The CTEVAL runner's runtime (`scripts/build_cteval_runtime.sh`, archives
+/// The CTEVAL runner's runtime (`scripts/build/cteval_runtime.sh`, archives
 /// `libperry_runtime_cteval.a` / `libperry_stdlib_cteval.a`) compiles under
 /// `cfg(perry_cteval_runner)`: every runtime funnel that enters a callee's
 /// body checks the callee while a candidate init runs (`cteval_callee!`).
@@ -661,8 +670,8 @@ fn write_worker_shape(out: &Path) {
 /// `prototype`, in its realm source's own-key order
 /// (`phase_rows::constructor_statics`): the declared statics of a lazy
 /// constructor come from the one realm declaration, not a hand list.
-fn write_constructor_statics(realm: &perry_runtime_manifest::realm_json::Value, out: &Path) {
-    use perry_runtime_manifest::realm_json::Value;
+fn write_constructor_statics(realm: &perry_realm_gen::realm_json::Value, out: &Path) {
+    use perry_realm_gen::realm_json::Value;
     let declarations = realm
         .get("declarations")
         .and_then(Value::array)
@@ -696,16 +705,79 @@ fn write_constructor_statics(realm: &perry_runtime_manifest::realm_json::Value, 
     std::fs::write(out.join("constructor_statics.rs"), text).expect("emit constructor statics");
 }
 
+/// DEC 250: the prototypes whose realm row declares `lock`, by constructor
+/// name, with their members whose rows declare `member = replaceable`
+/// (`phase_rows::prototype_lock`, read at compile time beside each installer).
+fn write_prototype_locks(realm: &perry_realm_gen::realm_json::Value, out: &Path) {
+    use perry_realm_gen::realm_json::Value;
+    let declarations = realm
+        .get("declarations")
+        .and_then(Value::array)
+        .expect("realm declarations");
+    let replaceable: std::collections::BTreeSet<&str> = declarations
+        .iter()
+        .filter(|d| matches!(d.get("replaceable"), Some(Value::Bool(true))))
+        .filter_map(|d| d.get("name").and_then(Value::string))
+        .collect();
+    let mut text =
+        String::from("pub(crate) const PROTOTYPE_LOCKS: &[(&str, PrototypeLock)] = &[\n");
+    for declaration in declarations {
+        let Some(lock) = declaration.get("lock").and_then(Value::string) else {
+            continue;
+        };
+        let reads = match lock {
+            "chain" => "Chain",
+            "own" => "Own",
+            "name" => "Name",
+            _ => panic!("unknown prototype lock {lock}"),
+        };
+        let name = declaration
+            .get("name")
+            .and_then(Value::string)
+            .expect("a declaration's name");
+        let ctor = name
+            .strip_suffix(".prototype")
+            .expect("`lock` declares a constructor's prototype");
+        let members: Vec<&str> = declaration
+            .get("properties")
+            .and_then(Value::array)
+            .unwrap_or(&[])
+            .iter()
+            .filter(|p| {
+                p.get("get")
+                    .and_then(Value::string)
+                    .or_else(|| p.get("value")?.get("value")?.string())
+                    .is_some_and(|member| replaceable.contains(member))
+            })
+            .filter_map(|p| p.get("key").and_then(Value::string))
+            .collect();
+        writeln!(
+            text,
+            "    ({ctor:?}, PrototypeLock {{ reads: InstanceReads::{reads}, replaceable: &{members:?} }}),"
+        )
+        .unwrap();
+    }
+    text.push_str("];\n");
+    std::fs::write(out.join("prototype_locks.rs"), text).expect("emit prototype locks");
+}
+
 fn main() {
     static_exports_build::emit(Path::new(&std::env::var("OUT_DIR").unwrap()));
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    let realm = perry_runtime_manifest::realm_source::generate(std::path::Path::new("src"), &out)
-        .expect("emit runtime realm manifest");
+    let src = Path::new("src");
+    let realm =
+        perry_realm_gen::realm_source::generate(src, &out).expect("emit runtime realm manifest");
+    // The compiler's tables of these sources, for their id alone: the archive's
+    // build stamp names the tables a compiler must have to link it.
+    let tables = perry_realm_gen::realm_codegen::tables(&realm, src)
+        .expect("derive the compiler realm tables from the runtime's declarations");
+    println!("cargo:rustc-env=PERRY_REALM_TABLE_ID={}", tables.id());
     realm_info_exports::write(&realm, &out).expect("emit realm info export link test");
     write_family_table(&out);
     write_family_bits(&out);
     write_worker_shape(&out);
     write_constructor_statics(&realm, &out);
+    write_prototype_locks(&realm, &out);
 
     println!("cargo:rerun-if-env-changed=PERRY_CHECK_CONTRACTS");
     println!("cargo:rustc-check-cfg=cfg(wasm_discard)");
@@ -734,10 +806,12 @@ fn main() {
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let width = std::env::var("CARGO_CFG_TARGET_POINTER_WIDTH").unwrap_or_default();
     let vendor = std::env::var("CARGO_CFG_TARGET_VENDOR").unwrap_or_default();
-    if width == "64"
+    // The targets whose compiled code keeps no root records: the collector scans
+    // the stack, on WASI the one in linear memory.
+    let native = width == "64"
         && matches!(arch.as_str(), "aarch64" | "x86_64")
-        && (vendor == "apple" || os == "linux" || (os == "windows" && arch == "x86_64"))
-    {
+        && (vendor == "apple" || os == "linux" || (os == "windows" && arch == "x86_64"));
+    if native || os == "wasi" {
         println!("cargo:rustc-cfg=perry_native_stack_maps");
     }
 

@@ -10,21 +10,21 @@ use crate::wide::to_wide;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::SS_CENTER;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::PCWSTR;
 
-use windows_xaml::core::{Interface, HSTRING};
 use windows_xaml::Devices::Geolocation::{BasicGeoposition, Geopoint};
-use windows_xaml::Win32::System::WinRT::Xaml::IDesktopWindowXamlSourceNative2;
 use windows_xaml::UI::Xaml::Controls::Maps::{MapControl, MapElement, MapIcon, MapStyle};
 use windows_xaml::UI::Xaml::Hosting::{DesktopWindowXamlSource, WindowsXamlManager};
+use windows_xaml::Win32::System::WinRT::Xaml::IDesktopWindowXamlSourceNative2;
+use windows_xaml::core::{HSTRING, Interface};
 
-use super::{alloc_control_id, register_widget, WidgetKind};
+use super::{WidgetKind, alloc_control_id, register_widget};
 
 const MAP_SUBCLASS_ID: usize = 0x5045_5252_595F_4D41;
 
@@ -266,11 +266,11 @@ pub fn set_region(handle: i64, lat: f64, lon: f64, lat_span: f64, lon_span: f64)
         state.backend.as_ref().map(|backend| backend.map.clone())
     });
 
-    if let Some(map) = map {
-        if let Ok(center) = geopoint(lat, lon) {
-            let _ = map.SetCenter(center);
-            let _ = map.SetZoomLevel(zoom_from_span(lat_span, lon_span));
-        }
+    if let Some(map) = map
+        && let Ok(center) = geopoint(lat, lon)
+    {
+        let _ = map.SetCenter(center);
+        let _ = map.SetZoomLevel(zoom_from_span(lat_span, lon_span));
     }
     refresh_placeholder(handle);
 }
@@ -284,15 +284,14 @@ pub fn add_pin(handle: i64, lat: f64, lon: f64, title_ptr: *const u8) {
         state.backend.as_ref().map(|backend| backend.map.clone())
     });
 
-    if let Some(map) = map {
-        if let (Ok(location), Ok(icon), Ok(elements)) =
+    if let Some(map) = map
+        && let (Ok(location), Ok(icon), Ok(elements)) =
             (geopoint(lat, lon), MapIcon::new(), map.MapElements())
-        {
-            let _ = icon.SetLocation(location);
-            let _ = icon.SetTitle(HSTRING::from(title));
-            let element = MapElement::from(&icon);
-            let _ = elements.Append(element);
-        }
+    {
+        let _ = icon.SetLocation(location);
+        let _ = icon.SetTitle(HSTRING::from(title));
+        let element = MapElement::from(&icon);
+        let _ = elements.Append(element);
     }
     refresh_placeholder(handle);
 }
@@ -305,10 +304,10 @@ pub fn clear_pins(handle: i64) {
         state.backend.as_ref().map(|backend| backend.map.clone())
     });
 
-    if let Some(map) = map {
-        if let Ok(elements) = map.MapElements() {
-            let _ = elements.Clear();
-        }
+    if let Some(map) = map
+        && let Ok(elements) = map.MapElements()
+    {
+        let _ = elements.Clear();
     }
     refresh_placeholder(handle);
 }

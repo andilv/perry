@@ -30,7 +30,7 @@
 //! the function bodies distinct under release identical-code folding, so the
 //! canonical code-pointer proofs below retain their meaning.
 
-use super::{js_object_alloc, set_builtin_property_attrs, ObjectHeader, PropertyAttrs};
+use super::{ObjectHeader, PropertyAttrs, js_object_alloc, set_builtin_property_attrs};
 use crate::value::JSValue;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
@@ -89,7 +89,7 @@ pub(crate) static URL_SEARCH_PARAMS_ITERATOR_PROTOTYPE_PTR: super::RealmAtomicI6
 /// index loop, #10086's destructuring arm). These three are read only from
 /// Rust — `array_from_spread_value`'s Map / Set / string element-copy arms —
 /// so a plain `AtomicBool` is enough. `AtomicBool` holds no heap pointer, so
-/// none of them is a GC root (`scripts/gc_runtime_root_holders.py`).
+/// none of them is a GC root (`scripts/check/gc_runtime_root_holders.py`).
 static MAP_ITERATION_NOT_PRISTINE: AtomicBool = AtomicBool::new(false);
 static SET_ITERATION_NOT_PRISTINE: AtomicBool = AtomicBool::new(false);
 static STRING_ITERATION_NOT_PRISTINE: AtomicBool = AtomicBool::new(false);
@@ -585,7 +585,6 @@ mod override_probe_premise_tests {
 }
 
 /// Lazily build the prototypes (idempotent). Cheap after the first call.
-
 pub(crate) fn ensure_iterator_prototypes() {
     if ITERATOR_PROTOTYPE_PTR.load(Ordering::Acquire) == 0 {
         // A realm intrinsic is the runtime's, whichever init first asks (SNAP census).
@@ -744,8 +743,7 @@ pub(crate) unsafe fn call_overridden_iterator_next(
         let keys_view = super::object_keys(obj);
         let keys = keys_view.arr();
         !keys.is_null()
-            && super::keys_find_slot_by_bytes(keys_view, keys_view.count() as u32, b"next")
-                .is_some()
+            && super::keys_find_slot_by_bytes(keys_view, { keys_view.count() }, b"next").is_some()
     };
     if own_present {
         if !JSValue::from_bits(own.to_bits()).is_pointer() {
@@ -883,9 +881,20 @@ unsafe fn prototype_next_is_canonical(proto: *const ObjectHeader, canonical: *co
 /// exists nothing can have named it. Reads only, like
 /// [`prototype_next_is_canonical`].
 pub(crate) fn array_iterator_next_is_canonical() -> bool {
+    if crate::array::array_iteration_unwritten() {
+        return true;
+    }
     let proto = ARRAY_ITERATOR_PROTOTYPE_PTR.load(Ordering::Acquire) as *const ObjectHeader;
     proto.is_null()
         || unsafe { prototype_next_is_canonical(proto, array_iterator_next_thunk as *const u8) }
+}
+
+/// [`array_iterator_next_is_canonical`] for `%URLSearchParamsIteratorPrototype%`.
+pub(crate) fn url_search_params_iterator_next_is_canonical() -> bool {
+    let proto =
+        URL_SEARCH_PARAMS_ITERATOR_PROTOTYPE_PTR.load(Ordering::Acquire) as *const ObjectHeader;
+    let canonical = url_search_params_iterator_next_thunk as *const u8;
+    proto.is_null() || unsafe { prototype_next_is_canonical(proto, canonical) }
 }
 
 /// The prototype-override probe must be free on the path every real program
@@ -895,7 +904,7 @@ pub(crate) fn array_iterator_next_is_canonical() -> bool {
 mod override_probe_allocation_tests {
     use super::*;
     use crate::closure::ClosureHeader;
-    use crate::value::{js_nanbox_get_pointer, js_nanbox_pointer, TAG_UNDEFINED};
+    use crate::value::{TAG_UNDEFINED, js_nanbox_get_pointer, js_nanbox_pointer};
 
     const PATCHED_SENTINEL: f64 = 4242.0;
 
@@ -956,11 +965,10 @@ mod override_probe_allocation_tests {
             let iter_obj = || js_nanbox_get_pointer(iter_h.get_nanbox_f64()) as *mut ObjectHeader;
 
             // Warm once: a first call may lazily build anything it builds.
-            assert!(call_overridden_iterator_next(
-                iter_obj(),
-                crate::array::ARRAY_ITERATOR_CLASS_ID
-            )
-            .is_none());
+            assert!(
+                call_overridden_iterator_next(iter_obj(), crate::array::ARRAY_ITERATOR_CLASS_ID)
+                    .is_none()
+            );
             const N: usize = 1000;
             let minors_before = crate::gc::instruments::copying_minor_cycles();
             let bytes_before = crate::arena::arena_in_use_bytes();
@@ -992,7 +1000,7 @@ mod override_probe_allocation_tests {
 
     /// The fast path must not be too eager: a replaced prototype `next` is
     /// still honoured, and restoring the ORIGINAL closure object (what
-    /// `test_gap_array_iterator_manual_next.ts` (7) does) returns the probe
+    /// `language/array/array-iterator-manual-next.ts` (7) does) returns the probe
     /// to its allocation-free decline — by native entry, not by identity.
     #[test]
     fn probe_honours_a_replaced_prototype_next_and_a_restored_one() {
@@ -1201,9 +1209,7 @@ unsafe fn iterator_family_owner(
         ),
         _ => return None,
     };
-    let Some(own) = super::shapes::object_shape_record(obj) else {
-        return None;
-    };
+    let own = super::shapes::object_shape_record(obj)?;
     // An overflow holds own keys the layout does not list (an own `next`
     // written through a computed key, say): no layout-only proof applies.
     if own.logical_key_count() != 0 || own.summary() != 0 || super::overflow::has_overflow(obj) {
@@ -1254,7 +1260,8 @@ mod native_step_tests {
         // ConstFn on the realm singleton and later restore only its JS value.
         let _stable = crate::gc::GcSuppressScope::new();
         build_iterator_prototypes();
-        let iter = match class_id {
+
+        match class_id {
             crate::array::ARRAY_ITERATOR_CLASS_ID => {
                 let a = crate::array::js_array_alloc(256);
                 for i in 0..256 {
@@ -1288,8 +1295,7 @@ mod native_step_tests {
                 let s = crate::string::js_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
                 crate::string::string_values_iter(s)
             }
-        };
-        iter
+        }
     }
 
     fn kinds() -> [u32; 5] {
@@ -1824,8 +1830,10 @@ mod native_step_tests {
                     iterator_step_is_builtin(obj),
                     "binding must leave the receiver's shape pristine"
                 );
-                assert!(!iterator_step_method_is_builtin(obj, bound),
-                    "a bound original must call its saved receiver, even after an own next is deleted");
+                assert!(
+                    !iterator_step_method_is_builtin(obj, bound),
+                    "a bound original must call its saved receiver, even after an own next is deleted"
+                );
                 let other = crate::closure::js_closure_alloc(crate::fn_info!(user_next, 0), 0);
                 assert!(
                     !iterator_step_method_is_builtin(obj, js_nanbox_pointer(other as i64)),
@@ -1926,6 +1934,9 @@ mod shared_parent_tests;
 /// Shape-only absence proof for the optional close method. A named addition,
 /// dictionary conversion or non-ordinary ancestor declines to ordinary Get.
 pub(crate) unsafe fn array_record_close_is_absent() -> bool {
+    if crate::array::array_iteration_unwritten() {
+        return true;
+    }
     // Resolve allocating intrinsic setup before retaining raw shape owners.
     ensure_iterator_prototypes();
     let mut object_proto = crate::array::object_prototype_addr_if_resolved();

@@ -9,7 +9,7 @@
 //! An IR census: in `main`, the root's private field may be installed only
 //! inside the `super()` lowering, never before the inlined body enters it.
 
-use perry_codegen::{assign_static_shape_ids, compile_module, module_birth_shapes, CompileOptions};
+use perry_codegen::{CompileOptions, assign_static_shape_ids, compile_module, module_birth_shapes};
 use perry_diagnostics::SourceCache;
 use perry_hir::lower_module;
 use perry_parser::parse_typescript_with_cache;
@@ -24,6 +24,7 @@ fn ir_of(source: &str) -> String {
     let module = lower_module(&parsed.module, "fieldinit_live", "fieldinit_live.ts").unwrap();
     let mut options = CompileOptions {
         is_entry_module: true,
+        program_is_synchronous: true,
         emit_ir_only: true,
         output_type: "executable".into(),
         disable_constfn_shapes: false,

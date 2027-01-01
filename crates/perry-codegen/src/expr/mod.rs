@@ -8,34 +8,23 @@
 //! error so a user running `--backend llvm` on richer TypeScript gets a
 //! one-line explanation instead of a silent broken binary.
 
+use crate::expr::record_value::{AccessRecord, ValueRecord};
 use anyhow::Result;
 use perry_hir::types::Type as HirType;
 use perry_hir::{BinaryOp, CompareOp, Expr, UnaryOp};
 
 use crate::block::LlBlock;
 
-/// A class constructor as a VALUE (#11414): the class's per-agent function
-/// object. `js_class_value` never collects (`gc_call_effects`) and the object
-/// is pinned for the agent's life, so the result needs no root.
-pub(crate) fn emit_class_value(blk: &mut LlBlock, class_id: u32) -> String {
-    blk.call(
-        DOUBLE,
-        "js_class_value",
-        &[(I32, &(class_id as i32).to_string())],
-    )
-}
-
 /// A tagged-template call site's word: a zero-initialized pointer-sized global
 /// of the image's writable data (thread-local when the program starts
-/// workers, so each agent keeps its own template object). The runtime fills
+/// agents, so each keeps its own template object). The runtime fills
 /// it with the site's template object and registers it as a global root
 /// (`js_tagged_template_get_or_init`); an image restore resets it. Returns
 /// the word's address operand.
 pub(crate) fn emit_template_site_word(ctx: &mut FnCtx<'_>) -> String {
-    let site = ctx.ic_site_counter;
-    ctx.ic_site_counter += 1;
+    let site = ctx.next_site();
     let slot = format!("@{}_template", inline_cache_global_name(ctx, site));
-    let tls = if ctx.program_has_worker {
+    let tls = if ctx.program_has_worker || ctx.program_has_thread_agents {
         "thread_local "
     } else {
         ""
@@ -46,15 +35,14 @@ pub(crate) fn emit_template_site_word(ctx: &mut FnCtx<'_>) -> String {
 }
 
 /// [`emit_class_value`] behind a per-site cache: a zero-initialised global
-/// (thread-local when the program starts workers, so each agent caches its
-/// own class object) holds the NaN-boxed value after the first use. The object
+/// (thread-local when the program starts agents, so each caches its own class
+/// object) holds the NaN-boxed value after the first use. The object
 /// is pinned for the agent's life, so the cached bits never go stale and the
 /// slot needs no root.
 pub(crate) fn emit_class_value_cached(ctx: &mut FnCtx<'_>, class_id: u32) -> String {
-    let site = ctx.ic_site_counter;
-    ctx.ic_site_counter += 1;
+    let site = ctx.next_site();
     let slot = format!("@{}_classval", inline_cache_global_name(ctx, site));
-    let tls = if ctx.program_has_worker {
+    let tls = if ctx.program_has_worker || ctx.program_has_thread_agents {
         "thread_local "
     } else {
         ""
@@ -89,7 +77,7 @@ use crate::native_value::{
 };
 use crate::strings::StringPool;
 use crate::type_analysis::{is_bigint_expr, is_bool_expr, is_numeric_expr};
-use crate::types::{DOUBLE, F32, I1, I16, I32, I64, I8, PTR};
+use crate::types::{DOUBLE, F32, I1, I8, I16, I32, I64, PTR};
 
 // Issue #1098: expr.rs split into expr/ submodules. These are pure
 // mechanical moves of self-contained helper clusters out of this file;
@@ -99,6 +87,16 @@ use crate::types::{DOUBLE, F32, I1, I16, I32, I64, I8, PTR};
 pub(crate) mod agent_ptr;
 pub(crate) mod borrowed_call;
 pub(crate) mod function_bind;
+mod inline_ctor_return;
+pub(crate) use collection_records::{
+    NumberKeyFallback, NumberKeySelected, TypedValueFallback, TypedValueSelected,
+    record_collection_number_key_fallback, record_collection_number_key_selected,
+    record_collection_string_key_fallback, record_collection_string_key_selected,
+    record_collection_string_key_value_selected, record_collection_typed_value_fallback,
+    record_collection_typed_value_selected,
+};
+pub(crate) use inline_ctor_return::InlineCtorReturn;
+mod known_closures;
 pub(crate) mod layout_read;
 pub(crate) mod record_witness;
 
@@ -139,14 +137,14 @@ pub(crate) fn literal_descriptor_worker_ir() -> String {
     literal_descriptor::tests::worker_program_ir()
 }
 #[cfg(test)]
-mod map_entry_at_tests;
-#[cfg(test)]
 mod member_update_class_field_tests;
 #[cfg(test)]
 mod rest_fields_tests;
 pub(crate) mod stack_guard;
 #[cfg(test)]
 mod stack_guard_leaf_tests;
+#[cfg(test)]
+mod store_order_tests;
 pub(crate) mod tdz_module_check;
 pub(crate) use bitset_test::is_u32_bitset_test;
 pub(crate) mod accessor_literal;
@@ -157,46 +155,53 @@ mod channel;
 mod class_method_arguments_object_tests;
 pub(crate) mod collection_brand;
 pub(crate) mod collection_receiver;
+pub(crate) mod collection_records;
 pub(crate) mod facts_canonical;
 pub(crate) mod facts_number;
-mod helpers;
-mod i32_fast_path;
+pub(crate) mod helpers;
+pub(crate) mod i32_fast_path;
 mod index;
+pub(crate) mod loop_carried;
+#[cfg(test)]
+mod loop_carried_tests;
 pub(crate) mod nanbox_inline;
 mod native_memory;
 mod native_record;
 pub(crate) mod numeric_order;
 mod object_literal;
+mod object_spread;
 mod pod_layout_constants;
 mod pod_record;
+pub(crate) mod private_facts;
 mod property_get_names;
 mod proven_view_access;
 mod proven_view_guarded;
 mod range_facts;
 mod regex_literal;
 mod strings;
-mod typed_feedback;
+pub(crate) mod typed_feedback;
 mod url_helpers;
 mod v8_interop;
 pub(crate) mod wpfacts_access;
-mod write_barrier;
+pub(crate) mod write_barrier;
 
 pub(crate) use crate::native_value::{materialize_js_value, materialize_js_value_without_record};
 pub(crate) use array_literal::{
-    emit_array_from_lowered_values, lower_array_literal, INLINE_ARRAY_MAX_ELEMENTS,
+    INLINE_ARRAY_MAX_ELEMENTS, emit_array_from_lowered_values, lower_array_literal,
 };
 pub(crate) use buffer_access::{
-    access_facts_for_spec, byte_store_tonumber_on, byte_store_value_needs_tonumber,
-    can_lower_buffer_access_without_calls, can_lower_integer_typed_array_store_value,
-    emit_buffer_access_pointer, lower_buffer_access_proof, lower_buffer_load, lower_buffer_store,
-    lower_typed_array_load, lower_typed_array_store, BufferAccessSpec, OutOfBoundsArm,
+    BufferAccessSpec, OutOfBoundsArm, access_facts_for_spec, byte_store_tonumber_on,
+    byte_store_value_needs_tonumber, can_lower_buffer_access_without_calls,
+    can_lower_integer_typed_array_store_value, emit_buffer_access_pointer,
+    lower_buffer_access_proof, lower_buffer_load, lower_buffer_store, lower_typed_array_load,
+    lower_typed_array_store,
 };
 pub(crate) use buffer_views::{
     alias_buffer_view_slot, attach_buffer_view_facts, attach_buffer_view_pointer_state_for_expr,
     buffer_access_materialization_reason, buffer_view_lowered_value, downgrade_buffer_alias,
-    downgrade_buffer_aliases_in_expr, invalidate_buffer_view_pointer,
-    invalidate_native_owned_views_for_dispose, native_arena_canonical_owner_id,
-    record_native_arena_owner_assignment, update_buffer_view_for_assignment,
+    downgrade_buffer_aliases_in_expr, end_buffer_view_at_assignment,
+    invalidate_buffer_view_pointer, invalidate_native_owned_views_for_dispose,
+    native_arena_canonical_owner_id, record_native_arena_owner_assignment,
 };
 pub(crate) use channel::{
     extract_array_of_object_shape, lower_channel_reduction, try_match_channel_reduction,
@@ -205,23 +210,24 @@ pub(crate) use channel::{
 pub(crate) use collection_receiver::{select_collection_receiver, unbox_collection_receiver};
 pub(crate) use helpers::{
     array_store_needs_layout_note, array_store_needs_write_barrier, buffer_alias_metadata_suffix,
-    emit_all_pointer_array_declaration, expr_has_numeric_pointer_free_array_layout,
-    expr_produces_fresh_heap_allocation, expr_produces_non_pointer_bits_by_construction,
-    is_global_this_builtin_name, lower_expr_with_expected_type, lower_js_args_array,
-    unbox_ffi_str_arg, unbox_pointer_or_null, unbox_str_handle, unbox_to_i64,
+    emit_all_pointer_array_declaration, emit_class_value, emit_string_addref_if_heap_string,
+    expr_has_numeric_pointer_free_array_layout, expr_produces_fresh_heap_allocation,
+    expr_produces_non_pointer_bits_by_construction, is_global_this_builtin_name, lend_str_handle,
+    lower_expr_with_expected_type, lower_js_args_array, unbox_cell_or_zero, unbox_ffi_str_arg,
+    unbox_pointer_or_null, unbox_str_handle, unbox_to_i64,
 };
-pub(crate) use i32_fast_path::clamp_calls;
-pub(crate) use i32_fast_path::exact as exact_sum;
-pub(crate) use i32_fast_path::temps as i32_temps;
 pub(crate) use i32_fast_path::{
-    can_lower_expr_as_i32, can_lower_expr_as_i32_in_current_region, flat_const_index_get_target,
-    imul_operand_i32_lowerable_in_current_region, is_exact_int32_write, is_known_i32_range,
-    lower_expr_as_i32, lower_expr_native, lower_imul_operand_i32, lower_packed_u32_loop_index_get,
+    bind_flat_const_row, can_lower_expr_as_i32, can_lower_expr_as_i32_in_current_region,
+    flat_const_index_get_target, imul_operand_i32_lowerable_in_current_region,
+    is_exact_int32_write, is_known_i32_range, lower_expr_as_i32, lower_expr_native,
+    lower_imul_operand_i32, lower_packed_u32_loop_index_get, selection_lowers_as_i32,
     try_flat_const_2d_int, try_lower_flat_const_index_get,
 };
+pub(crate) use i32_fast_path::{clamp_calls, exact as exact_sum, temps as i32_temps};
 pub(crate) use index::lower_index_set_fast;
 pub(crate) use logical_collections::{
-    emit_private_site_cache, emit_private_site_guard, emit_private_template_inert,
+    emit_private_site_cache, emit_private_site_guard, emit_private_site_probe,
+    emit_private_template_inert,
 };
 pub(crate) use nanbox_inline::{
     i32_bool_to_nanbox, i32_to_nanbox, nanbox_bigint_inline, nanbox_pointer_inline,
@@ -231,8 +237,8 @@ pub(crate) use native_record::{array_kind_fact, effect_fact, raw_f64_layout_fact
 pub(crate) use object_literal::lower_object_literal;
 pub(crate) use pod_record::{
     copy_pod_local, lower_and_store_initial_pod_field, lower_pod_local_reassignment,
-    materialize_pod_local, materialize_pod_value_copy, try_lower_pod_field_get,
-    try_lower_pod_field_set,
+    materialize_pod_local, materialize_pod_value_copy, new_materialized_slot,
+    sync_assigned_pod_global, try_lower_pod_field_get, try_lower_pod_field_set,
 };
 pub(crate) use proven_view_access::{
     index_is_exact_i32_shape, is_proven_u32_view_read, local_is_proven_int_store_view,
@@ -243,17 +249,18 @@ pub(crate) use proven_view_guarded::{
     try_lower_proven_view_guarded_load, try_lower_proven_view_guarded_store,
 };
 pub(crate) use range_facts::{
-    bounds_for_buffer_access_width, effective_alias_state_for_access, forget_var_proofs,
-    guarded_buffer_indices_for_condition, int_range_expr, invalidate_local_write_facts,
-    local_value_alias_root, record_int_facts_for_let, record_int_facts_for_local_set,
-    record_int_facts_for_update, record_local_value_alias_for_write, while_condition_range_fact,
-    IntRange, IntRangeFact,
+    IntRange, IntRangeFact, bounds_for_buffer_access_width, effective_alias_state_for_access,
+    forget_var_proofs, guarded_buffer_indices_for_condition, int_range_expr,
+    invalidate_local_write_facts, local_value_alias_root, record_int_facts_for_let,
+    record_int_facts_for_local_set, record_int_facts_for_update,
+    record_local_value_alias_for_write, start_nonnegative, starts_nonnegative,
+    while_condition_range_fact,
 };
 pub(crate) use range_facts::{facts_local_range, facts_local_ranges};
 pub(crate) use strings::emit_string_literal_global;
 pub(crate) use typed_feedback::{
-    emit_typed_feedback_record_call, emit_typed_feedback_register_site, native_region_slug,
-    typed_feedback_emission_enabled, TypedFeedbackContract, TypedFeedbackKind,
+    TypedFeedbackContract, TypedFeedbackKind, emit_typed_feedback_record_call,
+    emit_typed_feedback_register_site, native_region_slug, typed_feedback_emission_enabled,
 };
 pub(crate) use url_helpers::lower_url_string_getter;
 pub(crate) use v8_interop::{
@@ -261,18 +268,16 @@ pub(crate) use v8_interop::{
     try_static_class_name,
 };
 pub(crate) use write_barrier::{
-    emit_array_numeric_write_note_on_block, emit_gated_root_nanbox_store,
+    SlotStore, StoredValue, emit_array_numeric_write_note_on_block, emit_gated_root_nanbox_store,
     emit_jsvalue_slot_store_on_block, emit_jsvalue_slot_store_pointer_tested,
-    emit_jsvalue_slot_store_pointer_tested_known, emit_jsvalue_slot_store_scalar_aware_on_block,
-    emit_jsvalue_slot_store_value_tested, emit_jsvalue_slot_store_with_value_bits_on_block,
+    emit_jsvalue_slot_store_pointer_tested_known, emit_jsvalue_slot_store_value_tested,
     emit_layout_note_slot_on_block, emit_may_carry_heap_pointer_check,
     emit_root_nanbox_store_for_expr, emit_root_nanbox_store_on_block,
-    emit_scalar_aware_store_gated_on_pointerness, emit_write_barrier,
-    emit_write_barrier_birth_slots_generation_tested, emit_write_barrier_slot_generation_tested,
-    emit_write_barrier_slot_on_block, emit_write_barrier_slot_value_and_generation_tested,
-    lower_array_super_init, lower_event_emitter_async_resource_subclass_init,
-    lower_event_emitter_subclass_init, lower_node_stream_super_init, lower_stream_super_init,
-    SlotStore, StoredValue, EVENT_EMITTER_INIT_KEYS,
+    emit_scalar_aware_store_gated_on_pointerness, emit_write_barrier_birth_slots_generation_tested,
+    emit_write_barrier_slot_generation_tested, emit_write_barrier_slot_on_block,
+    emit_write_barrier_slot_value_and_generation_tested, lower_array_super_init,
+    lower_event_emitter_async_resource_subclass_init, lower_event_emitter_subclass_init,
+    lower_node_stream_super_init, lower_stream_super_init,
 };
 
 // Issue #1098 phase 3: the `FnCtx` definition stays in this trunk, but its
@@ -280,13 +285,21 @@ pub(crate) use write_barrier::{
 // and the `lower_expr` dispatch table moved into siblings to keep this file
 // under 2000 lines. Inherent methods (`record_value`) need no re-export.
 #[cfg(test)]
+mod absent_element_tests;
+#[cfg(test)]
 mod array_callback_shape_tests;
 #[cfg(test)]
 mod array_push_guard_tests;
 #[cfg(test)]
+mod array_push_home_tests;
+#[cfg(test)]
 mod array_push_own_tests;
 #[cfg(test)]
 mod array_push_receiver_tests;
+#[cfg(test)]
+mod array_unshift_receiver_tests;
+#[cfg(test)]
+mod async_result_tests;
 #[cfg(test)]
 mod barrier1_tests;
 #[cfg(test)]
@@ -297,8 +310,6 @@ mod bounded_array_hole_tests;
 mod class_evaluation_owner_tests;
 #[cfg(test)]
 pub(crate) mod class_field_barrier_tests;
-#[cfg(test)]
-mod class_field_get_shape_tests;
 mod dispatch;
 #[cfg(test)]
 mod ek_prefix_tests;
@@ -319,16 +330,20 @@ mod index_set_barrier_tests;
 #[cfg(test)]
 mod index_set_boxed_tests;
 #[cfg(test)]
+mod index_set_head_tests;
+#[cfg(test)]
 mod instanceof_imported_rhs_tests;
 #[cfg(test)]
 mod method_value_shape_tests;
 #[cfg(test)]
 mod oob_nan_tests;
 #[cfg(test)]
+mod private_callee_order_tests;
+#[cfg(test)]
 mod private_field_site_tests;
 #[cfg(test)]
 mod proven_view_guarded_tests;
-mod record_value;
+pub(crate) mod record_value;
 #[cfg(test)]
 #[cfg(test)]
 mod region_loop_tests;
@@ -360,23 +375,25 @@ mod slice7_rooting_tests;
 #[cfg(test)]
 mod slice8_rooting_tests;
 mod slot_rep;
+pub(crate) mod step_cells;
 #[cfg(test)]
 mod tagged_template_site_tests;
 // #7128: the env-knob table and the pure `gates -> context flags` derivation.
 // Every `FnCtx` construction site goes through `RepselContextFlags` so that a
 // knob cannot silently acquire a second representation's sites again.
-pub(crate) use repsel_gates::{static_string_lowering_enabled, RepselContextFlags};
+pub(crate) use repsel_gates::{RepselContextFlags, static_string_lowering_enabled};
 // `body_context_denial` / `report_context_denial` / `MODULE_INIT_CONTEXT` are
 // deliberately NOT re-exported (#7128): the only legitimate consumer is
 // `repsel_gates::RepselContextFlags::derive`, and a `FnCtx` construction site
 // that reaches for the structural rule directly lets the two gates drift back into one bool.
 pub(crate) use slot_rep::{
-    canonical_i32_locals_enabled, canonical_local_i32_slot, canonical_str_locals_enabled,
-    collect_canonical_str_ineligible_locals, collect_closure_referenced_locals,
-    deny_canonical_context, deny_canonical_i32, load_canonical_local_boxed, local_is_canonical_str,
-    local_rep_is_canonical_i32, note_canonical_local, ptr_shape_context_rule_text,
-    store_canonical_local_from_double, CanonicalI32Denial, SlotRep, PTR_SHAPE_NO_ACCESS_SITE,
-    PTR_SHAPE_REGION_AUTHORITY, PTR_SHAPE_SCALAR_REPLACED,
+    CanonicalI32Denial, PTR_SHAPE_NO_ACCESS_SITE, PTR_SHAPE_REGION_AUTHORITY,
+    PTR_SHAPE_SCALAR_REPLACED, SlotRep, canonical_i32_locals_enabled, canonical_local_i32_slot,
+    canonical_str_locals_enabled, collect_canonical_str_ineligible_locals,
+    collect_closure_referenced_locals, deny_canonical_context, deny_canonical_i32,
+    load_canonical_local_boxed, local_is_canonical_str, local_rep_is_canonical_i32,
+    note_canonical_local, ptr_shape_context_rule_text, restore_locals,
+    store_canonical_local_from_double,
 };
 
 pub(crate) use dispatch::{
@@ -394,31 +411,6 @@ pub(crate) use shadow_slot::{
     try_current_closure_ptr_value,
 };
 
-/// One in-flight inline-constructor return target. See
-/// `FnCtx::inline_ctor_return`.
-#[derive(Clone)]
-pub(crate) struct InlineCtorReturn {
-    /// `alloca` (as `%name`) holding the constructed instance, overwritten by
-    /// an explicit `return <object>` (spec return-override). Loaded as the
-    /// `new`-expression's value after the body's `after_label` block.
-    pub result_slot: String,
-    /// Label of the block that follows the inlined constructor body. Every
-    /// `return` inside the body branches here instead of emitting `ret`.
-    pub after_label: String,
-    /// True for a derived class (`class X extends Y`). A derived ctor that
-    /// `return`s a non-object, non-undefined value throws a TypeError; a base
-    /// ctor silently ignores it and keeps `this`.
-    pub is_derived: bool,
-    /// Object model step 2c: the body's run of family stores in flight
-    /// (`layout_read::family_run_plan`); every statement that is not a
-    /// `this.k = v` store ends it.
-    pub family_run: Option<crate::expr::layout_read::FamilyRun>,
-    /// A run store whose value is `this.k.bind(...)` arms this (`Some(None)`);
-    /// the bind call's lowering records whether the builtin ran
-    /// (`function_bind::emit_bind_call`).
-    pub bind_watch: Option<Option<String>>,
-}
-
 /// Per-function codegen context. Held briefly during lowering, never stored.
 /// #8122: where an inline-`new` site gets its `<2 x i64>` header image from.
 #[derive(Clone, Debug)]
@@ -430,13 +422,16 @@ pub enum HeaderImageSource {
     EntryValue(String),
 }
 
+pub(crate) type NopollRegionSites =
+    std::collections::HashMap<(Vec<String>, u32, u32, u32), (String, String)>;
+
 pub(crate) struct FnCtx<'a> {
     /// The compound GetValue read of the `o.k op= v` store being lowered
     /// (`Expr::compound_get`): that read is the `UpdateGet` site, not a
     /// `Get` site, though both stand at the member's offset.
     pub compound_get: Option<*const Expr>,
     /// The for-in loops of this function: receiver local -> the entry slot
-    /// of the loop fact taken beside the snapshot (`js_for_in_loop_fact`).
+    /// of the loop fact taken beside the snapshot (`ordinary_keys::for_in_loop_fact`).
     /// Per-loop state: born zero per invocation, written at loop start.
     pub for_in_facts: std::collections::HashMap<u32, String>,
     /// The for-in snapshot locals whose deletion check this function lowered
@@ -453,15 +448,15 @@ pub(crate) struct FnCtx<'a> {
     pub for_in: crate::expr::logical_collections::for_in_live::ForInSlots,
     pub numeric_order_functions: &'a [perry_hir::Function],
     pub numeric_order_closures: &'a [(u32, Expr)],
-    /// Lexical initialization dominance for closed callee reads.
-    pub numeric_order_ready: crate::stmt::binding_cell::ReadyCellRoots,
+    /// Which declarations ran before the code being lowered.
+    pub initialized_lets: crate::stmt::binding_cell::InitializedLets,
     /// wpfacts slice 2: this module's elision facts (`expr/wpfacts_access.rs`).
     pub wpfacts: std::sync::Arc<crate::codegen::ElisionFacts>,
     /// Object model step 5 (case 2c): the program's key colouring
     /// (`layout_families`, `expr/layout_read.rs`).
     pub program_layouts: std::sync::Arc<crate::layout_families::ProgramLayouts>,
     /// Compile-time code selection, never a receiver lifetime proof.
-    pub receiver_families: std::sync::Arc<std::collections::BTreeMap<u32, u32>>,
+    pub receiver_families: std::sync::Arc<crate::layout_families::ReceiverGroups>,
     /// `this` slots whose value is the `this` of a HIR function: (slot,
     /// function id). A `this` read is answered only while the top of
     /// `this_stack` is one of these slots (an inlined constructor pushes its
@@ -500,9 +495,9 @@ pub(crate) struct FnCtx<'a> {
     /// See `CompileOptions::program_may_register_loader_hooks`.
     pub program_may_register_loader_hooks: bool,
     /// See `CompileOptions::performance_now_is_clock`.
-    pub performance_now_is_clock: bool,
+    pub performance_now_is_clock: crate::codegen::PerformanceClock,
     /// See `CompileOptions::process_stdio_unlinked`.
-    pub process_stdio_unlinked: bool,
+    pub process_stdio_unlinked: crate::codegen::StdioUnlinked,
     pub program_has_thread_agents: bool,
     /// Function being built (blocks, params, registers).
     pub func: &'a mut LlFunction,
@@ -531,7 +526,7 @@ pub(crate) struct FnCtx<'a> {
     /// Map from HIR LocalId → static HIR Type. This is an erased TypeScript
     /// hint, not evidence about the value currently in the slot. Read it only
     /// through [`FnCtx::local_type_hint`], whose exceptional consumers are
-    /// audited by `scripts/local_binding_type_audit.py`.
+    /// audited by `scripts/check/local_binding_type_audit.py`.
     /// Populated from function params and `Stmt::Let` declarations as they're
     /// lowered.
     pub local_types: std::collections::HashMap<u32, HirType>,
@@ -606,9 +601,11 @@ pub(crate) struct FnCtx<'a> {
     /// This one is **taken** (`mem::take`) at the top of
     /// [`dispatch::lower_expr`], so it reaches exactly one expression — the one
     /// the statement is made of — and every operand lowered beneath it reads
-    /// `false`. Handlers that need it receive it as a parameter rather than
-    /// reading the field, because they consult it *after* lowering their
-    /// operands, by which point the field has been taken again.
+    /// `false`, but for an operand whose value would only be that discarded
+    /// value: `&&`, `||`, `??`, `?:` and `,` set it again for that operand, and
+    /// `void` sets it always. Handlers that need it receive it as a parameter
+    /// rather than reading the field, because they consult it *after* lowering
+    /// their operands, by which point the field has been taken again.
     pub discard_this_expr: bool,
     /// SNAP census frame: the two innermost expressions `lower_expr` is
     /// lowering, saved and restored by each lowering. A `process.env` /
@@ -695,7 +692,7 @@ pub(crate) struct FnCtx<'a> {
     /// Per-inlined-constructor flag slots used by `super()`. A successful
     /// super-constructor return binds derived `this` exactly once; a second
     /// successful call must throw before instance elements run again.
-    pub super_called_stack: Vec<String>,
+    pub super_called_stack: Vec<this_super_call::SuperBinding>,
     /// The outermost standalone derived-constructor binding was also exposed
     /// to nested arrow functions through the runtime binding stack.
     pub shared_super_scope_active: bool,
@@ -801,7 +798,7 @@ pub(crate) struct FnCtx<'a> {
     /// of an id in this map routes through the runtime
     /// `js_closure_get/set_capture_f64(this_closure, idx)` calls
     /// instead of an alloca slot.
-    pub closure_captures: std::collections::HashMap<u32, u32>,
+    pub closure_captures: crate::scope_env::captures::CaptureMap<'a>,
     /// Inside a closure body, the LLVM SSA value name for the current
     /// closure pointer (`%this_closure`). `Expr::LocalGet` of a captured
     /// id uses this as the first arg to `js_closure_get_capture_bits`.
@@ -822,10 +819,12 @@ pub(crate) struct FnCtx<'a> {
     /// read/write into a no-op. Reload through this slot at every capture
     /// access instead.
     pub current_closure_slot: Option<String>,
+    /// The iter-result pair of a plain-async step (`step_cells`).
+    pub(crate) step_cells: Option<step_cells::StepCells>,
     /// Map from (enum_name, member_name) → enum value. Built once in
     /// `compile_module` from `hir.enums`. Used by `Expr::EnumMember`
     /// to lower enum references to constants.
-    pub enums: &'a std::collections::HashMap<(String, String), perry_hir::EnumValue>,
+    pub enums: &'a crate::EnumTable,
     /// Whether the enclosing function is `async`. When true, every
     /// `Stmt::Return(value)` wraps `value` in `js_promise_resolved`
     /// before returning, so callers can `await` the result.
@@ -954,6 +953,8 @@ pub(crate) struct FnCtx<'a> {
     /// receiver-free string method): it skips the sole-owner mark
     /// (`literals_vars::demote_extracted_string_binding`).
     pub non_escaping_read_of: Option<u32>,
+    /// The same for a read of an imported binding its module appends to.
+    pub non_escaping_import: Option<String>,
     /// Closure rest param index: closure `FuncId` → index of the rest
     /// parameter. Built once in `compile_module` from the collected
     /// closures. Used by the closure call site in `lower_call` to
@@ -963,12 +964,16 @@ pub(crate) struct FnCtx<'a> {
     /// LocalId → closure FuncId mapping. Populated in `Stmt::Let`
     /// when the init expression is `Expr::Closure { func_id, .. }`.
     /// Used by the closure call site in `lower_call` to look up the
-    /// callee's rest param info from `closure_rest_params`.
+    /// callee's rest param info from `closure_rest_params`. Read it through
+    /// [`FnCtx::known_closure`], which also knows the bindings of the module.
     pub local_closure_func_ids: std::collections::HashMap<u32, u32>,
-    /// Bindings whose closure identity holds with `FuncRef` strength (#7170
-    /// R1's single-binding fact: one `Let`, never written anywhere, never
-    /// rebound). A call through one of these needs NO runtime identity guard.
-    pub guard_free_closure_bindings: std::collections::HashSet<u32>,
+    /// The module's bindings that provably hold one specific closure
+    /// (`artifacts.rs`): LocalId → (closure FuncId, declared parameter count,
+    /// single binding). Set in closure bodies, where a captured or
+    /// module-global binding in it is known without a `Let` in this body. Read
+    /// it through [`FnCtx::known_closure`] and
+    /// [`FnCtx::is_guard_free_closure`], which test the capture.
+    pub immutable_closure_bindings: Option<&'a std::collections::HashMap<u32, (u32, usize, bool)>>,
     /// LocalId → closure declared parameter count. Paired with
     /// `local_closure_func_ids` for guarded direct closure calls: direct
     /// calls only fire when the static arity exactly matches the call site.
@@ -977,6 +982,11 @@ pub(crate) struct FnCtx<'a> {
     /// parameters, indexed by callback local (including exact const aliases)
     /// and call arity.
     pub resolved_plain_callback_targets: std::collections::HashMap<(u32, usize), String>,
+    /// The entry slot of a target above whose binding this body declares (a
+    /// local of a generator or async state machine is a capture of the resumed
+    /// body). The target is that of the value the body entered with, so the
+    /// slot is null from the declaration on (`forget_entry_callees`).
+    pub entry_callee_slots: std::collections::HashMap<(u32, usize), String>,
     /// Nullable compiler-private callback targets whose guarded cold arms
     /// poison a versioned loop before they can run user code.
     pub resolved_versioned_loop_callback_targets: std::collections::HashMap<(u32, usize), String>,
@@ -1085,10 +1095,10 @@ pub(crate) struct FnCtx<'a> {
     /// `CrossModuleCtx::funcs_reading_dynamic_this` (#3576).
     pub funcs_reading_dynamic_this: &'a std::collections::HashSet<u32>,
     /// `CrossModuleCtx::funcs_counting_arguments`.
-    pub funcs_counting_arguments: &'a std::collections::HashSet<u32>,
+    pub funcs_counting_arguments: &'a crate::codegen::arguments::ArgumentSlots,
     /// Type alias map (name → Type) aggregated from all modules. Used
     /// to resolve `Named` types in function signatures and dispatch.
-    pub type_aliases: &'a std::collections::HashMap<String, perry_hir::types::Type>,
+    pub type_aliases: &'a crate::TypeAliases,
     /// Imported function parameter counts, keyed by function name.
     /// Used for rest-param bundling on cross-module calls.
     pub imported_func_param_counts: &'a std::collections::HashMap<String, usize>,
@@ -1191,9 +1201,8 @@ pub(crate) struct FnCtx<'a> {
     /// The by-name store being lowered was a 2c member of the run
     /// (`layout_read::RunTransparency::Store`).
     pub recv_run_store_member: bool,
-    /// The run of `this` stores in flight in an ordinary function
-    /// constructor's body (`layout_desc::function_families::run_arm`).
-    pub fn_ctor_run: Option<crate::expr::layout_read::FamilyRun>,
+    /// The run of a constructor's `this` stores (`layout_read::this_run`).
+    pub this_run: crate::expr::layout_read::this_run::State,
 
     /// Cross-module function declarations to add to `LlModule` after
     /// lowering finishes. Each entry is `(llvm_name, return_type, param_types)`.
@@ -1210,6 +1219,8 @@ pub(crate) struct FnCtx<'a> {
     /// Entry-proved source, scoped to the existing length-property lowering.
     pub array_record_length_local: Option<u32>,
     pub array_stack_records: std::collections::HashMap<u32, crate::array_record_stack::Record>,
+    /// The for-of loop being lowered, if it may walk a `Map` or a `Set`.
+    pub(crate) collection_loop: Option<crate::collection_record::CollectionLoop>,
     pub pending_declares: Vec<(String, crate::types::LlvmType, Vec<crate::types::LlvmType>)>,
 
     /// LocalIds that are provably integer-valued — i.e., initialized from
@@ -1493,6 +1504,8 @@ pub(crate) struct FnCtx<'a> {
     pub nopoll_resumed_init: Option<usize>,
     /// R-TA-HOLD: binding -> (kind, length slot, base slot).
     pub ta_held: std::collections::HashMap<u32, (u8, crate::block::TaHold)>,
+    /// R-TA-RESOLVE-ONCE: the bindings whose element base is known.
+    pub ta_resolves: crate::expr::ta_resolve::Resolves,
     /// R-TA-HOLD: the live regions lowered so far (`ta_hold::prove_regions`).
     pub ta_hold_regions: Vec<crate::expr::ta_hold::Region>,
     /// Set while R-TA-INT-CMP lowers a compare through its generic (slow)
@@ -1509,8 +1522,7 @@ pub(crate) struct FnCtx<'a> {
     /// (the prime is a call, cut to the generic copy), so its guards share
     /// the generic copy's: one word per (keys, masks) means the same thing
     /// at every site, and each guard still tests the object's shape id.
-    pub nopoll_region_sites:
-        std::collections::HashMap<(Vec<String>, u32, u32, u32), (String, String)>,
+    pub nopoll_region_sites: NopollRegionSites,
     /// Loops lowered so far inside a call-free clone TIER (element-shape,
     /// stable-packed, packed-f64, callback-deopt indexed): their poll was
     /// elided by the tier, not by a nopoll fast copy. A loop whose generic
@@ -1528,10 +1540,9 @@ pub(crate) struct FnCtx<'a> {
     /// |value| < 2^30 so `bound <= 16M` iterations cannot wrap the i32.
     pub deferred_integer_update_accumulators: std::collections::HashSet<u32>,
 
-    /// Representation-selection Phase 1 (RFC `docs/representation-selection-
-    /// rfc.md`): LocalId → selected slot representation. Absent = `Boxed`
-    /// (double slot in `ctx.locals`, exactly the pre-phase behavior). An
-    /// `I32`/`U32` entry means the i32 alloca registered in
+    /// Representation-selection Phase 1 (`internals/representation.md`):
+    /// LocalId → selected slot representation. Absent = `Boxed` (double slot in
+    /// `ctx.locals`). An `I32`/`U32` entry means the i32 alloca registered in
     /// `ctx.i32_counter_slots` is the CANONICAL AND ONLY storage for the
     /// local: there is no double slot, no dual writes, and no shadow-stack GC
     /// binding — a boxed double is materialized (`sitofp`/`uitofp`) only at
@@ -1653,6 +1664,10 @@ pub(crate) struct FnCtx<'a> {
     /// innermost fast loop. Its scalar fingerprints are revalidated at each
     /// iteration entry before these live array handles may be consumed.
     pub versioned_indexed_loop_facts: Vec<VersionedIndexedLoopFact>,
+
+    /// The copy of an outer loop that is being lowered rarely runs
+    /// (`stmt::int_lane_loop::in_rare_copy`).
+    pub in_rare_loop_copy: bool,
 
     /// Scoped direct Array/Array-subclass iteration facts. The preheader
     /// descriptor contains scalar layout data only; `live_receiver_handle`
@@ -2008,11 +2023,18 @@ pub(crate) struct FnCtx<'a> {
         &'a std::collections::HashMap<u32, Vec<crate::codegen::TypedParamRep>>,
     pub typed_f64_methods: &'a std::collections::HashSet<(String, String)>,
     pub typed_i32_methods: &'a std::collections::HashSet<(String, String)>,
+    pub typed_f64_receiver_methods:
+        &'a std::collections::HashMap<(String, String), crate::codegen::TypedReceiverMethodInfo>,
     pub typed_i1_methods: &'a std::collections::HashSet<(String, String)>,
     pub typed_string_methods: &'a std::collections::HashSet<(String, String)>,
     pub typed_i1_method_param_reps:
         &'a std::collections::HashMap<(String, String), Vec<crate::codegen::TypedParamRep>>,
     pub typed_f64_closures: &'a std::collections::HashSet<u32>,
+    /// Closures that never read their own function object
+    /// (`codegen::env_free`).
+    pub env_free_closures: &'a std::collections::HashSet<u32>,
+    /// The body being compiled is one of them.
+    pub closure_object_unread: bool,
     /// R-CLOSURE-SIG: closures with a typed `C$sig` body (CrossModuleCtx).
     pub closure_signatures: &'a std::collections::HashMap<u32, crate::codegen::FactsSignature>,
     pub typed_i32_closures: &'a std::collections::HashSet<u32>,
@@ -2036,8 +2058,9 @@ pub(crate) struct FnCtx<'a> {
     /// manual SIMD = 310-320 ms vs with manual SIMD = 350-360 ms.
     pub was_unrolled: bool,
 
-    /// (Issue #51) Counter for per-site inline cache globals.
-    pub ic_site_counter: u32,
+    /// Module-wide number of the next closure birth table. Sites do not use it:
+    /// see `Self::next_site`.
+    pub birth_table_counter: u32,
 
     /// (Issue #51) Names of IC globals created during lowering. After
     /// the function is emitted, the caller emits one
@@ -2050,10 +2073,10 @@ pub(crate) struct FnCtx<'a> {
     /// `JsonParseTyped` codegen. Each entry is the full LLVM IR line
     /// `@<name> = private unnamed_addr constant [N x i8] c"..."` to
     /// append after the function finishes. Mirrors the `ic_globals`
-    /// drain pattern. Globals use `ic_site_counter` as their module-wide site
-    /// identity: function bodies can be emitted more than once (for example a
-    /// specialised ABI body plus its boxed body), so a per-function counter
-    /// would collide across those emissions.
+    /// drain pattern. A global is named by the emitted function and the
+    /// site's ordinal in it (`Self::site_global`): a body emitted more than
+    /// once (a specialised ABI body plus its boxed body) has a symbol per
+    /// emission.
     pub typed_parse_rodata: Vec<String>,
 
     /// The declaration being lowered whose closure a birth table already bore
@@ -2063,11 +2086,11 @@ pub(crate) struct FnCtx<'a> {
 
     /// (Issue #50) Per-function row aliases. When a function declares
     /// `let krow = X[i]` where `X` is in `flat_const_arrays`, this map
-    /// records `krow_id → (X_id, <cloned row_index expr>)`. The
+    /// records `krow_id → (X_id, <i32 slot of the row>)`. The
     /// `IndexGet` lowering then recognises `krow[j]` as a flat-const
     /// access and emits the same fast path as the inline `X[i][j]`
     /// shape.
-    pub array_row_aliases: std::collections::HashMap<u32, (u32, Box<perry_hir::Expr>)>,
+    pub array_row_aliases: std::collections::HashMap<u32, (u32, String)>,
 
     /// Pre-computed `ptr`-typed data-base-pointer slots for Buffer/Uint8Array
     /// locals. When HIR facts prove a non-mutable local owns a fresh u8 buffer,
@@ -2141,6 +2164,9 @@ pub(crate) struct FnCtx<'a> {
     /// Mutable locals known to be non-negative at the current point. While
     /// guards provide the upper bound; this set supplies the lower bound.
     pub nonnegative_integer_locals: std::collections::HashSet<u32>,
+    /// Those of them that the statement list being lowered made one
+    /// (`range_facts::start_nonnegative`): they end with the list.
+    pub nonnegative_integer_starts: std::collections::HashSet<u32>,
     /// #10509: synthesized `arguments` locals whose slot holds the caller's
     /// raw argument bundle because the prologue proved the Arguments object
     /// unobservable (`codegen::arguments::arguments_elision`). Their
@@ -2334,6 +2360,10 @@ pub(crate) struct StablePackedLoopFact {
     /// an untagged IEEE Number. This is requested only when the indexed value
     /// appears below a numeric operator in the cloned body.
     pub numeric_elements: bool,
+    /// Every read under this fact yields a Number, on its fallback path too.
+    /// `numeric_elements` alone covers the direct arm: a read that failed its
+    /// revalidation yields whatever the element holds by then.
+    pub numeric_on_every_path: bool,
     /// The current guarded typed-array clone uses `array[counter]` as an
     /// element key. Its first source occurrence validates and canonicalizes
     /// the value to `u32`; repeated occurrences reuse those native bits.
@@ -2522,14 +2552,13 @@ pub(crate) fn receiver_descriptor_handle_i64(
     arr_id: Option<u32>,
     arr_box: &str,
 ) -> String {
-    if let Some(id) = arr_id {
-        if let Some(slot) = ctx
+    if let Some(id) = arr_id
+        && let Some(slot) = ctx
             .receiver_descriptors
             .base_handle_slot(id)
             .map(str::to_owned)
-        {
-            return ctx.block().load(crate::types::I64, &slot);
-        }
+    {
+        return ctx.block().load(crate::types::I64, &slot);
     }
     let blk = ctx.block();
     let bits = blk.bitcast_double_to_i64(arr_box);
@@ -2913,10 +2942,12 @@ pub(crate) fn element_shape_loop_fact_for_property_get<'f>(
     }
 }
 
-mod array_iteration;
+pub(crate) mod array_iteration;
 mod inline_cache_global;
 pub(crate) use array_iteration::{array_iteration_facts, array_program_facts};
-pub(crate) use inline_cache_global::{inline_cache_global_definition, inline_cache_global_name};
+pub(crate) use inline_cache_global::{
+    inline_cache_global_definition, inline_cache_global_name, site_operands,
+};
 
 /// Record a cold-arm bailout for a compiler-private versioned-loop callback.
 /// The stack context is `[counter_slot_ptr, original_bound, resume_index]` as
@@ -2954,12 +2985,52 @@ pub(crate) fn emit_versioned_loop_callback_deopt(ctx: &mut FnCtx<'_>) {
     ctx.current_block = continue_idx;
 }
 
-/// #8591: return this invocation's cached inline-arena state.
-///
-/// Recursive allocator bodies may seed the cache from a hidden parameter;
-/// every other function lazily emits the ordinary entry accessor when its
-/// first inline allocation site is lowered.
+/// The shared bump state, for a cell without a size class.
 pub(crate) fn load_inline_arena_state(ctx: &mut FnCtx<'_>) -> String {
+    load_inline_arena_state_impl(ctx)
+}
+
+/// Does a cell of `size` bytes (header included) have a size
+/// class? Its state is at a constant offset from [`pheap_states`], on every
+/// target.
+pub(crate) fn pheap_class_of(size: u64) -> Option<u8> {
+    (size <= perry_abi::pheap_classes::MAX_SMALL_BYTES as u64 && size % 8 == 0)
+        .then(|| perry_abi::pheap_classes::class_of(size as usize))
+}
+
+/// What a birth of `size` bytes adds to its bump state: the
+/// cell size of its class (`PERRY_PHEAP_STATES[class]` hands out whole
+/// cells), or `size` itself where the shared state is used. That state's
+/// limit is 0 for ever, so its site always takes the runtime call.
+pub(crate) fn arena_bump_bytes(size: u64) -> u64 {
+    match pheap_class_of(size) {
+        Some(class) => perry_abi::pheap_classes::cell_bytes(class) as u64,
+        None => size,
+    }
+}
+
+/// The bump state of the size class of `size`
+/// (`PERRY_PHEAP_STATES[class]`, 64 bytes each, same first three words as
+/// the shared `InlineArenaState`), or `None`: the shared state.
+pub(crate) fn class_arena_state(ctx: &mut FnCtx<'_>, size: u64) -> Option<String> {
+    let class = pheap_class_of(size)?;
+    let base = pheap_states(ctx);
+    Some(ctx.block().gep(
+        crate::types::I8,
+        &base,
+        &[(I64, &(u64::from(class) * 64).to_string())],
+    ))
+}
+
+/// [`class_arena_state`], or [`load_inline_arena_state`] for a size without a class.
+pub(crate) fn load_arena_state_for(ctx: &mut FnCtx<'_>, size: u64) -> String {
+    match class_arena_state(ctx, size) {
+        Some(state) => state,
+        None => load_inline_arena_state(ctx),
+    }
+}
+
+fn load_inline_arena_state_impl(ctx: &mut FnCtx<'_>) -> String {
     if agent_ptr::executable_tls(ctx.target_triple) && ctx.arena_state_slot.is_none() {
         // ThreadHeap is established by gc_init on the main thread and every
         // worker before compiled code enters. One address per activation;
@@ -2967,6 +3038,28 @@ pub(crate) fn load_inline_arena_state(ctx: &mut FnCtx<'_>) -> String {
         return ctx
             .func
             .entry_materialized_tls_address("PERRY_INLINE_ARENA_STATE");
+    }
+    if agent_ptr::executable_tls(ctx.target_triple) {
+        // A self-recursive allocator's hidden parameter (#8591).
+        let seeded = ctx.arena_state_slot.clone().expect("a seeded slot");
+        return ctx.block().load(PTR, &seeded);
+    }
+    // Elsewhere the slot (seeded or lazy) holds the class states' address
+    // ([`pheap_states`]). This state never opens, so its site goes on to a
+    // runtime birth of more than 2 KiB: it asks for the address itself.
+    ctx.block().call(PTR, "js_inline_arena_state", &[])
+}
+
+/// The address of this thread's class states (`PERRY_PHEAP_STATES`), one
+/// resolution per activation. An ELF executable names them at a fixed offset
+/// from the thread pointer. Every other image asks at its first birth
+/// (`HotTls` on Apple aarch64, else `js_pheap_states`) and keeps the address
+/// in an entry slot. The address is a constant of the thread, and an
+/// activation runs start to finish on one thread (`agent_ptr`, module docs):
+/// a resumed `await` or `yield` is a new activation, with a slot of its own.
+pub(crate) fn pheap_states(ctx: &mut FnCtx<'_>) -> String {
+    if agent_ptr::executable_tls(ctx.target_triple) {
+        return ctx.func.entry_tls_address("PERRY_PHEAP_STATES");
     }
     // The state is resolved on the first allocation that actually executes,
     // not in the entry block: a function whose hot path never allocates
@@ -2998,33 +3091,24 @@ pub(crate) fn load_inline_arena_state(ctx: &mut FnCtx<'_>) -> String {
 
     ctx.current_block = init_idx;
     let (fresh, init_pred) = if hot_tls::inline_hot_tls_enabled(ctx) {
-        // Apple aarch64: the runtime accessor is one hot-cache lookup, a
-        // field load and a lazy-init test — do those here and keep the call
-        // for the misses (no key, unpublished cache, uninitialised state).
+        // Apple aarch64: the accessor is one hot-cache lookup and a field load.
+        // Do those here and keep the call for the misses (no key, cache not
+        // published). A published cache has every field.
         let lookup = hot_tls::emit_hot_tls_lookup(ctx, "arena_state");
-        let ready_idx = ctx.new_block("arena_state.hot_tls.ready");
         let resolved_idx = ctx.new_block("arena_state.hot_tls.resolved");
-        let ready_label = ctx.block_label(ready_idx);
         let resolved_label = ctx.block_label(resolved_idx);
-        let slow_label = ctx.block_label(lookup.slow_idx);
-        let state_ptr =
-            hot_tls::hot_tls_field(ctx, &lookup.hot, hot_tls::HOT_TLS_INLINE_STATE_OFFSET);
-        let state = {
-            let blk = ctx.block();
-            let state = blk.load(PTR, &state_ptr);
-            let data = blk.load(PTR, &state);
-            let data_initialised = blk.icmp_ne(PTR, &data, "null");
-            let initialised = data_initialised;
-            blk.cond_br(&initialised, &ready_label, &slow_label);
-            state
-        };
-        ctx.current_block = ready_idx;
+        let field = hot_tls::hot_tls_field(
+            ctx,
+            &lookup.hot,
+            &crate::runtime_abi::HOT_TLS_PHEAP_STATES_OFFSET.to_string(),
+        );
+        let state = ctx.block().load(PTR, &field);
         ctx.block().store(PTR, &state, &arena_state_slot);
         let ready_pred = ctx.block().label.clone();
         ctx.block().br(&resolved_label);
 
         ctx.current_block = lookup.slow_idx;
-        let called = ctx.block().call(PTR, "js_inline_arena_state", &[]);
+        let called = ctx.block().call(PTR, "js_pheap_states", &[]);
         ctx.block().store(PTR, &called, &arena_state_slot);
         let slow_pred = ctx.block().label.clone();
         ctx.block().br(&resolved_label);
@@ -3035,7 +3119,7 @@ pub(crate) fn load_inline_arena_state(ctx: &mut FnCtx<'_>) -> String {
             .phi(PTR, &[(&state, &ready_pred), (&called, &slow_pred)]);
         (resolved, ctx.block().label.clone())
     } else {
-        let fresh = ctx.block().call(PTR, "js_inline_arena_state", &[]);
+        let fresh = ctx.block().call(PTR, "js_pheap_states", &[]);
         ctx.block().store(PTR, &fresh, &arena_state_slot);
         (fresh, ctx.block().label.clone())
     };
@@ -3147,7 +3231,7 @@ impl<'a> FnCtx<'a> {
     ///
     /// This escape hatch is for sites whose independent representation proof
     /// or runtime guard validates the current value. Every production call is
-    /// inventoried by `scripts/local_binding_type_audit.py`; adding one without
+    /// inventoried by `scripts/check/local_binding_type_audit.py`; adding one without
     /// an allowlist rationale fails CI.
     pub(crate) fn local_type_hint(&self, id: &u32) -> Option<&HirType> {
         self.local_types.get(id)
@@ -3163,7 +3247,7 @@ impl<'a> FnCtx<'a> {
     /// would silently DROP the entry on restore instead of restoring it — a
     /// narrowing that outlives its branch, which is the wrong-code shape this
     /// module exists to prevent. Inventoried by
-    /// `scripts/local_binding_type_audit.py` like the other two accessors.
+    /// `scripts/check/local_binding_type_audit.py` like the other two accessors.
     ///
     /// A `var` whose proofs end with a statement list has none to restore: the
     /// code in between may have ended it.
@@ -3507,13 +3591,9 @@ impl<'a> FnCtx<'a> {
             .expect("valid block index")
     }
 
-    fn typed_feedback_site_id(&self, local_site_id: u32) -> u64 {
-        let mut h = 0x811c9dc5u32;
-        for b in self.strings.module_prefix().bytes() {
-            h ^= b as u32;
-            h = h.wrapping_mul(0x0100_0193);
-        }
-        (((h & 0x7fff_ffff) as u64) << 32) | local_site_id as u64
+    /// The feedback key of `site` of this function (`site_operand`).
+    fn typed_feedback_site_id(&self, site: u32) -> u64 {
+        inline_cache_global::site_operand(self.strings.module_prefix(), &self.func.name, site)
     }
 
     pub fn current_block_label(&self) -> String {
@@ -3541,7 +3621,7 @@ mod array_push_own;
 mod arrays_finds;
 pub(crate) mod bigint64;
 mod bigint_set;
-mod binary;
+pub(crate) mod binary;
 #[cfg(test)]
 mod boolean_number_tests;
 pub(crate) mod call_spread;
@@ -3553,11 +3633,10 @@ pub(crate) mod class_first_evaluation;
 mod closure;
 #[cfg(test)]
 mod sort_numeric_codegen_tests;
-pub(crate) use closure::{plain_async_step_release_ids, push_capture_word};
+pub(crate) use closure::{is_plain_async_step, push_capture_word};
 mod compare;
-pub(crate) use compare::ordinary_object_allocation;
 pub(crate) mod region_guard;
-pub(crate) use compare::lower_string_literal_strict_eq;
+pub(crate) use compare::{lower_string_literal_strict_eq, ordinary_object_allocation};
 #[cfg(test)]
 mod compare_tests;
 mod conditional;
@@ -3569,12 +3648,15 @@ mod fs_await;
 #[cfg(test)]
 mod hit_path_tests;
 pub(crate) mod index_get;
-pub(crate) use index_get::guarded_array::emit_spread_stack_admission;
+pub(crate) use index_get::guarded_array::{
+    emit_dense_prefix_elements, emit_spread_stack_admission,
+};
 mod await_site;
 pub(crate) mod booleans;
 #[cfg(test)]
 mod const_read_binding_tests;
 pub(crate) mod exact_local;
+pub(crate) mod fixed_owner;
 pub(crate) mod heal_holder;
 pub(crate) mod held_extent;
 pub(crate) mod held_len;
@@ -3597,6 +3679,8 @@ pub(crate) mod masked_window;
 #[cfg(test)]
 mod null_default_numeric_add_tests;
 pub(crate) mod number_shadow;
+#[cfg(test)]
+mod packed_loop_sum_tests;
 pub(crate) mod string_length;
 pub(crate) mod string_window;
 pub(crate) mod suffix_cursor;
@@ -3615,6 +3699,7 @@ mod ptr_numarray_access;
 pub(crate) mod ta_element_read;
 pub(crate) mod ta_hold;
 mod ta_param_f64_read;
+pub(crate) mod ta_resolve;
 mod toint32;
 #[cfg(test)]
 mod toint32_tests;
@@ -3627,20 +3712,23 @@ mod unary_bigint_tests;
 mod unary_bitnot_tests;
 pub(crate) use index_get::{
     affine_counter_occurrences, affine_index_fits_i64, emit_affine_index_i64_with,
-    lower_record_index, lower_record_next, numeric_index_has_integer_array_index_proof,
-    packed_f64_loop_index_parts,
+    lower_live_element, lower_live_index, lower_record_index, lower_record_next,
+    numeric_index_has_integer_array_index_proof, packed_f64_loop_index_parts,
 };
 pub(crate) use masked_window::masked_window_fact_for_index;
+pub(crate) mod builtin_write_guard;
 /// Rooting coverage for the computed-store arms the TS corpora cannot reach
 /// (#7637, #7638, #7639) — see the module header for why they cannot.
 #[cfg(test)]
 mod computed_store_rooting_tests;
 mod index_set;
 mod index_set_guarded;
+mod index_set_head;
 mod index_set_packed_loop;
 mod index_set_rep;
 mod index_set_typed_array;
 mod instance_misc1;
+pub(crate) mod member_base;
 mod member_update;
 pub(crate) mod proto_key_guard;
 mod typed_array_rmw;
@@ -3653,13 +3741,13 @@ pub(crate) mod element_shape_reads;
 mod generator_control_slots;
 pub(crate) mod ic_fast_split;
 mod js_runtime;
-mod literals_vars;
+pub(crate) mod literals_vars;
 pub(crate) mod private_resume_frame;
 pub(crate) mod resume_locals;
 pub(crate) use literals_vars::{
     bind_local, bind_lowered_value_to_local, demote_extracted_string_binding,
     note_born_local_write, operand_keeps_string, receiver_free_string_method,
-    string_read_marks_held, with_non_escaping_read,
+    string_read_marks_held, with_character_read, with_non_escaping_import, with_non_escaping_read,
 };
 pub(crate) mod logical_collections;
 mod math_simple;
@@ -3673,17 +3761,18 @@ mod number_to_string_inline_tests;
 mod objects_arrays_lit;
 pub(crate) mod os_uri_dates;
 pub(crate) mod private_field_site;
+mod private_getter;
 pub(crate) mod property_get;
 pub(crate) mod property_set;
 pub(crate) mod short_string;
 pub(crate) use named_accessor::contained_number_get;
 pub(crate) mod checked_super;
+pub(crate) mod instance_capture;
 pub(crate) mod proxy_reflect;
 pub(crate) mod put_value_store_ic;
 pub(crate) mod receiver_range;
 mod static_field_meta;
 pub(crate) mod static_method;
-pub(crate) mod store_census;
 mod string_regex_proc;
 pub(crate) mod super_constructor;
 pub(crate) mod super_method;
@@ -3693,268 +3782,6 @@ pub(crate) mod this_super_call;
 pub(crate) use perry_hir::is_other_builtin_constructor_name;
 mod unary;
 mod url_main;
-
-fn collection_fact(
-    receiver_kind: &str,
-    fact_suffix: &str,
-    state: &str,
-) -> crate::native_value::NativeFactUse {
-    crate::native_value::NativeFactUse {
-        fact_id: format!("{receiver_kind}.{fact_suffix}"),
-        kind: "type_fact".to_string(),
-        local_id: None,
-        state: state.to_string(),
-        detail: fact_suffix.to_string(),
-        reason: None,
-    }
-}
-
-pub(crate) fn record_collection_string_key_selected(
-    ctx: &mut FnCtx<'_>,
-    expr_kind: &'static str,
-    consumer: &'static str,
-    key_handle: &str,
-    receiver_kind: &'static str,
-    helper: &'static str,
-) {
-    let lowered = LoweredValue::string_ref(key_handle);
-    ctx.record_lowered_value_with_access_mode_and_facts(
-        expr_kind,
-        None,
-        consumer,
-        &lowered,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        vec![collection_fact(
-            receiver_kind,
-            "string_key_helper",
-            "consumed",
-        )],
-        Vec::new(),
-        false,
-        false,
-        vec![
-            format!("selected_helper={helper}"),
-            "key_rep=string_ref".to_string(),
-            "boxed_key_avoided=true".to_string(),
-        ],
-    );
-}
-
-pub(crate) fn record_collection_string_key_value_selected(
-    ctx: &mut FnCtx<'_>,
-    expr_kind: &'static str,
-    consumer: &'static str,
-    lowered_value: &LoweredValue,
-    receiver_kind: &'static str,
-    value_fact_suffix: &'static str,
-    helper: &'static str,
-) {
-    ctx.record_lowered_value_with_access_mode_and_facts(
-        expr_kind,
-        None,
-        consumer,
-        lowered_value,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        vec![
-            collection_fact(receiver_kind, "string_key_helper", "consumed"),
-            collection_fact(receiver_kind, value_fact_suffix, "consumed"),
-        ],
-        Vec::new(),
-        false,
-        false,
-        vec![
-            format!("selected_helper={helper}"),
-            "key_rep=string_ref".to_string(),
-            format!("value_rep={}", lowered_value.rep.name()),
-            "boxed_key_avoided=true".to_string(),
-            "boxed_value_avoided_until_map_slot=true".to_string(),
-        ],
-    );
-}
-
-pub(crate) fn record_collection_string_key_fallback(
-    ctx: &mut FnCtx<'_>,
-    expr_kind: &'static str,
-    consumer: &'static str,
-    key_box: &str,
-    receiver_kind: &'static str,
-    helper: &'static str,
-    reason: &'static str,
-) {
-    let lowered = LoweredValue::js_value(key_box);
-    ctx.record_lowered_value_with_access_mode_and_facts(
-        expr_kind,
-        None,
-        consumer,
-        &lowered,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        Vec::new(),
-        vec![collection_fact(
-            receiver_kind,
-            "string_key_helper",
-            "rejected",
-        )],
-        false,
-        false,
-        vec![
-            format!("generic_helper={helper}"),
-            format!("typed_collection_rejected={reason}"),
-            "key_rep=js_value".to_string(),
-        ],
-    );
-}
-
-pub(crate) fn record_collection_number_key_selected(
-    ctx: &mut FnCtx<'_>,
-    expr_kind: &'static str,
-    consumer: &'static str,
-    key_raw: &str,
-    receiver_kind: &'static str,
-    fact_suffix: &'static str,
-    helper: &'static str,
-    key_label: &'static str,
-) {
-    let lowered = LoweredValue::f64(key_raw.to_string());
-    ctx.record_lowered_value_with_access_mode_and_facts(
-        expr_kind,
-        None,
-        consumer,
-        &lowered,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        vec![collection_fact(receiver_kind, fact_suffix, "consumed")],
-        Vec::new(),
-        false,
-        false,
-        vec![
-            format!("selected_helper={helper}"),
-            format!("{key_label}_rep=raw_f64"),
-            format!("{key_label}_guard=js_typed_f64_arg_guard"),
-            "generic_helper_avoided=true".to_string(),
-        ],
-    );
-}
-
-pub(crate) fn record_collection_number_key_fallback(
-    ctx: &mut FnCtx<'_>,
-    expr_kind: &'static str,
-    consumer: &'static str,
-    key_box: &str,
-    receiver_kind: &'static str,
-    fact_suffix: &'static str,
-    helper: &'static str,
-    reason: &'static str,
-    key_label: &'static str,
-) {
-    let lowered = LoweredValue::js_value(key_box);
-    ctx.record_lowered_value_with_access_mode_and_facts(
-        expr_kind,
-        None,
-        consumer,
-        &lowered,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        Vec::new(),
-        vec![collection_fact(receiver_kind, fact_suffix, "rejected")],
-        false,
-        false,
-        vec![
-            format!("generic_helper={helper}"),
-            format!("typed_collection_rejected={reason}"),
-            format!("{key_label}_rep=js_value"),
-        ],
-    );
-}
-
-pub(crate) fn record_collection_typed_value_selected(
-    ctx: &mut FnCtx<'_>,
-    expr_kind: &'static str,
-    consumer: &'static str,
-    lowered_value: &LoweredValue,
-    receiver_kind: &'static str,
-    fact_suffix: &'static str,
-    helper: &'static str,
-    slot_boundary: &'static str,
-) {
-    ctx.record_lowered_value_with_access_mode_and_facts(
-        expr_kind,
-        None,
-        consumer,
-        lowered_value,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        vec![collection_fact(receiver_kind, fact_suffix, "consumed")],
-        Vec::new(),
-        false,
-        false,
-        vec![
-            format!("selected_helper={helper}"),
-            format!("value_rep={}", lowered_value.rep.name()),
-            format!("boxed_value_avoided_until_{slot_boundary}=true"),
-        ],
-    );
-}
-
-pub(crate) fn record_collection_typed_value_fallback(
-    ctx: &mut FnCtx<'_>,
-    expr_kind: &'static str,
-    consumer: &'static str,
-    value_box: &str,
-    receiver_kind: &'static str,
-    fact_suffix: &'static str,
-    helper: &'static str,
-    reason: &'static str,
-) {
-    let lowered = LoweredValue::js_value(value_box);
-    ctx.record_lowered_value_with_access_mode_and_facts(
-        expr_kind,
-        None,
-        consumer,
-        &lowered,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        Vec::new(),
-        vec![collection_fact(receiver_kind, fact_suffix, "rejected")],
-        false,
-        false,
-        vec![
-            format!("generic_helper={helper}"),
-            format!("typed_collection_rejected={reason}"),
-            "value_rep=js_value".to_string(),
-        ],
-    );
-}
 
 fn is_plain_f64_local(ctx: &FnCtx<'_>, id: u32) -> bool {
     !ctx.closure_captures.contains_key(&id)
@@ -4025,15 +3852,17 @@ pub(crate) fn try_lower_proven_boolean_to_number(
         local_id,
         "ordinary_expr_value.boolean_to_number_f64",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        vec![
-            "proof=native_i1".to_string(),
-            "conversion=uitofp".to_string(),
-        ],
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![
+                "proof=native_i1".to_string(),
+                "conversion=uitofp".to_string(),
+            ],
+        },
     );
     Ok(Some(value))
 }
@@ -4222,12 +4051,14 @@ fn lower_async_i32_control_const_compare(
         Some(id),
         "compiler_private_async_control.i32_compare",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        vec![format!("constant={constant}")],
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![format!("constant={constant}")],
+        },
     );
     Ok(Some(lowered))
 }
@@ -4344,39 +4175,43 @@ fn finish_numeric_binary(
         None,
         "ordinary_expr_value.numeric_binary_f64",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        vec![format!("op={op:?}")],
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![format!("op={op:?}")],
+        },
     );
     Ok(lowered)
 }
 
 fn lower_numeric_operand_value(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<LoweredValue>> {
-    if let Expr::LocalGet(id) = expr {
-        if let Some(slot) = ctx.i32_counter_slots.get(id).cloned() {
-            let value = ctx.block().load(I32, &slot);
-            let lowered = if ctx.unsigned_i32_locals.contains(id) {
-                LoweredValue::u32(value)
-            } else {
-                LoweredValue::i32(value)
-            };
-            ctx.record_lowered_value(
-                "LocalGet",
-                Some(*id),
-                "ordinary_expr_value.local_i32_operand",
-                &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                Vec::new(),
-            );
-            return Ok(Some(lowered));
-        }
+    if let Expr::LocalGet(id) = expr
+        && let Some(slot) = ctx.i32_counter_slots.get(id).cloned()
+    {
+        let value = ctx.block().load(I32, &slot);
+        let lowered = if ctx.unsigned_i32_locals.contains(id) {
+            LoweredValue::u32(value)
+        } else {
+            LoweredValue::i32(value)
+        };
+        ctx.record_lowered_value(
+            "LocalGet",
+            Some(*id),
+            "ordinary_expr_value.local_i32_operand",
+            &lowered,
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: Vec::new(),
+            },
+        );
+        return Ok(Some(lowered));
     }
     if let Some(lowered) = crate::try_lower!(ctx, lower_packed_u32_loop_index_get(ctx, expr))? {
         return Ok(Some(lowered));
@@ -4560,6 +4395,25 @@ fn lower_bitwise_operand_i32_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<O
         return Ok(Some(value));
     }
 
+    // An element that the guard of its loop proved a u32 has its 32 bits from
+    // one conversion, without the range test of a general ToInt32. (One proven
+    // an i32 was taken above.)
+    if let Some(lowered) = lower_packed_u32_loop_index_get(ctx, expr)? {
+        return Ok(Some(lowered.value));
+    }
+
+    // The guard of a packed loop copy proved the element a Number: ToInt32 of
+    // it needs neither a test nor the dynamic operator, whose Number result
+    // would take the running value of `s ^= a[i]` through a double.
+    // An element proven a uint32 is its lane.
+    if crate::stmt::stable_packed_loop::has_numeric_index_fact(ctx, expr) {
+        if let Some(lane) = lower_packed_u32_loop_index_get(ctx, expr)? {
+            return Ok(Some(lane.value));
+        }
+        let value = lower_expr(ctx, expr)?;
+        return Ok(Some(ctx.toint32_wrap(&value)));
+    }
+
     let lowered = match crate::try_lower!(ctx, lower_numeric_operand_value(ctx, expr))? {
         Some(lowered) => lowered,
         // Mutable numeric accumulators do not have a stable plain-f64 slot
@@ -4582,26 +4436,11 @@ fn lower_bitwise_operand_i32_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<O
     };
     let value = match lowered.rep {
         NativeRep::I32 | NativeRep::U32 | NativeRep::BufferLen => lowered.value,
-        NativeRep::I8 => {
-            let raw = lowered.value;
-            ctx.block().sext(I8, &raw, I32)
-        }
-        NativeRep::I16 => {
-            let raw = lowered.value;
-            ctx.block().sext(I16, &raw, I32)
-        }
-        NativeRep::U8 => {
-            let raw = lowered.value;
-            ctx.block().zext(I8, &raw, I32)
-        }
-        NativeRep::U16 => {
-            let raw = lowered.value;
-            ctx.block().zext(I16, &raw, I32)
-        }
-        NativeRep::I1 => {
-            let raw = lowered.value;
-            ctx.block().zext(I1, &raw, I32)
-        }
+        NativeRep::I8 => ctx.block().sext(I8, &lowered.value, I32),
+        NativeRep::I16 => ctx.block().sext(I16, &lowered.value, I32),
+        NativeRep::U8 => ctx.block().zext(I8, &lowered.value, I32),
+        NativeRep::U16 => ctx.block().zext(I16, &lowered.value, I32),
+        NativeRep::I1 => ctx.block().zext(I1, &lowered.value, I32),
         NativeRep::F64 => {
             if is_known_i32_range(ctx, expr) {
                 ctx.block().toint32_fast(&lowered.value)
@@ -4613,7 +4452,14 @@ fn lower_bitwise_operand_i32_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<O
             let widened = ctx.block().fpext(F32, &lowered.value, DOUBLE);
             ctx.toint32_wrap(&widened)
         }
-        _ => return Ok(None),
+        // The operand is emitted: answering `None` here would evaluate it again.
+        _ => {
+            let boxed = materialize_js_value(ctx, lowered, MaterializationReason::RuntimeApi);
+            let number = ctx
+                .block()
+                .call(DOUBLE, "js_number_coerce", &[(DOUBLE, &boxed)]);
+            ctx.toint32_wrap(&number)
+        }
     };
     Ok(Some(value))
 }
@@ -4672,12 +4518,14 @@ fn finish_bitwise_binary(
             None,
             "ordinary_expr_value.bitwise_i32_left_value_right",
             &lowered,
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec![format!("op={op:?}")],
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![format!("op={op:?}")],
+            },
         );
         return Ok(lowered);
     };
@@ -4716,12 +4564,14 @@ fn finish_bitwise_binary(
             "ordinary_expr_value.bitwise_i32"
         },
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        vec![format!("op={op:?}")],
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![format!("op={op:?}")],
+        },
     );
     Ok(lowered)
 }
@@ -4744,12 +4594,14 @@ fn compare_emitted_operands(
         None,
         "ordinary_expr_value.compare_emitted_operands",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        vec![format!("op={op:?}")],
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![format!("op={op:?}")],
+        },
     );
     lowered
 }
@@ -4803,12 +4655,14 @@ fn lower_compare_value(
             None,
             "ordinary_expr_value.typed_element_relational_i1",
             &lowered,
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec![format!("op={op:?}")],
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![format!("op={op:?}")],
+            },
         );
         return Ok(Some(lowered));
     }
@@ -4822,12 +4676,14 @@ fn lower_compare_value(
             None,
             "ordinary_expr_value.int_product_i1",
             &lowered,
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec![format!("op={op:?}")],
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![format!("op={op:?}")],
+            },
         );
         return Ok(Some(lowered));
     }
@@ -4876,15 +4732,17 @@ fn lower_compare_value(
             None,
             "ordinary_expr_value.boolean_numeric_compare_i1",
             &lowered,
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec![
-                format!("op={op:?}"),
-                "proof=native_i1_and_canonical_f64".to_string(),
-            ],
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![
+                    format!("op={op:?}"),
+                    "proof=native_i1_and_canonical_f64".to_string(),
+                ],
+            },
         );
         return Ok(Some(lowered));
     }
@@ -4931,12 +4789,14 @@ fn finish_boolean_compare(
             None,
             "ordinary_expr_value.boolean_compare_i1",
             &lowered,
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec![format!("op={op:?}")],
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![format!("op={op:?}")],
+            },
         );
         return Ok(lowered);
     }
@@ -4976,12 +4836,14 @@ fn finish_numeric_compare(
         None,
         "ordinary_expr_value.numeric_compare_i1",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        vec![format!("op={op:?}")],
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![format!("op={op:?}")],
+        },
     );
     Ok(lowered)
 }
@@ -5008,12 +4870,14 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
                 None,
                 "ordinary_expr_value.boolean_literal_i1",
                 &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                Vec::new(),
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: Vec::new(),
+                },
             );
             Ok(Some(lowered))
         }
@@ -5024,12 +4888,14 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
                 None,
                 "ordinary_expr_value.numeric_literal_f64",
                 &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                Vec::new(),
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: Vec::new(),
+                },
             );
             Ok(Some(lowered))
         }
@@ -5040,12 +4906,14 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
                 None,
                 "ordinary_expr_value.numeric_literal_f64",
                 &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                Vec::new(),
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: Vec::new(),
+                },
             );
             Ok(Some(lowered))
         }
@@ -5057,16 +4925,18 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
                     None,
                     "ordinary_expr_value.small_bigint_literal_rejected",
                     &lowered,
-                    None,
-                    None,
-                    Some(BufferAccessMode::DynamicFallback),
-                    Some(MaterializationReason::RuntimeApi),
-                    false,
-                    false,
-                    vec![
-                        "small_bigint_rejected=literal_outside_i128_or_invalid".to_string(),
-                        "fallback=js_bigint_from_string".to_string(),
-                    ],
+                    AccessRecord {
+                        bounds_state: None,
+                        alias_state: None,
+                        access_mode: Some(BufferAccessMode::DynamicFallback),
+                        materialization_reason: Some(MaterializationReason::RuntimeApi),
+                        emitted_inbounds: false,
+                        emitted_noalias: false,
+                        notes: vec![
+                            "small_bigint_rejected=literal_outside_i128_or_invalid".to_string(),
+                            "fallback=js_bigint_from_string".to_string(),
+                        ],
+                    },
                 );
                 return Ok(None);
             };
@@ -5076,15 +4946,17 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
                 None,
                 "ordinary_expr_value.small_bigint_literal_i128",
                 &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                vec![
-                    "proof=bigint_literal_fits_i128".to_string(),
-                    "public_semantics=materialize_bigint_object_before_js_boundary".to_string(),
-                ],
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: vec![
+                        "proof=bigint_literal_fits_i128".to_string(),
+                        "public_semantics=materialize_bigint_object_before_js_boundary".to_string(),
+                    ],
+                },
             );
             Ok(Some(lowered))
         }
@@ -5120,12 +4992,14 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
                 Some(*id),
                 "compiler_private_async_control.local_i32",
                 &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                Vec::new(),
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: Vec::new(),
+                },
             );
             Ok(Some(lowered))
         }
@@ -5140,12 +5014,14 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
                 Some(*id),
                 "compiler_private_async_control.local_i1",
                 &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                Vec::new(),
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: Vec::new(),
+                },
             );
             Ok(Some(lowered))
         }
@@ -5162,12 +5038,14 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
                 Some(*id),
                 "ordinary_expr_value.local_i1",
                 &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                Vec::new(),
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: Vec::new(),
+                },
             );
             Ok(Some(lowered))
         }
@@ -5182,12 +5060,14 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
                 Some(*id),
                 "stable_packed_u32_view_derived_local",
                 &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                Vec::new(),
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: Vec::new(),
+                },
             );
             Ok(Some(lowered))
         }
@@ -5204,12 +5084,14 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
                 Some(*id),
                 "ordinary_expr_value.local_f64",
                 &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                Vec::new(),
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: Vec::new(),
+                },
             );
             Ok(Some(lowered))
         }
@@ -5229,12 +5111,14 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
                 Some(*id),
                 "compiler_private_async_control.local_set_i32",
                 &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                Vec::new(),
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: Vec::new(),
+                },
             );
             Ok(Some(lowered))
         }
@@ -5253,12 +5137,14 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
                 Some(*id),
                 "compiler_private_async_control.local_set_i1",
                 &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                Vec::new(),
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: Vec::new(),
+                },
             );
             Ok(Some(lowered))
         }
@@ -5269,10 +5155,13 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
                 ctx.i1_local_slots.remove(id);
                 return Ok(None);
             };
-            if !matches!(lowered.rep, NativeRep::I1) {
-                ctx.i1_local_slots.remove(id);
-                return Ok(None);
-            }
+            // The value is emitted: answering `None` here would evaluate it again.
+            let lowered = if matches!(lowered.rep, NativeRep::I1) {
+                lowered
+            } else {
+                let boxed = materialize_js_value(ctx, lowered, MaterializationReason::RuntimeApi);
+                LoweredValue::i1(crate::lower_conditional::lower_truthy(ctx, &boxed, value))
+            };
             let i1_slot = ctx
                 .i1_local_slots
                 .get(id)
@@ -5290,12 +5179,14 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
                 Some(*id),
                 "ordinary_expr_value.local_set_i1",
                 &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                Vec::new(),
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: Vec::new(),
+                },
             );
             Ok(Some(lowered))
         }
@@ -5306,7 +5197,12 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
                 return Ok(None);
             };
             let Some(stored_value) = native_number_to_f64(ctx, &lowered) else {
-                return Ok(None);
+                // The value is emitted, and is no native number: it is stored
+                // as the JS value it is. Answering `None` here would evaluate
+                // it again.
+                let boxed = materialize_js_value(ctx, lowered, MaterializationReason::RuntimeApi);
+                literals_vars::bind_lowered_value_to_local(ctx, *id, &boxed, value)?;
+                return Ok(Some(LoweredValue::js_value(boxed)));
             };
             let slot = ctx
                 .locals
@@ -5326,12 +5222,14 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
                     "ordinary_expr_value.local_set_numeric_native"
                 },
                 &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                Vec::new(),
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: Vec::new(),
+                },
             );
             Ok(Some(lowered))
         }
@@ -5346,8 +5244,7 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
             if let Some((_, then_l, else_l)) = ctx
                 .branch_test
                 .take_if(|(at, _, _)| *at == expr as *const Expr as usize)
-            {
-                if typed_element::try_branch_int_compare(
+                && typed_element::try_branch_int_compare(
                     ctx,
                     *op,
                     left,
@@ -5355,22 +5252,19 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
                     |ctx| compare::lower_unfused(ctx, expr),
                     &then_l,
                     &else_l,
-                )? {
-                    // The block is terminated; the `if` emits no branch.
-                    return Ok(Some(LoweredValue::i1("false".to_string())));
-                }
+                )?
+            {
+                // The block is terminated; the `if` emits no branch.
+                return Ok(Some(LoweredValue::i1("false".to_string())));
             }
             if let Some(bit) = typed_element::try_lower_int_compare(ctx, *op, left, right, |ctx| {
                 compare::lower_unfused(ctx, expr)
             })? {
                 return Ok(Some(LoweredValue::i1(bit)));
             }
-            match literals_vars::compare_operand_read(ctx, left, right) {
-                Some(id) => literals_vars::with_non_escaping_read(ctx, id, |ctx| {
-                    lower_compare_value(ctx, *op, left, right)
-                }),
-                None => lower_compare_value(ctx, *op, left, right),
-            }
+            literals_vars::with_compare_operand_read(ctx, left, right, |ctx| {
+                lower_compare_value(ctx, *op, left, right)
+            })
         }
         Expr::Unary {
             op: UnaryOp::Not,
@@ -5379,21 +5273,28 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
             let Some(lowered_operand) = lower_expr_value(ctx, operand)? else {
                 return Ok(None);
             };
-            if !matches!(lowered_operand.rep, NativeRep::I1) {
-                return Ok(None);
-            }
-            let lowered = LoweredValue::i1(ctx.block().xor(I1, &lowered_operand.value, "true"));
+            // The operand is emitted: answering `None` here would evaluate it again.
+            let truthy = if matches!(lowered_operand.rep, NativeRep::I1) {
+                lowered_operand.value
+            } else {
+                let boxed =
+                    materialize_js_value(ctx, lowered_operand, MaterializationReason::RuntimeApi);
+                crate::lower_conditional::lower_truthy(ctx, &boxed, operand)
+            };
+            let lowered = LoweredValue::i1(ctx.block().xor(I1, &truthy, "true"));
             ctx.record_lowered_value(
                 "Unary",
                 None,
                 "ordinary_expr_value.boolean_not_i1",
                 &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                Vec::new(),
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: Vec::new(),
+                },
             );
             Ok(Some(lowered))
         }
@@ -5402,6 +5303,7 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
             operand,
         } => unary::lower_bitnot_value(ctx, operand),
         Expr::BooleanCoerce(operand) if matches!(operand.as_ref(), Expr::IterResultGetValue) => {
+            step_cells::publish(ctx);
             let value_i32 = ctx.block().call(I32, "js_iter_result_get_value_i1", &[]);
             let value = ctx.block().icmp_ne(I32, &value_i32, "0");
             let lowered = LoweredValue::i1(value);
@@ -5410,12 +5312,14 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
                 None,
                 "compiler_private_async_iter_result_get_i1",
                 &lowered,
-                None,
-                None,
-                None,
-                false,
-                false,
-                vec!["slot_kind=raw_i1_or_truthy_jsvalue".to_string()],
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: vec!["slot_kind=raw_i1_or_truthy_jsvalue".to_string()],
+                },
             );
             Ok(Some(lowered))
         }
@@ -5423,32 +5327,46 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
             let Some(lowered_operand) = lower_expr_value(ctx, operand)? else {
                 return Ok(None);
             };
-            if matches!(lowered_operand.rep, NativeRep::I1) {
-                ctx.record_lowered_value(
-                    "BooleanCoerce",
-                    None,
+            // The operand is emitted: answering `None` here would evaluate it again.
+            let (lowered, note) = if matches!(lowered_operand.rep, NativeRep::I1) {
+                (
+                    lowered_operand,
                     "ordinary_expr_value.boolean_coerce_i1_identity",
-                    &lowered_operand,
-                    None,
-                    None,
-                    None,
-                    false,
-                    false,
-                    Vec::new(),
-                );
-                return Ok(Some(lowered_operand));
-            }
-            Ok(None)
+                )
+            } else {
+                let boxed =
+                    materialize_js_value(ctx, lowered_operand, MaterializationReason::RuntimeApi);
+                let truthy = crate::lower_conditional::lower_truthy(ctx, &boxed, operand);
+                (
+                    LoweredValue::i1(truthy),
+                    "ordinary_expr_value.boolean_coerce_i1",
+                )
+            };
+            ctx.record_lowered_value(
+                "BooleanCoerce",
+                None,
+                note,
+                &lowered,
+                ValueRecord {
+                    bounds_state: None,
+                    alias_state: None,
+                    materialization_reason: None,
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: Vec::new(),
+                },
+            );
+            Ok(Some(lowered))
         }
         Expr::Binary {
             op, left, right, ..
         } => {
             // INTSUM1 R-EXACT-SUM: an exact integer chain past int32 is an
             // i64 sum, `sitofp` once (exact below 2^53).
-            if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
-                if let Some(d) = i32_fast_path::exact::try_lower_double(ctx, expr)? {
-                    return Ok(Some(LoweredValue::f64(d)));
-                }
+            if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
+                && let Some(d) = i32_fast_path::exact::try_lower_double(ctx, expr)?
+            {
+                return Ok(Some(LoweredValue::f64(d)));
             }
             if let Some(lowered) = lower_bitwise_binary_value(ctx, *op, left, right)? {
                 return Ok(Some(lowered));
@@ -5457,21 +5375,6 @@ fn lower_expr_value_inner(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<Option<Low
         }
         _ => Ok(None),
     }
-}
-
-/// `PERRY_BOX_CAPTURE_ENTRY_CELLS` gate (default on): resolve a read-only
-/// boxed capture's cell pointer once at closure entry instead of calling
-/// `js_box_get_bits` per read. `=0`/`off`/`false` restores the per-read calls
-/// for A/B bisection.
-pub(crate) fn box_capture_entry_cells_enabled() -> bool {
-    use std::sync::OnceLock;
-    static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_BOX_CAPTURE_ENTRY_CELLS").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
 }
 
 #[cfg(test)]
@@ -5488,6 +5391,8 @@ mod compare_chain_tests;
 #[cfg(test)]
 mod byte_scanning_tests;
 
+#[cfg(test)]
+mod buffer_view_assignment_tests;
 #[cfg(test)]
 mod byte_prepass_tests;
 

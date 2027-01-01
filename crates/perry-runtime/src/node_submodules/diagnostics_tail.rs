@@ -4,11 +4,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::closure::{
-    js_closure_alloc, js_closure_call1, js_closure_get_capture_ptr, js_closure_set_capture_ptr,
-    ClosureHeader,
+    ClosureHeader, js_closure_alloc, js_closure_get_capture_ptr, js_closure_set_capture_ptr,
 };
-use crate::object::{js_object_alloc, ObjectHeader};
-use crate::value::{js_nanbox_get_pointer, JSValue};
+use crate::object::{ObjectHeader, js_object_alloc};
+use crate::value::{JSValue, js_nanbox_get_pointer};
 
 use super::diagnostics::*;
 
@@ -72,15 +71,22 @@ fn store_handle(store: f64) -> Option<i64> {
     None
 }
 
-fn install_dispose(obj: *mut ObjectHeader, method: f64) {
-    set_field_value(obj, "__perry_dispose__", method);
-    set_field_value(obj, "@@__perry_wk_dispose", method);
+fn install_dispose(obj: &crate::gc::RuntimeHandle<'_>, method: f64) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let method = scope.root_nanbox_f64(method);
+    for name in ["__perry_dispose__", "@@__perry_wk_dispose"] {
+        obj.with_mut_ptr(|obj| set_field_value(obj, name, method.get_nanbox_f64()));
+    }
     let dispose = crate::symbol::well_known_symbol("dispose");
     if !dispose.is_null() {
-        let obj_value = boxed_ptr(obj);
+        let obj_value = obj.with_const_ptr(boxed_ptr::<ObjectHeader>);
         let symbol_value = f64::from_bits(JSValue::pointer(dispose as *const u8).bits());
         unsafe {
-            crate::symbol::js_object_set_symbol_property(obj_value, symbol_value, method);
+            crate::symbol::js_object_set_symbol_property(
+                obj_value,
+                symbol_value,
+                method.get_nanbox_f64(),
+            );
         }
     }
 }
@@ -119,27 +125,16 @@ pub(crate) extern "C" fn diag_channel_with_store_scope(
             .map(|c| c.stores.clone())
             .unwrap_or_default()
     });
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let data = scope.root_nanbox_f64(data);
     let mut handles = Vec::new();
-    for (store, transform) in stores {
-        let context = match transform {
-            StoreTransform::Callable(t) => {
-                match catch_js(|| {
-                    js_closure_call1(closure_ptr(t), crate::closure::plain_call_receiver(), data)
-                }) {
-                    Ok(context) => context,
-                    Err(err) => {
-                        schedule_uncaught(UncaughtError::Caught(err));
-                        continue;
-                    }
-                }
-            }
-            StoreTransform::NonCallable => {
-                schedule_uncaught(UncaughtError::Core(make_transform_not_a_function_error()));
-                continue;
-            }
-            StoreTransform::None => data,
+    // The list of handles is no memory a collection reads.
+    let _held = hold_stores(&stores);
+    for (store, transform) in root_stores(&scope, stores) {
+        let Some(context) = store_context(&transform, &data) else {
+            continue;
         };
-        if let Some(handle) = store_handle(store) {
+        if let Some(handle) = store_handle(store.get_nanbox_f64()) {
             crate::async_context::push_store(handle, context);
             handles.push(handle);
         }
@@ -155,15 +150,15 @@ pub(crate) extern "C" fn diag_channel_with_store_scope(
             },
         );
     });
-    let obj = js_object_alloc(0, 3);
+    let obj = scope.root_raw_mut_ptr(js_object_alloc(0, 3));
     let dispose = js_closure_alloc(
         crate::fn_info!(diag_store_scope_dispose, 0; with_declared(0)),
         1,
     );
     crate::closure::closure_set_capture_word(dispose, 0, scope_id);
     let dispose_value = boxed_ptr(dispose);
-    install_dispose(obj, dispose_value);
-    boxed_ptr(obj)
+    install_dispose(&obj, dispose_value);
+    obj.with_const_ptr(boxed_ptr::<ObjectHeader>)
 }
 
 fn bounded_events(id: i64) -> [i64; 2] {
@@ -176,28 +171,33 @@ fn bounded_events(id: i64) -> [i64; 2] {
 }
 
 fn bounded_active(events: [i64; 2]) -> bool {
-    DIAG_CHANNELS.with(|channels| {
-        let channels = channels.borrow();
-        events.iter().copied().any(|id| {
-            channels.get(&id).is_some_and(|channel| {
-                get_field_value(channel.obj, "hasSubscribers").to_bits() == TAG_TRUE
-                    || !channel.subscribers.is_empty()
-                    || !channel.stores.is_empty()
+    // The field read allocates its key: no borrow of the map is held there.
+    events.iter().copied().any(|id| {
+        let channel = DIAG_CHANNELS.with(|channels| {
+            channels.borrow().get(&id).map(|channel| {
+                let used = !channel.subscribers.is_empty() || !channel.stores.is_empty();
+                (channel.obj, used)
             })
+        });
+        channel.is_some_and(|(obj, used)| {
+            used || get_field_value(obj, "hasSubscribers").to_bits() == TAG_TRUE
         })
     })
 }
 
 pub(crate) fn update_all_bounded_active() {
-    DIAG_BOUNDED_CHANNELS.with(|bounded| {
-        for state in bounded.borrow_mut().values_mut() {
-            set_field_value(
-                state.obj,
-                "hasSubscribers",
-                bool_value(bounded_active(state.events)),
-            );
-        }
+    // No borrow of the map is held at a read or a store (see
+    // `update_channel_active`).
+    let channels: Vec<_> = DIAG_BOUNDED_CHANNELS.with(|bounded| {
+        bounded
+            .borrow()
+            .values()
+            .map(|state| (state.obj, state.events))
+            .collect()
     });
+    for (obj, events) in channels {
+        set_field_value(obj, "hasSubscribers", bool_value(bounded_active(events)));
+    }
 }
 
 pub(crate) extern "C" fn diag_bounded_subscribe(
@@ -255,15 +255,19 @@ pub(crate) extern "C" fn diag_bounded_run(
         crate::closure::throw_not_callable();
     }
     let events = bounded_events(method_id(closure));
-    publish_channel(events[0], context);
-    match catch_js(|| call_fn_value(fn_value, this_arg, &args)) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let traced = TracedCall::new(&scope, fn_value, context, this_arg, &args);
+    traced.publish(events[0]);
+    match catch_js(|| traced.call()) {
         Ok(result) => {
-            publish_channel(events[1], context);
-            result
+            let result = scope.root_nanbox_f64(result);
+            traced.publish(events[1]);
+            result.get_nanbox_f64()
         }
         Err(err) => {
-            publish_channel(events[1], context);
-            crate::exception::rethrow_caught(err)
+            let err = err.root(&scope);
+            traced.publish(events[1]);
+            crate::exception::rethrow_caught(err.caught())
         }
     }
 }
@@ -288,18 +292,20 @@ pub(crate) extern "C" fn diag_bounded_with_scope(
     context: f64,
 ) -> f64 {
     let events = bounded_events(method_id(closure));
-    publish_channel(events[0], context);
-    let obj = js_object_alloc(0, 3);
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let context = scope.root_nanbox_f64(context);
+    publish_channel(events[0], context.get_nanbox_f64());
+    let obj = scope.root_raw_mut_ptr(js_object_alloc(0, 3));
     let dispose = js_closure_alloc(
         crate::fn_info!(diag_bounded_scope_dispose, 0; with_declared(0)),
         3,
     );
     crate::closure::closure_set_capture_word(dispose, 0, events[1]);
-    js_closure_set_capture_ptr(dispose, 1, context.to_bits() as i64);
+    js_closure_set_capture_ptr(dispose, 1, context.get_nanbox_u64() as i64);
     crate::closure::closure_set_capture_word(dispose, 2, 0);
     let dispose_value = boxed_ptr(dispose);
-    install_dispose(obj, dispose_value);
-    boxed_ptr(obj)
+    install_dispose(&obj, dispose_value);
+    obj.with_const_ptr(boxed_ptr::<ObjectHeader>)
 }
 
 fn bounded_run_method_closure(id: i64) -> f64 {

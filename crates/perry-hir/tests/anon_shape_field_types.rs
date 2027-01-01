@@ -20,13 +20,13 @@
 //! typed `Number` that receives a pointer relies on the raw-f64 store guard
 //! rejecting it and `layout_note_slot` downgrading the descriptor. That
 //! self-healing is real (see `gc/tests/layout_trace/declared_at_allocation.rs`
-//! and `tests/parity/language/class/test_gap_7544_anon_shape_numeric_fields.ts`), but it is a
+//! and `tests/parity/language/class/anon-shape-numeric-fields.ts`), but it is a
 //! recovery path, not a licence — a value we cannot type must still mint
 //! `Any` so the collector's view is right the first time.
 
 use perry_diagnostics::SourceCache;
 use perry_hir::types::Type;
-use perry_hir::{lower_module, Module};
+use perry_hir::{Module, lower_module};
 use perry_parser::parse_typescript_with_cache;
 
 /// Lowering is deeply recursive; the default 2 MB test thread SIGABRTs.

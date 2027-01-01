@@ -65,6 +65,41 @@ pub(crate) fn forget_class_env_owners_in_range(begin: u32, end: u32) -> usize {
     })
 }
 
+/// A perry/thread worker adopted the captures of class `cid`: they belong to an
+/// evaluation of the spawning thread, and one made here has its own.
+pub(crate) fn own_by_another_agent(cid: u32) {
+    with_env(cid, |env| env.owner = crate::codegen_abi::TAG_OTHER_AGENT);
+}
+
+/// A perry/thread worker rebuilt the evaluation `class_value` of class `cid` with
+/// its captures `caps`. The slots hold other copies of the same captures, so the
+/// class takes these: a captured object, the class itself among them, stays one
+/// object. A class evaluated more than once has refused slots, which stay.
+pub(crate) unsafe fn adopt_evaluation(cid: u32, class_value: f64, caps: f64) {
+    let refused = |bits: &u64| *bits == crate::codegen_abi::TAG_OTHER_AGENT;
+    let slots = with_env(cid, |env| env.slots.clone());
+    if slots
+        .iter()
+        .any(|slot| !slot.is_null() && refused(&(**slot).to_bits()))
+    {
+        js_class_env_evaluate(cid, class_value, caps);
+    } else {
+        with_env(cid, |env| env.owner = class_value.to_bits());
+        publish_array(cid, caps);
+    }
+    let Some(known) = super::class_capture_words(cid) else {
+        return;
+    };
+    if !known.iter().any(refused) {
+        let caps = crate::value::JSValue::from_bits(caps.to_bits());
+        let array = caps.as_pointer::<crate::array::ArrayHeader>();
+        for index in 0..crate::array::js_array_length(array) {
+            let value = crate::array::js_array_get_f64(array, index);
+            super::set_class_capture_value(cid, index as usize, value.to_bits());
+        }
+    }
+}
+
 /// GC root scan for the owner class objects.
 pub fn scan_class_env_roots_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
     CLASS_ENVS.with(|envs| {
@@ -78,13 +113,13 @@ pub fn scan_class_env_roots_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>)
 
 /// Codegen FFI (module init): the class's state global.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_class_env_register_state(cid: u32, state: *mut f64) {
+pub(crate) unsafe extern "C" fn js_class_env_register_state(cid: u32, state: *mut f64) {
     with_env(cid, |env| env.state = state);
 }
 
 /// Codegen FFI (module init): slot global `index` of the class environment.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_class_env_register_slot(cid: u32, index: u32, slot: *mut f64) {
+pub(crate) unsafe extern "C" fn js_class_env_register_slot(cid: u32, index: u32, slot: *mut f64) {
     with_env(cid, |env| {
         let index = index as usize;
         if env.slots.len() <= index {
@@ -127,7 +162,7 @@ unsafe fn publish_array(cid: u32, caps: f64) {
 /// its captures into the slots; any other one only moves the class into the
 /// multi-evaluation state (its members then resolve per receiver).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_class_env_evaluate(cid: u32, class_value: f64, caps: f64) {
+pub(crate) unsafe extern "C" fn js_class_env_evaluate(cid: u32, class_value: f64, caps: f64) {
     let owner = with_env(cid, |env| {
         if env.owner == 0 {
             env.owner = class_value.to_bits();
@@ -150,7 +185,7 @@ pub unsafe extern "C" fn js_class_env_evaluate(cid: u32, class_value: f64, caps:
 /// binding was assigned after the class evaluated). Only the owner's refresh
 /// reaches the slots.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_class_env_refresh(cid: u32, class_value: f64, caps: f64) {
+pub(crate) unsafe extern "C" fn js_class_env_refresh(cid: u32, class_value: f64, caps: f64) {
     if with_env(cid, |env| env.owner == class_value.to_bits()) {
         publish_array(cid, caps);
     }
@@ -164,7 +199,7 @@ pub unsafe extern "C" fn js_class_env_refresh(cid: u32, class_value: f64, caps: 
 /// inherited static runs in its defining evaluation; an instance answers with
 /// its recorded brand's ancestor for `cid`.
 fn member_evaluation(receiver: f64, cid: u32) -> Option<u64> {
-    let lexical = super::field_get_set::current_private_lexical_brand_value(cid);
+    let lexical = super::field_get_set::running_evaluation_value(cid, receiver);
     // A frame entered at the template's own class value names its first
     // evaluation: the owner. Only the frame says so; a static dispatch or a
     // receiver naming the template still walks to its own evaluation.
@@ -176,7 +211,7 @@ fn member_evaluation(receiver: f64, cid: u32) -> Option<u64> {
     }
     let candidates = [
         lexical,
-        super::static_private_owner_current(),
+        super::static_private_owner_for(receiver, cid),
         Some(receiver),
     ];
     for candidate in candidates.into_iter().flatten() {
@@ -193,7 +228,10 @@ fn recorded_evaluation(candidate: f64, cid: u32) -> Option<f64> {
     {
         super::capture_owner_for_template(candidate, cid)
     } else {
-        super::field_get_set::class_evaluation_of(candidate, cid)
+        super::field_get_set::class_evaluation_of(candidate, cid).or_else(|| {
+            let own = super::field_get_set::private_evaluation_brand_value(candidate)?;
+            super::capture_owner_for_template(own, cid)
+        })
     }
 }
 
@@ -215,7 +253,7 @@ pub extern "C" fn js_class_direct_method_owner(receiver: f64, cid: u32) -> f64 {
 /// Its class's heritage names the evaluation it extends — the same walk an
 /// inherited static takes — so resolve it through the instance's class ref.
 /// An instance of the guarded class itself stays unresolved (the owner).
-fn subclass_instance_evaluation(receiver: f64, cid: u32) -> Option<u64> {
+pub(super) fn subclass_instance_evaluation(receiver: f64, cid: u32) -> Option<u64> {
     let value = crate::value::JSValue::from_bits(receiver.to_bits());
     if !value.is_pointer() || super::class_registry::is_class_object_value(receiver) {
         return None;
@@ -224,7 +262,7 @@ fn subclass_instance_evaluation(receiver: f64, cid: u32) -> Option<u64> {
     if object.is_null() || !crate::value::addr_class::is_plausible_heap_addr(object as usize) {
         return None;
     }
-    let own_cid = super::js_object_get_class_id(object);
+    let own_cid = crate::object::object_member_class_id(object);
     if own_cid == 0 || own_cid == cid {
         return None;
     }
@@ -236,7 +274,9 @@ fn subclass_instance_evaluation(receiver: f64, cid: u32) -> Option<u64> {
 /// The capture array of a non-owner evaluation, or `None` for the owner.
 fn foreign_caps(receiver: f64, cid: u32) -> Option<*mut crate::array::ArrayHeader> {
     let evaluation = member_evaluation(receiver, cid)?;
-    if with_env(cid, |env| env.owner == evaluation) {
+    if with_env(cid, |env| env.owner == evaluation)
+        || !super::class_registry::is_class_object_value(f64::from_bits(evaluation))
+    {
         return None;
     }
     let caps = super::js_object_get_own_field_or_undef(
@@ -254,7 +294,7 @@ fn foreign_caps(receiver: f64, cid: u32) -> Option<*mut crate::array::ArrayHeade
 
 /// Codegen FFI: the slow read, taken once the class has several evaluations.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_class_env_get(receiver: f64, cid: u32, index: u32) -> f64 {
+pub(crate) unsafe extern "C" fn js_class_env_get(receiver: f64, cid: u32, index: u32) -> f64 {
     if let Some(array) = foreign_caps(receiver, cid) {
         return if index < crate::array::js_array_length(array) {
             crate::array::js_array_get_f64(array, index)
@@ -271,13 +311,13 @@ pub unsafe extern "C" fn js_class_env_get(receiver: f64, cid: u32, index: u32) -
     if slot.is_null() {
         f64::from_bits(TAG_UNDEFINED)
     } else {
-        *slot
+        crate::thread::refuse_other_agent_capture(*slot)
     }
 }
 
 /// Codegen FFI: the slow write of a captured binding (see `js_class_env_get`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_class_env_set(receiver: f64, cid: u32, index: u32, value: f64) {
+pub(crate) unsafe extern "C" fn js_class_env_set(receiver: f64, cid: u32, index: u32, value: f64) {
     if let Some(array) = foreign_caps(receiver, cid) {
         if index < crate::array::js_array_length(array) {
             crate::array::js_array_set_f64(array, index, value);
@@ -307,7 +347,11 @@ pub extern "C" fn js_class_env_current(receiver: f64, cid: u32) -> f64 {
 /// a static `new` of class `cid` while the class has several evaluations.
 /// Returns the instance (materializing the evaluation holder may move it).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_class_env_stamp(instance: f64, cid: u32, evaluation: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_class_env_stamp(
+    instance: f64,
+    cid: u32,
+    evaluation: f64,
+) -> f64 {
     if with_env(cid, |env| env.owner == evaluation.to_bits())
         || !super::class_registry::is_class_object_value(evaluation)
     {
@@ -328,10 +372,10 @@ pub unsafe extern "C" fn js_class_env_stamp(instance: f64, cid: u32, evaluation:
     let previous = super::shapes::object_evaluation_brand(object);
     let same_template = previous != 0
         && super::class_registry::is_class_object_value(f64::from_bits(previous))
-        && super::js_object_get_class_id(
+        && crate::object::object_member_class_id(
             crate::value::JSValue::from_bits(previous).as_pointer::<super::ObjectHeader>(),
         ) == cid;
-    if super::js_object_get_class_id(object) == cid && !same_template {
+    if crate::object::object_member_class_id(object) == cid && !same_template {
         super::field_get_set::stamp_private_birth_evaluation_brand(
             object,
             evaluation.get_nanbox_f64(),

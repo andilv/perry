@@ -2,7 +2,7 @@
 //! stdlib FFI declarations (extracted from stdlib_ffi.rs).
 
 use crate::module::LlModule;
-use crate::types::{DOUBLE, I1, I32, I64, PTR, VOID};
+use crate::types::{DOUBLE, I32, I64, PTR, VOID};
 
 pub(crate) fn declare_net_http(module: &mut LlModule) {
     // ========== node:vm ==========
@@ -29,11 +29,6 @@ pub(crate) fn declare_net_http(module: &mut LlModule) {
         &[DOUBLE, DOUBLE],
     );
     module.declare_function("js_worker_threads_register_entry", VOID, &[PTR, I64, I64]);
-    module.declare_function(
-        "js_worker_threads_worker_post_message",
-        DOUBLE,
-        &[I64, DOUBLE, DOUBLE],
-    );
     module.declare_function("js_worker_threads_worker_on", DOUBLE, &[I64, DOUBLE, I64]);
     module.declare_function("js_worker_threads_worker_once", DOUBLE, &[I64, DOUBLE, I64]);
     module.declare_function("js_worker_threads_worker_off", DOUBLE, &[I64, DOUBLE, I64]);
@@ -49,6 +44,14 @@ pub(crate) fn declare_net_http(module: &mut LlModule) {
     );
     module.declare_function("js_worker_threads_worker_terminate", DOUBLE, &[I64]);
     module.declare_function("js_worker_threads_worker_ref", DOUBLE, &[I64]);
+    module.declare_function("js_worker_threads_is_worker", I32, &[DOUBLE]);
+    module.declare_function("js_native_transport_is_own", I32, &[DOUBLE, I64]);
+    module.declare_function("js_native_row_member", DOUBLE, &[DOUBLE, I64]);
+    module.declare_function(
+        "js_native_row_member_call",
+        DOUBLE,
+        &[DOUBLE, DOUBLE, PTR, I64, PTR, I64],
+    );
     module.declare_function("js_worker_threads_worker_unref", DOUBLE, &[I64]);
     module.declare_function(
         "js_worker_threads_worker_get_heap_statistics",
@@ -101,11 +104,6 @@ pub(crate) fn declare_net_http(module: &mut LlModule) {
     );
     module.declare_function("js_http_client_request_abort", DOUBLE, &[I64]);
     module.declare_function("js_http_client_request_destroy", I64, &[I64, DOUBLE]);
-    module.declare_function(
-        "js_http_client_request_noop_undefined",
-        DOUBLE,
-        &[I64, DOUBLE, DOUBLE],
-    );
     module.declare_function("js_http_client_request_aborted", DOUBLE, &[I64]);
     module.declare_function("js_http_client_request_destroyed", DOUBLE, &[I64]);
     module.declare_function("js_http_client_request_finished", DOUBLE, &[I64]);
@@ -125,31 +123,6 @@ pub(crate) fn declare_net_http(module: &mut LlModule) {
     module.declare_function("js_http_on", I64, &[I64, I64, I64]);
     module.declare_function("js_http_once", I64, &[I64, I64, I64]);
     module.declare_function("js_http_request", I64, &[DOUBLE, I64]);
-    module.declare_function("js_http_request_body", I64, &[I64]);
-    module.declare_function("js_http_request_body_length", DOUBLE, &[I64]);
-    module.declare_function("js_http_request_content_type", I64, &[I64]);
-    module.declare_function("js_http_request_has_header", I1, &[I64, I64]);
-    module.declare_function("js_http_request_header", I64, &[I64, I64]);
-    module.declare_function("js_http_request_headers_all", I64, &[I64]);
-    module.declare_function("js_http_request_id", DOUBLE, &[I64]);
-    module.declare_function("js_http_request_is_method", I1, &[I64, I64]);
-    module.declare_function("js_http_request_method", I64, &[I64]);
-    module.declare_function("js_http_request_path", I64, &[I64]);
-    module.declare_function("js_http_request_query", I64, &[I64]);
-    module.declare_function("js_http_request_query_all", I64, &[I64]);
-    module.declare_function("js_http_request_query_param", I64, &[I64, I64]);
-    module.declare_function("js_http_respond_error", DOUBLE, &[I64, DOUBLE, I64]);
-    module.declare_function("js_http_respond_html", DOUBLE, &[I64, DOUBLE, I64]);
-    module.declare_function("js_http_respond_json", DOUBLE, &[I64, DOUBLE, I64]);
-    module.declare_function("js_http_respond_not_found", DOUBLE, &[I64]);
-    module.declare_function("js_http_respond_redirect", DOUBLE, &[I64, I64, DOUBLE]);
-    module.declare_function("js_http_respond_status_text", I64, &[DOUBLE]);
-    module.declare_function("js_http_respond_text", DOUBLE, &[I64, DOUBLE, I64]);
-    module.declare_function(
-        "js_http_respond_with_headers",
-        DOUBLE,
-        &[I64, DOUBLE, I64, I64],
-    );
     module.declare_function("js_http_response_headers", DOUBLE, &[I64]);
     module.declare_function("js_http_response_trailers", DOUBLE, &[I64]);
     // #10467 — client rawHeaders / httpVersion* / complete accessors.
@@ -161,29 +134,23 @@ pub(crate) fn declare_net_http(module: &mut LlModule) {
     module.declare_function("js_http_incoming_message_socket", DOUBLE, &[I64]);
     module.declare_function("js_http_incoming_message_req", DOUBLE, &[I64]);
     module.declare_function("js_http_incoming_message_set_encoding", I64, &[I64, I64]);
-    module.declare_function("js_http_server_accept_v2", I64, &[I64]);
-    module.declare_function("js_http_server_close", DOUBLE, &[I64]);
-    module.declare_function("js_http_server_create", I64, &[DOUBLE]);
     module.declare_function("js_http_set_header", I64, &[I64, I64, I64]);
     module.declare_function("js_http_set_timeout", I64, &[I64, DOUBLE]);
     module.declare_function("js_http_status_code", DOUBLE, &[I64]);
-    module.declare_function("js_http_status_message", I64, &[I64]);
+    module.declare_function("js_http_status_message", DOUBLE, &[I64]);
 
     // ========== http.Agent / https.Agent (#2129 / #2154) ==========
     module.declare_function("js_http_agent_new", I64, &[DOUBLE]);
     module.declare_function("js_https_agent_new", I64, &[DOUBLE]);
-    module.declare_function("js_http_agent_get_name", I64, &[I64, DOUBLE]);
-    module.declare_function("js_http_agent_noop_self", I64, &[I64]);
     module.declare_function("js_http_agent_max_sockets", DOUBLE, &[I64]);
     module.declare_function("js_http_agent_max_free_sockets", DOUBLE, &[I64]);
     module.declare_function("js_http_agent_max_total_sockets", DOUBLE, &[I64]);
     module.declare_function("js_http_agent_keep_alive_msecs", DOUBLE, &[I64]);
     module.declare_function("js_http_agent_keep_alive", DOUBLE, &[I64]);
-    module.declare_function("js_http_agent_protocol", I64, &[I64]);
+    module.declare_function("js_http_agent_protocol", DOUBLE, &[I64]);
     module.declare_function("js_http_agent_default_port", DOUBLE, &[I64]);
-    module.declare_function("js_http_agent_set_protocol", VOID, &[I64, I64]);
+    module.declare_function("js_http_agent_set_protocol", VOID, &[I64, DOUBLE]);
     // #2154
-    module.declare_function("js_http_agent_destroy", I64, &[I64]);
     module.declare_function("js_http_agent_destroyed", DOUBLE, &[I64]);
     module.declare_function("js_http_agent_sockets", DOUBLE, &[I64]);
     module.declare_function("js_http_agent_free_sockets", DOUBLE, &[I64]);
@@ -193,10 +160,6 @@ pub(crate) fn declare_net_http(module: &mut LlModule) {
     module.declare_function("js_http_agent_set_max_total_sockets", VOID, &[I64, DOUBLE]);
     module.declare_function("js_http_agent_set_keep_alive", VOID, &[I64, DOUBLE]);
     module.declare_function("js_http_agent_set_keep_alive_msecs", VOID, &[I64, DOUBLE]);
-    module.declare_function("js_http_agent_set_create_connection", VOID, &[I64, I64]);
-    module.declare_function("js_http_agent_set_create_socket", VOID, &[I64, I64]);
-    module.declare_function("js_http_agent_create_connection", I64, &[I64]);
-    module.declare_function("js_http_agent_create_socket", I64, &[I64]);
 
     // ========== HTTPS ==========
     module.declare_function("js_https_get", I64, &[DOUBLE, I64]);
@@ -238,7 +201,7 @@ pub(crate) fn declare_net_http(module: &mut LlModule) {
     module.declare_function("js_node_http_im_remote_port", DOUBLE, &[I64]);
     module.declare_function("js_node_http_im_pause", VOID, &[I64]);
     module.declare_function("js_node_http_im_resume", VOID, &[I64]);
-    module.declare_function("js_node_http_im_destroy", VOID, &[I64]);
+    module.declare_function("js_node_http_im_destroy", DOUBLE, &[I64, DOUBLE, DOUBLE]);
     module.declare_function("js_node_http_im_on", DOUBLE, &[I64, I64, I64]);
     module.declare_function("js_node_http_im_once", DOUBLE, &[I64, I64, I64]);
     module.declare_function("js_node_http_im_read", DOUBLE, &[I64, DOUBLE]);
@@ -299,17 +262,13 @@ pub(crate) fn declare_net_http(module: &mut LlModule) {
     module.declare_function("js_node_https_create_server", DOUBLE, &[DOUBLE, DOUBLE]);
     module.declare_function("js_node_https_server_new", DOUBLE, &[DOUBLE, DOUBLE]);
     // node:http2 secure server (HTTP/2 with ALPN):
-    module.declare_function("js_node_http2_create_server", I64, &[DOUBLE, DOUBLE]);
-    module.declare_function("js_node_http2_create_secure_server", I64, &[DOUBLE, I64]);
-    module.declare_function("js_node_http2_connect", I64, &[DOUBLE, DOUBLE, I64]);
-    module.declare_function("js_node_http2_server_listen", I64, &[I64, I64]);
-    module.declare_function("js_node_http2_server_close", VOID, &[I64, I64]);
-    module.declare_function("js_node_http2_server_address_json", I64, &[I64]);
-    module.declare_function("js_node_http2_server_on", DOUBLE, &[I64, I64, I64]);
+    module.declare_function("js_node_http2_create_server", DOUBLE, &[DOUBLE, DOUBLE]);
+    module.declare_function("js_node_http2_create_secure_server", DOUBLE, &[DOUBLE, I64]);
+    module.declare_function("js_node_http2_connect", DOUBLE, &[DOUBLE, DOUBLE, I64]);
     // node:http2 settings helpers (#3168) — getDefaultSettings()/
     // getUnpackedSettings() return a JSON StringHeader (reparsed via
     // NR_OBJ_FROM_JSON_STR); getPackedSettings() returns a Buffer pointer.
-    module.declare_function("js_node_http2_get_default_settings", I64, &[]);
+    module.declare_function("js_node_http2_get_default_settings", DOUBLE, &[]);
     module.declare_function("js_node_http2_get_packed_settings", I64, &[I64]);
-    module.declare_function("js_node_http2_get_unpacked_settings", I64, &[I64]);
+    module.declare_function("js_node_http2_get_unpacked_settings", I64, &[I64, I64]);
 }

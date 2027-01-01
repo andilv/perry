@@ -30,7 +30,6 @@ const TRANSFORM_CONTROLLER: u8 = Family::TransformStreamDefaultController as u8;
 // The runtime's generic define primitives, through the stable C ABI: this
 // archive carries its own copy of the runtime's Rust items, so a direct call
 // would set that copy's hook and allocate in that copy (see `streams.rs`).
-#[allow(improper_ctypes)]
 unsafe extern "C" {
     fn js_runtime_provide_external_families(
         birth: extern "C" fn(u8, *mut ObjectHeader),
@@ -165,13 +164,10 @@ unsafe fn promise_op(this: JsThis, kind: u8, interface: &str, op: impl FnOnce(f6
     if kind_of(this) == kind {
         return op(this);
     }
-    let promise = js_promise_new();
-    let err = make_type_error_with_code(
+    box_promise(rejected_type_error_with_code(
         &format!("Value of \"this\" must be of type {interface}"),
         "ERR_INVALID_THIS",
-    );
-    js_promise_reject(promise, f64::from_bits(err));
-    box_promise(promise)
+    ))
 }
 
 unsafe fn call(this: f64, method: &str, args: &[f64]) -> f64 {
@@ -193,7 +189,7 @@ const RSDR: &str = "ReadableStreamDefaultReader";
 extern "C" fn rs_locked(_: *const ClosureHeader, this: JsThis) -> f64 {
     unsafe { js_readable_stream_locked(receiver(this, KIND_READABLE, RS)) }
 }
-extern "C" fn rs_cancel(_: *const ClosureHeader, this: JsThis, reason: f64) -> f64 {
+pub(super) extern "C" fn rs_cancel(_: *const ClosureHeader, this: JsThis, reason: f64) -> f64 {
     unsafe { promise_op(this, KIND_READABLE, RS, |s| call(s, "cancel", &[reason])) }
 }
 extern "C" fn rs_get_reader(_: *const ClosureHeader, this: JsThis, options: f64) -> f64 {
@@ -223,8 +219,8 @@ extern "C" fn rs_pipe_to(_: *const ClosureHeader, this: JsThis, dest: f64, optio
 extern "C" fn rs_tee(_: *const ClosureHeader, this: JsThis) -> f64 {
     unsafe { call(receiver(this, KIND_READABLE, RS), "tee", &[]) }
 }
-extern "C" fn rs_values(_: *const ClosureHeader, this: JsThis) -> f64 {
-    unsafe { call(receiver(this, KIND_READABLE, RS), "values", &[]) }
+extern "C" fn rs_values(_: *const ClosureHeader, this: JsThis, options: f64) -> f64 {
+    unsafe { call(receiver(this, KIND_READABLE, RS), "values", &[options]) }
 }
 
 extern "C" fn ctl_desired_size(_: *const ClosureHeader, this: JsThis) -> f64 {
@@ -336,7 +332,10 @@ extern "C" fn req_view(_: *const ClosureHeader, this: JsThis) -> f64 {
     unsafe { super::byob::byob_request_view(receiver(this, KIND_BYOB_REQUEST, RSBYOBREQ)) }
 }
 extern "C" fn req_respond(_: *const ClosureHeader, this: JsThis, bytes_written: f64) -> f64 {
-    unsafe { super::byob::byob_request_respond(request_stream(this), bytes_written) }
+    unsafe {
+        let request = receiver(this, KIND_BYOB_REQUEST, RSBYOBREQ);
+        super::byob::byob_request_respond(request, bytes_written)
+    }
 }
 extern "C" fn req_respond_with_new_view(_: *const ClosureHeader, this: JsThis, view: f64) -> f64 {
     unsafe { super::byob::byob_request_respond_with_new_view(request_stream(this), view) }
@@ -467,12 +466,12 @@ extern "C" fn install(family: u8, proto: *mut ObjectHeader) {
     match family {
         READABLE_STREAM => {
             protos::getter(proto, "locked", perry_runtime::fn_info!(#[realm("ReadableStream.prototype.locked.<get>", effects = { returns(prim(bool)) })] export crate::streams::prototypes::rs_locked, 0; with_name("get locked"), with_declared(0)));
-            protos::method(proto, "cancel", perry_runtime::fn_info!(#[realm("ReadableStream.prototype.cancel", effects = { stores(arg(0) -> islot(this, cancelReason)); returns(promise(prim(undefined), reject = fresh(TypeError.prototype))) })] export crate::streams::prototypes::rs_cancel, 1; with_declared(1)), 0);
+            protos::method(proto, "cancel", perry_runtime::fn_info!(#[realm("ReadableStream.prototype.cancel", effects = { stores(arg(0) -> islot(this, cancelReason)); returns(promise(prim(undefined), reject = islot(this, storedError) | islot(this, cancelError) | fresh(TypeError.prototype))) })] export crate::streams::prototypes::rs_cancel, 1; with_declared(1)), 0);
             protos::method(proto, "getReader", perry_runtime::fn_info!(#[realm("ReadableStream.prototype.getReader", effects = { reads(field(arg(0), mode)); coerce(field(arg(0), mode), ToPrimitive); returns(fresh(ReadableStreamDefaultReader.prototype, slots = {stream: this}) | fresh(ReadableStreamBYOBReader.prototype, slots = {stream: this})) })] export crate::streams::prototypes::rs_get_reader, 1; with_declared(1)), 0);
             protos::method(proto, "pipeThrough", perry_runtime::fn_info!(#[realm("ReadableStream.prototype.pipeThrough")] export crate::streams::prototypes::rs_pipe_through, 2; with_declared(2)), 1);
             protos::method(proto, "pipeTo", perry_runtime::fn_info!(#[realm("ReadableStream.prototype.pipeTo")] export crate::streams::prototypes::rs_pipe_to, 2; with_declared(2)), 1);
             protos::method(proto, "tee", perry_runtime::fn_info!(#[realm("ReadableStream.prototype.tee")] export crate::streams::prototypes::rs_tee, 0; with_declared(0)), 0);
-            let values = protos::method(proto, "values", perry_runtime::fn_info!(#[realm("ReadableStream.prototype.values")] export crate::streams::prototypes::rs_values, 0; with_declared(0)), 0);
+            let values = protos::method(proto, "values", perry_runtime::fn_info!(#[realm("ReadableStream.prototype.values", effects = { reads(field(arg(0), preventCancel)); stores(fresh); returns(fresh(Object.prototype, fields = {next: native("%ReadableStreamIteratorNext%"), return: native("%ReadableStreamIteratorReturn%"), "@@asyncIterator": native("%ReadableStreamIteratorSelf%")}, slots = {stream: this})) })] export crate::streams::prototypes::rs_values, 1; with_declared(0)), 0);
             protos::async_iterator(proto, values);
             // Node's own key order on the constructor: length, name, prototype, from.
             protos::method(protos::constructor(proto), "from", perry_runtime::fn_info!(#[realm(ReadableStream.from)] export crate::streams::statics::readable_stream_from_static, 1; with_declared(1)), 1);
@@ -487,15 +486,17 @@ extern "C" fn install(family: u8, proto: *mut ObjectHeader) {
             protos::method(proto, "read", perry_runtime::fn_info!(#[realm("ReadableStreamDefaultReader.prototype.read", effects = { returns(promise(fresh(Object.prototype, fields = {value: islot(islot(this, stream), queue) | prim(undefined), done: prim(bool)}), reject = islot(islot(this, stream), storedError) | fresh(TypeError.prototype))) })] export crate::streams::prototypes::reader_read, 0; with_declared(0)), 0);
             protos::method(proto, "releaseLock", perry_runtime::fn_info!(#[realm("ReadableStreamDefaultReader.prototype.releaseLock", effects = { returns(prim(undefined)) })] export crate::streams::prototypes::reader_release_lock, 0; with_declared(0)), 0);
             protos::getter(proto, "closed", perry_runtime::fn_info!(#[realm("ReadableStreamDefaultReader.prototype.closed.<get>", effects = { returns(promise(prim(undefined), reject = islot(islot(this, stream), storedError) | fresh(TypeError.prototype))) })] export crate::streams::prototypes::reader_closed, 0; with_name("get closed"), with_declared(0)));
-            protos::method(proto, "cancel", perry_runtime::fn_info!(#[realm("ReadableStreamDefaultReader.prototype.cancel", effects = { stores(arg(0) -> islot(islot(this, stream), cancelReason)); returns(promise(prim(undefined), reject = fresh(TypeError.prototype))) })] export crate::streams::prototypes::reader_cancel, 1; with_declared(1)), 0);
+            protos::method(proto, "cancel", perry_runtime::fn_info!(#[realm("ReadableStreamDefaultReader.prototype.cancel", effects = { stores(arg(0) -> islot(islot(this, stream), cancelReason)); returns(promise(prim(undefined), reject = islot(islot(this, stream), storedError) | islot(islot(this, stream), cancelError) | fresh(TypeError.prototype))) })] export crate::streams::prototypes::reader_cancel, 1; with_declared(1)), 0);
         }
         // Byte-stream internal slots the declarations name (the stream's live in
-        // byob.rs): `queue` also holds the Uint8Array remainders the runtime
-        // makes (fill_view_from_queue, service_pending_with_chunk; the
-        // constructor declares them born with the stream), `pendingView` is the
-        // parked BYOB read's view (the record's byob_pending, byobRequest.view),
-        // `filledView` the view respondWithNewView fulfills that read with, and
-        // the controller's `byobRequest` is the request object it hands out.
+        // byob.rs): `queue` also holds the Uint8Arrays the runtime makes (the
+        // transferred chunk enqueue queues and what a BYOB read leaves of one;
+        // the constructor declares them born with the stream), `pendingView` is
+        // the view a BYOB read was given, `filledView` the view
+        // respondWithNewView was given (the read settles with a fresh view over
+        // its transfer), the controller's `byobRequest` is the request object it
+        // hands out, and the request's `view` its Uint8Array over the
+        // transferred buffer.
         BYTE_CONTROLLER => {
             protos::getter(proto, "byobRequest", perry_runtime::fn_info!(#[realm("ReadableByteStreamController.prototype.byobRequest.<get>", effects = { returns(prim(null) | islot(this, byobRequest)) })] export crate::streams::prototypes::bctl_byob_request, 0; with_name("get byobRequest"), with_declared(0)));
             protos::getter(proto, "desiredSize", perry_runtime::fn_info!(#[realm("ReadableByteStreamController.prototype.desiredSize.<get>", effects = { returns(prim(num | null)) })] export crate::streams::prototypes::bctl_desired_size, 0; with_name("get desiredSize"), with_declared(0)));
@@ -507,11 +508,11 @@ extern "C" fn install(family: u8, proto: *mut ObjectHeader) {
             protos::method(proto, "read", perry_runtime::fn_info!(#[realm("ReadableStreamBYOBReader.prototype.read", effects = { detaches(arg(0)); stores(arg(0) -> islot(islot(this, stream), pendingView)); returns(promise(fresh(Object.prototype, fields = {value: fresh(Int8Array.prototype) | fresh(Uint8Array.prototype) | fresh(Uint8ClampedArray.prototype) | fresh(Int16Array.prototype) | fresh(Uint16Array.prototype) | fresh(Int32Array.prototype) | fresh(Uint32Array.prototype) | fresh(Float16Array.prototype) | fresh(Float32Array.prototype) | fresh(Float64Array.prototype) | fresh(BigInt64Array.prototype) | fresh(BigUint64Array.prototype) | fresh(DataView.prototype) | fresh(Buffer.prototype) | islot(islot(this, stream), queue) | islot(islot(this, stream), filledView) | prim(undefined), done: prim(bool)}), reject = islot(islot(this, stream), storedError) | fresh(TypeError.prototype))) })] export crate::streams::prototypes::byob_read, 1; with_declared(1)), 1);
             protos::method(proto, "releaseLock", perry_runtime::fn_info!(#[realm("ReadableStreamBYOBReader.prototype.releaseLock", effects = { returns(prim(undefined)) })] export crate::streams::prototypes::byob_release_lock, 0; with_declared(0)), 0);
             protos::getter(proto, "closed", perry_runtime::fn_info!(#[realm("ReadableStreamBYOBReader.prototype.closed.<get>", effects = { returns(promise(prim(undefined), reject = islot(islot(this, stream), storedError) | fresh(TypeError.prototype))) })] export crate::streams::prototypes::byob_closed, 0; with_name("get closed"), with_declared(0)));
-            protos::method(proto, "cancel", perry_runtime::fn_info!(#[realm("ReadableStreamBYOBReader.prototype.cancel", effects = { stores(arg(0) -> islot(islot(this, stream), cancelReason)); returns(promise(prim(undefined), reject = fresh(TypeError.prototype))) })] export crate::streams::prototypes::byob_cancel, 1; with_declared(1)), 0);
+            protos::method(proto, "cancel", perry_runtime::fn_info!(#[realm("ReadableStreamBYOBReader.prototype.cancel", effects = { stores(arg(0) -> islot(islot(this, stream), cancelReason)); returns(promise(prim(undefined), reject = islot(islot(this, stream), storedError) | islot(islot(this, stream), cancelError) | fresh(TypeError.prototype))) })] export crate::streams::prototypes::byob_cancel, 1; with_declared(1)), 0);
         }
         BYOB_REQUEST => {
-            protos::getter(proto, "view", perry_runtime::fn_info!(#[realm("ReadableStreamBYOBRequest.prototype.view.<get>", effects = { returns(prim(null) | islot(islot(this, stream), pendingView)) })] export crate::streams::prototypes::req_view, 0; with_name("get view"), with_declared(0)));
-            protos::method(proto, "respond", perry_runtime::fn_info!(#[realm("ReadableStreamBYOBRequest.prototype.respond", effects = { returns(prim(undefined)) })] export crate::streams::prototypes::req_respond, 1; with_declared(1)), 1);
+            protos::getter(proto, "view", perry_runtime::fn_info!(#[realm("ReadableStreamBYOBRequest.prototype.view.<get>", effects = { returns(prim(null) | islot(this, view)) })] export crate::streams::prototypes::req_view, 0; with_name("get view"), with_declared(0)));
+            protos::method(proto, "respond", perry_runtime::fn_info!(#[realm("ReadableStreamBYOBRequest.prototype.respond", effects = { coerce(arg(0), ToPrimitive); returns(prim(undefined)) })] export crate::streams::prototypes::req_respond, 1; with_declared(1)), 1);
             protos::method(proto, "respondWithNewView", perry_runtime::fn_info!(#[realm("ReadableStreamBYOBRequest.prototype.respondWithNewView", effects = { detaches(arg(0)); stores(arg(0) -> islot(islot(this, stream), filledView)); returns(prim(undefined)) })] export crate::streams::prototypes::req_respond_with_new_view, 1; with_declared(1)), 1);
         }
         WRITABLE_STREAM => {

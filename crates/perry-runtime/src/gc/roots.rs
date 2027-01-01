@@ -1,10 +1,12 @@
 use super::*;
 use std::any::Any;
 
-mod diagnostic;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod held_list;
+mod held_values;
 mod mutable_slot;
 mod rooted_values;
-pub(super) use mutable_slot::{mark_mutable_slot, MutableRootSlot, MutableRootSlotKind};
+pub(super) use mutable_slot::{MutableRootSlot, MutableRootSlotKind, mark_mutable_slot};
 mod runtime_handles;
 mod scan_mode;
 mod scanner_shims;
@@ -12,7 +14,7 @@ mod shadow_layout;
 #[cfg(any(test, not(perry_native_stack_maps)))]
 mod shadow_stack;
 mod stack_maps;
-pub(crate) use stack_maps::inline_chain_sections;
+pub(crate) use stack_maps::image_has_stack_map_sections;
 pub(super) use stack_maps::install_verify_walker;
 mod stack_roots;
 pub(crate) use stack_maps::census_rows::stack_map_index_census;
@@ -21,26 +23,33 @@ mod walk_origin;
 pub(super) use stack_maps::ensure_built as ensure_stack_maps_built;
 pub(super) use stack_maps::initialize as initialize_stack_maps;
 pub(super) use stack_maps::native_maps_active as native_stack_maps_active;
-pub(super) use stack_maps::publish_rewrite_walk_stats as stack_maps_publish_rewrite_walk_stats;
 pub(super) use stack_maps::record_native_stack_walk_source;
-pub(super) use stack_maps::verify_native_slots_post_walk as stack_maps_native_slot_verify;
 #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
 pub(crate) use walk_origin::offering_entry_asm;
 pub(crate) use walk_origin::{EntryOrigin as EntryWalkOrigin, WalkOrigin};
 
+#[cfg(any(target_os = "wasi", all(test, not(windows))))]
+pub(crate) use held_list::{held_list_mark, held_lists_restore_to};
+pub use held_values::HeldValues;
 pub use rooted_values::RootedValues;
-#[cfg(test)]
+#[cfg(all(test, target_arch = "wasm32"))]
 pub(crate) use runtime_handles::RawArgsSabotage;
 pub(crate) use runtime_handles::RootedArgs;
+pub(crate) use runtime_handles::StackRoots;
+#[cfg(feature = "pheap-audit")]
+pub(crate) use runtime_handles::audit_visit_live_handles;
+pub use runtime_handles::{
+    HeldBuffer, NewTargetSave, PinnedValue, PinnedValues, RootedSlice, RuntimeHandle,
+    RuntimeHandleScope,
+};
 pub(super) use runtime_handles::{
     new_runtime_handle_root_scan_state, scan_runtime_handle_roots_mut,
     scan_runtime_handle_roots_mut_step,
 };
 pub(crate) use runtime_handles::{
-    new_target_save_pop_top, new_target_save_push, runtime_handle_stack_hot_addr,
-    runtime_handle_stack_len, runtime_handle_stack_restore_to,
+    new_target_save_pop_top, new_target_save_push, runtime_handle_nanbox,
+    runtime_handle_stack_hot_addr, runtime_handle_stack_len, runtime_handle_stack_restore_to,
 };
-pub use runtime_handles::{RuntimeHandle, RuntimeHandleScope};
 pub use scanner_shims::{
     async_context_mutable_root_scanner, async_context_root_scanner,
     async_hooks_mutable_root_scanner, async_hooks_root_scanner, concat_memo_mutable_root_scanner,
@@ -58,16 +67,16 @@ pub(crate) use stack_roots::with_stack_roots;
 // whole surface is re-exported here — same shape, and same `allow`, as the
 // `shadow_stack` re-exports below.
 #[cfg(test)]
-pub(crate) use scan_mode::set_conservative_stack_scan_override;
-#[cfg(test)]
 pub(crate) use scan_mode::ConservativeScanEffectiveTestGuard;
+#[cfg(test)]
+pub(crate) use scan_mode::set_conservative_stack_scan_override;
 #[allow(unused_imports)]
 pub(crate) use scan_mode::{
-    collection_point_is_precise, conservative_scan_is_effective, conservative_stack_scan_decision,
-    conservative_stack_scan_decision_for, conservative_stack_scan_mode,
-    conservative_stack_scan_mode_from_value, resolve_conservative_stack_scan_mode,
-    ConservativeStackScanDecision, ConservativeStackScanMode, ManualGcScanGuard,
-    CONSERVATIVE_STACK_SCAN_OVERRIDE,
+    CONSERVATIVE_STACK_SCAN_OVERRIDE, ConservativeStackScanDecision, ConservativeStackScanMode,
+    ManualGcScanGuard, collection_point_is_precise, conservative_scan_is_effective,
+    conservative_stack_scan_decision, conservative_stack_scan_decision_for,
+    conservative_stack_scan_mode, conservative_stack_scan_mode_from_value,
+    resolve_conservative_stack_scan_mode,
 };
 #[cfg(any(test, not(perry_native_stack_maps)))]
 pub(crate) use shadow_stack::shadow_stack_has_active_frame;
@@ -77,23 +86,19 @@ pub(crate) fn shadow_stack_has_active_frame() -> bool {
 }
 #[allow(unused_imports)]
 #[cfg(any(test, not(perry_native_stack_maps)))]
-pub(crate) use shadow_layout::{ShadowEntry, SLOT_ACTIVE, SLOT_PTR_MASK};
+pub(crate) use shadow_layout::{SLOT_ACTIVE, SLOT_PTR_MASK, ShadowEntry};
 // ABI layout is also exported to compiler contract consumers.
-#[allow(unused_imports)]
 pub use shadow_layout::{
-    ShadowStackState, SHADOW_ENTRY_META_OFFSET, SHADOW_ENTRY_SIZE, SHADOW_SLOT_ACTIVE_BIT,
-    SHADOW_STACK_GROW_RESERVE, SHADOW_STACK_HEADER_SLOTS, SHADOW_STATE_CAP_OFFSET,
-    SHADOW_STATE_FRAME_TOP_OFFSET, SHADOW_STATE_LEN_OFFSET, SHADOW_STATE_PTR_OFFSET,
+    SHADOW_ENTRY_META_OFFSET, SHADOW_ENTRY_SIZE, SHADOW_SLOT_ACTIVE_BIT, SHADOW_STACK_GROW_RESERVE,
+    SHADOW_STACK_HEADER_SLOTS, SHADOW_STATE_CAP_OFFSET, SHADOW_STATE_FRAME_TOP_OFFSET,
+    SHADOW_STATE_LEN_OFFSET, SHADOW_STATE_PTR_OFFSET, ShadowStackState,
 };
-#[cfg(any(test, not(perry_native_stack_maps)))]
-pub(crate) use shadow_stack::bound_slot_meta;
 #[cfg(any(test, not(perry_native_stack_maps)))]
 pub(crate) use shadow_stack::SHADOW;
 #[cfg(any(test, not(perry_native_stack_maps)))]
+pub(crate) use shadow_stack::bound_slot_meta;
+#[cfg(any(test, not(perry_native_stack_maps)))]
 pub(crate) use shadow_stack::{frame_root_restore, frame_root_savepoint};
-// Only the WASI exception handlers name the savepoint type.
-#[cfg(any(test, target_os = "wasi"))]
-pub(crate) use shadow_stack::FrameRootSavepoint;
 #[cfg(any(test, not(perry_native_stack_maps)))]
 pub use shadow_stack::{
     js_shadow_frame_enter, js_shadow_frame_pop, js_shadow_frame_push, js_shadow_frame_restore_to,
@@ -108,7 +113,7 @@ pub(crate) use temp_roots::temp_root_len;
 pub(crate) use temp_roots::temp_root_push_at;
 /// #7469: consumed by `crate::tls_hot::fill`, which lives outside `gc`.
 pub(crate) use temp_roots::temp_roots_hot_addr;
-#[cfg(any(test, target_os = "wasi"))]
+#[cfg(any(target_os = "wasi", all(test, not(windows))))]
 pub(crate) use temp_roots::temp_roots_truncate_to;
 pub use temp_roots::{
     js_array_push_f64_temp_rooted, js_gc_temp_root_get, js_gc_temp_root_push, js_gc_temp_root_set,
@@ -136,9 +141,8 @@ pub(super) struct MutableRootScannerEntry {
     pub(super) source: MutableRootScannerSource,
     pub(super) budgeted_scanner: Option<BudgetedMutableRootScanner>,
     pub(super) budgeted_state_factory: Option<BudgetedMutableRootScannerStateFactory>,
-    /// Registration-site name, for per-scanner root attribution
-    /// (`gc/scanner_profile.rs`, #7915). Diagnostics only — nothing in the
-    /// collector's control flow reads it.
+    /// Registration-site name. Diagnostics only — nothing in the collector's
+    /// control flow reads it.
     pub(super) name: &'static str,
 }
 
@@ -150,10 +154,24 @@ pub(super) enum RuntimeHandleSlot {
     /// rooted like `Nanbox`, and put back into the cell by the landing pad
     /// that truncates past it.
     NewTargetSave(u64),
+    #[cfg(target_arch = "wasm32")]
     NanboxCell(usize),
     RawPointer(usize),
+    #[cfg(target_arch = "wasm32")]
     RawString(usize),
+    #[cfg(target_arch = "wasm32")]
     RawBigInt(usize),
+    /// The entry of a `RootedSlice` that was dropped below the top of the
+    /// stack; popped when it reaches the top.
+    #[cfg(not(target_arch = "wasm32"))]
+    Vacant,
+    /// The buffer of a `RootedSlice` (the address of its owner).
+    #[cfg(not(target_arch = "wasm32"))]
+    HandleVec(usize),
+    /// A buffer of argument or field words outside the thread stack: its
+    /// address and its number of words.
+    #[cfg(not(target_arch = "wasm32"))]
+    HandleCells(usize, u32),
 }
 
 /// A thread's mutable root scanner list: a prefix of the runtime's own static
@@ -175,6 +193,9 @@ pub(super) struct MutableRootScannerList {
     dynamic: Vec<(usize, MutableRootScannerEntry)>,
 }
 
+/// Shows every root it holds to the visitor.
+pub type RootScanner = fn(&mut dyn FnMut(f64));
+
 impl MutableRootScannerList {
     pub(super) const fn new() -> Self {
         Self {
@@ -195,6 +216,14 @@ impl MutableRootScannerList {
         debug_assert!(len >= self.runtime_len);
         self.table = table;
         self.runtime_len = len;
+    }
+
+    /// Read the present entries from `table`, which has the positions of the
+    /// table they came from.
+    #[cfg(target_family = "wasm")]
+    pub(super) fn replace_runtime_table(&mut self, table: &'static [MutableRootScannerEntry]) {
+        debug_assert_eq!(self.table.len(), table.len());
+        self.table = table;
     }
 
     pub(super) fn push(&mut self, entry: MutableRootScannerEntry) {
@@ -245,12 +274,14 @@ impl MutableRootScannerList {
         out
     }
 
-    /// Every present entry, table part then dynamic part: for order-free
-    /// questions (membership, any-of), two plain slice walks.
+    /// Every present entry, dynamic part then table part: for order-free
+    /// questions (membership, any-of), two plain slice walks. A scanner that
+    /// is registered again is a dynamic entry, so it is found first.
     pub(super) fn entries_unordered(&self) -> impl Iterator<Item = &MutableRootScannerEntry> + '_ {
-        self.table[..self.runtime_len]
+        self.dynamic
             .iter()
-            .chain(self.dynamic.iter().map(|(_, entry)| entry))
+            .map(|(_, entry)| entry)
+            .chain(&self.table[..self.runtime_len])
     }
 
     /// Entry `index` of the merged list. Linear in the dynamic entries only.
@@ -310,7 +341,7 @@ impl MutableRootScannerList {
 }
 
 crate::perry_thread_local! {
-    pub(super) static ROOT_SCANNERS: RefCell<Vec<fn(&mut dyn FnMut(f64))>> = RefCell::new(Vec::new());
+    pub(super) static ROOT_SCANNERS: RefCell<Vec<RootScanner>> = RefCell::new(Vec::new());
     pub(super) static MUTABLE_ROOT_SCANNERS: RefCell<MutableRootScannerList> = const { RefCell::new(MutableRootScannerList::new()) };
     pub(super) static FFI_ROOT_SCANNERS: RefCell<Vec<PerryFfiRootScanner>> = RefCell::new(Vec::new());
     pub(super) static FFI_MUTABLE_ROOT_SCANNERS: RefCell<Vec<PerryFfiMutableRootScanner>> = RefCell::new(Vec::new());
@@ -442,7 +473,7 @@ pub(super) fn enter_gc_root_lock() {
 }
 
 /// Drop one level of root-lock depth; true when this released the outermost.
-fn release_gc_root_lock_depth() -> bool {
+pub(super) fn release_gc_root_lock_depth() -> bool {
     GC_ROOT_LOCK_DEPTH.with(|depth| {
         let current = depth.get();
         debug_assert!(current > 0, "GC root lock depth underflow");
@@ -486,16 +517,10 @@ fn exit_gc_root_lock_noncollecting(pending_at_entry: bool) {
 /// This legacy API exposes copied values only. It remains supported for
 /// fallback/full GC, where discovered targets can be pinned, but registering
 /// any copy-only scanner makes low-pause copied-minor collection ineligible.
-pub fn gc_register_root_scanner(scanner: fn(&mut dyn FnMut(f64))) {
+pub fn gc_register_root_scanner(scanner: RootScanner) {
     ROOT_SCANNERS.with(|scanners| {
         scanners.borrow_mut().push(scanner);
     });
-}
-
-pub(super) fn copy_only_root_scanner_counts() -> (usize, usize) {
-    let rust_scanners = ROOT_SCANNERS.with(|scanners| scanners.borrow().len());
-    let ffi_scanners = FFI_ROOT_SCANNERS.with(|scanners| scanners.borrow().len());
-    (rust_scanners, ffi_scanners)
 }
 
 /// Return the number of named native-package mutable-root scanners registered
@@ -586,6 +611,25 @@ pub(crate) fn gc_register_mutable_root_scanner_named_once(
     }
 }
 
+/// Leave this thread without a mutable root scanner. Only for a thread of its
+/// own that ends with the test.
+#[cfg(test)]
+pub(crate) fn drop_mutable_root_scanners_for_test() {
+    MUTABLE_ROOT_SCANNERS.with(|scanners| *scanners.borrow_mut() = MutableRootScannerList::new());
+}
+
+/// The names of the scanners registered on this thread.
+#[cfg(test)]
+pub(crate) fn mutable_root_scanner_names_for_test() -> Vec<&'static str> {
+    MUTABLE_ROOT_SCANNERS.with(|scanners| {
+        scanners
+            .borrow()
+            .entries_unordered()
+            .map(|entry| entry.name)
+            .collect()
+    })
+}
+
 pub(super) fn gc_register_mutable_root_scanner_with_source(
     scanner: MutableRootScanner,
     source: MutableRootScannerSource,
@@ -661,7 +705,7 @@ pub(super) const PERRY_FFI_ROOT_SLOT_NANBOX_U64: u32 = 5;
 
 /// Register a native-package root scanner through a stable C ABI.
 ///
-/// `perry-ffi` adapts its Rust-facing `fn(&mut dyn FnMut(f64))`
+/// `perry-ffi` adapts its Rust-facing `RootScanner`
 /// convenience API to this callback shape so native wrapper archives
 /// can stay runtime-free. Like the Rust legacy scanner API, this is
 /// copy-only storage from the GC's perspective. Registration keeps the
@@ -692,6 +736,8 @@ pub extern "C" fn perry_ffi_gc_register_mutable_root_scanner(scanner: PerryFfiMu
 ///
 /// The `source` bytes are accepted for ABI compatibility with `perry-ffi`;
 /// current root-source telemetry groups these with other FFI mutable scanners.
+/// Registers for the calling thread; a repeated call on it does nothing, so a
+/// wrapper calls this before each store and needs no latch.
 #[unsafe(no_mangle)]
 pub extern "C" fn perry_ffi_gc_register_mutable_root_scanner_named(
     _source_ptr: *const u8,
@@ -700,7 +746,13 @@ pub extern "C" fn perry_ffi_gc_register_mutable_root_scanner_named(
     scanner: PerryFfiNamedMutableRootScanner,
 ) {
     FFI_NAMED_MUTABLE_ROOT_SCANNERS.with(|scanners| {
-        scanners.borrow_mut().push((scanner, scanner_id));
+        let mut scanners = scanners.borrow_mut();
+        let known = scanners
+            .iter()
+            .any(|&(known, id)| id == scanner_id && std::ptr::fn_addr_eq(known, scanner));
+        if !known {
+            scanners.push((scanner, scanner_id));
+        }
     });
 }
 
@@ -713,6 +765,13 @@ crate::cteval!(static);
 #[unsafe(no_mangle)]
 pub extern "C" fn js_gc_register_global_root(ptr: i64) {
     register_global_root(ptr as *mut u64);
+}
+
+/// Unit tests: a fixture that owns a registered word takes it off the list
+/// before it frees the word.
+#[cfg(test)]
+pub(crate) fn forget_global_root(root: *mut u64) {
+    GLOBAL_ROOTS.with(|roots| roots.borrow_mut().retain(|&r| r != root));
 }
 
 /// The registration behind [`js_gc_register_global_root`]. A verification
@@ -763,7 +822,6 @@ pub(crate) fn for_each_global_root_slot(mut f: impl FnMut(usize)) {
 }
 
 /// Suppress GC triggers. While suppressed, `gc_check_trigger` is a no-op.
-
 pub(super) fn mark_stack_roots_for_decision(
     valid_ptrs: &ValidPointerSet,
     decision: ConservativeStackScanDecision,
@@ -814,16 +872,16 @@ pub(super) fn mark_stack_roots_unchecked(
     #[repr(C, align(16))]
     struct JmpBufWords([u64; 32]);
     let mut jmp_buf = JmpBufWords([0u64; 32]); // oversized for safety
-                                               // The ONE remaining raw `setjmp` call in Rust code, and the one place
-                                               // it is sound (#9305): this buffer is never a `longjmp` target — the
-                                               // call is a register-spilling trick (setjmp dumps the callee-saved
-                                               // registers into the buffer for the conservative scan below) and
-                                               // returns exactly once, so LLVM's single-return assumption holds.
-                                               // Every jmp_buf that CAN be longjmp'd to (WASI only) is armed through
-                                               // the C trampoline `perry_sjlj_try` instead — never add a raw
-                                               // `setjmp` whose buffer reaches `js_throw`.
-                                               // WASI: wasm keeps no machine registers in linear memory, so there is
-                                               // nothing to spill (and no `setjmp` without the EH proposal, #11378).
+    // The ONE remaining raw `setjmp` call in Rust code, and the one place
+    // it is sound (#9305): this buffer is never a `longjmp` target — the
+    // call is a register-spilling trick (setjmp dumps the callee-saved
+    // registers into the buffer for the conservative scan below) and
+    // returns exactly once, so LLVM's single-return assumption holds.
+    // Every jmp_buf that CAN be longjmp'd to (WASI only) is armed through
+    // the C trampoline `perry_sjlj_try` instead — never add a raw
+    // `setjmp` whose buffer reaches `js_throw`.
+    // WASI: wasm keeps no machine registers in linear memory, so there is
+    // nothing to spill (and no `setjmp` without the EH proposal, #11378).
     #[cfg(not(target_os = "wasi"))]
     unsafe {
         crate::ffi::setjmp::setjmp(jmp_buf.0.as_mut_ptr() as *mut std::os::raw::c_int);
@@ -926,29 +984,8 @@ mod stack_bottom;
 pub(crate) use stack_bottom::get_stack_bottom;
 
 pub(super) enum RuntimeRootVisitMode<'a> {
-    Mark {
-        valid_ptrs: &'a ValidPointerSet,
-    },
-    CopyingCheck {
-        checker: &'a mut CopyingNurseryPreflight,
-    },
-    CopyingMark {
-        collector: &'a mut CopyingNurseryCollector,
-    },
-    CopyingRewrite {
-        collector: &'a CopyingNurseryCollector,
-    },
-    Rewrite {
-        valid_ptrs: &'a ValidPointerSet,
-    },
-    Verify {
-        context: diagnostic::DiagnosticRootContext<'a>,
-        visit: diagnostic::DiagnosticRootCallback,
-        metadata_rewrite: bool,
-    },
-    Copy {
-        mark: &'a mut dyn FnMut(f64),
-    },
+    Mark { valid_ptrs: &'a ValidPointerSet },
+    Copy { mark: &'a mut dyn FnMut(f64) },
 }
 
 /// Mutable runtime-root visitor used by GC-owned scanner families.
@@ -991,60 +1028,6 @@ impl<'a> RuntimeRootVisitor<'a> {
         }
     }
 
-    pub(crate) fn for_rewrite(valid_ptrs: &'a ValidPointerSet) -> Self {
-        Self {
-            mode: RuntimeRootVisitMode::Rewrite { valid_ptrs },
-            root_source_stats: None,
-            young_scope: false,
-        }
-    }
-
-    pub(super) fn for_copying_check(checker: &'a mut CopyingNurseryPreflight) -> Self {
-        Self {
-            mode: RuntimeRootVisitMode::CopyingCheck { checker },
-            root_source_stats: None,
-            young_scope: true,
-        }
-    }
-
-    pub(super) fn for_copying_mark<const DIAGNOSTICS: bool>(
-        collector: &'a mut CopyingNurseryCollector,
-    ) -> Self {
-        Self {
-            mode: if DIAGNOSTICS {
-                RuntimeRootVisitMode::Verify {
-                    context: diagnostic::DiagnosticRootContext::CopyingMark(collector),
-                    visit: diagnostic::copying_mark,
-                    metadata_rewrite: false,
-                }
-            } else {
-                RuntimeRootVisitMode::CopyingMark { collector }
-            },
-            root_source_stats: None,
-            young_scope: true,
-        }
-    }
-
-    pub(super) fn for_copying_rewrite(collector: &'a CopyingNurseryCollector) -> Self {
-        Self {
-            mode: RuntimeRootVisitMode::CopyingRewrite { collector },
-            root_source_stats: None,
-            young_scope: true,
-        }
-    }
-
-    pub(super) fn for_verify(verifier: EvacuationVerifier<'a>, surface: &'static str) -> Self {
-        Self {
-            mode: RuntimeRootVisitMode::Verify {
-                context: diagnostic::DiagnosticRootContext::Verify { verifier, surface },
-                visit: diagnostic::verify_root,
-                metadata_rewrite: true,
-            },
-            root_source_stats: None,
-            young_scope: false,
-        }
-    }
-
     pub fn for_copy(mark: &'a mut dyn FnMut(f64)) -> Self {
         Self {
             mode: RuntimeRootVisitMode::Copy { mark },
@@ -1058,6 +1041,15 @@ impl<'a> RuntimeRootVisitor<'a> {
     /// See `gc/young_log.rs` for the argument.
     #[inline]
     pub(crate) fn young_scope(&self) -> bool {
+        // cmark, the start rule: the collection that starts a full marking
+        // cycle needs the old targets of every table too.
+        self.young_scope && !crate::pheap::cmark::start_scans_whole_tables()
+    }
+
+    /// The pass's own scope, whatever a starting marker asks of the tables:
+    /// for a scanner whose full pass does LESS than its young pass.
+    #[inline]
+    pub(crate) fn minor_scope(&self) -> bool {
         self.young_scope
     }
 
@@ -1071,10 +1063,10 @@ impl<'a> RuntimeRootVisitor<'a> {
 
     #[inline]
     pub(super) fn record_source_scan_bits(&mut self, bits: u64) {
-        if super::full_trace::handle_trace_active() {
-            if let RuntimeRootVisitMode::Mark { valid_ptrs } = &self.mode {
-                super::full_trace::observe_handle(bits, valid_ptrs);
-            }
+        if super::full_trace::handle_trace_active()
+            && let RuntimeRootVisitMode::Mark { valid_ptrs } = &self.mode
+        {
+            super::full_trace::observe_handle(bits, valid_ptrs);
         }
         if let Some(stats) = self.root_source_stats {
             unsafe {
@@ -1098,134 +1090,90 @@ impl<'a> RuntimeRootVisitor<'a> {
     }
 
     #[inline]
-    pub(super) fn record_source_rewrite(&mut self) {
-        if let Some(stats) = self.root_source_stats {
-            unsafe {
-                (*stats).record_rewrite();
-            }
-        }
-    }
-
-    /// True during post-move fixup/verification passes where
-    /// metadata-only pointer keys can be rewritten without making those
-    /// keys roots.
-    pub fn is_metadata_rewrite_phase(&self) -> bool {
-        matches!(
-            &self.mode,
-            RuntimeRootVisitMode::Rewrite { .. }
-                | RuntimeRootVisitMode::CopyingRewrite { .. }
-                | RuntimeRootVisitMode::Verify {
-                    metadata_rewrite: true,
-                    ..
-                }
-        )
-    }
-
-    #[inline]
-    pub(super) fn visit_nanbox_bits(&mut self, bits: u64) -> Option<u64> {
+    pub(super) fn visit_nanbox_bits(&mut self, bits: u64) {
         match &mut self.mode {
             RuntimeRootVisitMode::Mark { valid_ptrs } => {
                 mark_precise_root(PreciseRoot::JSValue(bits), valid_ptrs);
-                None
-            }
-            RuntimeRootVisitMode::CopyingCheck { checker } => {
-                if decode_nanboxed_root_word(bits).is_some() {
-                    checker.check_bits(bits);
-                }
-                None
-            }
-            RuntimeRootVisitMode::CopyingMark { collector } => decode_nanboxed_root_word(bits)
-                .and_then(|word| collector.visit_root_word::<{ cfg!(test) }>(word)),
-            RuntimeRootVisitMode::CopyingRewrite { collector } => {
-                decode_nanboxed_root_word(bits).and_then(|_| collector.rewrite_value_bits(bits))
-            }
-            RuntimeRootVisitMode::Rewrite { valid_ptrs } => {
-                try_rewrite_nanboxed_value(bits, valid_ptrs)
-            }
-            RuntimeRootVisitMode::Verify { context, visit, .. } => {
-                visit(context, diagnostic::DiagnosticRootSlot::Nanbox(bits))
             }
             RuntimeRootVisitMode::Copy { mark } => {
                 (*mark)(f64::from_bits(bits));
-                None
             }
         }
     }
 
     #[inline]
-    pub(super) fn visit_tagged_raw_addr(&mut self, addr: usize, copy_tag: u64) -> Option<usize> {
+    pub(super) fn visit_tagged_raw_addr(&mut self, addr: usize, copy_tag: u64) {
         if addr == 0 {
-            return None;
+            return;
         }
         match &mut self.mode {
             RuntimeRootVisitMode::Mark { valid_ptrs } => {
                 mark_precise_root(PreciseRoot::GcPointer(addr), valid_ptrs);
-                None
             }
-            RuntimeRootVisitMode::CopyingCheck { checker } => {
-                checker.check_addr(addr);
-                None
-            }
-            RuntimeRootVisitMode::CopyingMark { collector } => {
-                collector.visit_raw_addr::<{ cfg!(test) }>(addr)
-            }
-            RuntimeRootVisitMode::CopyingRewrite { collector } => collector.rewrite_raw_addr(addr),
-            RuntimeRootVisitMode::Rewrite { valid_ptrs } => try_rewrite_raw_addr(addr, valid_ptrs),
-            RuntimeRootVisitMode::Verify { context, visit, .. } => visit(
-                context,
-                diagnostic::DiagnosticRootSlot::Tagged(addr, copy_tag),
-            )
-            .map(|addr| addr as usize),
             RuntimeRootVisitMode::Copy { mark } => {
                 (*mark)(f64::from_bits(copy_tag | (addr as u64 & POINTER_MASK)));
-                None
             }
         }
     }
 
-    #[inline]
-    pub(super) fn visit_metadata_raw_addr(&mut self, addr: usize) -> Option<usize> {
-        if addr == 0 {
-            return None;
-        }
-        match &mut self.mode {
-            RuntimeRootVisitMode::Rewrite { valid_ptrs } => try_rewrite_raw_addr(addr, valid_ptrs),
-            RuntimeRootVisitMode::CopyingCheck { .. } => None,
-            RuntimeRootVisitMode::CopyingMark { .. } => None,
-            RuntimeRootVisitMode::CopyingRewrite { collector } => collector.rewrite_raw_addr(addr),
-            RuntimeRootVisitMode::Verify { context, visit, .. } => {
-                visit(context, diagnostic::DiagnosticRootSlot::Metadata(addr))
-                    .map(|addr| addr as usize)
+    /// Visit one word of a buffer of handles on the Rust heap. A handle holds
+    /// whatever its producer gave it: a boxed value or a raw address (an
+    /// object, a string, a header). The word keeps alive exactly what the same
+    /// word keeps alive on the thread stack.
+    pub(super) fn visit_held_word(&mut self, word: u64) {
+        // The tests' planted faults. `1`: read the word as a boxed value only,
+        // which leaves a raw address unrooted. `skip`: do not read it.
+        #[cfg(test)]
+        if let Some(fault) = std::env::var_os("PERRY_HELD_WORD_SABOTAGE") {
+            if fault != "skip" {
+                self.visit_nanbox_u64_slot(&mut { word });
             }
-            RuntimeRootVisitMode::Mark { .. } | RuntimeRootVisitMode::Copy { .. } => None,
+            return;
+        }
+        let named = match &mut self.mode {
+            RuntimeRootVisitMode::Mark { valid_ptrs } => {
+                super::noroots::mark_held_word(word, valid_ptrs)
+            }
+            RuntimeRootVisitMode::Copy { mark } => {
+                if word & crate::value::TAG_MASK != 0 {
+                    (*mark)(f64::from_bits(word));
+                    decode_nanboxed_root_word(word).is_some()
+                } else {
+                    let mut named = false;
+                    super::noroots::held_word_starts(word, &mut |start| {
+                        named = true;
+                        (*mark)(f64::from_bits(POINTER_TAG | start as u64));
+                    });
+                    named
+                }
+            }
+        };
+        if let Some(stats) = self.root_source_stats {
+            unsafe {
+                (*stats).record_scan(word != 0, named);
+            }
         }
     }
 
     /// Visit a mutable NaN-boxed JSValue stored as `f64`.
-    /// Returns true when rewrite mode changed the slot.
+    /// Nothing moves: the slot is never changed and the answer is false.
     pub fn visit_nanbox_f64_slot(&mut self, slot: &mut f64) -> bool {
+        #[cfg(feature = "pheap-audit")]
+        crate::pheap::audit::held::slot(slot as *mut f64 as usize, slot.to_bits());
         let bits = slot.to_bits();
         self.record_source_scan_bits(bits);
-        if let Some(new_bits) = self.visit_nanbox_bits(bits) {
-            *slot = f64::from_bits(new_bits);
-            self.record_source_rewrite();
-            true
-        } else {
-            false
-        }
+        self.visit_nanbox_bits(bits);
+        false
     }
 
     /// Visit a mutable NaN-boxed JSValue stored as `u64` bits.
-    /// Returns true when rewrite mode changed the slot.
+    /// Nothing moves: the slot is never changed and the answer is false.
     pub fn visit_nanbox_u64_slot(&mut self, slot: &mut u64) -> bool {
+        #[cfg(feature = "pheap-audit")]
+        crate::pheap::audit::held::slot(slot as *mut u64 as usize, *slot);
         self.record_source_scan_bits(*slot);
-        if let Some(new_bits) = self.visit_nanbox_bits(*slot) {
-            *slot = new_bits;
-            self.record_source_rewrite();
-            true
-        } else {
-            false
-        }
+        self.visit_nanbox_bits(*slot);
+        false
     }
 
     /// Visit an atomic root slot containing NaN-boxed JSValue bits.
@@ -1233,145 +1181,115 @@ impl<'a> RuntimeRootVisitor<'a> {
         &mut self,
         slot: &std::sync::atomic::AtomicU64,
         load_ordering: std::sync::atomic::Ordering,
-        store_ordering: std::sync::atomic::Ordering,
+        _store_ordering: std::sync::atomic::Ordering,
     ) -> bool {
+        #[cfg(feature = "pheap-audit")]
+        crate::pheap::audit::held::slot(slot as *const _ as usize, slot.load(load_ordering));
         let current = slot.load(load_ordering);
         self.record_source_scan_bits(current);
-        if let Some(new_bits) = self.visit_nanbox_bits(current) {
-            slot.store(new_bits, atomic_store_ordering(store_ordering));
-            self.record_source_rewrite();
-            true
-        } else {
-            false
-        }
+        self.visit_nanbox_bits(current);
+        false
     }
 
     /// Visit a raw `f64` slot address when the owner cannot hand out a
     /// Rust `&mut f64` (for example `static mut` storage).
     ///
     /// # Safety
-    /// `slot` must be valid for a read and, in rewrite mode, a write.
+    /// `slot` must be valid for a read.
     pub unsafe fn visit_nanbox_f64_raw_slot(&mut self, slot: *mut f64) -> bool {
         if slot.is_null() {
             return false;
         }
+        #[cfg(feature = "pheap-audit")]
+        crate::pheap::audit::held::slot(slot as usize, (*slot).to_bits());
         let bits = (*slot).to_bits();
         self.record_source_scan_bits(bits);
-        if let Some(new_bits) = self.visit_nanbox_bits(bits) {
-            *slot = f64::from_bits(new_bits);
-            self.record_source_rewrite();
-            true
-        } else {
-            false
-        }
+        self.visit_nanbox_bits(bits);
+        false
     }
 
     /// Visit a `Cell<f64>` that stores a NaN-boxed JSValue.
     pub fn visit_cell_f64_slot(&mut self, slot: &Cell<f64>) -> bool {
+        #[cfg(feature = "pheap-audit")]
+        crate::pheap::audit::held::slot(slot as *const _ as usize, slot.get().to_bits());
         let bits = slot.get().to_bits();
         self.record_source_scan_bits(bits);
-        if let Some(new_bits) = self.visit_nanbox_bits(bits) {
-            slot.set(f64::from_bits(new_bits));
-            self.record_source_rewrite();
-            true
-        } else {
-            false
-        }
+        self.visit_nanbox_bits(bits);
+        false
     }
 
     /// Visit a root slot that stores a raw mutable heap pointer.
     pub fn visit_raw_mut_ptr_slot<T>(&mut self, slot: &mut *mut T) -> bool {
+        #[cfg(feature = "pheap-audit")]
+        crate::pheap::audit::held::slot(slot as *mut _ as usize, *slot as usize as u64);
         self.record_source_scan_addr(*slot as usize);
-        if let Some(new_addr) = self.visit_tagged_raw_addr(*slot as usize, POINTER_TAG) {
-            *slot = new_addr as *mut T;
-            self.record_source_rewrite();
-            true
-        } else {
-            false
-        }
+        self.visit_tagged_raw_addr(*slot as usize, POINTER_TAG);
+        false
     }
 
     /// Visit a root slot that stores a raw const heap pointer.
     pub fn visit_raw_const_ptr_slot<T>(&mut self, slot: &mut *const T) -> bool {
+        #[cfg(feature = "pheap-audit")]
+        crate::pheap::audit::held::slot(slot as *mut _ as usize, *slot as usize as u64);
         self.record_source_scan_addr(*slot as usize);
-        if let Some(new_addr) = self.visit_tagged_raw_addr(*slot as usize, POINTER_TAG) {
-            *slot = new_addr as *const T;
-            self.record_source_rewrite();
-            true
-        } else {
-            false
-        }
+        self.visit_tagged_raw_addr(*slot as usize, POINTER_TAG);
+        false
     }
 
     /// Visit a raw const heap pointer slot, using a specific NaN-box tag
     /// when the visitor is running in compatibility copy mode.
     pub fn visit_tagged_raw_const_ptr_slot<T>(&mut self, slot: &mut *const T, tag: u64) -> bool {
+        #[cfg(feature = "pheap-audit")]
+        crate::pheap::audit::held::slot(slot as *mut _ as usize, *slot as usize as u64);
         self.record_source_scan_addr(*slot as usize);
-        if let Some(new_addr) = self.visit_tagged_raw_addr(*slot as usize, tag) {
-            *slot = new_addr as *const T;
-            self.record_source_rewrite();
-            true
-        } else {
-            false
-        }
+        self.visit_tagged_raw_addr(*slot as usize, tag);
+        false
     }
 
     /// Visit a root slot that stores a raw heap pointer as `usize`.
     pub fn visit_usize_slot(&mut self, slot: &mut usize) -> bool {
+        #[cfg(feature = "pheap-audit")]
+        crate::pheap::audit::held::slot(slot as *mut _ as usize, *slot as u64);
         self.record_source_scan_addr(*slot);
-        if let Some(new_addr) = self.visit_tagged_raw_addr(*slot, POINTER_TAG) {
-            *slot = new_addr;
-            self.record_source_rewrite();
-            true
-        } else {
-            false
-        }
+        self.visit_tagged_raw_addr(*slot, POINTER_TAG);
+        false
     }
 
     /// Visit a raw heap pointer stored as `usize`, using a specific
     /// NaN-box tag when the visitor is running in compatibility copy mode.
     pub fn visit_tagged_usize_slot(&mut self, slot: &mut usize, tag: u64) -> bool {
+        #[cfg(feature = "pheap-audit")]
+        crate::pheap::audit::held::slot(slot as *mut _ as usize, *slot as u64);
         self.record_source_scan_addr(*slot);
-        if let Some(new_addr) = self.visit_tagged_raw_addr(*slot, tag) {
-            *slot = new_addr;
-            self.record_source_rewrite();
-            true
-        } else {
-            false
-        }
+        self.visit_tagged_raw_addr(*slot, tag);
+        false
     }
 
     /// Visit a root slot that stores a raw heap pointer as `i64`.
     pub fn visit_i64_slot(&mut self, slot: &mut i64) -> bool {
+        #[cfg(feature = "pheap-audit")]
+        crate::pheap::audit::held::slot(slot as *mut _ as usize, *slot as u64);
         self.record_source_scan_addr(if *slot > 0 { *slot as usize } else { 0 });
         if *slot <= 0 {
             return false;
         }
-        if let Some(new_addr) = self.visit_tagged_raw_addr(*slot as usize, POINTER_TAG) {
-            *slot = new_addr as i64;
-            self.record_source_rewrite();
-            true
-        } else {
-            false
-        }
+        self.visit_tagged_raw_addr(*slot as usize, POINTER_TAG);
+        false
     }
 
     /// Visit a raw `usize` slot address.
     ///
     /// # Safety
-    /// `slot` must be valid for a read and, in rewrite mode, a write.
+    /// `slot` must be valid for a read.
     pub unsafe fn visit_usize_raw_slot(&mut self, slot: *mut usize) -> bool {
         if slot.is_null() {
             return false;
         }
+        #[cfg(feature = "pheap-audit")]
+        crate::pheap::audit::held::slot(slot as usize, *slot as u64);
         self.record_source_scan_addr(*slot);
-        if let Some(new_addr) = self.visit_tagged_raw_addr(*slot, POINTER_TAG) {
-            *slot = new_addr;
-            self.record_source_rewrite();
-            true
-        } else {
-            false
-        }
+        self.visit_tagged_raw_addr(*slot, POINTER_TAG);
+        false
     }
 
     /// Visit an atomic raw pointer root slot.
@@ -1379,17 +1297,17 @@ impl<'a> RuntimeRootVisitor<'a> {
         &mut self,
         slot: &std::sync::atomic::AtomicPtr<T>,
         load_ordering: std::sync::atomic::Ordering,
-        store_ordering: std::sync::atomic::Ordering,
+        _store_ordering: std::sync::atomic::Ordering,
     ) -> bool {
+        #[cfg(feature = "pheap-audit")]
+        crate::pheap::audit::held::slot(
+            slot as *const _ as usize,
+            slot.load(load_ordering) as usize as u64,
+        );
         let current = slot.load(load_ordering);
         self.record_source_scan_addr(current as usize);
-        if let Some(new_addr) = self.visit_tagged_raw_addr(current as usize, POINTER_TAG) {
-            slot.store(new_addr as *mut T, atomic_store_ordering(store_ordering));
-            self.record_source_rewrite();
-            true
-        } else {
-            false
-        }
+        self.visit_tagged_raw_addr(current as usize, POINTER_TAG);
+        false
     }
 
     /// Visit an atomic `i64` root slot containing a raw heap pointer.
@@ -1397,81 +1315,39 @@ impl<'a> RuntimeRootVisitor<'a> {
         &mut self,
         slot: &std::sync::atomic::AtomicI64,
         load_ordering: std::sync::atomic::Ordering,
-        store_ordering: std::sync::atomic::Ordering,
+        _store_ordering: std::sync::atomic::Ordering,
     ) -> bool {
+        #[cfg(feature = "pheap-audit")]
+        crate::pheap::audit::held::slot(slot as *const _ as usize, slot.load(load_ordering) as u64);
         let current = slot.load(load_ordering);
         self.record_source_scan_addr(if current > 0 { current as usize } else { 0 });
         if current <= 0 {
             return false;
         }
-        if let Some(new_addr) = self.visit_tagged_raw_addr(current as usize, POINTER_TAG) {
-            slot.store(new_addr as i64, atomic_store_ordering(store_ordering));
-            self.record_source_rewrite();
-            true
-        } else {
-            false
-        }
+        self.visit_tagged_raw_addr(current as usize, POINTER_TAG);
+        false
     }
 
-    /// Visit a metadata-only raw heap pointer key. The value is rewritten
-    /// if forwarded, but it is not marked as a root. Mark/copy modes emit
-    /// nothing; post-copy rewrite only follows forwarding pointers that
-    /// already exist.
-    pub fn visit_metadata_usize_slot(&mut self, slot: &mut usize) -> bool {
-        if let Some(new_addr) = self.visit_metadata_raw_addr(*slot) {
-            *slot = new_addr;
-            true
-        } else {
-            false
-        }
+    /// Visit a metadata-only raw heap pointer key: it is not a root and, as
+    /// nothing moves, it is never changed. Always false.
+    pub fn visit_metadata_usize_slot(&mut self, _slot: &mut usize) -> bool {
+        #[cfg(feature = "pheap-audit")]
+        crate::pheap::audit::held::slot(_slot as *mut _ as usize, *_slot as u64);
+        false
     }
 
     /// Visit a metadata-only raw heap pointer key stored as `i64`.
-    pub fn visit_metadata_i64_slot(&mut self, slot: &mut i64) -> bool {
-        if *slot <= 0 {
-            return false;
-        }
-        if let Some(new_addr) = self.visit_metadata_raw_addr(*slot as usize) {
-            *slot = new_addr as i64;
-            true
-        } else {
-            false
-        }
+    pub fn visit_metadata_i64_slot(&mut self, _slot: &mut i64) -> bool {
+        #[cfg(feature = "pheap-audit")]
+        crate::pheap::audit::held::slot(_slot as *mut _ as usize, *_slot as u64);
+        false
     }
 
-    /// Visit a metadata-only NaN-boxed heap pointer.
-    ///
-    /// Unlike `visit_nanbox_f64_slot`, this repairs an address only during a
-    /// rewrite pass and never marks the referent. It is used by weak identity
-    /// side tables whose entries are pruned by the referent's finalizer.
-    pub fn visit_metadata_nanbox_f64_slot(&mut self, slot: &mut f64) -> bool {
-        let bits = slot.to_bits();
-        let tag = bits & TAG_MASK;
-        if !matches!(tag, POINTER_TAG | STRING_TAG | BIGINT_TAG) {
-            return false;
-        }
-        let addr = (bits & POINTER_MASK) as usize;
-        if let Some(new_addr) = self.visit_metadata_raw_addr(addr) {
-            *slot = f64::from_bits(tag | (new_addr as u64 & POINTER_MASK));
-            true
-        } else {
-            false
-        }
-    }
-}
-
-#[inline]
-pub(super) fn atomic_store_ordering(
-    ordering: std::sync::atomic::Ordering,
-) -> std::sync::atomic::Ordering {
-    match ordering {
-        std::sync::atomic::Ordering::Relaxed => std::sync::atomic::Ordering::Relaxed,
-        std::sync::atomic::Ordering::Acquire | std::sync::atomic::Ordering::Release => {
-            std::sync::atomic::Ordering::Release
-        }
-        std::sync::atomic::Ordering::AcqRel => std::sync::atomic::Ordering::Release,
-        std::sync::atomic::Ordering::SeqCst => std::sync::atomic::Ordering::SeqCst,
-        _ => std::sync::atomic::Ordering::SeqCst,
+    /// Visit a metadata-only NaN-boxed heap pointer: never marked, never changed.
+    pub fn visit_metadata_nanbox_f64_slot(&mut self, _slot: &mut f64) -> bool {
+        #[cfg(feature = "pheap-audit")]
+        crate::pheap::audit::held::slot(_slot as *mut _ as usize, _slot.to_bits());
+        false
     }
 }
 
@@ -1488,52 +1364,59 @@ pub(super) fn visit_shadow_stack_root_slots(
         let _phase = super::pin::CopyingWalkPhaseGuard::enter(
             MutableRootSlotKind::NativeStack.walk_phase_name(),
         );
-        stack_maps::visit_stack_map_root_slots(&mut visit)
+        if crate::pheap::scan::scanning() {
+            // No precise stack roots; the scan names them.
+            stack_maps::NativeStackWalkStats::default()
+        } else {
+            stack_maps::visit_stack_map_root_slots(&mut visit)
+        }
     };
     #[cfg(any(test, not(perry_native_stack_maps)))]
-    SHADOW.with(|cell| unsafe {
-        let _phase = super::pin::CopyingWalkPhaseGuard::enter(
-            MutableRootSlotKind::ShadowStack.walk_phase_name(),
-        );
-        let s = &mut *cell.get();
-        if s.len == 0 || s.ptr.is_null() {
-            return;
-        }
-        let mut top = s.frame_top;
-        while top != usize::MAX && top >= SHADOW_STACK_HEADER_SLOTS {
-            let header_base = top - SHADOW_STACK_HEADER_SLOTS;
-            if header_base >= s.len {
-                break;
+    if crate::pheap::scan::sabotage() & crate::pheap::scan::NOSHADOW == 0 {
+        SHADOW.with(|cell| unsafe {
+            let _phase = super::pin::CopyingWalkPhaseGuard::enter(
+                MutableRootSlotKind::ShadowStack.walk_phase_name(),
+            );
+            let s = &mut *cell.get();
+            if s.len == 0 || s.ptr.is_null() {
+                return;
             }
-            let header = *s.ptr.add(header_base);
-            let slot_count = header.bound;
-            let slots_end = top + slot_count;
-            if slots_end > s.len {
-                break;
-            }
-            let base = s.ptr.add(top);
-            for i in 0..slot_count {
-                let entry = base.add(i);
-                if !(*entry).is_active() {
-                    continue;
+            let mut top = s.frame_top;
+            while top != usize::MAX && top >= SHADOW_STACK_HEADER_SLOTS {
+                let header_base = top - SHADOW_STACK_HEADER_SLOTS;
+                if header_base >= s.len {
+                    break;
                 }
-                let bound_ptr = (*entry).bound_ptr();
-                // Unbound entries expose the mirror word itself. `ShadowEntry`
-                // is `#[repr(C)]` with `value` at offset 0, so this is a
-                // correctly-aligned `*mut u64` into the buffer.
-                let ptr = if bound_ptr.is_null() {
-                    std::ptr::addr_of_mut!((*entry).value)
-                } else {
-                    bound_ptr
-                };
-                visit(MutableRootSlot {
-                    kind: MutableRootSlotKind::ShadowStack,
-                    ptr,
-                });
+                let header = *s.ptr.add(header_base);
+                let slot_count = header.bound;
+                let slots_end = top + slot_count;
+                if slots_end > s.len {
+                    break;
+                }
+                let base = s.ptr.add(top);
+                for i in 0..slot_count {
+                    let entry = base.add(i);
+                    if !(*entry).is_active() {
+                        continue;
+                    }
+                    let bound_ptr = (*entry).bound_ptr();
+                    // Unbound entries expose the mirror word itself. `ShadowEntry`
+                    // is `#[repr(C)]` with `value` at offset 0, so this is a
+                    // correctly-aligned `*mut u64` into the buffer.
+                    let ptr = if bound_ptr.is_null() {
+                        std::ptr::addr_of_mut!((*entry).value)
+                    } else {
+                        bound_ptr
+                    };
+                    visit(MutableRootSlot {
+                        kind: MutableRootSlotKind::ShadowStack,
+                        ptr,
+                    });
+                }
+                top = header.value as usize;
             }
-            top = header.value as usize;
-        }
-    });
+        });
+    }
     native_stack_walk
 }
 
@@ -1557,6 +1440,7 @@ pub(super) fn visit_global_root_slots(mut visit: impl FnMut(MutableRootSlot)) {
 
 /// Visit the root slots whose storage is owned by this runtime and can
 /// therefore be rewritten after evacuation.
+#[cfg(test)]
 pub(super) fn visit_mutable_root_slots(
     mut visit: impl FnMut(MutableRootSlot),
 ) -> stack_maps::NativeStackWalkStats {
@@ -1599,10 +1483,10 @@ pub(super) fn mark_mutable_root_slots_step(
 
             let bits = slot.read();
             record_mutable_slot_scan_source(slot, bits, valid_ptrs, &mut root_sources);
-            if matches!(slot.kind, MutableRootSlotKind::ShadowStack) {
-                if let Some(stats) = shadow_stats.as_mut() {
-                    stats.record_scan(bits);
-                }
+            if matches!(slot.kind, MutableRootSlotKind::ShadowStack)
+                && let Some(stats) = shadow_stats.as_mut()
+            {
+                stats.record_scan(bits);
             }
             if bits != 0 {
                 mark_mutable_slot(slot, bits, valid_ptrs);
@@ -1654,15 +1538,13 @@ pub(super) fn mark_mutable_root_slots_step(
 
 #[inline]
 pub(super) fn shadow_slot_pointer_root(bits: u64) -> bool {
-    let tag = bits & TAG_MASK;
-    let addr = bits & POINTER_MASK;
-    addr != 0 && (tag == POINTER_TAG || tag == STRING_TAG || tag == BIGINT_TAG)
+    crate::value::is_heap_ref_bits(bits) && crate::value::heap_ref_addr(bits) != 0
 }
 
 #[inline]
 pub(super) fn mutable_slot_points_to_valid_root(bits: u64, valid_ptrs: &ValidPointerSet) -> bool {
     if shadow_slot_pointer_root(bits) {
-        let addr = (bits & POINTER_MASK) as usize;
+        let addr = crate::value::heap_ref_addr(bits);
         return valid_ptrs.contains(&addr);
     }
     let raw_ptr = bits as usize;
@@ -1704,42 +1586,6 @@ pub(super) fn record_mutable_slot_scan_source(
 }
 
 #[inline]
-pub(super) fn record_mutable_slot_rewrite_source(
-    slot: MutableRootSlot,
-    root_sources: &mut Option<&mut RootSourcesTraceStats>,
-) {
-    if let Some(sources) = root_sources {
-        root_source_for_mutable_slot(sources, slot.kind).record_rewrite();
-    }
-}
-
-/// Mark mutable roots (shadow-stack slots and registered globals).
-///
-/// Source encoding is shared with rewriting: generated slots hold JSValues,
-/// while legacy untyped shadow frames retain the mixed decoder.
-#[cfg(test)]
-pub(super) fn mark_mutable_root_slots(
-    valid_ptrs: &ValidPointerSet,
-    mut shadow_stats: Option<&mut ShadowRootTraceStats>,
-    mut root_sources: Option<&mut RootSourcesTraceStats>,
-) {
-    let native_stack_walk = visit_mutable_root_slots(|slot| unsafe {
-        let bits = slot.read();
-        record_mutable_slot_scan_source(slot, bits, valid_ptrs, &mut root_sources);
-        if matches!(slot.kind, MutableRootSlotKind::ShadowStack) {
-            if let Some(stats) = shadow_stats.as_mut() {
-                stats.record_scan(bits);
-            }
-        }
-        if bits == 0 {
-            return;
-        }
-        mark_mutable_slot(slot, bits, valid_ptrs);
-    });
-    record_native_stack_walk_source(native_stack_walk, &mut root_sources);
-}
-
-#[inline]
 pub(super) fn nanboxed_root_header(
     value_bits: u64,
     valid_ptrs: &ValidPointerSet,
@@ -1766,9 +1612,11 @@ pub(super) fn mark_copy_only_scanner_bits(
     valid_ptrs: &ValidPointerSet,
     pin_discoveries: bool,
 ) -> Option<usize> {
-    let Some(header) = nanboxed_root_header(bits, valid_ptrs) else {
-        return None;
-    };
+    // An id names no cell: its provider is told, as by every other root.
+    if super::full_trace::handle_trace_active() {
+        super::full_trace::observe_handle(bits, valid_ptrs);
+    }
+    let header = nanboxed_root_header(bits, valid_ptrs)?;
     unsafe {
         super::root_words::mark_admitted_root_header(header, false);
     }
@@ -1931,12 +1779,11 @@ pub(super) extern "C" fn perry_ffi_mark_root(value: f64, ctx: *mut c_void) {
     }
     if let Some(bytes) =
         mark_copy_only_scanner_bits(value.to_bits(), valid_ptrs, ctx.pin_discoveries)
+        && !ctx.legacy_stats.is_null()
     {
-        if !ctx.legacy_stats.is_null() {
-            unsafe {
-                (*ctx.legacy_stats).pinned_roots += 1;
-                (*ctx.legacy_stats).pinned_bytes += bytes;
-            }
+        unsafe {
+            (*ctx.legacy_stats).pinned_roots += 1;
+            (*ctx.legacy_stats).pinned_bytes += bytes;
         }
     }
 }
@@ -1961,7 +1808,7 @@ pub(crate) fn image_visit_roots(visit: &mut dyn FnMut(u64)) {
     let mut mark = |value: f64| visit(value.to_bits());
     let mut visitor = RuntimeRootVisitor::for_copy(&mut mark);
     visit_ffi_mutable_registered_roots(&mut visitor);
-    let legacy: Vec<fn(&mut dyn FnMut(f64))> = ROOT_SCANNERS.with(|s| s.borrow().clone());
+    let legacy: Vec<RootScanner> = ROOT_SCANNERS.with(|s| s.borrow().clone());
     for scanner in legacy {
         scanner(&mut |value: f64| visit(value.to_bits()));
     }
@@ -1974,6 +1821,34 @@ pub(crate) fn image_visit_roots(visit: &mut dyn FnMut(u64)) {
             sink(value.to_bits());
         }
         scanner(emit, ctx);
+    }
+}
+
+/// Show every slot a registered scanner reads to `pheap::audit::held`.
+#[cfg(feature = "pheap-audit")]
+pub(crate) fn audit_visit_roots() {
+    use crate::pheap::audit::held;
+    ensure_stack_maps_built();
+    held::next_scanner(false);
+    visit_global_root_slots(|slot| held::slot(slot.ptr as usize, unsafe { slot.read() }));
+    let scanners: Vec<MutableRootScannerEntry> =
+        MUTABLE_ROOT_SCANNERS.with(|s| s.borrow().to_vec());
+    for entry in scanners {
+        held::next_scanner(entry.source == MutableRootScannerSource::RuntimeHandles);
+        (entry.scanner)(&mut RuntimeRootVisitor::for_copy(&mut |_| {}));
+    }
+    held::next_scanner(false);
+    visit_ffi_mutable_registered_roots(&mut RuntimeRootVisitor::for_copy(&mut |_| {}));
+    let legacy: Vec<RootScanner> = ROOT_SCANNERS.with(|s| s.borrow().clone());
+    for scanner in legacy {
+        scanner(&mut |value: f64| held::slot(0, value.to_bits()));
+    }
+    extern "C" fn emit(value: f64, _: *mut c_void) {
+        crate::pheap::audit::held::slot(0, value.to_bits());
+    }
+    let ffi: Vec<PerryFfiRootScanner> = FFI_ROOT_SCANNERS.with(|s| s.borrow().clone());
+    for scanner in ffi {
+        scanner(emit, std::ptr::null_mut());
     }
 }
 
@@ -2001,7 +1876,7 @@ pub(crate) fn census_visit_roots(visit: &mut dyn FnMut(&'static str, u64)) {
     let mut mark = |value: f64| visit("ffi_mutable_scanner", value.to_bits());
     let mut visitor = RuntimeRootVisitor::for_copy(&mut mark);
     visit_ffi_mutable_registered_roots(&mut visitor);
-    let legacy: Vec<fn(&mut dyn FnMut(f64))> = ROOT_SCANNERS.with(|s| s.borrow().clone());
+    let legacy: Vec<RootScanner> = ROOT_SCANNERS.with(|s| s.borrow().clone());
     for scanner in legacy {
         scanner(&mut |value: f64| visit("legacy_scanner", value.to_bits()));
     }

@@ -16,7 +16,8 @@
 //! closures: it covers method calls, `for…of`, and `.size` reads uniformly.
 
 use crate::map::MapHeader;
-use crate::object::{js_object_set_field_by_name, ObjectHeader};
+use crate::object::descriptor_state::KeyTarget;
+use crate::object::{ObjectHeader, js_object_set_field_by_name};
 use crate::set::SetHeader;
 use crate::value::{JSValue, POINTER_MASK};
 
@@ -140,24 +141,46 @@ pub(crate) fn plain_collection_default_iteration(value: f64) -> Option<Collectio
     if raw < crate::gc::GC_HEADER_SIZE + 0x1000 {
         return None;
     }
-    if crate::map::is_registered_map(raw) {
-        return collection_has_intrinsic_prototype(raw)
-            .then_some(CollectionBacking::Map(raw as *mut MapHeader));
-    }
-    if crate::set::is_registered_set(raw) {
-        return collection_has_intrinsic_prototype(raw)
-            .then_some(CollectionBacking::Set(raw as *mut SetHeader));
-    }
-    None
+    let collection = if crate::map::is_registered_map(raw) {
+        CollectionBacking::Map(raw as *mut MapHeader)
+    } else if crate::set::is_registered_set(raw) {
+        CollectionBacking::Set(raw as *mut SetHeader)
+    } else {
+        return None;
+    };
+    collection_reads_intrinsic_iterator(collection).then_some(collection)
 }
 
-/// A registered collection inherits `%Map.prototype%` / `%Set.prototype%`
-/// (whose `@@iterator` perry answers intrinsically) exactly when no prototype
-/// is recorded on it. A derived class's instance, or one re-parented with
-/// `Object.setPrototypeOf`, carries its prototype and reads `@@iterator`
-/// through it.
-fn collection_has_intrinsic_prototype(raw: usize) -> bool {
-    super::prototype_chain::object_static_prototype(raw).is_none()
+/// Whether a registered collection reads `@@iterator` from `%Map.prototype%` /
+/// `%Set.prototype%`: it has no prototype of its own and owns no such key, which
+/// `Object.defineProperty` adds without passing [`note_iterator_symbol_write`].
+fn collection_reads_intrinsic_iterator(collection: CollectionBacking) -> bool {
+    let past_own = prototype_past_own_key(collection, |bag| unsafe {
+        let symbol = crate::symbol::well_known_symbol("iterator") as usize;
+        super::shaped_symbols::position(bag, symbol).is_some()
+    });
+    past_own == Some(None)
+}
+
+/// The prototype through which a registered collection reads a key it does not
+/// own: `Some(None)` is the intrinsic one, and `None` means that it owns the key.
+/// `owns` answers for the bag of its own keys. Only an instance of a derived
+/// class, or a collection re-parented with `Object.setPrototypeOf`, records a
+/// prototype. Runs no user code.
+fn prototype_past_own_key(
+    collection: CollectionBacking,
+    owns: impl FnOnce(*mut ObjectHeader) -> bool,
+) -> Option<Option<u64>> {
+    let (raw, obj_type) = match collection {
+        CollectionBacking::Map(map) => (map as usize, crate::gc::GC_TYPE_MAP),
+        CollectionBacking::Set(set) => (set as usize, crate::gc::GC_TYPE_SET),
+    };
+    if !unsafe { super::cell_meta::builtin_cell_has_own_key_or_proto(raw, obj_type) } {
+        return Some(None);
+    }
+    let bag = unsafe { super::cell_meta::cell_expando_get(raw) }?;
+    (!owns(bag))
+        .then(|| unsafe { super::prototype_chain::holder_prototype(KeyTarget::Object(bag)) })
 }
 
 pub(crate) fn subclass_backing_of(value: f64) -> Option<CollectionBacking> {
@@ -274,12 +297,8 @@ pub(crate) fn subclass_has_iterator_override(value: f64) -> bool {
         // Class-method override `*[Symbol.iterator]()` anywhere on the chain.
         // The built-in Map/Set iterator is a runtime default, NOT a class vtable
         // method, so a hit here means the user declared one.
-        let class_id = crate::object::js_object_get_class_id(obj);
-        if class_id != 0 && crate::object::class_method_slot_owner(class_id, "@@iterator").is_some()
-        {
-            return true;
-        }
-        false
+        let class_id = crate::object::object_member_class_id(obj);
+        class_id != 0 && crate::object::class_method_slot_owner(class_id, "@@iterator").is_some()
     }
 }
 
@@ -291,6 +310,23 @@ pub(crate) fn subclass_backing_for_default_iteration(value: f64) -> Option<Colle
         return None;
     }
     subclass_backing_of(value)
+}
+
+/// `value`, when it is a genuine `Map` or `Set` whose `@@iterator` is the
+/// intrinsic one (no own `@@iterator`, no recorded prototype).
+pub(crate) fn default_iteration_collection(value: f64) -> Option<CollectionBacking> {
+    let header = crate::value::addr_class::pointer_value_header(value.to_bits())?;
+    let raw = (value.to_bits() & POINTER_MASK) as usize;
+    let collection = match header.obj_type {
+        crate::gc::GC_TYPE_MAP if crate::map::is_registered_map(raw) => {
+            CollectionBacking::Map(raw as *mut MapHeader)
+        }
+        crate::gc::GC_TYPE_SET if crate::set::is_registered_set(raw) => {
+            CollectionBacking::Set(raw as *mut SetHeader)
+        }
+        _ => return None,
+    };
+    collection_reads_intrinsic_iterator(collection).then_some(collection)
 }
 
 /// `super()` for a `class X extends Map | Set`. `kind`: 0 = Map, 1 = Set.
@@ -565,6 +601,42 @@ mod plain_collection_lane_tests {
             "an ordinary object is not a plain collection"
         );
         assert!(plain_collection_default_iteration(37.0).is_none());
+    }
+
+    /// The lane is what copies the entries of `[...m]` and `Array.from(m)`: a
+    /// key other than `@@iterator` must not close it. The keys are defined
+    /// without a write, so the latch does not answer for the lane.
+    #[test]
+    fn lane_declines_an_own_iterator_and_no_other_key() {
+        use crate::object::{exotic_expando, shaped_symbols};
+        ITERATOR_PROTOCOL_TOUCHED.store(false, std::sync::atomic::Ordering::Relaxed);
+        let _no_move = crate::gc::GcSuppressScope::new();
+        let define = |value: f64, symbol: &str, getter: bool| {
+            let addr = (value.to_bits() & POINTER_MASK) as usize;
+            let symbol = crate::symbol::well_known_symbol(symbol) as usize;
+            let defined = unsafe {
+                if getter {
+                    shaped_symbols::define_accessor(addr, symbol, 0, 0)
+                } else {
+                    shaped_symbols::define(addr, symbol, 1.0_f64.to_bits(), 0)
+                }
+            };
+            assert!(defined, "the collection has a holder for its own keys");
+        };
+        for getter in [false, true] {
+            for value in [
+                crate::value::js_nanbox_pointer(crate::map::js_map_alloc(0) as i64),
+                crate::value::js_nanbox_pointer(crate::set::js_set_alloc(0) as i64),
+            ] {
+                let (addr, kind) = exotic_expando::exotic_expando_kind_of_value(value).unwrap();
+                exotic_expando::value_store(kind, addr, "note", 1.0_f64.to_bits());
+                assert!(plain_collection_default_iteration(value).is_some());
+                define(value, "asyncIterator", getter);
+                assert!(plain_collection_default_iteration(value).is_some());
+                define(value, "iterator", getter);
+                assert!(plain_collection_default_iteration(value).is_none());
+            }
+        }
     }
 
     /// The whole safety argument: once any `@@iterator` write is observed the

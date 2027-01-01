@@ -273,8 +273,8 @@ mod tests {
 
     // ---- through the inliner ------------------------------------------------
 
-    use crate::inline::call_inliner::try_inline_simple_call;
-    use crate::inline::{inline_functions, ExactReceiverFact, ExactReceiverFacts, MethodCandidate};
+    use crate::inline::call_inliner::{InlineScope, try_inline_simple_call};
+    use crate::inline::{ExactReceiverFact, ExactReceiverFacts, MethodCandidate, inline_functions};
     use crate::local_occurrences::WriteCensus;
     use perry_hir::types::{FuncId, LocalId, Type};
     use perry_hir::{CompareOp, Function, Module, Param};
@@ -296,6 +296,7 @@ mod tests {
                     default: None,
                     decorators: Vec::new(),
                     is_rest: false,
+                    optional: false,
                     arguments_object: None,
                 })
                 .collect(),
@@ -334,13 +335,7 @@ mod tests {
     }
 
     fn inline(module: &mut Module) {
-        inline_functions(
-            module,
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-        );
+        inline_functions(module, &HashMap::new(), &HashMap::new(), &HashMap::new());
     }
 
     /// The #10416 repro, end to end: `early(5);` in a function that is not
@@ -493,15 +488,14 @@ mod tests {
             let mut next_local_id = 100;
             try_inline_simple_call(
                 &method_call,
-                &HashMap::new(),
-                methods,
-                &HashMap::new(),
+                InlineScope {
+                    func_candidates: &HashMap::new(),
+                    method_candidates: methods,
+                    census: &WriteCensus::unwritten(),
+                    preserve_loop_closures: false,
+                },
                 &facts,
                 &mut next_local_id,
-                &WriteCensus::unwritten(),
-                None,
-                &HashMap::new(),
-                false,
             )
         };
 

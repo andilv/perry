@@ -175,10 +175,8 @@ pub fn scan_stmt_for_max_local(stmt: &Stmt, max_id: &mut LocalId) {
             }
         }
         Stmt::Expr(e) | Stmt::Throw(e) => scan_expr_for_max_local(e, max_id),
-        Stmt::Return(e, _) => {
-            if let Some(e) = e {
-                scan_expr_for_max_local(e, max_id);
-            }
+        Stmt::Return(Some(e), _) => {
+            scan_expr_for_max_local(e, max_id);
         }
         Stmt::If {
             condition,
@@ -540,6 +538,7 @@ mod tests {
                 default: None,
                 decorators: Vec::new(),
                 is_rest: false,
+                optional: false,
                 arguments_object: None,
             }],
             return_type: Type::Any,
@@ -696,6 +695,7 @@ mod tests {
                     default: None,
                     decorators: Vec::new(),
                     is_rest: false,
+                    optional: false,
                     arguments_object: None,
                 }],
                 return_type: Type::Any,
@@ -746,6 +746,7 @@ mod tests {
                 default: None,
                 decorators: Vec::new(),
                 is_rest: false,
+                optional: false,
                 arguments_object: None,
             }],
             return_type: Type::Any,
@@ -775,6 +776,7 @@ mod tests {
                 default: Some(default_closure),
                 decorators: Vec::new(),
                 is_rest: false,
+                optional: false,
                 arguments_object: None,
             }],
             return_type: Type::Any,
@@ -837,6 +839,7 @@ mod tests {
                 default: Some(default_closure),
                 decorators: Vec::new(),
                 is_rest: false,
+                optional: false,
                 arguments_object: None,
             }],
             return_type: Type::Any,

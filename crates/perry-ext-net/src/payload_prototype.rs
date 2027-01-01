@@ -44,10 +44,8 @@ unsafe extern "C" {
 
 macro_rules! method0 {
     ($name:ident, $body:expr_2021) => {
-        // `$body` is an unsafe fn in some expansions and a safe closure in others.
-        #[allow(unused_unsafe)]
         unsafe extern "C" fn $name(_: *const RawClosureHeader, this: JsThis) -> f64 {
-            unsafe { $body(this.as_f64()) }
+            $body(this.as_f64())
         }
     };
 }
@@ -74,8 +72,36 @@ macro_rules! method3 {
 method3!(connect, socket::connect);
 method3!(write, socket::write);
 method3!(end, socket::end);
-method1!(destroy, socket::destroy);
+unsafe extern "C" fn destroy(
+    _: *const RawClosureHeader,
+    this: JsThis,
+    error: f64,
+    callback: f64,
+) -> f64 {
+    if !socket::is_callback(callback) {
+        return socket::destroy(this.as_f64(), error);
+    }
+    let scope = TransientRootScope::enter();
+    let [owner, error, callback] =
+        [this.as_f64(), error, callback].map(|value| scope.root_nanbox(value));
+    let destroyed = socket::get(owner.get(), "destroyed");
+    let destroyed = JsValue::from_bits(destroyed.to_bits()).to_bool();
+    socket::destroy(owner.get(), error.get());
+    perry_ffi::call_destroy_callback(callback.get(), destroyed, error.get());
+    owner.get()
+}
+unsafe extern "C" fn destroy_soon(_: *const RawClosureHeader, this: JsThis) -> f64 {
+    socket::destroy_soon(this.as_f64())
+}
 method1!(read, socket::read);
+unsafe extern "C" fn unshift(
+    _: *const RawClosureHeader,
+    this: JsThis,
+    chunk: f64,
+    encoding: f64,
+) -> f64 {
+    super::payload_unshift::unshift(this.as_f64(), chunk, encoding)
+}
 method0!(cork, |owner| {
     socket::cork(owner, false);
     p::undefined()
@@ -88,12 +114,10 @@ method0!(reference, |owner| socket::set_ref(owner, true));
 method0!(unreference, |owner| socket::set_ref(owner, false));
 method0!(pause, |owner| socket::set_paused(owner, true));
 method0!(resume, |owner| socket::set_paused(owner, false));
-method0!(reset_destroy, |owner| socket::destroy(
-    owner,
-    p::undefined()
-));
+method0!(reset_destroy, super::payload_reset::reset_and_destroy);
 method0!(address, socket::address);
 method1!(encoding, socket::set_encoding);
+method1!(default_encoding, socket::set_default_encoding);
 method1!(tos, socket::set_tos);
 method0!(get_tos, |owner| socket::get(owner, "typeOfService"));
 unsafe extern "C" fn listen(_: *const RawClosureHeader, this: JsThis, rest: f64) -> f64 {
@@ -196,7 +220,9 @@ socket_getters!(
     remote_address => "remoteAddress", remote_port => "remotePort", remote_family => "remoteFamily",
     readable_state => "_readableState", writable_state => "_writableState",
     flowing => "readableFlowing", closed => "closed", writable_object_mode => "writableObjectMode",
-    readable_object_mode => "readableObjectMode", readable_length => "readableLength"
+    readable_object_mode => "readableObjectMode", readable_length => "readableLength",
+    errored => "errored", readable_aborted => "readableAborted",
+    readable_did_read => "readableDidRead"
 );
 method0!(is_paused, |owner| socket::get(owner, "isPaused"));
 unsafe extern "C" fn listening(_: *const RawClosureHeader, this: JsThis) -> f64 {
@@ -238,32 +264,22 @@ method0!(tls_protocol, |owner| {
     }
 });
 method0!(tls_session_reused, |owner| {
-    let value = p::record_get(socket::state(owner), "sessionSupplied");
-    f64::from_bits(JsValue::from_bool(JsValue::from_bits(value.to_bits()).to_bool()).bits())
+    let reused = p::record_get(socket::state(owner), "sessionReused");
+    f64::from_bits(JsValue::from_bool(JsValue::from_bits(reused.to_bits()).to_bool()).bits())
 });
+// The TLS library does not give out its sessions.
 method0!(tls_session, |owner| {
-    let scope = TransientRootScope::enter();
-    let owner = scope.root_nanbox(owner);
-    let state = scope.root_nanbox(socket::state(owner.get()));
-    let session = scope.root_nanbox(p::record_get(state.get(), "session"));
-    if JsValue::from_bits(session.get().to_bits()).is_pointer() {
-        return session.get();
-    }
-    if !JsValue::from_bits(p::record_get(state.get(), "tlsConnected").to_bits()).to_bool()
-        || JsValue::from_bits(p::record_get(state.get(), "destroyed").to_bits()).to_bool()
-    {
-        return p::undefined();
-    }
-    let der = p::record_get(state.get(), "peerCertificateDer");
-    let bytes = crate::jsvalue_to_socket_bytes(der).unwrap_or_default();
-    if bytes.is_empty() {
-        p::undefined()
-    } else {
-        p::boxed_addr(perry_ffi::alloc_buffer(&bytes[..bytes.len().min(64)]) as i64)
-    }
+    socket::link(owner);
+    p::undefined()
 });
 unsafe extern "C" {
     fn js_tls_client_certificate(owner: i64, own: i32, detailed: f64) -> f64;
+    fn js_tls_client_export_keying_material(
+        owner: i64,
+        length: f64,
+        label: f64,
+        context: f64,
+    ) -> f64;
 }
 method1!(tls_peer_certificate, |owner, detailed| {
     socket::link(owner);
@@ -272,6 +288,19 @@ method1!(tls_peer_certificate, |owner, detailed| {
 method0!(tls_own_certificate, |owner| {
     socket::link(owner);
     unsafe { js_tls_client_certificate(p::raw_owner(owner), 1, p::undefined()) }
+});
+method3!(tls_export, |owner, length, label, context| {
+    socket::link(owner);
+    unsafe { js_tls_client_export_keying_material(p::raw_owner(owner), length, label, context) }
+});
+method1!(tls_max_fragment, |owner, size| {
+    let set = super::payload_tls::set_max_fragment(owner, size);
+    f64::from_bits(JsValue::from_bool(set).bits())
+});
+// The TLS library gives neither side's Finished message.
+method0!(tls_finished, |owner| {
+    socket::link(owner);
+    p::undefined()
 });
 unsafe extern "C" fn tls_upgrade(
     _: *const RawClosureHeader,
@@ -364,7 +393,15 @@ pub(crate) unsafe extern "C" fn install_socket(raw: *mut c_void) {
                 calls(field(this, emit), this = this, args = [str("close"), prim(bool)], throws = host);
                 calls(field(this, emit), this = this, args = [str("close")], throws = host);
                 returns(this)
-            })] reference export crate::payload_prototype::destroy, 1; with_length(1), with_flags(perry_ffi::FN_BUILTIN)), 1);
+            })] reference export crate::payload_prototype::destroy, 2; with_length(2), with_flags(perry_ffi::FN_BUILTIN)), 2);
+        proto.method("destroySoon", perry_ffi::fn_info!(#[realm("node:net.Socket.prototype.destroySoon", effects = {
+                calls(field(this, emit), this = this, args = [str("prefinish")], throws = host);
+                calls(field(this, emit), this = this, args = [str("finish")], throws = host);
+                calls(field(this, emit), this = this, args = [str("error"), fresh(Error.prototype, fields = {code: prim(str), errno: prim(num | undefined), syscall: prim(str | undefined), address: prim(str | undefined), port: prim(num | undefined)})], throws = host);
+                calls(field(this, emit), this = this, args = [str("close"), prim(bool)], throws = host);
+                calls(field(this, emit), this = this, args = [str("close")], throws = host);
+                returns(prim(undefined))
+            })] reference export crate::payload_prototype::destroy_soon, 0; with_length(0), with_flags(perry_ffi::FN_BUILTIN)), 0);
         proto.method("resetAndDestroy", perry_ffi::fn_info!(#[realm("node:net.Socket.prototype.resetAndDestroy", effects = {
                 calls(field(this, emit), this = this, args = [str("connectionAttemptFailed"), prim(str), prim(num), prim(num), fresh(Error.prototype, fields = {code: prim(str), errno: prim(num | undefined), syscall: prim(str | undefined), address: prim(str | undefined), port: prim(num | undefined)})], throws = host);
                 calls(field(this, emit), this = this, args = [str("error"), fresh(Error.prototype, fields = {code: prim(str), errno: prim(num | undefined), syscall: prim(str | undefined), address: prim(str | undefined), port: prim(num | undefined)})], throws = host);
@@ -380,6 +417,14 @@ pub(crate) unsafe extern "C" fn install_socket(raw: *mut c_void) {
                 calls(field(this, emit), this = this, args = [str("close"), prim(bool)], throws = host);
                 returns(prim(str | null) | fresh(Buffer.prototype))
             })] reference export crate::payload_prototype::read, 1; with_length(1), with_flags(perry_ffi::FN_BUILTIN)), 1);
+        proto.method("unshift", perry_ffi::fn_info!(#[realm("node:net.Socket.prototype.unshift", effects = {
+                calls(field(this, emit), this = this, args = [str("data"), prim(str) | fresh(Buffer.prototype)], throws = host);
+                calls(field(this, emit), this = this, args = [str("readable")], throws = host);
+                calls(field(this, emit), this = this, args = [str("error"), fresh(Error.prototype, fields = {code: prim(str)}) | fresh(TypeError.prototype, fields = {code: prim(str)})], throws = host);
+                calls(field(this, emit), this = this, args = [str("close"), prim(bool)], throws = host);
+                throws(fresh(TypeError.prototype));
+                returns(prim(bool))
+            })] reference export crate::payload_prototype::unshift, 2; with_length(2), with_flags(perry_ffi::FN_BUILTIN)), 2);
         methods!(proto; "cork" => cork/0/0);
         proto.method("uncork", perry_ffi::fn_info!(#[realm("node:net.Socket.prototype.uncork", effects = {
                 calls(field(this, emit), this = this, args = [str("drain")], throws = host);
@@ -415,6 +460,7 @@ pub(crate) unsafe extern "C" fn install_socket(raw: *mut c_void) {
                 returns(this)
             })] reference export crate::payload_prototype::timeout, 2; with_length(2), with_flags(perry_ffi::FN_BUILTIN)), 2);
         methods!(proto; "setEncoding" => encoding/1/1);
+        methods!(proto; "setDefaultEncoding" => default_encoding/1/1);
         methods!(proto; "setTypeOfService" => tos/1/1);
         methods!(proto; "getTypeOfService" => get_tos/0/0);
         methods!(proto; "setNoDelay" => no_delay/1/0);
@@ -474,7 +520,8 @@ pub(crate) unsafe extern "C" fn install_socket(raw: *mut c_void) {
             "_readableState" => readable_state, "_writableState" => writable_state,
             "readableFlowing" => flowing, "closed" => closed,
             "writableObjectMode" => writable_object_mode, "readableObjectMode" => readable_object_mode,
-            "readableLength" => readable_length
+            "readableLength" => readable_length, "errored" => errored,
+            "readableAborted" => readable_aborted, "readableDidRead" => readable_did_read
         );
         if let Some(install) = SOCKET_TLS_MEMBERS.get() {
             install(&mut proto);
@@ -483,13 +530,13 @@ pub(crate) unsafe extern "C" fn install_socket(raw: *mut c_void) {
 }
 
 /// The TLS members of a socket, which only a program that reaches TLS links:
-/// the `tls` install (`js_ext_net_tls_install`) sets this before any
-/// socket prototype exists, so a `net` or `child_process` program keeps
+/// the `tls` install (`js_ext_net_tls_install`) and a secure `http2` server
+/// set this before any socket prototype exists, so a `net` or `child_process` program keeps
 /// `net.Socket.prototype` as Node has it and links no TLS code through it.
 static SOCKET_TLS_MEMBERS: std::sync::OnceLock<unsafe fn(&mut PayloadPrototype)> =
     std::sync::OnceLock::new();
 
-pub(crate) fn enable_socket_tls_members() {
+pub fn enable_socket_tls_members() {
     let _ = SOCKET_TLS_MEMBERS.set(install_socket_tls);
 }
 
@@ -501,6 +548,8 @@ unsafe fn install_socket_tls(proto: &mut PayloadPrototype) {
         "getProtocol" => tls_protocol/0/0, "getCipher" => tls_cipher/0/0,
         "getPeerCertificate" => tls_peer_certificate/1/0, "getCertificate" => tls_own_certificate/0/0,
         "getSession" => tls_session/0/0, "isSessionReused" => tls_session_reused/0/0,
+        "exportKeyingMaterial" => tls_export/3/3, "getFinished" => tls_finished/0/0,
+        "getPeerFinished" => tls_finished/0/0, "setMaxSendFragment" => tls_max_fragment/1/1,
         "upgradeToTLS" => tls_upgrade/2/2
     );
     getters!(proto;
@@ -517,10 +566,10 @@ unsafe extern "C" fn setup_listen_handle(
     port: f64,
     _address_type: f64,
     backlog: f64,
-    _fd: f64,
+    fd: f64,
     flags: f64,
 ) -> f64 {
-    super::payload_server::setup_listen_handle(this.as_f64(), address, port, backlog, flags);
+    super::payload_server::setup_listen_handle(this.as_f64(), address, port, backlog, fd, flags);
     p::undefined()
 }
 
@@ -575,7 +624,7 @@ pub(crate) unsafe extern "C" fn install_server(raw: *mut c_void) {
                 calls(field(this, emit), this = this, args = [str("drop")], throws = host);
                 calls(field(this, emit), this = this, args = [str("error"), fresh(Error.prototype, fields = {
                     code: prim(str), errno: prim(num | undefined), syscall: prim(str | undefined),
-                    address: prim(str | undefined), port: prim(num | undefined)})], throws = host);
+                    address: prim(str | null | undefined), port: prim(num | undefined)})], throws = host);
                 // A transport error after accept-start also initiates close.
                 calls(field(this, emit), this = this, args = [str("close")], throws = host);
                 throws(fresh(TypeError.prototype) | fresh(RangeError.prototype));
@@ -586,12 +635,19 @@ pub(crate) unsafe extern "C" fn install_server(raw: *mut c_void) {
             "listen",
             perry_ffi::fn_info!(#[realm("node:net.Server.prototype.listen", effects = {
                 calls(field(this, once), this = this, args = [str("listening"), last_arg], if_callable = 1);
-                reads(field(arg(0), path), field(arg(0), host), field(arg(0), port),
+                reads(field(arg(0), fd), field(arg(0), path), field(arg(0), host), field(arg(0), port),
                     field(arg(0), backlog), field(arg(0), exclusive),
                     field(arg(0), ipv6Only), field(arg(0), reusePort));
+                bind(field(arg(0), signal));
+                coerce(arg(0), ShallowInspect);
+                // The signal closes this server, and 'close' forgets the signal.
+                when(local(0), defined, {
+                    calls(field(this, once), this = this, args = [str("close"), unknown]);
+                    calls(field(this, close), this = this, args = []);
+                });
                 coerce(arg(1), ToPrimitive); coerce(arg(2), ToPrimitive);
-                calls(field(this, _listen2), this = this, args = [prim(str | null), prim(num),
-                    prim(num), prim(num | bool), prim(undefined), prim(num | undefined)]);
+                calls(field(this, _listen2), this = this, args = [prim(str | null), prim(num | null),
+                    prim(num | null), prim(num | bool), prim(num | undefined), prim(num | undefined)]);
                 // A cluster bind can fail before dispatch to the receiver's _listen2.
                 calls(field(this, emit), this = this, args = [str("error"), fresh(Error.prototype, fields = {
                     code: prim(str), errno: prim(num), syscall: prim(str), address: prim(str),

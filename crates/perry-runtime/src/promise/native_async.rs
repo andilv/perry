@@ -10,9 +10,9 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::async_context::{capture_context, scan_snapshot_roots_mut, AsyncContextSnapshot};
+use crate::async_context::{AsyncContextSnapshot, capture_context, scan_snapshot_roots_mut};
 
-use super::{set_promise_context_snapshot, Promise};
+use super::{Promise, set_promise_context_snapshot};
 
 const STATE_PENDING: u8 = 0;
 const STATE_QUEUED: u8 = 1;
@@ -125,7 +125,17 @@ fn registry() -> &'static Mutex<NativeAsyncRegistry> {
     crate::once_init::get_or_init(&REGISTRY, || Mutex::new(NativeAsyncRegistry::default()))
 }
 
+/// No token is live or queued: one load. The event loop asks at every turn, and the
+/// registry's lock would retire the collector's "nothing is due" answer
+/// (`gc::trigger_watermark`), so that the turn works out the whole ladder again.
+fn registry_is_empty() -> bool {
+    ACTIVE_ENTRIES.load(std::sync::atomic::Ordering::Acquire) == 0
+}
+
 pub(super) fn completion_work_pending() -> bool {
+    if registry_is_empty() {
+        return false;
+    }
     REGISTRY.get().is_some_and(|registry| {
         !crate::gc::lock_gc_root_registry(registry)
             .pending
@@ -601,6 +611,9 @@ pub extern "C" fn js_native_async_completion_reject_promise_bits(
 /// Drain queued native async completions on the main thread.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_native_async_process_pending() -> i32 {
+    if registry_is_empty() {
+        return 0;
+    }
     let pending: Vec<usize> = {
         let mut registry = crate::gc::lock_gc_root_registry(registry());
         // Only this agent's completions (#11433, as the stdlib queues do): a
@@ -676,7 +689,7 @@ pub extern "C" fn js_native_async_process_pending() -> i32 {
             promise,
             "native async token pump",
         ));
-        let handle_roots: Vec<_> = handles
+        let handle_roots: crate::gc::RootedSlice<'_> = handles
             .iter()
             .map(|handle| scope.root_nanbox_u64(handle.value_bits))
             .collect();
@@ -748,7 +761,7 @@ pub extern "C" fn js_native_async_drop_promise_token(promise: *mut Promise) {
 pub extern "C" fn js_native_async_has_active() -> i32 {
     #[cfg(not(test))]
     let has_active = {
-        let active = ACTIVE_ENTRIES.load(std::sync::atomic::Ordering::Acquire) != 0;
+        let active = !registry_is_empty();
         #[cfg(debug_assertions)]
         if let Some(registry) = REGISTRY.get() {
             let registry = crate::gc::lock_gc_root_registry(registry);
@@ -771,11 +784,7 @@ pub extern "C" fn js_native_async_has_active() -> i32 {
             .chain(registry.pending.iter())
             .any(|&token_ptr| token_belongs_to_test_thread(token_ptr, thread_id))
     };
-    if has_active {
-        1
-    } else {
-        0
-    }
+    if has_active { 1 } else { 0 }
 }
 
 /// Mutable GC scanner for live native async token slots.

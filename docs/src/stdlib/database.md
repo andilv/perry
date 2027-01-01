@@ -1,11 +1,23 @@
 # Databases
 
-Perry natively implements clients for MySQL, PostgreSQL, SQLite, MongoDB, and Redis.
+This page shows how a program talks to SQLite, PostgreSQL, MySQL, MongoDB and Redis. SQLite is part
+of the program; for the others you need a server.
 
-## MySQL
+| Database | Import | Where it comes from |
+|---|---|---|
+| SQLite | `node:sqlite` | as in Node.js, nothing to install |
+| SQLite | `better-sqlite3` | npm, with [a native addon](../packages/native-addons.md) |
+| PostgreSQL | `pg` or `@perryts/postgres` | npm |
+| MySQL | `mysql2/promise` or `@perryts/mysql` | npm |
+| MongoDB | `mongodb` or `@perryts/mongodb` | npm |
+| Redis | `ioredis` or `@perryts/redis` | npm |
+
+Packages from npm are compiled into your program, see [npm packages](../packages/porting.md).
+
+## SQLite
 
 ```typescript
-{{#include ../../examples/stdlib/database/snippets.ts:mysql}}
+{{#include ../../examples/stdlib/database/snippets.ts:sqlite}}
 ```
 
 ## PostgreSQL
@@ -14,70 +26,13 @@ Perry natively implements clients for MySQL, PostgreSQL, SQLite, MongoDB, and Re
 {{#include ../../examples/stdlib/database/snippets.ts:postgres}}
 ```
 
-## SQLite
+## MySQL
 
 ```typescript
-{{#include ../../examples/stdlib/database/snippets.ts:sqlite}}
+{{#include ../../examples/stdlib/database/snippets.ts:mysql}}
 ```
-
-The CommonJS export of `better-sqlite3` is its database constructor. Its local
-binding does not need to be named `Database`:
-
-```js
-const Better = require("better-sqlite3");
-const db = new Better(":memory:");
-db.close();
-```
-
-### Experimental better-sqlite3 classes
-
-Set `PERRY_BS3_OWNER=1` when running `perry compile` to use the stdlib classes
-throughout that program. The default import and CommonJS export share a
-constructor. Instances support subclassing, ordinary method overrides and
-the named `SqliteError` export. Each call to `prepare` creates a separate
-SQLite statement. Reuse that object for repeated queries.
-
-This opt-in path implements `prepare`, `exec` and `close` on databases and
-`run`, `get`, `all`, `columns`, `raw` and `safeIntegers` on statements.
-The default remains the typed extension. The setting leaves `node:sqlite`
-and `bun:sqlite` unchanged.
-
-### better-sqlite3 statement reuse
-
-The legacy stdlib better-sqlite3 provider uses the connection-owned rusqlite statement
-cache for SQL validation and `run`, `get`, and `all`. The default capacity is
-16 compiled statements per connection. SQL whose Rust whitespace trimming
-would remove more than SQLite's ASCII whitespace is prepared uncached with
-its original bytes, preserving SQLite validation and Unicode identifiers
-(including trailing Unicode inside aliases or comments). Such SQL does not
-promise compilation reuse. SQL handles retain their own raw-mode
-flag and bind parameters separately on every call. Returning a statement to
-the cache clears its bindings. Closing the connection drops its cache.
-
-Reuse is bounded, not a permanent compiled statement per JavaScript handle.
-Eviction, schema changes, and overlapping statement leases can require a new
-compilation. SQLite recompiles changed schemas when stepping; result column
-names and counts are read after that step, including empty query completion.
-Metadata-only `columns()` reads use a fresh preparation without executing SQL.
-These guarantees describe compilation reuse, not a measured latency speedup.
-
-`run()` accepts statement shapes whose results are not used: a row-returning
-statement such as `INSERT ... RETURNING` is stepped to completion, its rows are
-discarded, and the reported change count comes from the connection. A step
-error makes the call fail instead of reporting a completed run, and `get()` /
-`all()` fail rather than returning the rows read before the error.
-
-For a prepared statement, `reader` means the SQL has result columns, even if
-a query returns no rows. It is independent of `readonly`: an
-`INSERT ... RETURNING` statement has `reader === true` and `readonly === false`.
-Reading either property does not execute the statement.
 
 ## MongoDB
-
-`mongodb` has no native binding: `import { MongoClient } from "mongodb"`
-compiles the real npm `mongodb` driver (and `bson`) from source, so the whole
-driver API — cursors, `bulkWrite`, sessions and transactions, change streams —
-behaves as it does on Node.
 
 ```typescript
 {{#include ../../examples/stdlib/database/snippets.ts:mongodb}}
@@ -88,8 +43,3 @@ behaves as it does on Node.
 ```typescript
 {{#include ../../examples/stdlib/database/snippets.ts:redis}}
 ```
-
-## Next Steps
-
-- [Cryptography](crypto.md)
-- [Overview](overview.md) — All stdlib modules

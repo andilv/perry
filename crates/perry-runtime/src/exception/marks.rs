@@ -171,7 +171,13 @@ pub(crate) fn eh_check_enabled() -> bool {
 /// every entry still on the stack must belong to the catching frame or a
 /// frame above it.
 pub(crate) fn check_marks(marks: impl AsRef<[usize]>, sp: usize, stack: &str) {
-    let marks = marks.as_ref();
+    check_mark_list(marks.as_ref(), sp, stack);
+}
+
+/// One copy for all stacks, away from the landing pad's own code.
+#[cold]
+#[inline(never)]
+fn check_mark_list(marks: &[usize], sp: usize, stack: &str) {
     if let Some((i, &m)) = marks.iter().enumerate().find(|&(_, &m)| m < sp) {
         eprintln!(
             "perry: FATAL: PERRY_EH_CHECK: {stack} stack entry {i} of {} (mark {m:#x}) belongs \
@@ -242,7 +248,6 @@ impl<T> CatchStack<T> {
     }
 
     #[inline]
-    #[allow(dead_code)] // mark-stack accessors kept as one complete API
     pub(crate) fn last_mut(&mut self) -> Option<&mut T> {
         self.entries.last_mut().map(|(_, value)| value)
     }
@@ -257,6 +262,16 @@ impl<T> CatchStack<T> {
     #[allow(dead_code)] // mark-stack accessors kept as one complete API
     pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut T> {
         self.entries.get_mut(index).map(|(_, value)| value)
+    }
+
+    /// The value at height `height` (1 is the bottom one) and the mark of the
+    /// frame that pushed it.
+    #[inline(always)]
+    pub(crate) fn at_height(&self, height: usize) -> Option<(usize, T)>
+    where
+        T: Copy,
+    {
+        self.entries.get(height.checked_sub(1)?).copied()
     }
 
     /// The values, bottom to top.
@@ -293,13 +308,15 @@ impl<T> CatchStack<T> {
 
     /// Restore a live prefix captured by a wasm lexical handler. Never
     /// resurrect entries already closed by normal control flow.
-    #[cfg(any(test, target_os = "wasi"))]
+    #[cfg(any(target_os = "wasi", all(test, not(windows))))]
     pub(crate) fn restore_depth(&mut self, depth: usize) {
         debug_assert!(depth <= self.entries.len(), "invalid wasm EH prefix");
         self.entries.truncate(depth);
     }
 
     /// The marks, bottom to top (`PERRY_EH_CHECK`).
+    #[cold]
+    #[inline(never)]
     pub(crate) fn marks(&self) -> Vec<usize> {
         self.entries.iter().map(|&(mark, _)| mark).collect()
     }
@@ -353,6 +370,7 @@ macro_rules! catch_stacks {
             }
             #[cfg(not(test))]
             crate::gc::runtime_handle_stack_restore_to(handle_height);
+            crate::object::field_get_set::accessor_receiver_override_clear();
             $(
                 $(#[$attr])*
                 {
@@ -371,8 +389,14 @@ macro_rules! catch_stacks {
             )*
             crate::ui_text_registry::ui_owners_unwind_to(sp);
             if eh_check_enabled() {
-                $( $(#[$attr])* $check(sp); )*
+                check_managed_stacks(sp);
             }
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn check_managed_stacks(sp: usize) {
+            $( $(#[$attr])* $check(sp); )*
         }
 
         #[cfg(all(test, not(windows)))]
@@ -426,12 +450,10 @@ catch_stacks! {
     check: crate::object::private_lexical_brand_check_marks;
     derived_super_binding: record: derived_super_binding, unwind: crate::object::derived_super_binding_unwind_to,
     check: crate::object::derived_super_binding_check_marks;
+    active_class_evaluation: record: active_class_evaluation, unwind: crate::object::active_class_evaluations_unwind_to,
+    check: crate::object::active_class_evaluations_check_marks;
     private_member_access_hints: record: private_member_access_hints, unwind: crate::object::private_member_access_hints_unwind_to,
     check: crate::object::private_member_access_hints_check_marks;
-    // #10848: a throwing native-namespace override must not leave its pair
-    // marked running.
-    namespace_override: record: namespace_override, unwind: crate::object::namespace_override_unwind_to,
-    check: crate::object::namespace_override_check_marks;
     // A user toString/valueOf/@@toPrimitive that throws must not leave its
     // conversion level counted toward the recursion cap.
     to_primitive: record: to_primitive, unwind: crate::value::to_primitive_levels_unwind_to,
@@ -440,9 +462,17 @@ catch_stacks! {
     // `JSON.stringify` call open (#17144).
     stringify: record: stringify, unwind: crate::json::stringify_calls_unwind_to,
     check: crate::json::stringify_calls_check_marks;
+    // An element whose conversion throws must not leave its array "being
+    // joined": the next join of it would be empty.
+    join_receivers: record: join_receivers, unwind: crate::array::join_receivers::join_receivers_unwind_to,
+    check: crate::array::join_receivers::join_receivers_check_marks;
 }
 
 use std::cell::RefCell;
+
+/// The brand, the receiver of the call (0: not recorded), and whether the body
+/// it was pushed for has started.
+pub(crate) type LexicalBrand = [u64; 3];
 
 /// Every frame-marked stack a landing pad restores, in one per-thread record:
 /// one thread-local access reaches them all, so the wasm EH checkpoint reads
@@ -456,14 +486,15 @@ pub(crate) struct CatchStacks {
     pub(crate) map_foreach: RefCell<CatchStack<usize>>,
     pub(crate) prototype_resolution: RefCell<CatchStack<u64>>,
     pub(crate) static_private_owner: RefCell<CatchStack<u64>>,
-    pub(crate) private_lexical_brand: RefCell<CatchStack<u64>>,
+    pub(crate) private_lexical_brand: RefCell<CatchStack<LexicalBrand>>,
     pub(crate) derived_super_binding:
         RefCell<CatchStack<crate::object::this_binding::DerivedSuperBinding>>,
+    pub(crate) active_class_evaluation: RefCell<CatchStack<u64>>,
     pub(crate) private_member_access_hints:
         RefCell<CatchStack<crate::object::field_get_set::ic_miss::PrivateMemberAccessHint>>,
-    pub(crate) namespace_override: RefCell<CatchStack<(String, String)>>,
     pub(crate) to_primitive: RefCell<CatchStack<()>>,
-    pub(crate) stringify: RefCell<CatchStack<usize>>,
+    pub(crate) stringify: RefCell<CatchStack<crate::json::CallerState>>,
+    pub(crate) join_receivers: RefCell<CatchStack<u64>>,
 }
 
 impl CatchStacks {
@@ -477,10 +508,11 @@ impl CatchStacks {
             static_private_owner: RefCell::new(CatchStack::new()),
             private_lexical_brand: RefCell::new(CatchStack::new()),
             derived_super_binding: RefCell::new(CatchStack::new()),
+            active_class_evaluation: RefCell::new(CatchStack::new()),
             private_member_access_hints: RefCell::new(CatchStack::new()),
-            namespace_override: RefCell::new(CatchStack::new()),
             to_primitive: RefCell::new(CatchStack::new()),
             stringify: RefCell::new(CatchStack::new()),
+            join_receivers: RefCell::new(CatchStack::new()),
         }
     }
 }
@@ -506,7 +538,7 @@ impl<T: 'static> CatchStackKey<T> {
 }
 
 /// The depth of every [`CatchStacks`] stack, read in one access.
-#[cfg(any(test, target_os = "wasi"))]
+#[cfg(any(target_os = "wasi", all(test, not(windows))))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CatchStackDepths {
     pub(crate) context_guards: usize,
@@ -517,13 +549,14 @@ pub(crate) struct CatchStackDepths {
     pub(crate) static_private_owner: usize,
     pub(crate) private_lexical_brand: usize,
     pub(crate) derived_super_binding: usize,
+    pub(crate) active_class_evaluation: usize,
     pub(crate) private_member_access_hints: usize,
-    pub(crate) namespace_override: usize,
     pub(crate) to_primitive: usize,
     pub(crate) stringify: usize,
+    pub(crate) join_receivers: usize,
 }
 
-#[cfg(any(test, target_os = "wasi"))]
+#[cfg(any(target_os = "wasi", all(test, not(windows))))]
 #[inline]
 pub(crate) fn catch_stack_depths() -> CatchStackDepths {
     CATCH_STACKS.with(|s| CatchStackDepths {
@@ -535,10 +568,11 @@ pub(crate) fn catch_stack_depths() -> CatchStackDepths {
         static_private_owner: s.static_private_owner.borrow().len(),
         private_lexical_brand: s.private_lexical_brand.borrow().len(),
         derived_super_binding: s.derived_super_binding.borrow().len(),
+        active_class_evaluation: s.active_class_evaluation.borrow().len(),
         private_member_access_hints: s.private_member_access_hints.borrow().len(),
-        namespace_override: s.namespace_override.borrow().len(),
         to_primitive: s.to_primitive.borrow().len(),
         stringify: s.stringify.borrow().len(),
+        join_receivers: s.join_receivers.borrow().len(),
     })
 }
 

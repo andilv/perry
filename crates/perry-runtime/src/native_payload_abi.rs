@@ -8,7 +8,7 @@
 //! prototype installer, and the payload's size, alignment and vtable. The
 //! payload itself is a `Box<T>` the binding allocates and hands over as a raw
 //! pointer; from then on it is an ordinary payload cell, with every rule of
-//! `docs/native-payload-pattern.md`.
+//! `docs/src/internals/native-payload.md`.
 //!
 //! Every entry point here forwards to the same code the in-tree families use
 //! (`native_payload.rs`), so there is one implementation of the cell, its
@@ -103,8 +103,8 @@ unsafe fn family_cell(
 ) -> Option<*mut crate::native_handle::NativeHandleHeader> {
     let matches = |cell: *mut crate::native_handle::NativeHandleHeader| {
         ((*cell).type_id == family_type_id(family)
-            && crate::native_handle::cell_vtable(cell)? as *const _ == family.vtable)
-            .then_some(cell)
+            && std::ptr::eq(crate::native_handle::cell_vtable(cell)?, family.vtable))
+        .then_some(cell)
     };
     crate::native_payload::payload_cell_of_value(value)
         .and_then(matches)
@@ -508,6 +508,7 @@ mod tests {
     static VTABLE: crate::native_payload::PayloadVTable = crate::native_payload::PayloadVTable {
         drop: drop_bytes,
         stream: None,
+        release: crate::native_payload::ReleaseKind::Foreign,
     };
     /// Once a family adopted its prototype, the realm slot names it: the
     /// constructor is not resolved by module/export name again (a module
@@ -681,7 +682,7 @@ unsafe fn attached_cell(
     vtable: *const crate::native_payload::PayloadVTable,
 ) -> Option<*mut crate::native_handle::NativeHandleHeader> {
     let cell = crate::native_payload::payload_cell_of_value(value)?;
-    (crate::native_handle::cell_vtable(cell)? as *const _ == vtable).then_some(cell)
+    std::ptr::eq(crate::native_handle::cell_vtable(cell)?, vtable).then_some(cell)
 }
 /// # Safety
 /// vtable describes the payload's Rust type and lives forever.

@@ -211,7 +211,7 @@ pub(crate) fn collect_hoisted_callback_calls(method: &Function) -> Vec<HoistedCa
         return Vec::new();
     }
 
-    let reassigned = super::reassigned_locals(&method.body);
+    let reassigned = super::rebound_locals(&method.body);
     let mut alias_edges = Vec::new();
     collect_immutable_alias_edges(&method.body, &mut alias_edges);
     let mut result = BTreeSet::new();
@@ -284,7 +284,7 @@ pub(crate) fn collect_hoisted_callback_calls(method: &Function) -> Vec<HoistedCa
 pub(crate) fn collect_loop_called_callee_bindings(
     body: &[Stmt],
     param_ids: &std::collections::HashSet<u32>,
-    capture_ids: &std::collections::HashMap<u32, u32>,
+    capture_ids: &crate::scope_env::captures::CaptureMap<'_>,
     module_global_ids: &std::collections::HashMap<u32, String>,
     module_reassigned: &std::collections::HashSet<u32>,
 ) -> Vec<(u32, usize)> {
@@ -294,12 +294,12 @@ pub(crate) fn collect_loop_called_callee_bindings(
         if matches!(expr, Expr::Closure { .. }) {
             return;
         }
-        if let Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. } = expr {
-            if let Expr::LocalGet(id) = callee.as_ref() {
-                if loop_depth > 0 && args.len() <= 16 {
-                    out.insert((*id, args.len()));
-                }
-            }
+        if let Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. } = expr
+            && let Expr::LocalGet(id) = callee.as_ref()
+            && loop_depth > 0
+            && args.len() <= 16
+        {
+            out.insert((*id, args.len()));
         }
         perry_hir::walker::walk_expr_children(expr, &mut |child| {
             scan_expr(child, loop_depth, out);

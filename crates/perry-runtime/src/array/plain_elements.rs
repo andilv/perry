@@ -29,11 +29,12 @@
 use crate::array::ArrayHeader;
 use crate::object::ObjectHeader;
 
-/// The largest index a store holds, and the largest gap an add may open past
-/// the store's end: V8's `kMaxGap`. A key past either keeps (or moves) every
-/// index key in the layout.
+/// The largest index an add gives a store ([`reserve`] has no such limit: its
+/// keys are dense), and the largest gap an add may open past the store's end:
+/// V8's `kMaxGap`. A key past either keeps (or moves) every index key in the
+/// layout.
 pub(crate) const PLAIN_ELEMENTS_MAX_GAP: u32 = 1024;
-const PLAIN_ELEMENTS_MAX_INDEX: u32 = 1 << 20;
+pub(crate) const PLAIN_ELEMENTS_MAX_INDEX: u32 = 1 << 20;
 
 /// `obj`'s plain elements store, or null when it has none.
 ///
@@ -119,7 +120,7 @@ pub(crate) unsafe fn set_existing_number_key(
 ///
 /// # Safety
 /// `obj` is a live, unforwarded `GC_TYPE_OBJECT` user pointer.
-unsafe fn admits_store(obj: *mut ObjectHeader, index: u32) -> bool {
+pub(crate) unsafe fn admits_store(obj: *mut ObjectHeader, index: u32) -> bool {
     if index >= PLAIN_ELEMENTS_MAX_GAP {
         return false;
     }
@@ -233,7 +234,7 @@ unsafe fn set_index(obj: *mut ObjectHeader, index: u32, value: f64, admit: bool)
         let scope = crate::gc::RuntimeHandleScope::new();
         let obj_h = scope.root_raw_mut_ptr(obj);
         let value_h = scope.root_nanbox_f64(value);
-        let (_, obj) = obj_h.across_mut::<ObjectHeader, _>(|| install(obj));
+        let (_, obj) = obj_h.across_mut::<ObjectHeader, _>(|| install(obj, 0));
         return put(obj, store_of(obj), index, value_h.get_nanbox_f64());
     }
     if put(obj, store, index, value) {
@@ -245,11 +246,45 @@ unsafe fn set_index(obj: *mut ObjectHeader, index: u32, value: f64, admit: bool)
     false
 }
 
-/// Install an empty store on `obj` and move it to the `OrdinaryIndexed` kind.
+/// Give a plain object the store of its first `length` index keys, none of
+/// them present yet: [`fill`] adds them without growing the store, and
+/// [`filled`] ends the fill.
+///
+/// # Safety
+/// `obj` is a live, unforwarded object that [`admits_store`]. Allocates.
+pub(crate) unsafe fn reserve(obj: *mut ObjectHeader, length: u32) {
+    debug_assert!(admits_store(obj, 0));
+    install(obj, length);
+}
+
+/// Element `index`, a hole until now, = `value` of an object whose store
+/// [`reserve`] made longer than `index`. Does not allocate.
+///
+/// # Safety
+/// `obj` is a live, unforwarded object with such a store. No other code runs
+/// between [`reserve`] and [`filled`].
+pub(crate) unsafe fn fill(obj: *mut ObjectHeader, index: u32, value: f64) {
+    let store = store_of(obj);
+    debug_assert!(!store.is_null() && index < (*store).length);
+    debug_assert!(get(store, index).is_none());
+    crate::array::fill_resolved_array_slot(store, index as usize, value.to_bits());
+}
+
+/// End the fill of a [`reserve`]d store whose first `prefix` elements are all
+/// present.
+///
+/// # Safety
+/// As [`fill`].
+pub(crate) unsafe fn filled(obj: *mut ObjectHeader, prefix: u32) {
+    crate::array::ek_birth_prefix(store_of(obj), prefix);
+}
+
+/// Install a store of `length` holes on `obj` and move it to the
+/// `OrdinaryIndexed` kind.
 ///
 /// # Safety
 /// As [`set_index`]; allocates.
-unsafe fn install(obj: *mut ObjectHeader) {
+unsafe fn install(obj: *mut ObjectHeader, length: u32) {
     let scope = crate::gc::RuntimeHandleScope::new();
     let obj_h = scope.root_raw_mut_ptr(obj);
     let (_, _) = obj_h.across_mut::<ObjectHeader, _>(|| {
@@ -258,8 +293,8 @@ unsafe fn install(obj: *mut ObjectHeader) {
             crate::object::MetaReason::PlainElements,
         )
     });
-    let (store, obj) =
-        obj_h.across_mut::<ObjectHeader, _>(|| crate::array::js_array_alloc_with_length_exact(0));
+    let (store, obj) = obj_h
+        .across_mut::<ObjectHeader, _>(|| crate::array::js_array_alloc_with_length_exact(length));
     set_head(obj, store);
     let meta = crate::meta_read!(crate::meta_obj_runtime_born!(obj));
     // GC_STORE_AUDIT(POINTER_FREE): scalar classification bit.
@@ -275,7 +310,7 @@ unsafe fn install(obj: *mut ObjectHeader) {
 /// `obj` is a live `GC_TYPE_OBJECT` with a meta record.
 unsafe fn set_head(obj: *mut ObjectHeader, store: *mut ArrayHeader) {
     let meta = crate::meta_read!(crate::meta_obj_runtime_born!(obj));
-    crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).elements) as *const u64);
+    crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).elements));
     // GC_STORE_AUDIT(BARRIERED): meta-record child edge, as `set_elements_head`.
     (*meta).elements = store as u64;
     crate::gc::runtime_write_barrier_slot(

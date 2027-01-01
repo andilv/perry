@@ -95,8 +95,8 @@
 //! site of its own. That is what keeps the invalidation matrix small enough
 //! to enumerate.
 
-use super::header::{array_elements_ptr, array_gc_header, clean_arr_ptr, clean_arr_ptr_mut};
 use super::ArrayHeader;
+use super::header::{array_elements_ptr, array_gc_header, clean_arr_ptr, clean_arr_ptr_mut};
 use crate::codegen_abi::LayoutWord;
 use crate::gc::GC_ARRAY_ELEMENT_SHAPE;
 use std::cell::RefCell;
@@ -165,7 +165,7 @@ crate::perry_thread_local! {
 }
 
 #[cfg(test)]
-std::thread_local! {
+thread_local! {
     static ARRAY_SUBCLASS_PREFIX_STORE_HITS: std::cell::Cell<u64> = const {
         std::cell::Cell::new(0)
     };
@@ -271,9 +271,7 @@ fn element_identity_of_bits(value_bits: u64) -> Option<(u32, LayoutWord)> {
         // implausible magnitudes BEFORE touching `addr - GC_HEADER_SIZE`, and
         // it also rejects small-buffer slab addresses, which are heap-plausible
         // but carry no `GcHeader` at all.
-        let Some(header) = crate::value::addr_class::try_read_gc_header(addr) else {
-            return None;
-        };
+        let header = crate::value::addr_class::try_read_gc_header(addr)?;
         if crate::gc_type_is_not_object!(header.obj_type)
             || header.gc_flags & crate::gc::GC_FLAG_FORWARDED != 0
         {
@@ -440,11 +438,11 @@ pub(crate) unsafe fn forget_element_shape_after_full_prune(user_ptr: usize) {
         !ELEMENT_SHAPES.with(|m| m.borrow().contains_key(&user_ptr)),
         "full death prune left an element-shape record for a swept owner"
     );
-    if let Some(header) = array_gc_header(user_ptr as *const ArrayHeader) {
-        if header_has_bit(header) {
-            clear_bit(header);
-            bump_epoch();
-        }
+    if let Some(header) = array_gc_header(user_ptr as *const ArrayHeader)
+        && header_has_bit(header)
+    {
+        clear_bit(header);
+        bump_epoch();
     }
 }
 

@@ -28,7 +28,7 @@
 //! before JS resumes. An outer command handler reports uncaught exceptions.
 
 #[cfg(any(target_os = "wasi", all(test, not(windows))))]
-mod wasm;
+pub(crate) mod wasm;
 
 pub(crate) mod marks;
 pub use marks::{caller_frame_mark, frame_mark};
@@ -37,7 +37,7 @@ pub(crate) use native_call::catch_native_callback;
 pub(crate) mod throw_leaf;
 use throw_leaf::ThrowKind;
 pub use throw_leaf::{
-    rethrow_caught, throw_core, throw_open, throw_program_value, Caught, CoreError, RootedCaught,
+    Caught, CoreError, RootedCaught, rethrow_caught, throw_core, throw_open, throw_program_value,
 };
 
 struct ExceptionState {
@@ -129,7 +129,7 @@ pub type TrapBody = unsafe extern "C-unwind" fn(*mut core::ffi::c_void);
 // the panic=abort runtime, and that function's LSDA (rust_eh_personality,
 // listing only the shim call) makes every OTHER call site in it a terminate
 // site, so a throw passing through such a frame failed phase 1 with
-// `_URC_FATAL_PHASE1_ERROR` (gap test_gap_7911, run_combinator).
+// `_URC_FATAL_PHASE1_ERROR` (language/promise/promise-all-fast-arm, run_combinator).
 unsafe extern "C" {
     /// The landing-pad shim (`src/ffi/perry_trap.ll`, compiled by build.rs):
     /// `invoke body(ctx)` under a catch-all pad with Perry's personality,
@@ -164,8 +164,41 @@ pub(crate) fn worker_base_handoff_pending() -> bool {
 /// Shadow-stack targets (and the runtime's own tests) also keep the shadow
 /// frame depth here: compiled frames push shadow frames, and a shadow frame
 /// is restored by the frame that holds its handle — for a trap, this frame.
-#[inline]
+///
+/// The pad disarms the inherited-accessor receiver. A trap entered inside an
+/// armed prototype read goes on with that read, so it gets its receiver back.
+/// One copy: `trap_with` is compiled into every caller of [`trap`].
+#[inline(never)]
 unsafe fn trap_raw<const BASE: bool>(body: TrapBody, ctx: *mut core::ffi::c_void) -> bool {
+    if crate::object::field_get_set::accessor_receiver_override_armed() {
+        return trap_in_armed_read::<BASE>(body, ctx);
+    }
+    trap_shim::<BASE>(body, ctx)
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn trap_in_armed_read<const BASE: bool>(
+    body: TrapBody,
+    ctx: *mut core::ffi::c_void,
+) -> bool {
+    use crate::object::field_get_set::{
+        accessor_receiver_override_begin as begin, accessor_receiver_override_take as take,
+    };
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let armed = take().map(|receiver| {
+        begin(receiver);
+        scope.root_nanbox_f64(receiver)
+    });
+    let returned = trap_shim::<BASE>(body, ctx);
+    if let (false, Some(receiver)) = (returned, armed) {
+        begin(receiver.get_nanbox_f64());
+    }
+    returned
+}
+
+#[inline(never)]
+unsafe fn trap_shim<const BASE: bool>(body: TrapBody, ctx: *mut core::ffi::c_void) -> bool {
     #[cfg(not(target_os = "wasi"))]
     {
         #[cfg(any(test, not(perry_native_stack_maps)))]
@@ -206,7 +239,16 @@ pub fn trap<R>(f: impl FnOnce() -> R) -> Option<R> {
 /// runs under the next `trap`, so a throw out of that listener lands here
 /// again; that throw ends the process (exit 7), so the loop runs at most twice.
 pub(crate) fn with_uncaught_trap<F: FnOnce()>(f: F) {
+    with_uncaught_trap_and(f, || ());
+}
+
+/// [`with_uncaught_trap`], with `left` run once `f` has returned or thrown and
+/// before a listener hears of the throw. `left` runs no JS, but it may collect
+/// (a `GcSuppressScope` runs an owed collection when it ends), so what it holds
+/// is rooted.
+pub(crate) fn with_uncaught_trap_and<F: FnOnce(), L: FnOnce()>(f: F, left: L) {
     let mut f = Some(f);
+    let mut left = Some(left);
     loop {
         let completed = trap(|| {
             if let Some(f) = f.take() {
@@ -217,9 +259,36 @@ pub(crate) fn with_uncaught_trap<F: FnOnce()>(f: F) {
                 crate::os_hook_slots::emit_process_uncaught_exception(exc);
             }
         });
+        if let Some(left) = left.take() {
+            left();
+        }
         if completed.is_some() {
             break;
         }
+    }
+}
+
+/// Evaluate the program's modules, for a program that reports their error and
+/// goes on (codegen's `evaluates_under_trap`). A throw out of them abandons the
+/// evaluation. When a listener takes it `main` goes on to the event loop, as
+/// Node does; otherwise the process ends. A CommonJS entry reports at once, an
+/// ES module entry through promise jobs (`async_module::report_entry_error`).
+///
+/// # Safety
+/// `evaluate` is codegen's `ptrtoint` of an `extern "C-unwind" fn()`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn js_run_entry(evaluate: i64, esm: i32) {
+    let evaluate: extern "C-unwind" fn() =
+        unsafe { std::mem::transmute::<usize, _>(evaluate as usize) };
+    if esm == 0 {
+        with_uncaught_trap(evaluate);
+    } else if trap(evaluate).is_none() {
+        let error = js_get_exception();
+        js_clear_exception();
+        // A dependency that throws ends the evaluation before the entry marks
+        // the checkpoint; the jobs it queued still run before its ticks.
+        crate::promise::microtasks::js_mark_entry_module_esm();
+        crate::async_module::report_entry_error(error, 4);
     }
 }
 
@@ -291,6 +360,15 @@ pub fn catch_thrown<R>(f: impl FnOnce() -> R) -> Result<R, Caught> {
         Some(r) => Ok(r),
         None => Err(Caught::mint(take_exception())),
     }
+}
+
+/// Run `f` with `flag` set, and give `flag` its former value back when `f`
+/// returns or throws. A drop guard would not do: a throw runs no Rust drop.
+pub(crate) fn with_flag_set<R>(flag: &std::cell::Cell<bool>, f: impl FnOnce() -> R) -> R {
+    let former = flag.replace(true);
+    let result = catch_thrown(f);
+    flag.set(former);
+    result.unwrap_or_else(|caught| rethrow_caught(caught))
 }
 
 /// The pending exception (as [`js_get_exception`], without clearing it) as
@@ -382,9 +460,33 @@ pub(crate) fn exit_on_uncaught_listener_throw(value: f64) -> ! {
     crate::process::exit_without_exit_listeners(7)
 }
 
+/// Run one callback of a host event: a signal, a datagram, a message of a
+/// Worker. An error it throws is an uncaught exception, as Node reports one
+/// out of a callback of its event loop, and `None` is returned; the caller goes
+/// on with its next event.
+///
+/// A throw skips the frames `callback` entered, so it holds the call and no
+/// Rust value that owns memory.
+pub fn run_host_callback<R>(callback: impl FnOnce() -> R) -> Option<R> {
+    let result = trap(callback);
+    if result.is_none() {
+        let error = js_get_exception();
+        js_clear_exception();
+        crate::os_hook_slots::emit_process_uncaught_exception(error);
+    }
+    result
+}
+
 /// End this thread's JS for an uncaught exception: a worker's base trap
-/// takes it, and anywhere else it is printed and the process exits with 1.
+/// takes it, and anywhere else the process ends as [`exit_uncaught`] ends it.
 pub(crate) fn exit_on_uncaught(value: f64) -> ! {
+    hand_to_worker_base(value);
+    exit_uncaught(value)
+}
+
+/// The end for an error that an async hook threw: Node prints it first and then
+/// calls `process.exit(1)`, so the `exit` listeners run after the report.
+pub(crate) fn exit_on_hook_error(value: f64) -> ! {
     hand_to_worker_base(value);
     print_uncaught(value);
     crate::process::exit_after_current_thread_collection_teardown(1)
@@ -416,7 +518,7 @@ pub fn js_call_catching(f: impl FnOnce() -> f64) -> Result<f64, f64> {
 /// threads on Android). An Android app logged a SIGSEGV after the report in
 /// 2 of 3 runs; that the handlers cause it is suspected, not confirmed.
 fn exit_uncaught(value: f64) -> ! {
-    let status = crate::process::run_process_exit_sequence(Some(1));
+    let status = crate::process::run_fatal_exit_sequence(1);
     print_uncaught(value);
     emit_uncaught_backtrace();
     crate::fs::perform_parked_at_exit();
@@ -448,8 +550,8 @@ fn exit_uncaught(value: f64) -> ! {
 /// rethrown, or reaches the uncaught path is visible at its origin. Parsed by
 /// value and read once; with the knob off a throw pays one cached load.
 fn trace_throw_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *crate::once_init::get_or_init(&ON, || {
+    static TRACE_THROW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *crate::once_init::get_or_init(&TRACE_THROW, || {
         matches!(
             std::env::var("PERRY_TRACE_THROW").ok().as_deref(),
             Some("1") | Some("on") | Some("true")
@@ -598,13 +700,7 @@ pub extern "C" fn js_get_exception() -> f64 {
 /// Check if there's an active exception
 #[unsafe(no_mangle)]
 pub extern "C" fn js_has_exception() -> i32 {
-    with_exception_state(|s| unsafe {
-        if (*s).has_exception {
-            1
-        } else {
-            0
-        }
-    })
+    with_exception_state(|s| unsafe { if (*s).has_exception { 1 } else { 0 } })
 }
 
 /// Clear the current exception
@@ -622,22 +718,6 @@ crate::cteval!(pure);
 #[unsafe(no_mangle)]
 pub extern "C" fn js_catch_enter() -> f64 {
     take_exception()
-}
-
-/// Mark entering a finally block
-#[unsafe(no_mangle)]
-pub extern "C" fn js_enter_finally() {
-    with_exception_state(|s| unsafe {
-        (*s).in_finally = true;
-    });
-}
-
-/// Mark leaving a finally block
-#[unsafe(no_mangle)]
-pub extern "C" fn js_leave_finally() {
-    with_exception_state(|s| unsafe {
-        (*s).in_finally = false;
-    });
 }
 
 /// Read a StringHeader into an owned Rust String (empty on null/garbage).
@@ -684,14 +764,6 @@ pub(crate) unsafe fn string_header_to_string(ptr: *const crate::string::StringHe
 /// collapsed one arm of an A/B (ZOD-NOTES §3, fixed in #7993). A new knob does
 /// not get to repeat that.
 fn emit_uncaught_backtrace() {
-    let on = cfg!(perry_diagnostics)
-        && matches!(
-            std::env::var("PERRY_UNCAUGHT_BACKTRACE").ok().as_deref(),
-            Some("1") | Some("on") | Some("true")
-        );
-    if !on {
-        return;
-    }
     // glibc-only pair; musl has no `backtrace`, so this block must not be
     // selected there (E0425 at release time on the musl leg).
     #[cfg(all(
@@ -699,6 +771,14 @@ fn emit_uncaught_backtrace() {
         any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
     ))]
     {
+        let on = cfg!(perry_diagnostics)
+            && matches!(
+                std::env::var("PERRY_UNCAUGHT_BACKTRACE").ok().as_deref(),
+                Some("1") | Some("on") | Some("true")
+            );
+        if !on {
+            return;
+        }
         const MAX_FRAMES: usize = 96;
         let mut frames = [std::ptr::null_mut::<libc::c_void>(); MAX_FRAMES];
         eprintln!("--- native backtrace at the uncaught throw ---");
@@ -750,13 +830,29 @@ pub(crate) unsafe fn uncaught_native_error_report(eh: *mut crate::error::ErrorHe
     }
 }
 
+/// The text of a thrown object's `message` or `stack`.
+fn uncaught_member_text(value: f64) -> String {
+    let text = crate::value::js_jsvalue_to_string(crate::builtins::key_as_text(value));
+    unsafe { string_header_to_string(text) }
+}
+
 /// Best-effort display of a thrown value for uncaught-exception reporting.
 /// Matches Node semantics roughly: Errors print `name: message` + stack,
 /// regular objects probe for `.message`/`.stack`, everything else goes
 /// through the generic `js_jsvalue_to_string` (which handles strings,
 /// numbers, booleans, arrays, user `[Symbol.toPrimitive]`, etc.).
 pub(crate) fn print_uncaught(value: f64) {
-    let bits = value.to_bits();
+    use crate::object_value_doors::object_door;
+    if let Some(print) = object_door!(PRINT_UNCAUGHT, print_uncaught_value) {
+        print(value);
+    }
+}
+
+/// The body of [`print_uncaught`].
+pub(crate) fn print_uncaught_value(value: f64) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let value = scope.root_nanbox_f64(crate::builtins::key_as_text(value));
+    let bits = value.get_nanbox_u64();
     let top16 = bits >> 48;
 
     if top16 == 0x7FFD {
@@ -780,22 +876,21 @@ pub(crate) fn print_uncaught(value: f64) {
                 // Node does for thrown non-Error objects. Users commonly
                 // throw custom error shapes like `{ message, stack }` or
                 // user-class instances that carry those fields.
-                let msg_key = crate::string::js_string_from_bytes(b"message".as_ptr(), 7);
-                let stack_key = crate::string::js_string_from_bytes(b"stack".as_ptr(), 5);
-                let msg_val = crate::object::js_object_get_field_by_name_f64(
-                    ptr as *const crate::object::ObjectHeader,
-                    msg_key as *const crate::string::StringHeader,
-                );
-                let stack_val = crate::object::js_object_get_field_by_name_f64(
-                    ptr as *const crate::object::ObjectHeader,
-                    stack_key as *const crate::string::StringHeader,
-                );
-                let msg_str_ptr = crate::value::js_jsvalue_to_string(msg_val);
-                let msg_str = unsafe { string_header_to_string(msg_str_ptr) };
+                let member = |key: &[u8]| {
+                    let key = crate::string::js_string_from_bytes(key.as_ptr(), key.len() as u32);
+                    let object = (value.get_nanbox_u64() & 0x0000_FFFF_FFFF_FFFF) as usize;
+                    scope.root_nanbox_f64(crate::object::js_object_get_field_by_name_f64(
+                        object as *const crate::object::ObjectHeader,
+                        key,
+                    ))
+                };
+                let msg_val = member(b"message");
+                let stack_val = member(b"stack");
+                let msg_str = uncaught_member_text(msg_val.get_nanbox_f64());
                 if !msg_str.is_empty() && msg_str != "undefined" {
                     crate::agent_eprintln!("Uncaught exception: {}", msg_str);
                 } else {
-                    let obj_str_ptr = crate::value::js_jsvalue_to_string(value);
+                    let obj_str_ptr = crate::value::js_jsvalue_to_string(value.get_nanbox_f64());
                     let obj_str = unsafe { string_header_to_string(obj_str_ptr) };
                     if obj_str.is_empty() || obj_str == "[object Object]" {
                         crate::agent_eprintln!(
@@ -806,8 +901,7 @@ pub(crate) fn print_uncaught(value: f64) {
                         crate::agent_eprintln!("Uncaught exception: {}", obj_str);
                     }
                 }
-                let stack_str_ptr = crate::value::js_jsvalue_to_string(stack_val);
-                let stack_str = unsafe { string_header_to_string(stack_str_ptr) };
+                let stack_str = uncaught_member_text(stack_val.get_nanbox_f64());
                 if !stack_str.is_empty() && stack_str != "undefined" {
                     crate::agent_eprintln!("{}", stack_str);
                 }
@@ -818,7 +912,7 @@ pub(crate) fn print_uncaught(value: f64) {
         }
     }
 
-    let s_ptr = crate::value::js_jsvalue_to_string(value);
+    let s_ptr = crate::value::js_jsvalue_to_string(value.get_nanbox_f64());
     let s = unsafe { string_header_to_string(s_ptr) };
     if s.is_empty() {
         crate::agent_eprintln!("Uncaught exception: (bits=0x{:016X})", bits);
@@ -853,8 +947,8 @@ pub(crate) fn test_set_exception(value: f64) {
 mod tests {
     use super::*;
     use crate::gc::{
-        js_shadow_frame_pop, js_shadow_frame_push, js_shadow_slot_set, shadow_stack_depth,
-        RuntimeHandleScope,
+        RuntimeHandleScope, js_shadow_frame_pop, js_shadow_frame_push, js_shadow_slot_set,
+        shadow_stack_depth,
     };
 
     /// A trap restores the shadow stack it was entered with: the frames
@@ -888,6 +982,8 @@ mod tests {
     /// The pad's restore rolls the runtime handle stack back to the scopes
     /// that are still live: the trap frame's own scope keeps its handle, the
     /// abandoned frames' handles are gone.
+    // Real handle scopes exist only where the collector does not scan the stack.
+    #[cfg(target_arch = "wasm32")]
     #[test]
     fn a_pad_restores_runtime_handles_across_unwound_frames() {
         #[inline(never)]
@@ -946,6 +1042,18 @@ mod tests {
         assert_eq!(trap(|| 8), Some(8));
     }
 
+    /// `with_flag_set`: the flag has its former value after a return and
+    /// after a throw, and the throw goes on.
+    #[test]
+    fn a_flag_is_reset_when_the_body_throws() {
+        let flag = std::cell::Cell::new(false);
+        assert!(with_flag_set(&flag, || flag.get()));
+        assert!(!flag.get());
+        let thrown: Result<(), f64> = catch_js_throw(|| with_flag_set(&flag, || test_throw(7.5)));
+        assert_eq!(thrown, Err(7.5));
+        assert!(!flag.get());
+    }
+
     /// `catch_js_throw`: Err with the TLS exception cleared.
     #[test]
     fn catch_js_throw_err_clears_exception() {
@@ -969,13 +1077,14 @@ mod tests {
     }
 
     /// A throw from deep inside a trap's body (hundreds of Rust frames, each
-    /// holding a runtime handle) lands in that trap's pad, and the pad rolls
+    /// holding a list of handles) lands in that trap's pad, and the pad rolls
     /// the handle stack back to the trap's entry.
     #[test]
     fn a_throw_at_depth_lands_in_the_trap_pad() {
         #[inline(never)]
         fn descend(n: usize, scope: &RuntimeHandleScope) -> usize {
-            let _h = scope.root_nanbox_f64(f64::from_bits(0x7FFD_0000_0000_0000 | n as u64));
+            // A list of handles has an entry on the handle stack on every target.
+            let _h = scope.root_nanbox_f64_slice(&[n as f64]);
             if n == 0 {
                 test_throw(13.0)
             }

@@ -22,12 +22,12 @@ use super::perex_runtime::{self as host, EngineError, PieceStride};
 use super::perex_strings::read_error;
 use crate::gc::{RuntimeHandle, RuntimeHandleScope};
 use crate::string::{
-    StringHeader, MAX_STRING_LENGTH, STRING_FLAG_HAS_LONE_SURROGATES, STRING_FLAG_WTF8_VALIDATED,
+    MAX_STRING_LENGTH, STRING_FLAG_HAS_LONE_SURROGATES, STRING_FLAG_WTF8_VALIDATED, StringHeader,
 };
 use crate::value::JSValue;
+use perex::Budget;
 use perex::binding::BoundSubject;
 use perex::span::{BoundSpan, ReadProgress, Span};
-use perex::Budget;
 
 #[cfg(test)]
 crate::perry_thread_local! {
@@ -339,7 +339,7 @@ impl Output {
         if flags & STRING_FLAG_WTF8_VALIDATED == 0 {
             // Binding validates (and on success marks) the header, so a
             // payload that is not well-formed is never copied as bytes.
-            let bound = api::bind_heap_subject(*string)?;
+            let bound = api::bind_heap_subject(string.dup())?;
             let validated = string.with_const_ptr::<StringHeader, _>(|s| unsafe {
                 (*s).flags & STRING_FLAG_WTF8_VALIDATED != 0
             });
@@ -393,10 +393,10 @@ impl Output {
         #[cfg(test)]
         OUTPUTS.with(|n| n.set(n.get() + 1));
         let len = self.bytes.len();
-        if len == self.units {
-            if let Some(short) = JSValue::try_short_string(&self.bytes) {
-                return Ok(f64::from_bits(short.bits()));
-            }
+        if len == self.units
+            && let Some(short) = JSValue::try_short_string(&self.bytes)
+        {
+            return Ok(f64::from_bits(short.bits()));
         }
         let limit = api::OUTPUT_BYTES.min(
             u32::MAX as usize - crate::gc::GC_HEADER_SIZE - std::mem::size_of::<StringHeader>() - 7,

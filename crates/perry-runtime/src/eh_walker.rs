@@ -104,7 +104,7 @@ mod arch {
 }
 
 pub(crate) use arch::N_TRACKED;
-use arch::{dwarf_to_idx, D0, FP, LR, RA_IS_COLUMN, SP};
+use arch::{D0, FP, LR, RA_IS_COLUMN, SP, dwarf_to_idx};
 
 /// Register context at a point in the walk (indices: see `arch`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -409,16 +409,16 @@ fn find_eh_frame_images() -> Vec<EhFrameImage> {
         if info.dlpi_phdr.is_null() || info.dlpi_phnum == 0 {
             return 0;
         }
-        let base = info.dlpi_addr as u64;
+        let base = info.dlpi_addr;
         let phdrs =
             unsafe { core::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize) };
         let mut hdr_seg = None;
         let mut text = (u64::MAX, 0u64);
         for ph in phdrs {
-            let lo = base.wrapping_add(ph.p_vaddr as u64);
-            let hi = lo.wrapping_add(ph.p_memsz as u64);
+            let lo = base.wrapping_add(ph.p_vaddr);
+            let hi = lo.wrapping_add(ph.p_memsz);
             if ph.p_type == libc::PT_GNU_EH_FRAME {
-                hdr_seg = Some((lo, ph.p_memsz as u64));
+                hdr_seg = Some((lo, ph.p_memsz));
             } else if ph.p_type == libc::PT_LOAD && ph.p_flags & libc::PF_X != 0 {
                 text = (text.0.min(lo), text.1.max(hi));
             }
@@ -444,8 +444,8 @@ fn find_eh_frame_images() -> Vec<EhFrameImage> {
         }
         // The read-only PT_LOAD that holds .eh_frame bounds the slice.
         let Some(load_end) = phdrs.iter().find_map(|ph| {
-            let lo = base.wrapping_add(ph.p_vaddr as u64);
-            let hi = lo.wrapping_add(ph.p_memsz as u64);
+            let lo = base.wrapping_add(ph.p_vaddr);
+            let hi = lo.wrapping_add(ph.p_memsz);
             (ph.p_type == libc::PT_LOAD && eh_frame_addr >= lo && eh_frame_addr < hi).then_some(hi)
         }) else {
             return 0;
@@ -570,7 +570,7 @@ fn image_generation() -> ImageGeneration {
         data: *mut libc::c_void,
     ) -> libc::c_int {
         let info = unsafe { &*info };
-        unsafe { *(data as *mut ImageGeneration) = (info.dlpi_adds as u64, info.dlpi_subs as u64) };
+        unsafe { *(data as *mut ImageGeneration) = (info.dlpi_adds, info.dlpi_subs) };
         // The counters are process-wide and identical in every callback.
         1
     }
@@ -698,14 +698,14 @@ impl Walker {
             let mut entries = eh_frame.entries(&bases);
             let mut index = Vec::new();
             while let Ok(Some(entry)) = entries.next() {
-                if let gimli::CieOrFde::Fde(partial) = entry {
-                    if let Ok(fde) = partial.parse(EhFrame::cie_from_offset) {
-                        index.push((
-                            fde.initial_address(),
-                            fde.initial_address() + fde.len(),
-                            fde.offset().into(),
-                        ));
-                    }
+                if let gimli::CieOrFde::Fde(partial) = entry
+                    && let Ok(fde) = partial.parse(EhFrame::cie_from_offset)
+                {
+                    index.push((
+                        fde.initial_address(),
+                        fde.initial_address() + fde.len(),
+                        fde.offset().into(),
+                    ));
                 }
             }
             crate::cold_sort::sort_by_u64_key(&mut index, |e| e.0);
@@ -1049,6 +1049,32 @@ pub(crate) fn function_start_for(pc: u64) -> Option<u64> {
     image_function_start(image, pc)
 }
 
+/// Where the function that starts at `start` ends, from the same tables; on
+/// Mach-O from the linker's list of functions. `None` when neither knows it.
+#[cfg(any(
+    target_vendor = "apple",
+    all(target_os = "linux", target_arch = "aarch64")
+))]
+pub(crate) fn function_end_for(start: usize) -> Option<usize> {
+    #[cfg(target_vendor = "apple")]
+    return crate::macho_function_end::function_end(start);
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let walker = locked_walker()?;
+        let image = walker.image_for(start as u64)?;
+        let table = image.image.hdr.as_ref()?.table()?;
+        let fde = table
+            .fde_for_address(
+                &image.eh_frame,
+                &image.bases,
+                start as u64,
+                EhFrame::cie_from_offset,
+            )
+            .ok()?;
+        (fde.initial_address() == start as u64).then(|| start + fde.len() as usize)
+    }
+}
+
 fn image_function_start(image: &WalkerImage, pc: u64) -> Option<u64> {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     if let Some(start) = trace::direct_function_start(&image.image, pc) {
@@ -1077,13 +1103,13 @@ fn gimli_function_start(image: &WalkerImage, pc: u64) -> Option<u64> {
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[path = "eh_walker_trace.rs"]
 mod trace;
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-pub(crate) use trace::{capture_js_return_addresses, capture_return_addresses};
 #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
 pub(crate) use trace::{
-    cfi_function_extent, executable_main, gc_cfi_hole, gc_cfi_object, gc_cfi_step, module_name,
-    GcCfiObject, GcCfiScratch, GcCfiStep,
+    GcCfiObject, GcCfiScratch, GcCfiStep, cfi_function_extent, executable_main, gc_cfi_hole,
+    gc_cfi_object, gc_cfi_step, module_name,
 };
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) use trace::{capture_js_return_addresses, capture_return_addresses};
 /// Indices of the stack and frame pointer in [`WalkRegs::regs`].
 #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
 pub(crate) const SP_INDEX: usize = SP;

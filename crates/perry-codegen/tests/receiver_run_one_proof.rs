@@ -3,7 +3,7 @@
 //! hole, and its key's bit is tested by the head (a read run's read bits, a
 //! store run's store bits) or, for a bit of the other mask, in that record. A
 //! call ends the run; so does a write to the receiver's local.
-use perry_codegen::{compile_module, CompileOptions};
+use perry_codegen::{CompileOptions, compile_module};
 use perry_diagnostics::SourceCache;
 use perry_hir::lower_module;
 use perry_parser::parse_typescript_with_cache;
@@ -65,10 +65,10 @@ fn proofs(body: &str) -> Vec<i64> {
             continue;
         };
         let (_, mask) = a.1.rsplit_once(", ").unwrap();
-        if c.1 == format!("{}, {mask}", a.0) {
-            if let Ok(m) = mask.parse() {
-                out.push(m);
-            }
+        if c.1 == format!("{}, {mask}", a.0)
+            && let Ok(m) = mask.parse()
+        {
+            out.push(m);
         }
     }
     out
@@ -117,6 +117,24 @@ fn a_run_of_stores_proves_the_record_once() {
         "one head for this.x/y/z:\n{set}"
     );
     assert_eq!(labels(set, "l2s.follow"), 2, "two followers:\n{set}");
+}
+
+/// A store that meets a hole asks the leaf and stores at the site, so the
+/// run's record stays proved: the complete store is on the miss arm alone.
+#[test]
+fn a_store_on_a_hole_is_made_at_the_site() {
+    let ir = ir_of(SRC);
+    let set = body(&ir, "E__set");
+    assert_eq!(labels(set, "l2s.fill"), 3, "one question a store:\n{set}");
+    assert_eq!(set.matches("call i32 @perry_hole_fill_admits(").count(), 3);
+    for arm in set.split("\nl2s.fill.").skip(1) {
+        let end = arm.find("\n\n").unwrap_or(arm.len());
+        let br = arm[..end].lines().last().unwrap();
+        assert!(
+            br.contains("label %l2s.hit.") && br.contains("label %l2s.miss."),
+            "the answer picks the site's store or its call: {br}"
+        );
+    }
 }
 
 #[test]

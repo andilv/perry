@@ -3,15 +3,15 @@
 use super::*;
 use crate::array::ArrayHeader;
 use crate::object::ObjectHeader;
+use crate::regex::RegExpHeader;
 use crate::regex::perex_api;
 use crate::regex::perex_memory::MemoryBudget;
 use crate::regex::perex_owner::HeapSubject;
 use crate::regex::perex_runtime as host;
-use crate::regex::RegExpHeader;
 use crate::string::StringHeader;
-use crate::value::{js_nanbox_pointer, TAG_NULL, TAG_UNDEFINED};
-use perex::binding::BoundSubject;
+use crate::value::{TAG_NULL, TAG_UNDEFINED, js_nanbox_pointer};
 use perex::Budget;
+use perex::binding::BoundSubject;
 
 pub(super) fn register_host_roots() {
     // The isolation guard removes the production registry. Restore both the
@@ -111,7 +111,6 @@ fn perex_public_exec_preserves_half_pairs_unset_groups_indices_and_input_identit
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     register_host_roots();
     let scope = RuntimeHandleScope::new();
     let receiver = regex(&scope, "(?<letter>.)(?<optional>x)?", "d");
@@ -126,7 +125,10 @@ fn perex_public_exec_preserves_half_pairs_unset_groups_indices_and_input_identit
     }));
     let original = address::<ArrayHeader>(&result);
     gc_collect_minor();
-    assert_ne!(address::<ArrayHeader>(&result), original);
+    assert!(
+        crate::gc::kept_in_place(address::<ArrayHeader>(&result), original),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
     assert_eq!(bytes(item(&result, 0)), [0xed, 0xa0, 0xbd]);
     assert_eq!(bytes(item(&result, 1)), [0xed, 0xa0, 0xbd]);
     assert_eq!(item(&result, 2).to_bits(), TAG_UNDEFINED);
@@ -165,7 +167,6 @@ fn perex_public_exec_uses_installed_program_and_exact_duplicate_or_astral_names(
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     register_host_roots();
     for (pattern, key, subject, capture) in [
         ("(?<same>a)|(?<same>b)", "same", "b", 2),
@@ -198,7 +199,7 @@ fn perex_public_exec_uses_installed_program_and_exact_duplicate_or_astral_names(
             (*crate::regex::regexp_data_ptr(r)).perex_program as usize
         });
         let input = text(&scope, subject.as_bytes());
-        let cycles = copying_minor_cycles();
+        let cycles = crate::gc::collections_run();
         let found = receiver
             .with_mut_ptr::<RegExpHeader, _>(|receiver| {
                 input.with_const_ptr::<StringHeader, _>(|input| {
@@ -211,12 +212,15 @@ fn perex_public_exec_uses_installed_program_and_exact_duplicate_or_astral_names(
             .unwrap()
             .unwrap();
         let result = scope.root_raw_mut_ptr(found.array);
-        assert!(copying_minor_cycles() > cycles);
-        assert_ne!(
-            receiver.with_const_ptr::<RegExpHeader, _>(|r| unsafe {
-                (*crate::regex::regexp_data_ptr(r)).perex_program as usize
-            }),
-            before
+        assert!(crate::gc::collections_run() > cycles);
+        assert!(
+            crate::gc::kept_in_place(
+                receiver.with_const_ptr::<RegExpHeader, _>(|r| unsafe {
+                    (*crate::regex::regexp_data_ptr(r)).perex_program as usize
+                }),
+                before
+            ),
+            "the installed program is the same cell and was reached"
         );
         let groups = scope.root_nanbox_f64(named(&result, "groups"));
         assert_eq!(bytes(field(&groups, key)), subject.as_bytes());
@@ -241,12 +245,12 @@ fn perex_public_exec_and_test_share_lastindex_and_empty_match_behavior() {
     let receiver = regex(&scope, "a", "g");
     assert_eq!(test(&receiver, &input), 1);
     assert_eq!(
-        receiver.with_const_ptr(|p| crate::regex::regex_last_index_offset(p)),
+        receiver.with_const_ptr(crate::regex::regex_last_index_offset),
         2
     );
     assert_eq!(test(&receiver, &input), 0);
     assert_eq!(
-        receiver.with_const_ptr(|p| crate::regex::regex_last_index_offset(p)),
+        receiver.with_const_ptr(crate::regex::regex_last_index_offset),
         0
     );
     let result = exec(&receiver, &input);
@@ -265,7 +269,7 @@ fn perex_public_exec_and_test_share_lastindex_and_empty_match_behavior() {
     assert_eq!(bytes(item(&result, 0)), b"");
     assert_eq!(named(&result, "index"), 1.0);
     assert_eq!(
-        receiver.with_const_ptr(|p| crate::regex::regex_last_index_offset(p)),
+        receiver.with_const_ptr(crate::regex::regex_last_index_offset),
         1
     );
 }
@@ -301,7 +305,7 @@ fn perex_public_throwing_lastindex_write_releases_native_scratch_and_roots() {
     let thrown = scope.root_nanbox_f64(thrown);
     assert_eq!(bytes(field(&thrown, "name")), b"TypeError");
     assert_eq!(
-        receiver.with_const_ptr(|p| crate::regex::regex_last_index_offset(p)),
+        receiver.with_const_ptr(crate::regex::regex_last_index_offset),
         0
     );
 }
@@ -319,7 +323,6 @@ fn perex_public_nonglobal_test_propagates_lastindex_coercion_throw() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     register_host_roots();
     let scope = RuntimeHandleScope::new();
     let receiver = regex(&scope, "a", "");
@@ -354,7 +357,10 @@ fn perex_public_nonglobal_test_propagates_lastindex_coercion_throw() {
     let error = crate::exception::catch_js_throw(|| test(&receiver, &input)).unwrap_err();
     assert_eq!(error, 731.0);
     assert_eq!(RuntimeHandleScope::active_len_for_tests(), roots);
-    assert_ne!(address::<StringHeader>(&input), before);
+    assert!(
+        crate::gc::kept_in_place(address::<StringHeader>(&input), before),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
 }
 
 #[test]
@@ -362,7 +368,6 @@ fn perex_public_exec_captures_agree_across_inline_and_heap_slots_and_storage() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     register_host_roots();
     let twenty_groups = "(a)".repeat(20);
     let twenty_a = "a".repeat(20);
@@ -418,7 +423,6 @@ fn regexp_cold_birth_keeps_the_realm_intrinsic_after_global_replacement_and_move
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     register_host_roots();
     let scope = RuntimeHandleScope::new();
     let global = scope.root_nanbox_f64(crate::object::js_get_global_this());
@@ -437,9 +441,9 @@ fn regexp_cold_birth_keeps_the_realm_intrinsic_after_global_replacement_and_move
         f64::from_bits(TAG_UNDEFINED),
     );
     // No handle roots the intrinsic and no RegExp has yet carried its shape.
-    let cycles = copying_minor_cycles();
+    let cycles = crate::gc::collections_run();
     gc_collect_minor();
-    assert!(copying_minor_cycles() > cycles);
+    assert!(crate::gc::collections_run() > cycles);
     let receiver = regex(&scope, "a", "");
     let after = crate::object::js_object_get_prototype_of(
         receiver.with_const_ptr::<RegExpHeader, _>(|r| js_nanbox_pointer(r as i64)),

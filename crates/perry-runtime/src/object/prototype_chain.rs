@@ -250,7 +250,7 @@ pub(crate) fn resolution_stack_unwind_to(sp: usize) {
     });
 }
 
-#[cfg(any(test, target_os = "wasi"))]
+#[cfg(any(target_os = "wasi", all(test, not(windows))))]
 pub(crate) fn resolution_stack_restore_depth(depth: usize) {
     PROTOTYPE_RESOLUTION_STACK.with(|stack| {
         stack.borrow_mut().restore_depth(depth);
@@ -616,7 +616,7 @@ fn object_set_static_prototype_link(
                 });
                 obj = moved;
                 let word = proto_handle.get_nanbox_u64();
-                crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).prototype) as *const u64);
+                crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).prototype));
                 (*meta).prototype = word;
                 // GC_STORE_AUDIT(BARRIERED): meta-record prototype slot store —
                 // the record is an arena allocation, so the ordinary
@@ -656,7 +656,7 @@ fn object_set_static_prototype_link(
         let meta = crate::object::descriptor_state::owner_key_target(obj_ptr)
             .meta(crate::object::MetaReason::PrototypeHolder, true);
         if !meta.is_null() {
-            crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).prototype) as *const u64);
+            crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).prototype));
             // GC_STORE_AUDIT(BARRIERED): the bag owns this NaN-boxed prototype
             // edge; the exact metadata-slot barrier follows the store.
             (*meta).prototype = proto_bits;
@@ -747,15 +747,25 @@ pub fn object_static_prototype(obj_ptr: usize) -> Option<u64> {
             _ => {}
         }
     }
-    unsafe {
-        let meta = crate::object::descriptor_state::owner_key_target(obj_ptr)
-            .meta(crate::object::MetaReason::PrototypeHolder, false);
-        if meta.is_null() {
-            return None;
-        }
-        let bits = (*meta).prototype;
-        (bits != 0).then_some(bits)
+    unsafe { holder_prototype(crate::object::descriptor_state::owner_key_target(obj_ptr)) }
+}
+
+/// The prototype recorded for the owner of the property holder `holder`: for a
+/// Map, Set or Date cell it is in the record of the cell's bag, not in the
+/// cell's own.
+///
+/// # Safety
+/// `holder` is a live owner's property holder.
+#[inline]
+pub(crate) unsafe fn holder_prototype(
+    holder: crate::object::descriptor_state::KeyTarget,
+) -> Option<u64> {
+    let meta = holder.meta(crate::object::MetaReason::PrototypeHolder, false);
+    if meta.is_null() {
+        return None;
     }
+    let bits = (*meta).prototype;
+    (bits != 0).then_some(bits)
 }
 
 /// Does the receiver carry an explicitly recorded prototype? A function's is
@@ -890,7 +900,9 @@ unsafe fn class_link_prototype(obj_ptr: usize) -> usize {
     if crate::gc_type_is_not_object!(header.obj_type) {
         return 0;
     }
-    let class_id = (*(obj_ptr as *const crate::ObjectHeader)).class_id;
+    let class_id = crate::object::class_registry::member_class_id(
+        (*(obj_ptr as *const crate::ObjectHeader)).class_id,
+    );
     if class_id == 0 {
         return 0;
     }
@@ -983,7 +995,7 @@ pub(crate) fn object_prototype_is_foreign(obj_ptr: usize) -> bool {
         let class_id = (*obj).class_id;
         !(crate::gc_type_is_object!(header.obj_type)
             && class_id != 0
-            && (*proto).class_id == class_id)
+            && (*proto).class_id == crate::object::class_registry::holder_id(class_id))
     }
 }
 
@@ -1007,7 +1019,7 @@ pub(crate) fn class_default_prototype_superseded(obj_ptr: usize) -> bool {
     let Some(obj) = (unsafe { meta_capable_object(obj_ptr) }) else {
         return false;
     };
-    let class_id = unsafe { (*obj).class_id };
+    let class_id = unsafe { crate::object::class_registry::member_class_id((*obj).class_id) };
     if class_id == 0 {
         return false;
     }
@@ -1016,7 +1028,7 @@ pub(crate) fn class_default_prototype_superseded(obj_ptr: usize) -> bool {
         return false;
     }
     let current = crate::object::class_registry::synthetic_class_prototype_object(class_id);
-    !current.is_null() && current as usize != recorded.as_pointer::<u8>() as usize
+    !current.is_null() && !std::ptr::eq(current, recorded.as_pointer())
 }
 
 /// `%Object.prototype%` of `owner`'s creation realm as an address (0: not
@@ -1123,6 +1135,11 @@ pub(crate) fn resolve_inherited_field_from_prototype(
         }
     }
     let top16 = proto_bits >> 48;
+    // `Object.create(handle)`: the handle's own [[Get]] answers.
+    if top16 == crate::value::HANDLE_TAG >> 48 {
+        let value = super::js_object_get_field_by_name(proto_bits as *const _, key);
+        return (!value.is_undefined()).then_some(value);
+    }
     let proto_ptr = if top16 == 0x7FFD {
         (proto_bits & 0x0000_FFFF_FFFF_FFFF) as usize
     } else if top16 == 0 && crate::value::addr_class::is_above_handle_band(proto_bits as usize) {
@@ -1217,10 +1234,10 @@ mod tests {
         object_link_class_default_prototype(class_default as usize, crate::value::TAG_NULL);
         // The prototype is a shape fact, and a link records no flag: the
         // receiver needs no meta record at all.
-        assert!(unsafe {
-            crate::meta_read!(crate::meta_obj_runtime_born!(class_default as *mut _))
-        }
-        .is_null());
+        assert!(
+            unsafe { crate::meta_read!(crate::meta_obj_runtime_born!(class_default as *mut _)) }
+                .is_null()
+        );
         assert_eq!(
             object_static_prototype(class_default as usize),
             Some(crate::value::TAG_NULL)

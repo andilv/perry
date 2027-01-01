@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::{is_recognized_text_asset, CompilationContext};
+use super::{CompilationContext, is_recognized_text_asset};
 use crate::OutputFormat;
 
 #[derive(Serialize)]
@@ -111,7 +111,10 @@ pub(super) fn write(
     json.push('\n');
     super::cache_files::write_atomic(&path, json)?;
     if matches!(format, OutputFormat::Text) {
-        println!("Asset manifest: {}", path.display());
+        println!(
+            "Asset manifest: {}",
+            crate::cli::paths::plain_paths(&path.to_string_lossy())
+        );
     }
     Ok(())
 }

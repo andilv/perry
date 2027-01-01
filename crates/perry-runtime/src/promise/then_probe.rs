@@ -246,10 +246,10 @@ fn object_prototype_has_no_then() -> bool {
         class_id,
         epoch,
     };
-    if let Some(v) = PROTO_VERDICT.with(|c| c.get()) {
-        if v.signature == now {
-            return v.no_then;
-        }
+    if let Some(v) = PROTO_VERDICT.with(|c| c.get())
+        && v.signature == now
+    {
+        return v.no_then;
     }
 
     // Cold: recompute by asking the real lookup. Guard against re-entry — the
@@ -489,7 +489,7 @@ unsafe fn prove_no_then(value: f64) -> Outcome {
     }
     // Inside a registered arena page ⇒ the `GcHeader` back-read below is real.
     // Also excludes every malloc-backed exotic and every small-id band.
-    if crate::arena::classify_heap_generation(addr) == crate::arena::HeapGeneration::Unknown {
+    if crate::arena::classify_cell_base(addr).is_none() {
         return Outcome::NotArena;
     }
     let Some(gc) = crate::value::addr_class::try_read_gc_header(addr) else {
@@ -659,6 +659,8 @@ mod tests {
         }
     }
 
+    type Mutation = (&'static str, fn(&mut ProtoSignature));
+
     /// The verdict is only reused when EVERY tracked input is unchanged. Each
     /// field below stands for a mutation route into `Object.prototype`
     /// (module docs), so dropping one from the comparison — or from the struct
@@ -669,7 +671,7 @@ mod tests {
         let base = sample_signature();
         assert_eq!(base, sample_signature());
 
-        let mutations: [(&str, fn(&mut ProtoSignature)); 6] = [
+        let mutations: [Mutation; 6] = [
             ("proto_addr — Object.prototype replaced", |s| {
                 s.proto_addr += 8
             }),

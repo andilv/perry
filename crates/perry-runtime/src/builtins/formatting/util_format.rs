@@ -1,9 +1,10 @@
 //! `util.format` / `util.formatWithOptions` / `util.inspect` family —
-//! the printf-style formatter entry points and their `%j` cycle-detection
-//! helpers. Split out of `formatting.rs` to keep that file under the
+//! the printf-style formatter entry points and `%j`'s serialization. Split out of
+//! `formatting.rs` to keep that file under the
 //! file-size gate; the shared per-tag value formatter (`format_jsvalue` /
 //! `format_jsvalue_for_json`) and the deep-equal machinery stay in the parent.
 
+use super::hook_arguments::{boolean, overlay_user_options};
 use super::*;
 
 /// #1002: `util.format(fmt, ...args)` / `util.formatWithOptions(opts,
@@ -22,102 +23,6 @@ use super::*;
 /// When the first array element isn't a string, Node falls back to
 /// space-joining every arg through `util.inspect` — same here, going
 /// through `format_jsvalue` for parity with `console.log`.
-// `%j` must turn circular `JSON.stringify` failures into a whole-placeholder
-// `[Circular]`. Perry's exceptions longjmp through generated try frames, so
-// preflight the JSON-visible graph instead of attempting to catch here.
-unsafe fn util_format_json_arg_has_cycle(value: f64) -> bool {
-    let mut stack = Vec::new();
-    util_format_json_value_has_cycle(value, &mut stack)
-}
-
-unsafe fn util_format_json_value_has_cycle(value: f64, stack: &mut Vec<usize>) -> bool {
-    let jv = JSValue::from_bits(value.to_bits());
-    if jv.is_pointer() {
-        let ptr = jv.as_pointer::<u8>();
-        return util_format_json_ptr_has_cycle(ptr, stack);
-    }
-    // Not a POINTER_TAG value: a primitive. A word whose top 16 bits are
-    // clear is a Number (a denormal, or +0), not a raw pointer.
-    false
-}
-
-unsafe fn util_format_json_ptr_has_cycle(ptr: *const u8, stack: &mut Vec<usize>) -> bool {
-    let addr = ptr as usize;
-    if crate::value::addr_class::is_handle_band(addr)
-        || crate::buffer::is_registered_buffer(addr)
-        || crate::symbol::is_registered_symbol(addr)
-    {
-        return false;
-    }
-    let gc_header = ptr.sub(crate::gc::GC_HEADER_SIZE) as *const crate::gc::GcHeader;
-    match (*gc_header).obj_type {
-        crate::gc_array_type_pat!() => util_format_json_array_has_cycle(ptr, stack),
-        crate::gc_object_type_pat!() => util_format_json_object_has_cycle(ptr, stack),
-        _ => false,
-    }
-}
-
-unsafe fn util_format_json_array_has_cycle(ptr: *const u8, stack: &mut Vec<usize>) -> bool {
-    let addr = ptr as usize;
-    if stack.contains(&addr) {
-        return true;
-    }
-    stack.push(addr);
-
-    let arr = crate::array::clean_arr_ptr(ptr as *const crate::ArrayHeader);
-    if arr.is_null() {
-        stack.pop();
-        return false;
-    }
-    // Own elements only, and no slot past a sparse Array's store.
-    let mut found = false;
-    crate::array::array_for_each_own_element(arr, |_, value| {
-        let bits = value.to_bits();
-        found = bits != crate::value::TAG_UNDEFINED
-            && !crate::json::is_closure_value(bits)
-            && util_format_json_value_has_cycle(value, stack);
-        !found
-    });
-
-    stack.pop();
-    found
-}
-
-unsafe fn util_format_json_object_has_cycle(ptr: *const u8, stack: &mut Vec<usize>) -> bool {
-    let addr = ptr as usize;
-    if stack.contains(&addr) {
-        return true;
-    }
-    stack.push(addr);
-
-    let obj = ptr as *const crate::ObjectHeader;
-    let keys_arr_view = crate::object::object_keys(obj);
-    let keys_arr = keys_arr_view.arr();
-    let found = if keys_arr.is_null() {
-        false
-    } else {
-        let keys_len = keys_arr_view.count();
-        // A1_UNPROVEN: record-first: no proof of the object form at this slot read (kind-A/B question for S0f).
-        let fields_ptr =
-            crate::meta_slots_of!(crate::meta_obj_runtime_born!(ptr as *mut _)) as *const f64;
-        let alloc_limit = crate::object::object_inline_capacity(obj);
-        (0..keys_len).any(|f| {
-            let f = keys_arr_view.storage_slot(f);
-            let bits = if f < alloc_limit {
-                (*fields_ptr.add(f as usize)).to_bits()
-            } else {
-                crate::object::js_object_get_field(obj, f).bits()
-            };
-            bits != crate::value::TAG_UNDEFINED
-                && !crate::json::is_closure_value(bits)
-                && util_format_json_value_has_cycle(f64::from_bits(bits), stack)
-        })
-    };
-
-    stack.pop();
-    found
-}
-
 /// Render a `%o`/`%O` argument the way `util.inspect` does at the top
 /// level: a primitive string is **quoted** (`'hello'`), matching
 /// `js_util_inspect`. `format_jsvalue` alone leaves a top-level string
@@ -138,13 +43,18 @@ unsafe fn util_format_json_object_has_cycle(ptr: *const u8, stack: &mut Vec<usiz
 /// own `toString`, or one declared on a user class's prototype. Arrays, Maps
 /// and Sets carry no reachable `toString` in this model and always inspect.
 ///
-/// Deliberately NOT included, each a separate pre-existing divergence: a Date
-/// (node inspects to the ISO form, perry keeps the `toString` calendar form),
+/// Deliberately NOT included, each a separate pre-existing divergence:
 /// an Error (node's `%s` prints the stack) and a class ref (#9468 /
 /// `value/to_string.rs:1042`). Those are not `GC_TYPE_OBJECT` and keep the
 /// `String()` route.
 unsafe fn util_format_s_inspects(val: f64) -> bool {
     let jv = crate::value::JSValue::from_bits(val.to_bits());
+    if super::is_key(val) {
+        return true;
+    }
+    if jv.is_handle() {
+        return super::native_object::percent_s_inspects(val);
+    }
     if !jv.is_pointer() {
         return false;
     }
@@ -165,7 +75,7 @@ unsafe fn util_format_s_inspects(val: f64) -> bool {
     match header.obj_type {
         crate::gc_array_type_pat!() | crate::gc::GC_TYPE_MAP | crate::gc::GC_TYPE_SET => true,
         crate::gc_object_type_pat!() => !object_has_a_user_to_string(val),
-        _ => false,
+        _ => crate::date::is_date_cell_addr(addr) && !date_has_a_user_conversion(val),
     }
 }
 
@@ -209,11 +119,47 @@ unsafe fn object_has_a_user_to_string(val: f64) -> bool {
         && super::boxed_primitives::boxed_primitive_payload(receiver.get_nanbox_f64()).is_some())
 }
 
+/// Whether the program gave `date`, or a class it is an instance of, its own
+/// `toString` or `[Symbol.toPrimitive]`.
+unsafe fn date_has_a_user_conversion(date: f64) -> bool {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let date = scope.root_nanbox_f64(date);
+    let is_user_function = |method: f64| {
+        !crate::closure::extract_closure_ptr(method).is_null()
+            && !crate::builtin_write_guard::is_builtin_function(method)
+    };
+    let name = crate::string::js_string_from_bytes(b"toString".as_ptr(), 8);
+    let name = f64::from_bits(crate::value::JSValue::string_ptr(name).bits());
+    if crate::value::js_is_truthy(crate::object::js_object_has_own(
+        date.get_nanbox_f64(),
+        name,
+    )) != 0
+        || is_user_function(crate::value::js_get_property(
+            date.get_nanbox_f64(),
+            b"toString".as_ptr() as i64,
+            8,
+        ))
+    {
+        return true;
+    }
+    // The layout knows a method that the class declares, the symbol read does not.
+    let hint = crate::symbol::well_known_symbol("toPrimitive");
+    let declared = crate::object::field_get_set::runtime_read_site::layout_data(
+        date.get_nanbox_f64(),
+        crate::object::field_get_set::runtime_read_site::Key::Symbol(hint as usize),
+    );
+    is_user_function(declared.unwrap_or_else(|| {
+        crate::symbol::js_object_get_symbol_property(
+            date.get_nanbox_f64(),
+            crate::value::js_nanbox_pointer(hint as i64),
+        )
+    }))
+}
+
 fn inspect_format_arg(val: f64) -> String {
-    let jv = crate::value::JSValue::from_bits(val.to_bits());
-    if jv.is_any_string() {
-        let s = jsvalue_string_content(val).unwrap_or_default();
-        super::array_layout::quote_inspect_string(&s)
+    if crate::validators::is_string(val) {
+        let s = super::jsvalue_string_wtf8(val).unwrap_or_default();
+        super::array_layout::inspect_text(&s)
     } else {
         format_jsvalue(val, 0)
     }
@@ -225,8 +171,9 @@ fn inspect_format_arg(val: f64) -> String {
 pub(crate) fn inspect_table_cell(value: f64, collapse: bool) -> String {
     let _settings = InspectSettingsGuard::new(InspectSettings {
         depth: 0,
-        max_array_length: Some(3),
-        break_length: InspectSettings::ONE_LINE,
+        max_array_length: Some(3.0),
+        max_string_length: Some(10_000.0),
+        break_length: Some(f64::INFINITY),
         ..InspectSettings::DEFAULT
     });
     if collapse {
@@ -235,6 +182,47 @@ pub(crate) fn inspect_table_cell(value: f64, collapse: bool) -> String {
     } else {
         inspect_format_arg(value)
     }
+}
+
+/// Expand the specifiers of `fmt`. `placeholder(spec, i, out)` writes argument
+/// `i` as `spec` asks and answers `false`, having written nothing, for a letter
+/// that is no specifier. Returns the text and the first argument not used.
+///
+/// Literal text is copied as UTF-8 slices, so a multi-byte character survives.
+pub(super) fn scan_format(
+    fmt: &str,
+    length: usize,
+    mut placeholder: impl FnMut(u8, usize, &mut String) -> bool,
+) -> (String, usize) {
+    let mut out = String::with_capacity(fmt.len());
+    let mut arg_idx = 1;
+    let bytes = fmt.as_bytes();
+    let mut i = 0;
+    let mut seg_start = 0;
+    while i < bytes.len() {
+        // Every specifier is ASCII; a `%` before any other character is text,
+        // and the segments are cut at character boundaries only.
+        if bytes[i] != b'%' || !bytes.get(i + 1).is_some_and(u8::is_ascii) {
+            i += 1;
+            continue;
+        }
+        out.push_str(&fmt[seg_start..i]);
+        let spec = bytes[i + 1];
+        i += 2;
+        seg_start = i;
+        if spec == b'%' {
+            out.push('%');
+        } else if arg_idx < length && placeholder(spec, arg_idx, &mut out) {
+            arg_idx += 1;
+        } else {
+            // No argument is left, or the letter is no specifier: the text
+            // stays, and Node consumes no argument for it.
+            out.push('%');
+            out.push(spec as char);
+        }
+    }
+    out.push_str(&fmt[seg_start..]);
+    (out, arg_idx)
 }
 
 #[unsafe(no_mangle)]
@@ -256,12 +244,12 @@ pub extern "C" fn js_util_format(arr_ptr: *const crate::array::ArrayHeader) -> f
         let len = (*s_ptr).byte_len as usize;
         let data = (s_ptr as *const u8).add(std::mem::size_of::<crate::string::StringHeader>());
         let bs = std::slice::from_raw_parts(data, len);
-        std::str::from_utf8(bs).unwrap_or("").to_string()
+        crate::util_usv::printable_text(bs).into_owned()
     }
     // Node's `%d` is `Number(value)`, `%i` is `parseInt(value)` and `%f` is
     // `parseFloat(value)`; a Symbol formats as `NaN` for all three.
     fn util_number_placeholder_coerce(val: f64, spec: u8) -> f64 {
-        if unsafe { crate::symbol::js_is_symbol(val) } != 0 {
+        if unsafe { crate::symbol::js_is_symbol(val) } != 0 || super::is_key(val) {
             return f64::NAN;
         }
         match spec {
@@ -295,8 +283,7 @@ pub extern "C" fn js_util_format(arr_ptr: *const crate::array::ArrayHeader) -> f
         // arg with `format_jsvalue` (matches Node's non-string-first
         // util.format codepath).
         let first = arg(0);
-        let first_jv = JSValue::from_bits(first.to_bits());
-        if !first_jv.is_any_string() {
+        if !crate::validators::is_string(first) {
             let mut parts: Vec<String> = Vec::with_capacity(length);
             for i in 0..length {
                 parts.push(format_jsvalue(arg(i), 0));
@@ -312,46 +299,8 @@ pub extern "C" fn js_util_format(arr_ptr: *const crate::array::ArrayHeader) -> f
             return boxed_string(&fmt);
         }
 
-        let mut out = String::with_capacity(fmt.len());
-        let mut arg_idx: usize = 1;
-        let bytes = fmt.as_bytes();
-        let mut i = 0;
-        // Issue #1275: emit literal-text segments as UTF-8 `&str` slices
-        // so multi-byte codepoints (e.g. "…", "é", "中") survive the format
-        // pass. The previous `out.push(byte as char)` cast each UTF-8 byte
-        // to a Latin-1 codepoint and produced mojibake on the terminal.
-        let mut seg_start = 0usize;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b != b'%' || i + 1 >= bytes.len() {
-                i += 1;
-                continue;
-            }
-            // Flush the literal text accumulated since the last % handled.
-            if seg_start < i {
-                out.push_str(&fmt[seg_start..i]);
-            }
-            // Advance the literal-segment cursor past the %spec; the
-            // various branches below all consume exactly 2 bytes via
-            // `i += 2`, so this stays in sync regardless of which arm runs.
-            seg_start = i + 2;
-            let spec = bytes[i + 1];
-            // `%%` → literal `%` (no arg consumed).
-            if spec == b'%' {
-                out.push('%');
-                i += 2;
-                continue;
-            }
-            // Out of args: leave the placeholder untouched (Node does
-            // the same — `util.format("%s %s", "x")` prints `"x %s"`).
-            if arg_idx >= length {
-                out.push('%');
-                out.push(spec as char);
-                i += 2;
-                continue;
-            }
+        let (mut out, mut arg_idx) = scan_format(&fmt, length, |spec, arg_idx, out| {
             let val = arg(arg_idx);
-            arg_idx += 1;
             let jv = JSValue::from_bits(val.to_bits());
             match spec {
                 b's' => {
@@ -363,13 +312,25 @@ pub extern "C" fn js_util_format(arr_ptr: *const crate::array::ArrayHeader) -> f
                         // Node: `inspect(value, { …opts, depth: 0,
                         // colors: false, compact: 3 })` — note depth 0, so a
                         // nested object collapses to `[Object]` (#9463).
-                        let _settings = InspectSettingsGuard::new(InspectSettings {
-                            depth: 0,
-                            ..inspect_settings()
-                        });
-                        out.push_str(&format_jsvalue(val, 0));
+                        let _settings = InspectSettingsGuard::with_options(
+                            InspectSettings {
+                                depth: 0,
+                                colors: false,
+                                compact: true,
+                                is_compact_true: false,
+                                ..inspect_settings()
+                            },
+                            overlay_user_options(&[
+                                ("depth", 0.0),
+                                ("colors", boolean(false)),
+                                ("compact", 3.0),
+                            ]),
+                        );
+                        // Read again: the options can allocate and collect.
+                        out.push_str(&format_jsvalue(arg(arg_idx), 0));
                     } else {
-                        out.push_str(&jsvalue_as_owned_string(val));
+                        // Read again: the question above can run a getter.
+                        out.push_str(&jsvalue_as_owned_string(arg(arg_idx)));
                     }
                 }
                 b'd' => {
@@ -438,13 +399,20 @@ pub extern "C" fn js_util_format(arr_ptr: *const crate::array::ArrayHeader) -> f
                 b'o' => {
                     // Node's `%o` overlays util.inspect options with
                     // showHidden/showProxy and depth: 4.
-                    let _settings = InspectSettingsGuard::new(InspectSettings {
-                        depth: 4,
-                        show_hidden: true,
-                        show_proxy: true,
-                        ..inspect_settings()
-                    });
-                    out.push_str(&inspect_format_arg(val));
+                    let _settings = InspectSettingsGuard::with_options(
+                        InspectSettings {
+                            depth: 4,
+                            show_hidden: true,
+                            show_proxy: true,
+                            ..inspect_settings()
+                        },
+                        overlay_user_options(&[
+                            ("showHidden", boolean(true)),
+                            ("showProxy", boolean(true)),
+                            ("depth", 4.0),
+                        ]),
+                    );
+                    out.push_str(&inspect_format_arg(arg(arg_idx)));
                 }
                 b'O' => {
                     // `%O` keeps the default depth cap (2) — matching
@@ -456,23 +424,10 @@ pub extern "C" fn js_util_format(arr_ptr: *const crate::array::ArrayHeader) -> f
                     // argument but do not emit ANSI styling in the
                     // NO_COLOR parity environment.
                 }
-                _ => {
-                    // Unknown specifier: leave verbatim, don't consume
-                    // the arg (Node 22+ behavior — older Node consumed
-                    // it; modern behavior is what libraries write
-                    // against).
-                    out.push('%');
-                    out.push(spec as char);
-                    arg_idx -= 1;
-                }
+                _ => return false,
             }
-            i += 2;
-        }
-        // Flush the trailing literal segment (everything after the last %spec
-        // or the entire string if no specifier was found).
-        if seg_start < bytes.len() {
-            out.push_str(&fmt[seg_start..]);
-        }
+            true
+        });
 
         // Append any remaining args separated by spaces, again matching
         // Node: `util.format("hi", "x", "y")` → `"hi x y"`.
@@ -491,6 +446,12 @@ pub extern "C" fn js_util_format_with_options(
     options: f64,
     arr_ptr: *const crate::array::ArrayHeader,
 ) -> f64 {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let args = scope.root_raw_const_ptr(arr_ptr);
+    let options = scope.root_nanbox_f64(super::settled_options(options));
+    // The first use of the defaults allocates them.
+    let default_options = crate::object::util_inspect_default_options_value();
+    let options = options.get_nanbox_f64();
     let max_depth =
         unsafe { crate::builtins::console::decode_dir_depth_option(options) }.unwrap_or(2);
     let show_hidden =
@@ -502,28 +463,48 @@ pub extern "C" fn js_util_format_with_options(
     let custom_inspect =
         unsafe { crate::builtins::console::decode_dir_bool_option(options, "customInspect") }
             .unwrap_or(true);
-    let getters = unsafe { crate::builtins::console::decode_dir_bool_option(options, "getters") }
+    let getters = unsafe { crate::builtins::console::decode_dir_option(options, "getters") }
+        .map_or(Getters::None, Getters::from_option);
+    let sorted = unsafe { crate::builtins::console::decode_dir_option(options, "sorted") }
+        .map_or(Sorted::No, Sorted::from_option);
+    let compact = inspect_bool_option(options, default_options, "compact").unwrap_or(true);
+    let colors = unsafe { crate::builtins::console::decode_dir_bool_option(options, "colors") }
         .unwrap_or(false);
-    let sorted = unsafe { crate::builtins::console::decode_dir_bool_option(options, "sorted") }
-        .unwrap_or(false);
-    let compact = unsafe { crate::builtins::console::decode_dir_bool_option(options, "compact") }
-        .unwrap_or(true);
-    let _settings = InspectSettingsGuard::new(InspectSettings {
+    let settings = InspectSettings {
+        max_array_length: max_array_length_option(options),
+        max_string_length: max_string_length_option(options),
+        break_length: break_length_option(options),
         depth: max_depth,
+        colors,
         show_hidden,
         show_proxy,
         custom_inspect,
         getters,
         sorted,
         compact,
-        ..InspectSettings::DEFAULT
-    });
-    js_util_format(arr_ptr)
+        is_compact_true: super::settings::is_compact_true(&[options, default_options]),
+    };
+    // Node takes no comparison function from the defaults here.
+    let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
+    let options = super::sorting::options_to_keep(sorted, options, undefined);
+    let _settings = InspectSettingsGuard::with_options(settings, options);
+    args.with_const_ptr(js_util_format)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_util_inspect(value: f64, options: f64) -> f64 {
-    let default_options = crate::object::util_inspect_default_options_value();
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let value = scope.root_nanbox_f64(value);
+    let options = scope.root_nanbox_f64(options);
+    // The first use of the defaults allocates them.
+    let defaults = scope.root_nanbox_f64(crate::object::util_inspect_default_options_value());
+    if super::hook_arguments::is_unsettled(options.get_nanbox_f64()) {
+        // As Node, which reads the defaults before a getter can change them.
+        let copy = super::hook_arguments::copy_with(defaults.get_nanbox_f64(), &[]);
+        defaults.set_nanbox_f64(copy);
+        options.set_nanbox_f64(super::settled_options(options.get_nanbox_f64()));
+    }
+    let (options, default_options) = (options.get_nanbox_f64(), defaults.get_nanbox_f64());
     let max_depth = unsafe { crate::builtins::console::decode_dir_depth_option(options) }
         .or_else(|| unsafe { crate::builtins::console::decode_dir_depth_option(default_options) })
         .unwrap_or(2);
@@ -534,23 +515,40 @@ pub extern "C" fn js_util_inspect(value: f64, options: f64) -> f64 {
     // symbol property. Refs #1201.
     let custom_inspect =
         inspect_bool_option(options, default_options, "customInspect").unwrap_or(true);
-    let getters = inspect_bool_option(options, default_options, "getters").unwrap_or(false);
-    let sorted = inspect_bool_option(options, default_options, "sorted").unwrap_or(false);
+    let getters = unsafe { crate::builtins::console::decode_dir_option(options, "getters") }
+        .or_else(|| unsafe {
+            crate::builtins::console::decode_dir_option(default_options, "getters")
+        })
+        .map_or(Getters::None, Getters::from_option);
+    let sorted = unsafe { crate::builtins::console::decode_dir_option(options, "sorted") }
+        .or_else(|| unsafe {
+            crate::builtins::console::decode_dir_option(default_options, "sorted")
+        })
+        .map_or(Sorted::No, Sorted::from_option);
     let compact = inspect_bool_option(options, default_options, "compact").unwrap_or(true);
-    let _settings = InspectSettingsGuard::new(InspectSettings {
+    let colors = inspect_bool_option(options, default_options, "colors").unwrap_or(false);
+    let settings = InspectSettings {
+        max_array_length: max_array_length_option(options)
+            .or_else(|| max_array_length_option(default_options)),
+        max_string_length: max_string_length_option(options)
+            .or_else(|| max_string_length_option(default_options)),
+        break_length: break_length_option(options).or_else(|| break_length_option(default_options)),
         depth: max_depth,
+        colors,
         show_hidden,
         show_proxy,
         custom_inspect,
         getters,
         sorted,
         compact,
-        ..InspectSettings::DEFAULT
-    });
-    let jv = crate::value::JSValue::from_bits(value.to_bits());
-    let out = if jv.is_any_string() {
-        let s = jsvalue_string_content(value).unwrap_or_default();
-        super::array_layout::quote_inspect_string(&s)
+        is_compact_true: super::settings::is_compact_true(&[options, default_options]),
+    };
+    let options = super::sorting::options_to_keep(sorted, options, default_options);
+    let _settings = InspectSettingsGuard::with_options(settings, options);
+    let value = value.get_nanbox_f64();
+    let out = if crate::validators::is_string(value) {
+        let s = super::jsvalue_string_wtf8(value).unwrap_or_default();
+        super::array_layout::inspect_text(&s)
     } else {
         format_jsvalue(value, 0)
     };
@@ -589,6 +587,30 @@ mod s_placeholder_policy_tests {
             assert_eq!(
                 crate::builtins::formatting::jsvalue_string_content(out).as_deref(),
                 Some("3-x")
+            );
+        }
+    }
+
+    /// A `%` before a character that is no specifier is text and takes no
+    /// argument, a character of several bytes included.
+    #[test]
+    fn a_percent_sign_before_a_wide_character_is_text() {
+        let _global = crate::gc::global_side_table_test_lock();
+        for (format, want) in [
+            ("100%日圓", "100%日圓 1"),
+            ("%é", "%é 1"),
+            ("%😀 %d", "%😀 1"),
+            ("%d%日", "1%日"),
+            ("%%日", "%日 1"),
+        ] {
+            let text = crate::string::js_string_from_bytes(format.as_ptr(), format.len() as u32);
+            let args = crate::array::js_array_alloc(2);
+            let args =
+                crate::array::js_array_push_f64(args, crate::value::js_nanbox_string(text as i64));
+            let out = js_util_format(crate::array::js_array_push_f64(args, 1.0));
+            assert_eq!(
+                crate::builtins::formatting::jsvalue_string_content(out).as_deref(),
+                Some(want)
             );
         }
     }
@@ -658,25 +680,69 @@ mod s_placeholder_policy_tests {
     }
 }
 
-/// Only the JSON installer names the serializer and its cycle preflight.
+/// Only the JSON installer names the serializer.
 pub(crate) fn install_json_format() {
     crate::feature_hooks::JSON_FORMAT_ARG.set(format_json_arg);
 }
 
+/// The first line of the message `JSON.stringify` throws on a cycle.
+const CIRCULAR_ERROR_MESSAGE: &[u8] = b"Converting circular structure to JSON";
+
+/// `%j`, node's `tryStringify` (lib/internal/util/inspect.js): the text of
+/// `JSON.stringify( value )`, so `toJSON`, getters and Proxy traps answer as
+/// they do there; the circular-structure TypeError gives `[Circular]`, every
+/// other throw goes on to the caller.
 unsafe fn format_json_arg(value: f64) -> String {
     let scope = crate::gc::RuntimeHandleScope::new();
-    let value = scope.root_nanbox_f64(value);
-    if util_format_json_arg_has_cycle(value.get_nanbox_f64()) {
-        return "[Circular]".to_owned();
-    }
-    let string = crate::json::js_json_stringify(value.get_nanbox_f64(), 0);
-    if string.is_null() {
-        return "undefined".to_owned();
-    }
-    let len = (*string).byte_len as usize;
-    let bytes = std::slice::from_raw_parts(
-        (string as *const u8).add(std::mem::size_of::<crate::string::StringHeader>()),
-        len,
-    );
-    std::str::from_utf8(bytes).unwrap_or("").to_owned()
+    let no = f64::from_bits(crate::value::TAG_UNDEFINED);
+    let json =
+        match crate::exception::catch_thrown(|| crate::json::js_json_stringify_full(value, no, no))
+        {
+            Ok(json) => f64::from_bits(json as u64),
+            Err(caught) => {
+                let caught = caught.root(&scope);
+                if is_circular_error(&caught) {
+                    return "[Circular]".to_owned();
+                }
+                crate::exception::rethrow_caught(caught.caught());
+            }
+        };
+    // `undefined`: an undefined, a function, a Symbol, or a `toJSON` that
+    // returns one of them.
+    crate::string::with_string_value_bytes(json, |bytes| {
+        std::str::from_utf8(bytes).unwrap_or("").to_owned()
+    })
+    .unwrap_or_else(|| "undefined".to_owned())
 }
+
+/// `err.name === 'TypeError' && firstErrorLine(err) === CIRCULAR_ERROR_MESSAGE`:
+/// two ordinary reads of whatever was thrown (a nullish one throws there).
+unsafe fn is_circular_error(caught: &crate::exception::RootedCaught<'_>) -> bool {
+    let thrown = JSValue::from_bits(caught.value().to_bits());
+    let name = crate::string::intern_ascii_literal(b"name");
+    if thrown.is_null() || thrown.is_undefined() {
+        crate::object::property_ops::put_value::throw_nullish_base_access(
+            thrown.bits(),
+            crate::value::js_nanbox_string(name as i64),
+            false,
+        );
+    }
+    if !thrown.is_reference() || crate::symbol::js_is_symbol(caught.value()) != 0 {
+        return false;
+    }
+    let name = crate::object::native_get::get_by_canonical_key(caught.value(), name);
+    if !crate::string::js_string_key_matches_bytes(JSValue::from_bits(name.to_bits()), b"TypeError")
+    {
+        return false;
+    }
+    let message = crate::string::intern_ascii_literal(b"message");
+    let message = crate::object::native_get::get_by_canonical_key(caught.value(), message);
+    crate::string::with_string_value_bytes(message, |bytes| {
+        bytes.split(|&b| b == b'\n').next() == Some(CIRCULAR_ERROR_MESSAGE)
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(test)]
+#[path = "percent_j_tests.rs"]
+mod percent_j_tests;

@@ -10,10 +10,64 @@
 //! Scheduling decides only when a module compiles. Each job's result lands in
 //! its module's slot, and the caller reads them in module order.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use perry_codegen::workers::CodegenBudget;
+
+/// The threads that work on modules.
+///
+/// rayon tells the threads of a dropped pool to end and does not wait. One that
+/// still starts or ends while the process exits asks for memory after the
+/// allocator is gone, and that aborts a finished compile. Dropping this waits.
+pub(super) struct JoinedPool {
+    pool: Option<rayon::ThreadPool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl JoinedPool {
+    pub(super) fn new(
+        threads: usize,
+        stack_bytes: usize,
+    ) -> Result<Self, rayon::ThreadPoolBuildError> {
+        // First, so that a pool that fails to start waits for its threads too.
+        let mut this = Self {
+            pool: None,
+            threads: Vec::new(),
+        };
+        let handles = &mut this.threads;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .spawn_handler(|thread| {
+                let handle = std::thread::Builder::new()
+                    .name(format!("perry-module-{}", thread.index()))
+                    .stack_size(stack_bytes)
+                    .spawn(|| thread.run())?;
+                handles.push(handle);
+                Ok(())
+            })
+            .build()?;
+        this.pool = Some(pool);
+        Ok(this)
+    }
+}
+
+impl std::ops::Deref for JoinedPool {
+    type Target = rayon::ThreadPool;
+
+    fn deref(&self) -> &rayon::ThreadPool {
+        self.pool.as_ref().expect("the pool lives until the drop")
+    }
+}
+
+impl Drop for JoinedPool {
+    fn drop(&mut self) {
+        drop(self.pool.take());
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
 
 /// Module indices in the order their jobs start: largest estimate first,
 /// module order among equals.
@@ -25,26 +79,26 @@ pub(super) fn start_order(estimates: &[u64]) -> Vec<usize> {
 
 /// Run `job(i)` for every module on `threads` workers of `pool`, starting
 /// modules in `order`, each holding a grant of `estimates[i]` from `budget`
-/// while it runs. Returns the results indexed by module.
+/// while it runs, whose charge `job` is given. Returns the results indexed
+/// by module.
 pub(super) fn run_module_jobs<T: Send>(
     pool: &rayon::ThreadPool,
     threads: usize,
     budget: &CodegenBudget,
     order: &[usize],
     estimates: &[u64],
-    job: impl Fn(usize) -> T + Sync,
+    job: impl Fn(usize, u64) -> T + Sync,
 ) -> Vec<T> {
     let slots: Vec<Mutex<Option<T>>> = (0..estimates.len()).map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
     pool.scope(|scope| {
         for _ in 0..threads.clamp(1, order.len().max(1)) {
-            scope.spawn(|_| loop {
-                let Some(&module) = order.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                    break;
-                };
-                let _grant = budget.acquire(estimates[module]);
-                let result = job(module);
-                *slots[module].lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            scope.spawn(|_| {
+                while let Some(&module) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let grant = budget.acquire(estimates[module]);
+                    let result = job(module, grant.memory());
+                    *slots[module].lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+                }
             });
         }
     });
@@ -72,6 +126,26 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_pool_leaves_no_thread_behind() {
+        /// Holds its thread on the way out.
+        struct Slow(std::sync::Arc<AtomicUsize>);
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(100));
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        thread_local! {
+            static HELD: std::cell::RefCell<Option<Slow>> = const { std::cell::RefCell::new(None) };
+        }
+        let ended = std::sync::Arc::new(AtomicUsize::new(0));
+        let pool = JoinedPool::new(3, 1 << 20).unwrap();
+        pool.broadcast(|_| HELD.set(Some(Slow(ended.clone()))));
+        drop(pool);
+        assert_eq!(ended.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
     fn largest_modules_start_first_and_ties_keep_module_order() {
         assert_eq!(start_order(&[5, 9, 1, 9, 5]), vec![1, 3, 0, 4, 2]);
         assert_eq!(start_order(&[]), Vec::<usize>::new());
@@ -82,7 +156,7 @@ mod tests {
         let estimates: Vec<u64> = (0..64).map(|i| (i * 7919) % 101).collect();
         let order = start_order(&estimates);
         let budget = CodegenBudget::new(8, 1_000);
-        let results = run_module_jobs(&pool(8), 8, &budget, &order, &estimates, |i| {
+        let results = run_module_jobs(&pool(8), 8, &budget, &order, &estimates, |i, _| {
             std::thread::sleep(Duration::from_micros(((i * 31) % 7) as u64 * 100));
             i * 10
         });
@@ -98,7 +172,7 @@ mod tests {
         let peak = AtomicU64::new(0);
         let running = AtomicUsize::new(0);
         let peak_running = AtomicUsize::new(0);
-        run_module_jobs(&pool(16), 16, &budget, &order, &estimates, |i| {
+        run_module_jobs(&pool(16), 16, &budget, &order, &estimates, |i, _| {
             let now = in_flight.fetch_add(estimates[i], Ordering::SeqCst) + estimates[i];
             peak.fetch_max(now, Ordering::SeqCst);
             let jobs = running.fetch_add(1, Ordering::SeqCst) + 1;
@@ -122,7 +196,7 @@ mod tests {
         let budget = CodegenBudget::new(4, 100);
         let running = AtomicUsize::new(0);
         let overlap_with_big = AtomicUsize::new(0);
-        let results = run_module_jobs(&pool(4), 4, &budget, &order, &estimates, |i| {
+        let results = run_module_jobs(&pool(4), 4, &budget, &order, &estimates, |i, _| {
             let others = running.fetch_add(1, Ordering::SeqCst);
             if i == 0 && others != 0 {
                 overlap_with_big.fetch_add(1, Ordering::SeqCst);

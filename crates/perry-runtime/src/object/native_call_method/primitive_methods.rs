@@ -1,5 +1,5 @@
-use super::typed_array::*;
 use super::*;
+use crate::object::native_call_method::common_methods::CallRoots;
 
 /// `C.m(args)` on a class function object (routed by the function-shape arm,
 /// which proved the class ShapeId): the class arm of [`dispatch_primitive`]
@@ -27,49 +27,62 @@ pub(crate) unsafe fn class_value_method_call(
     let arg_handles = root_scope.root_arg_cells(arg_cells.cells()).handles();
     let (args_ptr, args_len) = (arg_cells.as_ptr(), arg_cells.len());
     let class_id = crate::object::class_value::class_value_id(object)?;
+    // A static getter on the chain is read once, by the tower's one-[[Get]] arm.
+    if super::member_get_code(object_handle.get_nanbox_f64(), name).is_some() {
+        return None;
+    }
     if let Some(r) = class_receiver_arm(
         class_id,
-        &root_scope,
-        &object_handle,
-        &arg_handles,
+        CallRoots {
+            root_scope: &root_scope,
+            object_handle: &object_handle,
+            arg_handles: &arg_handles,
+        },
         object_handle.get_nanbox_f64(),
         method_name,
         name.as_ptr() as *const i8,
         name.len(),
-        args_ptr,
-        args_len,
+        RawArgs { args_ptr, args_len },
     ) {
         return Some(r);
     }
     dispatch_primitive(
-        &root_scope,
-        &object_handle,
-        &arg_handles,
+        CallRoots {
+            root_scope: &root_scope,
+            object_handle: &object_handle,
+            arg_handles: &arg_handles,
+        },
         object_handle.get_nanbox_f64(),
+        &super::class_holder::MethodKey::bytes(name),
         method_name,
         name.as_ptr() as *const i8,
         name.len(),
-        args_ptr,
-        args_len,
+        RawArgs { args_ptr, args_len },
     )
+}
+
+/// The argument vector of a call.
+pub(super) struct RawArgs {
+    pub(super) args_ptr: *const f64,
+    pub(super) args_len: usize,
 }
 
 /// The class-constructor arm of the method tower: `C.m(args)` on a class
 /// value (its function object, routed here by the function-shape arm, or the
 /// legacy INT32 / `C.prototype` immediate from `dispatch_primitive`).
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 unsafe fn class_receiver_arm(
     class_id: u32,
-    root_scope: &crate::gc::RuntimeHandleScope,
-    object_handle: &crate::gc::RuntimeHandle,
-    arg_handles: &[crate::gc::RuntimeHandle],
+    CallRoots {
+        root_scope,
+        object_handle,
+        arg_handles,
+    }: CallRoots<'_>,
     object: f64,
     method_name: &str,
     method_name_ptr: *const i8,
     method_name_len: usize,
-    args_ptr: *const f64,
-    args_len: usize,
+    RawArgs { args_ptr, args_len }: RawArgs,
 ) -> Option<f64> {
     let refreshed_args = || crate::gc::RuntimeHandleScope::refreshed_nanbox_f64_slice(arg_handles);
     let _ = (root_scope, &refreshed_args);
@@ -98,6 +111,19 @@ unsafe fn class_receiver_arm(
         // them up as a class property here reifies a bound method whose
         // dispatch re-enters this same arm indefinitely (`C.call(...)`
         // exhausted the native stack instead of throwing TypeError).
+        // A class function object reads the method off its chain first: a
+        // class it extends may hold a static of that name (13.3.6.1).
+        if matches!(method_name, "bind" | "call" | "apply")
+            && JSValue::from_bits(object.to_bits()).is_pointer()
+        {
+            let args = refreshed_args();
+            return super::function_shape::class_object_function_method_call(
+                object_handle.get_nanbox_f64(),
+                method_name,
+                args.as_ptr(),
+                args.len(),
+            );
+        }
         return match method_name {
             "bind" => Some(crate::closure::js_function_bind(object, args_ptr, args_len)),
             "call" | "apply" => super::proto_dispatch::throw_fn_proto_not_callable(method_name),
@@ -121,7 +147,8 @@ unsafe fn class_receiver_arm(
             method_name_ptr as *const u8,
             method_name_len as u32,
         );
-        let prop = js_object_get_field_by_name(object.to_bits() as *const ObjectHeader, key_ptr);
+        let object = object_handle.get_nanbox_u64();
+        let prop = js_object_get_field_by_name(object as *const ObjectHeader, key_ptr);
         let prop_bits = prop.bits();
         let raw = (prop_bits & crate::value::POINTER_MASK) as usize;
         if (prop_bits & crate::value::TAG_MASK) == crate::value::POINTER_TAG
@@ -153,15 +180,17 @@ unsafe fn class_receiver_arm(
 }
 
 pub(super) unsafe fn dispatch_primitive(
-    root_scope: &crate::gc::RuntimeHandleScope,
-    object_handle: &crate::gc::RuntimeHandle,
-    arg_handles: &[crate::gc::RuntimeHandle],
+    CallRoots {
+        root_scope,
+        object_handle,
+        arg_handles,
+    }: CallRoots<'_>,
     object: f64,
+    key: &super::class_holder::MethodKey<'_>,
     method_name: &str,
     method_name_ptr: *const i8,
     method_name_len: usize,
-    args_ptr: *const f64,
-    args_len: usize,
+    RawArgs { args_ptr, args_len }: RawArgs,
 ) -> Option<f64> {
     if crate::hot_diag::receiver_repr_on() {
         crate::hot_diag::receiver_repr_note_value(object);
@@ -186,23 +215,23 @@ pub(super) unsafe fn dispatch_primitive(
 
     // A flagged `C.prototype` reference; constructor function objects arrive
     // through `class_value_method_call`. INT32 numbers use primitive methods.
-    if (object.to_bits() >> 48) == 0x7FFE {
-        if let Some(class_id) = crate::object::class_value::class_ref_word(object.to_bits()) {
-            if let Some(r) = class_receiver_arm(
-                class_id,
+    if (object.to_bits() >> 48) == 0x7FFE
+        && let Some(class_id) = crate::object::class_value::class_ref_word(object.to_bits())
+        && let Some(r) = class_receiver_arm(
+            class_id,
+            CallRoots {
                 root_scope,
                 object_handle,
                 arg_handles,
-                object,
-                method_name,
-                method_name_ptr,
-                method_name_len,
-                args_ptr,
-                args_len,
-            ) {
-                return Some(r);
-            }
-        }
+            },
+            object,
+            method_name,
+            method_name_ptr,
+            method_name_len,
+            RawArgs { args_ptr, args_len },
+        )
+    {
+        return Some(r);
     }
 
     if method_name == "toString" && jsval.is_pointer() {
@@ -317,11 +346,11 @@ pub(super) unsafe fn dispatch_primitive(
                         } else {
                             None
                         };
-                        if let Some(r) = radix_arg {
-                            if !JSValue::from_bits(r.to_bits()).is_undefined() {
-                                let str_ptr = crate::value::js_jsvalue_to_string_radix(object, r);
-                                return Some(f64::from_bits(JSValue::string_ptr(str_ptr).bits()));
-                            }
+                        if let Some(r) = radix_arg
+                            && !JSValue::from_bits(r.to_bits()).is_undefined()
+                        {
+                            let str_ptr = crate::value::js_jsvalue_to_string_radix(object, r);
+                            return Some(f64::from_bits(JSValue::string_ptr(str_ptr).bits()));
                         }
                         let str_ptr = crate::string::js_number_to_string(n);
                         return Some(f64::from_bits(JSValue::string_ptr(str_ptr).bits()));
@@ -337,13 +366,14 @@ pub(super) unsafe fn dispatch_primitive(
                         return Some(f64::from_bits(JSValue::string_ptr(str_ptr).bits()));
                     }
                     Some("BigInt") => {
-                        let big = crate::value::JSValue::from_bits(payload.to_bits());
-                        if big.is_bigint() {
-                            let ptr = crate::bigint::clean_bigint_ptr(
-                                (payload.to_bits() & 0x0000_FFFF_FFFF_FFFF)
-                                    as *const crate::bigint::BigIntHeader,
-                            );
-                            let str_ptr = crate::bigint_hooks::js_bigint_to_string(ptr);
+                        if payload_jsv.is_bigint() {
+                            // As above: a locale is no radix.
+                            let radix = refreshed_args()
+                                .first()
+                                .copied()
+                                .filter(|_| method_name == "toString")
+                                .unwrap_or(f64::from_bits(crate::value::TAG_UNDEFINED));
+                            let str_ptr = crate::value::js_jsvalue_to_string_radix(payload, radix);
                             return Some(f64::from_bits(JSValue::string_ptr(str_ptr).bits()));
                         }
                     }
@@ -385,7 +415,7 @@ pub(super) unsafe fn dispatch_primitive(
     // when the method actually resolves in the static chain, so an own
     // function-valued static field still falls through to the generic path.
     if crate::object::class_registry::is_class_object_value(object) {
-        let class_id = crate::object::js_object_get_class_id(jsval.as_pointer::<ObjectHeader>());
+        let class_id = crate::object::object_member_class_id(jsval.as_pointer::<ObjectHeader>());
         if class_id != 0
             && unsafe {
                 crate::object::class_object_registry_serves_static(
@@ -407,7 +437,7 @@ pub(super) unsafe fn dispatch_primitive(
         // Read the property first so own fields/accessors keep their precedence,
         // then call with the evaluated subclass as the capability constructor.
         if crate::object::promise_parent_in_chain(class_id)
-            && crate::object::promise_static_function_spec(method_name).is_some()
+            && crate::object::is_promise_static_function(method_name)
         {
             let key = crate::string::js_string_from_bytes(
                 method_name_ptr as *const u8,
@@ -476,30 +506,14 @@ pub(super) unsafe fn dispatch_primitive(
         }
     }
 
-    // #5142: a promise can carry user-attached own expando methods.
-    // @tanstack/query-core's `pendingThenable()` stores `resolve`/`reject`
-    // closures on the thenable and invokes them as `thenable.resolve(value)`;
-    // an own expando function shadows the inherited prototype method, so
-    // resolve and call it here before the intrinsic then/catch/finally and the
-    // generic "<m> is not a function" fall-through. Only dispatch when the
-    // stored value is actually callable — a non-callable expando
-    // (`thenable.status()`) falls through to the normal not-a-function path.
-    //
-    // #5590: this INCLUDES `then`/`catch`/`finally`. A user-assigned own
-    // `then` (`p.then = function(){…}`) must shadow the intrinsic — the spec's
-    // `Invoke(promise, "then", …)` does a `Get` of the property, which finds
-    // the own override. The Promise combinators rely on this: `Promise.all`'s
-    // per-element `Invoke(nextPromise, "then", «resolveElement, reject»)` must
-    // dispatch to a custom `then` when present (test262 all/race/allSettled/any
-    // `invoke-then.js`). A callable own override wins here; a promise without
-    // one falls through to the intrinsic then/catch/finally block below.
-    if crate::promise::js_value_is_promise(object_handle.get_nanbox_f64()) != 0 {
+    // A method call on a promise is an ordinary one: `Call(Get(p, name), p,
+    // args)`, whether the promise, its class or `Promise.prototype` holds it.
+    let receiver = object_handle.get_nanbox_f64();
+    if crate::promise::js_value_is_promise(receiver) != 0 {
         #[cfg(feature = "native-host-objects")]
         if crate::gc::host_active() {
-            let method = super::global_this::host_promise_intrinsics::property(
-                object_handle.get_nanbox_f64(),
-                method_name,
-            );
+            let method =
+                super::global_this::host_promise_intrinsics::property(receiver, method_name);
             if !crate::promise::spec_combinators::is_callable_value(method) {
                 crate::object::object_ops::throw_object_type_error(
                     b"Promise property is not callable",
@@ -513,185 +527,18 @@ pub(super) unsafe fn dispatch_primitive(
                 args.len(),
             ));
         }
-        let recv = object_handle.get_nanbox_f64();
-        let raw = (recv.to_bits() & 0x0000_FFFF_FFFF_FFFF) as usize;
-        if let Some(v) = super::exotic_expando::exotic_get_own_property(
-            raw,
-            super::exotic_expando::ExoticKind::Promise,
-            method_name,
-            recv,
-        ) {
-            let cand = (v.to_bits() & 0x0000_FFFF_FFFF_FFFF) as usize;
-            if (v.to_bits() & crate::value::TAG_MASK) == crate::value::POINTER_TAG
-                && crate::closure::is_closure_ptr(cand)
-            {
-                let result = crate::closure::native_call_value_this(
-                    v,
-                    // Re-read: the own-property read above can run a getter.
-                    crate::closure::JsThis::from_f64(object_handle.get_nanbox_f64()),
-                    args_ptr,
-                    args_len,
-                );
-                return Some(result);
-            }
-        }
-    }
-
-    // A method the `class … extends Promise` instance's class declares
-    // (`async withResponse() {…}`): the prototype chain answers it, not the
-    // intrinsic promise methods below.
-    if !matches!(method_name, "then" | "catch" | "finally")
-        && crate::promise::js_value_is_promise(object_handle.get_nanbox_f64()) != 0
-    {
-        if let Some(result) = super::collection_methods::call_inherited_user_method(
-            root_scope,
-            object_handle.get_nanbox_f64(),
-            method_name,
-            refreshed_args,
-        ) {
-            return Some(result);
-        }
-    }
-
-    // Issue #489 followup: Promise's `then` / `catch` / `finally` are
-    // intrinsic — when the dynamic dispatch path lands a `.then(cb)` on
-    // a Promise (drizzle's `mysql-proxy/session.js`:
-    // `this.client(...).then(({rows}) => rows)` where the static
-    // analyzer couldn't prove the receiver is a Promise), route directly
-    // to `js_promise_then` / `js_promise_catch` / `js_promise_finally`.
-    // Without this, the field-scan + class-id walks below find nothing
-    // and return undefined — drizzle's `MySqlRemoteSession.all` then
-    // resolves to undefined and downstream `data[0].insertId` accesses
-    // silently fail.
-    if matches!(method_name, "then" | "catch" | "finally")
-        && crate::promise::js_value_is_promise(object_handle.get_nanbox_f64()) != 0
-    {
-        let promise_val = object_handle.get_nanbox_f64();
-        // A `class X extends Promise` override of then/catch/finally is what
-        // `x.then(...)` calls, not the intrinsic.
-        if let Some(result) = super::collection_methods::call_inherited_user_method(
-            root_scope,
-            promise_val,
-            method_name,
-            refreshed_args,
-        ) {
-            return Some(result);
-        }
-        let promise_ptr = (promise_val.to_bits() & 0x0000_FFFF_FFFF_FFFF) as *mut crate::Promise;
-        let promise_handle = root_scope.root_raw_mut_ptr(promise_ptr);
-
-        // Check for own properties that require the spec path:
-        //  - own "then": the user replaced the method (spy / non-callable / accessor)
-        //  - own "constructor": SpeciesConstructor must read it (then/catch/finally all
-        //    chain a new promise through the species constructor)
-        let promise_addr = promise_handle.get_raw_mut_ptr::<crate::Promise>() as usize;
-        let has_own_then = crate::promise::promise_has_own_property(promise_addr, "then");
-        let has_own_ctor = crate::promise::promise_has_own_constructor(promise_addr);
-
-        if has_own_then || has_own_ctor {
-            // Spec path: look up the prototype method and call it with the
-            // promise value as `this` so the thunk can read it.
-            if has_own_then && method_name == "then" {
-                // For "then" with own "then": Invoke(promise, "then", args) directly.
-                // exotic_get_own_property invokes accessor getters (propagating throws)
-                // and returns the data value; is_callable_value checks callability.
-                let own_then = unsafe {
-                    crate::object::exotic_expando::exotic_get_own_property(
-                        promise_addr,
-                        crate::object::exotic_expando::ExoticKind::Promise,
-                        "then",
-                        promise_val,
-                    )
-                }
-                .unwrap_or_else(|| f64::from_bits(crate::value::TAG_UNDEFINED));
-                if !crate::promise::spec_combinators::is_callable_value(own_then) {
-                    let msg = b"'then' property on Promise is not callable";
-                    let msg_str =
-                        crate::string::js_string_from_bytes(msg.as_ptr(), msg.len() as u32);
-                    crate::exception::throw_core(crate::error::CoreError::type_error(msg_str));
-                }
-                let args = refreshed_args();
-                let result = unsafe {
-                    crate::closure::native_call_value_this(
-                        own_then,
-                        // Re-read: the own `then` read above can run a getter.
-                        crate::closure::JsThis::from_f64(object_handle.get_nanbox_f64()),
-                        args.as_ptr(),
-                        args.len(),
-                    )
-                };
-                return Some(result);
-            }
-            // For "catch"/"finally" with own "then", or "then" with own "constructor":
-            // call the prototype thunk with `this` = the promise so it can
-            // read the receiver and invoke call_receiver_then / SpeciesConstructor.
-            if let Some(proto_method) = crate::promise::promise_proto_method(method_name) {
-                let args = refreshed_args();
-                let result = unsafe {
-                    crate::closure::native_call_value_this(
-                        proto_method,
-                        crate::closure::JsThis::from_f64(object_handle.get_nanbox_f64()),
-                        args.as_ptr(),
-                        args.len(),
-                    )
-                };
-                return Some(result);
-            }
-            // Fallthrough to fast path if prototype method lookup fails.
-        }
-
         let args = refreshed_args();
-        let arg0_box = if !args.is_empty() {
-            args[0]
-        } else {
-            f64::from_bits(crate::value::TAG_UNDEFINED)
-        };
-        let arg1_box = if args.len() >= 2 {
-            args[1]
-        } else {
-            f64::from_bits(crate::value::TAG_UNDEFINED)
-        };
-        // Closures arrive here in two shapes:
-        //  - NaN-boxed `POINTER_TAG | (closure_ptr & 0x0000_FFFF_FFFF_FFFF)`
-        //    (the codegen `js_closure_alloc_singleton` + OR-with-tag form)
-        //  - Raw `*ClosureHeader` bit-cast to f64 — the convention used
-        //    by `js_assimilate_thenable` when it propagates
-        //    `then(resolve, reject)` callbacks through a user-defined
-        //    `then` method's param slots (see `promise.rs:2438-2442`).
-        // Accept both. TAG_UNDEFINED / null / non-pointer values stay
-        // null so `js_promise_then` treats the handler as missing.
-        let extract_closure = |v: f64| -> crate::promise::ClosurePtr {
-            let b = v.to_bits();
-            let candidate = if (b & 0xFFFF_0000_0000_0000) == 0x7FFD_0000_0000_0000 {
-                b & 0x0000_FFFF_FFFF_FFFF
-            } else if (b & 0xFFFF_0000_0000_0000) == 0 {
-                b
-            } else {
-                0
-            };
-            if candidate < 0x10000 {
-                std::ptr::null()
-            } else {
-                candidate as crate::promise::ClosurePtr
-            }
-        };
-        let result = match method_name {
-            "then" => crate::promise::js_promise_then(
-                promise_handle.get_raw_mut_ptr(),
-                extract_closure(arg0_box),
-                extract_closure(arg1_box),
-            ),
-            "catch" => crate::promise::js_promise_catch(
-                promise_handle.get_raw_mut_ptr(),
-                extract_closure(arg0_box),
-            ),
-            "finally" => crate::promise::js_promise_finally(
-                promise_handle.get_raw_mut_ptr(),
-                extract_closure(arg0_box),
-            ),
-            _ => unreachable!(),
-        };
-        return Some(f64::from_bits(JSValue::pointer(result as *mut u8).bits()));
+        return crate::promise::api_hooks::UNBORN_METHOD
+            .get()
+            .and_then(|call| call(receiver, method_name, &args))
+            .or_else(|| {
+                Some(crate::object::builtin_proto::get_and_call_member(
+                    receiver,
+                    method_name.as_bytes(),
+                    &args,
+                    key.callee_text,
+                ))
+            });
     }
 
     // #340/#341: a timer handle is an ordinary object linked to `Timeout.prototype` /
@@ -721,19 +568,17 @@ pub(super) unsafe fn dispatch_primitive(
             super::exotic_expando::ExoticKind::Date,
             method_name,
             object,
-        ) {
-            if (v.to_bits() & crate::value::TAG_MASK) == crate::value::POINTER_TAG
-                && crate::closure::is_closure_ptr((v.to_bits() & 0x0000_FFFF_FFFF_FFFF) as usize)
-            {
-                let result = crate::closure::native_call_value_this(
-                    v,
-                    // Re-read: the own-property read above can run a getter.
-                    crate::closure::JsThis::from_f64(object_handle.get_nanbox_f64()),
-                    args_ptr,
-                    args_len,
-                );
-                return Some(result);
-            }
+        ) && (v.to_bits() & crate::value::TAG_MASK) == crate::value::POINTER_TAG
+            && crate::closure::is_closure_ptr((v.to_bits() & 0x0000_FFFF_FFFF_FFFF) as usize)
+        {
+            let result = crate::closure::native_call_value_this(
+                v,
+                // Re-read: the own-property read above can run a getter.
+                crate::closure::JsThis::from_f64(object_handle.get_nanbox_f64()),
+                args_ptr,
+                args_len,
+            );
+            return Some(result);
         }
         // The cell's own [[Prototype]], not the realm's `Date.prototype`: an
         // instance of `class D extends Date` links `D.prototype`, whose methods
@@ -794,12 +639,7 @@ pub(super) unsafe fn dispatch_primitive(
                         args.len(),
                     ) {
                         Some(result) => result,
-                        None => crate::error::js_throw_type_error_not_a_function(
-                            b"symbol".as_ptr(),
-                            b"symbol".len(),
-                            method_name.as_ptr(),
-                            method_name.len(),
-                        ),
+                        None => super::throw_member_not_a_function(key, "symbol", method_name),
                     }
                 }
             });
@@ -850,40 +690,6 @@ pub(super) unsafe fn dispatch_primitive(
             }
             _ => {
                 // Unknown BigInt method - fall through to general dispatch
-            }
-        }
-    }
-
-    let raw_bits = object.to_bits();
-
-    // Issue #654: typed-array method dispatch. The codegen for
-    // `new Float64Array(...)` (and the other typed-array constructors)
-    // returns the raw heap pointer bitcast to f64 — no POINTER_TAG —
-    // so neither `is_pointer()` nor the handle dispatch above catches
-    // it. Detect via the typed array's own header and route
-    // common methods (`sort`, `at`, `toSorted`, `toReversed`, `with`,
-    // `findLast`, `findLastIndex`) to their `js_typed_array_*` runtime
-    // helpers. Without this arm `(a: Float64Array).sort()` reached the
-    // `(number).sort is not a function` catch-all because raw pointer
-    // bits classify as `is_number()` (top16 outside the tagged range).
-    {
-        let top16 = raw_bits >> 48;
-        // #10694: a raw word must be allocator-owned before the brand read.
-        if top16 == 0 && raw_bits >= 0x10000 && crate::buffer::header_is_owned(raw_bits as usize) {
-            let addr = raw_bits as usize;
-            if crate::typedarray_hook_slots::lookup_typed_array_kind(addr).is_some() {
-                let ta = addr as *mut crate::typedarray_hook_slots::TypedArrayHeader;
-                let call_args = crate::gc::RootedArgs::of(arg_handles);
-                if let Some(r) = dispatch_typed_array_method(ta, method_name, call_args) {
-                    return Some(r);
-                }
-                if typed_array_lacks_array_method(method_name) {
-                    return Some(dispatch_absent_typed_array_array_method(
-                        ta,
-                        method_name,
-                        arg_handles,
-                    ));
-                }
             }
         }
     }

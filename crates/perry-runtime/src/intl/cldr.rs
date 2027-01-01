@@ -41,9 +41,20 @@ impl Table {
         &'a self,
         locale: &'a str,
     ) -> impl Iterator<Item = (&'static str, &'static str)> + 'a {
-        let start = self
-            .0
-            .lower_bound(|line| line.split('\t').next().unwrap() < locale);
+        self.entries_after(locale, "")
+    }
+
+    /// The `(key, value)` rows of exactly `locale` from `key` on, in key order.
+    #[cfg(feature = "intl-datetime")]
+    pub(crate) fn entries_after<'a>(
+        &'a self,
+        locale: &'a str,
+        key: &str,
+    ) -> impl Iterator<Item = (&'static str, &'static str)> + use<'a> {
+        let start = self.0.lower_bound(|line| {
+            let mut fields = line.splitn(3, '\t');
+            (fields.next().unwrap(), fields.next().unwrap()) < (locale, key)
+        });
         (start..self.0.len()).map_while(move |row| {
             let (loc, rest) = self.0.get(row)?.split_once('\t')?;
             if loc != locale {
@@ -74,6 +85,12 @@ pub(crate) static DATE_FIELDS: Table = Table(Rows {
 pub(crate) static DISPLAY_NAMES: Table = Table(Rows {
     text: names::DISPLAY_NAMES,
     offsets: names::DISPLAY_NAMES_OFFSETS,
+});
+/// Percent patterns and percent signs.
+#[cfg(feature = "intl-display-names")]
+pub(crate) static PERCENT: Table = Table(Rows {
+    text: names::PERCENT,
+    offsets: names::PERCENT_OFFSETS,
 });
 /// Gregorian date-time interval patterns.
 #[cfg(feature = "intl-datetime")]
@@ -107,11 +124,11 @@ pub(crate) fn data_tag(locale: &str) -> String {
     let _ = expander.maximize(&mut bare);
     let mut tag = lang.to_string();
     let script = id.script.or(full.script);
-    if let Some(script) = script {
-        if Some(script) != bare.script {
-            tag.push('-');
-            tag.push_str(script.as_str());
-        }
+    if let Some(script) = script
+        && Some(script) != bare.script
+    {
+        tag.push('-');
+        tag.push_str(script.as_str());
     }
     if let Some(region) = id.region {
         tag.push('-');

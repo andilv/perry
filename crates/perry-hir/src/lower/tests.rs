@@ -146,6 +146,7 @@ mod class_decl_self_binding;
 mod fresh_class_extends_renamed;
 mod instanceof_rhs;
 mod literal_shape;
+mod object_method_identity;
 mod typed_array_from_map_fn;
 
 #[test]
@@ -263,6 +264,19 @@ fn array_inference_is_revoked_after_plain_object_assignment() {
 }
 
 #[cfg(not(feature = "native-frontend-host"))]
+/// Each star of a node module makes the compiler link that module.
+#[test]
+fn a_type_only_star_of_a_node_module_exports_nothing() {
+    let stars = |source: &str| {
+        let module = perry_parser::parse_typescript(source, "star.ts").expect("source parses");
+        let hir = super::lower_module(&module, "star", "star.ts").expect("source lowers");
+        hir.exports.len()
+    };
+    assert_eq!(stars("export type * from 'node:http';"), 0);
+    assert_eq!(stars("export type * from 'fs';"), 0);
+    assert_eq!(stars("export * from 'node:http'; export * from 'fs';"), 2);
+}
+
 #[test]
 fn array_iterator_helper_chain_is_not_lowered_as_array_map() {
     let source = "const helper = [1, 2].values().map((x) => x * 2);";
@@ -535,7 +549,7 @@ fn test_lower_function_registration() {
 #[test]
 fn test_lower_class_registration() {
     let mut ctx = make_ctx();
-    let class_id = ctx.fresh_class();
+    let class_id = ctx.fresh_class("A");
     ctx.register_class("MyClass".to_string(), class_id);
 
     assert_eq!(ctx.lookup_class("MyClass"), Some(class_id));
@@ -834,8 +848,8 @@ fn test_lower_fresh_ids_increment() {
     assert_eq!(ctx.fresh_func(), 1);
 
     // Classes start at 1 (default for new())
-    assert_eq!(ctx.fresh_class(), 1);
-    assert_eq!(ctx.fresh_class(), 2);
+    assert_eq!(ctx.fresh_class("A"), 1);
+    assert_eq!(ctx.fresh_class("A"), 2);
 }
 
 /// Run `f` on a thread with the same large (128 MB) stack the real compiler
@@ -923,6 +937,54 @@ fn test_native_instance_index_shadowing_and_truncation() {
     // Pop the outer binding too: no entry remains.
     ctx.truncate_native_instances(0);
     assert!(ctx.lookup_native_instance("e").is_none());
+}
+
+/// A tag is the binding's, not the name's: a homonym reads none, whether it is
+/// declared after the scope of the tagged one or inside it.
+#[test]
+fn test_native_instance_tag_belongs_to_its_binding() {
+    let mut ctx = make_ctx();
+    let block = ctx.push_block_scope();
+    let tags = ctx.native_instances.len();
+    ctx.register_native_instance("s".to_string(), "net".to_string(), "Socket".to_string());
+    let socket = ctx.define_local("s".to_string(), Type::Any);
+    ctx.bind_native_instance_tags(tags, "s", socket);
+    assert_eq!(ctx.lookup_native_instance("s"), Some(("net", "Socket")));
+
+    let head = ctx.push_block_scope();
+    ctx.define_local("s".to_string(), Type::Any);
+    assert_eq!(ctx.lookup_native_instance("s"), None);
+    ctx.pop_block_scope(head);
+    assert_eq!(ctx.lookup_native_instance("s"), Some(("net", "Socket")));
+
+    ctx.pop_block_scope(block);
+    ctx.define_local("s".to_string(), Type::Any);
+    assert_eq!(ctx.lookup_native_instance("s"), None);
+}
+
+/// The tag a pre-scan leaves for a callback's parameter is no tag of an outer
+/// binding of that name, which the other arguments of the call can read.
+#[test]
+fn test_prescan_tag_waits_for_its_parameter() {
+    let mut ctx = make_ctx();
+    ctx.define_local("res".to_string(), Type::Any);
+    ctx.register_native_instance(
+        "res".to_string(),
+        "http".to_string(),
+        "IncomingMessage".to_string(),
+    );
+    ctx.protect_native_param("res".to_string());
+    assert_eq!(ctx.lookup_native_instance("res"), None);
+
+    let scope = ctx.enter_scope();
+    ctx.define_local("res".to_string(), Type::Any);
+    ctx.shadow_native_instance_if_present("res");
+    assert_eq!(
+        ctx.lookup_native_instance("res"),
+        Some(("http", "IncomingMessage"))
+    );
+    ctx.exit_scope(scope);
+    assert_eq!(ctx.lookup_native_instance("res"), None);
 }
 
 /// #5271: module-level native instances (never truncated) keep last-match-wins
@@ -1046,7 +1108,7 @@ fn test_plain_class_to_class_heritage_keeps_static_extends_name() {
 /// remain a zero-argument native getter call after local-native rewriting.
 #[test]
 fn test_perry_ui_state_value_uses_native_getter() {
-    use crate::ir::{clear_current_module_source, Expr, Stmt};
+    use crate::ir::{Expr, Stmt, clear_current_module_source};
     use crate::js_transform::fix_local_native_instances;
 
     let source = r#"
@@ -1125,6 +1187,54 @@ fn test_bun_sqlite_statement_values_uses_native_dispatch() {
     );
 }
 
+/// `Database` and `Transpiler` are the native classes only when an import of
+/// their own module gives the name.
+#[test]
+fn a_native_class_name_from_another_package_is_not_native() {
+    use crate::ir::clear_current_module_source;
+    use crate::js_transform::fix_local_native_instances;
+
+    let native_calls = |import: &str| {
+        let source = format!(
+            r#"
+            {import}
+            const db = new Database(":memory:");
+            db.exec("a");
+            class Holder {{
+                constructor() {{ this.db = new Database("b"); }}
+                run() {{ this.db.exec("c"); }}
+            }}
+            function run() {{
+                const tool = new Transpiler({{}});
+                tool.transformSync("d");
+            }}
+        "#
+        );
+        let module =
+            perry_parser::parse_typescript(&source, "names.js").expect("source should parse");
+        let mut hir = super::lower_module(&module, "test", "names.js").expect("source lowers");
+        clear_current_module_source();
+        fix_local_native_instances(&mut hir);
+        let dump = format!("{hir:#?}");
+        ["method: \"exec\"", "method: \"transformSync\""]
+            .map(|method| dump.contains("NativeMethodCall") && dump.contains(method))
+    };
+    assert_eq!(
+        native_calls(r#"import { Database } from "bun:sqlite"; import { Transpiler } from "bun";"#),
+        [true, true]
+    );
+    assert_eq!(
+        native_calls(
+            r#"import Database from "./own.js"; import { Transpiler as T } from "bun"; const tool = new T(); tool.transformSync("a");"#
+        ),
+        [false, true]
+    );
+    assert_eq!(
+        native_calls(r#"import Database from "./own.js"; import { Transpiler } from "./own.js";"#),
+        [false, false]
+    );
+}
+
 /// #6642: the Widget `.addChild()` compatibility method must use the same
 /// native FFI dispatch as the canonical `widgetAddChild(parent, child)` free
 /// function, including for basic widget factories such as VStack and Text.
@@ -1140,6 +1250,7 @@ fn test_perry_ui_widget_factory_handle_classification() {
     assert!(!super::perry_ui_factory_returns_handle("widgetAddChild"));
 }
 
+mod class_evaluated_once;
 mod class_expr_naming_and_shadowing;
 mod require_intrinsic_shadowing;
 
@@ -1261,19 +1372,24 @@ fn aliased_native_imports_canonicalize_class_heritage() {
 }
 
 mod ambient_declare;
+mod for_head_targets;
 mod unresolved_new_global;
 
 mod global_this_new_shadowed;
+mod import_names_shadowed;
 mod nested_class_name_outside_its_scope;
 
 mod capture_stash;
 mod class_member_var_captures;
+mod constant_eval_texts;
 mod function_ctor_runtime_routing;
 mod mixin_parent_chain;
 mod native_module_sync;
+mod native_parent_binding;
 
 mod class_expr_subclass_captures;
 mod nullish_over_optional_chain;
+mod optional_call_guard;
 mod subclass_ctor_inherited_method;
 mod ui_widget_add_child;
 
@@ -1292,6 +1408,8 @@ mod function_constructor_shadow;
 mod function_decl_store_binding;
 mod issue_11157_class_decl_self_statics;
 mod issue_11298_class_expr_evaluation_identity;
+mod late_capture_cells;
+mod super_call_value;
 
 mod self_global;
 
@@ -1350,6 +1468,88 @@ fn known_generator_identifier_binding_has_no_duplicate_value_root() {
     assert!(!format!("{:?}", run.body).contains("__gen_value_"));
     assert!(format!("{:?}", hir.init).contains("iteratorCloseIfNotDone"));
     assert!(format!("{:?}", run.body).contains("iteratorCloseIfNotDone"));
+}
+
+/// A call counts as a generator call by the function it names, not by the
+/// spelling of the name.
+#[test]
+fn a_call_is_no_generator_call_because_of_its_name() {
+    let lower = |source: &str| {
+        let parsed = perry_parser::parse_typescript(source, "generator_name.ts").unwrap();
+        let hir = super::lower_module(&parsed, "generator_name", "generator_name.ts").unwrap();
+        let run = hir.functions.iter().find(|f| f.name == "run").unwrap();
+        format!("{:?}", run.body)
+    };
+    let uses = "const a = [...d()]; const b = Array.from(d());";
+    let generator = lower(&format!(
+        "function* d() {{ yield 1; }} function run() {{ {uses} }}"
+    ));
+    assert_eq!(
+        generator.matches("IteratorToArray").count(),
+        2,
+        "{generator}"
+    );
+    let other = "function make() { function* d() { yield 1; } return d; }";
+    for binding in ["function run(d) {", "function run() { const d = () => [1];"] {
+        let run = lower(&format!("{other} {binding} {uses} }}"));
+        assert!(!run.contains("IteratorToArray"), "{run}");
+    }
+}
+
+/// A local that only ever holds sync generators is drained like a declaration;
+/// any other write of it asks for an iterator.
+#[test]
+fn a_local_that_only_holds_generators_needs_no_iterator() {
+    let drains = |body: &str| {
+        let source =
+            format!("function run(p) {{ {body} const a = [...g()]; const b = Array.from(g()); }}");
+        let parsed = perry_parser::parse_typescript(&source, "generator_local.ts").unwrap();
+        let hir = super::lower_module(&parsed, "generator_local", "generator_local.ts").unwrap();
+        let run = hir.functions.iter().find(|f| f.name == "run").unwrap();
+        format!("{:?}", run.body).matches("IteratorToArray").count()
+    };
+    for body in [
+        "function* g() { yield 1; }",
+        "function* g() { yield p; }",
+        "const g = function* () { yield 1; };",
+        "var g = function* () { yield 1; };",
+        "let g = function* () { yield 1; }; g = function* () { yield 2; };",
+    ] {
+        assert_eq!(drains(body), 2, "{body}");
+    }
+    for body in [
+        "function* g() { yield 1; } g = p;",
+        "function* g() { yield 1; } const later = () => { g = p; };",
+        "function* g() { yield 1; } [g] = p;",
+        "function* g() { yield 1; } g.prototype[Symbol.iterator] = p;",
+        "let g = function* () { yield 1; }; for (g of p) break;",
+        "async function* g() { yield 1; }",
+        "var g = p; var g = function* () { yield 1; };",
+        "const g = function* () { yield 1; }; const h = g; h.prototype[Symbol.iterator] = p;",
+        "const g = function* () { yield 1; }; p(g);",
+        "var g = function* () { yield 1; }; for (var g = p; ;) break;",
+        "var g = function* () { yield 1; }; l: for (var g = p; ;) break l;",
+    ] {
+        assert_eq!(drains(body), 0, "{body}");
+    }
+    let source = "function run(g, a = [...g()]) { function* g() { yield 1; } return a; }";
+    let parsed = perry_parser::parse_typescript(source, "generator_param.ts").unwrap();
+    let hir = super::lower_module(&parsed, "generator_param", "generator_param.ts").unwrap();
+    assert!(!format!("{:?}", hir.functions).contains("IteratorToArray"));
+}
+
+/// A nested generator and a module function of its name are two functions,
+/// also when the module function is lowered later.
+#[test]
+fn a_nested_generator_keeps_its_body_beside_a_later_function_of_its_name() {
+    let source = "function outer() { function* e() { yield 1; } return e; } function e() {}";
+    let parsed = perry_parser::parse_typescript(source, "nested_first.ts").unwrap();
+    let hir = super::lower_module(&parsed, "nested_first", "nested_first.ts").unwrap();
+    let named_e: Vec<_> = hir.functions.iter().filter(|f| f.name == "e").collect();
+    assert_eq!(named_e.len(), 2);
+    let nested = named_e.iter().find(|f| f.is_generator).unwrap();
+    let outer = hir.functions.iter().find(|f| f.name == "outer").unwrap();
+    assert!(format!("{:?}", outer.body).contains(&format!("FuncRef({})", nested.id)));
 }
 
 #[test]
@@ -1551,3 +1751,5 @@ export function make(k: number) {
 }
 
 mod imported_class_new_spread;
+mod spread_new_callees;
+mod super_homes;

@@ -1,4 +1,4 @@
-//! Layer 1: rooting by construction (`docs/src/internals/rfc-rooting-by-construction.md`).
+//! Rooting by construction (`docs/src/internals/gc-rooting-invariant.md`, "Rooting by construction").
 //!
 //! **Status: migration under way, one module at a time.** The ledger in the
 //! sibling `ledger.rs` names the modules that have finished; the campaign's
@@ -7,12 +7,9 @@
 //! This file has two halves and they answer different questions.
 //!
 //! The **first half** ([`RootingEmitter`], [`Raw`], [`Rooted`], [`Plain`]) is the
-//! RFC's design as written, against a hypothetical emitter with interior
-//! mutability. It exists to settle the one question the RFC could not answer on
-//! paper — *does the borrow checker actually reject the bug shape?* The
-//! `compile_fail` doctests below are the answer, and `cargo test` executes them,
-//! so the claim cannot rot into prose the way the RFC's own example did (its
-//! constructor was `E0499`, #7459).
+//! borrow form, against a hypothetical emitter with interior mutability. It
+//! answers one question: *does the borrow checker reject the bug shape?* The
+//! `compile_fail` doctests below are the answer, and `cargo test` executes them.
 //!
 //! The **second half** is what runs. `FnCtx` has no interior mutability, so the
 //! borrow formulation cannot be built on it; the combinators there get the same
@@ -94,8 +91,7 @@
 //!
 //! Anything not expressed through this emitter: runtime-side Rust (layer 3), a
 //! raw pointer cached in a side table, or a value the collector moves that never
-//! passes through a `Raw`. The RFC's "What it cannot catch" section is the
-//! authority; this half does not widen it.
+//! passes through a `Raw`.
 //!
 //! And note which half these doctests are about. **They prove the DESIGN, not
 //! the shipped code.** What the migrated lowerings actually get is the
@@ -117,9 +113,8 @@ pub struct Plain(pub String);
 pub struct Raw<'e> {
     reg: String,
     /// The emitter this register was produced by. Carrying the reference here
-    /// rather than taking a fresh one in [`Raw::root`] is load-bearing: the RFC
-    /// spells that method `root(self, e: &mut Emitter)`, which **cannot
-    /// compile** — `self` already holds a borrow of the emitter, so asking for
+    /// rather than taking a fresh one in [`Raw::root`] is load-bearing:
+    /// `root(self, e: &mut Emitter)` **cannot compile** — `self` already holds a borrow of the emitter, so asking for
     /// a second one is `E0499`. Storing the shared reborrow lets `root` consume
     /// the handle without re-borrowing.
     emitter: &'e RootingEmitter,
@@ -279,8 +274,8 @@ mod tests {
 //
 // `FnCtx` has no interior mutability -- `ctx.block()` needs `&mut` -- so the
 // borrow-carrying `Raw` above cannot be built on it directly: `root(self)`
-// would need a second borrow while the handle still holds the first (the same
-// E0499 the RFC's own API hits, see `Raw`'s doc).
+// would need a second borrow while the handle still holds the first (E0499,
+// see `Raw`'s doc).
 //
 // The shape that DOES work against a `&mut`-only emitter is the combinator, and
 // it is the same one the runtime settled on for layer 3 (`RuntimeHandle::
@@ -313,7 +308,7 @@ mod tests {
 /// poll shares (`crate::loop_purity`).
 mod temp_root;
 
-pub(crate) use temp_root::{expr_is_inert_primitive, TempRootPool};
+pub(crate) use temp_root::{TempRootPool, expr_is_inert_primitive};
 
 mod scoped_binding;
 pub(crate) use scoped_binding::{
@@ -325,7 +320,7 @@ use anyhow::Result;
 use perry_hir::Expr;
 
 use crate::expr::FnCtx;
-use crate::types::{LlvmType, DOUBLE, I64};
+use crate::types::{DOUBLE, I64, LlvmType};
 
 /// How a rooted slot's contents are read back out.
 ///
@@ -718,8 +713,9 @@ mod ledger;
 // `new_target_restore` pair — so re-exporting it would be an unused import. It
 // stays `pub(crate)` in `group.rs`, where the functions that produce it live.
 pub(crate) use group::{
-    new_target_restore, new_target_save, new_target_save_for_super, open_rooted_group,
-    with_rooted_accumulator, with_rooted_group, AccArray, EmittedValue, RootedAcc, RootedGroup,
+    AccArray, EmittedValue, RootedAcc, RootedGroup, new_target_restore, new_target_save,
+    new_target_save_for_imported, new_target_save_for_super, open_rooted_group,
+    with_rooted_accumulator, with_rooted_group,
 };
 
 // ---------------------------------------------------------------------------
@@ -769,6 +765,12 @@ pub(crate) fn with_materialized_receiver<R>(
     });
     slot.release(ctx);
     out
+}
+
+/// Is `key` a receiver held by [`with_materialized_receiver`] here? Emits
+/// nothing.
+pub(crate) fn receiver_is_materialized(key: usize) -> bool {
+    MATERIALIZED_RECEIVER.with(|cell| cell.borrow().iter().any(|(installed, _)| *installed == key))
 }
 
 /// Re-read the materialised receiver for `key` HERE, or `None` when this node

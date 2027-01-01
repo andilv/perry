@@ -23,8 +23,8 @@
 //! Release builds compile none of this.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
 const POINTER_TAG: u64 = 0x7FFD_0000_0000_0000;
@@ -315,12 +315,16 @@ fn main_image_bias() -> Option<usize> {
     }
     unsafe extern "C" {
         fn dl_iterate_phdr(
-            cb: unsafe extern "C" fn(*mut Info, usize, *mut std::ffi::c_void) -> i32,
+            cb: unsafe extern "C" fn(*mut std::ffi::c_void, usize, *mut std::ffi::c_void) -> i32,
             data: *mut std::ffi::c_void,
         ) -> i32;
     }
-    unsafe extern "C" fn first(info: *mut Info, _: usize, data: *mut std::ffi::c_void) -> i32 {
-        *data.cast::<Option<usize>>() = Some((*info).addr);
+    unsafe extern "C" fn first(
+        info: *mut std::ffi::c_void,
+        _: usize,
+        data: *mut std::ffi::c_void,
+    ) -> i32 {
+        *data.cast::<Option<usize>>() = Some((*info.cast::<Info>()).addr);
         1
     }
     let mut out: Option<usize> = None;
@@ -424,10 +428,10 @@ pub(crate) fn hard_ptr(p: *const crate::object::ObjectHeader, op: &str) {
 fn hard_class(cid: u32, op: &str) {
     let cl = claims();
     CHECKS.fetch_add(1, Ordering::Relaxed);
-    if let Some(c) = cl.get(&cid) {
-        if c.prefix_stable {
-            violate("F3 prefix_stable", c, cid, op, "");
-        }
+    if let Some(c) = cl.get(&cid)
+        && c.prefix_stable
+    {
+        violate("F3 prefix_stable", c, cid, op, "");
     }
 }
 
@@ -454,10 +458,10 @@ pub(crate) fn object_create(proto: f64) {
     if let Some(pid) = proto_class_id(proto) {
         let cl = claims();
         CHECKS.fetch_add(1, Ordering::Relaxed);
-        if let Some(c) = cl.get(&pid) {
-            if c.prefix_stable {
-                violate("F3 prefix_stable", c, pid, "Object.create(C.prototype)", "");
-            }
+        if let Some(c) = cl.get(&pid)
+            && c.prefix_stable
+        {
+            violate("F3 prefix_stable", c, pid, "Object.create(C.prototype)", "");
         }
     }
 }

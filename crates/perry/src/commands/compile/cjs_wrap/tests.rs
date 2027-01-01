@@ -5,9 +5,10 @@ use super::extract_exports::{
     module_reexport_specs,
 };
 use super::extract_requires::{
+    extract_builtin_name_literals, extract_loader_call_specifiers,
     extract_require_aliases_with_ranges, extract_require_specifiers, function_local_specs,
 };
-use super::hoist_classes::{extract_top_level_class_decls, top_level_class_names};
+use super::hoist_classes::extract_top_level_class_decls;
 use super::wrap::{wrap_commonjs, wrap_commonjs_for_target, wrap_commonjs_with_body_offset};
 use std::fs;
 use std::path::PathBuf;
@@ -18,6 +19,8 @@ mod flat_export_collision;
 mod hoist_scanner;
 mod namespace_exports;
 mod source_graph;
+mod text_is_no_code;
+mod top_level_shapes;
 
 // #5247: the wrapped output must report where the ORIGINAL body begins, and
 // because blanking/hoisting preserve newlines, the prefix line count lets a
@@ -236,6 +239,64 @@ fn ignores_require_text_split_across_string_concatenation() {
     let src = r#"console.warn("[HMR] unexpected require(" + request + ") from disposed module " + moduleId);"#;
     assert!(extract_require_specifiers(src).is_empty());
     assert!(function_local_specs(src).is_empty());
+}
+
+#[test]
+fn create_require_calls_name_their_modules_whatever_the_function_is_called() {
+    let src = r#"
+import { createRequire } from "node:module";
+const load = createRequire(import.meta.url);
+load("node:http"); load( 'crypto', );
+createRequire(import.meta.url)("node:net").createServer();
+loaders[0]("zlib");
+createRequire("file:///main.js")("node:dns");
+// load("vm")
+const text = 'load("tls")';
+load(name); load("a", "b"); load("node:http");
+"#;
+    assert_eq!(
+        extract_loader_call_specifiers(src),
+        [
+            "node:http",
+            "crypto",
+            "node:net",
+            "zlib",
+            "file:///main.js",
+            "node:dns"
+        ]
+    );
+    assert!(extract_loader_call_specifiers("load(\"http\")").is_empty());
+}
+
+#[test]
+fn get_builtin_module_calls_name_their_modules_without_a_prefix() {
+    let src = r#"
+const { randomUUID } = process.getBuiltinModule('crypto');
+const gzip = process.getBuiltinModule("zlib").gzipSync;
+const net = process.getBuiltinModule?.("net");
+import { getBuiltinModule as load } from "node:process"; load("tls");
+// process.getBuiltinModule("http")
+process.getBuiltinModule(name);
+"#;
+    assert_eq!(
+        extract_loader_call_specifiers(src),
+        ["crypto", "zlib", "net", "tls"]
+    );
+}
+
+#[test]
+fn a_builtin_name_beside_get_builtin_module_is_found_in_any_expression() {
+    let src = r#"
+const name = "zlib";
+for (const id of ['crypto', `net`]) process.getBuiltinModule(id);
+process.getBuiltinModule("tls" as any);
+const other = ["sqlite", "pg", "Crypto", "node:http", "x crypto"];
+"#;
+    assert_eq!(
+        extract_builtin_name_literals(src),
+        ["zlib", "crypto", "net", "tls"]
+    );
+    assert!(extract_builtin_name_literals("load(\"http\")").is_empty());
 }
 
 #[test]
@@ -522,6 +583,40 @@ fn identifier_is_reassigned_distinguishes_declaration_from_write() {
         "var s = require('./d'); if (s === other) {} obj.s = 1; cb(() => s);",
         "s"
     ));
+}
+
+/// The wrap moves a read-only `require` alias out of the body. One the body
+/// declares again stays: what is left behind would hide the moved one (#17758).
+#[test]
+fn a_require_alias_the_body_declares_again_stays_in_the_body() {
+    let stays = |body: &str| {
+        let source = format!("var util = require('util');\n{body}\nmodule.exports = util;\n");
+        wrap_commonjs(&source, &PathBuf::from("/tmp/again.js")).contains("var util =")
+    };
+    assert!(stays("{ function util() {} }"));
+    assert!(stays("if (x) { for (;;) { function util() {} } }"));
+    assert!(stays("if (!util) { var util = {}; }"));
+    assert!(stays("for (var [util] of []) {}"));
+    assert!(!stays("function f() { function util() {} var util; }"));
+    assert!(!stays("{ let util = 1; }"));
+    assert!(!stays("const o = { m() { var util; } };"));
+}
+
+/// A class that reads such an alias stays with it, also when the alias is
+/// declared in a block.
+#[test]
+fn a_class_stays_with_a_block_alias_the_body_declares_again() {
+    let class = "class C { read() { return util; } }";
+    let hoists = |block: &str| {
+        let source = format!("{{\n  {block}\n}}\n{class}\nexports.C = C;\n");
+        let wrapped = wrap_commonjs(&source, &PathBuf::from("/tmp/block-alias.js"));
+        wrapped.find(class).unwrap() < wrapped.find("const _cjs = (function()").unwrap()
+    };
+    assert!(!hoists("var util = require('util');\n  var util;"));
+    assert!(!hoists(
+        "var util = require('util');\n}\n{\n  function util() {}"
+    ));
+    assert!(hoists("var util = require('util');"));
 }
 
 #[test]
@@ -854,7 +949,7 @@ fn wrap_falls_back_to_req_n_when_alias_unsafe() {
     // and `_req_<N>` aliases must not become import locals — fall back
     // to the auto-generated `_req_N` instead.
     let src = "var _cjs = require('./a'); module.exports = 1;";
-    let wrapped = wrap_commonjs(src, &PathBuf::from("/tmp/test.js"));
+    let wrapped = wrap_with_targets(src, "/tmp/test.js", &[]);
     assert!(
         wrapped.contains("import _req_0 from './a';"),
         "expected _req_0 fallback when alias collides with wrap internals, got:\n{}",
@@ -987,10 +1082,10 @@ fn wrap_flat_emits_class_module_exports_that_closes_over_top_level_const() {
 }
 
 #[test]
-fn top_level_class_names_lists_refused_and_hoisted_classes() {
+fn top_level_lists_refused_and_hoisted_classes() {
     let src = "const t = 1;\nclass A { m(){ return t; } }\nclass B {}\n";
-    let names = top_level_class_names(src);
-    assert_eq!(names, vec!["A".to_string(), "B".to_string()]);
+    let top = super::TopLevel::of(src, &PathBuf::from("/tmp/test.js")).unwrap();
+    assert!(top.declares_class("A") && top.declares_class("B") && !top.declares_class("t"));
 }
 
 #[test]
@@ -1454,7 +1549,7 @@ fn wrap_does_not_dangle_member_access_after_blanking() {
     // be preceded by either `_req` (the inner require dispatch) or
     // a non-whitespace, non-newline byte (a valid receiver).
     for (i, _) in wrapped.match_indices(".EventEmitter") {
-        let prev_char = wrapped[..i].chars().rev().next().unwrap_or(' ');
+        let prev_char = wrapped[..i].chars().next_back().unwrap_or(' ');
         assert!(
             prev_char.is_alphanumeric() || prev_char == '_' || prev_char == '$' || prev_char == ')',
             ".EventEmitter at byte {} has invalid receiver {:?} — would parse-fail:\n{}",
@@ -1508,12 +1603,12 @@ fn extract_exports_skips_default_reserved_word() {
                    module.exports.version = '1.0';\n";
     let names = extract_exports_from_source(src);
     assert!(
-        !names.contains(&"default".to_string()),
+        !names.iter().any(|i| i == "default"),
         "must skip `default`, got: {:?}",
         names
     );
-    assert!(names.contains(&"transport".to_string()));
-    assert!(names.contains(&"version".to_string()));
+    assert!(names.iter().any(|i| i == "transport"));
+    assert!(names.iter().any(|i| i == "version"));
 }
 
 #[test]
@@ -1535,13 +1630,13 @@ fn extract_exports_skips_inner_module_exports_param() {
                    module.exports.alsoReal = 2;\n";
     let names = extract_exports_from_source(src);
     assert!(
-        !names.contains(&"TimeoutError".to_string()),
+        !names.iter().any(|i| i == "TimeoutError"),
         "`e.exports.X` is an inner module's exports, not ours: {:?}",
         names
     );
-    assert!(!names.contains(&"str".to_string()), "got: {:?}", names);
-    assert!(names.contains(&"real".to_string()));
-    assert!(names.contains(&"alsoReal".to_string()));
+    assert!(!names.iter().any(|i| i == "str"), "got: {:?}", names);
+    assert!(names.iter().any(|i| i == "real"));
+    assert!(names.iter().any(|i| i == "alsoReal"));
 }
 
 #[test]
@@ -1649,11 +1744,11 @@ fn module_reexport_specs_only_for_true_reexports() {
         vec!["./lib/index".to_string()]
     );
     assert_eq!(
-            module_reexport_specs(
-                "if (process.env.NODE_ENV === 'production') { module.exports = require('./prod'); } else { module.exports = require('./dev'); }"
-            ),
-            vec!["./prod".to_string(), "./dev".to_string()]
-        );
+        module_reexport_specs(
+            "if (process.env.NODE_ENV === 'production') { module.exports = require('./prod'); } else { module.exports = require('./dev'); }"
+        ),
+        vec!["./prod".to_string(), "./dev".to_string()]
+    );
     assert_eq!(
         module_reexport_specs("exports = require('./x');"),
         vec!["./x".to_string()]
@@ -1698,7 +1793,7 @@ fn internal_require_does_not_forward_sibling_exports() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// `collect_top_level_let_const_var_names` (via the #2310 hoist guard)
+/// `TopLevel` (via the #2310 hoist guard)
 /// must recognize destructured top-level bindings so a class closing
 /// over them is not hoisted out of the IIFE (which would sever the
 /// closure). Indirectly asserted through the wrap: a class referencing
@@ -1714,14 +1809,14 @@ fn destructured_iife_local_keeps_class_in_iife() {
     let wrapped = wrap_commonjs(src, &PathBuf::from("/tmp/cmp.js"));
     // The class must NOT be hoisted above the IIFE — it closes over the
     // destructured `tbl`.
-    if let Some(iife_open) = wrapped.find("const _cjs = (function()") {
-        if let Some(class_pos) = wrapped.find("class C ") {
-            assert!(
-                    class_pos > iife_open,
-                    "class closing over destructured IIFE-local `tbl` must stay inside the IIFE; got:\n{}",
-                    wrapped
-                );
-        }
+    if let Some(iife_open) = wrapped.find("const _cjs = (function()")
+        && let Some(class_pos) = wrapped.find("class C ")
+    {
+        assert!(
+            class_pos > iife_open,
+            "class closing over destructured IIFE-local `tbl` must stay inside the IIFE; got:\n{}",
+            wrapped
+        );
     }
 }
 
@@ -1753,7 +1848,7 @@ fn hoist_keeps_inheritance_chain_with_iife_local_parent_together() {
                     module.exports = { Plain };\n";
     let (_b2, hoisted2, _r2) = extract_top_level_class_decls(src2);
     assert!(
-        hoisted2.contains(&"Plain".to_string()),
+        hoisted2.iter().any(|i: &String| i == "Plain"),
         "a class with no IIFE-local ref and no kept parent should still hoist; hoisted: {:?}",
         hoisted2
     );

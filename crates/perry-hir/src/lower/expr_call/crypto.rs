@@ -233,10 +233,34 @@ pub(super) fn lower_crypto_passthrough(
         // `crypto.hash(alg, data, enc?)` — Node 21+ one-shot helper.
         // Expand into the `createHash(alg).update(data).digest(enc)`
         // chain so it shares the existing codegen fast-path. `enc`
-        // defaults to `"hex"` (matching the codegen fallback).
+        // defaults to `"hex"` (matching the codegen fallback). Only a literal
+        // name means the same to `digest()`: any other third argument can be
+        // the options object, which the runtime's `hash` reads.
         "hash" => {
             if args.len() < 2 {
                 return None;
+            }
+            let same_as_digest = match args.get(2) {
+                None => true,
+                Some(Expr::String(name)) => {
+                    matches!(name.as_str(), "hex" | "base64" | "base64url" | "buffer")
+                }
+                Some(_) => false,
+            };
+            if !same_as_digest {
+                return Some(Expr::Call {
+                    byte_end: 0,
+                    callee: Box::new(Expr::PropertyGet {
+                        byte_end: 0,
+                        byte_offset,
+                        object: Box::new(Expr::NativeModuleRef("crypto".to_string())),
+                        property: "hash".to_string(),
+                    }),
+                    args,
+                    type_args: vec![],
+                    byte_offset,
+                    callee_text: None,
+                });
             }
             let mut iter = args.into_iter();
             let alg = iter.next().unwrap();

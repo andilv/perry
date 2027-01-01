@@ -4,18 +4,19 @@
 //! Pure mechanical move — match arm bodies are verbatim copies, called from
 //! `lower_expr`'s outer dispatch.
 
+use crate::lower_call::console_promise::SplitCallTail;
 use anyhow::Result;
-use perry_hir::types::Type as HirType;
 use perry_hir::Expr;
+use perry_hir::types::Type as HirType;
 
-use crate::lower_call::imported_call::{lower_imported_call, namespace_local, ImportedCallee};
+use crate::lower_call::imported_call::{ImportedCallee, lower_imported_call, namespace_local};
 use crate::nanbox::double_literal;
 use crate::native_value::MaterializationReason;
 use crate::types::{DOUBLE, I32, I64, PTR};
 
 use super::{
-    downgrade_buffer_aliases_in_expr, emit_v8_export_call, emit_v8_member_method_call, lower_expr,
-    nanbox_pointer_inline, unbox_to_i64, FnCtx,
+    FnCtx, downgrade_buffer_aliases_in_expr, emit_v8_export_call, emit_v8_member_method_call,
+    lower_expr, nanbox_pointer_inline,
 };
 
 /// A static-call site's guard (`js_class_static_call_guard`): the declared
@@ -49,12 +50,11 @@ pub(crate) fn emit_static_call_guard(
     miss_args: &[(crate::types::LlvmType, String)],
 ) -> String {
     use crate::types::I1;
-    let site = ctx.ic_site_counter;
-    ctx.ic_site_counter += 1;
+    let site = ctx.next_site();
     let site_name = crate::expr::inline_cache_global_name(ctx, site);
     let memo = format!("@{site_name}_smemo");
     let unarmed = format!("@{site_name}_sunarmed");
-    let tls = if ctx.program_has_worker {
+    let tls = if ctx.program_has_worker || ctx.program_has_thread_agents {
         "thread_local "
     } else {
         ""
@@ -224,8 +224,10 @@ fn lower_imported_value_method(
         args,
         offset,
         &[],
-        None,
-        None,
+        SplitCallTail {
+            optional: None,
+            continuation: None,
+        },
     )
 }
 
@@ -271,21 +273,27 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             }
             // #2582: `AbortSignal.any([signals])` — combined signal.
             if class_name == "AbortSignal" && method_name == "any" {
-                let arr_box = if !args.is_empty() {
+                let signals = if !args.is_empty() {
                     lower_expr(ctx, &args[0])?
                 } else {
                     double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED))
                 };
                 let blk = ctx.block();
-                let arr_handle = unbox_to_i64(blk, &arr_box);
-                let signal_handle = blk.call(I64, "js_abort_signal_any", &[(I64, &arr_handle)]);
+                let signal_handle = blk.call(I64, "js_abort_signal_any", &[(DOUBLE, &signals)]);
                 return Ok(nanbox_pointer_inline(blk, &signal_handle));
             }
             let key = (
                 class_name.clone(),
                 crate::codegen::static_method_registry_key(method_name),
             );
-            let mut candidate = ctx.classes.get(class_name).copied();
+            // A `static { }` block's synthetic method has no property to read:
+            // no computed member can stand in its place.
+            let is_static_block = method_name.starts_with("__perry_static_init_");
+            let mut candidate = ctx
+                .classes
+                .get(class_name)
+                .copied()
+                .filter(|_| !is_static_block);
             let mut computed_generator = false;
             for _ in 0..ctx.classes.len() {
                 let Some(class) = candidate else { break };
@@ -314,8 +322,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     args,
                     offset,
                     &[],
-                    None,
-                    None,
+                    SplitCallTail {
+                        optional: None,
+                        continuation: None,
+                    },
                 );
             }
             if let Some(fn_name) = ctx.methods.get(&key).cloned() {
@@ -339,7 +349,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 // object (pinned, so it survives the argument evaluation).
                 // A `static { }` block's synthetic method is not a member: the
                 // class initializer calls it directly, it has no property.
-                let static_cid = if method_name.starts_with("__perry_static_init_") {
+                let static_cid = if is_static_block {
                     None
                 } else {
                     ctx.class_ids.get(class_name).copied()
@@ -659,8 +669,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                         args,
                         offset,
                         &[],
-                        None,
-                        None,
+                        SplitCallTail {
+                            optional: None,
+                            continuation: None,
+                        },
                     );
                 }
                 if let Some(imported) =

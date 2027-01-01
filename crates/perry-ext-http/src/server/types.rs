@@ -1,9 +1,8 @@
 //! Shared NaN-boxing constants, runtime extern declarations, and
 //! port/host extraction helpers.
 
-use perry_ffi::{read_bytes, ArrayHeader, BufferHeader, JsString, JsValue, StringHeader};
+use perry_ffi::{ArrayHeader, BufferHeader, JsString, JsValue, StringHeader, read_utf8};
 
-pub const POINTER_TAG: u64 = 0x7FFD_0000_0000_0000;
 pub const PTR_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 pub const TAG_NULL: u64 = 0x7FFC_0000_0000_0002;
 pub const TAG_UNDEFINED: u64 = 0x7FFC_0000_0000_0001;
@@ -13,7 +12,10 @@ pub const STRING_TAG: u64 = 0x7FFF_0000_0000_0000;
 
 // Runtime symbols not yet wrapped by perry-ffi — declared locally.
 unsafe extern "C" {
-    pub fn js_promise_run_microtasks() -> i32;
+    /// The ticks and promise jobs after a callback into the program. It runs no
+    /// timer and no immediate: other requests of the same poll come first, as in
+    /// Node, and the event loop has phases of its own for those.
+    pub fn js_promise_run_microtasks_await_loop() -> i32;
     /// #6710 — clear every per-handle JS-property side table (string expando +
     /// symbol props/attrs/accessors) for a recycled handle id, so a reused
     /// `IncomingMessage`/`ServerResponse` id does not carry the previous
@@ -21,8 +23,6 @@ unsafe extern "C" {
     /// Must be called on the main thread. Defined in
     /// `crates/perry-runtime/src/symbol/properties.rs::js_handle_clear_side_tables`.
     pub fn js_handle_clear_side_tables(handle: i64);
-    pub fn js_promise_state(ptr: *mut Promise) -> i32;
-    pub fn js_promise_reason(ptr: *mut Promise) -> f64;
     pub fn js_json_stringify(value: f64, type_hint: u32) -> *mut StringHeader;
     /// Issue #1124 — returns 1 if `ptr` is a registered Buffer / Uint8Array
     /// in the runtime's BUFFER_REGISTRY (which is the only safe way to tell
@@ -145,6 +145,8 @@ pub struct ListenArgs {
 pub struct ListenTarget {
     pub port: u16,
     pub host: String,
+    /// An IPv6 listener takes no IPv4 client.
+    pub ipv6_only: bool,
 }
 
 impl ListenArgs {
@@ -167,17 +169,18 @@ impl ListenArgs {
                 park_callback(self.callback);
             }
             let v = JsValue::from_bits(self.opts.to_bits());
-            let (port, opts_host) = if v.is_pointer() {
+            let (port, opts_host, ipv6_only) = if v.is_pointer() {
                 let parsed = options_json(v);
                 (
                     parsed.as_ref().and_then(json_port).unwrap_or(default_port),
                     parsed.as_ref().and_then(json_host),
+                    parsed.is_some_and(|options| options["ipv6Only"] == true),
                 )
             } else {
                 let host = (v.is_string() || v.is_short_string())
                     .then(|| jsvalue_to_owned_string(self.opts))
                     .flatten();
-                (extract_port(self.opts, default_port), host)
+                (extract_port(self.opts, default_port), host, false)
             };
             ListenTarget {
                 port,
@@ -185,6 +188,7 @@ impl ListenArgs {
                     .host
                     .or(opts_host)
                     .unwrap_or_else(|| "0.0.0.0".to_string()),
+                ipv6_only,
             }
         }
     }
@@ -248,10 +252,10 @@ pub(super) unsafe fn parse_listen_values(values: impl IntoIterator<Item = f64>) 
                 out.opts = f64::from_bits(bits);
                 continue;
             }
-            if v.is_string() || v.is_short_string() {
-                if let Some(s) = jsvalue_to_owned_string(f64::from_bits(bits)) {
-                    out.host = Some(s);
-                }
+            if (v.is_string() || v.is_short_string())
+                && let Some(s) = jsvalue_to_owned_string(f64::from_bits(bits))
+            {
+                out.host = Some(s);
             }
             // A numeric backlog (or anything else) at i > 0 is ignored.
         }
@@ -272,8 +276,7 @@ pub fn jsvalue_to_owned_string(value: f64) -> Option<String> {
         return v.to_owned_string();
     }
     if v.is_string() {
-        let bits = value.to_bits();
-        let ptr = (bits & PTR_MASK) as *mut StringHeader;
+        let ptr = v.as_string_ptr();
         if ptr.is_null() {
             return None;
         }
@@ -306,13 +309,9 @@ pub fn jsvalue_to_body_bytes(value: f64) -> Option<Vec<u8>> {
     if v.is_undefined() || v.is_null() {
         return None;
     }
-    // Inline strings already contain their wire bytes. Copy them directly
-    // instead of materializing a transient GC StringHeader on every write.
-    // Heap strings retain their existing header-backed read below.
+    // An inline string needs no transient GC StringHeader.
     if v.is_short_string() {
-        let mut buffer = [0; perry_ffi::SHORT_STRING_MAX_LEN];
-        let len = v.short_string_to_buf(&mut buffer)?;
-        return Some(buffer[..len].to_vec());
+        return v.short_string_utf8();
     }
     if v.is_any_string() {
         let ptr = unsafe { js_get_string_pointer_unified(value) } as *mut StringHeader;
@@ -331,12 +330,8 @@ pub fn jsvalue_to_body_bytes(value: f64) -> Option<Vec<u8>> {
     // size, so the length was preserved) but indexed the data from
     // `ptr + sizeof(StringHeader)` — past the actual bytes — so the
     // wire body was all zeros (#1124 repro). Probe the runtime's
-    // `BUFFER_REGISTRY` first to pick the correct layout; fall back
-    // to `StringHeader` only for non-buffer pointer-tagged values
-    // (the existing string-body path still has to work via this
-    // branch when the caller already pre-strung a value into the
-    // string-tag slot, e.g. some chunked `res.write(stringValue)`
-    // call sites).
+    // `BUFFER_REGISTRY` first: no other object may be read through a string or
+    // buffer header.
     if v.is_pointer() {
         let bits = value.to_bits();
         let raw = (bits & PTR_MASK) as i64;
@@ -349,15 +344,6 @@ pub fn jsvalue_to_body_bytes(value: f64) -> Option<Vec<u8>> {
                 return perry_ffi::bytes::no_gc(|scope| {
                     perry_ffi::read_buffer_bytes(buf, scope).map(<[u8]>::to_vec)
                 });
-            }
-        }
-        // Non-buffer pointer — try the string-shaped header (shared
-        // layout for runtime strings the codegen NaN-boxed as
-        // POINTER_TAG instead of STRING_TAG).
-        let ptr = raw as *mut StringHeader;
-        if !ptr.is_null() {
-            if let Some(b) = read_string_header_bytes(ptr) {
-                return Some(b);
             }
         }
         // Fallback: stringify (objects → JSON).
@@ -381,20 +367,13 @@ pub fn jsvalue_to_body_bytes(value: f64) -> Option<Vec<u8>> {
 /// Read a `StringHeader` as a Rust `String`, copying its bytes.
 pub(crate) fn read_string_header(ptr: *mut StringHeader) -> Option<String> {
     let handle = unsafe { JsString::from_raw(ptr) };
-    read_bytes(handle).map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+    read_utf8(handle).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Read a `StringHeader` as raw bytes — used when the payload is
-/// not necessarily UTF-8 (Buffer / Uint8Array round-trip).
+/// The bytes of a `StringHeader` as they go on the wire.
 pub(crate) fn read_string_header_bytes(ptr: *mut StringHeader) -> Option<Vec<u8>> {
     let handle = unsafe { JsString::from_raw(ptr) };
-    read_bytes(handle).map(<[u8]>::to_vec)
-}
-
-// _force_*_link: references js_promise_reason to force its link; nothing calls it
-#[allow(dead_code)]
-pub(crate) unsafe fn _force_promise_reason_link(p: *mut Promise) -> f64 {
-    unsafe { js_promise_reason(p) }
+    read_utf8(handle).map(std::borrow::Cow::into_owned)
 }
 
 #[cfg(test)]

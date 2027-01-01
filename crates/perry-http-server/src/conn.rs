@@ -444,12 +444,11 @@ fn drain(id: i64) {
 fn building_from(head: &http1::Head) -> Building {
     let mut headers = Vec::with_capacity(head.headers.len());
     for header in &head.headers {
-        let Ok(value) = std::str::from_utf8(&header.value) else {
-            continue;
-        };
+        // One character for each byte, as Node reads a field.
+        let value: String = header.value.iter().copied().map(char::from).collect();
         // `http1::Header::name` is already lowercase: `Decoder` lowercases as
         // it parses, which matches Node's `req.headers`.
-        headers.push((header.name.clone(), value.to_string()));
+        headers.push((header.name.clone(), value));
     }
     let connection = headers
         .iter()
@@ -948,10 +947,10 @@ fn on_shutdown(id: i64) {
 /// During agent teardown only the id and its record go: no JS runs.
 fn on_closed(id: i64, teardown: bool) {
     if !teardown {
-        if upgraded(id) {
-            if let Some(host) = host_of(id) {
-                host.on_upgraded(id, Upgraded::Closed);
-            }
+        if upgraded(id)
+            && let Some(host) = host_of(id)
+        {
+            host.on_upgraded(id, Upgraded::Closed);
         }
         // A peer that vanished mid-request reaches the terminal `Closed`
         // without ever passing through `destroy`.
@@ -994,10 +993,10 @@ fn on_error(id: i64, terminal: bool) {
         }
         return;
     }
-    if upgraded(id) {
-        if let Some(host) = host_of(id) {
-            host.on_upgraded(id, Upgraded::Error("socket error"));
-        }
+    if upgraded(id)
+        && let Some(host) = host_of(id)
+    {
+        host.on_upgraded(id, Upgraded::Error("socket error"));
     }
     destroy(id);
 }

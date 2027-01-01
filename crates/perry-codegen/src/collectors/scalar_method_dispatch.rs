@@ -132,8 +132,14 @@ pub struct ModuleDispatchFacts {
     /// reads its `.buffer` (`collectors/sealed_buffers.rs`). `None` when never
     /// computed, which seals nothing.
     buffer_exposure: Option<super::sealed_buffers::BufferExposure>,
-    pub(super) quiet_ta_store_keys: std::collections::BTreeSet<u32>,
-    pub(super) numeric_ta_store_keys: std::collections::BTreeSet<u32>,
+    pub(super) quiet_ta_store_keys:
+        crate::read_log::SiteSet<u32, { crate::codegen::FactsTable::quiet_ta_store_keys as u8 }>,
+    pub(super) numeric_ta_store_keys:
+        crate::read_log::SiteSet<u32, { crate::codegen::FactsTable::numeric_ta_store_keys as u8 }>,
+    /// Typed-array element sites by `element_offset`: the kind every receiver
+    /// value of the site has that is not `null` or `undefined`
+    /// (`ElisionFacts::ta_elements` without its nullish bit).
+    pub(super) ta_site_kinds: std::collections::BTreeMap<u32, u8>,
     /// The program's array iteration protocol is unreachable for an ordinary
     /// Array: no iteration member is writable (`expr::array_iteration_facts`
     /// is 0, so `js_array_record_enter` answers the indexed mode for every
@@ -177,6 +183,7 @@ impl Default for ModuleDispatchFacts {
             buffer_exposure: None,
             quiet_ta_store_keys: Default::default(),
             numeric_ta_store_keys: Default::default(),
+            ta_site_kinds: Default::default(),
             array_record_protocol_dead: false,
             written_by_functions: None,
             globals_written: Default::default(),
@@ -192,6 +199,12 @@ impl ModuleDispatchFacts {
         &self,
         module_globals: &HashMap<u32, String>,
     ) -> &HashSet<u32> {
+        // Passes that run before the globals exist ask with none. Their answer
+        // must not stand for the later ones.
+        static NONE: std::sync::LazyLock<HashSet<u32>> = std::sync::LazyLock::new(HashSet::new);
+        if module_globals.is_empty() {
+            return &NONE;
+        }
         self.globals_written.get_or_init(|| {
             let mut ids: HashSet<u32> = module_globals.keys().copied().collect();
             if let Some(written) = &self.written_by_functions {
@@ -217,6 +230,15 @@ impl ModuleDispatchFacts {
         self.buffer_exposure
             .as_ref()
             .is_some_and(|e| e.exposed.contains(&id) && !e.remote.contains(&id))
+    }
+
+    /// The module bindings one statement of an async module body stores a
+    /// fresh typed array in, and nothing else writes
+    /// (`BufferExposure::stored_once`).
+    pub(crate) fn buffer_bindings_stored_once(&self) -> impl Iterator<Item = u32> + '_ {
+        self.buffer_exposure
+            .iter()
+            .flat_map(|e| e.stored_once.iter().copied())
     }
 
     /// True when nothing in the module can rewrite the method table of
@@ -485,29 +507,23 @@ fn read_only_prototype_reads(hir: &Module) -> HashSet<usize> {
                 Expr::TypeOf(value) => {
                     if let Expr::IndexGet { object, .. } | Expr::RegionOut { object, .. } =
                         value.as_ref()
+                        && matches!(object.as_ref(), Expr::LocalGet(local) if local == id)
                     {
-                        if matches!(object.as_ref(), Expr::LocalGet(local) if local == id) {
-                            allowed_local_gets.insert(object.as_ref() as *const Expr as usize);
-                            saw_typeof_index = true;
-                        }
+                        allowed_local_gets.insert(object.as_ref() as *const Expr as usize);
+                        saw_typeof_index = true;
                     }
                 }
                 Expr::Call { callee, .. } | Expr::RegionCall { callee, .. } => {
                     if let Expr::PropertyGet {
                         object, property, ..
                     } = callee.as_ref()
+                        && property == "bind"
+                        && let Expr::IndexGet { object, .. } | Expr::RegionOut { object, .. } =
+                            object.as_ref()
+                        && matches!(object.as_ref(), Expr::LocalGet(local) if local == id)
                     {
-                        if property == "bind" {
-                            if let Expr::IndexGet { object, .. } | Expr::RegionOut { object, .. } =
-                                object.as_ref()
-                            {
-                                if matches!(object.as_ref(), Expr::LocalGet(local) if local == id) {
-                                    allowed_local_gets
-                                        .insert(object.as_ref() as *const Expr as usize);
-                                    saw_bound_index = true;
-                                }
-                            }
-                        }
+                        allowed_local_gets.insert(object.as_ref() as *const Expr as usize);
+                        saw_bound_index = true;
                     }
                 }
                 _ => {}
@@ -589,6 +605,12 @@ pub fn collect_module_dispatch_facts_with(
         )),
         quiet_ta_store_keys: sites.quiet_ta_store_keys.clone(),
         numeric_ta_store_keys: sites.numeric_ta_store_keys.clone(),
+        ta_site_kinds: sites
+            .ta_elements
+            .iter()
+            .filter(|(offset, _)| **offset != 0)
+            .map(|(offset, fact)| (*offset, fact & 0x7f))
+            .collect(),
         array_record_protocol_dead: false,
         written_by_functions: Some(super::spec_abi_sites::locals_written_by_functions(hir)),
         globals_written: Default::default(),
@@ -660,7 +682,7 @@ pub fn collect_module_dispatch_facts_with(
                         .iter()
                         .chain(&c.static_fields)
                         .any(|f| !f.decorators.is_empty())
-                    || c.constructor.as_ref().is_some_and(&decorated_function)
+                    || c.constructor.as_ref().is_some_and(decorated_function)
                     || c.methods
                         .iter()
                         .chain(&c.static_methods)
@@ -867,10 +889,10 @@ fn collect_candidate_property_writes(
 ) -> HashMap<u32, HashSet<String>> {
     let mut writes: HashMap<u32, HashSet<String>> = HashMap::new();
     let mut record = |object: &Expr, property: &str| {
-        if let Expr::LocalGet(id) = object {
-            if candidates.contains_key(id) {
-                writes.entry(*id).or_default().insert(property.to_string());
-            }
+        if let Expr::LocalGet(id) = object
+            && candidates.contains_key(id)
+        {
+            writes.entry(*id).or_default().insert(property.to_string());
         }
     };
     for_each_expr_in_stmts(stmts, &mut |expr| match expr {
@@ -885,12 +907,7 @@ fn collect_candidate_property_writes(
                 record(target, property);
             }
         }
-        Expr::IndexSet {
-            object,
-            index,
-            value: _,
-            ..
-        } => {
+        Expr::IndexSet { object, index, .. } => {
             if let Expr::String(property) = index.as_ref() {
                 record(object, property);
             }
@@ -1208,10 +1225,29 @@ mod tests {
             buffer_exposure: None,
             quiet_ta_store_keys: Default::default(),
             numeric_ta_store_keys: Default::default(),
+            ta_site_kinds: Default::default(),
             array_record_protocol_dead: false,
             written_by_functions: Some(HashSet::new()),
             globals_written: Default::default(),
         }
+    }
+
+    #[test]
+    fn an_early_question_without_globals_does_not_answer_the_later_ones() {
+        let facts = ModuleDispatchFacts {
+            written_by_functions: Some(HashSet::from([3, 9])),
+            ..stable_facts()
+        };
+        assert!(
+            facts
+                .globals_written_by_functions(&HashMap::new())
+                .is_empty()
+        );
+        let globals = HashMap::from([(3, "a".to_string()), (4, "b".to_string())]);
+        assert_eq!(
+            facts.globals_written_by_functions(&globals),
+            &HashSet::from([3])
+        );
     }
 
     #[test]

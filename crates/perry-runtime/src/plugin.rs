@@ -66,11 +66,7 @@ type RawLibHandle = windows_sys::Win32::Foundation::HMODULE;
 unsafe fn open_library(path: &str) -> Option<RawLibHandle> {
     let c_path = CString::new(path).ok()?;
     let h = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
-    if h.is_null() {
-        None
-    } else {
-        Some(h)
-    }
+    if h.is_null() { None } else { Some(h) }
 }
 
 #[cfg(windows)]
@@ -79,22 +75,14 @@ unsafe fn open_library(path: &str) -> Option<RawLibHandle> {
     // LoadLibraryW takes a NUL-terminated UTF-16 path. Encode once, free on return.
     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
     let h = LoadLibraryW(wide.as_ptr());
-    if h.is_null() {
-        None
-    } else {
-        Some(h)
-    }
+    if h.is_null() { None } else { Some(h) }
 }
 
 #[cfg(unix)]
 unsafe fn lookup_symbol(handle: RawLibHandle, name: &str) -> Option<*mut libc::c_void> {
     let c_name = CString::new(name).ok()?;
     let p = libc::dlsym(handle, c_name.as_ptr());
-    if p.is_null() {
-        None
-    } else {
-        Some(p)
-    }
+    if p.is_null() { None } else { Some(p) }
 }
 
 #[cfg(windows)]
@@ -106,11 +94,7 @@ unsafe fn lookup_symbol(handle: RawLibHandle, name: &str) -> Option<*mut libc::c
     // `Option<unsafe extern "system" fn() -> isize>` — None means "symbol
     // not found", which is what we want to forward up the call chain.
     let c_name = CString::new(name).ok()?;
-    let p = GetProcAddress(handle, c_name.as_ptr() as *const u8);
-    match p {
-        Some(f) => Some(f as *mut libc::c_void),
-        None => None,
-    }
+    GetProcAddress(handle, c_name.as_ptr() as *const u8).map(|f| f as *mut libc::c_void)
 }
 
 #[cfg(unix)]
@@ -445,8 +429,7 @@ pub(crate) unsafe fn test_store_tool_metadata_fields(
 
 /// Call a closure pointer with one f64 argument
 unsafe fn call_closure_1(handler_bits: u64, arg: f64) -> f64 {
-    let ptr_mask: u64 = 0x0000_FFFF_FFFF_FFFF;
-    let closure_ptr = (handler_bits & ptr_mask) as *const crate::closure::ClosureHeader;
+    let closure_ptr = crate::closure::extract_closure_ptr(f64::from_bits(handler_bits));
     if closure_ptr.is_null() {
         return f64::from_bits(JSValue::undefined().bits());
     }
@@ -593,14 +576,14 @@ pub extern "C" fn perry_plugin_set_metadata(
     let meta_version = unsafe { extract_string(version) };
     let meta_desc = unsafe { extract_string(description) };
     let mut reg = REGISTRY.lock().unwrap();
-    if let Some(plugin_id) = reg.plugin_id_for_handle(api_handle) {
-        if let Some(entry) = reg.plugins.iter_mut().find(|p| p.id == plugin_id) {
-            entry.metadata = Some(PluginMetadata {
-                name: meta_name,
-                version: meta_version,
-                description: meta_desc,
-            });
-        }
+    if let Some(plugin_id) = reg.plugin_id_for_handle(api_handle)
+        && let Some(entry) = reg.plugins.iter_mut().find(|p| p.id == plugin_id)
+    {
+        entry.metadata = Some(PluginMetadata {
+            name: meta_name,
+            version: meta_version,
+            description: meta_desc,
+        });
     }
     f64::from_bits(JSValue::undefined().bits())
 }
@@ -642,13 +625,12 @@ pub extern "C" fn perry_plugin_unregister_hook(
     let target_bits = handler.to_bits();
     let mut reg = REGISTRY.lock().unwrap();
     if let Some(plugin_id) = reg.plugin_id_for_handle(api_handle) {
-        if let Some(hooks) = reg.hooks.get_mut(&name) {
-            if let Some(pos) = hooks
+        if let Some(hooks) = reg.hooks.get_mut(&name)
+            && let Some(pos) = hooks
                 .iter()
                 .position(|h| h.plugin_id == plugin_id && h.handler_closure == target_bits)
-            {
-                hooks.remove(pos);
-            }
+        {
+            hooks.remove(pos);
         }
         reg.hooks.retain(|_, v| !v.is_empty());
     }
@@ -673,28 +655,26 @@ pub extern "C" fn perry_plugin_unregister_tool(api_handle: i64, name: f64) -> f6
 pub extern "C" fn perry_plugin_unregister_service(api_handle: i64, name: f64) -> f64 {
     let svc_name = unsafe { extract_string(name) };
     let mut reg = REGISTRY.lock().unwrap();
-    if let Some(plugin_id) = reg.plugin_id_for_handle(api_handle) {
-        if let Some(idx) = reg
+    if let Some(plugin_id) = reg.plugin_id_for_handle(api_handle)
+        && let Some(idx) = reg
             .services
             .iter()
             .position(|s| s.plugin_id == plugin_id && s.name == svc_name)
-        {
-            let ptr_mask: u64 = 0x0000_FFFF_FFFF_FFFF;
-            let stop_bits = reg.services[idx].stop_fn;
-            let stop_ptr = (stop_bits & ptr_mask) as *const crate::closure::ClosureHeader;
-            if stop_ptr.is_null() {
-                reg.services.remove(idx);
-            } else {
-                drop(reg);
-                crate::closure::js_closure_call0(stop_ptr, crate::closure::plain_call_receiver());
-                let mut reg = REGISTRY.lock().unwrap();
-                if let Some(idx2) = reg
-                    .services
-                    .iter()
-                    .position(|s| s.plugin_id == plugin_id && s.name == svc_name)
-                {
-                    reg.services.remove(idx2);
-                }
+    {
+        let stop_ptr =
+            crate::closure::extract_closure_ptr(f64::from_bits(reg.services[idx].stop_fn));
+        if stop_ptr.is_null() {
+            reg.services.remove(idx);
+        } else {
+            drop(reg);
+            crate::closure::js_closure_call0(stop_ptr, crate::closure::plain_call_receiver());
+            let mut reg = REGISTRY.lock().unwrap();
+            if let Some(idx2) = reg
+                .services
+                .iter()
+                .position(|s| s.plugin_id == plugin_id && s.name == svc_name)
+            {
+                reg.services.remove(idx2);
             }
         }
     }
@@ -721,13 +701,12 @@ pub extern "C" fn perry_plugin_off(api_handle: i64, event: f64, handler: f64) ->
     let target_bits = handler.to_bits();
     let mut reg = REGISTRY.lock().unwrap();
     if let Some(plugin_id) = reg.plugin_id_for_handle(api_handle) {
-        if let Some(handlers) = reg.events.get_mut(&event_name) {
-            if let Some(pos) = handlers
+        if let Some(handlers) = reg.events.get_mut(&event_name)
+            && let Some(pos) = handlers
                 .iter()
                 .position(|e| e.plugin_id == plugin_id && e.handler_closure == target_bits)
-            {
-                handlers.remove(pos);
-            }
+        {
+            handlers.remove(pos);
         }
         reg.events.retain(|_, v| !v.is_empty());
     }
@@ -749,6 +728,7 @@ pub extern "C" fn perry_plugin_off(api_handle: i64, event: f64, handler: f64) ->
 pub extern "C" fn perry_plugin_load(path_val: f64) -> i64 {
     let path_str = unsafe { extract_string(path_val) };
 
+    crate::process::note_foreign_code();
     let handle = match unsafe { open_library(&path_str) } {
         Some(h) => h,
         None => {
@@ -798,7 +778,7 @@ pub extern "C" fn perry_plugin_load(path_val: f64) -> i64 {
         reg.plugins.push(PluginEntry {
             id: plugin_id,
             path_name: name.clone(),
-            lib_handle: LibHandle(handle as *mut libc::c_void),
+            lib_handle: LibHandle(handle),
             activate_called: false,
             metadata: None,
         });
@@ -806,6 +786,8 @@ pub extern "C" fn perry_plugin_load(path_val: f64) -> i64 {
         // Release lock before calling activate (plugin code may call register_*)
         drop(reg);
 
+        #[cfg(feature = "pheap-audit")]
+        crate::pheap::audit::held::entering();
         let activate_fn: extern "C" fn(i64) -> i64 = std::mem::transmute(activate_ptr);
         let result = activate_fn(api_handle);
 
@@ -861,6 +843,8 @@ pub extern "C" fn perry_plugin_unload(plugin_id_val: i64) {
         // still unloads cleanly (the registry teardown already cleared
         // its hooks/tools/services/routes/events).
         if let Some(deactivate_ptr) = lookup_symbol(handle as RawLibHandle, "plugin_deactivate") {
+            #[cfg(feature = "pheap-audit")]
+            crate::pheap::audit::held::entering();
             let deactivate_fn: extern "C" fn() = std::mem::transmute(deactivate_ptr);
             deactivate_fn();
         }
@@ -888,6 +872,9 @@ pub extern "C" fn perry_plugin_emit_hook(hook_name: f64, context: f64) -> f64 {
     // Determine effective mode from first handler (all handlers for a hook should use same mode,
     // but if mixed, use the mode of each individual handler)
     let mut current_ctx = context;
+    // A handler can remove a later one, and each call can collect.
+    let _held =
+        crate::gc::PinnedValues::new(handlers.iter().map(|&(bits, _)| f64::from_bits(bits)));
     for (handler_bits, mode) in handlers {
         let result = unsafe { call_closure_1(handler_bits, current_ctx) };
         let result_bits = result.to_bits();
@@ -933,6 +920,8 @@ pub extern "C" fn perry_plugin_emit_event(event: f64, data: f64) -> f64 {
         }
     };
 
+    // A handler can remove a later one, and each call can collect.
+    let _held = crate::gc::PinnedValues::new(handlers.iter().copied().map(f64::from_bits));
     for handler_bits in handlers {
         unsafe {
             call_closure_1(handler_bits, data);
@@ -998,14 +987,11 @@ pub extern "C" fn perry_plugin_discover(dir_path: f64) -> f64 {
 
         let is_plugin = matches!(ext, "dylib" | "so" | "dll");
 
-        if is_plugin {
-            if let Some(path_str) = path.to_str() {
-                let s =
-                    crate::string::js_string_from_bytes(path_str.as_ptr(), path_str.len() as u32);
-                let nanboxed = JSValue::string_ptr(s);
-                unsafe {
-                    push_rooted_array_value(&arr_handle, f64::from_bits(nanboxed.bits()));
-                }
+        if is_plugin && let Some(path_str) = path.to_str() {
+            let s = crate::string::js_string_from_bytes(path_str.as_ptr(), path_str.len() as u32);
+            let nanboxed = JSValue::string_ptr(s);
+            unsafe {
+                push_rooted_array_value(&arr_handle, f64::from_bits(nanboxed.bits()));
             }
         }
     }
@@ -1376,7 +1362,7 @@ mod unregister_tests {
         let _ = perry_plugin_unregister_hook(handle, hook_name, other_handler);
         let reg = REGISTRY.lock().unwrap();
         assert!(
-            reg.hooks.get("beforeSave").is_none(),
+            !reg.hooks.contains_key("beforeSave"),
             "empty hook bucket should be removed"
         );
         drop(reg);
@@ -1498,7 +1484,7 @@ mod unregister_tests {
 
         let reg = REGISTRY.lock().unwrap();
         assert!(
-            reg.events.get("dataUpdated").is_none(),
+            !reg.events.contains_key("dataUpdated"),
             "empty event bucket should be removed"
         );
         drop(reg);

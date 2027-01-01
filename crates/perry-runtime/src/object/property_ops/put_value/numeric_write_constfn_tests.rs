@@ -1,7 +1,7 @@
 //! The whole-loop guard licenses bare numeric stores, so every targeted
 //! SPECIAL lane must decline while unrelated Any/F64 lanes remain usable.
 use super::*;
-use crate::object::field_rep::{with_slot_rep, REP_ANY, REP_F64, REP_SPECIAL};
+use crate::object::field_rep::{REP_ANY, REP_F64, REP_SPECIAL, with_slot_rep};
 use crate::object::shapes;
 
 extern "C" fn body(
@@ -52,7 +52,7 @@ fn numeric_write_guards_refuse_constfn_targets_and_preserve_mixed_shapes() {
     let _lock = crate::gc::global_side_table_test_lock();
     let _no_gc = crate::gc::GcSuppressScope::new();
 
-    const CLASS: u32 = 0x5c68_09;
+    const CLASS: u32 = 0x005c_6809;
     let names = b"cf_numeric_method\0cf_numeric_any\0cf_numeric_f64\0";
     let keys =
         crate::object::js_build_class_keys_array(CLASS, 3, names.as_ptr(), names.len() as u32, 0);

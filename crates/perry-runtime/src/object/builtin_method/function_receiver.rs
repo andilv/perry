@@ -82,7 +82,7 @@ unsafe extern "C-unwind" fn function_member_decline(
 ) -> f64 {
     let key_bits = *key;
     let mut scratch = [0u8; crate::value::SHORT_STRING_MAX_LEN];
-    let name: &[u8] = if key_bits & !POINTER_MASK == crate::value::STRING_TAG {
+    let name: &[u8] = if crate::value::is_heap_string_bits(key_bits) {
         let s = (key_bits & POINTER_MASK) as *const crate::StringHeader;
         std::slice::from_raw_parts(crate::string::string_data(s), (*s).byte_len as usize)
     } else {
@@ -94,7 +94,7 @@ unsafe extern "C-unwind" fn function_member_decline(
     if let Some(value) = function_member_slot(recv, name) {
         return value;
     }
-    let hash = if key_bits & !POINTER_MASK == crate::value::STRING_TAG
+    let hash = if crate::value::is_heap_string_bits(key_bits)
         && crate::string::is_property_atom((key_bits & POINTER_MASK) as *const crate::StringHeader)
     {
         crate::string::property_atom_hash((key_bits & POINTER_MASK) as *const crate::StringHeader)
@@ -207,7 +207,7 @@ pub(super) unsafe fn function_member_slot(recv: f64, name: &[u8]) -> Option<f64>
 /// Is `value` the realm's own function whose body is `body` (the function
 /// record's code identity: `Function.prototype.call` or `.apply`)?
 #[inline(always)]
-unsafe fn is_intrinsic_body(value: f64, body: *const u8) -> bool {
+pub(crate) unsafe fn is_intrinsic_body(value: f64, body: *const u8) -> bool {
     let Some(h) = heap_cell(value) else {
         return false;
     };
@@ -219,6 +219,20 @@ unsafe fn is_intrinsic_body(value: f64, body: *const u8) -> bool {
         .info
         .as_ref()
         .is_some_and(|info| std::ptr::eq(info.code, body))
+}
+
+/// Does `f.call(...)` enter `body` and nothing else: `f` is the function whose
+/// body is `body`, and the `call` it reads is the realm's own? A leaf: nothing
+/// is allocated and no program code runs, except for the realm's
+/// `Function.prototype` at its first naming.
+pub(crate) unsafe fn call_enters(f: f64, body: *const u8) -> bool {
+    is_intrinsic_body(f, body)
+        && function_member_slot(f, b"call").is_some_and(|call| {
+            is_intrinsic_body(
+                call,
+                super::super::global_this::js_function_prototype_call_body as *const u8,
+            )
+        })
 }
 
 /// `Function.prototype.call` with `f` as its receiver and `args` = `this`,

@@ -52,10 +52,10 @@ use anyhow::Result;
 use perry_hir::Expr;
 
 use super::helpers::is_date_receiver;
-use crate::expr::{lower_expr, FnCtx};
+use crate::expr::{FnCtx, lower_expr};
 use crate::rooting;
 use crate::type_analysis::{is_array_expr, is_declared_map_expr, is_map_expr, is_set_expr};
-use crate::types::{DOUBLE, I1, I32, I64, I8};
+use crate::types::{DOUBLE, I1, I8, I32, I64};
 
 /// Method names a specialised lowering can claim on one of the exotic kinds
 /// below. Over-approximating is safe — a name the chain declines simply makes
@@ -246,7 +246,13 @@ pub(crate) fn emit_own_override_branch(
 /// to `builtin_label` for a live `GC_TYPE_ARRAY` with no named layout and no
 /// own `[[Prototype]]`, else to `ask_label`.
 fn emit_array_header_test(ctx: &mut FnCtx<'_>, recv: &str, ask_label: &str, builtin_label: &str) {
-    let blk = ctx.block();
+    let requires_get = emit_array_requires_get(ctx.block(), recv);
+    ctx.block().cond_br(&requires_get, ask_label, builtin_label);
+}
+
+/// The `i1` of [`emit_array_header_test`]: set unless `recv`, a heap pointer, is
+/// such an array.
+pub(super) fn emit_array_requires_get(blk: &mut crate::block::LlBlock, recv: &str) -> String {
     let bits = blk.bitcast_double_to_i64(recv);
     let handle = blk.and(I64, &bits, HANDLE_MASK_48);
     let obj_ptr = blk.inttoptr(I64, &handle);
@@ -263,8 +269,7 @@ fn emit_array_header_test(ctx: &mut FnCtx<'_>, recv: &str, ask_label: &str, buil
     // particular a Proxy's empty prefix proves no method identity.
     let kind = blk.and(I32, &hdr, "255");
     let not_array = crate::target_layout::emit_gc_type_is_not_array(blk, I32, &kind);
-    let requires_get = blk.or(I1, &maybe_owns, &not_array);
-    blk.cond_br(&requires_get, ask_label, builtin_label);
+    blk.or(I1, &maybe_owns, &not_array)
 }
 
 /// The guard's out-of-line question: `predicate(recv, key)` non-zero takes
@@ -399,21 +404,9 @@ pub(super) fn emit_dispatcher(
     args: &[Expr],
     call_byte_offset: u32,
 ) -> Result<String> {
-    let mut operands: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
-    operands.push(object);
-    operands.extend(args.iter());
-    // #11915: the shared generic path (see `builtin_proto::emit_generic_call`).
-    rooting::with_operands_rooted(ctx, &operands, |ctx, values| {
-        let (recv, arg_vals) = values.split_first().expect("the receiver is operand 0");
-        crate::expr::calls::emit_call_location_at(ctx, call_byte_offset);
-        Ok(crate::builtin_proto::emit_generic_call(
-            ctx,
-            crate::builtin_proto::GenericRead::Receiver,
-            recv,
-            property,
-            arg_vals,
-        ))
-    })
+    let args: Vec<&Expr> = args.iter().collect();
+    crate::expr::calls::emit_call_location_at(ctx, call_byte_offset);
+    crate::lower_call::lookup_first::lower_generic(ctx, object, property, &args, call_byte_offset)
 }
 
 /// Lower `object.property(args…)` under one own-override diamond.
@@ -471,6 +464,9 @@ pub(super) fn lower(
         )
     };
     let receiver = lower_expr(ctx, object)?;
+    if !proven {
+        crate::expr::member_base::test_before_observing_args(ctx, &receiver, property, args);
+    }
     let emit = |ctx: &mut FnCtx<'_>| -> Result<String> {
         if proven {
             let recv = match rooting::materialized_receiver_reread(ctx, key) {

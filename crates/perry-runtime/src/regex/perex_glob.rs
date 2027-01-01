@@ -4,9 +4,9 @@ use super::perex_api as api;
 use super::perex_memory::MemoryBudget;
 use super::perex_owner::{GcProgram, OwnerError};
 use super::perex_runtime::{self as host, CaptureMode, EngineError};
-use crate::gc::RuntimeHandleScope;
-use perex::binding::{BoundProgram, BoundSubject, ImmutableSubject, Subject};
+use crate::gc::{RuntimeHandle, RuntimeHandleScope};
 use perex::Budget;
+use perex::binding::{BoundProgram, BoundSubject, ImmutableSubject, Subject};
 
 #[derive(Debug)]
 pub(crate) struct NativeText<'a>(pub(crate) &'a str);
@@ -19,14 +19,22 @@ impl ImmutableSubject for NativeText<'_> {
 
 pub(crate) struct GlobProgram<'s> {
     program: BoundProgram<GcProgram<'s>>,
+    root: RuntimeHandle<'s>,
 }
 impl<'s> GlobProgram<'s> {
+    /// A second handle to the program cell: the root of a `GlobProgram` that
+    /// goes into a Rust-heap container.
+    pub(crate) fn root(&self) -> RuntimeHandle<'s> {
+        self.root.dup()
+    }
+
     #[cfg(test)]
     pub(crate) fn program_words_address(&self) -> usize {
         self.program
             .with_view(|p| p.words().as_ptr() as usize)
             .unwrap()
     }
+    #[cfg(test)]
     pub(crate) fn new(scope: &'s RuntimeHandleScope, source: &str) -> Result<Self, EngineError> {
         Self::new_with_flags(scope, source, "u")
     }
@@ -50,9 +58,10 @@ impl<'s> GlobProgram<'s> {
             api::PROGRAM_BYTES,
             &mut host::poll,
         )?;
+        let root = program.root();
         let program =
             BoundProgram::new(program, &mut budget).map_err(|e| EngineError::Program(e.error))?;
-        Ok(Self { program })
+        Ok(Self { program, root })
     }
 
     pub(crate) fn is_match(&self, input: &str) -> Result<bool, EngineError> {
@@ -87,9 +96,11 @@ impl<'s> GlobProgram<'s> {
             subject,
             0,
             CaptureMode::Full,
-            budget,
-            memory,
-            quantum,
+            crate::regex::perex_runtime::SearchLimits {
+                budget,
+                memory,
+                quantum,
+            },
             poll,
         )
         .map(|found| found.is_some())

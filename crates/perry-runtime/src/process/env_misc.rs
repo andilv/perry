@@ -7,15 +7,13 @@
 
 use super::*;
 use crate::closure::{
-    js_closure_alloc, js_closure_get_capture_f64, js_closure_set_capture_f64, ClosureHeader,
+    ClosureHeader, js_closure_alloc, js_closure_get_capture_f64, js_closure_set_capture_f64,
 };
-use crate::string::{js_string_from_bytes, StringHeader};
+use crate::string::{StringHeader, js_string_from_bytes};
 use crate::value::JSValue;
 #[cfg(windows)]
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-static PROCESS_UNCAUGHT_CAPTURE_CALLBACK_SET: AtomicBool = AtomicBool::new(false);
 
 /// `process.ref(t)` / `process.unref(t)` for a `Timeout`/`Immediate` handle.
 ///
@@ -29,7 +27,7 @@ fn timer_handle_id(value: f64) -> Option<i64> {
 #[unsafe(no_mangle)]
 pub extern "C" fn js_process_ref(value: f64) -> f64 {
     if let Some(id) = timer_handle_id(value) {
-        crate::timer::js_timer_ref(id);
+        crate::timer::set_handle_ref(value, id, true);
     }
     undefined_value()
 }
@@ -37,43 +35,50 @@ pub extern "C" fn js_process_ref(value: f64) -> f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn js_process_unref(value: f64) -> f64 {
     if let Some(id) = timer_handle_id(value) {
-        crate::timer::js_timer_unref(id);
+        crate::timer::set_handle_ref(value, id, false);
     }
     undefined_value()
 }
 
-fn throw_uncaught_capture_callback_type_error(value: f64) -> ! {
-    let message = format!(
-        "The \"fn\" argument must be of type function or null. Received {}",
-        crate::fs::validate::describe_received(value)
-    );
-    crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE")
+/// The closure of a capture callback, or Node's `ERR_INVALID_ARG_TYPE`.
+fn uncaught_capture_callback(value: f64, expected: &str) -> *const ClosureHeader {
+    let callback = crate::os::os_process_emitter::listener_lookup_ptr(value.to_bits() as i64);
+    if callback.is_null() && !is_function_value(value) {
+        let message = format!(
+            "The \"fn\" argument must be of type {expected}. Received {}",
+            crate::fs::validate::describe_received(value)
+        );
+        crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE")
+    }
+    callback
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_process_has_uncaught_exception_capture_callback() -> f64 {
-    bool_value(PROCESS_UNCAUGHT_CAPTURE_CALLBACK_SET.load(Ordering::SeqCst))
+    bool_value(crate::os::os_process_emitter::has_uncaught_capture())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_process_set_uncaught_exception_capture_callback(callback: f64) -> f64 {
-    let jv = JSValue::from_bits(callback.to_bits());
-    if jv.is_null() {
-        PROCESS_UNCAUGHT_CAPTURE_CALLBACK_SET.store(false, Ordering::SeqCst);
+    if JSValue::from_bits(callback.to_bits()).is_null() {
+        crate::os::os_process_emitter::set_uncaught_capture(std::ptr::null());
         return undefined_value();
     }
-    if !is_function_value(callback) {
-        throw_uncaught_capture_callback_type_error(callback);
+    let callback = uncaught_capture_callback(callback, "function or null");
+    if crate::os::os_process_emitter::has_uncaught_capture() {
+        crate::fs::validate::throw_error_with_code(
+            "`process.setupUncaughtExceptionCapture()` was called while a capture callback was already active",
+            "ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET",
+        );
     }
-    PROCESS_UNCAUGHT_CAPTURE_CALLBACK_SET.store(true, Ordering::SeqCst);
+    crate::os::os_process_emitter::set_uncaught_capture(callback);
     undefined_value()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_process_add_uncaught_exception_capture_callback(callback: f64) -> f64 {
-    if !is_function_value(callback) {
-        throw_uncaught_capture_callback_type_error(callback);
-    }
+    let callback = uncaught_capture_callback(callback, "function");
+    crate::os::os_process_emitter::add_uncaught_capture(callback);
     undefined_value()
 }
 
@@ -111,7 +116,7 @@ pub extern "C" fn js_process_exit(code: f64) {
     // join a thread that only ends with the process.
     super::finalization::run_process_finalization_exit_callbacks();
     crate::node_submodules::flush_trace_events_output();
-    crate::gc::js_gc_release_current_thread_collection_side_allocations();
+    crate::gc::release_collection_side_allocations();
     terminate_without_atexit(exit_code)
 }
 
@@ -143,19 +148,82 @@ pub(crate) fn run_process_exit_sequence(publish: Option<i32>) -> i32 {
     }
     let code = js_process_pending_exit_code();
     crate::os_hook_slots::js_process_emit_exit(code as f64);
-    if crate::gc::gc_log_enabled() {
-        crate::state::state().shapes.report_dynamic_rows("exit");
+    if crate::gc::gc_log_enabled()
+        && let Some(report) = crate::object_value_doors::object_door!(
+            REPORT_SHAPES,
+            crate::object::shapes::report_dynamic_rows
+        )
+    {
+        report("exit");
     }
     js_process_pending_exit_code()
+}
+
+/// The exit sequence of an uncaught error, which leaves with `code` unless an
+/// `exit` listener sets another; clearing `process.exitCode` sets none. An error
+/// an `exit` listener throws here is dropped, as Node does. When the uncaught
+/// error came from an `exit` listener, the exit under way keeps the status it
+/// has.
+pub(crate) fn run_fatal_exit_sequence(code: i32) -> i32 {
+    if !crate::os_hook_slots::process_exit_event_emitted()
+        && crate::exception::trap(|| run_process_exit_sequence(Some(code))).is_none()
+    {
+        crate::exception::js_clear_exception();
+    }
+    pending_exit_code_or(code)
+}
+
+/// `process.exitCode`, or `code` when it is nullish.
+fn pending_exit_code_or(code: i32) -> i32 {
+    let set = JSValue::from_bits(js_process_exit_code_get().to_bits());
+    if set.is_undefined() || set.is_null() {
+        code
+    } else {
+        js_process_pending_exit_code()
+    }
 }
 
 /// The natural-drain form of `run_process_exit_sequence`, called from the
 /// generated event-loop epilogue after `beforeExit` and its microtask drain.
 /// The epilogue re-reads `js_process_pending_exit_code` for its `ret`, so the
 /// resolved status is returned there rather than here.
+///
+/// It emits `exit` even when a `process.exit()` already did: that call ended in
+/// an error of a listener the program caught. An error a listener throws here
+/// is an uncaught exception, and the listeners after it are not called. When it
+/// is taken, the exit goes on without the epilogue: no promise job runs any
+/// more, and clearing `process.exitCode` keeps the status `exit` was given.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_process_run_exit_sequence() {
-    let _ = run_process_exit_sequence(None);
+    use crate::object_value_doors::object_door;
+    if let Some(run) = object_door!(EXIT_SEQUENCE, run_exit_sequence_with_listeners) {
+        run();
+    }
+}
+
+/// The body of [`js_process_run_exit_sequence`]: without a function value there
+/// is no `exit` listener.
+pub(crate) fn run_exit_sequence_with_listeners() {
+    crate::mimalloc_os_tag::keep_allocator_through_exit();
+    crate::os_hook_slots::rearm_process_exit_event();
+    let code = js_process_pending_exit_code();
+    let mut finished = false;
+    crate::exception::with_uncaught_trap(|| {
+        let _ = run_process_exit_sequence(None);
+        finished = true;
+    });
+    if finished {
+        return;
+    }
+    js_process_exit_code_set(f64::from(pending_exit_code_or(code)));
+    // A worker ends in its own epilogue, which runs no job; an embedded agent
+    // shares the worker base but has the generated one.
+    if crate::exception::in_worker_base() && !crate::agent_state::active() {
+        return;
+    }
+    super::finalization::js_process_run_finalization_exit();
+    crate::node_submodules::flush_trace_events_output();
+    exit_without_exit_listeners(js_process_pending_exit_code());
 }
 
 // Codegen-only symbol — anchor it against the auto-optimize whole-program
@@ -163,6 +231,17 @@ pub extern "C" fn js_process_run_exit_sequence() {
 #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)]
 static KEEP_PROCESS_RUN_EXIT_SEQUENCE: extern "C" fn() = js_process_run_exit_sequence;
+
+/// `_exit` of Windows. `ExitProcess` ends the other threads and then runs
+/// destructors, which wait forever for a lock or an answer that such a thread
+/// owed.
+#[cfg(windows)]
+pub(crate) fn end_process_now(exit_code: i32) -> ! {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    // SAFETY: the pseudo handle of this process is always valid.
+    unsafe { TerminateProcess(GetCurrentProcess(), exit_code as u32) };
+    std::process::abort()
+}
 
 /// Terminate without running process-wide cleanup after thread-local GC state
 /// has been torn down.
@@ -189,14 +268,7 @@ fn terminate_without_atexit(exit_code: i32) -> ! {
         libc::_exit(exit_code);
     }
     #[cfg(windows)]
-    {
-        unsafe extern "system" {
-            fn ExitProcess(uExitCode: u32) -> !;
-        }
-        unsafe {
-            ExitProcess(exit_code as u32);
-        }
-    }
+    end_process_now(exit_code);
     #[cfg(not(any(unix, windows)))]
     std::process::exit(exit_code);
 }
@@ -206,7 +278,7 @@ fn terminate_without_atexit(exit_code: i32) -> ! {
 /// skips them.
 pub(crate) fn exit_without_exit_listeners(code: i32) -> ! {
     crate::fs::perform_parked_at_exit();
-    crate::gc::js_gc_release_current_thread_collection_side_allocations();
+    crate::gc::release_collection_side_allocations();
     terminate_without_atexit(code)
 }
 
@@ -220,9 +292,9 @@ pub(crate) fn exit_after_current_thread_collection_teardown(code: i32) -> ! {
     // with code 1. The emit is one-shot, so a listener that itself calls
     // `process.exit()` (or throws) re-enters harmlessly, and a caller that
     // already ran the sequence pays nothing.
-    let code = run_process_exit_sequence(Some(code));
+    let code = run_fatal_exit_sequence(code);
     crate::fs::perform_parked_at_exit();
-    crate::gc::js_gc_release_current_thread_collection_side_allocations();
+    crate::gc::release_collection_side_allocations();
     terminate_without_atexit(code)
 }
 
@@ -277,11 +349,7 @@ fn coerce_exit_code_string(code: f64) -> Option<f64> {
         return None;
     }
     let n = js_number_coerce_string(&s);
-    if n.is_nan() {
-        None
-    } else {
-        Some(n)
-    }
+    if n.is_nan() { None } else { Some(n) }
 }
 
 /// JS `Number(s)` semantics for an exit-code string: trim ASCII
@@ -666,6 +734,8 @@ extern "C" fn process_warning_callback(
     if !hint.is_empty() {
         let _ = writeln!(stderr, "{hint}");
     }
+    // The listeners can write to stderr themselves.
+    drop(stderr);
 
     crate::os_hook_slots::emit_process_event("warning", &[warning_handle.get_nanbox_f64()]);
     f64::from_bits(crate::value::TAG_UNDEFINED)
@@ -966,6 +1036,20 @@ pub extern "C" fn js_getenv(name_ptr: *const StringHeader) -> *mut StringHeader 
 /// Node, so `??` won't clobber a legitimately empty value.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_getenv_value(name_ptr: *const StringHeader) -> f64 {
+    // SAFETY: a compiled read passes a live string.
+    unsafe { super::env_cache::value(name_ptr, getenv_value) }
+}
+
+fn getenv_value(name_ptr: *const StringHeader) -> f64 {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let name = scope.root_string_ptr(name_ptr);
+    match replaced_env() {
+        Some(env) => crate::value::js_dyn_index_get(env, boxed_name(&name)),
+        None => name.with_const_ptr(environment_value),
+    }
+}
+
+fn environment_value(name_ptr: *const StringHeader) -> f64 {
     // The env read is `js_getenv`'s (`snap_census::env_var`).
     let ptr = js_getenv(name_ptr);
     let val = if ptr.is_null() {
@@ -1015,12 +1099,17 @@ pub extern "C" fn js_process_exit_code_get() -> f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn js_process_exit_code_set(value: f64) -> f64 {
     match validate_exit_code(value) {
-        Some(code) => PROCESS_EXIT_CODE.with(|c| c.set(JSValue::number(code as f64).bits())),
+        Some(code) => store_exit_code(code),
         // Nullish (`process.exitCode = null` / `undefined`) resets to the
         // unset state, so natural exit falls back to 0.
         None => PROCESS_EXIT_CODE.with(|c| c.set(JSValue::undefined().bits())),
     }
     value
+}
+
+/// Store an already validated `process.exitCode`.
+pub(crate) fn store_exit_code(code: i32) {
+    PROCESS_EXIT_CODE.with(|c| c.set(JSValue::number(code as f64).bits()));
 }
 
 /// Resolve the process's final exit status from the stored `process.exitCode`.
@@ -1063,9 +1152,26 @@ static KEEP_PROCESS_PENDING_EXIT_CODE: extern "C" fn() -> i32 = js_process_pendi
 /// `js_removeenv` below, which the delete path can call directly).
 #[unsafe(no_mangle)]
 pub extern "C" fn js_setenv(name_ptr: *const StringHeader, value: f64) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let name = scope.root_string_ptr(name_ptr);
+    let value = scope.root_nanbox_f64(value);
+    match replaced_env() {
+        Some(env) => {
+            let name = boxed_name(&name);
+            crate::value::js_dyn_index_set_strict(env, name, value.get_nanbox_f64(), 1);
+        }
+        None => name.with_const_ptr(|name| set_environment(name, value.get_nanbox_f64())),
+    }
+}
+
+/// [`js_setenv`] for the environment, whatever `process.env` names.
+pub(crate) fn set_environment(name_ptr: *const StringHeader, value: f64) {
     crate::effect!(host_write, env);
     use crate::value::js_jsvalue_to_string;
     unsafe {
+        if crate::symbol::js_is_symbol(value) != 0 {
+            refuse_env_symbol();
+        }
         let name = match env_name_from_header(name_ptr) {
             Some(name) => name,
             None => return,
@@ -1085,7 +1191,7 @@ pub extern "C" fn js_setenv(name_ptr: *const StringHeader, value: f64) {
         }
 
         let scope = crate::gc::RuntimeHandleScope::new();
-        let rooted_value = scope.root_string_ptr(value_str_hdr);
+        let mut rooted_value = scope.root_string_ptr(value_str_hdr);
 
         // Read the string bytes back into a Rust &str directly off the
         // StringHeader payload — same layout as `js_getenv` uses for the
@@ -1097,12 +1203,24 @@ pub extern "C" fn js_setenv(name_ptr: *const StringHeader, value: f64) {
             Ok(s) => s,
             Err(_) => return,
         };
+        // The process environment holds C strings, so node keeps the text
+        // before a NUL.
+        let before_nul = match super::environment::current() {
+            super::environment::Environment::Os => v_str.split_once('\0'),
+            _ => None,
+        }
+        .map(|(kept, _)| kept.to_owned());
+        let v_str = before_nul.as_deref().unwrap_or(v_str);
         // Windows treats names case-insensitively but preserves one spelling
         // in the environment block. Keep the materialized object's first-seen
         // spelling instead of appending an enumerable alias such as both
         // `Path` and `PATH`.
         let cache_name = env_cache_name_for_set(&name);
         super::environment::set(&name, v_str);
+        if let Some(kept) = &before_nul {
+            rooted_value =
+                scope.root_string_ptr(js_string_from_bytes(kept.as_ptr(), kept.len() as u32));
+        }
         let cached = CACHED_ENV.with(|c| c.get());
         if cached != 0.0 {
             let object = scope.root_nanbox_f64(cached);
@@ -1112,8 +1230,9 @@ pub extern "C" fn js_setenv(name_ptr: *const StringHeader, value: f64) {
             ));
             with_env_cache_mutation(|| {
                 key.with_const_ptr(|key| {
+                    // A definition: no inherited setter runs, as in node.
                     rooted_value.with_const_ptr::<StringHeader, _>(|value| {
-                        crate::object::js_object_set_field_by_name(
+                        crate::object::object_ops::define_property_force_store_value(
                             crate::value::js_nanbox_get_pointer(object.get_nanbox_f64())
                                 as *mut crate::ObjectHeader,
                             key,
@@ -1213,6 +1332,17 @@ static KEEP_JS_MODULE_RESOLVE_LOOKUP_PATHS: extern "C" fn(f64, f64) -> f64 =
 /// Unset an environment variable. Backs `delete process.env.X` (#1344).
 #[unsafe(no_mangle)]
 pub extern "C" fn js_removeenv(name_ptr: *const StringHeader) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let name = scope.root_string_ptr(name_ptr);
+    match replaced_env() {
+        Some(env) => {
+            crate::object::delete_dynamic_value(env, boxed_name(&name));
+        }
+        None => name.with_const_ptr(remove_from_environment),
+    }
+}
+
+fn remove_from_environment(name_ptr: *const StringHeader) {
     crate::effect!(host_write, env);
     unsafe {
         let name = match env_name_from_header(name_ptr) {
@@ -1256,6 +1386,38 @@ pub extern "C" fn js_removeenv(name_ptr: *const StringHeader) {
 /// it straight to subsequent PropertyGet dispatch.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_process_env() -> f64 {
+    replaced_env().unwrap_or_else(environment_object)
+}
+
+/// Reads the property `env` of `process` once the program wrote it. A slot, so
+/// that a program without the object `process` does not link its module tables.
+static REPLACED_ENV_READ: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// The program assigned, defined or deleted `process.env`. `read` answers
+/// `None` on a thread that did not.
+pub(crate) fn note_env_replaced(read: fn() -> Option<f64>) {
+    REPLACED_ENV_READ.store(std::hint::black_box(read as *mut ()), Ordering::Release);
+    super::env_cache::note_replaced();
+}
+
+/// What `process.env` names on this thread, when that is not [`environment_object`].
+pub(crate) fn replaced_env() -> Option<f64> {
+    let read = REPLACED_ENV_READ.load(Ordering::Acquire);
+    if read.is_null() {
+        return None;
+    }
+    // SAFETY: only `note_env_replaced` stores here, and it stores this type.
+    let read: fn() -> Option<f64> = unsafe { std::mem::transmute(read) };
+    read()
+}
+
+fn boxed_name(name: &crate::gc::RuntimeHandle<'_>) -> f64 {
+    name.with_const_ptr::<StringHeader, _>(|name| crate::value::js_nanbox_string(name as i64))
+}
+
+/// The object over the environment that `process.env` names at the start.
+pub(crate) fn environment_object() -> f64 {
     // SNAP census: the env object and the IPC probe are the runtime's own
     // population (init 0); the program taking the object is
     // `snap_census::env_object`, not a host read (design §2.10.3).
@@ -1308,6 +1470,7 @@ pub(crate) fn scan_process_env_cache_roots_mut(visitor: &mut crate::gc::RuntimeR
             cell.set(value);
         }
     });
+    super::env_cache::scan_roots_mut(visitor);
 }
 
 #[cfg(windows)]
@@ -1328,25 +1491,8 @@ unsafe fn env_name_from_header(name_ptr: *const StringHeader) -> Option<String> 
         .map(str::to_owned)
 }
 
-struct EnvCacheMutationGuard<'a> {
-    active: &'a std::cell::Cell<bool>,
-    previous: bool,
-}
-
-impl Drop for EnvCacheMutationGuard<'_> {
-    fn drop(&mut self) {
-        self.active.set(self.previous);
-    }
-}
-
 fn with_env_cache_mutation<R>(f: impl FnOnce() -> R) -> R {
-    ENV_CACHE_MUTATION.with(|active| {
-        let _guard = EnvCacheMutationGuard {
-            active,
-            previous: active.replace(true),
-        };
-        f()
-    })
+    ENV_CACHE_MUTATION.with(|active| crate::exception::with_flag_set(active, f))
 }
 
 fn env_cache_mutation_active() -> bool {
@@ -1414,6 +1560,18 @@ fn env_cache_name_for_remove(name: &str) -> String {
 #[cfg(not(windows))]
 fn env_cache_name_for_remove(name: &str) -> String {
     name.to_string()
+}
+
+/// Node's `process.env` refuses to be made less than extensible.
+pub(crate) fn refuse_env_integrity(value: f64, message: &str) {
+    if is_process_env_ptr(value.to_bits() as usize) {
+        crate::collection_iter::throw_type_error(message);
+    }
+}
+
+/// A variable's name and its value are strings: a Symbol converts to none.
+pub(crate) fn refuse_env_symbol() -> ! {
+    crate::collection_iter::throw_type_error("Cannot convert a Symbol value to a string")
 }
 
 /// Is `value` the live `process.env` object? Writes to it must reach the real
@@ -1501,8 +1659,14 @@ pub(crate) fn process_env_set_field(
     if env_cache_mutation_active() || !is_process_env_ptr(obj as usize) {
         return false;
     }
-    js_setenv(key, value);
+    set_environment(key, value);
     true
+}
+
+/// Does a store on `addr` belong to [`process_env_set_field`]? `false` for the
+/// mirror's own writes.
+pub(crate) fn process_env_takes_store(addr: usize) -> bool {
+    is_process_env_ptr(addr) && !env_cache_mutation_active()
 }
 
 /// Intercept a generic property delete on an aliased `process.env` object.
@@ -1513,7 +1677,7 @@ pub(crate) fn process_env_delete_field(
     if env_cache_mutation_active() || !is_process_env_ptr(obj as usize) {
         return None;
     }
-    js_removeenv(key);
+    remove_from_environment(key);
     Some(1)
 }
 
@@ -1632,16 +1796,14 @@ fn refresh_process_env_object(value: f64) -> f64 {
                     as *mut crate::ObjectHeader;
                 if reorder {
                     crate::object::js_object_delete_field(obj, key);
-                    // The mirror owns native data fields. Re-appending one
-                    // must not invoke an inherited JavaScript setter.
-                    crate::object::object_ops::define_property_force_store_value(
-                        obj,
-                        key,
-                        val.get_nanbox_f64(),
-                    );
-                } else {
-                    crate::object::js_object_set_field_by_name(obj, key, val.get_nanbox_f64());
                 }
+                // The mirror owns native data fields. Writing one must not
+                // invoke an inherited JavaScript setter.
+                crate::object::object_ops::define_property_force_store_value(
+                    obj,
+                    key,
+                    val.get_nanbox_f64(),
+                );
             });
         }
     });
@@ -1716,6 +1878,19 @@ pub extern "C" fn js_process_memory_usage() -> f64 {
 
     // Return as NaN-boxed pointer (convert bits to f64)
     f64::from_bits(JSValue::pointer(obj.finish() as *const u8).bits())
+}
+
+/// The function that `process.memoryUsage` carries as `rss`.
+pub(crate) fn memory_usage_rss_info() -> *const crate::closure::JsFunctionInfo {
+    crate::fn_info!(#[realm(process.memoryUsage.rss)] export crate::process::env_misc::process_memory_usage_rss, 0; with_name("rss"), with_declared(0))
+}
+
+/// `process.memoryUsage.rss()`.
+extern "C" fn process_memory_usage_rss(
+    _closure: *const crate::closure::ClosureHeader,
+    _this: crate::closure::JsThis,
+) -> f64 {
+    get_rss_bytes() as f64
 }
 
 /// Read a JS string (heap `StringHeader` or inline SSO) into a Rust `String`.

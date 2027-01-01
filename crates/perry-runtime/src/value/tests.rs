@@ -119,7 +119,7 @@ fn test_short_string_tag_distinct_from_others() {
     };
     // A runtime-internal 0x7FFE word (P3 B4a: no API builds an INT32 Number).
     let int32 = JSValue::from_bits(INTERNAL_WORD_TAG | 42);
-    let number = JSValue::number(3.14);
+    let number = JSValue::number(3.25);
     let undef = JSValue::undefined();
     assert!(sso.is_short_string());
     assert!(!heap_string.is_short_string());
@@ -161,7 +161,7 @@ fn test_short_string_byte_order_stability() {
     // the payload. This invariant is relied on by any future
     // SIMD-style decoder that bulk-reads the payload.
     let v = JSValue::try_short_string(b"abcde").unwrap();
-    let payload = v.bits() & SHORT_STRING_DATA_MASK;
+    let payload = v.bits() & ((1 << SHORT_STRING_LEN_SHIFT) - 1);
     assert_eq!((payload & 0xFF) as u8, b'a');
     assert_eq!(((payload >> 8) & 0xFF) as u8, b'b');
     assert_eq!(((payload >> 16) & 0xFF) as u8, b'c');

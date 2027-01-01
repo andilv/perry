@@ -4,9 +4,11 @@
 //! (`ctor_prologue_stores`; every closed object literal is one) skips the shared helper
 //! `perry_birth_class`, whose two loops fill every slot with its default: the nursery arm
 //! writes the header image and the final word of every slot, once, with no call. The
-//! shared helper stays the only other birth: the allocating arm and a
-//! construction whose values fail the number test take it (one call site),
-//! and then run the constructor as before.
+//! A bump that does not fit takes one cell from the allocator
+//! (`js_inline_arena_slow_alloc`) and joins the same stores (R-REFILL-REJOIN,
+//! `new_alloc.rs`). The shared helper stays the only other birth: a
+//! construction whose values fail the number test takes it and then runs the
+//! constructor as before.
 //!
 //! ## Whose fact this is
 //!
@@ -27,9 +29,13 @@
 //!   and stores only: no call, so no safepoint, allocation or throw. A
 //!   chunked literal (`Expr::LiteralChunks`) writes slots after its birth
 //!   and is refused whole.
-//! * The nursery arm is taken only when the bump fits, and the bump bound is
-//!   zero whenever the live birth color is not: the image needs no color bit
-//!   and no black-birth seed (the proof `inline_birth::fixed_class` uses).
+//! * The bump bound is zero whenever the live birth color is not, and a cell
+//!   the allocator hands out while a collection runs is kept by its page's
+//!   mark: the image needs no color bit and no black-birth seed (the shared
+//!   helper writes none either).
+//! * The allocator call of a miss comes before the cell exists. It can
+//!   collect, but cells never move, so the words computed before it stay
+//!   valid; their roots, or the scanned stack, hold what they name.
 //! * The handle is the merge phi after the stores.
 //!
 //! `PERRY_BIRTH_IMAGE=0` (also `off`, `false`) turns the image off (IR as
@@ -43,11 +49,11 @@
 use anyhow::Result;
 use perry_hir::Expr;
 
-use super::super::ctor_prologue_stores::{prologue_store_plan, PrologueStore};
+use super::super::ctor_prologue_stores::{PrologueStore, prologue_store_plan};
 use super::super::new_helpers::{ctor_chain_uses_new_target, local_constructor_symbol_exists};
 use crate::expr::FnCtx;
 use crate::rooting::RootedGroup;
-use crate::types::{DOUBLE, I1, I32, I64, I8};
+use crate::types::{DOUBLE, I1, I8, I32, I64};
 
 /// A NaN-box no value or lane default can be: the witness's "not written".
 const UNWRITTEN: u64 = 0x7FFC_0000_B1A7_0001;
@@ -80,7 +86,6 @@ pub(in crate::lower_call) struct ImageValues {
 
 /// The one predicate: `Ok(plan)` when this `new` is born as an image, else
 /// the reason it is not.
-#[allow(clippy::too_many_arguments)]
 fn decide(
     ctx: &FnCtx<'_>,
     class_name: &str,

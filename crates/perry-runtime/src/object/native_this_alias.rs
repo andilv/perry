@@ -24,19 +24,13 @@
 
 use crate::value::JSValue;
 
-/// Extract a plausible ObjectHeader address from a value that may be
-/// NaN-boxed (POINTER_TAG) or a raw i64 pointer bit-cast to f64 (top 16
-/// bits zero — the codegen's I64 object convention). 0 = not an object.
+/// The heap address that `value` names, 0 for any other value. A word with no
+/// tag is a Number, also when its bits look like an address.
 fn object_addr_of(value: f64) -> usize {
-    let bits = value.to_bits();
-    let top = bits >> 48;
-    let addr = if top == 0x7FFD {
-        (bits & crate::value::POINTER_MASK) as usize
-    } else if top == 0 {
-        bits as usize
-    } else {
+    if !JSValue::from_bits(value.to_bits()).is_pointer() {
         return 0;
-    };
+    }
+    let addr = (value.to_bits() & crate::value::POINTER_MASK) as usize;
     if crate::value::addr_class::is_above_handle_band(addr) {
         addr
     } else {
@@ -108,22 +102,28 @@ pub(crate) unsafe fn object_alias(obj: *const super::ObjectHeader) -> Option<(f6
         .or_else(|| decode_alias_word(crate::stream_hooks::record_alias_word(word)))
 }
 
-/// Look up the forwarding handle for an arbitrary receiver (NaN-boxed or raw
-/// pointer value), and whether to dispatch it through the composite
-/// dispatcher. None for anything that is not a live ordinary object carrying
+/// Look up the forwarding handle for an arbitrary receiver, and whether to
+/// dispatch it through the composite dispatcher. None for anything that is not a live ordinary object carrying
 /// an alias.
 pub(crate) fn alias_handle_for_object(receiver: f64) -> Option<(f64, bool)> {
-    let addr = object_addr_of(receiver);
-    if addr == 0 {
-        return None;
-    }
-    let header = unsafe { crate::value::addr_class::try_read_gc_header(addr) }?;
+    let header = crate::value::addr_class::pointer_value_header(receiver.to_bits())?;
+    let addr = (receiver.to_bits() & crate::value::POINTER_MASK) as usize;
     if crate::gc_type_is_not_object!(header.obj_type)
         || header.gc_flags & crate::gc::GC_FLAG_FORWARDED != 0
     {
         return None;
     }
     unsafe { object_alias(addr as *const super::ObjectHeader) }
+}
+
+/// The native value an instance forwards to (`class X extends http.Agent`),
+/// `undefined` for any other value.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_native_this_alias(value: f64) -> f64 {
+    alias_handle_for_object(value).map_or(
+        f64::from_bits(crate::value::TAG_UNDEFINED),
+        |(native, _)| native,
+    )
 }
 
 /// #10454: native classes whose explicit-`this` construction
@@ -138,7 +138,7 @@ fn is_construct_before_call_native_class(module: &str, method: &str) -> bool {
     (module == "http"
         && matches!(
             method,
-            "ServerResponse" | "OutgoingMessage" | "IncomingMessage"
+            "ClientRequest" | "ServerResponse" | "OutgoingMessage" | "IncomingMessage"
         ))
         || (matches!(module, "http" | "https") && method == "Agent")
 }
@@ -193,7 +193,7 @@ pub(crate) fn register_this_to_handle_alias(this_arg: f64, result: f64, composit
         if word != 0 && !is_alias_word(word) {
             return false;
         }
-        crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).native_state) as *const u64);
+        crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).native_state));
         (*meta).native_state = alias;
         crate::gc::runtime_write_barrier_slot(
             meta as usize,
@@ -381,7 +381,16 @@ pub(crate) fn alias_forward_property_read(receiver: f64, key: &str) -> Option<f6
     }
 }
 
+/// Is `method_name` no method of the handle `receiver` forwards to?
+pub(crate) fn alias_lacks_method(receiver: f64, method_name: &str) -> bool {
+    alias_handle_for_object(receiver).is_some_and(|(handle, _)| {
+        let handle = (handle.to_bits() & crate::value::POINTER_MASK) as i64;
+        unsafe { super::class_handles::handle_lacks_method(handle, method_name) }
+    })
+}
+
 /// Preserve the receiver for chainable methods that return the aliased value.
+/// `HANDLE_METHOD_NOT_RUN` when the native object ran no method of that name.
 pub(crate) fn alias_forward_method_call(
     receiver: f64,
     method_name: &str,
@@ -417,8 +426,92 @@ pub(crate) fn alias_forward_method_call(
     )
 }
 
-/// Run the registered extension constructor with a rooted receiver.
+/// The request behind an instance of a program's subclass of
+/// `http.ClientRequest`.
+pub(super) fn client_request_of(receiver: f64) -> Option<f64> {
+    const CLIENT_REQUEST: u8 = 3;
+    let (handle, _) = alias_handle_for_object(receiver)?;
+    let probe = super::class_registry::http_client_handle_kind_probe()?;
+    // SAFETY: the probe only looks the id up.
+    let kind = unsafe { probe((handle.to_bits() & crate::value::POINTER_MASK) as i64) };
+    (kind == CLIENT_REQUEST).then_some(handle)
+}
+
+/// An emitter method on an instance of a program's subclass of
+/// `http.ClientRequest`: the listeners are those of the request behind it.
+pub(crate) fn on_client_request(receiver: f64, method: &str, args: &[f64]) -> Option<f64> {
+    let handle = client_request_of(receiver)?;
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let receiver = scope.root_nanbox_f64(receiver);
+    // The whole method call: some of these the request inherits.
+    // SAFETY: live values, which the call roots.
+    let result = unsafe {
+        super::js_native_call_method(
+            handle,
+            method.as_ptr().cast(),
+            method.len(),
+            args.as_ptr(),
+            args.len(),
+        )
+    };
+    Some(if result.to_bits() == handle.to_bits() {
+        receiver.get_nanbox_f64()
+    } else {
+        result
+    })
+}
+
+/// The receiver a prototype method dispatches on: a live server's numeric
+/// handle, or a heap object carrying a native response or request payload.
+pub(super) fn native_receiver(receiver: f64) -> Option<f64> {
+    let v = JSValue::from_bits(receiver.to_bits());
+    if v.is_handle() {
+        return Some(receiver);
+    }
+    // An instance of a program's subclass of `ClientRequest`.
+    if let Some((handle, _)) = alias_handle_for_object(receiver) {
+        return Some(handle);
+    }
+    let obj = crate::object::field_get_set::runtime_read_site::object_receiver(receiver)?;
+    // SAFETY: a live ordinary object.
+    let attached = unsafe { crate::native_payload::payload_cell_of_object(obj) }.is_some();
+    (attached
+        || response_state_without_payload(obj).is_some()
+        || crate::node_stream::js_node_http_request_lean_flags(receiver).to_bits()
+            != crate::value::TAG_UNDEFINED)
+        .then_some(receiver)
+}
+
+/// The caller already ruled out an attached payload on this live receiver.
+pub(super) fn response_state_without_payload(obj: *mut crate::ObjectHeader) -> Option<u64> {
+    crate::node_stream::response_own_state(obj)
+        .filter(|bits| !matches!(*bits, crate::value::TAG_HOLE | crate::value::TAG_UNDEFINED))
+}
+
+type ConstructHttp = unsafe fn(&str, &str, f64, &[f64]) -> f64;
+static CONSTRUCT_HTTP: crate::feature_hooks::Hook<ConstructHttp> =
+    crate::feature_hooks::Hook::empty();
+
+/// Called with the HTTP extension's dispatcher, without which no native HTTP
+/// class has a constructor to run.
+pub(crate) fn install_native_http_construct() {
+    CONSTRUCT_HTTP.set(construct_registered_http_class);
+}
+
 unsafe fn construct_native_http_class_with_this(
+    module: &str,
+    method: &str,
+    this_val: f64,
+    args: &[f64],
+) -> f64 {
+    match CONSTRUCT_HTTP.peek() {
+        Some(construct) => construct(module, method, this_val, args),
+        None => f64::from_bits(crate::value::TAG_UNDEFINED),
+    }
+}
+
+/// Run the registered extension constructor with a rooted receiver.
+unsafe fn construct_registered_http_class(
     module: &str,
     method: &str,
     this_val: f64,
@@ -490,76 +583,105 @@ unsafe fn construct_native_http_class_with_this(
         );
         return this_root.get_nanbox_f64();
     }
+    // The listeners of an Agent go on the instance, once it is an emitter.
+    let op = if method == "Agent" {
+        "#Agent.new"
+    } else {
+        method
+    };
     let result = dispatch(
         module.as_ptr(),
         module.len(),
-        method.as_ptr(),
-        method.len(),
+        op.as_ptr(),
+        op.len(),
         args.as_ptr(),
         len,
     );
     let result = scope.root_nanbox_f64(result);
-    register_this_to_handle_alias(this_root.get_nanbox_f64(), result.get_nanbox_f64(), false);
+    // The properties of a client request are the extension's.
+    let composite = method == "ClientRequest";
+    register_this_to_handle_alias(
+        this_root.get_nanbox_f64(),
+        result.get_nanbox_f64(),
+        composite,
+    );
     if method == "Agent" {
-        install_agent_options(&scope, this_root.get_nanbox_f64(), args.first().copied());
+        crate::node_stream::init_event_emitter_state(this_root.get_nanbox_f64());
+        install_agent_fields(&scope, this_root.get_nanbox_f64());
+        listen_on_agent(module, this_root.get_nanbox_f64());
     }
     result.get_nanbox_f64()
 }
 
-/// Node's `Agent` constructor stores `this.options` (a copy of the
-/// constructor options with `noDelay` defaulting to true and `path` forced to
-/// null) and subclasses read it: agentkeepalive's `HttpsAgent` reads
-/// `this.options.maxCachedSessions`, and its timeouts live there. The native
-/// handle has no such record, so give the subclass instance its own.
-unsafe fn install_agent_options(
-    scope: &crate::gc::RuntimeHandleScope,
-    this_val: f64,
-    options: Option<f64>,
-) {
-    use crate::object::{js_object_alloc, js_object_set_field_by_name, ObjectHeader};
-    let this_root = scope.root_nanbox_f64(this_val);
-    let record = scope.root_raw_mut_ptr(js_object_alloc(0, 4));
-    let record_value = scope.root_nanbox_f64(f64::from_bits(
-        crate::value::POINTER_TAG
-            | (record.with_mut_ptr::<ObjectHeader, _>(|ptr| ptr as u64)
-                & crate::value::POINTER_MASK),
-    ));
-    if let Some(options) = options {
-        super::assign::js_object_assign_one(record_value.get_nanbox_f64(), options);
+/// Give `agent` the listeners Node's `Agent` constructor adds, through its own
+/// `on`. The HTTP extension has them; without it there are no requests either.
+pub(crate) unsafe fn listen_on_agent(module: &str, agent: f64) {
+    let ptr = crate::value::JS_NATIVE_HTTP_DISPATCH.load(std::sync::atomic::Ordering::SeqCst);
+    if ptr.is_null() {
+        return;
     }
-    let set = |name: &[u8], value: f64| {
-        let key = scope.root_string_ptr(crate::string::js_string_from_bytes(
-            name.as_ptr(),
-            name.len() as u32,
-        ));
+    let dispatch: unsafe extern "C" fn(
+        *const u8,
+        usize,
+        *const u8,
+        usize,
+        *const f64,
+        usize,
+    ) -> f64 = std::mem::transmute(ptr);
+    let op = "#Agent.listen";
+    dispatch(
+        module.as_ptr(),
+        module.len(),
+        op.as_ptr(),
+        op.len(),
+        &agent,
+        1,
+    );
+}
+
+/// What Node's `Agent` constructor stores on `this`, in its order.
+const AGENT_FIELDS: [&str; 16] = [
+    "options",
+    "defaultPort",
+    "protocol",
+    "requests",
+    "sockets",
+    "freeSockets",
+    "keepAliveMsecs",
+    "keepAlive",
+    "maxSockets",
+    "maxFreeSockets",
+    "scheduling",
+    "maxTotalSockets",
+    "totalSocketCount",
+    "agentKeepAliveTimeoutBuffer",
+    "maxCachedSessions",
+    "_sessionCache",
+];
+
+/// Store the native agent's fields on the instance, as Node's constructor does.
+/// An alias answers for its own object only, so an object that inherits from
+/// the instance finds its pool through these. The lists and `options` are the
+/// native agent's own objects.
+unsafe fn install_agent_fields(scope: &crate::gc::RuntimeHandleScope, this_val: f64) {
+    let this = scope.root_nanbox_f64(this_val);
+    for name in AGENT_FIELDS {
+        // An http.Agent has no session cache.
+        let Some(value) = alias_forward_property_read(this.get_nanbox_f64(), name) else {
+            continue;
+        };
+        let value = scope.root_nanbox_f64(value);
+        let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
+        let key = scope.root_string_ptr(key);
         key.with_const_ptr::<crate::string::StringHeader, _>(|key| {
-            js_object_set_field_by_name(
-                (record_value.get_nanbox_f64().to_bits() & crate::value::POINTER_MASK)
-                    as *mut ObjectHeader,
+            crate::object::js_object_set_field_by_name(
+                (this.get_nanbox_f64().to_bits() & crate::value::POINTER_MASK)
+                    as *mut crate::object::ObjectHeader,
                 key,
-                value,
+                value.get_nanbox_f64(),
             )
         });
-    };
-    let no_delay_key =
-        scope.root_string_ptr(crate::string::js_string_from_bytes(b"noDelay".as_ptr(), 7));
-    let no_delay = no_delay_key.with_const_ptr::<crate::string::StringHeader, _>(|key| {
-        crate::object::js_object_get_field_by_name_f64(
-            (record_value.get_nanbox_f64().to_bits() & crate::value::POINTER_MASK)
-                as *const ObjectHeader,
-            key,
-        )
-    });
-    if no_delay.to_bits() == crate::value::TAG_UNDEFINED {
-        set(b"noDelay", f64::from_bits(crate::value::TAG_TRUE));
     }
-    set(b"path", f64::from_bits(crate::value::TAG_NULL));
-    let this_obj =
-        (this_root.get_nanbox_f64().to_bits() & crate::value::POINTER_MASK) as *mut ObjectHeader;
-    let key = scope.root_string_ptr(crate::string::js_string_from_bytes(b"options".as_ptr(), 7));
-    key.with_const_ptr::<crate::string::StringHeader, _>(|key| {
-        js_object_set_field_by_name(this_obj, key, record_value.get_nanbox_f64())
-    });
 }
 
 unsafe fn construct_native_server_with_this(module: &str, this_val: f64, a0: f64, a1: f64) -> f64 {

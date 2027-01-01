@@ -2,13 +2,13 @@
 //! Split out of `collect_modules.rs` to keep that file under the file-size gate.
 
 use super::{
-    collect_js_module_imports, collect_modules, env_defines_for_lowering,
+    ModuleWalk, collect_js_module_imports, collect_modules, env_defines_for_lowering,
     expand_dynamic_import_glob, file_loader_import_sources, package_has_unsupported_node_addon,
     refuse_compile_package_native_addon,
 };
+use crate::OutputFormat;
 use crate::commands::compile::{CompilationContext, DefineValue};
 use crate::commands::progress::VerboseProgress;
-use crate::OutputFormat;
 use std::collections::{BTreeMap, HashSet};
 
 #[test]
@@ -26,15 +26,22 @@ fn approved_node_addon_is_recorded_as_a_relocatable_graph_member() {
     let addon = addon.canonicalize().unwrap();
 
     let mut denied = CompilationContext::new(dir.path().to_path_buf());
-    let error = super::native_addon::collect_or_refuse_node_addon(&mut denied, &addon, None)
-        .expect_err("unlisted addon must be denied");
+    let error = ModuleWalk::run(&mut denied, |walk| {
+        super::native_addon::collect_or_refuse_node_addon(walk, &addon, None)
+    })
+    .expect_err("unlisted addon must be denied");
     assert!(error.to_string().contains("perry.nativeAddons"));
 
     let mut allowed = CompilationContext::new(dir.path().to_path_buf());
     allowed
         .native_addon_packages
         .insert("demo-addon".to_string());
-    assert!(super::native_addon::collect_or_refuse_node_addon(&mut allowed, &addon, None).unwrap());
+    assert!(
+        ModuleWalk::run(&mut allowed, |walk| {
+            super::native_addon::collect_or_refuse_node_addon(walk, &addon, None)
+        })
+        .unwrap()
+    );
     let record = allowed
         .native_addons
         .get("demo-addon/binding.node")
@@ -71,7 +78,12 @@ fn platform_payload_inherits_only_a_declared_wrapper_opt_in() {
 
     let mut ctx = CompilationContext::new(dir.path().to_path_buf());
     ctx.native_addon_packages.insert("@demo/addon".to_string());
-    assert!(super::native_addon::collect_or_refuse_node_addon(&mut ctx, &addon, None).unwrap());
+    assert!(
+        ModuleWalk::run(&mut ctx, |walk| {
+            super::native_addon::collect_or_refuse_node_addon(walk, &addon, None)
+        })
+        .unwrap()
+    );
     let record = ctx
         .native_addons
         .get("@demo/addon-win32-x64-msvc/addon.node")
@@ -79,22 +91,62 @@ fn platform_payload_inherits_only_a_declared_wrapper_opt_in() {
     assert_eq!(record.package, "@demo/addon");
 }
 
+/// `@img/sharp-win32-x64` is approved by its own name and exports the versions
+/// that `sharp` reads by a computed name.
+#[test]
+fn an_approved_platform_package_gives_its_exported_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = CompilationContext::new(dir.path().to_path_buf());
+    for (name, platform, taken) in [
+        ("demo-win32-x64", r#""os":["win32"],"cpu":["x64"],"#, true),
+        ("demo-x64", r#""cpu":["x64"],"#, true),
+        ("demo", "", false),
+    ] {
+        let package = dir.path().join("node_modules").join(name);
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            format!(
+                r#"{{"name":"{name}",{platform}"exports":{{"./versions":"./versions.json","./demo.node":"./index.cjs"}}}}"#
+            ),
+        )
+        .unwrap();
+        for file in ["versions.json", "index.cjs"] {
+            std::fs::write(package.join(file), "{}").unwrap();
+        }
+        ctx.native_addon_packages.insert(name.to_string());
+        let index = package.join("index.cjs");
+        let modules = ModuleWalk::run(&mut ctx, |walk| {
+            anyhow::Ok(super::platform_package_modules(walk, &index))
+        })
+        .unwrap();
+        let names: Vec<_> = modules
+            .iter()
+            .map(|file| file.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(names.contains(&"versions.json"), taken, "{name}: {names:?}");
+        assert!(names.contains(&"index.cjs"), "{name}: {names:?}");
+    }
+}
+
 fn collect_entry(root: &std::path::Path, entry: &std::path::Path) -> anyhow::Result<()> {
     let mut ctx = CompilationContext::new(root.to_path_buf());
     ctx.entry_canonical = Some(entry.canonicalize().unwrap());
     let mut visited = HashSet::new();
-    let mut next_class_id: perry_hir::ClassId = 1;
+    let class_ids = perry_hir::ClassIds::sequential(1);
     let progress = VerboseProgress::new(OutputFormat::Text, 0);
 
     collect_modules(
-        &entry.to_path_buf(),
+        entry,
         &mut ctx,
         &mut visited,
-        OutputFormat::Text,
-        None,
-        &mut next_class_id,
-        false,
-        &progress,
+        super::WalkMode {
+            format: OutputFormat::Text,
+            target: None,
+            class_ids: &class_ids,
+            skip_transforms: false,
+            progress: &progress,
+        },
         None,
     )
     .map(|_| ())
@@ -113,7 +165,7 @@ fn missing_relative_namespace_import_reports_attempted_file_path() {
     let err = collect_entry(dir.path(), &entry)
         .expect_err("a namespace import of a missing relative module must fail");
     let message = err.to_string();
-    let attempted = dir.path().join("sub/absent.js");
+    let attempted = dir.path().join("sub").join("absent.js");
 
     assert!(
         message.contains("relative namespace import"),
@@ -297,18 +349,20 @@ console.log(got);
     let mut ctx = CompilationContext::new(root.to_path_buf());
     ctx.entry_canonical = Some(entry.canonicalize().unwrap());
     let mut visited = HashSet::new();
-    let mut next_class_id: perry_hir::ClassId = 1;
+    let class_ids = perry_hir::ClassIds::sequential(1);
     let progress = VerboseProgress::new(OutputFormat::Text, 0);
 
     collect_modules(
         &entry,
         &mut ctx,
         &mut visited,
-        OutputFormat::Text,
-        None,
-        &mut next_class_id,
-        false,
-        &progress,
+        super::WalkMode {
+            format: OutputFormat::Text,
+            target: None,
+            class_ids: &class_ids,
+            skip_transforms: false,
+            progress: &progress,
+        },
         None,
     )
     .expect("collect modules");
@@ -347,24 +401,26 @@ void iterator;
     let mut ctx = CompilationContext::new(dir.path().to_path_buf());
     ctx.entry_canonical = Some(entry.canonicalize().unwrap());
     let mut visited = HashSet::new();
-    let mut next_class_id: perry_hir::ClassId = 1;
+    let class_ids = perry_hir::ClassIds::sequential(1);
     let progress = VerboseProgress::new(OutputFormat::Text, 0);
 
     collect_modules(
         &entry,
         &mut ctx,
         &mut visited,
-        OutputFormat::Text,
-        None,
-        &mut next_class_id,
-        false,
-        &progress,
+        super::WalkMode {
+            format: OutputFormat::Text,
+            target: None,
+            class_ids: &class_ids,
+            skip_transforms: false,
+            progress: &progress,
+        },
         None,
     )
     .expect("collect modules");
     // Optional features are selected over the whole collected program, after
     // the CommonJS closed-world pass (run_pipeline), not per collected module.
-    super::feature_detect::detect_program_optional_feature_usage(&mut ctx);
+    super::feature_detect::detect_program_optional_feature_usage(&mut ctx).unwrap();
 
     assert!(
         ctx.uses_regex,
@@ -398,24 +454,26 @@ void value;
     let mut ctx = CompilationContext::new(dir.path().to_path_buf());
     ctx.entry_canonical = Some(entry.canonicalize().unwrap());
     let mut visited = HashSet::new();
-    let mut next_class_id: perry_hir::ClassId = 1;
+    let class_ids = perry_hir::ClassIds::sequential(1);
     let progress = VerboseProgress::new(OutputFormat::Text, 0);
 
     collect_modules(
         &entry,
         &mut ctx,
         &mut visited,
-        OutputFormat::Text,
-        None,
-        &mut next_class_id,
-        false,
-        &progress,
+        super::WalkMode {
+            format: OutputFormat::Text,
+            target: None,
+            class_ids: &class_ids,
+            skip_transforms: false,
+            progress: &progress,
+        },
         None,
     )
     .expect("collect modules");
     // Optional features are selected over the whole collected program, after
     // the CommonJS closed-world pass (run_pipeline), not per collected module.
-    super::feature_detect::detect_program_optional_feature_usage(&mut ctx);
+    super::feature_detect::detect_program_optional_feature_usage(&mut ctx).unwrap();
 
     assert!(
         !ctx.uses_regex,
@@ -500,18 +558,20 @@ console.log(makeValue());
     let mut ctx = CompilationContext::new(alias_parent.to_path_buf());
     ctx.entry_canonical = Some(entry.canonicalize().unwrap());
     let mut visited = HashSet::new();
-    let mut next_class_id: perry_hir::ClassId = 1;
+    let class_ids = perry_hir::ClassIds::sequential(1);
     let progress = VerboseProgress::new(OutputFormat::Text, 0);
 
     collect_modules(
         &entry,
         &mut ctx,
         &mut visited,
-        OutputFormat::Text,
-        None,
-        &mut next_class_id,
-        false,
-        &progress,
+        super::WalkMode {
+            format: OutputFormat::Text,
+            target: None,
+            class_ids: &class_ids,
+            skip_transforms: false,
+            progress: &progress,
+        },
         None,
     )
     .expect("collect modules");
@@ -599,18 +659,20 @@ fn collect_compile_package(
     ctx.allow_native_library.push(package_name.to_string());
     ctx.entry_canonical = Some(entry.canonicalize().unwrap());
     let mut visited = HashSet::new();
-    let mut next_class_id: perry_hir::ClassId = 1;
+    let class_ids = perry_hir::ClassIds::sequential(1);
     let progress = VerboseProgress::new(OutputFormat::Text, 0);
 
     collect_modules(
-        &entry.to_path_buf(),
+        entry,
         &mut ctx,
         &mut visited,
-        OutputFormat::Text,
-        None,
-        &mut next_class_id,
-        false,
-        &progress,
+        super::WalkMode {
+            format: OutputFormat::Text,
+            target: None,
+            class_ids: &class_ids,
+            skip_transforms: false,
+            progress: &progress,
+        },
         None,
     )
     .map(|_| ())
@@ -632,18 +694,20 @@ fn collect_with_package_policy(
     );
     ctx.entry_canonical = Some(entry.canonicalize().unwrap());
     let mut visited = HashSet::new();
-    let mut next_class_id: perry_hir::ClassId = 1;
+    let class_ids = perry_hir::ClassIds::sequential(1);
     let progress = VerboseProgress::new(OutputFormat::Text, 0);
 
     collect_modules(
-        &entry.to_path_buf(),
+        entry,
         &mut ctx,
         &mut visited,
-        OutputFormat::Text,
-        None,
-        &mut next_class_id,
-        false,
-        &progress,
+        super::WalkMode {
+            format: OutputFormat::Text,
+            target: None,
+            class_ids: &class_ids,
+            skip_transforms: false,
+            progress: &progress,
+        },
         None,
     )?;
     Ok(ctx)
@@ -707,9 +771,10 @@ fn statically_reachable_untrusted_js_package_keeps_runtime_refusal_routing() {
 
     assert!(!ctx.aot_discovered_modules.contains(&canonical_entry));
     assert!(!ctx.native_modules.contains_key(&canonical_entry));
-    assert!(ctx
-        .js_modules
-        .contains_key(&canonical_entry.to_string_lossy().to_string()));
+    assert!(
+        ctx.js_modules
+            .contains_key(&canonical_entry.to_string_lossy().to_string())
+    );
 }
 
 fn guard_compile_package(
@@ -725,7 +790,9 @@ fn guard_compile_package(
             .canonicalize()
             .expect("package root"),
     );
-    refuse_compile_package_native_addon(&mut ctx, entry)
+    ModuleWalk::run(&mut ctx, |walk| {
+        refuse_compile_package_native_addon(walk, entry, None)
+    })
 }
 
 fn assert_compile_package_native_addon_rejected(
@@ -745,7 +812,10 @@ fn assert_compile_package_native_addon_rejected(
     assert!(message.contains("Node native addon"), "got: {message}");
     assert!(message.contains(expected_marker), "got: {message}");
     assert!(message.contains("perry.compilePackages"), "got: {message}");
-    assert!(message.contains("perry.nativeLibrary"), "got: {message}");
+    assert!(
+        message.contains(r#""nativeAddons": ["node-pty"]"#),
+        "got: {message}"
+    );
 }
 
 #[test]
@@ -777,18 +847,20 @@ console.log(tone);
     let mut ctx = CompilationContext::new(root.to_path_buf());
     ctx.entry_canonical = Some(entry.canonicalize().unwrap());
     let mut visited = HashSet::new();
-    let mut next_class_id: perry_hir::ClassId = 1;
+    let class_ids = perry_hir::ClassIds::sequential(1);
     let progress = VerboseProgress::new(OutputFormat::Text, 0);
 
     collect_modules(
         &entry,
         &mut ctx,
         &mut visited,
-        OutputFormat::Text,
-        None,
-        &mut next_class_id,
-        false,
-        &progress,
+        super::WalkMode {
+            format: OutputFormat::Text,
+            target: None,
+            class_ids: &class_ids,
+            skip_transforms: false,
+            progress: &progress,
+        },
         None,
     )
     .expect("collect modules");
@@ -812,27 +884,30 @@ fn assert_dynamic_asset_import(source: &str, filename: &str, bytes: &[u8]) {
     let mut ctx = CompilationContext::new(root.to_path_buf());
     ctx.entry_canonical = Some(entry.canonicalize().unwrap());
     let mut visited = HashSet::new();
-    let mut next_class_id: perry_hir::ClassId = 1;
+    let class_ids = perry_hir::ClassIds::sequential(1);
     let progress = VerboseProgress::new(OutputFormat::Text, 0);
     collect_modules(
         &entry,
         &mut ctx,
         &mut visited,
-        OutputFormat::Text,
-        None,
-        &mut next_class_id,
-        false,
-        &progress,
+        super::WalkMode {
+            format: OutputFormat::Text,
+            target: None,
+            class_ids: &class_ids,
+            skip_transforms: false,
+            progress: &progress,
+        },
         None,
     )
     .expect("collect modules");
 
     let canonical_asset = asset.canonicalize().unwrap();
     assert!(ctx.file_loader_asset_paths.contains(&canonical_asset));
-    assert!(ctx
-        .embedded_assets
-        .iter()
-        .any(|(name, path)| path == &canonical_asset && name.ends_with(filename)));
+    assert!(
+        ctx.embedded_assets
+            .iter()
+            .any(|(name, path)| path == &canonical_asset && name.ends_with(filename))
+    );
     assert!(ctx.native_modules.contains_key(&canonical_asset));
 }
 
@@ -898,17 +973,19 @@ fn missing_relative_reexport_fails_at_collection() {
         let mut ctx = CompilationContext::new(root.to_path_buf());
         ctx.entry_canonical = Some(path.canonicalize().unwrap());
         let mut visited = HashSet::new();
-        let mut next_class_id: perry_hir::ClassId = 1;
+        let class_ids = perry_hir::ClassIds::sequential(1);
         let progress = VerboseProgress::new(OutputFormat::Json, 0);
         collect_modules(
-            &path.to_path_buf(),
+            path,
             &mut ctx,
             &mut visited,
-            OutputFormat::Json,
-            None,
-            &mut next_class_id,
-            false,
-            &progress,
+            super::WalkMode {
+                format: OutputFormat::Json,
+                target: None,
+                class_ids: &class_ids,
+                skip_transforms: false,
+                progress: &progress,
+            },
             None,
         )
         .map(|_| ())
@@ -918,6 +995,103 @@ fn missing_relative_reexport_fails_at_collection() {
     assert!(error.contains("missing.generated.js"), "{error}");
     assert!(error.contains("generated module"), "{error}");
     collect(&typed).expect("a .d.ts-only re-export is type-only");
+}
+
+#[test]
+fn an_import_of_a_removed_module_says_so() {
+    let ads = "was removed because it never showed ads";
+    let pdf = "was removed from Perry. Use the npm package `pdf-lib` or `pdfkit` instead";
+    for (source, why) in [
+        (
+            "import { js_ads_banner_create } from \"perry/ads\";\njs_ads_banner_create(\"a\", \"banner\");\n",
+            ads,
+        ),
+        (
+            "import * as ads from \"perry/ads\";\nconsole.log(ads);\n",
+            ads,
+        ),
+        ("export * from \"perry/ads\";\n", ads),
+        ("export * as ads from \"perry/ads\";\n", ads),
+        ("export { js_ads_banner_create } from \"perry/ads\";\n", ads),
+        ("export { createPdf } from \"@perryts/pdf\";\n", pdf),
+        (
+            "import { AdBanner } from \"perry/ui\";\nAdBanner(\"a\", \"banner\");\n",
+            ads,
+        ),
+        (
+            "import { createPdf } from \"@perryts/pdf\";\ncreatePdf({});\n",
+            pdf,
+        ),
+        (
+            "import * as pdf from \"@perryts/pdf\";\nconsole.log(pdf);\n",
+            pdf,
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let entry = dir.path().join("entry.ts");
+        std::fs::write(&entry, source).expect("write entry");
+        let mut ctx = CompilationContext::new(dir.path().to_path_buf());
+        ctx.entry_canonical = Some(entry.canonicalize().unwrap());
+        let error = collect_modules(
+            &entry,
+            &mut ctx,
+            &mut HashSet::new(),
+            super::WalkMode {
+                format: OutputFormat::Json,
+                target: None,
+                class_ids: &perry_hir::ClassIds::sequential(1),
+                skip_transforms: false,
+                progress: &VerboseProgress::new(OutputFormat::Json, 0),
+            },
+            None,
+        )
+        .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains(why), "{error}");
+    }
+}
+
+#[test]
+fn an_installed_package_with_the_name_of_a_removed_module_is_compiled() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let package = root.join("node_modules/@perryts/pdf");
+    std::fs::create_dir_all(&package).expect("package dir");
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"name":"@perryts/pdf","version":"1.0.0","type":"module","main":"index.js"}"#,
+    )
+    .expect("write package.json");
+    std::fs::write(
+        package.join("index.js"),
+        "export const createPdf = () => 1;\n",
+    )
+    .expect("write package");
+    let entry = root.join("entry.ts");
+    std::fs::write(
+        &entry,
+        "import { createPdf } from \"@perryts/pdf\";\nexport * from \"@perryts/pdf\";\ncreatePdf();\n",
+    )
+    .expect("write entry");
+    let mut ctx = CompilationContext::new(root.to_path_buf());
+    ctx.entry_canonical = Some(entry.canonicalize().unwrap());
+    ctx.compile_packages.insert("@perryts/pdf".to_string());
+    collect_modules(
+        &entry,
+        &mut ctx,
+        &mut HashSet::new(),
+        super::WalkMode {
+            format: OutputFormat::Json,
+            target: None,
+            class_ids: &perry_hir::ClassIds::sequential(1),
+            skip_transforms: false,
+            progress: &VerboseProgress::new(OutputFormat::Json, 0),
+        },
+        None,
+    )
+    .expect("the installed package answers the import");
+    let compiled = package.join("index.js").canonicalize().unwrap();
+    assert!(ctx.native_modules.contains_key(&compiled));
 }
 
 #[test]
@@ -938,17 +1112,19 @@ export async function load() {
     let mut ctx = CompilationContext::new(root.to_path_buf());
     ctx.entry_canonical = Some(entry.canonicalize().unwrap());
     let mut visited = HashSet::new();
-    let mut next_class_id: perry_hir::ClassId = 1;
+    let class_ids = perry_hir::ClassIds::sequential(1);
     let progress = VerboseProgress::new(OutputFormat::Json, 0);
     let error = collect_modules(
         &entry,
         &mut ctx,
         &mut visited,
-        OutputFormat::Json,
-        None,
-        &mut next_class_id,
-        false,
-        &progress,
+        super::WalkMode {
+            format: OutputFormat::Json,
+            target: None,
+            class_ids: &class_ids,
+            skip_transforms: false,
+            progress: &progress,
+        },
         None,
     )
     .unwrap_err()
@@ -972,20 +1148,6 @@ fn wildcard_preflight_skips_node_native_addon_package() {
     std::fs::write(package.join("binding.gyp"), "{}\n").expect("write binding.gyp");
 
     assert!(package_has_unsupported_node_addon(&package));
-}
-
-#[test]
-fn parcel_watcher_sidecar_is_served_by_facade_not_rejected_as_addon() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let root = dir.path();
-    let package_name = "@parcel/watcher-darwin-arm64";
-    let entry = write_compile_package_fixture(root, package_name, "");
-    let package = root.join("node_modules").join(package_name);
-    std::fs::write(package.join("watcher.node"), b"not a real addon").expect("write addon marker");
-
-    assert!(!package_has_unsupported_node_addon(&package));
-    guard_compile_package(root, package_name, &entry)
-        .expect("the registered @parcel/watcher sidecar must route to its native facade");
 }
 
 #[test]
@@ -1026,18 +1188,20 @@ console.log(createWrapper({ ok: true }).ok);
         .insert("native-with-wrapper".to_string());
     ctx.entry_canonical = Some(entry.canonicalize().unwrap());
     let mut visited = HashSet::new();
-    let mut next_class_id: perry_hir::ClassId = 1;
+    let class_ids = perry_hir::ClassIds::sequential(1);
     let progress = VerboseProgress::new(OutputFormat::Text, 0);
 
     collect_modules(
         &entry,
         &mut ctx,
         &mut visited,
-        OutputFormat::Text,
-        None,
-        &mut next_class_id,
-        false,
-        &progress,
+        super::WalkMode {
+            format: OutputFormat::Text,
+            target: None,
+            class_ids: &class_ids,
+            skip_transforms: false,
+            progress: &progress,
+        },
         None,
     )
     .expect("collect pure wrapper subpath");
@@ -1087,12 +1251,87 @@ fn external_compile_package_root_still_gets_native_addon_preflight() {
     let mut ctx = CompilationContext::new(host);
     ctx.compile_package_dirs
         .insert(package.canonicalize().expect("canonical linked package"));
-    let error = refuse_compile_package_native_addon(
-        &mut ctx,
-        &entry.canonicalize().expect("canonical linked entry"),
-    )
+    let error = ModuleWalk::run(&mut ctx, |walk| {
+        refuse_compile_package_native_addon(
+            walk,
+            &entry.canonicalize().expect("canonical linked entry"),
+            None,
+        )
+    })
     .expect_err("an external file: dependency must retain package-wide preflight");
     assert!(error.to_string().contains("binding.gyp"), "{error}");
+}
+
+/// `argon2` loads its addon by a computed name: no edge of the graph leads to a
+/// `.node` file, so the import itself is refused.
+#[test]
+fn an_import_of_a_package_with_an_unapproved_addon_stops_the_build() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    write_compile_package_fixture(root, "argon2", "");
+    write_compile_package_fixture(root, "optional-user", "");
+    let consumer = root.join("node_modules/optional-user/lib/index.js");
+    std::fs::write(
+        &consumer,
+        "try { module.exports = require('argon2') } catch { module.exports = null }\n",
+    )
+    .expect("write consumer");
+    let build = |source: &str, approved: bool, target: Option<&str>| {
+        let entry = root.join("entry.ts");
+        std::fs::write(&entry, source).expect("write entry");
+        let mut ctx = CompilationContext::new(root.to_path_buf());
+        ctx.entry_canonical = Some(entry.canonicalize().unwrap());
+        for package in ["argon2", "optional-user"] {
+            ctx.compile_packages.insert(package.to_string());
+            ctx.allow_compile_packages.push(package.to_string());
+        }
+        if approved {
+            ctx.native_addon_packages.insert("argon2".to_string());
+        }
+        collect_modules(
+            &entry,
+            &mut ctx,
+            &mut HashSet::new(),
+            super::WalkMode {
+                format: OutputFormat::Text,
+                target,
+                class_ids: &perry_hir::ClassIds::sequential(1),
+                skip_transforms: false,
+                progress: &VerboseProgress::new(OutputFormat::Text, 0),
+            },
+            None,
+        )
+        .map(drop)
+        .map_err(|error| error.to_string())
+    };
+    let import = "import argon2 from 'argon2'; console.log(argon2);";
+    let error = build(import, false, None).expect_err("not approved");
+    assert!(error.contains(r#""nativeAddons": ["argon2"]"#), "{error}");
+    for export in [
+        "export { default } from 'argon2';",
+        "export * from 'argon2';",
+        "export * as a from 'argon2';",
+    ] {
+        let error = build(export, false, None).expect_err(export);
+        assert!(error.contains(r#""nativeAddons": ["argon2"]"#), "{error}");
+        build(export, true, None).expect("approved");
+    }
+    let error = build(import, false, Some("ios")).expect_err("no addon on a phone");
+    assert_eq!(error.lines().count(), 1, "{error}");
+    assert!(error.contains("`ios` cannot load one"), "{error}");
+    for target in ["web", "wasi", "wasip1"] {
+        let error = build(import, false, Some(target)).expect_err("no `.node` file in WebAssembly");
+        assert_eq!(error.lines().count(), 1, "{error}");
+        assert!(
+            error.contains("for the web or WASI, cannot load"),
+            "{error}"
+        );
+    }
+    build(import, true, None).expect("approved");
+    build("import 'optional-user';", false, None).expect("the package catches it");
+    std::fs::write(&consumer, "module.exports = require('argon2')\n").expect("write consumer");
+    let error = build("import 'optional-user';", false, None).expect_err("it always loads");
+    assert!(error.contains(r#""nativeAddons": ["argon2"]"#), "{error}");
 }
 
 #[test]
@@ -1127,7 +1366,7 @@ fn compile_package_with_gypfile_package_json_is_rejected() {
     let message = err.to_string();
     assert!(message.contains("nativeish"), "got: {message}");
     assert!(message.contains("package.json gypfile"), "got: {message}");
-    assert!(message.contains("perry.nativeLibrary"), "got: {message}");
+    assert!(message.contains("perry.nativeAddons"), "got: {message}");
 }
 
 #[test]
@@ -1170,7 +1409,7 @@ fn compile_package_with_native_addon_loader_dependency_is_rejected() {
         message.contains("native addon loader dependency"),
         "got: {message}"
     );
-    assert!(message.contains("perry.nativeLibrary"), "got: {message}");
+    assert!(message.contains("perry.nativeAddons"), "got: {message}");
 }
 
 #[test]
@@ -1315,18 +1554,20 @@ console.log(value);
     ctx.compile_packages.insert("glob".to_string());
     ctx.entry_canonical = Some(entry.canonicalize().unwrap());
     let mut visited = HashSet::new();
-    let mut next_class_id: perry_hir::ClassId = 1;
+    let class_ids = perry_hir::ClassIds::sequential(1);
     let progress = VerboseProgress::new(OutputFormat::Text, 0);
 
     collect_modules(
         &entry,
         &mut ctx,
         &mut visited,
-        OutputFormat::Text,
-        None,
-        &mut next_class_id,
-        false,
-        &progress,
+        super::WalkMode {
+            format: OutputFormat::Text,
+            target: None,
+            class_ids: &class_ids,
+            skip_transforms: false,
+            progress: &progress,
+        },
         None,
     )
     .expect("collect modules");
@@ -1360,8 +1601,16 @@ fn generated_native_namespaces_compile_without_package_opt_ins() {
         let cache = cache.canonicalize().unwrap();
         std::fs::write(&entry, source).unwrap();
         let ctx = collect_with_package_policy(&cache, &entry, &[], &[]).unwrap();
-        assert!(ctx.js_runtime_importers.is_empty(), "{:?}", ctx.js_runtime_importers);
-        assert!(ctx.native_modules.keys().any(|path| path.starts_with(&cache)));
+        assert!(
+            ctx.js_runtime_importers.is_empty(),
+            "{:?}",
+            ctx.js_runtime_importers
+        );
+        assert!(
+            ctx.native_modules
+                .keys()
+                .any(|path| path.starts_with(&cache))
+        );
         let generated = ctx
             .native_modules
             .iter()
@@ -1421,17 +1670,19 @@ fn package_aliases_apply_to_every_reexport_form() {
     }
     ctx.entry_canonical = Some(entry.canonicalize().unwrap());
     let mut visited = HashSet::new();
-    let mut next_class_id: perry_hir::ClassId = 1;
+    let class_ids = perry_hir::ClassIds::sequential(1);
     let progress = VerboseProgress::new(OutputFormat::Text, 0);
     collect_modules(
-        &entry.to_path_buf(),
+        &entry,
         &mut ctx,
         &mut visited,
-        OutputFormat::Text,
-        None,
-        &mut next_class_id,
-        false,
-        &progress,
+        super::WalkMode {
+            format: OutputFormat::Text,
+            target: None,
+            class_ids: &class_ids,
+            skip_transforms: false,
+            progress: &progress,
+        },
         None,
     )
     .expect("collect re-exports through aliased packages");
@@ -1460,6 +1711,15 @@ fn package_aliases_apply_to_every_reexport_form() {
             "stored export source missing: {source}"
         );
     }
+}
+
+/// The specifiers of the module's requests, none of them an `import defer`.
+fn requested(module: &perry_hir::Module) -> Vec<&str> {
+    let requests = module.requested_modules.iter();
+    requests
+        .inspect(|request| assert!(!request.deferred))
+        .map(|request| request.specifier.as_str())
+        .collect()
 }
 
 #[test]
@@ -1515,23 +1775,25 @@ fn package_aliases_preserve_reexport_initialization_order() {
         }
         ctx.entry_canonical = Some(entry.canonicalize().unwrap());
         let mut visited = HashSet::new();
-        let mut class_id = 1;
+        let class_ids = perry_hir::ClassIds::sequential(1);
         let progress = VerboseProgress::new(OutputFormat::Text, 0);
         collect_modules(
             &entry,
             &mut ctx,
             &mut visited,
-            OutputFormat::Text,
-            None,
-            &mut class_id,
-            false,
-            &progress,
+            super::WalkMode {
+                format: OutputFormat::Text,
+                target: None,
+                class_ids: &class_ids,
+                skip_transforms: false,
+                progress: &progress,
+            },
             None,
         )
         .unwrap();
         let hub_module = &ctx.native_modules[&hub.canonicalize().unwrap()];
         let expected = if aliased { "to" } else { "./a" };
-        assert_eq!(hub_module.requested_modules, [expected, "./b"]);
+        assert_eq!(requested(hub_module), [expected, "./b"]);
         assert!(hub_module.exports.iter().any(|e| matches!(
             e, perry_hir::Export::ExportAll { source } if source == expected
         )));
@@ -1587,22 +1849,24 @@ fn package_aliases_keep_first_request_and_erase_type_only_requests() {
     ctx.package_aliases.insert("second".into(), "to".into());
     ctx.entry_canonical = Some(entry.canonicalize().unwrap());
     let mut visited = HashSet::new();
-    let mut class_id = 1;
+    let class_ids = perry_hir::ClassIds::sequential(1);
     let progress = VerboseProgress::new(OutputFormat::Text, 0);
     collect_modules(
         &entry,
         &mut ctx,
         &mut visited,
-        OutputFormat::Text,
-        None,
-        &mut class_id,
-        false,
-        &progress,
+        super::WalkMode {
+            format: OutputFormat::Text,
+            target: None,
+            class_ids: &class_ids,
+            skip_transforms: false,
+            progress: &progress,
+        },
         None,
     )
     .unwrap();
     let module = &ctx.native_modules[&entry.canonicalize().unwrap()];
-    assert_eq!(module.requested_modules, ["to", "./b"]);
+    assert_eq!(requested(module), ["to", "./b"]);
     assert_eq!(
         module
             .imports
@@ -1635,18 +1899,20 @@ fn package_aliases_collect_pruning_case(
     ctx.package_aliases.insert("from".into(), "to".into());
     ctx.entry_canonical = Some(entry.canonicalize().unwrap());
     let mut visited = HashSet::new();
-    let mut class_id = 1;
+    let class_ids = perry_hir::ClassIds::sequential(1);
     let progress = VerboseProgress::new(OutputFormat::Text, 0);
     let mut sources = super::PreparedSources::default();
     super::collect_modules_with_sources(
         &entry,
         &mut ctx,
         &mut visited,
-        OutputFormat::Text,
-        None,
-        &mut class_id,
-        false,
-        &progress,
+        super::WalkMode {
+            format: OutputFormat::Text,
+            target: None,
+            class_ids: &class_ids,
+            skip_transforms: false,
+            progress: &progress,
+        },
         None,
         super::WalkSources::Keep(&mut sources),
     )
@@ -1664,11 +1930,14 @@ fn package_aliases_collect_pruning_case(
             &args.compile,
             &mut ctx,
             &mut visited,
-            &mut class_id,
-            false,
-            &progress,
+            super::WalkMode {
+                format: OutputFormat::Text,
+                target: args.compile.target.as_deref(),
+                class_ids: &class_ids,
+                skip_transforms: false,
+                progress: &progress,
+            },
             None,
-            OutputFormat::Text,
             sources,
         )
         .unwrap();
@@ -1722,17 +1991,21 @@ fn package_aliases_keep_transitive_star_exports_and_effectful_forwarding_depende
         assert!(module("inner.js").exports.iter().any(|e| matches!(
             e, perry_hir::Export::ExportAll { source } if source == "to"
         )));
-        assert!(module("node_modules/to/index.js")
-            .exports
-            .iter()
-            .any(|e| matches!(
-                e, perry_hir::Export::Named { exported, .. } if exported == "a"
-            )));
-        if forwarded {
-            assert!(module("outer.js")
-                .imports
+        assert!(
+            module("node_modules/to/index.js")
+                .exports
                 .iter()
-                .any(|i| i.source == "./pure.js"));
+                .any(|e| matches!(
+                    e, perry_hir::Export::Named { exported, .. } if exported == "a"
+                ))
+        );
+        if forwarded {
+            assert!(
+                module("outer.js")
+                    .imports
+                    .iter()
+                    .any(|i| i.source == "./pure.js")
+            );
         }
     }
 }

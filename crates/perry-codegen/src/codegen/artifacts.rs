@@ -2,31 +2,34 @@
 //! globals, the module entry function, and string-pool initialization.
 //! Split from `codegen/mod.rs` to keep the compiler pipeline navigable.
 
+use crate::codegen::closure::ClosureTables;
+use crate::codegen::deferred_namespace::InitRole;
+use crate::codegen::entry::EntryTables;
+use crate::codegen::string_pool::StringPoolInputs;
+use crate::layout_desc::ModuleLayoutInputs;
 use std::collections::HashMap;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 
-use crate::types::{LlvmType, DOUBLE, VOID};
+use crate::types::{DOUBLE, I32, LlvmType, VOID};
 
 use super::artifact_context::{ModuleArtifactsCtx, OptsView};
-use super::class_artifacts::{emit_class_artifacts, ClassArtifactsCtx};
+use super::class_artifacts::{ClassArtifactsCtx, emit_class_artifacts};
 use super::closure::{
     compile_closure, compile_typed_f64_closure, compile_typed_i1_closure,
     compile_typed_i32_closure, compile_typed_string_closure,
 };
 use super::ctor_arity::synthesized_ctor_param_count;
 use super::entry::compile_module_entry;
-use super::export_value_wrappers::{emit_export_value_wrappers, ExportValueWrapperCtx};
+use super::export_value_wrappers::{ExportValueWrapperCtx, emit_export_value_wrappers};
 use super::helpers::{namespace_live_getter_wrapper_symbol, unknown_func_wrapper_name};
 use super::native_namespace_exports::emit_native_namespace_reexport_getters;
-use super::spec_function_length;
 use super::string_pool::emit_string_pool;
 
 /// Emit the artifact tail: bodies, wrappers, namespace globals, entry
 /// function, string pool. Mirrors the in-prelude execution order of
 /// the original `compile_module`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_module_artifacts(
     c: ModuleArtifactsCtx<'_>,
     agent_strings_tls: bool,
@@ -100,24 +103,24 @@ pub(super) fn emit_module_artifacts(
     // The body and its value wrapper share the synthetic-arguments ABI.
     for f in &hir.functions {
         let flags = super::arguments::arguments_object_flags(&f.params, &f.body);
-        if flags != 0 {
-            if let Some(name) = func_names.get(&f.id) {
-                llmod.note_fn_info(&format!("__perry_wrap_{name}"), |info| info.flags |= flags);
-            }
+        if flags != 0
+            && let Some(name) = func_names.get(&f.id)
+        {
+            llmod.note_fn_info(&format!("__perry_wrap_{name}"), |info| info.flags |= flags);
         }
     }
     for (fid, expr) in closures {
         if let perry_hir::Expr::Closure { params, body, .. } = expr {
             let flags = super::arguments::arguments_object_flags(params, body);
             if flags != 0 {
-                llmod.note_fn_info(&crate::symbol_names::closure(&module_prefix, fid), |info| {
+                llmod.note_fn_info(&crate::symbol_names::closure(module_prefix, fid), |info| {
                     info.flags |= flags
                 });
             }
         }
     }
 
-    let module_reassigned_locals = crate::collectors::reassigned_locals_in_module(hir);
+    let module_rebinds = crate::collectors::spec_abi_sites::module_rebinds(hir);
     // #9071 follow-up: module-wide GUARD-FREE closure bindings. #7170 R1's
     // `single_binding_closure_locals` is the strong fact: exactly one `Let`,
     // never written at any depth in any body, never rebound by a parameter or
@@ -133,12 +136,6 @@ pub(super) fn emit_module_artifacts(
             _ => None,
         })
         .collect();
-    // `PERRY_CALL_DEVIRT=0`/`off`/`false` empties the map, restoring the
-    // entry-resolved indirect path for every binding (A/B bisection).
-    let call_devirt_enabled = !matches!(
-        std::env::var("PERRY_CALL_DEVIRT").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    );
     let immutable_closure_bindings: std::collections::HashMap<u32, (u32, usize, bool)> =
         crate::collectors::spec_abi_sites::single_binding_closure_locals(hir)
             .into_iter()
@@ -149,7 +146,6 @@ pub(super) fn emit_module_artifacts(
             // capturing bodies (measured: 2.5 vs 5.1 ns). Seeding such an id
             // would also make the resolution emitter skip it, robbing the
             // call of the faster path.
-            .filter(|_| call_devirt_enabled)
             .filter(|(_, func_id)| !trusted_box_closures.contains_key(func_id))
             .filter_map(|(id, func_id)| {
                 closure_param_counts
@@ -160,16 +156,14 @@ pub(super) fn emit_module_artifacts(
     // `var f = function () {}` bindings: the same known entry, but the binding
     // can still hold `undefined` when called early, so the identity check stays.
     let mut immutable_closure_bindings = immutable_closure_bindings;
-    if call_devirt_enabled {
-        for (id, func_id) in crate::collectors::spec_abi_sites::hoisted_var_closure_locals(hir) {
-            if trusted_box_closures.contains_key(&func_id) {
-                continue;
-            }
-            if let Some(count) = closure_param_counts.get(&func_id) {
-                immutable_closure_bindings
-                    .entry(id)
-                    .or_insert((func_id, *count, false));
-            }
+    for (id, func_id) in crate::collectors::spec_abi_sites::hoisted_var_closure_locals(hir) {
+        if trusted_box_closures.contains_key(&func_id) {
+            continue;
+        }
+        if let Some(count) = closure_param_counts.get(&func_id) {
+            immutable_closure_bindings
+                .entry(id)
+                .or_insert((func_id, *count, false));
         }
     }
     progress.checkpoint("reassigned-local analysis");
@@ -236,24 +230,26 @@ pub(super) fn emit_module_artifacts(
                 llmod,
                 *func_id,
                 closure_expr,
-                func_names,
-                strings,
-                class_table,
-                method_names,
-                module_globals,
-                opts.import_function_prefixes,
-                enum_table,
-                static_field_globals,
-                class_ids,
-                func_signatures,
-                func_synthetic_arguments,
-                module_prefix,
-                module_boxed_vars,
-                module_receiver_types,
-                &module_reassigned_locals,
-                &immutable_closure_bindings,
-                closure_rest_params,
-                cross_module,
+                ClosureTables {
+                    func_names,
+                    strings,
+                    classes: class_table,
+                    methods: method_names,
+                    module_globals,
+                    import_function_prefixes: opts.import_function_prefixes,
+                    enums: enum_table,
+                    static_field_globals,
+                    class_ids,
+                    func_signatures,
+                    func_synthetic_arguments,
+                    module_prefix,
+                    module_boxed_vars,
+                    module_receiver_types,
+                    module_rebinds: &module_rebinds,
+                    immutable_closure_bindings: &immutable_closure_bindings,
+                    closure_rest_params,
+                    cross_module,
+                },
                 false,
                 false,
                 continuation,
@@ -264,24 +260,26 @@ pub(super) fn emit_module_artifacts(
                     llmod,
                     *func_id,
                     closure_expr,
-                    func_names,
-                    strings,
-                    class_table,
-                    method_names,
-                    module_globals,
-                    opts.import_function_prefixes,
-                    enum_table,
-                    static_field_globals,
-                    class_ids,
-                    func_signatures,
-                    func_synthetic_arguments,
-                    module_prefix,
-                    module_boxed_vars,
-                    module_receiver_types,
-                    &module_reassigned_locals,
-                    &immutable_closure_bindings,
-                    closure_rest_params,
-                    cross_module,
+                    ClosureTables {
+                        func_names,
+                        strings,
+                        classes: class_table,
+                        methods: method_names,
+                        module_globals,
+                        import_function_prefixes: opts.import_function_prefixes,
+                        enums: enum_table,
+                        static_field_globals,
+                        class_ids,
+                        func_signatures,
+                        func_synthetic_arguments,
+                        module_prefix,
+                        module_boxed_vars,
+                        module_receiver_types,
+                        module_rebinds: &module_rebinds,
+                        immutable_closure_bindings: &immutable_closure_bindings,
+                        closure_rest_params,
+                        cross_module,
+                    },
                     true,
                     false,
                     continuation,
@@ -293,24 +291,26 @@ pub(super) fn emit_module_artifacts(
                     llmod,
                     *func_id,
                     closure_expr,
-                    func_names,
-                    strings,
-                    class_table,
-                    method_names,
-                    module_globals,
-                    opts.import_function_prefixes,
-                    enum_table,
-                    static_field_globals,
-                    class_ids,
-                    func_signatures,
-                    func_synthetic_arguments,
-                    module_prefix,
-                    module_boxed_vars,
-                    module_receiver_types,
-                    &module_reassigned_locals,
-                    &immutable_closure_bindings,
-                    closure_rest_params,
-                    cross_module,
+                    ClosureTables {
+                        func_names,
+                        strings,
+                        classes: class_table,
+                        methods: method_names,
+                        module_globals,
+                        import_function_prefixes: opts.import_function_prefixes,
+                        enums: enum_table,
+                        static_field_globals,
+                        class_ids,
+                        func_signatures,
+                        func_synthetic_arguments,
+                        module_prefix,
+                        module_boxed_vars,
+                        module_receiver_types,
+                        module_rebinds: &module_rebinds,
+                        immutable_closure_bindings: &immutable_closure_bindings,
+                        closure_rest_params,
+                        cross_module,
+                    },
                     true,
                     true,
                     continuation,
@@ -321,7 +321,13 @@ pub(super) fn emit_module_artifacts(
         },
         |done| {
             if done == closures.len() || done % closure_progress_step == 0 {
-                progress.items("closure bodies", done, closures.len(), closure_started);
+                progress.items(
+                    "closure bodies",
+                    0.65..0.72,
+                    done,
+                    closures.len(),
+                    closure_started,
+                );
             }
         },
     )?;
@@ -480,20 +486,28 @@ pub(super) fn emit_module_artifacts(
     // entries so the populator emit-site can look up `(global_name,
     // byte_len)` per key without rebuilding any LLVM IR. Vec entries
     // are parallel to `cross_module.namespace_entries`.
-    super::deferred_namespace::emit_readiness(
-        llmod,
-        &module_prefix,
-        opts.is_entry_module,
-        hir.has_top_level_await,
-        cross_module.program_has_tla,
-        super::entry::is_native_worker_image(
+    if !cross_module.program_has_tla {
+        super::deferred_namespace::emit_readiness(
             llmod,
-            hir,
-            opts.is_entry_module,
-            opts.non_entry_module_prefixes.is_empty(),
-        ),
-        &cross_module.module_deferred_readiness,
-    );
+            module_prefix,
+            InitRole {
+                is_entry: opts.is_entry_module,
+                worker_image: super::entry::is_native_worker_image(
+                    llmod,
+                    hir,
+                    opts.is_entry_module,
+                    opts.non_entry_module_prefixes.is_empty(),
+                ),
+                entry_in_init: super::entry::body_has_own_frame(
+                    hir,
+                    cross_module,
+                    matches!(opts.output_type, "dylib" | "staticlib")
+                        || hir.browser_code_type.is_some(),
+                ),
+            },
+            &cross_module.module_deferred_readiness,
+        );
+    }
     let mut namespace_key_globals: Vec<(String, usize)> = Vec::new();
     // Issue #842: also emit `@__perry_ns_<prefix>` for side-effect-only
     // dynamic-import targets (`namespace_entries` empty but the module
@@ -502,16 +516,12 @@ pub(super) fn emit_module_artifacts(
     // the global; the populator below handles `n == 0` by calling
     // `js_create_namespace(0, ...)` which returns an empty object.
     if !cross_module.namespace_entries.is_empty() || cross_module.is_dynamic_import_target {
-        super::deferred_namespace::emit(
-            llmod,
-            &module_prefix,
-            opts.is_entry_module,
-            &cross_module.module_deferred_init_deps,
-        );
+        super::deferred_namespace::emit(llmod, module_prefix, cross_module.program_has_tla);
         let ns_name = format!("__perry_ns_{}", module_prefix);
         // Hex double literal for TAG_UNDEFINED (0x7FFC_0000_0000_0001).
         // #10399: namespace objects are built by module init.
-        llmod.add_module_state_global(&ns_name, DOUBLE, "0x7FFC000000000001");
+        llmod.add_agent_global(&ns_name, DOUBLE, "0x7FFC000000000001");
+        llmod.note_agent_slot(&ns_name, 0, 0);
         for (entry_index, entry) in cross_module.namespace_entries.iter().enumerate() {
             let (gname, byte_len) = llmod.add_string_constant(&entry.name);
             namespace_key_globals.push((gname, byte_len));
@@ -534,6 +544,18 @@ pub(super) fn emit_module_artifacts(
                         Some(transfer) => blk.call(DOUBLE, &transfer.accessor, &[]),
                         None => blk.load(DOUBLE, &format!("@{global_name}")),
                     };
+                    blk.ret(DOUBLE, &value);
+                    continue;
+                }
+                crate::NamespaceEntryKind::LiveClass { class_id } => {
+                    let wrapper = llmod.define_function(
+                        &wrapper_name,
+                        DOUBLE,
+                        crate::expr::body_call::js_body_params(std::iter::empty::<String>()),
+                    );
+                    let _ = wrapper.create_block("entry");
+                    let blk = wrapper.block_mut(0).unwrap();
+                    let value = blk.call(DOUBLE, "js_class_value", &[(I32, &class_id.to_string())]);
                     blk.ret(DOUBLE, &value);
                     continue;
                 }
@@ -562,7 +584,7 @@ pub(super) fn emit_module_artifacts(
                 } => {
                     // Producers emit raw local-name getter aliases. Sanitizing
                     // `$item` here would call an unrelated `_item` function.
-                    crate::symbol_names::function(&source_prefix, &source_local)
+                    crate::symbol_names::function(source_prefix, source_local)
                 }
                 _ => continue,
             };
@@ -594,10 +616,10 @@ pub(super) fn emit_module_artifacts(
     // this to fail, since it fails at build time and names the missing global.
     let mut nested_prefixes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for key in &cross_module.namespace_member_nested {
-        if let Some(prefix) = cross_module.namespace_member_prefixes.get(key) {
-            if prefix != module_prefix.as_str() {
-                nested_prefixes.insert(prefix.clone());
-            }
+        if let Some(prefix) = cross_module.namespace_member_prefixes.get(key)
+            && prefix != module_prefix.as_str()
+        {
+            nested_prefixes.insert(prefix.clone());
         }
     }
     // The other direction: this module's OWN populator has a nested entry for
@@ -607,10 +629,9 @@ pub(super) fn emit_module_artifacts(
     for entry in &cross_module.namespace_entries {
         if let crate::NamespaceEntryKind::NestedNamespace { source_prefix }
         | crate::NamespaceEntryKind::DeferredNamespace { source_prefix } = &entry.kind
+            && source_prefix != module_prefix.as_str()
         {
-            if source_prefix != module_prefix.as_str() {
-                nested_prefixes.insert(source_prefix.clone());
-            }
+            nested_prefixes.insert(source_prefix.clone());
         }
     }
     if !cross_module.dynamic_import_path_to_prefix.is_empty()
@@ -641,7 +662,7 @@ pub(super) fn emit_module_artifacts(
             }
             llmod.declare_function(&format!("{prefix}__deferred_namespace"), DOUBLE, &[]);
             let ns_name = format!("__perry_ns_{}", prefix);
-            llmod.add_external_module_state_global(&ns_name, DOUBLE);
+            llmod.add_external_agent_global(&ns_name, DOUBLE);
             // Issue #753: declare each dynamic-import target's `__init`
             // so the dispatch site in `Expr::DynamicImport` can call it
             // before loading the namespace. The wrapper-side init is
@@ -659,23 +680,25 @@ pub(super) fn emit_module_artifacts(
     compile_module_entry(
         llmod,
         hir,
-        func_names,
-        strings,
-        class_table,
-        method_names,
-        module_globals,
-        opts.import_function_prefixes,
-        enum_table,
-        static_field_globals,
-        class_ids,
-        func_signatures,
-        func_synthetic_arguments,
-        module_prefix,
-        opts.is_entry_module,
-        opts.non_entry_module_prefixes,
-        module_boxed_vars,
-        closure_rest_params,
-        cross_module,
+        EntryTables {
+            func_names,
+            strings,
+            classes: class_table,
+            methods: method_names,
+            module_globals,
+            import_function_prefixes: opts.import_function_prefixes,
+            enums: enum_table,
+            static_field_globals,
+            class_ids,
+            func_signatures,
+            func_synthetic_arguments,
+            module_prefix,
+            is_entry: opts.is_entry_module,
+            non_entry_module_prefixes: opts.non_entry_module_prefixes,
+            module_boxed_vars,
+            closure_rest_params,
+            cross_module,
+        },
         opts.output_type,
         permanent_image,
         &namespace_key_globals,
@@ -733,11 +756,13 @@ pub(super) fn emit_module_artifacts(
         strings,
         hir,
         module_prefix,
-        permanent_image,
-        &cross_module.program_layouts,
-        is_entry_module,
-        &cross_module.namespace_entries,
-        cross_module.namespace_adopts_cjs_exports,
+        ModuleLayoutInputs {
+            permanent_image,
+            layouts: &cross_module.program_layouts,
+            is_entry_module,
+            namespace: &cross_module.namespace_entries,
+            adopts_cjs_exports: cross_module.namespace_adopts_cjs_exports,
+        },
     );
     // Object model step 3 (§3.6): publish the program's shadow names.
     if opts.is_entry_module {
@@ -838,7 +863,7 @@ pub(super) fn emit_module_artifacts(
             let Some(f) = func_by_local_name.get(local.as_str()) else {
                 continue;
             };
-            let alias_wrap = crate::symbol_names::function_wrapper(&module_prefix, &exported);
+            let alias_wrap = crate::symbol_names::function_wrapper(module_prefix, exported);
             // The fact recorder (`string_pool.rs`) iterates
             // `user_fn_wrapper_rest`; the synthetic/rest_and_arguments sets only
             // *refine* which rest kind each entry gets. So the alias must be
@@ -891,7 +916,7 @@ pub(super) fn emit_module_artifacts(
             func_names.get(&f.id).map(|name| {
                 (
                     format!("__perry_wrap_{}", name),
-                    spec_function_length(&f.params) as u32,
+                    perry_hir::expected_argument_count(&f.params),
                 )
             })
         })
@@ -913,11 +938,10 @@ pub(super) fn emit_module_artifacts(
         })
         .collect();
     for (func_id, expr) in closures {
-        if let perry_hir::Expr::Closure { is_strict, .. } = expr {
-            if *is_strict {
-                user_fn_wrapper_strict
-                    .insert(crate::symbol_names::closure(&module_prefix, func_id));
-            }
+        if let perry_hir::Expr::Closure { is_strict, .. } = expr
+            && *is_strict
+        {
+            user_fn_wrapper_strict.insert(crate::symbol_names::closure(module_prefix, func_id));
         }
     }
 
@@ -979,7 +1003,7 @@ pub(super) fn emit_module_artifacts(
                     .get(func_id)
                     .cloned()
                     .unwrap_or_else(|| name.clone());
-                let sym = crate::symbol_names::closure(&module_prefix, func_id);
+                let sym = crate::symbol_names::closure(module_prefix, func_id);
                 user_fn_display_names.push((sym, display));
                 named_inline_closure_ids.insert(*func_id);
             }
@@ -1026,7 +1050,7 @@ pub(super) fn emit_module_artifacts(
         .collect();
     materialized_closure_display.sort_by_key(|(func_id, _)| **func_id);
     for (func_id, display) in materialized_closure_display {
-        let sym = crate::symbol_names::closure(&module_prefix, func_id);
+        let sym = crate::symbol_names::closure(module_prefix, func_id);
         user_fn_display_names.push((sym, display.clone()));
     }
     // R-CLOSURE-SIG: a typed closure's body is `C$sig` (every direct typed
@@ -1054,7 +1078,7 @@ pub(super) fn emit_module_artifacts(
     }
     let user_fn_source = super::artifact_source_text::collect_user_fn_source(
         hir,
-        &func_names,
+        func_names,
         closures,
         &registered_fn_ids,
         &materialized_closure_ids,
@@ -1108,42 +1132,52 @@ pub(super) fn emit_module_artifacts(
         llmod,
         strings,
         module_prefix,
-        agent_strings_tls,
-        permanent_image,
-        crate::CompileOptions::seed_image_emitted(
-            output_type,
+        StringPoolInputs {
+            agent_strings_tls,
             permanent_image,
-            crate::layout_ordinals::current_plan().dynamic_layouts,
-            target_triple,
-        ),
-        class_keys_init_data,
-        class_header_image_inits,
-        &cross_module.class_birth_reps,
-        class_ids,
-        class_table,
-        &hir.classes,
-        hir,
-        &cross_module.program_layouts,
-        &hir.class_display_names,
-        &class_source_text,
-        &ctor_arity_overrides,
-        closure_rest_params,
-        closure_arities,
-        closure_lengths,
-        closure_arrow_functions,
-        trusted_box_closures,
-        versioned_loop_callbacks,
-        &user_fn_wrapper_rest,
-        closure_synthetic_arguments,
-        &user_fn_wrapper_synthetic_arguments,
-        closure_rest_and_arguments,
-        &user_fn_wrapper_rest_and_arguments,
-        &user_fn_wrapper_arity,
-        &user_fn_wrapper_length,
-        &user_fn_wrapper_strict,
-        &user_fn_display_names,
-        &user_fn_source,
-        &super::fresh_class_templates::fresh_class_templates(hir),
+            seed_image: crate::CompileOptions::seed_image_emitted(
+                output_type,
+                permanent_image,
+                crate::layout_ordinals::dynamic_layouts(),
+                target_triple,
+            ),
+            class_keys_init_data,
+            class_header_image_inits,
+            class_birth_reps: &cross_module.class_birth_reps,
+            class_ids,
+            classes: class_table,
+            module_classes: &hir.classes,
+            hir_module: hir,
+            layouts: &cross_module.program_layouts,
+            class_display_names: &hir.class_display_names,
+            class_source_text,
+            ctor_arity_overrides: &ctor_arity_overrides,
+            imported_class_ctors: &cross_module.imported_class_ctors,
+            closure_rest_params,
+            closure_arities,
+            closure_lengths,
+            closure_arrow_functions,
+            trusted_box_closures,
+            versioned_loop_callbacks,
+            user_fn_wrapper_rest: &user_fn_wrapper_rest,
+            closure_synthetic_arguments,
+            user_fn_wrapper_synthetic_arguments: &user_fn_wrapper_synthetic_arguments,
+            closure_rest_and_arguments,
+            user_fn_wrapper_rest_and_arguments: &user_fn_wrapper_rest_and_arguments,
+            user_fn_wrapper_arity: &user_fn_wrapper_arity,
+            user_fn_wrapper_length: &user_fn_wrapper_length,
+            user_fn_wrapper_strict: &user_fn_wrapper_strict,
+            user_fn_display_names: &user_fn_display_names,
+            user_fn_source: &user_fn_source,
+            fresh_class_templates: &super::fresh_class_templates::fresh_class_templates(hir),
+            module_roots: &super::string_pool::ModuleRoots::new(
+                module_prefix,
+                module_globals,
+                static_field_globals,
+                class_table,
+                class_ids,
+            ),
+        },
     );
     #[cfg(feature = "native-frontend-host")]
     {

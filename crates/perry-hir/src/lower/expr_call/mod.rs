@@ -21,7 +21,8 @@ use crate::ir::*;
 use crate::lower_types::extract_ts_type_with_ctx;
 use crate::types::Type;
 
-use super::{lower_expr, LoweringContext};
+use super::lower_expr::{lower_chain_reference_call, parenthesized_chain_member};
+use super::{FuncDefaults, LoweringContext, lower_expr};
 
 /// A remaining qualified name does not establish an Array receiver.
 fn is_qualified_type_name(name: &str) -> bool {
@@ -75,6 +76,8 @@ mod imported_array_methods;
 mod inline_array_methods;
 pub(crate) mod intrinsics;
 mod local_array_methods;
+#[cfg(test)]
+mod missing_argument_tests;
 mod module_class_static;
 #[cfg(test)]
 mod module_class_static_tests;
@@ -84,6 +87,9 @@ mod module_static;
 pub(crate) use module_static::math_intrinsic;
 mod name_fold;
 mod native_module;
+pub(super) use native_module::{
+    esm_export_cell, written_module_namespace_member, written_node_member_callee,
+};
 mod native_module_spread_tests;
 
 /// Does this call pass any argument with `...`?
@@ -126,7 +132,7 @@ fn restore_builtin_static_receiver(
         object,
         property,
         byte_offset,
-        ..
+        byte_end,
     } = callee
     else {
         return callee;
@@ -140,23 +146,25 @@ fn restore_builtin_static_receiver(
         }
         _ => None,
     };
-    let object = match namespace {
+    let (object, byte_end) = match namespace {
         Some(name)
             if !matches!(name, "console" | "globalThis" | "global")
                 && crate::analysis::is_builtin_global_value_name(name)
                 && !ctx.shadows_unqualified_global(name) =>
         {
-            Box::new(Expr::PropertyGet {
+            let namespace = Expr::PropertyGet {
                 byte_end: 0,
                 object,
                 property: name.to_string(),
                 byte_offset: 0,
-            })
+            };
+            (Box::new(namespace), 0)
         }
-        _ => object,
+        // The callee is unchanged: it keeps the span that names the call.
+        _ => (object, byte_end),
     };
     Expr::PropertyGet {
-        byte_end: 0,
+        byte_end,
         object,
         property,
         byte_offset,
@@ -166,6 +174,7 @@ mod nested_namespace;
 mod object_static;
 mod os;
 mod patched_builtin_call;
+pub(in crate::lower) use patched_builtin_call::report_written_builtin;
 mod patched_proto_call;
 mod post_args_dispatch;
 mod prescans;
@@ -179,6 +188,7 @@ mod server_response_call_tests;
 mod static_and_instance;
 mod static_receiver;
 mod stream;
+mod suspended_receiver;
 mod textencoder;
 mod url_date_instance;
 mod url_search_params;
@@ -214,7 +224,7 @@ use static_and_instance::try_static_method_and_instance;
 use textencoder::try_textencoder_decoder;
 use url_date_instance::try_url_date_weakref_instance;
 
-fn unwrap_call_callee_ts_wrappers(e: &ast::Expr) -> &ast::Expr {
+pub(crate) fn unwrap_call_callee_ts_wrappers(e: &ast::Expr) -> &ast::Expr {
     let mut cur = e;
     loop {
         match cur {
@@ -228,6 +238,109 @@ fn unwrap_call_callee_ts_wrappers(e: &ast::Expr) -> &ast::Expr {
             _ => return cur,
         }
     }
+}
+
+/// How a call of a SuperProperty (`super.m`, `super[k]`) finds its member.
+pub(crate) enum SuperCallHome {
+    /// A member named in the source of a class: codegen resolves it from the
+    /// parent of the class that holds the call.
+    Class(String),
+    /// The home object by value, and the key evaluated at the call.
+    Object(Box<Expr>),
+}
+
+/// The member lookup of a super call here, or `None` where no home object is
+/// known to the lowering (the callee is then lowered as a plain read).
+pub(crate) fn super_call_home(
+    ctx: &LoweringContext,
+    prop: &ast::SuperProp,
+) -> Option<SuperCallHome> {
+    if let Some(home_id) = ctx.object_super_home_stack.last().copied() {
+        return Some(SuperCallHome::Object(Box::new(Expr::LocalGet(home_id))));
+    }
+    let literal = match prop {
+        ast::SuperProp::Ident(ident) => Some(ident.sym.to_string()),
+        ast::SuperProp::Computed(computed) => match computed.expr.as_ref() {
+            ast::Expr::Lit(ast::Lit::Str(s)) => s.value.as_str().map(|s| s.to_string()),
+            ast::Expr::Lit(ast::Lit::Num(n))
+                if n.value.is_finite()
+                    && n.value.fract() == 0.0
+                    && n.value >= i64::MIN as f64
+                    && n.value <= i64::MAX as f64 =>
+            {
+                Some(if n.value == 0.0 {
+                    "0".to_string()
+                } else {
+                    (n.value as i64).to_string()
+                })
+            }
+            _ => None,
+        },
+    };
+    match literal {
+        Some(method) => Some(SuperCallHome::Class(method)),
+        None => super::expr_misc::class_super_home(ctx)
+            .map(|home| SuperCallHome::Object(Box::new(home))),
+    }
+}
+
+/// A call whose callee is a SuperProperty, whatever its argument list looks
+/// like: `super.m(x)`, `super.m(...xs)`, `super[k](...xs)`, and the tagged
+/// template super.m`..`. The member is looked up from the parent of the home
+/// object and called with `this` = the current `this` (ECMA-262 13.3.7.1
+/// SuperProperty, 6.2.5.2 GetThisValue, 13.3.6.2 EvaluateCall). Every such
+/// call is lowered here, so none loses its receiver or its spread.
+pub(crate) fn lower_super_member_call(
+    ctx: &mut LoweringContext,
+    super_prop: &ast::SuperPropExpr,
+    home: SuperCallHome,
+    args: Vec<CallArg>,
+    byte_offset: u32,
+) -> Result<Expr> {
+    let spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
+    let positional = |args: Vec<CallArg>| -> Vec<Expr> {
+        args.into_iter()
+            .map(|(CallArg::Expr(e) | CallArg::Spread(e))| e)
+            .collect()
+    };
+    let home = match home {
+        SuperCallHome::Class(method) if spread => {
+            return Ok(Expr::SuperMethodCallSpread { method, args });
+        }
+        SuperCallHome::Class(method) => {
+            return Ok(Expr::SuperMethodCall {
+                method,
+                args: positional(args),
+            });
+        }
+        SuperCallHome::Object(home) => home,
+    };
+    let key = Box::new(match &super_prop.prop {
+        ast::SuperProp::Ident(ident) => Expr::String(ident.sym.to_string()),
+        ast::SuperProp::Computed(computed) => lower_expr(ctx, &computed.expr)?,
+    });
+    let receiver = Box::new(Expr::This);
+    if spread {
+        return Ok(Expr::CallSpread {
+            byte_offset: 0,
+            byte_end: 0,
+            callee: Box::new(Expr::ObjectSuperPropertyGet {
+                home,
+                key,
+                receiver,
+            }),
+            args,
+            type_args: Vec::new(),
+            callee_text: None,
+        });
+    }
+    Ok(Expr::ObjectSuperMethodCall {
+        byte_offset,
+        home,
+        key,
+        receiver,
+        args: positional(args),
+    })
 }
 
 /// #6677 — the method name of a namespace-builtin call callee, for EITHER the
@@ -253,6 +366,74 @@ pub(super) fn static_call_prop_name(prop: &ast::MemberProp) -> Option<&str> {
         },
         ast::MemberProp::PrivateName(_) => None,
     }
+}
+
+/// A call that `text_marks` put in.
+fn try_text_mark(ctx: &mut LoweringContext, call: &ast::CallExpr) -> Result<Option<Expr>> {
+    if !matches!(&call.callee, ast::Callee::Expr(callee) if matches!(callee.as_ref(),
+        ast::Expr::Ident(name) if name.sym == crate::text_marks::MARK))
+    {
+        return Ok(None);
+    }
+    let args = call.args.iter().map(|arg| lower_expr(ctx, &arg.expr));
+    let args = args.collect::<Result<Vec<_>>>()?;
+    Ok(Some(Expr::Call {
+        byte_end: 0,
+        callee: Box::new(Expr::ExternFuncRef {
+            name: "js_text_mark".into(),
+            param_types: vec![Type::Any; 2],
+            return_type: Type::Any,
+        }),
+        args,
+        type_args: Vec::new(),
+        byte_offset: 0,
+        callee_text: None,
+    }))
+}
+
+/// `process.env.f()` calls with `process.env` as `this`: the callee is a member
+/// of that object, not a read of a variable. Only a call that gives the result
+/// of `lowered` is meant.
+pub(super) fn env_method_receiver(lowered: &mut Expr) {
+    match lowered {
+        Expr::Conditional {
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            env_method_receiver(then_expr);
+            env_method_receiver(else_expr);
+        }
+        Expr::ScopedTemp { value, body, .. } => {
+            env_method_receiver(value);
+            env_method_receiver(body);
+        }
+        result => env_callee_as_member(result),
+    }
+}
+
+fn env_callee_as_member(call: &mut Expr) {
+    let (Expr::Call { callee, .. } | Expr::CallSpread { callee, .. }) = call else {
+        return;
+    };
+    let callee = callee.as_mut();
+    let object = Box::new(Expr::ProcessEnv);
+    *callee = match std::mem::replace(callee, Expr::Undefined) {
+        Expr::EnvGet(property) => Expr::PropertyGet {
+            object,
+            property,
+            byte_offset: 0,
+            byte_end: 0,
+        },
+        Expr::EnvGetDynamic(index) => Expr::IndexGet {
+            object,
+            index,
+            byte_offset: 0,
+            byte_end: 0,
+            element_offset: 0,
+        },
+        other => other,
+    };
 }
 
 /// Issue #1132 — scope the native-instance param tags that
@@ -288,10 +469,34 @@ pub(super) fn lower_call(ctx: &mut LoweringContext, call: &ast::CallExpr) -> Res
     // #12643: a namespace call dynamic code may redirect is lowered as usual
     // and then guarded by its namespace's shadow bit.
     let mut ns_guard = None;
-    let result = lower_call_inner(ctx, call, &mut ns_guard).map(|fast| match ns_guard {
-        Some(guard) => guard.wrap(fast),
-        None => fast,
+    let named = patched_builtin_call::named_builtin_call(ctx, call);
+    let result = lower_call_inner(ctx, call, &mut ns_guard).map(|mut fast| {
+        env_method_receiver(&mut fast);
+        match ns_guard {
+            Some(guard) => guard.wrap(fast),
+            None => fast,
+        }
     });
+    let result =
+        result.and_then(|lowered| suspended_receiver::read_before_arguments(ctx, call, lowered));
+    if let (Some(mut named), Ok(lowered)) = (named, &result) {
+        // A namespace pair is noted as one: which of its arms the call takes
+        // is not decided yet (`namespace_pairs`).
+        let lowered = match lowered {
+            Expr::Conditional {
+                condition,
+                else_expr,
+                ..
+            } if matches!(**condition, Expr::NamespacePatched(_)) => {
+                named.paired = true;
+                &**else_expr
+            }
+            lowered => lowered,
+        };
+        if !patched_builtin_call::reads_member(lowered, &named, call.args.len()) {
+            crate::patched_builtins::note_direct_call(&ctx.source_file_path, named);
+        }
+    }
     ctx.suppress_stdlib_dispatch_guard_once = prev_suppress;
     // Restore: drop any native-instance tags this call's pre-scans
     // added (and anything nested calls left above the mark — those
@@ -317,6 +522,9 @@ fn lower_call_inner(
     // before the callee tail (which lowers a Member, not a Call), so it never
     // clobbers an in-flight memo for the call currently being lowered.
     ctx.prelowered_member_receiver = None;
+    if let Some(expr) = try_text_mark(ctx, call)? {
+        return Ok(expr);
+    }
     #[cfg(feature = "native-frontend-host")]
     if let Some(expr) = super::native_host::lower_call(ctx, call)? {
         return Ok(expr);
@@ -334,6 +542,11 @@ fn lower_call_inner(
     // reactive desugar fires, return it directly.
     if let Some(desugared) = run_call_prescans(ctx, call)? {
         return Ok(desugared);
+    }
+    // STATICWRITE1: a constructor static or global binding the program
+    // writes is called through its value, before any arm binds it by name.
+    if let Some(expr) = patched_builtin_call::try_written_static_call(ctx, call)? {
+        return Ok(expr);
     }
 
     // Compile-time intrinsics + legacy CJS/UMD bare-callee shapes
@@ -388,15 +601,14 @@ fn lower_call_inner(
     // Runs after the `Function('return this')()` fold; before the Phase 0
     // refusal so const-foldable sites compile instead of being classified.
     if let Some(expr) = super::const_fold_fn::try_eval_function_member_call_fold(ctx, call)? {
+        crate::eval_refusal::compiled(call.span);
         return Ok(expr);
     }
     if let Some(expr) = super::const_fold_fn::try_eval_function_call_fold(ctx, call)? {
+        crate::eval_refusal::compiled(call.span);
         return Ok(expr);
     }
-    // #1678/#5206: classify `Function(...)` / `eval(...)`. In strict-eval
-    // mode bails on the runtime-unknown bucket; by default compiles that
-    // bucket to a throw-on-reach value (returned here); otherwise falls
-    // through.
+    // What is left of `Function(...)` / `eval(...)` goes to the interpreter.
     if let Some(expr) = check_eval_function_call(ctx, call)? {
         return Ok(expr);
     }
@@ -432,39 +644,21 @@ fn lower_call_inner(
         Err(args) => args,
     };
 
-    if !has_spread {
-        if let ast::Callee::Expr(callee_expr) = &call.callee {
-            if let ast::Expr::Ident(ident) = unwrap_call_callee_ts_wrappers(callee_expr.as_ref()) {
-                if let Some((module_name, Some(method_name))) =
-                    ctx.lookup_native_module(ident.sym.as_ref())
-                {
-                    if crate::is_bs3_owner(module_name)
-                        && ctx.lookup_local(ident.sym.as_ref()).is_none()
-                    {
-                        return Ok(Expr::Call {
-                            byte_end: 0,
-                            byte_offset: crate::lower::call_token(call),
-                            callee: Box::new(lower_expr(ctx, callee_expr)?),
-                            args,
-                            type_args: vec![],
-                            callee_text: None,
-                        });
-                    }
-                    if module_name.strip_prefix("node:").unwrap_or(module_name) == "sqlite"
-                        && matches!(method_name, "Database" | "DatabaseSync")
-                    {
-                        return Ok(Expr::NativeMethodCall {
-                            byte_offset: crate::lower::call_token(call),
-                            module: "sqlite".to_string(),
-                            class_name: None,
-                            object: None,
-                            method: "DatabaseSync".to_string(),
-                            args,
-                        });
-                    }
-                }
-            }
-        }
+    if !has_spread
+        && let ast::Callee::Expr(callee_expr) = &call.callee
+        && let ast::Expr::Ident(ident) = unwrap_call_callee_ts_wrappers(callee_expr.as_ref())
+        && let Some((module_name, Some(method_name))) = ctx.lookup_native_module(ident.sym.as_ref())
+        && module_name.strip_prefix("node:").unwrap_or(module_name) == "sqlite"
+        && matches!(method_name, "Database" | "DatabaseSync")
+    {
+        return Ok(Expr::NativeMethodCall {
+            byte_offset: crate::lower::call_token(call),
+            module: "sqlite".to_string(),
+            class_name: None,
+            object: None,
+            method: "DatabaseSync".to_string(),
+            args,
+        });
     }
 
     // #1723: `<stdlib-ns>[dynamicKey].method(args)` — a method call whose
@@ -483,10 +677,10 @@ fn lower_call_inner(
         while let ast::Expr::Paren(p) = callee {
             callee = p.expr.as_ref();
         }
-        if let ast::Expr::Member(callee_member) = callee {
-            if super::expr_member::stdlib_ns_subnamespace_static_access(ctx, callee_member) {
-                ctx.suppress_stdlib_dispatch_guard_once = true;
-            }
+        if let ast::Expr::Member(callee_member) = callee
+            && super::expr_member::stdlib_ns_subnamespace_static_access(ctx, callee_member)
+        {
+            ctx.suppress_stdlib_dispatch_guard_once = true;
         }
     }
 
@@ -533,118 +727,41 @@ fn lower_call_inner(
             // array; the flat lowering would pass the spread operand as
             // ONE positional arg (zod's ZodNumber stored the whole
             // `arguments` object into `this._def`).
-            if let Some(spread_args) = spread_args {
-                return Ok(Expr::SuperCallSpread(spread_args));
-            }
-            Ok(Expr::SuperCall(args, call.span.lo.0))
+            let construct = match spread_args {
+                Some(spread_args) => Expr::SuperCallSpread(spread_args),
+                None => Expr::SuperCall(args, call.span.lo.0),
+            };
+            // Its value is the `this` it has bound (`drop_super_value` where
+            // nothing uses it).
+            Ok(Expr::Sequence(vec![construct, Expr::This]))
         }
         ast::Callee::Expr(expr) => {
+            if let Some(chain) = parenthesized_chain_member(expr) {
+                let args = spread_args
+                    .clone()
+                    .unwrap_or_else(|| args.iter().cloned().map(CallArg::Expr).collect());
+                if let Some(call) = lower_chain_reference_call(ctx, chain, args)? {
+                    return Ok(call);
+                }
+            }
             // Check for super.method() call
-            if let ast::Expr::SuperProp(super_prop) = expr.as_ref() {
-                if let (Some(home_id), Some(spread_args)) = (
-                    ctx.object_super_home_stack.last().copied(),
-                    spread_args.as_ref(),
-                ) {
-                    let key = match &super_prop.prop {
-                        ast::SuperProp::Ident(i) => Expr::String(i.sym.to_string()),
-                        ast::SuperProp::Computed(c) => lower_expr(ctx, &c.expr)?,
-                    };
-                    return Ok(Expr::CallSpread {
-                        byte_offset: 0,
-                        byte_end: 0,
-                        callee: Box::new(Expr::ObjectSuperPropertyGet {
-                            home: Box::new(Expr::LocalGet(home_id)),
-                            key: Box::new(key),
-                            receiver: Box::new(Expr::This),
-                        }),
-                        args: spread_args.clone(),
-                        type_args: Vec::new(),
-                        callee_text: None,
-                    });
-                }
+            if let ast::Expr::SuperProp(super_prop) = unwrap_call_callee_ts_wrappers(expr)
+                && let Some(home) = super_call_home(ctx, &super_prop.prop)
+            {
+                let args =
+                    spread_args.unwrap_or_else(|| args.into_iter().map(CallArg::Expr).collect());
+                let at = crate::lower::call_token(call);
+                return lower_super_member_call(ctx, super_prop, home, args, at);
+            }
 
-                match &super_prop.prop {
-                    ast::SuperProp::Ident(ident) => {
-                        if let Some(home_id) = ctx.object_super_home_stack.last().copied() {
-                            return Ok(Expr::ObjectSuperMethodCall {
-                                byte_offset: crate::lower::call_token(call),
-                                home: Box::new(Expr::LocalGet(home_id)),
-                                key: Box::new(Expr::String(ident.sym.to_string())),
-                                receiver: Box::new(Expr::This),
-                                args,
-                            });
-                        }
-                        if let Some(spread_args) = spread_args.clone() {
-                            return Ok(Expr::SuperMethodCallSpread {
-                                method: ident.sym.to_string(),
-                                args: spread_args,
-                            });
-                        }
-                        return Ok(Expr::SuperMethodCall {
-                            method: ident.sym.to_string(),
-                            args,
-                        });
-                    }
-                    ast::SuperProp::Computed(computed) => {
-                        if let Some(home_id) = ctx.object_super_home_stack.last().copied() {
-                            return Ok(Expr::ObjectSuperMethodCall {
-                                byte_offset: crate::lower::call_token(call),
-                                home: Box::new(Expr::LocalGet(home_id)),
-                                key: Box::new(lower_expr(ctx, computed.expr.as_ref())?),
-                                receiver: Box::new(Expr::This),
-                                args,
-                            });
-                        }
-                        // `super['getThis']()` in a CLASS method with a string-
-                        // literal key is a super METHOD CALL — route it through
-                        // SuperMethodCall (the ident-form path) so it binds the
-                        // current `this` as receiver. Without this it fell through
-                        // to a generic property-get-then-call that lost the
-                        // receiver binding (test262 super/prop-expr-cls-ref-this).
-                        let literal_method = match computed.expr.as_ref() {
-                            ast::Expr::Lit(ast::Lit::Str(s)) => {
-                                s.value.as_str().map(|s| s.to_string())
-                            }
-                            ast::Expr::Lit(ast::Lit::Num(n))
-                                if n.value.is_finite()
-                                    && n.value.fract() == 0.0
-                                    && n.value >= i64::MIN as f64
-                                    && n.value <= i64::MAX as f64 =>
-                            {
-                                Some(if n.value == 0.0 {
-                                    "0".to_string()
-                                } else {
-                                    (n.value as i64).to_string()
-                                })
-                            }
-                            _ => None,
-                        };
-                        if let Some(method) = literal_method {
-                            if let Some(spread_args) = spread_args.clone() {
-                                return Ok(Expr::SuperMethodCallSpread {
-                                    method,
-                                    args: spread_args,
-                                });
-                            }
-                            return Ok(Expr::SuperMethodCall { method, args });
-                        }
-                        // A dynamic computed key still denotes a SuperProperty
-                        // reference. Its lookup starts at the current class's
-                        // home object's prototype, while the call receiver is
-                        // the current `this`. Rewriting it to `this[key]`
-                        // re-selects an override on the derived class (and for
-                        // `super[Symbol.iterator]()` recurses forever).
-                        if let Some(home) = super::expr_misc::class_super_home(ctx) {
-                            return Ok(Expr::ObjectSuperMethodCall {
-                                byte_offset: crate::lower::call_token(call),
-                                home: Box::new(home),
-                                key: Box::new(lower_expr(ctx, computed.expr.as_ref())?),
-                                receiver: Box::new(Expr::This),
-                                args,
-                            });
-                        }
-                    }
-                }
+            if let ast::Expr::Member(member) = native_module::unwrap_ts_wrappers(expr)
+                && let Some(callee) = written_node_member_callee(ctx, member)?
+            {
+                return Ok(patched_builtin_call::plain_call(
+                    call,
+                    Box::new(callee),
+                    args,
+                ));
             }
 
             // #7720: a spread argument (`path.join(...parts)`) makes every
@@ -679,26 +796,14 @@ fn lower_call_inner(
                         callee_text: None,
                     });
                 }
-                if native_module::namespace_call_needs_esm_binding(ctx, expr)
-                    || native_module::node_namespace_call_patched(ctx, expr)
-                {
-                    return Ok(Expr::Call {
-                        callee: Box::new(lower_expr(ctx, expr)?),
-                        args,
-                        type_args: Vec::new(),
-                        byte_offset: crate::lower::call_token(call),
-                        byte_end: 0,
-                        callee_text: None,
-                    });
-                }
                 // Nested 3-level Member dispatch: process.hrtime.bigint(),
                 // crypto.subtle.<method>(), util.types.<method>(), and
                 // path.posix/win32.<method>().
-                args = match try_process_hrtime_bigint(expr, args) {
+                args = match try_process_hrtime_bigint(ctx, expr, args) {
                     Ok(e) => return Ok(e),
                     Err(a) => a,
                 };
-                args = match try_process_memory_usage_rss(expr, args) {
+                args = match try_process_memory_usage_rss(ctx, expr, args) {
                     Ok(e) => return Ok(e),
                     Err(a) => a,
                 };
@@ -830,68 +935,71 @@ fn lower_call_inner(
 
             // Fill in default arguments if callee is a known function
             let mut args = args;
-            if let Expr::FuncRef(func_id) = &callee_expr {
-                if let Some((defaults, _param_ids, rest_idx, has_synth_args)) =
-                    ctx.lookup_func_defaults(*func_id)
-                {
-                    // Refs #653 followup to v0.5.789's #645 fix: stop the
-                    // default-fill loop BEFORE the rest param's slot. Pushing
-                    // `Expr::Undefined` for a rest param turns
-                    // `function f(name, ...args)` called as `f('a')` into
-                    // `f('a', undefined)`, which the runtime then spreads into
-                    // `args[0] = undefined`. Real semantics: trailing positional
-                    // args get bundled into the rest array at runtime; missing
-                    // ones produce an empty array, NOT a single-undefined array.
+            if let Expr::FuncRef(func_id) = &callee_expr
+                && let Some(FuncDefaults {
+                    defaults,
+                    rest_idx,
+                    has_synthetic_arguments,
+                    ..
+                }) = ctx.lookup_func_defaults(*func_id)
+            {
+                // Refs #653 followup to v0.5.789's #645 fix: stop the
+                // default-fill loop BEFORE the rest param's slot. Pushing
+                // `Expr::Undefined` for a rest param turns
+                // `function f(name, ...args)` called as `f('a')` into
+                // `f('a', undefined)`, which the runtime then spreads into
+                // `args[0] = undefined`. Real semantics: trailing positional
+                // args get bundled into the rest array at runtime; missing
+                // ones produce an empty array, NOT a single-undefined array.
+                //
+                // Issue #1069: synthetic-`arguments` rest param. For
+                // `function f(a, b) { arguments }`, the HIR appends a
+                // hidden `arguments`-named rest param so the body can
+                // reference it. The codegen call-site synth-args path
+                // (`crates/perry-codegen/src/lower_call.rs:974`) uses
+                // `args.len()` to size the runtime `arguments` array
+                // AND pads missing fixed-param slots with `undefined`
+                // itself, so the body's `if (param === undefined) {
+                // param = default; }` prefix applies user defaults
+                // there. If we let the loop below push Undefined into
+                // the fixed-param slots, `args.len()` inflates to the
+                // declared fixed-param count and `arguments.length`
+                // reads as the declared count regardless of the
+                // caller's actual arg count — `f()` reports
+                // `arguments.length === 2` instead of `0`. Skip the
+                // fill loop entirely for synth-args callees.
+                if *has_synthetic_arguments {
+                    // Skip the default-fill loop. Codegen handles the
+                    // fixed-param padding and the body's default-fill
+                    // statements substitute user defaults.
+                } else {
+                    let num_provided = args.len();
+                    let fill_end = match *rest_idx {
+                        Some(i) => i,
+                        None => defaults.len(),
+                    };
+                    // Fill missing fixed-parameter slots with `undefined`.
+                    // The callee body already starts with default-param
+                    // checks, so default expressions must execute there,
+                    // in parameter order and inside the function's abrupt
+                    // completion boundary. This matters for async
+                    // functions: `async function f(x = throws()) {}` must
+                    // return a rejected Promise, not throw while building
+                    // the call arguments.
                     //
-                    // Issue #1069: synthetic-`arguments` rest param. For
-                    // `function f(a, b) { arguments }`, the HIR appends a
-                    // hidden `arguments`-named rest param so the body can
-                    // reference it. The codegen call-site synth-args path
-                    // (`crates/perry-codegen/src/lower_call.rs:974`) uses
-                    // `args.len()` to size the runtime `arguments` array
-                    // AND pads missing fixed-param slots with `undefined`
-                    // itself, so the body's `if (param === undefined) {
-                    // param = default; }` prefix applies user defaults
-                    // there. If we let the loop below push Undefined into
-                    // the fixed-param slots, `args.len()` inflates to the
-                    // declared fixed-param count and `arguments.length`
-                    // reads as the declared count regardless of the
-                    // caller's actual arg count — `f()` reports
-                    // `arguments.length === 2` instead of `0`. Skip the
-                    // fill loop entirely for synth-args callees.
-                    if has_synth_args {
-                        // Skip the default-fill loop. Codegen handles the
-                        // fixed-param padding and the body's default-fill
-                        // statements substitute user defaults.
-                    } else {
-                        let num_provided = args.len();
-                        let fill_end = match rest_idx {
-                            Some(i) => i,
-                            None => defaults.len(),
-                        };
-                        // Fill missing fixed-parameter slots with `undefined`.
-                        // The callee body already starts with default-param
-                        // checks, so default expressions must execute there,
-                        // in parameter order and inside the function's abrupt
-                        // completion boundary. This matters for async
-                        // functions: `async function f(x = throws()) {}` must
-                        // return a rejected Promise, not throw while building
-                        // the call arguments.
-                        //
-                        // Refs #645 deeper followup / #488 drizzle-sqlite: push
-                        // something for EVERY slot from num_provided..defaults.len(),
-                        // even when defaults[i] is None — otherwise a later Some
-                        // default lands at the wrong positional slot. Drizzle's
-                        // tableBase(name, columns, extraConfig, schema?,
-                        // baseName=name) is the load-bearing repro: 3-arg
-                        // call, slot 3 (schema) has None default and slot 4
-                        // (baseName) has Some(name). If slot 3 is skipped,
-                        // baseName receives the wrong positional value.
-                        for _ in num_provided..fill_end {
-                            args.push(Expr::Undefined);
-                        }
-                    } // end of !has_synth_args branch
-                }
+                    // Refs #645 deeper followup / #488 drizzle-sqlite: push
+                    // something for EVERY slot from num_provided..defaults.len(),
+                    // even when defaults[i] is None — otherwise a later Some
+                    // default lands at the wrong positional slot. Drizzle's
+                    // tableBase(name, columns, extraConfig, schema?,
+                    // baseName=name) is the load-bearing repro: 3-arg
+                    // call, slot 3 (schema) has None default and slot 4
+                    // (baseName) has Some(name). If slot 3 is skipped,
+                    // baseName receives the wrong positional value.
+                    for _ in num_provided..fill_end {
+                        args.push(Expr::Undefined);
+                    }
+                } // end of !has_synthetic_arguments branch
             }
 
             let callee = Box::new(callee_expr);

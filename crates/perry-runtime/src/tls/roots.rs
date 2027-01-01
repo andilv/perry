@@ -116,11 +116,7 @@ fn load_first_existing_bundle() -> Vec<String> {
 fn load_pem_file(path: &Path) -> Option<Vec<String>> {
     let contents = std::fs::read_to_string(path).ok()?;
     let certs = split_pem_certificates(&contents);
-    if certs.is_empty() {
-        None
-    } else {
-        Some(certs)
-    }
+    if certs.is_empty() { None } else { Some(certs) }
 }
 
 fn multi_cert_or_fallback(certs: Vec<String>) -> Vec<String> {
@@ -176,7 +172,7 @@ mod tests {
     /// root as X.509 DER, which is the only claim the fallback makes.
     #[test]
     fn every_fallback_root_parses_as_x509_der() {
-        use perry_base64::Engine;
+        use perry_codec::base64::Engine;
         use x509_cert::der::Decode;
         for (i, cert) in FALLBACK_ROOT_CERTS.iter().enumerate() {
             let body: String = cert
@@ -184,7 +180,7 @@ mod tests {
                 .filter(|line| !line.starts_with("-----"))
                 .collect::<Vec<_>>()
                 .join("");
-            let der = perry_base64::engine::general_purpose::STANDARD
+            let der = perry_codec::base64::engine::general_purpose::STANDARD
                 .decode(body.as_bytes())
                 .unwrap_or_else(|e| panic!("fallback root {i} is not base64: {e}"));
             x509_cert::Certificate::from_der(&der)

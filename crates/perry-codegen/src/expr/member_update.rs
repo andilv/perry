@@ -36,6 +36,7 @@
 //! `expr/issue7628_rooting_tests.rs` carries the measurement and the sabotage
 //! arms.
 
+use crate::expr::typed_array_update::UpdateForm;
 use anyhow::Result;
 use perry_hir::{BinaryOp, Expr};
 
@@ -43,7 +44,7 @@ use crate::nanbox::POINTER_MASK_I64;
 use crate::rooting::{self, Repr};
 use crate::types::{DOUBLE, I32, I64};
 
-use super::{emit_root_nanbox_store_on_block, lower_expr, FnCtx};
+use super::{FnCtx, emit_root_nanbox_store_on_block, lower_expr};
 
 pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
     super::proto_key_guard::guarded(ctx, expr, |ctx| lower_unguarded(ctx, expr))
@@ -86,7 +87,17 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 let key = (class_name.clone(), property.clone());
                 if let Some(global_name) = ctx.static_field_globals.get(&key).cloned() {
                     let global_ref = format!("@{global_name}");
+                    // A detached alias takes the generic [[Get]] and [[Set]]: the
+                    // property is an accessor, read-only or deleted.
+                    let class_id = ctx.class_ids.get(class_name).copied();
+                    let detachable = class_id.filter(|_| !property.starts_with('#'));
                     let old = ctx.block().load(DOUBLE, &global_ref);
+                    let old = match detachable {
+                        Some(id) => super::static_field_meta::emit_detached_static_get(
+                            ctx, id, property, &old,
+                        ),
+                        None => old,
+                    };
                     let old_num = ctx.block().call(DOUBLE, "js_to_numeric", &[(DOUBLE, &old)]);
 
                     // A postfix BigInt result remains live across the
@@ -125,9 +136,18 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                         "js_numeric_step",
                         &[(DOUBLE, &old_num), (I32, step_arg)],
                     );
+                    let detached = detachable.map(|id| {
+                        super::static_field_meta::emit_detached_static_put(
+                            ctx,
+                            id,
+                            property,
+                            &global_name,
+                            &new,
+                        )
+                    });
                     emit_root_nanbox_store_on_block(ctx.block(), &new, &global_ref);
 
-                    if let Some(&class_id) = ctx.class_ids.get(class_name) {
+                    if let Some(class_id) = class_id {
                         let field_idx = ctx.strings.intern(property);
                         let field = ctx.strings.entry(field_idx);
                         let bytes_ref = format!("@{}", field.bytes_global);
@@ -148,6 +168,17 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                         );
                     }
 
+                    let mut stored = ctx.block().load(DOUBLE, &global_ref);
+                    if let Some((join, kept, detached_end)) = detached {
+                        let join_label = ctx.block_label(join);
+                        let attached_end = ctx.current_block_label();
+                        ctx.block().br(&join_label);
+                        ctx.current_block = join;
+                        stored = ctx
+                            .block()
+                            .phi(DOUBLE, &[(&kept, &detached_end), (&stored, &attached_end)]);
+                    }
+
                     return Ok(if let Some((slot, is_bigint)) = postfix_result {
                         let rooted_result = ctx.block().load(DOUBLE, &slot);
                         ctx.block().select(
@@ -158,32 +189,30 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                             &old_num,
                         )
                     } else {
-                        ctx.block().load(DOUBLE, &global_ref)
+                        stored
                     });
                 }
             }
             // Scalar replacement: the update happens on the field's alloca,
             // with no heap traffic.
-            if let Expr::LocalGet(id) = object.as_ref() {
-                if let Some(slot) = ctx
+            if let Expr::LocalGet(id) = object.as_ref()
+                && let Some(slot) = ctx
                     .scalar_replaced
                     .get(id)
                     .and_then(|fs| fs.get(property.as_str()))
                     .cloned()
-                {
-                    return Ok(update_scalar_slot(ctx, &slot, op, *prefix));
-                }
+            {
+                return Ok(update_scalar_slot(ctx, &slot, op, *prefix));
             }
-            if let Expr::This = object.as_ref() {
-                if let Some(slot) = ctx
+            if let Expr::This = object.as_ref()
+                && let Some(slot) = ctx
                     .scalar_ctor_target
                     .last()
                     .and_then(|tid| ctx.scalar_replaced.get(tid))
                     .and_then(|fs| fs.get(property.as_str()))
                     .cloned()
-                {
-                    return Ok(update_scalar_slot(ctx, &slot, op, *prefix));
-                }
+            {
+                return Ok(update_scalar_slot(ctx, &slot, op, *prefix));
             }
             // Representation-selection Phase 3b: `o.f++` on a shape-proven
             // Ptr<Shape> local whose field is numeric-proven — bare
@@ -218,31 +247,31 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             {
                 let fact = ctx.ptr_shape_store_fact(object.as_ref()).cloned();
                 {
-                    if let Some(fact) = fact {
-                        if fact.numeric_fields.contains(property.as_str()) {
-                            if let Some(field_index) =
-                                crate::type_analysis::class_field_global_index(
-                                    ctx,
-                                    &fact.class_name,
-                                    property,
-                                )
-                            {
-                                ctx.note_ptr_shape_consumed(object.as_ref(), "ptr_shape_update");
-                                return emit_numeric_slot_update(
-                                    ctx,
-                                    object,
-                                    property,
-                                    field_index,
-                                    *op,
-                                    *prefix,
-                                    None,
-                                );
-                            }
-                        }
+                    if let Some(fact) = fact
+                        && fact.numeric_fields.contains(property.as_str())
+                        && let Some(field_index) = crate::type_analysis::class_field_global_index(
+                            ctx,
+                            &fact.class_name,
+                            property,
+                        )
+                    {
+                        ctx.note_ptr_shape_consumed(object.as_ref(), "ptr_shape_update");
+                        return emit_numeric_slot_update(
+                            ctx,
+                            object,
+                            property,
+                            field_index,
+                            *op,
+                            *prefix,
+                            None,
+                        );
                     }
                 }
             }
             if let Some(v) = class_field_update(ctx, object, property, *op, *prefix, *strict)? {
+                return Ok(v);
+            }
+            if let Some(v) = private_field_update(ctx, object, property, *op, *prefix, *strict)? {
                 return Ok(v);
             }
             // #7628's scope note: the same read-modify-write skeleton as
@@ -270,7 +299,9 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     ctx,
                     &[(receiver.as_str(), None)],
                     |ctx, reads| {
-                        update_by_get_and_set(ctx, &reads[0], property, *op, *prefix, *strict)
+                        update_by_get_and_set(
+                            ctx, &reads[0], &reads[0], property, *op, *prefix, *strict,
+                        )
                     },
                 );
             }
@@ -433,10 +464,12 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 ctx,
                 object,
                 index,
-                *op,
-                *prefix,
-                *strict,
-                result_may_be_heap,
+                UpdateForm {
+                    op: *op,
+                    prefix: *prefix,
+                    strict: *strict,
+                    result_may_be_heap,
+                },
                 *element_offset,
             )? {
                 return Ok(result);
@@ -531,7 +564,12 @@ fn lower_unguarded(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 let (obj_box, idx_box) = (group.reread(ctx, obj)?, group.reread(ctx, idx)?);
                 let new_arg = group.reread_emitted(ctx, new_root);
                 super::proxy_reflect::lower_put_value_dyn_ic_inline(
-                    ctx, &obj_box, &idx_box, &new_arg, strict_i32,
+                    ctx,
+                    &obj_box,
+                    &idx_box,
+                    &new_arg,
+                    strict_i32,
+                    perry_hir::builtin_write_flag::is_named_key(index),
                 )?;
                 Ok(if *prefix {
                     group.reread_emitted(ctx, new_root)
@@ -671,18 +709,7 @@ fn class_field_update(
     if property.starts_with('#') {
         return Ok(None);
     }
-    let receiver_ok = match object {
-        Expr::This => !ctx.is_static_class_this(object) && !ctx.this_stack.is_empty(),
-        Expr::LocalGet(id) => {
-            ctx.locals.contains_key(id)
-                && !ctx.boxed_vars.contains(id)
-                && !ctx.closure_captures.contains_key(id)
-                && !ctx.module_globals.contains_key(id)
-                && !ctx.scalar_replaced.contains_key(id)
-        }
-        _ => false,
-    };
-    if !receiver_ok {
+    if !receiver_reads_one_value(ctx, object) {
         return Ok(None);
     }
     let Some(class_name) = crate::type_analysis::receiver_class_name(ctx, object) else {
@@ -704,19 +731,85 @@ fn class_field_update(
     if super::private_field_site::private_field_site(ctx, object, property, 1).is_some() {
         return Ok(None);
     }
-    update_by_get_and_set(ctx, object, property, op, prefix, strict).map(Some)
+    update_by_get_and_set(ctx, object, object, property, op, prefix, strict).map(Some)
+}
+
+/// `this`, or a local nothing can rebind between an update's read and store.
+fn receiver_reads_one_value(ctx: &FnCtx<'_>, object: &Expr) -> bool {
+    match object {
+        Expr::This => !ctx.is_static_class_this(object) && !ctx.this_stack.is_empty(),
+        Expr::LocalGet(id) => {
+            ctx.locals.contains_key(id)
+                && !ctx.boxed_vars.contains(id)
+                && !ctx.closure_captures.contains_key(id)
+                && !ctx.module_globals.contains_key(id)
+                && !ctx.scalar_replaced.contains_key(id)
+        }
+        _ => false,
+    }
+}
+
+/// `recv.#f++` of an instance private field: the site lowerings of
+/// `recv.#f` and `recv.#f = v`, each with its own brand check. The update's
+/// object is the write guard around the read guard.
+fn private_field_update(
+    ctx: &mut FnCtx<'_>,
+    object: &Expr,
+    property: &str,
+    op: BinaryOp,
+    prefix: bool,
+    strict: bool,
+) -> Result<Option<String>> {
+    let Expr::PrivateGuard {
+        kind: 0,
+        op: 1,
+        object: read,
+        ..
+    } = object
+    else {
+        return Ok(None);
+    };
+    let Expr::PrivateGuard {
+        kind: 0,
+        op: 0,
+        object: receiver,
+        ..
+    } = read.as_ref()
+    else {
+        return Ok(None);
+    };
+    let update = |ctx: &mut FnCtx<'_>, receiver: &Expr| {
+        let on = |guard: &Expr| {
+            let mut guard = guard.clone();
+            if let Expr::PrivateGuard { object, .. } = &mut guard {
+                **object = receiver.clone();
+            }
+            guard
+        };
+        update_by_get_and_set(ctx, &on(read), &on(object), property, op, prefix, strict)
+    };
+    if receiver_reads_one_value(ctx, receiver) {
+        return update(ctx, receiver).map(Some);
+    }
+    let value = lower_expr(ctx, receiver)?;
+    crate::rooting::with_scoped_values(ctx, &[(value.as_str(), None)], |ctx, reads| {
+        update(ctx, &reads[0])
+    })
+    .map(Some)
 }
 
 /// `o.f++` / `--o.f` as `[[Get]]`, `ToNumeric`, step, `[[Set]]`, in that
 /// order and once each, through the ordinary `PropertyGet`/`PropertySet`
-/// lowerings of `receiver`, with the step inline for a plain double and the
+/// lowerings of the receiver, with the step inline for a plain double and the
 /// runtime `js_to_numeric`/`js_numeric_step` pair on a cold arm for anything
 /// else (an INT32 box, a string, a BigInt, an object with `valueOf`).
-/// `receiver` is read twice, so it must denote one value across a `valueOf`:
+/// `object` and `stored_to` name one receiver (a private field's guards
+/// differ). It is read twice, so it must denote one value across a `valueOf`:
 /// `this`, a local nothing can rebind, or a scoped temp.
 fn update_by_get_and_set(
     ctx: &mut FnCtx<'_>,
     object: &Expr,
+    stored_to: &Expr,
     property: &str,
     op: BinaryOp,
     prefix: bool,
@@ -803,7 +896,7 @@ fn update_by_get_and_set(
     }
     let out = crate::rooting::with_scoped_values(ctx, &values, |ctx, reads| {
         let store = Expr::property_set_unsited(
-            Box::new(object.clone()),
+            Box::new(stored_to.clone()),
             property.to_string(),
             Box::new(reads[0].clone()),
         );
@@ -854,9 +947,5 @@ fn update_scalar_slot(ctx: &mut FnCtx<'_>, slot: &str, op: &BinaryOp, prefix: bo
         .block()
         .phi(DOUBLE, &[(&fast_new, &fast_end), (&slow_new, &slow_end)]);
     ctx.block().store(DOUBLE, &new, slot);
-    if prefix {
-        new
-    } else {
-        old_num
-    }
+    if prefix { new } else { old_num }
 }

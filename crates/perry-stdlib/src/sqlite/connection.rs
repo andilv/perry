@@ -1,6 +1,6 @@
 use super::*;
-use crate::common::{get_handle, Handle};
-use rusqlite::{limits::Limit, Connection, OpenFlags};
+use crate::common::{Handle, get_handle};
+use rusqlite::{Connection, OpenFlags, limits::Limit};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -23,8 +23,8 @@ pub(crate) fn open_node_sqlite_connection(db: &BunSqliteDbHandle) -> rusqlite::R
     })?;
 
     for (idx, value) in db.initial_limits.iter().enumerate() {
-        if let Some(value) = value {
-            if let Some(limit) = [
+        if let Some(value) = value
+            && let Some(limit) = [
                 Limit::SQLITE_LIMIT_LENGTH,
                 Limit::SQLITE_LIMIT_SQL_LENGTH,
                 Limit::SQLITE_LIMIT_COLUMN,
@@ -38,32 +38,12 @@ pub(crate) fn open_node_sqlite_connection(db: &BunSqliteDbHandle) -> rusqlite::R
                 Limit::SQLITE_LIMIT_TRIGGER_DEPTH,
             ]
             .get(idx)
-            {
-                conn.set_limit(*limit, *value)?;
-            }
+        {
+            conn.set_limit(*limit, *value)?;
         }
     }
 
     Ok(conn)
-}
-
-pub(crate) unsafe fn with_sqlite_connection<R, F>(db_handle: Handle, f: F) -> Option<R>
-where
-    F: FnOnce(&Connection) -> R,
-{
-    if let Some(db) = get_handle::<SqliteDbHandle>(db_handle) {
-        if let Ok(conn) = db.conn.lock() {
-            return Some(f(&conn));
-        }
-    }
-    if let Some(db) = get_handle::<BunSqliteDbHandle>(db_handle) {
-        if let Ok(conn) = db.conn.lock() {
-            if let Some(conn) = conn.as_ref() {
-                return Some(f(conn));
-            }
-        }
-    }
-    None
 }
 
 pub(crate) unsafe fn with_open_bun_connection<R, F>(db_handle: Handle, f: F) -> R
@@ -119,9 +99,9 @@ pub(crate) unsafe fn finalize_bun_sqlite_statement_handle(stmt_handle: Handle) {
         return;
     };
     stmt.finalized.store(true, Ordering::Relaxed);
-    if let Some(db) = get_handle::<BunSqliteDbHandle>(stmt.db_handle) {
-        if let Ok(mut statements) = db.statements.lock() {
-            statements.remove(&stmt_handle);
-        }
+    if let Some(db) = get_handle::<BunSqliteDbHandle>(stmt.db_handle)
+        && let Ok(mut statements) = db.statements.lock()
+    {
+        statements.remove(&stmt_handle);
     }
 }

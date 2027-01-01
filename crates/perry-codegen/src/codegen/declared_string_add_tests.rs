@@ -17,9 +17,9 @@
 //! through the dynamic helper would pass the first half and fail the second,
 //! and would have cost `"item_" + i` its fused single-allocation concat.
 
-use crate::{compile_module, CompileOptions};
+use crate::{CompileOptions, compile_module};
 use perry_hir::types::Type;
-use perry_hir::{BinaryOp, Expr, Function, Module, ModuleInitKind, Param, Stmt};
+use perry_hir::{BinaryOp, Expr, Function, Module, Param, Stmt};
 
 fn ir_opts() -> CompileOptions {
     CompileOptions {
@@ -40,6 +40,7 @@ fn param(id: u32, name: &str, ty: Type) -> Param {
         default: None,
         decorators: Vec::new(),
         is_rest: false,
+        optional: false,
         arguments_object: None,
     }
 }
@@ -71,57 +72,9 @@ fn probe_fn_with_body(params: Vec<Param>, body: Vec<Stmt>) -> Function {
 
 fn module_with(function: Function) -> Module {
     Module {
-        native_class_image: None,
-        native_module_facts: None,
-        browser_code_type: None,
-        native_script_completion_local: None,
-        native_function_sources: std::collections::HashMap::new(),
-        native_function_kinds: std::collections::HashMap::new(),
-        byte_offset: 0,
         name: "declared_string_add.ts".to_string(),
-        imports: Vec::new(),
-        requested_modules: Vec::new(),
-        locally_redeclared_imports: Vec::new(),
-        type_exports: Vec::new(),
-        type_augmentations: Vec::new(),
-        imported_globals: Vec::new(),
-        exports: Vec::new(),
-        classes: Vec::new(),
-        interfaces: Vec::new(),
-        type_aliases: Vec::new(),
-        enums: Vec::new(),
-        globals: Vec::new(),
         functions: vec![function],
-        script_global_functions: Vec::new(),
-        references_global_this: false,
-        annexb_global_undefined_names: Vec::new(),
-        init_is_strict: false,
-        init: Vec::new(),
-        classic_for_lexical_bindings: std::collections::HashSet::new(),
-        module_lexical_ids: Default::default(),
-        exported_native_instances: Vec::new(),
-        exported_func_return_native_instances: Vec::new(),
-        exported_objects: Vec::new(),
-        exported_functions: Vec::new(),
-        widgets: Vec::new(),
-        tools: Vec::new(),
-        uses_fetch: false,
-        uses_webassembly: false,
-        extern_funcs: Vec::new(),
-        init_was_unrolled: false,
-        has_top_level_await: false,
-        async_init_function: None,
-        init_kind: ModuleInitKind::Eager,
-        async_step_closures: std::collections::HashSet::new(),
-        closure_display_names: std::collections::HashMap::new(),
-        class_display_names: std::collections::HashMap::new(),
-        non_constructor_funcs: Default::default(),
-        closure_source_text: std::collections::HashMap::new(),
-        class_source_text: std::collections::HashMap::new(),
-        async_generator_funcs: std::collections::HashSet::new(),
-        local_source_spans: std::collections::HashMap::new(),
-        gen_param_prologue_len: std::collections::HashMap::new(),
-        class_family_syntax: None,
+        ..Module::new("")
     }
 }
 
@@ -414,6 +367,57 @@ fn a_self_append_chain_fuses_the_accumulator_and_suffix() {
 }
 
 #[test]
+fn a_self_append_chain_converts_each_operand_before_the_next() {
+    // `s = s + "[" + a + b`: `s` and then `a` get ToPrimitive and their Symbol
+    // check before `b` is lowered, and a literal gets neither.
+    let value = add(
+        add(
+            add(Expr::LocalGet(1), Expr::String("[".to_string())),
+            Expr::LocalGet(2),
+        ),
+        Expr::StringCoerce(Box::new(Expr::LocalGet(3))),
+    );
+    let module = module_with(probe_fn_with_body(
+        vec![
+            str_param(),
+            param(2, "a", Type::Any),
+            param(3, "b", Type::Any),
+        ],
+        vec![
+            Stmt::While {
+                condition: Expr::Bool(false),
+                body: vec![Stmt::Expr(Expr::LocalSet(1, Box::new(value)))],
+            },
+            Stmt::Return(Some(Expr::LocalGet(1)), 0),
+        ],
+    ));
+    let ir = function_ir(module);
+    let mut order: Vec<(usize, &str)> = [
+        "@js_to_primitive_default_for_add(",
+        "@js_add_throw_if_symbol(",
+        "@js_string_coerce_box(",
+        "@js_string_append_chain(",
+    ]
+    .into_iter()
+    .flat_map(|callee| ir.match_indices(callee))
+    .collect();
+    order.sort_unstable();
+    let order: Vec<&str> = order.into_iter().map(|(_, callee)| callee).collect();
+    assert_eq!(
+        order,
+        [
+            "@js_to_primitive_default_for_add(",
+            "@js_add_throw_if_symbol(",
+            "@js_to_primitive_default_for_add(",
+            "@js_add_throw_if_symbol(",
+            "@js_string_coerce_box(",
+            "@js_string_append_chain(",
+        ],
+        "{ir}"
+    );
+}
+
+#[test]
 fn string_concat_method_fuses_four_arguments_into_one_chain_call() {
     let ir = ir(
         Vec::new(),
@@ -646,28 +650,53 @@ fn a_boxed_capture_self_append_uses_the_amortized_path() {
         "the captured owner must be dereferenced and written through its box:\n{ir}"
     );
 
-    let mut decoded_cells = 0;
-    for line in ir.lines() {
-        let Some((capture, _)) = line
-            .trim()
-            .split_once(" = call i64 @js_closure_get_capture_bits(")
+    // Every access of the cell reads the capture slot of the closure again, by
+    // the accessor or by the one load the accessor does, and untags its word.
+    let body = ir
+        .split_once("@perry_closure_declared_string_add_ts__2(i64 %this_closure")
+        .and_then(|(_, rest)| rest.split_once("\n}"))
+        .map(|(body, _)| body)
+        .expect("the closure body is defined");
+    let definition = |register: &str| {
+        body.lines()
+            .find_map(|line| {
+                line.trim()
+                    .split_once(" = ")
+                    .filter(|(name, _)| *name == register)
+            })
+            .map(|(_, value)| value)
+            .unwrap_or_else(|| panic!("no definition of {register}:\n{ir}"))
+    };
+    let untag = format!(", {}", crate::nanbox::POINTER_MASK_I64);
+    let mut cells = std::collections::HashSet::new();
+    for line in body.lines() {
+        let Some((_, operands)) = line
+            .split_once("@js_box_get_bits(i64 ")
+            .or_else(|| line.split_once("@js_box_set_bits(i64 "))
         else {
             continue;
         };
-        let unwrap = format!(" = and i64 {capture}, {}", crate::nanbox::POINTER_MASK_I64);
-        let cell = ir
-            .lines()
-            .find_map(|line| line.trim().split_once(&unwrap).map(|(cell, _)| cell))
+        let cell = operands.split([',', ')']).next().unwrap();
+        let word = definition(cell)
+            .strip_prefix("and i64 ")
+            .and_then(|value| value.strip_suffix(untag.as_str()))
             .expect("a boxed capture must decode its tagged cell before raw access");
+        let read = definition(word);
         assert!(
-            ir.contains(&format!("@js_box_get_bits(i64 {cell})"))
-                || ir.contains(&format!("@js_box_set_bits(i64 {cell},")),
-            "the decoded capture cell must feed the raw box accessor:\n{ir}"
+            read.starts_with("call i64 @js_closure_get_capture_bits(")
+                || read.strip_prefix("load i64, ptr ").is_some_and(|slot| {
+                    definition(slot)
+                        .strip_prefix("inttoptr i64 ")
+                        .and_then(|value| value.strip_suffix(" to ptr"))
+                        .is_some_and(|address| definition(address).starts_with("add i64 "))
+                }),
+            "the cell must come from the capture slot, not {read}:\n{ir}"
         );
-        decoded_cells += 1;
+        assert!(cells.insert(cell), "{cell} is used by two accesses:\n{ir}");
     }
-    assert!(
-        decoded_cells >= 3,
+    assert_eq!(
+        cells.len(),
+        3,
         "append load, store, and return must each reload the captured owner:\n{ir}"
     );
 }
@@ -791,16 +820,16 @@ fn blocks_named(ir: &str, prefix: &str) -> Vec<String> {
     let mut blocks = Vec::new();
     let mut current: Option<Vec<&str>> = None;
     for line in ir.lines() {
-        if let Some(label) = line.strip_suffix(':') {
-            if !label.starts_with(char::is_whitespace) {
-                if let Some(done) = current.take() {
-                    blocks.push(done.join("\n"));
-                }
-                if label.starts_with(prefix) {
-                    current = Some(Vec::new());
-                }
-                continue;
+        if let Some(label) = line.strip_suffix(':')
+            && !label.starts_with(char::is_whitespace)
+        {
+            if let Some(done) = current.take() {
+                blocks.push(done.join("\n"));
             }
+            if label.starts_with(prefix) {
+                current = Some(Vec::new());
+            }
+            continue;
         }
         if let Some(body) = current.as_mut() {
             body.push(line);
@@ -915,12 +944,11 @@ fn the_symbol_and_conversion_calls_are_never_on_the_straight_line() {
     let ir = literal_chain(Expr::LocalGet(1), vec![param(1, "n", Type::Any)]);
     let mut in_call_block = false;
     for line in ir.lines() {
-        if let Some(label) = line.strip_suffix(':') {
-            if !label.starts_with(char::is_whitespace) {
-                in_call_block =
-                    label.starts_with("cat.prim.call") || label.starts_with("cat.sym.call");
-                continue;
-            }
+        if let Some(label) = line.strip_suffix(':')
+            && !label.starts_with(char::is_whitespace)
+        {
+            in_call_block = label.starts_with("cat.prim.call") || label.starts_with("cat.sym.call");
+            continue;
         }
         if line.contains("@js_add_throw_if_symbol(")
             || line.contains("@js_to_primitive_default_for_add(")

@@ -3,7 +3,7 @@
 //! inference, and the class-static symbol registry.
 
 use super::*;
-use crate::string::{js_string_from_bytes, StringHeader};
+use crate::string::{StringHeader, js_string_from_bytes};
 
 /// Look up the cached pointer for the registered `util.inspect.custom` symbol
 /// (description `"nodejs.util.inspect.custom"`). Returns 0 if the symbol has
@@ -12,13 +12,52 @@ use crate::string::{js_string_from_bytes, StringHeader};
 /// Used by the inspect formatter to detect the hook without iterating every
 /// symbol entry. Refs #1201.
 pub(crate) fn inspect_custom_symbol_ptr() -> usize {
+    /// The registry's symbol once found: it is never freed, moved or replaced.
+    static FOUND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let found = FOUND.load(Ordering::Acquire);
+    if found != 0 {
+        return found;
+    }
     let guard = SYMBOL_REGISTRY.lock().unwrap();
-    if let Some(map) = guard.as_ref() {
-        if let Some(&ptr) = map.get("nodejs.util.inspect.custom") {
-            return ptr;
-        }
+    if let Some(map) = guard.as_ref()
+        && let Some(&ptr) = map.get("nodejs.util.inspect.custom")
+    {
+        FOUND.store(ptr, Ordering::Release);
+        return ptr;
     }
     0
+}
+
+/// Is `obj` a plain record (no class; an object literal's anonymous one does
+/// not count), on the default prototype or on none, that has no own
+/// `[util.inspect.custom]` (`sym`)? Then [`js_object_get_symbol_property`]
+/// answers `undefined` for it: it reads the own keys and a recorded prototype,
+/// and this object has none. The runtime itself puts the symbol on
+/// `URLSearchParams.prototype`, so its existence alone says nothing about a
+/// program's objects (#18821). `false` proves nothing. Runs no code and
+/// allocates nothing.
+pub(crate) unsafe fn plain_object_lacks_inspect_custom(obj: f64, sym: f64) -> bool {
+    // A host can answer a symbol read of any object.
+    if cfg!(feature = "native-host-objects") {
+        return false;
+    }
+    let bits = obj.to_bits();
+    let Some(header) = crate::value::addr_class::pointer_value_header(bits) else {
+        return false;
+    };
+    if !crate::gc_type_is_object!(header.obj_type)
+        || header.gc_flags & crate::gc::GC_FLAG_FORWARDED != 0
+    {
+        return false;
+    }
+    let object = (bits & POINTER_MASK) as *const crate::object::ObjectHeader;
+    crate::object::shapes::object_is_plain_record(object)
+        && matches!(
+            crate::object::shapes::object_prototype_word(object),
+            0 | crate::value::TAG_NULL
+        )
+        && !crate::object::is_class_object_ptr(object as *const u8)
+        && own_symbol_slot(obj, sym).is_none()
 }
 
 pub(crate) fn clone_symbol_entries_for_obj_ptr(src_obj_ptr: usize) -> Vec<(usize, u64)> {
@@ -150,11 +189,7 @@ pub(crate) unsafe fn reflect_symbol_getter_closure_bits(obj_f64: f64, sym_f64: f
         return None;
     }
     let acc = accessors::symbol_accessor_property_by_key(obj_key, sym_key)?;
-    if acc.get != 0 {
-        Some(acc.get)
-    } else {
-        Some(0)
-    }
+    if acc.get != 0 { Some(acc.get) } else { Some(0) }
 }
 
 pub(crate) unsafe fn js_object_has_own_symbol_property(obj_f64: f64, sym_f64: f64) -> bool {
@@ -169,10 +204,10 @@ pub(crate) unsafe fn js_object_has_own_symbol_property(obj_f64: f64, sym_f64: f6
     }
     match crate::object::shaped_symbols::owner(obj_key) {
         Some(crate::object::descriptor_state::KeyTarget::Object(object)) => {
-            return crate::object::shaped_symbols::position(object, sym_key).is_some()
+            return crate::object::shaped_symbols::position(object, sym_key).is_some();
         }
         Some(crate::object::descriptor_state::KeyTarget::Function(p)) => {
-            return crate::closure::props::fn_sym_has(p, sym_key)
+            return crate::closure::props::fn_sym_has(p, sym_key);
         }
         None => {}
     }
@@ -287,7 +322,38 @@ fn next_request_meta_sym_key() -> usize {
     sym_key
 }
 
-unsafe fn set_symbol_property(obj_f64: f64, sym_f64: f64, value_f64: f64) -> f64 {
+/// Who writes: the runtime installing a member, which ignores what the
+/// receiver inherits, or a program's `[[Set]]`.
+#[derive(Clone, Copy, PartialEq)]
+enum Store {
+    Install,
+    Set { strict: bool },
+}
+
+/// A refused store: a TypeError in strict code, nothing elsewhere.
+unsafe fn refuse(store: Store, obj_f64: f64, sym_f64: f64, value_f64: f64) -> f64 {
+    if store == (Store::Set { strict: true }) {
+        crate::error::throw_refused_write(obj_f64, sym_f64);
+    }
+    value_f64
+}
+
+/// `proto` is a builtin prototype that the program has not written, and `sym`
+/// is none of the well-known symbols, the only ones its chain carries.
+unsafe fn holds_only_well_known_symbols(proto: f64, sym: f64) -> bool {
+    use crate::object::builtin_proto::{BuiltinProto, pristine};
+    let symbol = sym_key_from_f64(sym) as *const SymbolHeader;
+    let proto = crate::value::js_nanbox_get_pointer(proto) as *const crate::ObjectHeader;
+    (*symbol).registered & perry_abi::SYMBOL_WELL_KNOWN == 0
+        && (proto as usize == crate::array::array_prototype_addr_if_resolved()
+            && pristine(BuiltinProto::Array)
+            || BuiltinProto::REALM.iter().any(|&(family, _)| {
+                std::ptr::eq(crate::agent_ptrs::intrinsic_proto(family as usize), proto)
+                    && pristine(family)
+            }))
+}
+
+unsafe fn set_symbol_property(obj_f64: f64, sym_f64: f64, value_f64: f64, store: Store) -> f64 {
     // DEC 243(3): on an ordinary receiver a symbol store is the probe store,
     // as a string key's is: an own plain entry in place, an absent key by the
     // canonical key-add transition. Everything else takes the [[Set]] below.
@@ -301,6 +367,9 @@ unsafe fn set_symbol_property(obj_f64: f64, sym_f64: f64, value_f64: f64) -> f64
         return value_f64;
     }
     if let Some(acc) = accessors::symbol_accessor_property(obj_f64, sym_f64) {
+        if acc.set == 0 {
+            return refuse(store, obj_f64, sym_f64, value_f64);
+        }
         // #10481: the setter runs with the object written to as `this`.
         return accessors::invoke_symbol_accessor_setter(acc.set, obj_f64, value_f64);
     }
@@ -339,12 +408,10 @@ unsafe fn set_symbol_property(obj_f64: f64, sym_f64: f64, value_f64: f64) -> f64
             && sym_key == meta_key
             && crate::value::JSValue::from_bits(obj_f64.to_bits()).is_handle()
             && value_f64.to_bits() == TAG_UNDEFINED
+            && let Some(existing) = symbol_property_root_bits(obj_key, sym_key)
+            && existing != TAG_UNDEFINED
         {
-            if let Some(existing) = symbol_property_root_bits(obj_key, sym_key) {
-                if existing != TAG_UNDEFINED {
-                    return value_f64;
-                }
-            }
+            return value_f64;
         }
     }
     // `Array.prototype[Symbol.iterator] = fn` disables the array fast path in
@@ -356,9 +423,35 @@ unsafe fn set_symbol_property(obj_f64: f64, sym_f64: f64, value_f64: f64) -> f64
     // creates a new own property, so OBJ_FLAG_NO_EXTEND (checked below) must
     // not block it. Resolve the actual prototype descriptor before the
     // extensibility gate; declaration metadata cannot supply a setter.
+    let mut operands = (obj_f64, sym_f64, value_f64);
     if !has_own_data {
         let bits = obj_f64.to_bits();
+        if store != Store::Install
+            && crate::value::addr_class::is_above_handle_band(obj_key)
+            && crate::value::JSValue::from_bits(bits).is_pointer()
         {
+            // OrdinarySet step 2: the nearest holder on the chain decides. The
+            // walk can build a prototype or run a setter, so it can collect.
+            use crate::object::property_ops;
+            let scope = crate::gc::RuntimeHandleScope::new();
+            let rooted = [obj_f64, sym_f64, value_f64].map(|v| scope.root_nanbox_f64(v));
+            let live = || rooted.each_ref().map(|h| h.get_nanbox_f64());
+            let proto = crate::object::js_object_get_prototype_of(obj_f64);
+            let [obj, sym, value] = live();
+            let decided = if crate::value::JSValue::from_bits(proto.to_bits()).is_pointer()
+                && !holds_only_well_known_symbols(proto, sym)
+            {
+                property_ops::set_interceptor(proto, sym, value, obj)
+            } else {
+                None
+            };
+            let [obj, sym, value] = live();
+            match decided {
+                Some(true) => return value,
+                Some(false) => return refuse(store, obj, sym, value),
+                None => operands = (obj, sym, value),
+            }
+        } else {
             let lookup = crate::object::class_value::class_ref_word(bits)
                 .map(crate::object::class_value::class_value)
                 .unwrap_or(obj_f64);
@@ -374,18 +467,16 @@ unsafe fn set_symbol_property(obj_f64: f64, sym_f64: f64, value_f64: f64) -> f64
                 if !ptr.is_null()
                     && crate::value::addr_class::is_above_handle_band(ptr as usize)
                     && accessors::symbol_may_have_accessor(sym_key)
-                {
-                    if let Some((_, set_bits)) =
+                    && let Some((_, set_bits)) =
                         super::get::inherited_symbol_accessor(lookup, sym_f64)
-                    {
-                        return accessors::invoke_symbol_accessor_setter(
-                            set_bits, obj_f64, value_f64,
-                        );
-                    }
+                {
+                    return accessors::invoke_symbol_accessor_setter(set_bits, obj_f64, value_f64);
                 }
             }
         }
     }
+    let (obj_f64, sym_f64, value_f64) = operands;
+    let (obj_key, sym_key) = (obj_key_from_f64(obj_f64), sym_key_from_f64(sym_f64));
     // Frozen / sealed / non-extensible receivers reject symbol-keyed writes
     // like string-keyed ones: an existing prop is non-writable when frozen
     // (or its per-symbol attrs say so), a new prop is forbidden when
@@ -396,21 +487,19 @@ unsafe fn set_symbol_property(obj_f64: f64, sym_f64: f64, value_f64: f64) -> f64
     // plus `is_valid_obj_ptr` is not enough: Web Fetch handles
     // (Request/Response/Headers) live above that floor, and
     // `Reflect.set(new Request(url), sym, v)` read an unmapped GcHeader.
-    if (obj_f64.to_bits() >> 48) == 0x7FFD {
-        if let Some(gc) = crate::value::addr_class::try_read_gc_header(obj_key) {
-            let flags = gc._reserved;
-            if has_own_data {
-                if flags & crate::gc::OBJ_FLAG_FROZEN != 0 {
-                    return value_f64;
-                }
-                if let Some(attrs) = get_symbol_property_attrs(obj_key, sym_key) {
-                    if !attrs.writable() {
-                        return value_f64;
-                    }
-                }
-            } else if flags & crate::gc::OBJ_FLAG_NO_EXTEND != 0 {
-                return value_f64;
-            }
+    if (obj_f64.to_bits() >> 48) == 0x7FFD
+        && let Some(gc) = crate::value::addr_class::try_read_gc_header(obj_key)
+    {
+        let flags = gc._reserved;
+        let refused = if has_own_data {
+            flags & crate::gc::OBJ_FLAG_FROZEN != 0
+                || get_symbol_property_attrs(obj_key, sym_key)
+                    .is_some_and(|attrs| !attrs.writable())
+        } else {
+            flags & crate::gc::OBJ_FLAG_NO_EXTEND != 0
+        };
+        if refused {
+            return refuse(store, obj_f64, sym_f64, value_f64);
         }
     }
     accessors::clear_symbol_accessor_property(obj_key, sym_key);
@@ -441,39 +530,46 @@ pub(crate) fn symbol_property_is_non_writable(obj_f64: f64, sym_f64: f64) -> boo
     }
     // Only heap receivers carry the GC integrity flag word; see
     // `set_symbol_property` for why this must reject the whole handle band.
-    if (obj_f64.to_bits() >> 48) == 0x7FFD {
-        if let Some(gc) = unsafe { crate::value::addr_class::try_read_gc_header(obj_key) } {
-            let flags = gc._reserved;
-            if flags & crate::gc::OBJ_FLAG_FROZEN != 0 {
-                return true;
-            }
+    if (obj_f64.to_bits() >> 48) == 0x7FFD
+        && let Some(gc) = unsafe { crate::value::addr_class::try_read_gc_header(obj_key) }
+    {
+        let flags = gc._reserved;
+        if flags & crate::gc::OBJ_FLAG_FROZEN != 0 {
+            return true;
         }
     }
     get_symbol_property_attrs(obj_key, sym_key).is_some_and(|attrs| !attrs.writable())
 }
 
-/// `obj[sym] = value` where `sym` is a Symbol. Stores into the side table.
-/// Returns the value (NaN-boxed) for chained assignment semantics.
+/// Installs `value` as the Symbol-keyed member `sym` of `obj`, whatever `obj`
+/// inherits under that key. A program's assignment is
+/// [`set_symbol_property_with_strictness`]. Returns the value (NaN-boxed).
+///
+/// # Safety
+/// `obj_f64`, `sym_f64` and `value_f64` must be live JavaScript values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_object_set_symbol_property(
     obj_f64: f64,
     sym_f64: f64,
     value_f64: f64,
 ) -> f64 {
-    set_symbol_property_with_strictness(obj_f64, sym_f64, value_f64, 0)
+    store_symbol_property(obj_f64, sym_f64, value_f64, Store::Install)
 }
 
-/// [`js_object_set_symbol_property`] for a computed assignment that knows its
-/// strictness (`js_dyn_index_set_strict`): a strict write refused by a
-/// getter-only accessor throws. Inlined into both entries, so the exported
-/// one keeps the single body its runtime callers inline.
-#[inline(always)]
+/// `obj[sym] = value` of a program: a store that `obj` or its prototype chain
+/// refuses throws in strict code.
 pub(crate) unsafe fn set_symbol_property_with_strictness(
     obj_f64: f64,
     sym_f64: f64,
     value_f64: f64,
     strict: i32,
 ) -> f64 {
+    let strict = strict != 0;
+    store_symbol_property(obj_f64, sym_f64, value_f64, Store::Set { strict })
+}
+
+#[inline(always)]
+unsafe fn store_symbol_property(obj_f64: f64, sym_f64: f64, value_f64: f64, store: Store) -> f64 {
     // #6160: a runtime symbol assignment onto a class constructor
     // (`(C as any)[sym] = v`) targets an INT32-tagged class ref, which has no
     // heap address — `set_symbol_property` keys the own-symbol side table by
@@ -485,25 +581,26 @@ pub(crate) unsafe fn set_symbol_property_with_strictness(
     if let Some(class_id) = crate::object::class_ref_id(obj_f64) {
         let sym_key = sym_key_from_f64(sym_f64);
         if sym_key != 0 {
-            class_ref_symbol_write(class_id, obj_f64, sym_f64, sym_key, value_f64, strict);
-            return value_f64;
+            return class_ref_symbol_write(class_id, obj_f64, sym_f64, sym_key, value_f64, store);
         }
+    }
+    if crate::process::is_process_env_ptr(obj_f64.to_bits() as usize) {
+        crate::process::refuse_env_symbol();
     }
     if let Some(owner) = crate::typedarray_props::typed_array_addr_from_value(obj_f64) {
         let scope = crate::gc::RuntimeHandleScope::new();
         let value = scope.root_nanbox_f64(value_f64);
-        if !crate::typedarray_props::set_symbol(owner, sym_f64, value_f64) && strict != 0 {
-            return crate::object::property_ops::throw_type_error(
-                "Cannot assign to symbol property",
-            );
+        let sym = scope.root_nanbox_f64(sym_f64);
+        if !crate::typedarray_props::set_symbol(owner, sym_f64, value_f64) {
+            refuse(store, obj_f64, sym.get_nanbox_f64(), value.get_nanbox_f64());
         }
         return value.get_nanbox_f64();
     }
-    set_symbol_property(obj_f64, sym_f64, value_f64)
+    set_symbol_property(obj_f64, sym_f64, value_f64, store)
 }
 
 /// A symbol-keyed write onto a class constructor (the class arm of
-/// [`set_symbol_property_with_strictness`]). A declared `static get/set [sym]`
+/// [`store_symbol_property`]). A declared `static get/set [sym]`
 /// is an own accessor property of its class function object, and an
 /// accessor's key carries the symbol's accessor bit. With the bit set and no
 /// own data member, the write is [[Set]]: the walk runs an own or inherited
@@ -519,23 +616,32 @@ unsafe fn class_ref_symbol_write(
     sym_f64: f64,
     sym_key: usize,
     value_f64: f64,
-    strict: i32,
-) {
+    store: Store,
+) -> f64 {
+    let strict = i32::from(store == Store::Set { strict: true });
     if (obj_f64.to_bits() >> 48) == 0x7FFD
-        && accessors::symbol_may_have_accessor(sym_key)
+        && (store != Store::Install || accessors::symbol_may_have_accessor(sym_key))
         && !object_symbol_data_property_exists(obj_key_from_f64(obj_f64), sym_key)
     {
-        crate::proxy::js_put_value_set(obj_f64, sym_f64, value_f64, obj_f64, strict);
-        return;
+        return crate::proxy::js_put_value_set(obj_f64, sym_f64, value_f64, obj_f64, strict);
+    }
+    let refused = if class_static_symbol_lookup(class_id, sym_f64).is_some() {
+        symbol_property_is_non_writable(crate::object::class_value::class_value(class_id), sym_f64)
+    } else {
+        crate::value::js_is_truthy(crate::object::js_object_is_extensible(obj_f64)) == 0
+    };
+    if refused {
+        return refuse(store, obj_f64, sym_f64, value_f64);
     }
     super::store_class_static_symbol_root(class_id, sym_key, value_f64.to_bits());
+    value_f64
 }
 
 /// Computed-key object literal function-name inference. Storage stays on the
 /// normal IndexSet path, but object literals get Node's `[symbol.description]`
 /// name for anonymous functions assigned under symbol keys.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_object_literal_infer_computed_function_name(
+pub(crate) unsafe extern "C" fn js_object_literal_infer_computed_function_name(
     key_f64: f64,
     value_f64: f64,
 ) -> f64 {
@@ -560,7 +666,7 @@ unsafe fn js_object_set_symbol_property_infer_name(
     sym_f64: f64,
     value_f64: f64,
 ) -> f64 {
-    let stored = set_symbol_property(obj_f64, sym_f64, value_f64);
+    let stored = set_symbol_property(obj_f64, sym_f64, value_f64, Store::Install);
     js_object_literal_infer_computed_function_name(sym_f64, value_f64);
     stored
 }
@@ -568,7 +674,11 @@ unsafe fn js_object_set_symbol_property_infer_name(
 /// Register a static Symbol-keyed field on a class. Called once per
 /// class + static computed-key field at module init.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_class_register_static_symbol(class_id: u32, sym: f64, value: f64) {
+pub(crate) unsafe extern "C" fn js_class_register_static_symbol(
+    class_id: u32,
+    sym: f64,
+    value: f64,
+) {
     let sym_key = sym_key_from_f64(sym);
     if class_id == 0 {
         return;
@@ -601,7 +711,7 @@ pub unsafe extern "C" fn js_class_register_static_symbol(class_id: u32, sym: f64
             let s = crate::string::js_string_from_bytes(msg.as_ptr(), msg.len() as u32);
             crate::exception::throw_core(crate::error::CoreError::type_error(s));
         }
-        crate::object::class_dynamic_prop_root_store(class_id, name, value);
+        crate::object::class_static_field_define(class_id, name, value);
         return;
     }
     store_class_static_symbol_root(class_id, sym_key, value.to_bits());
@@ -669,7 +779,7 @@ pub(crate) fn class_static_symbol_keys_for_class(class_id: u32) -> Vec<usize> {
 /// When `obj` is an INT32-tagged class ref, also consult
 /// the class function object's static symbol properties.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_object_has_own_symbol(obj_f64: f64, sym_f64: f64) -> bool {
+pub(crate) unsafe extern "C" fn js_object_has_own_symbol(obj_f64: f64, sym_f64: f64) -> bool {
     let bits = obj_f64.to_bits();
     if let Some(class_id) = crate::object::class_value::class_ref_word(bits) {
         return class_static_symbol_lookup(class_id, sym_f64).is_some();
@@ -697,7 +807,7 @@ pub unsafe extern "C" fn js_object_has_own_symbol(obj_f64: f64, sym_f64: f64) ->
 /// (matches `lower_object_literal`'s patching for static-key methods).
 /// Only used by HIR for computed-key method props with `captures_this=true`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_object_set_symbol_method(
+pub(crate) unsafe extern "C" fn js_object_set_symbol_method(
     obj_f64: f64,
     sym_f64: f64,
     closure_f64: f64,
@@ -785,7 +895,7 @@ unsafe fn bind_reserved_this_slot(closure_f64: f64, obj_f64: f64) {
 /// Layout assumption (identical to `js_object_set_symbol_method`): the
 /// LAST capture slot is the reserved `this` slot.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_object_set_method_by_name(
+pub(crate) unsafe extern "C" fn js_object_set_method_by_name(
     obj_f64: f64,
     key_f64: f64,
     closure_f64: f64,

@@ -6,17 +6,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { prepareRequireRuntime } from '../../../scripts/test-require-runtime.mjs';
+import { prepareRequireRuntime } from '../../../scripts/test/require_runtime.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 prepareRequireRuntime(root);
-const compiler = process.env.PERRY_BIN ?? path.join(root, 'target/debug/perry');
+const compiler = process.env.PERRY_BIN ?? path.join(root, 'target/perry-dev/perry');
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'perry-bun-text-'));
 const source = path.join(work, 'source');
 fs.cpSync(path.join(root, 'tests/integration/modules/bunfs_text_require'), source, { recursive: true });
 const manifestPath = path.join(source, 'unbun-manifest.json');
 const original = fs.readFileSync(manifestPath);
 const output = path.join(work, 'app');
-let passed = false;
 function compile(label, success = true) {
   // Give each signed executable a fresh inode while retaining identical CLI/cache inputs.
   if (fs.existsSync(output)) fs.unlinkSync(output);
@@ -56,8 +55,6 @@ try {
   fs.writeFileSync(manifestPath, JSON.stringify({ version: 99, runtime: 'bun', modules: [] }));
   compile('invalid-manifest', false);
   console.log('PASS: text bytes, resolution, GC, file-only rejection and metadata cache invalidation');
-  passed = true;
 } finally {
-  if (passed) fs.rmSync(work, { recursive: true });
-  else console.error('Retained regression diagnostics: ' + work);
+  fs.rmSync(work, { recursive: true, force: true });
 }

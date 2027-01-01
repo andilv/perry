@@ -508,7 +508,7 @@ fn reflect_set_roots_its_target_across_three_later_operands() {
             target: Box::new(allocating("t")),
             key: Box::new(allocating("k")),
             value: Box::new(allocating("v")),
-            receiver: Box::new(allocating("r")),
+            receiver: Some(Box::new(allocating("r"))),
         })],
     );
     assert_operand_survives_the_window(
@@ -727,7 +727,7 @@ fn sequential_awaits_reuse_one_rooted_slot() {
 /// How many rooted slots the function reserves.
 ///
 /// All three lowerings are covered, because which one runs is a build-time
-/// property (`native_stack_roots_enabled`, `shadow_frame_requested`) and a
+/// property (`scan_roots`, `shadow_frame_requested`) and a
 /// measure that only worked under one of them would silently stop measuring:
 ///
 ///  * **statepoint / RS4GC** (what this build uses): every pooled slot is an

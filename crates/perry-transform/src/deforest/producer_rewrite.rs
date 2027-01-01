@@ -16,6 +16,7 @@ pub fn rewrite_producer_body(
     out_param: LocalId,
     producers: &HashMap<FuncId, ProducerInfo>,
     out_param_ids: &HashMap<FuncId, LocalId>,
+    outside_list: &HashSet<LocalId>,
 ) {
     // 1. Insert the synthetic param at the END of the param list.
     func.params.push(perry_hir::Param {
@@ -26,6 +27,7 @@ pub fn rewrite_producer_body(
         default: None,
         decorators: Vec::new(),
         is_rest: false,
+        optional: false,
         arguments_object: None,
     });
 
@@ -70,6 +72,7 @@ pub fn rewrite_producer_body(
         &mut func.body,
         producers,
         out_param_ids,
+        outside_list,
         &mut next_local,
         Some(out_param),
     );
@@ -86,16 +89,12 @@ pub struct SubstituteLocal {
 impl SubstituteLocal {
     pub fn visit_stmt(&mut self, stmt: &mut Stmt) {
         match stmt {
-            Stmt::Let { init, .. } => {
-                if let Some(e) = init {
-                    self.visit_expr(e);
-                }
+            Stmt::Let { init: Some(e), .. } => {
+                self.visit_expr(e);
             }
             Stmt::Expr(e) | Stmt::Throw(e) => self.visit_expr(e),
-            Stmt::Return(opt, _) => {
-                if let Some(e) = opt {
-                    self.visit_expr(e);
-                }
+            Stmt::Return(Some(e), _) => {
+                self.visit_expr(e);
             }
             Stmt::If {
                 condition,

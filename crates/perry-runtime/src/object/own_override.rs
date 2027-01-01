@@ -94,6 +94,13 @@ pub(crate) fn note_builtin_proto_modified() {
     }
 }
 
+/// May some cell that is no array hold a named property
+/// ([`PERRY_OWN_NAMED_PROP_INSTALLED`])?
+#[inline(always)]
+pub(crate) fn cells_may_hold_names() -> bool {
+    PERRY_OWN_NAMED_PROP_INSTALLED.load(Ordering::Relaxed) != 0
+}
+
 /// Has any non-`ObjectHeader` cell ever taken a named property at all,
 /// including the runtime's own builtin definitions? Set-only, like
 /// [`PERRY_OWN_NAMED_PROP_INSTALLED`] (#10697).
@@ -695,10 +702,10 @@ pub unsafe extern "C" fn js_array_push_f64_spec_or_own(
     // #11915: a modified `%Array.prototype%` (or `%Object.prototype%`) may
     // hold a replacement `push`; the real `Get` decides, through the shared
     // generic path. One load while pristine.
-    if !crate::object::builtin_proto::pristine(crate::object::builtin_proto::BuiltinProto::Array) {
-        if let Some(bits) = push_patched_proto(arr, value, own_out) {
-            return bits;
-        }
+    if !crate::object::builtin_proto::pristine(crate::object::builtin_proto::BuiltinProto::Array)
+        && let Some(bits) = push_patched_proto(arr, value, own_out)
+    {
+        return bits;
     }
     // The common case, in the one header probe `js_array_push_f64_spec` makes
     // anyway: a plain live array has no named layout, so it owns no named
@@ -726,9 +733,8 @@ crate::cteval!(pure);
 /// `Call(Get(a, "push"), a, [v])`. So a live `GC_TYPE_OBJECT` receiver takes
 /// the real `Get` first: a user method (own or inherited) runs and its result
 /// leaves through the own exit; a missing or non-callable `push` throws the
-/// TypeError of the call; the realm's `Array.prototype.push` (an Array
-/// subclass that does not override it, a borrowed builtin) continues with the
-/// builtin append below, as before.
+/// TypeError of the call; an Array subclass that does not override `push`
+/// continues with the builtin append below.
 ///
 /// An Array receiver is answered by the entry above, unchanged: the plain
 /// push first, and the probe for a non-Array receiver only once that declined.
@@ -744,10 +750,10 @@ pub unsafe extern "C" fn js_array_push_f64_spec_or_method(
     if !own_out.is_null() {
         *own_out = 0;
     }
-    if !crate::object::builtin_proto::pristine(crate::object::builtin_proto::BuiltinProto::Array) {
-        if let Some(bits) = push_patched_proto(arr, value, own_out) {
-            return bits;
-        }
+    if !crate::object::builtin_proto::pristine(crate::object::builtin_proto::BuiltinProto::Array)
+        && let Some(bits) = push_patched_proto(arr, value, own_out)
+    {
+        return bits;
     }
     if let Some(head) = crate::array::push_spec_if_plain(arr, value) {
         return head as u64;
@@ -760,8 +766,8 @@ pub unsafe extern "C" fn js_array_push_f64_spec_or_method(
 
 /// The `Get(recv, "push")` + `Call` of a receiver that is a live cell but no
 /// Array (an ordinary object, a Map, a Set, a Date, a closure, a Symbol, a
-/// typed array). `None` for an Array, a Proxy or a forwarded head, or when the
-/// selected method is the builtin.
+/// typed array). `None` for an Array, a Proxy or a forwarded head, or when an
+/// Array subclass selects the builtin.
 #[cold]
 #[inline(never)]
 unsafe fn push_object_method(
@@ -787,8 +793,13 @@ unsafe fn push_object_method(
         }
     }
     let recv = crate::value::js_nanbox_pointer(arr as i64);
-    let args = [value];
-    let result = crate::object::builtin_proto::redirect_call(recv, b"push", args.as_ptr(), 1)?;
+    // The builtin on an Array subclass is the callers' dense append. On any
+    // other cell it is the generic algorithm, which only the call runs.
+    let result = if crate::array::is_array_subclass_value(recv) {
+        crate::object::builtin_proto::redirect_call(recv, b"push", &value, 1)?
+    } else {
+        crate::object::builtin_proto::complete_call(recv, b"push", &[value])
+    };
     if !own_out.is_null() {
         *own_out = 1;
     }
@@ -904,6 +915,24 @@ pub(crate) unsafe fn array_owning_push_for_test(
     array_owning_push(arr)
 }
 
+// Called from generated code only, so release/LTO builds may otherwise strip
+// the `#[unsafe(no_mangle)]` export.
+#[cfg(feature = "keepalive-anchors")]
+#[used(compiler)]
+static KEEP_JS_ARRAY_PUSH_F64_SPEC_OR_OWN: unsafe extern "C" fn(
+    *mut crate::array::ArrayHeader,
+    f64,
+    *mut u32,
+) -> u64 = js_array_push_f64_spec_or_own;
+
+#[cfg(feature = "keepalive-anchors")]
+#[used(compiler)]
+static KEEP_JS_ARRAY_PUSH_F64_SPEC_OR_METHOD: unsafe extern "C" fn(
+    *mut crate::array::ArrayHeader,
+    f64,
+    *mut u32,
+) -> u64 = js_array_push_f64_spec_or_method;
+
 #[cfg(test)]
 mod interned_key_abi_tests {
     use super::*;
@@ -935,21 +964,3 @@ mod interned_key_abi_tests {
         }
     }
 }
-
-// Called from generated code only, so release/LTO builds may otherwise strip
-// the `#[unsafe(no_mangle)]` export.
-#[cfg(feature = "keepalive-anchors")]
-#[used(compiler)]
-static KEEP_JS_ARRAY_PUSH_F64_SPEC_OR_OWN: unsafe extern "C" fn(
-    *mut crate::array::ArrayHeader,
-    f64,
-    *mut u32,
-) -> u64 = js_array_push_f64_spec_or_own;
-
-#[cfg(feature = "keepalive-anchors")]
-#[used(compiler)]
-static KEEP_JS_ARRAY_PUSH_F64_SPEC_OR_METHOD: unsafe extern "C" fn(
-    *mut crate::array::ArrayHeader,
-    f64,
-    *mut u32,
-) -> u64 = js_array_push_f64_spec_or_method;

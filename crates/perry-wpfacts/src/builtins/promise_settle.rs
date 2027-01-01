@@ -87,8 +87,8 @@ fn settle_fn(m: &mut Model, name: &str, dst: NodeId, plain: bool) -> (Tok, NodeI
         forwards_super: false,
         at_most_once: None,
         parent: NO_FN,
-        forwarded: false,
-        ret_param: None,
+        ret_own: Vec::new(),
+        ret_rest: crate::model::NO_NODE,
     });
     m.add_prim(ret, prim::UNDEF);
     (tok, p)
@@ -143,6 +143,20 @@ pub fn adopt(m: &mut Model, by: CallId, v: NodeId, dst: NodeId) {
 /// promise's reason and what a thenable's `then` rejects with reach `rej`
 /// (27.2.1.3.2 step 13, 27.2.2.2 NewPromiseResolveThenableJob).
 pub fn adopt_r(m: &mut Model, by: CallId, v: NodeId, dst: NodeId, rej: NodeId) {
+    adopt_with(m, by, v, dst, rej, false);
+}
+
+/// `adopt_r`; `element`: `v`'s `then` may also be handed a resolve element
+/// function (27.2.4.1.3, 27.2.4.2.2), which stores its argument as it is, a
+/// thenable included.
+pub(super) fn adopt_with(
+    m: &mut Model,
+    by: CallId,
+    v: NodeId,
+    dst: NodeId,
+    rej: NodeId,
+    element: bool,
+) {
     let ra = promise_reason_atom(m);
     m.cons(
         v,
@@ -170,9 +184,12 @@ pub fn adopt_r(m: &mut Model, by: CallId, v: NodeId, dst: NodeId, rej: NodeId) {
     let rej = rejecter(m, rej);
     let rn = m.node_l("resolver");
     m.add_tok(rn, res);
+    if element {
+        let store = rejecter(m, dst);
+        m.add_tok(rn, store);
+    }
     let jn = m.node_l("rejecter");
     m.add_tok(jn, rej);
-    let ret = m.node_l("then-ret");
     let then = m.atom("then");
     let call = m.calls.len() as CallId;
     let _call = m.chain_call(
@@ -187,10 +204,12 @@ pub fn adopt_r(m: &mut Model, by: CallId, v: NodeId, dst: NodeId, rej: NodeId) {
             this: ThisArg::Node(v),
             args: vec![rn, jn],
             spread: vec![],
-            ret,
+            // The job drops what `then` returns (27.2.2.2 step 1.b).
+            ret: crate::model::NO_NODE,
             site: call,
             region: m.thrown,
             fwd_of: None,
+            own_to: None,
         },
         move |m, tg, call| {
             m.cons(

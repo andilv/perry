@@ -24,12 +24,14 @@
 //! optional extension owned by that shape record; `by_facts` remains the
 //! single identity table.
 
-use super::field_rep::{self, slot_rep, REP_ANY, REP_SLOTS};
+use super::ObjectHeader;
+use super::field_rep::{self, REP_ANY, REP_SLOTS, slot_rep};
 use super::shapes::{
     object_shape_stamp, publish_shape_result, stamp_object_shape_id_with_carrier_note,
 };
-use super::ObjectHeader;
 use crate::codegen_abi::LayoutWord;
+use crate::object::shapes::LaneFacts;
+use crate::object::shapes::LayoutFacts;
 use crate::object::shapes::shape_descriptor_for_word;
 use crate::object::shapes::shape_descriptor_of_receiver;
 use crate::object::shapes::shape_record_for_word;
@@ -132,16 +134,20 @@ pub(crate) unsafe fn generalize_i32_lane(obj: *mut ObjectHeader, slot: u32) {
     let receiver = scope.root_raw_mut_ptr(obj);
     let target = publish_shape_result(super::shapes::shape_descriptor_intern_with_special(
         d.keys_view(),
-        d.logical_key_count,
-        d.live_inline_slot_count,
-        d.semantic_generation,
-        d.object_kind,
-        d.hole_count,
-        d.proto_id,
-        d.summary,
-        rep,
-        &infos,
-        &brands,
+        LayoutFacts {
+            logical_key_count: d.logical_key_count,
+            live_inline_slot_count: d.live_inline_slot_count,
+            semantic_generation: d.semantic_generation,
+            object_kind: d.object_kind,
+            hole_count: d.hole_count,
+            proto_id: d.proto_id,
+        },
+        LaneFacts {
+            summary: d.summary,
+            rep,
+            infos: &infos,
+            brands: &brands,
+        },
         None,
         d.integrity_flags,
     ));
@@ -203,16 +209,20 @@ pub(crate) unsafe fn install_i32_lanes(obj: *mut ObjectHeader, mask: u32) {
     let receiver = scope.root_raw_mut_ptr(obj);
     let target = publish_shape_result(super::shapes::shape_descriptor_intern_with_special(
         d.keys_view(),
-        d.logical_key_count,
-        d.live_inline_slot_count,
-        d.semantic_generation,
-        d.object_kind,
-        d.hole_count,
-        d.proto_id,
-        d.summary,
-        rep,
-        &infos,
-        &brands,
+        LayoutFacts {
+            logical_key_count: d.logical_key_count,
+            live_inline_slot_count: d.live_inline_slot_count,
+            semantic_generation: d.semantic_generation,
+            object_kind: d.object_kind,
+            hole_count: d.hole_count,
+            proto_id: d.proto_id,
+        },
+        LaneFacts {
+            summary: d.summary,
+            rep,
+            infos: &infos,
+            brands: &brands,
+        },
         None,
         d.integrity_flags,
     ));
@@ -413,12 +423,14 @@ unsafe fn converge_key_add(
     };
     let Some(sibling) = super::shapes::shape_descriptor_find_with_rep(
         d.keys_view(),
-        d.logical_key_count,
-        d.live_inline_slot_count,
-        d.semantic_generation,
-        d.object_kind,
-        d.hole_count,
-        d.proto_id,
+        LayoutFacts {
+            logical_key_count: d.logical_key_count,
+            live_inline_slot_count: d.live_inline_slot_count,
+            semantic_generation: d.semantic_generation,
+            object_kind: d.object_kind,
+            hole_count: d.hole_count,
+            proto_id: d.proto_id,
+        },
         d.summary,
         field_rep::with_slot_rep(d.rep, slot, other),
         d.brands(),
@@ -705,10 +717,10 @@ pub(crate) unsafe fn publish_key_add_edge(
             super::shapes::publish_object_live_slot_count_rep(obj, slot + 1, Some(rep))
         });
     } else {
-        if slot_rep(rep, slot) == field_rep::REP_F64 {
-            if let Some(bits) = value_bits.and_then(field_rep::f64_slot_bits) {
-                super::slot_store::store_object_field_slot(obj, slot as usize, bits);
-            }
+        if slot_rep(rep, slot) == field_rep::REP_F64
+            && let Some(bits) = value_bits.and_then(field_rep::f64_slot_bits)
+        {
+            super::slot_store::store_object_field_slot(obj, slot as usize, bits);
         }
         let live = super::object_live_slot_count(obj);
         super::set_object_keys_with_live_rep(obj, new_keys, live, rep);
@@ -781,16 +793,20 @@ unsafe fn publish_key_add_rep(
     let target = normalized_shape(publish_shape_result(
         super::shapes::shape_descriptor_intern_with_special(
             d.keys_view(),
-            d.logical_key_count,
-            d.live_inline_slot_count,
-            d.semantic_generation,
-            d.object_kind,
-            d.hole_count,
-            d.proto_id,
-            d.summary,
-            rep,
-            infos.as_slice(),
-            &d.brands().to_vec(),
+            LayoutFacts {
+                logical_key_count: d.logical_key_count,
+                live_inline_slot_count: d.live_inline_slot_count,
+                semantic_generation: d.semantic_generation,
+                object_kind: d.object_kind,
+                hole_count: d.hole_count,
+                proto_id: d.proto_id,
+            },
+            LaneFacts {
+                summary: d.summary,
+                rep,
+                infos: infos.as_slice(),
+                brands: d.brands(),
+            },
             None,
             d.integrity_flags,
         ),
@@ -842,16 +858,20 @@ pub(crate) unsafe fn private_field_lanes_target(
     let target = normalized_shape(publish_shape_result(
         super::shapes::shape_descriptor_intern_with_special(
             d.keys_view(),
-            d.logical_key_count,
-            d.live_inline_slot_count,
-            d.semantic_generation,
-            d.object_kind,
-            d.hole_count,
-            d.proto_id,
-            d.summary,
-            rep,
-            &[],
-            &d.brands().to_vec(),
+            LayoutFacts {
+                logical_key_count: d.logical_key_count,
+                live_inline_slot_count: d.live_inline_slot_count,
+                semantic_generation: d.semantic_generation,
+                object_kind: d.object_kind,
+                hole_count: d.hole_count,
+                proto_id: d.proto_id,
+            },
+            LaneFacts {
+                summary: d.summary,
+                rep,
+                infos: &[],
+                brands: d.brands(),
+            },
             None,
             d.integrity_flags,
         ),
@@ -1013,13 +1033,11 @@ pub(crate) unsafe fn assert_field_rep_lanes(
             field_rep::REP_SPECIAL if record.special_constfn_mask() & (1 << slot) != 0 => {
                 assert_constfn_slot_body(obj, record, slot, bits);
             }
-            field_rep::REP_SPECIAL => {
-                if !crate::layout_slot::is_i32_word(bits) {
-                    panic!(
-                        "field-rep invariant: I32 slot {slot} of {obj:p} (shape {:#x}, rep {rep:#x}) holds {bits:#018x}, not an I32 word",
-                        object_shape_stamp(obj)
-                    );
-                }
+            field_rep::REP_SPECIAL if !crate::layout_slot::is_i32_word(bits) => {
+                panic!(
+                    "field-rep invariant: I32 slot {slot} of {obj:p} (shape {:#x}, rep {rep:#x}) holds {bits:#018x}, not an I32 word",
+                    object_shape_stamp(obj)
+                );
             }
             _ => {} // The reserved optional NoPointer producer remains disabled.
         }
@@ -1045,8 +1063,8 @@ pub(crate) unsafe fn assert_constfn_slot_body(
 ) {
     let expected = record.constfn_info(slot as u32);
     let actual = if bits & !crate::value::POINTER_MASK == crate::value::POINTER_TAG {
-        crate::gc::field_rep_live_address((bits & crate::value::POINTER_MASK) as usize)
-            .and_then(|addr| constfn_store_info(crate::value::POINTER_TAG | addr as u64))
+        // Nothing is forwarded on the page heap: the word names its object.
+        constfn_store_info(crate::value::POINTER_TAG | (bits & crate::value::POINTER_MASK))
     } else {
         None
     };
@@ -1099,17 +1117,21 @@ pub(crate) fn normalized_shape(mut id: LayoutWord) -> LayoutWord {
             .collect();
         let next = publish_shape_result(super::shapes::shape_descriptor_intern_with_special(
             d.keys_view(),
-            d.logical_key_count,
-            d.live_inline_slot_count,
-            d.semantic_generation,
-            d.object_kind,
-            d.hole_count,
-            d.proto_id,
-            // The record's complete summary: the same facts, another rep.
-            d.summary,
-            rep,
-            &infos,
-            &d.brands().to_vec(),
+            LayoutFacts {
+                logical_key_count: d.logical_key_count,
+                live_inline_slot_count: d.live_inline_slot_count,
+                semantic_generation: d.semantic_generation,
+                object_kind: d.object_kind,
+                hole_count: d.hole_count,
+                proto_id: d.proto_id,
+            },
+            LaneFacts {
+                // The record's complete summary: the same facts, another rep.
+                summary: d.summary,
+                rep,
+                infos: &infos,
+                brands: d.brands(),
+            },
             // A re-intern of a live record's facts under another rep names
             // no static id.
             None,

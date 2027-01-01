@@ -2,7 +2,7 @@
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{msg_send, Encode, Encoding, RefEncode};
+use objc2::{Encode, Encoding, RefEncode, msg_send};
 use objc2_foundation::NSString;
 use perry_ffi::copy_string_from_raw as str_from_header;
 use perry_ui_apple::system::notifications::{build_content, request_authorization, submit_request};
@@ -65,7 +65,7 @@ pub fn schedule_location(
             triggerWithRegion: region_raw,
             repeats: false
         ];
-        submit_request(&id, &*content, &*trigger);
+        submit_request(&id, &content, &trigger);
     }
 }
 

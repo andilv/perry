@@ -3,6 +3,7 @@
 //! cap (CI `check_file_size.sh`). `super::*` still resolves to the
 //! `object_cache` module, so every test reaches the same private items.
 
+use super::reads::KeptEntries;
 use super::*;
 use perry_codegen::{CompileOptions, ImportedClass, NamespaceEntry, NamespaceEntryKind};
 use tempfile::tempdir;
@@ -44,7 +45,7 @@ fn empty_opts() -> CompileOptions {
         imported_classes: Vec::new(),
         constructor_param_counts: Default::default(),
         object_literal_method_candidates: std::sync::Arc::default(),
-        imported_enums: Vec::new(),
+        imported_enums: Default::default(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -78,10 +79,11 @@ fn empty_opts() -> CompileOptions {
         module_init_deps: Vec::new(),
         program_has_tla: false,
         program_may_register_loader_hooks: false,
-        performance_now_is_clock: false,
-        process_stdio_unlinked: false,
+        performance_now_is_clock: false.into(),
+        process_stdio_unlinked: false.into(),
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
+        is_import_call_target: false,
         namespace_adopts_cjs_exports: false,
         debug_locations: false,
         module_source: None,
@@ -100,8 +102,8 @@ fn djb2_hash_is_stable_and_distinct() {
 #[test]
 fn key_stable_for_same_inputs() {
     let opts = empty_opts();
-    let k1 = compute_object_cache_key(&opts, 0xdeadbeef, "0.5.156");
-    let k2 = compute_object_cache_key(&opts, 0xdeadbeef, "0.5.156");
+    let k1 = compute_object_cache_key(&ObjectEnv::now(), &opts, 0xdeadbeef, "0.5.156");
+    let k2 = compute_object_cache_key(&ObjectEnv::now(), &opts, 0xdeadbeef, "0.5.156");
     assert_eq!(k1, k2);
 }
 
@@ -119,17 +121,38 @@ fn key_changes_with_hir_hash() {
     // walk that adds new fields between releases doesn't need a
     // separate invalidation hook here.
     let opts = empty_opts();
-    let a = compute_object_cache_key(&opts, 1, "0.5.156");
-    let b = compute_object_cache_key(&opts, 2, "0.5.156");
+    let a = compute_object_cache_key(&ObjectEnv::now(), &opts, 1, "0.5.156");
+    let b = compute_object_cache_key(&ObjectEnv::now(), &opts, 2, "0.5.156");
     assert_ne!(a, b);
 }
 
 #[test]
 fn key_changes_with_perry_version() {
     let opts = empty_opts();
-    let a = compute_object_cache_key(&opts, 1, "0.5.155");
-    let b = compute_object_cache_key(&opts, 1, "0.5.156");
+    let a = compute_object_cache_key(&ObjectEnv::now(), &opts, 1, "0.5.155");
+    let b = compute_object_cache_key(&ObjectEnv::now(), &opts, 1, "0.5.156");
     assert_ne!(a, b);
+}
+
+/// The realm table id is a key field of its own: the build id, which can be
+/// pinned, is the same for both compilers here.
+#[test]
+fn key_changes_with_realm_table_id() {
+    let key = |table: &str| {
+        compute_object_cache_key(
+            &ObjectEnv::of_tables(|_| None, table),
+            &empty_opts(),
+            1,
+            "0.5.156",
+        )
+    };
+    assert_eq!(key("aa"), key("aa"));
+    assert_ne!(key("aa"), key("ab"));
+    // A build's keys carry the id of this compiler's own tables.
+    assert_eq!(
+        key(perry_codegen::realm_manifest::REALM_TABLE_ID),
+        compute_object_cache_key_with_env(&empty_opts(), 1, "0.5.156", |_| None)
+    );
 }
 
 /// The runtime call-effect table is part of the key: the same module compiled
@@ -159,18 +182,18 @@ fn key_changes_with_gc_effects_table() {
     let mut reenters = empty_opts();
     reenters.gc_effects = build(perry_gc_effects::Class::Reenters);
     assert_eq!(
-        compute_object_cache_key(&leaf, 1, "0.5.156"),
-        compute_object_cache_key(&again, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &leaf, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &again, 1, "0.5.156"),
         "identical rows must hit"
     );
     assert_ne!(
-        compute_object_cache_key(&leaf, 1, "0.5.156"),
-        compute_object_cache_key(&reenters, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &leaf, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &reenters, 1, "0.5.156"),
         "a table that classifies a helper differently must miss"
     );
     assert_ne!(
-        compute_object_cache_key(&leaf, 1, "0.5.156"),
-        compute_object_cache_key(&empty_opts(), 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &leaf, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &empty_opts(), 1, "0.5.156"),
         "the all-unsafe default differs from a one-row table"
     );
 }
@@ -182,8 +205,8 @@ fn key_changes_with_target() {
     a.target = Some("aarch64-apple-darwin".to_string());
     b.target = Some("x86_64-apple-darwin".to_string());
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 }
 
@@ -194,8 +217,21 @@ fn key_changes_with_entry_flag() {
     a.is_entry_module = false;
     b.is_entry_module = true;
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
+    );
+}
+
+/// An `import()` added in one module changes the object of another whose
+/// source stays.
+#[test]
+fn key_changes_with_import_call_target_flag() {
+    let a = empty_opts();
+    let mut b = empty_opts();
+    b.is_import_call_target = true;
+    assert_ne!(
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "v"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "v")
     );
 }
 
@@ -208,8 +244,8 @@ fn key_changes_with_debug_locations_flag() {
     a.debug_locations = false;
     b.debug_locations = true;
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 }
 
@@ -225,8 +261,8 @@ fn key_changes_with_fast_math_flag() {
     a.fast_math = false;
     b.fast_math = true;
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.569"),
-        compute_object_cache_key(&b, 1, "0.5.569")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.569"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.569")
     );
 }
 
@@ -237,8 +273,8 @@ fn key_changes_with_fp_contract_mode() {
     a.fp_contract_mode = perry_codegen::FpContractMode::Off;
     b.fp_contract_mode = perry_codegen::FpContractMode::On;
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.569"),
-        compute_object_cache_key(&b, 1, "0.5.569")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.569"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.569")
     );
 }
 
@@ -275,8 +311,8 @@ fn key_changes_with_non_entry_prefix_order() {
     a.non_entry_module_prefixes = vec!["a".into(), "b".into()];
     b.non_entry_module_prefixes = vec!["b".into(), "a".into()];
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 }
 
@@ -295,8 +331,8 @@ fn key_stable_regardless_of_hashmap_insertion_order() {
     b.import_function_prefixes
         .insert("foo".into(), "mod_a".into());
     assert_eq!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 }
 
@@ -311,8 +347,8 @@ fn key_stable_for_order_insensitive_graph_lists() {
     a.js_module_specifiers = vec!["z.js".into(), "a.js".into()];
     b.js_module_specifiers = vec!["a.js".into(), "z.js".into()];
     assert_eq!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 
     a = empty_opts();
@@ -326,8 +362,8 @@ fn key_stable_for_order_insensitive_graph_lists() {
         ("/project/ext/z.ts".into(), "project_ext_z_ts".into()),
     ];
     assert_eq!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 
     a = empty_opts();
@@ -357,8 +393,8 @@ fn key_stable_for_order_insensitive_graph_lists() {
         ),
     ];
     assert_eq!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 }
 
@@ -394,22 +430,13 @@ fn key_stable_for_nested_type_hashmap_order() {
 
     let mut a = empty_opts();
     let mut b = empty_opts();
-    std::sync::Arc::make_mut(&mut a.type_aliases).insert("RecordRow".into(), type_a.clone());
-    std::sync::Arc::make_mut(&mut b.type_aliases).insert("RecordRow".into(), type_b.clone());
-    assert_eq!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
-    );
-
-    a = empty_opts();
-    b = empty_opts();
     a.imported_func_return_types
         .insert("loadRecord".into(), type_a.clone());
     b.imported_func_return_types
         .insert("loadRecord".into(), type_b.clone());
     assert_eq!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 
     let class_for = |field_type| ImportedClass {
@@ -421,6 +448,7 @@ fn key_stable_for_nested_type_hashmap_order() {
         has_own_constructor: false,
         constructor_has_rest: false,
         constructor_has_synthetic_arguments: false,
+        constructor_reads_new_target: true,
         has_instance_fields: true,
         method_names: vec![],
         proven_this_method_names: vec![],
@@ -440,7 +468,9 @@ fn key_stable_for_nested_type_hashmap_order() {
         getter_return_types: vec![],
         setter_names: vec![],
         parent_name: None,
+        parent_is_global: false,
         field_names: vec!["row".into()],
+        unlisted_fields: vec![],
         field_types: vec![field_type],
         static_field_names: vec![],
         source_class_id: Some(7),
@@ -453,8 +483,8 @@ fn key_stable_for_nested_type_hashmap_order() {
     a.imported_classes.push(class_for(type_a));
     b.imported_classes.push(class_for(type_b));
     assert_eq!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 }
 
@@ -465,8 +495,8 @@ fn key_changes_with_embedded_entry_source_path() {
     a.app_metadata.entry_source_path = Some("/checkout-a/src/main.ts".to_string());
     b.app_metadata.entry_source_path = Some("/checkout-b/src/main.ts".to_string());
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 }
 
@@ -476,8 +506,8 @@ fn key_changes_with_native_provider_installs() {
     let mut b = empty_opts();
     b.app_metadata.native_provider_installs = vec!["js_ext_net_nm_install".to_string()];
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 }
 
@@ -494,6 +524,7 @@ fn key_changes_with_imported_class_signature() {
         has_own_constructor: true,
         constructor_has_rest: false,
         constructor_has_synthetic_arguments: false,
+        constructor_reads_new_target: true,
         has_instance_fields: true,
         method_names: vec!["bar".into()],
         proven_this_method_names: vec![],
@@ -513,7 +544,9 @@ fn key_changes_with_imported_class_signature() {
         getter_return_types: vec![],
         setter_names: vec![],
         parent_name: None,
+        parent_is_global: false,
         field_names: vec!["x".into()],
+        unlisted_fields: vec![],
         field_types: vec![],
         static_field_names: vec![],
         source_class_id: Some(42),
@@ -529,6 +562,7 @@ fn key_changes_with_imported_class_signature() {
         has_own_constructor: true,
         constructor_has_rest: false,
         constructor_has_synthetic_arguments: false,
+        constructor_reads_new_target: true,
         has_instance_fields: true,
         method_names: vec!["bar".into()],
         proven_this_method_names: vec![],
@@ -548,7 +582,9 @@ fn key_changes_with_imported_class_signature() {
         getter_return_types: vec![],
         setter_names: vec![],
         parent_name: None,
+        parent_is_global: false,
         field_names: vec!["x".into()],
+        unlisted_fields: vec![],
         field_types: vec![],
         static_field_names: vec![],
         source_class_id: Some(42),
@@ -556,8 +592,8 @@ fn key_changes_with_imported_class_signature() {
         object_literal: None,
     });
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 }
 
@@ -572,6 +608,7 @@ fn key_changes_with_imported_class_codegen_surface() {
         has_own_constructor: true,
         constructor_has_rest: false,
         constructor_has_synthetic_arguments: false,
+        constructor_reads_new_target: true,
         has_instance_fields: true,
         method_names: vec!["bar".into()],
         proven_this_method_names: vec![],
@@ -591,7 +628,9 @@ fn key_changes_with_imported_class_codegen_surface() {
         getter_return_types: vec![perry_hir::types::Type::Number],
         setter_names: vec![],
         parent_name: None,
+        parent_is_global: false,
         field_names: vec!["x".into()],
+        unlisted_fields: vec![],
         field_types: vec![perry_hir::types::Type::Number],
         static_field_names: vec![],
         source_class_id: Some(42),
@@ -601,7 +640,7 @@ fn key_changes_with_imported_class_codegen_surface() {
     let key_for = |class: ImportedClass| {
         let mut opts = empty_opts();
         opts.imported_classes.push(class);
-        compute_object_cache_key(&opts, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &opts, 1, "0.5.156")
     };
     let base_key = key_for(base.clone());
 
@@ -693,6 +732,24 @@ fn key_changes_with_imported_class_codegen_surface() {
     changed.static_field_names = vec!["VERSION".into()];
     assert_ne!(base_key, key_for(changed));
 
+    // A computed or private field the parent gains moves the fields after it.
+    // A symbol key and one known only at run time admit different accesses.
+    use perry_codegen::UnlistedField::{Computed, Private, WellKnownSymbol};
+    let unlisted = [
+        (0, Computed),
+        (1, Computed),
+        (0, Private("#p".to_string())),
+        (0, WellKnownSymbol("toStringTag")),
+    ]
+    .map(|field| {
+        let mut changed = base.clone();
+        changed.unlisted_fields = vec![field];
+        key_for(changed)
+    });
+    assert!(!unlisted.contains(&base_key));
+    let distinct: std::collections::HashSet<_> = unlisted.iter().collect();
+    assert_eq!(distinct.len(), unlisted.len());
+
     let mut changed = base.clone();
     changed.getter_names = vec!["other".into()];
     assert_ne!(base_key, key_for(changed));
@@ -723,8 +780,8 @@ fn key_changes_with_namespace_member_prefixes() {
     b.namespace_member_prefixes
         .insert(("ns".into(), "make".into()), "src_b".into());
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 }
 
@@ -734,16 +791,16 @@ fn key_changes_with_imported_rest_shapes() {
     let mut b = empty_opts();
     b.imported_func_has_rest.insert("collect".into());
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 
     a = empty_opts();
     b = empty_opts();
     b.imported_func_synthetic_arguments.insert("invoke".into());
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 
     a = empty_opts();
@@ -753,8 +810,8 @@ fn key_changes_with_imported_rest_shapes() {
     b.imported_func_receivers
         .insert("method".into(), perry_codegen::ExportReceiver::Bound);
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 }
 
@@ -771,8 +828,8 @@ fn key_changes_with_dynamic_import_metadata() {
         },
     });
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 
     a = empty_opts();
@@ -780,8 +837,8 @@ fn key_changes_with_dynamic_import_metadata() {
     b.dynamic_import_path_to_prefix
         .insert("./lazy".into(), "lazy_ts".into());
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 }
 
@@ -792,8 +849,8 @@ fn key_changes_with_app_group() {
     a.app_metadata.app_group = None;
     b.app_metadata.app_group = Some("group.com.example.shared".into());
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 }
 
@@ -804,8 +861,8 @@ fn key_changes_with_bitcode_mode() {
     a.emit_ir_only = false;
     b.emit_ir_only = true;
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 }
 
@@ -829,6 +886,52 @@ fn key_changes_with_codegen_env_vars() {
         });
         assert_ne!(k_unset, k_set, "setting {} must change key", var);
         assert_ne!(k_set, k_two, "changing {} value must change key", var);
+    }
+}
+
+/// `--debug` reaches codegen as `PERRY_LL_OPT_LEVEL=0`: an unoptimized object
+/// must never be served to a normal build, nor the reverse.
+#[test]
+fn the_debug_build_level_keys_both_caches() {
+    assert!(COMPILE_ENV_VARS.contains(&"PERRY_LL_OPT_LEVEL"));
+    let opts = empty_opts();
+    let key = |level: Option<&str>| {
+        compute_object_cache_key_with_env(&opts, 1, "0.5.156", |name| {
+            (name == "PERRY_LL_OPT_LEVEL")
+                .then(|| level.map(str::to_string))
+                .flatten()
+        })
+    };
+    assert_ne!(key(None), key(Some("0")));
+}
+
+/// The unit store skips LLVM on the strength of its key alone. The env audit
+/// (`compile_env/tests.rs`) forces every switch the compiler reads into
+/// `COMPILE_ENV_VARS`; each of those must change the identity.
+#[test]
+fn every_switch_is_in_the_unit_store_identity() {
+    let identity = |set: Option<(&str, &str)>| {
+        unit_store_identity_with_env("0.5.156", |name| {
+            set.filter(|(switch, _)| *switch == name)
+                .map(|(_, value)| value.to_string())
+        })
+    };
+    let unset = identity(None);
+    assert!(unset.contains(&format!("build_id={:016x}", perry_build_id())));
+    assert_ne!(unset, unit_store_identity_with_env("0.5.157", |_| None));
+    for name in COMPILE_ENV_VARS {
+        // The tools PATH finds are named instead (`object_tools`).
+        if *name == "PATH" {
+            assert_eq!(unset, identity(Some((name, "31"))));
+            continue;
+        }
+        assert_ne!(unset, identity(Some((name, "31"))), "{name}");
+        assert_ne!(
+            identity(Some((name, "30"))),
+            identity(Some((name, "31"))),
+            "{name}"
+        );
+        assert_ne!(unset, identity(Some((name, ""))), "{name}: set but empty");
     }
 }
 
@@ -1318,9 +1421,9 @@ fn pinned_build_id_parses_hex_and_ignores_garbage() {
 #[test]
 fn key_changes_with_defining_constructor_contract() {
     let mut opts = empty_opts();
-    let previous = compute_object_cache_key(&opts, 123, "same-version");
+    let previous = compute_object_cache_key(&ObjectEnv::now(), &opts, 123, "same-version");
     opts.constructor_param_counts.insert("Child".into(), 2);
-    let resolved = compute_object_cache_key(&opts, 123, "same-version");
+    let resolved = compute_object_cache_key(&ObjectEnv::now(), &opts, 123, "same-version");
     assert_ne!(
         previous, resolved,
         "invalidate objects predating the contract pass"
@@ -1328,7 +1431,7 @@ fn key_changes_with_defining_constructor_contract() {
     opts.constructor_param_counts.insert("Child".into(), 8);
     assert_ne!(
         resolved,
-        compute_object_cache_key(&opts, 123, "same-version")
+        compute_object_cache_key(&ObjectEnv::now(), &opts, 123, "same-version")
     );
 }
 
@@ -1340,8 +1443,8 @@ fn thread_literal_graph_owner_order_changes_stable_module_key() {
     b.thread_literal_module_prefixes = vec!["helper_ts".into(), "entry_ts".into()];
     // Stable module HIR/entry role; only the graph callback's symbol owner moves.
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 }
 
@@ -1356,8 +1459,8 @@ fn thread_literal_graph_membership_changes_stable_module_key() {
         "new_deferred_ts".into(),
     ];
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 }
 
@@ -1369,7 +1472,12 @@ fn agent_ownership_options_partition_object_cache_keys() {
             let mut opts = empty_opts();
             opts.program_has_worker = workers;
             opts.program_has_thread_agents = agents;
-            assert!(keys.insert(compute_object_cache_key(&opts, 0xdeadbeef, "test")));
+            assert!(keys.insert(compute_object_cache_key(
+                &ObjectEnv::now(),
+                &opts,
+                0xdeadbeef,
+                "test"
+            )));
         }
     }
     assert_eq!(keys.len(), 4);
@@ -1431,7 +1539,10 @@ fn key_changes_with_non_unicode_contract_mode() {
                 object_cache_env_value(name)
             }
         });
-        assert_ne!(without, compute_object_cache_key(&opts, 1, "test"));
+        assert_ne!(
+            without,
+            compute_object_cache_key(&ObjectEnv::now(), &opts, 1, "test")
+        );
         return;
     }
     // Isolate the process environment; the rest of the suite can run in
@@ -1492,42 +1603,158 @@ fn path_reaches_the_object_key_only_through_the_tools_it_resolves() {
     );
 }
 
+/// The whole-program stores are not in the key; the entry of the module that
+/// asked them is found by the answers.
 #[test]
-fn whole_image_layout_plan_changes_every_package_cache_key() {
+fn an_entry_is_reused_while_its_questions_have_the_same_answers() {
     use perry_codegen::layout_ordinals::*;
-    let plan = ProgramLayoutOrdinals::assign(native_inputs(), []).unwrap();
-    let mut a = empty_opts();
-    a.program_layout_ordinals = std::sync::Arc::new(plan);
-    let mut package = a.clone();
-    assert!(std::sync::Arc::ptr_eq(
-        &a.program_layout_ordinals,
-        &package.program_layout_ordinals
-    ));
-    let key = compute_object_cache_key(&a, 1, "dense-layout-test");
-    let mut changed = (*a.program_layout_ordinals).clone();
-    changed.family_count += 1;
-    package.program_layout_ordinals = std::sync::Arc::new(changed);
+    use perry_codegen::read_log::{Query, changed_read};
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ObjectCache::new(dir.path(), "host", true);
+    let with_families = |family_count: u32| {
+        let mut plan = ProgramLayoutOrdinals::assign(native_inputs(), []).unwrap();
+        plan.family_count = family_count;
+        let mut opts = empty_opts();
+        opts.program_layout_ordinals = std::sync::Arc::new(plan);
+        opts
+    };
+    let key = compute_object_cache_key(&ObjectEnv::now(), &with_families(0), 1, "told");
+    assert_eq!(
+        key,
+        compute_object_cache_key(&ObjectEnv::now(), &with_families(1), 1, "told")
+    );
+
+    // Nor are the program facts.
+    let mut facts = with_families(0);
+    facts.program_facts.elision = std::sync::Arc::new(perry_codegen::ElisionFacts {
+        typed_metadata_unwritten: true.into(),
+        locals: [(1, Default::default())].into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        key,
+        compute_object_cache_key(&ObjectEnv::now(), &facts, 1, "told")
+    );
+    // The claims a contract build writes into the object are.
+    facts.program_facts.contract_section = std::sync::Arc::new(vec![1]);
     assert_ne!(
         key,
-        compute_object_cache_key(&package, 1, "dense-layout-test")
+        compute_object_cache_key(&ObjectEnv::now(), &facts, 1, "told")
     );
-    let mut changed = (*a.program_layout_ordinals).clone();
-    changed.entries[0].proto_kind = 2;
-    package.program_layout_ordinals = std::sync::Arc::new(changed);
-    assert_ne!(
-        key,
-        compute_object_cache_key(&package, 1, "dense-layout-test")
-    );
+
+    // The answer hash is the one that makes the question unchanged.
+    let read = |opts: &CompileOptions| {
+        let plan = &opts.program_layout_ordinals;
+        let answer = perry_codegen::read_log::answer_hash(&(plan.family_first, plan.family_count));
+        let reads = vec![(Query::FamilyBlock, answer)];
+        assert_eq!(changed_read(&reads, opts, &Default::default()), None);
+        reads
+    };
+    let store = |n: u32| {
+        let entry = ToldEntry::new(key, vec![format!("unit{n}")], read(&with_families(n)));
+        cache.store_ffi_manifest(entry.key, &[]);
+        assert!(cache.store_static_seeds(entry.key, &[]));
+        cache
+            .store_and_get_path(entry.key, format!("object {n}").as_bytes())
+            .unwrap();
+        cache.remember(key, &entry);
+        entry
+    };
+    // The entries a session keeps find what the file's do.
+    let kept = KeptEntries::default();
+    let found = |n: u32| {
+        let find = |kept| {
+            let module = Path::new("/m.ts");
+            let opts = with_families(n);
+            let told = cache.lookup_told(kept, module, key, &opts, &Default::default());
+            told.unwrap()
+                .map(|(_, (path, _, _))| fs::read_to_string(path).unwrap())
+        };
+        let object = find(None);
+        assert_eq!(find(Some(&kept)), object);
+        object
+    };
+    assert_eq!(found(0), None);
+    let first = store(0);
+    assert_eq!(found(0).as_deref(), Some("object 0"));
+    assert_eq!(found(1), None);
+    for n in 1..4 {
+        store(n);
+    }
+    // Four entries are kept, the one not used for longest goes first.
+    assert_eq!(found(0).as_deref(), Some("object 0"));
+    store(4);
+    assert_eq!(found(1), None);
+    assert_eq!(found(0).as_deref(), Some("object 0"));
+    assert_eq!(found(4).as_deref(), Some("object 4"));
+
+    // Check mode compares the units of the entry and of the new lowering.
+    let other = ToldEntry::new(key, vec!["unit9".into()], read(&with_families(0)));
+    assert!(first.check(&first, dir.path(), b"", "m").is_ok());
+    let error = first.check(&other, dir.path(), b"", "m").unwrap_err();
+    assert!(error.contains("module 'm'"), "{error}");
+}
+
+#[test]
+fn kept_entries_are_those_of_the_file_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || ObjectCache::new(dir.path(), "t", true);
+    let (cache, other_process) = (open(), open());
+    let kept = KeptEntries::default();
+    let module = Path::new("/m.ts");
+    let units = |key: u64| -> Vec<String> {
+        let entries = cache.entries_of(Some(&kept), module, key).unwrap();
+        entries.iter().flat_map(|e| e.units().to_vec()).collect()
+    };
+    let entry = |unit: &str| {
+        ToldEntry::new(
+            1,
+            vec![unit.into()],
+            vec![(perry_codegen::read_log::Query::FamilyBlock, 1)],
+        )
+    };
+
+    // No file is an answer too, and stops to be it.
+    assert!(units(1).is_empty());
+    assert!(units(1).is_empty());
+    cache.remember(1, &entry("a"));
+    assert_eq!(units(1), ["a"]);
+
+    // The same file is not read again.
+    let first = cache.entries_of(Some(&kept), module, 1).unwrap();
+    let again = cache.entries_of(Some(&kept), module, 1).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first[0], &again[0]));
+
+    // A write of the same length by another process.
+    other_process.remember(1, &entry("b"));
+    // Only the time tells the two apart where a file has no inode.
+    let file = fs::File::options()
+        .write(true)
+        .open(cache.told_path_for(1).unwrap())
+        .unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
+    file.set_modified(later).unwrap();
+    assert_eq!(units(1), ["b"]);
+
+    // Another key of the module, and the file gone.
+    cache.remember(2, &entry("c"));
+    assert_eq!(units(2), ["c"]);
+    assert_eq!(units(1), ["b"]);
+    fs::remove_dir_all(dir.path()).unwrap();
+    assert!(units(1).is_empty());
 }
 
 #[test]
 fn namespace_owner_is_part_of_the_object_key() {
     let mut options = empty_opts();
-    let before = compute_object_cache_key(&options, 1, "0.5.156");
+    let before = compute_object_cache_key(&ObjectEnv::now(), &options, 1, "0.5.156");
     options
         .namespace_source_prefixes
         .insert("ns".into(), "owner".into());
-    assert_ne!(before, compute_object_cache_key(&options, 1, "0.5.156"));
+    assert_ne!(
+        before,
+        compute_object_cache_key(&ObjectEnv::now(), &options, 1, "0.5.156")
+    );
 }
 
 #[test]
@@ -1537,8 +1764,8 @@ fn key_changes_with_module_stack_source_path() {
     a.app_metadata.module_source_path = Some("/one/dependency.mts".into());
     b.app_metadata.module_source_path = Some("/two/dependency.mts".into());
     assert_ne!(
-        compute_object_cache_key(&a, 1, "0.5.156"),
-        compute_object_cache_key(&b, 1, "0.5.156")
+        compute_object_cache_key(&ObjectEnv::now(), &a, 1, "0.5.156"),
+        compute_object_cache_key(&ObjectEnv::now(), &b, 1, "0.5.156")
     );
 }
 
@@ -1548,7 +1775,7 @@ fn a_library_module_reuses_its_object_across_entries() {
         let mut opts = empty_opts();
         opts.app_metadata.bundle_id = bundle_id.to_string();
         drop_unread_app_identity(&mut opts, hir);
-        compute_object_cache_key(&opts, 0xf7a2_d546_0f0f_6e48, "test")
+        compute_object_cache_key(&ObjectEnv::now(), &opts, 0xf7a2_d546_0f0f_6e48, "test")
     };
     let library = perry_hir::Module::new("wasm.ts");
     assert_eq!(key("com.perry.e", &library), key("com.perry.g", &library));

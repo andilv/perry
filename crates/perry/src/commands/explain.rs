@@ -1,13 +1,13 @@
 //! Explain command - explain error codes
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use clap::Args;
 
 use crate::OutputFormat;
 
 #[derive(Args, Debug)]
 pub struct ExplainArgs {
-    /// Error code to explain (e.g., U001, D002)
+    /// The error code, such as U001
     pub code: String,
 }
 
@@ -44,7 +44,9 @@ const ERROR_EXPLANATIONS: &[ErrorExplanation] = &[
         title: "Missing Type Annotation",
         description: "A type annotation is recommended but not provided. While the code may compile, explicit types improve optimization.",
         example: Some("function add(a, b) { return a + b; }  // Missing parameter types"),
-        suggestion: Some("Add explicit type annotations: function add(a: number, b: number): number"),
+        suggestion: Some(
+            "Add explicit type annotations: function add(a: number, b: number): number",
+        ),
         related: &["T003", "T004"],
     },
     ErrorExplanation {
@@ -52,7 +54,9 @@ const ERROR_EXPLANATIONS: &[ErrorExplanation] = &[
         title: "'any' Type Usage",
         description: "The 'any' type bypasses type checking and may prevent optimizations. Native compilation works best with specific types.",
         example: Some("let data: any = getValue();"),
-        suggestion: Some("Replace 'any' with a specific type or 'unknown' if the type is truly dynamic."),
+        suggestion: Some(
+            "Replace 'any' with a specific type or 'unknown' if the type is truly dynamic.",
+        ),
         related: &["T002", "T004"],
     },
     ErrorExplanation {
@@ -85,7 +89,9 @@ const ERROR_EXPLANATIONS: &[ErrorExplanation] = &[
         title: "Unsupported Feature",
         description: "This TypeScript feature is not yet supported in native compilation.",
         example: None,
-        suggestion: Some("Check the documentation for supported features and possible workarounds."),
+        suggestion: Some(
+            "Check the documentation for supported features and possible workarounds.",
+        ),
         related: &["U001", "U002"],
     },
     // Dynamic code
@@ -100,24 +106,29 @@ const ERROR_EXPLANATIONS: &[ErrorExplanation] = &[
     ErrorExplanation {
         code: "D002",
         title: "eval() Usage",
-        description: r#"eval() executes code at runtime, which cannot be compiled ahead-of-time.
+        description: r#"Perry compiles eval() when it can read the text in your source. Text known only at run
+time runs in Perry's interpreter, which does not support all of the language.
 
-Perry compiles TypeScript to native machine code at build time. eval() would require
-including an entire JavaScript runtime in the compiled binary, defeating the purpose of
-native compilation."#,
-        example: Some("eval(userCode);  // Cannot be compiled"),
-        suggestion: Some(r#"Alternatives:
-1. Use a configuration-driven approach instead of code generation
-2. Pre-compile known code patterns into separate functions
-3. Use a switch/case for a finite set of operations"#),
+These throw a TypeError when the text is run: class declarations, async and generator
+functions, bigint literals, tagged templates and getters."#,
+        example: Some("eval(userCode);  // Runs in the interpreter"),
+        suggestion: Some(
+            "Keep the text to simple code, or write the code in a source file so Perry compiles it.",
+        ),
         related: &["D003", "D001"],
     },
     ErrorExplanation {
         code: "D003",
         title: "new Function() Usage",
-        description: "new Function() creates functions from strings at runtime, which cannot be compiled ahead-of-time.",
-        example: Some("const fn = new Function('x', 'return x + 1');"),
-        suggestion: Some("Define the function statically or use a lookup table of pre-defined functions."),
+        description: r#"Perry compiles new Function() when it can read the text in your source. Text known only at
+run time runs in Perry's interpreter, which does not support all of the language.
+
+These throw a TypeError when the text is run: class declarations, async and generator
+functions, bigint literals, tagged templates and getters."#,
+        example: Some("const fn = new Function('x', userCode);  // Runs in the interpreter"),
+        suggestion: Some(
+            "Keep the text to simple code, or write the function in a source file so Perry compiles it.",
+        ),
         related: &["D002", "D001"],
     },
     ErrorExplanation {
@@ -128,13 +139,15 @@ native compilation."#,
 Native executables resolve all imports at compile time. Dynamic imports would require
 bundling all possible modules and including a runtime module loader."#,
         example: Some("const mod = await import(`./plugins/${name}.ts`);"),
-        suggestion: Some(r#"Use static imports with conditional logic:
+        suggestion: Some(
+            r#"Use static imports with conditional logic:
 
 import * as pluginA from './plugins/a';
 import * as pluginB from './plugins/b';
 
 const plugins = { a: pluginA, b: pluginB };
-const mod = plugins[name];"#),
+const mod = plugins[name];"#,
+        ),
         related: &["D002", "D001"],
     },
     // Compatibility warnings

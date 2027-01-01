@@ -2,7 +2,7 @@
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{msg_send, MainThreadMarker};
+use objc2::{MainThreadMarker, msg_send};
 use objc2_ui_kit::{
     UIApplication, UISceneActivationState, UIViewController, UIWindow, UIWindowScene,
 };
@@ -12,7 +12,7 @@ use objc2_ui_kit::{
 pub fn key_window() -> Option<Retained<UIWindow>> {
     let app = UIApplication::sharedApplication(MainThreadMarker::new()?);
     let behind = |window: &Retained<UIWindow>| {
-        let background = window.windowScene().map_or(true, |scene| {
+        let background = window.windowScene().is_none_or(|scene| {
             scene.activationState() != UISceneActivationState::ForegroundActive
         });
         // UIUserInterfaceActiveAppearanceActive = 1

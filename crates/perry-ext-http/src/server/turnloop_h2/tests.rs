@@ -1,7 +1,7 @@
 //! Unit tests for the parts of the HTTP/2 binding that have no transport.
 //!
-//! The transport itself is covered by h2spec against a real Perry server
-//! (`docs/turnloop/http2b-report.md`); what is tested here is the arithmetic
+//! The transport itself is covered by h2spec against a real Perry
+//! server; what is tested here is the arithmetic
 //! and the header translation, because both have failure modes that a passing
 //! h2spec run would not distinguish from a passing one.
 
@@ -24,7 +24,7 @@ fn header_value<'a>(headers: &'a [Header], name: &str) -> Option<&'a [u8]> {
 /// handler that set one ordinary header would take the whole session down.
 #[test]
 fn status_leads_the_response_block() {
-    let headers = response_headers(200, &[("X-Thing".to_string(), "1".to_string())], Some(3));
+    let headers = response_headers(200, &[("X-Thing".to_string(), "1".to_string())]);
     assert_eq!(headers[0].name, ":status");
     assert_eq!(headers[0].value, b"200");
 }
@@ -44,7 +44,6 @@ fn connection_specific_fields_are_dropped() {
             ("Proxy-Connection".to_string(), "keep-alive".to_string()),
             ("X-Kept".to_string(), "yes".to_string()),
         ],
-        None,
     );
     for banned in [
         "connection",
@@ -104,7 +103,6 @@ fn a_produced_response_block_passes_the_core() {
             ("Connection".to_string(), "close".to_string()),
             ("X-Thing".to_string(), "1".to_string()),
         ],
-        Some(0),
     );
     server
         .send_headers(id, &headers, true)
@@ -123,54 +121,24 @@ fn bodyless_responses_are_recognized() {
     assert!(!body_forbidden(404, false));
 }
 
-/// `content-length` is only synthesized when the caller did not set one — two
-/// `content-length` fields is `protocol("invalid content-length")`.
-#[test]
-fn content_length_is_not_duplicated() {
-    let headers = response_headers(
-        200,
-        &[("Content-Length".to_string(), "7".to_string())],
-        Some(3),
-    );
-    let lengths: Vec<_> = headers
-        .iter()
-        .filter(|h| h.name == "content-length")
-        .collect();
-    assert_eq!(lengths.len(), 1);
-    assert_eq!(lengths[0].value, b"7");
-}
-
 /// `session.localSettings` has to report what the core advertises, not what the
 /// options object asked for: `Limits` clamps, and a session that reported the
 /// unclamped request would be telling JS something the peer was never told.
 #[test]
 fn advertised_settings_report_the_clamped_values() {
-    let mut requested = Http2SettingsState::default();
-    requested.max_concurrent_streams = u32::MAX;
-    requested.max_frame_size = 1024;
-    requested.max_header_list_size = 16;
+    let requested = Http2SettingsState {
+        max_concurrent_streams: u32::MAX,
+        given: 1 << 3,
+        max_frame_size: 1024,
+        max_header_list_size: 16,
+        ..Default::default()
+    };
     let out = advertised_settings(&requested, Role::Server);
-    assert_eq!(out.max_concurrent_streams, 128);
+    assert_eq!(out.max_concurrent_streams, 10_000);
     assert_eq!(out.max_frame_size, 16_384);
-    assert_eq!(out.max_header_list_size, 4_096);
+    assert_eq!(out.max_header_list_size, 16);
     // A server never offers push.
     assert!(!out.enable_push);
-}
-
-/// `Limits::streams` is both the advertisement and the size of the core's
-/// stream table, so an unlimited request cannot be honoured literally — and
-/// `Connection::new` refuses `streams == 0` outright.
-#[test]
-fn clamped_stream_limits_are_constructible() {
-    for requested in [0u32, 1, 100, u32::MAX] {
-        let mut settings = Http2SettingsState::default();
-        settings.max_concurrent_streams = requested;
-        let advertised = advertised_settings(&settings, Role::Server);
-        let mut limits = Limits::default();
-        limits.streams = advertised.max_concurrent_streams as usize;
-        limits.frame_size = advertised.max_frame_size as usize;
-        limits.header_list = advertised.max_header_list_size as usize;
-        Connection::new(Role::Server, limits)
-            .unwrap_or_else(|e| panic!("streams={requested} rejected: {}", e.code));
-    }
+    let unnamed = advertised_settings(&Http2SettingsState::default(), Role::Server);
+    assert_eq!(unnamed.max_concurrent_streams, u32::MAX, "no limit is sent");
 }

@@ -4,7 +4,7 @@ use perry_hir::types::Type;
 use perry_hir::{Expr, Function, Module, Stmt};
 
 use super::split_regions::{
-    is_region_function, region_param_proofs, split_large_bodies_with, Limits,
+    Limits, is_region_function, region_param_proofs, split_large_bodies_with,
 };
 
 fn lower_src(src: &str) -> Module {
@@ -33,8 +33,6 @@ fn tiny(closures: bool) -> Limits {
         guard_min: 4,
         chunk_min: 4,
         closures,
-        sink: true,
-        typed: true,
         max_regions: usize::MAX,
         interface_nodes: 0,
     }
@@ -59,10 +57,10 @@ fn body_has_call_to(body: &[Stmt], id: u32) -> bool {
     for s in body {
         perry_hir::walker::stmt_any_expr(s, &mut |e| {
             fn walk(e: &Expr, id: u32, found: &mut bool) {
-                if let Expr::RegionCall { callee, .. } = e {
-                    if matches!(callee.as_ref(), Expr::FuncRef(f) if *f == id) {
-                        *found = true;
-                    }
+                if let Expr::RegionCall { callee, .. } = e
+                    && matches!(callee.as_ref(), Expr::FuncRef(f) if *f == id)
+                {
+                    *found = true;
                 }
                 perry_hir::walker::walk_expr_children(e, &mut |c| walk(c, id, found));
             }
@@ -244,8 +242,6 @@ fn small_bodies_are_left_alone() {
             guard_min: 24,
             chunk_min: 200,
             closures: true,
-            sink: true,
-            typed: true,
             max_regions: usize::MAX,
             interface_nodes: 40,
         },
@@ -285,10 +281,11 @@ fn field_initializer_closures_are_seen_by_the_cheap_exit_and_split() {
             m.functions.is_empty(),
             "fixture must have no ordinary functions"
         );
-        assert!(m
-            .init
-            .iter()
-            .all(|s| !matches!(s, Stmt::Expr(Expr::Closure { .. }))));
+        assert!(
+            m.init
+                .iter()
+                .all(|s| !matches!(s, Stmt::Expr(Expr::Closure { .. })))
+        );
         let made = split_large_bodies_with(&mut m, tiny(false));
         assert!(made > 0, "{prefix}field closure skipped");
     }
@@ -403,14 +400,16 @@ fn namespace_expansion_in_a_closure_does_not_inflate_its_parent() {
         ..tiny(false)
     };
     assert!(super::split_regions::split_large_bodies_with_cost(&mut m, limits, &|_| 2000,) > 0);
-    assert!(regions(&m)
-        .iter()
-        .all(|f| !f.name.starts_with("C::method#region_")));
+    assert!(
+        regions(&m)
+            .iter()
+            .all(|f| !f.name.starts_with("C::method#region_"))
+    );
 }
 #[cfg(feature = "native-frontend-host")]
 #[test]
 fn native_lineage_split_function_and_closure_regions_keep_exact_parent_origins() {
-    let body="let h=17; if(typeof x==='string'){const up=x.toUpperCase();const n=up.length+x.length;h=(h*31+n)%1000003;} const g=y[0]; h=(h*31+(g|0))%1000003;return h;";
+    let body = "let h=17; if(typeof x==='string'){const up=x.toUpperCase();const n=up.length+x.length;h=(h*31+n)%1000003;} const g=y[0]; h=(h*31+(g|0))%1000003;return h;";
     for closure in [false, true] {
         let source = if closure {
             format!("function outer(){{return function big(x:any,y:any){{{body}}};}}")

@@ -21,22 +21,17 @@ mod fastify_net;
 mod init;
 mod method_dispatch;
 mod property_dispatch;
-mod sqlite;
 
 // Re-export the no_mangle FFI entry points and helper dispatchers that the
 // rest of the crate (and the linker) reach by their original paths. The
 // `#[unsafe(no_mangle)]` symbols are already exported objects; the explicit
 // re-exports keep `crate::common::dispatch::<name>` resolving for in-crate
 // callers and keep the sub-module dispatchers visible to each other.
-pub use init::{
-    js_handle_own_property_names_dispatch, js_handle_property_set_dispatch,
-    js_handle_prototype_dispatch, js_stdlib_init_dispatch,
-};
-pub use method_dispatch::js_handle_method_dispatch;
-pub use property_dispatch::js_handle_property_dispatch;
 
-#[cfg(feature = "database-sqlite")]
-pub(crate) use sqlite::{dispatch_sqlite_db, dispatch_sqlite_stmt};
+pub use init::{js_handle_prototype_dispatch, js_stdlib_init_dispatch};
+pub(crate) use method_dispatch::js_handle_method_dispatch;
+pub use method_dispatch::js_handle_method_missing;
+pub(crate) use property_dispatch::js_handle_property_dispatch;
 
 #[cfg(all(
     feature = "external-net-pump",
@@ -44,6 +39,16 @@ pub(crate) use sqlite::{dispatch_sqlite_db, dispatch_sqlite_stmt};
     not(target_os = "android")
 ))]
 pub(crate) use fastify_net::dispatch_external_net_socket;
+
+pub(crate) fn install_readline(
+    method: super::feature_hooks::MethodArm,
+    property: super::feature_hooks::PropertyArm,
+    prototype: super::feature_hooks::HandleArm,
+) {
+    method_dispatch::install_readline(method);
+    property_dispatch::install_readline(property);
+    init::install_readline(prototype);
+}
 
 // ---- per-feature installs (see `super::feature_hooks`) ----
 //
@@ -137,5 +142,5 @@ pub(crate) fn install_fetch() {
 pub(crate) const TAG_UNDEFINED_F64: f64 = f64::from_bits(0x7FFC_0000_0000_0001);
 #[cfg(feature = "external-http-client-pump")]
 pub(crate) fn nanbox_handle_value(handle: i64) -> f64 {
-    perry_runtime::value::js_nanbox_pointer(handle as i64)
+    perry_runtime::value::js_nanbox_pointer(handle)
 }

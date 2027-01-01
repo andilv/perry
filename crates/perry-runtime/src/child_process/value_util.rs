@@ -1,8 +1,8 @@
 use super::*;
 
-use crate::closure::{js_closure_get_capture_ptr, ClosureHeader};
-use crate::object::{js_object_get_field_by_name_f64, js_object_set_field_by_name, ObjectHeader};
-use crate::string::{js_string_from_bytes, StringHeader};
+use crate::closure::{ClosureHeader, js_closure_get_capture_ptr};
+use crate::object::{ObjectHeader, js_object_get_field_by_name_f64, js_object_set_field_by_name};
+use crate::string::{StringHeader, js_string_from_bytes};
 use crate::value::JSValue;
 
 #[inline]
@@ -61,11 +61,7 @@ pub(crate) fn cp_array_ptr(value: f64) -> Option<*mut crate::array::ArrayHeader>
         if crate::gc_type_is_array!(t) || t == crate::gc::GC_TYPE_LAZY_ARRAY {
             // Resolve a forwarding stub left by a grown array (#233).
             let live = crate::array::clean_arr_ptr_mut(raw as *mut crate::array::ArrayHeader);
-            if live.is_null() {
-                None
-            } else {
-                Some(live)
-            }
+            if live.is_null() { None } else { Some(live) }
         } else {
             None
         }
@@ -160,14 +156,14 @@ pub(crate) fn cp_value_to_bytes(value: f64) -> Vec<u8> {
     let bits = value.to_bits();
     if JSValue::from_bits(bits).is_pointer() {
         let raw = (bits & crate::value::POINTER_MASK) as usize;
-        if raw >= 0x10000 {
-            if let Some(bytes) = crate::buffer::bytes::no_gc(|scope| {
+        if raw >= 0x10000
+            && let Some(bytes) = crate::buffer::bytes::no_gc(|scope| {
                 crate::buffer::bytes::bytes(value, scope)
                     .ok()
                     .map(<[u8]>::to_vec)
-            }) {
-                return bytes;
-            }
+            })
+        {
+            return bytes;
         }
     }
     // Otherwise stringify.
@@ -189,7 +185,7 @@ pub(crate) unsafe fn cp_read_string_header(ptr: i64) -> String {
     let sh = ptr as *const StringHeader;
     let len = (*sh).byte_len as usize;
     let data = (sh as *const u8).add(std::mem::size_of::<StringHeader>());
-    String::from_utf8_lossy(std::slice::from_raw_parts(data, len)).into_owned()
+    crate::string::to_owned_utf8(std::slice::from_raw_parts(data, len))
 }
 
 /// Collect a NaN-boxed args value (array of strings) into owned Rust strings.

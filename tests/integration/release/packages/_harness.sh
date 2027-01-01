@@ -9,7 +9,7 @@
 #   - exit 1 with "FAIL <name>"  on byte-mismatch / compile / run failure
 #   - exit 0 with "SKIP <name> reason"  if a required backend isn't reachable
 #     (the harness counts SKIP separately from PASS/FAIL — they're not
-#     gate-blocking under --gate-0.6.0 if --allow-skip covers them at the
+#     gate-blocking under --gate if --allow-skip covers them at the
 #     tier level)
 #
 # Usage:
@@ -20,7 +20,6 @@
 # Env:
 #   PERRY_BIN                 path to perry (default: target/release/perry)
 #   PERRY_TEST_SUMMARY_OUT    write JSON summary here (no-op if unset)
-#   PERRY_RELEASE_SWEEP_QUICK if "1", fixtures may shorten their workload
 
 set -uo pipefail
 

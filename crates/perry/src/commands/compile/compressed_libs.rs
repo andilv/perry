@@ -25,7 +25,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 
 /// Extension appended to a bundled archive to mark it zstd-compressed.
 const COMPRESSED_EXT: &str = "zst";
@@ -107,13 +107,14 @@ pub(super) fn decompressed_archive(compressed: &Path, lib_name: &str) -> Result<
     }
 }
 
-/// Root directory for decompressed archives. Honors `PERRY_LIB_CACHE_DIR`,
+/// Root directory for decompressed archives, and for what reading archives found
+/// ([`super::kept_digests`]). Honors `PERRY_LIB_CACHE_DIR`,
 /// otherwise the platform cache dir, otherwise the system temp dir.
-fn cache_root() -> Result<PathBuf> {
-    if let Ok(dir) = std::env::var("PERRY_LIB_CACHE_DIR") {
-        if !dir.is_empty() {
-            return Ok(PathBuf::from(dir));
-        }
+pub(super) fn cache_root() -> Result<PathBuf> {
+    if let Ok(dir) = std::env::var("PERRY_LIB_CACHE_DIR")
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir));
     }
     let base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
     Ok(base.join("perry").join("libs"))

@@ -10,8 +10,8 @@
 
 use crate::app::str_from_header;
 use crate::jni_bridge;
-use jni::objects::JObject;
 use jni::JValue;
+use jni::objects::JObject;
 
 /// Create a PerryChartView with the requested kind (0=line, 1=bar, 2=pie)
 /// and layout size hint.
@@ -41,8 +41,8 @@ pub fn create(kind: i64, width: f64, height: f64) -> i64 {
             },
             Err(_) => {
                 if env.exception_check() {
-                    let _ = env.exception_describe();
-                    let _ = env.exception_clear();
+                    env.exception_describe();
+                    env.exception_clear();
                 }
                 0
             }

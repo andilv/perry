@@ -5,7 +5,7 @@
 //! is a sibling of `mod.rs`, so every relative path resolves identically.
 
 // ---------------------------------------------------------------------------
-// The per-module migration ledger (RFC step 3).
+// The per-module migration ledger.
 //
 // "Migrate one family at a time [...] `#[deny]` the escape hatch per-module as
 // each module finishes, so migrated code cannot regress." Rust has no attribute
@@ -247,7 +247,7 @@ fn escape_hatch_uses(src: &str) -> Vec<(usize, String)> {
 #[cfg(test)]
 mod migration_ledger {
     use super::{
-        escape_hatch_uses, MIGRATED_MODULES, RAW_API_PUBLIC_EXCEPTIONS, RAW_ROOTING_API_SRC,
+        MIGRATED_MODULES, RAW_API_PUBLIC_EXCEPTIONS, RAW_ROOTING_API_SRC, escape_hatch_uses,
     };
 
     /// Every `pub`-ish item declared in `temp_root.rs`, as

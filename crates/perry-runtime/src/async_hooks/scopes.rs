@@ -1,6 +1,6 @@
 //! Exception-safe entry and cleanup for async-resource execution scopes.
 
-use super::{after, before, destroy, init_resource, AsyncResourceIds};
+use super::{AsyncResourceIds, after, before, destroy, init_resource};
 
 const TAG_UNDEFINED_F64: f64 = f64::from_bits(crate::value::TAG_UNDEFINED);
 
@@ -146,10 +146,10 @@ fn try_leave_scope(async_id: u64, promise: bool) -> Result<(), crate::exception:
         Ok(value) => Ok(scope.root_nanbox_f64(value)),
         Err(error) => Err(error.root(&scope)),
     };
-    if let Some(action) = crate::async_context::pop_context_guard() {
-        if result.is_err() {
-            crate::async_context::apply_context_guard(action);
-        }
+    if let Some(action) = crate::async_context::pop_context_guard()
+        && result.is_err()
+    {
+        crate::async_context::apply_context_guard(action);
     }
     if let Some(action) = crate::async_context::pop_context_guard() {
         crate::async_context::apply_context_guard(action);

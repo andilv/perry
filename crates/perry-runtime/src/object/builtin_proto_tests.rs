@@ -549,6 +549,66 @@ fn the_iterator_prototypes_are_sealed_and_add_locked() {
     }
 }
 
+/// The Map, Set and String iterator prototypes take the program's members, but
+/// no `return` (`LockHolder::close_locked`): a typed `for...of` over one of
+/// their collections makes no iterator to close. Whichever funnel reports the
+/// add, and `Reflect.set` / `Reflect.defineProperty` see the refusal too. The
+/// RegExp String iterator prototype, whose loops close, takes it.
+#[test]
+fn the_collection_iterator_prototypes_gain_no_return() {
+    use super::super::iterator_prototypes as protos;
+    let _lock = crate::gc::global_side_table_test_lock();
+    let _no_move = crate::gc::GcSuppressScope::new();
+    let refused = || Some(Violation::Add(".return".into()));
+    let key = |name: &[u8]| {
+        let s = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
+        crate::value::js_nanbox_string(s as i64)
+    };
+    unsafe {
+        for (family, name) in [
+            (MAP_ITERATOR_FAMILY, "%MapIteratorPrototype%"),
+            (SET_ITERATOR_FAMILY, "%SetIteratorPrototype%"),
+            (STRING_ITERATOR_FAMILY, "%StringIteratorPrototype%"),
+        ] {
+            assert_eq!(locked_object_name(family), name);
+            let proto = crate::object::js_object_alloc(0, 2);
+            add_key(proto, b"k", 1.0);
+            seal_object_family(proto, family);
+            let meta = meta_of(proto);
+            let add = |key| locked_violation(proto, meta, Mutation::Add(Key::Bytes(key)));
+            let define = |key| locked_violation(proto, meta, Mutation::Redefine(Key::Bytes(key)));
+            assert_eq!(add(b"return"), refused(), "{name}");
+            assert_eq!(define(b"return"), refused(), "{name}");
+            for open in [&b"returns"[..], b"throw", b"constructor"] {
+                assert_eq!(add(open), None, "{name}");
+                assert_eq!(define(open), None, "{name}");
+            }
+            let twin = |name: &[u8]| {
+                let twin = crate::object::js_object_alloc(0, 2);
+                add_key(twin, b"k", 1.0);
+                add_key(twin, name, 2.0);
+                Mutation::Stamp((*twin).parent_class_id)
+            };
+            assert_eq!(locked_violation(proto, meta, twin(b"return")), refused());
+            assert_eq!(locked_violation(proto, meta, twin(b"other")), None);
+            let value = crate::value::js_nanbox_pointer(proto as i64);
+            assert!(lock_refuses_write(value, key(b"return")), "{name}");
+            assert!(!lock_refuses_write(value, key(b"other")), "{name}");
+        }
+        // The prototypes the realm builds carry these families.
+        protos::ensure_iterator_prototypes();
+        for (class_id, refuses) in [
+            (crate::collection_iter_object::MAP_ITERATOR_CLASS_ID, true),
+            (crate::collection_iter_object::SET_ITERATOR_CLASS_ID, true),
+            (crate::string::STRING_ITERATOR_CLASS_ID, true),
+            (crate::regex::REGEXP_STRING_ITERATOR_CLASS_ID, false),
+        ] {
+            let proto = protos::iterator_prototype_for_class_id(class_id).expect("a prototype");
+            assert_eq!(lock_refuses_write(proto, key(b"return")), refuses);
+        }
+    }
+}
+
 /// DEC 250 (i): an index add on `%Array.prototype%` / `%Object.prototype%`
 /// is refused for the program only; the runtime's definitions pass.
 #[test]
@@ -852,9 +912,8 @@ fn reflect_reports_a_refused_write_as_false() {
             key(b"zz")
         ));
 
-        let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
         let set = crate::exception::catch_js_throw(|| {
-            crate::proxy::js_reflect_set(pv, key(b"zz"), 1.0, undefined)
+            crate::proxy::js_reflect_set(pv, key(b"zz"), 1.0, pv)
         })
         .expect("Reflect.set reports, never throws, a refused write");
         assert_eq!(set.to_bits(), crate::value::TAG_FALSE);
@@ -875,7 +934,7 @@ fn reflect_reports_a_refused_write_as_false() {
 /// WPLK1: `constructor` of a built-in prototype is an exempt key (owner
 /// ruling 2026-11-03), not an exempt mutation: after its delete, defining it
 /// again is an add of the same key and is admitted
-/// (test_gap_11868_object_constructor_intrinsic, test_gap_anon_descriptor_semantics).
+/// (language/object/object-constructor-intrinsic, language/object/anon-descriptor-semantics).
 #[test]
 fn an_exempt_constructor_is_never_refused_as_an_add() {
     let _lock = crate::gc::global_side_table_test_lock();
@@ -1020,14 +1079,14 @@ fn the_collection_and_string_iterator_prototypes_lock_their_image_and_take_adds(
     }
 }
 
-/// A method `call_unknown_collection_method` reaches whose body dispatches
+/// A method `get_and_call_member` reaches whose body dispatches
 /// its own name by name again: a recursion of runtime frames only, no
 /// compiled prologue in the cycle.
 extern "C" fn redispatching_method_fixture(
     _closure: *const crate::closure::ClosureHeader,
     this: crate::closure::JsThis,
 ) -> f64 {
-    unsafe { call_unknown_collection_method(this.as_f64(), b"foo", &[]) }
+    unsafe { get_and_call_member(this.as_f64(), b"foo", &[], std::ptr::null()) }
 }
 
 /// A body that invokes a DIFFERENT name through the same lookup (the
@@ -1036,7 +1095,7 @@ extern "C" fn other_name_fixture(
     _closure: *const crate::closure::ClosureHeader,
     this: crate::closure::JsThis,
 ) -> f64 {
-    unsafe { call_unknown_collection_method(this.as_f64(), b"bar", &[]) }
+    unsafe { get_and_call_member(this.as_f64(), b"bar", &[], std::ptr::null()) }
 }
 
 extern "C" fn seven_fixture(
@@ -1078,14 +1137,14 @@ fn unknown_collection_method_recursion_throws_the_stack_range_error() {
         add_key(obj, b"baz", baz.get_nanbox_f64());
         add_key(obj, b"bar", bar.get_nanbox_f64());
 
-        let nested = call_unknown_collection_method(recv.get_nanbox_f64(), b"baz", &[]);
+        let nested = get_and_call_member(recv.get_nanbox_f64(), b"baz", &[], std::ptr::null());
         assert_eq!(
             nested, 7.0,
             "a nested call of another name is an ordinary call"
         );
 
         let thrown = crate::exception::catch_js_throw(|| {
-            call_unknown_collection_method(recv.get_nanbox_f64(), b"foo", &[])
+            get_and_call_member(recv.get_nanbox_f64(), b"foo", &[], std::ptr::null())
         });
         let exception = match thrown {
             Ok(value) => panic!(

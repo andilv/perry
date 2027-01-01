@@ -1,8 +1,7 @@
-use perry_codegen::{compile_module, AppMetadata, CompileOptions};
+use perry_codegen::{AppMetadata, CompileOptions, compile_module};
 use perry_hir::types::{ObjectType, PropertyInfo, Type};
 use perry_hir::{
-    ArrayElement, BinaryOp, CompareOp, Expr, Function, Interface, Module, ModuleInitKind, Stmt,
-    UpdateOp,
+    ArrayElement, BinaryOp, CompareOp, Expr, Function, Interface, Module, Stmt, UpdateOp,
 };
 
 fn empty_opts() -> CompileOptions {
@@ -37,7 +36,7 @@ fn empty_opts() -> CompileOptions {
         constructor_param_counts: Default::default(),
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
-        imported_enums: Vec::new(),
+        imported_enums: Default::default(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -52,7 +51,7 @@ fn empty_opts() -> CompileOptions {
         program_has_worker: false,
         program_has_thread_agents: false,
         needs_stdlib: false,
-        program_is_synchronous: false,
+        program_is_synchronous: true,
         needs_ui: false,
         needs_geisterhand: false,
         geisterhand_port: 7676,
@@ -73,10 +72,11 @@ fn empty_opts() -> CompileOptions {
         module_init_deps: Vec::new(),
         program_has_tla: false,
         program_may_register_loader_hooks: false,
-        performance_now_is_clock: false,
-        process_stdio_unlinked: false,
+        performance_now_is_clock: false.into(),
+        process_stdio_unlinked: false.into(),
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
+        is_import_call_target: false,
         namespace_adopts_cjs_exports: false,
         debug_locations: false,
         module_source: None,
@@ -110,21 +110,8 @@ fn object_type(fields: &[(&str, Type)]) -> Type {
 
 fn base_module(name: &str, body: Vec<Stmt>, interfaces: Vec<Interface>) -> Module {
     Module {
-        native_class_image: None,
-        native_module_facts: None,
-        browser_code_type: None,
-        native_script_completion_local: None,
-        native_function_sources: std::collections::HashMap::new(),
-        native_function_kinds: std::collections::HashMap::new(),
-        byte_offset: 0,
         name: name.to_string(),
-        imports: Vec::new(),
-        exports: Vec::new(),
-        classes: Vec::new(),
         interfaces,
-        type_aliases: Vec::new(),
-        enums: Vec::new(),
-        globals: Vec::new(),
         functions: vec![Function {
             byte_offset: 0,
             id: 1,
@@ -143,41 +130,7 @@ fn base_module(name: &str, body: Vec<Stmt>, interfaces: Vec<Interface>) -> Modul
             was_unrolled: false,
             construct_only: false,
         }],
-        init_is_strict: false,
-        init: Vec::new(),
-        classic_for_lexical_bindings: std::collections::HashSet::new(),
-        module_lexical_ids: Default::default(),
-        exported_native_instances: Vec::new(),
-        exported_func_return_native_instances: Vec::new(),
-        exported_objects: Vec::new(),
-        exported_functions: Vec::new(),
-        script_global_functions: Vec::new(),
-        references_global_this: false,
-        annexb_global_undefined_names: Vec::new(),
-        widgets: Vec::new(),
-        tools: Vec::new(),
-        uses_fetch: false,
-        uses_webassembly: false,
-        extern_funcs: Vec::new(),
-        init_was_unrolled: false,
-        has_top_level_await: false,
-        async_init_function: None,
-        init_kind: ModuleInitKind::Eager,
-        async_step_closures: std::collections::HashSet::new(),
-        closure_display_names: std::collections::HashMap::new(),
-        class_display_names: std::collections::HashMap::new(),
-        non_constructor_funcs: Default::default(),
-        closure_source_text: std::collections::HashMap::new(),
-        class_source_text: std::collections::HashMap::new(),
-        async_generator_funcs: std::collections::HashSet::new(),
-        local_source_spans: std::collections::HashMap::new(),
-        gen_param_prologue_len: std::collections::HashMap::new(),
-        class_family_syntax: None,
-        requested_modules: Vec::new(),
-        locally_redeclared_imports: Vec::new(),
-        type_exports: Vec::new(),
-        type_augmentations: Vec::new(),
-        imported_globals: Vec::new(),
+        ..Module::new("")
     }
 }
 
@@ -560,6 +513,34 @@ fn c262_array_spread_uses_strict_iterator_append_and_preserves_holes() {
         ir.contains("call i64 @js_array_spread_append"),
         "spread operands should go through strict iterator materialization"
     );
+}
+
+#[test]
+fn a_leading_spread_is_the_birth_of_the_array_literal() {
+    let list = |value| Stmt::Let {
+        lexical: false,
+        byte_offset: 0,
+        id: 1,
+        name: "iter".to_string(),
+        ty: Type::Any,
+        mutable: false,
+        init: Some(Expr::Array(vec![Expr::Number(value)], None)),
+    };
+    let literal = Expr::ArraySpread(vec![
+        ArrayElement::Spread(Expr::LocalGet(1)),
+        ArrayElement::Expr(Expr::Number(1.0)),
+        ArrayElement::Spread(Expr::LocalGet(1)),
+    ]);
+    let module = base_module(
+        "leading_spread.ts",
+        vec![list(2.0), Stmt::Return(Some(literal), 0)],
+        Vec::new(),
+    );
+    let ir = ir_for(module);
+    let count = |callee: &str| ir.matches(&format!("call i64 @{callee}(")).count();
+    assert_eq!(count("js_array_spread_first"), 1, "{ir}");
+    assert_eq!(count("js_array_spread_append"), 1, "{ir}");
+    assert_eq!(count("js_array_literal_push"), 1, "{ir}");
 }
 
 #[test]

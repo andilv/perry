@@ -8,13 +8,19 @@
 use anyhow::Result;
 use perry_diagnostics::{Diagnostic, DiagnosticCode, Diagnostics, FileId, SourceCache, Span};
 use std::path::Path;
-use swc_common::{input::StringInput, sync::Lrc, BytePos, FileName, SourceMap};
+use swc_common::{BytePos, FileName, SourceMap, input::StringInput, sync::Lrc};
 use swc_ecma_ast::{Module, ModuleItem, Program, Script};
-use swc_ecma_parser::{lexer::Lexer, EsSyntax, Parser, Syntax, TsSyntax};
+use swc_ecma_parser::{
+    EsSyntax, Parser, Syntax, TsSyntax,
+    error::{Error, SyntaxError},
+    lexer::Lexer,
+};
 use swc_ecma_visit::{VisitMut, VisitMutWith};
 
 pub mod defines;
 mod function_params;
+pub mod reads;
+pub mod run_time_text;
 pub use function_params::{function_parameter_patterns, into_function_parameter_patterns};
 
 // Re-export AST types for consumers that need to inspect the AST
@@ -22,6 +28,22 @@ pub use swc_ecma_ast;
 
 // Re-export Spanned trait for getting spans from AST nodes
 pub use swc_common::Spanned;
+
+/// Why a file does not parse, and where: a span of the source as the caller
+/// gave it, 1-based as every SWC span.
+#[derive(Debug)]
+pub struct SyntaxFailure {
+    pub message: String,
+    pub span: swc_common::Span,
+}
+
+impl std::fmt::Display for SyntaxFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Parse error: {}", self.message)
+    }
+}
+
+impl std::error::Error for SyntaxFailure {}
 
 /// Result of parsing a TypeScript file.
 #[derive(Debug)]
@@ -68,22 +90,12 @@ pub fn parse_typescript_with_cache(
     );
     let mut diagnostics = Diagnostics::new();
 
-    let (mut module, mut parser) =
-        parse_source_file_with_typescript_fallback(&source_file, filename, &parse_source).map_err(
-            |e| {
-                // Convert SWC error to our diagnostic
-                let span = normalized.perry_span(e.span(), source_file.start_pos, file_id);
-                let diag =
-                    Diagnostic::error(DiagnosticCode::ParseError, format!("{}", e.kind().msg()))
-                        .with_span(span)
-                        .build();
-                diagnostics.push(diag);
-                anyhow::anyhow!("Parse error: {}", e.kind().msg())
-            },
-        )?;
+    let (mut module, errors) =
+        parse_source_file_with_typescript_fallback(&source_file, filename, parse_source)
+            .map_err(|e| normalized.failure(&e, source_file.start_pos))?;
     normalized.remap_module_spans(&mut module, source_file.start_pos);
     // Collect recoverable errors as warnings
-    for error in parser.take_errors() {
+    for error in errors {
         let span = normalized.perry_span(error.span(), source_file.start_pos, file_id);
         diagnostics.push(
             Diagnostic::warning(
@@ -133,13 +145,19 @@ pub fn parse_typescript_with_warnings(
         parse_source.clone(),
     );
 
-    let (mut module, mut parser) =
+    let (mut module, errors) =
         parse_source_file_with_typescript_fallback(&source_file, filename, &source_file.src)
-            .map_err(|e| anyhow::anyhow!("Parse error: {:?}", e))?;
+            .map_err(|e| normalized.failure(&e, source_file.start_pos))?;
     normalized.remap_module_spans(&mut module, source_file.start_pos);
     // Check for recoverable errors
-    for error in parser.take_errors() {
-        warnings.push(format!("Parse warning: {:?}", error));
+    for error in errors {
+        let span = normalized.swc_span(error.span(), source_file.start_pos);
+        let before = &source.as_bytes()[..source.len().min(span.lo.0.saturating_sub(1) as usize)];
+        let line = before.iter().filter(|byte| **byte == b'\n').count() + 1;
+        warnings.push(format!(
+            "Parse warning: {filename}:{line}: {}",
+            error.kind().msg()
+        ));
     }
 
     Ok(module)
@@ -158,25 +176,26 @@ fn parser_for_source_file_with_syntax<'a>(
     Parser::new_from(lexer)
 }
 
-fn parse_source_file_with_typescript_fallback<'a>(
-    source_file: &'a swc_common::SourceFile,
+/// The module and the errors the parser recovered from.
+fn parse_source_file_with_typescript_fallback(
+    source_file: &swc_common::SourceFile,
     filename: &str,
     source: &str,
-) -> swc_ecma_parser::PResult<(Module, Parser<Lexer<'a>>)> {
+) -> swc_ecma_parser::PResult<(Module, Vec<Error>)> {
     let syntax = syntax_for_filename(filename);
     let is_typescript = matches!(syntax, Syntax::Typescript(_));
     let mut parser = parser_for_source_file_with_syntax(source_file, syntax);
 
     match parse_module_or_script(&mut parser, filename) {
-        Ok(module) => Ok((module, parser)),
+        Ok(parsed) => Ok(parsed),
         Err(first_error) => {
             if !is_typescript && source_looks_like_typescript(source) {
                 let mut retry_parser = parser_for_source_file_with_syntax(
                     source_file,
                     typescript_syntax_for_filename(filename),
                 );
-                if let Ok(module) = parse_module_or_script(&mut retry_parser, filename) {
-                    return Ok((module, retry_parser));
+                if let Ok(parsed) = parse_module_or_script(&mut retry_parser, filename) {
+                    return Ok(parsed);
                 }
             }
             Err(first_error)
@@ -339,15 +358,25 @@ fn source_looks_like_typescript(source: &str) -> bool {
 fn parse_module_or_script(
     parser: &mut Parser<Lexer<'_>>,
     filename: &str,
-) -> swc_ecma_parser::PResult<Module> {
-    if should_parse_unambiguous_program(filename) {
+) -> swc_ecma_parser::PResult<(Module, Vec<Error>)> {
+    let module = if should_parse_unambiguous_program(filename) {
         // Let SWC's lexer and parser identify real top-level module items. In
         // particular, this keeps template expressions, nested templates, and
         // regex literals synchronized without maintaining a second partial
         // JavaScript lexer here.
-        parser.parse_program().map(program_to_module)
+        parser.parse_program().map(program_to_module)?
     } else {
-        parser.parse_module()
+        parser.parse_module()?
+    };
+    let mut errors = parser.take_errors();
+    // The parser recovers from a body the source ends in, as if it were
+    // closed. That program is not the one that was written: `for (;;) {` runs
+    // for ever.
+    match errors.iter().position(
+        |error| matches!(error.kind(), SyntaxError::Expected(_, found) if found == "<eof>"),
+    ) {
+        Some(index) => Err(errors.swap_remove(index)),
+        None => Ok((module, errors)),
     }
 }
 
@@ -385,17 +414,18 @@ pub fn file_is_es_module_by_format(filename: &str) -> bool {
 }
 
 fn file_is_in_esm_package_context(filename: &str) -> bool {
+    use reads::AskPath;
     let path = Path::new(filename);
     let mut current = Path::new(filename).parent();
     while let Some(dir) = current {
         let package_json = dir.join("package.json");
-        if package_json.exists() {
-            if let Ok(content) = std::fs::read_to_string(&package_json) {
-                // Node stops at the nearest package scope. A nested
-                // `{ "type": "commonjs" }` must not fall through to an
-                // ancestor package that declares ESM.
-                return package_json_declares_esm_context(&content, dir, path);
-            }
+        if package_json.ask_exists()
+            && let Ok(content) = reads::read_to_string(&package_json)
+        {
+            // Node stops at the nearest package scope. A nested
+            // `{ "type": "commonjs" }` must not fall through to an
+            // ancestor package that declares ESM.
+            return package_json_declares_esm_context(&content, dir, path);
         }
         current = dir.parent();
     }
@@ -760,7 +790,18 @@ impl NormalizedSource {
 
     fn perry_span(&self, span: swc_common::Span, file_start: BytePos, file_id: FileId) -> Span {
         let span = self.swc_span(span, file_start);
-        Span::new(file_id, span.lo.0, span.hi.0)
+        Span::new(
+            file_id,
+            span.lo.0.saturating_sub(1),
+            span.hi.0.saturating_sub(1),
+        )
+    }
+
+    fn failure(&self, error: &Error, file_start: BytePos) -> SyntaxFailure {
+        SyntaxFailure {
+            message: error.kind().msg().into_owned(),
+            span: self.swc_span(error.span(), file_start),
+        }
     }
 
     fn remap_module_spans(&self, module: &mut Module, file_start: BytePos) {
@@ -840,10 +881,7 @@ fn scan_swc_class_syntax(source: &str) -> NormalizedSource {
     let mut masked_boundaries = masked.char_indices().map(|(i, _)| i).collect::<Vec<_>>();
     masked_boundaries.push(masked.len());
     let mut source_offset_for_masked = vec![0usize; masked.len() + 1];
-    for (masked_offset, source_offset) in masked_boundaries
-        .into_iter()
-        .zip(source_boundaries.into_iter())
-    {
+    for (masked_offset, source_offset) in masked_boundaries.into_iter().zip(source_boundaries) {
         source_offset_for_masked[masked_offset] = source_offset;
     }
     let bytes = masked.as_bytes();
@@ -952,17 +990,29 @@ fn normalize_swc_class_syntax(source: &str) -> String {
     normalize_swc_class_syntax_with_metadata(source).source
 }
 
-/// Utility to convert SWC span to our span type.
-///
-/// This is useful when processing SWC AST nodes and need to create
-/// diagnostics with proper span information.
-pub fn swc_span_to_span(swc_span: swc_common::Span, file_id: FileId) -> Span {
-    Span::new(file_id, swc_span.lo.0, swc_span.hi.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_body_the_source_ends_in_is_an_error() {
+        let open = [
+            "{",
+            "for (;;) {",
+            "function f() {",
+            "class A {",
+            "switch (1) {",
+            "try {",
+            "if (1) { a(); ",
+            "() => {",
+        ];
+        for source in open {
+            for file in ["open.cjs", "open.ts"] {
+                assert!(parse_typescript(source, file).is_err(), "{file}: {source}");
+            }
+        }
+        assert!(parse_typescript("{} class A {} '{'", "closed.cjs").is_ok());
+    }
 
     /// The gates in front of the two normalizer scans must only skip sources
     /// the scans would leave untouched: running the scan itself on each of
@@ -1642,7 +1692,7 @@ class C {
             .expect("expected duplicate-constructor diagnostic");
         assert_eq!(
             duplicate.span.start,
-            source.rfind("constructor").unwrap() as u32 + 1
+            source.rfind("constructor").unwrap() as u32
         );
     }
 
@@ -1682,7 +1732,7 @@ class C {
 
         assert_eq!(
             duplicate.span.start,
-            source.rfind("constructor").unwrap() as u32 + 1
+            source.rfind("constructor").unwrap() as u32
         );
     }
 
@@ -1840,10 +1890,10 @@ class C {
                     continue;
                 };
                 for decl in &var.decls {
-                    if let Some(init) = decl.init.as_deref() {
-                        if let swc_ecma_ast::Expr::Lit(swc_ecma_ast::Lit::Regex(re)) = init {
-                            seen = Some(re.exp.to_string());
-                        }
+                    if let Some(init) = decl.init.as_deref()
+                        && let swc_ecma_ast::Expr::Lit(swc_ecma_ast::Lit::Regex(re)) = init
+                    {
+                        seen = Some(re.exp.to_string());
                     }
                 }
             }

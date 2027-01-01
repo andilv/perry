@@ -15,17 +15,17 @@
 //! An iterator's `return` runs through the consumer's IteratorClose, a
 //! protocol call on the value GetIterator produced: what
 //! `v[Symbol.iterator]()` returned, not only `v` (CXCHK0 gap witnesses
-//! test_gap_10524_untyped_array_destructuring and the iterator-close
+//! language/destructuring/untyped-array-destructuring and the iterator-close
 //! family).
 //! A `new` of a generic class without a constructor of its own names its
 //! specialization (`S$num`), while the program constructs the class as
 //! written when its heritage is live (codegen `super_constructor::new`), so
 //! the written class's default constructor and field initializers run
-//! (CXCHK0 witnesses test_gap_6232_class_extends_array, the Map/Promise
-//! subclass family, test_gap_sp_live_super_defaults).
+//! (CXCHK0 witnesses language/class/class-extends-array, the Map/Promise
+//! subclass family, language/class/sp-live-super-defaults).
 //! A static accessor is found on the class object (and through it on a
 //! subclass), where the program reads it (CXCHK0 gap witnesses
-//! test_gap_class_name_length_own, test_gap_class_accessor_shape_facts and
+//! language/class/class-name-length-own, language/class/class-accessor-shape-facts and
 //! the static-accessor family).
 //! `instance`, `composed` and `for-in` fire only inside a transfer that
 //! `call`, `accessor`, `this` or `for-in`'s caller already activates (an
@@ -423,16 +423,20 @@ fn owned_async_module_body_is_active_only_when_its_module_runs() {
         ..FactsConfig::default()
     };
     let inactive = crate::activation(&[("t.ts".into(), &hir)], &cfg);
-    assert!(inactive
-        .live_dynamic_imports()
-        .expect("complete")
-        .is_empty());
+    assert!(
+        inactive
+            .live_dynamic_imports()
+            .expect("complete")
+            .is_empty()
+    );
     hir.async_init_function = Some(id);
     let active = crate::activation(&[("t.ts".into(), &hir)], &cfg);
-    assert!(active
-        .live_dynamic_imports()
-        .expect("complete")
-        .contains(&("t.ts".into(), "./target.ts".into())));
+    assert!(
+        active
+            .live_dynamic_imports()
+            .expect("complete")
+            .contains(&("t.ts".into(), "./target.ts".into()))
+    );
 }
 
 /// ACT3 (D2): a class whose static block runs feeds its methods' `this`
@@ -539,4 +543,151 @@ wrap<boolean>(Promise.resolve(true));
     assert!(active("wrap$bool"));
     assert!(!active("wrap"));
     assert!(active("hit"));
+}
+
+/// The primitive kinds of each binding `name` a specialization declares, in
+/// function order, and whether one of them is claimed a constant.
+fn specialized(src: &str, name: &str, sabotage: Option<&str>) -> (Vec<u16>, bool) {
+    let module = perry_parser::parse_typescript(src, "t.ts").unwrap();
+    let mut hir = perry_hir::lower_module(&module, "t", "t.ts").unwrap();
+    perry_hir::monomorphize_module(&mut hir);
+    let mut ids = Vec::new();
+    for f in hir.functions.iter().filter(|f| f.name.contains('$')) {
+        perry_hir::tdz_check::for_each_stmt_deep(&f.body, &mut |s| match s {
+            perry_hir::Stmt::Let { id, name: n, .. } if n == name => ids.push(*id),
+            _ => {}
+        });
+    }
+    assert!(!ids.is_empty(), "no specialization declares {name}");
+    let cfg = FactsConfig {
+        sabotage: sabotage.map(str::to_string),
+        ..FactsConfig::default()
+    };
+    let pf = crate::compute(&[("t.ts".into(), &hir)], &cfg);
+    let mb = pf.bindings_for("t.ts").unwrap();
+    let kinds = ids.iter().map(|id| {
+        let b = mb.locals.iter().find(|(i, _)| i == id).expect("facts");
+        assert!(!b.1.top, "{name} is unknown");
+        b.1.prims
+    });
+    let constant = mb.const_numbers.iter().any(|(id, _)| ids.contains(id));
+    (kinds.collect(), constant)
+}
+
+/// ECMA-262 10.2.3 and 9.1.1.1.5: the closure's store is a store of the
+/// binding of the frame that created it.
+#[test]
+fn a_store_in_a_shared_closure_body_reaches_the_specializations_binding() {
+    use crate::model::prim::{NUM, STR};
+    let src = r#"
+function last<T>(xs: T[]): any { let v: any = 0; xs.forEach((x) => { v = x; }); return v; }
+console.log(last<string>(["a"]));
+"#;
+    assert_eq!(specialized(src, "v", None), (vec![NUM | STR], false));
+    let nested = r#"
+function last<T>(xs: T[]): any {
+  let v: any = 0;
+  xs.forEach((x) => { xs.forEach((y) => { v = y; }); });
+  return v;
+}
+console.log(last<string>(["a"]));
+"#;
+    assert_eq!(specialized(nested, "v", None), (vec![NUM | STR], false));
+    let counter = r#"
+function count<T>(xs: T[]): number { let n = 0; xs.forEach(() => { n++; }); return n; }
+console.log(count<string>(["a", "b"]));
+"#;
+    assert_eq!(specialized(counter, "n", None), (vec![NUM], false));
+    // Negative control: without the edge the initializer is all there is.
+    let cut = Some("sharedcapture");
+    assert_eq!(specialized(src, "v", cut), (vec![NUM], true));
+    assert_eq!(specialized(counter, "n", cut), (vec![NUM], true));
+}
+
+/// A capture the body only reads stays one-way: the specializations share
+/// the body, not their bindings.
+#[test]
+fn a_read_only_capture_keeps_each_specializations_values_apart() {
+    use crate::model::prim::{NUM, STR};
+    let src = r#"
+function read<T>(x: T): any { const v: any = x; const get = () => v; get(); return v; }
+console.log(read<number>(1), read<string>("a"));
+"#;
+    let (mut kinds, _) = specialized(src, "v", None);
+    kinds.sort_unstable();
+    let mut want = vec![NUM, STR];
+    want.sort_unstable();
+    assert_eq!(kinds, want);
+}
+
+/// The bindings the statements of `f` itself declare (closure bodies not
+/// entered).
+fn frame_declarations(f: &perry_hir::Function) -> Vec<u32> {
+    let mut ids = Vec::new();
+    perry_hir::tdz_check::for_each_stmt_shallow(&f.body, &mut |s| match s {
+        perry_hir::Stmt::Let { id, .. } => ids.push(*id),
+        perry_hir::Stmt::PreallocateBoxes(b) | perry_hir::Stmt::PreallocateTdzBoxes(b) => {
+            ids.extend(b.iter().copied())
+        }
+        _ => {}
+    });
+    ids
+}
+
+/// ECMA-262 10.2.3 (OrdinaryFunctionCreate): a step body names the bindings
+/// of the frame that created it. The generator lowering declares a local
+/// that lives across a step in the frame and initializes it in the step
+/// body; each specialization's frame has its own. Under one id the never
+/// called template owned the binding of `f`, and the call `f(x)` after the
+/// step had no callee.
+#[test]
+fn a_local_function_of_a_generic_step_function_runs() {
+    let forms = [
+        (
+            "generator",
+            "function* run<T>(xs: T[]): Generator<any> { const f = (x: T) => { hit(); }; for (const x of xs) { f(x); yield 1; } }
+             console.log([...run<number>([1, 2])].length);",
+        ),
+        (
+            "generator, the function calls itself",
+            "function* run<T>(xs: T[]): Generator<any> { const f = (x: T, d: number = 1) => { if (d > 0) { f(x, d - 1); return; } hit(); }; for (const x of xs) { f(x); yield 1; } }
+             console.log([...run<number>([1, 2])].length);",
+        ),
+        (
+            "async function",
+            "async function run<T>(xs: T[]): Promise<number> { const f = (x: T) => { hit(); }; for (const x of xs) { await null; f(x); } return xs.length; }
+             run<number>([1, 2]).then((n) => console.log(n));",
+        ),
+        (
+            "async generator",
+            "async function* run<T>(xs: T[]): AsyncGenerator<any> { const f = (x: T) => { hit(); }; for (const x of xs) { await null; f(x); yield 1; } }
+             (async () => { for await (const v of run<number>([1, 2])) console.log(v); })();",
+        ),
+    ];
+    for (name, body) in forms {
+        let src = format!("function hit() {{ console.log(\"called\"); }}\n{body}");
+        let module = perry_parser::parse_typescript(&src, "t.ts").unwrap();
+        let mut hir = perry_hir::lower_module(&module, "t", "t.ts").unwrap();
+        perry_transform::transform_async_to_generator(&mut hir);
+        perry_transform::transform_generators(&mut hir);
+        perry_hir::monomorphize_module(&mut hir);
+        let frames: Vec<_> = hir
+            .functions
+            .iter()
+            .filter(|f| f.name == "run" || f.name.starts_with("run$"))
+            .collect();
+        assert_eq!(frames.len(), 2, "{name}: a template and a specialization");
+        let (a, b) = (frame_declarations(frames[0]), frame_declarations(frames[1]));
+        assert!(a.len() > 1, "{name}: the frame declares its step locals");
+        for id in &a {
+            assert!(!b.contains(id), "{name}: two frames declare local {id}");
+        }
+        let pf = crate::compute(&[("t.ts".into(), &hir)], &FactsConfig::default());
+        assert!(pf.body_reach.complete, "{name}");
+        let hit = hir.functions.iter().find(|f| f.name == "hit").unwrap();
+        assert!(
+            pf.body_reach.bodies.iter().any(|(_, id, _)| *id == hit.id),
+            "{name}: the local function's body is held never to run"
+        );
+    }
 }

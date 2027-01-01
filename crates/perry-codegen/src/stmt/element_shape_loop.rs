@@ -149,7 +149,7 @@ use super::loops::{
     loop_counter_bounds_are_safe, loop_counter_entry_i32_range_is_safe, lower_for_after_init,
     lower_for_after_init_with_i32_bound,
 };
-use crate::expr::{lower_expr, FnCtx};
+use crate::expr::{FnCtx, lower_expr};
 use crate::types::{DOUBLE, I1, I32, I64};
 
 /// Element-shape field access restrictions: property names with dedicated branches in the property-get/set
@@ -1023,13 +1023,13 @@ fn match_element_shape_versioned_loop(
     // it produces is read by every statement after it, and a read BEFORE it
     // would see a value the preheader bounded but the commit protocol does not
     // describe.
-    if let Some(first) = rest.first() {
-        if let Some(matched) = super::element_shape_carried::match_carried_update(
+    if let Some(first) = rest.first()
+        && let Some(matched) = super::element_shape_carried::match_carried_update(
             ctx, first, counter_id, condition?, update, body,
-        ) {
-            carried = Some(matched);
-            rest = &rest[1..];
-        }
+        )
+    {
+        carried = Some(matched);
+        rest = &rest[1..];
     }
 
     // (2)/(3)/(4-alias) The leading virtual binding.
@@ -1188,10 +1188,9 @@ fn match_element_shape_versioned_loop(
         local_id,
         modulus_id,
     } = index
+        && (modulus_id == array_id || modulus_id == *acc_id || local_id == array_id)
     {
-        if modulus_id == array_id || modulus_id == *acc_id || local_id == array_id {
-            return None;
-        }
+        return None;
     }
     // #10185: a matched recurrence whose value nothing subscripts with would
     // still have its `LocalSet` lowered generically — a `frem` libcall inside

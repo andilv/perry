@@ -12,7 +12,7 @@
 //! These live as `cargo test -p perry-runtime` unit tests rather than under
 //! `crates/*/tests/` because the integration suites only run nightly/tag
 //! (CLAUDE.md #5960). The user-visible byte-for-byte parity half is
-//! `tests/fixtures/programs/test_gap_iterator_helpers_{2874,7576}.ts`.
+//! `language/iterator/iterator-helpers` and `iterator-helpers-stored-in-locals`.
 
 use super::{ITERATOR_HELPER_CLASS_ID, OP_DROP, OP_FILTER, OP_FLATMAP, OP_MAP, OP_TAKE};
 use crate::array::ArrayHeader;
@@ -194,6 +194,15 @@ fn iterator_class_ids_are_pairwise_distinct() {
                  arm becomes unreachable and its whole method surface dies silently."
             );
         }
+    }
+}
+
+/// The id of a native object (a `Response` that is an iterator) is no address.
+#[test]
+fn a_native_handle_id_is_never_a_helper() {
+    use crate::value::addr_class::{FETCH_HANDLE_BAND_START, STREAM_ID_BAND_START};
+    for id in [0, 1, FETCH_HANDLE_BAND_START + 1, STREAM_ID_BAND_START + 1] {
+        assert!(!super::is_iterator_helper_addr(id));
     }
 }
 

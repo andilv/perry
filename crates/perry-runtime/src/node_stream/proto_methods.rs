@@ -27,8 +27,8 @@
 //! same ordinary shape and own-property order.
 
 use super::*;
-use crate::object::runtime_layouts as layouts;
 use crate::object::ObjectHeader;
+use crate::object::runtime_layouts as layouts;
 
 /// Which stream prototype.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -520,7 +520,7 @@ crate::realm_decl! { info crate::fn_info!(export static NS_PASSTHROUGH_TRANSFORM
 crate::realm_decl! { info crate::fn_info!(export static NS_TRANSFORM_FINAL_INFO = crate::node_stream::proto_methods::ns_transform_final1, 1; with_declared(1), with_flags(crate::closure::FN_BUILTIN)); realm { "node:stream.Transform.prototype._final", provider = closure, receiver = undefined; } }
 
 /// Call `callback(arg)` with an undefined receiver, when it is callable.
-fn call_callback(callback: f64, args: &[f64]) {
+pub(super) fn call_callback(callback: f64, args: &[f64]) {
     if !is_callable_value(callback) {
         return;
     }
@@ -601,12 +601,52 @@ extern "C" fn ns_base_destroy2(
 /// `_undestroy()`: node's `destroyImpl.undestroy` — the stream is live again.
 extern "C" fn ns_undestroy0(_c: *const ClosureHeader, this: crate::closure::JsThis) -> f64 {
     let stream = this.as_f64();
+    let undefined = f64::from_bits(TAG_UNDEFINED);
+    set_hidden_value(stream, hidden_read_invoked_key(), undefined);
     for slot in [Slot::Destroyed, Slot::Closed, STREAM_CLOSE_EMITTED_KEY] {
         set_hidden_value(stream, slot, f64::from_bits(TAG_FALSE));
     }
     set_hidden_value(stream, hidden_error_key(), f64::from_bits(TAG_UNDEFINED));
+    set_hidden_value(stream, Slot::DestroyError, f64::from_bits(TAG_UNDEFINED));
+    super::state_record::join_sides(stream);
     refresh_readable_aborted_flag(stream);
     f64::from_bits(TAG_UNDEFINED)
+}
+
+/// node's `errorOrDestroy(stream, err)`: destroy the stream with the error, or
+/// only emit it when `autoDestroy` is off. A stream that is destroyed already
+/// keeps its first outcome, and a falsy value is no error. Only the first error
+/// is emitted; an `emit('error')` of the program is none.
+pub(super) fn error_or_destroy(stream: f64, err: f64) {
+    if has_truthy_hidden(stream, Slot::Destroyed) {
+        return;
+    }
+    let is_error = crate::value::js_is_truthy(err) != 0;
+    if stream_auto_destroy_enabled(stream) {
+        let err = if is_error {
+            err
+        } else {
+            f64::from_bits(TAG_UNDEFINED)
+        };
+        destroy_stream(stream, err);
+    } else if is_error && !stream_errored(stream) && !readable_errored(stream) {
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let stream = scope.root_nanbox_f64(stream);
+        let err = scope.root_nanbox_f64(err);
+        set_hidden_value(
+            stream.get_nanbox_f64(),
+            Slot::DestroyError,
+            err.get_nanbox_f64(),
+        );
+        // A readable side with a state of its own keeps the error there too.
+        super::state_record::note_destroy_error(stream.get_nanbox_f64(), err.get_nanbox_f64());
+        let error = literal_string_value(b"error");
+        let _ = event_emitter::emit_stream_event(
+            stream.get_nanbox_f64(),
+            error,
+            &[err.get_nanbox_f64()],
+        );
+    }
 }
 
 /// `Writable.prototype.pipe()`: node's `errorOrDestroy(this,
@@ -620,17 +660,20 @@ extern "C" fn ns_cannot_pipe0(_c: *const ClosureHeader, this: crate::closure::Js
     let err = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(
         crate::error::js_error_new_with_message(s) as i64,
     ));
-    if stream_auto_destroy_enabled(stream.get_nanbox_f64()) {
-        destroy_stream(stream.get_nanbox_f64(), err.get_nanbox_f64());
-    } else {
-        let error = literal_string_value(b"error");
-        let _ = event_emitter::emit_stream_event(
-            stream.get_nanbox_f64(),
-            error,
-            &[err.get_nanbox_f64()],
-        );
-    }
+    error_or_destroy(stream.get_nanbox_f64(), err.get_nanbox_f64());
     f64::from_bits(TAG_UNDEFINED)
+}
+
+/// `push(chunk)` behind `push(null)`: node's `errorOrDestroy(stream,
+/// new ERR_STREAM_PUSH_AFTER_EOF())`.
+pub(super) fn push_after_eof(stream: f64) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let stream = scope.root_nanbox_f64(stream);
+    let msg = b"stream.push() after EOF";
+    let s = crate::string::js_string_from_bytes(msg.as_ptr(), msg.len() as u32);
+    crate::node_submodules::register_error_code_pub(s, "ERR_STREAM_PUSH_AFTER_EOF");
+    let err = crate::value::js_nanbox_pointer(crate::error::js_error_new_with_message(s) as i64);
+    error_or_destroy(stream.get_nanbox_f64(), err);
 }
 
 /// `[Symbol.for('nodejs.rejection')](err)`: node's `this.destroy(err)`.
@@ -844,7 +887,7 @@ extern "C" fn ns_transform_final1(
         js_closure_set_capture_f64(d, 1, callback.get_nanbox_f64());
     });
     let done_value = done.with_mut_ptr::<ClosureHeader, _>(|d| box_pointer(d as *const u8));
-    if is_callable_value(flush.get_nanbox_f64()) && !stream_destroyed(stream.get_nanbox_f64()) {
+    if is_callable_value(flush.get_nanbox_f64()) && !writable_destroyed(stream.get_nanbox_f64()) {
         unsafe {
             crate::closure::native_call_value_this(
                 flush.get_nanbox_f64(),
@@ -945,35 +988,53 @@ impl Prop {
         let slot = |slot: Slot| read_slot(stream, slot).unwrap_or(undefined);
         let data = |data: StateData| read_state_data(stream, data).unwrap_or(undefined);
         let flag = |b: bool| f64::from_bits(if b { TAG_TRUE } else { TAG_FALSE });
+        // Node answers for a receiver without a stream state too, and the
+        // process's output streams have none.
+        let state = |slot: Slot| read_slot(stream, slot).unwrap_or(flag(false));
         match self {
-            Prop::Destroyed => slot(Slot::Destroyed),
-            Prop::Closed => slot(Slot::Closed),
-            Prop::Errored => readable_hidden_error(stream).unwrap_or(f64::from_bits(TAG_NULL)),
+            // node's Duplex: both sides are.
+            Prop::Destroyed if readable_side_renewed(stream) => flag(false),
+            Prop::Destroyed => state(Slot::Destroyed),
+            Prop::Closed if read_slot(stream, Slot::ReadableSideFlags).is_some() => {
+                flag(readable_side_flag(stream, Slot::Closed))
+            }
+            Prop::Closed => state(Slot::Closed),
+            Prop::Errored => errored_value(stream).unwrap_or(f64::from_bits(TAG_NULL)),
             Prop::ReadableAborted => slot(Slot::ReadableAborted),
             Prop::ReadableLength => data(StateData::ReadableBuffered),
             Prop::ReadableHwm => data(StateData::ReadableHwm),
-            Prop::ReadableObjectMode => slot(Slot::ReadableObjectMode),
-            Prop::ReadableFlowing => slot(Slot::ReadableFlowing),
-            Prop::Readable => slot(Slot::Readable),
-            Prop::ReadableEnded => slot(Slot::EndEmitted),
+            Prop::ReadableObjectMode => state(Slot::ReadableObjectMode),
+            Prop::ReadableFlowing => readable_from_iterator::reported_flowing(stream),
+            Prop::Readable => match state(Slot::Readable) {
+                on if on.to_bits() == TAG_TRUE => flag(!stream_destroyed(stream)),
+                other => other,
+            },
+            Prop::ReadableEnded => state(Slot::EndEmitted),
             Prop::ReadableDidRead => slot(Slot::Disturbed),
             Prop::ReadableEncoding => slot(Slot::ReadableEncoding),
             Prop::ReadableBuffer => match get_hidden_value(stream, hidden_chunks_key()) {
                 Some(value) if is_array_like_value(value) => value,
                 _ => box_pointer(crate::array::js_array_alloc(0) as *const u8),
             },
-            Prop::WritableObjectMode => slot(Slot::WritableObjectMode),
+            Prop::WritableObjectMode => state(Slot::WritableObjectMode),
             Prop::WritableHwm => data(StateData::WritableHwm),
             Prop::WritableLength => data(StateData::WritableLength),
-            Prop::WritableNeedDrain => slot(Slot::WritableNeedDrain),
-            Prop::WritableCorked => data(StateData::WritableCorked),
-            Prop::Writable => slot(Slot::Writable),
-            Prop::WritableEnded => slot(Slot::WritableEnded),
-            Prop::WritableFinished => slot(Slot::WritableFinished),
+            Prop::WritableNeedDrain => state(Slot::WritableNeedDrain),
+            Prop::WritableCorked => {
+                read_state_data(stream, StateData::WritableCorked).unwrap_or(0.0)
+            }
+            Prop::Writable => match state(Slot::Writable) {
+                on if on.to_bits() == TAG_TRUE => {
+                    flag(!writable_destroyed(stream) && !stream_errored(stream))
+                }
+                other => other,
+            },
+            Prop::WritableEnded => state(Slot::WritableEnded),
+            Prop::WritableFinished => state(Slot::WritableFinished),
             Prop::WritableBuffer => match buffered_writable_writes(stream) {
                 Some(value) if is_array_like_value(value) => {
                     let arr = raw_ptr_from_value(value) as *const crate::array::ArrayHeader;
-                    build_writev_chunks(arr, crate::array::js_array_length(arr))
+                    build_writev_chunks(value, crate::array::js_array_length(arr))
                 }
                 _ => box_pointer(crate::array::js_array_alloc(0) as *const u8),
             },
@@ -983,7 +1044,7 @@ impl Prop {
                     .is_none_or(|v| v.to_bits() != TAG_FALSE);
                 flag(
                     writable_option
-                        && (stream_destroyed(stream) || readable_hidden_error(stream).is_some())
+                        && (writable_destroyed(stream) || writable_errored_value(stream).is_some())
                         && !has_truthy_hidden(stream, hidden_finish_emitted_key()),
                 )
             }
@@ -1012,6 +1073,12 @@ extern "C" fn stream_property_set(
         let v = scope.root_nanbox_f64(v);
         let stream = constructors::ensure_lazy_stream(this.as_f64());
         write_slot(stream, slot, v.get_nanbox_f64());
+        if slot == Slot::Destroyed {
+            super::state_record::set_side_destroyed(
+                stream,
+                crate::value::js_is_truthy(v.get_nanbox_f64()) != 0,
+            );
+        }
     }
     f64::from_bits(TAG_UNDEFINED)
 }
@@ -1404,7 +1471,7 @@ mod transform_symbol_tests {
 
     #[test]
     fn public_transform_methods_park_the_supplied_callback_by_identity() {
-        use crate::object::runtime_layouts::{runtime_symbol_value, NP_SYMBOL_TRANSFORM_CALLBACK};
+        use crate::object::runtime_layouts::{NP_SYMBOL_TRANSFORM_CALLBACK, runtime_symbol_value};
         crate::gc::initialize_runtime_fixture();
         let scope = crate::gc::RuntimeHandleScope::new();
         let opts = scope.root_nanbox_f64(crate::object::js_object_create(f64::from_bits(TAG_NULL)));

@@ -14,9 +14,6 @@ use perry_hir::Module as HirModule;
 
 // Collector and boxing-analysis walkers live in dedicated modules.
 
-// `spec_function_length` is a trunk free fn (also reachable via `super::*`).
-use super::spec_function_length;
-
 /// Result bundle of the module-wide closure collection pass.
 pub(crate) struct ModuleClosures<'a> {
     pub closure_writes: crate::collectors::ClosureWrites<'a>,
@@ -131,10 +128,10 @@ pub(crate) fn select_versioned_loop_callbacks(
             // otherwise-unused callback argument. Reusing the public ABI keeps
             // the context out of an extra live argument on every iteration.
             let scratch_param = params.first()?;
-            if let Some(value) = value {
-                if versioned_loop_expr_uses_local(value, scratch_param.id) {
-                    return None;
-                }
+            if let Some(value) = value
+                && versioned_loop_expr_uses_local(value, scratch_param.id)
+            {
+                return None;
             }
             let param_ids: std::collections::HashSet<u32> =
                 params.iter().map(|param| param.id).collect();
@@ -388,11 +385,18 @@ pub(crate) struct CaptureUse {
     pub(crate) loop_reads: u32,
 }
 
-fn scan_capture_use_expr(
-    expr: &perry_hir::Expr,
-    in_loop: bool,
-    uses: &mut std::collections::HashMap<u32, CaptureUse>,
-) {
+struct CaptureUses<'a> {
+    rows: std::collections::HashMap<u32, CaptureUse>,
+    is_candidate: &'a dyn Fn(u32) -> bool,
+}
+
+impl CaptureUses<'_> {
+    fn get_mut(&mut self, id: &u32) -> Option<&mut CaptureUse> {
+        (self.is_candidate)(*id).then(|| self.rows.entry(*id).or_default())
+    }
+}
+
+fn scan_capture_use_expr(expr: &perry_hir::Expr, in_loop: bool, uses: &mut CaptureUses<'_>) {
     match expr {
         perry_hir::Expr::LocalGet(id) => {
             if let Some(u) = uses.get_mut(id) {
@@ -422,11 +426,7 @@ fn scan_capture_use_expr(
     }
 }
 
-fn scan_capture_use_stmt(
-    stmt: &perry_hir::Stmt,
-    in_loop: bool,
-    uses: &mut std::collections::HashMap<u32, CaptureUse>,
-) {
+fn scan_capture_use_stmt(stmt: &perry_hir::Stmt, in_loop: bool, uses: &mut CaptureUses<'_>) {
     match stmt {
         perry_hir::Stmt::Let { init, .. } => {
             if let Some(init) = init {
@@ -533,19 +533,21 @@ fn scan_capture_use_stmt(
     }
 }
 
-/// Profile how `candidate_ids` are used in `body`. Only pre-seeded ids are
-/// counted, so the walk stays O(body) with no per-node allocation.
+/// Profile how the bindings `is_candidate` admits are used in `body`: a row
+/// for each one the body reads or writes. The walk is O(body) however many
+/// bindings the enclosing scopes hold.
 pub(crate) fn collect_capture_use(
     body: &[perry_hir::Stmt],
-    candidate_ids: impl Iterator<Item = u32>,
+    is_candidate: &dyn Fn(u32) -> bool,
 ) -> std::collections::HashMap<u32, CaptureUse> {
-    let mut uses: std::collections::HashMap<u32, CaptureUse> = candidate_ids
-        .map(|id| (id, CaptureUse::default()))
-        .collect();
+    let mut uses = CaptureUses {
+        rows: Default::default(),
+        is_candidate,
+    };
     for stmt in body {
         scan_capture_use_stmt(stmt, false, &mut uses);
     }
-    uses
+    uses.rows
 }
 
 pub(crate) fn select_trusted_box_closures(
@@ -556,6 +558,9 @@ pub(crate) fn select_trusted_box_closures(
     excluded_func_ids: &std::collections::HashSet<u32>,
     scope_map: &crate::scope_env::ScopeMap,
 ) -> std::collections::HashMap<u32, TrustedBoxClosure> {
+    if !crate::linker::builds_for_speed() {
+        return Default::default();
+    }
     let mut candidates: Vec<(usize, u32, TrustedBoxClosure)> = closures
         .iter()
         .filter_map(|(func_id, expr)| {
@@ -763,7 +768,7 @@ pub(crate) fn collect_module_closures(hir: &HirModule) -> ModuleClosures<'_> {
         .iter()
         .filter_map(|(fid, expr)| {
             if let perry_hir::Expr::Closure { params, .. } = expr {
-                Some((*fid, spec_function_length(params) as u32))
+                Some((*fid, perry_hir::expected_argument_count(params)))
             } else {
                 None
             }

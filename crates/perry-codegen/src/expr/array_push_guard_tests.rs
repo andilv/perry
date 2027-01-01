@@ -21,7 +21,7 @@
 //! are tested separately below and stay on the runtime number guard. A test
 //! that asserted the bookkeeping calls ABSENT would pin silent heap corruption.
 
-use crate::{compile_module, AppMetadata, CompileOptions};
+use crate::{AppMetadata, CompileOptions, compile_module};
 use perry_hir::types::Type;
 use perry_hir::{
     BinaryOp, Class, ClassField, CompareOp, Expr, Function, Module, ModuleInitKind, Param, Stmt,
@@ -35,6 +35,7 @@ const HELD_MARK_CALL: &str = "call void @js_string_addref_if_heap_string(";
 const NUMERIC_NOTE_CALL: &str = "call void @js_array_note_numeric_write(";
 /// `ARRAY_PUSH_NUMERIC_CLEAN_I16` as it appears in the `nofwd` admission test.
 const WIDENED_ADMISSION_MASK: &str = "14343";
+const POINTER_KIND_BLOCK: &str = "apush.pointer_layout.kind.";
 const POINTER_LAYOUT_BLOCK: &str = "apush.pointer_layout.bookkeeping";
 const POINTER_LAYOUT_MASK: &str = "63616";
 
@@ -73,7 +74,7 @@ fn ir_opts() -> CompileOptions {
         constructor_param_counts: Default::default(),
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
-        imported_enums: Vec::new(),
+        imported_enums: Default::default(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -88,7 +89,7 @@ fn ir_opts() -> CompileOptions {
         program_has_worker: false,
         program_has_thread_agents: false,
         needs_stdlib: false,
-        program_is_synchronous: false,
+        program_is_synchronous: true,
         needs_ui: false,
         needs_geisterhand: false,
         geisterhand_port: 7676,
@@ -105,14 +106,15 @@ fn ir_opts() -> CompileOptions {
         dynamic_import_path_to_prefix: std::collections::HashMap::new(),
         deferred_module_prefixes: Default::default(),
         module_init_deps: Vec::new(),
-        module_deferred_init_deps: Vec::new(),
+        module_requests: Vec::new(),
         module_deferred_readiness: Vec::new(),
         program_has_tla: false,
         program_may_register_loader_hooks: false,
-        performance_now_is_clock: false,
-        process_stdio_unlinked: false,
+        performance_now_is_clock: false.into(),
+        process_stdio_unlinked: false.into(),
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
+        is_import_call_target: false,
         namespace_adopts_cjs_exports: false,
         debug_locations: false,
         module_source: None,
@@ -184,6 +186,7 @@ fn push_module(elem: Type, value: Expr, classes: Vec<Class>) -> Module {
             default: None,
             decorators: Vec::new(),
             is_rest: false,
+            optional: false,
             arguments_object: None,
         }],
         return_type: Type::Void,
@@ -390,7 +393,7 @@ fn a_dynamic_push_consumes_a_live_all_pointer_array_proof() {
     let ir = ir_for(module);
     let inbounds = inbounds_block(&ir);
     assert!(
-        inbounds.contains(POINTER_LAYOUT_BLOCK),
+        inbounds.contains(POINTER_KIND_BLOCK) && ir.contains(POINTER_LAYOUT_BLOCK),
         "a dynamically typed append never emitted the live pointer/layout guard:\n{inbounds}"
     );
     assert!(
@@ -498,7 +501,7 @@ fn the_guard_branches_on_the_live_bits_not_on_a_constant() {
     );
     // ...and the live-bits tests themselves: POINTER_TAG / STRING_TAG /
     // BIGINT_TAG top-16 comparands, plus the bare-heap-address floor.
-    for needle in ["lshr i64", "32765", "32767", "32762", "4096"] {
+    for needle in ["lshr i64", "32765", "32767", "65523", "4096"] {
         assert!(
             inbounds.contains(needle),
             "the live-bits predicate lost `{needle}`, so it no longer covers \
@@ -924,6 +927,11 @@ fn the_elements_probe_loads_only_behind_the_branch_that_proves_the_address() {
     assert!(
         elements.contains("getelementptr i64, ptr %") && elements.contains(", i64 12"),
         "word 12 is read in its own block, through the proven meta pointer:\n{elements}"
+    );
+    let plain_flag = perry_abi::object_meta_flags::OBJECT_META_FLAG_PLAIN_ELEMENTS;
+    assert!(
+        elements.contains("and i64 %") && elements.contains(&format!(", {plain_flag}\n")),
+        "a plain object's index store is no Array to push onto:\n{elements}"
     );
     for body in [&gate, &object_gate, &meta, &elements] {
         assert!(

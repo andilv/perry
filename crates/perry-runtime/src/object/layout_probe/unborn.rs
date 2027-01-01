@@ -56,7 +56,7 @@ pub(super) unsafe fn past_function_prototype(
     hash: u64,
 ) -> Option<Past> {
     if serial != crate::closure::shape::INTRINSIC_SERIAL_FUNCTION
-        || key_bits & TAG_MASK != STRING_TAG
+        || !crate::value::is_heap_string_bits(key_bits)
         || lists(
             crate::object::runtime_layouts::FUNCTION_PROTOTYPE::ATOMS,
             hash,
@@ -86,15 +86,10 @@ pub(super) unsafe fn past_function_prototype(
 /// word named no object: the chain past an unborn `%Function.prototype%`
 /// ([`past_function_prototype`]), else the hole (the complete read answers).
 #[inline(always)]
-pub(super) unsafe fn read<const ABSENT: bool>(
-    dir: *const u8,
-    serial: u64,
-    key_bits: u64,
-    hash: u64,
-) -> f64 {
+pub(super) unsafe fn read(dir: *const u8, serial: u64, key_bits: u64, hash: u64) -> f64 {
     match past_function_prototype(dir, serial, key_bits, hash) {
-        Some(Past::At(p)) => super::exotic_chain::<ABSENT>(dir, p, key_bits, hash),
-        Some(Past::End) => super::super::inherited::chain_absent::<ABSENT>(),
+        Some(Past::At(p)) => super::exotic_chain(dir, p, key_bits, hash),
+        Some(Past::End) => super::super::inherited::chain_absent(),
         None => hole(),
     }
 }
@@ -117,7 +112,7 @@ pub(super) unsafe fn read<const ABSENT: bool>(
 /// record is `rc`.
 #[cold]
 #[inline(never)]
-pub(in super::super) unsafe fn past_object_default<const ABSENT: bool>(
+pub(in super::super) unsafe fn past_object_default(
     dir: *const u8,
     cur: *const ObjectHeader,
     rc: *const ShapeRecord,
@@ -131,7 +126,7 @@ pub(in super::super) unsafe fn past_object_default<const ABSENT: bool>(
     }
     #[cfg(not(feature = "native-host-objects"))]
     {
-        if key_bits & TAG_MASK != STRING_TAG
+        if !crate::value::is_string_bits(key_bits)
             || crate::object::OBJECT_INTRINSIC_PTR.load(std::sync::atomic::Ordering::Acquire) != 0
             || object_prototype(dir).is_some()
             || !realm_default_link(cur, rc)
@@ -142,6 +137,6 @@ pub(in super::super) unsafe fn past_object_default<const ABSENT: bool>(
         {
             return hole();
         }
-        super::super::inherited::chain_absent::<ABSENT>()
+        super::super::inherited::chain_absent()
     }
 }

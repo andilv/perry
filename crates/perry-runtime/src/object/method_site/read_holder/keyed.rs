@@ -8,33 +8,22 @@ pub(super) enum KeyRef<'a> {
     Name { word: u64, bytes: &'a [u8] },
 }
 impl KeyRef<'_> {
-    pub(super) unsafe fn position(
-        self,
-        keys: *const crate::array::ArrayHeader,
-        count: u32,
-    ) -> Option<u32> {
+    pub(super) unsafe fn position(self, keys: crate::object::ObjectKeys) -> Option<u32> {
+        let count = keys.count();
         let Self::Name { word, bytes } = self;
         let hash = crate::object::key_bytes_hash(bytes.as_ptr(), bytes.len());
         // Wide records already own a content-validated shape index. Do not
         // precede its lookup with an unbounded word scan of the same keys.
         if count >= crate::object::KEYS_INDEX_THRESHOLD {
             return crate::object::keys_find_property_slot_by_bytes_resolved_hashed(
-                crate::object::ObjectKeys::new(keys as *mut _, count),
-                count,
-                0,
-                bytes,
-                hash,
+                keys, count, 0, bytes, hash,
             );
         }
         // The word is tried inside the one back-to-front scan, never in a pass
         // ahead of it: a later noncanonical spelling of the same text is the
         // most-derived declaration and wins (#10595).
         crate::object::keys_find_property_slot_by_bytes_resolved_hashed(
-            crate::object::ObjectKeys::new(keys as *mut _, count),
-            count,
-            word,
-            bytes,
-            hash,
+            keys, count, word, bytes, hash,
         )
     }
 }
@@ -115,26 +104,26 @@ pub(super) unsafe fn walk_to_key(
             return None;
         }
         let keys = shape.keys as usize as *const crate::array::ArrayHeader;
-        if !keys.is_null() {
-            if let Some(s) = key.position(keys, shape.logical_key_count) {
-                // This exact slot, not another name walk, supplies the data
-                // admission proof kept by the existing holder memo. Its
-                // ShapeId compare invalidates it when the entry changes.
-                if crate::object::key_attrs::key_is_accessor_at(keys, s) {
-                    return None;
-                }
-                let s = holder_slot_word(
-                    next as usize,
-                    shape.keys as usize as *const crate::ArrayHeader,
-                    s,
-                    shape.live_inline_slot_count,
-                )?;
-                w.holder = next as usize;
-                w.holder_shape = LayoutWord(object_shape_stamp(next).0);
-                w.slot = Some(s);
-                w.depth = depth;
-                return Some(w);
+        if !keys.is_null()
+            && let Some(s) = key.position(shape.keys_view())
+        {
+            // This exact slot, not another name walk, supplies the data
+            // admission proof kept by the existing holder memo. Its
+            // ShapeId compare invalidates it when the entry changes.
+            if crate::object::key_attrs::key_is_accessor_at(keys, s) {
+                return None;
             }
+            let s = holder_slot_word(
+                next as usize,
+                shape.keys as usize as *const crate::ArrayHeader,
+                s,
+                shape.live_inline_slot_count,
+            )?;
+            w.holder = next as usize;
+            w.holder_shape = LayoutWord(object_shape_stamp(next).0);
+            w.slot = Some(s);
+            w.depth = depth;
+            return Some(w);
         }
         if depth == max_depth {
             // One more object would be needed: either the holder or the null

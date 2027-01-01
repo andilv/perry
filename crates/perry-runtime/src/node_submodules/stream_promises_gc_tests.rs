@@ -5,6 +5,7 @@
 //! address cannot pass as the live object.
 use super::*;
 use crate::gc::RuntimeHandleScope;
+use crate::object::{js_object_alloc, js_object_set_field_by_name};
 use std::cell::{Cell, RefCell};
 
 thread_local! {
@@ -25,21 +26,18 @@ thread_local! {
 struct MovingGc {
     _nursery: crate::gc::CopyingNurseryTestGuard,
     _triggers: crate::gc::GcTriggerThresholdTestGuard,
-    _evacuate: crate::gc::knob_overrides::ForcedEvacuationTestGuard,
-    _poison: crate::arena::ProtectionModeGuard,
 }
 
 fn moving_gc() -> MovingGc {
     let guards = MovingGc {
         _nursery: crate::gc::CopyingNurseryTestGuard::new(0),
         _triggers: crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers(),
-        _evacuate: crate::gc::knob_overrides::ForcedEvacuationTestGuard::on(),
-        _poison: crate::arena::ProtectionModeGuard::set(
-            crate::arena::FromSpaceProtection::PoisonOnly,
-        ),
     };
     crate::gc::register_runtime_handle_root_scanner_for_tests();
     crate::gc::gc_register_mutable_root_scanner(crate::object::shapes::scan_shape_table_rekey_mut);
+    // The queues of jobs and ticks: a collection can run before a drain ends.
+    crate::gc::gc_register_mutable_root_scanner(crate::promise::scan_promise_roots_mut);
+    crate::gc::gc_register_mutable_root_scanner(crate::builtins::scan_queued_microtask_roots_mut);
 
     WRITES.with(|count| count.set(0));
     ENDS.with(|count| count.set(0));
@@ -56,15 +54,16 @@ fn moving_gc() -> MovingGc {
     guards
 }
 
-/// Collect once, recording in `moved` whether `expected` (a closure capture,
-/// which the collector rewrites) changed address.
+/// Collect once, recording in `moved` that the collection ran inside this
+/// callback and reached `expected` (a closure capture). No handle of this
+/// function names it: the cell is not moved, and whatever the caller roots
+/// keeps it.
 fn collect_watching(expected: f64, moved: &'static std::thread::LocalKey<Cell<bool>>) {
-    let scope = RuntimeHandleScope::new();
-    let expected = scope.root_nanbox_f64(expected);
-    let before = expected.get_nanbox_f64().to_bits();
+    let cell = (expected.to_bits() & crate::value::POINTER_MASK) as usize;
+    let before = crate::gc::collections_run();
     crate::gc::gc_collect_minor();
-    let after = expected.get_nanbox_f64().to_bits();
-    moved.with(|moved| moved.set(moved.get() || before != after));
+    let reached = crate::gc::collections_run() > before && crate::gc::collection_reached(cell);
+    moved.with(|moved| moved.set(moved.get() || reached));
 }
 
 /// `write(chunk)`: captures `[expected chunks, destination]`. Compares the
@@ -245,7 +244,7 @@ fn direct_pipeline(trigger: Trigger) {
     match trigger {
         Trigger::WriteChunks | Trigger::WriteReceiver => assert!(
             MOVED_BY_WRITE.with(Cell::get),
-            "the first write must actually relocate the young chunks"
+            "the first write must collect and the collection must reach the young chunks"
         ),
         Trigger::WriteGetter => {
             assert_eq!(
@@ -255,19 +254,18 @@ fn direct_pipeline(trigger: Trigger) {
             );
             assert!(
                 MOVED_BY_GETTER.with(Cell::get),
-                "the getter's own collection must relocate the young chunks"
+                "the getter's own collection must reach the young chunks"
             );
         }
         Trigger::SourceRead => {
             assert_eq!(READS.with(Cell::get), 1, "_read must run once");
             assert!(
                 MOVED_BY_READ.with(Cell::get),
-                "_read's collection must relocate the young chunks"
+                "_read's collection must reach the young chunks"
             );
-            assert_ne!(
-                source.get_nanbox_f64().to_bits(),
-                source_before,
-                "_read's collection must move the source"
+            assert!(
+                crate::gc::kept_in_place(source.get_nanbox_f64().to_bits(), source_before),
+                "page heap: the value must name the same cell after the call, and a collection must have reached it"
             );
         }
     }
@@ -278,10 +276,9 @@ fn direct_pipeline(trigger: Trigger) {
             "destination must already be old"
         );
     } else {
-        assert_ne!(
-            destination.get_nanbox_f64().to_bits(),
-            destination_before,
-            "destination must actually move"
+        assert!(
+            crate::gc::kept_in_place(destination.get_nanbox_f64().to_bits(), destination_before),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
         );
     }
     let promise = crate::value::js_nanbox_get_pointer(promise) as *mut crate::promise::Promise;
@@ -343,7 +340,7 @@ fn record_stage(id: u8, closure: *const ClosureHeader) -> f64 {
     if id == 2 {
         42.0
     } else {
-        undefined_value()
+        value_from_ptr(crate::array::js_array_alloc(0).cast())
     }
 }
 
@@ -409,7 +406,7 @@ struct HookOff<'a> {
 }
 
 impl HookOff<'_> {
-    /// The hook ran, collected, and stayed where the table points.
+    /// The hook ran and stayed where the table points.
     fn check(&self) {
         assert_eq!(
             address_of(self.hook),
@@ -429,10 +426,10 @@ impl Drop for HookOff<'_> {
 }
 
 /// `pipeline(a, b, [c])` takes the stream-list path. The promise it creates
-/// runs a collecting `promiseHooks` init hook, which moves every young input;
-/// each stage must still be called through its live address.
+/// runs a `promiseHooks` init hook that asks for a minor: no input may move,
+/// and each stage must be called through its live address.
 #[test]
-fn stream_list_pipeline_inputs_are_refreshed_after_collecting_promise_hook() {
+fn stream_list_pipeline_inputs_stay_put_when_the_promise_hook_asks_for_a_minor() {
     let _gc = moving_gc();
     let scope = RuntimeHandleScope::new();
     let hook = promoted_hook(&scope);
@@ -461,16 +458,19 @@ fn stream_list_pipeline_inputs_are_refreshed_after_collecting_promise_hook() {
     );
 
     hook_off.check();
+    let promise = scope.root_nanbox_f64(promise);
+    // The minor the hook asked for: owed to the safepoint, never run inside.
+    crate::gc::gc_safepoint_moving_minor();
     let after = [
         a.get_nanbox_f64().to_bits(),
         b.get_nanbox_f64().to_bits(),
         c.get_nanbox_f64().to_bits(),
         address_of(&rest) as u64,
     ];
-    for (i, (before, after)) in before.iter().zip(after.iter()).enumerate() {
-        assert_ne!(
-            before, after,
-            "input {i} must actually move in the hook's collection"
+    for (before, after) in before.iter().zip(after.iter()) {
+        assert!(
+            crate::gc::kept_in_place(before, after),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
         );
     }
     let live = |handle: &crate::gc::RuntimeHandle<'_>| {
@@ -481,7 +481,10 @@ fn stream_list_pipeline_inputs_are_refreshed_after_collecting_promise_hook() {
         vec![(0, live(&a)), (1, live(&b)), (2, live(&c))],
         "every stage must run once, through its live address"
     );
-    let promise = crate::value::js_nanbox_get_pointer(promise) as *mut crate::promise::Promise;
+    drop(hook_off);
+    let _ = crate::promise::js_promise_run_microtasks();
+    let promise = crate::value::js_nanbox_get_pointer(promise.get_nanbox_f64())
+        as *mut crate::promise::Promise;
     assert_eq!(
         crate::promise::js_promise_state(promise),
         1,
@@ -491,10 +494,10 @@ fn stream_list_pipeline_inputs_are_refreshed_after_collecting_promise_hook() {
 }
 
 /// A source holding an error rejects the pipeline with it. Creating the
-/// rejected promise runs a collecting init hook, which moves the young error;
-/// the promise must hold the error's live address.
+/// rejected promise runs an init hook that asks for a minor: the error must not
+/// move, and the promise must hold its live address.
 #[test]
-fn pipeline_rejection_reason_is_refreshed_after_collecting_promise_hook() {
+fn pipeline_rejection_reason_stays_put_when_the_promise_hook_asks_for_a_minor() {
     let _gc = moving_gc();
     let scope = RuntimeHandleScope::new();
     let hook = promoted_hook(&scope);
@@ -517,12 +520,15 @@ fn pipeline_rejection_reason_is_refreshed_after_collecting_promise_hook() {
     );
 
     hook_off.check();
-    assert_ne!(
-        error.get_nanbox_f64().to_bits(),
-        error_before,
-        "the error must actually move in the hook's collection"
+    let promise = scope.root_nanbox_f64(promise);
+    // The minor the hook asked for: owed to the safepoint, never run inside.
+    crate::gc::gc_safepoint_moving_minor();
+    assert!(
+        crate::gc::kept_in_place(error.get_nanbox_f64().to_bits(), error_before),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
     );
-    let promise = crate::value::js_nanbox_get_pointer(promise) as *mut crate::promise::Promise;
+    let promise = crate::value::js_nanbox_get_pointer(promise.get_nanbox_f64())
+        as *mut crate::promise::Promise;
     assert_eq!(
         crate::promise::js_promise_state(promise),
         2,

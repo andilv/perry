@@ -11,7 +11,7 @@ use crate::native_value::MaterializationReason;
 use crate::types::{DOUBLE, I64, PTR};
 
 use super::{
-    downgrade_buffer_aliases_in_expr, lower_expr, lower_js_args_array, unbox_to_i64, FnCtx,
+    FnCtx, downgrade_buffer_aliases_in_expr, lower_expr, lower_js_args_array, unbox_to_i64,
 };
 
 fn downgrade_unknown_call_expr(ctx: &mut FnCtx<'_>, expr: &Expr) {
@@ -181,16 +181,22 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 (format!("@{}", entry.bytes_global), entry.byte_len)
             };
             let len_str = byte_len.to_string();
-            ctx.block().call_void(
-                "js_set_property",
-                &[
-                    (DOUBLE, &obj_dbl),
-                    (PTR, &bytes_global),
-                    (I64, &len_str),
-                    (DOUBLE, &val_dbl),
-                ],
+            let (_, rooted_result) = super::helpers::store_keeping_value(
+                ctx,
+                &val_dbl,
+                !super::expr_produces_non_pointer_bits_by_construction(ctx, value),
+                |ctx| {
+                    ctx.block().call_void(
+                        "js_set_property",
+                        &[
+                            (DOUBLE, &obj_dbl),
+                            (PTR, &bytes_global),
+                            (I64, &len_str),
+                            (DOUBLE, &val_dbl),
+                        ],
+                    );
+                },
             );
-            let rooted_result = val_dbl;
             rooted_group.release(ctx);
             Ok(rooted_result)
         }

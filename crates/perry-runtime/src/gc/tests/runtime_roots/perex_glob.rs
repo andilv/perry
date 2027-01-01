@@ -3,9 +3,9 @@ use super::*;
 use crate::regex::perex_glob::{GlobProgram, NativeText};
 use crate::regex::perex_memory::MemoryBudget;
 use crate::regex::perex_runtime::EngineError;
-use crate::value::{js_nanbox_get_pointer, js_nanbox_pointer, js_nanbox_string, TAG_FALSE};
+use crate::value::{TAG_FALSE, js_nanbox_get_pointer, js_nanbox_pointer, js_nanbox_string};
 use perex::binding::BoundSubject;
-use perex::{executor::ExecError, Budget};
+use perex::{Budget, executor::ExecError};
 
 fn text<'s>(scope: &'s RuntimeHandleScope, text: &str) -> RuntimeHandle<'s> {
     scope.root_nanbox_f64(js_nanbox_string(crate::string::js_string_from_bytes(
@@ -34,7 +34,6 @@ fn perex_glob_borrows_native_text_and_relocates_its_gc_program() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     super::perex_public::register_host_roots();
     let scope = RuntimeHandleScope::new();
     let input = "ab".repeat(32) + "z";
@@ -50,21 +49,26 @@ fn perex_glob_borrows_native_text_and_relocates_its_gc_program() {
     let live = external_side_live_bytes();
     let memory = MemoryBudget::new(1 << 20);
     let mut polls = 0;
-    assert!(program
-        .test_with(
-            &subject,
-            &mut Budget::new(1_000_000),
-            &memory,
-            1,
-            &mut || {
-                polls += 1;
-                gc_collect_minor();
-                Ok(())
-            }
-        )
-        .unwrap());
+    assert!(
+        program
+            .test_with(
+                &subject,
+                &mut Budget::new(1_000_000),
+                &memory,
+                1,
+                &mut || {
+                    polls += 1;
+                    gc_collect_minor();
+                    Ok(())
+                }
+            )
+            .unwrap()
+    );
     assert!(polls > 2);
-    assert_ne!(program.program_words_address(), before);
+    assert!(
+        crate::gc::kept_in_place(program.program_words_address(), before),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
     assert_eq!(
         subject
             .with_view(|s| s.ascii_bytes().unwrap().as_ptr())
@@ -159,7 +163,7 @@ extern "C" fn exclude(
     let scope = RuntimeHandleScope::new();
     let arg = scope.root_nanbox_f64(arg);
     gc_collect_minor();
-    let pattern = text(&scope, "*.txt");
+    let pattern = text(&scope, "*.*");
     assert!(crate::fs::bun_glob_matches(pattern.get_nanbox_f64(), arg.get_nanbox_f64()).unwrap());
     gc_collect_minor();
     f64::from_bits(if bytes(arg.get_nanbox_f64()) == b"skip.txt" {
@@ -182,11 +186,10 @@ fn perex_glob_filesystem_callbacks_reenter_collect_and_throw_without_lost_roots(
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     super::perex_public::register_host_roots();
     let directory = Directory::new();
     let scope = RuntimeHandleScope::new();
-    let pattern = text(&scope, "*.txt");
+    let pattern = text(&scope, "**/*.txt");
     let cwd = text(&scope, directory.0.to_str().unwrap());
     let options = scope.root_nanbox_f64(js_nanbox_pointer(
         crate::object::js_object_alloc(0, 4) as i64
@@ -203,15 +206,15 @@ fn perex_glob_filesystem_callbacks_reenter_collect_and_throw_without_lost_roots(
     let result =
         crate::fs::js_fs_glob_sync_options(pattern.get_nanbox_f64(), options.get_nanbox_f64());
     let result = scope.root_raw_mut_ptr(result.to_bits() as *mut crate::array::ArrayHeader);
-    assert_eq!(
-        result.with_const_ptr(|p| crate::array::js_array_length(p)),
-        1
-    );
+    assert_eq!(result.with_const_ptr(crate::array::js_array_length), 1);
     assert_eq!(
         bytes(result.with_const_ptr(|result| crate::array::js_array_get_f64(result, 0))),
         b"keep.txt"
     );
-    assert_ne!(callback.get_nanbox_f64().to_bits(), before);
+    assert!(
+        crate::gc::kept_in_place(callback.get_nanbox_f64().to_bits(), before),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
     assert_eq!(external_side_live_bytes(), live);
 
     let callback = scope.root_nanbox_f64(js_nanbox_pointer(crate::closure::js_closure_alloc(

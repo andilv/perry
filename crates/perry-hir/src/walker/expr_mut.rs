@@ -698,14 +698,6 @@ fn walk_expr_children_mut_level(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
             f(object);
             f(index);
         }
-        Expr::MapEntryKeyAt { map, idx } | Expr::MapEntryValueAt { map, idx } => {
-            f(map);
-            f(idx);
-        }
-        Expr::SetValueAt { set, idx } => {
-            f(set);
-            f(idx);
-        }
         Expr::IndexUpdate { object, index, .. } => {
             f(object);
             f(index);
@@ -1798,7 +1790,9 @@ fn walk_expr_children_mut_level(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
         } => {
             f(target);
             f(key);
-            f(receiver);
+            if let Some(receiver) = receiver {
+                f(receiver);
+            }
         }
         Expr::ReflectHas { target, key } | Expr::ReflectDelete { target, key } => {
             f(target);
@@ -1817,7 +1811,9 @@ fn walk_expr_children_mut_level(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
             f(target);
             f(key);
             f(value);
-            f(receiver);
+            if let Some(receiver) = receiver {
+                f(receiver);
+            }
         }
         Expr::PutValueSet {
             target,

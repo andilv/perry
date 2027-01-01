@@ -111,6 +111,11 @@ fn order_of_non_number(r: f64) -> f64 {
 fn sort_key_string(value: f64) -> String {
     use crate::string::StringHeader;
     use crate::value::js_jsvalue_to_string;
+    if crate::JSValue::from_bits(value.to_bits()).is_pointer()
+        && unsafe { crate::symbol::js_is_symbol(value) } != 0
+    {
+        crate::collection_iter::throw_type_error("Cannot convert a Symbol value to a string");
+    }
     let str_ptr = js_jsvalue_to_string(value);
     if str_ptr.is_null() {
         return String::new();
@@ -270,6 +275,8 @@ pub(crate) unsafe fn sort_lanes(
 /// Sort indices into the rooted source instead of moving GC values during
 /// comparisons. The source is private to this sort, so callbacks can move its
 /// objects but cannot mutate its slots. No copied heap value survives a call.
+/// Part of the sort that calls it, which is what the check of the byte-cell births names.
+#[inline(always)]
 unsafe fn with_sorted_indices<R>(
     data: &RootedArrayElems<'_>,
     n: usize,
@@ -332,6 +339,8 @@ unsafe fn apply_sorted_indices(data: &RootedArrayElems<'_>, order: &mut [u32]) {
     let arr = data.arr();
     let elements = crate::array::array_elements_ptr(arr as *const ArrayHeader) as *mut f64;
     mark_array_layout_unknown(arr);
+    // SATB: the permutation moves elements inside the cell; log the old words first.
+    crate::gc::satb_log_range(elements as *const u64, order.len());
     for start in 0..order.len() {
         if order[start] as usize == start {
             continue;
@@ -460,10 +469,11 @@ fn object_prototype_numeric_keys() -> Vec<u32> {
         let len = (*names.arr()).length as usize;
         for i in 0..len {
             let s = sort_key_string(names.get(i));
-            if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
-                if let Ok(k) = s.parse::<u32>() {
-                    keys.push(k);
-                }
+            if !s.is_empty()
+                && s.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(k) = s.parse::<u32>()
+            {
+                keys.push(k);
             }
         }
     }
@@ -533,26 +543,28 @@ unsafe fn sort_spec_set(
     let scope = crate::gc::RuntimeHandleScope::new();
     let value_handle = scope.root_nanbox_f64(value);
     if objproto_keys.contains(&index)
-        && !crate::array::array_has_own_index(arr_handle.get_raw_mut_ptr::<ArrayHeader>(), index)
+        && !arr_handle.with_const_ptr(|arr| crate::array::array_has_own_index(arr, index))
+        && let Some(proto) = object_prototype_value()
     {
-        if let Some(proto) = object_prototype_value() {
-            let addr = (proto.to_bits() & crate::value::POINTER_MASK) as usize;
-            if let Some(acc) = crate::object::get_accessor_descriptor(addr, &index.to_string()) {
-                if acc.set != 0 {
-                    crate::object::invoke_accessor_setter(
-                        acc.set,
-                        crate::value::js_nanbox_pointer(
-                            arr_handle.get_raw_mut_ptr::<ArrayHeader>() as i64,
-                        ),
-                        value_handle.get_nanbox_f64(),
-                    );
-                } else {
-                    crate::collection_iter::throw_type_error(&format!(
-                        "Cannot set property {index} which has only a getter"
-                    ));
-                }
-                return;
+        let addr = (proto.to_bits() & crate::value::POINTER_MASK) as usize;
+        if let Some(acc) = crate::object::get_accessor_descriptor(addr, &index.to_string()) {
+            if acc.set != 0 {
+                crate::object::invoke_accessor_setter(
+                    acc.set,
+                    crate::value::js_nanbox_pointer(
+                        arr_handle.get_raw_mut_ptr::<ArrayHeader>() as i64
+                    ),
+                    value_handle.get_nanbox_f64(),
+                );
+            } else {
+                arr_handle.with_mut_ptr::<ArrayHeader, _>(|array| {
+                    crate::error::throw_getter_only(
+                        crate::value::js_nanbox_pointer(array as i64),
+                        &index.to_string(),
+                    )
+                });
             }
+            return;
         }
     }
     let updated = js_array_set_f64_extend_strict(
@@ -601,6 +613,8 @@ unsafe fn publish_sorted_values(
             crate::array::array_elements_ptr(values.arr() as *const ArrayHeader) as *const f64;
         let dest = crate::array::array_elements_ptr(arr as *const ArrayHeader) as *mut f64;
         mark_array_layout_unknown(arr);
+        // SATB: the sorted copy overwrites the receiver's elements; log the old words first.
+        crate::gc::satb_log_range(dest as *const u64, original_length);
         if let Some(order) = order {
             debug_assert_eq!(order.len(), count);
             for (i, &index) in order.iter().enumerate() {
@@ -749,7 +763,7 @@ unsafe fn sort_needs_spec_path(arr: *const ArrayHeader, objproto_keys: &[u32]) -
         return false;
     }
     let length = (*arr).length as usize;
-    let elements = crate::array::array_elements_ptr(arr as *const ArrayHeader) as *const f64;
+    let elements = crate::array::array_elements_ptr(arr) as *const f64;
     (0..length).any(|i| (*elements.add(i)).to_bits() == crate::value::TAG_HOLE)
 }
 
@@ -785,9 +799,11 @@ pub extern "C" fn js_array_sort_default(arr: *mut ArrayHeader) -> *mut ArrayHead
             return crate::typedarray_hook_slots::js_typed_array_sort_default(ta)
                 as *mut ArrayHeader;
         }
+        let receiver = arr;
         let arr = clean_arr_ptr(arr as *const ArrayHeader) as *mut ArrayHeader;
         if arr.is_null() {
-            return arr;
+            return crate::array::buffer_receiver_dispatch(receiver, "sort", &[])
+                .map_or(arr, crate::array::dispatch_result_as_array);
         }
         sort_array_receiver(arr, None)
     }
@@ -918,9 +934,12 @@ fn sort_with_comparator(
             return crate::typedarray_hook_slots::js_typed_array_sort_with_comparator(ta, comparator)
                 as *mut ArrayHeader;
         }
+        let receiver = arr;
         let arr = clean_arr_ptr(arr as *const ArrayHeader) as *mut ArrayHeader;
         if arr.is_null() {
-            return arr;
+            let args = [crate::array::callback_arg(comparator)];
+            return crate::array::buffer_receiver_dispatch(receiver, "sort", &args)
+                .map_or(arr, crate::array::dispatch_result_as_array);
         }
         sort_array_receiver(
             arr,
@@ -963,13 +982,17 @@ unsafe fn sort_array_receiver(
     // elements sort to the very end (after all defined values) WITHOUT the
     // comparator / ToString ever running for them. Detect their presence up
     // front; a dense, all-defined array keeps the fast in-place path.
+    // An object among the elements: its conversion to a string can change the
+    // receiver, so the default sort works on a copy too.
     let mut has_special = false;
+    let mut has_object = false;
     for i in 0..length {
         let bits = (*elements_ptr.add(i)).to_bits();
         if bits == crate::value::TAG_HOLE || is_undefined_bits(bits) {
             has_special = true;
             break;
         }
+        has_object |= crate::value::is_reference_bits(bits);
     }
     if has_special {
         // Gather defined (non-hole, non-undefined) elements into a rooted
@@ -1007,12 +1030,26 @@ unsafe fn sort_array_receiver(
         return publish_sorted_values(&arr_handle, &temp, count, undef_count, length, None);
     }
 
+    let copied = || {
+        let temp = RootedArrayElems::new(&scope, js_array_alloc_with_length(length as u32));
+        // Re-derive after the temp allocation above (which can GC).
+        let arr = arr_handle.get_raw_mut_ptr::<ArrayHeader>();
+        let recv_elems = crate::array::array_elements_ptr(arr as *const ArrayHeader) as *const f64;
+        let dest = crate::array::array_elements_ptr(temp.arr() as *const ArrayHeader) as *mut f64;
+        // GC_STORE_AUDIT(BARRIERED): initializing the private snapshot has no
+        // safepoint before the layout/remembered-edge rebuild immediately below.
+        std::ptr::copy_nonoverlapping(recv_elems, dest, length);
+        rebuild_array_layout(temp.arr());
+        temp
+    };
+    if cmp.is_none() && has_object {
+        let temp = copied();
+        sort_default_rooted(&temp, length);
+        return publish_sorted_values(&arr_handle, &temp, length, 0, length, None);
+    }
     let Some(c) = cmp else {
-        // Dense all-defined default sort: rank-permutation on owned string
-        // keys over the rooted receiver — a user `toString` can allocate and
-        // sweep/move the array mid-key-materialization, so element bits are
-        // only ever read fresh from the rooted handle. A throwing `toString`
-        // unwinds during the key pass, leaving the elements untouched.
+        // Dense default sort of primitives, in place: rank-permutation on
+        // owned string keys over the rooted receiver.
         let vals = RootedArrayElems::new(&scope, arr);
         sort_default_rooted(&vals, length);
         return vals.arr();
@@ -1025,17 +1062,7 @@ unsafe fn sort_array_receiver(
     // The merge engine moves only indices; every comparison reads the source
     // through its current handle after any prior callback moved its values.
     let cmp_handle = cmp_handle.unwrap();
-    let temp = RootedArrayElems::new(&scope, js_array_alloc_with_length(length as u32));
-    {
-        // Re-derive after the temp allocation above (which can GC).
-        let arr = arr_handle.get_raw_mut_ptr::<ArrayHeader>();
-        let recv_elems = crate::array::array_elements_ptr(arr as *const ArrayHeader) as *const f64;
-        let dest = crate::array::array_elements_ptr(temp.arr() as *const ArrayHeader) as *mut f64;
-        // GC_STORE_AUDIT(BARRIERED): initializing the private snapshot has no
-        // safepoint before the layout/remembered-edge rebuild immediately below.
-        std::ptr::copy_nonoverlapping(recv_elems, dest, length);
-    }
-    rebuild_array_layout(temp.arr());
+    let temp = copied();
     // Consume the permutation directly while its workspace is still rooted.
     // The source stays immutable; this avoids permuting/rebuilding it only
     // to copy it into the receiver. Exotic write-back may call setters and

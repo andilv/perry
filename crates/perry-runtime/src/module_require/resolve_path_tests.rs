@@ -57,10 +57,7 @@ fn require_resolve_relative_files_use_the_requesting_module_directory() {
         assert_eq!(
             resolve(&base, specifier),
             Some(
-                fixture
-                    .0
-                    .join(target)
-                    .canonicalize()
+                crate::fs::real_path(fixture.0.join(target))
                     .unwrap()
                     .to_string_lossy()
                     .into_owned()
@@ -136,6 +133,7 @@ fn compiled_modules_resolve_without_build_host_files() {
     assert!(resolve_request(&base, "./gone/missing.json").is_err());
 }
 
+#[cfg(unix)]
 extern "C" fn verbatim_key_test_init() {}
 
 /// The compiler emits each module's key already canonical, so registration
@@ -173,11 +171,9 @@ fn registered_keys_are_verbatim_and_runtime_spellings_meet_them() {
     // A canonical key, as the compiler emits it, published like a CJS wrapper.
     let key = base.join("real/m.js").to_string_lossy().into_owned();
     let _registered = RegisteredFiles(vec![key.clone()]);
-    assert!(
-        MODULE_PATH_REGISTRY
-            .with(|registry| registry
-                .register_final_exports(key.clone(), crate::value::TAG_UNDEFINED))
-    );
+    assert!(MODULE_PATH_REGISTRY.with(|registry| {
+        registry.register_final_exports(key.clone(), crate::value::TAG_UNDEFINED)
+    }));
     // The key itself names the module; aliases computed at run time
     // canonicalize to the same key (one spelling per module, #10851).
     for spelling in [

@@ -2,10 +2,10 @@
 //! builds cannot install JavaScript module loaders after compilation.
 
 use super::{key_ptr, object_field, undefined};
-use crate::closure::{js_closure_alloc, ClosureHeader};
+use crate::closure::{ClosureHeader, js_closure_alloc};
 use crate::gc::{RuntimeHandle, RuntimeHandleScope};
 use crate::object::{js_object_alloc, js_object_set_field_by_name};
-use crate::value::{js_nanbox_pointer, JSValue};
+use crate::value::{JSValue, js_nanbox_pointer};
 
 extern "C" fn ignore(
     _closure: *const ClosureHeader,
@@ -33,7 +33,12 @@ fn set(scope: &RuntimeHandleScope, object: &RuntimeHandle, name: &[u8], value: f
     });
 }
 
+/// More than one read of the export comes here, so a member it has stays.
 pub fn decorate_bun_plugin(value: f64) -> f64 {
+    let raw = JSValue::from_bits(value.to_bits()).as_pointer::<u8>();
+    if crate::closure::closure_get_own_dynamic_prop(raw as usize, "clearAll").is_some() {
+        return value;
+    }
     let scope = RuntimeHandleScope::new();
     let plugin = scope.root_nanbox_f64(value);
     let clear = scope.root_nanbox_f64(noop());
@@ -184,6 +189,7 @@ mod tests {
 
     #[test]
     fn calls_setup_for_objects_and_functions_without_running_hooks() {
+        crate::pheap::scan::test_force_scan();
         // Build the realm global before anything else. This test forces a
         // collection mid-setup and then reads the builder's fields back, and
         // that only works on a thread that owns a realm global, so the test says what it needs.

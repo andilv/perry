@@ -23,6 +23,22 @@ pub(crate) unsafe fn init_key<K: LayoutKey>(object: *mut super::ObjectHeader, va
     );
 }
 
+/// [`init_key`] of a value the collector never moves nor frees (a Number, a
+/// static atom), on an object born since the last collection point.
+///
+/// # Safety
+/// `object` is that fresh object, on the layout that declares `K`.
+pub(crate) unsafe fn init_leaf_key<K: LayoutKey>(
+    object: *mut super::ObjectHeader,
+    value: K::Value,
+) {
+    // GC_STORE_AUDIT(INIT): a fresh object's slot takes a word that names no collectable cell.
+    crate::meta_slots_of!(crate::meta_obj_runtime_born!(object))
+        .cast::<u64>()
+        .add(K::SLOT as usize)
+        .write(value.bits().to_bits());
+}
+
 /// A value of a declared slot type, as the NaN-boxed word stored.
 pub trait SlotValue {
     fn bits(self) -> f64;
@@ -88,6 +104,17 @@ impl<const INDEX: u32> PrototypeSymbol<INDEX> {
         let scope = crate::gc::RuntimeHandleScope::new();
         let prototype = scope.root_nanbox_f64(prototype);
         let key = super::runtime_layouts::symbol_value_at::<INDEX>();
+        // An own data value of an ordinary object is what the Get answers.
+        let own =
+            super::field_get_set::runtime_read_site::object_receiver(prototype.get_nanbox_f64())
+                .and_then(|object| {
+                    let symbol = (key.to_bits() & crate::value::POINTER_MASK) as usize;
+                    // SAFETY: a live ordinary object, and nothing allocates.
+                    unsafe { super::shaped_symbols::own_data_value(object, symbol) }
+                });
+        if let Some(value) = own {
+            return Self(f64::from_bits(value));
+        }
         Self(
             crate::object::native_module::constructor_shapes::capture_property_get(
                 prototype.get_nanbox_f64(),

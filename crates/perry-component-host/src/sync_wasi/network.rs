@@ -1,8 +1,8 @@
 use super::{
+    State,
     bindings::wasi::sockets::{instance_network, ip_name_lookup, network},
     native_io::{self, Operation},
     streams::Pollable,
-    State,
 };
 use network::{ErrorCode, IpAddress};
 use std::{
@@ -48,7 +48,7 @@ impl From<native_io::Error> for SocketError {
     fn from(e: native_io::Error) -> Self {
         use perry_abi::component_io as a;
         if e.0.os != 0 {
-            return std::io::Error::from_raw_os_error(e.0.os).into();
+            return perry_component_io::os_error(e.0.os).into();
         }
         Self::Code(match e.0.kind {
             a::ERR_UNSUPPORTED => ErrorCode::NotSupported,
@@ -328,10 +328,12 @@ mod tests {
                 address,
                 Some(IpAddress::Ipv6((0, 0, 0, 0, 0, 0xffff, 0x7f00, 1)))
             ));
-            assert!(state
-                .resolve_next_address(Resource::new_borrow(stream.rep()))
-                .unwrap()
-                .is_none());
+            assert!(
+                state
+                    .resolve_next_address(Resource::new_borrow(stream.rep()))
+                    .unwrap()
+                    .is_none()
+            );
             HostResolveAddressStream::drop(&mut state, stream).unwrap();
         }
     }

@@ -183,16 +183,44 @@ pub fn gc_collect_pending_suppressed_parse() -> bool {
     true
 }
 
+/// Is a collection owed to the start of this parse, or the trigger to be asked?
+#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+#[inline(always)]
+pub(crate) fn gc_due_before_parse() -> bool {
+    GC_SUPPRESSED_TINY_PARSE_COLLECTION_PENDING.with(Cell::get)
+        || !crate::gc::trigger_watermark::nothing_due()
+}
+
+/// What a parse asks before it allocates, for an entry that took `origin` from
+/// its caller and holds no cell of its own (`pheap::scan::from_compiled`).
+#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+#[cold]
+#[inline(never)]
+pub(crate) fn gc_collect_before_parse_of(origin: &crate::pheap::scan::ScanOrigin) {
+    if GC_SUPPRESSED_TINY_PARSE_COLLECTION_PENDING.with(Cell::get) {
+        arm_pending_suppressed_parse();
+    }
+    gc_check_trigger_of(origin);
+}
+
 #[cold]
 #[optimize(size)]
 #[inline(never)]
 fn gc_collect_pending_suppressed_parse_slow() {
+    if arm_pending_suppressed_parse() {
+        gc_check_trigger();
+    }
+}
+
+/// Take the request of the last parse and lower the trigger to it. False: it
+/// is not due (any more), or has to wait.
+fn arm_pending_suppressed_parse() -> bool {
     GC_SUPPRESSED_TINY_PARSE_COLLECTION_PENDING.with(|pending| pending.set(false));
     if GC_FLAGS.with(|f| f.get()) & (GC_FLAG_IN_ALLOC | GC_FLAG_SUPPRESSED) != 0
         || gc_blocked_by_unsafe_zone()
     {
         GC_SUPPRESSED_TINY_PARSE_COLLECTION_PENDING.with(|pending| pending.set(true));
-        return;
+        return false;
     }
     // #9831: the request was priced when it was made; a collection of any kind
     // since then has moved the base, and re-pricing here is what keeps the
@@ -205,18 +233,15 @@ fn gc_collect_pending_suppressed_parse_slow() {
         tiny_parse_pressure_due(in_use, tiny_parse_in_use_trigger_for_mode())
     };
     if !due {
-        return;
+        return false;
     }
     diag_tiny_parse_forced_collection("parse_boundary", in_use);
 
     let total = crate::arena::arena_total_bytes();
-    GC_NEXT_TRIGGER_BYTES.with(|trigger| {
-        if trigger.get() > total {
-            trigger.set(total);
-            GC_TRIGGER_ARMED.with(|a| a.set(true));
-        }
-    });
-    gc_check_trigger();
+    if GC_NEXT_TRIGGER_BYTES.with(TriggerInput::get) > total {
+        set_arena_trigger(total);
+    }
+    true
 }
 
 /// Schedule a collection for the next JSON.parse boundary.
@@ -281,9 +306,7 @@ pub(in crate::gc) const fn tiny_parse_boundary_poll_next(remaining: u8) -> (u8, 
 /// nursery-policy reads on their hot path.
 pub(in crate::gc) fn gc_schedule_json_construction_grace(in_use: usize) {
     if in_use >= scavenge_nursery_cap_dueness_bytes()
-        // Numerical pressure only: young_scavenge_cap_due can run the initial
-        // object census. Keep that heap walk at the later scheduler check.
-        && (crate::arena::arena_total_bytes() >= next_arena_trigger_base()
+        && (committed_trigger_base().is_some_and(|base| crate::arena::arena_total_bytes() >= base)
             || crate::arena::copying_from_space_in_use_bytes()
                 >= scavenge_nursery_cap_dueness_bytes())
         && super::json_defer::note_completed_parse(in_use)

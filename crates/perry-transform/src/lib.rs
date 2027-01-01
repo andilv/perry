@@ -34,6 +34,7 @@ mod regex_projection;
 mod scoped_copies;
 mod source_spans;
 pub mod state_desugar;
+pub mod static_write_keys;
 mod suspending_iife;
 mod suspension_order;
 pub mod unroll;
@@ -44,12 +45,13 @@ mod async_module;
 pub use async_module::lower_async_module_body;
 pub use finally_inline::inline_finally_into_returns;
 pub use generator::{transform_generators, transform_generators_without_private_frames};
-pub use i18n::{apply_i18n, I18nDiagnostic, I18nStringTable};
+pub use i18n::{I18nDiagnostic, I18nStringTable, apply_i18n};
 pub use inline::{
-    gather_cross_module_anon_classes, gather_cross_module_functions, gather_cross_module_methods,
-    gather_cross_module_methods_with_extern_imports, inline_functions, FunctionCandidate,
-    MethodCandidate, RequiredExternImport,
+    FunctionCandidate, MethodCandidate, RequiredExternImport, gather_cross_module_anon_classes,
+    gather_cross_module_functions, gather_cross_module_methods,
+    gather_cross_module_methods_with_extern_imports, inline_functions,
 };
+pub use suspension_order::{ImportedName, assigned_exports, set_imported_names};
 pub use unroll::unroll_static_loops;
 
 /// Post-inline HIR cleanups, in the one order that works for both.

@@ -2,23 +2,25 @@
 //! assemble the IIFE-shaped module.
 
 use super::*;
+use perry_parser::reads::{self, AskPath};
 #[path = "wrap_platform.rs"]
 mod platform;
-use platform::{
-    fold_parcel_watcher_template_require, inactive_platform_guarded_requires, is_watcher_facade,
-};
+pub(in crate::commands::compile) use platform::target_node_platform_and_arch;
+use platform::{fold_parcel_watcher_template_require, target_node_platform};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
+use super::super::package_wildcard::RequirePackages;
+use super::dead_branches::{BranchDefines, BranchEnv};
 use super::package_patches::{
     is_depd_index_path, is_function_bind_implementation_path, is_safe_buffer_path,
     is_safer_buffer_path, rewrite_depd_dynamic_wrapper, rewrite_function_bind_dynamic_wrapper,
     rewrite_safe_buffer_slow_buffer_fallback, rewrite_safer_buffer_private_binding,
 };
 
-fn relative_import_specifier(from: &Path, to: &Path) -> Option<String> {
+pub(super) fn relative_import_specifier(from: &Path, to: &Path) -> Option<String> {
     let from: Vec<Component<'_>> = from.components().collect();
     let to: Vec<Component<'_>> = to.components().collect();
     if from.first() != to.first() {
@@ -49,7 +51,8 @@ fn resolved_native_addon(
     specifier: &str,
     native_addon_paths: Option<&std::collections::BTreeMap<PathBuf, String>>,
 ) -> Option<(std::path::PathBuf, String)> {
-    let target = super::super::resolve::resolve_relative_import_path(specifier, source_path)?;
+    let target = super::super::resolve::resolve_relative_require_path(specifier, source_path)
+        .or_else(|| required_package_addon(specifier, source_path))?;
     if target.extension().and_then(|extension| extension.to_str()) != Some("node") {
         return None;
     }
@@ -60,8 +63,8 @@ fn resolved_native_addon(
     }
     let package_root = target
         .ancestors()
-        .find(|directory| directory.join("package.json").is_file())?;
-    let manifest = std::fs::read_to_string(package_root.join("package.json")).ok()?;
+        .find(|directory| directory.join("package.json").ask_is_file())?;
+    let manifest = reads::read_to_string(package_root.join("package.json")).ok()?;
     let manifest: serde_json::Value = serde_json::from_str(&manifest).ok()?;
     let package = manifest.get("name")?.as_str()?;
     let relative = target.strip_prefix(package_root).ok()?;
@@ -76,37 +79,72 @@ fn resolved_native_addon(
     Some((target, format!("{package}/{relative}")))
 }
 
+/// The `.node` file a `require` of a package loads, when the package's entry
+/// is the addon itself. The import of the package stays in the wrapper: it is
+/// what makes the collector check the approval and ship the file.
+fn required_package_addon(specifier: &str, source_path: &Path) -> Option<PathBuf> {
+    if perry_hir::is_node_builtin_module(specifier.strip_prefix("node:").unwrap_or(specifier))
+        || perry_hir::is_bare_prefix_only_builtin(specifier)
+        || super::super::resolve::is_relative_specifier(specifier)
+        || Path::new(specifier).is_absolute()
+    {
+        return None;
+    }
+    published_package_file(specifier, source_path)?
+        .ask_canonicalize()
+        .ok()
+        .filter(|target| {
+            target
+                .extension()
+                .is_some_and(|extension| extension == "node")
+        })
+}
+
 /// Resolve a literal CommonJS require to the target that its shim should use
 /// for cache and deferred-module bookkeeping. Bare packages are eligible only
 /// when the caller opted them into `compilePackages`; builtins, native
 /// facades, and addons stay on their dedicated runtime paths.
-fn resolve_compiled_require_target(
+pub(super) fn resolve_compiled_require_target(
     specifier: &str,
     source_path: &Path,
-    compile_packages: Option<&HashSet<String>>,
+    compile_packages: Option<RequirePackages<'_>>,
 ) -> Option<PathBuf> {
     if let Some(target) =
-        super::super::resolve::resolve_relative_import_path(specifier, source_path)
+        super::super::resolve::resolve_relative_require_path(specifier, source_path)
     {
         return Some(target);
     }
-    if is_watcher_facade(specifier)
-        || perry_hir::is_node_builtin_module(specifier.strip_prefix("node:").unwrap_or(specifier))
+    if perry_hir::is_node_builtin_module(specifier.strip_prefix("node:").unwrap_or(specifier))
         || perry_hir::is_bare_prefix_only_builtin(specifier)
     {
         return None;
     }
     let packages = compile_packages?;
     let (package, _) = super::super::resolve::parse_package_specifier(specifier);
-    if !packages.contains("*") && !packages.contains(&package) {
+    if !packages.takes(&package, source_path) {
         return None;
     }
-    let target = source_path.parent().and_then(|module_dir| {
-        super::super::collect_modules::static_require_transform::resolve_static_require(
-            module_dir, specifier, None,
-        )
-    })?;
+    let target = required_package_file(specifier, source_path)?;
     (target.extension().and_then(|extension| extension.to_str()) != Some("node")).then_some(target)
+}
+
+/// The file a `require` of a package is compiled from. The wrapper imports it
+/// by path, and the resolver takes a TypeScript source beside a JavaScript
+/// file: whether the target is CommonJS is a question about that source.
+fn required_package_file(specifier: &str, source_path: &Path) -> Option<PathBuf> {
+    let published = published_package_file(specifier, source_path)?;
+    super::super::resolve::resolve_with_extensions(&published)?
+        .ask_canonicalize()
+        .ok()
+}
+
+/// The file Node loads for a `require` of a package.
+fn published_package_file(specifier: &str, source_path: &Path) -> Option<PathBuf> {
+    super::super::collect_modules::static_require_transform::resolve_static_require(
+        source_path.parent()?,
+        specifier,
+        None,
+    )
 }
 
 /// The compiled CommonJS module a literal `require(specifier)` names, when
@@ -117,7 +155,7 @@ fn resolve_compiled_require_target(
 pub(crate) fn static_edge_target(
     specifier: &str,
     source_path: &Path,
-    compile_packages: Option<&HashSet<String>>,
+    compile_packages: Option<RequirePackages<'_>>,
     native_addon_paths: Option<&std::collections::BTreeMap<PathBuf, String>>,
 ) -> Option<PathBuf> {
     let normalized = specifier.strip_prefix("node:").unwrap_or(specifier);
@@ -128,15 +166,22 @@ pub(crate) fn static_edge_target(
         return None;
     }
     let target = resolve_compiled_require_target(specifier, source_path, compile_packages)?;
-    match target.extension().and_then(|extension| extension.to_str()) {
-        Some("js" | "cjs" | "jsx" | "ts" | "cts" | "tsx") => {}
-        _ => return None,
+    if !is_script_file(&target) {
+        return None;
     }
     if is_es_module_target(&target) || target.as_path() == source_path {
         return None;
     }
-    let source = std::fs::read_to_string(&target).ok()?;
+    let source = reads::read_to_string(&target).ok()?;
     super::detect::is_commonjs_file(&source, &target).then_some(target)
+}
+
+/// Can `target` be CommonJS code, by its extension?
+fn is_script_file(target: &Path) -> bool {
+    matches!(
+        target.extension().and_then(|extension| extension.to_str()),
+        Some("js" | "cjs" | "jsx" | "ts" | "cts" | "tsx")
+    )
 }
 
 /// Is `target` an ES module rather than CommonJS? `.mjs`/`.mts` always are,
@@ -146,11 +191,39 @@ fn is_es_module_target(target: &Path) -> bool {
     match target.extension().and_then(|extension| extension.to_str()) {
         Some("mjs" | "mts") => true,
         Some("cjs" | "cts") => false,
-        Some("js" | "jsx" | "ts" | "tsx") => std::fs::read_to_string(target).is_ok_and(|source| {
+        Some("js" | "jsx" | "ts" | "tsx") => reads::read_to_string(target).is_ok_and(|source| {
             super::detect::has_top_level_esm(&super::detect::strip_comments_and_strings(&source))
         }),
         _ => false,
     }
+}
+
+/// The file of a relative `require` whose specifier names another file, or
+/// none, as an import: the import the wrapper writes for it needs the path.
+fn required_file_an_import_misses(specifier: &str, source_path: &Path) -> Option<PathBuf> {
+    let target = super::super::resolve::resolve_relative_require_path(specifier, source_path)?;
+    (super::super::resolve::resolve_relative_import_path(specifier, source_path).as_ref()
+        != Some(&target))
+    .then_some(target)
+}
+
+/// Whether a relative `require` finds no file where an `import` finds one, such
+/// as a folder that has only `index.cjs`.
+fn only_an_import_finds(specifier: &str, source_path: &Path) -> bool {
+    super::super::resolve::resolve_relative_require_path(specifier, source_path).is_none()
+        && super::super::resolve::resolve_relative_import_path(specifier, source_path).is_some()
+}
+
+/// The ES module file a relative or absolute `require(specifier)` names.
+fn required_es_module_file(specifier: &str, source_path: &Path) -> Option<PathBuf> {
+    let absolute = Path::new(specifier);
+    let target = if absolute.is_absolute() {
+        absolute.to_path_buf()
+    } else {
+        super::super::resolve::resolve_relative_require_path(specifier, source_path)?
+    };
+    // A missing file is no ES module: its `require()` throws at run time.
+    (target.ask_is_file() && is_es_module_target(&target)).then_some(target)
 }
 
 /// Is `name` declared at the module body's top level (brace depth 0) as a
@@ -177,10 +250,10 @@ fn identifier_declared_at_top_level(source: &str, name: &str) -> bool {
                         continue;
                     };
                     let after = after.trim_start_matches(|c: char| c.is_whitespace() || c == '*');
-                    if let Some(tail) = after.strip_prefix(name) {
-                        if !tail.bytes().next().is_some_and(is_ident) {
-                            return true;
-                        }
+                    if let Some(tail) = after.strip_prefix(name)
+                        && !tail.bytes().next().is_some_and(is_ident)
+                    {
+                        return true;
                     }
                 }
             }
@@ -274,12 +347,12 @@ pub(in crate::commands::compile) fn wrap_commonjs_with_body_offset(
     wrap_commonjs_with_addon_paths(
         source,
         source_path,
-        target,
-        is_entry_module,
-        compile_packages,
-        None,
-        None,
-        false,
+        WrapOptions {
+            target,
+            is_entry_module,
+            compile_packages: compile_packages.map(RequirePackages::from),
+            ..Default::default()
+        },
         &mut Vec::new(),
         None,
     )
@@ -289,29 +362,22 @@ pub(in crate::commands::compile) fn wrap_commonjs_with_body_offset(
 /// The graph collector and generated loader calls must use the same logical id.
 /// `closed_program`: the program is CommonJS-closed (R-CJS-FLAT, `flat`):
 /// the module is emitted flat when it is eligible, else as a factory.
-#[allow(clippy::too_many_arguments)]
 pub(in crate::commands::compile) fn wrap_commonjs_with_addon_paths(
     source: &str,
     source_path: &Path,
-    target: Option<&str>,
-    is_entry_module: bool,
-    compile_packages: Option<&HashSet<String>>,
-    native_addon_paths: Option<&std::collections::BTreeMap<PathBuf, String>>,
-    demanded_exports: Option<&std::collections::BTreeSet<String>>,
-    closed_program: bool,
+    options: WrapOptions<'_>,
     messages: &mut Vec<String>,
     mut computed_require_warnings: Option<&mut Vec<String>>,
 ) -> (String, Option<usize>) {
+    let WrapOptions { closed_program, .. } = options;
     let wrap = |closed_program, messages: &mut Vec<String>, warnings: Option<&mut Vec<String>>| {
         wrap_form(
             source,
             source_path,
-            target,
-            is_entry_module,
-            compile_packages,
-            native_addon_paths,
-            demanded_exports,
-            closed_program,
+            WrapOptions {
+                closed_program,
+                ..options
+            },
             messages,
             warnings,
         )
@@ -336,22 +402,120 @@ pub(in crate::commands::compile) fn wrap_commonjs_with_addon_paths(
         .expect("the factory form has no module-scope collision")
 }
 
+/// The named exports of the targets that trivial re-export wrappers
+/// (`module.exports = require('./X')`) hand on. Without them,
+/// react/index.js — which has zero `exports.X =` patterns of its own —
+/// produces zero named exports and downstream `import { useState } from
+/// "react"` link-fails.
+///
+/// CRUCIAL: only specs THIS module actually re-exports
+/// (`module.exports = require('SPEC')`) qualify. A module that merely
+/// `require()`s a sibling for its own internal use — e.g. semver's
+/// `classes/comparator.js` doing `const { safeRe: re, t } =
+/// require('../internal/re')` and then defining a class that reads
+/// `re[t.COMPARATOR]` — is NOT a re-export wrapper of `../internal/re`.
+/// Forwarding the target's names there emits spurious module-scope
+/// `export const t = _cjs.t;` declarations that shadow the module's own
+/// same-named bindings and resolve to `undefined`.
+fn reexported_names(
+    source: &str,
+    source_path: &Path,
+    require_specs: &[String],
+    export_star_specs: &[String],
+) -> Vec<String> {
+    let mut names = Vec::new();
+    let reexport_specs = module_reexport_specs(source);
+    for spec in require_specs {
+        if !spec.starts_with("./") && !spec.starts_with("../") {
+            continue;
+        }
+        // Only forward exports of specs this module genuinely re-exports.
+        if !reexport_specs.iter().any(|s| s == spec) {
+            continue;
+        }
+        // #4872: specs re-exported via `__exportStar` surface through the
+        // static `export * from` emitted below — resolving to the ORIGIN
+        // module's symbols. Pulling the target's textual exports here would
+        // emit explicit `export const X = _cjs.X;` bindings that shadow the
+        // star re-export (ESM precedence) and degrade those names back to
+        // runtime property reads.
+        if export_star_specs.contains(spec) {
+            continue;
+        }
+        let Some(target) = super::super::resolve::resolve_relative_require_path(spec, source_path)
+        else {
+            continue;
+        };
+        if let Ok(target_source) = reads::read_to_string(&target) {
+            for name in extract_exports_from_source(&target_source) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names
+}
+
+/// The first number N such that neither `source` nor `names`, its names written
+/// with an escape and the exports it does not write, holds `_req_M` or
+/// `_lazyreq_M` for one of the `count` numbers M from N on: no name of the
+/// source hides such an import, and no such import takes the name of an export.
+fn first_free_import_number(source: &str, names: &[String], count: usize) -> usize {
+    let taken: HashSet<&str> = std::iter::once(source)
+        .chain(names.iter().map(String::as_str))
+        .flat_map(|text| ["_req_", "_lazyreq_"].map(|prefix| text.split(prefix).skip(1)))
+        .flatten()
+        .map(|rest| {
+            let end = rest.find(|c: char| !c.is_ascii_digit());
+            &rest[..end.unwrap_or(rest.len())]
+        })
+        .collect();
+    let mut first = 0;
+    while let Some(n) = (first..first + count).rfind(|n| taken.contains(n.to_string().as_str())) {
+        first = n + 1;
+    }
+    first
+}
+
+/// How a CommonJS module is wrapped. The default is a library module of an open
+/// program.
+#[derive(Clone, Copy, Default)]
+pub(in crate::commands::compile) struct WrapOptions<'a> {
+    pub(in crate::commands::compile) target: Option<&'a str>,
+    pub(in crate::commands::compile) is_entry_module: bool,
+    pub(in crate::commands::compile) compile_packages: Option<RequirePackages<'a>>,
+    pub(in crate::commands::compile) native_addon_paths:
+        Option<&'a std::collections::BTreeMap<PathBuf, String>>,
+    pub(in crate::commands::compile) demanded_exports:
+        Option<&'a std::collections::BTreeSet<String>>,
+    pub(in crate::commands::compile) closed_program: bool,
+    /// The program can remove a module from the CommonJS cache, so the factory
+    /// can run again.
+    pub(in crate::commands::compile) reloads: bool,
+    pub(in crate::commands::compile) defines: BranchDefines<'a>,
+}
+
 /// [`wrap_commonjs_with_addon_paths`] in one form: flat when
 /// `closed_program` and the module is eligible (E1, E2), else the factory.
 /// `None`: the flat form's body collides with its module scope (E3).
-#[allow(clippy::too_many_arguments)]
 fn wrap_form(
     source: &str,
     source_path: &Path,
-    target: Option<&str>,
-    is_entry_module: bool,
-    compile_packages: Option<&HashSet<String>>,
-    native_addon_paths: Option<&std::collections::BTreeMap<PathBuf, String>>,
-    demanded_exports: Option<&std::collections::BTreeSet<String>>,
-    closed_program: bool,
+    options: WrapOptions<'_>,
     messages: &mut Vec<String>,
     computed_require_warnings: Option<&mut Vec<String>>,
 ) -> Option<(String, Option<usize>)> {
+    let WrapOptions {
+        target,
+        is_entry_module,
+        compile_packages,
+        native_addon_paths,
+        demanded_exports,
+        closed_program,
+        reloads,
+        defines,
+    } = options;
     // Equal-length compiler-owned aliases preserve source offsets and class
     // identities while carrying the original strictness through both wraps.
     let create_require = if super::strictness::has_strict_directive(source, source_path) {
@@ -374,25 +538,25 @@ fn wrap_form(
         source_cow = Cow::Owned(owned);
     }
 
-    if is_depd_index_path(source_path) {
-        if let Some(rewritten) = rewrite_depd_dynamic_wrapper(source_cow.as_ref()) {
-            source_cow = Cow::Owned(rewritten);
-        }
+    if is_depd_index_path(source_path)
+        && let Some(rewritten) = rewrite_depd_dynamic_wrapper(source_cow.as_ref())
+    {
+        source_cow = Cow::Owned(rewritten);
     }
-    if is_function_bind_implementation_path(source_path) {
-        if let Some(rewritten) = rewrite_function_bind_dynamic_wrapper(source_cow.as_ref()) {
-            source_cow = Cow::Owned(rewritten);
-        }
+    if is_function_bind_implementation_path(source_path)
+        && let Some(rewritten) = rewrite_function_bind_dynamic_wrapper(source_cow.as_ref())
+    {
+        source_cow = Cow::Owned(rewritten);
     }
-    if is_safer_buffer_path(source_path) {
-        if let Some(rewritten) = rewrite_safer_buffer_private_binding(source_cow.as_ref()) {
-            source_cow = Cow::Owned(rewritten);
-        }
+    if is_safer_buffer_path(source_path)
+        && let Some(rewritten) = rewrite_safer_buffer_private_binding(source_cow.as_ref())
+    {
+        source_cow = Cow::Owned(rewritten);
     }
-    if is_safe_buffer_path(source_path) {
-        if let Some(rewritten) = rewrite_safe_buffer_slow_buffer_fallback(source_cow.as_ref()) {
-            source_cow = Cow::Owned(rewritten);
-        }
+    if is_safe_buffer_path(source_path)
+        && let Some(rewritten) = rewrite_safe_buffer_slow_buffer_fallback(source_cow.as_ref())
+    {
+        source_cow = Cow::Owned(rewritten);
     }
     if let Some(rewritten) = fold_parcel_watcher_template_require(source_cow.as_ref(), target) {
         source_cow = Cow::Owned(rewritten);
@@ -407,11 +571,17 @@ fn wrap_form(
     // a downstream `class Memory extends RateLimiterAbstract { constructor(o){
     // super(o); ... } }` silently no-ops the parent constructor. The fix
     // mirrors the declaration-form path that v0.5.839 already wired up.
-    if let Some(rewritten) = rewrite_module_exports_class_expression(source_cow.as_ref()) {
+    let mut top_level = TopLevel::of(source_cow.as_ref(), source_path).unwrap_or_default();
+    if let Some(rewritten) =
+        rewrite_module_exports_class_expression(source_cow.as_ref(), &top_level)
+    {
+        top_level = TopLevel::of(&rewritten, source_path).unwrap_or_default();
         source_cow = Cow::Owned(rewritten);
     }
     let source: &str = source_cow.as_ref();
-    let top_level_return = super::flat::has_top_level_return(source, source_path);
+    let redeclares_paths = super::flat::redeclares_path_binding(source, source_path);
+    // Either one keeps the body in a function of its own.
+    let body_function = redeclares_paths || super::flat::has_top_level_return(source, source_path);
 
     // Each of these scans reads the whole module and several steps below
     // need its result: scan once and share it.
@@ -420,11 +590,27 @@ fn wrap_form(
     let named_requires = extract_named_exports_from_require(source);
     let object_literal_requires = extract_object_literal_exports_from_require(source);
 
+    // A specifier only a dead branch requires is no edge: it stays out of the
+    // graph, and its call becomes one that throws MODULE_NOT_FOUND.
+    let branches = BranchEnv {
+        defines,
+        platform: target_node_platform(target),
+    };
+    let require_sites = deferred_require_specs_for_path(
+        source,
+        source_path,
+        Some(&branches),
+        messages,
+        computed_require_warnings,
+    );
     let mut require_specs = all_require_specs.clone();
-    let dead_platform_requires = inactive_platform_guarded_requires(source, target);
-    if !dead_platform_requires.is_empty() {
-        require_specs.retain(|spec| !dead_platform_requires.contains(spec));
-    }
+    let mut dead_specs = require_sites.dead;
+    dead_specs.extend(
+        (all_require_specs.iter())
+            .filter(|spec| only_an_import_finds(spec, source_path))
+            .cloned(),
+    );
+    require_specs.retain(|spec| !dead_specs.contains(spec));
     // Literal builtins use ordinary hoisted ESM default bindings. The
     // synthetic require returns that binding; only computed specifiers need
     // the support module's runtime builtin resolver.
@@ -443,6 +629,64 @@ fn wrap_form(
         })
         .cloned()
         .collect();
+    // Specifiers whose every `require('S')` call site is conditional or inside
+    // a function body. Computed up front because it also suppresses alias
+    // ADOPTION below — a function-local `const dep = require('S')` is a
+    // function-scoped const, not a module binding, and adopting it would hoist
+    // `import dep from 'S'` to module scope (eager). We instead keep the
+    // synthetic binding and rename it `_lazyreq_N` so the target stays
+    // `Deferred`, and the shim initializes it through the path registry at the
+    // moment control flow reaches the call.
+    //
+    // #10754: the registry, not the binding, is what makes this work for EVERY
+    // target. Reading `_lazyreq_N` fires `<S>__init()` only when codegen knows
+    // the binding as an imported function (`import_function_prefixes`), which a
+    // target with no default export never is — so a side-effect-only dependency
+    // was deferred and then never evaluated at all.
+    let mut lazy_specs = require_sites.deferred;
+    // A requiring module's `children` gains records through its own static
+    // edges (one flag per target) and, only if it can require by a computed
+    // path or hand its `require` out, through the runtime loader's own link.
+    // Only then must an edge's first link of a cached record scan `children`
+    // (Node's updateChildren), as the loader may have linked it already.
+    let scan_links = require_sites.capability_uses > 0;
+    let cyclic_specs = super::require_edges::cyclic_require_specs(
+        &all_require_specs,
+        source_path,
+        compile_packages,
+    );
+    let parent_sensitive_specs = parent_sensitive_require_specs(&all_require_specs, source_path);
+    lazy_specs.extend(cyclic_specs.iter().cloned());
+    lazy_specs.extend(parent_sensitive_specs.iter().cloned());
+    // `require()` of an ES module evaluates it at the call (#15749). A hoisted
+    // import of it would make it Eager, evaluated before this module's body.
+    lazy_specs.extend(
+        require_specs
+            .iter()
+            .filter(|spec| required_es_module_file(spec, source_path).is_some())
+            .cloned(),
+    );
+
+    // A literal require of a compiled CommonJS module is a static edge, one
+    // per specifier (index into `require_specs`): the target evaluates when
+    // the edge first runs, as in Node, and the edge reads its record binding.
+    let edge_targets: Vec<Option<PathBuf>> = require_specs
+        .iter()
+        .map(|spec| static_edge_target(spec, source_path, compile_packages, native_addon_paths))
+        .collect();
+    // A file with no CommonJS marker (a polyfill that only sets globals) is not
+    // wrapped, so it is no edge. It too runs at the call, not as an import.
+    lazy_specs.extend(
+        require_specs
+            .iter()
+            .zip(&edge_targets)
+            .filter(|(spec, edge)| {
+                edge.is_none()
+                    && resolve_compiled_require_target(spec, source_path, compile_packages)
+                        .is_some_and(|target| is_script_file(&target))
+            })
+            .map(|(spec, _)| spec.clone()),
+    );
     // Issue #652: hoist top-level `class X { ... }` declarations OUT of the
     // IIFE so the consumer's `import { X } from "pkg"` resolves to the real
     // class instead of a runtime property access on `_cjs.X`.
@@ -466,42 +710,33 @@ fn wrap_form(
     // itself at module scope, where a copy would redeclare the original, so a
     // module that takes that path is hoisted without the copies; the copies
     // only ever hoist more, so its default class stays unhoisted either way.
-    let flat_candidate = extract_single_module_exports_assignment(source).filter(|name| {
-        top_level_class_names(source).iter().any(|c| c == name) && !top_level_return
-    });
+    let flat_candidate = extract_single_module_exports_assignment(source)
+        .filter(|name| top_level.declares_class(name) && !body_function);
     // R-CJS-FLAT (`flat`): in a CommonJS-closed program an eligible module
     // (E1, E2 here; E3 once its module scope is known) is emitted flat. Its
     // import surface is the factory form's: a class the factory form would
     // hoist is exported directly (`export_class_names`) from its module-scope
     // declaration, hoisted or not.
     let closed_flat = closed_program
-        && !top_level_return
+        && !body_function
         && !super::flat::reads_top_level_receiver(source, source_path);
-    let (
-        hoisted_class_block,
-        hoisted_class_names,
-        source_without_hoists,
-        hoisted_const_names,
-        export_class_names,
-    ) = {
-        let hoisted = extract_top_level_class_decls_with_exports(source, &plain_exports, true);
-        let flat_hoist =
-            closed_flat || matches!(&flat_candidate, Some(name) if !hoisted.1.contains(name));
-        if flat_hoist {
-            let (block, names, without, consts) =
-                extract_top_level_class_decls_with_exports(source, &plain_exports, false);
-            let export_names = if closed_flat {
-                hoisted.1
-            } else {
-                names.clone()
-            };
-            (block, names, without, consts, export_names)
-        } else {
-            let (block, names, without, consts) = hoisted;
-            (block, names.clone(), without, consts, names)
-        }
-    };
-
+    // An alias the body declares again stays in the body (#17758), and so does
+    // a class that reads it.
+    let (kept_aliases, raw_aliases): (Vec<_>, Vec<_>) = extract_require_aliases_with_ranges(source)
+        .into_iter()
+        .partition(|(alias, _, _)| require_sites.redeclared.contains(alias));
+    // So does a class that mentions `this` when a class here has a key or
+    // parent that reads the module's own.
+    let kept_aliases: Vec<String> = kept_aliases
+        .into_iter()
+        .map(|(alias, _, _)| alias)
+        .chain(
+            require_sites
+                .top_level_this
+                .in_class
+                .then(|| "this".to_string()),
+        )
+        .collect();
     // Issue #665 (third pass): for each spec that has a unique CJS-side alias
     // `var/const/let X = require('Y')`, use X as the import local name instead
     // of `_req_N`. This lets compile.rs propagate class identity for X — the
@@ -520,7 +755,6 @@ fn wrap_form(
     // `module`, `exports`, `require`, `_req_*`) or with a hoisted class
     // name. The first alias for each spec wins; subsequent aliases of the
     // same spec keep their `const X = <chosen>;` form (handled below).
-    let raw_aliases = extract_require_aliases_with_ranges(source);
 
     // Names this module will declare at MODULE scope as `export const X =
     // _cjs.X;` (the `named_export_decls` set computed below). Adopting an
@@ -552,20 +786,19 @@ fn wrap_form(
         }
         plain_exports
             .iter()
+            .filter(|&n| !reexport_names.contains(n))
             .cloned()
-            .filter(|n| !reexport_names.contains(n))
-            .filter(|n| !hoisted_class_names.contains(n))
             .collect()
     };
 
     let alias_is_safe = |alias: &str| -> bool {
-        if alias.starts_with("_req_") {
+        if alias.starts_with("_req_") || alias.starts_with("_lazyreq_") {
             return false;
         }
         if matches!(alias, "_cjs" | "module" | "exports" | "require") {
             return false;
         }
-        if hoisted_class_names.iter().any(|c| c == alias) {
+        if top_level.declares_class(alias) {
             return false;
         }
         // Self-collision with a module-scope `export const <alias> = _cjs.<alias>;`
@@ -582,56 +815,6 @@ fn wrap_form(
         }
         true
     };
-    // Specifiers whose every `require('S')` call site is conditional or inside
-    // a function body. Computed up front because it also suppresses alias
-    // ADOPTION below — a function-local `const dep = require('S')` is a
-    // function-scoped const, not a module binding, and adopting it would hoist
-    // `import dep from 'S'` to module scope (eager). We instead keep the
-    // synthetic binding and rename it `_lazyreq_N` so the target stays
-    // `Deferred`, and the shim initializes it through the path registry at the
-    // moment control flow reaches the call.
-    //
-    // #10754: the registry, not the binding, is what makes this work for EVERY
-    // target. Reading `_lazyreq_N` fires `<S>__init()` only when codegen knows
-    // the binding as an imported function (`import_function_prefixes`), which a
-    // target with no default export never is — so a side-effect-only dependency
-    // was deferred and then never evaluated at all.
-    let require_sites =
-        deferred_require_specs_for_path(source, source_path, messages, computed_require_warnings);
-    let mut lazy_specs = require_sites.deferred;
-    // A requiring module's `children` gains records through its own static
-    // edges (one flag per target) and, only if it can require by a computed
-    // path or hand its `require` out, through the runtime loader's own link.
-    // Only then must an edge's first link of a cached record scan `children`
-    // (Node's updateChildren), as the loader may have linked it already.
-    let scan_links = require_sites.capability_uses > 0;
-    let cyclic_specs = cyclic_require_specs(&all_require_specs, source_path);
-    let parent_sensitive_specs = parent_sensitive_require_specs(&all_require_specs, source_path);
-    lazy_specs.extend(cyclic_specs.iter().cloned());
-    lazy_specs.extend(parent_sensitive_specs.iter().cloned());
-    // `require()` of an ES module evaluates it at the call (#15749). A hoisted
-    // import of it would make it Eager, evaluated before this module's body.
-    lazy_specs.extend(
-        require_specs
-            .iter()
-            .filter(|spec| {
-                let absolute = Path::new(spec.as_str());
-                if absolute.is_absolute() {
-                    return is_es_module_target(absolute);
-                }
-                super::super::resolve::resolve_relative_import_path(spec, source_path)
-                    .is_some_and(|target| is_es_module_target(&target))
-            })
-            .cloned(),
-    );
-
-    // A literal require of a compiled CommonJS module is a static edge, one
-    // per specifier (index into `require_specs`): the target evaluates when
-    // the edge first runs, as in Node, and the edge reads its record binding.
-    let edge_targets: Vec<Option<PathBuf>> = require_specs
-        .iter()
-        .map(|spec| static_edge_target(spec, source_path, compile_packages, native_addon_paths))
-        .collect();
     // Two specifiers naming one target (`./x` and `./x.js`) are one edge:
     // Node links a module into its requirer's `children` once per module,
     // so the flag and the edge function belong to the first specifier.
@@ -650,10 +833,25 @@ fn wrap_form(
             .and_then(|i| edge_fn[i])
     };
 
-    let mut import_local_names: Vec<String> = require_specs
-        .iter()
-        .enumerate()
-        .map(|(i, _)| format!("_req_{}", i))
+    let mut names = require_sites.escaped_names.clone();
+    names.extend(demanded_exports.into_iter().flatten().cloned());
+    // Issue #4872: `__exportStar(require('X'), exports)` is tsc's CJS
+    // lowering of `export * from 'X'` — emit exactly that as a real ESM
+    // re-export at module scope. The static `export *` lets compile.rs's
+    // transitive re-export propagation resolve names through multi-level
+    // barrels to their defining module (nestjs's `@nestjs/common/index.js`
+    // → `decorators/index.js` → `core/index.js` → `controller.decorator.js`),
+    // so a consumer's `import { Controller } from '@nestjs/common'` binds
+    // the origin's symbol instead of link-failing on
+    // `perry_fn_<common_index_js>__Controller`. The runtime copy inside the
+    // IIFE still runs, so `_cjs.X` property reads keep working too.
+    let export_star_specs = extract_export_star_specs(source);
+    let reexported = reexported_names(source, source_path, &require_specs, &export_star_specs);
+    names.extend(reexported.iter().cloned());
+    let first_req = first_free_import_number(source, &names, require_specs.len());
+    let mut import_local_names: Vec<String> = (first_req..)
+        .take(require_specs.len())
+        .map(|n| format!("_req_{n}"))
         .collect();
     let mut chosen_alias_per_spec: std::collections::HashSet<String> =
         std::collections::HashSet::new();
@@ -691,14 +889,78 @@ fn wrap_form(
     // codegen can fire `<S>__init()` at the shim read site.
     if !lazy_specs.is_empty() {
         for (i, spec) in require_specs.iter().enumerate() {
-            if import_local_names[i] == format!("_req_{i}")
+            let n = first_req + i;
+            if import_local_names[i] == format!("_req_{n}")
                 && lazy_specs.contains(spec)
                 && edge_targets[i].is_none()
             {
-                import_local_names[i] = format!("_lazyreq_{i}");
+                import_local_names[i] = format!("_lazyreq_{n}");
             }
         }
     }
+
+    // The aliases that are module-scope bindings when a class hoists (see
+    // `import_aliases` below), so a hoisted class reads them too.
+    // The target of a static edge evaluates when the body's edge runs, so only
+    // the import's own binding, which is live, shows its value: a further
+    // alias of such a spec stays in the body. So does every alias of a native
+    // addon: its exports exist once the body's `require` has loaded the file.
+    let is_surfaced = |alias: &str, spec: &String| {
+        if resolved_native_addon(source_path, spec, native_addon_paths).is_some() {
+            return false;
+        }
+        require_specs
+            .iter()
+            .position(|s| s == spec)
+            .is_some_and(|i| {
+                import_local_names[i] == alias
+                    || (edge_targets[i].is_none()
+                        && !lazy_specs.contains(spec)
+                        && !identifier_is_reassigned(source, alias))
+            })
+    };
+    let surfaced_aliases: Vec<(&str, std::ops::Range<usize>)> = raw_aliases
+        .iter()
+        .filter(|(alias, spec, _)| is_surfaced(alias, spec) && !plain_exports.contains(alias))
+        .map(|(alias, _, (start, end))| (alias.as_str(), *start..*end))
+        .collect();
+    let (
+        hoisted_class_block,
+        hoisted_class_names,
+        source_without_hoists,
+        hoisted_const_names,
+        export_class_names,
+    ) = {
+        let hoisted = extract_top_level_class_decls_with_exports(
+            source,
+            &top_level,
+            &plain_exports,
+            &kept_aliases,
+            &surfaced_aliases,
+            true,
+        );
+        let flat_hoist =
+            closed_flat || matches!(&flat_candidate, Some(name) if !hoisted.1.contains(name));
+        if flat_hoist {
+            let (block, names, without, consts) = extract_top_level_class_decls_with_exports(
+                source,
+                &top_level,
+                &plain_exports,
+                &kept_aliases,
+                &surfaced_aliases,
+                false,
+            );
+            let export_names = if closed_flat {
+                hoisted.1
+            } else {
+                names.clone()
+            };
+            (block, names, without, consts, export_names)
+        } else {
+            let (block, names, without, consts) = hoisted;
+            (block, names.clone(), without, consts, names)
+        }
+    };
 
     // A literal builtin `require` in the body reads its hoisted native
     // binding (#13296): the `require` function's arm returned that binding
@@ -749,12 +1011,19 @@ fn wrap_form(
         .map(|(_, _, range)| *range)
         .collect();
 
+    // The deferred specifiers whose `require` returns the target's default.
+    // Reading the binding of a constant (`const x = {}; export default x`) does
+    // not initialize the target; taking its namespace as a value does.
+    let mut deferred_defaults: HashSet<&str> = HashSet::new();
     let imports = require_specs
         .iter()
         .zip(import_local_names.iter())
         .zip(edge_targets.iter().enumerate())
         .map(|((spec, local), (i, edge))| (spec, local, edge.as_ref().map(|_| i)))
-        .filter(|(spec, _, _)| resolved_native_addon(source_path, spec, native_addon_paths).is_none())
+        .filter(|(spec, _, _)| {
+            required_package_addon(spec, source_path).is_some()
+                || resolved_native_addon(source_path, spec, native_addon_paths).is_none()
+        })
         .map(|(spec, local, edge)| {
             // #4904: Node's underscore-prefixed internal http modules are
             // require-only re-exports of the public `http` surface
@@ -777,42 +1046,33 @@ fn wrap_form(
             // Resolve the require entry while the original call-site context
             // is still known. Keep relative imports spelled as written so
             // their existing cycle/deferred-module handling remains intact.
-            // These registered facade entry points stay native even under an
-            // explicit compilePackages opt-in. Resolving them to watcher.node
-            // creates a compiled-module import whose body is intentionally absent.
-            let watcher_facade = is_watcher_facade(spec);
-            let resolved_require_path = if !watcher_facade
-                && import_spec == spec
+            let resolved_require_path = if import_spec == spec
                 && !spec.starts_with("./")
                 && !spec.starts_with("../")
                 && !std::path::Path::new(spec).is_absolute()
                 && compile_packages.is_none_or(|packages| {
                     let (package_name, _) = super::super::resolve::parse_package_specifier(spec);
-                    packages.contains("*") || packages.contains(&package_name)
+                    packages.takes(&package_name, source_path)
                 }) {
-                source_path.parent().and_then(|module_dir| {
-                    super::super::collect_modules::static_require_transform::resolve_static_require(
-                        module_dir, spec, None,
-                    )
-                })
+                required_package_file(spec, source_path)
             } else {
-                None
+                required_file_an_import_misses(spec, source_path)
             };
             // `require()` of an ES module yields its namespace object (Node
             // 22's require(esm)). A default import would instead yield the
             // `export default` value: `@platformatic/globals` exports named
             // functions plus `export default getGlobal`, so a CommonJS
             // consumer's `require(..).getGlobal` read a property off the
-            // function. A deferred spec is loaded through the path registry,
-            // not this binding.
-            let namespace_binding = !lazy_specs.contains(spec)
-                && resolved_require_path
-                    .as_deref()
-                    .is_some_and(is_es_module_target);
-            let binding = if namespace_binding {
-                format!("* as {local}")
+            // function. A deferred spec too: the path registry runs an ES
+            // module but holds no exports for it, so the shim returns this
+            // binding (`__perry_cjs_require_deferred`'s `fallback`).
+            let es_module = if edge.is_some() {
+                None
             } else {
-                local.clone()
+                resolved_require_path
+                    .clone()
+                    .filter(|target| is_es_module_target(target))
+                    .or_else(|| required_es_module_file(spec, source_path))
             };
             // Keep the resolved target relative to the importing module.
             // Absolute node_modules imports are classified as ordinary
@@ -824,23 +1084,35 @@ fn wrap_form(
                     .parent()
                     .and_then(|module_dir| relative_import_specifier(module_dir, path))
             });
-            let (binding, source_literal) = if let Some(resolved) = resolved_require_spec {
-                (
-                    binding,
-                    serde_json::to_string(&resolved)
-                        .expect("CJS import specifier is JSON encodable"),
-                )
+            let source_literal = if let Some(resolved) = resolved_require_spec {
+                serde_json::to_string(&resolved).expect("CJS import specifier is JSON encodable")
             } else {
-                (local.clone(), format!("'{import_spec}'"))
+                format!("'{import_spec}'")
             };
+            if let Some(target) = es_module {
+                if resolved_require_path.is_some()
+                    && published_package_file(spec, source_path).is_some_and(|published| {
+                        super::required_esm::stands_for_module_exports(&target, &published)
+                    })
+                {
+                    if !lazy_specs.contains(spec)
+                        || resolve_compiled_require_target(spec, source_path, compile_packages)
+                            .is_none()
+                    {
+                        return format!("import {local} from {source_literal};");
+                    }
+                    deferred_defaults.insert(spec.as_str());
+                }
+                return super::required_esm::import_statement(&target, local, &source_literal);
+            }
             // A static edge reads the target's record binding; the default
             // binding stays for class identity and named re-exports.
             match edge {
                 Some(i) => format!(
-                    "import {binding} from {source_literal};\nimport {{ {record} as __perry_cjs_rec_{i} }} from {source_literal};",
+                    "import {local} from {source_literal};\nimport {{ {record} as __perry_cjs_rec_{i} }} from {source_literal};",
                     record = perry_hir::CJS_RECORD_EXPORT,
                 ),
-                None => format!("import {binding} from {source_literal};"),
+                None => format!("import {local} from {source_literal};"),
             }
         })
         .collect::<Vec<_>>()
@@ -851,6 +1123,8 @@ fn wrap_form(
     );
 
     let uses_deferred_helper = std::cell::Cell::new(false);
+    let warns_of_cycle = std::cell::Cell::new(false);
+    let cycle_reads = cycle_warnings::names_read(source, source_path, &cyclic_specs);
     // An UNRESOLVABLE specifier (`require('@opentelemetry/api')` with only
     // Next's vendored copy on disk) leaves its hoisted import binding as the
     // boolean TRUE sentinel at runtime. Node throws MODULE_NOT_FOUND at the
@@ -918,10 +1192,11 @@ fn wrap_form(
                         // read before they exist (#10178), in the shared helper.
                         let missing = if cyclic_specs.contains(spec) {
                             let names =
-                                cyclic_missing_property_names(source, source_path, spec, target);
+                                cycle_reads.get(spec).cloned().unwrap_or_default();
                             if names.is_empty() {
                                 String::new()
                             } else {
+                                warns_of_cycle.set(true);
                                 format!(
                                     ", {}",
                                     serde_json::to_string(&names)
@@ -930,6 +1205,11 @@ fn wrap_form(
                             }
                         } else {
                             String::new()
+                        };
+                        let of_default = match deferred_defaults.contains(spec.as_str()) {
+                            true if missing.is_empty() => ", undefined, true",
+                            true => ", true",
+                            false => "",
                         };
                         // #10754: the registry initializes the target whatever
                         // its export shape, but it only holds EXPORTS for a
@@ -960,7 +1240,7 @@ fn wrap_form(
                         // limit of wasmtime and wasm-tools.
                         uses_deferred_helper.set(true);
                         format!(
-                            "const required = __perry_cjs_require_deferred({path:?}, () => {local}{missing}); const __perry_rec = __perry_cjs_c[{path:?}]; if (__perry_rec !== undefined && __perry_rec.loaded === true) {local}__rec = __perry_rec; return required;",
+                            "const required = __perry_cjs_require_deferred({path:?}, () => {local}{missing}{of_default}); const __perry_rec = __perry_cjs_c[{path:?}]; if (__perry_rec !== undefined && __perry_rec.loaded === true) {local}__rec = __perry_rec; return required;",
                             path = perry_hir::source_remap::baked_path_of(target),
                             local = local,
                         )
@@ -976,8 +1256,10 @@ fn wrap_form(
                 // #11249: an eager import binding outlives require.cache
                 // deletion and replacement. Read the live record, and use
                 // the same cold re-evaluation path as a deferred require.
+                // A closed program deletes no entry and has no loader; a JSON
+                // file has no entry there, and its binding is the value.
                 format!(
-                    "const __perry_cached = __perry_cjs_c[{path:?}]; if (__perry_cached !== undefined) {{ __perry_cjs_link(module, __perry_cached); return __perry_cached.exports; }} if (!__perry_has_path_module({path:?})) return {local}; return __perry_cjs_reloader()({path:?});",
+                    "const __perry_cached = __perry_cjs_c[{path:?}]; if (__perry_cached !== undefined) {{ __perry_cjs_link(module, __perry_cached); return __perry_cached.exports; }} if (__perry_cjs_open()) {{ if (__perry_has_path_module({path:?})) return __perry_cjs_reloader()({path:?}); }} return {local};",
                     path = perry_hir::source_remap::baked_path_of(target),
                 )
             } else {
@@ -1058,9 +1340,10 @@ fn wrap_form(
         .join("\n");
     // The first, registry-backed require of a deferred target (see the case
     // above). `fallback` is a thunk: reading the import binding can initialize
-    // the target, so it is read only when the registry has no such module.
+    // the target, so it is read only when the registry has no such module. A JSON
+    // file has no cache entry in a closed program: the registry's value stands.
     let deferred_helper = if uses_deferred_helper.get() {
-        r#"    function __perry_cjs_require_deferred(path, fallback, missing) {
+        r#"    function __perry_cjs_require_deferred(path, fallback, missing, ofDefault) {
         const childBefore = __perry_cjs_c[path];
         __perry_cjs_set_pending(module);
         let required;
@@ -1068,20 +1351,18 @@ fn wrap_form(
             required = __perry_require_path_module(path);
             const live = __perry_cjs_c[path];
             if (live !== undefined) required = live.exports;
-            else if (__perry_has_path_module(path)) required = __perry_cjs_reloader()(path);
+            else if (__perry_has_path_module(path)) {
+                if (__perry_cjs_open()) required = __perry_cjs_reloader()(path);
+            }
         } finally {
             __perry_cjs_set_pending(undefined);
         }
-        if (required === undefined && !__perry_has_path_module(path)) required = fallback();
-        if (missing !== undefined && childBefore && childBefore.loaded === false && required != null && (typeof required === 'object' || typeof required === 'function')) {
-            // #10178: this scan only nominates possible misses. __export helpers
-            // and class statics can already be present on a replacement
-            // module.exports. Check the returned value without invoking the
-            // exported getter.
-            for (let i = 0; i < missing.length; i++) {
-                const property = missing[i];
-                if (!(property in required)) globalThis.process?.emitWarning?.("Accessing non-existent property '" + property + "' of module exports inside circular dependency");
-            }
+        if (required === undefined && !__perry_has_path_module(path)) {
+            required = fallback();
+            if (ofDefault) required = required.default;
+        }
+        if (missing !== undefined && childBefore && childBefore.loaded === false) {
+            __perry_cjs_warn_missing(required, missing);
         }
         __perry_cjs_link(module, __perry_cjs_c[path]);
         return required;
@@ -1170,11 +1451,7 @@ fn wrap_form(
             // A loaded file's identity is its resolved filename, not the
             // original require spelling. Keep builtin and hosted-addon IDs,
             // but never claim that a missing optional file resolved.
-            // The @parcel/watcher facade entry points stay native, so their
-            // identity is the package id, as for their import above: resolving
-            // them to watcher.node names a module whose body is intentionally
-            // absent (#11252).
-            let resolved = if builtin_requires.contains(spec) || is_watcher_facade(spec) {
+            let resolved = if builtin_requires.contains(spec) {
                 Some(spec.clone())
             } else {
                 resolved_native_addon(source_path, spec, native_addon_paths)
@@ -1199,64 +1476,9 @@ fn wrap_form(
 
     let mut named_exports = plain_exports.clone();
 
-    // Issue #4872: `__exportStar(require('X'), exports)` is tsc's CJS
-    // lowering of `export * from 'X'` — emit exactly that as a real ESM
-    // re-export at module scope. The static `export *` lets compile.rs's
-    // transitive re-export propagation resolve names through multi-level
-    // barrels to their defining module (nestjs's `@nestjs/common/index.js`
-    // → `decorators/index.js` → `core/index.js` → `controller.decorator.js`),
-    // so a consumer's `import { Controller } from '@nestjs/common'` binds
-    // the origin's symbol instead of link-failing on
-    // `perry_fn_<common_index_js>__Controller`. The runtime copy inside the
-    // IIFE still runs, so `_cjs.X` property reads keep working too.
-    let export_star_specs = extract_export_star_specs(source);
-
-    // For trivial re-export wrappers (`module.exports = require('./X')`),
-    // recursively pull in the target's named exports. Without this,
-    // react/index.js — which has zero `exports.X =` patterns of its own —
-    // produces zero named exports and downstream `import { useState } from
-    // "react"` link-fails.
-    //
-    // CRUCIAL: only specs THIS module actually re-exports
-    // (`module.exports = require('SPEC')`) qualify. A module that merely
-    // `require()`s a sibling for its own internal use — e.g. semver's
-    // `classes/comparator.js` doing `const { safeRe: re, t } =
-    // require('../internal/re')` and then defining a class that reads
-    // `re[t.COMPARATOR]` — is NOT a re-export wrapper of `../internal/re`.
-    // Forwarding the target's names here emitted spurious module-scope
-    // `export const t = _cjs.t;` (and `re`, `src`, `safeRe`) declarations
-    // that (a) shadowed the module's own same-named bindings and (b)
-    // resolved to `undefined` because those names are not on THIS module's
-    // `exports` — the `Cannot read properties of undefined (reading
-    // 'COMPARATOR')` root for semver/pino/bluebird.
-    let reexport_specs = module_reexport_specs(source);
-    for spec in &require_specs {
-        if !spec.starts_with("./") && !spec.starts_with("../") {
-            continue;
-        }
-        // Only forward exports of specs this module genuinely re-exports.
-        if !reexport_specs.iter().any(|s| s == spec) {
-            continue;
-        }
-        // #4872: specs re-exported via `__exportStar` surface through the
-        // static `export * from` emitted below — resolving to the ORIGIN
-        // module's symbols. Pulling the target's textual exports here would
-        // emit explicit `export const X = _cjs.X;` bindings that shadow the
-        // star re-export (ESM precedence) and degrade those names back to
-        // runtime property reads.
-        if export_star_specs.contains(spec) {
-            continue;
-        }
-        let Some(target) = super::super::resolve::resolve_relative_import_path(spec, source_path)
-        else {
-            continue;
-        };
-        if let Ok(target_source) = std::fs::read_to_string(&target) {
-            for name in extract_exports_from_source(&target_source) {
-                if !named_exports.contains(&name) {
-                    named_exports.push(name);
-                }
-            }
+    for name in reexported {
+        if !named_exports.contains(&name) {
+            named_exports.push(name);
         }
     }
 
@@ -1274,7 +1496,7 @@ fn wrap_form(
     // A taken top-level `return` can skip the export, which a module-scope
     // binding would still surface.
     let default_export_identifier = extract_single_module_exports_assignment(source)
-        .filter(|name| export_class_names.contains(name) && !top_level_return);
+        .filter(|name| export_class_names.contains(name) && !body_function);
 
     // Issue #4933 — flat-emit a `module.exports = <Class>` module that we
     // could NOT hoist. The hoist refuses any class whose body references a
@@ -1296,9 +1518,7 @@ fn wrap_form(
     // broken* (a top-level class that is the single `module.exports = X`
     // target but did not hoist), so working packages are unaffected.
     let flat_default_class = extract_single_module_exports_assignment(source).filter(|name| {
-        !hoisted_class_names.contains(name)
-            && top_level_class_names(source).iter().any(|c| c == name)
-            && !top_level_return
+        !hoisted_class_names.contains(name) && top_level.declares_class(name) && !body_function
     });
     let flat = closed_flat || flat_default_class.is_some();
 
@@ -1382,6 +1602,10 @@ fn wrap_form(
         named_reexport_requires
             .iter()
             .filter_map(|(name, spec)| {
+                if dead_specs.contains(spec) {
+                    // A branch that runs can still write the same name.
+                    return Some(export_snapshot(name));
+                }
                 let n = require_specs.iter().position(|s| s == spec)?;
                 if lazy_specs.contains(spec) {
                     // A conditional require's export is the actual CommonJS
@@ -1413,7 +1637,7 @@ fn wrap_form(
         .iter()
         .filter(|n| named_exports.contains(n) && !named_reexport_names.contains(n))
         .filter(|n| export_key_is_own_binding(source, n) && !identifier_is_reassigned(source, n))
-        .filter(|_| !top_level_return)
+        .filter(|_| !body_function)
         .collect();
     let direct_class_exports = direct_class_names
         .iter()
@@ -1470,15 +1694,12 @@ fn wrap_form(
         // require(spec)` lines so they don't shadow the hoisted import (#1721).
         (String::new(), adopted_alias_strip_ranges)
     } else {
-        let aliases = extract_require_aliases_with_ranges(source);
+        let aliases: Vec<_> = (raw_aliases.iter())
+            .filter(|(alias, spec, _)| is_surfaced(alias, spec))
+            .cloned()
+            .collect();
         let lines = aliases
             .iter()
-            // #5006: a reassigned alias must keep its mutable `var alias =
-            // require(...)` local in the IIFE body — never surface it as an
-            // immutable module-scope `const alias = _req_N;` (the const write
-            // would throw) nor strip its declaration below.
-            .filter(|(alias, _, _)| !identifier_is_reassigned(source, alias))
-            .filter(|(_, spec, _)| !lazy_specs.contains(spec))
             .filter_map(|(alias, spec, _range)| {
                 let idx = require_specs.iter().position(|s| s == spec)?;
                 // When the alias is already the spec's import local name
@@ -1496,14 +1717,19 @@ fn wrap_form(
             .join("\n");
         let ranges = aliases
             .into_iter()
-            .filter(|(_, spec, _)| require_specs.iter().any(|s| s == spec))
-            .filter(|(_, spec, _)| !lazy_specs.contains(spec))
-            .filter(|(alias, _, _)| !identifier_is_reassigned(source, alias))
             .map(|(_, _, range)| range)
             .collect::<Vec<_>>();
         (lines, ranges)
     };
 
+    let reloaded_classes: Vec<(&str, std::ops::Range<usize>)> = if reloads && !flat {
+        (top_level.classes.iter())
+            .filter(|class| hoisted_class_names.contains(&class.name))
+            .map(|class| (&*class.name, class.range.clone()))
+            .collect()
+    } else {
+        Vec::new()
+    };
     // Start from the source (with hoisted classes already blanked when there
     // are any), then blank the `<kw> alias = require(...)` lines collected in
     // `alias_strip_ranges` so they don't shadow the module-scope import/alias
@@ -1517,12 +1743,7 @@ fn wrap_form(
             source_without_hoists
         };
         for (start, end) in alias_strip_ranges.into_iter().rev() {
-            let original = &source[start..end];
-            let blanked: String = original
-                .chars()
-                .map(|c| if c == '\n' { '\n' } else { ' ' })
-                .collect();
-            s.replace_range(start..end, &blanked);
+            s.replace_range(start..end, &blanked(&source[start..end]));
         }
         s
     };
@@ -1539,6 +1760,13 @@ fn wrap_form(
                 if body_for_iife.get(*start..*end) == source.get(*start..*end) {
                     edits.push((*start, *end, format!("__perry_require_static_{i}()")));
                 }
+            } else if dead_specs.contains(spec)
+                && body_for_iife.get(*start..*end) == source.get(*start..*end)
+            {
+                let spec = serde_json::to_string(spec).expect("specifier is JSON encodable");
+                let newlines = "\n".repeat(source[*start..*end].matches('\n').count());
+                let call = format!("__perry_cjs_dead_require({spec}{newlines})");
+                edits.push((*start, *end, call));
             }
         }
         for (start, end, local) in &builtin_rewrites {
@@ -1561,12 +1789,35 @@ fn wrap_form(
                 .collect();
             edits.push((at, *end, format!("__perry_require_static_{i}();{newlines}")));
         }
+        for (name, range) in &reloaded_classes {
+            // The `;` that the hoist left stays before it.
+            let class = &source[range.clone()];
+            edits.push((
+                range.start + 1,
+                range.end,
+                format!("let {name} = __perry_cjs_again ? {class} : __perry_cjs_first_{name};"),
+            ));
+        }
         edits.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
         let mut body = body_for_iife;
         for (start, end, text) in edits {
             body.replace_range(start..end, &text);
         }
         body
+    };
+    // A class outside the factory is the class of the first evaluation only.
+    let (first_classes, count_evaluation) = if reloaded_classes.is_empty() {
+        (String::new(), "")
+    } else {
+        let firsts = (reloaded_classes.iter())
+            .map(|(name, _)| format!("const __perry_cjs_first_{name} = {name};\n"));
+        (
+            format!(
+                "var __perry_cjs_ran = false;\n{}",
+                firsts.collect::<String>()
+            ),
+            "const __perry_cjs_again = __perry_cjs_ran; __perry_cjs_ran = true;",
+        )
     };
     // Rule CJS-END (`end_exports`): the inert statements before the body's
     // top-level `module.exports = E;` and `E` run before the record's birth,
@@ -1581,18 +1832,11 @@ fn wrap_form(
     .filter(|e| body_for_iife.get(..e.stmt.1) == source.get(..e.stmt.1));
     let (body_for_iife, end_prelude) = match &end_exports {
         Some(e) => {
-            let blanked: String = source[e.window.0..e.stmt.1]
-                .chars()
-                .map(|c| {
-                    if c == '\n' {
-                        "\n".to_string()
-                    } else {
-                        " ".repeat(c.len_utf8())
-                    }
-                })
-                .collect();
             let mut body = body_for_iife;
-            body.replace_range(e.window.0..e.stmt.1, &blanked);
+            body.replace_range(
+                e.window.0..e.stmt.1,
+                &blanked(&source[e.window.0..e.stmt.1]),
+            );
             let prelude = format!(
                 "    // Rule CJS-END: the body's inert statements before its\n    // `module.exports = E;`, then E, which the record is born with.\n{}\n    const __perry_cjs_end = ({});\n",
                 &source[e.window.0..e.window.1],
@@ -1612,9 +1856,11 @@ fn wrap_form(
     };
 
     // #4872: ESM `export * from` declarations for every `__exportStar`
-    // call detected above.
+    // call detected above. A JSON file has no names to declare.
     let export_star_decls = export_star_specs
         .iter()
+        .filter(|spec| !dead_specs.contains(*spec))
+        .filter(|spec| required_file_an_import_misses(spec, source_path).is_none())
         .map(|spec| format!("export * from '{}';", spec))
         .collect::<Vec<_>>()
         .join("\n");
@@ -1627,12 +1873,14 @@ fn wrap_form(
     // byte-for-byte.
     // Debug-quoted absolute dir of this module, the starting point for the
     // require.resolve node_modules subpath fallback.
-    let module_dir_literal = format!(
+    let module_dir = source_path
+        .parent()
+        .map(|p| perry_hir::source_remap::baked_path_of(p).into_owned())
+        .unwrap_or_default();
+    let module_dir_literal = format!("{module_dir:?}");
+    let node_modules_literal = format!(
         "{:?}",
-        source_path
-            .parent()
-            .map(|p| perry_hir::source_remap::baked_path_of(p).into_owned())
-            .unwrap_or_default()
+        perry_hir::source_remap::baked_child(&module_dir, "node_modules")
     );
     let module_path_literal = format!("{:?}", perry_hir::source_remap::baked_path_of(source_path));
     let module_filename_literal = module_path_literal.clone();
@@ -1705,7 +1953,7 @@ fn wrap_form(
     __cjs_module.loaded = false;
     __cjs_module.children = [];
     __cjs_module.parent = undefined;
-    __cjs_module.paths = [{module_dir_literal} + '/node_modules'];
+    __cjs_module.paths = [{node_modules_literal}];
     __cjs_module.require = undefined;"#
         )
     } else {
@@ -1719,7 +1967,7 @@ fn wrap_form(
         loaded: false,
         children: [],
         parent: undefined,
-        paths: [{module_dir_literal} + '/node_modules'],
+        paths: [{node_modules_literal}],
         require: undefined
     }};"#
         )
@@ -1751,16 +1999,23 @@ fn wrap_form(
 "#,
         record = perry_hir::CJS_RECORD_EXPORT,
     );
+    if !dead_specs.is_empty() {
+        // Not the wrapper's `require`: its computed-path arm can reach every
+        // module, which the facts would then have to assume here.
+        cjs_link_decls.push_str(
+            "function __perry_cjs_dead_require(specifier) { throw __perry_cjs_require_error('error', 'MODULE_NOT_FOUND', \"Cannot find module '\" + specifier + \"'\"); }\n",
+        );
+    }
     for (i, (spec, target)) in require_specs.iter().zip(edge_targets.iter()).enumerate() {
         let Some(target) = target else { continue };
         if edge_fn[i] != Some(i) {
             continue;
         }
         let path = format!("{:?}", perry_hir::source_remap::baked_path_of(target));
-        // #10178: a cyclic target still initialising reports the properties
-        // the cycle can read before they exist.
+        // #10178: an unfinished target reports the properties the cycle
+        // reads before they exist.
         let names = if cyclic_specs.contains(spec) {
-            cyclic_missing_property_names(source, source_path, spec, target)
+            cycle_reads.get(spec).cloned().unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -1768,8 +2023,9 @@ fn wrap_form(
             if names.is_empty() {
                 String::new()
             } else {
+                warns_of_cycle.set(true);
                 format!(
-                    "if ({record}.loaded === false) {{ const required = {record}.exports; if (required != null && (typeof required === 'object' || typeof required === 'function')) for (const property of {}) if (!(property in required)) globalThis.process?.emitWarning?.(\"Accessing non-existent property '\" + property + \"' of module exports inside circular dependency\"); }} ",
+                    "if ({record}.loaded === false) __perry_cjs_warn_missing({record}.exports, {}); ",
                     serde_json::to_string(&names).expect("property names are JSON encodable")
                 )
             }
@@ -1846,22 +2102,8 @@ function __perry_require_static_{i}() {{
 "#
         );
     }
-    // Hoisted classes run at module scope before the body: a target whose
-    // binding they can read is evaluated first, as before. That binding is an
-    // alias the wrap surfaced at module scope, whose declaration it blanked
-    // (`blanked_alias_ranges`); a function-local or conditional alias stays in
-    // the body, no class can read it, and its target loads when the body's
-    // edge runs. The edge in the body then only links it.
-    if !hoisted_class_block.is_empty() {
-        for i in 0..edge_targets.len() {
-            if edge_fn[i] == Some(i)
-                && raw_aliases.iter().any(|(_, spec, range)| {
-                    spec == &require_specs[i] && blanked_alias_ranges.contains(range)
-                })
-            {
-                let _ = writeln!(cjs_link_decls, "__perry_cjs_init(__perry_cjs_rec_{i});");
-            }
-        }
+    if warns_of_cycle.get() {
+        cjs_link_decls.push_str(cycle_warnings::HELPER);
     }
     // Hoisted require helpers capture private factory cells whose entry value
     // is undefined. Lexical TDZ preallocations would block factory outlining.
@@ -1972,6 +2214,17 @@ function __perry_require_static_{i}() {{
         "{cjs_preamble}\n    module.require = function moduleRequire(specifier) {{ return require(specifier); }};"
     );
 
+    // Node calls the module function on `module.exports`. A file that reads
+    // that `this` gets it as a binding (`perry_hir::lower::CJS_THIS`).
+    let cjs_preamble = if require_sites.top_level_this.read {
+        format!(
+            "{cjs_preamble}\n    const {} = __cjs_module.exports;",
+            perry_hir::lower::CJS_THIS
+        )
+    } else {
+        cjs_preamble
+    };
+
     // Wall 54: self-register this compiled module's exports under its absolute
     // source path so a runtime `require(absolutePath.js)` (turbopack/Next.js
     // page+chunk loading) resolves to it. Reuse the exact literal used for the
@@ -2027,24 +2280,31 @@ const _cjs = __cjs_module.exports;
         // wrapper: the factory still publishes `module.exports`. The arrow
         // keeps the factory's `this` and `arguments`, and takes the wrapper
         // bindings as parameters, so a body `var module;` keeps their value.
-        let (body_open, body_close) = if top_level_return {
+        // The path bindings are parameters only where the body redeclares
+        // one: every other read of them folds to a literal.
+        let (body_open, body_close) = if body_function {
+            let paths = if redeclares_paths {
+                ", __dirname, __filename"
+            } else {
+                ""
+            };
             (
-                "((module, exports, require) => {",
-                "\n})(module, exports, require);",
+                format!("((module, exports, require{paths}) => {{"),
+                format!("\n}})(module, exports, require{paths});"),
             )
         } else {
-            ("", "")
+            (String::new(), String::new())
         };
         format!(
             r#"{imports}
 {cjs_link_decls}
 {import_aliases}
 {hoisted_class_block}
-const _cjs = (function() {{
+{first_classes}const _cjs = (function() {{
 function __perry_cjs_factory() {{
 {end_prelude}{cjs_preamble}
 
-    {body_open}{body_for_iife}{body_close}
+    {count_evaluation}{body_open}{body_for_iife}{body_close}
 
     {path_register}
     return __cjs_module.exports;
@@ -2073,40 +2333,6 @@ return __perry_cjs_factory();
 }
 
 /// `require_specs`: `extract_require_specifiers` of the module source.
-fn cyclic_require_specs(
-    require_specs: &[String],
-    source_path: &Path,
-) -> std::collections::HashSet<String> {
-    let source_key = source_path
-        .canonicalize()
-        .unwrap_or_else(|_| source_path.to_path_buf());
-    // Files whose whole require closure a search for an earlier specifier
-    // explored without reaching this module. A later search that meets one
-    // cannot reach the module through it, so each file is read and scanned
-    // at most once per module instead of once per specifier.
-    let mut unreachable = std::collections::HashSet::new();
-    require_specs
-        .iter()
-        .filter(|specifier| {
-            let Some(target) =
-                super::super::resolve::resolve_relative_import_path(specifier, source_path)
-            else {
-                return false;
-            };
-            let mut visited = std::collections::HashSet::new();
-            let reaches = require_graph_reaches(&target, &source_key, &mut visited, &unreachable);
-            if !reaches {
-                // A search that returned false explored every file it
-                // visited completely: none of them reaches the module.
-                unreachable.extend(visited);
-            }
-            reaches
-        })
-        .cloned()
-        .collect()
-}
-
-/// `require_specs`: `extract_require_specifiers` of the module source.
 fn parent_sensitive_require_specs(
     require_specs: &[String],
     source_path: &Path,
@@ -2114,106 +2340,12 @@ fn parent_sensitive_require_specs(
     require_specs
         .iter()
         .filter(|specifier| {
-            super::super::resolve::resolve_relative_import_path(specifier, source_path)
-                .and_then(|target| std::fs::read_to_string(target).ok())
+            super::super::resolve::resolve_relative_require_path(specifier, source_path)
+                .and_then(|target| reads::read_to_string(target).ok())
                 .is_some_and(|dependency| dependency.contains("module.parent"))
         })
         .cloned()
         .collect()
-}
-
-fn cyclic_missing_property_names(
-    source: &str,
-    source_path: &Path,
-    specifier: &str,
-    target_path: &Path,
-) -> Vec<String> {
-    let aliases: Vec<String> = extract_require_aliases_with_ranges(source)
-        .into_iter()
-        .filter(|(_, required, _)| required == specifier)
-        .map(|(alias, _, _)| alias)
-        .collect();
-    if aliases.is_empty() {
-        return Vec::new();
-    }
-    let Ok(target_source) = std::fs::read_to_string(target_path) else {
-        return Vec::new();
-    };
-    let cycle_at = extract_require_specifiers(&target_source)
-        .into_iter()
-        .filter(|required| {
-            super::super::resolve::resolve_relative_import_path(required, target_path).is_some_and(
-                |resolved| {
-                    resolved.canonicalize().unwrap_or(resolved)
-                        == source_path
-                            .canonicalize()
-                            .unwrap_or_else(|_| source_path.to_path_buf())
-                },
-            )
-        })
-        .filter_map(|required| {
-            let single = format!("require('{required}')");
-            let double = format!("require(\"{required}\")");
-            target_source
-                .find(&single)
-                .or_else(|| target_source.find(&double))
-        })
-        .min()
-        .unwrap_or(target_source.len());
-    let assigned_before = perry_perex::tooling::Regex::new(
-        r#"(?:^|[^A-Za-z0-9_$])(?:exports|module\.exports)\.([A-Za-z_$][A-Za-z0-9_$]*)\s*="#,
-    )
-    .expect("CJS export assignment regex")
-    .captures_iter(&target_source[..cycle_at])
-    .filter_map(|capture| capture.get(1).map(|name| name.as_str().to_string()))
-    .collect::<std::collections::HashSet<_>>();
-    let masked_source = super::detect::strip_comments_and_strings(source);
-    let mut candidate_sites = Vec::new();
-    for alias in aliases {
-        let access = perry_perex::tooling::Regex::new(&format!(
-            r#"(?:^|[^A-Za-z0-9_$]){}\.([A-Za-z_$][A-Za-z0-9_$]*)"#,
-            perry_perex::tooling::escape(&alias)
-        ))
-        .expect("CJS cyclic alias access regex");
-        for capture in access.captures_iter(&masked_source) {
-            if let Some(property) = capture.get(1).map(|name| name.as_str()) {
-                if !assigned_before.contains(property) {
-                    candidate_sites.push((capture.get(0).unwrap().start(), property.to_string()));
-                }
-            }
-        }
-    }
-    let offsets: Vec<usize> = candidate_sites.iter().map(|(offset, _)| *offset).collect();
-    let deferred = super::extract_requires::deferred_function_sites(&masked_source, &offsets);
-    let missing: std::collections::BTreeSet<String> = candidate_sites
-        .into_iter()
-        .filter_map(|(offset, property)| (!deferred.contains(&offset)).then_some(property))
-        .collect();
-    missing.into_iter().collect()
-}
-
-fn require_graph_reaches(
-    path: &Path,
-    target: &Path,
-    visited: &mut std::collections::HashSet<std::path::PathBuf>,
-    unreachable: &std::collections::HashSet<std::path::PathBuf>,
-) -> bool {
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if path == target {
-        return true;
-    }
-    if unreachable.contains(&path) || !visited.insert(path.clone()) {
-        return false;
-    }
-    let Ok(source) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    extract_require_specifiers(&source)
-        .into_iter()
-        .filter_map(|specifier| {
-            super::super::resolve::resolve_relative_import_path(&specifier, &path)
-        })
-        .any(|dependency| require_graph_reaches(&dependency, target, visited, unreachable))
 }
 
 #[cfg(test)]

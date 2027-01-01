@@ -16,7 +16,7 @@
 //! issue's fixture).
 
 use crate::block::LlBlock;
-use crate::types::{I1, I16, I8};
+use crate::types::{I1, I8, I16};
 
 /// GUARDS1 class 2: the program's array chain facts
 /// ([`set_program_array_chain_facts`]); bit [`INDEX_CHAIN_LOCKED`] and bit
@@ -131,6 +131,20 @@ pub(crate) fn emit_array_has_named_layout(blk: &mut LlBlock, arr_addr: &str) -> 
     blk.icmp_ne(crate::types::I64, &named, "0")
 }
 
+/// Emit the i1 "the live `GC_TYPE_ARRAY` head at the i64 `arr_addr` finds the
+/// `@@iterator` of its birth prototype": it owns no property beyond its
+/// elements and nothing replaced its prototype.
+pub(crate) fn emit_array_iterates_as_born(blk: &mut LlBlock, arr_addr: &str) -> String {
+    let reserved_addr = blk.sub(crate::types::I64, arr_addr, "6");
+    let reserved_ptr = blk.inttoptr(crate::types::I64, &reserved_addr);
+    let reserved = blk.load(I16, &reserved_ptr);
+    let custom = blk.and(I16, &reserved, GC_ARRAY_CUSTOM_PROTO_I16);
+    let birth_proto = blk.icmp_eq(I16, &custom, "0");
+    let named = emit_array_has_named_layout(blk, arr_addr);
+    let no_own = blk.xor(I1, &named, "true");
+    blk.and(I1, &birth_proto, &no_own)
+}
+
 /// `PERRY_ARRAY_METHOD_TIERS=0` (`off`, `false`) keeps the by-name Array
 /// method tiers that run the builtin without resolving the method on the
 /// receiver, as before this switch existed:
@@ -149,12 +163,7 @@ pub(crate) fn emit_array_has_named_layout(blk: &mut LlBlock, arr_addr: &str) -> 
 ///   proven Array reach their direct arm unguarded.
 ///
 /// Read per call, like `PERRY_PUSH_METHOD_TIERS`; a compile-cache input.
-pub(crate) fn method_tiers_enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_ARRAY_METHOD_TIERS").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
-}
+pub(crate) use perry_hir::fact_flags::array_method_tiers as method_tiers_enabled;
 
 /// The runtime question behind an Array site's guard: with the switch on,
 /// THE Array-site predicate (`js_array_method_needs_get`: also yes for an
@@ -202,6 +211,8 @@ pub(crate) fn emit_plain_array_method_branch(
     use crate::types::I64;
     let hdr = ctx.new_block("arrmethod.header");
     let hdr_label = ctx.block_label(hdr);
+    let heap_limit =
+        crate::target_layout::heap_addr_upper_bound_exclusive(ctx.target_triple).to_string();
     let handle = {
         let blk = ctx.block();
         let bits = blk.bitcast_double_to_i64(recv);
@@ -209,7 +220,7 @@ pub(crate) fn emit_plain_array_method_branch(
         let pointer = blk.icmp_eq(I64, &tag, "32765");
         let handle = blk.and(I64, &bits, "281474976710655");
         let above = blk.icmp_ugt(I64, &handle, super::receiver_range::HANDLE_BAND_TOP_LITERAL);
-        let below = blk.icmp_ult(I64, &handle, "140737488355328");
+        let below = blk.icmp_ult(I64, &handle, &heap_limit);
         let range = blk.and(I1, &above, &below);
         let heap = blk.and(I1, &pointer, &range);
         blk.cond_br(&heap, &hdr_label, other_label);

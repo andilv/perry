@@ -23,7 +23,7 @@
 //!   but take them with `lock()`/`try_lock()` and tolerate poisoning;
 //! * it must not call back into JS.
 //!
-//! `scripts/thread_exit_address_globals.py` requires every process-global
+//! `scripts/check/thread_exit_address_globals.py` requires every process-global
 //! static that can hold an arena address to carry a verdict; a
 //! `thread_exit_invalidated` verdict names its hook, and the gate checks the
 //! hook is registered here or called by `Arena::drop`.
@@ -70,11 +70,10 @@ impl FreedRanges {
     /// the dead thread's heap anyway.
     #[inline]
     pub fn holds_bits(&self, bits: u64) -> bool {
-        let tag = bits >> 48;
-        if matches!(tag, 0x7FFD | 0x7FFF | 0x7FFA) {
-            return self.contains((bits & 0x0000_FFFF_FFFF_FFFF) as usize);
+        if crate::value::is_heap_ref_bits(bits) {
+            return self.contains(crate::value::heap_ref_addr(bits));
         }
-        tag == 0 && self.contains(bits as usize)
+        bits >> 48 == 0 && self.contains(bits as usize)
     }
 
     /// [`holds_bits`](Self::holds_bits) for an `f64`-typed JS value.
@@ -126,7 +125,6 @@ pub(crate) fn release_freed_ranges(ranges: &[(usize, usize)]) {
     crate::plugin::release_plugin_registry_in_freed_ranges(&freed);
     #[cfg(feature = "ohos-napi")]
     crate::media_playback::release_media_callbacks_in_freed_ranges(&freed);
-    crate::async_hook_slots::release_async_hooks_in_freed_ranges(&freed);
     crate::object::release_global_this_ptr_in_freed_ranges(&freed);
     crate::promise::native_async::release_native_async_tokens_in_freed_ranges(&freed);
     crate::timer::release_timers_in_freed_ranges(&freed);
@@ -164,4 +162,33 @@ mod tests {
             "an int32 is not an address"
         );
     }
+}
+
+/// Is this the end of the process's main thread? On Windows: is the process
+/// ending, whichever thread asks. A thread that ends by itself gets `false`.
+pub(super) fn process_ends() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    return unsafe { libc::syscall(libc::SYS_gettid) == libc::c_long::from(libc::getpid()) };
+    #[cfg(target_vendor = "apple")]
+    return unsafe { libc::pthread_main_np() != 0 };
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    windows_ends_process()
+}
+
+/// Does a destructor run because Windows ends the process? Windows ended every
+/// other thread before that: a lock that one of them held is never free again,
+/// and none of them answers a request. Always `false` on other systems.
+#[inline]
+pub(crate) fn windows_ends_process() -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn RtlDllShutdownInProgress() -> u8;
+        }
+        // SAFETY: no arguments, reads a flag of the process.
+        return unsafe { RtlDllShutdownInProgress() != 0 };
+    }
+    #[cfg(not(windows))]
+    false
 }

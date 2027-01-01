@@ -35,7 +35,7 @@ const NO_CALLBACK_BITS: u64 = 0x7FF8_0000_0000_0000;
 unsafe extern "C" {
     fn js_closure_call2(closure: *const u8, this: perry_ffi::JsThis, a: f64, b: f64) -> f64;
     fn js_closure_call3(closure: *const u8, this: perry_ffi::JsThis, a: f64, b: f64, c: f64)
-        -> f64;
+    -> f64;
     fn js_nanbox_get_pointer(value: f64) -> i64;
 }
 
@@ -75,6 +75,7 @@ static CURRENT_MODS: AtomicU32 = AtomicU32::new(0);
 /// Register a key-down handler for a widget. `handle == 0` is reserved — use
 /// [`app_set_on_key_down`] for app-level capture.
 pub fn set_on_key_down(handle: i64, callback: f64) {
+    crate::ensure_gc_scanner_registered();
     if handle == 0 {
         APP_KEY_DOWN_CB.with(|c| c.set(callback));
     } else {
@@ -86,6 +87,7 @@ pub fn set_on_key_down(handle: i64, callback: f64) {
 }
 
 pub fn set_on_key_up(handle: i64, callback: f64) {
+    crate::ensure_gc_scanner_registered();
     if handle == 0 {
         APP_KEY_UP_CB.with(|c| c.set(callback));
     } else {
@@ -189,10 +191,10 @@ fn refresh_active_callbacks() {
     let focused = FOCUSED_WIDGET.with(|c| c.get());
 
     let pick = |map: &RefCell<HashMap<i64, f64>>, app: f64| -> f64 {
-        if focused != 0 {
-            if let Some(cb) = map.borrow().get(&focused).copied() {
-                return cb;
-            }
+        if focused != 0
+            && let Some(cb) = map.borrow().get(&focused).copied()
+        {
+            return cb;
         }
         app
     };

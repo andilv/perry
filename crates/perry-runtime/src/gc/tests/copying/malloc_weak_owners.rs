@@ -20,12 +20,15 @@ unsafe fn malloc_string(text: &str) -> *mut crate::StringHeader {
 
 fn collect_malloc_sweeping_minor(trigger_guard: &GcTriggerThresholdTestGuard) {
     trigger_guard.make_malloc_sweep_due();
-    let outcome = gc_collect_minor_with_trigger(GcTriggerSnapshot {
-        kind: GcTriggerKind::ArenaBytes,
-        steps_before: Some(GcStepSnapshot::current()),
-    });
-    let trace = outcome.trace.expect("test requested GC trace capture");
-    assert_copied_minor_trace(&trace, true, CopiedMinorFallbackReason::None, true);
+    // Page heap: a young collection sweeps no malloc object, so a minor
+    // request whose malloc sweep is due is answered by a full collection, and
+    // that collection judges the weak entries of the objects it frees.
+    let _no_stack = ConservativeScanDisabledGuard::new();
+    let trace = collect_minor_trace(GcTriggerKind::ArenaBytes);
+    assert!(
+        matches!(trace.collection_kind, GcCollectionKind::Full),
+        "a minor request with the malloc sweep due must be a full collection"
+    );
 }
 
 #[test]
@@ -93,9 +96,11 @@ fn a_malloc_sweeping_minor_prunes_the_utf16_index_of_a_dead_malloc_string() {
     js_shadow_slot_set(0, STRING_TAG | live as u64);
     assert_eq!(js_string_char_code_at(live, 1279), 214.0);
     assert_eq!(js_string_char_code_at(dead, 767), 0xdd80 as f64);
-    assert!(test_utf16_index_entries()
-        .iter()
-        .any(|&(owner, _)| owner == dead as usize));
+    assert!(
+        test_utf16_index_entries()
+            .iter()
+            .any(|&(owner, _)| owner == dead as usize)
+    );
 
     collect_malloc_sweeping_minor(&trigger_guard);
 
@@ -120,12 +125,13 @@ fn a_malloc_sweeping_minor_prunes_the_utf16_index_of_a_dead_malloc_string() {
 fn collect_malloc_sweeping_fallback_minor(trigger_guard: &GcTriggerThresholdTestGuard) {
     let _barrier_guard = GeneratedWriteBarrierTestGuard::inactive();
     trigger_guard.make_malloc_sweep_due();
+    // Page heap: the barriers are off, so the request is answered by a full
+    // collection before the malloc-sweep rule is even asked.
+    let _no_stack = ConservativeScanDisabledGuard::new();
     let trace = collect_minor_trace(GcTriggerKind::ArenaBytes);
-    assert_copied_minor_trace(
-        &trace,
-        false,
-        CopiedMinorFallbackReason::BarriersInactive,
-        true,
+    assert!(
+        matches!(trace.collection_kind, GcCollectionKind::Full),
+        "a minor request with the barriers off must be a full collection"
     );
 }
 

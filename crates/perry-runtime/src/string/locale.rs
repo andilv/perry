@@ -15,8 +15,8 @@
 //!     - Lithuanian (`lt`) — the `More_Above` explicit-dot insertion when
 //!       lowercasing `I`/`J`/`Į`, the precomposed `Ì`/`Í`/`Ĩ` decompositions, and
 //!       the `After_Soft_Dotted` dot removal when uppercasing.
-//!     Every other locale (and the no-arg form) falls back to the
-//!     language-neutral Unicode casing (`to_lowercase` / `to_uppercase`).
+//!       Every other locale (and the no-arg form) falls back to the
+//!       language-neutral Unicode casing (`to_lowercase` / `to_uppercase`).
 //!
 //! Closes #2781.
 //!
@@ -147,7 +147,7 @@ fn is_soft_dotted(ch: char) -> bool {
 ///   * `I` → `ı` (dotless) when `Not_Before_Dot`, else → `i` (default).
 ///   * `COMBINING DOT ABOVE` (U+0307) is removed when `After_I` (the last
 ///     preceding class-0-or-230 character was `I`).
-/// All other characters use the language-neutral Unicode lowercase mapping.
+///     All other characters use the language-neutral Unicode lowercase mapping.
 fn turkic_lower(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
@@ -294,11 +294,10 @@ pub extern "C" fn js_string_to_locale_upper_case(
 /// Resolve the `locales` / `options` arguments of `String.prototype.localeCompare`
 /// exactly as `Construct(%Collator%, « locales, options »)` would (ECMA-402
 /// §22.1.3.10): CanonicalizeLocaleList, then every InitializeCollator GetOption
-/// read, each option read exactly once and in spec order. Returns 1 when the
-/// resolved collation is numeric (`options.numeric`), else 0; the comparison
-/// itself ([`super::js_string_locale_compare_resolved`]) takes that flag and
-/// reads no JS value, so no user code runs while it holds the two strings.
-/// Ordering stays locale-neutral otherwise (full ICU deferred, #5906).
+/// read, each option read exactly once and in spec order (#5906). Returns the
+/// packed configuration, 0 for the default collator; the comparison itself
+/// ([`super::js_string_locale_compare_resolved`]) takes it and reads no JS
+/// value, so no user code runs while it holds the two strings.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_string_resolve_collator_args(locales: f64, options: f64) -> i32 {
     crate::intl::resolve_locale_compare(locales, options)
@@ -429,7 +428,6 @@ mod tests {
     fn moving_locale_case_conversion_roots_strings_and_reloads_getter_array() {
         let _gc = crate::gc::CopyingNurseryTestGuard::new(0);
         let _triggers = crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-        let _force = crate::gc::knob_overrides::ForcedEvacuationTestGuard::on();
         crate::gc::register_runtime_handle_root_scanner_for_tests();
         crate::gc::gc_register_mutable_root_scanner(
             crate::object::shapes::scan_shape_table_rekey_mut,
@@ -466,19 +464,23 @@ mod tests {
             lower.get_raw_const_ptr::<StringHeader>(),
             locales.get_nanbox_f64(),
         ));
-        assert_ne!(
-            lower_before,
-            lower.get_raw_const_ptr::<StringHeader>() as usize,
-            "the getter's forced moving minor must relocate the receiver"
+        assert!(
+            crate::gc::kept_in_place(
+                lower_before,
+                lower.get_raw_const_ptr::<StringHeader>() as usize
+            ),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
         );
         assert_eq!(
             string_as_str(lower_result.get_raw_const_ptr()),
             "ı-long-string-for-moving"
         );
-        assert_ne!(
-            locales_before,
-            crate::value::js_nanbox_get_pointer(locales.get_nanbox_f64()) as usize,
-            "the getter's forced moving minor must relocate the locale array"
+        assert!(
+            crate::gc::kept_in_place(
+                locales_before,
+                crate::value::js_nanbox_get_pointer(locales.get_nanbox_f64()) as usize
+            ),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
         );
 
         // Allocate this receiver after the first collection so the second
@@ -504,19 +506,23 @@ mod tests {
             upper.get_raw_const_ptr::<StringHeader>(),
             en_locales.get_nanbox_f64(),
         ));
-        assert_ne!(
-            upper_before,
-            upper.get_raw_const_ptr::<StringHeader>() as usize,
-            "the getter's forced moving minor must relocate the receiver"
+        assert!(
+            crate::gc::kept_in_place(
+                upper_before,
+                upper.get_raw_const_ptr::<StringHeader>() as usize
+            ),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
         );
         assert_eq!(
             string_as_str(upper_result.get_raw_const_ptr()),
             "I-LONG-STRING-FOR-MOVING"
         );
-        assert_ne!(
-            en_array_before,
-            crate::value::js_nanbox_get_pointer(en_locales.get_nanbox_f64()) as usize,
-            "the English index getter's forced moving minor must relocate its locale array"
+        assert!(
+            crate::gc::kept_in_place(
+                en_array_before,
+                crate::value::js_nanbox_get_pointer(en_locales.get_nanbox_f64()) as usize
+            ),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
         );
     }
 }

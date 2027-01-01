@@ -4,6 +4,7 @@ use crate::value::JSValue;
 
 #[test]
 fn placement_capacity_and_native_output_copies() {
+    crate::pheap::scan::test_force_scan();
     let _lock = crate::gc::global_side_table_test_lock();
     crate::gc::register_runtime_handle_root_scanner_for_tests();
     let _policy = crate::gc::ByteStorePolicyTestGuard::new(256);
@@ -28,8 +29,100 @@ fn placement_capacity_and_native_output_copies() {
     }
 }
 
+/// Compiled code takes the place of a typed array's bytes from its length
+/// (`codegen_abi::typed_array_born_out_of_line`): the allocator decides the
+/// same for every kind, on both sides of the cutoff and through each
+/// constructor that gives an array a length known at compile time.
+#[test]
+fn the_place_of_a_new_typed_array_follows_from_its_length() {
+    let _lock = crate::gc::global_side_table_test_lock();
+    crate::gc::register_runtime_handle_root_scanner_for_tests();
+    let cutoff = crate::codegen_abi::BYTES_INLINE_MAX as u32;
+    for kind in 0..12u8 {
+        let cell = crate::byte_cell_support::type_for_kind(kind);
+        let shift = crate::codegen_abi::BYTES_ELEMENT_SHIFT[(cell & 0x1f) as usize];
+        let most = cutoff >> shift;
+        for (len, native) in [
+            (1, false),
+            (most, false),
+            (most + 1, true),
+            (2 * most, true),
+        ] {
+            let place = |cell_ptr: usize| unsafe {
+                let header = crate::gc::header_from_trusted_user_ptr(cell_ptr as *const u8);
+                assert_eq!((*header).obj_type, cell, "kind {kind}");
+                (*header)._reserved & crate::codegen_abi::BYTES_OUT_OF_LINE != 0
+            };
+            let rule = crate::codegen_abi::typed_array_born_out_of_line(cell, len);
+            assert_eq!(rule, native, "rule: kind {kind} length {len}");
+            let made = crate::byte_cell_support::typed_array_alloc(kind, len) as usize;
+            assert_eq!(place(made), native, "alloc: kind {kind} length {len}");
+            let made = crate::typedarray::js_typed_array_new_empty(kind.into(), len as i32);
+            assert_eq!(
+                place(made as usize),
+                native,
+                "new: kind {kind} length {len}"
+            );
+            let made = crate::typedarray::js_typed_array_new(kind.into(), len.into());
+            assert_eq!(
+                place(made as usize),
+                native,
+                "value: kind {kind} length {len}"
+            );
+            // `true` is an element of every kind, also of the two BigInt ones.
+            let one = f64::from_bits(crate::value::TAG_TRUE);
+            let list = crate::array::js_array_from_f64(vec![one; len as usize].as_ptr(), len);
+            let made = crate::typedarray::js_typed_array_new_from_array(kind.into(), list);
+            assert_eq!(
+                place(made as usize),
+                native,
+                "list: kind {kind} length {len}"
+            );
+        }
+    }
+}
+
+/// The constructors of `Uint8Array` that do not go through the typed-array
+/// ones decide the same.
+#[test]
+fn the_place_of_a_new_uint8_array_follows_from_its_length() {
+    let _lock = crate::gc::global_side_table_test_lock();
+    crate::gc::register_runtime_handle_root_scanner_for_tests();
+    let cell = crate::gc::GC_TYPE_BUFFER_UINT8ARRAY;
+    let cutoff = crate::codegen_abi::BYTES_INLINE_MAX as u32;
+    for (len, native) in [(1, false), (cutoff, false), (cutoff + 1, true)] {
+        assert_eq!(
+            crate::codegen_abi::typed_array_born_out_of_line(cell, len),
+            native
+        );
+        let place = |made: *mut super::super::BufferHeader| unsafe {
+            let header = crate::gc::header_from_trusted_user_ptr(made.cast());
+            assert_eq!((*header).obj_type, cell);
+            (*header)._reserved & crate::codegen_abi::BYTES_OUT_OF_LINE != 0
+        };
+        let list = || crate::array::js_array_from_f64(vec![1.0; len as usize].as_ptr(), len);
+        let boxed = |list| crate::value::js_nanbox_pointer(list as i64);
+        use super::super::from::{
+            js_uint8array_alloc, js_uint8array_from_array, js_uint8array_new,
+        };
+        assert_eq!(
+            place(js_uint8array_alloc(len as i32)),
+            native,
+            "alloc {len}"
+        );
+        assert_eq!(place(js_uint8array_new(len.into())), native, "new {len}");
+        assert_eq!(place(js_uint8array_new(boxed(list()))), native, "of {len}");
+        assert_eq!(
+            place(js_uint8array_from_array(list())),
+            native,
+            "list {len}"
+        );
+    }
+}
+
 #[test]
 fn large_concat_uses_native_store_and_preserves_buffer_identity() {
+    crate::pheap::scan::test_force_scan();
     let Some(_isolated) = crate::test_support::isolated_process_guard() else {
         return;
     };
@@ -72,13 +165,16 @@ fn large_concat_uses_native_store_and_preserves_buffer_identity() {
         unsafe { (*concat_root.get_raw_mut_ptr::<super::super::BufferHeader>()).length },
         len as u32
     );
-    assert!(!part_root
-        .get_raw_mut_ptr::<super::super::BufferHeader>()
-        .is_null());
+    assert!(
+        !part_root
+            .get_raw_mut_ptr::<super::super::BufferHeader>()
+            .is_null()
+    );
 }
 
 #[test]
 fn every_typed_owner_uses_native_placement_and_header_length() {
+    crate::pheap::scan::test_force_scan();
     let _lock = crate::gc::global_side_table_test_lock();
     crate::gc::register_runtime_handle_root_scanner_for_tests();
     let scope = crate::gc::RuntimeHandleScope::new();
@@ -163,6 +259,42 @@ fn uint8_owner_is_native_and_detach_reads_header_length() {
     }));
 }
 
+/// Scan targets: an external birth step and a full owed to the precise
+/// safepoint are served by the next owned-backing birth itself (no compiled
+/// poll will), after the birth, and the newborn survives that collection.
+#[test]
+fn owned_birth_serves_the_owed_collection_on_scan_targets_and_survives_it() {
+    let _lock = crate::gc::global_side_table_test_lock();
+    crate::pheap::scan::test_force_scan();
+    // One step of external births (accounting only) owes the safepoint.
+    crate::gc::gc_note_external_side_alloc(16 * 1024 * 1024);
+    crate::gc::gc_note_external_side_free(16 * 1024 * 1024);
+    crate::gc::test_owe_full_to_safepoint();
+    assert!(crate::gc::test_safepoint_owed());
+    let collections = crate::gc::byte_store_test_collection_count();
+    // Control: with the service removed the birth leaves the request owed.
+    crate::gc::test_sabotage_scan_service(true);
+    let unserved = super::super::js_uint8array_alloc(131072);
+    assert!(!unserved.is_null());
+    assert_eq!(crate::gc::byte_store_test_collection_count(), collections);
+    assert!(crate::gc::test_safepoint_owed());
+    crate::gc::test_sabotage_scan_service(false);
+    let ptr = super::super::js_uint8array_alloc(131072);
+    assert!(
+        crate::gc::byte_store_test_collection_count() > collections,
+        "the birth did not serve the owed collection"
+    );
+    assert!(!crate::gc::test_safepoint_owed());
+    assert!(super::super::header::has_owned_backing(ptr as usize));
+    assert_eq!(unsafe { length(ptr as usize) }, 131072);
+    let value = crate::value::js_nanbox_pointer(ptr as i64);
+    super::super::bytes::no_gc(|proof| unsafe {
+        let body = super::super::bytes::bytes_mut(value, proof).unwrap();
+        body[131071] = 23;
+        assert_eq!(body[131071], 23);
+    });
+}
+
 #[test]
 fn collecting_during_native_birth_turns_the_birth_witness_red() {
     let child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -198,6 +330,7 @@ fn generic_byte_copy_has_no_buffer_pool_provenance() {
 
 #[test]
 fn native_typed_transfer_preserves_owner_byte_extent() {
+    crate::pheap::scan::test_force_scan();
     let _lock = crate::gc::global_side_table_test_lock();
     crate::gc::register_runtime_handle_root_scanner_for_tests();
     let scope = crate::gc::RuntimeHandleScope::new();
@@ -243,6 +376,7 @@ fn native_typed_transfer_preserves_owner_byte_extent() {
 
 #[test]
 fn structured_clone_copies_native_typed_owners_before_detach() {
+    crate::pheap::scan::test_force_scan();
     let _lock = crate::gc::global_side_table_test_lock();
     crate::gc::register_runtime_handle_root_scanner_for_tests();
     let scope = crate::gc::RuntimeHandleScope::new();

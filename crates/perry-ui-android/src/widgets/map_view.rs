@@ -7,10 +7,10 @@
 
 use crate::app::str_from_header;
 use crate::jni_bridge;
+use jni::JValue;
 use jni::objects::JObject;
 use jni::signature::RuntimeMethodSignature;
 use jni::strings::JNIString;
-use jni::JValue;
 
 unsafe extern "C" {
     fn __android_log_print(prio: i32, tag: *const u8, fmt: *const u8, ...) -> i32;
@@ -35,10 +35,15 @@ unsafe fn call_bridge_static_object<'a>(
         Ok(jvalue) => jvalue.l().ok(),
         Err(e) => {
             let msg = format!("PerryBridge.{} failed: {:?}\0", name, e);
-            __android_log_print(6, b"PerryMap\0".as_ptr(), b"%s\0".as_ptr(), msg.as_ptr());
+            __android_log_print(
+                6,
+                c"PerryMap".as_ptr().cast(),
+                c"%s".as_ptr().cast(),
+                msg.as_ptr(),
+            );
             if env.exception_check() {
-                let _ = env.exception_describe();
-                let _ = env.exception_clear();
+                env.exception_describe();
+                env.exception_clear();
             }
             None
         }
@@ -57,10 +62,15 @@ unsafe fn call_bridge_static_void(env: &mut jni::Env, name: &str, sig: &str, arg
         args,
     ) {
         let msg = format!("PerryBridge.{} failed: {:?}\0", name, e);
-        __android_log_print(6, b"PerryMap\0".as_ptr(), b"%s\0".as_ptr(), msg.as_ptr());
+        __android_log_print(
+            6,
+            c"PerryMap".as_ptr().cast(),
+            c"%s".as_ptr().cast(),
+            msg.as_ptr(),
+        );
         if env.exception_check() {
-            let _ = env.exception_describe();
-            let _ = env.exception_clear();
+            env.exception_describe();
+            env.exception_clear();
         }
     }
 }

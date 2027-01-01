@@ -1,8 +1,8 @@
 //! Node helpers shared by every expression module: temporaries, sinks,
 //! primitive operations, loads and the fail-closed fallback.
 
-use crate::model::*;
 use crate::r#gen::{Fx, Gen};
+use crate::model::*;
 use perry_hir::Expr;
 
 /// The sink reason of an unmodeled construct's operands (`Gen::fail_closed`).
@@ -34,7 +34,7 @@ impl<'a> Gen<'a> {
         self.m.cons(n, Cons::InterpRuns { reason: r });
     }
 
-    pub(crate) fn to_sink(&mut self, v: NodeId, why: &str) {
+    pub(crate) fn send_to_sink(&mut self, v: NodeId, why: &str) {
         let r = self.m.reason(why);
         self.m.sink_node(v, r);
     }
@@ -87,13 +87,15 @@ impl<'a> Gen<'a> {
     }
 
     /// A primitive operation whose result may be a runtime container of
-    /// primitives (path.parse, os.cpus, process.memoryUsage …).
+    /// primitives (path.parse, process.memoryUsage …), or (`nested`) of
+    /// such containers (os.cpus, os.networkInterfaces, a template object).
     pub(crate) fn prim_box_op(
         &mut self,
         fx: &Fx,
         operands: &[&Expr],
         why: &str,
         proto: Protocol,
+        nested: bool,
     ) -> NodeId {
         let out = self.prim_op(fx, operands, prim::ALL, why, proto);
         let tm = self.new_bobj_template(fx.module, "primbox");
@@ -101,7 +103,9 @@ impl<'a> Gen<'a> {
         let fa = self.m.field_any(t);
         self.m.add_prim(fa, prim::ALL);
         // Nested containers (os.cpus() elements ...) are the site's own.
-        self.m.add_tok(fa, t);
+        if nested {
+            self.m.add_tok(fa, t);
+        }
         self.m.add_tok(out, t);
         out
     }
@@ -113,7 +117,7 @@ impl<'a> Gen<'a> {
         perry_hir::walker::walk_expr_children(e, &mut |c| kids.push(c));
         for c in kids {
             let v = self.expr(fx, c);
-            self.to_sink(v, &why);
+            self.send_to_sink(v, &why);
         }
         self.m
             .top_val(&format!("result of unmodeled HIR construct {name}"))
@@ -134,7 +138,7 @@ impl<'a> Gen<'a> {
         perry_hir::walker::walk_expr_children(e, &mut |c| kids.push(c));
         for c in kids {
             let v = self.expr(fx, c);
-            self.to_sink(v, WASM_OPERAND);
+            self.send_to_sink(v, WASM_OPERAND);
         }
         self.m.top_val("result of a WebAssembly construct")
     }
@@ -190,11 +194,34 @@ impl<'a> Gen<'a> {
         dst
     }
 
+    /// `GetIterator(v)`; `noted`: the source is kept for the rules that read
+    /// through it (`Model::get_iterator_src`).
+    pub(crate) fn get_iterator_node(&mut self, mi: u32, v: NodeId, noted: bool) -> NodeId {
+        // The iterator yields what iterating `v` yields (holes
+        // included, `Model::hole` of `v`), and nothing else.
+        let (it, returned) = self.iterate_closed_with_iterator(v);
+        let (tm, out) = self.new_dense_arr_tmpl(mi, "iterator", &[it]);
+        if noted {
+            self.m.get_iterator_src.insert(tm, v);
+        }
+        // R-ITER-SELF (`Cons::IterSelf`): the iterator is what `v`'s
+        // `@@iterator` returned (`iterate_with` calls it), and `v`
+        // itself only where that read may find no function (the
+        // runtime then steps `v`, `js_get_iterator`). A record's
+        // payload (`arrayRecordPayload`) is that iterator too: its
+        // steps read `next` off it (`Cons::IterNext`).
+        let own = self.tmp("get-iterator-self");
+        self.m.cons(v, crate::model::Cons::IterSelf { dst: own });
+        self.m.edge(own, out);
+        self.m.edge(returned, out);
+        out
+    }
+
     /// Rule RP2: what the protocol arm of a guarded iterator record sees of
     /// `v` (`Cons::RecordEntry`).
-    pub(crate) fn record_entry(&mut self, v: NodeId) -> NodeId {
+    pub(crate) fn record_entry(&mut self, v: NodeId, of: RecordOf) -> NodeId {
         let dst = self.tmp("recordentry");
-        self.m.cons(v, Cons::RecordEntry { dst });
+        self.m.cons(v, Cons::RecordEntry { dst, of });
         dst
     }
 }

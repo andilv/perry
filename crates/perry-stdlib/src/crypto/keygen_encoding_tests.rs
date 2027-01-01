@@ -2,7 +2,7 @@ use super::*;
 
 fn object(fields: &[(&[u8], f64)]) -> f64 {
     let scope = perry_runtime::gc::RuntimeHandleScope::new();
-    let values: Vec<_> = fields
+    let values: perry_runtime::gc::RootedSlice<'_> = fields
         .iter()
         .map(|(_, value)| scope.root_nanbox_f64(*value))
         .collect();
@@ -43,7 +43,7 @@ fn refusal(key_type: &str, format: &str) -> Option<String> {
     ));
     let error = perry_runtime::exception::catch_js_throw(|| unsafe {
         js_crypto_generate_key_pair_sync_named(
-            name.get_raw_mut_ptr::<StringHeader>() as i64,
+            f64::from_bits(JSValue::string_ptr(name.get_raw_mut_ptr::<StringHeader>()).bits()),
             options.get_nanbox_f64(),
         );
         0.0

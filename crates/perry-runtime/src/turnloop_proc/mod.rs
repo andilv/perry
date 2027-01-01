@@ -29,7 +29,6 @@
 //! to the loop with `Detached::from_fd` / `from_socket` / `from_handle` plus
 //! [`turnloop::Loop::attach`]. What moves is the **wait**, which is the thread
 //! this phase deletes; what stays is every syscall Perry already got right.
-//! See `docs/turnloop/p2-report.md` for the per-subsystem table.
 //!
 //! # Completion routing
 //!
@@ -69,7 +68,7 @@ mod registry;
 #[path = "tests.rs"]
 mod tests;
 
-pub use crate::event_pump::service_errors::{map_error, NodeError};
+pub use crate::event_pump::service_errors::{NodeError, map_error};
 pub(crate) use registry::{Owner, StreamEvent};
 
 // ── Operation classes, in the top 8 bits of every submission token ──────────
@@ -410,6 +409,7 @@ pub(crate) fn send_to(
 /// by an `on()` for the same signal would otherwise reuse the id while the
 /// first subscription's terminal completion is still in flight, and that
 /// completion would then release the new entry instead of the old one.
+#[cfg(unix)]
 pub(crate) fn signal_start(signal: turnloop::Signal, owner: Owner) -> ProcResult<u64> {
     with_driver(|driver| {
         let id = PROC.with(|state| mint_id(&mut state.borrow_mut()));
@@ -430,6 +430,7 @@ pub(crate) fn signal_start(signal: turnloop::Signal, owner: Owner) -> ProcResult
 
 /// Unsubscribe from a signal. The handle survives until its terminal
 /// completion, exactly like every other close here.
+#[cfg(unix)]
 pub(crate) fn signal_stop(id: u64) {
     let _ = with_driver(|driver| {
         PROC.with(|state| {
@@ -451,11 +452,11 @@ pub(crate) fn set_ref(id: u64, referenced: bool) {
     let _ = with_driver(|driver| {
         PROC.with(|state| {
             let mut state = state.borrow_mut();
-            if let Some(entry) = state.entries.get_mut(&id) {
-                if entry.referenced != referenced {
-                    entry.referenced = referenced;
-                    let _ = driver.set_ref(entry.handle, referenced);
-                }
+            if let Some(entry) = state.entries.get_mut(&id)
+                && entry.referenced != referenced
+            {
+                entry.referenced = referenced;
+                let _ = driver.set_ref(entry.handle, referenced);
             }
         })
     });
@@ -468,9 +469,7 @@ pub(crate) fn close(id: u64) {
     let submitted = with_driver(|driver| {
         PROC.with(|state| {
             let mut state = state.borrow_mut();
-            let Some(entry) = state.entries.get_mut(&id) else {
-                return None;
-            };
+            let entry = state.entries.get_mut(&id)?;
             if entry.closing {
                 return None;
             }

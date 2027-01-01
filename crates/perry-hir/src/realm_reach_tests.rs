@@ -42,6 +42,8 @@ const CATALOG: &[RealmEntry] = &[
     entry!("%AsyncGeneratorPrototype%" => "%AsyncIteratorPrototype%"),
     entry!("%AsyncIteratorPrototype%"),
     entry!("NeverNamed"),
+    entry!("process"),
+    entry!("console"),
     RealmEntry {
         name: "node:fs",
         kind: RealmKind::Namespace,
@@ -54,6 +56,34 @@ const CATALOG: &[RealmEntry] = &[
         value: None,
     },
 ];
+
+#[test]
+fn process_read_from_an_unknown_receiver_is_reached() {
+    for source in [
+        "function f() { return this.process.stdout }",
+        "f()['process'].argv;",
+        "const { process: p } = f();",
+        "f().process?.stdout;",
+        "console._stdout;",
+        "function f(k) { return console[k] } f('_stdout');",
+        "function f() { return class { [this.process.pid]() {} } }",
+        "class A { run() { return f().process } }",
+    ] {
+        assert!(reach(source).names.contains("process"), "{source}");
+    }
+    assert!(
+        reach("function f() { this.console.log(1) }")
+            .names
+            .contains("console")
+    );
+    for source in [
+        "this.process(1);",
+        "a.b.stdout;",
+        "class A { process = 1; run() { return () => this.process } }",
+    ] {
+        assert!(!reach(source).names.contains("process"), "{source}");
+    }
+}
 
 fn reach(source: &str) -> RealmReach {
     let module = perry_parser::parse_typescript(source, "realm.cjs").unwrap();
@@ -179,7 +209,9 @@ fn all_non_top_features_stay_partial_and_include_their_births() {
 
 #[test]
 fn local_names_and_types_are_not_global_references() {
-    let r = reach("function f(Map, globalThis, require) { globalThis[key]; require(key); return Map; } type X = Set;");
+    let r = reach(
+        "function f(Map, globalThis, require) { globalThis[key]; require(key); return Map; } type X = Set;",
+    );
     assert!(!r.is_full(), "{r:?}");
     assert!(!r.names.contains("Map"));
     assert!(!r.names.contains("Set"));
@@ -232,7 +264,9 @@ fn merged_modules_close_new_edges_and_apply_program_signals() {
 
 #[test]
 fn constant_global_keys_and_module_names_are_not_top() {
-    let r=reach("const a='Ma'; const b=a+'p'; globalThis[b]; globalThis[42]; globalThis[undefined]; const fs='node:fs'; require(fs);");
+    let r = reach(
+        "const a='Ma'; const b=a+'p'; globalThis[b]; globalThis[42]; globalThis[undefined]; const fs='node:fs'; require(fs);",
+    );
     assert!(!r.is_full(), "{r:?}");
     assert!(r.names.contains("Map"));
     assert!(r.names.contains("node:fs"));
@@ -417,7 +451,10 @@ fn create_require_results_are_require_for_reach() {
         "import { createRequire } from \"node:module\"; let req = createRequire(__filename); req(\"fs\");",
         "import { createRequire } from \"node:module\"; use(createRequire(__filename));",
     ] {
-        assert!(reach(source).top.contains(&RealmTop::DynamicModule), "{source}");
+        assert!(
+            reach(source).top.contains(&RealmTop::DynamicModule),
+            "{source}"
+        );
     }
     // Without createRequire the same call names nothing and stays partial.
     let plain = reach("const req = make(); req(\"fs\");");
@@ -441,7 +478,7 @@ fn get_builtin_module_is_require_for_reach() {
     // `getBuiltinModule` member is matched on any object.
     let local = reach("function f(process) { process.getBuiltinModule(name); }");
     assert!(local.top.contains(&RealmTop::DynamicModule), "{local:?}");
-    // Through a global object, as test_gap_worker_zlib_stream.ts's helper does.
+    // Through a global object, as node-suite/worker_threads/worker-zlib-stream.ts's helper does.
     for source in [
         "const s = globalThis.process.getBuiltinModule(\"node:fs\");",
         "const s = (globalThis as any).process.getBuiltinModule(\"node:fs\");",
@@ -461,6 +498,33 @@ fn get_builtin_module_is_require_for_reach() {
         shadowed.top.contains(&RealmTop::DynamicModule),
         "{shadowed:?}"
     );
+}
+
+#[test]
+fn a_loader_call_names_the_module_to_link() {
+    let loaded = |source: &str| reach(source).loaded.into_iter().collect::<Vec<_>>();
+    for source in [
+        "import { createRequire } from \"node:module\"; createRequire(import.meta.url)(\"node:http\");",
+        "import { createRequire as make } from \"node:module\"; make(import.meta.url)(\"http\");",
+        "import * as m from \"node:module\"; const load = m.createRequire(\"/\"); load(\"http\");",
+        "process.getBuiltinModule(\"http\");",
+        "const { getBuiltinModule: load } = process; load?.(\"node:http\");",
+        "const name = \"http\"; process.getBuiltinModule(name);",
+        "function f(process) { return process[\"getBuiltinModule\"](\"http\"); }",
+        "import { createRequire } from \"node:module\"; const load = createRequire(\"/\"); load(\"http\" as string);",
+        "import { createRequire } from \"node:module\"; const load = createRequire(\"/\"); load(`http`);",
+        "import { createRequire } from \"node:module\"; const load = createRequire(\"/\"); load(\"node:\" + \"http\");",
+    ] {
+        assert_eq!(loaded(source), ["http"], "{source}");
+    }
+    for source in [
+        "import \"node:http\"; log(\"http\");",
+        "const load = (name) => name; load(\"http\");",
+        "process.getBuiltinModule(name);",
+        "await import(\"node:http\");",
+    ] {
+        assert!(loaded(source).is_empty(), "{source}");
+    }
 }
 
 /// Each source loads node:fs with a literal: the scan must add it and stay
@@ -592,7 +656,10 @@ fn create_require_result_used_as_a_value_is_top() {
     assert_escapes("stored", &format!("{head} const o = {{ load: req }};"));
     assert_escapes("shorthand", &format!("{head} const o = {{ req }};"));
     assert_escapes("call", &format!("{head} req.call(null, \"fs\");"));
-    assert_escapes("exported", "import { createRequire } from \"node:module\"; export const req = createRequire(__filename);");
+    assert_escapes(
+        "exported",
+        "import { createRequire } from \"node:module\"; export const req = createRequire(__filename);",
+    );
     assert_escapes("export list", &format!("{head} export {{ req }};"));
     assert_escapes(
         "maker as a value",
@@ -623,6 +690,94 @@ fn require_used_as_a_value_is_top() {
         let r = reach(source);
         assert!(!r.is_full(), "{source}: {r:?}");
         assert!(r.names.contains("node:fs"), "{source}: {r:?}");
+    }
+}
+
+#[test]
+fn import_meta_require_is_require_for_reach() {
+    for source in [
+        "import.meta.require(\"fs\");",
+        "import.meta[\"require\"](\"node:fs\");",
+        "const load = import.meta.require; load(\"fs\");",
+        "const { require } = import.meta; require(\"fs\");",
+        "const { url, require: load } = import.meta; load(\"fs\");",
+    ] {
+        assert_loads_fs("import.meta.require", source);
+    }
+    for source in [
+        "import.meta.require(name);",
+        "export const load = import.meta.require;",
+        "export const { require } = import.meta;",
+        "const load = import.meta.require; export { load };",
+        "const f = () => import.meta.require;",
+        "const meta = import.meta; meta.require(\"fs\");",
+        "helper(import.meta);",
+        "import.meta[name](\"fs\");",
+        "const { url, ...rest } = import.meta;",
+    ] {
+        assert_escapes(source, source);
+    }
+    for source in [
+        "console.log(import.meta.url, import.meta.dirname);",
+        "console.log(new URL(\"./a\", import.meta.url), import.meta?.url);",
+        "if (typeof import.meta !== \"undefined\" && import.meta.main) console.log(1);",
+        "const { url, filename: file } = import.meta; console.log(url, file);",
+        "import.meta.resolve(\"./a\");",
+    ] {
+        let partial = reach(source);
+        assert!(!partial.is_full(), "{source}: {partial:?}");
+    }
+}
+
+#[test]
+fn a_declaration_without_a_value_leaves_the_global() {
+    let reach = |source: String| {
+        let module = perry_parser::parse_typescript(&source, "realm.ts").expect(&source);
+        scan(&module, CATALOG)
+    };
+    for declaration in [
+        "import type { Map } from './m.ts';",
+        "import type Map from './m.ts';",
+        "import { type Map, helper } from './m.ts';",
+        "import { type Other as Map } from './m.ts';",
+        "interface Map {}",
+        "type Map = {};",
+        "declare class Map {}",
+        "declare function Map(): void;",
+        "declare const Map: any;",
+        "declare enum Map { A }",
+        "declare namespace Map { const size: number; }",
+        "declare namespace Map.Inner { const size: number; }",
+        "namespace Map { export type Key = string; }",
+        "declare global { class Map {} var Set: any; }",
+        "declare module 'm' { export class Map {} }",
+        "import type Map = require('./m.ts');",
+        "import Map = require('./m.ts');",
+    ] {
+        let value = reach(format!("{declaration} export const m = new Map();"));
+        assert!(value.names.contains("Map"), "{declaration}");
+        let types = reach(format!(
+            "{declaration} export class M implements Map {{ m?: Map }}"
+        ));
+        assert!(!types.names.contains("Map"), "{declaration}");
+    }
+    for binding in [
+        "import { Map } from './m.ts';",
+        "import { type Other, Map } from './m.ts';",
+        "class Map {}",
+        "function Map(): void; function Map() {}",
+        "enum Map { A }",
+        "namespace Map { export const size = 1; }",
+        "import Map = Own.Map;",
+        "using Map = open();",
+        "class Map {} namespace Map { export type Key = string; }",
+    ] {
+        let own = reach(format!("{binding} export const m = new Map();"));
+        assert!(!own.names.contains("Map"), "{binding}");
+    }
+    for alias in ["import M = Map;", "import M = globalThis.Map;"] {
+        let read = reach(format!("{alias} export const m = new M();"));
+        assert!(read.names.contains("Map"), "{alias}");
     }
 }
 

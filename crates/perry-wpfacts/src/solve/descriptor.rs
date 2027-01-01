@@ -18,18 +18,10 @@ impl Model {
         if p & prim::STR != 0 {
             if strings & !STRS_RUN >= STRS_SET0 {
                 // R-SUBSTR-SPAN: each member (listed).
-                for a in self.flat_atoms(strings) {
-                    let k = if self.atom_is_mark(a) {
-                        let shape = self.entry_key_shape(a);
-                        Key::Any(if shape == 0 {
-                            self.any_string_shape()
-                        } else {
-                            shape
-                        })
-                    } else {
-                        Key::Named(a)
-                    };
-                    keys.push(k);
+                let entries = self.strs_keys(strings);
+                keys.extend(&entries.keys);
+                if entries.any {
+                    keys.push(Key::Any(self.any_string_shape()));
                 }
             } else {
                 keys.push(Key::Any(self.any_string_shape()));
@@ -66,9 +58,7 @@ impl Model {
         if t == TOP
             || (!self.own_props_modelled(t)
                 && !declared_proto
-                && (self.unit_mode
-                    || crate::host::current().is_some()
-                    || !builtins::global_object(self, t)))
+                && (crate::host::current().is_some() || !builtins::global_object(self, t)))
         {
             self.add_top(dst, |_| "own values of an unmodeled object".into());
             self.add_prim(dst, prim::ALL);
@@ -105,12 +95,26 @@ impl Model {
         }
         // A constructor function's prototype field is materialized by the
         // existing birth rule, including the owner-unit publication case.
-        if matches!(self.toks[t as usize], TokKind::Func(..))
-            && self.key_may_name_str(key, "prototype")
-        {
+        // Rule R-DESC-CLASS-PROTO: a class constructor has the own data
+        // property `prototype` as a function has (ECMA-262 15.7.14
+        // ClassDefinitionEvaluation, MakeConstructor 10.2.5 step 6); its
+        // descriptor's value is that prototype object.
+        // The class's is the field its birth fills (`Gen::register`), which
+        // a read of every key leaves out (`class_any_read`).
+        if self.key_may_name_str(key, "prototype") {
             let a = self.atom("prototype");
-            self.with_b(|m| builtins::tok_load(m, t, Key::Named(a), dst));
+            match self.toks[t as usize] {
+                TokKind::Func(..) => {
+                    self.with_b(|m| builtins::tok_load(m, t, Key::Named(a), dst));
+                }
+                TokKind::ClassObj(_) if !self.desc_class_proto_sabotage => {
+                    let f = self.field_r(t, a);
+                    self.edge(f, dst);
+                }
+                _ => {}
+            }
         }
+        self.with_b(|m| builtins::host_prototype_any(m, t, key, dst));
         let li = self.atom("lastIndex");
         if self.key_may_name(key, li) && self.regexp_last_index(t, li) {
             let f = self.field_r(t, li);

@@ -44,6 +44,12 @@ const SMALL_FUNCTION_MAX_IR_BYTES: usize = 8 * 1024;
 /// native-frontend host, no in-process LLVM) a body that can record frames is
 /// never inlined. `PERRY_INLINE_FRAMES=0` turns it off (measurement arm).
 pub(crate) fn inline_frames_supported(target: &str) -> bool {
+    inline_frames_target(target) && super::helpers::scan_roots() && !super::helpers::ilp32_target()
+}
+
+/// [`inline_frames_supported`] from the target alone. The recorded root
+/// decisions are per module and per thread, and not made before codegen.
+fn inline_frames_target(target: &str) -> bool {
     let arch64 = target.starts_with("x86_64")
         || ((target.starts_with("aarch64") || target.starts_with("arm64"))
             && !target.starts_with("arm64_32")
@@ -59,14 +65,55 @@ pub(crate) fn inline_frames_supported(target: &str) -> bool {
         && os
         && !target.contains("wasm")
         && !target.contains("windows")
-        && super::helpers::rs4gc_enabled()
-        && super::helpers::native_stack_roots_enabled()
-        && !super::helpers::ilp32_target()
+        // No inline-frame section there (`inline_frames::section_applies`).
+        && !matches!(
+            super::helpers::target_os_of(target),
+            Some("android" | "ohos")
+        )
+        && super::helpers::scan_target(target)
+        && !crate::target_layout::target_is_ilp32(target)
         && std::env::var("PERRY_INLINE_FRAMES").as_deref() != Ok("0")
+}
+
+/// Whether a program for `--target target` (`None`: the host) can name the
+/// frame of statements the HIR inliner copied (`perry_hir::CopiedFrame`).
+pub fn copied_frames_named(target: Option<&str>) -> bool {
+    let triple = target
+        .and_then(super::helpers::resolve_target_triple)
+        .unwrap_or_else(super::helpers::default_target_triple);
+    inline_frames_target(&triple)
 }
 
 /// Admit the closed targets whose lowered body fits the budget.
 pub(crate) fn apply(llmod: &mut LlModule) {
+    if crate::linker::builds_for_speed() {
+        admit(llmod);
+    } else {
+        keep_calls(llmod);
+    }
+}
+
+/// A build that is not for speed copies no body into its callers, so whether a
+/// body is frame-silent is not asked: each keeps its physical frame.
+fn keep_calls(llmod: &mut LlModule) {
+    for i in 0..llmod.function_count() {
+        let Some(f) = llmod.function_mut(i) else {
+            continue;
+        };
+        f.closed_callees = Vec::new();
+        if f.frame_gated_preinline || f.guarded_preinline {
+            f.pre_statepoint_inline = false;
+            f.guarded_preinline = false;
+        }
+        if f.frame_gated_inline {
+            f.force_inline = false;
+            f.inline_hint = false;
+            f.no_inline = true;
+        }
+    }
+}
+
+fn admit(llmod: &mut LlModule) {
     let mut closed: BTreeSet<String> = BTreeSet::new();
     for i in 0..llmod.function_count() {
         if let Some(f) = llmod.function_mut(i) {
@@ -203,6 +250,26 @@ mod tests {
     }
 
     #[test]
+    fn a_build_that_is_not_for_speed_keeps_every_body_a_call() {
+        let mut m = module_with(&[("fits", true)]);
+        note_closed_call(caller(&mut m), "fits", 1);
+        gated(&mut m, "silent_clone", None);
+        let f = m.define_function("counted", DOUBLE, vec![(DOUBLE, "%x".into())]);
+        f.frame_gated_inline = true;
+        f.inline_hint = true;
+        f.create_block("entry").ret(DOUBLE, "%x");
+        // An operation helper has no body of the program's to keep.
+        let f = m.define_function("operation", DOUBLE, vec![(DOUBLE, "%x".into())]);
+        f.pre_statepoint_inline = true;
+        f.create_block("entry").ret(DOUBLE, "%x");
+        keep_calls(&mut m);
+        assert!(!inlined(&m, "fits"));
+        assert!(!inlined(&m, "silent_clone"));
+        assert!(m.function_named("counted").unwrap().no_inline);
+        assert!(inlined(&m, "operation"));
+    }
+
+    #[test]
     fn a_counting_body_is_inlinable_only_when_it_is_frame_silent() {
         let mut m = LlModule::new("x86_64-unknown-linux-gnu");
         for (name, callee) in [
@@ -242,6 +309,23 @@ mod tests {
         assert!(inlined(&m, "noted_fits"));
         assert!(!inlined(&m, "noted_big"), "over budget stays out of line");
         assert!(!inlined(&m, "unnoted"), "no proof, no admission");
+    }
+
+    /// The HIR inliner asks before any module is compiled, on a thread that
+    /// has recorded no root decision.
+    #[test]
+    fn copied_frames_are_named_before_a_module_is_compiled() {
+        let native = cfg!(feature = "llvm-inprocess") && !cfg!(feature = "native-frontend-host");
+        std::thread::spawn(move || {
+            for t in ["macos", "linux", "linux-aarch64", "ios"] {
+                assert_eq!(copied_frames_named(Some(t)), native, "{t}");
+            }
+            for t in ["android", "harmonyos", "windows-x86_64"] {
+                assert!(!copied_frames_named(Some(t)), "{t}");
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

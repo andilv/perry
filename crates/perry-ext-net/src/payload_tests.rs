@@ -18,6 +18,11 @@ impl Drop for CodecProbe {
         CODEC_DROPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
+/// Bytes.
+impl perry_ffi::native_stream::Payload for CodecProbe {
+    const RELEASE: perry_ffi::native_stream::ReleaseKind =
+        perry_ffi::native_stream::ReleaseKind::Leaf;
+}
 static CODEC_VTABLE: perry_ffi::native_stream::PayloadVTable =
     perry_ffi::native_stream::payload_vtable::<CodecProbe>(None);
 static CODEC: perry_ffi::native_payload::PayloadFamily =
@@ -138,6 +143,162 @@ fn idle_destroy_keeps_ordinary_identity_and_delivers_a_late_close_listener() {
         );
         perry_runtime::promise::js_promise_run_microtasks();
         assert_eq!(CLOSES.with(Cell::get), 1);
+        perry_runtime::agent::retire_agent(agent);
+    })
+    .join()
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn close_removes_only_the_socket_file_the_server_created() {
+    use crate::listen_args::SocketFile;
+    let dir = std::env::temp_dir().join(format!("perry-socket-file-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+    std::env::set_current_dir(&dir).unwrap();
+    let bind = || std::os::unix::net::UnixListener::bind(dir.join("s")).unwrap();
+
+    let _listener = bind();
+    let file = SocketFile::new("s").expect("a relative path");
+    std::env::set_current_dir("elsewhere").unwrap();
+    std::fs::write("s", "another file").unwrap();
+    file.remove();
+    assert!(!dir.join("s").exists(), "its own file is gone");
+    assert!(std::fs::exists("s").unwrap(), "the one here is not");
+
+    let _listener = bind();
+    let file = SocketFile::new(dir.join("s").to_str().unwrap()).unwrap();
+    std::fs::rename(dir.join("s"), dir.join("moved")).unwrap();
+    std::fs::write(dir.join("s"), "another file").unwrap();
+    file.remove();
+    assert!(dir.join("s").exists(), "a file that replaced it stays");
+
+    assert!(SocketFile::new("missing").is_none());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_listener_that_cannot_accept_leaves_no_socket_file() {
+    let _serial = crate::test_serial();
+    std::thread::spawn(|| {
+        let agent = perry_runtime::agent::enter_worker_agent();
+        unsafe { crate::native_dispatch::js_ext_net_nm_install() };
+        assert!(io::enabled());
+        let path = std::env::temp_dir().join(format!("perry-no-accept-{}", std::process::id()));
+        let path = path.to_str().unwrap();
+        let scope = TransientRootScope::enter();
+        let owner = scope.root_nanbox(server::new_server(
+            io::ROUTE,
+            p::undefined(),
+            p::undefined(),
+        ));
+        let link = server::link(owner.get());
+        // SAFETY: the rooted server keeps its link; a closed listener refuses to accept.
+        unsafe {
+            let core = p::server_core(link).unwrap();
+            perry_ffi::turnloop_net::link_pipe_listen(&mut *core, link, path, 1).unwrap();
+            perry_ffi::turnloop_net::link_close(&mut *core, link).unwrap();
+        }
+        assert!(std::fs::exists(path).unwrap(), "the bind created the file");
+        assert!(server::start_accepting(link, Some(path)).is_err());
+        assert!(!std::fs::exists(path).unwrap());
+        crate::native_transport::listen_pipe(owner.get(), path, 1, None).unwrap();
+        server::close(owner.get(), p::undefined());
+        assert!(!std::fs::exists(path).unwrap());
+        perry_runtime::agent::retire_agent(agent);
+    })
+    .join()
+    .unwrap();
+}
+
+/// `listen({ fd })` takes a bound socket of the program, of an address or a
+/// path, once, and leaves a descriptor that is no stream socket alone.
+#[cfg(unix)]
+#[test]
+fn a_server_listens_on_a_descriptor_of_the_program() {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    let _serial = crate::test_serial();
+    std::thread::spawn(|| {
+        let agent = perry_runtime::agent::enter_worker_agent();
+        unsafe { crate::native_dispatch::js_ext_net_nm_install() };
+        assert!(io::enabled());
+        let scope = TransientRootScope::enter();
+        let server_on = |fd: i32| {
+            let owner = scope.root_nanbox(server::new_server(
+                io::ROUTE,
+                p::undefined(),
+                p::undefined(),
+            ));
+            let options = scope.root_nanbox(f64::from_bits(perry_ffi::alloc_object().bits()));
+            p::own_set(options.get(), "fd", f64::from(fd));
+            server::listen(owner.get(), &[options.get()]);
+            owner
+        };
+        let listening = |owner: f64| unsafe {
+            p::server_ptr(server::link(owner)).is_ok_and(|payload| (*payload).ext.listening)
+        };
+
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = tcp.local_addr().unwrap();
+        let fd = tcp.into_raw_fd();
+        let owner = server_on(fd);
+        assert!(listening(owner.get()));
+        assert!(
+            !listening(server_on(fd).get()),
+            "one owner for a descriptor"
+        );
+        std::net::TcpStream::connect(address).unwrap();
+        let bound = unsafe {
+            let core = p::server_core(server::link(owner.get())).unwrap();
+            perry_ffi::turnloop_net::link_local_address(&mut *core, server::link(owner.get()))
+        };
+        assert_eq!(bound.unwrap().port, address.port());
+        server::close(owner.get(), p::undefined());
+
+        let path = std::env::temp_dir().join(format!("perry-listen-fd-{}", std::process::id()));
+        let unix = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let owner = server_on(unix.into_raw_fd());
+        assert!(listening(owner.get()));
+        std::os::unix::net::UnixStream::connect(&path).unwrap();
+        server::close(owner.get(), p::undefined());
+        std::fs::remove_file(&path).unwrap();
+
+        let file = std::fs::File::open("/dev/null").unwrap();
+        assert!(!listening(server_on(file.as_raw_fd()).get()));
+        file.metadata().expect("the refused descriptor stays open");
+        perry_runtime::agent::retire_agent(agent);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn an_http2_server_gets_the_host_that_node_ignores() {
+    let _serial = crate::test_serial();
+    std::thread::spawn(|| {
+        let agent = perry_runtime::agent::enter_worker_agent();
+        let scope = TransientRootScope::enter();
+        let object = |fields: &[(&str, f64)]| {
+            let object = scope.root_nanbox(f64::from_bits(perry_ffi::alloc_object().bits()));
+            for (name, value) in fields {
+                p::own_set(object.get(), name, *value);
+            }
+            object
+        };
+        let host = scope.root_nanbox(events::string("127.0.0.1"));
+        let number = scope.root_nanbox(events::string("511"));
+        let options = object(&[("port", 0.0), ("hostname", host.get())]);
+        let port = object(&[("port", 0.0)]);
+        let ignored = |args: &[f64]| crate::listen_args::ignored_host(args);
+        let wanted = Some("127.0.0.1".to_string());
+        assert_eq!(ignored(&[options.get()]), wanted);
+        assert_eq!(ignored(&[port.get(), host.get()]), wanted);
+        assert_eq!(ignored(&[0.0, p::undefined(), host.get()]), wanted);
+        assert_eq!(ignored(&[0.0, 5.0, host.get(), p::undefined()]), wanted);
+        assert_eq!(ignored(&[port.get(), number.get()]), None, "a backlog");
+        assert_eq!(ignored(&[0.0]), None);
+        assert_eq!(ignored(&[]), None);
         perry_runtime::agent::retire_agent(agent);
     })
     .join()
@@ -403,7 +564,10 @@ fn n3_fifty_thousand_sequential_and_fifty_thousand_concurrent_sockets_release_ev
     assert_eq!(created, drops, "N3 created cells must all drop their T");
     assert_eq!(final_counts[3], 0);
     assert_eq!(measured.1[0] - measured.0[0], 100_000);
-    eprintln!("N3 after worker including warm-up: created={created} finalized={finalized} drops={drops} refs={}", final_counts[3]);
+    eprintln!(
+        "N3 after worker including warm-up: created={created} finalized={finalized} drops={drops} refs={}",
+        final_counts[3]
+    );
 }
 
 #[test]
@@ -547,8 +711,10 @@ fn n9_localhost_retry_and_pending_resolve_reopen_keep_identity_and_preconnect_wr
         ) as i64);
         socket::once(owner.get(), "data", p::boxed_addr(callback.get()));
         socket::end(owner.get(), message.get(), p::undefined(), p::undefined());
+        let header = cell.raw() as *const perry_runtime::native_handle::NativeHandleHeader;
+        // The answer of the old resolve can arrive after both closes.
         let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while CLOSES.with(Cell::get) < 2 {
+        while CLOSES.with(Cell::get) < 2 || unsafe { (*header).refs } != 0 {
             assert!(
                 std::time::Instant::now() < limit,
                 "N9 DNS retry or close stalled"
@@ -564,7 +730,6 @@ fn n9_localhost_retry_and_pending_resolve_reopen_keep_identity_and_preconnect_wr
             "N9 the stale address must never get a connection"
         );
         assert_eq!(socket::link(owner.get()), cell);
-        let header = cell.raw() as *const perry_runtime::native_handle::NativeHandleHeader;
         assert_eq!(
             unsafe { (*header).refs },
             0,
@@ -680,28 +845,139 @@ fn retained_cork_capacity_is_reported_and_explicit_close_releases_it() {
     .unwrap();
 }
 
+fn assert_current_resource(resource: f64) {
+    let scope = TransientRootScope::enter();
+    let expected = scope.root_nanbox(resource);
+    assert_eq!(
+        perry_runtime::async_hooks::js_async_hooks_execution_async_resource().to_bits(),
+        expected.get().to_bits()
+    );
+    // The provider token names its GC state; JavaScript exposes a separate serial.
+    let expected_id =
+        perry_runtime::async_hooks::js_async_resource_async_id(p::raw_owner(expected.get()));
+    assert_eq!(
+        perry_runtime::async_hooks::js_async_hooks_execution_async_id(),
+        expected_id
+    );
+}
+
 unsafe extern "C" fn saw_close_in_resource(
     closure: *const RawClosureHeader,
     _: JsThis,
     _: f64,
 ) -> f64 {
-    unsafe {
-        let scope = TransientRootScope::enter();
-        let expected = scope.root_nanbox(perry_ffi::closure_capture_f64(closure, 0));
-        assert_eq!(
-            perry_runtime::async_hooks::js_async_hooks_execution_async_resource().to_bits(),
-            expected.get().to_bits()
-        );
-        // The provider token names its GC state; JavaScript exposes a separate serial.
-        let expected_id =
-            perry_runtime::async_hooks::js_async_resource_async_id(p::raw_owner(expected.get()));
-        assert_eq!(
-            perry_runtime::async_hooks::js_async_hooks_execution_async_id(),
-            expected_id
-        );
-        CLOSES.with(|closes| closes.set(closes.get() + 1));
+    assert_current_resource(unsafe { perry_ffi::closure_capture_f64(closure, 0) });
+    CLOSES.with(|closes| closes.set(closes.get() + 1));
+    p::undefined()
+}
+
+#[cfg(unix)]
+#[test]
+fn async_write_completion_uses_the_socket_resource_once_and_restores_the_caller() {
+    use perry_runtime::async_hooks::js_async_hooks_execution_async_id;
+    use std::os::fd::IntoRawFd;
+
+    unsafe extern "C" fn completed(closure: *const RawClosureHeader, _: JsThis, error: f64) -> f64 {
+        assert!(perry_ffi::JsValue::from_bits(error.to_bits()).is_null());
+        unsafe {
+            let calls = perry_ffi::closure_capture_f64(closure, 1);
+            perry_ffi::set_closure_capture_f64(closure.cast_mut(), 1, calls + 1.0);
+            assert_current_resource(perry_ffi::closure_capture_f64(closure, 0));
+        }
         p::undefined()
     }
+
+    let _serial = crate::test_serial();
+    std::thread::spawn(|| {
+        perry_runtime::feature_hooks::js_runtime_install_async_hooks();
+        let agent = perry_runtime::agent::enter_worker_agent();
+        let scope = TransientRootScope::enter();
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let owner = scope.root_nanbox(socket::adopt_pipe(
+            p::undefined(),
+            stream.into_raw_fd() as f64,
+        ));
+        let resource = scope.root_nanbox(super::payload_provider::resource(owner.get()));
+        assert!(super::payload_provider::id(resource.get()) > 0);
+        let callback = scope.root_addr(perry_ffi::alloc_closure(
+            perry_ffi::js_function_info!(completed, 1; with_flags(perry_ffi::FN_BUILTIN)),
+            2,
+        ) as i64);
+        let cb = || callback.get() as *mut RawClosureHeader;
+        unsafe {
+            perry_ffi::set_closure_capture_f64(cb(), 0, resource.get());
+            perry_ffi::set_closure_capture_f64(cb(), 1, 0.0);
+        }
+        let caller = js_async_hooks_execution_async_id();
+        let user = socket::write_callback(owner.get(), p::boxed_addr(callback.get()));
+        assert_ne!(user, 0);
+        // Inject a deferred acknowledgement instead of relying on kernel buffer pressure.
+        io::wrote(owner.get(), user, 1, 0, false);
+        assert_eq!(js_async_hooks_execution_async_id(), caller);
+        assert_eq!(unsafe { perry_ffi::closure_capture_f64(cb(), 1) }, 1.0);
+        socket::destroy(owner.get(), p::undefined());
+        perry_runtime::promise::js_promise_run_microtasks();
+        assert_eq!(unsafe { perry_ffi::closure_capture_f64(cb(), 1) }, 1.0);
+        perry_runtime::agent::retire_agent(agent);
+    })
+    .join()
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_writes_share_the_resource_of_the_first_until_the_last_completes() {
+    use super::payload_provider as provider;
+    use std::os::fd::IntoRawFd;
+
+    unsafe extern "C" fn completed(closure: *const RawClosureHeader, _: JsThis, _: f64) -> f64 {
+        unsafe {
+            assert_current_resource(perry_ffi::closure_capture_f64(closure, 0));
+            let calls = perry_ffi::closure_capture_f64(closure, 1);
+            perry_ffi::set_closure_capture_f64(closure.cast_mut(), 1, calls + 1.0);
+        }
+        p::undefined()
+    }
+
+    let _serial = crate::test_serial();
+    std::thread::spawn(|| {
+        perry_runtime::feature_hooks::js_runtime_install_async_hooks();
+        let agent = perry_runtime::agent::enter_worker_agent();
+        let scope = TransientRootScope::enter();
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let owner = scope.root_nanbox(socket::adopt_pipe(
+            p::undefined(),
+            stream.into_raw_fd() as f64,
+        ));
+        let callback = scope.root_addr(perry_ffi::alloc_closure(
+            perry_ffi::js_function_info!(completed, 1; with_flags(perry_ffi::FN_BUILTIN)),
+            2,
+        ) as i64);
+        let cb = || callback.get() as *mut RawClosureHeader;
+        unsafe { perry_ffi::set_closure_capture_f64(cb(), 1, 0.0) };
+        for _ in 0..2 {
+            let write = || {
+                let user = socket::write_callback(owner.get(), p::boxed_addr(callback.get()));
+                provider::wrote_in_part(owner.get());
+                user
+            };
+            let (first, second) = (write(), write());
+            let resource = scope.root_nanbox(provider::write_resource(owner.get()));
+            let id = provider::id(resource.get());
+            assert_ne!(id, provider::id(provider::resource(owner.get())));
+            unsafe { perry_ffi::set_closure_capture_f64(cb(), 0, resource.get()) };
+            io::wrote(owner.get(), first, 1, 1, false);
+            assert!(perry_runtime::async_hooks::resource_tracked_for_test(id));
+            io::wrote(owner.get(), second, 1, 0, false);
+            assert!(!perry_runtime::async_hooks::resource_tracked_for_test(id));
+        }
+        assert_eq!(unsafe { perry_ffi::closure_capture_f64(cb(), 1) }, 4.0);
+        socket::destroy(owner.get(), p::undefined());
+        perry_runtime::promise::js_promise_run_microtasks();
+        perry_runtime::agent::retire_agent(agent);
+    })
+    .join()
+    .unwrap();
 }
 
 #[test]
@@ -879,8 +1155,86 @@ fn relisten_keeps_children_of_both_listener_incarnations_in_the_ownership_graph(
             destroyed += 1;
         });
         assert_eq!(destroyed, 2);
+        assert_eq!(server::get(owner.get(), "_connections"), 0.0);
+        crate::native_transport::for_each_server_child(owner.get(), |_| {
+            panic!("destroyed child still in the listener group before native close")
+        });
         server::close(owner.get(), p::undefined());
         drop(peers);
+        perry_runtime::agent::retire_agent(agent);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn a_closing_child_leaves_the_listener_group_array_in_place_and_in_order() {
+    let _serial = crate::test_serial();
+    std::thread::spawn(|| {
+        let agent = perry_runtime::agent::enter_worker_agent();
+        assert!(io::enabled());
+        let scope = TransientRootScope::enter();
+        let owner = scope.root_nanbox(server::new_server(
+            io::ROUTE,
+            p::undefined(),
+            p::undefined(),
+        ));
+        let cell = server::link(owner.get());
+        let host = scope.root_nanbox(events::string("127.0.0.1"));
+        server::listen(owner.get(), &[0.0, host.get()]);
+        let port = unsafe {
+            perry_ffi::turnloop_net::link_local_address(&mut *p::server_core(cell).unwrap(), cell)
+                .unwrap()
+                .port
+        };
+        let live = || {
+            let mut children = Vec::new();
+            crate::native_transport::for_each_server_child(owner.get(), |child| {
+                children.push(child.value())
+            });
+            // Rooted here: a root made inside the visitor dies with its scope.
+            children
+                .into_iter()
+                .map(|child| scope.root_nanbox(child))
+                .collect::<Vec<_>>()
+        };
+        let _peers: Vec<_> = (0..5)
+            .map(|_| std::net::TcpStream::connect(("127.0.0.1", port)).unwrap())
+            .collect();
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while live().len() < 5 {
+            assert!(std::time::Instant::now() < limit, "accept stalled");
+            perry_runtime::event_pump::js_loop_turn_bounded(2);
+            perry_runtime::promise::js_promise_run_microtasks();
+        }
+        let children = live();
+        let array = || {
+            let state = server::state(owner.get());
+            p::own_get(p::own_get(state, "activeGroup"), "children").to_bits()
+        };
+        let before = array();
+        let mut expected = vec![0usize, 1, 2, 3, 4];
+        // Middle, first, last, then one that already left.
+        for closing in [2usize, 0, 4, 2] {
+            socket::destroy(children[closing].get(), p::undefined());
+            expected.retain(|&index| index != closing);
+            assert_eq!(array(), before, "a close must not replace the array");
+            let left: Vec<_> = live().iter().map(|child| child.get().to_bits()).collect();
+            let want: Vec<_> = expected
+                .iter()
+                .map(|&index| children[index].get().to_bits())
+                .collect();
+            assert_eq!(left, want);
+            assert_eq!(
+                server::get(owner.get(), "_connections"),
+                expected.len() as f64
+            );
+        }
+        for index in expected {
+            socket::destroy(children[index].get(), p::undefined());
+        }
+        assert!(live().is_empty());
+        server::close(owner.get(), p::undefined());
         perry_runtime::agent::retire_agent(agent);
     })
     .join()

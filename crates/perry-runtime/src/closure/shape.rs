@@ -451,10 +451,9 @@ pub(crate) unsafe fn closure_become_dictionary(closure: *mut ClosureHeader) {
 /// it keeps fast paths conservative for accessors, symbol keys, recorded
 /// prototypes and delete markers. Property attributes remain in the bag.
 ///
-/// Keyed Function records are pinned (`RECORD_FLAG_EXTERNAL_CARRIER`): a
-/// closure is not a shape carrier the collector notes, so its record must not
-/// be pruned while the closure lives. They are canonical per facts, so the
-/// set is bounded by the program's distinct function key lists.
+/// A function carries its record as an object does
+/// (`shapes::closure_shape_record`): the record, its keys and its [[Prototype]]
+/// live as long as a live function names them, and no longer.
 pub(crate) fn refresh_closure_shape(ptr: usize) {
     unsafe {
         let closure = ptr as *mut ClosureHeader;
@@ -592,7 +591,7 @@ unsafe fn refresh_closure_shape_as(ptr: usize, link: Option<u64>) {
     let base_kind = || shapes::shape_object_kind_for_word(base).unwrap();
     let mint =
         |keys: crate::object::ObjectKeys, logical: u32, live: u32, facts: shapes::ReceiverFacts| {
-            let id = shapes::publish_shape_result(shapes::shape_descriptor_ensure_with_generation(
+            shapes::publish_shape_result(shapes::shape_descriptor_ensure_with_generation(
                 keys,
                 logical,
                 live,
@@ -600,9 +599,7 @@ unsafe fn refresh_closure_shape_as(ptr: usize, link: Option<u64>) {
                 base_kind(),
                 proto_id,
                 facts,
-            ));
-            shapes::note_external_carrier_of_word(id.0);
-            id
+            ))
         };
     // No own key beyond the intrinsic ones: the base shape on the base
     // identity, else the keyless shape naming the link.
@@ -668,7 +665,34 @@ unsafe fn refresh_closure_shape_as(ptr: usize, link: Option<u64>) {
     };
     // GC_STORE_AUDIT(POINTER_FREE): a ShapeId, never a heap reference.
     (*closure).shape_id = next;
-    shapes::log_stamped_shape_keys(next.0);
+    shapes::note_closure_stamped(closure);
+}
+
+crate::perry_thread_local! {
+    /// The shape of the last function that got its bag of the once wrapper
+    /// layout, and the shape it had before.
+    static ONCE_WRAPPER_SHAPE: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// [`refresh_closure_shape`] of a fresh function whose bag was born on
+/// `STREAM_ONCE_WRAPPER`: every such function of one body kind has one shape.
+/// [`ONCE_WRAPPER_SHAPE`] holds its shape for the agent's life, one per body kind.
+///
+/// # Safety
+/// `ptr` is a live closure without own state, its bag on that layout.
+pub(crate) unsafe fn stamp_once_wrapper_shape(ptr: usize) {
+    let closure = ptr as *mut ClosureHeader;
+    let before = (*closure).shape_id;
+    let (from, to) = ONCE_WRAPPER_SHAPE.with(std::cell::Cell::get);
+    if before.0 == from && from != 0 {
+        // GC_STORE_AUDIT(POINTER_FREE): a ShapeId, never a heap reference.
+        (*closure).shape_id = LayoutWord(to);
+        shapes::note_closure_stamped(closure);
+        return;
+    }
+    refresh_closure_shape_as(ptr, None);
+    shapes::note_external_carrier_of_word((*closure).shape_id.0);
+    ONCE_WRAPPER_SHAPE.with(|shape| shape.set((before.0, (*closure).shape_id.0)));
 }
 
 /// Does function `closure` inherit `key` from `Function.prototype`? True for
@@ -771,7 +795,7 @@ unsafe fn keyed_lacking_kind(closure: *const ClosureHeader, key: &[u8]) -> Optio
 #[cold]
 #[inline(never)]
 unsafe fn keyed_lacks_by_store(closure: *const ClosureHeader, id: LayoutWord, key: &[u8]) -> bool {
-    use crate::object::runtime_layouts::{atom_hash, BP_ATOM_APPLY, BP_ATOM_BIND, BP_ATOM_CALL};
+    use crate::object::runtime_layouts::{BP_ATOM_APPLY, BP_ATOM_BIND, BP_ATOM_CALL, atom_hash};
     const BIND: u64 = atom_hash(b"bind");
     const CALL: u64 = atom_hash(b"call");
     const APPLY: u64 = atom_hash(b"apply");
@@ -853,7 +877,7 @@ pub(crate) unsafe fn closure_own_prototype_by_shape(
     {
         return None;
     }
-    use crate::object::runtime_layouts::{atom_hash, BP_ATOM_PROTOTYPE};
+    use crate::object::runtime_layouts::{BP_ATOM_PROTOTYPE, atom_hash};
     const PROTOTYPE: u64 = atom_hash(b"prototype");
     match crate::object::layout_probe::closure_bag_own(
         closure,

@@ -18,6 +18,7 @@
 //! typed_abi `typed_f64`/`typed_i32`) is dropped for typed functions only;
 //! the budget slot they free is not refilled (T3).
 
+use crate::codegen::param_registers::{boxed_params, param_register};
 use std::collections::HashSet;
 
 use perry_hir::{CompareOp, Expr, Function, Stmt};
@@ -30,7 +31,7 @@ use crate::collectors::SpecParamRep;
 use crate::expr::FnCtx;
 use crate::module::LlModule;
 use crate::nanbox::double_literal;
-use crate::types::{LlvmType, DOUBLE, I1, I32, I64};
+use crate::types::{DOUBLE, I1, I32, I64, LlvmType};
 use crate::verify_facts::Fact;
 
 thread_local! {
@@ -265,7 +266,7 @@ fn typed_plan_or(
         None if sig.ret.encoding() == FactsEnc::Boxed
             && sig.params.iter().all(|r| r.encoding() == FactsEnc::Boxed) =>
         {
-            return Err("every slot is Boxed")
+            return Err("every slot is Boxed");
         }
         None => (sig.clone(), None),
     };
@@ -412,7 +413,7 @@ pub(crate) fn select_closures(hir: &perry_hir::Module, cm: &mut CrossModuleCtx) 
             || (!*is_arrow
                 && !*captures_new_target
                 && perry_hir::analysis::body_reads_new_target(body))
-            || super::arguments::reads_only_argument_count(params, body)
+            || super::arguments::argument_slot(params, body).is_some()
             || cm.async_step_closures.contains(&id)
             || cm.local_generator_funcs.contains(&id)
             || cm.region_closures.contains(&id)
@@ -535,10 +536,7 @@ pub(crate) fn signed_index_params() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         crate::expr::index_key::unsigned_bound()
-            && !matches!(
-                std::env::var("PERRY_SIG_SIGNED_INDEX").as_deref(),
-                Ok("0") | Ok("off") | Ok("false")
-            )
+            && perry_hir::fact_flags::switch_on("PERRY_SIG_SIGNED_INDEX")
     })
 }
 
@@ -555,11 +553,7 @@ pub(crate) fn signed_index_params() -> bool {
 pub(crate) fn number_index_params() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        signed_index_params()
-            && !matches!(
-                std::env::var("PERRY_SIG_NUMBER_INDEX").as_deref(),
-                Ok("0") | Ok("off") | Ok("false")
-            )
+        signed_index_params() && perry_hir::fact_flags::switch_on("PERRY_SIG_NUMBER_INDEX")
     })
 }
 
@@ -756,7 +750,20 @@ pub(crate) fn select_methods(
                 Some("index-clone")
             } else if cm.pshape_methods.contains_key(&key) && proven_this.is_none() {
                 Some("proven-this")
-            } else if cm.pshape_arg_methods.contains_key(&key) {
+            } else if cm.pshape_arg_methods.get(&key).is_some_and(|plan| {
+                // The facts can prove for every call what the clone's guard
+                // tests at each: the body then reads those fields directly.
+                !plan.args.iter().all(|a| {
+                    let Some(cid) = class_ids.get(&a.fact.class_name) else {
+                        return false;
+                    };
+                    facts.classes.get(cid).is_some_and(|c| c.fixed_layout)
+                        && facts
+                            .locals
+                            .get(&a.param_id)
+                            .is_some_and(|r| !r.checked && r.class_ids == [*cid])
+                })
+            }) {
                 Some("proven-argument")
             } else {
                 None
@@ -953,6 +960,17 @@ pub(crate) fn emit_default_select(blk: &mut LlBlock, arg: &str, literal: f64) ->
     blk.select(I1, &undefined, DOUBLE, &double_literal(literal), arg)
 }
 
+/// Per parameter, the interval of an [`super::int_arg`] slot.
+fn int_arg_ranges(plan: &SpecFnPlan) -> Vec<Option<(i64, i64)>> {
+    plan.reps
+        .iter()
+        .map(|rep| match rep {
+            SpecParamRep::IntOrUndefined { lo, hi } => Some((*lo, *hi)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A typed call site (§2): `typed_calls` names this call's offset, its
 /// callee `fid` is typed, and this body may use the facts. Each argument
 /// takes its signature representation (an omitted literal default is the
@@ -981,6 +999,7 @@ pub(crate) fn try_emit_typed_call(
     }
     crate::verify_facts::consumed(Fact::Signature, || serde_json::json!({ "call": offset }));
     crate::facts_consumed::used();
+    let int_args = int_arg_ranges(plan);
     let mut raw: Vec<(LlvmType, String)> = Vec::with_capacity(sig.params.len());
     for (i, rep) in sig.params.iter().enumerate() {
         let value = match (defaults[i], args.get(i)) {
@@ -996,6 +1015,12 @@ pub(crate) fn try_emit_typed_call(
             &format!("signature argument {i} @{offset}"),
             sig.zero_ok(i),
         );
+        if let Some(range) = int_args[i] {
+            let what = format!("integer argument {i} @{offset}");
+            super::int_arg::witness(ctx, range, &value, &what);
+            raw.push((I64, super::int_arg::encode(ctx.block(), &value)));
+            continue;
+        }
         raw.push(match rep.encoding() {
             FactsEnc::I32 => (I32, ctx.block().fptosi(DOUBLE, &value, I32)),
             FactsEnc::F64 | FactsEnc::Boxed => (DOUBLE, value),
@@ -1054,12 +1079,24 @@ pub(crate) fn try_lower_typed_method_call(
     else {
         return Ok(None);
     };
-    if !matches!(
-        crate::expr::wpfacts_access::proven_receiver_classes(ctx, object),
-        Some((_, false))
-    ) {
-        return Ok(None);
-    }
+    // `recv.#m(..)`: with the brand proven, the call's object is `recv`.
+    let object = match object.as_ref() {
+        Expr::PrivateGuard {
+            kind: 1,
+            op: 0,
+            class_id,
+            object: receiver,
+            ..
+        } if crate::expr::private_facts::brand_holds(ctx, receiver, *class_id) => receiver,
+        _ if matches!(
+            crate::expr::wpfacts_access::proven_receiver_classes(ctx, object),
+            Some((_, false))
+        ) =>
+        {
+            object
+        }
+        _ => return Ok(None),
+    };
     let sig = tm.plan.signature.clone().expect("a typed plan");
     let defaults = tm.plan.sig_defaults.clone();
     crate::verify_facts::consumed(Fact::Signature, || serde_json::json!({ "call": offset }));
@@ -1119,6 +1156,11 @@ pub(crate) fn try_lower_typed_method_call(
     let value = ctx
         .block()
         .call(sig_llvm_ty(sig.ret), &sig_name, &call_args);
+    if sig.ret != FactsRep::I32 {
+        crate::lower_call::method_override::publish_constructive_method_truthy(
+            ctx, &public, &value,
+        );
+    }
     roots.release(ctx);
     Ok(Some(if sig.ret == FactsRep::I32 {
         ctx.block().sitofp(I32, &value, DOUBLE)
@@ -1188,7 +1230,7 @@ pub(crate) fn emit_boxed_method_entry(
         // A function, not an alias: a module split into codegen units may
         // place an alias apart from its definition.
         let mut params: Vec<(LlvmType, String)> = vec![(DOUBLE, "%this_arg".to_string())];
-        params.extend(m.params.iter().map(|p| (DOUBLE, format!("%arg{}", p.id))));
+        params.extend(boxed_params(m.params.len()));
         let name = crate::collectors::pshape_method_name(public_name);
         let wf = llmod.define_function(&name, DOUBLE, params.clone());
         let blk = wf.create_block("entry");
@@ -1212,7 +1254,7 @@ fn emit_entry(
     if receiver.is_some() {
         params.push((DOUBLE, "%this_arg".to_string()));
     }
-    params.extend(f.params.iter().map(|p| (DOUBLE, format!("%arg{}", p.id))));
+    params.extend(boxed_params(f.params.len()));
     let sig_name = super::spec_entry_name(public_name, plan);
     let check = crate::verify_facts::enabled();
     // VR-3b (`record_sig`): the lanes of a record slot have the
@@ -1231,12 +1273,17 @@ fn emit_entry(
             }
         }
     }
+    let int_args = int_arg_ranges(plan);
     let sites: Vec<Option<crate::verify_facts::SiteArg>> = sig
         .params
         .iter()
         .enumerate()
         .map(|(i, rep)| {
-            (check && !dead && !record_lane[i] && rep.encoding() != FactsEnc::Boxed).then(|| {
+            (check
+                && !dead
+                && !record_lane[i]
+                && (rep.encoding() != FactsEnc::Boxed || int_args[i].is_some()))
+            .then(|| {
                 // A claim names the emission allocated next: record it right
                 // before its site.
                 crate::verify_facts::covered(
@@ -1340,8 +1387,8 @@ fn emit_entry(
         mb.unreachable();
         cur = next;
     }
-    for (param, p) in f.params.iter().enumerate() {
-        let arg = format!("%arg{}", p.id);
+    for param in 0..f.params.len() {
+        let arg = param_register(param);
         // The parameter's first lane in the signature.
         let i = record.map_or(param, |r| r.lane_index(param));
         if let Some(super::record_sig::Slot::Lanes { present, numeric }) =
@@ -1365,12 +1412,15 @@ fn emit_entry(
             Some(literal) => emit_default_select(blk, &arg, literal),
             None => arg,
         };
-        if rep.encoding() == FactsEnc::Boxed {
+        if rep.encoding() == FactsEnc::Boxed && int_args[i].is_none() {
             raw.push((DOUBLE, value));
             continue;
         }
         if let Some(site) = &sites[i] {
-            let ok = emit_rep_test(blk, rep, sig.ranges[i], &value, sig.zero_ok(i)).unwrap();
+            let ok = match int_args[i] {
+                Some((lo, hi)) => super::int_arg::emit_test(blk, lo, hi, &value),
+                None => emit_rep_test(blk, rep, sig.ranges[i], &value, sig.zero_ok(i)).unwrap(),
+            };
             blk.call_void("perry_verify_facts_tick", &[]);
             let miss = wf.blocks().len();
             let miss_l = wf.create_block("signature.entry_miss").label.clone();
@@ -1388,6 +1438,10 @@ fn emit_entry(
             cur = next;
         }
         let blk = wf.block_mut(cur).unwrap();
+        if int_args[i].is_some() {
+            raw.push((I64, super::int_arg::encode(blk, &value)));
+            continue;
+        }
         raw.push(match rep {
             FactsRep::I32 => (I32, blk.fptosi(DOUBLE, &value, I32)),
             _ => (DOUBLE, value),

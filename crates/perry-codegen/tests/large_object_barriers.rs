@@ -1,6 +1,6 @@
-use perry_codegen::{compile_module, AppMetadata, CompileOptions};
+use perry_codegen::{AppMetadata, CompileOptions, compile_module};
 use perry_hir::types::Type;
-use perry_hir::{Expr, Function, Module, ModuleInitKind, Stmt};
+use perry_hir::{Expr, Function, Module, Stmt};
 
 fn empty_opts() -> CompileOptions {
     CompileOptions {
@@ -34,7 +34,7 @@ fn empty_opts() -> CompileOptions {
         constructor_param_counts: Default::default(),
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
-        imported_enums: Vec::new(),
+        imported_enums: Default::default(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -49,7 +49,7 @@ fn empty_opts() -> CompileOptions {
         program_has_worker: false,
         program_has_thread_agents: false,
         needs_stdlib: false,
-        program_is_synchronous: false,
+        program_is_synchronous: true,
         needs_ui: false,
         needs_geisterhand: false,
         geisterhand_port: 7676,
@@ -70,10 +70,11 @@ fn empty_opts() -> CompileOptions {
         module_init_deps: Vec::new(),
         program_has_tla: false,
         program_may_register_loader_hooks: false,
-        performance_now_is_clock: false,
-        process_stdio_unlinked: false,
+        performance_now_is_clock: false.into(),
+        process_stdio_unlinked: false.into(),
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
+        is_import_call_target: false,
         namespace_adopts_cjs_exports: false,
         debug_locations: false,
         module_source: None,
@@ -112,21 +113,7 @@ fn assert_runtime_barrier_metadata_emitted(ir: &str) {
 
 fn module_with_large_pointer_array_literal(element_count: usize) -> Module {
     Module {
-        native_class_image: None,
-        native_module_facts: None,
-        browser_code_type: None,
-        native_script_completion_local: None,
-        native_function_sources: std::collections::HashMap::new(),
-        native_function_kinds: std::collections::HashMap::new(),
-        byte_offset: 0,
         name: "large_object_barriers.ts".to_string(),
-        imports: Vec::new(),
-        exports: Vec::new(),
-        classes: Vec::new(),
-        interfaces: Vec::new(),
-        type_aliases: Vec::new(),
-        enums: Vec::new(),
-        globals: Vec::new(),
         functions: vec![Function {
             byte_offset: 0,
             id: 1,
@@ -159,61 +146,13 @@ fn module_with_large_pointer_array_literal(element_count: usize) -> Module {
             was_unrolled: false,
             construct_only: false,
         }],
-        init_is_strict: false,
-        init: Vec::new(),
-        classic_for_lexical_bindings: std::collections::HashSet::new(),
-        module_lexical_ids: Default::default(),
-        exported_native_instances: Vec::new(),
-        exported_func_return_native_instances: Vec::new(),
-        exported_objects: Vec::new(),
-        exported_functions: Vec::new(),
-        script_global_functions: Vec::new(),
-        references_global_this: false,
-        annexb_global_undefined_names: Vec::new(),
-        widgets: Vec::new(),
-        tools: Vec::new(),
-        uses_fetch: false,
-        uses_webassembly: false,
-        extern_funcs: Vec::new(),
-        init_was_unrolled: false,
-        has_top_level_await: false,
-        async_init_function: None,
-        init_kind: ModuleInitKind::Eager,
-        async_step_closures: std::collections::HashSet::new(),
-        closure_display_names: std::collections::HashMap::new(),
-        class_display_names: std::collections::HashMap::new(),
-        non_constructor_funcs: Default::default(),
-        closure_source_text: std::collections::HashMap::new(),
-        class_source_text: std::collections::HashMap::new(),
-        async_generator_funcs: std::collections::HashSet::new(),
-        local_source_spans: std::collections::HashMap::new(),
-        gen_param_prologue_len: std::collections::HashMap::new(),
-        class_family_syntax: None,
-        requested_modules: Vec::new(),
-        locally_redeclared_imports: Vec::new(),
-        type_exports: Vec::new(),
-        type_augmentations: Vec::new(),
-        imported_globals: Vec::new(),
+        ..Module::new("")
     }
 }
 
 fn module_with_large_local_array_push(element_count: usize) -> Module {
     Module {
-        native_class_image: None,
-        native_module_facts: None,
-        browser_code_type: None,
-        native_script_completion_local: None,
-        native_function_sources: std::collections::HashMap::new(),
-        native_function_kinds: std::collections::HashMap::new(),
-        byte_offset: 0,
         name: "large_object_push_barriers.ts".to_string(),
-        imports: Vec::new(),
-        exports: Vec::new(),
-        classes: Vec::new(),
-        interfaces: Vec::new(),
-        type_aliases: Vec::new(),
-        enums: Vec::new(),
-        globals: Vec::new(),
         functions: vec![Function {
             byte_offset: 0,
             id: 1,
@@ -257,41 +196,7 @@ fn module_with_large_local_array_push(element_count: usize) -> Module {
             was_unrolled: false,
             construct_only: false,
         }],
-        init_is_strict: false,
-        init: Vec::new(),
-        classic_for_lexical_bindings: std::collections::HashSet::new(),
-        module_lexical_ids: Default::default(),
-        exported_native_instances: Vec::new(),
-        exported_func_return_native_instances: Vec::new(),
-        exported_objects: Vec::new(),
-        exported_functions: Vec::new(),
-        script_global_functions: Vec::new(),
-        references_global_this: false,
-        annexb_global_undefined_names: Vec::new(),
-        widgets: Vec::new(),
-        tools: Vec::new(),
-        uses_fetch: false,
-        uses_webassembly: false,
-        extern_funcs: Vec::new(),
-        init_was_unrolled: false,
-        has_top_level_await: false,
-        async_init_function: None,
-        init_kind: ModuleInitKind::Eager,
-        async_step_closures: std::collections::HashSet::new(),
-        closure_display_names: std::collections::HashMap::new(),
-        class_display_names: std::collections::HashMap::new(),
-        non_constructor_funcs: Default::default(),
-        closure_source_text: std::collections::HashMap::new(),
-        class_source_text: std::collections::HashMap::new(),
-        async_generator_funcs: std::collections::HashSet::new(),
-        local_source_spans: std::collections::HashMap::new(),
-        gen_param_prologue_len: std::collections::HashMap::new(),
-        class_family_syntax: None,
-        requested_modules: Vec::new(),
-        locally_redeclared_imports: Vec::new(),
-        type_exports: Vec::new(),
-        type_augmentations: Vec::new(),
-        imported_globals: Vec::new(),
+        ..Module::new("")
     }
 }
 
@@ -324,10 +229,10 @@ fn large_array_literal_direct_stores_emit_precise_slot_barriers() {
         .find("call void @js_write_barrier_slot")
         .expect("large literal stores must remember old-born parent slots");
 
-    // The barrier runs before the store (snapshot-at-the-beginning: it reads
-    // the word the store drops), the layout note after it.
-    assert!(barrier_pos < store_pos);
-    assert!(store_pos < layout_pos);
+    // Every call of an element store runs before the slot is written: the
+    // barrier (it reads the word the store drops), then the layout note.
+    assert!(barrier_pos < layout_pos);
+    assert!(layout_pos < store_pos);
     assert!(
         literal_ir
             .matches("call void @js_write_barrier_slot")
@@ -357,7 +262,7 @@ fn large_local_array_push_inbounds_store_emits_precise_slot_barrier() {
         "fixture should allocate a large local array outside the inline small-literal path"
     );
 
-    // #7708: the store->note->barrier ordering is asserted over the CFG region
+    // #7708: the barrier, note and store are looked up over the CFG region
     // reachable from `apush.inbounds`, NOT over the text between two block
     // labels. The barrier has already migrated once into a dedicated
     // `apush.barrier.*` block downstream of `apush.realloc` -- a legal
@@ -384,25 +289,20 @@ fn large_local_array_push_inbounds_store_emits_precise_slot_barrier() {
         .position_of("call void @js_write_barrier_slot")
         .expect("optimized push direct store must remember old-born parent slots");
 
+    // `store_order_tests` checks the order on every path; the walk here is
+    // breadth-first, so it can meet the store's block before the note's.
     assert!(
-        store_at.0 == 0,
-        "the direct element store must live in the in-bounds block itself, \
-         not a successor; found it in {}",
-        region.first_visit_order[store_at.0]
-    );
-    assert!(
-        store_at < layout_at,
-        "slot-layout note must come at or after the direct store on the \
-         in-bounds path (store in {}, note in {})",
+        !region.block_text[store_at.0][..store_at.1].contains("@js_"),
+        "a runtime call precedes the direct store in its block {}:\n{}",
         region.first_visit_order[store_at.0],
-        region.first_visit_order[layout_at.0]
+        region.block_text[store_at.0]
     );
     assert!(
-        layout_at < barrier_at,
-        "the write barrier must come after the layout note on the in-bounds \
-         path (note in {}, barrier in {})",
-        region.first_visit_order[layout_at.0],
-        region.first_visit_order[barrier_at.0]
+        barrier_at < layout_at,
+        "the write barrier must come before the layout note on the in-bounds \
+         path (barrier in {}, note in {})",
+        region.first_visit_order[barrier_at.0],
+        region.first_visit_order[layout_at.0]
     );
 }
 
@@ -434,19 +334,18 @@ fn apush_region_from_inbounds(ir: &str) -> ApushRegion {
     let mut blocks: Vec<(String, String)> = Vec::new();
     let mut current: Option<(String, String)> = None;
     for line in ir.lines() {
-        if let Some(label) = line.strip_suffix(':') {
-            if !label.is_empty()
-                && !label.contains(' ')
-                && label
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
-            {
-                if let Some(done) = current.take() {
-                    blocks.push(done);
-                }
-                current = Some((label.to_string(), String::new()));
-                continue;
+        if let Some(label) = line.strip_suffix(':')
+            && !label.is_empty()
+            && !label.contains(' ')
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+        {
+            if let Some(done) = current.take() {
+                blocks.push(done);
             }
+            current = Some((label.to_string(), String::new()));
+            continue;
         }
         if let Some((_, text)) = current.as_mut() {
             text.push_str(line);

@@ -30,24 +30,19 @@ impl Model {
                 let mut index = prim & prim::NUM != 0;
                 let mut names: Vec<Atom> = Vec::new();
                 let mut index_strs: Vec<i64> = Vec::new();
-                // Rule M3: a known prefix writes the names it admits
-                // (`prefix_key_shape`); one that may spell a Number key is
-                // any string.
-                let mut prefixed: Vec<(Atom, KeyShapeId)> = Vec::new();
-                let mut any_prefix = false;
-                if prim & prim::STR != 0 {
-                    // R-SUBSTR-SPAN: each member (listed).
-                    let strs = self.flat_strs(strs);
-                    for i in 0..self.str_atoms(strs).len() {
-                        let a = self.str_atoms(strs)[i];
-                        if self.atom_is_mark(a) {
-                            // Rule STORE-ENTRY: an entry writes the names it
-                            // may spell, as its read reads them.
-                            match self.entry_key_shape(a) {
-                                0 => any_prefix = true,
-                                s => prefixed.push((a, s)),
-                            }
-                        } else if super::strs::index_string(&self.atoms[a as usize]) {
+                // Rule STORE-ENTRY: the solver entries write the names they
+                // may spell, as their read reads them (`strs_keys`).
+                let mut shaped: Vec<Key> = Vec::new();
+                let mut any_entry = false;
+                if prim & prim::STR != 0 && strs >= STRS_SET0 {
+                    let entries = self.strs_keys(strs);
+                    any_entry = entries.any;
+                    for &key in &entries.keys {
+                        let Key::Named(a) = key else {
+                            shaped.push(key);
+                            continue;
+                        };
+                        if super::strs::index_string(&self.atoms[a as usize]) {
                             index = true;
                             index_strs.push(self.atoms[a as usize].parse::<i64>().unwrap_or(-1));
                         } else {
@@ -182,20 +177,20 @@ impl Model {
                 // `toString` / `valueOf` returns (`to_prim_ret`; an object
                 // result is no key: TypeError or the next method). It
                 // stores under that result's key (this rule on that node).
-                // ⊤, a marker or a token without the protocol's result keep
+                // ⊤, a token without the protocol's result keep
                 // the any-key store. For every receiver (R-INSPKEY): a
                 // String result never writes a symbol-keyed property such as
-                // the inspect hook. In a result node, ⊤ or a marker (no
+                // the inspect hook. In a result node, ⊤ (no
                 // primitive bits: `add_top_inner`) may be a Symbol and keeps
                 // the any-key store.
                 let ret_node = self.to_prim_ret_nodes.contains(&n);
                 let mut obj_key = false;
                 if ret_node {
-                    obj_key = toks.iter().any(|&t| t == TOP || self.is_marker(t));
+                    obj_key = toks.iter().any(|&t| t == TOP);
                 } else {
                     let r = self.reason("ToPropertyKey");
                     for &t in toks {
-                        let ret = match t != TOP && !self.is_marker(t) {
+                        let ret = match t != TOP {
                             true => {
                                 self.implicit(
                                     t,
@@ -241,8 +236,8 @@ impl Model {
                 // never one any-key store for their union. A delta that
                 // brings Symbol and String together then stores what two
                 // deltas bringing them one by one store (worklist order).
-                // Only an object key without a known ToPrimitive result (⊤,
-                // a marker) keeps the any-key store.
+                // an object key without a known ToPrimitive result keeps the
+                // any-key store.
                 let sym_part = shape == 0 && !obj_key && prim & prim::SYMBOL != 0;
                 let not_str = obj_key || (shape != 0 && prim & prim::SYMBOL != 0);
                 // ECMA-262 7.1.19: a BigInt key is ToString of one: decimal
@@ -250,7 +245,7 @@ impl Model {
                 // key's (`store_into`), whatever else the key holds.
                 let digits = prim & prim::BIGINT != 0;
                 let any =
-                    not_str || (prim & prim::STR != 0 && strs_unrestricted(strs)) || any_prefix;
+                    not_str || (prim & prim::STR != 0 && strs_unrestricted(strs)) || any_entry;
                 // An Any store under no shape or the any-String shape (this
                 // pop's or an earlier one's) is every name's.
                 if shape == 0
@@ -259,14 +254,14 @@ impl Model {
                         || self.index_store_done.contains(&(n, o, src, site, 2)))
                 {
                     names.clear();
-                    prefixed.clear();
+                    shaped.clear();
                 }
-                for (a, s) in prefixed {
-                    if self.str_store_done.insert((n, o, src, site, a)) {
+                for key in shaped {
+                    if self.str_store_done.insert((n, o, src, site, key)) {
                         self.cons(
                             o,
                             Cons::Store {
-                                key: Key::Any(s),
+                                key,
                                 src,
                                 site,
                                 region,
@@ -275,7 +270,7 @@ impl Model {
                     }
                 }
                 for a in names {
-                    if self.str_store_done.insert((n, o, src, site, a)) {
+                    if self.str_store_done.insert((n, o, src, site, Key::Named(a))) {
                         self.cons(
                             o,
                             Cons::Store {
@@ -301,7 +296,7 @@ impl Model {
                 };
                 if let Some(atoms) = sym_ids {
                     for a in atoms {
-                        if self.str_store_done.insert((n, o, src, site, a)) {
+                        if self.str_store_done.insert((n, o, src, site, Key::Named(a))) {
                             self.cons(
                                 o,
                                 Cons::Store {
@@ -313,44 +308,40 @@ impl Model {
                             );
                         }
                     }
-                } else if sym_part {
-                    if self.index_store_done.insert((n, o, src, site, 6)) {
-                        if self.prov.is_some()
-                            && crate::provenance::env("PERRY_FACTS_WHY_SYMREAD").is_some()
-                        {
-                            eprintln!(
-                                "WHY SYMSTORE n{n} [{}|{}] obj=t{o} src=n{src} syms={} work={}",
-                                self.labels.get(n as usize).copied().unwrap_or("?"),
-                                self.why_fn(n),
-                                self.nodes[n as usize].syms,
-                                self.work.get()
-                            );
-                        }
-                        let key = Key::Any(self.any_symbol_shape());
-                        self.cons(
-                            o,
-                            Cons::Store {
-                                key,
-                                src,
-                                site,
-                                region,
-                            },
+                } else if sym_part && self.index_store_done.insert((n, o, src, site, 6)) {
+                    if self.prov.is_some()
+                        && crate::provenance::env("PERRY_FACTS_WHY_SYMREAD").is_some()
+                    {
+                        eprintln!(
+                            "WHY SYMSTORE n{n} [{}|{}] obj=t{o} src=n{src} syms={} work={}",
+                            self.labels.get(n as usize).copied().unwrap_or("?"),
+                            self.why_fn(n),
+                            self.nodes[n as usize].syms,
+                            self.work.get()
                         );
                     }
+                    let key = Key::Any(self.any_symbol_shape());
+                    self.cons(
+                        o,
+                        Cons::Store {
+                            key,
+                            src,
+                            site,
+                            region,
+                        },
+                    );
                 }
-                if digits {
-                    if self.index_store_done.insert((n, o, src, site, 5)) {
-                        let key = self.digits_key();
-                        self.cons(
-                            o,
-                            Cons::Store {
-                                key,
-                                src,
-                                site,
-                                region,
-                            },
-                        );
-                    }
+                if digits && self.index_store_done.insert((n, o, src, site, 5)) {
+                    let key = self.digits_key();
+                    self.cons(
+                        o,
+                        Cons::Store {
+                            key,
+                            src,
+                            site,
+                            region,
+                        },
+                    );
                 }
                 if any && self.index_store_done.insert((n, o, src, site, kind)) {
                     // Diagnostic (off: one flag read): why a store keeps the any key.
@@ -363,8 +354,13 @@ impl Model {
                         let nd = &self.nodes[n as usize];
                         eprintln!(
                             "WHY_ANYKEY {f} site={site} key={n} prim={:#x} strs_top={} dropped={} toks={:?}",
-                            prim, strs_unrestricted(strs), nd.dropped(),
-                            toks.iter().take(4).map(|&t| self.tok_name(t)).collect::<Vec<_>>()
+                            prim,
+                            strs_unrestricted(strs),
+                            nd.dropped(),
+                            toks.iter()
+                                .take(4)
+                                .map(|&t| self.tok_name(t))
+                                .collect::<Vec<_>>()
                         );
                     }
                     self.cons(
@@ -379,7 +375,14 @@ impl Model {
                 }
             }
             Cons::AccessorKeyed { holder, f, setter } => {
-                for k in self.keyed_names(n, f, 2 + setter as u8) {
+                // Rule R-DEFKEY-REALM, ECMA-262 B.2.2.2 / B.2.2.3 step 3: a
+                // built-in receiver defines under ToPropertyKey(P) (7.1.19)
+                // as any other does. `PERRY_FACTS_SABOTAGE=defkey-realm`: off.
+                let n = match self.define_key_sabotage {
+                    8 => n,
+                    _ => self.converted_define_key(n, c).unwrap_or(n),
+                };
+                for k in self.keyed_names(n, KeyedRule::Accessor { holder, f, setter }) {
                     let key = k.unwrap_or_else(|| self.atom(crate::STAR_KEY));
                     self.cons(
                         f,

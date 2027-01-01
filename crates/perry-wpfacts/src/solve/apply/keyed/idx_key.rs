@@ -59,11 +59,7 @@ impl Model {
                 if index_needs_general_key(toks, prim) {
                     match self.key_entry_shapes(n) {
                         Some(entries) => {
-                            for (a, s) in entries {
-                                let key = match self.atom_is_mark(a) {
-                                    true => Key::Any(s),
-                                    false => Key::Named(a),
-                                };
+                            for &key in &entries.keys {
                                 self.with_b(|m| builtins::prim_load(m, recv, key, dst));
                             }
                         }
@@ -108,11 +104,20 @@ impl Model {
                         .insert((n, TOP, dst, crate::model::IDX_PRIM_NUM | recv))
                 {
                     // A String's index is one of its characters (10.4.3.5).
+                    // Rule R-STR-FINITE (i): where the receiver's node is
+                    // known (`str_at_keys`) `Cons::StrAt` gives them, and
+                    // the chain read of an index past them.
+                    let recv = match self.str_at_keys.contains(&(n, dst)) {
+                        true => recv & !prim::STR,
+                        false => recv,
+                    };
                     if recv & prim::STR != 0 {
                         self.add_prim(dst, prim::STR | prim::UNDEF);
                     }
-                    let num = self.atom(crate::model::NUM_KEY);
-                    self.with_b(|m| builtins::prim_load(m, recv, Key::Named(num), dst));
+                    if recv != 0 {
+                        let num = self.atom(crate::model::NUM_KEY);
+                        self.with_b(|m| builtins::prim_load(m, recv, Key::Named(num), dst));
+                    }
                 }
                 for (bit, keys) in [
                     (prim::BOOL, &["true", "false"][..]),
@@ -158,17 +163,16 @@ impl Model {
                 }
                 match named.then(|| self.key_entry_shapes(n)).flatten() {
                     Some(entries) => {
-                        for (a, s) in entries {
-                            if self.idx_atom_done.insert((n, obj, dst, a)) {
-                                let key = match self.atom_is_mark(a) {
-                                    true => Key::Any(s),
+                        for &entry in &entries.keys {
+                            if self.idx_atom_done.insert((n, obj, dst, entry)) {
+                                let key = match entry {
                                     // Rule NUM-CONST-KEY: on an array-like
                                     // receiver (an Array 10.4.2, arguments,
                                     // a typed array 10.4.5, a builtin with
                                     // internal entries) a constant that
                                     // spells a Number key reads as that
                                     // Number does: the element read.
-                                    false
+                                    Key::Named(a)
                                         if self.is_array_like(obj)
                                             && crate::solve::numeric_key(
                                                 &self.atoms[a as usize],
@@ -178,9 +182,25 @@ impl Model {
                                     }
                                     // An ordinary object's "1" is its named
                                     // property "1" (10.1.8.1 OrdinaryGet).
-                                    false => Key::Named(a),
+                                    _ => entry,
                                 };
                                 self.load_from(origin, obj, key, dst);
+                                // P-PROTOKEY: a reflective own name of a
+                                // builtin constructor (an entry that may
+                                // spell it) reads its `prototype`, which no
+                                // shape read of the function gives.
+                                if matches!(key, Key::Any(_))
+                                    && matches!(
+                                        self.toks[obj as usize],
+                                        TokKind::Builtin(_) | TokKind::BuiltinFn(_)
+                                    )
+                                    && self.key_may_name_str(key, "prototype")
+                                {
+                                    let a = self.atom("prototype");
+                                    if self.idx_atom_done.insert((n, obj, dst, Key::Named(a))) {
+                                        self.load_from(origin, obj, Key::Named(a), dst);
+                                    }
+                                }
                             }
                         }
                     }
@@ -192,7 +212,7 @@ impl Model {
                         if let Some(atoms) = sym_ids {
                             // Rule SYM-ID: each known Symbol's named read.
                             for a in atoms {
-                                if self.idx_atom_done.insert((n, obj, dst, a)) {
+                                if self.idx_atom_done.insert((n, obj, dst, Key::Named(a))) {
                                     self.load_from(origin, obj, Key::Named(a), dst);
                                 }
                             }
@@ -237,7 +257,7 @@ impl Model {
                             && self.strs_can_spell(self.nodes[n as usize].strs, "prototype")
                         {
                             let a = self.atom("prototype");
-                            if self.idx_atom_done.insert((n, obj, dst, a)) {
+                            if self.idx_atom_done.insert((n, obj, dst, Key::Named(a))) {
                                 self.load_from(origin, obj, Key::Named(a), dst);
                             }
                         }
@@ -245,21 +265,15 @@ impl Model {
                 }
                 // ToPropertyKey of a Number or BigInt is a numeric string: the
                 // own fields a number key may name (DECISIONS 217); the chain
-                // is `plain_key`'s. A marker has no own fields (`Model::field`:
-                // its fields are its reach markers): what a number key reads
-                // from it is its `[]` path step, which `IdxLoad` edged in
-                // under the path's loop collapse (DECISIONS 158). An own-field
-                // node of a marker stands outside that collapse: in
-                // `x = x.next[0]` per unit it made a marker per iteration
-                // (CHB11: 27k markers and 25 GB on tssrc).
+                // is the one selected by plain_key.
                 // HOSTINDEX: a legacy platform object's indexed (and named)
                 // properties under a Number key (WebIDL §3.9.1), beside the
                 // element read below.
-                if !self.is_marker(obj) && index_has_numeric_key(prim) {
+                if index_has_numeric_key(prim) {
                     let i = self.num_literal_index(n);
                     crate::host::legacy::load_number(self, obj, i, dst);
                 }
-                let exact = match !self.is_marker(obj) && index_has_numeric_key(prim) {
+                let exact = match index_has_numeric_key(prim) {
                     true => self.exact_index_slot(n, obj),
                     false => None,
                 };
@@ -274,8 +288,7 @@ impl Model {
                         self.builtin_field_use(obj, key, ChainAct::Load(dst, self.thrown));
                         self.edge(slot, dst);
                     }
-                } else if !self.is_marker(obj)
-                    && index_has_numeric_key(prim)
+                } else if index_has_numeric_key(prim)
                     && self
                         .idx_done
                         .insert((n, obj, dst, crate::model::IDX_NUM_OWN))
@@ -363,12 +376,11 @@ impl Model {
                         self.method_on(t, Key::Named(a), call);
                     }
                     for t in rest {
-                        if t == TOP || (self.is_marker(t) && !self.virt_protos.contains_key(&t)) {
+                        if t == TOP {
                             self.method_on(t, Key::any(), call);
                             continue;
                         }
                         if self.idx_done.insert((idx, t, call, IDX_MCALL_TOKEN)) {
-                            self.mark_use(t, crate::model::MARK_ESCAPE);
                             if self.index_needs_all_own_fields(t) {
                                 let own = self.key_fields(t, Key::Any(shape));
                                 self.bind_via(own, call, t);
@@ -407,14 +419,12 @@ impl Model {
                     }
                 }
                 for &t in toks {
-                    // ⊤ and a parameter marker take any key (the call
-                    // escapes; the marker's reader replays the call).
-                    if t == TOP || (self.is_marker(t) && !self.virt_protos.contains_key(&t)) {
+                    // An unknown receiver can take any key.
+                    if t == TOP {
                         self.method_on(t, Key::any(), call);
                         continue;
                     }
                     if self.idx_done.insert((idx, t, call, IDX_MCALL_TOKEN)) {
-                        self.mark_use(t, crate::model::MARK_ESCAPE);
                         if self.index_needs_all_own_fields(t) {
                             let own = self.key_fields(t, Key::Any(shape));
                             self.bind_via(own, call, t);
@@ -471,7 +481,7 @@ impl Model {
                             TOP => self.with_native(call, |m, call| {
                                 builtins::prim_method(m, recv_prim, Key::Named(a), call)
                             }),
-                            _ if self.idx_atom_done.insert((n, obj, call, a)) => {
+                            _ if self.idx_atom_done.insert((n, obj, call, Key::Named(a))) => {
                                 self.method_on(obj, Key::Named(a), call)
                             }
                             _ => {}
@@ -507,18 +517,17 @@ impl Model {
                 };
                 match entries {
                     Some(entries) => {
-                        for (a, s) in entries {
-                            let key = match self.atom_is_mark(a) {
-                                true => Key::Any(s),
-                                false
+                        for &entry in &entries.keys {
+                            let key = match entry {
+                                Key::Named(a)
                                     if self.is_array_like(obj)
                                         && crate::solve::numeric_key(&self.atoms[a as usize]) =>
                                 {
                                     Key::Any(shape)
                                 }
-                                false => Key::Named(a),
+                                _ => entry,
                             };
-                            if self.idx_call_atom_done.insert((n, obj, call, a)) {
+                            if self.idx_call_atom_done.insert((n, obj, call, entry)) {
                                 self.method_on(obj, key, call);
                             }
                         }
@@ -535,7 +544,7 @@ impl Model {
                         }
                     }
                 }
-                if obj != TOP && !self.is_marker(obj) && index_has_numeric_key(prim) {
+                if obj != TOP && index_has_numeric_key(prim) {
                     let exact = self.exact_index_slot(n, obj);
                     let tag = if exact.is_some() {
                         crate::model::IDX_CALL_NUM_EXACT

@@ -7,7 +7,10 @@ use super::*;
 pub(crate) fn extract_pointer(bits: u64) -> u64 {
     let top = bits >> 48;
     // A native id reaches the by-name/handle dispatch as its raw id.
-    if top == 0x7FFD || top == 0x7FFF || top == (crate::value::HANDLE_TAG >> 48) {
+    if top == 0x7FFD
+        || crate::value::is_heap_string_bits(bits)
+        || top == (crate::value::HANDLE_TAG >> 48)
+    {
         bits & POINTER_MASK
     } else {
         0
@@ -55,6 +58,17 @@ pub(crate) fn set_handle_property(target: f64, key: f64, value: f64) -> Option<b
         }
         return Some(false);
     };
+    if name == "__proto__" {
+        legacy_dunder_proto_set(target.get_nanbox_f64(), value.get_nanbox_f64());
+        return Some(true);
+    }
+    if let Some(done) = crate::object::handle_expando::handle_expando_special_set(
+        handle,
+        &name,
+        value.get_nanbox_f64(),
+    ) {
+        return Some(done);
+    }
     if let Some(dispatch) = crate::object::handle_property_set_dispatch() {
         unsafe { dispatch(handle, name.as_ptr(), name.len(), value.get_nanbox_f64()) };
     }
@@ -189,7 +203,7 @@ pub(crate) fn raw_ptr_from_value(value: f64) -> Option<usize> {
     // so it can be a fetch/zlib/proxy/common-registry handle id. The old
     // floor (`GC_HEADER_SIZE + 0x1000`) sits below every handle band; the
     // local name `raw` also made this invisible to
-    // `scripts/addr_class_inventory.py`'s `handle-floor` regex (it only
+    // `scripts/check/addr_class_inventory.py`'s `handle-floor` regex (it only
     // matches `ptr`/`addr`/`bits`-shaped identifiers), so this was debt the
     // ratchet could not see. `array_ptr_from_value` derefs
     // `raw - GC_HEADER_SIZE` right after this with only a magnitude-only
@@ -211,9 +225,7 @@ pub(crate) fn array_ptr_from_value(value: f64) -> Option<*mut crate::array::Arra
     }
     unsafe {
         let gc = crate::value::addr_class::try_read_gc_header(raw)?;
-        if crate::gc_type_is_array!((*gc).obj_type)
-            || (*gc).obj_type == crate::gc::GC_TYPE_LAZY_ARRAY
-        {
+        if crate::gc_type_is_array!(gc.obj_type) || gc.obj_type == crate::gc::GC_TYPE_LAZY_ARRAY {
             Some(raw as *mut crate::array::ArrayHeader)
         } else {
             None
@@ -286,9 +298,7 @@ pub(crate) fn integer_index_key(key: f64) -> Option<i32> {
     }
 
     let mut scratch = [0u8; crate::value::SHORT_STRING_MAX_LEN];
-    let Some((ptr, len)) = crate::string::str_bytes_from_jsvalue(key, &mut scratch) else {
-        return None;
-    };
+    let (ptr, len) = crate::string::str_bytes_from_jsvalue(key, &mut scratch)?;
     if ptr.is_null() {
         return None;
     }
@@ -306,12 +316,9 @@ pub(crate) fn set_integer_indexed_exotic(target: f64, key: f64, value: f64) -> b
     // #8149: `ArrayBuffer` / `SharedArrayBuffer` / `DataView` are registered
     // buffers, but they are NOT integer-indexed exotic objects — `dv[0] = 7`
     // creates an ORDINARY own property in node and leaves the byte at 0.
-    // Answering `false` here hands the write back to `js_put_value_set`'s
-    // ordinary `[[Set]]` walk, which would bit-cast the `BufferHeader`, so
-    // store the expando directly and claim the write.
+    // `set_nonindexed_buffer_named_self` does that.
     if crate::buffer::is_non_indexed_buffer_view(raw) {
-        crate::buffer::buffer_set_own_prop(raw, &index.to_string(), value);
-        return true;
+        return false;
     }
     if crate::buffer::is_registered_buffer(raw) {
         crate::buffer::js_buffer_set_value(raw as *mut crate::buffer::BufferHeader, index, value);
@@ -457,72 +464,70 @@ pub(crate) fn own_set_descriptor(target: f64, key: f64) -> Option<OwnSetDescript
             _ => None,
         }
     };
-    if let Some(indexed_owner) = indexed_owner {
-        if let Some(shape) = unsafe {
+    if let Some(indexed_owner) = indexed_owner
+        && let Some(shape) = unsafe {
             crate::object::shapes::object_shape_descriptor(
                 indexed_owner as *const crate::ObjectHeader,
             )
+        }
+        && shape.object_kind.is_ordinary_layout()
+    {
+        let mut scratch = [0u8; crate::value::SHORT_STRING_MAX_LEN];
+        if let Some(bytes) = unsafe {
+            crate::string::js_string_key_bytes(
+                crate::JSValue::from_bits(key.to_bits()),
+                &mut scratch,
+            )
         } {
-            if shape.object_kind.is_ordinary_layout() {
-                let mut scratch = [0u8; crate::value::SHORT_STRING_MAX_LEN];
-                if let Some(bytes) = unsafe {
-                    crate::string::js_string_key_bytes(
-                        crate::JSValue::from_bits(key.to_bits()),
-                        &mut scratch,
-                    )
-                } {
-                    let keys = shape.keys as usize as *const crate::ArrayHeader;
-                    use crate::object::shapes::KeysIndexVerdict;
-                    let verdict = if keys.is_null() {
-                        // Keyless dictionary shapes do not answer own absence;
-                        // the descriptor path below reads their receiver keys.
-                        KeysIndexVerdict::Unindexed
+            let keys = shape.keys as usize as *const crate::ArrayHeader;
+            use crate::object::shapes::KeysIndexVerdict;
+            let verdict = if keys.is_null() {
+                // Keyless dictionary shapes do not answer own absence;
+                // the descriptor path below reads their receiver keys.
+                KeysIndexVerdict::Unindexed
+            } else {
+                unsafe {
+                    let hash = crate::object::key_bytes_hash(bytes.as_ptr(), bytes.len());
+                    let verdict = crate::object::shapes::shape_slot_lookup_verdict(
+                        shape.keys_view(),
+                        bytes,
+                        hash,
+                        shape.logical_key_count,
+                        true,
+                    );
+                    // A shortened mutable key list retires its old
+                    // index. Rebuild before claiming absence.
+                    if matches!(verdict, KeysIndexVerdict::Unindexed) {
+                        crate::object::shapes::shape_slot_lookup_verdict(
+                            shape.keys_view(),
+                            bytes,
+                            hash,
+                            shape.logical_key_count,
+                            true,
+                        )
                     } else {
-                        unsafe {
-                            let hash = crate::object::key_bytes_hash(bytes.as_ptr(), bytes.len());
-                            let verdict = crate::object::shapes::shape_slot_lookup_verdict(
-                                shape.keys_view(),
-                                bytes,
-                                hash,
-                                shape.logical_key_count,
-                                true,
-                            );
-                            // A shortened mutable key list retires its old
-                            // index. Rebuild before claiming absence.
-                            if matches!(verdict, KeysIndexVerdict::Unindexed) {
-                                crate::object::shapes::shape_slot_lookup_verdict(
-                                    shape.keys_view(),
-                                    bytes,
-                                    hash,
-                                    shape.logical_key_count,
-                                    true,
-                                )
-                            } else {
-                                verdict
-                            }
-                        }
-                    };
-                    match verdict {
-                        KeysIndexVerdict::Absent => return None,
-                        KeysIndexVerdict::Unindexed => {}
-                        KeysIndexVerdict::Found(slot) => {
-                            let entry = unsafe { crate::object::key_attrs::keys_entry(keys, slot) };
-                            if crate::object::key_attrs::entry_is_private(entry) {
-                                return None;
-                            }
-                            if entry & crate::object::key_attrs::ENTRY_ACCESSOR != 0 {
-                                let name = std::str::from_utf8(bytes).ok()?;
-                                let acc =
-                                    crate::object::get_accessor_descriptor(indexed_owner, name)?;
-                                return Some(OwnSetDescriptor::Accessor {
-                                    setter_bits: acc.set,
-                                });
-                            }
-                            return Some(OwnSetDescriptor::Data {
-                                writable: entry & crate::object::key_attrs::ENTRY_NON_WRITABLE == 0,
-                            });
-                        }
+                        verdict
                     }
+                }
+            };
+            match verdict {
+                KeysIndexVerdict::Absent => return None,
+                KeysIndexVerdict::Unindexed => {}
+                KeysIndexVerdict::Found(slot) => {
+                    let entry = unsafe { crate::object::key_attrs::keys_entry(keys, slot) };
+                    if crate::object::key_attrs::entry_is_private(entry) {
+                        return None;
+                    }
+                    if entry & crate::object::key_attrs::ENTRY_ACCESSOR != 0 {
+                        let acc =
+                            crate::object::get_accessor_descriptor_bytes(indexed_owner, bytes)?;
+                        return Some(OwnSetDescriptor::Accessor {
+                            setter_bits: acc.set,
+                        });
+                    }
+                    return Some(OwnSetDescriptor::Data {
+                        writable: entry & crate::object::key_attrs::ENTRY_NON_WRITABLE == 0,
+                    });
                 }
             }
         }
@@ -578,11 +583,18 @@ pub(crate) fn own_set_descriptor(target: f64, key: f64) -> Option<OwnSetDescript
     // below.)
     let scope = crate::gc::RuntimeHandleScope::new();
     let target_handle = scope.root_nanbox_u64(target.to_bits());
-    let key_name = key_to_rust_string(key)?;
+    let key_handle = scope.root_nanbox_f64(key);
+    let key_name = key_to_rust_string(key);
     let target = f64::from_bits(target_handle.get_nanbox_u64());
-    // Class constructors have an immutable own prototype even though their
-    // ClassRef representation has no heap address or descriptor side table.
-    if key_name == "prototype" && crate::object::class_ref_id(target).is_some() {
+    let Some(key_name) = key_name else {
+        return surrogate_name_set_descriptor(target, key_handle.get_nanbox_f64());
+    };
+    // Class constructors have an immutable own prototype, which no descriptor
+    // side table holds.
+    if key_name == "prototype"
+        && (crate::object::class_ref_id(target).is_some()
+            || crate::object::class_registry::is_class_object_value(target))
+    {
         return Some(OwnSetDescriptor::Data { writable: false });
     }
     let obj_ptr = extract_pointer(target.to_bits()) as usize;
@@ -590,31 +602,29 @@ pub(crate) fn own_set_descriptor(target: f64, key: f64) -> Option<OwnSetDescript
         return None;
     }
     #[cfg(feature = "native-host-objects")]
-    if crate::gc::host_active() {
-        if let Some(error) = crate::object::global_this::host_error_intrinsics::owned_error(target)
-        {
-            if let Some(accessor) = crate::object::get_accessor_descriptor(obj_ptr, &key_name) {
-                return Some(OwnSetDescriptor::Accessor {
-                    setter_bits: accessor.set,
-                });
-            }
-            let builtin =
-                unsafe { crate::error::js_error_has_builtin_own_property(error, &key_name) };
-            if builtin
-                || crate::object::exotic_expando::value_lookup(
-                    crate::object::exotic_expando::ExoticKind::Error,
-                    obj_ptr,
-                    &key_name,
-                )
-                .is_some()
-            {
-                return Some(OwnSetDescriptor::Data {
-                    writable: crate::object::get_property_attrs(obj_ptr, &key_name)
-                        .is_none_or(|attrs| attrs.writable()),
-                });
-            }
-            return None;
+    if crate::gc::host_active()
+        && let Some(error) = crate::object::global_this::host_error_intrinsics::owned_error(target)
+    {
+        if let Some(accessor) = crate::object::get_accessor_descriptor(obj_ptr, &key_name) {
+            return Some(OwnSetDescriptor::Accessor {
+                setter_bits: accessor.set,
+            });
         }
+        let builtin = unsafe { crate::error::js_error_has_builtin_own_property(error, &key_name) };
+        if builtin
+            || crate::object::exotic_expando::value_lookup(
+                crate::object::exotic_expando::ExoticKind::Error,
+                obj_ptr,
+                &key_name,
+            )
+            .is_some()
+        {
+            return Some(OwnSetDescriptor::Data {
+                writable: crate::object::get_property_attrs(obj_ptr, &key_name)
+                    .is_none_or(|attrs| attrs.writable()),
+            });
+        }
+        return None;
     }
     // A typed array keeps its ordinary (non-index) own expando properties and
     // their descriptors in the typed-array side tables, which the generic
@@ -650,6 +660,9 @@ pub(crate) fn own_set_descriptor(target: f64, key: f64) -> Option<OwnSetDescript
     // Its own data properties live in the same object; anything else is not
     // own, and the walk continues at the class's [[Prototype]].
     if let Some(class_id) = crate::object::class_value::class_closure_id(obj_ptr) {
+        if key_name == "prototype" {
+            return Some(OwnSetDescriptor::Data { writable: false });
+        }
         if let Some((acc, _, _)) =
             crate::object::class_value::class_static_own_accessor(class_id, &key_name)
         {
@@ -691,12 +704,12 @@ pub(crate) fn own_set_descriptor(target: f64, key: f64) -> Option<OwnSetDescript
             if key_name == "prototype" && crate::object::function_would_have_own_prototype(target) {
                 // An unborn lazy builtin family's constructor: its birth gives
                 // `prototype` the builtin's attributes.
-                if unsafe { crate::object::birth_unborn_family_of(obj_ptr) } {
-                    if let Some(attrs) = crate::object::get_property_attrs(obj_ptr, &key_name) {
-                        return Some(OwnSetDescriptor::Data {
-                            writable: attrs.writable(),
-                        });
-                    }
+                if unsafe { crate::object::birth_unborn_family_of(obj_ptr) }
+                    && let Some(attrs) = crate::object::get_property_attrs(obj_ptr, &key_name)
+                {
+                    return Some(OwnSetDescriptor::Data {
+                        writable: attrs.writable(),
+                    });
                 }
                 crate::object::set_builtin_property_attrs(
                     obj_ptr,
@@ -713,7 +726,49 @@ pub(crate) fn own_set_descriptor(target: f64, key: f64) -> Option<OwnSetDescript
     if crate::object::obj_value_has_own_key(target, key) {
         return Some(OwnSetDescriptor::Data { writable: true });
     }
+    // An Error's `message`, `stack`, `cause` and `errors` are own properties in
+    // its cell, which is no key list.
+    use crate::object::exotic_expando::{ExoticKind, exotic_expando_kind_of_value};
+    // The own-key probe can collect.
+    let target = f64::from_bits(target_handle.get_nanbox_u64());
+    if let Some((addr, ExoticKind::Error)) = exotic_expando_kind_of_value(target) {
+        // SAFETY: the kind names a live Error cell, and nothing collects here.
+        unsafe {
+            if crate::error::js_error_has_builtin_own_property(addr as *mut _, &key_name) {
+                let attrs = crate::error::builtin_slot_attrs(addr as *const _);
+                return Some(OwnSetDescriptor::Data {
+                    writable: attrs.writable(),
+                });
+            }
+        }
+    }
     None
+}
+
+/// [`own_set_descriptor`] for a name with a lone surrogate: no `str`, so no
+/// index and no built-in name, only a stored property.
+fn surrogate_name_set_descriptor(target: f64, key: f64) -> Option<OwnSetDescriptor> {
+    let owner = extract_pointer(target.to_bits()) as usize;
+    let mut scratch = [0u8; crate::value::SHORT_STRING_MAX_LEN];
+    // SAFETY: a string key, read before anything allocates.
+    let name = unsafe {
+        crate::string::js_string_key_bytes(crate::JSValue::from_bits(key.to_bits()), &mut scratch)
+    }?;
+    if owner == 0 {
+        return None;
+    }
+    if let Some(acc) = crate::object::get_accessor_descriptor_bytes(owner, name) {
+        return Some(OwnSetDescriptor::Accessor {
+            setter_bits: acc.set,
+        });
+    }
+    let writable = crate::object::get_property_attrs_bytes(owner, name).map(|a| a.writable());
+    if writable.is_none() && !crate::object::obj_value_has_own_key(target, key) {
+        return None;
+    }
+    Some(OwnSetDescriptor::Data {
+        writable: writable.unwrap_or(true),
+    })
 }
 
 pub(crate) fn prototype_of_for_set(value: f64) -> Option<f64> {
@@ -782,11 +837,7 @@ pub(crate) fn prototype_of_for_set(value: f64) -> Option<f64> {
         // Proxy id from a DIFFERENT realm/registry) reaches here instead.
         // The old floor (`GC_HEADER_SIZE + 0x1000`) sits below every handle
         // band, and the local name `raw` made it invisible to
-        // `scripts/addr_class_inventory.py`'s `handle-floor` regex. Below,
-        // a rejected `object_static_prototype` lookup falls through to
-        // `is_valid_obj_ptr(obj)` -- a magnitude-only check whose own floor
-        // is 0x1000 -- followed by an unconditional `(*obj).class_id` read,
-        // so an admitted handle id reached that deref.
+        // `scripts/check/addr_class_inventory.py`'s `handle-floor` regex.
         // A class function object is a closure, not an ObjectHeader: its
         // [[Prototype]] is the class's (the parent class for `extends`).
         if let Some(class_id) = crate::object::class_value::class_closure_id(raw) {
@@ -801,20 +852,12 @@ pub(crate) fn prototype_of_for_set(value: f64) -> Option<f64> {
                 }
                 return Some(f64::from_bits(proto_bits));
             }
-            let obj = raw as *const crate::ObjectHeader;
-            if crate::value::addr_class::is_plausible_heap_addr(raw) {
-                unsafe {
-                    let class_id = (*obj).class_id;
-                    if class_id != 0 {
-                        let proto = crate::object::class_prototype_object(class_id);
-                        if !proto.is_null() && proto as usize != raw {
-                            return Some(crate::value::js_nanbox_pointer(proto as i64));
-                        }
-                    }
-                }
-            }
         }
     }
+    // The class-id table is not asked here: a declared class's entry is its
+    // run-time parent CLASS (`class_prototype_object`), not the prototype of
+    // its instances, and a walk that stepped there passed every accessor and
+    // read-only property of the real chain.
     let proto = crate::object::js_object_get_prototype_of(value);
     let bits = proto.to_bits();
     if bits == TAG_NULL || bits == TAG_UNDEFINED || bits == value.to_bits() {
@@ -825,6 +868,10 @@ pub(crate) fn prototype_of_for_set(value: f64) -> Option<f64> {
 }
 
 pub(crate) fn reflect_target_get_prototype_of(value: f64) -> f64 {
+    // `null` from a Proxy is its answer: its trap is not asked again.
+    if lookup(value).is_some() {
+        return proxy_get_prototype_of_impl(value);
+    }
     prototype_of_for_set(value).unwrap_or_else(|| crate::object::js_object_get_prototype_of(value))
 }
 
@@ -912,8 +959,27 @@ pub(crate) fn set_nonindexed_buffer_named_self(target: f64, key: f64, value: f64
         current = prototype_of_for_set(proto);
     }
 
+    if crate::typedarray_props::typed_array_owner_no_extend(raw) {
+        return Some(false);
+    }
     crate::buffer::buffer_set_own_prop(raw, &name, value);
     Some(true)
+}
+
+/// An index store on an ArrayBuffer, SharedArrayBuffer or DataView: an ordinary
+/// property named `key`. A strict store that the object refuses throws.
+pub(crate) fn set_buffer_index_property(raw: usize, key: &str, value: f64, strict: bool) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let value = scope.root_nanbox_f64(value);
+    let key = scope.root_nanbox_f64(crate::value::js_nanbox_string(
+        crate::string::js_string_from_str(key) as i64,
+    ));
+    let owner = crate::value::js_nanbox_pointer(raw as i64);
+    let stored =
+        set_nonindexed_buffer_named_self(owner, key.get_nanbox_f64(), value.get_nanbox_f64());
+    if strict && stored == Some(false) {
+        crate::error::throw_refused_write(owner, key.get_nanbox_f64());
+    }
 }
 
 /// #5129: build a fresh data property descriptor
@@ -955,9 +1021,7 @@ pub(crate) fn create_data_property(receiver: f64, key: f64, value: f64) -> bool 
             reflect_non_object_typeerror("defineProperty");
         }
         let scope = crate::gc::RuntimeHandleScope::new();
-        let receiver = scope.root_nanbox_f64(
-            crate::object::object_ops::normalize_descriptor_operand(receiver),
-        );
+        let receiver = scope.root_nanbox_f64(receiver);
         let value = scope.root_nanbox_f64(value);
         let key = scope.root_nanbox_f64(crate::object::js_to_property_key(key));
         let descriptor =
@@ -1089,23 +1153,36 @@ pub(crate) fn create_or_update_receiver_property(receiver: f64, key: f64, value:
         // (trap-less: reads its target) and returns a completed plain
         // descriptor object, or `undefined` when absent. A throwing/invariant-
         // violating trap unwinds via `js_throw` and never returns here.
-        let existing = js_reflect_get_own_property_descriptor(receiver, key);
-        let desc = if reflect_value_is_object(existing) {
+        // The traps, and each descriptor built here, can collect.
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let receiver = scope.root_nanbox_f64(receiver);
+        let key = scope.root_nanbox_f64(key);
+        let value = scope.root_nanbox_f64(value);
+        let existing = scope.root_nanbox_f64(js_reflect_get_own_property_descriptor(
+            receiver.get_nanbox_f64(),
+            key.get_nanbox_f64(),
+        ));
+        let desc = if reflect_value_is_object(existing.get_nanbox_f64()) {
             let is_accessor = unsafe {
-                reflect::descriptor_field_present(existing, b"get")
-                    || reflect::descriptor_field_present(existing, b"set")
+                reflect::descriptor_field_present(existing.get_nanbox_f64(), b"get")
+                    || reflect::descriptor_field_present(existing.get_nanbox_f64(), b"set")
             };
             // A completed data descriptor always carries `writable`; treat a
             // missing flag as non-writable (reject) to stay on the safe side.
-            let writable = unsafe { reflect::descriptor_bool_field(existing, b"writable") };
+            let writable =
+                unsafe { reflect::descriptor_bool_field(existing.get_nanbox_f64(), b"writable") };
             if is_accessor || writable != Some(true) {
                 return false;
             }
-            unsafe { build_value_only_descriptor(value) }
+            unsafe { build_value_only_descriptor(value.get_nanbox_f64()) }
         } else {
-            unsafe { build_create_data_descriptor(value) }
+            unsafe { build_create_data_descriptor(value.get_nanbox_f64()) }
         };
-        return crate::value::js_is_truthy(js_reflect_define_property(receiver, key, desc)) != 0;
+        return crate::value::js_is_truthy(js_reflect_define_property(
+            receiver.get_nanbox_f64(),
+            key.get_nanbox_f64(),
+            desc,
+        )) != 0;
     }
     if let Some(desc) = own_set_descriptor(receiver, key) {
         match desc {
@@ -1212,7 +1289,9 @@ pub(crate) fn ordinary_set_with_receiver(target: f64, key: f64, value: f64, rece
                         && header._reserved & SLOW_FLAGS == 0
                         && crate::object::own_descriptors_skip_key(addr, key)
                     {
-                        let class_id = (*(addr as *const crate::ObjectHeader)).class_id;
+                        let class_id = crate::object::class_registry::member_class_id(
+                            (*(addr as *const crate::ObjectHeader)).class_id,
+                        );
                         if class_id == crate::object::NATIVE_MODULE_CLASS_ID
                             && crate::object::nm_namespace_hooks::nm_readonly_constant(
                                 addr as *const crate::ObjectHeader,
@@ -1381,7 +1460,8 @@ pub(crate) fn ordinary_set_with_receiver(target: f64, key: f64, value: f64, rece
                                     addr as *const crate::ObjectHeader,
                                 )
                                 && interned != 0;
-                            let verdict = if plan_eligible
+
+                            if plan_eligible
                                 && crate::object::prop_plan::store_plan_check(
                                     LayoutWord(
                                         (crate::object::shapes::object_shape_stamp(
@@ -1390,7 +1470,8 @@ pub(crate) fn ordinary_set_with_receiver(target: f64, key: f64, value: f64, rece
                                         .0,
                                     ),
                                     interned,
-                                ) {
+                                )
+                            {
                                 true
                             } else {
                                 let clear = !crate::object::class_instance_set_may_intercept(
@@ -1408,8 +1489,7 @@ pub(crate) fn ordinary_set_with_receiver(target: f64, key: f64, value: f64, rece
                                     );
                                 }
                                 clear
-                            };
-                            verdict
+                            }
                         };
                         // #6943: the store itself takes the refreshed receiver,
                         // KEY and payload — all three were rooted across
@@ -1423,6 +1503,12 @@ pub(crate) fn ordinary_set_with_receiver(target: f64, key: f64, value: f64, rece
             }
         }
     }
+
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let target_h = scope.root_nanbox_f64(target);
+    let key_h = scope.root_nanbox_f64(key);
+    let value_h = scope.root_nanbox_f64(value);
+    let receiver_h = scope.root_nanbox_f64(receiver);
 
     // CommonJS native-module namespaces are MUTABLE in Node — monkey-patching
     // like Next.js's `require('node:timers').setImmediate = patched` must
@@ -1443,32 +1529,56 @@ pub(crate) fn ordinary_set_with_receiver(target: f64, key: f64, value: f64, rece
                 let module_name = unsafe { crate::object::get_module_name_from_namespace(target) };
                 if let (false, Some(prop)) =
                     (module_name.is_empty(), property_key_to_rust_string(key))
-                {
-                    if prop != "__module__" {
-                        if module_name == "buffer.Buffer" && prop == "poolSize" {
-                            crate::object::set_buffer_pool_size(value);
-                        } else {
-                            crate::object::nm_namespace_hooks::interp_refuse_nm_member(
-                                obj as usize,
-                                &module_name,
-                                &prop,
-                                false,
-                            );
-                            crate::object::native_namespace_prop_override_store(
-                                &module_name,
-                                &prop,
-                                value,
-                            );
-                        }
-                        return true;
+                    && prop != "__module__"
+                    // The key's conversion can collect: read the target again.
+                    && let obj = extract_pointer(target_h.get_nanbox_u64())
+                        as *const crate::object::ObjectHeader
+                    && !unsafe {
+                        crate::object::nm_namespace_hooks::nm_defined_unassignable(obj, &prop)
                     }
+                {
+                    if module_name == "buffer.Buffer" && prop == "poolSize" {
+                        crate::object::set_buffer_pool_size(value_h.get_nanbox_f64());
+                    } else {
+                        crate::object::nm_namespace_hooks::interp_refuse_nm_member(
+                            obj as usize,
+                            &module_name,
+                            &prop,
+                            false,
+                        );
+                        crate::object::native_namespace_prop_override_store(
+                            &module_name,
+                            &prop,
+                            value_h.get_nanbox_f64(),
+                        );
+                        unsafe {
+                            crate::object::nm_namespace_hooks::nm_store_defined_slot(
+                                extract_pointer(target_h.get_nanbox_u64())
+                                    as *mut crate::object::ObjectHeader,
+                                &prop,
+                                value_h.get_nanbox_f64(),
+                            )
+                        };
+                    }
+                    return true;
                 }
             }
         }
     }
 
-    set_interceptor(target, key, value, receiver)
-        .unwrap_or_else(|| create_or_update_receiver_property(receiver, key, value))
+    set_interceptor(
+        target_h.get_nanbox_f64(),
+        key_h.get_nanbox_f64(),
+        value_h.get_nanbox_f64(),
+        receiver_h.get_nanbox_f64(),
+    )
+    .unwrap_or_else(|| {
+        create_or_update_receiver_property(
+            receiver_h.get_nanbox_f64(),
+            key_h.get_nanbox_f64(),
+            value_h.get_nanbox_f64(),
+        )
+    })
 }
 
 /// #11201: `[[Set]]` reaching a class-backed link — a declared or
@@ -1491,7 +1601,7 @@ pub(crate) fn class_link_accessor_set(
 ) -> Option<bool> {
     let link = extract_pointer(current.to_bits()) as *const crate::ObjectHeader;
     let recv = extract_pointer(receiver.to_bits()) as *const crate::ObjectHeader;
-    if link.is_null() || crate::object::js_object_get_class_id(recv) != 0 {
+    if link.is_null() || crate::object::object_member_class_id(recv) != 0 {
         return None;
     }
     // A class function object is a closure (no ObjectHeader class id): its
@@ -1499,7 +1609,7 @@ pub(crate) fn class_link_accessor_set(
     if crate::object::class_value::class_closure_id(link as usize).is_some() {
         return None;
     }
-    let class_id = crate::object::js_object_get_class_id(link);
+    let class_id = crate::object::object_member_class_id(link);
     if class_id == 0
         || class_id == crate::object::NATIVE_MODULE_CLASS_ID
         || crate::object::is_class_object_ptr(link.cast())
@@ -1526,7 +1636,7 @@ pub(crate) fn receiver_super_parent_class_id(receiver: f64) -> Option<u32> {
     if obj.is_null() {
         return None;
     }
-    let class_id = unsafe { (*obj).class_id };
+    let class_id = unsafe { crate::object::class_registry::member_class_id((*obj).class_id) };
     if class_id == 0 {
         return None;
     }
@@ -1572,7 +1682,7 @@ pub extern "C" fn js_super_put_value_set(
         let child_id = if obj.is_null() {
             0
         } else {
-            crate::object::js_object_get_class_id(obj)
+            crate::object::object_member_class_id(obj)
         };
         let dynamic_parent = crate::object::js_get_dynamic_parent_value(child_id);
         if crate::value::JSValue::from_bits(dynamic_parent.to_bits()).is_undefined() {
@@ -1580,6 +1690,15 @@ pub extern "C" fn js_super_put_value_set(
         }
         return js_put_value_set(dynamic_parent, key, value, receiver, strict);
     }
+    // Resolve the key once. Both conversion and an inherited setter can
+    // evacuate the receiver and the assignment result.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let receiver_root = scope.root_nanbox_f64(receiver);
+    let value_root = scope.root_nanbox_f64(value);
+    let key_root = scope.root_nanbox_f64(unsafe { crate::object::js_to_property_key(key) });
+    let receiver = receiver_root.get_nanbox_f64();
+    let value = value_root.get_nanbox_f64();
+    let key = key_root.get_nanbox_f64();
     let receiver_parent_class_id = receiver_super_parent_class_id(receiver);
     if let Some(ok) =
         class_super_accessor_set(parent_class_id, key, value, receiver).or_else(|| {
@@ -1589,10 +1708,11 @@ pub extern "C" fn js_super_put_value_set(
         })
     {
         if !ok && strict != 0 {
-            let key_name = key_to_rust_string(key).unwrap_or_else(|| "property".to_string());
+            let key_name = key_to_rust_string(key_root.get_nanbox_f64())
+                .unwrap_or_else(|| "property".to_string());
             crate::error::throw_immutable_write(0, &key_name);
         }
-        return value;
+        return value_root.get_nanbox_f64();
     }
 
     let effective_parent_class_id = if parent_class_id != 0 {
@@ -1601,6 +1721,9 @@ pub extern "C" fn js_super_put_value_set(
         receiver_parent_class_id.unwrap_or(0)
     };
     let proto = crate::object::class_prototype_object(effective_parent_class_id);
+    let receiver = receiver_root.get_nanbox_f64();
+    let key = key_root.get_nanbox_f64();
+    let value = value_root.get_nanbox_f64();
     if !proto.is_null() {
         let target = crate::value::js_nanbox_pointer(proto as i64);
         return js_put_value_set(target, key, value, receiver, strict);

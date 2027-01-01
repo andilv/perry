@@ -5,7 +5,7 @@
 //! `pub(crate) use widget_decl::*` in `lower/mod.rs` still resolves it.
 
 use crate::types::{LocalId, Type};
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use swc_ecma_ast as ast;
 
 use super::super::*;
@@ -25,19 +25,18 @@ fn collect_state_value_reads(ctx: &LoweringContext, expr: &ast::Expr, out: &mut 
     match expr {
         ast::Expr::Member(member) => {
             // `<ident>.value` where ident is a registered State.
-            if let ast::MemberProp::Ident(prop) = &member.prop {
-                if prop.sym.as_ref() == "value" {
-                    if let ast::Expr::Ident(obj) = member.obj.as_ref() {
-                        let name = obj.sym.to_string();
-                        if matches!(
-                            ctx.lookup_native_instance(&name),
-                            Some(("perry/ui", "State"))
-                        ) && !out.contains(&name)
-                        {
-                            out.push(name);
-                            return;
-                        }
-                    }
+            if let ast::MemberProp::Ident(prop) = &member.prop
+                && prop.sym.as_ref() == "value"
+                && let ast::Expr::Ident(obj) = member.obj.as_ref()
+            {
+                let name = obj.sym.to_string();
+                if matches!(
+                    ctx.lookup_native_instance(&name),
+                    Some(("perry/ui", "State"))
+                ) && !out.contains(&name)
+                {
+                    out.push(name);
+                    return;
                 }
             }
             collect_state_value_reads(ctx, member.obj.as_ref(), out);
@@ -225,6 +224,7 @@ pub(crate) fn try_desugar_reactive_animate(
             default: None,
             decorators: Vec::new(),
             is_rest: false,
+            optional: false,
             arguments_object: None,
         };
 

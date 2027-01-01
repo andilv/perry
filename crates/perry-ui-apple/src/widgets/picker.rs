@@ -1,6 +1,6 @@
 //! The items of a `Picker`: an `NSPopUpButton` or a `UISegmentedControl`.
 
-use super::{get_widget, NativeView};
+use super::{NativeView, get_widget};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
@@ -40,10 +40,10 @@ pub fn add_item(handle: i64, title_ptr: *const u8) {
 
 /// -1 selects nothing. An index without an item changes nothing.
 pub fn set_selected(handle: i64, index: i64) {
-    if let Some(picker) = picker(handle) {
-        if (-1..count(&picker) as i64).contains(&index) {
-            select(&picker, index as isize);
-        }
+    if let Some(picker) = picker(handle)
+        && (-1..count(&picker) as i64).contains(&index)
+    {
+        select(&picker, index as isize);
     }
 }
 

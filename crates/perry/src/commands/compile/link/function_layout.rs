@@ -3,19 +3,38 @@
 use anyhow::Result;
 use std::{fs, path::Path, process::Command};
 
+/// The runtime's recorded orders, for a program without an order of its own.
+pub(super) struct DefaultOrders<'a> {
+    pub(super) runtime_archives: &'a [&'a Path],
+    pub(super) lld: bool,
+    pub(super) data_order: bool,
+    pub(super) enabled: bool,
+}
+
 pub(super) fn add_link_args(
     cmd: &mut Command,
     cache: &Path,
-    linux: bool,
-    android: bool,
-    harmony: bool,
-    direct_apple: bool,
-    xlinker_apple: bool,
-    runtime_archives: &[&Path],
-    lld: bool,
-    data_order: bool,
+    platform: super::LinkPlatform,
+    orders: DefaultOrders<'_>,
     verbose: u8,
 ) -> Result<()> {
+    let DefaultOrders {
+        runtime_archives,
+        lld,
+        data_order,
+        enabled: default_orders,
+    } = orders;
+    let (linux, android, harmony) = (
+        platform.is_linux,
+        platform.is_android,
+        platform.is_harmonyos,
+    );
+    let direct_apple = platform.is_cross_ios
+        || platform.is_cross_visionos
+        || platform.is_cross_macos
+        || platform.is_cross_tvos;
+    let xlinker_apple = platform.is_watchos || platform.is_visionos;
+
     let dir = cache.join("function-order");
     let elf = linux && !android && !harmony;
     let order = match perry_codegen::program_function_layout() {
@@ -29,14 +48,19 @@ pub(super) fn add_link_args(
                 // the same JS text rule; without them, the rule alone as
                 // before. The `.rodata` half needs the x86-64 GNU ld script's
                 // page alignment in front of `.rodata` (`hot_data_order`).
-                if let Some(script) = super::hot_text_order::link_script(
-                    cache,
-                    runtime_archives,
-                    lld,
-                    data_order,
-                    cfg!(target_arch = "x86_64"),
-                    verbose,
-                ) {
+                // `default_orders` off (a debug build's lld link): the rule
+                // alone too.
+                let ordered = default_orders.then(|| {
+                    super::hot_text_order::link_script(
+                        cache,
+                        runtime_archives,
+                        lld,
+                        data_order,
+                        cfg!(target_arch = "x86_64"),
+                        verbose,
+                    )
+                });
+                if let Some(script) = ordered.flatten() {
                     cmd.arg(format!("-Wl,-T,{}", script.display()));
                     return Ok(());
                 }

@@ -94,7 +94,10 @@ fn typed_constructor_runs_iterator() {
 }
 #[test]
 fn typed_species_constructor_runs() {
-    check("a.constructor = { [Symbol.species]: class C { constructor(n: number) { o.leak(); return new Uint8Array(n); } } }; a.slice(0)", false);
+    check(
+        "a.constructor = { [Symbol.species]: class C { constructor(n: number) { o.leak(); return new Uint8Array(n); } } }; a.slice(0)",
+        false,
+    );
 }
 #[test]
 fn typed_replaced_method_stays_conservative() {
@@ -188,7 +191,9 @@ fn view_over_array_buffer_returns_it() {
         "Buffer.from(ab).slice(1)",
     ] {
         check(
-            &format!("const ab: any = new ArrayBuffer(8); ab.q = o; const v: any = {v}; v.buffer.q.leak();"),
+            &format!(
+                "const ab: any = new ArrayBuffer(8); ab.q = o; const v: any = {v}; v.buffer.q.leak();"
+            ),
             false,
         );
     }
@@ -204,7 +209,9 @@ fn view_without_buffer_argument_has_its_own() {
         "Buffer.alloc(4)",
     ] {
         check(
-            &format!("const ab: any = new ArrayBuffer(8); ab.q = o; const v: any = {v}; v.buffer.q.leak();"),
+            &format!(
+                "const ab: any = new ArrayBuffer(8); ab.q = o; const v: any = {v}; v.buffer.q.leak();"
+            ),
             true,
         );
     }
@@ -310,5 +317,32 @@ fn codec_methods_read_their_options() {
             );
             check(&by_value.replace('X', &leak), false);
         }
+    }
+}
+/// The static factory reads its options as well, called by name or as a value.
+#[test]
+fn codec_factory_reads_its_options() {
+    for getter in ["alphabet", "lastChunkHandling"] {
+        let leak =
+            format!("{{ get {getter}() {{ o.marker = \"s\"; external(o); return \"\"; }} }}");
+        check(
+            &format!("Uint8Array.fromBase64(\"AQID\", {leak} as any);"),
+            false,
+        );
+        check(
+            &format!("const f: any = Uint8Array.fromBase64; f(\"AQID\", {leak});"),
+            false,
+        );
+    }
+}
+/// A codec method throws a TypeError for a text that is not a String, so the
+/// handler of a `try` around the call runs.
+#[test]
+fn codec_methods_can_throw() {
+    for call in ["v.setFromHex(5)", "v.setFromBase64(5)", "v.toBase64(5)"] {
+        check(
+            &format!("const v: any = a; try {{ {call}; }} catch (e) {{ external(o); }}"),
+            false,
+        );
     }
 }

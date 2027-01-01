@@ -158,11 +158,7 @@ pub extern "C" fn js_global_update(name_value: f64, is_increment: f64, is_prefix
     );
     let numeric = numeric_handle.get_nanbox_f64();
     let stepped = stepped_handle.get_nanbox_f64();
-    if is_prefix {
-        stepped
-    } else {
-        numeric
-    }
+    if is_prefix { stepped } else { numeric }
 }
 
 /// Keepalive anchor for the auto-optimize whole-program build (generated-code
@@ -342,9 +338,11 @@ pub extern "C-unwind" fn js_global_accessor_get(
         AccessorGlobal::Untouched(value) => value,
         AccessorGlobal::Pair(obj, pair) => unsafe {
             match crate::object::accessor_pair::pair_of_value(pair) {
-                Some(acc) => {
-                    crate::object::field_get_set::call_getter(obj, acc).unwrap_or(declined)
-                }
+                Some(acc) => crate::object::field_get_set::call_getter(
+                    crate::value::js_nanbox_pointer(obj as i64),
+                    acc,
+                )
+                .unwrap_or(declined),
                 None => declined,
             }
         },
@@ -377,10 +375,10 @@ fn accessor_global_slot(
         obj = crate::agent_ptrs::read(crate::agent_ptrs::AGENT_PTR_GLOBAL_WHOLE);
     }
     let obj = if obj.is_null() {
-        if !crate::object::global_this_is_materialized() {
-            if let Some(value) = untouched_accessor_global_value(key_bits) {
-                return AccessorGlobal::Untouched(value);
-            }
+        if !crate::object::global_this_is_materialized()
+            && let Some(value) = untouched_accessor_global_value(key_bits)
+        {
+            return AccessorGlobal::Untouched(value);
         }
         let global = crate::object::global_this::js_get_global_core();
         crate::value::js_nanbox_get_pointer(global) as *const crate::object::ObjectHeader

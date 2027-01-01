@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use perry_hir::types::LocalId;
 use perry_hir::walker::{walk_expr_children, walk_expr_children_mut};
-use perry_hir::{Expr, Function, Module, Stmt};
+use perry_hir::{CopiedFrame, Expr, Function, Module, Stmt};
 
 pub fn run(module: &mut Module) {
     // Retained function bodies can refer to a sibling's locals. Never change
@@ -106,6 +106,8 @@ fn clean_function(f: &mut Function, captured: &HashSet<LocalId>) {
         || f.params.iter().any(|p| {
             p.default.is_some() || p.arguments_object.is_some() || !p.decorators.is_empty()
         })
+        // The borders of inlined statements are no bindings: codegen reads them.
+        || f.body.iter().any(|s| CopiedFrame::of(s).is_some())
     {
         return;
     }
@@ -219,10 +221,10 @@ fn inert(expr: &Expr, initialized: &HashSet<LocalId>) -> bool {
 }
 
 fn rewrite_reads(expr: &mut Expr, aliases: &HashMap<LocalId, LocalId>) {
-    if let Expr::LocalGet(id) = expr {
-        if let Some(src) = aliases.get(id) {
-            *id = *src;
-        }
+    if let Expr::LocalGet(id) = expr
+        && let Some(src) = aliases.get(id)
+    {
+        *id = *src;
     }
     walk_expr_children_mut(expr, &mut |e| rewrite_reads(e, aliases));
 }

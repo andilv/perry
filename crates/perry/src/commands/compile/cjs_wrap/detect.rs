@@ -1,5 +1,7 @@
 //! CommonJS-vs-ESM heuristic detection plus reserved-word filtering.
 
+use perry_parser::reads::{self, AskPath};
+
 /// Heuristic CJS detection. Same shape as
 /// `perry-jsruntime/src/modules.rs::is_commonjs`. False negatives are
 /// acceptable (the file just falls through to the existing ESM-only
@@ -34,9 +36,9 @@ pub(in crate::commands::compile) fn declared_module_format_is_esm(
         .ancestors()
         .skip(1)
         .map(|dir| dir.join("package.json"))
-        .find(|manifest| manifest.is_file())?;
+        .find(|manifest| manifest.ask_is_file())?;
     let json: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(manifest).ok()?).ok()?;
+        serde_json::from_str(&reads::read_to_string(manifest).ok()?).ok()?;
     match json.get("type").and_then(|kind| kind.as_str()) {
         Some("module") => Some(true),
         Some("commonjs") => Some(false),
@@ -108,25 +110,135 @@ pub(in crate::commands::compile) fn is_commonjs(source: &str) -> bool {
 /// Does the file at `path` run as CommonJS? [`is_commonjs`] knows the export
 /// and `require` tokens. A file without one can still read the wrapper binding
 /// `exports` or `module` as a value (`var base64 = exports;` in
-/// @protobufjs/base64, `typeof exports` in UMD headers), and then the format
-/// is observable: an ES module has no such binding. Node decides it by the
+/// @protobufjs/base64, `typeof exports` in UMD headers) or redeclare
+/// `__dirname` or `__filename`, or `return` outside a function, and then the
+/// format is observable: an ES module has no such binding, and there the
+/// `return` is a syntax error. Node decides it by the
 /// declared format, then by syntax: a file that is not declared an ES module
 /// and has no ES module syntax (`import`/`export`, `import.meta`, top-level
 /// `await`) is CommonJS.
 pub(in crate::commands::compile) fn is_commonjs_file(source: &str, path: &std::path::Path) -> bool {
-    if is_commonjs(source) {
-        return true;
-    }
     let stripped = strip_comments_and_strings(source);
-    reads_free_wrapper_binding(&stripped)
-        && !has_top_level_esm(&stripped)
+    if is_commonjs(source) {
+        // A bundled ES module can hold CommonJS bodies in functions and load
+        // the rest with `import(...)` alone: the declared format decides, and
+        // without one a top-level `await` does, as in Node.
+        return !has_top_level_esm_or(&stripped, true)
+            || !declared_module_format_is_esm(path)
+                .unwrap_or_else(|| has_top_level_await(source, path));
+    }
+    // The last questions parse the source. They look for `return` and `this`
+    // in `source`: `stripped` can lose code behind a regular expression with a
+    // quote.
+    !has_top_level_esm(&stripped)
         && !has_import_meta(&stripped)
         && declared_module_format_is_esm(path) != Some(true)
         && !(stripped.contains("await") && has_top_level_await(source, path))
+        && (reads_free_wrapper_binding(&stripped)
+            || super::flat::redeclares_path_binding(source, path)
+            || (source.contains("return")
+                && super::flat::top_level_return(source, path) == Some(true))
+            || (source.contains("this")
+                && declared_or_installed_commonjs(path)
+                && is_script_reading_this(source, path)))
+}
+
+/// Is the file declared CommonJS, or part of an installed package that declares
+/// nothing? A top-level `this` alone selects only such a file: a script of the
+/// program keeps the lowering's own object for it.
+fn declared_or_installed_commonjs(path: &std::path::Path) -> bool {
+    match declared_module_format_is_esm(path) {
+        Some(esm) => !esm,
+        None => path.components().any(|c| c.as_os_str() == "node_modules"),
+    }
+}
+
+/// Does `source` read its top-level `this` and have no ES module syntax? The
+/// parse answers both: the text searches can lose an `export`.
+fn is_script_reading_this(source: &str, path: &std::path::Path) -> bool {
+    use swc_ecma_ast as ast;
+    use swc_ecma_visit::{Visit, VisitWith};
+
+    struct ImportMeta(bool);
+    impl Visit for ImportMeta {
+        fn visit_meta_prop_expr(&mut self, meta: &ast::MetaPropExpr) {
+            self.0 |= meta.kind == ast::MetaPropKind::ImportMeta;
+        }
+    }
+
+    let name = super::analysis_filename(path, "topthis");
+    perry_parser::parse_typescript(source, &name).is_ok_and(|module| {
+        let mut meta = ImportMeta(false);
+        module.visit_with(&mut meta);
+        !meta.0
+            && module
+                .body
+                .iter()
+                .all(|item| matches!(item, ast::ModuleItem::Stmt(_)))
+            && !awaits_at_top_level(&module)
+            && perry_hir::lower::top_level_this(&module).read
+    })
+}
+
+/// The format Node detects from the syntax of the file at `path`: an ES module
+/// when its JavaScript holds an `import` or `export` declaration, `import.meta`
+/// or a top-level `await`. Declarations that TypeScript erases do not count.
+/// `None` when the file does not parse.
+pub(in crate::commands::compile) fn module_syntax_is_esm(path: &std::path::Path) -> Option<bool> {
+    use swc_ecma_ast as ast;
+    use swc_ecma_visit::{Visit, VisitWith};
+
+    struct ImportMeta(bool);
+    impl Visit for ImportMeta {
+        fn visit_meta_prop_expr(&mut self, node: &ast::MetaPropExpr) {
+            self.0 |= node.kind == ast::MetaPropKind::ImportMeta;
+        }
+    }
+    let erased = |decl: &ast::Decl| match decl {
+        ast::Decl::TsInterface(_) | ast::Decl::TsTypeAlias(_) => true,
+        ast::Decl::Class(class) => class.declare,
+        ast::Decl::Fn(function) => function.declare,
+        ast::Decl::Var(var) => var.declare,
+        ast::Decl::TsEnum(decl) => decl.declare,
+        ast::Decl::TsModule(module) => module.declare,
+        ast::Decl::Using(_) => false,
+    };
+    let declares = |item: &ast::ModuleItem| match item {
+        ast::ModuleItem::Stmt(_) => false,
+        ast::ModuleItem::ModuleDecl(decl) => match decl {
+            ast::ModuleDecl::Import(import) => !import.type_only,
+            ast::ModuleDecl::ExportDecl(export) => !erased(&export.decl),
+            ast::ModuleDecl::ExportNamed(export) => !export.type_only,
+            ast::ModuleDecl::ExportAll(export) => !export.type_only,
+            ast::ModuleDecl::ExportDefaultDecl(export) => {
+                !matches!(export.decl, ast::DefaultDecl::TsInterfaceDecl(_))
+            }
+            // `import a = N.b` is a variable and `import a = require()`,
+            // `export =` are CommonJS.
+            ast::ModuleDecl::TsImportEquals(import) => import.is_export && !import.is_type_only,
+            ast::ModuleDecl::TsExportAssignment(_) | ast::ModuleDecl::TsNamespaceExport(_) => false,
+            ast::ModuleDecl::ExportDefaultExpr(_) => true,
+        },
+    };
+
+    let source = reads::read_to_string(path).ok()?;
+    // The compilation proper prints the warnings.
+    let mut warnings = Vec::new();
+    let name = path.to_string_lossy();
+    let module =
+        perry_parser::parse_typescript_with_warnings(&source, &name, &mut warnings).ok()?;
+    let mut meta = ImportMeta(false);
+    module.visit_with(&mut meta);
+    Some(meta.0 || module.body.iter().any(declares) || awaits_at_top_level(&module))
 }
 
 /// Does `source` `await` outside every function (ES module syntax)?
 fn has_top_level_await(source: &str, path: &std::path::Path) -> bool {
+    perry_parser::parse_typescript(source, &path.to_string_lossy())
+        .is_ok_and(|module| awaits_at_top_level(&module))
+}
+
+fn awaits_at_top_level(module: &swc_ecma_ast::Module) -> bool {
     use swc_ecma_ast as ast;
     use swc_ecma_visit::{Visit, VisitWith};
 
@@ -146,11 +258,9 @@ fn has_top_level_await(source: &str, path: &std::path::Path) -> bool {
         fn visit_setter_prop(&mut self, _: &ast::SetterProp) {}
     }
 
-    perry_parser::parse_typescript(source, &path.to_string_lossy()).is_ok_and(|module| {
-        let mut found = TopLevelAwait(false);
-        module.visit_with(&mut found);
-        found.0
-    })
+    let mut found = TopLevelAwait(false);
+    module.visit_with(&mut found);
+    found.0
 }
 
 /// Does the comment/string-masked `source` read `exports` or `module` as an
@@ -287,9 +397,7 @@ fn skip_js_trivia(mut source: &str) -> &str {
     loop {
         source = source.trim_start();
         if let Some(comment) = source.strip_prefix("//") {
-            let Some(end) =
-                comment.find(|ch: char| matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
-            else {
+            let Some(end) = comment.find(['\n', '\r', '\u{2028}', '\u{2029}']) else {
                 return "";
             };
             source = &comment[end..];
@@ -303,6 +411,33 @@ fn skip_js_trivia(mut source: &str) -> &str {
             continue;
         }
         return source;
+    }
+}
+
+/// Tells the code of a source from the text it holds: a scan for a statement
+/// also finds it in a comment, a string or a template literal, where it is none.
+pub(super) struct CodeText<'a> {
+    source: &'a str,
+    masked: std::cell::OnceCell<String>,
+}
+
+impl<'a> CodeText<'a> {
+    pub(super) fn of(source: &'a str) -> Self {
+        Self {
+            source,
+            masked: Default::default(),
+        }
+    }
+
+    /// Does the first word of `range` stand in code?
+    pub(super) fn holds(&self, range: std::ops::Range<usize>) -> bool {
+        let word = |b: u8| b == b'_' || b == b'$' || b.is_ascii_alphanumeric();
+        let bytes = &self.source.as_bytes()[range.clone()];
+        let Some(at) = bytes.iter().position(|b| word(*b)) else {
+            return false;
+        };
+        let masked = (self.masked).get_or_init(|| strip_comments_and_strings(self.source));
+        masked.as_bytes().get(range.start + at) == bytes.get(at)
     }
 }
 
@@ -513,7 +648,16 @@ pub(crate) fn strip_comments_and_strings(source: &str) -> String {
 /// `import`/`export` lives inside a string literal that `strip_comments_and_strings`
 /// failed to mask (e.g. a desynced regex); we accept that risk since the
 /// alternative is `ImportExportInScript` on real Rollup/esbuild output.
+///
+/// A statement that starts with `import(...)` is no such syntax: the call is an
+/// expression that any script may contain.
 pub fn has_top_level_esm(source: &str) -> bool {
+    has_top_level_esm_or(source, false)
+}
+
+/// [`has_top_level_esm`], or, with `import_calls`, a top-level statement that
+/// starts with `import(...)`.
+fn has_top_level_esm_or(source: &str, import_calls: bool) -> bool {
     fn is_ident_start(b: u8) -> bool {
         b == b'_' || b == b'$' || b.is_ascii_alphabetic()
     }
@@ -562,7 +706,9 @@ pub fn has_top_level_esm(source: &str) -> bool {
                 }
                 if stmt_start && depth == 0 {
                     let word = &source[start..i];
+                    let call = word == "import" && source[i..].trim_start().starts_with('(');
                     if (word == "import" || word == "export")
+                        && (!call || import_calls)
                         && starts_with_esm_keyword(&source[start..], word)
                     {
                         return true;
@@ -812,7 +958,46 @@ mod import_meta_tests {
 
 #[cfg(test)]
 mod declared_format_tests {
-    use super::declared_module_format_is_esm;
+    use super::{declared_module_format_is_esm, module_syntax_is_esm};
+
+    #[test]
+    fn syntax_that_typescript_erases_is_no_es_module_syntax() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("main.ts");
+        for (source, esm) in [
+            ("export {};", Some(true)),
+            ("console.log(import.meta.url);", Some(true)),
+            ("function f() { return import.meta; }", Some(true)),
+            ("import \"node:fs\";", Some(true)),
+            ("import { type A } from \"./a\";", Some(true)),
+            ("export { type A }; type A = 1;", Some(true)),
+            ("export const a = 1;", Some(true)),
+            ("await 1;", Some(true)),
+            ("console.log(1);", Some(false)),
+            ("import type { A } from \"./a\";", Some(false)),
+            ("export type A = 1; export interface B {}", Some(false)),
+            ("export declare const a: number;", Some(false)),
+            ("export default interface A {}", Some(false)),
+            ("export default class {}", Some(true)),
+            ("import(\"node:fs\");", Some(false)),
+            ("async () => { await 1; };", Some(false)),
+            (
+                "import A = N.x; namespace N { export const x = 1; }",
+                Some(false),
+            ),
+            (
+                "export import A = N.x; namespace N { export const x = 1; }",
+                Some(true),
+            ),
+            ("import fs = require(\"node:fs\");", Some(false)),
+            ("export = 1;", Some(false)),
+            ("#!/usr/bin/env node\nexport {};", Some(true)),
+            ("let = = 1", None),
+        ] {
+            std::fs::write(&path, source).expect("source");
+            assert_eq!(module_syntax_is_esm(&path), esm, "{source}");
+        }
+    }
 
     #[test]
     fn extension_then_nearest_package_type_declares_the_format() {

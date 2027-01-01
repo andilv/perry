@@ -23,7 +23,7 @@
 //!   operand of `%` (its dividend: the result has its sign), `Math.sign`,
 //!   `Math.min`/`max`, a ToNumeric operand without an integer rule (`/`,
 //!   `**`); every `Cons` not classified below; a field or element slot of an
-//!   object that escapes, is hard, foreign, ⊤ or a marker (unknown code reads
+//!   object that escapes, is hard, foreign, ⊤ (unknown code reads
 //!   it); the elements of a spread argument array of an observing callee.
 //! - **Absorbing uses** (no seed, no flow): `===`, `==`, relational compares,
 //!   truthiness, index keys, bitwise operands, `Math.abs`, `Math.imul`,
@@ -38,7 +38,7 @@
 //!
 //! `PERRY_FACTS_ZERO_SIGN=0`: the strict rules; nothing here runs.
 
-use crate::model::{prim, Cons, Model, NodeId, Protocol, RangeOp, TokKind, NO_NODE, TOP};
+use crate::model::{Cons, Model, NO_NODE, NodeId, Protocol, RangeOp, TOP, TokKind, prim};
 
 /// Check mode (`Model::zs_record`), after the demand solve and before the
 /// settle: the absorb claims (`Model::zs_absorbs`). A node with the `-0` bit
@@ -54,7 +54,7 @@ fn record_absorbs(m: &mut Model) {
     let mut absorbs = std::collections::HashSet::new();
     let mut kinds = [0u32; 3];
     for (src, node) in m.nodes.iter().enumerate() {
-        if !node.range.nz || node.zsign() {
+        if !node.range().nz || node.zsign() {
             continue;
         }
         for c in node.cons.iter() {
@@ -92,10 +92,7 @@ const BOUND: u32 = u32::MAX - 1;
 /// and a summarized run's result (`demand::solve`). On with the tolerance;
 /// `PERRY_FACTS_FILTER_DEMAND=0` measures the tolerance without it.
 pub(crate) fn filter_demand() -> bool {
-    !matches!(
-        std::env::var("PERRY_FACTS_FILTER_DEMAND").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    perry_hir::fact_flags::switch_on("PERRY_FACTS_FILTER_DEMAND")
 }
 
 /// What a constraint on node `n` does with the sign of a zero `n` holds.
@@ -153,7 +150,7 @@ fn classify(m: &Model, n: NodeId, c: &Cons, ruled: &mut Ruled) -> Use {
             | RangeOp::Gate
             | RangeOp::Integral
             | RangeOp::ToNumber => {
-                let r = m.nodes[dst as usize].range;
+                let r = m.nodes[dst as usize].range();
                 if r.nz || (r.is_top() && !m.zero_sign_top_sabotage) {
                     Use::To(dst)
                 } else {
@@ -203,30 +200,25 @@ fn classify(m: &Model, n: NodeId, c: &Cons, ruled: &mut Ruled) -> Use {
         | Cons::CallableValues { dst }
         | Cons::StackOverride { dst }
         | Cons::NotObjectProto { dst }
+        | Cons::PlainProto { dst, .. }
         | Cons::NotInstance { dst, .. }
         | Cons::MemberOf { dst, .. }
+        | Cons::Meet { dst, .. }
         | Cons::NotRegExp { dst }
         | Cons::ProtoObjects { dst }
         | Cons::NotNull { dst }
- | Cons::RecordEntry { dst }
+ | Cons::RecordEntry { dst, .. }
  | Cons::ArrayRecordEntry { dst }
  | Cons::SpreadOther { dst }
  | Cons::SpreadPosSrc { dst }
  | Cons::EventsPart { dst, .. }
  | Cons::SpreadForeign { dst, .. }
         | Cons::TypeIs { dst, .. }
+        | Cons::StrEqual { dst, .. }
         | Cons::Objects { dst }
         | Cons::TypeofObject { dst, .. }
         | Cons::Brand { dst, .. }
         | Cons::NotUndefined { dst } => Use::To(dst),
-        Cons::RetInto { call, .. } | Cons::ArgInto { call, .. } => {
-            let ret = m.calls[call as usize].ret;
-            if ret == NO_NODE {
-                Use::Absorb
-            } else {
-                Use::To(ret)
-            }
-        }
         Cons::Implicit { proto, .. } => match proto {
             // ToPrimitive of a Number is the Number; what it feeds is its
             // own use.
@@ -246,16 +238,19 @@ fn classify(m: &Model, n: NodeId, c: &Cons, ruled: &mut Ruled) -> Use {
         | Cons::DeleteKeyed { .. }
         | Cons::ElemUndef { .. }
         | Cons::LenIndex { .. }
+        | Cons::RestLen { .. }
         | Cons::LenPermuted { .. }
         | Cons::CopyLen { .. }
         | Cons::ArrayLenArg { .. }
         | Cons::CaseMap { .. }
+        | Cons::TextOp { .. }
         | Cons::ConsoleFormat { .. }
         | Cons::Raise { .. } | Cons::HandRaise { .. }
         | Cons::Identity { .. }
         | Cons::MapKeyed { .. }
+        // Objects only.
+        | Cons::KeySplit { .. }
         | Cons::Detached
-        | Cons::WalkLive
         | Cons::HasProp { .. }
         | Cons::OwnProp { .. }
         | Cons::DeleteIdx { .. }
@@ -273,6 +268,7 @@ fn classify(m: &Model, n: NodeId, c: &Cons, ruled: &mut Ruled) -> Use {
         // calling, constructing or defining on a Number throws or does
         // nothing with it.
         Cons::Store { .. }
+        | Cons::RestSpread { .. }
         | Cons::BirthField { .. }
         | Cons::Spread { .. }
         | Cons::SpreadFrom { .. }
@@ -286,6 +282,7 @@ fn classify(m: &Model, n: NodeId, c: &Cons, ruled: &mut Ruled) -> Use {
         | Cons::AddsKeys
         | Cons::Call { .. }
         | Cons::New { .. }
+        | Cons::NewViewSpecies { .. }
         | Cons::NewProgram { .. }
         | Cons::ReflectNew { .. }
         | Cons::ReflectNewTarget { .. }
@@ -296,6 +293,7 @@ fn classify(m: &Model, n: NodeId, c: &Cons, ruled: &mut Ruled) -> Use {
         | Cons::ThisTo { .. }
         | Cons::DeleteKey { .. }
         | Cons::DefineKey { .. }
+        | Cons::NoGetter { .. }
         | Cons::DefineAll { .. }
         | Cons::DefineDesc { .. }
         | Cons::CreateProto { .. }
@@ -329,8 +327,10 @@ fn classify(m: &Model, n: NodeId, c: &Cons, ruled: &mut Ruled) -> Use {
         | Cons::Captures { .. }
         | Cons::ObjTagProbe { .. }
         | Cons::StrReplace { .. }
+        | Cons::StrSplit { .. }
         | Cons::StrIndex { .. }
         | Cons::StrSubstring { .. }
+        | Cons::StrAt { .. }
         | Cons::ClassReplace { .. }
         | Cons::RegExpPattern { .. }
         | Cons::ViewedBuffer { .. }
@@ -352,58 +352,13 @@ fn classify(m: &Model, n: NodeId, c: &Cons, ruled: &mut Ruled) -> Use {
         // code with the Number as `this` (`(-0).toLocaleString()` is "-0");
         // escapes, runtime stores, other units' contracts and a ⊤ result's
         // trigger hand the value to code the solve does not see.
-        Cons::Load { .. } | Cons::ExportsLoad { .. }
-        | Cons::ProtoKey { .. }
-        | Cons::OwnValues { .. }
-        | Cons::MapEntryAt { .. }
-        | Cons::OwnDescriptor { .. }
-        | Cons::OwnDescs { .. }
-        | Cons::Chain { .. }
-        | Cons::EnumChain { .. }
-        | Cons::EnumLoad { .. }
-        | Cons::ForInAcc { .. }
-        | Cons::DescriptorKey { .. }
-        | Cons::ForInMeet { .. }
-        | Cons::IdxLoad { .. }
-        | Cons::IdxOwnLoad { .. }
-        | Cons::MCall { .. }
-        | Cons::IdxMCall { .. }
-        | Cons::CallThis { .. }
-        | Cons::NativeThis { .. }
-        | Cons::ThisInst { .. }
-        | Cons::ThisFrom { .. }
-        | Cons::Super { .. }
-        | Cons::SuperFrom { .. }
-        | Cons::ReflectRecv { .. }
-        | Cons::AnnexBLookup { .. }
-        | Cons::HasInstance { .. }
-        | Cons::BoundCall { .. }
-        | Cons::Miss { .. }
-        | Cons::TopSink { .. }
-        | Cons::InterpRuns { .. }
-        | Cons::RuntimeStore { .. }
-        | Cons::HandOver { .. }
-        | Cons::StoreOut { .. }
-        | Cons::OwnOnly { .. }
-        | Cons::CallerValue { .. }
-        | Cons::ContractThis { .. }
-        | Cons::OverrideThis { .. }
-        | Cons::TopIfAny { .. }
-        | Cons::RequireSpec { .. }
-        | Cons::ImportSpec { .. } => Use::Observe,
+        Cons::Load { .. } | Cons::ExportsLoad { .. } | Cons::ProtoKey { .. } | Cons::OwnValues { .. } | Cons::JsonOwn { .. } | Cons::MapEntryAt { .. } | Cons::OwnDescriptor { .. } | Cons::OwnDescs { .. } | Cons::Chain { .. } | Cons::EnumChain { .. } | Cons::EnumLoad { .. } | Cons::ForInAcc { .. } | Cons::DescriptorKey { .. } | Cons::ForInMeet { .. } | Cons::IdxLoad { .. } | Cons::IdxOwnLoad { .. } | Cons::MCall { .. } | Cons::IdxMCall { .. } | Cons::CallThis { .. } | Cons::NativeThis { .. } | Cons::ThisInst { .. } | Cons::ThisFrom { .. } | Cons::Super { .. } | Cons::SuperFrom { .. } | Cons::ReflectRecv { .. } | Cons::AnnexBLookup { .. } | Cons::HasInstance { .. } | Cons::BoundCall { .. } | Cons::TopSink { .. } | Cons::InterpRuns { .. } | Cons::RuntimeStore { .. } | Cons::TopIfAny { .. } | Cons::RequireSpec { .. } | Cons::ImportSpec { .. } => Use::Observe,
     }
 }
 
 /// A slot of token `t` some code the solve does not see may read.
 fn unseen_slot(m: &Model, t: crate::model::Tok) -> bool {
-    if t == TOP || m.is_marker(t) || m.bare_marker(t) || m.is_escaped(t) || m.hard.contains_key(&t)
-    {
-        return true;
-    }
-    match m.toks[t as usize] {
-        TokKind::Obj(tm, _) => m.foreign.contains_key(&tm),
-        _ => false,
-    }
+    t == TOP || m.is_escaped(t) || m.hard.contains_key(&t)
 }
 
 /// The views of one Array's element storage (`Model::field_any`, what index
@@ -542,7 +497,7 @@ pub(crate) fn solve(m: &mut Model, copies: &crate::copies::Copies, slots: bool) 
     known.extend(m.field_any.values().copied());
     for f in &m.funcs {
         known.extend(f.params.iter().copied());
-        known.push(f.ret);
+        known.extend([f.ret, f.rest_ret()]);
     }
     // The nodes with the bit, and the edges no node of their source lists:
     // a guard's test names the operand it delivers (`Use::Test`).
@@ -552,14 +507,15 @@ pub(crate) fn solve(m: &mut Model, copies: &crate::copies::Copies, slots: bool) 
         if nd.param() || nd.result() {
             known.push(i as NodeId);
         }
-        if nd.range.nz {
+        if nd.range().nz {
             signed.push(i as NodeId);
         }
         for c in nd.cons.iter() {
             match c {
-                Cons::RetInto { .. } => known.push(i as NodeId),
                 Cons::Plus { num, .. } => known.push(*num),
-                Cons::Guard { from, dst, .. } => aside.push((*from, *dst)),
+                Cons::Guard { from, dst, .. } | Cons::Meet { arg: from, dst, .. } => {
+                    aside.push((*from, *dst))
+                }
                 _ => {}
             }
         }
@@ -626,6 +582,9 @@ pub(crate) fn solve(m: &mut Model, copies: &crate::copies::Copies, slots: bool) 
     let mut work: Vec<NodeId> = Vec::new();
     let mut next: Vec<NodeId> = Vec::new();
     while let Some(src) = asked.pop() {
+        if m.stopped() {
+            return 0;
+        }
         if std::mem::replace(&mut met[src as usize], true) {
             continue;
         }
@@ -675,6 +634,9 @@ pub(crate) fn solve(m: &mut Model, copies: &crate::copies::Copies, slots: bool) 
         Vec::new()
     };
     while let Some(d) = work.pop() {
+        if m.stopped() {
+            return 0;
+        }
         let at = edges.partition_point(|&(x, _)| x < d);
         for &(_, s) in edges[at..].iter().take_while(|e| e.0 == d) {
             let node = &mut m.nodes[s as usize];
@@ -698,11 +660,11 @@ pub(crate) fn solve(m: &mut Model, copies: &crate::copies::Copies, slots: bool) 
     for i in signed {
         let nd = &mut m.nodes[i as usize];
         if nd.zsign() {
-            nd.range = crate::model::Iv::TOP;
+            nd.set_range(crate::model::Iv::TOP);
         } else {
-            nd.range = nd.range.strip();
+            nd.set_range(nd.range().strip());
             nd.set_zs_tol(true);
-            tolerated += (nd.prim & prim::NUM != 0) as u32;
+            tolerated += (nd.prim & prim::NUM != 0 && !nd.shared_relay()) as u32;
         }
     }
     tolerated

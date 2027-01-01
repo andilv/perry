@@ -141,9 +141,11 @@ fn cached_constfn_key_add_refuses_wrong_body_unsafe_this_and_deprecation() {
             9.0f64.to_bits(),
             value::TAG_UNDEFINED,
         ] {
-            assert!(receiver
-                .with_mut_ptr(|receiver_ptr| admit_or_store(receiver_ptr, pred, hit, value))
-                .is_none());
+            assert!(
+                receiver
+                    .with_mut_ptr(|receiver_ptr| admit_or_store(receiver_ptr, pred, hit, value))
+                    .is_none()
+            );
             assert_eq!(
                 receiver.with_mut_ptr(|receiver_ptr| shapes::object_shape_stamp(receiver_ptr)),
                 pred
@@ -155,17 +157,21 @@ fn cached_constfn_key_add_refuses_wrong_body_unsafe_this_and_deprecation() {
                 value::TAG_UNDEFINED
             );
         }
-        assert!(shapes::shape_record_for_word(hit.2)
-            .unwrap()
-            .deprecate_special_to_any(hit.1));
-        assert!(receiver
-            .with_mut_ptr(|receiver_ptr| admit_or_store(
-                receiver_ptr,
-                pred,
-                hit,
-                closure.with_mut_ptr(|closure_ptr| bits(closure_ptr))
-            ))
-            .is_none());
+        assert!(
+            shapes::shape_record_for_word(hit.2)
+                .unwrap()
+                .deprecate_special_to_any(hit.1)
+        );
+        assert!(
+            receiver
+                .with_mut_ptr(|receiver_ptr| admit_or_store(
+                    receiver_ptr,
+                    pred,
+                    hit,
+                    closure.with_mut_ptr(|closure_ptr| bits(closure_ptr))
+                ))
+                .is_none()
+        );
         assert_eq!(
             receiver.with_mut_ptr(|receiver_ptr| shapes::object_shape_stamp(receiver_ptr)),
             pred
@@ -185,14 +191,14 @@ fn cached_constfn_key_add_moves_receiver_and_current_closure() {
 }
 
 #[test]
-fn cached_constfn_key_add_long_key_safely_falls_back_after_relocation() {
-    moving_roundtrip("cached_cf_long_moving_method", 0);
+fn cached_constfn_key_add_reuses_the_edge_of_a_long_live_key() {
+    // The edge names a long key by its address, which a live key keeps.
+    moving_roundtrip("cached_cf_long_moving_method", 1);
 }
 
 fn moving_roundtrip(method_key: &str, expected_cached_stamps: u64) {
     let _guard = gc::CopyingNurseryTestGuard::new(0);
     let _triggers = gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _forced = gc::knob_overrides::ForcedEvacuationTestGuard::on();
     gc::register_runtime_handle_root_scanner_for_tests();
     gc::gc_register_mutable_root_scanner(object::scan_object_cache_roots_mut);
     gc::gc_register_mutable_root_scanner(object::scan_shape_cache_roots_mut);
@@ -233,15 +239,15 @@ fn moving_roundtrip(method_key: &str, expected_cached_stamps: u64) {
         // Only scalar old-address observations cross collection. Both handles
         // reload after the same real copying minor, before any dereference.
         let ((_, moved_closure), moved_receiver) = second.across_mut::<ObjectHeader, _>(|| {
-            b.across_mut::<closure::ClosureHeader, _>(|| gc::gc_collect_minor())
+            b.across_mut::<closure::ClosureHeader, _>(gc::gc_collect_minor)
         });
-        assert_ne!(
-            moved_receiver as usize, original_receiver,
-            "pre-store receiver must move"
+        assert!(
+            crate::gc::kept_in_place(moved_receiver as usize, original_receiver),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
         );
-        assert_ne!(
-            moved_closure as usize, original_closure,
-            "incoming closure root must refresh"
+        assert!(
+            crate::gc::kept_in_place(moved_closure as usize, original_closure),
+            "the incoming closure's root must keep it in place across the collection"
         );
         assert_eq!(
             second.with_mut_ptr(|second_ptr| field_rep_store::object_slot_rep(second_ptr, 0)),
@@ -268,7 +274,7 @@ fn moving_roundtrip(method_key: &str, expected_cached_stamps: u64) {
         assert_eq!(
             shapes::test_cached_transition_stamps(),
             expected_cached_stamps,
-            "content keys reuse the cache; relocated pointer keys safely miss"
+            "content keys and live pointer keys reuse the cached edge"
         );
         shapes::test_reset_cached_transition_stamps();
         let before_receiver = second.with_mut_ptr::<ObjectHeader, _>(|obj| obj as usize);
@@ -280,20 +286,19 @@ fn moving_roundtrip(method_key: &str, expected_cached_stamps: u64) {
                 1,
             )
         });
-        let (_, moved_receiver) = second.across_mut::<ObjectHeader, _>(|| gc::gc_collect_minor());
+        let (_, moved_receiver) = second.across_mut::<ObjectHeader, _>(gc::gc_collect_minor);
         field_rep_store::assert_field_rep_lanes(
             moved_receiver,
             shapes::object_shape_record(moved_receiver),
             1,
         );
-        assert_ne!(
-            moved_receiver as usize, before_receiver,
-            "post-store receiver must move"
+        assert!(
+            crate::gc::kept_in_place(moved_receiver as usize, before_receiver),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
         );
-        assert_ne!(
-            slot(moved_receiver) as usize,
-            before_closure,
-            "SPECIAL current closure slot must rewrite"
+        assert!(
+            crate::gc::kept_in_place(slot(moved_receiver) as usize, before_closure),
+            "SPECIAL current closure slot keeps its closure, reached through the receiver"
         );
         assert_eq!(
             second.with_mut_ptr(|second_ptr| shapes::object_shape_stamp(second_ptr)),
@@ -407,7 +412,6 @@ fn slow_constfn_key_add_survives_collection_inside_each_publish() {
 fn slow_key_add_with_collections(method_key: &str, collections: u32) {
     let _guard = gc::CopyingNurseryTestGuard::new(0);
     let _triggers = gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _forced = gc::knob_overrides::ForcedEvacuationTestGuard::on();
     let _verify = gc::knob_overrides::VerifyEvacuationTestGuard::on();
     gc::register_runtime_handle_root_scanner_for_tests();
     gc::gc_register_mutable_root_scanner(object::scan_object_cache_roots_mut);
@@ -447,10 +451,12 @@ fn slow_key_add_with_collections(method_key: &str, collections: u32) {
             0,
             "{method_key}: every armed collection must run inside the slow key-add"
         );
-        assert_ne!(
-            obj.with_mut_ptr::<ObjectHeader, _>(|o| o as usize),
-            original,
-            "{method_key}: the receiver must move inside the publish"
+        assert!(
+            crate::gc::kept_in_place(
+                obj.with_mut_ptr::<ObjectHeader, _>(|o| o as usize),
+                original
+            ),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
         );
         let stamp = obj.with_mut_ptr(|o| shapes::object_shape_stamp(o));
         let record = shapes::shape_descriptor_for_word(stamp).expect("stamped record");
@@ -478,7 +484,7 @@ fn slow_key_add_with_collections(method_key: &str, collections: u32) {
         });
         // One more evacuation: a stale SPECIAL slot or stamp left in
         // from-space would surface here.
-        let (_, moved) = obj.across_mut::<ObjectHeader, _>(|| gc::gc_collect_minor());
+        let (_, moved) = obj.across_mut::<ObjectHeader, _>(gc::gc_collect_minor);
         assert_eq!(capture_body(slot(moved), closure::JsThis::UNDEFINED), 41.0);
     }
 }

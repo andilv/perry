@@ -27,7 +27,7 @@ pub(crate) fn private_member_access_hints_unwind_to(sp: usize) {
     });
 }
 
-#[cfg(any(test, target_os = "wasi"))]
+#[cfg(any(target_os = "wasi", all(test, not(windows))))]
 pub(crate) fn private_member_access_hints_restore_depth(depth: usize) {
     PRIVATE_MEMBER_ACCESS_HINTS.with(|hints| {
         hints.borrow_mut().restore_depth(depth);
@@ -160,19 +160,7 @@ pub(crate) fn private_member_get_by_name(
             1 => {
                 if hint.is_static {
                     let _ = take_private_method_owner_hint(&name);
-                    let brand = current_private_lexical_brand(hint.class_id)
-                        .map(f64::from_bits)
-                        .or_else(|| {
-                            private_evaluation_brand(receiver, hint.class_id).map(f64::from_bits)
-                        })
-                        .unwrap_or(receiver);
-                    return Some(
-                        super::super::native_module::class_private_static_method_value_for_name(
-                            hint.class_id,
-                            &name,
-                            brand,
-                        ),
-                    );
+                    return Some(private_static_method_value(hint.class_id, &name, receiver));
                 }
                 let stable_name =
                     super::super::native_module::intern_class_method_name(hint.class_id, &name);
@@ -197,6 +185,15 @@ pub(crate) fn private_member_get_by_name(
             _ => None,
         }
     }
+}
+
+/// The function object `receiver.#name` reads for private static method `name`
+/// of `class_id`, in the evaluation the running code belongs to.
+pub(crate) fn private_static_method_value(class_id: u32, name: &str, receiver: f64) -> f64 {
+    let brand = current_private_lexical_brand(class_id)
+        .or_else(|| private_evaluation_brand(receiver, class_id))
+        .map_or(receiver, f64::from_bits);
+    super::super::native_module::class_private_static_method_value_for_name(class_id, name, brand)
 }
 
 /// Invoke a guarded private method from the fused `receiver.#method(args)`
@@ -230,6 +227,12 @@ pub(crate) unsafe fn private_member_call_by_name(
         .map(f64::from_bits)
         .or_else(|| private_evaluation_brand_value(receiver_value))
         .unwrap_or_else(|| f64::from_bits(crate::value::TAG_UNDEFINED));
+    super::super::class_registry::borrowed_method::enter_borrowed_method(
+        class_id,
+        func_ptr,
+        Some(private_brand),
+        receiver_value,
+    );
     let this_bits = receiver_value.to_bits();
     let this = if (this_bits >> 48) == 0x7FFD {
         (this_bits & crate::value::POINTER_MASK) as i64
@@ -242,9 +245,11 @@ pub(crate) unsafe fn private_member_call_by_name(
             this,
             args_ptr,
             args_len,
-            param_count,
-            has_synthetic_arguments,
-            has_rest,
+            MethodParams {
+                param_count,
+                has_synthetic_arguments,
+                has_rest,
+            },
             private_brand,
         ),
     )
@@ -339,7 +344,7 @@ fn static_template_brand(obj: f64, declaring_class_id: u32) -> bool {
         return false;
     }
     let object = JSValue::from_bits(obj.to_bits()).as_pointer::<ObjectHeader>();
-    !object.is_null() && js_object_get_class_id(object) == declaring_class_id
+    !object.is_null() && crate::object::object_member_class_id(object) == declaring_class_id
 }
 
 /// If the lexical class evaluation can be recovered from `brand_owner`,
@@ -365,7 +370,7 @@ fn private_evaluation_brand_matches(
         return Some(true);
     }
 
-    if let Some(expected) = current_private_lexical_brand(declaring_class_id) {
+    if let Some(expected) = running_evaluation(declaring_class_id, Some(brand_owner)) {
         return Some(private_evaluation_brand_is(obj, expected));
     }
 
@@ -438,6 +443,23 @@ pub extern "C" fn js_private_brand_check(
     {
         return true_value;
     }
+    if is_static == 0
+        && unsafe {
+            evaluated_private_hit(
+                obj,
+                brand_owner,
+                declaring_class_id,
+                field_name_bytes,
+                kind == 0,
+            )
+        }
+        .is_some_and(|(object, slot)| {
+            slot == NO_ELEMENT_SLOT
+                || unsafe { *private_slot_address(object, slot) } != crate::value::TAG_HOLE
+        })
+    {
+        return true_value;
+    }
     let interned = intern_private_name(field_name_bytes);
     let owned_name;
     let field_name_ptr = match interned {
@@ -449,7 +471,9 @@ pub extern "C" fn js_private_brand_check(
     };
     let scope = crate::gc::RuntimeHandleScope::new();
     let obj_root = scope.root_nanbox_f64(obj);
-    let _owner = PrivateHintBrandScope::new(private_access_owner(brand_owner, declaring_class_id));
+    let brand_owner_root = scope.root_nanbox_f64(brand_owner);
+    let owner_scope =
+        PrivateHintBrandScope::new(private_access_owner(brand_owner, declaring_class_id));
     let has_declaring_brand = if is_static != 0 {
         private_evaluation_brand_matches(obj, brand_owner, declaring_class_id)
             .unwrap_or_else(|| static_template_brand(obj, declaring_class_id))
@@ -474,6 +498,18 @@ pub extern "C" fn js_private_brand_check(
             return false_value;
         }
     }
+    drop(owner_scope);
+    if is_static == 0 {
+        unsafe {
+            evaluated_private_learn(
+                obj_root.get_nanbox_f64(),
+                brand_owner_root.get_nanbox_f64(),
+                declaring_class_id,
+                field_name_bytes,
+                kind == 0,
+            )
+        };
+    }
 
     true_value
 }
@@ -486,7 +522,7 @@ fn throw_private_type_error(msg: &str) -> ! {
         msg.as_ptr(),
         msg.len() as u32,
     ));
-    let err = s.with_mut_ptr::<crate::StringHeader, _>(|s| crate::error::CoreError::type_error(s));
+    let err = s.with_mut_ptr::<crate::StringHeader, _>(crate::error::CoreError::type_error);
     let v = err;
     crate::exception::throw_core(v)
 }
@@ -566,14 +602,21 @@ pub extern "C" fn js_private_lexical_brand_capture(receiver: f64, is_static: i32
     // Static dispatch keeps its lexical owner separately from explicit this.
     // Prefer it only for static members: an instance generator created from a
     // static method must retain the instance method's own lexical environment.
-    if is_static != 0 {
-        if let Some(owner) = super::super::static_private_owner_current() {
-            return owner;
-        }
+    if is_static != 0
+        && let Some(owner) = super::super::static_private_owner_current()
+    {
+        return owner;
     }
     PRIVATE_LEXICAL_BRAND_STACK
         .with(|stack| stack.borrow().last().copied())
-        .map(f64::from_bits)
+        // `undefined`, and the entry of a caller: the receiver answers.
+        .filter(|&[brand, own, _]| {
+            brand != crate::value::TAG_UNDEFINED
+                && (own == 0
+                    || own == receiver.to_bits()
+                    || private_evaluation_brand_value(receiver).is_none())
+        })
+        .map(|[brand, ..]| f64::from_bits(brand))
         .or_else(|| private_evaluation_brand_value(receiver))
         .unwrap_or_else(|| f64::from_bits(crate::value::TAG_UNDEFINED))
 }
@@ -583,8 +626,9 @@ pub extern "C" fn js_private_lexical_brand_capture(receiver: f64, is_static: i32
 /// (`caller_frame_mark`), which pops it in a `finally`.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn js_private_lexical_brand_push(brand: f64) -> f64 {
-    private_lexical_brand_push_at(crate::exception::caller_frame_mark(), brand);
+pub extern "C" fn js_private_lexical_brand_push(brand: f64, this: f64) -> f64 {
+    let mark = crate::exception::caller_frame_mark();
+    push_lexical_brand(mark, brand, [this.to_bits(), ENTERED_OUTER]);
     f64::from_bits(crate::value::TAG_UNDEFINED)
 }
 
@@ -600,7 +644,7 @@ static KEEP_PRIVATE_LEXICAL_CAPTURE: extern "C" fn(f64, i32) -> f64 =
     js_private_lexical_brand_capture;
 #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)]
-static KEEP_PRIVATE_LEXICAL_PUSH: extern "C" fn(f64) -> f64 = js_private_lexical_brand_push;
+static KEEP_PRIVATE_LEXICAL_PUSH: extern "C" fn(f64, f64) -> f64 = js_private_lexical_brand_push;
 #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)]
 static KEEP_PRIVATE_LEXICAL_POP: extern "C" fn() -> f64 = js_private_lexical_brand_pop;
@@ -711,6 +755,85 @@ mod repeated_evaluation_tests {
                 u64::from(62_531u32),
                 "neither is the shared class's"
             );
+        }
+    }
+
+    /// A receiver built by a later evaluation lists the field under that
+    /// evaluation's name and lacks the template name a compiled read asks for.
+    /// The read entries must not take that for an absent property.
+    #[test]
+    fn the_read_entries_answer_a_field_stored_under_its_evaluation() {
+        unsafe {
+            const CID: u32 = 62_534;
+            let scope = crate::gc::RuntimeHandleScope::new();
+            let class = scope.root_nanbox_f64(class_object(CID));
+            let object = scope.root_raw_mut_ptr(crate::object::js_object_alloc_class_with_keys(
+                CID,
+                0,
+                1,
+                c"x".as_ptr().cast(),
+                2,
+            ));
+            object.with_mut_ptr::<ObjectHeader, _>(|object| {
+                stamp_private_evaluation_brand(object, class.get_nanbox_f64())
+            });
+            let field =
+                scope.root_string_ptr(crate::string::js_string_from_bytes(b"#v".as_ptr(), 2));
+            private_lexical_brand_push(class.get_nanbox_f64());
+            object.with_mut_ptr::<ObjectHeader, _>(|object| {
+                field.with_mut_ptr::<crate::StringHeader, _>(|field| {
+                    js_private_field_add(
+                        crate::value::js_nanbox_pointer(object as i64),
+                        CID,
+                        crate::value::js_nanbox_string(field as i64),
+                        7.0,
+                    )
+                })
+            });
+            // The chain ends at the receiver, so an absent key is proven absent.
+            object.with_mut_ptr::<ObjectHeader, _>(|object| {
+                crate::object::js_object_set_prototype_of(
+                    crate::value::js_nanbox_pointer(object as i64),
+                    f64::from_bits(crate::value::TAG_NULL),
+                )
+            });
+            let absent = crate::string::property_atom_from_bytes(b"noSuchKey");
+            let _held_absent = scope.root_string_ptr(absent);
+            let request = format!("#<perry:private-value:{CID}:#v>");
+            let atom = crate::string::property_atom_from_bytes(request.as_bytes());
+            let _held = scope.root_string_ptr(atom);
+            let read = |object: *mut ObjectHeader| {
+                crate::object::field_get_set::js_object_get_field_slow(object as i64, atom)
+            };
+            let keyed = |object: *mut ObjectHeader| {
+                crate::object::field_get_set::js_object_get_keyed_slow(
+                    crate::value::js_nanbox_pointer(object as i64),
+                    crate::value::js_nanbox_string(atom as i64),
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(object.with_mut_ptr(read), 7.0);
+            assert_eq!(object.with_mut_ptr(keyed), 7.0);
+            let found = object.with_mut_ptr::<ObjectHeader, _>(|object| {
+                use crate::object::layout_probe::lookup::{Key, Own, find};
+                matches!(find(object, Key::of_atom(atom)), Own::Other)
+            });
+            assert!(found, "a request is no key, so the lookup declines it");
+            // A method can have this public name, and no layout lists methods.
+            let hash_name = crate::string::property_atom_from_bytes(b"#m");
+            let _held_hash_name = scope.root_string_ptr(hash_name);
+            let declined = object.with_mut_ptr::<ObjectHeader, _>(|object| {
+                use crate::object::layout_probe::lookup::{Key, Own, find};
+                matches!(find(object, Key::of_atom(hash_name)), Own::Other)
+            });
+            assert!(declined, "the complete read decides a missing key with `#`");
+            let proven = object.with_mut_ptr::<ObjectHeader, _>(|object| {
+                use crate::object::layout_probe::lookup::{Key, Own, find};
+                matches!(find(object, Key::of_atom(absent)), Own::Absent)
+            });
+            assert!(proven, "the lookup proves another missing key absent");
+            private_lexical_brand_pop();
         }
     }
 
@@ -898,6 +1021,145 @@ mod repeated_evaluation_tests {
             private_lexical_brand_pop();
             assert_eq!(matches, Some(true));
             assert_eq!(private_evaluation_brand_matches(b, a, 62_532), Some(false));
+        }
+    }
+
+    /// A direct call of a compiled body pushes no entry: on an instance of
+    /// another evaluation, that instance answers, not the caller's entry.
+    #[test]
+    fn a_direct_body_belongs_to_the_evaluation_of_its_receiver() {
+        const CID: u32 = 62_538;
+        unsafe {
+            let (a, b) = (class_object(CID), class_object(CID));
+            let instance = |class| {
+                let object = crate::object::js_object_alloc(CID, 0);
+                stamp_private_evaluation_brand(object, class);
+                crate::value::js_nanbox_pointer(object as i64)
+            };
+            let (of_a, of_b) = (instance(a), instance(b));
+            let unknown = f64::from_bits(crate::value::TAG_UNDEFINED);
+            private_lexical_brand_push_for(crate::exception::frame_mark(), a, of_a);
+            let running = |this| running_evaluation_value(CID, this).map(f64::to_bits);
+            assert_eq!(running(of_a), Some(a.to_bits()));
+            assert_eq!(running(unknown), Some(a.to_bits()));
+            assert_eq!(running(of_b), None);
+            assert_eq!(private_access_owner(of_b, CID), Some(b.to_bits()));
+            // Only then may a call through a function object push none either.
+            assert!(receiver_answers_without_entry(of_b));
+            assert!(!receiver_answers_without_entry(of_a));
+            private_lexical_brand_pop();
+            assert!(receiver_answers_without_entry(of_a));
+            private_lexical_brand_push(a);
+            assert!(
+                !receiver_answers_without_entry(of_b),
+                "no receiver recorded"
+            );
+            private_lexical_brand_pop();
+        }
+    }
+
+    /// The first body after an entry is the one it was pushed for; a later one
+    /// on the same receiver was called directly and answers by the receiver.
+    #[test]
+    fn a_second_body_on_a_borrowed_receiver_hides_the_entry_of_the_first() {
+        const CID: u32 = 62_541;
+        unsafe {
+            let (a, b) = (class_object(CID), class_object(CID));
+            let instance = |class| {
+                let object = crate::object::js_object_alloc(CID, 0);
+                stamp_private_birth_evaluation_brand(object, class);
+                crate::value::js_nanbox_pointer(object as i64)
+            };
+            let (of_a, of_b) = (instance(a), instance(b));
+            assert!(is_built_by_evaluation(of_a, a) && is_built_by_evaluation(of_b, b));
+            assert!(!is_built_by_evaluation(of_a, b) && !is_built_by_evaluation(a, a));
+
+            TEMPLATE_EVALUATED_AGAIN.store(true, std::sync::atomic::Ordering::Relaxed);
+            let borrowed = || PERRY_BORROWED_RECEIVER.load(std::sync::atomic::Ordering::Relaxed);
+            note_borrowed_receiver(of_a, a);
+            assert_eq!(borrowed(), 0, "a member of its own evaluation");
+            note_borrowed_receiver(of_b, a);
+            assert_eq!(borrowed(), 1);
+
+            let running = |this| running_evaluation_value(CID, this).map(f64::to_bits);
+            private_lexical_brand_push_for(crate::exception::frame_mark(), a, of_b);
+            assert_eq!(js_direct_body_enter(of_b, 0), 0, "the borrowed body itself");
+            assert_eq!(js_direct_body_enter(of_a, 0), 0, "another receiver");
+            assert_eq!(js_direct_body_enter(of_b, 1), 0, "a private member");
+            assert_eq!(running(of_b), Some(a.to_bits()));
+            let entered = js_direct_body_enter(of_b, 0);
+            assert_ne!(entered, 0);
+            assert_eq!(js_direct_body_enter(of_b, 0), 0, "its second activation");
+            assert_eq!(running(of_b), None);
+            js_direct_body_leave(entered);
+            assert_eq!(running(of_b), Some(a.to_bits()));
+            private_lexical_brand_pop();
+        }
+    }
+
+    /// Entries for the classes around a body do not hide the entry that the call
+    /// of that body pushed in the frame below, and no other one.
+    #[test]
+    fn an_outer_entry_leads_to_the_own_entry_of_its_body() {
+        const OUTER: u32 = 62_543;
+        const NESTED: u32 = 62_544;
+        unsafe {
+            let (outer, nested) = (class_object(OUTER), class_object(NESTED));
+            let receiver = |cid| {
+                let object = crate::object::js_object_alloc(cid, 0);
+                crate::value::js_nanbox_pointer(object as i64)
+            };
+            let (this, other) = (receiver(NESTED), receiver(NESTED));
+            let mark = crate::exception::frame_mark();
+            let running = |cid| current_private_lexical_brand(cid);
+            private_lexical_brand_push_for(mark, nested, this);
+            push_lexical_brand(mark - 64, outer, [this.to_bits(), ENTERED_OUTER]);
+            assert_eq!(running(OUTER), Some(outer.to_bits()));
+            assert_eq!(running(NESTED), Some(nested.to_bits()));
+            assert!(sole_lexical_brand().is_none());
+            private_lexical_brand_pop();
+            push_lexical_brand(mark - 64, outer, [other.to_bits(), ENTERED_OUTER]);
+            assert_eq!(running(NESTED), None, "the entry of a caller");
+            private_lexical_brand_pop();
+            private_lexical_brand_pop();
+        }
+    }
+
+    /// The static owner is of a static body: a member that runs on an instance
+    /// is another body, called inside it.
+    #[test]
+    fn a_static_owner_does_not_answer_for_an_instance() {
+        const CID: u32 = 62_542;
+        let class = unsafe { class_object(CID) };
+        let object = crate::object::js_object_alloc(CID, 0);
+        let instance = crate::value::js_nanbox_pointer(object as i64);
+        crate::object::static_private_owner_push(class);
+        let owner = |this| crate::object::static_private_owner_for(this, CID).map(f64::to_bits);
+        assert_eq!(owner(instance), None);
+        let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
+        assert_eq!(owner(undefined), Some(class.to_bits()));
+        crate::object::static_private_owner_pop();
+    }
+
+    /// A nested class's body pushes an entry for each class around it, and a
+    /// name resolves by its class.
+    #[test]
+    fn the_entries_of_one_frame_name_several_classes() {
+        const OUTER: u32 = 62_539;
+        const MIDDLE: u32 = 62_540;
+        unsafe {
+            let (outer, middle) = (class_object(OUTER), class_object(MIDDLE));
+            let mark = crate::exception::frame_mark();
+            private_lexical_brand_push_at(mark, outer);
+            private_lexical_brand_push_at(mark, middle);
+            let running = |cid| current_private_lexical_brand(cid);
+            assert_eq!(running(OUTER), Some(outer.to_bits()));
+            assert_eq!(running(MIDDLE), Some(middle.to_bits()));
+            private_lexical_brand_push_at(mark - 64, f64::from_bits(crate::value::TAG_UNDEFINED));
+            assert_eq!(running(OUTER), None, "an entry of a callee hides them");
+            for _ in 0..3 {
+                private_lexical_brand_pop();
+            }
         }
     }
 }

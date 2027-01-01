@@ -51,12 +51,10 @@ unsafe fn class_ref_wtf8_own_property(
     }
     if super::class_registry::lookup_static_method_owner_bytes(class_id, name)
         .is_some_and(|(owner, _)| owner == class_id)
-    {
-        if let Some(value) =
+        && let Some(value) =
             crate::object::class_value::inherited_static_method_value_bytes(class_id, name)
-        {
-            return OwnProperty::data(value, true, false, true);
-        }
+    {
+        return OwnProperty::data(value, true, false, true);
     }
     None
 }
@@ -73,6 +71,10 @@ fn property_name_array_index(name: &str) -> Option<u32> {
 }
 
 pub(crate) fn sort_property_names_ecma(names: &mut Vec<String>) {
+    let may_be_index = |name: &String| name.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    if !names.iter().any(may_be_index) {
+        return;
+    }
     let mut indexed = Vec::new();
     let mut rest = Vec::new();
     for name in names.drain(..) {
@@ -124,18 +126,9 @@ fn boxed_string_payload(value: f64) -> Option<f64> {
     crate::builtins::boxed_primitive_payload(value).map(|(_, payload)| payload)
 }
 
-unsafe fn string_value_utf16_len(str_value: f64) -> Option<u32> {
-    let mut scratch = [0u8; crate::value::SHORT_STRING_MAX_LEN];
-    let (ptr, blen) = crate::string::str_bytes_from_jsvalue(str_value, &mut scratch)?;
-    if ptr.is_null() {
-        return Some(0);
-    }
-    Some(crate::string::compute_utf16_len(ptr, blen))
-}
-
 unsafe fn boxed_string_own_property_names(obj_value: f64, str_value: f64) -> f64 {
     let mut names: Vec<String> = Vec::new();
-    let utf16_len = string_value_utf16_len(str_value).unwrap_or(0);
+    let utf16_len = crate::value::string_value_utf16_len(str_value).unwrap_or(0);
     for i in 0..utf16_len {
         names.push(i.to_string());
     }
@@ -268,16 +261,12 @@ unsafe fn own_property_ordinary(obj_value: f64, key_value: f64) -> Option<OwnPro
                 obj_value, key_value,
             ));
         }
-        if let Some(view) = crate::array::subclass_elements::own_elements_value(obj_value) {
-            if let Some(elements_key) = crate::array::subclass_elements::key_of_value(key_value)
+        if let Some(view) = crate::array::subclass_elements::own_elements_value(obj_value)
+            && let Some(elements_key) = crate::array::subclass_elements::key_of_value(key_value)
                 .filter(|k| view.admits(*k) && !view.keyed(*k))
-            {
-                return crate::array::subclass_elements::own_property_descriptor(
-                    view,
-                    elements_key,
-                )
+        {
+            return crate::array::subclass_elements::own_property_descriptor(view, elements_key)
                 .and_then(OwnProperty::public);
-            }
         }
 
         // #6363: a native HANDLE receiver (zlib stream, fetch Headers/Request/
@@ -298,9 +287,7 @@ unsafe fn own_property_ordinary(obj_value: f64, key_value: f64) -> Option<OwnPro
                         obj_value, key_value,
                     ));
                 }
-                let Some(name) = metadata_key_to_string(key_value) else {
-                    return None;
-                };
+                let name = metadata_key_to_string(key_value)?;
                 let hid = raw as i64;
                 if !crate::object::handle_expando::handle_expando_has(hid, &name) {
                     return None;
@@ -381,7 +368,7 @@ unsafe fn own_property_ordinary(obj_value: f64, key_value: f64) -> Option<OwnPro
                         );
                         return OwnProperty::data(proto, false, false, false);
                     }
-                    let class_id = super::js_object_get_class_id(class_obj);
+                    let class_id = crate::object::object_member_class_id(class_obj);
                     if let Some((acc, attrs)) =
                         super::class_registry::class_dynamic_static_accessor_descriptor_bytes(
                             class_id,
@@ -396,14 +383,6 @@ unsafe fn own_property_ordinary(obj_value: f64, key_value: f64) -> Option<OwnPro
                             attrs.enumerable(),
                             attrs.configurable(),
                         );
-                    }
-                    if let Some(descriptor) =
-                        crate::object::class_value::class_static_accessor_descriptor_bytes(
-                            class_id,
-                            &method_name,
-                        )
-                    {
-                        return OwnProperty::public(descriptor);
                     }
                 }
             }
@@ -467,9 +446,7 @@ unsafe fn own_property_ordinary(obj_value: f64, key_value: f64) -> Option<OwnPro
             if crate::buffer::is_registered_buffer(addr) {
                 let scope = crate::gc::RuntimeHandleScope::new();
                 let receiver = scope.root_nanbox_f64(obj_value);
-                let Some(name) = metadata_key_to_string(key_value) else {
-                    return None;
-                };
+                let name = metadata_key_to_string(key_value)?;
                 let addr = crate::value::js_nanbox_get_pointer(receiver.get_nanbox_f64()) as usize;
                 // Plain node Buffers are byte-indexed exotic objects but are
                 // not always marked as Uint8Array owners, so the typed-array
@@ -477,20 +454,20 @@ unsafe fn own_property_ordinary(obj_value: f64, key_value: f64) -> Option<OwnPro
                 // in-bounds byte keys still have ordinary element descriptors;
                 // an out-of-bounds canonical index cannot fall through to an
                 // expando/accessor of the same spelling.
-                if crate::buffer::is_byte_indexed_buffer(addr) {
-                    if let Some(index) = property_name_array_index(&name) {
-                        let buf = addr as *const crate::buffer::BufferHeader;
-                        let len = crate::buffer::js_buffer_length(buf).max(0) as u32;
-                        if index < len && index <= i32::MAX as u32 {
-                            return OwnProperty::data(
-                                f64::from(crate::buffer::js_buffer_get(buf, index as i32)),
-                                true,
-                                true,
-                                true,
-                            );
-                        }
-                        return None;
+                if crate::buffer::is_byte_indexed_buffer(addr)
+                    && let Some(index) = property_name_array_index(&name)
+                {
+                    let buf = addr as *const crate::buffer::BufferHeader;
+                    let len = crate::buffer::js_buffer_length(buf).max(0) as u32;
+                    if index < len && index <= i32::MAX as u32 {
+                        return OwnProperty::data(
+                            f64::from(crate::buffer::js_buffer_get(buf, index as i32)),
+                            true,
+                            true,
+                            true,
+                        );
                     }
+                    return None;
                 }
                 if let Some(accessor) = get_accessor_descriptor(addr, &name) {
                     let attrs = get_property_attrs(addr, &name)
@@ -510,9 +487,7 @@ unsafe fn own_property_ordinary(obj_value: f64, key_value: f64) -> Option<OwnPro
                         attrs.configurable(),
                     );
                 }
-                let Some(value) = crate::buffer::buffer_get_own_prop(addr, &name) else {
-                    return None;
-                };
+                let value = crate::buffer::buffer_get_own_prop(addr, &name)?;
                 let attrs = get_property_attrs(addr, &name)
                     .unwrap_or_else(|| PropertyAttrs::new(true, true, true));
                 return OwnProperty::data(
@@ -529,9 +504,7 @@ unsafe fn own_property_ordinary(obj_value: f64, key_value: f64) -> Option<OwnPro
         // `ObjectHeader` — the ordinary path below would bit-cast the cell.
         if let Some((addr, kind)) = super::exotic_expando::exotic_expando_kind_of_value(obj_value) {
             use super::exotic_expando::ExoticKind;
-            let Some(name) = super::metadata_key_to_string(key_value) else {
-                return None;
-            };
+            let name = super::metadata_key_to_string(key_value)?;
             if let Some(acc) = super::get_accessor_descriptor(addr, &name) {
                 let attrs = super::get_property_attrs(addr, &name)
                     .unwrap_or(PropertyAttrs::new(false, false, false));
@@ -557,7 +530,7 @@ unsafe fn own_property_ordinary(obj_value: f64, key_value: f64) -> Option<OwnPro
                 let err = addr as *const crate::error::ErrorHeader;
                 if (*err).flags & crate::error::ERROR_FLAG_HAS_CAUSE != 0 {
                     let attrs = super::get_property_attrs(addr, &name)
-                        .unwrap_or(PropertyAttrs::new(true, false, true));
+                        .unwrap_or(crate::error::builtin_slot_attrs(err));
                     return OwnProperty::data(
                         (*err).cause,
                         attrs.writable(),
@@ -585,10 +558,13 @@ unsafe fn own_property_ordinary(obj_value: f64, key_value: f64) -> Option<OwnPro
                     attrs.configurable(),
                 );
             }
-            if kind == ExoticKind::Error && matches!(name.as_str(), "message" | "stack") {
+            let err = addr as *mut crate::error::ErrorHeader;
+            if kind == ExoticKind::Error
+                && matches!(name.as_str(), "message" | "stack")
+                && crate::error::js_error_has_builtin_own_property(err, &name)
+            {
                 let attrs = super::get_property_attrs(addr, &name)
-                    .unwrap_or(PropertyAttrs::new(true, false, true));
-                let err = addr as *mut crate::error::ErrorHeader;
+                    .unwrap_or(crate::error::builtin_slot_attrs(err));
                 let s = if name == "message" {
                     crate::error::js_error_get_message(err)
                 } else {
@@ -610,7 +586,11 @@ unsafe fn own_property_ordinary(obj_value: f64, key_value: f64) -> Option<OwnPro
                 let method_name = match String::from_utf8(method_name_bytes.clone()) {
                     Ok(name) => name,
                     Err(_) => {
-                        return class_ref_wtf8_own_property(obj_value, class_id, &method_name_bytes)
+                        return class_ref_wtf8_own_property(
+                            obj_value,
+                            class_id,
+                            &method_name_bytes,
+                        );
                     }
                 };
                 if super::class_registry::class_static_key_deleted(class_id, &method_name) {
@@ -654,19 +634,18 @@ unsafe fn own_property_ordinary(obj_value: f64, key_value: f64) -> Option<OwnPro
                     // reported the declared one, which is the state that makes
                     // a mismatch look like the define never happened.
                     && !super::class_registry::class_has_own_dynamic_prop(class_id, "name")
+                    && let Some(class_name) = super::class_registry::class_name_for_id(class_id)
                 {
-                    if let Some(class_name) = super::class_registry::class_name_for_id(class_id) {
-                        let s = crate::string::js_string_from_bytes(
-                            class_name.as_ptr(),
-                            class_name.len() as u32,
-                        );
-                        return OwnProperty::data(
-                            crate::js_nanbox_string(s as i64),
-                            false,
-                            false,
-                            true,
-                        );
-                    }
+                    let s = crate::string::js_string_from_bytes(
+                        class_name.as_ptr(),
+                        class_name.len() as u32,
+                    );
+                    return OwnProperty::data(
+                        crate::js_nanbox_string(s as i64),
+                        false,
+                        false,
+                        true,
+                    );
                 }
                 // A static accessor is an own property of `C` itself and
                 // reflects as an accessor descriptor, its raw func_ptrs
@@ -878,9 +857,7 @@ unsafe fn own_property_ordinary(obj_value: f64, key_value: f64) -> Option<OwnPro
                             _ => None,
                         }
                     };
-                    let Some((value, writable, enumerable, configurable)) = resolved else {
-                        return None;
-                    };
+                    let (value, writable, enumerable, configurable) = resolved?;
                     return OwnProperty::data(value, writable, enumerable, configurable);
                 }
             }
@@ -967,9 +944,7 @@ unsafe fn own_property_ordinary(obj_value: f64, key_value: f64) -> Option<OwnPro
                 // Accessors and attributes follow array growth, just like reads.
                 let arr = super::array_object_ops::array_header(obj);
                 let obj = arr as *mut ObjectHeader;
-                let Some(ref name) = key_rust else {
-                    return None;
-                };
+                let name = key_rust.as_ref()?;
                 let is_frozen = crate::array::array_is_frozen(arr);
                 if name == "length" {
                     // `defineProperty(arr, "length", {writable:false})` records
@@ -1063,22 +1038,21 @@ unsafe fn own_property_ordinary(obj_value: f64, key_value: f64) -> Option<OwnPro
         }
 
         if (*obj).class_id == NATIVE_MODULE_CLASS_ID {
-            if let Some(name) = key_rust.as_deref() {
-                if let Some(property @ OwnProperty::Accessor(..)) =
+            if let Some(name) = key_rust.as_deref()
+                && let Some(property @ OwnProperty::Accessor(..)) =
                     ordinary_own_property(obj, name.as_bytes())
-                {
-                    return Some(property);
-                }
+            {
+                return Some(property);
             }
             // Namespace-object descriptors route through the armed ops table
             // (see `nm_namespace_hooks`) so binaries without module imports
             // don't statically link the namespace/exports web. Unarmed +
             // matching class_id is unreachable: only the bootstrap that arms
             // the table ever assigns NATIVE_MODULE_CLASS_ID.
-            if let Some(ops) = super::nm_namespace_ops() {
-                if let Some(desc) = (ops.get_own_descriptor)(obj, key_str, key_rust.as_deref()) {
-                    return OwnProperty::public(desc);
-                }
+            if let Some(ops) = super::nm_namespace_ops()
+                && let Some(desc) = (ops.get_own_descriptor)(obj, key_str, key_rust.as_deref())
+            {
+                return OwnProperty::public(desc);
             }
         }
 
@@ -1088,7 +1062,8 @@ unsafe fn own_property_ordinary(obj_value: f64, key_value: f64) -> Option<OwnPro
             ordinary_own_property(obj, key_rust.as_deref()?.as_bytes())?;
             return OwnProperty::public(module_namespace_own_property_descriptor(obj, key_str));
         }
-        ordinary_own_property(obj, key_rust.as_deref()?.as_bytes())
+        let name = crate::string::OwnedStringBytes::copy_of_key(key_str);
+        ordinary_own_property(obj, name.as_bytes())
     }
 }
 
@@ -1108,9 +1083,7 @@ unsafe fn ordinary_own_property(obj: *mut ObjectHeader, name: &[u8]) -> Option<O
     // attributes, and that same position supplies either the data value
     // or the accessor pair. Reflection never performs an inherited Get.
     let keys = super::object_keys(obj);
-    let Some(slot) = super::keys_find_property_slot_by_bytes(keys, keys.count(), name) else {
-        return None;
-    };
+    let slot = super::keys_find_property_slot_by_bytes(keys, keys.count(), name)?;
     let entry = super::key_attrs::keys_entry(keys.arr(), slot);
     let attrs = PropertyAttrs {
         bits: super::key_attrs::entry_to_attr_bits(entry),
@@ -1248,6 +1221,30 @@ fn real_array_receiver(value: f64) -> bool {
         .is_some_and(|h| crate::gc_type_is_array!(h.obj_type))
 }
 
+/// A names array over `names`.
+pub(crate) fn names_array<N: AsRef<[u8]>>(names: &[N]) -> f64 {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let out = scope.root_raw_mut_ptr(crate::array::js_array_alloc(names.len() as u32));
+    for name in names {
+        push_name(&out, name.as_ref());
+    }
+    names_value(&out)
+}
+
+/// Append the string `name` to the rooted array `out`: the string is one more
+/// allocation, and it can move the array.
+pub(crate) fn push_name(out: &crate::gc::RuntimeHandle<'_>, name: &[u8]) {
+    let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
+    let grown = out.with_mut_ptr::<ArrayHeader, _>(|out| {
+        crate::array::js_array_push(out, JSValue::string_ptr(key))
+    });
+    out.set_raw_mut_ptr(grown);
+}
+
+pub(crate) fn names_value(out: &crate::gc::RuntimeHandle<'_>) -> f64 {
+    out.with_mut_ptr::<ArrayHeader, _>(|out| crate::value::js_nanbox_pointer(out as i64))
+}
+
 fn js_object_get_own_property_names_shape(obj_value: f64) -> f64 {
     // A Number has no own property names, whichever Number it is: one with
     // clear top 16 bits must not reach the raw-pointer decodes below.
@@ -1267,13 +1264,6 @@ fn js_object_get_own_property_names_shape(obj_value: f64) -> f64 {
         if obj_jv.is_handle() {
             let raw = obj_jv.as_handle();
             {
-                if let Some(dispatch) = super::class_registry::handle_own_property_names_dispatch()
-                {
-                    let names = dispatch(raw as i64);
-                    if names.to_bits() != crate::value::TAG_UNDEFINED {
-                        return names;
-                    }
-                }
                 // #6363: the handle's own properties are the user-assigned
                 // expandos (`handle.foo = v`, `Object.defineProperty(handle, …)`).
                 // `getOwnPropertyNames` reports them regardless of enumerability.
@@ -1320,12 +1310,7 @@ fn js_object_get_own_property_names_shape(obj_value: f64) -> f64 {
             let addr = crate::value::js_nanbox_get_pointer(obj_value) as usize;
             if let Some(keys) = super::field_get_set::enumeration::registered_buffer_own_keys(addr)
             {
-                let mut out = crate::array::js_array_alloc(keys.len().max(1) as u32);
-                for name in keys {
-                    let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-                    out = crate::array::js_array_push(out, crate::value::JSValue::string_ptr(key));
-                }
-                return f64::from_bits((out as u64) | 0x7FFD_0000_0000_0000);
+                return names_array(&keys);
             }
         }
         // Date / RegExp / Error exotic instances: expando keys (including
@@ -1339,10 +1324,13 @@ fn js_object_get_own_property_names_shape(obj_value: f64) -> f64 {
                 ExoticKind::Error => {
                     // Constructor diagnostics precede later expando keys;
                     // assigned causes must keep their own insertion position.
-                    let mut builtin = vec!["stack".to_string()];
+                    let mut builtin = Vec::new();
                     let error = addr as *mut crate::error::ErrorHeader;
+                    if crate::error::js_error_has_builtin_own_property(error, "stack") {
+                        builtin.push("stack".to_string());
+                    }
                     let has_cause = (*error).flags & crate::error::ERROR_FLAG_HAS_CAUSE != 0;
-                    if crate::error::js_error_has_own_property(error, "message") {
+                    if crate::error::js_error_has_builtin_own_property(error, "message") {
                         builtin.push("message".to_string());
                     }
                     if has_cause {
@@ -1361,13 +1349,9 @@ fn js_object_get_own_property_names_shape(obj_value: f64) -> f64 {
                     names.push(key);
                 }
             }
-            let arr = crate::array::js_array_alloc(names.len().max(1) as u32);
-            let mut out = arr;
-            for name in names {
-                let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-                out = crate::array::js_array_push(out, crate::value::JSValue::string_ptr(key));
-            }
-            return f64::from_bits((out as u64) | 0x7FFD_0000_0000_0000);
+            // An added array index precedes the builtin slots of an Error.
+            sort_property_names_ecma(&mut names);
+            return names_array(&names);
         }
         if let Some(class_id) = class_ref_id(obj_value) {
             // The class function object's own keys, in its bag's creation
@@ -1402,13 +1386,7 @@ fn js_object_get_own_property_names_shape(obj_value: f64) -> f64 {
                     push_unique_name_bytes(&mut out, name);
                 }
                 sort_property_name_bytes_ecma(&mut out);
-                let result = crate::array::js_array_alloc(out.len() as u32);
-                for name in out {
-                    let str_ptr =
-                        crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-                    crate::array::js_array_push(result, JSValue::string_ptr(str_ptr));
-                }
-                return f64::from_bits((result as u64) | 0x7FFD_0000_0000_0000);
+                return names_array(&out);
             }
             let mut names: Vec<Vec<u8>> =
                 vec![b"length".to_vec(), b"name".to_vec(), b"prototype".to_vec()];
@@ -1431,12 +1409,7 @@ fn js_object_get_own_property_names_shape(obj_value: f64) -> f64 {
                         && super::class_registry::class_static_key_deleted_bytes(class_id, n))
             });
             sort_property_name_bytes_ecma(&mut names);
-            let result = crate::array::js_array_alloc(names.len() as u32);
-            for name in names {
-                let str_ptr = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-                crate::array::js_array_push(result, JSValue::string_ptr(str_ptr));
-            }
-            return f64::from_bits((result as u64) | 0x7FFD_0000_0000_0000);
+            return names_array(&names);
         }
 
         // String / array values have no `ObjectHeader.keys_array`; their own
@@ -1459,53 +1432,60 @@ fn js_object_get_own_property_names_shape(obj_value: f64) -> f64 {
                 None
             };
             if let Some(n) = n {
-                let result = crate::array::js_array_alloc(n + 1);
-                if real_array_receiver(obj_value) {
-                    let ap = extract_obj_ptr(obj_value) as *const crate::array::ArrayHeader;
-                    for i in 0..n {
-                        if super::has_own_helpers::array_own_key_present(ap, {
-                            let s = i.to_string();
-                            crate::string::js_string_from_bytes(s.as_ptr(), s.len() as u32)
-                        }) {
-                            let s = i.to_string();
-                            let k = crate::string::js_string_from_bytes(s.as_ptr(), s.len() as u32);
-                            crate::array::js_array_push(result, JSValue::string_ptr(k));
-                        }
-                    }
-                    let lk = crate::string::js_string_from_bytes(b"length".as_ptr(), 6);
-                    crate::array::js_array_push(result, JSValue::string_ptr(lk));
-                    let named = crate::array::array_named_property_enumeration_names(ap, false, n);
-                    for name in &named {
-                        let k =
-                            crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-                        crate::array::js_array_push(result, JSValue::string_ptr(k));
-                    }
-                    // Accessor-only named properties (defineProperty {get/set})
-                    // are own keys too (gOPN includes non-enumerable).
-                    {
-                        for name in super::accessor_descriptor_keys_for_obj(ap as usize) {
-                            if super::canonical_array_index(&name).is_some()
-                                || named.contains(&name)
-                            {
-                                continue;
-                            }
-                            let k = crate::string::js_string_from_bytes(
-                                name.as_ptr(),
-                                name.len() as u32,
-                            );
-                            crate::array::js_array_push(result, JSValue::string_ptr(k));
-                        }
-                    }
+                let is_array = real_array_receiver(obj_value);
+                let scope = crate::gc::RuntimeHandleScope::new();
+                let receiver = scope.root_nanbox_f64(obj_value);
+                let array = || {
+                    extract_obj_ptr(receiver.get_nanbox_f64()) as *const crate::array::ArrayHeader
+                };
+                // An array keeps the elements past its store by name, however
+                // far `length` reaches.
+                let stored = if is_array {
+                    n.min((*crate::array::clean_arr_ptr(array())).capacity)
                 } else {
-                    for i in 0..n {
-                        let s = i.to_string();
-                        let k = crate::string::js_string_from_bytes(s.as_ptr(), s.len() as u32);
-                        crate::array::js_array_push(result, JSValue::string_ptr(k));
+                    n
+                };
+                let out = scope.root_raw_mut_ptr(crate::array::js_array_alloc(stored + 1));
+                for i in 0..stored {
+                    let s = i.to_string();
+                    if is_array {
+                        let key = crate::string::js_string_from_bytes(s.as_ptr(), s.len() as u32);
+                        if !super::has_own_helpers::array_own_key_present(array(), key) {
+                            continue;
+                        }
                     }
-                    let lk = crate::string::js_string_from_bytes(b"length".as_ptr(), 6);
-                    crate::array::js_array_push(result, JSValue::string_ptr(lk));
+                    push_name(&out, s.as_bytes());
                 }
-                return f64::from_bits((result as u64) | 0x7FFD_0000_0000_0000);
+                let mut named: Vec<String> = Vec::new();
+                if is_array {
+                    named = crate::array::array_named_property_enumeration_names(
+                        array(),
+                        false,
+                        stored,
+                    );
+                    // Accessor-only properties (defineProperty {get/set}) are
+                    // own keys too (gOPN includes non-enumerable).
+                    for name in super::accessor_descriptor_keys_for_obj(array() as usize) {
+                        let index = super::canonical_array_index(&name);
+                        if index.is_none_or(|i| i >= stored) && !named.contains(&name) {
+                            named.push(name);
+                        }
+                    }
+                }
+                let (mut far, named): (Vec<String>, Vec<String>) = named
+                    .into_iter()
+                    .partition(|name| super::canonical_array_index(name).is_some());
+                crate::cold_sort::sort_by_dyn(&mut far, &mut |a, b| {
+                    super::canonical_array_index(a).cmp(&super::canonical_array_index(b))
+                });
+                for name in &far {
+                    push_name(&out, name.as_bytes());
+                }
+                push_name(&out, b"length");
+                for name in &named {
+                    push_name(&out, name.as_bytes());
+                }
+                return names_value(&out);
             }
         }
 
@@ -1577,12 +1557,7 @@ fn js_object_get_own_property_names_shape(obj_value: f64) -> f64 {
                     push_unique_name(&mut names, name);
                 }
                 sort_property_names_ecma(&mut names);
-                let result = crate::array::js_array_alloc(names.len() as u32);
-                for name in names {
-                    let s = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-                    crate::array::js_array_push(result, JSValue::string_ptr(s));
-                }
-                return f64::from_bits((result as u64) | 0x7FFD_0000_0000_0000);
+                return names_array(&names);
             }
         }
 
@@ -1679,12 +1654,7 @@ fn js_object_get_own_property_names_shape(obj_value: f64) -> f64 {
                 push_unique_name_bytes(&mut names, name);
             }
             sort_property_name_bytes_ecma(&mut names);
-            let result = crate::array::js_array_alloc(names.len() as u32);
-            for name in names {
-                let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-                crate::array::js_array_push(result, JSValue::string_ptr(key));
-            }
-            return f64::from_bits((result as u64) | 0x7FFD_0000_0000_0000);
+            return names_array(&names);
         }
 
         // The one allocation of the copy: its pushes fit the capacity.
@@ -1711,14 +1681,12 @@ fn js_object_get_own_property_names_shape(obj_value: f64) -> f64 {
                 // and let the hole reach the output as JSON `null`.
                 continue;
             }
-            if hide_private || hide_wasi_state {
-                if let Some(b) = crate::string::js_string_key_bytes(key_val, &mut sso_buf) {
-                    if (hide_private && super::field_get_set::own_slot_hidden(obj, pos(i), key_val))
-                        || (hide_wasi_state && b.starts_with(b"__wasi"))
-                    {
-                        continue;
-                    }
-                }
+            if (hide_private || hide_wasi_state)
+                && let Some(b) = crate::string::js_string_key_bytes(key_val, &mut sso_buf)
+                && ((hide_private && super::field_get_set::own_slot_hidden(obj, pos(i), key_val))
+                    || (hide_wasi_state && b.starts_with(b"__wasi")))
+            {
+                continue;
             }
             crate::array::js_array_push_f64(result, f64::from_bits(key_val.bits()));
         }
@@ -1963,6 +1931,10 @@ pub(crate) unsafe fn nm_get_own_descriptor(
         ));
     };
     let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
+    // What the program's definition of the member left of its attributes.
+    let defined = super::get_property_attrs(obj as usize, key_name)
+        .unwrap_or(PropertyAttrs::new(true, true, true));
+    let enumerable = defined.enumerable();
     Some(match member {
         NmMember::FsAccessor => {
             let get = super::native_module::fs_namespace_descriptor_getter_value(key_name);
@@ -1971,7 +1943,7 @@ pub(crate) unsafe fn nm_get_own_descriptor(
             } else {
                 super::native_module::fs_namespace_descriptor_setter_value(key_name)
             };
-            build_accessor_descriptor(get, set, true, true)
+            build_accessor_descriptor(get, set, enumerable, defined.configurable())
         }
         // Through the `process` constant registry: a descriptor read needs the
         // `process` value, whose every source installs that registry row.
@@ -1987,9 +1959,12 @@ pub(crate) unsafe fn nm_get_own_descriptor(
                 NmMember::ReadonlyConstant { enumerable } => {
                     build_data_descriptor(value, false, enumerable, false)
                 }
-                NmMember::Data { configurable } => {
-                    build_data_descriptor(value, true, true, configurable)
-                }
+                NmMember::Data { configurable } => build_data_descriptor(
+                    value,
+                    defined.writable(),
+                    enumerable,
+                    configurable && defined.configurable(),
+                ),
                 _ => build_data_descriptor(value, false, true, false),
             }
         }
@@ -2008,17 +1983,29 @@ pub(crate) fn nm_member(module: &str, key: &str) -> Option<super::NmMember> {
     if !native_module_has_enumerable_key(module, key) {
         return None;
     }
+    // The default export of some modules is an object of its own.
+    let module = module.strip_suffix(".default").unwrap_or(module);
     Some(match (module, key) {
         (
             "fs",
             "ReadStream" | "WriteStream" | "FileReadStream" | "FileWriteStream" | "Utf8Stream"
             | "promises",
-        ) => NmMember::FsAccessor,
-        ("fs", "constants")
-        | ("process" | "process.namespace" | "process.default", "permission") => {
-            NmMember::ReadonlyData
+        ) if !super::native_module::native_namespace_prop_stored(
+            super::nm_namespace_hooks::FS_ACCESSORS_REPLACED,
+            key,
+        ) =>
+        {
+            NmMember::FsAccessor
         }
-        ("module" | "async_hooks" | "vm", _) => NmMember::Data {
+        ("fs" | "os", "constants")
+        | ("constants", _)
+        | ("util.types", "isKeyObject" | "isCryptoKey")
+        | ("tls", "rootCertificates")
+        | ("process" | "process.namespace", "permission") => NmMember::ReadonlyData,
+        // These `constants` are built at each read, so no value is their own.
+        ("crypto" | "buffer" | "perf_hooks", "constants")
+        | ("crypto", "webcrypto" | "subtle" | "getRandomValues")
+        | ("events", "defaultMaxListeners" | "captureRejections") => NmMember::Data {
             configurable: false,
         },
         _ => NmMember::Data { configurable: true },

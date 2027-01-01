@@ -43,6 +43,8 @@ pub const CLASS_MEMBER_NAME_UTF8: u8 = perry_abi::layouts::CLASS_MEMBER_NAME_UTF
 /// [`ClassMemberDecl::flags`]: the member is keyed by the symbol the compiler
 /// knows; `name` holds that symbol's `Symbol.for` spelling, never a string key.
 pub const CLASS_MEMBER_NAME_SYMBOL: u8 = perry_abi::layouts::CLASS_MEMBER_NAME_SYMBOL;
+/// [`ClassMemberDecl::flags`]: see `perry_abi::layouts::CLASS_MEMBER_AT_HOME`.
+pub const CLASS_MEMBER_AT_HOME: u8 = perry_abi::layouts::CLASS_MEMBER_AT_HOME;
 
 /// One instance ClassBody member. Layout shared with codegen
 /// (`{ ptr, ptr, ptr, i32, i32, i32, i8, i8, i16 }`, 40 bytes).
@@ -94,6 +96,11 @@ pub const CLASS_DECL_NAMES_POOLED: u32 = 32;
 /// makes none of those registrations; the run-time tables hold only what the
 /// program changes later, and their entries win over the record.
 pub const CLASS_DECL_RECORD: u32 = 64;
+/// [`ClassMemberDecl::flags`]: see
+/// `perry_abi::layouts::CLASS_MEMBER_READS_CAPTURES`.
+pub const CLASS_MEMBER_READS_CAPTURES: u8 = perry_abi::layouts::CLASS_MEMBER_READS_CAPTURES;
+/// See `perry_abi::layouts::CLASS_DECL_INSTANCE_CAPTURES`.
+pub const CLASS_DECL_INSTANCE_CAPTURES: u32 = perry_abi::layouts::CLASS_DECL_INSTANCE_CAPTURES;
 const CLASS_DECL_ROLE_MASK: u32 = CLASS_DECL_ANONYMOUS | CLASS_DECL_DECLARED;
 
 /// A class's instance members, in definition order, the compiler's candidate
@@ -204,8 +211,7 @@ impl ClassDeclaration {
         }
         let members = self.members();
         let mut order: Option<u32> = None;
-        for i in 0..members.len() {
-            let m = &members[i];
+        for m in members {
             if m.is_method() && m.name_bytes() == Some(name) {
                 order = Some(order.map_or(m.definition_order, |o| o.min(m.definition_order)));
             }
@@ -221,8 +227,7 @@ impl ClassDeclaration {
         }
         let members = self.members();
         let mut best: Option<(u32, Option<u32>)> = None;
-        for i in 0..members.len() {
-            let m = &members[i];
+        for m in members {
             if m.is_method()
                 && m.name_bytes() == Some(name)
                 && best.is_none_or(|(order, _)| m.definition_order >= order)
@@ -602,7 +607,7 @@ pub(crate) fn class_identity_birth_word(class_id: u32) -> u64 {
 /// write guard across a GC allocation. A worker sharing the image may hold it
 /// for a moment (a registration touches only the Rust heap), so the read must
 /// become available; a guard this thread holds never would.
-#[cfg(any(test, debug_assertions))]
+#[cfg(debug_assertions)]
 pub(crate) fn debug_assert_declarations_readable() {
     let start = std::time::Instant::now();
     loop {
@@ -631,6 +636,15 @@ pub(crate) fn class_declaration(class_id: u32) -> Option<&'static ClassDeclarati
         return None;
     }
     CLASS_DECLARATIONS.read().ok()?.get(class_id)
+}
+
+/// See `perry_abi::layouts::CLASS_DECL_INLINE_WIDTH_SHIFT`. `None` before the
+/// class is declared.
+pub(crate) fn declared_inline_width(class_id: u32) -> Option<u32> {
+    class_declaration(class_id).map(|decl| {
+        decl.flags >> perry_abi::layouts::CLASS_DECL_INLINE_WIDTH_SHIFT
+            & perry_abi::layouts::CLASS_DECL_INLINE_WIDTH_MAX
+    })
 }
 
 crate::cteval!(static);
@@ -672,7 +686,11 @@ pub(crate) struct ClassRoleConflict {
 
 impl std::fmt::Display for ClassRoleConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Perry class descriptor registration error: class id {} reused for anonymous and declared roles", self.class_id)
+        write!(
+            f,
+            "Perry class descriptor registration error: class id {} reused for anonymous and declared roles",
+            self.class_id
+        )
     }
 }
 
@@ -737,9 +755,7 @@ fn declaration_publishes(decl: &ClassDeclaration) -> bool {
         return true;
     }
     let members = decl.members();
-    // Index loops: the members are addressed from their base each iteration.
-    for i in 0..members.len() {
-        let member = &members[i];
+    for member in members {
         let Some(name) = member.literal_name() else {
             continue;
         };
@@ -764,8 +780,7 @@ fn declaration_registered(class_id: u32, decl: &ClassDeclaration, previous: &[Cl
         super::registration::publish_unbuilt_holder(class_id, declaration_surfaced(decl));
     }
     let mut noted: Vec<&str> = Vec::new();
-    for i in 0..members.len() {
-        let member = &members[i];
+    for member in members {
         let Some(name) = member.literal_name() else {
             continue;
         };
@@ -983,7 +998,7 @@ fn computed_member_name(class_id: u32, member: &ClassMemberDecl) -> MemberName {
 /// A realm that inherits its spawner's evaluation (a `perry/thread` worker)
 /// has its holder named when the holder is minted, so an unminted holder
 /// of such a class is minted here rather than read as "never evaluated".
-pub(super) fn computed_key_value(class_id: u32, definition_order: u32) -> Option<f64> {
+pub(crate) fn computed_key_value(class_id: u32, definition_order: u32) -> Option<f64> {
     let holder = match crate::object::class_value::class_value_if_minted(class_id) {
         Some(holder) => holder,
         None if super::inherited_evaluation::inherits_class(class_id) => {
@@ -1025,16 +1040,21 @@ fn member_is_named(class_id: u32, member: &ClassMemberDecl, name: &[u8]) -> bool
     }
 }
 
+/// Where the method `name` of class `class_id` is declared, when its last
+/// definition is one, and how many members there are. A private accessor and
+/// a public method spelled `#x` are two members.
 pub(crate) fn class_method_decl_index_bytes(class_id: u32, name: &[u8]) -> Option<(usize, usize)> {
     let decl = class_declaration(class_id)?;
+    let is_private = name.starts_with(b"#");
     let members = decl.members();
     members
         .iter()
-        .rposition(|m| m.is_method() && member_is_named(class_id, m, name))
+        .rposition(|m| (m.is_method() || !is_private) && member_is_named(class_id, m, name))
+        .filter(|&index| members[index].is_method())
         .map(|index| (index, members.len()))
 }
 
-/// The method `name` of class `class_id` as last declared.
+/// The method `name` of class `class_id`, when its last definition is one.
 #[cfg(test)]
 pub(crate) fn class_method_decl(class_id: u32, name: &str) -> Option<&'static ClassMemberDecl> {
     class_method_decl_bytes(class_id, name.as_bytes())
@@ -1044,15 +1064,13 @@ pub(crate) fn class_method_decl_bytes(
     class_id: u32,
     name: &[u8],
 ) -> Option<&'static ClassMemberDecl> {
-    let decl = class_declaration(class_id)?;
-    decl.members()
-        .iter()
-        .rev()
-        .find(|m| m.is_method() && member_is_named(class_id, m, name))
+    let (index, _) = class_method_decl_index_bytes(class_id, name)?;
+    class_method_decl_at(class_id, index as u32)
 }
 
 /// The accessor `name` of class `class_id` as declared: each half from the
-/// last member declaring it, and the setter's spec `.length`.
+/// last member declaring it, and the setter's spec `.length`. A method of the
+/// same name replaces the halves declared before it.
 pub(crate) fn class_accessor_decl(class_id: u32, name: &str) -> Option<AccessorDecl> {
     class_accessor_decl_bytes(class_id, name.as_bytes())
 }
@@ -1065,10 +1083,14 @@ pub(crate) fn class_accessor_decl_bytes(class_id: u32, name: &[u8]) -> Option<Ac
     let mut out = AccessorDecl::default();
     let mut any = false;
     for member in decl.members() {
-        if !member.is_accessor()
-            || member.code.is_null()
-            || !member_is_named(class_id, member, name)
-        {
+        if member.code.is_null() || !member_is_named(class_id, member, name) {
+            continue;
+        }
+        if !member.is_accessor() {
+            if !name.starts_with(b"#") {
+                out = AccessorDecl::default();
+                any = false;
+            }
             continue;
         }
         any = true;
@@ -1114,6 +1136,29 @@ impl DeclAt {
         get: NO_MEMBER,
         set: NO_MEMBER,
     };
+
+    /// Where a name declared as `method` and as the accessor `halves` sits:
+    /// the halves after the method are the accessor that replaced it, else
+    /// the method replaced them all.
+    pub(super) fn last_of(method: DeclAt, halves: DeclAt) -> DeclAt {
+        let after = |index: u32| {
+            if index != NO_MEMBER && index > method.method {
+                index
+            } else {
+                NO_MEMBER
+            }
+        };
+        let accessor = DeclAt {
+            method: NO_MEMBER,
+            get: after(halves.get),
+            set: after(halves.set),
+        };
+        if accessor.get == NO_MEMBER && accessor.set == NO_MEMBER {
+            method
+        } else {
+            accessor
+        }
+    }
 
     /// The method member's index, if this is a method.
     #[inline]
@@ -1317,7 +1362,14 @@ pub(crate) fn class_birth_shape(class_id: u32) -> ShapeId {
 /// (0: none). Receivers carry words, never identities: a holder or record
 /// lookup for the birth layout goes through this, not [`class_birth_shape`].
 pub(crate) fn class_birth_word(class_id: u32) -> LayoutWord {
-    class_declaration(class_id).map_or(LayoutWord(0), |d| d.birth_layout_word)
+    class_declaration(class_id).map_or(LayoutWord(0), |d| {
+        debug_assert_ne!(
+            d.birth_layout_word.0,
+            perry_abi::LAYOUT_WORD_UNFIXED,
+            "a class declaration is read before `main` filled its layout word"
+        );
+        d.birth_layout_word
+    })
 }
 
 /// Does class `class_id` declare a computed instance member?
@@ -1450,13 +1502,17 @@ fn name_computed_member_by_key(class_id: u32, definition_order: u32, value: f64)
         if !members.contains(&name) || installed.contains(&name) {
             continue;
         }
-        let accessor = member.is_accessor();
+        let accessor = class_method_decl_index_bytes(class_id, &name).is_none();
         proto_h.with_mut_ptr(|proto: *mut ObjectHeader| {
             if accessor {
                 super::decl_accessors::install_decl_prototype_accessor_bytes(
                     proto, class_id, &name,
                 );
             } else {
+                crate::object::descriptor_state::clear_accessor_descriptor_bytes(
+                    proto as usize,
+                    &name,
+                );
                 super::state::install_class_decl_prototype_method_field(proto, class_id, &name);
             }
         });
@@ -1634,7 +1690,7 @@ pub(crate) fn test_declare_pointer_named(class_id: u32, names: &[&'static [u8]],
         .enumerate()
         .map(|(i, name)| ClassMemberDecl {
             name: name.as_ptr(),
-            code: 1 as *const u8,
+            code: std::ptr::dangling::<u8>(),
             entry: std::ptr::null(),
             name_len: name.len() as u32,
             definition_order: 100 + i as u32,

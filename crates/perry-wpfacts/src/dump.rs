@@ -1,8 +1,8 @@
 //! Output: the facts dump (`PERRY_FACTS_DUMP`), the per-module digest, the
 //! contract-build claims section, the sabotage control.
 
-use crate::derive::{TemplateFacts, Verdict};
 use crate::ProgramFacts;
+use crate::derive::{TemplateFacts, Verdict};
 
 pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -25,7 +25,9 @@ pub(crate) fn template_lines(t: &TemplateFacts) -> Vec<String> {
         "T {} kind={} class_id={} prefix_stable={} fixed_layout={} adds_keys={} birth=[{}] late=[{}] deleted=[{}] escape=\"{}\" hard=\"{}\" chain=\"{}\" statics=[{}]",
         t.display,
         t.kind,
-        t.class_id.map(|c| c.to_string()).unwrap_or_else(|| "-".into()),
+        t.class_id
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "-".into()),
         b(t.prefix_stable),
         b(t.fixed_layout),
         t.adds_keys,
@@ -112,10 +114,6 @@ pub fn dump_text(pf: &ProgramFacts) -> String {
     let s = &pf.stats;
     let mut out = String::new();
     out.push_str("# wpfacts v1\n");
-    out.push_str(&format!(
-        "# PERRY_BS3_OWNER={}\n",
-        u8::from(perry_hir::bs3_owner())
-    ));
     out.push_str(&format!(
         "# dynamic_code_reach {:?}\n",
         pf.dynamic_code_reach
@@ -453,28 +451,6 @@ pub fn dump_text(pf: &ProgramFacts) -> String {
     out
 }
 
-/// Dump only: appends the diagnostic records that were streamed to the sidecar
-/// (`FactsConfig::diag_sidecar`) in unit order, then removes the sidecar.
-pub fn append_streamed(pf: &ProgramFacts, out: &mut impl std::io::Write) -> std::io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
-    let Some((path, spans)) = &pf.diag_stream else {
-        return Ok(());
-    };
-    let mut f = std::fs::File::open(path)?;
-    let mut buf = Vec::new();
-    for &(at, n) in spans {
-        if n == 0 {
-            continue;
-        }
-        buf.resize(n as usize, 0);
-        f.seek(SeekFrom::Start(at))?;
-        f.read_exact(&mut buf)?;
-        out.write_all(&buf)?;
-    }
-    drop(f);
-    std::fs::remove_file(path)
-}
-
 pub fn relations_text(pf: &ProgramFacts) -> Option<String> {
     let rel = pf.relations.as_ref()?;
     let mut out = String::with_capacity(rel.len() * 24);
@@ -501,10 +477,10 @@ pub fn module_digests(pf: &ProgramFacts) -> Vec<u64> {
         .map(|(i, t)| (t.display.as_str(), i))
         .collect();
     for (i, t) in pf.templates.iter().enumerate() {
-        if let Some(m) = t.module {
-            if (m as usize) < n {
-                seen[m as usize].insert(i);
-            }
+        if let Some(m) = t.module
+            && (m as usize) < n
+        {
+            seen[m as usize].insert(i);
         }
     }
     for s in &pf.sites {
@@ -601,7 +577,7 @@ pub fn contract_section(pf: &ProgramFacts, module: u32) -> Vec<u8> {
             let k = f.key.as_bytes();
             r.extend_from_slice(&(k.len().min(u16::MAX as usize) as u16).to_le_bytes());
             r.extend_from_slice(&k[..k.len().min(u16::MAX as usize)]);
-            let birth = t.birth_keys.iter().any(|b| *b == f.key);
+            let birth = t.birth_keys.contains(&f.key);
             let fl = (f.readonly as u8) | ((f.definite as u8) << 1) | ((birth as u8) << 2);
             r.push(fl);
             r.extend_from_slice(&f.kind.mask().to_le_bytes());

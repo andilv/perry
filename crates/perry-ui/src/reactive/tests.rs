@@ -2,7 +2,7 @@
 //! thread, so the thread-local core and ops start empty.
 
 use super::*;
-use perry_ffi::{alloc_string, ClosureHeader, JsThis};
+use perry_ffi::{ClosureHeader, JsThis, alloc_string};
 use std::cell::RefCell;
 
 /// The handle of the `n`th state created, from 1.
@@ -672,6 +672,44 @@ mod keyed_rows {
         assert_eq!(RENDERS.with(Cell::get), 3);
     }
 
+    /// Reading the list runs the program where an element is a getter, and what
+    /// it allocates can collect: the core must be free then for its own scan.
+    #[test]
+    fn a_list_with_getters_can_collect_while_it_is_read() {
+        unsafe extern "C" {
+            fn js_gc_collect();
+            fn js_object_define_accessor(object: f64, key: f64, getter: f64, setter: f64) -> f64;
+        }
+        thread_local! {
+            static READS: Cell<u32> = const { Cell::new(0) };
+        }
+        unsafe extern "C" fn item(_: *const ClosureHeader, _: JsThis) -> f64 {
+            READS.with(|reads| reads.set(reads.get() + 1));
+            unsafe { js_gc_collect() };
+            f64::from(READS.with(Cell::get)) * 10.0
+        }
+
+        crate::ensure_gc_scanner_registered();
+        let (s, _) = start(&[]);
+        let list = array(&[0.0; 3]);
+        for index in ["0", "1", "2"] {
+            let key = f64::from_bits(0x7FFF_0000_0000_0000 | string_ptr(index) as u64);
+            let getter = boxed(perry_ffi::alloc_closure(
+                perry_ffi::js_function_info!(item, 0),
+                0,
+            ));
+            let undefined = f64::from_bits(perry_ffi::JsValue::UNDEFINED.bits());
+            unsafe { js_object_define_accessor(list, key, getter, undefined) };
+        }
+        take_log();
+        state_set(s, list);
+        assert_eq!(READS.with(Cell::get), 3);
+        assert_eq!(
+            take_log(),
+            ["insert 90 101 0", "insert 90 102 1", "insert 90 103 2"]
+        );
+    }
+
     #[test]
     fn deleting_the_first_item_removes_one_view_and_renders_nothing() {
         let (s, _) = start(&[10.0, 20.0, 30.0]);
@@ -1066,8 +1104,8 @@ fn an_unbound_state_is_reached_through_the_runtime() {
 #[test]
 fn set_text_reaches_the_text_with_that_id() {
     setup(&PLAIN);
-    let id = || string_ptr("text_ids_total") as *const u8;
-    let value = || string_ptr("5") as *const u8;
+    let id = || string_ptr("text_ids_total");
+    let value = || string_ptr("5");
     unsafe {
         set_text_by_id(id(), value());
         assert!(take_log().is_empty(), "no text has the id yet");

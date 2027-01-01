@@ -1,6 +1,6 @@
 use perry_diagnostics::SourceCache;
 use perry_hir::types::Type;
-use perry_hir::{lower_module, Expr, Function, Module, Stmt};
+use perry_hir::{Expr, Function, Module, Stmt, lower_module};
 use perry_parser::parse_typescript_with_cache;
 
 fn lower_src(src: &str) -> Result<Module, String> {
@@ -742,4 +742,23 @@ fn native_scalar_conversions_reject_invalid_call_shapes() {
         namespace.contains("i64(value) expects exactly one argument"),
         "unexpected error: {namespace}"
     );
+}
+
+#[test]
+fn imported_64_bit_integers_are_bigint_fields_and_the_old_names_are_numbers() {
+    let module = lower_src(
+        r#"
+        import type { u64, i64, pod } from "perry/native";
+        type Event = pod<{ sequence: u64; delta: i64; old: PerryU64 }>;
+        const event: Event = { sequence: 1n, delta: -1n, old: 2 };
+        "#,
+    )
+    .expect("a record with 64-bit fields should lower");
+    let text = format!("{:?}", module.type_aliases);
+    for name in ["PerryBigU64", "PerryBigI64", "PerryU64"] {
+        assert!(
+            text.contains(&format!("Named(\"{name}\")")),
+            "{name}: {text}"
+        );
+    }
 }

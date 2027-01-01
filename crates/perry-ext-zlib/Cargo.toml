@@ -35,9 +35,9 @@ brotli = "9.1.1"
 libz-ng-sys = "=1.1.33"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
-libz-rs-sys = { version = "=0.6.9", default-features = false, features = ["std"] }
+libz-rs-sys = { version = "=0.6.10", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # `default` + `stdlib`, as every other perry-ext-* crate (#6303, #6314).
-perry-runtime = { workspace = true, features = ["default", "stdlib", "test-layout-descriptors"] }
+perry-runtime = { workspace = true, features = ["default", "stdlib", "test-layout-descriptors", "gc-test-hooks"] }
 perry-ffi = { workspace = true, features = ["runtime-link"] }

@@ -23,10 +23,10 @@ use crate::closure::ClosureHeader;
 pub(crate) fn is_path_like(value: f64) -> bool {
     let jv = JSValue::from_bits(value.to_bits());
     if jv.is_any_string() {
-        return crate::string::asymmetric_key_meta(value).is_none();
+        return true;
     }
     if crate::buffer::js_buffer_is_buffer(value.to_bits() as i64) == 1 {
-        return !crate::buffer::is_key_cell(crate::value::addr_class::object_ref_addr(value));
+        return true;
     }
     if jv.is_pointer() {
         let obj = jv.as_pointer::<crate::object::ObjectHeader>();
@@ -84,17 +84,22 @@ unsafe fn file_url_pathname(obj: *const crate::object::ObjectHeader) -> String {
     )
 }
 
+/// On Windows a host names the server of a UNC path.
+fn file_url_host_is_allowed(host: &str) -> bool {
+    cfg!(windows) || host.is_empty() || host.eq_ignore_ascii_case("localhost")
+}
+
 unsafe fn is_valid_file_url_path_object(obj: *const crate::object::ObjectHeader) -> bool {
     let host = file_url_host(obj);
-    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+    if !file_url_host_is_allowed(&host) {
         return false;
     }
     !encoded_path_separator(&file_url_pathname(obj))
 }
 
-pub(crate) unsafe fn validate_file_url_path_object(obj: *const crate::object::ObjectHeader) {
+unsafe fn validate_file_url_path_object(obj: *const crate::object::ObjectHeader) {
     let host = file_url_host(obj);
-    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+    if !file_url_host_is_allowed(&host) {
         throw_type_error_with_code(
             "File URL host must be \"localhost\" or empty on this platform",
             "ERR_INVALID_FILE_URL_HOST",
@@ -102,7 +107,11 @@ pub(crate) unsafe fn validate_file_url_path_object(obj: *const crate::object::Ob
     }
     if encoded_path_separator(&file_url_pathname(obj)) {
         throw_type_error_with_code(
-            "File URL path must not include encoded / characters",
+            if cfg!(windows) {
+                "File URL path must not include encoded \\ or / characters"
+            } else {
+                "File URL path must not include encoded / characters"
+            },
             "ERR_INVALID_FILE_URL_PATH",
         );
     }
@@ -111,10 +120,10 @@ pub(crate) unsafe fn validate_file_url_path_object(obj: *const crate::object::Ob
 fn validate_path_like_value(_arg_name: &str, value: f64) -> bool {
     let jv = JSValue::from_bits(value.to_bits());
     if jv.is_any_string() {
-        return crate::string::asymmetric_key_meta(value).is_none();
+        return true;
     }
     if crate::buffer::js_buffer_is_buffer(value.to_bits() as i64) == 1 {
-        return !crate::buffer::is_key_cell(crate::value::addr_class::object_ref_addr(value));
+        return true;
     }
     if !jv.is_pointer() {
         return false;
@@ -171,8 +180,12 @@ pub(crate) fn ebadf_error(syscall: &'static str) -> crate::error::CoreError {
     crate::node_submodules::register_error_syscall(msg, syscall);
     #[cfg(unix)]
     crate::node_submodules::register_error_errno(msg, -libc::EBADF);
+    #[cfg(windows)]
+    let errno = crate::util_syserr::uv_windows_errno("EBADF").unwrap_or(-9);
+    #[cfg(not(any(unix, windows)))]
+    let errno = -9;
     #[cfg(not(unix))]
-    crate::node_submodules::register_error_errno(msg, -9);
+    crate::node_submodules::register_error_errno(msg, errno);
     crate::error::CoreError::error(msg)
 }
 
@@ -323,6 +336,12 @@ fn gc_type_for_value(value: f64) -> Option<u8> {
     }
 }
 
+/// `typeof value === "function"`: a closure, a class, a proxy of either.
+fn is_function_value(value: f64) -> bool {
+    use crate::builtins::arithmetic::{ValueTypeofTag, classify_value_typeof};
+    classify_value_typeof(value) == ValueTypeofTag::Function
+}
+
 fn is_options_object_like(value: f64) -> bool {
     let jv = JSValue::from_bits(value.to_bits());
     if jv.is_pointer() {
@@ -342,13 +361,31 @@ fn is_plain_options_object(value: f64) -> bool {
     matches!(gc_type_for_value(value), Some(crate::gc_object_type_pat!()))
 }
 
-/// Validate fs options parameters that accept either an encoding string or an
+/// node's `validateObject`: an object of any kind, but no array, function or
+/// class (nor a proxy of one).
+fn is_object_not_array(value: f64) -> bool {
+    JSValue::from_bits(value.to_bits()).is_pointer()
+        && unsafe { crate::symbol::js_is_symbol(value) } == 0
+        && !is_function_value(value)
+        && crate::array::js_array_is_array(value).to_bits() != crate::value::TAG_TRUE
+}
+
+/// node's `getOptions`: validate fs options that are an encoding string or an
 /// object (`readFile`, `writeFile`, `readdir`, `readlink`, `realpath`,
-/// `mkdtemp`, ...). `null` and `undefined` are accepted.
-pub(crate) fn validate_string_or_object_options(arg_name: &str, value: f64) {
+/// `mkdtemp`, ...) and answer the value to read them from. `null` and
+/// `undefined` are accepted, and a function (a class, a proxy of one) is no
+/// options at all, whatever properties it has.
+#[must_use]
+pub(crate) fn validate_string_or_object_options(arg_name: &str, value: f64) -> f64 {
     let jv = JSValue::from_bits(value.to_bits());
-    if is_nullish(jv) || jv.is_any_string() || is_options_object_like(value) {
-        return;
+    if is_nullish(jv) || jv.is_any_string() {
+        return value;
+    }
+    if is_function_value(value) {
+        return f64::from_bits(crate::value::TAG_UNDEFINED);
+    }
+    if is_options_object_like(value) {
+        return value;
     }
     throw_received_type_error(
         &format!(
@@ -371,7 +408,7 @@ pub(crate) fn object_options_type_error(
     value: f64,
 ) -> Option<crate::error::CoreError> {
     let jv = JSValue::from_bits(value.to_bits());
-    if jv.is_undefined() || is_plain_options_object(value) {
+    if jv.is_undefined() || is_object_not_array(value) {
         return None;
     }
     Some(crate::validators::received::received_type_error(
@@ -455,13 +492,13 @@ pub(crate) fn validate_function(arg_name: &str, value: f64) {
 mod received_diagnostic_tests;
 
 pub(crate) use crate::validators::received::{
-    build_type_error_with_code_value, describe_received_js, is_nullish, throw_received_type_error,
+    build_type_error_with_code_value, describe_received_js, is_nullish,
     type_error_with_registered_code,
 };
 pub use crate::validators::received::{
     describe_received, format_received_number, is_numeric, js_validate_event_listener,
     throw_error_with_code, throw_range_error_named, throw_range_error_with_code,
-    throw_type_error_with_code,
+    throw_received_type_error, throw_type_error_with_code,
 };
 
 pub use crate::validators::received::read_js_string_pub;

@@ -10,8 +10,9 @@
 //! before it runs any user code. This is a copy of the spawner's own facts,
 //! taken at spawn; nothing process-global is kept.
 
-use super::shapes_store::RECORD_FLAG_EXTERNAL_CARRIER;
 use super::ShapeObjectKind;
+use super::shapes_store::RECORD_FLAG_EXTERNAL_CARRIER;
+use crate::object::shapes::shapes_slot_list::ExternalFacts;
 
 use crate::codegen_abi::{LayoutWord, ShapeId};
 #[derive(Clone)]
@@ -120,11 +121,13 @@ pub(crate) fn install_worker_shape_seed(seed: &WorkerShapeSeed) {
             // the node is the worker's (CKI Q3): seeds carry names, never a
             // spawner's array or node.
             keys,
-            r.logical_key_count,
-            r.live_inline_slot_count,
-            r.proto_id,
-            ShapeObjectKind::Ordinary,
-            r.rep,
+            ExternalFacts {
+                logical_key_count: r.logical_key_count,
+                live_inline_slot_count: r.live_inline_slot_count,
+                proto_id: r.proto_id,
+                object_kind: ShapeObjectKind::Ordinary,
+                rep: r.rep,
+            },
             &r.infos,
             r.to_any,
         );
@@ -149,8 +152,13 @@ mod tests {
         let rep = REP_F64 | (REP_F64 << 4);
         let (id, seed) = std::thread::spawn(move || {
             crate::object::class_image::enter_current_thread_image();
-            let k = crate::object::js_build_class_keys_array(CID, 3, b"x\0y\0z\0".as_ptr(), 6, rep)
-                as usize as u64;
+            let k = crate::object::js_build_class_keys_array(
+                CID,
+                3,
+                b"x\0y\0z\0".as_slice().as_ptr(),
+                6,
+                rep,
+            ) as usize as u64;
             let id = js_object_shape_id_for_class_keys(k, 3, CID, rep);
             let image = crate::object::class_image::current_image_handle();
             let seed = super::worker_shape_seed();
@@ -206,9 +214,13 @@ mod tests {
         std::thread::spawn(|| {
             crate::object::class_image::enter_current_thread_image();
             let rep = REP_F64;
-            let source_keys =
-                crate::object::js_build_class_keys_array(WORKER_CID, 2, b"x\0m\0".as_ptr(), 4, rep)
-                    as usize;
+            let source_keys = crate::object::js_build_class_keys_array(
+                WORKER_CID,
+                2,
+                b"x\0m\0".as_slice().as_ptr(),
+                4,
+                rep,
+            ) as usize;
             let id = js_object_shape_id_for_class_keys(source_keys as u64, 2, WORKER_CID, rep);
             let image = crate::object::class_image::current_image_handle();
             let seed = super::worker_shape_seed();
@@ -227,47 +239,48 @@ mod tests {
                         .is_none(),
                     "the source array must belong to another arena"
                 );
-                let handles = crate::gc::RuntimeHandleScope::new();
-                let key = crate::string::js_string_from_bytes(b"x".as_ptr(), 1);
-                let key = handles.root_raw_mut_ptr(key);
-                let object = crate::object::js_object_alloc_class_inline_keys_stamped(
-                    WORKER_CID,
-                    0,
-                    2,
-                    source_keys as *mut crate::array::ArrayHeader,
-                    word,
-                    rep,
-                );
-                let object = handles.root_raw_mut_ptr(object);
-                assert_eq!(
-                    unsafe {
-                        object.with_mut_ptr(|object_ptr| {
-                            crate::object::shapes::object_shape_stamp(object_ptr)
+                {
+                    let handles = crate::gc::RuntimeHandleScope::new();
+                    let key = crate::string::js_string_from_bytes(b"x".as_ptr(), 1);
+                    let key = handles.root_raw_mut_ptr(key);
+                    let object = crate::object::js_object_alloc_class_inline_keys_stamped(
+                        WORKER_CID,
+                        0,
+                        2,
+                        source_keys as *mut crate::array::ArrayHeader,
+                        word,
+                        rep,
+                    );
+                    let object = handles.root_raw_mut_ptr(object);
+                    assert_eq!(
+                        unsafe {
+                            object.with_mut_ptr(|object_ptr| {
+                                crate::object::shapes::object_shape_stamp(object_ptr)
+                            })
+                        },
+                        LayoutWord(word),
+                        "the first outlined birth must retain the seeded local word"
+                    );
+                    object.with_mut_ptr(|object_ptr| {
+                        key.with_const_ptr(|key_ptr| {
+                            crate::object::js_object_set_field_by_name(object_ptr, key_ptr, 4.0)
                         })
-                    },
-                    LayoutWord(word),
-                    "the first outlined birth must retain the seeded local word"
-                );
-                object.with_mut_ptr(|object_ptr| {
-                    key.with_const_ptr(|key_ptr| {
-                        crate::object::js_object_set_field_by_name(object_ptr, key_ptr, 4.0)
-                    })
-                });
-                assert_eq!(
-                    object
-                        .with_const_ptr(|object_ptr| key.with_const_ptr(|key_ptr| {
-                            crate::object::js_object_get_field_by_name(object_ptr, key_ptr)
-                        }))
-                        .as_number(),
-                    4.0
-                );
-                assert_eq!(
-                    shape_descriptor_by_id(ShapeId(id))
-                        .expect("birth shape")
-                        .rep,
-                    rep
-                );
-                drop(handles);
+                    });
+                    assert_eq!(
+                        object
+                            .with_const_ptr(|object_ptr| key.with_const_ptr(|key_ptr| {
+                                crate::object::js_object_get_field_by_name(object_ptr, key_ptr)
+                            }))
+                            .as_number(),
+                        4.0
+                    );
+                    assert_eq!(
+                        shape_descriptor_by_id(ShapeId(id))
+                            .expect("birth shape")
+                            .rep,
+                        rep
+                    );
+                }
                 crate::agent::retire_agent(worker_agent);
             })
             .join()
@@ -284,8 +297,8 @@ fn s7b_worker_seeds_an_unbuilt_class_word_without_a_foreign_pointer() {
     std::thread::spawn(|| {
         crate::object::class_image::enter_current_thread_image();
         const CID: u32 = 0x511a;
-        let k =
-            crate::object::js_build_class_keys_array(CID, 1, b"x\0".as_ptr(), 2, 0) as usize as u64;
+        let k = crate::object::js_build_class_keys_array(CID, 1, c"x".as_ptr().cast(), 2, 0)
+            as usize as u64;
         let id = super::js_object_shape_id_for_class_keys(k, 1, CID, 0);
         let proto = crate::object::js_object_alloc(0, 0);
         super::write_identity_word(
@@ -293,10 +306,11 @@ fn s7b_worker_seeds_an_unbuilt_class_word_without_a_foreign_pointer() {
             crate::value::js_nanbox_pointer(proto as i64).to_bits(),
         );
         let seed = worker_shape_seed();
-        assert!(seed
-            .0
-            .iter()
-            .any(|r| r.id.0 == id && r.class_word == crate::value::TAG_UNDEFINED));
+        assert!(
+            seed.0
+                .iter()
+                .any(|r| r.id.0 == id && r.class_word == crate::value::TAG_UNDEFINED)
+        );
         let image = crate::object::class_image::current_image_handle();
         std::thread::spawn(move || {
             crate::object::class_image::adopt_image(image);

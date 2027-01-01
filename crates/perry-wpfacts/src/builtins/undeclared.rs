@@ -13,8 +13,7 @@ use super::*;
 /// solver's computed and element keys.
 fn field_key(m: &Model, a: Atom) -> bool {
     let name = m.atoms[a as usize].as_str();
-    !(m.unit_mode
-        || m.is_private_atom(a)
+    !(m.is_private_atom(a)
         || name.starts_with(WK_PREFIX)
         || name == crate::STAR_KEY
         || name == NUM_KEY
@@ -38,24 +37,55 @@ pub fn builtin_function(m: &Model, t: Tok) -> bool {
     match m.toks[t as usize] {
         TokKind::BuiltinFn(_) => true,
         TokKind::Builtin(BuiltinNs::ObjectProtoOwn(_) | BuiltinNs::ObjectProtoMethod) => true,
-        TokKind::Builtin(ns) => !m.unit_mode && members::ns_chain(ns) == Family::Function,
+        TokKind::Builtin(_) => m.toks.family(t) == Some(Family::Function),
         _ => false,
     }
 }
 
 /// May a store under `key` on built-in constructor or namespace `t` write a
-/// static the realm itself reads (`members::realm_read_statics`)? A
+/// static the realm itself reads (`members::realm_read_statics`, and
+/// `members::realm_read_members` for a native function value)? A
 /// namespace whose statics are undescribed may have any. Any other key is
 /// an own property of `t` (OrdinarySet) that only reads of `t` see: program
 /// code and the protocols the model runs on `t`, all through `t`'s fields.
 pub fn realm_reads_store(m: &Model, t: Tok, key: Key) -> bool {
-    let TokKind::Builtin(ns) = m.toks[t as usize] else {
-        return true;
+    let ns = match m.toks[t as usize] {
+        TokKind::Builtin(ns) => ns,
+        TokKind::BuiltinFn(n) => {
+            return std::iter::once(&n)
+                .chain(summary_natives(m, t))
+                .filter_map(|n| match n {
+                    Native::Member { identity, .. } => Some(*identity),
+                    _ => None,
+                })
+                .flat_map(members::realm_read_members)
+                .any(|n| m.key_may_name_str(key, n));
+        }
+        _ => return true,
     };
     members::ns_statics(ns).members.is_none()
         || members::realm_read_statics(ns)
             .iter()
             .any(|n| m.key_may_name_str(key, n))
+}
+
+/// Does the runtime read every entry of namespace object `t` by itself
+/// (`*` in `members::realm_read_statics`)?
+pub fn realm_reads_every_key(m: &Model, t: Tok) -> bool {
+    matches!(m.toks[t as usize], TokKind::Builtin(ns)
+        if members::realm_read_statics(ns).contains(&"*"))
+}
+
+/// Does the runtime read an entry of built-in object `t` that `key` may name
+/// (`members::realm_read_statics`, `members::realm_read_members`)?
+pub fn realm_reads_entry(m: &Model, t: Tok, key: Key) -> bool {
+    match m.toks[t as usize] {
+        TokKind::Builtin(ns) => members::realm_read_statics(ns)
+            .iter()
+            .any(|n| *n == "*" || m.key_may_name_str(key, n)),
+        TokKind::BuiltinFn(_) => realm_reads_store(m, t, key),
+        _ => false,
+    }
 }
 
 /// A named-key store on a non-callable built-in namespace object writes its
@@ -73,8 +103,7 @@ pub fn plain_namespace_own_store(m: &Model, t: Tok, key: Key) -> bool {
     let TokKind::Builtin(ns) = m.toks[t as usize] else {
         return false;
     };
-    if m.unit_mode
-        || global_object(m, t)
+    if global_object(m, t)
         || members::ns_chain(ns) == Family::Function
         || members::is_host(ns)
         || matches!(
@@ -160,7 +189,7 @@ pub fn global_store_escapes(m: &mut Model, t: Tok, key: Key) -> bool {
 /// [[Get]] of those may run the getter. Not per unit: another unit's reads
 /// are not seen there.
 pub fn program_global_key(m: &Model, t: Tok, a: Atom) -> bool {
-    if m.unit_mode || !global_object(m, t) {
+    if !global_object(m, t) {
         return false;
     }
     let name = m.atoms[a as usize].as_str();

@@ -68,11 +68,20 @@ impl GcCycleState {
             let weak = state
                 .weak_processing
                 .get_or_insert_with(crate::weakref::FullWeakProcessingState::new);
-            if weak.step(valid, minor, true, budget) {
+            #[cfg(target_family = "wasm")]
+            let done = super::super::object_support::step_weak(weak, valid, minor, budget);
+            #[cfg(not(target_family = "wasm"))]
+            let done = weak.step(valid, minor, true, budget);
+            if done {
                 state.weak_processing = None;
                 state.subphase = AtomicFinalizeSubphase::EphemeronClear;
             }
-        } else if self.ephemerons.finish_step(valid, minor, budget) {
+        } else if self.ephemerons.finish_step(
+            valid,
+            minor,
+            self.live_old_to_young_sticky.as_mut(),
+            budget,
+        ) {
             // Clear only after all recoverable WeakRefs have been decided.
             // Drop pending addresses before the relocating minor prelude.
             self.ephemerons = super::super::ephemeron::Ephemerons::default();

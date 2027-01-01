@@ -1,7 +1,8 @@
 use crate::array::ArrayHeader;
 use crate::closure::ClosureHeader;
+use crate::object::string_wrapper::{Enumeration, push_enumerable, push_enumerated};
 use crate::typedarray_hook_slots::{
-    js_typed_array_get, lookup_typed_array_kind, TypedArrayCell, TypedArrayHeader,
+    TypedArrayCell, TypedArrayHeader, js_typed_array_get, lookup_typed_array_kind,
 };
 
 #[derive(Clone)]
@@ -92,30 +93,12 @@ pub(crate) unsafe fn owner_length(owner: usize) -> u32 {
     typed_array_owner_length(owner)
 }
 
-/// Integer-indexed `[[Set]]` used to fill a species-created result. Handles
-/// both the `TypedArrayHeader` and Uint8Array-buffer representations and the
-/// per-kind `ToNumber`/`ToBigInt` element coercion (a bad BigInt coercion
-/// throws). Writes past the result length are silently dropped (a species ctor
-/// may return a shorter array; the callback still ran for those indices).
+/// Integer-indexed `[[Set]]` used to fill a species-created result. The value
+/// is converted for every index, and the conversion can run program code that
+/// detaches or shrinks the result: the bound is read after it, and a write past
+/// the end is dropped.
 pub(crate) unsafe fn species_result_store(owner: usize, index: usize, raw: f64) {
-    if index >= typed_array_owner_length(owner) as usize {
-        return;
-    }
-    match typed_array_owner_kind(owner) {
-        Some(TypedArrayOwnerKind::TypedArray) => {
-            let ta = owner as *mut TypedArrayHeader;
-            let kind = crate::typedarray_hook_slots::element_kind(ta);
-            crate::typedarray_hook_slots::species::store_coerced(ta, index, kind, raw);
-        }
-        Some(TypedArrayOwnerKind::Uint8ArrayBuffer) => {
-            crate::buffer::js_buffer_set_value(
-                owner as *mut crate::buffer::BufferHeader,
-                index as i32,
-                raw,
-            );
-        }
-        None => {}
-    }
+    typed_array_owner_set(owner, index as u32, raw);
 }
 
 /// Element read for an owner whose kind the CALLER already resolved. See
@@ -158,34 +141,22 @@ unsafe fn typed_array_owner_set(owner: usize, index: u32, value: f64) {
     }
 }
 
+/// The typed array an entry's receiver WORD names: a `POINTER_TAG` value, or
+/// the bare address of an entry whose parameter is an object pointer. A bare
+/// word may still be a Number (the receiver of a computed key), so it must be
+/// a cell the allocator owns.
+pub(crate) fn typed_array_addr_from_word(word: u64) -> Option<usize> {
+    let addr = word as usize;
+    if word >> 48 == 0 && word & 0x7 == 0 && crate::buffer::header_is_owned(addr) {
+        return typed_array_owner_kind(addr).map(|_| addr);
+    }
+    typed_array_addr_from_value(f64::from_bits(word))
+}
+
+/// The typed array `value` is, decoded by its tag alone.
 pub(crate) fn typed_array_addr_from_value(value: f64) -> Option<usize> {
-    let jsval = crate::value::JSValue::from_bits(value.to_bits());
-    let valid_addr_shape = |addr: usize| {
-        (addr > 0x10000 && addr <= crate::value::POINTER_MASK as usize && addr & 0x7 == 0)
-            .then_some(addr)
-    };
-    let valid_addr =
-        |addr: usize| valid_addr_shape(addr).filter(|addr| typed_array_owner_kind(*addr).is_some());
-    if jsval.is_pointer() {
-        return valid_addr(jsval.as_pointer::<u8>() as usize);
-    }
-    // The two legacy decodings below turn a NUMBER into a candidate address
-    // (its raw bits, or its integer value — a raw Web Streams id is exactly
-    // such a number). The probes read the cell's header (#10694: the brand is
-    // the type byte), so the allocator must vouch for the word first.
-    let owned_addr = |addr: usize| {
-        valid_addr_shape(addr)
-            .filter(|&addr| crate::buffer::header_is_owned(addr))
-            .and_then(valid_addr)
-    };
-    let bits = value.to_bits();
-    if let Some(addr) = owned_addr(bits as usize) {
-        return Some(addr);
-    }
-    if value.is_finite() && value.fract() == 0.0 && value > 0.0 {
-        return owned_addr(value as usize);
-    }
-    None
+    let addr = crate::value::addr_class::object_ref_addr(value);
+    (addr > 0x10000 && addr & 0x7 == 0 && typed_array_owner_kind(addr).is_some()).then_some(addr)
 }
 
 unsafe fn string_header_str<'a>(key: *const crate::string::StringHeader) -> Option<&'a str> {
@@ -251,7 +222,10 @@ fn typed_array_value(ta: *const TypedArrayHeader) -> f64 {
     crate::value::js_nanbox_pointer(ta as i64)
 }
 
+/// The getter runs with the typed array as `this`, or with the object that
+/// inherits from it.
 fn invoke_typed_array_accessor_getter(get_bits: u64, receiver: f64) -> f64 {
+    let receiver = crate::object::field_get_set::accessor_receiver_or(receiver);
     #[cfg(feature = "native-host-objects")]
     if crate::gc::host_active() {
         if matches!(get_bits, 0 | crate::value::TAG_UNDEFINED) {
@@ -359,11 +333,7 @@ pub(crate) unsafe fn typed_array_define_own_property(
         return true;
     }
     let scope = crate::gc::RuntimeHandleScope::new();
-    // typed_array_addr_from_value admits tagged and legacy raw receivers.
-    // Normalize at this boundary before the numeric value conversion can run JS.
-    let receiver = scope.root_nanbox_f64(crate::object::object_ops::normalize_descriptor_operand(
-        obj_value,
-    ));
+    let receiver = scope.root_nanbox_f64(obj_value);
     let owner_root = scope.root_raw_mut_ptr(ta);
     let owner = ta as usize;
     let len = typed_array_owner_length(owner);
@@ -720,28 +690,25 @@ pub(crate) fn is_typed_array_owner(owner: usize) -> bool {
 /// that is not integer-indexed; every Number key on one is answered here.
 #[inline(never)]
 pub(crate) fn typed_array_set_number_key(owner: usize, key: f64, value: f64) -> bool {
-    // The one ownership proof of this store (R-ONE-PROBE): the helpers below
-    // take the admitted owner.
-    let Some(admitted) = typed_array_owner(owner) else {
-        return false;
-    };
-    // A boxed int32 key decodes to its Number; a ClassRef that shares
-    // INTERNAL_WORD_TAG, a string, a symbol or an object is not a Number key.
-    let Some(index) = crate::array::value_bits_to_number(key.to_bits()) else {
-        return false;
-    };
-    if value.to_bits() & crate::value::TAG_MASK == crate::value::POINTER_TAG {
-        return typed_array_set_number_key_rooted(admitted, owner, index, value);
-    }
-    unsafe { typed_array_set_numeric_index_admitted(admitted, index, value) }
+    typed_array_store_number_key(owner, key, value).is_some()
 }
 
-/// An object value: ToNumber / ToBigInt runs user code (valueOf,
-/// Symbol.toPrimitive) that can allocate, so the receiver and the value stay
-/// rooted across it (a typed-array cell is rooted and admitted again by
-/// `typed_array_set_element`). Out of line: the primitive-value store pays
-/// nothing. Rooting itself neither runs code nor collects, so the admission
-/// is still valid when it is handed on.
+pub(crate) fn typed_array_store_number_key(owner: usize, key: f64, value: f64) -> Option<f64> {
+    // The one ownership proof of this store (R-ONE-PROBE): the helpers below
+    // take the admitted owner.
+    let admitted = typed_array_owner(owner)?;
+    // A boxed int32 key decodes to its Number; a ClassRef that shares
+    // INTERNAL_WORD_TAG, a string, a symbol or an object is not a Number key.
+    let index = crate::array::value_bits_to_number(key.to_bits())?;
+    if !crate::value::JSValue::from_bits(value.to_bits()).is_number() {
+        return typed_array_set_number_key_rooted(admitted, owner, index, value);
+    }
+    unsafe { typed_array_set_numeric_index_admitted(admitted, index, value) }.then_some(value)
+}
+
+/// ToNumber can call user code and ToBigInt can allocate even for a
+/// heap string. Keep both operands live and reload the assignment result
+/// after conversion. A Number needs neither root.
 #[cold]
 #[inline(never)]
 fn typed_array_set_number_key_rooted(
@@ -749,11 +716,12 @@ fn typed_array_set_number_key_rooted(
     owner: usize,
     index: f64,
     value: f64,
-) -> bool {
+) -> Option<f64> {
     let scope = crate::gc::RuntimeHandleScope::new();
     let _owner = scope.root_nanbox_f64(f64::from_bits(crate::value::POINTER_TAG | owner as u64));
     let value = scope.root_nanbox_f64(value);
     unsafe { typed_array_set_numeric_index_admitted(admitted, index, value.get_nanbox_f64()) }
+        .then(|| value.get_nanbox_f64())
 }
 
 pub(crate) unsafe fn typed_array_set_numeric_index(owner: usize, index: f64, value: f64) -> bool {
@@ -799,7 +767,8 @@ unsafe fn typed_array_set_numeric_index_admitted(
         // conversion left it, then stores; an out-of-bounds index still
         // converts for side effects.
         TypedArrayOwner::TypedArray(cell) => {
-            crate::typedarray_hook_slots::typed_array_set_element(cell, i64::from(index), value)
+            crate::typedarray_hook_slots::typed_array_set_element(cell, i64::from(index), value);
+            crate::gc::collection_point("typed_array.element_converted");
         }
         TypedArrayOwner::Uint8ArrayBuffer(owner) => {
             if index
@@ -942,7 +911,7 @@ unsafe fn typed_array_get_numeric_index_for(
 }
 
 pub(crate) unsafe fn typed_array_index_get_dynamic(owner_bits: usize, key: f64) -> f64 {
-    let resolved = typed_array_addr_from_value(f64::from_bits(owner_bits as u64))
+    let resolved = typed_array_addr_from_word(owner_bits as u64)
         .and_then(|owner| typed_array_owner_kind(owner).map(|kind| (owner, kind)));
     let (owner, kind) = match resolved {
         Some(pair) => pair,
@@ -987,7 +956,7 @@ pub(crate) unsafe fn typed_array_index_get_dynamic(owner_bits: usize, key: f64) 
             // `classify_element_read_receiver` keeps on the typed path.
             match crate::typedarray_hook_slots::classify_element_read_receiver(owner_bits as u64) {
                 crate::typedarray_hook_slots::ElementReadReceiver::Ordinary(receiver) => {
-                    return crate::value::js_dyn_index_get(receiver, key)
+                    return crate::value::js_dyn_index_get(receiver, key);
                 }
                 // #8116: the two receiver gates are NOT the same predicate.
                 // `classify_element_read_receiver` also accepts a
@@ -1022,7 +991,7 @@ pub(crate) unsafe fn typed_array_index_get_dynamic(owner_bits: usize, key: f64) 
                     (cell.addr(), TypedArrayOwnerKind::TypedArray)
                 }
                 crate::typedarray_hook_slots::ElementReadReceiver::Absent => {
-                    return f64::from_bits(crate::value::TAG_UNDEFINED)
+                    return f64::from_bits(crate::value::TAG_UNDEFINED);
                 }
             }
         }
@@ -1081,7 +1050,7 @@ pub extern "C" fn js_typed_array_index_set_dynamic(
     key: f64,
     value: f64,
 ) -> f64 {
-    let Some(owner) = typed_array_addr_from_value(f64::from_bits(ta as u64)) else {
+    let Some(owner) = typed_array_addr_from_word(ta as u64) else {
         // #5989: BufferHeader-backed receivers (subarray/slice results) —
         // mirror the get-side fallback so statically-typed `r[i] = v`
         // stores aren't silently dropped.
@@ -1320,6 +1289,9 @@ pub(crate) fn typed_array_own_set_descriptor(
 /// `Some(primitive)` when a patched method produced a non-object; `None` when
 /// no own patch applies (caller falls back to its default coercion).
 pub(crate) unsafe fn typed_array_own_to_primitive_number(owner: usize, value: f64) -> Option<f64> {
+    // `valueOf` can drop the last reference to the array `toString` is read from.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let value = scope.root_nanbox_f64(value);
     let mut non_primitive_calls = 0u8;
     for name in ["valueOf", "toString"] {
         let Some(m) = typed_array_get_property_value_by_name(owner, name) else {
@@ -1331,7 +1303,7 @@ pub(crate) unsafe fn typed_array_own_to_primitive_number(owner: usize, value: f6
         {
             continue;
         }
-        let bound = crate::closure::clone_closure_rebind_this(mbits, value);
+        let bound = crate::closure::clone_closure_rebind_this(mbits, value.get_nanbox_f64());
         let r = crate::closure::js_native_call_value(
             f64::from_bits(bound),
             crate::closure::plain_call_receiver(),
@@ -1390,6 +1362,17 @@ fn typed_array_non_index_keys(owner: usize, enumerable_only: bool) -> Vec<String
         .collect()
 }
 
+/// The enumerable property names of `owner` that name no element.
+pub(crate) unsafe fn named_keys(owner: usize) -> *mut ArrayHeader {
+    let names = typed_array_non_index_keys(owner, true);
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let result = scope.root_raw_mut_ptr(crate::array::js_array_alloc(names.len() as u32));
+    for name in names {
+        crate::object::push_name(&result, name.as_bytes());
+    }
+    crate::value::js_nanbox_get_pointer(crate::object::names_value(&result)) as *mut ArrayHeader
+}
+
 pub(crate) unsafe fn typed_array_own_property_names(
     ta: *const TypedArrayHeader,
     enumerable_only: bool,
@@ -1400,72 +1383,73 @@ pub(crate) unsafe fn typed_array_own_property_names(
     let owner = ta as usize;
     let len = typed_array_owner_length(owner);
     let names = typed_array_non_index_keys(owner, enumerable_only);
-    let mut result = crate::array::js_array_alloc(len.saturating_add(names.len() as u32));
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let result = scope.root_raw_mut_ptr(crate::array::js_array_alloc(
+        len.saturating_add(names.len() as u32),
+    ));
     for i in 0..len {
-        let name = i.to_string();
-        let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-        result = crate::array::js_array_push(result, crate::JSValue::string_ptr(key));
+        crate::object::push_name(&result, i.to_string().as_bytes());
     }
     for name in names {
-        let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-        result = crate::array::js_array_push(result, crate::JSValue::string_ptr(key));
+        crate::object::push_name(&result, name.as_bytes());
     }
-    result
+    crate::value::js_nanbox_get_pointer(crate::object::names_value(&result)) as *mut ArrayHeader
 }
 
 pub(crate) unsafe fn typed_array_own_enumerable_values(
     ta: *const TypedArrayHeader,
 ) -> *mut ArrayHeader {
-    if ta.is_null() {
-        return crate::array::js_array_alloc(0);
-    }
-    let owner = ta as usize;
-    let len = typed_array_owner_length(owner);
-    let names = typed_array_non_index_keys(owner, true);
-    let mut result = crate::array::js_array_alloc(len.saturating_add(names.len() as u32));
-    for i in 0..len {
-        result = crate::array::js_array_push_f64(result, typed_array_owner_get(owner, i));
-    }
-    for name in names {
-        let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-        if let Some(value) = typed_array_get_own_property_value(ta, key) {
-            result = crate::array::js_array_push_f64(result, value);
-        }
-    }
-    result
+    typed_array_enumerate(ta, Enumeration::Values)
 }
 
 pub(crate) unsafe fn typed_array_own_enumerable_entries(
     ta: *const TypedArrayHeader,
 ) -> *mut ArrayHeader {
+    typed_array_enumerate(ta, Enumeration::Entries)
+}
+
+/// The elements, then the enumerable named properties. A birth or a getter can
+/// move the result, the pairs and the receiver, so each is read from its root.
+unsafe fn typed_array_enumerate(
+    ta: *const TypedArrayHeader,
+    kind: Enumeration,
+) -> *mut ArrayHeader {
     if ta.is_null() {
         return crate::array::js_array_alloc(0);
     }
-    let owner = ta as usize;
-    let len = typed_array_owner_length(owner);
-    let names = typed_array_non_index_keys(owner, true);
-    let mut result = crate::array::js_array_alloc(len.saturating_add(names.len() as u32));
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let receiver = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(ta as i64));
+    let owner = || crate::value::js_nanbox_get_pointer(receiver.get_nanbox_f64()) as usize;
+    let len = typed_array_owner_length(owner());
+    let owner_kind = typed_array_owner_kind(owner());
+    let element = |i| match owner_kind {
+        Some(kind) => typed_array_owner_get_for(owner(), kind, i),
+        None => f64::from_bits(crate::value::TAG_UNDEFINED),
+    };
+    let names = typed_array_non_index_keys(owner(), true);
+    let result = scope.root_raw_mut_ptr(crate::array::js_array_alloc(
+        len.saturating_add(names.len() as u32),
+    ));
+    let key = scope.root_nanbox_f64(f64::from_bits(crate::value::TAG_UNDEFINED));
+    let value = scope.root_nanbox_f64(f64::from_bits(crate::value::TAG_UNDEFINED));
     for i in 0..len {
-        let pair = crate::array::js_array_alloc(2);
+        if matches!(kind, Enumeration::Values) {
+            // The result has room for every element: its push does not collect.
+            let element = element(i);
+            result.with_mut_ptr(|result| crate::array::js_array_push_f64(result, element));
+            continue;
+        }
         let name = i.to_string();
-        let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-        let pair = crate::array::js_array_push(pair, crate::JSValue::string_ptr(key));
-        let pair = crate::array::js_array_push(
-            pair,
-            crate::JSValue::number(typed_array_owner_get(owner, i)),
-        );
-        result = crate::array::js_array_push(result, crate::JSValue::array_ptr(pair));
+        let name = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
+        key.set_nanbox_f64(crate::value::js_nanbox_string(name as i64));
+        value.set_nanbox_f64(element(i));
+        push_enumerated(&result, &key, &value, kind);
     }
-    for name in names {
-        let pair = crate::array::js_array_alloc(2);
-        let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
-        let value = typed_array_get_own_property_value(ta, key)
-            .unwrap_or_else(|| f64::from_bits(crate::value::TAG_UNDEFINED));
-        let pair = crate::array::js_array_push(pair, crate::JSValue::string_ptr(key));
-        let pair = crate::array::js_array_push(pair, crate::JSValue::from_bits(value.to_bits()));
-        result = crate::array::js_array_push(result, crate::JSValue::array_ptr(pair));
+    if !names.is_empty() {
+        let names = scope.root_nanbox_f64(crate::object::descriptors::names_array(&names));
+        push_enumerable(&result, &receiver, &names, kind);
     }
-    result
+    result.with_mut_ptr(|result| result)
 }
 
 pub(crate) unsafe fn typed_array_get_own_property_descriptor(
@@ -1493,25 +1477,25 @@ pub(crate) unsafe fn typed_array_get_own_property_descriptor(
             };
             let attrs = crate::object::get_property_attrs(owner, name)
                 .unwrap_or(crate::object::PropertyAttrs::new(prop.is_data, true, true));
-            if !prop.is_data {
-                if let Some(acc) = crate::object::get_accessor_descriptor(owner, name) {
-                    let get = if acc.get == 0 {
-                        f64::from_bits(crate::value::TAG_UNDEFINED)
-                    } else {
-                        f64::from_bits(acc.get)
-                    };
-                    let set = if acc.set == 0 {
-                        f64::from_bits(crate::value::TAG_UNDEFINED)
-                    } else {
-                        f64::from_bits(acc.set)
-                    };
-                    return crate::object::build_accessor_descriptor(
-                        get,
-                        set,
-                        attrs.enumerable(),
-                        attrs.configurable(),
-                    );
-                }
+            if !prop.is_data
+                && let Some(acc) = crate::object::get_accessor_descriptor(owner, name)
+            {
+                let get = if acc.get == 0 {
+                    f64::from_bits(crate::value::TAG_UNDEFINED)
+                } else {
+                    f64::from_bits(acc.get)
+                };
+                let set = if acc.set == 0 {
+                    f64::from_bits(crate::value::TAG_UNDEFINED)
+                } else {
+                    f64::from_bits(acc.set)
+                };
+                return crate::object::build_accessor_descriptor(
+                    get,
+                    set,
+                    attrs.enumerable(),
+                    attrs.configurable(),
+                );
             }
             crate::object::build_data_descriptor(
                 prop.value,
@@ -1541,10 +1525,10 @@ pub(crate) unsafe fn typed_array_delete_own_property(
             if !typed_array_has_ordinary_own_prop(owner, name) {
                 return 1;
             }
-            if let Some(attrs) = crate::object::get_property_attrs(owner, name) {
-                if !attrs.configurable() {
-                    return 0;
-                }
+            if let Some(attrs) = crate::object::get_property_attrs(owner, name)
+                && !attrs.configurable()
+            {
+                return 0;
             }
             remove_typed_array_own_prop(owner, name);
             crate::object::clear_accessor_descriptor(owner, name);

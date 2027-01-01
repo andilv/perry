@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::flow::{category_mask, Category, Class3, Ent, Need, Reason};
+use super::flow::{Category, Class3, Ent, Need, Reason, category_mask};
 use perry_hir::Module;
 
 fn lower(src: &str, name: &str) -> Module {
@@ -31,12 +31,21 @@ fn fid(m: &Module, name: &str) -> u32 {
         .id
 }
 
-fn class_id(m: &Module, name: &str) -> u32 {
-    m.classes.iter().find(|c| c.name == name).expect("class").id
+/// The class written as `name`; its registered name can be another one.
+fn class<'a>(m: &'a Module, name: &str) -> &'a perry_hir::Class {
+    let written = |c: &'a perry_hir::Class| m.class_display_names.get(&c.id).unwrap_or(&c.name);
+    m.classes
+        .iter()
+        .find(|c| written(c) == name)
+        .expect("class")
 }
 
-fn method_id(m: &Module, class: &str, name: &str) -> u32 {
-    let c = m.classes.iter().find(|c| c.name == class).expect("class");
+fn class_id(m: &Module, name: &str) -> u32 {
+    class(m, name).id
+}
+
+fn method_id(m: &Module, of: &str, name: &str) -> u32 {
+    let c = class(m, of);
     c.methods
         .iter()
         .chain(&c.static_methods)
@@ -214,7 +223,9 @@ fn a_parent_class_is_reachable_from_its_subclass() {
 
 #[test]
 fn a_fresh_class_evaluation_carries_its_template() {
-    let (m, need) = run("function K() {} function f() { class K {} return K; } const a: any = f(), b: any = f(); console.log(String(a), K());");
+    let (m, need) = run(
+        "function K() {} function f() { class K {} return K; } const a: any = f(), b: any = f(); console.log(String(a), K());",
+    );
     let e = Ent::Class(0, class_id(&m, "K"));
     assert_eq!(strict(&need, e), Class3::MayStringify);
     if cfg!(feature = "native-frontend-host") {
@@ -302,9 +313,10 @@ fn a_dynamic_import_without_known_targets_publishes_every_namespace() {
         class_of(&need, e, Reason::Export.bit()),
         Class3::MayStringify
     );
-    assert!(need
-        .reasons(need.entity(e).unwrap())
-        .contains(&"namespace-object"));
+    assert!(
+        need.reasons(need.entity(e).unwrap())
+            .contains(&"namespace-object")
+    );
 }
 
 #[test]
@@ -329,3 +341,47 @@ fn an_unnameable_export_binding_keeps_the_module_conservative() {
 #[cfg(feature = "native-frontend-host")]
 #[path = "native_host_tests.rs"]
 mod native_host_tests;
+
+/// Two importers and two call sites of one import ask the same question of a
+/// star barrel; a name it does not have, and one that another module of the
+/// barrel has, are other questions.
+#[test]
+fn calls_through_a_star_barrel_reach_the_declaring_module() {
+    let a = lower("export function one(f: any) { return 1; }", "a.ts");
+    let b = lower("export function two(f: any) { return String(f); }", "b.ts");
+    let barrel = lower("export * from './a'; export * from './b';", "barrel.ts");
+    let caller = |name: &str| {
+        lower(
+            "import { one, two, three } from './barrel'; \
+             function p() {} function q() {} function r() {} function s() {} \
+             one(p); one(q); two(r); three(s);",
+            name,
+        )
+    };
+    let (entry, other) = (caller("entry.ts"), caller("other.ts"));
+    let need = run_links(
+        &[
+            ("entry.ts", &entry),
+            ("other.ts", &other),
+            ("barrel.ts", &barrel),
+            ("a.ts", &a),
+            ("b.ts", &b),
+        ],
+        &[
+            ("entry.ts", "./barrel", "barrel.ts"),
+            ("other.ts", "./barrel", "barrel.ts"),
+            ("barrel.ts", "./a", "a.ts"),
+            ("barrel.ts", "./b", "b.ts"),
+        ],
+    );
+    for (mi, module) in [&entry, &other].into_iter().enumerate() {
+        let reasons = |name: &str| {
+            let e = need.entity(Ent::Func(mi, fid(module, name)));
+            need.reasons(e.expect("entity"))
+        };
+        assert!(reasons("p").is_empty(), "{:?}", reasons("p"));
+        assert!(reasons("q").is_empty(), "{:?}", reasons("q"));
+        assert!(reasons("r").contains(&Reason::ToStringBuiltin.name()));
+        assert_eq!(reasons("s"), [Reason::IndirectCallArg.name()]);
+    }
+}

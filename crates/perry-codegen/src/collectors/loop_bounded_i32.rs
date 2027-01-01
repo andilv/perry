@@ -63,7 +63,7 @@
 //! ## Bounded accumulators (#7123)
 //!
 //! A bare **accumulator** — `let sum = 0; for (…) sum = sum + x;` — still is
-//! not enough. `benchmarks/suite/13_factorial.ts` is the live counterexample:
+//! not enough. `benchmarks/language/modulo-sum.ts` is the live counterexample:
 //! `sum = sum + (i % 1000)` over 1e8 iterations reaches 49,950,000,000,
 //! twenty-three times `INT32_MAX`. Node prints it exactly; an i32 slot would
 //! print a wrapped negative.
@@ -144,17 +144,19 @@ pub fn collect_loop_bounded_i32_locals(
     compile_time_constants: &HashMap<u32, f64>,
     written_elsewhere: &HashSet<u32>,
 ) -> HashSet<u32> {
-    let mut st = State::default();
-    st.module_consts = compile_time_constants
-        .iter()
-        .filter_map(|(&id, &v)| {
-            (v.is_finite()
-                && v.fract() == 0.0
-                && v.abs() <= i32::MAX as f64
-                && !(v == 0.0 && v.is_sign_negative()))
-            .then_some((id, v as i64))
-        })
-        .collect();
+    let mut st = State {
+        module_consts: compile_time_constants
+            .iter()
+            .filter_map(|(&id, &v)| {
+                (v.is_finite()
+                    && v.fract() == 0.0
+                    && v.abs() <= i32::MAX as f64
+                    && !(v == 0.0 && v.is_sign_negative()))
+                .then_some((id, v as i64))
+            })
+            .collect(),
+        ..Default::default()
+    };
     collect_declarations(stmts, &mut st);
     collect_const_ints(stmts, &mut st);
     st.written_elsewhere(written_elsewhere);
@@ -210,28 +212,60 @@ pub fn collect_loop_bounded_i32_locals(
     out
 }
 
-/// #9363: accumulators whose `acc = acc + <byte read>` chain provably stays
-/// below 2^53, so the update's `fadd` may carry `reassoc`.
-///
-/// Same proof, same trip-count machinery, weaker conclusion — see
-/// [`AccumulatorMode`]. Consumed only by the emitter that adds the flag; it
-/// changes no storage decision, so a wrong `true` cannot produce a wrapped or
-/// mistyped value, only a differently-grouped sum (which the bound proves is
-/// bit-identical anyway).
+/// #9363: accumulators whose `acc = acc + <byte read>` chain stays below
+/// [`REASSOC_LIMIT`], so the update's `fadd` may carry `reassoc`, IF every
+/// receiver listed with the accumulator really holds bytes. A receiver is a
+/// byte read's here by its declaration only: an emitter must prove each one,
+/// or test the accumulator (`stmt/indexed_owner_sum.rs`). `None` is a receiver
+/// that is no local.
 pub fn collect_reassociable_f64_accumulators(
     stmts: &[Stmt],
     compile_time_constants: &HashMap<u32, f64>,
     written_elsewhere: &HashSet<u32>,
-) -> HashSet<u32> {
+) -> HashMap<u32, HashSet<Option<u32>>> {
     let st = analysed_state(stmts, compile_time_constants, written_elsewhere);
     let induction_intervals = induction_intervals(&st);
-    collect_bounded_accumulator_locals(
+    let mut found: HashMap<u32, HashSet<Option<u32>>> = collect_bounded_accumulator_locals(
         stmts,
         &st,
         &induction_intervals,
         AccumulatorMode::ReassocF64,
     )
+    .into_iter()
+    .map(|id| (id, HashSet::new()))
+    .collect();
+    if found.is_empty() {
+        return found;
+    }
+    perry_hir::tdz_check::for_each_stmts_expr(stmts, &mut |e| {
+        if let Expr::LocalSet(id, value) = e
+            && let Some(receivers) = found.get_mut(id)
+            && let Expr::Binary { left, right, .. } = value.as_ref()
+        {
+            let read = [left, right].into_iter().find_map(|e| byte_receiver(e));
+            receivers.extend(read.map(|object| match object {
+                Expr::LocalGet(id) => Some(*id),
+                _ => None,
+            }));
+        }
+    });
+    found
 }
+
+/// The receiver of a read the HIR spells as a byte's.
+pub(crate) fn byte_receiver(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::Uint8ArrayGet { array: object, .. } | Expr::BufferIndexGet { buffer: object, .. } => {
+            Some(object)
+        }
+        _ => None,
+    }
+}
+
+/// The greatest magnitude a [`collect_reassociable_f64_accumulators`] chain
+/// adds up to. Half of the exact range, so that an accumulator tested to be an
+/// integer of at most this magnitude stays exact through any part of the chain.
+pub(crate) const REASSOC_LIMIT: u64 = 1 << 52;
 
 /// What the induction proof knows about integer values, for a consumer that
 /// needs the numbers rather than the i32 verdict: `concat_site_cache.rs`
@@ -270,17 +304,19 @@ fn analysed_state(
     compile_time_constants: &HashMap<u32, f64>,
     written_elsewhere: &HashSet<u32>,
 ) -> State {
-    let mut st = State::default();
-    st.module_consts = compile_time_constants
-        .iter()
-        .filter_map(|(&id, &v)| {
-            (v.is_finite()
-                && v.fract() == 0.0
-                && v.abs() <= i32::MAX as f64
-                && !(v == 0.0 && v.is_sign_negative()))
-            .then_some((id, v as i64))
-        })
-        .collect();
+    let mut st = State {
+        module_consts: compile_time_constants
+            .iter()
+            .filter_map(|(&id, &v)| {
+                (v.is_finite()
+                    && v.fract() == 0.0
+                    && v.abs() <= i32::MAX as f64
+                    && !(v == 0.0 && v.is_sign_negative()))
+                .then_some((id, v as i64))
+            })
+            .collect(),
+        ..Default::default()
+    };
     collect_declarations(stmts, &mut st);
     collect_const_ints(stmts, &mut st);
     st.written_elsewhere(written_elsewhere);
@@ -387,10 +423,10 @@ fn collect_const_ints(stmts: &[Stmt], st: &mut State) {
         if mutable {
             return;
         }
-        if let Some(v) = init.and_then(integer_literal) {
-            if fits_i32(v) {
-                candidates.insert(id, v);
-            }
+        if let Some(v) = init.and_then(integer_literal)
+            && fits_i32(v)
+        {
+            candidates.insert(id, v);
         }
     });
     if candidates.is_empty() {
@@ -424,16 +460,12 @@ pub(crate) fn collect_written_locals(stmts: &[Stmt], out: &mut HashSet<u32>) {
     fn walk(stmts: &[Stmt], out: &mut HashSet<u32>) {
         for s in stmts {
             match s {
-                Stmt::Let { init, .. } => {
-                    if let Some(e) = init {
-                        in_expr(e, out);
-                    }
+                Stmt::Let { init: Some(e), .. } => {
+                    in_expr(e, out);
                 }
                 Stmt::Expr(e) | Stmt::Throw(e) => in_expr(e, out),
-                Stmt::Return(opt, _) => {
-                    if let Some(e) = opt {
-                        in_expr(e, out);
-                    }
+                Stmt::Return(Some(e), _) => {
+                    in_expr(e, out);
                 }
                 Stmt::If {
                     condition,
@@ -517,10 +549,8 @@ fn for_each_let(stmts: &[Stmt], f: &mut dyn FnMut(u32, Option<&Expr>, bool)) {
                 }
             }
             Stmt::Expr(e) | Stmt::Throw(e) => for_each_let_in_expr(e, f),
-            Stmt::Return(opt, _) => {
-                if let Some(e) = opt {
-                    for_each_let_in_expr(e, f);
-                }
+            Stmt::Return(Some(e), _) => {
+                for_each_let_in_expr(e, f);
             }
             Stmt::If {
                 condition,
@@ -665,16 +695,14 @@ fn scan_level_steps(
 fn scan_level_writes(stmts: &[Stmt], id: u32, st: &State, f: &mut dyn FnMut(Option<(Dir, i64)>)) {
     for s in stmts {
         match s {
-            Stmt::Let { init, .. } => {
-                if let Some(init) = init {
-                    scan_level_writes_in_expr(init, id, st, f);
-                }
+            Stmt::Let {
+                init: Some(init), ..
+            } => {
+                scan_level_writes_in_expr(init, id, st, f);
             }
             Stmt::Expr(e) | Stmt::Throw(e) => scan_level_writes_in_expr(e, id, st, f),
-            Stmt::Return(opt, _) => {
-                if let Some(e) = opt {
-                    scan_level_writes_in_expr(e, id, st, f);
-                }
+            Stmt::Return(Some(e), _) => {
+                scan_level_writes_in_expr(e, id, st, f);
             }
             Stmt::If {
                 condition,
@@ -757,14 +785,12 @@ fn scan_level_writes_in_expr(e: &Expr, id: u32, st: &State, f: &mut dyn FnMut(Op
 /// The local a `with (obj) { name = v }` write falls back to when the object
 /// does not bind `name`. That write never appears as a `LocalSet`, so without
 /// this arm a `with` block could assign a counter behind the analysis's back.
-fn with_set_fallback_local(e: &Expr) -> Option<u32> {
+pub(crate) fn with_set_fallback_local(e: &Expr) -> Option<u32> {
     let Expr::WithSet { fallback, .. } = e else {
         return None;
     };
     match fallback {
-        perry_hir::WithSetFallback::Local(id) | perry_hir::WithSetFallback::SloppyImplicit(id) => {
-            Some(*id)
-        }
+        perry_hir::WithSetFallback::Local(id) => Some(*id),
         _ => None,
     }
 }
@@ -883,16 +909,14 @@ fn flip_compare(op: CompareOp) -> Option<CompareOp> {
 fn walk_stmts(stmts: &[Stmt], guard: &HashMap<u32, GuardedLevel>, st: &mut State) {
     for s in stmts {
         match s {
-            Stmt::Let { init, .. } => {
-                if let Some(init) = init {
-                    walk_expr(init, guard, st);
-                }
+            Stmt::Let {
+                init: Some(init), ..
+            } => {
+                walk_expr(init, guard, st);
             }
             Stmt::Expr(e) | Stmt::Throw(e) => walk_expr(e, guard, st),
-            Stmt::Return(opt, _) => {
-                if let Some(e) = opt {
-                    walk_expr(e, guard, st);
-                }
+            Stmt::Return(Some(e), _) => {
+                walk_expr(e, guard, st);
             }
             Stmt::If {
                 condition,
@@ -1094,7 +1118,7 @@ enum AccumulatorMode {
     ///    care: NaN propagates through every grouping alike, so a chain
     ///    containing one is NaN under any association, and a chain without one
     ///    is a sum of exact integers.
-    ///  * the limit is 2^53 rather than `i32::MAX`, because the claim is only
+    ///  * the limit is [`REASSOC_LIMIT`], not `i32::MAX`: the claim is only
     ///    that every partial sum is exactly representable as an f64 (where
     ///    addition is associative), not that it fits an integer register.
     ReassocF64,
@@ -1103,10 +1127,10 @@ enum AccumulatorMode {
 impl AccumulatorMode {
     fn limit(self) -> u128 {
         match self {
-            // Below 2^53 every integer is exactly representable, so f64
+            // There every integer is exactly representable, so f64
             // addition is exact and therefore associative: any grouping of the
             // same addends yields bit-identical results.
-            Self::ReassocF64 => 1u128 << 53,
+            Self::ReassocF64 => u128::from(REASSOC_LIMIT),
             Self::I32Storage => i32::MAX as u128,
         }
     }
@@ -1245,9 +1269,7 @@ fn step_magnitude_bound(
     // in arithmetic, which is not an integer value and must never reach an i32
     // slot. Reassociation tolerates it because NaN propagates identically
     // through every grouping. See `AccumulatorMode`.
-    if mode == AccumulatorMode::ReassocF64
-        && matches!(e, Expr::Uint8ArrayGet { .. } | Expr::BufferIndexGet { .. })
-    {
+    if mode == AccumulatorMode::ReassocF64 && byte_receiver(e).is_some() {
         return Some(255);
     }
     if let Some(value) = integer_literal(e) {
@@ -1339,17 +1361,17 @@ fn walk_accumulator_stmts(
 ) {
     for stmt in stmts {
         match stmt {
-            Stmt::Let { init, .. } => {
-                if let Some(init) = init {
-                    walk_accumulator_expr(
-                        init,
-                        execution,
-                        induction,
-                        induction_intervals,
-                        mode,
-                        accumulators,
-                    );
-                }
+            Stmt::Let {
+                init: Some(init), ..
+            } => {
+                walk_accumulator_expr(
+                    init,
+                    execution,
+                    induction,
+                    induction_intervals,
+                    mode,
+                    accumulators,
+                );
             }
             Stmt::Expr(expr) | Stmt::Throw(expr) => walk_accumulator_expr(
                 expr,
@@ -1359,17 +1381,15 @@ fn walk_accumulator_stmts(
                 mode,
                 accumulators,
             ),
-            Stmt::Return(value, _) => {
-                if let Some(value) = value {
-                    walk_accumulator_expr(
-                        value,
-                        execution,
-                        induction,
-                        induction_intervals,
-                        mode,
-                        accumulators,
-                    );
-                }
+            Stmt::Return(Some(value), _) => {
+                walk_accumulator_expr(
+                    value,
+                    execution,
+                    induction,
+                    induction_intervals,
+                    mode,
+                    accumulators,
+                );
             }
             Stmt::If {
                 condition,

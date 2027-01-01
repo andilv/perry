@@ -1,5 +1,5 @@
 use perry_diagnostics::SourceCache;
-use perry_hir::{lower_module, Export, Module};
+use perry_hir::{Export, Module, lower_module};
 use perry_parser::parse_typescript_with_cache;
 
 fn lower_result(src: &str) -> Result<Module, String> {
@@ -59,7 +59,7 @@ fn exported_object_binding_pattern_with_rename_and_shorthand_lowers() {
             "destructured binding {name} should be exported: {exports:?}"
         );
         assert!(
-            module.exported_objects.contains(&name.to_string()),
+            module.exported_objects.iter().any(|i| i == name),
             "destructured binding {name} should get an export global: {:?}",
             module.exported_objects
         );

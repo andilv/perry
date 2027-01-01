@@ -1,12 +1,12 @@
 //! Assign copy identities after LLVM has inlined, cloned and removed code.
 //! Metadata operands remain image constants, including when LLVM joined
 //! failure paths with a phi or select. Nothing here runs outside check mode.
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use inkwell::module::Module;
 use llvm_sys::core::*;
 use llvm_sys::prelude::*;
 use llvm_sys::{LLVMLinkage, LLVMOpcode};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub(super) struct Inventory {
     origins: Vec<(String, u64)>,
@@ -18,10 +18,10 @@ impl Inventory {
         unsafe {
             let mut global = LLVMGetFirstGlobal(module.as_mut_ptr());
             while !global.is_null() {
-                if name(global).contains("__verify_") {
-                    if let Some(meta) = metadata(global)? {
-                        origins.push(origin(&meta)?);
-                    }
+                if name(global).contains("__verify_")
+                    && let Some(meta) = metadata(global)?
+                {
+                    origins.push(origin(&meta)?);
                 }
                 global = LLVMGetNextGlobal(global);
             }
@@ -111,14 +111,9 @@ unsafe fn rewrite_with(module: LLVMModuleRef, builder: LLVMBuilderRef) -> Result
                 while !call.is_null() {
                     let next = LLVMGetNextInstruction(call);
                     if !LLVMIsACallInst(call).is_null() || !LLVMIsAInvokeInst(call).is_null() {
-                        let mut callee = LLVMGetCalledValue(call);
-                        let mut first = 0;
-                        let mut count = LLVMGetNumArgOperands(call);
-                        if name(callee).starts_with("llvm.experimental.gc.statepoint") {
-                            callee = LLVMGetOperand(call, 2);
-                            count = LLVMConstIntGetZExtValue(LLVMGetOperand(call, 3)) as u32;
-                            first = 5;
-                        }
+                        let callee = LLVMGetCalledValue(call);
+                        let first = 0;
+                        let count = LLVMGetNumArgOperands(call);
                         if matches!(
                             name(callee).as_str(),
                             "perry_verify_facts_field"
@@ -130,7 +125,9 @@ unsafe fn rewrite_with(module: LLVMModuleRef, builder: LLVMBuilderRef) -> Result
                                 | "perry_verify_facts_record_identity"
                                 | "perry_verify_facts_record_array"
                                 | "perry_verify_facts_entry"
+                                | "perry_verify_facts_value"
                                 | "perry_verify_facts_native_promise"
+                                | "perry_verify_facts_builtin_member"
                                 | "perry_verify_facts_families"
                                 | "perry_verify_facts_family_observed"
                                 | "perry_verify_facts_life_dead"
@@ -259,11 +256,11 @@ impl Copy<'_> {
 mod tests {
     use super::*;
     use inkwell::{
+        OptimizationLevel,
         context::Context,
         memory_buffer::MemoryBuffer,
         passes::PassBuilderOptions,
         targets::{CodeModel, RelocMode, Target, TargetTriple},
-        OptimizationLevel,
     };
     use std::collections::BTreeSet;
 

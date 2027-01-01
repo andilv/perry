@@ -31,7 +31,7 @@ unsafe fn join_elements(
     len: usize,
     current: usize,
 ) -> *mut crate::string::StringHeader {
-    use crate::string::{js_string_from_bytes, StringHeader};
+    use crate::string::{StringHeader, js_string_from_bytes};
     if len == 0 {
         return js_string_from_bytes(ptr::null(), 0);
     }
@@ -114,8 +114,42 @@ pub extern "C" fn js_typed_array_slice(
     }
 }
 
+/// `ta.slice(start, end)` on the arguments as the program gave them, an absent
+/// one as `undefined` (%TypedArray%.prototype.slice, 23.2.3.27): the receiver
+/// is validated and its length read, then `start` and `end` are converted.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_typed_array_slice_value(
+    ta: *const TypedArrayHeader,
+    start: f64,
+    end: f64,
+) -> *mut TypedArrayHeader {
+    let ta = clean_ta_ptr(ta);
+    if ta.is_null() {
+        return typed_array_alloc(KIND_FLOAT64, 0);
+    }
+    unsafe {
+        let len = crate::buffer::store::validated_length(ta as usize) as i32;
+        // The conversions run program code that can collect: `end` is read
+        // from its root, and the receiver stays alive.
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let _receiver = scope.root_raw_const_ptr(ta);
+        let end = scope.root_nanbox_f64(end);
+        // ToIntegerOrInfinity: NaN is 0, and `as` ends at the bounds of i32,
+        // which no length passes.
+        let integer = |v: f64| crate::builtins::js_number_coerce(v) as i32;
+        let start = integer(start);
+        let end = end.get_nanbox_f64();
+        let end = if crate::value::JSValue::from_bits(end.to_bits()).is_undefined() {
+            i32::MAX
+        } else {
+            integer(end)
+        };
+        slice_with_length(ta, len, start, end)
+    }
+}
+
 /// The length witness precedes both observable index conversions.
-pub(crate) unsafe fn slice_with_length(
+unsafe fn slice_with_length(
     ta: *const TypedArrayHeader,
     len: i32,
     start: i32,
@@ -235,11 +269,7 @@ pub extern "C" fn js_typed_array_fill(
             let n = jsvalue_to_f64(x);
             let n = if n.is_nan() { 0.0 } else { n };
             let mut idx = if !n.is_finite() {
-                if n > 0.0 {
-                    len
-                } else {
-                    0
-                }
+                if n > 0.0 { len } else { 0 }
             } else {
                 n.trunc() as isize
             };
@@ -276,7 +306,7 @@ pub extern "C" fn js_typed_array_fill(
             }
             return ta;
         }
-        let size = crate::typedarray::elem_size_for_kind(kind) as usize;
+        let size = crate::typedarray::elem_size_for_kind(kind);
         let base = data_ptr_mut(ta).add(s * size);
         // Replicate the encoded element across one 64-bit word (the element
         // width divides 8, so every word write keeps the element phase), then
@@ -292,8 +322,8 @@ pub extern "C" fn js_typed_array_fill(
             std::ptr::write_bytes(base, word as u8, total);
         } else if total < 8 {
             let bytes = word.to_le_bytes();
-            for i in 0..total {
-                *base.add(i) = bytes[i];
+            for (i, &byte) in bytes.iter().enumerate().take(total) {
+                *base.add(i) = byte;
             }
         } else {
             let words = total / 8;
@@ -318,13 +348,21 @@ pub extern "C" fn js_typed_array_subarray(
     end: f64,
 ) -> *mut TypedArrayHeader {
     let ta = clean_ta_ptr(ta);
-    if ta.is_null() || lookup_typed_array_kind(ta as usize).is_none() {
+    let Some(cell) = TypedArrayCell::admit(ta as usize) else {
         return typed_array_alloc(KIND_FLOAT64, 0);
+    };
+    let given = |has: i32, value: f64| (has != 0).then_some(value);
+    if let Some(view) = crate::typedarray_view::default_subarray(
+        &cell,
+        given(has_begin, begin),
+        given(has_end, end),
+    ) {
+        return view;
     }
     // `begin`'s conversion can collect: `end` is read from its root, and the
     // receiver (which does not move) stays alive.
     let scope = crate::gc::RuntimeHandleScope::new();
-    scope.root_raw_const_ptr(ta);
+    let _kept = scope.root_raw_const_ptr(ta);
     let end = scope.root_nanbox_f64(end);
     unsafe {
         let kind = crate::typedarray::element_kind(ta);
@@ -342,11 +380,7 @@ pub extern "C" fn js_typed_array_subarray(
                 return 0;
             }
             let mut x = if !n.is_finite() {
-                if n > 0.0 {
-                    len
-                } else {
-                    i32::MIN
-                }
+                if n > 0.0 { len } else { i32::MIN }
             } else {
                 n.trunc() as i32
             };

@@ -6,6 +6,19 @@
 /// the already-resolved defining-module prefix.  All other metadata must
 /// describe the class definition itself, so keeping it here prevents import
 /// routes from drifting as `ImportedClass` gains fields.
+/// `extends Name` read from the global object: no binding of `Name` exists
+/// in the defining module, so the parent is the global, not a class.
+fn heritage_is_bare_global(class: &perry_hir::Class) -> bool {
+    let Some(name) = class.extends_name.as_deref() else {
+        return false;
+    };
+    matches!(
+        class.extends_expr.as_deref(),
+        Some(perry_hir::Expr::PropertyGet { object, property, .. })
+            if matches!(object.as_ref(), perry_hir::Expr::GlobalGet(_)) && property == name
+    )
+}
+
 pub(super) fn imported_class_from_hir(
     class: &perry_hir::Class,
     source_prefix: String,
@@ -31,6 +44,7 @@ pub(super) fn imported_class_from_hir(
         // until the constructor contract resolves its ancestor's ABI (#10484).
         constructor_has_rest: ctor_abi.has_rest,
         constructor_has_synthetic_arguments: ctor_abi.has_synthetic_arguments,
+        constructor_reads_new_target: true,
         has_instance_fields: !class.fields.is_empty(),
         method_names: class
             .methods
@@ -123,6 +137,7 @@ pub(super) fn imported_class_from_hir(
             .collect(),
         setter_names: class.setters.iter().map(|(name, _)| name.clone()).collect(),
         parent_name: class.extends_name.clone(),
+        parent_is_global: class.extends.is_none() && heritage_is_bare_global(class),
         // The keys the definer's instances carry: a private name (`#p`) is
         // no key (the definer's own keys global drops it), so an importer
         // stub spells the definer's list and holds the definer's cell.
@@ -138,10 +153,32 @@ pub(super) fn imported_class_from_hir(
             .filter(|field| field.key_expr.is_none() && !field.is_private)
             .map(|field| field.ty.clone())
             .collect(),
+        unlisted_fields: unlisted_fields(&class.fields),
         source_class_id: Some(class.id),
         return_shape_imports: Vec::new(),
         object_literal: None,
     }
+}
+
+/// `ImportedClass::unlisted_fields` of a class declared with `fields`.
+fn unlisted_fields(fields: &[perry_hir::ClassField]) -> Vec<(u32, perry_codegen::UnlistedField)> {
+    use perry_codegen::UnlistedField;
+    let mut listed = 0;
+    let mut out = Vec::new();
+    for field in fields {
+        if field.is_private {
+            out.push((listed, UnlistedField::Private(field.name.clone())));
+        } else if let Some(key) = &field.key_expr {
+            let key = match key {
+                perry_hir::Expr::WellKnownSymbol(symbol) => UnlistedField::WellKnownSymbol(symbol),
+                _ => UnlistedField::Computed,
+            };
+            out.push((listed, key));
+        } else {
+            listed += 1;
+        }
+    }
+    out
 }
 
 pub(super) fn imported_object_literal_from_capability(
@@ -166,6 +203,7 @@ pub(super) fn imported_object_literal_from_capability(
         has_own_constructor: true,
         constructor_has_rest: false,
         constructor_has_synthetic_arguments: false,
+        constructor_reads_new_target: true,
         has_instance_fields: !capability.field_names.is_empty(),
         method_names: Vec::new(),
         proven_this_method_names: Vec::new(),
@@ -186,8 +224,10 @@ pub(super) fn imported_object_literal_from_capability(
         getter_return_types: Vec::new(),
         setter_names: Vec::new(),
         parent_name: None,
+        parent_is_global: false,
         field_names: capability.field_names.clone(),
         field_types: vec![perry_hir::types::Type::Any; capability.field_names.len()],
+        unlisted_fields: Vec::new(),
         source_class_id: Some(capability.class_id),
         return_shape_imports: Vec::new(),
         object_literal: Some(perry_codegen::ImportedObjectLiteral {

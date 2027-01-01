@@ -9,7 +9,7 @@
 //! behavior, so output parity cannot detect losing the emitted mechanism.
 //! Assert on CALL/LABEL forms, and separately keep large cold births outlined.
 
-use crate::{compile_module, AppMetadata, CompileOptions};
+use crate::{AppMetadata, CompileOptions, compile_module};
 use perry_hir::types::Type;
 use perry_hir::{
     BinaryOp, Class, ClassField, CompareOp, Expr, Function, Module, ModuleInitKind, Param, Stmt,
@@ -31,8 +31,8 @@ const STAMPED_OUTLINED_CALL: &str = "call i64 @js_object_alloc_class_inline_keys
 const SHAPE_MINT_CALL: &str = "call i32 @js_object_layout_for_class_keys_static(";
 /// #8122: the inline allocator's 16-byte header prefix — packed GcHeader word
 /// + `class_id | ShapeId << 32` — is composed ONCE at module init into a
-/// per-class `<2 x i64>` global, entry-hoisted like the keys global, and
-/// stored with one vector store per allocation.
+///   per-class `<2 x i64>` global, entry-hoisted like the keys global, and
+///   stored with one vector store per allocation.
 const HEADER_IMAGE_COMPOSE: &str = "insertelement <2 x i64> <i64 ";
 const HEADER_IMAGE_GLOBAL_LOAD: &str = "load <2 x i64>, ptr @perry_class_header_image_";
 const HEADER_IMAGE_STORE: &str = "store <2 x i64> %";
@@ -78,7 +78,7 @@ fn ir_opts() -> CompileOptions {
         constructor_param_counts: Default::default(),
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
-        imported_enums: Vec::new(),
+        imported_enums: Default::default(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -93,7 +93,7 @@ fn ir_opts() -> CompileOptions {
         program_has_worker: false,
         program_has_thread_agents: false,
         needs_stdlib: false,
-        program_is_synchronous: false,
+        program_is_synchronous: true,
         needs_ui: false,
         needs_geisterhand: false,
         geisterhand_port: 7676,
@@ -110,14 +110,15 @@ fn ir_opts() -> CompileOptions {
         dynamic_import_path_to_prefix: std::collections::HashMap::new(),
         deferred_module_prefixes: Default::default(),
         module_init_deps: Vec::new(),
-        module_deferred_init_deps: Vec::new(),
+        module_requests: Vec::new(),
         module_deferred_readiness: Vec::new(),
         program_has_tla: false,
         program_may_register_loader_hooks: false,
-        performance_now_is_clock: false,
-        process_stdio_unlinked: false,
+        performance_now_is_clock: false.into(),
+        process_stdio_unlinked: false.into(),
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
+        is_import_call_target: false,
         namespace_adopts_cjs_exports: false,
         debug_locations: false,
         module_source: None,
@@ -308,6 +309,7 @@ fn walk_module(recurse: bool) -> Module {
             default: None,
             decorators: Vec::new(),
             is_rest: false,
+            optional: false,
             arguments_object: None,
         }],
         return_type: Type::Named("Cell".to_string()),
@@ -436,14 +438,14 @@ fn inline_arena_state_is_resolved_through_the_hot_cache_on_apple_aarch64() {
     assert!(
         ir.contains("mrs $0, tpidrro_el0")
             && ir.contains("@PERRY_HOT_TSD_KEY")
-            && ir.contains("arena_state.hot_tls.ready")
-            && ir.contains("call ptr @js_inline_arena_state()"),
+            && ir.contains("arena_state.hot_tls.resolved")
+            && ir.contains("call ptr @js_pheap_states()"),
         "the Apple aarch64 lowering should read the hot cache inline with the runtime \
          accessor as its fallback:\n{ir}"
     );
     let ir = ir_for_target(tiny_factory_module(0), "x86_64-pc-windows-msvc");
     assert!(
-        !ir.contains("tpidrro_el0") && ir.contains("call ptr @js_inline_arena_state()"),
+        !ir.contains("tpidrro_el0") && ir.contains("call ptr @js_pheap_states()"),
         "Windows keeps the runtime accessor alone:\n{ir}"
     );
 }
@@ -600,6 +602,7 @@ fn every_inline_birth_ir() -> String {
 #[cfg(not(feature = "native-frontend-host"))]
 #[test]
 fn every_inline_birth_is_a_plain_bump_with_a_constant_header() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
     inline_birth_invariant::check(&every_inline_birth_ir());
 }
 
@@ -612,6 +615,7 @@ mod shared_birth_invariant;
 #[cfg(not(feature = "native-frontend-host"))]
 #[test]
 fn birth_initialization_is_shared_and_fast_calls_cannot_collect() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
     let mut module = walk_module(true);
     module.init.extend([
         Stmt::Expr(Expr::Array(vec![], None)),
@@ -660,7 +664,8 @@ fn a_self_recursive_allocator_threads_arena_state_through_self_calls() {
     module.functions[0].return_type = Type::Any;
     let ir = ir_for_target(module, "x86_64-unknown-linux-gnu");
     assert_eq!(
-        ir.matches("call ptr @js_inline_arena_state()").count(),
+        ir.matches("call ptr @js_pheap_states()").count()
+            + ir.matches("call ptr @js_inline_arena_state()").count(),
         0,
         "ELF entries resolve arena state through native TLS:\n{ir}"
     );
@@ -900,7 +905,9 @@ fn indirect_closure_admission_accepts_the_eight_site_budget() {
 fn executable_allocations_reuse_the_existing_native_tls_cursor() {
     let ir = ir_for_target(tiny_factory_module(0), "x86_64-unknown-linux-gnu");
     assert!(ir.contains("@PERRY_INLINE_ARENA_STATE = external thread_local(localexec)"));
-    assert!(ir.contains("@llvm.threadlocal.address.p0(ptr @PERRY_INLINE_ARENA_STATE)"));
+    // Page heap: a small birth bumps the state of its size class (`expr::class_arena_state`), a native
+    // TLS array beside the shared state; the shared state is no longer addressed by this module.
+    assert!(ir.contains("@llvm.threadlocal.address.p0(ptr @PERRY_PHEAP_STATES)"));
     assert!(!ir.contains("call ptr @js_inline_arena_state()"));
     assert!(!ir.contains("arena_state.init"));
     // Shared images cannot assume a fixed executable TLS offset.
@@ -908,7 +915,8 @@ fn executable_allocations_reuse_the_existing_native_tls_cursor() {
     opts.target = Some("x86_64-unknown-linux-gnu".into());
     opts.output_type = "dylib".into();
     let shared = String::from_utf8(compile_module(&tiny_factory_module(0), opts).unwrap()).unwrap();
-    assert!(shared.contains("call ptr @js_inline_arena_state()"));
+    assert!(shared.contains("call ptr @js_pheap_states()"));
+    assert!(!shared.contains("@llvm.threadlocal.address.p0(ptr @PERRY_PHEAP_STATES)"));
     assert!(!shared.contains("@llvm.threadlocal.address.p0(ptr @PERRY_INLINE_ARENA_STATE)"));
 }
 
@@ -930,11 +938,7 @@ fn native_host_births_use_runtime_allocators_without_standalone_arena_tls() {
         "host-arrays",
         "host-arrays.ts",
         41,
-        None,
-        None,
-        None,
-        false,
-        false,
+        perry_hir::LowerOptions::default(),
     )
     .unwrap()
     .0;
@@ -964,7 +968,7 @@ fn native_host_births_use_runtime_allocators_without_standalone_arena_tls() {
 #[cfg(feature = "native-frontend-host")]
 #[test]
 fn native_lineage_definition_calls_use_actual_code_origins_and_static_function_kind() {
-    let source="export function ordinary(){return 1;} export function make(){return ()=>2;} const obj={method(){return 3;}}; globalThis.saved=obj.method; globalThis.arrow=make(); class C { constructor(){} method(){return 4;} } globalThis.C=C;";
+    let source = "export function ordinary(){return 1;} export function make(){return ()=>2;} const obj={method(){return 3;}}; globalThis.saved=obj.method; globalThis.arrow=make(); class C { constructor(){} method(){return 4;} } globalThis.C=C;";
     perry_hir::set_current_module_source(source.into());
     let ast = perry_parser::parse_typescript(source, "definition.ts").unwrap();
     let mut module = perry_hir::lower_module_full(
@@ -972,11 +976,7 @@ fn native_lineage_definition_calls_use_actual_code_origins_and_static_function_k
         "definition_fixture",
         "definition.ts",
         41,
-        None,
-        None,
-        None,
-        false,
-        false,
+        perry_hir::LowerOptions::default(),
     )
     .unwrap()
     .0;
@@ -1078,19 +1078,16 @@ fn browser_v2_typed_entries_root_explicit_receiver_and_emit_exact_facts_without_
     ] {
         let source = "globalThis.observed=this; globalThis.arrow=()=>this; 7;";
         let ast = perry_parser::parse_typescript(source, "browser.js").unwrap();
-        let module = perry_hir::lower_module_full_with_browser_context(
+        let module = perry_hir::lower_module_full(
             &ast,
             "browser_v2",
             "browser.js",
             41,
-            None,
-            None,
-            None,
-            true,
-            false,
-            &[],
-            false,
-            Some(goal),
+            perry_hir::LowerOptions {
+                is_entry_module: true,
+                browser_code_type: Some(goal),
+                ..perry_hir::LowerOptions::default()
+            },
         )
         .unwrap()
         .0;
@@ -1141,19 +1138,15 @@ fn browser_v2_typed_entries_root_explicit_receiver_and_emit_exact_facts_without_
 #[test]
 fn browser_v2_prefixed_module_eval_uses_typed_body_and_initializer_inventory() {
     let ast = perry_parser::parse_typescript("globalThis.value=this;", "member.js").unwrap();
-    let module = perry_hir::lower_module_full_with_browser_context(
+    let module = perry_hir::lower_module_full(
         &ast,
         "browser_member",
         "member.js",
         41,
-        None,
-        None,
-        None,
-        false,
-        false,
-        &[],
-        false,
-        Some(perry_hir::BrowserCodeType::Module),
+        perry_hir::LowerOptions {
+            browser_code_type: Some(perry_hir::BrowserCodeType::Module),
+            ..perry_hir::LowerOptions::default()
+        },
     )
     .unwrap()
     .0;
@@ -1185,23 +1178,51 @@ fn browser_constructor_properties_and_worker_compile_through_actual_callee_value
         "declare function replacement():any; globalThis.WebSocket=replacement; new globalThis.WebSocket();",
     ] {
         let ast = perry_parser::parse_typescript(source, "browser.cts").unwrap();
-        let module = perry_hir::lower_module_full_with_browser_context(
-            &ast, "browser_constructor", "browser.cts", 41, None, None, None,
-            true, false, &[], false, Some(perry_hir::BrowserCodeType::Module),
-        ).unwrap().0;
+        let module = perry_hir::lower_module_full(
+            &ast,
+            "browser_constructor",
+            "browser.cts",
+            41,
+            perry_hir::LowerOptions {
+                is_entry_module: true,
+                browser_code_type: Some(perry_hir::BrowserCodeType::Module),
+                ..perry_hir::LowerOptions::default()
+            },
+        )
+        .unwrap()
+        .0;
         assert!(!format!("{module:?}").contains("WorkerNew"));
-        let routing=crate::NativeRouting::new([]);
-        let providers=crate::providers::program_providers([&module], &crate::providers::ProviderInputs {
-            routing:&routing, entry_install_hooks:&[], uses_crypto_builtins:false,
-        });
-        assert!(providers.is_empty(), "phantom provider in {source}: {providers:?}");
-        let mut opts=ir_opts();opts.output_type="staticlib".into();
-        let ir=String::from_utf8(compile_module(&module,opts).unwrap()).unwrap();
-        assert!(!ir.lines().any(|line| line.contains("call ") && (line.contains("@js_ws_") || line.contains("@js_worker_new") || line.contains("@js_file_new") || line.contains("@js_date_new"))), "standalone constructor in {source}");
+        let routing = crate::NativeRouting::new([]);
+        let providers = crate::providers::program_providers(
+            [&module],
+            &crate::providers::ProviderInputs {
+                routing: &routing,
+                entry_install_hooks: &[],
+                uses_crypto_builtins: false,
+            },
+        );
+        assert!(
+            providers.is_empty(),
+            "phantom provider in {source}: {providers:?}"
+        );
+        let mut opts = ir_opts();
+        opts.output_type = "staticlib".into();
+        let ir = String::from_utf8(compile_module(&module, opts).unwrap()).unwrap();
+        assert!(
+            !ir.lines().any(|line| line.contains("call ")
+                && (line.contains("@js_ws_")
+                    || line.contains("@js_worker_new")
+                    || line.contains("@js_file_new")
+                    || line.contains("@js_date_new"))),
+            "standalone constructor in {source}"
+        );
         if !source.contains("class ")
             && (source.contains("globalThis.WebSocket") || source.contains("new Worker("))
         {
-            assert!(ir.contains("call double @js_new_function_construct_site("), "actual constructor dispatch in {source}");
+            assert!(
+                ir.contains("call double @js_new_function_construct_site("),
+                "actual constructor dispatch in {source}"
+            );
         }
     }
 }

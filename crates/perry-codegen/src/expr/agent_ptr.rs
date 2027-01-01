@@ -147,12 +147,8 @@ pub(crate) fn executable_tls(triple: &str) -> bool {
     elf_executable_target(triple) && OUTPUT_IS_EXECUTABLE.with(|c| c.get())
 }
 
-/// How this compile reaches the block. `PERRY_AGENT_PTR_ACCESS=call` forces
-/// the call (A/B knob).
+/// How this compile reaches the block.
 pub(crate) fn agent_ptr_access(ctx: &FnCtx<'_>) -> AgentPtrAccess {
-    if std::env::var("PERRY_AGENT_PTR_ACCESS").as_deref() == Ok("call") {
-        return AgentPtrAccess::Call;
-    }
     let triple = ctx.target_triple;
     if (elf_executable_target(triple) && OUTPUT_IS_EXECUTABLE.with(|c| c.get()))
         || android_native_tls(triple)
@@ -233,7 +229,7 @@ pub(crate) fn intrinsic_slot_is_the_object(family: usize) -> bool {
             return matches!(
                 family,
                 perry_abi::BuiltinProto::Object | perry_abi::BuiltinProto::Function
-            )
+            );
         }
         None => match perry_abi::BUILTIN_NAMESPACES.get(family - perry_abi::BUILTIN_PROTO_FAMILIES)
         {
@@ -483,6 +479,7 @@ fn agent_ptr_accessor(slot: usize) -> &'static str {
     match slot {
         crate::runtime_abi::AGENT_PTR_SHAPE_DIR => "perry_shape_dir_cell",
         crate::runtime_abi::AGENT_PTR_CLASS_VALUES => "perry_class_value_dir_cell",
+        crate::runtime_abi::AGENT_PTR_SPREADS => "perry_spreads_cell",
         _ => unreachable!("agent pointer slot {slot} has no accessor"),
     }
 }
@@ -549,6 +546,10 @@ pub(crate) fn emit_agent_ptr(ctx: &mut FnCtx<'_>, slot: usize, fallback_fn: &str
         .phi(PTR, &[(&fast_val, &fast_pred), (&called, &slow_pred)])
 }
 
+pub(crate) fn output_is_executable() -> bool {
+    OUTPUT_IS_EXECUTABLE.with(|s| s.get())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,7 +560,7 @@ mod tests {
     /// `emit_intrinsic_proto_object`, which refuses a phase-B family.
     #[test]
     fn a_phase_b_intrinsic_slot_is_never_used_as_the_object() {
-        use perry_abi::{BuiltinProto, BUILTIN_PROTO_FAMILIES};
+        use perry_abi::{BUILTIN_PROTO_FAMILIES, BuiltinProto};
         // Only the roots, born at realm setup, are the object; every lazy
         // family's slot is the stand-in until its birth (LAZY2 step 1).
         assert!(intrinsic_slot_is_the_object(BuiltinProto::Object as usize));
@@ -614,6 +615,7 @@ mod tests {
     #[cfg(not(feature = "native-frontend-host"))]
     #[test]
     fn generated_code_reads_only_the_layout_word_of_a_phase_b_slot() {
+        let _repeated = crate::testing::RepeatedTopLevel::pin();
         let src = r#"
 const k = {};
 const wm = new WeakMap<object, number>();
@@ -650,6 +652,7 @@ console.log(any.size);
             for line in body.lines() {
                 let Some((slot, family)) = line
                     .trim()
+                    .trim_end_matches(crate::function::ir_line::GC_LEAF)
                     .strip_suffix(')')
                     .and_then(|l| l.split_once(" = call ptr @perry_intrinsic_proto(i32 "))
                 else {
@@ -729,8 +732,4 @@ console.log(any.size);
         assert!(!executable_tls("x86_64-unknown-linux-gnu"));
         set_output_is_executable(true);
     }
-}
-
-pub(crate) fn output_is_executable() -> bool {
-    OUTPUT_IS_EXECUTABLE.with(|s| s.get())
 }

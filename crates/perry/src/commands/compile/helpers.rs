@@ -8,6 +8,7 @@
 use super::*;
 
 use anyhow::Result;
+use perry_parser::reads::AskPath;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -72,7 +73,7 @@ pub(crate) fn native_object_file_stem(module_name: &str) -> String {
 }
 
 #[cfg(windows)]
-pub(crate) fn is_windows_reserved_file_stem(stem: &str) -> bool {
+fn is_windows_reserved_file_stem(stem: &str) -> bool {
     let lower = stem.to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -167,7 +168,7 @@ pub(crate) fn object_cache_project_root(input: &Path, fallback_project_root: &Pa
 
     if let Some(mut dir) = input_parent.clone() {
         loop {
-            if dir.join("package.json").exists() || dir.join("perry.toml").exists() {
+            if dir.join("package.json").ask_exists() || dir.join("perry.toml").ask_exists() {
                 return dir;
             }
             if !dir.pop() {
@@ -202,24 +203,40 @@ pub(crate) fn print_deferred_eval_notice(format: OutputFormat) {
             )
         })
         .collect();
-    if sites.is_empty() || !matches!(format, OutputFormat::Text) {
+    if !matches!(format, OutputFormat::Text) {
         return;
     }
     // Sort for deterministic output (kind then location).
     let mut sites = sites;
     sites.sort_by(|a, b| (&a.kind, &a.location).cmp(&(&b.kind, &b.location)));
+    let (url_imports, sites): (Vec<_>, Vec<_>) = sites
+        .into_iter()
+        .partition(|site| site.kind == perry_hir::URL_IMPORT_KIND);
+    for site in &url_imports {
+        perry_parser::say!(
+            "  Import by URL: {} (compiled in; {} loads it when the address computed at run time \
+             is this file)",
+            site.detail.as_deref().unwrap_or(""),
+            site.location
+        );
+    }
+    if sites.is_empty() {
+        return;
+    }
     let n = sites.len();
     let plural = if n == 1 { "site" } else { "sites" };
     // ANSI yellow + bold so the notice stands out from the surrounding build
     // log; degrade to plain text when stderr isn't a TTY.
-    let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let tty = crate::compile_line::stderr_is_terminal();
     let (y, b, r) = if tty {
         ("\x1b[33m", "\x1b[1m", "\x1b[0m")
     } else {
         ("", "", "")
     };
-    eprintln!();
-    eprintln!("{y}{b}notice:{r}{y} {n} ahead-of-time-unsupported {plural} handled at runtime:{r}");
+    perry_parser::say!("");
+    perry_parser::say!(
+        "{y}{b}notice:{r}{y} {n} ahead-of-time-unsupported {plural} handled at runtime:{r}"
+    );
     // Align the locations into a column for readability. #6559: dynamic-code
     // sites (`eval(...)` / `new Function(...)`) now run on the runtime
     // interpreter; every other kind still compiles to a deferred runtime
@@ -244,7 +261,7 @@ pub(crate) fn print_deferred_eval_notice(format: OutputFormat) {
             "deferred runtime error (throws only if reached)"
         };
         let detail = s.detail.as_deref().unwrap_or("");
-        eprintln!(
+        perry_parser::say!(
             "  - {:<kw$}   {:<dw$}   {:<lw$}   → {disposition}",
             s.kind,
             detail,
@@ -265,12 +282,12 @@ pub(crate) fn print_deferred_eval_notice(format: OutputFormat) {
             continue;
         }
         shown.push(remedy);
-        eprintln!("  {y}{remedy}{r}");
+        perry_parser::say!("  {y}{remedy}{r}");
     }
-    eprintln!(
+    perry_parser::say!(
         "  Pass {b}--strict-unimplemented{r}/{b}--strict-dynamic-import{r} (or set {b}perry.strict = true{r}) to make these a compile-time error instead."
     );
-    eprintln!();
+    perry_parser::say!("");
 }
 
 #[cfg(test)]

@@ -409,6 +409,35 @@ impl Model {
         id
     }
 
+    /// One shape that admits a name when one of `shapes` does (none for no
+    /// shape). They have wildcards and free forms only (`entry_key_shape`),
+    /// no `except`, which would take names from the others.
+    pub(crate) fn union_shapes(&mut self, mut shapes: Vec<KeyShapeId>) -> Option<KeyShapeId> {
+        shapes.sort_unstable();
+        shapes.dedup();
+        if shapes.len() < 2 {
+            return shapes.pop();
+        }
+        let mut u = KeyShape {
+            globs: Vec::new(),
+            free: Vec::new(),
+            except: Vec::new(),
+            numeric: false,
+        };
+        for s in shapes {
+            let k = &self.key_shapes[s as usize];
+            assert!(k.except.is_empty() && !k.has_any_symbol());
+            u.globs.extend(k.globs.iter().cloned());
+            u.free.extend(k.free.iter().cloned());
+            u.numeric |= k.numeric;
+        }
+        u.globs.sort();
+        u.globs.dedup();
+        u.free.sort();
+        u.free.dedup();
+        Some(self.intern_key_shape(u))
+    }
+
     /// Every String key but `names` (`KeyShape::except`), interned as
     /// `glob_shape` is: it may spell a Number key.
     pub fn except_shape(&mut self, mut names: Vec<String>) -> KeyShapeId {
@@ -649,6 +678,25 @@ impl Model {
                 .globs
                 .iter()
                 .any(|g| g.len() == 1 && g[0] == name),
+        }
+    }
+
+    /// May a [[Set]] under `key` run the `%Object.prototype%` `__proto__`
+    /// setter (ECMA-262 10.1.9.2 OrdinarySetWithOwnDescriptor step 7 with
+    /// the accessor of B.2.2.1; B.2.2.1.2 runs O.[[SetPrototypeOf]](V))?
+    /// With `--allow-computed-proto-writes` the program runs every computed
+    /// store as Node does, so a key that MAY be the String `"__proto__"`
+    /// (7.1.19 ToPropertyKey: an unknown String, a glob that can spell it)
+    /// is one that may relink its receiver. Without the flag only a key
+    /// whose KNOWN strings include it is one (DECISIONS 217: the program
+    /// checks every other computed key and stops before the write).
+    pub fn store_key_names_proto(&self, key: Key) -> bool {
+        // The `assignpairs` control isolates rule U8's pair bookkeeping: the
+        // copy's own any-key store reaches the same relink by this rule.
+        let off = self.proto_may_sabotage || self.assign_pairs_sabotage;
+        match self.computed_proto_writes && !off {
+            true => self.key_may_name_str(key, "__proto__"),
+            false => self.key_names_known_str(key, "__proto__"),
         }
     }
 

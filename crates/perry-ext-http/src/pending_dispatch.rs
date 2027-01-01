@@ -1,11 +1,16 @@
 use super::*;
 use perry_ffi::TransientRootScope;
 
+unsafe extern "C" {
+    fn js_microtasks_pending() -> i32;
+    fn js_promise_run_microtasks_await_loop() -> i32;
+}
+
 /// Drain the pending HTTP-event queue and fire user callbacks. Events remain
 /// in the shared queue until selected so re-entrant event-loop pumps can make
 /// progress on later response chunks (#5783).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_http_process_pending() -> i32 {
+pub extern "C" fn js_http_process_pending() -> i32 {
     unsafe {
         let owner = perry_ffi::agent_post::current_agent();
         let mut count = 0i32;
@@ -57,28 +62,19 @@ pub unsafe extern "C" fn js_http_process_pending() -> i32 {
             }
             match ev {
                 PendingHttpEvent::Socket { request_handle } => {
+                    client_stream::assign(request_handle);
+                    // The socket is connecting when the program gets it.
+                    dispatch_request(request_handle);
                     client_events::fire_request_socket_event(request_handle);
+                    client_stream::open(request_handle);
+                    // What a listener did to the socket comes before the answer.
+                    if js_microtasks_pending() != 0 {
+                        js_promise_run_microtasks_await_loop();
+                    }
                 }
                 PendingHttpEvent::SignalAbort { request_handle } => {
                     client_abort::handle_request_signal_abort(request_handle);
                 }
-                PendingHttpEvent::Response {
-                    request_handle,
-                    status,
-                    status_message,
-                    headers,
-                    trailers,
-                    body,
-                    http_version,
-                } => client_events::handle_response_event(
-                    request_handle,
-                    status,
-                    status_message,
-                    headers,
-                    trailers,
-                    body,
-                    http_version,
-                ),
                 PendingHttpEvent::ResponseHead {
                     request_handle,
                     status,
@@ -99,6 +95,7 @@ pub unsafe extern "C" fn js_http_process_pending() -> i32 {
                     headers,
                     socket_handle,
                     head,
+                    http_version,
                 } => client_events::handle_upgrade_event(
                     request_handle,
                     status,
@@ -106,13 +103,17 @@ pub unsafe extern "C" fn js_http_process_pending() -> i32 {
                     headers,
                     socket_handle,
                     head,
+                    http_version,
                 ),
                 PendingHttpEvent::ResponseChunk {
                     request_handle,
                     chunk,
                 } => client_events::handle_response_chunk_event(request_handle, chunk),
-                PendingHttpEvent::ResponseEnd { request_handle } => {
-                    client_events::handle_response_end_event(request_handle);
+                PendingHttpEvent::ResponseEnd {
+                    request_handle,
+                    trailers,
+                } => {
+                    client_events::handle_response_end_event(request_handle, trailers);
                 }
                 PendingHttpEvent::IncomingDrain { incoming, .. } => {
                     client_incoming_read::handle_drain(incoming);
@@ -121,8 +122,8 @@ pub unsafe extern "C" fn js_http_process_pending() -> i32 {
                     request_handle,
                     error_message,
                 } => client_events::handle_error_event(request_handle, &error_message),
-                PendingHttpEvent::RefusedIdentity { request_handle } => {
-                    client_events::handle_refused_identity_event(request_handle);
+                PendingHttpEvent::ProgramError { request_handle } => {
+                    client_events::handle_program_error_event(request_handle);
                 }
                 PendingHttpEvent::CodedError {
                     request_handle,
@@ -149,26 +150,32 @@ pub unsafe extern "C" fn js_http_process_pending() -> i32 {
                 }
                 PendingHttpEvent::Abort { request_handle } => {
                     client_events::fire_request_event_listeners(request_handle, "abort");
-                    client_events::fire_request_close_once(request_handle);
-                    finish_agent_request(request_handle, false);
+                    client_request_surface::end_aborted(request_handle);
                 }
                 PendingHttpEvent::ResponseDestroyed { request_handle } => {
                     client_events::handle_response_destroyed_event(request_handle);
                 }
-                PendingHttpEvent::Flushed { request_handle } => {
-                    client_events::handle_flushed_event(request_handle);
-                }
-                PendingHttpEvent::Continue { request_handle } => {
-                    client_events::fire_request_event_listeners(request_handle, "continue");
-                }
-                PendingHttpEvent::DeferredArmContinue { request_handle } => {
-                    continue_client::arm_expect_continue(request_handle);
-                }
+                PendingHttpEvent::Informational {
+                    request_handle,
+                    status,
+                    status_message,
+                    headers,
+                    http_version,
+                } => client_events::handle_informational_event(
+                    request_handle,
+                    status,
+                    &status_message,
+                    &headers,
+                    http_version,
+                ),
             }
             if async_id != 0 {
                 js_async_hooks_provider_leave(async_id);
-                if terminal {
-                    js_async_hooks_provider_destroy(async_id);
+                // The 'close' that comes with the socket's still runs in it.
+                let close_due =
+                    get_handle::<ClientRequestHandle>(request_handle).is_some_and(|r| r.close_due);
+                if terminal && !close_due {
+                    destroy_request_provider(request_handle, async_id);
                 }
             }
             // Last native step of a terminal path: the exchange is finished.

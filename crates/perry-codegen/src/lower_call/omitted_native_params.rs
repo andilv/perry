@@ -22,6 +22,8 @@
 //! and have no sound empty form, so an omitted one routes through the normal
 //! lowering helper (defined error) rather than fabricating a struct.
 
+use crate::lower_call::extern_func::ArgIndex;
+use crate::lower_call::extern_func::lower_number_array_param;
 use anyhow::Result;
 use perry_api_manifest::NativeAbiType;
 use perry_hir::Expr;
@@ -31,7 +33,7 @@ use super::extern_func::{
 };
 use crate::expr::FnCtx;
 use crate::nanbox::double_literal;
-use crate::types::{LlvmType, DOUBLE, F32, I16, I32, I64, I8, PTR};
+use crate::types::{DOUBLE, F32, I8, I16, I32, I64, LlvmType, PTR};
 
 /// Append a sentinel for every manifest param past `passed_args`. No-op when
 /// the caller passed at least as many args as the manifest declares.
@@ -62,8 +64,10 @@ pub(super) fn pad_omitted_native_params(
                 ctx,
                 descriptor,
                 pod,
-                *idx,
-                abi_slot_index,
+                ArgIndex {
+                    js_argument_index: *idx,
+                    abi_slot_index,
+                },
                 &Expr::Undefined,
                 lowered,
                 arg_types,
@@ -72,8 +76,10 @@ pub(super) fn pad_omitted_native_params(
                 ctx,
                 descriptor,
                 pod,
-                *idx,
-                abi_slot_index,
+                ArgIndex {
+                    js_argument_index: *idx,
+                    abi_slot_index,
+                },
                 &Expr::Undefined,
                 lowered,
                 arg_types,
@@ -85,6 +91,18 @@ pub(super) fn pad_omitted_native_params(
                     *idx,
                     abi_slot_index,
                     &double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED)),
+                    lowered,
+                    arg_types,
+                )
+            }
+            NativeAbiType::NumberArray { .. } => {
+                let undefined = double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
+                lower_number_array_param(
+                    ctx,
+                    descriptor,
+                    *idx,
+                    abi_slot_index,
+                    &undefined,
                     lowered,
                     arg_types,
                 )
@@ -120,10 +138,13 @@ pub(super) fn pad_omitted_native_params(
             | NativeAbiType::I64String
             | NativeAbiType::U64
             | NativeAbiType::USize
+            | NativeAbiType::BigU64
+            | NativeAbiType::BigI64
             | NativeAbiType::ISize
             | NativeAbiType::Ptr
             | NativeAbiType::HandleId
             | NativeAbiType::Handle(_)
+            | NativeAbiType::NativeObject(_)
             | NativeAbiType::Promise(_) => {
                 lowered.push("0".to_string());
                 arg_types.push(I64);

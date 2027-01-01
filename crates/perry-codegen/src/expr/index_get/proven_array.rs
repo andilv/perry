@@ -64,9 +64,9 @@ use perry_hir::Expr;
 
 use crate::codegen::{FactsArrRep, FactsElementRead, FactsRep};
 use crate::nanbox::{POINTER_MASK_I64, TAG_HOLE_I64};
-use crate::types::{DOUBLE, I1, I32, I64, I8};
+use crate::types::{DOUBLE, I1, I8, I32, I64};
 
-use super::{typed_feedback_emission_enabled, FnCtx};
+use super::{FnCtx, typed_feedback_emission_enabled};
 
 /// `perry_abi::GC_FLAG_FORWARDED` in the header word's second byte.
 pub(crate) const FORWARDED_I32: &str = "32768";
@@ -189,12 +189,7 @@ fn kept(ctx: &FnCtx<'_>, rep: FactsArrRep, element_offset: u32) -> Option<bool> 
 /// `PERRY_FACTS_ARRAY_TIER=0` turns the rep-keyed tier off.
 pub(crate) fn tier_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_FACTS_ARRAY_TIER").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_FACTS_ARRAY_TIER"))
 }
 
 /// The rep-keyed proof of reading `object` at the site `element_offset`:
@@ -649,7 +644,6 @@ fn lower_rep(
     negative_exit: Option<&str>,
 ) -> String {
     let r = read.rep;
-    crate::expr::store_census::bump(ctx, crate::expr::store_census::ELEM_READ_OTHER_TIER);
     crate::verify_facts::consumed(
         crate::verify_facts::Fact::ArrayRep,
         || serde_json::json!({ "receiver": read.receiver.label(), "floor": r.floor, "in_floor": read.in_floor, "below_length": read.below_length, "kept": read.kept }),
@@ -796,9 +790,7 @@ fn lower_rep(
     } else {
         let idx_box = ctx.block().index_key_double(idx_i32);
         // Mode 2: the exact arguments, no absence proof (`emit_read_cold`).
-        super::guarded_array::emit_read_cold(
-            ctx, arr_box, "2", &idx_box, "0", numeric, numeric, None,
-        )
+        super::guarded_array::emit_read_cold(ctx, arr_box, "2", &idx_box, "0", numeric, None)
     };
     let cold_end = ctx.block().label.clone();
     ctx.block().br(&merge_label);
@@ -834,9 +826,8 @@ fn rest_cold(ctx: &mut FnCtx<'_>, arr_box: &str, idx_i32: &str, numeric: bool) -
     ctx.block().br(&done_l);
     ctx.current_block = miss;
     let idx_box = ctx.block().index_key_double(idx_i32);
-    let absent = super::guarded_array::emit_read_cold(
-        ctx, arr_box, "2", &idx_box, "0", numeric, numeric, None,
-    );
+    let absent =
+        super::guarded_array::emit_read_cold(ctx, arr_box, "2", &idx_box, "0", numeric, None);
     let miss_end = ctx.block().label.clone();
     ctx.block().br(&done_l);
     ctx.current_block = done;
@@ -853,7 +844,6 @@ fn lower_fixed(
     numeric: bool,
     negative_exit: Option<&str>,
 ) -> String {
-    crate::expr::store_census::bump(ctx, crate::expr::store_census::ELEM_READ_OTHER_TIER);
     crate::verify_facts::consumed(
         crate::verify_facts::Fact::ElementRead,
         || serde_json::json!({ "length": fact.len, "key_in_bounds": fact.key_in_bounds }),
@@ -899,9 +889,8 @@ fn lower_fixed(
     super::guarded_array::emit_negative_exit(ctx, idx_i32, negative_exit);
     let idx_box = ctx.block().index_key_double(idx_i32);
     // Mode 2: the exact arguments, no absence proof (`emit_read_cold`).
-    let cold = super::guarded_array::emit_read_cold(
-        ctx, arr_box, "2", &idx_box, "0", numeric, numeric, None,
-    );
+    let cold =
+        super::guarded_array::emit_read_cold(ctx, arr_box, "2", &idx_box, "0", numeric, None);
     let cold_end = ctx.block().label.clone();
     ctx.block().br(&merge_label);
 
@@ -917,8 +906,8 @@ fn lower_fixed(
 /// the facts say so. A miss reports the false proof and exits 86.
 fn witness(ctx: &mut FnCtx<'_>, arr_box: &str, idx_i32: &str, fact: FactsElementRead) {
     use super::guarded_array::{
-        emit_array_guard_word, emit_array_guard_word_ok, HEAP_POINTER_BAND_BASE_I64,
-        HEAP_POINTER_BAND_SPAN_I64,
+        HEAP_POINTER_BAND_BASE_I64, HEAP_POINTER_BAND_SPAN_I64, emit_array_guard_word,
+        emit_array_guard_word_ok,
     };
     let deref = ctx.new_block("parr.verify_deref");
     let miss = ctx.new_cold_block("parr.verify_miss");

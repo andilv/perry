@@ -1,10 +1,10 @@
 use perry_hir::types::{FunctionType, Type};
-use perry_hir::{infer_expr_type, BinaryOp, Expr, HirTypeFacts};
+use perry_hir::{BinaryOp, Expr, HirTypeFacts, infer_expr_type};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone)]
 enum LocalWrite {
-    Expr(Expr),
+    Expr(Box<Expr>),
     NonPointer,
 }
 
@@ -498,7 +498,7 @@ fn pointer_locals(
                         writes
                             .entry(*id)
                             .or_default()
-                            .push(LocalWrite::Expr(init.clone()));
+                            .push(LocalWrite::Expr(Box::new(init.clone())));
                         memo.collect_expr_writes(init, writes);
                     } else {
                         writes.entry(*id).or_default().push(LocalWrite::NonPointer);
@@ -1100,6 +1100,7 @@ mod tests {
             default: None,
             decorators: Vec::new(),
             is_rest: false,
+            optional: false,
             arguments_object: None,
         }];
 
@@ -1210,6 +1211,7 @@ mod tests {
                 default: None,
                 decorators: vec![],
                 is_rest: false,
+                optional: false,
                 arguments_object: None,
             }];
             let object = Box::new(Expr::LocalGet(0));
@@ -1329,6 +1331,7 @@ mod tests {
             default: None,
             decorators: Vec::new(),
             is_rest: false,
+            optional: false,
             arguments_object: None,
         };
         let callback_param = Param {
@@ -1339,6 +1342,7 @@ mod tests {
             default: None,
             decorators: Vec::new(),
             is_rest: false,
+            optional: false,
             arguments_object: None,
         };
         let callback = Expr::Closure {
@@ -1464,6 +1468,7 @@ mod tests {
             default: None,
             decorators: Vec::new(),
             is_rest: false,
+            optional: false,
             arguments_object: None,
         }];
         let stmts = vec![Stmt::Let {
@@ -1705,7 +1710,7 @@ mod tests {
     /// across every collection point in its scope and the malloc sweep inside
     /// the copying minor frees it while it is live — exactly what
     /// `gc_root_dominance_check.py --unrooted-allocas --moving-only` reported
-    /// twice on `test_gap_class_forward_capture_6523`.
+    /// twice on `language/class/class-forward-capture`.
     #[test]
     fn a_symbol_typed_local_gets_a_shadow_slot() {
         let stmts = vec![Stmt::Let {

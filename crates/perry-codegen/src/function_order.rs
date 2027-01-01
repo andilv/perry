@@ -14,7 +14,7 @@
 //!   record `{flag byte, name}`; the runtime appends the name to
 //!   `$PERRY_FUNCTION_ORDER_OUT` the first time the flag flips. A normal build
 //!   never references the hook, so it costs nothing when unused.
-//! * **Runtime recording** on Linux uses scripts/record_function_order.py:
+//! * **Runtime recording** on Linux uses scripts/build/record_function_order.py:
 //!   perf samples a symbol-preserving representative executable and emits
 //!   raw ELF symbols for hot generated, runtime and stdlib functions.
 //! * **Consuming** places listed functions together, in list order. Linux
@@ -40,9 +40,6 @@ use std::sync::{Arc, RwLock};
 
 /// The runtime entry a recording build calls at the top of every function.
 pub const RECORD_HOOK: &str = "js_function_order_first_call";
-
-/// The environment variable a recording binary reads for its output path.
-pub const RECORD_OUTPUT_ENV: &str = "PERRY_FUNCTION_ORDER_OUT";
 
 /// Prefix of the per-function ELF sections that carry a rank. GNU ld's
 /// default linker script gathers `SORT(.text.sorted.*)` ahead of the rest of
@@ -106,8 +103,7 @@ pub const GNU_TEXT_INSERT: &str = if cfg!(target_arch = "x86_64") {
     "} INSERT AFTER .plt;\n"
 };
 
-pub const JS_TEXT_LINK_RULE: &str =
-    "SECTIONS {\n .perry_tail : ALIGN(16) {\n  *(.perry_tail .perry_tail.*)\n  *(.perry_tail_head.*)\n }\n perry_js_text : ALIGN(16) {\n  *(perry_js_text.start.*)\n  *(perry_js_text perry_js_text.fn.*)\n }\n} INSERT AFTER .text;\n";
+pub const JS_TEXT_LINK_RULE: &str = "SECTIONS {\n .perry_tail : ALIGN(16) {\n  *(.perry_tail .perry_tail.*)\n  *(.perry_tail_head.*)\n }\n perry_js_text : ALIGN(16) {\n  *(perry_js_text.start.*)\n  *(perry_js_text perry_js_text.fn.*)\n }\n} INSERT AFTER .text;\n";
 
 /// The output section of the runtime's tail text on Linux, and the prefix of
 /// its input sections: one per function (`.perry_tail.<name>`, the head's

@@ -112,14 +112,12 @@ pub extern "C" fn js_native_abi_check_optional_f64(value: f64) -> f64 {
 /// shared or resizable backing) reaches no program value.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_native_abi_bytes_result(value: f64) -> f64 {
-    if let Some(addr) = byte_cell(value) {
-        if crate::buffer::is_uint8array_buffer(addr) {
-            if let Ok(copy) =
-                crate::buffer::bytes::copy_value(crate::buffer::bytes::Brand::Uint8Array, value)
-            {
-                return copy;
-            }
-        }
+    if let Some(addr) = byte_cell(value)
+        && crate::buffer::is_uint8array_buffer(addr)
+        && let Ok(copy) =
+            crate::buffer::bytes::copy_value(crate::buffer::bytes::Brand::Uint8Array, value)
+    {
+        return copy;
     }
     throw_type_error("Native library function declared to return bytes did not return a Uint8Array")
 }
@@ -343,6 +341,11 @@ pub extern "C" fn js_native_abi_check_f32(value: f64) -> f32 {
 /// Validate and lower a manifest `i32` parameter.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_native_abi_check_i32(value: f64) -> i32 {
+    // Nearly every argument. What is no number is NaN here, equal to nothing.
+    let whole = value as i32;
+    if f64::from(whole) == value {
+        return whole;
+    }
     let number = strict_integer(
         value,
         "Expected int32-compatible number for native i32 parameter",
@@ -373,9 +376,12 @@ pub extern "C" fn js_native_abi_check_i16(value: f64) -> i16 {
     number as i16
 }
 
-/// Validate and lower a manifest `i64` parameter.
+/// Validate and lower a manifest `i64` parameter: a safe integer or a `bigint`.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_native_abi_check_i64(value: f64) -> i64 {
+    if JSValue::from_bits(value.to_bits()).is_bigint() {
+        return js_native_abi_check_bigint_i64(value);
+    }
     let number = strict_safe_integer(value, "Expected safe integer for native i64 parameter");
     number as i64
 }
@@ -383,6 +389,11 @@ pub extern "C" fn js_native_abi_check_i64(value: f64) -> i64 {
 /// Validate and lower a manifest `u32` or standalone `buffer_len` parameter.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_native_abi_check_u32(value: f64) -> u32 {
+    // As in `js_native_abi_check_i32`.
+    let whole = value as u32;
+    if f64::from(whole) == value {
+        return whole;
+    }
     let number = strict_integer(
         value,
         "Expected uint32-compatible number for native u32 parameter",
@@ -413,14 +424,100 @@ pub extern "C" fn js_native_abi_check_u16(value: f64) -> u16 {
     number as u16
 }
 
-/// Validate and lower a manifest `u64` parameter.
+/// Validate and lower a manifest `u64` parameter: a safe integer or a `bigint`.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_native_abi_check_u64(value: f64) -> u64 {
+    if JSValue::from_bits(value.to_bits()).is_bigint() {
+        return js_native_abi_check_bigint_u64(value);
+    }
     let number = strict_safe_integer(value, "Expected safe integer for native u64 parameter");
     if number < 0.0 {
         throw_type_error("Native u64 parameter is out of range");
     }
     number as u64
+}
+
+/// The limbs of a `bigint` parameter; any other value throws.
+fn strict_bigint<'a>(value: f64, message: &str) -> &'a [u64] {
+    let js_value = JSValue::from_bits(value.to_bits());
+    if !js_value.is_bigint() {
+        throw_type_error(message);
+    }
+    // The caller reads the limbs at once, before anything can collect.
+    unsafe { crate::bigint::BigIntHeader::all_limbs(js_value.as_bigint_ptr()) }
+}
+
+/// Validate and lower a `u64` parameter of a native file.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_native_abi_check_bigint_u64(value: f64) -> u64 {
+    let limbs = strict_bigint(value, "Expected a bigint for a native u64 parameter");
+    match u64_from_limbs(limbs) {
+        Some(value) => value,
+        None => throw_type_error("Native u64 parameter is out of range"),
+    }
+}
+
+/// The value of a `bigint` that fits in a `u64`.
+pub(crate) fn u64_from_limbs(limbs: &[u64]) -> Option<u64> {
+    // The highest limb carries the sign, so 2^63 and up needs a zero limb.
+    match limbs.split_first() {
+        None => Some(0),
+        Some((&low, [])) if low >> 63 == 0 => Some(low),
+        Some((&low, rest)) if !rest.is_empty() && rest.iter().all(|limb| *limb == 0) => Some(low),
+        _ => None,
+    }
+}
+
+/// The value of a `bigint` that fits in an `i64`.
+pub(crate) fn i64_from_limbs(limbs: &[u64]) -> Option<i64> {
+    let Some((&low, rest)) = limbs.split_first() else {
+        return Some(0);
+    };
+    let sign = ((low as i64) >> 63) as u64;
+    rest.iter().all(|limb| *limb == sign).then_some(low as i64)
+}
+
+/// Validate and lower an `i64` parameter of a native file.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_native_abi_check_bigint_i64(value: f64) -> i64 {
+    let limbs = strict_bigint(value, "Expected a bigint for a native i64 parameter");
+    match i64_from_limbs(limbs) {
+        Some(value) => value,
+        None => throw_type_error("Native i64 parameter is out of range"),
+    }
+}
+
+/// `BigInt(value)` for a native `i64` parameter: an integral Number in range
+/// is its own answer, and everything else takes the two steps.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_native_abi_to_bigint_i64(value: f64) -> i64 {
+    match small_integer(value) {
+        Some(integer) => integer,
+        None => js_native_abi_check_bigint_i64(to_bigint(value)),
+    }
+}
+
+/// `BigInt(value)` for a native `u64` parameter.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_native_abi_to_bigint_u64(value: f64) -> u64 {
+    match small_integer(value) {
+        Some(integer) if integer >= 0 => integer as u64,
+        _ => js_native_abi_check_bigint_u64(to_bigint(value)),
+    }
+}
+
+/// The integer a Number is, up to 2^53 in magnitude. Every other kind of
+/// value is a NaN pattern, which is in no range.
+#[inline]
+fn small_integer(value: f64) -> Option<i64> {
+    const LIMIT: f64 = (1u64 << 53) as f64;
+    let integer = value as i64;
+    ((-LIMIT..=LIMIT).contains(&value) && integer as f64 == value).then_some(integer)
+}
+
+fn to_bigint(value: f64) -> f64 {
+    let bigint = crate::bigint::js_bigint_from_f64(value);
+    f64::from_bits(JSValue::bigint_ptr(bigint).bits())
 }
 
 /// Validate and lower a manifest `usize` parameter on 64-bit native targets.
@@ -473,7 +570,7 @@ pub extern "C" fn js_native_abi_check_string_ptr(value: f64) -> i64 {
 /// Validate a manifest `ptr` parameter and return the raw payload.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_native_abi_check_ptr(value: f64) -> i64 {
-    let bits = value.to_bits();
+    let bits = crate::value::flat_string_bits(value.to_bits());
     let js_value = JSValue::from_bits(bits);
     if js_value.is_pointer() || js_value.is_string() {
         return (bits & POINTER_MASK) as i64;
@@ -512,6 +609,47 @@ pub extern "C" fn js_native_abi_check_nullable_buffer_data_ptr(value: f64) -> *c
 #[unsafe(no_mangle)]
 pub extern "C" fn js_native_abi_check_nullable_buffer_byte_len(value: f64) -> usize {
     nullable_byte_span(value).1
+}
+
+/// The array or typed array that a declared native function takes, as the
+/// address of its header; 0 for `null` and `undefined`. A lazy JSON array gets
+/// its elements here, which collects: the caller roots the result and takes
+/// the elements with [`js_native_declared_array_data`] after its last such step.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_native_declared_array(value: f64) -> i64 {
+    let js_value = JSValue::from_bits(value.to_bits());
+    if js_value.is_null() || js_value.is_undefined() {
+        return 0;
+    }
+    if js_value.is_pointer() {
+        let addr = (value.to_bits() & POINTER_MASK) as usize;
+        if crate::buffer::header::byte_cell_type(addr).is_some() {
+            if crate::buffer::bytes::span(value, false).is_ok() {
+                return addr as i64;
+            }
+        } else {
+            let array = crate::array::clean_arr_ptr(value.to_bits() as *const _);
+            if !array.is_null() {
+                return array as i64;
+            }
+        }
+    }
+    throw_type_error("Expected an array for a native array parameter")
+}
+
+/// The first element of what [`js_native_declared_array`] answered. The
+/// address holds until the next collection.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_native_declared_array_data(array: i64) -> *const u8 {
+    if array == 0 {
+        return std::ptr::null();
+    }
+    if crate::buffer::header::byte_cell_type(array as usize).is_some() {
+        let value = crate::value::js_nanbox_pointer(array);
+        return crate::buffer::bytes::span(value, false)
+            .map_or(std::ptr::null(), |span| span.ptr.cast_const());
+    }
+    unsafe { crate::array::array_elements_ptr(array as *const crate::array::ArrayHeader) as _ }
 }
 
 /// Validate and unwrap a manifest `promise` parameter.
@@ -557,6 +695,69 @@ mod tests {
 
     fn boxed_ptr<T>(ptr: *const T) -> f64 {
         crate::value::js_nanbox_pointer(ptr as i64)
+    }
+
+    #[test]
+    fn guards_for_32_bits_accept_exactly_their_whole_numbers() {
+        for value in [0, 1, -1, i32::MIN, i32::MAX] {
+            assert_eq!(js_native_abi_check_i32(f64::from(value)), value);
+        }
+        for value in [0, 1, 1 << 31, u32::MAX] {
+            assert_eq!(js_native_abi_check_u32(f64::from(value)), value);
+        }
+        assert_eq!(js_native_abi_check_i32(-0.0), 0);
+        assert_eq!(js_native_abi_check_u32(-0.0), 0);
+        let strange = [0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        let others = [TAG_TRUE, TAG_FALSE, crate::value::TAG_UNDEFINED].map(f64::from_bits);
+        for value in strange.into_iter().chain(others) {
+            assert!(catch_runtime_throw(|| {
+                js_native_abi_check_i32(value);
+            }));
+            assert!(catch_runtime_throw(|| {
+                js_native_abi_check_u32(value);
+            }));
+        }
+        for value in [-2_147_483_649.0, 2_147_483_648.0] {
+            assert!(catch_runtime_throw(|| {
+                js_native_abi_check_i32(value);
+            }));
+        }
+        for value in [-1.0, 4_294_967_296.0] {
+            assert!(catch_runtime_throw(|| {
+                js_native_abi_check_u32(value);
+            }));
+        }
+    }
+
+    #[test]
+    fn bigint_guards_accept_exactly_the_64_bit_values() {
+        let bigint = |text: &str| {
+            let big = crate::bigint::js_bigint_from_string(text.as_ptr(), text.len() as u32);
+            crate::value::js_nanbox_bigint(big as i64)
+        };
+        for value in [0, 1, i64::MAX as u64, 1 << 63, u64::MAX] {
+            let boxed = bigint(&value.to_string());
+            assert_eq!(js_native_abi_check_bigint_u64(boxed), value);
+        }
+        for value in [0, -1, i64::MIN, i64::MAX] {
+            let boxed = bigint(&value.to_string());
+            assert_eq!(js_native_abi_check_bigint_i64(boxed), value);
+        }
+        for value in ["-1", "18446744073709551616", "-18446744073709551616"] {
+            let boxed = bigint(value);
+            assert!(catch_runtime_throw(|| {
+                js_native_abi_check_bigint_u64(boxed);
+            }));
+        }
+        for value in ["9223372036854775808", "-9223372036854775809"] {
+            let boxed = bigint(value);
+            assert!(catch_runtime_throw(|| {
+                js_native_abi_check_bigint_i64(boxed);
+            }));
+        }
+        assert!(catch_runtime_throw(|| {
+            js_native_abi_check_bigint_u64(1.0);
+        }));
     }
 
     #[test]
@@ -892,6 +1093,30 @@ mod tests {
         assert!(catch_runtime_throw(|| {
             js_native_abi_check_nullable_buffer_byte_len(0.0);
         }));
+    }
+
+    #[test]
+    fn a_declared_array_is_its_elements_whatever_holds_them() {
+        let data = |value| js_native_declared_array_data(js_native_declared_array(value));
+        for absent in [crate::value::TAG_NULL, crate::value::TAG_UNDEFINED] {
+            assert!(data(f64::from_bits(absent)).is_null());
+        }
+        let mut array = crate::array::js_array_alloc(2);
+        for i in 0..40 {
+            array = crate::array::js_array_push_f64(array, f64::from(i) + 0.5);
+        }
+        let elements = data(boxed_ptr(array)) as *const f64;
+        for i in 0..40u32 {
+            assert_eq!(unsafe { *elements.add(i as usize) }, f64::from(i) + 0.5);
+        }
+        let bytes = crate::buffer::js_array_buffer_new(32);
+        let view = crate::buffer::js_data_view_new(boxed_ptr(bytes), 8.0, 12.0);
+        assert_eq!(data(view), js_native_abi_check_buffer_data_ptr(view));
+        for wrong in [1.0, boxed_ptr(crate::object::js_object_alloc(0, 0))] {
+            assert!(catch_runtime_throw(|| {
+                js_native_declared_array(wrong);
+            }));
+        }
     }
 
     #[test]

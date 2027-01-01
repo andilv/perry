@@ -16,22 +16,11 @@ fn archive_name(
     super::features::variant_archive_name_for(&plain, instrumented)
 }
 
-pub(crate) fn links_better_sqlite3(libs: &[PathBuf], target: Option<&str>) -> bool {
-    let Some(binding) = super::super::well_known::lookup_well_known("better-sqlite3") else {
-        return false;
-    };
-    [false, true].into_iter().any(|instrumented| {
-        let name = archive_name(binding, target, instrumented);
-        libs.iter()
-            .any(|lib| lib.file_name() == Some(std::ffi::OsStr::new(&name)))
-    })
-}
-
 /// #2532 / #3954 — the prebuilt `perry-ext-*` wrapper archives a program's
 /// routed modules link (its `routed_modules`).
 ///
 /// A wrapper compiled into the stdlib archive (`in_stdlib_archive`: the Node
-/// builtins and bcrypt) adds no archive. The others are built with the runtime
+/// builtins) adds no archive. The others are built with the runtime
 /// and stdlib archives, in one Cargo graph, when perry is built (they are
 /// workspace default members); perry
 /// never builds one while compiling a program. The prebuilt stdlib carries the
@@ -52,8 +41,7 @@ pub(crate) fn resolve_prebuilt_ext_libs(
     format: OutputFormat,
 ) -> Vec<PathBuf> {
     let mut libs: Vec<PathBuf> = Vec::new();
-    // Dedup by archive basename: several specifiers name one wrapper
-    // (`@parcel/watcher` and its platform packages).
+    // Dedup by archive basename: several specifiers can name one wrapper.
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for module in iteration_set {
         let Some(binding) = super::super::well_known::lookup_well_known(module) else {
@@ -74,7 +62,7 @@ pub(crate) fn resolve_prebuilt_ext_libs(
                 eprintln!(
                     "error: `{module}` links the prebuilt wrapper archive `{filename}`; {message}"
                 );
-                std::process::exit(1);
+                crate::compile_line::exit(1);
             }
             Err(_) => None,
         };
@@ -83,11 +71,11 @@ pub(crate) fn resolve_prebuilt_ext_libs(
                 "error: `{module}` links the prebuilt wrapper archive `{filename}`, which \
                  was not found. Install Perry's bundled libraries next to the perry binary, \
                  set PERRY_LIB_DIR, or build the workspace (`cargo build --release` builds \
-                 `{}` with the runtime; `scripts/build_instr_runtime.sh` builds the \
+                 `{}` with the runtime; `scripts/build/instr_runtime.sh` builds the \
                  instrumented `_instr` archives a compile with an instrument knob links).",
                 binding.krate
             );
-            std::process::exit(1);
+            crate::compile_line::exit(1);
         };
         if matches!(format, OutputFormat::Text) {
             println!(

@@ -25,7 +25,7 @@
 
 use crate::block::LlBlock;
 use crate::module::LlModule;
-use crate::types::{DOUBLE, I64, I8, PTR, VOID};
+use crate::types::{DOUBLE, I8, I64, PTR, VOID};
 
 #[cfg(test)]
 pub(crate) mod arrays;
@@ -485,9 +485,12 @@ fn emit_layout_key_list_in(
     if keys.is_empty() {
         return "null".into();
     }
+    let symbol = |atom: &str| {
+        atom.starts_with("perry_atom_sym_") || atom.starts_with("perry_runtime_symbol_atom_")
+    };
     let mut slots = Vec::new();
     for (atom, _, _, _) in keys {
-        if atom.starts_with("perry_atom_sym_") {
+        if symbol(atom) {
             slots.push(Slot::Bits(crate::nanbox::TAG_UNDEFINED));
             continue;
         }
@@ -512,7 +515,7 @@ fn emit_layout_key_list_in(
         .zip(slots)
         .map(|((atom, hash, attrs, slot), value)| ImageKeySlot {
             value,
-            string_hash: (!atom.starts_with("perry_atom_sym_")).then_some(*hash),
+            string_hash: (!symbol(atom)).then_some(*hash),
             attrs: *attrs,
             slot: *slot,
         })
@@ -650,7 +653,7 @@ pub(crate) struct ArrayCell<'a> {
 /// * the only stores into the cell itself are `image_keys::prepare` (once, at
 ///   link, an image string or a process-lifetime symbol) and `adopt_image_key`,
 ///   which returns when the slot already holds an image string (`:138`).
-/// A new writer keeps to these rules, or stores through the write barrier.
+///   A new writer keeps to these rules, or stores through the write barrier.
 fn emit_array_cell(
     llmod: &mut LlModule,
     name: &str,
@@ -743,7 +746,10 @@ pub(crate) fn emit_array_cell_with_fields(
         "@{name} = {linkage}global {{ i8, i8, i16, i32, i32, i32, ptr, {pad_ty}i32, i32, {{ {} }} }} \
          {{ i8 {GC_TYPE_ARRAY}, i8 {flags}, i16 {reserved}, i32 {size}, i32 {length}, i32 {capacity}, ptr {named}, {pad_init}i32 {dense_prefix}, i32 0, {{ {} }} {{ {} }} }}, \
          section \"{}\", align 8{associated}",
-        types.join(", "), types.join(", "), inits.join(", "), section(&triple)
+        types.join(", "),
+        types.join(", "),
+        inits.join(", "),
+        section(&triple)
     );
     if cell.coalesced {
         match cell.owner {

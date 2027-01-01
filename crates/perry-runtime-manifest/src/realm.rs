@@ -3,15 +3,17 @@ use serde::{Deserialize, Serialize};
 
 #[path = "realm_layout_facts.rs"]
 mod realm_layout_facts;
+use realm_layout_facts::no_line;
 pub use realm_layout_facts::*;
 #[path = "realm_effect.rs"]
-mod realm_effect;
+pub mod realm_effect;
 pub use realm_effect::*;
 /// Host-surface manifests: native providers' realm declarations (HOSTSURF).
 #[path = "host_surface.rs"]
 pub mod host_surface;
 
-pub use perry_runtime_manifest::realm_source::REALM_MANIFEST_VERSION;
+/// The version of the realm facts the generator (perry-realm-gen) writes.
+pub const REALM_MANIFEST_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -184,9 +186,11 @@ pub struct RealmDeclaration {
     pub births: Vec<String>,
     #[serde(default)]
     pub module: Option<String>,
-    #[serde(default)]
+    /// Where the declaration is: in the runtime's `realm-v1.json`, never in the
+    /// compiler table (a moved declaration must not change it).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "no_line")]
     pub line: usize,
     #[serde(default)]
     pub properties: Vec<RealmProperty>,
@@ -229,6 +233,25 @@ pub struct RealmDeclaration {
     /// `this = ignored` at the definition: the body never reads its `this`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub this_ignored: bool,
+    /// `member = replaceable` at the row of a prototype's method or getter: the
+    /// program may replace, redefine or delete the member; the runtime does not
+    /// lock it (DEC 250) and no read of it is final.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaceable: bool,
+    /// `lock = chain | own | name` at a prototype's birth row: the runtime
+    /// locks its image members (DEC 250), and how far a read on a genuine
+    /// instance goes (`perry_abi::lock::InstanceReads`). Absent: open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<RealmLock>,
+}
+
+/// The `lock` attribute of a prototype's row.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RealmLock {
+    Chain,
+    Own,
+    Name,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -331,6 +354,12 @@ pub enum RealmOwnValue {
         get: Option<&'static str>,
         set: Option<&'static str>,
     },
+    /// A primitive the runtime computes, of no one kind
+    /// (`runtime(net.Socket.remoteAddress, primitive)`).
+    Primitive,
+    /// A builtin function without declared effects
+    /// (`runtime(net.Socket.ref, function)`).
+    Function,
     /// A value the runtime computes, declared to have no one type
     /// (`runtime(process.permission, any)`).
     Any,
@@ -371,6 +400,15 @@ impl RealmProperty {
             {
                 "Any".into()
             }
+            // A runtime value of one declared type.
+            (None, None, Some(RealmValue::Dynamic(_))) => match self.value_type.as_deref() {
+                Some("string") => "String".into(),
+                Some("number") => "Number".into(),
+                Some("boolean") => "Boolean".into(),
+                Some("primitive") => "Primitive".into(),
+                Some("function") => "Function".into(),
+                _ => "Other".into(),
+            },
             (None, None, Some(v)) => v.emit_own_value(),
             (None, None, None) => "Undefined".into(),
             (get, set, _) => format!("Accessor {{ get: {get:?}, set: {set:?} }}"),
@@ -649,10 +687,10 @@ mod schema_tests {
 
     #[test]
     fn unknown_fields_versions_and_graph_drift_fail_closed() {
-        assert!(serde_json::from_str::<RealmDeclaration>(
-            r#"{"name":"X","kind":"namespace","typo":1}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<RealmDeclaration>(r#"{"name":"X","kind":"namespace","typo":1}"#)
+                .is_err()
+        );
         assert!(
             manifest(r#"[{"name":"X","kind":"namespace"},{"name":"X","kind":"namespace"}]"#)
                 .validate()

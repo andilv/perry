@@ -79,8 +79,8 @@ pub(super) fn compose(
             if *i < ss.len() {
                 let g = ss[*i];
                 *i += 1;
-                if !index.contains_key(&g) {
-                    index.insert(g, next);
+                if let std::collections::hash_map::Entry::Vacant(e) = index.entry(g) {
+                    e.insert(next);
                     low.insert(g, next);
                     next += 1;
                     stack.push(g);
@@ -143,7 +143,13 @@ pub(super) fn compose(
                     // after the parameters.
                     let has_arguments = m.funcs[g as usize].has_arguments;
                     let first = if has_arguments { 0 } else { sg.params.len() };
-                    let rest_store = (sg.rest != NO_NODE).then(|| (m.anon_store_site(), first));
+                    let rest_store = (sg.rest != NO_NODE).then(|| {
+                        let site = m.anon_store_site();
+                        m.rest_bind_sites.insert(site);
+                        (site, first)
+                    });
+                    // Rule R-REST-LEN: the expanded call's count.
+                    let rest_len = m.rest_len_of_call(s.calls[*ci].0 as usize, sg.params.len());
                     // With no spread argument, argument `i` is the rest
                     // array's index `i - n` (`Model::rest_elem_node`); rule
                     // ARGS-POS: an `arguments` object that is the run's rest
@@ -164,10 +170,23 @@ pub(super) fn compose(
                                 let lits = (0..sg.params.len().saturating_sub(args.fixed as usize))
                                     .map(|k| m.index_literal(k as u32))
                                     .collect::<Vec<_>>();
-                                SpreadPos { args, lits }
+                                let rest = (sg.rest != NO_NODE
+                                    && !has_arguments
+                                    && m.rest_spread_applies(&args, sg.params.len()))
+                                .then(|| {
+                                    let any = crate::solve::rest_spread_any_off(m);
+                                    let site = (!any).then(|| {
+                                        let site = m.anon_store_site();
+                                        m.rest_spread_sites.insert(site);
+                                        site
+                                    });
+                                    (site, sg.params.len() as i32 - args.fixed as i32)
+                                });
+                                SpreadPos { args, lits, rest }
                             });
                     let call = &s.calls[*ci].1;
-                    let slot_keys: Vec<Key> = match call.spread.is_empty() && exact {
+                    let rest_pos = spread_pos.as_ref().is_some_and(|p| p.rest.is_some());
+                    let slot_keys: Vec<Key> = match (call.spread.is_empty() && exact) || rest_pos {
                         true => (first..call.args.len().max(first))
                             .map(|i| {
                                 Key::Named(m.internal_atom(&format!("[[Index{}]]", i - first)))
@@ -176,12 +195,12 @@ pub(super) fn compose(
                         false => Vec::new(),
                     };
                     let elem = m.elem_key();
-                    // RULE RP (`gen/ret_param.rs`): the expanded call's
-                    // result is its own argument, not `g`'s result.
-                    let rp = m.funcs[g as usize]
-                        .ret_param
-                        .filter(|_| !m.funcs[g as usize].no_summary)
-                        .map(|i| i as usize);
+                    // Rule R-RET-OWN (`gen/ret_own.rs`): the expanded call
+                    // gets its own arguments back beside `g`'s rest.
+                    let gi = &m.funcs[g as usize];
+                    let own = gi.ret_own.clone();
+                    let foreign = gi.foreign_params;
+                    let sabotage = m.retown_sabotage;
                     // The call's own wiring stands at the call.
                     let ret = m.calls[s.calls[*ci].0 as usize].ret;
                     let at = m.stop_top.as_ref().map(|st| st.pos_of(ret));
@@ -189,12 +208,15 @@ pub(super) fn compose(
                         &mut s,
                         *ci,
                         &sg,
-                        &obs_of(g, m),
-                        &caps,
-                        rest_store,
-                        elem,
-                        &slot_keys,
-                        rp,
+                        CalleeShape {
+                            gobs: &obs_of(g, m),
+                            caps: &caps,
+                            rest_store,
+                            rest_len,
+                            elem,
+                            slot_keys: &slot_keys,
+                        },
+                        (&own, foreign, sabotage),
                         at,
                         spread_pos.as_ref(),
                     );
@@ -218,6 +240,21 @@ pub(super) fn compose(
 pub(super) struct SpreadPos {
     args: crate::model::SpreadPosArgs,
     lits: Vec<NodeId>,
+    /// Rule R-SPREAD-REST (`Model::rest_spread_bind`): the spread binds the
+    /// callee's rest array by position: the site of the store into its
+    /// elements (`Model::rest_spread_sites`; none under the negative
+    /// control) and `d`, the named parameters minus the plain arguments.
+    rest: Option<(Option<SiteId>, i32)>,
+}
+
+/// What the call binds of the callee's summary.
+pub(super) struct CalleeShape<'a> {
+    pub(super) gobs: &'a [NodeId],
+    pub(super) caps: &'a [Option<NodeId>],
+    pub(super) rest_store: Option<(SiteId, usize)>,
+    pub(super) rest_len: (i64, i64),
+    pub(super) elem: Key,
+    pub(super) slot_keys: &'a [Key],
 }
 
 /// Copy `g`'s summary into `s` over fresh slots and wire call `ci`'s
@@ -228,21 +265,22 @@ pub(super) struct SpreadPos {
 /// not the call's argument (DECISIONS 117, 127). A spread entry is the
 /// List CreateListFromIterable built (13.3.8.1): it is read at its
 /// elements (`elem`), never at a member of a prototype chain; a rest
-/// array stores its arguments at `elem` too. `ret_param`: `g` returns
-/// that parameter at every completion (RULE RP, `Model::ret_param_into`):
-/// the call's result is the call's argument there (`undefined` when it
-/// passes fewer), unless a spread or a capture slot decides the position.
-#[allow(clippy::too_many_arguments)]
+/// array stores its arguments at `elem` too. `own`: `g`'s
+/// own-argument positions, whether something else writes its parameters,
+/// and the wrong-fact control (rule R-RET-OWN, `Model::own_into`).
 pub(super) fn expand(
     s: &mut Summary,
     ci: usize,
     g: &Summary,
-    gobs: &[NodeId],
-    caps: &[Option<NodeId>],
-    rest_store: Option<(SiteId, usize)>,
-    elem: Key,
-    slot_keys: &[Key],
-    ret_param: Option<usize>,
+    CalleeShape {
+        gobs,
+        caps,
+        rest_store,
+        rest_len,
+        elem,
+        slot_keys,
+    }: CalleeShape<'_>,
+    own: (&[(u32, NodeId, NodeId)], bool, bool),
     at: Option<(u32, u32)>,
     spread_pos: Option<&SpreadPos>,
 ) {
@@ -333,6 +371,13 @@ pub(super) fn expand(
     // the parameters and its spread elements (8.6.3 BindingRestElement).
     let rest = rest_store.map(|(site, first)| (tr(g.rest), elem, site, first));
     if let Some((r, key, site, first)) = rest {
+        s.cons.push((
+            r,
+            Cons::RestLen {
+                lo: rest_len.0,
+                hi: rest_len.1,
+            },
+        ));
         for i in first..call.args.len() {
             if call.args[i] != NO_NODE {
                 let key = slot_keys.get(i - first).copied().unwrap_or(key);
@@ -358,7 +403,15 @@ pub(super) fn expand(
                 region: call.region,
             },
         ));
-        if let Some((r, key, site, _)) = rest {
+        // Rule R-SPREAD-REST: a positional spread's values enter the
+        // elements by the store that moves none.
+        let rest_pos = spread_pos.and_then(|p| p.rest);
+        let elems_site = match (rest, rest_pos) {
+            (Some((.., site, _)), None) => Some(site),
+            (Some(_), Some((site, _))) => site,
+            (None, _) => None,
+        };
+        if let (Some((r, key, ..)), Some(site)) = (rest, elems_site) {
             s.cons.push((
                 r,
                 Cons::Store {
@@ -401,6 +454,20 @@ pub(super) fn expand(
             },
         ));
         let (joined, src) = (sp_pos.args.joined, sp_pos.args.src);
+        // Rule R-SPREAD-REST: the rest array's index slots take the
+        // spread's positions (`solve/rest_spread.rs`).
+        if let (Some((r, ..)), Some((_, d))) = (rest, rest_pos) {
+            s.cons.push((
+                r,
+                Cons::RestSpread {
+                    src,
+                    joined,
+                    foreign: other_elems,
+                    d,
+                    region: call.region,
+                },
+            ));
+        }
         for (i, ds) in dsts.iter().enumerate() {
             if caps.get(i).copied().flatten().is_some() {
                 continue;
@@ -455,26 +522,61 @@ pub(super) fn expand(
         }
     }
     let r = tr(g.ret);
-    let rp =
-        ret_param.filter(|&i| call.spread.is_empty() && caps.get(i).copied().flatten().is_none());
-    if call.ret != NO_NODE {
-        match rp {
-            Some(i) if i < call.args.len() => {
-                if call.args[i] != NO_NODE {
-                    s.edges.push((call.args[i], call.ret));
-                }
-            }
-            Some(_) => {
-                if undef == NO_NODE {
-                    undef = fresh(s);
-                    s.seeds
-                        .push((undef & !SLOT, Vec::new(), prim::UNDEF, false, STRS_NONE));
-                }
-                s.edges.push((undef, call.ret));
-            }
-            None if r != NO_NODE => s.edges.push((r, call.ret)),
-            None => {}
+    let (own, foreign, sabotage) = own;
+    for (&(i, ..), run) in own.iter().zip(g.own.as_chunks::<2>().0) {
+        let (i, live, part) = (i as usize, tr(run[0]), tr(run[1]));
+        let cap = caps.get(i).copied().flatten();
+        let to = call
+            .own_to
+            .as_ref()
+            .and_then(|to| to.iter().find(|t| t.0 as usize == i))
+            .filter(|_| !foreign && cap.is_none());
+        if let Some(&(_, t, p)) = to {
+            s.edges.push((live, t));
+            s.edges.push((part, p));
+            continue;
         }
+        if call.ret == NO_NODE {
+            continue;
+        }
+        let term = g.params.get(i).map_or(NO_NODE, |&p| tr(p));
+        let from = if let Some(n) = cap {
+            n
+        } else if foreign || !call.spread.is_empty() {
+            term
+        } else if let Some(&a) = call.args.get(i) {
+            a
+        } else if call.arg_list != crate::model::ArgList::Complete {
+            term
+        } else {
+            if undef == NO_NODE {
+                undef = fresh(s);
+                s.seeds
+                    .push((undef & !SLOT, Vec::new(), prim::UNDEF, false, STRS_NONE));
+            }
+            undef
+        };
+        if from != NO_NODE {
+            s.cons.push((
+                live,
+                Cons::Guard {
+                    test: crate::model::guard::NOT_UNDEF,
+                    from,
+                    dst: call.ret,
+                },
+            ));
+            s.cons.push((
+                part,
+                Cons::Meet {
+                    arg: from,
+                    part,
+                    dst: call.ret,
+                },
+            ));
+        }
+    }
+    if call.ret != NO_NODE && r != NO_NODE && !(sabotage && !own.is_empty()) {
+        s.edges.push((r, call.ret));
     }
     if let Some(at) = at {
         s.cons_pos.resize(s.cons.len(), at);

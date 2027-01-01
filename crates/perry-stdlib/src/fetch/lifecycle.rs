@@ -16,10 +16,12 @@
 //!
 //! **Pacing.** Handle ids carry no GC payload, so registry growth alone never
 //! reaches the heap's own triggers. A full trace is requested when this
-//! mutator's owned-id count reaches `trigger_at`, reset after every trace to
-//! twice the survivors (never below [`MIN_TRIGGER`]), so reclamation work is
-//! amortised against growth rather than paid every N allocations regardless of
-//! heap size. `alloc_fetch_handle_id` additionally asks for traces while the
+//! mutator's owned-id count reaches `trigger_at`: what every trace left, and as
+//! many again as it proved reachable (never below [`MIN_TRIGGER`]), so reclamation
+//! work is amortised against growth rather than paid every N allocations regardless
+//! of heap size. An id the trace only kept because it is young pays for none: were it
+//! counted, the ids born inside each marking cycle would move the next trigger up
+//! by their number, without end. `alloc_fetch_handle_id` additionally asks for traces while the
 //! process-wide band is nearly exhausted.
 //!
 //! **Locking.** A collection runs on the allocating thread and, through this
@@ -36,11 +38,7 @@ use std::ffi::c_void;
 
 type Mark = extern "C" fn(u64, *mut c_void);
 unsafe extern "C" {
-    fn perry_ffi_gc_request_handle_collection();
-    fn perry_ffi_gc_register_fetch_trace(
-        phase: extern "C" fn(u32),
-        observe: extern "C" fn(u64, Mark, *mut c_void) -> bool,
-    );
+    fn perry_ffi_gc_request_handle_collection(grown: usize, left: usize);
 }
 
 /// Owned-id count below which registry growth never requests a full trace.
@@ -86,7 +84,7 @@ pub(super) fn register(id: usize) {
     if !EPOCH.with(|epoch| std::mem::replace(&mut epoch.borrow_mut().hooked, true)) {
         // Once per thread: the scanner and the trace hook are per-mutator.
         gc::ensure_gc_registered();
-        unsafe { perry_ffi_gc_register_fetch_trace(phase, observe) };
+        crate::streams::register_handle_trace();
     }
     let owned = OWNED.with(|owned| {
         let mut owned = owned.borrow_mut();
@@ -110,14 +108,24 @@ pub(super) fn register(id: usize) {
 }
 
 /// Ask for a full trace at the next safe poll. Never collects synchronously:
-/// callers may hold registry locks.
+/// callers may hold registry locks. The next id allocation serves it
+/// (`gc::handle_birth_point`), or any cell allocation.
 pub(super) fn request_full_trace() {
-    unsafe { perry_ffi_gc_request_handle_collection() };
+    let grown = EPOCH.with(|epoch| epoch.borrow().born.len());
+    let fresh = FETCH_HANDLE_ID_END - *NEXT_FETCH_HANDLE_ID.lock().unwrap();
+    let left = fresh + FREE_FETCH_HANDLE_IDS.lock().unwrap().len();
+    unsafe { perry_ffi_gc_request_handle_collection(grown, left) };
+}
+
+/// Does the next full trace release `id` if it meets no word that names it? An id
+/// born since the last one is young there.
+pub(super) fn next_trace_judges(id: usize) -> bool {
+    EPOCH.with(|epoch| !epoch.borrow().born.contains(&id))
 }
 
 /// Called for every id taken fresh from the band (not from the free list).
 pub(super) fn note_fresh_band_id(id: usize) {
-    if FETCH_HANDLE_ID_END - id <= BAND_RESERVE && id % BAND_RESERVE_STRIDE == 0 {
+    if FETCH_HANDLE_ID_END - id <= BAND_RESERVE && id.is_multiple_of(BAND_RESERVE_STRIDE) {
         request_full_trace();
     }
 }
@@ -147,7 +155,7 @@ pub(super) fn visit_young_handles<V: gc::FetchRootVisitor>(visitor: &mut V) {
     }
 }
 
-extern "C" fn phase(phase: u32) {
+pub(crate) fn phase(phase: u32) {
     match phase {
         0 => EPOCH.with(|epoch| {
             let mut epoch = epoch.borrow_mut();
@@ -179,7 +187,7 @@ fn finish_full_trace() {
     // Object URLs are strong roots until revoked. Blobs have no edges, so
     // excluding them here is equivalent to marking them.
     let object_urls = crate::fetch_blob::object_url_blob_ids();
-    let (dead, survivors) = OWNED.with(|owned| {
+    let (dead, survivors, proven) = OWNED.with(|owned| {
         let mut owned = owned.borrow_mut();
         debug_assert!(
             young
@@ -192,10 +200,14 @@ fn finish_full_trace() {
         };
         let dead: Vec<_> = owned.iter().copied().filter(|id| !keep(id)).collect();
         owned.retain(|id| keep(id));
-        (dead, owned.len())
+        let proven = owned
+            .iter()
+            .filter(|id| !young.contains(id) && !born.contains(id))
+            .count();
+        (dead, owned.len(), proven)
     });
     EPOCH.with(|epoch| {
-        epoch.borrow_mut().trigger_at = MIN_TRIGGER.max(survivors.saturating_mul(2));
+        epoch.borrow_mut().trigger_at = survivors.saturating_add(MIN_TRIGGER.max(proven));
     });
     release(&dead);
 }
@@ -277,7 +289,7 @@ impl Drop for OwnedHandles {
     }
 }
 
-extern "C" fn observe(bits: u64, mark: Mark, ctx: *mut c_void) -> bool {
+pub(crate) fn observe(bits: u64, mark: Mark, ctx: *mut c_void) -> bool {
     let id = if matches!(bits >> 48, 0xfff9 | 0x7ffd) {
         (bits & 0x0000_FFFF_FFFF_FFFF) as usize
     } else if bits >> 48 == 0 {
@@ -316,7 +328,7 @@ extern "C" fn observe(bits: u64, mark: Mark, ctx: *mut c_void) -> bool {
     }
     if let Some(request) = REQUEST_REGISTRY.lock().unwrap().get(&id) {
         edges.push(request.signal.to_bits());
-        edges.extend(request.body_error.map(f64::to_bits));
+        edges.extend(request.body_stream);
         if request.cached_headers != 0 {
             edges.push(request.cached_headers);
         }
@@ -328,17 +340,32 @@ extern "C" fn observe(bits: u64, mark: Mark, ctx: *mut c_void) -> bool {
     true
 }
 
+/// The verdict of the running trace on a weak key: false exactly for the ids
+/// [`finish_full_trace`] releases, so no weak entry outlives its id.
+pub(crate) fn is_live(bits: u64) -> bool {
+    let id = (bits & 0x0000_FFFF_FFFF_FFFF) as usize;
+    if !owns(id) {
+        return true;
+    }
+    let kept = EPOCH.with(|epoch| {
+        let epoch = epoch.borrow();
+        let Some(live) = epoch.live.as_ref() else {
+            return true;
+        };
+        live.contains(&id) || epoch.young.contains(&id) || epoch.born.contains(&id)
+    });
+    kept || crate::fetch_blob::object_url_names_blob(id)
+}
+
 /// Numeric ids do not move, so no re-read is needed after a collection.
 /// Heap arguments are deliberately left to the caller's relocating scopes.
-pub(super) fn pin_handles(values: &[f64]) -> perry_runtime::gc::RuntimeHandleScope {
-    let scope = perry_runtime::gc::RuntimeHandleScope::new();
-    for &value in values {
+pub(super) fn pin_handles(values: &[f64]) -> perry_runtime::gc::PinnedValues {
+    perry_runtime::gc::PinnedValues::new(values.iter().filter_map(|&value| {
         let id = handle_id(value);
-        if (FETCH_HANDLE_ID_START..FETCH_HANDLE_ID_END).contains(&id) {
-            let _ = scope.root_nanbox_f64(handle_to_f64(id));
-        }
-    }
-    scope
+        (FETCH_HANDLE_ID_START..FETCH_HANDLE_ID_END)
+            .contains(&id)
+            .then(|| handle_to_f64(id))
+    }))
 }
 
 #[cfg(test)]
@@ -346,10 +373,10 @@ mod tests {
     use super::*;
 
     /// Two full collections: the first ages every id past its young epoch,
-    /// the second decides by reachability alone (see the module doc).
+    /// the second decides by reachability alone (see the module doc). The ids
+    /// in the test's own frames do not count.
     pub(super) fn collect() {
-        perry_runtime::gc::js_gc_collect();
-        perry_runtime::gc::js_gc_collect();
+        perry_runtime::gc::testing::collect_rooted_only(2);
     }
 
     #[test]
@@ -409,16 +436,75 @@ mod tests {
         .unwrap();
     }
 
+    /// An abort drops the only reference to the response of a queued scheme
+    /// fetch, so the record and its body go with the next full traces, as any
+    /// unreachable response's do.
+    #[test]
+    fn an_abort_leaves_no_response_record_behind() {
+        let _band = crate::fetch::handle_band_test_lock();
+        let _queue = crate::common::async_bridge::pending_queue_test_lock();
+        std::thread::spawn(|| unsafe {
+            crate::test_runtime::initialize();
+            const FETCHES: usize = 20;
+            let records = || {
+                let responses = FETCH_RESPONSES.lock().unwrap();
+                OWNED.with(|owned| {
+                    owned
+                        .borrow()
+                        .iter()
+                        .filter(|id| responses.contains_key(id))
+                        .count()
+                })
+            };
+            let scope = perry_runtime::gc::RuntimeHandleScope::new();
+            let url = format!("data:,{}", "x".repeat(4096));
+            let url = scope.root_string_ptr(js_string_from_bytes(url.as_ptr(), url.len() as u32));
+            use perry_runtime::event_target_hook_slots as events;
+            let controller = scope.root_raw_mut_ptr(events::js_abort_controller_new());
+            let signal = scope.root_raw_mut_ptr(events::js_abort_controller_signal(
+                controller.get_raw_mut_ptr(),
+            ));
+            let address = || signal.get_raw_mut_ptr::<perry_runtime::ObjectHeader>() as i64;
+            unsafe extern "C" {
+                fn js_fetch_set_pending_signal(signal: f64);
+            }
+            let promises: perry_runtime::gc::RootedSlice = (0..FETCHES)
+                .map(|_| {
+                    js_fetch_set_pending_signal(perry_runtime::value::js_nanbox_pointer(address()));
+                    scope.root_raw_mut_ptr(js_fetch_with_options(
+                        url.get_raw_const_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                    ))
+                })
+                .collect();
+            collect();
+            assert_eq!(records(), FETCHES, "a queued response is reachable");
+            abort_bridge::js_fetch_notify_signal_aborted(address());
+            crate::common::async_bridge::js_stdlib_process_pending();
+            for promise in &promises {
+                assert_eq!(
+                    perry_runtime::promise::js_promise_state(promise.get_raw_mut_ptr()),
+                    2
+                );
+            }
+            collect();
+            assert_eq!(records(), 0, "a replaced response must be released");
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn automatic_full_traces_recycle_more_than_the_entire_handle_band() {
         let _band = crate::fetch::handle_band_test_lock();
         std::thread::spawn(|| {
             perry_runtime::gc::gc_init();
-            // An empty Blob allocates no GC payload. Registry pressure itself
-            // must arm full collection, otherwise this exhausts the band.
+            // An empty FormData allocates no GC payload. Registry pressure itself
+            // must arm full collection and the constructor must serve it, as in a
+            // compiled loop, otherwise this exhausts the band.
             for _ in 0..(FETCH_HANDLE_ID_END - FETCH_HANDLE_ID_START + 8192) {
-                alloc_blob(BlobData::blob(Vec::new(), String::new()));
-                perry_runtime::gc::js_gc_loop_safepoint();
+                body_metadata::js_form_data_new();
             }
             collect();
             assert!(OWNED.with(|owned| owned.borrow().is_empty()));
@@ -447,17 +533,60 @@ mod ownership_tests {
     use super::*;
 
     #[test]
+    fn the_start_of_a_marking_cycle_names_the_files_of_a_form() {
+        struct Words(Vec<u64>);
+        impl gc::FetchRootVisitor for Words {
+            fn visit_nanbox_f64_slot(&mut self, slot: &mut f64) {
+                self.0.push(slot.to_bits());
+            }
+            fn visit_nanbox_u64_slot(&mut self, slot: &mut u64) {
+                self.0.push(*slot);
+            }
+        }
+        let _band = crate::fetch::handle_band_test_lock();
+        std::thread::spawn(|| unsafe {
+            perry_runtime::gc::gc_init();
+            let scope = perry_runtime::gc::RuntimeHandleScope::new();
+            let form = scope.root_nanbox_f64(js_form_data_new());
+            let file = scope.root_nanbox_f64(handle_to_f64(alloc_blob(BlobData {
+                props: 0,
+                body: vec![1, 2, 3],
+                content_type: "text/plain".into(),
+                file_name: Some("part.txt".into()),
+                last_modified_ms: Some(0.0),
+            })));
+            let name = js_string_from_bytes(b"part".as_ptr(), 4);
+            js_form_data_append(
+                form.get_nanbox_f64(),
+                f64::from_bits(JSValue::string_ptr(name).bits()),
+                file.get_nanbox_f64(),
+                f64::from_bits(TAG_UNDEFINED),
+            );
+            // Everything the end of the trace learns from the form, the start names.
+            let mut edges = Vec::new();
+            body_metadata::form_data_edges(handle_id(form.get_nanbox_f64()), &mut edges);
+            assert!(edges.contains(&file.get_nanbox_f64().to_bits()));
+            let mut start = Words(Vec::new());
+            gc::scan_fetch_roots_with(&mut start, true);
+            assert!(edges.iter().all(|edge| start.0.contains(edge)));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
     fn request_signal_and_form_data_files_follow_their_owners() {
         let _band = crate::fetch::handle_band_test_lock();
         std::thread::spawn(|| unsafe {
             perry_runtime::gc::gc_init();
             let scope = perry_runtime::gc::RuntimeHandleScope::new();
-            let snapshot =
-                br#"{"url":"https://example.com/","method":"POST","headers":[],"body":[1,2,3]}"#;
-            let request = js_bun_http_request_from_json(js_string_from_bytes(
-                snapshot.as_ptr(),
-                snapshot.len() as u32,
-            ));
+            let snapshot = br#"{"url":"https://example.com/","method":"POST","headers":[]}"#;
+            let request = js_bun_http_request_from_json(
+                js_string_from_bytes(snapshot.as_ptr(), snapshot.len() as u32),
+                [1, 2, 3].as_ptr(),
+                3,
+                body_metadata::signal_or_default(f64::from_bits(TAG_UNDEFINED)),
+            );
             let request_root = scope.root_nanbox_f64(request);
             let request_id = handle_id(request);
             let signal = js_request_get_signal(request);
@@ -514,18 +643,22 @@ mod root_shape_tests {
             let ptr = perry_runtime::js_array_push_f64(array.get_raw_mut_ptr(), boxed);
             array.set_raw_mut_ptr(ptr);
             super::tests::collect();
-            assert!(BLOB_REGISTRY
-                .lock()
-                .unwrap()
-                .contains_key(&handle_id(boxed)));
+            assert!(
+                BLOB_REGISTRY
+                    .lock()
+                    .unwrap()
+                    .contains_key(&handle_id(boxed))
+            );
             assert!(BLOB_REGISTRY.lock().unwrap().contains_key(&handle_id(raw)));
             array.set_raw_mut_ptr(std::ptr::null_mut::<perry_runtime::ArrayHeader>());
             raw_root.set_raw_mut_ptr(std::ptr::null_mut::<u8>());
             super::tests::collect();
-            assert!(!BLOB_REGISTRY
-                .lock()
-                .unwrap()
-                .contains_key(&handle_id(boxed)));
+            assert!(
+                !BLOB_REGISTRY
+                    .lock()
+                    .unwrap()
+                    .contains_key(&handle_id(boxed))
+            );
             assert!(!BLOB_REGISTRY.lock().unwrap().contains_key(&handle_id(raw)));
         })
         .join()
@@ -565,30 +698,27 @@ fn moving_collection_rewrites_the_cached_headers_slot() {
     let _band = crate::fetch::handle_band_test_lock();
     std::thread::spawn(|| {
         perry_runtime::gc::gc_init();
-        let previous = perry_runtime::gc::js_gc_force_evacuation_test_override(1);
+        perry_runtime::gc::testing::poison();
         perry_runtime::gc::js_gc_write_barriers_emitted(1);
-        struct Restore(i32);
+        struct Restore;
         impl Drop for Restore {
             fn drop(&mut self) {
                 perry_runtime::gc::js_gc_write_barriers_emitted(0);
-                perry_runtime::gc::js_gc_force_evacuation_test_override(self.0);
             }
         }
-        let _restore = Restore(previous);
+        let _restore = Restore;
         let scope = perry_runtime::gc::RuntimeHandleScope::new();
         let owner = scope.root_nanbox_f64(unsafe {
             js_response_new(std::ptr::null(), 200.0, std::ptr::null(), 0.0)
         });
         let before = js_response_get_headers(owner.get_nanbox_f64());
-        perry_runtime::gc::js_gc_collect();
+        perry_runtime::gc::testing::collect_rooted_only(1);
         let after = js_response_get_headers(owner.get_nanbox_f64());
-        // The cached Headers object is young and only the record names it:
-        // after a forced evacuating collection its address can only differ if
-        // the Fetch root scanner rewrote the record's slot.
-        assert_ne!(
-            before.to_bits(),
-            after.to_bits(),
-            "the Headers object must actually move"
+        // Only the record names the cached Headers object: the Fetch root
+        // scanner is what keeps it.
+        assert!(
+            perry_runtime::gc::testing::kept(after, before),
+            "the cached Headers object must be reached through its record"
         );
         assert!(super::headers::is_headers(after));
     })

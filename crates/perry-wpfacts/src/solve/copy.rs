@@ -1,15 +1,21 @@
 //! Copy edges subscribe to future deliveries; registration sends current values.
 use crate::delta::{Batch, Delta, Tokens};
 use crate::model::*;
+/// The part of a delivery that is no token.
+#[derive(Clone, Copy)]
+pub(super) struct Scalars<'a> {
+    pub(super) prim: u16,
+    pub(super) strs: StrSet,
+    pub(super) sdelta: Option<&'a [Atom]>,
+    pub(super) syms: StrSet,
+}
+
 impl Model {
     pub(crate) fn prune_successors(&mut self, n: NodeId, keep: &[bool]) {
         let node = &mut self.nodes[n as usize];
         self.pending.remap(&node.delta, keep);
         let mut it = keep.iter();
         node.succ.retain(|_| *it.next().unwrap());
-        if node.succ_set.is_some() {
-            node.succ_set = Some(std::rc::Rc::new(node.succ.iter().copied().collect()));
-        }
     }
 
     /// Copy edge a → b (pts(a) ⊆ pts(b)).
@@ -111,35 +117,13 @@ impl Model {
             if node.succ.len() > 16 {
                 self.pending.split_tail(&node.delta);
             }
-            match &mut node.succ_set {
-                Some(set) => {
-                    if !std::rc::Rc::make_mut(set).insert(b) {
-                        return false;
-                    }
-                }
-                None => {
-                    if node.succ.contains(&b) {
-                        return false;
-                    }
-                    if node.succ.len() >= 16 {
-                        let mut set: crate::pts::FxHashSet<NodeId> =
-                            node.succ.iter().copied().collect();
-                        set.insert(b);
-                        node.succ_set = Some(std::rc::Rc::new(set));
-                    }
-                }
-            }
-            node.succ.push(b);
+            node.succ.insert(b)
         }
-        true
     }
 
     /// Removes `b` from `a`'s successors (D2: a foreign edge set aside).
     pub(crate) fn succ_remove(&mut self, a: NodeId, b: NodeId) {
         let node = &mut self.nodes[a as usize];
-        if let Some(set) = node.succ_set.as_mut() {
-            std::rc::Rc::make_mut(set).remove(&b);
-        }
         node.succ.retain(|&x| x != b);
     }
 
@@ -151,27 +135,29 @@ impl Model {
             if p == crate::topstop::NOPOS {
                 self.note_nopos(std::panic::Location::caller(), "edge");
                 let s = self.stop_top.as_mut().unwrap();
-                let at = (std::panic::Location::caller(), s.rule, s.phase);
-                s.edge_at.insert((a, b), at);
+                let e = crate::topstop::NoposEdge {
+                    line: std::panic::Location::caller(),
+                    rule: s.rule.map(|(n, _)| (n, s.rule_ci)),
+                    phase: s.phase,
+                };
+                s.origins.nopos_edge(a, b, e);
             } else {
-                self.stop_top.as_mut().unwrap().edge_pos.insert((a, b), p);
+                let s = self.stop_top.as_mut().unwrap();
+                s.origins.edge(a, b, p);
             }
         }
         if let Some(tp) = self.term_preds.as_mut() {
             if let Some(v) = tp.get_mut(&b) {
                 v.push(a);
             }
-            if let Some(&(f, r)) = self.open_rets.get(&b) {
-                if !self.callers_own(f, a) {
-                    self.sink_node(a, r);
-                }
+            if let Some(&(f, r)) = self.open_rets.get(&b)
+                && !self.callers_own(f, a)
+            {
+                self.sink_node(a, r);
             }
         }
         if self.prov.is_some() {
             self.prov_edge(a, b, std::panic::Location::caller());
-        }
-        if !self.cell_watch.is_empty() && self.cell_watch.remove(&a) {
-            self.cell_woken.push(a);
         }
         if log {
             self.rel(|| format!("copy {a} {b}"));
@@ -192,20 +178,8 @@ impl Model {
         let prim = self.nodes[a as usize].prim;
         let strs = self.nodes[a as usize].strs;
         let syms = self.nodes[a as usize].syms;
-        // `copy_coverage` reads the members only when both hold the same
-        // storage, and then only asks whether any would cross into `b`
-        // (order-free): storage order, no sort.
-        let mut toks = self.bufs.pop().unwrap_or_default();
-        toks.clear();
-        if self.nodes[a as usize]
-            .pts
-            .same_storage(&self.nodes[b as usize].pts)
-            && !self.param_marker.is_empty()
-        {
-            self.nodes[a as usize].pts.members_into(&mut toks);
-        }
-        let covered = self.copy_coverage(a, b, Tokens::Slice(&toks)).0;
-        self.bufs.push(toks);
+        let covered = self.copy_coverage(a, b);
+        let covered = covered || self.subset_known(a, b) || self.offered_known(a, b);
         // Registration is a value-copy delivery: `a`'s Numbers arrive with
         // `a`'s interval.
         let saved_range = self.cur_range.replace(self.rg(a));
@@ -228,7 +202,25 @@ impl Model {
         self.cur_why = u32::MAX;
         let pm = self.prov_mode;
         self.prov_mode = crate::provenance::PM_COPY;
-        self.copy_to(a, b, Tokens::Slice(&toks), prim, strs, None, syms);
+        // The whole set goes: `b` holding all of it afterwards is a subset
+        // pair (rule SUBSET-EDGE).
+        let whole = self.nodes[a as usize].pts.set_id();
+        self.left_out = false;
+        self.copy_to(
+            a,
+            b,
+            Tokens::Slice(&toks),
+            Scalars {
+                prim,
+                strs,
+                sdelta: None,
+                syms,
+            },
+        );
+        if let Some(id) = whole {
+            self.subset_learn(id, a, b, true);
+            self.offered_learn(id, a, b);
+        }
         self.prov_mode = pm;
         (self.cur_src, self.cur_why) = saved;
         self.cur_range = saved_range;
@@ -242,10 +234,12 @@ impl Model {
         _src: NodeId,
         dst: NodeId,
         toks: Tokens<'_>,
-        prim: u16,
-        strs: StrSet,
-        sdelta: Option<&[Atom]>,
-        syms: StrSet,
+        Scalars {
+            prim,
+            strs,
+            sdelta,
+            syms,
+        }: Scalars<'_>,
     ) -> u64 {
         self.add_tokens_vd(dst, toks, prim, strs, sdelta, syms);
         0
@@ -268,59 +262,304 @@ impl Model {
         }
         (logical, stored, distinct)
     }
-    /// `dst` holds every member of `src` (a singleton it holds, or the same
-    /// interned set), so delivering `toks` (members of `src`) changes
-    /// nothing there: skipped. Equal storage also needs that no token
-    /// would cross into `dst` as its marker (`add_tokens`), the one effect a
-    /// held token can still have.
-    pub(super) fn copy_coverage(&self, src: NodeId, dst: NodeId, toks: Tokens<'_>) -> (bool, u64) {
+    /// A singleton already held or an identical interned set needs no delivery.
+    pub(super) fn copy_coverage(&self, src: NodeId, dst: NodeId) -> bool {
         let (a, b) = (&self.nodes[src as usize].pts, &self.nodes[dst as usize].pts);
-        let covered = a.covered_by(b)
-            && (!a.same_storage(b)
-                || self.param_marker.is_empty()
-                || !toks.iter().any(|&t| self.crosses(dst, t)));
-        (covered, 1)
+        a.covered_by(b)
     }
+    /// An interned set names one content, so a known subset pair applies to any
+    /// nodes holding those sets. A destination with TOP can still drop an escaped
+    /// writer and set its dropped flag.
+    pub(super) fn subset_known(&mut self, src: NodeId, dst: NodeId) -> bool {
+        let (a, b) = (&self.nodes[src as usize].pts, &self.nodes[dst as usize].pts);
+        if !self.escaped.is_empty() && b.contains_tok(TOP) {
+            return false;
+        }
+        let Some(hit) = self.sets.subset_known(a, b) else {
+            return false;
+        };
+        self.charge_step(1);
+        hit
+    }
+
+    /// Rule OFFERED (cost only; the solver's own identity: an arrival that
+    /// was made before changes nothing). Every member of `src`'s interned
+    /// set was offered to the NODE `dst` before, by a registration or a
+    /// whole pop delivery (`offered_learn`), so offering them again adds no
+    /// token: the caller skips them as it does for equal storage, for one
+    /// probe of work. Unlike SUBSET-MEMO the record is about the node, not
+    /// about its content, so it also answers when `dst` grew since and when
+    /// the target holds TOP. Only escaped writers can be dropped, and the set of writers can
+    /// only grow. A new escape can still affect the dropped flag, so the record
+    /// tracks the epoch of the last offer.
+    pub(super) fn offered_known(&mut self, src: NodeId, dst: NodeId) -> bool {
+        if self.sets.offered_off || self.offer_observed() {
+            return false;
+        }
+        let Some(a) = self.nodes[src as usize].pts.set_id() else {
+            return false;
+        };
+        self.charge_step(1);
+        let Some(at) = self.sets.offered_at(a, self.offered_key(dst)) else {
+            return false;
+        };
+        let d = &self.nodes[dst as usize];
+        let hit = !d.pts.contains_tok(TOP)
+            || d.dropped()
+            || at == self.later_epoch as u32
+            || self.offered_epoch_sabotage;
+        self.sets.offered_stats[1] += hit as u64;
+        hit
+    }
+
+    /// Rule OFFERED at a pop of `src`: `toks`, what the pop delivers to
+    /// `dst`, is a part of the set with id `held` (`None`: of no known set).
+    /// While `src` still is that set, a record of it answers for the part as
+    /// for the whole: every member was offered to `dst` before. One member
+    /// is delivered unasked: the probe costs as much.
+    pub(super) fn offered_known_pop(
+        &mut self,
+        held: Option<u64>,
+        src: NodeId,
+        dst: NodeId,
+        toks: Tokens<'_>,
+    ) -> bool {
+        let changed = self.nodes[src as usize].pts.set_id() != held;
+        if toks.len() < 2 || changed && !self.offered_pop_sabotage {
+            return false;
+        }
+        let hit = self.offered_known(src, dst);
+        self.sets.offered_stats[4] += hit as u64;
+        #[cfg(any(test, debug_assertions))]
+        if hit && !self.offered_sabotaged() {
+            let d = &self.nodes[dst as usize];
+            assert!(
+                d.dropped() || toks.iter().all(|&t| d.pts.contains_tok(t)),
+                "OFFERED: node {dst} ({}) lacks a member of node {src} ({}) and has no mark",
+                self.labels[dst as usize],
+                self.labels[src as usize]
+            );
+        }
+        hit
+    }
+
+    /// Rule ESC-POP (cost only; the solver's own identity: an arrival that
+    /// does nothing is not made). At a node that holds ⊤ and has the
+    /// `dropped` mark, an escaped value (`escaped_beside_top`) arriving does
+    /// nothing: `add_tokens` decides it after the other tokens, finds ⊤,
+    /// and leaves it out: no member, no delta entry, no successor queued;
+    /// the mark it would set is set. So a pop sets the escaped values of
+    /// its delta apart once (`esc_split`) and such a successor is sent the
+    /// rest: per pop the delta and one unit a successor instead of the
+    /// delta for every successor. The verdict cannot change later: which
+    /// values are escaped only grows, a node never loses ⊤, the mark is
+    /// never cleared. Not while a mode records each arrival
+    /// (`offer_observed`).
+    pub(super) fn esc_target(&self, dst: NodeId) -> bool {
+        let d = &self.nodes[dst as usize];
+        let holds = match self.esc_pop_sabotage {
+            0 => d.dropped() && d.pts.contains_tok(TOP),
+            1 => d.pts.contains_tok(TOP),
+            _ => true,
+        };
+        holds && !self.esc_pop_off && !self.esc_writer_bits.is_empty() && !self.offer_observed()
+    }
+
+    /// Rule ESC-POP: the pop's delta without its escaped values (`None`: it
+    /// has none). One scan of the delta, charged.
+    pub(super) fn esc_split(&mut self, delta: &Delta) -> Option<Delta> {
+        self.charge_work(delta.len() as u64);
+        if let Some(p) = self.prof.as_mut() {
+            p.step[0] += delta.len() as u64;
+        }
+        let esc = &self.esc_writer_bits;
+        let st = &self.source_text_bits;
+        delta.without(|t| super::escaped_beside_top(esc, st, t))
+    }
+
+    /// Rule ESC-POP left `full` less `rest` out of a delivery to `dst`:
+    /// exactly the escaped values, at a node that holds ⊤ and the mark.
+    #[cfg(any(test, debug_assertions))]
+    pub(super) fn esc_pop_check(&self, dst: NodeId, full: Tokens<'_>, rest: Tokens<'_>) {
+        if self.esc_pop_sabotage != 0 {
+            return;
+        }
+        let d = &self.nodes[dst as usize];
+        let esc = &self.esc_writer_bits;
+        let st = &self.source_text_bits;
+        let apart = full
+            .iter()
+            .filter(|&&t| super::escaped_beside_top(esc, st, t))
+            .count();
+        assert!(
+            d.pts.contains_tok(TOP)
+                && d.dropped()
+                && apart == full.len() - rest.len()
+                && !rest.iter().any(|&t| super::escaped_beside_top(esc, st, t)),
+            "ESC-POP: node {dst} ({}) is sent {} of {} values, {apart} of them escaped",
+            self.labels[dst as usize],
+            rest.len(),
+            full.len()
+        );
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    fn offered_sabotaged(&self) -> bool {
+        self.sets.stale_id_sabotage
+            || self.offered_node_sabotage
+            || self.offered_epoch_sabotage
+            || self.offered_pop_sabotage
+    }
+
+    /// Rule OFFERED: every member of `src`'s set (id `id` before the offer)
+    /// was just offered to `dst` (`offered_known`). Left-out members count:
+    /// the record says what was offered, not what is held.
+    pub(super) fn offered_learn(&mut self, id: u64, src: NodeId, dst: NodeId) {
+        if self.sets.offered_off
+            || self.offer_observed()
+            || src == dst
+            || self.nodes[src as usize].pts.set_id() != Some(id)
+        {
+            return;
+        }
+        // A record names a set some node holds and a node: bounded by what
+        // exists (16 bytes a record).
+        let bound = self.nodes.len().max(1 << 20);
+        let (key, epoch) = (self.offered_key(dst), self.later_epoch as u32);
+        self.sets.offered_learn(id, key, epoch, bound);
+    }
+
+    fn offered_key(&self, dst: NodeId) -> u32 {
+        match self.nodes[dst as usize].pts.set_id() {
+            Some(b) if self.offered_node_sabotage => b as u32 | 1 << 31,
+            _ => dst,
+        }
+    }
+
+    /// A mode that records something at every arrival, also one that adds
+    /// no token (the census of ⊤ edges by source, the relations lines, the
+    /// filter check, the hold ledger and the k3 census, which read the
+    /// node's sinks of that moment): rule OFFERED skips no arrival then.
+    fn offer_observed(&self) -> bool {
+        self.ledger.is_some()
+            || self.k3_held.is_some()
+            || self.relations.is_some()
+            || self.ft_check.is_some()
+            || self.diagnostic.as_ref().is_some_and(|d| d.census.is_some())
+    }
+
+    /// An escaped writer or a new TOP holder can change whether a repeated offer
+    /// sets the dropped flag.
+    pub(crate) fn later_changed(&mut self) {
+        self.later_epoch += 1;
+        if self.later_epoch as u32 == 0 {
+            self.sets.offered_clear();
+        }
+    }
+
+    /// The epoch counted every bit of the three sets (debug and test
+    /// solves, at each late-escape prune and at the end of the solve).
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn later_epoch_check(&self) {
+        let ones = |v: &[u64]| v.iter().map(|w| w.count_ones() as u64).sum::<u64>();
+        let bits = ones(&self.esc_writer_bits) + ones(&self.top_holders);
+        assert_eq!(
+            self.later_epoch, bits,
+            "OFFERED: an escaped-writer or ⊤-holder bit was set past `later_changed`"
+        );
+    }
+
+    /// Rule SUBSET-EDGE (cost only): after a delivery along `src` -> `dst`
+    /// that left no token out, `dst` holds every member of `src`'s set (id
+    /// `id` before it): a subset pair for rule SUBSET-MEMO. The delivery
+    /// carried the `whole` set, or `dst` holds the rest already: it was sent
+    /// the rest (`rest_was_sent`) and never left a member out or lost one
+    /// (`Node::dropped`). Not when the source is another set by now.
+    pub(super) fn subset_learn(&mut self, id: u64, src: NodeId, dst: NodeId, whole: bool) {
+        use crate::model::CopyEdgeSabotage;
+        if self.left_out || self.nodes[src as usize].pts.set_id() != Some(id) {
+            return;
+        }
+        if !whole {
+            let dropped = self.nodes[dst as usize].dropped()
+                && self.copy_edge_sabotage != CopyEdgeSabotage::Dropped;
+            if dropped || !self.rest_was_sent(src, dst) {
+                return;
+            }
+        }
+        #[cfg(any(test, debug_assertions))]
+        if self.copy_edge_sabotage == CopyEdgeSabotage::None {
+            let (a, b) = (&self.nodes[src as usize].pts, &self.nodes[dst as usize].pts);
+            let mut members = Vec::new();
+            a.sorted_into(&mut members);
+            assert!(
+                members.iter().all(|&t| b.contains_tok(t)),
+                "SUBSET-EDGE: node {dst} ({}) lacks a member of node {src} ({})",
+                self.labels[dst as usize],
+                self.labels[src as usize]
+            );
+        }
+        self.sets.subset_learn(id, &self.nodes[dst as usize].pts);
+    }
+
+    /// During a pop of `src`: was `dst` sent every member of `src` that the
+    /// pop's delta does not address to it, at the edge's registration or in
+    /// an older delivery? Not so for an edge an inert body set aside
+    /// (`Act::foreign_edges`): it was never registered. Not so either once
+    /// `src` gained a member after the pop took its delta: that member is in
+    /// the set and waits in the node's new delta. (An inert body's own node
+    /// is never popped, and no node is while an activated body waits for
+    /// `wake_activated` to register its edges: `solve_fixpoint`.)
+    fn rest_was_sent(&self, src: NodeId, dst: NodeId) -> bool {
+        use crate::model::CopyEdgeSabotage::{Foreign, Late};
+        debug_assert!(!self.inert_node(src), "a pop of an inert body's node");
+        let sabotage = self.copy_edge_sabotage;
+        #[cfg(any(test, debug_assertions))]
+        assert!(
+            sabotage == crate::model::CopyEdgeSabotage::Woken || !self.awaits_wake(src),
+            "a pop of node {src}, whose body's edges are not registered yet"
+        );
+        let late = self.pending.len(&self.nodes[src as usize].delta) != 0;
+        let foreign = self
+            .act
+            .as_ref()
+            .is_some_and(|a| !a.foreign_edges.is_empty() && a.foreign_edges.contains(&(src, dst)));
+        (!late || sabotage == Late) && (!foreign || sabotage == Foreign)
+    }
+
     /// Every member not addressed by this pending delivery reached the
-    /// destination at registration or in an older delivery. Cardinality
-    /// proves that these are all its old members, so only handles need move.
+    /// destination at registration or in an older delivery
+    /// (`rest_was_sent`). Cardinality then proves that these are all its old
+    /// members, so only handles need move.
     pub(super) fn try_copy_delivery(
         &mut self,
         src: NodeId,
         dst: NodeId,
         successor: u32,
         delta: &Delta,
-        prim: u16,
-        strs: StrSet,
-        sdelta: Option<&[Atom]>,
-        syms: StrSet,
+        scalars: Scalars<'_>,
     ) -> bool {
         let count = delta.delivery_len(successor);
         let source = &self.nodes[src as usize];
         let target = &self.nodes[dst as usize];
         let len = source.pts.len();
-        if count == 0 || len.checked_sub(count) != Some(target.pts.len()) || target.dropped() {
-            return false;
-        }
-        // A marker that reads as ⊤ is delivered by `add_tokens` (DECISIONS 42),
-        // a marker crossing into the node too (MRK, `Model::crosses`).
-        if !self.param_marker.is_empty()
-            && Tokens::Delivery(delta, successor)
-                .iter()
-                .any(|&t| self.crosses(dst, t))
+        if count == 0
+            || len.checked_sub(count) != Some(target.pts.len())
+            || target.dropped()
+            || !self.rest_was_sent(src, dst)
         {
             return false;
         }
-        if (!self.marker_top.is_empty() || !self.escaped.is_empty())
+        if !self.escaped.is_empty()
             && Tokens::Delivery(delta, successor)
                 .iter()
-                .any(|&t| self.marker_is_top(t) || self.top_beside(t))
+                .any(|&t| self.top_beside(t))
         {
             return false;
         }
         let batch = delta.batch_for(successor);
         let pts = self.nodes[src as usize].pts.clone();
-        self.adopt_delivery(src, dst, pts, &batch, prim, strs, sdelta, syms);
+        self.adopt_delivery(src, dst, pts, &batch, scalars);
         true
     }
     fn adopt_delivery(
@@ -329,23 +568,25 @@ impl Model {
         dst: NodeId,
         pts: crate::pts::Pts,
         batch: &Batch,
-        prim: u16,
-        strs: StrSet,
-        sdelta: Option<&[Atom]>,
-        syms: StrSet,
+        Scalars {
+            prim,
+            strs,
+            sdelta,
+            syms,
+        }: Scalars<'_>,
     ) {
         let top = (self.explain || self.diagnostic.is_some() || self.stop_top.is_some())
             && self.nodes[src as usize].pts.contains_tok(TOP)
             && !self.nodes[dst as usize].pts.contains_tok(TOP);
         if self.relations.is_some() {
             // `rel_generic_fn_arrival` for an adopted set (no `add_tokens_s`).
-            if let Some(&bf) = self.tok_index.get(&TokKind::BuiltinFn(Native::Any)) {
-                if pts.contains_tok(bf) && !self.nodes[dst as usize].pts.contains_tok(bf) {
-                    let line =
-                        format!("A addbf {dst} {bf} src={src} @solve/copy.rs:adopt_delivery");
-                    if let Some(r) = self.relations.as_mut() {
-                        r.push(line);
-                    }
+            if let Some(&bf) = self.tok_index.get(&TokKind::BuiltinFn(Native::Any))
+                && pts.contains_tok(bf)
+                && !self.nodes[dst as usize].pts.contains_tok(bf)
+            {
+                let line = format!("A addbf {dst} {bf} src={src} @solve/copy.rs:adopt_delivery");
+                if let Some(r) = self.relations.as_mut() {
+                    r.push(line);
                 }
             }
         }
@@ -388,14 +629,13 @@ impl Model {
                 l.top_seed(dst, self.cur_why, std::panic::Location::caller());
             }
         }
-        if before >> 20 != self.pts_entries >> 20 {
-            if self
+        if before >> 20 != self.pts_entries >> 20
+            && (self
                 .budget
                 .is_some_and(|(start, limit)| start.elapsed() > limit)
-                || (self.max_pts != 0 && self.pts_entries > self.max_pts)
-            {
-                self.aborted = true;
-            }
+                || (self.max_pts != 0 && self.pts_entries > self.max_pts))
+        {
+            self.aborted = true;
         }
         self.add_syd(dst, &[], prim, strs, sdelta, syms);
         let node = &mut self.nodes[dst as usize];

@@ -38,6 +38,31 @@ fn feed(alg: &str, key: &[u8], iv: &[u8], input: &[u8], auto_padding: bool) -> f
 }
 
 #[test]
+fn an_aead_decipher_returns_the_bytes_of_every_update() {
+    for (alg, key) in [
+        ("aes-128-gcm", &[1u8; 16][..]),
+        ("chacha20-poly1305", &[1u8; 32][..]),
+    ] {
+        let handle = feed(alg, key, &[2; 12], &[3; 5], true);
+        for length in [1usize, 16, 23] {
+            let data = perry_runtime::value::js_nanbox_pointer(buffer(&vec![3; length]));
+            let piece = step(handle, "update", &[data]).unwrap();
+            let piece = JSValue::from_bits(piece.to_bits())
+                .as_pointer::<perry_runtime::buffer::BufferHeader>();
+            assert_eq!(
+                perry_runtime::buffer::js_buffer_length(piece) as usize,
+                length,
+                "{alg}"
+            );
+        }
+        // Without a tag the text is not authentic. Like Node, chacha20-poly1305
+        // checks one only when `authTagLength` was given.
+        let end = step(handle, "final", &[]);
+        assert_eq!(end.is_err(), alg == "aes-128-gcm", "{alg}");
+    }
+}
+
+#[test]
 fn final_rejects_bad_padding_as_openssl_bad_decrypt() {
     for (alg, key, iv) in [
         ("aes-128-cbc", &[1u8; 16][..], &[2u8; 16][..]),
@@ -124,19 +149,19 @@ fn key_wrap_uses_the_callers_iv() {
     // Ciphertexts from node 26.12.1: key bytes 7, IV bytes 3, data bytes 0x41.
     for (kind, expected) in [
         (
-            CipherKind::Aes128Wrap,
+            named("aes-128-wrap"),
             "a619b1ac915f09138e456b5f01b21905b365b7d8556267b1",
         ),
         (
-            CipherKind::Aes192Wrap,
+            named("aes-192-wrap"),
             "80e72a309f91c5d4baf43dffa8ca5457fdf33e9567f310e8",
         ),
         (
-            CipherKind::Aes256Wrap,
+            named("aes-256-wrap"),
             "c209b20dd5fdbe679a7a70a9e24e6c550e9f5b54b25616f2",
         ),
     ] {
-        let key = vec![7; kind.key_len()];
+        let key = vec![7; kind.key_len];
         let wrapped = hex(expected);
         let wrap = |data: &[u8]| key_wrap(kind, true, &key, &[3; 8], data);
         let unwrap = |iv: &[u8], data: &[u8]| key_wrap(kind, false, &key, iv, data);
@@ -153,12 +178,18 @@ fn key_wrap_uses_the_callers_iv() {
 }
 
 #[test]
-fn every_listed_cipher_name_is_accepted() {
-    assert!(CIPHER_NAMES.is_sorted());
-    for name in CIPHER_NAMES {
-        assert!(CipherKind::parse(name).is_some(), "{name} is rejected");
-        assert!(cipher_info_for_name(name).is_some(), "{name} has no info");
+fn cipher_names_and_nids_are_unambiguous() {
+    let names = cipher_names();
+    assert!(names.is_sorted_by(|a, b| a < b), "a name is listed twice");
+    for name in names {
+        let kind = named(name);
+        assert_eq!(cipher_by_nid(kind.nid).unwrap().name, kind.name);
+        assert!(kind.accepts_iv_len(kind.iv_len), "{name}");
     }
+}
+
+fn named(name: &str) -> CipherKind {
+    cipher_by_name(name).unwrap()
 }
 
 fn feed_err(alg: &str, key: &[u8], iv: &[u8], input: &[u8]) -> (f64, f64) {

@@ -1,10 +1,12 @@
 //! `perry run web`: compile a page, serve it on loopback, open it.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use std::path::Path;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::static_server::StaticServer;
@@ -41,6 +43,7 @@ pub(super) fn check_args(args: &super::RunArgs, target: Option<&str>) -> Result<
 
 static STOP: AtomicBool = AtomicBool::new(false);
 /// The signal that set `STOP`.
+#[cfg(unix)]
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 /// Whether to open a browser: not on request, not for machine-readable output,
@@ -103,20 +106,22 @@ pub(super) fn guard_compile(dir: &Path) -> CompileGuard {
     let watcher = {
         stop_on_interrupt();
         let (done, dir) = (done.clone(), dir.to_path_buf());
-        Some(std::thread::spawn(move || loop {
-            if STOP.load(Ordering::SeqCst) {
-                remove_page_dir(&dir);
-                let signal = SIGNAL.load(Ordering::SeqCst);
-                // SAFETY: restoring the default action and re-raising ends the process.
-                unsafe {
-                    libc::signal(signal, libc::SIG_DFL);
-                    libc::raise(signal);
+        Some(std::thread::spawn(move || {
+            loop {
+                if STOP.load(Ordering::SeqCst) {
+                    remove_page_dir(&dir);
+                    let signal = SIGNAL.load(Ordering::SeqCst);
+                    // SAFETY: restoring the default action and re-raising ends the process.
+                    unsafe {
+                        libc::signal(signal, libc::SIG_DFL);
+                        libc::raise(signal);
+                    }
                 }
+                if done.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::park_timeout(Duration::from_millis(20));
             }
-            if done.load(Ordering::SeqCst) {
-                return;
-            }
-            std::thread::park_timeout(Duration::from_millis(20));
         }))
     };
     #[cfg(not(unix))]
@@ -269,18 +274,22 @@ mod tests {
             remote: true,
             ..args()
         };
-        assert!(check_args(&remote, Some(TARGET))
-            .unwrap_err()
-            .to_string()
-            .contains("`perry publish web` is the remote route"));
+        assert!(
+            check_args(&remote, Some(TARGET))
+                .unwrap_err()
+                .to_string()
+                .contains("`perry publish web` is the remote route")
+        );
         let with_args = super::super::RunArgs {
             program_args: vec!["--flag".into()],
             ..args()
         };
-        assert!(check_args(&with_args, Some(TARGET))
-            .unwrap_err()
-            .to_string()
-            .contains("no command line"));
+        assert!(
+            check_args(&with_args, Some(TARGET))
+                .unwrap_err()
+                .to_string()
+                .contains("no command line")
+        );
     }
 
     #[test]
@@ -304,10 +313,12 @@ mod tests {
             ..args()
         };
         assert!(check_args(&quiet, Some(TARGET)).is_ok());
-        assert!(check_args(&quiet, Some("linux"))
-            .unwrap_err()
-            .to_string()
-            .contains("--no-open only applies"));
+        assert!(
+            check_args(&quiet, Some("linux"))
+                .unwrap_err()
+                .to_string()
+                .contains("--no-open only applies")
+        );
         assert!(check_args(&args(), Some("linux")).is_ok());
     }
 

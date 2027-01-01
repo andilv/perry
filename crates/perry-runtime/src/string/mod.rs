@@ -104,24 +104,28 @@ mod host_static;
 #[cfg(feature = "native-host-objects")]
 pub use host_static::perry_host_string_is_static_v1;
 mod alloc;
+pub use crate::value::string_word::{
+    str_bytes_ascii_from_jsvalue, str_bytes_from_jsvalue, with_string_value_bytes,
+};
 mod read;
 pub(crate) use read::read_utf8;
 mod json_construction;
 pub(crate) use json_construction::string_from_json_bytes;
 mod append;
 mod base64_codec;
-mod char_ops;
+pub(crate) mod char_ops;
 mod compare;
 mod compare_value_eq;
+pub(crate) mod growing;
 #[cfg(test)]
 pub(crate) use compare::test_key_byte_reads;
 pub(crate) mod concat;
 mod concat_boundary;
 pub(crate) mod concat_parts;
 pub(crate) mod concat_site;
-mod format;
+pub(crate) mod format;
 mod html;
-mod intern;
+pub(crate) mod intern;
 mod io;
 mod iter_object;
 #[cfg(feature = "native-host-objects")]
@@ -132,7 +136,8 @@ mod pad;
 mod provenance;
 pub(crate) mod short_pair;
 use provenance::combine_string_flags;
-pub(crate) use provenance::{header_proves_utf8, is_utf8, raw_string_metadata};
+pub(crate) use provenance::{header_proves_utf8, is_utf8, raw_string_metadata, utf16_len_of};
+pub use provenance::{to_owned_utf8, utf8_payload, wire_payload};
 pub(crate) mod literal_replace;
 #[cfg(test)]
 mod provenance_tests;
@@ -182,11 +187,11 @@ pub(crate) use alloc::addref_heap_string_bits;
 pub(crate) use alloc::js_string_addref;
 pub(crate) use alloc::js_string_from_utf8_if_valid;
 pub use alloc::{
-    js_string_addref_if_heap_string, js_string_builder_new, js_string_from_bytes,
-    js_string_from_bytes_longlived, js_string_from_bytes_with_capacity, js_string_from_wtf8_bytes,
-    js_string_length, js_string_materialize_to_heap, js_string_new_sso,
+    js_string_addref_if_heap_string, js_string_from_bytes, js_string_from_bytes_longlived,
+    js_string_from_bytes_with_capacity, js_string_from_wtf8_bytes, js_string_length,
+    js_string_materialize_to_heap, js_string_new_sso,
 };
-pub use append::{js_string_append, js_string_append_known_heap};
+pub use append::{js_string_append, js_string_append_known_heap, js_string_append_short};
 pub use base64_codec::{forgiving_base64_decode, js_atob, js_btoa};
 #[cfg(test)]
 pub(crate) use char_ops::test_string_to_char_array_with_pre_element_alloc_hook;
@@ -195,7 +200,7 @@ pub use char_ops::{
     js_string_end_index_to_i32, js_string_from_char_code, js_string_from_char_code_array,
     js_string_from_code_point, js_string_from_code_point_array, js_string_index_get,
     js_string_index_get_boxed, js_string_index_to_i32, js_string_to_char_array,
-    js_string_utf16_unit_at_cursor,
+    js_string_utf16_unit_at_cursor, js_string_utf16_unit_from_place,
 };
 // The one-UTF-16-code-unit string builder `charAt` uses. `split("")` needs the
 // same constructor: both cut a string at code-unit boundaries, so both have to
@@ -203,9 +208,9 @@ pub use char_ops::{
 #[cfg(test)]
 pub(crate) use char_ops::test_utf16_index_entries;
 pub(crate) use char_ops::{
-    encode_3byte_wtf8, js_string_from_char_code_values, js_string_from_code_point_values,
-    prune_dead_utf16_indexes, scan_utf16_index_roots_mut, string_from_code_unit,
-    string_property_get_canonical,
+    code_unit_value, code_units, encode_3byte_wtf8, js_string_from_char_code_values,
+    js_string_from_code_point_values, prune_dead_utf16_indexes, scan_utf16_index_roots_mut,
+    string_from_code_unit, string_property_get_canonical,
 };
 pub use compare::{
     js_string_compare, js_string_ends_with, js_string_ends_with_at, js_string_equals,
@@ -221,16 +226,18 @@ pub(crate) use compare::{
     compare_primitive_strings, js_string_key_bytes, js_string_key_matches,
     js_string_key_matches_bytes, key_bytes_equal, utf16_cmp_bytes,
 };
+#[cfg(test)]
+pub(crate) use concat::{js_string_add_value, js_value_add_string};
 pub use concat::{
-    js_string_add_value, js_string_append_chain, js_string_concat, js_string_concat_box,
-    js_string_concat_chain, js_string_concat_value, js_value_add_string, js_value_concat_string,
-    scan_concat_memo_roots, scan_concat_memo_roots_mut,
+    js_string_append_chain, js_string_concat, js_string_concat_box, js_string_concat_chain,
+    js_string_concat_value, js_value_concat_string, scan_concat_memo_roots,
+    scan_concat_memo_roots_mut,
 };
 pub use concat_parts::{
     js_string_concat_lit_value_box, js_string_concat_parts, js_string_concat_parts_2,
     js_string_concat_parts_3, js_string_concat_parts_4, js_string_concat_parts_5,
 };
-pub use concat_site::{js_string_concat_site_value, CONCAT_SITE_SLOTS};
+pub use concat_site::{CONCAT_SITE_SLOTS, js_string_concat_site_value};
 pub(crate) use format::ascii_char_string;
 pub(crate) use format::js_format_f64;
 
@@ -274,6 +281,9 @@ pub use html::{
     js_string_fontcolor, js_string_fontsize, js_string_italics, js_string_link, js_string_small,
     js_string_strike, js_string_sub, js_string_sup,
 };
+pub(crate) use intern::IMAGE_ATOM_FLAGS;
+#[cfg(all(feature = "wasm-image-selftest", target_family = "wasm"))]
+pub(crate) use intern::INTERN_MAX_BYTE_LEN;
 pub(crate) use intern::discard_weak_interns;
 pub(crate) use intern::existing_property_atom;
 pub(crate) use intern::existing_property_atom_of_value;
@@ -284,25 +294,21 @@ pub(crate) use intern::property_atom_from_bytes;
 pub(crate) use intern::static_key_atom;
 #[cfg(test)]
 pub(crate) use intern::test_evict_interned;
-pub(crate) use intern::IMAGE_ATOM_FLAGS;
-pub(crate) use intern::INTERN_MAX_BYTE_LEN;
+#[cfg(test)]
+pub(crate) use intern::test_untabled_atom;
 pub(crate) use intern::{
     agent_atoms_born, atom_colour, atom_for_key, atom_lookup, program_colour_image, set_atom_colour,
 };
 #[cfg(test)]
 pub(crate) use intern::{test_clear_intern_table, test_init_string_bytes, test_intern_slot_ptr};
-pub use io::{js_string_error, js_string_print, js_string_warn};
+pub use io::{js_string_error, js_string_warn};
+pub(crate) use iter_object::dispatch_string_iterator_method;
 pub(crate) use iter_object::dispatch_string_iterator_method_builtin;
-pub use iter_object::{
-    dispatch_string_iterator_method, string_values_iter, STRING_ITERATOR_CLASS_ID,
-};
+pub use iter_object::{STRING_ITERATOR_CLASS_ID, string_values_iter};
 pub use locale::{
     js_string_resolve_collator_args, js_string_to_locale_lower_case, js_string_to_locale_upper_case,
 };
-pub use pad::{
-    js_string_alloc_space, js_string_pad_end, js_string_pad_fill, js_string_pad_start,
-    js_string_repeat,
-};
+pub use pad::{js_string_pad_end, js_string_pad_fill, js_string_pad_start, js_string_repeat};
 pub use raw::js_string_raw;
 pub(crate) use slice_ops::is_js_whitespace;
 pub use slice_ops::{
@@ -325,9 +331,7 @@ pub use split::{js_string_split_js, js_string_split_n};
 pub(crate) use intern::intern_lookup_bytes;
 
 #[cfg(test)]
-pub(crate) use format::{
-    test_clear_small_int_cache_root, test_seed_small_int_cache_root, test_small_int_cache_root,
-};
+pub(crate) use format::test_seed_small_int_cache_root;
 
 /// Reserved-header spelling for immutable executable strings. Heap strings
 /// use these bits only for survival age and never acquire this marker.
@@ -341,7 +345,7 @@ pub(crate) const STRING_IMAGE_MARKER: u16 = 0x494d;
 pub(crate) const fn image_string_gc_size(byte_len: u32) -> usize {
     let payload_end =
         crate::gc::GC_HEADER_SIZE + std::mem::size_of::<StringHeader>() + byte_len as usize + 1;
-    (payload_end + 7) / 8 * 8 + 8
+    payload_end.div_ceil(8) * 8 + 8
 }
 
 /// A string image owns its address for the life of the executable. This is
@@ -354,7 +358,7 @@ pub(crate) unsafe fn is_image_string(s: *const StringHeader) -> bool {
 
 /// Flag: string bytes contain WTF-8 lone-surrogate sequences (U+D800..U+DFFF).
 /// Set by js_string_from_wtf8_bytes. Checked by isWellFormed/toWellFormed.
-pub const STRING_FLAG_HAS_LONE_SURROGATES: u32 = 1;
+pub const STRING_FLAG_HAS_LONE_SURROGATES: u32 = perry_abi::wtf8::STRING_FLAG_HAS_LONE_SURROGATES;
 /// The payload came from an unescaped JSON token, so quoting it requires no
 /// byte-level escape scan. String-producing mutations do not propagate this
 /// provenance bit unless they independently prove the resulting payload.
@@ -368,59 +372,7 @@ pub(crate) const STRING_FLAG_JSON_ESCAPE_FREE: u32 = 1 << 1;
 /// Regex uses the SAME proof for `BoundSubject::new_counted`; its checked
 /// binding can also establish it for an otherwise unproved header (#10166).
 /// No header size or payload ABI changes, and no second validity authority.
-pub(crate) const STRING_FLAG_WTF8_VALIDATED: u32 = 1 << 2;
-
-/// Bits 5..7 of `flags`: this string is an asymmetric `KeyObject`, 1 public or
-/// 2 private (0 = an ordinary string). Bits 7..11 hold its key type. The brand
-/// lives in the cell so it moves and dies with it; no producer copies it to
-/// another string. `perry-codegen` tests these bits for `typeof x === "string"`
-/// (`STRING_FLAG_KEY_OBJECT_KIND`).
-const KEY_OBJECT_KIND_SHIFT: u32 = 5;
-const KEY_OBJECT_TYPE_SHIFT: u32 = 7;
-const KEY_OBJECT_KIND_MASK: u32 = 0b11 << KEY_OBJECT_KIND_SHIFT;
-const KEY_OBJECT_TYPE_MASK: u32 = 0b1111 << KEY_OBJECT_TYPE_SHIFT;
-
-/// Brand `s` as an asymmetric `KeyObject`. `kind`: 1 public, 2 private.
-/// `asym_type`: 1 rsa, 2 ec (P-256), 3 ed25519, 4 x25519, 5 ec (P-384),
-/// 6 ec (P-521), 7/8/9 ML-KEM-512/768/1024, 10/11/12 ML-DSA-44/65/87,
-/// 13 ec (secp256k1).
-///
-/// # Safety
-/// `s` is a live heap string this caller just allocated.
-pub unsafe fn mark_as_asymmetric_key(s: *mut StringHeader, kind: u8, asym_type: u8) {
-    debug_assert!(matches!(kind, 1 | 2) && asym_type < 16);
-    (*s).flags |=
-        ((kind as u32) << KEY_OBJECT_KIND_SHIFT) | ((asym_type as u32) << KEY_OBJECT_TYPE_SHIFT);
-}
-
-/// The `(kind, asym_type)` of an asymmetric `KeyObject` value, as
-/// [`mark_as_asymmetric_key`] wrote them; `None` for every other value.
-#[inline]
-pub fn asymmetric_key_meta(value: f64) -> Option<(u8, u8)> {
-    let value = crate::value::JSValue::from_bits(value.to_bits());
-    let s = value.is_string().then(|| value.as_string_ptr())?;
-    if !is_valid_string_ptr(s) {
-        return None;
-    }
-    let flags = unsafe { (*s).flags };
-    let kind = (flags & KEY_OBJECT_KIND_MASK) >> KEY_OBJECT_KIND_SHIFT;
-    (kind != 0).then(|| {
-        let asym_type = (flags & KEY_OBJECT_TYPE_MASK) >> KEY_OBJECT_TYPE_SHIFT;
-        (kind as u8, asym_type as u8)
-    })
-}
-
-/// What an asymmetric `KeyObject` prints as in an error message. Its string holds
-/// the key itself, which no message may contain.
-pub fn key_object_inspected(value: f64) -> Option<&'static str> {
-    asymmetric_key_meta(value).map(|(kind, _)| {
-        if kind == 1 {
-            "PublicKeyObject [KeyObject] {}"
-        } else {
-            "PrivateKeyObject [KeyObject] {}"
-        }
-    })
-}
+pub(crate) const STRING_FLAG_WTF8_VALIDATED: u32 = perry_abi::wtf8::STRING_FLAG_WTF8_VALIDATED;
 
 /// Complete a successful checked regex binding's header proof. Legacy byte
 /// producers may have counted WTF-8 without deriving the surrogate flag; the
@@ -457,6 +409,19 @@ pub extern "C" fn js_get_empty_string() -> *const StringHeader {
     &PERRY_EMPTY_STRING as *const StringHeader
 }
 
+/// Whether the address `addr` of a native argument, as `js_ffi_arg_ptr` returns
+/// it, is that of a string.
+///
+/// # Safety
+/// `addr` comes from a reference or a string, not from a number, and is not
+/// that of a buffer: a small one has no header.
+pub unsafe fn is_string_argument(addr: usize) -> bool {
+    addr == js_get_empty_string() as usize
+        || !crate::value::addr_class::is_handle_band(addr)
+            && unsafe { (*crate::gc::header_from_trusted_user_ptr(addr as *const u8)).obj_type }
+                == crate::gc::GC_TYPE_STRING
+}
+
 /// Check if a pointer is valid (not null and not a small invalid value from bad NaN-unboxing).
 /// When codegen extracts a "pointer" from TAG_UNDEFINED (0x7FFC_0000_0000_0001), the lower
 /// 48-bit AND yields 1, which passes is_null() but crashes on dereference.
@@ -465,6 +430,8 @@ pub fn is_valid_string_ptr(p: *const StringHeader) -> bool {
     // The lower bound already excludes null and every NaN-unboxed sentinel.
     (p as usize) >= 0x1000
 }
+
+pub(crate) use crate::value::string_word::with_string_value_bytes as with_string_bytes;
 
 /// Borrowed byte view for a Perry string-like dispatch key.
 ///
@@ -549,7 +516,7 @@ pub fn perry_string_ref_from_dispatch_id(
             });
         }
     }
-    if tag == crate::value::STRING_TAG || tag == crate::value::SHORT_STRING_TAG {
+    if crate::value::is_string_bits(bits) {
         return str_bytes_from_jsvalue(f64::from_bits(bits), scratch).map(|(ptr, len)| {
             let jsval = crate::value::JSValue::from_bits(bits);
             PerryStringRef {
@@ -613,8 +580,7 @@ pub(crate) fn intern_ascii_literal(bytes: &[u8]) -> *const StringHeader {
 /// Only strings created by `js_string_append` get refcount=1. When a string pointer is
 /// copied to another variable, codegen calls `js_string_addref_if_heap_string` to set refcount=0 (shared).
 ///
-/// `flags`: STRING_FLAG_HAS_LONE_SURROGATES (=1) marks WTF-8 strings with lone surrogates;
-/// bits 5..11 brand an asymmetric `KeyObject` ([`mark_as_asymmetric_key`]).
+/// `flags`: STRING_FLAG_HAS_LONE_SURROGATES (=1) marks WTF-8 strings with lone surrogates.
 #[repr(C)]
 pub struct StringHeader {
     /// Length in UTF-16 code units (JS `.length` semantics). At offset 0 for inline codegen.
@@ -770,31 +736,6 @@ pub(crate) fn wtf8_step(bytes: &[u8], i: usize) -> (usize, usize, u32) {
     )
 }
 
-/// Convert a UTF-16 code unit index to a WTF-8 byte offset.
-/// Returns `bytes.len()` if `utf16_idx` is past the end.
-///
-/// Bounds-driven byte walk (#6085): the previous `s.chars()` loop decoded
-/// through the UTF-8-validity assumption, which over-reads an exact-sized
-/// payload ending in a truncated multi-byte lead. `wtf8_step` reads only
-/// bounds-checked bytes; valid input maps identically.
-#[inline]
-pub(crate) fn utf16_offset_to_byte_offset(bytes: &[u8], utf16_idx: usize) -> usize {
-    if utf16_idx == 0 {
-        return 0;
-    }
-    let mut byte_off = 0usize;
-    let mut u16_count = 0usize;
-    while byte_off < bytes.len() {
-        if u16_count >= utf16_idx {
-            return byte_off;
-        }
-        let (advance, units, _) = wtf8_step(bytes, byte_off);
-        byte_off = (byte_off + advance).min(bytes.len());
-        u16_count += units;
-    }
-    byte_off // past the end → return full byte length
-}
-
 /// Heap storage policy for `StringHeader` strings.
 ///
 /// - `js_string_new_sso` returns inline `SHORT_STRING_TAG` values for short boxed
@@ -870,8 +811,7 @@ pub(crate) fn json_output_storage_alloc(capacity: u32) -> (*mut StringHeader, *m
 
 /// The young generation holds at least the leaf's own bytes and at least one
 /// nursery's worth of data (so a minor is what comes next, which is the only
-/// time tracking the leaf costs a whole-young trace), and was not measured as
-/// dying. Below a nursery the malloc path stays: a loop that stringifies a
+/// time tracking the leaf costs a whole-young trace). Below a nursery the malloc path stays: a loop that stringifies a
 /// small parsed input into document-sized results never collects at all, and
 /// born-old results would only trade malloc's recycled pages for fresh arena
 /// pages (measured: +17 % CPU on a 1 MB stringify loop). See
@@ -881,7 +821,6 @@ pub(crate) fn json_leaf_prefers_arena(capacity: u32) -> bool {
     crate::gc::gen_gc_enabled()
         && crate::arena::moving_from_space_in_use_bytes() >= capacity as usize
         && crate::gc::allocation_pacing::moving_young_generation_holds_a_nursery()
-        && !crate::gc::young_generation_measured_dying()
 }
 
 /// Maximum number of UTF-16 code units in one Perry string. Mirrors V8's
@@ -1011,6 +950,20 @@ pub(crate) unsafe fn init_string_header(
     refcount: u32,
     flags: u32,
 ) {
+    write_string_header(ptr, utf16_len, byte_len, capacity, refcount, flags);
+    // Write first so even an unreachable allocation is safe to walk after a throw.
+    check_string_length(utf16_len as usize);
+}
+
+#[inline]
+unsafe fn write_string_header(
+    ptr: *mut StringHeader,
+    utf16_len: u32,
+    byte_len: u32,
+    capacity: u32,
+    refcount: u32,
+    flags: u32,
+) {
     debug_assert!(byte_len <= capacity);
     (*ptr).utf16_len = utf16_len;
     (*ptr).byte_len = byte_len;
@@ -1022,12 +975,6 @@ pub(crate) unsafe fn init_string_header(
         & (STRING_FLAG_HAS_LONE_SURROGATES
             | STRING_FLAG_JSON_ESCAPE_FREE
             | STRING_FLAG_WTF8_VALIDATED);
-    // Every heap string is born here, so this one check bounds `.length` of
-    // every string a program can observe. It runs after the header is
-    // written: the unreachable block stays a well-formed string for any heap
-    // walk. The only direct header writers (in-place appends, join) check
-    // before they write.
-    check_string_length(utf16_len as usize);
 }
 
 /// Node's `Error [ERR_STRING_TOO_LONG]`: a byte decode (`Buffer#toString`,
@@ -1082,130 +1029,6 @@ pub(crate) fn js_string_from_bytes_known_utf16(
         }
     }
     ptr
-}
-
-/// SSO-aware decoder. Returns `Some((ptr, len))` view over the
-/// bytes of a string JSValue, regardless of representation:
-/// - Heap `STRING_TAG` → returns the `StringHeader`'s data pointer
-///   + `byte_len`.
-/// - Inline `SHORT_STRING_TAG` → copies into the caller's scratch
-///   buffer (which must live at least `SHORT_STRING_MAX_LEN` bytes)
-///   and returns a pointer into it.
-/// - Anything else → `None`.
-///
-/// Safety: the returned pointer is valid for the lifetime of either
-/// (a) the underlying `StringHeader`, OR (b) the caller-owned
-/// `scratch` buffer. Callers must not hold this pointer past a
-/// subsequent `scratch` modification or a GC cycle that could sweep
-/// the heap-backed `StringHeader`.
-#[inline]
-pub fn str_bytes_from_jsvalue(
-    value: f64,
-    scratch: &mut [u8; crate::value::SHORT_STRING_MAX_LEN],
-) -> Option<(*const u8, u32)> {
-    let bits = value.to_bits();
-    let jsval = crate::value::JSValue::from_bits(bits);
-    unsafe {
-        if jsval.is_short_string() {
-            let n = jsval.short_string_to_buf(scratch);
-            return Some((scratch.as_ptr(), n as u32));
-        }
-        if jsval.is_string() {
-            let hdr = jsval.as_string_ptr();
-            if hdr.is_null() {
-                return Some((std::ptr::null(), 0));
-            }
-            let data = (hdr as *const u8).add(std::mem::size_of::<StringHeader>());
-            return Some((data, (*hdr).byte_len));
-        }
-    }
-    None
-}
-
-/// Run `f` over the bytes of a string value in either representation — heap
-/// `STRING_TAG` or inline SSO `SHORT_STRING_TAG` — and return its result, or
-/// `None` when `value` is not a string (#11519).
-///
-/// This is the closure form of [`str_bytes_from_jsvalue`]: the SSO bytes live
-/// in a stack scratch buffer owned by this frame, so no allocation happens on
-/// either path. `f` must not allocate on the GC heap while it holds the slice
-/// (a heap string's payload could move); copy the bytes out first if it needs
-/// to.
-#[inline]
-pub fn with_string_value_bytes<R>(value: f64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    let mut scratch = [0u8; crate::value::SHORT_STRING_MAX_LEN];
-    let (ptr, len) = str_bytes_from_jsvalue(value, &mut scratch)?;
-    if ptr.is_null() || len == 0 {
-        return Some(f(&[]));
-    }
-    // SAFETY: `str_bytes_from_jsvalue` returned a live heap payload or a view
-    // of `scratch`, both valid for the duration of this call.
-    Some(f(unsafe { slice::from_raw_parts(ptr, len as usize) }))
-}
-
-/// Sibling of [`str_bytes_from_jsvalue`] that additionally reports whether the
-/// operand is pure ASCII.
-///
-/// - Heap `STRING_TAG`: Perry heap-string payloads are **not guaranteed valid
-///   UTF-8** (WTF-8 lone surrogates, `Buffer.toString` of arbitrary bytes, FFI
-///   blobs — #6085), so the header's `utf16_len == byte_len` can only be used
-///   as a one-directional filter, never as the answer:
-///   - `utf16_len != byte_len` ⟹ **definitely not ASCII**, no scan needed.
-///     This direction is unconditional, not a well-formedness assumption:
-///     [`compute_utf16_len_wtf8`] advances exactly one byte and adds exactly
-///     one unit per iteration whenever it sees a byte `< 0x80`, so a payload
-///     of nothing but such bytes always produces `utf16_len == byte_len`
-///     exactly — the contrapositive holds for *any* byte content, valid or
-///     not.
-///   - `utf16_len == byte_len` does **not** imply ASCII: a truncated
-///     multi-byte lead byte is charged its full nominal unit count by
-///     [`compute_utf16_len_wtf8`] while the payload holds fewer bytes than
-///     that sequence would need, so a short malformed payload can coincide —
-///     `[0xC3]` (a lone 2-byte lead) records `utf16_len == 1 == byte_len`,
-///     and `[0xF0, 0x41]` (a truncated 4-byte lead followed by an unrelated
-///     byte) records `utf16_len == 2 == byte_len` — both non-ASCII. See
-///     `string/compare.rs`'s `utf16_cmp_bytes` doc, which documents the same
-///     hazard for the same reason. When the header is this ambiguous, fall
-///     back to an actual byte scan (`<[u8]>::is_ascii`, word-at-a-time, total
-///     over arbitrary bytes — no validity precondition at all).
-/// - Inline `SHORT_STRING_TAG`: [`JSValue::try_short_string`] stores whatever
-///   bytes it's given verbatim, with no ASCII requirement, and there is no
-///   header standing in for the scan — always run `is_ascii()` on the
-///   already-materialised ≤5-byte scratch, which is trivial at that size.
-///
-/// Left as a separate function (not a shared implementation with
-/// `str_bytes_from_jsvalue`) so the latter's ~50 other call sites pay no new
-/// cost for a bit they don't use.
-#[inline]
-pub fn str_bytes_ascii_from_jsvalue(
-    value: f64,
-    scratch: &mut [u8; crate::value::SHORT_STRING_MAX_LEN],
-) -> Option<(*const u8, u32, bool)> {
-    let bits = value.to_bits();
-    let jsval = crate::value::JSValue::from_bits(bits);
-    unsafe {
-        if jsval.is_short_string() {
-            let n = jsval.short_string_to_buf(scratch);
-            let ascii = scratch[..n].is_ascii();
-            return Some((scratch.as_ptr(), n as u32, ascii));
-        }
-        if jsval.is_string() {
-            let hdr = jsval.as_string_ptr();
-            if hdr.is_null() {
-                return Some((std::ptr::null(), 0, true));
-            }
-            let data = string_data(hdr);
-            let byte_len = (*hdr).byte_len;
-            // `!=` proves non-ASCII outright (see doc above); `==` is
-            // ambiguous — a truncated/malformed lead byte can coincidentally
-            // match — so only THAT arm pays for the real scan.
-            let ascii = (*hdr).utf16_len == byte_len
-                && ((*hdr).flags & STRING_FLAG_WTF8_VALIDATED != 0
-                    || std::slice::from_raw_parts(data, byte_len as usize).is_ascii());
-            return Some((data, byte_len, ascii));
-        }
-    }
-    None
 }
 
 /// Fast path: create a string from bytes known to be pure ASCII.
@@ -1504,22 +1327,23 @@ pub(crate) fn intern_table_census() -> (usize, usize) {
 
 pub(crate) use iter_object::dispatch_string_iterator_step;
 
+#[cfg(test)]
 pub(crate) use intern::{
-    is_program_atom, is_property_atom, property_atom, property_atom_from_value, property_atom_hash,
-    prune_property_atoms, scan_property_atoms,
+    ImageStorageSabotage, sabotage_image_storage, test_atom_storage, test_atom_table_names,
+    test_move_atoms_to_image_storage,
 };
 pub(crate) use intern::{
-    key_first_atom, key_word_atom, key_word_atom_indexed, short_key_atom, short_key_atom_indexed,
-    KEY_WORD_MIN,
+    KEY_WORD_MIN, key_first_atom, key_word_atom, key_word_atom_indexed, short_key_atom,
+    short_key_atom_indexed,
+};
+pub(crate) use intern::{
+    forget_name_judging, is_program_atom, is_property_atom, judge_names, open_name_judging,
+    property_atom, property_atom_from_value, property_atom_hash, prune_property_atoms,
+    scan_property_atoms,
 };
 #[cfg(feature = "external-gc")]
 pub(crate) use intern::{
     native_program_atom_directory_is_empty, reset_native_program_atom_directory,
-};
-#[cfg(test)]
-pub(crate) use intern::{
-    sabotage_image_storage, test_atom_storage, test_atom_table_names,
-    test_move_atoms_to_image_storage, ImageStorageSabotage,
 };
 
 pub(crate) mod byte_scan;
@@ -1532,34 +1356,4 @@ pub(crate) mod form_codec;
 pub(crate) fn alloc_runtime_string(s: &str) -> *mut crate::StringHeader {
     // Use the standard string allocator which sets both utf16_len and byte_len
     crate::string::js_string_from_bytes(s.as_ptr(), s.len() as u32)
-}
-
-/// Returns bytes including the trailing NUL. Only an immutable executable
-/// image can outlive a moving collection without copying.
-///
-/// # Safety
-/// The input is a live JS value.
-pub unsafe fn stable_utf8_z(value: f64) -> Option<std::borrow::Cow<'static, [u8]>> {
-    let js = crate::JSValue::from_bits(value.to_bits());
-    if js.is_string() {
-        let s = js.as_string_ptr();
-        if !s.is_null() && is_image_string(s) {
-            let bytes =
-                std::slice::from_raw_parts(s.add(1).cast::<u8>(), (*s).byte_len as usize + 1);
-            if std::str::from_utf8(bytes).is_ok() {
-                return Some(std::borrow::Cow::Borrowed(bytes));
-            }
-        }
-    }
-    with_string_value_bytes(value, |b| {
-        let mut out = if std::str::from_utf8(b).is_ok() {
-            let mut out = Vec::with_capacity(b.len() + 1);
-            out.extend_from_slice(b);
-            out
-        } else {
-            wtf8::to_string_lossy(b).into_bytes()
-        };
-        out.push(0);
-        std::borrow::Cow::Owned(out)
-    })
 }

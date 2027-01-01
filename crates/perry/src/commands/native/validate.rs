@@ -19,7 +19,7 @@
 //!   - Validate per-target `frameworks` / `libs` actually exist
 //!     on the host.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use clap::Args;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -28,13 +28,11 @@ use crate::OutputFormat;
 
 #[derive(Args, Debug)]
 pub struct ValidateArgs {
-    /// Path to the wrapper directory. Defaults to `.`.
+    /// Directory of the package
     #[arg(default_value = ".")]
     pub path: PathBuf,
 
-    /// Skip the `cargo build --release` step. Useful when the
-    /// staticlib is already built and you just want to re-check
-    /// the symbol diff.
+    /// Check the library as it is, without building it
     #[arg(long)]
     pub no_build: bool,
 }

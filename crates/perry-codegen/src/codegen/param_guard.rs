@@ -65,7 +65,7 @@ struct GuardGraphBuilder<'a> {
     nodes: Vec<GuardNode>,
     named: HashMap<String, u32>,
     building_named: HashSet<String>,
-    type_aliases: &'a HashMap<String, Type>,
+    type_aliases: &'a crate::TypeAliases,
     interfaces: &'a HashMap<String, perry_hir::Interface>,
     classes: &'a HashMap<String, &'a perry_hir::Class>,
     class_ids: &'a HashMap<String, u32>,
@@ -672,7 +672,7 @@ fn descriptor_walk_is_bounded(nodes: &[GuardNode], root: u32) -> bool {
 
 fn descriptor_for_type_with_walk_bound(
     ty: &Type,
-    type_aliases: &HashMap<String, Type>,
+    type_aliases: &crate::TypeAliases,
     interfaces: &HashMap<String, perry_hir::Interface>,
     classes: &HashMap<String, &perry_hir::Class>,
     class_ids: &HashMap<String, u32>,
@@ -697,10 +697,8 @@ fn descriptor_for_type_with_walk_bound(
         .iter_mut()
         .zip(visit_tracking_bits(&builder.nodes, root))
     {
-        if tracked {
-            if let Some(op) = body.first_mut() {
-                *op |= OP_TRACK_VISIT;
-            }
+        if tracked && let Some(op) = body.first_mut() {
+            *op |= OP_TRACK_VISIT;
         }
     }
     let node_count: u32 = bodies.len().try_into().ok()?;
@@ -724,13 +722,21 @@ fn descriptor_for_type_with_walk_bound(
 #[cfg(test)]
 fn descriptor_for_type(
     ty: &Type,
-    type_aliases: &HashMap<String, Type>,
+    type_aliases: &crate::TypeAliases,
     interfaces: &HashMap<String, perry_hir::Interface>,
     classes: &HashMap<String, &perry_hir::Class>,
     class_ids: &HashMap<String, u32>,
 ) -> Option<Vec<u8>> {
     descriptor_for_type_with_walk_bound(ty, type_aliases, interfaces, classes, class_ids)
         .map(|(descriptor, _)| descriptor)
+}
+
+/// The declarations a parameter type may name.
+pub(crate) struct DeclaredTypes<'a> {
+    pub(crate) type_aliases: &'a crate::TypeAliases,
+    pub(crate) interfaces: &'a HashMap<String, perry_hir::Interface>,
+    pub(crate) classes: &'a HashMap<String, &'a perry_hir::Class>,
+    pub(crate) class_ids: &'a HashMap<String, u32>,
 }
 
 pub(crate) fn declaration_guards(
@@ -743,10 +749,12 @@ pub(crate) fn declaration_guards(
     // parameter that cannot keep a descriptor proof can still be passed in a
     // raw slot.
     guard_blocked: &[bool],
-    type_aliases: &HashMap<String, Type>,
-    interfaces: &HashMap<String, perry_hir::Interface>,
-    classes: &HashMap<String, &perry_hir::Class>,
-    class_ids: &HashMap<String, u32>,
+    DeclaredTypes {
+        type_aliases,
+        interfaces,
+        classes,
+        class_ids,
+    }: DeclaredTypes<'_>,
 ) -> Vec<Option<SpecParamGuard>> {
     params
         .iter()
@@ -810,7 +818,7 @@ pub(crate) fn guard_descriptor_name(module_prefix: &str, function_id: u32, index
 pub(crate) fn inferred_guard(
     proof: Type,
     descriptor_name: String,
-    type_aliases: &HashMap<String, Type>,
+    type_aliases: &crate::TypeAliases,
     interfaces: &HashMap<String, perry_hir::Interface>,
     classes: &HashMap<String, &perry_hir::Class>,
     class_ids: &HashMap<String, u32>,
@@ -1183,8 +1191,8 @@ pub(crate) fn guarded_falsy_field_default_method_candidate(
                 .filter(|field| field.key_expr.is_none() && !field.is_private)
                 .enumerate()
                 .find(|(_, field)| field.decorators.is_empty() && field.name == field_name)?;
-            // A private entry before it moves it off its packed index (#8969).
-            if perry_hir::private_names::private_entry_precedes([class.fields.as_slice()], field) {
+            // A private or computed-key entry before it moves it off its packed index (#8969).
+            if perry_hir::private_names::unlisted_entry_precedes([class.fields.as_slice()], field) {
                 return None;
             }
             let prologue_stmt_index = method
@@ -1368,7 +1376,7 @@ mod tests {
         let build = |ty: &Type| {
             descriptor_for_type(
                 ty,
-                &HashMap::new(),
+                &Default::default(),
                 &HashMap::new(),
                 &HashMap::new(),
                 &HashMap::new(),
@@ -1400,7 +1408,7 @@ mod tests {
         assert_eq!(scalar_descriptor_rep(b"PGT1"), None);
     }
 
-    fn declaration_guard_for(ty: Type, aliases: &HashMap<String, Type>) -> Option<SpecParamGuard> {
+    fn declaration_guard_for(ty: Type, aliases: &crate::TypeAliases) -> Option<SpecParamGuard> {
         let params = [perry_hir::Param {
             byte_offset: 0,
             id: 1,
@@ -1409,6 +1417,7 @@ mod tests {
             default: None,
             decorators: Vec::new(),
             is_rest: false,
+            optional: false,
             arguments_object: None,
         }];
         declaration_guards(
@@ -1417,10 +1426,12 @@ mod tests {
             &params,
             &[false],
             &[false],
-            aliases,
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
+            DeclaredTypes {
+                type_aliases: aliases,
+                interfaces: &HashMap::new(),
+                classes: &HashMap::new(),
+                class_ids: &HashMap::new(),
+            },
         )
         .into_iter()
         .next()
@@ -1434,21 +1445,21 @@ mod tests {
     #[test]
     fn constant_work_bodies_decline_unbounded_descriptor_walks() {
         let flat = object_alias("Flat", &[("value", Type::Number)]);
-        let flat_aliases = HashMap::from([flat]);
+        let flat_aliases = crate::TypeAliases::from([flat]);
         assert!(
             declaration_guard_for(Type::Named("Flat".to_string()), &flat_aliases).is_some(),
             "a fixed field walk remains eligible"
         );
 
         let array = Type::Array(Box::new(Type::Number));
-        assert!(declaration_guard_for(array.clone(), &HashMap::new()).is_none());
+        assert!(declaration_guard_for(array.clone(), &Default::default()).is_none());
 
         // The refusal is unconditional: array reducers do not amortize validation over their
         // own traversal (the guarded arm loses 4-43%, by MORE the longer the array), and
         // `declaration_guards` takes no body.
         let _ = &array;
 
-        let recursive_aliases = HashMap::from([object_alias(
+        let recursive_aliases = crate::TypeAliases::from([object_alias(
             "Link",
             &[(
                 "next",
@@ -1499,7 +1510,7 @@ mod tests {
     /// tree, so no visit is worth recording. Nothing may carry the bit.
     #[test]
     fn a_tree_shaped_descriptor_records_no_visits() {
-        let aliases = HashMap::from([
+        let aliases = crate::TypeAliases::from([
             object_alias("Token", &[("kind", Type::String), ("text", Type::String)]),
             object_alias(
                 "Parser",
@@ -1528,7 +1539,7 @@ mod tests {
     /// termination argument for `env.parent === env` rests on it.
     #[test]
     fn a_container_on_a_cycle_records_its_visits() {
-        let aliases = HashMap::from([object_alias(
+        let aliases = crate::TypeAliases::from([object_alias(
             "Env",
             &[(
                 "parent",
@@ -1552,7 +1563,7 @@ mod tests {
     /// convergence point already holds their entry count at one.
     #[test]
     fn a_shared_container_records_its_visits() {
-        let aliases = HashMap::from([
+        let aliases = crate::TypeAliases::from([
             object_alias("Leaf", &[("v", Type::Number)]),
             object_alias(
                 "Pair",
@@ -1584,7 +1595,7 @@ mod tests {
                 readonly: false,
             },
         );
-        let aliases = HashMap::from([(
+        let aliases = crate::TypeAliases::from([(
             "Node".to_string(),
             Type::Object(perry_hir::types::ObjectType {
                 name: Some("Node".to_string()),
@@ -1610,7 +1621,7 @@ mod tests {
             "recursive graph unexpectedly expanded"
         );
         assert!(
-            descriptor.iter().any(|byte| *byte == 14),
+            descriptor.contains(&14),
             "recursive aliases must close with a finite graph edge"
         );
     }
@@ -1701,7 +1712,7 @@ mod tests {
         let ids: HashMap<String, u32> = classes.iter().map(|c| (c.name.clone(), c.id)).collect();
         descriptor_for_type(
             &Type::Named(root.to_string()),
-            &HashMap::new(),
+            &Default::default(),
             &HashMap::new(),
             &table,
             &ids,
@@ -1983,25 +1994,25 @@ mod tests {
                 base: "Map".to_string(),
                 type_args: vec![Type::String, Type::Number],
             },
-            &HashMap::new(),
+            &Default::default(),
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
         )
         .unwrap();
-        assert!(descriptor.iter().any(|byte| *byte == 15));
+        assert!(descriptor.contains(&15));
 
         let descriptor = descriptor_for_type(
             &Type::Generic {
                 base: "Set".to_string(),
                 type_args: vec![Type::Boolean],
             },
-            &HashMap::new(),
+            &Default::default(),
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
         )
         .unwrap();
-        assert!(descriptor.iter().any(|byte| *byte == 16));
+        assert!(descriptor.contains(&16));
     }
 }

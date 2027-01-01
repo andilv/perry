@@ -1,6 +1,6 @@
 //! Ordinary function constructor layouts. Immutable info tails name existing
 //! rooted bindings and current closure captures; admission never evaluates JS.
-use super::{section, ATOM_TY, DESC_TY, KEY_TY};
+use super::{ATOM_TY, DESC_TY, KEY_TY, section};
 use crate::{module::LlModule, strings::StringPool};
 use perry_hir::{Expr, Module, Stmt};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -22,8 +22,9 @@ struct Plan {
     body: String,
     keys: Vec<Key>,
     operands: HashMap<u32, Operand>,
-    /// The module constructs the function by name ([`constructed`]): its
-    /// stores take the run ([`run_arm`]).
+    /// The program constructs the function ([`constructed`], or the
+    /// whole-program facts' `ElisionFacts::constructed`, which see every
+    /// module's `new`): its stores take the run ([`run_arm`]).
     constructed: bool,
 }
 
@@ -94,7 +95,7 @@ fn prefix(body: &[Stmt], has_operand: &impl Fn(u32) -> bool) -> Vec<Key> {
         for stmt in body {
             match stmt {
                 Stmt::PreallocateBoxes(_) | Stmt::PreallocateTdzBoxes(_) | Stmt::Let { .. } => {
-                    continue
+                    continue;
                 }
                 Stmt::Expr(e) => {
                     if !store(e, has_operand, keys) {
@@ -140,9 +141,11 @@ fn plan(
     }
     // The runtime's family chain answer (`chain_admits_family`) takes a
     // prototype desc's `store_clear`, which excludes only `__proto__`.
-    debug_assert!(!keys
-        .iter()
-        .any(|k| matches!(k, Key::String(s) if s == "__proto__")));
+    debug_assert!(
+        !keys
+            .iter()
+            .any(|k| matches!(k, Key::String(s) if s == "__proto__"))
+    );
     let operands = keys
         .iter()
         .filter_map(|k| match k {
@@ -209,13 +212,28 @@ fn constructed(hir: &Module) -> (HashSet<u32>, HashSet<u32>) {
         .collect();
     (functions, closures)
 }
+/// Where the functions of the module are found.
+#[derive(Clone, Copy)]
+pub(crate) struct FamilySources<'a> {
+    pub(crate) func_names: &'a HashMap<u32, String>,
+    pub(crate) prefix_name: &'a str,
+    pub(crate) globals: &'a HashMap<u32, String>,
+    pub(crate) closures: &'a [(u32, Expr)],
+    pub(crate) boxed: &'a HashSet<u32>,
+    pub(crate) scopes: &'a crate::scope_env::ScopeMap,
+}
+
 pub(crate) fn collect(
     hir: &Module,
-    prefix_name: &str,
-    globals: &HashMap<u32, String>,
-    closures: &[(u32, Expr)],
-    boxed: &HashSet<u32>,
-    scopes: &crate::scope_env::ScopeMap,
+    facts_constructed: &dyn crate::read_log::AskedIds,
+    FamilySources {
+        func_names,
+        prefix_name,
+        globals,
+        closures,
+        boxed,
+        scopes,
+    }: FamilySources<'_>,
     enabled: bool,
 ) {
     PLANS.with(|p| p.borrow_mut().clear());
@@ -234,14 +252,16 @@ pub(crate) fn collect(
     let mut plans = Vec::new();
     for f in &hir.functions {
         if !f.is_async && !f.is_generator {
+            // The body's own symbol: a function spelled like an export it is
+            // not (CommonJS `function F() {} exports.F = F`) has a suffix.
+            let Some(symbol) = func_names.get(&f.id) else {
+                continue;
+            };
             if let Some(p) = plan(
-                format!(
-                    "__perry_wrap_{}",
-                    crate::codegen::user_function_symbol(&hir.name, &f.name)
-                ),
+                format!("__perry_wrap_{symbol}"),
                 &f.body,
-                constructed_functions.contains(&f.id),
-                &global,
+                constructed_functions.contains(&f.id) || facts_constructed.contains(&f.id),
+                global,
             ) {
                 plans.push(p);
             }
@@ -286,7 +306,7 @@ pub(crate) fn collect(
             if let Some(p) = plan(
                 crate::fn_info::closure_body_symbol(prefix_name, *id),
                 body,
-                constructed_closures.contains(id),
+                constructed_closures.contains(id) || facts_constructed.contains(id),
                 operand,
             ) {
                 plans.push(p);
@@ -405,7 +425,7 @@ pub(crate) fn emit(
             false,
             0,
         );
-        llmod.add_raw_global(format!("@{desc} = global {DESC_TY} {{ i32 {}, i16 {}, i8 {}, i8 0, i32 {count}, i32 {}, i64 0, ptr inttoptr (i64 2 to ptr), ptr @{desc}$keys, i32 {count}, i32 {}, ptr @{desc}$index, i32 0, i32 0, ptr null, i32 0, i32 0, ptr null, {} }}, align 8", super::fnv1a(desc.as_bytes()) as u32 & 0x7fff_ffff, crate::runtime_abi::LAYOUT_VARIANT_FUNCTION_CONSTRUCTOR, 0u8, word as i32, cap - 1, super::desc_tail(&llmod.target_triple, crate::target_layout::HeaderForm::Meta, count as u32)));
+        llmod.add_raw_global(format!("@{desc} = global {DESC_TY} {{ i32 {}, i16 {}, i8 {}, i8 0, i32 {count}, i32 {}, i64 0, ptr inttoptr (i64 2 to ptr), ptr @{desc}$keys, i32 {count}, i32 {}, ptr @{desc}$index, i32 0, i32 0, ptr null, i32 0, i32 0, ptr null, {} }}, align 8", super::fnv1a(desc.as_bytes()) as u32 & 0x7fff_ffff, crate::runtime_abi::LAYOUT_VARIANT_FUNCTION_CONSTRUCTOR, 0u8, word.number() as i32, cap - 1, super::desc_tail(&llmod.target_triple, crate::target_layout::HeaderForm::Meta, count as u32)));
         let n = operands.len();
         llmod.add_raw_global(format!(
             "@{desc}$operands = private constant [{n} x {{ ptr, i32, i16, i16 }}] [{}]",
@@ -419,6 +439,163 @@ pub(crate) fn emit(
             })
         });
     }
+}
+
+/// `f` of the constructor layout plan of the body being lowered, if it has one.
+fn current_plan<T>(ctx: &crate::expr::FnCtx<'_>, f: impl Fn(&Plan) -> Option<T>) -> Option<T> {
+    let source_body = ctx
+        .func
+        .name
+        .strip_suffix("$this")
+        .unwrap_or(&ctx.func.name);
+    PLANS.with(|p| {
+        p.borrow().iter().find_map(|plan| {
+            if plan.body != source_body
+                && plan.body.strip_prefix("__perry_wrap_") != Some(source_body)
+            {
+                return None;
+            }
+            f(plan)
+        })
+    })
+}
+
+/// The run arm of `this.<property> = value` in an ordinary function
+/// constructor's body, lowered after its value (object model step 2c, as a
+/// class constructor's `layout_read::family_run_arm`): the store fills the
+/// key's slot of the constructor's birth layout in place while the run's one
+/// check (`perry_function_run_admits`) holds. A store whose value runs no
+/// user code continues the run of the store it directly follows (`turn`);
+/// any other asks anew. Answers the arm and the run after the store: none
+/// after a store of a key the layout does not name, whose add could move the
+/// receiver off the layout.
+pub(crate) fn run_arm(
+    ctx: &mut crate::expr::FnCtx<'_>,
+    this_bits: &str,
+    property: &str,
+    value: &Expr,
+    turn: &crate::expr::layout_read::this_run::Turn,
+) -> (
+    Option<crate::expr::layout_read::RunArm>,
+    Option<crate::expr::layout_read::FamilyRun>,
+) {
+    use crate::expr::layout_read::{FamilyRun, RunArm, RunValue, run_value};
+    use crate::types::{I32, I64, PTR};
+    let target = current_plan(ctx, |plan| {
+        let Plan { body, keys, .. } = plan;
+        if !plan.constructed {
+            return None;
+        }
+        let pos = keys
+            .iter()
+            .position(|k| *k == Key::String(property.to_owned()))?;
+        let names: Vec<&str> = keys
+            .iter()
+            .filter_map(|k| match k {
+                Key::String(s) => Some(s.as_str()),
+                Key::Binding(_) => None,
+            })
+            .collect();
+        Some((
+            format!("{body}$ctor_layout"),
+            pos as u32,
+            run_value(value, &names) == RunValue::Free,
+        ))
+    });
+    let Some((desc, pos, free)) = target else {
+        return (None, None);
+    };
+    let carried = turn
+        .run()
+        .filter(|r| r.class_id == 0 && (free || turn.follows_its_value()))
+        .filter(|r| ctx.proof_dominates_here(&r.ok))
+        .cloned();
+    if let Some(r) = &carried {
+        // A key the run already stored: the site overwrites its data.
+        if pos <= r.last_pos {
+            return (None, carried);
+        }
+    }
+    // R-HOLES-TRAIL: a run continues only to the next key position; a store
+    // past a gap asks anew (the key before it may be a hole).
+    let ok = match carried {
+        Some(r) if pos == r.last_pos + 1 => r.ok,
+        _ => {
+            let (dir, _key_bits, _hash) = crate::expr::method_site::emit_site_key(ctx, property);
+            let c = ctx.block().call(
+                I32,
+                "perry_function_run_admits",
+                &[
+                    (PTR, &dir),
+                    (PTR, &format!("@{desc}")),
+                    (I64, this_bits),
+                    (I32, &pos.to_string()),
+                ],
+            );
+            ctx.block().icmp_ne(I32, &c, "0")
+        }
+    };
+    let run = FamilyRun {
+        ok: ok.clone(),
+        // A function constructor has no class: its check is of its own layout.
+        class_id: 0,
+        last_pos: pos,
+        from_birth: false,
+    };
+    let arm = RunArm {
+        ok,
+        slot: pos,
+        key: property.to_owned(),
+        function_off: Some(super::key_off(
+            ctx.target_triple,
+            crate::target_layout::HeaderForm::Meta,
+            pos,
+        )),
+        from_birth: false,
+    };
+    (Some(arm), Some(run))
+}
+
+/// A store in the ordinary body is used by construction and borrowed calls.
+/// Guard the current receiver and key after evaluating the RHS; a miss takes
+/// the complete PutValue path without re-evaluating any operand.
+pub(crate) fn lower_symbol_store(
+    ctx: &mut crate::expr::FnCtx<'_>,
+    object: &Expr,
+    index: &Expr,
+    value: &Expr,
+    strict: bool,
+) -> anyhow::Result<Option<String>> {
+    use crate::types::{DOUBLE, I32, PTR};
+    if !matches!(object, Expr::This) {
+        return Ok(None);
+    }
+    let Expr::LocalGet(id) = index else {
+        return Ok(None);
+    };
+    let site = current_plan(ctx, |Plan { body, keys, .. }| {
+        let pos = keys.iter().position(|k| k == &Key::Binding(*id))?;
+        Some((format!("{body}$ctor_layout"), pos))
+    });
+    let Some((desc, pos)) = site else {
+        return Ok(None);
+    };
+    crate::rooting::with_operands_rooted(ctx, &[object, index, value], |ctx, values| {
+        // Keep the evaluated key across the RHS. PutValue performs any key
+        // coercion after the RHS, as the pinned Node oracle requires.
+        Ok(Some(ctx.block().call(
+            DOUBLE,
+            "perry_function_family_symbol_set",
+            &[
+                (PTR, &format!("@{desc}")),
+                (I32, &pos.to_string()),
+                (DOUBLE, &values[0]),
+                (DOUBLE, &values[1]),
+                (DOUBLE, &values[2]),
+                (I32, if strict { "1" } else { "0" }),
+            ],
+        )))
+    })
 }
 
 #[cfg(test)]
@@ -485,7 +662,7 @@ mod tests {
             byte_end: 0,
         });
         assert_eq!(
-            prefix(&[captured.clone()], &|id| id == 7),
+            prefix(std::slice::from_ref(&captured), &|id| id == 7),
             vec![Key::Binding(7)]
         );
         assert!(prefix(&[captured], &|_| false).is_empty());
@@ -585,178 +762,4 @@ mod tests {
         ];
         assert_eq!(prefix(&body, &|_| false), vec![Key::String("tag".into())]);
     }
-}
-
-/// `f` of the constructor layout plan of the body being lowered, if it has one.
-fn current_plan<T>(ctx: &crate::expr::FnCtx<'_>, f: impl Fn(&Plan) -> Option<T>) -> Option<T> {
-    let source_body = ctx
-        .func
-        .name
-        .strip_suffix("$this")
-        .unwrap_or(&ctx.func.name);
-    PLANS.with(|p| {
-        p.borrow().iter().find_map(|plan| {
-            if plan.body != source_body
-                && plan.body.strip_prefix("__perry_wrap_") != Some(source_body)
-            {
-                return None;
-            }
-            f(plan)
-        })
-    })
-}
-
-/// Does evaluating `value`, a store's right-hand side in a constructor whose
-/// layout names `keys`, run no user code once a run's check holds? A value
-/// [`run_value`](crate::expr::layout_read::run_value) calls free, or a
-/// chained `this.k = <such a value>` of a named key `k`, whose store is
-/// itself a member of the run.
-fn run_value_free(value: &Expr, keys: &[&str]) -> bool {
-    use crate::expr::layout_read::{run_value, RunValue};
-    match value {
-        Expr::PropertySet {
-            object,
-            property,
-            value,
-            ..
-        } if matches!(object.as_ref(), Expr::This) => {
-            keys.contains(&property.as_str()) && run_value_free(value, keys)
-        }
-        Expr::PutValueSet {
-            target,
-            receiver,
-            key,
-            value,
-            ..
-        } if matches!(target.as_ref(), Expr::This) && matches!(receiver.as_ref(), Expr::This) => {
-            matches!(key.as_ref(), Expr::String(k) if keys.contains(&k.as_str()))
-                && run_value_free(value, keys)
-        }
-        _ => run_value(value, keys) == RunValue::Free,
-    }
-}
-
-/// The run arm of `this.<property> = value` in an ordinary function
-/// constructor's body, lowered after its value (object model step 2c, as a
-/// class constructor's `layout_read::family_run_arm`): the store fills the
-/// key's slot of the constructor's birth layout in place while the run's one
-/// check (`perry_function_run_admits`) holds. A store whose value runs no
-/// user code continues the run in flight; any other asks anew. A store of a
-/// key the layout does not name, or whose site is the generic one, ends the
-/// run: its add could move the receiver off the layout.
-pub(crate) fn run_arm(
-    ctx: &mut crate::expr::FnCtx<'_>,
-    this_bits: &str,
-    property: &str,
-    value: &Expr,
-) -> Option<crate::expr::layout_read::RunArm> {
-    use crate::expr::layout_read::{FamilyRun, RunArm};
-    use crate::types::{I32, I64, PTR};
-    let run_in = ctx.fn_ctor_run.take();
-    let (desc, pos, free) = current_plan(ctx, |plan| {
-        let Plan { body, keys, .. } = plan;
-        if !plan.constructed {
-            return None;
-        }
-        let pos = keys
-            .iter()
-            .position(|k| *k == Key::String(property.to_owned()))?;
-        let names: Vec<&str> = keys
-            .iter()
-            .filter_map(|k| match k {
-                Key::String(s) => Some(s.as_str()),
-                Key::Binding(_) => None,
-            })
-            .collect();
-        Some((
-            format!("{body}$ctor_layout"),
-            pos as u32,
-            run_value_free(value, &names),
-        ))
-    })?;
-    let carried = run_in.filter(|r| free && ctx.proof_dominates_here(&r.ok));
-    if let Some(r) = &carried {
-        // A key the run already stored: the site overwrites its data.
-        if pos <= r.last_pos {
-            ctx.fn_ctor_run = carried;
-            return None;
-        }
-    }
-    // R-HOLES-TRAIL: a run continues only to the next key position; a store
-    // past a gap asks anew (the key before it may be a hole).
-    let ok = match carried {
-        Some(r) if pos == r.last_pos + 1 => r.ok,
-        _ => {
-            let (dir, _key_bits, _hash) = crate::expr::method_site::emit_site_key(ctx, property);
-            let c = ctx.block().call(
-                I32,
-                "perry_function_run_admits",
-                &[
-                    (PTR, &dir),
-                    (PTR, &format!("@{desc}")),
-                    (I64, this_bits),
-                    (I32, &pos.to_string()),
-                ],
-            );
-            ctx.block().icmp_ne(I32, &c, "0")
-        }
-    };
-    ctx.fn_ctor_run = Some(FamilyRun {
-        ok: ok.clone(),
-        last_pos: pos,
-        from_birth: false,
-    });
-    Some(RunArm {
-        ok,
-        slot: pos,
-        key: property.to_owned(),
-        function_off: Some(super::key_off(
-            ctx.target_triple,
-            crate::target_layout::HeaderForm::Meta,
-            pos,
-        )),
-        from_birth: false,
-    })
-}
-
-/// A store in the ordinary body is used by construction and borrowed calls.
-/// Guard the current receiver and key after evaluating the RHS; a miss takes
-/// the complete PutValue path without re-evaluating any operand.
-pub(crate) fn lower_symbol_store(
-    ctx: &mut crate::expr::FnCtx<'_>,
-    object: &Expr,
-    index: &Expr,
-    value: &Expr,
-    strict: bool,
-) -> anyhow::Result<Option<String>> {
-    use crate::types::{DOUBLE, I32, PTR};
-    if !matches!(object, Expr::This) {
-        return Ok(None);
-    }
-    let Expr::LocalGet(id) = index else {
-        return Ok(None);
-    };
-    let site = current_plan(ctx, |Plan { body, keys, .. }| {
-        let pos = keys.iter().position(|k| k == &Key::Binding(*id))?;
-        Some((format!("{body}$ctor_layout"), pos))
-    });
-    let Some((desc, pos)) = site else {
-        return Ok(None);
-    };
-    crate::rooting::with_operands_rooted(ctx, &[object, index, value], |ctx, values| {
-        // Keep the evaluated key across the RHS. PutValue performs any key
-        // coercion after the RHS, as the pinned Node oracle requires.
-        Ok(Some(ctx.block().call(
-            DOUBLE,
-            "perry_function_family_symbol_set",
-            &[
-                (PTR, &format!("@{desc}")),
-                (I32, &pos.to_string()),
-                (DOUBLE, &values[0]),
-                (DOUBLE, &values[1]),
-                (DOUBLE, &values[2]),
-                (I32, if strict { "1" } else { "0" }),
-            ],
-        )))
-    })
 }

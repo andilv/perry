@@ -1,18 +1,19 @@
 //! String pool emission. Split out of `codegen.rs` (now `codegen/mod.rs`).
 
+use crate::codegen::class_declarations::DeclaredCells;
 use std::collections::HashMap;
 
 use crate::module::LlModule;
 use crate::strings::StringPool;
-use crate::types::{DOUBLE, I32, I64, I8, PTR, VOID};
+use crate::types::{DOUBLE, I8, I32, I64, PTR, VOID};
 
-use super::ctor_arity::constructor_layout_params;
+use super::ctor_arity::{constructor_layout_params, imported_parent_ctor};
 use super::helpers::scoped_static_method_name;
-use super::spec_function_length;
+use perry_hir::expected_argument_count;
 
 mod class_birth_image;
 mod image;
-pub(crate) use image::KEY_MAX_BYTE_LEN;
+pub(crate) use image::KEY_SPELLED_MAX_BYTES;
 mod metadata_constants;
 #[cfg(feature = "native-frontend-host")]
 pub(super) mod native_definitions;
@@ -144,8 +145,7 @@ pub(crate) fn class_keys_cell_in<'a>(ir: &'a str, global: &str) -> Option<&'a st
 
 mod image_handles;
 use image_handles::{
-    add_mutable_string_handle, emit_prepare_agent_strings, emit_runtime_boxed_image_handle,
-    target_uses_runtime_boxed_images,
+    emit_prepare_agent_strings, emit_runtime_boxed_image_handle, target_uses_runtime_boxed_images,
 };
 #[cfg(test)]
 #[path = "string_pool/image_handles_tests.rs"]
@@ -154,6 +154,123 @@ mod image_uses;
 
 mod init_chunks;
 use init_chunks::InitChunker;
+
+/// What the module registers at its start beside its strings.
+pub(crate) struct StringPoolInputs<'a> {
+    pub(crate) agent_strings_tls: bool,
+    /// #9188 follow-up: which registration spelling the name/source loops below
+    /// may use. `_static` hands the registry the `@.str.N` constant itself
+    /// instead of a slice to copy, which is sound only while this image stays
+    /// mapped: true for an executable or a staticlib in a permanent host, NOT
+    /// for a `dylib` plugin that `perry_plugin_unload` will `dlclose`
+    /// ([`super::CompileOptions::permanent_image`]). See `runtime_decls`.
+    pub(crate) permanent_image: bool,
+    /// The seed unit carries the program seed image, and with it the empty
+    /// key list cell (`CompileOptions::seed_image_emitted`).
+    pub(crate) seed_image: bool,
+    pub(crate) class_keys_init_data: &'a [super::static_shape_ids::ClassKeysInit],
+    pub(crate) class_header_image_inits: &'a std::collections::HashMap<String, (u32, u64, u32)>,
+    pub(crate) class_birth_reps: &'a HashMap<String, u64>,
+    pub(crate) class_ids: &'a HashMap<String, u32>,
+    pub(crate) classes: &'a HashMap<String, &'a perry_hir::Class>,
+    /// The classes this module defines, by identity: the registration loops
+    /// below (names, methods, static methods and their function-object
+    /// entries, constructors, accessors) key each class by its ClassId, never
+    /// by a name (`classes` above maps names, and two classes may share one).
+    pub(crate) module_classes: &'a [perry_hir::Class],
+    /// The lowered module: class method entries take their function kind
+    /// from `perry_hir::fn_proto::FnProtoKind`.
+    pub(crate) hir_module: &'a perry_hir::Module,
+    pub(crate) layouts: &'a crate::layout_families::ProgramLayouts,
+    /// #5592: user-visible `.name` overrides keyed by ClassId, for classes
+    /// whose HIR registration key was uniquified away from their JS name.
+    pub(crate) class_display_names: &'a HashMap<u32, String>,
+    /// #9413: retained class SOURCE text keyed by ClassId, so `String(C)` /
+    /// `C.toString()` return the class source instead of a synthesized
+    /// `function C() { [native code] }`.
+    pub(crate) class_source_text: &'a HashMap<u32, perry_hir::SourceText>,
+    /// Wall 51: per-class standalone-constructor arity, accounting for the
+    /// synthesized `super(...args)` forwarding ctor a no-own-ctor class with
+    /// heritage inherits (its arity comes from the nearest ancestor ctor, which
+    /// may be cross-module). Keyed by canonical class name. Overrides the naive
+    /// `class.constructor.params.len()` (which is 0 for a no-own-ctor class) so
+    /// the registered `total_params` matches the emitted ctor's real signature.
+    pub(crate) ctor_arity_overrides: &'a HashMap<String, u32>,
+    pub(crate) imported_class_ctors: &'a HashMap<String, super::opts::ImportedCtor>,
+    pub(crate) closure_rest_params: &'a HashMap<u32, usize>,
+    /// Declared ABI arity for non-rest closures, used for runtime padding.
+    pub(crate) closure_arities: &'a HashMap<u32, u32>,
+    /// ECMAScript-visible `.length` for all closures.
+    pub(crate) closure_lengths: &'a HashMap<u32, u32>,
+    /// Closure body func_ids that came from arrow function syntax.
+    pub(crate) closure_arrow_functions: &'a std::collections::HashSet<u32>,
+    /// Small direct arrow callbacks with an internal body that trusts their
+    /// compiler-installed box-capture slots after exact-target resolution.
+    pub(crate) trusted_box_closures:
+        &'a std::collections::HashMap<u32, super::closure_collect::TrustedBoxClosure>,
+    pub(crate) versioned_loop_callbacks: &'a std::collections::HashSet<u32>,
+    /// Issue #653: wrappers (`__perry_wrap_<name>`) for top-level user functions
+    /// that declare a rest param. Each entry is `(wrapper_symbol, fixed_arity)`
+    /// — a fact of the WRAPPER's `JsFunctionInfo`, NOT the underlying user
+    /// function's, because the wrapper is what a function value runs. Without
+    /// it, calling a user
+    /// function as a value through `js_closure_call_apply_with_spread` fed the
+    /// raw spread elements into the wrapper's flat `(this, a0, a1)` signature
+    /// instead of bundling args[fixed_arity..] into a real array — the rest
+    /// param then read a single element's bits as if it were the rest array.
+    pub(crate) user_fn_wrapper_rest: &'a [(String, usize)],
+    /// Refs #915 (gap 1 from #899): subset of `closure_rest_params` whose
+    /// rest param is the HIR-synthesized `arguments` array. Their infos say so,
+    /// so the runtime bundles
+    /// ALL passed args (not just the trailing tail) into the rest slot —
+    /// matching JS spec semantics for `arguments.length`.
+    pub(crate) closure_synthetic_arguments: &'a std::collections::HashSet<u32>,
+    /// Mirror of `closure_synthetic_arguments` for the top-level user-fn
+    /// wrapper path: each entry is `wrapper_symbol` whose underlying
+    /// function has its synthesized `arguments` rest param.
+    pub(crate) user_fn_wrapper_synthetic_arguments: &'a std::collections::HashSet<String>,
+    /// Functions with both user `...rest` and a hidden raw-arguments slot need
+    /// two arrays at dynamic dispatch: the user rest tail and all arguments.
+    pub(crate) closure_rest_and_arguments: &'a std::collections::HashSet<u32>,
+    pub(crate) user_fn_wrapper_rest_and_arguments: &'a std::collections::HashSet<String>,
+    /// ABI param count for every top-level user-function wrapper
+    /// (`__perry_wrap_<original_name>`): the declared arity in the wrapper's
+    /// `JsFunctionInfo` (`.length`'s fallback). Entries for wrappers also
+    /// present in `user_fn_wrapper_rest` are skipped (their rest fact rules).
+    pub(crate) user_fn_wrapper_arity: &'a [(String, u32)],
+    /// ECMAScript-visible `.length` for every top-level user-function wrapper.
+    pub(crate) user_fn_wrapper_length: &'a [(String, u32)],
+    /// Strict-mode user functions (wrapper or inline-closure symbols).
+    /// Strict in their infos so call/apply/bind can apply spec
+    /// OrdinaryCallBindThis (#4850).
+    pub(crate) user_fn_wrapper_strict: &'a std::collections::HashSet<String>,
+    /// `(wrapper_symbol, display_name)` for every top-level user function
+    /// we want `console.log` / `util.inspect` to label with the original
+    /// JS name. Each entry produces one `js_register_function_name_static` call
+    /// in `__perry_init_strings_<prefix>` so the registry is populated
+    /// before user code runs. See #1202.
+    pub(crate) user_fn_display_names: &'a [(String, String)],
+    /// #4101: `(wrapper_symbol, source_text)` for every user function whose
+    /// original source we retained. Each entry produces one
+    /// `js_register_function_source_static` call in `__perry_init_strings_<prefix>`
+    /// so `fn.toString()` can reconstruct the source.
+    pub(crate) user_fn_source: &'a [(
+        String,
+        std::borrow::Cow<'a, str>,
+        bool,
+        perry_hir::types::FuncId,
+    )],
+    /// The templates the module evaluates per evaluation (`ClassExprFresh`):
+    /// their static methods' entries run in the function object's home.
+    pub(crate) fresh_class_templates: &'a std::collections::HashSet<String>,
+    /// The module's own global storage the collector must know.
+    pub(crate) module_roots: &'a ModuleRoots,
+}
+
+/// Class id, name, symbol, parameter count, synthetic arguments, rest, length, order.
+type MethodRow = (u32, String, String, u32, bool, bool, u32, u32);
+
+type StaticMethodRow = (u32, String, String, u32, bool, u32, u32, bool, bool);
 
 /// Emit executable literals and their handles directly into image data.
 /// Unloadable outputs retain the owned-string bootstrap. The init function
@@ -166,116 +283,44 @@ pub(super) fn emit_string_pool(
     llmod: &mut LlModule,
     strings: &StringPool,
     module_prefix: &str,
-    agent_strings_tls: bool,
-    // #9188 follow-up: which registration spelling the name/source loops below
-    // may use. `_static` hands the registry the `@.str.N` constant itself
-    // instead of a slice to copy, which is sound only while this image stays
-    // mapped: true for an executable or a staticlib in a permanent host, NOT
-    // for a `dylib` plugin that `perry_plugin_unload` will `dlclose`
-    // ([`super::CompileOptions::permanent_image`]). See `runtime_decls`.
-    permanent_image: bool,
-    // The seed unit carries the program seed image, and with it the empty
-    // key list cell (`CompileOptions::seed_image_emitted`).
-    seed_image: bool,
-    class_keys_init_data: &[(String, String, u32, Vec<u64>, Vec<u64>)],
-    class_header_image_inits: &std::collections::HashMap<String, (u32, u64, u32)>,
-    class_birth_reps: &HashMap<String, u64>,
-    class_ids: &HashMap<String, u32>,
-    classes: &HashMap<String, &perry_hir::Class>,
-    // The classes this module defines, by identity: the registration loops
-    // below (names, methods, static methods and their function-object
-    // entries, constructors, accessors) key each class by its ClassId, never
-    // by a name (`classes` above maps names, and two classes may share one).
-    module_classes: &[perry_hir::Class],
-    // The lowered module: class method entries take their function kind
-    // from `perry_hir::fn_proto::FnProtoKind`.
-    hir_module: &perry_hir::Module,
-    layouts: &crate::layout_families::ProgramLayouts,
-    // #5592: user-visible `.name` overrides keyed by ClassId, for classes
-    // whose HIR registration key was uniquified away from their JS name.
-    class_display_names: &HashMap<u32, String>,
-    // #9413: retained class SOURCE text keyed by ClassId, so `String(C)` /
-    // `C.toString()` return the class source instead of a synthesized
-    // `function C() { [native code] }`.
-    class_source_text: &HashMap<u32, perry_hir::SourceText>,
-    // Wall 51: per-class standalone-constructor arity, accounting for the
-    // synthesized `super(...args)` forwarding ctor a no-own-ctor class with
-    // heritage inherits (its arity comes from the nearest ancestor ctor, which
-    // may be cross-module). Keyed by canonical class name. Overrides the naive
-    // `class.constructor.params.len()` (which is 0 for a no-own-ctor class) so
-    // the registered `total_params` matches the emitted ctor's real signature.
-    ctor_arity_overrides: &HashMap<String, u32>,
-    closure_rest_params: &HashMap<u32, usize>,
-    // Declared ABI arity for non-rest closures, used for runtime padding.
-    closure_arities: &HashMap<u32, u32>,
-    // ECMAScript-visible `.length` for all closures.
-    closure_lengths: &HashMap<u32, u32>,
-    // Closure body func_ids that came from arrow function syntax.
-    closure_arrow_functions: &std::collections::HashSet<u32>,
-    // Small direct arrow callbacks with an internal body that trusts their
-    // compiler-installed box-capture slots after exact-target resolution.
-    trusted_box_closures: &std::collections::HashMap<
-        u32,
-        super::closure_collect::TrustedBoxClosure,
-    >,
-    versioned_loop_callbacks: &std::collections::HashSet<u32>,
-    // Issue #653: wrappers (`__perry_wrap_<name>`) for top-level user functions
-    // that declare a rest param. Each entry is `(wrapper_symbol, fixed_arity)`
-    // — a fact of the WRAPPER's `JsFunctionInfo`, NOT the underlying user
-    // function's, because the wrapper is what a function value runs. Without
-    // it, calling a user
-    // function as a value through `js_closure_call_apply_with_spread` fed the
-    // raw spread elements into the wrapper's flat `(this, a0, a1)` signature
-    // instead of bundling args[fixed_arity..] into a real array — the rest
-    // param then read a single element's bits as if it were the rest array.
-    user_fn_wrapper_rest: &[(String, usize)],
-    // Refs #915 (gap 1 from #899): subset of `closure_rest_params` whose
-    // rest param is the HIR-synthesized `arguments` array. Their infos say so,
-    // so the runtime bundles
-    // ALL passed args (not just the trailing tail) into the rest slot —
-    // matching JS spec semantics for `arguments.length`.
-    closure_synthetic_arguments: &std::collections::HashSet<u32>,
-    // Mirror of `closure_synthetic_arguments` for the top-level user-fn
-    // wrapper path: each entry is `wrapper_symbol` whose underlying
-    // function has its synthesized `arguments` rest param.
-    user_fn_wrapper_synthetic_arguments: &std::collections::HashSet<String>,
-    // Functions with both user `...rest` and a hidden raw-arguments slot need
-    // two arrays at dynamic dispatch: the user rest tail and all arguments.
-    closure_rest_and_arguments: &std::collections::HashSet<u32>,
-    user_fn_wrapper_rest_and_arguments: &std::collections::HashSet<String>,
-    // ABI param count for every top-level user-function wrapper
-    // (`__perry_wrap_<original_name>`): the declared arity in the wrapper's
-    // `JsFunctionInfo` (`.length`'s fallback). Entries for wrappers also
-    // present in `user_fn_wrapper_rest` are skipped (their rest fact rules).
-    user_fn_wrapper_arity: &[(String, u32)],
-    // ECMAScript-visible `.length` for every top-level user-function wrapper.
-    user_fn_wrapper_length: &[(String, u32)],
-    // Strict-mode user functions (wrapper or inline-closure symbols).
-    // Strict in their infos so call/apply/bind can apply spec
-    // OrdinaryCallBindThis (#4850).
-    user_fn_wrapper_strict: &std::collections::HashSet<String>,
-    // `(wrapper_symbol, display_name)` for every top-level user function
-    // we want `console.log` / `util.inspect` to label with the original
-    // JS name. Each entry produces one `js_register_function_name_static` call
-    // in `__perry_init_strings_<prefix>` so the registry is populated
-    // before user code runs. See #1202.
-    user_fn_display_names: &[(String, String)],
-    // #4101: `(wrapper_symbol, source_text)` for every user function whose
-    // original source we retained. Each entry produces one
-    // `js_register_function_source_static` call in `__perry_init_strings_<prefix>`
-    // so `fn.toString()` can reconstruct the source.
-    user_fn_source: &[(
-        String,
-        std::borrow::Cow<'_, str>,
-        bool,
-        perry_hir::types::FuncId,
-    )],
-    // The templates the module evaluates per evaluation (`ClassExprFresh`):
-    // their static methods' entries run in the function object's home.
-    fresh_class_templates: &std::collections::HashSet<String>,
+    StringPoolInputs {
+        agent_strings_tls,
+        permanent_image,
+        seed_image,
+        class_keys_init_data,
+        class_header_image_inits,
+        class_birth_reps,
+        class_ids,
+        classes,
+        module_classes,
+        hir_module,
+        layouts,
+        class_display_names,
+        class_source_text,
+        ctor_arity_overrides,
+        imported_class_ctors,
+        closure_rest_params,
+        closure_arities,
+        closure_lengths,
+        closure_arrow_functions,
+        trusted_box_closures,
+        versioned_loop_callbacks,
+        user_fn_wrapper_rest,
+        closure_synthetic_arguments,
+        user_fn_wrapper_synthetic_arguments,
+        closure_rest_and_arguments,
+        user_fn_wrapper_rest_and_arguments,
+        user_fn_wrapper_arity,
+        user_fn_wrapper_length,
+        user_fn_wrapper_strict,
+        user_fn_display_names,
+        user_fn_source,
+        fresh_class_templates,
+        module_roots,
+    }: StringPoolInputs<'_>,
 ) {
     let empty_layouts = crate::layout_families::ProgramLayouts::default();
-    let layouts = if crate::layout_desc::layouts_enabled(permanent_image, &llmod.target_triple) {
+    let layouts = if permanent_image {
         layouts
     } else {
         &empty_layouts
@@ -307,7 +352,10 @@ pub(super) fn emit_string_pool(
         }
         if let Some(literal) = &image {
             if runtime_boxed_images {
-                add_mutable_string_handle(llmod, entry, agent_strings_tls);
+                // One word for every agent, so no thread-local slot: the
+                // literal lies in the image. The first agent that prepares
+                // the pool stores it (`emit_prepare_agent_strings`).
+                llmod.add_internal_global(&entry.handle_global, DOUBLE, "0.0");
                 continue;
             }
             let init = format!(
@@ -364,7 +412,11 @@ pub(super) fn emit_string_pool(
         let mut named: Vec<(u32, String)> = Vec::new();
         for &(cid, class) in &local_classes {
             let class_name = &class.name;
-            if !class_name.starts_with("__AnonShape_") {
+            // The layouts of an object literal and of a module's `exports` are
+            // no class of the program. The runtime takes a named id for one:
+            // `console.log` printed the name, and `assert.deepStrictEqual`
+            // held the prototypes different.
+            if !class_name.starts_with("__AnonShape_") && !class.is_declared_keys_record() {
                 // #5592: prefer the recorded JS name when the registration
                 // key was uniquified (e.g. a second `C = class {…}`).
                 let js_name = class_display_names
@@ -387,7 +439,7 @@ pub(super) fn emit_string_pool(
     // read again by the module-init loop below, which then emits nothing for
     // it). Where static data cannot carry a tagged pointer, module init stores
     // the value once, without a call.
-    let image_keys = crate::layout_desc::layouts_enabled(permanent_image, &llmod.target_triple);
+    let image_keys = permanent_image;
     let imaged_keys_cells: Vec<Option<String>> = class_keys_init_data
         .iter()
         .map(|(global_name, packed, field_count, _, _)| {
@@ -539,10 +591,8 @@ pub(super) fn emit_string_pool(
         } else {
             let bytes_ref = format!("@{}", entry.bytes_global);
             let len_str = entry.byte_len.to_string();
-            // Every pool literal is an immortal image string. Short UTF-8
-            // keys share the agent's atom identity; long, empty and WTF-8
-            // literals use the same image allocation funnel without entering
-            // the atom index.
+            // Every pool literal is an immortal image string and the agent's
+            // atom of its text.
             let hash = crate::nanbox::i64_literal(entry.dispatch_hash);
             let wtf8 = if entry.is_wtf8 { "1" } else { "0" };
             let handle = blk.call(
@@ -560,8 +610,7 @@ pub(super) fn emit_string_pool(
         image_handles::emit_pool_handle_store(blk, &nanboxed, &handle_ref, image_literals);
     }
 
-    let [string_chunks, no_class_chunks] = chunker.finish();
-    debug_assert!(no_class_chunks.is_empty());
+    let string_chunks = chunker.finish();
     let agent_strings_name = format!("__perry_prepare_agent_strings_{}", module_prefix);
     emit_prepare_agent_strings(
         llmod,
@@ -569,6 +618,7 @@ pub(super) fn emit_string_pool(
         module_prefix,
         true,
         agent_strings_tls,
+        runtime_boxed_images,
         &string_chunks,
     );
 
@@ -619,7 +669,6 @@ pub(super) fn emit_string_pool(
     // the user wrote. This is a distinct edge from the parent one on purpose:
     // `CLASS_REGISTRY`'s chain also resolves `super()`, static-method lookup
     // and vtable dispatch, so it must keep pointing at the real base.
-    chunker.literals = false;
     let mut origin_pairs: Vec<(u32, u32)> = Vec::new();
     for (name, &cid) in class_ids.iter() {
         let Some(class) = classes.get(name) else {
@@ -628,10 +677,11 @@ pub(super) fn emit_string_pool(
         let Some(generic_name) = &class.specialized_from else {
             continue;
         };
-        if let Some(&generic_cid) = class_ids.get(generic_name) {
-            if generic_cid != 0 && generic_cid != cid {
-                origin_pairs.push((cid, generic_cid));
-            }
+        if let Some(&generic_cid) = class_ids.get(generic_name)
+            && generic_cid != 0
+            && generic_cid != cid
+        {
+            origin_pairs.push((cid, generic_cid));
         }
     }
     origin_pairs.sort_unstable();
@@ -654,15 +704,17 @@ pub(super) fn emit_string_pool(
             chunker.roll_if_full();
             chunker.current_block().fn_info_ref(body)
         },
-        layouts,
-        &fresh_class_templates
-            .iter()
-            .filter_map(|name| class_ids.get(name).copied())
-            .collect(),
-        &instance_cells
-            .iter()
-            .map(|(cid, (cell, fc, rep))| (*cid, (cell.clone(), *fc, *rep)))
-            .collect(),
+        DeclaredCells {
+            layouts,
+            fresh: &fresh_class_templates
+                .iter()
+                .filter_map(|name| class_ids.get(name).copied())
+                .collect(),
+            instance_cells: &instance_cells
+                .iter()
+                .map(|(cid, (cell, fc, rep))| (*cid, (cell.clone(), *fc, *rep)))
+                .collect(),
+        },
     );
     // R-CLASS-RECORD-STATIC: the classes whose declaration is their static
     // record, with the `.length` it carries.
@@ -684,9 +736,6 @@ pub(super) fn emit_string_pool(
         if crate::layout_ordinals::class_decl_imaged(decl.cid) {
             continue;
         }
-        chunker.literals = local_classes
-            .iter()
-            .any(|(cid, class)| *cid == decl.cid && class.name.starts_with("__AnonShape_"));
         chunker.roll_if_full();
         chunker.current_block().call_void(
             "js_register_class_declaration",
@@ -702,19 +751,10 @@ pub(super) fn emit_string_pool(
     // module init; every `new ClassName()` call from then on does a
     // single global load + inline allocator call (no SHAPE_CACHE
     // lookup, no js_build_class_keys_array overhead).
-    let literal_classes: std::collections::HashSet<_> = classes
-        .values()
-        .filter(|class| class.name.starts_with("__AnonShape_"))
-        .filter_map(|class| class_ids.get(&class.name).copied())
-        .collect();
-    let image_run = crate::stubs::snap_image_run();
     for (idx, (global_name, packed, field_count, _raw_mask_words, _pointer_mask_words)) in
         class_keys_init_data.iter().enumerate()
     {
         let birth = &births[idx];
-        // Only synthetic ordinary-object layouts are safe before dependency
-        // bodies. User-class keys, prototypes and methods stay in the late phase.
-        chunker.literals = literal_classes.contains(&birth.class_id);
         chunker.roll_if_full();
         let blk = chunker.current_block();
         let imaged = imaged_keys_cells[idx].as_deref();
@@ -962,7 +1002,6 @@ pub(super) fn emit_string_pool(
     // where `Square extends Rectangle extends Shape`) terminate
     // prematurely. We emit one call per inheriting class, sorted by
     // class id for deterministic ordering.
-    chunker.literals = false;
     let mut parent_pairs: Vec<(u32, u32)> = Vec::new();
     // Imported class stubs describe lookup in this module; their defining
     // module publishes the parent edge. Repeating it here duplicates startup
@@ -1026,15 +1065,13 @@ pub(super) fn emit_string_pool(
     // ensures all init functions run before main.
     // (class_id, name, llvm_symbol, total_param_count, has_synth_args,
     // has_rest, spec_length, definition_order)
-    let mut method_triples: Vec<(u32, String, String, u32, bool, bool, u32, u32)> = Vec::new();
+    let mut method_triples: Vec<MethodRow> = Vec::new();
     // #1788: (cid, static-method name, perry_static_* symbol, param_count,
     // has_rest). Registered into the runtime CLASS_STATIC_METHODS table so a
     // subclass whose parent is a class-expression value inherits the parent's
     // static methods (`class Sub extends make(...) {}; Sub.greet()`); has_rest
     // tells the dispatcher to bundle trailing args for a `...rest` param.
-    #[allow(clippy::type_complexity)]
-    let mut static_method_triples: Vec<(u32, String, String, u32, bool, u32, u32, bool, bool)> =
-        Vec::new();
+    let mut static_method_triples: Vec<StaticMethodRow> = Vec::new();
     let mut computed_static_entries: Vec<StaticMethodEntry> = Vec::new();
     // #1787: (cid, standalone-constructor symbol, total_param_count).
     // Registered into CLASS_CONSTRUCTORS so `new <classObjectValue>()` (a
@@ -1063,7 +1100,7 @@ pub(super) fn emit_string_pool(
     for &(cid, class) in &local_classes {
         let class_name = &class.name;
         for method in &class.methods {
-            let llvm_name = crate::symbol_names::method(&module_prefix, &class_name, &method.name);
+            let llvm_name = crate::symbol_names::method(module_prefix, class_name, &method.name);
             let has_synth_args = method
                 .params
                 .last()
@@ -1083,10 +1120,8 @@ pub(super) fn emit_string_pool(
                 .params
                 .iter()
                 .any(|p| p.is_rest && p.arguments_object.is_none());
-            // Spec `.length`: count leading formal params before the first one
-            // with a default or rest (and excluding the synthesized `arguments`
-            // slot). Distinct from the total param_count used for call dispatch.
-            let spec_length = super::class_declarations::method_spec_length(&method.params);
+            // Distinct from the total param_count used for call dispatch.
+            let spec_length = expected_argument_count(&method.params);
             method_triples.push((
                 cid,
                 method.name.clone(),
@@ -1108,19 +1143,16 @@ pub(super) fn emit_string_pool(
                 continue;
             }
             let llvm_name = scoped_static_method_name(module_prefix, cid, class_name, &sm.name);
-            let has_rest = sm.params.last().map(|p| p.is_rest).unwrap_or(false);
-            // Spec `.length`: leading formal params before the first default/rest
-            // (and excluding the synthesized `arguments` slot). For static
-            // generator/async methods the raw param_count over-counts (`static
-            // *gen(a, b = 1,).length === 1`, not 2). (Test262 *-method-static
-            // dflt-params-trailing-comma / -length.)
-            let mut spec_length = 0u32;
-            for p in &sm.params {
-                if p.arguments_object.is_some() || p.is_rest || p.default.is_some() {
-                    break;
-                }
-                spec_length += 1;
-            }
+            // Either array: beside a user rest parameter the synthesized
+            // `arguments` slot comes last and is no rest itself.
+            let has_rest = sm
+                .params
+                .iter()
+                .any(|p| p.is_rest || p.arguments_object.is_some());
+            // For static generator/async methods the raw param_count over-counts
+            // (`static *gen(a, b = 1,).length === 1`, not 2). (Test262
+            // *-method-static dflt-params-trailing-comma / -length.)
+            let spec_length = expected_argument_count(&sm.params);
             static_method_triples.push((
                 cid,
                 sm.name.clone(),
@@ -1148,13 +1180,7 @@ pub(super) fn emit_string_pool(
             .filter(|m| m.declared_static_method().is_none())
         {
             let f = &member.function;
-            let mut spec_length = 0u32;
-            for p in &f.params {
-                if p.arguments_object.is_some() || p.is_rest || p.default.is_some() {
-                    break;
-                }
-                spec_length += 1;
-            }
+            let spec_length = expected_argument_count(&f.params);
             computed_static_entries.push(StaticMethodEntry {
                 cid,
                 llvm_name: scoped_static_method_name(module_prefix, cid, class_name, &f.name),
@@ -1166,6 +1192,8 @@ pub(super) fn emit_string_pool(
                     .any(|p| p.is_rest && p.arguments_object.is_none()),
                 has_synth_args: f.params.iter().any(|p| p.arguments_object.is_some()),
                 home: fresh_class_templates.contains(class_name),
+                instance_captures: false,
+                captures_only: false,
                 generator_owner: super::helpers::body_needs_explicit_method_owner(
                     &f.body,
                     fresh_class_templates.contains(class_name),
@@ -1195,7 +1223,7 @@ pub(super) fn emit_string_pool(
                     .map(|c| c.params.len() as u32)
                     .unwrap_or(0)
             });
-        let ctor_symbol = crate::symbol_names::constructor(&module_prefix, &class_name);
+        let ctor_symbol = crate::symbol_names::constructor(module_prefix, class_name);
         // The trailing-array layout of the emitted standalone ctor. A class with
         // no own ctor emits the `super(...args)` forwarder, which adopts the
         // nearest local ancestor ctor's params positionally and hands every slot
@@ -1207,6 +1235,13 @@ pub(super) fn emit_string_pool(
         let ctor_rest_fixed = shape_params
             .and_then(|params| params.iter().position(|p| p.is_rest))
             .map_or(-1, |rest_idx| rest_idx as i64);
+        let imported_parent = imported_parent_ctor(class, classes, imported_class_ctors)
+            .map(|(_, ctor)| ctor)
+            .filter(|ctor| ctor.param_count == ctor_params as usize);
+        if let Some((ctor, fixed)) = imported_parent.and_then(|c| Some((c, c.fixed_params()?))) {
+            let lists = (ctor.has_synthetic_arguments, ctor.has_rest);
+            ctor_flag_regs.push((cid, lists.0, lists.1, fixed as i64));
+        }
         // Record the ctor's trailing-param shape so the `super(...spread)`
         // apply path forwards the flat spread args and packs the trailing slot:
         // a synthesized `arguments` slot receives ALL args (from index 0), a
@@ -1313,6 +1348,16 @@ pub(super) fn emit_string_pool(
             has_user_rest: has_rest,
             has_synth_args,
             home: home && method_entries::source_needs_home(&local_classes, cid, definition_order),
+            instance_captures: method_entries::source_reads_instance_captures(
+                &local_classes,
+                cid,
+                definition_order,
+            ),
+            captures_only: method_entries::source_reads_captures_only(
+                &local_classes,
+                cid,
+                definition_order,
+            ),
             kind: method_entries::source_fn_proto_kind(
                 hir_module,
                 &local_classes,
@@ -1433,6 +1478,8 @@ pub(super) fn emit_string_pool(
                 has_user_rest,
                 has_synth_args,
                 home: fresh_cids.contains(&cid),
+                instance_captures: false,
+                captures_only: false,
                 kind: method_entries::source_fn_proto_kind(
                     hir_module,
                     &local_classes,
@@ -1548,9 +1595,6 @@ pub(super) fn emit_string_pool(
             if records.contains_key(&cid) {
                 continue;
             }
-            // Image run: a literal-shape class is registered with its
-            // declaration, in the prepare phase (before the baseline).
-            chunker.literals = image_run && literal_classes.contains(&cid);
             chunker.roll_if_full();
             let blk = chunker.current_block();
             blk.call_void(
@@ -1563,7 +1607,6 @@ pub(super) fn emit_string_pool(
         // collection here since the pre-computed list is what we'll emit.
         let _ = named_classes;
     }
-    chunker.literals = false;
     // Mirror class names into the runtime so the V8 bridge can surface them
     // as `metatype.name`. Strings were pre-allocated above before `init_fn`
     // borrowed `llmod`. (#1021 NestJS.)
@@ -1588,7 +1631,7 @@ pub(super) fn emit_string_pool(
     for (cid, source) in &class_source_constants {
         chunker.roll_if_full();
         let blk = chunker.current_block();
-        let const_ref = source.pointer(blk);
+        let const_ref = format!("@{}", source.global);
         blk.call_void(
             register_class_source_fn,
             &[
@@ -1616,7 +1659,6 @@ pub(super) fn emit_string_pool(
         if records.get(&cid) == Some(&length) {
             continue;
         }
-        chunker.literals = image_run && literal_classes.contains(&cid);
         chunker.roll_if_full();
         chunker.current_block().call_void(
             "js_register_class_length",
@@ -1626,7 +1668,6 @@ pub(super) fn emit_string_pool(
             ],
         );
     }
-    chunker.literals = false;
 
     // Refs #486 (hono logger middleware): also register every class
     // getter in the runtime VTABLE_REGISTRY. Without this, cross-module
@@ -1663,7 +1704,7 @@ pub(super) fn emit_string_pool(
                 )
             } else {
                 let inner = format!("__get_{}", getter_fn.name);
-                crate::symbol_names::method(&module_prefix, &class_name, &inner)
+                crate::symbol_names::method(module_prefix, class_name, &inner)
             };
             getter_pairs.push((cid, prop.clone(), llvm_name, is_static, getter_fn.id));
         }
@@ -1735,9 +1776,9 @@ pub(super) fn emit_string_pool(
                 )
             } else {
                 let inner = format!("__set_{}", setter_fn.name);
-                crate::symbol_names::method(&module_prefix, &class_name, &inner)
+                crate::symbol_names::method(module_prefix, class_name, &inner)
             };
-            let spec_length = spec_function_length(&setter_fn.params) as u32;
+            let spec_length = expected_argument_count(&setter_fn.params);
             setter_pairs.push((
                 cid,
                 prop.clone(),
@@ -1948,7 +1989,8 @@ pub(super) fn emit_string_pool(
         &fresh_cids,
         module_prefix,
     );
-    let [literal_chunks, class_chunks] = chunker.finish();
+    module_roots.emit(&mut chunker);
+    let prepare_chunks = chunker.finish();
     for (body, global, byte_len) in method_metadata_names {
         llmod.note_fn_info(&body, |f| {
             f.name = Some(crate::fn_info::RetainedName {
@@ -1978,10 +2020,14 @@ pub(super) fn emit_string_pool(
             user_fn_wrapper_strict,
         },
     );
-    // A cyclic importer can call a hoisted factory before this module body.
-    // Prepare literal strings/function info/ordinary-object layouts first,
-    // once per arena. Workers can enter __init_body directly, so the body
-    // also reaches this guarded preparation without allocating a second pool.
+    // A cyclic importer can call a hoisted function before this module body,
+    // and that function may create a class instance or write a module `var`.
+    // Everything compiled code relies on without a check is therefore
+    // prepared here, before any dependency body, once per arena: literal
+    // strings, function info, the records, shapes and members of every class,
+    // and the GC roots of the module's globals. None of it evaluates user
+    // code. Workers can enter __init_body directly, so the body also reaches
+    // this guarded preparation without allocating a second pool.
     let prepare_name = format!("__perry_prepare_literals_{}", module_prefix);
     let prepared = format!("__perry_literals_ready_{}", module_prefix);
     if llmod.program_has_worker {
@@ -2002,8 +2048,20 @@ pub(super) fn emit_string_pool(
     blk.cond_br(&ready, &done_label, &prepare_label);
     let blk = prepare_fn.block_mut(1).unwrap();
     blk.call_void(&agent_strings_name, &[]);
-    for cname in &literal_chunks {
+    for cname in &prepare_chunks {
         blk.call_void(cname, &[]);
+    }
+    // 16.2.1.7.3.1 InitializeEnvironment: a function declaration is
+    // instantiated and its binding initialized before any module is
+    // evaluated. The bindings that have storage are stored here, with the
+    // value a read of the function gives (`Expr::FuncRef`).
+    let mut linked: Vec<_> = strings.link_function_bindings.iter().collect();
+    linked.sort_by_key(|(local, _)| **local);
+    for (_, (_, global, wrapper)) in linked {
+        let info = blk.fn_info_ref(wrapper);
+        let closure = blk.call(I64, "js_closure_alloc_singleton", &[(PTR, &info)]);
+        let value = crate::expr::nanbox_pointer_inline_pub(blk, &closure);
+        crate::expr::emit_root_nanbox_store_on_block(blk, &value, &format!("@{global}"));
     }
     blk.store(I8, "1", &format!("@{}", prepared));
     blk.br(&done_label);
@@ -2021,9 +2079,6 @@ pub(super) fn emit_string_pool(
     if strings.debug_locations_enabled() && super::helpers::error_frames_walked() {
         blk.call_void("js_debug_lines_install", &[]);
     }
-    for cname in &class_chunks {
-        blk.call_void(cname, &[]);
-    }
     blk.ret_void();
     if image_literals {
         image_uses::fold(llmod, strings);
@@ -2032,7 +2087,11 @@ pub(super) fn emit_string_pool(
 
 #[path = "fn_info_facts.rs"]
 mod fn_info_facts;
-use fn_info_facts::{record_fn_info_facts, FnInfoFactSources};
+use fn_info_facts::{FnInfoFactSources, record_fn_info_facts};
+
+#[path = "module_roots.rs"]
+mod module_roots;
+pub(super) use module_roots::ModuleRoots;
 
 #[cfg(test)]
 #[path = "class_name_registration_tests.rs"]
@@ -2040,4 +2099,4 @@ mod class_name_registration_tests;
 
 #[path = "method_entries.rs"]
 pub(super) mod method_entries;
-use method_entries::{emit_class_method_entry, emit_static_method_entry, StaticMethodEntry};
+use method_entries::{StaticMethodEntry, emit_class_method_entry, emit_static_method_entry};

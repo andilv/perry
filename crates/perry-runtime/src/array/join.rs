@@ -1,10 +1,11 @@
 //! `Array.prototype.join`: GC-safe construction directly in StringHeader storage.
 
+use super::join_receivers::{self, Joining};
 use super::*;
 use crate::gc::RuntimeHandle;
-use crate::string::{StringHeader, STRING_FLAG_HAS_LONE_SURROGATES, STRING_FLAG_WTF8_VALIDATED};
+use crate::string::{STRING_FLAG_HAS_LONE_SURROGATES, STRING_FLAG_WTF8_VALIDATED, StringHeader};
 use crate::value::{
-    JSValue, POINTER_MASK, SHORT_STRING_DATA_MASK, STRING_TAG, TAG_HOLE, TAG_UNDEFINED,
+    JSValue, POINTER_MASK, STRING_TAG, TAG_HOLE, TAG_UNDEFINED, short_string_parts,
 };
 use std::ptr;
 
@@ -17,7 +18,7 @@ const CAPACITY_SAMPLE_SIZE: usize = 32;
 
 #[inline(always)]
 unsafe fn array_elements_ptr(arr: *const ArrayHeader) -> *const f64 {
-    unsafe { crate::array::array_elements_ptr(arr as *const ArrayHeader) as *const f64 }
+    unsafe { crate::array::array_elements_ptr(arr) as *const f64 }
 }
 
 #[cold]
@@ -27,32 +28,13 @@ fn throw_invalid_string_length() -> ! {
     crate::exception::throw_core(crate::error::CoreError::range_error(string))
 }
 
-/// Read one exotic element while keeping the receiver current across a getter
-/// or prototype lookup that can allocate and move it.
+/// Run an allocating element conversion with the value rooted; the caller
+/// roots the receiver.
 #[cold]
 #[optimize(size)]
 #[inline(never)]
-fn exotic_element(arr: *const ArrayHeader, index: u32) -> Option<u64> {
+fn element_to_string(element_bits: u64) -> *const StringHeader {
     let scope = crate::gc::RuntimeHandleScope::new();
-    let arr_handle = scope.root_raw_const_ptr(arr);
-    let present = arr_handle.with_const_ptr(|arr| crate::array::array_spec_has_index(arr, index));
-    if !present {
-        return None;
-    }
-    Some(
-        arr_handle
-            .with_const_ptr(|arr| crate::array::array_spec_get(arr, index))
-            .to_bits(),
-    )
-}
-
-/// Run an allocating element conversion with the receiver and value rooted.
-#[cold]
-#[optimize(size)]
-#[inline(never)]
-fn element_to_string(arr: *const ArrayHeader, element_bits: u64) -> *const StringHeader {
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let _arr_handle = scope.root_raw_const_ptr(arr);
     let element_handle = scope.root_nanbox_u64(element_bits);
     crate::value::js_jsvalue_to_string(element_handle.get_nanbox_f64())
 }
@@ -78,11 +60,11 @@ unsafe fn pointer_tagged_string(element_bits: u64) -> Option<*const StringHeader
         .then_some(address as *const StringHeader)
 }
 
+/// `None` for a growing string too: `element_to_string` gives its header.
 #[inline]
 unsafe fn direct_string(element_bits: u64) -> Option<*const StringHeader> {
-    let value = JSValue::from_bits(element_bits);
-    if value.is_string() {
-        Some(value.as_string_ptr())
+    if crate::value::is_heap_string_bits(element_bits) {
+        Some(JSValue::from_bits(element_bits).as_string_ptr())
     } else {
         unsafe { pointer_tagged_string(element_bits) }
     }
@@ -131,7 +113,7 @@ unsafe fn well_formed_join_size(
     for index in 0..length as usize {
         let bits = unsafe { (*elements.add(index)).to_bits() };
         // A heap string is the common element: one tag test, one header read.
-        if bits >> 48 == STRING_TAG >> 48 {
+        if crate::value::is_heap_string_bits(bits) {
             let string = (bits & POINTER_MASK) as *const StringHeader;
             let (flags, blen, ulen) =
                 unsafe { ((*string).flags, (*string).byte_len, (*string).utf16_len) };
@@ -155,8 +137,8 @@ unsafe fn well_formed_join_size(
             // where the UTF-16 length is shorter than the byte length, so
             // the exact-size proof below would record a wrong utf16_len.
             // Send those to the canonicalizing builder path instead.
-            let len = value.short_string_len();
-            let payload = (bits & SHORT_STRING_DATA_MASK).to_le_bytes();
+            let (len, payload) = short_string_parts(bits);
+            let (len, payload) = (len as usize, payload.to_le_bytes());
             if payload[..len].iter().any(|&byte| byte >= 0x80) {
                 return None;
             }
@@ -187,6 +169,9 @@ unsafe fn well_formed_join_size(
 /// Exact-size direct writer for the hot well-formed path. After the sole
 /// destination allocation, both receiver and separator are re-read from their
 /// roots before any payload pointer is used.
+/// One copy for its callers: a copy in each is over what LLVM inlines, and it
+/// then makes the loop that writes the result a call.
+#[inline(never)]
 fn try_join_well_formed(
     arr: *const ArrayHeader,
     separator: *const StringHeader,
@@ -201,7 +186,8 @@ fn try_join_well_formed(
     }
 
     let (result, mut cursor) = crate::string::string_storage_alloc(size.byte_len as u32);
-    let mut write_result = |arr: *const ArrayHeader, separator: *const StringHeader| unsafe {
+    let mut write_result = #[inline(always)]
+    |arr: *const ArrayHeader, separator: *const StringHeader| unsafe {
         let elements = array_elements_ptr(arr);
         let (separator_data, separator_len) = if separator.is_null() {
             (b",".as_ptr(), 1usize)
@@ -232,7 +218,7 @@ fn try_join_well_formed(
             }
 
             let bits = (*elements.add(index)).to_bits();
-            if bits >> 48 == STRING_TAG >> 48 {
+            if crate::value::is_heap_string_bits(bits) {
                 let string = (bits & POINTER_MASK) as *const StringHeader;
                 let len = (*string).byte_len as usize;
                 // A piece is usually a handful of bytes: keep it out of libc.
@@ -248,9 +234,10 @@ fn try_join_well_formed(
                 continue;
             }
             let value = JSValue::from_bits(bits);
-            if value.is_short_string() {
-                let len = value.short_string_len();
-                let bytes = (bits & SHORT_STRING_DATA_MASK).to_le_bytes();
+            // The size pass admitted no growing string.
+            if crate::value::is_string_bits(bits) {
+                let (len, bytes) = short_string_parts(bits);
+                let (len, bytes) = (len as usize, bytes.to_le_bytes());
                 ptr::copy_nonoverlapping(bytes.as_ptr(), cursor, len);
                 cursor = cursor.add(len);
             } else if let Some(string) = direct_string(bits) {
@@ -514,9 +501,8 @@ impl<'scope> DirectJoinBuilder<'scope> {
     }
 
     fn append_sso(&mut self, bits: u64) {
-        let value = JSValue::from_bits(bits);
-        let len = value.short_string_len() as u32;
-        let bytes = (bits & SHORT_STRING_DATA_MASK).to_le_bytes();
+        let (len, bytes) = short_string_parts(bits);
+        let bytes = bytes.to_le_bytes();
         let payload = &bytes[..len as usize];
         // SSO length counts BYTES; JSON.parse emits non-ASCII (and WTF-8
         // lone-surrogate) SSO payloads. Derive the true UTF-16 unit count,
@@ -569,7 +555,7 @@ impl<'scope> DirectJoinBuilder<'scope> {
         unsafe { self.write_prepared_piece(bytes.as_ptr(), len, len, STRING_FLAG_WTF8_VALIDATED) };
     }
 
-    fn append_separator(&mut self, separator: RuntimeHandle<'scope>) {
+    fn append_separator(&mut self, separator: &RuntimeHandle<'_>) {
         let (byte_len, utf16_len, flags) =
             separator.with_const_ptr::<StringHeader, _>(|source| unsafe {
                 ((*source).byte_len, (*source).utf16_len, (*source).flags)
@@ -607,7 +593,7 @@ impl<'scope> DirectJoinBuilder<'scope> {
 
     fn append_array_string(
         &mut self,
-        array: RuntimeHandle<'scope>,
+        array: &RootedIterArray<'_>,
         index: usize,
         source: *const StringHeader,
     ) {
@@ -618,8 +604,8 @@ impl<'scope> DirectJoinBuilder<'scope> {
 
         // Growth may move both the array and the string in its slot. Re-read
         // the slot after reserving instead of retaining the old payload ptr.
-        array.with_const_ptr(|array| unsafe {
-            let bits = (*array_elements_ptr(array).add(index)).to_bits();
+        unsafe {
+            let bits = (*array_elements_ptr(array.arr()).add(index)).to_bits();
             let source = direct_string(bits)
                 .expect("direct join string slot changed during a GC-only window");
             debug_assert_eq!((*source).byte_len, byte_len);
@@ -629,7 +615,7 @@ impl<'scope> DirectJoinBuilder<'scope> {
                 utf16_len,
                 flags,
             )
-        });
+        }
     }
 
     fn finish(self) -> *mut StringHeader {
@@ -649,11 +635,7 @@ unsafe fn estimated_element_bytes(bits: u64) -> u32 {
     } else if value.is_short_string() {
         value.short_string_len() as u32
     } else if value.is_bool() {
-        if value.as_bool() {
-            4
-        } else {
-            5
-        }
+        if value.as_bool() { 4 } else { 5 }
     } else if value.is_null() || value.is_undefined() {
         0
     } else {
@@ -712,8 +694,10 @@ unsafe fn estimate_initial_capacity(
 }
 
 /// Generic join converts the separator before the first Get, then each
-/// element before the next Get. Even a hole must be read through a Proxy.
+/// element before the next Get. Even a hole must be read through a Proxy. A
+/// Get can run program code, so the receiver is entered before the first one.
 pub(super) fn join_array_like(
+    receiver: &RuntimeHandle<'_>,
     length: i64,
     separator: f64,
     get: impl Fn(i64) -> f64,
@@ -721,10 +705,14 @@ pub(super) fn join_array_like(
     let scope = crate::gc::RuntimeHandleScope::new();
     let separator = (separator.to_bits() != TAG_UNDEFINED)
         .then(|| scope.root_string_ptr(crate::builtins::js_template_string_coerce(separator)));
+    if length <= 0 || join_receivers::contains(receiver.get_nanbox_f64()) {
+        return crate::string::js_string_from_bytes(ptr::null(), 0);
+    }
+    let _joining = Joining::enter(receiver.get_nanbox_f64());
     let mut result = DirectJoinBuilder::new(&scope, 64);
     for index in 0..length {
         if index != 0 {
-            if let Some(separator) = separator {
+            if let Some(separator) = &separator {
                 result.append_separator(separator);
             } else {
                 result.append_static(b",");
@@ -745,36 +733,43 @@ pub(super) fn join_array_like(
     result.finish()
 }
 
+/// `live`: the elements are read by [`RootedIterArray::get`]. Set from the
+/// start for an array with accessors or an indexed prototype, and from the
+/// first conversion that can run program code, which can change the array.
 fn join_values(
     arr: *const ArrayHeader,
     separator: *const StringHeader,
     length: u32,
-    exotic: bool,
+    mut live: bool,
 ) -> *mut StringHeader {
     let scope = crate::gc::RuntimeHandleScope::new();
-    let arr_handle = scope.root_raw_const_ptr(arr);
+    let array = RootedIterArray::new(&scope, arr);
     let separator_handle = (!separator.is_null()).then(|| scope.root_string_ptr(separator));
-    let initial_capacity = unsafe { estimate_initial_capacity(arr, separator, length, exotic) };
+    let initial_capacity = unsafe { estimate_initial_capacity(arr, separator, length, live) };
     let mut result = DirectJoinBuilder::new(&scope, initial_capacity);
+    // Entered from this frame: a throw caught in an element's own toString
+    // must not take the entry off the list (`exception::frame_mark`).
+    let mut joining = if live {
+        Some(Joining::enter(array.receiver()))
+    } else {
+        None
+    };
 
     for index in 0..length as usize {
         if index > 0 {
-            if let Some(separator) = separator_handle {
+            if let Some(separator) = &separator_handle {
                 result.append_separator(separator);
             } else {
                 result.append_static(b",");
             }
         }
 
-        let element_bits = if exotic {
-            let bits = arr_handle
-                .with_const_ptr(|arr| exotic_element(arr, index as u32))
-                .unwrap_or(TAG_UNDEFINED);
+        let element_bits = if live {
+            let bits = unsafe { array.get(index as u32) }.to_bits();
             result.refresh_after_gc();
             bits
         } else {
-            arr_handle
-                .with_const_ptr(|arr| unsafe { (*array_elements_ptr(arr).add(index)).to_bits() })
+            unsafe { (*array_elements_ptr(array.arr()).add(index)).to_bits() }
         };
         if element_bits == TAG_HOLE {
             continue;
@@ -787,10 +782,10 @@ fn join_values(
         if value.is_short_string() {
             result.append_sso(element_bits);
         } else if let Some(string) = unsafe { direct_string(element_bits) } {
-            if exotic {
+            if live {
                 result.append_rooted_string(string);
             } else {
-                result.append_array_string(arr_handle, index, string);
+                result.append_array_string(&array, index, string);
             }
         } else if value.is_bool() {
             result.append_static(if value.as_bool() { b"true" } else { b"false" });
@@ -798,7 +793,11 @@ fn join_values(
             result.append_number(value.as_number());
         } else {
             crate::builtins::reject_symbol_to_string(f64::from_bits(element_bits));
-            let string = arr_handle.with_const_ptr(|arr| element_to_string(arr, element_bits));
+            if joining.is_none() {
+                joining = Some(Joining::enter(array.receiver()));
+                live = true;
+            }
+            let string = element_to_string(element_bits);
             result.refresh_after_gc();
             if crate::string::is_valid_string_ptr(string) {
                 result.append_rooted_string(string);
@@ -846,14 +845,12 @@ fn join_array(arr: *const ArrayHeader, separator: *const StringHeader) -> *mut S
         return crate::string::js_string_from_bytes(ptr::null(), 0);
     }
     let length = unsafe { (*arr).length };
-    if length == 0 {
+    if length == 0 || join_receivers::contains(crate::value::js_nanbox_pointer(arr as i64)) {
         return crate::string::js_string_from_bytes(ptr::null(), 0);
     }
     let exotic = crate::array::array_iteration_is_exotic(arr);
-    if !exotic {
-        if let Some(result) = try_join_well_formed(arr, separator, length) {
-            return result;
-        }
+    if !exotic && let Some(result) = try_join_well_formed(arr, separator, length) {
+        return result;
     }
     join_values(arr, separator, length, exotic)
 }
@@ -866,9 +863,16 @@ pub extern "C" fn js_array_join_value(
     if let Some(joined) = join_view(arr, separator_value) {
         return joined;
     }
-    // Separator ToString can run user code and collect.
+    // Separator ToString can run user code and collect. The length is read
+    // before it, each element after it.
     let scope = crate::gc::RuntimeHandleScope::new();
     let arr_handle = scope.root_raw_const_ptr(arr);
+    let length_before = JSValue::from_bits(separator_value.to_bits())
+        .is_pointer()
+        .then(|| normalize_array_receiver(arr))
+        .filter(|arr| !arr.is_null())
+        // SAFETY: a normalized receiver is a live array head.
+        .map(|arr| unsafe { (*arr).length });
     let separator = if separator_value.to_bits() == TAG_UNDEFINED {
         ptr::null()
     } else {
@@ -877,7 +881,16 @@ pub extern "C" fn js_array_join_value(
         }
         crate::value::js_jsvalue_to_string(separator_value) as *const StringHeader
     };
-    arr_handle.with_const_ptr(|arr| join_array(arr, separator))
+    match length_before {
+        Some(0) => crate::string::js_string_from_bytes(ptr::null(), 0),
+        Some(length) => arr_handle.with_const_ptr(|arr| {
+            if join_receivers::contains(crate::value::js_nanbox_pointer(arr as i64)) {
+                return crate::string::js_string_from_bytes(ptr::null(), 0);
+            }
+            join_values(arr, separator, length, true)
+        }),
+        None => arr_handle.with_const_ptr(|arr| join_array(arr, separator)),
+    }
 }
 
 // Codegen lowers `arr.join(sep)` to this symbol. Keep it alive through the

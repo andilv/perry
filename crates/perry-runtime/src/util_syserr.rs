@@ -12,11 +12,11 @@
 //!     message;
 //!   * libuv-internal codes (`EAI_*`, `UNKNOWN`, `EOF`, …) have no system
 //!     errno, so they use libuv's fixed negative key.
-//! Both message-set and the entry list were taken verbatim from Node's
-//! `util.getSystemErrorMap()`.
+//!     Both message-set and the entry list were taken verbatim from Node's
+//!     `util.getSystemErrorMap()`.
 
-use crate::value::boxed_text::create_string_f64;
 use crate::value::JSValue;
+use crate::value::boxed_text::create_string_f64;
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
@@ -197,6 +197,7 @@ const UV_WINDOWS_ERRNOS: &[(i32, &str, &str)] = &[
     (-4067, "ELOOP", "too many symbolic links encountered"),
     (-4066, "EMFILE", "too many open files"),
     (-4064, "ENAMETOOLONG", "name too long"),
+    (-4060, "ENOBUFS", "no buffer space available"),
     (-4058, "ENOENT", "no such file or directory"),
     (-4057, "ENOMEM", "not enough memory"),
     (-4055, "ENOSPC", "no space left on device"),
@@ -346,11 +347,10 @@ fn uv_internal() -> &'static [(i32, &'static str, &'static str)] {
 }
 
 fn throw_invalid_err_type(value: f64) -> ! {
-    let message = format!(
-        "The \"err\" argument must be of type number. Received {}",
-        crate::fs::validate::describe_received(value)
-    );
-    crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE")
+    crate::fs::validate::throw_received_type_error(
+        "The \"err\" argument must be of type number. Received ",
+        value,
+    )
 }
 
 fn throw_err_out_of_range(n: f64) -> ! {
@@ -579,8 +579,8 @@ mod tests {
         assert_eq!(win32_error_to_uv(2), Some((-4058, "ENOENT"))); // ERROR_FILE_NOT_FOUND
         assert_eq!(win32_error_to_uv(3), Some((-4058, "ENOENT"))); // ERROR_PATH_NOT_FOUND
         assert_eq!(win32_error_to_uv(123), Some((-4058, "ENOENT"))); // ERROR_INVALID_NAME
-                                                                     // libuv maps a denied Win32 access to EPERM and ERROR_DIRECTORY to
-                                                                     // ENOENT — neither is the errno name a unix reader would guess.
+        // libuv maps a denied Win32 access to EPERM and ERROR_DIRECTORY to
+        // ENOENT — neither is the errno name a unix reader would guess.
         assert_eq!(win32_error_to_uv(5), Some((-4048, "EPERM"))); // ERROR_ACCESS_DENIED
         assert_eq!(win32_error_to_uv(267), Some((-4058, "ENOENT"))); // ERROR_DIRECTORY
         assert_eq!(win32_error_to_uv(183), Some((-4075, "EEXIST"))); // ERROR_ALREADY_EXISTS
@@ -591,8 +591,8 @@ mod tests {
         assert_eq!(win32_error_to_uv(17), Some((-4037, "EXDEV"))); // ERROR_NOT_SAME_DEVICE
         assert_eq!(win32_error_to_uv(1), Some((-4068, "EISDIR"))); // ERROR_INVALID_FUNCTION
         assert_eq!(win32_error_to_uv(112), Some((-4055, "ENOSPC"))); // ERROR_DISK_FULL
-                                                                     // A socket/network arm, or anything libuv does not map, declines so the
-                                                                     // caller keeps its `ErrorKind` fallback.
+        // A socket/network arm, or anything libuv does not map, declines so the
+        // caller keeps its `ErrorKind` fallback.
         assert_eq!(win32_error_to_uv(10061), None); // WSAECONNREFUSED
         assert_eq!(win32_error_to_uv(0), None);
     }

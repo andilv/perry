@@ -32,7 +32,7 @@
 //! generic fallback called the guard-ridden public body, discarding a receiver
 //! proof the enclosing block had already established.
 
-use crate::{compile_module, AppMetadata, CompileOptions};
+use crate::{AppMetadata, CompileOptions, compile_module};
 use perry_hir::types::Type;
 use perry_hir::{BinaryOp, Class, ClassField, Expr, Function, Module, ModuleInitKind, Param, Stmt};
 
@@ -71,7 +71,7 @@ fn ir_opts(is_entry: bool) -> CompileOptions {
         constructor_param_counts: Default::default(),
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
-        imported_enums: Vec::new(),
+        imported_enums: Default::default(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -86,7 +86,7 @@ fn ir_opts(is_entry: bool) -> CompileOptions {
         program_has_worker: false,
         program_has_thread_agents: false,
         needs_stdlib: false,
-        program_is_synchronous: false,
+        program_is_synchronous: true,
         needs_ui: false,
         needs_geisterhand: false,
         geisterhand_port: 7676,
@@ -103,14 +103,15 @@ fn ir_opts(is_entry: bool) -> CompileOptions {
         dynamic_import_path_to_prefix: std::collections::HashMap::new(),
         deferred_module_prefixes: Default::default(),
         module_init_deps: Vec::new(),
-        module_deferred_init_deps: Vec::new(),
+        module_requests: Vec::new(),
         module_deferred_readiness: Vec::new(),
         program_has_tla: false,
         program_may_register_loader_hooks: false,
-        performance_now_is_clock: false,
-        process_stdio_unlinked: false,
+        performance_now_is_clock: false.into(),
+        process_stdio_unlinked: false.into(),
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
+        is_import_call_target: false,
         namespace_adopts_cjs_exports: false,
         debug_locations: false,
         module_source: None,
@@ -155,6 +156,7 @@ fn param(id: u32, name: &str, ty: Type) -> Param {
         default: None,
         decorators: Vec::new(),
         is_rest: false,
+        optional: false,
         arguments_object: None,
     }
 }
@@ -344,7 +346,7 @@ fn counter_class() -> Class {
 }
 
 /// `class Point { x; y; constructor(x, y); norm2(): number }` — the shape of
-/// `benchmarks/repsel_census/fixtures/fixture_ptr_shape.ts`, whose whole purpose
+/// `benchmarks/gates/repsel_census/fixtures/fixture_ptr_shape.ts`, whose whole purpose
 /// is to satisfy every rule in `collectors/ptr_shape.rs` so a local can actually
 /// be shape-proven. `norm2` returns `number` and reads only declared fields, so
 /// the typed-receiver clone is eligible and its arm runs first — the same
@@ -843,10 +845,7 @@ fn guarded_boolean_method_truthiness_is_native_only_on_the_proven_arm() {
         .find(|(label, _)| label.starts_with("method_direct.merge"))
         .unwrap_or_else(|| panic!("no guarded method merge in:\n{probe}"));
     assert!(
-        merge
-            .1
-            .iter()
-            .any(|line| line.contains(" = phi double ")),
+        merge.1.iter().any(|line| line.contains(" = phi double ")),
         "truthiness publication replaced the override's actual JS value instead of merging it in parallel:\n{probe}"
     );
 }
@@ -1427,7 +1426,7 @@ fn proven_this_clone_binds_its_receiver_slot() {
 
 /// `class Row { id; weight; score }` with the two methods the tower ratchets
 /// need: `rescore` (four declared-field sites — the shape of
-/// `benchmarks/app-patterns/kernels/batch.ts`'s hot method) and `tag` (exactly
+/// `benchmarks/apps/batch.ts`'s hot method) and `tag` (exactly
 /// ONE, which is the profitability model's break-even and must be refused).
 fn row_class() -> Class {
     let rescore = func(
@@ -1765,7 +1764,7 @@ fn tower_route_is_guarded_by_the_class_shape_id() {
 
 #[test]
 fn tower_receiver_word_is_a_native_scalar() {
-    let _native = crate::codegen::helpers::NativeRootsPin::native();
+    let _native = crate::codegen::helpers::NativeRootsPin::scan();
     let ir = emit_static(&tower_site_module(), false);
     // The tower selects by the receiver's class id against the prototype
     // constants: the header word (class_id | ShapeId) is an i64 scalar.
@@ -1850,7 +1849,7 @@ fn tower_route_refused_when_clone_deletes_one_field_site() {
 // the binary cached — it would pass by skipping itself far more often than it
 // checked anything, which is precisely the vacuous gate this file exists to
 // avoid. The knob direction is exercised out-of-process instead, by the census
-// (`benchmarks/repsel_census/README.md`), which re-runs the whole corpus under
+// (`benchmarks/gates/repsel_census/README.md`), which re-runs the whole corpus under
 // the knob on every CI job and asserts `ptr-shape-consumed` drops to zero.
 
 /// The guarded direct-call site's dynamic fallback: the plain dispatch, or the
@@ -1929,22 +1928,28 @@ fn class_array_dispatch_consumes_own_subclass_shape_without_a_second_tower() {
         .into_iter()
         .find(|(label, _)| label.starts_with("method_direct.sub0."))
         .expect("the subclass arm must be live");
-    assert!(subclass
-        .1
-        .iter()
-        .any(|line| line.contains("__Derived__bump$pshape(")));
-    assert!(!subclass
-        .1
-        .iter()
-        .any(|line| line.contains("__Derived__bump(")));
+    assert!(
+        subclass
+            .1
+            .iter()
+            .any(|line| line.contains("__Derived__bump$pshape("))
+    );
+    assert!(
+        !subclass
+            .1
+            .iter()
+            .any(|line| line.contains("__Derived__bump("))
+    );
     let inherited = blocks(&caller)
         .into_iter()
         .find(|(label, _)| label.starts_with("method_direct.sub1."))
         .expect("the inherited arm must be live");
-    assert!(inherited
-        .1
-        .iter()
-        .any(|line| line.contains("__Counter__bump(")));
+    assert!(
+        inherited
+            .1
+            .iter()
+            .any(|line| line.contains("__Counter__bump("))
+    );
     assert!(!inherited.1.iter().any(|line| line.contains("$pshape(")));
     assert!(caller.contains("@js_native_call_method_by_id("));
     assert!(!caller.contains("@js_native_call_method_by_id_learn("));
@@ -1975,7 +1980,9 @@ fn class_dispatch_compares_the_authoritative_packed_word() {
         2
     );
     assert!(
-        read.1.iter().any(|l| l.contains("and i32") && l.ends_with("3145728")),
+        read.1
+            .iter()
+            .any(|l| l.contains("and i32") && l.ends_with("3145728")),
         "the class tower must reject linked/null ShapeId kinds before exposing the packed word\n{:?}",
         read.1
     );
@@ -1991,10 +1998,12 @@ fn class_dispatch_compares_the_authoritative_packed_word() {
         .into_iter()
         .find(|(label, _)| label.starts_with("method_probe.merge"))
         .unwrap();
-    assert!(merge
-        .1
-        .iter()
-        .any(|l| l.contains("phi i1") && l.matches("[ 0,").count() == 2));
+    assert!(
+        merge
+            .1
+            .iter()
+            .any(|l| l.contains("phi i1") && l.matches("[ 0,").count() == 2)
+    );
     assert!(merge.1.iter().any(|l| l.contains("br i1")
         && l.contains("label %pconst.admitted")
         && l.contains("label %pconst.selected")));
@@ -2105,10 +2114,12 @@ fn class_array_subclass_callback_keeps_its_public_body() {
         .into_iter()
         .find(|(label, _)| label.starts_with("method_direct.sub0."))
         .expect("the existing guard must remain");
-    assert!(subclass
-        .1
-        .iter()
-        .any(|line| line.contains("__Derived__bump(")));
+    assert!(
+        subclass
+            .1
+            .iter()
+            .any(|line| line.contains("__Derived__bump("))
+    );
     assert!(!subclass.1.iter().any(|line| line.contains("$pshape(")));
 }
 

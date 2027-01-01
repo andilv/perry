@@ -40,27 +40,29 @@ fn l4_release_then_unrooted_sweep_finalizes_without_another_drop() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _reset = Reset::new();
     let _no_stack = ConservativeScanDisabledGuard::new();
-    let scope = RuntimeHandleScope::new();
-    let value = scope.root_nanbox_f64(owner());
-    let link = np::owner_link(value.get_nanbox_f64(), &FAMILY).unwrap();
-    unsafe {
-        np::payload_mut::<Probe>(value.get_nanbox_f64(), &FAMILY)
-            .unwrap()
-            .link = Some(link)
+    let before = {
+        let scope = RuntimeHandleScope::new();
+        let value = scope.root_nanbox_f64(owner());
+        let link = np::owner_link(value.get_nanbox_f64(), &FAMILY).unwrap();
+        unsafe {
+            np::payload_mut::<Probe>(value.get_nanbox_f64(), &FAMILY)
+                .unwrap()
+                .link = Some(link)
+        };
+        let before = finalized();
+        assert_eq!(
+            np::close(value.get_nanbox_f64(), &FAMILY),
+            CloseOutcome::Closed
+        );
+        assert_eq!(
+            np::lifecycle(value.get_nanbox_f64(), &FAMILY),
+            Ok(Lifecycle::Closed)
+        );
+        assert_eq!(finalized(), before, "release must not finalize");
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+        assert_eq!(unsafe { (*cell(link)).refs }, 0);
+        before
     };
-    let before = finalized();
-    assert_eq!(
-        np::close(value.get_nanbox_f64(), &FAMILY),
-        CloseOutcome::Closed
-    );
-    assert_eq!(
-        np::lifecycle(value.get_nanbox_f64(), &FAMILY),
-        Ok(Lifecycle::Closed)
-    );
-    assert_eq!(finalized(), before, "release must not finalize");
-    assert_eq!(DROPS.load(Ordering::SeqCst), 1);
-    assert_eq!(unsafe { (*cell(link)).refs }, 0);
-    drop(scope);
     full();
     assert_eq!(finalized(), before + 1, "an unrooted closed cycle must die");
     assert_eq!(DROPS.load(Ordering::SeqCst), 1);
@@ -89,6 +91,10 @@ fn l5_teardown_finalized_cell_cannot_attach() {
 // must never install this under Probe's retained drop thunk.
 const PROBE_WORDS: usize = std::mem::size_of::<Probe>() / std::mem::size_of::<usize>();
 struct OtherProbe([usize; PROBE_WORDS]);
+/// Plain words.
+impl crate::native_payload::Payload for OtherProbe {
+    const RELEASE: crate::native_payload::ReleaseKind = crate::native_payload::ReleaseKind::Leaf;
+}
 impl Drop for OtherProbe {
     fn drop(&mut self) {
         CALLS.fetch_add(self.0[0], Ordering::SeqCst);
@@ -198,9 +204,11 @@ fn reopen_preserves_object_cell_properties_and_serial_identity() {
         1,
         "rejected payload uses its own destructor"
     );
-    let trace = collect_minor_trace(GcTriggerKind::MallocCount);
-    assert!(trace.copying_nursery.eligible);
-    assert_ne!(before, value.get_nanbox_f64().to_bits());
+    collect_minor_trace(GcTriggerKind::MallocCount);
+    assert!(crate::gc::kept_in_place(
+        value.get_nanbox_f64().to_bits(),
+        before
+    ));
     assert_eq!(
         unsafe { np::link_event_owner(link) }.map(f64::to_bits),
         Some(value.get_nanbox_f64().to_bits())
@@ -236,48 +244,53 @@ fn terminal_item_keeps_closed_owner_through_moves_and_reads_late_listener() {
     let _reset = Reset::new();
     let _no_stack = ConservativeScanDisabledGuard::new();
     let _trigger = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let scope = RuntimeHandleScope::new();
-    let value = scope.root_nanbox_f64(owner());
-    let link = np::owner_link(value.get_nanbox_f64(), &FAMILY).unwrap();
-    unsafe { np::link_ref(link) }; // queue owns exactly one ref
-    assert_eq!(
-        np::close(value.get_nanbox_f64(), &FAMILY),
-        CloseOutcome::Closed
-    );
-    assert_eq!(unsafe { np::link_owner(link) }, None);
-    np::set_callback(
-        value.get_nanbox_f64(),
-        &FAMILY,
-        0,
-        closure(crate::fn_info!(returns, 0)),
-    );
-    let before = value.get_nanbox_f64().to_bits();
-    drop(scope);
-    let trace = collect_minor_trace(GcTriggerKind::MallocCount);
-    assert!(trace.copying_nursery.eligible);
-    let moved = unsafe { np::link_event_owner(link) }.unwrap();
-    assert_ne!(before, moved.to_bits(), "closed owner must be rewritten");
-    full();
-    let scope = RuntimeHandleScope::new();
-    let value = scope.root_nanbox_f64(unsafe { np::link_event_owner(link) }.unwrap());
-    let callbacks = np::callbacks(value.get_nanbox_f64(), &FAMILY);
-    let cb = crate::array::js_array_get_f64(
-        (callbacks.to_bits() & POINTER_MASK) as *const crate::array::ArrayHeader,
-        0,
-    );
-    // A pump runs JS directly, outside C frames; call_from_native is OPEN-only.
-    let out = unsafe {
-        crate::closure::native_call_value_this(
-            cb,
-            crate::closure::JsThis::from_f64(value.get_nanbox_f64()),
-            std::ptr::null(),
+    let (link, before) = {
+        let scope = RuntimeHandleScope::new();
+        let value = scope.root_nanbox_f64(owner());
+        let link = np::owner_link(value.get_nanbox_f64(), &FAMILY).unwrap();
+        unsafe { np::link_ref(link) }; // queue owns exactly one ref
+        assert_eq!(
+            np::close(value.get_nanbox_f64(), &FAMILY),
+            CloseOutcome::Closed
+        );
+        assert_eq!(unsafe { np::link_owner(link) }, None);
+        np::set_callback(
+            value.get_nanbox_f64(),
+            &FAMILY,
             0,
-        )
+            closure(crate::fn_info!(returns, 0)),
+        );
+        let before = value.get_nanbox_f64().to_bits();
+        (link, before)
     };
-    assert_eq!(out, 19.0);
-    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
-    unsafe { np::link_unref(link) };
-    drop(scope);
+    collect_minor_trace(GcTriggerKind::MallocCount);
+    let moved = unsafe { np::link_event_owner(link) }.unwrap();
+    assert!(
+        crate::gc::kept_in_place(moved.to_bits(), before),
+        "the pending item must keep its closed owner"
+    );
+    full();
+    {
+        let scope = RuntimeHandleScope::new();
+        let value = scope.root_nanbox_f64(unsafe { np::link_event_owner(link) }.unwrap());
+        let callbacks = np::callbacks(value.get_nanbox_f64(), &FAMILY);
+        let cb = crate::array::js_array_get_f64(
+            (callbacks.to_bits() & POINTER_MASK) as *const crate::array::ArrayHeader,
+            0,
+        );
+        // A pump runs JS directly, outside C frames; call_from_native is OPEN-only.
+        let out = unsafe {
+            crate::closure::native_call_value_this(
+                cb,
+                crate::closure::JsThis::from_f64(value.get_nanbox_f64()),
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert_eq!(out, 19.0);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        unsafe { np::link_unref(link) };
+    }
     let before = finalized();
     full();
     assert_eq!(finalized(), before + 1);
@@ -312,7 +325,8 @@ fn l8_worker_discards_queued_items_before_finalization_without_dispatch() {
             queue.clear();
         }
         assert_eq!(CALLS.load(Ordering::SeqCst), 0);
-        // TLS heap teardown finalizes even though the queue's ref pin remains.
+        // The thread's end point finalizes even though the queue's ref pin remains.
+        crate::native_handle::release_thread_handles();
         dispatches
     })
     .join()
@@ -346,7 +360,7 @@ fn l9_callback_throw_wins_over_deferred_close() {
         unsafe {
             np::call_from_native(value.get_nanbox_f64(), cb, value.get_nanbox_f64(), &[47.0])
         },
-        Err(())
+        Err(crate::native_payload::CallRefused)
     );
     assert_eq!(guard.finish(), Err(CallEnd::Threw(47.0)));
     assert_eq!(
@@ -385,8 +399,7 @@ fn two_hundred_thousand_released_cells_have_flat_rss_and_exact_counts() {
         // Exercise the production generational path as well as full sweep.
         // Full-only collections protect the recent nursery block window,
         // so untouched bump pages can inflate RSS without retaining a cell.
-        let trace = collect_minor_trace(GcTriggerKind::MallocCount);
-        assert!(trace.copying_nursery.eligible);
+        collect_minor_trace(GcTriggerKind::MallocCount);
         full();
         assert_eq!(finalized() - before, (batch + 1) * 10_000);
         assert_eq!(DROPS.load(Ordering::SeqCst), (batch + 1) * 10_000);
@@ -401,7 +414,12 @@ fn two_hundred_thousand_released_cells_have_flat_rss_and_exact_counts() {
     if rss.len() == 20 {
         let warm = *rss[4..].iter().min().unwrap();
         let peak = *rss[4..].iter().max().unwrap();
-        eprintln!("lifecycle churn: created=200000 finalized={} drops={} warm_rss={warm} peak_rss={peak} delta={}", finalized() - before, DROPS.load(Ordering::SeqCst), peak - warm);
+        eprintln!(
+            "lifecycle churn: created=200000 finalized={} drops={} warm_rss={warm} peak_rss={peak} delta={}",
+            finalized() - before,
+            DROPS.load(Ordering::SeqCst),
+            peak - warm
+        );
         assert!(
             peak - warm < 4 * 1024 * 1024,
             "RSS must stay within 4 MiB after warmup"

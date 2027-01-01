@@ -41,8 +41,8 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 
 use turnloop::{Completions, Config, Loop, Notifier, OpResult, Timeout, Token};
@@ -56,8 +56,8 @@ mod tests;
 
 pub use async_lock::{Mutex, MutexGuard};
 pub use process::{Command, ExitStatus, Output, OutputFuture, StatusFuture};
-pub use signal::{shutdown_signal, ShutdownSignal, ShutdownSignalFuture};
-pub use time::{sleep, timeout, Elapsed, Sleep, Timeout as TimeoutFuture};
+pub use signal::{ShutdownSignal, ShutdownSignalFuture, shutdown_signal};
+pub use time::{Elapsed, Sleep, Timeout as TimeoutFuture, sleep, timeout};
 
 /// Close token for handles whose `Closed` completion nobody waits for. Slot
 /// tokens start at 1, so completions carrying it are dropped by dispatch.
@@ -234,12 +234,11 @@ pub(crate) fn try_with_reactor(id: u64, f: impl FnOnce(&mut Reactor)) {
         let Ok(current) = current.try_borrow() else {
             return;
         };
-        if let Some(reactor) = current.as_ref() {
-            if let Ok(mut reactor) = reactor.try_borrow_mut() {
-                if reactor.id == id {
-                    f(&mut reactor);
-                }
-            }
+        if let Some(reactor) = current.as_ref()
+            && let Ok(mut reactor) = reactor.try_borrow_mut()
+            && reactor.id == id
+        {
+            f(&mut reactor);
         }
     });
 }
@@ -303,10 +302,10 @@ pub fn try_block_on<F: Future>(future: F) -> io::Result<F::Output> {
     let mut future = std::pin::pin!(future);
     let mut completions = Completions::with_capacity(64);
     loop {
-        if flag.woken.swap(false, Ordering::AcqRel) {
-            if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-                return Ok(output);
-            }
+        if flag.woken.swap(false, Ordering::AcqRel)
+            && let Poll::Ready(output) = future.as_mut().poll(&mut cx)
+        {
+            return Ok(output);
         }
         let timeout = if flag.woken.load(Ordering::Acquire) {
             Timeout::Now

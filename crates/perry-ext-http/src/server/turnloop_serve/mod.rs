@@ -59,12 +59,12 @@ mod tests;
 use perry_ffi::agent_post::{self, AgentJob};
 
 pub(crate) use conn::{
-    adopt_alpn_http1, begin_exchange, begin_stream, body_is_chunked, callback_threw,
-    commit_sized_head, committed_length, destroy_connection, discard_after_throw,
-    finish_body_notified, flush_bodies, flush_body_of, has_listener, is_busy, note_aborted_handle,
-    resume_body, send_body, send_committed, send_interim, send_response_notified,
+    BODY_THREW, HEAD_THREW, adopt_alpn_http1, begin_exchange, begin_stream, body_is_chunked,
+    callback_threw, commit_sized_head, committed_length, connection_wish, destroy_connection,
+    discard_after_throw, finish_body_notified, finish_response_then_close, flush_bodies,
+    flush_body_of, has_listener, inactivity, is_busy, note_aborted_handle, omits_body, past_limit,
+    resume_body, send_body_notified, send_committed, send_interim, send_response_notified,
     settle_deferred_eofs, take_aborted, take_pending, unsent_head_len, with_connections,
-    BODY_THREW, HEAD_THREW,
 };
 
 /// This crate's slot in the runtime's completion-sink registry.
@@ -229,8 +229,8 @@ fn post_with<J>(
 /// peer of a worker that stopped accepting sees.
 ///
 /// Unix-only because its one caller is: cluster descriptor passing
-/// (`cluster_bind::recv_fd`, SCM_RIGHTS) does not exist on Windows, where
-/// Node's default scheduling policy is SCHED_NONE.
+/// (`cluster_bind::recv_fd`, SCM_RIGHTS) does not exist on Windows, where the
+/// worker's listener joins the primary's (`perry-ext-net`'s `listen_tcp`).
 #[cfg(unix)]
 pub(crate) fn adopt_connection(server_handle: i64, socket: tl::AdoptedSocket) {
     let _posted = post_to_owner(Box::new(move || {
@@ -285,12 +285,21 @@ fn server_closure(info: &'static perry_ffi::JsFunctionInfo, server_handle: i64) 
     let callback = perry_ffi::alloc_closure(info, 1);
     unsafe {
         perry_ffi::set_closure_capture_f64(
-            callback as *mut RawClosureHeader,
+            callback,
             0,
             f64::from_bits(JsValue::from_handle(server_handle as u64).bits()),
         );
     }
     f64::from_bits(JsValue::from_object_ptr(callback as *mut u8).bits())
+}
+
+/// How a server listens, and what its connections start with.
+pub(crate) struct ListenOptions {
+    pub(crate) backlog: u32,
+    pub(crate) tls: Option<std::sync::Arc<perry_ext_net::ServerTls>>,
+    pub(crate) bind: tl::BindOptions,
+    pub(crate) no_delay: bool,
+    pub(crate) idle_close_ms: u64,
 }
 
 /// Bind and start accepting. Returns the listener id and the bound port.
@@ -302,16 +311,20 @@ pub(crate) fn listen(
     server_handle: i64,
     host: &str,
     port: u16,
-    backlog: u32,
-    tls: Option<std::sync::Arc<rustls::ServerConfig>>,
-    reuse_port: bool,
-    no_delay: bool,
-    idle_close_ms: u64,
+    options: ListenOptions,
 ) -> Result<(f64, u16, String), tl::NetError> {
+    let ListenOptions {
+        backlog,
+        tls,
+        bind,
+        no_delay,
+        idle_close_ms,
+    } = options;
     let scope = TransientRootScope::enter();
-    let existing =
-        crate::server::server::with_base_server(server_handle, |server| server.transport_listener)
-            .ok_or_else(|| tl::error_from_os(None, "listen"))?;
+    let existing = crate::server::http_server::with_base_server(server_handle, |server| {
+        server.transport_listener
+    })
+    .ok_or_else(|| tl::error_from_os(None, "listen"))?;
     let listener = scope.root_nanbox(if net::server_link(existing).is_ok() {
         existing
     } else {
@@ -324,21 +337,13 @@ pub(crate) fn listen(
         )
     });
     // Publish the existing logical server's traced edge before init hooks.
-    crate::server::server::with_base_server_mut(server_handle, |server| {
+    crate::server::http_server::with_base_server_mut(server_handle, |server| {
         server.transport_listener = listener.get();
     })
     .ok_or_else(|| tl::error_from_os(None, "listen"))?;
     let state = scope.root_nanbox(net::server_state(listener.get()));
     net::own_set(state.get(), "httpIdleCloseMs", idle_close_ms as f64);
-    let bound = net::listen_tcp(
-        listener.get(),
-        host,
-        port,
-        backlog,
-        reuse_port,
-        no_delay,
-        tls,
-    )?;
+    let bound = net::listen_tcp(listener.get(), host, port, backlog, bind, no_delay, tls)?;
     Ok((listener.get(), bound.port, bound.address))
 }
 
@@ -347,9 +352,9 @@ unsafe extern "C" fn drained(closure: *const RawClosureHeader, _: JsThis) -> f64
     unsafe {
         let server_handle =
             (perry_ffi::closure_capture_f64(closure, 0).to_bits() & 0xFFFF_FFFF_FFFF) as i64;
-        let _ = crate::server::server::with_base_server_mut(
+        let _ = crate::server::http_server::with_base_server_mut(
             server_handle,
-            crate::server::server::queue_deferred_close_emit,
+            crate::server::http_server::queue_deferred_close_emit,
         );
         f64::from_bits(JsValue::UNDEFINED.bits())
     }
@@ -370,9 +375,21 @@ pub(crate) fn close_listener(listener: f64, server_handle: i64) {
 
 /// The application's existing traced ownership edge, never a lookup table.
 pub(crate) fn listener_for_server(server_handle: i64) -> Option<f64> {
-    if crate::server::server::object::state(server_handle).is_some() {
-        return Some(crate::server::server::object::value(server_handle));
+    if crate::server::http_server::object::state(server_handle).is_some() {
+        return Some(crate::server::http_server::object::value(server_handle));
     }
-    crate::server::server::with_base_server(server_handle, |server| server.transport_listener)
+    crate::server::http_server::with_base_server(server_handle, |server| server.transport_listener)
         .filter(|owner| net::server_link(*owner).is_ok())
+}
+
+/// node writes the length it adds itself after the connection fields.
+fn length_last(headers: &mut Vec<(String, String)>, added: bool) {
+    if added
+        && let Some(at) = headers
+            .iter()
+            .rposition(|(name, _)| name == "Content-Length")
+    {
+        let length = headers.remove(at);
+        headers.push(length);
+    }
 }

@@ -1,14 +1,17 @@
 use super::*;
 
 pub(in crate::derive) fn template_facts(
-    m: &mut Model,
+    writes: &crate::owner_writes::OwnerWrites<'_>,
     tm: TmplId,
     global: &Option<String>,
     objproto_hard: &Option<String>,
+    star: Atom,
 ) -> TemplateFacts {
-    // The template's own token and every birth-site token: one layout.
-    m.tok(TokKind::Obj(tm, NO_CTX));
+    let m = writes.model();
+    // The template's own token (`derive` made it) and every birth-site
+    // token: one layout.
     let ts = m.tmpl_toks(tm);
+    m.charge_derive(1 + ts.len());
     let tpl = m.tmpls[tm as usize].clone();
     // Only code that may write a token beyond a builtin contract changes
     // its layout; a contract writes only what it states (Phase B).
@@ -59,7 +62,6 @@ pub(in crate::derive) fn template_facts(
     // (`Template::chain_miss`), or through keys made by [[Set]] (a
     // constructor's `this.k =`). A literal's birth keys are defined
     // (CreateDataProperty): no prototype accessor runs for them.
-    let star = m.atom(crate::STAR_KEY);
     let set_born = match &tpl.kind {
         TmplKind::Lit { .. }
         | TmplKind::Class {
@@ -104,11 +106,11 @@ pub(in crate::derive) fn template_facts(
                 )
             });
         }
-        if p != m.tok_index[&TokKind::ObjectProto] {
-            if let Some(r) = m.writer_escape_why(p) {
-                chain_problem
-                    .get_or_insert_with(|| format!("prototype {} escapes: {r}", m.tok_name(p)));
-            }
+        if p != m.tok_index[&TokKind::ObjectProto]
+            && let Some(r) = m.writer_escape_why(p)
+        {
+            chain_problem
+                .get_or_insert_with(|| format!("prototype {} escapes: {r}", m.tok_name(p)));
         }
         if let Some(ks) = m.accessor_keys.get(&p) {
             let unreached = Some(p) == objproto_tok && !chain_miss;
@@ -147,6 +149,20 @@ pub(in crate::derive) fn template_facts(
     if chain_problem.is_none() {
         chain_problem = rule_m_problem(m, tm, &ts);
     }
+    // R-RECV-CHAIN (door 3): an accessor the solved prototypes hold under a
+    // key a constructor of the chain creates, or a method name it reads,
+    // while `this` counts as unobserved (`Model::birth_step_hit`): the
+    // instance is observed there, so no key the construction stores is
+    // present from birth on; each keeps its slot as a reservation.
+    let birth_step = m.birth_step_hit(tm);
+    if let Some(a) = birth_step {
+        chain_problem.get_or_insert_with(|| {
+            format!(
+                "an accessor under {} at a construction step",
+                m.atoms[a as usize]
+            )
+        });
+    }
     let prefix_stable = escape.is_none() && hard.is_none() && chain_problem.is_none();
     // A named store the solve counted as a key add while the class had only
     // its own birth keys is no add when the settled layout (the parent unit's
@@ -180,11 +196,18 @@ pub(in crate::derive) fn template_facts(
     let late: Vec<Atom> = if prefix_stable { late_cand } else { Vec::new() };
     let deleted: Vec<Atom> = if prefix_stable { deleted } else { Vec::new() };
     keys.extend(late.iter().copied());
-    // Fields written later (non-birth) are reported too.
+    // Fields written later (non-birth) are reported too. Of a template
+    // unknown code may write, only those the program writes at the end of the
+    // solve (`program_writes`): whether a read alone made the field depends
+    // on the worklist order.
+    let unlisted = escape.is_some() && !m.escrows_sabotage;
     for t in &ts {
         if let Some(fk) = m.field_keys.get(t) {
             for &a in fk {
-                if !m.is_internal_atom(a) && !keys.contains(&a) {
+                if !m.is_internal_atom(a)
+                    && !keys.contains(&a)
+                    && (!unlisted || program_writes(m, tm, &ts, a))
+                {
                     keys.push(a);
                 }
             }
@@ -233,13 +256,17 @@ pub(in crate::derive) fn template_facts(
         // R9STORE3: a key rule I keeps present from birth on (`inert_sure`:
         // the construction phase stores it before `this` is observed, its
         // chain reads run no code) is definite like a `CtorPhase::definite` key.
-        let def_a = tpl.definite.contains(&a) || m.inert_sure(tm, a);
+        let def_a = birth_step.is_none() && (tpl.definite.contains(&a) || m.inert_sure(tm, a));
         let added = birth && def_a && !is_accessor;
         let owned = birth && !tpl.per_evaluation && !is_accessor;
         let definite = owned && def_a;
         let declared = owned && tpl.declared.contains(&a);
-        let reserved =
-            birth && (tpl.per_evaluation || tpl.reserved.contains(&a)) && !definite && !is_accessor;
+        let reserved = birth
+            && (tpl.per_evaluation
+                || tpl.reserved.contains(&a)
+                || birth_step.is_some() && !tpl.declared.contains(&a))
+            && !definite
+            && !is_accessor;
         // A late key (R-LATE-SLOTS) or a deleted layout key (R-DEL-HOLE): its
         // slot is known, its presence is not (the hole until a store adds
         // it, again after a delete): the reservation meaning.
@@ -288,10 +315,17 @@ pub(in crate::derive) fn template_facts(
         // hole before a present key, so its stores keep the checked route,
         // which orders the add (`fill_out_of_order`).
         let adds_past_hole = hole_before;
+        let cedes_slot = birth && !added && i + 1 < keys.len();
         if birth && !added {
             hole_before = true;
         }
-        let w = m.writers.get(&(tm, a)).cloned().unwrap_or_default();
+        let mut w = m.writers.get(&(tm, a)).cloned().unwrap_or_default();
+        if escape.is_some() {
+            // The same sites `program_writes` takes: which others met the
+            // object itself depends on the worklist order.
+            w.ctor.retain(|&s| known_receivers(m, s));
+            w.post.retain(|&s| known_receivers(m, s));
+        }
         // R9BIRTH1 rule A: a computed-key store after birth writes key `a`
         // only when its key may be `a` (ToPropertyKey of a value of the
         // key's shape, ECMA-262 13.15.2 / 10.1.9.2: OrdinarySet creates or
@@ -301,6 +335,7 @@ pub(in crate::derive) fn template_facts(
             .post
             .iter()
             .filter(|&&(w, k)| m.any_store_may_name(tm, w, k, a))
+            .filter(|&&(w, _)| escape.is_none() || known_receivers(m, w))
             .count();
         let readonly = escape.is_none()
             && hard.is_none()
@@ -337,7 +372,7 @@ pub(in crate::derive) fn template_facts(
             } else {
                 0
             };
-            crate::bindings::arr_rep_beside(m, &nodes, ignored)
+            crate::bindings::arr_rep_beside(writes, &nodes, ignored)
                 .map_or(crate::bindings::Rep::Boxed, crate::bindings::Rep::Arr)
         } else {
             crate::bindings::Rep::Boxed
@@ -405,6 +440,7 @@ pub(in crate::derive) fn template_facts(
             declared,
             reserved,
             adds_past_hole,
+            cedes_slot,
             data_field: !is_accessor,
             readonly,
             writers_ctor: w.ctor.len(),
@@ -482,9 +518,12 @@ pub(in crate::derive) fn template_facts(
 /// not a birth key and that some named store after birth writes onto one of
 /// its objects (a data key a program store names: not internal, private,
 /// numeric, `__proto__` or `constructor`), ordered by its first store site,
-/// then by spelling. A store under a key the solve proves to be one String
-/// names that key; any other computed store, or a contract's, makes no late
-/// key: the runtime gives such a key the overflow.
+/// then by where the program first spells it (a table of names is in the order
+/// of its adds more often than in that of the alphabet, and every add out of
+/// the layout's order moves the object to another shape). A store under a key
+/// the solve proves to be one of a few Strings names those keys; any other
+/// computed store, or a contract's, makes no late key: the runtime gives such
+/// a key the overflow.
 pub(crate) fn late_candidates(m: &Model, tm: TmplId, tpl: &Template, ts: &[Tok]) -> Vec<Atom> {
     let literal = matches!(
         tpl.kind,
@@ -522,20 +561,41 @@ pub(crate) fn late_candidates(m: &Model, tm: TmplId, tpl: &Template, ts: &[Tok])
     if !m.late_define_sabotage && m.defined_keys.get(&tm).is_some_and(|k| !k.is_empty()) {
         return Vec::new();
     }
-    let mut out: Vec<(SiteId, &str, Atom)> = Vec::new();
+    // A store of several keys adds them in an order the layout knows only where the
+    // program spells each of them (a table of names). `o[prefix + i]`, which the
+    // solve meets with the first key and then with any key, and `o[k]` in a
+    // `for (k in p)` reserve no slot: a key added out of layout order costs more
+    // than one of no layout.
+    let mut unordered: FxHashSet<SiteId> = m
+        .any_writers
+        .get(&tm)
+        .into_iter()
+        .flat_map(|w| w.post.iter().map(|&(s, _)| s))
+        .collect();
+    let mut keys_of: FxHashMap<SiteId, (Atom, bool)> = FxHashMap::default();
+    for &a in ts.iter().filter_map(|t| m.field_keys.get(t)).flatten() {
+        let spelled = m.str_literals.contains_key(&a);
+        for &s in m.writers.get(&(tm, a)).iter().flat_map(|w| &w.post) {
+            let (first, all_spelled) = keys_of.entry(s).or_insert((a, spelled));
+            *all_spelled &= spelled;
+            if *first != a && !*all_spelled {
+                unordered.insert(s);
+            }
+        }
+    }
+    let mut out: Vec<(SiteId, NodeId, &str, Atom)> = Vec::new();
     for t in ts {
         let Some(fk) = m.field_keys.get(t) else {
             continue;
         };
         for &a in fk {
-            if tpl.birth_keys.contains(&a) || out.iter().any(|&(_, _, b)| b == a) {
+            if tpl.birth_keys.contains(&a) || out.iter().any(|&(.., b)| b == a) {
                 continue;
             }
             let k = m.atoms[a as usize].as_str();
             if m.is_internal_atom(a)
                 || m.is_private_atom(a)
-                || k.is_empty()
-                || k == "__proto__"
+                || !perry_hir::literal_layout_key(k)
                 || k == "constructor"
                 || k == crate::model::NUM_KEY
                 || k == crate::model::ELEM
@@ -544,18 +604,19 @@ pub(crate) fn late_candidates(m: &Model, tm: TmplId, tpl: &Template, ts: &[Tok])
             {
                 continue;
             }
-            let Some(first) = m
+            let first = m
                 .writers
                 .get(&(tm, a))
-                .and_then(|w| w.post.iter().next().copied())
-            else {
+                .and_then(|w| w.post.iter().copied().find(|s| !unordered.contains(s)));
+            let Some(first) = first else {
                 continue;
             };
-            out.push((first, k, a));
+            let spelled = m.str_literals.get(&a).copied().unwrap_or(NO_NODE);
+            out.push((first, spelled, k, a));
         }
     }
     out.sort();
-    out.into_iter().map(|(_, _, a)| a).collect()
+    out.into_iter().map(|(.., a)| a).collect()
 }
 
 /// The spelling of a Symbol key: a well-known symbol, a `Symbol.for` key, the
@@ -634,6 +695,31 @@ pub(in crate::derive) fn accessor_exit(m: &Model, tm: TmplId, t: Tok) -> Option<
                 .get(&(tm, a))
                 .is_some_and(|w| !w.ctor.is_empty() || !w.post.is_empty())
     })
+}
+
+/// No receiver of store site `s` is ⊤: each object it met is one of its
+/// receivers at the end of the solve. An escaped object beside ⊤ is that ⊤
+/// (R-ESCLATE, `Model::prune_late_escaped`), so a store through a set that
+/// holds both meets the object itself only when it arrives before ⊤ does.
+/// ⊤ reaches the store in every order.
+fn known_receivers(m: &Model, s: SiteId) -> bool {
+    !m.top_sites.contains(&s) || m.escrow_top_sabotage
+}
+
+/// Does the program write key `a` of the escaped template `tm` (tokens `ts`)
+/// in the final solution: a store or a definition of a value at a site with
+/// `known_receivers`, or an accessor installed on the object under a key
+/// nothing stores or installs through ⊤ (`Model::top_stored`)?
+fn program_writes(m: &Model, tm: TmplId, ts: &[Tok], a: Atom) -> bool {
+    m.writers.get(&(tm, a)).is_some_and(|w| {
+        w.ctor
+            .iter()
+            .chain(w.post.iter())
+            .any(|&s| known_receivers(m, s))
+    }) || (!m.top_stored.contains(&Some(a)) || m.escrow_top_sabotage)
+        && ts
+            .iter()
+            .any(|t| m.accessor_keys.get(t).is_some_and(|ks| ks.contains(&a)))
 }
 
 fn field_bodies(m: &Model, ts: &[Tok], a: Atom) -> Vec<crate::bindings::BodyRef> {

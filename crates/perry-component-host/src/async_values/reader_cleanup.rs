@@ -1,6 +1,6 @@
 //! Visitors reclaim canonical allocations after dynamic task.return lifts them.
 //! Resource/future/stream handles have transferred to the embedding by then.
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use perry_wit::canonical::{Layout, LayoutKind};
 use std::collections::BTreeMap;
 
@@ -53,10 +53,13 @@ pub(super) fn visitors(root: &Layout) -> Result<String> {
                     _ => bail!("unsupported canonical discriminant"),
                 };
                 for (tag, case) in cases.iter().enumerate() {
-                    if let Some(case) = case {
-                        if emit(case, seen, output)? {
-                            body += &format!("(if (i32.eq (local.get $n) (i32.const {tag})) (then (call $clean{} (i32.add (local.get $p) (i32.const {payload_offset})))))\n", case.node_id());
-                        }
+                    if let Some(case) = case
+                        && emit(case, seen, output)?
+                    {
+                        body += &format!(
+                            "(if (i32.eq (local.get $n) (i32.const {tag})) (then (call $clean{} (i32.add (local.get $p) (i32.const {payload_offset})))))\n",
+                            case.node_id()
+                        );
                     }
                 }
                 if !body.is_empty() {

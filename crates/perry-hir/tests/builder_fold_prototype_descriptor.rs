@@ -2,7 +2,7 @@
 //! assignment `[[Set]]` semantics when `Object.prototype` can intercept a key.
 
 use perry_diagnostics::SourceCache;
-use perry_hir::{lower_module, Expr, Stmt};
+use perry_hir::{Expr, Stmt, lower_module};
 use perry_parser::parse_typescript_with_cache;
 
 fn lower_src(src: &str) -> perry_hir::Module {
@@ -106,11 +106,19 @@ fn any_census_interception_keeps_the_assignment() {
             "const P: any = Object.prototype;\nObject.defineProperty(P, \"hook\", { set(v: any) {}, configurable: true });",
             "aliased Object.prototype",
         ),
-        ("declare const k: string;\nObject.defineProperty(Object.prototype, k, { set(v: any) {} });", "unnamed key"),
+        (
+            "declare const k: string;\nObject.defineProperty(Object.prototype, k, { set(v: any) {} });",
+            "unnamed key",
+        ),
         ("new Function(\"o\", \"return o\");", "dynamic code"),
-        ("class C {}\nObject.setPrototypeOf(C.prototype, {});", "relink"),
+        (
+            "class C {}\nObject.setPrototypeOf(C.prototype, {});",
+            "relink",
+        ),
     ] {
-        let module = lower_src(&format!("{src}\nconst built: any = {{}};\nbuilt.hook = 42;\n"));
+        let module = lower_src(&format!(
+            "{src}\nconst built: any = {{}};\nbuilt.hook = 42;\n"
+        ));
         assert!(
             has_runtime_set(&module, "hook"),
             "{why}: the assignment must survive as runtime [[Set]]: {:?}",
@@ -122,4 +130,41 @@ fn any_census_interception_keeps_the_assignment() {
         "Object.defineProperty(Object.prototype, \"other\", { set(v: any) {} });\nconst built: any = {};\nbuilt.hook = 42;\n",
     );
     assert!(!has_runtime_set(&module, "hook"), "{:?}", module.init);
+}
+
+#[test]
+fn a_literal_prototype_keeps_the_stores_that_follow() {
+    for proto in [
+        "__proto__: base",
+        "\"__proto__\": base",
+        "a: 1, __proto__: base",
+    ] {
+        let module = lower_src(&format!(
+            "const base: any = {{ set hook(v: any) {{ (this as any).seen = v }} }};
+             const built: any = {{ {proto} }};
+             built.hook = 42;"
+        ));
+        assert!(
+            has_runtime_set(&module, "hook"),
+            "{proto}: the store asks the chain: {:?}",
+            module.init
+        );
+    }
+}
+
+#[test]
+fn a_literal_without_a_prototype_object_still_folds() {
+    // `null` ends the chain and a shorthand is a plain property.
+    for literal in ["__proto__: null", "__proto__"] {
+        let module = lower_src(&format!(
+            "const __proto__: any = 1;
+             const built: any = {{ {literal} }};
+             built.hook = 42;"
+        ));
+        assert!(
+            !has_runtime_set(&module, "hook"),
+            "{literal}: {:?}",
+            module.init
+        );
+    }
 }

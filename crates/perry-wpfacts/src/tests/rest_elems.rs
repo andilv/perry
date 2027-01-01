@@ -240,8 +240,7 @@ console.log(t.get());
     )
 }
 
-const FILL: &str =
-    "for (let i = 0; i < 4 * 4; i++) { seed ^= seed << 13; seed ^= seed >>> 17; this.tab.push(seed); }";
+const FILL: &str = "for (let i = 0; i < 4 * 4; i++) { seed ^= seed << 13; seed ^= seed >>> 17; this.tab.push(seed); }";
 
 /// Push-filled births (`push_fills`): an Array born empty by a field
 /// initializer and filled by a counted loop of pushes in the constructor is
@@ -411,11 +410,11 @@ fn two_births_at_one_offset_are_both_at_rest_or_neither() {
         else {
             continue;
         };
-        if let perry_hir::Expr::PropertyGet { byte_offset, .. } = callee.as_mut() {
-            if *byte_offset == second {
-                *byte_offset = first;
-                moved += 1;
-            }
+        if let perry_hir::Expr::PropertyGet { byte_offset, .. } = callee.as_mut()
+            && *byte_offset == second
+        {
+            *byte_offset = first;
+            moved += 1;
         }
     }
     assert_eq!(moved, 1);

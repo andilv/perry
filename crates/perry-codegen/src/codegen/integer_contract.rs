@@ -40,25 +40,32 @@ fn ret(body: &[Stmt]) -> Option<&Expr> {
 }
 fn pieces(f: &Function) -> Option<(&Expr, &Expr, &Expr)> {
     match f.body.as_slice() {
-        [Stmt::If {
-            condition,
-            then_branch,
-            else_branch: None,
-        }, Stmt::Return(Some(rest), _)] => Some((condition, ret(then_branch)?, rest)),
-        [Stmt::If {
-            condition,
-            then_branch,
-            else_branch: Some(other),
-        }] => Some((condition, ret(then_branch)?, ret(other)?)),
-        [Stmt::Return(
-            Some(Expr::Conditional {
+        [
+            Stmt::If {
                 condition,
-                then_expr,
-                else_expr,
-                ..
-            }),
-            _,
-        )] => Some((condition, then_expr, else_expr)),
+                then_branch,
+                else_branch: None,
+            },
+            Stmt::Return(Some(rest), _),
+        ] => Some((condition, ret(then_branch)?, rest)),
+        [
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch: Some(other),
+            },
+        ] => Some((condition, ret(then_branch)?, ret(other)?)),
+        [
+            Stmt::Return(
+                Some(Expr::Conditional {
+                    condition,
+                    then_expr,
+                    else_expr,
+                    ..
+                }),
+                _,
+            ),
+        ] => Some((condition, then_expr, else_expr)),
         _ => None,
     }
 }
@@ -125,7 +132,7 @@ fn max_input(mut safe: impl FnMut(u32) -> bool) -> u32 {
     let mut lo = 0;
     let mut hi = i32::MAX as u32;
     while lo < hi {
-        let mid = lo + (hi - lo + 1) / 2;
+        let mid = lo + (hi - lo).div_ceil(2);
         if safe(mid) {
             lo = mid;
         } else {

@@ -74,11 +74,13 @@ fn compile_and_run(name: &str, source: &str, disabled: bool) -> (String, String)
 fn check_counter(disabled: bool) {
     let (stdout, ir) = compile_and_run(
         "counter",
-        include_str!("../../../tests/parity/language/control-flow/test_gap_loop_i32_versioning.ts"),
+        include_str!("../../../tests/parity/language/control-flow/loop-i32-versioning.ts"),
         disabled,
     );
-    assert_eq!(stdout,
-        "15 5\n12 4\n0 0\n0 0\n12 4\n9 3\n1 2147483647\n28 2147483653\n10 5\n6 4\n0 1 4\n0\n1\ncaught 2\n9 6\n15\n12\n0\n12\n1\n28\n");
+    assert_eq!(
+        stdout,
+        "15 5\n12 4\n0 0\n0 0\n12 4\n9 3\n1 2147483647\n28 2147483653\n10 5\n6 4\n0 1 4\n0\n1\ncaught 2\n9 6\n15\n12\n0\n12\n1\n28\n"
+    );
     if disabled {
         assert!(
             !ir.contains("for.iv.fast"),
@@ -125,11 +127,14 @@ fn check_counter(disabled: bool) {
 
 /// The function `name` in `ir` (its body up to the closing brace).
 fn function<'a>(ir: &'a str, file: &str, name: &str) -> &'a str {
-    let symbol = format!("double @perry_fn_{file}_ts__{name}(");
-    let function = ir
-        .split("\ndefine ")
-        .find(|f| f.starts_with(&symbol))
-        .unwrap_or_else(|| panic!("missing function {symbol}"));
+    // The public symbol of a function with a signature entry only calls that.
+    let defined = |symbol: String| {
+        ir.split("\ndefine ")
+            .find(|f| f.lines().next().is_some_and(|l| l.contains(&symbol)))
+    };
+    let function = defined(format!("@perry_fn_{file}_ts__{name}$sig("))
+        .or_else(|| defined(format!("@perry_fn_{file}_ts__{name}(")))
+        .unwrap_or_else(|| panic!("missing function {name}"));
     function.split("\n}").next().unwrap()
 }
 
@@ -141,9 +146,7 @@ fn function<'a>(ir: &'a str, file: &str, name: &str) -> &'a str {
 fn versioned_counter_branchy_bodies_resynchronize() {
     let (stdout, ir) = compile_and_run(
         "branchy",
-        include_str!(
-            "../../../tests/parity/language/control-flow/test_gap_loop_i32_versioning_branchy.ts"
-        ),
+        include_str!("../../../tests/parity/language/control-flow/loop-i32-versioning-branchy.ts"),
         false,
     );
     assert_eq!(

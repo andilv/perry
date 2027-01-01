@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use crate::types::{LlvmType, DOUBLE};
+use crate::types::{DOUBLE, LlvmType};
 
 use super::buffer::{
     AliasState, BoundsState, BufferAccessFacts, BufferAccessMode, NativeOwnedViewFact,
@@ -575,10 +575,10 @@ fn collect_pod_layouts(records: &[NativeRepRecord]) -> Vec<PodLayoutManifest> {
     let mut seen = std::collections::HashSet::new();
     let mut layouts = Vec::new();
     for record in records {
-        if let Some(layout) = record.pod_layout.as_ref() {
-            if seen.insert(layout.layout_id.clone()) {
-                layouts.push(layout.clone());
-            }
+        if let Some(layout) = record.pod_layout.as_ref()
+            && seen.insert(layout.layout_id.clone())
+        {
+            layouts.push(layout.clone());
         }
     }
     layouts

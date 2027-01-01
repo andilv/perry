@@ -13,8 +13,8 @@ mod string_truthy_tests;
 use anyhow::Result;
 use perry_hir::{Expr, LogicalOp};
 
-use crate::expr::{lower_expr, lower_expr_value, FnCtx};
-use crate::native_value::{materialize_js_value, MaterializationReason, NativeRep};
+use crate::expr::{FnCtx, lower_expr, lower_expr_value};
+use crate::native_value::{MaterializationReason, NativeRep, materialize_js_value};
 use crate::type_analysis::{
     expr_may_return_boxed_value_from_raw_f64_fallback, is_bool_expr, is_numeric_expr,
 };
@@ -67,17 +67,16 @@ pub(crate) fn lower_truthy(ctx: &mut FnCtx<'_>, cond_val: &str, cond_expr: &Expr
     // while no write anywhere in the body (nested closures included) can have
     // replaced it. That is a runtime proof about the value in the slot, not
     // the erased annotation #7846 excludes below.
-    if let Expr::LocalGet(id) = cond_expr {
-        if ctx.spec_bool_params.contains(id)
-            && matches!(
-                ctx.stable_local_type_proof(id),
-                Some(perry_hir::types::Type::Boolean)
-            )
-        {
-            let blk = ctx.block();
-            let bits = blk.bitcast_double_to_i64(cond_val);
-            return blk.icmp_eq(I64, &bits, crate::nanbox::TAG_TRUE_I64);
-        }
+    if let Expr::LocalGet(id) = cond_expr
+        && ctx.spec_bool_params.contains(id)
+        && matches!(
+            ctx.stable_local_type_proof(id),
+            Some(perry_hir::types::Type::Boolean)
+        )
+    {
+        let blk = ctx.block();
+        let bits = blk.bitcast_double_to_i64(cond_val);
+        return blk.icmp_eq(I64, &bits, crate::nanbox::TAG_TRUE_I64);
     }
     if is_bool_expr(ctx, cond_expr) && !matches!(cond_expr, Expr::LocalGet(_)) {
         // The lowered cond_val is *normally* NaN-boxed TAG_TRUE or TAG_FALSE,
@@ -191,6 +190,7 @@ pub(crate) fn lower_truthy(ctx: &mut FnCtx<'_>, cond_val: &str, cond_expr: &Expr
 pub(crate) fn lower_proven_string_truthy(ctx: &mut FnCtx<'_>, cond_val: &str) -> String {
     let bits = ctx.block().bitcast_double_to_i64(cond_val);
     let top16 = ctx.block().lshr(I64, &bits, "48");
+    // Emitted inline for speed; `value/string_word.rs` is the runtime's copy.
     let is_sso = ctx
         .block()
         .icmp_eq(I64, &top16, crate::nanbox::SHORT_STRING_TAG_TOP16_I64);
@@ -235,44 +235,40 @@ pub(crate) fn lower_test(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         right,
         ..
     } = expr
-    {
-        if let Expr::NativeMethodCall {
+        && let Expr::NativeMethodCall {
             module,
             method,
             args,
             ..
         } = right.as_ref()
-        {
-            if module == "__perry_runtime"
-                && method == "arrayRecordForBound"
-                && args.len() == 5
-                && matches!((left.as_ref(), &args[2]), (Expr::LocalGet(a), Expr::LocalGet(b)) if a == b)
-            {
-                if let Some(ready) = crate::array_record_stack::next_test(ctx, args)? {
-                    return Ok(ready);
-                }
-                lower_expr(ctx, &args[4])?;
-                let predicate = Expr::Conditional {
-                    byte_offset: 0, /*HPOS*/
-                    condition: Box::new(args[0].clone()),
-                    then_expr: Box::new(Expr::Compare {
-                        byte_offset: 0, /*HPOS*/
-                        op: perry_hir::CompareOp::Eq,
-                        left: Box::new(args[3].clone()),
-                        right: Box::new(Expr::Bool(false)),
-                    }),
-                    else_expr: Box::new(Expr::Compare {
-                        byte_offset: 0, /*HPOS*/
-                        op: perry_hir::CompareOp::Lt,
-                        left: left.clone(),
-                        right: Box::new(args[1].clone()),
-                    }),
-                };
-                let value = lower_expr(ctx, &predicate)?;
-                let bits = ctx.block().bitcast_double_to_i64(&value);
-                return Ok(ctx.block().icmp_eq(I64, &bits, crate::nanbox::TAG_TRUE_I64));
-            }
+        && module == "__perry_runtime"
+        && method == "arrayRecordForBound"
+        && args.len() == 5
+        && matches!((left.as_ref(), &args[2]), (Expr::LocalGet(a), Expr::LocalGet(b)) if a == b)
+    {
+        if let Some(ready) = crate::array_record_stack::next_test(ctx, args)? {
+            return Ok(ready);
         }
+        lower_expr(ctx, &args[4])?;
+        let predicate = Expr::Conditional {
+            byte_offset: 0, /*HPOS*/
+            condition: Box::new(args[0].clone()),
+            then_expr: Box::new(Expr::Compare {
+                byte_offset: 0, /*HPOS*/
+                op: perry_hir::CompareOp::Eq,
+                left: Box::new(args[3].clone()),
+                right: Box::new(Expr::Bool(false)),
+            }),
+            else_expr: Box::new(Expr::Compare {
+                byte_offset: 0, /*HPOS*/
+                op: perry_hir::CompareOp::Lt,
+                left: left.clone(),
+                right: Box::new(args[1].clone()),
+            }),
+        };
+        let value = lower_expr(ctx, &predicate)?;
+        let bits = ctx.block().bitcast_double_to_i64(&value);
+        return Ok(ctx.block().icmp_eq(I64, &bits, crate::nanbox::TAG_TRUE_I64));
     }
     // N1: a test of two exact int32 chains is one integer compare.
     if let Some(bit) = crate::expr::exact_sum::try_lower_compare(ctx, expr)? {
@@ -286,10 +282,9 @@ pub(crate) fn lower_test(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
     if let Expr::Compare {
         op, left, right, ..
     } = expr
+        && let Some(bit) = crate::expr::int_product::try_lower_compare(ctx, *op, left, right)?
     {
-        if let Some(bit) = crate::expr::int_product::try_lower_compare(ctx, *op, left, right)? {
-            return Ok(bit);
-        }
+        return Ok(bit);
     }
     if let Some(bit) = crate::expr::try_lower_compare_chain(ctx, expr)? {
         return Ok(bit);
@@ -400,6 +395,11 @@ pub(crate) fn lower_test(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             Ok(lower_expr_with_truthy(ctx, expr)?.1)
         });
     }
+    if let Expr::ExternFuncRef { name, .. } = expr {
+        return crate::expr::with_non_escaping_import(ctx, name, |ctx| {
+            Ok(lower_expr_with_truthy(ctx, expr)?.1)
+        });
+    }
     Ok(lower_expr_with_truthy(ctx, expr)?.1)
 }
 
@@ -432,10 +432,10 @@ pub(crate) fn lower_expr_with_truthy(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result
     ctx.pending_truthy_call_result = saved_pending;
     let boxed = lowered?;
 
-    if let Some((published_boxed, truthy)) = published {
-        if published_boxed == boxed {
-            return Ok((boxed, truthy));
-        }
+    if let Some((published_boxed, truthy)) = published
+        && published_boxed == boxed
+    {
+        return Ok((boxed, truthy));
     }
     let truthy = lower_truthy(ctx, &boxed, expr);
     Ok((boxed, truthy))
@@ -444,12 +444,14 @@ pub(crate) fn lower_expr_with_truthy(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result
 /// Lower `cond ? then_expr : else_expr` to a 4-block CFG with a phi at
 /// the merge: condition → conditional cond_br → then → merge ← else.
 /// Both then and else are always lowered (no short-circuit), but only one
-/// runs at runtime depending on the condition.
+/// runs at runtime depending on the condition. `value_discarded`: nothing reads
+/// the conditional's value, so nothing reads the value of the arm that ran.
 pub(crate) fn lower_conditional(
     ctx: &mut FnCtx<'_>,
     condition: &Expr,
     then_expr: &Expr,
     else_expr: &Expr,
+    value_discarded: bool,
 ) -> Result<String> {
     if let Some(args) = array_record::finish_args(condition, then_expr, else_expr) {
         return lower_expr(
@@ -484,6 +486,7 @@ pub(crate) fn lower_conditional(
     if let Some((id, Some(proof), _)) = branch_proofs.as_ref() {
         ctx.proven_local_types.insert(*id, proof.clone());
     }
+    ctx.discard_this_expr = value_discarded;
     let then_val = lower_expr(ctx, then_expr)?;
     let then_int = exact_arm(ctx, &then_val);
     let then_after_label = ctx.block().label.clone();
@@ -503,6 +506,7 @@ pub(crate) fn lower_conditional(
     if let Some((id, _, Some(proof))) = branch_proofs.as_ref() {
         ctx.proven_local_types.insert(*id, proof.clone());
     }
+    ctx.discard_this_expr = value_discarded;
     let else_val = lower_expr(ctx, else_expr)?;
     let else_int = exact_arm(ctx, &else_val);
     let else_after_label = ctx.block().label.clone();
@@ -575,11 +579,15 @@ fn exact_arm(ctx: &mut FnCtx<'_>, value: &str) -> Option<String> {
 ///
 /// `??` (Coalesce) needs runtime null/undefined NaN-tag checks via
 /// `js_is_truthy` or a dedicated `js_is_nullish` helper — deferred.
+///
+/// `value_discarded`: nothing reads the operator's value (`c && (s += x);`).
+/// The left operand is still read by the test; the right one's value is not.
 pub(crate) fn lower_logical(
     ctx: &mut FnCtx<'_>,
     op: LogicalOp,
     left: &Expr,
     right: &Expr,
+    value_discarded: bool,
 ) -> Result<String> {
     // ?? — nullish coalesce. Inline test: bitcast left to i64, compare
     // against TAG_NULL_I64 and TAG_UNDEFINED_I64. If either matches, the
@@ -609,6 +617,7 @@ pub(crate) fn lower_logical(
         ctx.block().cond_br(&is_nullish, &then_label, &merge_label);
 
         ctx.current_block = then_idx;
+        ctx.discard_this_expr = value_discarded;
         let r = lower_expr(ctx, right)?;
         let r_block_label = ctx.block().label.clone();
         if !ctx.block().is_terminated() {
@@ -652,6 +661,7 @@ pub(crate) fn lower_logical(
         let (value, truthy) = lower_expr_with_truthy(ctx, right)?;
         (value, Some(truthy))
     } else {
+        ctx.discard_this_expr = value_discarded;
         (lower_expr(ctx, right)?, None)
     };
     let r_block_label = ctx.block().label.clone();

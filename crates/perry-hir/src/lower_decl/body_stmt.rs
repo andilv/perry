@@ -1,14 +1,16 @@
 use crate::types::{LocalId, Type};
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use swc_common::Spanned;
 use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitWith};
 
 use crate::analysis::*;
 use crate::destructuring::*;
 use crate::ir::*;
+use crate::lower::module_assigned_bindings::{is_nullish, without_wrappers};
 use crate::lower::{
-    collect_for_of_pattern_leaves, dead_zone, emit_for_of_pattern_binding,
-    labeled_body_targets_loop, lower_expr, LoweringContext,
+    LoweringContext, collect_for_of_pattern_leaves, dead_zone, emit_for_of_pattern_binding,
+    labeled_body_targets_loop, lower_expr,
 };
 use crate::lower_patterns::*;
 
@@ -104,6 +106,13 @@ fn lower_body_stmt_impl(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Result<V
     match stmt {
         ast::Stmt::Return(ret) => {
             let value = ret.arg.as_ref().map(|e| lower_expr(ctx, e)).transpose()?;
+            if let Some(class) = ret
+                .arg
+                .as_deref()
+                .and_then(|value| native_class_of_return(ctx, value))
+            {
+                ctx.returned_native_classes.insert(ret.span.lo.0, class);
+            }
             result.push(Stmt::Return(value, ret.span.lo.0));
         }
         ast::Stmt::If(if_stmt) => {
@@ -146,7 +155,8 @@ fn lower_body_stmt_impl(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Result<V
                     return Ok(result);
                 }
             }
-            let expr = lower_expr(ctx, &expr_stmt.expr)?;
+            let mut expr = lower_expr(ctx, &expr_stmt.expr)?;
+            crate::lower::drop_super_value(&mut expr);
             if matches!(
                 &expr,
                 Expr::SyntaxErrorNew(msg, _)
@@ -265,7 +275,7 @@ fn lower_body_stmt_impl(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Result<V
             }
         }
         ast::Stmt::Decl(ast::Decl::Class(class_decl)) => {
-            return class_stmt::lower_class_decl_stmt(ctx, stmt, class_decl)
+            return class_stmt::lower_class_decl_stmt(ctx, stmt, class_decl);
         }
         ast::Stmt::Decl(ast::Decl::Fn(fn_decl)) => {
             // Inner function declarations are compiled as closures and assigned to local variables.
@@ -303,31 +313,37 @@ fn lower_body_stmt_impl(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Result<V
             //       `generator_func_names` so iteration still detects it.
             if fn_decl.function.body.is_some() && fn_decl.function.is_generator {
                 let func_name = fn_decl.ident.sym.to_string();
-                let use_closure_path =
-                    nested_generator_references_outer_locals(ctx, &fn_decl.function, &func_name)
-                        || ctx.nested_generator_forward_referenced.contains(&func_name);
+                // The name is bound already: by the block, by a variable or
+                // parameter of this function, or by an enclosing function,
+                // where it is another variable. The body of a top-level
+                // `Function` cannot call itself through such a binding.
+                let use_closure_path = ctx.lookup_local(&func_name).is_some()
+                    || nested_generator_references_outer_locals(ctx, &fn_decl.function, &func_name)
+                    || ctx.nested_generator_forward_referenced.contains(&func_name);
                 if use_closure_path {
-                    if ctx.lookup_local(&func_name).is_none() {
+                    if ctx.lookup_local_in_current_scope(&func_name).is_none() {
                         ctx.define_local(func_name.clone(), Type::Any);
                     }
                     ctx.generator_func_names.insert(func_name.clone());
-                    if fn_decl.function.is_async {
-                        ctx.async_generator_func_names.insert(func_name.clone());
-                    }
                     nested_fn_decl::lower_nested_fn_decl(ctx, fn_decl, &mut result)?;
                     return Ok(result);
+                }
+                // `lower_fn_decl` takes the id a pre-pass gave the name. In a
+                // function body or block that is another, outer function.
+                if ctx.scope_depth > 0 || ctx.inside_block_scope > 0 {
+                    let id = ctx.fresh_func();
+                    ctx.register_func(func_name.clone(), id);
                 }
                 let func = lower_fn_decl(ctx, fn_decl)?;
                 let func_id = func.id;
                 ctx.register_func(func_name.clone(), func_id);
+                ctx.note_in_class_bodies(&func_id.to_string());
                 ctx.pending_functions.push(func);
                 // Also bind the local name so a downstream `LocalGet(name)`
                 // resolves to the FuncRef. We use a Let with `init: Some(FuncRef)`
                 // so existing code that does `let it = gen()` lowers via
                 // the LocalGet path → FuncRef → known generator name.
-                let local_id = ctx
-                    .lookup_local(&func_name)
-                    .unwrap_or_else(|| ctx.define_local(func_name.clone(), Type::Any));
+                let local_id = ctx.define_local(func_name.clone(), Type::Any);
                 ctx.function_valued_locals.insert(local_id);
                 result.push(Stmt::Let {
                     lexical: false,
@@ -484,7 +500,7 @@ fn lower_body_stmt_impl(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Result<V
                     ctx.catch_param_scopes.push(set);
                 }
                 // Lower catch body
-                let catch_body = lower_block_stmt(ctx, &catch_clause.body);
+                let catch_body = lower_block_stmt_scoped(ctx, &catch_clause.body);
                 if pushed_catch_scope {
                     ctx.catch_param_scopes.pop();
                 }
@@ -494,6 +510,12 @@ fn lower_body_stmt_impl(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Result<V
                 }
 
                 ctx.exit_scope(scope_mark);
+                let param = crate::lower::declare_captured_catch_param(
+                    ctx,
+                    param,
+                    &mut catch_body,
+                    catch_clause.span.lo.0,
+                );
 
                 Some(CatchClause {
                     param,
@@ -523,76 +545,7 @@ fn lower_body_stmt_impl(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Result<V
             result.push(Stmt::Throw(expr));
         }
         ast::Stmt::Switch(switch_stmt) => {
-            let mut discriminant = lower_expr(ctx, &switch_stmt.discriminant)?;
-            let interfaces =
-                enter_interface_scope(ctx, switch_stmt.cases.iter().flat_map(|case| &case.cons))?;
-            let mut cases = Vec::new();
-            let switch_scope_mark = ctx.push_block_scope();
-            // Case statement-lists share the switch's block scope without
-            // being a `BlockStmt`, so they don't pass through
-            // `lower_block_stmt` — re-bind their pre-registered
-            // forward-captured lets here (all cases up front: one scope), and
-            // (#9466) disambiguate the `class` declarations they hold for the
-            // same reason. Every case shares ONE lexical scope, so they take
-            // one shared scope key: a second case re-declaring the name is a
-            // redeclaration, not a shadow.
-            let mut saved_class_renames = Vec::new();
-            let mut saved_forward_classes = Vec::new();
-            let mut tdz_boxes = Vec::new();
-            crate::lower_decl::register_switch_case_tdz_lets(ctx, &switch_stmt.cases);
-            for case in &switch_stmt.cases {
-                tdz_boxes.extend(crate::lower_decl::rebind_nested_forward_scope_lets(
-                    ctx, &case.cons,
-                ));
-                saved_class_renames.extend(crate::lower_decl::enter_class_rename_scope(
-                    ctx,
-                    switch_stmt.span.lo.0,
-                    &case.cons,
-                ));
-                saved_forward_classes.extend(crate::lower_decl::enter_forward_class_scope(
-                    ctx, &case.cons,
-                ));
-            }
-
-            let zone = dead_zone::enter(ctx, dead_zone::case_items(&switch_stmt.cases));
-            for case in &switch_stmt.cases {
-                let test = case.test.as_ref().map(|e| lower_expr(ctx, e)).transpose()?;
-
-                let mut body = Vec::new();
-                for stmt in &case.cons {
-                    body.extend(lower_body_stmt(ctx, stmt)?);
-                }
-
-                cases.push(SwitchCase { test, body });
-            }
-
-            dead_zone::leave_switch(ctx, zone, &mut cases);
-            crate::lower_decl::exit_forward_class_scope(ctx, saved_forward_classes);
-            crate::lower_decl::exit_class_rename_scope(ctx, saved_class_renames);
-            exit_interface_scope(ctx, interfaces);
-            ctx.pop_block_scope(switch_scope_mark);
-
-            if !tdz_boxes.is_empty() {
-                // Evaluate the discriminant before entering the case block.
-                // All cases share one environment, including fallthrough.
-                let id = ctx.fresh_local();
-                result.push(Stmt::Let {
-                    lexical: false,
-                    byte_offset: stmt.span().lo.0,
-                    id,
-                    name: "__switch_discriminant".into(),
-                    ty: Type::Any,
-                    mutable: false,
-                    init: Some(discriminant),
-                });
-                result.push(Stmt::PreallocateTdzBoxes(tdz_boxes));
-                discriminant = Expr::LocalGet(id);
-            }
-            result.push(Stmt::Switch {
-                byte_offset: switch_stmt.span.lo.0,
-                discriminant,
-                cases,
-            });
+            super::switch_stmt::lower_switch_stmt(ctx, switch_stmt, &mut result)?;
         }
         ast::Stmt::ForOf(for_of_stmt) => return for_of::lower_for_of_stmt(ctx, stmt, for_of_stmt),
         ast::Stmt::ForIn(for_in_stmt) => return for_in::lower_for_in_stmt(ctx, stmt, for_in_stmt),
@@ -639,16 +592,16 @@ fn lower_body_stmt_impl(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Result<V
                 }
             }
             let lowered = lower_enum_decl(ctx, enum_decl, false)?;
-            if !enum_decl.declare {
-                if let Some((_, bind)) = crate::lower_decl::enum_value_binding(
+            if !enum_decl.declare
+                && let Some((_, bind)) = crate::lower_decl::enum_value_binding(
                     ctx,
                     &lowered.name,
                     false,
                     &lowered.members,
                     enum_decl,
-                )? {
-                    result.push(bind);
-                }
+                )?
+            {
+                result.push(bind);
             }
             // Only park it once — a function lowered more than once (or a
             // second identical declaration) must not duplicate the entry.
@@ -683,112 +636,63 @@ fn lower_body_stmt_impl(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Result<V
                 mutable: false,
                 init: Some(lower_expr(ctx, &with_stmt.obj)?),
             });
+            let body = crate::lower::with_vars::var_writes_as_assignments(ctx, &with_stmt.body);
             ctx.push_with_env(env_id);
-            let body_result = lower_body_stmt(ctx, &with_stmt.body);
+            let body_result = lower_body_stmt(ctx, &body);
             ctx.pop_with_env();
             result.extend(body_result?);
-            // #5579: a with-set fallback sloppy implicit is a MODULE-level
-            // binding (`define_sloppy_implicit_global` marks it so), and its
-            // HOLE-sentinel init is emitted at module scope by the
-            // sloppy-implicit-globals hoist (lower_module_fn). Do NOT *also*
-            // declare it as a function-LOCAL here: a local `Let` would shadow
-            // the module slot inside this frame, so a fallback write that DOES
-            // fire (the with-env lacks the name → the assignment creates a real
-            // global, e.g. `with (o) { p5 = 'x5'; }` where `o` has no `p5`)
-            // would land in the throwaway shadow and a later module-scope read
-            // would miss it (S12.10_A1.2/A1.3 `p5`). Just clear the queue so the
-            // pending ids don't leak into a sibling `with` body; the module
-            // hoist owns the declaration. (Module-scope `with` keeps inserting
-            // its own init in `lower::stmt`, where the slot IS the module slot.)
-            ctx.pending_with_implicit_inits.clear();
-        }
-        // Final catch-all: any genuinely unexpected variant (e.g. a future
-        // swc Stmt variant we haven't enumerated) bails instead of silently
-        // dropping the statement. #853: `ast::Stmt` is `#[non_exhaustive]`
-        // upstream — keep the catch-all even though current SWC variants
-        // are covered.
-        #[allow(unreachable_patterns)]
-        other => {
-            return Err(anyhow!(
-                "lower_body_stmt: unhandled statement variant {:?}",
-                std::mem::discriminant(other)
-            ));
         }
     }
 
     Ok(result)
 }
 
-/// Scan AST statements for `return <ident>` where the ident is a native instance.
-/// Registers the containing function in `func_return_native_instances` so callers
-/// can track `const db = initDb()` as returning a native handle.
-pub fn find_native_return_in_stmts(
-    stmts: &[ast::Stmt],
-    ctx: &mut LoweringContext,
-    func_name: &str,
-    ni_start: usize,
-) {
-    for stmt in stmts {
-        match stmt {
-            ast::Stmt::Return(ret_stmt) => {
-                if let Some(ref arg) = ret_stmt.arg {
-                    // `return createHook(...).enable()` (#11568): the same
-                    // native instance a bound `return h` would carry.
-                    if let Some((module, class)) =
-                        crate::lower::native_factory::native_class_of_expr(ctx, arg)
-                    {
-                        ctx.push_func_return_native_instance((
-                            func_name.to_string(),
-                            module.to_string(),
-                            class.to_string(),
-                        ));
-                        return;
-                    }
-                    if let ast::Expr::Ident(ident) = arg.as_ref() {
-                        let var = ident.sym.as_ref();
-                        for i in ni_start..ctx.native_instances.len() {
-                            if ctx.native_instances[i].0 == var {
-                                ctx.push_func_return_native_instance((
-                                    func_name.to_string(),
-                                    ctx.native_instances[i].1.clone(),
-                                    ctx.native_instances[i].2.clone(),
-                                ));
-                                return;
-                            }
-                        }
-                    }
-                }
+/// The native class the value of a `return` has: a variable of that class
+/// (`const d = new Database(...); return d;`), or the result of a factory
+/// (`return createHook(...).enable()`).
+fn native_class_of_return(ctx: &LoweringContext, value: &ast::Expr) -> Option<(String, String)> {
+    if let ast::Expr::Ident(ident) = value {
+        let tag = ctx.native_instance_tag_of(ctx.lookup_local(&ident.sym)?)?;
+        return Some((tag.module.clone(), tag.class.clone()));
+    }
+    if let Some(inner) = without_wrappers(value) {
+        return native_class_of_return(ctx, inner);
+    }
+    crate::lower::native_factory::native_class_of_expr(ctx, value)
+        .map(|(module, class)| (module.to_string(), class.to_string()))
+}
+
+/// The native instance a function with the lowered `body` returns: every
+/// `return` that gives a value gives one of that class.
+pub(crate) fn returned_native_instance(
+    ctx: &LoweringContext,
+    body: &ast::FunctionBody,
+) -> Option<(String, String)> {
+    struct Returns<'a> {
+        classes: &'a std::collections::HashMap<u32, (String, String)>,
+        seen: std::collections::HashSet<Option<&'a (String, String)>>,
+    }
+    impl Visit for Returns<'_> {
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+        fn visit_class(&mut self, _: &ast::Class) {}
+        fn visit_getter_prop(&mut self, _: &ast::GetterProp) {}
+        fn visit_setter_prop(&mut self, _: &ast::SetterProp) {}
+        fn visit_return_stmt(&mut self, ret: &ast::ReturnStmt) {
+            if ret.arg.as_deref().is_some_and(|value| !is_nullish(value)) {
+                self.seen.insert(self.classes.get(&ret.span.lo.0));
             }
-            // Recurse into blocks that may contain returns
-            ast::Stmt::Block(block) => {
-                find_native_return_in_stmts(&block.stmts, ctx, func_name, ni_start);
-            }
-            ast::Stmt::If(if_stmt) => {
-                if let ast::Stmt::Block(ref block) = *if_stmt.cons {
-                    find_native_return_in_stmts(&block.stmts, ctx, func_name, ni_start);
-                }
-                if let Some(ref alt) = if_stmt.alt {
-                    if let ast::Stmt::Block(ref block) = **alt {
-                        find_native_return_in_stmts(&block.stmts, ctx, func_name, ni_start);
-                    }
-                }
-            }
-            ast::Stmt::Try(try_stmt) => {
-                find_native_return_in_stmts(&try_stmt.block.stmts, ctx, func_name, ni_start);
-                if let Some(ref handler) = try_stmt.handler {
-                    find_native_return_in_stmts(&handler.body.stmts, ctx, func_name, ni_start);
-                }
-            }
-            _ => {}
-        }
-        // Stop once registered (early return in Return arm handles the direct case;
-        // check here for nested finds)
-        if ctx
-            .func_return_native_instances
-            .iter()
-            .any(|(n, _, _)| n == func_name)
-        {
-            return;
         }
     }
+    if ctx.returned_native_classes.is_empty() {
+        return None;
+    }
+    let mut returns = Returns {
+        classes: &ctx.returned_native_classes,
+        seen: Default::default(),
+    };
+    body.visit_with(&mut returns);
+    let mut seen = returns.seen.into_iter();
+    let class = seen.next()?.cloned();
+    if seen.next().is_some() { None } else { class }
 }

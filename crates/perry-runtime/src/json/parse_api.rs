@@ -5,7 +5,7 @@
 //! fast path used by `JSON.parse<T[]>(blob)`.
 
 use super::*;
-use crate::{js_string_from_bytes, JSValue, StringHeader};
+use crate::{JSValue, StringHeader, js_string_from_bytes};
 
 crate::cteval!(pure);
 /// ECMA-262 JSON.parse step 1: `JText = ? ToString(text)`. Coerces the
@@ -162,8 +162,10 @@ fn malformed_deep_json_reports_the_iterative_scanners_location() {
     bytes.extend(std::iter::repeat_n(b']', depth - 1));
     let offset = crate::json_tape::malformed_offset(&bytes);
     assert_eq!(offset, depth + 3);
-    assert!(malformed_json_message(&bytes, offset)
-        .ends_with(&format!("position {} (line 2 column 1)", depth + 3)));
+    assert!(
+        malformed_json_message(&bytes, offset)
+            .ends_with(&format!("position {} (line 2 column 1)", depth + 3))
+    );
 }
 
 /// Whole-document nesting classifier for the cold paths only: a direct parse
@@ -404,15 +406,15 @@ unsafe fn parse_result_slow(
         return Ok(super::parse_empty::allocate_empty_object());
     }
     if len <= super::parse_inline_object::MAX_BYTES {
-        if let Some(field) = super::parse_inline_object::decode_one_field(bytes) {
-            if let Some(value) = super::parse_inline_object::allocate_one_field(field) {
-                return Ok(value);
-            }
+        if let Some(field) = super::parse_inline_object::decode_one_field(bytes)
+            && let Some(value) = super::parse_inline_object::allocate_one_field(field)
+        {
+            return Ok(value);
         }
-        if let Some(plan) = super::parse_inline_object::decode(bytes) {
-            if let Some(value) = super::parse_inline_object::allocate(&plan) {
-                return Ok(value);
-            }
+        if let Some(plan) = super::parse_inline_object::decode(bytes)
+            && let Some(value) = super::parse_inline_object::allocate(&plan)
+        {
+            return Ok(value);
         }
     }
 
@@ -512,9 +514,74 @@ pub(crate) fn tape_route_eligible(len: usize, bytes: &[u8]) -> bool {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+/// x86-64 Linux: the parse with the collection its caller's garbage asks for run
+/// in front of it (rule R-ENTRY-ORIGIN, `pheap::scan::from_compiled`). Reached
+/// only by the tail call in [`js_json_parse`], whose frame is gone: the stack
+/// pointer and the callee-saved registers are the caller's. They are recorded
+/// before any frame of the runtime exists, so the collection reads the caller
+/// and not what earlier calls left below it. The record is popped before the
+/// parse runs.
+#[unsafe(naked)]
+unsafe extern "C" fn parse_after_collection(text_ptr: *const StringHeader) -> JSValue {
+    core::arch::naked_asm!(
+        ".cfi_startproc",
+        // `ScanOrigin`: rsp, then rbx, rbp, r12..r15.
+        "push r15",
+        ".cfi_adjust_cfa_offset 8",
+        "push r14",
+        ".cfi_adjust_cfa_offset 8",
+        "push r13",
+        ".cfi_adjust_cfa_offset 8",
+        "push r12",
+        ".cfi_adjust_cfa_offset 8",
+        "push rbp",
+        ".cfi_adjust_cfa_offset 8",
+        "push rbx",
+        ".cfi_adjust_cfa_offset 8",
+        "lea rax, [rsp + 56]",
+        "push rax",
+        ".cfi_adjust_cfa_offset 8",
+        "mov rsi, rsp",
+        "call {collect}",
+        "add rsp, 56",
+        ".cfi_adjust_cfa_offset -56",
+        "mov rdi, rax",
+        "jmp {parse}",
+        ".cfi_endproc",
+        collect = sym collect_before_parse,
+        parse = sym parse_entered,
+    )
+}
+
+/// Run what is due with the caller's frame as the scan origin. The text is all
+/// this entry holds, and a parse root keeps it.
+#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+unsafe extern "C" fn collect_before_parse(
+    text_ptr: *const StringHeader,
+    origin: &crate::pheap::scan::ScanOrigin,
+) -> *const StringHeader {
+    let text_root = parse_root_push(JSValue::string_ptr(text_ptr as *mut StringHeader));
+    crate::gc::gc_collect_before_parse_of(origin);
+    let text_ptr = parse_root_get(text_root).as_string_ptr();
+    parse_root_restore(text_root);
+    text_ptr
+}
+
 crate::cteval!(pure);
+/// # Safety
+/// `text_ptr` must be null or live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_json_parse(text_ptr: *const StringHeader) -> JSValue {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+    if !text_ptr.is_null() && crate::gc::gc_due_before_parse() {
+        become parse_after_collection(text_ptr);
+    }
+    parse_entered(text_ptr)
+}
+
+#[inline]
+unsafe extern "C" fn parse_entered(text_ptr: *const StringHeader) -> JSValue {
     if text_ptr.is_null() {
         throw_syntax_error("Unexpected end of JSON input");
     }
@@ -557,15 +624,15 @@ unsafe fn parse_slow(text_ptr: *const StringHeader, len: usize) -> JSValue {
         return super::parse_empty::allocate_empty_object();
     }
     if len <= super::parse_inline_object::MAX_BYTES {
-        if let Some(field) = super::parse_inline_object::decode_one_field(bytes) {
-            if let Some(value) = super::parse_inline_object::allocate_one_field(field) {
-                return value;
-            }
+        if let Some(field) = super::parse_inline_object::decode_one_field(bytes)
+            && let Some(value) = super::parse_inline_object::allocate_one_field(field)
+        {
+            return value;
         }
-        if let Some(plan) = super::parse_inline_object::decode(bytes) {
-            if let Some(value) = super::parse_inline_object::allocate(&plan) {
-                return value;
-            }
+        if let Some(plan) = super::parse_inline_object::decode(bytes)
+            && let Some(value) = super::parse_inline_object::allocate(&plan)
+        {
+            return value;
         }
     }
     // Eligible top-level arrays stay lazy unless this thread's lazy arrays have
@@ -600,9 +667,8 @@ unsafe fn parse_slow(text_ptr: *const StringHeader, len: usize) -> JSValue {
     // a parsed top-level array — the tape build cost is ~one-shot
     // O(n) but each unread element saves the full subtree
     // materialization. Workloads that iterate the WHOLE array (the
-    // canonical "filter all records, stringify the result" shape —
-    // `benchmarks/honest_bench/workloads/1_json_pipeline`, and `benchmarks/json_polyglot`'s
-    // `field_access`) are slower than direct unless a scan is detected, and `lazy_get`'s
+    // canonical "filter all records, stringify the result" shape)
+    // are slower than direct unless a scan is detected, and `lazy_get`'s
     // cumulative walk-steps counter provably cannot see one: a sequential walk costs one tape
     // step per element, so it accumulates `n` against a `2n` threshold and never trips, and
     // every element is materialized one at a time at ~1.8× the batch parser's cost for the same
@@ -625,15 +691,13 @@ unsafe fn parse_slow(text_ptr: *const StringHeader, len: usize) -> JSValue {
     // Escape hatch via PERRY_JSON_TAPE=1 (force lazy regardless
     // of size, useful for testing) / =0 (force direct, useful as
     // a correctness fallback).
-    if use_tape {
-        if let Some(result) = try_parse_via_tape(text_root, len) {
-            parse_root_restore(text_root);
-            return result;
-        }
-        // A declined tape (malformed, or past the iterative budget) falls
-        // through to the direct parser, whose own depth accounting hands deep
-        // input to the heap-stack parser after the failed descent.
+    if use_tape && let Some(result) = try_parse_via_tape(text_root, len) {
+        parse_root_restore(text_root);
+        return result;
     }
+    // A declined tape (malformed, or past the iterative budget) falls
+    // through to the direct parser, whose own depth accounting hands deep
+    // input to the heap-stack parser after the failed descent.
 
     // #64 follow-up: opportunistic pre-parse cleanup. When parse runs in a
     // tight loop (e.g. `for (let i=0; i<N; i++) JSON.parse(blob);`), each
@@ -915,7 +979,7 @@ unsafe fn try_parse_via_tape(text_root: usize, len: usize) -> Option<JSValue> {
 /// objects), also falls through to the generic parser. No user-
 /// visible difference from `JSON.parse(blob) as T[]`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_json_parse_typed_array(
+pub(crate) unsafe extern "C" fn js_json_parse_typed_array(
     text_ptr: *const StringHeader,
     packed_keys: *const u8,
     packed_keys_len: u32,
@@ -1030,18 +1094,7 @@ pub(crate) unsafe fn build_shape_hint(
     // to treat them as identical during slow-path field sets.
     let mut expected_keys: Vec<*const StringHeader> = Vec::with_capacity(keys.len());
     for key_bytes in &keys {
-        let cached = PARSE_KEY_CACHE.with(|c| c.borrow().get(*key_bytes).copied());
-        let ptr = if let Some(p) = cached {
-            p
-        } else {
-            let p = crate::string::js_string_from_bytes_longlived(
-                key_bytes.as_ptr(),
-                key_bytes.len() as u32,
-            );
-            cache_parse_key(key_bytes.to_vec(), p);
-            p
-        };
-        expected_keys.push(ptr);
+        expected_keys.push(cached_parse_key_ptr(key_bytes));
     }
 
     // Build the keys_array via the existing class-shape path. We
@@ -1083,6 +1136,9 @@ pub(crate) fn shape_hash(bytes: &[u8]) -> u64 {
 mod tape_depth_tests;
 
 /// NaN-boxed facade for promise rejection and callback consumers.
+///
+/// # Safety
+/// `text` must be null or live.
 pub unsafe fn js_json_parse_result(text: *const StringHeader) -> Result<JSValue, f64> {
     js_json_parse_core_result(text).map_err(|error| error.value())
 }

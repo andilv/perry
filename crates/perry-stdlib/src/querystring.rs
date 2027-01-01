@@ -30,56 +30,25 @@ use std::borrow::Cow;
 
 use perry_runtime::array::{js_array_alloc, js_array_length, js_array_push_f64};
 use perry_runtime::buffer::BufferHeader;
-use perry_runtime::closure::{is_closure_ptr, js_closure_call1, ClosureHeader};
+use perry_runtime::closure::{ClosureHeader, is_closure_ptr, js_closure_call1};
+use perry_runtime::gc::{RuntimeHandle, RuntimeHandleScope};
 use perry_runtime::{
-    js_object_alloc_null_proto_ordinary, js_object_get_field_by_name,
-    js_object_get_own_field_or_undef, js_object_keys, js_object_set_field_by_name,
-    js_string_from_bytes, ArrayHeader, JSValue, ObjectHeader, StringHeader,
+    ArrayHeader, JSValue, ObjectHeader, StringHeader, js_object_alloc_null_proto_ordinary,
+    js_object_get_field_by_name, js_object_get_own_field_or_undef, js_object_keys,
+    js_object_set_field_by_name, js_string_from_bytes,
 };
 
 // Suppress unused — `Handle` is re-exported for symmetry with other modules.
 fn _unused(_: Handle) {}
 
-/// Decode the bytes behind a NaN-boxed string-ish value into a Rust
-/// `String`. Returns `None` if the value isn't a string-shaped pointer
-/// (used to detect optional-undefined args).
-unsafe fn nanboxed_to_string(value: f64) -> Option<String> {
-    let bits = value.to_bits();
-    let top16 = bits >> 48;
-    // SHORT_STRING_TAG (0x7FF9) inline form. Encoding (per
-    // `perry_runtime::value`): bits 40..47 carry the byte length (max 5),
-    // bits 0..39 carry the UTF-8 payload little-endian. The original PR
-    // checked 0x7FFA (BIGINT_TAG) with a 4-bit-at-offset-44 length field —
-    // both wrong; safe in practice today because codegen passes string
-    // literals as heap-allocated STRING_TAG (0x7FFF) pointers, so the bad
-    // branch never fired. Fixed at merge time (PR #1151 review).
-    if top16 == 0x7FF9 {
-        let len = ((bits >> 40) & 0xFF) as usize;
-        if len == 0 {
-            return Some(String::new());
-        }
-        if len > 5 {
-            return None;
-        }
-        let mut buf = [0u8; 5];
-        for (i, b) in buf.iter_mut().enumerate().take(len) {
-            *b = ((bits >> (i * 8)) & 0xFF) as u8;
-        }
-        return Some(String::from_utf8_lossy(&buf[..len]).into_owned());
+/// The text of a string value, or `None` for a value of any other kind.
+fn nanboxed_to_string(value: f64) -> Option<String> {
+    let mut short = [0u8; perry_runtime::value::SHORT_STRING_MAX_LEN];
+    let (data, len) = perry_runtime::string::str_bytes_from_jsvalue(value, &mut short)?;
+    if data.is_null() {
+        return Some(String::new());
     }
-    // STRING_TAG / POINTER_TAG / raw heap pointer — all keep the address
-    // in the low 48 bits, and the layout starts with `byte_len: u32`
-    // followed by `byte_len` bytes of UTF-8. Reject anything below the
-    // small-handle ceiling (0x10000) — matches the runtime's
-    // pointer-vs-handle guards in object.rs / value.rs.
-    let addr = (bits & 0x0000_FFFF_FFFF_FFFF) as usize;
-    if addr < 0x10000 {
-        return None;
-    }
-    let hdr = addr as *const StringHeader;
-    let len = (*hdr).byte_len as usize;
-    let data = (hdr as *const u8).add(std::mem::size_of::<StringHeader>());
-    let bytes = std::slice::from_raw_parts(data, len);
+    let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) };
     Some(String::from_utf8_lossy(bytes).into_owned())
 }
 
@@ -120,8 +89,7 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
-fn percent_decode_bytes(input: &str, plus_as_space: bool) -> Vec<u8> {
-    let bytes = input.as_bytes();
+fn percent_decode_bytes(bytes: &[u8], plus_as_space: bool) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -156,7 +124,7 @@ fn percent_decode_bytes(input: &str, plus_as_space: bool) -> Vec<u8> {
 }
 
 fn percent_decode(input: &str, plus_as_space: bool) -> String {
-    let out = percent_decode_bytes(input, plus_as_space);
+    let out = percent_decode_bytes(input.as_bytes(), plus_as_space);
     String::from_utf8_lossy(&out).into_owned()
 }
 
@@ -184,14 +152,14 @@ unsafe fn querystring_public_arg_to_string(value: f64) -> String {
 
 /// `querystring.escape(str)` → string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_querystring_escape(str_arg: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_querystring_escape(str_arg: f64) -> f64 {
     let s = querystring_public_arg_to_string(str_arg);
     nanbox_string(intern_string(&percent_encode(&s)))
 }
 
 /// `querystring.unescape(str)` → string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_querystring_unescape(str_arg: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_querystring_unescape(str_arg: f64) -> f64 {
     let s = querystring_public_arg_to_string(str_arg);
     nanbox_string(intern_string(&percent_decode(&s, false)))
 }
@@ -208,19 +176,46 @@ unsafe fn buffer_from_bytes(bytes: &[u8]) -> *mut BufferHeader {
     .cast_mut()
 }
 
+/// The `latin1` tag of `js_encoding_tag_from_value`.
+const LATIN1: i32 = 4;
+
 /// `querystring.unescapeBuffer(str, decodeSpaces?)` -> Buffer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_querystring_unescape_buffer(
+pub(crate) unsafe extern "C" fn js_querystring_unescape_buffer(
     str_arg: f64,
     decode_spaces_arg: f64,
 ) -> *mut BufferHeader {
-    let s = match nanboxed_to_string(str_arg) {
-        Some(s) => s,
-        None => return buffer_from_bytes(&[]),
-    };
+    let argument = JSValue::from_bits(str_arg.to_bits());
+    if argument.is_undefined() || argument.is_null() {
+        let message = b"String.prototype.indexOf called on null or undefined";
+        let msg = js_string_from_bytes(message.as_ptr(), message.len() as u32);
+        perry_runtime::exception::throw_core(perry_runtime::error::CoreError::type_error(msg))
+    }
     let decode_spaces = perry_runtime::value::js_is_truthy(decode_spaces_arg) != 0;
-    let bytes = percent_decode_bytes(&s, decode_spaces);
-    buffer_from_bytes(&bytes)
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let source = scope.root_nanbox_f64(str_arg);
+    let text = querystring_public_arg_to_string(str_arg);
+    let encoded = text.contains('%') || (decode_spaces && text.contains('+'));
+    // One byte per UTF-16 code unit, as node writes them.
+    let mut units: Vec<u8> = text.encode_utf16().map(|unit| unit as u8).collect();
+    if !JSValue::from_bits(source.get_nanbox_f64().to_bits()).is_any_string() {
+        let length = if encoded && argument.is_pointer() {
+            let (key, value) = source.across_nanbox(|| nanbox_string(intern_string("length")));
+            JSValue::from_bits(perry_runtime::proxy::js_reflect_get(value, key, value).to_bits())
+        } else {
+            JSValue::undefined()
+        };
+        if !length.is_number() {
+            // node hands the value itself to `Buffer.from`, which copies an
+            // array or a Buffer and rejects whatever has no bytes.
+            let value = source.get_nanbox_f64();
+            return perry_runtime::buffer::js_buffer_from_value(value.to_bits() as i64, LATIN1);
+        }
+        // Throws for a size no buffer can have, as node's allocation does.
+        let length = perry_runtime::buffer::js_buffer_validate_size(length.as_number());
+        units.resize(length as usize, 0);
+    }
+    buffer_from_bytes(&percent_decode_bytes(&units, decode_spaces))
 }
 
 /// Runtime bridge for captured native-module callables such as
@@ -230,7 +225,7 @@ pub unsafe extern "C" fn js_querystring_unescape_buffer(
 /// (`nm_dispatch_querystring`): a name missing here makes every dynamic form
 /// (`const e = qs.escape; e("a b")`, `qs.escape(...args)`) return `undefined`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_querystring_native_dispatch(
+pub(crate) unsafe extern "C" fn js_querystring_native_dispatch(
     method: *const u8,
     method_len: usize,
     args: *const f64,
@@ -276,17 +271,23 @@ pub unsafe extern "C" fn js_querystring_native_dispatch(
 /// `querystring.parse(str, sep?, eq?, options?)` → object. Repeated keys produce
 /// array values. Empty input returns an empty object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_querystring_parse(
+pub(crate) unsafe extern "C" fn js_querystring_parse(
     str_arg: f64,
     sep_arg: f64,
     eq_arg: f64,
     options_arg: f64,
 ) -> *mut ObjectHeader {
+    // A separator's `toString`, an option's getter and the decoder are user
+    // code: every value that is used after one of them lives in a handle.
+    let scope = RuntimeHandleScope::new();
+    let eq_arg = scope.root_nanbox_f64(eq_arg);
+    let options = scope.root_nanbox_f64(options_arg);
     let input = nanboxed_to_string(str_arg).unwrap_or_default();
     let sep = resolve_parse_separator_str(sep_arg, "&");
-    let eq = resolve_parse_separator_str(eq_arg, "=");
-    let max_keys = resolve_max_keys(options_arg);
-    let decode = resolve_codec_option(options_arg, "decodeURIComponent");
+    let eq = resolve_parse_separator_str(eq_arg.get_nanbox_f64(), "=");
+    let max_keys = resolve_max_keys(&options);
+    let decode = resolve_codec_option(&scope, &options, "decodeURIComponent");
+    let decode = decode.as_ref();
 
     // #1175: Node's `querystring.parse` returns an `Object.create(null)`
     // result so `__proto__` / `constructor` etc. are stored as own data
@@ -298,6 +299,7 @@ pub unsafe extern "C" fn js_querystring_parse(
     if input.is_empty() {
         return obj;
     }
+    let obj = scope.root_nanbox_f64(nanbox_object(obj));
 
     let pairs: Box<dyn Iterator<Item = &str>> = if sep.is_empty() {
         Box::new(std::iter::once(input.as_str()))
@@ -306,10 +308,10 @@ pub unsafe extern "C" fn js_querystring_parse(
     };
     let mut parsed = 0usize;
     for pair in pairs {
-        if let Some(limit) = max_keys {
-            if parsed >= limit {
-                break;
-            }
+        if let Some(limit) = max_keys
+            && parsed >= limit
+        {
+            break;
         }
         if pair.is_empty() {
             continue;
@@ -322,29 +324,41 @@ pub unsafe extern "C" fn js_querystring_parse(
                 None => (pair, ""),
             }
         };
-        let key_value = decode_parse_component(key_raw, decode);
-        let value = decode_parse_component(val_raw, decode);
-        let key = jsvalue_to_owned_string(key_value);
-        push_parsed_pair(obj, &key, value);
+        let pair_scope = RuntimeHandleScope::new();
+        let key_value = pair_scope.root_nanbox_f64(decode_parse_component(key_raw, decode));
+        let value = pair_scope.root_nanbox_f64(decode_parse_component(val_raw, decode));
+        let key = jsvalue_to_owned_string(key_value.get_nanbox_f64());
+        push_parsed_pair(&obj, &key, &value);
         parsed += 1;
     }
-    obj
+    object_of(&obj)
+}
+
+fn nanbox_object(obj: *mut ObjectHeader) -> f64 {
+    f64::from_bits(JSValue::pointer(obj as *const u8).bits())
+}
+
+/// The object that `handle` roots, where the collector left it.
+fn object_of(handle: &RuntimeHandle<'_>) -> *mut ObjectHeader {
+    JSValue::from_bits(handle.get_nanbox_f64().to_bits()).as_pointer::<ObjectHeader>()
+        as *mut ObjectHeader
 }
 
 /// Look up a callable option (`decodeURIComponent` / `encodeURIComponent`).
 /// Returns `Some(closure)` only when the slot holds a real ClosureHeader —
 /// non-callable values (or absent options) fall back to the built-in codec.
-unsafe fn resolve_codec_option(options: f64, name: &str) -> Option<*const ClosureHeader> {
-    let value = JSValue::from_bits(options.to_bits());
-    if !value.is_pointer() {
-        return None;
-    }
-    let obj = value.as_pointer::<ObjectHeader>() as *mut ObjectHeader;
-    if obj.is_null() {
+unsafe fn resolve_codec_option<'scope>(
+    scope: &'scope RuntimeHandleScope,
+    options: &RuntimeHandle<'_>,
+    name: &str,
+) -> Option<RuntimeHandle<'scope>> {
+    if !JSValue::from_bits(options.get_nanbox_f64().to_bits()).is_pointer()
+        || object_of(options).is_null()
+    {
         return None;
     }
     let key = intern_string(name);
-    let slot = js_object_get_field_by_name(obj, key);
+    let slot = js_object_get_field_by_name(object_of(options), key);
     if slot.is_undefined() || slot.is_null() || !slot.is_pointer() {
         return None;
     }
@@ -352,7 +366,7 @@ unsafe fn resolve_codec_option(options: f64, name: &str) -> Option<*const Closur
     if !is_closure_ptr(ptr) {
         return None;
     }
-    Some(ptr as *const ClosureHeader)
+    Some(scope.root_nanbox_f64(f64::from_bits(slot.bits())))
 }
 
 /// Node's querystring parser rewrites `+` to `%20` before invoking a custom
@@ -366,7 +380,7 @@ fn normalize_decode_component_input(input: &str) -> Cow<'_, str> {
     }
 }
 
-unsafe fn decode_parse_component(raw: &str, decode: Option<*const ClosureHeader>) -> f64 {
+unsafe fn decode_parse_component(raw: &str, decode: Option<&RuntimeHandle<'_>>) -> f64 {
     let Some(callback) = decode else {
         return nanbox_string(intern_string(&percent_decode(raw, true)));
     };
@@ -375,17 +389,22 @@ unsafe fn decode_parse_component(raw: &str, decode: Option<*const ClosureHeader>
         .unwrap_or_else(|| nanbox_string(intern_string(&percent_decode(raw, true))))
 }
 
-unsafe fn apply_decode_codec(callback: *const ClosureHeader, raw: &str) -> Option<f64> {
+unsafe fn apply_decode_codec(callback: &RuntimeHandle<'_>, raw: &str) -> Option<f64> {
     perry_runtime::exception::catch_js_throw(|| unsafe { call_codec(callback, raw) }).ok()
 }
 
 /// Call a user-supplied codec closure with `raw` and return its JS value.
-unsafe fn call_codec(callback: *const ClosureHeader, raw: &str) -> f64 {
+unsafe fn call_codec(callback: &RuntimeHandle<'_>, raw: &str) -> f64 {
     let arg = nanbox_string(intern_string(raw));
-    js_closure_call1(callback, perry_runtime::closure::plain_call_receiver(), arg)
+    let callback = JSValue::from_bits(callback.get_nanbox_f64().to_bits());
+    js_closure_call1(
+        callback.as_pointer::<ClosureHeader>(),
+        perry_runtime::closure::plain_call_receiver(),
+        arg,
+    )
 }
 
-unsafe fn apply_encode_codec(callback: *const ClosureHeader, raw: &str) -> String {
+unsafe fn apply_encode_codec(callback: &RuntimeHandle<'_>, raw: &str) -> String {
     jsvalue_to_owned_string(call_codec(callback, raw))
 }
 
@@ -400,17 +419,14 @@ unsafe fn jsvalue_to_owned_string(value: f64) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn resolve_max_keys(options: f64) -> Option<usize> {
-    let value = JSValue::from_bits(options.to_bits());
-    if !value.is_pointer() {
-        return Some(1000);
-    }
-    let obj = value.as_pointer::<ObjectHeader>();
-    if obj.is_null() {
+fn resolve_max_keys(options: &RuntimeHandle<'_>) -> Option<usize> {
+    if !JSValue::from_bits(options.get_nanbox_f64().to_bits()).is_pointer()
+        || object_of(options).is_null()
+    {
         return Some(1000);
     }
     let key = intern_string("maxKeys");
-    let max_keys = js_object_get_field_by_name(obj, key);
+    let max_keys = js_object_get_field_by_name(object_of(options), key);
     if max_keys.is_undefined() || max_keys.is_null() {
         return Some(1000);
     }
@@ -431,9 +447,7 @@ fn resolve_max_keys(options: f64) -> Option<usize> {
 ///   - first occurrence stores the decoded value
 ///   - second occurrence promotes to a 2-element array
 ///   - subsequent occurrences push onto the existing array
-unsafe fn push_parsed_pair(obj: *mut ObjectHeader, key: &str, value_f64: f64) {
-    let key_hdr = intern_string(key);
-
+unsafe fn push_parsed_pair(obj: &RuntimeHandle<'_>, key: &str, value: &RuntimeHandle<'_>) {
     // #1175: read the OWN-property value rather than going through
     // `js_object_get_field_by_name` (which walks the prototype chain) for
     // duplicate detection. The proto walk made keys shadowed on
@@ -459,12 +473,13 @@ unsafe fn push_parsed_pair(obj: *mut ObjectHeader, key: &str, value_f64: f64) {
     // about — returns undefined for the bogus inherited keys but the real
     // own value for genuinely-set keys.
     let key_bytes = key.as_bytes();
-    let obj_value = f64::from_bits((obj as u64) | 0x7FFD_0000_0000_0000);
-    let existing_bits =
-        js_object_get_own_field_or_undef(obj_value, key_bytes.as_ptr(), key_bytes.len()).to_bits();
+    let existing =
+        js_object_get_own_field_or_undef(obj.get_nanbox_f64(), key_bytes.as_ptr(), key_bytes.len());
+    let existing_bits = existing.to_bits();
 
     if existing_bits == JSValue::undefined().bits() {
-        js_object_set_field_by_name(obj, key_hdr, value_f64);
+        let key_hdr = intern_string(key);
+        js_object_set_field_by_name(object_of(obj), key_hdr, value.get_nanbox_f64());
         return;
     }
 
@@ -480,23 +495,27 @@ unsafe fn push_parsed_pair(obj: *mut ObjectHeader, key: &str, value_f64: f64) {
                 as *const perry_runtime::gc::GcHeader;
             if perry_runtime::gc_type_is_array!((*gc_hdr).obj_type) {
                 let arr = addr as *mut ArrayHeader;
-                js_array_push_f64(arr, value_f64);
+                js_array_push_f64(arr, value.get_nanbox_f64());
                 return;
             }
         }
     }
 
     // Promote: existing decoded value + new decoded value -> 2-element array.
-    let arr = js_array_alloc(0);
-    js_array_push_f64(arr, f64::from_bits(existing_bits));
-    js_array_push_f64(arr, value_f64);
-    let arr_boxed = JSValue::pointer(arr as *const u8);
-    js_object_set_field_by_name(obj, key_hdr, f64::from_bits(arr_boxed.bits()));
+    let scope = RuntimeHandleScope::new();
+    let both = [existing, value.get_nanbox_f64()].map(|item| scope.root_nanbox_f64(item));
+    let arr = js_array_alloc(2);
+    let arr = scope.root_nanbox_f64(f64::from_bits(JSValue::pointer(arr as *const u8).bits()));
+    for item in both {
+        js_array_push_f64(object_of(&arr).cast(), item.get_nanbox_f64());
+    }
+    let key_hdr = intern_string(key);
+    js_object_set_field_by_name(object_of(obj), key_hdr, arr.get_nanbox_f64());
 }
 
 /// `querystring.stringify(obj, sep?, eq?, options?)` → string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_querystring_stringify(
+pub(crate) unsafe extern "C" fn js_querystring_stringify(
     obj_arg: f64,
     sep_arg: f64,
     eq_arg: f64,
@@ -504,11 +523,17 @@ pub unsafe extern "C" fn js_querystring_stringify(
 ) -> f64 {
     // Default separators are the bytes Node uses; we read into UTF-8
     // strings instead of bytes since the chars are always ASCII.
+    // As in `js_querystring_parse`: the encoder is user code too.
+    let scope = RuntimeHandleScope::new();
+    let obj_arg = scope.root_nanbox_f64(obj_arg);
+    let eq_arg = scope.root_nanbox_f64(eq_arg);
+    let options = scope.root_nanbox_f64(options_arg);
     let sep = resolve_stringify_separator_str(sep_arg, "&");
-    let eq = resolve_stringify_separator_str(eq_arg, "=");
-    let encode = resolve_codec_option(options_arg, "encodeURIComponent");
+    let eq = resolve_stringify_separator_str(eq_arg.get_nanbox_f64(), "=");
+    let encode = resolve_codec_option(&scope, &options, "encodeURIComponent");
+    let encode = encode.as_ref();
 
-    let bits = obj_arg.to_bits();
+    let bits = obj_arg.get_nanbox_f64().to_bits();
     let top16 = bits >> 48;
     if top16 != 0x7FFD {
         // Not a POINTER_TAG — nothing to iterate. Node returns "" for
@@ -519,23 +544,22 @@ pub unsafe extern "C" fn js_querystring_stringify(
     if addr < 0x1000 {
         return nanbox_string(intern_string(""));
     }
-    let obj = addr as *mut ObjectHeader;
-
-    let keys = js_object_keys(obj as *const ObjectHeader);
+    let keys = js_object_keys(addr as *const ObjectHeader);
     if keys.is_null() {
         return nanbox_string(intern_string(""));
     }
 
     let mut out = String::new();
     let n = js_array_length(keys);
+    let keys = scope.root_nanbox_f64(f64::from_bits(JSValue::pointer(keys as *const u8).bits()));
     for i in 0..n {
-        let key_value = perry_runtime::array::js_array_get_f64(keys, i);
+        let key_value = perry_runtime::array::js_array_get_f64(object_of(&keys).cast(), i);
         let key = match nanboxed_to_string(key_value) {
             Some(s) => s,
             None => continue,
         };
         let key_hdr = intern_string(&key);
-        let value_bits = js_object_get_field_by_name(obj, key_hdr).bits();
+        let value_bits = js_object_get_field_by_name(object_of(&obj_arg), key_hdr).bits();
         append_stringify_value(&mut out, &key, value_bits, &sep, &eq, encode);
     }
     nanbox_string(intern_string(&out))
@@ -565,7 +589,7 @@ unsafe fn append_stringify_value(
     value_bits: u64,
     sep: &str,
     eq: &str,
-    encode: Option<*const ClosureHeader>,
+    encode: Option<&RuntimeHandle<'_>>,
 ) {
     let encode_with = |s: &str| -> String {
         match encode {
@@ -586,10 +610,11 @@ unsafe fn append_stringify_value(
                 as *const perry_runtime::gc::GcHeader;
             let is_array = perry_runtime::gc_type_is_array!((*gc_hdr).obj_type);
             if is_array {
-                let arr = addr as *mut ArrayHeader;
-                let n = js_array_length(arr);
+                let n = js_array_length(addr as *mut ArrayHeader);
+                let scope = RuntimeHandleScope::new();
+                let arr = scope.root_nanbox_f64(value_f64);
                 for i in 0..n {
-                    let elem = perry_runtime::array::js_array_get_f64(arr, i);
+                    let elem = perry_runtime::array::js_array_get_f64(object_of(&arr).cast(), i);
                     let elem_str = querystring_scalar_to_string(elem.to_bits());
                     if !out.is_empty() {
                         out.push_str(sep);
@@ -632,7 +657,7 @@ fn querystring_scalar_to_string(value_bits: u64) -> String {
         if hdr.is_null() {
             return String::new();
         }
-        return unsafe { nanboxed_to_string(nanbox_string(hdr)) }.unwrap_or_default();
+        return nanboxed_to_string(nanbox_string(hdr)).unwrap_or_default();
     }
     if value.is_number() {
         let n = value.as_number();
@@ -645,7 +670,7 @@ fn querystring_scalar_to_string(value_bits: u64) -> String {
         return n.to_string();
     }
     if value.is_any_string() {
-        return unsafe { nanboxed_to_string(f64::from_bits(value_bits)) }.unwrap_or_default();
+        return nanboxed_to_string(f64::from_bits(value_bits)).unwrap_or_default();
     }
     String::new()
 }

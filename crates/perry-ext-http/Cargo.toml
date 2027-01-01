@@ -24,7 +24,6 @@ perry-ext-net.workspace = true
 turnloop-http.workspace = true
 http = "1"
 rustls = { workspace = true, features = ["std", "ring", "tls12"] }
-rustls-pemfile.workspace = true
 # The client transport (`client_turnloop`): the rustls session that runs
 # `https:` above a turnloop socket, and the URL type requests are parsed into.
 url.workspace = true
@@ -32,14 +31,12 @@ url.workspace = true
 # `Bytes`.
 bytes.workspace = true
 serde_json.workspace = true
-perry-base64.workspace = true
+perry-codec.workspace = true
 httpdate = "1"
-p12 = "0.6"
-pkcs5 = { version = "0.8", features = ["alloc", "pbes2"] }
 ring = "0.17"
 webpki-roots = "1"
 
 [dev-dependencies]
 # GC and async test shims call runtime internals; production code uses only perry-ffi.
-perry-runtime = { workspace = true, features = ["default", "stdlib", "native-payload-test-census", "test-layout-descriptors"] }
+perry-runtime = { workspace = true, features = ["default", "stdlib", "native-payload-test-census", "test-layout-descriptors", "gc-test-hooks"] }
 perry-ffi = { workspace = true, features = ["runtime-link"] }

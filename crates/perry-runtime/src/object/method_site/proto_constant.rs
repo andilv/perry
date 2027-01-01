@@ -14,7 +14,7 @@
 //! `contract_violated`.
 
 use super::*;
-use crate::object::native_call_method::class_holder::{chain_method, ChainMethod, MethodKey};
+use crate::object::native_call_method::class_holder::{ChainMethod, MethodKey, chain_method};
 
 /// The receiver as the witness asks about it: a live object (not forwarded).
 /// Not the method site's `ordinary_receiver`, which also refuses objects a
@@ -84,7 +84,7 @@ pub unsafe extern "C-unwind" fn js_proto_constant_contract_check(
     }
     let proto = crate::object::js_object_get_prototype_of(recv).to_bits();
     let start = (proto & !crate::value::POINTER_MASK == crate::value::POINTER_TAG)
-        .then(|| (proto & crate::value::POINTER_MASK) as *const ObjectHeader)
+        .then_some((proto & crate::value::POINTER_MASK) as *const ObjectHeader)
         .filter(|p| !p.is_null());
     let Some(start) = start else {
         abort(recv, name, class_id, info, "receiver has no prototype");
@@ -227,7 +227,9 @@ mod tests {
             .unwrap();
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(output.status.signal(), Some(libc::SIGABRT));
-        assert!(String::from_utf8_lossy(&output.stderr)
-            .contains("an unshadowed receiver has an own property"));
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("an unshadowed receiver has an own property")
+        );
     }
 }

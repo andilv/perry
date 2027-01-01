@@ -1,5 +1,5 @@
 use super::*;
-use crate::fast_hash::{new_ptr_hash_map, new_ptr_hash_set, PtrHashMap};
+use crate::fast_hash::{PtrHashMap, new_ptr_hash_map, new_ptr_hash_set};
 use crate::object::class_image::ImageTable;
 use std::borrow::Cow;
 use std::sync::RwLock;
@@ -8,7 +8,7 @@ crate::cteval!(static);
 /// Register a class id so `js_value_typeof` can distinguish class refs
 /// (INT32-tagged with class_id payload) from real int32 numeric values.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_register_class_id(class_id: u32) {
+pub(crate) unsafe extern "C" fn js_register_class_id(class_id: u32) {
     if class_id == 0 {
         return;
     }
@@ -44,7 +44,11 @@ pub static CLASS_LENGTHS: ImageTable<RwLock<Option<PtrHashMap<u32, u32>>>> =
 /// id is a real class", which stays true for an anonymous one; only the null
 /// pointer and the reserved id 0 are rejected.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_register_class_name(class_id: u32, name_ptr: *const u8, name_len: u32) {
+pub(crate) unsafe extern "C" fn js_register_class_name(
+    class_id: u32,
+    name_ptr: *const u8,
+    name_len: u32,
+) {
     if class_id == 0 || name_ptr.is_null() {
         return;
     }
@@ -103,8 +107,8 @@ pub(crate) fn class_has_name(class_id: u32) -> bool {
 /// split the two because an enum costs 8 bytes on each of ~60,000 borrowed
 /// entries, and a bundle carries orders of magnitude fewer classes than
 /// functions, so a second table would buy nothing here.
-fn class_source_registry(
-) -> &'static std::sync::Mutex<std::collections::HashMap<u32, RegisteredClassSource>> {
+fn class_source_registry()
+-> &'static std::sync::Mutex<std::collections::HashMap<u32, RegisteredClassSource>> {
     static REGISTRY: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<u32, RegisteredClassSource>>,
     > = std::sync::OnceLock::new();
@@ -305,7 +309,7 @@ fn describe_dispatch_receiver(recv: f64) -> String {
             None => format!("class-ref (id {})", cid),
         };
     }
-    if top16 == 0x7FFF || top16 == 0x7FF9 {
+    if crate::value::is_string_bits(bits) {
         return "string".to_string();
     }
     if top16 == 0x7FFD {
@@ -360,10 +364,10 @@ pub(crate) fn text_decoder_bool_option(options: f64, name: &str) -> f64 {
     f64::from_bits(crate::value::JSValue::bool(crate::value::js_is_truthy(value_f64) != 0).bits())
 }
 
-pub(crate) const CLASS_ID_TEXT_ENCODER_STREAM: u32 = 0x7FFF_FF30;
-pub(crate) const CLASS_ID_TEXT_DECODER_STREAM: u32 = 0x7FFF_FF31;
-pub(crate) const CLASS_ID_COMPRESSION_STREAM: u32 = 0x7FFF_FF32;
-pub(crate) const CLASS_ID_DECOMPRESSION_STREAM: u32 = 0x7FFF_FF33;
+pub const CLASS_ID_TEXT_ENCODER_STREAM: u32 = 0x7FFF_FF30;
+pub const CLASS_ID_TEXT_DECODER_STREAM: u32 = 0x7FFF_FF31;
+pub const CLASS_ID_COMPRESSION_STREAM: u32 = 0x7FFF_FF32;
+pub const CLASS_ID_DECOMPRESSION_STREAM: u32 = 0x7FFF_FF33;
 
 pub(crate) unsafe fn text_encoding_stream_new_with_constructor(
     constructor: f64,
@@ -414,29 +418,32 @@ pub(crate) unsafe fn test_text_encoding_stream_new_with_constructor(
     text_encoding_stream_new_with_constructor(constructor, class_id)
 }
 
+/// # Safety
+/// The runtime of the calling thread must be initialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_text_encoder_stream_new() -> f64 {
     text_encoding_stream_new(b"TextEncoderStream", CLASS_ID_TEXT_ENCODER_STREAM)
 }
 
+/// # Safety
+/// The runtime of the calling thread must be initialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_text_decoder_stream_new() -> f64 {
     text_encoding_stream_new(b"TextDecoderStream", CLASS_ID_TEXT_DECODER_STREAM)
 }
 
+/// # Safety
+/// The runtime of the calling thread must be initialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_compression_stream_new() -> f64 {
     text_encoding_stream_new(b"CompressionStream", CLASS_ID_COMPRESSION_STREAM)
 }
 
+/// # Safety
+/// The runtime of the calling thread must be initialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_decompression_stream_new() -> f64 {
     text_encoding_stream_new(b"DecompressionStream", CLASS_ID_DECOMPRESSION_STREAM)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_text_encoding_stream_new() -> f64 {
-    js_text_encoder_stream_new()
 }
 
 #[cfg(test)]

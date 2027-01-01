@@ -10,15 +10,31 @@
 use std::cell::{Cell, RefCell};
 use std::sync::{Mutex, OnceLock};
 mod absent;
-pub(crate) use absent::absent_key;
+pub(crate) use absent::{absent_key, known_number};
 mod coverage;
 pub(crate) mod life;
 pub(crate) mod life_measure;
 pub(crate) mod zero_sign;
 pub use coverage::take_manifest;
-pub(crate) use coverage::{consumed, Fact};
+pub(crate) use coverage::{Fact, consumed};
 #[cfg(feature = "llvm-inprocess")]
 pub(crate) use coverage::{emitted, optimized};
+
+static COMPILE_SHA: OnceLock<&'static str> = OnceLock::new();
+
+/// Names the commit the compiler was built from, for the `compile_sha` field of
+/// the reports. The perry binary holds the value and says it once, when it
+/// starts: were it built into this crate, every commit would recompile it.
+pub fn set_compile_sha(sha: &'static str) {
+    COMPILE_SHA
+        .set(sha)
+        .expect("the compiler's commit is named once");
+}
+
+/// The commit perry named; only this crate's own tests run without one.
+fn compile_sha() -> &'static str {
+    COMPILE_SHA.get().copied().unwrap_or("unknown")
+}
 
 /// A solver site identity, without a second derivation or display-string parsing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,12 +152,44 @@ pub(crate) fn dead_site(ctx: &mut FnCtx<'_>, e: &Expr) {
     );
 }
 
+/// The value of a located read or call is one the facts describe
+/// (`ElisionFacts::value_kinds`): the witness of every fact drawn from the
+/// node the value flows into. A site whose node holds nothing says that it
+/// never completes normally, so it reports when reached, whatever the value.
+/// A discarded value (`used` false) may be lowered to a placeholder: only
+/// that last claim is tested.
+pub(crate) fn value_kinds(ctx: &mut FnCtx<'_>, e: &Expr, value: &str, used: bool) {
+    if !enabled() || ctx.wpfacts.value_kinds.is_empty() {
+        return;
+    }
+    let Some(at) = e.value_site() else {
+        return;
+    };
+    let Some(&kinds) = ctx.wpfacts.value_kinds.get(&at) else {
+        return;
+    };
+    if kinds != 0 && !used {
+        return;
+    }
+    let expectation = format!("the value is one of the kinds {kinds:#x}");
+    let site = raw_site(ctx, "ValueKinds", Some(&at.1), &[], &expectation);
+    ctx.block().call_void(
+        "perry_verify_facts_value",
+        &[
+            (DOUBLE, value),
+            (I64, &kinds.to_string()),
+            (I64, &site.pointer),
+            (I64, site.len.as_deref().unwrap()),
+        ],
+    );
+}
+
 use perry_hir::Expr;
 
 use crate::expr::FnCtx;
 use crate::module::LlModule;
 use crate::nanbox::POINTER_MASK_I64;
-use crate::types::{LlvmType, DOUBLE, I64};
+use crate::types::{DOUBLE, I64, LlvmType};
 
 /// The facts-verification build was asked for.
 pub fn enabled() -> bool {
@@ -185,7 +233,7 @@ pub(crate) fn family_global_read(ctx: &mut FnCtx<'_>, name: &str) {
         return;
     }
     use perry_runtime_manifest::families;
-    let claimed = families::entry_families(name).unwrap_or(0) & ctx.wpfacts.family_never;
+    let claimed = families::entry_families(name).unwrap_or(0) & ctx.wpfacts.family_never.get();
     if claimed == 0 || families::entry_root(name) != name {
         return;
     }
@@ -234,6 +282,162 @@ thread_local! {
 /// The value of `PERRY_FACTS_DCE` decides removal: on only when it is `1`.
 pub fn dce_switch(value: Option<&str>) -> bool {
     value == Some("1")
+}
+
+/// A body the whole-program reach calls inactive is compiled small: every
+/// access in it is a call of the runtime's complete operation, with no inline
+/// arm. It means the same, so a reach that misses a call costs speed only.
+/// `PERRY_FACTS_COLD=0` compiles it like any other (measurement arm);
+/// `=all` compiles every body small, which is how the form is tested: no
+/// program should reach it otherwise.
+fn cold_bodies_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PERRY_FACTS_COLD").as_deref() != Ok("0"))
+}
+
+fn all_bodies_cold() -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    *ALL.get_or_init(|| std::env::var("PERRY_FACTS_COLD").as_deref() == Ok("all"))
+}
+
+/// The bodies' classification is read by something other than verification.
+pub fn body_classes_used() -> bool {
+    dce_enabled() || cold_bodies_enabled()
+}
+
+thread_local! {
+    static RUNS: Cell<Runs> = const { Cell::new(Runs::Often) };
+}
+
+/// How often the code being lowered runs, as far as the lowering knows.
+#[derive(Clone, Copy, PartialEq)]
+enum Runs {
+    Often,
+    Never,
+    /// Once, and in no loop. `usual_outline`: whether property access is
+    /// outlined in the module's other code.
+    Once {
+        usual_outline: bool,
+    },
+}
+
+/// Whether the code being lowered is in a body that never runs, or runs once
+/// (`run_once`).
+pub(crate) fn in_cold_body() -> bool {
+    RUNS.with(Cell::get) != Runs::Often
+}
+
+/// Whether the code being lowered runs once, and is in no loop.
+pub(crate) fn in_run_once_code() -> bool {
+    matches!(RUNS.with(Cell::get), Runs::Once { .. })
+}
+
+/// Whether property access is outlined here only because the code runs once.
+pub(crate) fn outlined_by_run_once() -> bool {
+    RUNS.with(Cell::get)
+        == Runs::Once {
+            usual_outline: false,
+        }
+}
+
+thread_local! {
+    /// The module's functions that run once besides its top level.
+    static RUN_ONCE_IDS: std::cell::RefCell<std::collections::HashSet<u32>> =
+        std::cell::RefCell::default();
+}
+
+pub(crate) fn set_run_once_functions(ids: std::collections::HashSet<u32>) {
+    RUN_ONCE_IDS.with(|set| *set.borrow_mut() = ids);
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static REPEATED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Until dropped, this thread lowers top-level code as code that can run many
+/// times, for a test that reads the fast paths of a top-level statement.
+#[cfg(any(test, feature = "testing"))]
+pub struct RepeatedTopLevel(bool);
+
+#[cfg(any(test, feature = "testing"))]
+impl RepeatedTopLevel {
+    pub fn pin() -> Self {
+        RepeatedTopLevel(REPEATED.with(|c| c.replace(true)))
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl Drop for RepeatedTopLevel {
+    fn drop(&mut self) {
+        REPEATED.with(|c| c.set(self.0));
+    }
+}
+
+/// Until dropped, the code being lowered has the form that `enter` gave it.
+#[must_use]
+pub(crate) struct ColdBody {
+    runs: Runs,
+    outline: bool,
+}
+
+impl ColdBody {
+    fn enter(runs: Runs, outline: bool) -> Self {
+        let before = ColdBody {
+            runs: RUNS.with(|c| c.replace(runs)),
+            outline: crate::codegen::full_outline_ic_enabled(),
+        };
+        crate::codegen::set_full_outline_ic(outline);
+        before
+    }
+
+    fn unchanged() -> Self {
+        let outline = crate::codegen::full_outline_ic_enabled();
+        Self::enter(RUNS.with(Cell::get), outline)
+    }
+}
+
+impl Drop for ColdBody {
+    fn drop(&mut self) {
+        RUNS.with(|c| c.set(self.runs));
+        crate::codegen::set_full_outline_ic(self.outline);
+    }
+}
+
+/// Lowers what follows, until dropped, as code that runs once: small, since a
+/// fast path costs more to compile than one execution saves.
+pub(crate) fn run_once(lf: &mut crate::function::LlFunction) -> ColdBody {
+    #[cfg(any(test, feature = "testing"))]
+    if REPEATED.with(Cell::get) {
+        return ColdBody::unchanged();
+    }
+    lf.runs_once = true;
+    let usual_outline = crate::codegen::full_outline_ic_enabled();
+    ColdBody::enter(Runs::Once { usual_outline }, true)
+}
+
+/// A loop of a run-once body is lowered as in any other body.
+pub(crate) fn in_loop(lf: &mut crate::function::LlFunction) -> Option<ColdBody> {
+    let Runs::Once { usual_outline } = RUNS.with(Cell::get) else {
+        return None;
+    };
+    lf.runs_once = false;
+    Some(ColdBody::enter(Runs::Often, usual_outline))
+}
+
+/// Lowers what follows, until dropped, as the body `id` of `lf`: small if it
+/// never runs or runs once, and marked for `inprocess/never_runs.rs`.
+pub(crate) fn cold_body(lf: &mut crate::function::LlFunction, id: u32) -> ColdBody {
+    if cold_bodies_enabled() && (all_bodies_cold() || inactive(id, "")) {
+        lf.never_runs = true;
+        return ColdBody::enter(Runs::Never, true);
+    }
+    if RUN_ONCE_IDS.with(|ids| ids.borrow().contains(&id)) {
+        return run_once(lf);
+    }
+    lf.never_runs = RUNS.with(Cell::get) == Runs::Never;
+    // A body of its own, also inside code that runs once.
+    in_loop(lf).unwrap_or_else(ColdBody::unchanged)
 }
 
 #[cfg(test)]
@@ -547,7 +751,7 @@ fn raw_site_inner(
         "key": key, "verdict": verdict,
         "proven_receivers": receivers,
         "copy": {"body": ctx.func.name, "site":COPY_SITE.with(|s| s.get()), "emission": ordinal},
-        "compile_sha": option_env!("PERRY_BUILD_GIT_SHA").unwrap_or("unknown"),
+        "compile_sha": compile_sha(),
         "expectation": expectation,
     });
     if let Some(predicate) = predicate {
@@ -575,7 +779,7 @@ pub(crate) fn raw_entry_site(prefix: &str, copy: &str, fact: Fact, what: &str) -
         "marker": "PERRY_FALSE_PROOF", "module": name, "byte_offset": null,
         "key": what, "verdict": fact.name(), "proven_receivers": [],
         "copy": {"body": copy, "site": null, "emission": ordinal},
-        "compile_sha": option_env!("PERRY_BUILD_GIT_SHA").unwrap_or("unknown"),
+        "compile_sha": compile_sha(),
         "expectation": what, "predicate": fact.name(),
     });
     let mut bytes = serde_json::to_vec(&metadata).expect("static verification metadata");
@@ -611,6 +815,8 @@ pub(crate) fn check(
     ctx.block().call(result, name, &operands)
 }
 
+mod builtin_member;
+pub(crate) use builtin_member::{builtin_member, builtin_method, builtin_method_of_local};
 mod native;
 pub(crate) use native::native_return;
 
@@ -638,7 +844,7 @@ pub(crate) fn bodies(view: &crate::codegen::ProgramFactsView) {
             }
         });
     }
-    if !enabled() && !dce_enabled() {
+    if !enabled() && !body_classes_used() {
         return;
     }
     let name = view.verification_module.clone().unwrap_or_default();
@@ -650,14 +856,20 @@ pub(crate) fn bodies(view: &crate::codegen::ProgramFactsView) {
 /// The module's body classifications as a parallel lowering worker must see
 /// them (`codegen::callable_workers`): without them a worker emits every
 /// inactive body in full, so dead-body removal would depend on whether the
-/// module's callables were lowered on one thread or several.
+/// module's callables were lowered on one thread or several. The same holds
+/// for the functions that run once.
 ///
 /// A contract build also names each witness site from the module's name
 /// and line starts (`here`), so the worker gets those too. A verification
 /// build lowers serially (its ordinals and records are per module), so the
 /// copy is read-only.
 #[derive(Clone)]
-pub(crate) struct CallableState(Option<Bodies>, Option<Module>, #[cfg(test)] bool);
+pub(crate) struct CallableState(
+    Option<Bodies>,
+    Option<Module>,
+    std::collections::HashSet<u32>,
+    #[cfg(test)] bool,
+);
 
 pub(crate) fn callable_state() -> CallableState {
     let module = if witnesses() && !enabled() {
@@ -668,6 +880,7 @@ pub(crate) fn callable_state() -> CallableState {
     CallableState(
         BODIES.with(|b| b.borrow().clone()),
         module,
+        RUN_ONCE_IDS.with(|ids| ids.borrow().clone()),
         #[cfg(test)]
         DCE_FOR_TESTS.with(Cell::get),
     )
@@ -677,8 +890,9 @@ impl CallableState {
     pub(crate) fn install(&self) {
         BODIES.with(|b| *b.borrow_mut() = self.0.clone());
         MODULE.with(|m| *m.borrow_mut() = self.1.clone());
+        set_run_once_functions(self.2.clone());
         #[cfg(test)]
-        DCE_FOR_TESTS.with(|d| d.set(self.2));
+        DCE_FOR_TESTS.with(|d| d.set(self.3));
     }
 }
 
@@ -704,7 +918,12 @@ mod callable_state_tests {
         SITE.with(|s| s.set(Some((13, "call"))));
         let serial = here();
         assert_eq!(serial, "m.ts:2:3 call");
-        let state = CallableState(None, MODULE.with(|m| m.borrow().clone()), false);
+        let state = CallableState(
+            None,
+            MODULE.with(|m| m.borrow().clone()),
+            Default::default(),
+            false,
+        );
         let worker = std::thread::spawn(move || {
             state.install();
             SITE.with(|s| s.set(Some((13, "call"))));
@@ -723,16 +942,30 @@ mod callable_state_tests {
 fn inactive(id: u32, name: &str) -> bool {
     BODIES.with(|b| {
         let b = b.borrow();
-        let Some((module, bodies)) = b.as_ref() else {
-            return false;
-        };
-        let name = if id == u32::MAX {
-            format!("{module}:{name}")
-        } else {
-            String::new()
-        };
-        bodies.get(&(id, name)) == Some(&false)
+        let inactive = b
+            .as_ref()
+            .is_some_and(|(module, bodies)| is_inactive(module, bodies, id, name));
+        crate::read_log::note(
+            || crate::read_log::Query::InactiveBody(id, name.to_string()),
+            || crate::read_log::answer_hash(&inactive),
+        );
+        inactive
     })
+}
+
+/// [`inactive`] in the classifications of `module`.
+pub(crate) fn is_inactive(
+    module: &str,
+    bodies: &std::collections::BTreeMap<(u32, String), bool>,
+    id: u32,
+    name: &str,
+) -> bool {
+    let name = if id == u32::MAX {
+        format!("{module}:{name}")
+    } else {
+        String::new()
+    };
+    bodies.get(&(id, name)) == Some(&false)
 }
 
 /// Removal: an inactive body's entry traps. `llvm.trap` is noreturn, so the
@@ -794,7 +1027,7 @@ pub(crate) fn raw_body_entry(lf: &mut crate::function::LlFunction, id: u32) {
     });
     let meta = serde_json::json!({"marker":"PERRY_FALSE_PROOF", "module":module,
         "byte_offset":null, "key":"<entry>", "verdict":"Activation", "proven_receivers":[],
-        "copy":{"body":lf.name,"emission":ordinal}, "compile_sha":option_env!("PERRY_BUILD_GIT_SHA").unwrap_or("unknown")});
+        "copy":{"body":lf.name,"emission":ordinal}, "compile_sha":compile_sha()});
     let mut bytes = serde_json::to_vec(&meta).unwrap();
     bytes.pop();
     let (ptr, len) = raw_bytes("__perry_body", &bytes);

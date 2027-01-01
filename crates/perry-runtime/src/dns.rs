@@ -13,9 +13,9 @@ use std::sync::{LazyLock, Mutex};
 
 use crate::dns_resolver::{self, DnsError, QueryType};
 
-use crate::closure::{js_closure_alloc, ClosureHeader};
-use crate::object::{js_object_alloc, js_object_set_field_by_name, ObjectHeader};
-use crate::value::{js_nanbox_pointer, JSValue, TAG_NULL, TAG_UNDEFINED};
+use crate::closure::{ClosureHeader, js_closure_alloc};
+use crate::object::{ObjectHeader, js_object_alloc, js_object_set_field_by_name};
+use crate::value::{JSValue, TAG_NULL, TAG_UNDEFINED, js_nanbox_pointer};
 
 mod ffi;
 pub(crate) use ffi::dispatch_export;
@@ -140,7 +140,7 @@ fn array_value_from_values(values: &[f64]) -> f64 {
 }
 
 fn string_array_value(values: &[&str]) -> f64 {
-    let values: Vec<f64> = values.iter().map(|value| str_value(value)).collect();
+    let values: crate::gc::HeldValues = values.iter().map(|value| str_value(value)).collect();
     array_value_from_values(&values)
 }
 
@@ -170,12 +170,8 @@ fn numeric_value(value: f64) -> Option<f64> {
 }
 
 fn closure_ptr_from_value(value: f64) -> Option<*const ClosureHeader> {
-    let js_value = JSValue::from_bits(value.to_bits());
-    if !js_value.is_pointer() {
-        return None;
-    }
-    let ptr = js_value.as_pointer::<u8>() as usize;
-    crate::closure::is_closure_ptr(ptr).then_some(ptr as *const ClosureHeader)
+    let callback = crate::closure::extract_closure_ptr(value);
+    (!callback.is_null()).then_some(callback)
 }
 
 fn is_callable_value(value: f64) -> bool {
@@ -215,11 +211,7 @@ fn array_ptr_from_value(value: f64) -> Option<*const crate::array::ArrayHeader> 
         return None;
     }
     let arr = crate::array::clean_arr_ptr(js_value.as_pointer::<crate::array::ArrayHeader>());
-    if arr.is_null() {
-        None
-    } else {
-        Some(arr)
-    }
+    if arr.is_null() { None } else { Some(arr) }
 }
 
 fn throw_invalid_servers_array(value: f64) -> ! {
@@ -248,11 +240,7 @@ fn parse_port(port: &str) -> Option<u16> {
         return None;
     }
     let parsed = port.parse::<u16>().ok()?;
-    if parsed == 0 {
-        None
-    } else {
-        Some(parsed)
-    }
+    if parsed == 0 { None } else { Some(parsed) }
 }
 
 fn format_ipv4_server(ip: Ipv4Addr, port: Option<u16>) -> String {
@@ -291,11 +279,11 @@ fn normalize_dns_server(server: &str) -> Option<String> {
         return Some(format_ipv6_server(ip, port));
     }
 
-    if let Some((host, port)) = server.rsplit_once(':') {
-        if !host.contains(':') {
-            let ip = host.parse::<Ipv4Addr>().ok()?;
-            return Some(format_ipv4_server(ip, Some(parse_port(port)?)));
-        }
+    if let Some((host, port)) = server.rsplit_once(':')
+        && !host.contains(':')
+    {
+        let ip = host.parse::<Ipv4Addr>().ok()?;
+        return Some(format_ipv4_server(ip, Some(parse_port(port)?)));
     }
 
     None
@@ -401,37 +389,34 @@ fn invalid_arg_value_received(value: f64) -> String {
     if js_value.is_bool() {
         return if js_value.as_bool() { "true" } else { "false" }.to_string();
     }
-    if let Some(text) = crate::string::key_object_inspected(value) {
-        return text.to_string();
-    }
     if let Some(s) = js_string_to_rust(value) {
         return format!("'{s}'");
     }
     if js_value.is_number() {
         return value.to_string();
     }
-    "{}".to_string()
+    js_string_to_rust(crate::builtins::key_as_text(value)).unwrap_or_else(|| "{}".to_string())
 }
 
 fn type_error_value(message: &str, code: &'static str) -> crate::error::CoreError {
     let msg = crate::string::js_string_from_bytes(message.as_ptr(), message.len() as u32);
     crate::node_submodules::register_error_code_pub(msg, code);
-    let err = crate::error::CoreError::type_error(msg);
-    err
+
+    crate::error::CoreError::type_error(msg)
 }
 
 fn range_error_value(message: &str, code: &'static str) -> crate::error::CoreError {
     let msg = crate::string::js_string_from_bytes(message.as_ptr(), message.len() as u32);
     crate::node_submodules::register_error_code_pub(msg, code);
-    let err = crate::error::CoreError::range_error(msg);
-    err
+
+    crate::error::CoreError::range_error(msg)
 }
 
 fn plain_error_value(message: &str, code: &'static str) -> crate::error::CoreError {
     let msg = crate::string::js_string_from_bytes(message.as_ptr(), message.len() as u32);
     crate::node_submodules::register_error_code_pub(msg, code);
-    let err = crate::error::CoreError::error(msg);
-    err
+
+    crate::error::CoreError::error(msg)
 }
 
 fn throw_error_value(value: crate::error::CoreError) -> ! {
@@ -614,12 +599,7 @@ fn resolver_object_from_handle(handle: i64) -> Option<*mut ObjectHeader> {
     if handle == 0 {
         return None;
     }
-    let bits = handle as u64;
-    let ptr = if (bits >> 48) >= 0x7FF8 {
-        (bits & 0x0000_FFFF_FFFF_FFFF) as *mut ObjectHeader
-    } else {
-        bits as *mut ObjectHeader
-    };
+    let ptr = crate::value::addr_class::word_payload_addr(handle as u64) as *mut ObjectHeader;
     if ptr.is_null() || (ptr as usize) < crate::gc::GC_HEADER_SIZE + 0x1000 {
         None
     } else {
@@ -754,8 +734,8 @@ fn dns_query_error_value(
     crate::node_submodules::register_error_code_pub(msg, code);
     crate::node_submodules::register_error_syscall(msg, syscall);
     crate::node_submodules::register_error_hostname(msg, hostname.to_string());
-    let err = crate::error::CoreError::error(msg);
-    err
+
+    crate::error::CoreError::error(msg)
 }
 
 fn resolve_error_value(kind: RecordKind, host: &str, err: DnsError) -> crate::error::CoreError {
@@ -893,6 +873,18 @@ fn parse_lookup_options(value: f64) -> Result<LookupOptions, crate::error::CoreE
     ))
 }
 
+#[cfg(test)]
+#[test]
+fn lookup_preserves_an_ipv6_zone_without_resolving_the_interface() {
+    let literal = "fe80::1%lo0";
+    for lookup in [lookup_addresses, deterministic_lookup_addresses] {
+        let addresses = lookup(literal, 0).expect("scoped literal");
+        assert_eq!(addresses.len(), 1);
+        assert_eq!(addresses[0].family, 6);
+        assert_eq!(addresses[0].address, literal);
+    }
+}
+
 fn deterministic_lookup_addresses(
     hostname: &str,
     family: i32,
@@ -904,14 +896,12 @@ fn deterministic_lookup_addresses(
             _ => default_loopback_addresses(),
         });
     }
-    if let Ok(addr) = hostname.parse::<IpAddr>() {
-        let resolved_family = if addr.is_ipv4() { 4 } else { 6 };
-        if family == 0 || family == resolved_family {
-            return Ok(vec![ResolvedAddress {
-                address: hostname.to_string(),
-                family: resolved_family,
-            }]);
-        }
+    let resolved_family = crate::net_validate::classify_ip(hostname);
+    if resolved_family != 0 && (family == 0 || family == resolved_family) {
+        return Ok(vec![ResolvedAddress {
+            address: hostname.to_string(),
+            family: resolved_family,
+        }]);
     }
     Err(dns_not_found_error(hostname))
 }
@@ -939,8 +929,8 @@ fn lookup_addresses(
         return deterministic_lookup_addresses(hostname, family);
     }
     // Node returns IP literals verbatim without consulting the resolver.
-    if let Ok(addr) = hostname.parse::<IpAddr>() {
-        let resolved_family = if addr.is_ipv4() { 4 } else { 6 };
+    let resolved_family = crate::net_validate::classify_ip(hostname);
+    if resolved_family != 0 {
         if family == 0 || family == resolved_family {
             return Ok(vec![ResolvedAddress {
                 address: hostname.to_string(),
@@ -1030,14 +1020,15 @@ fn lookup_result(address: &ResolvedAddress) -> f64 {
 }
 
 fn lookup_all_result(addresses: &[ResolvedAddress]) -> f64 {
-    let values: Vec<f64> = addresses.iter().map(lookup_result).collect();
+    let values: crate::gc::HeldValues = addresses.iter().map(lookup_result).collect();
     array_value_from_values(&values)
 }
 
+/// Node calls the callback on the request object, so `this` is an object.
 fn queue_callback(callback_value: f64, args: &[f64], provider_type: &'static str) {
     let callback = closure_ptr_from_value(callback_value)
         .unwrap_or_else(|| throw_error_value(invalid_callback_error(callback_value)));
-    crate::timer::schedule_native_callback(callback as i64, args, provider_type);
+    crate::timer::schedule_native_job_callback(callback as i64, args, provider_type);
 }
 
 fn lookup_value(hostname: &str, options: LookupOptions) -> Result<f64, crate::error::CoreError> {
@@ -1052,17 +1043,15 @@ fn lookup_value(hostname: &str, options: LookupOptions) -> Result<f64, crate::er
 fn lookup_callback_values(
     hostname: &str,
     options: LookupOptions,
-) -> Result<Vec<f64>, crate::error::CoreError> {
+) -> Result<crate::gc::HeldValues, crate::error::CoreError> {
     let addresses = lookup_addresses(hostname, options.family)?;
     if options.all {
-        Ok(vec![null_value(), lookup_all_result(&addresses)])
+        let values = [null_value(), lookup_all_result(&addresses)];
+        Ok(values[..].into())
     } else {
         let first = &addresses[0];
-        Ok(vec![
-            null_value(),
-            str_value(&first.address),
-            first.family as f64,
-        ])
+        let values = [null_value(), str_value(&first.address), first.family as f64];
+        Ok(values[..].into())
     }
 }
 

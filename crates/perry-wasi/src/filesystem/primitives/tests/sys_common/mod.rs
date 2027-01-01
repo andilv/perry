@@ -1,5 +1,4 @@
 // Adapted from Wasmtime 48.0.5; Apache-2.0 WITH LLVM-exception. See PROVENANCE.md.
-#![allow(unused_imports)]
 
 mod symlink_junction;
 
@@ -7,7 +6,6 @@ pub mod io;
 
 pub use symlink_junction::*;
 
-#[allow(unused)]
 macro_rules! check {
     ($e:expr_2021) => {
         match $e {
@@ -36,14 +34,12 @@ macro_rules! error {
 }
 
 #[cfg(any(unix, target_os = "wasi"))]
-#[allow(unused)]
 macro_rules! error {
     ($e:expr_2021, $s:expr_2021) => {
         error_contains!($e, $s)
     };
 }
 
-#[allow(unused)]
 macro_rules! error_contains {
     ($e:expr_2021, $s:expr_2021) => {
         match $e {
@@ -86,7 +82,7 @@ pub fn symlink_supported() -> bool {
         }
     };
     std::fs::remove_file(&src).unwrap();
-    return result;
+    result
 }
 
 #[cfg(not(windows))]

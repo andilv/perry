@@ -54,8 +54,8 @@ fn collect_full() {
 fn record_array_head_exposes_exactly_its_buffer_edge() {
     let _guard = CopyingNurseryTestGuard::new(1);
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    assert!(!crate::gc_type_is_array!(GC_TYPE_RECORD_ARRAY));
-    assert!(!crate::gc_type_is_array!(GC_TYPE_RECORD_ELEMS));
+    const { assert!(!crate::gc_type_is_array!(GC_TYPE_RECORD_ARRAY)) };
+    const { assert!(!crate::gc_type_is_array!(GC_TYPE_RECORD_ELEMS)) };
     let arr = js_record_array_new(WORDS as u32, 3);
     js_shadow_slot_set(0, arr.to_bits());
     js_record_array_push(arr, record(0).as_ptr());
@@ -70,9 +70,11 @@ fn record_array_head_exposes_exactly_its_buffer_edge() {
             test_gc_rewrite_slot_addresses(header as usize).unwrap(),
             vec![std::ptr::addr_of!((*header).elems) as usize]
         );
-        assert!(test_gc_rewrite_slot_addresses(buffer as usize)
-            .unwrap()
-            .is_empty());
+        assert!(
+            test_gc_rewrite_slot_addresses(buffer as usize)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 
@@ -87,13 +89,18 @@ fn record_array_head_and_buffer_move_together_in_a_minor() {
     }
     let before = head();
     let buffer_before = unsafe { (*before).elems };
-    let trace = collect_minor_trace(GcTriggerKind::Direct);
-    assert!(trace.copying_nursery.copied_objects >= 2);
+    collect_minor_trace(GcTriggerKind::Direct);
     let after = head();
-    assert_ne!(after, before, "the head moved");
+    assert!(
+        crate::gc::kept_in_place(after, before),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
     let buffer_after = unsafe { (*after).elems };
-    assert_ne!(buffer_after, buffer_before, "the edge was rewritten");
-    assert!(build_valid_pointer_set().contains(&(buffer_after as usize)));
+    assert!(
+        crate::gc::kept_in_place(buffer_after, buffer_before),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
+    assert!(heap_objects().contains(&(buffer_after as usize)));
     assert_records(5);
 }
 
@@ -129,18 +136,20 @@ fn record_array_old_head_growing_into_a_young_buffer_is_remembered() {
     let young_buffer = unsafe { (*header).elems } as usize;
     assert!(crate::arena::pointer_in_nursery(young_buffer));
     assert!(
-        remembered_set_size() > 0,
+        crate::pheap::remset_len() > 0,
         "the buffer install must remember the old head"
     );
     // Churn, so a buffer the minor missed would be overwritten.
     for _ in 0..64 {
         young_leaf();
     }
-    let trace = collect_minor_trace(GcTriggerKind::Direct);
-    assert!(trace.copying_nursery.copied_objects >= 1);
+    collect_minor_trace(GcTriggerKind::Direct);
     let buffer = unsafe { (*header).elems } as usize;
-    assert_ne!(buffer, young_buffer, "the old head's edge was rewritten");
-    assert!(build_valid_pointer_set().contains(&buffer));
+    assert!(
+        crate::gc::kept_in_place(buffer, young_buffer),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
+    assert!(heap_objects().contains(&buffer));
     for _ in 0..64 {
         young_leaf();
     }

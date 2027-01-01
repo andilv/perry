@@ -559,7 +559,6 @@ fn test_array_push_f64_grow_path_preserves_value_and_forwarding() {
 fn stale_array_reference_survives_three_growths_and_forced_minor_gc() {
     let _copying_nursery = crate::gc::CopyingNurseryTestGuard::new(0);
     let _triggers = crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force_evacuation = crate::gc::knob_overrides::ForcedEvacuationTestGuard::on();
     let _verify_evacuation = crate::gc::knob_overrides::VerifyEvacuationTestGuard::on();
     crate::gc::register_runtime_handle_root_scanner_for_tests();
     let initial = js_array_alloc(0);
@@ -571,7 +570,7 @@ fn stale_array_reference_survives_three_growths_and_forced_minor_gc() {
     for i in 0..65u32 {
         head = js_array_push_f64(head, i as f64);
     }
-    assert_ne!(head, initial);
+    assert_ne!(head, initial, "array grew into a new cell");
     assert_eq!(clean_arr_ptr_mut(initial), head);
     assert_eq!(js_array_length(initial), 65);
     for i in 0..65u32 {
@@ -584,19 +583,21 @@ fn stale_array_reference_survives_three_growths_and_forced_minor_gc() {
     // head and remains usable.
     let scope = crate::gc::RuntimeHandleScope::new();
     let root = scope.root_raw_mut_ptr(head);
+    // A program's stale reference is a root: it keeps its stub.
+    let _alias = scope.root_raw_const_ptr(initial);
     let pre_gc_head = head;
-    let cycles_before = crate::gc::copying_minor_cycles();
+    let cycles_before = crate::gc::collections_run();
     let (_, rooted_head) = root.across_mut::<ArrayHeader, _>(|| {
         let _ = crate::gc::gc_collect_minor();
     });
-    let cycles_after = crate::gc::copying_minor_cycles();
+    let cycles_after = crate::gc::collections_run();
     assert!(
         cycles_after > cycles_before,
         "forced collection must complete a copying minor"
     );
-    assert_ne!(
-        rooted_head, pre_gc_head,
-        "forced evacuation must move the live array head"
+    assert!(
+        crate::gc::kept_in_place(rooted_head, pre_gc_head),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
     );
     assert_eq!(
         clean_arr_ptr_mut(initial),
@@ -774,6 +775,83 @@ fn test_numeric_array_mark_canonicalizes_int32_and_nan_inline() {
         assert_eq!(raw_slot_bits(arr, 0), (-17.0f64).to_bits());
         assert_eq!(raw_slot_bits(arr, 1), f64::NAN.to_bits());
         assert_eq!(raw_slot_bits(arr, 2), (-0.0f64).to_bits());
+    }
+}
+
+/// Marking checks and rewrites in one pass: a slot that is not a number, at
+/// any position, leaves no numeric claim behind and keeps every value.
+#[test]
+fn marking_a_mixed_array_drops_the_numeric_claims_at_every_position() {
+    const LEN: u32 = 19;
+    let raw_bits = crate::gc::GC_ARRAY_RAW_F64_LAYOUT | crate::gc::GC_ARRAY_RAW_F64_HOLES;
+    let claims = |arr: *mut ArrayHeader| unsafe {
+        let header = super::header::array_gc_header(arr).expect("an array");
+        (*header)._reserved & raw_bits
+    };
+    let text = string_value(string_key(b"text"));
+    let hole = f64::from_bits(crate::value::TAG_HOLE);
+    for position in [0, LEN / 2, LEN - 1] {
+        for other in [text, hole] {
+            let arr = js_array_alloc_literal(LEN);
+            for i in 0..LEN {
+                let value = if i == position { other } else { 7.5 };
+                unsafe { crate::array::store_array_slot(arr, i as usize, value.to_bits()) };
+            }
+            unsafe {
+                let header = super::header::array_gc_header(arr).expect("an array");
+                (*header)._reserved |= raw_bits;
+            }
+            assert_eq!(js_array_mark_numeric_f64_layout(arr), 0);
+            assert_eq!(claims(arr), 0, "position {position}");
+            for i in 0..LEN {
+                if i == position {
+                    assert_eq!(unsafe { raw_slot_bits(arr, i as usize) }, other.to_bits());
+                } else {
+                    assert_eq!(js_array_get_f64(arr, i), 7.5);
+                }
+            }
+        }
+    }
+    let int32 = f64::from_bits(crate::value::INTERNAL_WORD_TAG | 7);
+    let arr = js_array_alloc_literal(LEN);
+    for i in 0..LEN {
+        unsafe { crate::array::store_array_slot(arr, i as usize, int32.to_bits()) };
+    }
+    assert_eq!(js_array_mark_numeric_f64_layout(arr), 1);
+    assert_eq!(claims(arr), crate::gc::GC_ARRAY_RAW_F64_LAYOUT);
+    assert_eq!(
+        unsafe { raw_slot_bits(arr, LEN as usize - 1) },
+        7.0f64.to_bits()
+    );
+}
+
+/// Compiled code sets the raw-f64 bit of a literal of proven doubles itself:
+/// the whole header word is the one marking leaves, at a young and at a large
+/// birth.
+#[test]
+fn the_raw_bit_on_a_literal_birth_is_all_that_marking_adds() {
+    use crate::gc::{GC_ARRAY_RAW_F64_LAYOUT, GC_LAYOUT_POINTER_FREE};
+    for len in [17u32, 300, 5000] {
+        let born = || {
+            let arr = js_array_alloc_literal(len);
+            for i in 0..len as usize {
+                unsafe {
+                    let slot = crate::array::array_elements_ptr(arr).add(i) as *mut f64;
+                    // GC_STORE_AUDIT(POINTER_FREE): plain doubles.
+                    std::ptr::write(slot, i as f64 + 0.5);
+                }
+            }
+            arr
+        };
+        let word = |arr: *mut ArrayHeader| unsafe {
+            let header = super::header::array_gc_header(arr).expect("an array");
+            &mut (*header)._reserved
+        };
+        let (set, marked) = (born(), born());
+        assert_eq!(*word(set), GC_LAYOUT_POINTER_FREE, "birth of {len}");
+        *word(set) |= GC_ARRAY_RAW_F64_LAYOUT;
+        assert_eq!(js_array_mark_numeric_f64_layout(marked), 1);
+        assert_eq!(*word(set), *word(marked), "length {len}");
     }
 }
 
@@ -1407,7 +1485,7 @@ fn test_array_last_index_of() {
     assert_eq!(js_array_last_index_of_jsvalue(arr, 2.0, -10.0, 1), -1); // < -length
     assert_eq!(js_array_last_index_of_jsvalue(arr, 2.0, 100.0, 1), 3); // clamp to len-1
     assert_eq!(js_array_last_index_of_jsvalue(arr, 2.0, 0.0, 1), -1); // only index 0
-                                                                      // Empty array.
+    // Empty array.
     let empty = js_array_alloc(1);
     assert_eq!(js_array_last_index_of_jsvalue(empty, 1.0, 0.0, 0), -1);
 }
@@ -1579,10 +1657,10 @@ fn test_array_splice_grow_realloc() {
     assert_eq!(js_array_length(deleted), 0);
     assert_eq!(js_array_length(out_arr), 12);
     assert_eq!(js_array_get_f64(out_arr, 0), 1.0);
-    for i in 0..10 {
+    for (i, item) in items.iter().enumerate() {
         assert_eq!(
             js_array_get_f64(out_arr, (i + 1) as u32),
-            items[i],
+            *item,
             "mismatch at index {}",
             i + 1
         );
@@ -1853,7 +1931,6 @@ fn push_built_array_gets_and_keeps_dense_raw_f64_flag() {
 /// `built-ins/String/prototype/concat/S15.5.4.6_A4_T1`). The discriminator is
 /// the closure's function pointer; this test pins both directions of it, so a
 /// regression that re-broadens (or over-narrows) the predicate fails here
-
 #[path = "tests_proto_discriminator.rs"]
 mod proto_discriminator;
 

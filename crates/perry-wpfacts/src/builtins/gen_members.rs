@@ -14,7 +14,7 @@
 //! `PERRY_FACTS_REACH_GEN_MEMBERS=0` (`reach::gen_members`) turns the
 //! rules off.
 
-use super::collections::{iter_over, iterator_method, WK_ITERATOR};
+use super::collections::{WK_ITERATOR, iter_over, iterator_method};
 use super::*;
 
 const WK_ASYNC_DISPOSE: &str = "@@__perry_wk_asyncDispose";
@@ -78,6 +78,10 @@ pub(crate) fn iterator_helper_call(m: &mut Model, r: Tok, name: &str, call: Call
     }
 }
 
+/// The protocol call `recv[name](...args)` a member makes while it runs for
+/// `call`. One call per (root, `name`) (`Model::chain_call`): the method found
+/// may be a helper again (`it.next = Iterator.prototype.map`), which steps the
+/// same receiver, so a call per run would never end.
 fn protocol_step(
     m: &mut Model,
     call: CallId,
@@ -90,8 +94,11 @@ fn protocol_step(
     let run = m.call_run(call);
     let ret = m.node_l("generator-helper-step");
     m.set_native_frame(ret, run);
-    let c2 = m.solver_call(
+    let key = m.atom(name);
+    m.chain_call(
         call,
+        key,
+        recv,
         CallSite {
             arg_list: crate::model::ArgList::Complete,
             ordered_spreads: Vec::new(),
@@ -104,11 +111,14 @@ fn protocol_step(
             site,
             region,
             fwd_of: None,
+            own_to: None,
+        },
+        move |m, tg, c| {
+            m.protocol_calls.insert(c);
+            let key = Key::Named(key);
+            m.cons(tg, Cons::MCall { key, call: c });
         },
     );
-    m.protocol_calls.insert(c2);
-    let key = Key::Named(m.atom(name));
-    m.cons(recv, Cons::MCall { key, call: c2 });
     ret
 }
 

@@ -18,6 +18,7 @@ fn with_source<T>(
                     .ok_or_else(|| FsReadFailure::read(ebadf_os_error()))?
                 {
                     FdEntry::Owned(file) => file,
+                    #[cfg(any(unix, windows))]
                     FdEntry::Adopted(file) => &mut **file,
                     FdEntry::Embedded(cursor) => {
                         let mut rest = Vec::new();
@@ -29,7 +30,8 @@ fn with_source<T>(
                     file.stream_position()
                         .map_or(0, |at| m.len().saturating_sub(at))
                 });
-                read(file, hint).map_err(FsReadFailure::read)
+                read(file, hint)
+                    .map_err(|error| FsReadFailure::read(fd_entry::wrong_direction(error)))
             });
         }
         let Some(path) = decode_path_value(path_value) else {
@@ -41,14 +43,15 @@ fn with_source<T>(
         if crate::embedded::is_virtual_path(&path) {
             return Err(FsReadFailure::open(enoent_os_error(), &path));
         }
-        let mut file = open_file_for_read_flag(&path, &read_file_flag(options_value))
+        let mut file = fs::open_with(&mut read_file_open_options(options_value), &path)
             .map_err(|error| FsReadFailure::open(error, &path))?;
         let hint = file
             .metadata()
             .ok()
             .filter(|m| m.is_file())
             .map_or(0, |m| m.len());
-        read(&mut file, hint).map_err(|error| FsReadFailure::read_at(error, &path))
+        read(&mut file, hint)
+            .map_err(|error| FsReadFailure::read_at(fd_entry::wrong_direction(error), &path))
     }
 }
 
@@ -131,8 +134,10 @@ fn decode_bytes(bytes: &[u8], encoding: &str) -> *mut StringHeader {
         _ => {
             // UTF-16LE drops an odd byte but preserves lone surrogate units.
             let units = bytes
-                .chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]]));
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&p| u16::from_le_bytes(p));
             let mut out = Vec::new();
             for point in char::decode_utf16(units) {
                 match point {

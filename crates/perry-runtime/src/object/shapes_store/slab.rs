@@ -1,5 +1,7 @@
 use super::*;
 use crate::codegen_abi::WordSplit;
+use crate::object::shapes::LaneFacts;
+use crate::object::shapes::LayoutFacts;
 
 /// The commit view of a Region ([`flat::Region::commit_view`]), as
 /// [`AGENT_COMMIT_TLS`] publishes it for this agent's.
@@ -534,16 +536,20 @@ impl<const GB: u32> ShapeSlab<GB> {
                     } else {
                         record.keys
                     },
-                    record.logical_key_count,
-                    record.live_inline_slot_count,
-                    record.semantic_generation,
-                    record.object_kind(),
-                    record.hole_count,
-                    record.proto_id,
-                    record.summary(),
-                    record.rep,
-                    record.constfn_infos(),
-                    record.brands(),
+                    LayoutFacts {
+                        logical_key_count: record.logical_key_count,
+                        live_inline_slot_count: record.live_inline_slot_count,
+                        semantic_generation: record.semantic_generation,
+                        object_kind: record.object_kind(),
+                        hole_count: record.hole_count,
+                        proto_id: record.proto_id,
+                    },
+                    LaneFacts {
+                        summary: record.summary(),
+                        rep: record.rep,
+                        infos: record.constfn_infos(),
+                        brands: record.brands(),
+                    },
                 );
             unsafe {
                 record.release_extras();
@@ -1146,10 +1152,13 @@ impl ShapeSlab {
     #[cold]
     #[inline(never)]
     pub(super) fn unpublished_record_for_word(word: u32) -> Option<*mut ShapeRecord> {
-        crate::state::state()
-            .shapes
-            .slab()
-            .handle_record_ptr(LayoutWord(word))
+        // The object part of a wasm program creates the state at start-up, so
+        // without a state there is no record.
+        #[cfg(target_family = "wasm")]
+        let state = crate::state::existing()?;
+        #[cfg(not(target_family = "wasm"))]
+        let state = crate::state::state();
+        state.shapes.slab().handle_record_ptr(LayoutWord(word))
     }
 
     /// A live receiver's own header word, or zero for an unshaped receiver.
@@ -1311,7 +1320,7 @@ unsafe fn verify_plain_list(record: &ShapeRecord) {
         line.str("Perry internal error: the seed image's plain key facts differ from the list's: ");
         read.report(&mut line);
         line.str(" (keys ")
-            .hex(record.keys as u64)
+            .hex(record.keys)
             .str(", ")
             .dec(u64::from(record.logical_key_count))
             .str(" keys)")

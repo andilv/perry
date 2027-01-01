@@ -6,17 +6,16 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
-const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const compiler = process.env.PERRY_BIN ?? path.join(root, 'target/debug/perry');
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+const compiler = process.env.PERRY_BIN ?? path.join(root, 'target/perry-dev/perry');
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'perry-loop-tdz-'));
-let passed = false;
 try {
   for (const type of ['commonjs', 'module']) {
     const dir = path.join(work, type);
     fs.mkdirSync(dir);
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type }));
     const source = path.join(dir, 'main.ts');
-    fs.copyFileSync(path.join(root, 'tests/parity/language/scope/test_gap_10051_loop_lexical_tdz.ts'), source);
+    fs.copyFileSync(path.join(root, 'tests/parity/language/scope/loop-lexical-tdz.ts'), source);
     const oracle = spawnSync(process.execPath, [source], { cwd: dir, timeout: 15_000 });
     if (oracle.status !== 0) throw new Error(`Node ${type} oracle failed: ${oracle.stderr}`);
     fs.writeFileSync(path.join(dir, 'node.stdout'), oracle.stdout);
@@ -45,8 +44,6 @@ try {
       }
     }
   }
-  passed = true;
 } finally {
-  if (passed) fs.rmSync(work, { recursive: true });
-  else console.error(`Retained regression diagnostics: ${work}`);
+  fs.rmSync(work, { recursive: true, force: true });
 }

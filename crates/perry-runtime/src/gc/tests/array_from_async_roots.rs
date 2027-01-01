@@ -28,7 +28,8 @@ fn addr_of(value: f64) -> usize {
 
 fn moving_minor() {
     let trace = collect_minor_trace(GcTriggerKind::Direct);
-    GETTER_COPIED_OBJECTS.with(|c| c.set(c.get() + trace.copying_nursery.copied_objects));
+    assert_young_collection(&trace);
+    GETTER_COPIED_OBJECTS.with(|c| c.set(c.get() + 1));
 }
 
 extern "C" fn moving_getter_a(
@@ -111,21 +112,18 @@ fn from_async_result_promise_survives_minors_in_setup_and_between_steps() {
         let copied_in_setup = GETTER_COPIED_OBJECTS.with(|c| c.get());
         assert!(
             copied_in_setup > 0,
-            "the setup-window getter moved nothing -- the checks below would be vacuous"
+            "the setup-window getter ran no collection -- the checks below would be vacuous"
         );
-        let header = (addr_of(returned) as *const u8).sub(crate::gc::GC_HEADER_SIZE)
-            as *const crate::gc::GcHeader;
-        assert_eq!(
-            (*header).gc_flags & crate::gc::GC_FLAG_FORWARDED,
-            0,
-            "Array.fromAsync returned the result promise's pre-collection address"
+        assert!(
+            collection_reached(addr_of(returned)),
+            "the result promise survived the setup-window collections"
         );
         let returned = scope.root_nanbox_f64(returned);
 
         crate::promise::js_promise_run_microtasks();
         assert!(
             GETTER_COPIED_OBJECTS.with(|c| c.get()) > copied_in_setup,
-            "the between-steps getter moved nothing"
+            "the between-steps getter ran no collection"
         );
 
         let promise = addr_of(returned.get_nanbox_f64()) as *const crate::promise::Promise;
@@ -134,5 +132,50 @@ fn from_async_result_promise_survives_minors_in_setup_and_between_steps() {
         assert_eq!((*result).length, 2);
         assert_eq!(string_text(crate::array::js_array_get_f64(result, 0)), "a");
         assert_eq!(string_text(crate::array::js_array_get_f64(result, 1)), "b");
+    }
+}
+
+extern "C" fn moving_map(
+    _closure: *const crate::closure::ClosureHeader,
+    _this: crate::closure::JsThis,
+    value: f64,
+    _index: f64,
+) -> f64 {
+    let scope = RuntimeHandleScope::new();
+    let value = scope.root_nanbox_f64(value);
+    moving_minor();
+    value.get_nanbox_f64()
+}
+
+/// The step that called the map function reads its own state after it.
+#[test]
+fn from_async_state_survives_a_minor_in_the_map_function() {
+    let _guard = CopyingNurseryTestGuard::new(0);
+    let _trigger_guard = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
+    register_runtime_handle_root_scanner_for_tests();
+
+    unsafe {
+        let scope = RuntimeHandleScope::new();
+        let items = crate::array::js_array_push_f64(
+            crate::array::js_array_push_f64(crate::array::js_array_alloc(2), 1.0),
+            2.0,
+        );
+        let items = scope.root_nanbox_f64(f64::from_bits(ptr_bits(items as usize)));
+        let map = crate::closure::js_closure_alloc(crate::fn_info!(moving_map, 2), 0);
+        let returned = scope.root_nanbox_f64(crate::promise::js_array_from_async(
+            items.get_nanbox_f64(),
+            f64::from_bits(ptr_bits(map as usize)),
+            f64::from_bits(crate::value::TAG_UNDEFINED),
+        ));
+        GETTER_COPIED_OBJECTS.with(|c| c.set(0));
+        crate::promise::js_promise_run_microtasks();
+        assert!(GETTER_COPIED_OBJECTS.with(|c| c.get()) > 0);
+
+        let promise = addr_of(returned.get_nanbox_f64()) as *const crate::promise::Promise;
+        assert_eq!((*promise).state, crate::promise::PromiseState::Fulfilled);
+        let result = addr_of((*promise).value) as *const crate::array::ArrayHeader;
+        assert_eq!((*result).length, 2);
+        assert_eq!(crate::array::js_array_get_f64(result, 0), 1.0);
+        assert_eq!(crate::array::js_array_get_f64(result, 1), 2.0);
     }
 }

@@ -12,16 +12,16 @@ use crate::array::{js_array_alloc, js_array_get_f64, js_array_length, js_array_p
 use crate::gc::{RuntimeHandle, RuntimeHandleScope};
 use crate::object::layout_desc::StaticAtom;
 use crate::object::runtime_layouts::{
-    parse_args_slot as slot, PARSE_ARGS_ATOM_ALLOW_NEGATIVE, PARSE_ARGS_ATOM_ALLOW_POSITIONALS,
-    PARSE_ARGS_ATOM_ARGS, PARSE_ARGS_ATOM_DEFAULT, PARSE_ARGS_ATOM_MULTIPLE,
-    PARSE_ARGS_ATOM_OPTIONS, PARSE_ARGS_ATOM_SHORT, PARSE_ARGS_ATOM_STRICT, PARSE_ARGS_ATOM_TOKENS,
-    PARSE_ARGS_ATOM_TYPE,
+    PARSE_ARGS_ATOM_ALLOW_NEGATIVE, PARSE_ARGS_ATOM_ALLOW_POSITIONALS, PARSE_ARGS_ATOM_ARGS,
+    PARSE_ARGS_ATOM_DEFAULT, PARSE_ARGS_ATOM_MULTIPLE, PARSE_ARGS_ATOM_OPTIONS,
+    PARSE_ARGS_ATOM_SHORT, PARSE_ARGS_ATOM_STRICT, PARSE_ARGS_ATOM_TOKENS, PARSE_ARGS_ATOM_TYPE,
+    parse_args_slot as slot,
 };
 use crate::object::{
-    js_object_alloc, js_object_get_field_by_name_f64, js_object_keys, js_object_set_field_by_name,
-    ObjectHeader,
+    ObjectHeader, js_object_alloc, js_object_get_field_by_name_f64, js_object_keys,
+    js_object_set_field_by_name,
 };
-use crate::string::{js_string_from_bytes, js_string_materialize_to_heap, StringHeader};
+use crate::string::{StringHeader, js_string_from_bytes, js_string_materialize_to_heap};
 use crate::value::{JSValue, TAG_FALSE, TAG_HOLE, TAG_TRUE, TAG_UNDEFINED};
 
 const TAG_UNDEFINED_F64: f64 = f64::from_bits(TAG_UNDEFINED);
@@ -36,10 +36,6 @@ struct OptionSpec<'s> {
     kind: OptionKind,
     multiple: bool,
     default_value: Option<RuntimeHandle<'s>>,
-    /// Sabotage twin of the default's root (tests only): the raw value read
-    /// before later descriptors ran, applied as if it were still current.
-    #[cfg(test)]
-    stale_default: Option<f64>,
 }
 
 /// The option specs in the order of `options`' own keys (Node's
@@ -49,6 +45,8 @@ struct OptionSpec<'s> {
 #[derive(Default)]
 struct ParseSpecs<'s> {
     options: Vec<(String, OptionSpec<'s>)>,
+    // Names the `default_value` handles of `options`.
+    keep: crate::gc::RootedSlice<'s>,
     shorts: Vec<(char, usize)>,
 }
 
@@ -105,7 +103,8 @@ pub extern "C" fn js_util_parse_args(config_value: f64) -> f64 {
     let return_tokens = get_bool_prop(&config, &PARSE_ARGS_ATOM_TOKENS).unwrap_or(false);
 
     let args_value = scope.root_nanbox_f64(get_prop(&config, Name::Atom(&PARSE_ARGS_ATOM_ARGS)));
-    let args = args_from_value(&scope, &args_value);
+    let mut args_keep = crate::gc::RootedSlice::new();
+    let args = args_from_value(&scope, &args_value, &mut args_keep);
     let options = scope.root_nanbox_f64(get_prop(&config, Name::Atom(&PARSE_ARGS_ATOM_OPTIONS)));
     let specs = specs_from_value(&scope, &options);
 
@@ -178,8 +177,10 @@ pub extern "C" fn js_util_parse_args(config_value: f64) -> f64 {
                 &mut i,
                 long,
                 &specs,
-                allow_negative,
-                strict,
+                LongRules {
+                    allow_negative,
+                    strict,
+                },
                 &values,
                 tokens,
             );
@@ -227,41 +228,47 @@ pub extern "C" fn js_util_parse_args(config_value: f64) -> f64 {
     boxed_ptr(result.finish() as *const u8)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Which spellings of a long option are taken.
+struct LongRules {
+    allow_negative: bool,
+    strict: bool,
+}
+
 fn parse_long_option(
     args: &[ArgValue<'_>],
     index: &mut usize,
     long: &str,
     specs: &ParseSpecs<'_>,
-    allow_negative: bool,
-    strict: bool,
+    LongRules {
+        allow_negative,
+        strict,
+    }: LongRules,
     values: &RuntimeHandle<'_>,
     tokens: Option<&RuntimeHandle<'_>>,
 ) {
     let scope = RuntimeHandleScope::new();
     if let Some(negative_name) = long.strip_prefix("no-") {
-        if allow_negative {
-            if let Some(spec) = specs.option(negative_name) {
-                if spec.kind == OptionKind::Boolean {
-                    let raw_negative = format!("--no-{negative_name}");
-                    let value = scope.root_nanbox_f64(bool_value(false));
-                    set_option_value(values, negative_name, &value, spec);
-                    if let Some(tokens) = tokens {
-                        push_token(
-                            tokens,
-                            TokenParts {
-                                kind: "option",
-                                name: Some(negative_name),
-                                raw_name: Some(&raw_negative),
-                                value: None,
-                                index: *index,
-                                inline_value: None,
-                            },
-                        );
-                    }
-                    return;
-                }
+        if allow_negative
+            && let Some(spec) = specs.option(negative_name)
+            && spec.kind == OptionKind::Boolean
+        {
+            let raw_negative = format!("--no-{negative_name}");
+            let value = scope.root_nanbox_f64(bool_value(false));
+            set_option_value(values, negative_name, &value, spec);
+            if let Some(tokens) = tokens {
+                push_token(
+                    tokens,
+                    TokenParts {
+                        kind: "option",
+                        name: Some(negative_name),
+                        raw_name: Some(&raw_negative),
+                        value: None,
+                        index: *index,
+                        inline_value: None,
+                    },
+                );
             }
+            return;
         }
         if strict {
             throw_unknown_option(&format!("--{long}"));
@@ -469,6 +476,7 @@ fn specs_from_value<'s>(
         );
     }
 
+    let mut entries_keep = crate::gc::RootedSlice::new();
     let mut entries: Vec<(String, RuntimeHandle<'s>)> = Vec::new();
     if let Some(count) = unsafe { crate::object::plain_data_len(options_value) } {
         // No user code runs in this walk; each entry is read again from the
@@ -481,7 +489,12 @@ fn specs_from_value<'s>(
             let Some(name) = string_from_value(f64::from_bits(key)) else {
                 continue;
             };
-            entries.push((name, scope.root_nanbox_f64(f64::from_bits(desc))));
+            entries.push((
+                name,
+                scope
+                    .root_nanbox_f64(f64::from_bits(desc))
+                    .held(&mut entries_keep),
+            ));
         }
     } else {
         let options_obj = object_ptr(options_value).expect("checked above");
@@ -498,7 +511,7 @@ fn specs_from_value<'s>(
             };
             let options_obj = object_ptr(options.get_nanbox_f64()).expect("checked above");
             let desc = js_object_get_field_by_name_f64(options_obj, key_ptr);
-            entries.push((name, scope.root_nanbox_f64(desc)));
+            entries.push((name, scope.root_nanbox_f64(desc).held(&mut entries_keep)));
         }
     }
 
@@ -561,9 +574,11 @@ fn specs_from_value<'s>(
             OptionSpec {
                 kind,
                 multiple,
-                #[cfg(test)]
-                stale_default: default_value.filter(|_| sabotage::stale_default()),
-                default_value: default_value.map(|value| scope.root_nanbox_f64(value)),
+                default_value: default_value.map(|value| {
+                    #[cfg(test)]
+                    let value = sabotage::default_to_root(value);
+                    scope.root_nanbox_f64(value).held(&mut specs.keep)
+                }),
             },
         ));
     }
@@ -703,9 +718,11 @@ fn validate_default_element(name: &str, kind: OptionKind, value: f64) {
     }
 }
 
+/// `keep` names the values: the list itself lies on the Rust heap.
 fn args_from_value<'s>(
     scope: &'s RuntimeHandleScope,
     args: &RuntimeHandle<'s>,
+    keep: &mut crate::gc::RootedSlice<'s>,
 ) -> Vec<ArgValue<'s>> {
     let args_value = args.get_nanbox_f64();
     let jsvalue = JSValue::from_bits(args_value.to_bits());
@@ -715,7 +732,7 @@ fn args_from_value<'s>(
             return Vec::new();
         }
         let argv = scope.root_raw_mut_ptr(argv);
-        return args_from_array(scope, || argv.get_raw_const_ptr(), 2);
+        return args_from_array(scope, || argv.get_raw_const_ptr(), 2, keep);
     }
     if jsvalue.is_null() {
         return Vec::new();
@@ -730,15 +747,17 @@ fn args_from_value<'s>(
         scope,
         || array_ptr(args.get_nanbox_f64()).expect("checked above"),
         0,
+        keep,
     )
 }
 
-/// The elements of an array from index `start`, each rooted; `array` reads
-/// the array from its handle.
+/// The elements of an array from index `start`, each rooted in `keep`; `array`
+/// reads the array from its handle.
 fn args_from_array<'s>(
     scope: &'s RuntimeHandleScope,
     array: impl Fn() -> *const crate::array::ArrayHeader,
     start: u32,
+    keep: &mut crate::gc::RootedSlice<'s>,
 ) -> Vec<ArgValue<'s>> {
     let len = js_array_length(array());
     let mut out = Vec::with_capacity(len.saturating_sub(start) as usize);
@@ -746,7 +765,7 @@ fn args_from_array<'s>(
         let value = js_array_get_f64(array(), i);
         out.push(ArgValue {
             text: string_from_value(value),
-            value: scope.root_nanbox_f64(value),
+            value: scope.root_nanbox_f64(value).held(keep),
         });
     }
     out
@@ -776,7 +795,7 @@ fn push_token(tokens: &RuntimeHandle<'_>, parts: TokenParts<'_>) {
         field.set_nanbox_f64(string_value(raw_name));
         set_prop(&token, Name::Fixed(b"rawName"), &field);
     }
-    field.set_nanbox_f64(JSValue::number(parts.index as f64).as_f64_bits());
+    field.set_nanbox_f64(JSValue::number(parts.index as f64).f64_bits());
     set_prop(&token, Name::Fixed(b"index"), &field);
     if let Some(value) = parts.value {
         set_prop(&token, Name::Fixed(b"value"), value);
@@ -824,10 +843,6 @@ fn apply_defaults(values: &RuntimeHandle<'_>, specs: &ParseSpecs<'_>) {
         };
         if has_own(|| Some(values.get_raw_const_ptr()), Name::User(name)) {
             continue;
-        }
-        #[cfg(test)]
-        if let Some(stale) = spec.stale_default {
-            default_value.set_nanbox_f64(stale);
         }
         set_prop(values, Name::User(name), default_value);
     }
@@ -908,25 +923,6 @@ fn string_value_is(value: f64, want: &[u8]) -> bool {
     crate::string::with_string_value_bytes(value, |bytes| bytes == want).unwrap_or(false)
 }
 
-#[cfg(test)]
-pub(crate) mod sabotage {
-    use std::cell::Cell;
-
-    thread_local! {
-        static STALE_DEFAULT: Cell<bool> = const { Cell::new(false) };
-    }
-
-    /// Sabotage twin of the defaults' roots: apply each option's default
-    /// from the raw value read before later descriptors ran.
-    pub(crate) fn set_stale_default(on: bool) {
-        STALE_DEFAULT.with(|c| c.set(on));
-    }
-
-    pub(super) fn stale_default() -> bool {
-        STALE_DEFAULT.with(Cell::get)
-    }
-}
-
 fn object_ptr(value: f64) -> Option<*const ObjectHeader> {
     let ptr = heap_ptr_object(value)?;
     Some(ptr as *const ObjectHeader)
@@ -971,19 +967,14 @@ fn is_nullish(value: f64) -> bool {
 }
 
 fn throw_invalid_arg_type(prefix: &str, value: f64) -> ! {
-    let message = format!(
-        "{prefix}. Received {}",
-        crate::fs::validate::describe_received(value)
-    );
-    crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE")
+    crate::fs::validate::throw_received_type_error(&format!("{prefix}. Received "), value)
 }
 
 fn throw_invalid_union_type(property: &str, value: f64) -> ! {
-    let message = format!(
-        "The \"{property}\" property must be ('string|boolean'). Received {}",
-        crate::fs::validate::describe_received(value)
-    );
-    crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE")
+    crate::fs::validate::throw_received_type_error(
+        &format!("The \"{property}\" property must be ('string|boolean'). Received "),
+        value,
+    )
 }
 
 fn throw_invalid_arg_value_single_char(property: &str, value: &str) -> ! {
@@ -1030,11 +1021,34 @@ fn throw_parse_args_error(code: &'static str, message: &str) -> ! {
 }
 
 trait JSValueBits {
-    fn as_f64_bits(self) -> f64;
+    fn f64_bits(self) -> f64;
 }
 
 impl JSValueBits for JSValue {
-    fn as_f64_bits(self) -> f64 {
+    fn f64_bits(self) -> f64 {
         f64::from_bits(self.bits())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod sabotage {
+    use std::cell::Cell;
+
+    thread_local! {
+        static UNROOTED_DEFAULTS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Sabotage twin of the defaults' roots: no handle names a default while
+    /// later descriptors run.
+    pub(crate) fn set_unrooted_defaults(on: bool) {
+        UNROOTED_DEFAULTS.with(|c| c.set(on));
+    }
+
+    pub(super) fn default_to_root(value: f64) -> f64 {
+        if UNROOTED_DEFAULTS.with(Cell::get) {
+            super::TAG_UNDEFINED_F64
+        } else {
+            value
+        }
     }
 }

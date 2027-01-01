@@ -2,6 +2,7 @@ use perry_hir::types::{FuncId, LocalId};
 use perry_hir::walker::{walk_expr_children, walk_expr_children_mut};
 use perry_hir::{Class, Expr, Function, ImportSpecifier, Module, Stmt};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use super::*;
 
@@ -185,6 +186,8 @@ pub fn gather_cross_module_functions(module: &Module) -> HashMap<String, Functio
         .map(|(_, id)| *id)
         .collect();
 
+    // One copy of the module's tables, and none for a module without a candidate.
+    let mut tables = None;
     let mut out = HashMap::new();
     for (exported_name, root_id) in &module.exported_functions {
         let mut visiting = HashSet::new();
@@ -245,13 +248,20 @@ pub fn gather_cross_module_functions(module: &Module) -> HashMap<String, Functio
             (&a.origin, &a.imported, &a.local).cmp(&(&b.origin, &b.imported, &b.local))
         });
         required.dedup();
+        let (kinds, sources, texts) = tables.get_or_insert_with(|| {
+            (
+                Arc::new(module.native_function_kinds.clone()),
+                Arc::new(module.native_function_sources.clone()),
+                Arc::new(module.closure_source_text.clone()),
+            )
+        });
         out.insert(
             exported_name.clone(),
             FunctionCandidate {
                 source_module: module.name.clone(),
-                native_function_kinds: module.native_function_kinds.clone(),
-                native_function_sources: module.native_function_sources.clone(),
-                source_texts: module.closure_source_text.clone(),
+                native_function_kinds: Arc::clone(kinds),
+                native_function_sources: Arc::clone(sources),
+                source_texts: Arc::clone(texts),
                 root_id: *root_id,
                 functions: graph,
                 required_extern_imports: required,
@@ -577,7 +587,7 @@ fn walk_stmts(stmts: &[Stmt], visit: &mut impl FnMut(&Expr)) {
 /// source-module ID.
 pub(crate) fn localize_cross_module_functions(
     module: &mut Module,
-    candidates: &HashMap<(String, String), FunctionCandidate>,
+    candidates: &dyn FunctionCandidates,
 ) {
     if candidates.is_empty() {
         return;
@@ -606,7 +616,7 @@ pub(crate) fn localize_cross_module_functions(
                         .entry((ImportOrigin::new(&import.source, path), imported.clone()))
                         .or_insert_with(|| local.clone());
                     let key = (path.clone(), imported.clone());
-                    if candidates.contains_key(&key) {
+                    if candidates.candidate(&key).is_some() {
                         aliases_by_candidate
                             .entry(key.clone())
                             .or_default()
@@ -637,7 +647,7 @@ pub(crate) fn localize_cross_module_functions(
     let mut pending_imports: BTreeMap<ImportOrigin, BTreeSet<(String, String)>> = BTreeMap::new();
     let mut alias_counter = 0usize;
     while let Some(key) = queue.pop_front() {
-        let Some(candidate) = candidates.get(&key) else {
+        let Some(candidate) = candidates.candidate(&key) else {
             continue;
         };
         for required in &candidate.required_extern_imports {
@@ -667,7 +677,7 @@ pub(crate) fn localize_cross_module_functions(
                 required.origin.resolved_path.clone(),
                 required.imported.clone(),
             );
-            if candidates.contains_key(&dependency_key)
+            if candidates.candidate(&dependency_key).is_some()
                 && selected.len() < MAX_LOCALIZED_FUNCTION_ROOTS
             {
                 aliases_by_candidate
@@ -736,7 +746,7 @@ pub(crate) fn localize_cross_module_functions(
     let mut localized_texts = Vec::new();
 
     for key in selected {
-        let Some(candidate) = candidates.get(&key) else {
+        let Some(candidate) = candidates.candidate(&key) else {
             continue;
         };
         let mut func_id_remap = HashMap::new();
@@ -779,19 +789,8 @@ pub(crate) fn localize_cross_module_functions(
             );
             function.is_exported = false;
 
-            for param in &mut function.params {
-                if let Some(default) = &mut param.default {
-                    rewrite_candidate_expr(
-                        default,
-                        &func_id_remap,
-                        &extern_renames,
-                        &mut closure_func_remap,
-                        &mut next_func_id,
-                    );
-                }
-            }
-            rewrite_candidate_stmts(
-                &mut function.body,
+            rewrite_candidate_function(
+                &mut function,
                 &func_id_remap,
                 &extern_renames,
                 &mut closure_func_remap,
@@ -800,10 +799,11 @@ pub(crate) fn localize_cross_module_functions(
             localized_functions.push(function);
         }
         for (&parent, &child) in func_id_remap.iter().chain(closure_func_remap.iter()) {
-            if let Some(&kind) = candidate.native_function_kinds.get(&parent) {
+            let (kind, source, text) = candidate.table_rows(parent);
+            if let Some(kind) = kind {
                 localized_kinds.push((child, kind));
             }
-            if let Some(source) = candidate.native_function_sources.get(&parent) {
+            if let Some(source) = source {
                 localized_sources.push((
                     child,
                     source.derived(
@@ -815,7 +815,7 @@ pub(crate) fn localize_cross_module_functions(
                     ),
                 ));
             }
-            if let Some(text) = candidate.source_texts.get(&parent) {
+            if let Some(text) = text {
                 localized_texts.push((child, text.clone()));
             }
         }
@@ -853,6 +853,35 @@ fn sanitize_identifier(name: &str) -> String {
     } else {
         sanitized
     }
+}
+
+/// Give the closures of a copied `function` fresh ids, and its references the
+/// names they have in the copy.
+pub(super) fn rewrite_candidate_function(
+    function: &mut Function,
+    func_id_remap: &HashMap<FuncId, FuncId>,
+    extern_renames: &HashMap<String, String>,
+    closure_func_remap: &mut HashMap<FuncId, FuncId>,
+    next_func_id: &mut FuncId,
+) {
+    for param in &mut function.params {
+        if let Some(default) = &mut param.default {
+            rewrite_candidate_expr(
+                default,
+                func_id_remap,
+                extern_renames,
+                closure_func_remap,
+                next_func_id,
+            );
+        }
+    }
+    rewrite_candidate_stmts(
+        &mut function.body,
+        func_id_remap,
+        extern_renames,
+        closure_func_remap,
+        next_func_id,
+    );
 }
 
 fn rewrite_candidate_stmts(
@@ -974,12 +1003,11 @@ fn rewrite_direct_extern_calls_in_module(
 }
 
 fn rewrite_direct_extern_call(expr: &mut Expr, call_rewrites: &HashMap<String, FuncId>) {
-    if let Expr::Call { callee, .. } | Expr::RegionCall { callee, .. } = expr {
-        if let Expr::ExternFuncRef { name, .. } = callee.as_ref() {
-            if let Some(id) = call_rewrites.get(name) {
-                **callee = Expr::FuncRef(*id);
-            }
-        }
+    if let Expr::Call { callee, .. } | Expr::RegionCall { callee, .. } = expr
+        && let Expr::ExternFuncRef { name, .. } = callee.as_ref()
+        && let Some(id) = call_rewrites.get(name)
+    {
+        **callee = Expr::FuncRef(*id);
     }
     if let Expr::Closure { body, .. } = expr {
         walk_stmts_mut(body, &mut |child| {
@@ -1404,17 +1432,16 @@ fn expr_references_class_in_set(expr: &Expr, set: &HashSet<String>) -> bool {
         Expr::ClassExprFresh { template, .. } if contains(template) => {
             return true;
         }
-        Expr::Closure { params, body, .. } => {
-            if body_references_class_in_set(body, set)
+        Expr::Closure { params, body, .. }
+            if (body_references_class_in_set(body, set)
                 || params.iter().any(|param| {
                     param
                         .default
                         .as_ref()
                         .is_some_and(|default| expr_references_class_in_set(default, set))
-                })
-            {
-                return true;
-            }
+                })) =>
+        {
+            return true;
         }
         _ => {}
     }
@@ -1448,8 +1475,8 @@ mod graph_budget_tests;
 mod native_lineage_tests {
     use super::*;
     use perry_hir::{
-        types::Type, Expr, Function, FunctionSourceLocation, NativeFunctionSource,
-        NativeFunctionTransform, Stmt,
+        Expr, Function, FunctionSourceLocation, NativeFunctionSource, NativeFunctionTransform,
+        Stmt, types::Type,
     };
     fn function(id: u32, is_async: bool, is_generator: bool) -> Function {
         Function {
@@ -1521,9 +1548,12 @@ mod native_lineage_tests {
         };
         let candidate = FunctionCandidate {
             source_module: "source.mjs".into(),
-            native_function_sources: HashMap::from([(1, source(1)), (2, source(2))]),
-            native_function_kinds: HashMap::from([(1, 0), (2, 1)]),
-            source_texts: HashMap::new(),
+            native_function_sources: std::sync::Arc::new(HashMap::from([
+                (1, source(1)),
+                (2, source(2)),
+            ])),
+            native_function_kinds: std::sync::Arc::new(HashMap::from([(1, 0), (2, 1)])),
+            source_texts: Default::default(),
             root_id: 1,
             functions: vec![root],
             required_extern_imports: vec![],
@@ -1560,9 +1590,11 @@ mod native_lineage_tests {
             assert_eq!(edge.child, id);
             assert_eq!(origin.location.line, edge.parent);
         }
-        assert!(destination
-            .native_function_kinds
-            .values()
-            .any(|&kind| kind == 1));
+        assert!(
+            destination
+                .native_function_kinds
+                .values()
+                .any(|&kind| kind == 1)
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! `LoweringContext::new()` / `with_class_id_start[_salted]()` — extracted
+//! `LoweringContext::new()` / `with_class_id_start()` / `with_class_ids_salted()` — extracted
 //! from `context.rs` for the 2000-line cap (#10623's `require_destructured_
 //! native_locals` field pushed it to 2001). Pure relocation: no logic
 //! changes, and no visibility narrowing — `stable_module_salt` widened from
@@ -7,7 +7,6 @@
 use std::collections::{HashMap, HashSet};
 
 use super::*;
-use crate::ir::*;
 
 impl LoweringContext {
     // #854: single-arg constructor (delegates to `with_class_id_start`).
@@ -20,23 +19,24 @@ impl LoweringContext {
     #[cfg(test)]
     pub fn with_class_id_start(
         source_file_path: impl Into<String>,
-        start_class_id: ClassId,
+        start_class_id: crate::ClassId,
     ) -> Self {
         // No module name available (the `#[cfg(test)]` lowering entry points).
         // Salting on the path covers those; the production path below passes the module name.
         let source_file_path = source_file_path.into();
         let identity = source_file_path.clone();
-        Self::with_class_id_start_salted(source_file_path, identity, start_class_id)
+        let class_ids = crate::ClassIds::sequential(start_class_id);
+        Self::with_class_ids_salted(source_file_path, identity, &class_ids)
     }
 
     /// #7177: as [`Self::with_class_id_start`], but salts the module's
     /// `__perry_cap_*` names on `salt_identity` — the module NAME — instead of
     /// its absolute source path, so the emitted symbols do not change with the
     /// checkout location.
-    pub fn with_class_id_start_salted(
+    pub fn with_class_ids_salted(
         source_file_path: impl Into<String>,
         salt_identity: impl Into<String>,
-        start_class_id: ClassId,
+        class_ids: &crate::ClassIds,
     ) -> Self {
         let source_file_path = source_file_path.into();
         let module_identity = salt_identity.into();
@@ -48,9 +48,8 @@ impl LoweringContext {
             next_local_id: 0,
             local_source_spans: HashMap::new(),
             classic_for_lexical_bindings: HashSet::new(),
-            next_global_id: 0,
             next_func_id: 0,
-            next_class_id: start_class_id, // Start from the provided ID to avoid collisions across modules
+            class_ids: class_ids.in_module(&module_identity),
             next_enum_id: 0,
             next_interface_id: 0,
             next_type_alias_id: 0,
@@ -69,6 +68,7 @@ impl LoweringContext {
             class_field_types: HashMap::new(),
             imported_class_fields: None,
             imported_class_accessors: None,
+            asked_classes: Default::default(),
             enums: Vec::new(),
             pending_body_enums: Vec::new(),
             interfaces: Vec::new(),
@@ -98,6 +98,7 @@ impl LoweringContext {
             current_class_inner_name: None,
             pending_class_inner_name: None,
             enclosing_class_inner_names: Vec::new(),
+            class_bodies: HashMap::new(),
             class_expr_self_bindings: Vec::new(),
             class_decl_self_binding_wanted: false,
             class_decl_self_binding: None,
@@ -109,15 +110,17 @@ impl LoweringContext {
             current_class_member_is_static: false,
             private_scopes: Vec::new(),
             object_super_home_stack: Vec::new(),
+            private_brand_stack: Vec::new(),
             extern_func_types: Vec::new(),
             source_file_path,
             empty_site_width_hints: std::collections::HashMap::new(),
-            exportable_object_vars: HashSet::new(),
             pending_functions: Vec::new(),
             closure_display_names: HashMap::new(),
             class_display_names: HashMap::new(),
             gen_param_prologue_len: HashMap::new(),
             assignment_inferred_name: None,
+            class_is_default: false,
+            arrow_result_name: None,
             inferred_class_bindings: Default::default(),
             fresh_evaluation_classes: HashSet::new(),
             non_constructor_funcs: Default::default(),
@@ -127,6 +130,8 @@ impl LoweringContext {
             closure_source_text: HashMap::new(),
             class_source_text: HashMap::new(),
             func_return_native_instances: Vec::new(),
+            mixed_class_locals: HashSet::new(),
+            returned_native_classes: HashMap::new(),
             pending_classes: Vec::new(),
             func_return_types: Vec::new(),
             resolved_types: None,
@@ -136,12 +141,11 @@ impl LoweringContext {
             module_level_ids: HashSet::new(),
             sloppy_implicit_globals: Vec::new(),
             sloppy_implicit_global_ids: HashSet::new(),
-            with_sloppy_implicit_ids: std::collections::HashMap::new(),
-            pending_with_implicit_inits: Vec::new(),
             scope_depth: 0,
             scope_local_marks: Vec::new(),
             scope_module_shadow_marks: Vec::new(),
             inside_block_scope: 0,
+            in_module_loop: false,
             namespace_exports: HashMap::new(),
             namespace_locals: HashSet::new(),
             module_native_instances: Vec::new(),
@@ -159,7 +163,11 @@ impl LoweringContext {
             dynamic_eval_scopes: Vec::new(),
             lowering_arrow_body: false,
             var_hoisted_ids: HashSet::new(),
+            closure_read_params: HashSet::new(),
             tdz_forward_ids: HashSet::new(),
+            switch_case_tdz_ids: HashSet::new(),
+            early_reached_decls: HashSet::new(),
+            early_store_ids: HashSet::new(),
             module_lexical_ids: HashSet::new(),
             class_def_positions: HashMap::new(),
             dead_bindings: Vec::new(),
@@ -189,15 +197,22 @@ impl LoweringContext {
             weakref_locals: HashSet::new(),
             finreg_locals: HashSet::new(),
             namespace_import_locals: HashSet::new(),
+            native_namespace_imports: HashSet::new(),
             type_only_import_names: HashSet::new(),
+            type_only_names: HashSet::new(),
+            type_only_namespaces: HashSet::new(),
+            import_declaration_names: HashSet::new(),
             fetch_call_response_locals: HashSet::new(),
             namespace_import_sources: std::collections::HashMap::new(),
             generator_func_names: HashSet::new(),
-            async_generator_func_names: HashSet::new(),
+            generator_func_ids: HashMap::new(),
             nested_generator_forward_referenced: HashSet::new(),
             iterator_func_for_class: std::collections::HashMap::new(),
             proxy_locals: HashSet::new(),
             proxy_local_ids: HashSet::new(),
+            new_map_locals: HashMap::new(),
+            new_map_fields: HashMap::new(),
+            collection_items: Default::default(),
             plain_object_locals: HashSet::new(),
             proxy_revoke_locals: HashMap::new(),
             class_expr_aliases: HashMap::new(),
@@ -214,15 +229,18 @@ impl LoweringContext {
             forward_class_decl_depth: std::collections::HashMap::new(),
             class_renames: std::collections::HashMap::new(),
             next_class_rename_id: 0,
+            class_decls_named_outside: std::collections::HashSet::new(),
             module_class_decl_names: std::collections::HashSet::new(),
             class_decl_names_any_depth: std::collections::HashSet::new(),
-            next_anon_shape_id: 0,
+            program_class_names: std::collections::HashSet::new(),
             class_method_return_types: Vec::new(),
             class_captures: Vec::new(),
             run_once_class_spans: HashSet::new(),
             construct_only_fn_spans: HashSet::new(),
+            cjs_this_reads: HashSet::new(),
             enum_image_sites: HashMap::new(),
             enum_object_locals: HashMap::new(),
+            enum_locals: HashSet::new(),
             enum_initializer_scope: None,
             class_env_classes: HashSet::new(),
             class_env_guarded: HashSet::new(),
@@ -244,12 +262,14 @@ impl LoweringContext {
             assigned_bindings: Default::default(),
             module_strict: false,
             module_goal_is_module: false,
+            commonjs_locals: false,
             native_syntactic_module: false,
             browser_code_type: None,
             native_completion_locals: HashMap::new(),
             strict_mode_stack: Vec::new(),
             is_external_module: false,
             assign_class_fields: false,
+            is_native_file: false,
             optional_require_try_depth: 0,
             require_local_is_create_require: false,
             import_meta_require_local: None,

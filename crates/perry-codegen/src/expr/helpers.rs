@@ -6,10 +6,21 @@ use anyhow::Result;
 use perry_hir::types::Type as HirType;
 use perry_hir::{BinaryOp, Expr, UnaryOp};
 
-use super::{lower_expr, FnCtx};
+use super::{FnCtx, lower_expr};
 use crate::block::LlBlock;
 use crate::nanbox::POINTER_MASK_I64;
-use crate::types::{DOUBLE, I64};
+use crate::types::{DOUBLE, I32, I64};
+
+/// A class constructor as a VALUE (#11414): the class's per-agent function
+/// object. `js_class_value` never collects (`gc_call_effects`) and the object
+/// is pinned for the agent's life, so the result needs no root.
+pub(crate) fn emit_class_value(blk: &mut LlBlock, class_id: u32) -> String {
+    blk.call(
+        DOUBLE,
+        "js_class_value",
+        &[(I32, &(class_id as i32).to_string())],
+    )
+}
 
 /// Static-type predicate: the type's runtime array layout has no pointer
 /// payloads, so a pointer-mask layout note isn't necessary for stores.
@@ -201,6 +212,22 @@ pub(crate) fn array_store_needs_write_barrier(ctx: &FnCtx<'_>, value: &Expr) -> 
     !expr_produces_non_pointer_bits_by_construction(ctx, value)
 }
 
+/// A setter can return void, a boolean or the new array head. Keep the
+/// assignment result separately on the calling edge in those cases.
+pub(super) fn store_keeping_value<T>(
+    ctx: &mut FnCtx<'_>,
+    value: &str,
+    protect: bool,
+    store: impl FnOnce(&mut FnCtx<'_>) -> T,
+) -> (T, String) {
+    let mut group = crate::rooting::open_rooted_group(1);
+    let slot = group.adopt_emitted(ctx, crate::rooting::Repr::Boxed, value, protect);
+    let result = store(ctx);
+    let kept = group.reread_emitted(ctx, slot);
+    group.release(ctx);
+    (result, kept)
+}
+
 /// `js_string_addref_if_heap_string(v)` with the helper's own tag test hoisted
 /// into IR: the call is taken only when `v` carries `STRING_TAG`. Its callers
 /// are the compiled read of a string append target and a used append value
@@ -218,6 +245,7 @@ pub(crate) fn emit_string_addref_if_heap_string(ctx: &mut FnCtx<'_>, value: &str
         let blk = ctx.block();
         let bits = blk.bitcast_double_to_i64(value);
         let tag = blk.and(I64, &bits, TAG_MASK_I64);
+        // Emitted inline for speed; `value/string_word.rs` is the runtime's copy.
         let not_string = blk.icmp_ne(I64, &tag, STRING_TAG_I64);
         blk.cond_br(&not_string, &done_label, &call_label);
     }
@@ -228,8 +256,7 @@ pub(crate) fn emit_string_addref_if_heap_string(ctx: &mut FnCtx<'_>, value: &str
     ctx.current_block = done_idx;
 }
 
-/// `"lit"` the string pool atomises (non-empty UTF-8 of at most
-/// `INTERN_MAX_BYTE_LEN` = 64 bytes, perry-runtime `string/intern.rs`), or a
+/// A non-empty `"lit"` of at most 64 bytes, an atom of the string pool, or a
 /// conditional choosing between such. `PERRY_UNBOXED_CLASS_FIELDS=0` answers
 /// false.
 pub(crate) fn expr_is_pool_atom_literal(value: &Expr) -> bool {
@@ -376,6 +403,9 @@ pub(crate) fn lower_js_args_array(
 /// `*StringHeader` (reading `byte_len`, copying the UTF-8 bytes, …) will
 /// segfault or return garbage on SSO inputs.
 ///
+/// The mask means nothing for a Number either, so it is for values proven to be cells (a tag test, an emitted box, a facts
+/// proof). A DECLARED type is no such proof: use [`unbox_cell_or_zero`].
+///
 /// SSO-vulnerable callsites must route through [`unbox_str_handle`].
 /// Issue #214 lineage: `Array.indexOf`, every `String.prototype.*` method,
 /// `arr.join(sep)`, `obj[dynamicKey]`, `string.match(re)`, crypto digest
@@ -384,6 +414,22 @@ pub(crate) fn lower_js_args_array(
 pub(crate) fn unbox_to_i64(blk: &mut LlBlock, boxed: &str) -> String {
     let bits = blk.bitcast_double_to_i64(boxed);
     blk.and(I64, &bits, POINTER_MASK_I64)
+}
+
+/// [`unbox_to_i64`] for a value only its declared type calls a cell: the
+/// payload when the tag carries a cell, a handle or an immediate, `0` for a
+/// Number and for an inline short string, which name none.
+pub(crate) fn unbox_cell_or_zero(blk: &mut LlBlock, boxed: &str) -> String {
+    use crate::nanbox::{BIGINT_TAG, HANDLE_TAG, STRING_TAG, i64_literal};
+    let bits = blk.bitcast_double_to_i64(boxed);
+    let top = blk.lshr(I64, &bits, "48");
+    let offset = blk.sub(I64, &top, &i64_literal(BIGINT_TAG >> 48));
+    let span = ((STRING_TAG - BIGINT_TAG) >> 48) + 1;
+    let tagged = blk.icmp_ult(I64, &offset, &span.to_string());
+    let handle = blk.icmp_eq(I64, &top, &i64_literal(HANDLE_TAG >> 48));
+    let carries = blk.or(crate::types::I1, &tagged, &handle);
+    let payload = blk.and(I64, &bits, POINTER_MASK_I64);
+    blk.select(crate::types::I1, &carries, I64, &payload, "0")
 }
 
 /// The object address a value names, decoded by its tag alone: the payload of
@@ -407,7 +453,7 @@ pub(crate) fn unbox_pointer_or_null(blk: &mut LlBlock, boxed: &str) -> String {
 /// `unbox_to_i64` for an argument a native entry reads as a
 /// `*const StringHeader` (#11430): an SSO string is copied into a scratch
 /// header by `js_ffi_arg_ptr` instead of being masked into a garbage address.
-/// Every other value unboxes exactly as `unbox_to_i64` does.
+/// A value that names no cell (a Number, `undefined`, `null`, a boolean) is `0`.
 pub(crate) fn unbox_ffi_str_arg(blk: &mut LlBlock, boxed: &str) -> String {
     blk.call(I64, "js_ffi_arg_ptr", &[(DOUBLE, boxed)])
 }
@@ -420,8 +466,8 @@ pub(crate) fn unbox_ffi_str_arg(blk: &mut LlBlock, boxed: &str) -> String {
 /// no-value placeholder. Keep this list in sync with
 /// `GLOBAL_THIS_BUILTIN_CONSTRUCTORS` + `GLOBAL_THIS_BUILTIN_FUNCTIONS`
 /// + `GLOBAL_THIS_BUILTIN_NAMESPACES` + the singleton `globalThis`
-/// self-reference in object.rs — the codegen check and the runtime
-/// population together implement the lodash `runInContext` blocker fix.
+///   self-reference in object.rs — the codegen check and the runtime
+///   population together implement the lodash `runInContext` blocker fix.
 pub(crate) fn is_global_this_builtin_name(name: &str) -> bool {
     matches!(
         name,
@@ -547,6 +593,7 @@ pub(crate) fn is_global_this_builtin_name(name: &str) -> bool {
             | "clearInterval"
             | "setImmediate"
             | "clearImmediate"
+            | "gc"
             | "queueMicrotask"
             // #2905: standard global helper functions (typeof === "function").
             | "parseInt"
@@ -607,6 +654,40 @@ pub(crate) fn unbox_str_handle(blk: &mut LlBlock, boxed: &str) -> String {
     blk.call(I64, "js_get_string_pointer_unified", &[(DOUBLE, boxed)])
 }
 
+/// [`unbox_str_handle`] of a value nothing proves to be a string: null for an
+/// object, whose own address `unbox_str_handle` would answer.
+pub(crate) fn unbox_str_handle_or_null(blk: &mut LlBlock, boxed: &str) -> String {
+    let bits = blk.bitcast_double_to_i64(boxed);
+    let tag = blk.lshr(I64, &bits, "48");
+    let is_object = blk.icmp_eq(I64, &tag, crate::nanbox::POINTER_TAG_TOP16_I64);
+    let undefined = crate::nanbox::double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
+    let value = blk.select(crate::types::I1, &is_object, DOUBLE, &undefined, boxed);
+    unbox_str_handle(blk, &value)
+}
+
+/// The name `process.env[key]` reads or deletes, as a string's header: null for
+/// a Symbol, which names no variable.
+pub(crate) fn env_key_handle(ctx: &mut FnCtx<'_>, key: &Expr) -> Result<String> {
+    let key_box = lower_expr(ctx, key)?;
+    if crate::type_analysis::string_value_is_runtime_guaranteed(ctx, key) {
+        return Ok(unbox_str_handle(ctx.block(), &key_box));
+    }
+    let key_box = ctx
+        .block()
+        .call(DOUBLE, "js_to_property_key", &[(DOUBLE, &key_box)]);
+    Ok(unbox_str_handle_or_null(ctx.block(), &key_box))
+}
+
+/// [`unbox_str_handle`] for a call that only reads the text and neither keeps
+/// nor returns the handle: a string that still grows stays open. Take it after
+/// every other operand is evaluated, because an append changes that header.
+pub(crate) fn lend_str_handle(blk: &mut LlBlock, boxed: &str) -> String {
+    blk.call(I64, "js_string_lend_pointer", &[(DOUBLE, boxed)])
+}
+
 #[cfg(test)]
 #[path = "callable_by_tag_tests.rs"]
 mod callable_by_tag_tests;
+#[cfg(test)]
+#[path = "decode_subarray_tests.rs"]
+mod decode_subarray_tests;

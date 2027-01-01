@@ -24,26 +24,33 @@ fn check_owned_context() {
     let _ = collect_minor_trace(GcTriggerKind::Direct);
     let moved =
         (js_shadow_slot_get(0) & crate::value::POINTER_MASK) as *mut crate::promise::Promise;
-    assert_ne!(moved, promise);
-    assert_ne!(
-        unsafe { (*moved).callback_context },
-        holder,
-        "the young holder moves with its promise"
+    assert!(
+        crate::gc::kept_in_place(moved, promise),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
+    assert!(
+        crate::gc::kept_in_place(unsafe { (*moved).callback_context }, holder),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
     );
     let child_after = crate::async_context::test_snapshot_first_store(
         &crate::promise::context_for_promise(moved),
     )
     .unwrap();
-    assert_ne!(
-        child_after.to_bits() & crate::value::POINTER_MASK,
-        child as u64
+    assert!(
+        crate::gc::kept_in_place(
+            child_after.to_bits() & crate::value::POINTER_MASK,
+            child as u64
+        ),
+        "page heap: the child of the owner must be the same cell after the collection, and a collection must have reached it"
     );
-    assert!(unsafe {
-        crate::value::addr_class::try_read_tracked_gc_header(
-            (child_after.to_bits() & crate::value::POINTER_MASK) as usize,
-        )
-    }
-    .is_some());
+    assert!(
+        unsafe {
+            crate::value::addr_class::try_read_tracked_gc_header(
+                (child_after.to_bits() & crate::value::POINTER_MASK) as usize,
+            )
+        }
+        .is_some()
+    );
     assert!(token_alive());
     crate::promise::clear_promise_context(moved);
     super::dead_owner_side_tables::full_gc_with_no_block_persistence();

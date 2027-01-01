@@ -200,15 +200,17 @@ pub extern "C" fn js_dyn_index_get(value: f64, index: f64) -> f64 {
             bits, index, false,
         );
     }
-    // Property access on a Symbol primitive operates on a temporary boxed
-    // receiver so inherited Symbol.prototype properties/accessors participate
-    // in ordinary Get semantics.
+    // A Symbol has no own properties. Its prototype's getters take the Symbol
+    // itself as `this`: a strict one sees the primitive.
     if unsafe { crate::symbol::js_is_symbol(value) } != 0 {
         let scope = crate::gc::RuntimeHandleScope::new();
         let symbol = scope.root_nanbox_f64(value);
-        let index = scope.root_nanbox_f64(index);
-        let boxed = crate::builtins::js_boxed_symbol_new(symbol.get_nanbox_f64());
-        return js_dyn_index_get(boxed, index.get_nanbox_f64());
+        let key = unsafe { crate::object::js_to_property_key(index) };
+        return crate::object::field_get_set::primitive_canonical_get(
+            symbol.get_nanbox_f64(),
+            key,
+            "Symbol",
+        );
     }
     let jsval = JSValue::from_bits(bits);
     if jsval.is_any_string() {
@@ -236,10 +238,12 @@ pub extern "C" fn js_dyn_index_get(value: f64, index: f64) -> f64 {
         let mut scratch = [0; crate::value::SHORT_STRING_MAX_LEN];
         if let Some(bytes) = unsafe {
             crate::string::js_string_key_bytes(JSValue::from_bits(index.to_bits()), &mut scratch)
-        } {
-            if let Some(value) = unsafe { crate::typedarray_named::try_get(jsval, bytes) } {
-                return value;
-            }
+        } && let Some(value) = unsafe { crate::typedarray_named::try_get(jsval, bytes) }
+        {
+            return value;
+        }
+        if let Some(value) = unsafe { crate::buffer::named_key::try_get(value, index) } {
+            return value;
         }
     }
     // #5525 hot fast path: `obj[i]` where `obj` is dynamically an owning numeric
@@ -253,12 +257,11 @@ pub extern "C" fn js_dyn_index_get(value: f64, index: f64) -> f64 {
         let raw_ptr = (bits & POINTER_MASK) as usize;
         // One ownership proof per read (R-ONE-PROBE): the admitted cell is
         // what the fast read takes.
-        if let Some(cell) = crate::typedarray_hook_slots::TypedArrayCell::admit(raw_ptr) {
-            if let Some(v) =
+        if let Some(cell) = crate::typedarray_hook_slots::TypedArrayCell::admit(raw_ptr)
+            && let Some(v) =
                 crate::typedarray_hook_slots::typed_array_fast_index_get_cell(cell, index)
-            {
-                return v;
-            }
+        {
+            return v;
         }
     }
     // Class-ref value (INT32-tagged, top16 == 0x7FFE): `C[key]` where `C` is a
@@ -269,8 +272,7 @@ pub extern "C" fn js_dyn_index_get(value: f64, index: f64) -> f64 {
     // falling through to the not-a-pointer `undefined` path below. (test262
     // class/elements propertyHelper `isWritable(C, "m")` does `C[name] = v`.)
     if crate::object::class_value::class_ref_word(bits).is_some() {
-        let idx_top16 = index.to_bits() >> 48;
-        let key_ptr = if idx_top16 == 0x7FFF || idx_top16 == 0x7FF9 {
+        let key_ptr = if crate::value::is_string_bits(index.to_bits()) {
             js_get_string_pointer_unified(index) as *const crate::StringHeader
         } else {
             // Numeric / other index → ToString for the class-ref lookup.
@@ -305,18 +307,34 @@ pub extern "C" fn js_dyn_index_get(value: f64, index: f64) -> f64 {
     let raw_ptr = if jsval.is_reference() {
         jsval.reference_payload()
     } else {
+        // A primitive reads its constructor's prototype with ToPropertyKey of
+        // the index (`n["toFixed"]`), exactly as the named read does.
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let receiver = scope.root_nanbox_f64(value);
+        let index_value = JSValue::from_bits(index.to_bits());
+        let key = if index_value.is_any_string() {
+            js_get_string_pointer_unified(index) as *const crate::StringHeader
+        } else if index_value.is_number() {
+            crate::builtins::js_string_coerce(index) as *const crate::StringHeader
+        } else {
+            // SAFETY: a NaN-boxed key; its conversion may run user code (rooted above).
+            let key = unsafe { crate::object::js_to_property_key(index) };
+            if unsafe { crate::symbol::js_is_symbol(key) } != 0 {
+                let receiver = receiver.get_nanbox_f64();
+                return unsafe { crate::symbol::js_object_get_symbol_property(receiver, key) };
+            }
+            js_get_string_pointer_unified(key) as *const crate::StringHeader
+        };
+        let receiver = receiver.get_nanbox_f64();
         if jsval.is_number() {
-            // A Number receiver reads Number.prototype with ToPropertyKey of
-            // the index (`n["toFixed"]`), exactly as the named read `n.toFixed`.
-            let idx_top16 = index.to_bits() >> 48;
-            let key_ptr = if idx_top16 == 0x7FFF || idx_top16 == 0x7FF9 {
-                js_get_string_pointer_unified(index) as *const crate::StringHeader
-            } else {
-                crate::builtins::js_string_coerce(index) as *const crate::StringHeader
-            };
             return f64::from_bits(
-                crate::object::field_get_set::primitive_number_get(value, key_ptr).bits(),
+                crate::object::field_get_set::primitive_number_get(receiver, key).bits(),
             );
+        }
+        if let Some(found) =
+            crate::object::field_get_set::primitive_tagged_get(receiver.to_bits(), key)
+        {
+            return f64::from_bits(found.bits());
         }
         return f64::from_bits(TAG_UNDEFINED);
     };
@@ -329,8 +347,7 @@ pub extern "C" fn js_dyn_index_get(value: f64, index: f64) -> f64 {
         // and segfaulted at the handle address. Route through the by-name read,
         // which triages small handles (HANDLE_PROPERTY_DISPATCH, recorded
         // prototypes) without ever dereferencing the id.
-        let idx_top16 = index.to_bits() >> 48;
-        let key_ptr = if idx_top16 == 0x7FFF || idx_top16 == 0x7FF9 {
+        let key_ptr = if crate::value::is_string_bits(index.to_bits()) {
             js_get_string_pointer_unified(index) as *const crate::StringHeader
         } else {
             crate::builtins::js_string_coerce(index) as *const crate::StringHeader
@@ -357,10 +374,10 @@ pub extern "C" fn js_dyn_index_get(value: f64, index: f64) -> f64 {
     // canonical in-bounds index answers from the inline-access cache instead
     // of the buffer-registry probes below. Placed where buffers are handled so
     // no other receiver pays for it.
-    if crate::buffer::is_admitted_u8_cell(raw_ptr) {
-        if let Some(byte) = cached_u8_index_get(raw_ptr, index) {
-            return byte;
-        }
+    if crate::buffer::is_admitted_u8_cell(raw_ptr)
+        && let Some(byte) = cached_u8_index_get(raw_ptr, index)
+    {
+        return byte;
     }
     // #8149: an `ArrayBuffer` / `SharedArrayBuffer` / `DataView` is a registered
     // buffer too, but it is NOT an integer-indexed exotic object — node answers
@@ -370,21 +387,15 @@ pub extern "C" fn js_dyn_index_get(value: f64, index: f64) -> f64 {
     // `js_object_set_index_polymorphic`), so consult it before giving up.
     if crate::buffer::is_registered_buffer(raw_ptr)
         && crate::buffer::is_non_indexed_buffer_view(raw_ptr)
+        && let Some(key) = crate::buffer::canonical_index_key(index)
     {
-        if let Some(key) = crate::buffer::canonical_index_key(index) {
-            return crate::buffer::buffer_read_own_prop(raw_ptr, &key)
-                .unwrap_or_else(|| crate::buffer::buffer_inherited_get(raw_ptr, &key));
-        }
+        return crate::buffer::buffer_read_own_prop(raw_ptr, &key)
+            .unwrap_or_else(|| crate::buffer::buffer_inherited_get(raw_ptr, &key));
     }
     if crate::buffer::is_registered_buffer(raw_ptr) {
         let buf = raw_ptr as *const crate::buffer::BufferHeader;
         if let Some(idx_i32) = finite_nonnegative_i32_index(index) {
-            let len = unsafe { crate::buffer::store::raw_length(buf as usize) };
-            if (idx_i32 as u32) >= len {
-                return f64::from_bits(TAG_UNDEFINED);
-            }
-            let byte_val = crate::buffer::js_buffer_get(buf, idx_i32);
-            return byte_val as f64;
+            return crate::buffer::js_buffer_index_get_value(buf, idx_i32);
         }
         // A non-numeric (string) key: Node's Buffer is an ordinary Uint8Array
         // object, so `buf[k]` with a string-valued `k` reads an OWN property
@@ -406,11 +417,8 @@ pub extern "C" fn js_dyn_index_get(value: f64, index: f64) -> f64 {
                 let indexed = !crate::buffer::is_non_indexed_buffer_view(raw_ptr);
                 if let Some(canon) = unsafe { canonical_buffer_index(key_ptr) }.filter(|_| indexed)
                 {
-                    let len = unsafe { crate::buffer::store::raw_length(buf as usize) };
-                    if canon >= len {
-                        return f64::from_bits(TAG_UNDEFINED);
-                    }
-                    return crate::buffer::js_buffer_get(buf, canon as i32) as f64;
+                    // No length reaches the indexes that wrap to a negative one.
+                    return crate::buffer::js_buffer_index_get_value(buf, canon as i32);
                 }
                 return crate::object::js_object_get_field_by_name_f64(
                     raw_ptr as *const crate::object::ObjectHeader,
@@ -450,12 +458,10 @@ pub extern "C" fn js_dyn_index_get(value: f64, index: f64) -> f64 {
     #[cfg(feature = "native-host-objects")]
     if receiver_tag.is_some_and(|(obj_type, _, _)| {
         matches!(obj_type, crate::gc::GC_TYPE_SET | crate::gc::GC_TYPE_MAP)
-    }) {
-        if let Some(result) = crate::object::global_this::host_collection_intrinsics::get_property(
-            value, index, value,
-        ) {
-            return result;
-        }
+    }) && let Some(result) =
+        crate::object::global_this::host_collection_intrinsics::get_property(value, index, value)
+    {
+        return result;
     }
     // Issue #63 / #321 (Effect.runSync→fork SIGBUS): the raw-I64 fallback
     // above accepts arbitrary in-range bits — including denormal f64
@@ -480,8 +486,7 @@ pub extern "C" fn js_dyn_index_get(value: f64, index: f64) -> f64 {
     // and the `index as i32` coercion produced garbage offsets, so
     // `++obj["foo"]` silently returned undefined.
     let idx_bits = index.to_bits();
-    let idx_top16 = idx_bits >> 48;
-    if idx_top16 == 0x7FFF || idx_top16 == 0x7FF9 {
+    if crate::value::is_string_bits(idx_bits) {
         let key_ptr = js_get_string_pointer_unified(index) as *const crate::StringHeader;
         if !key_ptr.is_null() {
             return crate::object::js_object_get_field_by_name_f64(
@@ -544,15 +549,14 @@ pub extern "C" fn js_dyn_index_get(value: f64, index: f64) -> f64 {
     // whose header lacks it is no arguments object.
     if idx_i32 >= 0
         && receiver_tag.is_some_and(|(_, _, flags)| flags & crate::gc::OBJ_FLAG_ARGUMENTS != 0)
-    {
-        if let Some(value) = unsafe {
+        && let Some(value) = unsafe {
             crate::object::arguments_object_get_index(
                 raw_ptr as *const crate::object::ObjectHeader,
                 idx_i32 as u32,
             )
-        } {
-            return value;
         }
+    {
+        return value;
     }
     if let Some((obj_type, gc_flags, _)) = receiver_tag {
         if obj_type == crate::gc::GC_TYPE_LAZY_ARRAY
@@ -682,12 +686,33 @@ pub extern "C" fn js_dyn_index_get(value: f64, index: f64) -> f64 {
 /// `js_array_set_index_or_string_with_strictness` (numeric/string-key spec
 /// dispatch, carrying this entry's `strict` flag);
 /// ordinary objects retain receiver-aware property `[[Set]]` semantics.
-/// Strings are immutable — no-op (matches
-/// strict-mode `s[i] = x` semantics, close enough for the `++result[key]`
-/// pattern this is added for).
+/// A primitive is asked through its prototype chain (`put_on_primitive`).
 #[unsafe(no_mangle)]
 pub extern "C" fn js_dyn_index_set(obj: f64, index: f64, value: f64) -> f64 {
     js_dyn_index_set_strict(obj, index, value, 0)
+}
+
+/// Whether a string key can be an array index: every one starts with a digit.
+/// An empty text is none either, but is left to the complete store.
+#[inline(always)]
+fn may_be_index_text(key: u64) -> bool {
+    let first = if crate::value::is_heap_string_bits(key) {
+        let s = (key & POINTER_MASK) as *const crate::StringHeader;
+        // SAFETY: a heap string word names a live flat string.
+        unsafe {
+            if s.is_null() || (*s).byte_len == 0 {
+                return true;
+            }
+            *crate::string::string_data(s)
+        }
+    } else {
+        let (len, data) = crate::value::short_string_parts(key);
+        if len == 0 {
+            return true;
+        }
+        data as u8
+    };
+    first.is_ascii_digit()
 }
 
 crate::cteval!(pure);
@@ -710,28 +735,44 @@ pub extern "C" fn js_dyn_index_set_strict(obj: f64, index: f64, value: f64, stri
     {
         return result;
     }
+    // `o[name] = v` on an ordinary object: the store that a typed receiver's
+    // site calls. The questions below are for other receivers and for index
+    // texts: an index store into `Object.prototype` is refused there.
+    if crate::value::is_string_bits(index.to_bits())
+        && let Some(header) = crate::value::addr_class::pointer_value_header(bits)
+        && header.obj_type == crate::gc::GC_TYPE_OBJECT
+        && !may_be_index_text(index.to_bits())
+    {
+        return unsafe {
+            crate::object::property_ops::put_value::js_put_value_set_dynamic(
+                crate::object::shapes::ordinary_dir_addr(),
+                obj,
+                index,
+                value,
+                strict,
+            )
+        };
+    }
     let bits = obj.to_bits();
     let jsval = JSValue::from_bits(bits);
     // Proxies use small tagged handles rather than heap addresses. They must
     // take their [[Set]] path before any direct-property fast path.
     if crate::proxy_hooks::proxy_is_proxy(obj) != 0 {
         return crate::typedarray_props::store_keeping_value(value, |value| {
-            crate::proxy_hooks::proxy_set(obj, index, value());
+            let scope = crate::gc::RuntimeHandleScope::new();
+            let proxy = scope.root_nanbox_f64(obj);
+            let key = scope.root_nanbox_f64(index);
+            let stored = crate::proxy_hooks::proxy_set(obj, index, value());
+            if strict != 0 && stored.to_bits() != crate::value::TAG_TRUE {
+                crate::error::throw_refused_write(proxy.get_nanbox_f64(), key.get_nanbox_f64());
+            }
         });
     }
-    // Sloppy assignment still targets only the ephemeral ToObject wrapper,
-    // but it must run inherited Symbol.prototype setters before disappearing.
-    if unsafe { crate::symbol::js_is_symbol(obj) } != 0 {
-        let scope = crate::gc::RuntimeHandleScope::new();
-        let symbol = scope.root_nanbox_f64(obj);
-        let index = scope.root_nanbox_f64(index);
-        let value = scope.root_nanbox_f64(value);
-        let boxed = crate::builtins::js_boxed_symbol_new(symbol.get_nanbox_f64());
-        return js_dyn_index_set_strict(
-            boxed,
-            index.get_nanbox_f64(),
-            value.get_nanbox_f64(),
-            strict,
+    // A primitive holds no property: its prototype chain is asked for a setter,
+    // and strict code throws when the write is refused.
+    if let Some(kind) = crate::object::property_ops::primitive_base::PrimitiveBase::of(obj) {
+        return crate::object::property_ops::primitive_base::put_on_primitive(
+            kind, obj, index, value, strict,
         );
     }
     // #5525: a Symbol *index* (`obj[sym] = v`) routes to the symbol side-table,
@@ -751,19 +792,16 @@ pub extern "C" fn js_dyn_index_set_strict(obj: f64, index: f64, value: f64, stri
     if jsval.is_pointer() {
         let raw_ptr = (bits & POINTER_MASK) as usize;
         // One ownership proof per store (R-ONE-PROBE).
-        if let Some(cell) = crate::typedarray_hook_slots::TypedArrayCell::admit(raw_ptr) {
-            if crate::typedarray_hook_slots::typed_array_fast_index_set_cell(cell, index, value) {
-                return value;
-            }
+        if let Some(cell) = crate::typedarray_hook_slots::TypedArrayCell::admit(raw_ptr)
+            && crate::typedarray_hook_slots::typed_array_fast_index_set_cell(cell, index, value)
+        {
+            return value;
         }
     }
     // `Object.prototype[i] = v` (computed write) makes the index visible
     // through every array's hole/OOB reads — flip the global flag.
     if jsval.is_pointer() {
         crate::array::note_object_prototype_index_write((bits & POINTER_MASK) as usize);
-    }
-    if jsval.is_string() || jsval.is_short_string() {
-        return value;
     }
     // A `Temporal.*` value is an opaque immutable cell — a dynamic property
     // write (`temporalValue[key] = v`) is a no-op, never an ObjectHeader write.
@@ -782,8 +820,7 @@ pub extern "C" fn js_dyn_index_set_strict(obj: f64, index: f64, value: f64, stri
         // coercion (#6935) and a static setter run program code: the value
         // is read through its root at the store and after it.
         return crate::typedarray_props::store_keeping_value(value, |value| {
-            let idx_top16 = index.to_bits() >> 48;
-            let key_ptr = if idx_top16 == 0x7FFF || idx_top16 == 0x7FF9 {
+            let key_ptr = if crate::value::is_string_bits(index.to_bits()) {
                 js_get_string_pointer_unified(index) as *const crate::StringHeader
             } else {
                 crate::builtins::js_string_coerce(index) as *const crate::StringHeader
@@ -818,8 +855,7 @@ pub extern "C" fn js_dyn_index_set_strict(obj: f64, index: f64, value: f64, stri
     // must precede the raw buffer/view branches: DataView and ArrayBuffer carry
     // ordinary expandos in a side table, and returning from the byte-index
     // branch would otherwise swallow `view[name] = value`.
-    let idx_top16 = index.to_bits() >> 48;
-    if idx_top16 == 0x7FFF || idx_top16 == 0x7FF9 {
+    if crate::value::is_string_bits(index.to_bits()) {
         // A lazy JSON array must become its ordinary array before [[Set]].
         // Use the tracked probe here: buffer/view receivers have not yet been
         // dispatched and do not necessarily have a GC header before their data.
@@ -851,11 +887,18 @@ pub extern "C" fn js_dyn_index_set_strict(obj: f64, index: f64, value: f64, stri
                 )
             };
         }
+        let (obj, index, value) =
+            match unsafe { crate::buffer::named_key::try_put(obj, index, value) } {
+                Ok(stored) => return stored,
+                Err(operands) => operands,
+            };
         let target = if jsval.is_pointer() {
             obj
         } else {
             f64::from_bits(crate::value::js_nanbox_pointer(raw_ptr as i64).to_bits())
         };
+        // The built-in-member guard: a function receiver's run-time key.
+        let (target, index, value) = crate::builtin_write_guard::checked_set(target, index, value);
         return crate::proxy::js_put_value_set(target, index, value, target, strict);
     }
     if crate::typedarray_hook_slots::lookup_typed_array_kind(raw_ptr).is_some() {
@@ -875,11 +918,16 @@ pub extern "C" fn js_dyn_index_set_strict(obj: f64, index: f64, value: f64, stri
     // byte-store arm, which writes unconditionally.
     if crate::buffer::is_registered_buffer(raw_ptr)
         && crate::buffer::is_non_indexed_buffer_view(raw_ptr)
+        && let Some(key) = crate::buffer::canonical_index_key(index)
     {
-        if let Some(key) = crate::buffer::canonical_index_key(index) {
-            crate::buffer::buffer_set_own_prop(raw_ptr, &key, value);
-            return value;
-        }
+        return crate::typedarray_props::store_keeping_value(value, |value| {
+            crate::object::property_ops::set::set_buffer_index_property(
+                raw_ptr,
+                &key,
+                value(),
+                strict != 0,
+            );
+        });
     }
     if crate::buffer::is_registered_buffer(raw_ptr) {
         // The value converts before the bound is read and for an invalid
@@ -969,16 +1017,16 @@ pub extern "C" fn js_dyn_index_set_strict(obj: f64, index: f64, value: f64, stri
     // the ToString write instead of aliasing element 0), so the #5544 perf
     // win stands.
     // The receiver's type first: an array store opens no scope here.
-    if let Some(idx_u32) = finite_nonnegative_u32_index(index).filter(|_| unsafe {
+    if let Some(idx_u32) = finite_nonnegative_u32_index(index).filter(|_| {
         crate::object::is_arguments_object(raw_ptr as *const crate::object::ObjectHeader)
     }) {
-        // The value as it is after the store: only the key's allocation can
-        // collect, and the arguments path roots the value across it.
+        // An arguments receiver completes even a missing-key store under its handles.
         if let Some(kept) = unsafe {
             crate::object::arguments_object_set_index(
                 raw_ptr as *mut crate::object::ObjectHeader,
                 idx_u32,
                 value,
+                strict,
             )
         } {
             return kept;

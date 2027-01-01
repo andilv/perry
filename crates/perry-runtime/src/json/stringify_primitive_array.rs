@@ -23,7 +23,7 @@ pub(super) unsafe fn try_emit(arr: *const crate::ArrayHeader, buf: &mut String) 
     if (*arr).length > (*arr).capacity || !(*arr).named.is_null() {
         return false;
     }
-    let data = crate::array::array_elements_ptr(arr as *const crate::ArrayHeader) as *const f64;
+    let data = crate::array::array_elements_ptr(arr) as *const f64;
     let len = (*arr).length as usize;
     let elements = std::slice::from_raw_parts(data, len);
     // The existing layout flag proves every live slot is an unboxed number,
@@ -52,7 +52,7 @@ pub(super) unsafe fn try_emit(arr: *const crate::ArrayHeader, buf: &mut String) 
 pub(super) unsafe fn emit_validated(arr: *const crate::ArrayHeader, buf: &mut String) {
     let header = crate::gc::header_from_trusted_user_ptr(arr.cast());
     let flags = (*header)._reserved;
-    let data = crate::array::array_elements_ptr(arr as *const crate::ArrayHeader) as *const f64;
+    let data = crate::array::array_elements_ptr(arr) as *const f64;
     let elements = std::slice::from_raw_parts(data, (*arr).length as usize);
     if flags & crate::gc::GC_ARRAY_RAW_F64_LAYOUT != 0 {
         buf.push('[');
@@ -75,23 +75,25 @@ pub(super) unsafe fn emit_validated(arr: *const crate::ArrayHeader, buf: &mut St
             TAG_NULL | TAG_UNDEFINED => buf.push_str("null"),
             TAG_TRUE => buf.push_str("true"),
             TAG_FALSE => buf.push_str("false"),
-            _ => match bits & crate::value::TAG_MASK {
-                STRING_TAG => {
-                    let ptr = (bits & POINTER_MASK) as *const StringHeader;
-                    if !write_heap_string(buf, ptr) {
-                        buf.push_str("null");
-                    }
+            _ if crate::value::is_heap_string_bits(bits) => {
+                let ptr = (bits & POINTER_MASK) as *const StringHeader;
+                if !write_heap_string(buf, ptr) {
+                    buf.push_str("null");
                 }
-                crate::value::SHORT_STRING_TAG => {
-                    let value = JSValue::from_bits(bits);
-                    let mut scratch = [0; crate::value::SHORT_STRING_MAX_LEN];
-                    let n = value.short_string_to_buf(&mut scratch);
-                    if !write_short_string(buf, &scratch[..n]) {
-                        buf.push_str("null");
-                    }
+            }
+            _ if crate::value::is_short_tag_bits(bits) => {
+                if crate::value::is_growing_string_bits(bits) {
+                    write_growing_string(buf, bits);
+                    continue;
                 }
-                _ => write_number(buf, f64::from_bits(bits)),
-            },
+                let value = JSValue::from_bits(bits);
+                let mut scratch = [0; crate::value::SHORT_STRING_MAX_LEN];
+                let n = value.short_string_to_buf(&mut scratch);
+                if !write_short_string(buf, &scratch[..n]) {
+                    buf.push_str("null");
+                }
+            }
+            _ => write_number(buf, f64::from_bits(bits)),
         }
     }
     buf.push(']');
@@ -147,7 +149,7 @@ mod tests {
             let text = b"[null,true,false,1,2.5,\"a\",\"longer string\",\"\\ud800\"]";
             let source = js_string_from_bytes(text.as_ptr(), text.len() as u32);
             let value = super::super::test_json_parse_direct(source);
-            let arr = value.as_pointer() as *const crate::ArrayHeader;
+            let arr = value.as_pointer();
             let mut output = String::from("prefix");
             let stack_len = STRINGIFY_STACK.with(|s| s.borrow().len());
             assert!(try_emit(arr, &mut output));

@@ -6,12 +6,15 @@ mod accessor_after_data_store;
 mod accessor_keys;
 mod accessor_layout_exit;
 mod accessor_per_receiver;
+mod accessor_present;
 mod accessor_reach;
 mod accessor_receiver;
 mod act_closed;
 mod activation_paths;
+mod addon_exports;
 mod als1;
 mod annexb_accessors;
+mod annexb_define_rule;
 mod annexb_known_accessor;
 mod annexb_method_value;
 mod annexb_own_accessor;
@@ -22,6 +25,7 @@ mod arg_alias;
 mod arg_write;
 mod args_beside_rest;
 mod args_birth;
+mod args_fn;
 mod args_key;
 mod args_rep;
 mod args_run;
@@ -43,6 +47,7 @@ mod array_numeric;
 mod array_record;
 mod array_reps;
 mod array_search;
+mod array_to_string_join;
 mod assert_call;
 mod assign_index;
 mod assign_inherited_setter;
@@ -60,12 +65,14 @@ mod audit2;
 mod await_site;
 mod binding_write_gap;
 mod birth_elements;
+mod birth_proto;
 mod birth_site;
 mod body_activation;
 mod body_identity;
 mod body_packets;
 mod bool_field_guard;
 mod booleans;
+mod born_iter;
 mod bound_call_memo;
 mod bound_class;
 mod bound_in_summary;
@@ -75,7 +82,9 @@ pub(crate) mod box_computed_read;
 mod boxed_primitive_methods;
 mod buf_inherited;
 mod bufeq_pointsto;
+mod buffer_change_results;
 mod buffer_view_reads;
+mod builtin_call_values;
 mod builtin_ctor_call;
 mod builtin_fn_absent_member;
 mod builtin_fn_identity;
@@ -94,6 +103,7 @@ mod callback_origin;
 mod callback_this_arg;
 mod called_param_runs;
 mod callee_effect_reads;
+mod callee_site;
 mod captured;
 mod chw2_date_statics;
 mod chw4_has_instance;
@@ -111,6 +121,7 @@ mod closure_context;
 mod clsanon1;
 mod clsenv1;
 mod code_unit_lanes;
+mod collection_loop_items;
 mod collection_read;
 mod collection_this;
 mod computed_delete_absent;
@@ -121,6 +132,8 @@ mod const_arrays;
 mod const_key_read;
 mod const_key_set_store;
 mod const_numbers;
+mod constructed_functions;
+mod copy_edge;
 mod copy_len;
 mod core_error_own;
 mod create_exact;
@@ -134,6 +147,7 @@ mod ctor_returns_object;
 mod data_define_named;
 mod dce_reach;
 mod dead_arm;
+mod dead_arm_call;
 mod dead_copies;
 mod dead_dynamic_import;
 mod dead_fn;
@@ -146,6 +160,8 @@ mod define_through_unknown;
 mod defkey_proto;
 pub(crate) mod delivery_boundaries;
 mod delseed1;
+mod desc_class_proto;
+mod desc_obj;
 mod desckeyed;
 pub(crate) mod described_holder_computed_read;
 mod descriptor_reads;
@@ -167,8 +183,11 @@ mod elem_guard;
 mod elem_undef;
 mod element_reads;
 mod element_sites;
+mod enum_define;
 mod enum_member_type;
 mod enum_read_after_delete;
+mod env_run;
+mod error_kind_proto;
 mod error_proto_data_keys;
 mod error_to_string;
 mod escape_roots;
@@ -190,14 +209,17 @@ mod field_array_push;
 mod field_test_narrowing;
 mod field_truthy_filter;
 mod fill_births;
+mod find_absent;
 mod finreg1;
 mod first_store_order;
 mod fn_birth;
 mod fn_inst_default_proto;
 mod fn_intrinsic_proto;
 mod fn_ohop;
+mod fn_own;
 mod fn_proto_members;
 mod fnproto_absent;
+mod fnproto_noenum;
 mod folded_call_own;
 mod for_assign_counter;
 mod for_await_values;
@@ -213,6 +235,8 @@ mod for_of_array_arm;
 mod for_of_next_argument;
 mod for_of_yield;
 mod forin_array_keys;
+mod forin_enum;
+mod forin_inst;
 mod forin_key_string;
 mod forin_recursion_fold;
 mod freeze_objproto;
@@ -222,17 +246,22 @@ mod function_call_value;
 mod function_ctor_without_interp;
 mod function_values;
 mod gen_members;
+mod gen_not_callable;
+mod gen_object_callee;
 mod getter_contract;
 mod global_gc;
 mod global_namespace_store;
 mod global_sentinel;
 mod globesc1;
 mod gopd_key;
+mod grown_name;
 mod guards1;
 mod guards3;
 mod hard_keeps_chain;
+mod held_arrays;
 mod held_lengths;
 mod hold_once;
+mod holder_written;
 mod host_accessor_descriptors;
 mod host_member_store;
 mod host_objects;
@@ -242,6 +271,8 @@ mod hub_tokens;
 mod hub_wrap;
 mod identity_routes;
 mod idx_prim_call;
+mod idx_self;
+mod import_parent;
 mod in_bounds;
 mod in_bounds_read;
 mod index_key_read;
@@ -249,6 +280,7 @@ mod indexed_callees;
 mod indexed_owner;
 mod indirect_eval_call;
 mod inherits1;
+mod inlined_class_factory;
 mod inspdepth;
 mod inspect1;
 mod instance_nodes;
@@ -261,8 +293,10 @@ mod int_webs;
 mod internal_slot_no_property;
 mod interp_from_facts;
 mod iter_close;
+mod iter_own;
 mod iter_realm_value;
 mod iterator_global;
+mod iterator_helper_self_step;
 mod iterator_join_includes;
 mod iterator_result_validate;
 mod iterproto_absent;
@@ -277,26 +311,35 @@ mod json_protocol;
 mod json_replacer_operand;
 mod json_reviver_proxy;
 mod json_rt;
+mod json_tojson;
 mod json_wild_parent;
+mod key_replay;
 mod key_signs;
 mod key_strings;
+mod known_reads;
+mod large_sets;
+mod late_accessor;
 mod late_slots;
 mod layout_key;
 mod ledger;
 mod list_caps;
 mod lit_accessor;
 mod lit_pos;
+mod literal_layout;
+mod load_relay;
 mod locked_builtins;
 mod locked_delete;
 mod locked_store;
 mod locked_top_define;
 mod locked_top_store;
 mod logical_and;
+mod lookup_by_hash;
 mod loop_condition_write;
 mod loop_step;
 mod made_root_calls;
 mod map_entry_pairs;
 mod map_identity_ops;
+mod map_object_keys;
 mod map_values;
 mod mapkeys;
 mod mathb1;
@@ -304,6 +347,7 @@ mod member_heritage;
 mod memo_apply;
 mod memo_context;
 mod message_port_model;
+mod method_identity;
 mod method_sites;
 mod model_call_args;
 mod name_folds;
@@ -311,8 +355,11 @@ mod named_accessors;
 mod named_lengths;
 mod named_method_on_class_value;
 mod named_native_delete;
+mod names_define;
 mod namespace_own_members;
 mod namespace_own_static;
+mod namespace_pair_claim;
+mod namespace_tag;
 mod narrow_else;
 mod native_accessor_get;
 mod native_array_proto;
@@ -323,6 +370,7 @@ mod native_fs;
 mod native_given_proto;
 mod native_given_runtime;
 mod native_member;
+mod native_parent_static;
 mod native_proto;
 mod native_regexp_proto;
 mod native_target_accessor;
@@ -336,7 +384,10 @@ mod node_rule_set;
 mod node_v8_serde_prototype;
 mod not_error;
 mod not_instance;
+mod ns_call_why;
+mod null_end_locked_read;
 mod null_proto_box_key;
+mod null_this;
 mod num_key;
 mod numeric_key_names;
 mod numkey;
@@ -348,6 +399,7 @@ mod obs_birth;
 mod obs_in_test;
 mod obs_superset_test;
 mod one_arm_assign;
+mod one_mask;
 mod opaque_models;
 mod option_name_merge;
 mod order_independence;
@@ -362,9 +414,11 @@ mod own_prop_trap;
 mod own_store_read;
 mod own_values_proto;
 mod ownabs1;
+mod owner_writes;
 mod parent_value;
 mod path_copy;
 mod pfx_head;
+mod plain_run_ctx;
 mod plus_string;
 mod predicate_operands;
 mod prim_absent_member;
@@ -376,6 +430,7 @@ mod private_field;
 mod private_method_flow;
 mod private_method_read;
 mod private_set_no_chain;
+mod private_static_evaluated;
 mod procchdir;
 mod process_argv;
 mod process_listeners;
@@ -393,7 +448,10 @@ mod promise_adopts_thenable;
 mod promise_all_positions;
 mod promise_all_result_instance;
 mod proof_receivers;
+mod proto_call;
 mod proto_defined_key;
+mod proto_eq;
+mod proto_filled;
 mod proto_key_read;
 mod proto_lock_keys;
 mod proto_value;
@@ -407,7 +465,6 @@ mod proxy_late_site;
 mod proxy_new_value;
 mod proxy_receiver;
 mod psym_absent;
-mod pts_radix_sort;
 mod pure_reads;
 mod px1;
 mod px_key_num;
@@ -426,14 +483,17 @@ mod realm_accessor_receivers;
 mod realm_chain_computed_key;
 mod realm_chain_members;
 mod realm_present;
+mod realm_proto_receiver;
 mod realmval_stream_getters;
 mod rebound_parent;
 mod receiver_slots;
 mod receiver_this;
 mod record_iteration;
 mod records;
+mod recursive_births;
 mod recv_call_cycle;
 mod reflect_construct;
+mod reflect_define_bool;
 mod reflect_new_target;
 mod reflect_value_call;
 mod regex_capture_suffix;
@@ -441,6 +501,8 @@ mod regex_track_build;
 mod regexp_chain_methods;
 mod regexp_exec;
 mod registry_prefix_runs;
+mod replaceable_member;
+mod replacer_tail;
 mod req_names;
 mod require_literal_runs;
 mod respget1;
@@ -451,19 +513,28 @@ mod rest_elements;
 mod rest_elems;
 mod rest_fields;
 mod rest_instances;
+mod rest_len;
 mod rest_per_call_site;
 mod rest_positions;
 mod rest_shift;
+mod rest_spread;
+mod ret_own;
 mod root4162;
+mod run_own;
 mod runtime_errors;
 mod runtime_helpers;
 mod rx_match_all;
 mod set_proto_result;
 mod setproto_noseed;
+mod settled_creates;
 mod shaped_key_accessors;
+mod shared_native_call;
 mod shared_run_site;
+mod shared_site_fn;
 mod sitew_literal_iife;
 mod slice_call_array_like;
+mod slice_positions;
+mod sloppy_this_binding;
 mod sloppy_this_wrapper;
 mod solve_singletons;
 mod specialized_prototype;
@@ -480,23 +551,31 @@ mod spread_iterable_args;
 mod spread_root;
 mod st2;
 mod static_call_value;
+mod static_callee;
 mod static_name;
 mod stdout_chain;
 mod stdout_emit_decl;
 mod step_done;
+mod step_reason;
 mod stop_dump_names;
 mod stop_native_report;
+mod stop_own;
+mod store_relay;
 mod storestab1;
 mod str_regexp_create;
 mod string_call_key;
 mod string_own_keys;
 mod string_prefix_keys;
+mod sum_const_part;
 mod sum_guard;
 mod summary;
 mod super_async_home;
 mod super_heritage;
 mod super_home_proto;
+mod super_homes;
 mod super_key;
+mod super_native_callee;
+mod super_spread;
 mod switch_const_runs;
 mod switch_mask_union;
 mod switch_param_runs;
@@ -506,6 +585,9 @@ mod ta_birth_prim;
 mod ta_elements;
 mod ta_key_miss;
 mod ta_kind_read;
+mod ta_len_chain;
+mod ta_member;
+mod ta_owner_attached;
 mod ta_protos;
 mod ta_views;
 mod tdz_seed;
@@ -528,13 +610,16 @@ mod typed_array_numeric_key;
 mod typed_array_symbol_absent;
 mod typed_array_this_throws;
 mod typed_elem;
+mod undeclared_native_members;
 mod unheld_key;
 mod unknown_accessor_key;
 mod unknown_seeds;
 mod url_fresh;
 mod usound2;
 mod uuid_infix_keys;
+mod value_parent_keys;
 mod value_run_context;
+mod var_map_keys;
 mod var_read_first;
 mod wasm_construct_writes_no_intrinsic;
 mod weakref1;
@@ -552,7 +637,7 @@ mod written_global_ctor;
 mod written_prim_method_receiver;
 mod zero_sign;
 
-use crate::{compute, FactsConfig, ProgramFacts, SiteFacts, Verdict};
+use crate::{FactsConfig, ProgramFacts, SiteFacts, Verdict, compute};
 
 /// The program `src` loaded beside an unseen module: `import "unseen-host"`
 /// names a file the program does not contain, so its code runs at load and
@@ -572,6 +657,15 @@ pub(super) fn unseen(src: &str) -> String {
 /// key in `ProgramFacts` stays the bare `name`.
 pub(crate) fn fixture_source_path(name: &str) -> String {
     format!("/nonexistent-perry-wpfacts-fixtures/{name}")
+}
+
+const CJS_ROOT: &str = if cfg!(windows) { "C:/" } else { "/" };
+
+fn cjs_facts(src: &str) -> ProgramFacts {
+    // The path registry only specializes absolute names. Windows needs a drive.
+    #[cfg(windows)]
+    let src = &src.replace("\"/", &format!("\"{CJS_ROOT}"));
+    facts(src)
 }
 
 fn facts(src: &str) -> ProgramFacts {
@@ -607,6 +701,16 @@ fn facts_with(src: &str, mut cfg: FactsConfig) -> ProgramFacts {
 pub(crate) fn foreign_code(mut hir: perry_hir::Module) -> perry_hir::Module {
     mark_foreign(&mut hir, true);
     hir
+}
+
+/// Resolve each `./name` import to the fixture module `name.ts`. Without it
+/// the import is unresolved, and binds `true`.
+pub(crate) fn resolve_siblings(hir: &mut perry_hir::Module) {
+    for imp in &mut hir.imports {
+        if let Some(n) = imp.source.strip_prefix("./") {
+            imp.resolved_path = Some(format!("{n}.ts"));
+        }
+    }
 }
 
 /// `foreign_code` for a harness that resolves `./` specifiers to its own
@@ -676,10 +780,17 @@ fn member_read_keeps_the_typeerror_arm() {
     assert_eq!(objects_of(&all), vec!["t.ts:A".to_string()], "{all:?}");
 }
 
+/// The template of the class written as `name`. The class of a block or function
+/// can be registered under `name$<number>`.
 fn tmpl<'a>(pf: &'a ProgramFacts, name: &str) -> &'a crate::TemplateFacts {
+    let written = format!(":{name}");
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     pf.templates
         .iter()
-        .find(|t| t.display.ends_with(&format!(":{name}")))
+        .find(|t| match t.display.rsplit_once('$') {
+            Some((class, number)) if is_number(number) => class.ends_with(&written),
+            _ => t.display.ends_with(&written),
+        })
         .unwrap_or_else(|| panic!("template {name} in\n{}", pf.dump_text()))
 }
 
@@ -976,9 +1087,7 @@ fn bounds_hold_during_generation() {
     }
     let full = facts(&src);
     assert!(!full.stats.aborted);
-    // An explicit node limit (max_pts / 8) far below what generation
-    // creates: the analysis stops at it, claims nothing and names the limit
-    // (the compile fails; there is no fallback).
+    // Generation alone exceeds the node limit (max_pts / 8).
     let bounded = facts_with(
         &src,
         FactsConfig {
@@ -1127,7 +1236,7 @@ fn fn_instance_ctor_stores_are_birth_writers() {
 // Match the generator's reserved globals, so synthetic source node ids
 // cannot accidentally double as the canonical unmodeled-value node.
 fn copy_solver_model() -> crate::model::Model {
-    use crate::model::{prim, Model, TokKind, TOP};
+    use crate::model::{Model, TOP, TokKind, prim};
     let mut m = Model::default();
     assert_eq!(m.tok(TokKind::Top), TOP);
     m.top_tok_node = m.node_l("unmodeled");
@@ -1139,7 +1248,7 @@ fn copy_solver_model() -> crate::model::Model {
 
 #[test]
 fn dense_prototype_copies_preserve_all_values_within_work_bound() {
-    use crate::model::{Key, TokKind, TOP};
+    use crate::model::{Key, TOP, TokKind};
     // Abstract alternatives can form a cycle even though each concrete
     // prototype chain is acyclic. Exercise both sorted and hashed sets.
     for count in [40, 60] {
@@ -1181,7 +1290,7 @@ fn dense_prototype_copies_preserve_all_values_within_work_bound() {
 
 #[test]
 fn copy_updates_keep_independent_members_across_storage_growth() {
-    use crate::model::{TokKind, TOP};
+    use crate::model::{TOP, TokKind};
     let mut m = copy_solver_model();
     assert_eq!(m.tok(TokKind::Top), TOP);
     let src = m.node_l("source");
@@ -1207,7 +1316,7 @@ fn copy_updates_keep_independent_members_across_storage_growth() {
 
 #[test]
 fn copying_a_base_into_a_superset_keeps_extra_values_and_primitives() {
-    use crate::model::{prim, TokKind, TOP};
+    use crate::model::{TOP, TokKind, prim};
     let mut m = copy_solver_model();
     assert_eq!(m.tok(TokKind::Top), TOP);
     let src = m.node_l("source");
@@ -1257,7 +1366,7 @@ fn set_snapshots_keep_sorted_members_across_copy_on_write_and_storage_growth() {
 
 #[test]
 fn singleton_inclusion_keeps_concrete_destination_values_and_later_updates() {
-    use crate::model::{prim, TokKind, TOP};
+    use crate::model::{TOP, TokKind, prim};
     let mut m = copy_solver_model();
     assert_eq!(m.tok(TokKind::Top), TOP);
     let src = m.node_l("singleton source");
@@ -1282,7 +1391,7 @@ fn singleton_inclusion_keeps_concrete_destination_values_and_later_updates() {
 
 #[test]
 fn observed_bases_avoid_recopying_pending_prefixes_and_keep_independent_members() {
-    use crate::model::{prim, TokKind, TOP};
+    use crate::model::{TOP, TokKind, prim};
     for own_members in [false, true] {
         let mut m = copy_solver_model();
         assert_eq!(m.tok(TokKind::Top), TOP);
@@ -1329,7 +1438,7 @@ fn observed_bases_avoid_recopying_pending_prefixes_and_keep_independent_members(
 
 #[test]
 fn observed_relay_bases_share_new_batches_without_enumerating_each_transfer() {
-    use crate::model::{Cons, TokKind, TOP};
+    use crate::model::{Cons, TOP, TokKind};
     let mut m = copy_solver_model();
     assert_eq!(m.tok(TokKind::Top), TOP);
     let src = m.node_l("source relay");
@@ -1387,36 +1496,48 @@ fn ordered_batches_keep_prefixes_and_detach_later_appends() {
 
 #[test]
 fn small_observed_sets_preserve_superset_members_without_recopying_values() {
-    use crate::model::{TokKind, TOP};
-    let mut m = copy_solver_model();
-    let src = m.node_l("small shared source");
-    let a = m.tok(TokKind::ModNs(1));
-    let b = m.tok(TokKind::ModNs(2));
-    m.add(src, &[a, b], 0);
-    let mut destinations = Vec::new();
-    let mut extras = Vec::new();
-    for i in 0..1000 {
-        let dst = m.node_l("small superset");
-        let extra = m.tok(TokKind::ModNs(1000 + i));
-        m.add_tok(dst, extra);
-        m.edge(src, dst);
-        destinations.push(dst);
-        extras.push(extra);
-    }
-    // The bound measures the solve's deliveries, not setup.
-    m.work.set(0);
-    m.max_work = 1500;
-    m.solve();
-    assert!(!m.aborted, "small supersets used {} work", m.work.get());
-    for (i, dst) in destinations.into_iter().enumerate() {
-        for t in [a, b, extras[i]] {
-            assert!(m.nodes[dst as usize].pts.contains_tok(t));
+    use crate::model::{TOP, TokKind};
+    // The same shape at three sizes: the work is a fixed amount per
+    // destination, so it grows with the size and no faster.
+    for size in [1000u32, 2000, 4000] {
+        let mut m = copy_solver_model();
+        let src = m.node_l("small shared source");
+        let a = m.tok(TokKind::ModNs(1));
+        let b = m.tok(TokKind::ModNs(2));
+        m.add(src, &[a, b], 0);
+        let mut destinations = Vec::new();
+        let mut extras = Vec::new();
+        for i in 0..size {
+            let dst = m.node_l("small superset");
+            let extra = m.tok(TokKind::ModNs(1000 + i));
+            m.add_tok(dst, extra);
+            m.edge(src, dst);
+            destinations.push(dst);
+            extras.push(extra);
         }
+        // The bound measures the solve's deliveries, not setup. The source
+        // pops once and delivers along each edge: one coverage check, and
+        // one probe of the subset memo (rule SUBSET-MEMO: a probe is work;
+        // without the memo the edge costs the check alone). No member is
+        // copied a second time.
+        let per_edge = 2;
+        m.work.set(0);
+        m.max_work = per_edge * size as u64;
+        m.solve();
+        assert!(!m.aborted, "small supersets used {} work", m.work.get());
+        assert_eq!(m.work.get(), per_edge * size as u64);
+        for (i, dst) in destinations.into_iter().enumerate() {
+            for t in [a, b, extras[i]] {
+                assert!(m.nodes[dst as usize].pts.contains_tok(t));
+            }
+        }
+        assert!(!m.nodes[src as usize].pts.contains_tok(TOP));
+        assert!(
+            extras
+                .into_iter()
+                .all(|t| !m.nodes[src as usize].pts.contains_tok(t))
+        );
     }
-    assert!(!m.nodes[src as usize].pts.contains_tok(TOP));
-    assert!(extras
-        .into_iter()
-        .all(|t| !m.nodes[src as usize].pts.contains_tok(t)));
 }
 
 #[test]
@@ -1541,272 +1662,8 @@ fn new_subscribers_receive_current_values_once_and_then_later_deliveries() {
     }
 }
 
-#[test]
-fn cjs_literal_registry_paths_do_not_merge_unrelated_exports() {
-    let pf = facts(
-        r#"
-        class Left { x = 1; }
-        class Right { x = "right"; }
-        __perry_register_path_module("/cjsr-left.js", new Left());
-        __perry_register_path_module("/cjsr-right.js", new Right());
-        const left = __perry_require_path_module("/cjsr-left.js");
-        const right = __perry_require_path_module("/cjsr-right.js");
-        console.log(left.x, right.x);
-    "#,
-    );
-    let sites: Vec<_> = pf.sites.iter().filter(|s| s.key == "x").collect();
-    assert_eq!(sites.len(), 2, "{}", pf.dump_text());
-    assert!(
-        sites.iter().all(|s| s.verdict == Verdict::T0Mono),
-        "{}",
-        pf.dump_text()
-    );
-    assert_ne!(sites[0].receivers, sites[1].receivers);
-}
-
-#[test]
-fn cjs_nonliteral_publication_can_replace_literal_path() {
-    let pf = facts(
-        r#"
-        class Left { x = 1; }
-        class Right { x = "right"; }
-        __perry_register_path_module("/cjsr-left.js", new Left());
-        function publish(path) { __perry_register_path_module(path, new Right()); }
-        publish("/cjsr-left.js");
-        console.log(__perry_require_path_module("/cjsr-left.js").x);
-    "#,
-    );
-    let site = pf.sites.iter().find(|s| s.key == "x").expect("site");
-    assert_ne!(site.verdict, Verdict::T0Mono, "{}", pf.dump_text());
-}
-
-#[test]
-fn cjs_dynamic_lookup_keeps_all_publications() {
-    let pf = facts(
-        r#"
-        class Left { x = 1; }
-        class Right { x = "right"; }
-        __perry_register_path_module("/cjsr-left.js", new Left());
-        __perry_register_path_module("/cjsr-right.js", new Right());
-        function read(path) { return __perry_require_path_module(path).x; }
-        console.log(read("/cjsr-left.js"), read("/cjsr-right.js"));
-    "#,
-    );
-    let site = pf.sites.iter().find(|s| s.key == "x").expect("site");
-    // Two object receivers, plus the nullish TypeError arm of a registry miss
-    // (`requirePathModule` may return undefined): the arm is named, not counted.
-    assert_eq!(
-        site.receivers,
-        ["t.ts:Left", "t.ts:Right", "primitive:undefined (TypeError)"],
-        "{}",
-        pf.dump_text()
-    );
-    assert_eq!(site.verdict, Verdict::T0Set, "{}", pf.dump_text());
-}
-
-#[test]
-fn cjs_registry_summary_does_not_reach_every_module() {
-    let mut source = String::new();
-    for i in 0..20 {
-        source.push_str(&format!("class C{i} {{ x = {i}; }} __perry_register_path_module(\"/cjsr-{i}.js\", new C{i}());\n"));
-    }
-    source.push_str("console.log(__perry_require_path_module(\"/cjsr-0.js\").x);");
-    let pf = facts(&source);
-    for i in 0..20 {
-        assert!(
-            tmpl(&pf, &format!("C{i}")).prefix_stable,
-            "{}",
-            pf.dump_text()
-        );
-    }
-    let site = pf.sites.iter().find(|s| s.key == "x").expect("site");
-    assert_eq!(site.verdict, Verdict::T0Mono, "{}", pf.dump_text());
-}
-
-#[test]
-fn cjs_cache_slot_holds_its_own_record() {
-    // CJL2: a static edge of a program that is not closed reads its target's
-    // cache slot by its literal path. The runtime caches a record under its
-    // own canonical path only, so that slot holds the record published under
-    // it (and whatever user code stores there), never every record the
-    // registry summary holds.
-    let pf = facts(
-        r#"
-        class A { x = 1; }
-        class B { x = 2; }
-        const cache = __perry_declared_keys("/cjsc-a.js", "/cjsc-b.js");
-        const ra = { exports: new A(), __perry_cjs_record: true };
-        const rb = { exports: new B(), __perry_cjs_record: true };
-        cache["/cjsc-a.js"] = ra;
-        cache["/cjsc-b.js"] = rb;
-        __perry_register_path_module("/cjsc-a.js", ra);
-        __perry_register_path_module("/cjsc-b.js", rb);
-        __perry_cjs_install(cache, undefined);
-        const cached = cache["/cjsc-a.js"];
-        console.log(cached.exports.x);
-    "#,
-    );
-    let site = pf.sites.iter().find(|s| s.key == "x").expect("site");
-    assert_eq!(site.receivers.len(), 1, "{}", pf.dump_text());
-    assert_eq!(site.verdict, Verdict::T0Mono, "{}", pf.dump_text());
-}
-
-/// `require.cache` (`__perry_declared_keys`) has a null prototype: a read by
-/// a computed key holds the records and `undefined`, never what
-/// `Object.prototype` holds (its `constructor`: `Object`, `Function`). A
-/// store on what such a read returns (the loader's `child.parent = module`)
-/// is then a store on a record, not on a builtin (E20), and a call of it is
-/// no `Function(...)` call (E14). With `Object.prototype` as the prototype
-/// (`__perry_declared_keys_object`) the same read reaches the builtins, and a
-/// store under a key the realm does not read back (`name`, `parent`) is
-/// their own field (rule R1, `realm_reads_store`).
-fn null_proto_read(births: &str, key: &str) -> Option<String> {
-    let pf = facts(&format!(
-        r#"
-        class Parent {{ x = 1; }}
-        class Child {{ y = 2; }}
-        const cache = {births}("/npr-a.js", "/npr-b.js");
-        cache["/npr-a.js"] = new Child();
-        function read(path) {{ return cache[path]; }}
-        const parent = new Parent();
-        const got = read(String(Math.random()));
-        if (got !== undefined) got.{key} = parent;
-        console.log(parent.x);
-    "#
-    ));
-    tmpl(&pf, "Parent").escape.clone()
-}
-
-#[test]
-fn a_computed_read_of_a_null_prototype_record_stops_at_the_record() {
-    assert_eq!(null_proto_read("__perry_declared_keys", "parent"), None);
-    assert_eq!(null_proto_read("__perry_declared_keys", "name"), None);
-    assert_eq!(null_proto_read("__perry_declared_keys", "__proto__"), None);
-    assert_eq!(
-        null_proto_read("__perry_declared_keys_object", "name"),
-        None
-    );
-    // The runtime reads by name only (owner 2026-11-24 #1; DEC 250): a
-    // `__proto__` store into an Object-prototype record escapes nothing.
-    assert_eq!(
-        null_proto_read("__perry_declared_keys_object", "__proto__"),
-        None
-    );
-    assert_eq!(
-        null_proto_read("__perry_declared_keys_object", "parent"),
-        None
-    );
-}
-
-#[test]
-fn cjs_main_is_one_record_and_does_not_alias_every_export() {
-    let pf = facts(
-        r#"
-        class Value { x = 1; }
-        __perry_cjs_install(__perry_declared_keys(), { exports: undefined, __perry_cjs_record: true });
-        const first = process.mainModule;
-        const second = process.mainModule;
-        first.exports = new Value();
-        Object.defineProperties(first, { tag: { value: 1 } });
-        console.log(second.exports.x);
-    "#,
-    );
-    assert!(tmpl(&pf, "Value").prefix_stable, "{}", pf.dump_text());
-    let site = pf.sites.iter().find(|s| s.key == "x").expect("site");
-    assert_eq!(site.verdict, Verdict::T0Mono, "{}", pf.dump_text());
-}
-
-#[test]
-fn cjs_main_record_reaches_code_through_process_main_module() {
-    // The installed main record is what `process.mainModule` reads: a store
-    // through it is a store on the record, not lost to unmodeled code.
-    let pf = facts(
-        r#"
-        class Value { x = 1; }
-        __perry_cjs_install(__perry_declared_keys(), new Value());
-        process.mainModule.x = "written";
-    "#,
-    );
-    let x = field(tmpl(&pf, "Value"), "x");
-    assert!(!x.readonly, "{}", pf.dump_text());
-    assert!(
-        x.kind.prims & crate::model::prim::STR != 0,
-        "{}",
-        pf.dump_text()
-    );
-}
-
-#[test]
-fn define_properties_invokes_own_descriptor_getters() {
-    let pf = facts(
-        r#"
-        class Value { x = 1; }
-        const target = {};
-        const descriptors = { get a() { return { value: new Value() }; } };
-        Object.defineProperties(target, descriptors);
-        console.log(target.a.x);
-    "#,
-    );
-    let site = pf.sites.iter().find(|s| s.key == "x").expect("site");
-    assert!(
-        site.receivers.iter().any(|r| r.ends_with(":Value")),
-        "{}",
-        pf.dump_text()
-    );
-}
-
-#[test]
-fn cjs_main_can_carry_a_user_iterator_protocol() {
-    let pf = facts(
-        r#"
-        class Value { x = 1; }
-        __perry_cjs_install(__perry_declared_keys(), { exports: undefined, __perry_cjs_record: true });
-        const main = process.mainModule;
-        main[Symbol.iterator] = () => main;
-        main.next = () => ({ value: new Value(), done: false });
-        for (const value of main) { console.log(value.x); break; }
-    "#,
-    );
-    let site = pf.sites.iter().find(|s| s.key == "x").expect("site");
-    assert!(
-        site.receivers.iter().any(|r| r.ends_with(":Value")),
-        "{}",
-        pf.dump_text()
-    );
-}
-
-#[test]
-fn own_descriptor_enumeration_observes_late_accessor_constraints() {
-    // Solver constraints activate in points-to order, independently of the
-    // source order: a previously enumerated holder must retain its getter
-    // subscription when a later constraint supplies an own accessor.
-    let pf = facts(
-        r#"
-        class Target {}
-        class Value { x = 1; }
-        const target = new Target();
-        const descriptors = {};
-        Object.defineProperties(target, descriptors);
-        Object.defineProperty(descriptors, "a", { get() { return { value: new Value() }; } });
-        console.log(target.a.x);
-    "#,
-    );
-    // The getter ran: its `{ value: Value }` is a descriptor
-    // `defineProperties` reads, so `target.a` holds the `Value`. (FVA 4.3a:
-    // `descriptors` gains `a` as an accessor key, so the descriptor value is
-    // the getter's result, not an unknown accessor's.)
-    let x: Vec<_> = pf.sites.iter().filter(|s| s.key == "x").collect();
-    assert!(!x.is_empty(), "{}", pf.dump_text());
-    assert!(
-        x.iter()
-            .all(|s| s.receivers.iter().any(|r| r.ends_with(":Value"))),
-        "{}",
-        pf.dump_text()
-    );
-}
-
-mod markers;
-use markers::marker_model;
+#[path = "tests_cjs_cases.rs"]
+mod cjs_cases;
 
 mod array_iter_lock;
 mod async_result;
@@ -1823,16 +1680,19 @@ mod cycle_locked_member;
 mod date_methods;
 mod declared_constructor;
 mod declared_global_write;
+mod declared_view_buffer;
 mod e11_null_parent;
 mod ek;
 mod ek_rest;
 mod extres;
 mod field_read_calls;
+mod fn_prototype_constructor;
 mod gen_next;
 mod gen_proto_lock;
 mod gen_proto_members;
 mod generator_results;
 mod generator_resume_arguments;
+mod get_absent;
 mod gk;
 mod gk3b;
 mod gl2;
@@ -1840,6 +1700,7 @@ mod gl3;
 mod gl4;
 mod global_handed_writes_no_global;
 mod global_unresolved;
+mod guard_once;
 mod guard_presence;
 mod helper_protocols;
 mod host_helpers;
@@ -1851,6 +1712,7 @@ mod iter_result_array;
 mod iterdone;
 mod key_concat;
 mod key_fn_shape;
+mod key_progtext;
 mod key_shape;
 mod keycall1;
 mod keyset_store;
@@ -1861,6 +1723,7 @@ mod native_proto_member;
 mod native_push;
 mod native_value_call;
 mod nparg_error_args;
+mod ns_default_name;
 mod ns_inherit;
 mod ns_receiver;
 mod offset_twins;
@@ -1876,6 +1739,7 @@ mod regexp_results;
 mod regexp_species_keyed;
 mod signatures;
 mod sink_result;
+mod spec_step_gets;
 mod static_native_parent;
 mod stepout;
 mod string_iter_lock;
@@ -1888,6 +1752,7 @@ mod typed_array_methods;
 mod typed_locale_args;
 mod uirow;
 mod vbuf_red;
+mod view_species;
 mod w3e;
 mod w3g;
 mod web_timer_methods;
@@ -1910,9 +1775,11 @@ fn dump_helper_fixture(src: &str) {
 
 #[test]
 fn borrowed_function_method_fact_fails_closed_on_alias_and_top_writes() {
-    assert!(facts("console.log((function() { return 1; }).call(null));")
-        .fnproto_borrow_written
-        .is_none());
+    assert!(
+        facts("console.log((function() { return 1; }).call(null));")
+            .fnproto_borrow_written
+            .is_none()
+    );
     assert!(
         facts("const p = Function.prototype; p.call = function() {}; ")
             .fnproto_borrow_written
@@ -1929,9 +1796,11 @@ fn borrowed_function_method_fact_fails_closed_on_alias_and_top_writes() {
             .is_some()
     );
     // A bind-specific write must not prevent a call/apply proof.
-    assert!(facts("Function.prototype.bind = function() {}; ")
-        .fnproto_borrow_written
-        .is_none());
+    assert!(
+        facts("Function.prototype.bind = function() {}; ")
+            .fnproto_borrow_written
+            .is_none()
+    );
 }
 
 mod builtin_fn_storage;
@@ -1964,6 +1833,7 @@ mod host_performance_intl;
 mod host_stream_effects;
 mod http_layout_birth;
 mod http_server_object;
+mod module_esm_sync;
 mod native_fs_effects;
 mod native_fs_watch;
 mod native_module_ref;
@@ -1974,6 +1844,7 @@ mod number_bigint_ns;
 mod proxy_full;
 mod proxy_recv;
 mod proxy_self_target;
+mod px_arm;
 mod realm_object_proto_member;
 mod url_parse_effects;
 mod web_stream_subclass;
@@ -1993,7 +1864,11 @@ mod an4;
 mod an6;
 mod an8;
 mod animoom5;
+mod any_key_builtin_method;
+mod arguments_iterator;
+mod arm_maker;
 mod arr_absent;
+mod async_step_self_call;
 mod atomics_wait_decl;
 mod b1_conv;
 mod birth1;
@@ -2001,8 +1876,10 @@ mod birth_field_own;
 mod birthdef1;
 mod bns_recv;
 mod bool_value;
+mod buffer_births;
 mod buffer_callee;
 mod builtin_ctor_number_key;
+mod builtin_results;
 mod callregion;
 mod case_typeof;
 mod cjs_cache_exact;
@@ -2017,12 +1894,17 @@ mod create_require_members;
 mod d1;
 mod d3accessor;
 mod date_then;
+mod declared_array_identity;
+mod default_import_namespace;
 mod deferred_class_parent;
+mod define_key;
 mod delsym_walk;
 mod diag_channel_model;
 mod dyn_src;
 mod elems1;
+mod emitter_value;
 mod env1;
+mod esc_pop;
 mod et1;
 mod ev1;
 mod evteff;
@@ -2034,6 +1916,7 @@ mod fn_number_key;
 mod forin1;
 mod forin_narrow;
 mod forin_own_get;
+mod forin_self;
 mod fresh_root;
 mod fs_callbacks;
 mod fs_sync_fd_decl;
@@ -2045,6 +1928,7 @@ mod getv1;
 mod given_proto_census;
 mod given_proto_members;
 mod global_all;
+mod global_computed_round_trip;
 mod global_define_accessor;
 mod global_define_navigator;
 mod global_define_value_call;
@@ -2054,24 +1938,31 @@ mod groups_arg;
 mod gs1;
 mod gs2;
 mod guardsound1;
+mod hasown1;
 mod held_realm_flow;
 mod held_realm_verdicts;
 mod host_report_listener;
 mod hostchain;
 mod hostval3;
+mod html_text;
 mod in1;
 mod key2;
 mod key_inherit;
+mod key_object;
 mod key_sym_ns;
 mod key_sym_read;
+mod key_union;
 mod keysym;
 mod lazy3g_accessor_global;
 mod lazy_dst;
 mod ledg1;
 mod ledg2;
 mod ledg3;
+mod lit_eq;
 mod lit_fact;
 mod local_versions;
+mod match_indices;
+mod mixed_builtin_receiver;
 mod mixed_key_read;
 mod multi_run;
 mod namespace_any_read;
@@ -2084,7 +1975,9 @@ mod native_language_apply;
 mod native_stdin_handle;
 mod navigator_decl;
 mod navigator_store;
+mod new_target_adder;
 mod new_verdicts;
+mod no_getter;
 mod nocall1;
 mod node_certificate;
 mod node_promise_hooks;
@@ -2092,9 +1985,12 @@ mod not_unit;
 mod notunit6;
 mod notunit7;
 mod notunit9;
+mod ns_own_acc;
 mod ns_prim_call;
 mod nsprim;
 mod object_prototype_method_calls;
+mod object_sum_loop;
+mod offered_memo;
 mod once_removal;
 mod onchange1;
 mod onchg2;
@@ -2108,10 +2004,12 @@ mod peelk21;
 mod peelk22;
 mod peelk23;
 mod performance_store;
+mod plain_store_replay;
 mod prim_call;
 mod prim_eq;
 mod prim_eq_sym;
 mod prim_recv;
+mod proto_may_store;
 mod proto_recv;
 mod proto_set_own;
 mod r6next;
@@ -2152,14 +2050,19 @@ mod raybox2;
 mod rb8;
 mod realm_ctor_value_new;
 mod realmval;
+mod received_text;
+mod recv_chain;
 mod refold1;
 mod regexp_statics;
 mod require_resolve_decl;
+/// Rule R-REST-OWN: a rest binding store writes the fresh array only.
+mod rest_own;
 mod rootkey;
 mod rulem1;
 mod run_births;
 mod runtime_held;
 mod scope_a;
+mod search_params_own_iterator;
 mod siteb1;
 mod siteb4;
 mod siteb5;
@@ -2182,17 +2085,22 @@ mod skinroot39;
 mod skinroot6;
 mod skinroot9;
 mod sound1;
+mod species_realm_ctor;
+mod split_const;
 mod spread_from_census;
 mod spread_key;
 mod spread_projections;
 mod spread_proto_define;
 mod static_field_self_new;
 mod static_species_accessor;
+mod str_finite;
+mod subset_memo;
 mod substr1;
 mod super_ctor;
 mod switch_total;
 mod sym_define;
 mod sym_id;
+mod symbol_accessor_self_read;
 mod symfor_call;
 mod symglob1;
 mod symkey1;
@@ -2201,6 +2109,7 @@ mod thisbind1;
 mod throw_extent;
 mod topc;
 mod typeof_call;
+mod typeof_local;
 mod typeof_object;
 mod typeof_str;
 mod unres_import;
@@ -2208,6 +2117,7 @@ mod unstated;
 mod url_setter_decls;
 mod using_dispose;
 mod util_call_sites;
+mod value_kinds;
 mod w10_idx;
 mod w3h;
 mod w3j;
@@ -2215,7 +2125,7 @@ mod w3k;
 mod w3l;
 mod wbound;
 mod whyhold1;
-mod widened_finite_keys;
 mod worker_msg;
+mod worker_report;
 mod worker_then;
 mod wrap_getter;

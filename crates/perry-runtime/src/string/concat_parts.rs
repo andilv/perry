@@ -14,10 +14,10 @@
 //! exactly where `concat_formatted_number` does.
 
 use super::concat::{
-    canonicalize_surrogate_pairs, concat_memo_admit, concat_memo_insert, concat_memo_lookup,
-    concat_memo_note_hit, concat_memo_should_probe, concat_memo_slot_and_tag, copy_bytes_small,
-    decimal_len, fast_itoa_u32, format_number_into, js_string_concat, write_decimal,
-    CONCAT_MEMO_MAX_BYTES,
+    CONCAT_MEMO_MAX_BYTES, canonicalize_surrogate_pairs, concat_memo_admit, concat_memo_insert,
+    concat_memo_lookup, concat_memo_note_hit, concat_memo_should_probe, concat_memo_slot_and_tag,
+    copy_bytes_small, decimal_len, fast_itoa_u32, format_number_into, js_string_concat,
+    write_decimal,
 };
 use super::*;
 
@@ -242,7 +242,7 @@ impl<const M: usize> SimpleParts<M> {
             return Some(());
         }
         let bits = slot.word;
-        if bits >> 48 == 0x7FFF {
+        if crate::value::is_heap_string_bits(bits) {
             let header = (bits & 0x0000_FFFF_FFFF_FFFF) as *const StringHeader;
             if !is_valid_string_ptr(header) {
                 return None;
@@ -350,10 +350,12 @@ fn concat_parts_simple<const M: usize, const UNROLL: bool>(
                 &mut st.piece_ptrs,
                 &st.piece_lens,
                 &st.digits,
-                total_blen,
-                total_u16,
-                flags,
-            ))
+                JoinedText {
+                    total_blen,
+                    total_u16,
+                    flags,
+                },
+            ));
         }
     };
     unsafe {
@@ -369,27 +371,38 @@ fn concat_parts_simple<const M: usize, const UNROLL: bool>(
     }
 }
 
+/// The size and the flags of the joined string.
+struct JoinedText {
+    total_blen: u32,
+    total_u16: u32,
+    flags: u32,
+}
+
 /// The block boundary refused the no-collect allocation: root every heap
 /// operand, take the collecting allocation, and re-read each from its handle.
 /// Literals, digits and the stack conversions do not move.
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn concat_parts_rooted_copy<const M: usize>(
     parts: *const ConcatPartSlot,
     n: usize,
     piece_ptrs: &mut [*const u8; M],
     piece_lens: &[u32; M],
     digits: &[u32; M],
-    total_blen: u32,
-    total_u16: u32,
-    flags: u32,
+    JoinedText {
+        total_blen,
+        total_u16,
+        flags,
+    }: JoinedText,
 ) -> *mut StringHeader {
     let scope = crate::gc::RuntimeHandleScope::new();
-    let mut handles = [None; M];
+    let mut handles = [const { None }; M];
     for i in 0..n {
         let slot = unsafe { *parts.add(i) };
-        if slot.part_meta == CONCAT_PART_VALUE && slot.word >> 48 == 0x7FFF && piece_lens[i] != 0 {
+        if slot.part_meta == CONCAT_PART_VALUE
+            && crate::value::is_heap_string_bits(slot.word)
+            && piece_lens[i] != 0
+        {
             handles[i] = Some(
                 scope.root_string_ptr((slot.word & 0x0000_FFFF_FFFF_FFFF) as *const StringHeader),
             );
@@ -403,9 +416,8 @@ fn concat_parts_rooted_copy<const M: usize>(
             if len == 0 {
                 continue;
             }
-            if let Some(handle) = handles[i] {
-                piece_ptrs[i] =
-                    handle.with_const_ptr::<StringHeader, _>(|handle_ptr| string_data(handle_ptr));
+            if let Some(handle) = &handles[i] {
+                piece_ptrs[i] = handle.with_const_ptr::<StringHeader, _>(string_data);
             }
             if piece_ptrs[i].is_null() {
                 write_decimal(cursor, digits[i], len);
@@ -429,7 +441,7 @@ fn concat_parts_general<const M: usize>(
 ) -> *mut StringHeader {
     let mut num_bufs: [core::mem::MaybeUninit<[u8; 32]>; M] = [core::mem::MaybeUninit::uninit(); M];
     let scope = crate::gc::RuntimeHandleScope::new();
-    let mut handles = [None; M];
+    let mut handles = [const { None }; M];
     let mut piece_ptrs: [*const u8; M] = [ptr::null(); M];
     let mut piece_lens: [u32; M] = [0; M];
     let mut flags = STRING_FLAG_WTF8_VALIDATED;
@@ -448,9 +460,8 @@ fn concat_parts_general<const M: usize>(
         }
         let value = f64::from_bits(slot.word);
         let bits = slot.word;
-        let tag = bits >> 48;
 
-        if tag == 0x7FFF {
+        if crate::value::is_heap_string_bits(bits) {
             let header = (bits & 0x0000_FFFF_FFFF_FFFF) as *const StringHeader;
             if is_valid_string_ptr(header) {
                 let blen = unsafe { (*header).byte_len };
@@ -496,7 +507,7 @@ fn concat_parts_general<const M: usize>(
             if len == 0 {
                 continue;
             }
-            if let Some(handle) = handles[i] {
+            if let Some(handle) = &handles[i] {
                 let piece = handle.with_const_ptr::<StringHeader, _>(|handle_ptr| handle_ptr);
                 if is_valid_string_ptr(piece) {
                     ptr::copy_nonoverlapping(string_data(piece), cursor, len);
@@ -520,6 +531,11 @@ fn concat_parts_general<const M: usize>(
 /// [`CONCAT_LIT_MEMO_ELIGIBLE`].
 #[unsafe(no_mangle)]
 pub extern "C" fn js_string_concat_lit_value_box(lit: *const u8, meta: u64, value: f64) -> f64 {
+    super::growing::switched(concat_lit_value_box(lit, meta, value))
+}
+
+#[inline(always)]
+fn concat_lit_value_box(lit: *const u8, meta: u64, value: f64) -> f64 {
     let prefix_blen = lit_blen(meta) as usize;
     let bits = value.to_bits();
     if crate::value::JSValue::from_bits(bits).is_number() {
@@ -548,9 +564,9 @@ pub extern "C" fn js_string_concat_lit_value_box(lit: *const u8, meta: u64, valu
         let ptr = concat_literal_formatted_number(lit, meta, &num_buf, num_len);
         return f64::from_bits(crate::value::js_nanbox_string(ptr as i64).to_bits());
     }
-    // Not a number: ToString the value first (it may run user code and
+    // Not a number: convert the value first (it may run user code and
     // collect), root that text, then build the prefix string and join.
-    let value_str = crate::value::js_jsvalue_to_string(value);
+    let value_str = super::concat::add_operand_to_string(value);
     let scope = crate::gc::RuntimeHandleScope::new();
     let value_handle = scope.root_string_ptr(value_str);
     let prefix = crate::string::js_string_from_bytes_known_utf16(

@@ -5,8 +5,8 @@ use dashmap::DashMap;
 use perry_runtime::StringHeader;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use perry_container_compose::ComposeEngine;
 
@@ -31,6 +31,8 @@ pub struct ArcComposeEngine(pub std::sync::Arc<ComposeEngine>);
 pub type ContainerError = perry_container_compose::error::ComposeError;
 pub use perry_container_compose::types::{ComposeSpec, ListOrDict};
 
+/// # Safety
+/// `ptr` is null or a live runtime string.
 pub unsafe fn parse_container_spec(
     ptr: *const perry_runtime::StringHeader,
 ) -> Result<ContainerSpec, String> {
@@ -38,6 +40,8 @@ pub unsafe fn parse_container_spec(
     serde_json::from_str(&json).map_err(|e| e.to_string())
 }
 
+/// # Safety
+/// `ptr` is null or a live runtime string.
 pub unsafe fn parse_compose_spec(
     ptr: *const perry_runtime::StringHeader,
 ) -> Result<perry_container_compose::types::ComposeSpec, String> {

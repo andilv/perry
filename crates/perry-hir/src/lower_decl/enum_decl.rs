@@ -105,6 +105,7 @@ pub(crate) fn enum_value_binding(
     } else {
         ctx.define_local(name.to_string(), Type::Any)
     };
+    ctx.enum_locals.insert(id);
 
     // Constant enums keep their literal birth. Computed members evaluate once,
     // in declaration order, then use the assignment result for their reverse key.
@@ -328,7 +329,7 @@ fn eval_enum_init(
                 _ if matches!(left, EnumValue::Computed)
                     || matches!(right, EnumValue::Computed) =>
                 {
-                    return None
+                    return None;
                 }
                 _ if bin.op == ast::BinaryOp::Add => {
                     let text = |v: &EnumValue| match v {
@@ -381,8 +382,8 @@ mod tests {
         else {
             panic!("enum")
         };
-        let mut ctx = LoweringContext::new("enum-number.ts");
-        let members = compute_enum_members(decl, &mut ctx);
+        let ctx = LoweringContext::new("enum-number.ts");
+        let members = compute_enum_members(decl, &ctx);
         let expected = [
             1.5,
             -0.25,

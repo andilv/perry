@@ -10,7 +10,7 @@
 
 use super::transport_error::{FetchFailure, Rejection};
 use super::*;
-use crate::common::async_bridge::queue_deferred_resolution;
+use crate::common::async_bridge::queue_promise_resolution_with_abort;
 
 struct Local {
     status: u16,
@@ -22,13 +22,14 @@ struct Local {
 }
 
 /// Settle `promise_ptr` for a request whose URL is not `http(s)`. Returns
-/// false, touching nothing, for an `http(s)` URL or one that does not parse:
-/// those belong to the engine, which also gives the parse failure its
-/// rejection.
+/// false, touching nothing, for an `http(s)` URL, one that does not parse, or
+/// one a browser page resolves: those belong to the engine, which also gives
+/// the parse failure its rejection.
 pub(super) fn settle(
     url: &str,
     method: &str,
     headers: &[(String, String)],
+    signal: Option<&perry_runtime::gc::RuntimeHandle<'_>>,
     promise_ptr: usize,
 ) -> bool {
     let Ok(mut parsed) = url::Url::parse(url) else {
@@ -37,37 +38,59 @@ pub(super) fn settle(
     if matches!(parsed.scheme(), "http" | "https") {
         return false;
     }
+    #[cfg(target_os = "wasi")]
+    if is_the_pages(&parsed) {
+        return false;
+    }
     // The response URL is the request URL without its fragment.
     parsed.set_fragment(None);
     match fetch(url, &parsed, method, headers) {
         Ok(local) => {
-            let id = alloc_fetch_handle_id();
-            FETCH_RESPONSES.lock().unwrap().insert(
-                id,
-                FetchResponse {
-                    props: 0,
-                    status: local.status,
-                    status_text: local.status_text.to_string(),
-                    headers: local.headers,
-                    body: local.body,
-                    body_present: local.body_present,
-                    body_used: false,
-                    type_name: "basic".to_string(),
-                    url: parsed.into(),
-                    redirected: false,
-                    cached_headers: 0,
-                    cached_body_stream: None,
-                    body_stream: None,
-                    file_error: None,
-                },
+            let id = turnloop_bridge::register_response(FetchResponse {
+                props: 0,
+                status: local.status,
+                status_text: local.status_text.to_string(),
+                headers: local.headers,
+                body: local.body,
+                body_present: local.body_present,
+                body_used: false,
+                type_name: "basic".to_string(),
+                url: parsed.into(),
+                redirected: false,
+                cached_headers: 0,
+                cached_body_stream: None,
+                body_stream: None,
+                file_error: None,
+            });
+            queue_promise_resolution_with_abort(
+                promise_ptr,
+                true,
+                handle_to_f64(id).to_bits(),
+                signal.map(abort_bridge::signal_key),
             );
-            queue_promise_resolution(promise_ptr, true, handle_to_f64(id).to_bits());
         }
         Err(rejection) => {
-            queue_deferred_resolution(promise_ptr, false, move || rejection.into_js_bits())
+            // Build the error on this agent so an abort can replace it in
+            // the same queue as a success. This may move the signal, so its
+            // key is read afterwards.
+            let bits = rejection.into_js_bits();
+            let key = signal.map(abort_bridge::signal_key);
+            queue_promise_resolution_with_abort(promise_ptr, false, bits, key);
         }
     }
     true
+}
+
+/// A browser page answers every scheme but what the program itself holds: a
+/// `data:` URL and the `blob:` URLs it created.
+#[cfg(target_os = "wasi")]
+fn is_the_pages(url: &url::Url) -> bool {
+    let held = match url.scheme() {
+        "data" => true,
+        "blob" => crate::fetch_blob::object_url_blob_id(url.as_str()).is_some(),
+        _ => false,
+    };
+    !held && crate::turnloop_client::web::has_page()
 }
 
 fn network_error(message: &str) -> Rejection {
@@ -259,7 +282,7 @@ fn data(url: &url::Url, method: &str) -> Result<Local, Rejection> {
     let (mime_type, body) =
         process_data_url(url).ok_or_else(|| network_error("failed to fetch the data URL"))?;
     let mut headers = HeadersStore::default();
-    headers.append("content-type", &mime_type);
+    headers.append("Content-Type", &mime_type);
     // Any method is served; a HEAD response's body is null.
     let head = method.eq_ignore_ascii_case("HEAD");
     Ok(Local {

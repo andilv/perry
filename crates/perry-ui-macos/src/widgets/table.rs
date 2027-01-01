@@ -1,7 +1,7 @@
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{class, define_class, AnyThread, DefinedClass};
+use objc2::{AnyThread, DefinedClass, class, define_class};
 use objc2_app_kit::NSView;
 use objc2_foundation::{MainThreadMarker, NSIndexSet, NSObject, NSString};
 use perry_ui::callback::Callback;
@@ -101,7 +101,7 @@ define_class!(
                     let mut i: i64 = 0;
                     while i < count {
                         let c: *mut AnyObject = msg_send![columns, objectAtIndex: i as usize];
-                        if c == table_column as *const _ as *mut AnyObject {
+                        if std::ptr::eq(c, table_column) {
                             found = i;
                             break;
                         }

@@ -64,6 +64,8 @@ pub fn declare_phase_b_arrays(module: &mut LlModule) {
         &[PTR, I32, PTR, I32, PTR, I32, I32],
     );
     module.declare_function("js_array_push_f64", I64, &[I64, DOUBLE]);
+    module.declare_function("js_console_args_alloc", I64, &[I32]);
+    module.declare_function("js_console_args_push", VOID, &[I64, DOUBLE]);
     module.declare_function(
         "js_array_append_set",
         DOUBLE,
@@ -80,10 +82,12 @@ pub fn declare_phase_b_arrays(module: &mut LlModule) {
     module.declare_function("llvm.expect.i1", I1, &[I1, I1]);
     module.declare_function("llvm.experimental.noalias.scope.decl", VOID, &["metadata"]);
     module.declare_function("js_array_push_guard", VOID, &[I64, I32]);
+    // A field push that grew its Array: the head back into the field, and the
+    // reads that find the field's object, neither running program code.
+    module.declare_function("js_array_field_head_store", VOID, &[DOUBLE, DOUBLE, DOUBLE]);
+    module.declare_function("js_own_data_or_undefined", DOUBLE, &[DOUBLE, DOUBLE]);
     module.declare_function("js_array_push_hole", I64, &[I64]);
     module.declare_function("js_array_numeric_push_f64_unboxed", I64, &[I64, DOUBLE]);
-    // Refs #488: bulk push for `arr.push(...src)` spread call.
-    module.declare_function("js_array_push_spread_f64", I64, &[I64, I64]);
     module.declare_function("js_array_get_f64", DOUBLE, &[I64, I32]);
     // The indexed inline cache's lazy tier: `lazy_get`'s two non-allocating
     // branches, reached once the receiver's GC header proves a live
@@ -188,8 +192,8 @@ pub fn declare_phase_b_arrays(module: &mut LlModule) {
     module.declare_function("js_value_length_property_f64", DOUBLE, &[DOUBLE]);
     module.declare_function("js_value_length_property_key_f64", DOUBLE, &[DOUBLE, I64]);
 
-    // Shadow stack for precise root tracking (gen-GC Phase A per
-    // docs/generational-gc-plan.md). Declared now so codegen can
+    // Shadow stack for precise root tracking (gen-GC Phase A).
+    // Declared now so codegen can
     // reference them; emission at function entry/exit + safepoints
     // is the next milestone.
     //   js_shadow_frame_push(slot_count: u32) -> u64 (frame handle)
@@ -213,6 +217,7 @@ pub fn declare_phase_b_arrays(module: &mut LlModule) {
     module.declare_function("js_shadow_slot_set", VOID, &[I32, I64]);
     module.declare_function("js_shadow_slot_bind", VOID, &[I32, PTR]);
     module.declare_function("js_gc_write_barriers_emitted", VOID, &[I32]);
+    module.declare_function("js_gc_write_barriers_omitted", VOID, &[]);
     // #6951: precise roots for expression temporaries the shadow stack has no
     // slot for — the argument accumulator of a variadic call, an operand
     // waiting for its sibling. Push before the collection point, read back
@@ -232,14 +237,23 @@ pub fn declare_phase_b_arrays(module: &mut LlModule) {
     // compiled with the moving-safepoint opt-in) so a deferred nursery
     // collection can run at a precise-root safepoint. No-op at runtime unless
     // moving mode is on and a collection is pending.
-    module.declare_function("js_gc_loop_safepoint", VOID, &[]);
+    //
+    // Only where due work waits for a poll (shadow stacks, wasm). A target that
+    // collects at any allocation has none: neither name exists in its modules, so an emitter that reached
+    // one would fail the compile.
+    let polled = !crate::codegen::helpers::any_allocation_collects();
+    if polled {
+        module.declare_function("js_gc_loop_safepoint", VOID, &[]);
+    }
     // The poll's arming word (`perry-runtime/src/gc/poll_arm.rs`). Non-zero
     // means `js_gc_loop_safepoint` has something to consider; zero is a proof
     // it would return immediately, so `emit_gc_loop_safepoint` loads this and
     // branches around the call. Process-global on purpose: a thread-local would
     // cost a `_tlv_get_addr` CALL per back-edge on Darwin, which is the
     // regression this replaces.
-    module.add_external_global("PERRY_GC_POLL_ARMED", I32);
+    if polled {
+        module.add_external_global("PERRY_GC_POLL_ARMED", I32);
+    }
 
     // Write barrier for the generational GC (Phase C per the
     // gen-GC plan). Called by codegen-emitted heap-store sites
@@ -383,6 +397,8 @@ pub fn declare_phase_b_arrays(module: &mut LlModule) {
     // Spread `[...x]` — strict GetIterator/materialization.
     module.declare_function("js_array_clone_for_spread", I64, &[DOUBLE]);
     module.declare_function("js_array_spread_append", I64, &[I64, DOUBLE]);
+    module.declare_function("js_array_spread_first", I64, &[DOUBLE, I32]);
+    module.declare_function("js_array_literal_push", I64, &[I64, DOUBLE]);
     // The spread drain of an iterator the site obtained itself.
     module.declare_function("js_array_spread_append_iterator", I64, &[I64, DOUBLE]);
     // Generator / iterator protocol: walk `.next()`/`.value` loop and collect into array.
@@ -428,7 +444,8 @@ pub fn declare_phase_b_arrays(module: &mut LlModule) {
     module.declare_function("js_record_array_length", DOUBLE, &[DOUBLE]);
     module.declare_function("js_array_record_enter", I32, &[DOUBLE, PTR, I32]);
     module.declare_function("js_array_record_enter_counted", I32, &[DOUBLE, PTR, I32]);
-    module.declare_function("js_array_record_needs_iterator", I32, &[DOUBLE]);
+    module.declare_function("js_array_record_needs_iterator", I32, &[DOUBLE, I32]);
+    module.declare_function("js_array_walk_is_born", I32, &[DOUBLE]);
     module.declare_function("js_array_record_literal_needs_iterator", I32, &[I32]);
     module.declare_function("js_array_record_close_absent", I32, &[]);
     module.declare_function(
@@ -446,7 +463,6 @@ pub fn declare_phase_b_arrays(module: &mut LlModule) {
         DOUBLE,
         &[DOUBLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE],
     );
-    module.declare_function("js_iterator_rest_to_array", DOUBLE, &[DOUBLE, DOUBLE]);
     // #1831: `yield*` iterator resolution — `operand[Symbol.iterator]()` or the
     // operand itself when already an iterator. Returns a NaN-boxed JSValue.
     module.declare_function("js_get_iterator", DOUBLE, &[DOUBLE]);

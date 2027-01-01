@@ -28,8 +28,8 @@ use objc2::{msg_send, sel};
 use perry_ui::media::{Activity, Engine, Players};
 use std::cell::Cell;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 struct AvPlayer {
     player: Retained<AnyObject>,
@@ -44,7 +44,7 @@ thread_local! {
     static TAKES_COMMANDS: Cell<bool> = const { Cell::new(false) };
 }
 
-perry_ui::media_player!(PLAYERS);
+perry_ui::media_player!(PLAYERS, crate::gc::ensure_gc_scanner_registered);
 
 // ---------------------------------------------------------------------------
 // String helpers
@@ -223,13 +223,15 @@ pub fn set_now_playing(
         PLAYERS.with(|p| (p.state(handle), p.position(handle), p.duration(handle)));
     if now_playing::publish(
         handle as i64,
-        &title,
-        &artist,
-        &album,
-        &artwork,
-        state,
-        elapsed_time,
-        duration,
+        &now_playing::NowPlaying {
+            title: &title,
+            artist: &artist,
+            album: &album,
+            artwork: &artwork,
+            state,
+            elapsed_time,
+            duration,
+        },
     ) {
         // Apple explicitly forbids mixing NowPlaying with the legacy
         // MediaPlayer now-playing APIs in one local session.
@@ -265,12 +267,11 @@ pub fn set_now_playing(
                 msg_send![&*dict, setObject: &*nsstring(&album), forKey: &*nsstring("albumTitle")];
         }
 
-        if !artwork.is_empty() {
-            if let Some(image) = load_artwork(&artwork) {
-                if let Some(art) = make_artwork(&image) {
-                    let _: () = msg_send![&*dict, setObject: &*art, forKey: &*nsstring("artwork")];
-                }
-            }
+        if !artwork.is_empty()
+            && let Some(image) = load_artwork(&artwork)
+            && let Some(art) = make_artwork(&image)
+        {
+            let _: () = msg_send![&*dict, setObject: &*art, forKey: &*nsstring("artwork")];
         }
 
         let _: () = msg_send![center, setNowPlayingInfo: &*dict];
@@ -292,11 +293,7 @@ fn seconds(time: CMTime) -> f64 {
         fn CMTimeGetSeconds(time: CMTime) -> f64;
     }
     let seconds = unsafe { CMTimeGetSeconds(time) };
-    if seconds.is_finite() {
-        seconds
-    } else {
-        0.0
-    }
+    if seconds.is_finite() { seconds } else { 0.0 }
 }
 
 #[repr(C)]
@@ -387,7 +384,8 @@ fn take_remote_commands() {
     if TAKES_COMMANDS.replace(true) {
         return;
     }
-    let commands: [(Sel, fn(&Players<AvPlayer>, f64)); 3] = [
+    type Command = fn(&Players<AvPlayer>, f64);
+    let commands: [(Sel, Command); 3] = [
         (sel!(playCommand), Players::play),
         (sel!(pauseCommand), Players::pause),
         (sel!(togglePlayPauseCommand), Players::toggle),

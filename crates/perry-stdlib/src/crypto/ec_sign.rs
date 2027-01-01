@@ -43,8 +43,8 @@ pub(crate) enum EcPublicKey {
 
 /// Whether `pem` is a SEC1 key that names no curve: every curve of its width
 /// would accept the scalar.
-pub(super) fn is_sec1_without_curve(pem: &str) -> bool {
-    use p256::pkcs8::der::{asn1::OctetStringRef, pem::decode_vec, Decode, Reader, SliceReader};
+fn is_sec1_without_curve(pem: &str) -> bool {
+    use p256::pkcs8::der::{Decode, Reader, SliceReader, asn1::OctetStringRef, pem::decode_vec};
     let Ok(("EC PRIVATE KEY", der)) = decode_vec(pem.as_bytes()) else {
         return false;
     };
@@ -132,20 +132,20 @@ impl EcSigningKey {
     pub(crate) fn to_private_key_pem(&self) -> Option<String> {
         use p256::pkcs8::EncodePrivateKey;
         let pem = match self {
-            EcSigningKey::P256(k) => k.to_pkcs8_pem(Default::default()),
-            EcSigningKey::P384(k) => k.to_pkcs8_pem(Default::default()),
-            EcSigningKey::P521(k) => k.to_pkcs8_pem(Default::default()),
-            EcSigningKey::K256(k) => k.to_pkcs8_pem(Default::default()),
+            EcSigningKey::P256(k) => k.to_pkcs8_pem(pkcs8::LineEnding::LF),
+            EcSigningKey::P384(k) => k.to_pkcs8_pem(pkcs8::LineEnding::LF),
+            EcSigningKey::P521(k) => k.to_pkcs8_pem(pkcs8::LineEnding::LF),
+            EcSigningKey::K256(k) => k.to_pkcs8_pem(pkcs8::LineEnding::LF),
         };
         Some(pem.ok()?.to_string())
     }
 
     pub(crate) fn to_sec1_pem(&self) -> Option<String> {
         let pem = match self {
-            EcSigningKey::P256(k) => k.to_sec1_pem(Default::default()),
-            EcSigningKey::P384(k) => k.to_sec1_pem(Default::default()),
-            EcSigningKey::P521(k) => k.to_sec1_pem(Default::default()),
-            EcSigningKey::K256(k) => k.to_sec1_pem(Default::default()),
+            EcSigningKey::P256(k) => k.to_sec1_pem(pkcs8::LineEnding::LF),
+            EcSigningKey::P384(k) => k.to_sec1_pem(pkcs8::LineEnding::LF),
+            EcSigningKey::P521(k) => k.to_sec1_pem(pkcs8::LineEnding::LF),
+            EcSigningKey::K256(k) => k.to_sec1_pem(pkcs8::LineEnding::LF),
         };
         Some(pem.ok()?.to_string())
     }
@@ -228,11 +228,7 @@ fn ecdsa_prehash(alg: RsaDigestKind, data: &[u8], field_len: usize) -> Vec<u8> {
 }
 
 fn encode_signature(raw: &[u8], der: &[u8], p1363: bool) -> Vec<u8> {
-    if p1363 {
-        raw.to_vec()
-    } else {
-        der.to_vec()
-    }
+    if p1363 { raw.to_vec() } else { der.to_vec() }
 }
 
 impl EcPublicKey {
@@ -258,10 +254,10 @@ impl EcPublicKey {
 
     pub(crate) fn to_public_key_pem(&self) -> Option<String> {
         let pem = match self {
-            EcPublicKey::P256(k) => k.to_public_key_pem(Default::default()),
-            EcPublicKey::P384(k) => k.to_public_key_pem(Default::default()),
-            EcPublicKey::P521(k) => k.to_public_key_pem(Default::default()),
-            EcPublicKey::K256(k) => k.to_public_key_pem(Default::default()),
+            EcPublicKey::P256(k) => k.to_public_key_pem(pkcs8::LineEnding::LF),
+            EcPublicKey::P384(k) => k.to_public_key_pem(pkcs8::LineEnding::LF),
+            EcPublicKey::P521(k) => k.to_public_key_pem(pkcs8::LineEnding::LF),
+            EcPublicKey::K256(k) => k.to_public_key_pem(pkcs8::LineEnding::LF),
         };
         pem.ok()
     }

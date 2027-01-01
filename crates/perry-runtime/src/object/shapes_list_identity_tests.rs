@@ -57,7 +57,7 @@ fn a_canonical_lists_family_lives_on_its_node_whatever_the_holder() {
         assert_eq!(record.keys_node(), keys.node());
         assert!(on_node_family(keys.node(), carried));
         let inner = crate::state::state().shapes.inner.borrow();
-        assert!(inner.owned_families.get(&(keys.as_ptr() as u64)).is_none());
+        assert!(!inner.owned_families.contains_key(&(keys.as_ptr() as u64)));
     }
 }
 
@@ -76,10 +76,12 @@ fn an_owned_lists_family_stays_keyed_by_its_heap_address() {
     let record = crate::state::state().shapes.slab().get_handle(id).unwrap();
     assert_eq!(record.keys_node(), canonical_keys::NO_NODE);
     let inner = crate::state::state().shapes.inner.borrow();
-    assert!(inner
-        .owned_families
-        .get(&(arr as u64))
-        .is_some_and(|ids| ids.contains(id)));
+    assert!(
+        inner
+            .owned_families
+            .get(&(arr as u64))
+            .is_some_and(|ids| ids.contains(id))
+    );
 }
 
 /// The determinism test: the same program state built twice, once with the
@@ -97,7 +99,7 @@ fn the_facts_fold_does_not_depend_on_the_lists_address() {
             let scope = crate::gc::RuntimeHandleScope::new();
             // Move every later allocation: the backings of run 2 land
             // elsewhere, as an image moved by the link would.
-            let _pad: Vec<_> = (0..shift)
+            let _pad: crate::gc::RootedSlice<'_> = (0..shift)
                 .map(|_| scope.root_raw_mut_ptr(crate::array::js_array_alloc(64)))
                 .collect();
             let _old_pad = crate::object::key_attrs::alloc_canonical_key_list(
@@ -145,12 +147,14 @@ fn a_backings_slot_index_lives_on_its_owner_node() {
             }
         });
         assert_eq!(homes, 1, "one index per backing");
-        assert!(crate::state::state()
-            .shapes
-            .inner
-            .borrow()
-            .owned_indices
-            .is_empty());
+        assert!(
+            crate::state::state()
+                .shapes
+                .inner
+                .borrow()
+                .owned_indices
+                .is_empty()
+        );
         // A complete index proves absence.
         let missing = b"cki_s2_missing";
         let hash = crate::object::key_bytes_hash(missing.as_ptr(), missing.len());
@@ -222,7 +226,10 @@ fn a_node_outlives_its_holders_and_dies_after_its_records() {
             );
         }
         let after = obj.with_const_ptr::<crate::ObjectHeader, _>(|o| o as usize);
-        assert_ne!(before, after, "premise: the receiver moved");
+        assert!(
+            crate::gc::kept_in_place(before, after),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
+        );
 
         // A list held only by a handle: once the handle goes, a full trace
         // retires its records, then frees its node.

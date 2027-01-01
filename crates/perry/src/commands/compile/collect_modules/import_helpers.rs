@@ -6,13 +6,13 @@
 //! mapping for HIR lowering, JS-module import scanning, lexical-vs-canonical
 //! import resolution, and the known-node-submodule classifier.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use perry_hir::ModuleKind;
 
-use super::{cached_resolve_import, CompilationContext};
+use super::ModuleWalk;
 
 /// Reject an unresolved Bun virtual module edge with a diagnostic that names
 /// both the original contract path and its configured extracted-tree target.
@@ -20,12 +20,12 @@ use super::{cached_resolve_import, CompilationContext};
 pub(super) fn ensure_bunfs_import_resolves(
     import_source: &str,
     importer_path: &Path,
-    ctx: &CompilationContext,
+    ctx: &ModuleWalk<'_>,
 ) -> Result<()> {
     if !import_source.starts_with(super::super::resolve::BUNFS_ROOT_PREFIX) {
         return Ok(());
     }
-    let root = ctx.bunfs_root.as_deref().ok_or_else(|| {
+    let root = ctx.config.bunfs_root.ok_or_else(|| {
         anyhow!(
             "cannot resolve Bun virtual path `{}` imported from `{}`: pass \
              `--bunfs-root <DIR>` pointing at the extracted standalone root",
@@ -159,10 +159,10 @@ pub(super) fn collect_js_module_imports(file_path: &std::path::Path, source: &st
         } else {
             super::super::resolve::resolve_relative_import_paths(&spec, file_path)
         };
-        if let Some(resolved) = resolved_path {
-            if seen.insert(resolved.canonical_path.clone()) {
-                out.push(resolved.source_path);
-            }
+        if let Some(resolved) = resolved_path
+            && seen.insert(resolved.canonical_path.clone())
+        {
+            out.push(resolved.source_path);
         }
     }
     out
@@ -178,26 +178,33 @@ pub(super) fn cached_resolve_import_with_lexical_base(
     import_source: &str,
     lexical_importer_path: &Path,
     canonical_importer_path: &Path,
-    ctx: &mut CompilationContext,
+    ctx: &mut ModuleWalk<'_>,
 ) -> Option<ResolvedImport> {
     // Virtual asset modules live in Perry's cache, but their deterministic
     // source is authored as though the module existed at the package root.
     // Resolve relative file-loader edges from that logical path rather than
     // from `<cache>/generated-asset-modules/`.
-    if let Some(logical_path) = ctx.generated_asset_modules.values().find_map(|generated| {
-        (generated.source_path == canonical_importer_path).then(|| generated.logical_path.clone())
-    }) {
+    if let Some(logical_path) = ctx
+        .config
+        .generated_asset_modules
+        .values()
+        .find_map(|generated| {
+            (generated.source_path == canonical_importer_path)
+                .then(|| generated.logical_path.clone())
+        })
+    {
         return cached_resolve_import_from_base(import_source, &logical_path, ctx);
     }
     // A `--module-alias` replacement stands in for the module file it
     // replaces, so its imports resolve from that file, as a bundler onLoad
     // hook's contents do.
-    if let Some(replaced) = ctx
-        .module_file_aliases
-        .iter()
-        .find_map(|(original, replacement)| {
-            (replacement == canonical_importer_path).then(|| original.clone())
-        })
+    if let Some(replaced) =
+        ctx.config
+            .module_file_aliases
+            .iter()
+            .find_map(|(original, replacement)| {
+                (replacement == canonical_importer_path).then(|| original.clone())
+            })
     {
         return cached_resolve_import_from_base(import_source, &replaced, ctx);
     }
@@ -216,9 +223,9 @@ pub(super) fn cached_resolve_import_with_lexical_base(
 fn cached_resolve_import_from_base(
     import_source: &str,
     importer_path: &Path,
-    ctx: &mut CompilationContext,
+    ctx: &mut ModuleWalk<'_>,
 ) -> Option<ResolvedImport> {
-    let (canonical_path, kind) = cached_resolve_import(import_source, importer_path, ctx)?;
+    let (canonical_path, kind) = ctx.resolve_import(import_source, importer_path)?;
     let source_path = source_visible_resolved_path(import_source, importer_path, &canonical_path);
     Some(ResolvedImport {
         canonical_path,

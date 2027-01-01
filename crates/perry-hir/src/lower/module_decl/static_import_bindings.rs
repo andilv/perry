@@ -19,24 +19,33 @@ pub(super) fn init_named_cell(
     {
         return;
     }
-    module.init.insert(
-        0,
-        Stmt::Expr(Expr::Call {
-            byte_end: 0,
-            callee: Box::new(Expr::ExternFuncRef {
-                name: "__perry_init_named_builtin_cell".to_string(),
-                param_types: vec![Type::String, Type::String],
-                return_type: Type::Any,
-            }),
-            args: vec![
-                Expr::String(source.to_string()),
-                Expr::String(imported.to_string()),
-            ],
-            type_args: vec![],
-            byte_offset,
-            callee_text: None,
-        }),
+    let read = cell_read(
+        "__perry_init_named_builtin_cell",
+        source,
+        imported,
+        byte_offset,
     );
+    module.init.insert(0, read);
+}
+
+/// The statement that reads export `imported` of the builtin `source` through
+/// `reader`, which fills its cell.
+fn cell_read(reader: &str, source: &str, imported: &str, byte_offset: u32) -> Stmt {
+    Stmt::Expr(Expr::Call {
+        byte_end: 0,
+        callee: Box::new(Expr::ExternFuncRef {
+            name: reader.to_string(),
+            param_types: vec![Type::String, Type::String],
+            return_type: Type::Any,
+        }),
+        args: vec![
+            Expr::String(source.to_string()),
+            Expr::String(imported.to_string()),
+        ],
+        type_args: vec![],
+        byte_offset,
+        callee_text: None,
+    })
 }
 
 /// Register ordinary source-module import bindings before statement lowering.
@@ -55,6 +64,17 @@ pub(crate) fn pre_register_static_import_bindings(
         };
         let raw_source = import_decl.src.value.as_str().unwrap_or("").to_string();
         let source = canonicalize_native_import_source(&raw_source);
+
+        for specifier in &import_decl.specifiers {
+            let (local, type_only) = match specifier {
+                ast::ImportSpecifier::Named(named) => (&named.local, named.is_type_only),
+                ast::ImportSpecifier::Default(default) => (&default.local, false),
+                ast::ImportSpecifier::Namespace(namespace) => (&namespace.local, false),
+            };
+            if !import_decl.type_only && !type_only {
+                ctx.import_declaration_names.insert(local.sym.to_string());
+            }
+        }
 
         // Native imports need their module/method-specific registration, which
         // the ordinary declaration pass performs. This pass fixes source
@@ -216,4 +236,59 @@ pub(crate) fn prune_unused_named_cells(module: &mut Module) {
         *name = "js_native_module_named_esm_export_value".to_string();
         uses.contains_key(&key) || reexports.contains(&key)
     });
+}
+
+/// Fill the export cells of the builtin functions that this module replaces on
+/// a default import (`os.hostname = f`). The import took the original before
+/// the module ran, and only a cell tells a later `import()` so. A CommonJS
+/// module has no static import: its `require` takes no exports.
+pub(crate) fn init_replaced_default_cells(module: &mut Module) {
+    if module.is_commonjs_wrap() {
+        return;
+    }
+    let bare = |source: &str| source.strip_prefix("node:").unwrap_or(source).to_string();
+    let defaults: std::collections::HashSet<_> = module
+        .imports
+        .iter()
+        .filter(|import| {
+            !import.type_only
+                && import
+                    .specifiers
+                    .iter()
+                    .any(|s| matches!(s, ImportSpecifier::Default { .. }))
+        })
+        .map(|import| bare(&import.source))
+        .collect();
+    if defaults.is_empty() {
+        return;
+    }
+    let mut replaced = std::collections::BTreeSet::new();
+    crate::for_each_module_expr(module, &mut |expr| {
+        let Expr::PutValueSet { target, key, .. } = expr else {
+            return;
+        };
+        let source = match target.as_ref() {
+            Expr::NativeModuleRef(source) => source,
+            Expr::PropertyGet {
+                object, property, ..
+            } if property == "default" => match object.as_ref() {
+                Expr::NativeModuleRef(source) => source,
+                _ => return,
+            },
+            _ => return,
+        };
+        let (source, Expr::String(name)) = (bare(source), key.as_ref()) else {
+            return;
+        };
+        if defaults.contains(&source)
+            && perry_api_manifest::module_has_public_named_export(&source, name)
+            && perry_dispatch::native_callable_exports::export_value_symbol(&source, name).is_some()
+        {
+            replaced.insert((source, name.clone()));
+        }
+    });
+    for (source, name) in replaced {
+        let read = cell_read("js_native_module_named_esm_export_value", &source, &name, 0);
+        module.init.insert(0, read);
+    }
 }

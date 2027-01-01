@@ -22,8 +22,8 @@
 
 use super::install_static::ConstructorStatics;
 use crate::feature_hooks::Hook;
-use crate::object::global_this_tables::BuiltinConstructorIdentity;
 use crate::object::ObjectHeader;
+use crate::object::global_this_tables::BuiltinConstructorIdentity;
 
 #[derive(Clone, Copy)]
 pub(crate) enum WebGroup {
@@ -34,10 +34,12 @@ pub(crate) enum WebGroup {
     Webfetch,
 }
 
+type ConstructFn = unsafe fn(BuiltinConstructorIdentity, f64, &[f64]) -> Option<f64>;
+
 struct Slots {
     proto_methods: Hook<fn(&str, *mut ObjectHeader)>,
     statics: Hook<fn(&str, &mut ConstructorStatics)>,
-    construct: Hook<unsafe fn(BuiltinConstructorIdentity, f64, &[f64]) -> Option<f64>>,
+    construct: Hook<ConstructFn>,
 }
 
 impl Slots {

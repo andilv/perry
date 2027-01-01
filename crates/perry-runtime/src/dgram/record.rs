@@ -1,7 +1,7 @@
 //! A `node:dgram` socket's private state record.
 //!
 //! The runtime's bookkeeping for a socket (its type, bind and connect state,
-//! addresses, buffer sizes, lookup, send block list, abort wiring, reactor
+//! addresses, buffer sizes, lookup, block lists, abort wiring, reactor
 //! id, async ids) lives in one fixed record of NaN-boxed words, found from
 //! the socket object itself: its `meta.native_state` names the record, as a
 //! stream's names its state record (`node_stream::state_record`). A slot is
@@ -35,6 +35,8 @@ pub(crate) enum Slot {
     Family,
     Port,
     Connected,
+    /// From `connect()` to the tick that connects.
+    Connecting,
     RemoteAddress,
     RemoteFamily,
     RemotePort,
@@ -44,6 +46,7 @@ pub(crate) enum Slot {
     Ipv6Only,
     Lookup,
     SendBlockList,
+    ReceiveBlockList,
     BindAttempted,
     AbortSignal,
     AbortListener,
@@ -68,12 +71,8 @@ const BRAND_BITS: u64 = 0x4133_4911_0000_4911;
 fn record_of(socket: f64) -> Option<*mut ArrayHeader> {
     let obj = crate::object::field_get_set::runtime_read_site::object_receiver(socket)?;
     // SAFETY: a live GC_TYPE_OBJECT (object_receiver checked the header).
-    let meta = unsafe {
-        crate::meta_read!(crate::meta_obj_from_type!(
-            obj as *mut ObjectHeader,
-            crate::gc::GC_TYPE_OBJECT
-        ))
-    };
+    let meta =
+        unsafe { crate::meta_read!(crate::meta_obj_from_type!(obj, crate::gc::GC_TYPE_OBJECT)) };
     if meta.is_null() {
         return None;
     }
@@ -178,7 +177,7 @@ pub(crate) fn ensure(socket: f64) -> bool {
     obj.with_mut_ptr::<ObjectHeader, _>(|o| unsafe {
         // The allocation above may have moved the object: re-read its meta.
         let meta = crate::meta_read!(crate::meta_obj_from_type!(o, crate::gc::GC_TYPE_OBJECT));
-        crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).native_state) as *const u64);
+        crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).native_state));
         (*meta).native_state = record_word;
         crate::gc::runtime_write_barrier_slot(
             meta as usize,
@@ -192,10 +191,10 @@ pub(crate) fn ensure(socket: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::dgram::{
-        get_hidden_value, hidden_string, object_ptr_from_value, set_hidden_value, socket_object,
-        str_value, string_to_rust, KEY_ADDRESS, KEY_CONNECTED, KEY_SEND_BLOCK_LIST, KEY_TYPE,
+        KEY_ADDRESS, KEY_CONNECTED, KEY_SEND_BLOCK_LIST, KEY_TYPE, get_hidden_value, hidden_string,
+        object_ptr_from_value, set_hidden_value, socket_object, str_value, string_to_rust,
     };
-    use crate::object::{js_object_get_field_by_name_f64, ObjectHeader};
+    use crate::object::{ObjectHeader, js_object_get_field_by_name_f64};
     use crate::value::{TAG_TRUE, TAG_UNDEFINED};
 
     fn key(name: &str) -> *mut crate::string::StringHeader {
@@ -261,6 +260,7 @@ mod tests {
     /// and the test fails for the wrong reason).
     #[test]
     fn record_values_survive_collections() {
+        crate::pheap::scan::test_force_scan();
         let _lock = crate::gc::global_side_table_test_lock();
         crate::gc::register_runtime_handle_root_scanner_for_tests();
         let scope = crate::gc::RuntimeHandleScope::new();

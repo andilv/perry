@@ -23,6 +23,7 @@ use crate::types::LlvmType;
 mod inline_copies;
 mod linkage;
 mod native_records;
+mod runtime_table;
 mod spooled_text;
 mod unit_graph;
 mod unit_locality;
@@ -36,40 +37,24 @@ pub use metadata::BufferAliasScopes;
 #[cfg(test)]
 mod unit_partition_tests;
 
-fn push_statepoint_declarations(ir: &mut String) {
-    ir.push_str(
-        "declare token @llvm.experimental.gc.statepoint.p0(i64 immarg, i32 immarg, ptr, \
-         i32 immarg, i32 immarg, ...)\n\
-         declare ptr addrspace(1) @llvm.experimental.gc.relocate.p1(token, i32 immarg, \
-         i32 immarg)\n",
-    );
-    for (suffix, ty) in [
-        ("i1", "i1"),
-        ("i8", "i8"),
-        ("i16", "i16"),
-        ("i32", "i32"),
-        ("i64", "i64"),
-        ("i128", "i128"),
-        ("f32", "float"),
-        ("f64", "double"),
-        ("p0", "ptr"),
-    ] {
-        ir.push_str(&format!(
-            "declare {ty} @llvm.experimental.gc.result.{suffix}(token)\n"
-        ));
-    }
-}
-
 pub struct LlModule {
     pub(crate) callable_worker: bool,
     /// Per-compile module-state ownership, copied from CompileOptions.
     pub(crate) program_has_worker: bool,
     pub target_triple: String,
-    declarations: Vec<(String, String)>, // (name, full "declare …" line)
+    /// The runtime's functions, declared for every module (`runtime_table`).
+    runtime_declarations: Arc<runtime_table::RuntimeDeclarations>,
+    /// What this module declares besides: (name, full "declare …" line).
+    declarations: Vec<(String, String)>,
     declared_names: HashSet<String>,
     functions: Vec<LlFunction>,
     defined_names: HashSet<String>,
     globals: Vec<String>,
+    /// How many of `globals`, from the first, `external_names` accounts for.
+    externals_seen: usize,
+    /// Names some line of `globals` may declare `external`: every such name
+    /// among the first `externals_seen` lines, and possibly names since defined.
+    external_names: HashSet<String>,
     /// Globals whose same-named definitions own one linker COMDAT.
     comdat_globals: HashSet<String>,
     /// Globals no code references that the link must keep (`@llvm.used`):
@@ -82,7 +67,9 @@ pub struct LlModule {
     /// keeps one definition and rejects a different one under the same name.
     coalesced_definitions: HashMap<String, String>,
     string_constants: Vec<String>,
-    string_counter: u32,
+    /// The names of the `add_string_constant` literals, by content.
+    literal_names: HashMap<String, String>,
+    literal_name_digits: crate::strings::ContentNames,
     /// Module symbol prefix folded into every anonymous rodata constant this
     /// module mints (`add_string_constant` → `@<prefix>_.str.N`). Empty (the
     /// bare `@.str.N`) only for modules that never call
@@ -105,9 +92,13 @@ pub struct LlModule {
     metadata_lines: Vec<String>,
     /// Module-level assembler lines (`module_asm`), printed once per module.
     module_asm: Vec<String>,
-    /// Module-wide counter for inline cache globals (`perry_ic_N`).
-    /// Must be unique across all functions in the module.
-    pub ic_counter: u32,
+    /// Module-wide number of the next closure birth table
+    /// (`FnCtx::birth_table_counter`).
+    pub birth_table_counter: u32,
+    /// Names of the closure birth tables a callable worker defined. Their
+    /// numbers count from the worker's zero; the merge moves them behind the
+    /// owning module's.
+    birth_tables: Vec<String>,
     /// The module's one numbered-metadata id counter (`!0 = !{}` is fixed;
     /// ids start at 1). Every numbered node the module emits takes its id
     /// from here: buffer alias scopes (three ids each, see
@@ -136,6 +127,10 @@ pub struct LlModule {
     fn_infos: Rc<RefCell<crate::fn_info::FnInfoState>>,
     /// The compilation's runtime call-effect table, installed on every
     /// function this module defines. `None` outside a compilation (tests).
+    thread_guards: Option<crate::codegen::thread_guard::ThreadGuards>,
+    /// This module's slots of which every agent has its own, for its walker
+    /// (`codegen::thread_guard`).
+    pub(crate) agent_slots: Vec<crate::codegen::thread_guard::AgentSlot>,
     gc_effects: Option<Arc<crate::gc_call_effects::GcEffects>>,
     /// Whether this module's own thread-locals use the local-exec model
     /// ([`Self::use_local_exec_tls`]). Module state: the output kind of the
@@ -159,8 +154,10 @@ pub(crate) const MODULE_SOURCE_NAME: &str = "perry_module";
 
 impl LlModule {
     pub(crate) fn declaration_lines(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.declarations
+        self.runtime_declarations
+            .lines
             .iter()
+            .chain(&self.declarations)
             .map(|(name, line)| (name.as_str(), line.as_str()))
     }
 
@@ -200,6 +197,9 @@ impl LlModule {
             target_triple: target_triple.into(),
             program_has_worker: false,
             declarations: Vec::new(),
+            runtime_declarations: Default::default(),
+            externals_seen: 0,
+            external_names: HashSet::new(),
             declared_names: HashSet::new(),
             functions: Vec::new(),
             defined_names: HashSet::new(),
@@ -208,11 +208,13 @@ impl LlModule {
             used_globals: BTreeSet::new(),
             coalesced_definitions: HashMap::new(),
             string_constants: Vec::new(),
-            string_counter: 0,
+            literal_names: HashMap::new(),
+            literal_name_digits: Default::default(),
             symbol_prefix: String::new(),
             metadata_lines: Vec::new(),
             module_asm: Vec::new(),
-            ic_counter: 0,
+            birth_table_counter: 0,
+            birth_tables: Vec::new(),
             next_metadata_id: 1,
             buffer_alias_scopes: Vec::new(),
             native_rep_records: Vec::new(),
@@ -223,6 +225,8 @@ impl LlModule {
             preserve_none_fns: Rc::new(RefCell::new(HashSet::new())),
             fn_infos: Rc::new(RefCell::new(crate::fn_info::FnInfoState::default())),
             gc_effects: None,
+            thread_guards: None,
+            agent_slots: Vec::new(),
             local_exec_tls: false,
             function_spool: None,
             spool_finalizing: Rc::new(Cell::new(false)),
@@ -356,6 +360,67 @@ impl LlModule {
         self.gc_effects = Some(effects);
     }
 
+    /// Guard file-level slots in every function defined from here on
+    /// (`codegen::thread_guard`).
+    pub(crate) fn enable_thread_guards(&mut self) {
+        self.thread_guards = Some(Default::default());
+    }
+
+    pub(crate) fn has_thread_guards(&self) -> bool {
+        self.thread_guards.is_some()
+    }
+
+    /// Guard slot `symbol` (without `@`), called `what` in its error. Nothing
+    /// in a module without guards.
+    pub(crate) fn guard_slot(
+        &mut self,
+        symbol: &str,
+        what: &str,
+        read: crate::codegen::thread_guard::ReadGuard,
+    ) {
+        let Some(guards) = self.thread_guards.clone() else {
+            return;
+        };
+        use crate::codegen::thread_guard::ReadGuard;
+        let read = if self.program_has_worker && read != ReadGuard::Free {
+            ReadGuard::Copy
+        } else {
+            read
+        };
+        let guard = crate::codegen::thread_guard::SlotGuard::new(self, what, read, false);
+        guards
+            .borrow_mut()
+            .entry(format!("@{symbol}"))
+            .or_insert(guard);
+    }
+
+    /// Guard slots of which every agent has its own.
+    pub(crate) fn guard_agent_slots(&mut self, symbols: Vec<String>, what: &str) {
+        let Some(guards) = self.thread_guards.clone().filter(|_| !symbols.is_empty()) else {
+            return;
+        };
+        let read = crate::codegen::thread_guard::ReadGuard::Copy;
+        let guard = crate::codegen::thread_guard::SlotGuard::new(self, what, read, true);
+        for symbol in symbols {
+            guards
+                .borrow_mut()
+                .insert(format!("@{symbol}"), guard.clone());
+        }
+    }
+
+    /// Note a slot this module defines that is a thread-local, so a perry/thread
+    /// worker starts with a copy in it. Nothing in a module without guards.
+    pub(crate) fn note_agent_slot(&mut self, symbol: &str, class_id: u32, index: i32) {
+        if self.thread_guards.is_some() {
+            self.agent_slots
+                .push(crate::codegen::thread_guard::AgentSlot {
+                    symbol: symbol.to_string(),
+                    class_id,
+                    index,
+                });
+        }
+    }
+
     /// The call-effect table this module is compiled under.
     pub(crate) fn gc_effects(&self) -> Arc<crate::gc_call_effects::GcEffects> {
         self.gc_effects
@@ -379,7 +444,7 @@ impl LlModule {
         return_type: LlvmType,
         param_types: &[LlvmType],
     ) {
-        if self.declared_names.contains(name) {
+        if self.is_declared(name) {
             return;
         }
         self.declared_names.insert(name.to_string());
@@ -410,7 +475,8 @@ impl LlModule {
         } else {
             "perry_eh_personality"
         };
-        if self.declared_names.insert(name.to_string()) {
+        if !self.is_declared(name) {
+            self.declared_names.insert(name.to_string());
             self.declarations
                 .push((name.to_string(), format!("declare i32 @{name}(...)")));
         }
@@ -431,7 +497,7 @@ impl LlModule {
         param_types: &[LlvmType],
         ret_attrs: &str,
     ) {
-        if self.declared_names.contains(name) {
+        if self.is_declared(name) {
             return;
         }
         self.declared_names.insert(name.to_string());
@@ -447,7 +513,7 @@ impl LlModule {
     }
 
     pub fn is_declared(&self, name: &str) -> bool {
-        self.declared_names.contains(name)
+        self.declared_names.contains(name) || self.runtime_declarations.position(name).is_some()
     }
 
     /// Define (add) a function. Returns a mutable reference for block
@@ -468,6 +534,7 @@ impl LlModule {
         func.set_gc_effects(self.gc_effects());
         func.set_spool_finalizing(Rc::clone(&self.spool_finalizing));
         func.set_null_guard_global(&self.null_guard_global());
+        func.set_thread_guards(self.thread_guards.clone());
         self.functions.push(func);
         self.functions.last_mut().unwrap()
     }
@@ -483,6 +550,7 @@ impl LlModule {
         func.set_gc_effects(self.gc_effects());
         func.set_spool_finalizing(Rc::clone(&self.spool_finalizing));
         func.set_null_guard_global(&self.null_guard_global());
+        func.set_thread_guards(self.thread_guards.clone());
         self.functions.push(func);
     }
 
@@ -499,6 +567,7 @@ impl LlModule {
         func.set_gc_effects(self.gc_effects());
         func.set_spool_finalizing(Rc::clone(&self.spool_finalizing));
         func.set_null_guard_global(&self.null_guard_global());
+        func.set_thread_guards(self.thread_guards.clone());
         self.functions[i] = func;
     }
 
@@ -540,7 +609,7 @@ impl LlModule {
         body: &str,
         global: &str,
         offset: usize,
-        decoded_offset: Option<usize>,
+        framed: bool,
         byte_len: usize,
         is_non_strict_ordinary: bool,
     ) -> bool {
@@ -553,7 +622,7 @@ impl LlModule {
             .set_source(crate::fn_info::RetainedSource {
                 global: global.to_string(),
                 offset,
-                decoded_offset,
+                framed,
                 byte_len,
                 is_non_strict_ordinary,
             });
@@ -600,7 +669,8 @@ impl LlModule {
                     f.linkage.is_empty() && f.name.starts_with("__perry_wrap_") && is_js_body(f)
                 })
                 .map(|f| f.name.clone());
-            self.fn_infos.borrow().render_globals(
+            let infos = self.fn_infos.borrow();
+            let mut lines = infos.render_globals(
                 |body| {
                     let f = by_name.get(body)?;
                     Some(crate::fn_info::DefinedBody {
@@ -610,7 +680,9 @@ impl LlModule {
                 },
                 exported,
                 permanent_image,
-            )
+            );
+            lines.extend(infos.render_source_symbols(|body| by_name.contains_key(body)));
+            lines
         };
         self.globals.extend(lines);
     }
@@ -954,6 +1026,31 @@ impl LlModule {
         }
     }
 
+    /// Has every agent its own instance of the slots that hold objects of its
+    /// heap and that code of any agent fills?
+    pub(crate) fn slots_per_agent(&self) -> bool {
+        self.program_has_worker || self.thread_guards.is_some()
+    }
+
+    /// A global of [`Self::slots_per_agent`].
+    pub(crate) fn add_agent_global(&mut self, name: &str, ty: LlvmType, init: &str) {
+        if self.slots_per_agent() {
+            self.add_thread_local_global(name, ty, init);
+        } else {
+            self.add_global(name, ty, init);
+        }
+    }
+
+    /// Declare an [`Self::add_agent_global`] that another module defines.
+    pub(crate) fn add_external_agent_global(&mut self, name: &str, ty: LlvmType) {
+        let tls = if self.slots_per_agent() {
+            "thread_local "
+        } else {
+            ""
+        };
+        self.add_external_declaration(format!("@{name} = external {tls}global {ty}"));
+    }
+
     /// `internal`-linkage sibling of [`Self::add_module_state_global`].
     pub fn add_internal_module_state_global(&mut self, name: &str, ty: LlvmType, init: &str) {
         if self.program_has_worker {
@@ -998,6 +1095,50 @@ impl LlModule {
         self.globals.push(line);
     }
 
+    /// Define a global a lowered function owns. Everything
+    /// `FnCtx::ic_globals` and `FnCtx::typed_parse_rodata` hold comes through
+    /// here. A site's global is named by its function and ordinal and needs
+    /// nothing else; a closure birth table carries a number of the module, so
+    /// a callable worker's merge must know it.
+    pub(crate) fn add_site_global(&mut self, line: String) {
+        if self.callable_worker {
+            let name = global_symbol_name(&line).expect("a site global is a definition");
+            let name = name.trim_start_matches('@');
+            if name.starts_with(crate::closure_births::BIRTH_TABLES) {
+                self.birth_tables.push(name.to_string());
+            }
+        }
+        self.globals.push(line);
+    }
+
+    /// Fail the build when two globals of this module share a name, or two
+    /// sites an operand. Both are computed ([`crate::expr::FnCtx::site_global`],
+    /// [`crate::expr::site_operands`]), so an equal pair would silently make two
+    /// sites share their state. Run once, when the module's functions are
+    /// lowered.
+    pub(crate) fn check_sites(&self) -> anyhow::Result<()> {
+        let mut defined = HashSet::with_capacity(self.globals.len());
+        for line in self.globals.iter().filter(|line| !is_external_global(line)) {
+            if let Some(name) = global_symbol_name(line)
+                && !defined.insert(name)
+            {
+                anyhow::bail!("codegen defined the global {name} twice");
+            }
+        }
+        let mut operands = HashSet::new();
+        for function in &self.functions {
+            for operand in crate::expr::site_operands(&self.symbol_prefix, function) {
+                if !operands.insert(operand) {
+                    anyhow::bail!(
+                        "codegen gave two sites the operand {operand}, one of them in {}",
+                        function.name
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Give the global `name`, defined earlier with a zero initializer
     /// (`... global <ty> 0`), the constant `init` instead. Its linkage, TLS
     /// form and type stay as defined. Panics when no such definition exists:
@@ -1026,7 +1167,33 @@ impl LlModule {
     /// globals print in this order, and an assembler resolves a linked-to
     /// (SHF_LINK_ORDER) symbol only once its definition has been seen.
     pub(crate) fn insert_raw_global(&mut self, mark: usize, line: String) {
+        // Behind the accounted lines the insertion moves nothing it counts.
+        if mark < self.externals_seen {
+            self.note_external(&line);
+            self.externals_seen += 1;
+        }
         self.globals.insert(mark, line);
+    }
+
+    fn note_external(&mut self, line: &str) {
+        if let Some((name, _)) = line
+            .strip_prefix('@')
+            .and_then(|rest| rest.split_once(" = external "))
+        {
+            self.external_names.insert(name.to_string());
+        }
+    }
+
+    /// `false` only when no line of `globals` declares `name` as `external`.
+    /// Lines are appended in many places and looked at once, here.
+    fn may_be_declared_external(&mut self, name: &str) -> bool {
+        for i in self.externals_seen..self.globals.len() {
+            let line = std::mem::take(&mut self.globals[i]);
+            self.note_external(&line);
+            self.globals[i] = line;
+        }
+        self.externals_seen = self.globals.len();
+        self.external_names.contains(name)
     }
 
     /// Declare an external global once: every key that names the same
@@ -1039,7 +1206,9 @@ impl LlModule {
             self.coalesced_definitions
                 .contains_key(name.trim_start_matches('@'))
         });
-        if !defined && !self.globals.iter().any(|existing| *existing == line) {
+        let known = global_symbol_name(&line)
+            .is_some_and(|name| self.may_be_declared_external(name.trim_start_matches('@')));
+        if !defined && !(known && self.globals.contains(&line)) {
             self.globals.push(line);
         }
     }
@@ -1105,13 +1274,17 @@ impl LlModule {
         }
         self.coalesced_definitions
             .insert(name.to_string(), line.clone());
-        let declaration = format!("@{name} = external ");
-        let before = self.globals[..mark]
-            .iter()
-            .filter(|existing| existing.starts_with(&declaration))
-            .count();
-        self.globals
-            .retain(|existing| !existing.starts_with(&declaration));
+        let mut before = 0;
+        if self.may_be_declared_external(name) {
+            let declaration = format!("@{name} = external ");
+            before = self.globals[..mark]
+                .iter()
+                .filter(|existing| existing.starts_with(&declaration))
+                .count();
+            self.globals
+                .retain(|existing| !existing.starts_with(&declaration));
+            self.externals_seen = self.globals.len();
+        }
         if !self.target_triple.contains("apple") {
             if leader == name {
                 self.comdat_globals.insert(format!("@{name}"));
@@ -1131,37 +1304,38 @@ impl LlModule {
     }
 
     fn push_global_definition(&self, ir: &mut String, line: &str) {
-        if let Some((name, rhs)) = line.split_once(" = ") {
-            if self.comdat_globals.contains(name) && !rhs.starts_with("external ") {
-                ir.push_str(&format!("${} = comdat any\n", &name[1..]));
-                // Wasm section bounds do not keep otherwise-unreferenced
-                // COMDAT atoms. Iteration is a real use; this directive marks
-                // the resolved symbol live without adding linear-memory data.
-                if self.target_triple.contains("wasm")
-                    && rhs
-                        .split_once(", section \"")
-                        .is_some_and(|(_, attrs)| attrs.starts_with("perry_atoms\""))
-                {
-                    ir.push_str(&format!("module asm \".no_dead_strip {}\"\n", &name[1..]));
-                }
-                // COFF section bounds do not retain unreferenced COMDATs.
-                // Atom iteration is a real use: retain one resolved symbol
-                // with a linker directive, without adding runtime data.
-                let image_atom = rhs.starts_with("weak_odr constant ")
-                    && rhs
-                        .split_once(", section \"")
-                        .is_some_and(|(_, attrs)| attrs.starts_with(".perryatm$m\""));
-                if self.target_triple.contains("windows")
-                    && (rhs.starts_with("weak_odr global ") || image_atom)
-                {
-                    ir.push_str(&format!(
-                        concat!(
-                            "module asm \".section .drectve,\\22yni\\22\\0A.ascii ",
-                            "\\22 /INCLUDE:{}\\22\\0A.text\"\n"
-                        ),
-                        &name[1..]
-                    ));
-                }
+        if let Some((name, rhs)) = line.split_once(" = ")
+            && self.comdat_globals.contains(name)
+            && !rhs.starts_with("external ")
+        {
+            ir.push_str(&format!("${} = comdat any\n", &name[1..]));
+            // Wasm section bounds do not keep otherwise-unreferenced
+            // COMDAT atoms. Iteration is a real use; this directive marks
+            // the resolved symbol live without adding linear-memory data.
+            if self.target_triple.contains("wasm")
+                && rhs
+                    .split_once(", section \"")
+                    .is_some_and(|(_, attrs)| attrs.starts_with("perry_atoms\""))
+            {
+                ir.push_str(&format!("module asm \".no_dead_strip {}\"\n", &name[1..]));
+            }
+            // COFF section bounds do not retain unreferenced COMDATs.
+            // Atom iteration is a real use: retain one resolved symbol
+            // with a linker directive, without adding runtime data.
+            let image_atom = rhs.starts_with("weak_odr constant ")
+                && rhs
+                    .split_once(", section \"")
+                    .is_some_and(|(_, attrs)| attrs.starts_with(".perryatm$m\""));
+            if self.target_triple.contains("windows")
+                && (rhs.starts_with("weak_odr global ") || image_atom)
+            {
+                ir.push_str(&format!(
+                    concat!(
+                        "module asm \".section .drectve,\\22yni\\22\\0A.ascii ",
+                        "\\22 /INCLUDE:{}\\22\\0A.text\"\n"
+                    ),
+                    &name[1..]
+                ));
             }
         }
         ir.push_str(line);
@@ -1212,13 +1386,7 @@ impl LlModule {
             }
         }
         lit.push('"');
-        let section = if self.target_triple.contains("apple") {
-            "__TEXT,__perry_src"
-        } else if self.target_triple.contains("windows") {
-            ".rdata$perry_src"
-        } else {
-            ".perry_src"
-        };
+        let section = linkage::retained_source_section(&self.target_triple);
         self.string_constants.push(format!(
             "@{name} = private constant [{} x i8] {lit}, section \"{section}\", align 1",
             bytes.len()
@@ -1226,7 +1394,8 @@ impl LlModule {
         (name, bytes.len())
     }
 
-    /// Add a UTF-8 string constant to the module's constant pool. Returns
+    /// Add a UTF-8 string constant to the module's constant pool, once per
+    /// content. Returns
     /// `(global_name, byte_length)` — the byte length is what Perry passes as
     /// the `len` argument to `js_string_from_bytes`.
     ///
@@ -1236,15 +1405,12 @@ impl LlModule {
     /// name must already be unique across the whole program — see the
     /// `symbol_prefix` field.
     pub fn add_string_constant(&mut self, value: &str) -> (String, usize) {
-        let name = if self.symbol_prefix.is_empty() {
-            format!(".str.{}", self.string_counter)
-        } else {
-            format!("{}_.str.{}", self.symbol_prefix, self.string_counter)
-        };
-        self.string_counter += 1;
-
         let bytes = value.as_bytes();
         let len = bytes.len();
+        let (name, new) = self.literal_name(value, crate::strings::fnv1a(bytes));
+        if !new {
+            return (name, len);
+        }
         let array_type = format!("[{} x i8]", len + 1);
 
         // Encode as an LLVM IR C-style string: printable ASCII pass through,
@@ -1267,6 +1433,23 @@ impl LlModule {
             name, array_type, lit
         ));
         (name, len)
+    }
+
+    /// The name of the literal `value`, and whether this call made it. Equal
+    /// contents have one name, and the content alone chooses it
+    /// ([`crate::strings::ContentNames`]).
+    pub(crate) fn literal_name(&mut self, value: &str, content_hash: u64) -> (String, bool) {
+        if let Some(name) = self.literal_names.get(value) {
+            return (name.clone(), false);
+        }
+        let content = self.literal_name_digits.name(content_hash);
+        let name = if self.symbol_prefix.is_empty() {
+            format!(".str.{content}")
+        } else {
+            format!("{}_.str.{content}", self.symbol_prefix)
+        };
+        self.literal_names.insert(value.to_string(), name.clone());
+        (name, true)
     }
 
     /// Functions to emit, each symbol AT MOST ONCE (first occurrence wins).
@@ -1305,11 +1488,6 @@ impl LlModule {
         ir.push_str("; Generated by perry-codegen\n");
         ir.push_str(&format!("source_filename = \"{MODULE_SOURCE_NAME}\"\n"));
         ir.push_str(&format!("target triple = \"{}\"\n\n", self.target_triple));
-        if crate::codegen::helpers::native_stack_roots_enabled()
-            && self.target_triple.contains("apple")
-        {
-            ir.push_str("module asm \".no_dead_strip __LLVM_StackMaps\"\n\n");
-        }
         self.push_module_asm(&mut ir);
         for sc in &self.string_constants {
             ir.push_str(sc);
@@ -1325,15 +1503,12 @@ impl LlModule {
         ir.push('\n');
         let funcs = self.deduped_function_refs();
         let defined: HashSet<&str> = funcs.iter().map(|f| f.name.as_str()).collect();
-        for (name, decl) in &self.declarations {
-            if defined.contains(name.as_str()) {
+        for (name, decl) in self.declaration_lines() {
+            if defined.contains(name) {
                 continue;
             }
             ir.push_str(decl);
             ir.push('\n');
-        }
-        if crate::codegen::helpers::native_stack_roots_enabled() {
-            push_statepoint_declarations(&mut ir);
         }
         for f in funcs {
             ir.push_str(&declare_line_for(f));
@@ -1350,16 +1525,6 @@ impl LlModule {
         ir.push_str("; Generated by perry-codegen\n");
         ir.push_str(&format!("source_filename = \"{MODULE_SOURCE_NAME}\"\n"));
         ir.push_str(&format!("target triple = \"{}\"\n\n", self.target_triple));
-        if crate::codegen::helpers::native_stack_roots_enabled()
-            && self.target_triple.contains("apple")
-        {
-            // LLVM emits one local `__LLVM_StackMaps` atom per object. Perry's
-            // normal `-dead_strip` link otherwise discards those unreferenced
-            // atoms. This Mach-O directive marks each local atom live without
-            // globalizing the repeated symbol (which would collide across
-            // codegen units).
-            ir.push_str("module asm \".no_dead_strip __LLVM_StackMaps\"\n\n");
-        }
         self.push_module_asm(&mut ir);
 
         for sc in &self.string_constants {
@@ -1377,16 +1542,13 @@ impl LlModule {
         ir.push('\n');
 
         let funcs = self.deduped_function_refs();
-        let gc_leaf_callees = if crate::codegen::helpers::native_stack_roots_enabled() {
+        let gc_leaf_callees = if crate::codegen::helpers::scan_roots() {
             crate::gc_call_effects::transitive_leaf_functions(&self.gc_effects(), &funcs)
         } else {
             HashSet::new()
         };
 
         let declares_at = ir.len();
-        if crate::codegen::helpers::native_stack_roots_enabled() {
-            push_statepoint_declarations(&mut ir);
-        }
         ir.push('\n');
 
         for func in &funcs {
@@ -1410,10 +1572,28 @@ impl LlModule {
     fn referenced_declares(&self, referenced: &HashSet<String>, funcs: &[&LlFunction]) -> String {
         let defined: HashSet<&str> = funcs.iter().map(|f| f.name.as_str()).collect();
         let mut declares = String::new();
-        for (name, decl) in &self.declarations {
-            if !defined.contains(name.as_str()) && referenced.contains(&format!("@{name}")) {
+        let mut push = |name: &str, decl: &str| {
+            if !defined.contains(name) {
                 declares.push_str(decl);
                 declares.push('\n');
+            }
+        };
+        // The runtime's in table order, found from the names the text holds.
+        let mut runtime: Vec<usize> = referenced
+            .iter()
+            .filter_map(|symbol| {
+                self.runtime_declarations
+                    .position(symbol.strip_prefix('@')?)
+            })
+            .collect();
+        runtime.sort_unstable();
+        for i in runtime {
+            let (name, decl) = &self.runtime_declarations.lines[i];
+            push(name, decl);
+        }
+        for (name, decl) in &self.declarations {
+            if referenced.contains(&format!("@{name}")) {
+                push(name, decl);
             }
         }
         declares
@@ -1519,12 +1699,11 @@ impl LlModule {
     pub(crate) fn codegen_unit_parts(&self, n: usize) -> Vec<CodegenUnitPart<'_>> {
         let funcs = self.deduped_function_refs();
         if n <= 1 || funcs.len() <= 1 {
-            let gc_leaf_callees =
-                Arc::new(if crate::codegen::helpers::native_stack_roots_enabled() {
-                    crate::gc_call_effects::transitive_leaf_functions(&self.gc_effects(), &funcs)
-                } else {
-                    HashSet::new()
-                });
+            let gc_leaf_callees = Arc::new(if crate::codegen::helpers::scan_roots() {
+                crate::gc_call_effects::transitive_leaf_functions(&self.gc_effects(), &funcs)
+            } else {
+                HashSet::new()
+            });
             return vec![CodegenUnitPart {
                 pre: String::new(),
                 post: String::new(),
@@ -1590,7 +1769,7 @@ impl LlModule {
     {
         let gc_leaf_callees = {
             let refs: Vec<&LlFunction> = funcs.iter().map(|f| f.borrow()).collect();
-            Arc::new(if crate::codegen::helpers::native_stack_roots_enabled() {
+            Arc::new(if crate::codegen::helpers::scan_roots() {
                 crate::gc_call_effects::transitive_leaf_functions(&self.gc_effects(), &refs)
             } else {
                 HashSet::new()
@@ -1628,7 +1807,8 @@ impl LlModule {
         // can contain an earlier, less precise signature; the definition is what
         // the whole-module renderer and LLVM see, so split units must agree with
         // it too. Deduped by name so no unit emits a duplicate declaration.
-        // BTreeMap keeps unit output deterministic.
+        // BTreeMap keeps unit output deterministic. The runtime's own table is
+        // consulted after this map, so an entry here replaces its line.
         let mut decl_by_name: BTreeMap<String, String> = BTreeMap::new();
         for (name, decl) in &self.declarations {
             decl_by_name.insert(name.clone(), decl.clone());
@@ -1665,6 +1845,8 @@ impl LlModule {
             };
             if let Some(slot) = decl_by_name.get_mut(name) {
                 *slot = decl;
+            } else if self.runtime_declarations.position(name).is_some() {
+                decl_by_name.insert(name.to_string(), decl);
             }
         }
 
@@ -1697,7 +1879,7 @@ impl LlModule {
                 &refs,
                 &buckets,
                 &gc_leaf_callees,
-                crate::codegen::helpers::native_stack_roots_enabled(),
+                crate::codegen::helpers::scan_roots(),
             )
         };
         let mut unit_copies: Vec<Vec<UnitCopy>> = (0..buckets.len()).map(|_| Vec::new()).collect();
@@ -1768,25 +1950,29 @@ impl LlModule {
                 refs
             })
             .collect();
-        let mut bucket_needs: Vec<HashSet<usize>> = bucket_refs
-            .iter()
-            .map(|refs| {
-                let mut need: HashSet<usize> = refs
-                    .iter()
-                    .filter_map(|nm| global_index.get(nm.as_str()).copied())
-                    .collect();
-                let mut work: Vec<usize> = need.iter().copied().collect();
-                while let Some(gi) = work.pop() {
-                    for nm in &global_refs[gi] {
-                        if let Some(&next) = global_index.get(nm.as_str()) {
-                            if need.insert(next) {
-                                work.push(next);
-                            }
-                        }
+        let needs = |refs: &HashSet<String>, expands: &dyn Fn(usize) -> bool| {
+            let mut need: HashSet<usize> = refs
+                .iter()
+                .filter_map(|nm| global_index.get(nm.as_str()).copied())
+                .collect();
+            let mut work: Vec<usize> = need.iter().copied().collect();
+            while let Some(gi) = work.pop() {
+                if !expands(gi) {
+                    continue;
+                }
+                for nm in &global_refs[gi] {
+                    if let Some(&next) = global_index.get(nm.as_str())
+                        && need.insert(next)
+                    {
+                        work.push(next);
                     }
                 }
-                need
-            })
+            }
+            need
+        };
+        let mut bucket_needs: Vec<HashSet<usize>> = bucket_refs
+            .iter()
+            .map(|refs| needs(refs, &|_| true))
             .collect();
         // COFF cannot safely fold every generated COMDAT here: globals whose
         // initializers name unit-local functions can acquire conflicting weak
@@ -1808,10 +1994,25 @@ impl LlModule {
         // replicating them makes ld -r reject duplicate .fnname symbols.
         // Other units declare the alias; the aliasee may still be replicated
         // under Mach-O's dead-strip policy.
+        let mut is_alias = vec![false; all_globals.len()];
         for gi in 0..all_globals.len() {
             if let Some(aliasee) = alias_target(all_globals[gi]) {
+                is_alias[gi] = true;
                 if let Some(&ai) = global_index.get(aliasee) {
                     global_owners[gi] = global_owners[ai];
+                }
+            }
+        }
+        // A unit that only declares an alias does not need what the alias
+        // stands for: of the module's retained source text, such a unit holds
+        // the symbols it names and neither the text nor a declaration of it.
+        if is_alias.contains(&true) {
+            for (bi, refs) in bucket_refs.iter().enumerate() {
+                if bucket_needs[bi]
+                    .iter()
+                    .any(|&gi| is_alias[gi] && global_owners[gi] != bi)
+                {
+                    bucket_needs[bi] = needs(refs, &|gi| !is_alias[gi] || global_owners[gi] == bi);
                 }
             }
         }
@@ -1820,10 +2021,10 @@ impl LlModule {
         // must be in one object, or each object would hold a different group
         // of the same name and the linker would keep only one of them.
         for gi in 0..all_globals.len() {
-            if let Some(leader) = comdat_leader(all_globals[gi]) {
-                if let Some(&li) = global_index.get(leader.as_str()) {
-                    global_owners[gi] = global_owners[li];
-                }
+            if let Some(leader) = comdat_leader(all_globals[gi])
+                && let Some(&li) = global_index.get(leader.as_str())
+            {
+                global_owners[gi] = global_owners[li];
             }
         }
         // A function record (`crate::fn_record`) is tied to its body's own
@@ -1845,10 +2046,10 @@ impl LlModule {
             bucket_needs[bi].insert(gi);
             while let Some(gj) = work.pop() {
                 for nm in &global_refs[gj] {
-                    if let Some(&next) = global_index.get(nm.as_str()) {
-                        if bucket_needs[bi].insert(next) {
-                            work.push(next);
-                        }
+                    if let Some(&next) = global_index.get(nm.as_str())
+                        && bucket_needs[bi].insert(next)
+                    {
+                        work.push(next);
                     }
                 }
             }
@@ -1866,10 +2067,10 @@ impl LlModule {
             .collect();
         while let Some(gi) = work.pop() {
             for nm in &global_refs[gi] {
-                if let Some(&next) = global_index.get(nm.as_str()) {
-                    if bucket_needs[0].insert(next) {
-                        work.push(next);
-                    }
+                if let Some(&next) = global_index.get(nm.as_str())
+                    && bucket_needs[0].insert(next)
+                {
+                    work.push(next);
                 }
             }
         }
@@ -1896,7 +2097,7 @@ impl LlModule {
         if replicate_globals {
             for need in &bucket_needs {
                 for &gi in need {
-                    if alias_target(all_globals[gi]).is_none() {
+                    if !is_alias[gi] {
                         defining_unit_count[gi] += 1;
                     }
                 }
@@ -1923,11 +2124,6 @@ impl LlModule {
             pre.push_str("; Generated by perry-codegen (codegen unit)\n");
             pre.push_str(&format!("source_filename = \"{MODULE_SOURCE_NAME}\"\n"));
             pre.push_str(&format!("target triple = \"{}\"\n\n", self.target_triple));
-            if crate::codegen::helpers::native_stack_roots_enabled()
-                && self.target_triple.contains("apple")
-            {
-                pre.push_str("module asm \".no_dead_strip __LLVM_StackMaps\"\n\n");
-            }
             if bi == 0 {
                 self.push_module_asm(&mut pre);
             }
@@ -1938,7 +2134,7 @@ impl LlModule {
                 // Unreferenced globals (anchors, `llvm.*`, appending lists)
                 // keep a home in unit 0 so nothing is lost.
                 let owns = global_owners[gi] == bi;
-                let replicated = replicate_globals && alias_target(def).is_none();
+                let replicated = replicate_globals && !is_alias[gi];
                 if crate::fn_record::record_body(def).is_some() {
                     // Exactly as written, in its body's unit only: nothing
                     // else names a record.
@@ -2005,7 +2201,8 @@ impl LlModule {
             // emits, so the closure computed above feeds this filter too.
             // `collect_symbol_refs` yields `@name`; `decl_by_name` is keyed on
             // the bare name, so strip the sigil or nothing ever matches.
-            let mut needed: HashSet<&str> = bucket_refs[bi]
+            // Sorted: the declarations print by name.
+            let mut needed: BTreeSet<&str> = bucket_refs[bi]
                 .iter()
                 .map(|nm| nm.trim_start_matches('@'))
                 .collect();
@@ -2020,9 +2217,7 @@ impl LlModule {
                 // initializer still requires a cross-unit function declare.
                 // Merely external declarations in non-owning COFF units have
                 // no initializer, so they contribute no symbol references.
-                let emits_definition =
-                    (replicate_globals && referenced && alias_target(all_globals[gi]).is_none())
-                        || owns;
+                let emits_definition = (replicate_globals && referenced && !is_alias[gi]) || owns;
                 if !emits_definition {
                     continue;
                 }
@@ -2030,18 +2225,20 @@ impl LlModule {
                     needed.insert(nm.trim_start_matches('@'));
                 }
             }
-            for (name, decl) in &decl_by_name {
-                if defined.contains(name.as_str())
-                    || !needed.contains(name.as_str())
-                    || global_index.contains_key(format!("@{name}").as_str())
+            for name in needed {
+                let Some(decl) = decl_by_name
+                    .get(name)
+                    .map(String::as_str)
+                    .or_else(|| self.runtime_declarations.line(name))
+                else {
+                    continue;
+                };
+                if defined.contains(name) || global_index.contains_key(format!("@{name}").as_str())
                 {
                     continue;
                 }
                 pre.push_str(decl);
                 pre.push('\n');
-            }
-            if crate::codegen::helpers::native_stack_roots_enabled() {
-                push_statepoint_declarations(&mut pre);
             }
             pre.push('\n');
 
@@ -2094,27 +2291,30 @@ fn finish_texts(
     let done: Vec<std::sync::Mutex<Option<String>>> =
         (0..total).map(|_| std::sync::Mutex::new(None)).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
+    crate::workers::scope(|threads| {
         for worker in 0..workers {
             let (queue, done, next) = (&queue, &done, &next);
             // The precise-root lowering walks a whole function; a bundle's
             // largest bodies are millions of instructions. Same deep stack as
             // the LLVM unit workers.
-            std::thread::Builder::new()
+            let thread = std::thread::Builder::new()
                 .name(format!("perry-text-finish-{worker}"))
-                .stack_size(64 * 1024 * 1024)
-                .spawn_scoped(scope, move || loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= total {
-                        break;
+                .stack_size(64 * 1024 * 1024);
+            threads
+                .spawn(thread, move || {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= total {
+                            break;
+                        }
+                        let (text, finish) = queue[i]
+                            .lock()
+                            .expect("text finish queue poisoned")
+                            .take()
+                            .expect("each text is finished once");
+                        let finished = finish.apply(text, gc_leaf_callees);
+                        *done[i].lock().expect("text finish results poisoned") = Some(finished);
                     }
-                    let (text, finish) = queue[i]
-                        .lock()
-                        .expect("text finish queue poisoned")
-                        .take()
-                        .expect("each text is finished once");
-                    let finished = finish.apply(text, gc_leaf_callees);
-                    *done[i].lock().expect("text finish results poisoned") = Some(finished);
                 })
                 .expect("spawn text finish worker");
         }
@@ -2209,9 +2409,12 @@ mod text_stream_tests;
 
 /// Function-info ownership proves this is a callable operation. Check its
 /// ABI types rather than parameter spelling: class method function objects
-/// use `callee`/`this`, ordinary closures use `this_closure`/`js_this`.
+/// use `callee`/`this`, ordinary closures use `this_closure`/`js_this`. A
+/// specialized entry takes its parameters in registers of its own:
+/// two `i64` ahead of doubles are an array and an integer there.
 fn has_js_call_abi(function: &LlFunction) -> bool {
-    function.return_type == crate::types::DOUBLE
+    !crate::codegen::is_spec_entry(&function.name)
+        && function.return_type == crate::types::DOUBLE
         && function.params.len() >= 2
         && function.params[..2]
             .iter()
@@ -2236,3 +2439,4 @@ fn llvm_metadata_string(text: &str) -> String {
 }
 
 mod callable;
+pub(crate) use callable::{CallableModuleInput, CallableModuleOutput};

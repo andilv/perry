@@ -14,16 +14,16 @@ use perry_ui::test_mode;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::InitCommonControlsEx;
 use windows::Win32::UI::Controls::ICC_BAR_CLASSES;
 use windows::Win32::UI::Controls::ICC_STANDARD_CLASSES;
 use windows::Win32::UI::Controls::INITCOMMONCONTROLSEX;
+use windows::Win32::UI::Controls::InitCommonControlsEx;
 use windows::Win32::UI::WindowsAndMessaging::*;
 // NOTE: SetProcessDpiAwarenessContext + GetDpiForSystem are deliberately NOT
 // imported from `windows::Win32::UI::HiDpi` here. Hard-importing them produces
@@ -32,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 // found in user32.dll" before any Rust code runs. For #303 we need the binary
 // to start on Win7, so the Win10 DPI APIs are resolved lazily via
 // LoadLibraryW + GetProcAddress in `crate::dpi_compat`. See
-// `docs/src/platforms/windows-7.md`.
+// `docs/src/platforms/windows.md`.
 
 /// Timer ID fired when `PERRY_UI_TEST_MODE=1` — writes a screenshot (if configured)
 /// and exits cleanly so doc-example programs can be verified in CI without a human.
@@ -91,11 +91,7 @@ pub fn get_dpi_scale() -> f64 {
     ensure_dpi_initialized();
 
     let bits = DPI_SCALE.load(std::sync::atomic::Ordering::Relaxed);
-    if bits == 0 {
-        1.0
-    } else {
-        f64::from_bits(bits)
-    }
+    if bits == 0 { 1.0 } else { f64::from_bits(bits) }
 }
 
 /// Convert a logical 96-DPI dimension to physical pixels using the active
@@ -266,9 +262,9 @@ unsafe fn dispatch_ui_message(msg: &MSG) {
     // Issue #1864: continuous onKeyDown/onKeyUp dispatch. Runs after the
     // shortcut check so a menu hotkey still wins.
     if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
-        crate::keyboard::dispatch_message(msg.wParam.0 as u16, msg.lParam.0 as isize, true);
+        crate::keyboard::dispatch_message(msg.wParam.0 as u16, msg.lParam.0, true);
     } else if msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP {
-        crate::keyboard::dispatch_message(msg.wParam.0 as u16, msg.lParam.0 as isize, false);
+        crate::keyboard::dispatch_message(msg.wParam.0 as u16, msg.lParam.0, false);
     }
     if crate::widgets::command_palette::take_key(msg) {
         return;
@@ -312,18 +308,17 @@ struct ShortcutEntry {
 }
 
 struct TimerEntry {
-    interval_ms: u32,
     callback: Callback,
 }
 
 thread_local! {
     pub(crate) static APPS: RefCell<Slots<AppEntry>> = const { RefCell::new(Slots::new()) };
-    static SHORTCUTS: RefCell<Vec<ShortcutEntry>> = RefCell::new(Vec::new());
-    static TIMERS: RefCell<Vec<TimerEntry>> = RefCell::new(Vec::new());
+    static SHORTCUTS: RefCell<Vec<ShortcutEntry>> = const { RefCell::new(Vec::new()) };
+    static TIMERS: RefCell<Vec<TimerEntry>> = const { RefCell::new(Vec::new()) };
     static ON_ACTIVATE: RefCell<Option<Callback>> = const { RefCell::new(None) };
     static ON_TERMINATE: RefCell<Option<Callback>> = const { RefCell::new(None) };
     static GLOBAL_HOTKEYS: RefCell<HashMap<i32, Callback>> = RefCell::new(HashMap::new());
-    static NEXT_HOTKEY_ID: std::cell::Cell<i32> = std::cell::Cell::new(1);
+    static NEXT_HOTKEY_ID: std::cell::Cell<i32> = const { std::cell::Cell::new(1) };
 }
 
 /// Should `msg`'s target get dialog-style keyboard navigation
@@ -545,11 +540,11 @@ pub fn app_run(app_handle: i64) {
         }
     }
 
-    if let Some(delay) = test_mode::exit_delay() {
-        if let Some(hwnd) = app_hwnd(app_handle) {
-            let delay = delay.as_millis() as u32;
-            unsafe { SetTimer(Some(hwnd), TEST_EXIT_TIMER_ID, delay, None) };
-        }
+    if let Some(delay) = test_mode::exit_delay()
+        && let Some(hwnd) = app_hwnd(app_handle)
+    {
+        let delay = delay.as_millis() as u32;
+        unsafe { SetTimer(Some(hwnd), TEST_EXIT_TIMER_ID, delay, None) };
     }
 
     perry_ui::geisterhand::install(Some(perry_ui::geisterhand::Reader {
@@ -756,7 +751,7 @@ fn find_symbol(key: &str) -> Option<Key> {
         return None;
     };
     let scan = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW(unit) };
-    (scan != -1).then(|| Key {
+    (scan != -1).then_some(Key {
         code: scan as u16 & 0xFF,
         shift: scan & 0x100 != 0,
         control: scan & 0x200 != 0,
@@ -802,10 +797,7 @@ pub fn set_timer(interval_ms: f64, callback: f64) {
     TIMERS.with(|t| {
         let mut timers = t.borrow_mut();
         let timer_id = timers.len() + 1;
-        timers.push(TimerEntry {
-            interval_ms: ms,
-            callback,
-        });
+        timers.push(TimerEntry { callback });
 
         if let Some(hwnd) = get_main_hwnd() {
             unsafe { SetTimer(Some(hwnd), timer_id, ms, None) };
@@ -866,8 +858,11 @@ fn run(slot: &'static std::thread::LocalKey<RefCell<Option<Callback>>>) {
     }
 }
 
-/// The size limits of the main window, for WM_GETMINMAXINFO.
-fn size_limits() -> (Option<(f64, f64)>, Option<(f64, f64)>) {
+/// A width and a height, when the program set them.
+type SizeLimit = Option<(f64, f64)>;
+
+/// The smallest and the largest size of the main window, for WM_GETMINMAXINFO.
+fn size_limits() -> (SizeLimit, SizeLimit) {
     main_app(|app| (app.min_size, app.max_size)).unwrap_or_default()
 }
 
@@ -879,10 +874,10 @@ pub fn get_root_widget(app_handle: i64) -> Option<i64> {
 /// Custom message ID for deferred layout requests.
 const WM_PERRY_LAYOUT: u32 = WM_USER + 100;
 
-/// Set while a WM_PERRY_LAYOUT message is in flight, so a burst of
-/// mutations (tree rebuild, several setText calls in one timer tick)
-/// coalesces into a single layout pass instead of N.
 thread_local! {
+    /// Set while a WM_PERRY_LAYOUT message is in flight, so a burst of
+    /// mutations (tree rebuild, several setText calls in one timer tick)
+    /// coalesces into a single layout pass instead of N.
     static LAYOUT_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -935,14 +930,13 @@ unsafe extern "system" fn wnd_proc(
             let width = (lparam.0 & 0xFFFF) as i32;
             let height = ((lparam.0 >> 16) & 0xFFFF) as i32;
             // Resize root widget to fill window
-            if let Some(root) = get_root_widget(1) {
-                if let Some(child_hwnd) = crate::widgets::get_hwnd(root) {
+            if let Some(root) = get_root_widget(1)
+                && let Some(child_hwnd) = crate::widgets::get_hwnd(root) {
                     let _ = MoveWindow(child_hwnd, 0, 0, width, height, true);
                     crate::layout::layout_widget(root, width, height);
                     // Set a one-shot timer to force repaint
                     let _ = SetTimer(Some(hwnd), 9999, 500, None);
                 }
-            }
             LRESULT(0)
         }
         // WM_DPICHANGED (0x02E0) — fired when the window moves to a monitor with
@@ -951,7 +945,7 @@ unsafe extern "system" fn wnd_proc(
         // already scaled for the target monitor. Honoring it (instead of
         // letting DefWindowProc bitmap-stretch) keeps text and controls crisp
         // when the window is dragged across monitors with mixed scaling.
-        x if x == 0x02E0 => {
+        0x02E0 => {
             if lparam.0 != 0 {
                 let suggested = &*(lparam.0 as *const RECT);
                 let _ = SetWindowPos(
@@ -968,12 +962,11 @@ unsafe extern "system" fn wnd_proc(
             // child widgets pick up the new DPI-scaled metrics.
             let mut client = RECT::default();
             let _ = GetClientRect(hwnd, &mut client);
-            if let Some(root) = get_root_widget(1) {
-                if let Some(child_hwnd) = crate::widgets::get_hwnd(root) {
+            if let Some(root) = get_root_widget(1)
+                && let Some(child_hwnd) = crate::widgets::get_hwnd(root) {
                     let _ = MoveWindow(child_hwnd, 0, 0, client.right, client.bottom, true);
                     crate::layout::layout_widget(root, client.right, client.bottom);
                 }
-            }
             LRESULT(0)
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED => {
@@ -985,7 +978,7 @@ unsafe extern "system" fn wnd_proc(
             // Main window has no content to paint — just validate the region
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
-            EndPaint(hwnd, &ps);
+            let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_GETMINMAXINFO => {
@@ -1027,7 +1020,7 @@ unsafe extern "system" fn wnd_proc(
         // WM_COMMAND. lparam is `*mut NMHDR { hwndFrom, idFrom, code }`.
         // Calendar's `MCN_SELCHANGE` (-749 / 0xFFFFFD13) and TreeView's
         // `TVN_SELCHANGED` (-402 / 0xFFFFFE6E) are routed here.
-        x if x == 0x004E => {
+        0x004E => {
             crate::widgets::handle_notify(lparam);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -1046,7 +1039,7 @@ unsafe extern "system" fn wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        x if x == 0x0133 /* WM_CTLCOLOREDIT */ => {
+        0x0133 /* WM_CTLCOLOREDIT */ => {
             let hdc = HDC(wparam.0 as *mut _);
             let child_hwnd = HWND(lparam.0 as *mut _);
             if let Some(brush) = crate::widgets::textfield::handle_ctlcoloredit(hdc, child_hwnd) {
@@ -1065,8 +1058,8 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(parent_hwnd) = GetParent(walk) {
                     if parent_hwnd.0.is_null() { break; }
                     let parent_handle = crate::widgets::find_handle_by_hwnd(parent_hwnd);
-                    if parent_handle > 0 {
-                        if let (Some(color), Some(brush)) = (
+                    if parent_handle > 0
+                        && let (Some(color), Some(brush)) = (
                             crate::widgets::get_bg_color(parent_handle),
                             crate::widgets::get_bg_brush(parent_handle),
                         ) {
@@ -1074,7 +1067,6 @@ unsafe extern "system" fn wnd_proc(
                             SetBkMode(hdc, TRANSPARENT);
                             return LRESULT(brush.0 as isize);
                         }
-                    }
                     walk = parent_hwnd;
                 } else {
                     break;
@@ -1121,15 +1113,14 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_ERASEBKGND => {
             // Paint the root widget's background if set
-            if let Some(root) = get_root_widget(1) {
-                if let Some(brush) = crate::widgets::get_bg_brush(root) {
+            if let Some(root) = get_root_widget(1)
+                && let Some(brush) = crate::widgets::get_bg_brush(root) {
                     let hdc = HDC(wparam.0 as *mut _);
                     let mut rect = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rect);
                     FillRect(hdc, &rect, brush);
                     return LRESULT(1);
                 }
-            }
             crate::theme::erase_background(hwnd, HDC(wparam.0 as *mut _))
         }
         WM_DESTROY => {
@@ -1152,65 +1143,6 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
-
-#[cfg(test)]
-mod dpi_tests {
-    use super::{
-        dpi_scale_from_dpi, frame_loop_sleep_duration, maintenance_service_due,
-        runtime_wait_timeout_ms, scale_logical_px_by,
-    };
-    use std::time::Duration;
-
-    #[test]
-    fn converts_logical_window_sizes_at_common_scales() {
-        assert_eq!(dpi_scale_from_dpi(96), 1.0);
-        assert_eq!(dpi_scale_from_dpi(144), 1.5);
-        assert_eq!(dpi_scale_from_dpi(192), 2.0);
-        assert_eq!(scale_logical_px_by(800.0, 1.5), 1200);
-        assert_eq!(scale_logical_px_by(600.0, 1.5), 900);
-        assert_eq!(scale_logical_px_by(100.9, 1.5), 151);
-    }
-
-    #[test]
-    fn invalid_or_sub_96_dpi_values_do_not_shrink_ui() {
-        assert_eq!(dpi_scale_from_dpi(0), 1.0);
-        assert_eq!(dpi_scale_from_dpi(72), 1.0);
-        assert_eq!(scale_logical_px_by(100.0, 0.0), 100);
-    }
-
-    #[test]
-    fn message_pump_wait_tracks_runtime_deadlines_and_keeps_maintenance_cap() {
-        assert_eq!(runtime_wait_timeout_ms(-1.0), 50);
-        assert_eq!(runtime_wait_timeout_ms(f64::NAN), 50);
-        assert_eq!(runtime_wait_timeout_ms(0.0), 0);
-        assert_eq!(runtime_wait_timeout_ms(0.1), 1);
-        assert_eq!(runtime_wait_timeout_ms(16.1), 17);
-        assert_eq!(runtime_wait_timeout_ms(500.0), 50);
-    }
-
-    #[test]
-    fn continuous_input_cannot_starve_the_maintenance_heartbeat() {
-        assert!(!maintenance_service_due(Duration::from_millis(49)));
-        assert!(maintenance_service_due(Duration::from_millis(50)));
-        assert!(maintenance_service_due(Duration::from_millis(500)));
-    }
-
-    #[test]
-    fn frame_loop_keeps_a_floor_when_dwm_flush_returns_quickly() {
-        assert_eq!(
-            frame_loop_sleep_duration(true, Duration::from_millis(1)),
-            Some(Duration::from_millis(15))
-        );
-        assert_eq!(
-            frame_loop_sleep_duration(true, Duration::from_millis(16)),
-            None
-        );
-        assert_eq!(
-            frame_loop_sleep_duration(false, Duration::from_millis(1)),
-            Some(Duration::from_millis(16))
-        );
     }
 }
 
@@ -1273,4 +1205,63 @@ pub fn register_global_hotkey(key_ptr: *const u8, modifiers: f64, callback: f64)
 pub fn get_app_icon(_path_ptr: *const u8) -> i64 {
     // TODO: Full implementation with SHGetFileInfo + HICON -> bitmap conversion
     0
+}
+
+#[cfg(test)]
+mod dpi_tests {
+    use super::{
+        dpi_scale_from_dpi, frame_loop_sleep_duration, maintenance_service_due,
+        runtime_wait_timeout_ms, scale_logical_px_by,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn converts_logical_window_sizes_at_common_scales() {
+        assert_eq!(dpi_scale_from_dpi(96), 1.0);
+        assert_eq!(dpi_scale_from_dpi(144), 1.5);
+        assert_eq!(dpi_scale_from_dpi(192), 2.0);
+        assert_eq!(scale_logical_px_by(800.0, 1.5), 1200);
+        assert_eq!(scale_logical_px_by(600.0, 1.5), 900);
+        assert_eq!(scale_logical_px_by(100.9, 1.5), 151);
+    }
+
+    #[test]
+    fn invalid_or_sub_96_dpi_values_do_not_shrink_ui() {
+        assert_eq!(dpi_scale_from_dpi(0), 1.0);
+        assert_eq!(dpi_scale_from_dpi(72), 1.0);
+        assert_eq!(scale_logical_px_by(100.0, 0.0), 100);
+    }
+
+    #[test]
+    fn message_pump_wait_tracks_runtime_deadlines_and_keeps_maintenance_cap() {
+        assert_eq!(runtime_wait_timeout_ms(-1.0), 50);
+        assert_eq!(runtime_wait_timeout_ms(f64::NAN), 50);
+        assert_eq!(runtime_wait_timeout_ms(0.0), 0);
+        assert_eq!(runtime_wait_timeout_ms(0.1), 1);
+        assert_eq!(runtime_wait_timeout_ms(16.1), 17);
+        assert_eq!(runtime_wait_timeout_ms(500.0), 50);
+    }
+
+    #[test]
+    fn continuous_input_cannot_starve_the_maintenance_heartbeat() {
+        assert!(!maintenance_service_due(Duration::from_millis(49)));
+        assert!(maintenance_service_due(Duration::from_millis(50)));
+        assert!(maintenance_service_due(Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn frame_loop_keeps_a_floor_when_dwm_flush_returns_quickly() {
+        assert_eq!(
+            frame_loop_sleep_duration(true, Duration::from_millis(1)),
+            Some(Duration::from_millis(15))
+        );
+        assert_eq!(
+            frame_loop_sleep_duration(true, Duration::from_millis(16)),
+            None
+        );
+        assert_eq!(
+            frame_loop_sleep_duration(false, Duration::from_millis(1)),
+            Some(Duration::from_millis(16))
+        );
+    }
 }

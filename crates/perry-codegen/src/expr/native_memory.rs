@@ -1,16 +1,19 @@
+use crate::expr::record_value::AccessRecord;
+use crate::native_value::rep::BufferViewShape;
 use anyhow::Result;
-use perry_hir::types::Type as HirType;
 use perry_hir::Expr;
+use perry_hir::types::Type as HirType;
 
 use crate::native_value::{
     AliasState, BoundsProof, BoundsState, BufferAccessMode, BufferElem, BufferIndexUnit,
     BufferViewSlot, ExpectedNativeRep, LoweredValue, MaterializationReason,
 };
-use crate::types::{DOUBLE, I1, I32, I64, I8, PTR};
+use crate::types::{DOUBLE, I1, I8, I32, I64, PTR};
 
 use super::{
-    attach_buffer_view_facts, buffer_access_materialization_reason, buffer_view_lowered_value,
-    effective_alias_state_for_access, lower_expr_native, unbox_to_i64, FnCtx,
+    FnCtx, attach_buffer_view_facts, buffer_access_materialization_reason,
+    buffer_view_lowered_value, effective_alias_state_for_access, lower_expr_native,
+    unbox_cell_or_zero,
 };
 
 #[derive(Clone)]
@@ -136,7 +139,7 @@ fn lower_fill_u32_fallback(ctx: &mut FnCtx<'_>, view: &Expr, value: &Expr) -> Re
         crate::lower_call::lower_operand_list_rooted(ctx, &rooted_operands)?;
     let view_value = rooted_values[0].clone();
     let value = rooted_values[1].clone();
-    let handle = unbox_to_i64(ctx.block(), &view_value);
+    let handle = unbox_cell_or_zero(ctx.block(), &view_value);
     ctx.block().call_void(
         "js_native_memory_fill_u32",
         &[(I64, &handle), (DOUBLE, &value)],
@@ -158,8 +161,8 @@ fn lower_copy_fallback(ctx: &mut FnCtx<'_>, dst: &Expr, src: &Expr) -> Result<St
         crate::lower_call::lower_operand_list_rooted(ctx, &rooted_operands)?;
     let dst_value = rooted_values[0].clone();
     let src_value = rooted_values[1].clone();
-    let dst_handle = unbox_to_i64(ctx.block(), &dst_value);
-    let src_handle = unbox_to_i64(ctx.block(), &src_value);
+    let dst_handle = unbox_cell_or_zero(ctx.block(), &dst_value);
+    let src_handle = unbox_cell_or_zero(ctx.block(), &src_value);
     ctx.block().call_void(
         "js_native_memory_copy",
         &[(I64, &dst_handle), (I64, &src_handle)],
@@ -288,26 +291,30 @@ fn record_bulk_view(
     let lowered = buffer_view_lowered_value(
         data_ptr,
         len_i32,
-        view.elem.clone(),
-        view.element_width_bytes,
-        view.index_unit,
-        view.view_byte_offset,
-        view.length_offset_from_data,
-        bounds.clone(),
-        alias.clone(),
+        BufferViewShape {
+            elem: view.elem.clone(),
+            element_width_bytes: view.element_width_bytes,
+            index_unit: view.index_unit,
+            view_byte_offset: view.view_byte_offset,
+            length_offset_from_data: view.length_offset_from_data,
+            bounds: bounds.clone(),
+            alias: alias.clone(),
+        },
     );
     ctx.record_lowered_value_with_access_mode(
         expr_kind,
         Some(local_id),
         consumer,
         &lowered,
-        Some(bounds),
-        Some(alias),
-        Some(BufferAccessMode::CheckedNative),
-        None,
-        false,
-        false,
-        Vec::new(),
+        AccessRecord {
+            bounds_state: Some(bounds),
+            alias_state: Some(alias),
+            access_mode: Some(BufferAccessMode::CheckedNative),
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: Vec::new(),
+        },
     );
     attach_buffer_view_facts(ctx, view);
 }
@@ -324,13 +331,15 @@ fn record_runtime_fallback(
         None,
         consumer,
         &lowered,
-        Some(BoundsState::Unknown),
-        Some(AliasState::Unknown),
-        Some(BufferAccessMode::DynamicFallback),
-        Some(reason),
-        false,
-        false,
-        Vec::new(),
+        AccessRecord {
+            bounds_state: Some(BoundsState::Unknown),
+            alias_state: Some(AliasState::Unknown),
+            access_mode: Some(BufferAccessMode::DynamicFallback),
+            materialization_reason: Some(reason),
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: Vec::new(),
+        },
     );
 }
 

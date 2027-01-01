@@ -108,6 +108,8 @@ fn test_ir(nth: u32) -> String {
 const CLEAN: TempFilePolicy = TempFilePolicy {
     keep: false,
     debug_symbols: false,
+    for_speed: false,
+    sanitizer: None,
 };
 
 fn compile_ll_to_object_in(
@@ -115,14 +117,14 @@ fn compile_ll_to_object_in(
     ll_text: &str,
     target_triple: Option<&str>,
     policy: TempFilePolicy,
-    native_roots: bool,
+    scan_roots: bool,
 ) -> Result<Vec<u8>> {
     compile_ll_to_object_in_with_retention(
         tmp_dir,
         ll_text,
         target_triple,
         policy,
-        native_roots,
+        scan_roots,
         &FailureRetention::new(),
     )
 }
@@ -294,6 +296,8 @@ fn keep_ir_bypasses_the_failure_cap() {
     let policy = TempFilePolicy {
         keep: true,
         debug_symbols: false,
+        for_speed: false,
+        sanitizer: None,
     };
     for ir in ["not LLVM IR: first\n", "not LLVM IR: second\n"] {
         let error =
@@ -433,6 +437,8 @@ fn keep_ir_retains_the_whole_scratch_dir() {
     let policy = TempFilePolicy {
         keep: true,
         debug_symbols: false,
+        for_speed: false,
+        sanitizer: None,
     };
     compile_ll_to_object_in(&root, &test_ir(7), None, policy, false).expect("compile failed");
 
@@ -449,8 +455,8 @@ fn keep_ir_retains_the_whole_scratch_dir() {
 }
 
 #[test]
-fn keep_ir_retains_the_whole_scratch_dir_under_native_roots() {
-    // The `native_roots: false` case above exercises the byte-returning arm.
+fn keep_ir_retains_the_whole_scratch_dir_under_scan_roots() {
+    // The `scan_roots: false` case above exercises the byte-returning arm.
     // Under statepoints the plan asks for `-S`, so a DIFFERENT arm handles the
     // compile: it writes assembly, assembles to `plan.obj_path`, and keeps the
     // scratch dir. That arm is the ordinary path on every statepoint target,
@@ -462,6 +468,8 @@ fn keep_ir_retains_the_whole_scratch_dir_under_native_roots() {
     let policy = TempFilePolicy {
         keep: true,
         debug_symbols: false,
+        for_speed: false,
+        sanitizer: None,
     };
     if compile_ll_to_object_in(&root, &test_ir(11), None, policy, true).is_err() {
         // A host whose assembler cannot serve the compact-map rewrite is not a
@@ -485,7 +493,7 @@ fn keep_ir_retains_the_whole_scratch_dir_under_native_roots() {
 #[test]
 fn debug_symbols_do_not_change_the_temp_file_lifetime() {
     // #7144 question (b), answered by measurement rather than by inheriting the
-    // premise. `PERRY_DEBUG_SYMBOLS` was believed to make the `.ll` part of the
+    // premise. `--debug-symbols` was believed to make the `.ll` part of the
     // shipped object — "`-g` pulls the absolute `.ll` path plus `DW_AT_comp_dir`
     // into DWARF" — which would have required keeping the file at a stable path
     // for as long as the object lived. It does not: see
@@ -498,6 +506,8 @@ fn debug_symbols_do_not_change_the_temp_file_lifetime() {
     let policy = TempFilePolicy {
         keep: false,
         debug_symbols: true,
+        for_speed: false,
+        sanitizer: None,
     };
     for nth in 0..2 {
         compile_ll_to_object_in(&root, &test_ir(9 + nth), None, policy, false)
@@ -572,7 +582,7 @@ fn the_ll_directory_is_not_recorded_in_the_object_but_the_basename_is() {
 
 #[test]
 fn debug_symbols_do_not_change_what_the_object_records() {
-    // The measurement that retired the `PERRY_DEBUG_SYMBOLS` exemption. Perry's
+    // The measurement that retired the `--debug-symbols` exemption. Perry's
     // codegen emits no `DICompileUnit`/`DIFile`/`!dbg` metadata, and `clang -g`
     // on a `.ll` lowers debug info that is *in* the IR rather than synthesising
     // a compile unit for the input file — so `-g` adds no DWARF, and in
@@ -726,5 +736,61 @@ fn owned_inprocess_ir_retains_original_source_only_on_first_failure() {
         input,
         "freeing owned text must preserve the exact diagnostic source"
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A debug build's statepoint unit comes back as an object, not as assembly,
+/// although the plan names an assembly file. Its own process: the level is
+/// read from the environment.
+#[cfg(feature = "llvm-inprocess")]
+#[test]
+fn a_debug_unit_from_ir_text_is_not_read_as_assembly() {
+    const CHILD: &str = "PERRY_TEST_DEBUG_UNIT_CHILD";
+    const IR: &str = r#"
+declare void @use(ptr addrspace(1))
+define ptr addrspace(1) @keeps(ptr addrspace(1) %a) gc "statepoint-example" {
+entry:
+  call void @use(ptr addrspace(1) %a)
+  ret ptr addrspace(1) %a
+}
+"#;
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "a_debug_unit_from_ir_text_is_not_read_as_assembly",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("PERRY_LL_OPT_LEVEL", "0")
+            .env_remove("PERRY_DEBUG_ASM_MAP")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("perry_debug_unit_{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let bytes = compile_ll_inprocess_in(
+            &root,
+            std::borrow::Cow::Borrowed(IR),
+            Some(target),
+            CLEAN,
+            true,
+            &FailureRetention::new(),
+        )
+        .unwrap_or_else(|e| panic!("{target}: {e:#}"));
+        assert!(bytes.starts_with(b"\x7fELF"), "{target}");
+        assert_eq!(
+            entries(&root),
+            Vec::<String>::new(),
+            "{target}: scratch files"
+        );
+    }
     fs::remove_dir_all(root).unwrap();
 }

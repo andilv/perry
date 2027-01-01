@@ -1,8 +1,8 @@
 //! Native Android wheel picker backed by `android.widget.NumberPicker`.
 
 use crate::{callback, jni_bridge};
-use jni::objects::JObject;
 use jni::JValue;
+use jni::objects::JObject;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
@@ -81,7 +81,7 @@ fn refresh_items(handle: i64, items: &[String]) {
             .find_class(jni::jni_str!("java/lang/String"))
             .expect("String class");
         let values = env
-            .new_object_array(items.len() as i32, &string_class, &JObject::null())
+            .new_object_array(items.len() as i32, &string_class, JObject::null())
             .expect("Failed to create NumberPicker values");
         for (index, item) in items.iter().enumerate() {
             let value = env.new_string(item).expect("Failed to create picker value");

@@ -3,7 +3,7 @@
 use perry_hir::types::Type;
 use perry_hir::{Expr, Function, Module, Stmt};
 
-use super::{group_scope_boxes, ScopeMap};
+use super::{ScopeMap, group_scope_boxes};
 
 fn let_num(id: u32, v: f64) -> Stmt {
     Stmt::Let {
@@ -196,6 +196,29 @@ fn the_map_follows_the_group_statements() {
     assert_eq!(map.members(10), &[10, 12]);
 }
 
+/// A closure's capture map answers for every binding of a captured group,
+/// named by its body or not, and for nothing else of the scope.
+#[test]
+fn a_capture_map_answers_for_every_member_of_a_captured_group() {
+    let mut module = module_with(wide_body(3));
+    group_scope_boxes(&mut module);
+    let boxed = crate::codegen::boxed_locals::collect_module_boxed_vars(&module);
+    let map = ScopeMap::build(&module, &boxed, &Default::default());
+    let layout = map.collapse_captures(vec![5, 12, 7]);
+    assert_eq!(layout, vec![5, 10, 7]);
+    let captures = super::captures::CaptureMap::new(&layout, &map);
+    for (id, index) in [(5, 0), (10, 1), (11, 1), (12, 1), (7, 2)] {
+        assert_eq!(captures.get(&id), Some(&index), "binding {id}");
+    }
+    assert!(!captures.contains_key(&9) && !captures.contains_key(&13));
+    let ids: std::collections::BTreeSet<u32> = captures.binding_ids().collect();
+    assert_eq!(ids, [5, 7, 10, 11, 12].into());
+    // The group is not captured: none of its members is.
+    let captures = super::captures::CaptureMap::new(&[5], &map);
+    assert!(captures.get(&10).is_none() && captures.get(&11).is_none());
+    assert!(super::captures::CaptureMap::default().is_empty());
+}
+
 /// R-INT-CELL: the int word cannot hold the `undefined` a parameter's default
 /// is tested against, so a defaulted parameter keeps its NaN-boxed slot.
 #[test]
@@ -208,6 +231,7 @@ fn a_defaulted_parameter_is_no_int_cell() {
         default,
         decorators: Vec::new(),
         is_rest: false,
+        optional: false,
         arguments_object: None,
     };
     let mut module = module_with(vec![
@@ -320,11 +344,10 @@ fn compile_ir(module: &Module) -> String {
         .expect("LLVM IR is UTF-8")
 }
 
-/// Root slots under either lowering: native `alloca ptr addrspace(1)` or a
+/// Root slots under either lowering: native `alloca i64` or a
 /// shadow-slot bind.
 fn root_slots(fn_ir: &str) -> usize {
-    fn_ir.matches("alloca ptr addrspace(1)").count()
-        + fn_ir.matches("@js_shadow_slot_bind(").count()
+    fn_ir.matches("alloca i64").count() + fn_ir.matches("@js_shadow_slot_bind(").count()
 }
 
 /// The owner's cost model: a frame with N captured-and-mutated bindings pays
@@ -477,13 +500,13 @@ pub(super) fn pointer_scope_store_ir() -> String {
                 *ty = Type::Any;
                 *init = Some(Expr::String("before".into()));
             }
-            if *id == 9 {
-                if let Some(Expr::Closure { body, .. }) = init {
-                    *body = vec![
-                        Stmt::Expr(Expr::LocalSet(10, Box::new(Expr::LocalGet(11)))),
-                        Stmt::Return(Some(Expr::LocalGet(10)), 0),
-                    ];
-                }
+            if *id == 9
+                && let Some(Expr::Closure { body, .. }) = init
+            {
+                *body = vec![
+                    Stmt::Expr(Expr::LocalSet(10, Box::new(Expr::LocalGet(11)))),
+                    Stmt::Return(Some(Expr::LocalGet(10)), 0),
+                ];
             }
         }
     }
@@ -607,5 +630,59 @@ fn a_group_root_outlives_the_last_reference_to_any_member() {
         (rep_before, rep_after),
         "a write through a later member must keep the root live exactly as one through the \
          representative does"
+    );
+}
+
+/// R-INT-CELL: two frames create one closure whose emitted body names the
+/// first frame's binding. The slot is read and written under both ids, so
+/// both are int cells or neither is.
+#[test]
+fn a_binding_shared_through_one_closure_body_is_an_int_cell_under_every_id() {
+    let frame = |id: u32| {
+        vec![
+            let_num(id, 0.0),
+            let_num(id + 1, 0.0),
+            Stmt::Return(Some(mutating_closure(100, &[id, id + 1])), 0),
+        ]
+    };
+    let mut module = module_with(frame(10));
+    module.functions.push(function(2, frame(20)));
+    group_scope_boxes(&mut module);
+    assert_eq!(
+        perry_hir::shared_capture_bindings(&module),
+        vec![(20, 10), (21, 11)]
+    );
+    let boxed = crate::codegen::boxed_locals::collect_module_boxed_vars(&module);
+    let map = ScopeMap::build(&module, &boxed, &Default::default());
+    let none = Default::default();
+    let admitted = |ids: &[u32]| {
+        let mut facts = crate::codegen::ElisionFacts::default();
+        facts.int32_inputs.extend(ids.iter().copied());
+        let cells = super::int_cell::admit(&module, &map, &facts, &none, &none, &none, &|_| false);
+        let mut ids: Vec<u32> = cells.into_keys().collect();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(admitted(&[10, 11, 20, 21]), vec![10, 11, 20, 21]);
+    assert_eq!(
+        admitted(&[11, 20, 21]),
+        vec![11, 21],
+        "the body's id is none"
+    );
+    assert_eq!(
+        admitted(&[10, 11, 20]),
+        vec![10, 20],
+        "a frame's id is none"
+    );
+}
+
+/// `root_slots` reads the scan spelling of a home and nothing else.
+#[test]
+fn root_slots_counts_homes_and_shadow_binds_only_scope_env() {
+    let ir = "  %a = alloca double\n  %b = alloca i64\n  %c = alloca i32\n  %d = alloca ptr\n  call void @js_shadow_slot_bind(i32 0, ptr %b)\n";
+    assert_eq!(root_slots(ir), 2);
+    assert_eq!(
+        root_slots("  %a = alloca double\n  %c = alloca [6 x i64]\n"),
+        0
     );
 }

@@ -25,7 +25,7 @@ use anyhow::Result;
 use perry_hir::{BinaryOp, Expr, Stmt, UnaryOp};
 
 use super::wpfacts_access::{self, Access};
-use super::{lower_expr, FnCtx};
+use super::{FnCtx, lower_expr};
 use crate::types::DOUBLE;
 
 const K_NUM: u16 = 1;
@@ -51,6 +51,10 @@ pub(crate) enum Operand {
     /// (`facts_canonical::Num::NumberOrUndefined`), or a plain local whose
     /// facts node holds only those two (`local_operand`).
     NumOrUndef,
+    /// R-ADD-NUMBER: a local or an element read carried as an integer and a
+    /// miss bit (`int_or_miss::number_operand`): a Number or `undefined`.
+    /// Its ToNumber is the integer's double, NaN where the bit is set.
+    Pair,
     /// A local whose ToNumber its binding computed once
     /// (`number_shadow`). Its value may still be `undefined`; only its
     /// converted operand is a Number.
@@ -63,7 +67,7 @@ pub(crate) enum Operand {
 /// the read yields, so the read itself is lowered as before; only the
 /// conversion of its value is decided here.
 fn element_operand(ctx: &FnCtx<'_>, e: &Expr) -> Option<Operand> {
-    use crate::expr::facts_canonical::{of, Num};
+    use crate::expr::facts_canonical::{Num, of};
     if !matches!(e, Expr::IndexGet { .. } | Expr::RegionOut { .. }) {
         return None;
     }
@@ -92,15 +96,7 @@ fn local_operand(ctx: &FnCtx<'_>, e: &Expr) -> Option<Operand> {
     let Expr::LocalGet(id) = e else {
         return None;
     };
-    if ctx.wpfacts_off
-        || !crate::codegen::facts_number_locals::undef_locals_enabled()
-        || !ctx.wpfacts.undef_number_inputs.contains(id)
-        || !ctx.locals.contains_key(id)
-        || ctx.boxed_vars.contains(id)
-        || ctx.closure_captures.contains_key(id)
-        || ctx.module_globals.contains_key(id)
-        || ctx.tdz_boxes.contains(id)
-    {
+    if !undef_local(ctx, *id) {
         return None;
     }
     crate::verify_facts::consumed(
@@ -109,6 +105,19 @@ fn local_operand(ctx: &FnCtx<'_>, e: &Expr) -> Option<Operand> {
     );
     crate::facts_consumed::used();
     Some(Operand::NumOrUndef)
+}
+
+/// [`local_operand`]'s proof of a plain local.
+pub(crate) fn undef_local(ctx: &FnCtx<'_>, id: u32) -> bool {
+    let id = &id;
+    !(ctx.wpfacts_off
+        || !crate::codegen::facts_number_locals::undef_locals_enabled()
+        || !ctx.wpfacts.undef_number_inputs.contains(id)
+        || !ctx.locals.contains_key(id)
+        || ctx.boxed_vars.contains(id)
+        || ctx.closure_captures.contains_key(id)
+        || ctx.module_globals.contains_key(id)
+        || ctx.tdz_boxes.contains(id))
 }
 
 /// `e` is an element read the facts prove a Number or `undefined`: not a
@@ -136,22 +145,30 @@ pub(crate) fn operand(ctx: &FnCtx<'_>, e: &Expr) -> Option<Operand> {
     if super::number_shadow::is_shadowed(ctx, e) {
         return Some(Operand::Shadow);
     }
+    // In a guarded loop copy the entry guard proved the element a Number, and a
+    // hole leaves the copy before the read has a value. The facts alone also
+    // admit `undefined`, whose conversion would test every sum of the loop.
+    if crate::stmt::stable_packed_loop::has_numeric_index_fact(ctx, e) {
+        return Some(Operand::Number);
+    }
     if let Some(k) = element_operand(ctx, e) {
         return Some(k);
+    }
+    if wpfacts_access::known_number(ctx, e) {
+        return Some(Operand::Number);
     }
     if let Expr::PropertyGet {
         object, property, ..
     } = e
+        && let Some(mask) = read_kinds(ctx, object, property)
     {
-        if let Some(mask) = read_kinds(ctx, object, property) {
-            if wpfacts_access::proves_number(ctx, e) {
-                return Some(Operand::Number);
-            }
-            if mask & !K_PRIMS == 0 {
-                return Some(Operand::Prim);
-            }
-            return None;
+        if wpfacts_access::proves_number(ctx, e) {
+            return Some(Operand::Number);
         }
+        if mask & !K_PRIMS == 0 {
+            return Some(Operand::Prim);
+        }
+        return None;
     }
     // A nested `+` is classified by this module alone. Routing it through
     // `expr_produces_canonical_raw_f64` re-enters `add_is_number` and, when
@@ -175,10 +192,10 @@ pub(crate) fn operand(ctx: &FnCtx<'_>, e: &Expr) -> Option<Operand> {
         right,
         ..
     } = e
+        && operand(ctx, left).is_some()
+        && operand(ctx, right).is_some()
     {
-        if operand(ctx, left).is_some() && operand(ctx, right).is_some() {
-            return Some(Operand::Number);
-        }
+        return Some(Operand::Number);
     }
     if crate::type_analysis::expr_produces_canonical_raw_f64(ctx, e) {
         return Some(Operand::Number);
@@ -186,12 +203,14 @@ pub(crate) fn operand(ctx: &FnCtx<'_>, e: &Expr) -> Option<Operand> {
     // R-CONST-OPERAND: a read the facts prove one integer Number lowers to
     // that literal (`facts_const_number::read`, its check-mode witness
     // included), whatever cell or global holds the binding: a Number.
-    if let Expr::LocalGet(id) = e {
-        if crate::expr::literals_vars::facts_const_number::leaf(ctx, *id).is_some() {
-            return Some(Operand::Number);
-        }
+    if let Expr::LocalGet(id) = e
+        && crate::expr::literals_vars::facts_const_number::leaf(ctx, *id).is_some()
+    {
+        return Some(Operand::Number);
     }
     local_operand(ctx, e)
+        .or_else(|| super::int_or_miss::number_operand(ctx, e).then_some(Operand::Pair))
+        .or_else(|| super::int_or_miss::number_claim_sabotaged(e).then_some(Operand::Number))
 }
 
 /// `left + right` is a Number by the facts: both operands are Numbers or
@@ -334,6 +353,10 @@ fn nan_tree_node<'e>(ctx: &FnCtx<'_>, e: &'e Expr) -> Option<(BinaryOp, &'e Expr
     ) {
         return None;
     }
+    // A node lowered as integers is a leaf: a Number, converted once.
+    if super::int_or_miss::number_node(ctx, e) {
+        return None;
+    }
     (operand(ctx, left).is_some() && operand(ctx, right).is_some()).then_some((
         *op,
         left.as_ref(),
@@ -356,6 +379,18 @@ fn has_nan_leaf(ctx: &FnCtx<'_>, e: &Expr) -> bool {
     match nan_tree_node(ctx, e) {
         Some((_, l, r)) => has_nan_leaf(ctx, l) || has_nan_leaf(ctx, r),
         None => nan_leaf(ctx, e),
+    }
+}
+
+/// `e` is, or is a tree over, a value carried as an integer and a miss bit
+/// (R-ADD-NUMBER).
+fn has_pair(ctx: &FnCtx<'_>, e: &Expr) -> bool {
+    if super::int_or_miss::number_node(ctx, e) {
+        return true;
+    }
+    match nan_tree_node(ctx, e) {
+        Some((_, l, r)) => has_pair(ctx, l) || has_pair(ctx, r),
+        None => operand(ctx, e) == Some(Operand::Pair),
     }
 }
 
@@ -386,10 +421,13 @@ fn lower_nan_tree(ctx: &mut FnCtx<'_>, e: &Expr) -> Result<(String, bool)> {
 /// (`arith_to_number`). A shadowed local's conversion is its shadow, which
 /// makes reading the local itself unnecessary.
 pub(crate) fn lower_to_number(ctx: &mut FnCtx<'_>, e: &Expr, k: Operand) -> Result<String> {
-    if k == Operand::Shadow {
-        if let Some(number) = super::number_shadow::load(ctx, e) {
-            return Ok(number);
-        }
+    if k == Operand::Shadow
+        && let Some(number) = super::number_shadow::load(ctx, e)
+    {
+        return Ok(number);
+    }
+    if k == Operand::Pair {
+        return super::int_or_miss::lower_number_operand(ctx, e);
     }
     let raw = lower_expr(ctx, e)?;
     arith_to_number(ctx, e, k, &raw)
@@ -398,12 +436,7 @@ pub(crate) fn lower_to_number(ctx: &mut FnCtx<'_>, e: &Expr, k: Operand) -> Resu
 /// `PERRY_NAN_BRANCH=0` selects the NaN instead of branching to it.
 fn nan_branch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_NAN_BRANCH").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_NAN_BRANCH"))
 }
 
 /// `is_num ? v : nan`, as a branch weighed towards the Number. An
@@ -438,13 +471,26 @@ fn lower_nan_tree_root(
     let (lv, ln) = lower_nan_tree(ctx, left)?;
     let (rv, rn) = lower_nan_tree(ctx, right)?;
     crate::verify_facts::zero_sign::absorb_ops(ctx, left, right, &lv, &rv);
-    let v = ieee(ctx, op, &lv, &rv);
-    if !(ln || rn) {
-        return Ok(v);
+    // One operand may be `undefined`: test that one, not the result. As many
+    // tests, but in `s += a[i]` the test of the result would stand between one
+    // addition and the next.
+    if ln != rn {
+        let (l, r) = if ln {
+            (nan_word_to_number(ctx, &lv), rv)
+        } else {
+            (lv, nan_word_to_number(ctx, &rv))
+        };
+        return Ok(ieee(ctx, op, &l, &r));
     }
-    let is_num = crate::stmt::emit_js_value_is_number(ctx, &v);
+    let v = ieee(ctx, op, &lv, &rv);
+    Ok(if ln { nan_word_to_number(ctx, &v) } else { v })
+}
+
+/// The Number `v`, or the canonical NaN for a NaN word in the tag band.
+fn nan_word_to_number(ctx: &mut FnCtx<'_>, v: &str) -> String {
+    let is_num = crate::stmt::emit_js_value_is_number(ctx, v);
     let nan = crate::nanbox::double_literal(f64::from_bits(0x7FF8_0000_0000_0000));
-    Ok(number_or_nan(ctx, &is_num, &v, &nan))
+    number_or_nan(ctx, &is_num, v, &nan)
 }
 
 /// `ToNumber` of the operand `e` classified `k` (`operand`), whose lowered
@@ -459,7 +505,7 @@ pub(crate) fn arith_to_number(
     k: Operand,
     raw: &str,
 ) -> Result<String> {
-    use crate::expr::facts_canonical::{witness, Num};
+    use crate::expr::facts_canonical::{Num, witness};
     let num_or_undef = match k {
         Operand::Number => {
             if matches!(e, Expr::IndexGet { .. } | Expr::RegionOut { .. })
@@ -469,7 +515,7 @@ pub(crate) fn arith_to_number(
             }
             return Ok(raw.to_string());
         }
-        Operand::NumOrUndef => true,
+        Operand::NumOrUndef | Operand::Pair => true,
         Operand::Shadow => {
             if let Some(number) = super::number_shadow::load(ctx, e) {
                 return Ok(number);
@@ -526,12 +572,23 @@ pub(crate) fn try_lower_add(
     if has_nan_leaf(ctx, left) || has_nan_leaf(ctx, right) {
         return lower_nan_tree_root(ctx, BinaryOp::Add, left, right).map(Some);
     }
-    // Number + Number is the existing numeric path.
-    if lk == Operand::Number && rk == Operand::Number {
+    // Number + Number is the existing numeric path, unless the proof of one
+    // is a pair's: that path does not ask for it and would test the leaves.
+    let pair = has_pair(ctx, left) || has_pair(ctx, right);
+    if lk == Operand::Number && rk == Operand::Number && !pair {
+        return Ok(None);
+    }
+    // A byte reduction LLVM may reassociate keeps its own `fadd`.
+    if pair && super::binary::reduction_add_is_reassociable(ctx, left, right) {
         return Ok(None);
     }
     let l = lower_to_number(ctx, left, lk)?;
     let r = lower_to_number(ctx, right, rk)?;
+    if pair {
+        use crate::expr::facts_canonical::{Num, witness};
+        witness(ctx, &l, Num::Number, "add left operand")?;
+        witness(ctx, &r, Num::Number, "add right operand")?;
+    }
     crate::verify_facts::zero_sign::absorb_ops(ctx, left, right, &l, &r);
     Ok(Some(ctx.block().fadd(&l, &r)))
 }

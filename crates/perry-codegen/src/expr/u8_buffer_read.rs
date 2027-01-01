@@ -6,10 +6,10 @@
 
 use perry_hir::Expr;
 
-use super::byte_cell::{lane_load, lane_store, LaneMem, Owners};
 use super::FnCtx;
-use crate::nanbox::{double_literal, TAG_UNDEFINED};
-use crate::types::{DOUBLE, I1, I32, I64, I8};
+use super::byte_cell::{LaneMem, Owners, lane_load, lane_store};
+use crate::nanbox::{TAG_UNDEFINED, double_literal};
+use crate::types::{DOUBLE, I1, I8, I32, I64};
 
 /// `PERRY_U8_INLINE_READ=0` kill switch (default on).
 pub(crate) fn u8_inline_read_enabled() -> bool {
@@ -125,7 +125,7 @@ fn emit_u8_byte_ptr(ctx: &mut FnCtx<'_>, raw: &str, idx_i32: &str) -> String {
     let blk = ctx.block();
     let data_base = raw;
     let idx_i64 = blk.zext(I32, idx_i32, I64);
-    let addr = blk.add(I64, &data_base, &idx_i64);
+    let addr = blk.add(I64, data_base, &idx_i64);
     blk.inttoptr(I64, &addr)
 }
 
@@ -160,7 +160,7 @@ pub(crate) fn emit_u8_cached_get_i32(
         &slow_label,
     );
     let hit = "true";
-    ctx.block().cond_br(&hit, &chk_label, &slow_label);
+    ctx.block().cond_br(hit, &chk_label, &slow_label);
 
     ctx.current_block = chk_idx;
     let in_bounds = ctx.block().icmp_ult(I32, idx_i32, &access.len);
@@ -245,6 +245,9 @@ pub(crate) fn emit_u8_cached_get_value(
     idx_i32: &str,
     slow_fn: &str,
 ) -> String {
+    if crate::verify_facts::in_cold_body() {
+        return emit_boxed_element_read_miss(ctx, obj_box, idx_i32);
+    }
     let chk_idx = ctx.new_block("u8c.getv.chk");
     let load_idx = ctx.new_block("u8c.getv.load");
     let slow_idx = ctx.new_cold_block("u8c.getv.slow");
@@ -256,7 +259,7 @@ pub(crate) fn emit_u8_cached_get_value(
     let access = emit_u8_header_admission(ctx, obj_box, &slow_label);
     let raw = &access.raw;
     let hit = "true";
-    ctx.block().cond_br(&hit, &chk_label, &slow_label);
+    ctx.block().cond_br(hit, &chk_label, &slow_label);
 
     ctx.current_block = chk_idx;
     let in_bounds = ctx.block().icmp_ult(I32, idx_i32, &access.len);
@@ -279,7 +282,7 @@ pub(crate) fn emit_u8_cached_get_value(
     let (view_val, view_end) = emit_u8_view_get_value(
         ctx,
         obj_box,
-        &raw,
+        raw,
         idx_i32,
         &fallback_label,
         &merge_label,
@@ -288,7 +291,7 @@ pub(crate) fn emit_u8_cached_get_value(
     ctx.current_block = fallback_idx;
     let slow_val = if super::ta_element_read::byte_receiver_is_proven(ctx, object) {
         ctx.block()
-            .call(DOUBLE, slow_fn, &[(I64, &raw), (I32, idx_i32)])
+            .call(DOUBLE, slow_fn, &[(I64, raw), (I32, idx_i32)])
     } else {
         emit_boxed_element_read_miss(ctx, obj_box, idx_i32)
     };
@@ -319,6 +322,9 @@ pub(crate) fn emit_u8_cached_dyn_set(
     val_double: &str,
     slow: impl FnOnce(&mut FnCtx<'_>) -> String,
 ) -> String {
+    if crate::verify_facts::in_cold_body() {
+        return slow(ctx);
+    }
     let chk_idx = ctx.new_block("u8d.set.chk");
     let store_idx = ctx.new_block("u8d.set.store");
     let slow_idx = ctx.new_cold_block("u8d.set.slow");
@@ -347,7 +353,7 @@ pub(crate) fn emit_u8_cached_dyn_set(
         let val_is_number = crate::codegen::emit_plain_number_bits_test(blk, &val_bits);
         let val_lt = blk.fcmp("olt", val_double, "2147483648.0");
         let val_gt = blk.fcmp("ogt", val_double, "-2147483648.0");
-        let g = blk.and(I1, &hit, &idx_ge0);
+        let g = blk.and(I1, hit, &idx_ge0);
         let g = blk.and(I1, &g, &idx_lt);
         let g = blk.and(I1, &g, &val_is_number);
         let g = blk.and(I1, &g, &val_lt);
@@ -407,6 +413,32 @@ pub(crate) enum ByteSetMiss<'a> {
     },
 }
 
+fn emit_byte_set_miss(
+    ctx: &mut FnCtx<'_>,
+    obj_box: &str,
+    idx_i32: &str,
+    val_i32: &str,
+    miss: ByteSetMiss<'_>,
+) {
+    match miss {
+        ByteSetMiss::Helper(slow_fn) => {
+            let blk = ctx.block();
+            let raw = super::unbox_cell_or_zero(blk, obj_box);
+            blk.call_void(slow_fn, &[(I64, &raw), (I32, idx_i32), (I32, val_i32)]);
+        }
+        ByteSetMiss::Dynamic {
+            idx_d,
+            val_d,
+            strict,
+        } => {
+            // The value is a Number: nothing to re-read.
+            super::index_set_typed_array::emit_dyn_index_set_full(
+                ctx, obj_box, idx_d, val_d, strict,
+            );
+        }
+    }
+}
+
 /// Guarded inline byte WRITE in the runtime helper's i32 ABI: `val_i32` is
 /// already ToInt32'd by the caller, and the store keeps its low byte exactly
 /// as `js_buffer_set` does (`value & 0xFF`). Misses run `miss`.
@@ -418,6 +450,9 @@ pub(crate) fn emit_u8_cached_set_i32(
     val_i32: &str,
     miss: ByteSetMiss<'_>,
 ) {
+    if crate::verify_facts::in_cold_body() {
+        return emit_byte_set_miss(ctx, obj_box, idx_i32, val_i32, miss);
+    }
     let chk_idx = ctx.new_block("u8c.set.chk");
     let store_idx = ctx.new_block("u8c.set.store");
     let slow_idx = ctx.new_cold_block("u8c.set.slow");
@@ -438,7 +473,7 @@ pub(crate) fn emit_u8_cached_set_i32(
         &slow_label,
     );
     let hit = "true";
-    ctx.block().cond_br(&hit, &chk_label, &slow_label);
+    ctx.block().cond_br(hit, &chk_label, &slow_label);
 
     ctx.current_block = chk_idx;
     let in_bounds = ctx.block().icmp_ult(I32, idx_i32, &access.len);
@@ -454,23 +489,7 @@ pub(crate) fn emit_u8_cached_set_i32(
     }
 
     ctx.current_block = slow_idx;
-    match miss {
-        ByteSetMiss::Helper(slow_fn) => {
-            let blk = ctx.block();
-            let raw = super::unbox_to_i64(blk, obj_box);
-            blk.call_void(slow_fn, &[(I64, &raw), (I32, idx_i32), (I32, val_i32)]);
-        }
-        ByteSetMiss::Dynamic {
-            idx_d,
-            val_d,
-            strict,
-        } => {
-            // The value is a Number: nothing to re-read.
-            super::index_set_typed_array::emit_dyn_index_set_full(
-                ctx, obj_box, idx_d, val_d, strict,
-            );
-        }
-    }
+    emit_byte_set_miss(ctx, obj_box, idx_i32, val_i32, miss);
     ctx.block().br(&merge_label);
     ctx.current_block = merge_idx;
 }
@@ -696,14 +715,14 @@ mod byte_loop_proof_tests {
             object: Box::new(Expr::LocalGet(1)),
             index: Box::new(Expr::Integer(0)),
         });
-        assert!(!byte_view_param_is_used(&[read.clone()], 1));
+        assert!(!byte_view_param_is_used(std::slice::from_ref(&read), 1));
         let loop_read = Stmt::For {
             init: None,
             condition: None,
             update: None,
             body: vec![read.clone()],
         };
-        assert!(byte_view_param_is_used(&[loop_read.clone()], 1));
+        assert!(byte_view_param_is_used(std::slice::from_ref(&loop_read), 1));
         assert!(!byte_view_param_is_used(&[loop_read], 2));
         let init_only = Stmt::For {
             init: Some(Box::new(read)),
@@ -718,7 +737,10 @@ mod byte_loop_proof_tests {
             array: Box::new(Expr::LocalGet(1)),
             index: Box::new(Expr::Integer(0)),
         });
-        assert!(!byte_view_param_is_used(&[native_read.clone()], 1));
+        assert!(!byte_view_param_is_used(
+            std::slice::from_ref(&native_read),
+            1
+        ));
         assert!(byte_view_param_is_used(
             &[Stmt::For {
                 init: None,

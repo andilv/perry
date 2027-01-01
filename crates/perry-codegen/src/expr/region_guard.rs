@@ -1,5 +1,5 @@
 //! The region guard's shared pieces (#10884): the per-region state word and
-//! its bounded attempt counter, the kill switch, and the census.
+//! its bounded attempt counter, and the census.
 //!
 //! A region is a single-entry run of accesses over which one receiver's
 //! `(unmasked pointer, ShapeId)` pair is held, entered through ONE shape
@@ -35,16 +35,6 @@ thread_local! {
     static READS_STMT: Cell<u64> = const { Cell::new(0) };
 }
 
-/// `PERRY_REGION_READS=0` — the kill switch both slices honour, so an A/B can
-/// switch the feature off in ONE compiler instead of comparing two builds
-/// (§L7.6.2: two builds of the same program differ by ~1.2% on tsc).
-pub(crate) fn disabled() -> bool {
-    matches!(
-        std::env::var("PERRY_REGION_READS").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
-}
-
 /// One region's state: the learned word and its bounded attempt counter.
 pub(crate) struct Sites {
     pub(crate) word_g: String,
@@ -52,8 +42,7 @@ pub(crate) struct Sites {
 }
 
 pub(crate) fn state_globals(ctx: &mut FnCtx<'_>) -> Sites {
-    let site = ctx.ic_site_counter;
-    ctx.ic_site_counter += 1;
+    let site = ctx.next_site();
     let base = crate::expr::inline_cache_global_name(ctx, site);
     let word_g = format!("@{base}_region");
     let tries_g = format!("@{base}_region_tries");

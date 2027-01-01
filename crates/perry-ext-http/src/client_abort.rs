@@ -10,6 +10,13 @@ unsafe extern "C" {
     fn js_abort_error_value() -> f64;
 }
 
+/// Whether `value` is an `AbortSignal`.
+pub(crate) fn is_signal(value: f64) -> bool {
+    // SAFETY: a live value.
+    JsValue::from_bits(value.to_bits()).is_pointer()
+        && unsafe { !js_abort_signal_resolve_ptr(value).is_null() }
+}
+
 fn abort_event_value() -> f64 {
     f64::from_bits(JsValue::from_string_ptr(alloc_string("abort").as_raw()).bits())
 }
@@ -40,6 +47,9 @@ pub(crate) unsafe fn attach_request_signal(request_handle: Handle, options: f64)
             push_event(PendingHttpEvent::SignalAbort { request_handle });
             return;
         }
+        with_handle_mut::<ClientRequestHandle, _, _>(request_handle, |request| {
+            request.has_signal = true;
+        });
 
         let listener =
             perry_ffi::alloc_closure(perry_ffi::js_function_info!(request_signal_listener, 0), 1);
@@ -92,28 +102,36 @@ pub(crate) unsafe fn cleanup_request_signal(request_handle: Handle) {
 
 pub(crate) unsafe fn handle_request_signal_abort(request_handle: Handle) {
     unsafe {
-        let already_done =
+        let (already_done, socket_due) =
             with_handle_mut::<ClientRequestHandle, _, _>(request_handle, |request| {
                 let was = request.completed;
                 request.completed = true;
-                was
+                (was, request.socket_due)
             })
-            .unwrap_or(true);
+            .unwrap_or((true, false));
         cleanup_request_signal(request_handle);
         if already_done {
             return;
         }
-        client_events::fire_request_error_listeners(request_handle, js_abort_error_value());
-        client_events::fire_request_close_once(request_handle);
-        if let Some((agent_handle, socket)) = get_handle_mut::<ClientRequestHandle>(request_handle)
-            .map(|request| (request.agent_handle, request.socket_handle))
-        {
-            if agent_handle == 0 && socket != 0 {
-                if let Some(socket) = crate::current_request_socket(request_handle) {
-                    perry_ext_net::native_transport::destroy(socket.value());
-                }
+        let error = js_abort_error_value();
+        if socket_due {
+            if let Some(request) = get_handle_mut::<ClientRequestHandle>(request_handle) {
+                request.program_error_bits = error.to_bits();
             }
+            return;
         }
-        finish_agent_request(request_handle, false);
+        if let Some(request) = get_handle_mut::<ClientRequestHandle>(request_handle) {
+            request.program_error_bits = error.to_bits();
+        }
+        if let Some((pooled, socket)) = get_handle_mut::<ClientRequestHandle>(request_handle)
+            .map(|request| (request.agent_active, request.socket_handle))
+            && !pooled
+            && socket != 0
+            && let Some(socket) = crate::current_request_socket(request_handle)
+        {
+            perry_ext_net::native_transport::destroy(socket.value());
+        }
+        agent::connect::discard(request_handle);
+        end_request(request_handle);
     }
 }

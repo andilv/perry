@@ -3,7 +3,7 @@
 //! original content view; only insertion/removal uses the slot.
 
 use objc2::rc::Retained;
-use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{NSLayoutConstraint, NSStackView, NSStackViewGravity, NSView};
 use objc2_foundation::MainThreadMarker;
 use std::cell::RefCell;
@@ -66,10 +66,10 @@ pub(super) fn content(view: Retained<NSView>) -> Retained<NSView> {
 }
 
 pub(super) fn clear_cap(handle: i64) {
-    if let Some(view) = super::get_layout_widget(handle) {
-        if let Some(slot) = view.downcast_ref::<MaxWidthView>() {
-            slot.ivars().cap.setActive(false);
-        }
+    if let Some(view) = super::get_layout_widget(handle)
+        && let Some(slot) = view.downcast_ref::<MaxWidthView>()
+    {
+        slot.ivars().cap.setActive(false);
     }
 }
 

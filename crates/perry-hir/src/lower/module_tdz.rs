@@ -26,9 +26,9 @@
 //!    - a class's members exist from its definition on (reading a class
 //!      before its definition is itself a dead-zone access), so its bodies
 //!      take the class's position.
-//!    Only a body with `p <= d(X)` can observe `X` uninitialized, and only
-//!    its reads of `X` get the check (`crate::tdz_check`). Every other read is
-//!    left exactly as it was.
+//!      Only a body with `p <= d(X)` can observe `X` uninitialized, and only
+//!      its reads of `X` get the check (`crate::tdz_check`). Every other read is
+//!      left exactly as it was.
 //!
 //! The check reads the binding's slot, which a backend seeds with the TDZ
 //! sentinel; nothing else changes for a binding no check names.
@@ -38,11 +38,17 @@
 //! the hoisted `let v = undefined` a function body's `var` has, at the
 //! module's start, so later passes see that value; a `var` read only after
 //! its declarator is left as it was.
+//!
+//! The module's instantiation, not its body, gives a `var` its `undefined`
+//! (16.2.1.7.3.1), and a cycle partner can call a function that stores into
+//! the `var` in between. The hoisted declaration of such a `var` is a `let v;`
+//! without a value: the binding still starts `undefined`, and the body keeps
+//! what was stored (`Hoisted`).
 
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::*;
-use crate::tdz_check::{self, for_each_stmt_part, Part};
+use crate::tdz_check::{self, Part, for_each_stmt_part};
 use crate::types::{FuncId, LocalId};
 use crate::walker::{walk_expr_children, walk_expr_children_mut};
 
@@ -56,21 +62,26 @@ pub(crate) struct ModuleTdzFacts<'a> {
     /// True when an importer of this module can run before its body (the
     /// module takes part in, or may take part in, an import cycle).
     pub exports_may_run_early: bool,
+    /// The `var`s declared inside a top-level block, loop, `try` or `switch`
+    /// that lowering already gave a hoisted `let v = undefined`.
+    pub nested_vars: &'a [LocalId],
 }
 
 pub(crate) fn apply(module: &mut Module, facts: &ModuleTdzFacts<'_>) {
     let mut decl: HashMap<LocalId, (usize, String)> = HashMap::new();
     for (index, stmt) in module.init.iter().enumerate() {
-        if let Stmt::Let { id, name, .. } = stmt {
-            if facts.lexical_ids.contains(id) {
-                decl.entry(*id).or_insert_with(|| (index, name.clone()));
-            }
+        if let Stmt::Let { id, name, .. } = stmt
+            && facts.lexical_ids.contains(id)
+        {
+            decl.entry(*id).or_insert_with(|| (index, name.clone()));
         }
     }
     let reach = function_positions(module, facts);
     let early_vars = early_read_vars(module, facts, &reach);
     apply_lexical(module, facts, decl, &reach);
-    hoist_vars(module, early_vars);
+    let hoisted = Hoisted::of(module, facts);
+    hoisted.release_nested(module, facts.nested_vars);
+    hoist_vars(module, early_vars, &hoisted);
 }
 
 fn apply_lexical(
@@ -83,6 +94,7 @@ fn apply_lexical(
         return;
     }
     let last_decl = decl.values().map(|(index, _)| *index).max().unwrap_or(0);
+    drop_needless_checks(module, facts, |at| Rw::strips(&decl, at), reach);
 
     for (index, stmt) in module.init.iter_mut().enumerate() {
         if index > last_decl {
@@ -97,6 +109,7 @@ fn apply_lexical(
                 direct_throws: true,
                 strip: false,
                 placeholders: false,
+                reach: None,
             },
             0,
         );
@@ -172,12 +185,64 @@ fn apply_lexical(
     // give it the `undefined` initializer it means.
     let checked = tdz_check::checked_ids(module);
     for stmt in &mut module.init {
-        if let Stmt::Let { id, init, .. } = stmt {
-            if init.is_none() && checked.contains(id) && decl.contains_key(id) {
-                *init = Some(Expr::Undefined);
-            }
+        if let Stmt::Let { id, init, .. } = stmt
+            && init.is_none()
+            && checked.contains(id)
+            && decl.contains_key(id)
+        {
+            *init = Some(Expr::Undefined);
         }
     }
+}
+
+/// Removes the checks lowering placed (`LoweringContext::guard_builtin_alias`)
+/// where the binding is always initialized: lowering places them before the
+/// order of the module's statements and functions is known.
+fn drop_needless_checks<'a>(
+    module: &mut Module,
+    facts: &ModuleTdzFacts<'_>,
+    strips: impl Fn(usize) -> Rw<'a>,
+    reach: &HashMap<FuncId, usize>,
+) {
+    for (index, stmt) in module.init.iter_mut().enumerate() {
+        rw_stmt(stmt, &strips(index), 0);
+    }
+    for function in &mut module.functions {
+        let threshold = reach.get(&function.id).copied().unwrap_or(usize::MAX);
+        rw_function(function, &strips(threshold));
+    }
+    for class in &mut module.classes {
+        let threshold = facts.class_positions.get(&class.name).copied().unwrap_or(0);
+        rw_class(class, &strips(threshold), 0);
+    }
+}
+
+/// Removes the checks of classes that the inliner copied to code which runs only
+/// after the class is declared.
+pub fn drop_needless_class_checks(module: &mut Module) {
+    let mut decl: HashMap<LocalId, (usize, String)> = HashMap::new();
+    for (index, stmt) in module.init.iter().enumerate() {
+        if let Stmt::Let { id, name, .. } = stmt
+            && super::class_tdz::class_of_binding(name).is_some()
+        {
+            decl.insert(*id, (index, name.clone()));
+        }
+    }
+    if decl.is_empty() {
+        return;
+    }
+    let facts = ModuleTdzFacts {
+        lexical_ids: &HashSet::new(),
+        class_positions: &super::class_tdz::starts(module),
+        exports_may_run_early: false,
+        nested_vars: &[],
+    };
+    let reach = function_positions(module, &facts);
+    let strips = |at| Rw {
+        reach: Some(&reach),
+        ..Rw::strips(&decl, at)
+    };
+    drop_needless_checks(module, &facts, strips, &reach);
 }
 
 // ─── Module-level `var` ─────────────────────────────────────────────────────
@@ -200,22 +265,26 @@ fn early_read_vars(
             mutable: true,
             ..
         } = stmt
+            && !facts.lexical_ids.contains(id)
         {
-            if !facts.lexical_ids.contains(id) {
-                decl.entry(*id).or_insert_with(|| {
-                    let placeholder = Stmt::Let {
-                        lexical: false,
-                        byte_offset: 0, /*HPOS*/
-                        id: *id,
-                        name: name.clone(),
-                        ty: ty.clone(),
-                        mutable: true,
-                        init: Some(Expr::Undefined),
-                    };
-                    (index, placeholder)
-                });
-            }
+            decl.entry(*id).or_insert_with(|| {
+                let placeholder = Stmt::Let {
+                    lexical: false,
+                    byte_offset: 0, /*HPOS*/
+                    id: *id,
+                    name: name.clone(),
+                    ty: ty.clone(),
+                    mutable: true,
+                    init: Some(Expr::Undefined),
+                };
+                (index, placeholder)
+            });
         }
+    }
+    // A function binding initialized at link time is no `var`: it holds its
+    // function before any statement runs (16.2.1.7.3.1), never `undefined`.
+    for (id, _) in module.link_time_function_bindings() {
+        decl.remove(&id);
     }
     if decl.is_empty() {
         return Vec::new();
@@ -256,9 +325,63 @@ fn early_read_vars(
 /// A function body's `var` gets a hoisted `let v = undefined` before its
 /// declarator; a module-level one a read can reach early gets the same at the
 /// module's start, so every later pass sees the `undefined` it holds.
-fn hoist_vars(module: &mut Module, vars: Vec<(usize, Stmt)>) {
-    for (at, (_, placeholder)) in vars.into_iter().enumerate() {
+fn hoist_vars(module: &mut Module, vars: Vec<(usize, Stmt)>, hoisted: &Hoisted) {
+    for (at, (_, mut placeholder)) in vars.into_iter().enumerate() {
+        hoisted.release(&mut placeholder);
         module.init.insert(at, placeholder);
+    }
+}
+
+/// The bindings that can hold a value before the module's body starts: a
+/// module an importer can run before (an import cycle), and a function or
+/// class body of it that writes the binding. Every such binding is a module
+/// global, whose storage starts `undefined`.
+struct Hoisted {
+    stored_early: HashSet<LocalId>,
+}
+
+impl Hoisted {
+    fn of(module: &Module, facts: &ModuleTdzFacts<'_>) -> Self {
+        let mut accessed = Accessed::default();
+        if facts.exports_may_run_early {
+            for function in &module.functions {
+                accessed.function(function);
+            }
+            for class in &module.classes {
+                accessed.class(class);
+            }
+        }
+        Hoisted {
+            stored_early: accessed.written,
+        }
+    }
+
+    /// Take the value from a hoisted `let v = undefined` whose binding can
+    /// already hold one. The declaration stays: it says that the binding
+    /// can be `undefined`.
+    fn release(&self, placeholder: &mut Stmt) {
+        if let Stmt::Let { id, name, init, .. } = placeholder {
+            // Without a value these two names mean the target's constants.
+            if self.stored_early.contains(id)
+                && !matches!(name.as_str(), "__platform__" | "__plugins__")
+                && matches!(init, Some(Expr::Undefined))
+            {
+                *init = None;
+            }
+        }
+    }
+
+    /// The hoisted declaration is the first one of its binding.
+    fn release_nested(&self, module: &mut Module, nested: &[LocalId]) {
+        for var in nested {
+            let first = module
+                .init
+                .iter_mut()
+                .find(|stmt| matches!(stmt, Stmt::Let { id, .. } if id == var));
+            if let Some(placeholder) = first {
+                self.release(placeholder);
+            }
+        }
     }
 }
 
@@ -267,12 +390,17 @@ fn hoist_vars(module: &mut Module, vars: Vec<(usize, Stmt)>) {
 #[derive(Default)]
 struct Accessed {
     out: Vec<LocalId>,
+    /// The ones an assignment or an update gives a new value.
+    written: HashSet<LocalId>,
 }
 
 impl Accessed {
     fn expr(&mut self, expr: &Expr) {
         if let Some(id) = accessed_binding(expr) {
             self.out.push(id);
+        }
+        if let Expr::LocalSet(id, _) | Expr::Update { id, .. } = expr {
+            self.written.insert(*id);
         }
         if let Expr::Closure { params, body, .. } = expr {
             for param in params {
@@ -338,8 +466,10 @@ impl Accessed {
 
 // ─── Reach positions ────────────────────────────────────────────────────────
 
-/// The reach position of every function that can run at all. A function
-/// without an entry is never referred to, exported or global: it never runs.
+/// The reach position of every function and closure that can run at all. A
+/// function without an entry is never referred to, exported or global: it never
+/// runs. The inliner copies closures and their copies share one body in the
+/// executable, so a closure's position is that of its earliest copy.
 pub(super) fn function_positions(
     module: &Module,
     facts: &ModuleTdzFacts<'_>,
@@ -354,7 +484,7 @@ pub(super) fn function_positions(
     let mut reach: HashMap<FuncId, usize> = HashMap::new();
     let mut work: Vec<FuncId> = Vec::new();
     fn lower(id: FuncId, pos: usize, reach: &mut HashMap<FuncId, usize>, work: &mut Vec<FuncId>) {
-        if reach.get(&id).map_or(true, |old| pos < *old) {
+        if reach.get(&id).is_none_or(|old| pos < *old) {
             reach.insert(id, pos);
             work.push(id);
         }
@@ -395,23 +525,31 @@ pub(super) fn function_positions(
             lower(id, pos, &mut reach, &mut work);
         }
     }
-    let bodies: HashMap<FuncId, &Function> = module.functions.iter().map(|f| (f.id, f)).collect();
-    while let Some(id) = work.pop() {
-        let Some(function) = bodies.get(&id) else {
-            continue;
-        };
-        let pos = reach[&id];
+    // What each body refers to; a closure's, over all its copies.
+    let mut bodies: HashMap<FuncId, Vec<FuncId>> = HashMap::new();
+    for function in &module.functions {
         let mut refs = Refs::new(&by_name);
         refs.function(function);
-        for callee in refs.out {
-            lower(callee, pos, &mut reach, &mut work);
+        bodies.entry(function.id).or_default().extend(refs.out);
+    }
+    tdz_check::for_each_module_expr(module, &mut |expr| {
+        if let Expr::Closure { func_id, body, .. } = expr {
+            let mut refs = Refs::new(&by_name);
+            refs.stmts(body);
+            bodies.entry(*func_id).or_default().extend(refs.out);
+        }
+    });
+    while let Some(id) = work.pop() {
+        let pos = reach[&id];
+        for callee in bodies.get(&id).into_iter().flatten() {
+            lower(*callee, pos, &mut reach, &mut work);
         }
     }
     reach
 }
 
-/// Every function a piece of HIR refers to, including through the bodies of
-/// the closures it creates.
+/// Every function a piece of HIR refers to and every closure it creates, not
+/// what the closures' own bodies refer to.
 struct Refs<'a> {
     by_name: &'a HashMap<&'a str, Vec<FuncId>>,
     out: Vec<FuncId>,
@@ -435,7 +573,7 @@ impl<'a> Refs<'a> {
         match expr {
             Expr::FuncRef(id) => self.out.push(*id),
             Expr::ExternFuncRef { name, .. } => self.name(name),
-            Expr::Closure { body, .. } => self.stmts(body),
+            Expr::Closure { func_id, .. } => self.out.push(*func_id),
             _ => {}
         }
         walk_expr_children(expr, &mut |child| self.expr(child));
@@ -586,6 +724,8 @@ struct Rw<'a> {
     /// access throws, also in a synthesized closure, which must not capture
     /// the placeholder.
     placeholders: bool,
+    /// The closures' reach positions, once the inliner may have copied them.
+    reach: Option<&'a HashMap<FuncId, usize>>,
 }
 
 /// The accesses to the placeholder locals of `lower::dead_zone`, each of which
@@ -631,6 +771,7 @@ impl<'a> Rw<'a> {
             direct_throws: false,
             strip: false,
             placeholders: false,
+            reach: None,
         }
     }
 
@@ -641,12 +782,15 @@ impl<'a> Rw<'a> {
         }
     }
 
-    fn in_function(&self) -> Self {
+    fn in_closure(&self, id: FuncId) -> Self {
+        let earliest = self.reach.and_then(|reach| reach.get(&id).copied());
         Rw {
+            threshold: earliest.map_or(self.threshold, |at| at.min(self.threshold)),
+            reach: self.reach,
             strip: self.strip,
             direct_throws: self.placeholders,
             placeholders: self.placeholders,
-            ..Rw::checks(self.decl, self.threshold)
+            ..Rw::checks(self.decl, 0)
         }
     }
 
@@ -813,6 +957,7 @@ fn rw_class(class: &mut Class, rw: &Rw<'_>, at: u32) {
 fn rw_expr(expr: &mut Expr, rw: &Rw<'_>, at: u32) {
     let at = innermost(expr.byte_offset(), at);
     if let Expr::Closure {
+        func_id,
         params,
         body,
         captures,
@@ -822,7 +967,7 @@ fn rw_expr(expr: &mut Expr, rw: &Rw<'_>, at: u32) {
     {
         // A closure body runs when the closure is called, not where it is
         // created: it is checked, never a static throw.
-        let inner = rw.in_function();
+        let inner = rw.in_closure(*func_id);
         if rw.placeholders {
             captures.retain(|id| !rw.decl.contains_key(id));
             mutable_captures.retain(|id| !rw.decl.contains_key(id));
@@ -857,16 +1002,20 @@ fn strip_expr(expr: &mut Expr, rw: &Rw<'_>, at: u32) {
         if rw.needless(id) {
             let taken = std::mem::replace(expr, Expr::Undefined);
             // A read check evaluates to `undefined`, `check_then` to its value.
-            if let Expr::Call { mut args, .. } | Expr::RegionCall { mut args, .. } = taken {
-                if args.len() > 2 {
-                    *expr = args.swap_remove(2);
-                }
+            if let Expr::Call { mut args, .. } | Expr::RegionCall { mut args, .. } = taken
+                && args.len() > 2
+            {
+                *expr = args.swap_remove(2);
             }
         }
         return;
     }
+    // A sequence that held no check keeps its shape, also with one part: a
+    // class definition holds its steps in one (`shared_first_evaluation`).
+    let mut stripped = false;
     if let Expr::Sequence(parts) = expr {
-        let last = parts.len().saturating_sub(1);
+        let whole = parts.len();
+        let last = whole.saturating_sub(1);
         let mut index = 0;
         parts.retain(|part| {
             let keep = index == last
@@ -875,12 +1024,31 @@ fn strip_expr(expr: &mut Expr, rw: &Rw<'_>, at: u32) {
             index += 1;
             keep
         });
+        stripped = parts.len() < whole;
     }
     walk_expr_children_mut(expr, &mut |child| rw_expr(child, rw, at));
-    if let Expr::Sequence(parts) = expr {
-        if parts.len() == 1 {
-            *expr = parts.pop().expect("one part");
-        }
+    if let Expr::Sequence(parts) = expr
+        && stripped
+        && parts.len() == 1
+    {
+        *expr = parts.pop().expect("one part");
+    }
+}
+
+/// Removes every check of a module-level binding from the functions of a
+/// native file: native globals are static data, which has its first value
+/// before any code runs.
+pub(crate) fn remove_checks(module: &mut Module) {
+    let decl: HashMap<LocalId, (usize, String)> = module
+        .init
+        .iter()
+        .filter_map(|stmt| match stmt {
+            Stmt::Let { id, name, .. } => Some((*id, (0, name.clone()))),
+            _ => None,
+        })
+        .collect();
+    for function in &mut module.functions {
+        rw_function(function, &Rw::strips(&decl, usize::MAX));
     }
 }
 
@@ -921,10 +1089,10 @@ pub fn apply_outside_cycles(module: &mut Module) {
     }
     let mut decl: HashMap<LocalId, (usize, String)> = HashMap::new();
     for (index, stmt) in module.init.iter().enumerate() {
-        if let Stmt::Let { id, name, .. } = stmt {
-            if super::class_tdz::class_of_binding(name).is_none() {
-                decl.entry(*id).or_insert_with(|| (index, name.clone()));
-            }
+        if let Stmt::Let { id, name, .. } = stmt
+            && super::class_tdz::class_of_binding(name).is_none()
+        {
+            decl.entry(*id).or_insert_with(|| (index, name.clone()));
         }
     }
     if decl.is_empty() {
@@ -941,11 +1109,16 @@ pub fn apply_outside_cycles(module: &mut Module) {
             lexical_ids: &no_lexical,
             class_positions: &class_positions,
             exports_may_run_early: false,
+            nested_vars: &[],
         },
     );
     for function in &mut module.functions {
         let threshold = reach.get(&function.id).copied().unwrap_or(usize::MAX);
-        rw_function(function, &Rw::strips(&decl, threshold));
+        let strips = Rw {
+            reach: Some(&reach),
+            ..Rw::strips(&decl, threshold)
+        };
+        rw_function(function, &strips);
     }
 }
 

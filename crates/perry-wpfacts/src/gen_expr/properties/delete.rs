@@ -1,7 +1,7 @@
 //! `delete` of a named or computed reference (E7).
 
-use crate::model::*;
 use crate::r#gen::{Fx, Gen};
+use crate::model::*;
 use perry_hir::Expr;
 
 impl<'a> Gen<'a> {
@@ -40,7 +40,7 @@ impl<'a> Gen<'a> {
                         // decided as the key node grows (`Cons::DeleteKeyed`).
                         let o = self.expr(fx, object);
                         let k = self.key_expr(fx, index, false);
-                        self.to_property_key(k);
+                        self.convert_to_property_key(k);
                         // Rule R-NUM-KEY: a constant key (a Number among
                         // them: its ToString, ECMA-262 6.1.6.1.20) deletes
                         // the one property it names, as `delete o.name`.

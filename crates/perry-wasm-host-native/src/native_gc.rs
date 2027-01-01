@@ -36,7 +36,12 @@ thread_local! {
     static ACTIVE: RefCell<Vec<u64>>=const {RefCell::new(Vec::new())};
 }
 
-/// Caller proves the immutable table outlives every host installation.
+/// Install the runtime's custody table for this thread: 1 when it is the
+/// installed one, 0 when it is refused.
+///
+/// # Safety
+/// `table` is null or points to a table that is never written or freed again,
+/// whose functions may be called on this thread for as long as it runs wasm.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn perry_wasm_host_install_custody_v2(
     table: *const NativeWasmCustodyV2,
@@ -203,48 +208,6 @@ pub(super) fn reset_accounting() {
             unsafe { (table.note_bytes)(0, old) };
         }
     });
-}
-
-/// Deferred instance table operations must acquire their typed root custody
-/// BEFORE returning to JS, not only later when the pending mutation is applied.
-pub(super) fn retain_pending_table_input(
-    instance: &WasmInstanceHandle,
-    name: &str,
-    bits: u64,
-    is_null: i32,
-    external: *mut c_void,
-) -> bool {
-    if !installed() {
-        return true;
-    }
-    super::host_runtime::with_generation(instance.inner.generation, |runtime| {
-        let Some(table) = instance.inner.instance.get_table(&runtime.store, name) else {
-            return false;
-        };
-        if is_null != 0 {
-            return true;
-        }
-        match table.ty(&runtime.store).element() {
-            ValType::ExternRef => {
-                publish_js(bits);
-                true
-            }
-            ValType::FuncRef => match extern_in(external, instance.inner.generation) {
-                Some(Extern::Func(function)) => {
-                    match snapshot(&runtime.store, Resource::Func(function)) {
-                        Ok(words) => {
-                            publish(&words);
-                            true
-                        }
-                        Err(_) => false,
-                    }
-                }
-                _ => false,
-            },
-            _ => false,
-        }
-    })
-    .unwrap_or(false)
 }
 
 unsafe extern "C" fn note_physical(allocated: usize, freed: usize) {

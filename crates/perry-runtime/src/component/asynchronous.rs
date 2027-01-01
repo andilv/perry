@@ -23,6 +23,10 @@ struct Operation {
     started: bool,
     failed: bool,
 }
+/// Strings and bytes; the request pointer is not owned.
+impl crate::native_payload::Payload for Operation {
+    const RELEASE: crate::native_payload::ReleaseKind = crate::native_payload::ReleaseKind::Leaf;
+}
 crate::perry_thread_local! {
     // Native links retain traced payload cells; this queue holds no JS address.
     static PENDING: RefCell<Vec<OwnerLink>> = const { RefCell::new(Vec::new()) };
@@ -456,7 +460,7 @@ extern "C" fn pump() -> i32 {
     let pending = PENDING.with(|q| std::mem::take(&mut *q.borrow_mut()));
     for link in pending {
         let result = crate::exception::catch_thrown(|| {
-            unsafe { payload::link_event_owner(link) }.map_or(true, step)
+            unsafe { payload::link_event_owner(link) }.is_none_or(step)
         });
         match result {
             Ok(false) => PENDING.with(|q| q.borrow_mut().push(link)),

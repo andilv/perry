@@ -1,6 +1,6 @@
 //! Rooted native [[HasProperty]], [[Set]] and [[Delete]] dispatch.
 //! This module requires explicit installation by the renderer binding layer.
-use super::host_objects::{perry_host_object_is_v1, HostObjectResult};
+use super::host_objects::{HostObjectResult, perry_host_object_is_v1};
 use crate::gc::RuntimeHandleScope;
 use crate::value::{TAG_FALSE, TAG_TRUE};
 
@@ -84,7 +84,7 @@ pub extern "C" fn perry_host_object_install_delete_v1(callback: Option<Delete>) 
 
 // Successful internal methods must return a Boolean. A throwing method carries
 // the exact rooted reason; it returns across C++ before Rust resumes the throw.
-fn finish(scope: RuntimeHandleScope, result: HostObjectResult) -> f64 {
+fn finish(scope: &RuntimeHandleScope, result: HostObjectResult) -> f64 {
     assert_eq!(result.reserved, 0);
     assert!(result.status <= 1);
     let value = scope.root_nanbox_u64(result.bits);
@@ -92,7 +92,6 @@ fn finish(scope: RuntimeHandleScope, result: HostObjectResult) -> f64 {
         assert!(matches!(result.bits, TAG_FALSE | TAG_TRUE));
     }
     let value = value.get_nanbox_f64();
-    drop(scope);
     if result.status == 1 {
         crate::exception::throw_open(value);
     }
@@ -111,7 +110,7 @@ pub(crate) fn has(target: f64, key: f64) -> Option<f64> {
         .with(|slot| slot.get())
         .expect("native has operation not installed");
     let result = callback(target.get_nanbox_u64(), key.get_nanbox_u64());
-    Some(finish(scope, result))
+    Some(finish(&scope, result))
 }
 
 pub(crate) fn set(target: f64, key: f64, value: f64, receiver: f64) -> Option<f64> {
@@ -133,7 +132,7 @@ pub(crate) fn set(target: f64, key: f64, value: f64, receiver: f64) -> Option<f6
         value.get_nanbox_u64(),
         receiver.get_nanbox_u64(),
     );
-    Some(finish(scope, result))
+    Some(finish(&scope, result))
 }
 
 pub(crate) fn delete(target: f64, key: f64) -> Option<f64> {
@@ -148,7 +147,7 @@ pub(crate) fn delete(target: f64, key: f64) -> Option<f64> {
         .with(|slot| slot.get())
         .expect("native delete operation not installed");
     let result = callback(target.get_nanbox_u64(), key.get_nanbox_u64());
-    Some(finish(scope, result))
+    Some(finish(&scope, result))
 }
 
 // Assignment returns its right-hand operand; Reflect.set returns the Boolean
@@ -170,12 +169,4 @@ pub(crate) fn assign(
         super::throw_object_type_error(b"Native object rejected a property assignment");
     }
     Some(value.get_nanbox_f64())
-}
-
-pub(crate) fn delete_operator(target: f64, key: f64, strict: bool) -> Option<f64> {
-    let accepted = delete(target, key)?;
-    if strict && accepted.to_bits() == TAG_FALSE {
-        super::throw_object_type_error(b"Native object rejected a property deletion");
-    }
-    Some(accepted)
 }

@@ -1,8 +1,8 @@
 //! Installer-selected performance timeline and native-object operations.
 use crate::feature_hooks::Hook;
 use crate::object::ObjectHeader;
-static HISTOGRAM_METHOD: Hook<unsafe fn(*const ObjectHeader, &str, &[f64]) -> Option<f64>> =
-    Hook::empty();
+type HistogramMethodFn = unsafe fn(*const ObjectHeader, &str, &[f64]) -> Option<f64>;
+static HISTOGRAM_METHOD: Hook<HistogramMethodFn> = Hook::empty();
 pub(crate) unsafe fn histogram_method(
     obj: *const ObjectHeader,
     method: &str,
@@ -10,13 +10,13 @@ pub(crate) unsafe fn histogram_method(
 ) -> Option<f64> {
     HISTOGRAM_METHOD
         .get()
-        .map_or_else(|| None, |run| unsafe { run(obj, method, args) })
+        .and_then(|run| unsafe { run(obj, method, args) })
 }
 static HISTOGRAM_PROPERTY: Hook<unsafe fn(f64, &str) -> Option<f64>> = Hook::empty();
 pub(crate) unsafe fn histogram_property(namespace_obj: f64, property: &str) -> Option<f64> {
     HISTOGRAM_PROPERTY
         .get()
-        .map_or_else(|| None, |run| unsafe { run(namespace_obj, property) })
+        .and_then(|run| unsafe { run(namespace_obj, property) })
 }
 // perf_hooks.monitorEventLoopDelay(options?) / createHistogram(options?) for
 // calls that reach the namespace dispatch (a namespace import's member call,
@@ -44,23 +44,23 @@ pub(crate) unsafe fn attach_perf_hooks_constructor(
     class_name: &str,
     constructor_value: f64,
     closure_addr: usize,
-) -> () {
-    ATTACH_PERF_HOOKS_CONSTRUCTOR.get().map_or_else(
-        || (),
-        |run| unsafe { run(class_name, constructor_value, closure_addr) },
-    )
+) {
+    ATTACH_PERF_HOOKS_CONSTRUCTOR
+        .get()
+        .map_or((), |run| unsafe {
+            run(class_name, constructor_value, closure_addr)
+        })
 }
-static CONSTRUCT_PERF_HOOKS_CLASS: Hook<unsafe fn(&str, *const f64, usize) -> Option<f64>> =
-    Hook::empty();
+type ConstructPerfHooksClassFn = unsafe fn(&str, *const f64, usize) -> Option<f64>;
+static CONSTRUCT_PERF_HOOKS_CLASS: Hook<ConstructPerfHooksClassFn> = Hook::empty();
 pub(crate) unsafe fn construct_perf_hooks_class(
     class_name: &str,
     args_ptr: *const f64,
     args_len: usize,
 ) -> Option<f64> {
-    CONSTRUCT_PERF_HOOKS_CLASS.get().map_or_else(
-        || None,
-        |run| unsafe { run(class_name, args_ptr, args_len) },
-    )
+    CONSTRUCT_PERF_HOOKS_CLASS
+        .get()
+        .and_then(|run| unsafe { run(class_name, args_ptr, args_len) })
 }
 static CURRENT_LIST_GET_BY_NAME: Hook<unsafe fn(f64) -> f64> = Hook::empty();
 pub(crate) unsafe fn current_list_get_by_name(name_val: f64) -> f64 {
@@ -88,14 +88,14 @@ static IS_NODE_TIMING_OBJECT: Hook<unsafe fn(*const crate::object::ObjectHeader)
 pub(crate) unsafe fn is_node_timing_object(obj: *const crate::object::ObjectHeader) -> bool {
     IS_NODE_TIMING_OBJECT
         .get()
-        .map_or_else(|| false, |run| unsafe { run(obj) })
+        .is_some_and(|run| unsafe { run(obj) })
 }
 static IS_PERF_ENTRY_OBJECT: Hook<unsafe fn(*const crate::object::ObjectHeader) -> bool> =
     Hook::empty();
 pub(crate) unsafe fn is_perf_entry_object(obj: *const crate::object::ObjectHeader) -> bool {
     IS_PERF_ENTRY_OBJECT
         .get()
-        .map_or_else(|| false, |run| unsafe { run(obj) })
+        .is_some_and(|run| unsafe { run(obj) })
 }
 static IS_PERF_ENTRY_OBJECT_INSTANCE_OF: Hook<
     unsafe fn(*const crate::object::ObjectHeader, u32) -> Option<bool>,
@@ -106,19 +106,19 @@ pub(crate) unsafe fn is_perf_entry_object_instance_of(
 ) -> Option<bool> {
     IS_PERF_ENTRY_OBJECT_INSTANCE_OF
         .get()
-        .map_or_else(|| None, |run| unsafe { run(obj, class_id) })
+        .and_then(|run| unsafe { run(obj, class_id) })
 }
 static IS_PERF_HOOKS_SHAPE_INSTANCE_OF: Hook<fn(f64, u32) -> Option<bool>> = Hook::empty();
 pub(crate) fn is_perf_hooks_shape_instance_of(value: f64, class_id: u32) -> Option<bool> {
     IS_PERF_HOOKS_SHAPE_INSTANCE_OF
         .get()
-        .map_or_else(|| None, |run| run(value, class_id))
+        .and_then(|run| run(value, class_id))
 }
 static IS_PERF_OBSERVER_LIST_VALUE: Hook<fn(f64) -> bool> = Hook::empty();
 pub(crate) fn is_perf_observer_list_value(value: f64) -> bool {
     IS_PERF_OBSERVER_LIST_VALUE
         .get()
-        .map_or_else(|| false, |run| run(value))
+        .is_some_and(|run| run(value))
 }
 static JS_PERF_CLEAR_MARKS: Hook<extern "C" fn(f64) -> f64> = Hook::empty();
 pub(crate) fn js_perf_clear_marks(name_val: f64) -> f64 {
@@ -187,7 +187,6 @@ pub(crate) fn js_perf_mark_resource_timing(
     timing_info: f64,
     requested_url: f64,
     initiator_type: f64,
-    _global: f64,
     cache_mode: f64,
     _body_info: f64,
     response_status: f64,
@@ -200,7 +199,7 @@ pub(crate) fn js_perf_mark_resource_timing(
                 timing_info,
                 requested_url,
                 initiator_type,
-                _global,
+                f64::from_bits(crate::value::TAG_UNDEFINED),
                 cache_mode,
                 _body_info,
                 response_status,
@@ -270,8 +269,8 @@ pub(crate) unsafe fn node_timing_to_json(this: f64) -> f64 {
     )
 }
 static NOTE_EVENT_LOOP_START: Hook<fn() -> ()> = Hook::empty();
-pub(crate) fn note_event_loop_start() -> () {
-    NOTE_EVENT_LOOP_START.get().map_or_else(|| (), |run| run())
+pub(crate) fn note_event_loop_start() {
+    NOTE_EVENT_LOOP_START.get().map_or((), |run| run())
 }
 static PERF_ENTRY_TO_JSON: Hook<unsafe fn(f64) -> f64> = Hook::empty();
 pub(crate) unsafe fn perf_entry_to_json(this: f64) -> f64 {
@@ -299,10 +298,10 @@ pub(crate) fn performance_namespace() -> f64 {
         .map_or_else(|| f64::from_bits(crate::value::TAG_UNDEFINED), |run| run())
 }
 static VALIDATE_PERF_LIST_FILTER_ARG: Hook<fn(f64, &str, bool) -> ()> = Hook::empty();
-pub(crate) fn validate_perf_list_filter_arg(value: f64, name: &str, missing: bool) -> () {
+pub(crate) fn validate_perf_list_filter_arg(value: f64, name: &str, missing: bool) {
     VALIDATE_PERF_LIST_FILTER_ARG
         .get()
-        .map_or_else(|| (), |run| run(value, name, missing))
+        .map_or((), |run| run(value, name, missing))
 }
 static REGISTER_ROOTS: Hook<fn()> = Hook::empty();
 pub(crate) fn register_installed_roots() {

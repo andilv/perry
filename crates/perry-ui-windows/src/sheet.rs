@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 thread_local! {
     static SHEETS: RefCell<HashMap<i64, windows::Win32::Foundation::HWND>> = RefCell::new(HashMap::new());
-    static NEXT_SHEET_ID: RefCell<i64> = RefCell::new(1);
+    static NEXT_SHEET_ID: RefCell<i64> = const { RefCell::new(1) };
 }
 
 unsafe extern "system" fn sheet_default_wnd_proc(
@@ -33,10 +33,10 @@ pub fn create(_body_handle: i64, width: f64, height: f64) -> i64 {
     });
 
     {
-        use windows::core::PCWSTR;
         use windows::Win32::Foundation::*;
         use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::core::PCWSTR;
 
         use windows::Win32::UI::WindowsAndMessaging::*;
 

@@ -85,9 +85,7 @@ console.log(refused, hits, nums.length, nums[7], ([] as any)[7]);
 #[test]
 fn default_array_prototype_setter_intercepts_in_bounds_holes() {
     compile_and_run(
-        include_str!(
-            "../../../tests/parity/language/array/test_gap_9787_array_hole_inherited_setter.ts"
-        ),
+        include_str!("../../../tests/parity/language/array/array-hole-inherited-setter.ts"),
         "true:31 false array-proto-three 1\n\
          true:31,true:37 false array-proto-three 5\n\
          own 2 true 41 4\n\
@@ -100,9 +98,7 @@ fn default_array_prototype_setter_intercepts_in_bounds_holes() {
 #[test]
 fn default_object_prototype_descriptors_intercept_in_bounds_holes() {
     compile_and_run(
-        include_str!(
-            "../../../tests/parity/language/object/test_gap_9787_object_prototype_hole_setter.ts"
-        ),
+        include_str!("../../../tests/parity/language/object/object-prototype-hole-setter.ts"),
         "1 true 53 false object-proto-eight 10\n\
          TypeError false getter-only 10\n\
          TypeError false locked 10\n",
@@ -177,10 +173,7 @@ fn reflect_define_property_non_writable_prototype_index_blocks_array_store() {
 //   no error 1 P
 // The point of this test is that a non-writable inherited index BLOCKS the
 // store, so it opts into strict mode rather than asserting the sloppy no-op.
-let refused = "none";
-try {
-  Reflect.defineProperty(Array.prototype, 11, { value: "AP", writable: false, configurable: true });
-} catch (e) { refused = (e as Error).constructor.name; }
+const defined = Reflect.defineProperty(Array.prototype, 11, { value: "AP", writable: false, configurable: true });
 const proto: any = Object.create(Array.prototype);
 const values = [1];
 Object.setPrototypeOf(values, proto);
@@ -196,9 +189,9 @@ try {
 } catch (error) {
   result = error.name;
 }
-console.log(refused, result, values.length, values[11], ([] as any)[11]);
+console.log(defined, result, values.length, values[11], ([] as any)[11]);
 "#,
-        "TypeError TypeError 1 P undefined\n",
+        "false TypeError 1 P undefined\n",
         "reflect_define_property",
     );
 }

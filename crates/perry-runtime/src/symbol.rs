@@ -26,6 +26,8 @@ mod get;
 mod inherited_accessor_tests;
 mod iterator;
 mod properties;
+#[cfg(test)]
+mod refused_write_tests;
 mod space;
 #[cfg(test)]
 mod test_helpers;
@@ -37,35 +39,37 @@ pub use accessors::symbol_accessor_held_for_test;
 // Symbol constructor + value FFI (no_mangle entry points re-exported so existing
 // `crate::symbol::js_symbol_*` call paths keep resolving).
 pub(crate) use constructors::declared_symbol;
-pub use constructors::{
-    js_symbol_description, js_symbol_equals, js_symbol_for, js_symbol_key_for, js_symbol_new,
-    js_symbol_new_empty, js_symbol_to_string, js_symbol_typeof,
-};
+#[cfg(test)]
+pub(crate) use constructors::js_symbol_equals;
+pub(crate) use constructors::{js_symbol_description, js_symbol_key_for};
+pub use constructors::{js_symbol_for, js_symbol_new, js_symbol_new_empty, js_symbol_to_string};
 
 // Symbol-keyed own property operations.
+#[cfg(test)]
+pub(crate) use properties::js_class_register_static_symbol;
 pub(crate) use properties::{
     class_static_symbol_keys_for_class, clone_symbol_entries_for_obj_ptr,
     define_symbol_data_property, get_symbol_property_attrs, inspect_custom_symbol_ptr,
     install_async_dispose, js_object_define_symbol_accessor, js_object_delete_symbol_property,
-    js_object_has_own_symbol_property, reflect_symbol_getter_closure_bits,
-    set_symbol_property_attrs, set_symbol_property_with_strictness,
-    symbol_accessor_descriptor_bits, symbol_property_is_enumerable,
-    symbol_property_is_non_writable, symbol_property_root_bits,
+    js_object_has_own_symbol_property, plain_object_lacks_inspect_custom,
+    reflect_symbol_getter_closure_bits, set_symbol_property_attrs,
+    set_symbol_property_with_strictness, symbol_accessor_descriptor_bits,
+    symbol_property_is_enumerable, symbol_property_is_non_writable, symbol_property_root_bits,
 };
 pub use properties::{
-    class_static_symbol_lookup, class_static_symbol_lookup_in_chain,
-    js_class_register_static_symbol, js_object_has_own_symbol,
-    js_object_literal_infer_computed_function_name, js_object_set_method_by_name,
-    js_object_set_symbol_method, js_object_set_symbol_property,
+    class_static_symbol_lookup, class_static_symbol_lookup_in_chain, js_object_set_symbol_property,
+};
+pub(crate) use properties::{
+    js_object_has_own_symbol, js_object_set_method_by_name, js_object_set_symbol_method,
 };
 
 // Symbol-keyed property reads.
 pub(crate) use get::has_declared_prototype_symbol_property;
 pub use get::js_object_get_symbol_property;
 pub(crate) use get::{
-    class_instance_generator_symbol_method, has_own_symbol_property, inherited_symbol_property,
-    js_object_get_symbol_property_with_receiver, own_symbol_property, own_symbol_slot,
-    OwnSymbolSlot,
+    OwnSymbolSlot, class_instance_generator_symbol_method, has_own_symbol_property,
+    inherited_symbol_property, js_object_get_symbol_property_with_receiver, own_symbol_property,
+    own_symbol_slot,
 };
 
 // Iterator protocol, getOwnPropertySymbols, ToPrimitive.
@@ -73,10 +77,8 @@ pub(crate) use iterator::{
     class_ref_resolves_iterator, get_iterator_from_method, get_iterator_or_throw,
     iterator_from_method,
 };
-pub use iterator::{
-    js_get_iterator, js_iterator_result_validate, js_object_get_own_property_symbols,
-    js_to_primitive,
-};
+pub use iterator::{iterator_of, js_get_iterator, js_iterator_result_validate};
+pub(crate) use iterator::{js_object_get_own_property_symbols, js_to_primitive};
 
 #[cfg(test)]
 pub(crate) use test_helpers::{
@@ -87,13 +89,13 @@ pub(crate) use test_helpers::{
 
 use crate::string::StringHeader;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // NaN-boxing tags (must match value.rs)
 const TAG_UNDEFINED: u64 = 0x7FFC_0000_0000_0001;
 const POINTER_TAG: u64 = 0x7FFD_0000_0000_0000;
-const STRING_TAG: u64 = 0x7FFF_0000_0000_0000;
+use crate::value::STRING_TAG;
 const POINTER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 /// Magic number identifying a SymbolHeader payload.
@@ -509,6 +511,7 @@ mod host_persistent_tests;
 
 /// Does the raw word `addr` lie on a handed-out cell of the leaked symbol
 /// space (well-known and persistent runtime symbols)? Reads no memory.
+#[cfg(debug_assertions)]
 #[inline]
 pub(crate) fn is_permanent_symbol_space(addr: usize) -> bool {
     space::holds(addr)
@@ -655,6 +658,9 @@ pub(crate) unsafe fn alloc_symbol(
 /// arena or in immortal space alike, so no allocation proof and no registry
 /// is consulted. The payload magic is read first: every object, array and
 /// closure receiver answers "no" from its own first word.
+///
+/// # Safety
+/// `value` must be a live JavaScript value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_is_symbol(value: f64) -> i32 {
     let bits = value.to_bits();
@@ -733,6 +739,11 @@ pub(crate) fn note_symbol_key_installed(sym_key: usize) {
 /// The cached well-known symbol pointer if `short_name` was ever
 /// materialized, else null. Unlike [`well_known_symbol`], never allocates.
 pub(crate) fn well_known_symbol_if_cached(short_name: &str) -> *mut SymbolHeader {
+    let fast = well_known_fast_slot(short_name)
+        .map_or(0, |slot| slot.load(std::sync::atomic::Ordering::Acquire));
+    if fast != 0 {
+        return fast as *mut SymbolHeader;
+    }
     let guard = WELL_KNOWN_SYMBOLS.lock().unwrap();
     guard
         .as_ref()
@@ -828,11 +839,11 @@ mod wellknown_desc_tests {
 /// `PERRY_GC_CENSUS`: the `Symbol.for` registry.
 pub(crate) fn symbol_registry_census() -> crate::gc::census::SideTableRow {
     use crate::gc::census::map_bytes;
-    if let Ok(g) = SYMBOL_REGISTRY.lock() {
-        if let Some(m) = g.as_ref() {
-            let inner: usize = m.keys().map(|k| k.capacity()).sum();
-            return ("symbol.registry", m.len(), map_bytes(m) + inner);
-        }
+    if let Ok(g) = SYMBOL_REGISTRY.lock()
+        && let Some(m) = g.as_ref()
+    {
+        let inner: usize = m.keys().map(|k| k.capacity()).sum();
+        return ("symbol.registry", m.len(), map_bytes(m) + inner);
     }
     ("symbol.registry", 0, 0)
 }
@@ -840,7 +851,7 @@ pub(crate) fn symbol_registry_census() -> crate::gc::census::SideTableRow {
 #[cfg(test)]
 mod symbol_identity_is_header {
     use super::*;
-    use crate::gc::{GcHeader, GC_FLAG_MARKED, GC_FLAG_TENURED, GC_HEADER_SIZE, GC_TYPE_SYMBOL};
+    use crate::gc::{GC_FLAG_MARKED, GC_FLAG_TENURED, GC_HEADER_SIZE, GC_TYPE_SYMBOL, GcHeader};
 
     fn header(obj_type: u8, gc_flags: u8) -> GcHeader {
         GcHeader {

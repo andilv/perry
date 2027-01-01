@@ -6,12 +6,12 @@
 //! which is why #7982's `ptr addrspace(N)` support had to land in BOTH of them:
 //! teaching only the type position moves the failure to the next shape.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
+use inkwell::AddressSpace;
 use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::types::{BasicType, BasicTypeEnum, FunctionType, IntType, VectorType};
 use inkwell::values::BasicValueEnum;
-use inkwell::AddressSpace;
 
 use super::{rmatch_paren, split_top_level, unquote};
 
@@ -97,20 +97,18 @@ pub(super) fn basic_type<'ctx>(ctx: &'ctx Context, tok: &str) -> Result<BasicTyp
             // which is why `ty_and_val` had to learn it too — teaching only
             // this function moves the failure to the next shape rather than
             // fixing it (#7982).
-            if let Some(rest) = tok.strip_prefix("ptr") {
-                if rest.starts_with(char::is_whitespace) {
-                    if let Some(n) = rest
-                        .trim_start()
-                        .strip_prefix("addrspace(")
-                        .and_then(|r| r.strip_suffix(')'))
-                    {
-                        let n: u16 = n
-                            .trim()
-                            .parse()
-                            .map_err(|_| anyhow!("bad address space in `{tok}`"))?;
-                        return Ok(ctx.ptr_type(AddressSpace::from(n)).into());
-                    }
-                }
+            if let Some(rest) = tok.strip_prefix("ptr")
+                && rest.starts_with(char::is_whitespace)
+                && let Some(n) = rest
+                    .trim_start()
+                    .strip_prefix("addrspace(")
+                    .and_then(|r| r.strip_suffix(')'))
+            {
+                let n: u16 = n
+                    .trim()
+                    .parse()
+                    .map_err(|_| anyhow!("bad address space in `{tok}`"))?;
+                return Ok(ctx.ptr_type(AddressSpace::from(n)).into());
             }
             // `[N x T]`
             if let Some(body) = tok.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {

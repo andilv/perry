@@ -44,13 +44,6 @@ fn throw_bigint_range_error(message: &str) -> ! {
     crate::exception::throw_core(crate::error::CoreError::range_error(msg))
 }
 
-/// Throw a `SyntaxError` with the given message. Never returns.
-#[cold]
-fn throw_bigint_syntax_error(message: &str) -> ! {
-    let msg = crate::string::js_string_from_bytes(message.as_ptr(), message.len() as u32);
-    crate::exception::throw_core(crate::error::CoreError::syntax_error(msg))
-}
-
 /// Match V8's implementation limit, rather than the old signed i1024 limit.
 const MAX_BIGINT_BITS: u64 = 1 << 30;
 
@@ -287,7 +280,7 @@ pub fn clean_bigint_ptr(p: *const BigIntHeader) -> *const BigIntHeader {
     let top16 = bits >> 48;
     if top16 >= 0x7FF8 {
         // NaN-boxed value — extract lower 48 bits
-        let raw = (bits & 0x0000_FFFF_FFFF_FFFF) as *const BigIntHeader;
+        let raw = crate::value::addr_class::word_payload_addr(bits) as *const BigIntHeader;
         if (raw as usize) < 0x10000 {
             return std::ptr::null();
         }

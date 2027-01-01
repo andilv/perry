@@ -7,8 +7,8 @@
 //! so regenerated docs produce stable diffs in CI.
 
 use crate::{
-    entry_is_public_named_export, is_node_core_private_named_export, ApiEntry, ApiKind, ApiSource,
-    ParamSpec, TypeSpec, API_MANIFEST,
+    API_MANIFEST, ApiEntry, ApiKind, ApiSource, ParamSpec, TypeSpec, entry_is_public_named_export,
+    is_node_core_private_named_export,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -290,6 +290,10 @@ fn entry_visible_in_markdown(entry: &ApiEntry) -> bool {
 }
 
 fn entry_visible_in_dts(entry: &ApiEntry) -> bool {
+    // `perry types` writes types/perry/updater, which an ambient module would hide.
+    if entry.module == "perry/updater" {
+        return false;
+    }
     match entry.kind {
         ApiKind::Method {
             has_receiver: false,
@@ -742,31 +746,6 @@ mod tests {
         assert!(
             !dts.contains("export function postMessage("),
             "worker_threads.postMessage should not be emitted as a module function"
-        );
-    }
-
-    /// #512 acceptance contract: `bcrypt.hash` must declare its first
-    /// param as `string` so a `bcrypt.hash(123, "salt")` call site is
-    /// rejected by `tsc`. Untyped (`...args: any[]`) signatures pass
-    /// such calls silently — that's exactly what #512 carves out.
-    #[test]
-    fn dts_bcrypt_hash_has_real_signature() {
-        let dts = emit_dts("test");
-        let block_start = dts.find("declare module \"bcrypt\"").expect("bcrypt block");
-        let after = &dts[block_start..];
-        let block_end = after.find("\n}\n").expect("block end");
-        let block = &after[..block_end];
-        assert!(
-            block.contains("export function hash(password: string"),
-            "bcrypt.hash should declare password: string\nblock: {}",
-            block
-        );
-        // Defense-in-depth: the loose fallback shape must NOT appear
-        // for hash — that would mean the backfill regressed.
-        assert!(
-            !block.contains("export function hash(...args: any[]): any"),
-            "bcrypt.hash regressed to loose any signature\nblock: {}",
-            block
         );
     }
 

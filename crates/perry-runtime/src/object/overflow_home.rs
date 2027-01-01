@@ -411,7 +411,7 @@ pub(crate) unsafe fn install_in<const META: bool>(
     meta: *mut ObjectMeta,
     t: *mut Table,
 ) {
-    crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).overflow) as *const u64);
+    crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).overflow));
     (*meta).overflow = t as usize as u64;
     // The slot owner is the live metadata record, whose generation can
     // differ from the receiver's after a collection. Its header decides
@@ -456,6 +456,12 @@ pub(crate) unsafe fn start_in<const META: bool>(owner: usize, live: u32) -> *mut
 pub(crate) unsafe fn reserve_in<const META: bool>(owner: usize) -> *mut Table {
     let t = Home::<META>::ensure(owner);
     if (*t).deleted > 8 && (*t).deleted * 3 > (*t).length {
+        // SATB: keys and values move down over tombstones and `length` shrinks;
+        // log the old words first.
+        let fp = (*t).fixed_prefix;
+        let n = ((*t).length - fp) as usize;
+        crate::gc::satb_log_range(key_at(t, fp) as *const u64, n);
+        crate::gc::satb_log_range(value_at(t, fp) as *const u64, n);
         let mut out = (*t).fixed_prefix;
         for i in (*t).fixed_prefix..(*t).length {
             if *key_at(t, i) != TAG_HOLE {
@@ -464,6 +470,14 @@ pub(crate) unsafe fn reserve_in<const META: bool>(owner: usize) -> *mut Table {
                 *attrs_at(t, out) = *attrs_at(t, i);
                 out += 1;
             }
+        }
+        // The vacated entries, logged above, leave the extent: they hold no
+        // reference (as `gc::clear_vacated_slots`; the key column's empty word
+        // is the hole).
+        for i in out..(*t).length {
+            // GC_STORE_AUDIT(POINTER_FREE): the hole and undefined are no pointers.
+            *key_at(t, i) = TAG_HOLE;
+            *value_at(t, i) = crate::value::TAG_UNDEFINED;
         }
         (*t).length = out;
         (*t).deleted = 0;
@@ -542,6 +556,11 @@ pub(crate) unsafe fn insert_key_bits_in<const META: bool>(
         // reported while nothing has changed; an add-locked intrinsic refuses it.
         Home::<META>::note_add(home.with_mut_ptr::<u8, _>(|home| home as usize), key);
         let t = Home::<META>::table(home.with_mut_ptr::<u8, _>(|home| home as usize));
+        // No log entry, as in `overflow::append_plain`.
+        #[cfg(test)]
+        if crate::pheap::cmark::sabotaged2(crate::pheap::cmark::S2_RAISELOGS) {
+            crate::gc::satb_pre_store(value_at(t, slot) as *const u64);
+        }
         *key_at(t, slot) = key;
         *value_at(t, slot) = val.get_nanbox_f64().to_bits();
         *attrs_at(t, slot) = attrs as u64;
@@ -663,10 +682,10 @@ unsafe fn copy_before_first_tombstone(owner: usize) -> *mut Table {
 #[inline(always)]
 pub(crate) unsafe fn delete_in<const META: bool>(owner: usize, key: &[u8]) -> bool {
     let hash = crate::object::key_bytes_hash(key.as_ptr(), key.len());
-    if Home::<META>::table(owner).is_null() {
-        if let Some(r) = Home::<META>::delete_untabled(owner, key) {
-            return r;
-        }
+    if Home::<META>::table(owner).is_null()
+        && let Some(r) = Home::<META>::delete_untabled(owner, key)
+    {
+        return r;
     }
     // A key that was never interned names no entry and no fixed slot.
     let Some(atom) = crate::string::atom_lookup(key, hash) else {

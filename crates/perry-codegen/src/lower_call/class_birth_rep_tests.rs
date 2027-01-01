@@ -4,8 +4,8 @@
 //! class-field store precheck.
 
 use super::typed_shape_bake_tests::{emit, loop_new_module, loop_new_module_unproven};
-use perry_hir::types::Type;
 use perry_hir::Expr;
+use perry_hir::types::Type;
 
 /// The last argument of the first call to `callee` in `ir`.
 fn mint_rep(ir: &str, callee: &str) -> String {
@@ -84,7 +84,13 @@ fn the_birth_rep_is_f64_for_exactly_the_fields_written_before_any_observation() 
 #[cfg(not(feature = "native-frontend-host"))]
 #[test]
 fn the_inline_allocation_fills_exactly_the_minted_f64_lanes() {
-    let declared = emit(&loop_new_module("Pair", Type::Number, Expr::Integer(2)));
+    // An unproven argument: a proven one is written at the site and never
+    // reaches the shared initializer.
+    let declared = emit(&loop_new_module_unproven(
+        "Pair",
+        Type::Number,
+        Expr::Integer(2),
+    ));
     let late = emit(&early_module());
     for (ir, expected) in [(&declared, "i64 5"), (&late, "i64 0")] {
         assert_eq!(

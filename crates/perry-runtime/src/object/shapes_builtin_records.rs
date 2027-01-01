@@ -11,7 +11,9 @@
 //! (external carrier); nothing is learned at use.
 use super::*;
 use crate::codegen_abi::{LayoutWord, ShapeId};
-use perry_abi::builtin_records::{self as table, PerryBuiltinRecordV1, BUILTIN_RECORDS};
+use crate::object::shapes::LaneFacts;
+use crate::object::shapes::LayoutFacts;
+use perry_abi::builtin_records::{self as table, BUILTIN_RECORDS, PerryBuiltinRecordV1};
 
 const _: () = {
     use crate::object::key_attrs::*;
@@ -105,13 +107,13 @@ impl ShapeTable {
     pub(crate) fn builtin_records_differ(&self, rows: &[PerryBuiltinRecordV1]) -> Option<String> {
         let built = built_builtin_records();
         for b in &built {
-            if !rows.iter().any(|r| r.identity == b.0 .0) {
-                return Some(format!("no table row for built record {:#x}", b.0 .0));
+            if !rows.iter().any(|r| r.identity == b.0.0) {
+                return Some(format!("no table row for built record {:#x}", b.0.0));
             }
         }
         let inner = self.inner.borrow();
         for row in rows {
-            let Some(&(_, word, record, facts)) = built.iter().find(|b| b.0 .0 == row.identity)
+            let Some(&(_, word, record, facts)) = built.iter().find(|b| b.0.0 == row.identity)
             else {
                 return Some(format!("table row {:#x} is no built record", row.identity));
             };
@@ -184,16 +186,20 @@ pub(crate) fn built_builtin_records() -> Vec<(ShapeId, LayoutWord, ShapeRecord, 
         shapes_store::integrity_facts_key(
             shapes_store::facts_key_proto_with_special(
                 shapes_store::list_identity(crate::object::canonical_keys::ROOT_NODE, 0),
-                0,
-                0,
-                0,
-                kind,
-                0,
-                proto,
-                summary,
-                rep,
-                &[],
-                brands,
+                LayoutFacts {
+                    logical_key_count: 0,
+                    live_inline_slot_count: 0,
+                    semantic_generation: 0,
+                    object_kind: kind,
+                    hole_count: 0,
+                    proto_id: proto,
+                },
+                LaneFacts {
+                    summary,
+                    rep,
+                    infos: &[],
+                    brands,
+                },
             ),
             0,
         )

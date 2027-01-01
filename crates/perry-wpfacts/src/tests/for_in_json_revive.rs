@@ -106,7 +106,10 @@ fn a_regexp_expando_reaches_the_read() {
     let cases = format!(
         "case 2: {{ const r: any = new RegExp(obj.source, obj.flags); r.extra = new W(); return r; }} {V}"
     );
-    let (top, r) = receivers("", &cases, PLAIN);
+    // `extra` alone holds it: each key keeps its own value (R-FORIN-SELF).
+    let pf = facts(&fixture("", &cases, PLAIN).replace("d.cb;", "d.extra;"));
+    let site = call_of(&pf, "len");
+    let (top, r) = (site.top, site.receivers.clone());
     assert!(
         top || r.iter().any(|r| r == "t.ts:W"),
         "top={top} receivers={r:?}"
@@ -123,7 +126,10 @@ fn a_regexp_enumerable_definition_reaches_the_read() {
     let cases = format!(
         "case 2: {{ const r: any = new RegExp(obj.source, obj.flags); Object.defineProperty(r, \"extra\", {{ enumerable: true, value: new W() }}); return r; }} {V}"
     );
-    let (top, r) = receivers("", &cases, PLAIN);
+    // `extra` alone holds it: each key keeps its own value (R-FORIN-SELF).
+    let pf = facts(&fixture("", &cases, PLAIN).replace("d.cb;", "d.extra;"));
+    let site = call_of(&pf, "len");
+    let (top, r) = (site.top, site.receivers.clone());
     assert!(
         top || r.iter().any(|r| r == "t.ts:W"),
         "top={top} receivers={r:?}"
@@ -154,9 +160,13 @@ fn enumerable_object_prototype_members_stay_unproven() {
         "(Object.prototype as any).extra = function () { return 1; };",
         "Object.defineProperty(Object.prototype, \"extra\", { enumerable: true, value: function () { return 1; } });",
     ] {
+        // The walk of a RegExp or Date yields `extra`: the program's own
+        // function reaches the read.
         let (top, r) = receivers(pre, &format!("{REGEXP} {DATE} {V}"), PLAIN);
         assert!(
-            top || r.iter().any(|r| r.starts_with("builtin")),
+            top || r
+                .iter()
+                .any(|r| r.starts_with("builtin") || r.starts_with("fn:")),
             "{pre}: top={top} receivers={r:?}"
         );
     }

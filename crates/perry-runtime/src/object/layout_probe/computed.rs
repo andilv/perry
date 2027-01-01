@@ -1,8 +1,10 @@
 use super::*;
 
 /// [`perry_probe_get`] for a site that has not tested its receiver (the
-/// outlined read, `codegen::full_outline_ic_enabled`): any value bits;
-/// `TAG_HOLE` for everything but an object pointer above the handle band.
+/// outlined read, `codegen::full_outline_ic_enabled`): any value bits. A
+/// primitive answers a property its intrinsic prototype holds
+/// ([`builtin_receiver`]); `TAG_HOLE` for `undefined`, `null` and a native
+/// handle.
 ///
 /// # Safety
 /// As [`perry_probe_get`], with `obj_bits` any NaN-boxed value.
@@ -121,10 +123,8 @@ pub unsafe extern "C" fn perry_probe_get_value(
                 }
                 let mut hole = false;
                 if keys[pos as usize..].iter().any(|k| {
-                    let present = *crate::object::header::object_slot_at(
-                        obj as *mut ObjectHeader,
-                        u32::from(k.off),
-                    ) != TAG_HOLE;
+                    let present =
+                        *crate::object::header::object_slot_at(obj, u32::from(k.off)) != TAG_HOLE;
                     let after_hole = present && hole;
                     hole |= !present;
                     after_hole
@@ -339,8 +339,8 @@ pub unsafe extern "C" fn perry_probe_get_value(
             d: &crate::object::layout_desc::PerryLayoutDesc,
         ) -> bool {
             use crate::object::key_attrs::{
-                keys_entry, ENTRY_ACCESSOR_MASK, ENTRY_NON_WRITABLE, ENTRY_PRIVATE,
-                SUMMARY_BLOCKS_STORE, SUMMARY_PRIVATE,
+                ENTRY_ACCESSOR_MASK, ENTRY_NON_WRITABLE, ENTRY_PRIVATE, SUMMARY_BLOCKS_STORE,
+                SUMMARY_PRIVATE, keys_entry,
             };
             if (*rn).summary() & (SUMMARY_BLOCKS_STORE | SUMMARY_PRIVATE) == 0 {
                 return true;
@@ -454,7 +454,7 @@ pub unsafe extern "C" fn perry_probe_get_value(
             true
         }
 
-        return hole();
+        return builtin_receiver::primitive_get(dir, obj_bits, key_bits, hash);
     }
     let payload = (obj_bits & POINTER_MASK) as usize;
     if payload < perry_abi::RECEIVER_HANDLE_FLOOR {
@@ -497,8 +497,7 @@ pub(super) unsafe fn computed_key_in(dir: *const u8, key_bits: u64) -> Option<(u
 /// outcomes are tail calls saves no register for it.
 #[inline(always)]
 pub(super) unsafe fn key_leaf(dir: *const u8, key_bits: u64) -> Option<(u64, u64)> {
-    let tag = key_bits & TAG_MASK;
-    if tag == STRING_TAG {
+    if crate::value::is_heap_string_bits(key_bits) {
         let s = (key_bits & POINTER_MASK) as *const crate::StringHeader;
         if s.is_null() {
             return None;
@@ -523,13 +522,11 @@ pub(super) unsafe fn key_leaf(dir: *const u8, key_bits: u64) -> Option<(u64, u64
         }
         return Some((STRING_TAG | a as u64, h));
     }
-    if tag == crate::value::SHORT_STRING_TAG {
-        let len = ((key_bits & crate::value::SHORT_STRING_LEN_MASK)
-            >> crate::value::SHORT_STRING_LEN_SHIFT) as u32;
+    if crate::value::is_short_string_bits(key_bits) {
+        let (len, data) = crate::value::short_string_parts(key_bits);
         if len == 0 || len as usize > crate::value::SHORT_STRING_MAX_LEN {
             return None;
         }
-        let data = key_bits & crate::value::SHORT_STRING_DATA_MASK & ((1u64 << (8 * len)) - 1);
         if (data & 0xFF).wrapping_sub(b'0' as u64) < 10 {
             return None;
         }
@@ -550,7 +547,7 @@ pub(super) unsafe fn key_leaf(dir: *const u8, key_bits: u64) -> Option<(u64, u64
 
 /// The keyed store's first test (DESIGN_R §3): the key's recorded atom
 /// ([`key_leaf`]). `None` is no hit: the keyed store leaves for its
-/// complete resolution ([`probe_store_keyed_complete`]) before the leaf
+/// complete resolution ([`keyed_complete`]) before the leaf
 /// body, so no key is resolved twice. No call.
 ///
 /// # Safety
@@ -626,7 +623,7 @@ unsafe fn table_add_admitted_meta(
     meta: *const crate::object::ObjectMeta,
 ) -> bool {
     if !names_no_key(r)
-        || key & TAG_MASK != STRING_TAG
+        || !crate::value::is_heap_string_bits(key)
         || hash == super::write::PROTO_KEY_HASH
         || (*obj).class_id == crate::object::NATIVE_MODULE_CLASS_ID
         || (*r).family_desc_index_plus_one() != 0
@@ -741,8 +738,7 @@ pub(crate) unsafe fn keyed_add_admitted(
 /// [`computed_key`] in full, for every key [`key_leaf`] does not answer.
 #[inline(never)]
 pub(super) unsafe fn computed_key_complete(dir: *const u8, key_bits: u64) -> Option<(u64, u64)> {
-    let tag = key_bits & TAG_MASK;
-    if tag == STRING_TAG {
+    if crate::value::is_heap_string_bits(key_bits) {
         let s = (key_bits & POINTER_MASK) as *const crate::StringHeader;
         if s.is_null() {
             return None;
@@ -769,15 +765,13 @@ pub(super) unsafe fn computed_key_complete(dir: *const u8, key_bits: u64) -> Opt
         }
         return Some((STRING_TAG | a as u64, h));
     }
-    if tag == crate::value::SHORT_STRING_TAG {
+    if crate::value::is_short_string_bits(key_bits) {
         // A short string's word is its text: hash it from the word (the
         // FNV-1a of `key_bytes_hash`) and find its atom by a word compare.
-        let len = ((key_bits & crate::value::SHORT_STRING_LEN_MASK)
-            >> crate::value::SHORT_STRING_LEN_SHIFT) as u32;
+        let (len, data) = crate::value::short_string_parts(key_bits);
         if len == 0 || len as usize > crate::value::SHORT_STRING_MAX_LEN {
             return computed_key_by_bytes(key_bits);
         }
-        let data = key_bits & crate::value::SHORT_STRING_DATA_MASK & ((1u64 << (8 * len)) - 1);
         let mut h: u64 = 0xcbf29ce484222325;
         let mut rest = data;
         let mut digits = true;
@@ -798,6 +792,30 @@ pub(super) unsafe fn computed_key_complete(dir: *const u8, key_bits: u64) -> Opt
     }
     let h = key_word_hash(key_bits)?;
     Some((key_bits, h))
+}
+
+/// The key word and hash of a string value that [`computed_key`] finds no atom
+/// for: the value itself. The walks take it like an atom. A key list compares
+/// it by text with every entry that is no atom (`text_entry_matches`), an
+/// overflow holds atoms only (`overflow::find_bytes`), and a prototype not
+/// born yet is asked by the hash: a walk that misses proves absence. `None`
+/// for an index-like text, for a name that begins with `#` (no list has the
+/// members the complete read finds under it), and for any other value.
+///
+/// # Safety
+/// Any value bits.
+#[cold]
+#[inline(never)]
+pub(crate) unsafe fn unnamed_text_key(key_bits: u64) -> Option<(u64, u64)> {
+    let mut sso = [0u8; crate::value::SHORT_STRING_MAX_LEN];
+    let text = crate::string::js_string_key_bytes(crate::JSValue::from_bits(key_bits), &mut sso)?;
+    if index_like(text) || text.first() == Some(&b'#') {
+        return None;
+    }
+    Some((
+        key_bits,
+        crate::object::key_bytes_hash(text.as_ptr(), text.len()),
+    ))
 }
 
 /// [`computed_key`]'s first sight of plain heap string `s` as a key (no key
@@ -839,8 +857,7 @@ unsafe fn computed_key_by_bytes(key_bits: u64) -> Option<(u64, u64)> {
 #[cold]
 #[inline(never)]
 pub(crate) unsafe fn store_key_mintable(key_bits: u64) -> bool {
-    let tag = key_bits & TAG_MASK;
-    if tag != STRING_TAG && tag != crate::value::SHORT_STRING_TAG {
+    if !crate::value::is_string_bits(key_bits) {
         return false;
     }
     let mut sso = [0u8; crate::value::SHORT_STRING_MAX_LEN];
@@ -873,7 +890,7 @@ pub unsafe extern "C" fn perry_probe_get_keyed(
     let Some((key, hash)) = key_leaf(dir, key_bits) else {
         return get_keyed_resolving(dir, payload, key_bits);
     };
-    probe_get::<true>(
+    probe_get(
         dir,
         (payload - perry_abi::RECEIVER_HANDLE_FLOOR) as i64,
         key,
@@ -885,14 +902,27 @@ pub unsafe extern "C" fn perry_probe_get_keyed(
 #[inline(never)]
 unsafe extern "C" fn get_keyed_resolving(dir: *const u8, payload: usize, key_bits: u64) -> f64 {
     let Some((key, hash)) = computed_key_complete(dir, key_bits) else {
-        return hole();
+        return unnamed_get(payload, key_bits);
     };
-    probe_get::<true>(
+    probe_get(
         dir,
         (payload - perry_abi::RECEIVER_HANDLE_FLOOR) as i64,
         key,
         hash,
     )
+}
+
+/// `counts[word]` for a word no atom names: `undefined` when the walk proves
+/// that no object of the chain has it, else the complete read's.
+#[inline(never)]
+unsafe fn unnamed_get(payload: usize, key_bits: u64) -> f64 {
+    if let Some((bits, hash)) = unnamed_text_key(key_bits)
+        && let lookup::Own::Absent =
+            lookup::find(payload as *const ObjectHeader, lookup::Key { bits, hash })
+    {
+        return f64::from_bits(crate::value::TAG_UNDEFINED);
+    }
+    hole()
 }
 
 /// What the own-slot leaf ([`own_slot_holds`]) found for one own key.
@@ -1203,22 +1233,15 @@ pub(crate) unsafe fn probe_store_keyed(obj_bits: u64, key_bits: u64, value: f64)
     probe_store_atom(dir, obj_bits, key, hash, value)
 }
 
-/// [`probe_store_keyed`] for a key [`key_leaf`] resolved no atom for: the
-/// complete resolution only (the leaf is not run twice).
+/// The keyed store's complete resolution, for a key [`keyed_leaf`] resolved no
+/// atom for (the leaf is not run twice): the key's atom and hash, which
+/// [`probe_store_atom`] continues from.
 ///
 /// # Safety
-/// Any value bits.
+/// As for [`keyed_leaf`].
 #[inline(always)]
-pub(crate) unsafe fn probe_store_keyed_complete(
-    obj_bits: u64,
-    key_bits: u64,
-    value: f64,
-) -> KeyedStore {
-    let dir = super::super::ordinary_dir_addr();
-    let Some((key, hash)) = computed_key_complete(dir, key_bits) else {
-        return KeyedStore::Unresolved;
-    };
-    probe_store_atom(dir, obj_bits, key, hash, value)
+pub(crate) unsafe fn keyed_complete(dir: *const u8, key_bits: u64) -> Option<(u64, u64)> {
+    computed_key_complete(dir, key_bits)
 }
 
 /// [`probe_store_keyed`] for a resolved key (`key`, its atom, and `hash`).
@@ -1312,7 +1335,7 @@ unsafe fn append_admitted(
     key: u64,
     hash: u64,
 ) -> bool {
-    if key & TAG_MASK != STRING_TAG || hash == super::write::PROTO_KEY_HASH {
+    if !crate::value::is_heap_string_bits(key) || hash == super::write::PROTO_KEY_HASH {
         return false;
     }
     let first = *crate::string::string_data((key & POINTER_MASK) as *const crate::StringHeader);

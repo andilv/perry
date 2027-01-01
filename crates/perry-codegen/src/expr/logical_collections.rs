@@ -35,11 +35,13 @@
 pub(crate) mod for_in_live;
 pub(crate) mod for_in_slot;
 
-use anyhow::{bail, Result};
-use perry_hir::{Expr, ObjectPart};
+use crate::expr::NumberKeyFallback;
+use crate::expr::NumberKeySelected;
+use anyhow::{Result, bail};
+use perry_hir::Expr;
 
 use crate::lower_conditional::lower_logical;
-use crate::nanbox::{double_literal, TAG_UNDEFINED};
+use crate::nanbox::{TAG_UNDEFINED, double_literal};
 use crate::rooting::{self, Arg, Repr};
 use crate::type_analysis::string_value_is_runtime_guaranteed;
 use crate::types::{DOUBLE, I32, I64, PTR};
@@ -49,10 +51,10 @@ pub(super) mod array_callback_loop;
 
 use super::math_simple::{is_static_number_key_map, is_static_string_key_map};
 use super::{
-    emit_string_literal_global, i32_bool_to_nanbox, lower_expr, lower_js_args_array,
-    nanbox_pointer_inline, nanbox_string_result, record_collection_number_key_fallback,
+    FnCtx, emit_string_literal_global, lower_expr, lower_js_args_array, nanbox_pointer_inline,
+    nanbox_string_result, record_collection_number_key_fallback,
     record_collection_number_key_selected, record_collection_string_key_fallback,
-    record_collection_string_key_selected, unbox_str_handle, unbox_to_i64, FnCtx,
+    record_collection_string_key_selected, unbox_cell_or_zero, unbox_str_handle,
 };
 
 /// Emit one immortal identity slot for a regex optimization site.
@@ -67,14 +69,8 @@ use super::{
 /// vtable entry. Scalars only, so it is not a GC root; same naming and
 /// `typed_parse_rodata` publication as [`emit_regexp_site_key`].
 pub(crate) fn emit_private_site_cache(ctx: &mut FnCtx<'_>, words: usize) -> String {
-    let site_id = ctx.ic_site_counter;
-    ctx.ic_site_counter += 1;
-    let prefix = ctx.strings.module_prefix();
-    let slot_name = if prefix.is_empty() {
-        format!("perry_private_site_{site_id}")
-    } else {
-        format!("perry_private_site_{prefix}__{site_id}")
-    };
+    let site_id = ctx.next_site();
+    let slot_name = ctx.site_global("perry_private_site_", site_id);
     ctx.typed_parse_rodata.push(format!(
         "@{slot_name} = private global [{words} x i64] zeroinitializer"
     ));
@@ -102,30 +98,19 @@ pub(crate) fn emit_private_template_inert(
     blk.icmp_eq(I64, &tpl_bit, "0")
 }
 
-/// Inline hit of a private-access site word (#11791): the receiver is a real
-/// POINTER-tagged object, its template has no fresh evaluation
-/// (`PERRY_PRIVATE_TEMPLATE_EVALUATED`), and its ShapeId equals the last one
-/// the site proved, or `static_id`, the declaring class's completed static
-/// shape (`codegen::static_private_class`), which carries every private
-/// element of the class. The element's presence is a fact of that ShapeId,
-/// and a POINTER-tagged payload's `+4` word equals a live object ShapeId only
-/// for an ordinary object carrying it (the property IC's rule 3), so a hit
-/// returns `obj` unchanged. Anything else runs `miss`, the runtime guard,
-/// which is the only source of a verdict, a throw, or a new site word.
-pub(crate) fn emit_private_site_guard(
+/// The test of [`emit_private_site_guard`] alone: branches to `hit_l` or
+/// `miss_l`, and gives the label of the block that reaches `hit_l`.
+pub(crate) fn emit_private_site_probe(
     ctx: &mut FnCtx<'_>,
     obj: &str,
     class_id: u32,
     site: &str,
-    static_id: Option<u32>,
-    miss: impl FnOnce(&mut FnCtx<'_>) -> String,
+    static_id: Option<crate::layout_ordinals::StaticWord>,
+    hit_l: &str,
+    miss_l: &str,
 ) -> String {
     let probe_idx = ctx.new_block("psite.shape");
-    let miss_idx = ctx.new_cold_block("psite.miss");
-    let join_idx = ctx.new_block("psite.join");
     let probe_l = ctx.block_label(probe_idx);
-    let miss_l = ctx.block_label(miss_idx);
-    let join_l = ctx.block_label(join_idx);
     let blk = ctx.block();
     let word = blk.load_atomic_monotonic(I64, site, 8);
     let bits = blk.bitcast_double_to_i64(obj);
@@ -145,7 +130,7 @@ pub(crate) fn emit_private_site_guard(
     } else {
         blk.and(crate::types::I1, &ready, &primed)
     };
-    blk.cond_br(&ready, &probe_l, &miss_l);
+    blk.cond_br(&ready, &probe_l, miss_l);
 
     ctx.current_block = probe_idx;
     let blk = ctx.block();
@@ -163,12 +148,38 @@ pub(crate) fn emit_private_site_guard(
     let hit = match static_id {
         Some(id) => {
             let hit = blk.and(crate::types::I1, &hit, &primed);
-            let is_final = blk.icmp_eq(I64, &shape, &id.to_string());
+            let is_final = blk.icmp_eq(I64, &shape, &id.wide(0));
             blk.or(crate::types::I1, &is_final, &hit)
         }
         None => hit,
     };
-    blk.cond_br(&hit, &join_l, &miss_l);
+    blk.cond_br(&hit, hit_l, miss_l);
+    probe_l
+}
+
+/// Inline hit of a private-access site word (#11791): the receiver is a real
+/// POINTER-tagged object, its template has no fresh evaluation
+/// (`PERRY_PRIVATE_TEMPLATE_EVALUATED`), and its ShapeId equals the last one
+/// the site proved, or `static_id`, the declaring class's completed static
+/// shape (`codegen::static_private_class`), which carries every private
+/// element of the class. The element's presence is a fact of that ShapeId,
+/// and a POINTER-tagged payload's `+4` word equals a live object ShapeId only
+/// for an ordinary object carrying it (the property IC's rule 3), so a hit
+/// returns `obj` unchanged. Anything else runs `miss`, the runtime guard,
+/// which is the only source of a verdict, a throw, or a new site word.
+pub(crate) fn emit_private_site_guard(
+    ctx: &mut FnCtx<'_>,
+    obj: &str,
+    class_id: u32,
+    site: &str,
+    static_id: Option<crate::layout_ordinals::StaticWord>,
+    miss: impl FnOnce(&mut FnCtx<'_>) -> String,
+) -> String {
+    let miss_idx = ctx.new_cold_block("psite.miss");
+    let join_idx = ctx.new_block("psite.join");
+    let miss_l = ctx.block_label(miss_idx);
+    let join_l = ctx.block_label(join_idx);
+    let probe_l = emit_private_site_probe(ctx, obj, class_id, site, static_id, &join_l, &miss_l);
 
     ctx.current_block = miss_idx;
     let slow = miss(ctx);
@@ -207,10 +218,12 @@ fn guarded_map_number_key_delete(ctx: &mut FnCtx<'_>, map_handle: &str, key_box:
         "MapDelete",
         "collection_number_key.map_delete",
         &key_raw,
-        "map",
-        "number_key_helper",
-        "js_map_delete_number_key",
-        "key",
+        NumberKeySelected {
+            receiver_kind: "map",
+            fact_suffix: "number_key_helper",
+            helper: "js_map_delete_number_key",
+            key_label: "key",
+        },
     );
     let after_fast = ctx.block().label.clone();
     if !ctx.block().is_terminated() {
@@ -228,11 +241,13 @@ fn guarded_map_number_key_delete(ctx: &mut FnCtx<'_>, map_handle: &str, key_box:
         "MapDelete",
         "collection_number_key.map_delete_generic",
         key_box,
-        "map",
-        "number_key_helper",
-        "js_map_delete",
-        "runtime_key_guard_failed",
-        "key",
+        NumberKeyFallback {
+            receiver_kind: "map",
+            fact_suffix: "number_key_helper",
+            helper: "js_map_delete",
+            reason: "runtime_key_guard_failed",
+            key_label: "key",
+        },
     );
     let after_fallback = ctx.block().label.clone();
     if !ctx.block().is_terminated() {
@@ -249,7 +264,7 @@ fn guarded_map_number_key_delete(ctx: &mut FnCtx<'_>, map_handle: &str, key_box:
     )
 }
 
-pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
+pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr, value_discarded: bool) -> Result<String> {
     match expr {
         Expr::PrivateLexicalBrand(value) => {
             let value = lower_expr(ctx, value)?;
@@ -262,9 +277,16 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         }
         Expr::PrivateLexicalBrandPush(value) => {
             let value = lower_expr(ctx, value)?;
-            Ok(ctx
-                .block()
-                .call(DOUBLE, "js_private_lexical_brand_push", &[(DOUBLE, &value)]))
+            // 0.0: a body without a receiver records none.
+            let this = match ctx.this_stack.last().cloned() {
+                Some(slot) => ctx.block().load(DOUBLE, &slot),
+                None => double_literal(0.0),
+            };
+            Ok(ctx.block().call(
+                DOUBLE,
+                "js_private_lexical_brand_push",
+                &[(DOUBLE, &value), (DOUBLE, &this)],
+            ))
         }
         Expr::PrivateLexicalBrandPop => {
             Ok(ctx
@@ -305,7 +327,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     return Ok(v);
                 }
             }
-            lower_logical(ctx, *op, left, right)
+            lower_logical(ctx, *op, left, right, value_discarded)
         }
 
         // -------- arr.filter(callback) --------
@@ -317,7 +339,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // closed in the four `find*` arms.
             rooting::with_operands_rooted(ctx, &[array, callback], |ctx, vals| {
                 let blk = ctx.block();
-                let arr_handle = unbox_to_i64(blk, &vals[0]);
+                let arr_handle = unbox_cell_or_zero(blk, &vals[0]);
                 // #4091: throw TypeError for a non-callable callback before iterating.
                 let cb_handle = blk.call(I64, "js_validate_array_callback", &[(DOUBLE, &vals[1])]);
                 let result = blk.call(
@@ -340,7 +362,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // #7615 slice 2: same callback window as `ArrayFilter` above.
             rooting::with_operands_rooted(ctx, &[array, callback], |ctx, vals| {
                 let blk = ctx.block();
-                let arr_handle = unbox_to_i64(blk, &vals[0]);
+                let arr_handle = unbox_cell_or_zero(blk, &vals[0]);
                 // #4091: throw TypeError for a non-callable callback before iterating.
                 let cb_handle = blk.call(I64, "js_validate_array_callback", &[(DOUBLE, &vals[1])]);
                 Ok(blk.call(
@@ -360,7 +382,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // #7615 slice 2: same callback window as `ArrayFilter` above.
             rooting::with_operands_rooted(ctx, &[array, callback], |ctx, vals| {
                 let blk = ctx.block();
-                let arr_handle = unbox_to_i64(blk, &vals[0]);
+                let arr_handle = unbox_cell_or_zero(blk, &vals[0]);
                 // #4091: throw TypeError for a non-callable callback before iterating.
                 let cb_handle = blk.call(I64, "js_validate_array_callback", &[(DOUBLE, &vals[1])]);
                 Ok(blk.call(
@@ -385,7 +407,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     .cloned()
                     .unwrap_or_else(|| double_literal(f64::from_bits(TAG_UNDEFINED)));
                 let blk = ctx.block();
-                let arr_handle = unbox_to_i64(blk, &vals[0]);
+                let arr_handle = unbox_cell_or_zero(blk, &vals[0]);
                 let result = blk.call(
                     I64,
                     "js_array_join_value",
@@ -721,7 +743,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 // bound is read from this slot (`let __n`), not their length.
                 let in_place = ctx.for_in_keys_locals.values().any(|r| r == obj_id);
                 let len = if in_place {
-                    let s = match ctx.for_in.lens.get(obj_id) {
+                    match ctx.for_in.lens.get(obj_id) {
                         Some(s) => s.clone(),
                         None => {
                             let s = ctx.func.alloca_entry(I64);
@@ -729,8 +751,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                             ctx.for_in.lens.insert(*obj_id, s.clone());
                             s
                         }
-                    };
-                    s
+                    }
                 } else {
                     "null".to_string()
                 };
@@ -809,27 +830,24 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
 
         // -------- Math.min(...args) --------
         // Two HIR shapes: variadic (Vec<Expr>) and spread-from-array
-        // (single Expr that is an array). Both build/use an array and
-        // call js_math_min_array. The variadic form (no spread) folds inline.
+        // (single Expr that is iterated). The variadic form folds inline.
         Expr::MathMin(values) => {
             lower_math_minmax_n(ctx, values, "llvm.minimum.f64", f64::INFINITY)
         }
-        Expr::MathMinSpread(arr_expr) => {
-            let arr_box = lower_expr(ctx, arr_expr)?;
-            let blk = ctx.block();
-            let arr_handle = blk.call(I64, "js_array_like_to_array", &[(DOUBLE, &arr_box)]);
-            Ok(blk.call(DOUBLE, "js_math_min_array", &[(I64, &arr_handle)]))
+        Expr::MathMinSpread(source) => {
+            let source = lower_expr(ctx, source)?;
+            let args = [(DOUBLE, source.as_str()), (I32, "1")];
+            Ok(ctx.block().call(DOUBLE, "js_math_minmax_spread", &args))
         }
 
         // -------- Math.max(...args) — same shape as Math.min --------
         Expr::MathMax(values) => {
             lower_math_minmax_n(ctx, values, "llvm.maximum.f64", f64::NEG_INFINITY)
         }
-        Expr::MathMaxSpread(arr_expr) => {
-            let arr_box = lower_expr(ctx, arr_expr)?;
-            let blk = ctx.block();
-            let arr_handle = blk.call(I64, "js_array_like_to_array", &[(DOUBLE, &arr_box)]);
-            Ok(blk.call(DOUBLE, "js_math_max_array", &[(I64, &arr_handle)]))
+        Expr::MathMaxSpread(source) => {
+            let source = lower_expr(ctx, source)?;
+            let args = [(DOUBLE, source.as_str()), (I32, "0")];
+            Ok(ctx.block().call(DOUBLE, "js_math_minmax_spread", &args))
         }
 
         // -------- String(value) coercion --------
@@ -918,7 +936,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED))
                 });
                 let blk = ctx.block();
-                let arr_handle = unbox_to_i64(blk, &vals[0]);
+                let arr_handle = unbox_cell_or_zero(blk, &vals[0]);
                 let result = blk.call(
                     I64,
                     "js_array_slice_values",
@@ -932,8 +950,9 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         Expr::ArrayShift(array_id) => {
             let arr_box = lower_expr(ctx, &Expr::LocalGet(*array_id))?;
             let blk = ctx.block();
-            let arr_handle = unbox_to_i64(blk, &arr_box);
-            Ok(blk.call(DOUBLE, "js_array_shift_f64", &[(I64, &arr_handle)]))
+            // The whole value: the runtime takes its kind.
+            let recv = blk.bitcast_double_to_i64(&arr_box);
+            Ok(blk.call(DOUBLE, "js_array_shift_f64", &[(I64, &recv)]))
         }
 
         // -------- new Set() / new Set(arr) --------
@@ -1016,81 +1035,16 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 ],
             ))
         }
-        Expr::PrivateGuard {
-            class_name,
-            class_id: declaring_class_id,
-            field_name,
-            kind,
-            op,
-            receiver_is_brand_owner,
-            object,
-        } => {
+        Expr::PrivateGuard { object, .. } => {
             // Evaluate the receiver once, brand+kind check it, and return it
             // unchanged (or throw TypeError). The enclosing PropertyGet /
             // PropertySet / method-call lowering then operates on the result.
+            let holds = super::private_facts::guard_holds(ctx, expr);
             let obj = lower_expr(ctx, object)?;
-            // The rooting window between these two operands is empty:
-            // loading the lexical brand context cannot collect.
-            let brand_owner = if *receiver_is_brand_owner {
-                obj.clone()
-            } else {
-                super::this_super_call::load_private_brand_owner(ctx)
-            };
-            // Prefer the declaring class's unique HIR id carried on the node.
-            // Resolving `class_name` through `class_ids` is ambiguous: that map
-            // is keyed by name (last-writer-wins), so a minified bundle that
-            // reuses a class name would bind the brand to the wrong same-named
-            // class and reject a legal `this.#x`. Fall back to the name lookup
-            // only when the id is absent (0 = unresolved → no-op guard).
-            let class_id = if *declaring_class_id != 0 {
-                *declaring_class_id
-            } else {
-                ctx.class_ids.get(class_name).copied().unwrap_or(0)
-            };
-            let key_label = emit_string_literal_global(ctx, field_name);
-            // #10501: an instance FIELD access (kind 0, op 0/1) records no
-            // member hint, so it can own a per-site cache of its last proven
-            // receiver shape; every other kind keeps the plain guard.
-            if *kind == 0 && *op < 2 && class_id != 0 {
-                let site = emit_private_site_cache(ctx, 1);
-                let (kind, op) = (*kind, *op);
-                return Ok(emit_private_site_guard(
-                    ctx,
-                    &obj,
-                    class_id,
-                    &site,
-                    None,
-                    |ctx| {
-                        ctx.block().call(
-                            DOUBLE,
-                            "js_private_guard_site",
-                            &[
-                                (DOUBLE, &obj),
-                                (DOUBLE, &brand_owner),
-                                (I32, &class_id.to_string()),
-                                (PTR, &key_label),
-                                (I32, &field_name.len().to_string()),
-                                (I32, &kind.to_string()),
-                                (I32, &op.to_string()),
-                                (PTR, &site),
-                            ],
-                        )
-                    },
-                ));
+            if holds {
+                return Ok(obj);
             }
-            Ok(ctx.block().call(
-                DOUBLE,
-                "js_private_guard",
-                &[
-                    (DOUBLE, &obj),
-                    (DOUBLE, &brand_owner),
-                    (I32, &class_id.to_string()),
-                    (PTR, &key_label),
-                    (I32, &field_name.len().to_string()),
-                    (I32, &kind.to_string()),
-                    (I32, &op.to_string()),
-                ],
-            ))
+            emit_private_guard(ctx, expr, &obj)
         }
 
         // -------- fs.writeFileSync(path, content) --------
@@ -1172,107 +1126,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             })
         }
 
-        // -------- ObjectSpread literal --------
-        Expr::ObjectSpread { parts } => {
-            // A leading spread births its result directly. Otherwise the
-            // source-ordered prefix is built before the spread expression is
-            // evaluated. The fresh accumulator cannot escape during building.
-            let initial = if matches!(parts.first(), Some(ObjectPart::Spread(_))) {
-                double_literal(f64::from_bits(TAG_UNDEFINED))
-            } else {
-                let count = parts
-                    .iter()
-                    .filter(|part| part.defines_key())
-                    .count()
-                    .to_string();
-                let handle = ctx
-                    .block()
-                    .call(I64, "js_object_alloc_plain", &[(I32, &count)]);
-                nanbox_pointer_inline(ctx.block(), &handle)
-            };
-            rooting::with_rooted_accumulator(
-                ctx,
-                Repr::Boxed,
-                &initial,
-                true,
-                |ctx, acc| {
-                    for (index, part) in parts.iter().enumerate() {
-                        match part {
-                            ObjectPart::Define(key, value_expr) => {
-                                let value = lower_expr(ctx, value_expr)?;
-                                let key_idx = ctx.strings.intern(key);
-                                let global =
-                                    format!("@{}", ctx.strings.entry(key_idx).handle_global);
-                                let key_box = ctx.block().load(DOUBLE, &global);
-                                acc.call(
-                                    ctx,
-                                    DOUBLE,
-                                    "js_object_literal_define",
-                                    &[Arg::Plain(DOUBLE, &key_box), Arg::Plain(DOUBLE, &value)],
-                                );
-                            }
-                            ObjectPart::Computed {
-                                key,
-                                value: value_expr,
-                            } => {
-                                // `[key]: value`: the key, its ONE ToPropertyKey
-                                // (a user `toString` / `Symbol.toPrimitive` runs
-                                // here, before the value), the value, then the
-                                // definition on the path static keys take. The
-                                // property key (a string or a symbol) is rooted
-                                // across the value's lowering.
-                                let key_value = lower_expr(ctx, key)?;
-                                let property_key = ctx.block().call(
-                                    DOUBLE,
-                                    "js_object_literal_to_property_key",
-                                    &[(DOUBLE, &key_value)],
-                                );
-                                rooting::with_rooted_accumulator(
-                                    ctx,
-                                    Repr::Boxed,
-                                    &property_key,
-                                    true,
-                                    |ctx, pk| {
-                                        let value = lower_expr(ctx, value_expr)?;
-                                        acc.call(
-                                            ctx,
-                                            DOUBLE,
-                                            "js_object_literal_define",
-                                            &[pk.as_arg(), Arg::Plain(DOUBLE, &value)],
-                                        );
-                                        Ok(())
-                                    },
-                                    |_ctx, _| Ok(()),
-                                )?;
-                            }
-                            ObjectPart::Spread(value_expr) => {
-                                let value = lower_expr(ctx, value_expr)?;
-                                // The helper returns the current (possibly new or
-                                // evacuated) accumulator; publish it in the root.
-                                // It is born with room for the keys the literal
-                                // defines after this part, static or computed.
-                                let tail = parts[index + 1..]
-                                    .iter()
-                                    .filter(|part| part.defines_key())
-                                    .count()
-                                    .to_string();
-                                acc.advance(
-                                    ctx,
-                                    if index == 0 {
-                                        "js_object_spread_fresh_leading"
-                                    } else {
-                                        "js_object_spread_fresh"
-                                    },
-                                    &[Arg::Plain(DOUBLE, &value), Arg::Plain(I32, &tail)],
-                                );
-                            }
-                        }
-                    }
-                    Ok(())
-                },
-                |_ctx, value| Ok(value.to_string()),
-            )
-        }
+        Expr::ObjectSpread { parts } => super::object_spread::lower_object_spread(ctx, parts),
 
         // -------- Object.assign(target, ...sources) --------
         // Per ECMAScript spec, Object.assign mutates `target` by copying each
@@ -1282,94 +1136,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         // both copies for one source and returns t. We chain the calls so
         // `target` is evaluated exactly once and threaded through each source.
         // Refs #590.
-        Expr::ObjectAssign { target, sources } => {
-            // Object model step 1: an `Object.create(P)` family's birth.
-            if let Some(site) = crate::layout_desc::create_families::site(ctx, expr) {
-                return crate::layout_desc::create_families::lower_assign(ctx, &site, expr);
-            }
-            // `Object.assign({}, s, ...)`: the empty literal (`Expr::Object`,
-            // or the keyless literal-shape class it lowers to) is visible to
-            // nothing until the first copy, so it is created after `s` is
-            // evaluated, born with room for `s`'s own keys.
-            let empty_literal = match &**target {
-                Expr::Object(props) => props.is_empty(),
-                // A literal class born on its family layout (object model
-                // case 2c) keeps that birth: the fresh object is a plain
-                // class-0 object, not the family the facts' layout (its late
-                // keys, R-LATE-SLOTS) describes.
-                Expr::New {
-                    class_name, args, ..
-                } => {
-                    args.is_empty()
-                        && ctx.classes.get(class_name).is_some_and(|c| {
-                            c.is_literal_shape()
-                                && c.fields.is_empty()
-                                && !ctx.class_ids.get(class_name).is_some_and(|&cid| {
-                                    crate::lower_call::new_alloc::class_born_on_family(ctx, c, cid)
-                                })
-                        })
-                }
-                _ => false,
-            };
-            let (acc, sources) = match sources.split_first() {
-                Some((first, rest)) if empty_literal => {
-                    let first_box = lower_expr(ctx, first)?;
-                    let acc =
-                        ctx.block()
-                            .call(DOUBLE, "js_object_assign_fresh", &[(DOUBLE, &first_box)]);
-                    (acc, rest)
-                }
-                _ => {
-                    let target_box = lower_expr(ctx, target)?;
-                    let acc = ctx.block().call(
-                        DOUBLE,
-                        "js_object_assign_validate_target",
-                        &[(DOUBLE, &target_box)],
-                    );
-                    (acc, sources.as_slice())
-                }
-            };
-            // Stash target in a temp slot if there are multiple sources, so
-            // each helper call uses the same SSA value (defensive: helper
-            // returns target_f64 unchanged, but the chain is clearer when we
-            // pass target_box explicitly each time — and side-step any LLVM
-            // SSA reordering quirks). With zero sources, we still want to
-            // return target itself (matching `Object.assign(t)` which is a
-            // valid no-op-and-return-target form).
-            if sources.is_empty() {
-                return Ok(acc);
-            }
-            // #7200: `acc` is a live object handle across every remaining
-            // source's lowering AND across every `js_object_assign_one` call —
-            // that helper reads every own key of the source, so an accessor
-            // there runs arbitrary user code inside the helper. `Expr::Object`
-            // roots its accumulator the same way (#6951).
-            //
-            // Unconditional whenever there is a source: the user-code re-entry
-            // is inside the callee, so no property of the *source expression*
-            // can rule it out. (#7198 declined the "a helper's own allocation
-            // initiates a moving collection" argument on evidence; this is the
-            // route it accepted instead.)
-            rooting::with_rooted_accumulator(
-                ctx,
-                Repr::Boxed,
-                &acc,
-                true,
-                |ctx, acc| {
-                    for src in sources {
-                        let src_box = lower_expr(ctx, src)?;
-                        // `advance`: the helper returns the post-collection
-                        // target address, so publish that back into the root
-                        // rather than keeping the pre-call one —
-                        // `Object.assign(t, a, b)` threads it into `b`'s link,
-                        // and the caller receives it.
-                        acc.advance(ctx, "js_object_assign_one", &[Arg::Plain(DOUBLE, &src_box)]);
-                    }
-                    Ok(())
-                },
-                |_ctx, acc| Ok(acc.to_string()),
-            )
-        }
+        Expr::ObjectAssign { .. } => lower_object_assign(ctx, expr),
 
         // -------- new Set(iter) --------
         // Fix #421 (v0.5.574): route through js_set_from_iterable so
@@ -1484,4 +1251,180 @@ fn lower_math_minmax_n(
             .block()
             .phi(DOUBLE, &[(&fast, &fast_end), (&slow, &slow_end)]))
     })
+}
+
+fn lower_object_assign(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
+    let Expr::ObjectAssign { target, sources } = expr else {
+        unreachable!("called for Object.assign")
+    };
+    // Object model step 1: an `Object.create(P)` family's birth.
+    if let Some(site) = crate::layout_desc::create_families::site(ctx, expr) {
+        return crate::layout_desc::create_families::lower_assign(ctx, &site, expr);
+    }
+    // `Object.assign({}, s, ...)`: the empty literal (`Expr::Object`,
+    // or the keyless literal-shape class it lowers to) is visible to
+    // nothing until the first copy, so it is created after the sources
+    // are evaluated, born with room for `s`'s own keys.
+    let empty_literal = match &**target {
+        Expr::Object(props) => props.is_empty(),
+        // A literal class born on its family layout (object model
+        // case 2c) keeps that birth: the fresh object is a plain
+        // class-0 object, not the family the facts' layout (its late
+        // keys, R-LATE-SLOTS) describes.
+        Expr::New {
+            class_name, args, ..
+        } => {
+            args.is_empty()
+                && ctx.classes.get(class_name).is_some_and(|c| {
+                    c.is_literal_shape()
+                        && c.fields.is_empty()
+                        && !ctx.class_ids.get(class_name).is_some_and(|&cid| {
+                            crate::lower_call::new_alloc::class_born_on_family(ctx, c, cid)
+                        })
+                })
+        }
+        _ => false,
+    };
+    // ECMA-262 20.1.2.1: every argument is evaluated before
+    // ToObject(target) and before the first copy, so no source's
+    // expression sees what an earlier source copied.
+    let fresh = empty_literal && !sources.is_empty();
+    rooting::with_rooted_group(ctx, sources.len() + 1, |ctx, group| {
+        let target = if fresh {
+            None
+        } else {
+            let collects = rooting::any_operand_may_collect(ctx, sources.iter());
+            Some(group.lower(ctx, target, collects)?)
+        };
+        let mut operands = Vec::with_capacity(sources.len());
+        for (i, source) in sources.iter().enumerate() {
+            // The copies before this one run user code (a getter of an
+            // earlier source, a setter of the target).
+            let collects = i > 0 || rooting::any_operand_may_collect(ctx, sources[1..].iter());
+            operands.push(group.lower(ctx, source, collects)?);
+        }
+        let target = match target {
+            Some(target) => Some(group.reread(ctx, target)?),
+            None => None,
+        };
+        let Some((&first, rest)) = operands.split_first() else {
+            let target = target.expect("a call without sources keeps its target");
+            return Ok(ctx.block().call(
+                DOUBLE,
+                "js_object_assign_validate_target",
+                &[(DOUBLE, &target)],
+            ));
+        };
+        let first = group.reread(ctx, first)?;
+        let acc = match target {
+            Some(target) => {
+                let entry = super::builtin_write_guard::assign_entry(ctx, &sources[0]);
+                ctx.block()
+                    .call(DOUBLE, entry, &[(DOUBLE, &target), (DOUBLE, &first)])
+            }
+            None => ctx
+                .block()
+                .call(DOUBLE, "js_object_assign_fresh", &[(DOUBLE, &first)]),
+        };
+        if rest.is_empty() {
+            return Ok(acc);
+        }
+        rooting::with_rooted_accumulator(
+            ctx,
+            Repr::Boxed,
+            &acc,
+            true,
+            |ctx, acc| {
+                for (&operand, source) in rest.iter().zip(&sources[1..]) {
+                    let value = group.reread(ctx, operand)?;
+                    // `advance`: the helper returns the
+                    // post-collection target address, which goes back
+                    // into the root for the next link.
+                    let entry = super::builtin_write_guard::assign_entry(ctx, source);
+                    acc.advance(ctx, entry, &[Arg::Plain(DOUBLE, &value)]);
+                }
+                Ok(())
+            },
+            |_ctx, acc| Ok(acc.to_string()),
+        )
+    })
+}
+
+/// The brand and kind check of `guard` (a `PrivateGuard`) on its evaluated
+/// receiver `obj`; gives the receiver back, or throws TypeError.
+pub(super) fn emit_private_guard(ctx: &mut FnCtx<'_>, guard: &Expr, obj: &str) -> Result<String> {
+    let Expr::PrivateGuard {
+        class_name,
+        class_id: declaring_class_id,
+        field_name,
+        kind,
+        op,
+        receiver_is_brand_owner,
+        ..
+    } = guard
+    else {
+        anyhow::bail!("a private member access without its guard");
+    };
+    // The rooting window between these two operands is empty:
+    // loading the lexical brand context cannot collect.
+    let brand_owner = if *receiver_is_brand_owner {
+        obj.to_string()
+    } else {
+        super::this_super_call::load_private_brand_owner(ctx)
+    };
+    // Prefer the declaring class's unique HIR id carried on the node.
+    // Resolving `class_name` through `class_ids` is ambiguous: that map
+    // is keyed by name (last-writer-wins), so a minified bundle that
+    // reuses a class name would bind the brand to the wrong same-named
+    // class and reject a legal `this.#x`. Fall back to the name lookup
+    // only when the id is absent (0 = unresolved → no-op guard).
+    let class_id = if *declaring_class_id != 0 {
+        *declaring_class_id
+    } else {
+        ctx.class_ids.get(class_name).copied().unwrap_or(0)
+    };
+    let key_label = emit_string_literal_global(ctx, field_name);
+    // #10501: an instance FIELD access (kind 0, op 0/1) records no
+    // member hint, so it can own a per-site cache of its last proven
+    // receiver shape; every other kind keeps the plain guard.
+    if *kind == 0 && *op < 2 && class_id != 0 {
+        let site = emit_private_site_cache(ctx, 1);
+        let (kind, op) = (*kind, *op);
+        return Ok(emit_private_site_guard(
+            ctx,
+            obj,
+            class_id,
+            &site,
+            None,
+            |ctx| {
+                ctx.block().call(
+                    DOUBLE,
+                    "js_private_guard_site",
+                    &[
+                        (DOUBLE, obj),
+                        (DOUBLE, &brand_owner),
+                        (I32, &class_id.to_string()),
+                        (PTR, &key_label),
+                        (I32, &field_name.len().to_string()),
+                        (I32, &kind.to_string()),
+                        (I32, &op.to_string()),
+                        (PTR, &site),
+                    ],
+                )
+            },
+        ));
+    }
+    Ok(ctx.block().call(
+        DOUBLE,
+        "js_private_guard",
+        &[
+            (DOUBLE, obj),
+            (DOUBLE, &brand_owner),
+            (I32, &class_id.to_string()),
+            (PTR, &key_label),
+            (I32, &field_name.len().to_string()),
+            (I32, &kind.to_string()),
+            (I32, &op.to_string()),
+        ],
+    ))
 }

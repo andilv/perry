@@ -10,7 +10,7 @@ use super::{JSValue, LazyArrayHeader};
 /// element slot. Cold reads keep the rooted general accessor.
 // Keep the lazy hit/miss machinery outside the shared array dispatcher.
 #[inline(never)]
-pub unsafe fn lazy_get(hdr: *mut LazyArrayHeader, i: u32) -> JSValue {
+pub(crate) unsafe fn lazy_get(hdr: *mut LazyArrayHeader, i: u32) -> JSValue {
     if hdr.is_null() {
         return JSValue::undefined();
     }
@@ -46,7 +46,7 @@ pub unsafe fn lazy_get(hdr: *mut LazyArrayHeader, i: u32) -> JSValue {
 /// Cannot allocate a managed value, run user code or collect, so the caller
 /// needs no additional rooting around it.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_lazy_array_index_probe(raw: i64, idx: i64) -> f64 {
+pub(crate) unsafe extern "C" fn js_lazy_array_index_probe(raw: i64, idx: i64) -> f64 {
     let miss = f64::from_bits(crate::value::TAG_HOLE);
     if raw == 0 || !(0..=u32::MAX as i64).contains(&idx) {
         return miss;
@@ -156,7 +156,7 @@ mod tests {
     #[test]
     fn materialized_value_reads_the_live_array_after_growth() {
         let _guard = crate::gc::GcSuppressScope::new();
-        let input = format!("[{}]", vec![r#"{"id":1}"#; 12].join(","));
+        let input = format!("[{}]", [r#"{"id":1}"#; 12].join(","));
         unsafe {
             let hdr = fixture(input.as_bytes());
             let served = lazy_get(hdr, 5);
@@ -336,7 +336,7 @@ mod tests {
                 })
             });
             hdr.with_mut_ptr(|hdr| {
-                let resolved = crate::array::clean_arr_ptr_mut(hdr as *mut crate::array::ArrayHeader);
+                let resolved = crate::array::clean_arr_ptr_mut(hdr);
                 assert!(
                     crate::array::array_has_element_descriptors(resolved),
                     "the real defineProperty path must install an element descriptor in the array's layout"
@@ -408,9 +408,10 @@ mod tests {
     unsafe fn test_index_definition(receiver: f64, fields: &[(&str, f64)], reflect: bool) -> f64 {
         let scope = crate::gc::RuntimeHandleScope::new();
         let receiver = scope.root_nanbox_f64(receiver);
+        let mut fields_keep = crate::gc::RootedSlice::new();
         let fields: Vec<_> = fields
             .iter()
-            .map(|(name, value)| (*name, scope.root_nanbox_f64(*value)))
+            .map(|(name, value)| (*name, scope.root_nanbox_f64(*value).held(&mut fields_keep)))
             .collect();
         let desc = scope.root_raw_mut_ptr(crate::object::js_object_alloc(0, 0));
         for (name, value) in fields {
@@ -582,9 +583,7 @@ mod tests {
                 false,
             );
             assert_eq!(hdr.with_mut_ptr(|hdr| lazy_get(hdr, 1)).as_number(), 73.0);
-            let arr = hdr.with_mut_ptr(|hdr| {
-                crate::array::clean_arr_ptr_mut(hdr as *mut crate::array::ArrayHeader)
-            });
+            let arr = hdr.with_mut_ptr(crate::array::clean_arr_ptr_mut);
             assert!(crate::object::get_accessor_descriptor(arr as usize, "1").is_none());
             let attrs = crate::object::get_property_attrs(arr as usize, "1").unwrap();
             assert!(!attrs.writable() && !attrs.enumerable() && !attrs.configurable());

@@ -30,6 +30,7 @@ mod serde_prototypes;
 use crate::object::ObjectHeader;
 use crate::string::js_string_from_bytes;
 use crate::value::JSValue;
+pub(crate) use serde_prototypes::subclass_init as serde_subclass_init;
 
 // Symbol retention: these `#[unsafe(no_mangle)]` entry points are emitted only by
 // codegen's `node:v8` dispatch — no Rust caller references them, so the
@@ -91,9 +92,6 @@ static KEEP_V8_NAMESPACE: extern "C" fn(*const u8, usize) -> f64 = js_v8_namespa
 #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)]
 static KEEP_V8_THROW_NOT_BUILDING: extern "C" fn() -> f64 = js_v8_throw_not_building_snapshot;
-#[cfg(feature = "keepalive-anchors")]
-#[used(compiler)]
-static KEEP_V8_PROMISE_HOOK_REGISTER: extern "C" fn() -> f64 = js_v8_promise_hook_register;
 
 const TAG_UNDEFINED_BITS: u64 = 0x7FFC_0000_0000_0001;
 
@@ -208,8 +206,8 @@ fn snapshot_readable_stream(json: &str) -> f64 {
             )
         })
     });
-    let chunks = chunks.with_mut_ptr::<u8, _>(|p| JSValue::pointer(p as *mut u8).bits());
-    let opts = opts.with_mut_ptr::<u8, _>(|p| JSValue::pointer(p as *mut u8).bits());
+    let chunks = chunks.with_mut_ptr::<u8, _>(|p| JSValue::pointer(p).bits());
+    let opts = opts.with_mut_ptr::<u8, _>(|p| JSValue::pointer(p).bits());
     crate::node_stream::js_node_stream_readable_from_options(
         f64::from_bits(chunks),
         f64::from_bits(opts),
@@ -219,7 +217,7 @@ fn snapshot_readable_stream(json: &str) -> f64 {
 /// `v8.serialize(value)` → Node `Buffer` holding the structured-clone payload.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_v8_serialize(value: f64) -> f64 {
-    let bytes = crate::child_process::v8_serialize(value);
+    let bytes = crate::child_process::v8_serialize_or_throw(value);
     crate::buffer::bytes::from_slice(crate::buffer::bytes::Brand::Buffer, &bytes)
 }
 
@@ -245,6 +243,8 @@ pub extern "C" fn js_v8_get_heap_statistics() -> f64 {
     let rss = crate::process::get_rss_bytes();
     // A plausible default V8 old-space limit; not enforced by Perry.
     let heap_size_limit: u64 = 2_197_815_296;
+    let (external, _) = crate::gc::memory_usage_external();
+    let (born, _) = crate::arena::allocation_totals();
     unsafe {
         build_object(&[
             ("total_heap_size", heap_total as f64),
@@ -263,8 +263,8 @@ pub extern "C" fn js_v8_get_heap_statistics() -> f64 {
             ("number_of_detached_contexts", 0.0),
             ("total_global_handles_size", 0.0),
             ("used_global_handles_size", 0.0),
-            ("external_memory", 0.0),
-            ("total_allocated_bytes", heap_total as f64),
+            ("external_memory", external as f64),
+            ("total_allocated_bytes", born as f64),
         ])
     }
 }
@@ -408,7 +408,7 @@ unsafe fn build_v8_instance(module: &str, id: usize) -> f64 {
     crate::object::install_native_module_vtable();
     // `new v8.Serializer()` lowers straight to its factory without reading the
     // namespace, so arm the v8 attach hook before the constructor below is minted.
-    crate::object::nm_register_v8_constructor_hooks();
+    crate::object::js_nm_install_v8();
     let scope = crate::gc::RuntimeHandleScope::new();
     let constructor = crate::object::bound_native_callable_export_value(
         "v8",
@@ -446,10 +446,19 @@ unsafe fn build_v8_instance(module: &str, id: usize) -> f64 {
             prototype.get_nanbox_u64(),
         )
     });
-    obj.with_const_ptr::<ObjectHeader, _>(|obj| crate::value::js_nanbox_pointer(obj as i64))
+    obj.with_const_ptr::<ObjectHeader, _>(|obj| {
+        // Nothing allocates after this: the state's weak owner starts current.
+        crate::child_process::v8_class_instance_own(
+            module.ends_with("Serializer"),
+            id,
+            obj as usize,
+        );
+        crate::value::js_nanbox_pointer(obj as i64)
+    })
 }
 
-/// Read the registry id out of a v8 instance object's field[1].
+/// Read the registry id out of a v8 instance object's field[1], or out of the
+/// element an instance of a subclass keeps it in.
 pub(crate) fn v8_instance_id_from_value(val: f64) -> usize {
     let jsv = JSValue::from_bits(val.to_bits());
     if !jsv.is_pointer() {
@@ -457,6 +466,9 @@ pub(crate) fn v8_instance_id_from_value(val: f64) -> usize {
     }
     {
         let obj = (val.to_bits() & crate::value::POINTER_MASK) as *mut ObjectHeader;
+        if crate::object::object_member_class_id(obj) != crate::object::NATIVE_MODULE_CLASS_ID {
+            return serde_prototypes::subclass_id(val);
+        }
         let f = crate::object::js_object_get_field(obj, 1);
         if f.is_number() {
             f.as_number() as usize
@@ -480,9 +492,8 @@ pub extern "C" fn js_v8_serializer_new(default_flag: f64) -> f64 {
     unsafe { build_v8_instance(module, id) }
 }
 
-/// `new v8.Deserializer(buffer)` / `new v8.DefaultDeserializer(buffer)`.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_v8_deserializer_new(buffer: f64, default_flag: f64) -> f64 {
+/// Allocate the state of a deserializer over `buffer`, and return its id.
+fn new_deserializer_state(buffer: f64) -> usize {
     let bytes = unsafe { input_bytes(buffer) };
     let Some(bytes) = bytes else {
         crate::fs::validate::throw_type_error_with_code(
@@ -490,7 +501,13 @@ pub extern "C" fn js_v8_deserializer_new(buffer: f64, default_flag: f64) -> f64 
             "ERR_INVALID_ARG_TYPE",
         );
     };
-    let id = crate::child_process::v8_class_deserializer_new(bytes);
+    crate::child_process::v8_class_deserializer_new(bytes)
+}
+
+/// `new v8.Deserializer(buffer)` / `new v8.DefaultDeserializer(buffer)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_v8_deserializer_new(buffer: f64, default_flag: f64) -> f64 {
+    let id = new_deserializer_state(buffer);
     let module = if default_flag.to_bits() == crate::value::TAG_TRUE {
         "v8.DefaultDeserializer"
     } else {
@@ -566,10 +583,14 @@ pub(crate) fn v8_serializer_transfer_array_buffer(recv: f64, id: f64, buffer: f6
             "ERR_INVALID_ARG_TYPE",
         );
     }
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let recv = scope.root_nanbox_f64(recv);
+    let buffer = scope.root_nanbox_f64(buffer);
+    let id = as_u32(crate::builtins::js_number_coerce(id));
     crate::child_process::v8_class_serializer_transfer_array_buffer(
-        v8_instance_id_from_value(recv),
-        as_u32(crate::builtins::js_number_coerce(id)),
-        buffer,
+        v8_instance_id_from_value(recv.get_nanbox_f64()),
+        id,
+        buffer.get_nanbox_f64(),
     );
     undefined()
 }
@@ -595,10 +616,14 @@ pub(crate) fn v8_deserializer_transfer_array_buffer(recv: f64, id: f64, buffer: 
             "ERR_INVALID_ARG_TYPE",
         );
     }
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let recv = scope.root_nanbox_f64(recv);
+    let buffer = scope.root_nanbox_f64(buffer);
+    let id = as_u32(crate::builtins::js_number_coerce(id));
     crate::child_process::v8_class_deserializer_transfer_array_buffer(
-        v8_instance_id_from_value(recv),
-        as_u32(crate::builtins::js_number_coerce(id)),
-        buffer,
+        v8_instance_id_from_value(recv.get_nanbox_f64()),
+        id,
+        buffer.get_nanbox_f64(),
     );
     undefined()
 }
@@ -638,8 +663,12 @@ pub(crate) fn v8_deserializer_read_double(recv: f64) -> f64 {
 }
 
 fn read_raw<T>(recv: f64, len: f64, read: fn(usize, usize) -> Option<T>) -> T {
-    let id = v8_instance_id_from_value(recv);
+    // The length's `valueOf` can drop the last reference to the instance and
+    // collect: its state lives as long as this root.
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let recv = scope.root_nanbox_f64(recv);
     let len = crate::builtins::js_to_integer_or_infinity(len);
+    let id = v8_instance_id_from_value(recv.get_nanbox_f64());
     (len >= 0.0)
         .then(|| read(id, len as usize))
         .flatten()
@@ -715,15 +744,6 @@ pub extern "C" fn js_v8_noop_undefined() -> f64 {
     undefined()
 }
 
-/// [`js_v8_noop_undefined`] as a JS body (the function object
-/// `v8.promiseHooks.onInit(fn)` returns).
-extern "C" fn v8_noop_undefined_body(
-    _closure: *const crate::closure::ClosureHeader,
-    _this: crate::closure::JsThis,
-) -> f64 {
-    undefined()
-}
-
 /// `v8.startupSnapshot.isBuildingSnapshot()` — Node returns the *number* `0`
 /// (never building a snapshot under Perry), NOT a boolean.
 #[unsafe(no_mangle)]
@@ -748,15 +768,6 @@ pub extern "C" fn js_v8_throw_not_building_snapshot() -> f64 {
         "Operation not allowed when not building startup snapshot.",
         "ERR_NOT_BUILDING_SNAPSHOT",
     )
-}
-
-/// `v8.promiseHooks.onInit(fn)` &c. — Node returns a callable that removes the
-/// hook. We have no real promise-lifecycle hooks, so return a no-op callable so
-/// `const stop = onInit(fn); stop()` round-trips.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_v8_promise_hook_register() -> f64 {
-    let c = crate::closure::js_closure_alloc_singleton(crate::fn_info!(v8_noop_undefined_body, 0));
-    crate::value::js_nanbox_pointer(c as i64)
 }
 
 extern "C-unwind" fn gc_profiler_dispose_body(
@@ -903,7 +914,7 @@ pub extern "C" fn js_v8_gc_profiler_stop(recv: f64) -> f64 {
 /// `(new v8.GCProfiler()).stop()` report object.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_v8_gc_profiler_report() -> f64 {
-    let now = crate::clock::wall_millis();
+    let now = crate::clock::real_wall_millis();
     let statistics = crate::array::js_array_alloc(0);
     let stats_val = f64::from_bits(JSValue::pointer(statistics as *const u8).bits());
     unsafe {
@@ -919,7 +930,7 @@ pub extern "C" fn js_v8_gc_profiler_report() -> f64 {
 #[cfg(test)]
 mod heap_snapshot_options_tests {
     use super::is_valid_heap_snapshot_options;
-    use crate::value::{addr_class, POINTER_TAG};
+    use crate::value::{POINTER_TAG, addr_class};
 
     fn handle_boxed(addr: usize) -> f64 {
         f64::from_bits(POINTER_TAG | (addr as u64))

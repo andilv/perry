@@ -1,5 +1,5 @@
-//! Representation-selection Phase 2 (RFC `docs/representation-selection-rfc.md`
-//! §5.4): whole-module, ctx-free pre-pass that derives **call-site
+//! Representation-selection Phase 2 (`internals/representation.md`
+//! §4): whole-module, ctx-free pre-pass that derives **call-site
 //! representation judgments** for direct user-function calls, so codegen can
 //! emit one bounded specialized entry per function and route statically-proven
 //! sites to it with **no per-call guard**.
@@ -44,6 +44,7 @@
 //! Under-approximation is free everywhere: an unjudged/unproven site simply
 //! keeps today's boxed call path.
 
+use crate::collectors::integer_locals::IntegerInputs;
 use std::collections::{HashMap, HashSet};
 
 use perry_hir::{Expr, Module, Param, Stmt};
@@ -62,6 +63,9 @@ pub enum SpecParamRep {
     /// call site still validates that expectation with a descriptor guard;
     /// this marker only carries the profitable shape through tuple selection.
     NumberArray,
+    /// An `i64`: an integer of this interval, or the one value that stands
+    /// for `undefined` (`codegen::int_arg`). The facts prove it, never a site.
+    IntOrUndefined { lo: i64, hi: i64 },
     /// Raw `TypedArrayHeader*` of a proven non-view typed array.
     TaPtr {
         /// `perry_hir::TYPED_ARRAY_KIND_*` element kind.
@@ -80,6 +84,7 @@ impl SpecParamRep {
             Self::I32 => "i32".to_string(),
             Self::F64 => "f64".to_string(),
             Self::NumberArray => "narr".to_string(),
+            Self::IntOrUndefined { .. } => "iu".to_string(),
             Self::TaPtr { kind, const_len } => match const_len {
                 Some(len) => format!("ta{kind}x{len}"),
                 None => format!("ta{kind}"),
@@ -313,6 +318,25 @@ pub(crate) fn reassigned_locals_in_module(hir: &Module) -> HashSet<u32> {
     scan_whole_module(hir).writes
 }
 
+/// What can change a binding after a closure captured it.
+pub(crate) struct ModuleRebinds {
+    /// [`reassigned_locals_in_module`].
+    pub writes: HashSet<u32>,
+    /// `var` bindings that a closure captures and declares: locals of a
+    /// generator or async state machine. A `var` has one cell for the whole
+    /// activation, so a resume can give the cell a new value while a closure
+    /// that captured it runs; a `let` or `const` gets a new cell each time.
+    pub resumed_vars: HashSet<u32>,
+}
+
+pub(crate) fn module_rebinds(hir: &Module) -> ModuleRebinds {
+    let scan = scan_whole_module(hir);
+    ModuleRebinds {
+        writes: scan.writes,
+        resumed_vars: scan.resumed_vars,
+    }
+}
+
 /// Module-wide: the bindings that are string ACCUMULATORS — written by a
 /// self-append (`x += s`, `x = x + a + b`) AND given a string literal by some
 /// `let` initialiser or assignment (`var out; ... out = ""; ... out += s`).
@@ -339,6 +363,30 @@ pub(crate) fn string_accumulator_locals(hir: &Module) -> StringAppendLocals {
         accumulators,
         self_appended: scan.self_appends,
     }
+}
+
+/// The public names of the exported bindings a self-append writes. Codegen gives
+/// each a second getter (`symbol_names::unmarked_getter`), and the driver tells
+/// an importer that it has one (`crate::imported_append_key`).
+pub fn exported_append_targets(hir: &Module) -> HashSet<String> {
+    let targets = scan_whole_module(hir).self_appends;
+    let names: HashSet<&str> = hir
+        .init
+        .iter()
+        .filter_map(|stmt| match stmt {
+            Stmt::Let { id, name, .. } if targets.contains(id) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    hir.exports
+        .iter()
+        .filter_map(|export| match export {
+            perry_hir::Export::Named { local, exported } if names.contains(local.as_str()) => {
+                Some(exported.clone())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Module-wide string append targets: the bindings a self-append
@@ -594,6 +642,10 @@ struct ModuleScan {
     /// hoisting placeholder that precedes the declaration's own `Let` (both
     /// carry the binding's id, so `let_counts` is 2 for `var f = function(){}`).
     let_hoists: HashMap<u32, u32>,
+    /// [`ModuleRebinds::resumed_vars`].
+    resumed_vars: HashSet<u32>,
+    /// The captures of the closure being walked.
+    closure_captures: Vec<u32>,
     /// Uses of a local in any position other than `x[i]` read/write receiver
     /// or `new TypedArray(x)` constructor-argument. Such a use can't reassign
     /// the binding, but CAN change an array's length (`x.push(...)`,
@@ -696,15 +748,13 @@ fn classify_store_key(index: &Expr) -> StoreKey {
 }
 
 fn record_expr_use(e: &Expr, depth: u32, scan: &mut ModuleScan) {
-    if let Expr::Call { callee, .. } | Expr::RegionCall { callee, .. } = e {
-        if let Expr::PropertyGet {
+    if let Expr::Call { callee, .. } | Expr::RegionCall { callee, .. } = e
+        && let Expr::PropertyGet {
             object, property, ..
         } = callee.as_ref()
-        {
-            if let (Expr::LocalGet(id), "charCodeAt") = (object.as_ref(), property.as_str()) {
-                scan.cca_receivers.insert(*id);
-            }
-        }
+        && let (Expr::LocalGet(id), "charCodeAt") = (object.as_ref(), property.as_str())
+    {
+        scan.cca_receivers.insert(*id);
     }
     match e {
         Expr::LocalGet(id) => {
@@ -796,9 +846,7 @@ fn record_expr_use(e: &Expr, depth: u32, scan: &mut ModuleScan) {
         // cannot reach it — a hole this scan carried since it was written, and
         // one #7170 R1's callee proof would inherit.
         Expr::WithSet { fallback, .. } => {
-            if let perry_hir::WithSetFallback::Local(id)
-            | perry_hir::WithSetFallback::SloppyImplicit(id) = fallback
-            {
+            if let perry_hir::WithSetFallback::Local(id) = fallback {
                 scan.writes.insert(*id);
                 note_write_class(scan, *id, None);
                 scan.with_fallback_writes.insert(*id);
@@ -838,7 +886,9 @@ fn record_expr_use(e: &Expr, depth: u32, scan: &mut ModuleScan) {
                     record_expr_use(default, depth + 1, scan);
                 }
             }
+            let outer = std::mem::replace(&mut scan.closure_captures, captures.clone());
             walk_stmts(body, depth + 1, scan);
+            scan.closure_captures = outer;
             // Defaults/keys hidden in the closure expr's other children.
             perry_hir::walker::walk_expr_children(e, &mut |c| {
                 // The body statements were walked above; walk_expr_children
@@ -884,11 +934,17 @@ fn walk_stmts(stmts: &[Stmt], depth: u32, scan: &mut ModuleScan) {
 fn walk_stmt(s: &Stmt, depth: u32, scan: &mut ModuleScan) {
     match s {
         Stmt::Let {
-            id, init, mutable, ..
+            id,
+            init,
+            mutable,
+            lexical,
+            ..
         } => {
             *scan.let_counts.entry(*id).or_insert(0) += 1;
             if matches!(init, None | Some(Expr::Undefined)) {
                 *scan.let_hoists.entry(*id).or_insert(0) += 1;
+            } else if *mutable && !*lexical && scan.closure_captures.contains(id) {
+                scan.resumed_vars.insert(*id);
             }
             if depth > 0 {
                 scan.closure_refs.insert(*id);
@@ -1157,22 +1213,22 @@ fn body_integer_locals(
     written_elsewhere: &HashSet<u32>,
 ) -> HashSet<u32> {
     let binding_types = HashMap::new();
-    let numeric_locals = super::collect_numeric_typed_locals(stmts, params, &binding_types);
     let empty = HashSet::new();
     super::integer_locals::collect_integer_locals_with_seeds(
         stmts,
-        &empty,
-        &empty,
-        &empty,
-        &numeric_locals,
-        &empty,
-        &super::not_bigint_locals::NotBigIntFacts::collect(
-            stmts,
-            params,
-            &binding_types,
+        IntegerInputs {
+            flat_const_ids: &empty,
+            clamp_fn_ids: &empty,
+            arg_dependent_clamp_fn_ids: &empty,
+            seed_locals: &empty,
+            not_bigint: &super::not_bigint_locals::NotBigIntFacts::collect(
+                stmts,
+                params,
+                &binding_types,
+                written_elsewhere,
+            ),
             written_elsewhere,
-        ),
-        written_elsewhere,
+        },
     )
 }
 
@@ -1201,10 +1257,10 @@ fn judge_sites_in_body(
     let mut ready: HashSet<u32> = ta_ready_at_entry(env.ta, env.definite, body);
     for s in stmts {
         judge_stmt(s, env, env.number_arrays, &integer_locals, &ready, out);
-        if let Stmt::Let { id, .. } = s {
-            if env.ta.contains_key(id) || env.number_arrays.contains(id) {
-                ready.insert(*id);
-            }
+        if let Stmt::Let { id, .. } = s
+            && (env.ta.contains_key(id) || env.number_arrays.contains(id))
+        {
+            ready.insert(*id);
         }
     }
 }
@@ -1262,10 +1318,8 @@ fn judge_stmt(
         Stmt::Expr(e) | Stmt::Throw(e) => {
             judge_expr(e, env, number_arrays, integer_locals, ready, out)
         }
-        Stmt::Return(opt, _) => {
-            if let Some(e) = opt {
-                judge_expr(e, env, number_arrays, integer_locals, ready, out);
-            }
+        Stmt::Return(Some(e), _) => {
+            judge_expr(e, env, number_arrays, integer_locals, ready, out);
         }
         Stmt::If {
             condition,
@@ -1390,14 +1444,14 @@ fn judge_expr(
     ready: &HashSet<u32>,
     out: &mut HashMap<u32, Vec<Vec<SpecParamRep>>>,
 ) {
-    if let Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. } = e {
-        if let Expr::FuncRef(fid) = callee.as_ref() {
-            let judged: Vec<SpecParamRep> = args
-                .iter()
-                .map(|a| judge_arg(a, env, number_arrays, integer_locals, ready))
-                .collect();
-            out.entry(*fid).or_default().push(judged);
-        }
+    if let Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. } = e
+        && let Expr::FuncRef(fid) = callee.as_ref()
+    {
+        let judged: Vec<SpecParamRep> = args
+            .iter()
+            .map(|a| judge_arg(a, env, number_arrays, integer_locals, ready))
+            .collect();
+        out.entry(*fid).or_default().push(judged);
     }
     // A closure body runs at an unknown time relative to this body's
     // bindings: it is judged as its own body, ready with only the bindings
@@ -1423,9 +1477,9 @@ pub fn collect_spec_abi_facts(hir: &Module) -> SpecAbiModuleFacts {
     collect_spec_abi_facts_with(
         hir,
         &super::definite_init::collect(hir),
-        &Default::default(),
-        &Default::default(),
-        &Default::default(),
+        &std::collections::BTreeSet::new(),
+        &std::collections::BTreeSet::new(),
+        &std::collections::BTreeSet::new(),
     )
 }
 
@@ -1436,8 +1490,8 @@ pub fn collect_spec_abi_facts_with(
     hir: &Module,
     definite: &super::DefiniteInit,
     proven_int32: &std::collections::BTreeSet<u32>,
-    native_member_calls: &std::collections::BTreeSet<u32>,
-    store_keys: &std::collections::BTreeSet<u32>,
+    native_member_calls: &dyn crate::read_log::AskedIds,
+    store_keys: &dyn crate::read_log::AskedIds,
 ) -> SpecAbiModuleFacts {
     let mut scan = scan_whole_module(hir);
 
@@ -1471,18 +1525,15 @@ pub fn collect_spec_abi_facts_with(
             if let Stmt::Let {
                 id, init: Some(e), ..
             } = s
+                && scan.let_counts.get(id).copied() == Some(1)
+                && !scan.writes.contains(id)
+                && !scan.closure_refs.contains(id)
+                && let Some(len) = array_literal_len(e)
             {
-                if scan.let_counts.get(id).copied() == Some(1)
-                    && !scan.writes.contains(id)
-                    && !scan.closure_refs.contains(id)
-                {
-                    if let Some(len) = array_literal_len(e) {
-                        let exact = !scan.len_unsafe_uses.contains(id);
-                        array_literal_locals.insert(*id, exact.then_some(len));
-                        if is_number_array_literal(e) {
-                            number_array_bindings.insert(*id);
-                        }
-                    }
+                let exact = !scan.len_unsafe_uses.contains(id);
+                array_literal_locals.insert(*id, exact.then_some(len));
+                if is_number_array_literal(e) {
+                    number_array_bindings.insert(*id);
                 }
             }
         }
@@ -1506,18 +1557,16 @@ pub fn collect_spec_abi_facts_with(
                 init: Some(e),
                 ..
             } = s
+                && scan.let_counts.get(id).copied() == Some(1)
+                && !scan.writes.contains(id)
+                && !scan.closure_refs.contains(id)
+                && !scan.boxed_prealloc.contains(id)
+                && !scan.other_bindings.contains(id)
             {
-                if scan.let_counts.get(id).copied() == Some(1)
-                    && !scan.writes.contains(id)
-                    && !scan.closure_refs.contains(id)
-                    && !scan.boxed_prealloc.contains(id)
-                    && !scan.other_bindings.contains(id)
-                {
-                    if let Some(len) = typed_array_length_literal(e) {
-                        length_locals.insert(*id, Some(len));
-                    } else if operator_result_is_never_object(e) {
-                        length_locals.insert(*id, None);
-                    }
+                if let Some(len) = typed_array_length_literal(e) {
+                    length_locals.insert(*id, Some(len));
+                } else if operator_result_is_never_object(e) {
+                    length_locals.insert(*id, None);
                 }
             }
         }

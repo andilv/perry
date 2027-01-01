@@ -97,7 +97,7 @@ fn corpus_roundtrip(path: &str) {
 fn corpus_spike() {
     corpus_roundtrip(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../experiments/llvm-inprocess-spike/spike_text.ll"
+        "/tests/fixtures/llvm-corpus/spike_text.ll"
     ));
 }
 
@@ -110,7 +110,7 @@ fn corpus_spike() {
 fn corpus_exception_handling() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../experiments/llvm-inprocess-spike/eh_text.ll"
+        "/tests/fixtures/llvm-corpus/eh_text.ll"
     );
     // Assert the subject is LIVE: a corpus that lost its EH forms would
     // still round-trip, and would silently stop testing invoke.
@@ -131,7 +131,7 @@ fn corpus_exception_handling() {
 fn corpus_batch_kernel() {
     corpus_roundtrip(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../experiments/llvm-inprocess-spike/batch_kernel.ll"
+        "/tests/fixtures/llvm-corpus/batch_kernel.ll"
     ));
 }
 
@@ -140,7 +140,7 @@ fn corpus_batch_kernel() {
 // ---------------------------------------------------------------------------
 //
 // The three `corpus_*` tests above are the reader's primary gate, and they are
-// all **snapshots**: `.ll` files checked in under `experiments/`. A form the
+// all **snapshots**: `.ll` files checked in under `tests/fixtures/llvm-corpus/`. A form the
 // emitters started producing *after* those files were captured is invisible to
 // them, and the reader is only the DEFAULT for split (multi-unit) modules
 // (`native_emit::native_units_mode`) — every gap/parity fixture is a single
@@ -157,7 +157,7 @@ fn corpus_batch_kernel() {
 // than the instance: it compiles a real module through the real emitters and
 // re-parses every function it produced, so the NEXT new form fails here.
 
-use crate::{compile_module, CompileOptions};
+use crate::{CompileOptions, compile_module};
 use perry_hir::types::Type;
 use perry_hir::{Class, ClassField, Expr, Module, ModuleInitKind, Stmt};
 
@@ -370,6 +370,38 @@ entry:
 }
 "#;
     assert_eq!(roundtrip_ir(ir, "freeze_text"), 3);
+}
+
+/// `stmt/indexed_owner_window.rs` marks the last step of an element address
+/// `nusw`. The reader took the mark for a type, so a module built from lines
+/// did not compile.
+#[test]
+fn address_marks_survive_native_construction() {
+    let print = reader_module_print(
+        r#"
+define ptr @marks(ptr %p, i64 %i) {
+entry:
+  %a = getelementptr i8, ptr %p, i64 %i
+  %b = getelementptr nusw i8, ptr %a, i64 -8
+  %c = getelementptr nuw i8, ptr %b, i64 8
+  %d = getelementptr nusw nuw i8, ptr %c, i64 8
+  %e = getelementptr inbounds i8, ptr %d, i64 %i
+  %f = getelementptr inbounds nuw i8, ptr %e, i64 8
+  ret ptr %f
+}
+"#,
+    );
+    for (dst, marks) in [
+        ("a", ""),
+        ("b", "nusw "),
+        ("c", "nuw "),
+        ("d", "nusw nuw "),
+        ("e", "inbounds "),
+        ("f", "inbounds nuw "),
+    ] {
+        let line = format!("%{dst} = getelementptr {marks}i8, ptr ");
+        assert!(print.contains(&line), "{line}\n{print}");
+    }
 }
 
 /// Every function `text` defines, built by the reader over the skeleton and
@@ -681,6 +713,39 @@ fn gc_leaf_attribute_constructs_on_invoke() {
     );
 }
 
+/// An invoke of a copied statement names the function it was copied from
+/// (`inst::copied_frame_attr`), between `cold` and the leaf attribute.
+#[test]
+fn copied_frame_attribute_constructs_on_invoke() {
+    let ctx = Context::create();
+    let skeleton = "declare void @reads()\n\
+                    declare i32 @perry_eh_personality(i32, i32, i64, ptr, ptr)\n";
+    let module = crate::inprocess::parse_ir_text(&ctx, skeleton, "copied_invoke_skel")
+        .expect("skeleton parses");
+    let frame = crate::inst::copied_frame_attr("perry_fn_m__sum");
+    let function = format!(
+        "define void @trycaller() personality ptr @perry_eh_personality {{\n\
+         entry:\n\
+         \x20 invoke void @reads() cold{frame} \"gc-leaf-function\" to label %ok unwind label %pad\n\
+         ok:\n\
+         \x20 ret void\n\
+         pad:\n\
+         \x20 %lp = landingpad {{ ptr, i32 }} catch ptr null\n\
+         \x20 ret void\n\
+         }}\n"
+    );
+    predeclare_function_from_text(&ctx, &module, &function).expect("predeclare");
+    add_function_from_text(&ctx, &module, &function).unwrap_or_else(|e| panic!("{e:#}"));
+    let printed = module.print_to_string().to_string();
+    for attr in [
+        " cold ",
+        "\"perry-copied-frame\"=\"perry_fn_m__sum\"",
+        "\"gc-leaf-function\"",
+    ] {
+        assert!(printed.contains(attr), "no {attr} in\n{printed}");
+    }
+}
+
 /// Split units construct calls from lines rather than LLVM's text parser.
 /// Array admission must retain purity and the leaf contract on that path.
 #[test]
@@ -844,7 +909,7 @@ entry:
 // written down here.
 
 use crate::module::LlModule;
-use crate::types::{LlvmType, DOUBLE, F32, I1, I128, I16, I32, I64, I8, PTR, VOID};
+use crate::types::{DOUBLE, F32, I1, I8, I16, I32, I64, I128, LlvmType, PTR, VOID};
 use inkwell::values::AnyValue;
 
 /// `(type, token)` for every constant operand form perry-codegen emits in a

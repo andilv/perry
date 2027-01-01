@@ -166,9 +166,18 @@ fn a_by_value_call_of_an_undeclared_native_trips_its_module() {
     let (tsv, _txt, stdout) = compile(
         dir.path(),
         &[
-            ("sorts.ts", "const box: any[] = [[3, 1, 2], \"s\"];\nexport const ORDER = box[0].sort();\n"),
-            ("pushes.ts", "function grow(x: any, v: number) { x.push(v); return x; }\nexport const LIST = grow([1], 2);\n"),
-            ("main.ts", "import { ORDER } from \"./sorts\";\nimport { LIST } from \"./pushes\";\nconsole.log(ORDER.join(\",\"), LIST.join(\",\"));\n"),
+            (
+                "sorts.ts",
+                "const box: any[] = [[3, 1, 2], \"s\"];\nexport const ORDER = box[0].sort();\n",
+            ),
+            (
+                "pushes.ts",
+                "function grow(x: any, v: number) { x.push(v); return x; }\nexport const LIST = grow([1], 2);\n",
+            ),
+            (
+                "main.ts",
+                "import { ORDER } from \"./sorts\";\nimport { LIST } from \"./pushes\";\nconsole.log(ORDER.join(\",\"), LIST.join(\",\"));\n",
+            ),
         ],
     );
     assert_eq!(stdout, "1,2,3 1,2\n");
@@ -195,8 +204,14 @@ fn a_call_of_an_undeclared_native_value_trips_its_module() {
     let (tsv, _txt, stdout) = compile(
         dir.path(),
         &[
-            ("calls.ts", "function apply(g: (x: number) => string, v: number): string { return g(v); }\nconst o: any = { a: 1 };\nexport const S: string = apply(o.toString, 1);\n"),
-            ("main.ts", "import { S } from \"./calls\";\nconsole.log(S);\n"),
+            (
+                "calls.ts",
+                "function apply(g: (x: number) => string, v: number): string { return g(v); }\nconst o: any = { a: 1 };\nexport const S: string = apply(o.toString, 1);\n",
+            ),
+            (
+                "main.ts",
+                "import { S } from \"./calls\";\nconsole.log(S);\n",
+            ),
         ],
     );
     assert_eq!(stdout, "[object Undefined]\n");
@@ -291,8 +306,14 @@ fn a_throwing_init_trips_only_its_module() {
     let (_tsv, _txt, stdout) = compile(
         dir.path(),
         &[
-            ("table.ts", "export const GRID = [[1, 2], [3]];\nexport const TOTAL = GRID.length + 5;\n"),
-            ("bad.ts", "export const XS: number[] = [1];\nif (XS.length > 0) {\n  throw 7;\n}\n"),
+            (
+                "table.ts",
+                "export const GRID = [[1, 2], [3]];\nexport const TOTAL = GRID.length + 5;\n",
+            ),
+            (
+                "bad.ts",
+                "export const XS: number[] = [1];\nif (XS.length > 0) {\n  throw 7;\n}\n",
+            ),
             (
                 "main.ts",
                 "import { TOTAL } from \"./table\";\nasync function main() {\n  try {\n    await import(\"./bad\");\n    console.log(\"no throw\");\n  } catch (e) {\n    console.log(\"caught\", e);\n  }\n}\nconsole.log(TOTAL);\nmain();\n",
@@ -363,7 +384,9 @@ fn a_literal_worker_turns_cteval_off() {
 #[test]
 fn a_computed_import_turns_cteval_off() {
     assert_off(
-        &format!("{HEAD}{NAME}console.log(WIDTHS[3]);\nif (WIDTHS[3] === 0) import(n).then((m: any) => console.log(typeof m));\n"),
+        &format!(
+            "{HEAD}{NAME}console.log(WIDTHS[3]);\nif (WIDTHS[3] === 0) import(n).then((m: any) => console.log(typeof m));\n"
+        ),
         BY_NAME,
     );
 }
@@ -371,7 +394,9 @@ fn a_computed_import_turns_cteval_off() {
 #[test]
 fn a_computed_get_builtin_module_turns_cteval_off() {
     assert_off(
-        &format!("{HEAD}{NAME}const wt: any = process.getBuiltinModule(n);\nconsole.log(WIDTHS[3], typeof wt);\n"),
+        &format!(
+            "{HEAD}{NAME}const wt: any = process.getBuiltinModule(n);\nconsole.log(WIDTHS[3], typeof wt);\n"
+        ),
         BY_NAME,
     );
 }
@@ -380,7 +405,9 @@ fn a_computed_get_builtin_module_turns_cteval_off() {
 fn a_loader_held_as_a_value_turns_cteval_off() {
     // A ⊤ callee: the loader is read as a value and called through it.
     assert_off(
-        &format!("{HEAD}{NAME}const load: any = process.getBuiltinModule;\nconsole.log(WIDTHS[3], typeof load.call(process, n));\n"),
+        &format!(
+            "{HEAD}{NAME}const load: any = process.getBuiltinModule;\nconsole.log(WIDTHS[3], typeof load.call(process, n));\n"
+        ),
         BY_NAME,
     );
 }
@@ -389,7 +416,9 @@ fn a_loader_held_as_a_value_turns_cteval_off() {
 fn a_computed_global_read_turns_cteval_off() {
     // A ⊤ callee reached through the global object by a run-time key.
     assert_off(
-        &format!("{HEAD}{NAME}const key = [\"pro\", \"cess\"].join(\"\");\nconst p: any = (globalThis as any)[key];\nconsole.log(WIDTHS[3], typeof p.getBuiltinModule(n));\n"),
+        &format!(
+            "{HEAD}{NAME}const key = [\"pro\", \"cess\"].join(\"\");\nconst p: any = (globalThis as any)[key];\nconsole.log(WIDTHS[3], typeof p.getBuiltinModule(n));\n"
+        ),
         BY_NAME,
     );
 }
@@ -397,7 +426,9 @@ fn a_computed_global_read_turns_cteval_off() {
 #[test]
 fn a_create_require_turns_cteval_off() {
     assert_off(
-        &format!("{HEAD}import {{ createRequire }} from \"node:module\";\n{NAME}const r = createRequire(import.meta.url);\nconsole.log(WIDTHS[3], typeof r(n));\n"),
+        &format!(
+            "{HEAD}import {{ createRequire }} from \"node:module\";\n{NAME}const r = createRequire(import.meta.url);\nconsole.log(WIDTHS[3], typeof r(n));\n"
+        ),
         BY_NAME,
     );
 }
@@ -421,7 +452,9 @@ fn perry_thread_agents_turn_cteval_off() {
 #[test]
 fn process_held_as_a_value_turns_cteval_off() {
     assert_off(
-        &format!("{HEAD}{NAME}const p: any = process;\nconsole.log(WIDTHS[3], typeof p.getBuiltinModule(n));\n"),
+        &format!(
+            "{HEAD}{NAME}const p: any = process;\nconsole.log(WIDTHS[3], typeof p.getBuiltinModule(n));\n"
+        ),
         BY_NAME,
     );
 }
@@ -429,7 +462,9 @@ fn process_held_as_a_value_turns_cteval_off() {
 #[test]
 fn the_global_object_held_as_a_value_turns_cteval_off() {
     assert_off(
-        &format!("{HEAD}{NAME}const g: any = globalThis;\nconsole.log(WIDTHS[3], typeof g.process.getBuiltinModule(n));\n"),
+        &format!(
+            "{HEAD}{NAME}const g: any = globalThis;\nconsole.log(WIDTHS[3], typeof g.process.getBuiltinModule(n));\n"
+        ),
         BY_NAME,
     );
 }
@@ -438,7 +473,9 @@ fn the_global_object_held_as_a_value_turns_cteval_off() {
 fn the_function_constructor_by_value_turns_cteval_off() {
     // Dynamic code reached without naming `eval` or `Function`.
     assert_off(
-        &format!("{HEAD}{NAME}const F: any = (() => 0).constructor;\nconsole.log(WIDTHS[3], typeof F(\"return process\")().getBuiltinModule(n));\n"),
+        &format!(
+            "{HEAD}{NAME}const F: any = (() => 0).constructor;\nconsole.log(WIDTHS[3], typeof F(\"return process\")().getBuiltinModule(n));\n"
+        ),
         BY_NAME,
     );
 }
@@ -579,7 +616,7 @@ fn compile_mode(dir: &Path, cteval: Option<&str>) -> (String, String, String) {
 /// CTEVAL is on by default: with `PERRY_CTEVAL` unset the pure table module is
 /// imaged (the verify run attaches its roots and finds no diff), the compile
 /// prints nothing about it and leaves no report beside the executable. Needs
-/// the runner archives beside the runtime (scripts/build_cteval_runtime.sh).
+/// the runner archives beside the runtime (scripts/build/cteval_runtime.sh).
 #[test]
 fn cteval_is_on_by_default_and_quiet() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -618,4 +655,123 @@ fn perry_cteval_zero_turns_it_off() {
         !verify.contains("cteval verify: attached"),
         "imaged with PERRY_CTEVAL=0\n{stderr}\n{verify}"
     );
+}
+
+/// Helpers that loop over a typed array are copied into the functions of a
+/// module that runs at build time: the image holds what the copies computed,
+/// and the program goes on with it at run time.
+#[test]
+fn a_module_with_copied_loop_helpers_is_imaged() {
+    let table = r#"// Runs at build time: its helpers are copied into `build` and `mix`.
+function fill(a: Uint8Array, n: number, v: number): void { for (let i = 0; i < n; i++) a[i] = (i ^ (v << 1)) & 255; }
+function sum(a: Uint8Array, n: number): number { let s = 0; for (let i = 0; i < n; i++) s = s ^ (a[i] << (i & 7)); return s; }
+function both(a: Uint8Array, n: number): number { let s = 0; for (let i = 0; i < n; i++) s = (s << 1) ^ a[i]; return s; }
+function build(v: number): Uint8Array {
+  const a = new Uint8Array(6000);
+  for (let r = 1; r < 4; r++) { fill(a, 1500 * r, v ^ r); a[r] = sum(a, 40 * r) & 255; a[r + 9] = both(a, 9) & 255; }
+  return a;
+}
+export const table = build(5);
+export const small = build(11);
+export function mix(n: number): number { let r = 0; for (let j = 0; j < 3; j++) { r = r ^ both(table, n + j); fill(small, n, j + 1); r = r ^ sum(small, n); } return r; }
+"#;
+    let main = r#"import { table, small, mix } from "./tables.ts";
+console.log(table[1], table[2], table[3], table[10], table[21], table[5999], small[4], small[11]);
+for (let n = 0; n < 6100; n += 700) console.log(n, mix(n), table[n], small[n]);
+"#;
+    let expected = "13 14 222 6 25 0 20 27\n0 25 12 16\n700 1403961436 176 172\n1400 -1254440910 116 104\n2100 1420580798 56 36\n2800 -984956232 252 224\n3500 1403729748 160 188\n4200 356161482 100 120\n4900 498 0 0\n5600 0 0 0\n";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_tsv, _txt, stdout) = compile(dir.path(), &[("main.ts", main), ("tables.ts", table)]);
+    assert_eq!(image_status(dir.path(), "tables_ts"), "imaged");
+    assert_eq!(stdout, expected);
+    let out = Command::new(env!("CARGO_BIN_EXE_perry"))
+        .current_dir(dir.path())
+        .env("PERRY_CTEVAL", "1")
+        .env("PERRY_INLINE_LOOP_HELPER", "diag")
+        .args(["compile", "main.ts", "-o", "again", "--no-cache"])
+        .output()
+        .expect("run perry compile");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    for name in ["fill", "sum", "both"] {
+        let line = format!("# loop helper {name} copied");
+        assert!(stderr.contains(&line), "no copy of {name}\n{stderr}");
+    }
+}
+
+/// A program that takes uncaught errors evaluates its modules under a trap.
+/// Its pure modules run at build time all the same. An error there reaches no
+/// listener: the module runs again at run time, where its error does.
+#[test]
+fn a_program_with_an_uncaught_exception_listener_is_imaged() {
+    let table = r#"export const WIDTHS = new Uint8Array(4);
+WIDTHS[3] = 7;
+export const GRID = [[1, 2], [3, [4, 5]], []];
+"#;
+    let bad = r#"export const BAD = new Uint8Array(2);
+if (BAD.length === 2) throw new Error("bad table");
+"#;
+    let listener = r#"process.on("uncaughtException", (e) => console.log("caught", (e as Error).message));
+"#;
+    let main = r#"console.log(WIDTHS[3]);
+setTimeout(() => console.log("later"), 1);
+throw new Error("top level");
+"#;
+    for (imports, expected) in [
+        ("", "7\ncaught top level\nlater\n"),
+        ("import \"./bad.ts\";\n", "caught bad table\n"),
+    ] {
+        let main = format!(
+            "import \"./listener.ts\";\nimport {{ WIDTHS }} from \"./table.ts\";\n{imports}{main}"
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_tsv, _txt, stdout) = compile(
+            dir.path(),
+            &[
+                ("table.ts", table),
+                ("listener.ts", listener),
+                ("bad.ts", bad),
+                ("main.ts", main.as_str()),
+            ],
+        );
+        assert_eq!(image_status(dir.path(), "table_ts"), "imaged");
+        if !imports.is_empty() {
+            assert_eq!(image_status(dir.path(), "bad_ts"), "not-imaged trip:throw");
+        }
+        assert_eq!(stdout, expected);
+    }
+}
+
+/// An image holds a large typed array behind its own header, a fresh one has
+/// its bytes in a native block: code that knows such an array's length still
+/// asks the header where they are (codegen `expr::fixed_owner`).
+#[test]
+fn a_large_typed_array_of_an_imaged_module_is_read_where_it_is() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let main = "import { get, put, sum } from \"./t.ts\";\nconsole.log(get(7), sum());\nput(9, 200);\nconsole.log(get(9), get(6000), sum());\n";
+    let table = "const T = new Uint8Array(6000);\nfor (let i = 0; i < 6000; i++) T[i] = (i * 3) & 255;\n\
+export function get(i: number): number { return T[i]; }\n\
+export function put(i: number, v: number): void { T[i] = v; }\n\
+export function sum(): number { let s = 0; for (let i = 0; i < 6000; i++) s += T[i]; return s; }\n";
+    let (_tsv, _txt, stdout) = compile(dir.path(), &[("main.ts", main), ("t.ts", table)]);
+    assert_eq!(image_status(dir.path(), "t_ts"), "imaged");
+    assert_eq!(stdout, "21 762712\n200 undefined 762885\n");
+}
+
+/// In an import cycle a module's init calls the entry module, so an image can
+/// also hold what entry code makes: the entry asks the header there too.
+#[test]
+fn a_large_typed_array_that_entry_code_made_at_build_time() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let main = "import { table, one, at } from \"./dep.ts\";\n\
+export function make(): Uint8Array { const a = new Uint8Array(5000); a[1] = 7; return a; }\n\
+export function plain(): Uint8Array { return new Uint8Array(5000); }\n\
+const mine = table;\nconst own = one;\n\
+function read(i: number): number { return mine[i] + own[i]; }\n\
+let s = 0;\nfor (let i = 0; i < 5000; i++) s += read(i);\nconsole.log(s, read(130), at(4999));\n";
+    let dep = "import { make, plain } from \"./main.ts\";\nexport const table = make();\nexport const one = plain();\n\
+for (let i = 0; i < 5000; i++) table[i] = i & 127;\nexport function at(i: number): number { return table[i]; }\n";
+    let (tsv, _txt, stdout) = compile(dir.path(), &[("main.ts", main), ("dep.ts", dep)]);
+    assert_eq!(stdout, "317020 2 7\n");
+    assert_eq!(verdict(&tsv, "dep_ts")[1], "yes", "{tsv}");
+    assert_eq!(image_status(dir.path(), "dep_ts"), "imaged");
 }

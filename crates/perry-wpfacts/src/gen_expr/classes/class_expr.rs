@@ -1,7 +1,8 @@
 //! A class expression's evaluation (rule C: one class object per evaluation).
 
-use crate::model::*;
 use crate::r#gen::{Fx, Gen};
+use crate::gen_expr::properties::stores::StoreOwner;
+use crate::model::*;
 use perry_hir::Expr;
 
 impl<'a> Gen<'a> {
@@ -110,10 +111,17 @@ impl<'a> Gen<'a> {
                 // Rule C (DECISIONS 251): one template, one class object per
                 // evaluation. Rule ONCE: an expression whose first evaluation
                 // is the shared class, evaluated at most once (at loop depth
-                // 0 of an at-most-once body), has only that evaluation.
+                // 0 of an at-most-once body), has only that evaluation. An
+                // inlined factory copies the expression, so two calls of it
+                // are two evaluations of the template at one site each.
+                let site = std::ptr::from_ref(e).addr();
+                let only_site = self
+                    .resolve_class_name(mi, template)
+                    .is_none_or(|tm| *self.class_eval_site.entry(tm).or_insert(site) == site);
                 let once = shared_first_evaluation.is_some()
                     && self.at_most_once_pos
-                    && self.loop_depth == 0;
+                    && self.loop_depth == 0
+                    && only_site;
                 let publish = |g: &mut Self| {
                     if let Some(tm) = g.resolve_class_name(mi, template) {
                         g.m.tmpls[tm as usize].per_evaluation = true;
@@ -139,7 +147,17 @@ impl<'a> Gen<'a> {
                     // the binding: the binding holds the cell (DECISIONS 50).
                     let l = self.local(mi, *id);
                     if self.cell_locals.contains(&(mi, *id)) {
-                        self.store(fx, l, Key::any(), cv, "owner[0]=".into(), None, false);
+                        self.store(
+                            fx,
+                            l,
+                            Key::any(),
+                            cv,
+                            "owner[0]=".into(),
+                            StoreOwner {
+                                owner: None,
+                                birth: false,
+                            },
+                        );
                     } else {
                         self.m.edge(cv, l);
                         // The store happens before the statics run, so a
@@ -149,15 +167,19 @@ impl<'a> Gen<'a> {
                 }
                 for (name, v) in named_statics {
                     let vn = self.expr(fx, v);
-                    let a = self.m.atom(name);
+                    // A `#x` is stored under the class's private key, which its
+                    // reads use (ECMA-262 DefineField: PrivateFieldAdd).
+                    let a = self.static_field_atom(mi, template, name);
                     self.store(
                         fx,
                         cv,
                         Key::Named(a),
                         vn,
                         format!("static.{name}"),
-                        None,
-                        false,
+                        StoreOwner {
+                            owner: None,
+                            birth: false,
+                        },
                     );
                 }
                 // ComputedPropertyName of each field (ECMA-262 15.7.10
@@ -165,11 +187,21 @@ impl<'a> Gen<'a> {
                 // definition.
                 for (_, v) in computed_keys {
                     let k = self.expr(fx, v);
-                    self.to_property_key(k);
+                    self.convert_to_property_key(k);
                 }
                 for (_, v) in computed_statics {
                     let vn = self.expr(fx, v);
-                    self.store(fx, cv, Key::any(), vn, "static[k]".into(), None, false);
+                    self.store(
+                        fx,
+                        cv,
+                        Key::any(),
+                        vn,
+                        "static[k]".into(),
+                        StoreOwner {
+                            owner: None,
+                            birth: false,
+                        },
+                    );
                 }
                 // Each static block runs at this evaluation with `this` the
                 // evaluated class object: codegen calls the template's block
@@ -193,9 +225,7 @@ impl<'a> Gen<'a> {
                     let v = self.expr(fx, p);
                     let publish = |g: &mut Self| {
                         let tm = g.resolve_class_name(mi, template);
-                        if !g.parent_to_cell(mi, template, tm, v) {
-                            g.feed_parent(v, tm, "E11 class expression with an evaluated parent");
-                        }
+                        g.feed_parent(v, tm, "E11 class expression with an evaluated parent");
                     };
                     #[cfg(test)]
                     self.packet_class_effect(

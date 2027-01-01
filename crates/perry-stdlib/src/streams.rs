@@ -27,13 +27,12 @@ use errors::{stream_range_error_with_code, stream_type_error, stream_type_error_
 use perry_runtime::closure::{JsFunctionInfo, JsThis};
 use perry_runtime::{ArrayHeader, ClosureHeader, JSValue, ObjectHeader, Promise, StringHeader};
 use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
 use std::sync::Mutex;
 // Calls that allocate or mutate runtime-owned values must cross the stable C ABI. A shared stdlib still contains fallback Rust runtime glue for generic
 // monomorphizations; direct Rust calls would allocate into that image's arena
 // instead of the process-wide runtime provider.
-// `Promise` crosses this boundary by pointer only: both sides are this workspace's
-// Rust and never read its fields through the declaration.
-#[allow(improper_ctypes)]
+// `Promise` reaches Rust-only types, so its pointer crosses untyped.
 unsafe extern "C" {
     #[link_name = "js_array_alloc"]
     fn provider_js_array_alloc(capacity: u32) -> *mut ArrayHeader;
@@ -41,14 +40,10 @@ unsafe extern "C" {
     fn provider_js_array_push(array: *mut ArrayHeader, value: JSValue) -> *mut ArrayHeader;
     #[link_name = "js_array_get"]
     fn provider_js_array_get(array: *const ArrayHeader, index: u32) -> JSValue;
-    #[link_name = "js_array_is_array"]
-    fn provider_js_array_is_array(value: f64) -> f64;
     #[link_name = "js_array_length"]
     fn provider_js_array_length(array: *const ArrayHeader) -> u32;
     #[link_name = "js_array_push_f64"]
     fn provider_js_array_push_f64(array: *mut ArrayHeader, value: f64) -> *mut ArrayHeader;
-    #[link_name = "js_iterator_to_array"]
-    fn provider_js_iterator_to_array(iterator: f64) -> *mut ArrayHeader;
     #[link_name = "js_assimilate_thenable"]
     fn provider_js_assimilate_thenable(value: f64) -> f64;
     #[link_name = "js_closure_alloc"]
@@ -91,7 +86,7 @@ unsafe extern "C" {
     #[link_name = "js_object_set_keys"]
     fn provider_js_object_set_keys(object: *mut ObjectHeader, keys: *mut ArrayHeader);
     #[link_name = "js_promise_mark_internally_handled"]
-    fn provider_js_promise_mark_internally_handled(promise: *mut Promise);
+    fn provider_js_promise_mark_internally_handled(promise: *mut c_void);
     #[link_name = "js_native_call_value"]
     fn provider_js_native_call_value(
         function: f64,
@@ -108,29 +103,30 @@ unsafe extern "C" {
     #[link_name = "js_ffi_root_scope_exit"]
     fn provider_js_ffi_root_scope_exit(base: usize);
     #[link_name = "js_promise_new"]
-    fn provider_js_promise_new() -> *mut Promise;
-    #[link_name = "js_promise_all"]
-    fn provider_js_promise_all(promises: *const ArrayHeader) -> *mut Promise;
+    fn provider_js_promise_new() -> *mut c_void;
+    #[cfg(test)]
     #[link_name = "js_promise_reason"]
-    fn provider_js_promise_reason(promise: *mut Promise) -> f64;
+    fn provider_js_promise_reason(promise: *mut c_void) -> f64;
     #[link_name = "js_promise_reject"]
-    fn provider_js_promise_reject(promise: *mut Promise, reason: f64);
+    fn provider_js_promise_reject(promise: *mut c_void, reason: f64);
+    #[link_name = "js_promise_rejected"]
+    fn provider_js_promise_rejected(reason: f64) -> *mut c_void;
     #[link_name = "js_promise_resolve"]
-    fn provider_js_promise_resolve(promise: *mut Promise, value: f64);
+    fn provider_js_promise_resolve(promise: *mut c_void, value: f64);
     #[link_name = "js_promise_resolve_with_promise"]
-    fn provider_js_promise_resolve_with_promise(outer: *mut Promise, inner: *mut Promise);
+    fn provider_js_promise_resolve_with_promise(outer: *mut c_void, inner: *mut c_void);
     #[link_name = "js_promise_run_microtasks"]
     fn provider_js_promise_run_microtasks() -> i32;
     #[link_name = "js_promise_state"]
-    fn provider_js_promise_state(promise: *mut Promise) -> i32;
+    fn provider_js_promise_state(promise: *mut c_void) -> i32;
     #[link_name = "js_promise_then"]
     fn provider_js_promise_then(
-        promise: *mut Promise,
+        promise: *mut c_void,
         on_fulfilled: *const ClosureHeader,
         on_rejected: *const ClosureHeader,
-    ) -> *mut Promise;
+    ) -> *mut c_void;
     #[link_name = "js_promise_value"]
-    fn provider_js_promise_value(promise: *mut Promise) -> f64;
+    fn provider_js_promise_value(promise: *mut c_void) -> f64;
     #[link_name = "js_string_from_bytes"]
     fn provider_js_string_from_bytes(data: *const u8, len: u32) -> *mut StringHeader;
     #[link_name = "js_value_is_promise"]
@@ -155,20 +151,12 @@ fn js_array_get(array: *const ArrayHeader, index: u32) -> JSValue {
     provider_call!(provider_js_array_get(array, index))
 }
 
-fn js_array_is_array(value: f64) -> f64 {
-    provider_call!(provider_js_array_is_array(value))
-}
-
 fn js_array_length(array: *const ArrayHeader) -> u32 {
     provider_call!(provider_js_array_length(array))
 }
 
 fn js_array_push_f64(array: *mut ArrayHeader, value: f64) -> *mut ArrayHeader {
     provider_call!(provider_js_array_push_f64(array, value))
-}
-
-fn js_iterator_to_array(iterator: f64) -> *mut ArrayHeader {
-    provider_call!(provider_js_iterator_to_array(iterator))
 }
 
 fn js_assimilate_thenable(value: f64) -> f64 {
@@ -224,7 +212,7 @@ fn js_object_set_keys(object: *mut ObjectHeader, keys: *mut ArrayHeader) {
 }
 
 fn js_promise_mark_internally_handled(promise: *mut Promise) {
-    provider_call!(provider_js_promise_mark_internally_handled(promise))
+    provider_call!(provider_js_promise_mark_internally_handled(promise.cast()))
 }
 
 /// Call `function` with `this` bound to `receiver` (a method call of a
@@ -244,27 +232,39 @@ fn js_native_call_value(
 }
 
 fn js_promise_new() -> *mut Promise {
-    provider_call!(provider_js_promise_new())
+    provider_call!(provider_js_promise_new()).cast()
 }
 
-fn js_promise_all(promises: *const ArrayHeader) -> *mut Promise {
-    provider_call!(provider_js_promise_all(promises))
-}
-
+#[cfg(test)]
 fn js_promise_reason(promise: *mut Promise) -> f64 {
-    provider_call!(provider_js_promise_reason(promise))
+    provider_call!(provider_js_promise_reason(promise.cast()))
 }
 
 fn js_promise_reject(promise: *mut Promise, reason: f64) {
-    provider_call!(provider_js_promise_reject(promise, reason))
+    #[cfg(test)]
+    let (promise, reason) = pipe_gc::collect_at_rejection(promise, reason);
+    provider_call!(provider_js_promise_reject(promise.cast(), reason))
+}
+
+/// A new promise rejected with `reason`; the reason stays rooted across the
+/// promise's allocation.
+fn js_promise_rejected(reason: f64) -> *mut Promise {
+    #[cfg(test)]
+    let (_, reason) = pipe_gc::collect_at_rejection(std::ptr::null_mut(), reason);
+    provider_call!(provider_js_promise_rejected(reason)).cast()
 }
 
 fn js_promise_resolve(promise: *mut Promise, value: f64) {
-    provider_call!(provider_js_promise_resolve(promise, value))
+    #[cfg(test)]
+    let (promise, value) = pipe_gc::collect_at_resolution(promise, value);
+    provider_call!(provider_js_promise_resolve(promise.cast(), value))
 }
 
 fn js_promise_resolve_with_promise(outer: *mut Promise, inner: *mut Promise) {
-    provider_call!(provider_js_promise_resolve_with_promise(outer, inner))
+    provider_call!(provider_js_promise_resolve_with_promise(
+        outer.cast(),
+        inner.cast()
+    ))
 }
 
 fn js_promise_run_microtasks() -> i32 {
@@ -272,7 +272,7 @@ fn js_promise_run_microtasks() -> i32 {
 }
 
 fn js_promise_state(promise: *mut Promise) -> i32 {
-    provider_call!(provider_js_promise_state(promise))
+    provider_call!(provider_js_promise_state(promise.cast()))
 }
 
 fn js_promise_then(
@@ -280,11 +280,16 @@ fn js_promise_then(
     on_fulfilled: *const ClosureHeader,
     on_rejected: *const ClosureHeader,
 ) -> *mut Promise {
-    provider_call!(provider_js_promise_then(promise, on_fulfilled, on_rejected))
+    provider_call!(provider_js_promise_then(
+        promise.cast(),
+        on_fulfilled,
+        on_rejected
+    ))
+    .cast()
 }
 
 fn js_promise_value(promise: *mut Promise) -> f64 {
-    provider_call!(provider_js_promise_value(promise))
+    provider_call!(provider_js_promise_value(promise.cast()))
 }
 
 fn js_string_from_bytes(data: *const u8, len: u32) -> *mut StringHeader {
@@ -305,11 +310,11 @@ pub(crate) fn internal_promise() -> *mut Promise {
     p
 }
 
-unsafe fn try_call_stream_action(callback: i64, reason: f64) -> Result<f64, u64> {
+unsafe fn try_call_stream_action(callback: i64, receiver: f64, reason: f64) -> Result<f64, u64> {
     perry_runtime::exception::catch_js_throw(|| {
         js_closure_call1(
             callback as *const ClosureHeader,
-            perry_runtime::closure::plain_call_receiver(),
+            JsThis::from_f64(receiver),
             reason,
         )
     })
@@ -325,34 +330,15 @@ unsafe fn stream_action_promise(result: f64) -> Option<*mut Promise> {
     (!promise.is_null()).then_some(promise)
 }
 
-unsafe fn settle_stream_action_promise(promise: *mut Promise, actions: &[*mut Promise]) {
-    match actions {
-        [] => js_promise_resolve(promise, f64::from_bits(TAG_UNDEFINED)),
-        [action] => js_promise_resolve_with_promise(promise, *action),
-        _ => {
-            // Each push can collect: the array lives in a root slot and is
-            // re-read before every use. Its capacity covers every push, so it
-            // never reallocates away from the rooted object.
-            let base = provider_call!(provider_js_ffi_root_scope_enter());
-            let array = js_array_alloc(actions.len() as u32);
-            let slot = provider_call!(provider_js_ffi_root_push_nanbox(
-                JSValue::pointer(array as *const u8).bits()
-            ));
-            for action in actions {
-                let values = (provider_call!(provider_js_ffi_root_get_nanbox(slot)) & POINTER_MASK)
-                    as *mut ArrayHeader;
-                js_array_push(values, JSValue::pointer(*action as *const u8));
-            }
-            let values = (provider_call!(provider_js_ffi_root_get_nanbox(slot)) & POINTER_MASK)
-                as *mut ArrayHeader;
-            provider_call!(provider_js_ffi_root_scope_exit(base));
-            let all = js_promise_all(values);
-            js_promise_resolve_with_promise(promise, all);
-        }
+unsafe fn settle_stream_action_promise(promise: *mut Promise, action: Option<*mut Promise>) {
+    match action {
+        None => js_promise_resolve(promise, f64::from_bits(TAG_UNDEFINED)),
+        Some(action) => js_promise_resolve_with_promise(promise, action),
     }
 }
 
 mod byob;
+mod byte_transfer;
 mod state;
 #[cfg(test)]
 pub(crate) use state::stream_registry_presence_for_test;
@@ -365,55 +351,60 @@ mod controller;
 mod from_source;
 mod gc;
 mod idalloc;
+pub(crate) mod inspect;
 mod native;
 mod objects;
 mod pipe;
 #[cfg(test)]
-mod pipe_gc;
+pub(crate) mod pipe_gc;
 mod pull;
+/// `PERRY_JSON_PATH=1`, read once: the traced calls run per chunk.
+fn trace_calls() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("PERRY_JSON_PATH").as_deref() == Ok("1"));
+    *ON
+}
+pub(super) use pull::maybe_pull;
 use pull::{close_pending, error_pending, invoke_start};
-pub(super) use pull::{maybe_pull, maybe_pull_force};
 mod readable;
 #[cfg(test)]
 use controller::readable_controller_enqueue_error;
-use controller::{
-    error_readable_stream, invalid_size_message, readable_strategy_size_to_number,
-    throw_invalid_readable_strategy_size,
-};
-pub use controller::{
+use controller::{error_readable_stream, invalid_size_message};
+pub(crate) use controller::{
     js_readable_stream_controller_close, js_readable_stream_controller_desired_size,
     js_readable_stream_controller_enqueue, js_readable_stream_controller_error,
 };
-#[cfg(test)]
-use from_source::call_iterator_next;
 pub(crate) use from_source::has_async_iterator;
-pub use from_source::{
-    js_jsx_render_stream_from_value, js_readable_stream_from_blob,
-    js_readable_stream_from_iterable, js_readable_stream_from_response,
-};
+pub(crate) use from_source::{js_jsx_render_stream_from_value, js_readable_stream_from_iterable};
+pub use from_source::{js_readable_stream_from_blob, js_readable_stream_from_response};
 pub(crate) use readable::{
     alloc_closed_readable, alloc_errored_readable, alloc_readable_from_bytes,
 };
-pub use readable::{
+pub(crate) use readable::{
     js_readable_stream_cancel, js_readable_stream_deferred_byte_source,
     js_readable_stream_get_reader, js_readable_stream_get_reader_with_options,
     js_readable_stream_locked, js_readable_stream_new, js_readable_stream_new_from_source_object,
-    js_readable_stream_new_with_source_type, js_readable_stream_new_with_strategy_and_source_type,
 };
-use readable::{js_readable_stream_cancel_inner, js_string_value_to_string, value_string_equals};
+use readable::{
+    js_readable_stream_cancel_inner, js_string_value_bytes, js_string_value_to_string,
+    value_string_equals,
+};
 mod reader;
-pub use reader::{
+pub(crate) use reader::{
     js_readable_stream_values, js_reader_cancel, js_reader_closed, js_reader_read,
     js_reader_release_lock,
 };
 mod pipe_through;
+#[cfg(test)]
+pub(crate) use native::collected_len;
 pub(crate) use native::{
-    alloc_native_readable, bind_native_dropped, collect_body, native_alive, native_capacity,
-    native_enqueue, native_stream, release_native, take_native_promise,
+    alloc_native_readable, bind_native_dropped, cancel_body, collect_body, discard_body,
+    native_alive, native_capacity, native_enqueue, native_stream, release_native,
+    take_native_promise, uint8_chunk, upload_chunk,
 };
-pub use pipe_through::{
-    js_readable_stream_pipe_through, js_readable_stream_pipe_through_pair,
-    js_readable_stream_pipe_through_validate,
+pub(crate) use pipe_through::proxy_readable;
+pub(crate) use pipe_through::{
+    js_readable_stream_pipe_through_pair, js_readable_stream_pipe_through_validate,
 };
 #[cfg(test)]
 use pipe_through::{pipe_through_signal_error, pipe_through_validation_error};
@@ -426,20 +417,12 @@ pub(crate) mod tests;
 mod transform;
 mod writable;
 
-pub use tee::js_readable_stream_tee;
+pub(crate) use tee::js_readable_stream_tee;
 pub(crate) use tee::tee_readable_stream;
-use tee::{tee_branches_of, tee_error_branches, tee_source_of};
+use tee::{tee_branches_of, tee_source_of};
 
-pub use self::byob::{
-    js_readable_stream_controller_byob_request, js_readable_stream_get_byob_reader,
-    js_reader_read_with_view,
-};
 use self::gc::ensure_gc_registered;
 pub(crate) use self::strategy::parse_strategy_value;
-pub use self::strategy::{
-    js_byte_length_queuing_strategy_new, js_count_queuing_strategy_new,
-    js_streams_strategy_high_water_mark,
-};
 
 pub(crate) use self::expando::stream_expando_get;
 #[cfg(test)]
@@ -450,25 +433,25 @@ pub(crate) use self::prototypes::install_stream_prototypes;
 pub(crate) use self::state::transform_side_tables_hold_for_test;
 use self::subclass::{box_promise, js_stream_unwrap_handle};
 pub(crate) use self::subclass::{dispatch_stream_method, dispatch_stream_property};
-pub use self::subclass::{
-    js_readable_stream_subclass_init, js_stream_handle_is_registered, js_stream_handle_kind,
-    js_transform_stream_subclass_init, js_writable_stream_subclass_init,
-};
-pub use self::transform::{
+pub use self::subclass::{js_stream_handle_is_registered, js_stream_handle_kind};
+pub use self::transform::js_stream_web_text_encoder_stream_new;
+pub(crate) use self::transform::{
     js_stream_web_compression_stream_new, js_stream_web_decompression_stream_new,
-    js_stream_web_text_decoder_stream_new, js_stream_web_text_encoder_stream_new,
-    js_transform_stream_new, js_transform_stream_new_from_transformer_object,
-    js_transform_stream_readable, js_transform_stream_writable,
+    js_stream_web_text_decoder_stream_new, js_transform_stream_new,
+    js_transform_stream_new_from_transformer_object, js_transform_stream_readable,
+    js_transform_stream_writable,
 };
-use self::transform::{transform_close, transform_writable_for_readable, transform_write};
-pub use self::writable::{
+pub use self::writable::js_writable_stream_throw_invalid_sink;
+pub(crate) use self::writable::{
     js_writable_stream_abort, js_writable_stream_close, js_writable_stream_get_writer,
     js_writable_stream_locked, js_writable_stream_new, js_writable_stream_new_from_sink_object,
-    js_writable_stream_new_with_sink_type, js_writable_stream_throw_invalid_sink, js_writer_abort,
-    js_writer_close, js_writer_closed, js_writer_desired_size, js_writer_ready,
+    js_writer_abort, js_writer_close, js_writer_closed, js_writer_desired_size, js_writer_ready,
     js_writer_release_lock, js_writer_write,
 };
-use self::writable::{js_writable_stream_abort_inner, writable_stream_write};
+use self::writable::{
+    js_writable_stream_abort_inner, writable_close_propagating, writable_has_backpressure,
+    writable_stream_write,
+};
 
 const TAG_UNDEFINED: u64 = 0x7FFC_0000_0000_0001;
 const TAG_NULL: u64 = 0x7FFC_0000_0000_0002;
@@ -486,7 +469,7 @@ enum ReadableState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WritableState {
     Writable,
-    Closing,
+    Erroring,
     Closed,
     Errored,
 }
@@ -499,20 +482,6 @@ fn readable_clear_algorithms(stream_id: usize) {
 /// ClearAlgorithms of `stream_id`'s writable controller.
 pub(super) fn writable_clear_algorithms(stream_id: usize) {
     with_ws(WsRef(stream_id), |s| s.clear_algorithms());
-}
-
-/// TransformStreamDefaultControllerClearAlgorithms for the TransformStream
-/// whose writable side is `writable_id` (a no-op for a plain writable): runs
-/// with the sink close algorithm (after flush), the sink abort algorithm
-/// (abort, readable cancel, terminate) and TransformStreamError.
-pub(super) fn transform_clear_algorithms(writable_id: usize) {
-    let Some(transform) = transform_of_writable(WsRef(writable_id)) else {
-        return;
-    };
-    with_ts(transform, |t| {
-        t.transform_cb = 0;
-        t.flush_cb = 0;
-    });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -533,7 +502,10 @@ struct TextDecoderState {
 }
 
 enum NativeTransformKind {
-    TextEncoder,
+    /// The high surrogate a chunk ended with waits for the next chunk.
+    TextEncoder {
+        high: Option<u16>,
+    },
     TextDecoder(TextDecoderState),
     /// `codec` is chosen when the stream is constructed, so a program links
     /// only the codecs its `CompressionStream` / `DecompressionStream`
@@ -636,40 +608,78 @@ pub(crate) fn errored_readable_reason(stream: RsRef) -> Option<f64> {
     .flatten()
 }
 
-/// The error a readable stream ended with, if any. A stream built from an
-/// iterable that threw keeps it in `pending_error_after_chunks` until a reader
-/// has popped the queued chunks, so check both.
-pub(crate) fn readable_stream_error(stream: RsRef) -> Option<f64> {
-    with_rs(stream, |s| match s.state {
-        ReadableState::Errored => Some(f64::from_bits(s.error_value())),
-        _ => s.pending_error_after_chunks().map(f64::from_bits),
+/// Whether a closed stream that nobody read holds a chunk that no body takes.
+pub(crate) fn buffers_a_bad_chunk(stream: RsRef) -> bool {
+    let is_bad = |chunk: f64| {
+        let is = |answer: f64| answer.to_bits() == TAG_TRUE;
+        perry_runtime::validators::is_key(chunk)
+            || !(JSValue::from_bits(chunk.to_bits()).is_any_string()
+                || is(perry_runtime::object::js_util_types_is_array_buffer_view(
+                    chunk,
+                ))
+                || is(perry_runtime::object::js_util_types_is_any_array_buffer(
+                    chunk,
+                )))
+    };
+    with_rs(stream, |s| {
+        s.state == ReadableState::Closed
+            && !s.disturbed
+            && s.reader_handle().is_none()
+            && (0..s.chunk_count()).any(|k| is_bad(s.chunk_at(k)))
     })
-    .flatten()
+    .unwrap_or(false)
+}
+
+/// Whether a reader can still get something `stream` does not hold yet: more
+/// chunks, or the error it ends with.
+pub(crate) fn readable_is_live(stream: RsRef) -> bool {
+    with_rs(stream, |s| {
+        s.state == ReadableState::Readable || s.pending_error_after_chunks().is_some()
+    })
+    .unwrap_or(false)
 }
 
 // #1545: ONE id allocator shared across all five Web Streams registries.
 // Stream handles are `POINTER_TAG` registry handles in their own sub-band of
 // the handle band (`stream_value` / `stream_id`), disjoint from the
 // Fetch/native/proxy ids, so the runtime's small-handle dispatch routes
-// dynamic calls like `src.pipeThrough(ts).getReader()`. #6602: ids of
-// terminal objects recycle through `idalloc` so the finite band survives
-// long-running servers.
+// dynamic calls like `src.pipeThrough(ts).getReader()`. `idalloc` gives an id
+// out again once a full trace found nothing that names it.
 use self::idalloc::next_stream_id;
+pub(crate) use self::idalloc::register_handle_trace;
 
 // ─────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────
 
-unsafe fn closure_from_bits(bits: u64) -> i64 {
-    if bits == TAG_UNDEFINED || bits == TAG_NULL || bits == 0 {
+/// The closure of the callback member `name` of an underlying source, sink or
+/// transformer; 0 when it is absent. As in node every falsy value is absent and
+/// any other value is a TypeError; `start` is bound, so its error is `bind`'s.
+unsafe fn callback_closure(value: f64, name: &str) -> i64 {
+    if perry_runtime::value::js_is_truthy(value) == 0 {
         return 0;
     }
-    let top = bits >> 48;
-    if top >= 0x7FF8 {
-        (bits & POINTER_MASK) as i64
-    } else {
-        0
+    if name.ends_with(".start") && perry_runtime::closure::extract_closure_ptr(value).is_null() {
+        throw_type_error("Bind must be called on a function");
     }
+    present_callback_closure(value, name)
+}
+
+/// [`callback_closure`] of a member that only `undefined` leaves out.
+unsafe fn present_callback_closure(value: f64, name: &str) -> i64 {
+    if value.to_bits() == TAG_UNDEFINED {
+        return 0;
+    }
+    perry_runtime::validators::validate_function(value, name);
+    (value.to_bits() & POINTER_MASK) as i64
+}
+
+/// [`callback_closure`] of several rooted members.
+unsafe fn callback_closures<const N: usize>(
+    values: [perry_runtime::gc::RuntimeHandle<'_>; N],
+    names: [&str; N],
+) -> [i64; N] {
+    std::array::from_fn(|i| callback_closure(values[i].get_nanbox_f64(), names[i]))
 }
 
 /// Keep stream-family ref `id` in capture `index` of `closure` as its traced
@@ -723,16 +733,12 @@ pub(crate) unsafe fn alloc_uint8array_from_bytes(bytes: &[u8]) -> u64 {
 }
 
 unsafe fn read_bytes_from_chunk(chunk_bits: u64) -> Option<Vec<u8>> {
+    let chunk_bits = perry_runtime::value::flat_string_bits(chunk_bits);
     let top = chunk_bits >> 48;
-    let addr = if top == 0x7FFD || top == 0x7FFF {
-        (chunk_bits & POINTER_MASK) as usize
-    } else if top == 0
-        && perry_runtime::value::addr_class::is_above_handle_band(chunk_bits as usize)
-    {
-        chunk_bits as usize
-    } else {
+    if top != 0x7FFD && !perry_runtime::value::is_heap_string_bits(chunk_bits) {
         return None;
-    };
+    }
+    let addr = (chunk_bits & POINTER_MASK) as usize;
     if !perry_runtime::value::addr_class::is_above_handle_band(addr) {
         return None;
     }
@@ -744,32 +750,14 @@ unsafe fn read_bytes_from_chunk(chunk_bits: u64) -> Option<Vec<u8>> {
     })
 }
 
-unsafe fn raw_pointer_addr(bits: u64) -> Option<usize> {
+unsafe fn pointer_addr(bits: u64) -> Option<usize> {
+    let bits = perry_runtime::value::flat_string_bits(bits);
     let top = bits >> 48;
-    if top == 0x7FFD || top == 0x7FFF {
+    if top == 0x7FFD || perry_runtime::value::is_heap_string_bits(bits) {
         Some((bits & POINTER_MASK) as usize)
-    } else if top == 0 && perry_runtime::value::addr_class::is_above_handle_band(bits as usize) {
-        Some(bits as usize)
     } else {
         None
     }
-}
-
-unsafe fn is_byte_stream_enqueue_chunk(chunk_bits: u64) -> bool {
-    let Some(addr) = raw_pointer_addr(chunk_bits) else {
-        return false;
-    };
-    perry_runtime::typedarray_hook_slots::lookup_typed_array_kind(addr).is_some()
-        || perry_runtime::buffer::is_data_view(addr)
-        || perry_runtime::buffer::is_uint8array_buffer(addr)
-        || (perry_runtime::buffer::is_registered_buffer(addr)
-            && !perry_runtime::buffer::is_any_array_buffer(addr))
-}
-
-unsafe fn make_error_with_message(msg: &str) -> u64 {
-    let s = js_string_from_bytes(msg.as_ptr(), msg.len() as u32);
-    let err = perry_runtime::error::js_error_new_with_message(s);
-    JSValue::pointer(err as *const u8).bits()
 }
 
 unsafe fn make_type_error_with_message(msg: &str) -> u64 {
@@ -795,9 +783,33 @@ unsafe fn throw_range_error_with_code(message: &str, code: &'static str) -> ! {
     perry_runtime::exception::throw_core(err)
 }
 
+/// Reject `promise` with a new TypeError. The error's allocation can collect:
+/// `promise` is rooted across it here, and a caller that uses its promise
+/// after this call reads it back from its own root.
 unsafe fn reject_type_error(promise: *mut Promise, message: &str) {
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let promise = scope.root_raw_mut_ptr(promise);
+    #[cfg(test)]
+    pipe_gc::collect_at(pipe_gc::Point::RejectedPromise);
     let err = make_type_error_with_message(message);
-    js_promise_reject(promise, f64::from_bits(err));
+    js_promise_reject(promise.get_raw_mut_ptr(), f64::from_bits(err));
+}
+
+/// A refusal's answer: a promise rejected with a new TypeError. The error is
+/// made first and the promise after it, so no promise is held across the
+/// error's allocation (the promise's own allocation roots the error). Called
+/// with no stream registry lock held: the root scan takes those locks.
+unsafe fn rejected_type_error(message: &str) -> *mut Promise {
+    #[cfg(test)]
+    pipe_gc::collect_at(pipe_gc::Point::RejectedPromise);
+    js_promise_rejected(f64::from_bits(make_type_error_with_message(message)))
+}
+
+/// [`rejected_type_error`] with a Node error `code`.
+unsafe fn rejected_type_error_with_code(message: &str, code: &'static str) -> *mut Promise {
+    #[cfg(test)]
+    pipe_gc::collect_at(pipe_gc::Point::RejectedPromise);
+    js_promise_rejected(f64::from_bits(make_type_error_with_code(message, code)))
 }
 
 unsafe fn throw_invalid_arg_type(message: &str) -> ! {
@@ -858,17 +870,10 @@ fn alloc_readable_owned(
 }
 
 fn readable_high_water_mark(hwm: f64, is_byte_stream: bool) -> f64 {
-    // Byte streams default to highWaterMark 0 (per spec — no eager pull at
-    // construction; the first pull fires when a read request arrives, #4915).
-    // Default streams keep the legacy clamp-to-1 behavior.
+    // With highWaterMark 0, a byte stream's default, only a waiting read
+    // calls `pull()`.
     if hwm.is_nan() {
-        if is_byte_stream {
-            0.0
-        } else {
-            1.0
-        }
-    } else if !is_byte_stream && hwm <= 0.0 {
-        1.0
+        if is_byte_stream { 0.0 } else { 1.0 }
     } else {
         hwm.max(0.0)
     }
@@ -876,7 +881,9 @@ fn readable_high_water_mark(hwm: f64, is_byte_stream: bool) -> f64 {
 
 #[cfg(test)]
 fn alloc_writable(write_cb: i64, close_cb: i64, abort_cb: i64, hwm: f64) -> usize {
-    alloc_writable_with_strategy(write_cb, close_cb, abort_cb, hwm, 0)
+    let id = alloc_writable_with_strategy(write_cb, close_cb, abort_cb, hwm, 0);
+    with_ws(WsRef(id), |s| s.started = true);
+    id
 }
 
 fn alloc_writable_with_strategy(
@@ -886,16 +893,10 @@ fn alloc_writable_with_strategy(
     hwm: f64,
     strategy_size_cb: i64,
 ) -> usize {
-    let scope = perry_runtime::gc::RuntimeHandleScope::new();
-    let callbacks = [write_cb, close_cb, abort_cb, strategy_size_cb]
-        .map(|cb| scope.root_raw_mut_ptr(cb as *mut ClosureHeader));
+    // An owed handle trace runs here: no table lock is held.
+    idalloc::birth_point();
     let id = next_stream_id();
-    let ready = scope.root_raw_mut_ptr(internal_promise());
-    let closed = scope.root_raw_mut_ptr(internal_promise());
-    js_promise_resolve(ready.get_raw_mut_ptr(), f64::from_bits(TAG_UNDEFINED));
-    let [write_cb, close_cb, abort_cb, strategy_size_cb] =
-        callbacks.map(|cb| cb.get_raw_mut_ptr::<ClosureHeader>() as i64);
-    let high_water_mark = if hwm.is_nan() || hwm <= 0.0 { 1.0 } else { hwm };
+    let high_water_mark = if hwm.is_nan() { 1.0 } else { hwm.max(0.0) };
     insert_ws(
         WsRef(id),
         WritableStreamData::new(
@@ -904,8 +905,6 @@ fn alloc_writable_with_strategy(
             abort_cb,
             strategy_size_cb,
             high_water_mark,
-            ready.get_raw_mut_ptr(),
-            closed.get_raw_mut_ptr(),
         ),
     );
     id
@@ -929,10 +928,9 @@ pub(super) unsafe fn acquire_reader(r: RsRef, byob: bool) -> Result<ReaderRef, A
     if s.reader_handle().is_some() {
         return Err(AcquireError::Locked);
     }
-    let (state, error) = (s.state, s.error_value());
-    drop(rec);
+    let (state, error, drained) = (s.state, s.error_value(), s.chunks_empty());
     let closed_p = internal_promise();
-    if state == ReadableState::Closed {
+    if state == ReadableState::Closed && drained {
         js_promise_resolve(closed_p, f64::from_bits(TAG_UNDEFINED));
     } else if state == ReadableState::Errored {
         js_promise_reject(closed_p, f64::from_bits(error));
@@ -943,7 +941,8 @@ pub(super) unsafe fn acquire_reader(r: RsRef, byob: bool) -> Result<ReaderRef, A
 }
 
 pub(crate) use self::subclass::{
-    alloc_read_body_stream, drain_readable_into_bytes, is_readable_stream, readable_body_state,
+    alloc_read_body_stream, body_chunk_bytes, drain_readable_into_bytes, is_readable_stream,
+    readable_body_state,
 };
 
 #[cfg(test)]
@@ -1003,12 +1002,10 @@ mod handle_boundary_tests {
 
     #[test]
     fn blob_and_response_bridge_results_are_tagged() {
-        unsafe {
-            let blob = js_readable_stream_from_blob(0.0);
-            assert!(stream_id(blob) >= STREAM_HANDLE_ID_START);
-            #[cfg(not(feature = "web-fetch"))]
-            assert!(stream_id(js_readable_stream_from_response(0.0)) >= STREAM_HANDLE_ID_START);
-            assert_eq!(stream_id(STREAM_HANDLE_ID_START as f64), 0);
-        }
+        let blob = js_readable_stream_from_blob(0.0);
+        assert!(stream_id(blob) >= STREAM_HANDLE_ID_START);
+        #[cfg(not(feature = "web-fetch"))]
+        assert!(stream_id(js_readable_stream_from_response(0.0)) >= STREAM_HANDLE_ID_START);
+        assert_eq!(stream_id(STREAM_HANDLE_ID_START as f64), 0);
     }
 }

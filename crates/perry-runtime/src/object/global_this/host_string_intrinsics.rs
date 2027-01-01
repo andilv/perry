@@ -138,9 +138,6 @@ pub(crate) fn primitive_get_with_receiver(target: f64, key: f64, receiver: f64) 
         receiver.get_nanbox_f64(),
     ))
 }
-pub(crate) fn primitive_symbol_get(receiver: f64, key: f64) -> Option<f64> {
-    primitive_get_with_receiver(receiver, key, receiver)
-}
 pub(crate) unsafe fn try_call_key(
     receiver: f64,
     key: f64,
@@ -219,9 +216,9 @@ fn converted(args: &[f64], plain_call: bool) -> f64 {
         return text("");
     };
     if plain_call && unsafe { crate::symbol::js_is_symbol(value) } != 0 {
-        return crate::value::js_nanbox_string(
-            unsafe { crate::symbol::js_symbol_to_string(value) } as i64,
-        );
+        return crate::value::js_nanbox_string(unsafe {
+            crate::symbol::js_symbol_to_string(value)
+        });
     }
     to_string(value)
 }
@@ -232,13 +229,14 @@ extern "C" fn string_call(_closure: *const ClosureHeader, _this: JsThis, rest: f
     let args = scope.root_nanbox_f64_slice(&args);
     let args = RuntimeHandleScope::refreshed_nanbox_f64_slice(&args);
     if !crate::gc::host_active() {
-        return super::builtin_thunks::global_this_string_thunk(
-            _closure,
-            _this,
-            args.first()
-                .copied()
-                .unwrap_or_else(|| f64::from_bits(crate::value::TAG_UNDEFINED)),
-        );
+        return unsafe {
+            super::builtin_thunks::global_this_string_thunk(
+                _closure,
+                _this,
+                args.as_ptr(),
+                args.len(),
+            )
+        };
     }
     converted(&args, true)
 }

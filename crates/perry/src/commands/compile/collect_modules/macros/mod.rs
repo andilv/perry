@@ -1,13 +1,13 @@
 //! Expand attributed macro calls before their modules enter the runtime graph.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use std::path::Path;
-use swc_common::{Globals, Mark, Span, SyntaxContext, GLOBALS};
+use swc_common::{GLOBALS, Globals, Mark, Span, SyntaxContext};
 use swc_ecma_ast::{self as ast, Pass};
 use swc_ecma_transforms_base::resolver;
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
-use super::super::{cached_resolve_import, CompilationContext};
+use super::ModuleWalk;
 
 mod arguments;
 mod runner;
@@ -175,12 +175,11 @@ fn check_escapes(module: &ast::Module) -> Result<()> {
                 return;
             }
             for specifier in &export.specifiers {
-                if let ast::ExportSpecifier::Named(named) = specifier {
-                    if !named.is_type_only {
-                        if let ast::ModuleExportName::Ident(name) = &named.orig {
-                            self.visit_expr(&ast::Expr::Ident(name.clone()));
-                        }
-                    }
+                if let ast::ExportSpecifier::Named(named) = specifier
+                    && !named.is_type_only
+                    && let ast::ModuleExportName::Ident(name) = &named.orig
+                {
+                    self.visit_expr(&ast::Expr::Ident(name.clone()));
                 }
             }
         }
@@ -217,23 +216,29 @@ fn check_escapes(module: &ast::Module) -> Result<()> {
 pub(super) fn expand(
     module: &ast::Module,
     importer: &Path,
-    ctx: &mut CompilationContext,
+    ctx: &mut ModuleWalk<'_>,
 ) -> Result<Option<ast::Module>> {
     if !module.body.iter().any(|item| matches!(item, ast::ModuleItem::ModuleDecl(ast::ModuleDecl::Import(import)) if is_macro(import))) {
         return Ok(None);
     }
     expand_with(module, |module, calls| {
-        if ctx.macro_import_stack.iter().any(|path| path == importer) {
+        if ctx
+            .config
+            .macro_import_stack
+            .iter()
+            .any(|path| path == importer)
+        {
             bail!(
                 "cyclic macro expansion in {} (import stack: {:?})",
                 importer.display(),
-                ctx.macro_import_stack
+                ctx.config.macro_import_stack
             );
         }
         let mut paths = Vec::new();
         for call in calls {
-            let (path, _) =
-                cached_resolve_import(&call.specifier, importer, ctx).with_context(|| {
+            let (path, _) = ctx
+                .resolve_import(&call.specifier, importer)
+                .with_context(|| {
                     format!(
                         "cannot resolve macro import {:?} in {}",
                         call.specifier,
@@ -243,13 +248,16 @@ pub(super) fn expand(
             paths.push(path);
         }
         let _ = module;
-        runner::execute(
+        let mut executed = false;
+        let values = runner::execute(
             importer,
             calls,
             &paths,
-            &ctx.macro_import_stack,
-            &mut ctx.has_build_time_execution,
-        )
+            ctx.config.macro_import_stack,
+            &mut executed,
+        );
+        ctx.out.has_build_time_execution |= executed;
+        values
     })
     .with_context(|| format!("expanding macro imports in {}", importer.display()))
     .map(Some)

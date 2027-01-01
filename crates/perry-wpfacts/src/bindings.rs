@@ -6,17 +6,15 @@
 //! receiver is `LocalGet(id)` or `This`; HIR property sets carry no source
 //! offset, so the binding (not the site) is the key.
 
-use crate::model::{Model, NodeId, TmplId, TmplKind, Tok, TokKind, TOP};
-use crate::pts::{FxHashMap, FxHashSet};
 use crate::r#gen::Gen;
+use crate::model::{Model, NodeId, TOP, TmplId, TmplKind, Tok, TokKind};
+use crate::owner_writes::OwnerWrites;
+use crate::pts::{FxHashMap, FxHashSet};
 
 /// `PERRY_FACTS_INSTANCE_NODES=0`: a binding's facts are read off its
 /// shared node alone (`BindingNodes`), as before the join.
 pub fn instance_nodes_enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_FACTS_INSTANCE_NODES").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    perry_hir::fact_flags::switch_on("PERRY_FACTS_INSTANCE_NODES")
 }
 
 /// The nodes a binding's values live in. The body of a summarized function
@@ -57,8 +55,9 @@ pub(crate) fn binding_reads(g: &Gen) -> FxHashSet<NodeId> {
     s.extend(
         g.m.funcs
             .iter()
-            .filter(|f| f.func_id != u32::MAX)
-            .map(|f| f.this),
+            .enumerate()
+            .filter(|(_, f)| f.func_id != u32::MAX)
+            .map(|(i, _)| g.body_this(i as crate::model::FnIdx)),
     );
     for (_, _, args) in &g.call_args_at {
         s.extend(args.iter().copied());
@@ -69,6 +68,20 @@ pub(crate) fn binding_reads(g: &Gen) -> FxHashSet<NodeId> {
     }
     s.remove(&crate::model::NO_NODE);
     s
+}
+
+/// Every Array `nodes` hold is one no code outside the program can reach
+/// (not escaped, not HARD), and none holds the unknown value: only compiled
+/// code can give such an Array an own `@@iterator` or another prototype, which
+/// is [`Model::array_iteration_writes`]'s claim. No node at all proves nothing.
+fn unheld_arrays(m: &Model, nodes: &[NodeId]) -> bool {
+    !nodes.is_empty()
+        && nodes.iter().all(|&n| {
+            m.nodes[n as usize].pts.to_sorted().into_iter().all(|t| {
+                t != crate::model::TOP
+                    && (!m.walks_as_array(t) || !m.is_escaped(t) && !m.hard.contains_key(&t))
+            })
+        })
 }
 
 impl<'m> BindingNodes<'m> {
@@ -154,15 +167,14 @@ pub(crate) fn bodies_of(m: &Model, n: NodeId) -> Vec<BodyRef> {
     }
     let mut out: Vec<BodyRef> = Vec::new();
     for t in node.pts.to_sorted() {
-        // A marker beside its values, or a closed function's parameter
-        // marker (the site rule skips it: `derive::callee_set`).
-        if t != TOP && (m.beside_values(t) || m.closed_marker(t)) {
-            continue;
-        }
         let TokKind::Func(f, _) = m.toks[t as usize] else {
             return Vec::new();
         };
         let fi = &m.funcs[f as usize];
+        // A generator object is no function (`derive::callee::callee_set`).
+        if fi.gen_step() && !m.gencallee_sabotage {
+            return Vec::new();
+        }
         let closure = m.closures.contains(&f);
         if fi.func_id == u32::MAX || !(closure || m.decls.contains(&f)) {
             return Vec::new();
@@ -190,6 +202,10 @@ pub(crate) fn bodies_of_fns(
     let mut out: Vec<BodyRef> = Vec::new();
     for f in fs {
         let fi = &m.funcs[f as usize];
+        // A generator object is no function (`derive::callee::callee_set`).
+        if fi.gen_step() && !m.gencallee_sabotage {
+            return Vec::new();
+        }
         let closure = m.closures.contains(&f);
         if fi.func_id == u32::MAX || !(closure || m.decls.contains(&f)) {
             return Vec::new();
@@ -217,40 +233,25 @@ fn bodies_with_contracts(g: &Gen, nodes: &[NodeId]) -> Vec<BodyRef> {
     }
     let mut out = Vec::new();
     for t in tokens_of(m, nodes) {
-        if t != TOP && (m.beside_values(t) || m.closed_marker(t)) {
-            continue;
-        }
         let TokKind::Func(f, _) = m.toks[t as usize] else {
             return Vec::new();
         };
         let fi = &m.funcs[f as usize];
+        // A generator object is no function (`derive::callee::callee_set`).
+        if fi.gen_step() && !m.gencallee_sabotage {
+            return Vec::new();
+        }
         // Contextual values share this stand-in's immutable emitted origin.
-        let Some(c) = g.stand_in_fc.get(&fi.token) else {
-            let closure = m.closures.contains(&f);
-            if fi.func_id == u32::MAX || !(closure || m.decls.contains(&f)) {
-                return Vec::new();
-            }
-            out.push(BodyRef {
-                module: fi.module,
-                func_id: fi.func_id,
-                params: fi.params.len() as u32,
-                plain: fi.rest.is_none() && !fi.has_arguments,
-                closure,
-            });
-            continue;
-        };
-        let Some((path, func_id, closure)) = &c.compiled_body else {
+        let closure = m.closures.contains(&f);
+        if fi.func_id == u32::MAX || !(closure || m.decls.contains(&f)) {
             return Vec::new();
-        };
-        let Some(module) = g.modules.iter().position(|(p, _)| *p == path) else {
-            return Vec::new();
-        };
+        }
         out.push(BodyRef {
-            module: module as u32,
-            func_id: *func_id,
-            params: c.params.len() as u32,
-            plain: !c.rest && !c.variadic,
-            closure: *closure,
+            module: fi.module,
+            func_id: fi.func_id,
+            params: fi.params.len() as u32,
+            plain: fi.rest.is_none() && !fi.has_arguments,
+            closure,
         });
     }
     out.sort();
@@ -495,12 +496,15 @@ pub struct BindingFacts {
     /// Number it holds is an integer, never `-0`, in `[lo, hi]`. `None`: no
     /// such bound. Read beside `prims` and `other`.
     pub int_range: Option<(i64, i64)>,
+    /// Without `int_range`: the interval of its shared node, where only
+    /// instance copies lack one. No proof, a price input (`int_webs`).
+    pub price_range: Option<(i64, i64)>,
     /// It holds only strings and ordinary Array births: its `length` is a
     /// Number (a String's code-unit count, an Array's non-configurable
     /// `length`), whatever its declared type says.
     pub length_number: bool,
     /// Every value it holds is an `arguments` object (`TmplKind::Args`
-    /// tokens only: no primitive, no ⊤, no bare marker, at least one
+    /// tokens only: no primitive, no ⊤, at least one
     /// value). It picks the read arm that the object's birth word guards
     /// (rule R-ARGS-REP); the guard, not this fact, carries correctness.
     pub args_only: bool,
@@ -522,6 +526,9 @@ pub struct BindingFacts {
     /// Every value it holds is `true`, `false`, `undefined` or `null`
     /// (`booleans::holds_or_nullish`): its truthiness is `word == TAG_TRUE`.
     pub nullish_booleans: bool,
+    /// Unknown code holds no Array it may hold ([`unheld_arrays`]); kept only
+    /// where unknown code may run ([`crate::ProgramFacts::arrays_may_be_held`]).
+    pub unheld_arrays: bool,
     /// It holds only plain Arrays whose length nothing changes while its
     /// function runs (`held_lengths`): a loop of that function may hold
     /// `x.length` across its calls.
@@ -556,43 +563,14 @@ pub struct IndexedOwner {
     /// no `transfer`, transfer list or resize reaches them). Not
     /// `exact_len`: that is the birth length, which a detach drops to 0.
     pub fixed_len: Option<u32>,
+    /// With `fixed_len`: the path of the module whose code gives birth to
+    /// every value; `None` when more than one does.
+    pub birth_module: Option<String>,
     pub allocations: Vec<String>,
     /// Rule R-SEAL-NAME: a value was written under a name no object on its
     /// chain declares (`Model::seal_named`). The seal holds, but a store
     /// under a primitive key may run a setter of that name: no quiet store.
     pub named: bool,
-}
-
-/// Only real stores revoke the metadata contract. Native reads may seed
-/// primitive values on field observation nodes; that is not a program write.
-pub(crate) fn owner_metadata_written(m: &Model, tm: u32) -> bool {
-    let numeric_key = |site: &u32| {
-        // A fill push (`push_fills`) stores an element, nothing else.
-        m.push_fill_sites.contains_key(site)
-            // Rule R-SEAL-NAME: every application of the site on the
-            // template was under a number-only key (rule NUMAPP,
-            // `any_writer_objs` bit 8 clear). The `undefined`, `null` and
-            // Boolean members of its key are named stores of their own
-            // (`apply_indexed`), judged by name (`Model::seal_name`).
-            || m.any_writer_objs.get(&(tm, *site)).is_some_and(|&b| b & 8 == 0)
-            || m.stores[*site as usize].key_value.is_some_and(|n| {
-                let n = &m.nodes[n as usize];
-                n.prim == crate::model::prim::NUM
-                    && n.pts
-                        .to_sorted()
-                        .into_iter()
-                        .all(|v| v != TOP && m.beside_values(v))
-            })
-    };
-    if m.any_writers.get(&tm).is_some_and(|w| {
-        w.ctor
-            .iter()
-            .chain(w.post.iter().map(|(s, _)| s))
-            .any(|s| !numeric_key(s))
-    }) {
-        return true;
-    }
-    m.tmpls.get(tm as usize).is_some_and(|t| t.named_writes)
 }
 
 /// The birth argument node `n` holds at least one primitive and no object
@@ -601,20 +579,19 @@ pub(crate) fn owner_metadata_written(m: &Model, tm: u32) -> bool {
 /// sealed owner here.
 fn length_birth(m: &Model, n: NodeId) -> bool {
     let src = &m.nodes[n as usize];
-    src.prim != 0
-        && crate::ta_elements::primitive_birth(src.prim)
-        && src
-            .pts
-            .to_sorted()
-            .into_iter()
-            .all(|v| v != TOP && m.beside_values(v))
+    src.prim != 0 && crate::ta_elements::primitive_birth(src.prim) && src.pts.is_empty()
 }
 
-pub(crate) fn sealed_owner(m: &Model, t: u32) -> Option<(u32, u8)> {
+pub(crate) fn sealed_owner(w: &OwnerWrites<'_>, t: u32) -> Option<(u32, u8)> {
+    let m = w.model();
     let TokKind::Obj(tm, _) = m.toks[t as usize] else {
         return None;
     };
-    if (m.hard.contains_key(&t) || m.escaped.contains_key(&t)) && !m.seal_setter_sabotage(t) {
+    // Rule TA-ATTACHED: a plain owner is attached. The array and every
+    // buffer it views are neither escaped nor HARD, so no `transfer`,
+    // transfer list, byte stream or resize reaches its storage, through
+    // itself or through a view of it.
+    if !m.ta_attached(t) && !m.owner_props_sabotage {
         return None;
     }
     if let Some(n) = m.ta_birth_input.get(&tm) {
@@ -624,7 +601,7 @@ pub(crate) fn sealed_owner(m: &Model, t: u32) -> Option<(u32, u8)> {
     } else if !m.ta_min_len.contains_key(&tm) {
         return None;
     }
-    if owner_metadata_written(m, tm) {
+    if w.written(tm) && !m.owner_props_sabotage {
         return None;
     }
     Some((tm, *m.ta_elem.get(&tm)?))
@@ -637,10 +614,10 @@ fn birth_interval_sabotage(m: &Model, tm: u32) -> Option<u32> {
         return None;
     }
     let src = &m.nodes[*m.ta_birth_input.get(&tm)? as usize];
-    if src.prim & !crate::model::prim::NUM == 0 || src.range.is_top() || src.range.is_empty() {
+    if src.prim & !crate::model::prim::NUM == 0 || src.range().is_top() || src.range().is_empty() {
         return None;
     }
-    u32::try_from(src.range.hi).ok()
+    u32::try_from(src.range().hi).ok()
 }
 
 /// The tokens `nodes` hold together, sorted and distinct.
@@ -649,6 +626,7 @@ fn tokens_of(m: &Model, nodes: &[NodeId]) -> Vec<Tok> {
     for &n in nodes {
         m.nodes[n as usize].pts.sorted_into(&mut toks);
     }
+    m.charge_derive(nodes.len() + toks.len());
     toks.sort_unstable();
     toks.dedup();
     toks
@@ -668,12 +646,12 @@ fn const_length(m: &Model, nodes: &[NodeId]) -> Option<i64> {
         let TokKind::Obj(tm, _) = m.toks[t as usize] else {
             return None;
         };
-        if !m.is_arr(t) || m.foreign.contains_key(&tm) || m.is_escaped(t) {
+        if !m.is_arr(t) || m.is_escaped(t) {
             return None;
         }
         let birth = *m.arr_birth_len.get(&tm)?;
         if let Some(&ln) = m.arr_len.get(&t) {
-            let r = m.nodes[ln as usize].range;
+            let r = m.nodes[ln as usize].range();
             if r.is_top() || r.lo != birth || r.hi != birth {
                 return None;
             }
@@ -689,7 +667,8 @@ fn const_length(m: &Model, nodes: &[NodeId]) -> Option<i64> {
 
 /// `PERRY_FACTS_WHY_INDEXED=1`: the [`sealed_owner`] condition token `t`
 /// fails, for the stderr diagnostic only.
-fn owner_refusal(m: &Model, t: u32) -> String {
+fn owner_refusal(w: &OwnerWrites<'_>, t: u32) -> String {
+    let m = w.model();
     let TokKind::Obj(tm, _) = m.toks[t as usize] else {
         return "not an object token".into();
     };
@@ -698,6 +677,9 @@ fn owner_refusal(m: &Model, t: u32) -> String {
     }
     if let Some(r) = m.escaped.get(&t) {
         return format!("escaped {}", m.reasons[*r as usize]);
+    }
+    if !m.ta_attached(t) {
+        return "a buffer it views is escaped or hard".into();
     }
     if let Some(n) = m.ta_birth_input.get(&tm) {
         if !length_birth(m, *n) {
@@ -710,11 +692,11 @@ fn owner_refusal(m: &Model, t: u32) -> String {
     if m.tmpls.get(tm as usize).is_some_and(|t| t.named_writes) {
         return "named writes".into();
     }
-    if owner_metadata_written(m, tm) {
-        let sites: Vec<String> = m.any_writers.get(&tm).map_or_else(Vec::new, |w| {
-            w.ctor
+    if w.written(tm) {
+        let sites: Vec<String> = m.any_writers.get(&tm).map_or_else(Vec::new, |any| {
+            any.ctor
                 .iter()
-                .chain(w.post.iter().map(|(s, _)| s))
+                .chain(any.post.iter().map(|(s, _)| s))
                 .map(|s| {
                     let k = m.stores[*s as usize].key_value.map(|n| {
                         let n = &m.nodes[n as usize];
@@ -732,7 +714,7 @@ fn owner_refusal(m: &Model, t: u32) -> String {
     }
 }
 
-fn indexed_owner(g: &Gen, nodes: &[NodeId]) -> Option<IndexedOwner> {
+fn indexed_owner(g: &Gen, w: &OwnerWrites<'_>, nodes: &[NodeId]) -> Option<IndexedOwner> {
     let m = &g.m;
     if nodes.iter().any(|&n| m.nodes[n as usize].prim != 0) {
         if crate::derive::why_indexed() {
@@ -752,17 +734,14 @@ fn indexed_owner(g: &Gen, nodes: &[NodeId]) -> Option<IndexedOwner> {
     }
     let mut out: Option<IndexedOwner> = None;
     for t in tokens_of(m, nodes) {
-        if t != TOP && m.beside_values(t) {
-            continue;
-        }
-        let Some((tm, kind)) = sealed_owner(m, t) else {
+        let Some((tm, kind)) = sealed_owner(w, t) else {
             if crate::derive::why_indexed()
                 && matches!(m.toks[t as usize], TokKind::Obj(tm, _) if m.ta_elem.contains_key(&tm))
             {
                 eprintln!(
                     "WHY_INDEXED owner {} {}",
                     m.tok_name(t),
-                    owner_refusal(m, t)
+                    owner_refusal(w, t)
                 );
             }
             return None;
@@ -773,6 +752,10 @@ fn indexed_owner(g: &Gen, nodes: &[NodeId]) -> Option<IndexedOwner> {
         if let Some(k) = birth_interval_sabotage(m, tm) {
             (len, exact_len, fixed_len) = (k, Some(k), Some(k));
         }
+        let birth_module = m
+            .ta_birth_module
+            .get(&tm)
+            .map(|&mi| g.mods[mi as usize].path.clone());
         let d = m.tmpls[tm as usize].display.clone();
         let named = m.seal_named.contains(&tm);
         match &mut out {
@@ -786,6 +769,9 @@ fn indexed_owner(g: &Gen, nodes: &[NodeId]) -> Option<IndexedOwner> {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     _ => None,
                 };
+                if o.birth_module != birth_module {
+                    o.birth_module = None;
+                }
                 o.allocations.push(d);
             }
             Some(_) => return None,
@@ -795,6 +781,7 @@ fn indexed_owner(g: &Gen, nodes: &[NodeId]) -> Option<IndexedOwner> {
                     min_len: len,
                     exact_len,
                     fixed_len,
+                    birth_module,
                     allocations: vec![d],
                     named,
                 })
@@ -807,6 +794,9 @@ fn indexed_owner(g: &Gen, nodes: &[NodeId]) -> Option<IndexedOwner> {
     }
     out
 }
+
+/// A call site and the interval of each argument, `None` for any value.
+pub type CallArgRanges = (u32, Vec<Option<(i64, i64)>>);
 
 /// Per module: `(local id, facts)` and `(HIR function id, facts of this)`,
 /// both sorted by id.
@@ -831,7 +821,7 @@ pub struct ModuleBindings {
     /// at the call (after narrowing: `gen::narrow`), joined over every copy
     /// of the call the program holds (inlining duplicates a site); `None`
     /// for an argument that may be anything but such a Number.
-    pub call_arg_ranges: Vec<(u32, Vec<Option<(i64, i64)>>)>,
+    pub call_arg_ranges: Vec<CallArgRanges>,
     /// R-NEW-CLASS: `new f(..)` sites (`Expr::NewDynamic::byte_offset`)
     /// whose callee value is one class object and nothing else at every copy
     /// of the site the program holds (`class_object_of` of the callee read:
@@ -839,6 +829,10 @@ pub struct ModuleBindings {
     /// at most once): the class id, sorted by offset. The construct is that
     /// class's, with new.target = it.
     pub new_classes: Vec<(u32, u32)>,
+    /// The functions of this module (HIR function ids, sorted) that some
+    /// `new f(..)` of the program, in any module, may construct: a function
+    /// its callee value holds. A site whose callee is unknown adds none.
+    pub constructed: Vec<u32>,
     /// Element reads by `IndexGet::element_offset` whose receiver is proven
     /// (`ElementRead`), joined over every copy of the read the program holds.
     pub element_reads: Vec<(u32, ElementRead)>,
@@ -906,6 +900,10 @@ pub struct ModuleBindings {
     /// integer Number at every copy and may lie past the int32 range, with
     /// the hull of its interval; sorted (`element_keys::collect_wide`).
     pub wide_keys: Vec<(u32, (i64, i64))>,
+    /// Check mode only (`value_kinds`): what each located read or call may
+    /// evaluate to (`perry_hir::ValueKinds`), by position and site key
+    /// (`perry_hir::Expr::value_site`), where that is not everything. Sorted.
+    pub value_kinds: Vec<(u32, String, u16)>,
     /// Quiet sites (`quiet_sites`): the named reads (byte offset, key) and
     /// the element sites (`element_offset`: reads, stores, updates) that run
     /// no program code at any copy, and the named reads and element reads
@@ -1014,10 +1012,11 @@ pub struct ElementRead {
 /// The `ElementRead` of one copy of an element read: its receiver and key
 /// over their nodes (`BindingNodes`).
 fn element_read(
-    m: &Model,
+    w: &OwnerWrites<'_>,
     nodes: &BindingNodes<'_>,
     site: &crate::r#gen::ElementSite,
 ) -> Option<ElementRead> {
+    let m = w.model();
     // A computed key, or a literal one that is a canonical array index (a
     // loop the HIR unrolled reads `a[0]`, `a[1]`, ... at the loop's site).
     let index_key = match site.key {
@@ -1038,7 +1037,8 @@ fn element_read(
         let TokKind::Obj(tm, _) = m.toks[t as usize] else {
             return None;
         };
-        if owner_metadata_written(m, tm) {
+        // Past the end, and at a hole, the read goes up the chain.
+        if w.written(tm) || !m.birth_proto_kept(t) {
             return None;
         }
     }
@@ -1059,7 +1059,7 @@ pub(crate) fn number_range(m: &Model, n: NodeId) -> Option<(i64, i64)> {
     if node.prim != crate::model::prim::NUM || !node.pts.is_empty() {
         return None;
     }
-    let r = node.range;
+    let r = node.range();
     (!r.is_top() && !r.is_empty()).then_some((r.lo, r.hi))
 }
 
@@ -1088,36 +1088,45 @@ pub(crate) fn number_range_of(m: &Model, nodes: &[NodeId]) -> Option<(i64, i64)>
 /// nothing where every value of that instance fails it, and the prims stay).
 /// `None`: its Numbers have no bound.
 fn copy_interval(node: &crate::model::Node) -> Option<crate::model::Iv> {
-    (!node.range.is_top()).then_some(node.range)
+    (!node.range().is_top()).then_some(node.range())
 }
 
 /// `facts_of` of one node, for a caller that joins over the nodes itself
 /// (`signatures`, a record field's lane).
-pub(crate) fn facts_of_node(g: &Gen, n: u32) -> BindingFacts {
-    facts_of(g, &[n])
+pub(crate) fn facts_of_node(g: &Gen, w: &OwnerWrites<'_>, n: u32) -> BindingFacts {
+    facts_of(g, w, &[n])
 }
 
 /// The one representation of node `n` (`rep_of`), for P2's signatures.
-pub(crate) fn rep_of_node(g: &Gen, n: u32) -> Rep {
-    facts_of(g, &[n]).rep
+pub(crate) fn rep_of_node(g: &Gen, w: &OwnerWrites<'_>, n: u32) -> Rep {
+    facts_of(g, w, &[n]).rep
 }
 
 /// The integral interval the values of `nodes` share, when they have one.
-pub(crate) fn int_range_of_nodes(g: &Gen, nodes: &[NodeId]) -> Option<(i64, i64)> {
-    facts_of(g, nodes).int_range
+pub(crate) fn int_range_of_nodes(
+    g: &Gen,
+    w: &OwnerWrites<'_>,
+    nodes: &[NodeId],
+) -> Option<(i64, i64)> {
+    facts_of(g, w, nodes).int_range
 }
 
 /// The facts of the binding whose shared node is `n`: `facts_of` over its
 /// nodes (`BindingNodes::of`).
-pub(crate) fn facts_of_binding(g: &Gen, nodes: &BindingNodes<'_>, n: NodeId) -> BindingFacts {
-    facts_of(g, &nodes.of(n))
+pub(crate) fn facts_of_binding(
+    g: &Gen,
+    w: &OwnerWrites<'_>,
+    nodes: &BindingNodes<'_>,
+    n: NodeId,
+) -> BindingFacts {
+    facts_of(g, w, &nodes.of(n))
 }
 
 /// What the values of `nodes` together are (one binding's nodes,
 /// `BindingNodes::of`; one node for a caller that joins itself). Every
 /// field is a statement about all of them: a set is the union, a proof
 /// holds for each node.
-fn facts_of(g: &Gen, nodes: &[NodeId]) -> BindingFacts {
+fn facts_of(g: &Gen, w: &OwnerWrites<'_>, nodes: &[NodeId]) -> BindingFacts {
     let m = &g.m;
     let mut arrays_only = true;
     let top_at = nodes
@@ -1139,7 +1148,7 @@ fn facts_of(g: &Gen, nodes: &[NodeId]) -> BindingFacts {
         out.int_demand |= node.int_demand();
         out.zero_tol |= node.zs_tol();
         if i == 0 {
-            range = node.range;
+            range = node.range();
             unbounded = range.is_top() || range.is_empty();
         } else {
             match copy_interval(node) {
@@ -1153,22 +1162,6 @@ fn facts_of(g: &Gen, nodes: &[NodeId]) -> BindingFacts {
     for t in tokens_of(m, nodes) {
         if t == TOP {
             out.other = true;
-            args_only = false;
-            continue;
-        }
-        // A marker beside its values (a closed function's described
-        // parameter, what it reaches, an argument marker of only such
-        // markers; DECISIONS 74, 75) stands for no value of its own: the
-        // callers' values are the contract's, beside it in this node. It
-        // adds no class and is not `other` (DECISIONS 76).
-        if m.beside_values(t) {
-            continue;
-        }
-        // Any other marker is another unit's argument whole (DECISIONS
-        // 119): any value, any primitive.
-        if m.bare_marker(t) {
-            out.other = true;
-            out.prims |= crate::model::prim::ALL;
             args_only = false;
             continue;
         }
@@ -1198,17 +1191,24 @@ fn facts_of(g: &Gen, nodes: &[NodeId]) -> BindingFacts {
     out.args_only = values && args_only && top_at.is_none() && out.prims == 0;
     out.class_ids.sort_unstable();
     out.class_ids.dedup();
-    out.indexed_owner = indexed_owner(g, nodes);
+    out.indexed_owner = indexed_owner(g, w, nodes);
     if !unbounded {
         out.int_range = Some((range.lo, range.hi));
+    } else if let Some(shared) = nodes
+        .first()
+        .map(|&n| m.nodes[n as usize].range())
+        .filter(|r| !r.is_top() && !r.is_empty())
+    {
+        out.price_range = Some((shared.lo, shared.hi));
     }
     out.const_length = const_length(m, nodes);
     out.bodies = bodies_with_contracts(g, nodes);
     out.class_object = class_object_of(m, nodes);
     out.booleans = crate::booleans::holds(m, nodes);
     out.nullish_booleans = crate::booleans::holds_or_nullish(m, nodes);
+    out.unheld_arrays = m.interp_reachable() && unheld_arrays(m, nodes);
     out.typeof_kinds = crate::typeof_kinds::of(m, nodes);
-    out.rep = match arr_rep(m, nodes) {
+    out.rep = match arr_rep(w, nodes) {
         Some(r) => Rep::Arr(r),
         None => match record_rep(m, nodes) {
             Some(r) => Rep::Record(r),
@@ -1220,7 +1220,7 @@ fn facts_of(g: &Gen, nodes: &[NodeId]) -> BindingFacts {
 
 /// `Record` when every token of the node is an instance
 /// of one admitted value-record template (`Model::records`), its primitives
-/// are within `undefined` (which sets `opt`), and it holds no ⊤ or marker.
+/// are within `undefined` (which sets `opt`), and it holds no ⊤.
 fn record_rep(m: &Model, nodes: &[NodeId]) -> Option<RecRep> {
     if m.records.is_empty() {
         return None;
@@ -1234,7 +1234,7 @@ fn record_rep(m: &Model, nodes: &[NodeId]) -> Option<RecRep> {
         let TokKind::Obj(tm, _) = m.toks[t as usize] else {
             return None;
         };
-        if t == TOP || m.is_marker(t) || !m.records.contains(&tm) || one.is_some_and(|o| o != tm) {
+        if t == TOP || !m.records.contains(&tm) || one.is_some_and(|o| o != tm) {
             return None;
         }
         one = Some(tm);
@@ -1249,19 +1249,24 @@ fn record_rep(m: &Model, nodes: &[NodeId]) -> Option<RecRep> {
 /// is a token of a plain program Array template (`TmplKind::Arr::plain`)
 /// that is not foreign, escaped or hard (each tested here: `const_length`
 /// leans on `mark_hard` making the length ⊤), and whose template no named
-/// or metadata write touched (`owner_metadata_written`, as `ElementRead`
+/// or metadata write touched (`OwnerWrites::written`, as `ElementRead`
 /// requires), and, for a `slice` birth, whose species constructor is
-/// `%Array%` or none (`derive::exact_array`). No primitive, no ⊤, no marker of any kind; a node with no
+/// `%Array%` or none (`derive::exact_array`). No primitive, no ⊤,  a node with no
 /// value proves nothing. The rep is the join over the tokens of each one's
 /// own (`tok_arr_rep`). `None` with `Model::array_reps` off.
-pub(crate) fn arr_rep(m: &Model, nodes: &[NodeId]) -> Option<ArrRep> {
-    arr_rep_beside(m, nodes, 0)
+pub(crate) fn arr_rep(w: &OwnerWrites<'_>, nodes: &[NodeId]) -> Option<ArrRep> {
+    arr_rep_beside(w, nodes, 0)
 }
 
 /// `arr_rep` of `nodes` with the primitives `ignored` left out of account:
 /// 0 everywhere but under the negative control `arrfield`
 /// (`Model::arr_field_sabotage`).
-pub(crate) fn arr_rep_beside(m: &Model, nodes: &[NodeId], ignored: u16) -> Option<ArrRep> {
+pub(crate) fn arr_rep_beside(
+    w: &OwnerWrites<'_>,
+    nodes: &[NodeId],
+    ignored: u16,
+) -> Option<ArrRep> {
+    let m = w.model();
     if !m.array_reps {
         return None;
     }
@@ -1271,8 +1276,9 @@ pub(crate) fn arr_rep_beside(m: &Model, nodes: &[NodeId], ignored: u16) -> Optio
         if node.prim & !ignored != 0 {
             return None;
         }
+        m.charge_derive(node.pts.len());
         for t in node.pts.to_sorted() {
-            if t == TOP || m.is_marker(t) || m.bare_marker(t) || m.beside_values(t) {
+            if t == TOP {
                 return None;
             }
             let TokKind::Obj(tm, _) = m.toks[t as usize] else {
@@ -1290,10 +1296,7 @@ pub(crate) fn arr_rep_beside(m: &Model, nodes: &[NodeId], ignored: u16) -> Optio
             else {
                 return None;
             };
-            if m.foreign.contains_key(&tm)
-                || m.is_escaped(t)
-                || m.hard.contains_key(&t)
-                || owner_metadata_written(m, tm)
+            if m.is_escaped(t) || m.hard.contains_key(&t) || !m.birth_proto_kept(t) || w.written(tm)
             {
                 return None;
             }
@@ -1317,7 +1320,12 @@ pub(crate) fn arr_rep_beside(m: &Model, nodes: &[NodeId], ignored: u16) -> Optio
 ///   the length is ⊤. A token no length rule touched has its birth length
 ///   (`Model::arr_len` is born from it), or none;
 /// - `fixed`: that interval is one value;
-/// - `dense`: born hole-free with `floor > 0` (Invariant D);
+/// - `dense`: born hole-free with `floor > 0` (Invariant D). A `slice`
+///   birth copies the holes of its receiver (ECMA-262 23.1.3.28 step 15.c
+///   skips an absent index), so it is dense only while none reached it: a
+///   receiver's hole is `undefined` in its hole node or, deleted or left by
+///   unknown code, among its elements (`Model::hole`), and both flow to the
+///   copy's;
 /// - `elem`: `rep_of` of its element node (`all_fields`), I32 for int32
 ///   Numbers with int demand, F64 for Numbers, else Boxed;
 /// - `noptr`: that node holds no pointer kind (R-NOPTR-ELEM,
@@ -1327,7 +1335,7 @@ pub(crate) fn arr_rep_beside(m: &Model, nodes: &[NodeId], ignored: u16) -> Optio
 pub(crate) fn tok_arr_rep(m: &Model, t: Tok, tm: u32, hole_free: bool) -> ArrRep {
     let (lo, fixed) = match m.arr_len.get(&t) {
         Some(&ln) => {
-            let r = m.nodes[ln as usize].range;
+            let r = m.nodes[ln as usize].range();
             if r.is_top() || r.is_empty() {
                 (0, false)
             } else {
@@ -1348,10 +1356,10 @@ pub(crate) fn tok_arr_rep(m: &Model, t: Tok, tm: u32, hole_free: bool) -> ArrRep
     let elem = match m.all_fields.get(&t) {
         Some(&e) => {
             let node = &m.nodes[e as usize];
-            let int32 = !node.range.is_top()
-                && !node.range.is_empty()
-                && node.range.lo >= i64::from(i32::MIN)
-                && node.range.hi <= i64::from(i32::MAX);
+            let int32 = !node.range().is_top()
+                && !node.range().is_empty()
+                && node.range().lo >= i64::from(i32::MIN)
+                && node.range().hi <= i64::from(i32::MAX);
             let numbers = node.prim == crate::model::prim::NUM && node.pts.is_empty();
             if m.arr_elem_sabotage && node.prim & crate::model::prim::NUM != 0 {
                 ElemRep::F64
@@ -1380,10 +1388,16 @@ pub(crate) fn tok_arr_rep(m: &Model, t: Tok, tm: u32, hole_free: bool) -> ArrRep
         }
         None => ElemRep::Boxed,
     };
+    let copied_hole = !m.slice_hole_sabotage
+        && m.tmpls[tm as usize].species.is_some()
+        && [m.holes.get(&t), m.all_fields.get(&t)]
+            .into_iter()
+            .flatten()
+            .any(|&n| m.nodes[n as usize].prim & crate::model::prim::UNDEF != 0);
     ArrRep {
         elem,
         floor,
-        dense: hole_free && floor > 0,
+        dense: hole_free && floor > 0 && !copied_hole,
         fixed,
         im: fixed && m.arr_immutable(t),
         at_rest: m.rest_tmpls.contains(&tm),
@@ -1419,7 +1433,7 @@ pub(crate) fn number_rep_of_nodes(m: &Model, nodes: &[NodeId]) -> Rep {
             return Rep::Boxed;
         }
         values |= node.prim != 0;
-        range = range.join(node.range);
+        range = range.join(node.range());
         demand |= node.int_demand();
     }
     if !values {
@@ -1432,11 +1446,7 @@ pub(crate) fn number_rep_of_nodes(m: &Model, nodes: &[NodeId]) -> Rep {
         && !range.is_empty()
         && range.lo >= i64::from(i32::MIN)
         && range.hi <= i64::from(i32::MAX);
-    if int32 && demand {
-        Rep::I32
-    } else {
-        Rep::F64
-    }
+    if int32 && demand { Rep::I32 } else { Rep::F64 }
 }
 
 /// The representation the facts give: F64 for a binding of only Numbers,
@@ -1472,6 +1482,7 @@ fn rep_of(b: &BindingFacts) -> Rep {
 pub(crate) fn rep_probe(g: &Gen) -> Vec<String> {
     let m = &g.m;
     let nodes = BindingNodes::new(m);
+    let w = OwnerWrites::new(m);
     let mut out = Vec::new();
     let show_range =
         |r: Option<(i64, i64)>| r.map_or("top".to_string(), |(lo, hi)| format!("[{lo},{hi}]"));
@@ -1482,21 +1493,21 @@ pub(crate) fn rep_probe(g: &Gen) -> Vec<String> {
         for (id, n) in ls {
             let node = &m.nodes[n as usize];
             let all = nodes.of(n);
-            let b = facts_of(g, &all);
+            let b = facts_of(g, &w, &all);
             if all.len() > 1 {
-                let shared = facts_of(g, &[n]);
+                let shared = facts_of(g, &w, &[n]);
                 if shared != b {
                     // Each node: its prims, tokens and interval.
                     let each: Vec<String> = all
                         .iter()
                         .map(|&c| {
                             let nd = &m.nodes[c as usize];
-                            let r = if nd.range.is_top() {
+                            let r = if nd.range().is_top() {
                                 "top".to_string()
-                            } else if nd.range.is_empty() {
+                            } else if nd.range().is_empty() {
                                 "none".to_string()
                             } else {
-                                format!("[{},{}]", { nd.range.lo }, { nd.range.hi })
+                                format!("[{},{}]", { nd.range().lo }, { nd.range().hi })
                             };
                             format!("{:#x}/{}/{r}", nd.prim, nd.pts.to_sorted().len())
                         })
@@ -1574,7 +1585,7 @@ fn rest_probe(m: &Model) -> Vec<String> {
                 let node = &m.nodes[n as usize];
                 prims |= node.prim;
                 other |= !node.pts.is_empty();
-                range = range.join(node.range);
+                range = range.join(node.range());
                 demand |= node.int_demand();
                 zsign |= node.zsign();
             }
@@ -1623,16 +1634,13 @@ fn rest_probe(m: &Model) -> Vec<String> {
 }
 
 /// The class id of the one class object `nodes` hold when they hold
-/// nothing else (markers beside their values aside).
+/// nothing else.
 fn class_object_of(m: &Model, nodes: &[NodeId]) -> Option<u32> {
     if nodes.iter().any(|&n| m.nodes[n as usize].prim != 0) {
         return None;
     }
     let mut one = None;
     for t in tokens_of(m, nodes) {
-        if t != TOP && (m.beside_values(t) || m.closed_marker(t)) {
-            continue;
-        }
         let TokKind::ClassObj(tm) = m.toks[t as usize] else {
             return None;
         };
@@ -1654,11 +1662,13 @@ fn class_object_of(m: &Model, nodes: &[NodeId]) -> Option<u32> {
 pub(crate) fn collect(g: &Gen, verify: bool) -> Vec<ModuleBindings> {
     let mut out: Vec<ModuleBindings> = (0..g.mods.len()).map(|_| Default::default()).collect();
     let nodes = BindingNodes::new(&g.m);
+    let w = OwnerWrites::new(&g.m);
     for (mi, info) in g.mods.iter().enumerate() {
         let mut v: Vec<(u32, BindingFacts)> = info
             .locals
             .iter()
-            .map(|(&id, &n)| (id, facts_of_binding(g, &nodes, n)))
+            .take_while(|_| !g.m.derive_over())
+            .map(|(&id, &n)| (id, facts_of_binding(g, &w, &nodes, n)))
             .collect();
         v.sort_by_key(|(id, _)| *id);
         if verify {
@@ -1674,11 +1684,16 @@ pub(crate) fn collect(g: &Gen, verify: bool) -> Vec<ModuleBindings> {
         }
         out[mi].locals = v;
     }
-    for f in &g.m.funcs {
+    for (i, f) in g.m.funcs.iter().enumerate() {
         if f.func_id == u32::MAX {
             continue;
         }
-        let b = facts_of_binding(g, &nodes, f.this);
+        if g.m.derive_over() {
+            break;
+        }
+        // `this` as the body reads it, not as its callers pass it.
+        let this = g.body_this(i as crate::model::FnIdx);
+        let b = facts_of_binding(g, &w, &nodes, this);
         out[f.module as usize].this_of.push((f.func_id, b));
     }
     for &(mi, offset, ref args) in &g.call_args_at {
@@ -1690,7 +1705,25 @@ pub(crate) fn collect(g: &Gen, verify: bool) -> Vec<ModuleBindings> {
     }
     let mut news: Vec<Vec<(u32, Option<u32>)>> = vec![Vec::new(); out.len()];
     for &(mi, offset, c) in &g.new_callees_at {
-        news[mi as usize].push((offset, class_object_of(&g.m, &nodes.of(c))));
+        let callee = nodes.of(c);
+        for t in tokens_of(&g.m, &callee) {
+            if t == TOP {
+                continue;
+            }
+            if let TokKind::Func(f, _) = g.m.toks[t as usize] {
+                let f = &g.m.funcs[f as usize];
+                if f.func_id != u32::MAX {
+                    out[f.module as usize].constructed.push(f.func_id);
+                }
+            }
+        }
+        if offset != 0 {
+            news[mi as usize].push((offset, class_object_of(&g.m, &callee)));
+        }
+    }
+    for mb in &mut out {
+        mb.constructed.sort_unstable();
+        mb.constructed.dedup();
     }
     for (mb, mut ns) in out.iter_mut().zip(news) {
         ns.sort_unstable();
@@ -1713,7 +1746,7 @@ pub(crate) fn collect(g: &Gen, verify: bool) -> Vec<ModuleBindings> {
     let mut reads: Vec<Vec<(u32, Option<ElementRead>)>> = vec![Vec::new(); out.len()];
     for site in &g.element_sites {
         if site.op == crate::derive::ElementOp::Read && site.byte_offset != 0 {
-            reads[site.module as usize].push((site.byte_offset, element_read(&g.m, &nodes, site)));
+            reads[site.module as usize].push((site.byte_offset, element_read(&w, &nodes, site)));
         }
     }
     for (mb, mut rs) in out.iter_mut().zip(reads) {
@@ -1740,7 +1773,7 @@ pub(crate) fn collect(g: &Gen, verify: bool) -> Vec<ModuleBindings> {
     }
     for mb in &mut out {
         mb.call_arg_ranges.sort_by_key(|(o, _)| *o);
-        let mut joined: Vec<(u32, Vec<Option<(i64, i64)>>)> = Vec::new();
+        let mut joined: Vec<CallArgRanges> = Vec::new();
         for (o, iv) in std::mem::take(&mut mb.call_arg_ranges) {
             match joined.last_mut() {
                 Some((lo, prev)) if *lo == o => {
@@ -1774,38 +1807,8 @@ pub(crate) fn collect(g: &Gen, verify: bool) -> Vec<ModuleBindings> {
         rs.dedup_by_key(|(o, _)| *o);
         mb.number_calls = rs.into_iter().filter(|(_, n)| *n).map(|(o, _)| o).collect();
     }
-    for (mi, (_, m)) in g.modules.iter().enumerate() {
-        fn pure(e: &perry_hir::Expr, params: &[u32]) -> bool {
-            use perry_hir::{BinaryOp, Expr, UnaryOp};
-            match e {
-                Expr::Integer(_) => true,
-                Expr::Number(n) => n.is_finite(),
-                Expr::LocalGet(id) => params.contains(id),
-                Expr::Binary {
-                    op, left, right, ..
-                } if !matches!(op, BinaryOp::Pow) => pure(left, params) && pure(right, params),
-                Expr::Unary {
-                    op: UnaryOp::Pos | UnaryOp::Neg | UnaryOp::BitNot,
-                    operand,
-                }
-                | Expr::MathSqrt(operand) => pure(operand, params),
-                _ => false,
-            }
-        }
-        for f in &m.functions {
-            if f.is_async
-                || f.is_generator
-                || f.params.iter().any(|p| p.is_rest || p.default.is_some())
-            {
-                continue;
-            }
-            let params: Vec<_> = f.params.iter().map(|p| p.id).collect();
-            if let [perry_hir::Stmt::Return(Some(e), _)] = f.body.as_slice() {
-                if pure(e, &params) {
-                    out[mi].numeric_functions.push((f.id, params, e.clone()));
-                }
-            }
-        }
+    for (mb, (_, m)) in out.iter_mut().zip(&g.modules) {
+        mb.numeric_functions = numeric_functions(m);
     }
     for mb in &mut out {
         mb.this_of.sort_by_key(|(id, _)| *id);
@@ -1817,6 +1820,41 @@ pub(crate) fn collect(g: &Gen, verify: bool) -> Vec<ModuleBindings> {
             }
         }
         mb.this_of.retain(|(id, _)| !dup.contains(id));
+    }
+    out
+}
+
+/// `ModuleBindings::numeric_functions` of `m`, which its text alone decides.
+pub(crate) fn numeric_functions(m: &perry_hir::Module) -> Vec<(u32, Vec<u32>, perry_hir::Expr)> {
+    fn pure(e: &perry_hir::Expr, params: &[u32]) -> bool {
+        use perry_hir::{BinaryOp, Expr, UnaryOp};
+        match e {
+            Expr::Integer(_) => true,
+            Expr::Number(n) => n.is_finite(),
+            Expr::LocalGet(id) => params.contains(id),
+            Expr::Binary {
+                op, left, right, ..
+            } if !matches!(op, BinaryOp::Pow) => pure(left, params) && pure(right, params),
+            Expr::Unary {
+                op: UnaryOp::Pos | UnaryOp::Neg | UnaryOp::BitNot,
+                operand,
+            }
+            | Expr::MathSqrt(operand) => pure(operand, params),
+            _ => false,
+        }
+    }
+    let mut out = Vec::new();
+    for f in &m.functions {
+        if f.is_async || f.is_generator || f.params.iter().any(|p| p.is_rest || p.default.is_some())
+        {
+            continue;
+        }
+        let params: Vec<_> = f.params.iter().map(|p| p.id).collect();
+        if let [perry_hir::Stmt::Return(Some(e), _)] = f.body.as_slice()
+            && pure(e, &params)
+        {
+            out.push((f.id, params, e.clone()));
+        }
     }
     out
 }

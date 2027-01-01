@@ -27,8 +27,13 @@ struct Bar<T> {
     on_select: Callback,
 }
 
+impl<T: Tab> Default for Bars<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T: Tab> Bars<T> {
-    #[allow(clippy::new_without_default)]
     pub const fn new() -> Self {
         Self(RefCell::new(BTreeMap::new()))
     }
@@ -142,7 +147,7 @@ macro_rules! bottom_nav {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perry_ffi::{alloc_closure, js_function_info, ClosureHeader, JsThis};
+    use perry_ffi::{ClosureHeader, JsThis, alloc_closure, js_function_info};
     use std::rc::Rc;
 
     const RED: Color = [1.0, 0.0, 0.0, 1.0];

@@ -4,7 +4,8 @@
 use super::fixtures::*;
 use super::*;
 use crate::codegen_abi::LayoutWord;
-use crate::object::shapes::{is_layout_word, STATIC_SHAPE_ID_END};
+use crate::object::shapes::{STATIC_SHAPE_ID_END, is_layout_word};
+use crate::object::static_shapes::ConstFnEntries;
 
 fn seed(requested: u32, names: &[&str]) -> u32 {
     seed_with_rep(requested, names, 0)
@@ -77,8 +78,10 @@ fn metadata_12015_seeded_constfn_uses_shape_facts_without_bootstrap_or_native_pr
             1,
             1,
             3,
-            entries.as_ptr(),
-            1
+            ConstFnEntries {
+                entries: entries.as_ptr(),
+                entry_count: 1
+            }
         ),
         requested
     );
@@ -169,8 +172,10 @@ fn metadata_12015_seeded_constfn_refuses_a_different_shape_key_prefix() {
             1,
             1,
             3,
-            entries.as_ptr(),
-            1
+            ConstFnEntries {
+                entries: entries.as_ptr(),
+                entry_count: 1
+            }
         ),
         requested
     );
@@ -214,7 +219,7 @@ fn metadata_12015_seeded_constfn_refuses_a_different_shape_key_prefix() {
 /// interner. Production literal finalization uses the same final facts.
 #[test]
 fn constfn_static_seed_and_module_init_mint_have_identical_facts() {
-    use crate::object::field_rep::{with_slot_rep, REP_SPECIAL};
+    use crate::object::field_rep::{REP_SPECIAL, with_slot_rep};
     let _lock = crate::gc::global_side_table_test_lock();
     let info_a = crate::fn_info!(seeded_constfn_body_a, 0; with_flags(crate::codegen_abi::FN_PERMANENT_IMAGE));
     let info_b = crate::fn_info!(seeded_constfn_body_b, 0; with_flags(crate::codegen_abi::FN_PERMANENT_IMAGE));
@@ -236,8 +241,10 @@ fn constfn_static_seed_and_module_init_mint_have_identical_facts() {
         1,
         1,
         rep,
-        a.as_ptr(),
-        1,
+        ConstFnEntries {
+            entries: a.as_ptr(),
+            entry_count: 1,
+        },
     );
     assert_eq!(seeded, requested);
     let keys = unsafe { canonical_keys_for_names(&[b"lt5cf_method"]) };
@@ -249,8 +256,10 @@ fn constfn_static_seed_and_module_init_mint_have_identical_facts() {
             0,
             requested,
             rep,
-            a.as_ptr(),
-            1,
+            ConstFnEntries {
+                entries: a.as_ptr(),
+                entry_count: 1
+            },
         ),
         seeded,
         "literal seed and module init must find one shape"
@@ -266,8 +275,10 @@ fn constfn_static_seed_and_module_init_mint_have_identical_facts() {
         0,
         fixture_word(0x7861),
         rep,
-        b.as_ptr(),
-        1,
+        ConstFnEntries {
+            entries: b.as_ptr(),
+            entry_count: 1,
+        },
     );
     assert_ne!(other, seeded, "another body is another shape identity");
 }
@@ -343,9 +354,11 @@ fn a_seed_mints_the_requested_id_and_every_later_mint_of_those_facts_resolves_to
 /// would the lazy mint below reach it).
 #[test]
 fn a_rep_literal_seed_is_the_shape_its_lazy_mints_reach_and_keeps_its_f64_lanes() {
-    use crate::object::field_rep::{slot_rep, with_slot_rep, REP_F64};
+    use crate::object::field_rep::{REP_F64, slot_rep, with_slot_rep};
     use crate::object::shapes::object_shape_stamp;
     let _lock = crate::gc::global_side_table_test_lock();
+    crate::gc::gc_init();
+    js_shape_run_static_seed();
     const REP_SEED_ANON_CLASS_ID: u32 = 0x0075_5eed;
     let rep = with_slot_rep(with_slot_rep(0, 0, REP_F64), 1, REP_F64);
     let requested = fixture_word(0x5678);
@@ -483,7 +496,7 @@ fn a_requested_id_outside_the_static_band_aborts() {
     const BAD: [u32; 3] = [0x7000_0000, STATIC_SHAPE_ID_END, STATIC_SHAPE_ID_END + 5];
     match std::env::var(SABOTAGE_ENV) {
         Err(_) => {
-            for i in 0..BAD.len() {
+            for (i, bad) in BAD.iter().enumerate() {
                 let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
                     .arg("object::static_shapes::tests::a_requested_id_outside_the_static_band_aborts")
                     .arg("--exact")
@@ -496,7 +509,7 @@ fn a_requested_id_outside_the_static_band_aborts() {
                 assert!(
                     !out.status.success(),
                     "out-of-band {:#x} did not abort",
-                    BAD[i]
+                    bad
                 );
                 assert!(
                     (stderr.contains("static layout publication mismatch")
@@ -664,8 +677,10 @@ fn constfn_finalizer_waits_for_stores_and_preserves_fresh_closures() {
         2,
         2,
         3,
-        entries.as_ptr(),
-        1,
+        ConstFnEntries {
+            entries: entries.as_ptr(),
+            entry_count: 1,
+        },
     );
     assert_eq!(final_id, requested);
     let scope = crate::gc::RuntimeHandleScope::new();
@@ -780,8 +795,10 @@ fn constfn_finalizer_refuses_wrong_body_layout_and_rebindable_this() {
             1,
             1,
             3,
-            entries.as_ptr(),
-            1
+            ConstFnEntries {
+                entries: entries.as_ptr(),
+                entry_count: 1
+            }
         ),
         fixture_word(0x7871)
     );
@@ -797,7 +814,7 @@ fn constfn_finalizer_refuses_wrong_body_layout_and_rebindable_this() {
                 control_ptr,
                 0,
                 closure
-                    .with_mut_ptr::<u8, _>(|closure_ptr| crate::JSValue::object_ptr(closure_ptr))
+                    .with_mut_ptr::<u8, _>(crate::JSValue::object_ptr)
                     .bits(),
             )
         });
@@ -921,8 +938,10 @@ fn declared_class_final_mint_keeps_birth_ordinary_and_uses_each_current_closure(
             cid,
             fixture_word(0x7881),
             3,
-            entries.as_ptr(),
-            1,
+            ConstFnEntries {
+                entries: entries.as_ptr(),
+                entry_count: 1,
+            },
         )
     });
     assert_ne!(ordinary, final_id);
@@ -1045,7 +1064,7 @@ fn finalize_one_method(
                 obj_ptr,
                 0,
                 closure
-                    .with_mut_ptr::<u8, _>(|closure_ptr| crate::JSValue::object_ptr(closure_ptr))
+                    .with_mut_ptr::<u8, _>(crate::JSValue::object_ptr)
                     .bits(),
             );
             shapes::object_shape_stamp(obj_ptr)
@@ -1112,8 +1131,10 @@ fn constfn_finalizer_refuses_equal_names_in_a_different_keys_array() {
         1,
         1,
         3,
-        entries.as_ptr(),
-        1,
+        ConstFnEntries {
+            entries: entries.as_ptr(),
+            entry_count: 1,
+        },
     );
     assert_eq!(seeded, requested);
     let scope = crate::gc::RuntimeHandleScope::new();
@@ -1263,7 +1284,7 @@ fn complete_band_skips_the_walk() {
 #[test]
 fn a_desc_outside_the_rows_clears_complete() {
     use crate::object::layout_desc::{
-        layout_gc_header_word, PerryLayoutDesc, LAYOUT_DESC_TAIL_PAD,
+        LAYOUT_DESC_TAIL_PAD, PerryLayoutDesc, layout_gc_header_word,
     };
     let _lock = crate::gc::global_side_table_test_lock();
     // SAFETY: a bound layout image names its program's table.

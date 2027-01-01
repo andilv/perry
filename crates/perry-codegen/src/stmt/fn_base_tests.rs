@@ -9,7 +9,7 @@ use crate::codegen::{
     ElisionFacts, FactsArrRep, FactsClass, FactsElemRep, FactsField, FactsFieldReadCall, FactsRecv,
     FactsRep, ProgramFactsView,
 };
-use crate::{compile_module, CompileOptions};
+use crate::{CompileOptions, compile_module};
 
 fn lower(src: &str) -> Module {
     let src = src.to_string();
@@ -78,6 +78,7 @@ fn ir(rep: FactsRep) -> String {
                 declared: false,
                 reserved: false,
                 adds_past_hole: false,
+                cedes_slot: false,
                 fns: Vec::new(),
                 classes: Vec::new(),
                 nullable: false,
@@ -169,6 +170,8 @@ fn a_call_ends_the_region_and_the_suffix_starts_after_it() {
 
 #[test]
 fn a_loop_in_the_suffix_is_served_and_installs_nothing() {
+    // Loop polls exist only in the shadow lowering.
+    let _shadow = crate::codegen::helpers::NativeRootsPin::shadow();
     let text = ir(FactsRep::Arr(GROWABLE));
     let f = method(&text, "outer");
     assert!(f.contains("abase.follow"), "{f}");

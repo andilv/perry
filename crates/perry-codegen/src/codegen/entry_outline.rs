@@ -375,20 +375,63 @@ fn find_cjs_factory_closure(init: &[perry_hir::Stmt]) -> Option<&perry_hir::Expr
                 is_generator,
                 ..
             } = init
-            {
-                if is_cjs_factory_shape(
+                && is_cjs_factory_shape(
                     params,
                     captures,
                     *is_async,
                     *is_generator,
                     &outer_body_let_ids,
-                ) {
-                    return Some(init);
-                }
+                )
+            {
+                return Some(init);
             }
         }
     }
     None
+}
+
+/// The functions of the module that run once, beside its top level: the chunks
+/// of split top-level code, a function literal that a top-level statement
+/// calls in place, and the factory of a CommonJS module. The factory can run
+/// again: after it threw, or after the program deleted the module from
+/// `require.cache`. That is slower and not wrong: the small form assumes
+/// nothing about the number of runs.
+///
+/// The inliner copies a literal with its id, and all copies share one body:
+/// a literal that stands in the module twice is none of these.
+pub(crate) fn run_once_functions(hir: &HirModule) -> HashSet<u32> {
+    let called_in_place = hir.init.iter().filter_map(|stmt| match stmt {
+        perry_hir::Stmt::Let {
+            init: Some(perry_hir::Expr::Call { callee, .. }),
+            ..
+        }
+        | perry_hir::Stmt::Expr(perry_hir::Expr::Call { callee, .. }) => Some(callee.as_ref()),
+        _ => None,
+    });
+    let mut literals: HashSet<u32> = called_in_place
+        .chain(find_cjs_factory_closure(&hir.init))
+        .filter_map(|expr| match expr {
+            perry_hir::Expr::Closure {
+                func_id,
+                is_async: false,
+                is_generator: false,
+                ..
+            } => Some(*func_id),
+            _ => None,
+        })
+        .collect();
+    if !literals.is_empty() {
+        let mut seen = HashSet::new();
+        perry_hir::tdz_check::for_each_module_expr(hir, &mut |expr| {
+            if let perry_hir::Expr::Closure { func_id, .. } = expr
+                && !seen.insert(*func_id)
+            {
+                literals.remove(func_id);
+            }
+        });
+    }
+    literals.extend(chunk_map(hir).into_keys());
+    literals
 }
 
 /// Mutable twin of [`find_cjs_factory_closure`]. Takes `&mut hir.init`
@@ -1821,6 +1864,7 @@ mod tests {
                 default: None,
                 decorators: vec![],
                 is_rest: false,
+                optional: false,
                 arguments_object: None,
             });
         }
@@ -1994,7 +2038,7 @@ mod tests {
         // relocated CJS-wrapper statement's nested closure.
         let logical = logical_entry_stmts(&m);
         assert_eq!(logical.len(), 3);
-        let cjs_stmt: &Stmt = *logical
+        let cjs_stmt: &Stmt = logical
             .iter()
             .find(|s| matches!(s, Stmt::Let { name, .. } if name == "_cjs"))
             .expect("the CJS wrapper statement survived, just relocated");

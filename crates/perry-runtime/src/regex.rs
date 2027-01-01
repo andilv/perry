@@ -88,7 +88,7 @@ pub use hooked::{js_string_replace_all_js, js_string_replace_js};
 #[cfg(feature = "regex-engine")]
 pub use literal::js_regexp_literal;
 #[cfg(all(test, feature = "regex-engine"))]
-pub(crate) use literal::{from_parts as test_regexp_literal, LiteralSite};
+pub(crate) use literal::{LiteralSite, from_parts as test_regexp_literal};
 #[cfg(feature = "regex-engine")]
 mod perex_results;
 #[cfg(feature = "regex-engine")]
@@ -108,13 +108,13 @@ pub use escape::js_regexp_escape;
 #[cfg(feature = "regex-engine")]
 pub(crate) use flags::validate_and_canonicalize_flags;
 #[cfg(feature = "regex-engine")]
+pub(crate) use match_all::dispatch_regexp_string_iterator_method;
+#[cfg(feature = "regex-engine")]
 pub(crate) use match_all::dispatch_regexp_string_iterator_method_builtin;
 #[cfg(all(test, feature = "regex-engine"))]
 pub use match_all::js_string_match_all;
 #[cfg(feature = "regex-engine")]
-pub use match_all::{
-    dispatch_regexp_string_iterator_method, js_string_match_all_js, js_string_match_all_value,
-};
+pub use match_all::{js_string_match_all_js, js_string_match_all_value};
 #[cfg(all(test, feature = "regex-engine"))]
 use utf16::{byte_index_to_utf16_index, utf16_index_to_byte};
 
@@ -575,11 +575,7 @@ pub extern "C" fn js_regexp_exec_get_index() -> f64 {
 pub extern "C" fn js_regexp_exec_get_groups() -> i64 {
     LAST_EXEC_GROUPS.with(|g| {
         let ptr = *g.borrow();
-        if ptr.is_null() {
-            0
-        } else {
-            ptr as i64
-        }
+        if ptr.is_null() { 0 } else { ptr as i64 }
     })
 }
 
@@ -598,17 +594,12 @@ pub(crate) fn test_set_last_exec_groups(ptr: *mut ObjectHeader) {
     });
 }
 
-#[cfg(all(test, feature = "regex-engine"))]
-pub(crate) fn test_last_exec_groups() -> usize {
-    LAST_EXEC_GROUPS.with(|g| *g.borrow() as usize)
-}
-
 /// Get regex.source — returns the pattern string
 #[unsafe(no_mangle)]
 pub extern "C" fn js_regexp_get_source(re: *const RegExpHeader) -> *mut StringHeader {
     #[cfg(feature = "regex-engine")]
     {
-        return hooked::source(re).unwrap_or_else(|| js_regexp_empty_source());
+        hooked::source(re).unwrap_or_else(js_regexp_empty_source)
     }
     #[cfg(not(feature = "regex-engine"))]
     unsafe {
@@ -676,8 +667,8 @@ pub extern "C" fn js_regexp_to_string(re: *const RegExpHeader) -> *mut StringHea
     {
         let scope = crate::gc::RuntimeHandleScope::new();
         let re = scope.root_raw_const_ptr(re);
-        let src = scope.root_string_ptr(re.with_const_ptr(|p| js_regexp_get_source(p)));
-        let flg = scope.root_string_ptr(re.with_const_ptr(|p| js_regexp_get_flags(p)));
+        let src = scope.root_string_ptr(re.with_const_ptr(js_regexp_get_source));
+        let flg = scope.root_string_ptr(re.with_const_ptr(js_regexp_get_flags));
         // Copied into Rust storage before the next GC allocation.
         let out = src.with_const_ptr(|src| {
             flg.with_const_ptr(|flg| format!("/{}/{}", string_as_str(src), string_as_str(flg)))

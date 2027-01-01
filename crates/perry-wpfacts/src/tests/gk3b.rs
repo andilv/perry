@@ -13,11 +13,7 @@ fn hirs(mods: &[(&str, &str)]) -> Vec<(String, Module)> {
             let path = format!("{name}.ts");
             let module = perry_parser::parse_typescript(src, &path).expect("parses");
             let mut hir = perry_hir::lower_module(&module, name, &path).expect("lowers");
-            for imp in &mut hir.imports {
-                if let Some(n) = imp.source.strip_prefix("./") {
-                    imp.resolved_path = Some(format!("{n}.ts"));
-                }
-            }
+            super::resolve_siblings(&mut hir);
             (path, hir)
         })
         .collect()
@@ -88,7 +84,9 @@ fn gk3b_red_getter_param_key() {
 /// RED: a data descriptor under an unknown String key.
 #[test]
 fn gk3b_red_value_unknown_key() {
-    let src = program("Object.defineProperty(g, String(process.argv[2]), { value: A, configurable: true, writable: true });");
+    let src = program(
+        "Object.defineProperty(g, String(process.argv[2]), { value: A, configurable: true, writable: true });",
+    );
     let (v, dump) = verdict(&src, "v", "/*A*/");
     assert!(proven(&v), "n.v proven, got {v:?}\n{dump}");
 }
@@ -153,7 +151,10 @@ fn gk3b_keep_old_path() {
     ] {
         let src = program(define);
         let (v, dump) = verdict(&src, "v", "/*A*/");
-        assert!(!proven(&v), "{define}: n escapes as before, got {v:?}\n{dump}");
+        assert!(
+            !proven(&v),
+            "{define}: n escapes as before, got {v:?}\n{dump}"
+        );
     }
 }
 

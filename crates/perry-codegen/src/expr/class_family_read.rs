@@ -4,7 +4,7 @@
 
 use super::FnCtx;
 use crate::layout_families::ProgramLayouts;
-use crate::types::{DOUBLE, I1, I32, I64, I8};
+use crate::types::{DOUBLE, I1, I8, I32, I64};
 use perry_hir::Expr;
 
 const MAX_ARMS: usize = 8;
@@ -17,20 +17,8 @@ struct Candidate {
 }
 
 fn candidates(layouts: &ProgramLayouts, class_id: u32, property: &str) -> Vec<Candidate> {
-    let descends = |mut id| {
-        for _ in 0..64 {
-            if id == class_id {
-                return true;
-            }
-            match layouts.families.get(&id) {
-                Some(f) if f.parent_class_id != 0 => id = f.parent_class_id,
-                _ => return false,
-            }
-        }
-        false
-    };
     let mut arms = Vec::new();
-    for f in layouts.families.values().filter(|f| descends(f.class_id)) {
+    for f in layouts.descending_from(class_id) {
         for (variant, keys) in std::iter::once((None, &f.keys)).chain(
             f.variants
                 .iter()
@@ -101,8 +89,8 @@ pub(crate) fn begin(
     // targets have no lowering yet.
     if (crate::target_layout::target_is_ilp32(ctx.target_triple)
         && !crate::target_layout::wasm32_lowering(ctx.target_triple))
-        || !crate::layout_desc::layouts_enabled(true, ctx.target_triple)
         || crate::expr::typed_feedback_emission_enabled()
+        || crate::verify_facts::in_cold_body()
         || ctx.is_static_class_this(object)
     {
         return None;
@@ -112,7 +100,7 @@ pub(crate) fn begin(
     let class_id = if let Some(class) = class {
         *ctx.class_ids.get(&class)?
     } else if let perry_hir::Expr::LocalGet(id) = object {
-        *ctx.receiver_families.get(id)?
+        ctx.receiver_families.candidate(&ctx.program_layouts, *id)?
     } else {
         return None;
     };

@@ -2,13 +2,12 @@
 //! mapping and statement lifetimes belong to the caller.
 use super::string_value;
 use perry_runtime::{
-    js_get_string_pointer_unified, js_object_alloc, js_object_set_field_by_name,
-    js_string_from_bytes,
+    BigIntHeader, JSValue, ObjectHeader, StringHeader, js_get_string_pointer_unified,
+    js_object_alloc, js_object_set_field_by_name, js_string_from_bytes,
     native_payload::{self, CallbackSite, OwnerLink},
-    BigIntHeader, JSValue, ObjectHeader, StringHeader,
 };
 use rusqlite::ffi;
-use std::ffi::{c_char, c_int, c_void, CStr};
+use std::ffi::{CStr, c_char, c_int, c_void};
 
 pub(super) fn open_flags(read_only: bool, read_write: bool, create: bool) -> c_int {
     let mut flags = ffi::SQLITE_OPEN_URI | ffi::SQLITE_OPEN_NOMUTEX;
@@ -176,17 +175,28 @@ impl Target {
 
     /// The owner now (the GC may have moved it since the last look);
     /// `None` once a callback closed the database.
+    ///
+    /// # Safety
+    /// The link is that of a statement or a session whose finalizer has not run.
     pub unsafe fn owner(self) -> Option<f64> {
         native_payload::link_owner(self.link)
     }
 
     /// The callback at `index + offset`, read now.
+    ///
+    /// # Safety
+    /// The link is that of a statement or a session whose finalizer has not run, and that
+    /// object still has its callbacks.
     #[inline]
     pub unsafe fn callback(self, offset: u32) -> f64 {
         native_payload::callback_from_link(self.link, self.index + offset)
     }
 
     /// Park `error` on the owner (the first pending exception wins).
+    ///
+    /// # Safety
+    /// The link is that of a statement or a session whose finalizer has not run, and `error`
+    /// is a live value of the calling agent.
     pub unsafe fn park(self, error: f64) {
         if let Some(owner) = self.owner() {
             let _ = native_payload::set_pending_exception(owner, error);
@@ -242,7 +252,7 @@ pub(super) unsafe fn backup_progress_info(total_pages: i32, remaining_pages: i32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perry_runtime::bigint::{js_bigint_from_i128_parts, js_bigint_from_i64};
+    use perry_runtime::bigint::{js_bigint_from_i64, js_bigint_from_i128_parts};
 
     #[test]
     fn signed_bigint_requires_sign_extension() {

@@ -238,7 +238,7 @@ const SMALLEST_INDEX: u32 = 16;
 
 /// A key atom is canonicalized before entry lookup, including long keys.
 #[inline]
-unsafe fn key_hash(key: u64) -> u64 {
+pub(crate) unsafe fn key_hash(key: u64) -> u64 {
     if crate::symbol::js_is_symbol(f64::from_bits(key)) != 0 {
         return (*((key & crate::value::POINTER_MASK) as *const crate::symbol::SymbolHeader)).id;
     }
@@ -629,6 +629,11 @@ unsafe fn reserve(obj: *mut ObjectHeader) -> *mut Table {
 #[inline(always)]
 pub(crate) unsafe fn append_plain(t: *mut Table, key: u64, hash: u64, value: u64) {
     let slot = (*t).length;
+    // No log entry: the room behind the length holds what the memory held before, no slot.
+    #[cfg(test)]
+    if crate::pheap::cmark::sabotaged2(crate::pheap::cmark::S2_RAISELOGS) {
+        crate::gc::satb_pre_store(value_at(t, slot));
+    }
     // GC_STORE_AUDIT(BARRIERED): new entry's key atom; the resolved-slot barrier below covers it.
     *key_at(t, slot) = key;
     // GC_STORE_AUDIT(BARRIERED): new entry's value word; the resolved-slot barrier below covers it.
@@ -824,6 +829,39 @@ pub(crate) unsafe fn visit_slots(t: *mut Table, mut visit: impl FnMut(*mut u64))
     }
 }
 
+/// The two runs that hold every slot [`visit_slots`] visits, as addresses: the values and
+/// the keys of the entries. A value that is a slot number (`SLOT_REF`) lies in its run and
+/// names nothing: the number is boxed as an internal word.
+pub(crate) unsafe fn cmark_columns(user: usize) -> ((usize, usize), (usize, usize)) {
+    let t = user as *const Table;
+    let column = |first: *mut u64| (first as usize, first as usize + (*t).length as usize * 8);
+    (column(values(t)), column(keys_ptr(t)))
+}
+
+/// [`visit_slots`] for the slots with an address in `[lo, hi)`: the work is
+/// the entries of that range, whatever the length of the table.
+pub(crate) unsafe fn visit_slots_within(
+    t: *mut Table,
+    (lo, hi): (usize, usize),
+    mut visit: impl FnMut(*mut u64),
+) {
+    let entries = |column: *mut u64| {
+        let entry = |at: usize| {
+            let i = at.saturating_sub(column as usize).div_ceil(8);
+            i.min((*t).length as usize) as u32
+        };
+        entry(lo)..entry(hi)
+    };
+    for i in entries(key_at(t, 0)) {
+        visit(key_at(t, i));
+    }
+    for i in entries(value_at(t, 0)) {
+        if *attrs_at(t, i) & SLOT_REF == 0 {
+            visit(value_at(t, i));
+        }
+    }
+}
+
 /// [`find`] for a property key given as a string value (`key_bits`, 0 when
 /// only the text is at hand) and its text: a property atom key is resolved
 /// to its canonical atom without hashing its bytes.
@@ -842,6 +880,23 @@ pub(crate) unsafe fn find_key(t: *const Table, key_bits: u64, bytes: &[u8]) -> O
 pub(crate) unsafe fn own_has_bytes(obj: *const ObjectHeader, name: &[u8]) -> Option<bool> {
     let t = table(obj);
     (!t.is_null()).then(|| find_bytes(t, name).is_some())
+}
+
+/// [`find_bytes`] for the string `value` of text `bytes`, which compares a few
+/// entries instead of asking for the atom.
+pub(crate) unsafe fn find_text(t: *const Table, value: u64, bytes: &[u8]) -> Option<u32> {
+    if (*t).length >= 8 {
+        return find_bytes(t, bytes);
+    }
+    (0..(*t).length).rev().find(|&i| {
+        let mut short = [0; crate::value::SHORT_STRING_MAX_LEN];
+        let key = *key_at(t, i);
+        (key == value
+            || key != TAG_HOLE
+                && crate::string::js_string_key_bytes(crate::JSValue::from_bits(key), &mut short)
+                    .is_some_and(|key| crate::string::key_bytes_equal(key, bytes)))
+            && !super::key_attrs::entry_is_private(*attrs_at(t, i) as u8)
+    })
 }
 
 pub(crate) unsafe fn find_bytes(t: *const Table, bytes: &[u8]) -> Option<u32> {
@@ -934,7 +989,7 @@ pub(crate) unsafe fn append_unfixed(obj: *mut ObjectHeader, key: u64, entry: u8)
     } else {
         key
     };
-    insert_key_bits(obj, key, crate::value::TAG_UNDEFINED, entry.into());
+    insert_key_bits(obj, key, crate::value::TAG_UNDEFINED, entry);
 }
 
 /// A table key's positional field is its value or its fixed-slot reference.
@@ -1108,6 +1163,22 @@ pub(crate) unsafe fn own_get_key(
     key_bits: u64,
 ) -> Option<crate::JSValue> {
     home::own_get_key_in::<false>(obj as usize, key_bits)
+}
+
+/// [`own_get_key`] that runs no getter: `None` also for an accessor.
+///
+/// # Safety
+/// `obj` is a live object word.
+pub(crate) unsafe fn own_data_value(obj: *const ObjectHeader, key_bits: u64) -> Option<u64> {
+    let t = table(obj);
+    if t.is_null() {
+        return None;
+    }
+    let i = find(t, overflow_key(key_bits)?)?;
+    if super::key_attrs::key_is_accessor_at(t.cast(), i) {
+        return None;
+    }
+    get_from(t, obj, i)
 }
 
 /// Whether `key_bits` (a string or a symbol) is an own key of `obj`, when
@@ -1332,8 +1403,8 @@ pub(crate) mod home;
 /// A summary with neither `TABLE_KEY_HIDDEN` nor a per-key attribute bit
 /// answers without the scan (DYNKEYS R1): every key was written by the plain
 /// append, whose admission refuses non-strings and every hidden name (each
-/// other key writer, the general insert, a table born from a non-empty
-/// layout and `spread::table_born`, ORs `TABLE_KEY_HIDDEN`); every attribute
+/// other key writer, the general insert and a table born from a non-empty
+/// layout, ORs `TABLE_KEY_HIDDEN`); every attribute
 /// write ORs its entry's summary, so each entry's attributes have a zero
 /// summary (a plain data entry, cloned as it is); and a keyed slot reference
 /// is written only after the general insert, so the slot references are the
@@ -1404,30 +1475,6 @@ pub(crate) unsafe fn clone_plain_into(obj: *mut ObjectHeader, src: *const Table)
         }
     }
     install(obj, t);
-}
-
-/// [`start_empty`] sized once for `entries` appended entries (E4 spread).
-pub(crate) unsafe fn start_sized(obj: *mut ObjectHeader, live: u32, entries: u32) -> *mut Table {
-    super::layout_desc::diag_note_install(obj);
-    super::object_meta_ensure(
-        crate::meta_obj_runtime_born!(obj),
-        super::MetaReason::Overflow,
-    );
-    let prefix = live.max(super::INLINE_SLOT_FLOOR as u32);
-    let t = allocate(prefix.saturating_add(entries).next_power_of_two().max(4));
-    for i in 0..prefix {
-        *key_at(t, i) = TAG_HOLE;
-        *value_at(t, i) = crate::value::INTERNAL_WORD_TAG | i as u64;
-        *attrs_at(t, i) = SLOT_REF;
-    }
-    (*t).length = prefix;
-    (*t).fixed_prefix = prefix;
-    t
-}
-
-/// Append a property atom with its stored hash (E4 spread; room is sized).
-pub(crate) unsafe fn append_atom(t: *mut Table, key: u64, value: u64) {
-    append_plain(t, key, key_hash(key), value);
 }
 
 #[cfg(test)]

@@ -5,12 +5,12 @@ use super::perex_memory::StorageError;
 use super::perex_owner::{GcProgram, HeapSubject, OwnerError};
 use super::perex_runtime::EngineError;
 use crate::gc::RuntimeHandleScope;
-use crate::string::{StringHeader, STRING_FLAG_HAS_LONE_SURROGATES, STRING_FLAG_WTF8_VALIDATED};
+use crate::string::{STRING_FLAG_HAS_LONE_SURROGATES, STRING_FLAG_WTF8_VALIDATED, StringHeader};
+use perex::Budget;
 use perex::binding::{BoundProgram, BoundSubject};
 use perex::executor::ExecError;
 use perex::input::Position;
 use perex::span::{BoundSpan, ReadError, ReadProgress, Span};
-use perex::Budget;
 use std::mem::MaybeUninit;
 
 pub(crate) fn read_error<E>(
@@ -217,15 +217,14 @@ fn copy_ascii_span(
                 let source = bytes
                     .get(span.start()..span.end())
                     .ok_or(EngineError::InvalidSpan)?;
-                let data = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        crate::string::string_data(header) as *mut MaybeUninit<u8>,
-                        capacity as usize,
-                    )
-                };
-                for (slot, &byte) in data.iter_mut().zip(source) {
+                // SAFETY: the storage was born with room for the span.
+                unsafe {
                     // GC_STORE_AUDIT(POINTER_FREE): ASCII payload bytes of a string under construction.
-                    slot.write(byte);
+                    std::ptr::copy_nonoverlapping(
+                        source.as_ptr(),
+                        crate::string::string_data(header) as *mut u8,
+                        source.len(),
+                    );
                 }
                 // Every byte of an ASCII subject is ASCII: the proof is free.
                 unsafe {
@@ -284,13 +283,13 @@ impl<'a, 's> SpanCopies<'a, 's> {
         budget: &mut Budget,
     ) -> Result<f64, EngineError> {
         let span = Span::new(start, end).ok_or(EngineError::InvalidSpan)?;
-        if let Some(subject) = self.ascii {
-            if let Some(value) = short_ascii_span(subject, span, budget)? {
-                // The scalar value owns its bytes before a poll may move the
-                // subject. Keep the same piece stride as heap copies.
-                self.stride.tick(span.len())?;
-                return Ok(value);
-            }
+        if let Some(subject) = self.ascii
+            && let Some(value) = short_ascii_span(subject, span, budget)?
+        {
+            // The scalar value owns its bytes before a poll may move the
+            // subject. Keep the same piece stride as heap copies.
+            self.stride.tick(span.len())?;
+            return Ok(value);
         }
         self.copy(start, end, budget)
             .map(|text| crate::value::js_nanbox_string(text as i64))
@@ -384,11 +383,12 @@ pub(super) fn copy_span_value_near(
     quantum: usize,
     poll: &mut impl FnMut() -> Result<(), EngineError>,
 ) -> Result<f64, EngineError> {
-    if span.len() <= max_output_bytes && quantum != 0 {
-        if let Some(value) = short_ascii_span(subject, span, budget)? {
-            poll()?;
-            return Ok(value);
-        }
+    if span.len() <= max_output_bytes
+        && quantum != 0
+        && let Some(value) = short_ascii_span(subject, span, budget)?
+    {
+        poll()?;
+        return Ok(value);
     }
     copy_span_near(subject, span, near, budget, max_output_bytes, quantum, poll)
         .map(|text| crate::value::js_nanbox_string(text as i64))

@@ -5,16 +5,17 @@
 //! `lower_expr`'s outer dispatch.
 
 use anyhow::Result;
-use perry_hir::types::Type as HirType;
 use perry_hir::Expr;
+use perry_hir::types::Type as HirType;
 
 use crate::nanbox::double_literal;
-use crate::rooting::{with_rooted_accumulator, with_rooted_group, Arg, Repr};
+use crate::rooting::{Arg, Repr, with_rooted_accumulator, with_rooted_group};
 use crate::types::{DOUBLE, I1, I32, I64, PTR};
 
 use super::{
-    emit_string_literal_global, import_origin_suffix, is_global_this_builtin_name, lower_expr,
-    nanbox_pointer_inline, nanbox_string_inline, unbox_to_i64, FnCtx, I18nLowerCtx,
+    FnCtx, I18nLowerCtx, emit_string_literal_global, import_origin_suffix,
+    is_global_this_builtin_name, lower_expr, nanbox_pointer_inline, nanbox_string_inline,
+    unbox_to_i64,
 };
 
 #[path = "worker_new.rs"]
@@ -115,6 +116,41 @@ fn require_value_for_prefix(ctx: &mut FnCtx<'_>, prefix: &str, source: &str) -> 
     blk.select(I1, &absent, DOUBLE, &ns, &exports)
 }
 
+/// Emit the `i1` "the run-time specifier names the candidate `path`". `spec`
+/// re-reads the rooted specifier, because the steps before each use can collect.
+fn import_names(
+    ctx: &mut FnCtx<'_>,
+    path: &str,
+    spec: impl FnOnce(&mut FnCtx<'_>) -> String,
+) -> String {
+    let baked = perry_hir::source_remap::baked_path(path);
+    let key_idx = ctx.strings.intern(&baked);
+    let key_global = format!("@{}", ctx.strings.entry(key_idx).handle_global);
+    // A file is also named by its `file:` URL, as a string or a `URL` object.
+    let named = if std::path::Path::new(path).is_absolute() {
+        let mut key = ctx.block().load(DOUBLE, &key_global);
+        if perry_hir::source_remap::is_install_relative(&baked) {
+            key = ctx
+                .block()
+                .call(DOUBLE, "js_install_path_literal", &[(DOUBLE, &key)]);
+        }
+        let spec = spec(ctx);
+        ctx.block().call(
+            I32,
+            "js_module_dynamic_import_names_file",
+            &[(DOUBLE, &spec), (DOUBLE, &key)],
+        )
+    } else {
+        let spec = spec(ctx);
+        let blk = ctx.block();
+        let spec = super::helpers::unbox_str_handle_or_null(blk, &spec);
+        let key = blk.load(DOUBLE, &key_global);
+        let key = blk.call(I64, "js_get_string_pointer_unified", &[(DOUBLE, &key)]);
+        blk.call(I32, "js_string_equals", &[(I64, &spec), (I64, &key)])
+    };
+    ctx.block().icmp_ne(I32, &named, "0")
+}
+
 /// #5389 Tier 2: lower a synchronous CommonJS `require(expr)` in a compiled
 /// external module. Mirrors the dynamic-`import()` dispatch in `lower`, but
 /// returns the target **namespace value directly** (no Promise wrap) and uses the
@@ -161,9 +197,7 @@ fn lower_dynamic_require(ctx: &mut FnCtx<'_>, paths: &[String], arg: &Expr) -> R
     // every loop iteration.
     let result_slot = ctx.func.alloca_entry(DOUBLE);
     let join_block_idx = ctx.new_block("dynamic_require_join");
-    let path_handle =
-        ctx.block()
-            .call(I64, "js_get_string_pointer_unified", &[(DOUBLE, &spec_val)]);
+    let path_handle = super::helpers::unbox_str_handle_or_null(ctx.block(), &spec_val);
 
     let resolved: Vec<(String, String)> = paths
         .iter()
@@ -176,15 +210,14 @@ fn lower_dynamic_require(ctx: &mut FnCtx<'_>, paths: &[String], arg: &Expr) -> R
         .collect();
 
     for (i, (path_str, target_prefix)) in resolved.iter().enumerate() {
-        let key_idx = ctx
-            .strings
-            .intern(&perry_hir::source_remap::baked_path(path_str));
+        let baked = perry_hir::source_remap::baked_path(path_str);
+        let key_idx = ctx.strings.intern(&baked);
         let key_entry = ctx.strings.entry(key_idx);
         let key_handle_global = format!("@{}", key_entry.handle_global);
 
         let blk = ctx.block();
         let mut key_box = blk.load(DOUBLE, &key_handle_global);
-        if perry_hir::source_remap::is_install_relative(path_str) {
+        if perry_hir::source_remap::is_install_relative(&baked) {
             key_box = blk.call(DOUBLE, "js_install_path_literal", &[(DOUBLE, &key_box)]);
         }
         let key_handle = blk.call(I64, "js_get_string_pointer_unified", &[(DOUBLE, &key_box)]);
@@ -700,7 +733,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 // Node; anything else rejects with the descriptive deferral
                 // `Error` so `await import(spec)` throws only if this site is
                 // actually reached, instead of failing the whole build.
-                if let Some(msg) = deferred_error {
+                if let Some(msg) = deferred_error.as_ref().filter(|_| paths.is_empty()) {
                     let msg_val = lower_expr(ctx, &Expr::String(msg.clone()))?;
                     let spec_val = roots.reread(ctx, spec)?;
                     let options_val = roots.reread(ctx, options)?;
@@ -736,7 +769,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 }
 
                 // Evaluate the runtime path string, apply registered loader hooks,
-                // then emit a chain of `js_string_equals` compares. Do this even
+                // then emit a chain of `import_names` compares. Do this even
                 // for a single statically-resolved candidate: TypeScript types are
                 // erased at runtime and a hook may rewrite the specifier, so the
                 // candidate count does not prove that the runtime value matches.
@@ -782,10 +815,6 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     &[(DOUBLE, &raw_path_val)],
                 );
                 let path = roots.adopt_emitted(ctx, Repr::Boxed, &path_val, true);
-                // Unbox the path argument once into an i64 StringHeader*.
-                let path_handle =
-                    ctx.block()
-                        .call(I64, "js_get_string_pointer_unified", &[(DOUBLE, &path_val)]);
 
                 // Pre-resolve target prefixes so we can skip paths that
                 // don't have a known target (driver dropped them).
@@ -800,28 +829,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     .collect();
 
                 for (i, (path_str, target_prefix)) in resolved.iter().enumerate() {
-                    // Intern the path string so the compare against the
-                    // runtime arg works on real StringHeader pointers.
-                    let key_idx = ctx
-                        .strings
-                        .intern(&perry_hir::source_remap::baked_path(path_str));
-                    let key_entry = ctx.strings.entry(key_idx);
-                    let key_handle_global = format!("@{}", key_entry.handle_global);
-
-                    let blk = ctx.block();
-                    let mut key_box = blk.load(DOUBLE, &key_handle_global);
-                    if perry_hir::source_remap::is_install_relative(path_str) {
-                        key_box =
-                            blk.call(DOUBLE, "js_install_path_literal", &[(DOUBLE, &key_box)]);
-                    }
-                    let key_handle =
-                        blk.call(I64, "js_get_string_pointer_unified", &[(DOUBLE, &key_box)]);
-                    let eq_i32 = blk.call(
-                        I32,
-                        "js_string_equals",
-                        &[(I64, &path_handle), (I64, &key_handle)],
-                    );
-                    let cond = blk.icmp_ne(I32, &eq_i32, "0");
+                    let cond = import_names(ctx, path_str, |ctx| roots.reread_emitted(ctx, path));
 
                     let match_block_idx = ctx.new_block(&format!("dyn_import_match_{}", i));
                     let next_label = if i + 1 < resolved.len() {
@@ -876,6 +884,22 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                             "js_create_native_module_namespace",
                             &[(PTR, &mod_label), (I64, &mod_len.to_string())],
                         )
+                    } else if *deferred && ctx.program_has_tla {
+                        // The record's accessor can collect, so the namespace
+                        // is read after it.
+                        let accessor = format!("{target_prefix}__async_record");
+                        let record = ctx.block().call(I64, &accessor, &[]);
+                        let ns = deferred_namespace_value_for_prefix(ctx, target_prefix);
+                        let blk = ctx.block();
+                        let promise = blk.call(
+                            DOUBLE,
+                            "js_async_module_import_defer",
+                            &[(I64, &record), (DOUBLE, &ns)],
+                        );
+                        blk.store(DOUBLE, &promise, &result_slot);
+                        blk.br(&join_label);
+                        ctx.current_block = next_label;
+                        continue;
                     } else if *deferred {
                         deferred_namespace_value_for_prefix(ctx, target_prefix)
                     } else if ctx.program_has_tla {
@@ -888,9 +912,23 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                         ctx.current_block = next_label;
                         continue;
                     } else {
-                        let blk = ctx.block();
-                        blk.call_void(&format!("{}__init", target_prefix), &[]);
-                        blk.load(DOUBLE, &format!("@__perry_ns_{}", target_prefix))
+                        // A throwing module body rejects the promise instead
+                        // of throwing out of `import()`.
+                        let init = format!("ptrtoint (ptr @{target_prefix}__init to i64)");
+                        // An instruction, not a constant: with workers the
+                        // namespace global is thread-local.
+                        let namespace = ctx
+                            .block()
+                            .ptrtoint(&format!("@__perry_ns_{target_prefix}"), I64);
+                        let promise = ctx.block().call(
+                            DOUBLE,
+                            "js_module_dynamic_import_evaluate",
+                            &[(I64, &init), (I64, &namespace)],
+                        );
+                        ctx.block().store(DOUBLE, &promise, &result_slot);
+                        ctx.block().br(&join_label);
+                        ctx.current_block = next_label;
+                        continue;
                     };
                     let blk = ctx.block();
                     let promise = blk.call(I64, "js_promise_resolved", &[(DOUBLE, &ns_val)]);
@@ -916,8 +954,23 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 // arm rejects with `ERR_MODULE_NOT_FOUND` and installs
                 // nothing, so the builtin modules are not linked through it.
                 let join_label = ctx.block_label(join_block_idx);
+                let msg_val = match deferred_error {
+                    Some(msg) => Some(lower_expr(ctx, &Expr::String(msg.clone()))?),
+                    None => None,
+                };
                 let path_val = roots.reread_emitted(ctx, path);
-                let fallback = if !ctx.program_may_register_loader_hooks
+                let fallback = if let Some(msg_val) = msg_val {
+                    let options_val = roots.reread(ctx, options)?;
+                    ctx.block().call(
+                        DOUBLE,
+                        "js_module_dynamic_import_deferred",
+                        &[
+                            (DOUBLE, &path_val),
+                            (DOUBLE, &options_val),
+                            (DOUBLE, &msg_val),
+                        ],
+                    )
+                } else if !ctx.program_may_register_loader_hooks
                     && literal_import_of_compiled_module(arg, hir_options, &resolved)
                 {
                     ctx.block().call(
@@ -963,13 +1016,13 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // A synthetic deferred require evaluates its dependency at the
             // original call site. Do this before the class/namespace fast
             // paths too: those values can depend on module initialization.
-            if name.starts_with("_lazyreq_") {
-                if let Some(source_prefix) = ctx.import_function_prefixes.get(name) {
-                    let init_fn = format!("{}__init", source_prefix);
-                    ctx.pending_declares
-                        .push((init_fn.clone(), crate::types::VOID, vec![]));
-                    ctx.block().call_void(&init_fn, &[]);
-                }
+            if name.starts_with("_lazyreq_")
+                && let Some(source_prefix) = ctx.import_function_prefixes.get(name)
+            {
+                let init_fn = format!("{}__init", source_prefix);
+                ctx.pending_declares
+                    .push((init_fn.clone(), crate::types::VOID, vec![]));
+                ctx.block().call_void(&init_fn, &[]);
             }
             // Imported class references (refs #420 / drizzle): when `name`
             // resolves to a class registered in `ctx.class_ids` (populated
@@ -1021,10 +1074,10 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     ],
                 ));
             }
-            if ctx.namespace_imports.contains(name) {
-                if let Some(namespace) = materialize_compiled_namespace(ctx, name)? {
-                    return Ok(namespace);
-                }
+            if ctx.namespace_imports.contains(name)
+                && let Some(namespace) = materialize_compiled_namespace(ctx, name)?
+            {
+                return Ok(namespace);
             }
             if let Some(source_prefix) = ctx.import_function_prefixes.get(name).cloned() {
                 // Issue #678 followup: a V8-fallback import used as a value
@@ -1046,7 +1099,15 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 // wrapped as closures. Without this, `let v = HONE_VERSION`
                 // creates a closure wrapper instead of the actual string.
                 if ctx.imported_vars.contains(name) {
-                    let fname = crate::symbol_names::function(&source_prefix, &origin_suffix);
+                    let unmarked = ctx.non_escaping_import.as_ref() == Some(name)
+                        && ctx
+                            .imported_vars
+                            .contains(&crate::imported_append_key(name));
+                    let fname = if unmarked {
+                        crate::symbol_names::unmarked_getter(&source_prefix, origin_suffix)
+                    } else {
+                        crate::symbol_names::function(&source_prefix, origin_suffix)
+                    };
                     ctx.pending_declares.push((fname.clone(), DOUBLE, vec![]));
                     return Ok(ctx.block().call(DOUBLE, &fname, &[]));
                 }
@@ -1079,7 +1140,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 // `__perry_extern_closure_<src>__<name>` global is no
                 // longer referenced and link-time DCE strips it.
                 // Refs #645 deeper followup / #488 drizzle-sqlite.
-                let target_name = crate::symbol_names::function(&source_prefix, &origin_suffix);
+                let target_name = crate::symbol_names::function(&source_prefix, origin_suffix);
                 let wrap_name = format!("__perry_wrap_{}", target_name);
                 // Declare the source's wrapper so LLVM accepts the
                 // `@<wrap_name>` reference. Signature mirrors the
@@ -1247,7 +1308,7 @@ fn lower_i18n_string(
     crate::rooting::with_rooted_group(ctx, params.len(), |ctx, group| {
         let mut index = std::collections::HashMap::with_capacity(params.len());
         for (name, v) in params {
-            index.insert(name.clone(), group.lower(ctx, &**v, true)?);
+            index.insert(name.clone(), group.lower(ctx, v, true)?);
         }
         let lowered_params = I18nParams {
             group: &*group,
@@ -1259,24 +1320,35 @@ fn lower_i18n_string(
             string_idx,
             plural_forms,
             plural_param,
-            &templates,
-            default_idx,
-            &locale_codes,
+            I18nRows {
+                templates: &templates,
+                default_idx,
+                locale_codes: &locale_codes,
+            },
             &lowered_params,
         )
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The rows of the translation table.
+#[derive(Clone, Copy)]
+pub(crate) struct I18nRows<'a> {
+    pub(crate) templates: &'a [String],
+    pub(crate) default_idx: usize,
+    pub(crate) locale_codes: &'a [String],
+}
+
 fn lower_i18n_rows(
     ctx: &mut FnCtx<'_>,
     key: &str,
     string_idx: u32,
     plural_forms: &[(u8, u32)],
     plural_param: &Option<String>,
-    templates: &[String],
-    default_idx: usize,
-    locale_codes: &[String],
+    I18nRows {
+        templates,
+        default_idx,
+        locale_codes,
+    }: I18nRows<'_>,
     lowered_params: &I18nParams<'_, '_>,
 ) -> Result<String> {
     // A runtime locale index is only meaningful when the table
@@ -1370,7 +1442,7 @@ fn lower_i18n_rows(
         &fb_templates,
         fb_default_idx,
         locale_idx_ref,
-        &lowered_params,
+        lowered_params,
     )?;
     let join_label = ctx.block_label(join_block_idx);
     let blk = ctx.block();

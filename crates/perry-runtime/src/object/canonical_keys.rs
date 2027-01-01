@@ -102,21 +102,21 @@
 
 use std::cell::RefCell;
 
-use crate::array::ArrayHeader;
 use crate::JSValue;
 use crate::StringHeader;
+use crate::array::ArrayHeader;
 
 /// R-STATIC-BAND S1: the node column and edge index adopted from the band.
 pub(crate) mod band;
 pub(crate) mod static_seed;
 pub(crate) use static_seed::from_static_layout;
 pub(crate) use static_seed::link_image_list;
+#[cfg(test)]
+pub(crate) use static_seed::{NodeRowSabotage, with_node_row_sabotage};
 pub(crate) use static_seed::{
     birth_seed_nodes, broken_seed_image, note_plain_list_verified, plain_lists_verified,
     seed_image_node_keys, seed_image_verifies, set_seed_image_verifies, trie_minted,
 };
-#[cfg(test)]
-pub(crate) use static_seed::{with_node_row_sabotage, NodeRowSabotage};
 
 /// Retain the image spelling of a confirmed equal key in its existing owner.
 /// This changes only a string's representation, never its value, position,
@@ -1031,10 +1031,11 @@ impl Appended {
             Appended::Slot(value) if value.is_string() => value.as_string_ptr(),
             _ => return,
         };
-        if !key.is_null() && crate::arena::pointer_in_nursery(key as usize) {
-            let header = crate::gc::header_from_trusted_user_ptr(key.cast()).cast_mut();
-            (*header).gc_flags |= crate::gc::GC_FLAG_TENURED;
-        }
+        // No request. Nothing is evacuated, so there is
+        // no "first evacuation" to tenure at, and `GC_FLAG_TENURED` on a
+        // page-heap cell means exactly "old" (the store gate and the verifier
+        // read it so). The key ages in place like every other cell.
+        let _ = key;
     }
 
     /// The same slot, spelled with its text's ATOM when one exists — the one
@@ -1131,10 +1132,18 @@ use perry_abi::facts::{edge_entry, edge_hash_with_entry};
 /// its node. Outside a cycle this is one predictable branch.
 #[inline(always)]
 fn weak_hit(addr: usize, len: u32, node: u32) -> CanonicalKeys {
-    if !crate::gc::incremental_mark_barrier_globally_idle() {
+    weak_list_read(addr);
+    CanonicalKeys::new(addr as *mut ArrayHeader, len, node)
+}
+
+/// A key list leaves a table that holds it weakly (the trie, the class memo).
+/// Between the young collections of a full marking cycle no collection's
+/// barrier is up, so the log's byte is asked too.
+#[inline(always)]
+pub(crate) fn weak_list_read(addr: usize) {
+    if !crate::gc::incremental_mark_barrier_globally_idle() || crate::gc::satb_marking() {
         shade_weak_hit(addr);
     }
-    CanonicalKeys::new(addr as *mut ArrayHeader, len, node)
 }
 
 /// [`weak_hit`]'s barrier once a cycle may be marking. An image list is not
@@ -1281,17 +1290,19 @@ unsafe fn probe(
 #[inline(always)]
 pub(crate) unsafe fn probe_born_layout(
     _proof: &SharedLayout,
-    entries: &[(&str, f64)],
+    entries: &[(impl crate::object::key_attrs::BirthKey, f64)],
     attrs: &[u8],
 ) -> Option<CanonicalKeys> {
-    if entries.is_empty() || entries.iter().any(|(key, _)| !key.is_ascii()) {
+    let known =
+        |key: &[u8]| key.is_ascii() || key.first() == Some(&crate::buffer::store::ENGINE_KEY_LEAD);
+    if entries.is_empty() || !entries.iter().all(|(key, _)| known(key.as_ref())) {
         return None;
     }
     debug_assert!(crate::gc::gc_is_suppressed());
     with_table_or(None, |t| {
         let mut parent = ROOT_NODE;
         for (i, (key, _)) in entries.iter().enumerate() {
-            let bytes = key.as_bytes();
+            let bytes = key.as_ref();
             let entry = attrs.get(i).copied().unwrap_or(0) as u64;
             let h = crate::object::key_bytes_hash(bytes.as_ptr(), bytes.len());
             let h = edge_hash_with_entry(h, entry);
@@ -1852,7 +1863,8 @@ unsafe fn find_canonical(
 
     // Walk without allocating. Intermediate prefixes have no observable array:
     // their weak representative is used only to compare one edge slot.
-    let hit = with_table_or(None, |t| {
+
+    with_table_or(None, |t| {
         let (slots, available) = crate::object::keys_array_dense_slots(keys);
         assert!(available >= len as usize);
         let mut parent = ROOT_NODE;
@@ -1874,8 +1886,7 @@ unsafe fn find_canonical(
             t.note_reached(parent);
         }
         hit
-    });
-    hit
+    })
 }
 
 /// Normalize and publish an exclusively owned stationary backing. No GC
@@ -1886,15 +1897,15 @@ unsafe fn publish_canonical(fresh: *mut ArrayHeader, len: u32, all_ptr: bool) ->
     // `Appended::atomized`). Heap string to heap string, so `all_ptr` holds.
     for i in 0..len as usize {
         let slot = Appended::Slot(JSValue::from_bits((*dst.add(i)).to_bits()));
-        if let Appended::Slot(v) = slot {
-            if v.is_string() && !crate::string::is_image_string(v.as_string_ptr()) {
-                if let Appended::Slot(atom) = slot.atomized(slot.slot_hash()) {
-                    Appended::Slot(atom).prepare_old_parent_key();
-                    // GC_STORE_AUDIT(INIT): `fresh` is unpublished; its length
-                    // already covers the initialized slots; no GC allocation intervenes.
-                    *dst.add(i) = f64::from_bits(atom.bits());
-                }
-            }
+        if let Appended::Slot(v) = slot
+            && v.is_string()
+            && !crate::string::is_image_string(v.as_string_ptr())
+            && let Appended::Slot(atom) = slot.atomized(slot.slot_hash())
+        {
+            Appended::Slot(atom).prepare_old_parent_key();
+            // GC_STORE_AUDIT(INIT): `fresh` is unpublished; its length
+            // already covers the initialized slots; no GC allocation intervenes.
+            *dst.add(i) = f64::from_bits(atom.bits());
         }
     }
     if !all_ptr {
@@ -2191,7 +2202,7 @@ pub(crate) use stats::{
     node_publishes_for_test, published_lists_for_test, reset_for_test, sizes_for_test,
 };
 pub(crate) use views::{
-    for_each_list_shapes, node_publishes, note_latched_away, published_node_of,
+    for_each_list_shapes, node_publishes, note_latched_away, published_node_of, with_backing_index,
     with_backing_shapes, with_list_shapes,
 };
 
@@ -2204,7 +2215,7 @@ mod canonical_keys_tests;
 mod canonical_keys_backing_tests;
 
 /// RELOADLEAK1 fixture (test only): (published nodes, backings).
-#[cfg(test)]
+#[cfg(all(test, feature = "native-host-objects"))]
 pub(crate) fn reloadleak_canon_counts() -> (u64, u64) {
     (
         CANON_PUBLISHED.load(std::sync::atomic::Ordering::Relaxed),

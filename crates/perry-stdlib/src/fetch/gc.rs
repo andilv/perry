@@ -132,32 +132,40 @@ extern "C" fn scan_fetch_roots_ffi(
     let mut visitor = FfiFetchRootVisitor { visit, ctx };
     // Owned by no handle yet, so a root on every mark kind.
     visit_pending_fetch_body_iterable(&mut visitor);
-    abort_bridge::visit_abort_reasons(&mut visitor);
+    abort_bridge::visit_pending(&mut visitor);
     if unsafe { perry_ffi_gc_root_visitor_is_full_mark(ctx) } {
         // Full marking reaches registry edges only through live handles
         // (`lifecycle::observe`), except for young ids, which are roots.
         lifecycle::visit_young_handles(&mut visitor);
         return;
     }
-    scan_fetch_roots_with(&mut visitor);
+    scan_fetch_roots_with(&mut visitor, perry_runtime::gc::perry_ffi_gc_cycle_starts());
 }
 
 #[cfg(test)]
 pub(super) fn scan_fetch_roots(mark: &mut dyn FnMut(f64)) {
     let mut visitor = perry_runtime::gc::RuntimeRootVisitor::for_copy(mark);
     visit_pending_fetch_body_iterable(&mut visitor);
-    abort_bridge::visit_abort_reasons(&mut visitor);
-    scan_fetch_roots_with(&mut visitor);
+    abort_bridge::visit_pending(&mut visitor);
+    scan_fetch_roots_with(&mut visitor, false);
 }
 
-/// Visit every heap-value slot the Fetch registries own.
-pub(super) fn scan_fetch_roots_with<V: FetchRootVisitor>(visitor: &mut V) {
+/// The slots visited while it lives are the edges of record `id`.
+fn record_edges(id: usize) -> perry_runtime::gc::HandleRecordEdges {
+    perry_runtime::gc::HandleRecordEdges::of(id, || lifecycle::next_trace_judges(id))
+}
+
+/// Visit every heap-value slot the Fetch registries own. The start of a marking
+/// cycle asks for the ids a record names too (`names_ids`): the record can hand
+/// one out and drop it before the end, when nothing would tell the marker.
+pub(super) fn scan_fetch_roots_with<V: FetchRootVisitor>(visitor: &mut V, names_ids: bool) {
     // Each mutator visits only the records it owns (`lifecycle::owns`).
     if let Ok(mut responses) = FETCH_RESPONSES.lock() {
         for (id, record) in responses.iter_mut() {
             if !lifecycle::owns(*id) {
                 continue;
             }
+            let _owner = record_edges(*id);
             if record.props != 0 {
                 visitor.visit_nanbox_u64_slot(&mut record.props);
             }
@@ -176,22 +184,30 @@ pub(super) fn scan_fetch_roots_with<V: FetchRootVisitor>(visitor: &mut V) {
     if let Ok(mut blobs) = BLOB_REGISTRY.lock() {
         for (id, record) in blobs.iter_mut() {
             if lifecycle::owns(*id) && record.props != 0 {
+                let _owner = record_edges(*id);
                 visitor.visit_nanbox_u64_slot(&mut record.props);
             }
         }
     }
     if let Ok(mut forms) = body_metadata::FORM_DATA_REGISTRY.lock() {
-        for (_, record) in forms.iter_mut().filter(|(id, _)| lifecycle::owns(**id)) {
+        for (id, record) in forms.iter_mut().filter(|(id, _)| lifecycle::owns(**id)) {
+            let _owner = record_edges(*id);
             if record.props != 0 {
                 visitor.visit_nanbox_u64_slot(&mut record.props);
             }
             for bits in record.method_values.values_mut() {
                 visitor.visit_nanbox_u64_slot(bits);
             }
+            if names_ids {
+                for mut file in record.file_handles() {
+                    visitor.visit_nanbox_f64_slot(&mut file);
+                }
+            }
         }
     }
     if let Ok(mut requests) = REQUEST_REGISTRY.lock() {
-        for (_, request) in requests.iter_mut().filter(|(id, _)| lifecycle::owns(**id)) {
+        for (id, request) in requests.iter_mut().filter(|(id, _)| lifecycle::owns(**id)) {
+            let _owner = record_edges(*id);
             if request.props != 0 {
                 visitor.visit_nanbox_u64_slot(&mut request.props);
             }
@@ -199,8 +215,8 @@ pub(super) fn scan_fetch_roots_with<V: FetchRootVisitor>(visitor: &mut V) {
             if request.cached_headers != 0 {
                 visitor.visit_nanbox_u64_slot(&mut request.cached_headers);
             }
-            if let Some(error) = &mut request.body_error {
-                visitor.visit_nanbox_f64_slot(error);
+            if let Some(stream) = &mut request.body_stream {
+                visitor.visit_nanbox_u64_slot(stream);
             }
         }
     }

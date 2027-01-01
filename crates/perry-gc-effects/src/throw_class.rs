@@ -3,7 +3,7 @@ use crate::{
     graph::Graph,
     table::{PassSource, ThrowClass},
 };
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use std::collections::{BTreeSet, VecDeque};
 
 #[derive(Clone, Debug)]
@@ -288,7 +288,7 @@ impl ThrowReach {
 }
 
 pub(crate) fn declarations(root: &std::path::Path) -> Result<Vec<Declaration>> {
-    let raw = perry_runtime_manifest::realm_source::read_throw_declarations(
+    let raw = perry_realm_gen::realm_source::read_throw_declarations(
         &root.join("crates/perry-runtime/src"),
     )
     .map_err(anyhow::Error::msg)?;

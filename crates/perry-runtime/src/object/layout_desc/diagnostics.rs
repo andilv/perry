@@ -61,8 +61,10 @@ pub(crate) fn family_diag_pairs_on() -> bool {
         && *ON.get_or_init(|| std::env::var("PERRY_FAMILY_DIAG").as_deref() == Ok("2"))
 }
 
+type Pair = (u32, String, String);
+
 pub(super) static OUT_OF_ORDER_PAIRS: std::sync::Mutex<
-    Option<std::collections::HashMap<(u32, String, String), u64>>,
+    Option<std::collections::HashMap<Pair, u64>>,
 > = std::sync::Mutex::new(None);
 
 #[cold]
@@ -126,15 +128,15 @@ pub(super) fn family_diag_report() {
         .map(|(n, c)| format!("{n}={}", c.load(Relaxed)))
         .collect();
     eprintln!("PERRY_FAMILY_DIAG runs {}", runs.join(" "));
-    if family_diag_pairs_on() {
-        if let Ok(map) = OUT_OF_ORDER_PAIRS.lock() {
-            let mut pairs: Vec<_> = map.iter().flatten().collect();
-            crate::cold_sort::sort_by(&mut pairs, |a, b| b.1.cmp(a.1));
-            for ((class_id, key, later), n) in pairs.into_iter().take(40) {
-                eprintln!(
-                    "PERRY_FAMILY_DIAG out_of_order class={class_id} key={key} after={later} n={n}"
-                );
-            }
+    if family_diag_pairs_on()
+        && let Ok(map) = OUT_OF_ORDER_PAIRS.lock()
+    {
+        let mut pairs: Vec<_> = map.iter().flatten().collect();
+        crate::cold_sort::sort_by(&mut pairs, |a, b| b.1.cmp(a.1));
+        for ((class_id, key, later), n) in pairs.into_iter().take(40) {
+            eprintln!(
+                "PERRY_FAMILY_DIAG out_of_order class={class_id} key={key} after={later} n={n}"
+            );
         }
     }
     if cfg!(perry_diagnostics) && std::env::var_os("PERRY_FAMILY_DIAG").is_some() {
@@ -217,10 +219,12 @@ unsafe fn diag_count_install(obj: *const ObjectHeader) {
     }
 }
 
+type FamilyKey = (u32, String);
+
 /// (class id, key) -> (first installs, all stores) of keys a family layout
 /// does not name.
 pub(super) static OTHER_KEYS: std::sync::Mutex<
-    Option<std::collections::HashMap<(u32, String), (u64, u64)>>,
+    Option<std::collections::HashMap<FamilyKey, (u64, u64)>>,
 > = std::sync::Mutex::new(None);
 
 #[cold]
@@ -263,16 +267,14 @@ pub(super) fn family_diag_other_report() {
             e.2 += 1;
         }
         let mut classes: Vec<_> = by_class.into_iter().collect();
-        crate::cold_sort::sort_by(&mut classes, |a, b| b.1 .1.cmp(&a.1 .1));
+        crate::cold_sort::sort_by(&mut classes, |a, b| b.1.1.cmp(&a.1.1));
         for (c, (f, t, n)) in classes.into_iter().take(20) {
             let name = super::super::class_name_for_id(c).unwrap_or_default();
             eprintln!(
                 "PERRY_FAMILY_DIAG other_class class={c} name={name} first={f} stores={t} keys={n}"
             );
         }
-        crate::cold_sort::sort_by(&mut rows, |a, b| {
-            b.1 .0.cmp(&a.1 .0).then(b.1 .1.cmp(&a.1 .1))
-        });
+        crate::cold_sort::sort_by(&mut rows, |a, b| b.1.0.cmp(&a.1.0).then(b.1.1.cmp(&a.1.1)));
         for ((c, k), (f, t)) in rows.into_iter().take(80) {
             eprintln!("PERRY_FAMILY_DIAG other class={c} key={k} first={f} stores={t}");
         }

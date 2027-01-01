@@ -114,7 +114,8 @@ fn k8_unknown_call_holds_no_realm() {
 /// field `n` holds only the program's number and `x.toFixed` is proven.
 #[test]
 fn k2_contract_escape_writes_no_key() {
-    for h in ["process.stdout.write(o as any);"] {
+    {
+        let h = "process.stdout.write(o as any);";
         let src = format!(
             "const o = {{ m() {{ return 1; }}, n: 5 }};\n{h}\nconst x = o.n;\nconst r = /*A*/ x.toFixed(1);\nconsole.log(r);\n"
         );
@@ -213,7 +214,9 @@ fn k2d_contract_escape_keeps_the_prototype() {
 /// field finds the program's data property.
 #[test]
 fn k2d_contract_escape_keeps_own_data() {
-    let src = format!("const o = {{ m() {{ return 1; }}, n: 5 }};\n{STREAM}const x = /*A*/ o.n;\nconsole.log(x);\n");
+    let src = format!(
+        "const o = {{ m() {{ return 1; }}, n: 5 }};\n{STREAM}const x = /*A*/ o.n;\nconsole.log(x);\n"
+    );
     let v = site_after(&src, "/*A*/", "n", false);
     assert!(
         !v.starts_with("No("),

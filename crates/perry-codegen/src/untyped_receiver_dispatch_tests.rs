@@ -13,6 +13,7 @@ fn param(id: u32, name: &str) -> Param {
         default: None,
         decorators: vec![],
         is_rest: false,
+        optional: false,
         arguments_object: None,
     }
 }
@@ -102,6 +103,17 @@ fn a_string_named_array_builtin_on_an_untyped_receiver_takes_the_builtin_entry()
 }
 
 #[test]
+fn a_push_of_several_values_on_an_untyped_receiver_takes_the_builtin_entry() {
+    for argc in 1..=5 {
+        let entry = format!("js_bm_push{argc}");
+        let ir = function_ir(method_call("push", vec![Expr::LocalGet(3); argc]));
+        assert!(calls(&ir, &entry), "{argc} values call {entry}");
+    }
+    let ir = function_ir(method_call("push", vec![Expr::LocalGet(3); 6]));
+    assert!(!ir.contains("js_bm_push6"));
+}
+
+#[test]
 fn a_string_only_builtin_keeps_the_dispatcher_on_the_non_string_arm() {
     let ir = function_ir(method_call("charAt", vec![Expr::LocalGet(3)]));
     assert!(!calls(&ir, "js_bm_charAt1"));
@@ -134,5 +146,17 @@ fn an_order_free_computed_key_call_probes_the_key_before_the_dispatcher() {
     assert!(
         calls(&ir, "js_native_call_method_value"),
         "probe miss lost its dispatcher"
+    );
+}
+
+/// The named bits are the ones the rows of `BUILTIN_METHODS` carry.
+#[test]
+fn the_family_bits_are_those_of_the_table() {
+    use super::{ARRAY_FAMILY, STRING_FAMILY, builtin_entry_families};
+    assert_eq!(builtin_entry_families("trim", 0), STRING_FAMILY);
+    assert_eq!(builtin_entry_families("toSorted", 0), ARRAY_FAMILY);
+    assert_eq!(
+        builtin_entry_families("includes", 1),
+        STRING_FAMILY | ARRAY_FAMILY
     );
 }

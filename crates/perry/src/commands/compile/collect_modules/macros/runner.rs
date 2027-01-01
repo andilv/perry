@@ -1,7 +1,7 @@
 //! Native build-time execution uses the compiler and its existing host runtime.
 
-use super::{value::Envelope, Invocation};
-use anyhow::{bail, Context, Result};
+use super::{Invocation, value::Envelope};
+use anyhow::{Context, Result, bail};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -81,8 +81,7 @@ pub(super) fn execute(
         .args(["--no-cache", "--no-codegen", "--platform", "bun"])
         .arg("--cache-dir")
         .arg(root.join("objects"))
-        .env_remove("PERRY_SOURCE_ROOT")
-        .env_remove("PERRY_SOURCE_ROOT_TARGET")
+        .args(crate::commands::compile::compile_env::options_for_helper())
         .env_remove("PERRY_FACTS_ONLY")
         .env_remove("PERRY_FACTS_DUMP")
         // The runner is a program the parent executes: a parent that stops

@@ -73,7 +73,6 @@ impl RootedSocket {
         value: f64,
         plaintext: bool,
         len: usize,
-        park_idle: bool,
         f: impl FnOnce(&RootedSocket, f64) -> R,
     ) -> Option<(Self, Option<R>)> {
         unsafe {
@@ -92,12 +91,33 @@ impl RootedSocket {
             } else {
                 let payload = &mut *own.payload;
                 payload.ext.bytes_read = payload.ext.bytes_read.saturating_add(len as u64);
-                socket::refresh_timeout_proven(payload, own.link);
-                if park_idle {
-                    let _ = tl::link_deadline_park(&mut (*transport.payload).core, transport.link);
-                }
+                socket::refresh_timeout_proven(&mut *transport.payload, transport.link);
                 Some(f(&socket, own.state))
             };
+            Some((socket, result))
+        }
+    }
+    /// Sample the transport generation and inspect the logical socket's
+    /// state in the same window, before any callback can replace either.
+    /// # Safety
+    /// `f` must not allocate JS, invoke JS, close/reopen the socket, enter the
+    /// driver, or retain any projected state beyond the callback.
+    pub unsafe fn new_with_state<R>(
+        value: f64,
+        f: impl FnOnce(f64) -> Option<R>,
+    ) -> Option<(Self, R)> {
+        unsafe {
+            let scope = TransientRootScope::enter();
+            let root = scope.root_nanbox(value);
+            let (own, transport) = Self::project_windows(root.get())?;
+            let incarnation =
+                tl::link_snapshot_handle(&mut (*transport.payload).core, transport.link);
+            let socket = Self {
+                root,
+                incarnation,
+                _scope: scope,
+            };
+            let result = f(own.state)?;
             Some((socket, result))
         }
     }
@@ -158,14 +178,36 @@ impl RootedSocket {
     /// Submit with one proof when the physical transport cannot drive TLS JS.
     /// Drop the native view and recheck the expected generation on fallback.
     pub fn write(&self, bytes: &[u8], user: u64) -> Option<Result<usize, tl::NetError>> {
+        self.write_two(&[], bytes, user)
+    }
+    /// [`Self::write`] of `head` and `bytes` behind it as one write.
+    pub fn write_two(
+        &self,
+        head: &[u8],
+        bytes: &[u8],
+        user: u64,
+    ) -> Option<Result<usize, tl::NetError>> {
         // SAFETY: the closure submits only callback-free native I/O; it retains
         // no payload/state, and TLS driver work occurs after the view ends.
         let native = unsafe {
-            self.with_native_io(|io| io.can_write_without_js().then(|| io.write(bytes, user)))
+            self.with_native_io(|io| {
+                io.can_write_without_js()
+                    .then(|| io.write_two(head, bytes, user))
+            })
         }?;
         if let Some(result) = native {
+            if user != 0 && matches!(result, Ok(1..)) {
+                crate::payload_provider::wrote_in_part(self.value());
+            }
             Some(result)
         } else if self.is_current() {
+            let joined;
+            let bytes = if head.is_empty() {
+                bytes
+            } else {
+                joined = [head, bytes].concat();
+                &joined
+            };
             Some(write(self.value(), bytes, user))
         } else {
             None
@@ -192,7 +234,18 @@ impl NativeIo<'_> {
     pub fn can_write_without_js(&self) -> bool {
         self.payload.ext.tls.is_none()
     }
+    /// The logical socket's state record.
+    pub fn state(&self) -> f64 {
+        self.state
+    }
+    /// The bytes of the writes that completed.
+    pub fn bytes_written(&self) -> u64 {
+        self.payload.ext.bytes_written
+    }
     pub fn write(&mut self, bytes: &[u8], user: u64) -> Result<usize, tl::NetError> {
+        self.write_two(&[], bytes, user)
+    }
+    fn write_two(&mut self, head: &[u8], bytes: &[u8], user: u64) -> Result<usize, tl::NetError> {
         assert!(self.can_write_without_js());
         // This is the same submission routine used by Socket.write and TLS.
         unsafe {
@@ -203,20 +256,19 @@ impl NativeIo<'_> {
                     link: self.link,
                     state: self.state,
                 },
+                head,
                 bytes,
                 user,
             )
         }
     }
     pub fn deadline(&mut self, ms: Option<u64>) {
+        self.payload.ext.timer_at = None;
         if let Some(ms) = ms {
             let _ = tl::link_deadline_arm(&mut self.payload.core, self.link, ms);
         } else {
             let _ = tl::link_deadline_cancel(&mut self.payload.core, self.link);
         }
-    }
-    pub fn park_deadline(&mut self) {
-        let _ = tl::link_deadline_park(&mut self.payload.core, self.link);
     }
     /// Stop (`false`) or restart (`true`) the transport's multishot read.
     pub fn set_reading(&mut self, reading: bool) -> bool {
@@ -246,6 +298,14 @@ pub fn new_socket(route: u8, options: f64) -> f64 {
 }
 pub fn new_server(options: f64, callback: f64) -> f64 {
     crate::payload_server::new_server(ROUTE, options, callback)
+}
+/// The listener accepts for `public`, the server the program has: the
+/// `blockList` of that one decides.
+pub fn accept_for(owner: f64, public: f64) {
+    let scope = TransientRootScope::enter();
+    let public = scope.root_nanbox(public);
+    let state = server_state(owner);
+    p::record_set(state, crate::payload_server::PUBLIC_SERVER, public.get());
 }
 /// Initialize net.Server on HTTP's actual constructor receiver. Node passes
 /// allowHalfOpen=true and pauseOnConnect=false to this constructor.
@@ -295,15 +355,32 @@ pub fn listen_tcp(
     host: &str,
     port: u16,
     backlog: u32,
-    reuse_port: bool,
+    options: tl::BindOptions,
     no_delay: bool,
-    tls_config: Option<std::sync::Arc<rustls::ServerConfig>>,
+    tls_config: Option<std::sync::Arc<crate::ServerTls>>,
 ) -> Result<tl::Endpoint, tl::NetError> {
-    crate::payload_server::listen_tcp(owner, host, port, backlog, reuse_port, no_delay, tls_config)
+    crate::payload_server::listen_tcp(owner, host, port, backlog, options, no_delay, tls_config)
+}
+
+/// Listen on a Unix socket or a Windows named pipe.
+pub fn listen_pipe(
+    owner: f64,
+    path: &str,
+    backlog: u32,
+    tls_config: Option<std::sync::Arc<crate::ServerTls>>,
+) -> Result<(), tl::NetError> {
+    crate::payload_server::listen_pipe(owner, path, backlog, tls_config)
 }
 pub fn socket_link(owner: f64) -> Result<OwnerLink, PayloadMiss> {
     socket::transport_link(owner)
 }
+pub use crate::payload_server::report_connections;
+
+/// `getConnections(callback)` of a net.Server; returns it.
+pub fn get_connections(owner: f64, callback: f64) -> f64 {
+    crate::payload_server::get_connections(owner, callback)
+}
+
 pub fn server_link(owner: f64) -> Result<OwnerLink, PayloadMiss> {
     p::server_link(owner)
 }
@@ -316,11 +393,6 @@ pub unsafe fn core(owner: f64) -> Result<*mut TransportCore, PayloadMiss> {
         let window = transport_window(owner)?;
         Ok(std::ptr::addr_of_mut!((*window.payload).core))
     }
-}
-/// # Safety
-/// Same projection contract as `core`, for a listener.
-pub unsafe fn listener_core(owner: f64) -> Result<*mut TransportCore, PayloadMiss> {
-    unsafe { p::server_core(p::server_link(owner)?) }
 }
 
 /// The result is a JS value; root it before allocating or running JS.
@@ -402,6 +474,10 @@ pub fn own_get(object: f64, key: &str) -> f64 {
 pub fn record_get(object: f64, key: &str) -> f64 {
     p::record_get(object, key)
 }
+/// Write one, without allocating the key of a field it already has.
+pub fn record_set(object: f64, key: &str, value: f64) {
+    p::record_set(object, key, value)
+}
 pub fn own_set(object: f64, key: &str, value: f64) {
     p::own_set(object, key, value)
 }
@@ -418,11 +494,11 @@ pub unsafe fn set_codec(owner: f64, key: &str, codec: f64, release: unsafe fn(f6
         let codec = scope.root_nanbox(codec);
         let link = socket::link(owner.get());
         let state = scope.root_nanbox(socket::state(owner.get()));
-        p::own_set(state.get(), key, codec.get());
+        p::record_set(state.get(), key, codec.get());
         let physical =
             scope.root_nanbox(perry_ffi::native_payload::link_event_owner(link).unwrap());
         let physical_state = scope.root_nanbox(socket::state(physical.get()));
-        p::own_set(physical_state.get(), "codecOwner", owner.get());
+        p::record_set(physical_state.get(), "codecOwner", owner.get());
         (*p::socket_ptr(link).unwrap_or_else(crate::payload_prototype::throw_miss))
             .ext
             .close_codec = Some(release);
@@ -444,8 +520,8 @@ pub(crate) fn release_codec(owner: f64) {
         let physical = scope
             .root_nanbox(unsafe { perry_ffi::native_payload::link_event_owner(link) }.unwrap());
         let physical_state = scope.root_nanbox(socket::state(physical.get()));
-        let codec_owner = scope.root_nanbox(p::own_get(physical_state.get(), "codecOwner"));
-        p::own_set(physical_state.get(), "codecOwner", p::undefined());
+        let codec_owner = scope.root_nanbox(p::record_get(physical_state.get(), "codecOwner"));
+        p::record_set(physical_state.get(), "codecOwner", p::undefined());
         unsafe { release(codec_owner.get()) };
     }
 }
@@ -472,6 +548,18 @@ pub fn has_ref(owner: f64) -> bool {
 pub fn destroy(owner: f64) {
     socket::destroy(owner, p::undefined());
 }
+/// Drop what the peer sent, before a close whose last bytes it has to get.
+pub fn discard_unread(owner: f64) {
+    unsafe {
+        if let Ok(window) = transport_window(owner) {
+            tl::link_discard_unread(&mut (*window.payload).core, window.link);
+        }
+    }
+}
+/// `socket.destroy(error)`.
+pub fn destroy_with(owner: f64, error: f64) {
+    socket::destroy(owner, error);
+}
 /// Destroy a socket whose name did not resolve, after its `'lookup'` event.
 pub fn destroy_lookup_error(owner: f64, code: &str, message: &str) {
     let scope = TransientRootScope::enter();
@@ -491,6 +579,34 @@ pub fn eof(owner: f64) {
 }
 pub fn flow(owner: f64) {
     socket::flow(owner);
+}
+/// A protocol takes a socket the program had until now: what it read and
+/// nobody consumed, and whether the peer ended after that. The transport reads
+/// from here on, also when the program had paused it. `None` for a value that
+/// is no open plaintext `net.Socket`, and for one a protocol has already.
+pub fn take_over(owner: f64) -> Option<(Vec<u8>, bool)> {
+    let scope = TransientRootScope::enter();
+    let owner = scope.root_nanbox(owner);
+    let link = socket_link(owner.get()).ok()?;
+    // SAFETY: The projection proves this payload live, and the borrow ends
+    // before the read starts, which can run JS.
+    let (bytes, ended, start) = unsafe {
+        let fields = &mut (*p::socket_ptr(link).ok()?).ext;
+        let encrypted = fields.tls_parent || fields.tls.is_some() || fields.direct_tls.is_some();
+        if !fields.opened || encrypted || fields.close_codec.is_some() {
+            return None;
+        }
+        let start = !fields.read_ended && (!fields.read_started || fields.read_stopped);
+        fields.paused = false;
+        fields.read_stopped = false;
+        fields.read_started = true;
+        let bytes = Vec::from(std::mem::take(&mut fields.read_buffer));
+        (bytes, fields.read_ended, start)
+    };
+    if start && !socket::start_read(owner.get(), link) {
+        return None;
+    }
+    Some((bytes, ended))
 }
 pub fn adopted(owner: f64) {
     let scope = TransientRootScope::enter();
@@ -532,8 +648,9 @@ pub fn deadline_arm(owner: f64, ms: u64) {
     let owner = scope.root_nanbox(owner);
     let link = socket::link(owner.get());
     unsafe {
-        if let Ok(core) = p::socket_core(link) {
-            let _ = tl::link_deadline_arm(&mut *core, link, ms);
+        if let Ok(payload) = p::socket_ptr(link) {
+            (*payload).ext.timer_at = None;
+            let _ = tl::link_deadline_arm(&mut (*payload).core, link, ms);
         }
     }
 }
@@ -542,8 +659,9 @@ pub fn deadline_park(owner: f64) {
     let owner = scope.root_nanbox(owner);
     let link = socket::link(owner.get());
     unsafe {
-        if let Ok(core) = p::socket_core(link) {
-            let _ = tl::link_deadline_park(&mut *core, link);
+        if let Ok(payload) = p::socket_ptr(link) {
+            (*payload).ext.timer_at = None;
+            let _ = tl::link_deadline_park(&mut (*payload).core, link);
         }
     }
 }
@@ -552,10 +670,197 @@ pub fn deadline_cancel(owner: f64) {
     let owner = scope.root_nanbox(owner);
     let link = socket::link(owner.get());
     unsafe {
-        if let Ok(core) = p::socket_core(link) {
-            let _ = tl::link_deadline_cancel(&mut *core, link);
+        if let Ok(payload) = p::socket_ptr(link) {
+            (*payload).ext.timer_at = None;
+            let _ = tl::link_deadline_cancel(&mut (*payload).core, link);
         }
     }
+}
+
+/// Whether the timer is known to go off by `at`.
+pub fn deadline_known_by(owner: f64, at: std::time::Instant) -> bool {
+    unsafe {
+        transport_window(owner)
+            .is_ok_and(|window| (*window.payload).ext.timer_at.is_some_and(|set| set <= at))
+    }
+}
+/// [`deadline_arm`] for `at`, which is `ms` away, rounded up. Until
+/// [`deadline_expired`] or another move, [`deadline_known_by`] answers for it.
+pub fn deadline_arm_at(owner: f64, at: std::time::Instant, ms: u64) {
+    unsafe {
+        if let Ok(window) = transport_window(owner) {
+            let payload = &mut *window.payload;
+            let armed = tl::link_deadline_arm(&mut payload.core, window.link, ms).is_ok();
+            payload.ext.timer_at = armed.then_some(at);
+        }
+    }
+}
+/// The timer went off, so it is not set any more.
+pub fn deadline_expired(owner: f64) {
+    unsafe {
+        if let Ok(window) = transport_window(owner) {
+            (*window.payload).ext.timer_at = None;
+        }
+    }
+}
+
+/// Set once the timeout of a socket whose timer the HTTP server runs is set or
+/// turned off: until then no connection asks for its own.
+static INACTIVITY_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn inactivity_used() -> bool {
+    INACTIVITY_USED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `setTimeout` of a socket whose timer another protocol runs. That timer may
+/// already be set for something sooner, which this must not postpone: it wakes
+/// soon, also when the program sets the timeout again and again, and the
+/// protocol then takes the first of the two.
+pub(crate) fn note_inactivity_timeout(payload: &mut p::SocketPayload, link: OwnerLink) {
+    let ms = payload.ext.timeout_ms;
+    payload.ext.timeout_set = true;
+    INACTIVITY_USED.store(true, std::sync::atomic::Ordering::Relaxed);
+    if ms == 0 {
+        payload.ext.active_at = None;
+        return;
+    }
+    payload.ext.active_at = Some(std::time::Instant::now());
+    payload.ext.stuck_bytes = 0;
+    let ms = ms.min(1_000);
+    let at = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    if payload.ext.timer_at.is_some_and(|set| set <= at) {
+        return;
+    }
+    let armed = tl::link_deadline_arm(&mut payload.core, link, ms).is_ok();
+    payload.ext.timer_at = armed.then_some(at);
+}
+
+/// `socket.setTimeout(ms)` without its checks.
+pub fn set_timeout(owner: f64, ms: u64) {
+    unsafe {
+        if let Ok(window) = transport_window(owner) {
+            (*window.payload).ext.timeout_ms = ms;
+            note_inactivity_timeout(&mut *window.payload, window.link);
+        }
+    }
+}
+
+/// Whether the timeout was set, or turned off, since [`forget_timeout_set`].
+pub fn timeout_set(owner: f64) -> bool {
+    unsafe { transport_window(owner).is_ok_and(|window| (*window.payload).ext.timeout_set) }
+}
+
+/// Another limit takes the place of the timeout, until it is set again.
+pub fn forget_timeout_set(owner: f64) {
+    unsafe {
+        if let Ok(window) = transport_window(owner) {
+            (*window.payload).ext.timeout_set = false;
+        }
+    }
+}
+
+/// Take over the socket's timer, or give it back.
+pub fn share_deadline(owner: f64, shared: bool) {
+    unsafe {
+        if let Ok(window) = transport_window(owner) {
+            (*window.payload).ext.shared_deadline = shared;
+        }
+    }
+}
+
+/// When the socket's own timeout ends. `None` without one, or once it ended
+/// and the socket was not active since.
+pub fn inactivity_due(owner: f64) -> Option<std::time::Instant> {
+    if !inactivity_used() {
+        return None;
+    }
+    unsafe {
+        let payload = &(*transport_window(owner).ok()?.payload).ext;
+        let limit = std::time::Duration::from_millis(payload.timeout_ms);
+        (payload.timeout_ms != 0).then_some(())?;
+        payload.active_at?.checked_add(limit)
+    }
+}
+
+/// Whether the timeout ended now, which it does once for each time the socket
+/// is silent. A write that the peer still takes in parts is activity.
+pub fn take_inactivity(owner: f64) -> bool {
+    if inactivity_due(owner).is_none_or(|due| due > std::time::Instant::now()) {
+        return false;
+    }
+    let queued = queued_bytes(owner);
+    unsafe {
+        let Ok(window) = transport_window(owner) else {
+            return false;
+        };
+        let fields = &mut (*window.payload).ext;
+        end_silence(&mut fields.active_at, &mut fields.stuck_bytes, queued)
+    }
+}
+
+/// A timeout set before another protocol took the socket's timer goes on.
+pub fn keep_timeout(owner: f64) {
+    unsafe {
+        if let Ok(window) = transport_window(owner)
+            && (*window.payload).ext.timeout_ms != 0
+        {
+            note_inactivity_timeout(&mut *window.payload, window.link);
+        }
+    }
+}
+
+/// The timeout of a protocol above a socket, apart from the socket's own.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Inactivity {
+    ms: u64,
+    active_at: Option<std::time::Instant>,
+    stuck_bytes: usize,
+}
+
+impl Inactivity {
+    /// None for `0`.
+    pub fn new(ms: u64) -> Self {
+        let active_at = (ms != 0).then(std::time::Instant::now);
+        Self {
+            ms,
+            active_at,
+            stuck_bytes: 0,
+        }
+    }
+    pub fn touch(&mut self) {
+        if self.ms != 0 {
+            self.active_at = Some(std::time::Instant::now());
+        }
+    }
+    /// As [`inactivity_due`].
+    pub fn due(&self) -> Option<std::time::Instant> {
+        self.active_at?
+            .checked_add(std::time::Duration::from_millis(self.ms))
+    }
+    /// As [`take_inactivity`].
+    pub fn take(&mut self, queued: usize) -> bool {
+        self.due()
+            .is_some_and(|due| due <= std::time::Instant::now())
+            && end_silence(&mut self.active_at, &mut self.stuck_bytes, queued)
+    }
+}
+
+/// Whether a timeout that is due ends the silence: `false` while the peer still
+/// takes a write in parts, which starts it again.
+fn end_silence(
+    active_at: &mut Option<std::time::Instant>,
+    stuck_bytes: &mut usize,
+    queued: usize,
+) -> bool {
+    let moving = queued > 0 && queued != *stuck_bytes;
+    *stuck_bytes = queued;
+    *active_at = moving.then(std::time::Instant::now);
+    !moving
+}
+
+/// Start the program's own `setTimeout` again, as activity does.
+pub fn deadline_refresh(owner: f64) {
+    socket::refresh_timeout(socket::link(owner));
 }
 pub fn queued_bytes(owner: f64) -> usize {
     let scope = TransientRootScope::enter();
@@ -565,6 +870,20 @@ pub fn queued_bytes(owner: f64) -> usize {
         p::socket_core(link)
             .ok()
             .map_or(0, |core| tl::link_queued_bytes(&mut *core, link))
+    }
+}
+/// What was written and the socket did not take yet, as the program wrote it.
+pub fn pending_bytes(owner: f64) -> usize {
+    match crate::payload_tls::queued(socket::link(owner)) {
+        0 => queued_bytes(owner),
+        plain => plain,
+    }
+}
+/// Whether the peer sent something, or ended, that nobody has read yet.
+pub fn has_pending_read(owner: f64) -> bool {
+    unsafe {
+        transport_window(owner)
+            .is_ok_and(|w| tl::link_has_pending_read(&mut (*w.payload).core, w.link))
     }
 }
 /// Callback-free physical transport facts; wrappers keep their own JS state.
@@ -623,7 +942,7 @@ pub fn connect(owner: f64, a: f64, b: f64, c: f64) -> f64 {
 
 /// A copy of a client options object's resolution options, for a dial that
 /// happens after the caller may have changed the object.
-pub fn resolution_options(options: f64) -> f64 {
+pub fn resolution_options(options: f64) -> Option<f64> {
     crate::payload_lookup::resolution_options(options)
 }
 
@@ -647,13 +966,24 @@ pub fn get(owner: f64, key: &str) -> f64 {
 /// Protocol bytes use the Socket's TLS session and native write accounting.
 /// They do not own JS callbacks; the protocol payload retains its own bytes.
 pub fn write(owner: f64, bytes: &[u8], user: u64) -> Result<usize, tl::NetError> {
-    crate::payload_tls::write(owner, bytes, user)
+    let scope = TransientRootScope::enter();
+    let owner = scope.root_nanbox(owner);
+    let result = crate::payload_tls::write(owner.get(), bytes, user);
+    if user != 0 && matches!(result, Ok(1..)) {
+        crate::payload_provider::wrote_in_part(owner.get());
+    }
+    result
 }
 /// Registers `callback` for the next write submitted with the returned token.
 /// It runs once the socket reports that write complete, or with an error when
 /// the socket closes first.
 pub fn write_callback(owner: f64, callback: f64) -> u64 {
     socket::write_callback(owner, callback)
+}
+/// Whether a write submitted now has another one ahead of it: bytes on their way
+/// to the socket, or a callback that has not run.
+pub fn writes_ahead(owner: f64) -> bool {
+    queued_bytes(owner) != 0 || socket::owes_callback(owner)
 }
 /// End the write side on the protocol layer's behalf. This is `socket.end()` as
 /// far as the Socket is concerned (Node ends an HTTP connection with
@@ -677,10 +1007,11 @@ pub fn shutdown(owner: f64, user: u64) -> Result<(), tl::NetError> {
 }
 pub fn install_server_tls(
     owner: f64,
-    config: std::sync::Arc<rustls::ServerConfig>,
+    tls: &std::sync::Arc<crate::ServerTls>,
 ) -> Result<(), String> {
-    crate::payload_tls::install_server(owner, config)
+    crate::payload_tls::install_server(owner, tls)
 }
+pub use crate::payload_tls::{set_key_cert, set_server_callbacks};
 
 /// Owned certificate facts for a prebuilt client configuration. Callback
 /// identity and promises belong to the Socket's ordinary JS state.
@@ -688,9 +1019,9 @@ pub fn install_server_tls(
 pub struct ClientTlsMetadata {
     pub servername: String,
     pub verify: bool,
-    /// When `verify` is off, the verifier a rejecting request would run: it
-    /// decides `socket.authorized`. `None` trusts no peer.
-    pub audit: Option<std::sync::Arc<dyn rustls::client::danger::ServerCertVerifier>>,
+    /// The verifier of a rejecting request. When `verify` is off, it decides
+    /// `socket.authorized`.
+    pub verifier: std::sync::Arc<crate::NodeVerifier>,
     pub certificate_pem: Vec<u8>,
 }
 
@@ -706,7 +1037,7 @@ pub fn install_client_tls(
         server_name,
         metadata.servername,
         metadata.verify,
-        crate::TlsClientConfigData::for_cached_config(metadata.audit, metadata.certificate_pem),
+        crate::TlsClientConfigData::for_cached_config(metadata.verifier, metadata.certificate_pem),
     )
 }
 /// The request's `checkServerIdentity(host, cert)`, which the handshake runs
@@ -731,11 +1062,58 @@ pub(crate) fn set_identity_host(state: f64, host: &str) {
     let host = scope.root_nanbox(crate::payload_events::string(host));
     p::record_set(state.get(), "identityHost", host.get());
 }
-pub fn tls_installed(owner: f64) -> bool {
-    socket::transport_link(owner).is_ok_and(crate::payload_tls::installed)
+/// Whether the TLS socket with this `state` never got to talk: the handshake
+/// failed, or completed with a peer this side refuses.
+pub fn handshake_failed(state: f64) -> bool {
+    let is_set = |key| p::record_get(state, key).to_bits() == JsValue::TRUE.bits();
+    !is_set("tlsConnected") || is_set("identityRefused")
 }
+/// The error of a client that went away before it became secure, not rooted.
+pub use crate::payload_tls::hung_up;
+/// Whether the socket's bytes go through TLS, or will once it connects.
+pub fn tls_installed(owner: f64) -> bool {
+    socket::transport_link(owner).is_ok_and(|link| {
+        crate::payload_tls::installed(link)
+            || unsafe {
+                p::socket_ptr(link).is_ok_and(|payload| (*payload).ext.direct_tls.is_some())
+            }
+    })
+}
+/// The error message of a client whose peer ended before the handshake was done.
+pub use crate::payload_tls::ENDED_BEFORE_SECURE;
 pub fn receive_tls(owner: f64, bytes: &[u8]) {
-    crate::payload_tls::receive(owner, bytes);
+    crate::payload_tls::receive(owner, bytes, false);
+}
+
+/// The Socket a completion of `link` is for: the `TLSSocket` that wraps the
+/// link's own Socket, when there is one.
+pub fn receiver(link: OwnerLink) -> Option<f64> {
+    // SAFETY: the completion's owed ref keeps the link's cell alive, and no
+    // read here allocates or runs JS.
+    unsafe {
+        let owner = perry_ffi::native_payload::link_event_owner(link)?;
+        if !crate::payload_tls::installed(link) {
+            return Some(owner);
+        }
+        let wrapper = p::record_get(p::socket_state(link, false), "tlsWrapper");
+        let open = p::socket_link(wrapper).is_ok_and(|own| p::socket_ptr(own).is_ok());
+        Some(if open { wrapper } else { owner })
+    }
+}
+
+/// A TLS server hears no end, error or deadline of a client that is still
+/// handshaking from its protocol route: the socket decides those. False when
+/// the event is the route's own.
+///
+/// # Safety
+/// `event` must be the live completion supplied by the runtime to this sink.
+pub unsafe fn dispatch_handshake(event: &tl::NetCompletion) -> bool {
+    let ours = matches!(event.kind, tl::NET_EOF | tl::NET_ERROR | tl::NET_TIMER)
+        && event.link().is_some_and(crate::payload_tls::handshaking);
+    if ours {
+        io::sink(event);
+    }
+    ours
 }
 
 /// Common transport completions still belong to the Socket when its parser
@@ -757,11 +1135,16 @@ pub unsafe fn dispatch_common(event: &tl::NetCompletion) -> bool {
         if socket::transport_link(owner.get()).is_err() {
             return true;
         }
+        let wrapped = receiver(link).is_some_and(|to| to.to_bits() != owner.get().to_bits());
         match event.kind {
+            // A wrapper closed before its transport is in no live link: only the
+            // ordinary sink finds it, in the close it filed.
+            tl::NET_CLOSED => io::sink(event),
+            tl::NET_CONNECT | tl::NET_WROTE | tl::NET_SHUTDOWN if wrapped => io::sink(event),
             tl::NET_CONNECT => io::connected(owner.get()),
             tl::NET_WROTE => {
                 if crate::payload_tls::installed(link) {
-                    crate::payload_tls::wrote(owner.get(), event.len);
+                    crate::payload_tls::wrote(owner.get(), event.len, false);
                 } else {
                     io::wrote(
                         owner.get(),
@@ -773,13 +1156,21 @@ pub unsafe fn dispatch_common(event: &tl::NetCompletion) -> bool {
                 }
             }
             tl::NET_SHUTDOWN => io::shutdown(owner.get(), event.user),
-            tl::NET_CLOSED => io::socket_closed(owner.get(), event),
             tl::NET_LOOKUP => crate::payload_lookup::resolved(owner.get(), event.bytes()),
             tl::NET_ATTEMPT => crate::payload_lookup::attempted(owner.get(), event),
             _ => return false,
         }
         true
     }
+}
+
+/// Destroy the socket of a `NET_ERROR` completion with the error an ordinary
+/// Socket reports for it.
+///
+/// # Safety
+/// As [`dispatch_common`].
+pub unsafe fn fail_common(event: &tl::NetCompletion) {
+    io::sink(event);
 }
 
 /// Install an ordinary emitter listener; callbacks remain solely in JS fields.

@@ -9,18 +9,19 @@ mod dispatch;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 
-use anyhow::{anyhow, Context, Error};
+use anyhow::{Context, Error, anyhow};
+use perry_ffi::agent_post::current_agent;
 use perry_ffi::{
-    alloc_closure, alloc_null_proto_object, alloc_string, closure_capture_f64, drop_handle,
-    gc_register_mutable_root_scanner_named, get_handle, iter_handles_of_mut, js_array_alloc,
-    js_array_get, js_array_length, js_array_push, json_stringify, object_field_by_name,
-    read_string, register_handle, set_closure_capture_f64, with_handle, with_handle_mut,
     ArrayHeader, GcRootVisitor, Handle, JsClosure, JsPromise, JsString, JsValue, Promise,
-    RawClosureHeader, StringHeader, TransientRootScope,
+    RawClosureHeader, StringHeader, TransientRootScope, alloc_closure, alloc_null_proto_object,
+    alloc_string, closure_capture_f64, drop_handle, gc_register_mutable_root_scanner_named,
+    get_handle, iter_handles_of_mut, js_array_alloc, js_array_get, js_array_length, js_array_push,
+    json_stringify, object_field_by_name, read_string, register_handle, set_closure_capture_f64,
+    with_handle, with_handle_mut,
 };
 use serde::{Deserialize, Serialize};
 use swc_bundler::{
@@ -28,28 +29,24 @@ use swc_bundler::{
     Resolve,
 };
 use swc_common::{
-    comments::SingleThreadedComments, sync::Lrc, FileName, Globals, Mark, SourceMap, Span, Spanned,
-    GLOBALS,
+    FileName, GLOBALS, Globals, Mark, SourceMap, Span, Spanned, comments::SingleThreadedComments,
+    sync::Lrc,
 };
 use swc_ecma_ast::{
     Callee, Decl, EsVersion, ExportSpecifier, Expr, Lit, MemberProp, Module, ModuleDecl,
     ModuleExportName, ModuleItem, Pass, Pat, Program,
 };
-use swc_ecma_codegen::{text_writer::JsWriter, Config as CodegenConfig, Emitter};
+use swc_ecma_codegen::{Config as CodegenConfig, Emitter, text_writer::JsWriter};
 use swc_ecma_loader::resolve::Resolution;
-use swc_ecma_parser::{lexer::Lexer, EsSyntax, Parser, StringInput, Syntax, TsSyntax};
+use swc_ecma_parser::{EsSyntax, Parser, StringInput, Syntax, TsSyntax, lexer::Lexer};
 use swc_ecma_transforms_base::{helpers::Helpers, resolver};
-use swc_ecma_transforms_react::{react, Options as ReactOptions, Runtime as ReactRuntime};
-use swc_ecma_transforms_typescript::{tsx, typescript, Config as TypeScriptConfig, TsxConfig};
+use swc_ecma_transforms_react::{
+    JsxDirectives, Options as ReactOptions, Runtime as ReactRuntime, react,
+};
+use swc_ecma_transforms_typescript::{Config as TypeScriptConfig, TsxConfig, tsx, typescript};
 use swc_ecma_visit::{Visit, VisitWith};
 
 const POINTER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
-/// `perry_runtime::value::addr_class::HANDLE_BAND_MAX`, through perry-ffi's
-/// re-export of the shared ABI floor. #9219: a bare
-/// `>= 0x10000` floor admits the fetch/zlib/proxy handle bands, which are real
-/// addresses on Linux (macOS happens to hide it), so anything below the band
-/// top must not be treated as a heap pointer.
-const HANDLE_BAND_MAX: usize = perry_ffi::RECEIVER_HANDLE_FLOOR;
 const PLUGIN_FILE_PREFIX: &str = "perry-bun-plugin:";
 
 unsafe extern "C" {
@@ -240,9 +237,13 @@ fn lower_bun_syntax(
     module: Module,
     loader: BunLoader,
 ) -> Module {
-    let mut program = Program::Module(module);
     let unresolved_mark = Mark::new();
     let top_level_mark = Mark::new();
+    // Stripping types can erase the statement that carries the JSX comments.
+    let directives = loader
+        .has_jsx()
+        .then(|| JsxDirectives::from_module(cm, comments, &module, top_level_mark));
+    let mut program = Program::Module(module);
     resolver(unresolved_mark, top_level_mark, true).process(&mut program);
     if loader.is_typescript() {
         if loader.has_jsx() {
@@ -251,6 +252,7 @@ fn lower_bun_syntax(
                 TypeScriptConfig::default(),
                 TsxConfig::default(),
                 comments.clone(),
+                directives.clone(),
                 unresolved_mark,
                 top_level_mark,
             )
@@ -270,6 +272,7 @@ fn lower_bun_syntax(
             cm.clone(),
             Some(comments.clone()),
             options,
+            directives,
             top_level_mark,
             unresolved_mark,
         )
@@ -680,22 +683,19 @@ struct PluginHook {
     namespace: Option<String>,
 }
 
-#[derive(Default)]
 struct BuildHookSession {
+    /// The JS thread that builds, whose heap holds the hooks.
+    agent: u64,
     resolve: Vec<PluginHook>,
     load: Vec<PluginHook>,
 }
 
-static PLUGIN_GC_REGISTERED: Once = Once::new();
-
-fn ensure_build_runtime_registered() {
-    PLUGIN_GC_REGISTERED.call_once(|| {
-        gc_register_mutable_root_scanner_named("perry-ext-bun:bun-build", scan_build_hook_roots);
-    });
-}
-
 fn scan_build_hook_roots(visitor: &mut GcRootVisitor<'_>) {
+    let agent = current_agent();
     iter_handles_of_mut::<BuildHookSession, _>(|session| {
+        if session.agent != agent {
+            return;
+        }
         for hook in session.resolve.iter_mut().chain(session.load.iter_mut()) {
             visitor.visit_i64_slot(&mut hook.filter);
             visitor.visit_i64_slot(&mut hook.callback);
@@ -707,8 +707,6 @@ fn raw_heap_address(value: f64) -> i64 {
     let bits = value.to_bits();
     if bits >> 48 == 0x7FFD {
         (bits & POINTER_MASK) as i64
-    } else if bits >> 48 == 0 && bits as usize >= HANDLE_BAND_MAX {
-        bits as i64
     } else {
         0
     }
@@ -740,6 +738,8 @@ fn register_plugin_hook(
     let options = scope.root_nanbox(options);
     let callback = scope.root_nanbox(callback);
     let filter = scope.root_nanbox(f64::from_bits(field(options.get(), "filter").bits()));
+    // Reading `namespace` can run a getter, so the addresses come after it.
+    let namespace = string_value(field(options.get(), "namespace"));
     let filter = raw_heap_address(filter.get());
     let callback = raw_heap_address(callback.get());
     if filter == 0 || callback == 0 {
@@ -749,7 +749,6 @@ fn register_plugin_hook(
             perry_ffi::ErrorKind::TypeError,
         );
     }
-    let namespace = string_value(field(options.get(), "namespace"));
     let hook = PluginHook {
         filter,
         callback,
@@ -801,8 +800,13 @@ fn native_closure_value(info: &'static perry_ffi::JsFunctionInfo, session: Handl
 }
 
 fn configure_plugins(options: f64) -> Handle {
-    ensure_build_runtime_registered();
-    let session = register_handle(BuildHookSession::default());
+    // Each JS thread collects its own heap, so each registers the scanner.
+    gc_register_mutable_root_scanner_named("perry-ext-bun:bun-build", scan_build_hook_roots);
+    let session = register_handle(BuildHookSession {
+        agent: current_agent(),
+        resolve: Vec::new(),
+        load: Vec::new(),
+    });
     let scope = TransientRootScope::enter();
     let options = scope.root_nanbox(options);
     let plugins = scope.root_nanbox(f64::from_bits(field(options.get(), "plugins").bits()));
@@ -853,7 +857,10 @@ fn configure_plugins(options: f64) -> Handle {
     session
 }
 
-fn hook_matches(hook: &PluginHook, path: &str, namespace: &str) -> bool {
+fn hook_matches(session: Handle, resolve: bool, index: usize, path: &str, namespace: &str) -> bool {
+    let Some(hook) = hook_at(session, resolve, index) else {
+        return false;
+    };
     if hook
         .namespace
         .as_deref()
@@ -867,41 +874,55 @@ fn hook_matches(hook: &PluginHook, path: &str, namespace: &str) -> bool {
     unsafe { js_regexp_test(filter.get() as *const c_void, path.as_raw()) != 0 }
 }
 
-fn hooks_for(session: Handle, resolve: bool) -> Vec<PluginHook> {
+/// The numbers of the hooks in order. A hook is read by its number whenever its
+/// addresses are needed: the collector updates the session's hooks while a hook
+/// or a filter runs, not a copy of them.
+fn hooks_for(session: Handle, resolve: bool) -> impl Iterator<Item = usize> {
+    (0usize..).take_while(move |&index| hook_at(session, resolve, index).is_some())
+}
+
+fn hook_at(session: Handle, resolve: bool, index: usize) -> Option<PluginHook> {
     with_handle::<BuildHookSession, _, _>(session, |hooks| {
-        if resolve {
-            hooks.resolve.clone()
-        } else {
-            hooks.load.clone()
-        }
+        let hooks = if resolve { &hooks.resolve } else { &hooks.load };
+        hooks.get(index).cloned()
     })
-    .unwrap_or_default()
+    .flatten()
 }
 
 fn callback_args(fields: &[(&str, &str)]) -> f64 {
+    let scope = TransientRootScope::enter();
     let values = fields
         .iter()
         .map(|(name, value)| {
-            (
-                *name,
-                JsValue::from_string_ptr(alloc_string(value).as_raw()),
-            )
+            let value = JsValue::from_string_ptr(alloc_string(value).as_raw());
+            (*name, scope.root_nanbox(f64::from_bits(value.bits())))
         })
+        .collect::<Vec<_>>();
+    let values = values
+        .iter()
+        .map(|(name, value)| (*name, JsValue::from_bits(value.get().to_bits())))
         .collect::<Vec<_>>();
     f64::from_bits(alloc_null_proto_object(&values).bits())
 }
 
-fn invoke_hook(hook: &PluginHook, args: f64) -> JsValue {
-    let scope = TransientRootScope::enter();
-    let callback = scope.root_addr(hook.callback);
-    let args = scope.root_nanbox(args);
-    let closure = unsafe { JsClosure::from_raw(callback.get() as *const RawClosureHeader) };
-    JsValue::from_bits(unsafe { closure.call1(perry_ffi::JsThis::UNDEFINED, args.get()) }.to_bits())
+/// Call the hook with `args`. Its address is read here: the filter that chose
+/// it can run the program's code, and `args` was allocated since.
+fn invoke_hook(session: Handle, resolve: bool, index: usize, args: f64) -> JsValue {
+    let Some(hook) = hook_at(session, resolve, index) else {
+        return JsValue::UNDEFINED;
+    };
+    let closure = unsafe { JsClosure::from_raw(hook.callback as *const RawClosureHeader) };
+    JsValue::from_bits(unsafe { closure.call1(perry_ffi::JsThis::UNDEFINED, args) }.to_bits())
 }
 
 fn file_parts(file: &FileName) -> (String, String) {
     match file {
-        FileName::Real(path) => ("file".to_string(), path.to_string_lossy().into_owned()),
+        // The bundler gives canonical paths: `\\?\C:\entry.ts` on Windows.
+        FileName::Real(path) => {
+            let path = path.to_string_lossy();
+            let path = perry_ffi::without_verbatim_prefix(&path);
+            ("file".to_string(), path.into_owned())
+        }
         FileName::Custom(value) => {
             decode_plugin_file(value).unwrap_or_else(|| ("file".to_string(), value.to_string()))
         }
@@ -927,7 +948,7 @@ impl Resolve for BunResolver {
     fn resolve(&self, base: &FileName, specifier: &str) -> Result<Resolution, Error> {
         let (base_namespace, importer) = file_parts(base);
         for hook in hooks_for(self.session, true) {
-            if !hook_matches(&hook, specifier, &base_namespace) {
+            if !hook_matches(self.session, true, hook, specifier, &base_namespace) {
                 continue;
             }
             let resolve_dir = Path::new(&importer)
@@ -942,7 +963,9 @@ impl Resolve for BunResolver {
                 ("kind", "import-statement"),
             ]);
             let scope = TransientRootScope::enter();
-            let result = scope.root_nanbox(f64::from_bits(invoke_hook(&hook, args).bits()));
+            let result = scope.root_nanbox(f64::from_bits(
+                invoke_hook(self.session, true, hook, args).bits(),
+            ));
             let result_value = result.get();
             let Some(path) = string_value(field(result_value, "path")) else {
                 if JsValue::from_bits(result_value.to_bits()).is_undefined()
@@ -1019,12 +1042,14 @@ impl BunLoaderHost {
         namespace: &str,
     ) -> Result<Option<(String, BunLoader)>, Error> {
         for hook in hooks_for(self.session, false) {
-            if !hook_matches(&hook, path, namespace) {
+            if !hook_matches(self.session, false, hook, path, namespace) {
                 continue;
             }
             let args = callback_args(&[("path", path), ("namespace", namespace)]);
             let scope = TransientRootScope::enter();
-            let result = scope.root_nanbox(f64::from_bits(invoke_hook(&hook, args).bits()));
+            let result = scope.root_nanbox(f64::from_bits(
+                invoke_hook(self.session, false, hook, args).bits(),
+            ));
             let result_value = result.get();
             if JsValue::from_bits(result_value.to_bits()).is_undefined()
                 || JsValue::from_bits(result_value.to_bits()).is_null()
@@ -1140,19 +1165,19 @@ fn parse_build_options(options: f64) -> Result<BunBuildOptions, BunDiagnostic> {
             "Bun.build requires at least one entrypoint",
         ));
     }
-    if let Some(target) = string_value(object_field_by_name(value, "target")) {
-        if target != "bun" {
-            return Err(BunDiagnostic::message(format!(
-                "Bun.build target '{target}' is not supported; expected 'bun'"
-            )));
-        }
+    if let Some(target) = string_value(object_field_by_name(value, "target"))
+        && target != "bun"
+    {
+        return Err(BunDiagnostic::message(format!(
+            "Bun.build target '{target}' is not supported; expected 'bun'"
+        )));
     }
-    if let Some(format) = string_value(object_field_by_name(value, "format")) {
-        if format != "esm" {
-            return Err(BunDiagnostic::message(format!(
-                "Bun.build format '{format}' is not supported; expected 'esm'"
-            )));
-        }
+    if let Some(format) = string_value(object_field_by_name(value, "format"))
+        && format != "esm"
+    {
+        return Err(BunDiagnostic::message(format!(
+            "Bun.build format '{format}' is not supported; expected 'esm'"
+        )));
     }
     let external_value = object_field_by_name(value, "external");
     let external = if external_value.is_undefined() || external_value.is_null() {
@@ -1273,11 +1298,8 @@ fn run_build(options_value: f64) -> Result<Vec<BuildOutput>, Vec<BunDiagnostic>>
 }
 
 fn array_from_values(values: impl IntoIterator<Item = JsValue>) -> JsValue {
-    let values = values.into_iter().collect::<Vec<_>>();
-    // Every `js_array_push` can grow the array and drive a collection, which
-    // moves both the array and the elements still waiting in `values`. Root all
-    // of them and re-read through the handles at each use rather than holding
-    // raw addresses across the loop.
+    // The iterator allocates its values, and so does the array: each value is
+    // rooted before the next one is made.
     let scope = TransientRootScope::enter();
     let rooted: Vec<_> = values
         .into_iter()
@@ -1309,7 +1331,6 @@ extern "C" fn bun_build_output_text(
 }
 
 fn build_output_value(output: BuildOutput) -> JsValue {
-    ensure_build_runtime_registered();
     let scope = TransientRootScope::enter();
     let contents = scope.root_nanbox(f64::from_bits(
         JsValue::from_string_ptr(alloc_string(&output.contents).as_raw()).bits(),
@@ -1393,9 +1414,22 @@ pub extern "C" fn js_bun_build(options: f64) -> *mut Promise {
     raw
 }
 
+static BUN_BUILD_OUTPUT_TEXT_INFO: perry_ffi::JsFunctionInfo =
+    perry_ffi::JsFunctionInfo::of(bun_build_output_text as perry_ffi::JsBody0).with_declared(0);
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_canonical_windows_path_keeps_its_loader() {
+        let (namespace, path) = file_parts(&FileName::Real(r"\\?\C:\app\entry.ts".into()));
+        assert_eq!(
+            (namespace.as_str(), path.as_str()),
+            ("file", r"C:\app\entry.ts")
+        );
+        assert!(BunLoader::for_path(&path).is_typescript());
+    }
 
     #[test]
     fn bundles_typescript_dependency_with_loader_resolution() {
@@ -1502,6 +1536,23 @@ mod tests {
     }
 
     #[test]
+    fn transpiler_keeps_the_bindings_that_lowered_jsx_calls() {
+        let transform = |source| {
+            transform_bun_source(source, "fixture.tsx", BunLoader::Tsx, false)
+                .expect("transpile TSX")
+        };
+        let react = transform("import React from 'react'; export const a = <b />;");
+        assert!(react.contains("import React from 'react'"), "{react}");
+        assert!(react.contains("React.createElement(\"b\""), "{react}");
+
+        let pragma = transform(
+            "'use client';\n/** @jsx h */ import type { T } from 't';\nimport { h } from 'preact'; export const a = <b />;",
+        );
+        assert!(pragma.contains("import { h } from 'preact'"), "{pragma}");
+        assert!(pragma.contains("h(\"b\""), "{pragma}");
+    }
+
+    #[test]
     fn scan_reports_static_require_and_dynamic_imports_in_order() {
         let scan = scan_bun_source(
             "import x from 'pkg'; require('./cjs'); require.resolve('r'); import('./lazy'); export { x }",
@@ -1541,6 +1592,3 @@ mod tests {
         assert!(BunLoader::parse("css").is_err());
     }
 }
-
-static BUN_BUILD_OUTPUT_TEXT_INFO: perry_ffi::JsFunctionInfo =
-    perry_ffi::JsFunctionInfo::of(bun_build_output_text as perry_ffi::JsBody0).with_declared(0);

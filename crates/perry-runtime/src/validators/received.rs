@@ -1,5 +1,5 @@
 //! Shared Node argument-error values and Received-clause rendering.
-use crate::string::{js_string_from_bytes, StringHeader};
+use crate::string::{StringHeader, js_string_from_bytes};
 use crate::value::JSValue;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReceivedNativePrototype {
@@ -51,13 +51,8 @@ pub(crate) fn describe_received_js(value: f64) -> *mut StringHeader {
         };
         return received_text(&format!("type number ({number})"));
     }
-    // Before the string arm: the text of a KeyObject is its key.
-    if let Some((kind, _)) = crate::string::asymmetric_key_meta(value) {
-        return received_text(if kind == 1 {
-            "an instance of PublicKeyObject"
-        } else {
-            "an instance of PrivateKeyObject"
-        });
+    if let Some(class) = crate::key_object::class_name(value) {
+        return received_text(&format!("an instance of {class}"));
     }
     let scope = crate::gc::RuntimeHandleScope::new();
     let value = scope.root_nanbox_f64(value);
@@ -134,7 +129,6 @@ pub(crate) fn describe_received_js(value: f64) -> *mut StringHeader {
 }
 
 /// Build a received-value error without round-tripping through UTF-8 Rust text.
-
 pub(crate) fn received_type_error(prefix: &str, value: f64) -> crate::error::CoreError {
     let scope = crate::gc::RuntimeHandleScope::new();
     let value = scope.root_nanbox_f64(value);
@@ -147,10 +141,10 @@ pub(crate) fn received_type_error(prefix: &str, value: f64) -> crate::error::Cor
     message.with_mut_ptr(|s| {
         crate::node_submodules::register_error_code_pub(s, "ERR_INVALID_ARG_TYPE")
     });
-    message.with_mut_ptr(|s| crate::error::CoreError::type_error(s))
+    message.with_mut_ptr(crate::error::CoreError::type_error)
 }
 
-pub(crate) fn throw_received_type_error(prefix: &str, value: f64) -> ! {
+pub fn throw_received_type_error(prefix: &str, value: f64) -> ! {
     crate::exception::throw_core(received_type_error(prefix, value))
 }
 
@@ -202,29 +196,24 @@ pub(crate) fn received_property(value: f64, name: &str) -> f64 {
     }
     // Public generic dispatch can retry an intrinsic after an explicit missing
     // chain, or hardcode a native constructor. Diagnostics must not do either.
-    if name == "constructor" {
-        if let Some(brand) = received_native_brand(value.get_nanbox_f64()) {
-            if crate::object::js_object_has_own(value.get_nanbox_f64(), key.get_nanbox_f64())
-                .to_bits()
-                != crate::value::TAG_TRUE
-            {
-                let addr = crate::value::addr_class::object_ref_addr(value.get_nanbox_f64());
-                let prototype = scope.root_nanbox_f64(
-                    match crate::object::prototype_chain::object_static_prototype(addr) {
-                        Some(bits) => f64::from_bits(bits),
-                        None if received_has_null_prototype(addr) => {
-                            f64::from_bits(crate::value::TAG_NULL)
-                        }
-                        None => crate::object::builtin_prototype_value(brand),
-                    },
-                );
-                return received_inherited_property(
-                    value.get_nanbox_f64(),
-                    prototype.get_nanbox_u64(),
-                    key.get_nanbox_f64(),
-                );
-            }
-        }
+    if name == "constructor"
+        && let Some(brand) = received_native_brand(value.get_nanbox_f64())
+        && crate::object::js_object_has_own(value.get_nanbox_f64(), key.get_nanbox_f64()).to_bits()
+            != crate::value::TAG_TRUE
+    {
+        let addr = crate::value::addr_class::object_ref_addr(value.get_nanbox_f64());
+        let prototype = scope.root_nanbox_f64(
+            match crate::object::prototype_chain::object_static_prototype(addr) {
+                Some(bits) => f64::from_bits(bits),
+                None if received_has_null_prototype(addr) => f64::from_bits(crate::value::TAG_NULL),
+                None => crate::object::builtin_prototype_value(brand),
+            },
+        );
+        return received_inherited_property(
+            value.get_nanbox_f64(),
+            prototype.get_nanbox_u64(),
+            key.get_nanbox_f64(),
+        );
     }
     unsafe {
         crate::object::js_object_get_property_key(value.get_nanbox_f64(), key.get_nanbox_f64())
@@ -312,7 +301,11 @@ fn received_native_prototype_shape(prototype: f64, intrinsic: f64) -> ReceivedNa
                 let class_id = unsafe {
                     crate::value::addr_class::try_read_tracked_gc_header(addr)
                         .filter(|header| crate::gc_type_is_object!((*header.as_ptr()).obj_type))
-                        .map_or(0, |_| (*(addr as *const crate::ObjectHeader)).class_id)
+                        .map_or(0, |_| {
+                            crate::object::member_class_id(
+                                (*(addr as *const crate::ObjectHeader)).class_id,
+                            )
+                        })
                 };
                 if class_id == 0 {
                     return ReceivedNativePrototype::Ordinary;
@@ -462,7 +455,7 @@ fn received_has_enumerable_own_keys(value: f64) -> bool {
     let symbols = scope.root_raw_const_ptr(unsafe {
         crate::symbol::js_object_get_own_property_symbols(value.get_nanbox_f64())
     } as *const crate::array::ArrayHeader);
-    let count = symbols.with_const_ptr(|symbols_ptr| crate::array::js_array_length(symbols_ptr));
+    let count = symbols.with_const_ptr(crate::array::js_array_length);
     (0..count).any(|i| {
         let key =
             symbols.with_const_ptr(|symbols_ptr| crate::array::js_array_get_f64(symbols_ptr, i));
@@ -563,7 +556,7 @@ pub(crate) fn inspect_string_for_received_js(value: f64) -> *mut StringHeader {
     let ptr =
         crate::value::js_get_string_pointer_unified(value.get_nanbox_f64()) as *const StringHeader;
     let string = scope.root_string_ptr(ptr);
-    let truncated = string.with_const_ptr(|s| crate::string::js_string_length(s)) > 28;
+    let truncated = string.with_const_ptr(crate::string::js_string_length) > 28;
     let rendered = if truncated {
         let prefix = string.with_const_ptr(|s| crate::string::js_string_slice(s, 0, 25));
         let prefix = scope.root_string_ptr(prefix);
@@ -651,9 +644,9 @@ pub unsafe extern "C" fn js_validate_event_listener(
     let value = f64::from_bits(listener_bits as u64);
     let jv = JSValue::from_bits(value.to_bits());
     if jv.is_pointer() {
-        let ptr = jv.as_pointer::<u8>() as usize;
-        if crate::closure::is_closure_ptr(ptr) {
-            return ptr as i64;
+        let callback = crate::closure::extract_closure_ptr(value);
+        if !callback.is_null() {
+            return callback as i64;
         }
     }
     let name = if name_ptr.is_null() || name_len == 0 {

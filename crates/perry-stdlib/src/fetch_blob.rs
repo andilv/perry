@@ -7,18 +7,18 @@
 //!   - `handle_id` / `handle_to_f64` (handle <-> NaN-boxed f64)
 //!   - `string_from_header` (`*StringHeader` → `Option<String>`)
 //!   - `TAG_UNDEFINED` constant
-//! All exposed as `pub(crate)` in fetch.rs so this module can build on
-//! the same registry without re-implementing the ABI.
+//!     All exposed as `pub(crate)` in fetch.rs so this module can build on
+//!     the same registry without re-implementing the ABI.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use perry_runtime::string::{js_string_from_bytes, StringHeader};
+use perry_runtime::string::{StringHeader, js_string_from_bytes};
 const TAG_TRUE: u64 = 0x7FFC_0000_0000_0004;
 
 use crate::fetch::{
-    alloc_blob, blob_bytes_clone, handle_id, handle_to_f64, string_from_header, BlobData,
-    BLOB_REGISTRY, TAG_UNDEFINED,
+    BLOB_REGISTRY, BlobData, TAG_UNDEFINED, alloc_blob, blob_bytes_clone, handle_id, handle_to_f64,
+    string_from_header,
 };
 
 // Object URLs: `URL.createObjectURL(blob)` returns a
@@ -46,6 +46,12 @@ pub(crate) fn object_url_blob_ids() -> std::collections::HashSet<usize> {
         .collect()
 }
 
+/// Does an unrevoked object URL name blob `id`?
+pub(crate) fn object_url_names_blob(id: usize) -> bool {
+    let urls = OBJECT_URL_REGISTRY.lock().unwrap();
+    urls.values().any(|&blob| blob == id)
+}
+
 fn throw_invalid_object_url_blob(value: f64) -> ! {
     let message = format!(
         "The \"obj\" argument must be an instance of Blob. Received {}",
@@ -61,6 +67,39 @@ fn object_url_uuid(n: u64) -> String {
     let group4 = 0x8000u16 | ((n >> 12) as u16 & 0x3FFF);
     let group5 = n & 0x0000_FFFF_FFFF_FFFF;
     format!("{group1:08x}-{group2:04x}-{group3:04x}-{group4:04x}-{group5:012x}")
+}
+
+/// A copy of a blob of `fs.openAsBlob` or of a `Bun.file`, which are objects of
+/// the runtime and not in [`BLOB_REGISTRY`]. Throws the read error of its file.
+fn object_blob(value: f64) -> Option<BlobData> {
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let rooted = scope.root_nanbox_f64(value);
+    let error = match perry_runtime::node_submodules::blob::object_blob_contents(value) {
+        Some(Ok((body, content_type))) => return Some(BlobData::blob(body, content_type)),
+        Some(Err(error)) => error,
+        None => {
+            let file = perry_runtime::bun_compat::bun_file_body(rooted.get_nanbox_f64())?;
+            match file.bytes {
+                Ok(bytes) => {
+                    let mut blob = BlobData::blob(bytes, file.mime.to_string());
+                    blob.file_name = Some(file.path);
+                    return Some(blob);
+                }
+                Err(errno) => perry_runtime::bun_compat::bun_file_read_error(&file.path, errno),
+            }
+        }
+    };
+    perry_runtime::exception::throw_open(error)
+}
+
+/// `value`, or a registry copy of it when it is an [`object_blob`].
+pub(crate) fn registry_blob(value: f64) -> f64 {
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let rooted = scope.root_nanbox_f64(value);
+    match object_blob(value) {
+        Some(blob) => handle_to_f64(alloc_blob(blob)),
+        None => rooted.get_nanbox_f64(),
+    }
 }
 
 /// Walk the `parts` argument of `new Blob([...])` / `new File([...], name)`.
@@ -91,8 +130,13 @@ unsafe fn append_blob_parts(parts: f64, out: &mut Vec<u8>, native_endings: bool)
                 if perry_runtime::gc_type_is_array!(obj_type)
                     || obj_type == perry_runtime::gc::GC_TYPE_LAZY_ARRAY
                 {
+                    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+                    let rooted = scope.root_nanbox_f64(parts);
                     let len = perry_runtime::array::js_array_length(arr_ptr);
                     for i in 0..len {
+                        // Reading a part can collect and move the array.
+                        let arr_ptr = (rooted.get_nanbox_f64().to_bits() & 0x0000_FFFF_FFFF_FFFF)
+                            as *const perry_runtime::array::ArrayHeader;
                         let elem = perry_runtime::array::js_array_get(arr_ptr, i);
                         append_one_blob_part(f64::from_bits(elem.bits()), out, native_endings);
                     }
@@ -112,15 +156,19 @@ unsafe fn append_blob_parts(parts: f64, out: &mut Vec<u8>, native_endings: bool)
 /// anything else is stringified via `ToString` and UTF-8 encoded. Does
 /// NOT recurse into nested arrays (those stringify like any other value).
 unsafe fn append_one_blob_part(part: f64, out: &mut Vec<u8>, native_endings: bool) {
+    if let Some(text) = perry_runtime::validators::key_string(part) {
+        out.extend_from_slice(text.as_bytes());
+        return;
+    }
     let bits = part.to_bits();
     let top16 = bits >> 48;
     // A Blob subclass instance keeps its native handle in its backing.
     let native = perry_runtime::object::js_fetch_unwrap_handle(part);
-    if top16 == (perry_runtime::value::HANDLE_TAG >> 48) || native.to_bits() != bits {
-        if let Some(body) = blob_bytes_clone(handle_id(native)) {
-            out.extend_from_slice(&body);
-            return;
-        }
+    if (top16 == (perry_runtime::value::HANDLE_TAG >> 48) || native.to_bits() != bits)
+        && let Some(body) = blob_bytes_clone(handle_id(native))
+    {
+        out.extend_from_slice(&body);
+        return;
     }
     if top16 == 0x7FFD {
         let addr = (bits & 0x0000_FFFF_FFFF_FFFF) as usize;
@@ -134,6 +182,13 @@ unsafe fn append_one_blob_part(part: f64, out: &mut Vec<u8>, native_endings: boo
             return;
         }
     }
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let rooted = scope.root_nanbox_f64(part);
+    if let Some(blob) = object_blob(part) {
+        out.extend_from_slice(&blob.body);
+        return;
+    }
+    let part = rooted.get_nanbox_f64();
     // Everything else (strings, numbers, booleans, null, undefined, plain
     // objects, nested arrays): ToString → UTF-8. `js_jsvalue_to_string`
     // handles array comma-join, object `toString`, number/bool/null
@@ -209,7 +264,11 @@ unsafe fn blob_string_option(value: f64) -> String {
 /// prototype as `response.blob()`. `endings_native` is the checked
 /// `endings` option (`js_blob_options_endings`): true for "native".
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_blob_new(parts: f64, content_type: f64, endings_native: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_blob_new(
+    parts: f64,
+    content_type: f64,
+    endings_native: f64,
+) -> f64 {
     let mut body: Vec<u8> = Vec::new();
     append_blob_parts(parts, &mut body, endings_native.to_bits() == TAG_TRUE);
     let type_str = normalize_blob_type(&blob_string_option(content_type));
@@ -220,7 +279,7 @@ pub unsafe extern "C" fn js_blob_new(parts: f64, content_type: f64, endings_nati
 /// This keeps SEA blobs in the same registry as `new Blob()` and
 /// `URL.createObjectURL()`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_blob_from_raw_bytes_v1(
+pub(crate) unsafe extern "C" fn js_blob_from_raw_bytes_v1(
     bytes: *const u8,
     bytes_len: usize,
     content_type: *const u8,
@@ -233,9 +292,7 @@ pub unsafe extern "C" fn js_blob_from_raw_bytes_v1(
     } else {
         std::slice::from_raw_parts(bytes, bytes_len).to_vec()
     };
-    let raw_type = if content_type_len == 0 {
-        String::new()
-    } else if content_type.is_null() {
+    let raw_type = if content_type_len == 0 || content_type.is_null() {
         String::new()
     } else {
         String::from_utf8_lossy(std::slice::from_raw_parts(content_type, content_type_len))
@@ -249,12 +306,12 @@ pub unsafe extern "C" fn js_blob_from_raw_bytes_v1(
 
 /// `new File(parts, name, { endings, type, lastModified })` — same registry as
 /// Blob, with `name` / `last_modified_ms` populated so
-/// `js_file_name` / `js_file_last_modified` can read them back. The
+/// the instance's own reads find them. The
 /// returned handle is both `instanceof File` and `instanceof Blob` (same
 /// registry, distinguished by file metadata). File.prototype inherits the
 /// operations installed on Blob.prototype.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_file_new(
+pub(crate) unsafe extern "C" fn js_file_new(
     parts: f64,
     name: f64,
     content_type: f64,
@@ -293,35 +350,11 @@ pub unsafe extern "C" fn js_file_new(
     handle_to_f64(alloc_blob(data))
 }
 
-/// `file.name` — empty string for plain Blob handles.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_file_name(handle: f64) -> *mut StringHeader {
-    let id = handle_id(handle);
-    let name = BLOB_REGISTRY
-        .lock()
-        .unwrap()
-        .get(&id)
-        .and_then(|b| b.file_name.clone())
-        .unwrap_or_default();
-    js_string_from_bytes(name.as_ptr(), name.len() as u32)
-}
-
-/// `file.lastModified` — Date-now-style timestamp; 0 for plain Blobs.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_file_last_modified(handle: f64) -> f64 {
-    let id = handle_id(handle);
-    BLOB_REGISTRY
-        .lock()
-        .unwrap()
-        .get(&id)
-        .and_then(|b| b.last_modified_ms)
-        .unwrap_or(0.0)
-}
-
 /// `URL.createObjectURL(blob)` — register the Blob handle under a
 /// fresh `blob:nodedata:<uuid-shaped-id>` URL and return the URL string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_url_create_object_url(blob_handle: f64) -> *mut StringHeader {
+pub(crate) unsafe extern "C" fn js_url_create_object_url(blob_handle: f64) -> *mut StringHeader {
+    let blob_handle = registry_blob(blob_handle);
     let id = handle_id(blob_handle);
     if id == 0 || !BLOB_REGISTRY.lock().unwrap().contains_key(&id) {
         throw_invalid_object_url_blob(blob_handle);
@@ -340,9 +373,9 @@ pub unsafe extern "C" fn js_url_create_object_url(blob_handle: f64) -> *mut Stri
 
 /// `URL.revokeObjectURL(url)` — drop the registry entry, if any.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_url_revoke_object_url(url: f64) {
-    let bits = url.to_bits();
-    if (bits >> 48) != 0x7FFF {
+pub(crate) unsafe extern "C" fn js_url_revoke_object_url(url: f64) {
+    let bits = perry_runtime::value::flat_string_bits(url.to_bits());
+    if !perry_runtime::value::is_heap_string_bits(bits) {
         return;
     }
     let p = (bits & 0x0000_FFFF_FFFF_FFFF) as *const StringHeader;
@@ -375,7 +408,7 @@ pub(crate) fn object_url_blob_id(url: &str) -> Option<usize> {
 /// (a revoked or unknown id, another scheme) gives `undefined`. The new Blob
 /// shares no identity and no own properties with the registered one.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_buffer_resolve_object_url(url: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_buffer_resolve_object_url(url: f64) -> f64 {
     let str_ptr = perry_runtime::value::js_jsvalue_to_string(url) as *const StringHeader;
     let undefined = f64::from_bits(TAG_UNDEFINED);
     let Some(s) = string_from_header(str_ptr) else {

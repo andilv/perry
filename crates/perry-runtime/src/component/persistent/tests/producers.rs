@@ -29,7 +29,7 @@ fn intentional_writer_retirement_is_quiet_without_suppressing_real_cleanup_error
         if let Some(error) = error {
             remember(component.get_nanbox_f64(), 1, error);
         }
-        let result = crate::exception::catch_js_throw(|| poll::poll_components());
+        let result = crate::exception::catch_js_throw(poll::poll_components);
         assert_eq!(result.is_ok(), quiet);
         if let Some(error) = error {
             assert_eq!(result.unwrap_err(), error);
@@ -130,12 +130,10 @@ fn factory_metadata_mutation_cannot_change_its_private_type_and_writes_decode_re
         ))),
         json!({"written":1,"remaining":[],"cancelled":false,"closed":true})
     );
-    assert!(crate::exception::catch_js_throw(|| invoke(
-        writer.get_nanbox_f64(),
-        b"write",
-        &[42.0]
-    ))
-    .is_err());
+    assert!(
+        crate::exception::catch_js_throw(|| invoke(writer.get_nanbox_f64(), b"write", &[42.0]))
+            .is_err()
+    );
     assert_eq!(
         poll::has_active(),
         0,
@@ -145,11 +143,44 @@ fn factory_metadata_mutation_cannot_change_its_private_type_and_writes_decode_re
     finish_component(component.get_nanbox_f64());
 }
 
+/// Write a new owned resource to `writer`, with a weak reference to it in
+/// `weak` and the write's promise in `written`. A frame of its own: the scan
+/// reads the test's frame, which may not hold a word that names the payload.
+#[inline(never)]
+fn write_payload(
+    component: &crate::gc::RuntimeHandle<'_>,
+    writer: &crate::gc::RuntimeHandle<'_>,
+    weak: &crate::gc::RuntimeHandle<'_>,
+    written: &crate::gc::RuntimeHandle<'_>,
+) {
+    let temporary = RuntimeHandleScope::new();
+    let owner = temporary.root_nanbox_f64(resource::wrap(
+        component.get_nanbox_f64(),
+        "guest:write-payload",
+        true,
+    ));
+    weak.set_nanbox_f64(crate::value::js_nanbox_pointer(
+        crate::weakref::js_weakref_new(owner.get_nanbox_f64()) as i64,
+    ));
+    written.set_nanbox_f64(invoke(
+        writer.get_nanbox_f64(),
+        b"write",
+        &[owner.get_nanbox_f64()],
+    ));
+}
+
+/// Out of the test's frame for the same reason as [`write_payload`].
+#[inline(never)]
+fn is_collected(weak: &crate::gc::RuntimeHandle<'_>) -> bool {
+    JSValue::from_bits(crate::weakref::js_weakref_deref(weak.get_nanbox_f64()).to_bits())
+        .is_undefined()
+}
+
 #[test]
 fn pending_write_payload_roots_release_only_after_native_ownership_receipts() {
+    crate::pheap::scan::test_force_scan();
     let _nursery = crate::gc::CopyingNurseryTestGuard::new(0);
     let _triggers = crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _evacuate = crate::gc::knob_overrides::ForcedEvacuationTestGuard::on();
     crate::gc::gc_init();
     let _ops = host::TestOpsGuard::install(&OPS);
     let scope = RuntimeHandleScope::new();
@@ -169,27 +200,9 @@ fn pending_write_payload_roots_release_only_after_native_ownership_receipts() {
     ));
     let weak = scope.root_nanbox_f64(undefined());
     let written = scope.root_nanbox_f64(undefined());
-    {
-        let temporary = RuntimeHandleScope::new();
-        let owner = temporary.root_nanbox_f64(resource::wrap(
-            component.get_nanbox_f64(),
-            "guest:write-payload",
-            true,
-        ));
-        weak.set_nanbox_f64(crate::value::js_nanbox_pointer(
-            crate::weakref::js_weakref_new(owner.get_nanbox_f64()) as i64,
-        ));
-        written.set_nanbox_f64(invoke(
-            writer.get_nanbox_f64(),
-            b"write",
-            &[owner.get_nanbox_f64()],
-        ));
-    }
+    write_payload(&component, &writer, &weak, &written);
     crate::gc::gc_collect_minor();
-    assert!(
-        !JSValue::from_bits(crate::weakref::js_weakref_deref(weak.get_nanbox_f64()).to_bits())
-            .is_undefined()
-    );
+    assert!(!is_collected(&weak));
     unsafe {
         (*engine(component.get_nanbox_f64())).events = vec![(
             1,
@@ -203,8 +216,7 @@ fn pending_write_payload_roots_release_only_after_native_ownership_receipts() {
     );
     crate::gc::js_gc_collect();
     assert!(
-        JSValue::from_bits(crate::weakref::js_weakref_deref(weak.get_nanbox_f64()).to_bits())
-            .is_undefined(),
+        is_collected(&weak),
         "payload retention ends at the lower receipt, before write completion"
     );
     crate::promise::js_promise_mark_internally_handled(promise(written.get_nanbox_f64()));
@@ -232,11 +244,13 @@ fn payload_free_chunks_materialize_undefined_units_instead_of_null_payloads() {
         3
     );
     for i in 0..3 {
-        assert!(JSValue::from_bits(
-            crate::array::js_array_get_f64(array_pointer(chunk.get_nanbox_f64()).unwrap(), i)
-                .to_bits()
-        )
-        .is_undefined());
+        assert!(
+            JSValue::from_bits(
+                crate::array::js_array_get_f64(array_pointer(chunk.get_nanbox_f64()).unwrap(), i)
+                    .to_bits()
+            )
+            .is_undefined()
+        );
     }
     finish_component(component.get_nanbox_f64());
 }

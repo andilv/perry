@@ -280,6 +280,66 @@ pub fn new_fast_key_hash_map<K: std::hash::Hash + Eq, V>() -> FastKeyHashMap<K, 
     HashMap::with_hasher(FastKeyHasher)
 }
 
+/// The hasher state of the runtime's startup-path `ahash` maps, which are keyed
+/// by program input (member names, JSON property bytes, export names).
+///
+/// Every instance shares the one per-process key block ahash draws from the OS
+/// at first use, so the keys stay unpredictable to an attacker (flood
+/// resistance). Nothing address-derived is mixed in: `ahash::RandomState::new()`
+/// folds in the addresses of one of its statics and of the stack, which makes
+/// probe order and key-compare work depend on link layout and on the
+/// environment.
+#[derive(Clone)]
+pub struct AHashState(ahash::RandomState);
+
+impl Default for AHashState {
+    #[inline]
+    fn default() -> Self {
+        AHashState(ahash::RandomState::with_seed(0))
+    }
+}
+
+impl BuildHasher for AHashState {
+    type Hasher = ahash::AHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> ahash::AHasher {
+        self.0.build_hasher()
+    }
+
+    #[inline]
+    fn hash_one<T: std::hash::Hash>(&self, x: T) -> u64 {
+        self.0.hash_one(x)
+    }
+}
+
+/// The hash of a BigInt for the indexes of Map and Set. Here and not in `bigint`,
+/// which a program without a BigInt does not link, while the indexes are in every
+/// program.
+///
+/// # Safety
+/// As [`crate::bigint::BigIntHeader::all_limbs`].
+pub(crate) unsafe fn bigint_hash(ptr: *const crate::bigint::BigIntHeader) -> u64 {
+    signed_words_hash(unsafe { crate::bigint::BigIntHeader::all_limbs(ptr) })
+}
+
+/// A hash of the value that two's-complement `limbs` hold: equal values have the
+/// same one, whatever their limb counts. Reads whole words and only those that say
+/// something: most values are one word and its sign.
+pub(crate) fn signed_words_hash(limbs: &[u64]) -> u64 {
+    let sign = |limb: u64| ((limb as i64) >> 63) as u64;
+    let mut n = limbs.len();
+    while n > 1 && limbs[n - 1] == sign(limbs[n - 2]) {
+        n -= 1;
+    }
+    let mut hash = n as u64; // not 0, which low limbs of 0 would leave as it is
+    for &limb in &limbs[..n] {
+        hash = (hash.rotate_left(27) ^ limb).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        hash ^= hash >> 32;
+    }
+    hash
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,14 +370,11 @@ mod tests {
     /// Deleting `PtrHasherImpl::write_u32` turns this red.
     #[test]
     fn u32_keys_take_the_multiplicative_fast_path() {
-        use std::hash::Hash;
         for n in [0u32, 1, 0x8000_0000, 0x8000_02ff, u32::MAX] {
-            let mut via_hash = PtrHasher.build_hasher();
-            n.hash(&mut via_hash);
             let mut via_u64 = PtrHasher.build_hasher();
             via_u64.write_u64(n as u64);
             assert_eq!(
-                via_hash.finish(),
+                PtrHasher.hash_one(n),
                 via_u64.finish(),
                 "u32 key {n:#x} fell into the byte-stream fallback"
             );
@@ -580,38 +637,5 @@ mod tests {
         m.remove(&(base, "key0".to_string()));
         assert_eq!(m.get(&(base, "key0".to_string())), None);
         assert_eq!(m.get(&(base, "length".to_string())), Some(&0x07));
-    }
-}
-
-/// The hasher state of the runtime's startup-path `ahash` maps, which are keyed
-/// by program input (member names, JSON property bytes, export names).
-///
-/// Every instance shares the one per-process key block ahash draws from the OS
-/// at first use, so the keys stay unpredictable to an attacker (flood
-/// resistance). Nothing address-derived is mixed in: `ahash::RandomState::new()`
-/// folds in the addresses of one of its statics and of the stack, which makes
-/// probe order and key-compare work depend on link layout and on the
-/// environment.
-#[derive(Clone)]
-pub struct AHashState(ahash::RandomState);
-
-impl Default for AHashState {
-    #[inline]
-    fn default() -> Self {
-        AHashState(ahash::RandomState::with_seed(0))
-    }
-}
-
-impl BuildHasher for AHashState {
-    type Hasher = ahash::AHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> ahash::AHasher {
-        self.0.build_hasher()
-    }
-
-    #[inline]
-    fn hash_one<T: std::hash::Hash>(&self, x: T) -> u64 {
-        self.0.hash_one(x)
     }
 }

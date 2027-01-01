@@ -1,17 +1,17 @@
 //! Resource cancellation crosses real C/Perry/C component boundaries.
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use futures_channel::oneshot;
 use futures_lite::future::{block_on, poll_once};
 use perry_component_host::{
     AsyncImport, AsyncImports, Driver, Host, Import, Imports, Options, WasiOptions,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{Arc, Mutex},
 };
-use wac_graph::{types::Package, CompositionGraph, EncodeOptions};
+use wac_graph::{CompositionGraph, EncodeOptions, types::Package};
 
 const FOREIGN: &str = "test:async-guest-resources/foreign@1.0.0";
 const COMPOUND_FOREIGN: &str = "test:async-compound-resources/foreign@1.0.0";
@@ -49,13 +49,13 @@ fn compose(args: &[String]) -> Result<()> {
         &["item"]
     };
     for name in aliases {
-        let alias = graph.alias_instance_export(foreign, *name)?;
-        graph.set_instantiation_argument(guest, *name, alias)?;
-        graph.set_instantiation_argument(caller, *name, alias)?;
+        let alias = graph.alias_instance_export(foreign, name)?;
+        graph.set_instantiation_argument(guest, name, alias)?;
+        graph.set_instantiation_argument(caller, name, alias)?;
     }
     for name in INTERNAL {
-        let function = graph.alias_instance_export(guest, *name)?;
-        graph.set_instantiation_argument(caller, *name, function)?;
+        let function = graph.alias_instance_export(guest, name)?;
+        graph.set_instantiation_argument(caller, name, function)?;
     }
     let exercise = graph.alias_instance_export(caller, "exercise")?;
     graph.export(exercise, "exercise")?;
@@ -286,12 +286,8 @@ fn main() -> Result<()> {
         ..WasiOptions::default()
     };
     if args.get(2).is_some_and(|arg| arg == "--moving") {
-        for key in [
-            "PERRY_GC_FORCE_EVACUATE",
-            "PERRY_GC_VERIFY_EVACUATION",
-            "PERRY_GC_DIAG",
-        ] {
-            wasi.env.insert(key.into(), "1".into());
+        for (key, value) in [("PHEAP_STRESS", "everyalloc"), ("PHEAP_POISON", "1")] {
+            wasi.env.insert(key.into(), value.into());
         }
     }
     let host = Host::new_for_driver(
@@ -448,9 +444,13 @@ fn main() -> Result<()> {
         serde_json::to_string(&unclaimed_states)?
     );
     if compound {
-        println!("PASS: compound resource canonical cancellation, records, lists, options, tuples, variants, owned errors, 24 duplicate-owner rejections, 188 exactly-once drops and 32 live siblings");
+        println!(
+            "PASS: compound resource canonical cancellation, records, lists, options, tuples, variants, owned errors, 24 duplicate-owner rejections, 188 exactly-once drops and 32 live siblings"
+        );
     } else {
-        println!("PASS: resource canonical cancellation, 8 pre-start owners, 8 suspended borrows, 8 ready owned results, 8 unclaimed owned results, 32 live siblings and reusable Store");
+        println!(
+            "PASS: resource canonical cancellation, 8 pre-start owners, 8 suspended borrows, 8 ready owned results, 8 unclaimed owned results, 32 live siblings and reusable Store"
+        );
     }
     Ok(())
 }

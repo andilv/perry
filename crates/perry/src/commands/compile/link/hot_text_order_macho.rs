@@ -267,7 +267,7 @@ mod tests {
             u32le(&mut out, v);
         }
         assert_eq!(out.len() as u64, text_off);
-        out.extend(std::iter::repeat(0xd5).take(text_size as usize));
+        out.extend(std::iter::repeat_n(0xd5, text_size as usize));
         out.extend_from_slice(&nlist);
         out.extend_from_slice(&strtab);
         out
@@ -357,7 +357,9 @@ mod tests {
         let file = order_file(&placement);
         assert_eq!(
             file,
-            format!("# perry default hot-text order (ld64): listed=3 resolved=2 core=1/2 symbols=2\n{rt}\n_js_one\n")
+            format!(
+                "# perry default hot-text order (ld64): listed=3 resolved=2 core=1/2 symbols=2\n{rt}\n_js_one\n"
+            )
         );
         // Every symbol line carries the Mach-O underscore; the stale key
         // wrote nothing.

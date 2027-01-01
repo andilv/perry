@@ -55,23 +55,6 @@ pub unsafe extern "C" fn js_http_incoming_message_pipe(handle: Handle, dest: f64
     dest
 }
 
-/// Distinct external-client setter for stdlib fallback dispatch. The legacy
-/// `js_http_incoming_message_set_encoding` symbol is shared with perry-stdlib.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_ext_http_client_incoming_message_set_encoding(
-    handle: Handle,
-    encoding_ptr: *const StringHeader,
-) -> Handle {
-    unsafe {
-        let encoding = read_str(encoding_ptr).unwrap_or_else(|| "utf8".to_string());
-        with_handle_mut::<IncomingMessageHandle, _, _>(handle, |res| {
-            res.encoding = Some(encoding);
-            res.decoder_pending.clear();
-        });
-        handle
-    }
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn js_http_client_request_method(handle: Handle) -> *mut StringHeader {
     let method = with_handle_mut::<ClientRequestHandle, _, _>(handle, |req| req.method.clone())
@@ -95,7 +78,7 @@ pub extern "C" fn js_http_client_request_host(handle: Handle) -> *mut StringHead
     let host = with_handle_mut::<ClientRequestHandle, _, _>(handle, |req| {
         url::Url::parse(&req.url)
             .ok()
-            .and_then(|u| u.host_str().map(|s| s.to_string()))
+            .and_then(|u| crate::request_target::bare_host(&u).map(String::from))
             .unwrap_or_default()
     })
     .unwrap_or_default();
@@ -105,19 +88,7 @@ pub extern "C" fn js_http_client_request_host(handle: Handle) -> *mut StringHead
 #[unsafe(no_mangle)]
 pub extern "C" fn js_http_client_request_path(handle: Handle) -> *mut StringHeader {
     let path = with_handle_mut::<ClientRequestHandle, _, _>(handle, |req| {
-        url::Url::parse(&req.url)
-            .map(|u| {
-                let mut path = u.path().to_string();
-                if path.is_empty() {
-                    path.push('/');
-                }
-                if let Some(q) = u.query() {
-                    path.push('?');
-                    path.push_str(q);
-                }
-                path
-            })
-            .unwrap_or_default()
+        crate::request_target::path(req)
     })
     .unwrap_or_default();
     alloc_string(&path).as_raw()
@@ -134,13 +105,7 @@ pub unsafe extern "C" fn js_http_client_request_listener_count(
             None => return 0.0,
         };
         with_handle_mut::<ClientRequestHandle, _, _>(handle, |req| {
-            let explicit = req.listeners.get(&event).map(|v| v.len()).unwrap_or(0);
-            let implicit_response = if event == "response" && req.response_callback != 0 {
-                1
-            } else {
-                0
-            };
-            (explicit + implicit_response) as f64
+            req.listeners.get(&event).map_or(0, Vec::len) as f64
         })
         .unwrap_or(0.0)
     }
@@ -183,19 +148,16 @@ pub extern "C" fn js_http_status_code(handle: Handle) -> f64 {
 
 /// `res.statusMessage`.
 #[unsafe(no_mangle)]
-pub extern "C" fn js_http_status_message(handle: Handle) -> *mut StringHeader {
-    if let Some(s) = crate::server::request_payload::get_str(handle, b"statusMessage") {
-        return s;
+pub extern "C" fn js_http_status_message(handle: Handle) -> f64 {
+    if let Some(v) = crate::server::request_payload::get(handle, b"statusMessage") {
+        return v;
     }
-    let mut out: *mut StringHeader = std::ptr::null_mut();
-    with_handle_mut::<IncomingMessageHandle, _, _>(handle, |res| {
-        out = alloc_string(&res.status_message).as_raw();
-    });
-    if out.is_null() {
-        alloc_string("").as_raw()
-    } else {
-        out
-    }
+    // Copied out: a collection scans the payload, so nothing is allocated
+    // while it is borrowed.
+    let text =
+        with_handle_mut::<IncomingMessageHandle, _, _>(handle, |res| res.status_message.clone())
+            .unwrap_or_default();
+    f64::from_bits(JsValue::from_string_ptr(alloc_string(&text).as_raw()).bits())
 }
 
 /// `res.headers` — returns a NaN-boxed object (bits returned as f64).
@@ -206,10 +168,11 @@ pub extern "C" fn js_http_response_headers(handle: Handle) -> f64 {
     if let Some(v) = crate::server::request_payload::get(handle, b"headers") {
         return v;
     }
-    let mut out = f64::from_bits(TAG_UNDEFINED);
-    with_handle_mut::<IncomingMessageHandle, _, _>(handle, |res| {
-        out = build_response_headers_object(&res.headers);
-    });
+    // The object is built with the payload not borrowed: a collection scans it.
+    let out = with_handle_mut::<IncomingMessageHandle, _, _>(handle, |res| res.headers.clone())
+        .map_or(f64::from_bits(TAG_UNDEFINED), |raw| {
+            build_response_headers_object(&raw)
+        });
     if out.to_bits() == TAG_UNDEFINED {
         if let Some(server_out) = server_incoming_property(handle, "headers") {
             return server_out;
@@ -224,16 +187,43 @@ pub extern "C" fn js_http_response_trailers(handle: Handle) -> f64 {
     if let Some(v) = crate::server::request_payload::get(handle, b"trailers") {
         return v;
     }
-    let mut out = f64::from_bits(TAG_UNDEFINED);
-    with_handle_mut::<IncomingMessageHandle, _, _>(handle, |res| {
-        out = map_to_js_object(&res.trailers);
-    });
+    // The object is built with the payload not borrowed: a collection scans it.
+    let out = with_handle_mut::<IncomingMessageHandle, _, _>(handle, |res| res.trailers.clone())
+        .map_or(f64::from_bits(TAG_UNDEFINED), |raw| {
+            build_response_headers_object(&raw)
+        });
     if out.to_bits() == TAG_UNDEFINED {
         if let Some(server_out) = server_incoming_property(handle, "trailers") {
             return server_out;
         }
     }
     out
+}
+
+/// `res.rawTrailers`: `[name, value, ...]`, the names as they came.
+pub(crate) fn raw_trailers(handle: Handle) -> f64 {
+    let trailers =
+        with_handle_mut::<IncomingMessageHandle, _, _>(handle, |res| res.trailers.clone());
+    crate::response_headers::build_raw_headers_array(&trailers.unwrap_or_default())
+}
+
+/// `res.trailersDistinct`: every value of each name.
+pub(crate) fn trailers_distinct(handle: Handle) -> f64 {
+    let mut distinct: Vec<(String, Vec<String>)> = Vec::new();
+    with_handle_mut::<IncomingMessageHandle, _, _>(handle, |res| {
+        for (name, value) in &res.trailers {
+            let name = name.to_ascii_lowercase();
+            match distinct.iter_mut().find(|(known, _)| *known == name) {
+                Some((_, values)) => values.push(value.clone()),
+                None => distinct.push((name, vec![value.clone()])),
+            }
+        }
+    });
+    let fields: Vec<String> = distinct
+        .iter()
+        .map(|(name, values)| format!("{}:{}", serde_json::json!(name), serde_json::json!(values)))
+        .collect();
+    crate::server::http2_server::json_text(&format!("{{{}}}", fields.join(",")))
 }
 
 #[unsafe(no_mangle)]
@@ -261,10 +251,11 @@ pub extern "C" fn js_http_response_raw_headers(handle: Handle) -> f64 {
     if let Some(v) = crate::server::request_payload::get(handle, b"rawHeaders") {
         return v;
     }
-    let mut out = f64::from_bits(TAG_UNDEFINED);
-    with_handle_mut::<IncomingMessageHandle, _, _>(handle, |res| {
-        out = crate::response_headers::build_raw_headers_array(&res.headers);
-    });
+    // The object is built with the payload not borrowed: a collection scans it.
+    let out = with_handle_mut::<IncomingMessageHandle, _, _>(handle, |res| res.headers.clone())
+        .map_or(f64::from_bits(TAG_UNDEFINED), |raw| {
+            crate::response_headers::build_raw_headers_array(&raw)
+        });
     if out.to_bits() == TAG_UNDEFINED {
         if let Some(server_out) = server_incoming_property(handle, "rawHeaders") {
             return server_out;
@@ -293,7 +284,10 @@ pub extern "C" fn js_http_response_http_version(handle: Handle) -> *mut StringHe
     }
     if let Some(server_out) = server_incoming_property(handle, "httpVersion") {
         let bits = server_out.to_bits();
-        if bits >> 48 == 0x7FFF || bits >> 48 == 0x7FFD {
+        if JsValue::from_bits(bits).is_string() {
+            return JsValue::from_bits(bits).as_string_ptr();
+        }
+        if JsValue::from_bits(bits).is_pointer() {
             return (bits & PTR_MASK) as *mut StringHeader;
         }
     }
@@ -342,11 +336,7 @@ pub extern "C" fn js_http_response_complete(handle: Handle) -> f64 {
         return v;
     }
     if let Some(v) = with_handle_mut::<IncomingMessageHandle, _, _>(handle, |res| {
-        if res.complete {
-            TAG_TRUE
-        } else {
-            TAG_FALSE
-        }
+        if res.complete { TAG_TRUE } else { TAG_FALSE }
     }) {
         return f64::from_bits(v);
     }
@@ -435,11 +425,7 @@ pub(crate) fn bytes_of_text(bytes: &[u8], encoding: &str, units: usize) -> usize
                     seen += 1;
                 }
             }
-            if seen >= units {
-                at
-            } else {
-                bytes.len() + 1
-            }
+            if seen >= units { at } else { bytes.len() + 1 }
         }
         1 => units.div_ceil(2),
         2 | 3 => units.div_ceil(4).saturating_mul(3),

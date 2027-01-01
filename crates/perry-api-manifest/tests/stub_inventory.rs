@@ -46,10 +46,10 @@ fn stub_inventory_matches_known_clusters() {
     use std::collections::BTreeMap;
     let mut by_issue: BTreeMap<String, usize> = BTreeMap::new();
     for e in iter_entries().filter(|e| e.stub) {
-        if let Some(note) = e.stub_note {
-            if let Some(tag) = issue_tag(note) {
-                *by_issue.entry(tag).or_default() += 1;
-            }
+        if let Some(note) = e.stub_note
+            && let Some(tag) = issue_tag(note)
+        {
+            *by_issue.entry(tag).or_default() += 1;
         }
     }
 
@@ -77,9 +77,10 @@ fn stub_inventory_matches_known_clusters() {
         // entries are documented approximations/fakes from the same
         // diagnostics audit: v8 heap-stats provenance(3) +
         // GCProfiler.stop empty statistics(1) + inspector
-        // open/url/waitForDebugger/Session.post(4) + repl
+        // open/url/waitForDebugger/Session.post(4), the first three also
+        // exported by inspector/promises(3) + repl
         // start/REPLServer no-eval-loop(2).
-        ("#4916", 10),
+        ("#4916", 13),
         // #4917 (stdlib-adapter no-ops) — what remains after the real
         // semantics landed: zlib deflate-family compressor factories
         // honor `level` but still drop strategy/memLevel (3) +
@@ -115,6 +116,7 @@ fn stubs_only_appear_in_allowlisted_modules() {
         "https",
         "worker_threads",
         "inspector",
+        "inspector/promises",
         "repl",
     ];
     for e in iter_entries().filter(|e| e.stub) {

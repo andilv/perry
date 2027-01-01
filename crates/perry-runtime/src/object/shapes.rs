@@ -26,9 +26,11 @@
 //! The header has no `keys_array` (#8047); consumers derive the edge from this descriptor.
 
 use crate::array::ArrayHeader;
+#[cfg(any(test, feature = "shape-mint-diag"))]
+use crate::object::shape_mint_census::MintHashes;
 use std::cell::RefCell;
 #[path = "shapes_layout_registration.rs"]
-mod layout_registration;
+pub(crate) mod layout_registration;
 #[cfg(test)]
 pub(crate) use layout_registration::DESC_ROW_SABOTAGE;
 pub(crate) use layout_registration::{
@@ -38,6 +40,7 @@ pub(crate) use layout_registration::{
 
 #[path = "shapes_spread.rs"]
 mod shapes_spread;
+pub(crate) use shapes_spread::shapes_minted;
 
 #[path = "shapes_keys.rs"]
 mod shapes_keys;
@@ -47,7 +50,7 @@ pub(crate) use shapes_keys::ShapeKeys;
 mod shapes_test_hooks;
 #[cfg(test)]
 pub(crate) use shapes_test_hooks::{
-    shape_is_retired, test_descriptor_for_retained_word, test_record_count,
+    retire_layout, shape_is_retired, test_descriptor_for_retained_word, test_record_count,
     test_region_rows_per_page, test_row_committed, test_worker_seed_len,
 };
 
@@ -63,9 +66,13 @@ pub(crate) use shapes_own_data::{own_data_shape, plain_receiver_miss_is_final};
 
 #[path = "shapes_carrier_notes.rs"]
 mod shapes_carrier_notes;
+#[cfg(test)]
+pub(crate) use shapes_carrier_notes::FUNCTION_ROWS_DROPPED;
 pub(crate) use shapes_carrier_notes::{
-    note_cache_carrier, note_cache_carrier_record, note_external_carrier_of_word,
+    clear_carried_notes_after_abort, closure_shape_record, note_cache_carrier,
+    note_cache_carrier_record, note_closure_stamped, note_external_carrier_of_word,
     note_external_shape_carrier, note_full_trace_carrier, release_external_carrier_of_word,
+    rotate_old_carrier_epoch_after_full_trace,
 };
 
 #[path = "shapes_branded_birth.rs"]
@@ -77,17 +84,32 @@ pub(crate) use shapes_branded_birth::branded_birth_layout;
 mod shapes_birth_width;
 #[path = "shapes_fill_last.rs"]
 mod shapes_fill_last;
+#[path = "shapes_region_loop.rs"]
+mod shapes_region_loop;
+#[cfg(test)]
+pub(crate) use shapes_region_loop::{
+    REGION_GUARD_WORD_EMPTY, REGION_LOOP_WORD_PRESENCE_TEST, REGION_LOOP_WORD_VALUE_TEST,
+    js_region_loop_pack, js_region_loop_prime,
+};
+#[cfg(test)]
+use shapes_region_loop::{RegionRefusal, region_key_location, region_loop_pack};
 #[path = "shapes_last_key_rollback.rs"]
 pub(super) mod shapes_last_key_rollback;
 #[path = "shapes_runtime_base.rs"]
 mod shapes_runtime_base;
-pub(crate) use shapes_fill_last::{fill_last, fill_last_reaches};
+pub(crate) use shapes_fill_last::{family_steps_reach, fill_last, note_mark_step};
 pub(crate) use shapes_last_key_rollback::{
     note_last_key_parent, publish_object_shape_last_key_rollback,
 };
 pub(crate) use shapes_runtime_base::{payload_slot_of_word, runtime_base_of_word};
+#[path = "shapes_cmark.rs"]
+mod shapes_cmark;
 #[path = "shapes_linked_birth.rs"]
 mod shapes_linked_birth;
+use shapes_cmark::log_stamped_shape_keys_marking;
+pub(crate) use shapes_cmark::{
+    cmark_object_row, cmark_row_fault, cmark_row_word_kind, cmark_row_words, cmark_young_row_due,
+};
 #[path = "shapes_prototype.rs"]
 mod shapes_prototype;
 #[cfg(test)]
@@ -104,12 +126,13 @@ mod shapes_evaluation_brand;
 #[path = "shapes_facts_index.rs"]
 mod shapes_facts_index;
 #[path = "shapes_slot_list.rs"]
-mod shapes_slot_list;
+pub(crate) mod shapes_slot_list;
 #[path = "shapes_store.rs"]
 pub(crate) mod shapes_store;
 pub(crate) use shapes_evaluation_brand::{
-    evaluation_copy_birth_edges, evaluation_holder_slot, object_evaluation_brand,
-    prepare_evaluation_holder, stamp_evaluation_holder, EVALUATION_HOLDER_BRAND,
+    EVALUATION_HOLDER_BRAND, evaluation_copy_birth_edges, evaluation_holder_slot,
+    object_evaluation_brand, object_evaluation_is, prepare_evaluation_holder,
+    stamp_evaluation_holder,
 };
 #[path = "shapes_seed_records.rs"]
 mod shapes_seed_records;
@@ -125,27 +148,27 @@ pub(crate) use shapes_prototype::{
     proto_id_carries_word, prune_dead_shape_prototypes, shape_prototype_word, write_identity_word,
 };
 pub(crate) use shapes_seed_records::{
-    birth_seed_records, birth_unbanded_row, copied_records_verified, index_keyless_class_row,
-    seed_proto_id, verify_extras_owners, BandRows,
+    BandRows, birth_seed_records, birth_unbanded_row, copied_records_verified,
+    index_keyless_class_row, seed_proto_id, verify_extras_owners,
 };
+#[cfg(test)]
+pub(crate) use shapes_seed_records::{SeedRecordSabotage, with_seed_record_sabotage};
 #[cfg(test)]
 pub(crate) use shapes_seed_records::{
     born_constfn_record_differs, born_seed_record_differs, seed_record_mint_differs,
 };
-#[cfg(test)]
-pub(crate) use shapes_seed_records::{with_seed_record_sabotage, SeedRecordSabotage};
 #[path = "shapes_store_kind.rs"]
 pub(crate) mod store_kind;
 use crate::codegen_abi::{LayoutWord, ShapeId};
 pub(crate) use shapes_birth_width::{
-    created_birth_shape, keyless_birth_width, note_spill_width, KeylessBirth,
+    KeylessBirth, created_birth_shape, keyless_birth_width, note_spill_width,
 };
 pub(crate) use shapes_prototype::agent_word_dir_hot_addr;
 #[cfg(test)]
 pub(crate) use shapes_slot_list::shape_descriptor_keys_slot;
 pub(crate) use shapes_slot_list::{
-    publish_object_shape_delete_transition, rekey_stable_tombstone_shape_after_squeeze,
-    try_update_stable_tombstone_shape, try_update_stable_tombstone_shape_cached, SlotIndex,
+    SlotIndex, publish_object_shape_delete_transition, rekey_stable_tombstone_shape_after_squeeze,
+    try_update_stable_tombstone_shape, try_update_stable_tombstone_shape_cached,
 };
 pub(crate) use shapes_store::ConstFnSlotInfo;
 #[cfg(any(
@@ -154,11 +177,14 @@ pub(crate) use shapes_store::ConstFnSlotInfo;
 ))]
 use shapes_store::DYNAMIC_BASE_ROWS;
 pub(crate) use shapes_store::PERRY_EMPTY_SHAPE_DIR;
-pub(crate) use shapes_store::{agent_commit_hot_addr, agent_shape_dir_hot_addr};
 use shapes_store::{
-    IdList, ShapeRecord, ShapeSlab, RECORD_FLAG_BIRTH_OWNER, RECORD_FLAG_CACHE_CARRIER,
-    RECORD_FLAG_CARRIED_SEEN, RECORD_FLAG_EXTERNAL_CARRIER, RECORD_FLAG_FACTS_INDEXED,
-    RECORD_FLAG_OLD_CARRIER, RECORD_FLAG_OLD_CARRIER_SEEN,
+    IdList, RECORD_FLAG_BIRTH_OWNER, RECORD_FLAG_CACHE_CARRIER, RECORD_FLAG_CARRIED_SEEN,
+    RECORD_FLAG_EXTERNAL_CARRIER, RECORD_FLAG_FACTS_INDEXED, RECORD_FLAG_OLD_CARRIER,
+    RECORD_FLAG_OLD_CARRIER_SEEN, ShapeRecord, ShapeSlab,
+};
+pub(crate) use shapes_store::{
+    SpreadKeys, SpreadNames, SpreadStep, SpreadTarget, agent_commit_hot_addr,
+    agent_shape_dir_hot_addr,
 };
 pub(crate) use shapes_worker_seed::{install_worker_shape_seed, worker_shape_seed};
 
@@ -217,8 +243,7 @@ pub(crate) struct ShapeIndex {
     /// Keyed with [`crate::fast_hash::PtrHasher`], not the std default: the
     /// key is ALREADY a well-distributed FNV-1a hash, so running SipHash over
     /// it again buys no distribution and costs real time. On
-    /// `bench_populated_delete.ts` — perry's worst object-model gap against
-    /// node — `hash_one::<&usize>` plus `sip::Hasher::write` were **14.7% of
+    /// deletes from populated objects, `hash_one::<&usize>` plus `sip::Hasher::write` were **14.7% of
     /// self time**, second only to the lookup that performs them.
     slots: SlotIndex,
 }
@@ -457,21 +482,18 @@ impl ShapeDescriptor {
 pub(crate) struct ShapeRecordRef(std::ptr::NonNull<ShapeRecord>);
 
 impl ShapeRecordRef {
-    /// See [`ShapeRecord::holds_no_minor_edge`] (R-LEAF-NO-SCAN).
+    /// See [`ShapeRecord::lanes_to_read`].
     #[inline(always)]
-    pub(crate) fn holds_no_minor_edge(self, copy_young: bool) -> bool {
+    pub(crate) fn lanes_to_read(self) -> Option<u64> {
         // SAFETY: a live slab record (type docs).
-        unsafe { (*self.0.as_ptr()).holds_no_minor_edge(copy_young) }
+        unsafe { (*self.0.as_ptr()).lanes_to_read() }
     }
 
-    /// Does a minor's shape-table root visit this record's keys word
-    /// (`family_has_root_carrier`'s gate: an old carrier or a cache or
-    /// external owner)?
-    #[cfg(any(test, debug_assertions))]
-    pub(crate) fn keys_rooted_by_minor_table(self) -> bool {
+    /// Did the full trace now running reach a carrier of this record?
+    #[inline(always)]
+    pub(crate) fn carried_in_full_trace(self) -> bool {
         // SAFETY: a live slab record (type docs).
-        let record = unsafe { &*self.0.as_ptr() };
-        record.has(RECORD_FLAG_OLD_CARRIER) || record.cache_carrier()
+        unsafe { (*self.0.as_ptr()).has(RECORD_FLAG_CARRIED_SEEN) }
     }
 
     /// See [`ShapeRecord::proves_no_function_method_keys`].
@@ -800,7 +822,7 @@ impl ShapeRecordRef {
     #[inline]
     /// Returns whether this call deprecated the lane (it was `F64`).
     pub(crate) fn deprecate_rep_slot(self, slot: u32) -> bool {
-        use super::field_rep::{slot_rep, with_slot_rep, REP_F64, REP_F64_DEPRECATED};
+        use super::field_rep::{REP_F64, REP_F64_DEPRECATED, slot_rep, with_slot_rep};
         let word = self.rep_word();
         let rep = word.load(std::sync::atomic::Ordering::Relaxed);
         if slot_rep(rep, slot) != REP_F64 {
@@ -872,13 +894,24 @@ impl ShapeRecordRef {
         if slots.is_null() || len < count {
             return None;
         }
-        // SSO is canonical (length and bytes in the bits), so an SSO entry
-        // names the key exactly when its bits are the key's SSO form.
-        let sso = crate::JSValue::try_short_string(key_bytes).map(|value| value.bits());
-        let pos = (0..count).find(|&i| {
-            let bits = (*slots.add(i)).to_bits();
-            bits == key_bits || stored_bits_name(key_bytes, sso, bits)
-        });
+        let pos = if r.logical_key_count >= super::KEYS_INDEX_THRESHOLD {
+            super::keys_lookup::key_list_position(
+                self.keys_view(),
+                r.logical_key_count,
+                key_bits,
+                key_bytes,
+                super::key_bytes_hash(key_bytes.as_ptr(), key_bytes.len()),
+            )
+            .map(|i| i as usize)
+        } else {
+            // SSO is canonical (length and bytes in the bits), so an SSO entry
+            // names the key exactly when its bits are the key's SSO form.
+            let sso = crate::JSValue::try_short_string(key_bytes).map(|value| value.bits());
+            (0..count).find(|&i| {
+                let bits = (*slots.add(i)).to_bits();
+                bits == key_bits || stored_bits_name(key_bytes, sso, bits)
+            })
+        };
         match pos {
             None => Some(None),
             // An accessor key's slot holds its pair, not a value.
@@ -897,7 +930,9 @@ impl ShapeRecordRef {
                 // positional read path. Retain its image spelling here too:
                 // literal-tail overwrites then use the ordinary identity
                 // proof instead of repeating this content lookup.
-                if (*slots.add(i)).to_bits() != key_bits && key_bits >> 48 == 0x7FFF {
+                if (*slots.add(i)).to_bits() != key_bits
+                    && crate::value::is_heap_string_bits(key_bits)
+                {
                     let key = crate::JSValue::from_bits(key_bits).as_string_ptr();
                     super::canonical_keys::adopt_image_key(r.keys as *mut ArrayHeader, i, key);
                 }
@@ -915,14 +950,14 @@ impl ShapeRecordRef {
 /// has one) is `sso`?
 #[inline]
 unsafe fn stored_bits_name(bytes: &[u8], sso: Option<u64>, bits: u64) -> bool {
-    match bits >> 48 {
-        0x7FFF => {
+    match () {
+        _ if crate::value::is_heap_string_bits(bits) => {
             let sp = (bits & 0x0000_FFFF_FFFF_FFFF) as *const crate::StringHeader;
             !sp.is_null()
                 && (*sp).byte_len as usize == bytes.len()
                 && bytes_eq(crate::string::string_data(sp), bytes.as_ptr(), bytes.len())
         }
-        0x7FF9 => sso == Some(bits),
+        _ if crate::value::is_short_string_bits(bits) => sso == Some(bits),
         _ => false,
     }
 }
@@ -938,8 +973,8 @@ unsafe fn stored_key_matches(key: *const crate::StringHeader, bits: u64) -> bool
         return true;
     }
     let klen = (*key).byte_len as usize;
-    match bits >> 48 {
-        0x7FFF => {
+    match () {
+        _ if crate::value::is_heap_string_bits(bits) => {
             let sp = (bits & 0x0000_FFFF_FFFF_FFFF) as *const crate::StringHeader;
             !sp.is_null()
                 && (*sp).byte_len as usize == klen
@@ -950,7 +985,7 @@ unsafe fn stored_key_matches(key: *const crate::StringHeader, bits: u64) -> bool
                 )
         }
         // An SSO immediate in the list: rare; compare its bytes.
-        0x7FF9 => {
+        _ if crate::value::is_short_string_bits(bits) => {
             let mut buf = [0u8; crate::value::SHORT_STRING_MAX_LEN];
             crate::string::js_string_key_bytes(crate::JSValue::from_bits(bits), &mut buf)
                 == Some(std::slice::from_raw_parts(
@@ -985,7 +1020,7 @@ mod shapes_ordinary_dir;
 pub(crate) use shapes_ordinary_dir::slot_guess_confirmed;
 pub(crate) use shapes_ordinary_dir::{
     coloured_intrinsic_member, dir_atoms, function_receiver_record_in, ordinary_dir_addr,
-    plain_positional_key_words, publish_agent_atoms, retract_agent_atoms,
+    plain_positional_key_words, plain_positional_keys, publish_agent_atoms, retract_agent_atoms,
 };
 
 /// Byte equality without a libc call for the short keys property names are.
@@ -1106,15 +1141,6 @@ fn note_shape_carrier_candidate(keys: u64) {
         return;
     }
     SHAPE_CARRIER_YOUNG_KEYS.with(|log| log.borrow_mut().note(keys));
-}
-
-/// Re-export of the id-list operation counters' report, so the collector does
-/// not have to name a private sibling module. One `[gc-idlist]` line per
-/// copying minor under `PERRY_GC_DIAG=1`; `elems_moved` is the falsifier for
-/// the swap-remove change.
-#[inline]
-pub(crate) fn id_list_report() {
-    shapes_store::id_list_report();
 }
 
 impl ShapeTableInner {
@@ -1431,12 +1457,12 @@ impl ShapeTable {
         let banded = band
             .map(|band| band.family_nodes)
             .filter(|nodes| nodes[0] != 0);
-        if let Some(nodes) = banded {
-            if keys.node() != nodes[0] || ctor_keys.node() != nodes[1] {
-                crate::object::canonical_keys::broken_seed_image(
-                    "the function family key lists are not on the band's family nodes",
-                );
-            }
+        if let Some(nodes) = banded
+            && (keys.node() != nodes[0] || ctor_keys.node() != nodes[1])
+        {
+            crate::object::canonical_keys::broken_seed_image(
+                "the function family key lists are not on the band's family nodes",
+            );
         }
         let verify = banded.is_some() && crate::object::canonical_keys::seed_image_verifies();
         let mut inner = self.inner.borrow_mut();
@@ -1446,12 +1472,10 @@ impl ShapeTable {
             let keys = if ctor { ctor_keys } else { keys };
             if banded.is_some() {
                 let keyed = row.summary | perry_abi::builtin_records::family_keys_summary(ctor);
-                if verify {
-                    if let Some(what) = keyed_family_differs(&inner, row, keys, keyed) {
-                        crate::object::canonical_keys::broken_seed_image(&format!(
-                            "a band-keyed family record differs from the computed one: {what}"
-                        ));
-                    }
+                if verify && let Some(what) = keyed_family_differs(&inner, row, keys, keyed) {
+                    crate::object::canonical_keys::broken_seed_image(&format!(
+                        "a band-keyed family record differs from the computed one: {what}"
+                    ));
                 }
                 self.key_banded_function_shape(&mut inner, row, keys, keyed);
             } else {
@@ -1534,20 +1558,6 @@ impl ShapeTable {
         );
         inner.facts_append_fresh(keyed_facts, word);
         inner.family_append_fresh(keys.node(), list, word);
-    }
-
-    /// `[shape-rows]` (`PERRY_GC_LOG`, after each collection's line and at
-    /// the process exit sequence): this agent's dynamic rows
-    /// (in use now, most ever in use, publications, its chunks) and the
-    /// process's claimed chunks against the target's chunk space.
-    pub(crate) fn report_dynamic_rows(&self, at: &str) {
-        let (fresh, free, minted, chunks, limit) = self.slab().dynamic_row_usage();
-        let claimed = shapes_store::dynamic_chunks_claimed();
-        eprintln!(
-            "[shape-rows] at={at} in_use={} peak={fresh} minted={minted} agent_chunks={chunks} process_chunks={claimed}/{limit} rows_per_chunk={}",
-            fresh - free,
-            shapes_store::DYNAMIC_CHUNK_ROWS,
-        );
     }
 
     /// Shared view of the slab. Sound under the single-threaded agent
@@ -1694,10 +1704,10 @@ const _: () = assert!(SHAPE_ID_KIND_MIXED << SHAPE_ID_KIND_SHIFT == SHAPE_ID_KIN
 /// One granule of each kind.
 const SHAPE_ID_KIND_GROUP: u32 = 4 << SHAPE_ID_KIND_SHIFT;
 const _: () = assert!(STATIC_SHAPE_ID_END - SHAPE_ID_BASE <= 1 << SHAPE_ID_KIND_SHIFT);
-const _: () = assert!(SHAPE_ID_BASE % SHAPE_ID_KIND_GROUP == 0);
-const _: () = assert!(SITE_SHAPE_ID_END % SHAPE_ID_KIND_GROUP == 0);
-const _: () = assert!(EXOTIC_SHAPE_ID_BASE % SHAPE_ID_KIND_GROUP == 0);
-const _: () = assert!(SHAPE_ID_END % SHAPE_ID_KIND_GROUP == 0);
+const _: () = assert!(SHAPE_ID_BASE.is_multiple_of(SHAPE_ID_KIND_GROUP));
+const _: () = assert!(SITE_SHAPE_ID_END.is_multiple_of(SHAPE_ID_KIND_GROUP));
+const _: () = assert!(EXOTIC_SHAPE_ID_BASE.is_multiple_of(SHAPE_ID_KIND_GROUP));
+const _: () = assert!(SHAPE_ID_END.is_multiple_of(SHAPE_ID_KIND_GROUP));
 
 /// May ShapeId `id` hold a record of identity `proto_id`? The id's kind is
 /// the identity's for every kind a reader trusts without the record (plain,
@@ -1928,12 +1938,14 @@ pub(crate) fn shape_descriptor_ensure_with_generation(
     let shape_keys: ShapeKeys = keys.into();
     shape_descriptor_ensure_with_holes(
         shape_keys,
-        logical_key_count,
-        live_inline_slot_count,
-        semantic_generation,
-        object_kind,
-        0,
-        proto_id,
+        LayoutFacts {
+            logical_key_count,
+            live_inline_slot_count,
+            semantic_generation,
+            object_kind,
+            hole_count: 0,
+            proto_id,
+        },
         receiver,
         None,
     )
@@ -1980,28 +1992,31 @@ fn static_shape_id_refused_abort(requested: ShapeId, proto_id: u64) -> ! {
 /// (as the typed install does): generated code compares against the id as an
 /// immediate, and a counter fallback would leave it naming whatever else
 /// holds it in this agent.
-#[allow(clippy::too_many_arguments)]
 #[cfg_attr(feature = "shape-mint-diag", track_caller)]
 pub(crate) fn shape_descriptor_ensure_with_holes(
     keys: impl Into<ShapeKeys>,
-    logical_key_count: u32,
-    live_inline_slot_count: u32,
-    semantic_generation: u64,
-    object_kind: ShapeObjectKind,
-    hole_count: u32,
-    proto_id: u64,
-    receiver: ReceiverFacts,
-    requested: Option<ShapeId>,
-) -> Result<LayoutWord, ShapeDescriptorError> {
-    let shape_keys: ShapeKeys = keys.into();
-    shape_descriptor_ensure_with_rep(
-        shape_keys,
+    LayoutFacts {
         logical_key_count,
         live_inline_slot_count,
         semantic_generation,
         object_kind,
         hole_count,
         proto_id,
+    }: LayoutFacts,
+    receiver: ReceiverFacts,
+    requested: Option<ShapeId>,
+) -> Result<LayoutWord, ShapeDescriptorError> {
+    let shape_keys: ShapeKeys = keys.into();
+    shape_descriptor_ensure_with_rep(
+        shape_keys,
+        LayoutFacts {
+            logical_key_count,
+            live_inline_slot_count,
+            semantic_generation,
+            object_kind,
+            hole_count,
+            proto_id,
+        },
         receiver,
         super::field_rep::REP_ANY,
         requested,
@@ -2019,17 +2034,18 @@ pub(crate) fn shape_descriptor_ensure_with_holes(
 /// (charter step 5, T1: `Any` or `F64` lanes, part of the content), so it is
 /// adopted for a rep with no deprecated lane; a request of it with a
 /// deprecated lane is refused (and aborts): no birth is born deprecated.
-#[allow(clippy::too_many_arguments)]
 #[cfg_attr(feature = "shape-mint-diag", track_caller)]
 #[inline(always)]
 pub(crate) fn shape_descriptor_ensure_with_rep(
     keys: impl Into<ShapeKeys>,
-    logical_key_count: u32,
-    live_inline_slot_count: u32,
-    semantic_generation: u64,
-    object_kind: ShapeObjectKind,
-    hole_count: u32,
-    proto_id: u64,
+    LayoutFacts {
+        logical_key_count,
+        live_inline_slot_count,
+        semantic_generation,
+        object_kind,
+        hole_count,
+        proto_id,
+    }: LayoutFacts,
     receiver: ReceiverFacts,
     rep: u64,
     requested: Option<ShapeId>,
@@ -2055,12 +2071,14 @@ pub(crate) fn shape_descriptor_ensure_with_rep(
         };
     shape_descriptor_intern_with_rep(
         shape_keys,
-        logical_key_count,
-        live_inline_slot_count,
-        semantic_generation,
-        object_kind,
-        hole_count,
-        proto_id,
+        LayoutFacts {
+            logical_key_count,
+            live_inline_slot_count,
+            semantic_generation,
+            object_kind,
+            hole_count,
+            proto_id,
+        },
         summary,
         rep,
         receiver.brands.as_slice(),
@@ -2072,15 +2090,16 @@ pub(crate) fn shape_descriptor_ensure_with_rep(
 /// The id of the indexed record with exactly these facts, if the identity
 /// table holds one. Probe only: never mints (the lookup half of
 /// [`shape_descriptor_intern_with_rep`]).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn shape_descriptor_find_with_rep(
     keys: impl Into<ShapeKeys>,
-    logical_key_count: u32,
-    live_inline_slot_count: u32,
-    semantic_generation: u64,
-    object_kind: ShapeObjectKind,
-    hole_count: u32,
-    proto_id: u64,
+    LayoutFacts {
+        logical_key_count,
+        live_inline_slot_count,
+        semantic_generation,
+        object_kind,
+        hole_count,
+        proto_id,
+    }: LayoutFacts,
     summary: u8,
     rep: u64,
     brands: &[u64],
@@ -2095,16 +2114,20 @@ pub(crate) fn shape_descriptor_find_with_rep(
     let facts = shapes_store::integrity_facts_key(
         shapes_store::facts_key_proto_with_special(
             shapes_store::list_identity(keys_node, keys_id),
-            logical_key_count,
-            live_inline_slot_count,
-            semantic_generation,
-            object_kind,
-            hole_count,
-            proto_id,
-            summary,
-            rep,
-            &[],
-            brands,
+            LayoutFacts {
+                logical_key_count,
+                live_inline_slot_count,
+                semantic_generation,
+                object_kind,
+                hole_count,
+                proto_id,
+            },
+            LaneFacts {
+                summary,
+                rep,
+                infos: &[],
+                brands,
+            },
         ),
         integrity_flags,
     );
@@ -2120,16 +2143,20 @@ pub(crate) fn shape_descriptor_find_with_rep(
                 && record.integrity_flags() == integrity_flags
                 && record.facts_match_proto_with_special(
                     keys_id,
-                    logical_key_count,
-                    live_inline_slot_count,
-                    semantic_generation,
-                    object_kind,
-                    hole_count,
-                    proto_id,
-                    summary,
-                    rep,
-                    &[],
-                    brands,
+                    LayoutFacts {
+                        logical_key_count,
+                        live_inline_slot_count,
+                        semantic_generation,
+                        object_kind,
+                        hole_count,
+                        proto_id,
+                    },
+                    LaneFacts {
+                        summary,
+                        rep,
+                        infos: &[],
+                        brands,
+                    },
                 )
         })
     })
@@ -2157,15 +2184,17 @@ pub(crate) fn shape_descriptor_kind_twin(
     }
     shape_descriptor_intern_with_rep(
         d.keys_view(),
-        d.logical_key_count,
-        d.live_inline_slot_count,
-        d.semantic_generation,
-        object_kind,
-        d.hole_count,
-        d.proto_id,
+        LayoutFacts {
+            logical_key_count: d.logical_key_count,
+            live_inline_slot_count: d.live_inline_slot_count,
+            semantic_generation: d.semantic_generation,
+            object_kind,
+            hole_count: d.hole_count,
+            proto_id: d.proto_id,
+        },
         d.summary,
         d.rep,
-        &d.brands().to_vec(),
+        d.brands(),
         // A twin re-kinds an existing record: never a static-id request.
         None,
         d.integrity_flags,
@@ -2181,16 +2210,17 @@ pub(crate) fn shape_descriptor_kind_twin(
 /// `requested` is the static id of these facts, exactly as for
 /// [`shape_descriptor_ensure_with_rep`]; a re-intern of a live record's facts
 /// names none.
-#[allow(clippy::too_many_arguments)]
 #[cfg_attr(feature = "shape-mint-diag", track_caller)]
 pub(crate) fn shape_descriptor_intern_with_rep(
     keys: impl Into<ShapeKeys>,
-    logical_key_count: u32,
-    live_inline_slot_count: u32,
-    semantic_generation: u64,
-    object_kind: ShapeObjectKind,
-    hole_count: u32,
-    proto_id: u64,
+    LayoutFacts {
+        logical_key_count,
+        live_inline_slot_count,
+        semantic_generation,
+        object_kind,
+        hole_count,
+        proto_id,
+    }: LayoutFacts,
     summary: u8,
     rep: u64,
     brands: &[u64],
@@ -2204,16 +2234,20 @@ pub(crate) fn shape_descriptor_intern_with_rep(
     // (`shape_descriptor_error_abort`), so none relies on it being refused.
     shape_descriptor_intern_with_special(
         shape_keys,
-        logical_key_count,
-        live_inline_slot_count,
-        semantic_generation,
-        object_kind,
-        hole_count,
-        proto_id,
-        summary,
-        rep,
-        &[],
-        brands,
+        LayoutFacts {
+            logical_key_count,
+            live_inline_slot_count,
+            semantic_generation,
+            object_kind,
+            hole_count,
+            proto_id,
+        },
+        LaneFacts {
+            summary,
+            rep,
+            infos: &[],
+            brands,
+        },
         requested,
         integrity_flags,
     )
@@ -2221,63 +2255,101 @@ pub(crate) fn shape_descriptor_intern_with_rep(
 
 /// The exact shape mint for an optional set of static ConstFn body facts.
 /// Existing callers use the wrapper above and preserve their old identity.
-#[allow(clippy::too_many_arguments)]
 #[cfg_attr(feature = "shape-mint-diag", track_caller)]
 pub(crate) fn shape_descriptor_intern_with_special(
     keys: impl Into<ShapeKeys>,
-    logical_key_count: u32,
-    live_inline_slot_count: u32,
-    semantic_generation: u64,
-    object_kind: ShapeObjectKind,
-    hole_count: u32,
-    proto_id: u64,
-    summary: u8,
-    rep: u64,
-    infos: &[shapes_store::ConstFnSlotInfo],
-    brands: &[u64],
-    requested: Option<ShapeId>,
-    integrity_flags: u16,
-) -> Result<LayoutWord, ShapeDescriptorError> {
-    let shape_keys: ShapeKeys = keys.into();
-    shape_descriptor_intern_with_special_mode(
-        shape_keys,
+    LayoutFacts {
         logical_key_count,
         live_inline_slot_count,
         semantic_generation,
         object_kind,
         hole_count,
         proto_id,
+    }: LayoutFacts,
+    LaneFacts {
         summary,
         rep,
         infos,
         brands,
+    }: LaneFacts<'_>,
+    requested: Option<ShapeId>,
+    integrity_flags: u16,
+) -> Result<LayoutWord, ShapeDescriptorError> {
+    let shape_keys: ShapeKeys = keys.into();
+    shape_descriptor_intern_with_special_mode(
+        shape_keys,
+        LayoutFacts {
+            logical_key_count,
+            live_inline_slot_count,
+            semantic_generation,
+            object_kind,
+            hole_count,
+            proto_id,
+        },
+        LaneFacts {
+            summary,
+            rep,
+            infos,
+            brands,
+        },
         requested,
-        None,
-        false,
+        StaticBirth {
+            static_request: None,
+            static_constfn: false,
+        },
         integrity_flags,
     )
+}
+
+/// What a layout is besides its key list.
+pub(crate) struct LayoutFacts {
+    pub(crate) logical_key_count: u32,
+    pub(crate) live_inline_slot_count: u32,
+    pub(crate) semantic_generation: u64,
+    pub(crate) object_kind: ShapeObjectKind,
+    pub(crate) hole_count: u32,
+    pub(crate) proto_id: u64,
+}
+
+/// What the lanes of a layout hold.
+pub(crate) struct LaneFacts<'a> {
+    pub(crate) summary: u8,
+    pub(crate) rep: u64,
+    pub(crate) infos: &'a [shapes_store::ConstFnSlotInfo],
+    pub(crate) brands: &'a [u64],
+}
+
+/// How a static image asks for the row.
+struct StaticBirth {
+    static_request: Option<crate::codegen_abi::PublishedShape>,
+    static_constfn: bool,
 }
 
 /// Only a body-aware static birth/seed may admit a requested ConstFn id.
 /// The ordinary interner above keeps refusing it even if a caller passes a
 /// requested id. All other validation and by-facts interning is shared.
-#[allow(clippy::too_many_arguments)]
 #[cfg_attr(feature = "shape-mint-diag", track_caller)]
 fn shape_descriptor_intern_with_special_mode(
     keys: impl Into<ShapeKeys>,
-    logical_key_count: u32,
-    live_inline_slot_count: u32,
-    semantic_generation: u64,
-    object_kind: ShapeObjectKind,
-    hole_count: u32,
-    proto_id: u64,
-    summary: u8,
-    rep: u64,
-    infos: &[shapes_store::ConstFnSlotInfo],
-    brands: &[u64],
+    LayoutFacts {
+        logical_key_count,
+        live_inline_slot_count,
+        semantic_generation,
+        object_kind,
+        hole_count,
+        proto_id,
+    }: LayoutFacts,
+    LaneFacts {
+        summary,
+        rep,
+        infos,
+        brands,
+    }: LaneFacts<'_>,
     requested: Option<ShapeId>,
-    static_request: Option<crate::codegen_abi::PublishedShape>,
-    static_constfn: bool,
+    StaticBirth {
+        static_request,
+        static_constfn,
+    }: StaticBirth,
     integrity_flags: u16,
 ) -> Result<LayoutWord, ShapeDescriptorError> {
     let shape_keys: ShapeKeys = keys.into();
@@ -2334,16 +2406,20 @@ fn shape_descriptor_intern_with_special_mode(
     let facts = shapes_store::integrity_facts_key(
         shapes_store::facts_key_proto_with_special(
             shapes_store::list_identity(keys_node, keys_id),
-            logical_key_count,
-            live_inline_slot_count,
-            semantic_generation,
-            object_kind,
-            hole_count,
-            proto_id,
-            summary,
-            rep,
-            infos,
-            brands,
+            LayoutFacts {
+                logical_key_count,
+                live_inline_slot_count,
+                semantic_generation,
+                object_kind,
+                hole_count,
+                proto_id,
+            },
+            LaneFacts {
+                summary,
+                rep,
+                infos,
+                brands,
+            },
         ),
         integrity_flags,
     );
@@ -2378,16 +2454,20 @@ fn shape_descriptor_intern_with_special_mode(
                 && record.integrity_flags() == integrity_flags
                 && record.facts_match_proto_with_special(
                     keys_id,
-                    logical_key_count,
-                    live_inline_slot_count,
-                    semantic_generation,
-                    object_kind,
-                    hole_count,
-                    proto_id,
-                    summary,
-                    rep,
-                    infos,
-                    brands,
+                    LayoutFacts {
+                        logical_key_count,
+                        live_inline_slot_count,
+                        semantic_generation,
+                        object_kind,
+                        hole_count,
+                        proto_id,
+                    },
+                    LaneFacts {
+                        summary,
+                        rep,
+                        infos,
+                        brands,
+                    },
                 )
             {
                 #[cfg(any(test, feature = "shape-mint-diag"))]
@@ -2402,19 +2482,25 @@ fn shape_descriptor_intern_with_special_mode(
     }
     drop(inner);
     shape_descriptor_mint_fresh(
-        facts,
-        keys_id,
-        keys_node,
-        logical_key_count,
-        live_inline_slot_count,
-        semantic_generation,
-        object_kind,
-        hole_count,
-        proto_id,
-        summary,
-        rep,
-        infos,
-        brands,
+        MintKeys {
+            facts,
+            keys_id,
+            keys_node,
+        },
+        LayoutFacts {
+            logical_key_count,
+            live_inline_slot_count,
+            semantic_generation,
+            object_kind,
+            hole_count,
+            proto_id,
+        },
+        LaneFacts {
+            summary,
+            rep,
+            infos,
+            brands,
+        },
         requested,
         #[cfg(any(test, feature = "shape-mint-diag"))]
         (
@@ -2428,26 +2514,38 @@ fn shape_descriptor_intern_with_special_mode(
     )
 }
 
+/// The identity of a new row and its key list.
+struct MintKeys {
+    facts: u64,
+    keys_id: u64,
+    keys_node: u32,
+}
+
 /// The miss half of [`shape_descriptor_intern_with_special_mode`]: allocate
 /// the id, then publish the record and its accelerators. Out of line, so the
 /// hit path (hash, bucket probe, facts compare) stays small enough to keep its
 /// helpers inline: the identity table answers nearly every intern there.
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn shape_descriptor_mint_fresh(
-    facts: u64,
-    keys_id: u64,
-    keys_node: u32,
-    logical_key_count: u32,
-    live_inline_slot_count: u32,
-    semantic_generation: u64,
-    object_kind: ShapeObjectKind,
-    hole_count: u32,
-    proto_id: u64,
-    summary: u8,
-    rep: u64,
-    infos: &[shapes_store::ConstFnSlotInfo],
-    brands: &[u64],
+    MintKeys {
+        facts,
+        keys_id,
+        keys_node,
+    }: MintKeys,
+    LayoutFacts {
+        logical_key_count,
+        live_inline_slot_count,
+        semantic_generation,
+        object_kind,
+        hole_count,
+        proto_id,
+    }: LayoutFacts,
+    LaneFacts {
+        summary,
+        rep,
+        infos,
+        brands,
+    }: LaneFacts<'_>,
     requested: Option<ShapeId>,
     #[cfg(any(test, feature = "shape-mint-diag"))] census: (bool, u64, u64, &'static str, u32),
     integrity_flags: u16,
@@ -2523,9 +2621,11 @@ fn shape_descriptor_mint_fresh(
         }
         crate::object::shape_mint_census::note_mint(
             id,
-            keys_id,
-            census_list_hash,
-            census_layout_hash,
+            MintHashes {
+                keys: keys_id,
+                key_list_hash: census_list_hash,
+                layout_hash: census_layout_hash,
+            },
             &crate::object::shape_mint_census::MintFacts::of(&record.lift(std::ptr::null_mut())),
             &family_facts,
             census_file,
@@ -3169,14 +3269,6 @@ pub(crate) unsafe fn log_stamped_shape_keys(id: u32) {
     }
 }
 
-#[cold]
-#[inline(never)]
-unsafe fn log_stamped_shape_keys_marking(id: u32) {
-    if let Some(record) = shape_record_of_receiver(id) {
-        crate::gc::satb_pre_store(record.keys_slot());
-    }
-}
-
 /// A raw birth stamp that logs nothing because its record has no keys array:
 /// the site's own keyless predicate decided it, checked here in debug builds.
 #[inline(always)]
@@ -3185,6 +3277,16 @@ pub(crate) fn debug_assert_keyless_stamp(id: u32) {
         shape_record_of_receiver(id).is_none_or(|record| record.keys() == 0),
         "a raw stamp that does not log names a keyed record: {id:#x}"
     );
+}
+
+/// A cell no young collection reads names row `id` from its birth on: it was born old, or
+/// it is a prototype's birth word. The row's old carrier, and while a cycle marks its words
+/// go to the marker, for that cell is never scanned (`pheap::cmark`).
+pub(crate) unsafe fn note_carrier_born_old(id: LayoutWord) {
+    note_old_generation_carrier(shape_record_for_word(id));
+    if !crate::pheap::cmark::sabotaged2(crate::pheap::cmark::S2_OLDUNNOTED) {
+        log_stamped_shape_keys(id.0);
+    }
 }
 
 /// How a stamp publishes the layout word's shadow bit.
@@ -3249,7 +3351,7 @@ unsafe fn stamp_object_shape_id_with_carrier_note_impl(
         crate::object::proto_validity::note_marked_object_shape_stamped(obj as usize);
     }
     log_stamped_shape_keys(id.0);
-    if !crate::arena::pointer_in_nursery(obj as usize) {
+    if !crate::arena::cell_in_nursery(obj) {
         // The header store above made `obj` the carrier of `id`.
         let record = shape_record_of_receiver((id).0);
         note_old_generation_carrier(record);
@@ -3277,30 +3379,6 @@ pub(crate) fn clear_all_cache_carriers() {
         .for_each_handle(|_, record| {
             // SAFETY: live slab record, single-threaded agent.
             unsafe { (*record).set(RECORD_FLAG_CACHE_CARRIER, false) };
-        });
-}
-
-/// Recompute the old-carrier gate from the trace that just finished.
-///
-/// A FULL trace enumerates every live object, so the notes it accumulated are
-/// exactly the shapes old objects still carry; adopt them and clear both the
-/// old-carrier accumulator and the all-generation carried note. The latter is
-/// consumed by synchronous-full descriptor retirement immediately before this
-/// rotation. Budgeted full cycles clear it without retiring because their
-/// sliced trace is not a complete carrier census.
-pub(crate) fn rotate_old_carrier_epoch_after_full_trace() {
-    crate::state::state()
-        .shapes
-        .slab()
-        .for_each_handle(|_, record| {
-            // SAFETY: live slab record, single-threaded agent.
-            unsafe {
-                let seen = (*record).has(RECORD_FLAG_OLD_CARRIER_SEEN);
-                (*record).set(RECORD_FLAG_OLD_CARRIER, seen);
-                (*record).set(RECORD_FLAG_OLD_CARRIER_SEEN, false);
-                (*record).set(RECORD_FLAG_CARRIED_SEEN, false);
-                (*record).set(RECORD_FLAG_BIRTH_OWNER, false);
-            }
         });
 }
 
@@ -3393,12 +3471,14 @@ pub(crate) fn class_birth_shape_ensure(
     }
     shape_descriptor_ensure_with_rep(
         shape_keys,
-        key_count,
-        live.max(key_count),
-        0,
-        ShapeObjectKind::Ordinary,
-        0,
-        class_proto_id(class_id),
+        LayoutFacts {
+            logical_key_count: key_count,
+            live_inline_slot_count: live.max(key_count),
+            semantic_generation: 0,
+            object_kind: ShapeObjectKind::Ordinary,
+            hole_count: 0,
+            proto_id: class_proto_id(class_id),
+        },
         // A birth carries no brand: a class brands its instance after its
         // heritage's constructor returns (#11791).
         ReceiverFacts::NONE,
@@ -3410,7 +3490,6 @@ pub(crate) fn class_birth_shape_ensure(
 /// Body-aware final-shape mint. This mints facts only; callers must never
 /// stamp its result on an allocation with uninitialized closure slots.
 /// A seed and post-construction finalizer enter with identical facts.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn final_shape_ensure_constfn(
     keys: impl Into<ShapeKeys>,
     key_count: u32,
@@ -3435,19 +3514,25 @@ pub(crate) fn final_shape_ensure_constfn(
     let summary = unsafe { crate::object::key_attrs::keys_summary_checked(keys, key_count) };
     shape_descriptor_intern_with_special_mode(
         shape_keys,
-        key_count,
-        live.max(key_count),
-        0,
-        ShapeObjectKind::Ordinary,
-        0,
-        class_proto_id(class_id),
-        summary,
-        rep,
-        infos,
-        &[],
+        LayoutFacts {
+            logical_key_count: key_count,
+            live_inline_slot_count: live.max(key_count),
+            semantic_generation: 0,
+            object_kind: ShapeObjectKind::Ordinary,
+            hole_count: 0,
+            proto_id: class_proto_id(class_id),
+        },
+        LaneFacts {
+            summary,
+            rep,
+            infos,
+            brands: &[],
+        },
         requested,
-        None,
-        true,
+        StaticBirth {
+            static_request: None,
+            static_constfn: true,
+        },
         0,
     )
 }
@@ -3525,52 +3610,6 @@ pub extern "C" fn js_shape_ordinary_inline_slot_for_key(shape_id: u32, key_bits:
     -1
 }
 
-/// Step 4b loop regions: where objects of an ORDINARY, generation-0,
-/// tombstone-free shape (the caller checked all three) keep `key` — `(false,
-/// slot)`, the key's storage slot, in the inline block, or `(true, position)` in the spill buffer: a
-/// position at or past the live inline bound IS the key's index in the
-/// buffer. Answered the inline range front to back, then the spill range
-/// back to front (#10595: a
-/// shadowed field's most-derived position wins). The list is bounded by the
-/// shape's own key count, never its backing's length (#10969).
-/// Allocation-free; never calls user code.
-#[inline(never)]
-#[optimize(size)]
-fn region_key_location(keys: u64, count: u32, inline: u32, key_bits: u64) -> Option<(bool, usize)> {
-    let mut wanted_buf = [0u8; crate::value::SHORT_STRING_MAX_LEN];
-    let mut stored_buf = [0u8; crate::value::SHORT_STRING_MAX_LEN];
-    unsafe {
-        let wanted = crate::string::js_string_key_bytes(
-            crate::JSValue::from_bits(key_bits),
-            &mut wanted_buf,
-        )?;
-        let (slots, len) =
-            super::keys_array_dense_slots_resolved(keys as usize as *const ArrayHeader);
-        if slots.is_null() {
-            return None;
-        }
-        let hi = len.min(count as usize);
-        let lo = hi.min(inline as usize);
-        let mut matches = |i: usize| {
-            let stored = crate::JSValue::from_bits((*slots.add(i)).to_bits());
-            stored.bits() == key_bits
-                || crate::string::js_string_key_bytes(stored, &mut stored_buf) == Some(wanted)
-        };
-        // A key list with attributes keeps each key's storage slot apart from
-        // its position (a class family instance whose keys were stored out of
-        // declaration order lists them in insertion order over the family's
-        // slots): the word names the storage slot. A spill key is addressed
-        // by its position, so a list that moved one is not served.
-        let list = keys as usize as *const ArrayHeader;
-        if let Some(i) = (0..lo).find(|&i| matches(i)) {
-            let slot = super::key_attrs::key_storage_slot(list, i as u32) as usize;
-            return (slot < inline as usize).then_some((false, slot));
-        }
-        let i = (lo..hi).rev().find(|&i| matches(i))?;
-        (super::key_attrs::key_storage_slot(list, i as u32) as usize == i).then_some((true, i))
-    }
-}
-
 /// Keepalive anchor — `js_shape_ordinary_inline_slot_for_key` is a
 /// generated-code-only callee (the element-shape loop clone's shape-keyed
 /// preheader), so the auto-optimize whole-program build would otherwise
@@ -3579,364 +3618,6 @@ fn region_key_location(keys: u64, count: u32, inline: u32, key_bits: u64) -> Opt
 #[used(compiler)]
 static KEEP_JS_SHAPE_ORDINARY_INLINE_SLOT_FOR_KEY: extern "C" fn(u32, u64) -> i32 =
     js_shape_ordinary_inline_slot_for_key;
-
-/// The empty region guard word: its low 32 bits are `u32::MAX`, which is never
-/// a live ShapeId, so an unprimed region's shape compare can only miss.
-pub const REGION_GUARD_WORD_EMPTY: u64 = 0xFFFF_FFFF;
-/// Most distinct keys one region word can carry (6 bits each above the id).
-pub const REGION_GUARD_MAX_KEYS: u32 = 5;
-const REGION_GUARD_SLOT_BITS: u32 = 6;
-
-/// Step 4b loop regions: pack a LOOP region's word, which licenses bare
-/// STORES as well as bare reads, or return [`REGION_GUARD_WORD_EMPTY`].
-///
-/// The loop guard proves each key is an ordinary own slot of `shape_id`
-/// (ordinary kind, semantic generation 0, no tombstones). A store additionally
-/// needs every covered key to be a WRITABLE DATA
-/// property, which is the shape's attribute summary: zero means every key the
-/// shape names carries default attributes (data, writable, enumerable,
-/// configurable). A nonzero summary refuses the whole word; the loop then runs
-/// its generic body, which is today's code. Refusing is always correct.
-///
-/// The per-object store facts that are NOT shape facts yet (receiver kind,
-/// Array-subclass numeric proof: DESIGN §6.5a) are tested by the emitted
-/// guard itself, on the object, not here.
-///
-/// SPILL-located keys (the S5 facts): a key at or past the shape's live
-/// inline bound lives at index `position` of the object's spill buffer,
-/// and every carrier of the shape
-/// has that storage — the same claim
-/// the emitted `pic.spill.hit` rests on, published under the same conditions
-/// (object-owned spill storage, an index it can address). Such a word carries
-/// the ShapeId with `PACKED_SPILL_FLIP` flipped into it — the S5 convention —
-/// so the guard's plain compare admits only all-inline words and a second
-/// compare, on its miss side, selects the region's spill copy. A spill key is
-/// served to READS only: a key in `stored_mask` must be inline (a spill store
-/// owes the buffer's own GC bookkeeping, which the bare store does not do).
-///
-/// A key in `boxed_mask` is one a bare store may write a value the compiler
-/// did not prove a canonical double (charter step 5): the bare store runs no
-/// field-representation check, so its slot must be an `Any` lane of the
-/// shape. A proven canonical double is valid for `Any` and `F64` lanes.
-/// Any stored SPECIAL lane is refused: a ConstFn body change requires the
-/// checked slot funnel even when the new value is a canonical Number.
-/// A read-only numeric region may also use `OrdinaryUnmarked`: the missing
-/// birth mark withdraws store permission, not the own-data slot layout.
-/// Receivers with virtual read semantics remain refused by their prototype
-/// classification, and every covered key must be requested as an inline
-/// Number read. A Number read (R) on a lane that is not an identity F64 lane
-/// sets [`REGION_LOOP_WORD_VALUE_TEST`]: the guard then tests the value.
-/// A layout whose keys may hold the hole sets
-/// [`REGION_LOOP_WORD_PRESENCE_TEST`]: the guard then tests each key's slot.
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub extern "C" fn js_region_loop_pack(
-    shape_id: u32,
-    n: u32,
-    k0: u64,
-    k1: u64,
-    k2: u64,
-    k3: u64,
-    k4: u64,
-    stored_mask: u32,
-    boxed_mask: u32,
-) -> u64 {
-    let shape_id = LayoutWord(shape_id);
-    region_loop_pack(
-        shape_id,
-        n,
-        [k0, k1, k2, k3, k4],
-        stored_mask,
-        boxed_mask,
-        0,
-    )
-    .unwrap_or(REGION_GUARD_WORD_EMPTY)
-}
-
-/// Why [`js_region_loop_pack`] refused a shape — the route census's refusal
-/// histogram (DESIGN §9.4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RegionRefusal {
-    /// Not an ordinary-band ShapeId (dictionary / exotic), or a bad key count.
-    Band,
-    /// A key is an accessor, private, or not writable/enumerable/configurable
-    /// data (a key that may hold the hole is served with a presence test).
-    Summary,
-    /// Ineligible receiver/read kind, non-zero semantic generation, or tombstones.
-    Kind,
-    /// A key is not in the shape at all (inherited, or absent).
-    Absent,
-    /// A key the body STORES is spill-located.
-    SpillStored,
-    /// A spill-located key the S5 path could not serve (storage disabled,
-    /// index past `SPILL_MAX_FIELD_INDEX`, or past the word's 6-bit field).
-    SpillUnservable,
-    /// An inline slot past the word's 6-bit field (>= 32).
-    Range,
-    /// A key a bare store may write a non-double into is not an `Any` lane.
-    F64Stored,
-    /// A requested Number read is spill-located, on a SPECIAL lane, or on a
-    /// non-identity lane a bare store may write a non-Number into; or a bare
-    /// store targets a SPECIAL lane that requires the checked slot funnel.
-    Rep,
-}
-
-#[inline(never)]
-#[optimize(size)]
-fn region_loop_pack(
-    shape_id: LayoutWord,
-    n: u32,
-    keys: [u64; 5],
-    stored_mask: u32,
-    boxed_mask: u32,
-    r_mask: u32,
-) -> Result<u64, RegionRefusal> {
-    use RegionRefusal::*;
-    if !is_site_matchable_layout_word(shape_id.0) || n == 0 || n > REGION_GUARD_MAX_KEYS {
-        return Err(Band);
-    }
-    let record = shape_record_for_word(shape_id).ok_or(Band)?;
-    // A layout whose keys may hold the hole (every class family's, for life)
-    // is served: the shape says "may have holes", the object proves "has this
-    // key" (object model §3.2, `key_view`). The word then carries
-    // `REGION_LOOP_WORD_PRESENCE_TEST` and the emitted guard tests each key's
-    // slot on the object. Every other summary bit still refuses.
-    let holes = match record.summary() {
-        0 => false,
-        crate::object::key_attrs::SUMMARY_HOLES => true,
-        _ => return Err(Summary),
-    };
-    // Borrow the same record throughout priming; no descriptor clone or
-    // second slab probe, and no allocation/callback in this operation.
-    let descriptor = unsafe { &*record.0.as_ptr() };
-    let unmarked_numeric_read = descriptor.kind_is(ShapeObjectKind::OrdinaryUnmarked)
-        && stored_mask == 0
-        && boxed_mask == 0
-        && r_mask == (1 << n) - 1;
-    if (!descriptor.kind_is(ShapeObjectKind::Ordinary) && !unmarked_numeric_read)
-        || descriptor.proto_id == PROTO_ID_PER_OBJECT
-        || descriptor.semantic_generation != 0
-        || descriptor.hole_count != 0
-    {
-        return Err(Kind);
-    }
-    // (spilled, inline slot or spill index) per key.
-    let mut at = [(false, 0usize); REGION_GUARD_MAX_KEYS as usize];
-    let mut any_spill = false;
-    for (i, &key) in keys.iter().enumerate().take(n as usize) {
-        let (spilled, position) = region_key_location(
-            descriptor.keys,
-            descriptor.logical_key_count,
-            descriptor.live_inline_slot_count,
-            key,
-        )
-        .ok_or(Absent)?;
-        if spilled {
-            if stored_mask & (1 << i) != 0 {
-                return Err(SpillStored);
-            }
-            // The guard's presence test reads inline slots only.
-            if holes {
-                return Err(SpillUnservable);
-            }
-            if position >= super::SPILL_MAX_FIELD_INDEX {
-                return Err(SpillUnservable);
-            }
-            any_spill = true;
-        }
-        at[i] = (spilled, position);
-    }
-    // Every field is `slot` (< 32) or `32 + spill index` (< 63), in BOTH
-    // kinds of word: a region with two receivers may run its spill copy for
-    // one receiver's spill word while the other's word is all-inline, and
-    // that copy reads each field the same way.
-    let id = if any_spill {
-        shape_id.0 ^ crate::object::field_get_set::PACKED_SPILL_FLIP
-    } else {
-        shape_id.0
-    };
-    let mut word = u64::from(id);
-    // An R key's value test rejects the hole too, so on a holey layout every
-    // R key is value-tested, whatever its lane.
-    let mut value_test = holes && r_mask & ((1u32 << n) - 1) != 0;
-    for (i, &(spilled, n_at)) in at.iter().enumerate().take(n as usize) {
-        // A canonical Number cannot preserve a ConstFn body identity. Every
-        // SPECIAL write must use the checked slot funnel before storing;
-        // numeric writes to other lanes and read-only SPECIAL keys are safe.
-        if !spilled
-            && stored_mask & (1 << i) != 0
-            && descriptor.lane(n_at as u32) == super::field_rep::REP_SPECIAL
-        {
-            return Err(Rep);
-        }
-        if r_mask & (1 << i) != 0 {
-            // R wants the slot's raw bits to be a canonical Number. An inline
-            // identity F64 lane guarantees it for every carrier. Any other
-            // inline lane that is not SPECIAL (Any, or a deprecated F64) can
-            // hold it per OBJECT: the word then carries
-            // `REGION_LOOP_WORD_VALUE_TEST` and the emitted guard tests each
-            // R slot's value on the object before F runs (and again on every
-            // re-check). Inside F nothing writes such a slot except a bare
-            // store, so a key a bare store may write a non-Number into
-            // (`boxed_mask`) cannot be R.
-            if spilled || n_at >= super::field_rep::REP_SLOTS as usize {
-                return Err(Rep);
-            }
-            match super::field_rep::slot_rep(descriptor.rep, n_at as u32) {
-                super::field_rep::REP_F64 => {}
-                super::field_rep::REP_SPECIAL => return Err(Rep),
-                _ if boxed_mask & (1 << i) != 0 => return Err(Rep),
-                _ => value_test = true,
-            }
-        }
-        if !spilled
-            && boxed_mask & (1 << i) != 0
-            && descriptor.lane(n_at as u32) != super::field_rep::REP_ANY
-        {
-            return Err(F64Stored);
-        }
-        let field = match spilled {
-            false if n_at < 32 => n_at,
-            true if n_at < 31 => 32 + n_at,
-            false => return Err(Range),
-            true => return Err(SpillUnservable),
-        };
-        word |= (field as u64) << (32 + REGION_GUARD_SLOT_BITS * i as u32);
-    }
-    if value_test {
-        word |= REGION_LOOP_WORD_VALUE_TEST;
-    }
-    if holes {
-        word |= REGION_LOOP_WORD_PRESENCE_TEST;
-    }
-    Ok(word)
-}
-
-/// The word a loop region's site holds once its last bounded prime attempt
-/// was refused: all ones. Its id half is `REGION_GUARD_WORD_EMPTY`'s, which no
-/// object carries, so it can never match; the emitted guard tests for it
-/// FIRST and skips the receiver test (DESIGN §4.3).
-pub const REGION_LOOP_WORD_RETIRED: u64 = u64::MAX;
-
-/// Bit 63 of a published loop-region word: some key the region reads as a
-/// Number (R) sits on a lane that does not guarantee one for every carrier
-/// (an `Any` or deprecated lane), so the emitted guard must test each R
-/// slot's value on the object itself before F runs. Field indices occupy
-/// bits 32..62 at most (five 6-bit fields), so the bit is free; the word's
-/// id half is a ShapeId, so a word carrying it is never
-/// [`REGION_LOOP_WORD_RETIRED`].
-pub const REGION_LOOP_WORD_VALUE_TEST: u64 = 1 << 63;
-
-/// Bit 62 of a published loop-region word: the shape's keys may hold the
-/// hole (`SUMMARY_HOLES`, every class family's layout), so the emitted guard
-/// tests, on the object, that each key it does not value-test holds no
-/// `TAG_HOLE` before F runs (an R key's value test already rejects it).
-/// Field indices end at bit 61, so the bit is free.
-///
-/// The guard proves presence once, and inside F no JS runs. A present key of
-/// a holey layout becomes absent only through a delete, which moves the
-/// object to its overflow and so changes its word (`overflow::delete` sets
-/// the shadow bit). A re-check after JS does not re-test presence: a word
-/// with this bit fails the re-check (as a value-tested learned word does),
-/// so F is entered only through the full guard.
-pub const REGION_LOOP_WORD_PRESENCE_TEST: u64 = 1 << 62;
-
-crate::cteval!(pure);
-/// Compute a loop region's word ([`js_region_loop_pack`]) and publish it; the
-/// loop-region publisher, with a single atomic word for the id and slots.
-/// `last` is non-zero on the site's final bounded attempt: a refusal then
-/// publishes [`REGION_LOOP_WORD_RETIRED`].
-///
-/// # Safety
-///
-/// `word` must be null or point to a live, 8-byte-aligned `AtomicU64`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_region_loop_prime(
-    word: *const core::sync::atomic::AtomicU64,
-    shape_id: u32,
-    n: u32,
-    k0: u64,
-    k1: u64,
-    k2: u64,
-    k3: u64,
-    k4: u64,
-    last: u32,
-    stored_mask: u32,
-    boxed_mask: u32,
-    r_mask: u32,
-) -> u64 {
-    let shape_id = LayoutWord(shape_id);
-
-    let verdict = region_loop_pack(
-        shape_id,
-        n,
-        [k0, k1, k2, k3, k4],
-        stored_mask,
-        boxed_mask,
-        r_mask,
-    );
-    region_loop_prime_census(verdict);
-    let packed = verdict.unwrap_or(REGION_GUARD_WORD_EMPTY);
-    if word.is_null() {
-        return REGION_GUARD_WORD_EMPTY;
-    }
-    if packed == REGION_GUARD_WORD_EMPTY {
-        if last != 0 {
-            (*word).store(
-                REGION_LOOP_WORD_RETIRED,
-                core::sync::atomic::Ordering::Relaxed,
-            );
-            crate::hot_diag::recv_route_note_runtime(crate::hot_diag::RT_ROUTE_RLOOP_RETIRE);
-        }
-        return REGION_GUARD_WORD_EMPTY;
-    }
-    (*word).store(packed, core::sync::atomic::Ordering::Relaxed);
-    packed
-}
-
-/// The route census's verdict on one loop-region prime (a relaxed load and a
-/// not-taken branch outside a census build): accepted, or WHY it was refused
-/// ([`RegionRefusal`]).
-fn region_loop_prime_census(verdict: Result<u64, RegionRefusal>) {
-    use crate::hot_diag::{
-        recv_route_note_runtime, RT_ROUTE_RLOOP_PRIME_OK, RT_ROUTE_RLOOP_REFUSE_ABSENT,
-        RT_ROUTE_RLOOP_REFUSE_BAND, RT_ROUTE_RLOOP_REFUSE_F64_STORED, RT_ROUTE_RLOOP_REFUSE_KIND,
-        RT_ROUTE_RLOOP_REFUSE_RANGE, RT_ROUTE_RLOOP_REFUSE_REP, RT_ROUTE_RLOOP_REFUSE_SPILL_STORED,
-        RT_ROUTE_RLOOP_REFUSE_SPILL_UNSERVABLE, RT_ROUTE_RLOOP_REFUSE_SUMMARY,
-    };
-    let route = match verdict {
-        Ok(_) => RT_ROUTE_RLOOP_PRIME_OK,
-        Err(RegionRefusal::Band) => RT_ROUTE_RLOOP_REFUSE_BAND,
-        Err(RegionRefusal::Summary) => RT_ROUTE_RLOOP_REFUSE_SUMMARY,
-        Err(RegionRefusal::Kind) => RT_ROUTE_RLOOP_REFUSE_KIND,
-        Err(RegionRefusal::Absent) => RT_ROUTE_RLOOP_REFUSE_ABSENT,
-        Err(RegionRefusal::SpillStored) => RT_ROUTE_RLOOP_REFUSE_SPILL_STORED,
-        Err(RegionRefusal::SpillUnservable) => RT_ROUTE_RLOOP_REFUSE_SPILL_UNSERVABLE,
-        Err(RegionRefusal::Range) => RT_ROUTE_RLOOP_REFUSE_RANGE,
-        Err(RegionRefusal::F64Stored) => RT_ROUTE_RLOOP_REFUSE_F64_STORED,
-        Err(RegionRefusal::Rep) => RT_ROUTE_RLOOP_REFUSE_REP,
-    };
-    recv_route_note_runtime(route);
-}
-
-/// Keepalive anchor — `js_region_loop_prime` is called only from generated
-/// code (a loop region's entry miss).
-#[cfg(feature = "keepalive-anchors")]
-#[used(compiler)]
-static KEEP_JS_REGION_LOOP_PRIME: unsafe extern "C" fn(
-    *const core::sync::atomic::AtomicU64,
-    u32,
-    u32,
-    u64,
-    u64,
-    u64,
-    u64,
-    u64,
-    u32,
-    u32,
-    u32,
-    u32,
-) -> u64 = js_region_loop_prime;
 
 // ---------------------------------------------------------------------------
 // #8067 — THE SHAPE WORD IS UNIFORM AND AUTHORITATIVE.
@@ -4101,6 +3782,13 @@ unsafe fn install_cached_object_shape_version_impl(
     {
         return false;
     }
+    // The target was made on another object of the predecessor. When it does
+    // not fit this one, the caller derives the layout from this object.
+    if !shape_live_inline_slot_count_for_word(target_shape_id)
+        .is_some_and(|live| live <= crate::object::object_inline_capacity(obj))
+    {
+        return false;
+    }
 
     // Debug/test builds verify the cache-to-table invariant before trusting
     // the constant-time release publication. This lookup_ways is compiled out of
@@ -4242,14 +3930,16 @@ pub(crate) unsafe fn stamp_object_shape(
     };
     let id = publish_shape_result(shape_descriptor_ensure_with_rep(
         shape_keys,
-        key_count,
-        lineage.live_inline_slot_count,
-        lineage.semantic_generation,
-        kind,
-        // Same-array restamp: physical holes persist, so must the count
-        // (see the lineage publish below for the churn-growth rationale).
-        lineage.hole_count,
-        lineage.proto_id,
+        LayoutFacts {
+            logical_key_count: key_count,
+            live_inline_slot_count: lineage.live_inline_slot_count,
+            semantic_generation: lineage.semantic_generation,
+            object_kind: kind,
+            // Same-array restamp: physical holes persist, so must the count
+            // (see the lineage publish below for the churn-growth rationale).
+            hole_count: lineage.hole_count,
+            proto_id: lineage.proto_id,
+        },
         receiver_facts_of_current(obj, &lineage),
         rep,
         None,
@@ -4331,12 +4021,14 @@ pub(crate) unsafe fn birth_stamp_object_shape(
         // (the `publish_object_live_slot_count` discipline).
         let id = publish_shape_result(shape_descriptor_ensure_with_rep(
             keys,
-            key_count,
-            live_inline_slot_count,
-            current.semantic_generation,
-            current.object_kind,
-            current.hole_count,
-            current.proto_id,
+            LayoutFacts {
+                logical_key_count: key_count,
+                live_inline_slot_count,
+                semantic_generation: current.semantic_generation,
+                object_kind: current.object_kind,
+                hole_count: current.hole_count,
+                proto_id: current.proto_id,
+            },
             receiver_facts(obj),
             rep,
             None,
@@ -4401,8 +4093,8 @@ pub(crate) unsafe fn try_birth_stamp_preinstalled_shape(
     super::layout_desc::debug_assert_word_admits(obj, (*obj).parent_class_id, runtime_shape_id);
     (*obj).parent_class_id =
         super::layout_desc::carry_shadow((*obj).parent_class_id, runtime_shape_id).0;
-    if !crate::arena::pointer_in_nursery(obj as usize) {
-        note_old_generation_carrier(descriptor.record_ref());
+    if !crate::arena::cell_in_nursery(obj) {
+        note_carrier_born_old(runtime_shape_id);
     }
     debug_assert_object_shape_parity(obj);
     store_kind::check_store_facts(obj);
@@ -4470,11 +4162,11 @@ pub(crate) unsafe fn publish_object_live_slot_count_rep(
         return LayoutWord(0);
     }
     let predecessor = object_shape_descriptor(obj);
-    if let Some(current) = predecessor {
-        if current.live_inline_slot_count == live_inline_slot_count {
-            debug_assert_object_shape_parity(obj);
-            return LayoutWord(object_shape_stamp(obj).0);
-        }
+    if let Some(current) = predecessor
+        && current.live_inline_slot_count == live_inline_slot_count
+    {
+        debug_assert_object_shape_parity(obj);
+        return LayoutWord(object_shape_stamp(obj).0);
     }
     match predecessor {
         // Charter step 5: a bound change moves no slot, so the predecessor's
@@ -4693,12 +4385,14 @@ pub(crate) unsafe fn publish_object_shape_from_rep_born(
     };
     let id = publish_shape_result(shape_descriptor_ensure_with_rep(
         keys_view,
-        key_count,
-        live_inline_slot_count,
-        semantic_generation,
-        object_kind,
-        hole_count,
-        proto_id,
+        LayoutFacts {
+            logical_key_count: key_count,
+            live_inline_slot_count,
+            semantic_generation,
+            object_kind,
+            hole_count,
+            proto_id,
+        },
         // The brands are the lineage's, which is the receiver's shape even
         // while a caller holds the stamp cleared (#11791).
         match lineage {
@@ -4751,6 +4445,8 @@ fn retire_owned_shape_siblings(keys: u64, keep: LayoutWord) {
             id != keep
                 && table.slab().get_handle(id).is_some_and(|record| {
                     !record.has(RECORD_FLAG_CACHE_CARRIER | RECORD_FLAG_EXTERNAL_CARRIER)
+                        // The list is a function's bag's: the function still names this row.
+                        && !record.object_kind().is_function_layout()
                 })
         })
         .collect();
@@ -4799,12 +4495,14 @@ pub(crate) unsafe fn transition_object_shape_accessor_replaced(
     let generation = mutation_generation(x);
     let id = publish_shape_result(shape_descriptor_ensure_with_holes(
         current.keys_view(),
-        current.logical_key_count,
-        current.live_inline_slot_count,
-        generation,
-        store_kind::mint_kind(current.object_kind, obj),
-        current.hole_count,
-        current.proto_id,
+        LayoutFacts {
+            logical_key_count: current.logical_key_count,
+            live_inline_slot_count: current.live_inline_slot_count,
+            semantic_generation: generation,
+            object_kind: store_kind::mint_kind(current.object_kind, obj),
+            hole_count: current.hole_count,
+            proto_id: current.proto_id,
+        },
         receiver_facts_of_current(obj, &current),
         None,
     ));
@@ -4935,10 +4633,7 @@ pub(crate) unsafe fn learn_object_constfn_lanes(
     let mut added = false;
     for slot in 0..lanes {
         let bits = read(slot);
-        let existing = current
-            .constfn_infos()
-            .iter()
-            .find(|i| u32::from(i.slot) == slot);
+        let existing = current.constfn_infos().iter().find(|i| i.slot == slot);
         let info = super::field_rep_store::constfn_store_info(bits);
         match (existing, info) {
             (Some(e), Some(info)) if e.info == info => infos.push(*e),
@@ -4981,16 +4676,20 @@ pub(crate) unsafe fn learn_object_constfn_lanes(
     let brands = current.brands().to_vec();
     let Ok(id) = shape_descriptor_intern_with_special(
         keys,
-        current.logical_key_count,
-        current.live_inline_slot_count,
-        current.semantic_generation,
-        store_kind::mint_kind(current.object_kind, obj),
-        0,
-        current.proto_id,
-        summary,
-        rep,
-        &infos,
-        &brands,
+        LayoutFacts {
+            logical_key_count: current.logical_key_count,
+            live_inline_slot_count: current.live_inline_slot_count,
+            semantic_generation: current.semantic_generation,
+            object_kind: store_kind::mint_kind(current.object_kind, obj),
+            hole_count: 0,
+            proto_id: current.proto_id,
+        },
+        LaneFacts {
+            summary,
+            rep,
+            infos: &infos,
+            brands: &brands,
+        },
         None,
         current.integrity_flags,
     ) else {
@@ -5061,16 +4760,20 @@ pub(crate) unsafe fn transition_object_shape_semantics_keeping_constfn(
         };
     let Ok(id) = shape_descriptor_intern_with_special(
         current.keys_view(),
-        current.logical_key_count,
-        current.live_inline_slot_count,
-        generation,
-        store_kind::mint_kind(current.object_kind, obj),
-        0,
-        current.proto_id,
-        summary,
-        rep,
-        &infos,
-        receiver.brands.as_slice(),
+        LayoutFacts {
+            logical_key_count: current.logical_key_count,
+            live_inline_slot_count: current.live_inline_slot_count,
+            semantic_generation: generation,
+            object_kind: store_kind::mint_kind(current.object_kind, obj),
+            hole_count: 0,
+            proto_id: current.proto_id,
+        },
+        LaneFacts {
+            summary,
+            rep,
+            infos: &infos,
+            brands: receiver.brands.as_slice(),
+        },
         None,
         current.integrity_flags,
     ) else {
@@ -5157,12 +4860,14 @@ pub(crate) unsafe fn transition_object_shape_prototype_with_holder(
     // prototype keeps its class's numeric lanes.
     let id = publish_shape_result(shape_descriptor_ensure_with_rep(
         current.keys_view(),
-        current.logical_key_count,
-        current.live_inline_slot_count,
-        generation,
-        store_kind::mint_kind(current.object_kind, obj),
-        current.hole_count,
-        proto_id,
+        LayoutFacts {
+            logical_key_count: current.logical_key_count,
+            live_inline_slot_count: current.live_inline_slot_count,
+            semantic_generation: generation,
+            object_kind: store_kind::mint_kind(current.object_kind, obj),
+            hole_count: current.hole_count,
+            proto_id,
+        },
         receiver,
         super::field_rep::normalized_without_special(current.rep),
         None,
@@ -5345,9 +5050,9 @@ pub(crate) fn fresh_unique_proto_id() -> u64 {
 /// synthetic id (`Object.create`, an ES5 constructor), whose prototype is an
 /// ordinary object.
 fn vtable_class(class_id: u32) -> u32 {
-    if class_id == 0
-        || class_id >= crate::object::class_registry::prototype_objects::SYNTHETIC_CLASS_ID_BASE
-    {
+    // From `SHAPE_ID_BASE` up a word 0 is a holder id (a class's prototype
+    // object, an instance of no class) or a synthetic or native id.
+    if class_id == 0 || class_id >= SHAPE_ID_BASE {
         return 0;
     }
     // The descriptor's compiler-owned role precedes the first shape birth.
@@ -5709,7 +5414,7 @@ pub(crate) unsafe fn object_proto_id_for(
         // prototype (runtime wiring of a native-base subclass instance) has
         // exactly the prototype its class implies: the class identity, so it
         // shares its class's shapes and its class surface stays exact. A
-        // declaration prototype is an object of its own class
+        // declaration prototype carries its class's holder id
         // (`class_decl_prototype_value`), so only such a prototype can be
         // it: the registry is asked only then.
         if class != 0 && bits_name_object_of_class(recorded, class) {
@@ -5754,7 +5459,9 @@ pub(crate) unsafe fn object_proto_id_for(
     PROTO_ID_DEFAULT
 }
 
-/// Do `bits` name a live ordinary object whose class id is `class`?
+/// Do `bits` name a live ordinary object that carries class `class`'s holder
+/// id: the word its prototype object is born with
+/// (`class_registry::holder_id`)?
 ///
 /// # Safety
 /// `bits` are a recorded [[Prototype]] word.
@@ -5768,7 +5475,8 @@ unsafe fn bits_name_object_of_class(bits: u64, class: u32) -> bool {
     matches!(
         crate::value::addr_class::try_read_gc_header(addr),
         Some(header) if crate::gc_type_is_object!(header.obj_type)
-            && (*(addr as *const crate::object::ObjectHeader)).class_id == class
+            && (*(addr as *const crate::object::ObjectHeader)).class_id
+                == crate::object::class_registry::holder_id(class)
     )
 }
 
@@ -5879,12 +5587,14 @@ pub(crate) unsafe fn transition_object_shape_add_brand(
     let (id, obj) = handle.across_mut::<crate::object::ObjectHeader, _>(|| {
         publish_shape_result(shape_descriptor_ensure_with_rep(
             current.keys_view(),
-            current.logical_key_count,
-            current.live_inline_slot_count,
-            current.semantic_generation,
-            kind,
-            current.hole_count,
-            current.proto_id,
+            LayoutFacts {
+                logical_key_count: current.logical_key_count,
+                live_inline_slot_count: current.live_inline_slot_count,
+                semantic_generation: current.semantic_generation,
+                object_kind: kind,
+                hole_count: current.hole_count,
+                proto_id: current.proto_id,
+            },
             receiver,
             // The keys and slots are unchanged, so the representation carries.
             super::field_rep::normalized_without_special(current.rep),
@@ -6131,7 +5841,10 @@ unsafe fn index_range(shape: &mut ShapeIndex, keys: *const ArrayHeader, key_coun
 /// `build` gates first-time index construction (callers keep their
 /// historical thresholds: write path ≥ `KEYS_INDEX_THRESHOLD`, read path
 /// ≥ `WIDE_KEY_INDEX_MIN_KEYS`) — but an entry that already exists is
-/// consulted regardless, so a read may reuse the index a write built.
+/// consulted regardless, so a read may reuse the index a write built. It is
+/// asked for OWNED lists only: a delete drops an owned list's index, while a
+/// canonical list's prefix never changes, so its index is built on the first
+/// lookup and stays complete.
 /// A key-index consultation's answer, distinguishing "this COMPLETE index
 /// proves the key absent" from "the index cannot answer".
 pub(crate) enum KeysIndexVerdict {
@@ -6176,16 +5889,8 @@ pub(crate) unsafe fn shape_slot_lookup_verdict(
     let node = shape_keys.node_for(key_count);
     if node != NO_NODE {
         let verdict =
-            crate::object::canonical_keys::with_backing_shapes(keys, key_count, node, |list| {
-                let shape = match &mut list.index {
-                    Some(shape) => shape,
-                    None if !build => return KeysIndexVerdict::Unindexed,
-                    index @ None => index.insert(Box::new(ShapeIndex {
-                        indexed_len: 0,
-                        slots: SlotIndex::new(),
-                    })),
-                };
-                consult_shape_index(shape, keys, key_bytes, key_hash, key_count)
+            crate::object::canonical_keys::with_backing_index(keys, key_count, node, |index| {
+                consult_shape_index(index, keys, key_bytes, key_hash, key_count)
             });
         if let Some(verdict) = verdict {
             return verdict;
@@ -6218,10 +5923,10 @@ pub(crate) unsafe fn shape_slot_lookup_verdict(
                 return KeysIndexVerdict::Unindexed;
             }
             inner.note_young_keys(keys_id as u64);
-            inner.owned_indices.entry(keys_id).or_insert(ShapeIndex {
-                indexed_len: 0,
-                slots: SlotIndex::new(),
-            })
+            inner
+                .owned_indices
+                .entry(keys_id)
+                .or_insert_with(ShapeIndex::new)
         }
     };
     consult_shape_index(shape, keys, key_bytes, key_hash, key_count)
@@ -6270,10 +5975,10 @@ unsafe fn consult_shape_index(
             continue;
         }
         let v = crate::JSValue::from_bits((*slots.add(i as usize)).to_bits());
-        if let Some(stored) = crate::string::js_string_key_bytes(v, &mut sso) {
-            if stored == key_bytes {
-                found = Some(found.map_or(i, |prev| prev.max(i)));
-            }
+        if let Some(stored) = crate::string::js_string_key_bytes(v, &mut sso)
+            && stored == key_bytes
+        {
+            found = Some(found.map_or(i, |prev| prev.max(i)));
         }
     }
     if let Some(i) = found {
@@ -6427,6 +6132,25 @@ pub(crate) fn prune_uncarried_shape_descriptors_after_full_trace() {
     for id in stale {
         remove_descriptor_and_reverse_indices(&mut inner, id);
     }
+    table.slab().for_each_handle(|_, record| {
+        // SAFETY: as above; the removals are done.
+        unsafe { &mut *record }.drop_dead_spread_edges();
+    });
+}
+
+/// The spread edges that start from an object the literal already is, as
+/// predecessors and targets for [`arm_targets_of_live_predecessors`].
+pub(crate) fn prefixed_spread_steps() -> Vec<(LayoutWord, LayoutWord)> {
+    let mut steps = Vec::new();
+    crate::state::state()
+        .shapes
+        .slab()
+        .for_each_handle(|_, record| {
+            // SAFETY: a live slab record, read under agent ownership.
+            let record = unsafe { &*record };
+            steps.extend(record.spread_steps().filter(|(prefix, _)| prefix.0 != 0));
+        });
+    steps
 }
 
 /// The shape records whose identity names its prototype through a word
@@ -6638,11 +6362,10 @@ fn scan_shape_table_keys_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
     let mut inner = table.inner.borrow_mut();
     let carrier_notes = SHAPE_CARRIER_YOUNG_KEYS.with(|log| log.borrow_mut().take_sorted());
     inner.young_keys.extend(carrier_notes);
-    let rewrite_phase = visitor.is_metadata_rewrite_phase();
     // #9754: a minor-scoped pass visits only the young-logged keys addresses;
     // the full walk below retains and updates the writer-maintained log.
     if visitor.young_scope() {
-        scan_shape_table_young(visitor, table, &mut inner, rewrite_phase);
+        scan_shape_table_young(visitor, table, &mut inner);
         return;
     }
     // Writers already name every minor candidate. Keep that log through a
@@ -6660,7 +6383,6 @@ fn scan_shape_table_keys_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
     }
     let table_len = (inner.owned_families.len() + inner.owned_indices.len()) as u64;
     let mut moved_families: Vec<(u64, u64)> = Vec::new();
-    let mut dead_descriptor_ids: Vec<(LayoutWord, u64)> = Vec::new();
     // The shared slab view is scoped to the probe loop: retirement below
     // takes the slab mutably, and nothing after the loop may still hold it.
     let slab = table.slab();
@@ -6695,7 +6417,7 @@ fn scan_shape_table_keys_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
             continue;
         };
         let mut addr = indexed as usize;
-        // The census gate (`scripts/shape_descriptor_census.py`) pins this
+        // The census gate (`scripts/check/shape_descriptor_census.py`) pins this
         // exact two-armed expression so that a sabotage which widens the gate
         // or swaps the arms is red, and its own self-test sabotages this very
         // literal.
@@ -6704,13 +6426,6 @@ fn scan_shape_table_keys_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
         } else {
             visitor.visit_metadata_usize_slot(&mut addr)
         };
-        // Validate the POST-visit address. A stale shape key can follow the
-        // forwarding record of the non-array tenant that recycled its address;
-        // checking only an unmoved old address misses that case.
-        if rewrite_phase && shape_keys_address_is_recycled(addr) {
-            dead_descriptor_ids.extend(ids.as_slice().iter().map(|&id| (id, indexed)));
-            continue;
-        }
         if moved {
             for &id in ids.as_slice() {
                 if let Some(record) = slab.handle_record_ptr(id) {
@@ -6725,48 +6440,11 @@ fn scan_shape_table_keys_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
             moved_families.push((indexed, addr as u64));
         }
     }
-    for (id, indexed) in dead_descriptor_ids {
-        remove_descriptor_indexed_under(&mut inner, id, indexed);
-    }
     scan_list_families_full(visitor, table);
     for (old, new) in moved_families {
         move_shape_family(table, &mut inner, old, new);
         if new != 0 {
             relogged.push(new);
-        }
-    }
-
-    if rewrite_phase && !inner.owned_indices.is_empty() {
-        let moved: Vec<(usize, usize)> = inner
-            .owned_indices
-            .keys()
-            .filter_map(|&keys_id| {
-                let mut addr = keys_id;
-                visitor.visit_metadata_usize_slot(&mut addr);
-                (addr != keys_id).then_some((keys_id, addr))
-            })
-            .collect();
-        for (old, new) in moved {
-            if let Some(shape) = inner.owned_indices.remove(&old) {
-                inner.owned_indices.insert(new, shape);
-                relogged.push(new as u64);
-            }
-        }
-        // Drop indices entries whose keys-array address was recycled: the
-        // forwarding record at the old address points to a DIFFERENT object
-        // (not a keys array), so `visit_metadata_usize_slot` either rekeyed
-        // it to the wrong address (caught above by the type mismatch on the
-        // new address) or returned false because the forwarding walk could
-        // not classify the address. Either way the keys array is dead; remove
-        // the stale entry so property lookups don't resolve the wrong shape.
-        let recycled: Vec<usize> = inner
-            .owned_indices
-            .keys()
-            .filter(|&&keys_id| shape_keys_address_is_recycled(keys_id))
-            .copied()
-            .collect();
-        for old in recycled {
-            inner.owned_indices.remove(&old);
         }
     }
 
@@ -6892,7 +6570,7 @@ fn shape_keys_entry_is_minor_relevant(
         return false;
     }
     let addr = keys as usize;
-    match crate::arena::classify_heap_space(addr) {
+    match crate::gc::young_log::minor_space(addr) {
         crate::arena::HeapSpace::NurseryEden
         | crate::arena::HeapSpace::Survivor0
         | crate::arena::HeapSpace::Survivor1
@@ -6903,7 +6581,7 @@ fn shape_keys_entry_is_minor_relevant(
         // `relog_or_retire_shape_keys` retires its entries. Dropping it while
         // it is still collectible would leave its entries for good once the
         // sweep frees it (#12098).
-        crate::arena::HeapSpace::Unknown => {
+        crate::arena::HeapSpace::Unknown | crate::arena::HeapSpace::Paged => {
             return crate::gc::young_log::addr_is_minor_collectible(addr);
         }
         crate::arena::HeapSpace::Longlived => {}
@@ -6944,7 +6622,6 @@ fn scan_shape_table_young(
     visitor: &mut crate::gc::RuntimeRootVisitor<'_>,
     table: &ShapeTable,
     inner: &mut ShapeTableInner,
-    rewrite_phase: bool,
 ) {
     let table_len = (inner.owned_families.len() + inner.owned_indices.len()) as u64;
     #[cfg(any(debug_assertions, test))]
@@ -6968,7 +6645,7 @@ fn scan_shape_table_young(
                 continue;
             }
             visited += 1;
-            let post = scan_shape_keys_address(visitor, table, inner, rewrite_phase, keys);
+            let post = scan_shape_keys_address(visitor, table, inner, keys);
             relog_or_retire_shape_keys(table, inner, &mut kept, post);
             // The family moves in the MARK pass (a carrier's `visit_usize_slot`
             // copies the keys array) while the slot index is re-keyed only in
@@ -7001,7 +6678,6 @@ fn scan_shape_keys_address(
     visitor: &mut crate::gc::RuntimeRootVisitor<'_>,
     table: &ShapeTable,
     inner: &mut ShapeTableInner,
-    rewrite_phase: bool,
     indexed: u64,
 ) -> u64 {
     if shape_keys_address_left_heap(indexed) {
@@ -7037,39 +6713,20 @@ fn scan_shape_keys_address(
                 } else {
                     visitor.visit_metadata_usize_slot(&mut addr)
                 };
-                if rewrite_phase && shape_keys_address_is_recycled(addr) {
-                    for id in ids {
-                        remove_descriptor_indexed_under(inner, id, indexed);
-                    }
-                } else {
-                    if moved {
-                        for &id in &ids {
-                            if let Some(record) = slab.handle_record_ptr(id) {
-                                // SAFETY: live slab record, single-threaded agent;
-                                // the store is idempotent (see the full walk).
-                                unsafe { (*record).keys = addr as u64 };
-                            }
+                if moved {
+                    for &id in &ids {
+                        if let Some(record) = slab.handle_record_ptr(id) {
+                            // SAFETY: live slab record, single-threaded agent;
+                            // the store is idempotent (see the full walk).
+                            unsafe { (*record).keys = addr as u64 };
                         }
                     }
-                    if addr as u64 != indexed {
-                        move_shape_family(table, inner, indexed, addr as u64);
-                        post = addr as u64;
-                    }
+                }
+                if addr as u64 != indexed {
+                    move_shape_family(table, inner, indexed, addr as u64);
+                    post = addr as u64;
                 }
             }
-        }
-    }
-    if rewrite_phase && inner.owned_indices.contains_key(&(indexed as usize)) {
-        let mut addr = indexed as usize;
-        visitor.visit_metadata_usize_slot(&mut addr);
-        if addr != indexed as usize {
-            if let Some(shape) = inner.owned_indices.remove(&(indexed as usize)) {
-                inner.owned_indices.insert(addr, shape);
-            }
-            post = addr as u64;
-        }
-        if shape_keys_address_is_recycled(addr) {
-            inner.owned_indices.remove(&addr);
         }
     }
     post
@@ -7115,11 +6772,11 @@ mod shapes_list_identity_tests;
 mod census;
 pub(crate) use census::shape_table_census;
 pub(crate) use census::shape_table_liveness_census;
-pub(crate) use census::shrink_shape_tables;
+pub(crate) use census::{report_dynamic_rows, shrink_shape_tables};
 
 #[path = "shapes_integrity.rs"]
 mod integrity;
-pub(crate) use integrity::{transition_object_integrity, INTEGRITY_FLAGS};
+pub(crate) use integrity::{INTEGRITY_FLAGS, transition_object_integrity};
 
 /// Resolve an unchanged global identity. Absent IDs never address the Region.
 #[inline]
@@ -7158,7 +6815,9 @@ pub(crate) fn publish_static_record(
         // SAFETY: a present record of this agent, read immediately.
         let seed_facts = unsafe { (*seed).facts_key_with_keys((*seed).keys) };
         if seed_facts != facts {
-            panic!("static layout publication mismatch: {request:?}: facts {facts:#x} != seed {seed_facts:#x}");
+            panic!(
+                "static layout publication mismatch: {request:?}: facts {facts:#x} != seed {seed_facts:#x}"
+            );
         }
         return Ok(crate::codegen_abi::PublishedShape {
             identity: ShapeId(shapes_branded_birth::EMPTY_ORDINARY_BIRTH_LAYOUT),
@@ -7196,38 +6855,47 @@ pub(crate) fn publish_static_record(
     }
     Ok(published)
 }
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn intern_static_layout(
     keys: impl Into<ShapeKeys>,
-    count: u32,
-    live: u32,
-    generation: u64,
-    kind: ShapeObjectKind,
-    holes: u32,
-    proto: u64,
-    summary: u8,
-    rep: u64,
-    infos: &[shapes_store::ConstFnSlotInfo],
-    brands: &[u64],
+    LayoutFacts {
+        logical_key_count: count,
+        live_inline_slot_count: live,
+        semantic_generation: generation,
+        object_kind: kind,
+        hole_count: holes,
+        proto_id: proto,
+    }: LayoutFacts,
+    LaneFacts {
+        summary,
+        rep,
+        infos,
+        brands,
+    }: LaneFacts<'_>,
     request: crate::codegen_abi::PublishedShape,
     integrity: u16,
 ) -> Result<LayoutWord, ShapeDescriptorError> {
     let shape_keys: ShapeKeys = keys.into();
     shape_descriptor_intern_with_special_mode(
         shape_keys,
-        count,
-        live,
-        generation,
-        kind,
-        holes,
-        proto,
-        summary,
-        rep,
-        infos,
-        brands,
+        LayoutFacts {
+            logical_key_count: count,
+            live_inline_slot_count: live,
+            semantic_generation: generation,
+            object_kind: kind,
+            hole_count: holes,
+            proto_id: proto,
+        },
+        LaneFacts {
+            summary,
+            rep,
+            infos,
+            brands,
+        },
         Some(request.identity),
-        Some(request),
-        true,
+        StaticBirth {
+            static_request: Some(request),
+            static_constfn: true,
+        },
         integrity,
     )
 }
@@ -7307,10 +6975,6 @@ fn identity_of_published_word(word: LayoutWord) -> u32 {
     shape_record_for_word(word).map_or(0, |r| unsafe { ((*r.0.as_ptr()).shape_id).0 })
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn js_object_shape_id_for_keys(keys: u64, count: u32) -> u32 {
-    identity_of_published_word(LayoutWord(js_object_layout_for_keys(keys, count)))
-}
-#[unsafe(no_mangle)]
 pub extern "C" fn js_object_shape_id_for_class_keys(
     keys: u64,
     count: u32,
@@ -7319,18 +6983,6 @@ pub extern "C" fn js_object_shape_id_for_class_keys(
 ) -> u32 {
     identity_of_published_word(LayoutWord(js_object_layout_for_class_keys(
         keys, count, class_id, rep,
-    )))
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn js_object_shape_id_for_class_keys_live(
-    keys: u64,
-    count: u32,
-    live: u32,
-    class_id: u32,
-    rep: u64,
-) -> u32 {
-    identity_of_published_word(LayoutWord(js_object_layout_for_class_keys_live(
-        keys, count, live, class_id, rep,
     )))
 }
 
@@ -7368,6 +7020,7 @@ pub(crate) fn recompute_record_handle_carriers() {
             pending.extend(
                 r.owned_handles()
                     .into_iter()
+                    .chain(r.spread_targets())
                     .filter(|&w| is_layout_word(w.0)),
             );
         }
@@ -7393,6 +7046,7 @@ fn close_handle_carriers(mut pending: Vec<LayoutWord>, armed: &mut Vec<LayoutWor
                 pending.extend(
                     r.owned_handles()
                         .into_iter()
+                        .chain(r.spread_targets())
                         .filter(|&w| is_layout_word(w.0)),
                 );
             }
@@ -7440,649 +7094,30 @@ pub(crate) fn arm_targets_of_live_predecessors(mut waiting: Vec<(LayoutWord, Lay
 #[path = "shapes_snap22.rs"]
 pub(crate) mod snap22;
 
-/// Image run: the shape state at one point, for the exact begin-to-cut accounting
-/// (`snap_image_shape_delta`): every present record's identity and state bytes in id
-/// order, and the id and generation counters.
 #[cfg(any(
     test,
     all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
 ))]
-pub(crate) struct SnapShapeState {
-    records: Vec<(u32, Vec<u8>)>,
-    next: [u32; 4],
-    exotic: [u32; 4],
-    semantic: u64,
-    /// The counters of the unique prototype identities and of the prototype serials.
-    /// Only the image capture reads them.
-    #[cfg_attr(
-        not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")),
-        allow(dead_code) // read only by the linux x86_64 gnu image capture
-    )]
-    unique: u64,
-    #[cfg_attr(
-        not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")),
-        allow(dead_code) // read only by the linux x86_64 gnu image capture
-    )]
-    serial: u64,
-}
-
-/// What changed in the shape state between two [`SnapShapeState`]s. A record is minted
-/// when its id is absent at begin, changed when it exists at both and its state bytes
-/// differ, retired when it is absent at the cut.
-#[cfg_attr(test, derive(Clone, Copy, Default, PartialEq, Eq, Debug))]
+#[path = "shapes_snap_image.rs"]
+mod image;
 #[cfg(any(
     test,
     all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
 ))]
-pub(crate) struct SnapShapeDelta {
-    /// Minted records by id band: static (compile-time ids), ordinary, dictionary, exotic.
-    pub minted: [u32; 4],
-    pub changed: u32,
-    pub retired: u32,
-    /// Ids drawn from the ordinary and the exotic counters (a counter that moved to
-    /// another kind granule counts from the granule start), and semantic generations.
-    pub drawn: u32,
-    pub generations: u32,
-}
-
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-))]
-pub(crate) fn snap_image_delta_minted_total(d: &SnapShapeDelta) -> u32 {
-    d.minted.iter().sum()
-}
-
-/// Any shape state changed: the image has no form for it.
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-))]
-pub(crate) fn snap_image_delta_any(d: &SnapShapeDelta) -> bool {
-    snap_image_delta_minted_total(d) != 0
-        || d.changed != 0
-        || d.retired != 0
-        || d.drawn != 0
-        || d.generations != 0
-}
-
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-))]
-fn snap_image_id_band(id: u32) -> usize {
-    if id < STATIC_SHAPE_ID_END {
-        0
-    } else if id < SITE_SHAPE_ID_END {
-        1
-    } else if id < EXOTIC_SHAPE_ID_BASE {
-        2
-    } else {
-        3
-    }
-}
-
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-))]
-pub(crate) fn snap_image_shape_state() -> SnapShapeState {
-    use std::sync::atomic::Ordering::Relaxed;
-    let slab = crate::state::state().shapes.slab();
-    let mut records = Vec::with_capacity(slab.len());
-    slab.for_each(|id, p| {
-        // SAFETY: a present record of this agent's slab.
-        records.push((id.0, unsafe { &*p }.snap_image_state()));
-    });
-    crate::cold_sort::sort_by_key(&mut records, |r| r.0);
-    SnapShapeState {
-        records,
-        next: std::array::from_fn(|i| SHAPE_ID_NEXT[i].load(Relaxed)),
-        exotic: std::array::from_fn(|i| EXOTIC_SHAPE_ID_NEXT[i].load(Relaxed)),
-        semantic: SHAPE_SEMANTIC_NEXT.load(Relaxed),
-        unique: PROTO_ID_UNIQUE_NEXT.load(Relaxed),
-        serial: super::proto_validity::snap_image_prototype_serial_next(),
-    }
-}
-
-/// How a minted record was born, from its id band, its row and whether its word is a runtime layout's.
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-))]
-pub(crate) fn snap_image_mint_route_of(id: u32, row: u32, runtime: bool) -> u8 {
-    use crate::snap_image::format as f;
-    if snap_image_id_band(id) == 0 {
-        return f::MINT_ROUTE_STATIC;
-    }
-    if row >= DYNAMIC_BASE_ROWS {
-        return f::MINT_ROUTE_DYNAMIC;
-    }
-    if runtime {
-        return f::MINT_ROUTE_RUNTIME;
-    }
-    f::MINT_ROUTE_LAZY
-}
-
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-))]
-pub(crate) fn snap_image_mint_route(id: u32, word: u32) -> u8 {
-    snap_image_mint_route_of(
-        id,
-        LayoutWord(word).row().0,
-        super::layout_desc::snap_image_runtime_layout_word(word),
-    )
-}
-
-/// Whether two dynamic rows in mint order leave a gap: the next row follows, or a chunk ended
-/// (rows are claimed in chunks that start at multiples of the chunk size from the first dynamic row).
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-))]
-pub(crate) fn snap_image_mint_row_jumps(prev: u32, row: u32) -> bool {
-    row != prev + 1
-        && !(row > prev
-            && (prev + 1).wrapping_sub(DYNAMIC_BASE_ROWS) % shapes_store::DYNAMIC_CHUNK_ROWS == 0
-            && row.wrapping_sub(DYNAMIC_BASE_ROWS) % shapes_store::DYNAMIC_CHUNK_ROWS == 0)
-}
-
-/// A record minted by a slot-list successor: it has holes, or the family of its key list is not
-/// exactly the set of records that carry the keys (both sorted).
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-))]
-pub(crate) fn snap_image_mint_successor(holes: u32, family: &[u32], carriers: &[u32]) -> bool {
-    holes != 0 || family != carriers
-}
-
-/// Per record of the mint record (`MINT_FLAG_*`): minted by a successor, keys a canonical list,
-/// leaves a row gap behind the dynamic row before it.
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-))]
-pub(crate) fn snap_image_mint_replay_flags(recs: &[crate::snap_image::format::MintRec]) -> Vec<u8> {
-    use crate::snap_image::format as f;
-    let table = &crate::state::state().shapes;
-    let mut carriers: Vec<(u64, u32)> = Vec::new();
-    table.slab().for_each(|_, p| {
-        // SAFETY: a present record of this agent's slab.
-        let r = unsafe { &*p };
-        carriers.push((
-            shapes_store::list_identity(r.keys_node(), r.keys),
-            r.layout_word.0,
-        ));
-    });
-    carriers.sort_unstable();
-    let inner = table.inner.borrow();
-    let mut out = Vec::new();
-    let mut prev: Option<u32> = None;
-    for r in recs {
-        let mut flags = 0u8;
-        let identity = shapes_store::list_identity(r.node, r.keys);
-        let mut family: Vec<u32> = Vec::new();
-        snap_image_family_words(&inner, r.node, r.keys, &mut family);
-        family.sort_unstable();
-        let mut set: Vec<u32> = Vec::new();
-        let mut j = carriers.partition_point(|c| c.0 < identity);
-        while j < carriers.len() && carriers[j].0 == identity {
-            set.push(carriers[j].1);
-            j += 1;
-        }
-        if snap_image_mint_successor(r.holes, &family, &set) {
-            flags |= f::MINT_FLAG_SUCCESSOR;
-        }
-        if r.node != NO_NODE {
-            flags |= f::MINT_FLAG_CANONICAL;
-        }
-        if r.route == f::MINT_ROUTE_DYNAMIC {
-            let row = LayoutWord(r.word).row().0;
-            if prev.is_some_and(|p| snap_image_mint_row_jumps(p, row)) {
-                flags |= f::MINT_FLAG_ROW_GAP;
-            }
-            prev = Some(row);
-        }
-        out.push(flags);
-    }
-    out
-}
-
-/// The words of the family of the list (node, keys), appended to out. A free function
-/// beside ShapeTableInner::family_ids, so that method keeps its two callers.
-#[inline(never)]
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-))]
-fn snap_image_family_words(inner: &ShapeTableInner, node: u32, keys: u64, out: &mut Vec<u32>) {
-    if node != NO_NODE {
-        if keys == 0 {
-            for w in inner.keyless_family.as_slice() {
-                out.push(w.0);
-            }
-            return;
-        }
-        let found = crate::object::canonical_keys::with_list_shapes(node, |l| {
-            for w in l.family.as_slice() {
-                out.push(w.0);
-            }
-        });
-        if found.is_some() {
-            return;
-        }
-    }
-    if let Some(ids) = inner.owned_families.get(&keys) {
-        for w in ids.as_slice() {
-            out.push(w.0);
-        }
-    }
-}
-
-/// How far the unique-prototype and prototype-serial counters moved since `a`.
+pub(crate) use image::{
+    SnapShapeDelta, snap_image_delta_any, snap_image_delta_minted_total, snap_image_mint_check,
+    snap_image_mint_collect, snap_image_mint_route, snap_image_shape_delta, snap_image_shape_state,
+};
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-pub(crate) fn snap_image_mint_counters_moved(a: &SnapShapeState) -> (u64, u64) {
-    let now = snap_image_shape_state_counters();
-    (now.0.wrapping_sub(a.unique), now.1.wrapping_sub(a.serial))
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-fn snap_image_shape_state_counters() -> (u64, u64) {
-    (
-        PROTO_ID_UNIQUE_NEXT.load(std::sync::atomic::Ordering::Relaxed),
-        super::proto_validity::snap_image_prototype_serial_next(),
-    )
-}
-
-/// Ids drawn between two readings of one counter (a counter that moved to another kind
-/// granule counts from the granule start). Not inlined: the eight calls stay scalar, since
-/// a vectorised form leaves 16-byte constants in the constant section of every binary that
-/// links the runtime.
-#[inline(never)]
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-))]
-fn snap_image_id_steps(old: u32, new: u32) -> u32 {
-    if old >> SHAPE_ID_KIND_SHIFT == new >> SHAPE_ID_KIND_SHIFT {
-        new.wrapping_sub(old)
-    } else {
-        new - (new >> SHAPE_ID_KIND_SHIFT << SHAPE_ID_KIND_SHIFT)
-    }
-}
-
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-))]
-pub(crate) fn snap_image_shape_delta(a: &SnapShapeState, b: &SnapShapeState) -> SnapShapeDelta {
-    let mut d = SnapShapeDelta {
-        minted: [0; 4],
-        changed: 0,
-        retired: 0,
-        drawn: 0,
-        generations: 0,
-    };
-    let (mut i, mut j) = (0, 0);
-    while i < a.records.len() || j < b.records.len() {
-        let ka = a.records.get(i).map(|r| r.0);
-        let kb = b.records.get(j).map(|r| r.0);
-        match (ka, kb) {
-            (Some(x), Some(y)) if x == y => {
-                d.changed += u32::from(a.records[i].1 != b.records[j].1);
-                i += 1;
-                j += 1;
-            }
-            (Some(x), Some(y)) if x < y => {
-                d.retired += 1;
-                i += 1;
-            }
-            (Some(_), None) => {
-                d.retired += 1;
-                i += 1;
-            }
-            (_, Some(y)) => {
-                d.minted[snap_image_id_band(y)] += 1;
-                j += 1;
-            }
-            (None, None) => break,
-        }
-    }
-    d.drawn = snap_image_id_steps(a.next[0], b.next[0])
-        + snap_image_id_steps(a.next[1], b.next[1])
-        + snap_image_id_steps(a.next[2], b.next[2])
-        + snap_image_id_steps(a.next[3], b.next[3])
-        + snap_image_id_steps(a.exotic[0], b.exotic[0])
-        + snap_image_id_steps(a.exotic[1], b.exotic[1])
-        + snap_image_id_steps(a.exotic[2], b.exotic[2])
-        + snap_image_id_steps(a.exotic[3], b.exotic[3]);
-    d.generations = b.semantic.wrapping_sub(a.semantic) as u32;
-    d
-}
-
-/// The records minted since `a`, in mint order: dynamic rows by row (rows only grow, so row
-/// order is mint order), then static records by id.
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-))]
-pub(crate) fn snap_image_mint_collect(
-    a: &SnapShapeState,
-) -> Vec<crate::snap_image::format::MintRec> {
-    let mut v = Vec::new();
-    crate::state::state().shapes.slab().for_each(|id, p| {
-        if a.records.binary_search_by_key(&id.0, |r| r.0).is_err() {
-            // SAFETY: a present record of this agent's slab.
-            v.push(unsafe { &*p }.snap_image_mint());
-        }
-    });
-    let mut keys: Vec<(u32, u32)> = Vec::new();
-    for m in &v {
-        keys.push((m.id, LayoutWord(m.word).row().0));
-    }
-    let order = snap_image_mint_order(&keys);
-    let mut slots: Vec<Option<crate::snap_image::format::MintRec>> =
-        v.into_iter().map(Some).collect();
-    let mut out = Vec::with_capacity(order.len());
-    for i in order {
-        if let Some(m) = slots[i].take() {
-            out.push(m);
-        }
-    }
-    out
-}
-
-/// The counter family of a non-static id: the ordinary kinds, then the exotic kinds.
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-))]
-fn snap_image_mint_family(id: u32) -> usize {
-    (id & SHAPE_ID_KIND_MASK) as usize >> SHAPE_ID_KIND_SHIFT
-        | usize::from(snap_image_id_band(id) == 3) << 2
-}
-
-/// Mint order of records given as (id, row). A record whose row comes from the dynamic
-/// allocator (row at or above the first dynamic row) is placed by row. A lazy image row
-/// (a lower row, taken from its descriptor) is placed by its draw: directly before the
-/// first dynamic record of its own counter family with a larger id, or at the end of the
-/// non-static records. Static-id records come last, by id.
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-))]
-fn snap_image_mint_order(keys: &[(u32, u32)]) -> Vec<usize> {
-    let mut dynamic: Vec<usize> = Vec::new();
-    let mut lazy: [Vec<usize>; 8] = Default::default();
-    let mut statics: Vec<usize> = Vec::new();
-    for (i, &(id, row)) in keys.iter().enumerate() {
-        if snap_image_id_band(id) == 0 {
-            statics.push(i);
-        } else if row >= DYNAMIC_BASE_ROWS {
-            dynamic.push(i);
-        } else {
-            lazy[snap_image_mint_family(id)].push(i);
-        }
-    }
-    crate::cold_sort::sort_by_key(&mut dynamic, |&i| keys[i].1);
-    crate::cold_sort::sort_by_key(&mut statics, |&i| keys[i].0);
-    for l in lazy.iter_mut() {
-        crate::cold_sort::sort_by_key(l, |&i| keys[i].0);
-    }
-    let mut cursor = [0usize; 8];
-    let mut out = Vec::with_capacity(keys.len());
-    for &d in &dynamic {
-        let f = snap_image_mint_family(keys[d].0);
-        while cursor[f] < lazy[f].len() && keys[lazy[f][cursor[f]]].0 < keys[d].0 {
-            out.push(lazy[f][cursor[f]]);
-            cursor[f] += 1;
-        }
-        out.push(d);
-    }
-    for f in 0..8 {
-        while cursor[f] < lazy[f].len() {
-            out.push(lazy[f][cursor[f]]);
-            cursor[f] += 1;
-        }
-    }
-    out.extend(statics);
-    out
-}
-
-/// The first (id, row, descriptor names its word) in record order that breaks the mint
-/// sequence: ids strictly increase within a counter family over every non-static record,
-/// rows strictly increase over the dynamic-row records only, and a lazy image row's
-/// descriptor must name its word. Returns the index and the reason.
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-))]
-fn snap_image_mint_sequence_bad(seq: &[(u32, u32, bool)]) -> Option<(usize, u32)> {
-    use crate::snap_image::format as f;
-    let mut last_row = 0u32;
-    let mut last_id = [0u32; 8];
-    for (i, &(id, row, named)) in seq.iter().enumerate() {
-        let band = snap_image_id_band(id);
-        if band == 0 || band == 2 {
-            continue;
-        }
-        let family = snap_image_mint_family(id);
-        if id <= last_id[family] {
-            return Some((i, f::MINT_BAD_ORDER));
-        }
-        last_id[family] = id;
-        if row >= DYNAMIC_BASE_ROWS {
-            if row <= last_row {
-                return Some((i, f::MINT_BAD_ORDER));
-            }
-            last_row = row;
-        } else if !named {
-            return Some((i, f::MINT_BAD_LAZY_ROW));
-        }
-    }
-    None
-}
-
-/// Whether a table rebuilt from the mint record equals the live one: the first record that
-/// differs and why (`format::MINT_BAD_*`), or `None`. A record is rebuilt through the
-/// runtime's own identity lookup (the probe half of the mint: its facts reach the recorded
-/// word) and its recorded state is read against the live record's.
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-))]
-pub(crate) fn snap_image_mint_check(
-    recs: &[crate::snap_image::format::MintRec],
-) -> Option<(usize, u32)> {
-    use crate::snap_image::format as f;
-    let slab = crate::state::state().shapes.slab();
-    let mut seq: Vec<(u32, u32, bool)> = Vec::with_capacity(recs.len());
-    for (i, r) in recs.iter().enumerate() {
-        let band = snap_image_id_band(r.id);
-        if band == 2 {
-            return Some((i, f::MINT_BAD_DICTIONARY));
-        }
-        // A ConstFn lane is part of the lookup key the probe does not take.
-        if r.constfn.is_empty() {
-            let found = shape_descriptor_find_with_rep(
-                r.keys as usize as *const ArrayHeader,
-                r.logical,
-                r.live,
-                r.generation,
-                shapes_store::snap_image_kind_of_code(r.kind),
-                r.holes,
-                r.proto_id,
-                r.summary,
-                r.rep,
-                &r.brands,
-                r.integrity,
-            );
-            if found != Some(LayoutWord(r.word)) {
-                return Some((i, f::MINT_BAD_IDENTITY));
-            }
-        }
-        let Some(p) = slab.record_ptr(ShapeId(r.id)) else {
-            return Some((i, f::MINT_BAD_FIELDS));
-        };
-        // SAFETY: a present record of this agent's slab.
-        let live = unsafe { &*p };
-        if live.snap_image_mint() != *r {
-            return Some((i, f::MINT_BAD_FIELDS));
-        }
-        let row = LayoutWord(r.word).row().0;
-        let named = row >= DYNAMIC_BASE_ROWS
-            || super::layout_desc::snap_image_static_row_names_word(r.word);
-        seq.push((r.id, row, named));
-    }
-    snap_image_mint_sequence_bad(&seq)
-}
-
+pub(crate) use image::{
+    SnapShapeState, snap_image_mint_counters_moved, snap_image_mint_replay_flags,
+};
 #[cfg(test)]
-#[path = "shapes_snap_image_delta_tests.rs"]
-mod snap_image_delta_tests;
-
-/// Image replay (R1): position the id counter of `id`'s family so that its next draw is `id`.
-#[cfg(test)]
-pub(crate) fn snap_image_set_id_next(id: u32) -> bool {
-    let f = snap_image_mint_family(id);
-    let c = match f.checked_sub(4) {
-        None => SHAPE_ID_NEXT.get(f),
-        Some(e) => EXOTIC_SHAPE_ID_NEXT.get(e),
-    };
-    c.map(|c| c.store(id, std::sync::atomic::Ordering::Relaxed))
-        .is_some()
-}
-
-/// Image replay (R1): position the semantic-generation counter so that its next draw is `generation`.
-#[cfg(test)]
-pub(crate) fn snap_image_set_semantic_next(generation: u64) {
-    SHAPE_SEMANTIC_NEXT.store(generation, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Image replay (R1): whether this agent's table holds a record with id `id`.
-#[cfg(test)]
-pub(crate) fn snap_image_id_present(id: u32) -> bool {
-    shape_descriptor_by_id(ShapeId(id)).is_some()
-}
-
-/// Image replay (R1): mint the dynamic (or, `requested`, static-id) record `r` on the key list at
-/// `keys` through the runtime's mint; the word it returns.
-#[cfg(test)]
-pub(crate) fn snap_image_mint_dynamic(
-    r: &crate::snap_image::format::MintRec,
-    keys: usize,
-    requested: Option<ShapeId>,
-) -> Option<u32> {
-    let kind = shapes_store::snap_image_kind_of_code(r.kind);
-    let word = if r.constfn.is_empty() {
-        shape_descriptor_ensure_with_rep(
-            keys as *const ArrayHeader,
-            r.logical,
-            r.live,
-            r.generation,
-            kind,
-            r.holes,
-            r.proto_id,
-            ReceiverFacts {
-                integrity_flags: r.integrity,
-                extra_summary: r.summary,
-                brands: BrandList::copy_of(&r.brands),
-            },
-            r.rep,
-            requested,
-        )
-    } else {
-        let infos: Vec<shapes_store::ConstFnSlotInfo> = r
-            .constfn
-            .iter()
-            .map(|&(slot, info)| shapes_store::ConstFnSlotInfo { slot, info })
-            .collect();
-        shape_descriptor_intern_with_special(
-            keys as *const ArrayHeader,
-            r.logical,
-            r.live,
-            r.generation,
-            kind,
-            r.holes,
-            r.proto_id,
-            r.summary,
-            r.rep,
-            &infos,
-            &r.brands,
-            requested,
-            r.integrity,
-        )
-    };
-    word.ok().map(|w| w.0)
-}
-
-/// Image replay (R1): the live record of `word` as a mint-record entry.
-#[cfg(test)]
-pub(crate) fn snap_image_mint_of_word(word: u32) -> Option<crate::snap_image::format::MintRec> {
-    let rec = shape_record_for_word(LayoutWord(word))?;
-    // SAFETY: a live record of this agent's slab.
-    Some(unsafe { &*rec.0.as_ptr() }.snap_image_mint())
-}
-
-/// Image replay (R1, pass 2): set the six handles of the record of `word`; false when it is gone.
-#[cfg(test)]
-pub(crate) fn snap_image_set_handles(word: u32, handles: [u32; 6]) -> bool {
-    let Some(rec) = shape_record_for_word(LayoutWord(word)) else {
-        return false;
-    };
-    // SAFETY: a live record of this agent's slab; one agent, one thread.
-    unsafe { (*rec.0.as_ptr()).snap_image_set_handles(handles.map(LayoutWord)) };
-    true
-}
-
-/// Image replay (R1): write the prototype identity word of `proto_id`.
-#[cfg(test)]
-pub(crate) fn snap_image_write_identity_word(proto_id: u64, bits: u64) {
-    shapes_prototype::write_identity_word(proto_id, bits);
-}
-
-/// Image replay (R1): the process counters the shape mints draw from, as (name, address, bytes).
-/// The image's changed data words hold their values at the cut.
-#[cfg(test)]
-pub(crate) fn snap_image_counter_cells() -> Vec<(String, usize, usize)> {
-    let mut v = Vec::new();
-    for (i, c) in SHAPE_ID_NEXT.iter().enumerate() {
-        v.push((format!("shape id next {i}"), c.as_ptr() as usize, 4));
-    }
-    for (i, c) in EXOTIC_SHAPE_ID_NEXT.iter().enumerate() {
-        v.push((format!("exotic shape id next {i}"), c.as_ptr() as usize, 4));
-    }
-    v.push((
-        "semantic generation next".to_string(),
-        SHAPE_SEMANTIC_NEXT.as_ptr() as usize,
-        8,
-    ));
-    v.push((
-        "unique prototype id next".to_string(),
-        PROTO_ID_UNIQUE_NEXT.as_ptr() as usize,
-        8,
-    ));
-    v.push((
-        "shape chunk next".to_string(),
-        shapes_store::snap_image_chunks_next_cell(),
-        4,
-    ));
-    v.push((
-        "prototype serial next".to_string(),
-        super::proto_validity::snap_image_prototype_serial_cell(),
-        8,
-    ));
-    v
-}
-
-/// Test: draw one id from the counter of `proto_id`'s kind and drop it (a gap).
-#[cfg(test)]
-pub(crate) fn snap_image_test_waste_id(proto_id: u64) -> u32 {
-    alloc_shape_id(proto_id).map_or(0, |i| i.0)
-}
+pub(crate) use image::{
+    snap_image_counter_cells, snap_image_id_present, snap_image_mint_dynamic,
+    snap_image_mint_of_word, snap_image_set_handles, snap_image_set_id_next,
+    snap_image_set_semantic_next, snap_image_test_waste_id, snap_image_write_identity_word,
+};
 
 /// RELOADLEAK1 fixture (test only): every live record as
 /// (id, flags, proto_id, proto_cell, keys, key count, static row).

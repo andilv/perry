@@ -261,6 +261,8 @@ export function same(a: any, b: any, start: number, end: number): number {
 /// their loads unconditionally.
 #[test]
 fn counted_copy_tests_its_range_once() {
+    // Loop polls exist only in the shadow lowering.
+    let _shadow = crate::codegen::helpers::NativeRootsPin::shadow();
     let ir = ir(LOOP, 5);
     let f = body(&ir, "same");
     assert!(f.contains("nopoll.ranged"), "no entry range test:\n{f}");
@@ -295,10 +297,10 @@ fn counted_copy_without_its_range_test_goes_red() {
 /// Ids of the `let` bindings called `name`, at any depth.
 fn let_ids(stmts: &[Stmt], name: &str, out: &mut Vec<u32>) {
     for s in stmts {
-        if let Stmt::Let { id, name: n, .. } = s {
-            if n == name {
-                out.push(*id);
-            }
+        if let Stmt::Let { id, name: n, .. } = s
+            && n == name
+        {
+            out.push(*id);
         }
         perry_hir::walker::stmt_for_each_child(s, &mut |c| {
             let_ids(std::slice::from_ref(c), name, out)

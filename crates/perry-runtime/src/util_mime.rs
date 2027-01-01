@@ -2,17 +2,18 @@
 
 use crate::array::{js_array_alloc, js_array_get_f64, js_array_length, js_array_push_f64};
 use crate::object::{
-    js_object_alloc, js_object_get_field_by_name_f64, js_object_get_field_f64, js_object_keys,
+    ClassDeclaration, ClassMemberDecl, ObjectHeader, js_object_alloc,
+    js_object_get_field_by_name_f64, js_object_get_field_f64, js_object_keys,
     js_object_set_field_by_name, js_object_set_field_f64, js_register_class_declaration,
-    js_register_class_id, js_register_class_name, ClassDeclaration, ClassMemberDecl, ObjectHeader,
+    js_register_class_id, js_register_class_name,
 };
 use crate::string::js_string_from_bytes;
-use crate::value::{bool_value, js_jsvalue_to_string, js_nanbox_pointer, JSValue};
+use crate::value::{JSValue, bool_value, js_jsvalue_to_string, js_nanbox_pointer};
 use crate::{ArrayHeader, StringHeader};
 use std::sync::Once;
 
-pub const CLASS_ID_MIME_TYPE: u32 = 0xFFFF_00C0;
-pub const CLASS_ID_MIME_PARAMS: u32 = 0xFFFF_00C1;
+pub const CLASS_ID_MIME_TYPE: u32 = 0xFFFF_0095;
+pub const CLASS_ID_MIME_PARAMS: u32 = 0xFFFF_0096;
 
 const MIME_TYPE_TYPE: u32 = 0;
 const MIME_TYPE_SUBTYPE: u32 = 1;
@@ -66,7 +67,7 @@ fn object_ptr_from_value(value: f64) -> Option<*mut ObjectHeader> {
         return None;
     }
     let ptr = js.as_pointer::<u8>();
-    if ptr.is_null() || !crate::object::is_valid_obj_ptr(ptr as *const u8) {
+    if ptr.is_null() || !crate::object::is_valid_obj_ptr(ptr) {
         return None;
     }
     Some(ptr as *mut ObjectHeader)
@@ -388,8 +389,8 @@ fn param_name(value: f64) -> String {
 fn mime_type_parts(this: *mut ObjectHeader) -> (String, String, *mut ObjectHeader) {
     let type_name = value_to_string(js_object_get_field_f64(this, MIME_TYPE_TYPE));
     let subtype = value_to_string(js_object_get_field_f64(this, MIME_TYPE_SUBTYPE));
-    let params = object_ptr_from_value(js_object_get_field_f64(this, MIME_TYPE_PARAMS))
-        .unwrap_or(std::ptr::null_mut());
+    let params =
+        object_ptr_from_value(js_object_get_field_f64(this, MIME_TYPE_PARAMS)).unwrap_or_default();
     (type_name, subtype, params)
 }
 
@@ -759,10 +760,10 @@ pub extern "C" fn js_util_exception_with_host_port(
         Some(port) => format!("{syscall} {code_name} {address}:{port}"),
         None => format!("{syscall} {code_name} {address}"),
     };
-    if let Some(additional) = optional_string(additional) {
-        if !additional.is_empty() {
-            message.push_str(&format!(" - Local ({additional})"));
-        }
+    if let Some(additional) = optional_string(additional)
+        && !additional.is_empty()
+    {
+        message.push_str(&format!(" - Local ({additional})"));
     }
     let error = build_system_error(code, &syscall, message);
     let err_ptr = crate::value::js_nanbox_get_pointer(error) as *mut crate::error::ErrorHeader;

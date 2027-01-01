@@ -302,10 +302,10 @@ fn typed_feedback_trace_path_from_env() -> Option<PathBuf> {
 
 #[cfg(any(perry_diagnostics, test))]
 fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
     }
     Ok(())
 }
@@ -426,6 +426,8 @@ mod keep_typed_feedback {
     #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)] static K18: extern "C" fn(u64, *mut ArrayHeader, u32, f64) -> *mut ArrayHeader = js_typed_feedback_array_set_f64_extend;
     #[cfg(feature = "keepalive-anchors")]
+#[used(compiler)] static K18_SLOPPY: extern "C" fn(u64, *mut ArrayHeader, u32, f64) -> *mut ArrayHeader = js_typed_feedback_array_set_f64_extend_sloppy;
+    #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)] static K19: extern "C" fn(u64, f64, i32, f64, i32) -> i32 = js_typed_feedback_plain_array_index_set_guard;
     #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)] static K20: extern "C" fn(u64, f64, i32, f64, i32) -> i32 = js_typed_feedback_numeric_array_index_set_guard;
@@ -436,11 +438,11 @@ mod keep_typed_feedback {
     #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)] static K23: extern "C" fn(u64, *const ArrayHeader, u32) = js_typed_feedback_observe_array_element;
     #[cfg(feature = "keepalive-anchors")]
-#[used(compiler)] static K24: extern "C" fn(u64, *mut ArrayHeader, *const crate::StringHeader, f64) -> *mut ArrayHeader = js_typed_feedback_array_set_string_key;
+#[used(compiler)] static K24: extern "C" fn(u64, f64, *const crate::StringHeader, f64) = js_typed_feedback_array_set_string_key;
     #[cfg(feature = "keepalive-anchors")]
-#[used(compiler)] static K25: extern "C" fn(u64, *mut ArrayHeader, f64, f64, i32) -> *mut ArrayHeader = js_typed_feedback_array_set_index_or_string;
+#[used(compiler)] static K25: extern "C" fn(u64, f64, f64, f64, i32) -> f64 = js_typed_feedback_array_set_index_or_string;
     #[cfg(feature = "keepalive-anchors")]
-#[used(compiler)] static K26: extern "C" fn(u64, i64, f64, f64) = js_typed_feedback_object_set_index_polymorphic;
+#[used(compiler)] static K26: extern "C" fn(u64, f64, f64, f64) = js_typed_feedback_object_set_index_polymorphic;
     #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)] static K27: extern "C" fn(u64, *mut ObjectHeader, u32, *const crate::StringHeader, f64) = js_typed_feedback_object_set_unboxed_f64_field;
     #[cfg(feature = "keepalive-anchors")]

@@ -4,13 +4,6 @@
 //! `nm_general_closures!` macro is supplied by the parent module.
 use super::*;
 
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_dgram(ctx: &NmCtx, module_name: &str, method_name: &str) -> f64 {
     let NmCtx {
@@ -42,20 +35,14 @@ pub(crate) unsafe fn nm_dispatch_dgram(ctx: &NmCtx, module_name: &str, method_na
     match (module_name, method_name) {
         ("dgram", "createSocket") | ("dgram", "Socket") => {
             crate::module_hooks::dgram_create_socket(pack_args())
+                .unwrap_or_else(|| missing_provider(module_name, method_name))
         }
 
         // ── console module namespace (`node:console` / `console`) ──
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_dns(ctx: &NmCtx, module_name: &str, method_name: &str) -> f64 {
     let NmCtx {
@@ -99,7 +86,7 @@ pub(crate) unsafe fn nm_dispatch_dns(ctx: &NmCtx, module_name: &str, method_name
         // `require`): same FFIs the static native table binds for ESM.
         ("dns" | "dns/promises", method) => {
             crate::dns::dispatch_export(module_name == "dns/promises", method, pack_args() as i64)
-                .unwrap_or_else(|| f64::from_bits(JSValue::undefined().bits()))
+                .unwrap_or(NOT_RUN)
         }
 
         // #2130: captured-then-called child_process methods (`const spawn =
@@ -112,17 +99,10 @@ pub(crate) unsafe fn nm_dispatch_dns(ctx: &NmCtx, module_name: &str, method_name
         // value-call form. `cmd` / `file` / `module` strings come in NaN-boxed
         // (SSO-safe via `js_string_materialize_to_heap`); `args` is the array
         // pointer (or null); `opts` is the options-object pointer (or 0).
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_domain(ctx: &NmCtx, module_name: &str, method_name: &str) -> f64 {
     let NmCtx {
@@ -156,24 +136,17 @@ pub(crate) unsafe fn nm_dispatch_domain(ctx: &NmCtx, module_name: &str, method_n
             let ptr =
                 crate::value::JS_NATIVE_DOMAIN_DISPATCH.load(std::sync::atomic::Ordering::SeqCst);
             if ptr.is_null() {
-                f64::from_bits(JSValue::undefined().bits())
+                missing_provider(module_name, method_name)
             } else {
                 let dispatch: unsafe extern "C" fn(*const u8, usize, *const f64, usize) -> f64 =
                     std::mem::transmute(ptr);
                 dispatch(method_name.as_ptr(), method_name.len(), args_ptr, args_len)
             }
         }
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_events(ctx: &NmCtx, module_name: &str, method_name: &str) -> f64 {
     let NmCtx {
@@ -233,24 +206,17 @@ pub(crate) unsafe fn nm_dispatch_events(ctx: &NmCtx, module_name: &str, method_n
             let ptr =
                 crate::value::JS_NATIVE_EVENTS_DISPATCH.load(std::sync::atomic::Ordering::SeqCst);
             if ptr.is_null() {
-                f64::from_bits(JSValue::undefined().bits())
+                missing_provider(module_name, method_name)
             } else {
                 let dispatch: unsafe extern "C" fn(*const u8, usize, *const f64, usize) -> f64 =
                     std::mem::transmute(ptr);
                 dispatch(method_name.as_ptr(), method_name.len(), args_ptr, args_len)
             }
         }
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_fs(ctx: &NmCtx, module_name: &str, method_name: &str) -> f64 {
     let NmCtx {
@@ -363,29 +329,12 @@ pub(crate) unsafe fn nm_dispatch_fs(ctx: &NmCtx, module_name: &str, method_name:
             crate::fs::js_fs_write_sync_options_dispatch(arg(0), arg(1), arg(2))
         }
         ("fs", "writeSync") => crate::fs::js_fs_write_sync(arg(0), arg(1)),
-        ("fs", "read") if args_len == 4 => {
-            crate::fs::js_fs_read_callback_options(arg(0), arg(1), arg(2), arg(3))
-        }
-        ("fs", "read") if args_len == 3 => {
-            crate::fs::js_fs_read_callback_short(arg(0), arg(1), arg(2))
-        }
-        ("fs", "read") if args_len == 2 => crate::fs::js_fs_read_callback_short(
-            arg(0),
-            f64::from_bits(JSValue::undefined().bits()),
-            arg(1),
-        ),
         ("fs", "read") => {
-            crate::fs::js_fs_read_callback(arg(0), arg(1), arg(2), arg(3), arg(4), arg(5))
+            crate::fs::fs_read([arg(0), arg(1), arg(2), arg(3), arg(4), arg(5)], args_len)
         }
-        ("fs", "write") if args_len >= 6 => {
-            crate::fs::js_fs_write_buffer_callback(arg(0), arg(1), arg(2), arg(3), arg(4), arg(5))
-        }
-        ("fs", "write") if args_len == 4 => {
-            crate::fs::js_fs_write_buffer_callback_options(arg(0), arg(1), arg(2), arg(3))
-        }
-        ("fs", "write") => crate::fs::js_fs_write_callback(arg(0), arg(1), arg(2)),
-        ("fs", "readv") => crate::fs::js_fs_readv_callback(arg(0), arg(1), arg(2), arg(3)),
-        ("fs", "writev") => crate::fs::js_fs_writev_callback(arg(0), arg(1), arg(2), arg(3)),
+        ("fs", "write") => crate::fs::fs_write([arg(0), arg(1), arg(2), arg(3), arg(4), arg(5)]),
+        ("fs", "readv") => crate::fs::fs_readv([arg(0), arg(1), arg(2), arg(3)]),
+        ("fs", "writev") => crate::fs::fs_writev([arg(0), arg(1), arg(2), arg(3)]),
         ("fs", "createWriteStream") => crate::fs::js_fs_create_write_stream(arg(0), arg(1)),
         ("fs", "createReadStream") => crate::fs::js_fs_create_read_stream(arg(0), arg(1)),
         ("fs", "WriteStream") | ("fs", "FileWriteStream") => {
@@ -439,17 +388,10 @@ pub(crate) unsafe fn nm_dispatch_fs(ctx: &NmCtx, module_name: &str, method_name:
         ("fs", "isDirectory") => bool_to_f64(crate::fs::js_fs_is_directory(arg(0))),
 
         // ── os module (no args, return string or f64) ──
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_http(ctx: &NmCtx, module_name: &str, method_name: &str) -> f64 {
     let NmCtx {
@@ -503,12 +445,18 @@ pub(crate) unsafe fn nm_dispatch_http(ctx: &NmCtx, module_name: &str, method_nam
         | ("https", "createServer")
         | ("https", "Server")
         | ("http2", "createServer")
-        | ("http2", "createSecureServer")
-        | ("http2", "Server") => {
+        | (
+            "http2",
+            "createSecureServer"
+            | "connect"
+            | "getDefaultSettings"
+            | "getPackedSettings"
+            | "getUnpackedSettings",
+        ) => {
             let ptr =
                 crate::value::JS_NATIVE_HTTP_DISPATCH.load(std::sync::atomic::Ordering::SeqCst);
             if ptr.is_null() {
-                f64::from_bits(JSValue::undefined().bits())
+                missing_provider(module_name, method_name)
             } else {
                 let dispatch: unsafe extern "C" fn(
                     *const u8,
@@ -528,17 +476,22 @@ pub(crate) unsafe fn nm_dispatch_http(ctx: &NmCtx, module_name: &str, method_nam
                 )
             }
         }
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        // The function form of the message classes sets up its `this` and
+        // returns `undefined` in Node; `new` goes to the provider.
+        (
+            "http",
+            "ClientRequest" | "IncomingMessage" | "OutgoingMessage" | "ServerResponse",
+        ) => f64::from_bits(JSValue::undefined().bits()),
+        _ if crate::value::JS_NATIVE_HTTP_DISPATCH
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .is_null() =>
+        {
+            missing_export(module_name, method_name)
+        }
+        _ => NOT_RUN,
     }
 }
 
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_inspector(
     ctx: &NmCtx,
@@ -572,12 +525,16 @@ pub(crate) unsafe fn nm_dispatch_inspector(
         typed_kind
     );
     match (module_name, method_name) {
-        ("inspector", "open") => {
+        ("inspector" | "inspector/promises", "open") => {
             crate::node_inspector::js_node_inspector_open(arg(0), arg(1), arg(2))
         }
-        ("inspector", "close") => crate::node_inspector::js_node_inspector_close(),
-        ("inspector", "url") => crate::node_inspector::js_node_inspector_url(),
-        ("inspector", "waitForDebugger") => {
+        ("inspector" | "inspector/promises", "close") => {
+            crate::node_inspector::js_node_inspector_close()
+        }
+        ("inspector" | "inspector/promises", "url") => {
+            crate::node_inspector::js_node_inspector_url()
+        }
+        ("inspector" | "inspector/promises", "waitForDebugger") => {
             crate::node_inspector::js_node_inspector_wait_for_debugger()
         }
         ("inspector", "Session") => crate::node_inspector::js_node_inspector_session_new(),
@@ -659,6 +616,6 @@ pub(crate) unsafe fn nm_dispatch_inspector(
             };
             crate::node_inspector::js_node_inspector_network_notify(protocol_method, arg(0))
         }
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }

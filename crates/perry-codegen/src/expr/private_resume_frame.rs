@@ -4,6 +4,7 @@
 //! describes ordinary JSValue slots scanned by its existing closure layout.
 //! No frame address escapes an access, safepoint, call or queue operation.
 use super::*;
+use crate::codegen::param_registers::{param_position, param_register};
 use crate::types::{DOUBLE, I32, I64, PTR};
 
 // Each private entry is emitted only for this fixed birth layout. Its sealed
@@ -12,7 +13,7 @@ use crate::types::{DOUBLE, I32, I64, PTR};
 // while retaining the explicit owner/offset ABI and relocation rereads.
 const FRAME_WORD_OFFSET: u32 = 1;
 
-pub(super) fn slot_index(ctx: &mut FnCtx<'_>, index: u32) -> String {
+pub(crate) fn slot_index(ctx: &mut FnCtx<'_>, index: u32) -> String {
     (index
         + if ctx.private_resume_frame {
             FRAME_WORD_OFFSET
@@ -21,7 +22,7 @@ pub(super) fn slot_index(ctx: &mut FnCtx<'_>, index: u32) -> String {
         })
     .to_string()
 }
-pub(super) fn slot_offset(ctx: &mut FnCtx<'_>, index: &str) -> String {
+pub(crate) fn slot_offset(ctx: &mut FnCtx<'_>, index: &str) -> String {
     let header = crate::target_layout::closure_header_size_bytes(ctx.target_triple);
     (header + index.parse::<u64>().expect("constant frame capture") * 8).to_string()
 }
@@ -256,13 +257,12 @@ pub(crate) fn record_entries(
             fixed_state: true,
             ..
         } = e
+            && let Expr::Closure { func_id, .. } = obj.as_ref()
         {
-            if let Expr::Closure { func_id, .. } = obj.as_ref() {
-                let name = crate::fn_info::closure_body_symbol(prefix, *func_id);
-                llmod.note_fn_info(&name, |facts| {
-                    facts.fixed_generator_state = true;
-                });
-            }
+            let name = crate::fn_info::closure_body_symbol(prefix, *func_id);
+            llmod.note_fn_info(&name, |facts| {
+                facts.fixed_generator_state = true;
+            });
         }
         if let Expr::NativeMethodCall {
             module,
@@ -271,34 +271,35 @@ pub(crate) fn record_entries(
             ..
         } = e
         {
-            if module == "__perry_runtime" && method == "privateAsyncResumeFrame" {
-                if let Some(Expr::Closure { func_id, .. }) = args.first() {
-                    for name in [
-                        crate::fn_info::closure_body_symbol(prefix, *func_id),
-                        symbol(prefix, *func_id),
-                    ] {
-                        llmod.note_fn_info(&name, |facts| {
-                            facts.fixed_generator_state = true;
-                            facts.private_resume_frame = true;
-                            facts.private_async_resume_frame = true;
-                            facts.set_strict();
-                        });
-                    }
+            if module == "__perry_runtime"
+                && method == "privateAsyncResumeFrame"
+                && let Some(Expr::Closure { func_id, .. }) = args.first()
+            {
+                for name in [
+                    crate::fn_info::closure_body_symbol(prefix, *func_id),
+                    symbol(prefix, *func_id),
+                ] {
+                    llmod.note_fn_info(&name, |facts| {
+                        facts.fixed_generator_state = true;
+                        facts.private_resume_frame = true;
+                        facts.private_async_resume_frame = true;
+                        facts.set_strict();
+                    });
                 }
             }
-            if module == "__perry_runtime" && method == "privateResumeFrame" {
-                if let Some(Expr::LinkGeneratorPrototype { obj, .. }) = args.first() {
-                    if let Expr::Closure { func_id, .. } = obj.as_ref() {
-                        for name in [
-                            crate::fn_info::closure_body_symbol(prefix, *func_id),
-                            symbol(prefix, *func_id),
-                        ] {
-                            llmod.note_fn_info(&name, |facts| {
-                                facts.fixed_generator_state = true;
-                                facts.private_resume_frame = true;
-                            });
-                        }
-                    }
+            if module == "__perry_runtime"
+                && method == "privateResumeFrame"
+                && let Some(Expr::LinkGeneratorPrototype { obj, .. }) = args.first()
+                && let Expr::Closure { func_id, .. } = obj.as_ref()
+            {
+                for name in [
+                    crate::fn_info::closure_body_symbol(prefix, *func_id),
+                    symbol(prefix, *func_id),
+                ] {
+                    llmod.note_fn_info(&name, |facts| {
+                        facts.fixed_generator_state = true;
+                        facts.private_resume_frame = true;
+                    });
                 }
             }
         }
@@ -368,17 +369,14 @@ pub(crate) fn abi_params(
     asynchronous: bool,
 ) -> Vec<(crate::types::LlvmType, String)> {
     if !private {
-        return super::body_call::js_body_params(params.iter().map(|p| format!("%arg{}", p.id)));
+        return super::body_call::js_body_params((0..params.len()).map(param_register));
     }
     assert_eq!(params.len(), 2, "private resume has op and sent bindings");
     vec![
         (I64, "%this_closure".into()),
         (I32, "%frame_offset".into()),
         (I32, "%frame_op".into()),
-        (
-            DOUBLE,
-            format!("%arg{}", params[usize::from(!asynchronous)].id),
-        ),
+        (DOUBLE, param_register(usize::from(!asynchronous))),
         (PTR, "%frame_out_kind".into()),
     ]
 }
@@ -539,7 +537,7 @@ pub(crate) fn parameter_value(
         // private entry. The body therefore starts from that constant.
         crate::nanbox::double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED))
     } else {
-        format!("%arg{id}")
+        param_register(param_position(params, id))
     }
 }
 

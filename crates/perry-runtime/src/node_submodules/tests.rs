@@ -290,6 +290,23 @@ fn fs_parent_promises_property_exposes_namespace() {
 }
 
 #[test]
+fn a_required_stream_promises_is_the_streams_own_object() {
+    let of_stream = unsafe {
+        crate::object::js_native_module_property_by_name(
+            b"stream".as_ptr(),
+            "stream".len(),
+            b"promises".as_ptr(),
+            "promises".len(),
+        )
+    };
+    let required = crate::process::builtin_module_value("stream/promises");
+    assert_eq!(required.to_bits(), of_stream.to_bits());
+    let default = js_string_from_bytes(b"default".as_ptr(), 7);
+    let object = JSValue::from_bits(required.to_bits()).as_pointer::<ObjectHeader>();
+    assert!(crate::object::js_object_get_field_by_name(object, default).is_undefined());
+}
+
+#[test]
 fn fs_promises_direct_namespace_exposes_runtime_exports() {
     let value =
         unsafe { js_node_submodule_namespace(b"fs_promises".as_ptr(), "fs_promises".len() as u32) };
@@ -385,7 +402,7 @@ fn zlib_codes_export_resolves_to_return_code_map() {
 }
 
 #[test]
-fn stream_promises_default_export_exposes_namespace() {
+fn stream_promises_default_export_is_the_commonjs_object() {
     let value = unsafe {
         js_node_submodule_export_as_function(
             b"stream_promises".as_ptr(),
@@ -399,10 +416,7 @@ fn stream_promises_default_export_exposes_namespace() {
 
     assert!(get_object_property(ns_value, b"pipeline").is_some());
     assert!(get_object_property(ns_value, b"finished").is_some());
-    assert_eq!(
-        get_object_property(ns_value, b"default").unwrap().to_bits(),
-        ns_value.to_bits()
-    );
+    assert_eq!(commonjs_value("stream_promises").to_bits(), value.to_bits());
 }
 
 #[test]
@@ -670,11 +684,31 @@ fn stream_promises_finished_rejects_invalid_inputs() {
     );
 }
 
+extern "C" fn ignore_error(
+    _closure: *const ClosureHeader,
+    _this: crate::closure::JsThis,
+    _error: f64,
+) -> f64 {
+    undefined_value()
+}
+
 #[test]
-fn stream_promises_finished_rejects_hidden_stream_error() {
+fn stream_promises_finished_rejects_with_the_error_of_a_closed_stream() {
     let stream = crate::node_stream::js_node_stream_passthrough_new(undefined_value());
     let err = abort_error_value();
-    crate::node_stream::test_set_hidden_error(stream, err);
+    let handle = object_ptr_from_value(stream).expect("stream object") as i64;
+    let noop = js_closure_alloc(crate::fn_info!(ignore_error, 1; with_declared(1)), 0);
+    let _ = crate::node_stream::js_node_stream_method_on(
+        handle,
+        string_value("error"),
+        boxed_ptr(noop as *const u8),
+    );
+    let _ = crate::node_stream::js_node_stream_method_destroy(
+        handle,
+        err,
+        f64::from_bits(crate::value::TAG_UNDEFINED),
+    );
+    let _ = crate::promise::js_promise_run_microtasks();
 
     let promise_value = thunk_streamP_finished(
         std::ptr::null(),
@@ -707,7 +741,11 @@ fn stream_promises_finished_rejects_later_destroy_error() {
 
     let err = string_value("later-error");
     let handle = object_ptr_from_value(stream).expect("stream object") as i64;
-    let _ = crate::node_stream::js_node_stream_method_destroy(handle, err);
+    let _ = crate::node_stream::js_node_stream_method_destroy(
+        handle,
+        err,
+        f64::from_bits(crate::value::TAG_UNDEFINED),
+    );
     let _ = crate::promise::js_promise_run_microtasks();
 
     assert_eq!(crate::promise::js_promise_state(promise), 2);
@@ -835,6 +873,10 @@ fn stream_promises_finished_duplex_default_waits_after_writable_finish_only() {
     define_stream_bool_property(stream, b"readableEnded", true);
     emit_stream_lifecycle_event(stream, "end");
 
+    // Both sides are done, but `'close'` is still to come.
+    assert_eq!(crate::promise::js_promise_state(promise), 0);
+    emit_stream_lifecycle_event(stream, "close");
+
     assert_promise_resolved_undefined(promise);
 }
 
@@ -858,6 +900,10 @@ fn stream_promises_finished_duplex_default_waits_after_readable_end_only() {
 
     define_stream_bool_property(stream, b"writableFinished", true);
     emit_stream_lifecycle_event(stream, "finish");
+
+    // Both sides are done, but `'close'` is still to come.
+    assert_eq!(crate::promise::js_promise_state(promise), 0);
+    emit_stream_lifecycle_event(stream, "close");
 
     assert_promise_resolved_undefined(promise);
 }
@@ -1122,11 +1168,13 @@ fn statics2_readable_from_installed_on_constructor_shapes() {
         );
         // Registration writes nothing to the lazy constructor; the first
         // observation of its own keys births the family, which installs `from`.
-        assert!(crate::closure::closure_get_own_dynamic_prop(
-            crate::value::js_nanbox_get_pointer(ctor) as usize,
-            "from",
-        )
-        .is_some());
+        assert!(
+            crate::closure::closure_get_own_dynamic_prop(
+                crate::value::js_nanbox_get_pointer(ctor) as usize,
+                "from",
+            )
+            .is_some()
+        );
         assert_eq!(
             crate::object::get_property_attrs(
                 crate::value::js_nanbox_get_pointer(ctor) as usize,

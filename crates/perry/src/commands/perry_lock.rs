@@ -1,6 +1,6 @@
 //! #498 — pinned SHA-256 checksums for `perry.nativeLibrary` archives.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -136,7 +136,7 @@ pub fn sha256_of_file(path: &Path) -> Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(perry_hex::encode(hasher.finalize()))
+    Ok(perry_codec::hex::encode(hasher.finalize()))
 }
 
 pub fn load_or_default(lock_path: &Path) -> Result<PerryLock> {

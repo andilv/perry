@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{define_class, msg_send, AnyThread};
+use objc2::{AnyThread, define_class, msg_send};
 use objc2_foundation::{NSObject, NSString};
 use perry_ui::callback::Callback;
 
@@ -228,10 +228,10 @@ unsafe fn copy_out(url: *mut AnyObject, name: &str, ext: &str) -> Option<String>
 }
 
 fn finish_one(p: &Arc<Pending>, index: usize, path: Option<String>) {
-    if let Ok(mut v) = p.paths.lock() {
-        if let Some(slot) = v.get_mut(index) {
-            *slot = path;
-        }
+    if let Ok(mut v) = p.paths.lock()
+        && let Some(slot) = v.get_mut(index)
+    {
+        *slot = path;
     }
     let done = match p.left.lock() {
         Ok(mut left) => {

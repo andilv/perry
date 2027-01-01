@@ -154,7 +154,7 @@ fn prepare_shape_for(
     let scope = &RuntimeHandleScope::new();
     let receiver = &scope.root_raw_mut_ptr(receiver);
     use crate::object::canonical_keys::{CanonicalKeys, SharedLayout};
-    use crate::object::key_attrs::{attr_bits_to_entry, PRIVATE_FIELD_ENTRY};
+    use crate::object::key_attrs::{PRIVATE_FIELD_ENTRY, attr_bits_to_entry};
     let prototype = scope.root_nanbox_f64(prototype_value);
     let serial = if prototype.get_nanbox_u64() & crate::value::TAG_MASK == crate::value::POINTER_TAG
     {
@@ -209,7 +209,7 @@ fn prepare_shape_for(
         // `BIRTH_SHAPE` holds this id for the agent's life and re-stamps it
         // with no receiver in between, so the record is an external carrier,
         // as every agent-lifetime intrinsic birth memo's is (the base
-        // Function shapes, `closure::shape::mint`): a full trace that finds
+        // Function shapes): a full trace that finds
         // no live RegExp must not retire it and hand the next birth a new
         // ShapeId (#12313). Its keys and prototype words stay repaired by the
         // shape table's scanner while no receiver carries it.

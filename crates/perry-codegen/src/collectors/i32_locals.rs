@@ -26,6 +26,19 @@ pub(crate) fn integer_literal_fits_i32(n: i64) -> bool {
     i32::try_from(n).is_ok()
 }
 
+/// What bounds an expression to an i32.
+#[derive(Clone, Copy)]
+pub struct StrictI32Facts<'a> {
+    pub known_i32_ranged_locals: &'a HashSet<u32>,
+    pub flat_const_ids: &'a HashSet<u32>,
+    pub flat_row_alias_ids: &'a HashSet<u32>,
+    pub clamp_fn_ids: &'a HashSet<u32>,
+    pub int_ta_views: &'a HashMap<u32, i64>,
+    /// #7700: locals whose declared type says they hold a number — the
+    /// evidence that `u8[k]` is a byte read rather than a property read.
+    pub numeric_locals: &'a HashSet<u32>,
+}
+
 /// Is `e` a write whose value provably fits in i32?
 ///
 /// `known_i32_ranged_locals` is the *oracle*: locals already proven to hold an
@@ -43,14 +56,14 @@ pub(crate) fn integer_literal_fits_i32(n: i64) -> bool {
 /// only want the verdict pass `&mut |_| {}`.
 pub fn is_strictly_i32_bounded_expr(
     e: &perry_hir::Expr,
-    known_i32_ranged_locals: &HashSet<u32>,
-    flat_const_ids: &HashSet<u32>,
-    flat_row_alias_ids: &HashSet<u32>,
-    clamp_fn_ids: &HashSet<u32>,
-    int_ta_views: &HashMap<u32, i64>,
-    // #7700: locals whose declared type says they hold a number — the
-    // evidence that `u8[k]` is a byte read rather than a property read.
-    numeric_locals: &HashSet<u32>,
+    StrictI32Facts {
+        known_i32_ranged_locals,
+        flat_const_ids,
+        flat_row_alias_ids,
+        clamp_fn_ids,
+        int_ta_views,
+        numeric_locals,
+    }: StrictI32Facts<'_>,
     on_dep: &mut dyn FnMut(u32),
 ) -> bool {
     use perry_hir::{BinaryOp, Expr};
@@ -169,27 +182,40 @@ pub struct StrictWriteFacts {
     int_ta_views: HashMap<u32, i64>,
 }
 
+/// What bounds a written value to an i32.
+#[derive(Clone, Copy)]
+pub(crate) struct StrictWriteInputs<'a> {
+    pub(crate) known_i32_ranged: &'a HashSet<u32>,
+    pub(crate) flat_const_ids: &'a HashSet<u32>,
+    pub(crate) flat_row_alias_ids: &'a HashSet<u32>,
+    pub(crate) clamp_fn_ids: &'a HashSet<u32>,
+    pub(crate) numeric_locals: &'a HashSet<u32>,
+}
+
 /// Judge one write to `id` against the oracle and fold the verdict into `out`.
-#[allow(clippy::too_many_arguments)]
 fn record_strict_write(
     id: u32,
     value: &perry_hir::Expr,
-    known_i32_ranged: &HashSet<u32>,
-    flat_const_ids: &HashSet<u32>,
-    flat_row_alias_ids: &HashSet<u32>,
-    clamp_fn_ids: &HashSet<u32>,
-    numeric_locals: &HashSet<u32>,
+    StrictWriteInputs {
+        known_i32_ranged,
+        flat_const_ids,
+        flat_row_alias_ids,
+        clamp_fn_ids,
+        numeric_locals,
+    }: StrictWriteInputs<'_>,
     out: &mut StrictWriteFacts,
 ) {
     let mut deps: Vec<u32> = Vec::new();
     let strict = is_strictly_i32_bounded_expr(
         value,
-        known_i32_ranged,
-        flat_const_ids,
-        flat_row_alias_ids,
-        clamp_fn_ids,
-        &out.int_ta_views,
-        numeric_locals,
+        StrictI32Facts {
+            known_i32_ranged_locals: known_i32_ranged,
+            flat_const_ids,
+            flat_row_alias_ids,
+            clamp_fn_ids,
+            int_ta_views: &out.int_ta_views,
+            numeric_locals,
+        },
         &mut |d| deps.push(d),
     );
     out.saw_any.insert(id);
@@ -301,27 +327,33 @@ pub fn collect_strictly_i32_bounded_locals(
 /// reads must see a u32-as-double value, not a signed i32. Codegen still keeps
 /// a parallel i32 bit-pattern slot for hot bitwise consumers, and converts
 /// that slot back with `uitofp` for ordinary JS reads.
+///
+/// Only a binding these statements declare qualifies. A parameter holds the
+/// caller's argument, and a captured variable the enclosing function's value,
+/// before the first write here. A write inside a nested closure counts too.
 pub fn collect_unsigned_i32_locals(stmts: &[perry_hir::Stmt]) -> HashSet<u32> {
-    let mut saw_any: HashSet<u32> = HashSet::new();
+    let mut declared: HashSet<u32> = HashSet::new();
     let mut disqualified: HashSet<u32> = HashSet::new();
     walk_writes_for_unsigned_i32(stmts, &mut |id, write| {
         let admitted = match write {
             U32Write::Let {
                 init,
                 mutable: true,
-            } => is_ushr_zero(init),
+            } => {
+                declared.insert(id);
+                is_ushr_zero(init)
+            }
             // An immutable binding has no recurrence to hold.
             U32Write::Let { mutable: false, .. } => return,
             U32Write::Set(value) => is_ushr_zero(value),
             U32Write::Update => false,
         };
-        saw_any.insert(id);
         if !admitted {
             disqualified.insert(id);
         }
     });
-    saw_any.retain(|id| !disqualified.contains(id));
-    saw_any
+    declared.retain(|id| !disqualified.contains(id));
+    declared
 }
 
 /// R-U32-LANE: locals whose every write (the initializer included) is a
@@ -399,10 +431,8 @@ fn walk_writes_for_unsigned_i32(
             Stmt::Expr(e) | Stmt::Throw(e) => {
                 walk_writes_in_expr_for_unsigned_i32(e, on_write);
             }
-            Stmt::Return(opt, _) => {
-                if let Some(e) = opt {
-                    walk_writes_in_expr_for_unsigned_i32(e, on_write);
-                }
+            Stmt::Return(Some(e), _) => {
+                walk_writes_in_expr_for_unsigned_i32(e, on_write);
             }
             Stmt::If {
                 condition,
@@ -485,6 +515,10 @@ fn walk_writes_in_expr_for_unsigned_i32(
             on_write(*id, U32Write::Update);
         }
         _ => {
+            // `walk_expr_children` visits a closure's parameter defaults only.
+            if let Expr::Closure { body, .. } = e {
+                walk_writes_for_unsigned_i32(body, on_write);
+            }
             perry_hir::walker::walk_expr_children(e, &mut |child| {
                 walk_writes_in_expr_for_unsigned_i32(child, on_write);
             });
@@ -512,11 +546,13 @@ pub fn walk_writes_for_strict(
                 record_strict_write(
                     *id,
                     init,
-                    known_i32_ranged,
-                    flat_const_ids,
-                    flat_row_alias_ids,
-                    clamp_fn_ids,
-                    numeric_locals,
+                    StrictWriteInputs {
+                        known_i32_ranged,
+                        flat_const_ids,
+                        flat_row_alias_ids,
+                        clamp_fn_ids,
+                        numeric_locals,
+                    },
                     out,
                 );
                 walk_writes_in_expr_for_strict(
@@ -541,18 +577,16 @@ pub fn walk_writes_for_strict(
                     out,
                 );
             }
-            Stmt::Return(opt, _) => {
-                if let Some(e) = opt {
-                    walk_writes_in_expr_for_strict(
-                        e,
-                        known_i32_ranged,
-                        flat_const_ids,
-                        flat_row_alias_ids,
-                        clamp_fn_ids,
-                        numeric_locals,
-                        out,
-                    );
-                }
+            Stmt::Return(Some(e), _) => {
+                walk_writes_in_expr_for_strict(
+                    e,
+                    known_i32_ranged,
+                    flat_const_ids,
+                    flat_row_alias_ids,
+                    clamp_fn_ids,
+                    numeric_locals,
+                    out,
+                );
             }
             Stmt::If {
                 condition,
@@ -764,11 +798,13 @@ pub fn walk_writes_in_expr_for_strict(
             record_strict_write(
                 *id,
                 value,
-                known_i32_ranged,
-                flat_const_ids,
-                flat_row_alias_ids,
-                clamp_fn_ids,
-                numeric_locals,
+                StrictWriteInputs {
+                    known_i32_ranged,
+                    flat_const_ids,
+                    flat_row_alias_ids,
+                    clamp_fn_ids,
+                    numeric_locals,
+                },
                 out,
             );
             walk_writes_in_expr_for_strict(
@@ -1064,29 +1100,25 @@ pub fn collect_localset_ids_in_stmts_filtered(
                 flat_row_alias_ids,
                 clamp_fn_ids,
             ),
-            Stmt::Return(opt, _) => {
-                if let Some(e) = opt {
-                    collect_localset_ids_in_expr_filtered(
-                        e,
-                        out,
-                        filter,
-                        flat_const_ids,
-                        flat_row_alias_ids,
-                        clamp_fn_ids,
-                    );
-                }
+            Stmt::Return(Some(e), _) => {
+                collect_localset_ids_in_expr_filtered(
+                    e,
+                    out,
+                    filter,
+                    flat_const_ids,
+                    flat_row_alias_ids,
+                    clamp_fn_ids,
+                );
             }
-            Stmt::Let { init, .. } => {
-                if let Some(e) = init {
-                    collect_localset_ids_in_expr_filtered(
-                        e,
-                        out,
-                        filter,
-                        flat_const_ids,
-                        flat_row_alias_ids,
-                        clamp_fn_ids,
-                    );
-                }
+            Stmt::Let { init: Some(e), .. } => {
+                collect_localset_ids_in_expr_filtered(
+                    e,
+                    out,
+                    filter,
+                    flat_const_ids,
+                    flat_row_alias_ids,
+                    clamp_fn_ids,
+                );
             }
             Stmt::If {
                 condition,
@@ -1306,9 +1338,7 @@ pub fn collect_localset_ids_in_expr_filtered(
     };
     // Every caller of this walker passes `filter: None` (the only entry point
     // is `collect_localset_ids_in_stmts`), so the `Some` arm below never runs.
-    // It keeps its shape rather than being deleted; an empty numeric-local set
-    // is the conservative answer if it is ever revived (#7700).
-    let no_numeric_locals: HashSet<u32> = HashSet::new();
+    // It keeps its shape rather than being deleted (#7700).
     match e {
         Expr::LocalSet(id, value) => {
             match filter {
@@ -1319,7 +1349,6 @@ pub fn collect_localset_ids_in_expr_filtered(
                         flat_const_ids,
                         flat_row_alias_ids,
                         clamp_fn_ids,
-                        &no_numeric_locals,
                     ) => {}
                 _ => {
                     out.insert(*id);

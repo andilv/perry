@@ -17,8 +17,7 @@
 
 use super::{jsvalue_eq, string_view_from_bits};
 use crate::value::{
-    POINTER_TAG, SHORT_STRING_DATA_MASK, SHORT_STRING_LEN_MASK, SHORT_STRING_LEN_SHIFT,
-    SHORT_STRING_MAX_LEN, SHORT_STRING_TAG, STRING_TAG,
+    POINTER_TAG, SHORT_STRING_MAX_LEN, SHORT_STRING_TAG, STRING_TAG, short_string_parts,
 };
 
 const SSO_UPPER: u64 = SHORT_STRING_TAG >> 48;
@@ -32,21 +31,6 @@ pub(super) enum StrKey {
     Short { len: u32, data: u64 },
     /// Heap string whose GC header was validated as `GC_TYPE_STRING`.
     Heap { ptr: *const u8, len: u32 },
-}
-
-/// `(byte_len, data)` of an inline string, with every byte at or past `len`
-/// cleared, so two encodings of the same content compare equal as words even
-/// if a producer left stale bytes in the unused tail — the byte-wise decode
-/// this replaces only ever read the first `len` bytes.
-#[inline(always)]
-fn sso_parts(bits: u64) -> (u32, u64) {
-    let len = ((bits & SHORT_STRING_LEN_MASK) >> SHORT_STRING_LEN_SHIFT) as u32;
-    let live = if len as usize >= SHORT_STRING_MAX_LEN {
-        SHORT_STRING_DATA_MASK
-    } else {
-        (1u64 << (len * 8)) - 1
-    };
-    (len, bits & live)
 }
 
 /// Heap bytes `[ptr, ptr+len)` against an inline string's data word.
@@ -108,15 +92,25 @@ impl StrKey {
     pub(super) fn decode(bits: u64) -> Option<Self> {
         match bits >> 48 {
             SSO_UPPER => {
-                let (len, data) = sso_parts(bits);
+                if crate::value::is_growing_string_bits(bits) {
+                    let flat = crate::value::JSValue::from_bits(bits).as_string_ptr();
+                    let (ptr, len) =
+                        unsafe { (crate::string::string_data(flat), (*flat).byte_len) };
+                    return Some(StrKey::Heap { ptr, len });
+                }
+                let (len, data) = short_string_parts(bits);
                 Some(StrKey::Short { len, data })
             }
             STRING_UPPER => {
-                // Not SSO, so the view points into the heap string itself and
-                // outlives `scratch`.
-                let mut scratch = [0u8; SHORT_STRING_MAX_LEN];
-                let (ptr, len) = string_view_from_bits(bits, &mut scratch)?;
-                Some(StrKey::Heap { ptr, len })
+                // The tag names a live string: only its null payload is not one.
+                let header =
+                    (bits & crate::value::POINTER_MASK) as *const crate::string::StringHeader;
+                crate::string::is_valid_string_ptr(header).then(|| unsafe {
+                    StrKey::Heap {
+                        ptr: crate::string::string_data(header),
+                        len: (*header).byte_len,
+                    }
+                })
             }
             _ => None,
         }
@@ -144,7 +138,7 @@ impl StrKey {
         }
         match entry_bits >> 48 {
             SSO_UPPER => {
-                let (elen, edata) = sso_parts(entry_bits);
+                let (elen, edata) = short_string_parts(entry_bits);
                 match self {
                     StrKey::Short { len, data } => len == elen && data == edata,
                     StrKey::Heap { ptr, len } => {
@@ -176,8 +170,7 @@ impl StrKey {
     ///
     /// # Safety
     /// `entry_bits` comes from a live StringIndex candidate's bounded entry
-    /// slot with the query's full `map_content_hash`. This is not valid for
-    /// an arbitrary linear-scan entry or a candidate from another digest.
+    /// slot. This is not valid for an arbitrary linear-scan entry.
     #[inline(always)]
     pub(super) unsafe fn matches_indexed(self, key_bits: u64, entry_bits: u64) -> bool {
         if entry_bits == key_bits {
@@ -194,11 +187,7 @@ impl StrKey {
             if stored_len != query_len {
                 return false;
             }
-            // At a fixed length <= one word, the complete digest contains
-            // every byte injectively (including overlapping short words).
-            // Full-digest membership plus equal length proves equality;
-            // different lengths can collide and were rejected above.
-            return query_len <= 8 || self.eq_heap(data, stored_len);
+            return self.eq_heap(data, stored_len);
         }
         // SSO keeps masked-tail equality; legacy pointer strings and Symbols
         // retain the generic representation and identity guards.
@@ -219,48 +208,66 @@ impl StrKey {
     }
 }
 
+/// What a lookup of a string key leaves for the insert or the deletion after it.
+/// Two words of 32 bits: it returns in one register.
+#[derive(Clone, Copy)]
+pub(super) struct Found {
+    index: i32,
+    hash: u32,
+}
+
+impl Found {
+    /// The entry offset, or -1.
+    #[inline(always)]
+    pub(super) fn entry(self) -> i32 {
+        self.index
+    }
+
+    /// The key's bucket hash. 0 says that the general path decided without one;
+    /// a key that hashes to it is only hashed again.
+    #[inline(always)]
+    pub(super) fn hash(self) -> Option<u32> {
+        (self.hash != 0).then_some(self.hash)
+    }
+}
+
 /// Lookup for an admitted canonical string in an existing large Map. The
 /// query is validated once; indexed candidates carry their insertion proof.
 /// A missing layout or invalid query is still decided by the general path.
 #[inline(never)]
-pub(super) unsafe fn find_indexed(map: *const super::MapHeader, key_bits: u64) -> i32 {
-    let Some(key) = StrKey::decode(key_bits) else {
-        return super::find_key_index_cold(map, f64::from_bits(key_bits));
-    };
-    let Some(store) = (*map).store.as_ref() else {
-        return super::find_key_index_cold(map, f64::from_bits(key_bits));
+pub(super) unsafe fn find_indexed(map: *const super::MapHeader, key_bits: u64) -> Found {
+    let (Some(key), Some(store)) = (StrKey::decode(key_bits), (*map).store.as_ref()) else {
+        let index = super::find_key_index_cold(map, f64::from_bits(key_bits)).max(-1);
+        return Found { index, hash: 0 };
     };
     let used = (*map).used;
     let entries = super::entries_ptr(map);
-    let hash = key.content_hash();
-    // The query representation is fixed before checking any candidate. Each
-    // callback carries only that representation's real fields.
-    match key {
-        StrKey::Heap { ptr, len } => store
-            .strings
-            .find(
-                hash,
-                #[inline(always)]
-                |i| {
-                    i < used
-                        && (StrKey::Heap { ptr, len })
-                            .matches_indexed(key_bits, entries.add(i as usize * 2).read().to_bits())
-                },
-            )
-            .map_or(-1, |i| i as i32),
-        StrKey::Short { len, data } => store
-            .strings
-            .find(
-                hash,
-                #[inline(always)]
-                |i| {
-                    i < used
-                        && (StrKey::Short { len, data })
-                            .matches_indexed(key_bits, entries.add(i as usize * 2).read().to_bits())
-                },
-            )
-            .map_or(-1, |i| i as i32),
-    }
+    let hash = super::string_bucket_hash(key.content_hash());
+    let index = store
+        .strings
+        .find(
+            hash,
+            #[inline(always)]
+            |i| {
+                if i >= used {
+                    return false;
+                }
+                let entry_bits = entries.add(i as usize * 2).read().to_bits();
+                entry_bits == key_bits || same_text(key, key_bits, entry_bits)
+            },
+        )
+        .map_or(-1, |i| i as i32);
+    Found { index, hash }
+}
+
+/// The comparison of a candidate that is not the very same value. Out of line:
+/// its calls would make every lookup save and restore a frame of registers.
+///
+/// # Safety
+/// As [`StrKey::matches_indexed`].
+#[inline(never)]
+unsafe fn same_text(key: StrKey, key_bits: u64, entry_bits: u64) -> bool {
+    key.matches_indexed(key_bits, entry_bits)
 }
 
 #[cfg(test)]

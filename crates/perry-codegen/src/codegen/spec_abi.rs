@@ -1,5 +1,5 @@
-//! Representation-selection Phase 2 (RFC `docs/representation-selection-rfc.md`
-//! §5.4): the specialized calling convention — bounded monomorphization.
+//! Representation-selection Phase 2 (`internals/representation.md`
+//! §4): the specialized calling convention — bounded monomorphization.
 //!
 //! Generalizes the existing three-symbol typed_abi scheme in three directions:
 //!
@@ -40,55 +40,30 @@
 
 pub(crate) use super::param_guard::SpecParamGuard;
 pub(crate) use crate::collectors::SpecParamRep;
-use crate::types::{LlvmType, DOUBLE, I32, I64};
+use crate::types::{DOUBLE, I32, I64, LlvmType};
+
+// A `TaPtr` parameter and what its entry reads through it.
+const _: () = assert!(!crate::runtime_abi::BYTE_CELLS_MOVE);
 
 /// `PERRY_SPECIALIZED_ABI` gate. Default on; `0`/`off`/`false` disables the
 /// whole phase (no specialized entries, no static dispatch). Keyed into the
-/// object cache (`object_cache.rs`) so A/B arms never share objects.
+/// object cache (`object_cache.rs`) so A/B arms never share objects. A build
+/// that is not for speed has no such entries.
 pub(crate) fn spec_abi_enabled() -> bool {
     use std::sync::OnceLock;
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_SPECIALIZED_ABI").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
+        crate::linker::builds_for_speed()
+            && perry_hir::fact_flags::switch_on("PERRY_SPECIALIZED_ABI")
     })
-}
-
-/// `PERRY_SPEC_PRESERVE_NONE` gate (#8175). Default on; `0`/`off`/`false`
-/// keeps specialized entries on the default C convention.
-///
-/// This is a BISECTION knob, not a mode: it exists so both arms of an A/B
-/// come from ONE compiler binary (flip the guard, not the artifact — the
-/// #8175 corpus table's control arm is exactly `=0`), and it is keyed into
-/// both the build cache and the object cache so arms never share objects.
-/// Kill-policy accounting: the OFF state is not an untested branch — it is
-/// the registry-empty configuration that
-/// `a_non_recursive_clone_keeps_the_default_convention` and
-/// `unsupported_targets_keep_the_default_convention` compile end-to-end in
-/// CI, and the parse itself is pinned by `preserve_none_env_parse` below.
-pub(crate) fn spec_preserve_none_enabled() -> bool {
-    use std::sync::OnceLock;
-    static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        preserve_none_env_allows(std::env::var("PERRY_SPEC_PRESERVE_NONE").ok().as_deref())
-    })
-}
-
-/// Pure parse seam for [`spec_preserve_none_enabled`] — the `OnceLock` above
-/// caches per process, so the OFF spelling can only be unit-tested here.
-fn preserve_none_env_allows(value: Option<&str>) -> bool {
-    !matches!(value, Some("0") | Some("off") | Some("false"))
 }
 
 /// Whether `preserve_nonecc` is usable on this target (#8175).
 ///
-/// Same predicate family as `helpers::set_native_roots_for_target` (the
-/// RS4GC target-awareness): aarch64/arm64 and x86-64 have the convention
-/// implemented in LLVM's backends; watchOS `arm64_32` (ILP32) and ARM64
-/// Windows are excluded — the exact pair whose frame model the rest of the
-/// GC stack also refuses. Keep the two predicates' shapes in agreement.
+/// aarch64/arm64 and x86-64 have the convention implemented in LLVM's
+/// backends; watchOS `arm64_32` (ILP32) and ARM64 Windows are excluded. This
+/// is a statement about the calling convention only: which targets are
+/// scanned is `helpers::scan_target`.
 pub(crate) fn preserve_none_target_ok(triple: &str) -> bool {
     let arch_ok = (triple.starts_with("aarch64")
         || triple.starts_with("arm64")
@@ -197,12 +172,12 @@ pub(crate) fn spec_rep_llvm_ty(rep: SpecParamRep) -> LlvmType {
     match rep {
         SpecParamRep::Boxed | SpecParamRep::NumberArray | SpecParamRep::F64 => DOUBLE,
         SpecParamRep::I32 => I32,
-        SpecParamRep::TaPtr { .. } => I64,
+        SpecParamRep::TaPtr { .. } | SpecParamRep::IntOrUndefined { .. } => I64,
     }
 }
 
 /// Specialized-entry symbol: `{public}$spec_<label>_<label>...`. Labels are
-/// `[a-z0-9]`-only (`b`, `i32`, `f64`, `ta<kind>[x<len>]`); the `$` separator
+/// `[a-z0-9]`-only (`b`, `i32`, `f64`, `iu`, `ta<kind>[x<len>]`); the `$` separator
 /// puts the name in the reserved generated-clone namespace (issue #6927 —
 /// the identifier encoder never emits a raw `$`, so no
 /// user-derived public symbol can ever equal a specialized entry). Composed
@@ -210,6 +185,11 @@ pub(crate) fn spec_rep_llvm_ty(rep: SpecParamRep) -> LlvmType {
 pub(crate) fn spec_function_name(public_name: &str, reps: &[SpecParamRep]) -> String {
     let mangle: Vec<String> = reps.iter().map(|r| r.label()).collect();
     format!("{}$spec_{}", public_name, mangle.join("_"))
+}
+
+/// Whether `name` is a symbol [`spec_function_name`] made.
+pub(crate) fn is_spec_entry(name: &str) -> bool {
+    name.contains("$spec_")
 }
 
 /// Element-kind → class name, for stamping `local_types` inside the
@@ -422,20 +402,6 @@ mod tests {
             !forged.contains('$'),
             "encode_identifier must escape `$` out of user names: {forged}"
         );
-    }
-
-    #[test]
-    fn preserve_none_env_parse() {
-        use super::preserve_none_env_allows as allows;
-        // Default ON: unset or any unrecognized spelling.
-        assert!(allows(None));
-        assert!(allows(Some("1")));
-        assert!(allows(Some("on")));
-        assert!(allows(Some("")));
-        // The three OFF spellings, same family as PERRY_SPECIALIZED_ABI.
-        assert!(!allows(Some("0")));
-        assert!(!allows(Some("off")));
-        assert!(!allows(Some("false")));
     }
 
     #[test]

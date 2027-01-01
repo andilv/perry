@@ -3,19 +3,14 @@
 use super::*;
 
 pub(super) fn own_keys(class: &Class) -> Result<OwnKeys, String> {
-    let mut keys = Vec::with_capacity(class.fields.len());
-    for field in &class.fields {
-        if !crate::layout_desc::key_is_atom(&field.name)
-            || field.name == "__proto__"
-            || field.name == "constructor"
-            || keys.iter().any(|(key, _)| key == &field.name)
-        {
-            return Err("literal key outside a closed atom layout".into());
-        }
-        // is_literal_shape checked the exact strict positional constructor.
-        // Its argument values have already been evaluated before allocation.
-        keys.push((FamilyKey::Name(field.name.clone()), true));
-    }
+    // is_literal_shape checked the exact strict positional constructor.
+    // Its argument values have already been evaluated before allocation.
+    let keys = class
+        .literal_layout_keys()
+        .ok_or("literal key outside a closed atom layout")?
+        .into_iter()
+        .map(|key| (FamilyKey::Name(key.to_string()), true))
+        .collect();
     // The strict positional constructor only stores its arguments.
     Ok(OwnKeys {
         keys,
@@ -89,7 +84,7 @@ pub(super) fn retain_late(
 }
 
 pub(super) fn finish(layouts: &mut ProgramLayouts, literals: &BTreeSet<u32>) {
-    for (id, family) in &mut layouts.families {
+    for (id, family) in layouts.families.iter_mut() {
         if !literals.contains(id) {
             continue;
         }
@@ -135,7 +130,7 @@ pub(super) fn record_keys(layouts: &mut ProgramLayouts, keys: BTreeMap<u32, Vec<
     layouts.digest.hash(&mut digest);
     keys.hash(&mut digest);
     layouts.digest = digest.finish();
-    layouts.literal_keys = keys;
+    layouts.literal_keys = keys.into();
 }
 
 #[cfg(test)]
@@ -197,10 +192,12 @@ mod tests {
         );
         assert!(family.slot_count > family.own_count);
         for (slot, key) in ["first", "second", "next"].iter().enumerate() {
-            assert!(family
-                .keys
-                .iter()
-                .any(|(k, at)| k == *key && *at == slot as u32));
+            assert!(
+                family
+                    .keys
+                    .iter()
+                    .any(|(k, at)| k == *key && *at == slot as u32)
+            );
         }
         assert!(
             family.variants.is_empty(),
@@ -213,10 +210,10 @@ mod tests {
         let (hir, layouts, id) = fixture();
         let walk = hir.functions.iter().find(|f| f.name == "walk").unwrap();
         let node = walk.params[0].id;
-        let candidates = receiver_candidates(&hir, &layouts);
+        let candidates = receiver_groups(&hir, &layouts);
         assert_eq!(
-            candidates.get(&node),
-            Some(&id),
+            candidates.candidate(&layouts, node),
+            Some(id),
             "loop receiver must have a candidate"
         );
         let mut reassigned = false;
@@ -329,8 +326,8 @@ mod tests {
             .wrapping_add(crate::runtime_abi::LAYOUT_ROW_BIAS)
             & crate::runtime_abi::LAYOUT_ROW_MASK;
         assert!(
-            row >= crate::runtime_abi::NATIVE_LAYOUT_ROWS
-                && row < crate::runtime_abi::LAYOUT_ROW_LIMIT,
+            (crate::runtime_abi::NATIVE_LAYOUT_ROWS..crate::runtime_abi::LAYOUT_ROW_LIMIT)
+                .contains(&row),
             "literal family must carry an ordinary static DPA word"
         );
         assert!(
@@ -504,7 +501,7 @@ mod tests {
             layouts.literal_families.is_empty(),
             "a parameter's shared keys are not creation-linked late stores"
         );
-        assert!(receiver_candidates(&hir, &layouts).is_empty());
+        assert!(receiver_groups(&hir, &layouts).0.is_empty());
     }
 
     #[test]
@@ -518,6 +515,46 @@ mod tests {
         assert!(hir.classes.iter().any(Class::is_literal_shape));
         let layouts = compute([("closed.ts", &hir)], true, &BTreeMap::new());
         assert!(layouts.literal_families.is_empty());
-        assert!(receiver_candidates(&hir, &layouts).is_empty());
+        assert!(receiver_groups(&hir, &layouts).0.is_empty());
+    }
+
+    /// A deleted key keeps its literal on the fixed layout, whatever the keys
+    /// are called: `constructor` is an ordinary own key of a literal.
+    #[test]
+    fn a_literal_with_a_constructor_key_has_the_facts_layout() {
+        let ast = perry_parser::parse_typescript(
+            "const value = { a: 1, constructor: 2, c: 3 }; console.log(value.c);",
+            "ctor-key.ts",
+        )
+        .unwrap();
+        let hir = perry_hir::lower_module(&ast, "ctor-key", "ctor-key.ts").unwrap();
+        let class = hir.classes.iter().find(|c| c.is_literal_shape()).unwrap();
+        let birth = ["a", "constructor", "c"].map(String::from).to_vec();
+        let facts = BTreeMap::from([(
+            class.id,
+            FactsLate {
+                birth: birth.clone(),
+                late: Vec::new(),
+                deleted: true,
+            },
+        )]);
+        let layouts = compute_image_with_facts(
+            [("ctor-key.ts", &hir)],
+            true,
+            true,
+            &BTreeMap::new(),
+            &facts,
+            &FromHir,
+        );
+        let family = &layouts.families[&class.id];
+        for (slot, key) in birth.iter().enumerate() {
+            assert!(
+                family
+                    .keys
+                    .iter()
+                    .any(|(k, at)| k == key && *at == slot as u32),
+                "{key} at {slot}"
+            );
+        }
     }
 }

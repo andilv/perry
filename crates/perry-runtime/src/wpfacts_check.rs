@@ -15,8 +15,8 @@
 //! prebuilt runtime (`PERRY_NO_AUTO_OPTIMIZE`) must link its witnesses too.
 //! Release codegen never calls it.
 
-use crate::object::ObjectHeader;
 use crate::StringHeader;
+use crate::object::ObjectHeader;
 
 const TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
 const POINTER_TAG: u64 = 0x7FFD_0000_0000_0000;
@@ -93,6 +93,7 @@ fn string_bytes(ptr: *const StringHeader) -> Option<Vec<u8>> {
 /// The bytes of a key in an object's key list, without materializing or
 /// interning anything (heap string or SSO immediate).
 fn key_value_bytes(bits: u64) -> Option<Vec<u8>> {
+    let bits = crate::value::flat_string_bits(bits);
     match bits & TAG_MASK {
         STRING_TAG => string_bytes((bits & POINTER_MASK) as *const StringHeader),
         SHORT_STRING_TAG => {
@@ -241,7 +242,7 @@ macro_rules! check_field {
     // a literal family keeps its late keys and names class 0, so its objects
     // carry the family descriptor word of the proven class instead, or, after
     // an out-of-order optional fill, a sibling of it (the same keys at the
-    // same slots in another order).
+    // same slots in another order, and what the object steps to from there).
     //
     // R-DEL-HOLE (FAM-SLOT) and R-WORD-UNSTABLE: a class with a literal
     // family is admitted by the family alone, with or without the object's
@@ -252,10 +253,11 @@ macro_rules! check_field {
     // object. An object that carries the class id on an ordinary record was
     // born off the family (its delete compacts, its late keys take the next
     // free slot) and is refused.
+    // The siblings are asked last: a shape seen for the first time is walked.
     let admitted = ids.iter().any(|&c| {
-        crate::object::layout_desc::word_is_on_class_family(word, c)
+        crate::object::layout_desc::word_is_class_family_layout(word, c)
             || (c == cid && !crate::object::layout_desc::class_has_literal_family(c))
-    });
+    }) || ids.iter().any(|&c| is_on_class(cid, word, c));
     if !admitted {
         field_failure!(site, key, key_name,
             "F4 receiver set",
@@ -363,7 +365,6 @@ macro_rules! check_field {
 /// receiver class ids (a private `[ncids x i32]` constant); `slot` names the key, `off` is the
 /// byte offset from the object the access used. Returns 0.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub extern "C" fn perry_wpfacts_check_field(
     obj: f64,
     value: f64,
@@ -450,6 +451,44 @@ pub extern "C" fn perry_wpfacts_check_call_miss(
     );
 }
 
+/// Is an object with class id `cid` and layout word `word` one of class
+/// `class`, on the layout the facts give it?
+fn is_on_class(cid: u32, word: u32, class: u32) -> bool {
+    crate::object::layout_desc::word_is_on_class_family(word, class)
+        || (class == cid && !crate::object::layout_desc::class_has_literal_family(class))
+}
+
+/// Can `value` be an object of class `class` (1 or 0)? This is a claim about
+/// the value alone, not about its layout: an object of a literal family that
+/// left the family names no class, so it is accepted for any such class.
+#[unsafe(no_mangle)]
+pub extern "C" fn perry_wpfacts_is_class_object(value: f64, class: i32) -> i32 {
+    use crate::object::layout_desc::{class_has_literal_family, word_is_off_families};
+    let bits = value.to_bits();
+    if bits & TAG_MASK != POINTER_TAG {
+        return 0;
+    }
+    let addr = (bits & POINTER_MASK) as usize;
+    if crate::value::addr_class::is_handle_band(addr)
+        || unsafe {
+            crate::value::addr_class::try_read_tracked_gc_header_of_type(
+                addr,
+                crate::gc_object_type_pat!(),
+            )
+        }
+        .is_none()
+    {
+        return 0;
+    }
+    let (cid, word) = unsafe {
+        let h = &*(addr as *const ObjectHeader);
+        (h.class_id, h.parent_class_id)
+    };
+    let class = class as u32;
+    let left_family = cid == 0 && class_has_literal_family(class) && word_is_off_families(word);
+    i32::from(is_on_class(cid, word, class) || left_family)
+}
+
 /// A site whose lowering checked its proof inline (a method switch over the
 /// proven receiver classes, a static call's guard, a dispatch-tower layout
 /// recheck) found a value outside it: `value` is what it found.
@@ -516,8 +555,7 @@ mod tests {
 
 /// Raw metadata ABI used only by the compile-time verification mode.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn perry_verify_facts_field(
+pub(crate) unsafe extern "C" fn perry_verify_facts_field(
     obj: f64,
     value: f64,
     key: i64,
@@ -538,8 +576,7 @@ pub unsafe extern "C" fn perry_verify_facts_field(
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn zzz_perry_verify_facts_field(
+pub(crate) unsafe extern "C" fn zzz_perry_verify_facts_field(
     obj: f64,
     value: f64,
     key: i64,
@@ -612,6 +649,44 @@ pub extern "C" fn perry_verify_facts_entry(site: i64, site_len: i64) {
     Witness::raw(site, site_len).fail("inactive body", "body entered".into())
 }
 
+/// The kind bit (`perry_hir::ValueKinds`) of a value, for the witness of what
+/// a read or call evaluates to. It allocates nothing and runs no code.
+fn value_kind_bit(value: f64) -> u32 {
+    let bits = value.to_bits();
+    match kind_of(bits) {
+        K_BOOL if bits & 0xFF == 4 => 1 << 2,
+        K_BOOL => 1 << 7,
+        K_OBJ => {
+            let is = |v: f64| v.to_bits() == crate::value::TAG_TRUE;
+            if crate::builtins::arithmetic::js_value_typeof_tag(value)
+                == crate::builtins::arithmetic::ValueTypeofTag::Function as u32
+            {
+                1 << 8
+            } else if is(crate::array::js_array_is_array(value)) {
+                1 << 9
+            } else if is(crate::object::js_util_types_is_typed_array(value)) {
+                1 << 10
+            } else {
+                1 << 11
+            }
+        }
+        primitive => primitive,
+    }
+}
+
+/// A read or call evaluated to a value outside the kinds the facts give it.
+#[unsafe(no_mangle)]
+pub extern "C" fn perry_verify_facts_value(value: f64, kinds: i64, site: i64, site_len: i64) {
+    CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let bit = value_kind_bit(value);
+    if i64::from(bit) & kinds == 0 {
+        Witness::raw(site, site_len).receiver(value.to_bits()).fail(
+            "value kinds",
+            format!("kind {bit:#x}, {}", describe(value.to_bits())),
+        )
+    }
+}
+
 /// Diagnostic startup only. Witnesses themselves neither inspect the environment
 /// nor register process callbacks on the passing path.
 #[unsafe(no_mangle)]
@@ -643,14 +718,15 @@ mod life_regions;
 /// LIFE I3: the census's fresh-header event and the region measurement.
 #[cfg(perry_gc_instruments)]
 pub(crate) use life_regions::{
-    born as life_regions_born, evacuated as life_regions_evacuated, exit as life_regions_exit,
-    on as life_regions_on,
+    born as life_regions_born, exit as life_regions_exit, on as life_regions_on,
+    unseen as life_regions_unseen,
 };
 pub(crate) mod records;
 mod report;
 use report::Witness;
 
 fn key_matches(bits: u64, expected: &[u8]) -> bool {
+    let bits = crate::value::flat_string_bits(bits);
     match bits & TAG_MASK {
         STRING_TAG => unsafe {
             let ptr = (bits & POINTER_MASK) as *const StringHeader;
@@ -676,6 +752,9 @@ pub(crate) mod family;
 
 /// VFRECV1: the proven direct method call witness. Declared after every other item.
 mod method;
+
+/// A proven call of a built-in member, checked against the member it reads.
+mod builtin_member;
 
 /// VFPROM1: a native `promise<T>` settlement checked against its payload kind.
 mod native_promise;

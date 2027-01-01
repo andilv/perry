@@ -28,7 +28,7 @@ crate::perry_thread_local! {
 /// literal site word and one module-global slot. The host resets the range
 /// at every restore.
 const IMAGE_WORDS: usize = 4;
-static mut IMAGE: [u64; IMAGE_WORDS] = [0; IMAGE_WORDS];
+static mut REALM_IMAGE: [u64; IMAGE_WORDS] = [0; IMAGE_WORDS];
 const TEMPLATE_WORD: usize = 0;
 const REGEX_WORD: usize = 1;
 const MODULE_GLOBAL: usize = 2;
@@ -37,11 +37,11 @@ const CLASS_BEGIN: u32 = 0x0B7E_D000;
 const CLASS_END: u32 = 0x0B7E_E000;
 
 fn image_range() -> (usize, usize) {
-    let begin = std::ptr::addr_of_mut!(IMAGE) as usize;
+    let begin = std::ptr::addr_of_mut!(REALM_IMAGE) as usize;
     (begin, begin + IMAGE_WORDS * 8)
 }
 fn image_word(index: usize) -> *mut u64 {
-    unsafe { (std::ptr::addr_of_mut!(IMAGE) as *mut u64).add(index) }
+    unsafe { (std::ptr::addr_of_mut!(REALM_IMAGE) as *mut u64).add(index) }
 }
 
 unsafe extern "C" {
@@ -512,7 +512,7 @@ fn reloadleak_line(
 ) {
     let mut by_type: std::collections::BTreeMap<u8, (usize, usize)> = Default::default();
     for &a in reached {
-        let h = unsafe { &*((a - crate::gc::GC_HEADER_SIZE) as *const crate::gc::GcHeader) };
+        let h = unsafe { &*crate::gc::header_from_trusted_user_ptr(a as *const u8) };
         let e = by_type.entry(h.obj_type).or_default();
         e.0 += 1;
         e.1 += h.size as usize;
@@ -550,21 +550,43 @@ fn reloadleak_line(
     }
     eprintln!(
         "RELOADLEAK doc={realm} records={} static={} protoword={} ext={} cache={} old={} seen={} classid={} nullproto={} canon_published={canon} backings={backings} rss_kb={}",
-        recs.len(), b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], rss_kb()
+        recs.len(),
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        rss_kb()
     );
     if !prev.is_empty() {
         let before: HashSet<u32> = prev.iter().map(|r| r.0).collect();
         for r in recs.iter().filter(|r| !before.contains(&r.0)) {
             eprintln!(
                 "RELOADLEAK-NEW doc={realm} id={:#x} flags={:#04x} proto_id={:#x} proto_cell={:#x} keys={:#x} n={} static={} keys_realm={}",
-                r.0, r.1, r.2, r.3, r.4, r.5, r.6, crate::gc::test_creation_realm(r.4 as usize)
+                r.0,
+                r.1,
+                r.2,
+                r.3,
+                r.4,
+                r.5,
+                r.6,
+                crate::gc::test_creation_realm(r.4 as usize)
             );
         }
     }
     let a = crate::object::shapes::reloadleak_facts_audit();
     eprintln!(
         "RELOADLEAK-FACTS doc={realm} by_facts={} occupied={} facts_ids={} facts_dead={} facts_mismatch={} ids_minted={} records={} misses={}",
-        a[0], a[5], a[1], a[2], a[3], a[4], recs.len(),
+        a[0],
+        a[5],
+        a[1],
+        a[2],
+        a[3],
+        a[4],
+        recs.len(),
         crate::object::shapes::RELOADLEAK_FACTS_MISSES.load(std::sync::atomic::Ordering::Relaxed)
     );
     *prev = recs;

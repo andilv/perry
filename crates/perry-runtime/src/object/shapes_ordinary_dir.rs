@@ -1,6 +1,6 @@
 //! Reads through an agent's ordinary shape directory: its address, its
 //! property-atom index, and the positional key front of a record.
-use super::{ShapeSlab, PROTO_ID_PER_OBJECT};
+use super::{PROTO_ID_PER_OBJECT, ShapeSlab};
 use crate::array::ArrayHeader;
 use crate::codegen_abi::LayoutWord;
 
@@ -112,6 +112,34 @@ pub(crate) unsafe fn plain_positional_key_words(
     ))
 }
 
+/// [`plain_positional_key_words`] as a key view with its trie node, for a list
+/// wide enough to be asked through its index. Declined where a listed name may
+/// still not be a present property (a private entry, a deleted key's hole).
+///
+/// # Safety
+/// As [`positional_key_words`].
+pub(crate) unsafe fn plain_positional_keys(
+    dir: *const u8,
+    shape_id: LayoutWord,
+) -> Option<(crate::object::ObjectKeys, u32)> {
+    let (_, bound) = plain_positional_key_words(dir, shape_id)?;
+    let r = ShapeSlab::ordinary_record_in(dir, shape_id)?;
+    if r.summary()
+        & (super::super::key_attrs::SUMMARY_PRIVATE | super::super::key_attrs::SUMMARY_HOLES)
+        != 0
+    {
+        return None;
+    }
+    Some((
+        crate::object::ObjectKeys::with_node(
+            r.keys as usize as *mut ArrayHeader,
+            r.logical_key_count,
+            r.keys_node(),
+        ),
+        bound as u32,
+    ))
+}
+
 /// A record's canonical keys array, for [`positional_key_words`]: its words
 /// are asked only once POSBOUND is known to be nonzero, so the front-offset
 /// arithmetic runs only on the path that reads a key.
@@ -130,6 +158,10 @@ impl PositionalKeys {
     /// asked, never `+8`.
     #[inline(always)]
     pub(crate) unsafe fn words(&self) -> *const u64 {
+        debug_assert!(
+            !self.0.is_null(),
+            "words() of a record without a keys array"
+        );
         crate::array::array_elements_ptr(self.0) as *const u64
     }
 }

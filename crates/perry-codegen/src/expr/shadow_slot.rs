@@ -5,7 +5,7 @@
 //! `crate::expr::X` call paths resolve unchanged.
 use super::*;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 
 use perry_hir::{BinaryOp, Expr, UnaryOp};
 
@@ -23,7 +23,15 @@ use crate::types::{I32, I64, PTR};
 /// `js_closure_get_capture_bits` returns 0 and every subsequent boxed-capture
 /// read/write silently no-ops. Returns `None` when the body has no closure
 /// pointer at all (top-level functions/methods).
+///
+/// A body of `codegen::env_free` may run without a function object: asking for
+/// it there is a compiler error.
 pub(crate) fn try_current_closure_ptr_value(ctx: &mut FnCtx<'_>) -> Option<String> {
+    assert!(
+        !ctx.closure_object_unread,
+        "{} reads its function object",
+        ctx.func.name
+    );
     if let Some(slot) = ctx.current_closure_slot.clone() {
         // The slot is an `i64` root home holding the raw closure pointer
         // (`codegen/closure.rs`); its reload is already decoded.
@@ -286,10 +294,9 @@ pub(crate) fn emit_shadow_slot_bind_for_local(ctx: &mut FnCtx<'_>, local_id: u32
     if ctx.boxed_vars.contains(&local_id)
         && !ctx.module_globals.contains_key(&local_id)
         && !ctx.shadow_slot_map.contains_key(&local_id)
+        && let Some(slot) = ctx.func.reserve_shadow_slot()
     {
-        if let Some(slot) = ctx.func.reserve_shadow_slot() {
-            ctx.shadow_slot_map.insert(local_id, slot);
-        }
+        ctx.shadow_slot_map.insert(local_id, slot);
     }
     let Some(slot_idx) = ctx.shadow_slot_map.get(&local_id).copied() else {
         return;
@@ -315,7 +322,7 @@ pub(crate) fn emit_shadow_slot_bind_for_local(ctx: &mut FnCtx<'_>, local_id: u32
 /// a local.
 pub(crate) fn emit_shadow_slot_bind_ptr(ctx: &mut FnCtx<'_>, slot_idx: u32, slot_ptr: &str) {
     ctx.shadow_slots_bound.insert(slot_idx);
-    if crate::codegen::helpers::native_stack_roots_enabled() {
+    if crate::codegen::helpers::scan_roots() {
         // Kept temporarily as a textual marker: LlFunction's final stack-map
         // lowering records `slot_idx -> slot_ptr` and removes this call.
         // The slot needs no insertion barrier: budgeted collections rescan it

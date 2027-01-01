@@ -36,11 +36,12 @@
 //! mutation (`publish_primary`), so there is no pairing to get wrong.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::agent::{AgentId, PRIMARY_AGENT};
+use crate::async_hook_slots::AsyncResourceIds;
 use crate::promise::Promise;
 
 /// Which JS API produced an entry. The class decides which phase runs it and
@@ -97,6 +98,8 @@ pub(super) struct Entry {
     pub(super) seq: u64,
     /// The delay `Timeout.refresh()` re-applies, and an interval's period.
     pub(super) delay_ms: u64,
+    /// The `_idleStart` the program wrote since the timer was last started.
+    pub(super) written_start: Option<f64>,
     pub(super) refed: bool,
     /// `Class::Promise` only.
     pub(super) promise: *mut Promise,
@@ -107,6 +110,9 @@ pub(super) struct Entry {
     /// The `Timeout`/`Immediate` object the callback runs with as `this`, or
     /// `TAG_UNDEFINED` when there is none. A GC root like `callback`/`args`.
     pub(super) js_handle: f64,
+    /// The callback runs with an object as `this` though there is no handle
+    /// (`Receiver::Job`).
+    pub(super) job_receiver: bool,
     pub(super) args: Vec<f64>,
     pub(super) context: crate::async_context::AsyncContextSnapshot,
     pub(super) async_id: u64,
@@ -124,20 +130,31 @@ pub(super) struct Entry {
 // (`release_entries_in_freed_ranges`).
 unsafe impl Send for Entry {}
 
+/// Which timer it is and when it is due.
+pub(super) struct Due {
+    pub(super) id: i64,
+    pub(super) class: Class,
+    pub(super) deadline: Instant,
+    pub(super) delay_ms: u64,
+}
+
 impl Entry {
     /// A callback entry with everything but the scheduling fields filled in.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn callback(
-        id: i64,
-        class: Class,
-        deadline: Instant,
-        delay_ms: u64,
+        Due {
+            id,
+            class,
+            deadline,
+            delay_ms,
+        }: Due,
         callback: i64,
         js_handle: f64,
         args: Vec<f64>,
         context: crate::async_context::AsyncContextSnapshot,
-        async_id: u64,
-        trigger_async_id: u64,
+        AsyncResourceIds {
+            async_id,
+            trigger_async_id,
+        }: AsyncResourceIds,
         scheduled: Option<super::ref_states::ScheduledTimerId>,
     ) -> Self {
         // SNAPK4 census: the entry names the init that queued it.
@@ -154,11 +171,13 @@ impl Entry {
             deadline,
             seq: 0,
             delay_ms,
+            written_start: None,
             refed: true,
             promise: std::ptr::null_mut(),
             value: 0.0,
             callback,
             js_handle,
+            job_receiver: false,
             args,
             context,
             async_id,
@@ -167,8 +186,21 @@ impl Entry {
         }
     }
 
-    /// A copy of an interval entry to put back in the heap while the popped
-    /// one is dispatched. libuv re-arms a repeating timer before calling its
+    /// Whether the program holds a `Timeout` that can start this one-shot again.
+    pub(super) fn is_one_shot_of_program(&self) -> bool {
+        self.class == Class::Timeout && self.js_handle.to_bits() != crate::value::TAG_UNDEFINED
+    }
+
+    /// `Timeout._idleStart`: the loop clock, in milliseconds since `origin`, from
+    /// which the delay counts.
+    pub(super) fn idle_start(&self, origin: Instant) -> f64 {
+        self.written_start.unwrap_or_else(|| {
+            let due = self.deadline.saturating_duration_since(origin).as_millis() as f64;
+            due - self.delay_ms as f64
+        })
+    }
+
+    /// A copy of a fired entry for the store while the popped one is dispatched. libuv re-arms a repeating timer before calling its
     /// callback, so `clearInterval` from inside the callback has something to
     /// cancel; the dispatching copy is rooted separately for the call.
     ///
@@ -186,11 +218,13 @@ impl Entry {
             deadline: self.deadline,
             seq: 0,
             delay_ms: self.delay_ms,
+            written_start: None,
             refed: self.refed,
             promise: self.promise,
             value: self.value,
             callback: self.callback,
             js_handle: self.js_handle,
+            job_receiver: self.job_receiver,
             args: self.args.clone(),
             context: self.context.clone(),
             async_id: self.async_id,
@@ -214,11 +248,13 @@ impl Entry {
             deadline,
             seq: 0,
             delay_ms: 0,
+            written_start: None,
             refed,
             promise,
             value,
             callback: 0,
             js_handle: f64::from_bits(crate::value::TAG_UNDEFINED),
+            job_receiver: false,
             args: Vec::new(),
             context: {
                 #[allow(unused_mut)]
@@ -236,6 +272,9 @@ impl Entry {
         }
     }
 }
+
+/// `AgentTimers::phase` and `AgentTimers::firing_interval`.
+pub(super) type PhaseState = (Option<(Instant, u64)>, i64);
 
 /// One agent's timers. Everything here belongs to one JS heap.
 #[derive(Default)]
@@ -266,6 +305,11 @@ pub(super) struct AgentTimers {
     poll_staged: VecDeque<(usize, u64)>,
     by_id: BTreeMap<i64, usize>,
     next_seq: u64,
+    /// The clock read and the `seq_horizon` of the latest timers phase.
+    /// Still set when the phase is over: an old one bounds nothing.
+    phase: Option<(Instant, u64)>,
+    /// The interval whose callback the timers phase runs, or 0.
+    firing_interval: i64,
 }
 
 impl AgentTimers {
@@ -486,9 +530,9 @@ impl AgentTimers {
     ///
     /// `horizon` is the phase's snapshot boundary: an entry created during the
     /// phase has `seq >= horizon` and waits for the next iteration, as in Node.
-    /// A newly created entry's deadline is never earlier than the phase clock
-    /// read, so it can only ever be the *last* of the due entries — stopping at
-    /// it therefore skips nothing that was already due.
+    /// The deadline of such an entry is always after the phase's clock read: a
+    /// delay is at least 1 ms, and `set_idle_start` sees to it too. Stopping at
+    /// one therefore skips nothing that was already due.
     /// Ref state does not gate *firing*: an unref'd timer whose deadline has
     /// passed runs like any other, and only fails to run when nothing keeps the
     /// loop alive to reach this phase at all — which is exactly Node's rule
@@ -512,6 +556,15 @@ impl AgentTimers {
             return None;
         }
         self.heap_detach(index);
+        if self.slab[index].as_ref()?.is_one_shot_of_program() {
+            // Node looks at a one-shot again after its callback, so `refresh()`
+            // in there arms it. Until then it is in the slab and in no heap.
+            let mut fired = self.slab[index].take()?;
+            let mut kept = fired.duplicate_for_rearm();
+            kept.written_start = fired.written_start;
+            self.slab[index] = Some(kept);
+            return Some(fired);
+        }
         self.take(index)
     }
 
@@ -611,6 +664,79 @@ impl AgentTimers {
         self.next_seq
     }
 
+    /// Start a timers phase at `now` and return its horizon.
+    pub(super) fn begin_phase(&mut self, now: Instant) -> u64 {
+        self.phase = Some((now, self.next_seq));
+        self.firing_interval = 0;
+        self.next_seq
+    }
+
+    /// The phase a nested loop interrupts, for `restore_phase`.
+    pub(super) fn phase_state(&self) -> PhaseState {
+        (self.phase, self.firing_interval)
+    }
+
+    pub(super) fn restore_phase(&mut self, (phase, firing_interval): PhaseState) {
+        self.phase = phase;
+        self.firing_interval = firing_interval;
+    }
+
+    /// The callback of a timer returned or threw, and its microtasks run next.
+    /// Node has started an interval anew by then: `set_idle_start` reaches it
+    /// again.
+    ///
+    /// Returns a `kept` one-shot ([`Entry::is_one_shot_of_program`]) that is over:
+    /// the callback did not arm it again, and a clear took it out itself. The
+    /// caller drops the entry after it released the store.
+    pub(super) fn end_callback(&mut self, id: i64, kept: bool) -> Option<Entry> {
+        self.firing_interval = 0;
+        if !kept {
+            return None;
+        }
+        let index = *self.by_id.get(&id)?;
+        let entry = self.slab.get(index)?.as_ref()?;
+        if entry.heap_pos != NO_POS {
+            return None;
+        }
+        self.take(index)
+    }
+
+    /// The async resource of a timer that `kept_start::refresh` started. False
+    /// when an `init` hook has cleared the timer.
+    pub(super) fn set_resource(
+        &mut self,
+        id: i64,
+        context: crate::async_context::AsyncContextSnapshot,
+        ids: AsyncResourceIds,
+    ) -> bool {
+        let Some(&index) = self.by_id.get(&id) else {
+            return false;
+        };
+        let Some(entry) = self.slab_entry_mut(index) else {
+            return false;
+        };
+        entry.context = context;
+        entry.async_id = ids.async_id;
+        entry.trigger_async_id = ids.trigger_async_id;
+        true
+    }
+
+    /// The next entry of the phase that `begin_phase` started. An interval is
+    /// armed again before its callback runs, as libuv does (`uv_timer_again`,
+    /// then `timer_cb`), so that the callback's own `clearInterval` cancels it.
+    /// Arming it afterwards would revive an interval the callback had cleared.
+    pub(super) fn next_of_phase(&mut self, now: Instant, horizon: u64) -> Option<Entry> {
+        self.firing_interval = 0;
+        let mut entry = self.pop_due(now, horizon)?;
+        if entry.class == Class::Interval {
+            self.firing_interval = entry.id;
+            // The #10447 pin moves into the armed copy, which is the live timer
+            // from here on.
+            self.rearm_interval(entry.duplicate_for_rearm(), now);
+        }
+        Some(entry)
+    }
+
     /// Remove the entry with `id`, if its class is admitted by `accept`.
     pub(super) fn remove_by_id(
         &mut self,
@@ -678,7 +804,9 @@ impl AgentTimers {
             return true;
         }
         let class = entry.class;
-        if class.is_timer() {
+        if class.is_timer() && entry.heap_pos == NO_POS {
+            entry.refed = refed;
+        } else if class.is_timer() {
             self.heap_detach(index);
             self.slab[index].as_mut().expect("live entry").refed = refed;
             self.heap_push(index);
@@ -715,9 +843,48 @@ impl AgentTimers {
         {
             let entry = self.slab[index].as_mut().expect("live entry");
             entry.deadline = now + delay;
+            entry.written_start = None;
             entry.seq = self.next_seq;
         }
         self.next_seq += 1;
+        self.heap_push(index);
+        true
+    }
+
+    /// [`Entry::idle_start`] of a timer in the store.
+    pub(super) fn idle_start(&self, id: i64, origin: Instant) -> Option<f64> {
+        let entry = self.slab.get(*self.by_id.get(&id)?)?.as_ref()?;
+        entry.class.is_timer().then(|| entry.idle_start(origin))
+    }
+
+    /// Writing `Timeout._idleStart` moves the deadline. The timer keeps its
+    /// place among those of the same deadline, as in Node's lists. Node starts
+    /// an interval anew after its callback, so a write in there has no effect.
+    pub(super) fn set_idle_start(&mut self, id: i64, origin: Instant, start: f64) -> bool {
+        let Some(&index) = self.by_id.get(&id) else {
+            return false;
+        };
+        let Some(entry) = self.slab.get(index).and_then(|e| e.as_ref()) else {
+            return false;
+        };
+        if !entry.class.is_timer() || entry.heap_pos == NO_POS || id == self.firing_interval {
+            return false;
+        }
+        // A negative sum is long due; the cast saturates. A start beyond this
+        // century waits like any other, and stays inside the clock's range.
+        const FAR_MS: f64 = 4e12;
+        let due = (start + entry.delay_ms as f64).ceil().min(FAR_MS) as u64;
+        let mut deadline = origin + std::time::Duration::from_millis(due);
+        // Armed since the phase began: not for this phase, so not due in it.
+        if let Some((now, horizon)) = self.phase
+            && entry.seq >= horizon
+        {
+            deadline = deadline.max(now + std::time::Duration::from_millis(1));
+        }
+        self.heap_detach(index);
+        let entry = self.slab[index].as_mut().expect("live entry");
+        entry.deadline = deadline;
+        entry.written_start = Some(start);
         self.heap_push(index);
         true
     }
@@ -782,7 +949,7 @@ impl AgentTimers {
         self.slab
             .iter()
             .flatten()
-            .filter(|e| matches!(e.class, Class::Timeout | Class::Interval))
+            .filter(|e| matches!(e.class, Class::Timeout | Class::Interval) && e.heap_pos != NO_POS)
             .count()
     }
 
@@ -833,31 +1000,6 @@ impl AgentTimers {
             .flatten()
             .filter(|e| e.class == class)
             .max_by_key(|e| e.seq)
-    }
-
-    /// Rebuild the partition keeping only the entries `keep` admits.
-    #[cfg(test)]
-    pub(super) fn test_retain(&mut self, keep: impl Fn(&Entry) -> bool) {
-        let kept: Vec<Entry> = self
-            .slab
-            .iter_mut()
-            .filter_map(|slot| slot.take())
-            .filter(|entry| keep(entry))
-            .collect();
-        self.test_clear();
-        for entry in kept {
-            match entry.class {
-                c if c.is_timer() => {
-                    self.insert_timer(entry);
-                }
-                Class::Pending => {
-                    self.insert_pending(entry);
-                }
-                _ => {
-                    self.insert_check(entry);
-                }
-            };
-        }
     }
 
     /// Slab length, for the incremental GC scan's index walk.
@@ -987,7 +1129,7 @@ fn take_primary_entries_from_store(
     store: &Mutex<Store>,
     freed: &crate::arena::thread_exit::FreedRanges,
 ) -> Vec<Entry> {
-    let dead = {
+    {
         let mut store = store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -999,8 +1141,7 @@ fn take_primary_entries_from_store(
             publish_primary(timers);
         }
         dead
-    };
-    dead
+    }
 }
 
 fn entry_in_freed_ranges(freed: &crate::arena::thread_exit::FreedRanges, entry: &Entry) -> bool {

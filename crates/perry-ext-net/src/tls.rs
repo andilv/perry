@@ -3,37 +3,39 @@
 //! the 2000-line gate. The handshake itself runs over the socket's turnloop
 //! handle (`turnloop_tls_io`).
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
-use perry_ffi::{js_array_get, js_array_length, ArrayHeader, JsValue};
+use perry_ffi::{ArrayHeader, JsValue, js_array_get, js_array_length};
 // `rustls` is this crate's own direct dependency — the same rustls 0.23
 // `turnloop-tls` re-exports, which is why the config types unify with
 // `turnloop_tls_io`'s `Arc<rustls::ClientConfig>`.
 use rustls::client::danger::ServerCertVerifier;
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 
 #[derive(Clone, Default)]
 pub(crate) struct TlsClientConfigData {
-    ca: Option<Vec<Vec<u8>>>,
-    cert: Vec<u8>,
-    key: Vec<u8>,
+    context: ClientContext,
     alpn_protocols: Vec<Vec<u8>>,
-    version_mask: i32,
     custom_identity: bool,
     /// The host an empty `servername` leaves to verify; no SNI is sent.
     pub(crate) host_without_sni: Option<String>,
-    /// With `rejectUnauthorized: false`, the verifier a rejecting client would
-    /// run. It decides `socket.authorized` once the handshake is done.
-    audit: Option<Arc<dyn ServerCertVerifier>>,
+    /// The verifier of a rejecting client. With `rejectUnauthorized: false` it
+    /// decides `socket.authorized` once the handshake is done.
+    verifier: Option<Arc<NodeVerifier>>,
 }
 
 impl TlsClientConfigData {
-    pub(crate) fn for_cached_config(
-        audit: Option<Arc<dyn ServerCertVerifier>>,
-        certificate_pem: Vec<u8>,
-    ) -> Self {
+    pub(crate) fn for_cached_config(verifier: Arc<NodeVerifier>, certificate_pem: Vec<u8>) -> Self {
         Self {
-            audit,
-            cert: certificate_pem,
+            verifier: Some(verifier),
+            context: ClientContext {
+                identity: Identity {
+                    cert: vec![certificate_pem],
+                    ..Identity::default()
+                },
+                ..ClientContext::default()
+            },
             ..Self::default()
         }
     }
@@ -42,28 +44,23 @@ impl TlsClientConfigData {
             values.capacity() * std::mem::size_of::<Vec<u8>>()
                 + values.iter().map(Vec::capacity).sum::<usize>()
         }
-        self.ca.as_ref().map_or(0, vectors)
-            + self.cert.capacity()
-            + self.key.capacity()
+        self.context.ca.as_ref().map_or(0, vectors)
+            + vectors(&self.context.identity.cert)
+            + vectors(&self.context.identity.key)
             + vectors(&self.alpn_protocols)
     }
 
-    /// The configuration an **in-process** caller needs: an ALPN list, and
-    /// everything else left at the platform default.
-    ///
-    /// Every other constructor reads JS values (`ca`, `cert`, `key`,
-    /// `secureContext`), which a caller with no options object cannot produce.
-    /// `http2.connect('https://…')` is that caller: it has an authority and a
-    /// protocol requirement and nothing else, and before this it had no way to
-    /// say so — which is the whole reason `turnloop_tls_io` exposed only a
-    /// server installer.
-    pub(crate) fn for_alpn(alpn_protocols: Vec<Vec<u8>>, ca: Vec<Vec<u8>>) -> Self {
+    /// The configuration of a caller with its own ALPN list, such as
+    /// `http2.connect`. With `custom_identity` it judges the name itself.
+    pub(crate) fn for_alpn(
+        alpn_protocols: Vec<Vec<u8>>,
+        context: ClientContext,
+        custom_identity: bool,
+    ) -> Self {
         Self {
             alpn_protocols,
-            // `None` and `Some(vec![])` are different answers: `None` keeps the
-            // platform roots, an empty explicit list would trust nothing. Node
-            // draws the same line for an absent `ca`.
-            ca: (!ca.is_empty()).then_some(ca),
+            context,
+            custom_identity,
             ..Self::default()
         }
     }
@@ -88,19 +85,26 @@ unsafe fn value_bytes(value: f64) -> Option<Vec<u8>> {
     }
 }
 
-unsafe fn material_list(value: f64) -> Option<Vec<Vec<u8>>> {
+/// The texts of a `key`, `cert` or `ca` option: one, or an array of them, where
+/// a key may be `{ pem }`.
+pub(crate) unsafe fn material_list(value: f64) -> Option<Vec<Vec<u8>>> {
     unsafe {
         let js = JsValue::from_bits(value.to_bits());
         if js.is_undefined() || js.is_null() {
             return Some(Vec::new());
         }
         if is_array(value) {
-            let array = crate::unbox_pointer(value) as *const ArrayHeader;
+            // Reading `pem` runs the program.
+            let scope = perry_ffi::TransientRootScope::enter();
+            let array = scope.root_nanbox(value);
+            let array = || crate::unbox_pointer(array.get()) as *const ArrayHeader;
             let mut out = Vec::new();
-            for index in 0..js_array_length(array) {
-                out.extend(material_list(f64::from_bits(
-                    js_array_get(array, index).bits(),
-                ))?);
+            for index in 0..js_array_length(array()) {
+                let item = f64::from_bits(js_array_get(array(), index).bits());
+                out.extend(match material_list(item) {
+                    Some(texts) => texts,
+                    None => vec![value_bytes(perry_ffi::runtime_get(item, b"pem"))?],
+                });
             }
             return Some(out);
         }
@@ -108,33 +112,48 @@ unsafe fn material_list(value: f64) -> Option<Vec<Vec<u8>>> {
     }
 }
 
-unsafe fn is_empty_material(value: f64) -> bool {
+pub(crate) unsafe fn is_empty_material(value: f64) -> bool {
     let js = JsValue::from_bits(value.to_bits());
     js.is_undefined()
         || js.is_null()
         || (js.is_any_string() && unsafe { value_bytes(value) }.is_some_and(|text| text.is_empty()))
 }
 
-unsafe fn option_value(options: f64, secure_context: f64, name: &str) -> Option<f64> {
+/// The PEM texts a `ca` option trusts, or the configured default ones. `None`
+/// leaves the system's roots.
+pub(crate) unsafe fn trusted_ca(option: Option<f64>) -> Option<Vec<Vec<u8>>> {
+    unsafe extern "C" {
+        fn js_tls_default_ca_is_configured() -> i32;
+        fn js_tls_get_ca_certificates(ca_type: f64) -> f64;
+    }
     unsafe {
-        crate::get_object_value_field(options, name).and_then(|value| {
-            let js = JsValue::from_bits(value.to_bits());
-            if js.is_undefined() {
-                crate::get_object_value_field(secure_context, name)
-            } else {
-                Some(value)
-            }
-        })
+        // Node reads a falsy `ca` as absent; an empty array trusts nothing.
+        option
+            .filter(|value| !is_empty_material(*value))
+            .and_then(|value| material_list(value))
+            .or_else(|| {
+                (js_tls_default_ca_is_configured() != 0).then(|| {
+                    let undefined = f64::from_bits(JsValue::UNDEFINED.bits());
+                    material_list(js_tls_get_ca_certificates(undefined))
+                })?
+            })
     }
 }
 
-unsafe fn parse_alpn(value: f64) -> Vec<Vec<u8>> {
+/// `ALPNProtocols`: an array of names, or the wire format in one buffer.
+///
+/// # Safety
+/// `value` is a live NaN-boxed JS value.
+pub unsafe fn parse_alpn(value: f64) -> Vec<Vec<u8>> {
     unsafe {
         if is_array(value) {
-            let array = crate::unbox_pointer(value) as *const ArrayHeader;
-            return (0..js_array_length(array))
+            // Reading a short name allocates.
+            let scope = perry_ffi::TransientRootScope::enter();
+            let array = scope.root_nanbox(value);
+            let array = || crate::unbox_pointer(array.get()) as *const ArrayHeader;
+            return (0..js_array_length(array()))
                 .filter_map(|index| {
-                    let item = f64::from_bits(js_array_get(array, index).bits());
+                    let item = f64::from_bits(js_array_get(array(), index).bits());
                     crate::jsvalue_to_socket_bytes(item)
                 })
                 .collect();
@@ -157,55 +176,108 @@ unsafe fn parse_alpn(value: f64) -> Vec<Vec<u8>> {
     }
 }
 
-unsafe fn tls_client_config_data(options: f64) -> TlsClientConfigData {
+/// An option that Node takes by copying the options: only an own enumerable
+/// property, `undefined` included. It is read once.
+unsafe fn copied_option(options: f64, name: &'static str) -> Option<f64> {
+    unsafe extern "C" {
+        fn js_object_property_is_enumerable(object: f64, key: f64) -> f64;
+    }
+    if !JsValue::from_bits(options.to_bits()).is_pointer() {
+        return None;
+    }
+    let scope = perry_ffi::TransientRootScope::enter();
+    let options = scope.root_nanbox(options);
+    let key = JsValue::from_string_ptr(perry_ffi::alloc_string(name).as_raw());
+    // SAFETY: the caller's options are rooted, and the key is used at once.
     unsafe {
-        let secure_context = crate::get_object_value_field(options, "secureContext")
-            .unwrap_or_else(|| f64::from_bits(JsValue::UNDEFINED.bits()));
-        // Node reads a falsy `ca` as absent; an empty array trusts nothing.
-        let mut ca = option_value(options, secure_context, "ca")
-            .filter(|value| !is_empty_material(*value))
-            .and_then(|value| material_list(value));
-        if ca.is_none() {
-            unsafe extern "C" {
-                fn js_tls_default_ca_is_configured() -> i32;
-                fn js_tls_get_ca_certificates(ca_type: f64) -> f64;
-            }
-            if js_tls_default_ca_is_configured() != 0 {
-                ca = material_list(js_tls_get_ca_certificates(f64::from_bits(
-                    JsValue::UNDEFINED.bits(),
-                )));
-            }
+        let given = js_object_property_is_enumerable(options.get(), f64::from_bits(key.bits()));
+        (given.to_bits() == JsValue::TRUE.bits())
+            .then(|| perry_ffi::runtime_get(options.get(), name.as_bytes()))
+    }
+}
+
+/// `options.rejectUnauthorized` of a client, for every client that has the
+/// option: `None` when it is not given, else whether an unauthorized server is
+/// refused. As in Node only the literal `false` accepts one.
+///
+/// # Safety
+/// `options` is a live JS value.
+pub unsafe fn reject_unauthorized(options: f64) -> Option<bool> {
+    let value = unsafe { copied_option(options, "rejectUnauthorized") }?;
+    Some(value.to_bits() != JsValue::FALSE.bits())
+}
+
+/// `options.checkServerIdentity` of a client. Throws Node's error for one that
+/// is no function.
+///
+/// # Safety
+/// `options` is a live JS value.
+pub unsafe fn identity_callback(options: f64) -> Option<f64> {
+    unsafe extern "C" {
+        fn js_runtime_describe_received(value: f64) -> f64;
+    }
+    // SAFETY: the value is described before the next allocation.
+    unsafe {
+        let callback = copied_option(options, "checkServerIdentity")?;
+        if !crate::payload_socket::is_callback(callback) {
+            let received = crate::jsvalue_to_owned_string(js_runtime_describe_received(callback));
+            perry_ffi::throw_with_code(
+                &format!(
+                    "The \"options.checkServerIdentity\" property must be of type function. Received {}",
+                    received.unwrap_or_default()
+                ),
+                "ERR_INVALID_ARG_TYPE",
+                perry_ffi::ErrorKind::TypeError,
+            );
         }
-        let cert = option_value(options, secure_context, "cert")
-            .and_then(|value| value_bytes(value))
-            .unwrap_or_default();
-        let key = option_value(options, secure_context, "key")
-            .and_then(|value| value_bytes(value))
-            .unwrap_or_default();
-        let alpn_protocols = option_value(options, secure_context, "ALPNProtocols")
-            .map(|value| parse_alpn(value))
-            .unwrap_or_default();
-        unsafe extern "C" {
-            fn js_tls_effective_version_mask(options: f64) -> i32;
-        }
+        Some(callback)
+    }
+}
+
+unsafe fn tls_client_config_data(options: f64) -> TlsClientConfigData {
+    let scope = perry_ffi::TransientRootScope::enter();
+    let options = scope.root_nanbox(options);
+    // SAFETY: `options` is live, and each value read is used at once.
+    unsafe {
+        let context = ClientContext::read(options.get());
+        let option = |name| crate::get_object_value_field(options.get(), name);
         TlsClientConfigData {
-            ca,
-            cert,
-            key,
-            alpn_protocols,
-            version_mask: js_tls_effective_version_mask(options),
-            custom_identity: option_value(options, secure_context, "checkServerIdentity")
-                .is_some_and(|value| {
+            context,
+            alpn_protocols: option("ALPNProtocols")
+                .map_or_else(Vec::new, |value| parse_alpn(value)),
+            custom_identity: copied_option(options.get(), "checkServerIdentity").is_some_and(
+                |value| {
                     let js = JsValue::from_bits(value.to_bits());
                     !js.is_undefined() && !js.is_null()
-                }),
-            host_without_sni: None,
-            audit: None,
+                },
+            ),
+            ..TlsClientConfigData::default()
         }
     }
 }
 
-fn protocol_versions(mask: i32) -> Vec<&'static rustls::SupportedProtocolVersion> {
+/// The versions of `context`, the fields of a SecureContext, for the side of a
+/// connection that a `secureProtocol` ending in `other_side` is not for.
+///
+/// # Safety
+/// `context` is a live JS value.
+pub(crate) unsafe fn context_versions(context: f64, other_side: &str) -> i32 {
+    unsafe extern "C" {
+        fn js_tls_effective_version_mask(options: f64) -> i32;
+    }
+    let scope = perry_ffi::TransientRootScope::enter();
+    let context = scope.root_nanbox(context);
+    // SAFETY: the method is copied before the next allocation.
+    unsafe {
+        let method = perry_ffi::runtime_get(context.get(), b"secureProtocol");
+        match crate::jsvalue_to_owned_string(method) {
+            Some(method) if method.ends_with(other_side) => perry_ffi::TLS_VERSIONS_NONE,
+            _ => js_tls_effective_version_mask(context.get()),
+        }
+    }
+}
+
+pub(crate) fn protocol_versions(mask: i32) -> Vec<&'static rustls::SupportedProtocolVersion> {
     let mask = if mask == 0 { 0b11 } else { mask };
     let mut versions = Vec::new();
     if mask & 0b10 != 0 {
@@ -231,57 +303,19 @@ unsafe fn signal_is_pre_aborted(options: f64) -> bool {
     }
 }
 
-#[cfg(not(any(target_os = "wasi", target_os = "ios", target_os = "android")))]
-unsafe fn tls_preflight(port: u16, servername: &str, options: f64) -> i32 {
-    unsafe {
-        unsafe extern "C" {
-            fn js_tls_client_preflight(
-                port: f64,
-                servername_ptr: *const u8,
-                servername_len: usize,
-                options: f64,
-            ) -> i32;
-        }
-        js_tls_client_preflight(port as f64, servername.as_ptr(), servername.len(), options)
-    }
-}
-
-#[cfg(any(target_os = "wasi", target_os = "ios", target_os = "android"))]
-unsafe fn tls_preflight(_port: u16, _servername: &str, _options: f64) -> i32 {
-    // This hook selects callbacks on an in-process stdlib TLS server. WASI,
-    // iOS and Android do not link that server (perry-stdlib's `tls` module is
-    // desktop only), so nothing defines `js_tls_client_preflight` there and a
-    // program importing `node:http` did not link. rustls still negotiates
-    // SNI/ALPN on the wire.
-    0
-}
-
-fn preflight_error(code: i32) -> &'static str {
-    match code {
-        1 => "ERR_TLS_ALPN_CALLBACK_INVALID_RESULT",
-        2 => concat!(
-            "ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL:",
-            "ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL"
-        ),
-        3 => "ERR_TLS_SNI_CALLBACK_FAILED",
-        _ => "ERR_TLS_HANDSHAKE_FAILED",
-    }
-}
-
 #[cfg(test)]
 #[path = "tls/rejection_tests.rs"]
 mod rejection_tests;
 
-mod node_verifier;
-pub(crate) use node_verifier::node_cause;
-pub use node_verifier::{certificate_common_name, NodeVerifier};
-mod openssl_chain;
-mod permissive;
-pub use permissive::AcceptAnyChain;
-
-fn signature_algorithms() -> rustls::crypto::WebPkiSupportedAlgorithms {
-    rustls::crypto::ring::default_provider().signature_verification_algorithms
-}
+mod algorithms;
+mod client_context;
+pub(crate) mod identity;
+pub use algorithms::Algorithms;
+pub use client_context::ClientContext;
+pub use identity::Identity;
+pub use perry_tls_session::verify::permissive::AcceptAnyChain;
+pub use perry_tls_session::verify::{NodeVerifier, certificate_common_name};
+pub(crate) use perry_tls_session::verify::{openssl_chain, permissive};
 
 /// The rustls client configuration Node's options describe. `turnloop_tls_io`
 /// drives its unbuffered session with it directly; splitting it out of the old
@@ -300,18 +334,20 @@ pub(crate) fn build_client_config(
     if !verify {
         return client_config_with(Arc::new(AcceptAnyChain), data);
     }
-    client_config_with(Arc::new(node_verifier(data)), data)
+    let verifier = data.and_then(|data| data.verifier.clone());
+    let verifier = verifier.unwrap_or_else(|| Arc::new(node_verifier(data)));
+    client_config_with(verifier, data)
 }
 
 impl TlsClientConfigData {
-    pub(crate) fn drop_audit(&mut self) {
-        self.audit = None;
+    pub(crate) fn drop_verifier(&mut self) {
+        self.verifier = None;
     }
 
-    /// Keep the rejecting client's verifier for a session that will not reject,
-    /// until the handshake has read it: it can hold a root store of its own.
-    pub(crate) fn with_audit(mut self) -> Self {
-        self.audit = Some(Arc::new(node_verifier(Some(&self))));
+    /// Keep the rejecting client's verifier until the handshake has read it: it
+    /// can hold a root store of its own.
+    pub(crate) fn with_verifier(mut self) -> Self {
+        self.verifier = Some(Arc::new(node_verifier(Some(&self))));
         self
     }
 }
@@ -320,9 +356,28 @@ impl TlsClientConfigData {
 /// `ca` option when given, else the system's roots.
 fn node_verifier(data: Option<&TlsClientConfigData>) -> NodeVerifier {
     let skip_hostname = data.is_some_and(|data| data.custom_identity);
-    match data.and_then(|data| data.ca.as_deref()) {
-        Some(ca) => NodeVerifier::new(rustls::RootCertStore::empty().into(), ca, skip_hostname),
-        None => NodeVerifier::new(system_root_store(), &[], skip_hostname),
+    let context = data.map(|data| &data.context);
+    let (built_in, ca) = trust(
+        context.and_then(|context| context.ca.as_deref()),
+        context.map_or(&[], |context| &context.identity.issuers),
+    );
+    let partial = data.and_then(|data| data.context.allow_partial_trust_chain);
+    NodeVerifier::new(built_in, &ca, skip_hostname).allow_partial_chain(partial == Some(true))
+}
+
+/// The built-in roots and the PEM texts to trust with this `ca`, and with the
+/// `issuers` that came in a `pfx`.
+pub(crate) fn trust<'a>(
+    ca: Option<&'a [Vec<u8>]>,
+    issuers: &'a [Vec<u8>],
+) -> (Arc<rustls::RootCertStore>, Cow<'a, [Vec<u8>]>) {
+    match ca {
+        Some(ca) if issuers.is_empty() => (rustls::RootCertStore::empty().into(), ca.into()),
+        Some(ca) => (
+            rustls::RootCertStore::empty().into(),
+            [ca, issuers].concat().into(),
+        ),
+        None => (system_root_store(), issuers.into()),
     }
 }
 
@@ -348,48 +403,76 @@ fn system_root_store() -> Arc<rustls::RootCertStore> {
     root_store
 }
 
+/// Lends the runtime what `getPeerCertificate(true)` needs to know the issuers,
+/// and the exporter of a socket's connection.
+fn lend_verifier() {
+    type SignedBy = unsafe extern "C" fn(*const u8, usize, *const u8, usize) -> i32;
+    type ExportKeyingMaterial =
+        unsafe extern "C" fn(f64, usize, *const u8, usize, *const u8, usize) -> f64;
+    type IssuingRoot = unsafe extern "C" fn(*const u8, usize, i32, &mut *const u8) -> usize;
+    unsafe extern "C" {
+        fn js_tls_lend_verifier(signed_by: SignedBy, issuing_root: Option<IssuingRoot>);
+        fn js_tls_lend_exporter(export: ExportKeyingMaterial);
+    }
+    unsafe extern "C" fn signed_by(
+        certificate: *const u8,
+        certificate_len: usize,
+        issuer: *const u8,
+        issuer_len: usize,
+    ) -> i32 {
+        // SAFETY: the runtime passes two live slices.
+        let (certificate, issuer) = unsafe {
+            (
+                std::slice::from_raw_parts(certificate, certificate_len),
+                std::slice::from_raw_parts(issuer, issuer_len),
+            )
+        };
+        openssl_chain::der_signed_by(certificate, issuer).map_or(-1, i32::from)
+    }
+    unsafe extern "C" fn issuing_root(
+        certificate: *const u8,
+        certificate_len: usize,
+        wanted: i32,
+        root: &mut *const u8,
+    ) -> usize {
+        // SAFETY: the runtime passes a live slice.
+        let certificate = unsafe { std::slice::from_raw_parts(certificate, certificate_len) };
+        let wanted = (wanted >= 0).then_some(wanted == 1);
+        let found = openssl_chain::issuing_root(certificate, system_root_certificates(), wanted);
+        *root = found.map_or(std::ptr::null(), <[u8]>::as_ptr);
+        found.map_or(0, <[u8]>::len)
+    }
+    // SAFETY: the functions keep the contract of the runtime's types.
+    unsafe {
+        js_tls_lend_verifier(signed_by, Some(issuing_root));
+        js_tls_lend_exporter(crate::payload_tls::export_keying_material);
+    }
+}
+
+/// The certificates [`system_root_store`] was made from, of which it keeps only
+/// the name and key. Read on the first `getPeerCertificate(true)` that needs one.
+fn system_root_certificates() -> &'static [rustls::pki_types::CertificateDer<'static>] {
+    #[cfg(target_os = "wasi")]
+    return &[];
+    #[cfg(not(target_os = "wasi"))]
+    {
+        static ROOTS: std::sync::OnceLock<Vec<rustls::pki_types::CertificateDer<'static>>> =
+            std::sync::OnceLock::new();
+        ROOTS.get_or_init(|| rustls_native_certs::load_native_certs().certs)
+    }
+}
+
 fn client_config_with(
     verifier: Arc<dyn ServerCertVerifier>,
     data: Option<&TlsClientConfigData>,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
-    let versions = protocol_versions(data.map_or(0b11, |data| data.version_mask));
-    let builder = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
-    )
-    .with_protocol_versions(&versions)
-    .map_err(|error| format!("tls protocol versions: {error}"))?
-    .dangerous()
-    .with_custom_certificate_verifier(verifier);
-    let mut config = if let Some((certs, key)) = data.and_then(client_auth_material) {
-        builder
-            .with_client_auth_cert(certs, key)
-            .map_err(|error| format!("tls client certificate: {error}"))?
-    } else {
-        builder.with_no_client_auth()
+    let Some(data) = data else {
+        return ClientContext::default().config(verifier).map(Arc::new);
     };
-    if let Some(data) = data {
-        config.alpn_protocols = data.alpn_protocols.clone();
-        config.enable_sni = data.host_without_sni.is_none();
-    }
+    let mut config = data.context.config(verifier)?;
+    config.alpn_protocols = data.alpn_protocols.clone();
+    config.enable_sni = data.host_without_sni.is_none();
     Ok(Arc::new(config))
-}
-
-fn client_auth_material(
-    data: &TlsClientConfigData,
-) -> Option<(
-    Vec<rustls::pki_types::CertificateDer<'static>>,
-    rustls::pki_types::PrivateKeyDer<'static>,
-)> {
-    let mut cert_cursor = std::io::Cursor::new(&data.cert);
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_cursor).flatten().collect();
-    if certs.is_empty() {
-        return None;
-    }
-    let mut key_cursor = std::io::Cursor::new(&data.key);
-    let key = rustls_pemfile::private_key(&mut key_cursor)
-        .ok()
-        .flatten()?;
-    Some((certs, key))
 }
 
 /// The handshake outcome a socket publishes to JS, read out of the turnloop
@@ -400,16 +483,46 @@ pub(crate) struct HandshakeFacts {
     pub(crate) cipher: Option<(String, String)>,
     pub(crate) alpn: Vec<u8>,
     pub(crate) peer: Vec<u8>,
+    pub(crate) issuers: PeerIssuers,
     pub(crate) own_certificate: Vec<u8>,
     pub(crate) authorized: bool,
     /// `socket.authorizationError` when `authorized` is false.
-    pub(crate) authorization_error: &'static str,
+    pub(crate) authorization_error: Option<&'static str>,
+    /// The server does not take this client.
+    pub(crate) refused: bool,
     pub(crate) servername: String,
+    pub(crate) server: bool,
     /// The handshake resumed an earlier session, so no certificate was sent.
     pub(crate) resumed: bool,
-    /// A client session's `checkServerIdentity` step; a server has none. It
-    /// takes `resumed`, and `Err` is what the callback threw.
-    pub(crate) check_identity: Option<fn(f64, bool) -> Result<f64, f64>>,
+    /// A client session's `checkServerIdentity` step; a server has none.
+    pub(crate) check_identity: Option<CheckIdentity>,
+}
+
+/// Takes the socket and [`HandshakeFacts::resumed`]; `Err` is what the callback threw.
+pub(crate) type CheckIdentity = fn(f64, bool) -> Result<f64, f64>;
+
+/// What `getPeerCertificate(true)` looks for the issuers of a peer in, as DER
+/// one after another.
+#[derive(Clone, Default)]
+pub struct PeerIssuers {
+    /// The certificates after the leaf that can be an issuer.
+    pub sent: Vec<u8>,
+    /// Those of `ca` that issued the chain.
+    pub trusted: Vec<u8>,
+    pub trusts_default_roots: bool,
+}
+
+impl PeerIssuers {
+    pub(crate) fn of(chain: &[Vec<u8>], verifier: Option<&NodeVerifier>) -> Self {
+        lend_verifier();
+        Self {
+            sent: openssl_chain::sent_issuers(chain),
+            trusted: verifier
+                .map(|verifier| verifier.trusted_issuers(chain))
+                .unwrap_or_default(),
+            trusts_default_roots: verifier.is_some_and(NodeVerifier::trusts_built_in),
+        }
+    }
 }
 
 impl HandshakeFacts {
@@ -420,27 +533,49 @@ impl HandshakeFacts {
         data: Option<&TlsClientConfigData>,
     ) -> Self {
         let chain = session.peer_certificates().unwrap_or_default();
-        let peer = chain.first().cloned().unwrap_or_default();
-        // A rejecting session has already verified its peer; a server's
-        // `verify` is always set.
-        let verdict = match session.server_name().filter(|_| !verify) {
-            Some(name) => permissive::verdict(
-                data.and_then(|data| data.audit.as_deref()),
-                &chain,
-                name,
-                rustls::pki_types::UnixTime::now(),
-            ),
-            None => Ok(()),
+        let accepted = session.accepted();
+        let verifier = match accepted {
+            Some(accepted) => accepted.trust(),
+            None => data.and_then(|data| data.verifier.as_deref()),
+        };
+        // A rejecting client session has already verified its peer.
+        let client = match (accepted, session.server_name().filter(|_| !verify)) {
+            (Some(accepted), _) => accepted.client(&chain),
+            (None, Some(name)) => {
+                let verdict = permissive::verdict(
+                    verifier.map(|verifier| verifier as _),
+                    &chain,
+                    name,
+                    rustls::pki_types::UnixTime::now(),
+                );
+                crate::server_tls::Client {
+                    authorized: verdict.is_ok(),
+                    error: verdict.err(),
+                    refused: false,
+                }
+            }
+            (None, None) => crate::server_tls::Client {
+                authorized: session.is_client(),
+                error: None,
+                refused: false,
+            },
         };
         Self {
             protocol: session.protocol_version(),
             cipher: session.cipher_names(),
             alpn: session.alpn_protocol().unwrap_or_default(),
-            authorized: verdict.is_ok(),
-            authorization_error: verdict.err().unwrap_or_default(),
-            peer,
-            own_certificate: own_certificate(data),
-            servername: servername.to_string(),
+            authorized: client.authorized,
+            authorization_error: client.error,
+            refused: client.refused,
+            peer: chain.first().cloned().unwrap_or_default(),
+            issuers: PeerIssuers::of(&chain, verifier),
+            own_certificate: accepted
+                .map_or_else(|| own_certificate(data), |accepted| accepted.certificate()),
+            servername: accepted
+                .and_then(|accepted| accepted.requested_name())
+                .unwrap_or(servername)
+                .to_string(),
+            server: !session.is_client(),
             resumed: session.resumed(),
             check_identity: None,
         }
@@ -449,13 +584,11 @@ impl HandshakeFacts {
 
 fn own_certificate(data: Option<&TlsClientConfigData>) -> Vec<u8> {
     data.map(|data| {
-        let mut cursor = std::io::Cursor::new(&data.cert);
-        let certificate = rustls_pemfile::certs(&mut cursor)
+        CertificateDer::pem_slice_iter(data.context.certificate_pem())
             .flatten()
             .next()
             .map(|cert| cert.as_ref().to_vec())
-            .unwrap_or_default();
-        certificate
+            .unwrap_or_default()
     })
     .unwrap_or_default()
 }
@@ -507,8 +640,8 @@ pub unsafe extern "C" fn js_tls_connect(arg1: f64, arg2: f64, arg3: f64, arg4: f
             fn js_net_validate_connect_port(value: f64);
         }
         use crate::{
-            get_object_bool_field, get_object_number_field, get_object_string_field,
-            is_nanboxed_pointer, jsvalue_to_owned_string,
+            get_object_number_field, get_object_string_field, is_nanboxed_pointer,
+            jsvalue_to_owned_string,
         };
         use perry_ffi::JsValue;
 
@@ -528,15 +661,35 @@ pub unsafe extern "C" fn js_tls_connect(arg1: f64, arg2: f64, arg3: f64, arg4: f
             }
             jsvalue_to_owned_string(v)
         };
-        // Cert verification only goes off when the caller says so explicitly —
-        // a missing/undefined flag keeps it on.
-        let explicitly_off = |v: f64| -> bool {
-            let j = JsValue::from_bits(v.to_bits());
-            (j.is_bool() && !j.to_bool()) || (j.is_number() && j.to_number() == 0.0)
-        };
 
         let (host, port, servername, verify, callback_arg, metadata_options_arg);
-        if let Some(h) = as_string(rooted_args[0].get()) {
+        let mut path = None;
+        let legacy = JsValue::from_bits(rooted_args[1].get().to_bits()).is_number();
+        if let Some(name) = as_string(rooted_args[0].get())
+            .filter(|name| !legacy && !name.is_empty() && name.trim().parse::<f64>().is_err())
+        {
+            // Node path form: tls.connect(path[, options][, cb]).
+            let options = [1, 2].into_iter().find(|&index| {
+                let value = rooted_args[index].get();
+                is_nanboxed_pointer(value) && !is_closure(value)
+            });
+            let text = |key| {
+                options.and_then(|index| get_object_string_field(rooted_args[index].get(), key))
+            };
+            host = text("host")
+                .filter(|host| !host.is_empty())
+                .unwrap_or_else(|| "localhost".to_string());
+            servername = text("servername").unwrap_or_default();
+            verify = options
+                .and_then(|index| reject_unauthorized(rooted_args[index].get()))
+                .unwrap_or(true);
+            callback_arg = [1, 2]
+                .into_iter()
+                .find(|&index| is_closure(rooted_args[index].get()));
+            metadata_options_arg = options;
+            port = 0;
+            path = Some(name);
+        } else if let Some(h) = as_string(rooted_args[0].get()) {
             // Legacy Perry positional: (host, port, servername?, verify?).
             let p = JsValue::from_bits(rooted_args[1].get().to_bits());
             if !p.is_number() {
@@ -545,7 +698,7 @@ pub unsafe extern "C" fn js_tls_connect(arg1: f64, arg2: f64, arg3: f64, arg4: f
             port = p.to_number() as u16;
             servername = as_string(rooted_args[2].get()).unwrap_or_else(|| h.clone());
             host = h;
-            verify = !explicitly_off(rooted_args[3].get());
+            verify = rooted_args[3].get().to_bits() != JsValue::FALSE.bits();
             callback_arg = None;
             metadata_options_arg = None;
         } else if JsValue::from_bits(rooted_args[0].get().to_bits()).is_number() {
@@ -557,11 +710,11 @@ pub unsafe extern "C" fn js_tls_connect(arg1: f64, arg2: f64, arg3: f64, arg4: f
             let mut cb_arg: Option<usize> = None;
             for index in [1, 2, 3] {
                 let v = rooted_args[index].get();
-                if opt_host.is_none() {
-                    if let Some(h) = as_string(v) {
-                        opt_host = Some(h);
-                        continue;
-                    }
+                if opt_host.is_none()
+                    && let Some(h) = as_string(v)
+                {
+                    opt_host = Some(h);
+                    continue;
                 }
                 if is_closure(v) {
                     cb_arg = cb_arg.or(Some(index));
@@ -590,9 +743,7 @@ pub unsafe extern "C" fn js_tls_connect(arg1: f64, arg2: f64, arg3: f64, arg4: f
                 .and_then(|index| get_object_string_field(rooted_args[index].get(), "servername"))
                 .unwrap_or_else(|| host.clone());
             verify = opts_arg
-                .and_then(|index| {
-                    get_object_bool_field(rooted_args[index].get(), "rejectUnauthorized")
-                })
+                .and_then(|index| reject_unauthorized(rooted_args[index].get()))
                 .unwrap_or(true);
             callback_arg = cb_arg;
             metadata_options_arg = opts_arg;
@@ -604,45 +755,42 @@ pub unsafe extern "C" fn js_tls_connect(arg1: f64, arg2: f64, arg3: f64, arg4: f
             js_tls_validate_connect_options(rooted_args[0].get());
             if let Some(socket_value) =
                 crate::get_object_value_field(rooted_args[0].get(), "socket")
+                && !JsValue::from_bits(socket_value.to_bits()).is_undefined()
             {
-                if !JsValue::from_bits(socket_value.to_bits()).is_undefined() {
-                    let parent = root_scope.root_nanbox(socket_value);
-                    crate::payload_socket::link(parent.get());
-                    let owner = root_scope
-                        .root_nanbox(crate::payload_socket::new_tls_wrapper(parent.get()));
-                    let host = get_object_string_field(rooted_args[0].get(), "host")
-                        .or_else(|| get_object_string_field(rooted_args[0].get(), "hostname"))
-                        .unwrap_or_else(|| "localhost".to_owned());
-                    let servername = get_object_string_field(rooted_args[0].get(), "servername")
-                        .unwrap_or_else(|| host.clone());
-                    let verify = get_object_bool_field(rooted_args[0].get(), "rejectUnauthorized")
-                        .unwrap_or(true);
-                    let mut config = tls_client_config_data(rooted_args[0].get());
-                    record_start(owner.get(), rooted_args[0].get(), &servername);
-                    if servername.is_empty() {
-                        verify_without_sni(owner.get(), &mut config, host);
-                    }
-                    crate::payload_socket::once(owner.get(), "secureConnect", rooted_args[1].get());
-                    if crate::payload_transport::socket_ptr(crate::payload_socket::link(
-                        parent.get(),
-                    ))
+                let parent = root_scope.root_nanbox(socket_value);
+                let mut config = tls_client_config_data(rooted_args[0].get());
+                crate::payload_socket::link(parent.get());
+                let owner =
+                    root_scope.root_nanbox(crate::payload_socket::new_tls_wrapper(parent.get()));
+                let host = get_object_string_field(rooted_args[0].get(), "host")
+                    .or_else(|| get_object_string_field(rooted_args[0].get(), "hostname"))
+                    .unwrap_or_else(|| "localhost".to_owned());
+                let servername = get_object_string_field(rooted_args[0].get(), "servername")
+                    .unwrap_or_else(|| host.clone());
+                let verify = reject_unauthorized(rooted_args[0].get()).unwrap_or(true);
+                record_start(owner.get(), rooted_args[0].get(), &servername);
+                record_connect_target(owner.get(), &rooted_args);
+                if servername.is_empty() {
+                    verify_without_sni(owner.get(), &mut config, host);
+                }
+                crate::payload_socket::once(owner.get(), "secureConnect", rooted_args[1].get());
+                if crate::payload_transport::socket_ptr(crate::payload_socket::link(parent.get()))
                     .is_err()
-                    {
-                        crate::payload_io::queue_closed_wrapper(owner.get());
-                        return crate::payload_transport::raw_owner(owner.get());
-                    }
-                    let preflight = tls_preflight(0, &servername, rooted_args[0].get());
-                    if preflight != 0 {
-                        defer_failure(owner.get(), preflight_error(preflight));
-                    } else if let Err(message) =
-                        crate::payload_tls::install_client(owner.get(), servername, verify, config)
-                    {
-                        defer_failure(owner.get(), &message);
-                    }
+                {
+                    crate::payload_io::queue_closed_wrapper(owner.get());
                     return crate::payload_transport::raw_owner(owner.get());
                 }
+                let installed =
+                    crate::payload_tls::install_client(owner.get(), servername, verify, config);
+                if let Err(message) = installed {
+                    defer_failure(owner.get(), &message);
+                }
+                return crate::payload_transport::raw_owner(owner.get());
             }
+            path = get_object_string_field(rooted_args[0].get(), "path")
+                .filter(|path| !path.is_empty());
             port = match get_object_number_field(rooted_args[0].get(), "port") {
+                _ if path.is_some() => 0,
                 Some(p) => {
                     js_net_validate_connect_port(p);
                     p as u16
@@ -655,10 +803,13 @@ pub unsafe extern "C" fn js_tls_connect(arg1: f64, arg2: f64, arg3: f64, arg4: f
                 Some(h) if !h.is_empty() => h,
                 _ => "localhost".to_string(),
             };
+            // The server of a path is told no name that the program did not give.
             servername = get_object_string_field(rooted_args[0].get(), "servername")
-                .unwrap_or_else(|| host.clone());
-            verify =
-                get_object_bool_field(rooted_args[0].get(), "rejectUnauthorized").unwrap_or(true);
+                .unwrap_or_else(|| {
+                    path.as_ref()
+                        .map_or_else(|| host.clone(), |_| String::new())
+                });
+            verify = reject_unauthorized(rooted_args[0].get()).unwrap_or(true);
             callback_arg = is_closure(rooted_args[1].get()).then_some(1);
             metadata_options_arg = Some(0);
         } else {
@@ -676,6 +827,7 @@ pub unsafe extern "C" fn js_tls_connect(arg1: f64, arg2: f64, arg3: f64, arg4: f
             metadata_options(),
         ));
         record_start(owner.get(), metadata_options(), &servername);
+        record_connect_target(owner.get(), &rooted_args);
         if servername.is_empty() {
             verify_without_sni(owner.get(), &mut config, host.clone());
         }
@@ -686,16 +838,20 @@ pub unsafe extern "C" fn js_tls_connect(arg1: f64, arg2: f64, arg3: f64, arg4: f
             defer_failure(owner.get(), "ABORT_ERR:The operation was aborted");
             return crate::payload_transport::raw_owner(owner.get());
         }
-        let preflight = tls_preflight(port, &servername, metadata_options());
-        if preflight != 0 {
-            defer_failure(owner.get(), preflight_error(preflight));
-            return crate::payload_transport::raw_owner(owner.get());
-        }
-        let connect_options = root_scope.root_nanbox(crate::payload_lookup::connect_options(
-            metadata_options_arg.map(|index| rooted_args[index].get()),
-            port,
-            &host,
-        ));
+        let connect_options = root_scope.root_nanbox(match &path {
+            Some(path) => {
+                let options =
+                    root_scope.root_nanbox(f64::from_bits(perry_ffi::alloc_object().bits()));
+                let path = crate::payload_events::string(path);
+                crate::payload_transport::own_set(options.get(), "path", path);
+                options.get()
+            }
+            None => crate::payload_lookup::connect_options(
+                metadata_options_arg.map(|index| rooted_args[index].get()),
+                port,
+                &host,
+            ),
+        });
         crate::payload_socket::connect(
             owner.get(),
             connect_options.get(),
@@ -721,8 +877,55 @@ pub unsafe extern "C" fn js_tls_connect(arg1: f64, arg2: f64, arg3: f64, arg4: f
 /// shared name to the bundled registry while their event pump owns ext-net
 /// sockets. Keep generated TLS clients in the same backend as the pump.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_ext_tls_connect(arg1: f64, arg2: f64, arg3: f64, arg4: f64) -> i64 {
+pub(crate) unsafe extern "C" fn js_ext_tls_connect(
+    arg1: f64,
+    arg2: f64,
+    arg3: f64,
+    arg4: f64,
+) -> i64 {
     unsafe { js_tls_connect(arg1, arg2, arg3, arg4) }
+}
+
+/// What the error of a connection that ends too early says of its target.
+pub(crate) const CONNECT_TARGET: [&str; 4] = ["path", "host", "port", "localAddress"];
+
+/// Keeps [`CONNECT_TARGET`] as the arguments of `tls.connect` give it.
+unsafe fn record_connect_target(owner: f64, args: &[perry_ffi::TransientRootedNanbox]) {
+    let scope = perry_ffi::TransientRootScope::enter();
+    let owner = scope.root_nanbox(owner);
+    let target = scope.root_nanbox(f64::from_bits(perry_ffi::alloc_object().bits()));
+    unsafe extern "C" {
+        fn js_value_is_closure(value_bits: i64) -> i32;
+    }
+    for key in CONNECT_TARGET {
+        let mut found = JsValue::UNDEFINED;
+        for (index, arg) in args.iter().enumerate() {
+            let value = JsValue::from_bits(arg.get().to_bits());
+            // A string in front names the path, unless a port follows it.
+            let is_path = index == 0 && !JsValue::from_bits(args[1].get().to_bits()).is_number();
+            let given = match key {
+                "port" if value.is_number() => value,
+                "path" if value.is_any_string() && is_path => value,
+                "host" if value.is_any_string() && !is_path => value,
+                _ if value.is_pointer()
+                    && unsafe { js_value_is_closure(value.bits() as i64) } == 0 =>
+                {
+                    let field = unsafe { crate::get_object_value_field(arg.get(), key) };
+                    field.map_or(JsValue::UNDEFINED, |field| {
+                        JsValue::from_bits(field.to_bits())
+                    })
+                }
+                _ => continue,
+            };
+            if !given.is_undefined() {
+                found = given;
+                break;
+            }
+        }
+        crate::payload_transport::own_set(target.get(), key, f64::from_bits(found.bits()));
+    }
+    let state = crate::payload_socket::state(owner.get());
+    crate::payload_transport::record_set(state, "connectTarget", target.get());
 }
 
 unsafe fn record_start(owner: f64, options: f64, servername: &str) {
@@ -757,7 +960,7 @@ pub(crate) fn defer_failure(owner: f64, message: &str) {
     let (code, message) = message
         .split_once(':')
         .unwrap_or(("ERR_TLS_HANDSHAKE_FAILED", message));
-    let error = scope.root_nanbox(crate::payload_socket::error(code, message));
+    let error = scope.root_nanbox(crate::payload_socket::error(code, message.trim_start()));
     if code == "ABORT_ERR" {
         crate::payload_transport::own_set(
             error.get(),

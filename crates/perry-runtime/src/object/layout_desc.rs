@@ -29,6 +29,8 @@
 //! which no ShapeId carries (object model §3.6; set by `object::shadow`).
 
 mod literal_birth;
+use crate::object::shapes::LayoutFacts;
+pub(crate) use literal_birth::alloc_literal_layout;
 pub use literal_birth::perry_alloc_literal_layout;
 mod optional_family;
 
@@ -38,7 +40,7 @@ pub(crate) mod methods;
 use crate::codegen_abi::{LayoutWord, ShapeId};
 use crate::string::StringHeader;
 use define_field::family_define_own;
-pub(crate) use define_field::{family_define_field, DefinedFill};
+pub(crate) use define_field::{DefinedFill, family_define_field};
 
 /// Bit 30 of the layout word: THE shadow bit (object model §3.6, §6a). One
 /// bit, one meaning, one stamping rule, shared by step 3 and step 4.
@@ -462,6 +464,11 @@ const _: () = assert!(super::shapes::SHAPE_ID_BASE != 0);
 /// (this agent or an earlier one); `None` for 0 and for the carried sentinel.
 #[inline]
 pub(crate) fn registered_layout_id(word: u32) -> Option<u32> {
+    debug_assert_ne!(
+        word,
+        perry_abi::LAYOUT_WORD_UNFIXED,
+        "a descriptor is read before `main` filled its layout word"
+    );
     super::shapes::is_layout_word(word).then_some(word)
 }
 
@@ -657,13 +664,10 @@ unsafe fn image_atom_symbol(atom: *const StaticAtom) -> Option<*mut crate::symbo
 }
 
 mod atoms;
-#[cfg(any(
-    all(feature = "wasm-image-selftest", target_family = "wasm"),
-    all(test, target_os = "windows")
-))]
+pub use atoms::StaticAtom;
+#[cfg(all(feature = "wasm-image-selftest", target_family = "wasm"))]
 use atoms::atom_bounds;
 pub(crate) use atoms::image_atoms;
-pub use atoms::StaticAtom;
 pub(crate) use atoms::{atom_bytes, coloured_atoms, seed_static_atoms, shadow_name_descriptor};
 
 #[path = "layout_desc/lazy_image.rs"]
@@ -680,6 +684,8 @@ pub(crate) use registration::runtime_layout_installed;
 pub(crate) fn registration_installs() -> u32 {
     registration::RUNTIME_LAYOUT_INSTALLS.with(|n| n.get())
 }
+#[cfg(test)]
+pub(crate) use registration::STARTUP_WALK_ROWS;
 pub(crate) use registration::birth_band_desc_rows;
 pub(crate) use registration::layout_key_word;
 pub(crate) use registration::register_function_layout;
@@ -692,8 +698,6 @@ pub(crate) use registration::register_static_layouts_in;
 pub(crate) use registration::verify_skipped_walk;
 #[cfg(test)]
 pub(crate) use registration::walk_leaves_row;
-#[cfg(test)]
-pub(crate) use registration::STARTUP_WALK_ROWS;
 
 /// Allocate an object of a registered layout: the header, `slot_count`
 /// slots holding the hole marker, and the layout word. The caller (a static
@@ -819,6 +823,18 @@ pub(crate) unsafe fn alloc_arguments_layout(
     )
 }
 
+/// [`perry_alloc_layout`] with inline room for one key after the layout's own.
+///
+/// # Safety
+/// As [`perry_alloc_layout`]. Can collect.
+pub(crate) unsafe fn alloc_layout_with_room(desc: *const PerryLayoutDesc) -> *mut ObjectHeader {
+    let Some(id) = layout_word_for_birth(desc) else {
+        eprintln!("Perry internal error: a roomy birth on an unregistered layout");
+        std::process::abort();
+    };
+    alloc_layout_object_sized(&*desc, LayoutWord(id), (*desc).slot_count as usize + 1)
+}
+
 /// Function births alone retain the ordinary inline floor. Keep their
 /// sizing and diagnostic work out of the shared class/literal allocator.
 /// `desc` is the registered layout admitted by function_family_birth.
@@ -878,8 +894,10 @@ unsafe fn finish_layout_object(
     );
     let fields = obj.cast::<u8>().add(slots_first as usize).cast::<u64>();
     for i in 0..slots as usize {
+        // Volatile, or the loop becomes a call to `memset_pattern16`, which
+        // costs more than the few slots of most layouts.
         // GC_STORE_AUDIT(POINTER_FREE): All three stores write the immediate TAG_HOLE to physical object slots. They introduce no pointer/child edge; allocation or rooted object custody surrounds the fill and shape publication follows.
-        *fields.add(i) = crate::value::TAG_HOLE;
+        fields.add(i).write_volatile(crate::value::TAG_HOLE);
     }
     if slots != 0 {
         debug_assert_word_admits(obj, 0, word);
@@ -888,8 +906,8 @@ unsafe fn finish_layout_object(
     // The unpublished header already carries this declared layout. Birth
     // creates carrier duty, not a structural mutation: it must not enter
     // the mutation publisher (which can inspect lazily materialized keys).
-    if !crate::arena::pointer_in_nursery(obj as usize) {
-        super::shapes::note_old_generation_carrier(super::shapes::shape_record_for_word(id));
+    if !crate::arena::cell_in_nursery(obj) {
+        super::shapes::note_carrier_born_old(LayoutWord(id.0));
     }
     super::shapes::store_kind::check_store_facts(obj);
     if d.class_id != 0 {
@@ -964,8 +982,9 @@ pub(crate) const fn layout_key_declares_descriptor(attrs: u8) -> bool {
 /// function-constructed instance with a native ancestor
 /// (`instance_birth::derived_layout`). Its shape is `d`'s key list with that
 /// identity, from the shape tree; `recorded` (the prototype's recorded birth
-/// shape) answers when it is exactly that shape. `None` when `d` is not
-/// registered. Can collect; `proto` stays rooted by the caller.
+/// shape) answers when it is exactly that shape. `room` is for the keys that the
+/// runtime adds to it. `None` when `d` is not registered. Can collect; `proto`
+/// stays rooted by the caller.
 ///
 /// # Safety
 /// `d` is a runtime instance layout; `proto_id` is the identity of the
@@ -975,9 +994,11 @@ pub(crate) unsafe fn alloc_derived_layout_object(
     proto_id: u64,
     proto: &crate::gc::RuntimeHandle<'_>,
     recorded: LayoutWord,
+    room: usize,
 ) -> Option<*mut ObjectHeader> {
     let id = layout_word_for_birth(d)?;
-    let size = super::header::meta_form_alloc_bytes(d.slot_count as usize);
+    let slots = d.slot_count as usize + room;
+    let size = super::header::meta_form_alloc_bytes(slots);
     let obj =
         crate::arena::arena_alloc_gc(size, 8, crate::gc::GC_TYPE_OBJECT).cast::<ObjectHeader>();
     // No collection from here until the newborn carries its shape.
@@ -998,12 +1019,14 @@ pub(crate) unsafe fn alloc_derived_layout_object(
         }
         _ => super::shapes::publish_shape_result(super::shapes::shape_descriptor_intern_with_rep(
             base.keys_view(),
-            base.logical_key_count,
-            base.live_inline_slot_count,
-            0,
-            base.object_kind,
-            base.hole_count,
-            proto_id,
+            LayoutFacts {
+                logical_key_count: base.logical_key_count,
+                live_inline_slot_count: base.live_inline_slot_count,
+                semantic_generation: 0,
+                object_kind: base.object_kind,
+                hole_count: base.hole_count,
+                proto_id,
+            },
             base.summary,
             base.rep,
             &[],
@@ -1023,14 +1046,14 @@ pub(crate) unsafe fn alloc_derived_layout_object(
         },
     );
     let fields = crate::meta_slots_of!(crate::meta_obj_runtime_born!(obj));
-    for i in 0..d.slot_count as usize {
+    for i in 0..slots {
         // GC_STORE_AUDIT(POINTER_FREE): All three stores write the immediate TAG_HOLE to physical object slots. They introduce no pointer/child edge; allocation or rooted object custody surrounds the fill and shape publication follows.
         *fields.add(i) = crate::value::TAG_HOLE;
     }
     debug_assert_word_admits(obj, 0, shape);
     mark_layout_object_facts(obj, d);
-    if !crate::arena::pointer_in_nursery(obj as usize) {
-        super::shapes::note_old_generation_carrier(super::shapes::shape_record_for_word(shape));
+    if !crate::arena::cell_in_nursery(obj) {
+        super::shapes::note_carrier_born_old(shape);
     }
     // The prototype edge lives outside the heap, as for every created birth.
     crate::gc::runtime_shade_external_edge(proto_bits);
@@ -1690,7 +1713,8 @@ pub(crate) fn family_of_class(class_id: u32) -> Option<(u32, *const PerryLayoutD
 /// Every store of a layout word into an object header goes past this check
 /// (debug builds and `shape-fact-audit`; nothing in release). Compiled code stores an optional key
 /// by comparing the word alone (perry-codegen `expr/family_slot.rs`), so the
-/// word itself must promise, for each key whose slot may hold the hole:
+/// word itself must promise that its slot count matches the object's size and,
+/// for each key whose slot may hold the hole:
 ///
 /// * the slot is inside the object, and
 /// * the slot holds the hole unless the object had a key there before, under
@@ -1718,16 +1742,33 @@ pub(crate) unsafe fn debug_assert_word_admits(
 #[cold]
 #[inline(never)]
 unsafe fn check_word_admits(obj: *const ObjectHeader, previous: u32, target: u32) {
-    use super::{key_attrs, shapes};
+    use super::shapes;
     if previous == target || !shapes::is_layout_word(target) {
         return;
     }
     let Some(record) = shapes::shape_record_for_word(LayoutWord(target)) else {
         return;
     };
-    if !super::key_view::summary_may_have_holes(record.summary()) {
-        return;
+    if super::key_view::summary_may_have_holes(record.summary()) {
+        check_optional_slots(obj, previous, target, record);
     }
+    let gc = crate::gc::header_from_trusted_user_ptr(obj.cast());
+    if crate::gc_type_is_object!((*gc).obj_type) {
+        assert!(
+            record.live_inline_slot_count() <= super::object_inline_capacity(obj),
+            "layout {target:#x}: the slot count matches the object's size"
+        );
+    }
+}
+
+/// The optional keys of [`check_word_admits`].
+unsafe fn check_optional_slots(
+    obj: *const ObjectHeader,
+    previous: u32,
+    target: u32,
+    record: super::shapes::ShapeRecordRef,
+) {
+    use super::{key_attrs, shapes};
     let keys = record.keys() as usize as *const crate::array::ArrayHeader;
     let before = shapes::is_layout_word(previous)
         .then(|| shapes::shape_record_for_word(LayoutWord(previous)))
@@ -1878,31 +1919,58 @@ pub(crate) fn word_is_class_family_layout(word: u32, class_id: u32) -> bool {
     !desc.is_null() && family_for_word(word) == Some(desc)
 }
 
-/// Is `word` a fill-last sibling of class `class_id`'s own family layout? An
+/// Is `word` a sibling of class `class_id`'s own family layout: a shape an
+/// object of the family steps to with every family key still at its slot? An
 /// out-of-order optional fill steps a family object to the family's key list
-/// with the filled key last, every key at its slot (`shapes::fill_last`), and
-/// later out-of-order fills step it on the same way. The sibling names no
+/// with the filled key last (`shapes::fill_last`); from there later fills, an
+/// index key, a symbol or a prototype mark step it on. The sibling names no
 /// family descriptor (its positions are not the descriptor's), so the object
-/// is told by the edges: `word` is reached from the family's own word by
-/// fill-last steps.
+/// is told by the steps from the family's own word
+/// (`shapes::family_steps_reach`).
+///
+/// A shape reached once stays reached (its list never changes and its word is
+/// never reissued), so a bounded cache can reuse positive results.
 pub(crate) fn word_is_class_family_sibling(word: u32, class_id: u32) -> bool {
     let Some(declaration) = super::class_registry::declarations::class_declaration(class_id) else {
         return false;
     };
     let desc = declaration.instance_layout;
-    if desc.is_null() {
-        return false;
-    }
+    !desc.is_null() && word_is_family_sibling(word, desc)
+}
+
+fn word_is_family_sibling(word: u32, desc: *const PerryLayoutDesc) -> bool {
     let Some(own) = registered_layout_id(unsafe { load_layout_id(desc) }) else {
         return false;
     };
     let word = layout_id_of_word(word);
-    own != word && super::shapes::fill_last_reaches(LayoutWord(own), LayoutWord(word))
+    if own == word {
+        return false;
+    }
+    SIBLINGS.with(|known| {
+        if known.borrow().contains(&(own, word)) {
+            return true;
+        }
+        if !super::shapes::family_steps_reach(LayoutWord(own), LayoutWord(word)) {
+            return false;
+        }
+        let mut known = known.borrow_mut();
+        if known.len() >= 4096 {
+            known.clear();
+        }
+        known.insert((own, word));
+        true
+    })
+}
+
+crate::perry_thread_local! {
+    /// The `(family word, sibling word)` pairs the fact check has walked.
+    static SIBLINGS: std::cell::RefCell<std::collections::HashSet<(u32, u32)>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 /// Is an object whose layout word is `word` on class `class_id`'s family
 /// for the runtime fact check (F4): on the family's own word
-/// ([`word_is_class_family_layout`]) or a fill-last sibling of it
+/// ([`word_is_class_family_layout`]) or a sibling of it
 /// ([`word_is_class_family_sibling`]), with or without the object's overflow
 /// table? An install shadows the word and keeps its layout id
 /// ([`layout_id_of_word`]), and a delete on a family object installs one
@@ -1911,6 +1979,16 @@ pub(crate) fn word_is_class_family_sibling(word: u32, class_id: u32) -> bool {
 pub(crate) fn word_is_on_class_family(word: u32, class_id: u32) -> bool {
     let word = layout_id_of_word(word);
     word_is_class_family_layout(word, class_id) || word_is_class_family_sibling(word, class_id)
+}
+
+/// Does `word` name no class family, by itself or as a fill-last sibling of a
+/// literal family? A definition over a present key takes a family object to an
+/// ordinary layout, which names neither its class nor its family. The walk
+/// over the image's literal families is for the fact check only.
+pub(crate) fn word_is_off_families(word: u32) -> bool {
+    let word = layout_id_of_word(word);
+    family_for_word(word).is_none()
+        && !literal_birth::families().any(|desc| word_is_family_sibling(word, desc))
 }
 
 /// Does class `class_id` own a literal family (its declaration's instance
@@ -2046,9 +2124,7 @@ pub(crate) unsafe fn adopt_family_layout(obj: *mut ObjectHeader) -> *mut ObjectH
                 super::MetaReason::AdoptFamilyLayout,
             )
         });
-        crate::gc::satb_pre_store(
-            std::ptr::addr_of!((*meta).private_evaluation_brand) as *const u64
-        );
+        crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).private_evaluation_brand));
         (*meta).private_evaluation_brand = brand.get_nanbox_u64();
         crate::gc::runtime_write_barrier_slot(
             meta as usize,
@@ -2296,6 +2372,7 @@ pub(crate) fn note_family_relink(previous: LayoutWord, id: LayoutWord) {
 
 #[path = "layout_desc/diagnostics.rs"]
 mod diagnostics;
+use diagnostics::FAMILY_DIAG;
 pub(crate) use diagnostics::diag_note_install;
 pub(crate) use diagnostics::family_diag_on;
 pub(crate) use diagnostics::family_diag_pairs_on;
@@ -2304,7 +2381,6 @@ pub(crate) use diagnostics::note_install_cause;
 use diagnostics::note_other_key;
 pub(crate) use diagnostics::note_out_of_order_pair;
 pub(crate) use diagnostics::note_run;
-use diagnostics::FAMILY_DIAG;
 pub(crate) use diagnostics::{family_diag_init, family_diag_report_before_immediate_exit};
 
 #[path = "layout_desc/store.rs"]
@@ -2312,14 +2388,17 @@ mod store;
 pub(crate) use store::desc_own_key;
 pub(crate) use store::desc_position_hashed;
 pub(crate) use store::family_create;
+pub(crate) use store::family_overwrite_slot;
 pub(crate) use store::family_own_data_slot;
 pub(crate) use store::family_own_key;
 pub(crate) use store::family_own_key_hashed;
 pub(crate) use store::family_store;
+pub(in crate::object) use store::family_store_admits;
 pub(crate) use store::family_store_chain_clear;
 pub(crate) use store::family_store_str;
 pub(crate) use store::family_store_value;
 pub(crate) use store::fill_out_of_order;
+pub(crate) use store::slot_fill_out_of_order;
 
 /// `[[DefineOwnProperty]]` of `key` (a property key) on `receiver`, before the
 /// definition runs: when the key is a layout's optional key whose slot holds
@@ -2363,7 +2442,7 @@ fn descriptor_index(desc: *const PerryLayoutDesc) -> Option<u32> {
     let (start, end) = layout_bounds();
     let at = desc as usize;
     let size = std::mem::size_of::<PerryLayoutDesc>();
-    if at >= start && at < end && (at - start) % size == 0 {
+    if at >= start && at < end && (at - start).is_multiple_of(size) {
         Some(((at - start) / size) as u32)
     } else {
         literal_birth::literal_index(desc)
@@ -2383,16 +2462,13 @@ mod windows_layout_bounds_tests {
     use super::*;
 
     #[test]
-    fn image_bounds_include_runtime_layouts() {
+    fn image_bounds_include_the_sentinel() {
         let (start, end) = layout_bounds();
-        let timeout = crate::object::runtime_layouts::TIMEOUT::desc();
         let sentinel = std::ptr::addr_of!(LAYOUT_SECTION_SENTINEL);
         assert!(start < end, "COFF layout image must not be empty");
-        for record in [timeout, sentinel] {
-            let address = record as usize;
-            assert!(address >= start && address + std::mem::size_of::<PerryLayoutDesc>() <= end);
-            assert!(image_layouts().any(|entry| std::ptr::eq(entry, record)));
-        }
+        let address = sentinel as usize;
+        assert!(address >= start && address + std::mem::size_of::<PerryLayoutDesc>() <= end);
+        assert!(image_layouts().any(|entry| std::ptr::eq(entry, sentinel)));
     }
 }
 
@@ -2415,6 +2491,9 @@ mod windows_atom_bounds_tests {
     }
 }
 
+#[cfg(any(test, all(feature = "wasm-image-selftest", target_family = "wasm")))]
+#[path = "layout_desc/atom_record_rule.rs"]
+mod atom_record_rule;
 #[cfg(test)]
 #[path = "layout_section_tests.rs"]
 mod layout_section_tests;
@@ -2466,9 +2545,19 @@ pub(crate) unsafe fn snap_image_replay_birth(
         .then(|| AtomicU64::from_ptr(std::ptr::addr_of!((*fam).serial).cast_mut()));
     if fam_serial != 0 {
         match &serial {
-            Some(s) if s.load(Acquire) == 0 => super::proto_validity::snap_image_set_prototype_serial_next(fam_serial),
-            Some(_) => return Err(format!("layout {layout:#x}: its family serial is drawn before the birth")),
-            None => return Err(format!("layout {layout:#x}: the record draws a family serial and the descriptor names no family")),
+            Some(s) if s.load(Acquire) == 0 => {
+                super::proto_validity::snap_image_set_prototype_serial_next(fam_serial)
+            }
+            Some(_) => {
+                return Err(format!(
+                    "layout {layout:#x}: its family serial is drawn before the birth"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "layout {layout:#x}: the record draws a family serial and the descriptor names no family"
+                ));
+            }
         }
     }
     let word = if lazy {

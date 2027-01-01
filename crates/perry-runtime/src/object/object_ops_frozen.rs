@@ -67,6 +67,27 @@ unsafe fn mark_all_symbol_keys(
     }
 }
 
+/// Drop `configurable`, and `writable` when `freeze`, of every own property of
+/// a cell that keeps them outside its layout: a Date, Error, Promise, Map, Set,
+/// ArrayBuffer or DataView. `false` for any other receiver.
+unsafe fn restrict_side_table_keys(obj: *mut ObjectHeader, freeze: bool) -> bool {
+    let owner = obj as usize;
+    let names = if let Some(kind) = super::exotic_expando::exotic_expando_kind(owner) {
+        super::exotic_expando::exotic_own_keys(kind, owner, false)
+    } else if crate::buffer::is_registered_buffer(owner) {
+        crate::buffer::buffer_own_prop_names(owner)
+    } else {
+        return false;
+    };
+    for key in names {
+        let cur = get_property_attrs(owner, &key).unwrap_or(PropertyAttrs::new(true, true, true));
+        let attrs = PropertyAttrs::new(cur.writable() && !freeze, cur.enumerable(), false);
+        super::set_property_attrs(owner, key, attrs);
+    }
+    mark_all_symbol_keys(obj, freeze, /*drop_configurable=*/ true);
+    true
+}
+
 /// Build a partial property descriptor object for `SetIntegrityLevel`:
 /// `{ configurable: false }` (sealed, or a frozen accessor) or
 /// `{ configurable: false, writable: false }` (a frozen data property).
@@ -105,8 +126,7 @@ unsafe fn set_integrity_level_proxy(obj_value: f64, frozen: bool) -> f64 {
     if keys.with_const_ptr::<crate::array::ArrayHeader, _>(|ptr| ptr.is_null()) {
         return obj_value;
     }
-    let len = keys
-        .with_const_ptr::<crate::array::ArrayHeader, _>(|ptr| crate::array::js_array_length(ptr));
+    let len = keys.with_const_ptr::<crate::array::ArrayHeader, _>(crate::array::js_array_length);
     for i in 0..len {
         let key_scope = crate::gc::RuntimeHandleScope::new();
         let k =
@@ -155,8 +175,7 @@ unsafe fn test_integrity_level_proxy(obj_value: f64, frozen: bool) -> bool {
     if keys.with_const_ptr::<crate::array::ArrayHeader, _>(|ptr| ptr.is_null()) {
         return true;
     }
-    let len = keys
-        .with_const_ptr::<crate::array::ArrayHeader, _>(|ptr| crate::array::js_array_length(ptr));
+    let len = keys.with_const_ptr::<crate::array::ArrayHeader, _>(crate::array::js_array_length);
     for i in 0..len {
         let key_scope = crate::gc::RuntimeHandleScope::new();
         let k =
@@ -201,7 +220,7 @@ unsafe fn test_integrity_level_proxy(obj_value: f64, frozen: bool) -> bool {
 /// gc_malloc registry) instead of trusting `addr - 8` to be a header. A value
 /// it refuses takes the no-op path these functions already have for a handle
 /// (`Object.freeze(handle)` returns the handle —
-/// `test_gap_handle_band_object_ops`).
+/// `node-suite/zlib/handle-band-object-ops`).
 #[inline]
 unsafe fn integrity_flags_are_writable(obj: *const ObjectHeader) -> bool {
     !obj.is_null() && crate::value::addr_class::try_read_tracked_gc_header(obj as usize).is_some()
@@ -249,6 +268,7 @@ pub extern "C" fn js_object_freeze(obj_value: f64) -> f64 {
     if is_symbol_primitive(obj_value) {
         return obj_value;
     }
+    crate::process::refuse_env_integrity(obj_value, "Cannot freeze");
     crate::array::subclass_elements::deopt_value(obj_value);
     if crate::proxy_hooks::proxy_is_proxy(obj_value) != 0 {
         return unsafe {
@@ -273,6 +293,12 @@ pub extern "C" fn js_object_freeze(obj_value: f64) -> f64 {
         }
         return obj_value;
     }
+    // An export is a writable property that no definition makes read-only.
+    if super::is_es_module_namespace(obj_value)
+        && let Some(key) = super::namespace_create::read_namespace_bindings(obj_value, 1)
+    {
+        crate::collection_iter::throw_type_error(&format!("Cannot redefine property: {key}"));
+    }
     unsafe {
         let obj = extract_obj_ptr(obj_value);
         crate::object::arguments::arguments_object_unmap_all(obj);
@@ -288,7 +314,7 @@ pub extern "C" fn js_object_freeze(obj_value: f64) -> f64 {
         // whose `- 8` is not a header, and the `gc_header_for(obj)` write just
         // below then stored into memory belonging to something else. The
         // no-op-and-return-the-value behaviour for a rejected receiver is
-        // unchanged (`test_gap_handle_band_object_ops` `Object.freeze(blob)`).
+        // unchanged (`node-suite/zlib/handle-band-object-ops` `Object.freeze(blob)`).
         if integrity_flags_are_writable(obj) {
             set_integrity_flags(
                 obj,
@@ -302,22 +328,6 @@ pub extern "C" fn js_object_freeze(obj_value: f64) -> f64 {
             // entire integrity state for them.
             if crate::typedarray_hook_slots::lookup_typed_array_kind(obj as usize).is_some()
                 || crate::typedarray_props::typed_array_addr_from_value(obj_value).is_some()
-            {
-                return obj_value;
-            }
-            // Map / Set instances are NOT plain `ObjectHeader`s: their entries
-            // live in a dedicated backing registered in the map/set tables, and
-            // the `keys_array` slot the walk below reads is not a real key array.
-            // `mark_all_keys` would dereference that garbage and corrupt the
-            // backing — after `Object.freeze(map)`, a later `map.get(k)` /
-            // `map.values()` then read a bad pointer and SIGSEGV (mime's
-            // `_freeze()` froze its `#typeToExtensions` Map-of-Sets). Per spec,
-            // freezing a Map/Set only makes the object non-extensible; its
-            // entries stay mutable through the collection methods. So set the
-            // integrity GC flags (already done above) and stop — same shape as
-            // the TypedArray arm.
-            if crate::map::is_registered_map(obj as usize)
-                || crate::set::is_registered_set(obj as usize)
             {
                 return obj_value;
             }
@@ -340,18 +350,9 @@ pub extern "C" fn js_object_freeze(obj_value: f64) -> f64 {
                 );
                 return obj_value;
             }
-            // Date / RegExp / Error exotic instances: their own props live in
-            // the side tables, so freeze them there instead of the key walk.
-            if let Some(kind) = super::exotic_expando::exotic_expando_kind(obj as usize) {
-                for key in super::exotic_expando::exotic_own_keys(kind, obj as usize, false) {
-                    let cur = super::get_property_attrs(obj as usize, &key)
-                        .unwrap_or(PropertyAttrs::new(true, true, true));
-                    super::set_property_attrs(
-                        obj as usize,
-                        key,
-                        PropertyAttrs::new(false, cur.enumerable(), false),
-                    );
-                }
+            // Date, Error, Promise, Map and Set cells keep their own
+            // properties in a bag; the entries of a Map or a Set stay mutable.
+            if restrict_side_table_keys(obj, true) {
                 return obj_value;
             }
             // Arrays store indices densely and named props in a side table —
@@ -390,6 +391,7 @@ pub extern "C" fn js_object_seal(obj_value: f64) -> f64 {
     if is_symbol_primitive(obj_value) {
         return obj_value;
     }
+    crate::process::refuse_env_integrity(obj_value, "Cannot seal");
     crate::array::subclass_elements::deopt_value(obj_value);
     if crate::proxy_hooks::proxy_is_proxy(obj_value) != 0 {
         return unsafe {
@@ -435,13 +437,6 @@ pub extern "C" fn js_object_seal(obj_value: f64) -> f64 {
             {
                 return obj_value;
             }
-            // Map / Set: GC integrity flags only — the `keys_array` walk would
-            // corrupt their backing. See the matching arm in `js_object_freeze`.
-            if crate::map::is_registered_map(obj as usize)
-                || crate::set::is_registered_set(obj as usize)
-            {
-                return obj_value;
-            }
             // Closures: seal via the side tables (drop configurable only) —
             // see the matching arm in `js_object_freeze`.
             if let Some(class_id) = crate::object::class_value::class_closure_id(obj as usize) {
@@ -460,16 +455,7 @@ pub extern "C" fn js_object_seal(obj_value: f64) -> f64 {
             }
             // Date / RegExp / Error exotic instances: seal via the side
             // tables (drop configurable only) — see `js_object_freeze`.
-            if let Some(kind) = super::exotic_expando::exotic_expando_kind(obj as usize) {
-                for key in super::exotic_expando::exotic_own_keys(kind, obj as usize, false) {
-                    let cur = super::get_property_attrs(obj as usize, &key)
-                        .unwrap_or(PropertyAttrs::new(true, true, true));
-                    super::set_property_attrs(
-                        obj as usize,
-                        key,
-                        PropertyAttrs::new(cur.writable(), cur.enumerable(), false),
-                    );
-                }
+            if restrict_side_table_keys(obj, false) {
                 return obj_value;
             }
             // Arrays: indices + named props live outside `keys_array`.
@@ -506,6 +492,7 @@ pub extern "C" fn js_object_prevent_extensions(obj_value: f64) -> f64 {
     if is_symbol_primitive(obj_value) {
         return obj_value;
     }
+    crate::process::refuse_env_integrity(obj_value, "Cannot prevent extensions");
     crate::array::subclass_elements::deopt_value(obj_value);
     // A Proxy is a small registered id, not a heap object — `extract_obj_ptr`
     // yields the fake pointer and `gc_header_for` would deref unmapped memory.
@@ -538,11 +525,10 @@ pub extern "C" fn js_object_prevent_extensions(obj_value: f64) -> f64 {
             }
             if crate::closure::is_closure_ptr(obj as usize)
                 && crate::object::class_value::class_closure_id(obj as usize).is_none()
+                && let Some(_edit) = super::descriptor_state::HolderEdit::new(obj as usize)
             {
-                if let Some(_edit) = super::descriptor_state::HolderEdit::new(obj as usize) {
-                    super::descriptor_state::owner_key_target(obj as usize)
-                        .restrict(super::descriptor_state::Restrict::NoExtend);
-                }
+                super::descriptor_state::owner_key_target(obj as usize)
+                    .restrict(super::descriptor_state::Restrict::NoExtend);
             }
         }
     }
@@ -583,19 +569,19 @@ impl super::descriptor_state::KeyTarget {
 }
 
 unsafe fn object_integrity_level(obj: *mut ObjectHeader, frozen: bool) -> bool {
-    if shapes::shape_word_is_writable(obj) {
-        if let Some(shape) = shapes::object_shape_descriptor(obj) {
-            let proven = if frozen {
-                crate::gc::OBJ_FLAG_FROZEN
-            } else {
-                crate::gc::OBJ_FLAG_SEALED
-            };
-            if shape.integrity_flags & proven != 0 {
-                return true;
-            }
-            if shape.integrity_flags & crate::gc::OBJ_FLAG_NO_EXTEND == 0 {
-                return false;
-            }
+    if shapes::shape_word_is_writable(obj)
+        && let Some(shape) = shapes::object_shape_descriptor(obj)
+    {
+        let proven = if frozen {
+            crate::gc::OBJ_FLAG_FROZEN
+        } else {
+            crate::gc::OBJ_FLAG_SEALED
+        };
+        if shape.integrity_flags & proven != 0 {
+            return true;
+        }
+        if shape.integrity_flags & crate::gc::OBJ_FLAG_NO_EXTEND == 0 {
+            return false;
         }
     }
     // Growth aliases share the live array's integrity.
@@ -681,7 +667,7 @@ unsafe fn object_integrity_level(obj: *mut ObjectHeader, frozen: bool) -> bool {
         let arr = super::array_object_ops::array_header(obj);
         if frozen
             && crate::array::js_array_length(arr) != 0
-            && get_property_attrs(arr as usize, "length").map_or(true, |a| a.writable())
+            && get_property_attrs(arr as usize, "length").is_none_or(|a| a.writable())
         {
             return false;
         }
@@ -744,12 +730,9 @@ unsafe fn object_integrity_level(obj: *mut ObjectHeader, frozen: bool) -> bool {
         }
         let name_ptr = (stored_key as *const u8).add(std::mem::size_of::<crate::StringHeader>());
         let name_len = (*stored_key).byte_len as usize;
-        let name = match std::str::from_utf8(std::slice::from_raw_parts(name_ptr, name_len)) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
+        let name = std::slice::from_raw_parts(name_ptr, name_len);
         // No side-table entry ⇒ default {w,e,c}=true ⇒ configurable ⇒ fails.
-        let Some(attrs) = get_property_attrs(obj as usize, name) else {
+        let Some(attrs) = super::get_property_attrs_bytes(obj as usize, name) else {
             return false;
         };
         if attrs.configurable() {
@@ -758,7 +741,7 @@ unsafe fn object_integrity_level(obj: *mut ObjectHeader, frozen: bool) -> bool {
         if frozen {
             // Data properties must be non-writable; accessor properties have no
             // writability constraint.
-            let is_accessor = get_accessor_descriptor(obj as usize, name).is_some();
+            let is_accessor = super::get_accessor_descriptor_bytes(obj as usize, name).is_some();
             if !is_accessor && attrs.writable() {
                 return false;
             }
@@ -970,18 +953,22 @@ pub extern "C" fn js_object_is_extensible(obj_value: f64) -> f64 {
         }
         let raw = crate::value::js_nanbox_get_pointer(obj_value) as usize;
         if raw > 0x10000 && crate::buffer::is_registered_buffer(raw) {
-            return f64::from_bits(TAG_TRUE);
+            return if crate::typedarray_props::typed_array_owner_no_extend(raw) {
+                f64::from_bits(TAG_FALSE)
+            } else {
+                f64::from_bits(TAG_TRUE)
+            };
         }
-        if shapes::shape_word_is_writable(obj) {
-            if let Some(shape) = shapes::object_shape_descriptor(obj) {
-                return f64::from_bits(
-                    if shape.integrity_flags & crate::gc::OBJ_FLAG_NO_EXTEND == 0 {
-                        TAG_TRUE
-                    } else {
-                        TAG_FALSE
-                    },
-                );
-            }
+        if shapes::shape_word_is_writable(obj)
+            && let Some(shape) = shapes::object_shape_descriptor(obj)
+        {
+            return f64::from_bits(
+                if shape.integrity_flags & crate::gc::OBJ_FLAG_NO_EXTEND == 0 {
+                    TAG_TRUE
+                } else {
+                    TAG_FALSE
+                },
+            );
         }
         let obj = if crate::gc_type_is_array!((*gc_header_for(obj)).obj_type) {
             super::array_object_ops::array_header(obj) as *mut ObjectHeader

@@ -1,12 +1,14 @@
 use std::collections::{HashMap, HashSet};
 
-use super::{apply, ModuleTdzFacts};
+use super::{ModuleTdzFacts, apply};
 use crate::ir::*;
 use crate::tdz_check;
 use crate::types::{FuncId, LocalId, Type};
 
 const X: LocalId = 7;
 const Y: LocalId = 8;
+/// A `var` of a top-level block, hoisted by lowering.
+const NESTED: LocalId = 20;
 
 fn let_stmt(id: LocalId, name: &str, init: Expr) -> Stmt {
     Stmt::Let {
@@ -116,6 +118,7 @@ fn run(module: &mut Module, exports_may_run_early: bool) {
             lexical_ids: &lexical,
             class_positions: &classes,
             exports_may_run_early,
+            nested_vars: &[NESTED],
         },
     );
 }
@@ -367,6 +370,7 @@ fn a_class_defined_after_the_declarator_is_not_checked() {
                 lexical_ids: &lexical,
                 class_positions: &classes,
                 exports_may_run_early: false,
+                nested_vars: &[],
             },
         );
         assert_eq!(
@@ -438,6 +442,76 @@ fn a_var_read_only_after_its_declarator_is_not_hoisted() {
     let before = dbg(&module.init);
     run(&mut module, false);
     assert_eq!(dbg(&module.init), before);
+}
+
+fn declaration(id: LocalId, name: &str) -> Stmt {
+    let mut stmt = var_stmt(id, name, Expr::Undefined);
+    if let Stmt::Let { init, .. } = &mut stmt {
+        *init = None;
+    }
+    stmt
+}
+
+/// A function that stores into two `var`s, one of them in a block; each has
+/// a `let v = 1` where the source declares it.
+fn module_with_a_storing_function(writes: bool) -> Module {
+    let mut module = Module::new("m.ts");
+    const V: LocalId = 9;
+    let access = |id| match writes {
+        true => Expr::LocalSet(id, Box::new(Expr::Integer(5))),
+        false => Expr::LocalGet(id),
+    };
+    module.functions = vec![function(
+        1,
+        "store",
+        vec![Stmt::Expr(access(V)), Stmt::Expr(access(NESTED))],
+    )];
+    module.functions[0].is_exported = true;
+    module.init = vec![
+        var_stmt(NESTED, "nested", Expr::Undefined),
+        Stmt::Expr(call(Expr::FuncRef(1))),
+        var_stmt(V, "v", Expr::Integer(1)),
+        var_stmt(NESTED, "nested", Expr::Integer(1)),
+    ];
+    module
+}
+
+fn lets_of(module: &Module, var: LocalId) -> Vec<String> {
+    let of_var = |stmt: &&Stmt| matches!(stmt, Stmt::Let { id, .. } if *id == var);
+    module.init.iter().filter(of_var).map(dbg).collect()
+}
+
+/// A cycle partner can store into a `var` before the module's body runs. The
+/// hoisted declarations then carry no value, so the body does not take the
+/// stored one away; they stay, for the `undefined` the binding starts with.
+/// A declarator with an initializer still stores.
+#[test]
+fn a_var_a_cycle_partner_can_store_into_is_hoisted_without_a_value() {
+    let mut module = module_with_a_storing_function(true);
+    run(&mut module, true);
+    for (id, name) in [(9, "v"), (NESTED, "nested")] {
+        let lets = lets_of(&module, id);
+        assert!(lets.len() >= 2, "{lets:?}");
+        let (last, hoisted) = lets.split_last().unwrap();
+        assert_eq!(*last, dbg(&var_stmt(id, name, Expr::Integer(1))));
+        for placeholder in hoisted {
+            assert_eq!(*placeholder, dbg(&declaration(id, name)));
+        }
+    }
+}
+
+/// No function writes the `var`, or nothing runs before the module: the
+/// hoisted declaration keeps its `undefined`.
+#[test]
+fn a_var_nothing_can_store_into_early_is_hoisted_with_undefined() {
+    for (writes, in_cycle) in [(false, true), (true, false)] {
+        let mut module = module_with_a_storing_function(writes);
+        run(&mut module, in_cycle);
+        for (id, name) in [(9, "v"), (NESTED, "nested")] {
+            let lets = lets_of(&module, id);
+            assert_eq!(lets[0], dbg(&var_stmt(id, name, Expr::Undefined)));
+        }
+    }
 }
 
 fn import(source: &str, imported: &str, local: &str) -> Import {
@@ -534,4 +608,68 @@ fn a_checked_delete_keeps_its_member_operand_under_the_check() {
         dbg(&module.functions[0].body),
         dbg(&vec![ret(guarded(X, "x", del))])
     );
+}
+
+#[test]
+fn only_a_sequence_that_loses_its_check_is_unwrapped() {
+    let mut module = Module::new("m.ts");
+    let one_step = Stmt::Expr(Expr::Sequence(vec![Expr::Integer(7)]));
+    let access = call(Expr::LocalGet(Y));
+    module.functions = vec![function(
+        1,
+        "f",
+        vec![one_step.clone(), ret(guarded(X, "x", access.clone()))],
+    )];
+    module.init = vec![
+        let_stmt(X, "x", Expr::Integer(1)),
+        let_stmt(Y, "y", Expr::Integer(2)),
+        Stmt::Expr(call(Expr::FuncRef(1))),
+    ];
+    run(&mut module, false);
+    assert_eq!(
+        dbg(&module.functions[0].body),
+        dbg(&vec![one_step, ret(access)])
+    );
+}
+
+/// The class holds its one name in `definition_steps` and in the sequence. A
+/// later pass finds the pair there and evaluates a name that suspends once.
+#[test]
+fn a_class_with_one_computed_name_keeps_the_sequence_of_its_first_evaluation() {
+    let source = "const w = async (n: string) => n;\n\
+         async function f() { class A { [await w('k')]() {} } return A; }\n\
+         f(); f();";
+    let parsed = perry_parser::parse_typescript(source, "class_name.ts").unwrap();
+    let module = crate::lower_module(&parsed, "class_name", "class_name.ts").unwrap();
+    let mut steps = Vec::new();
+    tdz_check::for_each_module_expr(&module, &mut |expr| {
+        if let Expr::ClassExprFresh {
+            shared_first_evaluation: Some(first),
+            definition_steps,
+            ..
+        } = expr
+        {
+            let Expr::Sequence(first) = first.as_ref() else {
+                panic!("{first:#?}");
+            };
+            steps.push((first.len(), definition_steps.len()));
+        }
+    });
+    assert_eq!(steps, [(1, 1)]);
+}
+
+/// The inliner copies a closure with its id, and one body is emitted for all
+/// the copies: a function that never runs keeps the checks of its copy.
+#[test]
+fn a_copy_of_a_closure_that_runs_early_keeps_its_checks() {
+    let read = |id| closure(id, vec![ret(guarded(X, "x", Expr::LocalGet(X)))]);
+    let checks_kept = |copied: FuncId| {
+        let mut module = Module::new("m");
+        module.init = vec![Stmt::Expr(read(50)), let_stmt(X, "x", Expr::Integer(1))];
+        module.functions = vec![function(1, "unused", vec![Stmt::Expr(read(copied))])];
+        super::apply_outside_cycles(&mut module);
+        dbg(&module.functions[0].body).contains(tdz_check::TDZ_CHECK)
+    };
+    assert!(checks_kept(50));
+    assert!(!checks_kept(51));
 }

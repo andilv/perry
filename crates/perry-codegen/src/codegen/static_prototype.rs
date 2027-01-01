@@ -1,6 +1,10 @@
 //! Complete candidates for lazy declaration holders. No object is built here.
 use super::{BirthProto, BirthShape, ConstFnBirth, ModuleBirth};
+use crate::layout_ordinals::StaticWord;
 use std::collections::{HashMap, HashSet};
+
+/// Function id, the method itself, and its attribute bits.
+type SymbolMember<'a> = (u32, Option<&'a perry_hir::ClassComputedMember>, u8);
 
 pub(crate) fn collect(
     module: &perry_hir::Module,
@@ -128,8 +132,7 @@ pub(crate) fn collect(
                 // Known-symbol members follow the string members (the
                 // runtime's born-final order: OrdinaryOwnPropertyKeys lists
                 // symbols after strings), each by its first definition.
-                let mut symbols: Vec<(String, (u32, Option<&perry_hir::ClassComputedMember>, u8))> =
-                    Vec::new();
+                let mut symbols: Vec<(String, SymbolMember<'_>)> = Vec::new();
                 for m in &c.computed_members {
                     let key = m.known_symbol().ok_or("computed-members")?;
                     let spelling = symbol_key_spelling(&key).ok_or("member-content")?;
@@ -184,7 +187,7 @@ pub(crate) fn collect(
                         }
                         let body = format!(
                             "{}__eclo",
-                            crate::symbol_names::method(&prefix, &c.name, &m.name)
+                            crate::symbol_names::method(prefix, &c.name, &m.name)
                         );
                         constfn.push(ConstFnBirth {
                             slot: slot as u32,
@@ -204,7 +207,7 @@ pub(crate) fn collect(
                         }
                         let body = format!(
                             "{}__eclo",
-                            crate::symbol_names::method(&prefix, &c.name, &m.function.name)
+                            crate::symbol_names::method(prefix, &c.name, &m.function.name)
                         );
                         constfn.push(ConstFnBirth {
                             slot: slot as u32,
@@ -303,7 +306,7 @@ pub(crate) fn chain(
     ctx: &crate::expr::FnCtx<'_>,
     class: &str,
     method: &str,
-) -> Option<Vec<(u32, u32)>> {
+) -> Option<Vec<(u32, StaticWord)>> {
     let mut name = class.to_string();
     let mut result = Vec::new();
     let mut seen = HashSet::new();
@@ -357,7 +360,7 @@ pub(crate) fn super_chain(
     ctx: &crate::expr::FnCtx<'_>,
     class: &str,
     method: &str,
-) -> Option<(Vec<(u32, u32)>, String)> {
+) -> Option<(Vec<(u32, StaticWord)>, String)> {
     let c = ctx.classes.get(class)?;
     if c.specialized_from.is_some() || c.extends_expr.is_some() {
         return None;
@@ -404,7 +407,7 @@ pub(crate) fn add_chain(
     ctx: &crate::expr::FnCtx<'_>,
     class: &str,
     keys: &[&str],
-) -> Option<Vec<(u32, u32)>> {
+) -> Option<Vec<(u32, StaticWord)>> {
     // `key_attrs` entry bits that intercept an add: accessor, non-writable,
     // private.
     const INTERCEPTS: u8 = 0x08 | 0x01 | 0x40;
@@ -450,6 +453,43 @@ pub(crate) fn add_chain(
     None
 }
 
+/// [`add_chain`] of a class by its id, from the program's prototype layouts
+/// alone: a class this module has no declaration of. A prototype on its
+/// static layout has the parent that layout names, so the links need no
+/// declaration to confirm them.
+pub(crate) fn program_add_chain(cid: u32, keys: &[&str]) -> Option<Vec<(u32, StaticWord)>> {
+    const INTERCEPTS: u8 = 0x08 | 0x01 | 0x40;
+    if keys.contains(&"__proto__") {
+        return None;
+    }
+    let mut cid = cid;
+    let mut result: Vec<(u32, StaticWord)> = Vec::new();
+    for _ in 0..64 {
+        let (id, shape) = super::static_shape_ids::static_prototype_layout(cid)?;
+        if shape.attrs.len() != shape.key_count as usize {
+            return None;
+        }
+        let intercepted = shape
+            .keys
+            .split(|&b| b == 0)
+            .take(shape.key_count as usize)
+            .zip(&shape.attrs)
+            .any(|(k, &attr)| attr & INTERCEPTS != 0 && keys.iter().any(|key| key.as_bytes() == k));
+        if intercepted {
+            return None;
+        }
+        result.push((cid, id));
+        let BirthProto::Prototype(_, parent) = shape.proto else {
+            return None;
+        };
+        if parent == 0 {
+            return Some(result);
+        }
+        cid = parent;
+    }
+    None
+}
+
 /// A learned inherited 5C entry can name its declaration holder P statically.
 pub(crate) fn inherited_lane(
     ctx: &crate::expr::FnCtx<'_>,
@@ -484,7 +524,8 @@ pub(crate) fn inherited_lane(
         .position(|k| k == property.as_bytes())?;
     let lane = shape.constfn.iter().find(|e| e.slot as usize == slot)?;
     Some(super::static_constfn::StaticMethodLane {
-        word: (u64::from(p) << 32) | u64::from(cid),
+        word: p,
+        class_id: cid,
         slot: slot as u32,
         body: lane.symbol.strip_suffix("$info")?.to_string(),
         arity: *ctx.method_param_counts.get(&key)?,
@@ -499,7 +540,7 @@ pub(crate) fn accessor_chain(
     class: &str,
     property: &str,
     setter: bool,
-) -> Option<(String, Vec<(u32, u32)>)> {
+) -> Option<(String, Vec<(u32, StaticWord)>)> {
     let (owner, chain) = accessor_owner(ctx.classes, ctx.class_ids, class, property, setter)?;
     let body = ctx
         .methods
@@ -517,7 +558,7 @@ pub(crate) fn accessor_owner(
     class: &str,
     property: &str,
     setter: bool,
-) -> Option<(String, Vec<(u32, u32)>)> {
+) -> Option<(String, Vec<(u32, StaticWord)>)> {
     let mut name = class.to_string();
     let mut chain = Vec::new();
     let mut seen = HashSet::new();

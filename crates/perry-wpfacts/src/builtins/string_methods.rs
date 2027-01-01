@@ -5,8 +5,10 @@
 //! `replace` is given, and the result type. A method a program replaced
 //! (`intrinsic_miss`) still runs what was stored, beside the rule.
 
-use super::collections::cb_call;
+use super::call_effects::site_births::{declared_array, site_part};
+use super::collections::cb_call_spread_in;
 use super::*;
+use crate::builtins::collections::calls::CbArgs;
 
 const WK: &str = collections::WK_PREFIX;
 
@@ -226,6 +228,7 @@ fn method_call(m: &mut Model, by: CallId, recv: NodeId, key: &str, args: Vec<Nod
             site: call,
             region: m.calls[by as usize].region,
             fwd_of: None,
+            own_to: None,
         },
         move |m, tg, call| {
             m.cons(
@@ -274,17 +277,38 @@ fn replacer_arg(m: &mut Model, by: CallId, groups: Option<NodeId>) -> NodeId {
 fn replace_value(m: &mut Model, by: CallId, rv: NodeId, groups: Option<NodeId>, list: ArgList) {
     to_prim(m, rv, "replaceValue ToString");
 
-    // String search passes (matched, position, string). For RegExp the
-    // five joined positions are not an upper bound on captures + groups.
-    let args = match list {
+    // String search passes (matched, position, string). A RegExp search
+    // passes (matched, ...captures, position, S, namedCaptures?) (22.2.6.11
+    // steps 14.i-14.k): the pattern decides how many, so five joined
+    // positions are followed by a list of any length of the same values.
+    let (args, spread) = match list {
         ArgList::Complete => {
             let text = str_node(m);
             let pos = m.prim_src(prim::NUM, "replace-position");
-            vec![text, pos, text]
+            (vec![text, pos, text], vec![])
         }
-        _ => vec![replacer_arg(m, by, groups); 5],
+        _ => {
+            let a = replacer_arg(m, by, groups);
+            let more = collections::iter_over(m, by, "ReplacerArgs", a);
+            let tail = m.node_l("replacer-args");
+            m.add_tok(tail, more);
+            (vec![a; 5], vec![tail])
+        }
     };
-    let r = cb_call(m, by, rv, ThisArg::Undef, args, list);
+    let region = m.calls[by as usize].region;
+    let r = cb_call_spread_in(
+        m,
+        by,
+        rv,
+        CbArgs {
+            this: ThisArg::Undef,
+            args,
+            arg_list: list,
+            spread,
+        },
+        region,
+        None,
+    );
     to_prim(m, r, "replace callback result ToString");
 }
 
@@ -382,6 +406,39 @@ fn generated_string_result(m: &mut Model, call: CallId) {
     m.add_s(dst, &[], prim::STR, STRS_ALL);
 }
 
+/// Rule R-HTML-WRAP: the result of `op` on the primitive String receiver
+/// follows the receiver's entries (`Cons::TextOp`). `ToString(this)` of
+/// another receiver is no entry of the `this` node: a CreateHTML result
+/// still starts with its opening tag, any other one is any String.
+fn text_result(m: &mut Model, call: CallId, op: TextOp) {
+    let c = m.calls[call as usize].clone();
+    let attr = op.html().is_some_and(|(_, a)| !a.is_empty());
+    let converted = m.this_converted && m.text_sabotage != Some("textthis");
+    match c.this {
+        // A spread may pass no attribute value at all.
+        ThisArg::Node(recv) if !converted && !(attr && !c.spread.is_empty()) => {
+            let arg = match attr {
+                true => c.args.first().copied().unwrap_or(NO_NODE),
+                false => NO_NODE,
+            };
+            let k = Cons::TextOp {
+                dst: c.ret,
+                recv,
+                arg,
+                op,
+            };
+            m.cons(recv, k);
+            if arg != NO_NODE {
+                m.cons(arg, k);
+            }
+        }
+        _ => {
+            let strs = m.html_open_strs(op);
+            m.add_s(c.ret, &[], prim::STR, strs);
+        }
+    }
+}
+
 pub(super) fn string_method(m: &mut Model, call: CallId, name: &str) -> bool {
     let c = m.calls[call as usize].clone();
     // The members that read no operand, or only coerce every operand: the
@@ -402,10 +459,13 @@ pub(super) fn string_method(m: &mut Model, call: CallId, name: &str) -> bool {
             }
             return true;
         }
-        "toLowerCase" | "toUpperCase" | "toWellFormed" | "trim" | "trimStart" | "trimEnd"
-        | "trimLeft" | "trimRight" | "big" | "blink" | "bold" | "fixed" | "italics" | "small"
-        | "strike" | "sub" | "sup" => {
+        "toLowerCase" | "toUpperCase" | "toWellFormed" => {
             generated_string_result(m, call);
+            return true;
+        }
+        "trim" | "trimStart" | "trimEnd" | "trimLeft" | "trimRight" | "big" | "blink" | "bold"
+        | "fixed" | "italics" | "small" | "strike" | "sub" | "sup" => {
+            text_result(m, call, TextOp::of(name).expect("a text method"));
             return true;
         }
         // B.2.2.2 CreateHTML with an attribute (`anchor` name, `fontcolor`
@@ -415,7 +475,7 @@ pub(super) fn string_method(m: &mut Model, call: CallId, name: &str) -> bool {
             if let Some(&v) = positions(m, &c).first() {
                 to_prim(m, v, "CreateHTML attribute value ToString");
             }
-            generated_string_result(m, call);
+            text_result(m, call, TextOp::of(name).expect("a text method"));
             return true;
         }
         "isWellFormed" => {
@@ -496,7 +556,9 @@ pub(super) fn string_method(m: &mut Model, call: CallId, name: &str) -> bool {
                     frac: index_len.is_none() && !code_unit,
                 })
             });
-            if r == prim::STR && !one_unit {
+            if name == "normalize" {
+                text_result(m, call, TextOp::Normalize);
+            } else if r == prim::STR && !one_unit {
                 generated_string_result(m, call);
             } else {
                 ret_prim(m, call, r);
@@ -546,11 +608,15 @@ pub(super) fn string_method(m: &mut Model, call: CallId, name: &str) -> bool {
             // operands are constants (`Cons::StrReplace`).
             match c.this {
                 ThisArg::Node(recv) if name == "replace" => {
+                    // Rule REPLACE-RECV: a converted receiver is no entry
+                    // of the `this` node.
+                    let direct = !m.this_converted || m.replace_sabotage == Some("replrecv");
                     let k = Cons::StrReplace {
                         dst: c.ret,
                         recv,
                         search: p,
                         repl: rv,
+                        direct,
                     };
                     for x in [recv, p, rv] {
                         m.cons(x, k);
@@ -558,7 +624,7 @@ pub(super) fn string_method(m: &mut Model, call: CallId, name: &str) -> bool {
                 }
                 _ => generated_string_result(m, call),
             }
-            return true;
+            true
         }
         // 22.1.3.23: GetMethod(separator, @@split) called with (O, limit);
         // else ToString(separator), ToUint32(limit).
@@ -598,9 +664,21 @@ pub(super) fn string_method(m: &mut Model, call: CallId, name: &str) -> bool {
             }
             let a = site_tmpl(m, call, "Array");
             let fa = m.field_any(a);
-            m.add_prim(fa, prim::STR);
+            // Rule R-SPLIT-CONST: the pieces of constants
+            // (`Cons::StrSplit`); else any String.
+            match c.this {
+                ThisArg::Node(recv) if ops.len() <= 2 => {
+                    let sep = arg0.unwrap_or(NO_NODE);
+                    let k = Cons::StrSplit { dst: fa, recv, sep };
+                    m.cons(recv, k);
+                    if sep != NO_NODE {
+                        m.cons(sep, k);
+                    }
+                }
+                _ => m.add_prim(fa, prim::STR),
+            }
             ret_tok(m, call, a);
-            return true;
+            true
         }
         // 22.1.3.13 / .14 / .22: GetMethod(regexp, @@match / @@matchAll /
         // @@search) called with (O), else RegExpCreate(regexp):
@@ -620,9 +698,9 @@ pub(super) fn string_method(m: &mut Model, call: CallId, name: &str) -> bool {
             if str_regexp_create_on() {
                 regexp_create(m, call, arg0, name, s, c.ret);
             } else {
-                generic_result(m, call);
+                ret_undescribed(m, call);
             }
-            return true;
+            true
         }
         // 22.1.3.7 / .24 / .8 step 2: IsRegExp(searchString) reads @@match;
         // then ToString.
@@ -635,7 +713,7 @@ pub(super) fn string_method(m: &mut Model, call: CallId, name: &str) -> bool {
                 to_prim(m, a, "string search operand");
             }
             ret_prim(m, call, prim::BOOL);
-            return true;
+            true
         }
         // 22.1.3.12 / .26 / .27 with ECMA-402 19.1.2 / 19.1.3 / 19.1.4:
         // `that` is ToString'd; `locales` is CanonicalizeLocaleList'd
@@ -644,10 +722,8 @@ pub(super) fn string_method(m: &mut Model, call: CallId, name: &str) -> bool {
         // arguments are not read.
         "localeCompare" | "toLocaleLowerCase" | "toLocaleUpperCase" => {
             let compare = name == "localeCompare";
-            if compare {
-                if let Some(t) = arg0 {
-                    to_prim(m, t, "localeCompare operand");
-                }
+            if compare && let Some(t) = arg0 {
+                to_prim(m, t, "localeCompare operand");
             }
             if let Some(&l) = ops.get(compare as usize) {
                 intl_locales(m, l);
@@ -672,9 +748,9 @@ pub(super) fn string_method(m: &mut Model, call: CallId, name: &str) -> bool {
             } else {
                 generated_string_result(m, call);
             }
-            return true;
+            true
         }
-        _ => return false,
+        _ => false,
     }
 }
 
@@ -767,6 +843,41 @@ fn rx_match_all_on() -> bool {
     *ON.get_or_init(|| std::env::var("PERRY_FACTS_RXMATCHALL").as_deref() != Ok("0"))
 }
 
+/// `indices` of the `exec` record `rec` of regexp `t` (22.2.7.2 steps 34-35,
+/// 22.2.7.8 MakeMatchIndicesIndexPairArray): an Array with an element for
+/// each group from 0, a pair Array of the capture's start and end
+/// (22.2.7.7 GetMatchIndexPair) or `undefined` for a group that took no part,
+/// and `groups`: `undefined`, or, when the pattern names a group, an object
+/// without a prototype that holds the same pairs under the names.
+fn match_indices(m: &mut Model, t: Tok, rec: Tok, call: CallId) {
+    const RULE: &str = "MakeMatchIndicesIndexPairArray";
+    if m.match_indices_sabotage {
+        return;
+    }
+    let pair = declared_array(m, call, RULE, 0, 2);
+    let ends = m.field_any(pair);
+    m.add_prim(ends, prim::NUM);
+    let indices = site_part(m, call, "Array", true, (RULE, 1));
+    let elems = m.field_any(indices);
+    m.add_tok(elems, pair);
+    m.add_prim(elems, prim::UNDEF);
+    let ga = m.atom("groups");
+    let gf = m.field(indices, ga);
+    m.add_prim(gf, prim::UNDEF);
+    if m.regexp_may_name_groups(t) {
+        let g = site_part(m, call, "groups", false, (RULE, 2));
+        let named = m.field_any(g);
+        m.add_tok(named, pair);
+        m.add_prim(named, prim::UNDEF);
+        m.add_tok(gf, g);
+    }
+    let ia = m.atom("indices");
+    let f = m.field(rec, ia);
+    m.add_tok(f, indices);
+    // A regexp of unknown flags may leave it out.
+    m.add_prim(f, prim::UNDEF);
+}
+
 /// Rule RT (`regex_tail`): the record `rec` of `exec` on receiver `t`
 /// holds group k and the tail's groups in index slots (`index_slot`) the
 /// input's suffixes derive (`Cons::Captures`). A receiver of no analysable
@@ -781,17 +892,17 @@ fn exec_captures(m: &mut Model, t: Tok, rec: Tok, input: Option<NodeId>) {
     // while it is not, the record waits for it (`Model::regexp_pattern`)
     // and a read of a constant index reads that index's slot
     // (`exact_index_slot`).
-    if let (None, Some(s)) = (pat, input) {
-        if m.regexp_ctor_toks.contains(&t) {
-            match m.regexp_ctor_pat.get(&t).copied() {
-                None => {
-                    m.regexp_pending.entry(t).or_default().push((rec, s));
-                    m.regexp_pending_recs.insert(rec);
-                }
-                Some((_, p)) => m.exec_attach(t, rec, p, s),
+    if let (None, Some(s)) = (pat, input)
+        && m.regexp_ctor_toks.contains(&t)
+    {
+        match m.regexp_ctor_pat.get(&t).copied() {
+            None => {
+                m.regexp_pending.entry(t).or_default().push((rec, s));
+                m.regexp_pending_recs.insert(rec);
             }
-            return;
+            Some((_, p)) => m.exec_attach(t, rec, p, s),
         }
+        return;
     }
     let (Some(pat), Some(s)) = (pat, input) else {
         m.index_slots_merge(rec);
@@ -860,29 +971,29 @@ pub(super) fn regexp_method(m: &mut Model, t: Tok, name: &str, call: CallId) {
                     m.edge(r, c.ret);
                 }
             }
-            if name == "@@__perry_wk_replace" {
-                if let Some(&rv) = c.arg(1) {
-                    replace_value(m, call, rv, groups, ArgList::Unstated);
-                    // Rule M9 (`Model::class_replace_strs`): every value the
-                    // result depends on runs it again.
-                    let k = Cons::ClassReplace {
-                        dst: c.ret,
-                        tok: t,
-                        repl: rv,
-                    };
-                    let mut on = vec![rv];
-                    if let Some(&(p, f)) = m.regexp_ctor_args.get(&t) {
-                        on.extend([p, f]);
-                    }
-                    for key in REGEXP_REPLACE_READS {
-                        let a = m.atom(key);
-                        on.push(m.field(t, a));
-                    }
-                    for x in on {
-                        m.cons(x, k);
-                    }
-                    return;
+            if name == "@@__perry_wk_replace"
+                && let Some(&rv) = c.arg(1)
+            {
+                replace_value(m, call, rv, groups, ArgList::Projected);
+                // Rule M9 (`Model::class_replace_strs`): every value the
+                // result depends on runs it again.
+                let k = Cons::ClassReplace {
+                    dst: c.ret,
+                    tok: t,
+                    repl: rv,
+                };
+                let mut on = vec![rv];
+                if let Some(&(p, f)) = m.regexp_ctor_args.get(&t) {
+                    on.extend([p, f]);
                 }
+                for key in REGEXP_REPLACE_READS {
+                    let a = m.atom(key);
+                    on.push(m.field(t, a));
+                }
+                for x in on {
+                    m.cons(x, k);
+                }
+                return;
             }
         }
     }
@@ -920,6 +1031,9 @@ pub(super) fn regexp_method(m: &mut Model, t: Tok, name: &str, call: CallId) {
                 let f = m.field(rec, a);
                 m.add_tok(f, g);
             }
+            if m.regexp_may_have_indices(t) {
+                match_indices(m, t, rec, call);
+            }
             exec_captures(m, t, rec, c.arg(0).copied());
             ret_tok(m, call, rec);
             ret_prim(m, call, prim::NULL);
@@ -934,7 +1048,7 @@ pub(super) fn regexp_method(m: &mut Model, t: Tok, name: &str, call: CallId) {
             ret_tok(m, call, a);
             ret_prim(m, call, prim::NULL);
         }
-        _ => generic_result(m, call),
+        _ => ret_undescribed(m, call),
     }
 }
 
@@ -1116,19 +1230,9 @@ fn construct(m: &mut Model, by: CallId, ctor: NodeId, args: Vec<NodeId>) -> Node
             site: call,
             region: m.calls[by as usize].region,
             fwd_of: None,
+            own_to: None,
         },
         move |m, tg, call| m.cons(tg, Cons::New { call }),
     );
     ret
-}
-
-/// The result shape of a method of a primitive's chain the model does not
-/// describe one by one (DECISIONS 184: the unit boundary describes a
-/// `primbox` container beside the primitives): every primitive, or a
-/// container of them. The operands are what these rules make exact; the
-/// result types stay as `prim_method_generic` gave them.
-fn generic_result(m: &mut Model, call: CallId) {
-    ret_prim(m, call, prim::ALL);
-    let pb = site_tmpl(m, call, "primbox");
-    ret_tok(m, call, pb);
 }

@@ -6,27 +6,31 @@
 //! and static state, the metadata-property dispatcher, and the re-exports that
 //! preserve the existing `crate::process::*` call paths.
 
-use crate::string::{js_string_from_bytes, StringHeader};
+use crate::string::{StringHeader, js_string_from_bytes};
 use crate::value::JSValue;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) mod argv_once;
 mod attributes;
 mod credentials;
+mod env_cache;
 mod env_misc;
 mod environment;
 #[cfg(test)]
 mod environment_tests;
 mod exec_env;
 mod metadata_values;
+#[cfg(test)]
+pub(crate) use env_misc::run_process_exit_sequence;
 pub(crate) use env_misc::{
     exit_after_current_thread_collection_teardown, exit_without_exit_listeners,
-    process_env_delete_field, process_env_get_field, process_env_has_field, process_env_set_field,
-    refresh_process_env, run_process_exit_sequence, scan_process_env_cache_roots_mut,
+    memory_usage_rss_info, process_env_delete_field, process_env_get_field, process_env_has_field,
+    process_env_set_field, process_env_takes_store, refresh_process_env, refuse_env_integrity,
+    refuse_env_symbol, run_fatal_exit_sequence, scan_process_env_cache_roots_mut,
 };
-mod finalization;
+pub(crate) mod finalization;
 pub(crate) mod ipc;
 mod ipc_bootstrap;
 mod ipc_hooks;
@@ -52,6 +56,17 @@ pub(crate) fn private_environment_snapshot() -> Option<Vec<(String, String)>> {
     }
 }
 
+/// Another number after each write to an environment block.
+pub(crate) fn environment_generation() -> u64 {
+    env_cache::generation()
+}
+
+/// Native code that can write to the environment itself is loaded: such a write
+/// moves no [`environment_generation`].
+pub(crate) fn environment_may_change_unseen() -> bool {
+    env_cache::foreign_code()
+}
+
 pub(crate) fn effective_environment_var(name: &str) -> Option<String> {
     environment::get(name)
 }
@@ -74,7 +89,17 @@ pub(crate) fn install_image_environment(entries: Option<Vec<(String, String)>>) 
     environment::install_image(entries);
 }
 
+pub use env_cache::js_process_note_foreign_code;
+pub(crate) use env_cache::note_foreign_code;
+pub use env_cache::note_write as note_environment_write;
+#[cfg(test)]
+pub(crate) use env_cache::{test_keep as test_keep_env_read, test_kept as test_kept_env_read};
+
 // ── env_misc re-exports (preserve `crate::process::*` paths) ────────────────
+#[cfg(windows)]
+pub(crate) use env_misc::end_process_now;
+#[cfg(target_family = "wasm")]
+pub(crate) use env_misc::run_exit_sequence_with_listeners;
 pub use env_misc::{
     is_process_env_object, is_process_env_ptr, js_getenv, js_getenv_value, js_process_abort,
     js_process_active_resources_info, js_process_add_uncaught_exception_capture_callback,
@@ -90,13 +115,15 @@ pub use env_misc::{
     js_process_stop_profiler_idle_notifier, js_process_thread_cpu_usage, js_process_tick_callback,
     js_process_unref, js_removeenv, js_setenv,
 };
+pub(crate) use env_misc::{note_env_replaced, replaced_env, set_environment, store_exit_code};
 
 // ── exec_env / attributes re-exports (preserve `crate::process::*` paths) ───
 pub use attributes::{
     js_process_resource_usage, js_process_set_title, js_process_title, js_process_umask,
     js_process_umask_set,
 };
-pub use exec_env::{js_process_chdir_jsv, js_process_execve, js_process_load_env_file};
+pub(crate) use exec_env::js_process_chdir_jsv;
+pub use exec_env::{js_process_execve, js_process_load_env_file};
 
 // ── finalization re-exports ─────────────────────────────────────────────────
 pub use finalization::{
@@ -212,6 +239,7 @@ pub(crate) fn builtin_submodule_key(module_name: &str) -> Option<&'static str> {
         "fs/promises" => Some("fs_promises"),
         "readline/promises" => Some("readline_promises"),
         "stream/consumers" => Some("stream_consumers"),
+        "stream/promises" => Some("stream_promises"),
         "stream/web" => Some("stream_web"),
         "test/reporters" => Some("test_reporters"),
         "timers/promises" => Some("timers_promises"),
@@ -447,6 +475,7 @@ fn process_exec_argv_value() -> f64 {
     let values = crate::once_init::get_or_init(&EXEC_ARGV, || {
         let raw = std::env::var("PERRY_PROCESS_EXEC_ARGV").unwrap_or_else(|_| "[]".to_string());
         unsafe { std::env::remove_var("PERRY_PROCESS_EXEC_ARGV") };
+        env_cache::note_write();
         serde_json::from_str(&raw).unwrap_or_default()
     });
     crate::realm_decl! { birth crate::array::realm_string_array(&values.iter().map(String::as_str).collect::<Vec<_>>(), false); realm { process.execArgv, value = dynamic, elements = string; "node:process.execArgv", value = dynamic, elements = string; } }
@@ -511,7 +540,10 @@ static MAIN_ARGV: std::sync::atomic::AtomicPtr<*const std::ffi::c_char> =
 /// `js_gc_init_with_layouts`). Windows ignores them: its C `argv` is the
 /// ANSI code page's, and `args_os` already reads the UTF-16 command line.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_set_process_args(argc: i32, argv: *const *const std::ffi::c_char) {
+pub(crate) unsafe extern "C" fn js_set_process_args(
+    argc: i32,
+    argv: *const *const std::ffi::c_char,
+) {
     #[cfg(unix)]
     {
         use std::sync::atomic::Ordering;
@@ -520,6 +552,8 @@ pub unsafe extern "C" fn js_set_process_args(argc: i32, argv: *const *const std:
     }
     #[cfg(not(unix))]
     let _ = (argc, argv);
+    #[cfg(windows)]
+    crate::eh::refuse_closed_descriptors();
 }
 
 /// The host process's raw arguments: the generated `main`'s argv when it
@@ -699,11 +733,7 @@ pub(crate) fn get_rss_bytes() -> u64 {
                 &mut count,
             )
         };
-        if ret == 0 {
-            info.resident_size
-        } else {
-            0
-        }
+        if ret == 0 { info.resident_size } else { 0 }
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -713,16 +743,16 @@ pub(crate) fn get_rss_bytes() -> u64 {
         // the old hardcoded 4096, inflating every RSS threshold to match.
         if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
             let parts: Vec<&str> = statm.split_whitespace().collect();
-            if parts.len() >= 2 {
-                if let Ok(pages) = parts[1].parse::<u64>() {
-                    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-                    let page_size = if page_size > 0 {
-                        page_size as u64
-                    } else {
-                        4096
-                    };
-                    return pages * page_size;
-                }
+            if parts.len() >= 2
+                && let Ok(pages) = parts[1].parse::<u64>()
+            {
+                let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+                let page_size = if page_size > 0 {
+                    page_size as u64
+                } else {
+                    4096
+                };
+                return pages * page_size;
             }
         }
         0
@@ -930,8 +960,10 @@ fn process_stdio_property(property: &str) -> Option<f64> {
     Some(f(property))
 }
 
-pub fn process_metadata_property(property: &str) -> Option<f64> {
-    if cfg!(windows)
+/// The functions of `process` over POSIX user and group ids, which Node leaves
+/// undefined on Windows.
+pub(crate) fn is_undefined_posix_identity(property: &str) -> bool {
+    cfg!(windows)
         && matches!(
             property,
             "getuid"
@@ -946,7 +978,10 @@ pub fn process_metadata_property(property: &str) -> Option<f64> {
                 | "setgroups"
                 | "initgroups"
         )
-    {
+}
+
+pub fn process_metadata_property(property: &str) -> Option<f64> {
+    if is_undefined_posix_identity(property) {
         return Some(f64::from_bits(crate::value::TAG_UNDEFINED));
     }
     Some(match property {
@@ -957,7 +992,7 @@ pub fn process_metadata_property(property: &str) -> Option<f64> {
         // the same runtime constructors the intrinsics call so all three
         // forms observe the same values (env/stdout are live singletons).
         "exitCode" => js_process_exit_code_get(),
-        "env" => js_process_env(),
+        "env" => env_misc::environment_object(),
         "argv" => crate::os::js_process_argv_value(),
         "platform" => f64::from_bits(JSValue::string_ptr(crate::os::js_os_platform()).bits()),
         "arch" => f64::from_bits(JSValue::string_ptr(crate::os::js_os_arch()).bits()),

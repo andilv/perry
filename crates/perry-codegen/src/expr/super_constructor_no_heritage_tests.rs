@@ -1,6 +1,6 @@
 //! A class that extends nothing never emits a super-construct, even when an
 //! imported class shares its name (#12889).
-use crate::{compile_module, CompileOptions, ImportedClass};
+use crate::{CompileOptions, ImportedClass, compile_module};
 use perry_hir::{Class, Module};
 
 fn no_heritage_class(name: &str) -> Class {
@@ -35,7 +35,7 @@ fn no_heritage_class(name: &str) -> Class {
 
 /// An entry whose name collides with a class the module declares, carrying no
 /// own constructor — what a type-only import cycle produces.
-fn same_named_import(name: &str) -> ImportedClass {
+pub(crate) fn same_named_import(name: &str) -> ImportedClass {
     ImportedClass {
         name: name.to_string(),
         local_alias: None,
@@ -45,6 +45,7 @@ fn same_named_import(name: &str) -> ImportedClass {
         has_own_constructor: false,
         constructor_has_rest: false,
         constructor_has_synthetic_arguments: false,
+        constructor_reads_new_target: true,
         has_instance_fields: false,
         method_names: Vec::new(),
         proven_this_method_names: Vec::new(),
@@ -65,7 +66,9 @@ fn same_named_import(name: &str) -> ImportedClass {
         getter_return_types: Vec::new(),
         setter_names: Vec::new(),
         parent_name: None,
+        parent_is_global: false,
         field_names: Vec::new(),
+        unlisted_fields: Vec::new(),
         field_types: Vec::new(),
         source_class_id: Some(7),
         return_shape_imports: Vec::new(),

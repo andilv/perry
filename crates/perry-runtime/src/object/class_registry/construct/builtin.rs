@@ -39,14 +39,14 @@ pub(super) unsafe fn construct(
     func_value: f64,
     args: &[f64],
 ) -> Option<f64> {
-    let args_ptr = args.as_ptr();
-    let args_len = args.len();
     match name {
         BuiltinConstructorIdentity::Map
         | BuiltinConstructorIdentity::Set
         | BuiltinConstructorIdentity::WeakMap
         | BuiltinConstructorIdentity::WeakSet => {
-            return Some(collections::construct(name, func_value, args, func_value));
+            return Some(crate::collection_hook_slots::construct()(
+                name, func_value, args, func_value,
+            ));
         }
 
         // Reflective construction of the intrinsic `Function` —
@@ -55,12 +55,10 @@ pub(super) unsafe fn construct(
         // entry the literal `new Function(...)` reaches from codegen
         // (`lower_call/new.rs`). Identified by closure identity, so it holds
         // when `globalThis.Function` is reassigned. Routed here, before the
-        // generic path allocates an instance: `args_ptr` is a plain copy of
+        // generic path allocates an instance: `args` is a plain copy of
         // the arguments, not a GC root (#10424).
         BuiltinConstructorIdentity::Function => {
-            return Some(super::super::js_function_ctor_from_strings(
-                args_ptr, args_len,
-            ));
+            return Some(crate::object::function_from_value(args));
         }
         BuiltinConstructorIdentity::Crypto
         | BuiltinConstructorIdentity::CryptoKey
@@ -132,10 +130,10 @@ pub(super) unsafe fn construct(
             return Some(crate::builtins::js_boxed_boolean_new(value));
         }
         BuiltinConstructorIdentity::Number => {
+            // Converted here: `js_boxed_number_new` reads `undefined` as no argument.
             let value = args
                 .first()
-                .copied()
-                .unwrap_or_else(|| f64::from_bits(crate::value::TAG_UNDEFINED));
+                .map_or(0.0, |&value| crate::builtins::js_number_from_value(value));
             return Some(crate::builtins::js_boxed_number_new(value));
         }
         BuiltinConstructorIdentity::String => {
@@ -202,7 +200,7 @@ pub(super) unsafe fn construct(
         // `async-runtime` alone), so the arm compiled out and every
         // value-held builtin constructor fell through: `new (Map-as-value)`
         // threw "Constructor Map requires 'new'", an aliased EventTarget
-        // had no surface. The prebuilt FULL stdlib (PERRY_SKIP_BUILD fast
+        // had no surface. The prebuilt FULL stdlib (the fast
         // mode) masked it, which is exactly the fast/full gap-suite mode
         // divergence #8223 documents.
         n if builtin_alias_construct::handles(n) => {
@@ -218,6 +216,11 @@ pub(super) unsafe fn construct(
                 crate::closure::JsThis::UNDEFINED,
                 init,
             ));
+        }
+        BuiltinConstructorIdentity::FormData => {
+            if let Some(form) = crate::object::fetch_prototypes::new_form_data() {
+                return Some(form);
+            }
         }
         BuiltinConstructorIdentity::Request => {
             if let Some(value) = crate::object::global_this::web_hooks::construct(
@@ -529,20 +532,7 @@ pub(super) unsafe fn construct(
         // "Constructor Promise requires 'new'". Route to the same executor
         // construction as the static literal lowering.
         BuiltinConstructorIdentity::Promise => {
-            let executor = args
-                .first()
-                .copied()
-                .unwrap_or_else(|| f64::from_bits(crate::value::TAG_UNDEFINED));
-            let bits = executor.to_bits();
-            let exec_ptr = if (bits & crate::value::TAG_MASK) == crate::value::POINTER_TAG {
-                (bits & crate::value::POINTER_MASK) as *const crate::closure::ClosureHeader
-            } else {
-                // Non-callable executor: `js_promise_new_with_executor`
-                // validates and throws the spec TypeError synchronously.
-                std::ptr::null()
-            };
-            let promise = crate::promise::js_promise_new_with_executor(exec_ptr);
-            return Some(crate::value::js_nanbox_pointer(promise as i64));
+            return Some(crate::promise::api_hooks::construct(args));
         }
         BuiltinConstructorIdentity::TextDecoder => {
             if let Some(value) = crate::object::global_this::web_hooks::construct(
@@ -751,10 +741,13 @@ pub(in crate::object) unsafe fn web_url_construct(
 ) -> Option<f64> {
     match name {
         BuiltinConstructorIdentity::URL => {
-            let input = args
-                .first()
-                .copied()
-                .unwrap_or_else(|| f64::from_bits(crate::value::TAG_UNDEFINED));
+            // `new URL(undefined)` parses the text "undefined".
+            let Some(&input) = args.first() else {
+                crate::fs::validate::throw_type_error_with_code(
+                    "The \"url\" argument must be specified",
+                    "ERR_MISSING_ARGS",
+                )
+            };
             let input_ptr = crate::url_hooks::url_coerce_string(input);
             // An `undefined` base is an omitted one (Web-IDL `optional`).
             let base = args
@@ -771,7 +764,8 @@ pub(in crate::object) unsafe fn web_url_construct(
         }
         BuiltinConstructorIdentity::URLSearchParams => {
             let params = if let Some(init) = args.first().copied() {
-                crate::url_hooks::url_search_params_new_any(init)
+                let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
+                crate::url_hooks::url_search_params_new_for(init, undefined)
             } else {
                 crate::url_hooks::url_search_params_new_empty()
             };

@@ -20,9 +20,9 @@
 
 use super::*;
 
-use perry_ffi::{get_handle, get_handle_mut, iter_handle_ids_of, JsValue};
+use perry_ffi::{JsValue, get_handle, get_handle_mut, iter_handle_ids_of};
 
-use crate::server::types::{jsvalue_to_body_bytes, TAG_UNDEFINED};
+use crate::server::types::TAG_UNDEFINED;
 
 pub(crate) fn numeric_value(value: f64) -> Option<f64> {
     let v = JsValue::from_bits(value.to_bits());
@@ -39,12 +39,13 @@ fn turnloop_of(handle: i64) -> Option<crate::server::turnloop_h2::target::Target
     super::turnloop_conn_of_session(handle)
 }
 
-fn is_nullish(value: f64) -> bool {
+pub(super) fn is_nullish(value: f64) -> bool {
     let v = JsValue::from_bits(value.to_bits());
     v.is_undefined() || v.is_null()
 }
 
 pub(crate) fn queue_session_ping(handle: i64, args: &[f64]) -> f64 {
+    throw_if_destroyed(handle);
     let first_callback = args
         .first()
         .copied()
@@ -92,17 +93,14 @@ pub(crate) fn queue_session_ping(handle: i64, args: &[f64]) -> f64 {
         if !crate::server::turnloop_h2::control::send_ping(conn, data) {
             return bool_value(false);
         }
-        // The callback lives in `pending_callbacks` — which
-        // `scan_http_server_roots` visits, so it survives the round trip — and
-        // is fired by `complete_turnloop_ping` from `Event::Ping { ack: true }`.
+        // `scan_http_server_roots` visits the callback, and
+        // `complete_turnloop_ping` fires it from `Event::Ping { ack: true }`.
         if let Some(session) = get_handle_mut::<Http2SessionHandle>(handle) {
-            session.pending_callbacks.push(callback);
-            session.ping_sent.push_back(std::time::Instant::now());
+            session
+                .ping_sent
+                .push_back((std::time::Instant::now(), callback));
         }
         return bool_value(true);
-    }
-    if let Some(session) = get_handle_mut::<Http2SessionHandle>(handle) {
-        session.pending_callbacks.push(callback);
     }
     push_h2_event(Http2PendingEvent::SessionPingCallback {
         session_handle: handle,
@@ -114,6 +112,7 @@ pub(crate) fn queue_session_ping(handle: i64, args: &[f64]) -> f64 {
 }
 
 pub(crate) fn queue_session_settings(handle: i64, args: &[f64]) -> f64 {
+    throw_if_destroyed(handle);
     let settings_value_arg = args
         .first()
         .copied()
@@ -127,10 +126,12 @@ pub(crate) fn queue_session_settings(handle: i64, args: &[f64]) -> f64 {
     // them in order.
     let mut settings = get_handle::<Http2SessionHandle>(handle)
         .map(|session| match session.settings_sent.back() {
-            Some((_, pending)) => pending.clone(),
+            Some((_, pending, _)) => pending.clone(),
             None => session.local_settings.clone(),
         })
         .unwrap_or_default();
+    // The frame has only what this call names.
+    settings.start_frame();
     settings.apply_value(settings_value_arg);
     if let Some(conn) = turnloop_of(handle) {
         // A real SETTINGS frame, clamped to what the core can honour; the
@@ -142,20 +143,14 @@ pub(crate) fn queue_session_settings(handle: i64, args: &[f64]) -> f64 {
         if let Some(session) = get_handle_mut::<Http2SessionHandle>(handle) {
             session
                 .settings_sent
-                .push_back((std::time::Instant::now(), effective));
+                .push_back((std::time::Instant::now(), effective, callback));
             session.pending_settings_ack = true;
-            if callback != 0 {
-                session.pending_callbacks.push(callback);
-            }
         }
         return f64::from_bits(TAG_UNDEFINED);
     }
     if let Some(session) = get_handle_mut::<Http2SessionHandle>(handle) {
         session.local_settings = settings.clone();
         session.pending_settings_ack = true;
-        if callback != 0 {
-            session.pending_callbacks.push(callback);
-        }
     }
 
     let caller_type = get_handle::<Http2SessionHandle>(handle)
@@ -193,30 +188,82 @@ pub(crate) fn queue_session_settings(handle: i64, args: &[f64]) -> f64 {
             });
         }
     }
-    if callback != 0 {
-        push_h2_event(Http2PendingEvent::SessionSettingsCallback {
+    push_h2_event(if callback != 0 {
+        Http2PendingEvent::SessionSettingsCallback {
             session_handle: handle,
             callback,
-            settings: settings.clone(),
+            settings,
             duration: 0.0,
-        });
-    }
-    push_h2_event(Http2PendingEvent::SessionSettingsEvent {
-        session_handle: handle,
-        event: "localSettings",
-        settings,
+        }
+    } else {
+        Http2PendingEvent::SessionSettingsEvent {
+            session_handle: handle,
+            event: "localSettings",
+            settings,
+        }
     });
     f64::from_bits(TAG_UNDEFINED)
 }
 
+fn throw_if_destroyed(handle: i64) {
+    if get_handle::<Http2SessionHandle>(handle).is_none_or(|session| session.destroyed) {
+        perry_ffi::throw_with_code(
+            "The session has been destroyed",
+            "ERR_HTTP2_INVALID_SESSION",
+            perry_ffi::ErrorKind::Error,
+        );
+    }
+}
+
+/// `session.setLocalWindowSize(windowSize)`. Before the session is connected it
+/// has no window, and Node throws what the read of a missing object throws.
+pub(super) fn set_local_window_size(handle: i64, args: &[f64]) {
+    use crate::server::turnloop_h2::{conn, window};
+    unsafe extern "C-unwind" {
+        fn js_throw_type_error_property_access(null: u32, name: *const u8, len: usize) -> !;
+    }
+    throw_if_destroyed(handle);
+    let size = args.first().copied();
+    let size = size.unwrap_or(f64::from_bits(TAG_UNDEFINED));
+    let size = super::server_stream::integer("windowSize", size, i32::MAX as u32);
+    let Some(target) = turnloop_of(handle) else {
+        return;
+    };
+    let is_connected = conn::with_owned(target, |conn| {
+        let is_connected = conn::transport_ready(conn);
+        if is_connected {
+            window::resize(conn, size);
+        }
+        is_connected
+    });
+    if is_connected == Some(false) {
+        let name = b"setLocalWindowSize";
+        // SAFETY: the name is static, and no borrow is held.
+        unsafe { js_throw_type_error_property_access(0, name.as_ptr(), name.len()) };
+    }
+}
+
 pub(crate) fn queue_session_goaway(handle: i64, args: &[f64]) -> f64 {
-    let code = args.first().and_then(|v| numeric_value(*v)).unwrap_or(0.0);
-    let last_stream_id = args.get(1).and_then(|v| numeric_value(*v)).unwrap_or(0.0);
-    let opaque_data = args
-        .get(2)
-        .copied()
-        .and_then(jsvalue_to_body_bytes)
-        .unwrap_or_default();
+    throw_if_destroyed(handle);
+    let given = |at: usize| {
+        args.get(at)
+            .copied()
+            .filter(|v| v.to_bits() != TAG_UNDEFINED)
+    };
+    let opaque_data = given(2).map(|data| {
+        let data = JsValue::from_bits(data.to_bits());
+        crate::server::http2_settings::checked_buffer("opaqueData", data)
+    });
+    let opaque_data = opaque_data.unwrap_or_default();
+    let number = |at, name| {
+        given(at).map_or(0.0, |value| {
+            numeric_value(value).unwrap_or_else(|| {
+                super::server_stream::throw_invalid_type(name, "of type number", value)
+            })
+        })
+    };
+    let code = number(0, "code");
+    let last_stream_id = number(1, "lastStreamID");
     if let Some(conn) = turnloop_of(handle) {
         crate::server::turnloop_h2::control::send_goaway(
             conn,

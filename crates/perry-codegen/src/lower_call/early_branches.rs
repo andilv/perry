@@ -10,17 +10,18 @@
 //! Each `try_lower_*` returns `Ok(Some(s))` when it handled the call,
 //! `Ok(None)` to let the caller try the next branch.
 
+use crate::expr::record_value::ValueRecord;
 use anyhow::Result;
-use perry_hir::types::Type as HirType;
 use perry_hir::Expr;
+use perry_hir::types::Type as HirType;
 
 use crate::expr::{
-    emit_typed_feedback_register_site, i32_bool_to_nanbox, lower_expr, nanbox_pointer_inline,
-    unbox_to_i64, FnCtx, TypedFeedbackContract, TypedFeedbackKind,
+    FnCtx, TypedFeedbackContract, TypedFeedbackKind, emit_typed_feedback_register_site,
+    i32_bool_to_nanbox, lower_expr, nanbox_pointer_inline, unbox_cell_or_zero, unbox_to_i64,
 };
 use crate::nanbox::double_literal;
 use crate::native_value::LoweredValue;
-use crate::rooting::{with_rooted_group, RootedGroup};
+use crate::rooting::{RootedGroup, with_rooted_group};
 use crate::types::{DOUBLE, I1, I32, I64, PTR};
 
 /// Materialise the parallel `[N x double]` argument buffer
@@ -111,19 +112,17 @@ pub fn try_lower_native_chain_method_call(
     if let Expr::PropertyGet {
         object, property, ..
     } = callee
+        && let Some(module) = native_receiver_module(object.as_ref())
+        && super::native_module_lookup(module, true, property, None).is_some()
     {
-        if let Some(module) = native_receiver_module(object.as_ref()) {
-            if super::native_module_lookup(module, true, property, None).is_some() {
-                return Ok(Some(super::lower_native_method_call(
-                    ctx,
-                    module,
-                    None,
-                    property,
-                    Some(object.as_ref()),
-                    args,
-                )?));
-            }
-        }
+        return Ok(Some(super::lower_native_method_call(
+            ctx,
+            module,
+            None,
+            property,
+            Some(object.as_ref()),
+            args,
+        )?));
     }
     Ok(None)
 }
@@ -135,74 +134,10 @@ pub fn try_lower_native_chain_method_call(
 /// - A `NativeMethodCall { module }` is directly that module's value (the
 ///   call-site `native_module_lookup` then decides whether the outer
 ///   `property` is a real method of it).
-/// - A nested `Call { PropertyGet { object, property } }` is itself a chained
-///   method call: it evaluates to `object`'s module iff that module's
-///   `property` returns another instance of the same module (a fluent
-///   transform). This recursion is what lets
-///   `sharp(input).resize(w,h).jpeg().toBuffer()` keep dispatching natively
-///   past the first link instead of falling to the generic
-///   "(number) is not a function" runtime error. cheerio doesn't need it —
-///   its chains are already rewritten to nested `NativeMethodCall`s by the
-///   HIR `fix_local_native_instances` pass, so its receiver is matched by the
-///   `NativeMethodCall` arm directly.
 pub(crate) fn native_receiver_module(expr: &Expr) -> Option<&str> {
     match expr {
         Expr::NativeMethodCall { module, .. } => Some(module.as_str()),
-        Expr::Call { callee, .. } | Expr::RegionCall { callee, .. } => {
-            if let Expr::PropertyGet {
-                object, property, ..
-            } = callee.as_ref()
-            {
-                let module = native_receiver_module(object.as_ref())?;
-                if native_method_returns_self_instance(module, property) {
-                    return Some(module);
-                }
-            }
-            None
-        }
         _ => None,
-    }
-}
-
-/// `(module, method)` pairs whose return value is another instance of the
-/// SAME native module — fluent/builder methods that can be chained. Used by
-/// [`native_receiver_module`] to thread a module identity through a chained
-/// call. Terminals are intentionally excluded so a value of a different type
-/// can't masquerade as a same-module instance (sharp `toBuffer`/`toFile`/
-/// `metadata` → Promise, `width`/`height` → number).
-fn native_method_returns_self_instance(module: &str, method: &str) -> bool {
-    match module {
-        // sharp image transforms, plus the factory call itself
-        // (`sharp(input)` lowers to method "default"/"sharp"). Each returns
-        // the Sharp instance for further chaining.
-        //
-        // This list mirrors the *dispatchable* fluent methods — every name
-        // here also has an instance-returning (`NR_PTR`) row in
-        // `native_table/media.rs`. Add a name here only together with its
-        // `media.rs` row, otherwise `recv.<name>()` wouldn't resolve and the
-        // chain's terminal would run on a garbage receiver.
-        "sharp" => matches!(
-            method,
-            "default"
-                | "sharp"
-                | "resize"
-                | "rotate"
-                | "flip"
-                | "flop"
-                | "grayscale"
-                | "blur"
-                | "sharpen"
-                | "extract"
-                | "autoOrient"
-                | "extend"
-                | "trim"
-                | "composite"
-                | "jpeg"
-                | "png"
-                | "webp"
-                | "avif"
-        ),
-        _ => false,
     }
 }
 
@@ -219,12 +154,12 @@ pub(crate) fn lower_computed_key_call(
     // the by-name half is the dynamic-key dispatcher below (a string key
     // takes the same route there).
     if crate::expr::method_site::args_may_observe_lookup(ctx, args) {
-        use super::lookup_first::{lower, Args, Key};
+        use super::lookup_first::{Args, Key, lower};
         return lower(
             ctx,
             object,
             Key::Value(index),
-            Args::List(args),
+            Args::List(&args.iter().collect::<Vec<_>>()),
             |ctx, p| {
                 let key = p.key.as_deref().expect("computed key");
                 super::call_naming_callee(
@@ -329,7 +264,7 @@ pub fn try_lower_index_get_call(
             // #11789 sweep: the server is held across the (ignored) arguments.
             let (recv_box, _discarded, group) = super::lower_operands_rooted(ctx, object, args)?;
             let blk = ctx.block();
-            let handle = unbox_to_i64(blk, &recv_box);
+            let handle = unbox_cell_or_zero(blk, &recv_box);
             blk.call_void("js_net_server_close", &[(I64, &handle), (I64, "0")]);
             let undef = double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
             let promise_handle = blk.call(I64, "js_promise_resolved", &[(DOUBLE, &undef)]);
@@ -370,12 +305,7 @@ pub fn try_lower_current_step_closure_call(
 /// rest parameter and declares exactly `argc` parameters. Any other call of
 /// the local there goes through the dispatcher.
 pub(crate) fn direct_closure_body(ctx: &FnCtx<'_>, id: u32, argc: usize) -> Option<u32> {
-    let func_id = ctx.local_closure_func_ids.get(&id).copied()?;
-    let declared = ctx
-        .local_closure_param_counts
-        .get(&id)
-        .copied()
-        .unwrap_or(argc);
+    let (func_id, declared) = ctx.known_closure(id)?;
     (!ctx.closure_rest_params.contains_key(&func_id) && declared == argc).then_some(func_id)
 }
 
@@ -395,6 +325,7 @@ pub fn try_lower_closure_typed_local_call(
         // the call target, so give it the same lowering as the original
         // same-module function reference before consulting the type hint.
         if let Some(func_id) = ctx.local_func_ref_ids.get(id).copied() {
+            crate::expr::tdz_module_check::lower_read_of_known_local(ctx, *id)?;
             return super::func_ref::try_lower_func_ref_call(ctx, &Expr::FuncRef(func_id), args);
         }
         // The checked closure-unbox path below validates the current callee;
@@ -409,7 +340,7 @@ pub fn try_lower_closure_typed_local_call(
             // Captured immutable closures can also lose their function type.
             // The whole-module single-binding proof still identifies their
             // body; the existing arm checks arity and preserves argument roots.
-            || ctx.guard_free_closure_bindings.contains(id)
+            || ctx.is_guard_free_closure(*id)
             || ctx
                 .resolved_plain_callback_targets
                 .contains_key(&(*id, args.len()))
@@ -476,10 +407,8 @@ pub fn try_lower_closure_typed_local_call(
             for &root in &arg_roots {
                 lowered_args.push(callee_group.reread(ctx, root)?);
             }
-            let closure_handle = {
-                let blk = ctx.block();
-                unbox_to_i64(blk, &recv_box)
-            };
+            // An address only where a target was resolved for this value.
+            let closure_handle = unbox_to_i64(ctx.block(), &recv_box);
             // A method callback parameter can be resolved once at entry when
             // its actual value is directly callable. Keep the full dispatcher
             // as a nullable-target fallback: TypeScript's function annotation
@@ -498,36 +427,41 @@ pub fn try_lower_closure_typed_local_call(
                 .versioned_indexed_loop_facts
                 .last()
                 .map(|fact| fact.guard_mode.clone())
+                && callback_local_id == *id
+                && callback_arity == lowered_args.len()
             {
-                if callback_local_id == *id && callback_arity == lowered_args.len() {
-                    let context_bits = ctx.block().ptrtoint(&context, I64);
-                    let context_box = ctx.block().bitcast_i64_to_double(&context_bits);
-                    // The versioned-loop clone repurposes JS argument 0 for
-                    // the caller's deopt context (see `codegen/closure.rs`).
-                    let mut direct_args: Vec<String> = lowered_args.to_vec();
-                    direct_args[0] = context_box;
-                    // The exact clone marks the caller's counter for an
-                    // immediate side exit before any cold arm that can run
-                    // user code or collect. Hot returns cannot collect; cold
-                    // returns never observe caller-side cached heap handles.
-                    // An arrow (the versioned-loop clone admits only arrows):
-                    // lexical `this`, so the receiver parameter is unread.
-                    let value = crate::expr::body_call::emit_js_body_call_gc_leaf(
-                        ctx.block(),
-                        &target,
-                        &closure_handle,
-                        crate::expr::body_call::JS_THIS_UNDEFINED,
-                        &direct_args,
-                    );
-                    callee_group.release(ctx);
-                    return Ok(Some(value));
-                }
+                let context_bits = ctx.block().ptrtoint(&context, I64);
+                let context_box = ctx.block().bitcast_i64_to_double(&context_bits);
+                // The versioned-loop clone repurposes JS argument 0 for
+                // the caller's deopt context (see `codegen/closure.rs`).
+                let mut direct_args: Vec<String> = lowered_args.to_vec();
+                direct_args[0] = context_box;
+                // The exact clone marks the caller's counter for an
+                // immediate side exit before any cold arm that can run
+                // user code or collect. Hot returns cannot collect; cold
+                // returns never observe caller-side cached heap handles.
+                // An arrow (the versioned-loop clone admits only arrows):
+                // lexical `this`, so the receiver parameter is unread.
+                let value = crate::expr::body_call::emit_js_body_call_gc_leaf(
+                    ctx.block(),
+                    &target,
+                    &closure_handle,
+                    crate::expr::body_call::JS_THIS_UNDEFINED,
+                    &direct_args,
+                );
+                callee_group.release(ctx);
+                return Ok(Some(value));
             }
             if let Some(target) = ctx
                 .resolved_plain_callback_targets
                 .get(&(*id, lowered_args.len()))
                 .cloned()
             {
+                let slot = ctx.entry_callee_slots.get(&(*id, lowered_args.len()));
+                let target = match slot.cloned() {
+                    Some(slot) => ctx.block().load(PTR, &slot),
+                    None => target,
+                };
                 let fast_ok = ctx.block().icmp_ne(PTR, &target, "null");
                 let fast_idx = ctx.new_block("callback_plain_direct.fast");
                 let fallback_idx = ctx.new_cold_block("callback_plain_direct.fallback");
@@ -553,6 +487,8 @@ pub fn try_lower_closure_typed_local_call(
                 }
 
                 ctx.current_block = fallback_idx;
+                let closure_handle =
+                    crate::expr::ic_fast_split::emit_checked_callee_unbox(ctx, &recv_box);
                 // A plain call: the body receives `undefined`.
                 let fallback_value =
                     super::emit_closure_handle_call(ctx, &closure_handle, &lowered_args);
@@ -572,19 +508,17 @@ pub fn try_lower_closure_typed_local_call(
                 callee_group.release(ctx);
                 return Ok(Some(merged));
             }
+            // The declared type proves nothing about the value: a Number or a
+            // string must throw.
+            let closure_handle =
+                crate::expr::ic_fast_split::emit_checked_callee_unbox(ctx, &recv_box);
             // Receiverless call of a closure-typed local: a plain call, the
             // body receives `undefined` as `this` (OrdinaryCallBindThis,
             // #3576) — no enclosing receiver can leak into it.
-            let known_func_id = ctx.local_closure_func_ids.get(id).copied();
-            if let Some(func_id) = known_func_id {
-                let declared_count = ctx
-                    .local_closure_param_counts
-                    .get(id)
-                    .copied()
-                    .unwrap_or(lowered_args.len());
+            if let Some((func_id, declared_count)) = ctx.known_closure(*id) {
                 if direct_closure_body(ctx, *id, lowered_args.len()).is_some() {
                     let closure_fn =
-                        crate::symbol_names::closure(&ctx.strings.module_prefix(), func_id);
+                        crate::symbol_names::closure(ctx.strings.module_prefix(), func_id);
                     let site_id = emit_typed_feedback_register_site(
                         ctx,
                         TypedFeedbackKind::ClosureCall,
@@ -626,7 +560,7 @@ pub fn try_lower_closure_typed_local_call(
                     // are both unnecessary — the value cannot be anything but
                     // this closure. Branch straight into the fast arm; the
                     // fallback stays only as the shared merge structure.
-                    let guard_free = ctx.guard_free_closure_bindings.contains(id);
+                    let guard_free = ctx.is_guard_free_closure(*id);
                     if guard_free {
                         ctx.block().br(&fast_label);
                     } else if !crate::expr::typed_feedback_emission_enabled() {
@@ -841,8 +775,8 @@ pub(crate) fn emit_known_closure_body_call(
         .cloned()
         .unwrap_or_default();
     if let Some(typed_param_reps) = typed_f64_param_reps {
-        let typed_fn = crate::codegen::typed_f64_closure_name(&closure_fn);
-        let generic_closure_fn = crate::codegen::generic_closure_body_name(&closure_fn);
+        let typed_fn = crate::codegen::typed_f64_closure_name(closure_fn);
+        let generic_closure_fn = crate::codegen::generic_closure_body_name(closure_fn);
         // The body's entry contract, the tiers its public entry runs
         // (`codegen::typed_entry::emit_tiered_entry_dispatch`), here at the
         // call: tier 1 admits an ordered double as it is (one compare);
@@ -855,7 +789,7 @@ pub(crate) fn emit_known_closure_body_call(
             .collect();
         let capture_guard = crate::codegen::emit_typed_capture_guard(
             ctx.block(),
-            &closure_handle,
+            closure_handle,
             &typed_capture_reps,
         );
         let and_all = |blk: &mut crate::block::LlBlock, parts: Vec<String>| -> Option<String> {
@@ -920,7 +854,7 @@ pub(crate) fn emit_known_closure_body_call(
         }
         let mut typed_args: Vec<(crate::types::LlvmType, &str)> =
             Vec::with_capacity(typed_args_storage.len() + 1);
-        typed_args.push((I64, &closure_handle));
+        typed_args.push((I64, closure_handle));
         typed_args.extend(
             typed_args_storage
                 .iter()
@@ -937,9 +871,9 @@ pub(crate) fn emit_known_closure_body_call(
         let generic_value = crate::expr::body_call::emit_js_body_call(
             ctx.block(),
             crate::expr::body_call::JsBody::Symbol(&generic_closure_fn),
-            &closure_handle,
+            closure_handle,
             direct_this_bits,
-            &lowered_args,
+            lowered_args,
         );
         let after_generic = ctx.block().label.clone();
         if !ctx.block().is_terminated() {
@@ -959,22 +893,24 @@ pub(crate) fn emit_known_closure_body_call(
             None,
             "typed_f64_closure_direct_call",
             &LoweredValue::f64(result.clone()),
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec![
-                format!("typed_clone={typed_fn}"),
-                format!("generic_closure={generic_closure_fn}"),
-                format!("closure_func_id={func_id}"),
-                typed_closure_signature_note("f64", &typed_param_reps),
-            ],
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![
+                    format!("typed_clone={typed_fn}"),
+                    format!("generic_closure={generic_closure_fn}"),
+                    format!("closure_func_id={func_id}"),
+                    typed_closure_signature_note("f64", &typed_param_reps),
+                ],
+            },
         );
         result
     } else if let Some(typed_param_reps) = typed_i32_param_reps {
-        let typed_fn = crate::codegen::typed_i32_closure_name(&closure_fn);
-        let generic_closure_fn = crate::codegen::generic_closure_body_name(&closure_fn);
+        let typed_fn = crate::codegen::typed_i32_closure_name(closure_fn);
+        let generic_closure_fn = crate::codegen::generic_closure_body_name(closure_fn);
         let mut typed_guard: Option<String> = None;
         for (value, rep) in lowered_args.iter().zip(typed_param_reps.iter()) {
             let ok = crate::codegen::emit_typed_arg_guard(ctx.block(), *rep, value);
@@ -985,7 +921,7 @@ pub(crate) fn emit_known_closure_body_call(
         }
         if let Some(capture_guard) = crate::codegen::emit_typed_capture_guard(
             ctx.block(),
-            &closure_handle,
+            closure_handle,
             &typed_capture_reps,
         ) {
             typed_guard = Some(match typed_guard {
@@ -1018,7 +954,7 @@ pub(crate) fn emit_known_closure_body_call(
         }
         let mut typed_args: Vec<(crate::types::LlvmType, &str)> =
             Vec::with_capacity(typed_args_storage.len() + 1);
-        typed_args.push((I64, &closure_handle));
+        typed_args.push((I64, closure_handle));
         typed_args.extend(
             typed_args_storage
                 .iter()
@@ -1036,9 +972,9 @@ pub(crate) fn emit_known_closure_body_call(
         let generic_value = crate::expr::body_call::emit_js_body_call(
             ctx.block(),
             crate::expr::body_call::JsBody::Symbol(&generic_closure_fn),
-            &closure_handle,
+            closure_handle,
             direct_this_bits,
-            &lowered_args,
+            lowered_args,
         );
         let after_generic = ctx.block().label.clone();
         if !ctx.block().is_terminated() {
@@ -1058,23 +994,25 @@ pub(crate) fn emit_known_closure_body_call(
             None,
             "typed_i32_closure_direct_call",
             &LoweredValue::js_value(result.clone()),
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec![
-                format!("typed_clone={typed_fn}"),
-                format!("generic_closure={generic_closure_fn}"),
-                format!("closure_func_id={func_id}"),
-                typed_closure_signature_note("i32", &typed_param_reps),
-                "boxed_result_at=direct_call_boundary".to_string(),
-            ],
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![
+                    format!("typed_clone={typed_fn}"),
+                    format!("generic_closure={generic_closure_fn}"),
+                    format!("closure_func_id={func_id}"),
+                    typed_closure_signature_note("i32", &typed_param_reps),
+                    "boxed_result_at=direct_call_boundary".to_string(),
+                ],
+            },
         );
         result
     } else if let Some(typed_param_reps) = typed_string_param_reps {
-        let typed_fn = crate::codegen::typed_string_closure_name(&closure_fn);
-        let generic_closure_fn = crate::codegen::generic_closure_body_name(&closure_fn);
+        let typed_fn = crate::codegen::typed_string_closure_name(closure_fn);
+        let generic_closure_fn = crate::codegen::generic_closure_body_name(closure_fn);
         let mut typed_guard: Option<String> = None;
         for (value, rep) in lowered_args.iter().zip(typed_param_reps.iter()) {
             let ok = crate::codegen::emit_typed_arg_guard(ctx.block(), *rep, value);
@@ -1085,7 +1023,7 @@ pub(crate) fn emit_known_closure_body_call(
         }
         if let Some(capture_guard) = crate::codegen::emit_typed_capture_guard(
             ctx.block(),
-            &closure_handle,
+            closure_handle,
             &typed_capture_reps,
         ) {
             typed_guard = Some(match typed_guard {
@@ -1118,7 +1056,7 @@ pub(crate) fn emit_known_closure_body_call(
         }
         let mut typed_args: Vec<(crate::types::LlvmType, &str)> =
             Vec::with_capacity(typed_args_storage.len() + 1);
-        typed_args.push((I64, &closure_handle));
+        typed_args.push((I64, closure_handle));
         typed_args.extend(
             typed_args_storage
                 .iter()
@@ -1138,9 +1076,9 @@ pub(crate) fn emit_known_closure_body_call(
         let generic_value = crate::expr::body_call::emit_js_body_call(
             ctx.block(),
             crate::expr::body_call::JsBody::Symbol(&generic_closure_fn),
-            &closure_handle,
+            closure_handle,
             direct_this_bits,
-            &lowered_args,
+            lowered_args,
         );
         let after_generic = ctx.block().label.clone();
         if !ctx.block().is_terminated() {
@@ -1160,23 +1098,25 @@ pub(crate) fn emit_known_closure_body_call(
             None,
             "typed_string_closure_direct_call",
             &LoweredValue::js_value(result.clone()),
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec![
-                format!("typed_clone={typed_fn}"),
-                format!("generic_closure={generic_closure_fn}"),
-                format!("closure_func_id={func_id}"),
-                typed_closure_signature_note("string", &typed_param_reps),
-                "boxed_result_at=direct_call_boundary".to_string(),
-            ],
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![
+                    format!("typed_clone={typed_fn}"),
+                    format!("generic_closure={generic_closure_fn}"),
+                    format!("closure_func_id={func_id}"),
+                    typed_closure_signature_note("string", &typed_param_reps),
+                    "boxed_result_at=direct_call_boundary".to_string(),
+                ],
+            },
         );
         result
     } else if let Some(typed_param_reps) = typed_i1_param_reps {
-        let typed_fn = crate::codegen::typed_i1_closure_name(&closure_fn);
-        let generic_closure_fn = crate::codegen::generic_closure_body_name(&closure_fn);
+        let typed_fn = crate::codegen::typed_i1_closure_name(closure_fn);
+        let generic_closure_fn = crate::codegen::generic_closure_body_name(closure_fn);
         let mut typed_guard: Option<String> = None;
         for (value, rep) in lowered_args.iter().zip(typed_param_reps.iter()) {
             let ok = crate::codegen::emit_typed_arg_guard(ctx.block(), *rep, value.as_str());
@@ -1187,7 +1127,7 @@ pub(crate) fn emit_known_closure_body_call(
         }
         if let Some(capture_guard) = crate::codegen::emit_typed_capture_guard(
             ctx.block(),
-            &closure_handle,
+            closure_handle,
             &typed_capture_reps,
         ) {
             typed_guard = Some(match typed_guard {
@@ -1220,7 +1160,7 @@ pub(crate) fn emit_known_closure_body_call(
         }
         let mut typed_args: Vec<(crate::types::LlvmType, &str)> =
             Vec::with_capacity(typed_args_storage.len() + 1);
-        typed_args.push((I64, &closure_handle));
+        typed_args.push((I64, closure_handle));
         typed_args.extend(
             typed_args_storage
                 .iter()
@@ -1239,9 +1179,9 @@ pub(crate) fn emit_known_closure_body_call(
         let generic_value = crate::expr::body_call::emit_js_body_call(
             ctx.block(),
             crate::expr::body_call::JsBody::Symbol(&generic_closure_fn),
-            &closure_handle,
+            closure_handle,
             direct_this_bits,
-            &lowered_args,
+            lowered_args,
         );
         let after_generic = ctx.block().label.clone();
         if !ctx.block().is_terminated() {
@@ -1261,18 +1201,20 @@ pub(crate) fn emit_known_closure_body_call(
             None,
             "typed_i1_closure_direct_call",
             &LoweredValue::js_value(result.clone()),
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec![
-                format!("typed_clone={typed_fn}"),
-                format!("generic_closure={generic_closure_fn}"),
-                format!("closure_func_id={func_id}"),
-                typed_i1_closure_signature_note(&typed_param_reps),
-                "boxed_result_at=direct_call_boundary".to_string(),
-            ],
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![
+                    format!("typed_clone={typed_fn}"),
+                    format!("generic_closure={generic_closure_fn}"),
+                    format!("closure_func_id={func_id}"),
+                    typed_i1_closure_signature_note(&typed_param_reps),
+                    "boxed_result_at=direct_call_boundary".to_string(),
+                ],
+            },
         );
         result
     } else if let Some(value) = crate::codegen::signature_entry::try_emit_typed_closure_call(
@@ -1287,10 +1229,10 @@ pub(crate) fn emit_known_closure_body_call(
     } else {
         crate::expr::body_call::emit_js_body_call(
             ctx.block(),
-            crate::expr::body_call::JsBody::Symbol(&closure_fn),
-            &closure_handle,
+            crate::expr::body_call::JsBody::Symbol(closure_fn),
+            closure_handle,
             direct_this_bits,
-            &lowered_args,
+            lowered_args,
         )
     }
 }

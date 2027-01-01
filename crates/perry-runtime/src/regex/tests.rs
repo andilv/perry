@@ -166,7 +166,7 @@ mod test_symbol_to_string {
             receiver,
             argument_value,
         );
-        assert_eq!(result.unwrap(), false);
+        assert!(!result.unwrap());
         assert_eq!(
             LOOKUPS_SEEN_DURING_COERCION.load(Ordering::SeqCst),
             lookups_before,
@@ -193,29 +193,27 @@ mod test_symbol_to_string {
                 crate::value::js_nanbox_string(input as i64),
             )
         });
-        assert_eq!(result.unwrap(), true);
+        assert!(result.unwrap());
 
         let short_match =
             f64::from_bits(crate::value::JSValue::short_string_unchecked(b"x").bits());
-        assert_eq!(
+        assert!(
             crate::regex::perex_dispatch::test_value(
                 crate::closure::JsThis::from_f64(receiver),
                 receiver,
                 short_match,
             )
-            .unwrap(),
-            true
+            .unwrap()
         );
 
         let short_miss = f64::from_bits(crate::value::JSValue::short_string_unchecked(b"z").bits());
-        assert_eq!(
-            crate::regex::perex_dispatch::test_value(
+        assert!(
+            !crate::regex::perex_dispatch::test_value(
                 crate::closure::JsThis::from_f64(receiver),
                 receiver,
                 short_miss,
             )
-            .unwrap(),
-            false
+            .unwrap()
         );
     }
 }
@@ -268,16 +266,17 @@ fn regexp_brand_requires_the_private_entry_not_a_public_spelling() {
     });
     assert!(regexp_data_of(f64::from_bits(crate::value::TAG_NULL)).is_none());
     let data = scope.root_raw_const_ptr(ordinary.with_const_ptr::<ObjectHeader, _>(|o| o));
-    assert!(regexp_data_of(
-        data.with_const_ptr::<ObjectHeader, _>(|p| crate::value::js_nanbox_pointer(p as i64))
-    )
-    .is_none());
+    assert!(
+        regexp_data_of(
+            data.with_const_ptr::<ObjectHeader, _>(|p| crate::value::js_nanbox_pointer(p as i64))
+        )
+        .is_none()
+    );
 }
 
 #[test]
 fn regexp_data_needs_no_object_metadata_or_expando_move_hook() {
     let info = crate::gc::gc_type_info(crate::gc::GC_TYPE_REGEXP).unwrap();
-    assert_eq!(info.move_hook_kind, crate::gc::GcMoveHookKind::None);
     assert_eq!(info.finalize_hook_kind, crate::gc::GcFinalizeHookKind::None);
     assert_eq!(std::mem::size_of::<RegExpData>(), 96);
 }

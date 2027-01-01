@@ -53,7 +53,7 @@
                 // ones after them and converted from the re-read.
                 ui_args_group = Some(crate::lower_call::ui_tables::lower_ui_args_by_kind(
                     ctx,
-                    &sig.args,
+                    sig.args,
                     &args[..sig.args.len().min(args.len())],
                     &mut llvm_args,
                     &mut runtime_param_types,
@@ -93,7 +93,9 @@
                 }
                 UiReturnKind::I64AsBool => {
                     let raw = blk.call(I64, sig.runtime, &ref_args);
-                    Ok(crate::lower_call::ui_tables::box_i64_boolean_result(blk, &raw))
+                    Ok(crate::lower_call::ui_tables::box_i64_boolean_result(
+                        blk, &raw,
+                    ))
                 }
                 UiReturnKind::I64AsF64 => {
                     let raw = blk.call(I64, sig.runtime, &ref_args);
@@ -126,7 +128,7 @@
     if module == "perry/plugin" {
         let recv_val = lower_expr(ctx, recv)?;
         let blk = ctx.block();
-        let handle = unbox_to_i64(blk, &recv_val);
+        let handle = crate::expr::unbox_cell_or_zero(blk, &recv_val);
         if let Some(sig) = perry_plugin_instance_method_lookup(method) {
             let mut llvm_args: Vec<(crate::types::LlvmType, String)> =
                 Vec::with_capacity(1 + args.len());
@@ -137,7 +139,7 @@
             // #11789 sweep: as for the perry/ui instance methods above.
             let plugin_args_group = crate::lower_call::ui_tables::lower_ui_args_by_kind(
                 ctx,
-                &sig.args,
+                sig.args,
                 &args[..sig.args.len().min(args.len())],
                 &mut llvm_args,
                 &mut runtime_param_types,
@@ -172,7 +174,9 @@
                 UiReturnKind::F64 => Ok(blk.call(DOUBLE, sig.runtime, &ref_args)),
                 UiReturnKind::I64AsBool => {
                     let raw = blk.call(I64, sig.runtime, &ref_args);
-                    Ok(crate::lower_call::ui_tables::box_i64_boolean_result(blk, &raw))
+                    Ok(crate::lower_call::ui_tables::box_i64_boolean_result(
+                        blk, &raw,
+                    ))
                 }
                 UiReturnKind::I64AsF64 => {
                     let raw = blk.call(I64, sig.runtime, &ref_args);
@@ -229,104 +233,6 @@
         return Ok(result);
     }
 
-    if module == "array" && method == "push_spread" {
-        // Refs #488 drizzle-sqlite: `arr.push(...src)` shape. Pre-fix
-        // this had no codegen arm — the catch-all at the end of this
-        // function silently lowered receiver + args for side effects and
-        // returned `0.0`. drizzle's `mergeQueries` does
-        // `result.params.push(...query.params)` so SQL queries went out
-        // with empty params and INSERT silently inserted nothing.
-        //
-        // The HIR shape from `expr_call.rs:4810` packs the spread arg as
-        // `args[0]` (the inner spread expression), so we expect exactly
-        // one arg with the source array.
-        if args.len() != 1 {
-            bail!(
-                "array.push_spread expects exactly 1 arg, got {}",
-                args.len()
-            );
-        }
-        // #11789 sweep: the source is lowered first and held across the
-        // receiver's lowering (a property read, which can run an accessor).
-        let (src_box, recv_vals, push_group) =
-            super::lower_operands_rooted(ctx, &args[0], std::slice::from_ref(recv))?;
-        let arr_box = recv_vals[0].clone();
-        let blk = ctx.block();
-        let arr_handle = unbox_to_i64(blk, &arr_box);
-        let orig_handle = arr_handle.clone();
-        let src_handle = unbox_to_i64(blk, &src_box);
-        let blk = ctx.block();
-        let new_handle = blk.call(
-            I64,
-            "js_array_push_spread_f64",
-            &[(I64, &arr_handle), (I64, &src_handle)],
-        );
-        let blk = ctx.block();
-        let new_box = nanbox_pointer_inline(blk, &new_handle);
-        push_group.release(ctx);
-        // #11789 sweep: the length is read BEFORE the write-back, which can
-        // re-lower the receiver's object expression (a property read) with
-        // `new_handle` held in a register.
-        let len_i32 = crate::expr::array_length::emit_array_length_i32(ctx, &new_handle);
-        // Same write-back-only-if-realloc'd pattern as push_single.
-        let needs_writeback = matches!(recv, Expr::LocalGet(_) | Expr::PropertyGet { .. });
-        if needs_writeback {
-            let blk = ctx.block();
-            let changed = blk.icmp_ne(I64, &new_handle, &orig_handle);
-            let wb_idx = ctx.new_block("arr.push_spread.wb");
-            let merge_idx = ctx.new_block("arr.push_spread.merge");
-            let wb_label = ctx.block_label(wb_idx);
-            let merge_label = ctx.block_label(merge_idx);
-            ctx.block().cond_br(&changed, &wb_label, &merge_label);
-
-            ctx.current_block = wb_idx;
-            match recv {
-                Expr::LocalGet(id) => {
-                    if crate::scope_env::access::write_back_boxed_local(ctx, *id, &new_box)? {
-                    } else if let Some(slot) = ctx.locals.get(id).cloned() {
-                        ctx.block().store(DOUBLE, &new_box, &slot);
-                    } else if let Some(global_name) = ctx.module_globals.get(id).cloned() {
-                        let g_ref = format!("@{}", global_name);
-                        emit_root_nanbox_store_on_block(ctx.block(), &new_box, &g_ref);
-                    }
-                }
-                Expr::PropertyGet {
-                    object: obj_expr,
-                    property, .. } => {
-                    // The pushed array is held across the object expression.
-                    let mut wb_group = crate::rooting::open_rooted_group(1);
-                    let wb_root = wb_group.adopt_emitted(
-                        ctx,
-                        crate::rooting::Repr::Boxed,
-                        &new_box,
-                        crate::rooting::operand_may_collect(ctx, obj_expr),
-                    );
-                    let obj_box = lower_expr(ctx, obj_expr)?;
-                    let new_box = wb_group.reread_emitted(ctx, wb_root);
-                    let key_idx = ctx.strings.intern(property);
-                    let key_handle_global =
-                        format!("@{}", ctx.strings.entry(key_idx).handle_global);
-                    let blk = ctx.block();
-                    let obj_bits = blk.bitcast_double_to_i64(&obj_box);
-                    let obj_handle = blk.and(I64, &obj_bits, POINTER_MASK_I64);
-                    let key_box = blk.load(DOUBLE, &key_handle_global);
-                    let key_bits = blk.bitcast_double_to_i64(&key_box);
-                    let key_raw = blk.and(I64, &key_bits, POINTER_MASK_I64);
-                    blk.call_void(
-                        "js_object_set_field_by_name",
-                        &[(I64, &obj_handle), (I64, &key_raw), (DOUBLE, &new_box)],
-                    );
-                    wb_group.release(ctx);
-                }
-                _ => unreachable!(),
-            }
-            ctx.block().br(&merge_label);
-
-            ctx.current_block = merge_idx;
-        }
-        return Ok(ctx.block().uitofp(I32, &len_i32, DOUBLE));
-    }
-
     if module == "array" && (method == "push_single" || method == "push") {
         // Lower every argument first so closures and string literals get
         // collected, then lower the receiver once. js_array_push_f64 may
@@ -361,7 +267,10 @@
             ) if ctx.proven_this.is_some()
                 && matches!(obj_expr.as_ref(), Expr::This)
                 && ctx.spec_i32_params.contains(id)
-                && ctx.i32_counter_slots.contains_key(id) => Some(*id),
+                && ctx.i32_counter_slots.contains_key(id) =>
+            {
+                Some(*id)
+            }
             _ => None,
         };
         let u31_value = if let Some(id) = u31_param {
@@ -391,7 +300,7 @@
         // alloca; `blk.alloca` here grew the stack on every loop iteration.
         let length_slot = u31_value.as_ref().map(|_| ctx.func.alloca_entry(I32));
         let blk = ctx.block();
-        let mut arr_handle = unbox_to_i64(blk, &arr_box);
+        let mut arr_handle = crate::expr::unbox_cell_or_zero(blk, &arr_box);
         let orig_handle = arr_handle.clone();
         let fused_length_slot = if let Some((value, length_slot)) = u31_value.zip(length_slot) {
             let fast_handle = blk.call(
@@ -421,7 +330,8 @@
                     &[(I64, &orig_handle), (DOUBLE, &value_double)],
                 )
             };
-            let generic_length = crate::expr::array_length::emit_array_length_i32(ctx, &generic_handle);
+            let generic_length =
+                crate::expr::array_length::emit_array_length_i32(ctx, &generic_handle);
             ctx.block().store(I32, &generic_length, &length_slot);
             let generic_end = ctx.block().label.clone();
             ctx.block().br(&merge_label);
@@ -448,8 +358,11 @@
                 // stale.
                 let v = push_group.reread(ctx, root)?;
                 let blk = ctx.block();
-                arr_handle =
-                    blk.call(I64, "js_array_push_f64", &[(I64, &arr_handle), (DOUBLE, &v)]);
+                arr_handle = blk.call(
+                    I64,
+                    "js_array_push_f64",
+                    &[(I64, &arr_handle), (DOUBLE, &v)],
+                );
             }
             None
         };
@@ -470,7 +383,9 @@
         // wb / merge basic blocks so the write-back path is cold.
         // Match arms decide the writeback shape:
         //   1. recv = LocalGet(id)  → store back to the local's slot
-        //   2. recv = PropertyGet { obj, prop } → set obj.prop = new_box
+        //   2. recv = PropertyGet { obj, prop } → `field_head`: an argument
+        //      may have assigned the field or its object, so the head goes
+        //      back only to a field that still holds this array
         //   3. anything else → no writeback (array may dangle on realloc,
         //      but we don't crash at codegen — same trade-off as before).
         let needs_writeback = matches!(recv, Expr::LocalGet(_) | Expr::PropertyGet { .. });
@@ -496,31 +411,10 @@
                 }
                 Expr::PropertyGet {
                     object: obj_expr,
-                    property, .. } => {
-                    // The pushed array is held across the object expression.
-                    let mut wb_group = crate::rooting::open_rooted_group(1);
-                    let wb_root = wb_group.adopt_emitted(
-                        ctx,
-                        crate::rooting::Repr::Boxed,
-                        &new_box,
-                        crate::rooting::operand_may_collect(ctx, obj_expr),
-                    );
-                    let obj_box = lower_expr(ctx, obj_expr)?;
-                    let new_box = wb_group.reread_emitted(ctx, wb_root);
-                    let key_idx = ctx.strings.intern(property);
-                    let key_handle_global =
-                        format!("@{}", ctx.strings.entry(key_idx).handle_global);
-                    let blk = ctx.block();
-                    let obj_bits = blk.bitcast_double_to_i64(&obj_box);
-                    let obj_handle = blk.and(I64, &obj_bits, POINTER_MASK_I64);
-                    let key_box = blk.load(DOUBLE, &key_handle_global);
-                    let key_bits = blk.bitcast_double_to_i64(&key_box);
-                    let key_raw = blk.and(I64, &key_bits, POINTER_MASK_I64);
-                    blk.call_void(
-                        "js_object_set_field_by_name",
-                        &[(I64, &obj_handle), (I64, &key_raw), (DOUBLE, &new_box)],
-                    );
-                    wb_group.release(ctx);
+                    property,
+                    ..
+                } => {
+                    field_head::write_field_head(ctx, obj_expr, property, &new_box)?;
                 }
                 _ => unreachable!(),
             }
@@ -533,7 +427,8 @@
 
     if module == "array" && (method == "pop_back" || method == "pop") {
         if !args.is_empty() {
-            bail!("array.pop expects 0 args, got {}", args.len());
+            // The general arm evaluates the arguments it ignores.
+            return crate::lower_array_method::lower_array_method(ctx, recv, "pop", args);
         }
         let arr_box = lower_expr(ctx, recv)?;
         // Inline plain-array tier with `js_array_pop_f64` behind it
@@ -545,9 +440,7 @@
         ));
     }
 
-    // Generic native module dispatch (with receiver): fastify instance
-    // methods (app.get, app.listen, conn.query, etc.), mysql2, ws, pg,
-    // mongodb, better-sqlite3, etc.
+    // Generic native module dispatch (with receiver).
     if let Some(sig) = native_module_lookup(module, true, method, class_name) {
         return lower_native_module_dispatch(ctx, sig, Some(recv), args);
     }
@@ -586,13 +479,19 @@
     let entry = ctx.strings.entry(method_idx);
     let bytes_global = format!("@{}", entry.bytes_global);
     let name_len = entry.byte_len.to_string();
-    // #wall4: null-safe — dispatch real receivers (fixes the mis-typed array
-    // `e.indexOf`), but a genuinely nullish receiver returns the 0.0 sentinel
-    // instead of hard-throwing (so app-page-turbo's top-level nullish-receiver
-    // `.indexOf` doesn't abort the whole external module load → 500).
+    // `undefined` and `null` threw before the arguments (`expr/member_base.rs`).
+    // The nullsafe entry answers a call without arguments as a member read, so
+    // only a member whose read the HIR lowers to this node takes it.
+    let may_be_read =
+        perry_hir::lower::is_native_dispatch_member(module, class_name.unwrap_or(""), method);
+    let entry_point = if may_be_read {
+        "js_native_call_method_nullsafe"
+    } else {
+        "js_native_call_method"
+    };
     let result = ctx.block().call(
         DOUBLE,
-        "js_native_call_method_nullsafe",
+        entry_point,
         &[
             (DOUBLE, &recv_box),
             (PTR, &bytes_global),

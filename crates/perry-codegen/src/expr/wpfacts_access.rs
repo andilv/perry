@@ -38,14 +38,15 @@
 //! re-derives class, slot and kind from the object and aborts, naming the
 //! site, on a mismatch.
 
+use crate::expr::record_value::FactsRecord;
 use anyhow::Result;
 use perry_hir::Expr;
 
 use crate::nanbox::POINTER_MASK_I64;
 use crate::native_value::{BoundsState, BufferAccessMode, LoweredValue, NativeRep, SemanticKind};
-use crate::types::{DOUBLE, I32, I64, I8};
+use crate::types::{DOUBLE, I8, I32, I64};
 
-use super::{lower_expr, FnCtx};
+use super::{FnCtx, lower_expr};
 
 /// `perry_wpfacts_check_field` flag bits (perry-runtime `wpfacts_check.rs`).
 pub(crate) const WPF_STORE: u32 = 1;
@@ -56,7 +57,7 @@ pub(crate) const WPF_RAW_F64: u32 = 4;
 pub(crate) const WPF_MAYBE_ABSENT: u32 = 8;
 
 /// Kind-mask bits (`perry_wpfacts::KindFact::mask`).
-const K_NUM: u16 = 1;
+pub(super) const K_NUM: u16 = 1;
 /// The contract section's one Boolean bit (`KindFact::mask` folds `false`
 /// into it).
 const K_TRUE: u16 = 4;
@@ -190,7 +191,10 @@ fn trace_enabled() -> bool {
 }
 
 /// The receiver facts of `object`, when it is a binding the facts answer for.
-fn receiver(ctx: &FnCtx<'_>, object: &Expr) -> Option<(crate::codegen::FactsRecv, String)> {
+pub(super) fn receiver(
+    ctx: &FnCtx<'_>,
+    object: &Expr,
+) -> Option<(crate::codegen::FactsRecv, String)> {
     if ctx.wpfacts.is_empty() || ctx.wpfacts_off {
         return None;
     }
@@ -234,17 +238,32 @@ fn receiver(ctx: &FnCtx<'_>, object: &Expr) -> Option<(crate::codegen::FactsRecv
             property,
             ..
         } => {
-            if property.starts_with('#') {
-                return None;
-            }
-            let (r, binding) = receiver(ctx, inner)?;
+            let private = property.starts_with('#');
+            let (r, binding) = if private {
+                let p = super::private_facts::prove(ctx, inner, property, Access::Get)?;
+                let class_ids = p.class_ids;
+                (
+                    crate::codegen::FactsRecv {
+                        class_ids,
+                        nullable: false,
+                        checked: false,
+                    },
+                    p.binding,
+                )
+            } else {
+                receiver(ctx, inner)?
+            };
             if r.checked || r.class_ids.is_empty() {
                 return None;
             }
             let mut class_ids: Vec<u32> = Vec::new();
             let mut nullable = false;
             for &cid in &r.class_ids {
-                let f = ctx.wpfacts.field(cid, property)?;
+                let f = if private {
+                    super::private_facts::row(ctx, cid, property)
+                } else {
+                    ctx.wpfacts.field(cid, property)
+                }?;
                 crate::verify_facts::consumed(
                     crate::verify_facts::Fact::HolderClasses,
                     || serde_json::json!({"holder":cid,"key":property,"classes":f.classes,"nullable":f.nullable}),
@@ -326,7 +345,7 @@ pub(crate) fn field_array(
     property: &str,
 ) -> Option<crate::codegen::FactsArrRep> {
     if property.starts_with('#') {
-        return None;
+        return super::private_facts::prove(ctx, object, property, Access::Get)?.array;
     }
     let (r, _) = receiver(ctx, object)?;
     if r.checked {
@@ -372,22 +391,78 @@ pub(crate) fn class_method_target<'a>(
     if ctx.wpfacts_off {
         return None;
     }
-    let targets = ctx
+    let targets = &ctx
         .wpfacts
         .class_method_calls
-        .get(&(*byte_offset, property.to_string()))?;
-    let at = targets.binary_search_by_key(&cid, |(c, _)| *c).ok()?;
+        .get(&(*byte_offset, property.to_string()))?
+        .targets;
+    let at = targets.binary_search_by_key(&cid, |(c, ..)| *c).ok()?;
     Some(targets[at].1.as_str())
 }
 
+/// R-ABSENT-ARM: the receiver classes that lack `property` at the call of
+/// `member` for their instances' life, beside classes with a method
+/// (`ClassMethodCall::absent`); empty where the facts name none.
+pub(crate) fn class_method_absent(ctx: &FnCtx<'_>, member: &Expr, property: &str) -> Vec<u32> {
+    let Expr::PropertyGet { byte_offset, .. } = member else {
+        return Vec::new();
+    };
+    if ctx.wpfacts_off {
+        return Vec::new();
+    }
+    ctx.wpfacts
+        .class_method_calls
+        .get(&(*byte_offset, property.to_string()))
+        .map_or_else(Vec::new, |call| call.absent.clone())
+}
+
+/// Whether every class is named, the body of each class, and the classes without the method.
+pub(crate) type MethodSwitch = (bool, Vec<(u32, String, crate::DirectAbi)>, Vec<u32>);
+
+/// R5: the whole receiver of the call of `member`, where the facts name a
+/// body for every value it may hold (`ElisionFacts::class_method_calls`), or
+/// say that its class lacks the method (the third answer, the absent classes),
+/// whatever expression it is and whether or not this module knows the
+/// classes. `None`: another value may reach it, or it is no object (a
+/// scalar-replaced binding, a static method's `this`).
+pub(crate) fn class_method_switch(
+    ctx: &FnCtx<'_>,
+    object: &Expr,
+    member: &Expr,
+    property: &str,
+) -> Option<MethodSwitch> {
+    let Expr::PropertyGet { byte_offset, .. } = member else {
+        return None;
+    };
+    if ctx.wpfacts_off
+        || !perry_hir::method_call::named_site(property, *byte_offset)
+        || ctx.is_static_class_this(object)
+        || scalar_receiver(ctx, object)
+    {
+        return None;
+    }
+    let call = ctx
+        .wpfacts
+        .class_method_calls
+        .get(&(*byte_offset, property.to_string()))?;
+    let nullish = call.nullish?;
+    (!call.targets.is_empty()).then(|| {
+        (
+            nullish && !tested_in_block(ctx, object),
+            call.targets.clone(),
+            call.absent.clone(),
+        )
+    })
+}
+
 pub(crate) fn receiver_checked(ctx: &FnCtx<'_>, object: &Expr) {
-    if crate::verify_facts::enabled() {
-        if let Some((r, _)) = receiver(ctx, object) {
-            crate::verify_facts::covered(
-                crate::verify_facts::Fact::Receiver,
-                || serde_json::json!({"classes":r.class_ids,"nullable":r.nullable,"guarded":r.checked}),
-            );
-        }
+    if crate::verify_facts::enabled()
+        && let Some((r, _)) = receiver(ctx, object)
+    {
+        crate::verify_facts::covered(
+            crate::verify_facts::Fact::Receiver,
+            || serde_json::json!({"classes":r.class_ids,"nullable":r.nullable,"guarded":r.checked}),
+        );
     }
 }
 
@@ -485,7 +560,7 @@ pub(crate) fn note_tested(ctx: &mut FnCtx<'_>, object: &Expr) {
     }
 }
 
-fn tested_in_block(ctx: &FnCtx<'_>, object: &Expr) -> bool {
+pub(crate) fn tested_in_block(ctx: &FnCtx<'_>, object: &Expr) -> bool {
     stable_binding(ctx, object).is_some_and(|b| {
         ctx.wpfacts_tested
             .iter()
@@ -504,13 +579,22 @@ pub(crate) fn proves_number(ctx: &FnCtx<'_>, expr: &Expr) -> bool {
     else {
         return false;
     };
-    prove(ctx, object, property, Access::Get).is_some_and(|p| p.number)
+    known_number(ctx, expr) || prove(ctx, object, property, Access::Get).is_some_and(|p| p.number)
+}
+
+/// R-KNOWN-READ: the read gives one Number whenever it completes.
+pub(crate) fn known_number(ctx: &FnCtx<'_>, expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::PropertyGet { object, property, byte_offset, .. }
+            if known_read(ctx, object, property, *byte_offset).is_some_and(|(v, _)| v.is_some())
+    )
 }
 
 /// The receiver is not a heap object: a scalar-replaced local, or `this` of
 /// a constructor inlined into one. Its reads take the scalar slot route in
 /// `property_get`, not [`try_lower_get`], so the proof does not select them.
-fn scalar_receiver(ctx: &FnCtx<'_>, object: &Expr) -> bool {
+pub(crate) fn scalar_receiver(ctx: &FnCtx<'_>, object: &Expr) -> bool {
     match object {
         Expr::LocalGet(id) => ctx.scalar_replaced.contains_key(id),
         Expr::This => !ctx.scalar_ctor_target.is_empty(),
@@ -606,10 +690,10 @@ pub(crate) fn facts_store(
 /// code. A scalar-replaced local is no object at all: its store writes a
 /// slot of the frame. Asks only; consumes no fact.
 pub(crate) fn quiet_store(ctx: &FnCtx<'_>, object: &Expr, property: &str) -> bool {
-    if let Expr::LocalGet(id) = object {
-        if ctx.scalar_replaced.contains_key(id) {
-            return true;
-        }
+    if let Expr::LocalGet(id) = object
+        && ctx.scalar_replaced.contains_key(id)
+    {
+        return true;
     }
     if ctx.wpfacts.is_empty() || ctx.wpfacts_off {
         return false;
@@ -638,11 +722,10 @@ pub(crate) fn family_slot(
     let Some(fam) = ctx.program_layouts.families.get(&cid) else {
         return Ok(None);
     };
-    if !crate::layout_desc::layouts_enabled(true, ctx.target_triple) {
-        return Ok(None);
-    }
     let at = |keys: &[(crate::layout_families::FamilyKey, u32)]| {
-        keys.iter().find(|(k, _)| *k == property).map(|(_, s)| *s)
+        keys.iter()
+            .find(|(k, _)| *k == property || k.is_private() && k.spelling() == property)
+            .map(|(_, s)| *s)
     };
     if !facts_chain_is_family_chain(ctx, cid) {
         return Err("the facts' parent chain differs from the family's");
@@ -698,8 +781,9 @@ fn facts_chain_is_family_chain(ctx: &FnCtx<'_>, cid: u32) -> bool {
 }
 
 /// `object` is the instance a constructor is initializing: `this` of the
-/// standalone constructor being lowered (`FnCtx::ctor_receiver`) or of an
-/// inlined `new C(...)` body (`FnCtx::inline_new_leaf`).
+/// standalone constructor being lowered (`FnCtx::ctor_receiver`), of an
+/// inlined `new C(...)` body (`FnCtx::inline_new_leaf`) or of an arrow of a
+/// derived constructor, whose `super(...)` may inline the parent's body.
 fn constructor_receiver(ctx: &FnCtx<'_>, object: &Expr) -> bool {
     if !matches!(object, Expr::This) {
         return false;
@@ -712,6 +796,7 @@ fn constructor_receiver(ctx: &FnCtx<'_>, object: &Expr) -> bool {
             .ctor_receiver
             .as_ref()
             .is_some_and(|(slot, _)| slot == top)
+        || ctx.lexical_this_uses_derived_binding.is_some()
 }
 
 /// The zero-guard proof for `object.property`, if the facts give one.
@@ -722,8 +807,7 @@ pub(crate) fn prove(
     access: Access,
 ) -> Option<FieldProof> {
     if property.starts_with('#') {
-        crate::fallback_diag::refuse("private key requires private-element semantics");
-        return None;
+        return super::private_facts::prove(ctx, object, property, access);
     }
     // Inside an element-shape fast clone a tracked read belongs to its loop
     // fact (`element_shape_loop_fact_for_property_get`). The clone's element
@@ -820,11 +904,11 @@ pub(crate) fn prove(
                 Ok(Some(idx)) => {
                     let name = class_name_of(ctx, cid);
                     if let Some(name) = name.as_deref() {
-                        if super::property_get::class_has_evaluated_accessor(ctx, name)
-                            || super::class_field_inline_guard::class_instances_carry_private_elements(ctx, name)
-                        {
+                        // A brand takes no slot, and a private field takes the
+                        // one its family lists for it.
+                        if super::property_get::class_has_evaluated_accessor(ctx, name) {
                             crate::fallback_diag::refuse(
-                                "computed/private class layout refuses fixed-offset field access",
+                                "computed class layout refuses fixed-offset field access",
                             );
                             return None;
                         }
@@ -936,12 +1020,14 @@ pub(crate) fn prove(
             );
             return None;
         }
+        // Private elements do not refuse the class: a brand takes no slot, and
+        // `class_field_slot` has none for a field after a private one. No
+        // ShapeId is compared here, so the shape they lead to does not matter.
         if super::property_get::class_has_evaluated_accessor(ctx, &name)
-            || super::class_field_inline_guard::class_instances_carry_private_elements(ctx, &name)
-            || super::class_field_inline_guard::class_instances_grow_past_layout(ctx, &name)
+            || super::class_field_inline_guard::class_constructors_add_keys(ctx, &name)
         {
             crate::fallback_diag::refuse(
-                "computed/private/growing class layout refuses fixed-offset field access",
+                "computed/growing class layout refuses fixed-offset field access",
             );
             return None;
         }
@@ -1146,12 +1232,8 @@ fn class_ids_operand(ctx: &mut FnCtx<'_>, ids: &[u32]) -> (String, String) {
     if ids.is_empty() {
         return ("0".to_string(), "0".to_string());
     }
-    let ordinal = ctx.ic_site_counter;
-    ctx.ic_site_counter += 1;
-    let global = format!(
-        "perry_wpfacts_cids_{}__{ordinal}",
-        ctx.strings.module_prefix()
-    );
+    let ordinal = ctx.next_site();
+    let global = ctx.site_global("perry_wpfacts_cids_", ordinal);
     let words: Vec<_> = ids.iter().map(|&c| format!("i32 {}", c as i32)).collect();
     ctx.typed_parse_rodata.push(format!(
         "@{global} = private constant [{} x i32] [{}], align 4",
@@ -1208,7 +1290,7 @@ pub(crate) fn emit_witness(
             );
             (
                 select_by_class(ctx, &biased, p, |s| s.to_string()),
-                select_by_class(ctx, &biased, p, &off_of),
+                select_by_class(ctx, &biased, p, off_of),
             )
         };
         let flags = flags
@@ -1262,7 +1344,7 @@ pub(crate) fn emit_witness(
             &(super::receiver_range::RECEIVER_BIAS as i64).to_string(),
         );
         let slot = select_by_class(ctx, &biased, p, |s| s.to_string());
-        (slot, select_by_class(ctx, &biased, p, &off_of))
+        (slot, select_by_class(ctx, &biased, p, off_of))
     };
     let blk = ctx.block();
     let key_box = blk.load(DOUBLE, &key_handle_global);
@@ -1346,10 +1428,10 @@ pub(crate) fn selector_order(
         return Some(of(true).chain(of(false)).collect());
     }
     let mut held = of(true).map(|i| slots[i]);
-    if let Some(first) = held.next() {
-        if held.any(|s| s != first) {
-            return None;
-        }
+    if let Some(first) = held.next()
+        && held.any(|s| s != first)
+    {
+        return None;
     }
     Some(of(false).chain(of(true)).collect())
 }
@@ -1528,12 +1610,45 @@ fn prove_absent(ctx: &FnCtx<'_>, object: &Expr, property: &str) -> Option<(bool,
     Some((nullable, recv.class_ids.to_vec()))
 }
 
+/// R-KNOWN-READ: the value the read at `byte_offset` gives whenever its
+/// receiver is an object, and whether the nullish test stays.
+fn known_read(
+    ctx: &FnCtx<'_>,
+    object: &Expr,
+    property: &str,
+    byte_offset: u32,
+) -> Option<(Option<i64>, bool)> {
+    if byte_offset == 0 || scalar_receiver(ctx, object) {
+        return None;
+    }
+    let site = (byte_offset, property.to_string());
+    ctx.wpfacts.known_reads.get(&site).copied()
+}
+
 pub(crate) fn try_lower_get(
     ctx: &mut FnCtx<'_>,
     object: &Expr,
     property: &str,
     byte_offset: u32,
 ) -> Result<Option<String>> {
+    if let Some((value, nullable)) = known_read(ctx, object, property, byte_offset) {
+        crate::expr::note_site("case1-wpfacts-known");
+        let recv_box = lower_expr(ctx, object)?;
+        if nullable && !tested_in_block(ctx, object) {
+            emit_nullish_throw_test(ctx, object, &recv_box, property, byte_offset, None);
+        }
+        let value = match value {
+            Some(n) => {
+                crate::verify_facts::known_number(ctx, &recv_box, property, n as f64);
+                n as f64
+            }
+            None => {
+                crate::verify_facts::absent_key(ctx, &recv_box, property, &[]);
+                f64::from_bits(crate::nanbox::TAG_UNDEFINED)
+            }
+        };
+        return Ok(Some(crate::nanbox::double_literal(value)));
+    }
     if let Some((nullable, classes)) = prove_absent(ctx, object, property) {
         crate::expr::note_site("case1-wpfacts-absent");
         let recv_box = lower_expr(ctx, object)?;
@@ -1620,23 +1735,25 @@ pub(crate) fn try_lower_get(
             llvm_ty: DOUBLE,
             value: value.clone(),
         },
-        Some(BoundsState::Guarded {
-            guard_id: "wpfacts_t0".to_string(),
-        }),
-        None,
-        Some(BufferAccessMode::CheckedNative),
-        None,
-        None,
-        None,
-        Vec::new(),
-        Vec::new(),
-        false,
-        false,
-        vec![
-            format!("field={property}"),
-            format!("field_index={}", p.slot),
-            format!("receiver_proof=wpfacts:{}", p.binding),
-        ],
+        FactsRecord {
+            bounds_state: Some(BoundsState::Guarded {
+                guard_id: "wpfacts_t0".to_string(),
+            }),
+            alias_state: None,
+            access_mode: Some(BufferAccessMode::CheckedNative),
+            materialization_reason: None,
+            scalar_conversion: None,
+            buffer_access: None,
+            extra_consumed_facts: Vec::new(),
+            extra_rejected_facts: Vec::new(),
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![
+                format!("field={property}"),
+                format!("field_index={}", p.slot),
+                format!("receiver_proof=wpfacts:{}", p.binding),
+            ],
+        },
     );
     record(ctx, site, "get", property, &p);
     Ok(Some(value))
@@ -1856,10 +1973,6 @@ pub(crate) fn prove_store(
 /// null/undefined). The element access may then skip its receiver test and
 /// owner-brand test; the bounds test stays (a detached owner has length 0).
 pub(crate) fn ta_field_kind(ctx: &FnCtx<'_>, ta_expr: &Expr) -> Option<u8> {
-    // `PERRY_FACTS_ELIDE_TA=0`: keep the element tests (A/B control).
-    if std::env::var("PERRY_FACTS_ELIDE_TA").as_deref() == Ok("0") {
-        return None;
-    }
     let Expr::PropertyGet {
         object, property, ..
     } = ta_expr
@@ -1927,7 +2040,7 @@ pub(crate) fn proven_accessor_fn(
     names.extend(
         ctx.class_ids
             .iter()
-            .filter(|&(ref name, &id)| id == cid && ctx.classes.contains_key(*name))
+            .filter(|&(name, &id)| id == cid && ctx.classes.contains_key(name))
             .map(|(name, _)| name.clone()),
     );
     let mut found: Option<String> = None;
@@ -2020,7 +2133,7 @@ pub(crate) fn proven_method_fn(
     names.extend(
         ctx.class_ids
             .iter()
-            .filter(|&(ref name, &id)| id == cid && ctx.classes.contains_key(*name))
+            .filter(|&(name, &id)| id == cid && ctx.classes.contains_key(name))
             .map(|(name, _)| name.clone()),
     );
     let mut found: Option<(String, String)> = None;

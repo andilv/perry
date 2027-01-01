@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::value::{value_addr, JSValue};
+use crate::value::JSValue;
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
@@ -10,12 +10,13 @@ fn optional_index(value: f64, name: &str) -> Option<usize> {
         return None;
     }
     if !crate::fs::validate::is_numeric(js_value) {
-        let message = format!(
-            "The \"{}\" argument must be of type number. Received {}",
-            name,
-            crate::fs::validate::describe_received(value)
+        crate::fs::validate::throw_received_type_error(
+            &format!(
+                "The \"{}\" argument must be of type number. Received ",
+                name
+            ),
+            value,
         );
-        crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE");
     }
     let number = js_value.as_number();
     if !number.is_finite() || number.fract() != 0.0 {
@@ -38,11 +39,10 @@ fn optional_index(value: f64, name: &str) -> Option<usize> {
 }
 
 fn throw_invalid_view(value: f64) -> ! {
-    let message = format!(
-        "The \"view\" argument must be an instance of TypedArray. Received {}",
-        crate::fs::validate::describe_received(value)
+    crate::fs::validate::throw_received_type_error(
+        "The \"view\" argument must be an instance of TypedArray. Received ",
+        value,
     );
-    crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE");
 }
 
 fn copy_element_range(
@@ -87,7 +87,7 @@ pub extern "C" fn js_buffer_copy_bytes_from(
     offset_value: f64,
     length_value: f64,
 ) -> *mut BufferHeader {
-    let addr = value_addr(view);
+    let addr = crate::value::addr_class::object_ref_addr(view);
     if addr < 0x1000 {
         throw_invalid_view(view);
     }

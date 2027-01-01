@@ -24,13 +24,13 @@
 //! lowering-independent — so each test runs **unpinned under both lowerings**
 //! rather than picking one.
 
-use crate::testing::temp_slots::{
-    assert_no_temp_rooting, assert_rooted_across, first_call_result, slot_holding, slot_traffic,
-    SlotEvent,
-};
 use crate::testing::NativeRootsPin;
-use crate::{compile_module, AppMetadata, CompileOptions};
-use perry_hir::{Expr, Module, ModuleInitKind, Stmt};
+use crate::testing::temp_slots::{
+    SlotEvent, assert_no_temp_rooting, assert_rooted_across, first_call_result, slot_holding,
+    slot_traffic,
+};
+use crate::{AppMetadata, CompileOptions, compile_module};
+use perry_hir::{Expr, Module, Stmt};
 
 mod builtin_ctor;
 mod call_callee;
@@ -73,7 +73,7 @@ pub(crate) fn entry_opts() -> CompileOptions {
         constructor_param_counts: Default::default(),
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
-        imported_enums: Vec::new(),
+        imported_enums: Default::default(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -88,7 +88,7 @@ pub(crate) fn entry_opts() -> CompileOptions {
         program_has_worker: false,
         program_has_thread_agents: false,
         needs_stdlib: false,
-        program_is_synchronous: false,
+        program_is_synchronous: true,
         needs_ui: false,
         needs_geisterhand: false,
         geisterhand_port: 7676,
@@ -105,14 +105,15 @@ pub(crate) fn entry_opts() -> CompileOptions {
         dynamic_import_path_to_prefix: std::collections::HashMap::new(),
         deferred_module_prefixes: Default::default(),
         module_init_deps: Vec::new(),
-        module_deferred_init_deps: Vec::new(),
+        module_requests: Vec::new(),
         module_deferred_readiness: Vec::new(),
         program_has_tla: false,
         program_may_register_loader_hooks: false,
-        performance_now_is_clock: false,
-        process_stdio_unlinked: false,
+        performance_now_is_clock: false.into(),
+        process_stdio_unlinked: false.into(),
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
+        is_import_call_target: false,
         namespace_adopts_cjs_exports: false,
         debug_locations: false,
         module_source: None,
@@ -122,57 +123,9 @@ pub(crate) fn entry_opts() -> CompileOptions {
 
 pub(crate) fn module_with_init(name: &str, init: Vec<Stmt>) -> Module {
     Module {
-        native_class_image: None,
-        native_module_facts: None,
-        browser_code_type: None,
-        native_script_completion_local: None,
-        native_function_sources: std::collections::HashMap::new(),
-        native_function_kinds: std::collections::HashMap::new(),
-        byte_offset: 0,
         name: name.to_string(),
-        imports: Vec::new(),
-        requested_modules: Vec::new(),
-        locally_redeclared_imports: Vec::new(),
-        type_exports: Vec::new(),
-        type_augmentations: Vec::new(),
-        imported_globals: Vec::new(),
-        exports: Vec::new(),
-        classes: Vec::new(),
-        interfaces: Vec::new(),
-        type_aliases: Vec::new(),
-        enums: Vec::new(),
-        globals: Vec::new(),
-        functions: Vec::new(),
-        script_global_functions: Vec::new(),
-        references_global_this: false,
-        annexb_global_undefined_names: Vec::new(),
-        init_is_strict: false,
         init,
-        classic_for_lexical_bindings: std::collections::HashSet::new(),
-        module_lexical_ids: Default::default(),
-        exported_native_instances: Vec::new(),
-        exported_func_return_native_instances: Vec::new(),
-        exported_objects: Vec::new(),
-        exported_functions: Vec::new(),
-        widgets: Vec::new(),
-        tools: Vec::new(),
-        uses_fetch: false,
-        uses_webassembly: false,
-        extern_funcs: Vec::new(),
-        init_was_unrolled: false,
-        has_top_level_await: false,
-        async_init_function: None,
-        init_kind: ModuleInitKind::Eager,
-        async_step_closures: std::collections::HashSet::new(),
-        closure_display_names: std::collections::HashMap::new(),
-        class_display_names: std::collections::HashMap::new(),
-        non_constructor_funcs: Default::default(),
-        closure_source_text: std::collections::HashMap::new(),
-        class_source_text: std::collections::HashMap::new(),
-        async_generator_funcs: std::collections::HashSet::new(),
-        local_source_spans: std::collections::HashMap::new(),
-        gen_param_prologue_len: std::collections::HashMap::new(),
-        class_family_syntax: None,
+        ..Module::new("")
     }
 }
 
@@ -203,7 +156,7 @@ fn main_ir_with(name: &str, init: Vec<Stmt>, opts: CompileOptions) -> String {
 /// divergence #7493 spent a week diagnosing.
 pub(crate) fn under_both_lowerings(mut body: impl FnMut(&str)) {
     {
-        let _pin = NativeRootsPin::native();
+        let _pin = NativeRootsPin::scan();
         body("native roots");
     }
     {
@@ -257,22 +210,17 @@ pub(crate) fn allocating() -> Expr {
 // ---------------------------------------------------------------------------
 
 /// The argument accumulator of a variadic call must live in a rooted slot, and
-/// every use of it must be re-read from that slot.
+/// every use of it must be re-read from that slot (#6951, #6972).
 ///
-/// Pre-fix the sequence was `js_array_alloc` → N × `js_array_push_f64` with the
-/// accumulator threaded through an SSA register across each argument's
-/// evaluation. That register held the ONLY reference to everything pushed so
-/// far, so an allocating later argument swept the half-built array and the next
-/// push landed in recycled memory — `console.log("label", churn())` lost its
-/// label with no crash and no diagnostic.
+/// A register that holds the only reference to the arguments evaluated so far
+/// lets an allocating later argument sweep the half-built array: the next push
+/// lands in recycled memory and `console.log("label", churn())` loses its label.
 ///
 /// Sabotage: `testing::temp_slots`'s own
 /// `an_unrooted_accumulator_is_caught` / `rooted_but_not_re_read_is_caught`
-/// plant both halves of the pre-fix shape and confirm this assertion rejects
-/// them. Removing the store-back at the emission site fails the write-back
-/// clause below in this test directly.
+/// plant both halves of that shape and confirm this assertion rejects them.
 #[test]
-fn console_argument_accumulator_is_rooted_re_read_and_written_back() {
+fn console_argument_accumulator_is_rooted_and_re_read() {
     under_both_lowerings(|lowering| {
         let ir = main_ir_for(
             "console_accumulator.ts",
@@ -282,31 +230,13 @@ fn console_argument_accumulator_is_rooted_re_read_and_written_back() {
             ])],
         );
 
-        let alloc = first_call_result(&ir, "js_array_alloc")
+        let alloc = first_call_result(&ir, "js_console_args_alloc")
             .unwrap_or_else(|| panic!("{lowering}: no argument array was allocated:\n{ir}"));
-        assert_rooted_across(&ir, &alloc, "js_array_push_f64", lowering);
-
-        // `js_array_push_f64` may REALLOCATE, so the returned pointer has to go
-        // back into the slot — otherwise the root protects the old buffer and
-        // the consuming call reads a freed one. This is the clause the FFI
-        // spelling expressed as `js_array_push_f64_temp_rooted`.
+        // The array is born with room for every argument, so a push never
+        // reallocates it and there is nothing to write back.
+        assert_rooted_across(&ir, &alloc, "js_console_args_push", lowering);
+        assert_rooted_across(&ir, &alloc, "js_console_log_spread", lowering);
         let slot = slot_holding(&ir, &alloc).expect("assert_rooted_across just found it");
-        let push = first_call_result(&ir, "js_array_push_f64")
-            .unwrap_or_else(|| panic!("{lowering}: no push:\n{ir}"));
-        // Through `slot_holding`, not an exact register compare: the store-back
-        // is allowed the same one boxing step every other clause here tolerates,
-        // so an exact match would fail on a lowering that boxes the push result
-        // while the contract still holds (#7675 review).
-        assert_eq!(
-            slot_holding(&ir, &push).as_deref(),
-            Some(slot.as_str()),
-            "{lowering}: the reallocated array {push} must be written BACK into \
-             {slot}; rooting only the pre-push pointer protects the wrong \
-             allocation (#6951):\n{ir}"
-        );
-
-        // …and the consumer reads the slot, not any push's register.
-        assert_rooted_across(&ir, &push, "js_console_log_spread", lowering);
 
         // Released after the consuming call returns, not before.
         let events = &slot_traffic(&ir)[&slot];
@@ -407,7 +337,7 @@ fn unproven_console_log(args: Vec<Expr>) -> Stmt {
 /// Pre-fix both were `double` SSA registers (not statepoint roots) from the
 /// member read to the call, so a moving minor inside an allocating argument
 /// left the call naming the from-space `console.log` closure: SIGSEGV in
-/// `js_method_call_value` (test_gap_gc_worker_message_clone_rooting on the
+/// `js_method_call_value` (node-suite/worker_threads/gc/worker-message-clone-rooting on the
 /// loop_polls arm). Sabotage: lowering the arguments with the SSA callee and
 /// namespace fails both `assert_rooted_across` clauses below.
 #[test]

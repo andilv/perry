@@ -52,20 +52,16 @@ pub(crate) fn bigint_i64_value(value: i64) -> f64 {
 // `js_object_alloc_class_with_keys` expects; the shape cache builds the
 // JS keys array once and reuses it across every `statSync` invocation.
 //
-// Class IDs are reserved for Perry's runtime-internal Stats shapes:
-//   - 0xFE5C: regular Stats (numeric fields)
-//   - 0xFE5D: bigint Stats (adds *Ns fields)
-//
 // Field order MUST match the order writes are emitted below. The Date aliases
 // live in hidden slots after the enumerable fields and are exposed through
 // class-level getters/setters below.
 pub(crate) const STATS_KEYS_REGULAR: &[u8] = b"isFile\0isDirectory\0isSymbolicLink\0isBlockDevice\0isCharacterDevice\0isFIFO\0isSocket\0size\0atimeMs\0mtimeMs\0ctimeMs\0birthtimeMs\0mode\0uid\0gid\0nlink\0dev\0rdev\0blksize\0ino\0blocks\0";
 pub(crate) const STATS_REGULAR_COUNT: u32 = 25;
-pub(crate) const STATS_REGULAR_CLASS_ID: u32 = 0xFFFF_0070;
+pub(crate) const STATS_REGULAR_CLASS_ID: u32 = 0xFFFF_0090;
 
 pub(crate) const STATS_KEYS_BIGINT: &[u8] = b"isFile\0isDirectory\0isSymbolicLink\0isBlockDevice\0isCharacterDevice\0isFIFO\0isSocket\0size\0atimeMs\0mtimeMs\0ctimeMs\0birthtimeMs\0atimeNs\0mtimeNs\0ctimeNs\0birthtimeNs\0mode\0uid\0gid\0nlink\0dev\0rdev\0blksize\0ino\0blocks\0";
 pub(crate) const STATS_BIGINT_COUNT: u32 = 29;
-pub(crate) const STATS_BIGINT_CLASS_ID: u32 = 0xFFFF_0071;
+pub(crate) const STATS_BIGINT_CLASS_ID: u32 = 0xFFFF_0091;
 
 const REGULAR_DATE_SLOT_BASE: u32 = 21;
 const BIGINT_DATE_SLOT_BASE: u32 = 25;
@@ -174,25 +170,124 @@ fn ensure_stats_date_accessors_registered() {
     });
 }
 
+/// What the metadata of Windows does not have: only an open handle tells it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FileLinks {
+    pub(crate) nlink: f64,
+    dev: u64,
+    ino: u64,
+    rdev: u64,
+    blksize: u64,
+    blocks: u64,
+}
+
+/// What `fs.watchFile` compares: like libuv, not the blocks.
+impl PartialEq for FileLinks {
+    fn eq(&self, other: &Self) -> bool {
+        (self.nlink, self.dev, self.ino) == (other.nlink, other.dev, other.ino)
+    }
+}
+
+impl FileLinks {
+    const ONE: Self = Self {
+        nlink: 1.0,
+        dev: 0,
+        ino: 0,
+        rdev: 0,
+        blksize: 0,
+        blocks: 0,
+    };
+    /// A file of Windows; libuv gives every one this block size.
+    #[cfg(windows)]
+    const WINDOWS: Self = Self {
+        blksize: 4096,
+        ..Self::ONE
+    };
+}
+
+#[cfg(windows)]
+pub(super) const FILE_DEVICE_NULL: u32 = 0x15;
+
+/// The `Stats` libuv makes for the null device.
+#[cfg(windows)]
+pub(crate) fn null_device_stats(bigint: bool) -> f64 {
+    let links = FileLinks {
+        rdev: u64::from(FILE_DEVICE_NULL) << 16,
+        ..FileLinks::WINDOWS
+    };
+    let fields = StatFields {
+        is_file: false,
+        is_dir: false,
+        is_symlink: false,
+        size: 0,
+        mode: 0o020666,
+        uid: 0.0,
+        gid: 0.0,
+        links,
+        atime_ms: 0.0,
+        mtime_ms: 0.0,
+        ctime_ms: 0.0,
+        birthtime_ms: 0.0,
+    };
+    unsafe { build_stats_object(fields, bigint, None) }
+}
+
+/// Does `path`, whose metadata failed with `err`, name the null device?
+#[cfg(windows)]
+pub(super) fn is_null_device_path(path: &str, err: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_INVALID_FUNCTION;
+    // Only a device gives this error: no other path is opened again.
+    err.raw_os_error() == Some(ERROR_INVALID_FUNCTION as i32)
+        && fs::File::open(crate::agent_state::os_path_str(path))
+            .is_ok_and(|file| super::fd_ops::is_null_device(&file))
+}
+
+/// The fields a stat reports.
+pub(crate) struct StatFields {
+    pub(crate) is_file: bool,
+    pub(crate) is_dir: bool,
+    pub(crate) is_symlink: bool,
+    pub(crate) size: u64,
+    pub(crate) mode: u32,
+    pub(crate) uid: f64,
+    pub(crate) gid: f64,
+    pub(crate) links: FileLinks,
+    pub(crate) atime_ms: f64,
+    pub(crate) mtime_ms: f64,
+    pub(crate) ctime_ms: f64,
+    pub(crate) birthtime_ms: f64,
+}
+
 pub(crate) unsafe fn build_stats_object(
-    is_file: bool,
-    is_dir: bool,
-    is_symlink: bool,
-    size: u64,
-    mode: u32,
-    uid: f64,
-    gid: f64,
-    nlink: f64,
-    atime_ms: f64,
-    mtime_ms: f64,
-    ctime_ms: f64,
-    birthtime_ms: f64,
+    StatFields {
+        is_file,
+        is_dir,
+        is_symlink,
+        size,
+        mode,
+        uid,
+        gid,
+        links,
+        atime_ms,
+        mtime_ms,
+        ctime_ms,
+        birthtime_ms,
+    }: StatFields,
     bigint: bool,
     meta_extra: Option<&fs::Metadata>,
 ) -> f64 {
-    let (dev, rdev, blksize, ino, blocks) = metadata_node_extra_fields(meta_extra);
+    let FileLinks {
+        dev,
+        rdev,
+        blksize,
+        ino,
+        blocks,
+        ..
+    } = links;
     let (is_block_device, is_character_device, is_fifo, is_socket) =
         metadata_special_file_predicates(meta_extra);
+    // The null device is the only device that gets here on Windows.
+    let is_character_device = is_character_device || cfg!(windows) && rdev != 0;
     // Real nanosecond timestamps when we have a Metadata in hand; otherwise
     // fall back to the millisecond × 1e6 approximation below.
     let times_ns = meta_extra.map(metadata_times_ns);
@@ -256,7 +351,7 @@ pub(crate) unsafe fn build_stats_object(
         set(16, bigint_u64_value(mode as u64));
         set(17, bigint_i64_value(uid as i64));
         set(18, bigint_i64_value(gid as i64));
-        set(19, bigint_i64_value(nlink as i64));
+        set(19, bigint_i64_value(links.nlink as i64));
         set(20, bigint_u64_value(dev));
         set(21, bigint_u64_value(rdev));
         set(22, bigint_u64_value(blksize));
@@ -275,7 +370,7 @@ pub(crate) unsafe fn build_stats_object(
         set(12, mode as f64);
         set(13, uid);
         set(14, gid);
-        set(15, nlink);
+        set(15, links.nlink);
         set(16, dev as f64);
         set(17, rdev as f64);
         set(18, blksize as f64);
@@ -373,67 +468,108 @@ pub(crate) fn metadata_owner_ids(meta: &fs::Metadata) -> (f64, f64) {
     }
 }
 
-pub(crate) fn metadata_nlink(meta: &fs::Metadata) -> f64 {
-    #[cfg(unix)]
+/// The link count and identity of an open file; `meta` is its metadata.
+pub(crate) fn file_links(file: &fs::File, meta: &fs::Metadata) -> FileLinks {
+    #[cfg(windows)]
     {
-        meta.nlink() as f64
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_STANDARD_INFO, FileStandardInfo,
+            GetFileInformationByHandle, GetFileInformationByHandleEx,
+        };
+        let _ = meta;
+        let mut standard = FILE_STANDARD_INFO::default();
+        // SAFETY: the handle is open for the whole call and `standard` is writable for its size.
+        let known = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileStandardInfo,
+                (&raw mut standard).cast(),
+                std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+            )
+        } != 0;
+        let allocated = if known { standard.AllocationSize } else { 0 };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the handle is open for the whole call and `info` is writable.
+        match unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } {
+            0 => FileLinks::WINDOWS,
+            _ => FileLinks {
+                nlink: f64::from(info.nNumberOfLinks),
+                dev: u64::from(info.dwVolumeSerialNumber),
+                ino: u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+                blocks: allocated as u64 / 512,
+                ..FileLinks::WINDOWS
+            },
+        }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        metadata_links(meta)
+    }
+}
+
+/// What the metadata alone tells.
+fn metadata_links(meta: &fs::Metadata) -> FileLinks {
+    #[cfg(unix)]
+    return FileLinks {
+        nlink: meta.nlink() as f64,
+        dev: meta.dev(),
+        ino: meta.ino(),
+        rdev: meta.rdev(),
+        blksize: meta.blksize(),
+        blocks: meta.blocks(),
+    };
+    #[cfg(windows)]
     {
         let _ = meta;
-        1.0
+        FileLinks::WINDOWS
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// #8047/#8313: Stats reserves four hidden Date slots beyond its public
-    /// keys.  Its cached canonical shape is therefore 21/21 while the object
-    /// descriptor is 21/25.  Rejecting the cached id must retain that exact
-    /// descriptor; rebuilding it without the removed header keys mirror made
-    /// every named field, including `isFile`, disappear.
-    #[test]
-    fn stats_hidden_slots_retain_public_method_keys() {
-        let _global = crate::gc::global_side_table_test_lock();
-        unsafe {
-            let value = build_stats_object(
-                true, false, false, 14, 0o644, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, false, None,
-            );
-            let obj =
-                crate::value::js_nanbox_get_pointer(value) as *mut crate::object::ObjectHeader;
-            let descriptor = crate::object::shapes::object_shape_descriptor(obj)
-                .expect("Stats must carry a shape descriptor");
-            assert_eq!(descriptor.logical_key_count, 21);
-            assert_eq!(descriptor.live_inline_slot_count, STATS_REGULAR_COUNT);
-            assert!(!crate::object::object_keys(obj).is_null());
-
-            let key = crate::string::js_string_from_bytes(b"isFile".as_ptr(), 6);
-            let method = crate::object::js_object_get_field_by_name_f64(obj, key);
-            assert_ne!(method.to_bits(), crate::value::TAG_UNDEFINED);
-            assert!(crate::closure::is_closure_ptr(
-                crate::value::js_nanbox_get_pointer(method) as usize
-            ));
-        }
-    }
-}
-
-pub(crate) fn metadata_node_extra_fields(meta: Option<&fs::Metadata>) -> (u64, u64, u64, u64, u64) {
-    #[cfg(unix)]
+    #[cfg(not(any(unix, windows)))]
     {
-        if let Some(meta) = meta {
-            return (
-                meta.dev(),
-                meta.rdev(),
-                meta.blksize(),
-                meta.ino(),
-                meta.blocks(),
-            );
+        let _ = meta;
+        FileLinks::ONE
+    }
+}
+
+/// The metadata of `path` and its links. `follow` is `stat`, not `lstat`.
+pub(crate) fn metadata_and_links(
+    path: &std::path::Path,
+    follow: bool,
+) -> std::io::Result<(fs::Metadata, FileLinks)> {
+    // One handle answers both on Windows.
+    // A file that does not open, being locked, still has metadata.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        let link = if follow {
+            0
+        } else {
+            FILE_FLAG_OPEN_REPARSE_POINT
+        };
+        let opened = fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | link)
+            .open(crate::agent_state::os_path(path));
+        match opened {
+            Ok(file) => {
+                let meta = file.metadata()?;
+                let links = file_links(&file, &meta);
+                return Ok((meta, links));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(err),
+            Err(_) => {}
         }
     }
-    let _ = meta;
-    (0, 0, 0, 0, 0)
+    let meta = match follow {
+        true => fs::metadata(path)?,
+        false => fs::symlink_metadata(path)?,
+    };
+    let links = metadata_links(&meta);
+    Ok((meta, links))
 }
 
 fn metadata_special_file_predicates(meta: Option<&fs::Metadata>) -> (bool, bool, bool, bool) {
@@ -479,18 +615,20 @@ unsafe fn build_embedded_stats(meta: crate::embedded::EmbeddedMetadata, bigint: 
         0o100444
     };
     build_stats_object(
-        meta.is_file,
-        meta.is_directory,
-        false,
-        meta.size as u64,
-        mode,
-        -1.0,
-        -1.0,
-        1.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
+        StatFields {
+            is_file: meta.is_file,
+            is_dir: meta.is_directory,
+            is_symlink: false,
+            size: meta.size as u64,
+            mode,
+            uid: -1.0,
+            gid: -1.0,
+            links: FileLinks::ONE,
+            atime_ms: 0.0,
+            mtime_ms: 0.0,
+            ctime_ms: 0.0,
+            birthtime_ms: 0.0,
+        },
         bigint,
         None,
     )
@@ -531,15 +669,30 @@ pub extern "C" fn js_fs_stat_sync_options(path_value: f64, options_value: f64) -
             Some(s) => s,
             None => {
                 return build_stats_object(
-                    false, false, false, 0, 0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, bigint, None,
-                )
+                    StatFields {
+                        is_file: false,
+                        is_dir: false,
+                        is_symlink: false,
+                        size: 0,
+                        mode: 0,
+                        uid: -1.0,
+                        gid: -1.0,
+                        links: FileLinks::default(),
+                        atime_ms: 0.0,
+                        mtime_ms: 0.0,
+                        ctime_ms: 0.0,
+                        birthtime_ms: 0.0,
+                    },
+                    bigint,
+                    None,
+                );
             }
         };
         if let Some(stats) = embedded_stats(&path_str, bigint) {
             return stats;
         }
-        match fs::metadata(&path_str) {
-            Ok(meta) => {
+        match metadata_and_links(path_str.as_path(), true) {
+            Ok((meta, links)) => {
                 let is_file = meta.is_file();
                 let is_dir = meta.is_dir();
                 let is_symlink = meta.file_type().is_symlink();
@@ -553,26 +706,31 @@ pub extern "C" fn js_fs_stat_sync_options(path_value: f64, options_value: f64) -
                     0o666
                 };
                 let (uid, gid) = metadata_owner_ids(&meta);
-                let nlink = metadata_nlink(&meta);
                 let (atime, mtime, ctime, birth) = metadata_times_ms(&meta);
                 build_stats_object(
-                    is_file,
-                    is_dir,
-                    is_symlink,
-                    size,
-                    mode,
-                    uid,
-                    gid,
-                    nlink,
-                    atime,
-                    mtime,
-                    ctime,
-                    birth,
+                    StatFields {
+                        is_file,
+                        is_dir,
+                        is_symlink,
+                        size,
+                        mode,
+                        uid,
+                        gid,
+                        links,
+                        atime_ms: atime,
+                        mtime_ms: mtime,
+                        ctime_ms: ctime,
+                        birthtime_ms: birth,
+                    },
                     bigint,
                     Some(&meta),
                 )
             }
             Err(err) => {
+                #[cfg(windows)]
+                if is_null_device_path(&path_str, &err) {
+                    return null_device_stats(bigint);
+                }
                 if stat_missing_returns_undefined(options_value, &err) {
                     return f64::from_bits(crate::value::TAG_UNDEFINED);
                 }
@@ -581,13 +739,6 @@ pub extern "C" fn js_fs_stat_sync_options(path_value: f64, options_value: f64) -
             }
         }
     }
-}
-
-/// `fs.lstatSync(path)` — same Stats shape as `statSync`, but uses
-/// symlink metadata so `isSymbolicLink()` works for links.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_fs_lstat_sync(path_value: f64) -> f64 {
-    js_fs_lstat_sync_options(path_value, f64::from_bits(crate::value::TAG_UNDEFINED))
 }
 
 // The Stats object build_stats_object makes: own predicate closures, own
@@ -604,15 +755,30 @@ pub extern "C" fn js_fs_lstat_sync_options(path_value: f64, options_value: f64) 
             Some(s) => s,
             None => {
                 return build_stats_object(
-                    false, false, false, 0, 0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, bigint, None,
-                )
+                    StatFields {
+                        is_file: false,
+                        is_dir: false,
+                        is_symlink: false,
+                        size: 0,
+                        mode: 0,
+                        uid: -1.0,
+                        gid: -1.0,
+                        links: FileLinks::default(),
+                        atime_ms: 0.0,
+                        mtime_ms: 0.0,
+                        ctime_ms: 0.0,
+                        birthtime_ms: 0.0,
+                    },
+                    bigint,
+                    None,
+                );
             }
         };
         if let Some(stats) = embedded_stats(&path_str, bigint) {
             return stats;
         }
-        match fs::symlink_metadata(&path_str) {
-            Ok(meta) => {
+        match metadata_and_links(path_str.as_path(), false) {
+            Ok((meta, links)) => {
                 let ft = meta.file_type();
                 let size = meta.len();
                 #[cfg(unix)]
@@ -624,32 +790,86 @@ pub extern "C" fn js_fs_lstat_sync_options(path_value: f64, options_value: f64) 
                     0o666
                 };
                 let (uid, gid) = metadata_owner_ids(&meta);
-                let nlink = metadata_nlink(&meta);
                 let (atime, mtime, ctime, birth) = metadata_times_ms(&meta);
                 build_stats_object(
-                    ft.is_file(),
-                    ft.is_dir(),
-                    ft.is_symlink(),
-                    size,
-                    mode,
-                    uid,
-                    gid,
-                    nlink,
-                    atime,
-                    mtime,
-                    ctime,
-                    birth,
+                    StatFields {
+                        is_file: ft.is_file(),
+                        is_dir: ft.is_dir(),
+                        is_symlink: ft.is_symlink(),
+                        size,
+                        mode,
+                        uid,
+                        gid,
+                        links,
+                        atime_ms: atime,
+                        mtime_ms: mtime,
+                        ctime_ms: ctime,
+                        birthtime_ms: birth,
+                    },
                     bigint,
                     Some(&meta),
                 )
             }
             Err(err) => {
+                #[cfg(windows)]
+                if is_null_device_path(&path_str, &err) {
+                    return null_device_stats(bigint);
+                }
                 if stat_missing_returns_undefined(options_value, &err) {
                     return f64::from_bits(crate::value::TAG_UNDEFINED);
                 }
                 let err_val = fs_error(&err, "lstat", &path_str);
                 crate::exception::throw_core(err_val)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #8047/#8313: Stats reserves four hidden Date slots beyond its public
+    /// keys.  Its cached canonical shape is therefore 21/21 while the object
+    /// descriptor is 21/25.  Rejecting the cached id must retain that exact
+    /// descriptor; rebuilding it without the removed header keys mirror made
+    /// every named field, including `isFile`, disappear.
+    #[test]
+    fn stats_hidden_slots_retain_public_method_keys() {
+        let _global = crate::gc::global_side_table_test_lock();
+        unsafe {
+            let value = build_stats_object(
+                StatFields {
+                    is_file: true,
+                    is_dir: false,
+                    is_symlink: false,
+                    size: 14,
+                    mode: 0o644,
+                    uid: 0.0,
+                    gid: 0.0,
+                    links: FileLinks::ONE,
+                    atime_ms: 0.0,
+                    mtime_ms: 0.0,
+                    ctime_ms: 0.0,
+                    birthtime_ms: 0.0,
+                },
+                false,
+                None,
+            );
+            let obj =
+                crate::value::js_nanbox_get_pointer(value) as *mut crate::object::ObjectHeader;
+            let descriptor = crate::object::shapes::object_shape_descriptor(obj)
+                .expect("Stats must carry a shape descriptor");
+            assert_eq!(descriptor.logical_key_count, 21);
+            assert_eq!(descriptor.live_inline_slot_count, STATS_REGULAR_COUNT);
+            assert!(!crate::object::object_keys(obj).is_null());
+
+            let key = crate::string::js_string_from_bytes(b"isFile".as_ptr(), 6);
+            let method = crate::object::js_object_get_field_by_name_f64(obj, key);
+            assert_ne!(method.to_bits(), crate::value::TAG_UNDEFINED);
+            assert!(crate::closure::is_closure_ptr(
+                crate::value::js_nanbox_get_pointer(method) as usize
+            ));
         }
     }
 }

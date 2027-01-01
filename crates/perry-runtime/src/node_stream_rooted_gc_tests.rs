@@ -25,8 +25,6 @@ pub(super) fn at_allocation_point() {
 struct MovingGc {
     _nursery: crate::gc::CopyingNurseryTestGuard,
     _triggers: crate::gc::GcTriggerThresholdTestGuard,
-    _evacuate: crate::gc::knob_overrides::ForcedEvacuationTestGuard,
-    _poison: crate::arena::ProtectionModeGuard,
 }
 
 impl Drop for MovingGc {
@@ -39,14 +37,13 @@ fn moving_gc() -> MovingGc {
     let guards = MovingGc {
         _nursery: crate::gc::CopyingNurseryTestGuard::new(0),
         _triggers: crate::gc::GcTriggerThresholdTestGuard::suppress_automatic_triggers(),
-        _evacuate: crate::gc::knob_overrides::ForcedEvacuationTestGuard::on(),
-        _poison: crate::arena::ProtectionModeGuard::set(
-            crate::arena::FromSpaceProtection::PoisonOnly,
-        ),
     };
     crate::gc::register_runtime_handle_root_scanner_for_tests();
     crate::gc::gc_register_mutable_root_scanner(crate::object::shapes::scan_shape_table_rekey_mut);
     crate::gc::gc_register_mutable_root_scanner(crate::object::scan_shape_cache_roots_mut);
+    // The queues of jobs and ticks: a collection can run before a drain ends.
+    crate::gc::gc_register_mutable_root_scanner(crate::promise::scan_promise_roots_mut);
+    crate::gc::gc_register_mutable_root_scanner(crate::builtins::scan_queued_microtask_roots_mut);
     // Stream construction reads the minted `events.EventEmitter` export (the
     // capture-rejections default consults its prototype). Production roots
     // and rewrites that cache through this `gc_init` scanner; without it a
@@ -156,10 +153,10 @@ fn bits(handles: &[&RuntimeHandle<'_>]) -> Vec<u64> {
 }
 
 fn assert_all_moved(before: &[u64], after: &[u64]) {
-    for (i, (before, after)) in before.iter().zip(after).enumerate() {
-        assert_ne!(
-            before, after,
-            "value {i} must actually move in the collection"
+    for (before, after) in before.iter().zip(after) {
+        assert!(
+            crate::gc::kept_in_place(before, after),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
         );
     }
 }
@@ -248,14 +245,18 @@ extern "C" fn collecting_write(
     undefined()
 }
 
-/// The pipeline completion callback: counts calls and records its error.
+/// A completion callback: counts calls. Without an error node passes
+/// `undefined` from a pipeline and `null` from `end`.
 extern "C" fn counting_callback(
     _closure: *const ClosureHeader,
     _this: crate::closure::JsThis,
     err: f64,
 ) -> f64 {
     CALLS.with(|count| count.set(count.get() + 1));
-    assert_eq!(err.to_bits(), TAG_UNDEFINED, "pipeline must not fail");
+    assert!(
+        matches!(err.to_bits(), TAG_UNDEFINED | TAG_NULL),
+        "must not fail"
+    );
     undefined()
 }
 
@@ -280,11 +281,11 @@ fn writable_with_write(scope: &RuntimeHandleScope, object_mode: bool) -> Runtime
     scope.root_nanbox_f64(js_node_stream_writable_new(opts.get_nanbox_f64()))
 }
 
-/// `pipeline(source, fn, destination, cb)` takes the collected path. The
-/// function stage collects; the destination and the callback must still be
-/// used at their live addresses afterwards.
+/// `pipeline(source, fn, destination, cb)` takes `live_pipeline`. The
+/// function stage collects; the destination and the callback must still be used
+/// at their live addresses afterwards.
 #[test]
-fn collected_pipeline_rereads_stages_and_callback_after_collecting_stage() {
+fn live_pipeline_rereads_stages_and_callback_after_collecting_stage() {
     let _gc = moving_gc();
     let scope = RuntimeHandleScope::new();
     let chunks = rooted_values(&scope, &[string(b"one"), string(b"two")]);
@@ -315,6 +316,7 @@ fn collected_pipeline_rereads_stages_and_callback_after_collecting_stage() {
         "the function stage must collect"
     );
     assert_all_moved(&before, &bits(&[&destination, &callback]));
+    let _ = crate::promise::js_promise_run_microtasks();
     let seen = RECORDED_CALLS.with(|seen| seen.borrow().clone());
     assert_eq!(
         seen.len(),
@@ -360,7 +362,10 @@ fn pipeline_chunk_writes_reread_chunks_and_stream_after_collecting_write() {
     );
     let after = array_values(expected.get_nanbox_f64());
     assert_all_moved(&before, &after);
-    assert_ne!(destination.get_nanbox_f64().to_bits(), destination_before);
+    assert!(
+        crate::gc::kept_in_place(destination.get_nanbox_f64().to_bits(), destination_before),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
     let seen = RECORDED_CALLS.with(|seen| seen.borrow().clone());
     let written: Vec<u64> = seen.iter().map(|(_, chunk)| *chunk).collect();
     assert_eq!(written.len(), 3, "every chunk must be written: {seen:?}");
@@ -382,85 +387,56 @@ fn rooted_array_push_for_tests(array: &RuntimeHandle<'_>, value: f64) {
 
 // ── stream.compose ──────────────────────────────────────────────────────
 
-/// The stage list a composed duplex captured in its `write` closure.
-fn composed_stage_list(composite: f64) -> Vec<u64> {
-    let write = get_hidden_value(composite, hidden_write_key()).expect("composite write");
-    let closure = raw_ptr_from_value(write) as *const ClosureHeader;
-    array_values(crate::closure::js_closure_get_capture_f64(closure, 1))
-}
-
-/// `compose(source, a, b)`: `Readable.from(source)` allocates while the
-/// arguments are held. A collection there must not leave the stage list
-/// naming the stages' old addresses.
+/// `compose([chunk], a, b)`: a collection while it holds its arguments must not
+/// leave the composed stream reading the last stage's old address.
 #[test]
-fn compose_rereads_stages_after_collecting_source_normalization() {
+fn compose_rereads_stages_after_collecting() {
     let _gc = moving_gc();
     let scope = RuntimeHandleScope::new();
     let source = rooted_values(&scope, &[string(b"x")]);
     let a = scope.root_nanbox_f64(js_node_stream_passthrough_new(undefined()));
     let b = scope.root_nanbox_f64(js_node_stream_passthrough_new(undefined()));
     let before = bits(&[&a, &b]);
+    let stages = [&source, &a, &b].map(|stage| stage.get_nanbox_f64());
+    let stages = rooted_values(&scope, &stages);
     collect_at_next_allocation_point();
 
-    let composite = scope.root_nanbox_f64(build_node_stream_compose(vec![
-        source.get_nanbox_f64(),
-        a.get_nanbox_f64(),
-        b.get_nanbox_f64(),
-    ]));
+    let composite = scope.root_nanbox_f64(compose::compose(&stages));
 
-    assert_eq!(
-        COLLECTIONS.with(Cell::get),
-        1,
-        "the allocation point must collect"
-    );
+    assert_eq!(COLLECTIONS.with(Cell::get), 1, "the window must collect");
     assert_all_moved(&before, &bits(&[&a, &b]));
-    assert_eq!(
-        composed_stage_list(composite.get_nanbox_f64()),
-        bits(&[&a, &b]),
-        "the composed stage list must hold the live stages"
-    );
+    let write = get_hidden_value(composite.get_nanbox_f64(), hidden_write_key()).expect("write");
+    let closure = raw_ptr_from_value(write) as *const ClosureHeader;
+    let state = array_values(js_closure_get_capture_f64(closure, 0));
+    assert_eq!(state[2], b.get_nanbox_f64().to_bits(), "the tail");
 }
 
-/// A composed duplex's `write` runs its stages; the function stage collects.
-/// The output must land in the live composite, and `cb` must be called on it.
+/// The function of a function stage collects: what is written afterwards must
+/// go through it into the live Duplex.
 #[test]
-fn compose_write_rereads_composite_after_collecting_stage() {
+fn function_stage_survives_a_collection_in_its_function() {
+    crate::pheap::scan::test_force_scan();
     let _gc = moving_gc();
     let scope = RuntimeHandleScope::new();
     let stage = closure_value(crate::fn_info!(collecting_stage, 1; with_declared(1)));
-    let composite = scope.root_nanbox_f64(build_node_stream_compose(vec![stage]));
-    let write = scope.root_nanbox_f64(
-        get_hidden_value(composite.get_nanbox_f64(), hidden_write_key()).expect("write"),
-    );
-    let cb = scope.root_nanbox_f64(closure_value(
-        crate::fn_info!(recording_listener, 1; with_declared(1)),
-    ));
-    let chunk = scope.root_nanbox_f64(string(b"composed chunk"));
-    let before = composite.get_nanbox_f64().to_bits();
+    let stages = rooted_values(&scope, &[stage]);
 
-    let _ = crate::closure::js_closure_call3(
-        raw_ptr_from_value(write.get_nanbox_f64()) as *const ClosureHeader,
-        crate::closure::JsThis::from_f64(composite.get_nanbox_f64()),
-        chunk.get_nanbox_f64(),
+    let duplex = scope.root_nanbox_f64(compose::compose(&stages));
+    assert_eq!(COLLECTIONS.with(Cell::get), 1, "the function must collect");
+    let listener = closure_value(crate::fn_info!(recording_listener, 1; with_declared(1)));
+    listen(duplex.get_nanbox_f64(), b"data", listener);
+    write_writable_chunk(
+        duplex.get_nanbox_f64(),
+        string(b"written"),
         undefined(),
-        cb.get_nanbox_f64(),
+        undefined(),
     );
+    while crate::promise::js_promise_run_microtasks() != 0 {}
 
-    assert_eq!(COLLECTIONS.with(Cell::get), 1, "the stage must collect");
-    assert_ne!(
-        composite.get_nanbox_f64().to_bits(),
-        before,
-        "the composite must move"
-    );
     let seen = RECORDED_CALLS.with(|seen| seen.borrow().clone());
-    assert_eq!(seen.len(), 1, "cb must run once: {seen:?}");
-    assert_eq!(seen[0].0, composite.get_nanbox_f64().to_bits(), "cb's this");
-    let buffered = readable_hidden_chunks(composite.get_nanbox_f64()).expect("output");
-    let texts: Vec<String> = array_values(buffered)
-        .into_iter()
-        .map(|v| chunk_text(f64::from_bits(v)))
-        .collect();
-    assert_eq!(texts, vec!["composed chunk".to_string()]);
+    assert_eq!(seen.len(), 1, "one chunk: {seen:?}");
+    assert_eq!(seen[0].0, duplex.get_nanbox_f64().to_bits(), "its `this`");
+    assert_eq!(chunk_text(f64::from_bits(seen[0].1)), "written");
 }
 
 // ── readable.read() ─────────────────────────────────────────────────────
@@ -502,10 +478,9 @@ fn read_after_collecting_read(size: f64, expected: &str) {
     let result = read_stream_with_size_arg(stream.get_nanbox_f64(), size);
 
     assert_eq!(COLLECTIONS.with(Cell::get), 1, "_read must collect");
-    assert_ne!(
-        stream.get_nanbox_f64().to_bits(),
-        before,
-        "the stream must move"
+    assert!(
+        crate::gc::kept_in_place(stream.get_nanbox_f64().to_bits(), before),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
     );
     assert_ne!(
         result.to_bits(),
@@ -545,7 +520,7 @@ fn buffered_readable<'s>(
         let _ = push_chunk(stream.get_nanbox_f64(), value);
     }
     let buffered = readable_hidden_chunks(stream.get_nanbox_f64()).expect("buffered chunks");
-    let copy = rooted_values(&scope, &[]);
+    let copy = rooted_values(scope, &[]);
     for value in array_values(buffered) {
         rooted_array_push_for_tests(&copy, f64::from_bits(value));
     }
@@ -593,10 +568,9 @@ fn sized_read_keeps_stream_current_across_split_allocation() {
         1,
         "the split allocation must collect"
     );
-    assert_ne!(
-        stream.get_nanbox_f64().to_bits(),
-        stream_before,
-        "the stream must move"
+    assert!(
+        crate::gc::kept_in_place(stream.get_nanbox_f64().to_bits(), stream_before),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
     );
     assert_eq!(chunk_text(first.get_nanbox_f64()), "abc");
     let second = read_stream_with_size_arg(stream.get_nanbox_f64(), 3.0);
@@ -617,10 +591,10 @@ extern "C" fn collecting_identity(
     value.get_nanbox_f64()
 }
 
-/// `readable.map(f)`: the mapper collects on the first chunk. The later
-/// chunks must be read from the live chunk list into the live output.
+/// `readable.map(f).toArray()`: the mapper collects on the first chunk, while
+/// the operator, its result and the chunks still to come wait.
 #[test]
-fn readable_map_rereads_chunks_after_collecting_mapper() {
+fn readable_map_keeps_its_state_across_a_collecting_mapper() {
     let _gc = moving_gc();
     let scope = RuntimeHandleScope::new();
     let objects: Vec<f64> = (0..3)
@@ -636,17 +610,25 @@ fn readable_map_rereads_chunks_after_collecting_mapper() {
     let before = array_values(expected.get_nanbox_f64());
     let mapper = closure_value(crate::fn_info!(collecting_identity, 1; with_declared(1)));
 
-    let result = ns_iter_map(
+    let result = crate::node_stream::operators::ns_iter_map(
         std::ptr::null(),
         crate::closure::JsThis::from_f64(stream.get_nanbox_f64()),
         mapper,
         undefined(),
     );
+    assert_eq!(COLLECTIONS.with(Cell::get), 0, "nothing is read yet");
+    let all = scope.root_nanbox_f64(ns_iter_to_array(
+        std::ptr::null(),
+        crate::closure::JsThis::from_f64(result),
+        undefined(),
+    ));
+    while crate::promise::js_promise_run_microtasks() != 0 {}
 
     assert_eq!(COLLECTIONS.with(Cell::get), 1, "the mapper must collect");
     let after = array_values(expected.get_nanbox_f64());
     assert_all_moved(&before, &after);
-    let mapped = readable_hidden_chunks(result).expect("mapped chunks");
+    let all = crate::value::js_nanbox_get_pointer(all.get_nanbox_f64());
+    let mapped = crate::promise::js_promise_value(all as *mut crate::promise::Promise);
     assert_eq!(
         array_values(mapped),
         after,
@@ -684,10 +666,9 @@ fn settling_a_pending_promise_rereads_it_after_a_collecting_job() {
         1,
         "the queued job must collect"
     );
-    assert_ne!(
-        before,
-        promise.get_nanbox_f64().to_bits(),
-        "the promise must actually move in the collection"
+    assert!(
+        crate::gc::kept_in_place(before, promise.get_nanbox_f64().to_bits()),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
     );
     assert!(!settled.fulfilled_promise);
     assert_eq!(
@@ -765,7 +746,7 @@ fn once_native_arguments_survive_a_collecting_remove_listener_override() {
         );
         let handles = (0..argc)
             .map(|_| scope.root_nanbox_f64(boxed(crate::object::js_object_alloc(0, 1))))
-            .collect::<Vec<_>>();
+            .collect::<crate::gc::RootedSlice<'_>>();
         let before = handles
             .iter()
             .map(|h| h.get_nanbox_f64())
@@ -795,4 +776,273 @@ fn once_native_arguments_survive_a_collecting_remove_listener_override() {
         );
         assert_eq!(COLLECTIONS.with(Cell::get), 1);
     }
+}
+
+// ── end() and an iterator's return() ────────────────────────────────────
+
+/// `end(chunk, callback)`: the chunk's `write` collects, and the stream that
+/// ends, and is returned, is the live one.
+#[test]
+fn end_rereads_stream_and_callback_after_collecting_write() {
+    let _gc = moving_gc();
+    let scope = RuntimeHandleScope::new();
+    let stream = writable_with_write(&scope, false);
+    let callback = scope.root_nanbox_f64(closure_value(
+        crate::fn_info!(counting_callback, 1; with_declared(1)),
+    ));
+    let before = bits(&[&stream, &callback]);
+
+    let returned = js_node_stream_method_end3(
+        raw_ptr_from_value(stream.get_nanbox_f64()) as i64,
+        string(b"abc"),
+        undefined(),
+        callback.get_nanbox_f64(),
+    );
+
+    assert_eq!(COLLECTIONS.with(Cell::get), 1, "the write must collect");
+    assert_all_moved(&before, &bits(&[&stream, &callback]));
+    assert_eq!(returned.to_bits(), stream.get_nanbox_f64().to_bits());
+    assert!(writable_side_ended(stream.get_nanbox_f64()));
+    let _ = crate::promise::js_promise_run_microtasks();
+    assert_eq!(CALLS.with(Cell::get), 1, "the live callback must run once");
+}
+
+/// A microtask that collects, then leaves the settling of its captured promise
+/// to a second one.
+extern "C" fn collecting_microtask(
+    closure: *const ClosureHeader,
+    _this: crate::closure::JsThis,
+) -> f64 {
+    let scope = RuntimeHandleScope::new();
+    let promise = scope.root_nanbox_f64(crate::closure::js_closure_get_capture_f64(closure, 0));
+    collect_once();
+    queue_with_capture(crate::fn_info!(resolving_microtask, 0), &promise);
+    undefined()
+}
+
+extern "C" fn resolving_microtask(
+    closure: *const ClosureHeader,
+    _this: crate::closure::JsThis,
+) -> f64 {
+    let promise = crate::closure::js_closure_get_capture_f64(closure, 0);
+    crate::promise::js_promise_resolve(raw_ptr_from_value(promise) as *mut _, undefined());
+    undefined()
+}
+
+fn queue_with_capture(info: *const crate::closure::JsFunctionInfo, value: &RuntimeHandle<'_>) {
+    let closure = js_closure_alloc(info, 1);
+    crate::closure::js_closure_set_capture_f64(closure, 0, value.get_nanbox_f64());
+    crate::builtins::js_queue_microtask(closure as i64);
+}
+
+/// The promise of a source's `return()` settles in the microtasks the runtime
+/// runs for it, after one of them has moved it.
+#[test]
+fn iterator_return_rereads_its_promise_after_a_collecting_microtask() {
+    let _gc = moving_gc();
+    let scope = RuntimeHandleScope::new();
+    let promise = scope.root_nanbox_f64(boxed(crate::promise::js_promise_new()));
+    queue_with_capture(crate::fn_info!(collecting_microtask, 0), &promise);
+    let before = bits(&[&promise]);
+
+    let pending = async_iterator::settle_iterator_return_value(promise.get_nanbox_f64());
+
+    assert_eq!(COLLECTIONS.with(Cell::get), 1, "the microtask must collect");
+    assert_all_moved(&before, &bits(&[&promise]));
+    assert!(!pending, "the live promise must be waited for");
+}
+
+/// `destroy(err, callback)` of a stream option: collects on its first call.
+extern "C" fn collecting_destroy(
+    _closure: *const ClosureHeader,
+    _this: crate::closure::JsThis,
+    _err: f64,
+    _callback: f64,
+) -> f64 {
+    collect_once();
+    undefined()
+}
+
+/// A stage's `destroy` hook collects while a failed pipeline destroys its
+/// stages. The pipeline's callback must still be called, with the error.
+#[test]
+fn failed_pipeline_rereads_callback_and_error_after_collecting_destroy() {
+    let _gc = moving_gc();
+    let scope = RuntimeHandleScope::new();
+    let source = scope.root_nanbox_f64(js_node_stream_readable_new(undefined()));
+    let opts = scope.root_nanbox_f64(boxed(crate::object::js_object_alloc(0, 1)));
+    let destroy = closure_value(crate::fn_info!(collecting_destroy, 2; with_declared(2)));
+    crate::object::js_object_set_field_by_name(
+        raw_ptr_from_value(opts.get_nanbox_f64()) as *mut crate::object::ObjectHeader,
+        hidden_key(b"destroy"),
+        destroy,
+    );
+    let sink = scope.root_nanbox_f64(js_node_stream_writable_new(opts.get_nanbox_f64()));
+    let callback = scope.root_nanbox_f64(closure_value(
+        crate::fn_info!(recording_listener, 1; with_declared(1)),
+    ));
+    let args = rooted_values(
+        &scope,
+        &[
+            source.get_nanbox_f64(),
+            sink.get_nanbox_f64(),
+            callback.get_nanbox_f64(),
+        ],
+    );
+    let _ = js_node_stream_pipeline(raw_ptr_from_value(args.get_nanbox_f64()) as *const _);
+    let err = scope.root_nanbox_f64(boxed(crate::object::js_object_alloc(0, 1)));
+    let before = bits(&[&callback, &err]);
+
+    let event = literal_string_value(b"error");
+    let _ = emit_stream_event(source.get_nanbox_f64(), event, &[err.get_nanbox_f64()]);
+
+    assert_eq!(
+        COLLECTIONS.with(Cell::get),
+        1,
+        "the destroy hook must collect"
+    );
+    assert_all_moved(&before, &bits(&[&callback, &err]));
+    let seen = RECORDED_CALLS.with(|seen| seen.borrow().clone());
+    assert_eq!(seen.len(), 1, "the live callback must run once: {seen:?}");
+    assert_eq!(seen[0].1, err.get_nanbox_f64().to_bits());
+}
+
+// ── listeners that collect inside a method of the stream ────────────────
+
+/// Runs `call` on a readable that holds `"abc"`, where a listener of `event`
+/// collects, and asserts that the call answers with the live stream.
+fn returns_live_stream(event: &'static [u8], setup: fn(f64), call: fn(f64) -> f64) {
+    let _gc = moving_gc();
+    let scope = RuntimeHandleScope::new();
+    let (stream, _) = buffered_readable(&scope, &[b"abc"], None);
+    listen(
+        stream.get_nanbox_f64(),
+        event,
+        closure_value(crate::fn_info!(collecting_listener, 1; with_declared(1))),
+    );
+    setup(stream.get_nanbox_f64());
+    let before = bits(&[&stream]);
+
+    let returned = call(stream.get_nanbox_f64());
+
+    assert_eq!(COLLECTIONS.with(Cell::get), 1, "the listener must collect");
+    assert_all_moved(&before, &bits(&[&stream]));
+    assert_eq!(returned.to_bits(), stream.get_nanbox_u64());
+}
+
+#[test]
+fn pause_returns_the_live_stream_after_a_collecting_listener() {
+    returns_live_stream(b"pause", |_| {}, pause_readable_stream);
+}
+
+#[test]
+fn unpipe_returns_the_live_stream_after_a_collecting_listener() {
+    returns_live_stream(
+        b"pause",
+        |stream| {
+            let scope = RuntimeHandleScope::new();
+            let stream = scope.root_nanbox_f64(stream);
+            let dest = js_node_stream_writable_new(undefined());
+            add_pipe_destination(stream.get_nanbox_f64(), dest);
+        },
+        |stream| js_node_stream_method_unpipe(raw_ptr_from_value(stream) as i64, undefined()),
+    );
+}
+
+#[test]
+fn unshift_rereads_stream_after_a_collecting_data_listener() {
+    let _gc = moving_gc();
+    let scope = RuntimeHandleScope::new();
+    let stream = scope.root_nanbox_f64(js_node_stream_readable_new(undefined()));
+    listen(
+        stream.get_nanbox_f64(),
+        b"data",
+        closure_value(crate::fn_info!(collecting_listener, 1; with_declared(1))),
+    );
+    // Not the default mark, which a stale stream would answer with.
+    set_hidden_value(stream.get_nanbox_f64(), hidden_hwm_key(), 2.0);
+    let before = bits(&[&stream]);
+
+    let chunk = buffer_value_from_bytes(b"abc");
+    let room = unshift_chunk(stream.get_nanbox_f64(), chunk, UTF8_TAG);
+
+    assert_eq!(COLLECTIONS.with(Cell::get), 1, "the listener must collect");
+    assert_all_moved(&before, &bits(&[&stream]));
+    assert_eq!(room.to_bits(), TAG_FALSE, "3 bytes are past the mark of 2");
+}
+
+#[test]
+fn collected_chunks_are_those_of_the_live_stream() {
+    let _gc = moving_gc();
+    let scope = RuntimeHandleScope::new();
+    let stream = readable_with_collecting_read(&scope);
+    let before = bits(&[&stream]);
+
+    let bytes = js_node_stream_collect_bytes(stream.get_nanbox_f64());
+
+    assert_eq!(COLLECTIONS.with(Cell::get), 1, "_read must collect");
+    assert_all_moved(&before, &bits(&[&stream]));
+    assert_eq!(bytes, b"abc");
+}
+
+/// A full destination pauses the source, whose 'pause' listener collects.
+/// Its 'drain' must find the live source and set it going.
+#[test]
+fn drain_resumes_the_live_source_after_a_collecting_pause_listener() {
+    let _gc = moving_gc();
+    let scope = RuntimeHandleScope::new();
+    let (source, _) = buffered_readable(&scope, &[b"abc"], None);
+    let dest = scope.root_nanbox_f64(js_node_stream_writable_new(undefined()));
+    add_pipe_destination(source.get_nanbox_f64(), dest.get_nanbox_f64());
+    listen(
+        source.get_nanbox_f64(),
+        b"pause",
+        closure_value(crate::fn_info!(collecting_listener, 1; with_declared(1))),
+    );
+    let before = bits(&[&source, &dest]);
+
+    pause_until_drained(&source, &dest);
+
+    assert_eq!(COLLECTIONS.with(Cell::get), 1, "the listener must collect");
+    assert_all_moved(&before, &bits(&[&source, &dest]));
+    assert!(readable_is_paused(source.get_nanbox_f64()));
+    let event = literal_string_value(b"drain");
+    let _ = emit_stream_event(dest.get_nanbox_f64(), event, &[]);
+    assert!(readable_is_flowing(source.get_nanbox_f64()));
+}
+
+/// The source waits for every full destination, and an unpiped one no longer
+/// holds it up.
+#[test]
+fn source_waits_for_every_full_destination() {
+    let _gc = moving_gc();
+    let scope = RuntimeHandleScope::new();
+    let (source, _) = buffered_readable(&scope, &[b"abc"], None);
+    let dests: Vec<_> = (0..3)
+        .map(|_| scope.root_nanbox_f64(js_node_stream_writable_new(undefined())))
+        .collect();
+    for dest in &dests {
+        add_pipe_destination(source.get_nanbox_f64(), dest.get_nanbox_f64());
+    }
+    for dest in &dests[..2] {
+        pause_until_drained(&source, dest);
+        // A second refusal adds no second listener.
+        pause_until_drained(&source, dest);
+        let event = literal_string_value(b"drain");
+        let count = stream_listener_count_for_event(dest.get_nanbox_f64(), event);
+        assert_eq!(count, 1);
+    }
+
+    let event = literal_string_value(b"drain");
+    let _ = emit_stream_event(dests[0].get_nanbox_f64(), event, &[]);
+    assert!(
+        readable_is_paused(source.get_nanbox_f64()),
+        "one is still full"
+    );
+    unpipe_destination(source.get_nanbox_f64(), dests[1].get_nanbox_f64());
+    assert!(readable_is_flowing(source.get_nanbox_f64()));
+
+    // Refused by a destination that was unpiped during the write.
+    pause_until_drained(&source, &dests[1]);
+    assert!(readable_is_flowing(source.get_nanbox_f64()));
 }

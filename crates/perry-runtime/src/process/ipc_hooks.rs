@@ -20,20 +20,16 @@ pub(crate) fn process_ipc_property(property: &str) -> Option<f64> {
             "send" | "disconnect" => {
                 return Some(crate::object::bound_native_callable_export_value(
                     "process", property,
-                ))
+                ));
             }
             _ => {}
         }
     }
-    PROCESS_IPC_PROPERTY
-        .get()
-        .map_or_else(|| None, |run| run(property))
+    PROCESS_IPC_PROPERTY.get().and_then(|run| run(property))
 }
 static PROCESS_IPC_NOTE_LISTENER: Hook<fn(&str) -> ()> = Hook::empty();
-pub(crate) fn process_ipc_note_listener(event: &str) -> () {
-    PROCESS_IPC_NOTE_LISTENER
-        .get()
-        .map_or_else(|| (), |run| run(event))
+pub(crate) fn process_ipc_note_listener(event: &str) {
+    PROCESS_IPC_NOTE_LISTENER.get().map_or((), |run| run(event))
 }
 static JS_PROCESS_IPC_DRAIN: Hook<extern "C" fn() -> i32> = Hook::empty();
 #[unsafe(no_mangle)]
@@ -59,7 +55,8 @@ pub extern "C" fn js_process_ipc_has_active() -> i32 {
         |run| run(),
     )
 }
-static PROCESS_IPC_SEND_CALL: Hook<fn(f64, f64, f64, f64) -> f64> = Hook::empty();
+type ProcessIpcSendCallFn = fn(f64, f64, f64, f64) -> f64;
+static PROCESS_IPC_SEND_CALL: Hook<ProcessIpcSendCallFn> = Hook::empty();
 pub(crate) fn process_ipc_send_call(message: f64, a2: f64, a3: f64, a4: f64) -> f64 {
     crate::process::worker_restrictions::ensure_worker_operation_allowed("send");
     PROCESS_IPC_SEND_CALL.get().map_or_else(
@@ -76,9 +73,7 @@ pub(crate) fn process_ipc_disconnect_call() -> f64 {
 }
 static PROCESS_IPC_SEND_RAW_JSON: Hook<fn(&str) -> bool> = Hook::empty();
 pub(crate) fn process_ipc_send_raw_json(json: &str) -> bool {
-    PROCESS_IPC_SEND_RAW_JSON
-        .get()
-        .map_or_else(|| false, |run| run(json))
+    PROCESS_IPC_SEND_RAW_JSON.get().is_some_and(|run| run(json))
 }
 pub(super) fn install() {
     #[cfg(unix)]

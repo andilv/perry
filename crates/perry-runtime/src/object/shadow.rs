@@ -38,11 +38,11 @@
 //! adds one is therefore always a dynamic write, wherever in the runtime the
 //! write lands.
 
+use super::ObjectHeader;
 use super::layout_desc::{
-    carry_shadow, layout_id_of_word, word_is_shadowed, StaticAtom, LAYOUT_SHADOW_BIT,
+    LAYOUT_SHADOW_BIT, StaticAtom, carry_shadow, layout_id_of_word, word_is_shadowed,
 };
 use super::shapes::{is_layout_word, is_site_matchable_layout_word};
-use super::ObjectHeader;
 use crate::codegen_abi::LayoutWord;
 use crate::object::shapes::shape_record_of_receiver;
 
@@ -97,7 +97,7 @@ pub(crate) fn is_shadow_name(bytes: &[u8], prototype: bool) -> bool {
 #[inline(always)]
 fn mask_admits(names: Names, bytes: &[u8], prototype: bool) -> bool {
     let row = bytes.len() & 63;
-    let prefix = u64::from(bytes.first().copied().unwrap_or(0)) * 33
+    let prefix = (u64::from(bytes.first().copied().unwrap_or(0)) * 33)
         ^ u64::from(bytes.get(1).copied().unwrap_or(0));
     let bit = 1u64 << (prefix & 63);
     names.masks[usize::from(prototype)][row] & bit != 0

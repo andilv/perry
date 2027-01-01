@@ -73,8 +73,7 @@ pub(super) unsafe fn allocate(
     name: &crate::gc::RuntimeHandle<'_>,
     length: u64,
 ) -> *mut ClosureHeader {
-    let bound = js_closure_alloc(resolved.info, super::bound::BOUND_FUNCTION_CAPTURES + 1)
-        as *mut ClosureHeader;
+    let bound = js_closure_alloc(resolved.info, super::bound::BOUND_FUNCTION_CAPTURES + 1);
     // The allocation may move all three roots. Read them only afterwards.
     let target = target.get_nanbox_f64().to_bits();
     let operand = operand.get_nanbox_f64().to_bits();
@@ -173,6 +172,9 @@ pub(crate) unsafe fn try_native_apply(target: f64, this: f64, list: f64) -> Opti
     {
         return None;
     }
+    // As on the call ladder this entry passes by: the body may create a native
+    // handle. Before the list is read, so nothing separates that from the entry.
+    crate::gc::value_call_point(operand, JsThis::from_f64(this), || [list]);
     let mut packed = [0.0; 4];
     let n = packed_apply_values(list, &mut packed)?;
     Some(call_resolved_body(
@@ -194,6 +196,7 @@ unsafe fn call_resolved_body(
     args: &[f64],
 ) -> f64 {
     cteval_callee!("bound_call_resolved_body", info);
+    crate::stack_guard::check_native_stack();
     if info.flags & crate::codegen_abi::FN_REST_NATIVE_ARGS != 0 {
         return crate::closure::registry::call_native_args_body(closure, info.code, this, args);
     }

@@ -25,15 +25,12 @@ use crate::analysis::{
     collect_local_refs_stmt,
 };
 use crate::ir::{Expr, Param, Stmt};
-use crate::lower_patterns::{
-    generate_param_destructuring_stmts, get_param_default, get_pat_name, get_pat_type,
-    is_destructuring_pattern, is_rest_param,
-};
+use crate::lower_patterns::{get_pat_name, get_pat_type, is_rest_param, lower_param_bindings};
 use crate::lower_types::hoisted_text_codec::{
     infer_hoisted_text_codec_var_type, require_literal_specifier,
 };
 
-use super::{lower_expr, LoweringContext};
+use super::{ClassExprCaptures, LoweringContext};
 
 /// Independent original AST metadata. Never inferred from retained text.
 pub(crate) fn capture_native_function_source(
@@ -157,13 +154,10 @@ fn collect_direct_eval_var_names_from_expr(expr: &ast::Expr, out: &mut Vec<Strin
                 if matches!(callee_expr, ast::Expr::Ident(id) if id.sym.as_ref() == "eval")
                     && call.args.len() == 1
                     && call.args[0].spread.is_none()
+                    && let Some(body) = crate::eval_classifier::const_string_of(&call.args[0].expr)
+                    && let Some(name) = super::const_fold_fn::direct_eval_var_decl_name(&body)
                 {
-                    if let Some(body) = crate::eval_classifier::const_string_of(&call.args[0].expr)
-                    {
-                        if let Some(name) = super::const_fold_fn::direct_eval_var_decl_name(&body) {
-                            out.push(name);
-                        }
-                    }
+                    out.push(name);
                 }
                 collect_direct_eval_var_names_from_expr(callee, out);
             }
@@ -228,6 +222,9 @@ fn collect_direct_eval_var_names_from_expr(expr: &ast::Expr, out: &mut Vec<Strin
 pub(super) fn lower_arrow(ctx: &mut LoweringContext, arrow: &ast::ArrowExpr) -> Result<Expr> {
     // Lower arrow function to a closure
     let func_id = ctx.fresh_func();
+    // NamedEvaluation (8.4.5) names this function only, nothing in its body.
+    let inferred_name = ctx.assignment_inferred_name.take();
+    let result_name = ctx.arrow_result_name.take();
     // #4101: retain source text for `fn.toString()`.
     capture_native_function_source(
         ctx,
@@ -237,6 +234,7 @@ pub(super) fn lower_arrow(ctx: &mut LoweringContext, arrow: &ast::ArrowExpr) -> 
     );
     capture_function_source(ctx, func_id, &arrow.span, arrow.is_async, false);
     let scope_mark = ctx.enter_scope();
+    let field_brand = crate::lower_decl::outer_private_names::begin_field_arrow(ctx, arrow);
     // #6604: truncate mark for capturing class expressions recorded while
     // lowering THIS arrow — placed at scope entry so default-param
     // expressions are covered too; see the truncate below the body match.
@@ -269,7 +267,6 @@ pub(super) fn lower_arrow(ctx: &mut LoweringContext, arrow: &ast::ArrowExpr) -> 
 
     // Lower parameters and collect destructuring info
     let mut params = Vec::new();
-    let mut destructuring_params: Vec<(LocalId, ast::Pat)> = Vec::new();
     for param in &arrow.params {
         let param_name = get_pat_name(param)?;
         let is_rest = is_rest_param(param);
@@ -284,21 +281,9 @@ pub(super) fn lower_arrow(ctx: &mut LoweringContext, arrow: &ast::ArrowExpr) -> 
             default: None,
             decorators: Vec::new(),
             is_rest,
+            optional: false,
             arguments_object: None,
         });
-        // Track destructuring patterns to generate extraction statements. A
-        // `([x, y] = [1, 2]) =>` param is a `Pat::Assign` wrapping the array/
-        // object pattern; unwrap it so the destructuring binding is still
-        // emitted (the `= [1,2]` default is handled separately via
-        // `get_param_default`). Mirrors `lower_fn_decl`.
-        let inner_pat = if let ast::Pat::Assign(assign) = param {
-            assign.left.as_ref()
-        } else {
-            param
-        };
-        if is_destructuring_pattern(inner_pat) {
-            destructuring_params.push((param_id, param.clone()));
-        }
     }
 
     let mut eval_var_names = Vec::new();
@@ -328,10 +313,6 @@ pub(super) fn lower_arrow(ctx: &mut LoweringContext, arrow: &ast::ArrowExpr) -> 
                 init: Some(Expr::Undefined),
             });
         }
-    }
-
-    for (idx, param) in arrow.params.iter().enumerate() {
-        params[idx].default = get_param_default(ctx, param)?;
     }
 
     // Register arrow function parameters with known native types as native instances
@@ -392,20 +373,15 @@ pub(super) fn lower_arrow(ctx: &mut LoweringContext, arrow: &ast::ArrowExpr) -> 
         | Type::Generic {
             base: type_name, ..
         } = &param.ty
+            && let Some(widget) = ctx.resolve_perry_ui_widget_type(type_name)
         {
-            if let Some(widget) = ctx.resolve_perry_ui_widget_type(type_name) {
-                ctx.register_native_instance(param.name.clone(), "perry/ui".to_string(), widget);
-            }
+            ctx.register_native_instance(param.name.clone(), "perry/ui".to_string(), widget);
         }
     }
 
     // Generate Let statements for destructuring patterns BEFORE lowering body
     // This ensures the destructured variable names are defined when the body references them
-    let mut destructuring_stmts = Vec::new();
-    for (param_id, pat) in &destructuring_params {
-        let stmts = generate_param_destructuring_stmts(ctx, pat, *param_id)?;
-        destructuring_stmts.extend(stmts);
-    }
+    let destructured = lower_param_bindings(ctx, &mut params, arrow.params.iter())?;
 
     let outer_strict = ctx.current_strict;
     let is_strict = outer_strict || arrow_body_has_use_strict(&arrow.body);
@@ -426,7 +402,8 @@ pub(super) fn lower_arrow(ctx: &mut LoweringContext, arrow: &ast::ArrowExpr) -> 
             crate::lower_decl::lower_fn_body_block_stmt(ctx, block.span, &block.stmts)?
         }
         ast::ArrowFunctionBody::Expr(expr) => {
-            let return_expr = lower_expr(ctx, expr)?;
+            let return_expr =
+                super::expr_assign::lower_rhs_with_assignment_name(ctx, expr, result_name)?;
             vec![Stmt::Return(Some(return_expr), expr.span().lo.0)]
         }
     };
@@ -439,13 +416,6 @@ pub(super) fn lower_arrow(ctx: &mut LoweringContext, arrow: &ast::ArrowExpr) -> 
         .split_off(body_class_expr_captures_mark);
     ctx.current_strict = outer_strict;
 
-    // Prepend destructuring statements to body
-    if !destructuring_stmts.is_empty() {
-        let mut new_body = destructuring_stmts;
-        new_body.append(&mut body);
-        body = new_body;
-    }
-
     // Refs #486: prepend default-parameter `if (p === undefined) p = <default>`
     // checks. Without this, arrow functions with `(fn = console.log) =>
     // fn(out)` (the canonical hono `logger()` middleware shape) lower to
@@ -454,17 +424,17 @@ pub(super) fn lower_arrow(ctx: &mut LoweringContext, arrow: &ast::ArrowExpr) -> 
     // TAG_UNDEFINED, and the body never sees the default. Mirror the
     // identical desugar on `lower_fn_decl` / constructor / class method
     // bodies (lower_decl.rs:406 / :2156 / :2465).
-    let default_stmts = crate::lower_decl::build_default_param_stmts(&params, &mut body);
-    if !default_stmts.is_empty() {
-        let mut new_body = default_stmts;
-        new_body.append(&mut body);
-        body = new_body;
-    }
+    crate::lower_decl::prepend_param_prologue(&params, destructured, &mut body);
     if !param_eval_var_stmts.is_empty() {
         param_eval_var_stmts.append(&mut body);
         body = param_eval_var_stmts;
     }
     apply_class_expr_capture_refreshes(&mut body, class_expr_entries);
+    crate::lower_decl::outer_private_names::release(ctx, field_brand);
+    if !arrow.is_async {
+        crate::lower_decl::outer_private_names::run_in_outer_evaluation(ctx, &mut body, arrow.span);
+    }
+    crate::lower_decl::outer_private_names::keep(&mut body, field_brand);
 
     ctx.exit_strict_mode();
     ctx.exit_scope(scope_mark);
@@ -491,10 +461,8 @@ pub(super) fn lower_arrow(ctx: &mut LoweringContext, arrow: &ast::ArrowExpr) -> 
         None
     };
 
-    if let Some(name) = ctx.assignment_inferred_name.as_ref() {
-        if !name.is_empty() {
-            ctx.closure_display_names.insert(func_id, name.clone());
-        }
+    if let Some(name) = inferred_name.filter(|name| !name.is_empty()) {
+        ctx.closure_display_names.insert(func_id, name);
     }
 
     Ok(Expr::Closure {
@@ -645,6 +613,8 @@ fn lower_fn_expr_anon(ctx: &mut LoweringContext, fn_expr: &ast::FnExpr) -> Resul
     // without `this` capture — function expressions have their own
     // `this` binding determined by how they're called).
     let func_id = ctx.fresh_func();
+    // NamedEvaluation (8.4.5) names this function only, nothing in its body.
+    let inferred_name = ctx.assignment_inferred_name.take();
     let strict = fn_expr
         .function
         .body
@@ -700,8 +670,7 @@ fn lower_fn_expr_anon(ctx: &mut LoweringContext, fn_expr: &ast::FnExpr) -> Resul
     // remaining params are the real runtime ones. (`fn_decl` already has its
     // own param-lowering site that needs the same fix — handled below.)
     let mut params = Vec::new();
-    let mut default_param_pats: Vec<ast::Pat> = Vec::new();
-    let mut destructuring_params: Vec<(LocalId, ast::Pat)> = Vec::new();
+    let mut param_pats = Vec::new();
     for param in &fn_expr.function.params {
         let param_name = get_pat_name(&param.pat)?;
         if param_name == "this" {
@@ -725,24 +694,10 @@ fn lower_fn_expr_anon(ctx: &mut LoweringContext, fn_expr: &ast::FnExpr) -> Resul
             default: None,
             decorators: Vec::new(),
             is_rest,
+            optional: false,
             arguments_object: None,
         });
-        default_param_pats.push(param.pat.clone());
-        // Track destructuring patterns to generate extraction statements. A
-        // `function*([x, y] = [1, 2]) {}` param is a `Pat::Assign` wrapping the
-        // array/object pattern; unwrap it so the destructuring binding is still
-        // emitted (the `= [1,2]` default is applied via `get_param_default`).
-        // Mirrors `lower_fn_decl`. Without this, an async-generator EXPRESSION
-        // with a destructured-default param dropped the binding and `x`/`y`
-        // lowered to `js_throw_reference_error_unresolved_get`.
-        let inner_pat = if let ast::Pat::Assign(assign) = &param.pat {
-            assign.left.as_ref()
-        } else {
-            &param.pat
-        };
-        if is_destructuring_pattern(inner_pat) {
-            destructuring_params.push((param_id, param.pat.clone()));
-        }
+        param_pats.push(&param.pat);
     }
     // #677: synthesize `arguments` for non-arrow function expressions when the
     // body or a parameter default references it. Function expressions get
@@ -786,10 +741,6 @@ fn lower_fn_expr_anon(ctx: &mut LoweringContext, fn_expr: &ast::FnExpr) -> Resul
             fn_expr.function.span.lo.0,
         );
     }
-    for (param, pat) in params.iter_mut().zip(default_param_pats.iter()) {
-        param.default = get_param_default(ctx, pat)?;
-    }
-
     let outer_strict = ctx.current_strict;
     // `strict` already combines the surrounding strict context with this
     // function body's own directive prologue. In particular, a function
@@ -813,20 +764,11 @@ fn lower_fn_expr_anon(ctx: &mut LoweringContext, fn_expr: &ast::FnExpr) -> Resul
         .function
         .body
         .as_ref()
-        .map(|b| {
-            crate::lower_decl::forward_referenced_nested_generators(&b.stmts)
-                .into_iter()
-                .collect()
-        })
+        .map(|b| crate::lower_decl::forward_referenced_nested_generators(&b.stmts))
         .unwrap_or_default();
 
     // Generate Let statements for destructuring patterns BEFORE lowering body
-    let mut destructuring_stmts = Vec::new();
-    for (param_id, pat) in &destructuring_params {
-        let stmts = generate_param_destructuring_stmts(ctx, pat, *param_id)?;
-        destructuring_stmts.extend(stmts);
-    }
-    let destructuring_prologue_len = destructuring_stmts.len();
+    let destructured = lower_param_bindings(ctx, &mut params, param_pats)?;
 
     crate::lower::unrebound_params::note(
         ctx,
@@ -881,118 +823,125 @@ fn lower_fn_expr_anon(ctx: &mut LoweringContext, fn_expr: &ast::FnExpr) -> Resul
         // shared synthetic class id on the instance and dispatch finds
         // the prototype methods. Same shallow-walk policy as the
         // codegen-side `referenced_from_fn` pre-scan.
+        nested_var_prologue = crate::lower_decl::separate_vars_from_parameters(
+            ctx,
+            &block.stmts,
+            outer_locals_len,
+            fn_expr.function.span.lo.0,
+        );
+        hoisted_id_set.extend(nested_var_prologue.iter().filter_map(|stmt| match stmt {
+            Stmt::Let { id, .. } => Some(*id),
+            _ => None,
+        }));
         let mut builtin_aliases_in_var_decl = std::collections::HashSet::new();
         for stmt in &block.stmts {
-            if let ast::Stmt::Decl(ast::Decl::Var(var_decl)) = stmt {
-                if var_decl.kind == ast::VarDeclKind::Var {
-                    for decl in &var_decl.decls {
-                        // #10363: an ambient declarator binds nothing.
-                        if super::ambient::declarator_binds_nothing(var_decl, decl) {
-                            continue;
-                        }
-                        // Collect every binding name introduced by this
-                        // declarator. Plain `var x` is a single `Pat::Ident`;
-                        // a destructuring `var { t: dSq } = re()` (the esbuild
-                        // semver shape `var {safeRe:QSq,t:dSq}=bV6()`) binds
-                        // `dSq` via a `Pat::Object` — which the old
-                        // `Pat::Ident`-only arm skipped, so the destructured
-                        // binding was never pre-registered/hoisted. A class
-                        // method or sibling function created BEFORE the
-                        // destructuring decl then snapshot-captured the
-                        // not-yet-defined slot and read `undefined`
-                        // (`Cannot read properties of undefined`). Walk the
-                        // whole pattern so destructured `var` bindings get the
-                        // same forward-capture box as plain-ident ones.
-                        let mut names = Vec::new();
-                        crate::lower_decl::collect_var_binding_names_from_pat(
-                            &decl.name, &mut names,
-                        );
-                        for name in names {
-                            let ty = if let ast::Pat::Ident(ident) = &decl.name {
-                                if decl.init.as_deref().and_then(require_literal_specifier)
-                                    == Some("util")
-                                    || decl.init.as_deref().and_then(require_literal_specifier)
-                                        == Some("node:util")
-                                {
-                                    builtin_aliases_in_var_decl.insert(name.clone());
-                                }
-                                infer_hoisted_text_codec_var_type(decl, ident, |name| {
-                                    builtin_aliases_in_var_decl.contains(name)
-                                        || matches!(
-                                            ctx.lookup_builtin_module_alias(name),
-                                            Some("util" | "node:util")
-                                        )
-                                        || matches!(
-                                            ctx.lookup_native_module(name),
-                                            Some(("util" | "node:util", None))
-                                        )
-                                })
-                            } else {
-                                Type::Any
-                            };
-                            let existing =
-                                ctx.locals.lookup_index_in_scope(&name, outer_locals_len);
-                            if let Some(pos) = existing {
-                                // A var redeclaration shares the parameter binding.
-                                // The declaration lowerer reuses hoisted ids.
-                                ctx.var_hoisted_ids.insert(ctx.locals[pos].1);
-                            } else {
-                                let id = ctx.define_local(name.clone(), ty.clone());
-                                // Mark as hoisted so closures created
-                                // before the var's init expression see
-                                // it through a box (mutable capture),
-                                // not a stale-value snapshot. JS spec:
-                                // `var` declarations are hoisted to the
-                                // top of the enclosing function and
-                                // start as `undefined` until the init
-                                // runs.
-                                ctx.var_hoisted_ids.insert(id);
-                                // Also include the var-hoisted id in
-                                // `hoisted_id_set` so the
-                                // `compute_prealloc_for_hoisted_closures`
-                                // pass (which currently only considers
-                                // FnDecl hoists) emits a
-                                // `Stmt::PreallocateBoxes` at body entry
-                                // when at least one nested closure
-                                // captures this id. Without it, the box
-                                // is lazily created at the late
-                                // `var <name> = …` Let statement —
-                                // by which point any inner closure
-                                // created before the Let has already
-                                // snapshot-captured the slot's zero
-                                // value (issue #569's classic
-                                // sibling-capture symptom, extended to
-                                // forward-var captures).
-                                hoisted_id_set.insert(id);
-                                // Emit an undefined-initialised entry slot,
-                                // exactly like the nested-`var` pre-pass
-                                // below (and `predefine_var_bindings_in_
-                                // function_body` on the fn-decl/arrow path).
-                                // The `hoisted_id_set` box above only covers
-                                // the forward-CAPTURE case (a closure created
-                                // before the decl reads the box). A `var`
-                                // merely READ/WRITTEN before its own textual
-                                // declaration but NOT captured by any closure
-                                // gets no prealloc box, so without this Let
-                                // its slot first materialises at the late
-                                // `var <name> = …` and every earlier read/
-                                // write folds to `undefined`. React's
-                                // cloneElement/createElement do exactly this:
-                                //   for (propName in o) …;  var propName = …;
-                                // one hoisted `propName` used by the for-in
-                                // loop, then redeclared as a number — so the
-                                // loop body's `hasOwnProperty.call(o, propName)`
-                                // saw `undefined` and dropped every prop.
-                                nested_var_prologue.push(Stmt::Let {
-                                    lexical: false,
-                                    byte_offset: fn_expr.function.span.lo.0,
-                                    id,
-                                    name,
-                                    ty,
-                                    mutable: true,
-                                    init: Some(Expr::Undefined),
-                                });
+            if let ast::Stmt::Decl(ast::Decl::Var(var_decl)) = stmt
+                && var_decl.kind == ast::VarDeclKind::Var
+            {
+                for decl in &var_decl.decls {
+                    // #10363: an ambient declarator binds nothing.
+                    if super::ambient::declarator_binds_nothing(var_decl, decl) {
+                        continue;
+                    }
+                    // Collect every binding name introduced by this
+                    // declarator. Plain `var x` is a single `Pat::Ident`;
+                    // a destructuring `var { t: dSq } = re()` (the esbuild
+                    // semver shape `var {safeRe:QSq,t:dSq}=bV6()`) binds
+                    // `dSq` via a `Pat::Object` — which the old
+                    // `Pat::Ident`-only arm skipped, so the destructured
+                    // binding was never pre-registered/hoisted. A class
+                    // method or sibling function created BEFORE the
+                    // destructuring decl then snapshot-captured the
+                    // not-yet-defined slot and read `undefined`
+                    // (`Cannot read properties of undefined`). Walk the
+                    // whole pattern so destructured `var` bindings get the
+                    // same forward-capture box as plain-ident ones.
+                    let mut names = Vec::new();
+                    crate::lower_decl::collect_var_binding_names_from_pat(&decl.name, &mut names);
+                    for name in names {
+                        let ty = if let ast::Pat::Ident(ident) = &decl.name {
+                            if decl.init.as_deref().and_then(require_literal_specifier)
+                                == Some("util")
+                                || decl.init.as_deref().and_then(require_literal_specifier)
+                                    == Some("node:util")
+                            {
+                                builtin_aliases_in_var_decl.insert(name.clone());
                             }
+                            infer_hoisted_text_codec_var_type(decl, ident, |name| {
+                                builtin_aliases_in_var_decl.contains(name)
+                                    || matches!(
+                                        ctx.lookup_builtin_module_alias(name),
+                                        Some("util" | "node:util")
+                                    )
+                                    || matches!(
+                                        ctx.lookup_native_module(name),
+                                        Some(("util" | "node:util", None))
+                                    )
+                            })
+                        } else {
+                            Type::Any
+                        };
+                        let existing = ctx.locals.lookup_index_in_scope(&name, outer_locals_len);
+                        if let Some(pos) = existing {
+                            // A var redeclaration shares the parameter binding.
+                            // The declaration lowerer reuses hoisted ids.
+                            ctx.var_hoisted_ids.insert(ctx.locals[pos].1);
+                        } else {
+                            let id = ctx.define_local(name.clone(), ty.clone());
+                            // Mark as hoisted so closures created
+                            // before the var's init expression see
+                            // it through a box (mutable capture),
+                            // not a stale-value snapshot. JS spec:
+                            // `var` declarations are hoisted to the
+                            // top of the enclosing function and
+                            // start as `undefined` until the init
+                            // runs.
+                            ctx.var_hoisted_ids.insert(id);
+                            // Also include the var-hoisted id in
+                            // `hoisted_id_set` so the
+                            // `compute_prealloc_for_hoisted_closures`
+                            // pass (which currently only considers
+                            // FnDecl hoists) emits a
+                            // `Stmt::PreallocateBoxes` at body entry
+                            // when at least one nested closure
+                            // captures this id. Without it, the box
+                            // is lazily created at the late
+                            // `var <name> = …` Let statement —
+                            // by which point any inner closure
+                            // created before the Let has already
+                            // snapshot-captured the slot's zero
+                            // value (issue #569's classic
+                            // sibling-capture symptom, extended to
+                            // forward-var captures).
+                            hoisted_id_set.insert(id);
+                            // Emit an undefined-initialised entry slot,
+                            // exactly like the nested-`var` pre-pass
+                            // below (and `predefine_var_bindings_in_
+                            // function_body` on the fn-decl/arrow path).
+                            // The `hoisted_id_set` box above only covers
+                            // the forward-CAPTURE case (a closure created
+                            // before the decl reads the box). A `var`
+                            // merely READ/WRITTEN before its own textual
+                            // declaration but NOT captured by any closure
+                            // gets no prealloc box, so without this Let
+                            // its slot first materialises at the late
+                            // `var <name> = …` and every earlier read/
+                            // write folds to `undefined`. React's
+                            // cloneElement/createElement do exactly this:
+                            //   for (propName in o) …;  var propName = …;
+                            // one hoisted `propName` used by the for-in
+                            // loop, then redeclared as a number — so the
+                            // loop body's `hasOwnProperty.call(o, propName)`
+                            // saw `undefined` and dropped every prop.
+                            nested_var_prologue.push(Stmt::Let {
+                                lexical: false,
+                                byte_offset: fn_expr.function.span.lo.0,
+                                id,
+                                name,
+                                ty,
+                                mutable: true,
+                                init: Some(Expr::Undefined),
+                            });
                         }
                     }
                 }
@@ -1056,35 +1005,35 @@ fn lower_fn_expr_anon(ctx: &mut LoweringContext, fn_expr: &ast::FnExpr) -> Resul
             .iter()
             .any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Fn(_))));
         if body_has_fn_decl {
+            let early = crate::lower_decl::early_reached_decls(&block.stmts);
+            ctx.early_reached_decls.extend(early);
             for stmt in &block.stmts {
-                if let ast::Stmt::Decl(ast::Decl::Var(var_decl)) = stmt {
-                    if matches!(
+                if let ast::Stmt::Decl(ast::Decl::Var(var_decl)) = stmt
+                    && matches!(
                         var_decl.kind,
                         ast::VarDeclKind::Let | ast::VarDeclKind::Const
-                    ) {
-                        for decl in &var_decl.decls {
-                            if super::ambient::declarator_binds_nothing(var_decl, decl) {
-                                continue;
-                            }
-                            if let ast::Pat::Ident(ident) = &decl.name {
-                                let name = ident.id.sym.to_string();
-                                let already_in_scope = ctx
-                                    .locals
-                                    .lookup_index_in_scope(&name, outer_locals_len)
-                                    .is_some();
-                                if !already_in_scope {
-                                    let id = ctx.define_local(name, Type::Any);
-                                    // Boxed-capture semantics: a closure
-                                    // created before the init must see the
-                                    // post-init value through the box, not a
-                                    // snapshot of the empty slot.
-                                    ctx.var_hoisted_ids.insert(id);
-                                    hoisted_id_set.insert(id);
-                                    // Lexical let/const forward-decl: TDZ-eligible.
-                                    // A read before the declaration runs throws.
-                                    ctx.tdz_forward_ids.insert(id);
-                                    ctx.lexical_forward_decls.insert(ident.id.span.lo.0, id);
-                                }
+                    )
+                {
+                    for decl in &var_decl.decls {
+                        if super::ambient::declarator_binds_nothing(var_decl, decl) {
+                            continue;
+                        }
+                        if let ast::Pat::Ident(ident) = &decl.name {
+                            let name = ident.id.sym.to_string();
+                            let already_in_scope = ctx
+                                .locals
+                                .lookup_index_in_scope(&name, outer_locals_len)
+                                .is_some();
+                            if !already_in_scope {
+                                let id = ctx.define_local(name, Type::Any);
+                                // Boxed-capture semantics: a closure
+                                // created before the init must see the
+                                // post-init value through the box, not a
+                                // snapshot of the empty slot.
+                                let span_lo = ident.id.span.lo.0;
+                                ctx.mark_forward_lexical(id, var_decl.kind, span_lo);
+                                hoisted_id_set.insert(id);
+                                ctx.lexical_forward_decls.insert(span_lo, id);
                             }
                         }
                     }
@@ -1249,7 +1198,7 @@ fn lower_fn_expr_anon(ctx: &mut LoweringContext, fn_expr: &ast::FnExpr) -> Resul
                 // shape `(function(e){…class s{…}…})(t)` declares superstruct's
                 // `Struct` = `class s`, which collided with other `class s` in
                 // the bundle and was dedup-skipped). See `class_renames`.
-                ctx.maybe_rename_colliding_class(class_decl.ident.sym.as_str(), block.span.lo.0);
+                ctx.maybe_rename_colliding_class(&class_decl.ident);
                 let cname = class_decl.ident.sym.to_string();
                 ctx.forward_class_decl_depth
                     .entry(cname.clone())
@@ -1260,7 +1209,7 @@ fn lower_fn_expr_anon(ctx: &mut LoweringContext, fn_expr: &ast::FnExpr) -> Resul
         }
     }
     // Plain function expressions lower their statement list directly rather
-    // than through lower_block_stmt, so establish the same type scope here.
+    // than through lower_block_stmt_scoped, so establish the same type scope here.
     let interfaces = crate::lower_decl::enter_interface_scope(
         ctx,
         fn_expr.function.body.iter().flat_map(|block| &block.stmts),
@@ -1387,26 +1336,26 @@ fn lower_fn_expr_anon(ctx: &mut LoweringContext, fn_expr: &ast::FnExpr) -> Resul
                 // lowering; captures + `new` are registered under the resolved
                 // name, so use it here too (the raw AST name would miss).
                 let cname = ctx.resolve_class_name(class_decl.ident.sym.as_str());
-                if let Some(captured) = ctx.lookup_class_captures(&cname).map(<[LocalId]>::to_vec) {
-                    if !captured.is_empty() {
-                        let captures: Vec<Expr> =
-                            captured.iter().map(|id| Expr::LocalGet(*id)).collect();
-                        let cap_args: Vec<(LocalId, LocalId)> =
-                            captured.iter().map(|id| (*id, *id)).collect();
-                        crate::lower_decl::append_new_args_in_declaring_body(
-                            ctx, &mut body, &cname, &cap_args,
-                        );
-                        let re_reg = crate::lower_decl::guard_shared_first_capture_snapshot(
-                            ctx,
-                            &cname,
-                            Stmt::Expr(Expr::RegisterClassCaptures {
-                                class_name: cname.clone(),
-                                captures,
-                            }),
-                        );
-                        re_reg_capsets.push((re_reg.clone(), captured.iter().copied().collect()));
-                        re_regs.push(re_reg);
-                    }
+                if let Some(captured) = ctx.lookup_class_captures(&cname).map(<[LocalId]>::to_vec)
+                    && !captured.is_empty()
+                {
+                    let captures: Vec<Expr> =
+                        captured.iter().map(|id| Expr::LocalGet(*id)).collect();
+                    let cap_args: Vec<(LocalId, LocalId)> =
+                        captured.iter().map(|id| (*id, *id)).collect();
+                    crate::lower_decl::append_new_args_in_declaring_body(
+                        ctx, &mut body, &cname, &cap_args,
+                    );
+                    let re_reg = crate::lower_decl::guard_shared_first_capture_snapshot(
+                        ctx,
+                        &cname,
+                        Stmt::Expr(Expr::RegisterClassCaptures {
+                            class_name: cname.clone(),
+                            captures,
+                        }),
+                    );
+                    re_reg_capsets.push((re_reg.clone(), captured.iter().copied().collect()));
+                    re_regs.push(re_reg);
                 }
             }
         }
@@ -1422,20 +1371,9 @@ fn lower_fn_expr_anon(ctx: &mut LoweringContext, fn_expr: &ast::FnExpr) -> Resul
             .body_class_expr_captures
             .split_off(body_class_expr_captures_mark);
         if !re_regs.is_empty() {
-            // Audit P0-B twin of the block-body path: refresh after every
-            // same-body assignment to a captured local so mid-body constructs
-            // read the live value through the authoritative snapshot.
-            insert_class_capture_refresh_after_assignments(&mut body, &re_reg_capsets);
-            // Refresh the snapshot before EVERY reachable `return` in the body
-            // (not only a trailing one): an EARLY `return <class>` after the
-            // captured locals are assigned would otherwise return a class with
-            // the stale declaration-time snapshot. The walk descends statement
-            // children (if/loops/try/switch/labeled) but NOT into nested
-            // closures — their `return`s belong to a different function.
-            insert_class_capture_refresh_before_returns(&mut body, &re_regs);
-            // Fallthrough (implicit return at body end). When the body already
-            // ends in a `return`, the walk above handled it; otherwise append so
-            // a no-early-return fallthrough path also records the final values.
+            insert_class_declaration_refreshes(&mut body, &re_reg_capsets);
+            // The implicit return at the body's end. A trailing `return` has
+            // its refresh already.
             if !matches!(body.last(), Some(Stmt::Return(_, _))) {
                 body.extend(re_regs.iter().cloned());
             }
@@ -1450,29 +1388,14 @@ fn lower_fn_expr_anon(ctx: &mut LoweringContext, fn_expr: &ast::FnExpr) -> Resul
     ctx.class_renames = saved_class_renames;
     ctx.nested_generator_forward_referenced = saved_nested_gen_fwd;
 
-    // Prepend destructuring statements to body
-    if !destructuring_stmts.is_empty() {
-        let mut new_body = destructuring_stmts;
-        new_body.append(&mut body);
-        body = new_body;
-    }
-
     // Refs #486: same default-param desugar as lower_arrow above.
-    let default_stmts = crate::lower_decl::build_default_param_stmts(&params, &mut body);
+    let prologue_len = crate::lower_decl::prepend_param_prologue(&params, destructured, &mut body);
     // Record the param-prologue length for generator function expressions
     // (`async function*([x] = d){}`) so the generator transform runs param
     // binding synchronously at call time (spec FunctionDeclarationInstantiation
     // order). See `Module.gen_param_prologue_len`.
-    if fn_expr.function.is_generator {
-        let prologue_len = default_stmts.len() + destructuring_prologue_len;
-        if prologue_len > 0 {
-            ctx.gen_param_prologue_len.insert(func_id, prologue_len);
-        }
-    }
-    if !default_stmts.is_empty() {
-        let mut new_body = default_stmts;
-        new_body.append(&mut body);
-        body = new_body;
+    if fn_expr.function.is_generator && prologue_len > 0 {
+        ctx.gen_param_prologue_len.insert(func_id, prologue_len);
     }
     apply_class_expr_capture_refreshes(&mut body, class_expr_entries);
 
@@ -1494,10 +1417,8 @@ fn lower_fn_expr_anon(ctx: &mut LoweringContext, fn_expr: &ast::FnExpr) -> Resul
         if !own_name.is_empty() {
             ctx.closure_display_names.insert(func_id, own_name);
         }
-    } else if let Some(name) = ctx.assignment_inferred_name.as_ref() {
-        if !name.is_empty() {
-            ctx.closure_display_names.insert(func_id, name.clone());
-        }
+    } else if let Some(name) = inferred_name.filter(|name| !name.is_empty()) {
+        ctx.closure_display_names.insert(func_id, name);
     }
 
     Ok(Expr::Closure {
@@ -1518,6 +1439,70 @@ fn lower_fn_expr_anon(ctx: &mut LoweringContext, fn_expr: &ast::FnExpr) -> Resul
         is_generator: fn_expr.function.is_generator,
         is_strict,
     })
+}
+
+/// Refresh the captures of the classes declared in `body` after each statement
+/// that assigns a captured local and before each `return`, so that a class
+/// constructed there reads the live values. `regs` holds each class's refresh
+/// and the locals it captures.
+///
+/// A refresh stands after the statement that evaluates its class: before it the
+/// class is in its dead zone and has no captures to refresh. The refreshes
+/// descend into nested statements, not into closures, whose `return`s and
+/// assignments run at another time.
+pub(crate) fn insert_class_declaration_refreshes(
+    body: &mut Vec<Stmt>,
+    regs: &[(Stmt, std::collections::HashSet<LocalId>)],
+) {
+    let class_of = |refresh: &Stmt| {
+        let mut name = None;
+        if let Stmt::Expr(e) = refresh {
+            for_each_evaluated_class(e, &mut |class| name = Some(class.to_string()));
+        }
+        name
+    };
+    let mut waiting: std::collections::HashMap<String, usize> = regs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (refresh, _))| Some((class_of(refresh)?, index)))
+        .collect();
+    let mut evaluated_at: Vec<Vec<usize>> = Vec::with_capacity(body.len());
+    for stmt in body.iter() {
+        let mut here = Vec::new();
+        if let Stmt::Expr(e) | Stmt::Let { init: Some(e), .. } = stmt {
+            for_each_evaluated_class(e, &mut |class| here.extend(waiting.remove(class)));
+        }
+        evaluated_at.push(here);
+    }
+    // A class whose evaluation is not a statement of the body itself.
+    let mut elsewhere: Vec<usize> = waiting.into_values().collect();
+    elsewhere.sort_unstable();
+    let mut live: Vec<(Stmt, std::collections::HashSet<LocalId>)> =
+        elsewhere.into_iter().map(|i| regs[i].clone()).collect();
+    let mut out = Vec::with_capacity(body.len());
+    for (stmt, here) in std::mem::take(body).into_iter().zip(evaluated_at) {
+        live.extend(here.into_iter().map(|i| regs[i].clone()));
+        let may_return = !matches!(stmt, Stmt::Let { .. } | Stmt::Expr(_));
+        let mut one = vec![stmt];
+        insert_class_capture_refresh_after_assignments(&mut one, &live);
+        if may_return {
+            let refreshes: Vec<Stmt> = live.iter().map(|(refresh, _)| refresh.clone()).collect();
+            insert_class_capture_refresh_before_returns(&mut one, &refreshes);
+        }
+        out.append(&mut one);
+    }
+    *body = out;
+}
+
+/// Call `f` with each class `expr` evaluates or snapshots, closures excluded.
+fn for_each_evaluated_class(expr: &Expr, f: &mut dyn FnMut(&str)) {
+    match expr {
+        Expr::RegisterClassCaptures { class_name, .. } => f(class_name),
+        Expr::ClassExprFresh { template, .. } => f(template),
+        Expr::Closure { .. } => return,
+        _ => {}
+    }
+    crate::walker::walk_expr_children(expr, &mut |child| for_each_evaluated_class(child, f));
 }
 
 /// Insert a copy of `re_regs` (class-capture refresh statements) immediately
@@ -1671,7 +1656,7 @@ fn compute_closure_captures(
 /// mutate an object retained by an earlier factory call.
 pub(crate) fn apply_class_expr_capture_refreshes(
     body: &mut Vec<Stmt>,
-    entries: Vec<(LocalId, Vec<LocalId>, String, Option<String>, u32)>,
+    entries: Vec<ClassExprCaptures>,
 ) {
     if entries.is_empty() {
         return;
@@ -1681,7 +1666,14 @@ pub(crate) fn apply_class_expr_capture_refreshes(
     let mut refreshes = Vec::new();
     let mut refresh_capsets = Vec::new();
     let mut seen_owners = std::collections::HashSet::new();
-    for (owner, ids, template, env_class, byte_offset) in entries {
+    for entry in entries {
+        let ClassExprCaptures {
+            owner,
+            captured: ids,
+            template,
+            env_class,
+            byte_offset,
+        } = entry;
         if seen_owners.insert(owner) {
             owner_lets.push(Stmt::Let {
                 lexical: false,
@@ -1924,10 +1916,9 @@ pub(crate) fn insert_class_capture_refresh_after_assignments(
         if let Stmt::Let {
             id, init: Some(v), ..
         } = &stmts[i]
+            && !matches!(v, Expr::Undefined)
         {
-            if !matches!(v, Expr::Undefined) {
-                assigned.push(*id);
-            }
+            assigned.push(*id);
         }
         if !assigned.is_empty() {
             let mut inserts: Vec<Stmt> = Vec::new();

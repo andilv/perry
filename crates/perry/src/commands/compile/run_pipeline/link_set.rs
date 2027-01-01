@@ -13,7 +13,7 @@ pub(super) struct LinkSet {
 
 pub(super) fn resolve(
     args: &CompileArgs,
-    compiled_features: &Vec<String>,
+    compiled_features: &[String],
     ctx: &CompilationContext,
     format: OutputFormat,
     native_link_set_skipped: bool,
@@ -23,20 +23,20 @@ pub(super) fn resolve(
     // Link the prebuilt runtime/stdlib/wrapper archives; the installer
     // generated after codegen installs exactly the optional features this
     // program needs, and the linker drops the rest. `--no-auto-optimize` and
-    // the legacy `--minimal-stdlib` are accepted no-ops: nothing is rebuilt.
+    // `--minimal-stdlib` change nothing here: they only turn off the tiny program.
     let _ = args.no_auto_optimize;
     let mut optimized_libs: Option<OptimizedLibs> = if native_link_set_skipped {
         None
     } else {
         Some(build_optimized_libs(
-            &ctx,
+            ctx,
             target.as_deref(),
-            &compiled_features,
+            compiled_features,
             format,
             verbose,
         ))
     };
-    let component_host_lib = super::super::component_host::library(&ctx, target.as_deref())?;
+    let component_host_lib = super::super::component_host::library(ctx, target.as_deref())?;
     if let (Some(libs), Some(component)) = (&mut optimized_libs, &component_host_lib) {
         // Reuse the optional-archive path: symbol scanning, deduplication,
         // link grouping and cache fingerprints must all see this archive.
@@ -48,10 +48,10 @@ pub(super) fn resolve(
     // is in each module's object-cache key. `--no-link` resolves the same set.
     let gc_effects = {
         use super::super::gc_effects_sidecar::{
-            compilation_gc_effects, stdlib_on_link_line, EffectsLinkSet,
+            EffectsLinkSet, compilation_gc_effects, stdlib_on_link_line,
         };
         let link_set = if native_link_set_skipped {
-            EffectsLinkSet::Undescribed("no native link set (WASI)")
+            EffectsLinkSet::Wasi
         } else if ctx.needs_geisterhand {
             // Geisterhand builds its runtime with cargo after codegen.
             EffectsLinkSet::Undescribed("Geisterhand builds its runtime after codegen")

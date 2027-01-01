@@ -205,3 +205,90 @@ fn a_finally_capability_gets_what_the_species_then_returns() {
         pf.dump_text()
     );
 }
+
+/// A combinator called on another constructor `C` runs `C.resolve` with
+/// `this` = `C` for each item (27.2.4.1.2 step 8.h) and calls `then` on what
+/// it returns. node: prints `1` for each.
+#[test]
+fn a_combinator_runs_the_constructors_own_resolve() {
+    for name in ["all", "allSettled", "race", "any"] {
+        for (list, resolve, then) in [
+            ("[s]", "g(v)", ""),
+            ("new Set([s])", "g(v)", ""),
+            ("[1]", "0", "g(this)"),
+        ] {
+            let v = sv(&format!(
+                r#"
+                class C {{
+                    static k = s;
+                    constructor(ex: any) {{ ex(() => {{}}, () => {{}}); }}
+                    static resolve(v: any) {{
+                        console.log({resolve});
+                        return {{ sv: 1, then(f: any) {{ console.log({then}); }} }};
+                    }}
+                }}
+                (Promise as any).{name}.call(C, {list});
+            "#
+            ));
+            assert!(!matches!(v, Verdict::Dead), "{name} {list}: {v:?}");
+        }
+    }
+}
+
+/// The function that `all` and `allSettled` hand to that `then` stores what it
+/// gets, a thenable included (27.2.4.1.3). node: prints `1` for each.
+#[test]
+fn an_element_function_stores_a_thenable_as_it_is() {
+    for (name, value) in [("all", "r[0]"), ("allSettled", "r[0].value")] {
+        for list in ["[0]", "new Set([0])"] {
+            let v = sv(&format!(
+                r#"
+                const odd = {{ sv: 1, then() {{}} }};
+                class C {{
+                    constructor(ex: any) {{ ex((r: any) => {{ console.log(g({value})); }}, () => {{}}); }}
+                    static resolve(v: any) {{ return {{ then(f: any) {{ f(odd); }} }}; }}
+                }}
+                (Promise as any).{name}.call(C, {list});
+            "#
+            ));
+            assert!(!matches!(v, Verdict::Dead), "{name} {list}: {v:?}");
+        }
+    }
+}
+
+/// `Promise.resolve` returns a native promise as it is, so `all` calls the
+/// `then` that promise has of its own. node: prints `1` for each.
+#[test]
+fn a_native_promises_own_then_stores_a_thenable() {
+    for (name, value) in [("all", "r[0]"), ("allSettled", "r[0].value")] {
+        for list in ["[p]", "new Set([p])"] {
+            let v = sv(&format!(
+                r#"
+                const odd = {{ sv: 1, then() {{}} }};
+                const p: any = Promise.resolve(0);
+                p.then = (f: any) => {{ f(odd); }};
+                Promise.{name}({list}).then((r: any) => {{ console.log(g({value})); }});
+            "#
+            ));
+            assert!(!matches!(v, Verdict::Dead), "{name} {list}: {v:?}");
+        }
+    }
+}
+
+/// A combinator reads `C.resolve` once, for an empty list as well (27.2.4.1
+/// step 5). node: prints `1` for each.
+#[test]
+fn an_empty_list_reads_the_constructors_resolve() {
+    for name in ["all", "allSettled", "race", "any"] {
+        let v = sv(&format!(
+            r#"
+            class C {{
+                constructor(ex: any) {{ ex(() => {{}}, () => {{}}); }}
+                static get resolve() {{ console.log(g(s)); return (v: any) => v; }}
+            }}
+            (Promise as any).{name}.call(C, []);
+        "#
+        ));
+        assert!(!matches!(v, Verdict::Dead), "{name}: {v:?}");
+    }
+}

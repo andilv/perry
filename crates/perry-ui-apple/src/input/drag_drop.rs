@@ -22,7 +22,7 @@
 use crate::callbacks::action::when_gone;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
-use objc2::{class, define_class, msg_send, AnyThread};
+use objc2::{AnyThread, class, define_class, msg_send};
 use objc2_foundation::{NSArray, NSString};
 use perry_ui::callback::Callback;
 use perry_ui::drag_drop::{self, Dropped, Offer};
@@ -235,8 +235,8 @@ unsafe fn drag_items_impl(interaction: *mut AnyObject) -> Retained<NSArray> {
 // --- shared singletons + view helpers ----------------------------------------
 
 thread_local! {
-    static DROP_DELEGATE: RefCell<Option<Retained<PerryDropDelegate>>> = RefCell::new(None);
-    static DRAG_DELEGATE: RefCell<Option<Retained<PerryDragDelegate>>> = RefCell::new(None);
+    static DROP_DELEGATE: RefCell<Option<Retained<PerryDropDelegate>>> = const { RefCell::new(None) };
+    static DRAG_DELEGATE: RefCell<Option<Retained<PerryDragDelegate>>> = const { RefCell::new(None) };
 }
 
 fn view_ptr(handle: i64) -> Option<*mut AnyObject> {

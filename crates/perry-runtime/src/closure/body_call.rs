@@ -24,7 +24,7 @@
 //! Every call site states the receiver and the JS arguments it passes and
 //! nothing else, so the compiler finds every caller when the body ABI
 //! changes. A `mem::transmute` to a body type anywhere else is refused by
-//! `scripts/check_js_body_call_funnel.py`, and so is a native body definition
+//! `scripts/check/check_js_body_call_funnel.py`, and so is a native body definition
 //! that does not declare the receiver.
 //!
 //! Over-application is safe and relied on: every supported calling
@@ -150,9 +150,10 @@ macro_rules! fn_info {
 /// `code` must be a JS body whose declared JS parameter count is at most the
 /// number of tokens (over-application is safe, see the module docs).
 macro_rules! js_body_fn {
-    ($code:expr_2021; $($x:tt),* $(,)?) => {
+    ($code:expr_2021; $($x:tt),* $(,)?) => {{
+        $crate::object::field_get_set::debug_assert_accessor_receiver_disarmed();
         ::std::mem::transmute::<*const u8, $crate::closure::body_call::js_body_fn_ty!($($x),*)>($code)
-    };
+    }};
 }
 
 /// [`js_body_fn!`] as an `extern "C-unwind"` callable, for an entry that is
@@ -164,7 +165,8 @@ macro_rules! js_body_fn {
 #[cfg(not(panic = "abort"))]
 macro_rules! js_body_fn_unwind {
     (@f64 $x:tt) => { f64 };
-    ($code:expr_2021; $($x:tt),* $(,)?) => {
+    ($code:expr_2021; $($x:tt),* $(,)?) => {{
+        $crate::object::field_get_set::debug_assert_accessor_receiver_disarmed();
         ::std::mem::transmute::<
             *const u8,
             unsafe extern "C-unwind" fn(
@@ -173,7 +175,7 @@ macro_rules! js_body_fn_unwind {
                 $(, $crate::closure::body_call::js_body_fn_unwind!(@f64 $x))*
             ) -> f64,
         >($code)
-    };
+    }};
 }
 
 /// Call a JS body: `js_body_call!(code, callee, this, a0, a1, ...)`, where
@@ -195,6 +197,7 @@ macro_rules! js_body_call {
 macro_rules! js_body_call_unwind {
     (@f64 $x:tt) => { f64 };
     ($code:expr_2021, $callee:expr_2021, $this:expr_2021 $(, $a:expr_2021)* $(,)?) => {{
+        $crate::object::field_get_set::debug_assert_accessor_receiver_disarmed();
         #[cfg(panic = "abort")]
         let f = $crate::closure::body_call::js_body_fn!($code; $($a),*);
         #[cfg(not(panic = "abort"))]
@@ -218,12 +221,13 @@ macro_rules! js_body_call_unwind {
 /// `code` must be a method body declaring at most the passed argument count.
 macro_rules! js_method_body_fn {
     (@f64 $x:tt) => { f64 };
-    ($code:expr_2021; $($x:tt),* $(,)?) => {
+    ($code:expr_2021; $($x:tt),* $(,)?) => {{
+        $crate::object::field_get_set::debug_assert_accessor_receiver_disarmed();
         ::std::mem::transmute::<
             *const u8,
             extern "C" fn(f64 $(, $crate::closure::body_call::js_method_body_fn!(@f64 $x))*) -> f64,
         >($code)
-    };
+    }};
 }
 
 /// Call a METHOD body: `js_method_body_call!(code, this, a0, ...)`.
@@ -244,12 +248,13 @@ macro_rules! js_method_body_call {
 /// `code` must be a bare body declaring at most the passed argument count.
 macro_rules! js_bare_body_fn {
     (@f64 $x:tt) => { f64 };
-    ($code:expr_2021; $($x:tt),* $(,)?) => {
+    ($code:expr_2021; $($x:tt),* $(,)?) => {{
+        $crate::object::field_get_set::debug_assert_accessor_receiver_disarmed();
         ::std::mem::transmute::<
             *const u8,
             extern "C" fn($($crate::closure::body_call::js_bare_body_fn!(@f64 $x)),*) -> f64,
         >($code)
-    };
+    }};
 }
 
 /// [`js_bare_body_fn!`] through an unwind-capable pointer type in builds that
@@ -262,6 +267,7 @@ macro_rules! js_bare_body_fn {
 macro_rules! js_bare_body_fn_unwind {
     (@f64 $x:tt) => { f64 };
     ($code:expr_2021; $($x:tt),* $(,)?) => {{
+        $crate::object::field_get_set::debug_assert_accessor_receiver_disarmed();
         #[cfg(panic = "abort")]
         let f = $crate::closure::body_call::js_bare_body_fn!($code; $($x),*);
         #[cfg(not(panic = "abort"))]
@@ -331,6 +337,7 @@ unsafe fn call_entry_raw(
     args: *const std::cell::UnsafeCell<f64>,
     count: usize,
 ) -> f64 {
+    crate::object::field_get_set::debug_assert_accessor_receiver_disarmed();
     #[cfg(panic = "abort")]
     let body = std::mem::transmute::<
         *const u8,
@@ -349,9 +356,40 @@ unsafe fn call_entry_raw(
     body(callee, this, args, count)
 }
 
-/// Stage a borrowed runtime argument slice in caller-owned mutable cells.
-/// The ordinary closure-call register width fits on the stack; wider calls
-/// use storage sized to the same argument count. Both enter the same ABI.
+/// Call `entry` with `count` arguments that `fill` writes, every one of them,
+/// in mutable cells of this frame. The ordinary closure-call register width
+/// fits on the stack; wider calls use storage sized to the argument count.
+#[inline(always)]
+pub(crate) unsafe fn call_entry_filled(
+    callee: *const crate::closure::ClosureHeader,
+    entry: *const u8,
+    this: JsThis,
+    count: usize,
+    fill: impl FnOnce(&mut [std::mem::MaybeUninit<std::cell::UnsafeCell<f64>>]),
+) -> f64 {
+    use std::mem::MaybeUninit;
+    const WIDTH: usize = crate::codegen_abi::JS_CLOSURE_CALL_MAX_ARGS;
+    if count <= WIDTH {
+        let mut cells = [const { MaybeUninit::uninit() }; WIDTH];
+        fill(&mut cells[..count]);
+        // Only the initialized prefix is borrowed, and UnsafeCell permits
+        // the collector to rewrite it for this activation.
+        let cells = std::slice::from_raw_parts(cells.as_ptr().cast(), count);
+        call_entry_cells(callee, entry, this, cells)
+    } else {
+        let mut cells = Vec::new();
+        cells.resize_with(count, || MaybeUninit::new(std::cell::UnsafeCell::new(0.0)));
+        // No scan reads this storage, and it may be the only place that names
+        // the values, while `fill` runs and until the body has read them.
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let _held = scope.hold_buffer(cells.as_ptr().cast(), count);
+        fill(&mut cells);
+        let cells = std::slice::from_raw_parts(cells.as_ptr().cast(), count);
+        call_entry_cells(callee, entry, this, cells)
+    }
+}
+
+/// [`call_entry_filled`] with a borrowed runtime argument slice.
 #[inline]
 pub(crate) unsafe fn call_entry_slice(
     callee: *const crate::closure::ClosureHeader,
@@ -359,26 +397,14 @@ pub(crate) unsafe fn call_entry_slice(
     this: JsThis,
     args: &[f64],
 ) -> f64 {
-    use std::cell::UnsafeCell;
-    use std::mem::MaybeUninit;
-    const WIDTH: usize = crate::codegen_abi::JS_CLOSURE_CALL_MAX_ARGS;
-    if args.len() <= WIDTH {
-        let mut cells: [MaybeUninit<UnsafeCell<f64>>; WIDTH] =
-            [const { MaybeUninit::uninit() }; WIDTH];
+    call_entry_filled(callee, entry, this, args.len(), |cells| {
         for (cell, value) in cells.iter_mut().zip(args) {
-            cell.write(UnsafeCell::new(*value));
+            cell.write(std::cell::UnsafeCell::new(*value));
         }
-        // Only the initialized prefix is borrowed, and UnsafeCell permits
-        // the collector to rewrite it for this activation.
-        let cells = std::slice::from_raw_parts(cells.as_ptr().cast(), args.len());
-        call_entry_cells(callee, entry, this, cells)
-    } else {
-        let cells: Vec<_> = args.iter().copied().map(UnsafeCell::new).collect();
-        call_entry_cells(callee, entry, this, &cells)
-    }
+    })
 }
 
-/// A native closure body with no observable action. Shared by builtin families.
+#[cfg(test)]
 pub(crate) extern "C" fn native_noop0(
     _closure: *const crate::closure::ClosureHeader,
     _this: crate::closure::JsThis,

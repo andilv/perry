@@ -202,10 +202,10 @@ pub(crate) fn module_probe() -> Option<(u64, String)> {
 
 pub(crate) fn set_symbol(symbol: &str) {
     SESSION.with(|s| {
-        if let Some(s) = s.borrow_mut().as_mut() {
-            if s.symbol != symbol {
-                s.symbol = symbol.to_owned();
-            }
+        if let Some(s) = s.borrow_mut().as_mut()
+            && s.symbol != symbol
+        {
+            s.symbol = symbol.to_owned();
         }
     });
 }
@@ -406,7 +406,6 @@ pub(crate) fn enter_expr(ctx: &crate::expr::FnCtx<'_>, expr: &Expr) -> Option<Ex
 
 /// An emitter with an explicit synthetic operation or birth admission knows
 /// its deciding predicate even when no HIR expression owns this helper.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn emission(
     function: &str,
     key: &str,
@@ -470,10 +469,10 @@ pub(crate) fn refuse(reason: &str) {
         } else {
             reason.to_owned()
         };
-        if let Some(c) = session.contexts.last_mut() {
-            if !c.refusals.contains(&reason) {
-                c.refusals.push(reason);
-            }
+        if let Some(c) = session.contexts.last_mut()
+            && !c.refusals.contains(&reason)
+        {
+            c.refusals.push(reason);
         }
     });
 }
@@ -495,9 +494,9 @@ pub(crate) fn callee_cause(ctx: &crate::expr::FnCtx<'_>, callee: &Expr) -> Calle
             } else {
                 "plain"
             };
-            let proof = if ctx.guard_free_closure_bindings.contains(id) {
+            let proof = if ctx.is_guard_free_closure(*id) {
                 "single-binding guard-free"
-            } else if ctx.local_closure_func_ids.contains_key(id) {
+            } else if ctx.known_closure(*id).is_some() {
                 "closure entry known, identity-guarded"
             } else if ctx.local_func_ref_ids.contains_key(id) {
                 "function alias"
@@ -826,8 +825,10 @@ mod tests {
         }
         let records = SESSION.with(|s| s.borrow_mut().take().unwrap().records);
         assert_eq!(records.len(), 3);
-        assert!(records
-            .iter()
-            .all(|r| r.operation == "has" && r.key == "computed" && r.approximate));
+        assert!(
+            records
+                .iter()
+                .all(|r| r.operation == "has" && r.key == "computed" && r.approximate)
+        );
     }
 }

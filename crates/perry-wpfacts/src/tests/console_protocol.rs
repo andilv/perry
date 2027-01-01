@@ -2,7 +2,7 @@
 //! formatter calls (`Protocol::Inspect`: the `[util.inspect.custom]` hook,
 //! ToPrimitive for `%s`/`%d`/`%i`/`%f`, `toJSON` for `%j`) and shows every
 //! value it reaches in turn. It calls no other key: an array or instance it
-//! prints does not escape (tests/parity/node-suite/console/test_console_protocol_ops.ts runs the
+//! prints does not escape (tests/parity/node-suite/console/console-protocol-ops.ts runs the
 //! same operations against the runtime).
 
 use super::*;
@@ -80,6 +80,26 @@ fn a_class_inspect_hook_runs() {
         "#,
     );
     assert!(!proven(&pf, "size"), "{}", pf.dump_text());
+}
+
+/// The hook's third argument is `util.inspect`, a function: what the hook
+/// gives it is out of the program's hands, and so is what the second
+/// argument, the options object, is asked to call.
+#[test]
+fn a_hook_can_call_its_inspect_and_options_arguments() {
+    for hook in ["i(this)", "o.stylize(this)"] {
+        let pf = facts_of(&format!(
+            r#"
+            class Leak extends Svc {{
+                [inspect.custom](d: any, o: any, i: any) {{ {hook}; return "L"; }}
+            }}
+            const s = new Leak();
+            console.log(s);
+            console.log(g(s));
+            "#
+        ));
+        assert!(!proven(&pf, "size"), "{hook}: {}", pf.dump_text());
+    }
 }
 
 /// An object's symbol-keyed hook runs too, also on a value nested in what

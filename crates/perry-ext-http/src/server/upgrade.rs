@@ -12,16 +12,24 @@
 //!
 //! Attached WebSocket servers are native observers registered by perry-ext-ws.
 
+use crate::server::http_server::HttpServer;
 use crate::server::request::handle_to_pointer_f64;
-use crate::server::server::HttpServer;
-use crate::server::types::{js_promise_run_microtasks, POINTER_TAG, PTR_MASK};
+use crate::server::types::{PTR_MASK, js_promise_run_microtasks_await_loop};
 
 fn upgrade_head_arg(head_data: &[u8]) -> f64 {
     let head = perry_ffi::alloc_buffer(head_data);
     f64::from_bits(perry_ffi::JsValue::from_object_ptr(head as usize as *mut u8).bits())
 }
 
-/// Fire the `'upgrade'` event listeners with `(im, wsId, head)`.
+/// The event of a request that takes its connection over.
+pub(crate) fn event_of(method: &str) -> &'static str {
+    match method {
+        "CONNECT" => "connect",
+        _ => "upgrade",
+    }
+}
+
+/// Fire the `'upgrade'` or `'connect'` event listeners with `(im, wsId, head)`.
 /// Called from the main-thread event loop after the upgrade pending
 /// has been dispatched. Returns whether a listener received ownership.
 pub(crate) fn fire_upgrade_listeners(
@@ -30,21 +38,24 @@ pub(crate) fn fire_upgrade_listeners(
     socket: f64,
     head_data: Vec<u8>,
 ) -> bool {
-    if super::server::object::state(server_handle).is_some() {
+    super::request_payload::complete(im_handle);
+    let name = perry_ffi::get_handle::<crate::server::request::IncomingMessage>(im_handle)
+        .map_or("upgrade", |request| event_of(&request.method));
+    if super::http_server::object::state(server_handle).is_some() {
         let scope = perry_ffi::TransientRootScope::enter();
         let server = scope.root_nanbox(handle_to_pointer_f64(server_handle));
         let req = scope.root_nanbox(handle_to_pointer_f64(im_handle));
         let socket = scope.root_nanbox(socket);
         let head = scope.root_nanbox(upgrade_head_arg(&head_data));
-        let event = perry_ffi::alloc_string("upgrade");
+        let event = perry_ffi::alloc_string(name);
         let event = f64::from_bits(perry_ffi::JsValue::from_string_ptr(event.as_raw()).bits());
-        return super::server::object::emit(
+        return super::http_server::object::emit(
             server.get(),
             &[event, req.get(), socket.get(), head.get()],
         );
     }
-    let listeners = crate::server::server::with_base_server_mut(server_handle, |server| {
-        crate::server::server::take_server_event_listeners(server, "upgrade")
+    let listeners = crate::server::http_server::with_base_server_mut(server_handle, |server| {
+        crate::server::http_server::take_server_event_listeners(server, name)
     })
     .unwrap_or_default();
     if listeners.is_empty() {
@@ -54,6 +65,7 @@ pub(crate) fn fire_upgrade_listeners(
     let listeners = scope.root_addrs(&listeners);
 
     let req_f64 = handle_to_pointer_f64(im_handle);
+    let server = scope.root_nanbox(super::http2_server::object::value(server_handle));
     let socket = scope.root_nanbox(socket);
     // Node always supplies a Buffer, including for a zero-length head. Public
     // `ws` reads `head.length` before deciding whether to call `unshift`, and
@@ -68,27 +80,43 @@ pub(crate) fn fire_upgrade_listeners(
         delivered = true;
         perry_ext_net::native_transport::call(
             f64::from_bits(perry_ffi::JsValue::from_object_ptr(cb.get() as *mut u8).bits()),
-            perry_ffi::JsThis::from_f64(handle_to_pointer_f64(server_handle)),
+            perry_ffi::JsThis::from_f64(server.get()),
             &[req_f64, socket.get(), head_arg.get()],
         );
         unsafe {
-            js_promise_run_microtasks();
+            js_promise_run_microtasks_await_loop();
         }
     }
     delivered
 }
 
-// The `& 0` is deliberate: the value is the canonical null-pointer NaN-box
-// (POINTER_TAG with an all-zero payload), spelled out so both constants stay
-// referenced by this linker anchor.
-#[allow(clippy::erasing_op)]
-fn _force_link() -> u64 {
-    POINTER_TAG | (PTR_MASK & 0)
+/// Read owned address metadata without allocating JS objects or introducing a
+/// reverse dependency from ws to HTTP.
+pub(crate) fn attached_address(handle: i64) -> Option<(String, u16)> {
+    perry_ffi::get_handle::<HttpServer>(handle)
+        .and_then(|s| s.listening.then(|| (s.bound_host.clone(), s.bound_port)))
+}
+
+/// Copy the upgrade request while keeping the ws → HTTP dependency one-way.
+pub(crate) fn upgrade_request(value: f64) -> Option<turnloop_http::http1::Head> {
+    let value = perry_ffi::JsValue::from_bits(value.to_bits());
+    if !value.is_handle() {
+        return None;
+    }
+    let handle = (value.bits() & PTR_MASK) as i64;
+    let request = perry_ffi::get_handle::<crate::server::request::IncomingMessage>(handle)?;
+    Some(perry_ext_ws::turnloop_link::request_head(
+        &request.method,
+        &request.url,
+        u8::from(request.http_version != "1.0"),
+        &request.raw_headers,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{upgrade_head_arg, POINTER_TAG, PTR_MASK};
+    use super::{PTR_MASK, upgrade_head_arg};
+    use crate::POINTER_TAG;
 
     fn head_bytes(data: &[u8]) -> Vec<u8> {
         let arg = upgrade_head_arg(data);
@@ -136,27 +164,4 @@ mod tests {
     fn upgrade_head_preserves_binary_bytes() {
         assert_eq!(head_bytes(&[0xff, 0x00, 0x80]), &[0xff, 0x00, 0x80]);
     }
-}
-
-/// Read owned address metadata without allocating JS objects or introducing a
-/// reverse dependency from ws to HTTP.
-pub(crate) fn attached_address(handle: i64) -> Option<(String, u16)> {
-    perry_ffi::get_handle::<HttpServer>(handle)
-        .and_then(|s| s.listening.then(|| (s.bound_host.clone(), s.bound_port)))
-}
-
-/// Copy the upgrade request while keeping the ws → HTTP dependency one-way.
-pub(crate) fn upgrade_request(value: f64) -> Option<turnloop_http::http1::Head> {
-    let value = perry_ffi::JsValue::from_bits(value.to_bits());
-    if !value.is_handle() {
-        return None;
-    }
-    let handle = (value.bits() & PTR_MASK) as i64;
-    let request = perry_ffi::get_handle::<crate::server::request::IncomingMessage>(handle)?;
-    Some(perry_ext_ws::turnloop_link::request_head(
-        &request.method,
-        &request.url,
-        u8::from(request.http_version != "1.0"),
-        &request.raw_headers,
-    ))
 }

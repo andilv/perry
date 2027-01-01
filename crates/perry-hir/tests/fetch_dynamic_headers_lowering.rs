@@ -1,7 +1,7 @@
 //! The complete init must reach runtime dictionary conversion, including the
 //! dynamic HeadersInit cases from #4932 and shorthand headers from #11024.
 use perry_diagnostics::SourceCache;
-use perry_hir::{lower_module, Expr, Stmt};
+use perry_hir::{Expr, Stmt, lower_module};
 use perry_parser::parse_typescript_with_cache;
 
 fn fetch_args(src: &str) -> (perry_hir::Module, Vec<Expr>) {
@@ -10,10 +10,10 @@ fn fetch_args(src: &str) -> (perry_hir::Module, Vec<Expr>) {
     let module = lower_module(&parsed.module, "test", "fetch.ts").unwrap();
     let mut found = None;
     fn walk(expr: &Expr, found: &mut Option<Vec<Expr>>) {
-        if let Expr::Call { callee, args, .. } = expr {
-            if callee.is_global_fetch_callee() {
-                *found = Some(args.clone());
-            }
+        if let Expr::Call { callee, args, .. } = expr
+            && callee.is_global_fetch_callee()
+        {
+            *found = Some(args.clone());
         }
         perry_hir::walker::walk_expr_children(expr, &mut |child| walk(child, found));
     }

@@ -1,6 +1,6 @@
 //! KEYREAD (`PERRY_WPF_KEYREAD=1`): the decoded string sets of the three.js track-name chain.
-use crate::model::*;
 use crate::r#gen::Gen;
+use crate::model::*;
 
 /// Off-by-default read-out (`PERRY_WPF_KEYREAD=1`): at the end of the
 /// solve, the decoded string set of every node of the functions along the
@@ -18,7 +18,7 @@ pub(crate) fn keyread(g: &Gen) {
     for (i, f) in m.funcs.iter().enumerate() {
         let module = g.modules.get(f.module as usize);
         let file = module.map_or("", |(p, _)| *p);
-        let hit = keyread_fn(&NAMES, &f.name, file)
+        let hit = keyread_fn(NAMES, &f.name, file)
             || NAMES.contains(&f.name.as_str())
             || f.name.contains("KeyframeTrack")
             || f.name.contains("PropertyBinding")

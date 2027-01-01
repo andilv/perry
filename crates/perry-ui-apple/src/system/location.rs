@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, NSObject};
-use objc2::{define_class, msg_send, AnyThread, DefinedClass, Encode, Encoding};
+use objc2::{AnyThread, DefinedClass, Encode, Encoding, define_class, msg_send};
 use objc2_foundation::NSString;
 use perry_ui::callback::Callback;
 use perry_ui::js;
@@ -14,8 +14,10 @@ use perry_ui::js;
 /// Latitude, longitude, accuracy in meters and time in milliseconds.
 type Position = [f64; 4];
 
+type OnPosition = Box<dyn FnOnce(Result<Position, &str>)>;
+
 enum Request {
-    Position(Box<dyn FnOnce(Result<Position, &str>)>),
+    Position(OnPosition),
     Updates(Callback),
     Permission(Callback),
 }

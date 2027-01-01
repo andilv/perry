@@ -13,7 +13,7 @@ pub(crate) enum RootedArgs<'scope> {
         [Option<crate::gc::RuntimeHandle<'scope>>; INLINE_ARGS],
         usize,
     ),
-    Heap(Vec<crate::gc::RuntimeHandle<'scope>>),
+    Heap(crate::gc::RootedSlice<'scope>),
 }
 
 impl<'scope> RootedArgs<'scope> {
@@ -68,6 +68,7 @@ pub(crate) fn emit_stream_event_rooted(
     let stream = stream_h.get_nanbox_f64();
     let event = event_h.get_nanbox_f64();
     let is_error = super::super::string_value_eq(event, b"error");
+    let mut known_list = None;
     if !is_error {
         // The shapes' answer for `this._events[type]`: no listener, or one.
         if let Some(handler) = listeners_of_fast(stream, event) {
@@ -79,15 +80,17 @@ pub(crate) fn emit_stream_event_rooted(
                 dispatch_listener(stream_h, event_h, arg_handles, &handler, false);
                 return f64::from_bits(super::super::TAG_TRUE);
             }
+            known_list = Some(handler);
         }
     }
-    if is_error {
-        if let Some(first) = arg_handles.with_live(|args| args.first().copied()) {
-            let first = scope.root_nanbox_f64(first);
-            let key = super::super::hidden_error_key();
-            super::super::set_hidden_value(stream_h.get_nanbox_f64(), key, first.get_nanbox_f64());
-            super::super::refresh_readable_aborted_flag(stream_h.get_nanbox_f64());
-        }
+    if is_error && let Some(first) = arg_handles.with_live(|args| args.first().copied()) {
+        let first = scope.root_nanbox_f64(first);
+        let key = super::super::hidden_error_key();
+        super::super::set_hidden_value(stream_h.get_nanbox_f64(), key, first.get_nanbox_f64());
+        super::super::refresh_readable_aborted_flag(stream_h.get_nanbox_f64());
+    }
+    if let Some(list) = known_list {
+        return emit_to_list(scope, stream_h, event_h, arg_handles, list, false);
     }
     let mut events = events_of(stream_h.get_nanbox_f64());
     let mut unhandled_error = is_error;
@@ -109,6 +112,15 @@ pub(crate) fn emit_stream_event_rooted(
                 // A monitor listener may have replaced `_events`.
                 events = events_of(stream_h.get_nanbox_f64());
             }
+        }
+        // A native stream keeps its listeners behind its own `emit`.
+        None if !is_error && super::super::eos::is_handle(stream_h.get_nanbox_f64()) => {
+            let mut args = Vec::with_capacity(1);
+            args.push(event_h.get_nanbox_f64());
+            arg_handles.with_live(|live| args.extend_from_slice(live));
+            let emit = crate::runtime_state_key!(b"emit");
+            return call_method(stream_h.get_nanbox_f64(), emit, &args)
+                .unwrap_or(f64::from_bits(super::super::TAG_FALSE));
         }
         None if !is_error => return f64::from_bits(super::super::TAG_FALSE),
         None => {}
@@ -134,23 +146,32 @@ pub(crate) fn emit_stream_event_rooted(
         dispatch_listener(stream_h, event_h, arg_handles, &handler, is_error);
         return f64::from_bits(super::super::TAG_TRUE);
     }
-    let list = scope.root_nanbox_f64(handler);
-    listener_array::step_emitting(&list, true);
+    emit_to_list(scope, stream_h, event_h, arg_handles, handler, is_error)
+}
+
+/// `emit` to `events[type]` when it is a list: each listener in turn, the
+/// list marked for as long as the walk lasts.
+fn emit_to_list(
+    scope: &crate::gc::RuntimeHandleScope,
+    stream_h: &crate::gc::RuntimeHandle<'_>,
+    event_h: &crate::gc::RuntimeHandle<'_>,
+    arg_handles: &RootedArgs<'_>,
+    list: f64,
+    is_error: bool,
+) -> f64 {
+    let list = scope.root_nanbox_f64(list);
+    let count = listener_array::enter(&list);
     let outcome = crate::exception::catch_thrown(|| {
         let callback = scope.root_nanbox_f64(undefined_value());
-        let mut index = 0.0;
-        loop {
-            let length = get_named(list.get_nanbox_f64(), crate::runtime_state_key!(b"length"));
-            if crate::builtins::js_rel_lt(index, length).to_bits() != crate::value::TAG_TRUE {
-                break;
-            }
-            callback.set_nanbox_f64(crate::value::js_dyn_index_get(list.get_nanbox_f64(), index));
+        let mut index = 0;
+        while let Some(listener) = listener_array::next(&list, index) {
+            callback.set_nanbox_f64(listener);
             dispatch_listener(stream_h, event_h, arg_handles, &callback, is_error);
-            index += 1.0;
+            index += 1;
         }
     })
     .map_err(|error| error.root(scope));
-    listener_array::step_emitting(&list, false);
+    listener_array::leave(&list, count);
     if let Err(error) = outcome {
         crate::exception::rethrow_caught(error.caught());
     }

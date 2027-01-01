@@ -12,7 +12,7 @@
 //! debug-location context (`--debug-symbols`), and emits NONE without it (the
 //! default build stays overhead-free / byte-identical).
 
-use crate::{compile_module, AppMetadata, CompileOptions};
+use crate::{AppMetadata, CompileOptions, compile_module};
 use perry_hir::{Expr, Module, ModuleInitKind, Stmt};
 
 #[path = "front_contract_tests.rs"]
@@ -56,7 +56,7 @@ fn ir_opts(debug_locations: bool, module_source: Option<&str>) -> CompileOptions
         constructor_param_counts: Default::default(),
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
-        imported_enums: Vec::new(),
+        imported_enums: Default::default(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -71,7 +71,7 @@ fn ir_opts(debug_locations: bool, module_source: Option<&str>) -> CompileOptions
         program_has_worker: false,
         program_has_thread_agents: false,
         needs_stdlib: false,
-        program_is_synchronous: false,
+        program_is_synchronous: true,
         needs_ui: false,
         needs_geisterhand: false,
         geisterhand_port: 7676,
@@ -88,14 +88,15 @@ fn ir_opts(debug_locations: bool, module_source: Option<&str>) -> CompileOptions
         dynamic_import_path_to_prefix: std::collections::HashMap::new(),
         deferred_module_prefixes: Default::default(),
         module_init_deps: Vec::new(),
-        module_deferred_init_deps: Vec::new(),
+        module_requests: Vec::new(),
         module_deferred_readiness: Vec::new(),
         program_has_tla: false,
         program_may_register_loader_hooks: false,
-        performance_now_is_clock: false,
-        process_stdio_unlinked: false,
+        performance_now_is_clock: false.into(),
+        process_stdio_unlinked: false.into(),
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
+        is_import_call_target: false,
         namespace_adopts_cjs_exports: false,
         debug_locations,
         module_source: module_source.map(str::to_string),
@@ -227,6 +228,11 @@ fn emit_guarded_length_read() -> String {
 #[test]
 fn property_read_emits_call_location_under_debug_symbols() {
     let ir = emit(true, Some(SRC));
+    // Windows walks no frames, so the call site stores its line.
+    if cfg!(windows) {
+        assert!(ir.contains("call void @js_set_call_location"), "{ir}");
+        return;
+    }
     // CALLLOC1: where frames are walked the read's line is a marker that the
     // DWARF line table carries, not a per-call store.
     assert!(
@@ -257,6 +263,7 @@ fn no_call_location_without_debug_symbols() {
 /// the receiver's own shape is the authority (an accessor included).
 #[test]
 fn generic_property_get_hit_path_is_shape_id_only() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
     let ir = emit(false, None);
     let blocks = tower_blocks(&ir);
     let (_, ok) = tower_block(&blocks, "pget.recv_ok");
@@ -462,10 +469,10 @@ fn tower_blocks(ir: &str) -> Vec<(String, Vec<String>)> {
     for line in func.lines() {
         if !line.starts_with(' ') && line.ends_with(':') {
             blocks.push((line.trim_end_matches(':').to_string(), Vec::new()));
-        } else if let Some((_, body)) = blocks.last_mut() {
-            if !line.trim().is_empty() {
-                body.push(line.trim().to_string());
-            }
+        } else if let Some((_, body)) = blocks.last_mut()
+            && !line.trim().is_empty()
+        {
+            body.push(line.trim().to_string());
         }
     }
     blocks
@@ -501,6 +508,7 @@ fn tower_cond_br(body: &[String]) -> (String, String, String) {
 /// whole of the first stage.)
 #[test]
 fn generic_property_get_tries_ways_before_calling_the_miss_handler() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
     let ir = emit(false, None);
     let blocks = tower_blocks(&ir);
     let (probe_label, probe_block) = front_call_block(&blocks);
@@ -543,6 +551,7 @@ fn generic_property_get_tries_ways_before_calling_the_miss_handler() {
 /// comparison, and the probe itself holds no per-site state.
 #[test]
 fn generic_refusal_keeps_boxed_receiver_and_reloads_key_on_the_join() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
     let ir = emit(false, None);
     let blocks = tower_blocks(&ir);
     let (_, slow) = tower_block(&blocks, "pget.slow");
@@ -588,6 +597,7 @@ fn generic_refusal_keeps_boxed_receiver_and_reloads_key_on_the_join() {
 /// its own block.
 #[test]
 fn a_spill_entry_is_served_by_the_leaf_front_before_the_slow_call() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
     use crate::expr::property_get::generic_dispatch::PACKED_SPILL_FLIP;
     let ir = emit(false, None);
     let blocks = tower_blocks(&ir);
@@ -824,6 +834,7 @@ fn the_length_tier_probes_the_elements_store_before_the_shape_ic() {
 /// Mach-O has no call-free thread-local model there (`agent_ptr.rs`).
 #[test]
 fn the_front_reads_its_directory_without_a_call_where_the_target_allows() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
     for (target, inline_form) in [
         (
             "x86_64-unknown-linux-gnu",
@@ -879,6 +890,7 @@ fn the_front_reads_its_directory_without_a_call_where_the_target_allows() {
 /// regression measured in `.text` that nothing else in the suite reports.
 #[test]
 fn the_generic_tower_is_one_leaf_call_one_exit_and_a_bounded_number_of_blocks() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
     let ir = emit(false, None);
     let func = ir
         .split("\ndefine ")
@@ -928,7 +940,7 @@ fn the_generic_tower_is_one_leaf_call_one_exit_and_a_bounded_number_of_blocks() 
         .map(|l| l.trim_end_matches(':'))
         .filter(|l| l.starts_with("pget.") || l.starts_with("pic."))
         .collect();
-    let mut expected = vec![
+    let mut expected = [
         // the receiver test and the inline probe
         "pget.recv_ok",
         // the tag test's refusal edge joins the collecting exit
@@ -962,6 +974,7 @@ fn the_generic_tower_is_one_leaf_call_one_exit_and_a_bounded_number_of_blocks() 
 /// the boxed receiver, key and feedback-site ID; the merge uses its answer.
 #[test]
 fn the_generic_shared_read_receives_boxed_receiver_key_and_feedback() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
     let ir = emit(false, None);
     let blocks = tower_blocks(&ir);
     let slow_callers: Vec<(&str, &String)> = blocks
@@ -1046,4 +1059,129 @@ fn guarded_private_accessor_reads_bypass_public_property_lookup() {
     assert!(ir.contains("call double @js_object_get_field_by_name_f64("));
     assert!(!ir.contains("call double @perry_probe_get_binding("));
     assert!(!ir.contains("call double @js_object_get_field_value("));
+}
+
+/// `typeof o.m` is the type of the value the read gives. A member name says
+/// nothing about it: an own property shadows a builtin method, and a native
+/// module's exports object is an ordinary mutable object.
+#[test]
+fn typeof_of_a_member_read_classifies_the_value_the_read_gives() {
+    let generic = |base: &str| perry_hir::types::Type::Generic {
+        base: base.to_string(),
+        type_args: vec![perry_hir::types::Type::Number; if base == "Map" { 2 } else { 1 }],
+    };
+    let local = |ty, init| Stmt::Let {
+        lexical: false,
+        byte_offset: 0,
+        id: 20,
+        name: "o".to_string(),
+        ty,
+        mutable: false,
+        init: Some(init),
+    };
+    let set = local(generic("Set"), Expr::SetNew);
+    let map = local(generic("Map"), Expr::MapNew);
+    let fs = || Expr::NativeModuleRef("fs".to_string());
+    for (binding, object, property) in [
+        (Some(set), Expr::LocalGet(20), "has"),
+        (Some(map), Expr::LocalGet(20), "get"),
+        (None, fs(), "readFile"),
+    ] {
+        let mut module = Module::new("typeof_member.ts");
+        module.init_kind = ModuleInitKind::Eager;
+        module.init.extend(binding);
+        module
+            .init
+            .push(Stmt::Expr(Expr::TypeOf(Box::new(Expr::PropertyGet {
+                byte_end: 0,
+                object: Box::new(object),
+                property: property.to_string(),
+                byte_offset: 0,
+            }))));
+        let ir = String::from_utf8(compile_module(&module, ir_opts(false, None)).unwrap()).unwrap();
+        assert!(
+            ir.contains("call i64 @js_value_typeof(double"),
+            "typeof .{property} must classify the value read:\n{ir}"
+        );
+    }
+}
+
+/// A call of a member the program writes reads the member before the
+/// arguments and calls the value: never by name after them.
+#[test]
+fn a_written_native_member_is_read_once_before_the_arguments() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
+    let ir_of = |object: Expr, property: &str, arg: Expr| {
+        let mut module = Module::new("written_native_member.ts");
+        module.init = vec![Stmt::Return(
+            Some(Expr::Call {
+                byte_end: 0,
+                callee: Box::new(Expr::PropertyGet {
+                    byte_end: 0,
+                    object: Box::new(object),
+                    property: property.to_string(),
+                    byte_offset: 0,
+                }),
+                args: vec![arg],
+                type_args: Vec::new(),
+                byte_offset: 0,
+                callee_text: None,
+            }),
+            0,
+        )];
+        String::from_utf8(compile_module(&module, ir_opts(false, None)).unwrap()).unwrap()
+    };
+    let marked = |path: Expr| Expr::Sequence(vec![Expr::Number(0.0), path]);
+    let default = |module: &str| Expr::PropertyGet {
+        byte_end: 0,
+        object: Box::new(Expr::NativeModuleRef(module.to_string())),
+        property: "default".to_string(),
+        byte_offset: 0,
+    };
+    let global = |name: &str| Expr::PropertyGet {
+        byte_end: 0,
+        object: Box::new(Expr::GlobalThisExpr),
+        property: name.to_string(),
+        byte_offset: 0,
+    };
+    for (object, property, read) in [
+        (
+            marked(Expr::NativeModuleRef("process".into())),
+            "cwd",
+            "js_native_namespace_member",
+        ),
+        (
+            marked(default("os")),
+            "platform",
+            "js_native_namespace_member",
+        ),
+        (global("console"), "assert", "js_native_namespace_member"),
+        (global("Buffer"), "concat", "js_method_lookup"),
+    ] {
+        // `x.y`: a read that can run a getter.
+        let observing = Expr::PropertyGet {
+            byte_end: 0,
+            object: Box::new(global("x")),
+            property: "y".to_string(),
+            byte_offset: 0,
+        };
+        let ir = ir_of(object, property, observing);
+        assert!(
+            ir.contains(&format!("call double @{read}(")),
+            "{property}:\n{ir}"
+        );
+        assert!(
+            !ir.contains("call double @js_method_call_slow"),
+            "{property}:\n{ir}"
+        );
+    }
+    // A static whose argument cannot tell when it is read keeps the site that
+    // reads and calls in one step.
+    let ir = ir_of(global("Buffer"), "alloc", Expr::Integer(1));
+    assert!(ir.contains("call double @js_method_call_slow"), "{ir}");
+    assert!(!ir.contains("call double @js_method_lookup("), "{ir}");
+    // `concat` is also an array and string method: that site would call a
+    // function's own `concat` by name.
+    let ir = ir_of(global("Buffer"), "concat", Expr::Integer(1));
+    assert!(ir.contains("call double @js_method_lookup("), "{ir}");
 }

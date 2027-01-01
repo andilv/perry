@@ -61,7 +61,7 @@ pub(super) fn analyze(
     // without worker_threads use keep process-wide globals.
     // A precompiled native Web Worker image runs once per worker agent, so its
     // module state takes the same per-thread lowering as a Worker program.
-    let program_has_worker = args.native_worker_image
+    let program_has_worker = args.native_host.native_worker_image
         || ctx.uses_worker_threads
         || !ctx.worker_url_entries.is_empty()
         || ctx.native_modules.values().any(|hir_module| {
@@ -86,6 +86,13 @@ pub(super) fn analyze(
         });
         found
     });
+    if program_has_thread_agents {
+        let wasm = args
+            .target
+            .as_deref()
+            .is_some_and(|t| t.starts_with("wasm") || t.starts_with("wasi"));
+        super::super::thread_reach::check(ctx, wasm)?;
+    }
     let thread_literal_module_prefixes: Vec<String> = if program_has_thread_agents {
         let mut prefixes: Vec<_> = ctx
             .native_modules
@@ -108,9 +115,12 @@ pub(super) fn analyze(
         Vec::new()
     };
     // Object model step 3: prototype slots written once are constants.
-    let proto_census = super::super::foreign_native_census::census(&ctx).into_owned();
+    let proto_census = super::super::foreign_native_census::census(ctx).into_owned();
     super::super::foreign_native_census::report(&proto_census);
     perry_codegen::set_program_proto_census(Some(proto_census));
+    perry_codegen::set_program_growing_strings_off(
+        super::super::foreign_native_census::may_decode_values(ctx),
+    );
     // Object model §3.6: the program's export facts (constant keys, literal
     // keys) that prototype images in importing modules read.
     {
@@ -131,7 +141,9 @@ pub(super) fn analyze(
     // #11394: every method name the program writes onto a builtin prototype;
     // codegen routes those calls through a lookup-first runtime entry.
     for site in &ctx.patched_builtins.dynamic_code_reach.sites {
-        eprintln!("perry: dynamic code {site}: interpreted code writes no builtin or program prototype member and withholds no whole-program fact (owner rule 2026-11-29)");
+        perry_parser::say!(
+            "perry: dynamic code {site}: interpreted code writes no builtin or program prototype member and withholds no whole-program fact (owner rule 2026-11-29)"
+        );
     }
     perry_codegen::set_program_patched_proto_methods(perry_hir::patched_prototype_methods(
         &ctx.patched_builtins,
@@ -140,7 +152,7 @@ pub(super) fn analyze(
     // hook and calls only for modules it routes to that wrapper, exactly the
     // wrappers the linker links. A module it leaves without any provider is a
     // compile error, not a call that fails at run time.
-    optimized_libs::check_native_providers(&ctx)?;
+    optimized_libs::check_native_providers(ctx)?;
     perry_codegen::set_program_native_routing(ctx.native_routing.clone());
     if program_has_worker && verbose > 0 {
         eprintln!(
@@ -150,7 +162,7 @@ pub(super) fn analyze(
     }
 
     let non_entry_module_names: Vec<String> =
-        topo_sort_non_entry_modules(&ctx, &entry_path, format, verbose);
+        topo_sort_non_entry_modules(ctx, &entry_path, format, verbose);
     // #10428/#10429: every program module the routing decision serves from a
     // wrapper with an install hook (net, http/https/http2 normally; only net
     // with PERRY_DISABLE_WELL_KNOWN=1) gets that hook called from the entry
@@ -160,7 +172,7 @@ pub(super) fn analyze(
     // (`well_known_iteration_set`): `tls.connect` is perry-ext-net's.
     // A `child_process` import links perry-ext-net without calling its hook
     // here: the runtime installs it at the first pipe socket.
-    let program_modules = optimized_libs::program_module_set(&ctx);
+    let program_modules = optimized_libs::program_module_set(ctx);
     let mut native_provider_installs: Vec<String> = ctx
         .native_routing
         .wrapper_install_hooks(program_modules.iter().map(String::as_str));
@@ -170,7 +182,7 @@ pub(super) fn analyze(
     if native_provider_installs
         .iter()
         .any(|hook| hook == "js_ext_net_nm_install")
-        && optimized_libs::reaches_tls(&ctx)
+        && optimized_libs::reaches_tls(ctx)
     {
         native_provider_installs.push("js_ext_net_tls_install".to_string());
     }
@@ -187,13 +199,15 @@ pub(super) fn analyze(
     // returned module's methods had no dispatch and all returned undefined.
     // The feature scan sees every spelling, and interpreted source may hold any,
     // so arm the hooks up front.
-    let resolves_builtins_at_run_time = optimized_libs::resolves_builtins_at_run_time(&ctx);
+    let resolves_builtins_at_run_time = optimized_libs::resolves_builtins_at_run_time(ctx);
     if !resolves_builtins_at_run_time
         && (ctx.uses_dynamic_native_constants
             || ctx.native_addons_reach(perry_runtime_manifest::NodeApiReach::World))
     {
         native_provider_installs.push("js_nm_install_all_constants".to_string());
     }
+    // The same holds for node:module's loaders: only the direct
+    // `createRequire(url)` call reaches the entry that arms the hooks.
     if resolves_builtins_at_run_time {
         native_provider_installs.push("js_nm_enable_install_all".to_string());
         native_provider_installs.push("js_node_submod_enable_install_all".to_string());

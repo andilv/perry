@@ -4,8 +4,12 @@
 //! owner scanner traces that bag edge, and releasing its record drops it.
 
 use super::descriptor_state::{
-    get_handle_accessor_descriptor, get_handle_property_attrs, PropertyAttrs,
+    PropertyAttrs, get_handle_accessor_descriptor, get_handle_property_attrs,
 };
+/// The error of a closed socket in the bag of its handle, which no reflection
+/// names. The bag traces it, so it goes with the socket, cycles included.
+pub const CLOSE_ERROR_KEY: &str = "#<perry:close-error>";
+
 /// Store an arbitrary own property `name = value` on the handle `handle`.
 /// Mirrors `closure_set_dynamic_prop`. The native owner traces its bag; a write barrier publishes it for
 /// incremental and young marking.
@@ -26,7 +30,6 @@ pub fn handle_expando_set(handle: i64, name: &str, value: f64) {
 /// Releasing or reusing an existing native payload drops its bag word. The
 /// replacement record starts without a bag, so descriptor and data state
 /// cannot cross handle generations.
-
 pub fn handle_expando_clear(handle: i64) {
     if handle == 0 {
         return;
@@ -72,7 +75,9 @@ pub fn handle_expando_get(handle: i64, name: &str) -> Option<f64> {
         }
         return Some(crate::closure::js_closure_call0(
             closure,
-            crate::closure::plain_call_receiver(),
+            crate::closure::JsThis::from_f64(super::field_get_set::accessor_receiver_or(
+                crate::value::js_nanbox_handle(handle),
+            )),
         ));
     }
     unsafe { bag_data_get(bag, name) }
@@ -118,6 +123,30 @@ pub(crate) fn handle_expando_attrs(handle: i64, name: &str) -> PropertyAttrs {
     get_handle_property_attrs(handle as usize, name).unwrap_or(PropertyAttrs::new(true, true, true))
 }
 
+/// `[[Set]]` on an own property of `handle` that is no plain writable value:
+/// a setter runs with the handle as its receiver; a read-only value and an
+/// accessor without a setter refuse the write (`Some(false)`). `None`: the
+/// write is the caller's to store.
+pub(crate) fn handle_expando_special_set(handle: i64, name: &str, value: f64) -> Option<bool> {
+    if !handle_expando_has(handle, name) {
+        return None;
+    }
+    if let Some(accessor) = handle_expando_accessor(handle, name) {
+        let setter =
+            (accessor.set & crate::value::POINTER_MASK) as *const crate::closure::ClosureHeader;
+        if setter.is_null() {
+            return Some(false);
+        }
+        crate::closure::js_closure_call1(
+            setter,
+            crate::closure::JsThis::from_f64(crate::value::js_nanbox_handle(handle)),
+            value,
+        );
+        return Some(true);
+    }
+    (!handle_expando_attrs(handle, name).writable()).then_some(false)
+}
+
 /// True when `name` is an own expando property of `handle` (data OR accessor).
 pub(crate) fn handle_expando_has(handle: i64, name: &str) -> bool {
     handle_expando_data_get(handle, name).is_some()
@@ -128,9 +157,11 @@ pub(crate) fn handle_expando_has(handle: i64, name: &str) -> bool {
 /// filtered out — that is the `Object.keys` / `for-in` / spread surface;
 /// `Object.getOwnPropertyNames` passes `false`.
 pub(crate) fn handle_expando_own_keys(handle: i64, enumerable_only: bool) -> Vec<String> {
-    unsafe {
+    let mut names = unsafe {
         super::descriptor_state::holder_key_names(handle_property_bag(handle), enumerable_only)
-    }
+    };
+    names.retain(|name| name != CLOSE_ERROR_KEY);
+    names
 }
 
 /// Remove the own expando `(handle, name)` and its descriptor state. Returns
@@ -173,6 +204,28 @@ pub fn handle_expando_has_any(handle: i64) -> bool {
     !bag.is_null() && unsafe { crate::object::object_keys(bag).count() != 0 }
 }
 
+/// Whether every property in `bag`, the bag of a native handle, holds its event
+/// listeners. Any other name then reads from the handle's record or prototype.
+///
+/// # Safety
+/// `bag` is a live object.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn js_handle_bag_holds_only_listeners(
+    bag: *const super::ObjectHeader,
+) -> i32 {
+    let mut sso = [0u8; crate::value::SHORT_STRING_MAX_LEN];
+    // SAFETY: the caller's live object; nothing here allocates.
+    unsafe {
+        let keys = crate::object::object_keys(bag);
+        (0..keys.count()).all(|index| {
+            matches!(
+                crate::string::js_string_key_bytes(keys.get(index), &mut sso),
+                Some(b"_events" | b"_eventsCount" | b"_maxListeners")
+            )
+        }) as i32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::test_support::TestNativeOwner;
@@ -191,6 +244,18 @@ mod tests {
         );
         assert!(handle_expando_has_any(h));
         // cleanup
+        handle_expando_clear(h);
+    }
+
+    #[test]
+    fn the_error_of_a_closed_socket_is_no_property_of_it() {
+        let native = TestNativeOwner::new();
+        let h = native.handle();
+        handle_expando_set(h, CLOSE_ERROR_KEY, 1.0);
+        handle_expando_set(h, "a", 2.0);
+        assert_eq!(handle_expando_get(h, CLOSE_ERROR_KEY), Some(1.0));
+        assert_eq!(handle_expando_own_keys(h, false), vec!["a"]);
+        assert_eq!(handle_expando_own_keys(h, true), vec!["a"]);
         handle_expando_clear(h);
     }
 
@@ -220,7 +285,7 @@ mod tests {
         // have it cleared on recycle — exercises the HANDLE_HAS_DESCRIPTORS-gated
         // path in `clear_object_descriptors`.
         use super::super::descriptor_state::{
-            get_property_attrs, set_property_attrs, PropertyAttrs,
+            PropertyAttrs, get_property_attrs, set_property_attrs,
         };
         let native = TestNativeOwner::new();
         let h = native.handle();
@@ -312,11 +377,13 @@ mod tests {
         assert!(handle_expando_attrs(h, "eventEmitter").enumerable());
         assert!(handle_expando_own_keys(h, true).is_empty());
         let original = *words;
-        assert!(crate::exception::js_call_catching(|| {
-            handle_expando_set(h, "eventEmitter", 42.0);
-            0.0
-        })
-        .is_err());
+        assert!(
+            crate::exception::js_call_catching(|| {
+                handle_expando_set(h, "eventEmitter", 42.0);
+                0.0
+            })
+            .is_err()
+        );
         assert_eq!(handle_expando_get(h, "eventEmitter"), None);
         handle_expando_clear(h);
         assert!(

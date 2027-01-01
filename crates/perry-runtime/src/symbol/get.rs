@@ -344,9 +344,17 @@ unsafe fn symbol_prototype_word(owner: usize) -> Option<u64> {
     }
     crate::object::prototype_chain::object_static_prototype(owner).or_else(|| {
         crate::object::is_class_object_ptr(owner as *const u8)
-            .then(|| crate::object::class_object_pinned_parent(owner as *const crate::ObjectHeader))
+            .then(|| {
+                // `%Function.prototype%` may need materializing; the walker
+                // holds raw addresses.
+                let _no_move = crate::gc::GcSuppressScope::new();
+                let proto = crate::object::class_object_birth_prototype(
+                    owner as *const crate::ObjectHeader,
+                )
+                .to_bits();
+                (proto & crate::value::POINTER_MASK != 0).then_some(proto)
+            })
             .flatten()
-            .map(f64::to_bits)
     })
 }
 
@@ -406,7 +414,7 @@ unsafe fn web_stream_symbol_property(obj_f64: f64, sym_f64: f64) -> Option<f64> 
 
 /// `Symbol.toStringTag` for Perry's Web/runtime built-ins that have no
 /// registered prototype-chain or class-id hook reachable from the generic
-/// resolvers below (#10555) -- see `web_builtin_to_string_tag`'s doc comment
+/// resolvers below (#10555) -- see `host_builtin_to_string_tag`'s doc comment
 /// for the full inventory and why each kind needs this. An own override
 /// (`Object.defineProperty(x, Symbol.toStringTag, …)`) still wins: the
 /// side-table read is a pointer-KEYED lookup, safe even for the
@@ -427,7 +435,7 @@ unsafe fn web_builtin_to_string_tag_symbol_property(obj_f64: f64, sym_f64: f64) 
     if let Some(v) = own_symbol_property(obj_f64, sym_f64) {
         return Some(v);
     }
-    let tag = crate::object::web_builtin_to_string_tag(obj_f64)?;
+    let tag = crate::object::host_builtin_to_string_tag(obj_f64)?;
     let str_ptr = js_string_from_bytes(tag.as_ptr(), tag.len() as u32);
     Some(f64::from_bits(STRING_TAG | (str_ptr as u64 & POINTER_MASK)))
 }
@@ -476,6 +484,8 @@ unsafe fn reflected_prototype_to_string_tag_symbol_property(
     })
 }
 
+/// # Safety
+/// `obj_f64` and `sym_f64` must be live JavaScript values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_object_get_symbol_property(obj_f64: f64, sym_f64: f64) -> f64 {
     js_object_get_symbol_property_with_receiver(obj_f64, sym_f64, obj_f64)
@@ -569,12 +579,11 @@ pub(crate) unsafe fn js_object_get_symbol_property_with_receiver(
         let scope = crate::gc::RuntimeHandleScope::new();
         let receiver_h = scope.root_nanbox_f64(receiver_f64);
         let proto = crate::object::builtin_prototype_value("Date");
-        if (proto.to_bits() >> 48) == 0x7FFD {
-            if let Some(v) =
+        if (proto.to_bits() >> 48) == 0x7FFD
+            && let Some(v) =
                 own_symbol_property_for_receiver(proto, sym_f64, receiver_h.get_nanbox_f64())
-            {
-                return v;
-            }
+        {
+            return v;
         }
         return f64::from_bits(TAG_UNDEFINED);
     }
@@ -644,6 +653,33 @@ pub(crate) unsafe fn js_object_get_symbol_property_with_receiver(
         }
         return f64::from_bits(TAG_UNDEFINED);
     }
+    // A Number, Boolean or BigInt inherits from its constructor's prototype;
+    // an accessor found there runs with the primitive itself.
+    let primitive = crate::JSValue::from_bits(bits);
+    let constructor = if primitive.is_number() {
+        Some("Number")
+    } else if primitive.is_bool() {
+        Some("Boolean")
+    } else if primitive.is_bigint() {
+        Some("BigInt")
+    } else {
+        None
+    };
+    if let Some(constructor) = constructor {
+        // Materializing the prototype can allocate.
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let sym = scope.root_nanbox_f64(sym_f64);
+        let receiver = scope.root_nanbox_f64(receiver_f64);
+        let proto = crate::object::builtin_prototype_value(constructor);
+        if !crate::JSValue::from_bits(proto.to_bits()).is_pointer() {
+            return f64::from_bits(TAG_UNDEFINED);
+        }
+        return js_object_get_symbol_property_with_receiver(
+            proto,
+            sym.get_nanbox_f64(),
+            receiver.get_nanbox_f64(),
+        );
+    }
     // #1545: Web Stream handles are registry ids, not heap objects. Resolve
     // their well-known symbol surface before pointer-oriented fallback paths
     // treat the payload as an address. ReadableStream is
@@ -669,13 +705,13 @@ pub(crate) unsafe fn js_object_get_symbol_property_with_receiver(
             if !dispose.is_null() {
                 let dispose_f64 =
                     f64::from_bits(crate::value::JSValue::pointer(dispose as *const u8).bits());
-                if sym_key_from_f64(sym_f64) == sym_key_from_f64(dispose_f64) {
-                    if let Some(dispatch) = crate::object::handle_property_dispatch() {
-                        let method = b"@@__perry_wk_dispose";
-                        let v = dispatch(id, method.as_ptr(), method.len());
-                        if v.to_bits() != TAG_UNDEFINED {
-                            return v;
-                        }
+                if sym_key_from_f64(sym_f64) == sym_key_from_f64(dispose_f64)
+                    && let Some(dispatch) = crate::object::handle_property_dispatch()
+                {
+                    let method = b"@@__perry_wk_dispose";
+                    let v = dispatch(id, method.as_ptr(), method.len());
+                    if v.to_bits() != TAG_UNDEFINED {
+                        return v;
                     }
                 }
             }
@@ -692,13 +728,13 @@ pub(crate) unsafe fn js_object_get_symbol_property_with_receiver(
                 let async_dispose_f64 = f64::from_bits(
                     crate::value::JSValue::pointer(async_dispose as *const u8).bits(),
                 );
-                if sym_key_from_f64(sym_f64) == sym_key_from_f64(async_dispose_f64) {
-                    if let Some(dispatch) = crate::object::handle_property_dispatch() {
-                        let method = b"@@__perry_wk_asyncDispose";
-                        let v = dispatch(id, method.as_ptr(), method.len());
-                        if v.to_bits() != TAG_UNDEFINED {
-                            return v;
-                        }
+                if sym_key_from_f64(sym_f64) == sym_key_from_f64(async_dispose_f64)
+                    && let Some(dispatch) = crate::object::handle_property_dispatch()
+                {
+                    let method = b"@@__perry_wk_asyncDispose";
+                    let v = dispatch(id, method.as_ptr(), method.len());
+                    if v.to_bits() != TAG_UNDEFINED {
+                        return v;
                     }
                 }
             }
@@ -719,13 +755,13 @@ pub(crate) unsafe fn js_object_get_symbol_property_with_receiver(
                 let async_iterator_f64 = f64::from_bits(
                     crate::value::JSValue::pointer(async_iterator as *const u8).bits(),
                 );
-                if sym_key_from_f64(sym_f64) == sym_key_from_f64(async_iterator_f64) {
-                    if let Some(dispatch) = crate::object::handle_property_dispatch() {
-                        let method = b"@@asyncIterator";
-                        let v = dispatch(id, method.as_ptr(), method.len());
-                        if v.to_bits() != TAG_UNDEFINED {
-                            return v;
-                        }
+                if sym_key_from_f64(sym_f64) == sym_key_from_f64(async_iterator_f64)
+                    && let Some(dispatch) = crate::object::handle_property_dispatch()
+                {
+                    let method = b"@@asyncIterator";
+                    let v = dispatch(id, method.as_ptr(), method.len());
+                    if v.to_bits() != TAG_UNDEFINED {
+                        return v;
                     }
                 }
             }
@@ -743,13 +779,13 @@ pub(crate) unsafe fn js_object_get_symbol_property_with_receiver(
             if !iter_wk.is_null() {
                 let iter_f64 =
                     f64::from_bits(crate::value::JSValue::pointer(iter_wk as *const u8).bits());
-                if sym_key_from_f64(sym_f64) == sym_key_from_f64(iter_f64) {
-                    if let Some(dispatch) = crate::object::handle_property_dispatch() {
-                        let prop = b"@@iterator";
-                        let value = dispatch(id, prop.as_ptr(), prop.len());
-                        if value.to_bits() != TAG_UNDEFINED {
-                            return value;
-                        }
+                if sym_key_from_f64(sym_f64) == sym_key_from_f64(iter_f64)
+                    && let Some(dispatch) = crate::object::handle_property_dispatch()
+                {
+                    let prop = b"@@iterator";
+                    let value = dispatch(id, prop.as_ptr(), prop.len());
+                    if value.to_bits() != TAG_UNDEFINED {
+                        return value;
                     }
                 }
             }
@@ -807,7 +843,7 @@ pub(crate) unsafe fn js_object_get_symbol_property_with_receiver(
         if jsval.is_pointer() {
             let ptr = jsval.as_pointer::<crate::object::ObjectHeader>();
             if !ptr.is_null() && crate::object::is_valid_obj_ptr(ptr as *const u8) {
-                let class_id = crate::object::js_object_get_class_id(ptr);
+                let class_id = crate::object::object_member_class_id(ptr);
                 if class_id != 0 && crate::object::shapes::receiver_has_class_identity(ptr) {
                     // An evaluation's recorded prototype is its complete surface.
                     if let Some(value) = resolve_explicit_object_prototype_symbol(
@@ -858,7 +894,7 @@ pub(crate) unsafe fn js_object_get_symbol_property_with_receiver(
             receiver_h.get_nanbox_f64(),
         );
     }
-    // A Map or Set holds no symbol member of its own beyond the ones read
+    // A Map, Set or weak one holds no symbol member of its own beyond the ones read
     // above: the read continues on its [[Prototype]] (%Map.prototype% /
     // %Set.prototype%, or the prototype it was constructed with), so a member
     // the program added there (`Map.prototype[sym] = v`; DEC 250 admits adds
@@ -866,7 +902,9 @@ pub(crate) unsafe fn js_object_get_symbol_property_with_receiver(
     // Their own `@@iterator` / `@@toStringTag` are found there too; a miss
     // goes on to the default-iterator arms below.
     if raw_view >= 0x10000
-        && (crate::map::is_registered_map(raw_view) || crate::set::is_registered_set(raw_view))
+        && (crate::map::is_registered_map(raw_view)
+            || crate::set::is_registered_set(raw_view)
+            || crate::object::weak_class_id_from_receiver(obj_h.get_nanbox_f64()).is_some())
     {
         // Materializing the intrinsic prototype can allocate; `obj_h`,
         // `sym_h` and `receiver_h` keep the operands rooted across it.
@@ -882,31 +920,37 @@ pub(crate) unsafe fn js_object_get_symbol_property_with_receiver(
             }
         }
     }
-    // `class X extends Map | Set` instance — its default `[Symbol.iterator]`
-    // is inherited from Map/Set.prototype, so it is NOT an own symbol prop.
-    // Reading the property (e.g. `typeof obj[Symbol.iterator] === 'function'`,
-    // as `iterare`'s `isIterable` / `toIterator` do for NestJS's
-    // `ModulesContainer extends Map`) must still resolve to a callable.
-    // Return a bound method that, when invoked, produces the backing
-    // collection's default iterator (entries for Map, values for Set — see
-    // the `"Symbol.iterator"` arms in `collection_methods.rs`).
+    // An instance of `class X extends Map | Set` that holds its collection in a
+    // field inherits `@@iterator` from %Map.prototype% / %Set.prototype%: the
+    // built-in function itself, whatever the class overrides under the names
+    // `entries` and `values`.
     //
     // This runs AFTER the class/prototype symbol walk and the explicit-prototype
     // lookup above, so a user override — `class M extends Map {
     // *[Symbol.iterator]() {} }` (registered as `@@iterator` and resolved at the
     // class/proto walk) or `Object.setPrototypeOf(m, { [Symbol.iterator]: … })`
-    // — wins, and we only synthesize the built-in default when the normal lookup
-    // would have fallen through.
+    // — wins.
     if sym_key != 0 {
         let iter_wk = well_known_symbol("iterator");
         if !iter_wk.is_null() {
             let iter_f64 =
                 f64::from_bits(crate::value::JSValue::pointer(iter_wk as *const u8).bits());
-            if sym_key == sym_key_from_f64(iter_f64)
-                && crate::object::map_set_subclass::subclass_backing_of(obj_f64).is_some()
-            {
-                let mname = b"Symbol.iterator";
-                return crate::object::js_class_method_bind(obj_f64, mname.as_ptr(), mname.len());
+            if sym_key == sym_key_from_f64(iter_f64) {
+                use crate::object::map_set_subclass::{CollectionBacking, subclass_backing_of};
+                let family = subclass_backing_of(obj_h.get_nanbox_f64()).map(|b| match b {
+                    CollectionBacking::Map(_) => "Map",
+                    CollectionBacking::Set(_) => "Set",
+                });
+                if let Some(family) = family {
+                    // The prototype's birth can collect; the handles keep the
+                    // key and the receiver.
+                    let proto = crate::object::builtin_prototype_value(family);
+                    return js_object_get_symbol_property_with_receiver(
+                        proto,
+                        sym_h.get_nanbox_f64(),
+                        receiver_h.get_nanbox_f64(),
+                    );
+                }
             }
         }
     }
@@ -945,10 +989,9 @@ pub(crate) unsafe fn js_object_get_symbol_property_with_receiver(
     if raw_ptr >= 0x10000
         && (crate::buffer::is_byte_indexed_buffer(raw_ptr)
             || crate::typedarray_hook_slots::lookup_typed_array_kind(raw_ptr).is_some())
+        && let Some(value) = byte_view_iterator_symbol(raw_ptr, &obj_h, &sym_h, &receiver_h)
     {
-        if let Some(value) = byte_view_iterator_symbol(raw_ptr, &obj_h, &sym_h, &receiver_h) {
-            return value;
-        }
+        return value;
     }
     // #4102: every function value inherits `%Function.prototype%`, so reading a
     // well-known symbol off a constructor *value* whose own / explicit-prototype
@@ -1010,10 +1053,9 @@ pub(crate) unsafe fn js_object_get_symbol_property_with_receiver(
     if raw_addr >= 0x1000
         && (crate::buffer::is_byte_indexed_buffer(raw_addr)
             || crate::typedarray_hook_slots::lookup_typed_array_kind(raw_addr).is_some())
+        && let Some(value) = byte_view_iterator_symbol(raw_addr, &obj_h, &sym_h, &receiver_h)
     {
-        if let Some(value) = byte_view_iterator_symbol(raw_addr, &obj_h, &sym_h, &receiver_h) {
-            return value;
-        }
+        return value;
     }
     // `(new Int8Array())[Symbol.toStringTag]` → `"Int8Array"` (and Node
     // `Buffer`/`Uint8Array` → `"Uint8Array"`). The accessor lives on the
@@ -1026,10 +1068,10 @@ pub(crate) unsafe fn js_object_get_symbol_property_with_receiver(
         if !tag_wk.is_null() {
             let tag_f64 =
                 f64::from_bits(crate::value::JSValue::pointer(tag_wk as *const u8).bits());
-            if sym_key_from_f64(sym_f64) == sym_key_from_f64(tag_f64) {
-                if crate::object::typed_array_to_string_tag_name(obj_f64).is_some() {
-                    return view_prototype_symbol(raw_addr, &obj_h, &sym_h, &receiver_h);
-                }
+            if sym_key_from_f64(sym_f64) == sym_key_from_f64(tag_f64)
+                && crate::object::typed_array_to_string_tag_name(obj_f64).is_some()
+            {
+                return view_prototype_symbol(raw_addr, &obj_h, &sym_h, &receiver_h);
             }
         }
     }
@@ -1065,8 +1107,11 @@ pub(crate) unsafe fn js_object_get_symbol_property_with_receiver(
     // #2856: `Map.prototype[Symbol.iterator]` aliases `entries`, and
     // `Set.prototype[Symbol.iterator]` aliases `values`. Bind the matching
     // method so `m[Symbol.iterator]()` returns a real iterator object (and
-    // `Symbol.iterator in m` / `typeof m[Symbol.iterator]` are correct).
-    if raw_addr >= 0x10000 {
+    // `Symbol.iterator in m` / `typeof m[Symbol.iterator]` are correct). One with
+    // a recorded prototype inherits only what that prototype has.
+    if raw_addr >= 0x10000
+        && crate::object::prototype_chain::object_static_prototype(raw_addr).is_none()
+    {
         let iter_wk = well_known_symbol("iterator");
         if !iter_wk.is_null() {
             let iter_f64 =
@@ -1099,7 +1144,7 @@ pub(crate) unsafe fn js_object_get_symbol_property_with_receiver(
         let obj_ptr =
             crate::value::JSValue::from_bits(bits).as_pointer::<crate::object::ObjectHeader>();
         if !obj_ptr.is_null() {
-            let cid = crate::object::js_object_get_class_id(obj_ptr);
+            let cid = crate::object::object_member_class_id(obj_ptr);
             if cid != 0 {
                 if let Some(slot) = crate::object::object_proto_chain_symbol_slot(obj_ptr, sym_f64)
                 {
@@ -1108,16 +1153,16 @@ pub(crate) unsafe fn js_object_get_symbol_property_with_receiver(
                 // A class OBJECT (a pointer, e.g. a class declared in a function
                 // body) extending a built-in constructor inherits that
                 // constructor's symbol statics, as the class-ref form does.
-                if crate::object::is_class_object_ptr(obj_ptr as *const u8) {
-                    if let Some(parent_ctor) = crate::object::builtin_parent_ctor_in_chain(cid) {
-                        let v = js_object_get_symbol_property_with_receiver(
-                            parent_ctor,
-                            sym_f64,
-                            receiver_f64,
-                        );
-                        if v.to_bits() != TAG_UNDEFINED {
-                            return v;
-                        }
+                if crate::object::is_class_object_ptr(obj_ptr as *const u8)
+                    && let Some(parent_ctor) = crate::object::builtin_parent_ctor_in_chain(cid)
+                {
+                    let v = js_object_get_symbol_property_with_receiver(
+                        parent_ctor,
+                        sym_f64,
+                        receiver_f64,
+                    );
+                    if v.to_bits() != TAG_UNDEFINED {
+                        return v;
                     }
                 }
                 // A symbol-keyed property added to a DECLARED class's
@@ -1195,7 +1240,7 @@ pub(crate) unsafe fn class_instance_generator_symbol_method(
         return None;
     }
     let obj = raw as *const crate::object::ObjectHeader;
-    let class_id = (*obj).class_id;
+    let class_id = crate::object::member_class_id((*obj).class_id);
     if class_id == 0
         || !crate::object::shapes::receiver_has_class_identity(obj)
         || crate::object::shapes::object_prototype_word(obj) != 0
@@ -1288,7 +1333,7 @@ unsafe fn inherited_symbol_slot(obj: f64, sym: f64) -> Option<OwnSymbolSlot> {
         return Some(slot);
     }
     let ptr = object_header_ptr_from_value_bits(obj.to_bits())?;
-    let class_id = crate::object::js_object_get_class_id(ptr as *const _);
+    let class_id = crate::object::object_member_class_id(ptr as *const _);
     if class_id == 0 {
         return None;
     }
@@ -1317,7 +1362,7 @@ pub(crate) unsafe fn has_declared_prototype_symbol_property(receiver: f64, sym: 
     {
         return false;
     }
-    let class_id = (*ptr).class_id;
+    let class_id = crate::object::member_class_id((*ptr).class_id);
     class_id != 0 && declared_prototype_symbol_holder(receiver, sym, class_id).is_some()
 }
 

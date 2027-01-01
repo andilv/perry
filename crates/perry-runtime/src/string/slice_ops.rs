@@ -11,7 +11,7 @@ pub extern "C" fn js_string_slice(
     start: i32,
     end: i32,
 ) -> *mut StringHeader {
-    match slice_bounds(s, start, end) {
+    match header_len(s).and_then(|len| slice_bounds(len, start, end)) {
         Some((a, b)) => super::slice_range::copy_utf16_range(s, a, b),
         None => js_string_from_bytes(ptr::null(), 0),
     }
@@ -21,7 +21,7 @@ pub extern "C" fn js_string_slice(
 /// `SHORT_STRING_MAX_LEN` ASCII bytes is the inline short-string value, as
 /// `charAt` returns; anything else is the heap string `js_string_slice` returns.
 pub fn js_string_slice_value(s: *const StringHeader, start: i32, end: i32) -> f64 {
-    match slice_bounds(s, start, end) {
+    match header_len(s).and_then(|len| slice_bounds(len, start, end)) {
         Some((a, b)) => super::slice_range::copy_utf16_range_value(s, a, b),
         None => boxed_heap(js_string_from_bytes(ptr::null(), 0)),
     }
@@ -32,15 +32,15 @@ fn boxed_heap(p: *mut StringHeader) -> f64 {
     f64::from_bits(crate::value::JSValue::string_ptr(p).bits())
 }
 
-/// Normalised nonempty UTF-16 range of `slice`, or `None` for the empty string.
 #[inline(always)]
-fn slice_bounds(s: *const StringHeader, start: i32, end: i32) -> Option<(u32, u32)> {
-    if !is_valid_string_ptr(s) {
-        return None;
-    }
+fn header_len(s: *const StringHeader) -> Option<i32> {
+    is_valid_string_ptr(s).then(|| unsafe { (*s).utf16_len } as i32)
+}
 
-    let len = unsafe { (*s).utf16_len } as i32;
-
+/// Normalised nonempty UTF-16 range of `slice` on `len` units, or `None` for
+/// the empty string.
+#[inline(always)]
+pub(super) fn slice_bounds(len: i32, start: i32, end: i32) -> Option<(u32, u32)> {
     // Handle negative indices (from end)
     let start = if start < 0 {
         (len + start).max(0)
@@ -62,14 +62,14 @@ fn slice_bounds(s: *const StringHeader, start: i32, end: i32) -> Option<(u32, u3
 /// Get a substring (similar to slice but different behavior)
 /// - Negative indices are treated as 0
 /// - If start > end, arguments are swapped
-/// start/end are in UTF-16 code unit indices (JS semantics).
+///   start/end are in UTF-16 code unit indices (JS semantics).
 #[unsafe(no_mangle)]
 pub extern "C" fn js_string_substring(
     s: *const StringHeader,
     start: i32,
     end: i32,
 ) -> *mut StringHeader {
-    match substring_bounds(s, start, end) {
+    match header_len(s).and_then(|len| substring_bounds(len, start, end)) {
         Some((a, b)) => super::slice_range::copy_utf16_range(s, a, b),
         None => js_string_from_bytes(ptr::null(), 0),
     }
@@ -77,20 +77,14 @@ pub extern "C" fn js_string_substring(
 
 /// `substring` for the boxed (`f64`) builtin entries; see `js_string_slice_value`.
 pub fn js_string_substring_value(s: *const StringHeader, start: i32, end: i32) -> f64 {
-    match substring_bounds(s, start, end) {
+    match header_len(s).and_then(|len| substring_bounds(len, start, end)) {
         Some((a, b)) => super::slice_range::copy_utf16_range_value(s, a, b),
         None => boxed_heap(js_string_from_bytes(ptr::null(), 0)),
     }
 }
 
 #[inline(always)]
-fn substring_bounds(s: *const StringHeader, start: i32, end: i32) -> Option<(u32, u32)> {
-    if !is_valid_string_ptr(s) {
-        return None;
-    }
-
-    let len = unsafe { (*s).utf16_len } as i32;
-
+pub(super) fn substring_bounds(len: i32, start: i32, end: i32) -> Option<(u32, u32)> {
     // Treat negative indices as 0
     let mut start = start.max(0).min(len);
     let mut end = end.max(0).min(len);
@@ -164,7 +158,7 @@ fn substr_with<R>(
         return empty();
     }
 
-    let size = unsafe { (*s).utf16_len } as i64;
+    let size = unsafe { (*s).utf16_len };
     let scope = crate::gc::RuntimeHandleScope::new();
     let s_handle = scope.root_string_ptr(s);
     // `length` is still a raw NaN-boxed value while `start` coerces: root it too.
@@ -172,35 +166,39 @@ fn substr_with<R>(
 
     // Step 4: ToIntegerOrInfinity(start), observed FIRST. ±Infinity clamps to
     // the i32 bounds; widen to i64 so `size + i32::MIN` can't overflow below.
-    let int_start = crate::string::js_string_index_to_i32(start_val) as i64;
-    // Steps 5-7: -Infinity / large-negative → max(size + start, 0); else clamp
-    // into [0, size]. (`size + i32::MIN` for -Infinity yields ≤ 0 → 0.)
-    let start = if int_start < 0 {
-        (size + int_start).max(0)
-    } else {
-        int_start.min(size)
-    };
+    let int_start = crate::string::js_string_index_to_i32(start_val);
 
     // Step 8: an `undefined` length means the rest of the string (`size`);
     // otherwise ToIntegerOrInfinity(length), observed AFTER start.
     let length_val = length_handle.get_nanbox_f64();
     let int_length = if crate::value::JSValue::from_bits(length_val.to_bits()).is_undefined() {
-        size
+        i32::MAX
     } else {
-        crate::string::js_string_index_to_i32(length_val) as i64
+        crate::string::js_string_index_to_i32(length_val)
     };
-    // Step 9: clamp the length into [0, size]. Step 10: end = min(start+len, size).
-    let length = int_length.clamp(0, size);
-    let end = (start + length).min(size);
-
-    if start >= end {
+    let Some((start, end)) = substr_bounds(size, int_start, int_length) else {
         return empty();
-    }
-    let start = start as i32;
-    let end = end as i32;
+    };
 
     let s = s_handle.with_const_ptr::<StringHeader, _>(|s_handle_ptr| s_handle_ptr);
-    copy(s, start as u32, end as u32)
+    copy(s, start, end)
+}
+
+/// Steps 5 to 10 of `substr` on `size` units: the nonempty UTF-16 range, or
+/// `None` for the empty string.
+#[inline(always)]
+pub(super) fn substr_bounds(size: u32, start: i32, length: i32) -> Option<(u32, u32)> {
+    // Wide enough that `size + i32::MIN`, which `-Infinity` gives, is exact.
+    let size = i64::from(size);
+    // Steps 5-7: a negative start counts from the end.
+    let start = if start < 0 {
+        (size + i64::from(start)).max(0)
+    } else {
+        i64::from(start).min(size)
+    };
+    // Steps 9 and 10.
+    let end = (start + i64::from(length).clamp(0, size)).min(size);
+    (start < end).then_some((start as u32, end as u32))
 }
 
 // `#[used]` keepalive: `js_string_substr` is reached only from generated `.o`,
@@ -374,11 +372,19 @@ fn trim_impl(s: *const StringHeader, trim_start: bool, trim_end: bool) -> *mut S
     // proof, and any lone surrogate in the source survives into the result.
     let flags =
         unsafe { (*s).flags } & (STRING_FLAG_WTF8_VALIDATED | STRING_FLAG_HAS_LONE_SURROGATES);
+    // A step of a program that takes a text apart from the front.
+    let rests = if end == bytes.len() && end - start >= super::growing::MIN_REST_BYTES as usize {
+        super::growing::next_rest(unsafe { (*s).flags })
+    } else {
+        0
+    };
     let scope = crate::gc::RuntimeHandleScope::new();
     let source = scope.root_string_ptr(s);
     // string_copy_range re-reads its rooted source AFTER allocating. Never
     // hand the allocator a borrowed pointer into the moving source payload.
     let result = string_copy_range(s, start, (end - start) as u32, utf16_len, flags);
+    // A new header takes only proofs about the text.
+    unsafe { (*result).flags |= rests };
     source.with_const_ptr(|source_now: *const StringHeader| {
         trim_cache::remember(source_now, result, mode)
     });
@@ -441,11 +447,9 @@ fn case_convert(s: *const StringHeader, upper: bool) -> *mut StringHeader {
         return js_string_from_ascii_bytes(out.as_ptr(), len);
     }
 
-    if !upper {
-        if let Some(text) = unsafe { header_str_checked(s) } {
-            let out = text.to_lowercase();
-            return js_string_from_str(&out);
-        }
+    if !upper && let Some(text) = unsafe { header_str_checked(s) } {
+        let out = text.to_lowercase();
+        return js_string_from_str(&out);
     }
 
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -574,6 +578,13 @@ pub extern "C" fn js_string_index_of(
     js_string_index_of_from(haystack, needle, 0)
 }
 
+/// [`super::is_ascii_string`] out of line: inlined into the search it costs
+/// the search for a word a quarter of its time.
+#[inline(never)]
+fn is_ascii_text(s: *const StringHeader) -> bool {
+    super::is_ascii_string(s)
+}
+
 /// Find index of substring starting from a given position (-1 if not found).
 /// from_index and return value are in UTF-16 code unit indices (JS semantics).
 #[unsafe(no_mangle)]
@@ -591,6 +602,11 @@ pub extern "C" fn js_string_index_of_from(
         if (*needle).byte_len == 0 {
             return start as i32;
         }
+        // A character past U+007F has fewer code units than bytes, and an ASCII
+        // text has none.
+        if (*needle).utf16_len != (*needle).byte_len && is_ascii_text(haystack) {
+            return -1;
+        }
         let Some(h) = header_str_checked(haystack) else {
             return search_utf16(haystack, needle, start, false);
         };
@@ -598,19 +614,12 @@ pub extern "C" fn js_string_index_of_from(
             return search_utf16(haystack, needle, start, false);
         };
         let ascii = (*haystack).utf16_len == (*haystack).byte_len;
-        let byte_start = if ascii {
-            start
+        // `base` is the UTF-16 index of `byte_start`.
+        let (byte_start, base) = if ascii {
+            (start, start)
         } else {
-            let boundary = super::slice_range::advance(
-                h.as_bytes(),
-                super::slice_range::Boundary::default(),
-                start,
-            );
-            if boundary.low {
-                boundary.byte + wtf8_step(h.as_bytes(), boundary.byte).0
-            } else {
-                boundary.byte
-            }
+            let at = super::slice_range::boundary_at(haystack, h.as_bytes(), start);
+            (at.past_split(h.as_bytes()), start + usize::from(at.low))
         };
         // A one-byte pattern uses the standard library's memchr searcher,
         // avoiding construction of a Two-Way substring searcher per call.
@@ -620,11 +629,11 @@ pub extern "C" fn js_string_index_of_from(
             h[byte_start..].find(n)
         };
         found.map_or(-1, |offset| {
-            let byte = byte_start + offset;
             if ascii {
-                byte as i32
+                (base + offset) as i32
             } else {
-                utf16_count::count(&h[..byte]) as i32
+                let skipped = &h[byte_start..byte_start + offset];
+                (base + super::slice_range::units_in(skipped)) as i32
             }
         })
     }
@@ -675,15 +684,13 @@ fn string_last_index_at(
         }
         if let (Some(h), Some(n)) = (header_str_checked(haystack), header_str_checked(needle)) {
             let ascii = (*haystack).utf16_len == (*haystack).byte_len;
-            let boundary = if ascii {
-                pos
+            // `base` is the UTF-16 index of byte `boundary`, the last
+            // permitted match start: one below `pos` when `pos` splits a pair.
+            let (boundary, base) = if ascii {
+                (pos, pos)
             } else {
-                super::slice_range::advance(
-                    h.as_bytes(),
-                    super::slice_range::Boundary::default(),
-                    pos,
-                )
-                .byte
+                let at = super::slice_range::boundary_at(haystack, h.as_bytes(), pos);
+                (at.byte, pos - usize::from(at.low))
             };
             // Include a complete needle beginning at the last permitted start.
             let mut end = (boundary + n.len()).min(h.len());
@@ -699,7 +706,7 @@ fn string_last_index_at(
                 if ascii {
                     byte as i32
                 } else {
-                    utf16_count::count(&h[..byte]) as i32
+                    (base - super::slice_range::units_in(&h[byte..boundary])) as i32
                 }
             });
         }

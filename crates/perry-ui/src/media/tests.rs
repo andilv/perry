@@ -2,7 +2,7 @@ use super::*;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use perry_ffi::{alloc_closure, js_function_info, ClosureHeader};
+use perry_ffi::{ClosureHeader, alloc_closure, js_function_info};
 
 const POINTER_TAG: u64 = 0x7FFD_0000_0000_0000;
 
@@ -289,4 +289,38 @@ fn a_stopped_player_is_ready_at_the_start() {
     assert_eq!(state_after_a_poll(handle), MediaState::Ready);
     native.0.activity.set(Activity::Failed);
     assert_eq!(state_after_a_poll(handle), MediaState::Error);
+}
+
+/// The functions a backend gets from [`media_player`].
+#[allow(dead_code)]
+mod exported {
+    use super::{Fake, Players};
+
+    thread_local! {
+        pub static PLAYERS: Players<Fake> = const { Players::new() };
+    }
+    crate::media_player!(PLAYERS, ensure_gc_roots);
+
+    fn ensure_gc_roots() {
+        perry_ffi::gc_register_mutable_root_scanner_named("media-tests", scan_gc_roots);
+    }
+}
+
+fn new_exported_player() -> f64 {
+    exported::PLAYERS.with(|players| players.insert(Fake::new(0.0, 1.0))) as f64
+}
+
+/// The first callback registers the scanner, whatever the backend did before.
+#[test]
+fn a_state_callback_given_before_the_window_survives() {
+    crate::reactive::gc_roots_tests::survives(|closure| {
+        exported::on_state_change(new_exported_player(), closure);
+    });
+}
+
+#[test]
+fn a_time_callback_given_before_the_window_survives() {
+    crate::reactive::gc_roots_tests::survives(|closure| {
+        exported::on_time_update(new_exported_player(), closure);
+    });
 }

@@ -1,11 +1,11 @@
 //! `ReadableStream.prototype.pipeThrough`: argument validation and transform-pair resolution.
 
 use super::{
-    is_object_value, js_nanbox_get_pointer, js_object_get_field_by_name,
-    js_promise_mark_internally_handled, js_readable_stream_pipe_to, js_stream_unwrap_handle,
-    js_string_from_bytes, js_transform_stream_readable, js_transform_stream_writable, rs_exists,
-    stream_id, subclass, throw_type_error, with_rs, ws_rec, ObjectHeader, RsRef, WsRef,
-    TAG_UNDEFINED,
+    ObjectHeader, RsRef, TAG_UNDEFINED, WsRef, is_object_value, js_nanbox_get_pointer,
+    js_object_get_field_by_name, js_promise_mark_internally_handled, js_readable_stream_pipe_to,
+    js_stream_unwrap_handle, js_string_from_bytes, js_transform_stream_new,
+    js_transform_stream_readable, js_transform_stream_writable, rs_exists, stream_id, subclass,
+    throw_type_error, with_rs, ws_rec,
 };
 
 pub(super) fn pipe_through_validation_error(
@@ -40,7 +40,7 @@ pub(super) fn pipe_through_signal_error(signal: f64) -> Option<&'static str> {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_readable_stream_pipe_through_validate(
+pub(crate) unsafe extern "C" fn js_readable_stream_pipe_through_validate(
     readable_handle: f64,
     transform_writable_handle: f64,
     transform_readable_handle: f64,
@@ -61,7 +61,7 @@ pub unsafe extern "C" fn js_readable_stream_pipe_through_validate(
 
 /// Legacy three-argument ABI shared with the external streams library.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_readable_stream_pipe_through(
+pub(crate) unsafe extern "C" fn js_readable_stream_pipe_through(
     readable_handle: f64,
     transform_writable_handle: f64,
     transform_readable_handle: f64,
@@ -85,7 +85,7 @@ pub unsafe extern "C" fn js_readable_stream_pipe_through(
 /// transforms and options live across arbitrary getter callbacks. Numeric
 /// TransformStream handles without options take no runtime handle slots.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_readable_stream_pipe_through_pair(
+pub(crate) unsafe extern "C" fn js_readable_stream_pipe_through_pair(
     readable_handle: f64,
     pair: f64,
     options: f64,
@@ -101,6 +101,25 @@ pub unsafe extern "C" fn js_readable_stream_pipe_through_pair(
     let pipe = js_readable_stream_pipe_to(readable_handle, writable, options);
     js_promise_mark_internally_handled(pipe);
     output
+}
+
+/// `source` through an identity transform, the proxy that a copied Request
+/// reads: `source` stays with its owner, locked and disturbed.
+pub(crate) unsafe fn proxy_readable(source: RsRef) -> RsRef {
+    let undefined = f64::from_bits(TAG_UNDEFINED);
+    let scope = perry_runtime::gc::RuntimeHandleScope::new();
+    let source = scope.root_nanbox_f64(source.value());
+    let transform = scope.root_nanbox_f64(js_transform_stream_new(
+        undefined, undefined, undefined, undefined, undefined,
+    ));
+    let output = scope.root_nanbox_f64(js_transform_stream_readable(transform.get_nanbox_f64()));
+    let writable = js_transform_stream_writable(transform.get_nanbox_f64());
+    js_promise_mark_internally_handled(js_readable_stream_pipe_to(
+        source.get_nanbox_f64(),
+        writable,
+        undefined,
+    ));
+    RsRef::from_value(output.get_nanbox_f64())
 }
 
 // Keep the scoped-root frame out of the stream-handle path. The object path
@@ -130,8 +149,8 @@ pub(super) unsafe fn pipe_through_rooted_pair(
     };
     let pair_root = pair_is_object.then(|| scope.root_nanbox_f64(pair));
     let options_root = options_is_object.then(|| scope.root_nanbox_f64(options));
-    let transform = match pair_root {
-        Some(root) => subclass::unwrap_rooted_pair_stream_handle(root),
+    let transform = match &pair_root {
+        Some(root) => subclass::unwrap_rooted_pair_stream_handle(root.dup()),
         None => pair,
     };
     let transform_root = is_object_value(transform).then(|| {

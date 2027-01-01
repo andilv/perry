@@ -30,12 +30,16 @@ fn ir(module: &Module) -> String {
 }
 
 fn read(offset: u32) -> Expr {
+    read_at(offset, 4)
+}
+
+fn read_at(offset: u32, key: u32) -> Expr {
     Expr::IndexGet {
         element_offset: offset,
         byte_offset: 0,
         byte_end: 0,
         object: Box::new(Expr::LocalGet(1)),
-        index: Box::new(Expr::LocalGet(4)),
+        index: Box::new(Expr::LocalGet(key)),
     }
 }
 
@@ -120,7 +124,12 @@ fn held(module: &Module) -> bool {
 
 #[test]
 fn a_proven_loop_holds_and_refreshes_after_every_collecting_call() {
-    let ir = ir(&scan(Vec::new(), &[READ_A, READ_B], params(), |_| {}));
+    // Loop polls exist only in the shadow lowering.
+    let _shadow = crate::codegen::helpers::NativeRootsPin::shadow();
+    // A read keyed by the parameter `n`, which may be any value, keeps its
+    // runtime exit; one keyed by the counter misses inline (R-TA-KEY-EXACT).
+    let extra = vec![Stmt::Expr(read_at(READ_A, 2))];
+    let ir = ir(&scan(extra, &[READ_A, READ_B], params(), |_| {}));
     let f = body(&ir, "scan");
     assert!(
         f.contains("; ta.hold.entry"),
@@ -153,31 +162,68 @@ fn a_proven_loop_holds_and_refreshes_after_every_collecting_call() {
     );
 }
 
+/// R-TA-HOLD-EMPTY: the cell a non-owner addresses is one constant of the
+/// module, so a function with a hold zeroes nothing at its entry.
+#[test]
+fn the_empty_cell_is_a_constant_of_the_module() {
+    let ir = ir(&scan(Vec::new(), &[READ_A, READ_B], params(), |_| {}));
+    let cell = ir
+        .lines()
+        .find(|l| l.starts_with("@perry_ta_hold_empty_"))
+        .unwrap_or_else(|| panic!("no empty cell:\n{ir}"));
+    assert!(
+        cell.ends_with("= internal constant [64 x i8] zeroinitializer, align 8"),
+        "{cell}"
+    );
+    let name = cell.split(' ').next().expect("name");
+    let f = body(&ir, "scan");
+    assert!(f.contains(&format!("ptrtoint ptr {name} to i64")), "{f}");
+    assert!(!f.contains("[64 x i8]"), "a cell in the frame:\n{f}");
+}
+
 /// The region proof (`ta_hold::prove_region`) runs on the emitted IR: a raw
 /// collecting call line put into a live region with no refresh behind it
-/// refuses the function.
+/// gives the hold back. The body still compiles, and computes the pair in
+/// front of every read of its slots, with no call in between.
 #[test]
-fn a_raw_call_in_a_live_region_fails_the_region_proof() {
+fn a_region_the_proof_refuses_is_given_back() {
     let module = scan(Vec::new(), &[READ_A, READ_B], params(), |_| {});
-    let mut elision = ElisionFacts::default();
-    elision.ta_elements.insert(READ_A, 1);
-    elision.ta_elements.insert(READ_B, 1);
-    let mut opts = crate::expr::class_field_barrier_tests::ir_opts();
-    opts.program_facts = ProgramFactsView {
-        elision: std::sync::Arc::new(elision),
-        ..Default::default()
-    };
+    let back = "; ta.hold.given_back";
+    let proven = ir(&module);
+    assert!(!body(&proven, "scan").contains(back), "{proven}");
     crate::expr::ta_hold::INJECT_RAW_CALL.with(|c| c.set(true));
-    let result = compile_module(&module, opts);
+    let ir = ir(&module);
     crate::expr::ta_hold::INJECT_RAW_CALL.with(|c| c.set(false));
-    let err = match result {
-        Ok(_) => panic!("a raw call in a live region compiled"),
-        Err(e) => format!("{e:#}"),
-    };
-    assert!(
-        err.contains("R-TA-HOLD region proof failed") && err.contains("@js_gc_collect"),
-        "unexpected error: {err}"
-    );
+    let f = body(&ir, "scan");
+    let lines: Vec<&str> = f.lines().map(str::trim).collect();
+    // The entry computation stores the length, then the base.
+    let entry = lines
+        .iter()
+        .position(|l| *l == "; ta.hold.entry")
+        .expect("entry");
+    let slots: Vec<&str> = lines[entry..]
+        .iter()
+        .filter_map(|l| l.strip_prefix("store "))
+        .take(2)
+        .map(|l| l.split_once(", ptr ").expect("a store").1)
+        .map(|l| l.split([',', ' ']).next().expect("a slot"))
+        .collect();
+    let mut reads = 0;
+    let mut fresh = false;
+    for line in &lines {
+        // A label starts a block; a call may write the binding.
+        let call = line.contains("call ") && !line.contains("@llvm.") && !line.contains(" asm ");
+        if line.ends_with(':') || call {
+            fresh = false;
+        }
+        fresh |= *line == back;
+        let names = |slot: &&str| line.split([' ', ',']).any(|w| w == *slot);
+        if line.contains(" = load ") && slots.iter().any(names) {
+            reads += 1;
+            assert!(fresh, "read without a computation: {line}\n{f}");
+        }
+    }
+    assert!(reads >= 4, "{reads} reads of {slots:?}:\n{f}");
 }
 
 /// `for (let i = 0; i < n; i++) s = s + b[i];` over a module's `const b`: a
@@ -232,6 +278,8 @@ fn blocks<'a>(f: &'a str, prefix: &str) -> Vec<&'a str> {
 /// past the end (`undefined`, R-TA-OOB-QUIET).
 #[test]
 fn every_copy_of_a_loop_computes_the_hold_its_miss_path_reads() {
+    // Loop polls exist only in the shadow lowering.
+    let _shadow = crate::codegen::helpers::NativeRootsPin::shadow();
     let ir = ir(&counted());
     let f = body(&ir, "scan");
     let slow = blocks(f, "indexed.owner.slow.");
@@ -246,6 +294,8 @@ fn every_copy_of_a_loop_computes_the_hold_its_miss_path_reads() {
 /// computation back where the loop starts (`ta_hold::restore_entry`).
 #[test]
 fn an_uncovered_read_puts_the_computation_back_at_the_entry() {
+    // Loop polls exist only in the shadow lowering.
+    let _shadow = crate::codegen::helpers::NativeRootsPin::shadow();
     crate::expr::ta_hold::SKIP_COPY_ENTRY.with(|c| c.set(true));
     let ir = ir(&counted());
     crate::expr::ta_hold::SKIP_COPY_ENTRY.with(|c| c.set(false));
@@ -479,4 +529,206 @@ fn a_proven_put_value_store_is_a_site() {
         byte_end: 0,
     });
     assert!(held(&scan_local(vec![store], &[READ_A])));
+}
+
+/// `b[i]++` with a proven receiver.
+fn update() -> Stmt {
+    Stmt::Expr(Expr::IndexUpdate {
+        object: Box::new(Expr::LocalGet(1)),
+        index: Box::new(Expr::LocalGet(4)),
+        op: BinaryOp::Add,
+        prefix: false,
+        strict: true,
+        byte_offset: 0,
+        byte_end: 0,
+        element_offset: STORE,
+    })
+}
+
+/// `b[i] = b[i] + 1` with a proven receiver.
+fn read_modify_write() -> Stmt {
+    Stmt::Expr(Expr::IndexSet {
+        object: Box::new(Expr::LocalGet(1)),
+        index: Box::new(Expr::LocalGet(4)),
+        value: Box::new(add(read(READ_B), Expr::Number(1.0))),
+        byte_offset: 0,
+        byte_end: 0,
+        element_offset: STORE,
+    })
+}
+
+/// The admitted arm after `label`, up to the element store.
+fn arm<'a>(f: &'a str, label: &str) -> &'a str {
+    let after = f
+        .split(&format!("\n{label}"))
+        .nth(1)
+        .unwrap_or_else(|| panic!("no {label} arm:\n{f}"));
+    after.split("store i8").next().expect("the element store")
+}
+
+/// A loop whose only sites of `b` are updates holds it: `b[i]++` is a site.
+#[test]
+fn an_element_update_is_a_site_of_the_hold() {
+    assert!(held(&scan(vec![update()], &[], params(), |_| {})));
+}
+
+/// A held update loads the held length and base: no storage select and no
+/// header load between the bounds test and the element store. The exits of
+/// the update are collecting calls, each followed by the refresh (the region
+/// proof accepted the function).
+#[test]
+fn a_held_update_reads_the_held_slots() {
+    let ir = ir(&scan(vec![update()], &[READ_A], params(), |_| {}));
+    let f = body(&ir, "scan");
+    assert!(f.contains("; ta.hold.entry"), "{f}");
+    let arm = arm(f, "tael.upd.store");
+    assert!(
+        !arm.contains("select "),
+        "the update selects its storage again:\n{arm}\n{f}"
+    );
+    assert!(
+        f.contains("@js_put_value_set") || f.contains("@js_dyn_index_set"),
+        "{f}"
+    );
+}
+
+/// The same for `b[i] = b[i] + 1`.
+#[test]
+fn a_held_read_modify_write_reads_the_held_slots() {
+    let ir = ir(&scan(
+        vec![read_modify_write()],
+        &[READ_A],
+        params(),
+        |_| {},
+    ));
+    let f = body(&ir, "scan");
+    assert!(f.contains("; ta.hold.entry"), "{f}");
+    let arm = arm(f, "tael.rmw.load");
+    assert!(
+        !arm.contains("select "),
+        "the store selects its storage again:\n{arm}\n{f}"
+    );
+}
+
+/// Outside a live region (a user call refuses the loop) the update keeps its
+/// header path.
+#[test]
+fn an_update_outside_a_live_region_keeps_the_header_path() {
+    let call = Stmt::Expr(Expr::Call {
+        byte_end: 0,
+        callee: Box::new(Expr::FuncRef(11)),
+        args: Vec::new(),
+        type_args: Vec::new(),
+        byte_offset: 0,
+        callee_text: None,
+    });
+    let ir = ir(&scan(vec![call, update()], &[READ_A], params(), |_| {}));
+    let f = body(&ir, "scan");
+    assert!(!f.contains("; ta.hold.entry"), "{f}");
+    assert!(arm(f, "tael.upd.store").contains("select "), "{f}");
+}
+
+fn effect_call() -> Stmt {
+    Stmt::Expr(Expr::Call {
+        byte_end: 0,
+        callee: Box::new(Expr::FuncRef(11)),
+        args: Vec::new(),
+        type_args: Vec::new(),
+        byte_offset: 0,
+        callee_text: None,
+    })
+}
+
+fn under_if(then_branch: Vec<Stmt>) -> Stmt {
+    Stmt::If {
+        condition: Expr::Compare {
+            op: CompareOp::Lt,
+            left: Box::new(Expr::LocalGet(5)),
+            right: Box::new(Expr::LocalGet(2)),
+            byte_offset: 0,
+        },
+        then_branch,
+        else_branch: None,
+    }
+}
+
+fn held_with(extra: Vec<Stmt>, reads: &[u32]) -> bool {
+    held(&scan(extra, reads, params(), |_| {}))
+}
+
+// R-TA-HOLD-COND: three owner sites (27 instructions) pay one refresh (18).
+#[test]
+fn a_call_in_a_branch_is_held_when_the_sites_pay_its_refresh() {
+    let m = scan(
+        vec![under_if(vec![effect_call()])],
+        &[READ_A, READ_B, READ_A],
+        params(),
+        |_| {},
+    );
+    let ir = ir(&m);
+    let f = body(&ir, "scan");
+    assert!(f.contains("; ta.hold.entry"));
+    assert!(f.contains("; ta.hold.refresh"));
+}
+
+// Two sites save what one refresh costs: nothing gained, not held.
+#[test]
+fn a_call_in_a_branch_refuses_the_loop_when_the_sites_do_not_pay() {
+    assert!(!held_with(vec![under_if(vec![effect_call()])], &[READ_A]));
+    assert!(!held_with(
+        vec![under_if(vec![effect_call()])],
+        &[READ_A, READ_B]
+    ));
+}
+
+#[test]
+fn every_call_a_trip_can_make_is_paid() {
+    let two = || vec![under_if(vec![effect_call()]), under_if(vec![effect_call()])];
+    assert!(!held_with(two(), &[READ_A, READ_B, READ_A, READ_B]));
+    assert!(held_with(two(), &[READ_A, READ_B, READ_A, READ_B, READ_A]));
+    // The arms of one `if` exclude each other: one call per trip.
+    let either = Stmt::If {
+        condition: Expr::Compare {
+            op: CompareOp::Lt,
+            left: Box::new(Expr::LocalGet(5)),
+            right: Box::new(Expr::LocalGet(2)),
+            byte_offset: 0,
+        },
+        then_branch: vec![effect_call()],
+        else_branch: Some(vec![effect_call()]),
+    };
+    assert!(held_with(vec![either], &[READ_A, READ_B, READ_A]));
+}
+
+#[test]
+fn a_call_in_a_loop_of_the_trip_refuses_the_loop() {
+    let inner = Stmt::While {
+        condition: Expr::Compare {
+            op: CompareOp::Lt,
+            left: Box::new(Expr::LocalGet(5)),
+            right: Box::new(Expr::LocalGet(2)),
+            byte_offset: 0,
+        },
+        body: vec![effect_call()],
+    };
+    assert!(!held_with(
+        vec![under_if(vec![inner])],
+        &[READ_A, READ_B, READ_A, READ_B, READ_A]
+    ));
+}
+
+#[test]
+fn a_call_in_the_test_of_an_if_runs_on_every_trip() {
+    let Stmt::Expr(call) = effect_call() else {
+        unreachable!()
+    };
+    let tested = Stmt::If {
+        condition: call,
+        then_branch: Vec::new(),
+        else_branch: None,
+    };
+    assert!(!held_with(
+        vec![tested],
+        &[READ_A, READ_B, READ_A, READ_B, READ_A]
+    ));
 }

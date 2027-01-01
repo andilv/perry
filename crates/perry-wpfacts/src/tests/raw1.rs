@@ -46,7 +46,6 @@ class M { m() { return 1; } }\nconst b = new M();\n";
 /// RED: String.raw (22.1.2.4) Gets `raw`, `length`, the elements and
 /// ToStrings them (7.1.17 -> 7.1.1 OrdinaryToPrimitive: `toString` of
 /// Function.prototype, 20.2.3.5): `f` is never called.
-
 /// SRCDIAG1 (r9b root 1, traced by the call diagnostic): a for-in copy fills
 /// an object literal under any key from a pool that holds a builtin member
 /// (String.raw); `this.add( arguments[ i ] )` (three.core.js:12643) on that
@@ -56,7 +55,8 @@ class M { m() { return 1; } }\nconst b = new M();\n";
 /// the EventDispatcher method an element holds: the realm is held.
 #[test]
 fn raw1_real_root1() {
-    red("class EventDispatcher { addEventListener( type: any, listener: any ) { (this as any)._listeners = [ type, listener ]; } }\n\
+    red(
+        "class EventDispatcher { addEventListener( type: any, listener: any ) { (this as any)._listeners = [ type, listener ]; } }\n\
 class Object3D extends EventDispatcher {\n\
   children: any[] = [];\n\
   add( object: any ): any {\n\
@@ -69,7 +69,8 @@ const src: any = { add: String.raw, n: 1 };\n\
 const dst: any = {};\n\
 for ( const p in src ) { dst[ p ] = src[ p ]; }\n\
 const o = new Object3D();\n\
-o.add.call( dst, new Object3D(), new Object3D() );\n");
+o.add.call( dst, new Object3D(), new Object3D() );\n",
+    );
 }
 
 /// KEEP: String.raw really ToStrings each segment of `raw` (22.1.2.4 step

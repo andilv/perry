@@ -3,7 +3,7 @@
 //! about real rustls records, not a stub.
 
 use super::*;
-use turnloop_tls::rustls::pki_types::{pem::PemObject, PrivateKeyDer, ServerName};
+use turnloop_tls::rustls::pki_types::{PrivateKeyDer, ServerName, pem::PemObject};
 
 const TEST_CERT: &str = include_str!("../../tests/test-cert.pem");
 const TEST_CA: &str = include_str!("../../tests/test-ca.pem");
@@ -13,12 +13,19 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-fn server_config(alpn: &[&[u8]]) -> Arc<rustls::ServerConfig> {
+pub(crate) fn server_config(alpn: &[&[u8]]) -> Arc<rustls::ServerConfig> {
+    server_config_with(provider(), alpn)
+}
+
+pub(crate) fn server_config_with(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    alpn: &[&[u8]],
+) -> Arc<rustls::ServerConfig> {
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(TEST_CERT.as_bytes())
         .collect::<Result<_, _>>()
         .expect("test certificate parses");
     let key = PrivateKeyDer::from_pem_slice(TEST_KEY.as_bytes()).expect("test key parses");
-    let mut config = rustls::ServerConfig::builder_with_provider(provider())
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("versions")
         .with_no_client_auth()
@@ -28,7 +35,7 @@ fn server_config(alpn: &[&[u8]]) -> Arc<rustls::ServerConfig> {
     Arc::new(config)
 }
 
-fn client_config(trust_test_ca: bool, alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
+pub(crate) fn client_config(trust_test_ca: bool, alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     if trust_test_ca {
         for cert in CertificateDer::pem_slice_iter(TEST_CA.as_bytes()) {
@@ -44,7 +51,7 @@ fn client_config(trust_test_ca: bool, alpn: &[&[u8]]) -> Arc<rustls::ClientConfi
     Arc::new(config)
 }
 
-fn localhost() -> ServerName<'static> {
+pub(crate) fn localhost() -> ServerName<'static> {
     ServerName::try_from("localhost").expect("server name")
 }
 
@@ -104,6 +111,26 @@ fn handshake_data_and_close_notify_round_trip() {
     server.close_notify();
     exchange(&mut client, &mut server);
     assert!(client.peer_closed());
+}
+
+#[test]
+fn a_peer_without_tls_is_named_by_what_it_sent() {
+    for (sent, code) in [
+        ("GET / HTTP/1.1\r\n", "ERR_SSL_HTTP_REQUEST"),
+        ("OPTIONS * HTTP/1.1\r\n", "ERR_SSL_HTTP_REQUEST"),
+        ("CONNECT a:1 HTTP/1.1\r\n", "ERR_SSL_HTTPS_PROXY_REQUEST"),
+        ("get / http/1.1\r\n", "ERR_SSL_WRONG_VERSION_NUMBER"),
+        ("SSH-2.0-a\r\n", "ERR_SSL_WRONG_VERSION_NUMBER"),
+    ] {
+        let mut server = TlsSession::server(server_config(&[])).unwrap();
+        let (first, rest) = sent.as_bytes().split_at(4);
+        server.receive(first);
+        server.pump();
+        assert!(server.failure().is_none(), "{sent}: too early to tell");
+        server.receive(rest);
+        server.pump();
+        assert_eq!(server.failure().unwrap().code, code, "{sent}");
+    }
 }
 
 #[test]
@@ -199,6 +226,27 @@ fn server_name_survives_a_client_hello_split_into_single_bytes() {
     server.pump();
     assert!(server.failure().is_none(), "{:?}", server.failure());
     assert_eq!(server.server_name(), Some("localhost"));
+}
+
+#[test]
+fn a_client_offers_the_versions_it_is_limited_to() {
+    // Both list the ciphers of every version.
+    for (version, expected) in [
+        (&rustls::version::TLS12, false),
+        (&rustls::version::TLS13, true),
+    ] {
+        let config = rustls::ClientConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let mut client = TlsSession::client(Arc::new(config), localhost()).unwrap();
+        client.pump();
+        let hello = client.take_output();
+        assert_eq!(sni::sent_tls13(&hello), expected);
+        assert_eq!(sni::sent_server_name(&hello).as_deref(), Some("localhost"));
+    }
+    assert!(!sni::sent_tls13(b"GET / HTTP/1.1\r\n"));
 }
 
 #[test]

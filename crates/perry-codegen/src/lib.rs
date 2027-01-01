@@ -47,7 +47,9 @@ pub(crate) mod builtin_proto;
 mod call_entry;
 pub(crate) mod closure_births;
 pub mod codegen;
+pub(crate) mod collection_record;
 pub(crate) mod collectors;
+pub(crate) mod view_record;
 pub use collectors::life_census::enabled as life_census_enabled;
 pub(crate) mod concat_site_cache;
 pub mod debug_info;
@@ -68,22 +70,14 @@ pub(crate) mod gc_call_effects;
 pub mod verify_facts;
 /// DECISIONS 217 switch: `--allow-computed-proto-writes`.
 pub mod proto_guard_flag {
-    /// The environment form of `--allow-computed-proto-writes` (a build-cache
-    /// input: `compile_env`).
-    pub const ENV: &str = "PERRY_ALLOW_COMPUTED_PROTO_WRITES";
-
-    /// The user turned the computed-key `__proto__` assumption off: no
-    /// runtime guard, and the facts keep the Node treatment of a computed or
+    /// `--allow-computed-proto-writes` turned the computed-key `__proto__`
+    /// assumption off: no runtime guard, and the facts keep the Node treatment of a computed or
     /// copied key `"__proto__"`.
     pub fn allowed() -> bool {
-        matches!(
-            std::env::var(ENV).as_deref(),
-            Ok("1") | Ok("on") | Ok("true")
-        )
+        perry_hir::compile_settings::get().allow_computed_proto_writes
     }
 }
 pub use gc_call_effects::GcEffects;
-pub mod gc_map;
 #[cfg(feature = "llvm-inprocess")]
 pub mod inprocess;
 pub mod inst;
@@ -96,6 +90,7 @@ pub(crate) mod proto_constants;
 pub(crate) mod quiet;
 pub use layout_desc::array_families::assign_birth_layouts;
 pub use layout_families::ProgramLayouts;
+pub use proto_constants::MAX_OTHER_MODULE_CLASSES;
 #[cfg(test)]
 mod app_identity_tests;
 #[cfg(all(test, feature = "llvm-inprocess"))]
@@ -116,14 +111,7 @@ pub mod module;
 pub mod nanbox;
 #[cfg(feature = "llvm-inprocess")]
 pub mod native_emit;
-/// Coverage for the native-roots (RS4GC statepoint) lowering that ships —
-/// #7502. Test-only; see the module docs for what it asserts and why the
-/// shadow-pinned suites are not a substitute.
-///
-/// Gated on `llvm-inprocess` as well as `test`: two of its three vantages run
-/// the statepoint rewrite and emit assembly through that pipeline, so under
-/// `--no-default-features` (the text path, kept for bisection) there is nothing
-/// for it to assert against.
+pub mod native_mode;
 #[cfg(all(test, feature = "llvm-inprocess"))]
 mod native_root_coverage;
 pub(crate) mod native_value;
@@ -134,14 +122,18 @@ pub mod native_routing;
 pub(crate) mod nm_install;
 pub mod providers;
 pub use native_routing::{
-    program_native_routing_key, set_program_native_routing, NativeProvider, NativeRouting,
+    NativeProvider, NativeRouting, program_native_routing_key, set_program_native_routing,
 };
 pub mod opt_report;
+pub mod read_log;
+
+mod program_names;
+pub(crate) use program_names::EnumTable;
+pub use program_names::{ImportedEnums, TypeAliases};
 pub(crate) mod root_reload;
 pub mod rooting;
 pub mod runtime_decls;
 pub mod scope_env;
-pub mod statepoint_report;
 pub(crate) mod stmt;
 pub mod strings;
 pub mod stubs;
@@ -177,13 +169,12 @@ pub mod web_ffi;
 pub mod workers;
 
 /// ONCHANGE3: the driver names a proven method body only when codegen would call it directly.
+pub use codegen::fresh_class_templates::accessor_needs_evaluation;
 pub use codegen::helpers::body_has_fixed_generator_state;
+pub use codegen::platform_number;
+pub use codegen::thread_refused_variables;
 pub use codegen::{
-    assign_static_shape_ids, cjs_class_ref_key, cjs_class_ref_namespace, compile_module,
-    compile_module_owned, context_free_ctor_abi, context_free_ctor_param_count, decode_static_seed,
-    encode_static_seed, module_birth_shapes, namespace_member_class_key, namespace_member_func_key,
-    namespace_member_var_key, resolve_target_triple, take_module_static_seeds, target_os_of,
-    user_function_symbol, AccessorKind, AppMetadata, BirthProto, BirthShape, CompileOptions,
+    AccessorKind, AppMetadata, BirthProto, BirthShape, ClassMethodCall, CompileOptions,
     ConstFnBirth, ConstructorContracts, CtorAbi, DefinedClassShape, DirectAbi, ElisionFacts,
     ExportReceiver, ExportedObjectLiteralCapability, FactsArrRep, FactsBody, FactsClass,
     FactsElemRep, FactsElementRead, FactsEnc, FactsField, FactsFieldReadCall, FactsIndexedOwner,
@@ -191,26 +182,39 @@ pub use codegen::{
     FactsRecordLanes, FactsRecordLayout, FactsRecv, FactsRep, FactsResume, FactsSignature,
     FpContractMode, ImportedClass, ImportedObjectLiteral, ImportedObjectLiteralMethod, ModuleBirth,
     NamespaceEntry, NamespaceEntryKind, ObjectLiteralMethodCandidate, ProgramClassShapeIds,
-    ProgramFactsView, ResolvedConstructorContracts, TypedMasks, STATIC_SEED_FORMAT, TARGET_NAMES,
+    ProgramFactsView, ResolvedConstructorContracts, STATIC_SEED_FORMAT, TARGET_NAMES, TypedMasks,
+    UnlistedField, assign_sparse_static_shape_ids, assign_static_shape_ids, cjs_class_ref_key,
+    cjs_class_ref_namespace, compile_module, compile_module_owned, context_free_ctor_abi,
+    context_free_ctor_param_count, decode_static_seed, encode_static_seed, imported_append_key,
+    module_birth_shapes, namespace_member_class_key, namespace_member_func_key,
+    namespace_member_var_key, resolve_target_triple, take_module_static_seeds, target_os_of,
+    user_function_symbol,
 };
+// Whether the stacks of a target list the frames of copied loop helpers.
+pub use codegen::copied_frames_named;
+pub use codegen::{JobProgress, phase_lines, with_job_progress};
+
 // The `.next/server/**` predicate the driver and the entry seed share.
 pub use codegen::is_nextjs_runtime_module;
 // #10399: worker entries supplied by the driver before module codegen.
 pub use codegen::{set_worker_entries, worker_entries};
-pub use collectors::CjsPreambleCensus;
+pub use collectors::{CjsPreambleCensus, exported_append_targets};
 // #10073: proper tail calls (`--platform bun`), set by the driver.
-pub use function::{program_proper_tail_calls, set_program_proper_tail_calls};
+pub use function::{
+    program_growing_strings_off, program_proper_tail_calls, set_program_growing_strings_off,
+    set_program_proper_tail_calls,
+};
 // Function layout from a recorded first-execution order, set by the driver.
 pub use function_order::{
-    program_function_layout, program_function_layout_key, set_program_function_layout,
-    FunctionLayout, FunctionOrder,
+    FunctionLayout, FunctionOrder, program_function_layout, program_function_layout_key,
+    set_program_function_layout,
 };
 // #9843: the segment-view for-of matcher's counter. Exported so the
 // driver can run it at the HIR-trace point — after every transform, on
 // exactly the statements codegen consumes — instead of only inside a
 // codegen run, which a 10 MB bundle does not reach in a usable time.
 pub use collectors::segview::{
-    segview_diag_enabled, segview_lowering_enabled, segview_rewrite_module, SegViewDiag,
+    SegViewDiag, segview_diag_enabled, segview_lowering_enabled, segview_rewrite_module,
 };
 // Object model step 3: the program-wide prototype-write census.
 pub use expr::array_proto_guard::{program_array_chain_facts_key, set_program_array_chain_facts};
@@ -219,8 +223,7 @@ pub use layout_desc::create_families::{
     set_program_proto_exports,
 };
 pub use proto_constants::{
-    program_proto_census_key, program_shadow_writes_key, set_program_proto_census,
-    set_program_shadow_writes, ClassShadowWrites, ProgramShadowWrites,
+    ClassShadowWrites, ProgramShadowWrites, set_program_proto_census, set_program_shadow_writes,
 };
 // #11394: whole-program set of methods written onto a builtin prototype.
 pub use lower_call::property_get::patched_proto::{
@@ -238,14 +241,6 @@ pub fn exported_proven_this_method_capabilities(
     std::collections::HashMap<String, Vec<String>>,
 ) {
     collectors::exportable_proven_this_method_capabilities(hir)
-}
-
-/// Return immutable exported object-literal capabilities for the compile
-/// driver to resolve through ESM aliases and re-exports.
-pub fn exported_object_literal_method_capabilities(
-    hir: &perry_hir::Module,
-) -> std::collections::HashMap<String, ExportedObjectLiteralCapability> {
-    collectors::exported_object_literal_capabilities(hir)
 }
 
 /// Producer contents and static-key writes, harvested by the same final-literal visitor.
@@ -270,7 +265,7 @@ pub fn method_supports_arguments_length_direct_abi(method: &perry_hir::Function)
 /// The shadow-stack field offsets generated code bakes into its inline root
 /// stores (#7088).
 ///
-/// Exported so `perry`'s `shadow_layout_contract` test can compare them with
+/// Exported so `perry-runtime-contract-tests`' `shadow_layout_contract` test can compare them with
 /// `perry-runtime`'s copy. `perry-codegen` does not depend on `perry-runtime`,
 /// so nothing else can catch the two drifting apart — and drift is silent:
 /// the emitted code would store live GC roots through the wrong offset rather
@@ -312,7 +307,8 @@ pub struct NativeMethodRef {
     /// param-count drift test (#512).
     pub arg_kinds: &'static [&'static str],
     /// Return-kind tag. Pointer-boxed results explicitly distinguish
-    /// `"NR_GCPTR"`, `"NR_NULLABLE_GCPTR"` and `"NR_HANDLE_ID"`; the
+    /// `"NR_GCPTR"`, `"NR_NULLABLE_GCPTR"`, `"NR_HANDLE_ID"` and
+    /// `"NR_REFERENCE"` (either of an address and an id); the
     /// existing `"NR_PROMISE"`, `"NR_STR"`, `"NR_F64"`,
     /// `"NR_I32"`, and `"NR_VOID"` tags are unchanged.
     pub ret_kind: &'static str,
@@ -431,7 +427,7 @@ pub mod symbol_names;
 
 /// Build-time runtime facts; WRT3a does not use them in emission.
 pub mod realm_manifest {
-    pub use perry_realm_table::{REALM, REALM_MANIFEST_VERSION};
+    pub use perry_realm_table::{REALM, REALM_MANIFEST_VERSION, REALM_TABLE_ID};
 
     #[test]
     fn temporal_reach_closes_the_generated_family_without_selecting_top() {

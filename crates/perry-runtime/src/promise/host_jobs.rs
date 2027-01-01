@@ -3,7 +3,7 @@
 //! The host owns and roots `data`. Neither callback may unwind across Rust.
 //! `release` runs exactly once when the last queue snapshot drops the job,
 //! including cancellation by clearing the queue. It must not reenter the queue.
-use super::{Task, TASK_QUEUE};
+use super::{TASK_QUEUE, Task};
 use std::rc::Rc;
 
 pub(super) fn active() -> bool {
@@ -114,7 +114,7 @@ pub extern "C" fn perry_discard_pending_promise_jobs_v1() -> bool {
     }
     let pending = TASK_QUEUE.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
     let scope = crate::gc::RuntimeHandleScope::new();
-    super::scanners::root_pending_tasks(&scope, &pending);
+    let _roots = super::scanners::root_pending_tasks(&scope, &pending);
     for task in pending {
         if let Task::AsyncStep(_, _, _, _, _, activation, _, _) = &task {
             crate::r#box::release_async_box_activation(*activation);

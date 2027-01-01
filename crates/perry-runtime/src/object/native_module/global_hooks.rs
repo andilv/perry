@@ -22,7 +22,9 @@ impl<F: Copy> Slot<F> {
     }
 
     pub(in crate::object) fn get(&self) -> Option<F> {
-        #[cfg(test)]
+        // Standalone extension tests link this crate as a dependency, without
+        // cfg(test) or a generated main to install the native constructors.
+        #[cfg(any(test, feature = "test-layout-descriptors"))]
         if self.0.peek().is_none() {
             install();
         }
@@ -37,7 +39,8 @@ pub(super) static PROPERTY: Slot<Property> = Slot::empty();
 type Namespace = fn(*const u8, usize, Option<&str>) -> f64;
 pub(super) static NAMESPACE: Slot<Namespace> = Slot::empty();
 pub(super) static HAS_KEY: Slot<fn(&str, &str) -> bool> = Slot::empty();
-pub(super) static KEYS: Slot<fn(&str) -> Option<&'static [&'static [u8]]>> = Slot::empty();
+pub(super) type KeysFn = fn(&str) -> Option<&'static [&'static [u8]]>;
+pub(super) static KEYS: Slot<KeysFn> = Slot::empty();
 
 pub(super) static EXPORT_VALUE: Slot<fn(&str, &str) -> f64> = Slot::empty();
 pub(super) static BUFFER_CONSTRUCTOR: Slot<fn() -> f64> = Slot::empty();

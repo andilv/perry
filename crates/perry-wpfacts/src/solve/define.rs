@@ -15,6 +15,13 @@ struct MapKeys {
     numeric: bool,
 }
 
+/// The site of a define, and why it is one.
+#[derive(Clone, Copy)]
+pub(super) struct DefineAt {
+    pub(super) site: SiteId,
+    pub(super) reason: u32,
+}
+
 impl Model {
     /// dst ⊇ the value of `key` read on `t` (getters run with `this` = `t`).
     fn tok_load(&mut self, t: Tok, key: Key) -> NodeId {
@@ -34,10 +41,29 @@ impl Model {
     /// `any_writer_objs` bit 8 clear) is a numeric name (`numeric`: ECMA-262
     /// 7.1.19, ToString of a Number). Any other add (an escape, a define, a
     /// computed key that may be a String) leaves the keys unknown: `None`.
+    /// A copy (`spread_into`: a spread, a rest object, `Object.assign`)
+    /// gives the names of its source to `late` as stores, and its unnamed
+    /// keys (the map `Object.getOwnPropertyDescriptors` makes, a computed
+    /// key, what a getter returned) as values of the any-key field alone, no
+    /// writer of `t`: a held one leaves the keys unknown too, a held numeric
+    /// field is a numeric name.
     /// The list may hold keys the object lacks when it is read (a key stored
     /// after the read, or never): a superset, which a definition reads as
     /// "may be absent" (`define_all`).
     fn exact_keys(&self, t: Tok, late: Option<&Late>) -> Option<MapKeys> {
+        self.exact_keys_if(t, late, |m, a| m.accessor_atoms.contains(&a))
+    }
+
+    /// [`Self::exact_keys`], where a birth key counts when `named` holds of
+    /// it. Only a map whose keys are defined on another object needs them in
+    /// `Model::accessor_atoms`; the keys of a descriptor are read, never
+    /// defined.
+    fn exact_keys_if(
+        &self,
+        t: Tok,
+        late: Option<&Late>,
+        named: impl Fn(&Self, Atom) -> bool,
+    ) -> Option<MapKeys> {
         let TokKind::Obj(tm, _) = self.toks[t as usize] else {
             return None;
         };
@@ -52,9 +78,9 @@ impl Model {
         );
         if !literal
             || tpl.has_computed_members
-            || self.is_marker(t)
             || self.is_escaped(t)
             || self.hard.contains_key(&t)
+            || self.any_key_written(t)
         {
             return None;
         }
@@ -83,6 +109,12 @@ impl Model {
         if adds > known {
             return None;
         }
+        // `any_key_written` is false: what is left is the numeric range.
+        let copied = self.enum_any_written(t);
+        if copied && self.mapkeys_sabotage {
+            return None;
+        }
+        let numeric = numeric || copied;
         let mut keys: Vec<Atom> = Vec::new();
         // The literal's methods are its own keys, not its prototype's
         // `constructor`.
@@ -96,7 +128,7 @@ impl Model {
             .chain(&tpl.accessor_keys)
             .chain(methods)
         {
-            if self.atoms[a as usize] == "__proto__" || !self.accessor_atoms.contains(&a) {
+            if self.atoms[a as usize] == "__proto__" || !named(self, a) {
                 return None;
             }
             if !keys.contains(&a) {
@@ -149,7 +181,7 @@ impl Model {
     /// within get/set/enumerable/configurable and name a getter or a setter
     /// (no value, no writable), with no own getter.
     fn accessor_desc(&self, d: Tok, late: Option<&Late>) -> bool {
-        let Some(MapKeys { keys, .. }) = self.exact_keys(d, late) else {
+        let Some(MapKeys { keys, .. }) = self.exact_keys_if(d, late, |_, _| true) else {
             return false;
         };
         let TokKind::Obj(tm, _) = self.toks[d as usize] else {
@@ -168,19 +200,31 @@ impl Model {
 
     /// Define `key` of `o` by accessor descriptor `d`.
     fn define_by_accessor(&mut self, d: Tok, o: NodeId, key: Atom, reason: u32) {
-        if self.define_on.insert((o, key, false)) {
+        let fresh = !self.define_en.contains_key(&(o, key));
+        let en = self.define_enumerable(o, key);
+        if self.define_on.insert((o, key, false)) || fresh {
             self.cons(
                 o,
                 Cons::DefineKey {
                     key,
                     data: false,
                     reason,
+                    en,
                 },
             );
         }
         let va = self.atom("value");
         self.tok_load(d, Key::Named(va));
         self.define_accessors(d, o, key);
+        // The literal's own `get`, or none (`accessor_desc`: exact keys).
+        let ga = self.atom("get");
+        let born = matches!(self.toks[d as usize], TokKind::Obj(tm, _)
+            if self.tmpls[tm as usize].birth_keys.contains(&ga));
+        let get = match born {
+            true => self.field_r(d, ga),
+            false => self.prim_src(prim::UNDEF, "undef"),
+        };
+        self.cons(o, Cons::NoGetter { key, get });
     }
 
     /// Define `key` of `o` by descriptor `d` as data: its value stored under
@@ -189,13 +233,16 @@ impl Model {
         if !self.desc_data.insert((o, key, d)) {
             return;
         }
-        if self.define_on.insert((o, key, true)) {
+        let fresh = !self.define_en.contains_key(&(o, key));
+        let en = self.define_enumerable(o, key);
+        if self.define_on.insert((o, key, true)) || fresh {
             self.cons(
                 o,
                 Cons::DefineKey {
                     key,
                     data: true,
                     reason,
+                    en,
                 },
             );
         }
@@ -219,6 +266,17 @@ impl Model {
         self.define_accessors(d, o, key);
     }
 
+    /// The node of what the descriptors defining `key` of `o` hold under
+    /// `enumerable` (`Cons::DefineKey::en`): one definition stands for all.
+    pub(super) fn define_enumerable(&mut self, o: NodeId, key: Atom) -> NodeId {
+        if let Some(&n) = self.define_en.get(&(o, key)) {
+            return n;
+        }
+        let n = self.node_l("define-enumerable");
+        self.define_en.insert((o, key), n);
+        n
+    }
+
     fn define_accessors(&mut self, d: Tok, o: NodeId, key: Atom) {
         // DECISIONS 242(2): ToPropertyDescriptor reads all six descriptor
         // keys, which no descriptor owns at once (get and value exclude
@@ -229,7 +287,11 @@ impl Model {
             let a = self.atom(name);
             self.note_chain_miss(d, Key::Named(a));
             if matches!(name, "enumerable" | "configurable" | "writable") {
-                self.tok_load(d, Key::Named(a));
+                let v = self.tok_load(d, Key::Named(a));
+                if name == "enumerable" {
+                    let en = self.define_enumerable(o, key);
+                    self.edge(v, en);
+                }
             }
         }
         for (name, setter) in [("get", false), ("set", true)] {
@@ -328,17 +390,20 @@ impl Model {
         // A `set` that is not callable (nor undefined) makes the define
         // throw (ToPropertyDescriptor 6.2.6.5 step 15.b): no define.
         let no_set = !self.may_hold_callable(d.set);
-        let ok = !self.unit_mode && (sym || (str_key && no_set && !self.global_any_off));
+        let ok = sym || (str_key && no_set && !self.global_any_off);
         // E5 exact key set: a key that is one of finitely many String
         // constants defines exactly those keys (each as a named define does).
         // A key that may be a Symbol: its String spellings (none for a value
         // call, which defined them above).
-        let exact = match (&split, no_set && !self.unit_mode) {
+        let exact = match (&split, no_set) {
             (_, false) => None,
             (Some(_), true) if d.desc != NO_NODE => Some(Vec::new()),
             (Some(atoms), true) => Some(atoms.clone()),
             (None, true) => self.exact_global_keys(d.key),
         };
+        // R-ANNEXB-ANY: the key may be any name.
+        let unknown = d.annexb && !sym && self.const_str_keys(d.key).is_none();
+        let mut unknown_on = false;
         // Per receiver: `o` may also hold what a read of `globalThis`
         // yields after such a define (`globalThis` is configurable).
         let mut glob = None;
@@ -391,12 +456,19 @@ impl Model {
                         self.ordinary_define_part(d, t, Key::Named(a));
                     }
                 }
+                false if unknown => {
+                    self.define_any_marks(d, t, true);
+                    unknown_on = true;
+                }
                 false => {
                     if !self.define_shaped_key(d, t) {
                         self.define_any_old(d, t);
                     }
                 }
             }
+        }
+        if unknown_on {
+            self.unknown_annexb_accessor(d);
         }
         let Some(g) = glob else {
             return;
@@ -477,8 +549,7 @@ impl Model {
     }
 
     fn ordinary_symbol_holder(&self, t: Tok) -> bool {
-        !self.unit_mode
-            && matches!(self.toks[t as usize], TokKind::Obj(tm, _)
+        matches!(self.toks[t as usize], TokKind::Obj(tm, _)
             if matches!(self.tmpls[tm as usize].kind,
                 TmplKind::Class { .. } | TmplKind::Lit { .. } | TmplKind::ObjCreate { .. } | TmplKind::FnInst { .. }))
     }
@@ -504,17 +575,15 @@ impl Model {
     /// known identity defines each by name: the DEFKEY-PROTO receivers and
     /// a function of the program (an ordinary function object, 10.2).
     fn sym_define_holder(&self, t: Tok) -> bool {
-        self.exact_key_define_holder(t)
-            || (!self.unit_mode && matches!(self.toks[t as usize], TokKind::Func(..)))
+        self.exact_key_define_holder(t) || (matches!(self.toks[t as usize], TokKind::Func(..)))
     }
 
     fn exact_key_define_holder(&self, t: Tok) -> bool {
         self.ordinary_symbol_holder(t)
-            || (!self.unit_mode
-                && matches!(
-                    self.toks[t as usize],
-                    TokKind::Proto(_) | TokKind::ClassObj(_)
-                ))
+            || (matches!(
+                self.toks[t as usize],
+                TokKind::Proto(_) | TokKind::ClassObj(_)
+            ))
     }
 
     /// Rule DEF-SHAPE: `Object.defineProperty(o, k, d)` (direct or a value
@@ -532,11 +601,7 @@ impl Model {
     /// any-key path) on a receiver every shape splits (`shape_splits`);
     /// any other define keeps `define_any_old`. True when taken.
     fn define_shaped_key(&mut self, d: DefineAny, t: Tok) -> bool {
-        if self.unit_mode
-            || d.accessor
-            || self.may_hold_callable(d.get)
-            || self.may_hold_callable(d.set)
-        {
+        if d.accessor || self.may_hold_callable(d.get) || self.may_hold_callable(d.set) {
             return false;
         }
         // A Number or BigInt key defines a numeric name, which this rule
@@ -547,16 +612,12 @@ impl Model {
         let Some(entries) = self.key_entry_shapes(d.key) else {
             return false;
         };
-        let mut keys = Vec::with_capacity(entries.len() + 4);
-        for (a, s) in entries {
-            if !self.atom_is_mark(a) {
-                keys.push(Key::Named(a));
-                continue;
-            }
-            if self.shape_splits(t, Key::Any(s)).is_none() {
-                return false;
-            }
-            keys.push(Key::Any(s));
+        let mut keys = entries.keys.clone();
+        if keys
+            .iter()
+            .any(|&k| matches!(k, Key::Any(_)) && self.shape_splits(t, k).is_none())
+        {
+            return false;
         }
         let p = self.nodes[d.key as usize].prim;
         for (bit, n) in [
@@ -602,8 +663,12 @@ impl Model {
                         key: a,
                         data: !d.accessor,
                         reason: d.reason,
+                        en: d.en,
                     },
                 );
+                if d.accessor {
+                    self.cons(h, Cons::NoGetter { key: a, get: d.get });
+                }
                 for (src, setter) in [(d.get, false), (d.set, true)] {
                     self.cons(
                         src,
@@ -661,7 +726,7 @@ impl Model {
         for &a in atoms {
             // Accessors can arrive after the initial data/getter projection.
             // Their node-to-holder constraints must remain live in that case.
-            if !crate::builtins::global_any_names(self, &self.atoms[a as usize]) {
+            if !crate::builtins::global_any_names(&self.atoms[a as usize]) {
                 continue;
             }
             if !self.global_named_accessor_done.insert((d.id(), a)) {
@@ -675,6 +740,7 @@ impl Model {
                     key: a,
                     data: !d.accessor,
                     reason: d.reason,
+                    en: d.en,
                 },
             );
             if !d.accessor {
@@ -751,9 +817,7 @@ impl Model {
     /// The access reaches this holder. OrdinaryGet and OrdinarySet use
     /// the original receiver, and keep the exception in the access's region.
     pub(super) fn symbol_access(&mut self, origin: Tok, holder: Tok, key: Key, act: ChainAct) {
-        if self.unit_mode
-            || !(crate::builtins::global_object(self, holder)
-                || self.ordinary_symbol_holder(holder))
+        if !(crate::builtins::global_object(self, holder) || self.ordinary_symbol_holder(holder))
             || !self.overlaps_global_symbol(key)
         {
             return;
@@ -772,48 +836,60 @@ impl Model {
         }
     }
 
+    /// Access `act` on `origin` runs the holder's getter `get` or setter `set`.
+    ///
+    /// Rule R-ACC-RECV, as for a named accessor (`acc_sub`): one call per
+    /// (holder, receiver layout), which each access joins with edges. A call
+    /// per access has no end: a getter that is `Object.prototype.toString`
+    /// reads `@@toStringTag` of its receiver, a new access of this holder.
     fn call_symbol_accessor(&mut self, origin: Tok, act: ChainAct, (get, set): (NodeId, NodeId)) {
-        let (callee, args, ret, region) = match act {
+        let (setter, region) = match act {
             ChainAct::Lookup { dst, setter } => {
                 self.edge(if setter { set } else { get }, dst);
                 return;
             }
-            ChainAct::Load(dst, region) => (get, vec![], dst, region),
-            ChainAct::Call(call) => {
-                let dst = self.node_l("global-symbol-get-callee");
-                self.bind_via(dst, call, origin);
-                (get, vec![], dst, self.calls[call as usize].region)
-            }
+            ChainAct::Load(_, region) => (false, region),
+            ChainAct::Call(call) => (false, self.calls[call as usize].region),
             ChainAct::Store(src, region) => {
                 if !self.nodes[set as usize].pts.is_empty() {
                     self.store_live(src);
                 }
-                (
-                    set,
-                    vec![src],
-                    self.node_l("global-symbol-set-result"),
-                    region,
-                )
+                (true, region)
             }
         };
-        let call = self.calls.len() as CallId;
-        // Rule R-FRESH-ROOT: the origin's birth call is the call's program site.
-        let site = self.tok_call_site(call, origin);
-        self.calls.push(CallSite {
-            first_arg_fixed: false,
-            spread_pos: None,
-            this: ThisArg::Tok(origin),
-            args,
-            spread: vec![],
-            arg_list: crate::model::ArgList::Complete,
-            ordered_spreads: Vec::new(),
-            ret,
-            site,
-            region,
-            fwd_of: None,
-        });
-        self.why_mint(call, Some(origin), u32::MAX);
-        self.cons(callee, Cons::Call { call });
+        let callee = if setter { set } else { get };
+        let key = (callee, self.recv_lay(origin));
+        let (call, this, made) = match self.symbol_calls.get(&key) {
+            Some(&(call, this)) => (call, this, false),
+            None => {
+                let this = self.node_l("symbol-accessor-this");
+                let args = match setter {
+                    true => vec![self.node_l("symbol-accessor-arg")],
+                    false => vec![],
+                };
+                let ret = self.node_l("symbol-accessor-ret");
+                let raise = self.node_l("symbol-accessor-raise");
+                let call = self.acc_call(this, args, ret, raise);
+                // Rule R-FRESH-ROOT: the birth call of the layout's first
+                // origin is the call's program site.
+                self.calls[call as usize].site = self.tok_call_site(call, origin);
+                self.symbol_calls.insert(key, (call, this));
+                (call, this, true)
+            }
+        };
+        self.add_tok(this, origin);
+        let c = &self.calls[call as usize];
+        let (ret, raise, arg) = (c.ret, c.region, c.args.first().copied());
+        self.edge(raise, region);
+        match act {
+            ChainAct::Load(dst, _) => self.edge(ret, dst),
+            ChainAct::Call(call) => self.bind_via(ret, call, origin),
+            ChainAct::Store(src, _) => self.edge(src, arg.expect("a setter's argument")),
+            ChainAct::Lookup { .. } => unreachable!("a descriptor query runs no accessor"),
+        }
+        if made {
+            self.cons(callee, Cons::Call { call });
+        }
     }
 
     /// What a call of `get` with `this` = the objects of node `this` returns
@@ -844,6 +920,7 @@ impl Model {
             site: call,
             region: self.thrown,
             fwd_of: None,
+            own_to: None,
         });
         self.why_mint(call, None, u32::MAX);
         self.cons(callee, Cons::Call { call });
@@ -873,14 +950,14 @@ impl Model {
             site: call,
             region: self.thrown,
             fwd_of: None,
+            own_to: None,
         });
         self.why_mint(call, Some(g), u32::MAX);
         self.cons(d.get, Cons::Call { call });
     }
 
     /// E5 exact key set: the keys a define's key node `k` may be, when it
-    /// holds only String constants, finitely many (`Node::strs`, exact:
-    /// `STRS_K` is unbounded). ToPropertyKey of a String is that String
+    /// holds only String constants, finitely many (`Node::strs`, exact). ToPropertyKey of a String is that String
     /// (ECMA-262 7.1.19), so the define names one of them (20.1.2.4 step 2).
     /// `navigator` keeps the computed path (its reads take the define field,
     /// `global_def_nav_read`); any other node: `None`, a computed key. The
@@ -896,7 +973,7 @@ impl Model {
     }
 
     /// The keys key node `k` may be when it holds only String constants,
-    /// finitely many (`Node::strs`, exact: `STRS_K` is unbounded); else `None`.
+    /// finitely many (`Node::strs`, exact); else `None`.
     pub(super) fn const_str_keys(&mut self, k: NodeId) -> Option<Vec<Atom>> {
         let kn = &self.nodes[k as usize];
         if !kn.pts.is_empty() || kn.prim != prim::STR {
@@ -945,6 +1022,7 @@ impl Model {
                     site: call,
                     region: self.thrown,
                     fwd_of: None,
+                    own_to: None,
                 });
                 self.why_mint(call, Some(g), u32::MAX);
                 self.cons(d.get, Cons::Call { call });
@@ -973,7 +1051,7 @@ impl Model {
 
     /// May node `n` (a descriptor's `get` or `set`) hold a function: ⊤, a
     /// program function, or a callable builtin (`accessor_callable`)?
-    fn may_hold_callable(&self, n: NodeId) -> bool {
+    pub(super) fn may_hold_callable(&self, n: NodeId) -> bool {
         self.nodes[n as usize]
             .pts
             .to_sorted()
@@ -997,8 +1075,7 @@ impl Model {
         // store of `value` under any key, a write whose value the solver
         // names (a read of a declared key takes the declared value and it).
         // No accessor is installed, so no E5 HARD.
-        let host = !self.unit_mode
-            && !d.accessor
+        let host = !d.accessor
             && !self.may_hold_callable(d.get)
             && !self.may_hold_callable(d.set)
             && matches!(self.toks[t as usize],
@@ -1021,6 +1098,7 @@ impl Model {
                 _ => vec![None],
             };
             for a in keys {
+                self.enum_member_defined(t, a);
                 if let Some(&h) = self.define_any_host.get(&(d.id(), a)) {
                     self.add_tok(h, t);
                     continue;
@@ -1041,20 +1119,100 @@ impl Model {
             }
             return;
         }
-        if let Some(&h) = self.define_any_old.get(&d.id()) {
-            self.add_tok(h, t);
-            return;
+        self.define_any_marks(d, t, false);
+    }
+
+    /// Rule R-ANNEXB-ANY: `o.__defineGetter__(k, f)` / `__defineSetter__`
+    /// under a key that may be any name. ECMA-262 B.2.2.2 / B.2.2.3 define
+    /// an accessor under ToPropertyKey(k) when `f` is callable (step 2, else
+    /// a TypeError and no define). Which key, and which of the functions
+    /// `f` may be, is one unknown accessor per receiver: each receiver
+    /// (`define_any_marks`) has an accessor of unknown function value under
+    /// any key, and the functions escape, so that value may be any of them,
+    /// run with any `this` and arguments. A call of any method of
+    /// `Object.prototype` (a member read under an unknown key) reaches here
+    /// with every function its second argument holds: naming each as the
+    /// accessor of each key of each receiver made the result of every
+    /// function a value of every field, and so again a receiver, a function
+    /// and an argument of such a call.
+    fn unknown_annexb_accessor(&mut self, d: DefineAny) {
+        let (h, _) = self.define_any_old[&(d.id(), true)];
+        let star = self.atom(crate::STAR_KEY);
+        let reason = self.reason("E5 __defineGetter__ argument");
+        for (from, setter) in [(d.get, false), (d.set, true)] {
+            let fs: Vec<Tok> = self.nodes[from as usize]
+                .pts
+                .to_sorted()
+                .into_iter()
+                .filter(|&f| crate::builtins::accessor_callable(self, f))
+                .collect();
+            if fs.is_empty() {
+                continue;
+            }
+            self.cons(
+                h,
+                Cons::AccessorInstall {
+                    key: star,
+                    f: TOP,
+                    setter,
+                    from,
+                },
+            );
+            for f in fs {
+                if f != TOP {
+                    self.escape(f, reason);
+                }
+            }
         }
-        let h = self.node_l("define-any-holder");
-        self.define_any_old.insert(d.id(), h);
+    }
+
+    /// The holder node of computed-key define `d` takes receiver `t`, with
+    /// the marks of a define under any key. `unknown`: no function of `d` is
+    /// installed by name (`unknown_annexb_accessor`).
+    fn define_any_marks(&mut self, d: DefineAny, t: Tok, unknown: bool) {
+        // On an ordinary object of the program the define writes what the
+        // descriptor names, under any key: the store and the accessors
+        // below, and `undefined` for an accessor without `get` (10.1.8.1
+        // step 6). The rule runs again as `get` and `set` grow.
+        let named = self.ordinary_symbol_holder(t);
+        if named {
+            if self.any_define_marked.insert((d.id(), t)) {
+                self.mark_hard_any_define(t, d.reason);
+            }
+            if self.nodes[d.get as usize].prim & prim::UNDEF != 0 || self.may_hold_callable(d.set) {
+                let any = self.any_key_node(t);
+                self.add_prim(any, prim::UNDEF);
+            }
+        }
+        let (h, hard) = match self.define_any_old.get(&(d.id(), unknown)) {
+            Some(&hs) => hs,
+            None => {
+                let h = self.node_l("define-any-holder");
+                let hard = self.node_l("define-any-hard");
+                self.define_any_old.insert((d.id(), unknown), (h, hard));
+                self.cons(
+                    hard,
+                    Cons::Hard {
+                        kind: Hard::E5DefineProperty,
+                        reason: d.reason,
+                    },
+                );
+                if !unknown {
+                    self.define_any_installs(d, h);
+                }
+                (h, hard)
+            }
+        };
+        if !named {
+            self.add_tok(hard, t);
+        }
         self.add_tok(h, t);
-        self.cons(
-            h,
-            Cons::Hard {
-                kind: Hard::E5DefineProperty,
-                reason: d.reason,
-            },
-        );
+    }
+
+    /// The writes of a computed-key define on its receivers `h`: the
+    /// descriptor's value under any key, its get / set under the
+    /// computed-key star.
+    fn define_any_installs(&mut self, d: DefineAny, h: NodeId) {
         if !d.accessor {
             self.cons(
                 h,
@@ -1136,8 +1294,7 @@ impl Model {
         o: NodeId,
         descs: NodeId,
         value: NodeId,
-        site: SiteId,
-        reason: u32,
+        DefineAt { site, reason }: DefineAt,
         [got, this]: [NodeId; 2],
     ) {
         // Rule U8-OWN: each own computed key of the map defines that key of

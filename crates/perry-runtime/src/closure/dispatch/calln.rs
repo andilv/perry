@@ -9,7 +9,8 @@
 //! bound calls use the per-arity dispatcher that routes bound
 //! methods/functions, rest bundling, arity padding and the direct body call,
 //! threading the receiver to the body as its `this` parameter
-//! (`perry_abi::JS_BODY_THIS_PARAM`).
+//! (`perry_abi::JS_BODY_THIS_PARAM`). That second group has no compiled
+//! prologue to check the stack, so each way into such a body checks it once.
 //!
 //! The hot-loop counterpart -- resolve a closure ONCE and call it directly for
 //! the rest of the loop -- lives in the sibling `direct` module (#8180).
@@ -22,7 +23,7 @@ macro_rules! closure_call_dispatch {
         /// Route one closure call with a known receiver: a plain body takes
         /// the call as it is, anything else goes down the ladder.
         #[inline(always)]
-        pub(crate) fn $dispatch(closure: *const ClosureHeader, this: JsThis $(, $a: f64)*, checked: Option<&crate::closure::JsFunctionInfo>) -> f64 {
+        pub(crate) fn $dispatch(closure: *const ClosureHeader, this: JsThis, [$($a),*]: [f64; $n], checked: Option<&crate::closure::JsFunctionInfo>) -> f64 {
             let info = match checked {
                 Some(info) => info,
                 None => {
@@ -42,6 +43,10 @@ macro_rules! closure_call_dispatch {
             if let Some(entry) = info.call_entry() {
                 return unsafe { crate::closure::body_call::call_entry_cells(closure, entry, this, &[$(std::cell::UnsafeCell::new($a)),*]) };
             }
+            // The out-of-line ladder ran the point before it came here.
+            if checked.is_none() {
+                crate::gc::value_call_point(closure, this, || -> [f64; $n] { [$($a),*] });
+            }
             match resolve_strategy(info).kind() {
                 DispatchKind::BoundMethod => unsafe {
                     dispatch_bound_method(closure, this, &[$($a),*])
@@ -55,9 +60,10 @@ macro_rules! closure_call_dispatch {
                 DispatchKind::Arity(declared) if arity_needs_dispatch(declared, $n) => unsafe {
                     dispatch_with_arity(closure, func_ptr, this, &[$($a),*], declared)
                 },
-                _ => unsafe {
-                    crate::closure::body_call::js_body_call!(func_ptr, closure, this $(, $a)*)
-                },
+                _ => {
+                    crate::stack_guard::check_native_stack();
+                    unsafe { crate::closure::body_call::js_body_call!(func_ptr, closure, this $(, $a)*) }
+                }
             }
         }
     };
@@ -78,6 +84,7 @@ macro_rules! native_bound_call {
                 == crate::closure::FN_BUILTIN
                 && !arity_needs_dispatch(u32::from(entry.params), argc as u32)
             {
+                crate::stack_guard::check_native_stack();
                 let operand = crate::value::JSValue::from_bits(js_closure_get_capture_f64($closure, 1).to_bits())
                     .as_pointer::<ClosureHeader>();
                 let body = unsafe { crate::closure::body_call::js_body_fn!(entry.code; $receiver $(, $arg)*) };
@@ -90,14 +97,30 @@ macro_rules! native_bound_call {
     };
 }
 
+/// The absent arguments the per-arity entry passes to a builtin's body.
+const PADDED_ARGS: u32 = 2;
+
+/// Is `info` the record of a runtime builtin with fixed parameters that a call
+/// of `argc` arguments fills with at most [`PADDED_ARGS`] absent ones? The
+/// entry enters its body at once, after the stack check that body has not. A
+/// bound value's record and a body that collects its arguments are neither.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+fn enters_builtin_body(info: &crate::closure::JsFunctionInfo, argc: u32) -> bool {
+    info.flags & (crate::closure::FN_BUILTIN | crate::closure::FN_REST_MASK)
+        == crate::closure::FN_BUILTIN
+        && u32::from(info.params) <= argc + PADDED_ARGS
+}
+
 /// Define the per-arity entry `js_closure_call{N}`.
 ///
 /// Where the target has guaranteed tail calls, a plain body is reached with
 /// `become`: one validation, one compare of the body's `plain_params`, then a
 /// jump with the caller's argument registers untouched, so the entry leaves
 /// no frame behind and the body returns straight to the compiled caller.
-/// Other compiled calls enter the callee's argument-vector entry. Legacy and
-/// bound values jump to the out-of-line ladder (`$slow`), which routes them
+/// Other compiled calls enter the callee's argument-vector entry. A builtin
+/// with fixed parameters is entered here ([`enters_builtin_body`]). Bound
+/// values and the rest jump to the out-of-line ladder (`$slow`), which routes them
 /// exactly as [`closure_call_dispatch!`] does. wasm keeps the call: its
 /// `return_call` needs a target feature perry does not enable.
 ///
@@ -121,7 +144,7 @@ macro_rules! closure_call_entry {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             {
                 let Some(info) = crate::closure::closure_info(closure) else {
-                    return $dispatch(closure, this $(, $a)*, None);
+                    return $dispatch(closure, this, [$($a),*], None);
                 };
                 cteval_callee!("js_closure_call", info);
                 if plain_admits(info, $n) {
@@ -133,11 +156,21 @@ macro_rules! closure_call_entry {
                 if let Some(entry) = info.call_entry() {
                     return unsafe { crate::closure::body_call::call_entry_cells(closure, entry, this, &[$(std::cell::UnsafeCell::new($a)),*]) };
                 }
+                if enters_builtin_body(info, $n) {
+                    // As in `$slow`: the body may create a native handle.
+                    crate::gc::value_call_point(closure, this, || -> [f64; $n] { [$($a),*] });
+                    crate::stack_guard::check_native_stack();
+                    let absent = f64::from_bits(crate::value::TAG_UNDEFINED);
+                    // SAFETY: a fixed-parameter body of the live function
+                    // object `closure`, which reads no argument past the ones
+                    // passed here.
+                    return unsafe { crate::closure::body_call::js_body_call!(info.code, closure, this $(, $a)*, absent, absent) };
+                }
                 become $slow(closure, this $(, $a)*)
             }
             #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             {
-                $dispatch(closure, this $(, $a)*, None)
+                $dispatch(closure, this, [$($a),*], None)
             }
         }
 
@@ -146,13 +179,21 @@ macro_rules! closure_call_entry {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         #[inline(never)]
         extern $abi fn $slow(closure: *const ClosureHeader, this: JsThis $(, $a: f64)*) -> f64 {
+            // Owed foreign releases run before native code that may create
+            // more (R-RELEASE-ENTRY). `closure` and the arguments are in this
+            // frame.
+            crate::gc::value_call_point(closure, this, || -> [f64; $n] { [$($a),*] });
             // The entry validated this exact live closure and declined its
-            // plain call before tail-jumping here. No allocation, safepoint
-            // or user code separates that proof from this immutable info
-            // load, so neither admission needs to be repeated.
+            // plain call before tail-jumping here. A cell does not move and its
+            // info is immutable, so neither admission needs to be repeated.
             let info = unsafe { &*(*closure).info };
             native_bound_call!(closure, info; $($a),*);
-            $dispatch(closure, this $(, $a)*, Some(info))
+            if info.flags & crate::codegen_abi::FN_REST_NATIVE_ARGS != 0 {
+                crate::stack_guard::check_native_stack();
+                // SAFETY: the flag states the body's ABI, and `closure` is live.
+                return unsafe { crate::closure::registry::call_native_args_body(closure, info.code, this, &[$($a),*]) };
+            }
+            $dispatch(closure, this, [$($a),*], Some(info))
         }
     };
 }
@@ -292,6 +333,7 @@ pub(super) unsafe fn dispatch_body_slice(
         }
         return crate::closure::body_call::call_entry_slice(closure, entry, this, args);
     }
+    crate::gc::value_call_point(closure, this, || args);
     match resolve_strategy(info).kind() {
         DispatchKind::BoundMethod => dispatch_bound_method(closure, this, args),
         DispatchKind::BoundFunction => dispatch_bound_function(closure, args),
@@ -385,6 +427,48 @@ mod plain_call_tests {
             unsafe { dispatch_body_slice(closure, info, undefined, &[3.0; 2048]) },
             3.0
         );
+    }
+
+    /// A builtin with fixed parameters is entered with `undefined` for the
+    /// parameters the call leaves out; one that misses more than the entry pads
+    /// takes the ladder, which answers the same.
+    #[test]
+    fn a_builtin_body_reads_undefined_past_the_arguments() {
+        extern "C" fn count_present(
+            _: *const crate::closure::ClosureHeader,
+            _: crate::closure::JsThis,
+            a: f64,
+            b: f64,
+            c: f64,
+        ) -> f64 {
+            [a, b, c]
+                .iter()
+                .filter(|v| v.to_bits() != crate::value::TAG_UNDEFINED)
+                .count() as f64
+        }
+        let info = crate::fn_info!(count_present, 3; with_flags(crate::closure::FN_BUILTIN));
+        let closure = crate::closure::js_closure_alloc(info, 0);
+        let this = crate::closure::plain_call_receiver();
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(|argc| enters_builtin_body(unsafe { &*info }, argc)),
+            [false, true, true, true, true]
+        );
+        assert_eq!(js_closure_call0(closure, this), 0.0);
+        assert_eq!(js_closure_call1(closure, this, 1.0), 1.0);
+        assert_eq!(js_closure_call2(closure, this, 1.0, 1.0), 2.0);
+        assert_eq!(js_closure_call3(closure, this, 1.0, 1.0, 1.0), 3.0);
+        assert_eq!(js_closure_call4(closure, this, 1.0, 1.0, 1.0, 1.0), 3.0);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        for info in [
+            &crate::closure::BOUND_FUNCTION_INFO,
+            &crate::closure::BOUND_METHOD_INFO,
+            unsafe {
+                &*crate::fn_info!(count_present, 3; with_rest(2), with_flags(crate::closure::FN_BUILTIN))
+            },
+        ] {
+            assert!(!enters_builtin_body(info, 16));
+        }
     }
 
     /// Only a compiled body is plain: a bound value, a body with a rest kind

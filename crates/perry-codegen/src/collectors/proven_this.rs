@@ -1,5 +1,5 @@
-//! Representation-selection Phase 5a (RFC `docs/representation-selection-rfc.md`
-//! §4 Object row, §5.4, §5.6): the **proven `this`** of a class method.
+//! Representation-selection Phase 5a (`internals/representation.md`
+//! §4, §13): the **proven `this`** of a class method.
 //!
 //! ## The proof already exists — this phase stops discarding it
 //!
@@ -96,7 +96,7 @@
 //! by construction, may have happened in a module this one never looked at.
 //!
 //! Confirmed empirically, not just by proof-reading:
-//! `tests/parity/language/object/test_issue_7143_delete_barrier_cross_module.ts` (+
+//! `tests/parity/language/object/delete-barrier-cross-module.ts` (+
 //! `tests/fixtures/programs/fixtures/issue_7143_pkg/shared.ts`) is exactly this shape — a
 //! `delete` in the importing module, then a call back into the declaring
 //! module on the mutated instance — and the emitted `--trace llvm` IR shows
@@ -116,23 +116,22 @@ use std::collections::{HashMap, HashSet};
 use perry_hir::types::Type;
 use perry_hir::{Class, Expr, Function, Stmt};
 
-use super::ptr_shape::{
-    chain_admissible, chain_classes, chain_field_names, chain_method_map, ptr_shape_locals_enabled,
-    PtrShapeLocal, ThisFlowAnalysis,
-};
 use super::ModuleDispatchFacts;
+use super::ptr_shape::{
+    PtrShapeLocal, ThisFlowAnalysis, chain_admissible, chain_classes, chain_field_names,
+    chain_method_map, ptr_shape_locals_enabled,
+};
 
 /// `PERRY_PTR_SHAPE_THIS` gate. Enabled by default; `=0`/`off`/`false`
 /// disables proven-`this` method clones (every `this.field` keeps today's
-/// guarded lowering). Keyed into the object cache (`object_cache.rs`).
+/// guarded lowering). Keyed into the object cache (`object_cache.rs`). A build
+/// that is not for speed has none.
 pub fn ptr_shape_this_enabled() -> bool {
     use std::sync::OnceLock;
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_PTR_SHAPE_THIS").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
+        crate::linker::builds_for_speed()
+            && perry_hir::fact_flags::switch_on("PERRY_PTR_SHAPE_THIS")
     })
 }
 
@@ -472,13 +471,11 @@ fn rewrite_array_field_reads(expr: &mut Expr, aliases: &HashMap<String, (u32, Ty
     if let Expr::PropertyGet {
         object, property, ..
     } = expr
+        && matches!(object.as_ref(), Expr::This)
+        && let Some((id, _)) = aliases.get(property)
     {
-        if matches!(object.as_ref(), Expr::This) {
-            if let Some((id, _)) = aliases.get(property) {
-                *expr = Expr::LocalGet(*id);
-                return;
-            }
-        }
+        *expr = Expr::LocalGet(*id);
+        return;
     }
     // A nested ordinary function has its own dynamic `this`. A lexical arrow
     // that mentioned the method receiver was already rejected by
@@ -889,12 +886,13 @@ mod tests {
         // Naming + emission + the two proven call sites. `string_pool.rs`
         // and `class_declarations.rs` are deliberately ABSENT: a class's
         // declaration must only ever hold the public symbol.
-        let allowed: [&str; 14] = [
+        let allowed: [&str; 15] = [
             "collectors/proven_this.rs",                         // this test
             "expr/family_guard_tests.rs",                        // tower precondition IR assertions
             "inprocess/equivalent_shape_bodies.rs",              // exact direct-capability aliasing
             "inprocess/loop_alignment.rs",                       // alias alignment IR fixture only
             "inprocess/inline_frames_tests.rs",                  // inline-chain IR fixtures only
+            "inprocess/direct_object_tests.rs",                  // inline-chain IR fixture only
             "gc_map_tests.rs", // COFF stack-map assembly fixture only
             "collectors/proven_this_routing_tests.rs", // routing IR ratchet
             "codegen/guarded_undefined_method_tests.rs", // wrapper IR assertions

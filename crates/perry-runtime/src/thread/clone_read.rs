@@ -8,9 +8,11 @@
 
 use std::ptr;
 
-use super::{fs_thread_codec, store_thread_array_slot, store_thread_object_field};
-use super::{CloneMessage, CloneNode, CloneSlot, SerializedValue, VIEW_KIND_DATA_VIEW};
 use super::{BIGINT_TAG, POINTER_MASK, TAG_UNDEFINED};
+use super::{CloneMessage, CloneNode, CloneSlot, SerializedValue, VIEW_KIND_DATA_VIEW};
+use super::{
+    fs_thread_codec, key_thread_codec, store_thread_array_slot, store_thread_object_field,
+};
 use crate::codegen_abi::LayoutWord;
 use crate::gc::{RuntimeHandle, RuntimeHandleScope};
 use crate::value::{JSValue, POINTER_TAG};
@@ -27,13 +29,43 @@ pub unsafe fn deserialize_nanbox_on_current_thread(sv: &SerializedValue) -> u64 
     deserialize_message(sv, false).0
 }
 
+unsafe fn unreadable_message() -> crate::error::CoreError {
+    crate::error::CoreError::error(heap_string(b"Unable to deserialize cloned data."))
+}
+
+/// Asynchronous receivers deliver a failed read as `messageerror`.
+///
+/// # Safety
+/// `sv` must satisfy the writer's rules, as in `deserialize_nanbox_on_current_thread`.
+pub unsafe fn deserialize_message_event(
+    sv: &SerializedValue,
+    include_ports: bool,
+) -> (&'static str, f64, f64) {
+    if matches!(sv, SerializedValue::UnreadableMessage(_)) {
+        return (
+            "messageerror",
+            unreadable_message().value(),
+            f64::from_bits(TAG_UNDEFINED),
+        );
+    }
+    let (data, ports) = deserialize_message(sv, include_ports);
+    ("message", f64::from_bits(data), f64::from_bits(ports))
+}
+
+/// # Safety
+/// `sv` must satisfy the writer's rules, as in `deserialize_nanbox_on_current_thread`.
 pub unsafe fn deserialize_message(sv: &SerializedValue, include_ports: bool) -> (u64, u64) {
+    if matches!(sv, SerializedValue::UnreadableMessage(_)) {
+        crate::exception::throw_core(unreadable_message());
+    }
     #[cfg(perry_gc_instruments)]
     let _timer = super::clone_timing::CloneTimer::new("deserialize");
     let scope = RuntimeHandleScope::new();
     let mut reader = Reader {
         scope: &scope,
-        made: Vec::new(),
+        made: crate::gc::RootedSlice::new(),
+        kinds: Vec::new(),
+        keep: crate::gc::RootedSlice::new(),
         ports: Vec::new(),
         message: None,
         shapes: Vec::new(),
@@ -73,15 +105,19 @@ fn remembers(sv: &SerializedValue) -> bool {
             | SerializedValue::Array(_)
             | SerializedValue::Object { .. }
             | SerializedValue::Closure { .. }
+            | SerializedValue::Class { .. }
+            | SerializedValue::ClassEvaluation { .. }
             | SerializedValue::Date(_)
             | SerializedValue::Uint8Array(_)
             | SerializedValue::ArrayBuffer(_)
+            | SerializedValue::ResizableArrayBuffer(..)
             | SerializedValue::TransferredArrayBuffer(_)
             | SerializedValue::View { .. }
             | SerializedValue::Map(_)
             | SerializedValue::Set(_)
             | SerializedValue::Error { .. }
             | SerializedValue::RegExp { .. }
+            | SerializedValue::Key(_)
     )
 }
 
@@ -122,7 +158,11 @@ struct Reader<'s, 'm> {
     shapes: Vec<(RuntimeHandle<'s>, u32)>,
     strings: Vec<Option<RuntimeHandle<'s>>>,
     scope: &'s RuntimeHandleScope,
-    made: Vec<(RuntimeHandle<'s>, Made)>,
+    // `fill` sets these handles: they are the rooted cells themselves.
+    made: crate::gc::RootedSlice<'s>,
+    kinds: Vec<Made>,
+    // Names the handles `ports`, `shapes` and `strings` hold.
+    keep: crate::gc::RootedSlice<'s>,
 }
 
 impl<'s, 'm> Reader<'s, 'm> {
@@ -133,7 +173,7 @@ impl<'s, 'm> Reader<'s, 'm> {
         let value = crate::messaging::port_transport::adopt(&self.message.unwrap().ports[index])
             .map(crate::messaging::port_transfer::adopt)
             .unwrap_or_else(|| f64::from_bits(TAG_UNDEFINED));
-        let root = self.scope.root_nanbox_f64(value);
+        let root = self.scope.root_nanbox_f64(value).held(&mut self.keep);
         let bits = root.get_nanbox_u64();
         self.ports[index] = Some(root);
         bits
@@ -143,21 +183,22 @@ impl<'s, 'm> Reader<'s, 'm> {
     #[optimize(size)]
     fn reserve(&mut self) -> usize {
         let handle = self.scope.root_nanbox_u64(TAG_UNDEFINED);
-        self.made.push((handle, Made::Value));
+        self.made.push(handle);
+        self.kinds.push(Made::Value);
         self.made.len() - 1
     }
 
     #[inline(never)]
     #[optimize(size)]
     fn fill(&mut self, slot: usize, bits: u64, made: Made) {
-        self.made[slot].0.set_nanbox_u64(bits);
-        self.made[slot].1 = made;
+        self.made[slot].set_nanbox_u64(bits);
+        self.kinds[slot] = made;
     }
 
     #[inline(never)]
     #[optimize(size)]
     fn get(&self, slot: usize) -> u64 {
-        self.made[slot].0.get_nanbox_u64()
+        self.made[slot].get_nanbox_u64()
     }
 
     #[optimize(size)]
@@ -169,7 +210,17 @@ impl<'s, 'm> Reader<'s, 'm> {
     /// ArrayBuffer now and remember it.
     #[optimize(size)]
     unsafe fn resolve(&mut self, slot: usize) -> u64 {
-        let buffer = match self.made[slot].1 {
+        if let Made::Value = self.kinds[slot] {
+            return self.get(slot);
+        }
+        self.view_backing(slot)
+    }
+
+    /// The ArrayBuffer of the view in `slot`, which owns its bytes.
+    #[inline(never)]
+    #[optimize(size)]
+    unsafe fn view_backing(&mut self, slot: usize) -> u64 {
+        let buffer = match self.kinds[slot] {
             Made::Value => return self.get(slot),
             Made::BytesOfUint8Array => {
                 crate::buffer::ensure_buffer_ab_alias(self.ptr::<u8>(slot) as usize)
@@ -185,6 +236,7 @@ impl<'s, 'm> Reader<'s, 'm> {
 
     #[optimize(size)]
     unsafe fn value(&mut self, sv: &'m SerializedValue) -> u64 {
+        crate::stack_guard::check_native_stack();
         if let SerializedValue::Message { root, data } = sv {
             self.prepare_message(data);
             return self.value(root);
@@ -200,17 +252,19 @@ impl<'s, 'm> Reader<'s, 'm> {
                 crate::array::js_array_from_f64(bits.as_ptr().cast(), bits.len() as u32).cast(),
             )
             .bits(),
-            SerializedValue::Message { .. } => unreachable!(),
+            SerializedValue::Message { .. } | SerializedValue::UnreadableMessage(_) => {
+                unreachable!()
+            }
             SerializedValue::StringRef(index) => self.string(*index as usize),
             SerializedValue::ShapeObject { shape, start } => {
-                return self.shape_object(slot.unwrap(), *shape as usize, *start as usize)
+                return self.shape_object(slot.unwrap(), *shape as usize, *start as usize);
             }
             SerializedValue::SlotArray {
                 start,
                 len,
                 properties,
             } => {
-                return self.slot_array(slot.unwrap(), *start as usize, *len as usize, *properties)
+                return self.slot_array(slot.unwrap(), *start as usize, *len as usize, *properties);
             }
             SerializedValue::Inline(bits) => *bits,
             SerializedValue::Hole => crate::value::TAG_HOLE,
@@ -223,7 +277,7 @@ impl<'s, 'm> Reader<'s, 'm> {
             // #2089: a fresh DateCell in this thread's arena.
             SerializedValue::Date(ts) => crate::date_hook_slots::alloc_date_cell(*ts).to_bits(),
             SerializedValue::Array(elements) => {
-                return self.array(slot.unwrap(), ArrayElements::Values(elements))
+                return self.array(slot.unwrap(), ArrayElements::Values(elements));
             }
             SerializedValue::Object {
                 final_constfn,
@@ -239,26 +293,43 @@ impl<'s, 'm> Reader<'s, 'm> {
                     *parent_class_id,
                     fields,
                     keys.as_deref(),
-                )
+                );
             }
             SerializedValue::Closure {
                 info,
                 capture_count,
                 captures,
             } => return self.closure(slot.unwrap(), *info, *capture_count, captures),
+            SerializedValue::Class {
+                class_id,
+                state,
+                parent,
+            } => return self.class(slot.unwrap(), *class_id, *state, parent.as_deref()),
+            SerializedValue::ClassEvaluation {
+                class_id,
+                parent,
+                captures,
+                fields,
+            } => {
+                return self.class_evaluation(
+                    slot.unwrap(),
+                    *class_id,
+                    parent.as_deref(),
+                    captures.as_deref(),
+                    fields,
+                );
+            }
             SerializedValue::BoxedCapture(inner) => {
                 // The allocator roots its input; the closure's slot owns the box.
                 let value = self.value(inner);
                 return POINTER_TAG | crate::r#box::js_box_alloc_bits(value as i64) as u64;
             }
             SerializedValue::ScopeCapture(slots) => return self.scope_capture(slots),
-            SerializedValue::Uint8Array(bytes) => owned_uint8array(bytes),
-            SerializedValue::ArrayBuffer(bytes) => array_buffer(bytes),
-            SerializedValue::TransferredArrayBuffer(store) => {
-                let buffer = crate::buffer::buffer_adopt_backing(store.take(), store.length);
-
-                JSValue::pointer(buffer as *const u8).bits()
-            }
+            SerializedValue::Uint8Array(_)
+            | SerializedValue::ArrayBuffer(_)
+            | SerializedValue::ResizableArrayBuffer(..)
+            | SerializedValue::TransferredArrayBuffer(_)
+            | SerializedValue::SharedArrayBuffer { .. } => rebuilt_byte_cell(sv),
             SerializedValue::View {
                 kind,
                 buffer,
@@ -279,7 +350,7 @@ impl<'s, 'm> Reader<'s, 'm> {
                     message.as_deref(),
                     stack.as_deref(),
                     cause.as_deref(),
-                )
+                );
             }
             SerializedValue::RegExp { source, flags } => self.regexp(source, flags),
             SerializedValue::DetachedFileHandle => match fs_thread_codec() {
@@ -288,12 +359,11 @@ impl<'s, 'm> Reader<'s, 'm> {
                 // process-wide.
                 None => TAG_UNDEFINED,
             },
-            SerializedValue::SharedArrayBuffer { addr } => {
-                // Same process-global store (#4913), no copy. Its header
-                // carries the SharedArrayBuffer brand (#10694), so this
-                // thread's checks recognise it without registering it.
-                JSValue::pointer(crate::shared_sab::wrap_shared_sab(*addr).cast::<u8>()).bits()
-            }
+            SerializedValue::Key(key) => match key_thread_codec() {
+                Some(codec) => (codec.build)(key.clone()).to_bits(),
+                // Set before the first key exists, process-wide.
+                None => TAG_UNDEFINED,
+            },
             // The boundary rejects these before anything is read.
             SerializedValue::Unsupported(_) => TAG_UNDEFINED,
         };
@@ -319,7 +389,8 @@ impl<'s, 'm> Reader<'s, 'm> {
                 )
             });
             let id = crate::object::shapes::object_shape_stamp(seed);
-            self.shapes.push((self.scope.root_raw_mut_ptr(seed), id.0));
+            self.shapes
+                .push((self.scope.root_raw_mut_ptr(seed).held(&mut self.keep), id.0));
         }
     }
 
@@ -342,7 +413,7 @@ impl<'s, 'm> Reader<'s, 'm> {
             return handle.get_nanbox_u64();
         }
         let bits = string_bits(&self.message.unwrap().strings[index]);
-        self.strings[index] = Some(self.scope.root_nanbox_u64(bits));
+        self.strings[index] = Some(self.scope.root_nanbox_u64(bits).held(&mut self.keep));
         bits
     }
 
@@ -523,6 +594,87 @@ impl<'s, 'm> Reader<'s, 'm> {
     }
 
     #[optimize(size)]
+    unsafe fn class(
+        &mut self,
+        slot: usize,
+        class_id: u32,
+        state: u64,
+        parent: Option<&'m SerializedValue>,
+    ) -> u64 {
+        // Born old and pinned: the address holds across the parent's read.
+        let class = crate::object::class_value::class_value_in_state(class_id, state);
+        self.fill(slot, JSValue::pointer(class.cast()).bits(), Made::Value);
+        if let Some(parent) = parent {
+            let parent = self.value(parent);
+            crate::object::class_value::constructor_parent_store(class, parent);
+        }
+        self.get(slot)
+    }
+
+    /// Evaluate a class as `ClassExprFresh` does, in its order: the object, the
+    /// captured variables, the static fields.
+    #[cold]
+    #[optimize(size)]
+    unsafe fn class_evaluation(
+        &mut self,
+        slot: usize,
+        class_id: u32,
+        parent: Option<&'m SerializedValue>,
+        captures: Option<&'m [SerializedValue]>,
+        fields: &'m [(Vec<u8>, bool, SerializedValue)],
+    ) -> u64 {
+        use crate::object::field_get_set as class;
+        let parent = parent.map_or(TAG_UNDEFINED, |parent| self.value(parent));
+        let takes = |name: &[u8]| u32::from(fields.iter().any(|(known, ..)| known == name));
+        let obj = class::js_class_evaluation_object_with_parent(
+            class_id,
+            fields.len() as u32,
+            takes(b"length") | takes(b"name") << 1,
+            std::ptr::null(),
+            f64::from_bits(parent),
+        );
+        self.fill(slot, JSValue::pointer(obj as *const u8).bits(), Made::Value);
+        if let Some(captures) = captures {
+            let array = crate::array::js_array_alloc(captures.len() as u32);
+            let array = self.scope.root_raw_mut_ptr(array);
+            for capture in captures {
+                let value = f64::from_bits(self.value(capture));
+                let grown = array.with_mut_ptr(|array: *mut crate::array::ArrayHeader| {
+                    crate::array::js_array_push_f64(array, value)
+                });
+                array.set_raw_mut_ptr(grown);
+            }
+            let caps = || {
+                array.with_mut_ptr(|array: *mut crate::array::ArrayHeader| {
+                    crate::value::js_nanbox_pointer(array as i64)
+                })
+            };
+            let object = self.ptr::<u8>(slot) as i64;
+            class::js_class_object_set_ctor_caps(object, caps(), std::ptr::null());
+            crate::object::class_env::adopt_evaluation(
+                class_id,
+                f64::from_bits(self.get(slot)),
+                caps(),
+            );
+        }
+        for (name, private, value) in fields {
+            let value = self.scope.root_nanbox_u64(self.value(value));
+            let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
+            let object = self.ptr::<crate::object::ObjectHeader>(slot);
+            if *private {
+                crate::object::js_class_object_define_static_private(
+                    object,
+                    key,
+                    value.get_nanbox_f64(),
+                );
+            } else {
+                crate::object::js_object_set_field_by_name(object, key, value.get_nanbox_f64());
+            }
+        }
+        self.get(slot)
+    }
+
+    #[optimize(size)]
     unsafe fn scope_capture(&mut self, slots: &'m [SerializedValue]) -> u64 {
         let base = crate::r#box::scope::js_scope_alloc(slots.len() as i32, TAG_UNDEFINED as i64)
             as usize as *mut u8;
@@ -536,6 +688,7 @@ impl<'s, 'm> Reader<'s, 'm> {
         rooted.with_mut_ptr(|base: *mut u8| POINTER_TAG | base as u64)
     }
 
+    #[inline(never)]
     #[optimize(size)]
     unsafe fn view(
         &mut self,
@@ -543,51 +696,42 @@ impl<'s, 'm> Reader<'s, 'm> {
         kind: u8,
         buffer: &'m SerializedValue,
         byte_offset: u32,
-        length: u32,
+        length: Option<u32>,
     ) -> u64 {
-        let elem = if kind == VIEW_KIND_DATA_VIEW {
-            1
+        let (brand, elem) = if kind == VIEW_KIND_DATA_VIEW {
+            (crate::gc::GC_TYPE_BUFFER_DATA_VIEW, 1)
         } else {
-            crate::typedarray_hook_slots::elem_size_for_kind(kind)
+            (
+                crate::typedarray_hook_slots::type_for_kind(kind),
+                crate::typedarray_hook_slots::elem_size_for_kind(kind),
+            )
         };
-        // A view over all of a buffer seen for the first time owns its
-        // bytes; nothing can tell it from a view over a fresh ArrayBuffer.
-        if let SerializedValue::ArrayBuffer(bytes) = buffer {
-            if kind != VIEW_KIND_DATA_VIEW
-                && byte_offset == 0
-                && length as usize * elem == bytes.len()
-            {
-                let buffer_slot = self.reserve();
-                let (bits, made) = if kind == crate::typedarray_hook_slots::KIND_UINT8 {
-                    (owned_uint8array(bytes), Made::BytesOfUint8Array)
-                } else {
-                    (
-                        owned_typed_array(kind, length, bytes),
-                        Made::BytesOfTypedArray,
-                    )
-                };
-                self.fill(slot, bits, Made::Value);
-                self.fill(buffer_slot, bits, made);
-                return bits;
-            }
+        // Only a fixed-length buffer can collapse into its first full view.
+        if let (SerializedValue::ArrayBuffer(bytes), Some(length)) = (buffer, length)
+            && kind != VIEW_KIND_DATA_VIEW
+            && byte_offset == 0
+            && length as usize * elem == bytes.len()
+        {
+            let buffer_slot = self.reserve();
+            let (bits, made) = if kind == crate::typedarray_hook_slots::KIND_UINT8 {
+                (owned_uint8array(bytes), Made::BytesOfUint8Array)
+            } else {
+                (
+                    owned_typed_array(kind, length, bytes),
+                    Made::BytesOfTypedArray,
+                )
+            };
+            self.fill(slot, bits, Made::Value);
+            self.fill(buffer_slot, bits, made);
+            return bits;
         }
-        let buffer = f64::from_bits(self.value(buffer));
-        let offset = byte_offset as f64;
-        let length = length as f64;
-        let bits = if kind == VIEW_KIND_DATA_VIEW {
-            crate::buffer::js_data_view_new(buffer, offset, length).to_bits()
-        } else if kind == crate::typedarray_hook_slots::KIND_UINT8 {
-            let view = crate::buffer::js_uint8array_view(buffer, offset, length);
-            JSValue::pointer(view as *const u8).bits()
-        } else {
-            let view = crate::typedarray_hook_slots::js_typed_array_view(
-                kind as i32,
-                buffer,
-                offset,
-                length,
-            );
-            JSValue::pointer(view as *const u8).bits()
-        };
+        let buffer = (self.value(buffer) & POINTER_MASK) as usize;
+        let available = crate::buffer::store::length(buffer);
+        debug_assert!(byte_offset as usize + length.unwrap_or(0) as usize * elem <= available);
+        let count = length.unwrap_or_else(|| ((available - byte_offset as usize) / elem) as u32);
+        let view =
+            crate::buffer::store::new_view(brand, buffer, byte_offset, count, length.is_none());
+        let bits = JSValue::pointer(view.cast()).bits();
         self.fill(slot, bits, Made::Value);
         bits
     }
@@ -703,6 +847,37 @@ unsafe fn heap_string(bytes: &[u8]) -> *mut crate::string::StringHeader {
     )
 }
 
+/// The byte cell a message holds, in this thread's arena. The writer makes
+/// these forms only from a byte cell (`clone_write.rs`), so one exists.
+///
+/// This function, [`Reader::view`] and [`Reader::view_backing`] hold every
+/// allocation of a byte cell the reader makes. Never inlined: the byte-cell
+/// births check cuts its walk at the three
+/// (`scripts/gc_call_effects/byte_cell_births.txt`).
+#[inline(never)]
+#[optimize(size)]
+unsafe fn rebuilt_byte_cell(sv: &SerializedValue) -> u64 {
+    match sv {
+        SerializedValue::Uint8Array(bytes) => owned_uint8array(bytes),
+        SerializedValue::ArrayBuffer(bytes) => array_buffer(bytes),
+        SerializedValue::ResizableArrayBuffer(bytes, max) => {
+            let buffer =
+                crate::buffer::alloc_resizable_array_buffer(bytes.len() as i32, *max as i32);
+            fill_bytes(buffer.cast(), bytes)
+        }
+        SerializedValue::TransferredArrayBuffer(store) => {
+            JSValue::pointer(store.take_buffer().cast()).bits()
+        }
+        SerializedValue::SharedArrayBuffer { addr } => {
+            // Same process-global store (#4913), no copy. Its header
+            // carries the SharedArrayBuffer brand (#10694), so this
+            // thread's checks recognise it without registering it.
+            JSValue::pointer(crate::shared_sab::wrap_shared_sab(*addr).cast::<u8>()).bits()
+        }
+        _ => unreachable!(),
+    }
+}
+
 /// Perry's Uint8Array is a `BufferHeader` plus a brand; restore both (#10103).
 #[optimize(size)]
 unsafe fn owned_uint8array(bytes: &[u8]) -> u64 {
@@ -729,13 +904,17 @@ unsafe fn new_buffer(
 #[optimize(size)]
 unsafe fn owned_typed_array(kind: u8, length: u32, bytes: &[u8]) -> u64 {
     let ta = crate::typedarray_hook_slots::typed_array_alloc(kind, length);
+    fill_bytes(ta.cast(), bytes)
+}
+
+unsafe fn fill_bytes(ptr: *mut u8, bytes: &[u8]) -> u64 {
     if !bytes.is_empty() {
         crate::buffer::bytes::no_gc(|scope| {
-            let value = crate::value::js_nanbox_pointer(ta as i64);
+            let value = crate::value::js_nanbox_pointer(ptr as i64);
             let destination = crate::buffer::bytes::bytes_mut(value, scope)
-                .expect("fresh typed array must expose its bytes");
+                .expect("fresh byte store must expose its bytes");
             destination[..bytes.len()].copy_from_slice(bytes);
         });
     }
-    JSValue::pointer(ta as *const u8).bits()
+    JSValue::pointer(ptr).bits()
 }

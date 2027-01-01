@@ -95,9 +95,7 @@ pub(crate) unsafe fn fetch_subclass_handle_id(obj: usize) -> Option<i64> {
     if !crate::value::addr_class::is_plausible_heap_addr(obj) {
         return None;
     }
-    let Some(gc_header) = crate::value::addr_class::try_read_gc_header(obj) else {
-        return None;
-    };
+    let gc_header = crate::value::addr_class::try_read_gc_header(obj)?;
     if crate::gc_type_is_not_object!(gc_header.obj_type) {
         return None;
     }
@@ -243,6 +241,12 @@ pub(crate) fn is_fetch_subclass_body_method(name: &[u8]) -> bool {
     )
 }
 
+pub(crate) const CLASS_ID_BOXED_NUMBER: u32 = 0xFFFF_00D0;
+pub(crate) const CLASS_ID_BOXED_STRING: u32 = 0xFFFF_00D1;
+pub(crate) const CLASS_ID_BOXED_BOOLEAN: u32 = 0xFFFF_00D2;
+pub(crate) const CLASS_ID_BOXED_BIGINT: u32 = 0xFFFF_00D3;
+pub(crate) const CLASS_ID_BOXED_SYMBOL: u32 = 0xFFFF_00D4;
+
 // ── Topical sub-modules (issue #1103: keep every file < 2000 lines) ──
 mod accessors;
 pub(crate) use accessors::scan_accessor_receiver_override_root_mut;
@@ -258,11 +262,13 @@ mod class_object_template;
 #[cfg(test)]
 pub(crate) use class_object_template::js_class_evaluation_object;
 pub(crate) use class_object_template::{
-    class_object_add_internal_for, class_object_set_instance_layout, class_object_template_cell,
-    evaluation_instance_layout, record_instance_link, template_instance, InternalKey, TemplateCell,
-    TemplateInstance, CLASS_TEMPLATE_KEY,
+    CLASS_TEMPLATE_KEY, InternalKey, TemplateCell, TemplateInstance, class_object_add_internal_for,
+    class_object_set_instance_layout, class_object_template_cell, evaluation_instance_layout,
+    record_instance_link, set_static_method_home, static_method_value, template_instance,
 };
-mod crypto_key;
+pub(crate) use class_object_template::{
+    CTOR_CAPS_KEY, js_class_evaluation_object_with_parent, js_class_object_set_ctor_caps,
+};
 pub(crate) mod entries_shape;
 pub(crate) mod enumeration;
 mod exotic_named_read;
@@ -339,14 +345,15 @@ impl FieldLookupCaches {
 // `object/mod.rs`'s `pub use field_get_set::*`), and so sibling modules can
 // reach the cross-module helpers via their own `use super::*;`.
 pub(crate) use accessors::{
-    accessor_receiver_override_armed, accessor_receiver_override_begin,
-    accessor_receiver_override_end, accessor_receiver_override_take,
-    array_prototype_property_value, invoke_accessor_getter, invoke_accessor_setter,
+    accessor_receiver_or, accessor_receiver_override_armed, accessor_receiver_override_begin,
+    accessor_receiver_override_clear, accessor_receiver_override_end,
+    accessor_receiver_override_take, array_prototype_property_value,
+    debug_assert_accessor_receiver_disarmed, invoke_accessor_getter, invoke_accessor_setter,
     is_typed_array_prototype, js_object_get_key_field, object_accessor_at_with_live,
     object_field_at_with_live, object_key_field_at_with_keys, object_property_at_with_live,
     ordinary_object_prototype_property_value, own_accessor_get_by_bytes, own_data_field_by_name,
     primitive_builtin_prototype_property, primitive_object_prototype_accessor,
-    primitive_tagged_prototype_property, string_index_value,
+    primitive_tagged_prototype_property, store_object_key_field, string_index_value,
 };
 pub use accessors::{
     js_object_get_field, js_object_record_get_by_bytes, js_object_record_set_by_bytes,
@@ -358,24 +365,20 @@ pub(crate) use class_object_props::{
     class_object_prototype_value, class_object_registry_serves_static, class_object_source_text,
     define_class_object_own_properties,
 };
-pub(crate) use crypto_key::{
-    asymmetric_key_string_property, crypto_key_property_value, CLASS_ID_BOXED_BIGINT,
-    CLASS_ID_BOXED_BOOLEAN, CLASS_ID_BOXED_NUMBER, CLASS_ID_BOXED_STRING, CLASS_ID_BOXED_SYMBOL,
-};
 pub(crate) use enumeration::{
     canonical_array_index, canonical_array_index_bytes, ecma_own_key_order,
     instance_private_key_hidden, is_internal_runtime_key, is_internal_runtime_key_bytes,
     keys_contain_array_index, own_key_hidden_bytes, own_keys_may_hide, own_slot_hidden,
 };
 pub use enumeration::{
-    js_for_in_begin, js_for_in_key_live, js_for_in_keys_value, js_for_in_loop_fact,
-    js_object_entries, js_object_entries_value, js_object_keys, js_object_keys_value,
-    js_object_values, js_object_values_value,
+    js_for_in_begin, js_for_in_key_live, js_for_in_keys_value, js_object_entries,
+    js_object_entries_value, js_object_keys, js_object_keys_value, js_object_values,
+    js_object_values_value,
 };
+pub(crate) use field_ops::object_member_class_id;
 pub use field_ops::{
     js_object_free, js_object_get_class_id, js_object_get_field_f64, js_object_set_field,
-    js_object_set_field_by_index, js_object_set_field_f64, js_object_set_keys, js_object_to_value,
-    js_value_to_object,
+    js_object_set_field_f64, js_object_set_keys, js_object_to_value, js_value_to_object,
 };
 pub(crate) use get_field_by_name::class_value_get_field;
 pub use get_field_by_name::js_object_get_field_by_name;
@@ -384,38 +387,40 @@ pub(crate) use get_field_by_name::primitive_tagged_get;
 pub(crate) use get_field_by_name_tail::get_field_by_name_object_tail;
 pub(super) use has_property::native_module_own_field_by_key;
 pub(crate) use has_property::{
-    closure_dynamic_prop_by_key, prototype_value_has_property, reified_function_method_name,
-    wide_key_index_lookup, wide_key_index_note_hit, WIDE_KEY_INDEX_MIN_KEYS,
+    WIDE_KEY_INDEX_MIN_KEYS, closure_dynamic_prop_by_key, prototype_value_has_property,
+    reified_function_method_name, wide_key_index_lookup, wide_key_index_note_hit,
 };
 pub use has_property::{js_in_operator, js_object_has_property};
+pub(crate) use ic_miss::RuntimePrivateElement;
 #[cfg(test)]
 pub(crate) use ic_miss::get_field_miss;
 pub(crate) use ic_miss::intrinsic_private_add;
 pub(crate) use ic_miss::intrinsic_private_get;
 pub(crate) use ic_miss::intrinsic_private_set;
-#[cfg(test)]
 pub(crate) use ic_miss::private_lexical_brand_depth;
 #[cfg(test)]
+pub(crate) use ic_miss::private_lexical_brand_push;
+#[cfg(test)]
 pub(crate) use ic_miss::private_member_access_hints_depth;
-pub(crate) use ic_miss::RuntimePrivateElement;
 pub(crate) use ic_miss::{
-    bind_primitive_proto_method_static, cannot_be_private_member_name, class_evaluation_of,
-    current_private_lexical_brand_value, define_static_private_field,
-    note_private_template_evaluated, private_evaluation_brand_value,
-    private_lexical_brand_check_marks, private_lexical_brand_pop, private_lexical_brand_push,
-    private_lexical_brand_push_at, private_lexical_brand_unwind_to,
+    IntrinsicPrivateReadSite, PrivateHintBrandScope, bind_primitive_proto_method_static,
+    cannot_be_private_member_name, class_evaluation_of, current_private_lexical_brand_value,
+    define_static_private_field, is_built_by_evaluation, note_borrowed_receiver,
+    note_private_template_evaluated, private_evaluation_brand_value, private_field_of,
+    private_lexical_brand_check_marks, private_lexical_brand_pop, private_lexical_brand_push_at,
+    private_lexical_brand_push_for, private_lexical_brand_rebind, private_lexical_brand_unwind_to,
     private_member_access_hints_check_marks, private_member_access_hints_unwind_to,
     private_member_call_by_name, private_member_get_by_name, private_member_set_by_name,
-    private_namespace_bytes, scan_private_lexical_brand_roots_mut,
+    private_namespace_bytes, private_static_method_value, receiver_answers_without_entry,
+    running_evaluation_value, scan_private_lexical_brand_roots_mut,
     stamp_private_birth_evaluation_brand, stamp_private_evaluation_brand,
-    take_private_method_call_hint, take_private_method_owner_hint, IntrinsicPrivateReadSite,
-    PrivateHintBrandScope,
+    static_lexical_brand_push, take_private_method_call_hint, take_private_method_owner_hint,
+    template_evaluated_again,
 };
 pub use ic_miss::{
     js_class_field_add, js_object_get_field_by_name_f64, js_object_get_field_by_property_id_f64,
     js_object_set_field_by_property_id, js_private_brand_add, js_private_brand_check,
-    js_private_field_add, js_private_guard, js_private_guard_site, js_private_method_call,
-    js_private_method_guard,
+    js_private_field_add, js_private_guard, js_private_guard_site, js_private_method_guard,
 };
 // The read path's spill flip, shared with the static-key store IC's ways
 // (`proxy/put_value/packed_set.rs`): one encoding for both compact words.
@@ -443,36 +448,25 @@ mod buffer_ic_miss_tests {
         std::slice::from_raw_parts(data, (*ptr).byte_len as usize).to_vec()
     }
 
-    unsafe fn secret_buffer(len: usize) -> *mut crate::buffer::BufferHeader {
-        let buf =
-            crate::buffer::store::alloc_test(crate::gc::GC_TYPE_BUFFER_SECRET_KEY, len as u32);
-        crate::buffer::store::set_length(buf as usize, len as u32);
-
-        buf
-    }
-
     #[test]
-    fn secret_key_buffer_metadata_survives_ic_miss_for_aes_sizes() {
+    fn secret_key_members_survive_ic_miss_for_aes_sizes() {
+        let _lock = crate::gc::global_side_table_test_lock();
         unsafe {
             for len in [16usize, 24, 32] {
-                let buf = secret_buffer(len);
-                let ty = crate::object::field_get_set::get_field_miss(
-                    buf as *const ObjectHeader,
-                    key(b"type"),
-                );
-                assert_eq!(string_value_bytes(ty), b"secret");
-
-                let size = crate::object::field_get_set::get_field_miss(
-                    buf as *const ObjectHeader,
-                    key(b"symmetricKeySize"),
-                );
-                assert_eq!(size, len as f64);
-
-                let raw = dispatch_buffer_method(buf as usize, "export", std::ptr::null(), 0);
-                let raw_addr = (raw.to_bits() & 0x0000_FFFF_FFFF_FFFF) as *const ObjectHeader;
-                let raw_len =
-                    crate::object::field_get_set::get_field_miss(raw_addr, key(b"length"));
-                assert_eq!(raw_len, len as f64);
+                let scope = crate::gc::RuntimeHandleScope::new();
+                let secret = scope.root_nanbox_f64(crate::key_object::new_secret_key(
+                    zeroize::Zeroizing::new(vec![7; len]),
+                ));
+                let member = |name: &[u8]| {
+                    let name = key(name);
+                    let secret = secret.get_nanbox_f64().to_bits() & crate::value::POINTER_MASK;
+                    crate::object::field_get_set::get_field_miss(
+                        secret as *const ObjectHeader,
+                        name,
+                    )
+                };
+                assert_eq!(string_value_bytes(member(b"type")), b"secret");
+                assert_eq!(member(b"symmetricKeySize"), len as f64);
             }
         }
     }
@@ -520,7 +514,7 @@ mod buffer_ic_miss_tests {
 #[cfg(any(test, feature = "regex-engine"))]
 pub(crate) mod runtime_store_site;
 
-#[cfg(any(test, target_os = "wasi"))]
+#[cfg(any(target_os = "wasi", all(test, not(windows))))]
 pub(crate) use ic_miss::{
     private_lexical_brand_restore_depth, private_member_access_hints_restore_depth,
 };

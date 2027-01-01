@@ -24,11 +24,11 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::codegen_abi::ShapeId;
-use crate::hot_diag::{sink_from_env, write_sink, Sink};
+use crate::hot_diag::{Sink, sink_from_env, write_sink};
 
 // 0 = not yet resolved, 1 = off, 2 = on. Three states rather than two
 // booleans: a thread that loses the resolve race under the two-boolean form
@@ -501,13 +501,21 @@ pub(crate) fn classify_mint(
     best.1
 }
 
+/// The key list of a minted row and its hashes.
+pub(crate) struct MintHashes {
+    pub(crate) keys: u64,
+    pub(crate) key_list_hash: u64,
+    pub(crate) layout_hash: u64,
+}
+
 /// Record one mint against complete sibling facts under this keys address.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn note_mint(
     id: ShapeId,
-    keys: u64,
-    key_list_hash: u64,
-    layout_hash: u64,
+    MintHashes {
+        keys,
+        key_list_hash,
+        layout_hash,
+    }: MintHashes,
     facts: &MintFacts,
     family_facts: &[MintFacts],
     site_file: &'static str,
@@ -568,7 +576,7 @@ pub(crate) fn note_mint(
     e.0 += 1;
     c.mint_index_of.insert(id.0, index);
 
-    if index % (1 << 20) == 0 {
+    if index.is_multiple_of(1 << 20) {
         drop(c);
         dump();
     }
@@ -609,6 +617,8 @@ pub(crate) fn note_retire(id: ShapeId) {
         c.age_hist[b] += 1;
     }
 }
+
+type SiteCause<'a> = ((&'a str, u32), MintCause);
 
 pub(crate) fn dump() {
     let Some(sink) = sink().as_ref() else {
@@ -771,7 +781,7 @@ pub(crate) fn dump() {
     out.push_str("  top key-name lists by mint count (hash, mints, keys):\n");
     let mut lists: Vec<(&u64, &(u64, u32))> = c.per_list.iter().collect();
     crate::cold_sort::sort_by(&mut lists, |a, b| {
-        b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(b.0))
+        b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(b.0))
     });
     for (h, (n, k)) in lists.into_iter().take(10) {
         out.push_str(&format!("    {h:#018x}  {n:>10}  {k} keys\n"));
@@ -786,7 +796,7 @@ pub(crate) fn dump() {
     for (site, n) in sites.into_iter().take(12) {
         let label = format!("{}:{}", site.0, site.1);
         out.push_str(&format!("    {label:<52} {n:>12}\n"));
-        let mut per: Vec<(&((&str, u32), MintCause), &u64)> = c
+        let mut per: Vec<(&SiteCause<'_>, &u64)> = c
             .by_site_cause
             .iter()
             .filter(|((s, _), _)| s == site)
@@ -874,19 +884,19 @@ mod tests {
     fn each_single_structural_fact_gets_its_own_label() {
         let base = sib(3, 3, 0, false, 0);
         assert_eq!(
-            classify_mint(&[base.clone()], &sib(4, 3, 0, false, 0), true),
+            classify_mint(std::slice::from_ref(&base), &sib(4, 3, 0, false, 0), true),
             MintCause::KeyCount
         );
         assert_eq!(
-            classify_mint(&[base.clone()], &sib(3, 4, 0, false, 0), true),
+            classify_mint(std::slice::from_ref(&base), &sib(3, 4, 0, false, 0), true),
             MintCause::SlotBound
         );
         assert_eq!(
-            classify_mint(&[base.clone()], &sib(3, 3, 0, true, 0), true),
+            classify_mint(std::slice::from_ref(&base), &sib(3, 3, 0, true, 0), true),
             MintCause::Kind
         );
         assert_eq!(
-            classify_mint(&[base.clone()], &sib(3, 3, 0, false, 1), true),
+            classify_mint(std::slice::from_ref(&base), &sib(3, 3, 0, false, 1), true),
             MintCause::Holes
         );
     }

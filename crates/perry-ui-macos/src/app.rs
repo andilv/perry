@@ -4,7 +4,7 @@ pub use main_window::*;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{define_class, msg_send, AnyThread, MainThreadOnly};
+use objc2::{AnyThread, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSWindow,
     NSWindowStyleMask,
@@ -407,7 +407,7 @@ pub fn app_run(_app_handle: i64) {
                             // Native fullscreen needs Resizable in the style
                             // mask; transient borderless / non-resizable
                             // windows can't enter it cleanly.
-                            let resizable = NSWindowStyleMask::Resizable.0 as usize;
+                            let resizable = NSWindowStyleMask::Resizable.0;
                             if style_mask & resizable != 0 {
                                 let _: () = msg_send![
                                     &*entry.window,
@@ -452,7 +452,10 @@ pub fn app_run(_app_handle: i64) {
     }
 
     // Activate the app (bring to front)
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "macOS 13, which programs still target, has no `activate`"
+    )]
     app.activateIgnoringOtherApps(true);
 
     every(pump::INTERVAL.as_secs_f64(), || {
@@ -595,7 +598,7 @@ fn install_keyboard_shortcut(
     let app = NSApplication::sharedApplication(mtm);
 
     unsafe {
-        let ns_key = NSString::from_str(&key_str);
+        let ns_key = NSString::from_str(key_str);
         let title = NSString::from_str(&format!("Shortcut {}", key_str));
         let item = NSMenuItem::initWithTitle_action_keyEquivalent(
             NSMenuItem::alloc(mtm),
@@ -624,25 +627,18 @@ fn install_keyboard_shortcut(
         on_action(&item, move |_| callback.run());
 
         // Add to the app menu (first menu item's submenu)
-        if let Some(main_menu) = app.mainMenu() {
-            if main_menu.numberOfItems() > 0 {
-                if let Some(app_menu_item) = main_menu.itemAtIndex(0) {
-                    if let Some(submenu) = app_menu_item.submenu() {
-                        submenu.addItem(&item);
-                    }
-                }
-            }
+        if let Some(main_menu) = app.mainMenu()
+            && main_menu.numberOfItems() > 0
+            && let Some(app_menu_item) = main_menu.itemAtIndex(0)
+            && let Some(submenu) = app_menu_item.submenu()
+        {
+            submenu.addItem(&item);
         }
     }
 }
 
 /// Flush any keyboard shortcuts that were registered before the menu bar existed.
 fn flush_pending_shortcuts(mtm: MainThreadMarker) {
-    flush_pending_shortcuts_inner(mtm);
-}
-
-/// Public entry point for flushing pending shortcuts (called from menu::menubar_attach).
-pub fn flush_pending_shortcuts_pub(mtm: MainThreadMarker) {
     flush_pending_shortcuts_inner(mtm);
 }
 
@@ -689,11 +685,10 @@ define_class!(
         /// if no windows are visible (required by macOS App Store guidelines).
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn application_should_handle_reopen(&self, _app: &AnyObject, has_visible_windows: bool) -> bool {
-            if !has_visible_windows {
-                if let Some(window) = main_window() {
+            if !has_visible_windows
+                && let Some(window) = main_window() {
                     window.makeKeyAndOrderFront(None);
                 }
-            }
             true
         }
 

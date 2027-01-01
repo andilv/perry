@@ -7,7 +7,7 @@
 //! on the buffer (a program method or getter under `valueOf`, `toString`,
 //! `@@toPrimitive`, or `@@toStringTag`, read by `toString`), when the read's
 //! value also reaches anything else, and on a named `.buffer` read.
-use crate::{compute, FactsConfig, ProgramFacts};
+use crate::{FactsConfig, ProgramFacts, compute};
 
 fn run(src: &str) -> (perry_hir::Module, ProgramFacts) {
     let ast = perry_parser::parse_typescript(src, "conv.ts").unwrap();
@@ -25,10 +25,10 @@ fn owned(src: &str) -> bool {
     let (hir, facts) = run(src);
     let mut id = None;
     perry_hir::tdz_check::for_each_stmt_deep(&hir.init, &mut |s| {
-        if let perry_hir::Stmt::Let { id: i, name, .. } = s {
-            if name == "plane" {
-                id = Some(*i);
-            }
+        if let perry_hir::Stmt::Let { id: i, name, .. } = s
+            && name == "plane"
+        {
+            id = Some(*i);
         }
     });
     let id = id.unwrap();

@@ -10,13 +10,12 @@
 //! failure direction is the dangerous one — a confident wrong answer rather
 //! than a visible error.
 //!
-//! It was also *inconsistent with its immediate neighbours*:
-//! `PERRY_GC_PROTECT_FROMSPACE` two modules over has parsed its value properly
-//! all along, so `=0` really was off there. Two adjacent GC knobs with
+//! It was also *inconsistent with its immediate neighbours*, which parsed their
+//! value properly all along, so `=0` really was off there. Two adjacent GC knobs with
 //! opposite conventions is the drift CLAUDE.md's knob kill-policy exists to
 //! prevent, so this file asserts the *shared vocabulary* rather than one
 //! knob's behaviour — a future knob that hand-rolls its own `matches!` is the
-//! regression, and `scripts/check_gc_env_knobs.py` rejects the presence-only
+//! regression, and `scripts/check/check_gc_env_knobs.py` rejects the presence-only
 //! shape outright.
 //!
 //! Everything here is a pure function of the raw value. That is deliberate:
@@ -25,7 +24,7 @@
 //! which libtest thread ran first (`knob_overrides` in `gc/mod.rs` records
 //! what that cost us — 5 failures in 100 runs across three unrelated cases).
 
-use super::super::policy::{safepoint_only_contract_from_value, SafepointOnlyContract};
+use super::super::policy::{SafepointOnlyContract, safepoint_only_contract_from_value};
 use super::super::{env_default_on_from_value, env_flag_from_value};
 
 /// Every spelling a human might reasonably use to mean "off", plus the two
@@ -56,7 +55,7 @@ const UNRECOGNISED: &[&str] = &["banana", "2", "-1", "onn", "ye", "enabled", "0x
 /// explicit integer is the interval in bytes, floored.
 #[test]
 fn alloc_site_sample_interval_is_off_by_value_and_a_floored_magnitude_when_on() {
-    use crate::arena::alloc_sample::{parse_interval, DEFAULT_INTERVAL_BYTES, MIN_INTERVAL_BYTES};
+    use crate::arena::alloc_sample::{DEFAULT_INTERVAL_BYTES, MIN_INTERVAL_BYTES, parse_interval};
     for raw in OFF_SPELLINGS {
         assert_eq!(parse_interval(*raw), 0, "{raw:?} must read as OFF");
     }
@@ -84,7 +83,7 @@ fn alloc_site_sample_interval_is_off_by_value_and_a_floored_magnitude_when_on() 
         MIN_INTERVAL_BYTES,
         "a tiny explicit interval is floored, not honoured"
     );
-    assert!(DEFAULT_INTERVAL_BYTES >= MIN_INTERVAL_BYTES);
+    const { assert!(DEFAULT_INTERVAL_BYTES >= MIN_INTERVAL_BYTES) };
 }
 
 #[test]
@@ -206,7 +205,7 @@ fn safepoint_only_is_three_state_over_the_shared_vocabulary() {
 #[test]
 fn perry_gc_diag_zero_really_disables_diagnostics() {
     // Deliberately NOT a `PERRY_GC_*` name: this is test-harness plumbing, and
-    // the GC knob family is audited (`scripts/check_gc_env_knobs.py`).
+    // the GC knob family is audited (`scripts/check/check_gc_env_knobs.py`).
     const CHILD_ENV: &str = "PERRY_TEST_GC_DIAG_PARSE_CHILD";
     if let Some(expected) = std::env::var_os(CHILD_ENV) {
         let want = expected == *"on";
@@ -258,8 +257,6 @@ fn the_live_readers_are_off_when_their_knobs_are_unset() {
         "PERRY_GC_VERIFY_MARK",
         "PERRY_GC_VERIFY_EVACUATION",
         "PERRY_GC_VERIFY_RS_NONFATAL",
-        "PERRY_GC_VERIFY_CLASSIFIER",
-        "PERRY_GC_FORCE_EVACUATE",
     ] {
         if std::env::var_os(name).is_some() {
             // An operator running the suite under a knob is not a test

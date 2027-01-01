@@ -29,13 +29,9 @@ use crate::{ApiEntry, ApiKind, ApiSource, ParamSpec, TypeSpec};
 /// `perry-hir`. Order matches the original list to keep diffs minimal.
 pub const NATIVE_MODULES: &[&str] = &[
     // ── Third-party npm packages (native wrappers; see well_known_bindings.toml) ──
-    "bcrypt",         // bcrypt password hashing (replaces the N-API addon)
-    "argon2",         // Argon2 password hashing (replaces the N-API addon)
-    "node-fetch",     // WHATWG fetch client
-    "zlib",           // (Node builtin) gzip/deflate/brotli/zstd compression
-    "crypto",         // (Node builtin) hashing, HMAC, cipher, sign/verify, WebCrypto
-    "better-sqlite3", // synchronous SQLite (replaces the N-API addon)
-    "sqlite",         // node:sqlite builtin surface
+    "zlib",   // (Node builtin) gzip/deflate/brotli/zstd compression
+    "crypto", // (Node builtin) hashing, HMAC, cipher, sign/verify, WebCrypto
+    "sqlite", // node:sqlite builtin surface
     // #6562: Bun FFI (C-ABI). The `bun:` prefix is part of the specifier
     // (unlike `node:`, which is stripped) — `import { dlopen } from "bun:ffi"`.
     "bun:ffi",
@@ -75,10 +71,7 @@ pub const NATIVE_MODULES: &[&str] = &[
     "dns",                // (duplicate of the dns entry above — kept for parity)
     "dns/promises",       // (duplicate — kept for parity)
     "url",                // URL / URLSearchParams
-    // ── More third-party npm packages ──
-    "sharp", // image processing (replaces the N-API addon)
-    // ── Node.js builtins (cont.) ──
-    "async_hooks", // async context tracking
+    "async_hooks",        // async context tracking
     // #2875: internal module backing DisposableStack/AsyncDisposableStack
     // instance-method dispatch (no JS import surface).
     "__disposable__",
@@ -118,7 +111,7 @@ pub const NATIVE_MODULES: &[&str] = &[
     // surface like `perry/thread` (doesn't resolve under Node/Bun).
     "perry/gc",
     "perry/component",         // typed WIT components; optional native host archive
-    "perry/updater",           // auto-update client (@perry/updater signer side)
+    "perry/updater",           // updates of compiled apps
     "perry/container",         // container runtime surface
     "perry/container-compose", // docker-compose-style orchestration
     "perry/compose",           // compose helpers
@@ -127,17 +120,6 @@ pub const NATIVE_MODULES: &[&str] = &[
     "perry/audio",             // audio surface
     "perry/background",        // background-task surface
     // ── More third-party npm packages ──
-    // `@perryts/pdf` — official PDF creation package (#516).
-    // Bundled wrapper lives in `crates/perry-ext-pdf`; the producer
-    // side companion to the existing PdfView widget. d.ts at
-    // `types/perry/pdf/index.d.ts`.
-    "@perryts/pdf",
-    // `perry/ads` — official in-app advertising package (#867).
-    // MVP scaffold: bundled wrapper at `crates/perry-ext-ads`
-    // returns structured `{ error: "no-sdk-linked" }` placeholders
-    // until real Google Mobile Ads SDK integration lands. d.ts at
-    // `types/perry/ads/index.d.ts`.
-    "perry/ads",
     // #2513: deprecated Punycode/IDNA conversion module.
     "punycode",
     // #6560 — Bun compatibility: the `"bun"` module specifier (named
@@ -151,17 +133,6 @@ pub const NATIVE_MODULES: &[&str] = &[
     "node-pty",
     "bun-pty",
     "@lydell/node-pty", // API-identical node-pty fork (see above)
-    // @parcel/watcher's root binding and the eight published Node-API
-    // sidecars. HIR canonicalizes sidecars to the root dispatch table.
-    "@parcel/watcher",
-    "@parcel/watcher-darwin-x64",
-    "@parcel/watcher-darwin-arm64",
-    "@parcel/watcher-linux-x64-glibc",
-    "@parcel/watcher-linux-x64-musl",
-    "@parcel/watcher-linux-arm64-glibc",
-    "@parcel/watcher-linux-arm64-musl",
-    "@parcel/watcher-win32-x64",
-    "@parcel/watcher-win32-arm64",
 ];
 
 /// Node built-in submodules that Perry routes through the
@@ -190,7 +161,7 @@ pub const NODE_SUBMODULES: &[&str] = &[
 /// Internal manifest keys used by dispatch/property gates but not importable
 /// module specifiers. `fetch` covers the built-in Web Fetch API's value-typed
 /// dispatch tag (`Response`/`Headers`/`Request`/`Blob`/`FormData` + the bare
-/// global `fetch()` call) — real fetch/HTTP-client I/O, distinct from the npm `node-fetch` package.
+/// global `fetch()` call) — real fetch/HTTP-client I/O.
 #[cfg(test)]
 pub(crate) const INTERNAL_MODULE_KEYS: &[&str] = &["inspector.Network", "punycode.ucs2", "fetch"];
 
@@ -462,13 +433,6 @@ const fn p_any(name: &'static str) -> ParamSpec {
     }
 }
 
-/// `bcrypt.genSalt` / `genSaltSync`: rounds is optional (node defaults to 10).
-const BCRYPT_ROUNDS: ParamSpec = ParamSpec::Named {
-    name: "rounds",
-    ty: TypeSpec::Number,
-    optional: true,
-};
-
 /// #1843 — every `zlib.create*` Transform-stream factory shares the same
 /// shape: an optional `options` object in, a stream handle (`Any`) out.
 const ZLIB_STREAM_OPTS: &[ParamSpec] = &[ParamSpec::Named {
@@ -528,7 +492,7 @@ const API_MANIFEST_LEN: usize = API_MANIFEST_PART_1.len()
     + API_MANIFEST_PART_3.len()
     + API_MANIFEST_PART_4.len();
 
-const fn build_api_manifest() -> [ApiEntry; API_MANIFEST_LEN] {
+static API_MANIFEST_ARR: [ApiEntry; API_MANIFEST_LEN] = {
     // ApiEntry is Copy; seed with the first entry then overwrite every slot.
     let mut out = [API_MANIFEST_PART_1[0]; API_MANIFEST_LEN];
     let mut i = 0;
@@ -550,9 +514,7 @@ const fn build_api_manifest() -> [ApiEntry; API_MANIFEST_LEN] {
         p += 1;
     }
     out
-}
-
-static API_MANIFEST_ARR: [ApiEntry; API_MANIFEST_LEN] = build_api_manifest();
+};
 
 /// Source-of-truth manifest. See module-level docs for what feeds it. The
 /// entry data is split across `entries/part_{1..4}.rs` to keep each file under

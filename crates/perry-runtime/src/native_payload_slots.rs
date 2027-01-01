@@ -1,6 +1,7 @@
 //! Traced callback-array access on the stable payload cell.
 
 use super::*;
+use crate::native_payload::CallRefused;
 
 /// Only callback families pay for this traced extension. The legacy/N header
 /// and its layout remain unchanged; CALLBACK_STORAGE proves the allocation.
@@ -47,7 +48,7 @@ pub fn callback_at(owner: f64, family: &NativePayloadFamily, index: u32) -> f64 
 /// The caller roots pointer arguments until the JS call.
 #[inline]
 pub unsafe fn callback_from_link(link: OwnerLink, index: u32) -> f64 {
-    callback_slot(link.0 as *mut NativeHandleHeader, index)
+    callback_slot(link.cell(), index)
 }
 
 /// Call the callback at `index` of the owner `link` names: the whole JS side
@@ -60,11 +61,11 @@ pub unsafe fn callback_from_link(link: OwnerLink, index: u32) -> f64 {
 /// # Safety
 /// `link` names a live cell, owned by its C resource.
 #[inline]
-pub unsafe fn call_callback(link: OwnerLink, index: u32, args: &[f64]) -> Result<f64, ()> {
-    link_owner(link).ok_or(())?;
-    let cell = link.0 as *mut NativeHandleHeader;
+pub unsafe fn call_callback(link: OwnerLink, index: u32, args: &[f64]) -> Result<f64, CallRefused> {
+    link_owner(link).ok_or(CallRefused)?;
+    let cell = link.cell();
     if (*cell).flags & PENDING != 0 && !pending_sabotage() {
-        return Err(());
+        return Err(CallRefused);
     }
     let callee = callback_slot(cell, index);
     if (*cell).flags & PENDING_SLOT == 0 {
@@ -171,10 +172,10 @@ pub(super) unsafe fn store_callbacks(cell: *mut NativeHandleHeader, value: f64) 
 }
 
 pub(super) fn sync_callbacks(owner: f64, family: &NativePayloadFamily, key: &[u8], value: f64) {
-    if key == b"callbacks" {
-        if let Ok(cell) = payload_cell(owner, family.class_id) {
-            unsafe { store_callbacks(cell, value) };
-        }
+    if key == b"callbacks"
+        && let Ok(cell) = payload_cell(owner, family.class_id)
+    {
+        unsafe { store_callbacks(cell, value) };
     }
 }
 

@@ -244,8 +244,8 @@ mod tests {
     use super::*;
 
     fn add_wasm() -> Vec<u8> {
-        use perry_base64::Engine;
-        perry_base64::engine::general_purpose::STANDARD
+        use perry_codec::base64::Engine;
+        perry_codec::base64::engine::general_purpose::STANDARD
             .decode("AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=")
             .unwrap()
     }
@@ -271,8 +271,10 @@ mod tests {
     fn synthesizes_instantiated_named_and_default_exports() {
         let source = synthesize_wasm_module(&add_wasm(), "$perryfs/add.wasm").source;
         assert!(source.contains("readEmbedded as __perry_read_embedded"));
-        assert!(source
-            .contains("WebAssembly.instantiate(__perry_read_embedded(\"$perryfs/add.wasm\"))"));
+        assert!(
+            source
+                .contains("WebAssembly.instantiate(__perry_read_embedded(\"$perryfs/add.wasm\"))")
+        );
         assert!(source.contains("as add"));
         assert!(source.contains("export default __perry_wasm_exports"));
     }

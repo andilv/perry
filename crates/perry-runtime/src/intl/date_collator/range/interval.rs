@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::intl::cldr::{self, INTERVALS};
+use crate::intl::date_collator::icu::{CivilTime, StyleOptions, icu_range_endpoint_parts};
 
 const RS: char = '\u{1e}';
 const US: char = '\u{1f}';
@@ -66,17 +67,17 @@ impl Endpoint<'_> {
 }
 
 pub(super) fn range_parts(
-    obj: *const ObjectHeader,
+    obj: &DtfSlots,
     (x, y): (f64, f64),
     temporal_kind: Option<crate::temporal::TemporalKind>,
     px: &[Part],
     py: &[Part],
 ) -> Vec<RangePart> {
-    let locale = super::super::dtf_format_locale(obj);
+    let locale = obj.format_locale.as_str();
     // The calendar the endpoint parts are written in.
-    let calendar = crate::intl::icu_dtf::default_calendar(&locale).unwrap_or("gregory");
-    let chain = cldr::chain(&locale);
-    let hour_cycle = get_string_field(obj, KEY_HOUR_CYCLE);
+    let calendar = crate::intl::icu_dtf::default_calendar(locale).unwrap_or("gregory");
+    let chain = cldr::chain(locale);
+    let hour_cycle = obj.text(KEY_HOUR_CYCLE);
     let local = |ms: f64| {
         let secs = dtf_zone_local_secs(obj, (ms as i64).div_euclid(1000), temporal_kind);
         crate::date::timestamp_to_components(secs)
@@ -92,11 +93,11 @@ pub(super) fn range_parts(
     };
     let date_differs = (lx.0, lx.1, lx.2) != (ly.0, ly.1, ly.2);
     let mut ctx = Ctx {
-        locale: &locale,
+        locale,
         calendar,
         chain: &chain,
         forms: calendar_forms(calendar),
-        hour_cycle: hour_cycle.as_deref(),
+        hour_cycle,
         era_width: 1,
     };
     // ICU joins a date to a time interval with the Gregorian standard glue
@@ -114,11 +115,21 @@ pub(super) fn range_parts(
         &split_zone_literal(py, separator),
     );
     let (zx, zy) = (zone_start(px), zone_start(py));
+    // An endpoint of a range without an interval pattern, with its zone.
+    let endpoint = |ms, parts: &[Part], one_day: bool| {
+        let mut time = icu_range_endpoint_parts(obj, ms, temporal_kind, one_day)?;
+        time.extend_from_slice(&parts[zone_start(parts)..]);
+        Some(time)
+    };
     if px[zx..] != py[zy..] {
-        return fallback(px, py);
+        // The times take the pattern of a range here too (ro `09:14:32 GMT-03:30`).
+        return match (endpoint(x, px, false), endpoint(y, py, false)) {
+            (Some(a), Some(b)) => fallback(&a, &b),
+            _ => fallback(px, py),
+        };
     }
     let zone = &px[zx..];
-    let Some(skeleton) = skeleton_of(obj, &locale, (lx.3, lx.4), &px[..zx]) else {
+    let Some(skeleton) = skeleton_of(obj, locale, (lx.3, lx.4), &px[..zx]) else {
         return if px == py { single() } else { fallback(px, py) };
     };
     ctx.era_width = skeleton
@@ -127,17 +138,54 @@ pub(super) fn range_parts(
         .map_or(1, |(_, w)| *w);
     let has = |letters: &str| skeleton.iter().any(|(c, _)| letters.contains(*c));
     let (has_date, has_time) = (has("GyMdE"), has("aBhHms"));
-    if px == py && (has_time || !date_differs) {
+    if px == py && !date_differs {
         return single();
+    }
+    // Without an interval pattern the time takes the pattern of a range.
+    let ranged = |px: &[Part], py: &[Part], one_day: bool| {
+        let both = has_time.then(|| Some((endpoint(x, px, one_day)?, endpoint(y, py, one_day)?)));
+        both.flatten().unwrap_or_else(|| {
+            let again =
+                |ms| plan::parts_with(obj, ms, temporal_kind, "").filter(|_| has_date && !one_day);
+            again(x)
+                .zip(again(y))
+                .unwrap_or_else(|| (px.to_vec(), py.to_vec()))
+        })
+    };
+    if has_time && date_differs {
+        // ICU writes the largest field that differs, down to the day, when the
+        // format has no such field.
+        let (largest, added) = if lx.0 != ly.0 {
+            ('y', "yMd")
+        } else if lx.1 != ly.1 {
+            ('M', "Md")
+        } else {
+            ('d', "d")
+        };
+        let added = if has_date { added } else { "yMd" };
+        // ICU does not take a month that stands alone for one.
+        let month_alone = plan::of(obj, temporal_kind).is_some_and(|plan| plan.month_alone);
+        let lacks = !has(&largest.to_string()) || (largest == 'M' && month_alone);
+        let whole = |ms| plan::parts_with(obj, ms, temporal_kind, added);
+        if lacks && let (Some(a), Some(b)) = (whole(x), whole(y)) {
+            return fallback(&a, &b);
+        }
     }
     if has_date && has_time {
         if date_differs {
-            return fallback(px, py);
+            let (px, py) = ranged(px, py, false);
+            return fallback(&px, &py);
         }
-        let Some((date, time_at)) = split_date_time(&px[..zx], &py[..zy], glue) else {
+        // Component options join the two in their own way (pt `{1}, {0}`).
+        let own_glue = obj
+            .text(KEY_DATE_STYLE)
+            .is_none()
+            .then(|| crate::intl::icu_dtf::date_time_joint(locale))
+            .flatten();
+        let glues = [own_glue.as_deref().unwrap_or(glue), glue];
+        let Some((date, time_at)) = split_date_time(&px[..zx], &py[..zy], glues) else {
             return fallback(px, py);
         };
-        let date = date_portion(obj, &ctx, &skeleton, &date, lx).unwrap_or(date);
         let time_skeleton: Vec<_> = skeleton
             .iter()
             .copied()
@@ -154,19 +202,25 @@ pub(super) fn range_parts(
                 parts: &py[time_at..zy],
                 local: ly,
             },
-        )
-        .map(|mut time| {
-            append_tagged(&mut time, zone, "shared");
-            time
-        })
-        .unwrap_or_else(|| fill_fallback(fallback_pattern, &px[time_at..], &py[time_at..]));
+        );
+        let date = date_portion(obj, &ctx, &skeleton, &date, lx, time.is_some()).unwrap_or(date);
+        let time = time
+            .map(|mut time| {
+                append_tagged(&mut time, zone, "shared");
+                time
+            })
+            .unwrap_or_else(|| {
+                let (px, py) = ranged(px, py, true);
+                let time = |parts: &[Part]| parts.iter().position(is_time).unwrap_or(0);
+                fill_fallback(fallback_pattern, &px[time(&px)..], &py[time(&py)..])
+            });
         return merge_literals(fill_glue(glue, &date, time));
     }
     if has_time && date_differs {
         let with_date = |end: &Endpoint, all: &[Part]| {
             let (y, m, d, ..) = end.local;
             let date = icu_component_parts(
-                &locale,
+                locale,
                 (y, m, d),
                 (0, 0, 0),
                 [Some("numeric"), Some("numeric"), Some("numeric"), None],
@@ -182,9 +236,10 @@ pub(super) fn range_parts(
                     .collect::<Vec<_>>(),
             )
         };
-        return match (with_date(&start, px), with_date(&end, py)) {
+        let (px, py) = ranged(px, py, false);
+        return match (with_date(&start, &px), with_date(&end, &py)) {
             (Some(a), Some(b)) => fallback(&a, &b),
-            _ => fallback(px, py),
+            _ => fallback(&px, &py),
         };
     }
     let core = (
@@ -197,14 +252,24 @@ pub(super) fn range_parts(
             local: ly,
         },
     );
-    match interval(&ctx, &skeleton, &core.0, &core.1) {
+    // CLDR has no interval pattern for the names that stand alone.
+    let alone = plan::of(obj, temporal_kind).is_some_and(|plan| plan.alone);
+    let found = (!alone).then(|| interval(&ctx, &skeleton, &core.0, &core.1));
+    match found.flatten() {
         Some(mut out) => {
             append_tagged(&mut out, zone, "shared");
             merge_literals(out)
         }
         None if px == py => single(),
-        None => fallback(px, py),
+        None => {
+            let (px, py) = ranged(px, py, false);
+            fallback(&px, &py)
+        }
     }
+}
+
+fn is_time(part: &Part) -> bool {
+    matches!(part.0, "hour" | "minute" | "second" | "dayPeriod")
 }
 
 /// `parts` with a zone literal that also carries the pattern's trailing text
@@ -229,14 +294,45 @@ fn split_zone_literal(parts: &[Part], separator: Option<&str>) -> Vec<Part> {
 
 /// The date of a same-day date-time range: ICU formats it alone with the best
 /// pattern of its skeleton (zh `y年M月d日` becomes `y/M/d`), else the date
-/// style's own date. `None` keeps the date the single format wrote.
+/// style's own date. `None` keeps the date the single format wrote. Beside an
+/// interval pattern (`joined`) a date of digits keeps its widths (de `05.03.`),
+/// beside two whole times it loses them (`5.3.`).
 fn date_portion(
-    obj: *const ObjectHeader,
+    obj: &DtfSlots,
     ctx: &Ctx,
     skeleton: &[(char, usize)],
     parts: &[Part],
     (year, month, day, ..): Local,
+    joined: bool,
 ) -> Option<Vec<Part>> {
+    let asked = [KEY_YEAR, KEY_MONTH, KEY_DAY].map(|key| obj.text(key));
+    let of_digits = skeleton
+        .iter()
+        .all(|(c, w)| !"GE".contains(*c) && (*c != 'M' || *w < 3))
+        && asked.iter().any(|option| option.is_some());
+    if of_digits {
+        let [y, m, d] = [0, 1, 2].map(|at: usize| asked[at]);
+        // ICU leaves a month alone as it is.
+        let month_alone = y.is_none() && d.is_none();
+        if !joined && !month_alone {
+            let one = |option: Option<&str>| option.map(|_| "numeric");
+            let options = [y, one(m), one(d), None];
+            let date = (year, month, day);
+            return icu_component_parts(
+                ctx.locale,
+                date,
+                (0, 0, 0),
+                options,
+                [None; 3],
+                None,
+                None,
+            );
+        }
+        if [y, m, d].contains(&None) || y == Some("2-digit") || m != d {
+            let date = (year, month as u8, day as u8);
+            return crate::intl::icu_dtf::format_ranged_date_parts(ctx.locale, date, [y, m, d]);
+        }
+    }
     let width = |c: char| skeleton.iter().find(|(d, _)| *d == c).map(|(_, w)| *w);
     let text = |w: usize| match w {
         4 => "long",
@@ -254,8 +350,9 @@ fn date_portion(
         matches!(*ty, "month" | "day")
             && digit_values(value).is_some_and(|d| d.len() == 2 && d[0] == 0)
     });
-    if width('G').is_none() && !padded {
-        if let Some(parts) = icu_component_parts(
+    if width('G').is_none()
+        && !padded
+        && let Some(parts) = icu_component_parts(
             ctx.locale,
             (year, month, day),
             (0, 0, 0),
@@ -263,24 +360,28 @@ fn date_portion(
             [None; 3],
             None,
             None,
-        ) {
-            return Some(parts);
-        }
+        )
+    {
+        return Some(parts);
     }
-    let date_style = get_string_field(obj, KEY_DATE_STYLE)?;
+    let date_style = obj.text(KEY_DATE_STYLE)?;
     icu_style_parts(
         true,
         ctx.locale,
-        year,
-        month,
-        day,
-        0,
-        0,
-        0,
-        Some(&date_style),
-        None,
-        None,
-        None,
+        CivilTime {
+            year,
+            month,
+            day,
+            hour: 0,
+            minute: 0,
+            second: 0,
+        },
+        StyleOptions {
+            date_style: Some(date_style),
+            time_style: None,
+            hour_cycle: None,
+            hour12: None,
+        },
     )
 }
 
@@ -298,14 +399,14 @@ fn zone_start(parts: &[Part]) -> usize {
 /// time fields have width 1, a short weekday is `E`, and the year keeps a
 /// two-digit width. `None` for a field CLDR intervals do not cover.
 fn skeleton_of(
-    obj: *const ObjectHeader,
+    obj: &DtfSlots,
     locale: &str,
     (hour, minute): (u32, u32),
     parts: &[Part],
 ) -> Option<Vec<(char, usize)>> {
-    let date_style = get_string_field(obj, KEY_DATE_STYLE);
-    let long_style = matches!(date_style.as_deref(), Some("long" | "full"));
-    let text_width = |key: &str, fallback: usize| match get_string_field(obj, key).as_deref() {
+    let date_style = obj.text(KEY_DATE_STYLE);
+    let long_style = matches!(date_style, Some("long" | "full"));
+    let text_width = |key: &str, fallback: usize| match obj.text(key) {
         Some("long") => 4,
         Some("narrow") => 5,
         Some("short") => 3,
@@ -329,21 +430,14 @@ fn skeleton_of(
             "month" => ('M', text_width(KEY_MONTH, if long_style { 4 } else { 3 })),
             "day" => ('d', 1),
             "weekday" => {
-                let width = text_width(
-                    KEY_WEEKDAY,
-                    if date_style.as_deref() == Some("full") {
-                        4
-                    } else {
-                        1
-                    },
-                );
+                let width = text_width(KEY_WEEKDAY, if date_style == Some("full") { 4 } else { 1 });
                 ('E', if width == 3 { 1 } else { width })
             }
             // A timeStyle's own `B` (zh-TW `Bh:mm`) keys the flexible-period
             // intervals; component options keep the `h` intervals.
             "dayPeriod"
-                if get_string_field(obj, KEY_DAY_PERIOD).is_some()
-                    || get_string_field(obj, KEY_TIME_STYLE).is_some()
+                if obj.text(KEY_DAY_PERIOD).is_some()
+                    || obj.text(KEY_TIME_STYLE).is_some()
                         && crate::intl::icu_dtf::am_pm_name(locale, hour as u8, minute as u8)
                             .is_some_and(|am_pm| am_pm != *value) =>
             {
@@ -367,17 +461,16 @@ fn skeleton_of(
 /// part of the joining literal that belongs to the date, as in Korean
 /// `1970. 1. 1. 오전`) and the index where the time parts start. The time must
 /// follow the date, as the `{1}…{0}` glue writes it.
-fn split_date_time(px: &[Part], py: &[Part], glue: &str) -> Option<(Vec<Part>, usize)> {
+fn split_date_time(px: &[Part], py: &[Part], glues: [&str; 2]) -> Option<(Vec<Part>, usize)> {
     let types = |parts: &[Part]| parts.iter().map(|part| part.0).collect::<Vec<_>>();
     if types(px) != types(py) {
         return None;
     }
-    let is_time = |ty: &str| matches!(ty, "hour" | "minute" | "second" | "dayPeriod");
-    let time_at = px.iter().position(|part| is_time(part.0))?;
+    let time_at = px.iter().position(is_time)?;
     let last_date = px[..time_at].iter().rposition(|part| part.0 != "literal")?;
     if px[time_at..]
         .iter()
-        .any(|part| part.0 != "literal" && !is_time(part.0))
+        .any(|part| part.0 != "literal" && !is_time(part))
     {
         return None;
     }
@@ -385,9 +478,17 @@ fn split_date_time(px: &[Part], py: &[Part], glue: &str) -> Option<(Vec<Part>, u
         .iter()
         .map(|part| part.1.as_str())
         .collect();
-    let middle = glue.strip_prefix("{1}")?.strip_suffix("{0}")?;
+    // Both must write the time last (eu `{1} ({0})` does not).
+    let mut middles = [""; 2];
+    for (middle, glue) in middles.iter_mut().zip(glues) {
+        *middle = glue.strip_prefix("{1}")?.strip_suffix("{0}")?;
+    }
+    let own = middles
+        .iter()
+        .filter_map(|middle| joiner.strip_suffix(middle))
+        .min_by_key(|own| own.len());
     let mut date = px[..=last_date].to_vec();
-    if let Some(own) = joiner.strip_suffix(middle).filter(|own| !own.is_empty()) {
+    if let Some(own) = own.filter(|own| !own.is_empty()) {
         date.push(("literal", own.to_string()));
     }
     Some((date, time_at))
@@ -476,11 +577,7 @@ fn replace_unquoted(pattern: &str, from: char, to: char) -> String {
             if ch == '\'' {
                 quoted = !quoted;
             }
-            if !quoted && ch == from {
-                to
-            } else {
-                ch
-            }
+            if !quoted && ch == from { to } else { ch }
         })
         .collect()
 }
@@ -517,13 +614,13 @@ fn greatest_difference(
     (has(letter) || letter == 'a' || below_shown(letter)).then_some(letter)
 }
 
+/// The fields of a skeleton with their widths, and its pattern.
+type Candidate = (Vec<(char, usize)>, &'static str);
+
 /// The interval skeleton with the same fields as `skeleton` and the smallest
 /// width distance, from the most specific locale that defines one.
-fn best_candidate(
-    ctx: &Ctx,
-    skeleton: &[(char, usize)],
-) -> Option<(Vec<(char, usize)>, &'static str)> {
-    let mut best: Option<(usize, Vec<(char, usize)>, &'static str)> = None;
+fn best_candidate(ctx: &Ctx, skeleton: &[(char, usize)]) -> Option<Candidate> {
+    let mut best: Option<(usize, Candidate)> = None;
     // Gregorian skeletons the calendar does not define are no candidates.
     let absent = ctx.get("absent").unwrap_or("-");
     let mut seen: Vec<&str> = absent.split(RS).collect();
@@ -554,12 +651,12 @@ fn best_candidate(
                     distance += width.abs_diff(*cw);
                 }
                 if distance != usize::MAX && best.as_ref().is_none_or(|(d, ..)| distance < *d) {
-                    best = Some((distance, candidate, value));
+                    best = Some((distance, (candidate, value)));
                 }
             }
         }
     }
-    best.map(|(_, candidate, value)| (candidate, value))
+    best.map(|(_, found)| found)
 }
 
 fn parse_skeleton(key: &str) -> Vec<(char, usize)> {
@@ -773,7 +870,13 @@ fn render_field(ctx: &Ctx, letter: char, count: usize, end: &Endpoint) -> Option
             .value("month")
             .filter(|v| digit_values(v).is_none())
             .map(|v| ("month", v.to_string())),
-        'M' | 'L' => numeric("month", None, Some(month)),
+        'M' | 'L' => match end.value("month") {
+            // The single format wrote its name (cs `17. května`, `17.–19. 5.`).
+            Some(shown) if digit_values(shown).is_none() => {
+                Some(("month", pad(month, count, zero()?)))
+            }
+            _ => numeric("month", None, Some(month)),
+        },
         'd' => numeric("day", None, Some(day)),
         'E' | 'c' => text("weekday"),
         // The single format of a component time writes `a` (zh-TW `上午`);

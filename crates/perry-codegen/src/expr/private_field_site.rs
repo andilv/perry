@@ -28,6 +28,9 @@
 //! publishes the word) and then the ordinary by-name access of the field's
 //! storage key, which also resolves a fresh evaluation's storage.
 //!
+//! A receiver the facts prove to have the field needs none of this
+//! (`expr::private_facts`): the access is the slot.
+//!
 //! Only `this` and plain local receivers take this path: the receiver is
 //! evaluated once, before a write's right-hand side, and the brand check runs
 //! after it, as `PrivateSet` does.
@@ -36,15 +39,17 @@
 //! the constructor identity must be checked on every access, and its private
 //! slot may live in a function's own-property bag.
 
+use super::wpfacts_access::K_NUM;
+use crate::expr::write_barrier::TestedSlot;
 use anyhow::Result;
 use perry_hir::Expr;
 
 use crate::nanbox::POINTER_MASK_I64;
-use crate::types::{DOUBLE, I1, I32, I64, I8, PTR};
+use crate::types::{DOUBLE, I1, I8, I32, I64, PTR};
 
 use super::{
-    emit_private_site_cache, emit_private_template_inert, emit_string_literal_global, lower_expr,
-    FnCtx,
+    FnCtx, emit_private_site_cache, emit_private_template_inert, emit_string_literal_global,
+    lower_expr,
 };
 
 /// The word's `F64` lane bit (runtime `PRIVATE_FIELD_SITE_F64`, `1 << 56`).
@@ -73,7 +78,7 @@ pub(crate) struct PrivateFieldSite<'e> {
 /// field there by the id's facts, with no site word to load.
 #[derive(Clone, Copy)]
 struct StaticFinal {
-    id: u32,
+    id: crate::layout_ordinals::StaticWord,
     slot: u32,
     f64: bool,
 }
@@ -82,6 +87,17 @@ struct StaticFinal {
 /// storage key `property`) as an instance private field site of operation
 /// `op` (0 read, 1 write), when its receiver is `this` or a local.
 pub(crate) fn private_field_site<'e>(
+    ctx: &FnCtx<'_>,
+    object: &'e Expr,
+    property: &str,
+    op: u8,
+) -> Option<PrivateFieldSite<'e>> {
+    field_site(ctx, object, property, op)
+        .filter(|site| site.is_static || matches!(site.receiver, Expr::This | Expr::LocalGet(_)))
+}
+
+/// [`private_field_site`] of any receiver, for a caller that evaluates it once.
+fn field_site<'e>(
     ctx: &FnCtx<'_>,
     object: &'e Expr,
     property: &str,
@@ -120,9 +136,6 @@ pub(crate) fn private_field_site<'e>(
     if !is_static && !ctx.scalar_ctor_target.is_empty() {
         return None;
     }
-    if !is_static && !matches!(receiver, Expr::This | Expr::LocalGet(_)) {
-        return None;
-    }
     let class_id = if *class_id != 0 {
         *class_id
     } else {
@@ -145,6 +158,80 @@ pub(crate) fn private_field_site<'e>(
         is_static,
         static_final,
     })
+}
+
+/// The callee `recv.#x` of a call whose value the call reads: a private field,
+/// or a private accessor.
+///
+/// No by-name method lookup finds either one (PrivateGet, 7.3.30). The call
+/// evaluates `recv` once, reads the value before the arguments
+/// (EvaluateCall, 13.3.6.2) and calls it with `recv` as `this`.
+pub(crate) enum PrivateCallee<'e> {
+    Field(PrivateFieldSite<'e>, &'e str),
+    Accessor { guard: &'e Expr, property: &'e str },
+}
+
+pub(crate) fn private_callee<'e>(ctx: &FnCtx<'_>, callee: &'e Expr) -> Option<PrivateCallee<'e>> {
+    let Expr::PropertyGet {
+        object, property, ..
+    } = callee
+    else {
+        return None;
+    };
+    if let Some(site) = field_site(ctx, object, property, 0) {
+        return Some(PrivateCallee::Field(site, property));
+    }
+    matches!(object.as_ref(), Expr::PrivateGuard { kind: 2..=4, .. }).then_some(
+        PrivateCallee::Accessor {
+            guard: object,
+            property,
+        },
+    )
+}
+
+impl<'e> PrivateCallee<'e> {
+    pub(crate) fn receiver(&self) -> &'e Expr {
+        match self {
+            Self::Field(site, _) => site.receiver,
+            Self::Accessor {
+                guard: Expr::PrivateGuard { object, .. },
+                ..
+            } => object,
+            Self::Accessor { guard, .. } => guard,
+        }
+    }
+
+    /// The callee's value, read off the evaluated receiver `obj`.
+    pub(crate) fn read(&self, ctx: &mut FnCtx<'_>, obj: &str) -> Result<String> {
+        match self {
+            Self::Field(site, _) if site.is_static => lower_static_get_operands(ctx, site, obj),
+            Self::Field(site, property) => lower_get_operands(ctx, site, obj, property),
+            Self::Accessor { guard, property } => {
+                if let Some(getter) = super::private_getter::direct_getter(ctx, guard) {
+                    return super::private_getter::emit(ctx, &getter, obj, property);
+                }
+                let obj = super::logical_collections::emit_private_guard(ctx, guard, obj)?;
+                Ok(emit_private_member_get(ctx, &obj, property))
+            }
+        }
+    }
+}
+
+/// `recv.#m` / `recv.#g` off the guarded receiver `obj`, by the private
+/// dispatch that the guard's member hint selects.
+pub(super) fn emit_private_member_get(ctx: &mut FnCtx<'_>, obj: &str, property: &str) -> String {
+    let key_idx = ctx.strings.intern(property);
+    let key_global = format!("@{}", ctx.strings.entry(key_idx).handle_global);
+    let blk = ctx.block();
+    let receiver_bits = blk.bitcast_double_to_i64(obj);
+    let key = blk.load(DOUBLE, &key_global);
+    let key_bits = blk.bitcast_double_to_i64(&key);
+    let key_raw = blk.and(I64, &key_bits, POINTER_MASK_I64);
+    blk.call(
+        DOUBLE,
+        "js_object_get_field_by_name_f64",
+        &[(I64, &receiver_bits), (I64, &key_raw)],
+    )
 }
 
 /// Where a hit's slot comes from: the completed static shape, or the site
@@ -254,6 +341,7 @@ fn emit_present_check(ctx: &mut FnCtx<'_>, slot_bits: &str, miss_l: &str) {
 }
 
 /// The brand owner operand of the runtime miss, as the guard arm passes it.
+/// A hit does not read it, and outside a method body it costs a runtime call.
 fn lower_brand_owner(
     ctx: &mut FnCtx<'_>,
     site: &PrivateFieldSite<'_>,
@@ -306,10 +394,19 @@ pub(crate) fn lower_get(
         return Ok(result);
     }
     let obj = lower_expr(ctx, site.receiver)?;
-    let brand_owner = lower_brand_owner(ctx, &site, &obj)?;
+    lower_get_operands(ctx, &site, &obj, property)
+}
+
+/// `recv.#x` of an instance field off the evaluated receiver `obj`.
+fn lower_get_operands(
+    ctx: &mut FnCtx<'_>,
+    site: &PrivateFieldSite<'_>,
+    obj: &str,
+    property: &str,
+) -> Result<String> {
     let name_label = emit_string_literal_global(ctx, site.field_name);
     let cache = emit_private_site_cache(ctx, 1);
-    let probe = emit_site_probe(ctx, &obj, site.class_id, &cache, site.static_final);
+    let probe = emit_site_probe(ctx, obj, site.class_id, &cache, site.static_final);
     let join_idx = ctx.new_block("pfield.join");
     let join_l = ctx.block_label(join_idx);
 
@@ -328,12 +425,13 @@ pub(crate) fn lower_get(
     }
 
     ctx.current_block = probe.miss_idx;
+    let brand_owner = lower_brand_owner(ctx, site, obj)?;
     let key = storage_key_box(ctx, property);
     let miss_val = ctx.block().call(
         DOUBLE,
         "js_private_field_site_get",
         &[
-            (DOUBLE, &obj),
+            (DOUBLE, obj),
             (DOUBLE, &brand_owner),
             (I32, &site.class_id.to_string()),
             (PTR, &name_label),
@@ -357,9 +455,12 @@ pub(crate) fn lower_get(
 pub(crate) fn lower_set(
     ctx: &mut FnCtx<'_>,
     site: PrivateFieldSite<'_>,
+    guard: &Expr,
     property: &str,
     value: &Expr,
 ) -> Result<String> {
+    let proof =
+        super::private_facts::prove(ctx, guard, property, super::wpfacts_access::Access::Set);
     // The receiver is live across the value's lowering, which is arbitrary
     // user code: root both, as the class-field store does for these
     // receivers (`with_class_store_operands`).
@@ -367,9 +468,90 @@ pub(crate) fn lower_set(
     let (vals, group) = crate::lower_call::lower_operand_list_rooted(ctx, &operands)?;
     let obj = vals[0].clone();
     let val = vals[1].clone();
-    let result = lower_set_operands(ctx, &site, property, value, &obj, &val);
+    let result = match proof {
+        Some(p) if p.kind_mask == K_NUM || p.kind_mask & K_NUM == 0 => {
+            lower_proven_set(ctx, &site, property, value, &obj, &val, &p)
+        }
+        // The lane of a field that holds Numbers and other values is the
+        // object's own: the site asks its shape.
+        _ => lower_set_operands(ctx, &site, property, value, &obj, &val),
+    };
     group.release(ctx);
     result
+}
+
+/// `obj.#x = val` where every receiver has the field at one slot. A slot that
+/// only ever holds Numbers may be an `F64` lane, which takes a finite double;
+/// one that never holds a Number is an `Any` lane.
+fn lower_proven_set(
+    ctx: &mut FnCtx<'_>,
+    site: &PrivateFieldSite<'_>,
+    property: &str,
+    value: &Expr,
+    obj: &str,
+    val: &str,
+    proof: &super::wpfacts_access::FieldProof,
+) -> Result<String> {
+    let slot_ptr = super::wpfacts_access::emit_proof_slot_ptr(ctx, obj, proof);
+    let join_idx = ctx.new_block("pfield.join");
+    let join_l = ctx.block_label(join_idx);
+    if proof.kind_mask != K_NUM {
+        if proof.slot_pointer_free() {
+            // GC_STORE_AUDIT(POINTER_FREE): the facts know every value the
+            // program stores into the slot, and none is a heap pointer.
+            ctx.block().store(DOUBLE, val, &slot_ptr);
+            ctx.block().br(&join_l);
+        } else {
+            let stored = if super::expr_produces_non_pointer_bits_by_construction(ctx, value) {
+                super::StoredValue::NonPointer
+            } else {
+                proof.stored_value()
+            };
+            emit_boxed_store(ctx, obj, val, &slot_ptr, stored, &join_l);
+        }
+        ctx.current_block = join_idx;
+        return Ok(val.to_string());
+    }
+    let miss_idx = ctx.new_cold_block("pfield.miss");
+    let miss_l = ctx.block_label(miss_idx);
+    let stored = emit_raw_store(ctx, val, &slot_ptr, &miss_l, &join_l);
+    ctx.current_block = miss_idx;
+    let cache = emit_private_site_cache(ctx, 1);
+    let miss_val = emit_set_miss(ctx, site, property, obj, val, &cache)?;
+    let miss_end = ctx.block_label(ctx.current_block);
+    ctx.block().br(&join_l);
+    ctx.current_block = join_idx;
+    Ok(ctx
+        .block()
+        .phi(DOUBLE, &[(val, &stored), (&miss_val, &miss_end)]))
+}
+
+/// The runtime's complete store: the brand check, then the field.
+fn emit_set_miss(
+    ctx: &mut FnCtx<'_>,
+    site: &PrivateFieldSite<'_>,
+    property: &str,
+    obj: &str,
+    val: &str,
+    cache: &str,
+) -> Result<String> {
+    let name_label = emit_string_literal_global(ctx, site.field_name);
+    let brand_owner = lower_brand_owner(ctx, site, obj)?;
+    let key = storage_key_box(ctx, property);
+    Ok(ctx.block().call(
+        DOUBLE,
+        "js_private_field_site_set",
+        &[
+            (DOUBLE, obj),
+            (DOUBLE, &brand_owner),
+            (I32, &site.class_id.to_string()),
+            (PTR, &name_label),
+            (I32, &site.field_name.len().to_string()),
+            (PTR, cache),
+            (DOUBLE, &key),
+            (DOUBLE, val),
+        ],
+    ))
 }
 
 /// Store into an `F64` lane: a plain finite double only; anything else is the
@@ -421,10 +603,12 @@ fn emit_boxed_store(
         ctx,
         slot_ptr,
         val,
-        &obj_handle,
-        &obj_bits,
-        &slot_addr,
-        true,
+        TestedSlot {
+            layout_parent_bits: &obj_handle,
+            barrier_parent_bits: &obj_bits,
+            slot_addr: &slot_addr,
+            write_barrier_needed: true,
+        },
         "private_field_set",
         stored,
     );
@@ -441,9 +625,9 @@ pub(super) fn lower_set_operands(
     obj: &str,
     val: &str,
 ) -> Result<String> {
-    let brand_owner = lower_brand_owner(ctx, site, obj)?;
-    let name_label = emit_string_literal_global(ctx, site.field_name);
     if site.is_static {
+        let name_label = emit_string_literal_global(ctx, site.field_name);
+        let brand_owner = lower_brand_owner(ctx, site, obj)?;
         return Ok(ctx.block().call(
             DOUBLE,
             "js_private_static_field_set",
@@ -505,21 +689,7 @@ pub(super) fn lower_set_operands(
     }
 
     ctx.current_block = probe.miss_idx;
-    let key = storage_key_box(ctx, property);
-    let miss_val = ctx.block().call(
-        DOUBLE,
-        "js_private_field_site_set",
-        &[
-            (DOUBLE, obj),
-            (DOUBLE, &brand_owner),
-            (I32, &site.class_id.to_string()),
-            (PTR, &name_label),
-            (I32, &site.field_name.len().to_string()),
-            (PTR, &cache),
-            (DOUBLE, &key),
-            (DOUBLE, val),
-        ],
-    );
+    let miss_val = emit_set_miss(ctx, site, property, obj, val, &cache)?;
     let miss_end = ctx.block_label(ctx.current_block);
     ctx.block().br(&join_l);
 

@@ -10,7 +10,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::generic::{al_get, al_length, nanbox_arr};
-use crate::array::{js_array_alloc_with_length, note_array_slot, ArrayHeader};
+use crate::array::{ArrayHeader, js_array_alloc_with_length, note_array_slot};
 use crate::object::ObjectHeader;
 use crate::value::JSValue;
 
@@ -231,7 +231,7 @@ unsafe fn publish_owner_dense_layout(obj: *const ObjectHeader, layout: DenseSubc
     (*meta).array_subclass_dense_key = dense_cache_key((*obj).class_id, (*obj).shape_word());
 }
 
-fn decimal_u32<'a>(mut value: u32, buf: &'a mut [u8; 10]) -> &'a [u8] {
+fn decimal_u32(mut value: u32, buf: &mut [u8; 10]) -> &[u8] {
     let mut start = buf.len();
     loop {
         start -= 1;
@@ -637,12 +637,11 @@ fn layout_field_value(obj: *const ObjectHeader, slot: u32, live_inline_slots: u3
             if !meta.is_null() {
                 let spill = (*meta).spill as *const ArrayHeader;
                 if !spill.is_null() && slot < (*spill).length {
-                    let elements =
-                        crate::array::array_elements_ptr(spill as *const ArrayHeader) as *const u64;
+                    let elements = crate::array::array_elements_ptr(spill) as *const u64;
                     return JSValue::from_bits(*elements.add(slot as usize));
                 }
             }
-            return JSValue::undefined();
+            JSValue::undefined()
         }
     }
 }
@@ -747,9 +746,7 @@ unsafe fn store_dense_slot(
         return false;
     }
     note_packed_subclass_spill_store(obj, meta);
-    let elements = crate::array::array_elements_ptr(spill as *const ArrayHeader).cast::<u64>();
-    // GC_STORE_AUDIT(BARRIERED): the `note_array_slot` below records layout and emits the spill slot barrier.
-    ptr::write(elements.add(slot as usize), value_bits);
+    // `note_array_slot` logs the old word, then stores.
     note_array_slot(spill, slot as usize, value_bits);
     true
 }
@@ -809,6 +806,8 @@ unsafe fn clear_retired_dense_slot(
         // The predecessor ShapeId is already installed, so this physical tail
         // is outside the object's traced slot range. Clearing it is storage
         // hygiene, not publication of a new edge.
+        // SATB: the retired element leaves the object; log it first.
+        crate::gc::satb_pre_store(fields.add(slot as usize));
         // GC_STORE_AUDIT(POINTER_FREE): retiring a physical tail slot to `undefined` publishes no edge.
         ptr::write(fields.add(slot as usize), crate::value::TAG_UNDEFINED);
         return;
@@ -821,9 +820,7 @@ unsafe fn clear_retired_dense_slot(
     if spill.is_null() || slot >= (*spill).length {
         return;
     }
-    let elements = crate::array::array_elements_ptr(spill as *const ArrayHeader).cast::<u64>();
-    // GC_STORE_AUDIT(POINTER_FREE): retiring a spill tail slot to `undefined` publishes no edge.
-    ptr::write(elements.add(slot as usize), crate::value::TAG_UNDEFINED);
+    // `note_array_slot` logs the old word, then stores.
     note_array_slot(spill, slot as usize, crate::value::TAG_UNDEFINED);
 }
 
@@ -1359,7 +1356,7 @@ pub fn array_subclass_has_iterator_override(value: f64) -> bool {
         return true;
     }
     let raw = value.to_bits() & 0x0000_FFFF_FFFF_FFFF;
-    let class_id = crate::object::js_object_get_class_id(raw as *const ObjectHeader);
+    let class_id = crate::object::object_member_class_id(raw as *const ObjectHeader);
     class_id != 0 && crate::object::class_method_slot_owner(class_id, "@@iterator").is_some()
 }
 

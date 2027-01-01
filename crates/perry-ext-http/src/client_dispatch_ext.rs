@@ -19,10 +19,11 @@
 
 use std::sync::Once;
 
+use crate::server::http2_server::async_iterator;
+
 const TAG_UNDEFINED: u64 = 0x7FFC_0000_0000_0001;
 const TAG_NULL: u64 = 0x7FFC_0000_0000_0002;
 const TAG_FALSE: u64 = 0x7FFC_0000_0000_0003;
-const PTR_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 unsafe extern "C" {
     fn js_register_handle_method_dispatch_extension(
@@ -53,10 +54,54 @@ pub(crate) fn ensure_registered() {
     });
 }
 
+/// The members only an `https.Agent` has.
+fn is_https_agent_member(name: &str) -> bool {
+    matches!(
+        name,
+        "_getSession" | "_cacheSession" | "_evictSession" | "_sessionCache" | "maxCachedSessions"
+    )
+}
+
+/// Whether the handle is an agent that has a listed member called `name`.
+fn agent_has(handle: i64, name: &str, listed: fn(&str) -> bool) -> bool {
+    if is_https_agent_member(name) {
+        return crate::agent::is_https(handle);
+    }
+    listed(name) && crate::js_ext_http_agent_is_handle(handle) != 0
+}
+
 fn is_agent_method(name: &str) -> bool {
     matches!(
         name,
-        "getName" | "destroy" | "keepSocketAlive" | "reuseSocket" | "createConnection"
+        "getName"
+            | "destroy"
+            | "keepSocketAlive"
+            | "reuseSocket"
+            | "createConnection"
+            | "createSocket"
+            | "addRequest"
+            | "removeSocket"
+    ) || is_emitter_method(name)
+}
+
+/// The methods an Agent inherits from `EventEmitter.prototype`.
+fn is_emitter_method(name: &str) -> bool {
+    matches!(
+        name,
+        "on" | "once"
+            | "addListener"
+            | "prependListener"
+            | "prependOnceListener"
+            | "emit"
+            | "removeListener"
+            | "off"
+            | "removeAllListeners"
+            | "setMaxListeners"
+            | "getMaxListeners"
+            | "listeners"
+            | "rawListeners"
+            | "listenerCount"
+            | "eventNames"
     )
 }
 
@@ -73,6 +118,7 @@ fn is_agent_property(name: &str) -> bool {
             | "maxFreeSockets"
             | "maxTotalSockets"
             | "totalSocketCount"
+            | "scheduling"
             | "keepAliveMsecs"
             | "agentKeepAliveTimeoutBuffer"
             | "keepAlive"
@@ -82,8 +128,10 @@ fn is_agent_property(name: &str) -> bool {
             | "sockets"
             | "freeSockets"
             | "requests"
-            | "_sessionCache"
-    )
+            | "addRequest"
+            | "removeSocket"
+            | "options"
+    ) || is_emitter_method(name)
 }
 
 fn is_agent_writable(name: &str) -> bool {
@@ -92,9 +140,13 @@ fn is_agent_writable(name: &str) -> bool {
         "maxSockets"
             | "maxFreeSockets"
             | "maxTotalSockets"
+            | "totalSocketCount"
+            | "scheduling"
             | "keepAliveMsecs"
             | "agentKeepAliveTimeoutBuffer"
             | "keepAlive"
+            | "defaultPort"
+            | "protocol"
             | "createConnection"
             | "createSocket"
     )
@@ -106,7 +158,11 @@ fn is_client_request_method(name: &str) -> bool {
         "end"
             | "write"
             | "setHeader"
+            | "appendHeader"
+            | "setHeaders"
+            | "addTrailers"
             | "setTimeout"
+            | "clearTimeout"
             | "listenerCount"
             | "getHeader"
             | "hasHeader"
@@ -125,9 +181,13 @@ fn is_client_request_method(name: &str) -> bool {
             | "once"
             | "addListener"
             | "prependListener"
+            | "prependOnceListener"
             | "removeListener"
             | "off"
             | "removeAllListeners"
+            | "listeners"
+            | "rawListeners"
+            | "emit"
     )
 }
 
@@ -136,19 +196,32 @@ fn is_client_request_property(name: &str) -> bool {
         || matches!(
             name,
             "method"
+                | "agent"
                 | "protocol"
                 | "host"
                 | "path"
                 | "aborted"
                 | "destroyed"
+                | "closed"
+                | "writable"
                 | "finished"
                 | "reusedSocket"
                 | "maxHeadersCount"
+                | "maxHeaderSize"
+                | "insecureHTTPParser"
+                | "joinDuplicateHeaders"
                 | "writableEnded"
                 | "writableFinished"
+                | "writableHighWaterMark"
+                | "writableNeedDrain"
+                | "writableObjectMode"
+                | "errored"
+                | "writableLength"
+                | "writableCorked"
+                | "headersSent"
+                | "_header"
                 | "socket"
                 | "connection"
-                | "constructor"
         )
 }
 
@@ -180,6 +253,8 @@ const INCOMING_MESSAGE_METHODS: &[&str] = &[
     "destroy",
     "removeListener",
     "off",
+    "iterator",
+    "@@asyncIterator",
 ];
 
 fn is_incoming_message_method(name: &str) -> bool {
@@ -192,15 +267,23 @@ fn is_incoming_message_property(name: &str) -> bool {
             name,
             "statusCode"
                 | "statusMessage"
+                | "method"
+                | "url"
                 | "headers"
                 | "trailers"
+                | "rawTrailers"
+                | "trailersDistinct"
                 | "socket"
                 | "connection"
                 | "req"
                 | "readable"
                 | "readableEnded"
+                | "readableDidRead"
+                | "readableAborted"
+                | "aborted"
                 | "closed"
                 | "destroyed"
+                | "errored"
         )
 }
 
@@ -228,7 +311,7 @@ unsafe fn claim(out: *mut f64, value: f64) -> i32 {
 /// Mirrors perry-stdlib's `dispatch_client_incoming_method` plus the rest of
 /// the Readable and EventEmitter surface. `wrap` and `setTimeout` are absent:
 /// see `docs/src/stdlib/http.md`.
-unsafe fn incoming_message_method(handle: i64, name: &str, args: &[f64]) -> Option<f64> {
+pub(crate) unsafe fn incoming_message_method(handle: i64, name: &str, args: &[f64]) -> Option<f64> {
     unsafe {
         if !is_incoming_message_method(name)
             || crate::client_surface::js_http_is_incoming_message(handle) == 0
@@ -237,10 +320,19 @@ unsafe fn incoming_message_method(handle: i64, name: &str, args: &[f64]) -> Opti
         }
         let self_ref =
             f64::from_bits(perry_ffi::JsValue::from_object_ptr(handle as usize as *mut u8).bits());
-        // `string_arg_ptr`, not a bare mask: an inline SSO event name or encoding
-        // has no header behind its bits (#11519). The natives copy it out.
-        let arg_ptr = |n: usize| perry_ffi::string_arg_ptr(args[n]);
+        let arg_ptr = |n: usize| crate::string_header_arg(args[n]);
+        let listener = || {
+            crate::server::http2_server::server_stream::function_arg(
+                "listener",
+                args.get(1).copied(),
+            )
+        };
         Some(match name {
+            "@@asyncIterator" => async_iterator::create(handle, true),
+            "iterator" => {
+                let destroys = async_iterator::destroy_on_return(args.first().copied());
+                async_iterator::create(handle, destroys)
+            }
             "pause" => crate::client_incoming_read::pause(handle),
             "resume" => crate::client_incoming_read::resume(handle),
             "read" => crate::client_incoming_read::read(
@@ -254,27 +346,26 @@ unsafe fn incoming_message_method(handle: i64, name: &str, args: &[f64]) -> Opti
                 args.first()
                     .copied()
                     .filter(|error| !matches!(error.to_bits(), TAG_UNDEFINED | TAG_NULL)),
+                args.get(1)
+                    .copied()
+                    .unwrap_or(f64::from_bits(TAG_UNDEFINED)),
             ),
             "removeListener" | "off" if args.len() >= 2 => {
                 let event = perry_ffi::JsValue::from_bits(args[0].to_bits())
                     .to_owned_string()
                     .unwrap_or_default();
-                crate::client_incoming_read::remove_listener(
-                    handle,
-                    &event,
-                    (args[1].to_bits() & PTR_MASK) as i64,
-                )
+                crate::client_incoming_read::remove_listener(handle, &event, listener())
             }
             "setEncoding" if !args.is_empty() => {
                 crate::client_surface::js_http_incoming_message_set_encoding(handle, arg_ptr(0));
                 self_ref
             }
             "on" | "addListener" if args.len() >= 2 => {
-                crate::js_http_on(handle, arg_ptr(0), (args[1].to_bits() & PTR_MASK) as i64);
+                crate::js_http_on(handle, arg_ptr(0), listener());
                 self_ref
             }
             "once" if args.len() >= 2 => {
-                crate::js_http_once(handle, arg_ptr(0), (args[1].to_bits() & PTR_MASK) as i64);
+                crate::js_http_once(handle, arg_ptr(0), listener());
                 self_ref
             }
             "pipe" if !args.is_empty() => {
@@ -317,7 +408,7 @@ unsafe extern "C" fn http_client_method_dispatch_ext(
         if name.is_empty() {
             return 0;
         }
-        if is_agent_method(name) && crate::js_ext_http_agent_is_handle(handle) != 0 {
+        if agent_has(handle, name, is_agent_method) {
             let v = crate::js_ext_http_agent_dispatch_method(
                 handle, method_ptr, method_len, args_ptr, args_len,
             );
@@ -354,7 +445,7 @@ unsafe extern "C" fn http_client_property_dispatch_ext(
         if name.is_empty() {
             return 0;
         }
-        if is_agent_property(name) && crate::js_ext_http_agent_is_handle(handle) != 0 {
+        if agent_has(handle, name, is_agent_property) {
             let v = crate::js_ext_http_agent_dispatch_property(handle, property_ptr, property_len);
             return claim(out, v);
         }
@@ -383,20 +474,21 @@ unsafe extern "C" fn http_client_property_dispatch_ext(
                 );
                 js_class_method_bind(receiver, name.as_ptr(), name.len())
             }
-            "readable" | "readableEnded" | "closed" | "destroyed" => {
+            "readable" | "readableEnded" | "readableDidRead" | "readableAborted" | "aborted"
+            | "closed" | "destroyed" | "errored" => {
                 crate::client_incoming_read::state_property(handle, name)
             }
             "statusCode" => im::js_http_status_code(handle),
-            "statusMessage" => {
-                let ptr = im::js_http_status_message(handle);
-                if ptr.is_null() {
-                    f64::from_bits(TAG_UNDEFINED)
-                } else {
-                    f64::from_bits(0x7FFF_0000_0000_0000 | (ptr as u64 & PTR_MASK))
-                }
-            }
+            "statusMessage" => im::js_http_status_message(handle),
+            // Of the class, for a request: a response has neither.
+            "method" => f64::from_bits(TAG_NULL),
+            "url" => f64::from_bits(
+                perry_ffi::JsValue::from_string_ptr(perry_ffi::alloc_string("").as_raw()).bits(),
+            ),
             "headers" => im::js_http_response_headers(handle),
             "trailers" => im::js_http_response_trailers(handle),
+            "rawTrailers" => im::raw_trailers(handle),
+            "trailersDistinct" => im::trailers_distinct(handle),
             "socket" | "connection" => im::js_http_incoming_message_socket(handle),
             _ => im::js_http_incoming_message_req(handle),
         };
@@ -412,11 +504,10 @@ unsafe extern "C" fn http_client_property_set_dispatch_ext(
 ) -> i32 {
     unsafe {
         let name = name_str(property_ptr, property_len);
-        if !is_agent_writable(name) || crate::js_ext_http_agent_is_handle(handle) == 0 {
+        if !agent_has(handle, name, is_agent_writable) {
             return 0;
         }
-        crate::js_ext_http_agent_dispatch_property_set(handle, property_ptr, property_len, value);
-        1
+        crate::js_ext_http_agent_dispatch_property_set(handle, property_ptr, property_len, value)
     }
 }
 
@@ -425,7 +516,7 @@ mod tests {
     use super::*;
 
     const TAG_TRUE: u64 = 0x7FFC_0000_0000_0004;
-    use crate::{with_handle_mut, IncomingMessageHandle};
+    use crate::{IncomingMessageHandle, with_handle_mut};
     use std::collections::HashMap;
 
     fn incoming_message() -> i64 {
@@ -434,7 +525,7 @@ mod tests {
             status_code: 200,
             status_message: "OK".to_string(),
             headers: Vec::new(),
-            trailers: HashMap::new(),
+            trailers: Vec::new(),
             body: Vec::new(),
             listeners: HashMap::new(),
             encoding: None,
@@ -622,9 +713,10 @@ mod tests {
             rest.iter().map(|(_, this, _)| *this).collect::<Vec<_>>(),
             vec![a.get().to_bits(), c.get().to_bits()]
         );
-        assert!(rest
-            .iter()
-            .all(|(event, _, src)| event == "unpipe" && *src == response_value(handle)));
+        assert!(
+            rest.iter()
+                .all(|(event, _, src)| event == "unpipe" && *src == response_value(handle))
+        );
         perry_ffi::drop_handle(handle);
     }
 
@@ -739,10 +831,12 @@ mod tests {
             im.listeners
                 .insert("error".to_string(), vec![listener.get()]);
         });
-        assert!(thrown_by(|| {
-            call(handle, "emit", &[event.get(), error.get()]);
-        })
-        .is_none());
+        assert!(
+            thrown_by(|| {
+                call(handle, "emit", &[event.get(), error.get()]);
+            })
+            .is_none()
+        );
         perry_ffi::drop_handle(handle);
     }
 

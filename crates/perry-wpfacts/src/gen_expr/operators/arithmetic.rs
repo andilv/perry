@@ -1,7 +1,7 @@
 //! Numeric operators, `typeof` and `void`.
 
-use crate::model::*;
 use crate::r#gen::{Fx, Gen};
+use crate::model::*;
 use perry_hir::{Expr, UnaryOp};
 
 impl<'a> Gen<'a> {
@@ -120,16 +120,16 @@ impl<'a> Gen<'a> {
                         self.range_rule(rop, l, Some(rv), out);
                     }
                 }
-                if self.m.zs_record {
-                    if let Some(key) = crate::zero_absorbs::key(e) {
-                        self.binary_sites.push(crate::zero_absorbs::BinarySite {
-                            module: mi as u32,
-                            key,
-                            l,
-                            r: rv,
-                            out,
-                        });
-                    }
+                if self.m.zs_record
+                    && let Some(key) = crate::zero_absorbs::key(e)
+                {
+                    self.binary_sites.push(crate::zero_absorbs::BinarySite {
+                        module: mi,
+                        key,
+                        l,
+                        r: rv,
+                        out,
+                    });
                 }
                 for v in [l, rv] {
                     let ext = self.sync_region();

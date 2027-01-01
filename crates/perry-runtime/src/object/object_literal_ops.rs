@@ -43,7 +43,8 @@ pub(super) unsafe fn object_literal_key_to_string(key_value: f64) -> *mut crate:
         live_obj(&key_handle),
         value_of_key.get_raw_const_ptr::<crate::StringHeader>(),
     );
-    if crate::object::shapes::object_prototype_is_null(live_obj(&key_handle))
+    // The key can be a cell of any kind, a Date or an Error for example.
+    if crate::object::shapes::cell_prototype_is_null(live_obj(&key_handle) as usize)
         && to_string.is_undefined()
         && value_of.is_undefined()
     {
@@ -53,7 +54,7 @@ pub(super) unsafe fn object_literal_key_to_string(key_value: f64) -> *mut crate:
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_object_literal_to_property_key(key_value: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_object_literal_to_property_key(key_value: f64) -> f64 {
     if crate::symbol::js_is_symbol(key_value) != 0 {
         return key_value;
     }
@@ -72,7 +73,7 @@ pub unsafe extern "C" fn js_object_literal_to_property_key(key_value: f64) -> f6
 /// coerced here, then stored through [`js_object_literal_define`], the
 /// definition path of static keys.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_object_literal_set_computed(
+pub(crate) unsafe extern "C" fn js_object_literal_set_computed(
     obj_value: f64,
     key_value: f64,
     value: f64,
@@ -82,20 +83,18 @@ pub unsafe extern "C" fn js_object_literal_set_computed(
         return value;
     }
     if crate::symbol::js_is_symbol(key_value) != 0 {
-        js_object_literal_define(obj_value, key_value, value);
-        return value;
+        return js_object_literal_define(obj_value, key_value, value);
     }
     if super::property_key_coercion_is_inert(key_value) {
         let key_str = object_literal_key_to_string(key_value);
         if key_str.is_null() {
             return value;
         }
-        js_object_literal_define(
+        return js_object_literal_define(
             obj_value,
             crate::value::js_nanbox_string(key_str as i64),
             value,
         );
-        return value;
     }
     // #6935: `object_literal_key_to_string` runs the user key coercion, so it
     // can allocate → GC → evacuate. The receiver `obj` and the `value` about to
@@ -116,8 +115,7 @@ pub unsafe extern "C" fn js_object_literal_set_computed(
         crate::value::js_nanbox_pointer(obj as i64),
         crate::value::js_nanbox_string(key_handle.get_raw_const_ptr::<crate::StringHeader>() as i64),
         value,
-    );
-    value
+    )
 }
 
 crate::cteval!(pure);
@@ -132,6 +130,9 @@ crate::cteval!(pure);
 /// intercept a write, `[[Set]]` performs exactly this definition and is the
 /// path that teaches the lattice the key-add edge; anything else takes the
 /// general definition.
+///
+/// # Safety
+/// `obj_value`, `key_value` and `value` must be live JavaScript values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_object_literal_define(
     obj_value: f64,
@@ -159,7 +160,10 @@ pub unsafe extern "C" fn js_object_literal_define(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_object_literal_set_prototype(obj_value: f64, proto_value: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_object_literal_set_prototype(
+    obj_value: f64,
+    proto_value: f64,
+) -> f64 {
     const TAG_NULL: u64 = 0x7FFC_0000_0000_0002;
     let obj = extract_obj_ptr(obj_value);
     if obj.is_null() {
@@ -223,23 +227,19 @@ pub extern "C" fn js_object_define_accessor(
         }
         let key_handle = scope.root_string_ptr(key_str);
         let obj = extract_obj_ptr(f64::from_bits(obj_value_handle.get_nanbox_u64()));
-        let key_rust: Option<String> = {
+        let key_bytes: Vec<u8> = {
             let key_str = key_handle.get_raw_const_ptr::<crate::StringHeader>();
             let name_ptr = (key_str as *const u8).add(std::mem::size_of::<crate::StringHeader>());
             let name_len = (*key_str).byte_len as usize;
-            let name_bytes = std::slice::from_raw_parts(name_ptr, name_len);
-            std::str::from_utf8(name_bytes).ok().map(|s| s.to_string())
+            std::slice::from_raw_parts(name_ptr, name_len).to_vec()
         };
         super::object_ops::ensure_key_in_keys_array(
             obj,
             key_handle.get_raw_const_ptr::<crate::StringHeader>() as *mut crate::StringHeader,
         );
         let obj_value = f64::from_bits(obj_value_handle.get_nanbox_u64());
-        let Some(k) = key_rust else {
-            return obj_value;
-        };
         let obj = extract_obj_ptr(obj_value);
-        let existing = get_accessor_descriptor(obj as usize, &k).unwrap_or_default();
+        let existing = get_accessor_descriptor_bytes(obj as usize, &key_bytes).unwrap_or_default();
         // The previously installed accessor pair is a pair of NaN-boxed closure
         // pointers too — they are carried across the `clone_closure_rebind_this`
         // allocations below, so root them as well.
@@ -262,15 +262,19 @@ pub extern "C" fn js_object_define_accessor(
             crate::closure::clone_closure_rebind_this(setter_handle.get_nanbox_u64(), recv_box)
         };
         let obj = extract_obj_ptr(f64::from_bits(obj_value_handle.get_nanbox_u64()));
-        set_accessor_descriptor(
+        set_accessor_descriptor_bytes(
             obj as usize,
-            k.clone(),
+            &key_bytes,
             AccessorDescriptor {
                 get: get_bits_handle.get_nanbox_u64(),
                 set: set_bits,
             },
         );
-        set_property_attrs(obj as usize, k, PropertyAttrs::new(true, true, true));
+        set_property_attrs_bytes(
+            obj as usize,
+            &key_bytes,
+            PropertyAttrs::new(true, true, true),
+        );
         f64::from_bits(obj_value_handle.get_nanbox_u64())
     }
 }

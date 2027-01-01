@@ -4,6 +4,8 @@
 //! Pure mechanical move — match arm bodies are verbatim copies, called from
 //! `lower_expr`'s outer dispatch.
 
+use crate::expr::record_value::AccessRecord;
+use crate::expr::record_value::ValueRecord;
 use anyhow::Result;
 use perry_hir::types::Type as HirType;
 use perry_hir::{BinaryOp, CompareOp, Expr, LogicalOp};
@@ -13,19 +15,19 @@ use crate::lower_string_concat::{
     lower_string_concat_chain,
 };
 use crate::native_value::{
-    materialize_small_bigint_pointer_to_js_value, BufferAccessMode, LoweredValue,
-    MaterializationReason,
+    BufferAccessMode, LoweredValue, MaterializationReason,
+    materialize_small_bigint_pointer_to_js_value,
 };
 use crate::type_analysis::{
     add_operands_have_pod_materialization_hazard,
     expr_may_return_boxed_value_from_raw_f64_fallback, is_bigint_expr, is_bool_expr,
     is_numeric_expr, numeric_proof_is_declared_only,
 };
-use crate::types::{DOUBLE, I1, I128, I32, I64};
+use crate::types::{DOUBLE, I1, I32, I64, I128};
 
-use crate::rooting::{self, with_operands_rooted, EmittedValue, Repr, RootedGroup};
+use crate::rooting::{self, EmittedValue, Repr, RootedGroup, with_operands_rooted};
 
-use super::{is_known_i32_range, lower_expr, FnCtx};
+use super::{FnCtx, is_known_i32_range, lower_expr};
 
 /// `helper(left, right)` with each operand rooted across the other's lowering
 /// and the group released on every path out (#6951).
@@ -135,15 +137,9 @@ fn lower_guarded_numeric_add(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String>
         right,
         ..
     } = expr
+        && !add_tree_evaluates_before_it_converts(ctx, expr)
     {
-        if !add_tree_evaluates_before_it_converts(ctx, expr) {
-            return lower_rooted_dynamic_binary(
-                ctx,
-                "js_dynamic_string_or_number_add",
-                left,
-                right,
-            );
-        }
+        return lower_rooted_dynamic_binary(ctx, "js_dynamic_string_or_number_add", left, right);
     }
     let mut leaves = Vec::new();
     add_tree_leaves(expr, &mut leaves);
@@ -156,6 +152,18 @@ fn lower_guarded_numeric_add(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String>
         .zip(&facts)
         .map(|(leaf, f)| !f && !crate::type_analysis::expr_produces_canonical_raw_f64(ctx, leaf))
         .collect();
+    // A body that never runs: the complete operation alone, node by node.
+    if crate::verify_facts::in_cold_body()
+        && needs_test.contains(&true)
+        && let Expr::Binary {
+            op: BinaryOp::Add,
+            left,
+            right,
+            ..
+        } = expr
+    {
+        return lower_rooted_dynamic_binary(ctx, "js_dynamic_string_or_number_add", left, right);
+    }
 
     with_operands_rooted(ctx, &leaves, |ctx, values| {
         witness_facts_leaves(ctx, values, &facts)?;
@@ -592,12 +600,9 @@ pub(super) fn guarded_bitwise_enabled() -> bool {
 }
 
 /// `PERRY_GUARDED_ARITH=0` restores the unconditional dynamic helper for
-/// `-`, `*`, `/` and the bitwise operators.
+/// `-`, `*`, `/` and the bitwise operators, as does a body that never runs.
 fn guarded_arith_enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_GUARDED_ARITH").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    !crate::verify_facts::in_cold_body() && perry_hir::fact_flags::switch_on("PERRY_GUARDED_ARITH")
 }
 
 /// Recognize `(value === null ? 0 : value) + 1` and its operand-reversed form.
@@ -725,10 +730,7 @@ fn add_tree_leaves<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 /// Correct and slower beats fast and wrong; step 4b's region guard (#10884) is
 /// what buys it back.
 fn dynamic_add_tree_benefits_shared_guard(expr: &Expr) -> bool {
-    if matches!(
-        std::env::var("PERRY_DYNAMIC_ADD_PAIR_GUARD").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    ) {
+    if !perry_hir::fact_flags::switch_on("PERRY_DYNAMIC_ADD_PAIR_GUARD") {
         let mut leaves = Vec::new();
         add_tree_leaves(expr, &mut leaves);
         return leaves.len() >= 3;
@@ -973,22 +975,52 @@ fn chain_fold_is_sound(ctx: &FnCtx<'_>, parts: &[&Expr]) -> bool {
         .any(|p| crate::type_analysis::string_value_is_runtime_guaranteed(ctx, p))
 }
 
-/// Is this `+` the update of an accumulator whose whole chain is proven to
-/// stay below 2^53 (#9363)?
-///
-/// Shape: `acc + <byte read>` (either operand order), where `acc` is a local
-/// the trip-count analysis admitted. The analysis proved the property over
-/// EVERY write to that local in the function, so recognizing the shape here is
-/// only selecting which `fadd` gets the flag — it is not itself the argument.
+/// The accumulator of `acc + <byte read>` (either operand order), where `acc`
+/// is a local whose chain the trip-count analysis bounds (#9363). The bound
+/// takes every byte read by its declaration, so it is not yet a licence to
+/// reorder: [`byte_sum_is_proven`], or a test of the accumulator's value.
 ///
 /// The addend must still be checked at this site: the collector's bound covers
 /// the writes it saw, and an `acc + <something else>` node inside the same
 /// function is a different expression that its bound does not license.
-fn reduction_add_is_reassociable(ctx: &FnCtx<'_>, left: &Expr, right: &Expr) -> bool {
-    let admitted = |e: &Expr| matches!(e, Expr::LocalGet(id) if ctx.native_facts.reassociable_f64_accumulators().contains(id));
-    let byte_read =
-        |e: &Expr| matches!(e, Expr::Uint8ArrayGet { .. } | Expr::BufferIndexGet { .. });
-    (admitted(left) && byte_read(right)) || (admitted(right) && byte_read(left))
+pub(crate) fn byte_sum_add(ctx: &FnCtx<'_>, left: &Expr, right: &Expr) -> Option<u32> {
+    let of = |acc: &Expr, read: &Expr| match acc {
+        Expr::LocalGet(id)
+            if crate::collectors::byte_receiver(read).is_some()
+                && ctx
+                    .native_facts
+                    .reassociable_f64_accumulators()
+                    .contains_key(id) =>
+        {
+            Some(*id)
+        }
+        _ => None,
+    };
+    of(left, right).or_else(|| of(right, left))
+}
+
+/// Every byte the function adds to `acc` comes from a receiver proven to hold
+/// bytes: all its values are exact integers.
+pub(crate) fn byte_sum_is_proven(ctx: &FnCtx<'_>, acc: u32) -> bool {
+    let proven = |id: u32| {
+        (!ctx.wpfacts_off
+            && ctx
+                .wpfacts
+                .indexed_owners
+                .get(&id)
+                .is_some_and(|owner| crate::expr::typed_element::is_unsigned_byte(owner.kind)))
+            || super::ta_element_read::byte_receiver_is_proven(ctx, &Expr::LocalGet(id))
+    };
+    ctx.native_facts
+        .reassociable_f64_accumulators()
+        .get(&acc)
+        .is_some_and(|receivers| receivers.iter().all(|id| id.is_some_and(proven)))
+}
+
+/// Is this `+` the update of an accumulator whose whole chain is proven to
+/// stay exact?
+pub(super) fn reduction_add_is_reassociable(ctx: &FnCtx<'_>, left: &Expr, right: &Expr) -> bool {
+    byte_sum_add(ctx, left, right).is_some_and(|acc| byte_sum_is_proven(ctx, acc))
 }
 
 fn lower_arithmetic_operand(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<(String, bool)> {
@@ -1043,32 +1075,31 @@ fn lower_arithmetic_operand(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<(String,
     if matches!(
         expr,
         Expr::Uint8ArrayGet { .. } | Expr::BufferIndexGet { .. }
-    ) {
-        if super::ta_element_read::byte_read_is_numeric(ctx, expr) {
-            // Deliberately NOT routed through
-            // `ta_param_f64_read::try_lower_ta_f64_read_for_number_context`:
-            // its checked load reads the length at `handle + 0` and the
-            // elements at `handle + 16`, which is the typed-array object
-            // layout. Perry's `new Uint8Array(n)` is buffer-backed (length at
-            // `data - 8`), so that load treats every index as out of bounds and
-            // silently yields `undefined` — measured as `checksum:0` on
-            // benchmarks/suite/bench_int_arithmetic.ts. `f64_kind_from_class`
-            // still maps "Uint8Array"/"Uint8ClampedArray" to a kind, so the
-            // same hazard waits for any future caller that hands it one of
-            // those receivers.
-            //
-            // `lower_expr` picks the correct tier for this node (the inline
-            // buffer-view load when the receiver is a tracked view, else
-            // `js_uint8array_index_get_value`); the only value it can return
-            // that is not a double is the `undefined` box, so one compare +
-            // select canonicalizes it exactly, with no call.
-            let raw = lower_expr(ctx, expr)?;
-            let blk = ctx.block();
-            let bits = blk.bitcast_double_to_i64(&raw);
-            let is_undef = blk.icmp_eq(I64, &bits, crate::nanbox::TAG_UNDEFINED_I64);
-            let canonical = blk.select(I1, &is_undef, DOUBLE, "0x7FF8000000000000", &raw);
-            return Ok((canonical, true));
-        }
+    ) && super::ta_element_read::byte_read_is_numeric(ctx, expr)
+    {
+        // Deliberately NOT routed through
+        // `ta_param_f64_read::try_lower_ta_f64_read_for_number_context`:
+        // its checked load reads the length at `handle + 0` and the
+        // elements at `handle + 16`, which is the typed-array object
+        // layout. Perry's `new Uint8Array(n)` is buffer-backed (length at
+        // `data - 8`), so that load treats every index as out of bounds and
+        // silently yields `undefined` — measured as `checksum:0` on
+        // benchmarks/language/int-arithmetic.ts. `f64_kind_from_class`
+        // still maps "Uint8Array"/"Uint8ClampedArray" to a kind, so the
+        // same hazard waits for any future caller that hands it one of
+        // those receivers.
+        //
+        // `lower_expr` picks the correct tier for this node (the inline
+        // buffer-view load when the receiver is a tracked view, else
+        // `js_uint8array_index_get_value`); the only value it can return
+        // that is not a double is the `undefined` box, so one compare +
+        // select canonicalizes it exactly, with no call.
+        let raw = lower_expr(ctx, expr)?;
+        let blk = ctx.block();
+        let bits = blk.bitcast_double_to_i64(&raw);
+        let is_undef = blk.icmp_eq(I64, &bits, crate::nanbox::TAG_UNDEFINED_I64);
+        let canonical = blk.select(I1, &is_undef, DOUBLE, "0x7FF8000000000000", &raw);
+        return Ok((canonical, true));
     }
     if let Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. } = expr {
         if let Some(floor) = super::rest_elems::read_floor(ctx, expr) {
@@ -1146,11 +1177,10 @@ fn lower_arithmetic_operand(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<(String,
     if let Expr::Logical {
         op, left, right, ..
     } = expr
+        && is_numeric_expr(ctx, expr)
     {
-        if is_numeric_expr(ctx, expr) {
-            let value = lower_numeric_logical_for_number_context(ctx, *op, left, right)?;
-            return Ok((value, true));
-        }
+        let value = lower_numeric_logical_for_number_context(ctx, *op, left, right)?;
+        return Ok((value, true));
     }
     // repsel #7480 step 3: a tracked `arr[i].field` read inside an
     // element-shape fast clone routes to the raw-f64 lowering WITHOUT the
@@ -1284,10 +1314,7 @@ fn lower_numeric_logical_for_number_context(
         // is `l` and `r` is never evaluated. (An in-window read under a
         // packed-loop index fact, a proven raw-f64 field, a numeric local.)
         if crate::type_analysis::expr_produces_canonical_raw_f64(ctx, left)
-            && !matches!(
-                std::env::var("PERRY_UNBOXED_CLASS_FIELDS").as_deref(),
-                Ok("0") | Ok("off") | Ok("false")
-            )
+            && perry_hir::fact_flags::unboxed_class_fields()
         {
             return lower_expr(ctx, left);
         }
@@ -1444,10 +1471,7 @@ fn is_bitwise_op(op: BinaryOp) -> bool {
 /// fast paths (the object cache keys this var so a warm cache can't serve an
 /// object built under the other setting).
 fn inline_nonbigint_bitwise_enabled() -> bool {
-    !matches!(
-        std::env::var("PERRY_INLINE_NONBIGINT_BITWISE").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    perry_hir::fact_flags::switch_on("PERRY_INLINE_NONBIGINT_BITWISE")
 }
 
 fn bigint_dynamic_helper(op: BinaryOp) -> &'static str {
@@ -1478,17 +1502,19 @@ fn record_small_bigint_rejection(
         None,
         "small_bigint.literal_binary_rejected",
         &lowered,
-        None,
-        None,
-        Some(BufferAccessMode::DynamicFallback),
-        Some(MaterializationReason::RuntimeApi),
-        false,
-        false,
-        vec![
-            format!("small_bigint_rejected={reason}"),
-            format!("fallback={fallback_helper}"),
-            "boxed_at=generic_bigint_dynamic_helper".to_string(),
-        ],
+        AccessRecord {
+            bounds_state: None,
+            alias_state: None,
+            access_mode: Some(BufferAccessMode::DynamicFallback),
+            materialization_reason: Some(MaterializationReason::RuntimeApi),
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![
+                format!("small_bigint_rejected={reason}"),
+                format!("fallback={fallback_helper}"),
+                "boxed_at=generic_bigint_dynamic_helper".to_string(),
+            ],
+        },
     );
 }
 
@@ -1527,16 +1553,18 @@ fn try_lower_small_bigint_literal_binary(
         None,
         "small_bigint.literal_binary_i128",
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        vec![
-            "proof=both_operands_bigint_literals_fit_i64".to_string(),
-            format!("native_op=i128_{native_op}"),
-            "public_semantics=materialize_bigint_object_before_js_boundary".to_string(),
-        ],
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![
+                "proof=both_operands_bigint_literals_fit_i64".to_string(),
+                format!("native_op=i128_{native_op}"),
+                "public_semantics=materialize_bigint_object_before_js_boundary".to_string(),
+            ],
+        },
     );
     let ptr = {
         let blk = ctx.block();
@@ -1559,13 +1587,13 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         } => {
             // INTSUM1 R-EXACT-SUM: an exact integer chain past int32 is an
             // i64 sum, `sitofp` once (exact below 2^53).
-            if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
-                if let Some(value) = crate::try_lower!(
+            if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
+                && let Some(value) = crate::try_lower!(
                     ctx,
                     super::i32_fast_path::exact::try_lower_double(ctx, expr)
-                )? {
-                    return Ok(value);
-                }
+                )?
+            {
+                return Ok(value);
             }
             // A proven-u31 index turns the canonical 32-bit ECS bitset test
             // into one guarded Uint32Array load. Match before the erased
@@ -1615,12 +1643,13 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 // per row in mixed-type CSV / log-line / template
                 // patterns. Only fires for chains of 3+ parts; smaller
                 // shapes go through the existing pairwise paths.
-                if l_is_str && r_is_str {
-                    if let Some(parts) = flatten_string_add_chain(ctx, left, right) {
-                        if parts.len() >= 3 && chain_fold_is_sound(ctx, &parts) {
-                            return lower_string_concat_chain(ctx, &parts);
-                        }
-                    }
+                if l_is_str
+                    && r_is_str
+                    && let Some(parts) = flatten_string_add_chain(ctx, left, right)
+                    && parts.len() >= 3
+                    && chain_fold_is_sound(ctx, &parts)
+                {
+                    return lower_string_concat_chain(ctx, &parts);
                 }
 
                 // The pairwise concat — and ONLY the pairwise concat — accepts a
@@ -1737,13 +1766,14 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                 if !(both_numeric || boolean_numeric_add) || materialization_hazard {
                     // Inside a loop region's F-body the region's facts serve
                     // a run of reads of its receiver (`stmt/region_loop`).
-                    if !materialization_hazard && !ctx.region_loop_facts.is_empty() {
-                        if let Some(value) = crate::try_lower!(
+                    if !materialization_hazard
+                        && !ctx.region_loop_facts.is_empty()
+                        && let Some(value) = crate::try_lower!(
                             ctx,
                             crate::stmt::region_loop::try_lower_fact_add_tree(ctx, expr)
-                        )? {
-                            return Ok(value);
-                        }
+                        )?
+                    {
+                        return Ok(value);
                     }
                     if dynamic_add_tree_benefits_shared_guard(expr) && !materialization_hazard {
                         return lower_guarded_numeric_add(ctx, expr);
@@ -1933,7 +1963,8 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             let l = if l_needs_coerce {
                 if let Some(
                     k @ (super::facts_number::Operand::Prim
-                    | super::facts_number::Operand::NumOrUndef),
+                    | super::facts_number::Operand::NumOrUndef
+                    | super::facts_number::Operand::Pair),
                 ) = super::facts_number::operand(ctx, left)
                 {
                     super::facts_number::arith_to_number(ctx, left, k, &l_raw)?
@@ -1946,7 +1977,8 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             let r = if r_needs_coerce {
                 if let Some(
                     k @ (super::facts_number::Operand::Prim
-                    | super::facts_number::Operand::NumOrUndef),
+                    | super::facts_number::Operand::NumOrUndef
+                    | super::facts_number::Operand::Pair),
                 ) = super::facts_number::operand(ctx, right)
                 {
                     super::facts_number::arith_to_number(ctx, right, k, &r_raw)?

@@ -72,6 +72,12 @@ fn buffer_addr_from_raw(ptr: i64) -> Option<usize> {
     super::header::byte_word_address(ptr as u64)
 }
 
+/// The address that `value` holds, if it is an object; a number or a string
+/// holds none.
+pub fn object_address(value: f64) -> Option<usize> {
+    super::header::byte_word_address(value.to_bits())
+}
+
 /// Check whether a value uses Perry's shared BufferHeader storage.
 ///
 /// Native consumers intentionally accept Buffer-backed Uint8Arrays and other
@@ -93,25 +99,13 @@ pub extern "C" fn js_buffer_is_node_buffer(ptr: i64) -> i32 {
     buffer_addr_from_raw(ptr).is_some_and(is_node_buffer) as i32
 }
 
-#[cfg(test)]
-mod buffer_brand_tests {
-    use super::*;
-
-    #[test]
-    fn node_buffer_brand_excludes_constructor_uint8arrays() {
-        let buffer = buffer_alloc(4);
-        let uint8array = js_uint8array_alloc(4);
-
-        assert_eq!(js_buffer_is_buffer(buffer as i64), 1);
-        assert_eq!(js_buffer_is_node_buffer(buffer as i64), 1);
-        assert_eq!(js_buffer_is_buffer(uint8array as i64), 1);
-        assert_eq!(js_buffer_is_node_buffer(uint8array as i64), 0);
-    }
-}
-
 /// Check if a value is a Node Buffer encoding name.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_buffer_is_encoding(value: f64) -> i32 {
+    // Only a String names an encoding; no other value is read as one.
+    if !crate::value::JSValue::from_bits(value.to_bits()).is_any_string() {
+        return 0;
+    }
     let str_ptr = crate::value::js_get_string_pointer_unified(value) as *const StringHeader;
     if str_ptr.is_null() || (str_ptr as usize) < 0x1000 {
         return 0;
@@ -162,7 +156,7 @@ pub extern "C" fn js_native_buffer_data_ptr(value: f64) -> *const u8 {
     }
     super::bytes::span(crate::value::js_nanbox_pointer(addr as i64), false)
         .map(|s| s.ptr.cast_const())
-        .unwrap_or(std::ptr::null())
+        .unwrap_or_default()
 }
 
 #[unsafe(no_mangle)]
@@ -176,20 +170,14 @@ pub extern "C" fn js_native_buffer_byte_len(value: f64) -> usize {
         .unwrap_or(0)
 }
 
-fn describe_binary_input(value: f64) -> String {
+fn throw_invalid_binary_input(value: f64) -> ! {
+    let prefix = "The \"input\" argument must be an instance of ArrayBuffer, Buffer, or TypedArray. Received ";
     let addr = raw_addr_from_value(value);
     if addr != 0 && is_data_view(addr) {
-        return "an instance of DataView".to_string();
+        let message = format!("{prefix}an instance of DataView");
+        crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE");
     }
-    crate::fs::validate::describe_received(value)
-}
-
-fn throw_invalid_binary_input(value: f64) -> ! {
-    let msg = format!(
-        "The \"input\" argument must be an instance of ArrayBuffer, Buffer, or TypedArray. Received {}",
-        describe_binary_input(value)
-    );
-    crate::fs::validate::throw_type_error_with_code(&msg, "ERR_INVALID_ARG_TYPE")
+    crate::fs::validate::throw_received_type_error(prefix, value)
 }
 
 fn inspect_binary_input(value: f64, utf8: bool) -> bool {
@@ -221,15 +209,6 @@ pub extern "C" fn js_buffer_is_utf8(value: f64) -> f64 {
     f64::from_bits(crate::JSValue::bool(inspect_binary_input(value, true)).bits())
 }
 
-/// Get the byte length of a string (when encoded to UTF-8)
-#[unsafe(no_mangle)]
-pub extern "C" fn js_buffer_byte_length(str_ptr: *const StringHeader) -> i32 {
-    if str_ptr.is_null() || (str_ptr as usize) < 0x1000 {
-        return 0;
-    }
-    unsafe { (*str_ptr).byte_len as i32 }
-}
-
 /// Node-style `Buffer.byteLength(value, encoding?)`.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_buffer_byte_length_value(value: f64, encoding: f64) -> i32 {
@@ -255,13 +234,12 @@ pub extern "C" fn js_buffer_byte_length_value(value: f64, encoding: f64) -> i32 
         let data_ptr = (str_ptr as *const u8).add(std::mem::size_of::<StringHeader>());
         let bytes = std::slice::from_raw_parts(data_ptr, len);
 
-        let enc_ptr = crate::value::js_get_string_pointer_unified(encoding) as *const StringHeader;
-        let enc_bytes = if enc_ptr.is_null() || (enc_ptr as usize) < 0x1000 {
-            &[][..]
-        } else {
-            let enc_len = (*enc_ptr).byte_len as usize;
-            let enc_data = (enc_ptr as *const u8).add(std::mem::size_of::<StringHeader>());
-            std::slice::from_raw_parts(enc_data, enc_len)
+        // Read without allocating: `bytes` is borrowed from the heap. A value
+        // that is not a String names no encoding.
+        let mut scratch = [0u8; crate::value::SHORT_STRING_MAX_LEN];
+        let enc_bytes = match crate::string::str_bytes_from_jsvalue(encoding, &mut scratch) {
+            Some((ptr, len)) if !ptr.is_null() => std::slice::from_raw_parts(ptr, len as usize),
+            _ => &[][..],
         };
         fn eq_ascii_lower(a: &[u8], b: &[u8]) -> bool {
             a.len() == b.len()
@@ -308,5 +286,21 @@ pub extern "C" fn js_buffer_byte_length_value(value: f64, encoding: f64) -> i32 
             return (code_units() * 2) as i32;
         }
         len as i32
+    }
+}
+
+#[cfg(test)]
+mod buffer_brand_tests {
+    use super::*;
+
+    #[test]
+    fn node_buffer_brand_excludes_constructor_uint8arrays() {
+        let buffer = buffer_alloc(4);
+        let uint8array = js_uint8array_alloc(4);
+
+        assert_eq!(js_buffer_is_buffer(buffer as i64), 1);
+        assert_eq!(js_buffer_is_node_buffer(buffer as i64), 1);
+        assert_eq!(js_buffer_is_buffer(uint8array as i64), 1);
+        assert_eq!(js_buffer_is_node_buffer(uint8array as i64), 0);
     }
 }

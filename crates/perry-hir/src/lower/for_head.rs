@@ -8,7 +8,7 @@
 //! `lower_decl/body_stmt.rs`.
 
 use crate::types::{LocalId, Type};
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use swc_ecma_ast as ast;
 
 use super::*;
@@ -28,18 +28,14 @@ pub(crate) enum ForHeadBinding {
     /// `for (x …)` / `for ((x) …)` where `x` resolves to an existing
     /// binding — plain assignment each iteration (the binding leaks).
     AssignLocal { name: String, id: LocalId },
+    /// `for (x …)` where the name has no binding: a member of an enclosing
+    /// `with` object, or a property of the global object.
+    AssignName { name: String },
     /// `for (x.y …)` / `for (x[k] …)` — member store each iteration.
     AssignMember { member: ast::MemberExpr },
     /// `for ([a, b] …)` with pre-existing targets — destructuring
     /// assignment each iteration.
     AssignPattern { pat: ast::AssignTargetPat },
-}
-
-fn unwrap_parens_expr(mut e: &ast::Expr) -> &ast::Expr {
-    while let ast::Expr::Paren(p) = e {
-        e = &p.expr;
-    }
-    e
 }
 
 /// Phase A: resolve the head, defining any fresh bindings so the loop body
@@ -78,6 +74,7 @@ pub(crate) fn predefine_for_head(
                         var_decl.kind == ast::VarDeclKind::Var,
                         &mut var_ids,
                     );
+                    ctx.mark_head_immutable(left, &var_ids);
                     Ok(ForHeadBinding::DeclPattern {
                         pat: pat.clone(),
                         var_ids,
@@ -86,21 +83,11 @@ pub(crate) fn predefine_for_head(
             }
         }
         ast::ForHead::Pat(pat) => match pat.as_ref() {
-            ast::Pat::Ident(ident) => {
-                let name = ident.id.sym.to_string();
-                let id = ctx
-                    .lookup_local(&name)
-                    .unwrap_or_else(|| ctx.define_sloppy_implicit_global(name.clone()));
-                Ok(ForHeadBinding::AssignLocal { name, id })
-            }
-            ast::Pat::Expr(expr) => match unwrap_parens_expr(expr) {
-                ast::Expr::Ident(ident) => {
-                    let name = ident.sym.to_string();
-                    let id = ctx
-                        .lookup_local(&name)
-                        .unwrap_or_else(|| ctx.define_sloppy_implicit_global(name.clone()));
-                    Ok(ForHeadBinding::AssignLocal { name, id })
-                }
+            ast::Pat::Ident(ident) => Ok(assign_ident(ctx, ident.id.sym.to_string())),
+            // `for (o.x! of l)`: a target under parentheses or a TypeScript
+            // assertion is the target it wraps.
+            ast::Pat::Expr(expr) => match crate::patched_builtins::peel(expr) {
+                ast::Expr::Ident(ident) => Ok(assign_ident(ctx, ident.sym.to_string())),
                 ast::Expr::Member(member) => Ok(ForHeadBinding::AssignMember {
                     member: member.clone(),
                 }),
@@ -121,6 +108,22 @@ pub(crate) fn predefine_for_head(
             )),
         },
         _ => Err(anyhow!("Unsupported for-in/for-of left-hand side")),
+    }
+}
+
+fn assign_ident(ctx: &mut LoweringContext, name: String) -> ForHeadBinding {
+    if !ctx.active_with_envs_for_ident(&name).is_empty() {
+        return ForHeadBinding::AssignName { name };
+    }
+    match ctx.lookup_local(&name) {
+        Some(id) => ForHeadBinding::AssignLocal { name, id },
+        // A plain assignment to a function or class name writes no binding, so
+        // the head keeps one of its own.
+        None if ctx.lookup_func(&name).is_some() || ctx.lookup_class(&name).is_some() => {
+            let id = ctx.define_sloppy_implicit_global(name.clone());
+            ForHeadBinding::AssignLocal { name, id }
+        }
+        None => ForHeadBinding::AssignName { name },
     }
 }
 
@@ -167,11 +170,16 @@ pub(crate) fn for_head_binding_stmts(
             if ctx.is_local_immutable(*id) {
                 return Ok(vec![Stmt::Expr(Expr::Sequence(vec![
                     source,
+                    Expr::LocalGet(*id),
                     super::expr_assign::throw_type_error_const_assignment(name, 0),
                 ]))]);
             }
+            let source = ctx.guard_store(*id, name, source, 0);
             Ok(vec![Stmt::Expr(Expr::LocalSet(*id, Box::new(source)))])
         }
+        ForHeadBinding::AssignName { name } => Ok(vec![Stmt::Expr(
+            super::expr_assign::lower_ident_assignment(ctx, name.clone(), Box::new(source), 0)?,
+        )]),
         ForHeadBinding::AssignMember { member } => {
             let object = Box::new(lower_expr(ctx, &member.obj)?);
             let assign = match &member.prop {
@@ -342,6 +350,65 @@ pub(crate) fn resolve_for_of_iterable_type(
     ctx: &LoweringContext,
     subject: &ast::Expr,
 ) -> Option<Type> {
+    match declared_iterable_type(ctx, subject) {
+        None | Some(Type::Any) => new_map_source(ctx, subject).cloned(),
+        known => known,
+    }
+}
+
+/// The `Map` type `new Map(..)` names. `new Map` reads the live global and may
+/// construct anything (#11869), so this types no binding: it only keeps a loop
+/// over it off the counted array walk (`for_of_guard`).
+pub(crate) fn new_map_type(ctx: &LoweringContext, init: &ast::Expr) -> Option<Type> {
+    let ast::Expr::New(new_expr) = init else {
+        return None;
+    };
+    let ast::Expr::Ident(callee) = new_expr.callee.as_ref() else {
+        return None;
+    };
+    if callee.sym.as_ref() != "Map"
+        || ctx.classes_index.contains_key("Map")
+        || ctx.shadows_unqualified_global("Map")
+        || crate::lower::constructs_written_global(ctx, new_expr)
+    {
+        return None;
+    }
+    let of = new_expr.type_args.iter().flat_map(|args| &args.params);
+    Some(Type::Generic {
+        base: "Map".to_string(),
+        type_args: of
+            .map(|t| crate::lower_types::extract_ts_type_with_ctx(t, Some(ctx)))
+            .collect(),
+    })
+}
+
+/// The type of the `new Map(..)` that `subject`, a local or an instance field
+/// of no known type, was initialized with.
+fn new_map_source<'a>(ctx: &'a LoweringContext, subject: &ast::Expr) -> Option<&'a Type> {
+    match subject {
+        ast::Expr::Ident(ident) => ctx
+            .new_map_locals
+            .get(&ctx.lookup_local(ident.sym.as_ref())?),
+        ast::Expr::Member(member) => {
+            let field = match &member.prop {
+                ast::MemberProp::Ident(field) => field.sym.to_string(),
+                ast::MemberProp::PrivateName(field) => format!("#{}", field.name),
+                ast::MemberProp::Computed(_) => return None,
+            };
+            let class = match member.obj.as_ref() {
+                ast::Expr::This(_) => ctx.current_class.clone()?,
+                object => match crate::lower_types::infer_type_from_expr(object, ctx) {
+                    Type::Named(class) => class,
+                    _ => return None,
+                },
+            };
+            ctx.new_map_fields.get(&(class, field))
+        }
+        _ => None,
+    }
+}
+
+fn declared_iterable_type(ctx: &LoweringContext, subject: &ast::Expr) -> Option<Type> {
     match subject {
         ast::Expr::Ident(ident) => ctx.lookup_local_type(ident.sym.as_ref()).cloned(),
         ast::Expr::Member(m) => {
@@ -374,316 +441,11 @@ pub(crate) fn resolve_for_of_iterable_type(
 /// Issue #542/#543: a `Map<K, V> | undefined` parameter narrows to a Map after
 /// `if (!m) return;`, but the narrowing is not propagated into the type, so the
 /// union arm has to be accepted here too.
-fn type_proves_collection(ty: Option<&Type>, base_name: &str) -> bool {
+pub(crate) fn type_proves_collection(ty: Option<&Type>, base_name: &str) -> bool {
     let is_base = |t: &Type| matches!(t, Type::Generic { base, .. } if base == base_name);
     match ty {
         Some(t) if is_base(t) => true,
         Some(Type::Union(variants)) => variants.iter().any(is_base),
         _ => false,
     }
-}
-
-/// Head shapes the Map index fast path can bind directly out of the flat
-/// entries buffer, skipping the `MapEntries` materialisation.
-///
-/// Shared by the two for-of desugars, which carried identical copies.
-///
-/// * `for (const [k, v] of m)`, `for (const [k] of m)`, `for (const [, v] of m)`
-///   — each non-empty slot read with `MapEntryKeyAt` / `MapEntryValueAt`.
-/// * `for (const e of m)` — one fresh `[k, v]` pair per step, exactly what the
-///   language says the default Map iterator yields.
-///
-/// The single-ident arm is a **correctness** fix as much as a performance one:
-/// `MapEntries` snapshots the whole Map up front, so before it was accepted
-/// here `for (const e of m) { m.set(…) }` never saw its own append and
-/// `m.delete(…)` never removed an entry the loop had not reached, both of
-/// which node observes. Nested patterns, object patterns and defaults still
-/// fall through so their destructuring semantics stay correct.
-///
-/// `allow_pair_head` must be `false` for a `for await` loop. The array-pattern
-/// arms already drop the per-iteration `Await` (a `MapEntryKeyAt` read is not
-/// wrapped in one), but the single-ident arm *replaces* a binding that was
-/// `Await(<materialised>[i])`, and dropping that changes the loop's microtask
-/// interleaving: `for await (const e of m)` with a `queueMicrotask` in the body
-/// stops draining anything until the loop is over.
-pub(crate) fn map_index_fast_path_head(left: &ast::ForHead, allow_pair_head: bool) -> bool {
-    let ast::ForHead::VarDecl(var_decl) = left else {
-        return false;
-    };
-    let Some(decl) = var_decl.decls.first() else {
-        return false;
-    };
-    match &decl.name {
-        ast::Pat::Ident(_) => allow_pair_head,
-        ast::Pat::Array(pat) => {
-            (pat.elems.len() == 1 || pat.elems.len() == 2)
-                && pat
-                    .elems
-                    .iter()
-                    .all(|e| e.is_none() || matches!(e, Some(ast::Pat::Ident(_))))
-        }
-        _ => false,
-    }
-}
-
-/// The `[key, value]` pair a single-ident Map for-of head binds each step.
-///
-/// One fresh 2-element Array per iteration, read out of the entries buffer at
-/// the (delete-corrected) loop index — the same allocation node's Map iterator
-/// makes, and live where the `MapEntries` materialisation it replaces was a
-/// snapshot.
-pub(crate) fn map_entry_pair(arr_id: LocalId, idx_id: LocalId) -> Expr {
-    Expr::Array(
-        vec![
-            Expr::MapEntryKeyAt {
-                map: Box::new(Expr::LocalGet(arr_id)),
-                idx: Box::new(Expr::LocalGet(idx_id)),
-            },
-            Expr::MapEntryValueAt {
-                map: Box::new(Expr::LocalGet(arr_id)),
-                idx: Box::new(Expr::LocalGet(idx_id)),
-            },
-        ],
-        None,
-    )
-}
-
-/// Rewrite `for (… of m.values() / m.keys() / m.entries())` into the
-/// equivalent direct-collection `for-of` so it reaches the delete-safe index
-/// fast path below instead of the generic iterator protocol.
-///
-/// # Why
-///
-/// `for (const [k, v] of m)` is lowered to an index walk over the Map's flat
-/// entries buffer and allocates nothing per step. Reaching the same entries
-/// through `m.values()` produced a **Map iterator object** instead, and every
-/// `.next()` on one builds a fresh `{ value, done }` result — an object, two
-/// key strings, a keys array and a shape install, five heap allocations per
-/// element, plus the allocation-driven collections that follow. On a 500 000
-/// entry Map that is 805 ms against the direct form's 5 ms.
-///
-/// # What is rewritten, and what is not
-///
-/// The rewrite is gated on the receiver's static type proving `Map` / `Set`,
-/// because the rewritten head is only equivalent for a real collection: on
-/// anything else `for (const [, v] of x)` destructures each element rather
-/// than reading entry values.
-///
-/// | subject | head | becomes |
-/// |---|---|---|
-/// | `m.entries()` | any [`map_index_fast_path_head`] shape | `for (<head> of m)` |
-/// | `m.keys()` | plain ident `k` | `for (const [k] of m)` |
-/// | `m.values()` | plain ident `v` | `for (const [, v] of m)` |
-/// | `s.values()` / `s.keys()` | plain ident | `for (<head> of s)` |
-///
-/// `m.keys()` / `m.values()` with a destructuring head are left alone — `for
-/// (const [a, b] of m.values())` destructures the *value*, which the rewritten
-/// form would not do. `s.entries()` is left alone because it yields `[v, v]`
-/// pairs, which `for (… of s)` does not. `for await` is left alone. Every
-/// remaining head shape is left alone too, because the Map/Set *fallback* is a
-/// `MapEntries` / `SetValues` materialisation — a snapshot, where the iterator
-/// object is live — so rewriting onto it would change what a body that mutates
-/// the collection observes.
-///
-/// # Divergences this does NOT introduce
-///
-/// A patched `Map.prototype.values`, a patched
-/// `Map.prototype[Symbol.iterator]`, and an own-instance `values` shadow are
-/// **already** ignored by Perry before this rewrite (verified against the node
-/// oracle at the parent commit); the direct `for (… of m)` fast path has the
-/// same property. A `class MyMap extends Map` receiver types as `Type::Named`,
-/// not `Type::Generic`, so an overriding subclass method is never rewritten.
-pub(crate) fn rewrite_collection_view_for_of(
-    ctx: &LoweringContext,
-    stmt: &ast::ForOfStmt,
-) -> Option<ast::ForOfStmt> {
-    if stmt.is_await {
-        return None;
-    }
-    let ast::Expr::Call(call) = &*stmt.right else {
-        return None;
-    };
-    if !call.args.is_empty() {
-        return None;
-    }
-    let ast::Callee::Expr(callee) = &call.callee else {
-        return None;
-    };
-    let ast::Expr::Member(member) = &**callee else {
-        return None;
-    };
-    let ast::MemberProp::Ident(view) = &member.prop else {
-        return None;
-    };
-    let view = view.sym.as_ref();
-    if !matches!(view, "values" | "keys" | "entries") {
-        return None;
-    }
-    let receiver_ty = resolve_for_of_iterable_type(ctx, &member.obj);
-    let is_map = type_proves_collection(receiver_ty.as_ref(), "Map");
-    let is_set = type_proves_collection(receiver_ty.as_ref(), "Set");
-
-    let ast::ForHead::VarDecl(var_decl) = &stmt.left else {
-        return None;
-    };
-    if var_decl.decls.len() != 1 {
-        return None;
-    }
-    let decl = var_decl.decls.first()?;
-
-    // Every arm below must land on a head shape the index fast path actually
-    // accepts. That is not tidiness: the *fallbacks* for a Map/Set for-of are
-    // `MapEntries` / `SetValues`, which materialise the whole collection up
-    // front. Rewriting onto one of those would trade a live iteration for a
-    // snapshot, so `for (const e of m.entries()) { m.set(…) }` would stop
-    // seeing appended entries. Shapes the fast path would decline keep the
-    // (slower, lazy, correct) iterator-object path instead.
-    let left = if is_set {
-        // Set: `keys()` and `values()` both yield the element, exactly what
-        // `for (… of s)` binds — and the Set fast path takes a plain ident.
-        // `entries()` yields `[v, v]`, which `for (… of s)` does not.
-        match (view, &decl.name) {
-            ("values" | "keys", ast::Pat::Ident(_)) => stmt.left.clone(),
-            _ => return None,
-        }
-    } else if is_map {
-        match view {
-            // `for (… of m.entries())` and `for (… of m)` are the same
-            // iteration in the language, for every head the index fast path
-            // accepts.
-            "entries" => {
-                // `is_await` was rejected above, so the pair head is allowed.
-                if !map_index_fast_path_head(&stmt.left, true) {
-                    return None;
-                }
-                stmt.left.clone()
-            }
-            "keys" | "values" => {
-                let ast::Pat::Ident(binding) = &decl.name else {
-                    return None;
-                };
-                let slot = Some(ast::Pat::Ident(binding.clone()));
-                let elems = if view == "keys" {
-                    vec![slot]
-                } else {
-                    vec![None, slot]
-                };
-                let mut rewritten = (**var_decl).clone();
-                rewritten.decls[0].name = ast::Pat::Array(ast::ArrayPat {
-                    span: binding.id.span,
-                    elems,
-                    optional: false,
-                    type_ann: None,
-                });
-                ast::ForHead::VarDecl(Box::new(rewritten))
-            }
-            _ => return None,
-        }
-    } else {
-        return None;
-    };
-
-    Some(ast::ForOfStmt {
-        span: stmt.span,
-        is_await: false,
-        left,
-        right: member.obj.clone(),
-        body: stmt.body.clone(),
-    })
-}
-
-/// Build the cursor control for the Map/Set `for-of` fast path.
-///
-/// The fast path walks the backing entries buffer by RAW index (`arr_id`
-/// holds the collection, `idx_id` the cursor). Two things can happen to the
-/// raw layout while the body runs:
-///
-/// * a `delete` tombstones an entry in place (#9020) — raw indices are
-///   stable, the cursor only has to step over the hole;
-/// * a squeeze (`delete` past the tombstone threshold, `set` at capacity,
-///   `clear`) moves survivors to lower raw indices — the cursor must move
-///   down by exactly the number of removed slots below it.
-///
-/// Both are answered by ONE runtime call per step, `js_map_cursor_next` /
-/// `js_set_cursor_next`: it rebases the cursor through the collection's
-/// compaction log (every squeeze since the epoch the loop last recorded) and
-/// returns the next live raw index, or `-1` when the extent is exhausted.
-/// The loop keeps the epoch it last synchronised with in a state temp. Cost
-/// per step is O(holes stepped over); nothing here is O(n), and nothing here
-/// compacts — the reader-side "self-heal" compaction that preceded this made
-/// a delete-during-`for…of` loop O(n) per delete and, when more than one
-/// hole was squeezed at once, its `cursor-1` recovery skipped entries.
-///
-/// Returns `(init_lets, condition, body_prefix)`:
-/// - `init_lets` — declare the state temps; push BEFORE the `for`.
-/// - `condition` — replaces `idx < size`: rebases + advances `idx_id` and
-///   yields whether an entry is available.
-/// - `body_prefix` — empty; kept so both desugars keep their shape.
-pub(crate) fn map_set_delete_safe_for_of(
-    ctx: &mut LoweringContext,
-    arr_id: LocalId,
-    idx_id: LocalId,
-    is_set: bool,
-    byte_offset: u32,
-) -> (Vec<Stmt>, Expr, Vec<Stmt>) {
-    let ep_id = ctx.fresh_local(); // compaction epoch last synchronised with
-    let nx_id = ctx.fresh_local(); // js_*_cursor_next result
-    let (next_fn, epoch_fn) = if is_set {
-        ("js_set_cursor_next", "js_set_compaction_epoch")
-    } else {
-        ("js_map_cursor_next", "js_map_compaction_epoch")
-    };
-    let extern_call = |name: &str, args: Vec<Expr>| -> Expr {
-        Expr::Call {
-            byte_end: 0,
-            callee: Box::new(Expr::ExternFuncRef {
-                name: name.to_string(),
-                param_types: Vec::new(),
-                return_type: Type::Number,
-            }),
-            args,
-            type_args: Vec::new(),
-            byte_offset,
-            callee_text: None,
-        }
-    };
-    // nx = cursor_next(coll, idx, ep); ep = epoch(coll); idx = nx; nx >= 0
-    let condition = Expr::Sequence(vec![
-        Expr::LocalSet(
-            nx_id,
-            Box::new(extern_call(
-                next_fn,
-                vec![
-                    Expr::LocalGet(arr_id),
-                    Expr::LocalGet(idx_id),
-                    Expr::LocalGet(ep_id),
-                ],
-            )),
-        ),
-        Expr::LocalSet(
-            ep_id,
-            Box::new(extern_call(epoch_fn, vec![Expr::LocalGet(arr_id)])),
-        ),
-        Expr::LocalSet(idx_id, Box::new(Expr::LocalGet(nx_id))),
-        Expr::Compare {
-            byte_offset,
-            op: CompareOp::Ge,
-            left: Box::new(Expr::LocalGet(nx_id)),
-            right: Box::new(Expr::Number(0.0)),
-        },
-    ]);
-    let mk_let = |id: LocalId, tag: &str, init: Expr| Stmt::Let {
-        lexical: false,
-        byte_offset,
-        id,
-        name: format!("__miter_{}_{}", tag, id),
-        ty: Type::Number,
-        mutable: true,
-        init: Some(init),
-    };
-    let init_lets = vec![
-        mk_let(ep_id, "ep", Expr::Number(0.0)),
-        mk_let(nx_id, "nx", Expr::Number(0.0)),
-    ];
-    (init_lets, condition, Vec::new())
 }

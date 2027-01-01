@@ -52,9 +52,9 @@
 //! IR (guards, GEPs, loads) plus an out-of-line semantic fallback, so no
 //! register of a GC value spans a lowering here.
 
-use crate::types::{DOUBLE, F32, I1, I16, I32, I64, I8};
+use crate::types::{DOUBLE, F32, I1, I8, I16, I32, I64};
 
-use super::super::byte_cell::{lane_load, LaneMem, Owners};
+use super::super::byte_cell::{LaneMem, Owners, lane_load};
 use super::FnCtx;
 
 /// Emit the guarded inline element read for an `obj[i]` whose receiver static
@@ -379,7 +379,6 @@ pub(in crate::expr) fn lower_inline_dyn_typed_array_get_with_byte_view_param(
     ctx.block().br(&merge_label);
 
     ctx.current_block = prefix_hit_idx;
-    crate::expr::store_census::bump(ctx, crate::expr::store_census::ELEM_READ_PREFIX);
     let prefix_value = {
         let blk = ctx.block();
         let base = blk.array_elements_addr(&object_raw);

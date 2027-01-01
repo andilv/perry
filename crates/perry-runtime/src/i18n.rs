@@ -166,10 +166,10 @@ pub extern "C" fn perry_i18n_init(
         target_os = "tvos",
         target_os = "visionos"
     ));
-    if force_log || crate::agent_state::env::std_var_os("PERRY_I18N_DEBUG").is_some() {
-        if let Ok(home) = crate::agent_state::env::std_var("HOME") {
-            let _ = std::fs::write(format!("{}/Documents/i18n-debug.log", home), log.as_bytes());
-        }
+    if (force_log || crate::agent_state::env::std_var_os("PERRY_I18N_DEBUG").is_some())
+        && let Ok(home) = crate::agent_state::env::std_var("HOME")
+    {
+        let _ = std::fs::write(format!("{}/Documents/i18n-debug.log", home), log.as_bytes());
     }
 }
 
@@ -246,18 +246,21 @@ fn detect_system_locale() -> Option<String> {
             //    matter what the environment said. GUI launches (Finder,
             //    SpringBoard, …) don't set these vars, so apps still fall through
             //    to the platform-native detection below.
-            if let Ok(lang) = crate::agent_state::env::std_var("LANGUAGE") {
-                if let Some(first) = lang.split(':').next() {
-                    if !first.is_empty() && first != "C" && first != "POSIX" {
-                        return Some(first.to_string());
-                    }
-                }
+            if let Ok(lang) = crate::agent_state::env::std_var("LANGUAGE")
+                && let Some(first) = lang.split(':').next()
+                && !first.is_empty()
+                && first != "C"
+                && first != "POSIX"
+            {
+                return Some(first.to_string());
             }
             for var in &["LC_ALL", "LC_MESSAGES", "LANG"] {
-                if let Ok(val) = crate::agent_state::env::std_var(var) {
-                    if !val.is_empty() && val != "C" && val != "POSIX" {
-                        return Some(val);
-                    }
+                if let Ok(val) = crate::agent_state::env::std_var(var)
+                    && !val.is_empty()
+                    && val != "C"
+                    && val != "POSIX"
+                {
+                    return Some(val);
                 }
             }
 
@@ -406,15 +409,15 @@ fn detect_apple_locale() -> Option<String> {
             ) -> *const std::ffi::c_void;
         }
 
-        let ns_bundle = objc_getClass(b"NSBundle\0".as_ptr() as *const i8);
+        let ns_bundle = objc_getClass(c"NSBundle".as_ptr().cast());
         if !ns_bundle.is_null() {
-            let main_bundle_sel = sel_registerName(b"mainBundle\0".as_ptr() as *const i8);
+            let main_bundle_sel = sel_registerName(c"mainBundle".as_ptr().cast());
             let bundle = objc_msgSend(ns_bundle, main_bundle_sel);
             if !bundle.is_null() {
-                let pref_sel = sel_registerName(b"preferredLocalizations\0".as_ptr() as *const i8);
+                let pref_sel = sel_registerName(c"preferredLocalizations".as_ptr().cast());
                 let localizations = objc_msgSend(bundle, pref_sel);
                 if !localizations.is_null() {
-                    let first_sel = sel_registerName(b"firstObject\0".as_ptr() as *const i8);
+                    let first_sel = sel_registerName(c"firstObject".as_ptr().cast());
                     let first = objc_msgSend(localizations, first_sel);
                     if let Some(lang) = cfstring_to_string(first as CFStringRef) {
                         return Some(lang);
@@ -473,12 +476,12 @@ fn detect_android_locale() -> Option<String> {
     for prop in props {
         let mut buf = [0u8; 92]; // PROP_VALUE_MAX = 92
         let len = unsafe { __system_property_get(prop.as_ptr(), buf.as_mut_ptr()) };
-        if len > 0 {
-            if let Ok(s) = std::str::from_utf8(&buf[..len as usize]) {
-                let s = s.trim_end_matches('\0');
-                if !s.is_empty() {
-                    return Some(s.to_string());
-                }
+        if len > 0
+            && let Ok(s) = std::str::from_utf8(&buf[..len as usize])
+        {
+            let s = s.trim_end_matches('\0');
+            if !s.is_empty() {
+                return Some(s.to_string());
             }
         }
     }
@@ -845,9 +848,9 @@ struct LocaleFormat {
 
 #[derive(Clone, Copy)]
 enum DateOrder {
-    MDY,
-    DMY,
-    YMD,
+    Mdy,
+    Dmy,
+    Ymd,
 }
 
 fn locale_format(locale: &str) -> LocaleFormat {
@@ -859,7 +862,7 @@ fn locale_format(locale: &str) -> LocaleFormat {
             currency_symbol: "$",
             currency_after: false,
             percent_space: false,
-            date_order: DateOrder::MDY,
+            date_order: DateOrder::Mdy,
             time_24h: false,
         },
         "de" | "nl" | "tr" => LocaleFormat {
@@ -868,7 +871,7 @@ fn locale_format(locale: &str) -> LocaleFormat {
             currency_symbol: "€",
             currency_after: true,
             percent_space: true,
-            date_order: DateOrder::DMY,
+            date_order: DateOrder::Dmy,
             time_24h: true,
         },
         "fr" => LocaleFormat {
@@ -877,7 +880,7 @@ fn locale_format(locale: &str) -> LocaleFormat {
             currency_symbol: "€",
             currency_after: true,
             percent_space: true,
-            date_order: DateOrder::DMY,
+            date_order: DateOrder::Dmy,
             time_24h: true,
         },
         "es" | "it" | "pt" | "ca" | "gl" | "ro" => LocaleFormat {
@@ -886,7 +889,7 @@ fn locale_format(locale: &str) -> LocaleFormat {
             currency_symbol: "€",
             currency_after: true,
             percent_space: true,
-            date_order: DateOrder::DMY,
+            date_order: DateOrder::Dmy,
             time_24h: true,
         },
         "ja" => LocaleFormat {
@@ -895,7 +898,7 @@ fn locale_format(locale: &str) -> LocaleFormat {
             currency_symbol: "¥",
             currency_after: false,
             percent_space: false,
-            date_order: DateOrder::YMD,
+            date_order: DateOrder::Ymd,
             time_24h: true,
         },
         "zh" => LocaleFormat {
@@ -904,7 +907,7 @@ fn locale_format(locale: &str) -> LocaleFormat {
             currency_symbol: "¥",
             currency_after: false,
             percent_space: false,
-            date_order: DateOrder::YMD,
+            date_order: DateOrder::Ymd,
             time_24h: true,
         },
         "ko" => LocaleFormat {
@@ -913,7 +916,7 @@ fn locale_format(locale: &str) -> LocaleFormat {
             currency_symbol: "₩",
             currency_after: false,
             percent_space: false,
-            date_order: DateOrder::YMD,
+            date_order: DateOrder::Ymd,
             time_24h: true,
         },
         "ru" | "uk" => LocaleFormat {
@@ -922,7 +925,7 @@ fn locale_format(locale: &str) -> LocaleFormat {
             currency_symbol: "₽",
             currency_after: true,
             percent_space: true,
-            date_order: DateOrder::DMY,
+            date_order: DateOrder::Dmy,
             time_24h: true,
         },
         "pl" | "cs" | "sk" | "hr" | "sr" | "bs" => LocaleFormat {
@@ -931,7 +934,7 @@ fn locale_format(locale: &str) -> LocaleFormat {
             currency_symbol: "zł",
             currency_after: true,
             percent_space: true,
-            date_order: DateOrder::DMY,
+            date_order: DateOrder::Dmy,
             time_24h: true,
         },
         "ar" | "he" => LocaleFormat {
@@ -940,7 +943,7 @@ fn locale_format(locale: &str) -> LocaleFormat {
             currency_symbol: "$",
             currency_after: true,
             percent_space: true,
-            date_order: DateOrder::DMY,
+            date_order: DateOrder::Dmy,
             time_24h: true,
         },
         "sv" | "da" | "no" | "nb" | "nn" | "fi" => LocaleFormat {
@@ -949,7 +952,7 @@ fn locale_format(locale: &str) -> LocaleFormat {
             currency_symbol: "kr",
             currency_after: true,
             percent_space: true,
-            date_order: DateOrder::YMD,
+            date_order: DateOrder::Ymd,
             time_24h: true,
         },
         _ => LocaleFormat {
@@ -958,7 +961,7 @@ fn locale_format(locale: &str) -> LocaleFormat {
             currency_symbol: "$",
             currency_after: false,
             percent_space: false,
-            date_order: DateOrder::MDY,
+            date_order: DateOrder::Mdy,
             time_24h: false,
         },
     }
@@ -1256,27 +1259,27 @@ pub extern "C" fn perry_i18n_format_date(
         1 => {
             // Short: "3/22/2026" or "22.03.2026" or "2026/03/22"
             match fmt.date_order {
-                DateOrder::MDY => format!("{}/{}/{}", month, day, year),
-                DateOrder::DMY => format!("{:02}.{:02}.{}", day, month, year),
-                DateOrder::YMD => format!("{}/{:02}/{:02}", year, month, day),
+                DateOrder::Mdy => format!("{}/{}/{}", month, day, year),
+                DateOrder::Dmy => format!("{:02}.{:02}.{}", day, month, year),
+                DateOrder::Ymd => format!("{}/{:02}/{:02}", year, month, day),
             }
         }
         2 => {
             // Long: "Sunday, March 22, 2026" or "Sonntag, 22. März 2026"
             let month_name = month_names(lang)[month_idx];
             match fmt.date_order {
-                DateOrder::MDY => format!("{} {}, {}", month_name, day, year),
-                DateOrder::DMY => format!("{}. {} {}", day, month_name, year),
-                DateOrder::YMD => format!("{} {} {}", year, month_name, day),
+                DateOrder::Mdy => format!("{} {}, {}", month_name, day, year),
+                DateOrder::Dmy => format!("{}. {} {}", day, month_name, year),
+                DateOrder::Ymd => format!("{} {} {}", year, month_name, day),
             }
         }
         _ => {
             // Medium (default): "March 22, 2026" or "22. März 2026"
             let month_name = month_names(lang)[month_idx];
             match fmt.date_order {
-                DateOrder::MDY => format!("{} {}, {}", month_name, day, year),
-                DateOrder::DMY => format!("{}. {} {}", day, month_name, year),
-                DateOrder::YMD => format!("{} {}月 {}", year, month_name, day),
+                DateOrder::Mdy => format!("{} {}, {}", month_name, day, year),
+                DateOrder::Dmy => format!("{}. {} {}", day, month_name, year),
+                DateOrder::Ymd => format!("{} {}月 {}", year, month_name, day),
             }
         }
     };

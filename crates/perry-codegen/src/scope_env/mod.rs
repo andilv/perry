@@ -60,6 +60,7 @@
 
 pub(crate) mod access;
 mod analysis;
+pub mod captures;
 pub(crate) mod int_cell;
 pub mod pass;
 
@@ -67,7 +68,7 @@ use std::collections::{HashMap, HashSet};
 
 use perry_hir::{Expr, Module as HirModule, Param, Stmt};
 
-pub(crate) use analysis::collect_shallow_prealloc_ids;
+pub(crate) use analysis::{collect_shallow_prealloc_ids, for_each_closure_in_stmts};
 pub use pass::group_scope_boxes;
 
 /// Upper bound on one scope object's slot count. Mirrors the runtime's
@@ -148,9 +149,18 @@ pub struct ScopeMap {
     members: HashMap<u32, Vec<u32>>,
     /// R-INT-CELL: the int cells' source names (check-mode messages).
     int_cell_names: HashMap<u32, String>,
+    /// The constructor parameters that live in cells.
+    boxed_constructor_params: HashSet<u32>,
 }
 
 impl ScopeMap {
+    /// Does constructor parameter `id` live in a cell? Any body can inline a
+    /// constructor, and a closure body's own set (`FnCtx::boxed_vars`) names
+    /// only the ids its source refers to.
+    pub(crate) fn is_boxed_constructor_param(&self, id: u32) -> bool {
+        self.boxed_constructor_params.contains(&id)
+    }
+
     pub fn slot(&self, id: u32) -> Option<ScopeSlot> {
         self.slots.get(&id).copied()
     }
@@ -165,6 +175,12 @@ impl ScopeMap {
     /// representative, or `id` itself.
     pub fn capture_key(&self, id: u32) -> u32 {
         self.slots.get(&id).map_or(id, |slot| slot.rep)
+    }
+
+    /// `id` and the key of its group: what a set of cell bindings must hold
+    /// for a body that names `id`, since a nested closure captures the key.
+    pub(crate) fn with_capture_key(&self, id: u32) -> [u32; 2] {
+        [id, self.capture_key(id)]
     }
 
     pub fn is_empty(&self) -> bool {
@@ -185,10 +201,6 @@ impl ScopeMap {
     /// The source name of int cell `id`.
     pub(crate) fn int_cell_name(&self, id: u32) -> Option<&str> {
         self.int_cell_names.get(&id).map(String::as_str)
-    }
-
-    pub fn group_count(&self) -> usize {
-        self.members.len()
     }
 
     pub fn binding_count(&self) -> usize {
@@ -227,6 +239,13 @@ impl ScopeMap {
         if module_boxed_vars.is_empty() {
             return map;
         }
+        map.boxed_constructor_params = hir
+            .classes
+            .iter()
+            .filter_map(|class| class.constructor.as_ref())
+            .flat_map(|ctor| ctor.params.iter().map(|p| p.id))
+            .filter(|id| module_boxed_vars.contains(id))
+            .collect();
         let counts = analysis::prealloc_counts(hir);
         for_each_body(hir, &mut |params: &[Param], stmts: &[Stmt]| {
             let mut interest = HashSet::new();

@@ -4,13 +4,6 @@
 //! `nm_general_closures!` macro is supplied by the parent module.
 use super::*;
 
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_module(ctx: &NmCtx, module_name: &str, method_name: &str) -> f64 {
     let NmCtx {
@@ -70,17 +63,10 @@ pub(crate) unsafe fn nm_dispatch_module(ctx: &NmCtx, module_name: &str, method_n
             crate::process::js_module_strip_typescript_types(arg(0), arg(1))
         }
         ("module", "syncBuiltinESMExports") => crate::object::js_module_sync_builtin_esm_exports(),
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_net(ctx: &NmCtx, module_name: &str, method_name: &str) -> f64 {
     let NmCtx {
@@ -130,7 +116,7 @@ pub(crate) unsafe fn nm_dispatch_net(ctx: &NmCtx, module_name: &str, method_name
         // ── perf_hooks module (performance.*) ──
         // Statically lowered at call sites (module_static.rs); these arms
         // also serve the generic namespace-object method-dispatch path.
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
@@ -153,12 +139,12 @@ fn net_export_routes_to_provider(name: &str) -> bool {
     )
 }
 
-/// Forward a node:net export to perry-ext-net's registered dispatcher, or
-/// `undefined` when no net provider is linked.
+/// Forward a node:net export to perry-ext-net's registered dispatcher. The
+/// call throws when no net provider is linked.
 unsafe fn net_provider_dispatch(ctx: &NmCtx, name: &str) -> f64 {
     let ptr = crate::value::JS_NATIVE_NET_DISPATCH.load(std::sync::atomic::Ordering::SeqCst);
     if ptr.is_null() {
-        return f64::from_bits(JSValue::undefined().bits());
+        return missing_provider("net", name);
     }
     let dispatch: crate::value::JsNativeNetDispatchFn = std::mem::transmute(ptr);
     dispatch(name.as_ptr(), name.len(), ctx.args_ptr, ctx.args_len)
@@ -280,13 +266,6 @@ pub(crate) unsafe fn nm_ctor_net(
 /// base name in `dispatch_native_module_method`). Only `spawn` is a module
 /// export; every other operation is a method on the returned IPty object,
 /// dispatched through the generic closure-field path.
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_node_pty(
     ctx: &NmCtx,
@@ -322,17 +301,10 @@ pub(crate) unsafe fn nm_dispatch_node_pty(
     match (module_name, method_name) {
         ("node-pty", "spawn") => crate::pty::js_pty_spawn(arg_bits(0), arg_bits(1), arg_bits(2)),
         ("bun-pty", "spawn") => crate::pty::js_bun_pty_spawn(arg_bits(0), arg_bits(1), arg_bits(2)),
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_os(ctx: &NmCtx, module_name: &str, method_name: &str) -> f64 {
     let NmCtx {
@@ -399,7 +371,7 @@ pub(crate) unsafe fn nm_dispatch_os(ctx: &NmCtx, module_name: &str, method_name:
         ("os", "setPriority") => crate::os::js_os_set_priority(arg(0), arg(1)),
 
         // ── path module (args are NaN-boxed strings → extract raw StringHeader ptr) ──
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
@@ -439,14 +411,8 @@ pub(crate) unsafe fn nm_dispatch_path(ctx: &NmCtx, module_name: &str, method_nam
         typed_kind
     );
     let require_path_str_ptr = |n: usize| -> *const crate::StringHeader {
-        if n < args_len {
-            let v = arg(n);
-            let ptr = crate::string::js_string_materialize_to_heap(v);
-            if !ptr.is_null() {
-                return ptr;
-            }
-        }
-        crate::path::throw_invalid_path_arg_type()
+        crate::validators::validate_string(arg(n), "path");
+        crate::string::js_string_materialize_to_heap(arg(n))
     };
     let matches_glob = |f: fn(*const crate::StringHeader, *const crate::StringHeader) -> i32| {
         crate::validators::validate_string(arg(0), "path");
@@ -493,8 +459,8 @@ pub(crate) unsafe fn nm_dispatch_path(ctx: &NmCtx, module_name: &str, method_nam
         ("path", "resolve") => str_to_f64(crate::path::path_resolve_args(path_args, cfg!(windows))),
         ("path", "join") => str_to_f64(crate::path::path_join_args(path_args, cfg!(windows))),
         ("path", "relative") => str_to_f64(crate::path::js_path_relative(
-            require_path_str_ptr(0),
-            require_path_str_ptr(1),
+            crate::path::require_relative_arg(arg(0), "from"),
+            crate::path::require_relative_arg(arg(1), "to"),
         )),
         ("path", "isAbsolute") => {
             bool_to_f64(crate::path::js_path_is_absolute(require_path_str_ptr(0)))
@@ -531,8 +497,8 @@ pub(crate) unsafe fn nm_dispatch_path(ctx: &NmCtx, module_name: &str, method_nam
         ("path.win32", "resolve") => path_resolve_value(true),
         ("path.win32", "join") => str_to_f64(crate::path::path_win32_join_args(path_args)),
         ("path.win32", "relative") => str_to_f64(crate::path::js_path_win32_relative(
-            require_path_str_ptr(0),
-            require_path_str_ptr(1),
+            crate::path::require_relative_arg(arg(0), "from"),
+            crate::path::require_relative_arg(arg(1), "to"),
         )),
         ("path.win32", "toNamespacedPath") => {
             crate::path::js_path_win32_to_namespaced_path_value(arg(0))
@@ -561,8 +527,8 @@ pub(crate) unsafe fn nm_dispatch_path(ctx: &NmCtx, module_name: &str, method_nam
         ("path.posix", "resolve") => path_resolve_value(false),
         ("path.posix", "join") => str_to_f64(crate::path::path_posix_join_args(path_args)),
         ("path.posix", "relative") => str_to_f64(crate::path::js_path_posix_relative(
-            require_path_str_ptr(0),
-            require_path_str_ptr(1),
+            crate::path::require_relative_arg(arg(0), "from"),
+            crate::path::require_relative_arg(arg(1), "to"),
         )),
         ("path.posix", "toNamespacedPath") => {
             crate::path::js_path_posix_to_namespaced_path_value(arg(0))
@@ -580,17 +546,10 @@ pub(crate) unsafe fn nm_dispatch_path(ctx: &NmCtx, module_name: &str, method_nam
         ("path.posix", "format") => str_to_f64(crate::path::js_path_posix_format(arg(0))),
 
         // ── util module ──
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_perf(ctx: &NmCtx, module_name: &str, method_name: &str) -> f64 {
     let NmCtx {
@@ -649,7 +608,6 @@ pub(crate) unsafe fn nm_dispatch_perf(ctx: &NmCtx, module_name: &str, method_nam
                 arg(0),
                 arg(1),
                 arg(2),
-                arg(3),
                 arg(4),
                 arg(5),
                 arg(6),
@@ -701,22 +659,14 @@ pub(crate) unsafe fn nm_dispatch_perf(ctx: &NmCtx, module_name: &str, method_nam
             } else {
                 std::slice::from_raw_parts(args_ptr, args_len)
             };
-            crate::perf_hook_slots::histogram_method(obj, method_name, args)
-                .unwrap_or_else(|| f64::from_bits(JSValue::undefined().bits()))
+            crate::perf_hook_slots::histogram_method(obj, method_name, args).unwrap_or(NOT_RUN)
         }
 
         // ── timers module ──
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
-#[allow(
-    unused_variables,
-    unused_mut,
-    unused_unsafe,
-    clippy::let_and_return,
-    clippy::all
-)]
 #[inline(always)]
 pub(crate) unsafe fn nm_dispatch_process(ctx: &NmCtx, module_name: &str, method_name: &str) -> f64 {
     let NmCtx {
@@ -844,7 +794,12 @@ pub(crate) unsafe fn nm_dispatch_process(ctx: &NmCtx, module_name: &str, method_
         ("process", "nextTick") => {
             // Validate the callback and forward trailing args (#3046).
             unsafe {
-                crate::process::tick_args::js_process_next_tick(arg_bits(0), pack_args_from(1))
+                let rest = if args_len > 1 {
+                    pack_args_from(1)
+                } else {
+                    std::ptr::null_mut()
+                };
+                crate::process::tick_args::js_process_next_tick(arg_bits(0), rest)
             };
             f64::from_bits(crate::value::TAG_UNDEFINED)
         }
@@ -893,7 +848,11 @@ pub(crate) unsafe fn nm_dispatch_process(ctx: &NmCtx, module_name: &str, method_
         }
         ("process", "kill") => crate::os_hook_slots::js_process_kill(arg(0), arg(1)),
         ("process", "exit") => {
-            crate::process::js_process_exit(arg(0));
+            // A given code is assigned to `process.exitCode`, also `undefined`.
+            if args_len > 0 {
+                crate::process::js_process_exit_code_set(arg(0));
+            }
+            crate::process::js_process_exit(f64::from_bits(crate::value::TAG_UNDEFINED));
             f64::from_bits(crate::value::TAG_UNDEFINED)
         }
         ("process", "abort") => {
@@ -914,15 +873,15 @@ pub(crate) unsafe fn nm_dispatch_process(ctx: &NmCtx, module_name: &str, method_
         ("process", "hrtime.bigint") => crate::os::js_process_hrtime_bigint(),
         ("process", "cpuUsage") => crate::process::js_process_cpu_usage(arg(0)),
         // ── crypto module ──
-        _ => f64::from_bits(JSValue::undefined().bits()),
+        _ => NOT_RUN,
     }
 }
 
 #[cfg(test)]
 mod net_provider_dispatch_tests {
     use super::*;
-    use std::sync::atomic::Ordering;
     use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
 
     static LAST_CALL: Mutex<Option<(String, usize)>> = Mutex::new(None);
 
@@ -989,10 +948,12 @@ mod net_provider_dispatch_tests {
         assert_eq!(got.to_bits(), crate::value::TAG_FALSE);
         assert_eq!(take_last_call(), None);
 
-        // No provider linked: the value forms stay `undefined`.
+        // No provider linked: the call throws.
         crate::value::JS_NATIVE_NET_DISPATCH.store(std::ptr::null_mut(), Ordering::SeqCst);
-        let got = unsafe { dispatch_native_module_method(ns, "connect", args.as_ptr(), 1) };
-        assert_eq!(got.to_bits(), crate::value::TAG_UNDEFINED);
+        let got = crate::exception::catch_thrown(|| unsafe {
+            dispatch_native_module_method(ns, "connect", args.as_ptr(), 1)
+        });
+        assert!(got.is_err());
         assert_eq!(take_last_call(), None);
     }
 

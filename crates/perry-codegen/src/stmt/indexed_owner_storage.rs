@@ -26,7 +26,9 @@ pub(super) fn admit_owner(ctx: &mut FnCtx<'_>, id: u32, kind: u8, slow: &str) ->
     // A check build tests what the facts claim of a proven owner: the brand
     // here, the extents below.
     let verify = proven && crate::verify_facts::enabled();
-    let (raw, ok) = if proven && !verify {
+    let (raw, ok) = if verify {
+        proven_owner_guard(ctx, &boxed, kind)
+    } else if proven {
         (
             crate::expr::unbox_to_i64(ctx.block(), &boxed),
             "true".to_owned(),
@@ -62,15 +64,35 @@ pub(super) fn admit_owner(ctx: &mut FnCtx<'_>, id: u32, kind: u8, slow: &str) ->
     if !proven {
         branch_guard(ctx, &plain, slow);
     }
-    let ptr = ctx.block().inttoptr(I64, &raw);
-    let live = ctx.block().load(I32, &ptr);
+    let extents = owner_proof(ctx, id, kind).map(|o| (o.min_len, o.exact_len));
+    // R-REGION-HEADER: a proven owner's length and data pointer are read the
+    // way an element access reads them, so an access in front of the loop
+    // and the entry share the loads. The data word is only read of an owner
+    // with an element.
+    let shared =
+        (proven && !verify && region_header() && extents.is_some_and(|(min_len, _)| min_len > 0))
+            .then(|| crate::expr::typed_element::owner_address(ctx.block(), &boxed));
+    let live = match &shared {
+        Some(address) => crate::expr::typed_element::emit_live_len(ctx, address),
+        None => {
+            let ptr = ctx.block().inttoptr(I64, &raw);
+            ctx.block().load(I32, &ptr)
+        }
+    };
     // The facts' extents (`min_len`, `exact_len`) are birth lengths. A
     // detach clears the live length to 0 and frees out-of-line bytes, and
-    // the facts do not see every detach route (a `buffer` getter called
-    // through its descriptor, a byte stream). A proven owner is never
-    // resizable, so its birth extents hold exactly while the live length
-    // still reaches the proven minimum: test that once at entry.
-    let len = match owner_proof(ctx, id, kind).map(|o| (o.min_len, o.exact_len)) {
+    // these two do not say whether one can happen (`fixed_len` does). A
+    // proven owner is never resizable, so its birth extents hold exactly
+    // while the live length still reaches the proven minimum: test that once
+    // at entry.
+    // R-TA-LEN-CONST: an owner that never loses its birth length needs
+    // neither the test nor the load.
+    let fixed = crate::expr::fixed_owner::of(ctx, id, kind).filter(|_| proven);
+    if let Some(fixed) = fixed {
+        crate::expr::fixed_owner::verify(ctx, &boxed, kind, fixed);
+    }
+    let len = match extents {
+        Some(_) if fixed.is_some() => fixed.expect("fixed").len.to_string(),
         Some((min_len, exact_len)) => {
             if verify {
                 // A detach clears the length to 0 (the region's own exit
@@ -120,7 +142,22 @@ pub(super) fn admit_owner(ctx: &mut FnCtx<'_>, id: u32, kind: u8, slow: &str) ->
         }
         None => live,
     };
-    let data = crate::expr::byte_cell::owner_data(ctx, &raw, &word, "indexed.owner.data");
+    let resolved = proven
+        .then(|| crate::expr::ta_resolve::slots(ctx, id, kind))
+        .flatten();
+    let data = match (fixed.and_then(|f| f.native), &shared) {
+        // R-TA-RESOLVE-ONCE: known since the binding was made.
+        _ if resolved.is_some() => {
+            let (_, data_slot) = resolved.expect("resolved");
+            ctx.block().load(I64, &data_slot)
+        }
+        (Some(native), _) => {
+            let address = crate::expr::typed_element::owner_address(ctx.block(), &boxed);
+            crate::expr::fixed_owner::data_base(ctx.block(), &address, native)
+        }
+        (None, Some(address)) => crate::expr::typed_element::emit_data_base(ctx.block(), address),
+        (None, None) => crate::expr::byte_cell::owner_data(ctx, &raw, &word, "indexed.owner.data"),
+    };
     Storage {
         owner: raw.clone(),
         raw,
@@ -131,6 +168,38 @@ pub(super) fn admit_owner(ctx: &mut FnCtx<'_>, id: u32, kind: u8, slow: &str) ->
         shared: None,
         mem: LaneMem::Plain,
     }
+}
+
+/// A check build: is `boxed` a plain owner the facts may claim with `kind`?
+/// The facts give `Buffer.alloc` kind 1, and its cell has the Buffer brand.
+fn proven_owner_guard(ctx: &mut FnCtx<'_>, boxed: &str, kind: u8) -> (String, String) {
+    use crate::expr::byte_cell::owner_guard;
+    let brands = admitted_brands(kind);
+    let (raw, mut ok) = owner_guard(ctx, boxed, brands[0]);
+    for brand in &brands[1..] {
+        let (_, other) = owner_guard(ctx, boxed, *brand);
+        ok = ctx.block().or(I1, &ok, &other);
+    }
+    (raw, ok)
+}
+
+/// The brands of a cell that is a receiver of `kind`. A Node `Buffer` is a
+/// Uint8Array cell with another prototype, and an integer index never reaches
+/// a prototype. The element accesses of such a binding hoist their proof for
+/// the same pair of brands.
+fn admitted_brands(kind: u8) -> Vec<u8> {
+    if kind == 1 {
+        crate::expr::u8_buffer_read::U8_BRANDS.to_vec()
+    } else {
+        vec![crate::expr::byte_cell::brand_for_kind(kind)]
+    }
+}
+
+/// `PERRY_REGION_HEADER=0` reads a proven owner's header at a region entry
+/// through the plain address, apart from the element accesses around it.
+fn region_header() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_on("PERRY_REGION_HEADER"))
 }
 
 /// `PERRY_REGION_PROOF=0` resolves an unproven receiver at every region
@@ -145,12 +214,7 @@ pub(super) fn proof_reuse() -> bool {
 /// arrays (the lowering before views reached the region).
 pub(super) fn admit_views() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_REGION_VIEWS").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_REGION_VIEWS"))
 }
 
 /// An unproven receiver: the cell's header admits an owner of `kind`, or a
@@ -172,17 +236,17 @@ pub(super) fn admit_cell(
     kind: u8,
     slow: &str,
 ) -> Storage {
-    let brand = crate::expr::byte_cell::brand_for_kind(kind);
+    let brands = &admitted_brands(kind);
     let proof = proof_reuse()
         .then(|| {
             ctx.receiver_descriptors
-                .byte_view_access(id, &[brand])
+                .byte_view_access(id, brands)
                 .cloned()
         })
         .flatten();
     let access = match &proof {
         Some(proof) => crate::expr::byte_cell::proven_access(ctx, proof, boxed, slow),
-        None => crate::expr::byte_cell::resolve(ctx, boxed, &[brand], Owners::MaybeShared, slow),
+        None => crate::expr::byte_cell::resolve(ctx, boxed, brands, Owners::MaybeShared, slow),
     };
     let disallowed = ctx.block().and(
         I64,

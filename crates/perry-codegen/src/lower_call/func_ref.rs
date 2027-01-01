@@ -2,10 +2,11 @@
 //! known per-function symbol, with clamp-pattern intrinsification and
 //! rest-parameter bundling.
 
+use crate::expr::record_value::ValueRecord;
 use anyhow::Result;
 use perry_hir::Expr;
 
-use crate::expr::{i32_bool_to_nanbox, i32_to_nanbox, lower_expr, FnCtx};
+use crate::expr::{FnCtx, i32_bool_to_nanbox, i32_to_nanbox, lower_expr};
 use crate::nanbox::double_literal;
 use crate::native_value::LoweredValue;
 use crate::types::{DOUBLE, I1, I32, I64, PTR};
@@ -50,6 +51,8 @@ fn try_emit_spec_static_call(
         I32Const(i64),
         I32Value(usize),
         TaPtr(usize),
+        /// An integer or `undefined` (`codegen::int_arg`).
+        Int(usize),
     }
     let mut raw_plan: Vec<RawArg> = Vec::with_capacity(args.len());
     let mut ta_locals: Vec<u32> = Vec::new();
@@ -62,6 +65,7 @@ fn try_emit_spec_static_call(
             // Plan construction normalizes this call-site-only marker to a
             // boxed slot plus a descriptor before lowering.
             SpecParamRep::NumberArray => return None,
+            SpecParamRep::IntOrUndefined { .. } => raw_plan.push(RawArg::Int(i)),
             SpecParamRep::F64 => match arg {
                 Expr::Number(_) | Expr::Integer(_) => raw_plan.push(RawArg::Double(i)),
                 _ => return None,
@@ -95,9 +99,7 @@ fn try_emit_spec_static_call(
                 let Expr::LocalGet(id) = arg else {
                     return None;
                 };
-                let Some(binding) = ctx.spec_ta_bindings.get(id) else {
-                    return None;
-                };
+                let binding = ctx.spec_ta_bindings.get(id)?;
                 if binding.kind != *kind
                     || binding.const_len != *const_len
                     || !ctx.spec_ta_ready.contains(id)
@@ -114,6 +116,13 @@ fn try_emit_spec_static_call(
         }
     }
 
+    if crate::verify_facts::enabled() {
+        for (rep, value) in plan.reps.iter().zip(lowered) {
+            if let SpecParamRep::IntOrUndefined { lo, hi } = rep {
+                crate::codegen::int_arg::witness(ctx, (*lo, *hi), value, "integer argument");
+            }
+        }
+    }
     let spec_name = crate::codegen::spec_function_name(fname, &plan.reps);
     // #10812: a recursion clone skips its entry stack check; check here.
     crate::expr::stack_guard::emit_stack_guard_before_clone_call(ctx, &spec_name);
@@ -131,6 +140,10 @@ fn try_emit_spec_static_call(
         for entry in raw_plan {
             match entry {
                 RawArg::Double(i) => raw_args_storage.push((DOUBLE, lowered[*i].clone())),
+                RawArg::Int(i) => raw_args_storage.push((
+                    I64,
+                    crate::codegen::int_arg::encode(ctx.block(), &lowered[*i]),
+                )),
                 RawArg::I32Const(n) => raw_args_storage.push((I32, n.to_string())),
                 RawArg::I32Value(i) => {
                     let raw = ctx.block().fptosi(DOUBLE, &lowered[*i], I32);
@@ -251,26 +264,28 @@ fn try_emit_spec_static_call(
             None,
             "spec_abi_checked_call",
             &LoweredValue::js_value(result.clone()),
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec![
-                format!("spec_call=checked; symbol={spec_name}; boxed_fallback={fname}"),
-                format!("tuple={}", tuple_note.join(",")),
-                format!("range_checked_slots={range_checked:?}"),
-                format!(
-                    "descriptor_checked_slots={:?}",
-                    plan.guards
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, guard)| {
-                            (check_descriptors && guard.is_some()).then_some(i)
-                        })
-                        .collect::<Vec<_>>()
-                ),
-            ],
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![
+                    format!("spec_call=checked; symbol={spec_name}; boxed_fallback={fname}"),
+                    format!("tuple={}", tuple_note.join(",")),
+                    format!("range_checked_slots={range_checked:?}"),
+                    format!(
+                        "descriptor_checked_slots={:?}",
+                        plan.guards
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, guard)| {
+                                (check_descriptors && guard.is_some()).then_some(i)
+                            })
+                            .collect::<Vec<_>>()
+                    ),
+                ],
+            },
         );
         return Some(result);
     }
@@ -287,15 +302,17 @@ fn try_emit_spec_static_call(
         None,
         "spec_abi_static_call",
         &LoweredValue::js_value(result.clone()),
-        None,
-        None,
-        None,
-        false,
-        false,
-        vec![
-            format!("spec_call=static; symbol={spec_name}"),
-            format!("tuple={}", tuple_note.join(",")),
-        ],
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec![
+                format!("spec_call=static; symbol={spec_name}"),
+                format!("tuple={}", tuple_note.join(",")),
+            ],
+        },
     );
     Some(result)
 }
@@ -649,6 +666,41 @@ pub(crate) fn guarded_discriminant_branch_proofs(
     (then_proof.is_some() || else_proof.is_some()).then_some((id, then_proof, else_proof))
 }
 
+/// The type of the array element `object[index]`, when there is one and
+/// nothing has stored another value into the array.
+fn guarded_element_type(
+    ctx: &FnCtx<'_>,
+    object: &Expr,
+    index: &Expr,
+) -> Option<perry_hir::types::Type> {
+    use perry_hir::types::Type;
+    match normalize_guard_type(ctx, &guarded_owner_type(ctx, object)?) {
+        Type::Array(element) => Some(*element),
+        Type::Tuple(elements) if !elements.is_empty() => match index {
+            Expr::Integer(index) => elements.get(usize::try_from(*index).ok()?).cloned(),
+            _ if elements.windows(2).all(|pair| pair[0] == pair[1]) => elements.first().cloned(),
+            _ => None,
+        },
+        Type::Generic { base, type_args } if base == "Array" && type_args.len() == 1 => {
+            type_args.into_iter().next()
+        }
+        _ => None,
+    }
+}
+
+/// The proven type of `expr` where a property or an element of it is read.
+/// An absent element throws there, and a store into a nested object ends the
+/// proof of the whole (`FnCtx::admits_contents_proof`).
+fn guarded_owner_type(ctx: &FnCtx<'_>, expr: &Expr) -> Option<perry_hir::types::Type> {
+    match expr {
+        Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. } => {
+            guarded_element_type(ctx, object, index)
+        }
+        _ => guarded_path_type(ctx, expr),
+    }
+}
+
+/// The type every value of `expr` has, proven by its construction.
 pub(crate) fn guarded_path_type(ctx: &FnCtx<'_>, expr: &Expr) -> Option<perry_hir::types::Type> {
     use perry_hir::types::{ObjectType, PropertyInfo, Type};
     match expr {
@@ -656,26 +708,12 @@ pub(crate) fn guarded_path_type(ctx: &FnCtx<'_>, expr: &Expr) -> Option<perry_hi
         Expr::PropertyGet {
             object, property, ..
         } => {
-            let owner = guarded_path_type(ctx, object)?;
+            let owner = guarded_owner_type(ctx, object)?;
             guarded_property_type(ctx, &owner, property, 0)
         }
-        Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. } => {
-            let owner = normalize_guard_type(ctx, &guarded_path_type(ctx, object)?);
-            match owner {
-                Type::Array(element) => Some(*element),
-                Type::Tuple(elements) if !elements.is_empty() => match index.as_ref() {
-                    Expr::Integer(index) => elements.get(usize::try_from(*index).ok()?).cloned(),
-                    _ if elements.windows(2).all(|pair| pair[0] == pair[1]) => {
-                        elements.first().cloned()
-                    }
-                    _ => None,
-                },
-                Type::Generic { base, type_args } if base == "Array" && type_args.len() == 1 => {
-                    type_args.into_iter().next()
-                }
-                _ => None,
-            }
-        }
+        // Nothing checks a store into an array, and a read past the end is
+        // `undefined`: the element type of the array proves neither.
+        Expr::IndexGet { .. } | Expr::RegionOut { .. } => None,
         Expr::Array(elements, _) => {
             if elements.is_empty() {
                 return Some(Type::Array(Box::new(Type::Never)));
@@ -821,9 +859,7 @@ fn typed_signature_note(
 ) -> String {
     let first = reps.first().map(|rep| rep.label()).unwrap_or("void");
     let first = if closure_arg { "i64 closure" } else { first };
-    if reps.is_empty() {
-        format!("typed_signature={ret}({first})->{ret}")
-    } else if reps.len() == 1 && !closure_arg {
+    if reps.is_empty() || (reps.len() == 1 && !closure_arg) {
         format!("typed_signature={ret}({first})->{ret}")
     } else {
         format!("typed_signature={ret}({first}, ...)->{ret}")
@@ -846,15 +882,17 @@ pub fn try_lower_func_ref_call(
     // HIR inliner leaves these calls intact (`is_clamp3`/`is_clamp_u8`
     // short-circuit `is_inlinable`). Arguments without a proof take the
     // ordinary call below: its compiled body is the source's own semantics.
-    if ctx.clamp3_functions.contains(fid) && args.len() == 3 {
-        if let Some(v) = crate::expr::clamp_calls::try_lower_clamp3_number(ctx, args)? {
-            return Ok(Some(v));
-        }
+    if ctx.clamp3_functions.contains(fid)
+        && args.len() == 3
+        && let Some(v) = crate::expr::clamp_calls::try_lower_clamp3_number(ctx, args)?
+    {
+        return Ok(Some(v));
     }
-    if ctx.clamp_u8_functions.contains(fid) && args.len() == 1 {
-        if let Some(v) = crate::expr::clamp_calls::try_lower_clamp_u8(ctx, &args[0])? {
-            return Ok(Some(ctx.block().sitofp(I32, &v, DOUBLE)));
-        }
+    if ctx.clamp_u8_functions.contains(fid)
+        && args.len() == 1
+        && let Some(v) = crate::expr::clamp_calls::try_lower_clamp_u8(ctx, &args[0])?
+    {
+        return Ok(Some(ctx.block().sitofp(I32, &v, DOUBLE)));
     }
 
     let Some(fname) = ctx.func_names.get(fid).cloned() else {
@@ -889,22 +927,24 @@ pub fn try_lower_func_ref_call(
     // not next to the lowering.
     let mut lowered: Vec<String> = Vec::with_capacity(declared_count);
     let arg_group: crate::rooting::RootedGroup<'_>;
-    let counts_arguments = ctx.funcs_counting_arguments.contains(fid);
-    let fname = if counts_arguments {
+    let argument_slot = ctx.funcs_counting_arguments.get(fid).copied();
+    let fname = if argument_slot.is_some() {
         crate::codegen::arguments::arguments_length_method_name(&fname)
     } else {
         fname
     };
-    if counts_arguments {
-        // R-ARGC: the callee reads only `arguments.length`. Every argument is
-        // still evaluated; the slot is the number of them.
+    if let Some(slot) = argument_slot {
+        // R-ARGC, R-ARGV: the callee needs no bundle. Every argument is still
+        // evaluated; the slot is the number of them, or that and the leading
+        // ones.
         let fixed_count = declared_count.saturating_sub(1);
         let (values, guard) = super::lower_call_args_rooted(ctx, args)?;
         arg_group = guard;
+        let trailing = crate::codegen::arguments::pass_argument_slot(ctx, slot, &values);
         lowered.extend(values.into_iter().take(fixed_count));
         let undefined_lit = double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
         lowered.resize(fixed_count, undefined_lit);
-        lowered.push(double_literal(args.len() as f64));
+        lowered.push(trailing);
     } else if ctx.func_synthetic_arguments.contains(fid) && has_rest && !synthetic_is_rest {
         // #1816: a real `...rest` AND a synthetic `arguments`, over the same
         // argument list at two different offsets.
@@ -1154,15 +1194,17 @@ pub fn try_lower_func_ref_call(
             None,
             "typed_f64_func_ref_call",
             &LoweredValue::f64(result.clone()),
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec![
-                format!("typed_clone={typed_name}; generic_body={generic_body_name}"),
-                typed_signature_note("f64", &reps, false),
-            ],
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![
+                    format!("typed_clone={typed_name}; generic_body={generic_body_name}"),
+                    typed_signature_note("f64", &reps, false),
+                ],
+            },
         );
         result
     } else if let Some(reps) = typed_i32_call_param_reps {
@@ -1229,16 +1271,18 @@ pub fn try_lower_func_ref_call(
             None,
             "typed_i32_func_ref_call",
             &LoweredValue::js_value(result.clone()),
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec![
-                format!("typed_clone={typed_name}; generic_body={generic_body_name}"),
-                typed_signature_note("i32", &reps, false),
-                "boxed_result_at=direct_call_boundary".to_string(),
-            ],
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![
+                    format!("typed_clone={typed_name}; generic_body={generic_body_name}"),
+                    typed_signature_note("i32", &reps, false),
+                    "boxed_result_at=direct_call_boundary".to_string(),
+                ],
+            },
         );
         result
     } else if let Some(reps) = typed_string_call_param_reps {
@@ -1307,16 +1351,18 @@ pub fn try_lower_func_ref_call(
             None,
             "typed_string_func_ref_call",
             &LoweredValue::js_value(result.clone()),
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec![
-                format!("typed_clone={typed_name}; generic_body={generic_body_name}"),
-                "typed_signature=string(i64, ...)->string".to_string(),
-                "boxed_result_at=direct_call_boundary".to_string(),
-            ],
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![
+                    format!("typed_clone={typed_name}; generic_body={generic_body_name}"),
+                    "typed_signature=string(i64, ...)->string".to_string(),
+                    "boxed_result_at=direct_call_boundary".to_string(),
+                ],
+            },
         );
         result
     } else if let Some(typed_i1_param_reps) = typed_i1_call_param_reps {
@@ -1398,16 +1444,18 @@ pub fn try_lower_func_ref_call(
             None,
             "typed_i1_func_ref_call",
             &LoweredValue::js_value(result.clone()),
-            None,
-            None,
-            None,
-            false,
-            false,
-            vec![
-                format!("typed_clone={typed_name}; generic_body={generic_body_name}"),
-                typed_i1_signature_note(&typed_i1_param_reps),
-                "boxed_result_at=direct_call_boundary".to_string(),
-            ],
+            ValueRecord {
+                bounds_state: None,
+                alias_state: None,
+                materialization_reason: None,
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: vec![
+                    format!("typed_clone={typed_name}; generic_body={generic_body_name}"),
+                    typed_i1_signature_note(&typed_i1_param_reps),
+                    "boxed_result_at=direct_call_boundary".to_string(),
+                ],
+            },
         );
         result
     } else {

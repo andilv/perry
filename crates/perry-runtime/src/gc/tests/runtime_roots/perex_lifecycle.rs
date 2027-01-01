@@ -25,15 +25,9 @@ fn matches(re: &RuntimeHandle<'_>, input: &str) -> bool {
 }
 
 fn programs() -> usize {
-    let mut cursor = crate::arena::ArenaObjectCursor::new(crate::arena::ArenaWalkOrder::Address);
-    let mut remaining = usize::MAX;
-    let mut count = 0;
-    while let Some((header, _)) = cursor.next_budgeted(&mut remaining) {
-        if unsafe { (*(header as *const GcHeader)).obj_type == GC_TYPE_REGEX_PROGRAM } {
-            count += 1;
-        }
-    }
-    count
+    crate::gc::tests::support::count_cells(|header, _| unsafe {
+        (*header).obj_type == GC_TYPE_REGEX_PROGRAM
+    })
 }
 
 #[test]
@@ -61,47 +55,50 @@ fn perex_lifecycle_reclaims_evicted_programs_when_their_only_receivers_die() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     super::perex_public::register_host_roots();
     let before = programs();
-    let survivor_scope = RuntimeHandleScope::new();
-    let (survivor, dead_addresses) = {
-        let temporary = RuntimeHandleScope::new();
-        let ordinary = regex(&temporary, r"needle\d+", "");
-        let lookbehind = regex(&temporary, r"(?<=pre)\d+", "");
-        let quantified = regex(&temporary, r"(a?b??)*", "");
-        assert!(matches(&ordinary, "needle42"));
-        assert!(matches(&lookbehind, "pre77"));
-        assert!(matches(&quantified, "ab"));
-        assert_eq!(programs(), before + 3);
-        let dead = [ordinary, quantified].map(|re| {
-            re.with_const_ptr(|re: *const RegExpHeader| {
-                (re as usize, crate::regex::test_regexp_program_address(re))
-            })
-        });
-        // Handed to `survivor_scope` below with nothing allocating in between.
-        (lookbehind.with_mut_ptr(|re: *mut RegExpHeader| re), dead)
-    };
-    let survivor = survivor_scope.root_raw_mut_ptr(survivor);
-    let old = survivor.with_const_ptr(|p| crate::regex::test_regexp_program_address(p));
-    crate::regex::perex_cache::clear_for_tests();
-    gc_collect_minor();
-    assert_eq!(
-        programs(),
-        before + 1,
-        "evicted dead programs must be reclaimed"
-    );
-    assert_ne!(
-        survivor.with_const_ptr(|p| crate::regex::test_regexp_program_address(p)),
-        old
-    );
-    for (header, program) in dead_addresses {
-        assert!(!heap_objects().contains(&header));
-        assert!(!heap_objects().contains(&program));
+    {
+        let survivor_scope = RuntimeHandleScope::new();
+        let (survivor, dead_addresses) = {
+            let temporary = RuntimeHandleScope::new();
+            let ordinary = regex(&temporary, r"needle\d+", "");
+            let lookbehind = regex(&temporary, r"(?<=pre)\d+", "");
+            let quantified = regex(&temporary, r"(a?b??)*", "");
+            assert!(matches(&ordinary, "needle42"));
+            assert!(matches(&lookbehind, "pre77"));
+            assert!(matches(&quantified, "ab"));
+            assert_eq!(programs(), before + 3);
+            let dead = [ordinary, quantified].map(|re| {
+                re.with_const_ptr(|re: *const RegExpHeader| {
+                    (re as usize, crate::regex::test_regexp_program_address(re))
+                })
+            });
+            // Handed to `survivor_scope` below with nothing allocating in between.
+            (lookbehind.with_mut_ptr(|re: *mut RegExpHeader| re), dead)
+        };
+        let survivor = survivor_scope.root_raw_mut_ptr(survivor);
+        let old = survivor.with_const_ptr(crate::regex::test_regexp_program_address);
+        crate::regex::perex_cache::clear_for_tests();
+        gc_collect_minor();
+        assert_eq!(
+            programs(),
+            before + 1,
+            "evicted dead programs must be reclaimed"
+        );
+        assert!(
+            crate::gc::kept_in_place(
+                survivor.with_const_ptr(|p| crate::regex::test_regexp_program_address(p)),
+                old
+            ),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
+        );
+        for (header, program) in dead_addresses {
+            assert!(!heap_objects().contains(&header));
+            assert!(!heap_objects().contains(&program));
+        }
+        assert!(matches(&survivor, "pre77"));
+        assert!(!matches(&survivor, "nope77"));
     }
-    assert!(matches(&survivor, "pre77"));
-    assert!(!matches(&survivor, "nope77"));
-    drop(survivor_scope);
     gc_collect_minor();
     assert_eq!(
         programs(),
@@ -115,7 +112,6 @@ fn perex_lifecycle_eviction_releases_programs_without_disarming_receivers() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     super::perex_public::register_host_roots();
     let scope = RuntimeHandleScope::new();
     let ordinary = regex(&scope, r"needle\d+", "");
@@ -137,7 +133,7 @@ fn perex_lifecycle_eviction_releases_programs_without_disarming_receivers() {
             };
             let re = regex(&temporary, &pattern, "");
             assert!(
-                re.with_const_ptr(|p| crate::regex::test_original_strings_and_program(p))
+                re.with_const_ptr(crate::regex::test_original_strings_and_program)
                     .2
             );
         }
@@ -164,13 +160,12 @@ fn perex_lifecycle_literal_and_dynamic_construction_have_independent_state() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     super::perex_public::register_host_roots();
     let scope = RuntimeHandleScope::new();
     let source = text(&scope, "born[0-9]+built");
     let flags = text(&scope, "g");
     let site = Box::leak(Box::new([0u64; 2])).as_mut_ptr();
-    let mut owners = Vec::new();
+    let mut owners = crate::gc::RootedSlice::new();
     for _ in 0..2 {
         owners.push(scope.root_raw_mut_ptr(source.with_const_ptr(|source| {
             flags.with_const_ptr(|flags| {
@@ -182,7 +177,7 @@ fn perex_lifecycle_literal_and_dynamic_construction_have_independent_state() {
     for (i, owner) in owners.iter().enumerate() {
         assert!(
             owner
-                .with_const_ptr(|p| crate::regex::test_original_strings_and_program(p))
+                .with_const_ptr(crate::regex::test_original_strings_and_program)
                 .2
         );
         for other in &owners[..i] {
@@ -194,12 +189,12 @@ fn perex_lifecycle_literal_and_dynamic_construction_have_independent_state() {
     }
     assert!(matches(&owners[0], "xx born42built"));
     assert_eq!(
-        owners[0].with_const_ptr(|p| crate::regex::regex_last_index_offset(p)),
+        owners[0].with_const_ptr(crate::regex::regex_last_index_offset),
         14
     );
     for owner in &owners[1..] {
         assert_eq!(
-            owner.with_const_ptr(|p| crate::regex::regex_last_index_offset(p)),
+            owner.with_const_ptr(crate::regex::regex_last_index_offset),
             0
         );
     }
@@ -216,25 +211,27 @@ fn regexp_cache_is_the_only_root_and_rekeys_after_actual_movement() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     super::perex_public::register_host_roots();
     let before = programs();
     let old = {
         let scope = RuntimeHandleScope::new();
         let re = regex(&scope, "cache-only-root", "g");
         assert!(matches(&re, "cache-only-root"));
-        re.with_const_ptr(|p| crate::regex::test_regexp_program_address(p))
+        re.with_const_ptr(crate::regex::test_regexp_program_address)
     };
-    let cycles = copying_minor_cycles();
+    let cycles = crate::gc::collections_run();
     gc_collect_minor();
-    assert!(copying_minor_cycles() > cycles);
+    assert!(crate::gc::collections_run() > cycles);
     assert_eq!(programs(), before + 1, "cache must retain the live program");
     {
         let scope = RuntimeHandleScope::new();
         let re = regex(&scope, "cache-only-root", "g");
-        assert_ne!(
-            old,
-            re.with_const_ptr(|p| crate::regex::test_regexp_program_address(p))
+        assert!(
+            crate::gc::kept_in_place(
+                old,
+                re.with_const_ptr(|p| crate::regex::test_regexp_program_address(p))
+            ),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
         );
         assert_eq!(
             programs(),
@@ -256,49 +253,55 @@ fn regexp_cache_is_the_only_root_and_rekeys_after_actual_movement() {
 fn regexp_active_binding_survives_eviction_and_relocation() {
     use crate::regex::perex_memory::MemoryBudget;
     use crate::regex::{perex_api as api, perex_runtime as host};
-    use perex::{binding::BoundSubject, Budget};
+    use perex::{Budget, binding::BoundSubject};
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     super::perex_public::register_host_roots();
     let before = programs();
-    let scope = RuntimeHandleScope::new();
-    let raw = {
-        let temporary = RuntimeHandleScope::new();
-        let re = regex(&temporary, "active-binding", "");
-        re.with_const_ptr::<RegExpHeader, _>(|re| unsafe {
-            (*crate::regex::regexp_data_ptr(re)).perex_program
-        })
-    };
-    // No collecting operation between extracting the live cache entry and
-    // rooting it in the outer scope, after the temporary scope has ended.
-    let owner = unsafe { crate::regex::perex_owner::GcProgram::from_cached(&scope, raw) };
-    let program = api::bind_program(owner, &mut Budget::new(api::WORK)).unwrap();
-    let old = program.with_view(|p| p.words().as_ptr() as usize).unwrap();
-    crate::regex::perex_cache::clear_for_tests();
-    gc_collect_minor();
-    assert_eq!(programs(), before + 1);
-    assert_ne!(
-        program.with_view(|p| p.words().as_ptr() as usize).unwrap(),
-        old
-    );
-    let subject =
-        BoundSubject::new(crate::regex::perex_glob::NativeText("active-binding")).unwrap();
-    assert!(host::find(
-        &program,
-        &subject,
-        0,
-        host::CaptureMode::Full,
-        &mut Budget::new(api::WORK),
-        &MemoryBudget::new(api::SCRATCH_BYTES),
-        api::QUANTUM,
-        &mut host::poll
-    )
-    .unwrap()
-    .is_some());
-    drop(program);
-    drop(scope);
+    {
+        let scope = RuntimeHandleScope::new();
+        let raw = {
+            let temporary = RuntimeHandleScope::new();
+            let re = regex(&temporary, "active-binding", "");
+            re.with_const_ptr::<RegExpHeader, _>(|re| unsafe {
+                (*crate::regex::regexp_data_ptr(re)).perex_program
+            })
+        };
+        // No collecting operation between extracting the live cache entry and
+        // rooting it in the outer scope, after the temporary scope has ended.
+        let owner = unsafe { crate::regex::perex_owner::GcProgram::from_cached(&scope, raw) };
+        let program = api::bind_program(owner, &mut Budget::new(api::WORK)).unwrap();
+        let old = program.with_view(|p| p.words().as_ptr() as usize).unwrap();
+        crate::regex::perex_cache::clear_for_tests();
+        gc_collect_minor();
+        assert_eq!(programs(), before + 1);
+        assert!(
+            crate::gc::kept_in_place(
+                program.with_view(|p| p.words().as_ptr() as usize).unwrap(),
+                old
+            ),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
+        );
+        let subject =
+            BoundSubject::new(crate::regex::perex_glob::NativeText("active-binding")).unwrap();
+        assert!(
+            host::find(
+                &program,
+                &subject,
+                0,
+                host::CaptureMode::Full,
+                host::SearchLimits {
+                    budget: &mut Budget::new(api::WORK),
+                    memory: &MemoryBudget::new(api::SCRATCH_BYTES),
+                    quantum: api::QUANTUM,
+                },
+                &mut host::poll
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
     gc_collect_minor();
     assert_eq!(programs(), before);
 }
@@ -308,12 +311,12 @@ fn regexp_literal_site_is_the_only_root_and_rewrites_after_moving_gc() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     super::perex_public::register_host_roots();
     let descriptor = Box::leak(Box::new(crate::regex::LiteralSite {
         pattern: std::ptr::null(),
         flags: std::ptr::null(),
         data: 0,
+        number: std::sync::atomic::AtomicU64::new(0),
     }));
     let site = std::ptr::addr_of_mut!(descriptor.data);
     let old = {
@@ -344,16 +347,17 @@ fn regexp_literal_site_is_the_only_root_and_rewrites_after_moving_gc() {
         data
     };
     crate::regex::perex_cache::clear_for_tests();
-    let cycles = copying_minor_cycles();
+    let cycles = crate::gc::collections_run();
     gc_collect_minor();
     assert!(
-        copying_minor_cycles() > cycles,
+        crate::gc::collections_run() > cycles,
         "premise: copying minor ran"
     );
     let moved = unsafe { (*site & crate::value::POINTER_MASK) as usize };
-    assert_ne!(old, moved, "site root must be rewritten");
-    assert!(!heap_objects().contains(&old));
-    assert!(heap_objects().contains(&moved));
+    assert!(
+        crate::gc::kept_in_place(old, moved),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
     let scope = RuntimeHandleScope::new();
     // Hit must not parse flags or probe the compile cache; null operands are
     // deliberately unusable as source input. The site has all matcher data.
@@ -375,15 +379,9 @@ fn regexp_literal_site_is_the_only_root_and_rewrites_after_moving_gc() {
 }
 
 fn caches() -> usize {
-    let mut cursor = crate::arena::ArenaObjectCursor::new(crate::arena::ArenaWalkOrder::Address);
-    let mut remaining = usize::MAX;
-    let mut count = 0;
-    while let Some((header, _)) = cursor.next_budgeted(&mut remaining) {
-        if unsafe { (*(header as *const GcHeader)).obj_type == GC_TYPE_REGEX_CACHE } {
-            count += 1;
-        }
-    }
-    count
+    crate::gc::tests::support::count_cells(|header, _| unsafe {
+        (*header).obj_type == GC_TYPE_REGEX_CACHE
+    })
 }
 
 /// A program's automaton storage is allocated by its first search, is reached
@@ -395,40 +393,42 @@ fn perex_automaton_storage_follows_its_program_through_collections() {
     let _guard = CopyingNurseryTestGuard::new(0);
     let _scan = ConservativeScanDisabledGuard::new();
     let _triggers = GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-    let _force = ForcedEvacuationTestGuard::on();
     super::perex_public::register_host_roots();
     let before = caches();
-    let survivor_scope = RuntimeHandleScope::new();
-    let survivor = {
-        let temporary = RuntimeHandleScope::new();
-        let re = regex(&temporary, r"^(\d{4})-(\d{2}) needle\d+$", "");
-        assert_eq!(caches(), before, "construction allocates no storage");
-        assert!(matches(&re, "2024-10 needle42"));
-        assert_eq!(caches(), before + 1, "the first search allocates it");
-        re.with_mut_ptr(|re: *mut RegExpHeader| re)
-    };
-    let survivor = survivor_scope.root_raw_mut_ptr(survivor);
-    let old = survivor.with_const_ptr(|p| crate::regex::test_regexp_program_address(p));
-    crate::regex::perex_cache::clear_for_tests();
-    gc_collect_minor();
-    gc_collect_minor();
-    assert_ne!(
-        survivor.with_const_ptr(|p| crate::regex::test_regexp_program_address(p)),
-        old,
-        "the program cell moved"
-    );
-    assert_eq!(caches(), before + 1, "the storage follows its program");
-    crate::gc::js_gc_collect();
-    crate::gc::js_gc_collect();
-    assert_eq!(
-        caches(),
-        before + 1,
-        "a full collection keeps the live program's storage"
-    );
-    assert!(matches(&survivor, "1999-01 needle7"));
-    assert!(!matches(&survivor, "1999-01 nope7"));
-    assert_eq!(caches(), before + 1, "no second allocation");
-    drop(survivor_scope);
+    {
+        let survivor_scope = RuntimeHandleScope::new();
+        let survivor = {
+            let temporary = RuntimeHandleScope::new();
+            let re = regex(&temporary, r"^(\d{4})-(\d{2}) needle\d+$", "");
+            assert_eq!(caches(), before, "construction allocates no storage");
+            assert!(matches(&re, "2024-10 needle42"));
+            assert_eq!(caches(), before + 1, "the first search allocates it");
+            re.with_mut_ptr(|re: *mut RegExpHeader| re)
+        };
+        let survivor = survivor_scope.root_raw_mut_ptr(survivor);
+        let old = survivor.with_const_ptr(crate::regex::test_regexp_program_address);
+        crate::regex::perex_cache::clear_for_tests();
+        gc_collect_minor();
+        gc_collect_minor();
+        assert!(
+            crate::gc::kept_in_place(
+                survivor.with_const_ptr(|p| crate::regex::test_regexp_program_address(p)),
+                old
+            ),
+            "page heap: the value must name the same cell after the call, and a collection must have reached it"
+        );
+        assert_eq!(caches(), before + 1, "the storage follows its program");
+        crate::gc::js_gc_collect();
+        crate::gc::js_gc_collect();
+        assert_eq!(
+            caches(),
+            before + 1,
+            "a full collection keeps the live program's storage"
+        );
+        assert!(matches(&survivor, "1999-01 needle7"));
+        assert!(!matches(&survivor, "1999-01 nope7"));
+        assert_eq!(caches(), before + 1, "no second allocation");
+    }
     crate::regex::perex_cache::clear_for_tests();
     gc_collect_minor();
     crate::gc::js_gc_collect();

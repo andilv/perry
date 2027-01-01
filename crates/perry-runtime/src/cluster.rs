@@ -10,7 +10,7 @@
 //! the primary-coordinated shared ephemeral port for `listen(0)` are tracked
 //! in #4962.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) mod listen_index;
 
 use std::cell::{Cell, RefCell};
@@ -18,12 +18,12 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::array::ArrayHeader;
-use crate::closure::{js_closure_get_capture_f64, ClosureHeader};
+use crate::closure::{ClosureHeader, js_closure_get_capture_f64};
 use crate::object::{
-    js_object_alloc, js_object_delete_field, js_object_get_field_by_name_f64, js_object_keys,
-    js_object_set_field_by_name, ObjectHeader,
+    ObjectHeader, js_object_alloc, js_object_delete_field, js_object_get_field_by_name_f64,
+    js_object_keys, js_object_set_field_by_name,
 };
-use crate::string::{js_string_from_bytes, StringHeader};
+use crate::string::{StringHeader, js_string_from_bytes};
 use crate::value::JSValue;
 
 const TAG_UNDEFINED_F64: f64 = f64::from_bits(crate::value::TAG_UNDEFINED);
@@ -335,6 +335,12 @@ pub(crate) fn cluster_emit_event(event: &str, args: &[f64]) -> bool {
     if listeners.is_empty() {
         return false;
     }
+    // The registry may no longer name these, and each call can collect.
+    let _held = crate::gc::PinnedValues::new(
+        listeners
+            .iter()
+            .map(|listener| f64::from_bits(listener.callback_bits)),
+    );
     for listener in listeners {
         let cb = f64::from_bits(listener.callback_bits);
         unsafe {
@@ -391,10 +397,10 @@ pub extern "C" fn js_cluster_emit(event: f64, args: *const ArrayHeader) -> f64 {
         return TAG_FALSE_F64;
     };
     let values = if args.is_null() {
-        Vec::new()
+        crate::gc::HeldValues::new()
     } else {
         let len = crate::array::js_array_length(args);
-        let mut out = Vec::with_capacity(len as usize);
+        let mut out = crate::gc::HeldValues::with_capacity(len as usize);
         for i in 0..len {
             out.push(crate::array::js_array_get_f64(args, i));
         }
@@ -558,6 +564,11 @@ pub extern "C" fn js_cluster_remove_all_listeners_args(args: *const ArrayHeader)
     js_cluster_remove_all_listeners(event, has_event as i32)
 }
 
+// The settings are copied and coerced by code the declaration does not spell
+// out. Each call has the event loop report the merged settings to the
+// `setup` listeners (`defer_cluster_setup_event`), with the cluster as
+// `this` and not through a program `emit`, as `fork` below.
+crate::realm_decl! { "node:cluster.setupMaster", effects = { escapes(arg(0)); calls(native("node:events.EventEmitter.prototype.emit"), this = namespace("node:cluster.default"), args = [str("setup"), unknown], throws = host); returns(prim(undefined)) } }
 #[unsafe(no_mangle)]
 pub extern "C" fn js_cluster_setup_primary(settings: f64) -> f64 {
     ensure_cluster_runtime();
@@ -651,15 +662,24 @@ pub extern "C" fn js_cluster_disconnect(callback: f64) -> f64 {
         });
     }
 
-    let workers = CLUSTER_STATE.with(|state| state.borrow().worker_bits_by_id.clone());
-    if workers.is_empty() {
-        drain_disconnect_callbacks_if_idle();
-        return TAG_UNDEFINED_F64;
-    }
-
-    for (_, bits) in workers {
-        let worker = f64::from_bits(bits);
-        call_worker_disconnect(worker);
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let workers = CLUSTER_STATE.with(|state| {
+        state
+            .borrow()
+            .worker_bits_by_id
+            .iter()
+            .map(|&(_, bits)| scope.root_nanbox_u64(bits))
+            .collect::<crate::gc::RootedSlice>()
+    });
+    for worker in workers.iter() {
+        // Worker.prototype owns disconnect. Its receiver identifies the IPC channel.
+        unsafe {
+            crate::runtime_state_key!(b"disconnect").call_value(
+                worker.get_nanbox_f64(),
+                std::ptr::null(),
+                0,
+            );
+        }
     }
 
     drain_disconnect_callbacks_if_idle();
@@ -865,6 +885,12 @@ extern "C" fn cluster_worker_kill(
         let _ = crate::os_hook_slots::js_process_kill(crate::os::js_process_pid(), signal);
         return TAG_UNDEFINED_F64;
     }
+    // Node's primary sends `signo || "SIGTERM"`: 0 is no liveness check here.
+    let signal = if crate::value::js_is_truthy(signal) == 0 {
+        TAG_UNDEFINED_F64
+    } else {
+        signal
+    };
     let _ = crate::child_process::cp_method_kill(std::ptr::null(), this, signal);
     TAG_UNDEFINED_F64
 }
@@ -881,14 +907,20 @@ extern "C" fn cluster_worker_disconnect(
     _closure: *const ClosureHeader,
     this: crate::closure::JsThis,
 ) -> f64 {
-    let worker = this.as_f64();
-    set_field(worker, b"exitedAfterDisconnect", TAG_TRUE_F64);
-    if is_self_worker_value(worker) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let worker = scope.root_nanbox_f64(this.as_f64());
+    set_field(
+        worker.get_nanbox_f64(),
+        b"exitedAfterDisconnect",
+        TAG_TRUE_F64,
+    );
+    if is_self_worker_value(worker.get_nanbox_f64()) {
         let _ = crate::process::process_ipc_disconnect_call();
     } else {
-        let _ = crate::child_process::cp_method_disconnect(std::ptr::null(), this);
+        let receiver = crate::closure::JsThis::from_f64(worker.get_nanbox_f64());
+        let _ = crate::child_process::cp_method_disconnect(std::ptr::null(), receiver);
     }
-    worker
+    worker.get_nanbox_f64()
 }
 
 extern "C" fn cluster_worker_is_connected(
@@ -1086,10 +1118,9 @@ fn copy_object_fields(src: f64, dst: f64) {
         return;
     }
     let keys = scope.root_raw_mut_ptr(keys);
-    let n = crate::array::js_array_length(keys.get_raw_mut_ptr::<crate::array::ArrayHeader>());
+    let n = keys.with_const_ptr(crate::array::js_array_length);
     for i in 0..n {
-        let key_val =
-            crate::array::js_array_get_f64(keys.get_raw_mut_ptr::<crate::array::ArrayHeader>(), i);
+        let key_val = keys.with_const_ptr(|p| crate::array::js_array_get_f64(p, i));
         let Some(name) = value_to_string(key_val) else {
             continue;
         };
@@ -1114,13 +1145,12 @@ fn build_fork_options(settings: f64, env_arg: f64) -> *mut ObjectHeader {
     // doubles as argv[1], matching Node's worker argv convention.
     if JSValue::from_bits(get_field(settings.get_nanbox_f64(), b"execPath").to_bits())
         .is_undefined()
+        && let Some(exec) = value_to_string(get_field(settings.get_nanbox_f64(), b"exec"))
     {
-        if let Some(exec) = value_to_string(get_field(settings.get_nanbox_f64(), b"exec")) {
-            let is_self = crate::process::process_exec_path_string() == exec;
-            if is_self {
-                let exec = box_string(&exec);
-                set_field(opts.get_nanbox_f64(), b"execPath", exec);
-            }
+        let is_self = crate::process::process_exec_path_string() == exec;
+        if is_self {
+            let exec = box_string(&exec);
+            set_field(opts.get_nanbox_f64(), b"execPath", exec);
         }
     }
 
@@ -1284,7 +1314,7 @@ pub(crate) fn consume_internal_message(worker: f64, message: f64) -> bool {
     if let Some(act) = value_to_string(get_field(message.get_nanbox_f64(), b"act")) {
         match act.as_str() {
             "online" => mark_worker_online(worker.get_nanbox_f64()),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             "queryListener" | "closeListener" => {
                 let Some(handle) = worker_reactor_handle(worker.get_nanbox_f64()) else {
                     return true;
@@ -1300,9 +1330,10 @@ pub(crate) fn consume_internal_message(worker: f64, message: f64) -> bool {
                     crate::cluster_sched::indexed::remove(handle, request, &key);
                 } else if let Some(address) = field(b"address").and_then(|s| s.parse().ok()) {
                     let backlog = number_field(message.get_nanbox_f64(), b"backlog") as u32;
+                    let ipv6_only = number_field(message.get_nanbox_f64(), b"ipv6Only") != 0;
                     let rr = !scheduling_policy_is_sched_none();
                     crate::cluster_sched::indexed::query(
-                        handle, request, &key, address, backlog, rr,
+                        handle, request, &key, address, backlog, ipv6_only, rr,
                     );
                 }
             }
@@ -1348,10 +1379,10 @@ fn primary_handle_query_server(worker: f64, message: f64) {
     let host = value_to_string(get_field(message, b"host")).unwrap_or_default();
     let req_port = number_field(message, b"port");
     let addr_type = number_field(message, b"addressType");
-    let rr = number_field(message, b"rr") != 0;
+    let mode = crate::cluster_sched::ListenMode::from_bits(number_field(message, b"rr"));
 
     let resolved =
-        crate::cluster_sched::primary_handle_query(handle, &host, req_port, addr_type, rr);
+        crate::cluster_sched::primary_handle_query(handle, &host, req_port, addr_type, mode);
     let port = resolved.map(|p| p as i32).unwrap_or(-1);
     let json = format!(
         "{{\"cmd\":\"NODE_CLUSTER\",\"act\":\"queryServerReply\",\"reqKey\":\"{}\",\"port\":{}}}",
@@ -1366,6 +1397,7 @@ fn primary_handle_query_server(_worker: f64, _message: f64) {}
 
 /// The reactor registry handle (`__cpHandle`) backing a decorated worker — the
 /// key used to send IPC frames/fds to that specific child.
+#[cfg(any(unix, windows))]
 fn worker_reactor_handle(worker: f64) -> Option<u64> {
     let h = get_field(worker, b"__cpHandle");
     let jv = JSValue::from_bits(h.to_bits());
@@ -1373,15 +1405,12 @@ fn worker_reactor_handle(worker: f64) -> Option<u64> {
         return None;
     }
     let n = h;
-    if n >= 0.0 {
-        Some(n as u64)
-    } else {
-        None
-    }
+    if n >= 0.0 { Some(n as u64) } else { None }
 }
 
 /// Read a numeric field off a parsed IPC message (handles both raw-f64 and
 /// int32-tagged number representations).
+#[cfg(any(unix, windows))]
 fn number_field(message: f64, name: &[u8]) -> i32 {
     let v = get_field(message, name);
     v as i32
@@ -1453,6 +1482,8 @@ fn drain_disconnect_callbacks_if_idle() {
         std::mem::take(&mut state.disconnect_callbacks)
     });
 
+    // The state no longer names these, and each closure allocation can collect.
+    let _held = crate::gc::PinnedValues::new(callbacks.iter().copied().map(f64::from_bits));
     for bits in callbacks {
         let deferred = crate::closure::js_closure_alloc(&infos::CLUSTER_CALLBACK_THUNK, 1);
         crate::closure::js_closure_set_capture_ptr(deferred, 0, bits as i64);
@@ -1540,7 +1571,7 @@ extern "C" fn cluster_internal_exit(
     set_field(worker, b"state", box_string("dead"));
     mark_worker_disconnected(worker);
     // #4962 — drop the dead worker from any SCHED_RR rotation it joined.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Some(handle) = worker_reactor_handle(worker) {
         crate::cluster_sched::primary_remove_worker(handle);
     }
@@ -1562,6 +1593,8 @@ fn invoke_disconnect_callbacks_if_idle() {
         }
         std::mem::take(&mut state.disconnect_callbacks)
     });
+    // The state no longer names these, and each call can collect.
+    let _held = crate::gc::PinnedValues::new(callbacks.iter().copied().map(f64::from_bits));
     for bits in callbacks {
         let callback = f64::from_bits(bits);
         unsafe {
@@ -1584,20 +1617,6 @@ extern "C" fn cluster_exit_emit_thunk(
     let signal = js_closure_get_capture_f64(closure, 2);
     cluster_emit_event("exit", &[worker, code, signal]);
     TAG_UNDEFINED_F64
-}
-
-fn call_worker_disconnect(worker: f64) {
-    let disconnect = get_field(worker, b"disconnect");
-    if is_closure_value(disconnect) {
-        unsafe {
-            let _ = crate::closure::js_native_call_value(
-                disconnect,
-                crate::closure::plain_call_receiver(),
-                std::ptr::null(),
-                0,
-            );
-        }
-    }
 }
 
 fn is_worker_dead(worker: f64) -> bool {
@@ -1656,10 +1675,7 @@ fn emit(target: f64, event: &str, args: &[f64]) -> bool {
     // A listener can collect, so the emitter is rooted ONCE here and re-read
     // at each use.
     let target_handle = this_scope.root_nanbox_f64(target);
-    loop {
-        let Some(arr) = array_ptr(get_field(target_handle.get_nanbox_f64(), &key)) else {
-            break;
-        };
+    while let Some(arr) = array_ptr(get_field(target_handle.get_nanbox_f64(), &key)) {
         if i >= crate::array::js_array_length(arr) {
             break;
         }
@@ -1760,17 +1776,7 @@ fn array_ptr(value: f64) -> Option<*mut ArrayHeader> {
 }
 
 fn is_closure_value(value: f64) -> bool {
-    let bits = value.to_bits();
-    let top16 = bits >> 48;
-    // 0x7FF9 is an inline SSO string: characters, not an address (#11519).
-    let raw = if (0x7FF8..=0x7FFF).contains(&top16) && top16 != 0x7FF9 {
-        (bits & crate::value::POINTER_MASK) as usize
-    } else if top16 == 0 {
-        bits as usize
-    } else {
-        return false;
-    };
-    raw >= 0x1000 && crate::closure::is_closure_ptr(raw)
+    !crate::closure::extract_closure_ptr(value).is_null()
 }
 
 fn value_to_string(value: f64) -> Option<String> {

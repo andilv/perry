@@ -1,10 +1,13 @@
 //! Native IteratorStepValue for compiler-owned consumers.
 use crate::iter_result::IteratorStep;
 use crate::object::ObjectHeader;
-use crate::value::{js_nanbox_get_pointer, JSValue, TAG_UNDEFINED};
+use crate::value::{JSValue, TAG_UNDEFINED, js_nanbox_get_pointer};
 
 /// The out slot belongs to the generated frame. Write it only after all
 /// allocating/reentrant work is finished, so no unrooted value crosses a GC.
+///
+/// # Safety
+/// `iter` and `next` must be live JavaScript values, and `out` must be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn js_iterator_step(iter: f64, next: f64, out: *mut f64) -> i32 {
     let mut step = IteratorStep {
@@ -100,6 +103,9 @@ pub unsafe extern "C-unwind" fn js_iterator_step(iter: f64, next: f64, out: *mut
 /// A for-of step the compiler emits over a proven sync generator whose body
 /// re-yielded a `yield*` inner result object: the step is that object's
 /// IteratorComplete and IteratorValue, as [`js_iterator_step`] reads it.
+///
+/// # Safety
+/// `result` must be a live JavaScript value, and `out` must be writable.
 #[unsafe(no_mangle)]
 #[cold]
 pub unsafe extern "C-unwind" fn js_iterator_step_inner_result(result: f64, out: *mut f64) -> i32 {
@@ -138,6 +144,9 @@ static KEEP_ITERATOR_STEP: unsafe extern "C-unwind" fn(f64, f64, *mut f64) -> i3
 
 /// Get the iterator record's next method once, before any step. A pristine
 /// shape already proves an ordinary data read, so no binding object is needed.
+///
+/// # Safety
+/// `iter` must be a live JavaScript value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn js_iterator_next_method(iter: f64) -> f64 {
     let scope = crate::gc::RuntimeHandleScope::new();
@@ -195,6 +204,9 @@ pub(super) unsafe fn iterator_next_method_rooted(iter: &crate::gc::RuntimeHandle
 static KEEP_ITERATOR_NEXT_METHOD: unsafe extern "C-unwind" fn(f64) -> f64 = js_iterator_next_method;
 
 /// Destructuring rest consumes the same iterator record and step routine.
+///
+/// # Safety
+/// The arguments must be live JavaScript values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn js_iterator_step_rest_to_array(
     iter: f64,
@@ -227,14 +239,17 @@ static KEEP_ITERATOR_STEP_REST: unsafe extern "C-unwind" fn(f64, f64, f64) -> f6
 /// Materialize already evaluated dense literal values only when the protocol
 /// or an observable close needs their receiver. Root the entire pack before
 /// the first allocation; no borrowed caller word crosses a collection.
+///
+/// # Safety
+/// `values` must be valid for reads of `count` live JavaScript values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn js_array_record_literal(values: *const f64, count: u32) -> f64 {
     let scope = crate::gc::RuntimeHandleScope::new();
-    let values: Vec<_> = (0..count as usize)
+    let values: crate::gc::RootedSlice<'_> = (0..count as usize)
         .map(|i| scope.root_nanbox_f64(*values.add(i)))
         .collect();
     let array = scope.root_raw_mut_ptr(crate::array::js_array_alloc(count));
-    for value in values {
+    for value in values.iter() {
         let next =
             array.with_mut_ptr(|a| crate::array::js_array_push_f64(a, value.get_nanbox_f64()));
         array.set_raw_mut_ptr(next);
@@ -248,19 +263,40 @@ crate::cteval!(pure);
 /// Entry proof for the array representation of an IteratorRecord. Own array
 /// keys/reparenting are already described by the array's header shape word.
 /// The prototype shape describes the iteration member and its ConstFn body.
+///
+/// # Safety
+/// Called by compiled code, on the thread that runs the program, with live values.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_array_record_needs_iterator(value: f64) -> i32 {
+pub unsafe extern "C-unwind" fn js_array_record_needs_iterator(
+    value: f64,
+    iterator_writable: u32,
+) -> i32 {
     array_record_enter(
         value,
         std::ptr::null_mut(),
-        super::array_iteration_facts(),
+        iterator_writable,
         false,
         std::ptr::null_mut(),
     )
 }
 
+/// [`js_array_record_needs_iterator`] for the runtime's own walks: no compiled
+/// site speaks for `value`, so the array itself is asked.
+///
+/// # Safety
+/// `value` is a live JS value.
+pub(crate) unsafe fn array_record_needs_iterator(value: f64) -> i32 {
+    js_array_record_needs_iterator(
+        value,
+        super::array_iteration_facts() | perry_abi::ITERATION_ARRAY_MAY_BE_HELD,
+    )
+}
+
 /// Capture the actual source and its shape verdict together. The output is
 /// published only after intrinsic materialization has finished allocating.
+///
+/// # Safety
+/// `value` must be a live JavaScript value, and `out` must be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn js_array_record_enter(
     value: f64,
@@ -273,6 +309,9 @@ pub unsafe extern "C-unwind" fn js_array_record_enter(
 /// The counted consumer's entry: the same proof (bit 0), then the packed-f64
 /// loop admission of the live head the proof already resolved (bit 1). The
 /// loop consumes bit 1 in place of a second receiver classification.
+///
+/// # Safety
+/// `value` must be a live JavaScript value, and `out` must be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn js_array_record_enter_counted(
     value: f64,
@@ -285,20 +324,69 @@ pub unsafe extern "C-unwind" fn js_array_record_enter_counted(
 crate::cteval!(pure);
 /// Admission and protocol acquisition share the receiver/owner facts. The
 /// caller publishes all six words before entry; only a refused proof reenters.
+/// `flags` holds the `perry_abi::RECORD_ENTER_*` bits. Bit 0 of the verdict is
+/// the iterator protocol, bit 1 the packed-f64 admission, and the bits above
+/// [`perry_abi::RECORD_ITERATOR_KIND_SHIFT`] the kind of a built-in iterator.
+///
+/// # Safety
+/// `record` must be valid for writes, and its payload must be a live JavaScript value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn js_array_record_stack_enter(
     record: *mut super::iterator_stack_record::ArrayStackRecord,
     iterator_writable: u32,
-    counted: u32,
+    flags: u32,
 ) -> i32 {
     let value = std::ptr::read_volatile(std::ptr::addr_of!((*record).payload));
-    array_record_enter(
+    let verdict = array_record_enter(
         value,
         std::ptr::addr_of_mut!((*record).payload),
         iterator_writable,
-        counted != 0,
+        flags & perry_abi::RECORD_ENTER_COUNTED != 0,
         record,
+    );
+    if verdict != 1 || flags & perry_abi::RECORD_ENTER_ITERATOR_KIND == 0 {
+        return verdict;
+    }
+    let kind = builtin_iterator_kind(
+        std::ptr::read_volatile(std::ptr::addr_of!((*record).payload)),
+        std::ptr::read_volatile(std::ptr::addr_of!((*record).next)),
+    );
+    verdict
+        | kind.map_or(0, |kind| {
+            (kind + 1) << perry_abi::RECORD_ITERATOR_KIND_SHIFT
+        })
+}
+
+/// The `perry_abi::ITERATOR_KIND_*` of `iter`, when a step of it through the
+/// captured `next` is the built-in advance over an Array, a `Map` or a `Set`
+/// and touches only the slots of the object.
+unsafe fn builtin_iterator_kind(iter: f64, next: f64) -> Option<i32> {
+    let header = crate::value::addr_class::pointer_value_header(iter.to_bits())?;
+    if crate::gc_type_is_not_object!(header.obj_type) {
+        return None;
+    }
+    let obj = js_nanbox_get_pointer(iter) as *mut ObjectHeader;
+    let slot_count = match (*obj).class_id {
+        crate::array::ARRAY_ITERATOR_CLASS_ID => perry_abi::ITERATOR_KIND_SLOT + 1,
+        crate::collection_iter_object::MAP_ITERATOR_CLASS_ID
+        | crate::collection_iter_object::SET_ITERATOR_CLASS_ID => {
+            perry_abi::ITERATOR_EPOCH_SLOT + 1
+        }
+        _ => return None,
+    };
+    if !crate::object::iterator_step_method_is_builtin(obj, next) {
+        return None;
+    }
+    let slots = crate::collection_iter_object::inline_iterator_slots(obj, slot_count as u32)?;
+    crate::value::addr_class::pointer_value_header(*slots.add(perry_abi::ITERATOR_BACKING_SLOT))?;
+    let kind = f64::from_bits(*slots.add(perry_abi::ITERATOR_KIND_SLOT)) as i32;
+    matches!(
+        kind,
+        perry_abi::ITERATOR_KIND_VALUES
+            | perry_abi::ITERATOR_KIND_KEYS
+            | perry_abi::ITERATOR_KIND_ENTRIES
     )
+    .then_some(kind)
 }
 
 #[cold]
@@ -308,6 +396,15 @@ unsafe fn array_record_refused(
     method: Option<super::iterator_method::IteratorMethod>,
 ) -> i32 {
     if record.is_null() {
+        return 1;
+    }
+    if method.is_none()
+        && let Some(collection) =
+            crate::object::map_set_subclass::default_iteration_collection(value).or_else(|| {
+                crate::object::map_set_subclass::subclass_backing_for_default_iteration(value)
+            })
+    {
+        super::iterator_stack_record::enter_collection(record, collection);
         return 1;
     }
     // Transfer custody before any user call: its acquisition roots the receiver,
@@ -320,6 +417,14 @@ unsafe fn array_record_refused(
     let scope = crate::gc::RuntimeHandleScope::new();
     let iter = scope.root_nanbox_f64(iter);
     let next = iterator_next_method_rooted(&iter);
+    // Keep non-callable `next` distinct from the numeric cursor stored by
+    // `enter_collection`; `js_iterator_step` throws the same TypeError for any
+    // non-callable value.
+    let next = if crate::proxy::is_callable_function(next) {
+        next
+    } else {
+        f64::from_bits(TAG_UNDEFINED)
+    };
     // GC_STORE_AUDIT(STACK): publish the sole captured IteratorRecord after reentry.
     std::ptr::write_volatile(
         std::ptr::addr_of_mut!((*record).payload),
@@ -378,20 +483,31 @@ unsafe fn array_record_enter(
     if !out.is_null() {
         *out = value;
     }
-    if iterator_writable & super::ITERATION_MEMBER_WRITABLE != 0 {
-        let method = array_iterator_property(array);
-        if !matches!(method, super::iterator_method::IteratorMethod::Intrinsic) {
-            return array_record_refused(value, record, Some(method));
-        }
-    }
-    if iterator_writable & super::ITERATION_NEXT_REACHABLE != 0
-        && !crate::object::iterator_prototypes::array_iterator_next_is_canonical()
+    // One test for the walk that asks nothing.
+    if iterator_writable
+        & (super::ITERATION_MEMBER_WRITABLE
+            | super::ITERATION_NEXT_REACHABLE
+            | perry_abi::ITERATION_ARRAY_MAY_BE_HELD)
+        != 0
     {
-        return array_record_refused(
-            value,
-            record,
-            Some(super::iterator_method::IteratorMethod::Intrinsic),
-        );
+        if iterator_writable & super::ITERATION_MEMBER_WRITABLE != 0
+            || iterator_writable & perry_abi::ITERATION_ARRAY_MAY_BE_HELD != 0
+                && !super::array_has_plain_shape_resolved(array)
+        {
+            let method = array_iterator_property(array);
+            if !matches!(method, super::iterator_method::IteratorMethod::Intrinsic) {
+                return array_record_refused(value, record, Some(method));
+            }
+        }
+        if iterator_writable & super::ITERATION_NEXT_REACHABLE != 0
+            && !crate::object::iterator_prototypes::array_iterator_next_is_canonical()
+        {
+            return array_record_refused(
+                value,
+                record,
+                Some(super::iterator_method::IteratorMethod::Intrinsic),
+            );
+        }
     }
     let flags = crate::array::array_object_flags_resolved(array);
     if counted && crate::typed_feedback::packed_f64_loop_admits_live_array(array, flags) {
@@ -418,7 +534,9 @@ unsafe fn lazy_record_admits(raw: usize, iterator_writable: u32) -> bool {
     if (*lazy).magic != crate::json_tape::LAZY_ARRAY_MAGIC {
         return false;
     }
-    if iterator_writable & super::ITERATION_MEMBER_WRITABLE != 0
+    if iterator_writable
+        & (super::ITERATION_MEMBER_WRITABLE | perry_abi::ITERATION_ARRAY_MAY_BE_HELD)
+        != 0
         && crate::object::prototype_chain::array_static_proto_recorded()
     {
         return false;
@@ -477,14 +595,17 @@ pub(crate) unsafe fn array_iterator_property(
 
 /// Is iterating `array` the builtin element walk under the program's
 /// iteration `facts` (`indexing_support::ARRAY_ITERATION_FACTS`)? With none
-/// it is, unchecked; otherwise the array's iteration member (one fixed slot
-/// of `%Array.prototype%`'s layout, or the array's own) must be the
-/// intrinsic, and `%ArrayIteratorPrototype%.next` the builtin.
+/// the array's own shape answers: unknown code that holds it may have given
+/// it an own member or another prototype. Otherwise the array's iteration
+/// member (one fixed slot of `%Array.prototype%`'s layout, or the array's
+/// own) must be the intrinsic, and `%ArrayIteratorPrototype%.next` the builtin.
 pub(crate) unsafe fn array_iteration_is_intrinsic_under(
     array: *const crate::array::ArrayHeader,
     facts: u32,
 ) -> bool {
-    (facts & super::ITERATION_MEMBER_WRITABLE == 0
+    // An array without own properties, on its birth prototype, finds the
+    // prototype's member; the program's claim speaks for that one only.
+    (facts & super::ITERATION_MEMBER_WRITABLE == 0 && super::array_has_plain_shape_resolved(array)
         || matches!(
             array_iterator_property(array),
             super::iterator_method::IteratorMethod::Intrinsic
@@ -508,6 +629,9 @@ pub(crate) unsafe fn array_iteration_is_intrinsic(array: *const crate::array::Ar
 /// born on a native host heap whose realm has not bound that row inherits
 /// through its creation realm (`GC_ARRAY_CUSTOM_PROTO`): no member of that
 /// chain is known here, so a reachable member write takes the protocol.
+///
+/// # Safety
+/// The runtime of this thread must be running.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn js_array_record_literal_needs_iterator(facts: u32) -> i32 {
     if facts == 0 {
@@ -536,6 +660,35 @@ pub(crate) unsafe fn fresh_array_iteration_is_intrinsic(facts: u32) -> bool {
             || crate::object::iterator_prototypes::array_iterator_next_is_canonical())
 }
 
+/// Check mode, at a walk that rests on the program's claim: 0 when `value` is
+/// an Array whose `@@iterator` is not the builtin's.
+///
+/// # Safety
+/// `value` is a live JS value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn js_array_walk_is_born(value: f64) -> i32 {
+    if !JSValue::from_bits(value.to_bits()).is_pointer() {
+        return 1;
+    }
+    let raw = js_nanbox_get_pointer(value) as usize;
+    let Some(header) = crate::value::addr_class::try_read_gc_header(raw) else {
+        return 1;
+    };
+    if crate::gc_type_is_not_array!(header.obj_type) {
+        return 1;
+    }
+    let array = crate::array::clean_arr_ptr(raw as *const crate::array::ArrayHeader);
+    i32::from(
+        array.is_null()
+            || matches!(
+                array_iterator_property(array),
+                super::iterator_method::IteratorMethod::Intrinsic
+            ),
+    )
+}
+
+/// # Safety
+/// Called by compiled code, on the thread that runs the program.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn js_array_record_close_absent() -> i32 {
     i32::from(crate::object::array_record_close_is_absent())
@@ -552,6 +705,9 @@ pub(crate) unsafe fn js_array_record_iterator_at(value: f64, index: f64) -> f64 
 
 /// The omitted array record uses exactly the shared IteratorClose algorithm.
 /// Its absent-return shape proof avoids materializing an unobservable receiver.
+///
+/// # Safety
+/// The arguments must be live JavaScript values.
 #[inline(never)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn js_array_record_close(
@@ -579,6 +735,7 @@ pub(super) unsafe fn array_record_close(
     throwing: bool,
 ) -> f64 {
     if done
+        || super::iterator_method::array_iteration_unwritten()
         || (crate::object::iterator_prototypes_materialized()
             && crate::array::object_prototype_addr_if_resolved() != 0
             && crate::object::array_record_close_is_absent())

@@ -52,7 +52,7 @@ fn compile_swift_bridge(
     hasher.update(source_contents.as_bytes());
     hasher.update(sysroot.as_bytes());
     hasher.update(triple.as_bytes());
-    let digest = perry_hex::encode(hasher.finalize());
+    let digest = perry_codec::hex::encode(hasher.finalize());
     let bridge_dir = ctx.cache_dir.join("swift-bridges");
     fs::create_dir_all(&bridge_dir)?;
     let source = bridge_dir.join(format!("{source_stem}-{}.swift", &digest[..16]));
@@ -122,20 +122,24 @@ pub fn select_linker_command(
     target: Option<&str>,
     obj_paths: &[PathBuf],
     compiled_features: &[String],
-    is_ios: bool,
-    is_visionos: bool,
-    is_android: bool,
-    is_harmonyos: bool,
-    is_linux: bool,
-    is_windows: bool,
-    is_cross_windows: bool,
-    is_cross_ios: bool,
-    is_cross_visionos: bool,
-    is_cross_macos: bool,
-    is_watchos: bool,
-    is_tvos: bool,
-    is_cross_tvos: bool,
+    platform: LinkPlatform,
 ) -> Result<Command> {
+    let LinkPlatform {
+        is_ios,
+        is_visionos,
+        is_android,
+        is_harmonyos,
+        is_linux,
+        is_windows,
+        is_watchos,
+        is_tvos,
+        is_cross_windows,
+        is_cross_ios,
+        is_cross_visionos,
+        is_cross_macos,
+        is_cross_tvos,
+    } = platform;
+
     if is_cross_ios && needs_foundation_models_bridge(ctx) {
         return Err(anyhow!(
             "perry/ios requires Apple's Swift compiler and Foundation Models SDK; build this target on macOS with Xcode 26 or later"
@@ -869,7 +873,7 @@ pub fn select_linker_command(
         // PERRY_IOS_SYSROOT/PERRY_WINDOWS_SYSROOT builder pattern).
         // Only the cross-compile block below mutates `c`; building on Linux
         // hands back a bare `cc`.
-        let mut c = Command::new("cc");
+        let mut c = host_driver(ctx)?;
         #[cfg(not(target_os = "linux"))]
         {
             c.arg("-target").arg("x86_64-unknown-linux-gnu");
@@ -879,17 +883,16 @@ pub fn select_linker_command(
                 c.arg(format!("-L{}/usr/lib/x86_64-linux-gnu", sysroot));
                 c.arg(format!("-L{}/lib/x86_64-linux-gnu", sysroot));
                 let gcc_root = format!("{}/usr/lib/gcc/x86_64-linux-gnu", sysroot);
-                if let Ok(entries) = std::fs::read_dir(&gcc_root) {
-                    if let Some(version) = entries
+                if let Ok(entries) = std::fs::read_dir(&gcc_root)
+                    && let Some(version) = entries
                         .filter_map(|e| e.ok())
                         .map(|e| e.file_name().into_string().unwrap_or_default())
                         .filter(|n| n.chars().all(|c| c.is_ascii_digit()))
                         .max()
-                    {
-                        let gcc_dir = format!("{}/{}", gcc_root, version);
-                        c.arg(format!("-L{}", gcc_dir));
-                        c.arg(format!("-B{}", gcc_dir));
-                    }
+                {
+                    let gcc_dir = format!("{}/{}", gcc_root, version);
+                    c.arg(format!("-L{}", gcc_dir));
+                    c.arg(format!("-B{}", gcc_dir));
                 }
                 c.arg("-Wl,-dynamic-linker=/lib64/ld-linux-x86-64.so.2");
             }
@@ -909,60 +912,7 @@ pub fn select_linker_command(
         c.arg(defsym);
         c
     } else if is_windows {
-        // Windows target — two linker paths supported:
-        //   Lightweight: lld-link (from LLVM) + xwin'd sysroot (from `perry setup windows`)
-        //   MSVC:        link.exe + Visual Studio's VCTools + Windows SDK
-        //
-        // Precedence on native Windows:
-        //   1. PERRY_LLD_LINK env var (explicit override — always wins)
-        //   2. xwin'd sysroot present at %LOCALAPPDATA%\perry\windows-sdk → lld-link
-        //      (if user ran `perry setup windows`, they've opted into this path)
-        //   3. vswhere finds VCTools-enabled VS install → MSVC link.exe
-        //   4. Bail with two-option install hint
-        let linker = if let Ok(lld) = std::env::var("PERRY_LLD_LINK") {
-            PathBuf::from(lld)
-        } else if !is_cross_windows && find_perry_windows_sdk().is_some() {
-            // User ran `perry setup windows`. Use LLVM's lld-link.
-            match find_lld_link() {
-                Some(p) => p,
-                None => {
-                    return Err(anyhow!(
-                        "`perry setup windows` has populated a Windows SDK at {} but \
-                         LLVM's lld-link.exe is missing. Install LLVM via:\n\
-                         \x20  winget install LLVM.LLVM\n\
-                         then open a new terminal and retry.",
-                        find_perry_windows_sdk().unwrap().display()
-                    ));
-                }
-            }
-        } else if let Some(path) = find_msvc_link_exe(target) {
-            path
-        } else if is_cross_windows {
-            eprintln!(
-                "Warning: lld-link not found for cross-compilation. Install: rustup component add llvm-tools"
-            );
-            PathBuf::from("link.exe")
-        } else {
-            // Native Windows: neither MSVC (via vswhere) nor the xwin'd sysroot
-            // is present. Fail fast with both install paths — matches the
-            // `find_clang` context pattern in perry-codegen/src/linker.rs.
-            return Err(anyhow!(
-                "No Windows linker toolchain found. Perry needs either MSVC link.exe + \
-                 Windows SDK, or LLVM's lld-link + the xwin'd sysroot from `perry setup \
-                 windows`. Pick whichever is lighter for you:\n\
-                 \n\
-                 \x20  A) Lightweight (LLVM + xwin, ~1.5 GB, no Visual Studio needed):\n\
-                 \x20       winget install LLVM.LLVM\n\
-                 \x20       perry setup windows\n\
-                 \n\
-                 \x20  B) MSVC (Visual Studio Build Tools + C++ workload, ~8 GB):\n\
-                 \x20       Visual Studio Installer → Modify → \"Desktop development with C++\"\n\
-                 \x20       or: winget install Microsoft.VisualStudio.2022.BuildTools --override \
-                 \"--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended\"\n\
-                 \n\
-                 Then open a new terminal and retry. Run `perry doctor` to verify."
-            ));
-        };
+        let linker = windows_link::find_linker(target, is_cross_windows)?;
         let mut c = Command::new(linker);
         // /ENTRY:mainCRTStartup works for both subsystems: Perry emits
         // `int main()` and the MSVC CRT invokes it regardless of subsystem.
@@ -995,18 +945,7 @@ pub fn select_linker_command(
         // silently ignores /IGNORE codes it doesn't implement, so the flag
         // is safe on both linker paths.
         .arg("/IGNORE:4006");
-        // A developer shell's LIB points at the host architecture. Always
-        // replace it for cross-architecture Windows targets; otherwise an x64
-        // prompt silently feeds x64 import libraries to an ARM64 link.
-        if std::env::var("LIB").is_err() || !is_native_windows_target(target) {
-            if let Some(lib_paths) = find_msvc_lib_paths(target) {
-                c.env("LIB", lib_paths);
-            } else if is_cross_windows {
-                eprintln!(
-                    "Warning: No Windows SDK library paths found. Set PERRY_WINDOWS_SYSROOT to your xwin sysroot."
-                );
-            }
-        }
+        windows_link::set_library_paths(&mut c, target, is_cross_windows);
         c
     } else if is_cross_macos {
         // Cross-compile macOS from Linux using ld64.lld + Apple SDK sysroot
@@ -1058,8 +997,17 @@ pub fn select_linker_command(
             .arg("-dead_strip");
         c
     } else {
-        Command::new("cc")
+        host_driver(ctx)?
     };
 
     Ok(cmd)
+}
+
+/// What links a program for this system: `cc`, or the clang that has the
+/// library of the sanitizer that watches the native files.
+fn host_driver(ctx: &CompilationContext) -> Result<Command> {
+    match super::super::native_files::sanitizer(ctx) {
+        Some(sanitizer) => super::sanitizer::driver(sanitizer),
+        None => Ok(Command::new("cc")),
+    }
 }

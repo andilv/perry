@@ -6,7 +6,7 @@
 //! `dead(...)` lists defs no read sees; `excluded(Reason)` a local that is
 //! not split.
 
-use crate::r#gen::webs::{body_webs, for_child_stmts, own_exprs, BodyWebs, ModuleElig, Role, Site};
+use crate::r#gen::webs::{BodyWebs, ModuleElig, Role, Site, body_webs, for_child_stmts, own_exprs};
 use perry_hir::{Expr, Function, Module, Stmt};
 use std::collections::HashMap;
 
@@ -238,6 +238,39 @@ fn do_while_body_runs_before_the_test() {
         webs(&src, "f", &["x"]),
         "x: [=0 | u0] [=2 | u1 u2] dead(=1)",
     );
+}
+
+/// A loop behind a jump is dead as a whole: no path enters it, so its header
+/// has no live pred and its back edge carries nothing. (A header left alive
+/// was a cycle without an entry, in which a read never ended.)
+#[test]
+fn a_loop_behind_a_jump_is_dead() {
+    let f = |jump: &str, inner: &str| {
+        webs(
+            &format!(
+                "function f(n: number) {{ let r = 0; while (n < 9) {{ n = n + 1; r = n; {jump} {inner} }} return r; }}"
+            ),
+            "f",
+            &["n", "r"],
+        )
+    };
+    for jump in ["return n;", "break;", "throw n;", "continue;"] {
+        let want = f(jump, "");
+        for inner in [
+            "for (let j = 3; j > 0; j--) {}",
+            "for (let j = 0; ; j++) { if (j > 3) break; }",
+            "for (let j = 0; j < 3; j++) { if (j > 1) continue; for (let k = 0; k < 3; k++) {} }",
+            "for (;;) {}",
+            "let j = 0; while (j < 3) { j++; }",
+            "let j = 0; do { j++; } while (j < 3);",
+            "for (let j = 0; j < 3; j++) { try { j++; } catch { j--; } finally { j++; } }",
+            "try { for (let j = 0; j < 3; j++) {} } catch {}",
+            "for (const x of [1, 2]) {}",
+        ] {
+            let got = f(jump, inner);
+            assert_eq!(got, want, "{jump} {inner}");
+        }
+    }
 }
 
 /// FOR-ASSIGN: `var i` holds a row, then is reused as a counter assigned by
@@ -499,8 +532,18 @@ fn mapped_arguments_parameter_is_excluded() {
 
 #[test]
 fn with_name_is_excluded() {
-    let src = "function f(o) { var x = 1; with (o) { x = 2; } return x; }\nf({});";
+    let src = "function f(o) { var x = 1; with (o) { x = x + 2; } return x; }\nf({});";
     check(webs_js(src, "f", &["x"]), "x: excluded(With)");
+}
+
+/// The write a `with` body leaves to the variable is one of its defs.
+#[test]
+fn with_write_joins_the_def_before_it() {
+    let src = "function f(o) { var x = 1; with (o) { x = 2; } return x; }\nf({});";
+    check(
+        webs_js(src, "f", &["x"]),
+        "x: [=1 =? | u0] dead(=undefined)",
+    );
 }
 
 #[test]

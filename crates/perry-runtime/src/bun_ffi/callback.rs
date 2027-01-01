@@ -39,7 +39,7 @@ struct CallbackRecord {
     open: bool,
 }
 
-static CALLBACKS: Mutex<Vec<CallbackRecord>> = Mutex::new(Vec::new());
+static CALLBACK_RECORDS: Mutex<Vec<CallbackRecord>> = Mutex::new(Vec::new());
 static ACTIVE_THREADSAFE_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
 
 struct PendingCallback {
@@ -57,7 +57,7 @@ macro_rules! callback_symbol {
         concat!("_", $name)
     };
 }
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(all(unix, not(target_vendor = "apple")))]
 macro_rules! callback_symbol {
     ($name:literal) => {
         $name
@@ -316,7 +316,7 @@ extern "C" fn callback_close_thunk(
     _this: crate::closure::JsThis,
 ) -> f64 {
     let index = crate::closure::js_closure_get_capture_bits(closure, 0) as usize;
-    if let Some(record) = CALLBACKS.lock().unwrap().get_mut(index) {
+    if let Some(record) = CALLBACK_RECORDS.lock().unwrap().get_mut(index) {
         close_record(record);
     }
     super::undefined()
@@ -387,8 +387,11 @@ pub(crate) fn register_callback(
     owner_lib: Option<usize>,
 ) -> (usize, usize) {
     let index = {
-        let mut callbacks = CALLBACKS.lock().unwrap();
+        let mut callbacks = CALLBACK_RECORDS.lock().unwrap();
         if callbacks.len() >= MAX_CALLBACKS {
+            // The throw abandons this frame without dropping the guard, and
+            // the error's allocation may scan the table.
+            drop(callbacks);
             crate::fs::validate::throw_error_with_code(
                 &format!("bun:ffi JSCallback exhausted its {MAX_CALLBACKS}-slot process pool"),
                 "ERR_OUT_OF_RANGE",
@@ -494,7 +497,7 @@ pub(crate) unsafe fn node_register_callback_value(
 
 pub(crate) unsafe fn node_unregister_callback_value(pointer: f64) -> f64 {
     let pointer = call::value_to_pointer_arg(pointer);
-    let mut callbacks = CALLBACKS.lock().unwrap();
+    let mut callbacks = CALLBACK_RECORDS.lock().unwrap();
     for (index, record) in callbacks.iter_mut().enumerate() {
         if trampoline_ptr(index) == Some(pointer) {
             close_record(record);
@@ -505,7 +508,7 @@ pub(crate) unsafe fn node_unregister_callback_value(pointer: f64) -> f64 {
 }
 
 pub(crate) fn close_callbacks_for_library(lib: usize) {
-    for record in CALLBACKS.lock().unwrap().iter_mut() {
+    for record in CALLBACK_RECORDS.lock().unwrap().iter_mut() {
         if record.owner_lib == Some(lib) {
             close_record(record);
         }
@@ -549,7 +552,7 @@ unsafe fn invoke_record(
 ) -> u64 {
     let scope = crate::gc::RuntimeHandleScope::new();
     let callback = scope.root_nanbox_f64(f64::from_bits(record.callback_bits));
-    let mut argument_roots = Vec::with_capacity(record.argc as usize);
+    let mut argument_roots = crate::gc::RootedSlice::with_capacity(record.argc as usize);
     let mut integer_index = 0usize;
     let mut float_index = 0usize;
     for &ty in &record.args[..record.argc as usize] {
@@ -587,13 +590,13 @@ unsafe fn invoke_record(
 /// matches the module's fail-closed same-thread contract and, critically,
 /// never sends a Perry unwind through an arbitrary third-party C frame.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn perry_ffi_callback_dispatch(
+pub(crate) unsafe extern "C" fn perry_ffi_callback_dispatch(
     index: usize,
     integer_registers: *const usize,
     float_registers: *const u64,
 ) -> u64 {
     let record = {
-        let callbacks = CALLBACKS.lock().unwrap();
+        let callbacks = CALLBACK_RECORDS.lock().unwrap();
         let Some(record) = callbacks.get(index) else {
             return 0;
         };
@@ -653,7 +656,7 @@ pub(crate) fn drain_threadsafe_callbacks() -> i32 {
         let mut mine = Vec::new();
         let mut index = 0;
         while index < queue.len() {
-            let belongs_here = CALLBACKS
+            let belongs_here = CALLBACK_RECORDS
                 .lock()
                 .unwrap()
                 .get(queue[index].index)
@@ -668,7 +671,7 @@ pub(crate) fn drain_threadsafe_callbacks() -> i32 {
     };
     let count = pending.len() as i32;
     for pending in pending {
-        let record = CALLBACKS
+        let record = CALLBACK_RECORDS
             .lock()
             .unwrap()
             .get(pending.index)
@@ -695,7 +698,7 @@ pub extern "C" fn js_bun_ffi_has_active_threadsafe_callbacks() -> i32 {
 
 pub(crate) fn scan_callback_roots_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
     let owner = std::thread::current().id();
-    for record in CALLBACKS.lock().unwrap().iter_mut() {
+    for record in CALLBACK_RECORDS.lock().unwrap().iter_mut() {
         if record.open && record.owner == owner {
             visitor.visit_nanbox_u64_slot(&mut record.callback_bits);
         }

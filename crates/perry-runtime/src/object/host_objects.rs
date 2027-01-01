@@ -102,7 +102,6 @@ pub(crate) fn get_own_descriptor(receiver: f64, key: f64) -> Option<f64> {
         );
     }
     let value = value.get_nanbox_f64();
-    drop(scope);
     if result.status == 1 {
         crate::exception::throw_open(value);
     }
@@ -144,8 +143,8 @@ pub(crate) unsafe fn root_native_property_key<'scope>(
     key: f64,
 ) -> crate::gc::RuntimeHandle<'scope> {
     let key = scope.root_nanbox_f64(key);
-    let bits = key.get_nanbox_u64();
-    if bits & crate::value::TAG_MASK == crate::value::STRING_TAG {
+    let bits = crate::value::flat_string_bits(key.get_nanbox_u64());
+    if crate::value::is_heap_string_bits(bits) {
         let header = (bits & crate::value::POINTER_MASK) as *const crate::StringHeader;
         if !header.is_null() && crate::string::is_property_atom(header) {
             let len = (*header).byte_len as usize;
@@ -167,8 +166,8 @@ pub unsafe fn root_native_callback_value<'scope>(
     value: f64,
 ) -> crate::gc::RuntimeHandle<'scope> {
     let value = scope.root_nanbox_f64(value);
-    let bits = value.get_nanbox_u64();
-    if bits & crate::value::TAG_MASK != crate::value::STRING_TAG {
+    let bits = crate::value::flat_string_bits(value.get_nanbox_u64());
+    if !crate::value::is_heap_string_bits(bits) {
         return value;
     }
     let header = (bits & crate::value::POINTER_MASK) as *const crate::StringHeader;
@@ -217,7 +216,6 @@ pub(crate) fn own_keys_native(receiver: f64, mode: u32) -> f64 {
     let source = scope.root_nanbox_u64(result.bits);
     if result.status == 1 {
         let reason = source.get_nanbox_f64();
-        drop(scope);
         crate::exception::throw_open(reason);
     }
     let output = scope.root_nanbox_u64(crate::value::TAG_UNDEFINED);
@@ -277,7 +275,6 @@ pub(crate) fn own_keys_native(receiver: f64, mode: u32) -> f64 {
     };
     let output = output.get_nanbox_f64();
     if let Some(message) = failure {
-        drop(scope);
         super::throw_object_type_error(message);
     }
     output
@@ -416,7 +413,6 @@ pub extern "C" fn perry_host_object_define_data_v1(
     }
     let result_root = scope.root_nanbox_u64(result.bits);
     let bits = result_root.get_nanbox_f64().to_bits();
-    drop(scope);
     HostObjectResult {
         status: result.status,
         reserved: 0,
@@ -489,7 +485,6 @@ pub(crate) fn define_decoded(
         ));
     }
     let bits = value.get_nanbox_u64();
-    drop(scope);
     if result.status == 1 {
         crate::exception::throw_open(f64::from_bits(bits));
     }
@@ -631,7 +626,6 @@ pub(crate) fn get_key(target: f64, key: f64, receiver: f64) -> Option<f64> {
     assert!(result.status <= 1, "invalid native property result");
     let result_root = scope.root_nanbox_u64(result.bits);
     let value = result_root.get_nanbox_f64();
-    drop(scope);
     if result.status == 1 {
         crate::exception::throw_open(value);
     }

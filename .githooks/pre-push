@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Fast pre-push gate for every branch: rustfmt and Clippy on what the push
 # changes, so formatting and deny-level lints fail here instead of in CI.
-# Pushes to main or a v0.5.* tag also run scripts/pre-tag-check.sh.
-# A push that touches crates/ also runs scripts/check_thread_locals.py.
+# Pushes to main or a version tag also run scripts/release/pre_tag_check.sh.
+# A push that touches crates/ also runs scripts/check/check_thread_locals.py.
 #
 # Activate per clone:   git config core.hooksPath .githooks
 # Bypass one push:      git push --no-verify
@@ -21,7 +21,7 @@ release=0
 while read -r _ local_sha remote_ref remote_sha; do
     [[ -z "$local_sha" || "$local_sha" == "$zero" ]] && continue
     case "$remote_ref" in
-        refs/heads/main | refs/tags/v0.5.*) release=1 ;;
+        refs/heads/main | refs/tags/v[0-9]*) release=1 ;;
     esac
     # A new branch has no remote tip; diff it against where it left main.
     if [[ "$remote_sha" == "$zero" ]] || ! git cat-file -e "$remote_sha" 2>/dev/null; then
@@ -35,8 +35,8 @@ done
 failed=0
 
 if [[ $release -eq 1 ]]; then
-    echo "pre-push: main or release tag, running scripts/pre-tag-check.sh"
-    ./scripts/pre-tag-check.sh || failed=1
+    echo "pre-push: main or release tag, running scripts/release/pre_tag_check.sh"
+    ./scripts/release/pre_tag_check.sh || failed=1
 fi
 
 if [[ ${#files[@]} -eq 0 ]]; then
@@ -72,7 +72,10 @@ done
 # Reads the working tree, not the pushed blobs; a full scan takes a few seconds.
 if [[ ${#crates[@]} -gt 0 ]]; then
     echo "pre-push: thread-local policy"
-    python3 scripts/check_thread_locals.py || failed=1
+    # Clones may share this hook with a branch that still has the script in scripts/.
+    policy=scripts/check/check_thread_locals.py
+    [[ -f "$policy" ]] || policy=scripts/check_thread_locals.py
+    python3 "$policy" || failed=1
 fi
 
 if [[ "${PERRY_PRE_PUSH_CLIPPY:-1}" != "0" && ${#crates[@]} -gt 0 ]]; then

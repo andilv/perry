@@ -18,14 +18,14 @@
 //! and is the guard against exactly that.
 //!
 //! Split out of `barrier.rs` and `layout.rs` to stay under the repo's
-//! 2000-line-per-file cap (`scripts/check_file_size.sh`).
+//! 2000-line-per-file cap (`scripts/check/check_file_size.sh`).
 
 use super::barrier::{
     GC_BIRTH_EXTRA_FLAGS, INCREMENTAL_MARK_BARRIER_MINOR_ONLY, INCREMENTAL_MARK_BARRIER_VALID_PTRS,
 };
 use super::malloc::{ARENA_FREE_LIST, ARENA_FREE_LIST_NONEMPTY};
 use super::mark::ValidPointerSet;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 
 // --- gc::barrier ------------------------------------------------------------
 
@@ -77,19 +77,4 @@ pub(crate) fn arena_free_list_hot_addr() -> *mut u8 {
 /// Address of this thread's `ARENA_FREE_LIST_NONEMPTY`.
 pub(crate) fn arena_free_list_nonempty_hot_addr() -> *mut u8 {
     ARENA_FREE_LIST_NONEMPTY.with(|f| f as *const _ as *mut u8)
-}
-
-/// `ARENA_FREE_LIST` without a TLS resolution.
-#[inline(always)]
-pub(crate) fn hot_arena_free_list() -> &'static RefCell<Vec<(*mut u8, usize)>> {
-    // SAFETY: paired with `arena_free_list_hot_addr` above.
-    unsafe { &*(crate::tls_hot::hot().arena_free_list as *const RefCell<Vec<(*mut u8, usize)>>) }
-}
-
-/// `ARENA_FREE_LIST_NONEMPTY` without a TLS resolution — the "is there anything
-/// to reuse?" probe every `arena_alloc_gc` pays.
-#[inline(always)]
-pub(crate) fn hot_arena_free_list_nonempty() -> &'static Cell<bool> {
-    // SAFETY: paired with `arena_free_list_nonempty_hot_addr` above.
-    unsafe { &*(crate::tls_hot::hot().arena_free_list_nonempty as *const Cell<bool>) }
 }

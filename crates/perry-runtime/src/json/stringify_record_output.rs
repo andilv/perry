@@ -3,13 +3,13 @@
 //! Only the parent object is rooted; child pointers are rederived after allocation.
 
 use super::stringify_flat::{
-    bounded_keys_are_dense, emit_piece, key_piece, scalar_piece, slot, Piece,
+    Piece, bounded_keys_are_dense, emit_piece, key_piece, scalar_piece, slot,
 };
 use super::*;
 use crate::codegen_abi::LayoutWord;
 use crate::string::{
-    init_string_header, json_output_storage_alloc, string_storage_alloc,
-    JSON_MALLOC_OUTPUT_THRESHOLD,
+    JSON_MALLOC_OUTPUT_THRESHOLD, init_string_header, json_output_storage_alloc,
+    string_storage_alloc,
 };
 use std::cell::UnsafeCell;
 
@@ -27,7 +27,7 @@ struct KeyPrefixPlan {
     shape: LayoutWord,
     candidate: LayoutWord,
     /// Address token for the last receiver that passed the complete prototype
-    /// proof. Never dereferenced; movement turns it into a cache miss.
+    /// proof, valid in `receiver_epoch`. Never dereferenced.
     receiver: usize,
     receiver_epoch: u64,
     fields: u8,
@@ -53,8 +53,9 @@ const EMPTY_KEY_PREFIX_PLAN: KeyPrefixPlan = KeyPrefixPlan {
 
 #[derive(Clone, Copy)]
 struct RepeatedOutput {
-    /// Identity token only. Never dereferenced; a moving collection turns a
-    /// pre-allocation token into a miss on the next call.
+    /// Identity token only, never dereferenced. It and the addresses in
+    /// `field_bits` and `element_bits` name these cells in `epoch` alone: a
+    /// collection can give each address to another record, string or array.
     receiver: usize,
     candidate_receiver: usize,
     epoch: u64,
@@ -121,15 +122,14 @@ enum Field {
 /// record-output module also leaves tiny-object dispatch byte-identical.
 #[inline]
 unsafe fn record_value_piece(bits: u64) -> Option<Piece> {
-    if bits & crate::value::TAG_MASK == STRING_TAG {
+    if crate::value::is_heap_string_bits(bits) {
         let header = (bits & POINTER_MASK) as *const StringHeader;
         if !header.is_null()
             && (*header).flags & crate::string::STRING_FLAG_JSON_ESCAPE_FREE != 0
             && crate::string::header_proves_utf8(header)
         {
             let mut scratch = [0; crate::value::SHORT_STRING_MAX_LEN];
-            let (source, len) =
-                crate::string::str_bytes_from_jsvalue(f64::from_bits(bits), &mut scratch)?;
+            let (source, len) = crate::value::flat_str_bytes(f64::from_bits(bits), &mut scratch)?;
             if source.is_null() || len > u32::MAX - 2 {
                 return None;
             }
@@ -142,18 +142,18 @@ unsafe fn record_value_piece(bits: u64) -> Option<Piece> {
 }
 
 /// Reuse the complete `toJSON` miss for repeated serialization of the same
-/// receiver. The address is only an identity token: moving GC changes it, and
-/// address reuse cannot revive a verdict after an explicit-prototype or
-/// property-semantic change because both advance the shared semantic epoch.
-/// Object.prototype `toJSON` writes advance that epoch at the mutation site,
-/// keeping this hit check to one address and one integer comparison. The shape
-/// plan has already proved that no own key can expose `toJSON`.
+/// receiver. The address is only an identity token, of one epoch: a collection
+/// that can give it to another object advances the epoch, and so does an
+/// explicit-prototype or property-semantic change. Object.prototype `toJSON`
+/// writes advance it at the mutation site, keeping this hit check to one address
+/// and one integer comparison. The shape plan has already proved that no own key
+/// can expose `toJSON`.
 #[inline]
 unsafe fn receiver_to_json_absent(
     obj: *const crate::ObjectHeader,
     plan: *mut KeyPrefixPlan,
 ) -> bool {
-    let epoch = crate::object::prop_plan::prop_plan_semantic_epoch();
+    let epoch = crate::object::prop_plan::prop_plan_address_epoch();
     if (*plan).receiver == obj as usize && (*plan).receiver_epoch == epoch {
         return true;
     }
@@ -163,7 +163,8 @@ unsafe fn receiver_to_json_absent(
         return false;
     }
     (*plan).receiver = obj as usize;
-    (*plan).receiver_epoch = crate::object::prop_plan::prop_plan_semantic_epoch();
+    // The proof can allocate: `obj` is an address of the epoch before it.
+    (*plan).receiver_epoch = epoch;
     true
 }
 
@@ -219,7 +220,7 @@ unsafe fn emit_empty_object(obj: *const crate::ObjectHeader) -> Option<JSValue> 
     REPEATED_OUTPUT.with(|entry| {
         let cached = &mut *entry.get();
         cached.receiver = 0;
-        cached.epoch = crate::object::prop_plan::prop_plan_semantic_epoch();
+        cached.epoch = crate::object::prop_plan::prop_plan_address_epoch();
         cached.shape = LayoutWord(crate::object::shapes::object_shape_stamp(obj).0);
         cached.fields = 0;
         cached.bytes = 2;
@@ -345,7 +346,7 @@ unsafe fn emit_repeated_output(
             return None;
         }
         let fields = cached.fields as usize;
-        if cached.epoch != crate::object::prop_plan::prop_plan_semantic_epoch()
+        if cached.epoch != crate::object::prop_plan::prop_plan_address_epoch()
             || fields > MAX_FIELDS
             || cached.bytes == 0
             || (header.size as usize) < crate::gc::GC_HEADER_SIZE + OBJECT_BYTES + fields * 8
@@ -438,17 +439,17 @@ unsafe fn emit_cached_record_uncached(
         [const { std::mem::MaybeUninit::uninit() }; MAX_ELEMENTS];
     let mut used = 0;
     let (mut bytes, mut units) = (1u32 + (*prefix).bytes as u32, 1u32 + (*prefix).units as u32);
-    for i in 0..fields {
+    for (i, plan) in value_plan.iter_mut().enumerate().take(fields) {
         let bits = slot(obj.cast(), OBJECT_BYTES, i);
         let (vb, vu) = if let Some(value) = record_value_piece(bits) {
-            value_plan[i].write(Field::Scalar(value));
+            *plan = std::mem::MaybeUninit::new(Field::Scalar(value));
             value.lengths()
         } else {
             let (arr, len) = dense_array(bits)?;
             if used + len > MAX_ELEMENTS {
                 return None;
             }
-            value_plan[i].write(Field::Array { start: used, len });
+            *plan = std::mem::MaybeUninit::new(Field::Array { start: used, len });
             let (mut ab, mut au) = (2u32, 2u32);
             for j in 0..len {
                 let value =
@@ -487,7 +488,7 @@ unsafe fn emit_cached_record_uncached(
     );
     let value = input.with_const_ptr(|obj: *const crate::ObjectHeader| {
         let mut at = 0usize;
-        for i in 0..fields {
+        for (i, plan) in value_plan.iter().enumerate().take(fields) {
             let start = (*prefix).offsets[i] as usize;
             let end = (*prefix).offsets[i + 1] as usize;
             super::stringify_copy::copy_bytes(
@@ -497,7 +498,7 @@ unsafe fn emit_cached_record_uncached(
             );
             at += end - start;
             let bits = slot(obj.cast(), OBJECT_BYTES, i);
-            match value_plan[i].assume_init() {
+            match plan.assume_init() {
                 Field::Scalar(value) => at += emit_piece(value, bits, output.add(at)),
                 Field::Array { start, len } => {
                     let arr = (bits & POINTER_MASK) as *const crate::ArrayHeader;
@@ -546,17 +547,17 @@ unsafe fn emit_cached_record_memo(
         [const { std::mem::MaybeUninit::uninit() }; MAX_ELEMENTS];
     let mut used = 0;
     let (mut bytes, mut units) = (1u32 + (*prefix).bytes as u32, 1u32 + (*prefix).units as u32);
-    for i in 0..fields {
+    for (i, plan) in value_plan.iter_mut().enumerate().take(fields) {
         let bits = slot(obj.cast(), OBJECT_BYTES, i);
         let (vb, vu) = if let Some(value) = record_value_piece(bits) {
-            value_plan[i].write(Field::Scalar(value));
+            *plan = std::mem::MaybeUninit::new(Field::Scalar(value));
             value.lengths()
         } else {
             let (arr, len) = dense_array(bits)?;
             if used + len > MAX_ELEMENTS {
                 return None;
             }
-            value_plan[i].write(Field::Array { start: used, len });
+            *plan = std::mem::MaybeUninit::new(Field::Array { start: used, len });
             let (mut ab, mut au) = (2u32, 2u32);
             for j in 0..len {
                 let value =
@@ -597,7 +598,7 @@ unsafe fn emit_cached_record_memo(
     let value = input.with_const_ptr(|obj: *const crate::ObjectHeader| {
         let mut at = 0usize;
         let mut signature = (*prefix).shape.0 as u64 ^ fields as u64;
-        for i in 0..fields {
+        for (i, plan) in value_plan.iter().enumerate().take(fields) {
             let start = (*prefix).offsets[i] as usize;
             let end = (*prefix).offsets[i + 1] as usize;
             super::stringify_copy::copy_bytes(
@@ -610,7 +611,7 @@ unsafe fn emit_cached_record_memo(
             if repeated_candidate {
                 signature = repeated_signature_mix(signature, bits);
             }
-            match value_plan[i].assume_init() {
+            match plan.assume_init() {
                 Field::Scalar(value) => at += emit_piece(value, bits, output.add(at)),
                 Field::Array { start, len } => {
                     let arr = (bits & POINTER_MASK) as *const crate::ArrayHeader;
@@ -682,7 +683,7 @@ unsafe fn emit_cached_record_memo(
                     }
                 }
                 super::stringify_copy::copy_bytes(output, cached.data.as_mut_ptr(), bytes as usize);
-                cached.epoch = crate::object::prop_plan::prop_plan_semantic_epoch();
+                cached.epoch = crate::object::prop_plan::prop_plan_address_epoch();
                 cached.shape = LayoutWord(((*prefix).shape).0);
                 cached.fields = fields as u8;
                 cached.bytes = bytes as u16;
@@ -710,7 +711,7 @@ unsafe fn emit_record(obj: *const crate::ObjectHeader, fields: usize) -> Option<
     let keys = keys_view.arr();
     if let Some(prefix) = key_prefix_plan(obj, keys, fields) {
         let repeat_eligible = (*prefix).receiver == obj as usize
-            && (*prefix).receiver_epoch == crate::object::prop_plan::prop_plan_semantic_epoch();
+            && (*prefix).receiver_epoch == crate::object::prop_plan::prop_plan_address_epoch();
         if repeat_eligible {
             if (*prefix).memo_cooldown != 0 {
                 (*prefix).memo_cooldown -= 1;

@@ -1,8 +1,8 @@
 //! P2: typed signatures (`signatures`). Each test
 //! asserts the exact `Signature` the fact computes.
 use super::*;
-use crate::bindings::Rep::{Boxed, F64, I32};
 use crate::Signature;
+use crate::bindings::Rep::{Boxed, F64, I32};
 
 fn hir(src: &str) -> perry_hir::Module {
     let module = perry_parser::parse_typescript(src, "t.ts").expect("parses");
@@ -444,10 +444,9 @@ fn calls_of(m: &mut perry_hir::Module, name: &str, f: &mut dyn FnMut(&mut u32, &
             byte_end,
             ..
         } = e
+            && matches!(callee.as_ref(), Expr::FuncRef(x) if *x == id)
         {
-            if matches!(callee.as_ref(), Expr::FuncRef(x) if *x == id) {
-                f(byte_offset, byte_end);
-            }
+            f(byte_offset, byte_end);
         }
         perry_hir::walker::walk_expr_children_mut(e, &mut |c| walk(c, id, f));
     }
@@ -601,7 +600,9 @@ fn the_probe_names_each_typed_call_and_each_refusal() {
     // A fraction makes `piece` a double: the calls are typed still (F64
     // slot). A string argument is no Number: that call is refused, by
     // argument and reason.
-    let src = format!("{SIGNED_SET}\nfunction pick(i: number): number {{ return (i * 2) | 0; }}\nlet t = 0;\nfor (let i = 0; i < 9; i++) t += pick(i);\nconsole.log(t);\n");
+    let src = format!(
+        "{SIGNED_SET}\nfunction pick(i: number): number {{ return (i * 2) | 0; }}\nlet t = 0;\nfor (let i = 0; i < 9; i++) t += pick(i);\nconsole.log(t);\n"
+    );
     let lines = typed_call_lines(&src);
     assert!(
         lines.iter().any(|l| l.contains(" callee=pick typed=1")),

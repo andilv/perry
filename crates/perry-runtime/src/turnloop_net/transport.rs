@@ -38,22 +38,30 @@
 //! The id route (`super::dispatch`'s maps) stays as it is until each binding
 //! converts; [`owns`] is the transitional fork.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::net::SocketAddr;
 use std::path::Path;
 
-use super::write_queue::Eager;
+use super::write_queue::{Eager, due_failure, hold_failure};
 use super::*;
+#[cfg(any(unix, windows))]
+use crate::cluster_sched::indexed::{ListenerDescriptor, Registration};
 use crate::native_payload::{self as np, OwnerLink};
 
+pub(super) mod accept_retry;
 mod attempt;
+#[cfg(unix)]
+mod listen_descriptor;
 #[cfg(all(test, windows))]
 mod pipe_ref_tests;
 use attempt::{
     attempt_next_address, connect_addr, connect_failed, disarm_attempt_timer,
     dispatch_attempt_timer,
 };
+#[cfg(unix)]
+pub use listen_descriptor::listen_descriptor;
 
 /// Bits 63..62 set: a link token. The id route's op classes are 1..=10, the
 /// process, pool and posted-job spaces sit at 0x10..=0x3F in the top byte and
@@ -170,7 +178,7 @@ impl TransportCore {
         if let Some(entry) = &self.entry {
             bytes += entry.writes.capacity() * size_of::<PendingWrite>();
             if let Some(path) = &entry.path {
-                bytes += path.capacity();
+                bytes += path.as_os_str().len();
             }
         }
         if let Some(plan) = &self.plan {
@@ -198,9 +206,9 @@ pub(super) unsafe fn dispatch_plaintext(
         core.route
     };
     let mut event = if eof {
-        NetCompletion::eof(link.0 as i64)
+        NetCompletion::eof(link.as_raw() as i64)
     } else {
-        NetCompletion::data(link.0 as i64, bytes)
+        NetCompletion::data(link.as_raw() as i64, bytes)
     }
     .linked();
     if !sabotage("plaintext_flag") {
@@ -295,6 +303,10 @@ pub struct TransportPayload<E> {
     pub core: TransportCore,
     pub ext: E,
 }
+/// A transport: a descriptor, TLS state and the driver's records.
+impl<E: 'static> crate::native_payload::Payload for TransportPayload<E> {
+    const RELEASE: crate::native_payload::ReleaseKind = crate::native_payload::ReleaseKind::Foreign;
+}
 
 /// An accepted connection in flight to the sink (`NetCompletion::conn`).
 pub(super) struct AcceptSlot {
@@ -341,6 +353,8 @@ pub(super) fn outstanding() -> usize {
 
 pub(super) fn begin_teardown() {
     TEARDOWN.with(|t| t.set(true));
+    #[cfg(unix)]
+    accept_retry::release_descriptor();
 }
 
 /// Whether agent teardown began: no close-callbacks phase runs again.
@@ -448,7 +462,8 @@ unsafe fn bind<'a>(
     link: OwnerLink,
     syscall: &'static str,
 ) -> NetResult<(&'a mut TransportCore, Name)> {
-    if core.is_null() || link.0 == 0 || np::link_open_payload(link) != core.cast::<c_void>() {
+    if core.is_null() || link.as_raw() == 0 || np::link_open_payload(link) != core.cast::<c_void>()
+    {
         return Err(bad(syscall));
     }
     let c = &mut *core;
@@ -457,7 +472,7 @@ unsafe fn bind<'a>(
     }
     let name = Name::Link {
         route: c.route,
-        cell: link.0,
+        cell: link.as_raw(),
     };
     Ok((c, name))
 }
@@ -532,16 +547,14 @@ pub unsafe fn tcp_listen(
     link: OwnerLink,
     addr: SocketAddr,
     backlog: u32,
-    reuse_port: bool,
+    options: impl Into<BindOptions>,
     nodelay: bool,
 ) -> NetResult<SocketAddr> {
+    let options = options.into();
     let (c, _) = bind(core, link, "listen")?;
     idle_or(c, "listen")?;
     with_driver(|driver| {
-        let opts = listen_opts(backlog, reuse_port, nodelay);
-        let handle = driver
-            .tcp_listen(addr, &opts)
-            .map_err(|e| map_error(e, "listen"))?;
+        let handle = open_listener(driver, addr, backlog, options, nodelay)?;
         let local = driver.local_addr(handle).unwrap_or(addr);
         let mut entry = Entry::new(handle, c.route, true);
         entry.local = Some(local);
@@ -551,51 +564,110 @@ pub unsafe fn tcp_listen(
     .unwrap_or_else(|| Err(no_loop()))
 }
 
-/// Attach this worker's descriptor and arm acceptance before publishing the
-/// handle. RR receives connected sockets on the listener's private channel.
+/// The handle of what the primary sent, and the operation that receives its
+/// connections.
 #[cfg(unix)]
+fn attach_shared(
+    driver: &mut turnloop::Loop,
+    descriptor: ListenerDescriptor,
+    token: Token,
+    _: OwnerLink,
+    _: &mut Registration,
+    _nodelay: bool,
+) -> NetResult<(Handle, Option<OpId>)> {
+    let (detached, rr) = match descriptor {
+        ListenerDescriptor::ListeningSocket(fd) => {
+            (turnloop::Detached::from_listener_fd(fd), false)
+        }
+        ListenerDescriptor::AcceptedSocketChannel(fd) => (turnloop::Detached::from_fd(fd), true),
+    };
+    let handle = detached
+        .and_then(|detached| driver.attach(detached, token))
+        .map_err(|e| map_error(e, "listen"))?;
+    let accept = if rr {
+        driver.recv_handle(handle, token)
+    } else {
+        driver.accept_start(handle, token)
+    };
+    armed_or_closed(driver, handle, accept)
+}
+
+/// The handle of what the primary sent, and the operation that accepts on it.
+/// Without one the primary accepts, for [`cluster_connection`].
+#[cfg(windows)]
+fn attach_shared(
+    driver: &mut turnloop::Loop,
+    descriptor: ListenerDescriptor,
+    token: Token,
+    link: OwnerLink,
+    registration: &mut Registration,
+    nodelay: bool,
+) -> NetResult<(Handle, Option<OpId>)> {
+    let (socket, target) = match descriptor {
+        ListenerDescriptor::ListeningSocket(socket) => (socket, None),
+        ListenerDescriptor::AcceptedSocketChannel(socket, target) => (socket, Some(target)),
+    };
+    // An accepted socket inherits it, whichever process accepts.
+    let _ = socket2::SockRef::from(&socket).set_tcp_nodelay(nodelay);
+    let handle = turnloop::Detached::from_socket(socket)
+        .and_then(|detached| driver.attach(detached, token))
+        .map_err(|e| map_error(e, "listen"))?;
+    if let Some(target) = target {
+        registration.receive_for(target, link, handle);
+        return Ok((handle, None));
+    }
+    let accept = driver.accept_start(handle, token);
+    armed_or_closed(driver, handle, accept)
+}
+
+#[cfg(any(unix, windows))]
+fn armed_or_closed(
+    driver: &mut turnloop::Loop,
+    handle: Handle,
+    accept: turnloop::Result<OpId>,
+) -> NetResult<(Handle, Option<OpId>)> {
+    match accept {
+        Ok(op) => Ok((handle, Some(op))),
+        Err(error) => {
+            let _ = driver.close(handle, LINK_NULL);
+            Err(map_error(error, "accept"))
+        }
+    }
+}
+
+/// Attach this worker's descriptor and arm acceptance before publishing the
+/// handle. RR receives connected sockets on the listener's private channel, and
+/// on Windows through [`cluster_connection`].
+#[cfg(any(unix, windows))]
 pub(crate) unsafe fn cluster_listen(
     core: *mut TransportCore,
     link: OwnerLink,
     addr: SocketAddr,
     explicit_host: bool,
     backlog: u32,
-) -> NetResult<crate::cluster_sched::indexed::Registration> {
+    ipv6_only: bool,
+    nodelay: bool,
+) -> NetResult<Registration> {
     let (c, name) = bind(core, link, "listen")?;
     idle_or(c, "listen")?;
-    use crate::cluster_sched::indexed::ListenerDescriptor;
-    let (registration, descriptor, local) =
-        crate::cluster_sched::indexed::Registration::open(addr, explicit_host, backlog)
+    // A connection can follow the reply at once, and its thread posts to this loop.
+    #[cfg(windows)]
+    with_driver(|_| ()).ok_or_else(no_loop)?;
+    let (mut registration, descriptor, local) =
+        Registration::open(addr, explicit_host, backlog, ipv6_only)
             .map_err(|e| errors::from_os(e.raw_os_error().unwrap_or(libc::EIO), "listen"))?;
+    let rr = matches!(descriptor, ListenerDescriptor::AcceptedSocketChannel(..));
     let result = with_driver(|driver| {
-        let (detached, rr) = match descriptor {
-            ListenerDescriptor::ListeningSocket(fd) => {
-                (turnloop::Detached::from_listener_fd(fd), false)
-            }
-            ListenerDescriptor::AcceptedSocketChannel(fd) => {
-                (turnloop::Detached::from_fd(fd), true)
-            }
-        };
-        let detached = detached.map_err(|e| map_error(e, "listen"))?;
-        let handle = driver
-            .attach(detached, name.token(OP_ACCEPT))
-            .map_err(|e| map_error(e, "listen"))?;
-        let accept = if rr {
-            driver.recv_handle(handle, name.token(OP_ACCEPT))
-        } else {
-            driver.accept_start(handle, name.token(OP_ACCEPT))
-        };
-        let op = match accept {
-            Ok(op) => op,
-            Err(error) => {
-                let _ = driver.close(handle, LINK_NULL);
-                return Err(map_error(error, "accept"));
-            }
-        };
+        let token = name.token(OP_ACCEPT);
+        let (handle, op) =
+            attach_shared(driver, descriptor, token, link, &mut registration, nodelay)?;
         let mut entry = Entry::new(handle, c.route, true);
         entry.local = Some(local);
-        entry.accept_op = Some(op);
-        census::note_submit(OP_ACCEPT);
+        entry.accept_op = op;
+        entry.channel = rr;
+        if op.is_some() {
+            census::note_submit(OP_ACCEPT);
+        }
         install(driver, c, link, entry);
         Ok(())
     })
@@ -606,6 +678,24 @@ pub(crate) unsafe fn cluster_listen(
             registration.release();
             Err(error)
         }
+    }
+}
+
+/// The primary accepted `socket` for `listener`, the current handle of `link`.
+/// A connection for a listener that closed is closed.
+///
+/// # Safety
+/// `link`'s cell is alive.
+#[cfg(windows)]
+pub(crate) unsafe fn cluster_connection(link: OwnerLink, listener: Handle, socket: AdoptedSocket) {
+    let peer = socket2::SockRef::from(&socket).peer_addr();
+    let peer = peer.ok().and_then(|peer| peer.as_socket());
+    let conn = with_driver(|driver| {
+        let detached = turnloop::Detached::from_socket(socket).ok()?;
+        driver.attach(detached, LINK_NULL).ok()
+    });
+    if let Some(conn) = conn.flatten() {
+        accepted(link, Some(listener), conn, peer);
     }
 }
 
@@ -632,9 +722,9 @@ pub unsafe fn pipe_listen(
         };
         let handle = driver
             .pipe_listen(&PipeName(path.to_path_buf()), &opts)
-            .map_err(|e| map_error(e, "listen"))?;
+            .map_err(pipe_listen_error)?;
         let mut entry = Entry::new(handle, c.route, true);
-        entry.path = Some(path.to_path_buf());
+        entry.path = Some(path.into());
         install(driver, c, link, entry);
         Ok(())
     })
@@ -653,12 +743,20 @@ pub unsafe fn accept_start(core: *mut TransportCore, link: OwnerLink) -> NetResu
             .as_mut()
             .filter(|e| e.listener && !e.closing)
             .ok_or_else(|| not_found("accept"))?;
-        if entry.accept_op.is_some() {
+        if entry.accept_op.is_some() || cfg!(windows) && entry.channel {
             return Ok(());
         }
-        let op = driver
-            .accept_start(entry.handle, name.token(OP_ACCEPT))
-            .map_err(|e| map_error(e, "accept"))?;
+        #[cfg(unix)]
+        accept_retry::reserve_descriptor();
+        #[cfg(unix)]
+        let op = if entry.channel {
+            driver.recv_handle(entry.handle, name.token(OP_ACCEPT))
+        } else {
+            driver.accept_start(entry.handle, name.token(OP_ACCEPT))
+        };
+        #[cfg(not(unix))]
+        let op = driver.accept_start(entry.handle, name.token(OP_ACCEPT));
+        let op = op.map_err(|e| map_error(e, "accept"))?;
         entry.accept_op = Some(op);
         census::note_submit(OP_ACCEPT);
         Ok(())
@@ -852,9 +950,9 @@ pub unsafe fn pipe_connect(
     with_driver(|driver| {
         let handle = driver
             .pipe_connect(&PipeName(path.to_path_buf()), name.token(OP_CONNECT))
-            .map_err(|e| map_error(e, "connect"))?;
+            .map_err(|e| pipe_connect_error(e, path))?;
         let mut entry = Entry::new(handle, c.route, false);
-        entry.path = Some(path.to_path_buf());
+        entry.path = Some(path.into());
         entry.connecting = true;
         install(driver, c, link, entry);
         Ok(())
@@ -1041,12 +1139,32 @@ pub unsafe fn read_stop(core: *mut TransportCore, link: OwnerLink) -> NetResult<
 ///
 /// # Safety
 /// See [`bind`].
-pub unsafe fn write(
+pub unsafe fn write<'a>(
     core: *mut TransportCore,
     link: OwnerLink,
-    bytes: Vec<u8>,
+    bytes: impl Into<Cow<'a, [u8]>>,
     user: u64,
 ) -> NetResult<usize> {
+    // SAFETY: the caller's.
+    unsafe { write_two(core, link, &[], bytes, user) }
+}
+
+/// [`write`] of `head` and `bytes` behind it as one write. Borrowed bytes are
+/// copied only when the kernel does not take them at once.
+///
+/// # Safety
+/// See [`bind`].
+pub unsafe fn write_two<'a>(
+    core: *mut TransportCore,
+    link: OwnerLink,
+    head: &'a [u8],
+    bytes: impl Into<Cow<'a, [u8]>>,
+    user: u64,
+) -> NetResult<usize> {
+    let bytes = write_queue::Bytes {
+        head,
+        body: bytes.into(),
+    };
     let (c, name) = bind(core, link, "write")?;
     with_driver(|driver| unsafe {
         let queued = accept_write(driver, c, name, link, bytes, user);
@@ -1084,20 +1202,20 @@ pub unsafe fn shutdown(core: *mut TransportCore, link: OwnerLink, user: u64) -> 
 pub unsafe fn close(core: *mut TransportCore, link: OwnerLink) -> NetResult<bool> {
     let (c, name) = bind(core, link, "close")?;
     with_driver(|driver| {
-        if let Some(timer) = c.deadline.take() {
-            if driver.close(timer, name.token(OP_TIMER)).is_err() {
-                release(link);
-            }
+        if let Some(timer) = c.deadline.take()
+            && driver.close(timer, name.token(OP_TIMER)).is_err()
+        {
+            release(link);
         }
         let plan = c.plan.take();
         if let Some(op) = plan.as_ref().and_then(|plan| plan.op) {
             // Its terminal (`Cancelled`) result carries the resolve's ref.
             driver.cancel(op);
         }
-        if let Some(timer) = plan.as_ref().and_then(|plan| plan.timer) {
-            if driver.close(timer, name.token(OP_ATTEMPT)).is_err() {
-                release(link);
-            }
+        if let Some(timer) = plan.as_ref().and_then(|plan| plan.timer)
+            && driver.close(timer, name.token(OP_ATTEMPT)).is_err()
+        {
+            release(link);
         }
         c.backlog = Backlog::default();
         let Some(mut entry) = c.entry.take() else {
@@ -1149,6 +1267,40 @@ pub unsafe fn close(core: *mut TransportCore, link: OwnerLink) -> NetResult<bool
         }
     })
     .unwrap_or_else(|| Err(no_loop()))
+}
+
+/// A zero linger: the close discards unsent bytes and sends RST.
+///
+/// # Safety
+/// See [`bind`].
+pub unsafe fn reset_on_close(core: *mut TransportCore, link: OwnerLink) -> NetResult<()> {
+    let (c, _) = bind(core, link, "reset")?;
+    with_driver(|driver| match c.entry.as_ref() {
+        Some(entry) if !entry.closing => driver
+            .set_option(
+                entry.handle,
+                turnloop::SocketOption::Linger(Some(std::time::Duration::ZERO)),
+            )
+            .map_err(|e| map_error(e, "reset")),
+        _ => Err(not_found("reset")),
+    })
+    .unwrap_or_else(|| Err(no_loop()))
+}
+
+/// Before a close whose last bytes the peer has to get: drop what it sent, on
+/// the system where unread bytes turn the close into a reset that loses them.
+///
+/// # Safety
+/// See [`bind`].
+pub unsafe fn discard_unread(core: *mut TransportCore, link: OwnerLink) {
+    #[cfg(windows)]
+    if let Ok((c, _)) = bind(core, link, "")
+        && let Some(entry) = c.entry.as_ref().filter(|e| !e.connecting && !e.closing)
+    {
+        with_driver(|driver| super::write_queue::discard_unread(driver, entry.handle));
+    }
+    #[cfg(not(windows))]
+    let _ = (core, link);
 }
 
 /// Node's `ref()`/`unref()`: remembered on the core, so a handle installed
@@ -1219,6 +1371,22 @@ pub unsafe fn queued_bytes(core: *mut TransportCore, link: OwnerLink) -> usize {
     bind(core, link, "").map_or(0, |(c, _)| total_queued(c))
 }
 
+/// Whether the kernel holds data, an end or a failure of this connection that
+/// the loop has not read. `false` while it connects, and on Windows, where the
+/// read the loop has posted takes them before they can be seen.
+///
+/// # Safety
+/// See [`bind`].
+pub unsafe fn has_pending_read(core: *mut TransportCore, link: OwnerLink) -> bool {
+    let Ok((c, _)) = bind(core, link, "") else {
+        return false;
+    };
+    let Some(entry) = c.entry.as_ref().filter(|e| !e.connecting && !e.closing) else {
+        return false;
+    };
+    with_driver(|driver| super::write_queue::unread(driver, entry.handle)).unwrap_or(false)
+}
+
 /// The local endpoint (`server.address()`, `socket.localAddress`).
 ///
 /// # Safety
@@ -1285,11 +1453,11 @@ pub unsafe fn deadline_park(core: *mut TransportCore, link: OwnerLink) -> NetRes
         return Ok(());
     };
     with_driver(|driver| {
-        if let Some(at) = driver.now().checked_add(PARK_AHEAD) {
-            if driver.timer_reset(timer, at) {
-                census::note_timer_park();
-                return Ok(());
-            }
+        if let Some(at) = driver.now().checked_add(PARK_AHEAD)
+            && driver.timer_reset(timer, at)
+        {
+            census::note_timer_park();
+            return Ok(());
         }
         c.deadline = None;
         census::note_submit(OP_TIMER);
@@ -1337,7 +1505,7 @@ unsafe fn accept_write(
     c: &mut TransportCore,
     name: Name,
     link: OwnerLink,
-    bytes: Vec<u8>,
+    bytes: write_queue::Bytes<'_>,
     user: u64,
 ) -> NetResult<usize> {
     let retrying = c.plan.as_ref().is_some_and(|p| p.retrying);
@@ -1369,7 +1537,7 @@ unsafe fn accept_write(
                 if c.backlog.shutdown.is_some() {
                     return Err(bad("write"));
                 }
-                c.backlog.push(bytes, user);
+                c.backlog.push(bytes.into_rest(0), user);
             }
         }
         // Resolving, or between two attempts of a plan.
@@ -1377,7 +1545,7 @@ unsafe fn accept_write(
             if c.backlog.shutdown.is_some() {
                 return Err(bad("write"));
             }
-            c.backlog.push(bytes, user);
+            c.backlog.push(bytes.into_rest(0), user);
         }
         _ => return Err(not_found("write")),
     }
@@ -1433,6 +1601,10 @@ unsafe fn flush(
         }
         let bytes = std::mem::take(&mut backlog.bytes);
         let mut writes = std::mem::take(&mut backlog.writes);
+        let bytes = write_queue::Bytes {
+            head: &[],
+            body: bytes.into(),
+        };
         let submitted = write_queue::submit_bytes_eager(driver, name, entry, bytes).and_then(
             |eager| match eager {
                 Eager::Whole => Ok((usize::MAX, unsafe {
@@ -1472,19 +1644,19 @@ unsafe fn flush(
     {
         return None;
     }
-    if failure.is_none() {
-        if let Some(user) = backlog.shutdown.take() {
-            match write_queue::submit_shutdown(driver, name, entry, user) {
-                // A Windows pipe drain is a job, not a handle operation: it
-                // holds its own ref until its terminal result.
-                Ok(true) => hold(link),
-                Ok(false) => {}
-                Err(e) => {
-                    failure = Some(Failure {
-                        error: map_error(e, "shutdown"),
-                        users: vec![user],
-                    })
-                }
+    if failure.is_none()
+        && let Some(user) = backlog.shutdown.take()
+    {
+        match write_queue::submit_shutdown(driver, name, entry, user) {
+            // A Windows pipe drain is a job, not a handle operation: it
+            // holds its own ref until its terminal result.
+            Ok(true) => hold(link),
+            Ok(false) => {}
+            Err(e) => {
+                failure = Some(Failure {
+                    error: map_error(e, "shutdown"),
+                    users: vec![user],
+                })
             }
         }
     }
@@ -1500,7 +1672,7 @@ unsafe fn flush_after(link: OwnerLink, force: bool) {
     let route = c.route;
     let name = Name::Link {
         route,
-        cell: link.0,
+        cell: link.as_raw(),
     };
     let failure = with_driver(|driver| flush(driver, c, name, link, force)).flatten();
     if let Some(failure) = failure {
@@ -1528,7 +1700,7 @@ unsafe fn post_whole(
     hold(link);
     entry.posted = true;
     let tick = crate::closure::js_closure_alloc(crate::fn_info!(posted_tick, 0), 1);
-    crate::closure::js_closure_set_capture_f64(tick, 0, link.0 as f64);
+    crate::closure::js_closure_set_capture_f64(tick, 0, link.as_raw() as f64);
     crate::builtins::js_queue_next_tick(tick as i64);
     Ok(true)
 }
@@ -1537,7 +1709,7 @@ extern "C" fn posted_tick(
     c: *const crate::closure::ClosureHeader,
     _this: crate::closure::JsThis,
 ) -> f64 {
-    let link = OwnerLink(crate::closure::js_closure_get_capture_f64(c, 0) as usize);
+    let link = OwnerLink::of_token(crate::closure::js_closure_get_capture_f64(c, 0) as usize);
     unsafe { complete_posted(link) };
     f64::from_bits(crate::value::TAG_UNDEFINED)
 }
@@ -1547,12 +1719,19 @@ extern "C" fn posted_tick(
 unsafe fn complete_posted(link: OwnerLink) {
     if let Some(c) = core_of(link) {
         let route = c.route;
-        let mut retired = Vec::new();
         if let Some(entry) = c.entry.as_mut() {
             entry.posted = false;
-            retire_posted(entry, &mut retired);
+            // Detach the entire posted prefix before a callback can queue another write.
+            if let Some(first) = pop_posted(entry) {
+                if entry.writes.front().is_some_and(|w| w.posted) {
+                    let mut retired = vec![first];
+                    retire_posted(entry, &mut retired);
+                    emit_wrote(route, link, &retired);
+                } else {
+                    emit_wrote(route, link, &[first]);
+                }
+            }
         }
-        emit_wrote(route, link, &retired);
         if let Some(c) = core_of(link) {
             with_driver(|driver| settle_ref(driver, c));
         }
@@ -1564,12 +1743,19 @@ unsafe fn complete_posted(link: OwnerLink) {
 /// sync, posted)`.
 type Retired = (u64, usize, usize, bool, bool);
 
+fn pop_posted(entry: &mut Entry) -> Option<Retired> {
+    if !entry.writes.front()?.posted {
+        return None;
+    }
+    let w = entry.writes.pop_front()?;
+    Some((w.user, w.len, 0, w.sync, true))
+}
+
 /// Pop the posted writes now in front: the kernel took them whole, and they
 /// complete before anything written after them.
 fn retire_posted(entry: &mut Entry, retired: &mut Vec<Retired>) {
-    while entry.writes.front().is_some_and(|w| w.posted) {
-        let w = entry.writes.pop_front().expect("observed front");
-        retired.push((w.user, w.len, 0, w.sync, true));
+    while let Some(write) = pop_posted(entry) {
+        retired.push(write);
     }
 }
 
@@ -1598,7 +1784,7 @@ fn retire(c: &mut TransportCore, op_class: u64) -> Vec<Retired> {
 /// Report retired writes that completed: one `Wrote` each, with the socket's
 /// queued bytes as they stand now.
 unsafe fn emit_wrote(route: u8, link: OwnerLink, retired: &[Retired]) {
-    let id = link.0 as i64;
+    let id = link.as_raw() as i64;
     let queued = core_of(link).map_or(0, |c| total_queued(c));
     for &(user, len, _, sync, _) in retired {
         let mut wrote = NetCompletion::wrote(id, user, len, queued).linked();
@@ -1617,7 +1803,7 @@ fn report_error(
     error: NodeError,
     terminal: bool,
 ) {
-    let id = link.0 as i64;
+    let id = link.as_raw() as i64;
     let mut reported = false;
     for &user in users.iter().filter(|&&user| user != 0) {
         sink::emit(
@@ -1651,7 +1837,7 @@ pub(super) fn dispatch(completion: Completion) {
         DISCARDED.with(|n| n.set(n.get() + 1));
         return;
     }
-    let link = OwnerLink(cell);
+    let link = OwnerLink::of_token(cell);
     // SAFETY: a ref held for this completion's resource keeps the cell alive
     // (rule 2); a finalized cell answers None and is never touched again.
     if unsafe { np::link_event_owner(link) }.is_none() {
@@ -1705,10 +1891,11 @@ unsafe fn dispatch_timer(link: OwnerLink, handle: Option<Handle>, result: OpResu
                 return;
             };
             c.deadline = None;
+            let listener = c.entry.as_ref().is_some_and(|entry| entry.listener);
             let route = c.route;
             let name = Name::Link {
                 route,
-                cell: link.0,
+                cell: link.as_raw(),
             };
             // A fired one-shot keeps its handle until closed; the `Closed`
             // releases the deadline's ref.
@@ -1716,7 +1903,11 @@ unsafe fn dispatch_timer(link: OwnerLink, handle: Option<Handle>, result: OpResu
             if closed != Some(true) {
                 release(link);
             }
-            sink::emit(route, NetCompletion::timer(link.0 as i64).linked());
+            if listener {
+                accept_retry::resume(c, link);
+                return;
+            }
+            sink::emit(route, NetCompletion::timer(link.as_raw() as i64).linked());
         }
         OpResult::Closed => release(link),
         _ => {}
@@ -1746,7 +1937,7 @@ unsafe fn dispatch_resolve(link: OwnerLink, op_id: Option<OpId>, terminal: bool,
                 let plan_id = plan.incarnation;
                 sink::emit(
                     route,
-                    NetCompletion::lookup(link.0 as i64, &text.join("\n")).linked(),
+                    NetCompletion::lookup(link.as_raw() as i64, &text.join("\n")).linked(),
                 );
                 // A 'lookup' listener may destroy or reconnect the socket; a new
                 // connect either resolves again or already owns a handle.
@@ -1771,7 +1962,7 @@ unsafe fn dispatch_resolve(link: OwnerLink, op_id: Option<OpId>, terminal: bool,
                 mapped.code = "ENOTFOUND";
                 sink::emit(
                     route,
-                    NetCompletion::error(link.0 as i64, 0, 0, mapped, true).linked(),
+                    NetCompletion::error(link.as_raw() as i64, 0, 0, mapped, true).linked(),
                 );
             }
         }
@@ -1796,7 +1987,7 @@ unsafe fn finish_resolve(link: OwnerLink, terminal: bool) {
 #[cfg(test)]
 pub(crate) fn read_result_for_test(link: OwnerLink, route: u8, handle: Handle) -> Completion {
     Completion {
-        token: link_token(route, OP_READ, link.0),
+        token: link_token(route, OP_READ, link.as_raw()),
         op: None,
         handle: Some(handle),
         terminal: false,
@@ -1810,7 +2001,7 @@ pub(crate) fn read_result_for_test(link: OwnerLink, route: u8, handle: Handle) -
 /// `cell` is a live transport payload cell on this thread.
 #[cfg(any(test, feature = "native-payload-test-census"))]
 pub unsafe fn pending_resolve_for_test(cell: usize) -> Option<OpId> {
-    core_of(OwnerLink(cell)).and_then(|core| core.plan.as_ref().and_then(|plan| plan.op))
+    core_of(OwnerLink::of_token(cell)).and_then(|core| core.plan.as_ref().and_then(|plan| plan.op))
 }
 
 /// Replay a resolve completion in acceptance tests. Nonterminal: the real
@@ -1821,7 +2012,7 @@ pub unsafe fn pending_resolve_for_test(cell: usize) -> Option<OpId> {
 #[cfg(any(test, feature = "native-payload-test-census"))]
 pub unsafe fn replay_resolve_for_test(cell: usize, op: OpId, addresses: Vec<SocketAddr>) {
     dispatch_resolve(
-        OwnerLink(cell),
+        OwnerLink::of_token(cell),
         Some(op),
         false,
         OpResult::Resolved(addresses),
@@ -1852,7 +2043,7 @@ unsafe fn dispatch_stream(
     terminal: bool,
     result: OpResult,
 ) {
-    let id = link.0 as i64;
+    let id = link.as_raw() as i64;
     match result {
         OpResult::Closed => {
             let mut route = route;
@@ -1878,14 +2069,14 @@ unsafe fn dispatch_stream(
             if retry {
                 // A failed attempt's handle, not the socket the caller sees.
                 attempt_next_address(link);
-            } else if !handle
-                .is_some_and(|h| closing::mark_closed(closing::Owner::Cell(link.0), h, stale))
-            {
+            } else if !handle.is_some_and(|h| {
+                closing::mark_closed(closing::Owner::Cell(link.as_raw()), h, stale)
+            }) {
                 // A `Closed` no close queued still belongs to the phase.
                 hold(link);
-                closing::queue_closed(closing::Owner::Cell(link.0), route, handle, stale);
+                closing::queue_closed(closing::Owner::Cell(link.as_raw()), route, handle, stale);
             }
-            for _ in 0..defer_eof::purge(defer_eof::Key::Link(link.0), handle) {
+            for _ in 0..defer_eof::purge(defer_eof::Key::Link(link.as_raw()), handle) {
                 release(link);
             }
             // The handle's ref, taken at install. Last: the sink ran with the
@@ -1900,22 +2091,9 @@ unsafe fn dispatch_stream(
                 close_null(conn);
                 return;
             };
-            let route = c.route;
             let entry = c.entry.as_mut().expect("current listener has its handle");
-            let name = Name::Link {
-                route,
-                cell: link.0,
-            };
-            let rearm =
-                with_driver(|driver| driver.recv_handle(entry.handle, name.token(OP_ACCEPT)));
-            match rearm {
-                Some(Ok(op)) => entry.accept_op = Some(op),
-                Some(Err(error)) => {
-                    entry.accept_op = None;
-                    report_error(route, link, &[], 0, map_error(error, "accept"), true);
-                }
-                None => {}
-            }
+            entry.accept_op = None;
+            accept_retry::resume(c, link);
             let peer = with_driver(|driver| {
                 let turnloop::RawTransport::Fd(fd) = driver.raw_transport(conn).ok()? else {
                     return None;
@@ -1958,25 +2136,28 @@ unsafe fn dispatch_stream(
             {
                 let name = Name::Link {
                     route,
-                    cell: link.0,
+                    cell: link.as_raw(),
                 };
-                if let Some(entry) = c.entry.as_mut() {
-                    if entry.pipe_eof_timer.is_some() {
-                        let created =
-                            with_driver(|driver| windows_pipe::arm_eof(driver, name, entry));
-                        if matches!(created, Some(Ok(true))) {
-                            hold(link);
-                        }
+                if let Some(entry) = c.entry.as_mut()
+                    && entry.pipe_eof_timer.is_some()
+                {
+                    let created = with_driver(|driver| windows_pipe::arm_eof(driver, name, entry));
+                    if matches!(created, Some(Ok(true))) {
+                        hold(link);
                     }
                 }
             }
             let bytes = lease.as_ref().map(|l| l.as_slice()).unwrap_or(&[]);
             debug_assert!(bytes.len() == n || lease.is_none());
             if n != 0 {
-                defer_eof::note_data(defer_eof::Key::Link(link.0));
+                defer_eof::note_data(defer_eof::Key::Link(link.as_raw()));
             }
+            let failed = c.entry.as_ref().is_some_and(|e| e.failed.is_some());
             sink::emit(route, NetCompletion::data(id, bytes).linked());
             drop(lease);
+            if failed {
+                report_failed_write(link, handle);
+            }
         }
         OpResult::Eof => {
             let Some(c) = current(link, handle) else {
@@ -1988,7 +2169,7 @@ unsafe fn dispatch_stream(
                 {
                     let name = Name::Link {
                         route,
-                        cell: link.0,
+                        cell: link.as_raw(),
                     };
                     let _ = with_driver(|driver| windows_pipe::cancel_eof(driver, name, entry));
                 }
@@ -1998,7 +2179,10 @@ unsafe fn dispatch_stream(
                     let _ = with_driver(|driver| driver.cancel(restarted));
                 }
             }
-            if defer_eof::park(defer_eof::Key::Link(link.0), route, handle) {
+            if report_failed_write(link, handle) {
+                return;
+            }
+            if defer_eof::park(defer_eof::Key::Link(link.as_raw()), route, handle) {
                 // Pins the cell until the parked EOF is delivered or dropped.
                 hold(link);
             } else {
@@ -2034,6 +2218,9 @@ unsafe fn dispatch_stream(
             let user = shut.first().map_or(0, |r| r.0);
             sink::emit(route, NetCompletion::shutdown(id, user).linked());
         }
+        OpResult::Err(err) if op == OP_ACCEPT => {
+            accept_retry::accept_failed(link, handle, map_error(err, "accept"), terminal);
+        }
         OpResult::Err(err) => {
             let Some(c) = current(link, handle) else {
                 return;
@@ -2053,15 +2240,33 @@ unsafe fn dispatch_stream(
             let Some(c) = current(link, handle) else {
                 return;
             };
-            let queued = total_queued(c);
             if terminal {
                 clear_op(c, op, op_id);
             }
+            if op == OP_READ && report_failed_write(link, handle) {
+                return;
+            }
+            let Some(c) = current(link, handle) else {
+                return;
+            };
+            let queued = total_queued(c);
             let mapped = map_error(err, syscall_for(op));
             if op == OP_CONNECT && connect_failed(c, link, mapped) {
                 return;
             }
-            report_error(route, link, &users, queued, mapped, terminal);
+            let entry = c
+                .entry
+                .as_mut()
+                .filter(|_| op == OP_WRITE || op == OP_SHUTDOWN);
+            let users = match entry {
+                Some(entry) => {
+                    with_driver(|driver| hold_failure(driver, entry, op, users, mapped)).flatten()
+                }
+                None => Some(users),
+            };
+            if let Some(users) = users {
+                report_error(route, link, &users, queued, mapped, terminal);
+            }
         }
         OpResult::Cancelled | OpResult::Stopped => {
             if let Some(c) = current(link, handle) {
@@ -2069,10 +2274,27 @@ unsafe fn dispatch_stream(
                 if op == OP_WRITE || op == OP_SHUTDOWN {
                     retire(c, op);
                 }
+                if op == OP_READ {
+                    report_failed_write(link, handle);
+                }
             }
         }
         _ => {}
     }
+}
+
+/// Report the failed write the socket holds back, when nothing is left to read.
+unsafe fn report_failed_write(link: OwnerLink, handle: Option<Handle>) -> bool {
+    let Some(c) = current(link, handle) else {
+        return false;
+    };
+    let due = |entry| with_driver(|driver| due_failure(driver, entry)).flatten();
+    let Some(failed) = c.entry.as_mut().and_then(due) else {
+        return false;
+    };
+    let (route, queued) = (c.route, total_queued(c));
+    report_error(route, link, &failed.users, queued, failed.error, true);
+    true
 }
 
 /// Deliver an EOF `defer_eof` parked, if the incarnation that read it is
@@ -2081,11 +2303,12 @@ unsafe fn dispatch_stream(
 /// # Safety
 /// The parked EOF's ref pins `link`'s cell.
 pub(super) unsafe fn deliver_parked_eof(link: OwnerLink, handle: Option<Handle>) {
-    if !TEARDOWN.with(Cell::get) && np::link_event_owner(link).is_some() {
-        if let Some(c) = current(link, handle) {
-            let route = c.route;
-            sink::emit(route, NetCompletion::eof(link.0 as i64).linked());
-        }
+    if !TEARDOWN.with(Cell::get)
+        && np::link_event_owner(link).is_some()
+        && let Some(c) = current(link, handle)
+    {
+        let route = c.route;
+        sink::emit(route, NetCompletion::eof(link.as_raw() as i64).linked());
     }
     release(link);
 }
@@ -2116,7 +2339,7 @@ pub(super) fn retires_with(earlier: &Completion, closed: &Completion) -> bool {
     ) {
         return true;
     }
-    let link = OwnerLink(link_parts(earlier.token).2);
+    let link = OwnerLink::of_token(link_parts(earlier.token).2);
     earlier.handle.is_some()
         && earlier.handle == closed.handle
         // SAFETY: the queued close's ref pins the cell.
@@ -2139,7 +2362,7 @@ pub(super) unsafe fn deliver_closed(
     stale: bool,
 ) {
     if !TEARDOWN.with(Cell::get) && np::link_event_owner(link).is_some() {
-        let mut event = NetCompletion::closed(link.0 as i64).linked();
+        let mut event = NetCompletion::closed(link.as_raw() as i64).linked();
         let parts = handle.map(handle_parts);
         if let Some(parts) = parts.as_ref() {
             event.flags |= sink::NET_FLAG_HANDLE_PARTS;
@@ -2161,7 +2384,7 @@ pub(super) unsafe fn deliver_closed(
 /// # Safety
 /// As [`deliver_parked_eof`].
 pub(super) unsafe fn release_parked_eof(cell: usize) {
-    release(OwnerLink(cell));
+    release(OwnerLink::of_token(cell));
 }
 
 unsafe fn accepted(
@@ -2180,8 +2403,11 @@ unsafe fn accepted(
         conn: Some(conn),
         peer,
     };
-    let completion =
-        NetCompletion::accept(link.0 as i64, &mut slot as *mut AcceptSlot as i64, peer);
+    let completion = NetCompletion::accept(
+        link.as_raw() as i64,
+        &mut slot as *mut AcceptSlot as i64,
+        peer,
+    );
     sink::emit(route, completion.linked());
     if let Some(conn) = slot.conn.take() {
         // The sink refused (or could not allocate) the connection.
@@ -2206,9 +2432,9 @@ unsafe fn dispatch_pipe_eof(link: OwnerLink, handle: Option<Handle>, result: OpR
             let route = c.route;
             let name = Name::Link {
                 route,
-                cell: link.0,
+                cell: link.as_raw(),
             };
-            sink::emit(route, NetCompletion::eof(link.0 as i64).linked());
+            sink::emit(route, NetCompletion::eof(link.as_raw() as i64).linked());
             close_stream(link, name);
         }
         // The EOF timer handle's own `Closed`: its ref.
@@ -2234,7 +2460,7 @@ unsafe fn dispatch_pipe_drain(
     if let Some(route) = live {
         let name = Name::Link {
             route,
-            cell: link.0,
+            cell: link.as_raw(),
         };
         match result {
             OpResult::Blocking(_) => {
@@ -2245,7 +2471,10 @@ unsafe fn dispatch_pipe_drain(
                     entry.pipe_drain = None;
                 }
                 let user = retire(c, OP_SHUTDOWN).first().map_or(0, |r| r.0);
-                sink::emit(route, NetCompletion::shutdown(link.0 as i64, user).linked());
+                sink::emit(
+                    route,
+                    NetCompletion::shutdown(link.as_raw() as i64, user).linked(),
+                );
                 let armed = core_of(link)
                     .and_then(|c| c.entry.as_mut())
                     .and_then(|entry| {
@@ -2255,7 +2484,7 @@ unsafe fn dispatch_pipe_drain(
                     Some(Ok(true)) => hold(link),
                     Some(Ok(false)) => {}
                     _ => {
-                        sink::emit(route, NetCompletion::eof(link.0 as i64).linked());
+                        sink::emit(route, NetCompletion::eof(link.as_raw() as i64).linked());
                         close_stream(link, name);
                     }
                 }

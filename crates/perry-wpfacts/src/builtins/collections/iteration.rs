@@ -1,6 +1,6 @@
 //! Iteration: what iterating a value yields and the builtin iterators.
 
-use super::calls::{cb_call, to_prim};
+use super::calls::{cb_call, cb_call_read, to_prim};
 use crate::builtins::*;
 
 /// The values iterating `v` yields, as `Gen::iterate` models them for
@@ -21,6 +21,7 @@ pub(in crate::builtins) fn iterate_in(
     region: NodeId,
 ) -> NodeId {
     let site = m.calls[call as usize].site;
+    let v = m.own_operand(v);
     let out = m.node_l("b-iterated");
     m.set_native_frame(out, m.call_run(call));
     let ik = m.iter_key();
@@ -51,6 +52,7 @@ pub(in crate::builtins) fn iterate_in(
                 site,
                 region,
                 fwd_of: None,
+                own_to: None,
             },
         ) else {
             return ret;
@@ -110,6 +112,7 @@ pub(in crate::builtins) fn iterate_async(
     v: NodeId,
     rej: NodeId,
 ) -> NodeId {
+    let v = m.own_operand(v);
     let out = m.node_l("b-async-iterated");
     m.set_native_frame(out, m.call_run(call));
     let site = m.calls[call as usize].site;
@@ -132,6 +135,7 @@ pub(in crate::builtins) fn iterate_async(
                 site,
                 region: rej,
                 fwd_of: None,
+                own_to: None,
             },
         );
         if let Some(c2) = made {
@@ -183,11 +187,12 @@ pub(in crate::builtins) fn iterate_async(
 /// `@@__perry_wk_iterator`), see `Gen::key_of`.
 pub(crate) const WK_PREFIX: &str = "@@__perry_wk_";
 pub(crate) const WK_ITERATOR: &str = "@@__perry_wk_iterator";
+pub(crate) const WK_CONCAT_SPREADABLE: &str = "@@__perry_wk_isConcatSpreadable";
 pub(crate) const WK_ASYNC_ITERATOR: &str = "@@__perry_wk_asyncIterator";
 
 /// The values a builtin iterator yields, held in its `#elems` field: an
 /// all-keys read (`iterate`) sees them, a named read (`it.next`) does not.
-fn iter_elems(m: &mut Model, it: Tok) -> NodeId {
+pub(in crate::builtins) fn iter_elems(m: &mut Model, it: Tok) -> NodeId {
     let a = m.atom("#elems");
     m.field(it, a)
 }
@@ -300,6 +305,15 @@ fn async_from_sync(m: &Model, t: Tok) -> bool {
     ))
 }
 
+/// Is `t` a builtin iterator whose kind the model does not know
+/// (`members::ANY_ITERATOR`): an iterator helper, or one that may be one?
+fn any_iterator(m: &Model, t: Tok) -> bool {
+    matches!(&m.toks[t as usize], TokKind::Obj(tm, _) if matches!(
+        &m.tmpls[*tm as usize].kind,
+        TmplKind::BObj { what, .. } if *what == members::ANY_ITERATOR
+    ))
+}
+
 /// What a step of builtin iterator `t` returns for iterator result `r`: `r`
 /// itself, or for a CreateAsyncFromSyncIterator wrapper a promise settled
 /// with it (27.1.6.4 AsyncFromSyncIteratorContinue).
@@ -358,6 +372,22 @@ pub(in crate::builtins) fn iterator_method(
             let step = settles_to(m, t, call, r);
             ret_tok(m, call, step);
         }
+        // %IteratorHelperPrototype%.return (ECMA-262 27.1.2.1.2): whether the
+        // helper has started or is done, the result is
+        // CreateIteratorResultObject(undefined, true). The close of the
+        // underlying iterator is modelled where the helper is made
+        // (`gen_members::pulled`, `iterate`). The other builtin iterators
+        // have no `return`, and none has a `throw`: the call throws.
+        Some("return") if any_iterator(m, t) => {
+            let r = site_tmpl(m, call, "IterResult");
+            let va = m.atom("value");
+            let v = m.field(r, va);
+            m.add_prim(v, prim::UNDEF);
+            let da = m.atom("done");
+            let d = m.field(r, da);
+            m.add_prim(d, prim::BOOL);
+            ret_tok(m, call, r);
+        }
         Some("return" | "throw") => {}
         Some("toArray") => {
             let arr = site_tmpl(m, call, "Array");
@@ -369,13 +399,15 @@ pub(in crate::builtins) fn iterator_method(
             let Some(&cb) = c.arg(0) else {
                 return;
             };
-            let r = cb_call(
+            let read = matches!(name, Some("map" | "flatMap"));
+            let r = cb_call_read(
                 m,
                 call,
                 cb,
                 ThisArg::Undef,
                 vec![elems, num],
                 ArgList::Complete,
+                read,
             );
             match name {
                 Some("forEach") => ret_prim(m, call, prim::UNDEF),

@@ -86,7 +86,7 @@ pub(crate) unsafe fn cteval_read_runs_no_code(receiver: f64) -> bool {
     let bits = receiver.to_bits();
     if bits & !crate::value::POINTER_MASK != crate::value::POINTER_TAG {
         return crate::value::JSValue::from_bits(bits).is_number()
-            || bits & crate::value::TAG_MASK == crate::value::STRING_TAG;
+            || crate::value::is_heap_string_bits(bits);
     }
     let addr = (bits & crate::value::POINTER_MASK) as usize;
     let Some(h) = crate::value::addr_class::try_read_gc_header(addr) else {
@@ -128,17 +128,18 @@ unsafe extern "C" fn read_cold_entry(receiver: f64, key: f64, control: u64) -> f
     } else {
         ((control & 6) != 0) as u32
     };
-    let arr = if control > 15 {
-        (control & !7) as *const ArrayHeader
-    } else {
-        (receiver.to_bits() & crate::value::POINTER_MASK) as *const ArrayHeader
-    };
     // The x86-64 ordinary return was checked by the shared naked prefix.
     // Numeric consumers and portable targets keep the equivalent Rust check.
     let check_empty = !cfg!(all(target_arch = "x86_64", not(target_os = "windows"))) || coerce;
     if source.is_null() && check_empty && (control > 15 || (control & 6 == 4 && key >= 0.0)) {
-        let flags = array_object_flags_resolved(arr);
-        if flags & crate::gc::GC_ARRAY_CUSTOM_PROTO == 0
+        let arr = if control > 15 {
+            (control & !7) as *const ArrayHeader
+        } else {
+            // Only an object value names a header; any other one gives null.
+            crate::value::addr_class::object_ref_addr(receiver) as *const ArrayHeader
+        };
+        if !arr.is_null()
+            && array_object_flags_resolved(arr) & crate::gc::GC_ARRAY_CUSTOM_PROTO == 0
             && !array_has_element_descriptors_resolved(arr)
             && PERRY_ARRAY_INDEX_FAST_PATH_INVALIDATED.load(Ordering::Relaxed)
                 & super::INDEX_INVALIDATED
@@ -169,7 +170,7 @@ unsafe fn read_cold_dispatch(
         // A lazy JSON array is its own live head: it materializes in place
         // (same address) under its own read policy, so it is published as
         // is. Every other head resolves forwarding.
-        let raw = (receiver.to_bits() & crate::value::POINTER_MASK) as usize;
+        let raw = crate::value::addr_class::object_ref_addr(receiver);
         let lazy = crate::value::addr_class::try_read_gc_header(raw)
             .filter(|header| header.obj_type == crate::gc::GC_TYPE_LAZY_ARRAY)
             .map(|_| receiver);
@@ -200,7 +201,8 @@ unsafe fn read_cold_dispatch(
             crate::typed_feedback::js_typed_feedback_array_index_get_fallback_boxed(
                 site, receiver, key,
             )
-        } else if receiver.to_bits() >> 48 == 0x7FF9 {
+        } else if receiver.to_bits() & !crate::value::POINTER_MASK != crate::value::POINTER_TAG {
+            // The static type says array, but the value is a primitive.
             crate::value::js_dyn_index_get(receiver, key)
         } else {
             js_array_get_index_or_string(

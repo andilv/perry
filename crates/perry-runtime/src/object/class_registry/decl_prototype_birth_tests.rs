@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::codegen_abi::{LayoutWord, ShapeId};
+use crate::object::shapes::LayoutFacts;
 
 extern "C" fn entry_a(
     _: *const crate::closure::ClosureHeader,
@@ -50,10 +51,8 @@ unsafe fn register_method(cid: u32, name: &[u8], entry: Option<usize>) {
 
 fn infos() -> (usize, usize) {
     (
-        crate::fn_info!(entry_a, 0; with_flags(crate::codegen_abi::FN_PERMANENT_IMAGE))
-            as *const crate::closure::JsFunctionInfo as usize,
-        crate::fn_info!(entry_b, 0; with_flags(crate::codegen_abi::FN_PERMANENT_IMAGE))
-            as *const crate::closure::JsFunctionInfo as usize,
+        crate::fn_info!(entry_a, 0; with_flags(crate::codegen_abi::FN_PERMANENT_IMAGE)) as usize,
+        crate::fn_info!(entry_b, 0; with_flags(crate::codegen_abi::FN_PERMANENT_IMAGE)) as usize,
     )
 }
 
@@ -75,8 +74,8 @@ extern "C" fn entry_d(
 /// backed bodies without `FN_PERMANENT_IMAGE`, so no ConstFn lane names them.
 fn non_permanent_infos() -> (usize, usize) {
     (
-        crate::fn_info!(entry_c, 0) as *const crate::closure::JsFunctionInfo as usize,
-        crate::fn_info!(entry_d, 0) as *const crate::closure::JsFunctionInfo as usize,
+        crate::fn_info!(entry_c, 0) as usize,
+        crate::fn_info!(entry_d, 0) as usize,
     )
 }
 
@@ -410,12 +409,14 @@ fn static_prototype_requires_the_candidate_parent_and_its_canonical_holder() {
     let seed = |id, parent| {
         shapes::shape_descriptor_ensure_with_holes(
             std::ptr::null(),
-            0,
-            3,
-            (1u64 << 63) | u64::from(CHECKED_CHILD),
-            shapes::ShapeObjectKind::Ordinary,
-            0,
-            shapes::PROTO_ID_CLASS | u64::from(parent),
+            LayoutFacts {
+                logical_key_count: 0,
+                live_inline_slot_count: 3,
+                semantic_generation: (1u64 << 63) | u64::from(CHECKED_CHILD),
+                object_kind: shapes::ShapeObjectKind::Ordinary,
+                hole_count: 0,
+                proto_id: shapes::PROTO_ID_CLASS | u64::from(parent),
+            },
             shapes::ReceiverFacts::NONE,
             Some(id),
         )
@@ -454,12 +455,14 @@ fn static_root_parent_uses_the_realm_intrinsic_identity() {
     let requested = ShapeId(shapes::SHAPE_ID_BASE + 1995);
     shapes::shape_descriptor_ensure_with_holes(
         std::ptr::null(),
-        0,
-        3,
-        (1u64 << 63) | u64::from(cid),
-        shapes::ShapeObjectKind::Ordinary,
-        0,
-        shapes::PROTO_ID_DEFAULT,
+        LayoutFacts {
+            logical_key_count: 0,
+            live_inline_slot_count: 3,
+            semantic_generation: (1u64 << 63) | u64::from(cid),
+            object_kind: shapes::ShapeObjectKind::Ordinary,
+            hole_count: 0,
+            proto_id: shapes::PROTO_ID_DEFAULT,
+        },
         shapes::ReceiverFacts::NONE,
         Some(requested),
     )
@@ -596,12 +599,14 @@ fn a_static_request_is_dropped_for_a_body_without_a_lane() {
     let requested = ShapeId(shapes::SHAPE_ID_BASE + 1997);
     shapes::shape_descriptor_ensure_with_holes(
         std::ptr::null(),
-        0,
-        3,
-        (1u64 << 63) | u64::from(cid),
-        shapes::ShapeObjectKind::Ordinary,
-        0,
-        shapes::PROTO_ID_DEFAULT,
+        LayoutFacts {
+            logical_key_count: 0,
+            live_inline_slot_count: 3,
+            semantic_generation: (1u64 << 63) | u64::from(cid),
+            object_kind: shapes::ShapeObjectKind::Ordinary,
+            hole_count: 0,
+            proto_id: shapes::PROTO_ID_DEFAULT,
+        },
         shapes::ReceiverFacts::NONE,
         Some(requested),
     )
@@ -649,7 +654,7 @@ fn a_static_request_is_dropped_for_a_body_without_a_lane() {
 mod proto_image {
     use crate::array::ArrayHeader;
     use crate::gc::GcHeader;
-    use crate::object::layout_desc::{layout_key_off, PerryLayoutKey, StaticAtom};
+    use crate::object::layout_desc::{PerryLayoutKey, StaticAtom, layout_key_off};
 
     unsafe extern "C" {
         #[link_name = "perry_image_literal_0_636f6e7374727563746f72"]

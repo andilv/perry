@@ -19,8 +19,9 @@
 //!   BYOB reads, expando properties), so an entry lives and dies with the
 //!   record of the id it was keyed by.
 
-use super::byob::ByobPending;
-use super::gc::{visit_stream_value_slot, StreamRootVisitor};
+use super::byob::{ByobExtent, ByobPending};
+use super::gc::{StreamRootVisitor, visit_stream_value_slot};
+use super::idalloc::{Judged, Kept};
 use super::objects::{self, ctrl as ctrl_slot, reader as reader_slot, rs as rs_slot};
 use super::*;
 use perry_runtime::native_class_ids as class_ids;
@@ -37,17 +38,8 @@ macro_rules! stream_ref {
         pub(crate) struct $name(pub(crate) usize);
 
         impl $name {
-            /// The ref a JS value names (a ref that matches no record when the
-            /// value is no stream-family handle).
-            #[inline]
-            #[allow(dead_code)] // emitted for every stream table; each table uses a subset
-            pub(crate) fn from_value(value: f64) -> Self {
-                Self(stream_id(value))
-            }
-
             /// The JS value of this ref.
             #[inline]
-            #[allow(dead_code)] // emitted for every stream table; each table uses a subset
             pub(crate) fn value(self) -> f64 {
                 stream_value(self.0)
             }
@@ -71,14 +63,12 @@ macro_rules! object_ref {
             /// The ref a JS value names (accessors miss on a value that is no
             /// member of the family).
             #[inline]
-            #[allow(dead_code)]
             pub(crate) fn from_value(value: f64) -> Self {
                 Self(object_address(value))
             }
 
             /// The JS value of this ref.
             #[inline]
-            #[allow(dead_code)]
             pub(crate) fn value(self) -> f64 {
                 stream_value(self.0)
             }
@@ -168,7 +158,8 @@ const OBJECT_ADDRESS_END: usize = super::native::BODY_READER;
 /// sentinel (`usize::MAX` tee lock, the body consumer's reader).
 #[inline]
 pub(super) fn object_at(id: usize) -> Option<f64> {
-    if in_band(id) || id < 0x1000 || id >= OBJECT_ADDRESS_END {
+    let sentinel = id >= OBJECT_ADDRESS_END;
+    if in_band(id) || id < 0x1000 || sentinel {
         return None;
     }
     Some(perry_runtime::value::js_nanbox_pointer(id as i64))
@@ -194,7 +185,8 @@ pub(crate) fn object_address(value: f64) -> usize {
 /// runs no conservative stack scan), so the frame roots the object in its
 /// `RuntimeHandleScope`, the runtime's mechanism for helper-held values, and
 /// reads the ref back with [`Held::id`] after the call. Band ids (the
-/// writable side) and sentinels are no heap objects and come back unchanged.
+/// writable side) and sentinels are no heap objects and come back unchanged;
+/// `idalloc::pin` keeps a band id.
 pub(super) struct Held<'s> {
     root: Option<perry_runtime::gc::RuntimeHandle<'s>>,
     raw: usize,
@@ -247,19 +239,37 @@ pub(super) struct ReadableStreamData {
     /// `unshift_chunk` / `pop_chunk` / `clear_chunks` so the running
     /// `queue_total_size` stays in sync.
     pub(super) chunk_sizes: VecDeque<f64>,
+    /// [`ByobPending::extent`] of each parked `read(view)`, parallel to the
+    /// BYOB_PENDING slot.
+    pub(super) byob_extents: VecDeque<ByobExtent>,
     /// Running sum of `chunk_sizes` — what `desiredSize` subtracts from the
     /// highWaterMark (real ByteLengthQueuingStrategy accounting, #4915).
     pub(super) queue_total_size: f64,
     pub(super) high_water_mark: f64,
     pub(super) is_byte_stream: bool,
+    /// Born closed over bytes the runtime held already, maybe none.
+    pub(super) is_buffered: bool,
     /// Internal source used by runtime APIs that hand back byte chunks instead
     /// of receiving a Web Streams controller.
     pub(super) pull_returns_byte_chunk: bool,
+    /// The source's `autoAllocateChunkSize`, 0 for none: the byte length of
+    /// the buffer `byobRequest` offers for a default read.
+    pub(super) auto_allocate: f64,
     pub(super) pulling: bool,
+    /// `pull()` runs and the stream asked for more since.
+    pub(super) pull_again: bool,
+    /// `start()` returned and its result settled: `pull()` may run.
     pub(super) started: bool,
+    /// Node's `closeRequested`: `close()` found chunks still queued. It stays
+    /// set once they are read.
+    pub(super) close_requested: bool,
     /// Per-controller cancel reason captured when `cancel()` is called.
     pub(super) canceled: bool,
     pub(super) disturbed: bool,
+    /// The TEE_BRANCH1/2 slots, or TEE_SOURCE, hold a stream. Every read and
+    /// enqueue asks, and a slot costs a key lookup.
+    has_tee_branches: bool,
+    has_tee_source: bool,
     /// Tee source: a pull cycle is scheduled or running.
     pub(super) tee_pulling: bool,
     /// Tee source: the first pull cycle ran.
@@ -269,6 +279,11 @@ pub(super) struct ReadableStreamData {
     /// The PENDING_ERROR_AFTER_CHUNKS slot holds an error (which may itself
     /// be `undefined`).
     has_pending_error: bool,
+}
+/// Its drop tells a native producer the stream died.
+impl perry_runtime::native_payload::Payload for ReadableStreamData {
+    const RELEASE: perry_runtime::native_payload::ReleaseKind =
+        perry_runtime::native_payload::ReleaseKind::Foreign;
 }
 
 /// READER slot sentinels (numbers, never objects): a tee holds the lock, or a
@@ -358,16 +373,23 @@ impl ReadableStreamData {
             body_consumer: None,
             state: ReadableState::Readable,
             chunk_sizes: VecDeque::new(),
+            byob_extents: VecDeque::new(),
             queue_total_size: 0.0,
             high_water_mark,
             is_byte_stream,
             pull_returns_byte_chunk: false,
+            auto_allocate: 0.0,
             pulling: false,
+            pull_again: false,
             started: false,
+            close_requested: false,
             canceled: false,
             disturbed: false,
+            has_tee_branches: false,
+            has_tee_source: false,
             tee_pulling: false,
             tee_started: false,
+            is_buffered: false,
             owner_transform: None,
             has_pending_error: false,
         }
@@ -421,8 +443,18 @@ impl ReadableStreamData {
         self.queue_total_size = 0.0;
     }
 
+    /// The controller's `close()` on a readable stream.
+    pub(super) fn request_close(&mut self) {
+        self.state = ReadableState::Closed;
+        self.close_requested = !self.chunks_empty();
+    }
+
+    /// The `k`th queued chunk.
+    pub(super) fn chunk_at(&self, k: usize) -> f64 {
+        objects::queue_get(self.obj(), rs_slot::QUEUE, k as u32)
+    }
+
     /// Number of queued chunks.
-    #[cfg(test)]
     #[inline]
     pub(super) fn chunk_count(&self) -> usize {
         self.chunk_sizes.len()
@@ -444,6 +476,12 @@ impl ReadableStreamData {
 
     pub(super) fn read_request_count(&self) -> u32 {
         objects::queue_len(self.obj(), rs_slot::READ_REQUESTS)
+    }
+
+    pub(super) fn last_read_request(&self) -> Option<*mut Promise> {
+        let last = self.read_request_count().checked_sub(1)?;
+        let last = objects::queue_get(self.obj(), rs_slot::READ_REQUESTS, last);
+        Some(promise_of(last))
     }
 
     /// Detach every pending read request: a JS array value (walk it with
@@ -478,6 +516,7 @@ impl ReadableStreamData {
             rs_slot::PULL,
             rs_slot::CANCEL,
             rs_slot::SIZE,
+            rs_slot::SOURCE,
         ] {
             self.set_slot(i, undefined());
         }
@@ -523,6 +562,9 @@ impl ReadableStreamData {
 
     /// Tee source: its two branches (a ref is 0 once that branch is gone).
     pub(super) fn tee_branches(&self) -> Option<(usize, usize)> {
+        if !self.has_tee_branches {
+            return None;
+        }
         let a = ref_of(self.slot(rs_slot::TEE_BRANCH1));
         let b = ref_of(self.slot(rs_slot::TEE_BRANCH2));
         match (a, b) {
@@ -530,7 +572,8 @@ impl ReadableStreamData {
             (a, b) => Some((a.unwrap_or(0), b.unwrap_or(0))),
         }
     }
-    pub(super) fn set_tee_branches(&self, branches: Option<(usize, usize)>) {
+    pub(super) fn set_tee_branches(&mut self, branches: Option<(usize, usize)>) {
+        self.has_tee_branches = branches.is_some();
         let (a, b) = branches.unwrap_or((0, 0));
         self.set_slot(rs_slot::TEE_BRANCH1, ref_value(a));
         self.set_slot(rs_slot::TEE_BRANCH2, ref_value(b));
@@ -538,14 +581,17 @@ impl ReadableStreamData {
 
     /// Tee branch: the source it reads from.
     pub(super) fn tee_source(&self) -> Option<usize> {
-        ref_of(self.slot(rs_slot::TEE_SOURCE))
+        self.has_tee_source
+            .then(|| ref_of(self.slot(rs_slot::TEE_SOURCE)))
+            .flatten()
     }
-    pub(super) fn set_tee_source(&self, source: Option<usize>) {
+    pub(super) fn set_tee_source(&mut self, source: Option<usize>) {
+        self.has_tee_source = source.is_some();
         self.set_slot(rs_slot::TEE_SOURCE, ref_value(source.unwrap_or(0)))
     }
 
-    /// Tee source: the promise its cancel() returns while both branches
-    /// cancel.
+    /// Cancelled tee branch: the promise its cancel() returned, pending until
+    /// the other branch is cancelled too or the source ends.
     pub(super) fn tee_cancel_promise(&self) -> Option<*mut Promise> {
         let p = promise_of(self.slot(rs_slot::TEE_CANCEL_PROMISE));
         (!p.is_null()).then_some(p)
@@ -553,44 +599,38 @@ impl ReadableStreamData {
     pub(super) fn set_tee_cancel_promise(&self, promise: Option<*mut Promise>) {
         self.set_slot(
             rs_slot::TEE_CANCEL_PROMISE,
-            promise_value(promise.unwrap_or(std::ptr::null_mut())),
+            promise_value(promise.unwrap_or_default()),
         )
     }
 
-    // ── transform bookkeeping (readable side of a TransformStream) ──
-    /// Park a write promise on backpressure.
-    pub(super) fn park_write(&mut self, promise: *mut Promise) {
-        objects::queue_push(self.obj(), rs_slot::PARKED_WRITES, promise_value(promise));
+    /// Cancelled tee branch: its reason.
+    pub(super) fn tee_cancel_reason(&self) -> f64 {
+        self.slot(rs_slot::TEE_CANCEL_REASON)
     }
-    /// Detach the parked write promises (a JS array value; see
-    /// [`Self::take_read_requests`]).
-    pub(super) fn take_parked_writes(&mut self) -> f64 {
-        objects::queue_take(self.obj(), rs_slot::PARKED_WRITES)
+    pub(super) fn set_tee_cancel_reason(&self, reason: f64) {
+        self.set_slot(rs_slot::TEE_CANCEL_REASON, reason)
     }
-    #[cfg(test)]
-    pub(super) fn parked_write_count(&self) -> u32 {
-        objects::queue_len(self.obj(), rs_slot::PARKED_WRITES)
-    }
-    /// Defer a write job while backpressured.
-    pub(super) fn defer_job(&mut self, job: *mut ClosureHeader) {
-        objects::queue_push(
-            self.obj(),
-            rs_slot::BACKPRESSURED_JOBS,
-            perry_runtime::value::js_nanbox_pointer(job as i64),
-        );
-    }
-    /// Detach the deferred write jobs (a JS array value of closures).
-    pub(super) fn take_deferred_jobs(&mut self) -> f64 {
-        objects::queue_take(self.obj(), rs_slot::BACKPRESSURED_JOBS)
-    }
-    #[cfg(test)]
-    pub(super) fn deferred_job_count(&self) -> u32 {
-        objects::queue_len(self.obj(), rs_slot::BACKPRESSURED_JOBS)
+
+    /// The underlying source: `this` of its callbacks.
+    pub(super) fn source(&self) -> f64 {
+        self.slot(rs_slot::SOURCE)
     }
 
     // ── BYOB pending reads: flat [promise, view, promise, view, ..] ──
     pub(super) fn byob_pending_is_empty(&self) -> bool {
         objects::queue_len(self.obj(), rs_slot::BYOB_PENDING) == 0
+    }
+    /// A released reader left the first one, or its buffer is an automatically
+    /// allocated one: its request is answerable and no `read(view)` waits for it
+    /// (the promise is null). Only the head can be so.
+    pub(super) fn byob_head_is_released(&self) -> bool {
+        !self.byob_pending_is_empty()
+            && promise_of(objects::queue_get(self.obj(), rs_slot::BYOB_PENDING, 0)).is_null()
+    }
+    /// Reads parked by the stream's reader now.
+    pub(super) fn byob_read_waits(&self) -> bool {
+        !self.byob_extents.is_empty()
+            && self.byob_extents.len() > usize::from(self.byob_head_is_released())
     }
     // The first queue write can allocate, so the entry the second one stores
     // is rooted across it.
@@ -603,6 +643,7 @@ impl ReadableStreamData {
             promise_value(pending.promise),
         );
         objects::queue_push(self.obj(), rs_slot::BYOB_PENDING, view.get_nanbox_f64());
+        self.byob_extents.push_back(pending.extent);
     }
     pub(super) fn byob_push_front(&mut self, pending: ByobPending) {
         let scope = perry_runtime::gc::RuntimeHandleScope::new();
@@ -613,6 +654,7 @@ impl ReadableStreamData {
             f64::from_bits(pending.view_bits),
         );
         objects::queue_unshift(self.obj(), rs_slot::BYOB_PENDING, promise.get_nanbox_f64());
+        self.byob_extents.push_front(pending.extent);
     }
     /// Invalidate the current BYOB request object (if any): its pull-into was
     /// answered or drained, so it no longer names the controller.
@@ -620,6 +662,7 @@ impl ReadableStreamData {
         let request = self.slot(rs_slot::BYOB_REQUEST);
         if !is_undefined(request) {
             objects::set_slot(request, objects::req::CONTROLLER, undefined());
+            objects::set_slot(request, objects::req::VIEW, undefined());
             self.set_slot(rs_slot::BYOB_REQUEST, undefined());
         }
     }
@@ -631,18 +674,38 @@ impl ReadableStreamData {
         let view_bits = objects::queue_shift(obj, rs_slot::BYOB_PENDING)
             .unwrap_or_else(undefined)
             .to_bits();
-        Some(ByobPending { promise, view_bits })
+        Some(ByobPending {
+            promise,
+            view_bits,
+            extent: self.byob_extents.pop_front().unwrap_or_default(),
+        })
     }
     pub(super) fn byob_front_view(&self) -> Option<u64> {
         let obj = self.obj();
         (objects::queue_len(obj, rs_slot::BYOB_PENDING) >= 2)
             .then(|| objects::queue_get(obj, rs_slot::BYOB_PENDING, 1).to_bits())
     }
+    /// Detach the pending BYOB reads of a released reader, like
+    /// [`Self::take_byob_pending`]: the head's request stays, with no read.
+    pub(super) fn release_byob_pending(&mut self) -> f64 {
+        let scope = perry_runtime::gc::RuntimeHandleScope::new();
+        let taken = scope.root_nanbox_f64(objects::queue_take(self.obj(), rs_slot::BYOB_PENDING));
+        self.byob_extents.truncate(1);
+        if !self.byob_extents.is_empty() {
+            objects::queue_push(self.obj(), rs_slot::BYOB_PENDING, undefined());
+            let view = objects::array_get(taken.get_nanbox_f64(), 1);
+            objects::queue_push(self.obj(), rs_slot::BYOB_PENDING, view);
+        }
+        taken.get_nanbox_f64()
+    }
     /// Detach every pending BYOB read: a flat JS array value of
-    /// (promise, view) pairs.
-    pub(super) fn take_byob_pending(&mut self) -> f64 {
+    /// (promise, view) pairs, and their extents.
+    pub(super) fn take_byob_pending(&mut self) -> (f64, VecDeque<ByobExtent>) {
         self.drop_byob_request();
-        objects::queue_take(self.obj(), rs_slot::BYOB_PENDING)
+        (
+            objects::queue_take(self.obj(), rs_slot::BYOB_PENDING),
+            std::mem::take(&mut self.byob_extents),
+        )
     }
 
     // ── native producer / body consumer promises ──
@@ -653,7 +716,7 @@ impl ReadableStreamData {
     pub(super) fn set_native_promise(&self, promise: Option<*mut Promise>) {
         self.set_slot(
             rs_slot::NATIVE_PROMISE,
-            promise_value(promise.unwrap_or(std::ptr::null_mut())),
+            promise_value(promise.unwrap_or_default()),
         )
     }
     pub(super) fn body_consumer_promise(&self) -> *mut Promise {
@@ -675,48 +738,56 @@ impl Drop for ReadableStreamData {
     }
 }
 
+/// An `abort()` that waits for the operation in flight (Node's
+/// `pendingAbortRequest`).
+pub(super) struct PendingAbort {
+    pub(super) promise: *mut Promise,
+    pub(super) reason: u64,
+    /// The stream was failing already: the sink's `abort()` does not run.
+    pub(super) was_already_erroring: bool,
+}
+
 pub(super) struct WritableStreamData {
     pub(super) props: perry_ffi::NativePropertyBag,
     pub(super) state: WritableState,
+    /// The underlying sink: `this` of its callbacks.
+    pub(super) sink: u64,
     pub(super) write_cb: i64,
     pub(super) close_cb: i64,
     pub(super) abort_cb: i64,
     /// Custom `strategy.size(chunk)` callback (#4915). 0 when absent; each
     /// chunk then counts as 1 toward `desiredSize`.
     pub(super) strategy_size_cb: i64,
-    /// Backlog of writes while the sink's previous `write()` Promise is
-    /// pending: `(chunk_bits, write_promise, strategy_size)`.
+    /// `start()` settled: the first operation may run.
+    pub(super) started: bool,
+    /// The writes that wait: `(chunk_bits, write_promise, strategy_size)`.
     pub(super) write_queue: VecDeque<(u64, *mut Promise, f64)>,
-    /// Strategy size of the chunk currently in flight (0.0 when idle).
+    /// Sum of the sizes in `write_queue` and of the write in flight.
+    pub(super) queue_total_size: f64,
+    /// The request of the one write in flight; null when none is.
+    pub(super) in_flight: *mut Promise,
     pub(super) in_flight_size: f64,
-    pub(super) in_flight: bool,
     pub(super) high_water_mark: f64,
+    pub(super) backpressure: bool,
     pub(super) writer_handle: Option<usize>,
+    /// The stored error, from the moment the stream starts erroring.
     pub(super) error_value: u64,
-    /// Resolved when the stream becomes ready for more writes (i.e. queue drains).
-    pub(super) ready_promise: *mut Promise,
-    /// Resolved when the stream finishes / rejects on error.
-    pub(super) closed_promise: *mut Promise,
-    /// Pending `close()` request, if close is waiting for queued writes.
-    pub(super) close_request_promise: *mut Promise,
-    pub(super) close_started: bool,
-    /// Writable side of a TransformStream: that transform.
+    /// The close request, queued behind the writes or in flight.
+    pub(super) close_request: *mut Promise,
+    pub(super) close_in_flight: bool,
+    pub(super) pending_abort: Option<PendingAbort>,
+    /// The sink's `abort()` runs: `closed` rejects once it settled.
+    pub(super) abort_running: bool,
+    /// The fulfilled and rejected reactions of every write (0 until the first).
+    pub(super) write_reactions: [i64; 2],
+    /// Writable side of a TransformStream: that transform, whose algorithms
+    /// replace the callbacks above.
     pub(super) owner_transform: Option<usize>,
-    /// #6607: write jobs queued by `transform_write` whose transformer has not
-    /// finished delivering yet (async transformers count until their returned
-    /// promise settles).
-    pub(super) transform_pending_writes: usize,
-    /// #6607: the close-request promise deferred until those jobs drain.
-    pub(super) transform_pending_close: Option<*mut Promise>,
-    /// `controller.error(e)` while a write is in flight: the stream errors
-    /// with `e` once that write settles (WritableStreamStartErroring, then
-    /// WritableStreamFinishErroring when nothing is in flight).
-    pub(super) pending_error: Option<u64>,
     /// The controller's [[abortController]] (NaN-boxed object bits, 0 until
     /// `controller.signal` is first read); `abort()` signals it.
     pub(super) abort_controller: u64,
-    /// `abort(reason)` reached this stream (the signal is born aborted after).
-    pub(super) aborted: bool,
+    /// The reason of the first `abort()`, for a signal born after it.
+    pub(super) abort_reason: Option<u64>,
     pub(super) expando: Expandos,
 }
 
@@ -727,40 +798,57 @@ impl WritableStreamData {
         abort_cb: i64,
         strategy_size_cb: i64,
         high_water_mark: f64,
-        ready_promise: *mut Promise,
-        closed_promise: *mut Promise,
     ) -> Self {
         Self {
             props: Default::default(),
             state: WritableState::Writable,
+            sink: TAG_UNDEFINED,
             write_cb,
             close_cb,
             abort_cb,
             strategy_size_cb,
+            started: false,
             write_queue: VecDeque::new(),
+            queue_total_size: 0.0,
+            in_flight: std::ptr::null_mut(),
             in_flight_size: 0.0,
-            in_flight: false,
             high_water_mark,
+            backpressure: high_water_mark <= 0.0,
             writer_handle: None,
-            error_value: 0,
-            ready_promise,
-            closed_promise,
-            close_request_promise: std::ptr::null_mut(),
-            close_started: false,
+            error_value: TAG_UNDEFINED,
+            close_request: std::ptr::null_mut(),
+            close_in_flight: false,
+            pending_abort: None,
+            abort_running: false,
+            write_reactions: [0; 2],
             owner_transform: None,
-            transform_pending_writes: 0,
-            transform_pending_close: None,
-            pending_error: None,
             abort_controller: 0,
-            aborted: false,
+            abort_reason: None,
             expando: Vec::new(),
         }
     }
 
+    /// Node's `closeQueuedOrInFlight`.
+    #[inline]
+    pub(super) fn close_requested(&self) -> bool {
+        !self.close_request.is_null()
+    }
+
+    #[inline]
+    pub(super) fn has_in_flight(&self) -> bool {
+        !self.in_flight.is_null() || self.close_in_flight
+    }
+
+    #[inline]
+    pub(super) fn desired_size(&self) -> f64 {
+        self.high_water_mark - self.queue_total_size
+    }
+
     /// WritableStreamDefaultControllerClearAlgorithms: drop the underlying
-    /// sink's algorithms and the strategy size. Runs right after the close
+    /// sink, its algorithms and the strategy size. Runs right after the close
     /// algorithm or the abort algorithm was called; no path calls them after.
     pub(super) fn clear_algorithms(&mut self) {
+        self.sink = TAG_UNDEFINED;
         self.write_cb = 0;
         self.close_cb = 0;
         self.abort_cb = 0;
@@ -771,25 +859,31 @@ impl WritableStreamData {
         if let Some(slot) = self.props.slot() {
             visitor.visit_nanbox_u64_slot(slot);
         }
-        visitor.visit_i64_slot(&mut self.write_cb);
-        visitor.visit_i64_slot(&mut self.close_cb);
-        visitor.visit_i64_slot(&mut self.abort_cb);
-        visitor.visit_i64_slot(&mut self.strategy_size_cb);
+        visit_stream_value_slot(visitor, &mut self.sink);
+        for cb in [
+            &mut self.write_cb,
+            &mut self.close_cb,
+            &mut self.abort_cb,
+            &mut self.strategy_size_cb,
+        ] {
+            visitor.visit_i64_slot(cb);
+        }
+        for cb in &mut self.write_reactions {
+            visitor.visit_i64_slot(cb);
+        }
         for (chunk, promise, _size) in self.write_queue.iter_mut() {
             visit_stream_value_slot(visitor, chunk);
             visitor.visit_raw_mut_ptr_slot(promise);
         }
-        visitor.visit_raw_mut_ptr_slot(&mut self.ready_promise);
-        visitor.visit_raw_mut_ptr_slot(&mut self.closed_promise);
-        visitor.visit_raw_mut_ptr_slot(&mut self.close_request_promise);
-        if self.state == WritableState::Errored {
-            visit_stream_value_slot(visitor, &mut self.error_value);
+        visitor.visit_raw_mut_ptr_slot(&mut self.in_flight);
+        visitor.visit_raw_mut_ptr_slot(&mut self.close_request);
+        visit_stream_value_slot(visitor, &mut self.error_value);
+        if let Some(abort) = self.pending_abort.as_mut() {
+            visitor.visit_raw_mut_ptr_slot(&mut abort.promise);
+            visit_stream_value_slot(visitor, &mut abort.reason);
         }
-        if let Some(promise) = self.transform_pending_close.as_mut() {
-            visitor.visit_raw_mut_ptr_slot(promise);
-        }
-        if let Some(error) = self.pending_error.as_mut() {
-            visit_stream_value_slot(visitor, error);
+        if let Some(reason) = self.abort_reason.as_mut() {
+            visit_stream_value_slot(visitor, reason);
         }
         if self.abort_controller != 0 {
             visit_stream_value_slot(visitor, &mut self.abort_controller);
@@ -806,16 +900,22 @@ impl WritableStreamData {
             self.strategy_size_cb,
         ]
         .iter()
+        .chain(&self.write_reactions)
         .any(|&cb| freed.holds_i64(cb))
             || self
                 .write_queue
                 .iter()
                 .any(|&(bits, p, _)| freed.holds_bits(bits) || promise(p))
-            || freed.holds_bits(self.error_value)
-            || promise(self.ready_promise)
-            || promise(self.closed_promise)
-            || promise(self.close_request_promise)
-            || self.transform_pending_close.is_some_and(promise)
+            || [self.sink, self.error_value, self.abort_controller]
+                .into_iter()
+                .chain(self.abort_reason)
+                .any(|bits| freed.holds_bits(bits))
+            || promise(self.in_flight)
+            || promise(self.close_request)
+            || self
+                .pending_abort
+                .as_ref()
+                .is_some_and(|abort| promise(abort.promise) || freed.holds_bits(abort.reason))
     }
 }
 
@@ -824,10 +924,24 @@ pub(super) struct TransformStreamData {
     /// The readable side: the stream object's value bits (traced below).
     pub(super) readable: u64,
     pub(super) writable_handle: usize,
+    /// The transformer: `this` of its callbacks.
+    pub(super) transformer: u64,
     pub(super) transform_cb: i64,
     pub(super) flush_cb: i64,
+    pub(super) cancel_cb: i64,
+    /// ClearAlgorithms ran: a transform with no callback passes chunks on, and
+    /// one that was cleared does not.
+    pub(super) cleared: bool,
     pub(super) native: Option<NativeTransformKind>,
     pub(super) backpressure: bool,
+    /// The readable side's pull waits for the next backpressure.
+    pub(super) pull_pending: bool,
+    /// The chunk of the write in flight, which waits for backpressure to end.
+    pub(super) parked_chunk: Option<u64>,
+    /// Node's `finishPromise`: a close, an abort or a cancel claimed the end.
+    pub(super) finish: *mut Promise,
+    /// The reactions every chunk uses (`transform::Reaction`), 0 until made.
+    pub(super) reactions: [i64; 4],
     pub(super) expando: Expandos,
     /// User properties set on its TransformStreamDefaultController.
     pub(super) controller_expando: Expandos,
@@ -840,15 +954,49 @@ impl TransformStreamData {
         stream_id(f64::from_bits(self.readable))
     }
 
+    /// TransformStreamDefaultControllerClearAlgorithms.
+    pub(super) fn clear_algorithms(&mut self) {
+        self.transformer = TAG_UNDEFINED;
+        self.transform_cb = 0;
+        self.flush_cb = 0;
+        self.cancel_cb = 0;
+        self.cleared = true;
+    }
+
     pub(super) fn trace<V: StreamRootVisitor>(&mut self, visitor: &mut V) {
         if let Some(slot) = self.props.slot() {
             visitor.visit_nanbox_u64_slot(slot);
         }
         visitor.visit_nanbox_u64_slot(&mut self.readable);
-        visitor.visit_i64_slot(&mut self.transform_cb);
-        visitor.visit_i64_slot(&mut self.flush_cb);
+        visit_stream_value_slot(visitor, &mut self.transformer);
+        for cb in [
+            &mut self.transform_cb,
+            &mut self.flush_cb,
+            &mut self.cancel_cb,
+        ] {
+            visitor.visit_i64_slot(cb);
+        }
+        for cb in &mut self.reactions {
+            visitor.visit_i64_slot(cb);
+        }
+        if let Some(chunk) = self.parked_chunk.as_mut() {
+            visit_stream_value_slot(visitor, chunk);
+        }
+        visitor.visit_raw_mut_ptr_slot(&mut self.finish);
         trace_expandos(visitor, &mut self.expando);
         trace_expandos(visitor, &mut self.controller_expando);
+    }
+
+    fn holds_freed(&self, freed: &FreedRanges) -> bool {
+        [self.transform_cb, self.flush_cb, self.cancel_cb]
+            .iter()
+            .chain(&self.reactions)
+            .any(|&cb| freed.holds_i64(cb))
+            || [self.readable, self.transformer]
+                .into_iter()
+                .chain(self.parked_chunk)
+                .any(|bits| freed.holds_bits(bits))
+            || freed.contains(self.finish as usize)
     }
 }
 
@@ -880,23 +1028,33 @@ pub(super) struct WriterData {
     pub(super) props: perry_ffi::NativePropertyBag,
     pub(super) stream_handle: usize,
     pub(super) locked: bool,
+    /// Both are null until the program or a pipe asks for them: the stream's
+    /// state says how they are settled then.
     pub(super) closed_promise: *mut Promise,
     pub(super) ready_promise: *mut Promise,
+    /// The writer of a pipe: its last write, which shutdown waits for, and
+    /// whether shutdown began.
+    pub(super) last_write: *mut Promise,
+    pub(super) shutting_down: bool,
+    /// The writer of a pipe: the read it waits for, and whether an abort
+    /// waits for the chunk of that read.
+    pub(super) pending_read: *mut Promise,
+    pub(super) aborts_after_read: bool,
     pub(super) expando: Expandos,
 }
 
 impl WriterData {
-    pub(super) fn new(
-        stream_handle: usize,
-        closed_promise: *mut Promise,
-        ready_promise: *mut Promise,
-    ) -> Self {
+    pub(super) fn new(stream_handle: usize) -> Self {
         Self {
             props: Default::default(),
             stream_handle,
             locked: true,
-            closed_promise,
-            ready_promise,
+            closed_promise: std::ptr::null_mut(),
+            ready_promise: std::ptr::null_mut(),
+            last_write: std::ptr::null_mut(),
+            shutting_down: false,
+            pending_read: std::ptr::null_mut(),
+            aborts_after_read: false,
             expando: Vec::new(),
         }
     }
@@ -907,6 +1065,8 @@ impl WriterData {
         }
         visitor.visit_raw_mut_ptr_slot(&mut self.closed_promise);
         visitor.visit_raw_mut_ptr_slot(&mut self.ready_promise);
+        visitor.visit_raw_mut_ptr_slot(&mut self.last_write);
+        visitor.visit_raw_mut_ptr_slot(&mut self.pending_read);
         trace_expandos(visitor, &mut self.expando);
     }
 }
@@ -927,13 +1087,13 @@ fn trace_expandos<V: StreamRootVisitor>(visitor: &mut V, entries: &mut Expandos)
 
 /// A record registry keyed by stream-family id (spelled out at each static so
 /// the registry audits see the id-keyed map).
-type Registry<T> = std::sync::LazyLock<Mutex<HashMap<usize, T>>>;
+type Registry<T> = std::sync::LazyLock<Mutex<HashMap<usize, Kept<T>>>>;
 
-static WRITABLE_STREAMS: std::sync::LazyLock<Mutex<HashMap<usize, WritableStreamData>>> =
+static WRITABLE_STREAMS: std::sync::LazyLock<Mutex<HashMap<usize, Kept<WritableStreamData>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-static TRANSFORM_STREAMS: std::sync::LazyLock<Mutex<HashMap<usize, TransformStreamData>>> =
+static TRANSFORM_STREAMS: std::sync::LazyLock<Mutex<HashMap<usize, Kept<TransformStreamData>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-static WRITERS: std::sync::LazyLock<Mutex<HashMap<usize, WriterData>>> =
+static WRITERS: std::sync::LazyLock<Mutex<HashMap<usize, Kept<WriterData>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// One record, borrowed: derefs to the record for as long as it lives
@@ -941,7 +1101,7 @@ static WRITERS: std::sync::LazyLock<Mutex<HashMap<usize, WriterData>>> =
 /// that uses it and must not span a JS call; GC-objects plan: a payload
 /// borrow with the same rule).
 pub(super) struct Rec<T: 'static> {
-    _guard: std::sync::MutexGuard<'static, HashMap<usize, T>>,
+    _guard: std::sync::MutexGuard<'static, HashMap<usize, Kept<T>>>,
     record: *mut T,
 }
 
@@ -966,7 +1126,7 @@ impl<T> std::ops::DerefMut for Rec<T> {
 #[inline]
 fn rec<T>(table: &'static Registry<T>, id: usize) -> Option<Rec<T>> {
     let mut guard = table.lock().unwrap();
-    let record = guard.get_mut(&id)? as *mut T;
+    let record = guard.get_mut(&id)?.access() as *mut T;
     Some(Rec {
         _guard: guard,
         record,
@@ -983,15 +1143,13 @@ macro_rules! accessors {
 
         /// Run `f` on the record `r` names; None when there is none.
         #[inline]
-        // Every table gets the whole accessor set; each table uses a subset.
-        #[allow(dead_code)]
         pub(super) fn $with<R>(r: $ref, f: impl FnOnce(&mut $data) -> R) -> Option<R> {
-            $table.lock().unwrap().get_mut(&r.0).map(f)
+            let mut table = $table.lock().unwrap();
+            table.get_mut(&r.0).map(|record| f(record.access()))
         }
 
         /// True while `r` names a record.
         #[inline]
-        #[allow(dead_code)] // emitted for every stream table; each table uses a subset
         pub(super) fn $exists(r: $ref) -> bool {
             $table.lock().unwrap().contains_key(&r.0)
         }
@@ -999,7 +1157,7 @@ macro_rules! accessors {
         /// Install the record of a freshly minted id.
         pub(super) fn $insert(r: $ref, data: $data) {
             ensure_streams_thread_exit_hook();
-            $table.lock().unwrap().insert(r.0, data);
+            $table.lock().unwrap().insert(r.0, Kept::new(data));
         }
     };
 }
@@ -1170,7 +1328,7 @@ pub(super) fn attach_rs_to(this: f64, data: ReadableStreamData, algorithms: [i64
     let algorithms = root_algorithms(&scope, algorithms);
     // Initialising the slots allocates: `this` is read back from its root.
     let this = scope.root_nanbox_f64(this);
-    if !objects::attach_rs(this, data, 0) {
+    if !objects::attach_rs(this.dup(), data, 0) {
         return RsRef(0);
     }
     born_rs(this.get_nanbox_f64(), controller, &algorithms)
@@ -1320,13 +1478,52 @@ pub(super) fn detach_reader(r: ReaderRef) {
     }
 }
 
+/// The reader `r` belongs to an async iterator.
+pub(super) fn mark_iterator(r: ReaderRef) {
+    if let Some((obj, _)) = reader_object(r) {
+        objects::set_slot(obj, reader_slot::ITERATOR, f64::from_bits(TAG_TRUE));
+    }
+}
+
+pub(super) fn reader_is_iterator(r: ReaderRef) -> bool {
+    reader_object(r).is_some_and(|(obj, _)| {
+        objects::slot(obj, reader_slot::ITERATOR).to_bits() == TAG_TRUE
+            || iterator_return(r).is_some()
+    })
+}
+
+/// The last call of the iterator of `r`, once a `return()` waits for a parked
+/// read.
+pub(super) fn iterator_return(r: ReaderRef) -> Option<*mut Promise> {
+    let promise = promise_of(objects::slot(reader_object(r)?.0, reader_slot::ITERATOR));
+    (!promise.is_null()).then_some(promise)
+}
+
+pub(super) fn set_iterator_return(r: ReaderRef, promise: *mut Promise) {
+    if let Some((obj, _)) = reader_object(r) {
+        objects::set_slot(obj, reader_slot::ITERATOR, promise_value(promise));
+    }
+}
+
+/// Give the reader `r` another `closed` promise.
+pub(super) fn set_reader_closed(r: ReaderRef, closed: *mut Promise) {
+    if let Some((obj, _)) = reader_object(r) {
+        objects::set_slot(obj, reader_slot::CLOSED_PROMISE, promise_value(closed));
+    }
+}
+
+/// Whether the reader `r` holds its stream's lock.
+pub(super) fn reader_is_locked(r: ReaderRef) -> bool {
+    reader_object(r)
+        .is_some_and(|(obj, _)| objects::slot(obj, reader_slot::LOCKED).to_bits() == TAG_TRUE)
+}
+
 /// Run `f` on the state of the reader `r` names.
 pub(super) fn with_reader<R>(r: ReaderRef, f: impl FnOnce(&mut ReaderData) -> R) -> Option<R> {
     reader_rec(r).map(|mut rd| f(&mut rd))
 }
 
 /// True while `r` names a reader.
-#[allow(dead_code)]
 pub(super) fn reader_exists(r: ReaderRef) -> bool {
     reader_object(r).is_some()
 }
@@ -1356,12 +1553,6 @@ pub(super) fn alloc_reader(data: ReaderData) -> ReaderRef {
     ReaderRef::from_value(obj)
 }
 
-/// Remove a pipe writer's record at release (pipeTo's writer is never
-/// handed to JS).
-pub(super) fn remove_writer(w: WriterRef) -> Option<WriterData> {
-    WRITERS.lock().unwrap().remove(&w.0)
-}
-
 /// Run `f` on the expando list of a band-id value: a writable stream, writer
 /// or transform (readable-family objects keep ordinary own properties).
 pub(super) fn with_expandos<R>(id: usize, f: impl FnOnce(&mut Expandos) -> R) -> Option<R> {
@@ -1370,13 +1561,13 @@ pub(super) fn with_expandos<R>(id: usize, f: impl FnOnce(&mut Expandos) -> R) ->
         return with_ts(TsRef(transform), |t| f(&mut t.controller_expando));
     }
     if let Some(s) = WRITABLE_STREAMS.lock().unwrap().get_mut(&id) {
-        return Some(f(&mut s.expando));
+        return Some(f(&mut s.access().expando));
     }
     if let Some(t) = TRANSFORM_STREAMS.lock().unwrap().get_mut(&id) {
-        return Some(f(&mut t.expando));
+        return Some(f(&mut t.access().expando));
     }
     if let Some(w) = WRITERS.lock().unwrap().get_mut(&id) {
-        return Some(f(&mut w.expando));
+        return Some(f(&mut w.access().expando));
     }
     None
 }
@@ -1387,29 +1578,119 @@ pub(super) fn transform_of_readable(r: RsRef) -> Option<TsRef> {
     ts_exists(TsRef(t)).then_some(TsRef(t))
 }
 
-/// The TransformStream whose writable side is `w`.
-pub(super) fn transform_of_writable(w: WsRef) -> Option<TsRef> {
-    with_ws(w, |s| s.owner_transform).flatten().map(TsRef)
-}
-
 // ─────────────────────────────────────────────────────────────────────
 // GC trace, eviction, thread exit
 // ─────────────────────────────────────────────────────────────────────
 
-/// Visit every record's JS-valued fields (the `stdlib:streams` root scanner).
+/// Visit the JS-valued fields of every record this thread made (the
+/// `stdlib:streams` root scanner outside a full mark).
 pub(super) fn trace_all<V: StreamRootVisitor>(visitor: &mut V) {
-    if let Ok(mut map) = WRITABLE_STREAMS.lock() {
-        map.values_mut().for_each(|s| s.trace(visitor));
+    let names_ids = perry_runtime::gc::perry_ffi_gc_cycle_starts();
+    macro_rules! trace {
+        ($table:ident) => {
+            if let Ok(mut table) = $table.lock() {
+                for (&id, record) in table.iter_mut().filter(|(_, record)| record.is_ours()) {
+                    let judged = record.next_trace_judges();
+                    let _edges = perry_runtime::gc::HandleRecordEdges::of(id, || judged);
+                    record.data.trace(visitor);
+                    // The start of a marking cycle asks for the ids too.
+                    if names_ids {
+                        for link in record.data.links().into_iter().flatten() {
+                            visitor.visit_nanbox_u64_slot(&mut stream_value(link).to_bits());
+                        }
+                    }
+                }
+            }
+        };
     }
-    if let Ok(mut map) = TRANSFORM_STREAMS.lock() {
-        map.values_mut().for_each(|t| t.trace(visitor));
-    }
-    if let Ok(mut map) = WRITERS.lock() {
-        map.values_mut().for_each(|w| w.trace(visitor));
+    trace!(WRITABLE_STREAMS);
+    trace!(TRANSFORM_STREAMS);
+    trace!(WRITERS);
+}
+
+/// The ids a record names in fields that are no JS values.
+trait Links {
+    fn links(&self) -> [Option<usize>; 2];
+}
+
+impl Links for WritableStreamData {
+    fn links(&self) -> [Option<usize>; 2] {
+        [self.writer_handle, self.owner_transform]
     }
 }
 
-/// Remove the records of `batch` (quarantine eviction or thread exit).
+impl Links for TransformStreamData {
+    fn links(&self) -> [Option<usize>; 2] {
+        [Some(self.writable_handle), None]
+    }
+}
+
+impl Links for WriterData {
+    fn links(&self) -> [Option<usize>; 2] {
+        [Some(self.stream_handle), None]
+    }
+}
+
+/// Visit what the record of `id` names, if `wanted` takes the record.
+pub(super) fn trace_one<V: StreamRootVisitor>(
+    id: usize,
+    visitor: &mut V,
+    wanted: impl Fn(&mut dyn Judged) -> bool,
+) {
+    macro_rules! trace {
+        ($table:ident) => {
+            if let Some(record) = $table.lock().unwrap().get_mut(&id) {
+                if wanted(record) {
+                    record.data.trace(visitor);
+                    for link in record.data.links().into_iter().flatten() {
+                        visitor.visit_nanbox_u64_slot(&mut stream_value(link).to_bits());
+                    }
+                }
+                return;
+            }
+        };
+    }
+    trace!(WRITABLE_STREAMS);
+    trace!(TRANSFORM_STREAMS);
+    trace!(WRITERS);
+}
+
+/// Does the record of `id`, if there is one, satisfy `question`?
+pub(super) fn ask(id: usize, question: impl Fn(&dyn Judged) -> bool) -> bool {
+    macro_rules! ask {
+        ($table:ident) => {
+            ($table.lock().unwrap().get(&id)).is_some_and(|record| question(record))
+        };
+    }
+    ask!(WRITABLE_STREAMS) || ask!(TRANSFORM_STREAMS) || ask!(WRITERS)
+}
+
+/// The ids whose record satisfies `question`.
+pub(super) fn ids_where(question: impl Fn(&dyn Judged) -> bool) -> Vec<usize> {
+    let mut ids = Vec::new();
+    macro_rules! collect {
+        ($table:ident) => {
+            let table = $table.lock().unwrap();
+            ids.extend(
+                (table.iter())
+                    .filter(|(_, record)| question(*record))
+                    .map(|(&id, _)| id),
+            );
+        };
+    }
+    {
+        collect!(WRITABLE_STREAMS);
+    }
+    {
+        collect!(TRANSFORM_STREAMS);
+    }
+    {
+        collect!(WRITERS);
+    }
+    ids
+}
+
+/// Remove the records of `batch` (thread exit).
 pub(super) fn evict(batch: &[usize]) {
     use std::sync::PoisonError;
     let mut writables = WRITABLE_STREAMS
@@ -1445,18 +1726,15 @@ fn ensure_streams_thread_exit_hook() {
 
 /// #11471: an exiting thread's Web Streams records outlive its heap. The
 /// registries are process-global (ids from the shared `idalloc` band) and
-/// the `stdlib:streams` root scanner of every surviving thread visits every
-/// record, so a record holding the dead thread's callbacks, queued chunks,
-/// promises or error values would have those threads mark and rewrite freed
-/// (or reused) memory, and a later call on the id would run a dangling
-/// closure.
+/// no trace of a surviving thread judges them, so a later call on the id of
+/// a record that holds the dead thread's callbacks, queued chunks, promises or
+/// error values would run a dangling closure.
 ///
 /// A stream id is DEAD when its record holds an address in `freed`. Deadness
 /// then spreads along the links between records — stream <-> reader /
 /// writer, transform <-> its readable and writable sides — so no surviving
 /// record names an evicted id (which `idalloc` could otherwise hand to an
-/// unrelated stream). Every dead id then gets the same removal as a
-/// quarantine eviction. Expando values in `freed` drop alone (the record
+/// unrelated stream). Every dead id then loses its record. Expando values in `freed` drop alone (the record
 /// stays). The ids themselves are not recycled (a bounded band leak per dead
 /// stream; `idalloc` is left alone so this hook never takes its lock).
 ///
@@ -1474,6 +1752,7 @@ fn release_web_streams_in_freed_ranges(freed: &FreedRanges) {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for (&id, s) in g.iter_mut() {
+            let s = &mut s.data;
             known.insert(id);
             release_freed(&mut s.expando, freed);
             if let Some(writer) = s.writer_handle {
@@ -1492,14 +1771,12 @@ fn release_web_streams_in_freed_ranges(freed: &FreedRanges) {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for (&id, t) in g.iter_mut() {
+            let t = &mut t.data;
             known.insert(id);
             release_freed(&mut t.expando, freed);
             release_freed(&mut t.controller_expando, freed);
             links.push((id, t.writable_handle));
-            if freed.holds_i64(t.transform_cb)
-                || freed.holds_i64(t.flush_cb)
-                || freed.holds_bits(t.readable)
-            {
+            if t.holds_freed(freed) {
                 dead.insert(id);
             }
         }
@@ -1507,10 +1784,15 @@ fn release_web_streams_in_freed_ranges(freed: &FreedRanges) {
     {
         let mut g = WRITERS.lock().unwrap_or_else(PoisonError::into_inner);
         for (&id, w) in g.iter_mut() {
+            let w = &mut w.data;
             known.insert(id);
             release_freed(&mut w.expando, freed);
             links.push((id, w.stream_handle));
-            if promise(w.closed_promise) || promise(w.ready_promise) {
+            if promise(w.closed_promise)
+                || promise(w.ready_promise)
+                || promise(w.last_write)
+                || promise(w.pending_read)
+            {
                 dead.insert(id);
             }
         }
@@ -1567,16 +1849,8 @@ pub(crate) fn stream_registry_presence_for_test(id: usize) -> u32 {
 /// former transform side tables)?
 #[cfg(test)]
 pub(crate) fn transform_side_tables_hold_for_test(id: usize) -> bool {
-    with_rs(RsRef(id), |s| {
-        s.owner_transform.is_some() || s.parked_write_count() != 0 || s.deferred_job_count() != 0
-    })
-    .unwrap_or(false)
-        || with_ws(WsRef(id), |s| {
-            s.owner_transform.is_some()
-                || s.transform_pending_writes != 0
-                || s.transform_pending_close.is_some()
-        })
-        .unwrap_or(false)
+    with_rs(RsRef(id), |s| s.owner_transform.is_some()).unwrap_or(false)
+        || with_ws(WsRef(id), |s| s.owner_transform.is_some()).unwrap_or(false)
         || ts_exists(TsRef(id))
 }
 
@@ -1589,7 +1863,7 @@ pub(super) fn with_props<R>(
     macro_rules! try_table {
         ($table:expr_2021) => {
             if let Some(record) = $table.lock().ok()?.get_mut(&id) {
-                return Some(f(&mut record.props));
+                return Some(f(&mut record.access().props));
             }
         };
     }
@@ -1605,7 +1879,10 @@ pub(super) fn clear_props_in_freed_ranges(freed: &FreedRanges) {
         ($table:expr_2021) => {
             if let Ok(mut table) = $table.lock() {
                 for record in table.values_mut() {
-                    record.props.clear_if(|address| freed.contains(address));
+                    record
+                        .data
+                        .props
+                        .clear_if(|address| freed.contains(address));
                 }
             }
         };

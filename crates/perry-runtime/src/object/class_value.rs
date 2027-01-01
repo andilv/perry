@@ -176,7 +176,7 @@ struct ClassValueDir {
 /// an index by itself: it is an OFFSET from its band's base, so a directory is
 /// sized by how many ids of that band exist, never by the id's magnitude.
 /// (Indexing by the raw id made the first `0xFFFF_xxxx` builtin — fs.Stats,
-/// `0xFFFF_0070` — grow one directory to 16M pages: 128 MiB zero-filled.)
+/// `0xFFFF_0090` — grow one directory to 16M pages: 128 MiB zero-filled.)
 ///
 /// * band 0: compiled classes, `1..0x7FFF_FF00` — dense from 1 per program;
 /// * band 1: the runtime builtin band `0x7FFF_FF00..=0x7FFF_FFFF` (256 ids);
@@ -519,6 +519,7 @@ fn class_value_mint(class_id: u32) -> *mut ClosureHeader {
         install_declared_static_accessor_bytes(class_id, &key);
         install_declared_static_method_bytes(class_id, &key);
     }
+    super::class_registry::inherited_evaluation::replay_inherited_statics(class_id);
     ptr
 }
 
@@ -567,9 +568,12 @@ fn holds_intrinsic(class_id: u32, key: &str) -> bool {
 /// own-property object with every other own data property — so `C.name` and
 /// `x.constructor.name` are one lookup in that object's shape. A static
 /// method or accessor of the same name is the class's own property instead,
-/// and a static field or `defineProperty` of that name replaces it.
+/// at the place of the intrinsic one, and a static field or `defineProperty`
+/// of that name replaces it.
 fn install_intrinsic_own_data(class_id: u32, key: &str) {
     if static_member_owns(class_id, key) {
+        install_declared_static_accessor_bytes(class_id, key.as_bytes());
+        install_declared_static_method_bytes(class_id, key.as_bytes());
         return;
     }
     let Some(value) = intrinsic_own_data_value(class_id, key) else {
@@ -616,10 +620,10 @@ pub(crate) fn note_intrinsic_registration_bytes(class_id: u32, key: &[u8]) {
     if super::class_registry::class_registered_static_accessor_ptrs_bytes(class_id, key).is_some() {
         install_declared_static_accessor_bytes(class_id, key);
     }
-    if let Ok(key) = std::str::from_utf8(key) {
-        if INTRINSIC_OWN_DATA_KEYS.contains(&key) {
-            note_intrinsic_key_registration(class_id, key);
-        }
+    if let Ok(key) = std::str::from_utf8(key)
+        && INTRINSIC_OWN_DATA_KEYS.contains(&key)
+    {
+        note_intrinsic_key_registration(class_id, key);
     }
     install_declared_static_method_bytes(class_id, key);
 }
@@ -873,10 +877,12 @@ pub unsafe extern "C" fn js_class_static_call_guard(
     match super::class_registry::lookup_static_method_owner(cid, name) {
         Some((found, (func_ptr, ..))) if func_ptr == body as usize => {
             let one_link = found == cid || static_parent_class_id(cid) == Some(found);
-            if let Some(m) = memo {
-                if owner != 0 && found == owner && one_link {
-                    arm_static_call_memo(m, cid, owner);
-                }
+            if let Some(m) = memo
+                && owner != 0
+                && found == owner
+                && one_link
+            {
+                arm_static_call_memo(m, cid, owner);
             }
             1
         }
@@ -1135,6 +1141,14 @@ pub(crate) fn class_decl_prototype_link_store(
     class_id: u32,
     proto: *mut super::ObjectHeader,
 ) -> *mut super::ObjectHeader {
+    // A compiled class's prototype object carries the holder id, never the
+    // class's own id (`class_registry::holder_id`).
+    debug_assert!(
+        proto.is_null()
+            || super::class_registry::holder_id(class_id) == class_id
+            || unsafe { (*proto).class_id } != class_id,
+        "class {class_id}'s prototype object carries the class's own id"
+    );
     let previous = class_decl_prototype_link(class_id);
     let closure = class_value_ptr(class_id);
     let bits = crate::value::POINTER_TAG | (proto as u64 & crate::value::POINTER_MASK);
@@ -1330,9 +1344,11 @@ pub unsafe extern "C" fn js_class_static_field_put(
     name_len: i64,
     value: f64,
 ) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let value = scope.root_nanbox_f64(value);
     let key = crate::string::js_string_from_bytes(name_ptr, name_len as u32);
     let receiver = class_value_ptr(class_id as u32) as *mut crate::object::ObjectHeader;
-    crate::object::js_object_set_field_by_name(receiver, key, value);
+    crate::object::js_object_set_field_by_name(receiver, key, value.get_nanbox_f64());
 }
 
 /// The address of class `class_id`'s [[Prototype]] (0 when null): the
@@ -1569,6 +1585,7 @@ fn install_declared_static_accessor_bytes(class_id: u32, name: &[u8]) {
                 true,
                 name,
                 setter_length,
+                Some(class_value(class_id)),
             )
             .to_bits()
         }
@@ -1652,6 +1669,20 @@ pub(crate) fn class_static_define_accessor_bytes(
     };
 }
 
+/// The state of an evaluation that `closure`, the function object of a class,
+/// holds ([`CLASS_EVALUATION_STATE_SLOT`]).
+pub(crate) unsafe fn evaluation_state(closure: *mut ClosureHeader) -> u64 {
+    *crate::closure::closure_capture_slots_mut(closure).add(CLASS_EVALUATION_STATE_SLOT)
+}
+
+/// This agent's function object of `class_id`, in evaluation `state`.
+pub(crate) unsafe fn class_value_in_state(class_id: u32, state: u64) -> *mut ClosureHeader {
+    let closure = class_value_ptr(class_id);
+    // GC_STORE_AUDIT(POINTER_FREE): the state is an INTERNAL_WORD_TAG integer.
+    *crate::closure::closure_capture_slots_mut(closure).add(CLASS_EVALUATION_STATE_SLOT) = state;
+    closure
+}
+
 /// Change the attributes of class `class_id`'s own accessor `name`.
 pub(crate) fn class_static_set_accessor_attrs(
     class_id: u32,
@@ -1677,6 +1708,34 @@ pub(crate) fn class_static_accessor_names_bytes(class_id: u32) -> Vec<Vec<u8>> {
     unsafe { crate::closure::props::bag_accessor_names_bytes(ptr) }
 }
 
+/// Run a static accessor's compiled body, whose `this` is armed, with `home`
+/// as its private and capture owner. Once a class is evaluated again, `this`
+/// can be another evaluation of it, and so can the brand of the calling body:
+/// the lexical brand then names `home`.
+pub(crate) fn run_static_accessor_at(home: f64, this: f64, body: impl FnOnce() -> f64) -> f64 {
+    let mark = crate::exception::frame_mark();
+    let branded = crate::object::field_get_set::template_evaluated_again()
+        && (this.to_bits() != home.to_bits()
+            || crate::object::field_get_set::private_lexical_brand_depth() != 0);
+    if branded {
+        let class_id = if super::class_registry::is_class_object_value(home) {
+            let object = crate::JSValue::from_bits(home.to_bits()).as_pointer();
+            crate::object::object_member_class_id(object)
+        } else {
+            super::class_ref_id(home).unwrap_or(0)
+        };
+        crate::object::field_get_set::static_lexical_brand_push(mark, home, this, class_id);
+    }
+    crate::object::this_binding::static_private_owner_push_at(mark, home);
+    let result = body();
+    crate::object::static_private_owner_pop();
+    if branded {
+        crate::object::field_get_set::private_lexical_brand_pop();
+    }
+    crate::object::static_this_disarm();
+    result
+}
+
 /// Run a class static accessor's getter for `receiver`. The compiled
 /// ClassBody entry takes the static convention: `this` is armed (the class
 /// the read started from — a stashed override — or `receiver`) and the
@@ -1692,12 +1751,8 @@ pub(crate) unsafe fn class_static_accessor_call_get(
     let this = crate::object::field_get_set::accessor_receiver_override_take().unwrap_or(receiver);
     if acc.static_get != 0 {
         crate::object::static_this_arm_if_unarmed(this);
-        crate::object::static_private_owner_push(receiver);
         let f = crate::closure::body_call::js_bare_body_fn!(acc.static_get as *const u8;);
-        let result = f();
-        crate::object::static_private_owner_pop();
-        crate::object::static_this_disarm();
-        return result;
+        return run_static_accessor_at(receiver, this, f);
     }
     if acc.get != 0 {
         return f64::from_bits(crate::object::invoke_accessor_getter(acc.get, this).bits());
@@ -1716,11 +1771,8 @@ pub(crate) unsafe fn class_static_accessor_call_set(
 ) -> bool {
     if acc.static_set != 0 {
         crate::object::static_this_arm_if_unarmed(receiver);
-        crate::object::static_private_owner_push(receiver);
         let f = crate::closure::body_call::js_bare_body_fn!(acc.static_set as *const u8; value);
-        let _ = f(value);
-        crate::object::static_private_owner_pop();
-        crate::object::static_this_disarm();
+        run_static_accessor_at(receiver, receiver, || f(value));
         return true;
     }
     if acc.set != 0 {
@@ -1878,6 +1930,19 @@ pub(crate) fn class_static_entries(class_id: u32) -> Vec<(String, f64)> {
     let ptr = class_value_ptr(class_id) as usize;
     // SAFETY: as above.
     unsafe { crate::closure::props::bag_snapshot(ptr) }
+}
+
+/// Class `class_id`'s own enumerable string keys, data and accessor alike, in
+/// creation order: a key redefined as the other kind keeps its place.
+pub(crate) fn class_static_enumerable_names(class_id: u32) -> Vec<String> {
+    let ptr = class_value_ptr(class_id) as usize;
+    // SAFETY: as above.
+    let mut names = unsafe { crate::closure::props::bag_own_key_names(ptr) };
+    names.retain(|name| match class_static_own_accessor(class_id, name) {
+        Some((_, enumerable, _)) => enumerable,
+        None => !super::class_registry::class_static_key_is_non_enumerable(class_id, name),
+    });
+    names
 }
 
 #[cfg(test)]

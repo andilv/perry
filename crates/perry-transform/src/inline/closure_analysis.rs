@@ -102,10 +102,9 @@ pub fn body_references_dynamic_this(stmts: &[Stmt]) -> bool {
             captures_new_target,
             ..
         } = expr
+            && (*captures_this || *captures_new_target)
         {
-            if *captures_this || *captures_new_target {
-                return true;
-            }
+            return true;
         }
         let mut found = false;
         walk_expr_children(expr, &mut |child| {
@@ -164,7 +163,17 @@ pub fn body_references_dynamic_this(stmts: &[Stmt]) -> bool {
 /// mis-bound `this` inside a nested function.
 pub fn method_body_blocks_this_substitution(stmts: &[Stmt]) -> bool {
     fn check_expr(expr: &Expr) -> bool {
-        if matches!(expr, Expr::NewTarget | Expr::Closure { .. }) {
+        // A guarded class environment finds its evaluation through the frame's
+        // receiver, which no substitution of `Expr::This` replaces.
+        if matches!(
+            expr,
+            Expr::NewTarget
+                | Expr::Closure { .. }
+                | Expr::ClassEnvGet { guarded: true, .. }
+                | Expr::ClassEnvSet { guarded: true, .. }
+                | Expr::ClassEnvCurrent { .. }
+                | Expr::ClassCaptureValue { .. }
+        ) {
             return true;
         }
         let mut found = false;
@@ -633,10 +642,10 @@ pub fn has_simple_control_flow(stmts: &[Stmt]) -> bool {
                 if !has_simple_control_flow(then_branch) {
                     return false;
                 }
-                if let Some(else_b) = else_branch {
-                    if !has_simple_control_flow(else_b) {
-                        return false;
-                    }
+                if let Some(else_b) = else_branch
+                    && !has_simple_control_flow(else_b)
+                {
+                    return false;
                 }
             }
             Stmt::While { .. }
@@ -842,11 +851,85 @@ pub fn find_max_local_id(stmts: &[Stmt]) -> LocalId {
     max_id
 }
 
+/// Every binding the function itself introduces: `let`/`const` declarations
+/// (including a `for` init and a `catch` param) and any id the lowering has
+/// already marked for boxing.
+///
+/// These are exactly the ids that do not exist in a caller's scope, so a
+/// closure capturing one of them cannot survive having the body cloned into a
+/// call site — see the closure guard in [`super::analysis::is_inlinable`].
+pub fn collect_declared_local_ids(stmts: &[Stmt], out: &mut std::collections::HashSet<LocalId>) {
+    for s in stmts {
+        match s {
+            Stmt::Let { id, .. } => {
+                out.insert(*id);
+            }
+            Stmt::PreallocateBoxes(ids) | Stmt::PreallocateTdzBoxes(ids) => {
+                out.extend(ids.iter().copied());
+            }
+            // A release *references* its ids (they are captures of the step
+            // closure body it sits in); it declares nothing.
+            Stmt::ReleaseBoxes(_) => {}
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                collect_declared_local_ids(then_branch, out);
+                if let Some(else_branch) = else_branch {
+                    collect_declared_local_ids(else_branch, out);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+                collect_declared_local_ids(body, out);
+            }
+            Stmt::For { init, body, .. } => {
+                if let Some(init) = init {
+                    collect_declared_local_ids(std::slice::from_ref(init.as_ref()), out);
+                }
+                collect_declared_local_ids(body, out);
+            }
+            Stmt::Labeled { body, .. } => {
+                collect_declared_local_ids(std::slice::from_ref(body.as_ref()), out);
+            }
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+                ..
+            } => {
+                collect_declared_local_ids(body, out);
+                if let Some(catch) = catch {
+                    if let Some((id, _)) = &catch.param {
+                        out.insert(*id);
+                    }
+                    collect_declared_local_ids(&catch.body, out);
+                }
+                if let Some(finally) = finally {
+                    collect_declared_local_ids(finally, out);
+                }
+            }
+            Stmt::Switch { cases, .. } => {
+                for case in cases {
+                    collect_declared_local_ids(&case.body, out);
+                }
+            }
+            Stmt::Expr(_)
+            | Stmt::Return(_, _)
+            | Stmt::Throw(_)
+            | Stmt::Break
+            | Stmt::Continue
+            | Stmt::LabeledBreak(_)
+            | Stmt::LabeledContinue(_) => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perry_hir::types::Type;
     use perry_hir::Param;
+    use perry_hir::types::Type;
     use std::collections::HashSet;
 
     fn param(id: LocalId) -> Param {
@@ -858,6 +941,7 @@ mod tests {
             default: None,
             decorators: Vec::new(),
             is_rest: false,
+            optional: false,
             arguments_object: None,
         }
     }
@@ -958,79 +1042,5 @@ mod tests {
         )];
         let param_ids: HashSet<LocalId> = [1].into_iter().collect();
         assert!(body_contains_closure_capturing(&body, &param_ids));
-    }
-}
-
-/// Every binding the function itself introduces: `let`/`const` declarations
-/// (including a `for` init and a `catch` param) and any id the lowering has
-/// already marked for boxing.
-///
-/// These are exactly the ids that do not exist in a caller's scope, so a
-/// closure capturing one of them cannot survive having the body cloned into a
-/// call site — see the closure guard in [`super::analysis::is_inlinable`].
-pub fn collect_declared_local_ids(stmts: &[Stmt], out: &mut std::collections::HashSet<LocalId>) {
-    for s in stmts {
-        match s {
-            Stmt::Let { id, .. } => {
-                out.insert(*id);
-            }
-            Stmt::PreallocateBoxes(ids) | Stmt::PreallocateTdzBoxes(ids) => {
-                out.extend(ids.iter().copied());
-            }
-            // A release *references* its ids (they are captures of the step
-            // closure body it sits in); it declares nothing.
-            Stmt::ReleaseBoxes(_) => {}
-            Stmt::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                collect_declared_local_ids(then_branch, out);
-                if let Some(else_branch) = else_branch {
-                    collect_declared_local_ids(else_branch, out);
-                }
-            }
-            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
-                collect_declared_local_ids(body, out);
-            }
-            Stmt::For { init, body, .. } => {
-                if let Some(init) = init {
-                    collect_declared_local_ids(std::slice::from_ref(init.as_ref()), out);
-                }
-                collect_declared_local_ids(body, out);
-            }
-            Stmt::Labeled { body, .. } => {
-                collect_declared_local_ids(std::slice::from_ref(body.as_ref()), out);
-            }
-            Stmt::Try {
-                body,
-                catch,
-                finally,
-                ..
-            } => {
-                collect_declared_local_ids(body, out);
-                if let Some(catch) = catch {
-                    if let Some((id, _)) = &catch.param {
-                        out.insert(*id);
-                    }
-                    collect_declared_local_ids(&catch.body, out);
-                }
-                if let Some(finally) = finally {
-                    collect_declared_local_ids(finally, out);
-                }
-            }
-            Stmt::Switch { cases, .. } => {
-                for case in cases {
-                    collect_declared_local_ids(&case.body, out);
-                }
-            }
-            Stmt::Expr(_)
-            | Stmt::Return(_, _)
-            | Stmt::Throw(_)
-            | Stmt::Break
-            | Stmt::Continue
-            | Stmt::LabeledBreak(_)
-            | Stmt::LabeledContinue(_) => {}
-        }
     }
 }

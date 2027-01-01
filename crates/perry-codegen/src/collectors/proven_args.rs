@@ -20,8 +20,8 @@ use std::collections::{HashMap, HashSet};
 use perry_hir::types::Type;
 use perry_hir::{Class, Expr, Function, Stmt};
 
-use super::ptr_shape::{chain_admissible, chain_classes, chain_field_names, PtrShapeLocal};
 use super::ModuleDispatchFacts;
+use super::ptr_shape::{PtrShapeLocal, chain_admissible, chain_classes, chain_field_names};
 
 /// One parameter proven by the call-site guard on entry to `$pshape_args`.
 #[derive(Debug, Clone)]
@@ -62,7 +62,8 @@ pub(crate) fn method_proven_shape_args(
     classes: &HashMap<String, &Class>,
     visible_class_names: &HashSet<&str>,
 ) -> Option<ProvenShapeArgPlan> {
-    if !super::ptr_shape::ptr_shape_locals_enabled()
+    if !crate::linker::builds_for_speed()
+        || !super::ptr_shape::ptr_shape_locals_enabled()
         || method.is_async
         || method.is_generator
         || method.was_plain_async
@@ -146,6 +147,14 @@ fn class_fields_cover(
     !fields.is_empty() && field_reads.is_subset(&fields)
 }
 
+/// One argument of a method call.
+pub(crate) struct ArgRoute<'a> {
+    pub(crate) method: &'a str,
+    pub(crate) param_index: usize,
+    pub(crate) arg: &'a Expr,
+    pub(crate) call_args: &'a [Expr],
+}
+
 /// Check the caller-side provenance and alias terms for one guarded route.
 ///
 /// A route may only be admitted when the clone preserves containment for the
@@ -157,17 +166,18 @@ fn class_fields_cover(
 /// happen before the publication"), which a per-local map cannot express, so
 /// the only sound reading of a publishing clone is that no caller-side
 /// containment fact survives it at all.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn route_preserves_argument_containment(
     module_dispatch: &ModuleDispatchFacts,
     candidates: &HashMap<u32, String>,
     roots: &HashMap<u32, u32>,
     receiver_root: Option<u32>,
     owner_class: Option<&str>,
-    method: &str,
-    param_index: usize,
-    arg: &Expr,
-    call_args: &[Expr],
+    ArgRoute {
+        method,
+        param_index,
+        arg,
+        call_args,
+    }: ArgRoute<'_>,
 ) -> bool {
     let Expr::LocalGet(id) = arg else {
         return false;

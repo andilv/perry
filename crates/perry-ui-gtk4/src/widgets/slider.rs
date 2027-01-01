@@ -1,14 +1,14 @@
-use super::input::{quietly, OnChange};
+use super::input::{OnChange, quietly};
 use gtk4::prelude::*;
 use gtk4::{Adjustment, Orientation, Scale};
 use perry_ui::geisterhand::{self, Event, Widget};
 
 /// Set the value of an existing slider widget.
 pub fn set_value(handle: i64, value: f64) {
-    if let Some(widget) = super::get_widget(handle) {
-        if let Some(scale) = widget.downcast_ref::<Scale>() {
-            quietly(|| scale.set_value(value));
-        }
+    if let Some(widget) = super::get_widget(handle)
+        && let Some(scale) = widget.downcast_ref::<Scale>()
+    {
+        quietly(|| scale.set_value(value));
     }
 }
 

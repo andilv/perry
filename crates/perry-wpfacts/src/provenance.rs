@@ -18,7 +18,7 @@
 //!   template node.
 //! - `add@<file:line>`: a birth or direct add (generation, natives).
 
-use crate::model::{Cons, Key, Model, NodeId, Tok, NO_NODE, TOP};
+use crate::model::{Cons, Key, Model, NO_NODE, NodeId, TOP, Tok};
 use std::io::Write;
 use std::panic::Location;
 
@@ -136,8 +136,16 @@ impl Prov {
     }
 }
 
-fn short(f: &str) -> &str {
-    f.rsplit_once("src/").map_or(f, |(_, x)| x)
+pub(crate) fn short(f: &str) -> std::borrow::Cow<'_, str> {
+    let path = f
+        .rsplit_once("src/")
+        .or_else(|| f.rsplit_once("src\\"))
+        .map_or(f, |(_, x)| x);
+    if path.contains('\\') {
+        path.replace('\\', "/").into()
+    } else {
+        path.into()
+    }
 }
 
 impl Model {
@@ -300,9 +308,13 @@ impl Model {
         // shared run.
         for (&(k, l, t, v), &i) in self.sum.inst_key.iter() {
             let f = self.sum.insts[i as usize].f;
-            let _ = match v {
-                crate::summary::NO_VAL => writeln!(out, "I {i} {k} {f} {t} {l} -"),
-                v => writeln!(out, "I {i} {k} {f} {t} {l} {v}"),
+            let l = match k {
+                9 => self.sum.shared_ctx[l as usize].0,
+                _ => l,
+            };
+            let _ = match v.recorder_code() {
+                None => writeln!(out, "I {i} {k} {f} {t} {l} -"),
+                Some(v) => writeln!(out, "I {i} {k} {f} {t} {l} {v}"),
             };
         }
         for n in 0..self.nodes.len() {
@@ -540,7 +552,8 @@ fn cons_call(c: &Cons) -> Option<u32> {
         Cons::Call { call }
         | Cons::CallThis { call, .. }
         | Cons::New { call }
-        | Cons::NewProgram { call }
+        | Cons::NewViewSpecies { call, .. }
+        | Cons::NewProgram { call, .. }
         | Cons::ReflectNew { call, .. }
         | Cons::ReflectNewTarget { call, .. }
         | Cons::NewNamed { call, .. }
@@ -700,37 +713,37 @@ impl Model {
                 self.prov_edge_text("e", src, n)
             );
             // A Symbol arrival: the node's and the source's Symbol identities.
-            if let WVal::Prim(b) = v {
-                if b & crate::model::prim::SYMBOL != 0 {
-                    let sy = |m: &Self, x: NodeId| -> String {
-                        if x == NO_NODE || x as usize >= m.nodes.len() {
-                            return "-".into();
-                        }
-                        match m.nodes[x as usize].syms {
-                            crate::model::STRS_NONE => "none".into(),
-                            s if s < crate::model::STRS_SET0 => format!("TOP({s})"),
-                            s => m
-                                .str_atoms(s)
-                                .iter()
-                                .map(|&a| {
-                                    m.atoms
-                                        .get(a as usize)
-                                        .map_or("?".to_string(), |s| s.to_string())
-                                })
-                                .collect::<Vec<_>>()
-                                .join(","),
-                        }
-                    };
-                    eprintln!("WHY SYMS n{n}={} src n{src}={}", sy(self, n), sy(self, src));
-                }
+            if let WVal::Prim(b) = v
+                && b & crate::model::prim::SYMBOL != 0
+            {
+                let sy = |m: &Self, x: NodeId| -> String {
+                    if x == NO_NODE || x as usize >= m.nodes.len() {
+                        return "-".into();
+                    }
+                    match m.nodes[x as usize].syms {
+                        crate::model::STRS_NONE => "none".into(),
+                        s if s < crate::model::STRS_SET0 => format!("TOP({s})"),
+                        s => m
+                            .str_atoms(s)
+                            .iter()
+                            .map(|&a| {
+                                m.atoms
+                                    .get(a as usize)
+                                    .map_or("?".to_string(), |s| s.to_string())
+                            })
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    }
+                };
+                eprintln!("WHY SYMS n{n}={} src n{src}={}", sy(self, n), sy(self, src));
             }
             // `PERRY_FACTS_WHY_CHAIN_TOK=<tok>` (diagnostic): the token's
             // first-arrival chain into the selected node.
-            if let WVal::Tok(t) = v {
-                if env("PERRY_FACTS_WHY_CHAIN_TOK").and_then(|s| s.parse::<Tok>().ok()) == Some(t) {
-                    let header = format!("WHY solve={solve} CHAIN n{n} value={}", self.why_val(v));
-                    self.why_emit(header, n, vec![v], false);
-                }
+            if let WVal::Tok(t) = v
+                && env("PERRY_FACTS_WHY_CHAIN_TOK").and_then(|s| s.parse::<Tok>().ok()) == Some(t)
+            {
+                let header = format!("WHY solve={solve} CHAIN n{n} value={}", self.why_val(v));
+                self.why_emit(header, n, vec![v], false);
             }
         }
         if check {
@@ -783,16 +796,16 @@ impl Model {
             let shown = self.why_fn(n);
             let w = self.prov.as_mut().and_then(|p| p.why.as_mut()).unwrap();
             w.sel_checked.insert(n);
-            if let Some(fname) = fname {
-                if let Some(i) = w.sel.iter().position(|s| {
+            if let Some(fname) = fname
+                && let Some(i) = w.sel.iter().position(|s| {
                     s.node.is_none() && fname.contains(s.fnsub.as_str()) && s.what == label
-                }) {
-                    w.sel_nodes.insert(n, i);
-                    eprintln!(
-                        "WHY select n{n} solve={} fn={shown} label={label} sel={} by=label",
-                        w.solve, w.sel[i].raw
-                    );
-                }
+                })
+            {
+                w.sel_nodes.insert(n, i);
+                eprintln!(
+                    "WHY select n{n} solve={} fn={shown} label={label} sel={} by=label",
+                    w.solve, w.sel[i].raw
+                );
             }
         }
         let w = self.prov.as_mut().and_then(|p| p.why.as_mut()).unwrap();
@@ -864,7 +877,7 @@ impl Model {
             .filter(|a| !had.contains(a))
             .collect();
         for a in add {
-            self.why_note(n, WVal::Str(a as u32), src, false, loc);
+            self.why_note(n, WVal::Str(a), src, false, loc);
         }
     }
 
@@ -879,16 +892,16 @@ impl Model {
             .unwrap_or(crate::model::NO_FN);
         // An instance slot: its function is its original's.
         let mut pre = String::new();
-        if f == crate::model::NO_FN {
-            if let Some(&o) = w.inst_orig.get(&n) {
-                f = self
-                    .node_fn
-                    .get(o as usize)
-                    .copied()
-                    .unwrap_or(crate::model::NO_FN);
-                let l = self.labels.get(o as usize).copied().unwrap_or("?");
-                pre = format!("of-n{o}:{l}@");
-            }
+        if f == crate::model::NO_FN
+            && let Some(&o) = w.inst_orig.get(&n)
+        {
+            f = self
+                .node_fn
+                .get(o as usize)
+                .copied()
+                .unwrap_or(crate::model::NO_FN);
+            let l = self.labels.get(o as usize).copied().unwrap_or("?");
+            pre = format!("of-n{o}:{l}@");
         }
         if f == crate::model::NO_FN {
             return if pre.is_empty() { "-".into() } else { pre };
@@ -1286,7 +1299,11 @@ impl Model {
                 eprintln!(
                     "WHY solve={solve} MINT c{id} for={tok} reason={reason} while={rule} touch-from-model-call={} by={} src={} src-in={}",
                     from.map_or("-".to_string(), |x| format!("c{x}")),
-                    if m.by == u32::MAX { "-".to_string() } else { format!("c{}", m.by) },
+                    if m.by == u32::MAX {
+                        "-".to_string()
+                    } else {
+                        format!("c{}", m.by)
+                    },
                     self.why_node(m.src),
                     in_calls(m.src)
                 );
@@ -1452,7 +1469,10 @@ impl Model {
             "WHY solve={solve} HOLD kind={kind} site={} fn={fname} start=n{start} rule={rule} work={work} values={} reason={}",
             self.why_site(call),
             vals.len(),
-            self.reasons.get(reason as usize).map_or("-", |s| s.as_str()).replace(char::is_whitespace, "_")
+            self.reasons
+                .get(reason as usize)
+                .map_or("-", |s| s.as_str())
+                .replace(char::is_whitespace, "_")
         );
         self.why_emit(header, start, vals, stop);
     }
@@ -1481,7 +1501,10 @@ impl Model {
         eprintln!(
             "WHY solve={solve} HOLDSRC kind={kind} site={} fn={fname} start=n{start} tok={tok} work={work} reason={}",
             self.why_site(call),
-            self.reasons.get(reason as usize).map_or("-", |s| s.as_str()).replace(char::is_whitespace, "_")
+            self.reasons
+                .get(reason as usize)
+                .map_or("-", |s| s.as_str())
+                .replace(char::is_whitespace, "_")
         );
     }
 
@@ -1556,7 +1579,10 @@ impl Model {
             self.why_site(p.call),
             p.start,
             vals.len(),
-            self.reasons.get(p.reason as usize).map_or("-", |s| s.as_str()).replace(char::is_whitespace, "_")
+            self.reasons
+                .get(p.reason as usize)
+                .map_or("-", |s| s.as_str())
+                .replace(char::is_whitespace, "_")
         );
         self.why_emit(header, p.start, vals, true);
     }
@@ -1591,7 +1617,9 @@ impl Model {
         }
         self.why_calls(solve, &hops);
         if more > 0 {
-            eprintln!("WHY solve={solve} MORE values={more} hops={more_hops} (chains of the other values not printed)");
+            eprintln!(
+                "WHY solve={solve} MORE values={more} hops={more_hops} (chains of the other values not printed)"
+            );
         }
         let (recs, nodes) = self
             .prov

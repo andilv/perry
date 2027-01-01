@@ -1,16 +1,24 @@
 //! Admission must be live for evaluated heritage, while the family and
 //! original CommonJS syntax remain separate necessary proofs.
 use super::*;
-use crate::layout_families::{compute, ProgramLayouts};
+use crate::layout_families::{ProgramLayouts, compute};
 use perry_hir::Module;
 use std::collections::BTreeMap;
 
 fn module(path: &str, source: &str, offset: u32) -> Module {
     let ast = perry_parser::parse_typescript(source, path).unwrap();
+    // The text of a class is cut from the source that is set here.
+    perry_hir::set_current_module_source(source.to_string());
     let mut hir = perry_hir::lower_module(&ast, path, path).unwrap();
+    perry_hir::clear_current_module_source();
     for c in &mut hir.classes {
         c.id += offset;
     }
+    hir.class_source_text = hir
+        .class_source_text
+        .drain()
+        .map(|(id, text)| (id + offset, text))
+        .collect();
     for import in &mut hir.imports {
         import.resolved_path = Some(import.source.clone());
     }
@@ -22,12 +30,12 @@ fn fixture() -> (Module, ProgramLayouts, u32) {
         "export class Base { constructor() { this.base = 1; } }",
         100,
     );
-    let leaf = module("/leaf", "import {Base} from '/base'; class Leaf extends Base { constructor() { super(); this.leaf = 2; } own() { return this.leaf; } }", 200);
-    let layouts = compute(
-        [("/base", &base), ("/leaf", &leaf)].into_iter(),
-        true,
-        &BTreeMap::new(),
+    let leaf = module(
+        "/leaf",
+        "import {Base} from '/base'; class Leaf extends Base { constructor() { super(); this.leaf = 2; } own() { return this.leaf; } }",
+        200,
     );
+    let layouts = compute([("/base", &base), ("/leaf", &leaf)], true, &BTreeMap::new());
     (leaf, layouts, base.classes[0].id)
 }
 fn births(hir: &Module, layouts: &ProgramLayouts) -> Vec<ModuleBirth> {
@@ -108,7 +116,11 @@ fn run_once_program_proof_is_revoked_by_loader_escape_or_repeated_structure() {
         "export class Base { constructor() { this.base = 1; } }",
         100,
     );
-    let mut leaf = module("/leaf", "import {Base} from '/base'; class Leaf extends Base { constructor() { super(); this.leaf = 2; } own() { return this.leaf; } }", 200);
+    let mut leaf = module(
+        "/leaf",
+        "import {Base} from '/base'; class Leaf extends Base { constructor() { super(); this.leaf = 2; } own() { return this.leaf; } }",
+        200,
+    );
     base.class_family_syntax = Some(perry_hir::ir::ClassFamilySyntax::default());
     leaf.class_family_syntax = Some(perry_hir::ir::ClassFamilySyntax {
         run_once_classes: ["Leaf".into()].into(),
@@ -134,11 +146,40 @@ fn run_once_program_proof_is_revoked_by_loader_escape_or_repeated_structure() {
         .run_once_classes
         .clear();
     assert!(!proof(&base, &leaf).run_once_evaluated.contains(&cid));
+    // Two classes under one name: one is evaluated once, the other at each
+    // call. The name means the first, also when the second is registered
+    // under it.
+    for outside in ["", "typeof Leaf;"] {
+        let source = format!(
+            "import {{Base}} from '/base'; let hold; {outside} \
+             (function () {{ class Leaf extends Base {{ first() {{}} }} hold = Leaf; }})(); \
+             function make() {{ const Leaf = class extends Base {{ later() {{}} }}; return Leaf; }} \
+             make(); make();"
+        );
+        let mut two = module("/leaf", &source, 200);
+        let ast = perry_parser::parse_typescript(&source, "/leaf").unwrap();
+        two.class_family_syntax = Some(perry_hir::ir::ClassFamilySyntax {
+            run_once_classes: perry_hir::lower::run_once_class_names(&ast),
+            ..Default::default()
+        });
+        let once = proof(&base, &two).run_once_evaluated;
+        let found: Vec<&str> = two
+            .classes
+            .iter()
+            .filter(|c| once.contains(&c.id))
+            .map(|c| c.methods[0].name.as_str())
+            .collect();
+        assert_eq!(found, ["first"], "{outside}");
+    }
 }
 
 #[test]
 fn local_evaluated_heritage_keeps_its_ordinary_birth_path() {
-    let mut hir = module("/same", "class Base { constructor() { this.base = 1; } } class Leaf extends Base { constructor() { super(); this.leaf = 2; } own() { return this.leaf; } }", 300);
+    let mut hir = module(
+        "/same",
+        "class Base { constructor() { this.base = 1; } } class Leaf extends Base { constructor() { super(); this.leaf = 2; } own() { return this.leaf; } }",
+        300,
+    );
     let leaf = hir.classes.iter_mut().find(|c| c.name == "Leaf").unwrap();
     let cid = leaf.id;
     leaf.extends_expr = Some(Box::new(perry_hir::Expr::ClassRef("Base".into())));
@@ -149,9 +190,11 @@ fn local_evaluated_heritage_keeps_its_ordinary_birth_path() {
     let layouts = compute([("/same", &hir)], true, &BTreeMap::new());
     assert!(layouts.families.contains_key(&cid));
     assert!(!layouts.run_once_evaluated.contains(&cid));
-    assert!(!births(&hir, &layouts)
-        .iter()
-        .any(|b| matches!(b.shape.proto, BirthProto::Prototype(id, _) if id == cid)));
+    assert!(
+        !births(&hir, &layouts)
+            .iter()
+            .any(|b| matches!(b.shape.proto, BirthProto::Prototype(id, _) if id == cid))
+    );
 }
 #[cfg(not(feature = "native-frontend-host"))]
 #[test]
@@ -235,14 +278,12 @@ fn methods_past_slot_31_get_constfn_births() {
     );
     let leaf = module(
         "/leaf",
-        &format!("import {{Base}} from '/base'; class Leaf extends Base {{ constructor() {{ super(); this.leaf = 2; }} {methods} }}"),
+        &format!(
+            "import {{Base}} from '/base'; class Leaf extends Base {{ constructor() {{ super(); this.leaf = 2; }} {methods} }}"
+        ),
         200,
     );
-    let layouts = compute(
-        [("/base", &base), ("/leaf", &leaf)].into_iter(),
-        true,
-        &BTreeMap::new(),
-    );
+    let layouts = compute([("/base", &base), ("/leaf", &leaf)], true, &BTreeMap::new());
     let result = births(&leaf, &layouts);
     assert_eq!(result.len(), 1);
     let shape = &result[0].shape;

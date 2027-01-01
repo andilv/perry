@@ -4,13 +4,36 @@
 //! Pure mechanical move — match arm bodies are verbatim copies, called from
 //! `lower_expr`'s outer dispatch.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use perry_hir::Expr;
 
 use crate::nanbox::double_literal;
 use crate::types::{DOUBLE, I32, I64};
 
-use super::{lower_expr, nanbox_pointer_inline, nanbox_string_inline, unbox_to_i64, FnCtx};
+use super::{
+    FnCtx, lower_expr, nanbox_pointer_inline, nanbox_string_inline, unbox_pointer_or_null,
+};
+
+/// `Buffer.from(data, second, length?)`, resolved by the runtime.
+fn lower_buffer_from_args(
+    ctx: &mut FnCtx<'_>,
+    data: &Expr,
+    second: &Expr,
+    length: Option<&Expr>,
+) -> Result<String> {
+    let operands = [data, second, length.unwrap_or(&Expr::Undefined)];
+    let (values, group) = crate::lower_call::lower_operand_list_rooted(ctx, &operands)?;
+    let args = [
+        (DOUBLE, values[0].as_str()),
+        (DOUBLE, values[1].as_str()),
+        (DOUBLE, values[2].as_str()),
+    ];
+    let blk = ctx.block();
+    let buf_handle = blk.call(I64, "js_buffer_from_args", &args);
+    let result = nanbox_pointer_inline(blk, &buf_handle);
+    group.release(ctx);
+    Ok(result)
+}
 
 pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
     match expr {
@@ -92,8 +115,8 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             let url_box = rooted_values[0].clone();
             let auth_box = rooted_values[1].clone();
             let blk = ctx.block();
-            let url_ptr = blk.call(I64, "js_get_string_pointer_unified", &[(DOUBLE, &url_box)]);
-            let auth_ptr = blk.call(I64, "js_get_string_pointer_unified", &[(DOUBLE, &auth_box)]);
+            let url_ptr = super::helpers::unbox_str_handle_or_null(blk, &url_box);
+            let auth_ptr = super::helpers::unbox_str_handle_or_null(blk, &auth_box);
             let promise = blk.call(
                 I64,
                 "js_fetch_get_with_auth",
@@ -118,9 +141,9 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             let auth_box = rooted_values[1].clone();
             let body_box = rooted_values[2].clone();
             let blk = ctx.block();
-            let url_ptr = blk.call(I64, "js_get_string_pointer_unified", &[(DOUBLE, &url_box)]);
-            let auth_ptr = blk.call(I64, "js_get_string_pointer_unified", &[(DOUBLE, &auth_box)]);
-            let body_ptr = blk.call(I64, "js_get_string_pointer_unified", &[(DOUBLE, &body_box)]);
+            let url_ptr = super::helpers::unbox_str_handle_or_null(blk, &url_box);
+            let auth_ptr = super::helpers::unbox_str_handle_or_null(blk, &auth_box);
+            let body_ptr = super::helpers::unbox_str_handle_or_null(blk, &body_box);
             let promise = blk.call(
                 I64,
                 "js_fetch_post_with_auth",
@@ -142,8 +165,8 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         // object pointer (or `0` for omitted — the runtime tolerates a null
         // options ptr); the second slot is the connection-listener
         // closure pointer (or `0` for omitted, same tolerance). Closures
-        // arrive NaN-boxed with POINTER_TAG; strip the tag with
-        // `unbox_to_i64` before handing to the FFI signature. Options
+        // arrive NaN-boxed with POINTER_TAG; `unbox_pointer_or_null` strips the
+        // tag, and any other value reaches the FFI as `0`. Options
         // here are an optional plain object — pass the value through
         // after stripping the NaN-box tag so the runtime sees the raw
         // `*ObjectHeader`. The returned `f64` is a raw handle (positive
@@ -175,14 +198,14 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             let options_i64 = match &options_box {
                 Some(opts_box) => {
                     let blk = ctx.block();
-                    unbox_to_i64(blk, opts_box)
+                    unbox_pointer_or_null(blk, opts_box)
                 }
                 None => "0".to_string(),
             };
             let listener_i64 = match &listener_box {
                 Some(cb_box) => {
                     let blk = ctx.block();
-                    unbox_to_i64(blk, cb_box)
+                    unbox_pointer_or_null(blk, cb_box)
                 }
                 None => "0".to_string(),
             };
@@ -236,34 +259,25 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             // method dispatch see the same registered pointer.
             //
             // The encoding argument is a JS string ('utf8'/'hex'/'base64').
-            // Compile-time fold string literals; for non-literal encoding
-            // values call the runtime helper `js_encoding_tag_from_value`.
+            // Compile-time fold string literals; any other second argument is an
+            // offset when the value is an ArrayBuffer, so the runtime reads both.
+            let enc_tag_i32 = match encoding.as_deref() {
+                None => 0,
+                Some(Expr::String(s)) => match s.to_ascii_lowercase().as_str() {
+                    "utf8" | "utf-8" => 0,
+                    "hex" => 1,
+                    "base64" => 2,
+                    "base64url" => 3,
+                    "latin1" | "binary" => 4,
+                    "ascii" => 5,
+                    "utf16le" | "utf-16le" | "ucs2" | "ucs-2" => 6,
+                    // The runtime throws ERR_UNKNOWN_ENCODING.
+                    _ => return lower_buffer_from_args(ctx, data, &Expr::String(s.clone()), None),
+                },
+                Some(second) => return lower_buffer_from_args(ctx, data, second, None),
+            }
+            .to_string();
             let data_box = lower_expr(ctx, data)?;
-            let enc_tag_i32 = if let Some(enc_expr) = encoding {
-                if let Expr::String(s) = enc_expr.as_ref() {
-                    let lower = s.to_ascii_lowercase();
-                    let tag: i32 = match lower.as_str() {
-                        "utf8" | "utf-8" => 0,
-                        "hex" => 1,
-                        "base64" => 2,
-                        "base64url" => 3,
-                        "latin1" | "binary" => 4,
-                        "ascii" => 5,
-                        "utf16le" | "utf-16le" | "ucs2" | "ucs-2" => 6,
-                        _ => bail!(
-                            "perry-codegen: unknown Buffer encoding \"{}\": expected one of utf8, utf-8, hex, base64, base64url, ascii, latin1, binary, utf16le, utf-16le, ucs2, ucs-2",
-                            s
-                        ),
-                    };
-                    tag.to_string()
-                } else {
-                    let enc_box = lower_expr(ctx, enc_expr)?;
-                    let blk = ctx.block();
-                    blk.call(I32, "js_encoding_tag_from_value", &[(DOUBLE, &enc_box)])
-                }
-            } else {
-                "0".to_string()
-            };
             let blk = ctx.block();
             // Pass the NaN-boxed value as i64 — `js_buffer_from_value`
             // sniffs string vs array vs buffer at runtime by inspecting tags.
@@ -279,30 +293,7 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             data,
             byte_offset,
             length,
-        } => {
-            let rooted_operands: [&perry_hir::Expr; 2] = [data, byte_offset];
-            let (rooted_values, rooted_group) =
-                crate::lower_call::lower_operand_list_rooted(ctx, &rooted_operands)?;
-            let data_box = rooted_values[0].clone();
-            let offset_box = rooted_values[1].clone();
-            let len_i32 = if let Some(len_expr) = length {
-                let len_box = lower_expr(ctx, len_expr)?;
-                ctx.block().fptosi(DOUBLE, &len_box, I32)
-            } else {
-                "-1".to_string()
-            };
-            let blk = ctx.block();
-            let data_i64 = blk.bitcast_double_to_i64(&data_box);
-            let offset_i32 = blk.fptosi(DOUBLE, &offset_box, I32);
-            let buf_handle = blk.call(
-                I64,
-                "js_buffer_from_arraybuffer_slice",
-                &[(I64, &data_i64), (I32, &offset_i32), (I32, &len_i32)],
-            );
-            let rooted_result = nanbox_pointer_inline(blk, &buf_handle);
-            rooted_group.release(ctx);
-            Ok(rooted_result)
-        }
+        } => lower_buffer_from_args(ctx, data, byte_offset, length.as_deref()),
         // Issue #630: `Buffer.allocUnsafe(size)` — fast-path allocator
         // (no zero-fill). The runtime helper returns a raw `*mut
         // BufferHeader`; NaN-box with POINTER_TAG so downstream
@@ -344,54 +335,30 @@ pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             fill,
             encoding,
         } => {
-            // Phase H: call js_buffer_alloc(size, fill) which returns
-            // a raw *mut BufferHeader i64. NaN-box with POINTER_TAG
-            // so downstream BUFFER_REGISTRY checks + `.length` paths
-            // can use it. Missing fill defaults to 0.
-            let size_box = lower_expr(ctx, size)?;
-            // #2013: validate `size` (number, in [0, kMaxLength]) and recover
-            // the truncated i32 in one runtime call instead of a bare fptosi.
-            let size_i32 = ctx
-                .block()
-                .call(I32, "js_buffer_validate_size", &[(DOUBLE, &size_box)]);
-            let buf_handle = if let Some(fill_expr) = fill {
-                let fill_box = lower_expr(ctx, fill_expr)?;
-                let enc_tag_i32 = if let Some(enc_expr) = encoding {
-                    if let Expr::String(s) = enc_expr.as_ref() {
-                        let lower = s.to_ascii_lowercase();
-                        let tag: i32 = match lower.as_str() {
-                            "utf8" | "utf-8" => 0,
-                            "hex" => 1,
-                            "base64" => 2,
-                            "base64url" => 3,
-                            "latin1" | "binary" => 4,
-                            "ascii" => 5,
-                            "utf16le" | "utf-16le" | "ucs2" | "ucs-2" => 6,
-                            _ => bail!(
-                                "perry-codegen: unknown Buffer encoding \"{}\": expected one of utf8, utf-8, hex, base64, base64url, ascii, latin1, binary, utf16le, utf-16le, ucs2, ucs-2",
-                                s
-                            ),
-                        };
-                        tag.to_string()
-                    } else {
-                        let enc_box = lower_expr(ctx, enc_expr)?;
-                        ctx.block()
-                            .call(I32, "js_encoding_tag_from_value", &[(DOUBLE, &enc_box)])
-                    }
-                } else {
-                    "0".to_string()
-                };
-                ctx.block().call(
+            let operands: Vec<&perry_hir::Expr> = [Some(size), fill.as_ref(), encoding.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(|operand| &**operand)
+                .collect();
+            let (values, group) = crate::lower_call::lower_operand_list_rooted(ctx, &operands)?;
+            // #2013: validates `size` (a number in [0, kMaxLength]) and
+            // truncates it to i32.
+            let blk = ctx.block();
+            let size_i32 = blk.call(I32, "js_buffer_validate_size", &[(DOUBLE, &values[0])]);
+            let buf_handle = if let Some(fill_box) = values.get(1) {
+                let undefined = double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
+                let encoding_box = values.get(2).unwrap_or(&undefined);
+                blk.call(
                     I64,
                     "js_buffer_alloc_fill_value",
-                    &[(I32, &size_i32), (DOUBLE, &fill_box), (I32, &enc_tag_i32)],
+                    &[(I32, &size_i32), (DOUBLE, fill_box), (DOUBLE, encoding_box)],
                 )
             } else {
-                ctx.block()
-                    .call(I64, "js_buffer_alloc", &[(I32, &size_i32), (I32, "0")])
+                blk.call(I64, "js_buffer_alloc", &[(I32, &size_i32), (I32, "0")])
             };
-            let blk = ctx.block();
-            Ok(nanbox_pointer_inline(blk, &buf_handle))
+            let result = nanbox_pointer_inline(blk, &buf_handle);
+            group.release(ctx);
+            Ok(result)
         }
 
         // -------- process.pid / process.ppid — raw f64 number --------

@@ -247,14 +247,12 @@ pub fn fix_break_continue_sentinels_in_stmt(
 pub fn fix_placeholder_state(stmts: &mut [Stmt], state_id: LocalId, target_state: u32) {
     fn fix_branch(branch: &mut [Stmt], state_id: LocalId, target_state: u32) {
         for inner in branch.iter_mut() {
-            if let Stmt::Expr(Expr::LocalSet(id, val)) = inner {
-                if *id == state_id {
-                    if let Expr::Number(n) = val.as_ref() {
-                        if *n == 0.0 {
-                            **val = Expr::Number(target_state as f64);
-                        }
-                    }
-                }
+            if let Stmt::Expr(Expr::LocalSet(id, val)) = inner
+                && *id == state_id
+                && let Expr::Number(n) = val.as_ref()
+                && *n == 0.0
+            {
+                **val = Expr::Number(target_state as f64);
             }
         }
     }
@@ -298,7 +296,7 @@ pub fn body_contains_yield(stmts: &[Stmt]) -> bool {
             // so plain generators / async functions are unaffected. Mirrors the
             // four `Expr::Await` statement arms in `linearize.rs`.
             Stmt::Expr(Expr::Await(_, _)) if super::linearize::linearize_async_generator() => {
-                return true
+                return true;
             }
             Stmt::Let {
                 init: Some(Expr::Await(_, _)),
@@ -307,10 +305,10 @@ pub fn body_contains_yield(stmts: &[Stmt]) -> bool {
             Stmt::Return(Some(Expr::Await(_, _)), _)
                 if super::linearize::linearize_async_generator() =>
             {
-                return true
+                return true;
             }
             Stmt::Throw(Expr::Await(_, _)) if super::linearize::linearize_async_generator() => {
-                return true
+                return true;
             }
             Stmt::If {
                 then_branch,
@@ -320,10 +318,10 @@ pub fn body_contains_yield(stmts: &[Stmt]) -> bool {
                 if body_contains_yield(then_branch) {
                     return true;
                 }
-                if let Some(eb) = else_branch {
-                    if body_contains_yield(eb) {
-                        return true;
-                    }
+                if let Some(eb) = else_branch
+                    && body_contains_yield(eb)
+                {
+                    return true;
                 }
             }
             // A yield in a loop HEADER (while / do-while condition, for
@@ -376,15 +374,15 @@ pub fn body_contains_yield(stmts: &[Stmt]) -> bool {
                 if body_contains_yield(body) {
                     return true;
                 }
-                if let Some(c) = catch {
-                    if body_contains_yield(&c.body) {
-                        return true;
-                    }
+                if let Some(c) = catch
+                    && body_contains_yield(&c.body)
+                {
+                    return true;
                 }
-                if let Some(f) = finally {
-                    if body_contains_yield(f) {
-                        return true;
-                    }
+                if let Some(f) = finally
+                    && body_contains_yield(f)
+                {
+                    return true;
                 }
             }
             Stmt::Switch { cases, .. } => {
@@ -675,7 +673,7 @@ pub fn desugar_switch_to_ifs(
 
     for (i, case) in cases.iter().enumerate() {
         let mut guarded = Vec::new();
-        guard_switch_breaks(&case.body, done_id, &mut guarded);
+        guard_switch_breaks(&case.body, done_id, next_local_id, &mut guarded);
         out.push(Stmt::If {
             condition: Expr::Logical {
                 byte_offset,
@@ -705,7 +703,12 @@ pub fn desugar_switch_to_ifs(
 /// stops at nested loops, switches, and labeled statements (whose `break`
 /// binds to themselves). Statements directly after a bare `break` are
 /// unreachable and dropped.
-fn guard_switch_breaks(stmts: &[Stmt], done_id: LocalId, out: &mut Vec<Stmt>) {
+fn guard_switch_breaks(
+    stmts: &[Stmt],
+    done_id: LocalId,
+    next_local_id: &mut u32,
+    out: &mut Vec<Stmt>,
+) {
     let mut i = 0;
     while i < stmts.len() {
         let s = &stmts[i];
@@ -717,11 +720,11 @@ fn guard_switch_breaks(stmts: &[Stmt], done_id: LocalId, out: &mut Vec<Stmt>) {
             return;
         }
         let may_break = stmt_may_break_switch(s);
-        out.push(rewrite_switch_breaks_in_stmt(s, done_id));
+        rewrite_switch_breaks_in_stmt(s, done_id, next_local_id, out);
         i += 1;
         if may_break && i < stmts.len() {
             let mut rest = Vec::new();
-            guard_switch_breaks(&stmts[i..], done_id, &mut rest);
+            guard_switch_breaks(&stmts[i..], done_id, next_local_id, &mut rest);
             out.push(Stmt::If {
                 condition: Expr::Unary {
                     op: UnaryOp::Not,
@@ -770,10 +773,15 @@ fn stmt_may_break_switch(s: &Stmt) -> bool {
 
 /// Rebuild one statement with switch-binding `break`s rewritten (via
 /// `guard_switch_breaks`) inside its `if`/`try` sub-bodies.
-fn rewrite_switch_breaks_in_stmt(s: &Stmt, done_id: LocalId) -> Stmt {
-    let guarded = |body: &[Stmt]| {
+fn rewrite_switch_breaks_in_stmt(
+    s: &Stmt,
+    done_id: LocalId,
+    next_local_id: &mut u32,
+    out: &mut Vec<Stmt>,
+) {
+    let mut guarded = |body: &[Stmt]| {
         let mut v = Vec::new();
-        guard_switch_breaks(body, done_id, &mut v);
+        guard_switch_breaks(body, done_id, next_local_id, &mut v);
         v
     };
     match s {
@@ -781,29 +789,143 @@ fn rewrite_switch_breaks_in_stmt(s: &Stmt, done_id: LocalId) -> Stmt {
             condition,
             then_branch,
             else_branch,
-        } => Stmt::If {
+        } => out.push(Stmt::If {
             condition: condition.clone(),
             then_branch: guarded(then_branch),
             else_branch: else_branch.as_ref().map(|e| guarded(e)),
-        },
+        }),
         Stmt::Try {
             body,
             catch,
             finally,
             forof_completion,
             byte_offset,
-        } => Stmt::Try {
-            byte_offset: *byte_offset,
-            body: guarded(body),
-            catch: catch.as_ref().map(|c| CatchClause {
+        } => {
+            let body = guarded(body);
+            let catch = catch.as_ref().map(|c| CatchClause {
                 param: c.param.clone(),
                 body: guarded(&c.body),
-            }),
-            finally: finally.as_ref().map(|f| guarded(f)),
-            forof_completion: *forof_completion,
-        },
-        other => other.clone(),
+            });
+            let rebuilt = |finally| Stmt::Try {
+                byte_offset: *byte_offset,
+                body,
+                catch,
+                finally,
+                forof_completion: *forof_completion,
+            };
+            match finally {
+                Some(f) if f.iter().any(stmt_may_break_switch) => {
+                    let labeled = rebuilt(Some(f.clone()));
+                    leave_switch_from_finally(labeled, done_id, next_local_id, out);
+                }
+                _ => out.push(rebuilt(finally.clone())),
+            }
+        }
+        other => out.push(other.clone()),
     }
+}
+
+/// A `break` in a `finally` replaces a pending return or throw, which a flag
+/// alone does not: the `try` runs in a labeled run-once loop, and the `break`
+/// leaves that loop. A `continue` of the loop around the switch goes through a
+/// flag, because the run-once loop would take it.
+fn leave_switch_from_finally(
+    mut try_stmt: Stmt,
+    done_id: LocalId,
+    next_local_id: &mut u32,
+    out: &mut Vec<Stmt>,
+) {
+    let continue_id = alloc_local(next_local_id);
+    let label = format!("__switch_finally_{continue_id}");
+    let set = |id, value| Stmt::Expr(Expr::LocalSet(id, Box::new(Expr::Bool(value))));
+    let leave = Stmt::LabeledBreak(label.clone());
+    let on_continue = [set(continue_id, true), leave.clone()];
+    let on_break = [set(continue_id, false), set(done_id, true), leave];
+    let Stmt::Try {
+        body,
+        catch,
+        finally: Some(finally),
+        ..
+    } = &mut try_stmt
+    else {
+        unreachable!("the caller matched a finally");
+    };
+    let mut continues = replace_jumps(finally, Some(&on_break), &on_continue);
+    continues |= replace_jumps(body, None, &on_continue);
+    if let Some(catch) = catch {
+        continues |= replace_jumps(&mut catch.body, None, &on_continue);
+    }
+    out.push(set(continue_id, false));
+    out.push(Stmt::Labeled {
+        label,
+        body: Box::new(Stmt::DoWhile {
+            body: vec![try_stmt],
+            condition: Expr::Bool(false),
+        }),
+    });
+    if continues {
+        out.push(Stmt::If {
+            condition: Expr::LocalGet(continue_id),
+            then_branch: vec![Stmt::Continue],
+            else_branch: None,
+        });
+    }
+}
+
+/// Replace each `continue` of the enclosing loop in `stmts`, and with
+/// `on_break` each `break` of the enclosing switch. True if a `continue` was.
+fn replace_jumps(stmts: &mut Vec<Stmt>, on_break: Option<&[Stmt]>, on_continue: &[Stmt]) -> bool {
+    let mut continues = false;
+    let mut i = 0;
+    while i < stmts.len() {
+        let with = match &mut stmts[i] {
+            Stmt::Break => on_break,
+            Stmt::Continue => {
+                continues = true;
+                Some(on_continue)
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                continues |= replace_jumps(then_branch, on_break, on_continue);
+                if let Some(branch) = else_branch {
+                    continues |= replace_jumps(branch, on_break, on_continue);
+                }
+                None
+            }
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+                ..
+            } => {
+                continues |= replace_jumps(body, on_break, on_continue);
+                if let Some(catch) = catch {
+                    continues |= replace_jumps(&mut catch.body, on_break, on_continue);
+                }
+                if let Some(finally) = finally {
+                    continues |= replace_jumps(finally, on_break, on_continue);
+                }
+                None
+            }
+            Stmt::Switch { cases, .. } => {
+                for case in cases {
+                    continues |= replace_jumps(&mut case.body, None, on_continue);
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(with) = with {
+            stmts.splice(i..=i, with.iter().cloned());
+            i += with.len();
+        } else {
+            i += 1;
+        }
+    }
+    continues
 }
 
 /// Prefix every loop-level `continue` in `stmts` with copies of `prefix`

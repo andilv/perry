@@ -17,7 +17,7 @@ use std::time::Duration;
 
 const SOURCE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../tests/parity/node-suite/tty/test_tty_write_stream_size.ts"
+    "/../../tests/parity/node-suite/tty/tty-write-stream-size.ts"
 ));
 
 fn compile(dir: &Path) -> PathBuf {
@@ -64,7 +64,7 @@ fn tty_stdout_size_is_own_data_read_through_any_value() {
             &mut slave,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut size,
+            &raw mut size,
         )
     };
     assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());

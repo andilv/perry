@@ -48,13 +48,12 @@ const RUST_ALLOCATOR_SYMBOL_PARTS: &[&str] = &[
 /// `perry` invocations are safe.
 pub(crate) fn strip_tmp_base() -> &'static Path {
     static BASE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    static SWEEP: std::sync::Once = std::sync::Once::new();
     let base = BASE
         .get_or_init(|| std::env::temp_dir().join(format!("perry_strip_{}", std::process::id())));
     // Re-created on every call: [`StripTmpGuard`] removes the directory when a
     // compile ends, and a long-lived process (`perry dev`) compiles again.
     std::fs::create_dir_all(base).ok();
-    SWEEP.call_once(sweep_dead_strip_dirs);
+    sweep_dead_temp_dirs_once();
     base.as_path()
 }
 
@@ -77,18 +76,27 @@ impl Drop for StripTmpGuard {
     }
 }
 
-/// Remove `perry_strip_<pid>` directories whose PID is no longer live.
-/// Best-effort throughout; never removes this process's own directory.
-fn sweep_dead_strip_dirs() {
-    let tmp = std::env::temp_dir();
+/// One sweep per process: [`sweep_dead_temp_dirs`].
+pub(crate) fn sweep_dead_temp_dirs_once() {
+    static SWEEP: std::sync::Once = std::sync::Once::new();
+    SWEEP.call_once(|| sweep_dead_temp_dirs(&std::env::temp_dir()));
+}
+
+/// Remove `perry_strip_<pid>` and `perry-objs-<pid>-<nanos>` directories in `tmp` whose
+/// PID is no longer live. Best-effort throughout; never removes this process's
+/// own directory.
+fn sweep_dead_temp_dirs(tmp: &Path) {
     let me = std::process::id();
-    let Ok(entries) = std::fs::read_dir(&tmp) else {
+    let Ok(entries) = std::fs::read_dir(tmp) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let Some(pid) = name.strip_prefix("perry_strip_") else {
+        let Some(pid) = name.strip_prefix("perry_strip_").or_else(|| {
+            let staged = name.strip_prefix(super::object_staging::STAGING_PREFIX)?;
+            staged.split('-').next()
+        }) else {
             continue;
         };
         let Ok(pid) = pid.parse::<u32>() else {
@@ -156,6 +164,10 @@ fn pid_is_live(pid: u32) -> bool {
         fn CloseHandle(hObject: isize) -> i32;
     }
 
+    // The table lists the idle process as 0; no process of ours has that id.
+    if pid == 0 {
+        return false;
+    }
     let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
     entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -239,14 +251,13 @@ pub(super) fn find_nightly_llvm_tool(tool: &str) -> Option<PathBuf> {
     }
     // `<dir>/.cargo/bin/cargo` on PATH implies the rustup home is `<dir>/.rustup`.
     for tool_name in ["rustup", "cargo"] {
-        if let Some(bin) = find_path_tool(tool_name) {
-            if let Some(cargo_root) = bin
+        if let Some(bin) = find_path_tool(tool_name)
+            && let Some(cargo_root) = bin
                 .parent()
                 .and_then(|p| p.parent())
                 .and_then(|p| p.parent())
-            {
-                rustup_homes.push(cargo_root.join(".rustup"));
-            }
+        {
+            rustup_homes.push(cargo_root.join(".rustup"));
         }
     }
     for fixed in ["/root/.rustup", "/usr/local/rustup", "/opt/rust/rustup"] {
@@ -599,7 +610,9 @@ pub(super) fn strip_duplicate_objects_from_lib_with_evidence(
             );
         }
     } else {
-        eprintln!("[strip-dedup] WARNING: {stdlib_name} not found (searched next to lib and via find_stdlib_library)");
+        eprintln!(
+            "[strip-dedup] WARNING: {stdlib_name} not found (searched next to lib and via find_stdlib_library)"
+        );
     }
 
     // Also find perry_runtime members
@@ -626,7 +639,9 @@ pub(super) fn strip_duplicate_objects_from_lib_with_evidence(
             );
         }
     } else {
-        eprintln!("[strip-dedup] WARNING: {runtime_name} not found (searched next to lib and via find_library)");
+        eprintln!(
+            "[strip-dedup] WARNING: {runtime_name} not found (searched next to lib and via find_library)"
+        );
     }
 
     eprintln!(
@@ -782,14 +797,13 @@ pub(super) fn strip_duplicate_objects_from_lib_with_evidence(
             // provided elsewhere. Members with no defined symbols (e.g.
             // marker TUs, inline-only headers) are kept defensively.
             if nm_works {
-                if let Some(member_syms) = staticlib_member_symbols.get(m.as_str()) {
-                    if !member_syms.is_empty()
+                if let Some(member_syms) = staticlib_member_symbols.get(m.as_str())
+                    && !member_syms.is_empty()
                         && member_syms.iter().all(|s| provided_symbols.contains(s))
                     {
                         excluded_by_subset += 1;
                         return false;
                     }
-                }
                 // COFF: the UI staticlib's bundled perry-runtime CGU is never a
                 // symbol subset of the stdlib/runtime archives (their thin-LTO
                 // build internalizes the runtime's own generic instances), so
@@ -828,24 +842,26 @@ pub(super) fn strip_duplicate_objects_from_lib_with_evidence(
             if exclude_members.contains(m.as_str()) {
                 // Counted only — not excluded. Same reasoning as #181.
             }
-            if has_rlib {
-                if let Some(prefix) = rlib_objects
+            if has_rlib
+                && let Some(prefix) = rlib_objects
                     .first()
                     .and_then(|o| o.split('.').next())
                     .and_then(|s| s.split('-').next())
-                {
-                    if m.starts_with(&format!("{}-", prefix)) {
+                    && m.starts_with(&format!("{}-", prefix)) {
                         excluded_by_pattern += 1;
                         return false;
                     }
-                }
-            }
             true
         })
         .collect();
 
-    eprintln!("[strip-dedup] {lib_name}: keeping {} of {} members (excluded: {} by symbol-subset, {} by name pattern)",
-        ui_only_deps.len(), staticlib_members.len(), excluded_by_subset, excluded_by_pattern);
+    eprintln!(
+        "[strip-dedup] {lib_name}: keeping {} of {} members (excluded: {} by symbol-subset, {} by name pattern)",
+        ui_only_deps.len(),
+        staticlib_members.len(),
+        excluded_by_subset,
+        excluded_by_pattern
+    );
 
     // Write trimmed lib to a temp directory — the source lib may be on a read-only mount (e.g. Docker)
     let tmp_base = strip_tmp_base();
@@ -1144,9 +1160,9 @@ pub(super) fn strip_duplicate_objects_from_well_known_lib(lib_path: &PathBuf) ->
 ///  2. every symbol it defines that a *sibling* member references is also
 ///     defined by the stdlib archive (a sibling referencing one of the copy's
 ///     LTO-promoted `.llvm.` internals would go undefined — keep the member).
-/// Anything the user object needs beyond stdlib's copy is provided by the
-/// standalone `libperry_runtime.a` gap-filler linked after stdlib (the
-/// long-standing DCE-fallback contract in `build_and_run_link`).
+///     Anything the user object needs beyond stdlib's copy is provided by the
+///     standalone `libperry_runtime.a` gap-filler linked after stdlib (the
+///     long-standing DCE-fallback contract in `build_and_run_link`).
 ///
 /// Non-fatal by construction: any nm/ar failure or rule miss returns the
 /// original archive unchanged.
@@ -1739,10 +1755,11 @@ mod coff_archive;
 mod nm_command;
 mod stub_symbols;
 pub(super) use android_jni::localize_bundled_jni_in_stdlib;
+pub(super) use archive_symbols::index_defines;
 use archive_symbols::{
-    collect_archive_global_symbols_by_member, collect_archive_global_symbols_flat,
+    MemberNames, collect_archive_global_symbols_by_member, collect_archive_global_symbols_flat,
     collect_archive_provided_symbols_by_member, collect_archive_provided_symbols_named,
-    collect_archive_symbols_by_member, collect_archive_undefined_by_member, MemberNames,
+    collect_archive_symbols_by_member, collect_archive_undefined_by_member,
 };
 pub(super) use stub_symbols::localize_stdlib_stub_symbols;
 use stub_symbols::strip_members_present_in_reference;
@@ -1753,7 +1770,7 @@ use stub_symbols::strip_members_present_in_reference;
 /// `ld64.lld: duplicate symbol`. Localize those shims in the stdlib copy.
 /// No-op (clone) on every other target; a strip failure is non-fatal and
 /// falls back to the original archive.
-pub(super) fn dedup_stdlib_for_tier3(_target: Option<&str>, stdlib: &PathBuf) -> PathBuf {
+pub(super) fn dedup_stdlib_for_tier3(_target: Option<&str>, stdlib: &Path) -> PathBuf {
     // perry-stdlib is kept WHOLE on tier-3 and is the authoritative provider of
     // std/core/alloc + the allocator/panic shims. It is earliest on the link
     // line, so its std symbols win first-definition and stop ld64 from pulling
@@ -1764,7 +1781,7 @@ pub(super) fn dedup_stdlib_for_tier3(_target: Option<&str>, stdlib: &PathBuf) ->
     // [`dedup_native_lib_for_tier3`] localizes the native lib's allocator shims.
     // (Localizing the allocator *here* would leave no global allocator once the
     // runtime copy is stripped, producing undefined-symbol errors.)
-    stdlib.clone()
+    stdlib.to_path_buf()
 }
 
 /// Tier-3 (tvOS/watchOS) dedup for perry-runtime against perry-stdlib.

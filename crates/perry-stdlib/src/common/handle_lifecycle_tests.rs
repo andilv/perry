@@ -1,11 +1,11 @@
 //! The shared-band lifecycle (`perry_ffi::handle_lifecycle`) driven by the
 //! common registry's reclaimable and retired ids, on a real collector.
 use super::handle::{
-    common_handle_registry_domain, drop_handle, handle_exists, parked_handle_count,
-    register_handle, register_reclaimable_handle, retain_strongly, with_handle, Handle,
-    REGISTRATIONS,
+    Handle, REGISTRATIONS, common_handle_registry_domain, drop_handle, handle_exists,
+    parked_handle_count, register_handle, register_reclaimable_handle, retain_strongly,
+    with_handle,
 };
-use perry_ffi::handle_lifecycle::{is_parked, BAND_RESERVE};
+use perry_ffi::handle_lifecycle::{BAND_RESERVE, is_parked};
 use perry_runtime::gc::RuntimeHandleScope;
 
 fn full_traces() -> usize {
@@ -23,10 +23,10 @@ fn boxed(id: Handle) -> u64 {
 }
 
 /// Two full collections: the first ages every parked id past its young
-/// epoch, the second decides by reachability alone.
+/// epoch, the second decides by reachability alone. The ids in this test's own
+/// frames do not count: what must keep an id is a root or a heap edge.
 fn collect() {
-    perry_runtime::gc::js_gc_collect();
-    perry_runtime::gc::js_gc_collect();
+    perry_runtime::gc::testing::collect_rooted_only(2);
 }
 
 /// Each test runs on its own mutator: the GC, its roots and the parked set
@@ -182,7 +182,6 @@ fn a_million_mixed_common_and_ffi_cycles_never_exhaust_the_band() {
                 let strong = register_handle(n);
                 assert!(drop_handle(strong));
             }
-            perry_runtime::gc::js_gc_loop_safepoint();
         }
         collect();
         assert_eq!(parked_handle_count(), 0, "every parked id must be decided");
@@ -196,9 +195,7 @@ fn a_million_mixed_common_and_ffi_cycles_never_exhaust_the_band() {
 #[test]
 fn native_property_bag_follows_a_reachable_reclaimable_payload() {
     on_mutator(|| {
-        unsafe {
-            crate::common::dispatch::js_stdlib_init_dispatch();
-        }
+        crate::common::dispatch::js_stdlib_init_dispatch();
         let id = register_reclaimable_handle(73_u64);
         let roots = RuntimeHandleScope::new();
         let owner = roots.root_nanbox_u64(boxed(id));
@@ -233,9 +230,7 @@ fn native_property_bag_follows_a_reachable_reclaimable_payload() {
 #[test]
 fn native_property_bag_to_handle_cycle_dies_with_its_last_js_owner() {
     on_mutator(|| {
-        unsafe {
-            crate::common::dispatch::js_stdlib_init_dispatch();
-        }
+        crate::common::dispatch::js_stdlib_init_dispatch();
         let id = register_reclaimable_handle(41_u64);
         perry_runtime::object::handle_expando::handle_expando_set(
             id,
@@ -253,9 +248,7 @@ fn native_property_bag_to_handle_cycle_dies_with_its_last_js_owner() {
 #[test]
 fn ffi_payload_record_owns_and_releases_its_property_bag() {
     on_mutator(|| {
-        unsafe {
-            crate::common::dispatch::js_stdlib_init_dispatch();
-        }
+        crate::common::dispatch::js_stdlib_init_dispatch();
         let id = perry_ffi::register_handle(29_u64);
         perry_runtime::object::handle_expando::handle_expando_set(id, "payload", 73.0);
         collect();
@@ -275,16 +268,12 @@ fn ffi_payload_record_owns_and_releases_its_property_bag() {
 #[test]
 fn another_thread_sets_its_own_property_bag_on_a_shared_handle() {
     on_mutator(|| {
-        unsafe {
-            crate::common::dispatch::js_stdlib_init_dispatch();
-        }
+        crate::common::dispatch::js_stdlib_init_dispatch();
         let id = register_handle(17_u64);
         perry_runtime::object::handle_expando::handle_expando_set(id, "a", 1.0);
         std::thread::spawn(move || {
             perry_runtime::gc::gc_init();
-            unsafe {
-                crate::common::dispatch::js_stdlib_init_dispatch();
-            }
+            crate::common::dispatch::js_stdlib_init_dispatch();
             assert_eq!(
                 perry_runtime::object::handle_expando::handle_expando_get(id, "a"),
                 None,
@@ -390,13 +379,13 @@ fn a_weakmap_entry_keyed_by_a_parked_ffi_id_dies_with_the_release() {
         let key = f64::from_bits(handle_boxed(id));
         perry_runtime::weakref::js_weakmap_set(map_value(), key, 1.0);
         assert!(perry_ffi::drop_handle(id));
-        perry_runtime::gc::js_gc_collect();
+        perry_runtime::gc::testing::collect_rooted_only(1);
         assert_eq!(
             perry_runtime::weakref::js_weakmap_has(map_value(), key).to_bits(),
             TRUE,
             "the trace after the drop cannot prove the id dead yet"
         );
-        perry_runtime::gc::js_gc_collect();
+        perry_runtime::gc::testing::collect_rooted_only(1);
         assert!(ffi_reissuable(id), "the second trace releases the id");
         assert_ne!(
             perry_runtime::weakref::js_weakmap_has(map_value(), key).to_bits(),
@@ -452,7 +441,7 @@ fn an_unreachable_key_exchange_object_is_dropped() {
                 crate::crypto::js_crypto_get_diffie_hellman(string("modp5")),
             ]
         };
-        let ids = objects.map(|object| perry_runtime::js_nanbox_get_pointer(object));
+        let ids = objects.map(perry_runtime::js_nanbox_get_pointer);
         for id in ids {
             assert!(handle_exists(id));
         }
@@ -474,7 +463,7 @@ fn a_certificate_outlives_the_allocation_of_its_raw_bytes() {
     // Keep only the certificate's own frame below the read.
     #[inline(never)]
     fn read_raw(hidden: Handle) -> f64 {
-        unsafe { crate::crypto::dispatch_x509_property(std::hint::black_box(hidden ^ HIDE), "raw") }
+        crate::crypto::dispatch_x509_property(std::hint::black_box(hidden ^ HIDE), "raw")
     }
     #[inline(never)]
     fn create(certs: f64) -> Vec<Handle> {
@@ -500,7 +489,8 @@ fn a_certificate_outlives_the_allocation_of_its_raw_bytes() {
             -----END CERTIFICATE-----";
         let create = |_| unsafe {
             let text = perry_runtime::js_string_from_bytes(PEM.as_ptr(), PEM.len() as u32);
-            let cert = crate::crypto::js_crypto_x509_new(text as i64);
+            let cert =
+                crate::crypto::js_crypto_x509_new(perry_runtime::js_nanbox_string(text as i64));
             perry_runtime::js_array_push_f64(array(certs), cert);
             perry_runtime::js_nanbox_get_pointer(cert) ^ HIDE
         };
@@ -533,6 +523,8 @@ fn a_certificate_outlives_the_allocation_of_its_raw_bytes() {
                 continue;
             }
             let traces = full_traces();
+            // The next allocation that reaches the slow path traces.
+            perry_ffi::handle_lifecycle::request_full_trace();
             for _ in 0..3000 {
                 let raw = read_raw(hidden);
                 if full_traces() != traces {

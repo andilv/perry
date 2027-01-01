@@ -4,9 +4,9 @@
 
 use crate::codec::{Codec, Incoming, Role};
 use perry_ext_net::native_transport::{self as net, RootedSocket};
+use perry_ffi::TransientRootScope;
 use perry_ffi::native_payload::{self as np, PayloadFamily};
 use perry_ffi::turnloop_net as tl;
-use perry_ffi::TransientRootScope;
 
 const LINK_SUBSYSTEM: u8 = 13;
 struct SocketCodec {
@@ -15,6 +15,11 @@ struct SocketCodec {
     closing: bool,
     write_shut: bool,
     read_eof: bool,
+}
+/// Names a socket of the shared table.
+impl perry_ffi::native_stream::Payload for SocketCodec {
+    const RELEASE: perry_ffi::native_stream::ReleaseKind =
+        perry_ffi::native_stream::ReleaseKind::Foreign;
 }
 static FAMILY_VTABLE: perry_ffi::native_stream::PayloadVTable =
     perry_ffi::native_stream::payload_vtable::<SocketCodec>(None);

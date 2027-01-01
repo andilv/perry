@@ -2,6 +2,7 @@
 //! `call`/`apply`/`bind`-as-value reification helpers.
 
 use super::*;
+use crate::object::class_registry::dispatch::MethodParams;
 
 /// Resolve a bound class-method value to the raw method body whose source was
 /// registered by codegen. Ordinary instance methods carry an owner prototype
@@ -51,7 +52,7 @@ pub(crate) unsafe fn bound_method_source_func_ptr(closure: *const ClosureHeader)
         crate::object::is_class_object_value(receiver).then(|| {
             let obj = crate::value::JSValue::from_bits(receiver.to_bits())
                 .as_pointer::<crate::object::ObjectHeader>();
-            crate::object::js_object_get_class_id(obj)
+            crate::object::object_member_class_id(obj)
         })
     });
     static_class_id
@@ -76,7 +77,7 @@ unsafe fn init_bound_native_receiver(
     if receiver_object.is_pointer() && receiver.to_bits() != namespace_obj.to_bits() {
         let address = receiver_object.as_pointer::<u8>() as usize;
         if matches!(crate::value::addr_class::try_read_gc_header(address), Some(header) if crate::gc_type_is_object!(header.obj_type))
-            && crate::object::js_object_get_class_id(address as *const crate::object::ObjectHeader)
+            && crate::object::object_member_class_id(address as *const crate::object::ObjectHeader)
                 != crate::object::NATIVE_MODULE_CLASS_ID
         {
             let class = js_closure_get_capture_f64(closure, 3) as u32;
@@ -96,11 +97,12 @@ unsafe fn init_bound_native_receiver(
 /// Extracts the namespace object and method name from the closure captures,
 /// then calls js_native_call_method with the packed arguments.
 #[inline]
-pub unsafe fn dispatch_bound_method(
+pub(crate) unsafe fn dispatch_bound_method(
     closure: *const ClosureHeader,
     this: crate::closure::JsThis,
     args: &[f64],
 ) -> f64 {
+    crate::stack_guard::check_native_stack();
     let mut namespace_obj = js_closure_get_capture_f64(closure, 0);
     #[cfg(feature = "native-host-objects")]
     if let Some(target) =
@@ -113,24 +115,23 @@ pub unsafe fn dispatch_bound_method(
         };
         return crate::closure::body_call::call_value(target, receiver, args);
     }
+    // A native module's function is a fixed function object: its call neither
+    // reads the namespace member again (`const orig = fs[m]; fs[m] = wrap`)
+    // nor walks the namespace's prototype chain. A constructor's call with an
+    // instance of a subclass initializes that instance.
+    let info = (*closure).info;
+    let constructor = std::ptr::eq(info, &crate::closure::BOUND_NATIVE_CONSTRUCTOR_INFO);
+    if constructor
+        && let Some(result) = init_bound_native_receiver(closure, namespace_obj, this, args)
+    {
+        return result;
+    }
+    if constructor || std::ptr::eq(info, &crate::closure::BOUND_NATIVE_EXPORT_INFO) {
+        return crate::object::call_bound_native_export(closure, args);
+    }
     let method_name_ptr = js_closure_get_capture_ptr(closure, 1) as *const i8;
     let method_name_len = js_closure_get_capture_ptr(closure, 2) as usize;
-    // Only the constructor info has a fourth class-identity capture. Ordinary
-    // bound methods pay one static info comparison, never object validation or
-    // native namespace/name resolution. Function name/prototype mutations do
-    // not alter a constructor's family.
-    let native_constructor = std::ptr::eq(
-        (*closure).info,
-        &crate::closure::BOUND_NATIVE_CONSTRUCTOR_INFO,
-    );
-    if native_constructor {
-        if let Some(result) = init_bound_native_receiver(closure, namespace_obj, this, args) {
-            return result;
-        }
-    }
-    // The constructor capture is a class id, not a private method brand.
-    let private_brand = (!native_constructor
-        && crate::closure::real_capture_count((*closure).capture_count) >= 4)
+    let private_brand = (crate::closure::real_capture_count((*closure).capture_count) >= 4)
         .then(|| js_closure_get_capture_f64(closure, 3));
 
     // #6173: a SYMBOL-keyed class method read as a value — there is no name to
@@ -158,61 +159,63 @@ pub unsafe fn dispatch_bound_method(
     // `PrivateMethodOrAccessorAdd` installs the shared function; calling it does
     // no brand check). The canonical closure captures the owner class's
     // prototype object in slot 0, which names the owner id.
-    if method_name_len > 0 && !method_name_ptr.is_null() {
-        if let Ok(name) = std::str::from_utf8(std::slice::from_raw_parts(
+    if method_name_len > 0
+        && !method_name_ptr.is_null()
+        && let Ok(name) = std::str::from_utf8(std::slice::from_raw_parts(
             method_name_ptr as *const u8,
             method_name_len,
-        )) {
-            if name.starts_with('#') {
-                if let Some(owner_id) = owner_prototype_id {
-                    if let Some((func_ptr, param_count, has_synth_args, has_rest)) =
-                        crate::object::class_method_slot_target(owner_id, name)
-                    {
-                        // The call-time `this` is the receiver the private
-                        // method body runs against — for `f.call(o)` it is
-                        // `o`, for a bare `f()` it is undefined.
-                        let call_this = this.as_f64();
-                        return if let Some(brand) = private_brand {
-                            crate::object::call_vtable_method_with_private_brand(
-                                func_ptr,
-                                call_this.to_bits() as i64,
-                                args.as_ptr(),
-                                args.len(),
-                                param_count,
-                                has_synth_args,
-                                has_rest,
-                                brand,
-                            )
-                        } else {
-                            crate::object::call_vtable_method(
-                                func_ptr,
-                                call_this.to_bits() as i64,
-                                args.as_ptr(),
-                                args.len(),
-                                param_count,
-                                has_synth_args,
-                                has_rest,
-                            )
-                        };
-                    }
-                }
-                if owner_prototype_id.is_none() {
-                    if let (Some(owner_id), Some(brand)) =
-                        (crate::object::class_ref_id(namespace_obj), private_brand)
-                    {
-                        let call_this = this.as_f64();
-                        if let Some(result) = crate::object::call_private_static_method_for_owner(
-                            owner_id,
-                            name,
-                            call_this,
-                            brand,
-                            args.as_ptr(),
-                            args.len(),
-                        ) {
-                            return result;
-                        }
-                    }
-                }
+        ))
+        && name.starts_with('#')
+    {
+        if let Some(owner_id) = owner_prototype_id
+            && let Some((func_ptr, param_count, has_synth_args, has_rest)) =
+                crate::object::class_method_slot_target(owner_id, name)
+        {
+            // The call-time `this` is the receiver the private
+            // method body runs against — for `f.call(o)` it is
+            // `o`, for a bare `f()` it is undefined.
+            let call_this = this.as_f64();
+            crate::object::enter_borrowed_method(owner_id, func_ptr, private_brand, call_this);
+            return if let Some(brand) = private_brand {
+                crate::object::note_borrowed_receiver(call_this, brand);
+                crate::object::call_vtable_method_with_private_brand(
+                    func_ptr,
+                    call_this.to_bits() as i64,
+                    args.as_ptr(),
+                    args.len(),
+                    MethodParams {
+                        param_count,
+                        has_synthetic_arguments: has_synth_args,
+                        has_rest,
+                    },
+                    brand,
+                )
+            } else {
+                crate::object::call_vtable_method(
+                    func_ptr,
+                    call_this.to_bits() as i64,
+                    args.as_ptr(),
+                    args.len(),
+                    param_count,
+                    has_synth_args,
+                    has_rest,
+                )
+            };
+        }
+        if owner_prototype_id.is_none()
+            && let (Some(owner_id), Some(brand)) =
+                (crate::object::class_ref_id(namespace_obj), private_brand)
+        {
+            let call_this = this.as_f64();
+            if let Some(result) = crate::object::call_private_static_method_for_owner(
+                owner_id,
+                name,
+                call_this,
+                brand,
+                args.as_ptr(),
+                args.len(),
+            ) {
+                return result;
             }
         }
     }
@@ -245,28 +248,29 @@ pub unsafe fn dispatch_bound_method(
     } else {
         namespace_obj
     };
-    if method_name_len > 0 && !method_name_ptr.is_null() {
-        if let Some(owner_id) = owner_prototype_id {
-            if let Ok(name) = std::str::from_utf8(std::slice::from_raw_parts(
-                method_name_ptr as *const u8,
-                method_name_len,
-            )) {
-                if let Some((func_ptr, param_count, has_synth_args, has_rest)) =
-                    crate::object::class_method_slot_target(owner_id, name)
-                {
-                    return crate::object::call_vtable_method_value(
-                        func_ptr,
-                        call_receiver,
-                        args.as_ptr(),
-                        args.len(),
-                        param_count,
-                        has_synth_args,
-                        has_rest,
-                        private_brand,
-                    );
-                }
-            }
-        }
+    if method_name_len > 0
+        && !method_name_ptr.is_null()
+        && let Some(owner_id) = owner_prototype_id
+        && let Ok(name) = std::str::from_utf8(std::slice::from_raw_parts(
+            method_name_ptr as *const u8,
+            method_name_len,
+        ))
+        && let Some((func_ptr, param_count, has_synth_args, has_rest)) =
+            crate::object::class_method_slot_target(owner_id, name)
+    {
+        crate::object::enter_borrowed_method(owner_id, func_ptr, private_brand, call_receiver);
+        return crate::object::call_vtable_method_value(
+            func_ptr,
+            call_receiver,
+            args.as_ptr(),
+            args.len(),
+            MethodParams {
+                param_count,
+                has_synthetic_arguments: has_synth_args,
+                has_rest,
+            },
+            private_brand,
+        );
     }
 
     namespace_obj = call_receiver;
@@ -350,6 +354,8 @@ unsafe fn dispatch_symbol_bound_method(
             args.len(),
             param_count,
             has_rest,
+            // Computed symbol methods never synthesize an `arguments` object.
+            0,
         );
         crate::object::static_private_owner_pop();
         result
@@ -374,7 +380,7 @@ unsafe fn dispatch_symbol_bound_method(
 /// target closure with the bound receiver as its `this`.
 /// Refs #2840.
 #[inline(never)]
-pub unsafe fn dispatch_bound_function(closure: *const ClosureHeader, args: &[f64]) -> f64 {
+pub(crate) unsafe fn dispatch_bound_function(closure: *const ClosureHeader, args: &[f64]) -> f64 {
     let slots = crate::closure::closure_capture_slots_mut(closure as *mut ClosureHeader);
     // Empty inline arguments need only the internal operand read. Keep the
     // partial-argument scratch buffer and adapter frame in one shared helper.
@@ -391,10 +397,10 @@ unsafe fn dispatch_bound_function_args(closure: *const ClosureHeader, args: &[f6
     let slots = crate::closure::closure_capture_slots_mut(closure as *mut ClosureHeader);
     // Resolved call/apply adapters have an immutable info of their own. Inline
     // argument binds can also have six slots, so slot count is not authority.
-    if !std::ptr::eq((*closure).info, &BOUND_FUNCTION_INFO) {
-        if let Some(result) = super::bound_intrinsic::dispatch(closure, args) {
-            return result;
-        }
+    if !std::ptr::eq((*closure).info, &BOUND_FUNCTION_INFO)
+        && let Some(result) = super::bound_intrinsic::dispatch(closure, args)
+    {
+        return result;
     }
     let target = f64::from_bits(*slots);
     let bound_this = f64::from_bits(*slots.add(1));
@@ -409,9 +415,10 @@ unsafe fn dispatch_bound_function_args(closure: *const ClosureHeader, args: &[f6
         combined[bound_args.len()..total].copy_from_slice(args);
         return call_bound_target(target, bound_this, &combined[..total]);
     }
-    let mut combined = Vec::with_capacity(total);
-    combined.extend_from_slice(bound_args);
-    combined.extend_from_slice(args);
+    // The bound function may be a temporary: the copy holds its arguments.
+    let mut combined = crate::gc::HeldValues::with_capacity(total);
+    combined.extend(bound_args.iter().copied());
+    combined.extend(args.iter().copied());
     call_bound_target(target, bound_this, &combined)
 }
 
@@ -424,11 +431,17 @@ unsafe fn call_bound_target(target: f64, receiver: f64, args: &[f64]) -> f64 {
     let value = crate::value::JSValue::from_bits(target.to_bits());
     if value.is_pointer() {
         let closure = value.as_pointer::<ClosureHeader>();
-        // Pointer bind targets are admitted closure cells at birth (native
-        // handles/proxies keep the observable helper's pass-through). This
+        // Pointer bind targets are admitted closure or Proxy cells at birth
+        // (native handles keep the observable helper's pass-through), told
+        // apart by the shape word, which is zero in a Proxy cell. This
         // internal edge is traced and rewritten by GC, so it needs neither
         // another address-band check nor a second live-header validation.
-        if let Some(info) = (*closure).info.as_ref() {
+        let info = if (*closure).shape_id.0 == 0 {
+            None
+        } else {
+            (*closure).info.as_ref()
+        };
+        if let Some(info) = info {
             let captures = (*closure).capture_count;
             if captures & CAPTURES_THIS_FLAG == 0 || captures & NO_THIS_REBIND_FLAG != 0 {
                 // Class constructors and no-op builtin adapters need their
@@ -592,7 +605,7 @@ pub(crate) fn callee_boxes_primitive_this(target: f64) -> bool {
 ///   - bound functions and non-closure values
 ///     (`clone_closure_rebind_this` no-ops on these — it only rewrites a
 ///     `CAPTURES_THIS` slot).
-/// Does [`rebind_explicit_this`] ALLOCATE for this target?
+///     Does [`rebind_explicit_this`] ALLOCATE for this target?
 ///
 /// Only the clone does, and it happens for one shape: a closure that carries
 /// `CAPTURES_THIS_FLAG` (never an arrow) and may be re-bound. Everything else —
@@ -751,7 +764,7 @@ pub(crate) unsafe fn bound_function_name_value(ptr: usize) -> (f64, usize) {
 /// unconditionally for both are gone from this function entirely — absent a
 /// dynamic-prop table entry, a closure's `name`/`length` already default to
 /// `{writable:false, enumerable:false, configurable:true}` everywhere they're
-/// observed (`closure_dynamic_enumerable_props`,
+/// observed (`enumerate_function`,
 /// `js_object_get_own_property_descriptor`, `closure_set_field_by_name`), so
 /// those calls were redundant. `.name`'s string is built lazily by
 /// `bound_function_lazy_name`, on first actual read. Refs #2840.
@@ -815,7 +828,7 @@ pub(crate) unsafe fn bound_length_of(c: *const ClosureHeader) -> Option<u32> {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_function_bind(
+pub(crate) unsafe extern "C" fn js_function_bind(
     target_value: f64,
     args_ptr: *const f64,
     args_len: usize,
@@ -866,6 +879,76 @@ pub unsafe extern "C" fn js_function_bind(
     function_bind_observable(target_value, args_ptr, args_len)
 }
 
+/// BoundFunctionCreate (10.4.1.3) of a callable Proxy, then `length` and `name`
+/// (20.2.3.2 steps 4-10): every read of the target runs its traps. The bound
+/// `this` stays as given: the target's own [[Call]] boxes it.
+#[inline(never)]
+unsafe fn bind_proxy(target: f64, args_ptr: *const f64, args_len: usize) -> f64 {
+    use crate::value::JSValue;
+    let args = if args_len == 0 || args_ptr.is_null() {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(args_ptr, args_len)
+    };
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let target = scope.root_nanbox_f64(target);
+    let args = scope.root_nanbox_f64_slice(args);
+    let partial = args.get(1..).unwrap_or_default();
+    let prototype = crate::object::js_object_get_prototype_of(target.get_nanbox_f64());
+    let prototype = scope.root_nanbox_f64(prototype);
+    let read = |name: &str| {
+        let key = crate::string::js_string_from_bytes(name.as_ptr(), name.len() as u32);
+        let key = f64::from_bits(JSValue::string_ptr(key).bits());
+        let target = target.get_nanbox_f64();
+        crate::proxy::js_reflect_get(target, key, target)
+    };
+    let length_key = crate::string::js_string_from_bytes(b"length".as_ptr(), 6);
+    let length_key = f64::from_bits(JSValue::string_ptr(length_key).bits());
+    let has_length = crate::object::js_object_has_own(target.get_nanbox_f64(), length_key);
+    let length = if crate::value::js_is_truthy(has_length) != 0 {
+        let length = JSValue::from_bits(read("length").to_bits());
+        if length.is_number() && !length.as_number().is_nan() {
+            (length.as_number().trunc() - partial.len() as f64).max(0.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let mut name = read("name");
+    if !JSValue::from_bits(name.to_bits()).is_any_string() {
+        let empty = crate::string::js_string_from_bytes(b"".as_ptr(), 0);
+        name = f64::from_bits(JSValue::string_ptr(empty).bits());
+    }
+    let mut captures = Vec::with_capacity(5 + partial.len());
+    captures.extend_from_slice(&[
+        target.get_nanbox_f64().to_bits(),
+        args.first().map_or(crate::value::TAG_UNDEFINED, |this| {
+            this.get_nanbox_f64().to_bits()
+        }),
+        inline_args_marker(partial.len(), false),
+        name.to_bits(),
+        JSValue::number(length).bits(),
+    ]);
+    captures.extend(partial.iter().map(|arg| arg.get_nanbox_f64().to_bits()));
+    let bound = crate::closure::js_closure_alloc_init_boxed(
+        &crate::closure::BOUND_FUNCTION_INFO,
+        crate::codegen_abi::checked_closure_capture_count(captures.len()),
+        captures.as_ptr(),
+    );
+    let bound = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(bound as i64));
+    let cell = || crate::value::js_nanbox_get_pointer(bound.get_nanbox_f64()) as usize;
+    if length > u32::MAX as f64 {
+        crate::closure::closure_define_dynamic_prop(cell(), "length", length);
+    }
+    let own = crate::object::class_value::base_function_prototype(Some(cell()));
+    let prototype = prototype.get_nanbox_f64().to_bits();
+    if prototype != own.to_bits() {
+        crate::closure::closure_set_static_prototype(cell(), prototype);
+    }
+    bound.get_nanbox_f64()
+}
+
 /// Observable metadata, partial arguments, built-ins and sloppy receiver
 /// boxing retain the spec-ordered rooted birth. Kept out of the common frame.
 #[inline(never)]
@@ -882,23 +965,24 @@ unsafe fn function_bind_observable(
     let closure_target =
         target_jv.is_pointer() && is_closure_ptr(target_jv.as_pointer::<ClosureHeader>() as usize);
     // Spec brand check: `Function.prototype.bind` on a non-callable receiver
-    // throws a TypeError. Callable non-closures (small native function
-    // handles, proxies wrapping callables) keep the prior conservative
-    // pass-through — they can't be wrapped in a BOUND_FUNCTION closure yet.
-    if !closure_target
-        && !crate::object::value_is_callable(target_value)
-        && crate::proxy_hooks::proxy_is_proxy(target_value) != 1
-    {
+    // throws a TypeError. A callable Proxy is bound like a function; other
+    // callable non-closures (small native function handles) keep the prior
+    // conservative pass-through — they can't be wrapped in a BOUND_FUNCTION
+    // closure yet.
+    if !closure_target && !crate::object::value_is_callable(target_value) {
         let message = b"Bind must be called on a function";
         let msg = crate::string::js_string_from_bytes(message.as_ptr(), message.len() as u32);
         crate::exception::throw_core(crate::error::CoreError::type_error(msg));
     }
-    // A target that is not a closure (a class function object is one) is a
-    // callable native handle or a proxy: they retain the existing
-    // conservative pass-through until they use the bound-closure
+    // A target that is neither a closure (a class function object is one) nor
+    // a Proxy is a callable native handle, which retains the existing
+    // conservative pass-through until it uses the bound-closure
     // representation. A class is always its function object (P3 B4a: no
     // 0x7FFE class word reaches `bind`).
     if !closure_target {
+        if crate::proxy_hooks::proxy_is_proxy(target_value) == 1 {
+            return bind_proxy(target_value, args_ptr, args_len);
+        }
         return target_value;
     }
 
@@ -933,7 +1017,7 @@ unsafe fn function_bind_observable(
     let partial_handles = if args.len() > 1 {
         scope.root_nanbox_f64_slice(&args[1..])
     } else {
-        Vec::new()
+        crate::gc::RootedSlice::new()
     };
 
     // BoundFunctionCreate snapshots [[Prototype]] before observable metadata.
@@ -1088,12 +1172,12 @@ unsafe fn function_bind_observable(
             len_bits,
         ]);
         captures.extend(partial_handles.iter().map(|h| h.get_nanbox_f64().to_bits()));
-        let bound = crate::closure::js_closure_alloc_init_boxed(
+
+        crate::closure::js_closure_alloc_init_boxed(
             &crate::closure::BOUND_FUNCTION_INFO,
             crate::codegen_abi::checked_closure_capture_count(captures.len()),
             captures.as_ptr(),
-        ) as *mut ClosureHeader;
-        bound
+        )
     };
     // Installing fresh captures cannot collect. The only remaining
     // allocation is the exceptional own length property, so only that arm

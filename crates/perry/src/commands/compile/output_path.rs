@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 use super::wasi_flavour::Flavour;
-use super::{is_android_target, is_windows_target};
+use super::{is_android_target, is_windows_target, windows_default_output_extension};
 
 /// The output file a compile targets when no `-o` was given.
 ///
@@ -63,6 +63,43 @@ pub(super) fn default_output_path(
     }
 }
 
+/// The file that `-o output` names. PowerShell and cmd do not launch a file
+/// without an extension, so on a Windows target such a name gets the one of
+/// its output type; a name with an extension stays as it is.
+pub(super) fn requested_output_path(
+    output: PathBuf,
+    is_dylib: bool,
+    is_staticlib: bool,
+    target: Option<&str>,
+) -> PathBuf {
+    if is_windows_target(target) && output.extension().is_none() {
+        output.with_extension(windows_default_output_extension(is_dylib, is_staticlib))
+    } else {
+        output
+    }
+}
+
+/// The file of a static C library (`--output-type cstaticlib`) when no `-o`
+/// was given.
+pub(super) fn c_archive_path(target: Option<&str>, stem: &str) -> PathBuf {
+    match is_windows_target(target) {
+        true => PathBuf::from(format!("{stem}.lib")),
+        false => PathBuf::from(format!("lib{stem}.a")),
+    }
+}
+
+/// The file of a C library (`--output-type cdylib`) when no `-o` was given:
+/// the name a C compiler looks for with `-l<stem>`.
+pub(super) fn c_library_path(target: Option<&str>, stem: &str) -> PathBuf {
+    if is_windows_target(target) {
+        PathBuf::from(format!("{stem}.dll"))
+    } else if is_apple_target(target) {
+        PathBuf::from(format!("lib{stem}.dylib"))
+    } else {
+        PathBuf::from(format!("lib{stem}.so"))
+    }
+}
+
 /// `--target macos` or any embedded-Apple target, or a native build on a
 /// macOS host — the platforms whose shared-library convention is `.dylib`.
 fn is_apple_target(target: Option<&str>) -> bool {
@@ -104,12 +141,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_requested_name_without_extension_gets_one_on_windows_only() {
+        use super::requested_output_path;
+        let exe = |name: &str, target| requested_output_path(name.into(), false, false, target);
+        assert_eq!(
+            exe("out/app", Some("windows")),
+            PathBuf::from("out/app.exe")
+        );
+        assert_eq!(exe("app.appx", Some("windows")), PathBuf::from("app.appx"));
+        assert_eq!(exe("app", Some("linux")), PathBuf::from("app"));
+        assert_eq!(
+            requested_output_path("app".into(), true, false, Some("windows")),
+            PathBuf::from("app.dll")
+        );
+    }
+
     /// Wear OS links exactly like Android (same NDK, triple, cdylib + TLS
     /// model — see `link::build_and_run`'s `is_android`), so it needs the
     /// same default.
     #[test]
     fn wearos_defaults_to_shared_library() {
         assert_eq!(exe(Some("wearos"), "app"), PathBuf::from("libapp.so"));
+    }
+
+    #[test]
+    fn a_c_library_has_the_name_a_c_compiler_looks_for() {
+        use super::c_library_path;
+        let path = |target| c_library_path(Some(target), "calc");
+        assert_eq!(path("macos"), PathBuf::from("libcalc.dylib"));
+        assert_eq!(path("ios"), PathBuf::from("libcalc.dylib"));
+        assert_eq!(path("linux"), PathBuf::from("libcalc.so"));
+        assert_eq!(path("android"), PathBuf::from("libcalc.so"));
+        assert_eq!(path("windows"), PathBuf::from("calc.dll"));
+        let archive = |target| super::c_archive_path(Some(target), "calc");
+        assert_eq!(archive("linux"), PathBuf::from("libcalc.a"));
+        assert_eq!(archive("windows"), PathBuf::from("calc.lib"));
+        let here = match cfg!(target_os = "macos") {
+            true => "libcalc.dylib",
+            false if cfg!(windows) => "calc.dll",
+            false => "libcalc.so",
+        };
+        assert_eq!(c_library_path(None, "calc"), PathBuf::from(here));
     }
 
     #[test]

@@ -17,7 +17,7 @@
 
 use std::cell::Cell;
 
-use perry_ffi::{gc_register_mutable_root_scanner_named, GcRootVisitor};
+use perry_ffi::{GcRootVisitor, gc_register_mutable_root_scanner_named};
 
 thread_local! {
     /// Per-thread, NOT a process-global `Once`.
@@ -27,7 +27,7 @@ thread_local! {
     /// (`MUTABLE_ROOT_SCANNER_TRAMPOLINES_REGISTERED`, perry-ffi/src/handle.rs),
     /// so a process-global latch would let the first thread consume it and
     /// leave every later heap running without this scanner — the #8530 shape
-    /// that `scripts/check_gc_scanner_latches.py` exists to reject. The
+    /// that `scripts/check/check_gc_scanner_latches.py` exists to reject. The
     /// registration itself is already idempotent per thread; this latch only
     /// keeps the common path off the registry mutex.
     static GC_REGISTERED: Cell<bool> = const { Cell::new(false) };
@@ -35,13 +35,10 @@ thread_local! {
 
 /// Register this crate's mutable root scanner once per thread.
 ///
-/// Called from the two funnels through which a JavaScript callback can first
-/// reach this backend: `app::app_create` and `widgets::register`.
+/// Called wherever a JavaScript callback can first reach this backend:
+/// `app::app_create`, `widgets::register`, and the stores a program may make
+/// before either (`app::set_timer`, `app::on_activate`, `app::on_terminate`).
 pub(crate) fn ensure_registered() {
-    // NOTE: `perry-ui-windows` still latches on a process-global `Once`, as do
-    // the other seven UI backends from #8713. Chaining it here is strictly
-    // better than the status quo (on the Fluent path nothing registered it at
-    // all); converting that family to per-thread latches is a separate change.
     perry_ui_windows::gc::ensure_gc_scanner_registered();
     GC_REGISTERED.with(|registered| {
         if registered.replace(true) {

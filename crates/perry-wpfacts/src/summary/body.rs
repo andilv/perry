@@ -3,9 +3,9 @@
 //! batch adapter, not to this construction interface.
 use super::REACH_ALL;
 use super::{
-    call_nodes, cons_fields, is_slot, map_call, map_cons, read_dst, Summary, CALL, CAP_OWN, SLOT,
+    CALL, CAP_OWN, SLOT, Summary, call_nodes, cons_fields, is_slot, map_call, map_cons, read_dst,
 };
-use crate::model::{CallId, CallSite, Cons, FnIdx, Key, NodeId, TmplId, NO_NODE};
+use crate::model::{CallId, CallSite, Cons, FnIdx, Key, NO_NODE, NodeId, TmplId};
 use crate::pts::{FxHashMap, FxHashSet};
 
 /// An environment operand addresses the supplied lexical port, not its
@@ -122,6 +122,8 @@ pub(crate) struct BodyInput {
     pub environment: Vec<u32>,
     pub params: Vec<Operand>,
     pub ret: Operand,
+    /// `Summary::own`.
+    pub own: Vec<Operand>,
     pub this: Operand,
     /// The rest parameter's local (`Absolute(NO_NODE)`: none).
     pub rest: Operand,
@@ -147,6 +149,7 @@ impl BodyInput {
             environment: (locals.len() as u32..(locals.len() + outer.len()) as u32).collect(),
             params: Vec::new(),
             ret: Operand::Absolute(NO_NODE),
+            own: Vec::new(),
             this: Operand::Absolute(NO_NODE),
             rest: Operand::Absolute(NO_NODE),
             seeds: Vec::new(),
@@ -165,7 +168,7 @@ impl BodyInput {
 
 /// Encode and compress without executing an edge, rule, binding or seed.
 /// Publication and all effects require a separate live-model operation.
-pub(crate) fn encode_body(input: BodyInput, keep: &FxHashSet<NodeId>) -> Summary {
+pub(crate) fn encode_body(input: BodyInput, keep: &FxHashSet<NodeId>, arm_copies: bool) -> Summary {
     let lower = |x: Operand| x.lower(&input.environment);
     // Rule M1: an edge's mask joins its copies' (one without a mask is
     // every run's).
@@ -186,6 +189,7 @@ pub(crate) fn encode_body(input: BodyInput, keep: &FxHashSet<NodeId>) -> Summary
         nslots: input.orig.len() as u32,
         params: input.params.into_iter().map(lower).collect(),
         ret: lower(input.ret),
+        own: input.own.into_iter().map(lower).collect(),
         this: lower(input.this),
         rest: lower(input.rest),
         seeds: input.seeds,
@@ -219,13 +223,15 @@ pub(crate) fn encode_body(input: BodyInput, keep: &FxHashSet<NodeId>) -> Summary
         ..Default::default()
     };
     compress(&mut s, keep);
-    s.maker = returns_own_closure(&s);
+    s.maker = returns_own_closure(&s, arm_copies);
     s
 }
 
 /// Rule C: the result of `s` is a closure it creates over its own frame
-/// (`CAP_OWN`), the closure value itself or a copy of it.
-fn returns_own_closure(s: &Summary) -> bool {
+/// (`CAP_OWN`), the closure value itself or a copy of it. A copy made in an
+/// arm of a conditional is a guard (`arm_copies`; `results_in_own_closure`
+/// reads the same on the model, and the two agree).
+fn returns_own_closure(s: &Summary, arm_copies: bool) -> bool {
     if !is_slot(s.ret) {
         return false;
     }
@@ -241,6 +247,13 @@ fn returns_own_closure(s: &Summary) -> bool {
     let mut succ: FxHashMap<NodeId, Vec<NodeId>> = FxHashMap::default();
     for &(a, b) in &s.edges {
         succ.entry(a).or_default().push(b);
+    }
+    if arm_copies {
+        for (_, c) in &s.cons {
+            if let Cons::Guard { from, dst, .. } | Cons::Meet { arg: from, dst, .. } = c {
+                succ.entry(*from).or_default().push(*dst);
+            }
+        }
     }
     let mut work: Vec<NodeId> = seen.iter().copied().collect();
     while let Some(x) = work.pop() {
@@ -273,7 +286,12 @@ pub fn compress(s: &mut Summary, keep: &FxHashSet<NodeId>) {
         }
     };
     let mut pinned = vec![false; n];
-    for &p in s.params.iter().chain([&s.ret, &s.this, &s.rest]) {
+    for &p in s
+        .params
+        .iter()
+        .chain(&s.own)
+        .chain([&s.ret, &s.this, &s.rest])
+    {
         if let Some(i) = sl(p) {
             pinned[i] = true;
         }
@@ -348,20 +366,29 @@ pub fn compress(s: &mut Summary, keep: &FxHashSet<NodeId>) {
     for &(a, b) in &s.edges {
         add_edge(a, b, &mut out, &mut inn, &mut abs_edges);
     }
+    // Of them, the rules whose only output the slot is.
+    let mut fills = vec![0u32; n];
+    for (_, c) in cons.iter().flatten() {
+        if let Some(i) = read_dst(c).and_then(sl) {
+            fills[i] += 1;
+        }
+    }
     let mut dead = vec![false; n];
     let mut changed = true;
     while changed {
         changed = false;
-        // (c) read rules into slots that reach nothing.
-        for k in 0..cons.len() {
-            let Some((_, c)) = &cons[k] else { continue };
+        // (c) read rules into slots that reach nothing and that nothing but
+        // such rules names.
+        for entry in cons.iter_mut() {
+            let Some((_, c)) = entry else { continue };
             let Some(i) = read_dst(c).and_then(sl) else {
                 continue;
             };
-            if pinned[i] || !out[i].is_empty() || uses[i] != 1 {
+            if pinned[i] || !out[i].is_empty() || uses[i] != fills[i] {
                 continue;
             }
-            let (h, c) = cons[k].take().unwrap();
+            fills[i] -= 1;
+            let (h, c) = entry.take().unwrap();
             for x in std::iter::once(h).chain(cons_fields(&c).0) {
                 if let Some(j) = sl(x) {
                     uses[j] -= 1;
@@ -508,6 +535,7 @@ pub fn compress(s: &mut Summary, keep: &FxHashSet<NodeId>) {
         .collect();
     s.params = s.params.iter().map(|&p| rn(p)).collect();
     s.ret = rn(s.ret);
+    s.own = s.own.iter().map(|&p| rn(p)).collect();
     s.this = rn(s.this);
     s.rest = rn(s.rest);
     s.outer = s.outer.iter().map(|&o| map[o as usize]).collect();

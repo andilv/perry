@@ -1,8 +1,8 @@
 //! Exception-safe callback bridges for separately linked async providers.
 
 use super::{
-    destroy, init_resource, init_resource_with_trigger, try_enter_resource_scope,
-    try_leave_resource_scope, AsyncResourceIds,
+    AsyncResourceIds, destroy, init_resource, init_resource_with_trigger, try_enter_resource_scope,
+    try_leave_resource_scope,
 };
 
 /// A native provider whose metadata lifetime follows an ordinary GC object.
@@ -45,13 +45,16 @@ pub unsafe extern "C" fn js_async_hooks_owned_provider_new(
     ) {
         return super::TAG_UNDEFINED_F64;
     }
-    let ids = super::init_resource_metadata(
-        name,
-        owner.get_nanbox_f64(),
-        true,
-        trigger,
-        super::resource_state::Owner::Resource,
-    );
+    let kind = super::resource_state::Owner::Resource;
+    let ids = if matches!(name, "WRITEWRAP" | "SHUTDOWNWRAP") {
+        // A request belongs to the code that makes it, which has no execution
+        // id after an `await`. Only a handle inherits from its trigger then.
+        let _publication = crate::gc::GcSuppressScope::new();
+        let context = crate::async_context::capture_context();
+        super::init_metadata_in(context, name, owner.get_nanbox_f64(), trigger, kind)
+    } else {
+        super::init_resource_metadata(name, owner.get_nanbox_f64(), true, trigger, kind)
+    };
     let raw = crate::value::js_nanbox_get_pointer(owner.get_nanbox_f64());
     if let Some(payload) = super::resource_payload(raw) {
         payload.ids = ids;
@@ -94,7 +97,7 @@ pub(crate) fn owned_provider_scope(
     owned_provider_scope_rooted(&scope, &owner, callback)
 }
 
-/// Share the event boundary's roots; before/after hooks may move its inputs.
+/// Share the event boundary's roots; the callback may move its inputs.
 pub(crate) fn owned_provider_scope_rooted(
     scope: &crate::gc::RuntimeHandleScope,
     owner: &crate::gc::RuntimeHandle<'_>,
@@ -116,7 +119,7 @@ pub(crate) fn owned_provider_scope_rooted(
     // runs, so keep it in the same handle scope until publication is restored.
     let value = match outcome {
         Ok(value) => Ok(scope.root_nanbox_f64(value)),
-        Err(error) => Err(error.root(&scope)),
+        Err(error) => Err(error.root(scope)),
     };
     let _ = super::swap_resource_value(ids.async_id, previous.get_nanbox_f64());
     if value.is_err() {
@@ -145,7 +148,7 @@ pub extern "C" fn js_async_hooks_owned_provider_destroy(resource: f64) {
     });
     if let Err(error) = outcome {
         super::resource_state::forget(id);
-        crate::exception::exit_on_uncaught(error.value());
+        crate::exception::exit_on_hook_error(error.value());
     }
 }
 
@@ -212,7 +215,10 @@ fn provider_ids(async_id: u64) -> AsyncResourceIds {
 }
 
 /// C ABI used by separately-linked native providers such as perry-ext-zlib.
-pub unsafe extern "C" fn js_async_hooks_provider_init(type_ptr: *const u8, type_len: usize) -> u64 {
+pub(crate) unsafe extern "C" fn js_async_hooks_provider_init(
+    type_ptr: *const u8,
+    type_len: usize,
+) -> u64 {
     if type_ptr.is_null() {
         return 0;
     }
@@ -242,7 +248,7 @@ pub unsafe extern "C" fn js_async_hooks_provider_init(type_ptr: *const u8, type_
     id
 }
 
-pub unsafe extern "C" fn js_async_hooks_provider_init_with_trigger(
+pub(crate) unsafe extern "C" fn js_async_hooks_provider_init_with_trigger(
     type_ptr: *const u8,
     type_len: usize,
     trigger_async_id: u64,
@@ -287,7 +293,7 @@ pub extern "C" fn js_async_hooks_provider_defer_destroy(async_id: u64, check_tur
 /// scope is restored before a JS exception resumes unwinding into generated
 /// code. Rust `Drop` guards cannot provide this guarantee because Perry's JS
 /// exception transport deliberately skips runtime Rust cleanup frames.
-pub unsafe extern "C" fn js_async_hooks_provider_run_catching(
+pub(crate) unsafe extern "C" fn js_async_hooks_provider_run_catching(
     async_id: u64,
     callback: unsafe extern "C" fn(*mut std::ffi::c_void) -> f64,
     data: *mut std::ffi::c_void,
@@ -305,7 +311,7 @@ enum DestroyPolicy {
 /// Variant used by terminal external-provider events. Teardown is scheduled
 /// after scope restoration and before a caught JavaScript exception is
 /// rethrown, so a throwing listener cannot strand the resource.
-pub unsafe extern "C" fn js_async_hooks_provider_run_catching_deferred_destroy(
+pub(crate) unsafe extern "C" fn js_async_hooks_provider_run_catching_deferred_destroy(
     async_id: u64,
     check_turns: u32,
     callback: unsafe extern "C" fn(*mut std::ffi::c_void) -> f64,
@@ -317,7 +323,7 @@ pub unsafe extern "C" fn js_async_hooks_provider_run_catching_deferred_destroy(
 /// Schedule terminal teardown only when scope entry, the callback, or scope
 /// exit throws. This lets a multi-phase provider protect an early phase while
 /// leaving its normal destroy timing to the final phase.
-pub unsafe extern "C" fn js_async_hooks_provider_run_catching_deferred_destroy_on_error(
+pub(crate) unsafe extern "C" fn js_async_hooks_provider_run_catching_deferred_destroy_on_error(
     async_id: u64,
     check_turns: u32,
     callback: unsafe extern "C" fn(*mut std::ffi::c_void) -> f64,
@@ -354,16 +360,16 @@ unsafe fn provider_run_catching(
     let leave_result = leave.err().map(|error| error.root(&scope));
     if let DestroyPolicy::Always(turns) = destroy_policy {
         defer_destroy_after_check_turns(async_id, turns);
-    } else if let DestroyPolicy::OnError(turns) = destroy_policy {
-        if result.is_err() || leave_result.is_some() {
-            defer_destroy_after_check_turns(async_id, turns);
-        }
+    } else if let DestroyPolicy::OnError(turns) = destroy_policy
+        && (result.is_err() || leave_result.is_some())
+    {
+        defer_destroy_after_check_turns(async_id, turns);
     }
     if result.is_err() {
         crate::exception::rethrow_caught(result.as_ref().err().unwrap().caught());
     }
-    if leave_result.is_some() {
-        crate::exception::rethrow_caught(leave_result.as_ref().unwrap().caught());
+    if let Some(error) = &leave_result {
+        crate::exception::rethrow_caught(error.caught());
     }
     result.ok().unwrap().get_nanbox_f64()
 }
@@ -373,7 +379,7 @@ unsafe fn provider_run_catching(
 /// and can retire a one-shot provider before propagating a JavaScript
 /// exception. `callback` makes its own JS calls and passes them the receiver
 /// itself: nothing here binds `this` for it.
-pub unsafe extern "C" fn js_async_hooks_provider_run_catching_with_this(
+pub(crate) unsafe extern "C" fn js_async_hooks_provider_run_catching_with_this(
     async_id: u64,
     this_value: f64,
     destroy_after: i32,
@@ -412,11 +418,11 @@ pub unsafe extern "C" fn js_async_hooks_provider_run_catching_with_this(
     if result.is_err() {
         crate::exception::rethrow_caught(result.as_ref().err().unwrap().caught());
     }
-    if leave_result.is_some() {
-        crate::exception::rethrow_caught(leave_result.as_ref().unwrap().caught());
+    if let Some(error) = &leave_result {
+        crate::exception::rethrow_caught(error.caught());
     }
-    if destroy_result.is_some() {
-        crate::exception::rethrow_caught(destroy_result.as_ref().unwrap().caught());
+    if let Some(error) = &destroy_result {
+        crate::exception::rethrow_caught(error.caught());
     }
     result.ok().unwrap().get_nanbox_f64()
 }

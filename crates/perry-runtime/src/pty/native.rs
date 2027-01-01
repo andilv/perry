@@ -17,8 +17,6 @@
 //! Works headless: the pty pair is allocated fresh — no controlling tty on
 //! the parent is required (CI runners included).
 
-#![allow(clippy::manual_c_str_literals)]
-
 use std::io;
 use std::os::unix::io::RawFd;
 
@@ -39,6 +37,11 @@ pub(crate) struct PtySpawnRequest {
 pub(crate) struct PtyChild {
     pub pid: i32,
     pub master: RawFd,
+}
+
+/// Another hold on the master; its descriptor is closed once, by the pump.
+pub(super) fn share_master(master: &RawFd) -> RawFd {
+    *master
 }
 
 /// node-pty's default termios (deps/pty.cc `assign(...)`): interactive line
@@ -169,7 +172,10 @@ pub(crate) fn spawn_in_pty(req: &PtySpawnRequest) -> io::Result<PtyChild> {
             Ok(())
         });
     }
-    let child = spawn_step!("spawn/exec", command.spawn())?;
+    let child = spawn_step!(
+        "spawn/exec",
+        crate::child_process::default_signals::spawn(&mut command)
+    )?;
     let pid = child.id() as i32;
     // Child::drop does not reap: the reactor's waiter owns waitpid.
     drop(child);
@@ -215,7 +221,7 @@ pub(crate) fn resize_pty(master: RawFd, cols: u16, rows: u16) -> bool {
 /// PTY creation, which is the useful Bun.Terminal contract for reusable
 /// terminals.
 pub(crate) fn set_raw_mode(master: RawFd, enabled: bool) -> bool {
-    let mut term = if enabled {
+    let term = if enabled {
         let mut current: libc::termios = unsafe { std::mem::zeroed() };
         if unsafe { libc::tcgetattr(master, &mut current) } != 0 {
             return false;
@@ -225,7 +231,7 @@ pub(crate) fn set_raw_mode(master: RawFd, enabled: bool) -> bool {
     } else {
         sane_termios()
     };
-    unsafe { libc::tcsetattr(master, libc::TCSANOW, &mut term) == 0 }
+    unsafe { libc::tcsetattr(master, libc::TCSANOW, &term) == 0 }
 }
 
 /// `kill(2)` — deliver `signo` to `pid`.

@@ -25,7 +25,7 @@ thread_local! {
 /// the exact triple the retired side-table Vec store performed.
 #[inline]
 unsafe fn spill_elements(spill: *const crate::array::ArrayHeader) -> *mut u64 {
-    crate::array::array_elements_ptr(spill as *const crate::array::ArrayHeader) as *mut u64
+    crate::array::array_elements_ptr(spill)
 }
 
 /// Returns the slot's previous bits, `TAG_HOLE` when it held no value (never
@@ -308,74 +308,12 @@ pub(crate) fn reserve_object_spill(obj_ptr: usize, field_count: u32) {
         });
         let meta = crate::meta_read!(crate::meta_obj_from_storage!(obj as *mut _, field_count));
         if (*meta).spill == 0 {
-            crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).spill) as *const u64);
+            crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).spill));
             (*meta).spill = spill as u64;
             crate::gc::runtime_write_barrier_slot(
                 meta as usize,
                 &(*meta).spill as *const _ as usize,
                 spill as u64,
-            );
-        }
-    }
-}
-
-/// Does `src` hold a value at every spill position `from..to` (the keys of
-/// its layout past the live inline bound)? [`spill_copy_into_fresh`]'s
-/// precondition. Reads only.
-pub(crate) unsafe fn spill_positions_present(
-    src: *const ObjectHeader,
-    from: usize,
-    to: usize,
-) -> bool {
-    to <= SPILL_MAX_FIELD_INDEX && (from..to).all(|i| spill_get_present(src as usize, i).is_some())
-}
-
-/// A structural spread result's spill (`spread::structural`): `dst` is a
-/// fresh object born on `src`'s layout word, with no meta record yet. It
-/// gets its own buffer holding `src`'s spill words `from..to`, plus room for
-/// the `tail` keys the literal defines after the spread (they take positions
-/// `to..`, so their stores stay in capacity). The positions below `from` and
-/// the tail stay holes. The words are copied as one block and the buffer's
-/// element layout is derived once from them, each word with its generational
-/// barrier. The caller holds a `GcSuppressScope`, so neither object moves,
-/// and checked [`spill_positions_present`].
-pub(crate) unsafe fn spill_copy_into_fresh(
-    dst: *mut ObjectHeader,
-    src: *const ObjectHeader,
-    from: usize,
-    to: usize,
-    tail: usize,
-) {
-    object_meta_ensure(crate::meta_obj_runtime_born!(dst), MetaReason::Spill);
-    let width =
-        u32::try_from(to.saturating_add(tail).min(SPILL_MAX_FIELD_INDEX)).unwrap_or(to as u32);
-    let spill = crate::array::js_array_alloc_with_length_exact(width);
-    let meta = crate::meta_read!(crate::meta_obj_from_storage!(dst, to));
-    (*meta).spill = spill as u64;
-    crate::gc::runtime_write_barrier_slot(
-        meta as usize,
-        &(*meta).spill as *const _ as usize,
-        spill as u64,
-    );
-    let src_meta = crate::meta_read!(crate::meta_obj_from_storage!(src as *mut _, to));
-    let words = spill_elements((*src_meta).spill as *const crate::array::ArrayHeader);
-    let elements = spill_elements(spill);
-    // GC_STORE_AUDIT(INIT): unpublished fresh spill under the caller's
-    // suppression; its layout and barriers follow from the copied words.
-    std::ptr::copy_nonoverlapping(words.add(from), elements.add(from), to - from);
-    super::rebuild_array_layout_from_slots(spill);
-    // The buffer is fresh; the program cell reaches overflow storage through
-    // the barriered meta link above, never through this replay.
-    debug_assert!(
-        !crate::gc::image_cells::is_image_cell(spill as usize),
-        "spill_copy_into_fresh: image cell parent"
-    );
-    if !crate::arena::pointer_in_old_gen(spill as usize) {
-        for i in from..to {
-            crate::gc::runtime_write_barrier_slot(
-                spill as usize,
-                elements.add(i) as usize,
-                *elements.add(i),
             );
         }
     }
@@ -484,9 +422,7 @@ fn spill_set_slow(obj_ptr: usize, field_index: usize, vbits: u64) {
             let old = (*meta).spill as *const crate::array::ArrayHeader;
             if !old.is_null() {
                 let old_len = (*old).length as usize;
-                let elements =
-                    crate::array::array_elements_ptr(old as *const crate::array::ArrayHeader)
-                        as *const u64;
+                let elements = crate::array::array_elements_ptr(old) as *const u64;
                 for i in 0..old_len {
                     let bits = *elements.add(i);
                     // S5: a stored `undefined` is a VALUE and is carried over.
@@ -500,7 +436,7 @@ fn spill_set_slow(obj_ptr: usize, field_index: usize, vbits: u64) {
                     }
                 }
             }
-            crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).spill) as *const u64);
+            crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).spill));
             // GC_STORE_AUDIT(BARRIERED): meta-record slot store + barrier,
             // mirroring the `header.meta` edge install.
             (*meta).spill = new_spill as u64;
@@ -580,8 +516,15 @@ fn note_learned_inline_fields(obj_ptr: usize, class_id: u32, needed_fields: u32)
     if class_id == 0 || needed_fields > LEARNED_INLINE_MAX_FIELDS {
         return;
     }
-    // Declared and function-class prototype objects carry the INSTANCE class
-    // id so reflection and prototype dispatch can recover their owner. Their
+    // A compiled class's prototype object carries its holder id, which is no
+    // class's: nothing is learned from it.
+    if (crate::object::shapes::SHAPE_ID_BASE..crate::object::shapes::SHAPE_ID_END)
+        .contains(&class_id)
+    {
+        return;
+    }
+    // The prototype objects of the other class-id bands and of function
+    // classes carry the INSTANCE class id. Their
     // own storage width is unrelated to an instance's field layout: a class
     // with eight instance fields can easily have dozens of prototype methods.
     // Learning from that spill makes later instances allocate at the
@@ -601,7 +544,9 @@ fn note_learned_inline_fields(obj_ptr: usize, class_id: u32, needed_fields: u32)
     unsafe {
         let e = &mut (*t.get())[slot];
         if e.0 != class_id {
-            *e = (class_id, needed_fields);
+            let declared =
+                super::class_registry::declarations::declared_inline_width(class_id).unwrap_or(0);
+            *e = (class_id, needed_fields.max(declared));
         } else if e.1 < needed_fields {
             e.1 = needed_fields;
         }
@@ -609,20 +554,10 @@ fn note_learned_inline_fields(obj_ptr: usize, class_id: u32, needed_fields: u32)
 }
 
 /// Inline field count to pre-size a dynamic construct of `class_id` with —
-/// the learned high-water mark, or 0 when nothing was learned (caller keeps
-/// its default).
+/// the learned high-water mark, never below the width the class declares for
+/// its private fields; 0 when there is neither (caller keeps its default).
 #[inline]
 pub(crate) fn learned_inline_field_count(class_id: u32) -> u32 {
-    // Bisection kill-switch: PERRY_LEARNED_INLINE=0 disables consumption.
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*crate::once_init::get_or_init(&ON, || {
-        !matches!(
-            std::env::var("PERRY_LEARNED_INLINE").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    }) {
-        return 0;
-    }
     if class_id == 0 {
         return 0;
     }
@@ -631,10 +566,25 @@ pub(crate) fn learned_inline_field_count(class_id: u32) -> u32 {
     // SAFETY: as in `note_learned_inline_fields` above.
     let e = unsafe { (*t.get())[slot] };
     if e.0 == class_id {
-        e.1
-    } else {
-        0
+        return e.1;
     }
+    declared_inline_field_count(class_id, slot)
+}
+
+/// The first question about `class_id`: its declaration's width, kept in the
+/// table unless that would cost another class what it learned.
+#[cold]
+fn declared_inline_field_count(class_id: u32, slot: usize) -> u32 {
+    let Some(declared) = super::class_registry::declarations::declared_inline_width(class_id)
+    else {
+        return 0;
+    };
+    // SAFETY: as in `note_learned_inline_fields` above.
+    let e = unsafe { &mut (*hot_learned_inline_fields().get())[slot] };
+    if e.0 == 0 || declared != 0 {
+        *e = (class_id, declared);
+    }
+    declared
 }
 
 /// Store into the owner's traced spill array. Exotic expandos use their
@@ -683,10 +633,11 @@ mod tests {
     #[test]
     fn prototype_spills_do_not_teach_instance_inline_width() {
         let _lock = crate::gc::global_side_table_test_lock();
-        const DECLARED_CID: u32 = 0x6B45_5A11;
-        const FUNCTION_CID: u32 = 0x6B45_5A12;
+        const DECLARED_CID: u32 = 0x2B45_5A11;
+        const FUNCTION_CID: u32 = 0x2B45_5A12;
 
-        let declared_proto = js_object_alloc(DECLARED_CID, 0);
+        let declared_proto =
+            js_object_alloc(crate::object::class_registry::holder_id(DECLARED_CID), 0);
         crate::object::class_decl_prototype_object_root_store(DECLARED_CID, declared_proto);
         overflow_set(declared_proto as usize, 12, crate::value::TAG_UNDEFINED);
         assert_eq!(
@@ -741,6 +692,27 @@ mod tests {
         // An overwrite is not a new position and teaches nothing new.
         spill_set(obj as usize, 3, 3.0f64.to_bits());
         assert_eq!(learned_inline_field_count(CID), 5);
+    }
+
+    /// Compiled code reads a private field at its slot in the object, so the
+    /// first instance of the class, allocated by no `new`, has room for it.
+    #[test]
+    fn a_declared_width_holds_before_anything_is_learned() {
+        use crate::object::class_registry::declarations::{
+            ClassDeclaration, js_register_class_declaration,
+        };
+        let _lock = crate::gc::global_side_table_test_lock();
+        const CID: u32 = 0x6B45_5A21;
+        static DECL: ClassDeclaration = ClassDeclaration {
+            flags: ClassDeclaration::native(&[]).flags
+                | 6 << perry_abi::layouts::CLASS_DECL_INLINE_WIDTH_SHIFT,
+            ..ClassDeclaration::native(&[])
+        };
+        unsafe { js_register_class_declaration(CID, &DECL) };
+        assert_eq!(learned_inline_field_count(CID), 6);
+        let obj = js_object_alloc(CID, 0);
+        spill_set(obj as usize, 8, crate::value::TAG_UNDEFINED);
+        assert_eq!(learned_inline_field_count(CID), 9);
     }
 
     /// The overwrite itself must execute before checking the layout counter.

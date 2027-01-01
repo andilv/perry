@@ -4,13 +4,21 @@
 //! for a recursive fibonacci function plus `console.log(fibonacci(N))` at
 //! top level. Loops and Date.now land in Phase 2.1.
 
-use anyhow::{anyhow, bail, Result};
+use crate::expr::record_value::ValueRecord;
+use anyhow::{Result, anyhow, bail};
 use perry_hir::Stmt;
 
-use crate::expr::{lower_expr, lower_expr_value, materialize_js_value, FnCtx};
+use crate::expr::{FnCtx, lower_expr, lower_expr_value, materialize_js_value};
 use crate::native_value::{LoweredValue, MaterializationReason};
 use crate::types::DOUBLE;
 
+mod array_pattern;
+pub(crate) mod walk_end;
+#[cfg(test)]
+mod walk_end_tests;
+pub(crate) use array_pattern::{binds_elements_directly, is_private};
+#[cfg(test)]
+mod array_pattern_tests;
 pub(crate) mod binding_cell;
 #[cfg(test)]
 mod binding_cell_tests;
@@ -32,6 +40,8 @@ mod const_array_walk;
 #[cfg(test)]
 mod const_array_walk_tests;
 #[cfg(test)]
+mod constant_loop_read_tests;
+#[cfg(test)]
 mod contents_stable_ir_tests;
 mod counter_range;
 pub(crate) mod eh_actions;
@@ -49,9 +59,16 @@ mod fn_base_tests;
 mod held_len;
 mod if_stmt;
 pub(crate) mod indexed_owner_loop;
+mod iterator_record;
+#[cfg(test)]
+mod known_value_tests;
 mod let_buffer_views;
 mod let_object_facts;
 mod let_scalar_new;
+#[cfg(test)]
+mod let_scalar_new_locals_tests;
+#[cfg(test)]
+mod let_scalar_new_param_tests;
 mod let_stmt;
 mod let_stmt_facts;
 #[cfg(test)]
@@ -62,7 +79,10 @@ pub(crate) use crate::expr::index_get::descriptor_read::scoped as cold_scoped;
 pub(crate) use loops::bounded_poll;
 pub(crate) use loops::create_poll_refreshed_receiver_cache;
 pub(crate) use loops::this_field_fast_off;
-pub(crate) use loops::{block_successors, NopollPrivate};
+pub(crate) use loops::{NopollPrivate, block_successors};
+mod int_lane_loop;
+#[cfg(test)]
+mod int_lane_loop_tests;
 mod masked_window_region;
 mod number_local_loop;
 pub(crate) use number_local_loop::numeric_callbacks;
@@ -109,12 +129,14 @@ pub(crate) fn record_boxed_slot_js_value_bits(
         Some(local_id),
         consumer,
         &lowered,
-        None,
-        None,
-        None,
-        false,
-        false,
-        vec!["raw_box_pointer_carried_as_i64".to_string()],
+        ValueRecord {
+            bounds_state: None,
+            alias_state: None,
+            materialization_reason: None,
+            emitted_inbounds: false,
+            emitted_noalias: false,
+            notes: vec!["raw_box_pointer_carried_as_i64".to_string()],
+        },
     );
 }
 
@@ -230,11 +252,20 @@ fn lower_stmts_from(
     // The list's frame of cell roots its direct statements initialize
     // (`binding_cell::ReadyCellRoots`).
     ctx.ready_cell_roots.push_list();
-    ctx.numeric_order_ready.push_list();
+    ctx.initialized_lets.ready.push_list();
     crate::verify_facts::life::list_begin(ctx, stmts);
     crate::verify_facts::life_measure::list_begin(ctx, stmts);
     let iom = crate::expr::int_or_miss::list_enter(ctx, stmts);
+    let nonnegative = ctx.nonnegative_integer_locals.clone();
+    let starts = std::mem::take(&mut ctx.nonnegative_integer_starts);
     let lowered = lower_stmts_list(ctx, stmts, emit_shadow_clears, version_tails);
+    // The list may be one branch of several, not run at all, or be left in the
+    // middle (`break`, a throw into `catch`): the code after it keeps only what
+    // held in front of it and never ended in it. What ended and started again
+    // is among the starts.
+    let started = std::mem::replace(&mut ctx.nonnegative_integer_starts, starts);
+    ctx.nonnegative_integer_locals
+        .retain(|id| nonnegative.contains(id) && !started.contains(id));
     crate::expr::int_or_miss::list_exit(ctx, iom);
     crate::verify_facts::life::list_end(ctx, stmts, lowered.is_ok());
     crate::verify_facts::life_measure::list_end(ctx, stmts, lowered.is_ok());
@@ -245,8 +276,9 @@ fn lower_stmts_from(
     crate::expr::class_guard_memo::close(ctx);
     crate::expr::map_entry_fusion::close_list(ctx, stmts);
     end_var_proofs(ctx, stmts);
+    let_buffer_views::end_views_of_only_stores(ctx, stmts);
     ctx.ready_cell_roots.pop_list();
-    ctx.numeric_order_ready.pop_list();
+    ctx.initialized_lets.ready.pop_list();
     lowered
 }
 
@@ -277,6 +309,7 @@ fn lower_stmts_list(
     // The declarations of this list that may hold a lane pair (R-U8-ARITH).
     let mut lane_lets = Vec::new();
     let mut exact_lets = Vec::new();
+    let mut this_runs = crate::expr::layout_read::this_run::List::default();
     while i < stmts.len() {
         // N2: the held suffix of a method body starts here.
         fn_base::at_stmt(ctx, stmts, i)?;
@@ -327,27 +360,26 @@ fn lower_stmts_list(
         // Pre-unroll (no constant-foldable k), the manual reduction is
         // still a 10 ms win (817c4b56) so we keep it as the default
         // fallback for non-unrolled functions.
-        if !born && !ctx.was_unrolled {
-            if let Some(reduction) =
+        if !born
+            && !ctx.was_unrolled
+            && let Some(reduction) =
                 crate::expr::try_match_channel_reduction(&stmts[..limit], i, ctx.integer_locals)
-            {
-                if ctx.buffer_data_slots.contains_key(&reduction.array_id) {
-                    crate::expr::lower_channel_reduction(
-                        ctx,
-                        &reduction,
-                        &stmts[i..i + reduction.acc_ids.len()],
-                    )?;
-                    let last_lowered_idx = i + reduction.acc_ids.len() - 1;
-                    i += reduction.acc_ids.len();
-                    if emit_shadow_clears && !ctx.block().is_terminated() {
-                        emit_shadow_clears_after_stmt(ctx, last_lowered_idx);
-                    }
-                    if ctx.block().is_terminated() {
-                        break;
-                    }
-                    continue;
-                }
+            && ctx.buffer_data_slots.contains_key(&reduction.array_id)
+        {
+            crate::expr::lower_channel_reduction(
+                ctx,
+                &reduction,
+                &stmts[i..i + reduction.acc_ids.len()],
+            )?;
+            let last_lowered_idx = i + reduction.acc_ids.len() - 1;
+            i += reduction.acc_ids.len();
+            if emit_shadow_clears && !ctx.block().is_terminated() {
+                emit_shadow_clears_after_stmt(ctx, last_lowered_idx);
             }
+            if ctx.block().is_terminated() {
+                break;
+            }
+            continue;
         }
         // #6750 follow-up: masked-window versioning for straight-line runs
         // of scalar statements (bcryptjs ships `_encipher` fully unrolled —
@@ -379,33 +411,47 @@ fn lower_stmts_list(
         // unrolled loop) proves its indices against the length once, at its
         // top, like a loop region does per loop.
 
+        if !born && let Some(len) = array_pattern::try_lower(ctx, &stmts[i..limit])? {
+            walk_end::pattern(ctx);
+            if emit_shadow_clears && !ctx.block().is_terminated() {
+                for lowered in i..i + len {
+                    emit_shadow_clears_after_stmt(ctx, lowered);
+                }
+            }
+            i += len;
+            continue;
+        }
         // A run of closure declarations bound in scope slots is born from one
         // table; each declaration is then lowered as usual, minus its birth.
         if !born {
             born_until = i + crate::closure_births::try_lower_let_run(ctx, &stmts[i..limit])?;
         }
-        if i < born_until {
-            if let Stmt::Let { id, .. } = &stmts[i] {
-                ctx.born_let = Some(*id);
-            }
+        if i < born_until
+            && let Stmt::Let { id, .. } = &stmts[i]
+        {
+            ctx.born_let = Some(*id);
         }
         crate::expr::class_guard_memo::before_stmt(ctx, stmts, i);
         crate::expr::map_entry_fusion::before_stmt(ctx, stmts, i);
         crate::layout_desc::create_families::before_stmt(ctx, stmts, i);
         let lane_let = crate::expr::u8_arith::lane_only_let(stmts, i);
         ctx.u8_lane_let = lane_let;
+        this_runs.before(ctx, i);
         let lowered = lower_stmt(ctx, &stmts[i]);
+        this_runs.after(ctx, i);
         ctx.u8_lane_let = None;
         lane_lets.extend(lane_let);
-        if let Stmt::Let { id, .. } = &stmts[i] {
-            if ctx.exact_lane_locals.contains_key(id) && !exact_lets.contains(id) {
-                exact_lets.push(*id);
-            }
+        if let Stmt::Let { id, .. } = &stmts[i]
+            && ctx.exact_lane_locals.contains_key(id)
+            && !exact_lets.contains(id)
+        {
+            exact_lets.push(*id);
         }
         crate::layout_desc::create_families::after_stmt(ctx);
         crate::expr::class_guard_memo::after_stmt(ctx);
         crate::expr::map_entry_fusion::after_stmt(ctx, stmts, i);
         lowered?;
+        let_buffer_views::start_view_at_only_store(ctx, stmts, i)?;
         if let Some(id) = ctx.born_let.take() {
             anyhow::bail!("closure birth table: declaration of local {id} was not lowered as born");
         }
@@ -415,13 +461,18 @@ fn lower_stmts_list(
             id, init: Some(_), ..
         } = &stmts[i]
         {
-            ctx.numeric_order_ready.note_stored(*id);
-            ctx.numeric_order_ready.settle([*id]);
-        }
-        if let [Stmt::Let { id, .. }, next, ..] = &stmts[i..] {
-            if indexed_owner_loop::is_var_head(&stmts[i], next) {
-                ctx.var_heads.insert(*id);
+            ctx.initialized_lets.ready.note_stored(*id);
+            ctx.initialized_lets.ready.settle([*id]);
+            if let Some(flag) = ctx.initialized_lets.flags.get(id).cloned()
+                && !ctx.block().is_terminated()
+            {
+                ctx.block().store(crate::types::I1, "true", &flag);
             }
+        }
+        if let [Stmt::Let { id, .. }, next, ..] = &stmts[i..]
+            && indexed_owner_loop::is_var_head(&stmts[i], next)
+        {
+            ctx.var_heads.insert(*id);
         }
         region_loop::after_stmt(ctx, &stmts[i]);
         // Representation-selection Phase 2: a TOP-LEVEL `Stmt::Let` of a
@@ -430,12 +481,11 @@ fn lower_stmts_list(
         // sites (at any nesting below later top-level statements, but never
         // inside closures, which get their own empty set) may then match the
         // binding against a `TaPtr` slot. Nested Lets never insert.
-        if emit_shadow_clears {
-            if let Stmt::Let { id, .. } = &stmts[i] {
-                if ctx.spec_ta_bindings.contains_key(id) {
-                    ctx.spec_ta_ready.insert(*id);
-                }
-            }
+        if emit_shadow_clears
+            && let Stmt::Let { id, .. } = &stmts[i]
+            && ctx.spec_ta_bindings.contains_key(id)
+        {
+            ctx.spec_ta_ready.insert(*id);
         }
         // If an earlier statement already terminated the current block
         // (e.g. return in a straight-line sequence), any following statement
@@ -482,6 +532,26 @@ fn lower_return_expr(ctx: &mut FnCtx<'_>, expr: &perry_hir::Expr) -> Result<Stri
 }
 
 pub(crate) fn lower_stmt(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
+    walk_end::around(ctx, stmt, lower_stmt_unmarked)
+}
+
+fn lower_stmt_unmarked(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
+    if let Some(border) = perry_hir::CopiedFrame::of(stmt) {
+        match border {
+            perry_hir::CopiedFrame::Start(func) => {
+                let symbol = ctx.func_names.get(&func).cloned().ok_or_else(|| {
+                    anyhow::anyhow!("statements copied from function {func}, which has no symbol")
+                })?;
+                ctx.func.enter_copied_frame(&symbol);
+            }
+            perry_hir::CopiedFrame::End => ctx.func.leave_copied_frame(),
+            perry_hir::CopiedFrame::Emptied => {
+                ctx.block().call_void("llvm.trap", &[]);
+                ctx.block().unreachable();
+            }
+        }
+        return Ok(());
+    }
     // A receiver run is straight-line code; it never enters or
     // leaves a branch, a loop or a handler.
     let straight = matches!(stmt, Stmt::Expr(_) | Stmt::Let { .. } | Stmt::Return(_, _));
@@ -492,9 +562,26 @@ pub(crate) fn lower_stmt(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
         stmt,
         Stmt::For { .. } | Stmt::While { .. } | Stmt::DoWhile { .. }
     ) && crate::expr::ta_hold::enter_loop(ctx, stmt);
+    let starts = match stmt {
+        Stmt::Expr(expr) => crate::expr::starts_nonnegative(ctx, expr),
+        _ => None,
+    };
+    crate::codegen::helpers::forget_entry_callees(ctx, stmt);
+    let in_loop = matches!(
+        stmt,
+        Stmt::For { .. } | Stmt::While { .. } | Stmt::DoWhile { .. }
+    )
+    .then(|| crate::verify_facts::in_loop(ctx.func));
     let lowered = lower_stmt_family(ctx, stmt);
+    drop(in_loop);
+    if let Some(id) = starts {
+        crate::expr::start_nonnegative(ctx, id);
+    }
     if held {
         crate::expr::ta_hold::exit_loop(ctx);
+    }
+    if lowered.is_ok() {
+        crate::expr::ta_resolve::declared(ctx, stmt);
     }
     if !straight {
         crate::expr::layout_read::end_run(ctx);
@@ -503,25 +590,14 @@ pub(crate) fn lower_stmt(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
 }
 
 fn lower_stmt_family(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
-    // Object model step 2c: a constructor body's run of family stores ends
-    // at any statement that is not a `this.k = v` store
-    // (`expr::layout_read::family_run_plan`), on both sides of it: a store
-    // nested in it (a branch, a loop body) starts its own run, which ends
-    // with the statement.
-    if is_this_key_store(stmt) {
-        return lower_stmt_inner(ctx, stmt);
-    }
-    end_family_run(ctx);
-    let lowered = lower_stmt_inner(ctx, stmt);
-    end_family_run(ctx);
-    lowered
-}
-
-fn end_family_run(ctx: &mut FnCtx<'_>) {
-    if let Some(body) = ctx.inline_ctor_return.last_mut() {
-        body.family_run = None;
-    }
-    ctx.fn_ctor_run = None;
+    // Object model step 2c: a constructor body's run of `this.k = v` stores
+    // goes from one statement of a list to the next only when both are such
+    // stores.
+    let expr = match stmt {
+        Stmt::Expr(expr) => Some(expr),
+        _ => None,
+    };
+    crate::expr::layout_read::this_run::step(ctx, expr, |ctx| lower_stmt_inner(ctx, stmt))
 }
 
 fn lower_stmt_inner(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
@@ -541,38 +617,35 @@ fn lower_stmt_inner(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
             // The protocol step already published the record's output. Only
             // the indexed representation needs a transfer here; avoid loading
             // and republishing the same GC edge on every override step.
-            if let perry_hir::Expr::LocalSet(id, value) = e {
-                if let perry_hir::Expr::NativeMethodCall {
+            if let perry_hir::Expr::LocalSet(id, value) = e
+                && let perry_hir::Expr::NativeMethodCall {
                     module,
                     method,
                     args,
                     ..
                 } = value.as_ref()
-                {
-                    if module == "__perry_runtime"
-                        && method == "arrayRecordForValue"
-                        && args.len() == 3
-                        && matches!(args[1], perry_hir::Expr::LocalGet(output) if output == *id)
-                    {
-                        if crate::array_record_stack::has_fused_value(ctx, *id) {
-                            return Ok(());
-                        }
-                        return lower_if(
-                            ctx,
-                            &perry_hir::Expr::Compare {
-                                byte_offset: 0, /*HPOS*/
-                                op: perry_hir::CompareOp::Eq,
-                                left: Box::new(args[0].clone()),
-                                right: Box::new(perry_hir::Expr::Bool(false)),
-                            },
-                            &[Stmt::Expr(perry_hir::Expr::LocalSet(
-                                *id,
-                                Box::new(args[2].clone()),
-                            ))],
-                            None,
-                        );
-                    }
+                && module == "__perry_runtime"
+                && method == "arrayRecordForValue"
+                && args.len() == 3
+                && matches!(args[1], perry_hir::Expr::LocalGet(output) if output == *id)
+            {
+                if crate::array_record_stack::has_fused_value(ctx, *id) {
+                    return Ok(());
                 }
+                return lower_if(
+                    ctx,
+                    &perry_hir::Expr::Compare {
+                        byte_offset: 0, /*HPOS*/
+                        op: perry_hir::CompareOp::Eq,
+                        left: Box::new(args[0].clone()),
+                        right: Box::new(perry_hir::Expr::Bool(false)),
+                    },
+                    &[Stmt::Expr(perry_hir::Expr::LocalSet(
+                        *id,
+                        Box::new(args[2].clone()),
+                    ))],
+                    None,
+                );
             }
             // #10185: the element-shape fast clone's carried-index statements
             // (the recurrence and its trailing write-back) are lowered
@@ -774,7 +847,11 @@ fn lower_stmt_inner(ctx: &mut FnCtx<'_>, stmt: &Stmt) -> Result<()> {
             }
             // Object model step 1: a family prototype's birth.
             crate::layout_desc::create_families::lower_binding(ctx, *id)?;
-            crate::codegen::global_transfer::emit_publish(ctx, *id);
+            // Without an initializer the value comes with a later store
+            // (`bind_lowered_value_to_local`), and a plan publishes once.
+            if init.is_some() {
+                crate::codegen::global_transfer::emit_publish(ctx, *id);
+            }
             if ctx.suffix_cursor_locals.contains(id) {
                 crate::expr::suffix_cursor::initialize(ctx, *id);
             }
@@ -1334,26 +1411,6 @@ fn stmt_variant_name(s: &Stmt) -> &'static str {
 // strict about helpers that only get called transitively).
 fn _keep_anyhow_in_scope() -> anyhow::Error {
     anyhow!("")
-}
-
-/// `this.k = v` with a literal key `k`, as an expression statement.
-fn is_this_key_store(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Expr(perry_hir::Expr::PropertySet { object, .. }) => {
-            matches!(object.as_ref(), perry_hir::Expr::This)
-        }
-        Stmt::Expr(perry_hir::Expr::PutValueSet {
-            target,
-            key,
-            receiver,
-            ..
-        }) => {
-            matches!(target.as_ref(), perry_hir::Expr::This)
-                && matches!(receiver.as_ref(), perry_hir::Expr::This)
-                && matches!(key.as_ref(), perry_hir::Expr::String(_))
-        }
-        _ => false,
-    }
 }
 
 /// The body of the loop `label` names when the label only names a region:

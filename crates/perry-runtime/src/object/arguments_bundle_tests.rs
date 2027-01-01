@@ -7,7 +7,7 @@
 //! `js_arguments_object_alloc` would have built. The two together must agree
 //! with a `[[Get]]` on that object for every key, which is what these pin.
 
-use super::arguments::{thrower_closure_value, THROWER_FROZEN_FLAGS};
+use super::arguments::{THROWER_FROZEN_FLAGS, thrower_closure_value};
 use super::*;
 
 fn bundle(values: &[f64]) -> f64 {
@@ -168,6 +168,18 @@ fn declined_keys_answer_what_the_object_answers() {
         js_arguments_bundle_get_slow(raw, 5.0, undefined(), std::ptr::null(), 1).to_bits(),
         crate::value::TAG_UNDEFINED
     );
+}
+
+#[test]
+fn a_bundle_fills_the_words_of_a_body_that_takes_values() {
+    let s = string("own");
+    let mut words = [7.0; 4];
+    unsafe { js_arguments_bundle_values(bundle(&[s, 20.0]), 3, words.as_mut_ptr()) };
+    let expected = [2.0, s, 20.0, undefined()].map(f64::to_bits);
+    assert_eq!(words.map(f64::to_bits), expected);
+    // The count is the call's, also past the words.
+    unsafe { js_arguments_bundle_values(bundle(&[1.0, 2.0, 3.0]), 1, words.as_mut_ptr()) };
+    assert_eq!(words[..2], [3.0, 1.0]);
 }
 
 #[test]

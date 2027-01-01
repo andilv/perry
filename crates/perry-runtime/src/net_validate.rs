@@ -170,11 +170,7 @@ pub extern "C" fn js_net_validate_default_auto_select_family(value: f64) -> i32 
         );
         throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE");
     }
-    if jv.as_bool() {
-        1
-    } else {
-        0
-    }
+    if jv.as_bool() { 1 } else { 0 }
 }
 
 /// `net.setDefaultAutoSelectFamilyAttemptTimeout(value)` accepts an integer
@@ -240,15 +236,7 @@ pub extern "C" fn js_net_validate_create_server_options(value: f64) {
 }
 
 fn pointer_addr(value: f64) -> Option<usize> {
-    let bits = value.to_bits();
-    let jv = JSValue::from_bits(bits);
-    if jv.is_pointer() {
-        Some(jv.as_pointer::<u8>() as usize)
-    } else if (bits >> 48) == 0 {
-        Some(bits as usize)
-    } else {
-        None
-    }
+    Some(crate::value::addr_class::object_ref_addr(value)).filter(|&addr| addr != 0)
 }
 
 unsafe fn array_from_value(value: f64) -> *const crate::array::ArrayHeader {
@@ -305,7 +293,7 @@ unsafe fn object_from_shape(
 /// Node's legacy `net._normalizeArgs(args)` helper. It accepts the raw
 /// overload argument array and returns `[options, callback]`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_net_normalize_args(args_value: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_net_normalize_args(args_value: f64) -> f64 {
     let args = array_from_value(args_value);
     let len = if args.is_null() {
         0
@@ -375,7 +363,7 @@ pub extern "C" fn js_net_create_server_handle_stub(
 /// Admit only object options bags (not arrays), while allowing the default.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_net_validate_socket_address_options(value: f64) {
-    use crate::builtins::arithmetic::{classify_value_typeof, ValueTypeofTag};
+    use crate::builtins::arithmetic::{ValueTypeofTag, classify_value_typeof};
 
     let scope = crate::gc::RuntimeHandleScope::new();
     let value = scope.root_nanbox_f64(value);
@@ -479,6 +467,9 @@ pub fn classify_ip(s: &str) -> i32 {
 
 /// `classify_ip` over the UTF-8 text `text[..len]`, for perry-ext-net's
 /// sockets (it links the runtime by symbol).
+///
+/// # Safety
+/// `text` must be readable for `len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_net_classify_ip(text: *const u8, len: usize) -> i32 {
     let bytes = unsafe { std::slice::from_raw_parts(text, len) };

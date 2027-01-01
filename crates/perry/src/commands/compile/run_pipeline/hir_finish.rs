@@ -3,6 +3,20 @@
 
 use super::*;
 
+/// Guard the calls bound to a built-in member: a store key that became a
+/// constant after the builtin-write scan and names such a member stays a
+/// run-time key, and `main` arms the runtime with the members. Again after a
+/// solve that stopped at its limit, whose namespace pairs bound more calls.
+pub(super) fn guard_bound_members(ctx: &mut CompilationContext) {
+    let unnamed = perry_hir::patched_builtins::unnamed_bound_members(&ctx.patched_builtins);
+    ctx.module_pool.edit(&mut ctx.native_modules, |_, module| {
+        perry_transform::static_write_keys::run(module, &unnamed);
+    });
+    perry_hir::builtin_write_flag::set_direct_members(perry_hir::patched_builtins::direct_members(
+        &ctx.patched_builtins,
+    ));
+}
+
 pub(super) fn run(
     args: &CompileArgs,
     ctx: &mut CompilationContext,
@@ -14,9 +28,9 @@ pub(super) fn run(
 ) -> Option<perry_transform::i18n::I18nStringTable> {
     run_native_instance_fixups(ctx);
     #[cfg(feature = "backend-arkts")]
-    harvest_harmonyos_index_ets(&args, ctx, format);
+    harvest_harmonyos_index_ets(args, ctx, format);
 
-    let i18n_table = apply_i18n_pass(ctx, i18n_config.as_ref(), &i18n_translations, format);
+    let i18n_table = apply_i18n_pass(ctx, i18n_config.as_ref(), i18n_translations, format);
 
     // Module-level const literals fold into their reads only now, after the
     // whole transform phase: every cross-module harvest has been taken from
@@ -47,9 +61,12 @@ pub(super) fn run(
             }
         }
     }
-    for hir_module in ctx.native_modules.values_mut() {
-        perry_transform::module_const_fold::run(hir_module);
-    }
+    ctx.module_pool.edit(&mut ctx.native_modules, |_, module| {
+        perry_transform::module_const_fold::run(module);
+    });
+    // The last fold is done: a store key that became a constant after the
+    // builtin-write scan keeps its run-time check (`builtin_write_guard`).
+    guard_bound_members(ctx);
 
     // `--source-root-target @entry`: every baked module path, folded or not,
     // reaches the program with the run-time install root put in. After the
@@ -57,9 +74,9 @@ pub(super) fn run(
     if perry_hir::source_remap::fingerprint()
         .is_some_and(|f| f.ends_with(perry_hir::source_remap::INSTALL_ROOT_MARK))
     {
-        for hir_module in ctx.native_modules.values_mut() {
-            perry_transform::install_paths::resolve_install_paths(hir_module);
-        }
+        ctx.module_pool.edit(&mut ctx.native_modules, |_, module| {
+            perry_transform::install_paths::resolve_install_paths(module);
+        });
     }
 
     // #9843: the segment-view for-of matcher's hit counter, taken here for
@@ -75,8 +92,15 @@ pub(super) fn run(
     // as the counter and the HIR trace, so what it rewrites is exactly what
     // codegen consumes.
     if perry_codegen::segview_lowering_enabled() {
-        for hir_module in ctx.native_modules.values_mut() {
-            perry_codegen::segview_rewrite_module(hir_module);
+        if perry_codegen::segview_diag_enabled() {
+            // The rewrite prints a line per module: in their order.
+            for hir_module in ctx.native_modules.values_mut() {
+                perry_codegen::segview_rewrite_module(hir_module);
+            }
+        } else {
+            ctx.module_pool.edit(&mut ctx.native_modules, |_, module| {
+                perry_codegen::segview_rewrite_module(module);
+            });
         }
     }
 
@@ -89,10 +113,10 @@ pub(super) fn run(
     }
 
     if trace_hir {
-        dump_hir_for_debug(&ctx, args.focus.as_deref());
+        dump_hir_for_debug(ctx, args.compiler.focus.as_deref());
     }
 
-    write_i18n_key_registry(&ctx, i18n_table.as_ref());
+    write_i18n_key_registry(ctx, i18n_table.as_ref());
 
     match format {
         OutputFormat::Text => println!("Generating code..."),

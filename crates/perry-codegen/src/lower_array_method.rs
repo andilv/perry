@@ -45,14 +45,14 @@
 //! so `arr.slice(1, 2)`, `arr.includes(x)`, `arr.join(",")` and every no-arg
 //! method emit byte-identical IR.
 //!
-use anyhow::{bail, Result};
+use anyhow::Result;
 use perry_hir::Expr;
 
 use crate::expr::{
-    emit_root_nanbox_store_on_block, lower_js_args_array, nanbox_pointer_inline,
-    nanbox_string_result, unbox_to_i64, FnCtx,
+    FnCtx, emit_root_nanbox_store_on_block, lower_js_args_array, nanbox_pointer_inline,
+    nanbox_string_result, unbox_cell_or_zero, unbox_to_i64,
 };
-use crate::nanbox::{double_literal, TAG_UNDEFINED};
+use crate::nanbox::{TAG_UNDEFINED, double_literal};
 use crate::rooting;
 use crate::types::{DOUBLE, I32, I64, PTR};
 
@@ -65,11 +65,7 @@ use crate::types::{DOUBLE, I32, I64, PTR};
 /// but a boxed async/closure local is read through its box cell and never
 /// observes that forwarding, so without this write-back a growing `unshift`
 /// inside an async fn left the variable reading `undefined` (#6229).
-pub(crate) fn emit_grow_mutator_writeback(
-    ctx: &mut FnCtx<'_>,
-    array_id: u32,
-    new_box: &str,
-) -> Result<()> {
+fn emit_grow_mutator_writeback(ctx: &mut FnCtx<'_>, array_id: u32, new_box: &str) -> Result<()> {
     if crate::scope_env::access::write_back_boxed_local(ctx, array_id, new_box)? {
         return Ok(());
     }
@@ -121,18 +117,32 @@ fn emit_fill_with_writeback(
     callee: &str,
     rest: &[(crate::types::LlvmType, &str)],
 ) -> Result<String> {
-    let call = |ctx: &mut FnCtx<'_>| {
+    emit_mutator_with_writeback(ctx, object, recv_box, |ctx| {
         let blk = ctx.block();
-        let recv_handle = unbox_to_i64(blk, recv_box);
+        let recv_handle = unbox_cell_or_zero(blk, recv_box);
         let mut call_args = vec![(I64, recv_handle.as_str())];
         call_args.extend_from_slice(rest);
         let result = blk.call(I64, callee, &call_args);
         nanbox_pointer_inline(blk, &result)
-    };
+    })
+}
+
+/// [`emit_fill_with_writeback`] for any mutator `call` that returns the
+/// receiver's (possibly new) head, boxed: `push` and the mutators below.
+pub(crate) fn emit_mutator_with_writeback(
+    ctx: &mut FnCtx<'_>,
+    object: &Expr,
+    recv_box: &str,
+    call: impl FnOnce(&mut FnCtx<'_>) -> String,
+) -> Result<String> {
     let Expr::LocalGet(array_id) = object else {
         // Non-local receiver (property chain): nothing to write back.
         return Ok(call(ctx));
     };
+    if crate::expr::ta_resolve::is_resolved(ctx, *array_id) {
+        // A typed array that keeps its storage: the call returns the receiver.
+        return Ok(call(ctx));
+    }
     rooting::with_rooted_group(ctx, 1, |ctx, group| {
         let receiver = group.adopt_emitted(ctx, rooting::Repr::Boxed, recv_box, true);
         let new_box = call(ctx);
@@ -152,6 +162,75 @@ fn emit_fill_with_writeback(
         ctx.block().br(&done_label);
         ctx.current_block = done_idx;
         Ok(new_box)
+    })
+}
+
+/// The length of the array head `array_box`, the value `push` and `unshift`
+/// return.
+pub(crate) fn emit_new_length(ctx: &mut FnCtx<'_>, array_box: &str) -> String {
+    let handle = unbox_to_i64(ctx.block(), array_box);
+    let len = crate::expr::array_length::emit_array_length_i32(ctx, &handle);
+    ctx.block().uitofp(I32, &len, DOUBLE)
+}
+
+/// `recv.push(..args)` with a spread, where the facts prove the member the
+/// realm's `Array.prototype.push` (R3): the arguments become one list
+/// (13.3.8.1), then one call pushes it. A lone spread needs no list: the call
+/// iterates the operand itself. `None`: any other call.
+pub(crate) fn try_lower_proven_spread_push(
+    ctx: &mut FnCtx<'_>,
+    callee: &Expr,
+    args: &[perry_hir::CallArg],
+) -> Result<Option<String>> {
+    use perry_hir::folded_call::{SITE_ARRAY_MEMBER, Site, named_callee};
+    let Expr::PropertyGet {
+        object,
+        property,
+        byte_offset,
+        ..
+    } = callee
+    else {
+        return Ok(None);
+    };
+    if ctx.wpfacts_off
+        || property != "push"
+        || !named_callee(callee)
+        || !ctx
+            .wpfacts
+            .method_sites
+            .get(&(Site::Callee(*byte_offset), property.clone()))
+            .is_some_and(|flags| flags & SITE_ARRAY_MEMBER != 0)
+    {
+        return Ok(None);
+    }
+    rooting::with_rooted_group(ctx, 2, |ctx, group| {
+        let recv = group.lower(ctx, object, true)?;
+        if let [perry_hir::CallArg::Spread(source)] = args
+            && crate::expr::call_spread::spread_takes_the_drain(ctx, source)
+        {
+            let source = group.lower(ctx, source, false)?;
+            let source_box = group.reread(ctx, source)?;
+            let recv_box = group.reread(ctx, recv)?;
+            let new_box = emit_fill_with_writeback(
+                ctx,
+                object,
+                &recv_box,
+                "js_array_push_spread",
+                &[(DOUBLE, &source_box)],
+            )?;
+            return Ok(Some(emit_new_length(ctx, &new_box)));
+        }
+        crate::expr::call_spread::bundle_args_rooted(ctx, args, false, |ctx, list| {
+            let recv_box = group.reread(ctx, recv)?;
+            let new_box = emit_fill_with_writeback(
+                ctx,
+                object,
+                &recv_box,
+                "js_array_push_list",
+                &[(I64, list)],
+            )?;
+            Ok(Some(emit_new_length(ctx, &new_box)))
+        })
     })
 }
 
@@ -178,21 +257,16 @@ fn lowered_arg_count(property: &str, args: &[Expr]) -> usize {
         "reverse" => 0,
         // One: separator, depth, callback, comparator or index.
         "join" | "flat" | "sort" | "at" => 1,
-        // Two: callback + thisArg, value + fromIndex, start + end, source +
-        // offset, index + value.
+        // Two: callback + thisArg, source + offset.
         "some" | "every" | "find" | "findIndex" | "findLast" | "findLastIndex" | "map"
-        | "filter" | "forEach" | "flatMap" | "reduce" | "reduceRight" | "includes" | "indexOf"
-        | "lastIndexOf" | "slice" | "set" | "subarray" => 2,
+        | "filter" | "forEach" | "flatMap" | "set" | "subarray" => 2,
         // `arr.with(i, v)` only claims its two arguments when the guarded arm
         // below actually fires; otherwise it falls through to the catch-all,
         // which is variadic.
         "with" if args.len() >= 2 => 2,
-        // Three: `fill(value, start, end)`, `copyWithin(target, start, end)`.
-        "fill" | "copyWithin" => 3,
         // Variadic — `concat`, `unshift`, `splice`, the dynamic-dispatch arms
-        // and the catch-all — plus the no-arg methods that still evaluate
-        // their extras for side effects (`pop`, `shift`, `entries`, `keys`,
-        // `values`).
+        // and the catch-all — plus the methods that evaluate the arguments
+        // they ignore (`pop`, `shift`, `fill`, `slice`, `includes`, …).
         _ => args.len(),
     };
     declared.min(args.len())
@@ -229,13 +303,61 @@ pub(crate) fn lower_array_method(
     property: &str,
     args: &[Expr],
 ) -> Result<String> {
+    lower_array_arms(ctx, object, property, args, None, false)
+}
+
+/// Whether [`lower_array_member`] runs `property` with `argc` arguments as a
+/// direct runtime call that evaluates every argument: the arms below, each
+/// at the arities it lowers without the by-name dispatcher. A surplus
+/// argument an arm would not evaluate is no direct form.
+pub(crate) fn has_direct_form(property: &str, argc: usize) -> bool {
+    match property {
+        "pop" | "shift" | "entries" | "keys" | "values" | "concat" => true,
+        "reverse" => argc == 0,
+        "join" | "flat" | "sort" | "at" | "toReversed" | "toSorted" => argc <= 1,
+        // With a `thisArg` the arm needs the static type.
+        "some" | "every" | "find" | "findIndex" | "findLast" | "findLastIndex" | "map"
+        | "filter" | "forEach" | "flatMap" => argc <= 1,
+        "reduce" | "reduceRight" | "includes" | "indexOf" | "lastIndexOf" | "slice" => argc <= 2,
+        "with" => argc == 2,
+        "fill" | "copyWithin" => (1..=3).contains(&argc),
+        "push" | "toSpliced" | "unshift" | "splice" => true,
+        _ => false,
+    }
+}
+
+/// The call of a member the facts prove the realm's `Array.prototype`
+/// built-in, with the receiver's `nullish` test, if it has one, before the
+/// arguments (`lower_call::member_call`).
+pub(crate) fn lower_array_member(
+    ctx: &mut FnCtx<'_>,
+    object: &Expr,
+    property: &str,
+    args: &[Expr],
+    nullish: crate::lower_call::member_call::NullishEdge,
+) -> Result<String> {
+    lower_array_arms(ctx, object, property, args, nullish, true)
+}
+
+/// The arms. `proven`: the member is the built-in. A static Array type alone
+/// says nothing about an own `push` or a relinked prototype, so the `push`
+/// arms need the proof; without it the call is by name.
+fn lower_array_arms(
+    ctx: &mut FnCtx<'_>,
+    object: &Expr,
+    property: &str,
+    args: &[Expr],
+    nullish: crate::lower_call::member_call::NullishEdge,
+    proven: bool,
+) -> Result<String> {
     // The receiver and every argument this arm consumes, lowered left to right
     // with each already-evaluated value rooted across the ones that follow and
     // re-read below the last of them. Before the migration the receiver was
     // lowered above the `match` and held in a register across every argument
     // lowering — #7453's window, in every arm at once.
     let operands = operand_exprs(object, property, args);
-    rooting::with_operands_rooted(ctx, &operands, |ctx, vals| {
+    use crate::lower_call::member_call::with_receiver_tested;
+    with_receiver_tested(ctx, property, nullish, &operands, |ctx, vals| {
         let recv_box = &vals[0];
         let arg_vals = &vals[1..];
 
@@ -256,7 +378,7 @@ pub(crate) fn lower_array_method(
             "join" => {
                 let sep_box = arg_or_undefined(arg_vals, 0);
                 let blk = ctx.block();
-                let recv_handle = unbox_to_i64(blk, recv_box);
+                let recv_handle = unbox_cell_or_zero(blk, recv_box);
                 let result_handle = blk.call(
                     I64,
                     "js_array_join_value",
@@ -284,7 +406,7 @@ pub(crate) fn lower_array_method(
                 // is accepted but not yet applied.)
                 let cb_box = arg_or_undefined(arg_vals, 0);
                 let blk = ctx.block();
-                let recv_handle = unbox_to_i64(blk, recv_box);
+                let recv_handle = unbox_cell_or_zero(blk, recv_box);
                 // #4091: throw TypeError for a non-callable callback before iterating.
                 let cb_handle = blk.call(I64, "js_validate_array_callback", &[(DOUBLE, &cb_box)]);
                 let runtime_fn = if property == "some" {
@@ -328,11 +450,11 @@ pub(crate) fn lower_array_method(
                 //
                 // The buffer stores are pure, so the group's re-read above them
                 // is the last thing that has to happen below a collection point.
-                let recv_handle = unbox_to_i64(ctx.block(), recv_box);
+                let recv_handle = unbox_cell_or_zero(ctx.block(), recv_box);
                 // No args: a null buffer + 0 count (concat() returns a copy).
                 // #10463: otherwise an entry-block buffer — allocated in the
                 // current block it grew the stack on every loop iteration.
-                let (buf_reg, count_str) = lower_js_args_array(ctx, &arg_vals);
+                let (buf_reg, count_str) = lower_js_args_array(ctx, arg_vals);
                 let blk = ctx.block();
                 let result = blk.call(
                     I64,
@@ -353,11 +475,11 @@ pub(crate) fn lower_array_method(
                 // re-read, one per path.
                 let result = if args.is_empty() {
                     let blk = ctx.block();
-                    let recv_handle = unbox_to_i64(blk, recv_box);
+                    let recv_handle = unbox_cell_or_zero(blk, recv_box);
                     blk.call(I64, "js_array_sort_default", &[(I64, &recv_handle)])
                 } else {
                     let blk = ctx.block();
-                    let recv_handle = unbox_to_i64(blk, recv_box);
+                    let recv_handle = unbox_cell_or_zero(blk, recv_box);
                     // #2796: validate comparator (function | undefined) before sorting.
                     let cb_handle = blk.call(
                         I64,
@@ -374,7 +496,7 @@ pub(crate) fn lower_array_method(
             }
             "reverse" => {
                 let blk = ctx.block();
-                let recv_handle = unbox_to_i64(blk, recv_box);
+                let recv_handle = unbox_cell_or_zero(blk, recv_box);
                 let result = blk.call(I64, "js_array_reverse", &[(I64, &recv_handle)]);
                 Ok(nanbox_pointer_inline(blk, &result))
             }
@@ -386,9 +508,6 @@ pub(crate) fn lower_array_method(
                 // Without this arm the call returned the receiver unchanged,
                 // because the general method-dispatch fallback doesn't know
                 // about copyWithin and silently no-op'd.
-                if args.is_empty() {
-                    bail!("perry-codegen: Array.copyWithin expects 1-3 args, got 0",);
-                }
                 Ok(emit_array_method_on_values(
                     ctx, property, recv_box, arg_vals,
                 ))
@@ -427,7 +546,7 @@ pub(crate) fn lower_array_method(
                 // 0-arg → runtime TypeError (pad undefined), not compile-fail.
                 let cb_box = arg_or_undefined(arg_vals, 0);
                 let blk = ctx.block();
-                let recv_handle = unbox_to_i64(blk, recv_box);
+                let recv_handle = unbox_cell_or_zero(blk, recv_box);
                 // #4091: throw TypeError for a non-callable callback before iterating.
                 let cb_handle = blk.call(I64, "js_validate_array_callback", &[(DOUBLE, &cb_box)]);
                 Ok(blk.call(
@@ -454,7 +573,7 @@ pub(crate) fn lower_array_method(
                 // 0-arg → runtime TypeError (pad undefined), not compile-fail.
                 let cb_box = arg_or_undefined(arg_vals, 0);
                 let blk = ctx.block();
-                let recv_handle = unbox_to_i64(blk, recv_box);
+                let recv_handle = unbox_cell_or_zero(blk, recv_box);
                 // #4091: throw TypeError for a non-callable callback before iterating.
                 let cb_handle = blk.call(I64, "js_validate_array_callback", &[(DOUBLE, &cb_box)]);
                 let i32_v = blk.call(
@@ -479,7 +598,7 @@ pub(crate) fn lower_array_method(
                 // 0-arg → runtime TypeError (pad undefined), not compile-fail.
                 let cb_box = arg_or_undefined(arg_vals, 0);
                 let blk = ctx.block();
-                let recv_handle = unbox_to_i64(blk, recv_box);
+                let recv_handle = unbox_cell_or_zero(blk, recv_box);
                 // #4091: throw TypeError for a non-callable callback before iterating.
                 let cb_handle = blk.call(I64, "js_validate_array_callback", &[(DOUBLE, &cb_box)]);
                 Ok(blk.call(
@@ -503,7 +622,7 @@ pub(crate) fn lower_array_method(
                 // 0-arg → runtime TypeError (pad undefined), not compile-fail.
                 let cb_box = arg_or_undefined(arg_vals, 0);
                 let blk = ctx.block();
-                let recv_handle = unbox_to_i64(blk, recv_box);
+                let recv_handle = unbox_cell_or_zero(blk, recv_box);
                 // #4091: throw TypeError for a non-callable callback before iterating.
                 let cb_handle = blk.call(I64, "js_validate_array_callback", &[(DOUBLE, &cb_box)]);
                 let i32_v = blk.call(
@@ -514,22 +633,16 @@ pub(crate) fn lower_array_method(
                 Ok(blk.sitofp(I32, &i32_v, DOUBLE))
             }
             "reduce" => {
-                if args.len() > 2 {
-                    bail!(
-                        "perry-codegen: Array.reduce expects 1-2 args, got {}",
-                        args.len()
-                    );
-                }
                 // 0-arg → runtime TypeError (callback validation on undefined),
                 // not compile-fail.
                 let cb_box = arg_or_undefined(arg_vals, 0);
-                let (has_initial, initial_box) = if args.len() == 2 {
+                let (has_initial, initial_box) = if args.len() >= 2 {
                     (1i32, arg_vals[1].clone())
                 } else {
                     (0i32, "0.0".to_string())
                 };
                 let blk = ctx.block();
-                let recv_handle = unbox_to_i64(blk, recv_box);
+                let recv_handle = unbox_cell_or_zero(blk, recv_box);
                 // #4091: throw TypeError for a non-callable callback before iterating.
                 let cb_handle = blk.call(I64, "js_validate_array_callback", &[(DOUBLE, &cb_box)]);
                 let has_init_str = format!("{}", has_initial);
@@ -544,17 +657,9 @@ pub(crate) fn lower_array_method(
                     ],
                 ))
             }
-            "reduceRight" => {
-                if args.len() > 2 {
-                    bail!(
-                        "perry-codegen: Array.reduceRight expects 1-2 args, got {}",
-                        args.len()
-                    );
-                }
-                Ok(emit_array_method_on_values(
-                    ctx, property, recv_box, arg_vals,
-                ))
-            }
+            "reduceRight" => Ok(emit_array_method_on_values(
+                ctx, property, recv_box, arg_vals,
+            )),
             "map" => {
                 // An explicit `thisArg` (2nd argument) must bind the callback's
                 // `this`; the dense helpers don't take one (they bind undefined),
@@ -573,7 +678,7 @@ pub(crate) fn lower_array_method(
                 // 0-arg → runtime TypeError (pad undefined), not compile-fail.
                 let cb_box = arg_or_undefined(arg_vals, 0);
                 let blk = ctx.block();
-                let recv_handle = unbox_to_i64(blk, recv_box);
+                let recv_handle = unbox_cell_or_zero(blk, recv_box);
                 // #4091: throw TypeError for a non-callable callback before iterating.
                 // `map` uses a receiver-aware validator (TypedArray.map renders its
                 // non-callable message differently than Array.prototype.map).
@@ -607,7 +712,7 @@ pub(crate) fn lower_array_method(
                 // 0-arg → runtime TypeError (pad undefined), not compile-fail.
                 let cb_box = arg_or_undefined(arg_vals, 0);
                 let blk = ctx.block();
-                let recv_handle = unbox_to_i64(blk, recv_box);
+                let recv_handle = unbox_cell_or_zero(blk, recv_box);
                 // #4091: throw TypeError for a non-callable callback before iterating.
                 let cb_handle = blk.call(I64, "js_validate_array_callback", &[(DOUBLE, &cb_box)]);
                 let result = blk.call(
@@ -635,7 +740,7 @@ pub(crate) fn lower_array_method(
                 // 0-arg → runtime TypeError (pad undefined), not compile-fail.
                 let cb_box = arg_or_undefined(arg_vals, 0);
                 let blk = ctx.block();
-                let recv_handle = unbox_to_i64(blk, recv_box);
+                let recv_handle = unbox_cell_or_zero(blk, recv_box);
                 // #4091: throw TypeError for a non-callable callback before iterating.
                 let cb_handle = blk.call(I64, "js_validate_array_callback", &[(DOUBLE, &cb_box)]);
                 blk.call_void(
@@ -646,23 +751,17 @@ pub(crate) fn lower_array_method(
                 Ok(double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED)))
             }
             "includes" => {
-                if args.len() > 2 {
-                    bail!(
-                        "perry-codegen: Array.includes expects 1-2 args, got {}",
-                        args.len()
-                    );
-                }
                 // 0-arg → includes(undefined), not compile-fail.
                 let val_box = arg_or_undefined(arg_vals, 0);
                 // #2804: optional fromIndex (2nd arg). has_from=1 + lowered index
                 // when present; otherwise has_from=0 with a placeholder DOUBLE.
-                let (from_box, has_from) = if args.len() == 2 {
+                let (from_box, has_from) = if args.len() >= 2 {
                     (arg_vals[1].clone(), "1")
                 } else {
                     (val_box.clone(), "0")
                 };
                 let blk = ctx.block();
-                let recv_handle = unbox_to_i64(blk, recv_box);
+                let recv_handle = unbox_cell_or_zero(blk, recv_box);
                 // Use `js_array_includes_jsvalue` for deep equality so
                 // string values stored in arrays (from e.g. `Object.keys()`
                 // or `Object.getOwnPropertyNames()`) match by content, not
@@ -690,23 +789,17 @@ pub(crate) fn lower_array_method(
                 Ok(blk.bitcast_i64_to_double(&tagged))
             }
             "indexOf" => {
-                if args.len() > 2 {
-                    bail!(
-                        "perry-codegen: Array.indexOf expects 1-2 args, got {}",
-                        args.len()
-                    );
-                }
                 // 0-arg → search for `undefined` from index 0, not compile-fail.
                 let val_box = arg_or_undefined(arg_vals, 0);
                 // #2804: optional fromIndex (2nd arg). has_from=1 + lowered index
                 // when present; otherwise has_from=0 with a placeholder DOUBLE.
-                let (from_box, has_from) = if args.len() == 2 {
+                let (from_box, has_from) = if args.len() >= 2 {
                     (arg_vals[1].clone(), "1")
                 } else {
                     (val_box.clone(), "0")
                 };
                 let blk = ctx.block();
-                let recv_handle = unbox_to_i64(blk, recv_box);
+                let recv_handle = unbox_cell_or_zero(blk, recv_box);
                 // Issue #214: route through `_jsvalue` so string elements
                 // match by content (handles SSO + heap-string mixed arrays
                 // — `arr.indexOf("hello")` on a `JSON.parse(...)`-derived
@@ -726,24 +819,18 @@ pub(crate) fn lower_array_method(
                 Ok(blk.sitofp(I64, &i64_v, DOUBLE))
             }
             "lastIndexOf" => {
-                if args.len() > 2 {
-                    bail!(
-                        "perry-codegen: Array.lastIndexOf expects 1-2 args, got {}",
-                        args.len()
-                    );
-                }
                 // 0-arg → search for `undefined`, not compile-fail.
                 let val_box = arg_or_undefined(arg_vals, 0);
                 // Optional fromIndex: with has_from=1 pass the lowered index;
                 // when absent pass has_from=0 (runtime defaults to length-1) and
                 // reuse `val_box` as an ignored placeholder DOUBLE operand.
-                let (from_box, has_from) = if args.len() == 2 {
+                let (from_box, has_from) = if args.len() >= 2 {
                     (arg_vals[1].clone(), "1")
                 } else {
                     (val_box.clone(), "0")
                 };
                 let blk = ctx.block();
-                let recv_handle = unbox_to_i64(blk, recv_box);
+                let recv_handle = unbox_cell_or_zero(blk, recv_box);
                 let i64_v = blk.call(
                     I64,
                     "js_array_last_index_of_jsvalue",
@@ -761,7 +848,7 @@ pub(crate) fn lower_array_method(
                 // compile error.
                 let idx_box = arg_or_undefined(arg_vals, 0);
                 let blk = ctx.block();
-                let recv_handle = unbox_to_i64(blk, recv_box);
+                let recv_handle = unbox_cell_or_zero(blk, recv_box);
                 Ok(blk.call(
                     DOUBLE,
                     "js_array_at",
@@ -769,24 +856,18 @@ pub(crate) fn lower_array_method(
                 ))
             }
             "slice" => {
-                if args.len() > 2 {
-                    bail!(
-                        "perry-codegen: Array.slice expects 0-2 args, got {}",
-                        args.len()
-                    );
-                }
                 let start_value = if args.is_empty() {
                     "0.0".to_string()
                 } else {
                     arg_vals[0].clone()
                 };
-                let end_value = if args.len() == 2 {
+                let end_value = if args.len() >= 2 {
                     arg_vals[1].clone()
                 } else {
                     double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED))
                 };
                 let blk = ctx.block();
-                let recv_handle = unbox_to_i64(blk, recv_box);
+                let recv_handle = unbox_cell_or_zero(blk, recv_box);
                 let result = blk.call(
                     I64,
                     "js_array_slice_values",
@@ -802,7 +883,7 @@ pub(crate) fn lower_array_method(
                 // No-arg method; extras are evaluated for side effects then
                 // ignored — see the `pop` arm for why they are still operands.
                 let blk = ctx.block();
-                let recv_handle = unbox_to_i64(blk, recv_box);
+                let recv_handle = unbox_cell_or_zero(blk, recv_box);
                 Ok(blk.call(DOUBLE, "js_array_shift_f64", &[(I64, &recv_handle)]))
             }
             "fill" => {
@@ -824,8 +905,8 @@ pub(crate) fn lower_array_method(
                             &[(DOUBLE, &val_box)],
                         )
                     }
-                    2 | 3 => {
-                        let end_d = if args.len() == 3 {
+                    _ => {
+                        let end_d = if args.len() >= 3 {
                             arg_vals[2].clone()
                         } else {
                             // Default end = +Infinity → clamps to length in the runtime.
@@ -843,11 +924,31 @@ pub(crate) fn lower_array_method(
                             ],
                         )
                     }
-                    _ => bail!(
-                        "perry-codegen: Array.fill expects 1-3 args, got {}",
-                        args.len()
-                    ),
                 }
+            }
+            // R3: one call does the whole algorithm (23.1.3.23: one length
+            // read, the Sets, one length Set), so `push(a, b)` is not two
+            // pushes.
+            "push" if proven && arg_vals.len() == 1 => {
+                let new_box = emit_fill_with_writeback(
+                    ctx,
+                    object,
+                    recv_box,
+                    "js_array_push_f64_spec",
+                    &[(DOUBLE, &arg_vals[0])],
+                )?;
+                Ok(emit_new_length(ctx, &new_box))
+            }
+            "push" if proven => {
+                let (buf_ptr, count_str) = lower_js_args_array(ctx, arg_vals);
+                let new_box = emit_fill_with_writeback(
+                    ctx,
+                    object,
+                    recv_box,
+                    "js_array_push_variadic",
+                    &[(PTR, &buf_ptr), (I32, &count_str)],
+                )?;
+                Ok(emit_new_length(ctx, &new_box))
             }
             "unshift" => {
                 // #2814 + Issue #656: returns the new array length per ECMA-262.
@@ -859,28 +960,20 @@ pub(crate) fn lower_array_method(
                 // The (possibly reallocated) array forwards from its old pointer,
                 // so in-place mutation stays visible to the receiver slot.
                 // #10463: an entry-block buffer (null/0 for no arguments).
-                let (buf_ptr, count_str) = lower_js_args_array(ctx, &arg_vals);
-                let recv_handle = {
-                    let blk = ctx.block();
-                    unbox_to_i64(blk, recv_box)
-                };
-                let new_handle = ctx.block().call(
-                    I64,
-                    "js_array_unshift_variadic",
-                    &[(I64, &recv_handle), (PTR, &buf_ptr), (I32, &count_str)],
-                );
+                let (buf_ptr, count_str) = lower_js_args_array(ctx, arg_vals);
                 // #6229: write the (possibly reallocated) header back to the
                 // receiver's storage. Growth installs a forwarding stub on the old
                 // header, but a boxed async/closure local is read through its box
                 // cell and never observes that forwarding, so a growing `unshift`
-                // inside an async fn left the variable reading `undefined`. Route
-                // through the same storage resolution `ArrayPush` uses.
-                if let Expr::LocalGet(array_id) = object {
-                    let new_box = nanbox_pointer_inline(ctx.block(), &new_handle);
-                    emit_grow_mutator_writeback(ctx, *array_id, &new_box)?;
-                }
-                let len_i32 = crate::expr::array_length::emit_array_length_i32(ctx, &new_handle);
-                Ok(ctx.block().uitofp(I32, &len_i32, DOUBLE))
+                // inside an async fn left the variable reading `undefined`.
+                let new_box = emit_fill_with_writeback(
+                    ctx,
+                    object,
+                    recv_box,
+                    "js_array_unshift_variadic",
+                    &[(PTR, &buf_ptr), (I32, &count_str)],
+                )?;
+                Ok(emit_new_length(ctx, &new_box))
             }
             // Issue #655 (chained-receiver path): without this arm, a
             // chained `obj.field.splice(...)` resolved through `is_array_expr`
@@ -917,33 +1010,33 @@ pub(crate) fn lower_array_method(
                 let out_slot = ctx.func.alloca_entry(I64);
                 let blk = ctx.block();
                 blk.store(I64, "0", &out_slot);
-                let recv_handle = unbox_to_i64(blk, recv_box);
                 // The runtime converts both operands (clamped: `fptosi` of an
                 // infinite index is poison, test262 splice/S15.4.4.12_A2.1_T3),
                 // with the array, the count and the items rooted.
                 let (items_ptr, items_count_str) = lower_js_args_array(ctx, &item_vals);
-                let deleted_handle = ctx.block().call(
-                    I64,
-                    "js_array_splice_values",
-                    &[
-                        (I64, &recv_handle),
-                        (DOUBLE, &start_d),
-                        (DOUBLE, &count_d),
-                        (PTR, &items_ptr),
-                        (I32, &items_count_str),
-                        (PTR, &out_slot),
-                    ],
-                );
+                let mut deleted_handle = String::new();
                 // Best-effort writeback when the receiver is a single local
                 // — mirrors the `Expr::ArraySplice` lowering. For
                 // property-chained receivers we leave the parent pointing
                 // at the original header; growth-induced reallocation is
                 // a corner case that doesn't fire on queue-shrink usage.
-                if let Expr::LocalGet(array_id) = object {
-                    let modified_handle = ctx.block().load(I64, &out_slot);
-                    let modified_box = nanbox_pointer_inline(ctx.block(), &modified_handle);
-                    emit_grow_mutator_writeback(ctx, *array_id, &modified_box)?;
-                }
+                emit_mutator_with_writeback(ctx, object, recv_box, |ctx| {
+                    let blk = ctx.block();
+                    deleted_handle = blk.call(
+                        I64,
+                        "js_array_splice_values",
+                        &[
+                            (DOUBLE, recv_box),
+                            (DOUBLE, &start_d),
+                            (DOUBLE, &count_d),
+                            (PTR, &items_ptr),
+                            (I32, &items_count_str),
+                            (PTR, &out_slot),
+                        ],
+                    );
+                    let modified_handle = blk.load(I64, &out_slot);
+                    nanbox_pointer_inline(blk, &modified_handle)
+                })?;
                 Ok(nanbox_pointer_inline(ctx.block(), &deleted_handle))
             }
             // #2384: build a real `.next()`-bearing iterator OBJECT (not an eager
@@ -978,7 +1071,7 @@ pub(crate) fn lower_array_method(
             // silently returned the receiver unchanged.
             "with" if args.len() >= 2 => {
                 let blk = ctx.block();
-                let recv_handle = unbox_to_i64(blk, recv_box);
+                let recv_handle = unbox_cell_or_zero(blk, recv_box);
                 let result = blk.call(
                     I64,
                     "js_array_with",
@@ -1103,7 +1196,7 @@ pub(crate) fn emit_array_method_on_values(
     arg_vals: &[String],
 ) -> String {
     let blk = ctx.block();
-    let recv_handle = unbox_to_i64(blk, recv_box);
+    let recv_handle = unbox_cell_or_zero(blk, recv_box);
     let result = match property {
         // ECMA-262 §23.1.3.10 `arr.flat(depth?)`. Default depth = 1. The
         // depth-aware path routes to `js_array_flat_depth` (handles 0 = shallow
@@ -1347,11 +1440,7 @@ mod tests {
             ("slice", 2, 2),
             ("reduce", 2, 2),
             ("subarray", 2, 2),
-            // Three.
-            ("fill", 1, 1),
-            ("fill", 3, 3),
-            ("copyWithin", 3, 3),
-            ("copyWithin", 4, 3),
+            ("subarray", 3, 2),
             // `with` claims two only when its guarded arm fires; otherwise it
             // falls through to the variadic catch-all.
             ("with", 2, 2),
@@ -1362,6 +1451,16 @@ mod tests {
             ("splice", 5, 5),
             ("pop", 2, 2),
             ("shift", 1, 1),
+            ("slice", 3, 3),
+            ("reduce", 3, 3),
+            ("reduceRight", 3, 3),
+            ("includes", 3, 3),
+            ("indexOf", 3, 3),
+            ("lastIndexOf", 3, 3),
+            ("fill", 1, 1),
+            ("fill", 5, 5),
+            ("copyWithin", 0, 0),
+            ("copyWithin", 4, 4),
             ("entries", 1, 1),
             // Live method dispatch forwards every argument to a user override.
             ("toString", 2, 2),

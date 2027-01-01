@@ -220,7 +220,7 @@ impl<'a> Gen<'a> {
             _ => None,
         };
         if let Some(v) = arm {
-            self.step.arms.push((fx.module, v));
+            self.step.arms.push((fx.module, v, true));
         }
         // `if (IterResultGetDone)`: the plain-async step's resolve
         // arm, entered only after a `return` wrote the slot.
@@ -251,7 +251,14 @@ impl<'a> Gen<'a> {
             };
             let pre = self.narrow_snapshot();
             let k = self.narrow_guard(fx, condition, false);
+            // The `else` of `if (__step_is_error)`: a normal resume.
+            if let Some(v) = arm {
+                self.step.arms.push((fx.module, v, false));
+            }
             self.stmts(&else_fx, e);
+            if arm.is_some() {
+                self.step.arms.pop();
+            }
             self.narrow_pop(k);
             self.narrow_leave(e, pre);
         }
@@ -311,39 +318,6 @@ impl<'a> Gen<'a> {
         self.m.cur_fn = prev;
     }
 
-    /// Per unit: a module-scope TS enum's object (`let E = { … }`, the
-    /// lowering of `enum E`) is named `<module>:enum E`, the same in every
-    /// unit (a site number is not), so another unit can name its contract
-    /// (§18.2). An enum name is one module-scope binding.
-    pub(super) fn name_enum_object(&mut self, mi: u32, s: &Stmt) {
-        let Stmt::Let {
-            name,
-            init: Some(e),
-            ..
-        } = s
-        else {
-            return;
-        };
-        if self.view.is_none()
-            || !self.modules[mi as usize]
-                .1
-                .enums
-                .iter()
-                .any(|x| &x.name == name)
-        {
-            return;
-        }
-        let Some(&(tm, _)) = self.lit_births.get(&(e as *const perry_hir::Expr as usize)) else {
-            return;
-        };
-        let display = format!("{}:enum {name}", self.mods[mi as usize].path_short());
-        let t = &mut self.m.tmpls[tm as usize];
-        if let TmplKind::Lit { enum_image, .. } = &mut t.kind {
-            *enum_image = true;
-            t.display = display;
-        }
-    }
-
     fn stmt_inner(&mut self, fx: &Fx, s: &Stmt) {
         match s {
             Stmt::Let {
@@ -363,18 +337,17 @@ impl<'a> Gen<'a> {
                         | perry_hir::Expr::RegionOut { object, index, .. },
                     ),
                 ) = (*mutable, init)
+                    && let perry_hir::Expr::LocalGet(k) = index.as_ref()
                 {
-                    if let perry_hir::Expr::LocalGet(k) = index.as_ref() {
-                        self.same_key_reads
-                            .insert((fx.module, *id), (*k, object.as_ref().clone(), fx.f));
-                    }
+                    self.same_key_reads
+                        .insert((fx.module, *id), (*k, object.as_ref().clone(), fx.f));
                 }
                 // Rule RP2 through a record's mode local (`perry-hir`
                 // `IteratorRecord`: `const use = arrayRecordNeedsIterator(s = s)`).
-                if let (false, Some(e)) = (*mutable, init) {
-                    if let Some(s) = super::narrow::needs_iterator_source(e) {
-                        self.needs_iter_locals.insert((fx.module, *id), s);
-                    }
+                if let (false, Some(e)) = (*mutable, init)
+                    && let Some(s) = super::narrow::needs_iterator_source(e)
+                {
+                    self.needs_iter_locals.insert((fx.module, *id), s);
                 }
                 if [
                     "__forof_lit_src_",
@@ -396,9 +369,8 @@ impl<'a> Gen<'a> {
                 if matches!(ty, perry_hir::types::Type::Array(_)) {
                     self.cell_locals.insert((fx.module, *id));
                 }
-                if let (Some(perry_hir::Expr::ClassMethodHome { .. }), Some(tm)) = (init, fx.class)
-                {
-                    self.class_homes.insert((fx.module, *id), tm);
+                if let Some(init) = init {
+                    self.note_class_home(fx.module, *id, init);
                 }
                 let list_tmpl = self.m.tmpls.len() as TmplId;
                 // Rule R-VAR-INIT (`webs::var_init_dead`): a `var`'s
@@ -485,21 +457,21 @@ impl<'a> Gen<'a> {
                     }
                     _ => None,
                 };
-                if let Some((o, list)) = keys_src {
-                    if let perry_hir::Expr::LocalGet(obj) = o.as_ref() {
-                        let site = crate::r#gen::webs::Site::expr(o);
-                        let web = self.web_of_use(fx.module, site, *obj);
-                        self.for_in_keys_of.insert(
-                            (fx.module, *id),
-                            crate::r#gen::for_in::KeysOf {
-                                obj: *obj,
-                                web,
-                                list,
-                            },
-                        );
-                        if let Some(g) = generic {
-                            self.keys_generic.insert((fx.module, *id), g);
-                        }
+                if let Some((o, list)) = keys_src
+                    && let perry_hir::Expr::LocalGet(obj) = o.as_ref()
+                {
+                    let site = crate::r#gen::webs::Site::expr(o);
+                    let web = self.web_of_use(fx.module, site, *obj);
+                    self.for_in_keys_of.insert(
+                        (fx.module, *id),
+                        crate::r#gen::for_in::KeysOf {
+                            obj: *obj,
+                            web,
+                            list,
+                        },
+                    );
+                    if let Some(g) = generic {
+                        self.keys_generic.insert((fx.module, *id), g);
                     }
                 }
                 if let (Some(perry_hir::Expr::LocalGet(src)), true) =
@@ -523,10 +495,10 @@ impl<'a> Gen<'a> {
                 if let Some(perry_hir::Expr::LocalGet(src)) = copied {
                     self.local_copies.insert((fx.module, *id), *src);
                 }
-                if name.starts_with("__forin_obj_") {
-                    if let Some(p) = init.as_ref().and_then(super::for_in::subj_path) {
-                        self.for_in_paths.insert((fx.module, *id), p);
-                    }
+                if name.starts_with("__forin_obj_")
+                    && let Some(p) = init.as_ref().and_then(super::for_in::subj_path)
+                {
+                    self.for_in_paths.insert((fx.module, *id), p);
                 }
             }
             Stmt::Expr(e) => {
@@ -538,7 +510,11 @@ impl<'a> Gen<'a> {
                 // passes the same DEADARM gate: a bare return in an arm that
                 // never runs adds nothing to the result.
                 let v = match e {
-                    Some(e) => self.expr_zs(fx, e),
+                    Some(e) => match self.return_split(fx, e) {
+                        Some(NO_NODE) => return,
+                        Some(rest) => rest,
+                        None => self.expr_zs(fx, e),
+                    },
                     None => self.prim_node(prim::UNDEF),
                 };
                 let v = self.live_gate(fx, v);
@@ -696,6 +672,8 @@ impl<'a> Gen<'a> {
             }
             Stmt::Throw(e) => {
                 let v = self.expr(fx, e);
+                // DEADARM-CALL (ECMA-262 14.14): thrown once the arm can run.
+                let v = self.callee_gate(fx, v);
                 let r = self.region();
                 self.m.edge(v, r);
             }
@@ -708,7 +686,7 @@ impl<'a> Gen<'a> {
                 // The try body is a throw region of its own; its catch and
                 // finally run in the enclosing one.
                 let rt = self.m.node_l("RAISE-try");
-                let outer = std::mem::replace(&mut self.m.gen_region, Some(rt));
+                let outer = self.m.gen_region.replace(rt);
                 self.tries += 1;
                 self.stmts(fx, body);
                 self.m.gen_region = outer;
@@ -786,35 +764,34 @@ impl<'a> Gen<'a> {
                 if labels.len() == cases.len()
                     && !cases.is_empty()
                     && labels.iter().filter(|l| l.is_none()).count() <= 1
+                    && let Some(j) = param
                 {
-                    if let Some(j) = param {
-                        let ends = |c: &perry_hir::SwitchCase| {
-                            matches!(
-                                c.body.last(),
-                                Some(
-                                    Stmt::Break
-                                        | Stmt::Continue
-                                        | Stmt::LabeledBreak(_)
-                                        | Stmt::LabeledContinue(_)
-                                        | Stmt::Return(_, _)
-                                        | Stmt::Throw(_)
-                                )
+                    let ends = |c: &perry_hir::SwitchCase| {
+                        matches!(
+                            c.body.last(),
+                            Some(
+                                Stmt::Break
+                                    | Stmt::Continue
+                                    | Stmt::LabeledBreak(_)
+                                    | Stmt::LabeledContinue(_)
+                                    | Stmt::Return(_, _)
+                                    | Stmt::Throw(_)
                             )
-                        };
-                        for i in 0..cases.len() {
-                            let mut m = 0u64;
-                            let mut k = i;
-                            loop {
-                                m |= 1 << k;
-                                if k == 0 || ends(&cases[k - 1]) {
-                                    break;
-                                }
-                                k -= 1;
+                        )
+                    };
+                    for i in 0..cases.len() {
+                        let mut m = 0u64;
+                        let mut k = i;
+                        loop {
+                            m |= 1 << k;
+                            if k == 0 || ends(&cases[k - 1]) {
+                                break;
                             }
-                            masks.push(m);
+                            k -= 1;
                         }
-                        self.m.switch_runs.insert(f, (j as u32, labels));
+                        masks.push(m);
                     }
+                    self.m.switch_runs.insert(f, (j as u32, labels));
                 }
                 // A case is entered by the dispatch (the state after the
                 // discriminant) or by falling through from the one before
@@ -1041,15 +1018,14 @@ fn guarded_for_of_walk(s: &Stmt) -> Option<(u32, u32)> {
     }
     let (array, walk) = match then_branch.as_slice() {
         [walk] => (*t, walk),
-        [Stmt::Let {
-            id,
-            init: Some(Expr::LocalGet(src)),
-            ..
-        }, walk]
-            if src == t =>
-        {
-            (*id, walk)
-        }
+        [
+            Stmt::Let {
+                id,
+                init: Some(Expr::LocalGet(src)),
+                ..
+            },
+            walk,
+        ] if src == t => (*id, walk),
         _ => return None,
     };
     for_of_walk(walk).filter(|(a, _)| *a == array)
@@ -1076,10 +1052,15 @@ fn writes_local(e: &Expr, k: u32, a: u32) -> bool {
 /// arrayRecordForValue(mode, value, element); state = n; let s = value`.
 /// The value local.
 fn for_of_binding(ss: &[Stmt]) -> Option<u32> {
-    let [Stmt::Expr(Expr::LocalSet(value, read)), Stmt::Expr(Expr::LocalSet(state, n)), Stmt::Let {
-        init: Some(Expr::LocalGet(bound)),
-        ..
-    }, ..] = ss
+    let [
+        Stmt::Expr(Expr::LocalSet(value, read)),
+        Stmt::Expr(Expr::LocalSet(state, n)),
+        Stmt::Let {
+            init: Some(Expr::LocalGet(bound)),
+            ..
+        },
+        ..,
+    ] = ss
     else {
         return None;
     };

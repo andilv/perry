@@ -1,10 +1,12 @@
 //! What each module declares it exports: classes, functions with their
 //! signature facts, variables, and the module export maps.
 
+use super::super::super::pass_results::FactsOf;
 use super::super::*;
+use super::{ClassAt, Tables};
 
-pub(super) fn module_exports<'a>(
-    native_modules: &'a BTreeMap<PathBuf, perry_hir::Module>,
+pub(super) fn module_exports(
+    native_modules: &perry_hir::ModuleMap,
     all_module_export_origin_names: &mut BTreeMap<String, BTreeMap<String, String>>,
     all_module_exports: &mut BTreeMap<String, BTreeMap<String, String>>,
 ) {
@@ -98,8 +100,8 @@ pub(super) fn module_exports<'a>(
     }
 }
 
-pub(super) fn variables<'a>(
-    native_modules: &'a BTreeMap<PathBuf, perry_hir::Module>,
+pub(super) fn variables(
+    native_modules: &perry_hir::ModuleMap,
     exported_var_names: &mut BTreeSet<(String, String)>,
 ) {
     // Populate exported_var_names: closures-assigned-to-const are in BOTH
@@ -170,18 +172,28 @@ pub(super) fn variables<'a>(
 }
 
 pub(super) fn functions<'a>(
-    native_modules: &'a BTreeMap<PathBuf, perry_hir::Module>,
-    exported_func_has_rest: &mut BTreeMap<(String, String), bool>,
-    exported_func_param_counts: &mut BTreeMap<(String, String), usize>,
-    exported_func_return_types: &mut BTreeMap<(String, String), perry_hir::types::Type>,
-    exported_func_synthetic_arguments: &mut BTreeSet<(String, String)>,
-    exported_func_rest_and_arguments: &mut BTreeSet<(String, String)>,
-    exported_func_receivers: &mut BTreeMap<(String, String), perry_codegen::ExportReceiver>,
+    ctx: &CompilationContext,
+    native_modules: &'a perry_hir::ModuleMap,
+    tables: &mut Tables,
     exported_return_shapes: &mut BTreeMap<(String, String), &'a perry_hir::Class>,
-) {
+) -> Result<()> {
+    let Tables {
+        exported_func_param_counts,
+        exported_func_has_rest,
+        exported_func_synthetic_arguments,
+        exported_func_rest_and_arguments,
+        exported_func_receivers,
+        exported_func_return_types,
+        ..
+    } = tables;
+    let kept = ctx.pass_results.clone();
+    let kept = kept.as_deref().map(|kept| &kept.facts.return_shapes);
     for (path, hir_module) in native_modules {
         let path_str = path.to_string_lossy().to_string();
-        for (export_name, class_name) in perry_codegen::module_exported_return_shapes(hir_module) {
+        let shapes = FactsOf::of(kept, path, ctx.final_identities.get(path), || {
+            perry_codegen::module_exported_return_shapes(hir_module)
+        })?;
+        for (export_name, class_name) in shapes {
             if let Some(class) = hir_module
                 .classes
                 .iter()
@@ -277,49 +289,56 @@ pub(super) fn functions<'a>(
                 init: Some(expr),
                 ..
             } = stmt
+                && exported_set.contains(name)
             {
-                if exported_set.contains(name) {
-                    if let (false, Some(receiver)) = (
-                        *mutable,
-                        perry_codegen::ExportReceiver::of_initializer(expr),
-                    ) {
-                        exported_func_receivers.insert((path_str.clone(), name.clone()), receiver);
-                    }
-                    if let perry_hir::ir::Expr::Closure {
-                        params,
-                        return_type,
-                        ..
-                    } = expr
-                    {
-                        exported_func_param_counts
-                            .insert((path_str.clone(), name.clone()), params.len());
-                        exported_func_return_types
-                            .insert((path_str.clone(), name.clone()), return_type.clone());
-                        if params.last().is_some_and(|p| p.is_rest) {
-                            exported_func_has_rest.insert((path_str.clone(), name.clone()), true);
-                        }
+                if let (false, Some(receiver)) = (
+                    *mutable,
+                    perry_codegen::ExportReceiver::of_initializer(expr),
+                ) {
+                    exported_func_receivers.insert((path_str.clone(), name.clone()), receiver);
+                }
+                if let perry_hir::ir::Expr::Closure {
+                    params,
+                    return_type,
+                    ..
+                } = expr
+                {
+                    exported_func_param_counts
+                        .insert((path_str.clone(), name.clone()), params.len());
+                    exported_func_return_types
+                        .insert((path_str.clone(), name.clone()), return_type.clone());
+                    if params.last().is_some_and(|p| p.is_rest) {
+                        exported_func_has_rest.insert((path_str.clone(), name.clone()), true);
                     }
                 }
             }
         }
     }
+    if let Some(kept) = kept {
+        kept.finish("return shapes", |path| native_modules.contains_key(path));
+    }
+    Ok(())
 }
 
-pub(super) fn classes<'a>(
-    native_modules: &'a BTreeMap<PathBuf, perry_hir::Module>,
+pub(super) fn classes(
+    native_modules: &perry_hir::ModuleMap,
     class_canonical_path: &mut HashMap<usize, String>,
-    exported_classes: &mut BTreeMap<(String, String), &'a perry_hir::Class>,
+    classes: &mut BTreeMap<(String, String), ClassAt>,
 ) {
-    for (path, hir_module) in native_modules {
+    for (module, (path, hir_module)) in native_modules.iter().enumerate() {
         let path_str = path.to_string_lossy().to_string();
-        for class in &hir_module.classes {
+        for (position, class) in hir_module.classes.iter().enumerate() {
             // A non-exported class can still escape through an exported
             // method/getter return type. Keep canonical provenance for every
             // class; only the public export lookup below remains export-gated.
             class_canonical_path
                 .insert(class as *const perry_hir::Class as usize, path_str.clone());
             if class.is_exported {
-                exported_classes.insert((path_str.clone(), class.name.clone()), class);
+                let at = ClassAt {
+                    module,
+                    class: position,
+                };
+                classes.insert((path_str.clone(), class.name.clone()), at);
             }
         }
         // Issue #485: handle `export { Local as Exported }` for classes.
@@ -341,11 +360,11 @@ pub(super) fn classes<'a>(
                 if let Some(class) = hir_module
                     .classes
                     .iter()
-                    .find(|c| c.name == *local && c.is_exported)
+                    .position(|c| c.name == *local && c.is_exported)
                 {
-                    exported_classes
+                    classes
                         .entry((path_str.clone(), exported.clone()))
-                        .or_insert(class);
+                        .or_insert(ClassAt { module, class });
                 }
             }
         }

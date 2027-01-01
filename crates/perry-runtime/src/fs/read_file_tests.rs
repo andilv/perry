@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use std::io::Write;
 
 fn boxed(text: &str) -> f64 {
     crate::value::js_nanbox_string(js_string_from_bytes(text.as_ptr(), text.len() as u32) as i64)

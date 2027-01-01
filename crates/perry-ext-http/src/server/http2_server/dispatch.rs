@@ -1,409 +1,218 @@
-//! Stream-lifecycle surface: the `js_ext_http2_*` session/stream
-//! method+property dispatchers and the `js_node_http2_server_*` JS API.
+//! What the members of the prototypes of `node:http2` run, by their names.
 
 use super::*;
 
-use perry_ffi::{alloc_string, get_handle, get_handle_mut, register_handle, StringHeader};
-use std::collections::HashMap;
+use perry_ffi::{JsThis, StringHeader, alloc_string, get_handle, get_handle_mut};
 
 use crate::server::request::handle_to_pointer_f64;
-use crate::server::response::ResponseShape;
-use crate::server::types::{
-    jsvalue_to_body_bytes, jsvalue_to_owned_string, read_string_header, TAG_UNDEFINED,
-};
+use crate::server::types::TAG_UNDEFINED;
 
-#[unsafe(no_mangle)]
-pub extern "C" fn js_ext_http2_session_is_handle(handle: i64) -> i32 {
-    if get_handle::<Http2SessionHandle>(handle).is_some() {
-        1
-    } else {
-        0
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn js_ext_http2_stream_is_handle(handle: i64) -> i32 {
-    if get_handle::<Http2StreamHandle>(handle).is_some() {
-        1
-    } else {
-        0
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_ext_http2_session_dispatch_method(
-    handle: i64,
-    method_ptr: *const u8,
-    method_len: usize,
-    args_ptr: *const f64,
-    args_len: usize,
-) -> f64 {
-    unsafe {
-        let undef = f64::from_bits(TAG_UNDEFINED);
-        let method = String::from_utf8_lossy(std::slice::from_raw_parts(method_ptr, method_len))
-            .into_owned();
-        let args = if args_len > 0 && !args_ptr.is_null() {
-            std::slice::from_raw_parts(args_ptr, args_len)
-        } else {
-            &[]
-        };
-        let self_ref = handle_to_pointer_f64(handle);
-        match method.as_str() {
-            "request" => {
-                let headers = args.first().copied().unwrap_or(undef);
-                let request_headers = parse_headers_object(headers);
-                let end_stream = client_request_ends_stream(
-                    &request_headers,
-                    args.get(1).copied().unwrap_or(undef),
-                );
-                let stream_handle = register_handle(Http2StreamHandle {
+/// Run `method` of a session.
+pub(super) fn session_method(handle: i64, method: &str, args: &[f64]) -> f64 {
+    let undef = f64::from_bits(TAG_UNDEFINED);
+    let self_ref = object::value(handle);
+    match method {
+        "request" => client_stream::open(handle, args),
+        // Both only start the end: the session is destroyed, and emits
+        // `'close'`, when its transport has closed.
+        "close" => {
+            let scope = perry_ffi::TransientRootScope::enter();
+            let callback = scope.root_addr(closure_arg(args.first().copied()));
+            let turnloop = super::turnloop_conn_of_session(handle);
+            let Some(session) = get_handle_mut::<Http2SessionHandle>(handle) else {
+                return undef;
+            };
+            if session.closed || session.destroyed {
+                return undef;
+            }
+            session.closed = true;
+            if callback.get() != 0 {
+                emitter::add(handle, "close", callback.get(), true, false);
+            }
+            // Node's graceful close: GOAWAY(NO_ERROR, last_remote), then the
+            // transport ends once every live stream has finished.
+            match turnloop {
+                Some(conn) => crate::server::turnloop_h2::control::session_close(conn),
+                None => push_h2_event(Http2PendingEvent::ClientClose {
                     session_handle: handle,
-                    id: next_stream_id(),
-                    pending: false,
-                    closed: false,
-                    destroyed: false,
-                    aborted: false,
-                    rst_code: 0,
-                    headers_sent: false,
-                    sent_headers: Vec::new(),
-                    request_headers,
-                    listeners: HashMap::new(),
-                    encoding: None,
-                    response_status: 200,
-                    response_headers: Vec::new(),
-                    turnloop_conn: 0,
-                    turnloop_responded: false,
-                    request_started: false,
-                    close_queued: false,
-                });
-                if end_stream {
-                    start_client_request(stream_handle, Vec::new());
-                }
-                handle_to_pointer_f64(stream_handle)
+                }),
             }
-            "on" | "addListener" if args.len() >= 2 => {
-                if let Some(event) = raw_event_name(args[0]) {
-                    if let Some(session) = get_handle_mut::<Http2SessionHandle>(handle) {
-                        session
-                            .listeners
-                            .entry(event)
-                            .or_default()
-                            .push(closure_arg(Some(args[1])));
-                    }
-                }
-                self_ref
-            }
-            // Both only start the end: the session is destroyed, and emits
-            // `'close'`, when its transport has closed.
-            "close" => {
-                let callback = closure_arg(args.first().copied());
-                let turnloop = super::turnloop_conn_of_session(handle);
-                let Some(session) = get_handle_mut::<Http2SessionHandle>(handle) else {
-                    return self_ref;
-                };
-                if session.closed || session.destroyed {
-                    return self_ref;
-                }
-                session.closed = true;
-                if callback != 0 {
-                    // A `'close'` listener, in registration order;
-                    // `close_callbacks` marks it one-shot.
-                    session.close_callbacks.push(callback);
-                    session
-                        .listeners
-                        .entry("close".into())
-                        .or_default()
-                        .push(callback);
-                }
-                // Node's graceful close: GOAWAY(NO_ERROR, last_remote), then the
-                // transport ends once every live stream has finished.
-                match turnloop {
-                    Some(conn) => crate::server::turnloop_h2::control::session_close(conn),
-                    None => push_h2_event(Http2PendingEvent::ClientClose {
-                        session_handle: handle,
-                    }),
-                }
-                self_ref
-            }
-            "destroy" => {
-                let turnloop = super::turnloop_conn_of_session(handle);
-                let live = get_handle_mut::<Http2SessionHandle>(handle).is_some_and(|session| {
-                    let live = !session.destroyed;
-                    session.mark_destroyed();
-                    live
-                });
-                // `destroy()` is the abrupt one: no GOAWAY, no drain.
-                match turnloop {
-                    Some(conn) => crate::server::turnloop_h2::control::session_destroy(conn),
-                    None if live => push_h2_event(Http2PendingEvent::ClientClose {
-                        session_handle: handle,
-                    }),
-                    None => {}
-                }
-                self_ref
-            }
-            "ref" | "unref" => undef,
-            "setLocalWindowSize" => {
-                if let Some(window_size) = args.first().and_then(|v| numeric_value(*v)) {
-                    if let Some(session) = get_handle_mut::<Http2SessionHandle>(handle) {
-                        session.local_window_size = window_size as i64;
-                    }
-                }
-                undef
-            }
-            "setTimeout" => {
-                let callback = args
-                    .get(1)
-                    .copied()
-                    .map(|v| closure_arg(Some(v)))
-                    .unwrap_or(0);
-                if let Some(session) = get_handle_mut::<Http2SessionHandle>(handle) {
-                    session.timeout_callback = callback;
-                }
-                self_ref
-            }
-            "ping" => queue_session_ping(handle, args),
-            "settings" => queue_session_settings(handle, args),
-            "goaway" => queue_session_goaway(handle, args),
-            _ => undef,
+            undef
         }
+        "destroy" => {
+            super::session::destroy_with(handle, args);
+            undef
+        }
+        "ref" | "unref" => undef,
+        "setLocalWindowSize" => {
+            super::controls::set_local_window_size(handle, args);
+            undef
+        }
+        "setTimeout" => {
+            super::timeout::set(handle, args);
+            self_ref
+        }
+        "ping" => queue_session_ping(handle, args),
+        "settings" => queue_session_settings(handle, args),
+        "goaway" => queue_session_goaway(handle, args),
+        "origin" | "altsvc" if super::origin_frames::is_server(handle) => {
+            if method == "origin" {
+                super::origin_frames::send_origin(handle, args);
+            } else {
+                super::origin_frames::send_altsvc(handle, args);
+            }
+            undef
+        }
+        _ => undef,
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_ext_http2_session_dispatch_property(
-    handle: i64,
-    property_ptr: *const u8,
-    property_len: usize,
-) -> f64 {
-    unsafe {
-        let undef = f64::from_bits(TAG_UNDEFINED);
-        let property =
-            String::from_utf8_lossy(std::slice::from_raw_parts(property_ptr, property_len))
-                .into_owned();
-        match property.as_str() {
-            "request" => bind_handle_method(handle, b"request"),
-            "on" => bind_handle_method(handle, b"on"),
-            "addListener" => bind_handle_method(handle, b"addListener"),
-            "close" => bind_handle_method(handle, b"close"),
-            "destroy" => bind_handle_method(handle, b"destroy"),
-            "ref" => bind_handle_method(handle, b"ref"),
-            "unref" => bind_handle_method(handle, b"unref"),
-            "setTimeout" => bind_handle_method(handle, b"setTimeout"),
-            "setLocalWindowSize" => bind_handle_method(handle, b"setLocalWindowSize"),
-            "ping" => bind_handle_method(handle, b"ping"),
-            "settings" => bind_handle_method(handle, b"settings"),
-            "goaway" => bind_handle_method(handle, b"goaway"),
-            "type" => get_handle::<Http2SessionHandle>(handle)
-                .map(|s| s.session_type as f64)
-                .unwrap_or(0.0),
-            "encrypted" => get_handle::<Http2SessionHandle>(handle)
-                .map(|s| {
-                    if s.connected {
-                        bool_value(s.encrypted)
-                    } else {
-                        undef
-                    }
-                })
-                .unwrap_or(undef),
-            "connecting" => bool_value(
-                get_handle::<Http2SessionHandle>(handle)
-                    .map(|s| s.connecting)
-                    .unwrap_or(false),
-            ),
-            "closed" => bool_value(
-                get_handle::<Http2SessionHandle>(handle)
-                    .map(|s| s.closed)
-                    .unwrap_or(false),
-            ),
-            "destroyed" => bool_value(
-                get_handle::<Http2SessionHandle>(handle)
-                    .map(|s| s.destroyed)
-                    .unwrap_or(false),
-            ),
-            "alpnProtocol" => get_handle::<Http2SessionHandle>(handle)
-                .map(|s| {
-                    if s.connected {
-                        string_value(&s.alpn_protocol)
-                    } else {
-                        undef
-                    }
-                })
-                .unwrap_or(undef),
-            "pendingSettingsAck" => bool_value(
-                get_handle::<Http2SessionHandle>(handle)
-                    .map(|s| s.pending_settings_ack)
-                    .unwrap_or(false),
-            ),
-            "localSettings" => get_handle::<Http2SessionHandle>(handle)
-                .map(|s| settings_value(&s.local_settings))
-                .unwrap_or_else(empty_object_value),
-            "remoteSettings" => get_handle::<Http2SessionHandle>(handle)
-                .map(|s| settings_value(&s.remote_settings))
-                .unwrap_or_else(empty_object_value),
-            "state" => get_handle::<Http2SessionHandle>(handle)
-                .map(session_state_value)
-                .unwrap_or_else(empty_object_value),
-            "socket" => {
-                let socket = super::socket_of_session(handle);
-                if perry_ext_net::native_transport::socket_link(socket).is_ok() {
-                    socket
+/// A member of a session that tells of its state.
+pub(super) fn session_property(handle: i64, name: &str) -> f64 {
+    let undef = f64::from_bits(TAG_UNDEFINED);
+    match name {
+        "server" => get_handle::<Http2SessionHandle>(handle)
+            .filter(|session| session.server_handle != 0)
+            .map_or(undef, |session| object::value(session.server_handle)),
+        "goawayCode" | "goawayLastStreamID" => {
+            let [code, last] =
+                get_handle::<Http2SessionHandle>(handle).map_or([0.0; 2], |session| session.goaway);
+            if name == "goawayCode" { code } else { last }
+        }
+        "type" => get_handle::<Http2SessionHandle>(handle)
+            .map(|s| s.session_type as f64)
+            .unwrap_or(0.0),
+        "encrypted" => get_handle::<Http2SessionHandle>(handle)
+            .map(|s| {
+                if s.connected {
+                    bool_value(s.encrypted)
                 } else {
-                    empty_object_value()
+                    undef
                 }
-            }
-            _ => undef,
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_ext_http2_stream_dispatch_method(
-    handle: i64,
-    method_ptr: *const u8,
-    method_len: usize,
-    args_ptr: *const f64,
-    args_len: usize,
-) -> f64 {
-    unsafe {
-        let undef = f64::from_bits(TAG_UNDEFINED);
-        let method = String::from_utf8_lossy(std::slice::from_raw_parts(method_ptr, method_len))
-            .into_owned();
-        let args = if args_len > 0 && !args_ptr.is_null() {
-            std::slice::from_raw_parts(args_ptr, args_len)
-        } else {
-            &[]
-        };
-        let self_ref = handle_to_pointer_f64(handle);
-        match method.as_str() {
-            "on" | "addListener" if args.len() >= 2 => {
-                if let Some(event) = raw_event_name(args[0]) {
-                    if let Some(stream) = get_handle_mut::<Http2StreamHandle>(handle) {
-                        stream
-                            .listeners
-                            .entry(event)
-                            .or_default()
-                            .push(closure_arg(Some(args[1])));
-                    }
-                }
-                self_ref
-            }
-            "setEncoding" if !args.is_empty() => {
-                if let Some(stream) = get_handle_mut::<Http2StreamHandle>(handle) {
-                    stream.encoding = jsvalue_to_owned_string(args[0]);
-                }
-                self_ref
-            }
-            "respond" if !args.is_empty() => {
-                let headers = parse_headers_object(args[0]);
-                if let Some(stream) = get_handle_mut::<Http2StreamHandle>(handle) {
-                    stream.headers_sent = true;
-                    stream.sent_headers = headers
-                        .iter()
-                        .map(|(key, value)| (key.clone(), value.clone()))
-                        .collect();
-                    stream.response_status = headers
-                        .get(":status")
-                        .and_then(|status| status.parse::<u16>().ok())
-                        .unwrap_or(200);
-                    stream.response_headers = headers
-                        .iter()
-                        .filter(|(name, _)| !name.starts_with(':'))
-                        .map(|(key, value)| (key.clone(), value.clone()))
-                        .collect();
-                }
-                self_ref
-            }
-            "end" => {
-                let body = args
-                    .first()
-                    .copied()
-                    .and_then(jsvalue_to_body_bytes)
-                    .unwrap_or_default();
-                let is_server_stream = get_handle::<Http2StreamHandle>(handle)
-                    .and_then(|stream| {
-                        get_handle::<Http2SessionHandle>(stream.session_handle)
-                            .map(|session| session.session_type == 0)
-                    })
-                    .unwrap_or(false);
-                if is_server_stream {
-                    end_server_h2_stream(handle, body);
+            })
+            .unwrap_or(undef),
+        "connecting" => bool_value(
+            get_handle::<Http2SessionHandle>(handle)
+                .map(|s| s.connecting)
+                .unwrap_or(false),
+        ),
+        "closed" => bool_value(
+            get_handle::<Http2SessionHandle>(handle)
+                .map(|s| s.closed)
+                .unwrap_or(false),
+        ),
+        "destroyed" => bool_value(
+            get_handle::<Http2SessionHandle>(handle)
+                .map(|s| s.destroyed)
+                .unwrap_or(false),
+        ),
+        "alpnProtocol" => get_handle::<Http2SessionHandle>(handle)
+            .map(|s| {
+                if s.connected {
+                    string_value(&s.alpn_protocol)
                 } else {
-                    start_client_request(handle, body);
+                    undef
                 }
-                self_ref
-            }
-            "close" => {
-                let code = args
-                    .first()
-                    .and_then(|v| numeric_value(*v))
-                    .filter(|n| n.is_finite() && *n >= 0.0)
-                    .map(|n| n as u32);
-                let turnloop = super::turnloop_target_of_stream(handle);
-                if let Some(stream) = get_handle_mut::<Http2StreamHandle>(handle) {
-                    stream.closed = true;
-                    stream.destroyed = true;
-                    stream.turnloop_responded = true;
-                }
-                // Node's `stream.close([code])` emits RST_STREAM with NO_ERROR by
-                // default. The legacy transport had no way to send one at all.
-                if let Some((conn, h2_id)) = turnloop {
-                    crate::server::turnloop_h2::destroy_stream(conn, h2_id, code.unwrap_or(0));
-                }
-                self_ref
-            }
-            "setTimeout" | "priority" | "additionalHeaders" | "pushStream" | "respondWithFD"
-            | "respondWithFile" | "sendTrailers" => self_ref,
-            _ => undef,
-        }
+            })
+            .unwrap_or(undef),
+        "originSet" => super::origin_frames::origin_set_value(handle),
+        "pendingSettingsAck" => bool_value(
+            get_handle::<Http2SessionHandle>(handle)
+                .map(|s| s.pending_settings_ack)
+                .unwrap_or(false),
+        ),
+        "localSettings" => get_handle::<Http2SessionHandle>(handle)
+            .filter(|s| !s.connecting)
+            .map(|s| match is_told(handle) {
+                true => settings_value(&s.local_settings),
+                false => settings_value(&Http2SettingsState {
+                    custom: s.local_settings.custom.clone(),
+                    ..Default::default()
+                }),
+            })
+            .unwrap_or_else(empty_object_value),
+        "remoteSettings" => get_handle::<Http2SessionHandle>(handle)
+            .filter(|s| !s.connecting)
+            .map(|s| settings_value(&s.remote_settings))
+            .unwrap_or_else(empty_object_value),
+        "state" => get_handle::<Http2SessionHandle>(handle)
+            .filter(|session| !session.connecting && !session.destroyed)
+            .map(|session| session_state_value(handle, session))
+            .unwrap_or_else(empty_object_value),
+        "socket" => super::socket_proxy::of_session(handle),
+        _ => undef,
     }
 }
 
-/// `stream.end([body])` on a server-side `Http2Stream`.
+/// Whether the peer acknowledged the first SETTINGS of this side, which has the
+/// values of the protocol until then.
+fn is_told(handle: i64) -> bool {
+    turnloop_conn_of_session(handle)
+        .and_then(|conn| crate::server::turnloop_h2::conn::peek(conn, |c| c.core_settings_acked))
+        .unwrap_or(true)
+}
+
+/// What a client tells of its connection: the two ends and the state.
+pub(super) fn client_connection(handle: i64) -> f64 {
+    let Some(session) = get_handle::<Http2SessionHandle>(handle) else {
+        return empty_object_value();
+    };
+    let open = !session.connecting && !session.destroyed;
+    let mut socket = serde_json::json!({
+        "connecting": session.connecting,
+        "destroyed": session.destroyed,
+        "readable": open,
+        "writable": open,
+        "encrypted": session.encrypted,
+    });
+    if session.encrypted && session.connected {
+        socket["alpnProtocol"] = session.alpn_protocol.as_str().into();
+        let name = session.origins.server_name.as_deref();
+        socket["servername"] = name.map_or(false.into(), Into::into);
+    }
+    let id = session.turnloop_conn;
+    let traffic = crate::server::turnloop_h2::conn::peek(id, |conn| conn.traffic);
+    let [read, written] = traffic.unwrap_or_default();
+    socket["bytesRead"] = read.into();
+    socket["bytesWritten"] = written.into();
+    for (side, end) in [
+        ("remote", perry_ffi::turnloop_net::peer_address(id)),
+        ("local", perry_ffi::turnloop_net::local_address(id)),
+    ] {
+        if let Some(end) = end {
+            socket[format!("{side}Address")] = end.address.into();
+            socket[format!("{side}Port")] = end.port.into();
+            socket[format!("{side}Family")] = format!("IPv{}", end.family).into();
+        }
+    }
+    json_value(&socket)
+}
+
+/// Run `method` of a stream.
 ///
-/// The frames are encoded and submitted on this thread.
-fn end_server_h2_stream(handle: i64, body: Vec<u8>) {
-    let turnloop = super::turnloop_target_of_stream(handle);
-    let Some(stream) = get_handle_mut::<Http2StreamHandle>(handle) else {
-        return;
-    };
-    stream.closed = true;
-    stream.destroyed = true;
-    stream.headers_sent = true;
-    let status = stream.response_status;
-    // RFC 9113 §8.1.1: these carry no body, so they carry no length either.
-    // Nothing drops the header on the way to a frame, so it is not added in
-    // the first place.
-    let bodyless = matches!(status, 204 | 304) || (100..200).contains(&status);
-    let mut headers = stream.response_headers.clone();
-    if !bodyless
-        && !headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-    {
-        headers.push(("Content-Length".to_string(), body.len().to_string()));
+/// # Safety
+/// The arguments are live.
+pub(super) unsafe fn stream_method(handle: i64, method: &str, args: &[f64]) -> f64 {
+    // SAFETY: the caller's.
+    if let Some(value) = unsafe { super::server_stream::dispatch(handle, method, args) } {
+        return value;
     }
-    let shape = ResponseShape {
-        status,
-        status_message: None,
-        headers,
-        trailers: Vec::new(),
-        body,
-        auto_content_length: false,
-    };
-    if let Some((conn, h2_id)) = turnloop {
-        stream.turnloop_responded = true;
-        crate::server::turnloop_h2::h2_send_response(conn, h2_id, shape);
+    match method {
+        "setTimeout" | "priority" | "additionalHeaders" | "pushStream" | "sendTrailers" => {
+            object::value(handle)
+        }
+        _ => f64::from_bits(TAG_UNDEFINED),
     }
 }
 
-/// `http2SecureServer.address()`.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_node_http2_server_address_json(handle: i64) -> *mut StringHeader {
+/// `server.address()`, as JSON.
+pub(crate) fn server_address(handle: i64) -> *mut StringHeader {
     let s = get_handle::<Http2SecureServer>(handle)
         .map(|s| {
             if !s.base.listening {
                 "null".to_string()
+            } else if s.base.on_path {
+                serde_json::json!(s.base.bound_host).to_string()
             } else {
                 let family = if s.base.bound_host.contains(':') {
                     "IPv6"
@@ -422,26 +231,58 @@ pub extern "C" fn js_node_http2_server_address_json(handle: i64) -> *mut StringH
     alloc_string(&s).as_raw()
 }
 
-/// `http2SecureServer.close(cb?)`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_node_http2_server_close(handle: i64, callback: i64) {
-    // Stop accepting first: `'close'` follows the last session's close.
-    crate::server::server::close_server(handle, callback);
-    mark_server_sessions_closed(handle);
-    // `allowHTTP1` connections carry no session.
-    crate::server::server::signal_connections_close(handle, true);
+/// The `'close'` listener that `close(callback)` of a server that does not
+/// listen leaves.
+unsafe extern "C" fn refuse_close(closure: *const RawClosureHeader, _: JsThis) -> f64 {
+    let scope = perry_ffi::TransientRootScope::enter();
+    // SAFETY: the one capture is the program's callback.
+    let callback = scope.root_nanbox(unsafe { perry_ffi::closure_capture_f64(closure, 0) });
+    let error =
+        super::server_stream::stream_error("Server is not running.", "ERR_SERVER_NOT_RUNNING");
+    let undefined = f64::from_bits(TAG_UNDEFINED);
+    // SAFETY: both values were read from live roots with no collection since.
+    unsafe { perry_ffi::call_value(callback.get(), JsThis::from_f64(undefined), &[error]) }
 }
 
-/// `http2SecureServer.on(event, cb)`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_node_http2_server_on(
-    handle: i64,
-    event_name_ptr: *const StringHeader,
-    callback: i64,
-) -> f64 {
-    let event = read_string_header(event_name_ptr as *mut _).unwrap_or_default();
-    if let Some(s) = get_handle_mut::<Http2SecureServer>(handle) {
-        s.base.listeners.entry(event).or_default().push(callback);
+/// `server.close([callback])`.
+/// `server.updateSettings(settings)`, for the connections from now on.
+pub(crate) fn update_settings(handle: i64, given: f64) {
+    server_stream::assert_object("settings", given);
+    let Some(mut settings) =
+        get_handle::<Http2SecureServer>(handle).map(|server| server.settings.clone())
+    else {
+        return;
+    };
+    settings.apply_value(given);
+    if let Some(server) = get_handle_mut::<Http2SecureServer>(handle) {
+        server.settings = settings;
     }
-    f64::from_bits(perry_ffi::JsValue::from_object_ptr(handle as usize as *mut u8).bits())
+}
+
+pub(crate) fn close_server(handle: i64, callback: i64) {
+    let listens = get_handle::<Http2SecureServer>(handle).is_some_and(|it| it.base.listening);
+    if callback != 0 {
+        let scope = perry_ffi::TransientRootScope::enter();
+        let callback = scope.root_addr(callback);
+        let server = scope.root_nanbox(object::value(handle));
+        let listener = match listens {
+            true => callback.get(),
+            false => {
+                let refusal = perry_ffi::alloc_closure(
+                    perry_ffi::js_function_info!(refuse_close, 0; with_flags(perry_ffi::FN_BUILTIN)),
+                    1,
+                );
+                let callback = handle_to_pointer_f64(callback.get());
+                // SAFETY: the closure was made just now with room for one capture.
+                unsafe { perry_ffi::set_closure_capture_f64(refusal, 0, callback) };
+                refusal as i64
+            }
+        };
+        object::listen(server.get(), "close", listener, true);
+    }
+    // Stop accepting first: `'close'` follows the last session's close.
+    crate::server::http_server::close_server(handle, 0);
+    mark_server_sessions_closed(handle);
+    // `allowHTTP1` connections carry no session.
+    crate::server::http_server::signal_connections_close(handle, true);
 }

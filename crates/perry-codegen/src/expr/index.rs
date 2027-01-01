@@ -1,13 +1,15 @@
 //! Array index-set fast-path lowering (extracted from `expr.rs`, issue
 //! #1098). Pure move — no logic changes.
 
-use anyhow::{anyhow, Result};
+use crate::expr::record_value::FactsRecord;
+use crate::expr::write_barrier::SlotUpkeep;
+use anyhow::{Result, anyhow};
 
 use super::write_barrier::emit_append_layout_note_gated;
 use super::{
-    emit_jsvalue_slot_store_on_block, emit_scalar_aware_store_gated_on_pointerness,
+    FnCtx, emit_jsvalue_slot_store_on_block, emit_scalar_aware_store_gated_on_pointerness,
     emit_write_barrier_slot_on_block, emit_write_barrier_slot_value_and_generation_tested,
-    nanbox_pointer_inline, raw_f64_layout_fact, FnCtx,
+    nanbox_pointer_inline, raw_f64_layout_fact,
 };
 use crate::block::LlBlock;
 use crate::nanbox::POINTER_MASK_I64;
@@ -16,10 +18,77 @@ use crate::native_value::{
 };
 use crate::types::{DOUBLE, I1, I16, I32, I64};
 
+use super::index_set_head::{emit_local_head_writeback, still_holds, store_into_assignable};
+
 use super::index_get::guarded_array::{
-    emit_array_guard_word, ARRAY_STORE_GUARD_EXPECT_I32, ARRAY_STORE_GUARD_MASK_I32,
-    HEAP_POINTER_BAND_BASE_I64, HEAP_POINTER_STORE_BAND_SPAN_I64,
+    ARRAY_STORE_GUARD_EXPECT_I32, ARRAY_STORE_GUARD_MASK_I32, HEAP_POINTER_BAND_BASE_I64,
+    emit_array_guard_word, heap_pointer_store_band_span_i64,
 };
+
+/// Check mode, on the arm that fills a hole below `length` with the in-bounds
+/// store: the store adds a property, so the array's three integrity bits are
+/// clear (ECMA-262 10.1.6.3 step 2.a). The hot tier tests them in its guard
+/// word; the out-of-line guard is what admits a locked array here.
+fn witness_hole_fill(
+    ctx: &mut FnCtx<'_>,
+    can_fill: &str,
+    reserved: &str,
+    value: &str,
+    inbounds_label: &str,
+    fallback_label: &str,
+) {
+    let test = ctx.new_block("idxset.hole.verify");
+    let miss = ctx.new_cold_block("idxset.hole.verify_miss");
+    let (test_l, miss_l) = (ctx.block_label(test), ctx.block_label(miss));
+    ctx.block().cond_br(can_fill, &test_l, fallback_label);
+    ctx.current_block = test;
+    crate::verify_facts::tick(ctx);
+    let blk = ctx.block();
+    // `FROZEN | SEALED | NO_EXTEND` in `_reserved`.
+    let bits = blk.and(I16, reserved, "7");
+    let open = blk.icmp_eq(I16, &bits, "0");
+    blk.cond_br(&open, inbounds_label, &miss_l);
+    ctx.current_block = miss;
+    let site = crate::verify_facts::site_arg(
+        ctx,
+        "hole store into a locked array",
+        crate::verify_facts::Fact::Presence,
+        &[],
+    );
+    let _ = crate::verify_facts::check(
+        ctx,
+        I32,
+        "perry_wpfacts_check_miss",
+        &[(DOUBLE, value)],
+        &site,
+    );
+    ctx.block().unreachable();
+}
+
+/// What the store has to keep up to date, and how it may fail.
+#[derive(Clone, Copy)]
+pub(crate) struct IndexSetMode<'a> {
+    pub(crate) layout_note_needed: bool,
+    pub(crate) write_barrier_needed: bool,
+    /// Unused since every store settles the element kind first
+    /// (`emit_array_store_kind_value`); kept for the callers.
+    pub(crate) value_is_numeric: bool,
+    pub(crate) require_numeric_layout: bool,
+    /// Repsel 4a.0: RHS proven canonical-raw-f64 by
+    /// `expr_produces_canonical_raw_f64` — the slot store may skip the
+    /// `js_array_numeric_value_to_raw_f64` canonicalization call entirely.
+    pub(crate) value_is_canonical_raw_f64: bool,
+    /// #9394: the assignment's own `Throw` flag (ES2024 §6.2.5.7). The guard
+    /// declines exactly the receivers whose element write can be REJECTED
+    /// (frozen, sealed, descriptor-bearing, prototype-sensitive), so this is
+    /// the flag the fallback continuation needs to decide between a TypeError
+    /// and a silent no-op.
+    pub(crate) assignment_strict: bool,
+    pub(crate) feedback_site_id: &'a str,
+    /// The operands may have assigned the local since `arr_box` was read
+    /// (`index_set_head::may_assign`): the three write-backs test it.
+    pub(crate) may_assign: bool,
+}
 
 /// Inline fast-path lowering for `local_arr[i] = v`.
 ///
@@ -90,24 +159,17 @@ pub(crate) fn lower_index_set_fast(
     idx_double: &str,
     val_double: &str,
     local_id: u32,
-    layout_note_needed: bool,
-    write_barrier_needed: bool,
-    // Unused since every store settles the element kind first
-    // (`emit_array_store_kind_value`); kept for the callers.
-    _value_is_numeric: bool,
-    require_numeric_layout: bool,
-    // Repsel 4a.0: RHS proven canonical-raw-f64 by
-    // `expr_produces_canonical_raw_f64` — the slot store may skip the
-    // `js_array_numeric_value_to_raw_f64` canonicalization call entirely.
-    value_is_canonical_raw_f64: bool,
-    // #9394: the assignment's own `Throw` flag (ES2024 §6.2.5.7). The guard
-    // declines exactly the receivers whose element write can be REJECTED
-    // (frozen, sealed, descriptor-bearing, prototype-sensitive), so this is
-    // the flag the fallback continuation needs to decide between a TypeError
-    // and a silent no-op.
-    assignment_strict: bool,
-    feedback_site_id: &str,
-) -> Result<()> {
+    IndexSetMode {
+        layout_note_needed,
+        write_barrier_needed,
+        value_is_numeric: _value_is_numeric,
+        require_numeric_layout,
+        value_is_canonical_raw_f64,
+        assignment_strict,
+        feedback_site_id,
+        may_assign,
+    }: IndexSetMode<'_>,
+) -> Result<String> {
     // #8583-followup: if evaluating an operand diverged — a throwing
     // sub-expression (e.g. a TDZ access on a captured `let`) emitted a
     // `js_throw_error_with_code` + `unreachable` — the current block is
@@ -118,7 +180,7 @@ pub(crate) fn lower_index_set_fast(
     // "register %rN used but never defined". The index-set is unreachable on
     // this path, so emit nothing.
     if ctx.block().is_terminated() {
-        return Ok(());
+        return Ok(val_double.to_owned());
     }
 
     // Capture the local slot for the realloc path.
@@ -191,7 +253,7 @@ pub(crate) fn lower_index_set_fast(
     // they are now applied only when it is the one being emitted, so a
     // `boolean[]` store reaches the same inline guard instead of paying
     // `js_typed_feedback_plain_array_index_set_guard` per element: ~41% of such
-    // a loop, and the reason `benchmarks/suite/11_prime_sieve.ts` sits on the
+    // a loop, and the reason `benchmarks/arrays/prime-sieve.ts` sits on the
     // call tier for its whole run.
     let inline_write_tier = !super::typed_feedback_emission_enabled();
     let cold_guard_idx = if inline_write_tier {
@@ -204,11 +266,12 @@ pub(crate) fn lower_index_set_fast(
         let deref_idx = ctx.new_block("idxset.guard.deref");
         let deref_label = ctx.block_label(deref_idx);
         {
+            let store_span = heap_pointer_store_band_span_i64(ctx.target_triple);
             let blk = ctx.block();
-            // A heap pointer iff the box, less `POINTER_TAG << 48 | 1 MiB`,
-            // lands below 2^47 - 1 MiB (`is_valid_obj_ptr`'s ceiling, #7396).
+            // A heap pointer iff the box, less `POINTER_TAG << 48 | floor`,
+            // lands below the target's `is_valid_obj_ptr` ceiling (#7396).
             let band_offset = blk.sub(I64, &arr_bits, HEAP_POINTER_BAND_BASE_I64);
-            let heap_candidate = blk.icmp_ult(I64, &band_offset, HEAP_POINTER_STORE_BAND_SPAN_I64);
+            let heap_candidate = blk.icmp_ult(I64, &band_offset, &store_span);
             blk.cond_br(&heap_candidate, &deref_label, &cold_label);
         }
         ctx.current_block = deref_idx;
@@ -273,7 +336,6 @@ pub(crate) fn lower_index_set_fast(
     }
     if let Some(cold_idx) = cold_guard_idx {
         ctx.current_block = cold_idx;
-        crate::expr::store_census::bump(ctx, crate::expr::store_census::ELEM_STORE_GUARD_MISS);
         // Repsel 4a.2 (#6904): self-heal a stale growth-forwarded binding —
         // follow the chain and write the live head back to the local slot
         // (safe: this fast path is only taken for a plain stack local, and
@@ -281,9 +343,13 @@ pub(crate) fn lower_index_set_fast(
         // This iteration still guards/falls back on the ORIGINAL value
         // (chain-following keeps it correct); the NEXT iteration re-loads
         // the repaired slot and takes the inline tier.
-        let blk = ctx.block();
-        let fresh = blk.call(DOUBLE, "js_array_refresh_local_head", &[(DOUBLE, arr_box)]);
-        blk.store(DOUBLE, &fresh, &slot);
+        // Not where the operands may have assigned the binding: it then keeps
+        // its value, and a stale one heals at its next use.
+        if !may_assign {
+            let blk = ctx.block();
+            let fresh = blk.call(DOUBLE, "js_array_refresh_local_head", &[(DOUBLE, arr_box)]);
+            blk.store(DOUBLE, &fresh, &slot);
+        }
     }
     let guard_ok = {
         let blk = ctx.block();
@@ -309,21 +375,31 @@ pub(crate) fn lower_index_set_fast(
         .cond_br(&guard_ok, &guarded_label, &guard_fallback_label);
 
     ctx.current_block = guard_fallback_idx;
-    crate::expr::store_census::bump(ctx, crate::expr::store_census::ELEM_STORE_FALLBACK);
+    let fallback_store = |ctx: &mut FnCtx<'_>| {
+        super::helpers::store_keeping_value(ctx, val_double, write_barrier_needed, |ctx| {
+            let strict_flag = if assignment_strict { "1" } else { "0" };
+            ctx.block().call(
+                DOUBLE,
+                "js_typed_feedback_array_index_set_fallback_boxed",
+                &[
+                    (I64, feedback_site_id),
+                    (DOUBLE, arr_box),
+                    (DOUBLE, idx_double),
+                    (DOUBLE, val_double),
+                    (I32, strict_flag),
+                ],
+            )
+        })
+    };
+    let (fallback_box, fallback_value) = if may_assign {
+        store_into_assignable(ctx, local_id, arr_box, fallback_store)?
+    } else {
+        let stored = fallback_store(ctx);
+        ctx.block().store(DOUBLE, &stored.0, &slot);
+        stored
+    };
+    let fallback_end = ctx.current_block_label();
     {
-        let strict_flag = if assignment_strict { "1" } else { "0" };
-        let fallback_box = ctx.block().call(
-            DOUBLE,
-            "js_typed_feedback_array_index_set_fallback_boxed",
-            &[
-                (I64, feedback_site_id),
-                (DOUBLE, arr_box),
-                (DOUBLE, idx_double),
-                (DOUBLE, val_double),
-                (I32, strict_flag),
-            ],
-        );
-        ctx.block().store(DOUBLE, &fallback_box, &slot);
         ctx.block().br(&merge_label);
         if require_numeric_layout {
             let fallback = LoweredValue {
@@ -337,30 +413,32 @@ pub(crate) fn lower_index_set_fast(
                 Some(local_id),
                 "js_typed_feedback_array_index_set_fallback_boxed",
                 &fallback,
-                Some(BoundsState::Unknown),
-                None,
-                Some(BufferAccessMode::DynamicFallback),
-                Some(MaterializationReason::RuntimeApi),
-                None,
-                None,
-                Vec::new(),
-                vec![
-                    raw_f64_layout_fact(
-                        Some(local_id),
-                        "rejected",
-                        "numeric_array_index_set_guard",
-                        Some(MaterializationReason::RuntimeApi),
-                    ),
-                    raw_f64_layout_fact(
-                        Some(local_id),
-                        "invalidated",
-                        "runtime_api",
-                        Some(MaterializationReason::RuntimeApi),
-                    ),
-                ],
-                false,
-                false,
-                Vec::new(),
+                FactsRecord {
+                    bounds_state: Some(BoundsState::Unknown),
+                    alias_state: None,
+                    access_mode: Some(BufferAccessMode::DynamicFallback),
+                    materialization_reason: Some(MaterializationReason::RuntimeApi),
+                    scalar_conversion: None,
+                    buffer_access: None,
+                    extra_consumed_facts: Vec::new(),
+                    extra_rejected_facts: vec![
+                        raw_f64_layout_fact(
+                            Some(local_id),
+                            "rejected",
+                            "numeric_array_index_set_guard",
+                            Some(MaterializationReason::RuntimeApi),
+                        ),
+                        raw_f64_layout_fact(
+                            Some(local_id),
+                            "invalidated",
+                            "runtime_api",
+                            Some(MaterializationReason::RuntimeApi),
+                        ),
+                    ],
+                    emitted_inbounds: false,
+                    emitted_noalias: false,
+                    notes: Vec::new(),
+                },
             );
         }
     }
@@ -426,7 +504,18 @@ pub(crate) fn lower_index_set_fast(
         let below_length = blk.icmp_ult(I32, &idx_i32, &length);
         let in_bounds = blk.and(I1, &allocated, &below_length);
         let can_fill = blk.and(I1, &in_bounds, &default_prototype_chain);
-        blk.cond_br(&can_fill, &inbounds_label, &guard_fallback_label);
+        if crate::verify_facts::enabled() {
+            witness_hole_fill(
+                ctx,
+                &can_fill,
+                &reserved,
+                val_double,
+                &inbounds_label,
+                &guard_fallback_label,
+            );
+        } else {
+            blk.cond_br(&can_fill, &inbounds_label, &guard_fallback_label);
+        }
     }
 
     // Helper: compute element_ptr = arr_ptr + 8 + idx*8.
@@ -441,7 +530,6 @@ pub(crate) fn lower_index_set_fast(
 
     // FASTEST: in-bounds path. Store directly, jump to merge.
     ctx.current_block = inbounds_idx;
-    crate::expr::store_census::bump(ctx, crate::expr::store_census::ELEM_STORE_INBOUNDS);
     // The element kind is settled BEFORE the value is written (DESIGN
     // arrayread §3): an F64 array takes a Number as its canonical double and
     // clears its F64 bits first for anything else.
@@ -458,8 +546,7 @@ pub(crate) fn lower_index_set_fast(
     // #7715 B3: on the JSValue arm the barrier is emitted separately, behind an
     // inline live test of the stored VALUE and then of the parent array's
     // generation — see `emit_write_barrier_slot_value_and_generation_tested`.
-    // Nothing else about the store moves, and the barrier still lands between
-    // the layout note and the numeric-write note exactly where it did.
+    // It lands between the kind note and the layout note.
     let inbounds_overwrite = {
         let blk = ctx.block();
         let (element_addr, element_ptr) = element_slot(blk, &arr_handle, &idx_i32);
@@ -520,12 +607,14 @@ pub(crate) fn lower_index_set_fast(
             ctx,
             &element_ptr,
             &stored_value,
-            &arr_handle,
-            &idx_i32,
-            layout_note_needed,
-            &arr_handle,
-            &element_addr,
-            false,
+            SlotUpkeep {
+                layout_parent_bits: &arr_handle,
+                slot_index: &idx_i32,
+                layout_note_needed,
+                barrier_parent_bits: &arr_handle,
+                slot_addr: &element_addr,
+                write_barrier_needed: false,
+            },
             "idxset.inbounds",
         );
         let _ = (element_addr, value_bits);
@@ -537,6 +626,7 @@ pub(crate) fn lower_index_set_fast(
         let stored_bits = ctx.block().bitcast_double_to_i64(&stored_value);
         ctx.note_ek_frontier(&arr_handle, &idx_i32, &stored_bits);
     }
+    let fast_end = ctx.current_block_label();
     ctx.block().br(&merge_label);
     if require_numeric_layout {
         let stored = LoweredValue {
@@ -550,24 +640,26 @@ pub(crate) fn lower_index_set_fast(
             Some(local_id),
             "js_array_numeric_set_f64_unboxed",
             &stored,
-            Some(BoundsState::Guarded {
-                guard_id: "numeric_array_index_set_guard".to_string(),
-            }),
-            None,
-            Some(BufferAccessMode::CheckedNative),
-            None,
-            None,
-            None,
-            vec![raw_f64_layout_fact(
-                Some(local_id),
-                "consumed",
-                "numeric_array_index_set_guard",
-                None,
-            )],
-            Vec::new(),
-            false,
-            false,
-            Vec::new(),
+            FactsRecord {
+                bounds_state: Some(BoundsState::Guarded {
+                    guard_id: "numeric_array_index_set_guard".to_string(),
+                }),
+                alias_state: None,
+                access_mode: Some(BufferAccessMode::CheckedNative),
+                materialization_reason: None,
+                scalar_conversion: None,
+                buffer_access: None,
+                extra_consumed_facts: vec![raw_f64_layout_fact(
+                    Some(local_id),
+                    "consumed",
+                    "numeric_array_index_set_guard",
+                    None,
+                )],
+                extra_rejected_facts: Vec::new(),
+                emitted_inbounds: false,
+                emitted_noalias: false,
+                notes: Vec::new(),
+            },
         );
     }
 
@@ -637,6 +729,10 @@ pub(crate) fn lower_index_set_fast(
             blk.cond_br(&dense_append, &call_label, &realloc_label);
         }
         ctx.current_block = call_idx;
+        let unchanged = match may_assign {
+            true => Some(still_holds(ctx, local_id, arr_box)?),
+            false => None,
+        };
         let grown = {
             let blk = ctx.block();
             let grown = blk.call(I64, super::array_push::GROW_FOR_PUSH, &[(I64, &arr_handle)]);
@@ -645,14 +741,10 @@ pub(crate) fn lower_index_set_fast(
             grown
         };
         ctx.current_block = grown_idx;
-        {
-            // The local slot takes the grown head, as the realloc arm's.
-            let blk = ctx.block();
-            let grown_box = nanbox_pointer_inline(blk, &grown);
-            blk.store(DOUBLE, &grown_box, &slot);
-            blk.br(&extend_inline_label);
-        }
-        Some((grown, ctx.block_label(grown_idx)))
+        // The local slot takes the grown head, as the realloc arm's.
+        emit_local_head_writeback(ctx, local_id, unchanged.as_deref(), &grown)?;
+        ctx.block().br(&extend_inline_label);
+        Some((grown, ctx.current_block_label()))
     } else {
         ctx.block()
             .cond_br(&can_extend_inline, &extend_inline_label, &realloc_label);
@@ -669,7 +761,6 @@ pub(crate) fn lower_index_set_fast(
         ),
         None => arr_handle,
     };
-    crate::expr::store_census::bump(ctx, crate::expr::store_census::ELEM_STORE_APPEND);
     // The kind first, exactly as the in-bounds arm.
     let ext_value = if value_is_canonical_raw_f64 {
         val_double.to_string()
@@ -768,31 +859,11 @@ pub(crate) fn lower_index_set_fast(
         ctx.block().br(&merge_label);
     } else {
         let (element_addr, element_ptr) = element_slot(ctx.block(), &arr_handle, &idx_i32);
-        // The kind was settled above. The layout note is emitted separately,
-        // behind its inline gate, and the barrier after it, keeping the
-        // store / note / barrier order.
-        let _ = emit_jsvalue_slot_store_on_block(
-            ctx.block(),
-            &element_ptr,
-            &ext_value,
-            &arr_handle,
-            &idx_i32,
-            false,
-            &arr_handle,
-            &element_addr,
-            false,
-        );
+        // The kind was settled above. Then the barrier, the layout note, the
+        // store and the length: no call stands between the note and the
+        // writes it describes.
         if layout_note_needed || write_barrier_needed {
             let value_bits = ctx.block().bitcast_double_to_i64(&ext_value);
-            if layout_note_needed {
-                emit_append_layout_note_gated(
-                    ctx,
-                    &arr_handle,
-                    &idx_i32,
-                    &value_bits,
-                    "idxset.extend",
-                );
-            }
             if write_barrier_needed {
                 // The slot was the hole at `length` (`idx == length` here):
                 // the store drops nothing, so the barrier is the
@@ -811,8 +882,31 @@ pub(crate) fn lower_index_set_fast(
                     crate::expr::SlotStore::Init,
                 );
             }
+            if layout_note_needed {
+                emit_append_layout_note_gated(
+                    ctx,
+                    &arr_handle,
+                    &idx_i32,
+                    &value_bits,
+                    "idxset.extend",
+                );
+            }
         }
         let blk = ctx.block();
+        // The slot write alone: its bookkeeping ran above.
+        emit_jsvalue_slot_store_on_block(
+            blk,
+            &element_ptr,
+            &ext_value,
+            SlotUpkeep {
+                layout_parent_bits: &arr_handle,
+                slot_index: &idx_i32,
+                layout_note_needed: false,
+                barrier_parent_bits: &arr_handle,
+                slot_addr: &element_addr,
+                write_barrier_needed: false,
+            },
+        );
         // Bump length: store idx+1 to arr_ptr+0.
         let new_len = blk.add(I32, &idx_i32, "1");
         let len_ptr = blk.inttoptr(I64, &arr_handle); // length is at offset 0
@@ -824,8 +918,9 @@ pub(crate) fn lower_index_set_fast(
     }
 
     // SLOW: realloc needed. Call the runtime, write new ptr to local.
+    let extend_end = ctx.current_block_label();
     ctx.current_block = realloc_idx;
-    crate::expr::store_census::bump(ctx, crate::expr::store_census::ELEM_STORE_FALLBACK);
+    let realloc_value;
     {
         let blk = ctx.block();
         crate::expr::emit_typed_feedback_record_call(
@@ -841,25 +936,53 @@ pub(crate) fn lower_index_set_fast(
         // entry's `Throw` argument is unobservable. The strict entry is kept
         // because it is the one that carries the fused key/policy/store
         // path (#9394 left this arm alone deliberately).
-        let new_handle = blk.call(
-            I64,
-            "js_array_set_f64_extend_strict",
-            &[
-                (I64, &pre_grow_handle),
-                (I32, &idx_i32),
-                (DOUBLE, val_double),
-            ],
-        );
-        let new_box = nanbox_pointer_inline(blk, &new_handle);
-        blk.store(DOUBLE, &new_box, &slot);
-        let val_bits = blk.bitcast_double_to_i64(val_double);
+        let mut new_handle = String::new();
+        let mut extend = |ctx: &mut FnCtx<'_>| {
+            let (handle, kept) =
+                super::helpers::store_keeping_value(ctx, val_double, write_barrier_needed, |ctx| {
+                    ctx.block().call(
+                        I64,
+                        "js_array_set_f64_extend_strict",
+                        &[
+                            (I64, &pre_grow_handle),
+                            (I32, &idx_i32),
+                            (DOUBLE, val_double),
+                        ],
+                    )
+                });
+            let new_box = nanbox_pointer_inline(ctx.block(), &handle);
+            new_handle = handle;
+            (new_box, kept)
+        };
+        let kept = if may_assign {
+            store_into_assignable(ctx, local_id, arr_box, extend)?.1
+        } else {
+            let (new_box, kept) = extend(ctx);
+            ctx.block().store(DOUBLE, &new_box, &slot);
+            kept
+        };
+        let blk = ctx.block();
+        let val_bits = blk.bitcast_double_to_i64(&kept);
         // #7640 section E: the grow helper can return a replacement allocation.
         // The pre-call raw handle then names the forwarding source, not the array
         // that received the value. Use the returned live head for the barrier.
         emit_write_barrier_slot_on_block(blk, &new_handle, "0", &val_bits);
+        realloc_value = kept;
         blk.br(&merge_label);
     }
 
+    let realloc_end = ctx.current_block_label();
     ctx.current_block = merge_idx;
-    Ok(())
+    if !write_barrier_needed {
+        return Ok(val_double.to_owned());
+    }
+    Ok(ctx.block().phi(
+        DOUBLE,
+        &[
+            (val_double, &fast_end),
+            (val_double, &extend_end),
+            (&fallback_value, &fallback_end),
+            (&realloc_value, &realloc_end),
+        ],
+    ))
 }

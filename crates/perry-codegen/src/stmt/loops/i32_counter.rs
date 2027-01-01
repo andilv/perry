@@ -1,4 +1,6 @@
 use super::*;
+use crate::stmt::loops::counter_bound::CountedLoop;
+use crate::stmt::loops::for_loop::generic::ForParts;
 use crate::types::{DOUBLE, I1, I32, I64};
 
 /// Select the counter representation once, rather than hoping LLVM unswitches
@@ -62,22 +64,35 @@ pub(super) fn lower(
 
     ctx.current_block = fast_idx;
     lower_proven(
-        ctx, counter_id, &guard, &carried, init, condition, update, body,
+        ctx,
+        counter_id,
+        &guard,
+        &carried,
+        ForParts {
+            init,
+            condition,
+            update,
+            body,
+        },
     )?;
     ctx.block().br(&merge_label);
 
     ctx.current_block = slow_idx;
-    lower_for_after_init_impl(
-        ctx,
-        init,
-        condition,
-        update,
-        body,
-        "for.iv.slow",
-        None,
-        false,
-        None,
-    )?;
+    crate::stmt::int_lane_loop::in_rare_copy(ctx, |ctx| {
+        lower_for_after_init_impl(
+            ctx,
+            ForParts {
+                init,
+                condition,
+                update,
+                body,
+            },
+            "for.iv.slow",
+            None,
+            false,
+            None,
+        )
+    })?;
     ctx.block().br(&merge_label);
     ctx.current_block = merge_idx;
     Ok(true)
@@ -155,11 +170,13 @@ pub(super) fn prepare(
         } else {
             emit_guarded_i32_bound_with_start(
                 ctx,
-                counter_id,
-                bound_id,
-                CompareOp::Lt,
-                update,
-                body,
+                CountedLoop {
+                    counter_id,
+                    bound_id,
+                    op: CompareOp::Lt,
+                    update,
+                    body,
+                },
                 "for.iv",
                 None,
                 start,
@@ -183,16 +200,17 @@ pub(super) fn prepare(
 }
 
 /// Called only in a branch dominated by the prepared guard's passing flag.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn lower_proven(
     ctx: &mut FnCtx<'_>,
     counter_id: u32,
     guard: &DynamicI32Bound,
     carried: &[(u32, String)],
-    init: Option<&Stmt>,
-    condition: Option<&perry_hir::Expr>,
-    update: Option<&perry_hir::Expr>,
-    body: &[Stmt],
+    ForParts {
+        init,
+        condition,
+        update,
+        body,
+    }: ForParts<'_>,
 ) -> Result<()> {
     let bound = ctx.block().load(I32, &guard.bound_i32_slot);
     // Scoped canonical storage: LocalGet materializes a double only where
@@ -226,10 +244,12 @@ pub(super) fn lower_proven(
     let clone_start = ctx.func.num_blocks();
     let lowered = lower_for_after_init_impl(
         ctx,
-        init,
-        condition,
-        update,
-        body,
+        ForParts {
+            init,
+            condition,
+            update,
+            body,
+        },
         "for.iv.fast",
         Some((counter_id, bound)),
         false,
@@ -238,21 +258,26 @@ pub(super) fn lower_proven(
     if lowered.is_ok() {
         // Inside a call-free loop copy the copy also leaves in the middle,
         // and the ordinary loop resumes from the double slots.
-        let mut private: Vec<(String, String, Option<_>)> = carried_doubles
+        let mut private: Vec<(u32, String, String, Option<_>)> = carried_doubles
             .iter()
             .filter_map(|(id, slot, double)| {
                 let shadow = ctx.shadow_slot_map.get(id).copied();
-                Some((slot.clone(), double.clone()?, shadow))
+                Some((*id, slot.clone(), double.clone()?, shadow))
             })
             .collect();
         if let Some(double) = &double_slot {
-            private.push((guard.counter_i32_slot.clone(), double.clone(), None));
+            private.push((
+                counter_id,
+                guard.counter_i32_slot.clone(),
+                double.clone(),
+                None,
+            ));
         }
         super::note_private_clone(ctx, preheader, clone_start, move |ctx| {
-            for (slot, double, shadow) in private {
+            for (id, slot, double, shadow) in private {
                 let value = ctx.block().load(I32, &slot);
                 let value = ctx.block().sitofp(I32, &value, DOUBLE);
-                ctx.block().store(DOUBLE, &value, &double);
+                crate::expr::int_or_miss::store_number(ctx, id, &value, &double);
                 if let Some(shadow) = shadow {
                     crate::expr::emit_shadow_slot_clear(ctx, shadow);
                 }
@@ -267,7 +292,7 @@ pub(super) fn lower_proven(
             if lowered.is_ok() && !ctx.block().is_terminated() {
                 let value = ctx.block().load(I32, &slot);
                 let value = ctx.block().sitofp(I32, &value, DOUBLE);
-                ctx.block().store(DOUBLE, &value, &double_slot);
+                crate::expr::int_or_miss::store_number(ctx, id, &value, &double_slot);
                 if let Some(shadow) = ctx.shadow_slot_map.get(&id).copied() {
                     crate::expr::emit_shadow_slot_clear(ctx, shadow);
                 }
@@ -283,7 +308,7 @@ pub(super) fn lower_proven(
         if lowered.is_ok() && !ctx.block().is_terminated() {
             let counter = ctx.block().load(I32, &guard.counter_i32_slot);
             let counter_double = ctx.block().sitofp(I32, &counter, DOUBLE);
-            ctx.block().store(DOUBLE, &counter_double, &double_slot);
+            crate::expr::int_or_miss::store_number(ctx, counter_id, &counter_double, &double_slot);
         }
         ctx.locals.insert(counter_id, double_slot);
     }

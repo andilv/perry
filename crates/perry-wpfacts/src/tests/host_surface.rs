@@ -133,9 +133,11 @@ fn without_a_manifest_no_site_is_host() {
     let mut cfg = FactsConfig::default();
     cfg.max_work.get_or_insert(50_000_000);
     let pf = compute(&[("t.ts".to_string(), &hir)], &cfg);
-    assert!(sites(&pf, MEMBERS)
-        .iter()
-        .all(|s| !s.2.starts_with("host:")));
+    assert!(
+        sites(&pf, MEMBERS)
+            .iter()
+            .all(|s| !s.2.starts_with("host:"))
+    );
 }
 
 /// F1: a program method on `HTMLElement.prototype` (through the interface
@@ -163,7 +165,11 @@ console.log(logged);
         );
         let pf = host_facts(&src);
         let s = sites(&pf, &["appendChild"]);
-        assert!(s.iter().filter(|s| s.1).all(|s| !s.2.starts_with("host:")), "{set}: {s:#?}\n{}", pf.dump_text());
+        assert!(
+            s.iter().filter(|s| s.1).all(|s| !s.2.starts_with("host:")),
+            "{set}: {s:#?}\n{}",
+            pf.dump_text()
+        );
     }
 }
 
@@ -565,6 +571,45 @@ fn computed_store_keeps_the_declared_fresh_array_operand() {
         assert_eq!(reached, expected);
     }
 }
+
+/// A provider's manifest spells a realm prototype `perry-realm:X`: a new view
+/// over the `.buffer` of a view it declares owns no bytes either.
+#[test]
+fn a_view_over_a_provider_declared_views_buffer_is_no_owner() {
+    let source = r#"
+        const target: any = {};
+        console.error(target, 1, 2, 'list');
+        const all = new Uint8Array(target.list.buffer);
+        console.log(all[0]);
+    "#;
+    for proto in ["Uint8Array", "BigInt64Array", "Buffer", "DataView"] {
+        let effects = r#"[{"stores":{"src":{"fresh":{"proto":"perry-realm:PROTO.prototype"}},"dst":{"root":{"arg":0},"steps":[{"field_arg":3}]}}},{"returns":{"prim":["undefined"]}}]"#
+            .replace("PROTO", proto);
+        let manifest = T_DOM.replace(
+            r#"[{"util_format":{"rest":0}},{"returns":{"prim":["undefined"]}}]"#,
+            &effects,
+        );
+        let host = crate::host::load(&[("t-dom.json", &manifest)], "macos").unwrap();
+        let facts = facts_with(
+            source,
+            FactsConfig {
+                host: Some(host),
+                diagnostics: true,
+                ..Default::default()
+            },
+        );
+        let head = format!("offset={} ", source.find("all[0]").unwrap() + 1);
+        let line = facts
+            .rep_probe
+            .iter()
+            .find(|l| l.starts_with("# ta_element ") && l.contains(&head));
+        let line = line.unwrap_or_else(|| panic!("{proto}: no site"));
+        assert!(
+            line.ends_with("refused=receiver:not-owner"),
+            "{proto}: {line}"
+        );
+    }
+}
 mod clone_value;
 mod legacy_props;
 
@@ -620,7 +665,7 @@ fn declared_array_literals_keep_their_own_positional_elements() {
         target.left[1]();
         target.right[0]();
     "#;
-    let effects = perry_runtime_manifest::realm_source::effects::parse_text(
+    let effects = perry_realm_gen::realm_source::effects::parse_text(
         r#"{
         stores(array(arg(1), arg(2)) -> field(arg(0), left));
         stores(array(arg(3), arg(1)) -> field(arg(0), right));
@@ -667,7 +712,7 @@ fn declared_listener_insertion_calls_the_method_on_the_bound_value() {
         ("push", [true, false, true]),
         ("unshift", [false, true, true]),
     ] {
-        let effects = perry_runtime_manifest::realm_source::effects::parse_text(&format!(
+        let effects = perry_realm_gen::realm_source::effects::parse_text(&format!(
             "{{ get_once(field(arg(0), saved)); {method}(local(0), arg(1)); returns(prim(undefined)) }}"
         )).unwrap();
         let manifest = T_DOM.replace(
@@ -696,7 +741,7 @@ fn declared_listener_insertion_calls_the_method_on_the_bound_value() {
 
 #[test]
 fn declared_arm_installs_the_setter_only_for_a_matching_bound_value() {
-    let effects = perry_runtime_manifest::realm_source::effects::parse_text(
+    let effects = perry_realm_gen::realm_source::effects::parse_text(
         r#"{
         get_once(field(arg(0), value));
         when(local(0), undefined, { stores(arg(1) -> field(arg(0), slot)); });
@@ -745,7 +790,7 @@ fn declared_numeric_step_observes_the_bound_value_coercion() {
         };
         console.error(target);
     "#;
-    let effects = perry_runtime_manifest::realm_source::effects::parse_text(
+    let effects = perry_realm_gen::realm_source::effects::parse_text(
         r#"{
         get_once(field(arg(0), count)); increment(local(0));
         stores(local(1) -> field(arg(0), after)); returns(prim(undefined))
@@ -782,7 +827,7 @@ fn declared_choice_reads_the_selected_live_destination() {
         };
         console.error({ kind: undefined }, destinations);
     "#;
-    let effects = perry_runtime_manifest::realm_source::effects::parse_text(
+    let effects = perry_realm_gen::realm_source::effects::parse_text(
         r#"{
         get_once(field(arg(0), kind));
         choose({
@@ -860,7 +905,7 @@ fn declared_reference_test_joins_both_outcomes_for_one_closure_site() {
 }
 
 fn check_declared_reference_test(source: &str, same_site: bool) {
-    let effects = perry_runtime_manifest::realm_source::effects::parse_text(
+    let effects = perry_realm_gen::realm_source::effects::parse_text(
         r#"{
         get_once(field(arg(0), different));
         bind(arg(1));
@@ -924,7 +969,7 @@ fn check_declared_reference_test(source: &str, same_site: bool) {
 
 #[test]
 fn declared_relational_guard_selects_the_length_getter() {
-    let effects = perry_runtime_manifest::realm_source::effects::parse_text(
+    let effects = perry_realm_gen::realm_source::effects::parse_text(
         r#"{
         bind(integer(0));
         greater_than(arg(0), local(0));

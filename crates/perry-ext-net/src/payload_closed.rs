@@ -1,11 +1,11 @@
 //! Pending terminal callback context is owned by the ordinary JS owner.
 //!
 //! Explicit release destroys Rust state immediately. Its later Closed still
-//! needs the error and server edge from that call even when the owner has
+//! needs the error and provider from that call even when the owner has
 //! reopened. These are ordinary callback records, matched by the driver's
 //! existing generational capability; they never route or pin a native cell.
 
-use super::payload_transport as p;
+use super::{payload_provider as provider, payload_transport as p};
 use perry_ffi::{ArrayHeader, JsValue, TransientRootScope};
 
 unsafe extern "C" {
@@ -42,11 +42,23 @@ pub(crate) fn append(state: f64, record: f64) {
     p::record_set(state.get(), "closeCallbacks", p::boxed_addr(updated as i64));
 }
 
+pub(crate) fn empty_record() -> f64 {
+    // SAFETY: The caller immediately roots this fresh internal record.
+    p::boxed_addr(unsafe { js_object_alloc_null_proto(0, 4) } as i64)
+}
+
 pub(crate) fn record(parts: [u32; 4]) -> f64 {
+    static CLOSE: p::RecordShape = p::RecordShape::new(&[
+        &["handle", "hadHandle", "error"],
+        &[
+            provider::TCP,
+            provider::CONNECT,
+            provider::SHUTDOWN,
+            provider::WRITE,
+        ],
+    ]);
     let scope = TransientRootScope::enter();
-    let record = scope.root_nanbox(p::boxed_addr(
-        unsafe { js_object_alloc_null_proto(0, 4) } as i64
-    ));
+    let record = scope.root_nanbox(CLOSE.birth());
     let mut capability = scope.root_addr(unsafe { perry_ffi::js_array_alloc(4) } as i64);
     for part in parts {
         capability = scope.root_addr(unsafe {
@@ -58,6 +70,30 @@ pub(crate) fn record(parts: [u32; 4]) -> f64 {
     }
     p::record_set(record.get(), "handle", p::boxed_addr(capability.get()));
     record.get()
+}
+
+const BEFORE_CLOSE: &str = "callbacksBeforeClose";
+const AFTER_CLOSE: &str = "callbacksAfterClose";
+
+/// Leave the `job` of a [`cancel_job`](super::payload_callbacks::cancel_job)
+/// for the moment this record's 'close' is emitted.
+pub(crate) fn owe_callbacks(record: f64, job: i64, after: bool) {
+    let key = if after { AFTER_CLOSE } else { BEFORE_CLOSE };
+    p::own_set(record, key, p::boxed_addr(job));
+}
+
+/// The owed job, and whether it runs after 'close'.
+pub(crate) fn take_callbacks(record: f64) -> Option<(f64, bool)> {
+    let scope = TransientRootScope::enter();
+    let record = scope.root_nanbox(record);
+    for (key, after) in [(BEFORE_CLOSE, false), (AFTER_CLOSE, true)] {
+        let job = scope.root_nanbox(p::record_get(record.get(), key));
+        if JsValue::from_bits(job.get().to_bits()).is_pointer() {
+            p::own_set(record.get(), key, p::undefined());
+            return Some((job.get(), after));
+        }
+    }
+    None
 }
 
 pub(crate) fn peek(state: f64, capability: [u32; 4]) -> f64 {

@@ -2,6 +2,7 @@
 use super::super::native_module::native_module_namespace_default_prototype as namespace_default_prototype;
 use super::*;
 use crate::codegen_abi::LayoutWord;
+use crate::object::class_handles::PrototypeRead;
 
 /// Look up the canonical NaN-boxed value of a built-in constructor /
 /// namespace stored on `globalThis` (the singleton populated by
@@ -108,7 +109,6 @@ fn builtin_value_in(global: f64, name: &str) -> f64 {
 pub extern "C" fn js_object_create(proto_value: f64) -> f64 {
     #[cfg(perry_contract_checks)]
     crate::contracts::object_create(proto_value);
-    let proto_value = unsafe { normalize_descriptor_operand(proto_value) };
     // #2816 prototype validation: only an object or `null` is permitted. A
     // Symbol is pointer-tagged but not an object, so reject it explicitly.
     let proto_jv = crate::value::JSValue::from_bits(proto_value.to_bits());
@@ -187,7 +187,7 @@ pub extern "C" fn js_object_create(proto_value: f64) -> f64 {
 ///   constructor intercept (v0.5.746). So returning the class ref here
 ///   makes that chain produce `value.constructor` as Node would.
 /// - Other receivers — null.
-/// Refs #420 / #618 followup.
+///   Refs #420 / #618 followup.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_object_get_prototype_of(obj_value: f64) -> f64 {
     #[cfg(feature = "native-host-objects")]
@@ -200,12 +200,11 @@ pub extern "C" fn js_object_get_prototype_of(obj_value: f64) -> f64 {
     }
 
     #[cfg(feature = "native-host-objects")]
-    if crate::JSValue::from_bits(obj_value.to_bits()).is_any_string() {
-        if let Some(value) =
+    if crate::JSValue::from_bits(obj_value.to_bits()).is_any_string()
+        && let Some(value) =
             crate::object::global_this::host_string_intrinsics::primitive_prototype(obj_value)
-        {
-            return value;
-        }
+    {
+        return value;
     }
     // A native realm's Error, Date and Promise cells answer their creation-realm
     // prototype. The other native families add their arms with their PRs.
@@ -254,15 +253,13 @@ pub extern "C" fn js_object_get_prototype_of(obj_value: f64) -> f64 {
     if value.is_pointer() {
         let addr = value.as_pointer::<u8>() as usize;
         unsafe {
-            if let Some(header) = crate::value::addr_class::try_read_gc_header(addr) {
-                if crate::gc_type_is_object!(header.obj_type)
-                    && header.gc_flags & crate::gc::GC_FLAG_FORWARDED == 0
-                    && header._reserved & crate::gc::OBJ_FLAG_TYPED_ARRAY_PROTO == 0
-                {
-                    if let Some(proto) = default_link_prototype(addr as *const ObjectHeader) {
-                        return proto;
-                    }
-                }
+            if let Some(header) = crate::value::addr_class::try_read_gc_header(addr)
+                && crate::gc_type_is_object!(header.obj_type)
+                && header.gc_flags & crate::gc::GC_FLAG_FORWARDED == 0
+                && header._reserved & crate::gc::OBJ_FLAG_TYPED_ARRAY_PROTO == 0
+                && let Some(proto) = default_link_prototype(addr as *const ObjectHeader)
+            {
+                return proto;
             }
         }
     }
@@ -287,12 +284,47 @@ fn net_socket_prototype_value() -> f64 {
     native_export_prototype_value("net", "Socket")
 }
 
+/// The prototype of a node:http client handle: a recorded replacement, else
+/// that of its class. `None` for any other handle.
+fn http_client_handle_prototype(handle: u64) -> Option<f64> {
+    let probe = crate::object::class_registry::http_client_handle_kind_probe()?;
+    let (module, export) = match unsafe { probe(handle as i64) } {
+        1 => ("http", "Agent"),
+        2 => ("https", "Agent"),
+        3 => ("http", "ClientRequest"),
+        4 => ("http", "IncomingMessage"),
+        _ => return None,
+    };
+    if let Some(bits) = crate::object::prototype_chain::object_static_prototype(handle as usize) {
+        return Some(f64::from_bits(bits));
+    }
+    let proto = native_export_prototype_value(module, export);
+    crate::value::JSValue::from_bits(proto.to_bits())
+        .is_pointer()
+        .then_some(proto)
+}
+
 /// `<module>.<export>.prototype`, read the same way as
 /// [`net_socket_prototype_value`] so it is the object user code sees.
 pub(crate) fn native_export_prototype_value(module: &str, export: &str) -> f64 {
-    let ctor = crate::object::bound_native_callable_export_value(module, export);
+    constructor_prototype_value(crate::object::bound_native_callable_export_value(
+        module, export,
+    ))
+}
+
+/// The `prototype` of the native constructor `ctor`, created on its first read.
+pub fn constructor_prototype_value(ctor: f64) -> f64 {
     if !crate::value::JSValue::from_bits(ctor.to_bits()).is_pointer() {
         return f64::from_bits(crate::value::TAG_UNDEFINED);
+    }
+    let addr = crate::value::js_nanbox_get_pointer(ctor) as usize;
+    if crate::closure::is_closure_ptr(addr) {
+        // SAFETY: just proven a live closure cell.
+        if let Some(Some(proto)) =
+            unsafe { crate::closure::shape::closure_own_prototype_by_shape(addr as *const _) }
+        {
+            return proto;
+        }
     }
     let scope = crate::gc::RuntimeHandleScope::new();
     let ctor = scope.root_nanbox_f64(ctor);
@@ -426,6 +458,75 @@ fn promise_intrinsic_prototype() -> Option<f64> {
         .then_some(proto)
 }
 
+/// The prototype of a registry handle, `null` for one without a class.
+pub(crate) fn handle_prototype(raw_addr: u64, read: PrototypeRead) -> f64 {
+    if let Some(proto) = provider_handle_prototype(raw_addr) {
+        return proto;
+    }
+    // A method call finds what a replaced prototype has after the native methods.
+    if read == PrototypeRead::Observed
+        && let Some(bits) =
+            crate::object::prototype_chain::object_static_prototype(raw_addr as usize)
+    {
+        return f64::from_bits(bits);
+    }
+    if let Some(dispatch) = super::super::class_registry::handle_prototype_dispatch() {
+        let proto = unsafe { dispatch(raw_addr as i64, read == PrototypeRead::MethodCall) };
+        if proto.to_bits() != crate::value::TAG_UNDEFINED {
+            return proto;
+        }
+    }
+    f64::from_bits(crate::value::TAG_NULL)
+}
+
+/// The prototype of a fetch, net or http handle.
+fn provider_handle_prototype(raw_addr: u64) -> Option<f64> {
+    // WHATWG fetch values are registry handles rather than heap
+    // ObjectHeaders, but they still have the intrinsic prototype for
+    // their interface.  Axios walks this chain to distinguish a
+    // Headers iterable from a plain record; returning null here made
+    // it copy zero response headers even though `headers.entries()`
+    // itself worked.
+    if let Some(probe) = super::super::fetch_handle_kind_probe() {
+        let builtin = match unsafe { probe(raw_addr as usize) } {
+            1 => Some("Response"),
+            2 => Some("Request"),
+            4 => Some("Blob"),
+            5 => Some("File"),
+            6 => Some("FormData"),
+            _ => None,
+        };
+        if let Some(name) = builtin {
+            let proto = crate::object::builtin_prototype_value(name);
+            if proto.to_bits() != crate::value::TAG_UNDEFINED {
+                return Some(proto);
+            }
+        }
+    }
+    // A live `net.Socket` is a registry handle too. `instanceof
+    // net.Socket` already recognises it through the provider's probe
+    // (bundled or external net), but this path answered `null`, so
+    // `Object.getPrototypeOf(socket).constructor` threw. undici's
+    // `util.destroy(socket, err)` does exactly that on every socket
+    // error path, which masked the real error with
+    // "Cannot read properties of null (reading 'constructor')".
+    let is_net_socket = super::super::class_registry::net_socket_handle_probe()
+        .map(|probe| unsafe { probe(raw_addr as i64) })
+        .unwrap_or(false);
+    if is_net_socket {
+        let proto = net_socket_prototype_value();
+        if crate::value::JSValue::from_bits(proto.to_bits()).is_pointer() {
+            return Some(proto);
+        }
+    }
+    // Registry-backed HTTP messages inherit their Node prototype unless
+    // user code recorded a replacement (including null).
+    if let Some(proto) = crate::object::http_handle_prototype::of_handle(raw_addr as usize) {
+        return Some(proto);
+    }
+    http_client_handle_prototype(raw_addr)
+}
+
 pub(crate) fn get_prototype_of_resolved(obj_value: f64) -> f64 {
     const TAG_NULL: u64 = 0x7FFC_0000_0000_0002;
     // #2820: `Object.getPrototypeOf(null | undefined)` throws TypeError
@@ -446,10 +547,10 @@ pub(crate) fn get_prototype_of_resolved(obj_value: f64) -> f64 {
                 // Arrays, closures, handles, class and exotic identities
                 // decline without consulting their registries on this arm.
                 let id = unsafe { (*addr).shape_word() };
-                if crate::codegen_abi::is_ordinary_record_word(id) {
-                    if let Some(proto) = unsafe { shape_link_prototype(addr, false) } {
-                        return proto;
-                    }
+                if crate::codegen_abi::is_ordinary_record_word(id)
+                    && let Some(proto) = unsafe { shape_link_prototype(addr, false) }
+                {
+                    return proto;
                 }
             }
         }
@@ -509,59 +610,7 @@ pub(crate) fn get_prototype_of_resolved(obj_value: f64) -> f64 {
     let top16 = bits >> 48;
     if top16 == (crate::value::HANDLE_TAG >> 48) {
         let raw_addr = bits & 0x0000_FFFF_FFFF_FFFF;
-        {
-            // WHATWG fetch values are registry handles rather than heap
-            // ObjectHeaders, but they still have the intrinsic prototype for
-            // their interface.  Axios walks this chain to distinguish a
-            // Headers iterable from a plain record; returning null here made
-            // it copy zero response headers even though `headers.entries()`
-            // itself worked.
-            if let Some(probe) = super::super::fetch_handle_kind_probe() {
-                let builtin = match unsafe { probe(raw_addr as usize) } {
-                    1 => Some("Response"),
-                    2 => Some("Request"),
-                    4 => Some("Blob"),
-                    5 => Some("File"),
-                    6 => Some("FormData"),
-                    _ => None,
-                };
-                if let Some(name) = builtin {
-                    let proto = crate::object::builtin_prototype_value(name);
-                    if proto.to_bits() != crate::value::TAG_UNDEFINED {
-                        return proto;
-                    }
-                }
-            }
-            // A live `net.Socket` is a registry handle too. `instanceof
-            // net.Socket` already recognises it through the provider's probe
-            // (bundled or external net), but this path answered `null`, so
-            // `Object.getPrototypeOf(socket).constructor` threw. undici's
-            // `util.destroy(socket, err)` does exactly that on every socket
-            // error path, which masked the real error with
-            // "Cannot read properties of null (reading 'constructor')".
-            let is_net_socket = super::super::class_registry::net_socket_handle_probe()
-                .map(|probe| unsafe { probe(raw_addr as i64) })
-                .unwrap_or(false);
-            if is_net_socket {
-                let proto = net_socket_prototype_value();
-                if crate::value::JSValue::from_bits(proto.to_bits()).is_pointer() {
-                    return proto;
-                }
-            }
-            // Registry-backed HTTP messages inherit their Node prototype unless
-            // user code recorded a replacement (including null).
-            if let Some(proto) = crate::object::http_handle_prototype::of_handle(raw_addr as usize)
-            {
-                return proto;
-            }
-            if let Some(dispatch) = super::super::class_registry::handle_prototype_dispatch() {
-                let proto = unsafe { dispatch(raw_addr as i64) };
-                if proto.to_bits() != crate::value::TAG_UNDEFINED {
-                    return proto;
-                }
-            }
-            return f64::from_bits(TAG_NULL);
-        }
+        return handle_prototype(raw_addr, PrototypeRead::Observed);
     }
     let collection_prototype = |addr: usize| -> Option<f64> {
         if crate::map::is_registered_map(addr) {
@@ -593,12 +642,12 @@ pub(crate) fn get_prototype_of_resolved(obj_value: f64) -> f64 {
             return Some(f64::from_bits(proto));
         }
         let object = addr as *const ObjectHeader;
-        if let Some(header) = unsafe { crate::value::addr_class::try_read_gc_header(addr) } {
-            if crate::gc_type_is_object!(header.obj_type) {
-                let cid = unsafe { (*object).class_id };
-                if super::super::is_class_id_registered(cid) {
-                    return Some(super::class_decl_prototype_value(cid));
-                }
+        if let Some(header) = unsafe { crate::value::addr_class::try_read_gc_header(addr) }
+            && crate::gc_type_is_object!(header.obj_type)
+        {
+            let cid = unsafe { (*object).class_id };
+            if super::super::is_class_id_registered(cid) {
+                return Some(super::class_decl_prototype_value(cid));
             }
         }
         {
@@ -800,17 +849,20 @@ pub(crate) fn get_prototype_of_resolved(obj_value: f64) -> f64 {
                 // A promise cell inherits from the realm's `%Promise.prototype%`
                 // (a relinked one returned above), never from whatever the
                 // `constructor` probe below finds under `globalThis.Promise`.
-                if (*gc).obj_type == crate::gc::GC_TYPE_PROMISE {
-                    if let Some(proto) = promise_intrinsic_prototype() {
-                        return proto;
-                    }
+                if (*gc).obj_type == crate::gc::GC_TYPE_PROMISE
+                    && let Some(proto) = promise_intrinsic_prototype()
+                {
+                    return proto;
                 }
-                if crate::gc_type_is_array!((*gc).obj_type) {
-                    if let Some(proto) =
+                // Neither does a Date: its own `constructor` is not its prototype.
+                if (*gc).obj_type == crate::gc::GC_TYPE_DATE_CELL {
+                    return crate::date_hook_slots::date_cell_prototype(obj_value);
+                }
+                if crate::gc_type_is_array!((*gc).obj_type)
+                    && let Some(proto) =
                         super::super::array_get_prototype_of_addr(raw_addr as usize)
-                    {
-                        return proto;
-                    }
+                {
+                    return proto;
                 }
                 // #489 / #2145: a function/constructor receiver has no
                 // walkable [[Prototype]] in Perry's model UNLESS its
@@ -844,17 +896,7 @@ pub(crate) fn get_prototype_of_resolved(obj_value: f64) -> f64 {
                 // of its template. Its [[Prototype]] is the evaluated parent;
                 // `.prototype` is a separate object with a separate chain.
                 if super::super::class_registry::is_class_object_ptr(obj as *const u8) {
-                    if let Some(parent) =
-                        super::super::class_registry::class_object_pinned_parent(obj)
-                    {
-                        if !matches!(
-                            parent.to_bits(),
-                            crate::value::TAG_NULL | crate::value::TAG_UNDEFINED
-                        ) {
-                            return parent;
-                        }
-                    }
-                    return function_prototype_or_null();
+                    return super::super::class_registry::class_object_birth_prototype(obj);
                 }
                 // Arguments' private header identity describes their tail,
                 // never a constructor prototype. Explicit links were handled
@@ -887,14 +929,12 @@ pub(crate) fn get_prototype_of_resolved(obj_value: f64) -> f64 {
                 if crate::gc_type_is_object!((*gc).obj_type)
                     && instance_class_id != 0
                     && super::super::shapes::receiver_has_class_identity(obj)
-                {
-                    if let Some(proto) =
+                    && let Some(proto) =
                         super::super::class_registry::class_decl_prototype_value_for_instance_class(
                             (*obj).class_id,
                         )
-                    {
-                        return proto;
-                    }
+                {
+                    return proto;
                 }
                 // #10478: `Object.create(proto)` (and a plain-function `new
                 // F()`) records the exact `[[Prototype]]` object under the
@@ -926,11 +966,23 @@ pub(crate) fn get_prototype_of_resolved(obj_value: f64) -> f64 {
                 // by name and then the constructor's `prototype`, on every
                 // `instanceof` hop.
                 if crate::gc_type_is_object!((*gc).obj_type)
-                    && ((*obj).class_id == 0 || super::super::shapes::object_is_plain_record(obj))
+                    && ((*obj).class_id == 0
+                        || super::super::shapes::object_is_plain_record(obj)
+                        || super::super::shapes::store_kind::receiver_has_plain_elements(obj))
+                    && let Some(proto) = default_link_prototype(obj)
                 {
-                    if let Some(proto) = default_link_prototype(obj) {
-                        return proto;
-                    }
+                    return proto;
+                }
+                // A module's namespace object (`require("path")` etc.) is an
+                // ordinary object whose [[Prototype]] is %Object.prototype% (or
+                // null, for the constant tables): NOT itself, so turbopack's
+                // `interopEsm` proto-chain walk ends. A link the program set was
+                // returned above. The `constructor` guess below asks every
+                // export table of the module for a name none of them has.
+                if super::super::native_module::is_module_namespace(obj) {
+                    return super::super::native_module::native_module_namespace_initial_prototype(
+                        obj,
+                    );
                 }
                 // Both reads can collect: everything below reads the receiver
                 // at its reloaded address.
@@ -964,15 +1016,14 @@ pub(crate) fn get_prototype_of_resolved(obj_value: f64) -> f64 {
                     {
                         return proto;
                     }
-                    if super::super::shapes::receiver_has_class_identity(obj) {
-                        if let Some(proto) =
+                    if super::super::shapes::receiver_has_class_identity(obj)
+                        && let Some(proto) =
                             super::super::class_registry::class_decl_prototype_value_for_instance_class(
                                 (*obj).class_id,
                             )
                         {
                             return proto;
                         }
-                    }
                     // #3986: `Object.create(proto)` and `new F()` (a plain
                     // function ctor, whose instances carry a synthetic
                     // function-prototype class id) record the actual
@@ -995,17 +1046,8 @@ pub(crate) fn get_prototype_of_resolved(obj_value: f64) -> f64 {
                         );
                     }
                 }
-                // A native-module namespace object (`require("path")` etc.,
-                // class_id NATIVE_MODULE_CLASS_ID, the `__module__`-tagged
-                // object) is an ordinary object whose [[Prototype]] is
-                // %Object.prototype% — NOT itself. The `return obj_value` self-
-                // prototype fallback below makes turbopack's `interopEsm`
-                // proto-chain walk (`for(cur=raw; !LEAF.includes(cur);
-                // cur=getProto(cur))`) never terminate — getProto keeps
-                // returning the same object, so it creates export getters
-                // forever (the Next.js standalone startup runaway: unbounded
-                // memory growth, no `✓ Ready`). Return Object.prototype so the
-                // walk reaches a LEAF_PROTOTYPE and stops.
+                // Its instances (`new assert.Assert()`) share the class id; one
+                // whose `constructor` named no prototype still ends its chain.
                 if (*obj).class_id == super::super::native_module::NATIVE_MODULE_CLASS_ID {
                     return super::super::native_module::native_module_namespace_initial_prototype(
                         obj,
@@ -1072,15 +1114,15 @@ pub(crate) fn get_prototype_of_resolved(obj_value: f64) -> f64 {
                     return proto;
                 }
             }
-            if (*gc).obj_type == crate::gc::GC_TYPE_PROMISE {
-                if let Some(proto) = promise_intrinsic_prototype() {
-                    return proto;
-                }
+            if (*gc).obj_type == crate::gc::GC_TYPE_PROMISE
+                && let Some(proto) = promise_intrinsic_prototype()
+            {
+                return proto;
             }
-            if crate::gc_type_is_array!((*gc).obj_type) {
-                if let Some(proto) = super::super::array_get_prototype_of_addr(bits as usize) {
-                    return proto;
-                }
+            if crate::gc_type_is_array!((*gc).obj_type)
+                && let Some(proto) = super::super::array_get_prototype_of_addr(bits as usize)
+            {
+                return proto;
             }
             // #489 / #2145: function/constructor receiver — see the
             // 0x7FFD branch above. Return the recorded static
@@ -1125,14 +1167,13 @@ pub(crate) fn get_prototype_of_resolved(obj_value: f64) -> f64 {
                 {
                     return proto;
                 }
-                if super::super::shapes::receiver_has_class_identity(obj) {
-                    if let Some(proto) =
+                if super::super::shapes::receiver_has_class_identity(obj)
+                    && let Some(proto) =
                         super::super::class_registry::class_decl_prototype_value_for_instance_class(
                             (*obj).class_id,
                         )
-                    {
-                        return proto;
-                    }
+                {
+                    return proto;
                 }
                 // #3986: `Object.create(proto)` and `new F()` (a plain
                 // function ctor, whose instances carry a synthetic

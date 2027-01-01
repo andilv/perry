@@ -80,7 +80,7 @@
 //!   a boolean.
 
 use std::collections::{HashMap, HashSet};
-use swc_common::{Globals, Mark, SyntaxContext, GLOBALS};
+use swc_common::{GLOBALS, Globals, Mark, SyntaxContext};
 use swc_ecma_ast as ast;
 use swc_ecma_visit::{Visit, VisitMutWith, VisitWith};
 
@@ -108,11 +108,11 @@ pub(crate) fn pre_scan_function_ctor_reach(ast_module: &ast::Module, path: &str)
     // (get-intrinsic's `(async function () {}).constructor`), so its value
     // uses count too.
     for source in crate::dynamic_code::constant_source_bodies(ast_module) {
-        if let Ok(parsed) = perry_parser::parse_typescript(&source, "<static source>.cjs") {
-            if module_reaches_function_ctor_value(&parsed) {
-                crate::eval_classifier::note_dynamic_function_reachable();
-                return;
-            }
+        if let Ok(parsed) = perry_parser::parse_typescript(&source, "<static source>.cjs")
+            && module_reaches_function_ctor_value(&parsed)
+        {
+            crate::eval_classifier::note_dynamic_function_reachable();
+            return;
         }
     }
 }
@@ -714,32 +714,32 @@ impl Visit for Scan {
             }
             _ => {}
         }
-        if let ast::MemberProp::Computed(c) = &m.prop {
-            if !matches!(peel(&c.expr), ast::Expr::Lit(_)) {
-                // An unknown property of a function may be `constructor`.
-                // The interpreter must be installed even when its spelling
-                // is computed; the class run-once boundary also consumes this
-                // existing deferred-code fact.
-                let receiver = if is_ident(&m.obj, "globalThis")
-                    || is_ident(&m.obj, "global")
-                    || is_function_like(&m.obj)
-                {
-                    None
-                } else if let ast::Expr::Ident(id) = peel(&m.obj) {
-                    Some(id.to_id())
-                } else {
-                    // Not a receiver this rule looks at.
-                    m.visit_children_with(self);
+        if let ast::MemberProp::Computed(c) = &m.prop
+            && !matches!(peel(&c.expr), ast::Expr::Lit(_))
+        {
+            // An unknown property of a function may be `constructor`.
+            // The interpreter must be installed even when its spelling
+            // is computed; the class run-once boundary also consumes this
+            // existing deferred-code fact.
+            let receiver = if is_ident(&m.obj, "globalThis")
+                || is_ident(&m.obj, "global")
+                || is_function_like(&m.obj)
+            {
+                None
+            } else if let ast::Expr::Ident(id) = peel(&m.obj) {
+                Some(id.to_id())
+            } else {
+                // Not a receiver this rule looks at.
+                m.visit_children_with(self);
+                return;
+            };
+            match (self.symbol_key(&c.expr), receiver) {
+                (SymbolKey::Symbol, _) => {}
+                (SymbolKey::Binding(key), receiver) => self.keyed_reads.push((receiver, key)),
+                (SymbolKey::Unknown, Some(id)) => self.constructor_receivers.push(id),
+                (SymbolKey::Unknown, None) => {
+                    self.found = true;
                     return;
-                };
-                match (self.symbol_key(&c.expr), receiver) {
-                    (SymbolKey::Symbol, _) => {}
-                    (SymbolKey::Binding(key), receiver) => self.keyed_reads.push((receiver, key)),
-                    (SymbolKey::Unknown, Some(id)) => self.constructor_receivers.push(id),
-                    (SymbolKey::Unknown, None) => {
-                        self.found = true;
-                        return;
-                    }
                 }
             }
         }
@@ -792,11 +792,11 @@ impl Visit for Scan {
     }
 
     fn visit_prop(&mut self, p: &ast::Prop) {
-        if let ast::Prop::Shorthand(id) = p {
-            if matches!(id.sym.as_ref(), "Function" | "eval") {
-                self.found = true;
-                return;
-            }
+        if let ast::Prop::Shorthand(id) = p
+            && matches!(id.sym.as_ref(), "Function" | "eval")
+        {
+            self.found = true;
+            return;
         }
         p.visit_children_with(self);
     }
@@ -857,10 +857,10 @@ impl Visit for Scan {
 
     fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
         self.function_names.insert(c.ident.to_id());
-        if self.resolved {
-            if let Some(methods) = sealed_methods(&c.class) {
-                self.sealed.insert(c.ident.to_id(), methods);
-            }
+        if self.resolved
+            && let Some(methods) = sealed_methods(&c.class)
+        {
+            self.sealed.insert(c.ident.to_id(), methods);
         }
         c.visit_children_with(self);
     }
@@ -903,10 +903,10 @@ impl Visit for Scan {
                 self.function_aliases
                     .push((binding.id.to_id(), source.to_id()));
             }
-            if let (true, ast::Expr::New(n)) = (self.resolved, peel(init)) {
-                if let ast::Expr::Ident(c) = peel(&n.callee) {
-                    self.instances.insert(binding.id.to_id(), c.to_id());
-                }
+            if let (true, ast::Expr::New(n)) = (self.resolved, peel(init))
+                && let ast::Expr::Ident(c) = peel(&n.callee)
+            {
+                self.instances.insert(binding.id.to_id(), c.to_id());
             }
         }
         d.visit_children_with(self);
@@ -1122,16 +1122,15 @@ impl Visit for ThisUses<'_> {
         m.visit_children_with(self);
     }
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
-        if let ast::Callee::Expr(callee) = &c.callee {
-            if let ast::Expr::Member(m) = peel(callee) {
-                if let Some(k) = self.this_key(m) {
-                    if !self.methods.contains(k) {
-                        self.ok = false;
-                    }
-                    c.args.visit_with(self);
-                    return;
-                }
+        if let ast::Callee::Expr(callee) = &c.callee
+            && let ast::Expr::Member(m) = peel(callee)
+            && let Some(k) = self.this_key(m)
+        {
+            if !self.methods.contains(k) {
+                self.ok = false;
             }
+            c.args.visit_with(self);
+            return;
         }
         c.visit_children_with(self);
     }
@@ -1360,7 +1359,9 @@ mod tests {
     #[test]
     fn import_receivers_are_deferred_and_shadows_are_not() {
         assert_eq!(
-            reach("import { SymbolFlags, X } from './types'; SymbolFlags.Function; X.Function; SymbolFlags.Function;"),
+            reach(
+                "import { SymbolFlags, X } from './types'; SymbolFlags.Function; X.Function; SymbolFlags.Function;"
+            ),
             super::Reach::Deferred(crate::eval_classifier::DeferredImports {
                 enum_receivers: vec!["SymbolFlags".into(), "X".into()],
                 symbol_keys: Vec::new(),
@@ -1515,7 +1516,9 @@ mod tests {
     #[test]
     fn imported_keys_are_deferred() {
         assert_eq!(
-            reach("import { kRetry } from './symbols'; class R { static [kRetry]() {} } export const r = (R as any)[kRetry]; (globalThis as any)[kRetry];"),
+            reach(
+                "import { kRetry } from './symbols'; class R { static [kRetry]() {} } export const r = (R as any)[kRetry]; (globalThis as any)[kRetry];"
+            ),
             super::Reach::Deferred(crate::eval_classifier::DeferredImports {
                 enum_receivers: Vec::new(),
                 symbol_keys: vec!["kRetry".into()],

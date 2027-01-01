@@ -19,15 +19,12 @@ use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::{alloc_control_id, register_widget, WidgetKind};
+use super::{WidgetKind, alloc_control_id, register_widget};
 
 pub(crate) use perry_ffi::copy_string_from_raw as str_from_header;
 
-// STM_SETIMAGE message
-const STM_SETIMAGE: u32 = 0x0172;
-
-/// Per-widget tint color (limited use on Win32 — stored for potential custom draw)
 thread_local! {
+    /// Per-widget tint color (limited use on Win32 — stored for potential custom draw)
     static IMAGE_TINTS: RefCell<HashMap<i64, u32>> = RefCell::new(HashMap::new());
     /// Store resolved file paths keyed by widget handle
     static IMAGE_PATHS: RefCell<HashMap<i64, String>> = RefCell::new(HashMap::new());
@@ -101,7 +98,7 @@ unsafe extern "system" fn image_wnd_proc(
                 let mut total_y: i32 = 0;
                 let mut walk = hwnd;
                 for _ in 0..10 {
-                    let parent = if let Some(p) = GetParent(walk).ok() {
+                    let parent = if let std::result::Result::Ok(p) = GetParent(walk) {
                         if p.0.is_null() {
                             break;
                         } else {
@@ -121,22 +118,22 @@ unsafe extern "system" fn image_wnd_proc(
                     total_x += pt.x;
                     total_y += pt.y;
                     // Offset DC to parent's coordinate space and paint its background
-                    SetWindowOrgEx(hdc, total_x, total_y, None);
+                    let _ = SetWindowOrgEx(hdc, total_x, total_y, None);
                     let mut parent_rect = RECT::default();
                     let _ = GetClientRect(parent, &mut parent_rect);
                     // Try gradient first, then solid color
                     if !crate::widgets::paint_gradient(parent, hdc, &parent_rect) {
                         let parent_handle = crate::widgets::find_handle_by_hwnd(parent);
-                        if parent_handle > 0 {
-                            if let Some(brush) = crate::widgets::get_bg_brush(parent_handle) {
-                                FillRect(hdc, &parent_rect, brush);
-                            }
+                        if parent_handle > 0
+                            && let Some(brush) = crate::widgets::get_bg_brush(parent_handle)
+                        {
+                            FillRect(hdc, &parent_rect, brush);
                         }
                     }
                     walk = parent;
                 }
                 // Restore DC origin
-                SetWindowOrgEx(hdc, 0, 0, None);
+                let _ = SetWindowOrgEx(hdc, 0, 0, None);
             }
 
             // Prefer URL-loaded bytes (if any) over the file path —
@@ -180,8 +177,8 @@ unsafe extern "system" fn image_wnd_proc(
                     GdipCreateFromHDC(hdc, &mut graphics);
                     if !graphics.is_null() {
                         GdipSetInterpolationMode(graphics, InterpolationMode(7)); // HighQualityBicubic
-                                                                                  // Stretch to fill — layout engine controls aspect ratio
-                                                                                  // via widget dimensions; no letterboxing.
+                        // Stretch to fill — layout engine controls aspect ratio
+                        // via widget dimensions; no letterboxing.
                         GdipDrawImageRectI(graphics, gp_image, 0, 0, w, h);
                         GdipDeleteGraphics(graphics);
                     }
@@ -190,7 +187,7 @@ unsafe extern "system" fn image_wnd_proc(
                 GdiplusShutdown(token);
             }
 
-            EndPaint(hwnd, &ps);
+            let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_ERASEBKGND => {
@@ -547,7 +544,7 @@ fn fetch_url_async(hwnd: HWND, url: String) {
             Some(b) if !b.is_empty() => b,
             _ => return,
         };
-        url_bytes_set(target.0 .0 as isize, request, bytes);
+        url_bytes_set(target.0.0 as isize, request, bytes);
         unsafe {
             let _ = PostMessageW(Some(target.0), WM_USER_IMAGE_LOADED, WPARAM(0), LPARAM(0));
         }
@@ -557,17 +554,17 @@ fn fetch_url_async(hwnd: HWND, url: String) {
     // and dispatches to image_wnd_proc, which then invalidates the
     // image HWND for repaint. The match-arm is added to image_wnd_proc.
     let _ = (); // (compile-time anchor — keeps the const above alive when
-                // grep'ing for the message id.)
-                // Make the constant accessible from the wnd-proc match arm via a
-                // module-scope re-export — see `IMAGE_LOADED_MSG` below.
+    // grep'ing for the message id.)
+    // Make the constant accessible from the wnd-proc match arm via a
+    // module-scope re-export — see `IMAGE_LOADED_MSG` below.
 }
 
 /// Cross-thread blocking URL fetch via WinHTTP. Returns the body bytes
 /// on 2xx; None otherwise. Uses sync mode — we're on a worker thread
 /// already, so blocking is fine.
 fn fetch_url_blocking(url: &str) -> Option<Vec<u8>> {
-    use windows::core::PCWSTR;
     use windows::Win32::Networking::WinHttp::*;
+    use windows::core::PCWSTR;
 
     let parsed = parse_url(url)?;
     let host_wide = to_wide(&parsed.host);
@@ -664,11 +661,7 @@ fn fetch_url_blocking(url: &str) -> Option<Vec<u8>> {
         let _ = WinHttpCloseHandle(connect);
         let _ = WinHttpCloseHandle(session);
 
-        if body.is_empty() {
-            None
-        } else {
-            Some(body)
-        }
+        if body.is_empty() { None } else { Some(body) }
     }
 }
 
@@ -686,10 +679,9 @@ struct ParsedUrl {
 fn parse_url(s: &str) -> Option<ParsedUrl> {
     let (scheme, rest) = if let Some(r) = s.strip_prefix("https://") {
         (true, r)
-    } else if let Some(r) = s.strip_prefix("http://") {
-        (false, r)
     } else {
-        return None;
+        let r = s.strip_prefix("http://")?;
+        (false, r)
     };
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),

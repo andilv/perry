@@ -26,6 +26,7 @@ pub(crate) fn lower_while(
     condition: &perry_hir::Expr,
     body: &[Stmt],
 ) -> Result<()> {
+    crate::expr::loop_carried::enter(ctx, Some(condition), None, body);
     let based = super::field_base::begin(ctx, Some(condition), &[condition], body)?;
     let lowered = super::indexed_owner_loop::lower_bisection(ctx, condition, body, |ctx| {
         super::nopoll_clone::lower_while(ctx, condition, body, while_rest)
@@ -57,6 +58,19 @@ fn lower_while_after_bases(
             lower_while_impl(c, condition, body)
         });
     }
+    if super::int_lane_loop::lower(ctx, Some(condition), None, body, &mut |ctx| {
+        lower_while_number_tiers(ctx, condition, body)
+    })? {
+        return Ok(());
+    }
+    lower_while_number_tiers(ctx, condition, body)
+}
+
+fn lower_while_number_tiers(
+    ctx: &mut FnCtx<'_>,
+    condition: &perry_hir::Expr,
+    body: &[Stmt],
+) -> Result<()> {
     // A while loop is the same Number induction with no init/update clause.
     if super::number_local_loop::lower(ctx, None, Some(condition), None, body)? {
         return Ok(());
@@ -72,6 +86,7 @@ fn lower_while_after_bases(
 }
 
 fn lower_while_impl(ctx: &mut FnCtx<'_>, condition: &perry_hir::Expr, body: &[Stmt]) -> Result<()> {
+    crate::expr::loop_carried::enter(ctx, Some(condition), None, body);
     let cond_idx = ctx.new_block("while.cond");
     let body_idx = ctx.new_block("while.body");
     let exit_idx = ctx.new_block("while.exit");
@@ -165,6 +180,7 @@ pub(crate) fn lower_do_while(
     body: &[Stmt],
     condition: &perry_hir::Expr,
 ) -> Result<()> {
+    crate::expr::loop_carried::enter(ctx, Some(condition), None, body);
     let based = super::field_base::begin(ctx, None, &[condition], body)?;
     if crate::expr::rest_elems::in_loop(ctx, &[condition], body) {
         let lowered = super::cold_scoped(ctx, body, &[condition], |c| {
@@ -192,6 +208,7 @@ fn lower_do_while_impl(
     body: &[Stmt],
     condition: &perry_hir::Expr,
 ) -> Result<()> {
+    crate::expr::loop_carried::enter(ctx, Some(condition), None, body);
     let body_idx = ctx.new_block("dowhile.body");
     let cond_idx = ctx.new_block("dowhile.cond");
     let exit_idx = ctx.new_block("dowhile.exit");

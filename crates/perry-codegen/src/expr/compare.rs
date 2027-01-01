@@ -6,6 +6,9 @@
 
 #[path = "compare_typeof_object.rs"]
 mod typeof_object;
+use super::nanbox_inline::{
+    GROWING_STRING_BIT, emit_is_growing_string, emit_is_inline_string, may_equal_growing_string,
+};
 use typeof_object::lower_typeof_object_inline;
 
 #[path = "compare_chain.rs"]
@@ -36,12 +39,12 @@ use crate::nanbox::POINTER_MASK_I64;
 use crate::rooting::with_operands_rooted;
 use crate::type_analysis::{
     expr_may_return_boxed_value_from_raw_f64_fallback, is_bigint_expr, is_bool_expr,
-    is_numeric_expr, is_string_expr,
+    is_declared_string_expr, is_numeric_expr, is_string_claim, is_string_expr,
 };
-use crate::types::{DOUBLE, I1, I32, I64, I8};
+use crate::types::{DOUBLE, I1, I8, I32, I64};
 
-use super::{lower_expr, lower_expr_value, unbox_str_handle, unbox_to_i64, FnCtx};
-use crate::native_value::{materialize_js_value, LoweredValue, MaterializationReason, NativeRep};
+use super::{FnCtx, lend_str_handle, lower_expr, lower_expr_value};
+use crate::native_value::{LoweredValue, MaterializationReason, NativeRep, materialize_js_value};
 
 /// Runtime ABI values returned by `js_value_typeof_tag`. The classifier owns
 /// Perry's representation exceptions; this table merely maps the eight
@@ -132,6 +135,7 @@ fn canonical_str_cmp_dispatch(
     let r_bits = ctx.block().bitcast_double_to_i64(r);
     let l_tag = ctx.block().lshr(I64, &l_bits, "48");
     let r_tag = ctx.block().lshr(I64, &r_bits, "48");
+    // Emitted inline for speed; `value/string_word.rs` is the runtime's copy.
     let l_heap = ctx
         .block()
         .icmp_eq(I64, &l_tag, crate::nanbox::STRING_TAG_TOP16_I64);
@@ -180,7 +184,7 @@ const STRING_HEADER_FLAGS_OFFSET: &str = "16";
 /// perry-runtime `string/intern.rs` `PROPERTY_ATOM`: the one atom of its text
 /// in this agent.
 const STRING_FLAG_PROPERTY_ATOM: &str = "8";
-/// perry-runtime `string/intern.rs` `INTERN_MAX_BYTE_LEN`.
+/// Longest literal whose comparison asks a string's atom flag first.
 const STRING_INTERN_MAX_BYTE_LEN: usize = 64;
 
 /// The SSO (`SHORT_STRING_TAG`) immediate for `bytes`, or `None` when the
@@ -308,6 +312,8 @@ pub(crate) fn lower_string_literal_strict_eq_with_others(
     let bl_idx = (n >= 2 && !words).then(|| ctx.new_block("streqlit.bl"));
     let bm_idx = (n == 3).then(|| ctx.new_block("streqlit.bm"));
     let slow_idx = (n > 16).then(|| ctx.new_cold_block("streqlit.slow"));
+    let growing_idx =
+        may_equal_growing_string(n).then(|| ctx.new_cold_block("streqlit.growing.test"));
     let true_idx = ctx.new_block("streqlit.true");
     let false_idx = ctx.new_block("streqlit.false");
     let merge_idx = ctx.new_block("streqlit.merge");
@@ -371,20 +377,19 @@ pub(crate) fn lower_string_literal_strict_eq_with_others(
     // or tiny payload is not a dereferenceable header.
     let hp_ok = ctx.block().icmp_ugt(I64, &hp, "4095");
     let heap_ok = ctx.block().and(I1, &is_heap, &hp_ok);
-    // A literal the pool atomises (non-empty UTF-8 of at most
-    // `INTERN_MAX_BYTE_LEN` bytes, `js_string_pool_atom`) IS the one property
-    // atom of its spelling in this agent. A heap string that is also a
+    let not_heap_l = growing_idx.map_or_else(|| false_l.clone(), |i| ctx.block_label(i));
+    // A non-empty literal IS the one property atom of its spelling in this
+    // agent (`js_string_pool_atom`). A heap string that is also a
     // property atom but failed the identity test above therefore has
     // different bytes: unequal on one flags load, before the length and byte
     // compares.
     let atom_lit = !crate::stmt::this_field_fast_off()
-        && n >= 1
-        && n <= STRING_INTERN_MAX_BYTE_LEN
+        && (1..=STRING_INTERN_MAX_BYTE_LEN).contains(&n)
         && std::str::from_utf8(&bytes).is_ok();
     if atom_lit {
         let atom_idx = ctx.new_block("streqlit.atom");
         let atom_l = ctx.block_label(atom_idx);
-        ctx.block().cond_br(&heap_ok, &atom_l, &false_l);
+        ctx.block().cond_br(&heap_ok, &atom_l, &not_heap_l);
         ctx.current_block = atom_idx;
         let hdr = ctx.block().inttoptr(I64, &hp);
         let flags_ptr = ctx
@@ -395,7 +400,7 @@ pub(crate) fn lower_string_literal_strict_eq_with_others(
         let is_atom = ctx.block().icmp_ne(I32, &atom_bit, "0");
         ctx.block().cond_br(&is_atom, &false_l, &len_l);
     } else {
-        ctx.block().cond_br(&heap_ok, &len_l, &false_l);
+        ctx.block().cond_br(&heap_ok, &len_l, &not_heap_l);
     }
 
     // `byte_len` is the pool's `value.len()`, hence a compile-time constant.
@@ -496,6 +501,23 @@ pub(crate) fn lower_string_literal_strict_eq_with_others(
         ctx.block().br(&merge_l);
         (bit, pred)
     });
+    let growing_arm = growing_idx.map(|idx| {
+        ctx.current_block = idx;
+        let growing = emit_is_growing_string(ctx.block(), &bits);
+        let call_idx = ctx.new_cold_block("streqlit.growing");
+        let call_l = ctx.block_label(call_idx);
+        ctx.block().cond_br(&growing, &call_l, &false_l);
+        ctx.current_block = call_idx;
+        let res = ctx.block().call(
+            I32,
+            "js_string_equals_value",
+            &[(DOUBLE, val), (DOUBLE, &lit_box)],
+        );
+        let bit = ctx.block().icmp_ne(I32, &res, "0");
+        let pred = ctx.block().label.clone();
+        ctx.block().br(&merge_l);
+        (bit, pred)
+    });
 
     ctx.current_block = true_idx;
     let true_pred = ctx.block().label.clone();
@@ -506,7 +528,7 @@ pub(crate) fn lower_string_literal_strict_eq_with_others(
 
     ctx.current_block = merge_idx;
     let mut incoming: Vec<(&str, &str)> = vec![("true", &true_pred), ("false", &false_pred)];
-    if let Some((bit, pred)) = slow_arm.as_ref() {
+    for (bit, pred) in slow_arm.iter().chain(&growing_arm) {
         incoming.push((bit, pred));
     }
     ctx.block().phi(I1, &incoming)
@@ -749,7 +771,8 @@ fn ordinary_object_identity(ctx: &FnCtx<'_>, expr: &Expr) -> bool {
 /// by the operands' top-16 tags: the same tag and that tag is `POINTER_TAG`,
 /// `BIGINT_TAG` or `STRING_TAG`, or one SSO string and one heap string. (Two
 /// SSO strings with different bits are different text: the encoding is
-/// canonical.) Two plain numbers are decided by the caller before this test.
+/// canonical.) The caller decides two plain numbers before this test and two
+/// growing strings after it.
 fn emit_strict_eq_needs_helper(ctx: &mut FnCtx<'_>, l_tag: &str, r_tag: &str) -> String {
     let blk = ctx.block();
     let same_tag = blk.icmp_eq(I64, l_tag, r_tag);
@@ -766,6 +789,79 @@ fn emit_strict_eq_needs_helper(ctx: &mut FnCtx<'_>, l_tag: &str, r_tag: &str) ->
     let heap_sso = blk.and(I1, &l_string, &r_sso);
     let mixed_strings = blk.or(I1, &sso_heap, &heap_sso);
     blk.or(I1, &same_heap, &mixed_strings)
+}
+
+/// `l op r` of two operands the program calls BigInts. `js_bigint_cmp` reads
+/// both payloads as cells, so it runs only where both tags say BigInt; any
+/// other value takes the general comparison of `op`.
+fn lower_declared_bigint_compare(ctx: &mut FnCtx<'_>, op: CompareOp, l: &str, r: &str) -> String {
+    let (cmp_pred, general, negate) = match op {
+        CompareOp::Lt => ("slt", "js_rel_lt", false),
+        CompareOp::Le => ("sle", "js_rel_le", false),
+        CompareOp::Gt => ("sgt", "js_rel_gt", false),
+        CompareOp::Ge => ("sge", "js_rel_ge", false),
+        CompareOp::Eq => ("eq", "js_eq", false),
+        CompareOp::Ne => ("ne", "js_eq", true),
+        CompareOp::LooseEq => ("eq", "js_loose_eq", false),
+        CompareOp::LooseNe => ("ne", "js_loose_eq", true),
+    };
+    let big_idx = ctx.new_block("bigcmp.cells");
+    let general_idx = ctx.new_cold_block("bigcmp.general");
+    let merge_idx = ctx.new_block("bigcmp.merge");
+    let big_l = ctx.block_label(big_idx);
+    let general_l = ctx.block_label(general_idx);
+    let merge_l = ctx.block_label(merge_idx);
+    let blk = ctx.block();
+    let l_bits = blk.bitcast_double_to_i64(l);
+    let r_bits = blk.bitcast_double_to_i64(r);
+    let l_top = blk.lshr(I64, &l_bits, "48");
+    let r_top = blk.lshr(I64, &r_bits, "48");
+    let l_big = blk.icmp_eq(I64, &l_top, crate::nanbox::BIGINT_TAG_TOP16_I64);
+    let r_big = blk.icmp_eq(I64, &r_top, crate::nanbox::BIGINT_TAG_TOP16_I64);
+    let both = blk.and(I1, &l_big, &r_big);
+    blk.cond_br(&both, &big_l, &general_l);
+
+    ctx.current_block = big_idx;
+    let blk = ctx.block();
+    let l_cell = blk.and(I64, &l_bits, POINTER_MASK_I64);
+    let r_cell = blk.and(I64, &r_bits, POINTER_MASK_I64);
+    let order = blk.call(I32, "js_bigint_cmp", &[(I64, &l_cell), (I64, &r_cell)]);
+    let big_bit = match cmp_pred {
+        "slt" => blk.icmp_slt(I32, &order, "0"),
+        "sle" => blk.icmp_sle(I32, &order, "0"),
+        "sgt" => blk.icmp_sgt(I32, &order, "0"),
+        "sge" => blk.icmp_sge(I32, &order, "0"),
+        "eq" => blk.icmp_eq(I32, &order, "0"),
+        _ => blk.icmp_ne(I32, &order, "0"),
+    };
+    blk.br(&merge_l);
+
+    ctx.current_block = general_idx;
+    let blk = ctx.block();
+    let answer = if general.starts_with("js_rel_") {
+        let answer = blk.call(DOUBLE, general, &[(DOUBLE, l), (DOUBLE, r)]);
+        blk.bitcast_double_to_i64(&answer)
+    } else {
+        blk.call(I64, general, &[(I64, &l_bits), (I64, &r_bits)])
+    };
+    let general_bit = if negate {
+        blk.icmp_ne(I64, &answer, crate::nanbox::TAG_TRUE_I64)
+    } else {
+        blk.icmp_eq(I64, &answer, crate::nanbox::TAG_TRUE_I64)
+    };
+    blk.br(&merge_l);
+
+    ctx.current_block = merge_idx;
+    let blk = ctx.block();
+    let bit = blk.phi(I1, &[(&big_bit, &big_l), (&general_bit, &general_l)]);
+    let tagged = blk.select(
+        I1,
+        &bit,
+        I64,
+        crate::nanbox::TAG_TRUE_I64,
+        crate::nanbox::TAG_FALSE_I64,
+    );
+    blk.bitcast_i64_to_double(&tagged)
 }
 
 /// Inline loose equality (`==`/`!=`) prefix for operands whose kinds are not
@@ -933,7 +1029,22 @@ fn lower_strict_eq_inline_any(
         ctx.current_block = rest_idx;
     }
     let may_equal = emit_strict_eq_needs_helper(ctx, &l_tag, &r_tag);
-    ctx.block().cond_br(&may_equal, &slow_l, &false_l);
+    // Two growing strings. Bit 47 first: it is clear in inline strings, in the
+    // words of heap addresses and in small integers, so most pairs end there.
+    let bit_idx = ctx.new_block("anyeq.bit47");
+    let growing_idx = ctx.new_cold_block("anyeq.growing");
+    let bit_l = ctx.block_label(bit_idx);
+    let growing_l = ctx.block_label(growing_idx);
+    ctx.block().cond_br(&may_equal, &slow_l, &bit_l);
+    ctx.current_block = bit_idx;
+    let bit = ctx
+        .block()
+        .and(I64, &l_bits, &GROWING_STRING_BIT.to_string());
+    let clear = ctx.block().icmp_eq(I64, &bit, "0");
+    ctx.block().cond_br(&clear, &false_l, &growing_l);
+    ctx.current_block = growing_idx;
+    let growing = emit_is_growing_string(ctx.block(), &l_bits);
+    ctx.block().cond_br(&growing, &slow_l, &false_l);
 
     ctx.current_block = slow_idx;
     let slow_res = ctx
@@ -1279,6 +1390,9 @@ fn lower_short_heap_string_eq(
 /// a string annotation lies. Actual strings compare borrowed bytes without
 /// materializing inline operands into weakly interned heap headers.
 ///
+/// `may_be_nan` is for operands that are only declared strings: a NaN has
+/// identical bits and is not equal to itself.
+///
 /// Returns an `i32` that is 1 iff the operands are `===`.
 fn lower_string_strict_eq_inline(
     ctx: &mut FnCtx<'_>,
@@ -1286,6 +1400,7 @@ fn lower_string_strict_eq_inline(
     r: &str,
     legacy_unified: bool,
     inline_short_heap: bool,
+    may_be_nan: bool,
 ) -> String {
     let l_bits = ctx.block().bitcast_double_to_i64(l);
     let r_bits = ctx.block().bitcast_double_to_i64(r);
@@ -1306,7 +1421,18 @@ fn lower_string_strict_eq_inline(
     let merge_l = ctx.block_label(merge_idx);
 
     let ident = ctx.block().icmp_eq(I64, &l_bits, &r_bits);
-    ctx.block().cond_br(&ident, &true_l, &tag_l);
+    if may_be_nan {
+        let same_idx = ctx.new_block("streq.same");
+        let same_l = ctx.block_label(same_idx);
+        ctx.block().cond_br(&ident, &same_l, &tag_l);
+        ctx.current_block = same_idx;
+        let top = ctx.block().lshr(I64, &l_bits, "48");
+        let unsigned = ctx.block().and(I64, &top, "32767");
+        let nan = ctx.block().icmp_eq(I64, &unsigned, "32760"); // 0x7FF8
+        ctx.block().cond_br(&nan, &false_l, &true_l);
+    } else {
+        ctx.block().cond_br(&ident, &true_l, &tag_l);
+    }
 
     ctx.current_block = tag_idx;
     let l_tag = ctx.block().lshr(I64, &l_bits, "48");
@@ -1335,12 +1461,9 @@ fn lower_string_strict_eq_inline(
     };
 
     ctx.current_block = sso_idx;
-    let l_sso = ctx
-        .block()
-        .icmp_eq(I64, &l_tag, crate::nanbox::SHORT_STRING_TAG_TOP16_I64);
-    let r_sso = ctx
-        .block()
-        .icmp_eq(I64, &r_tag, crate::nanbox::SHORT_STRING_TAG_TOP16_I64);
+    // A growing string is neither, so every pair with one takes the boxed arm.
+    let l_sso = emit_is_inline_string(ctx.block(), &l_bits);
+    let r_sso = emit_is_inline_string(ctx.block(), &r_bits);
     let both_sso = ctx.block().and(I1, &l_sso, &r_sso);
     let mixed_idx = ctx.new_block("streq.mixed");
     let mixed_len_idx = ctx.new_block("streq.mixed.len");
@@ -1567,55 +1690,51 @@ pub(crate) fn lower_unfused(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> 
             if matches!(
                 op,
                 CompareOp::Eq | CompareOp::Ne | CompareOp::LooseEq | CompareOp::LooseNe
-            ) {
-                if let Some((operand, expected_tag)) =
-                    typeof_literal_pair(ctx, left.as_ref(), right.as_ref())
-                {
-                    // The literal has no evaluation side effects. Lower the
-                    // operand exactly once, then compare the shared
-                    // classifier's integer result instead of materializing a
-                    // heap string and entering string equality.
-                    let negate = matches!(op, CompareOp::Ne | CompareOp::LooseNe);
-                    let value =
-                        match super::literals_vars::lower_typeof_global_operand(ctx, operand)? {
-                            Some(value) => value,
-                            None => lower_expr(ctx, operand)?,
-                        };
-                    // R-TYPEOF-SET: a local of plain objects is a tag test.
-                    let bit =
-                        match typeof_set::try_lower(ctx, operand, &value, expected_tag, negate) {
-                            Some(bit) => bit,
-                            None => lower_typeof_literal_inline(ctx, &value, expected_tag, negate),
-                        };
-                    let tagged = ctx.block().select(
-                        I1,
-                        &bit,
-                        I64,
-                        crate::nanbox::TAG_TRUE_I64,
-                        crate::nanbox::TAG_FALSE_I64,
-                    );
-                    return Ok(ctx.block().bitcast_i64_to_double(&tagged));
-                }
+            ) && let Some((operand, expected_tag)) =
+                typeof_literal_pair(ctx, left.as_ref(), right.as_ref())
+            {
+                // The literal has no evaluation side effects. Lower the
+                // operand exactly once, then compare the shared
+                // classifier's integer result instead of materializing a
+                // heap string and entering string equality.
+                let negate = matches!(op, CompareOp::Ne | CompareOp::LooseNe);
+                let value = match super::literals_vars::lower_typeof_global_operand(ctx, operand)? {
+                    Some(value) => value,
+                    None => lower_expr(ctx, operand)?,
+                };
+                // R-TYPEOF-SET: a local of plain objects is a tag test.
+                let bit = match typeof_set::try_lower(ctx, operand, &value, expected_tag, negate) {
+                    Some(bit) => bit,
+                    None => lower_typeof_literal_inline(ctx, &value, expected_tag, negate),
+                };
+                let tagged = ctx.block().select(
+                    I1,
+                    &bit,
+                    I64,
+                    crate::nanbox::TAG_TRUE_I64,
+                    crate::nanbox::TAG_FALSE_I64,
+                );
+                return Ok(ctx.block().bitcast_i64_to_double(&tagged));
             }
-            if matches!(op, CompareOp::Eq | CompareOp::Ne) {
-                if let Some(equal) = crate::try_lower!(
+            if matches!(op, CompareOp::Eq | CompareOp::Ne)
+                && let Some(equal) = crate::try_lower!(
                     ctx,
                     crate::lower_string_method::try_lower_part_strict_eq(ctx, left, right)
-                )? {
-                    let bit = if matches!(op, CompareOp::Ne) {
-                        ctx.block().xor(I1, &equal, "true")
-                    } else {
-                        equal
-                    };
-                    let tagged = ctx.block().select(
-                        I1,
-                        &bit,
-                        I64,
-                        crate::nanbox::TAG_TRUE_I64,
-                        crate::nanbox::TAG_FALSE_I64,
-                    );
-                    return Ok(ctx.block().bitcast_i64_to_double(&tagged));
-                }
+                )?
+            {
+                let bit = if matches!(op, CompareOp::Ne) {
+                    ctx.block().xor(I1, &equal, "true")
+                } else {
+                    equal
+                };
+                let tagged = ctx.block().select(
+                    I1,
+                    &bit,
+                    I64,
+                    crate::nanbox::TAG_TRUE_I64,
+                    crate::nanbox::TAG_FALSE_I64,
+                );
+                return Ok(ctx.block().bitcast_i64_to_double(&tagged));
             }
             // #7979: every arm below used to lower `left`, then lower `right`,
             // then consume the original left SSA value. A call-result string
@@ -1704,28 +1823,10 @@ pub(crate) fn lower_unfused(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> 
                 // falls through to `js_loose_eq` (loose, with full BigInt coercion) /
                 // `fcmp` (strict, where a type mismatch is correctly never-equal).
                 // Relational mixed-type already fell through to `js_rel_*`.
+                // A declared type is no proof, so both tags are tested.
                 let bigint_fast_path = is_bigint_expr(ctx, left) && is_bigint_expr(ctx, right);
                 if bigint_fast_path {
-                    let blk = ctx.block();
-                    let l_handle = unbox_to_i64(blk, &l);
-                    let r_handle = unbox_to_i64(blk, &r);
-                    let cmp = blk.call(I32, "js_bigint_cmp", &[(I64, &l_handle), (I64, &r_handle)]);
-                    let bit = match op {
-                        CompareOp::Lt => blk.icmp_slt(I32, &cmp, "0"),
-                        CompareOp::Le => blk.icmp_sle(I32, &cmp, "0"),
-                        CompareOp::Gt => blk.icmp_sgt(I32, &cmp, "0"),
-                        CompareOp::Ge => blk.icmp_sge(I32, &cmp, "0"),
-                        CompareOp::Eq | CompareOp::LooseEq => blk.icmp_eq(I32, &cmp, "0"),
-                        CompareOp::Ne | CompareOp::LooseNe => blk.icmp_ne(I32, &cmp, "0"),
-                    };
-                    let tagged = blk.select(
-                        crate::types::I1,
-                        &bit,
-                        I64,
-                        crate::nanbox::TAG_TRUE_I64,
-                        crate::nanbox::TAG_FALSE_I64,
-                    );
-                    return Ok(blk.bitcast_i64_to_double(&tagged));
+                    return Ok(lower_declared_bigint_compare(ctx, *op, &l, &r));
                 }
                 // Symbol identity is raw pointer identity when at least one
                 // operand is proven from a Symbol constructor. Unlike arrays,
@@ -1909,6 +2010,32 @@ pub(crate) fn lower_unfused(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> 
                     );
                     return Ok(blk.bitcast_i64_to_double(&tagged));
                 }
+                let left_element = is_string_claim(ctx, left);
+                let right_element = is_string_claim(ctx, right);
+                if matches!(op, CompareOp::Eq | CompareOp::Ne)
+                    && (left_element || right_element)
+                    && (left_element || is_declared_string_expr(ctx, left))
+                    && (right_element || is_declared_string_expr(ctx, right))
+                {
+                    // Any pair that is not two strings is compared by
+                    // `js_jsvalue_equals`.
+                    let equal = lower_string_strict_eq_inline(ctx, &l, &r, false, true, true);
+                    let blk = ctx.block();
+                    let equal = blk.icmp_ne(I32, &equal, "0");
+                    let result = if matches!(op, CompareOp::Ne) {
+                        blk.xor(I1, &equal, "true")
+                    } else {
+                        equal
+                    };
+                    let tagged = blk.select(
+                        I1,
+                        &result,
+                        I64,
+                        crate::nanbox::TAG_TRUE_I64,
+                        crate::nanbox::TAG_FALSE_I64,
+                    );
+                    return Ok(blk.bitcast_i64_to_double(&tagged));
+                }
                 // "One side is statically string, other is unknown"
                 // fallback: `c === Color.Red` where Color is a const
                 // object. Neither js_eq (bit-compare, wrong for string
@@ -1977,7 +2104,7 @@ pub(crate) fn lower_unfused(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> 
                     // only `js_string_equals`. The boxed arm is byte-for-byte
                     // the old helper composition, so a lying annotation keeps
                     // its existing behaviour.
-                    let i32_eq = lower_string_strict_eq_inline(ctx, &l, &r, true, false);
+                    let i32_eq = lower_string_strict_eq_inline(ctx, &l, &r, true, false, false);
                     let blk = ctx.block();
                     let bit = blk.icmp_ne(I32, &i32_eq, "0");
                     let bit_final = if matches!(op, CompareOp::Ne | CompareOp::LooseNe) {
@@ -2071,7 +2198,7 @@ pub(crate) fn lower_unfused(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> 
                         CompareOp::Eq | CompareOp::LooseEq | CompareOp::Ne | CompareOp::LooseNe
                     )
                 {
-                    let i32_eq = lower_string_strict_eq_inline(ctx, &l, &r, false, true);
+                    let i32_eq = lower_string_strict_eq_inline(ctx, &l, &r, false, true, false);
                     let blk = ctx.block();
                     let bit = blk.icmp_ne(I32, &i32_eq, "0");
                     let bit_final = if matches!(op, CompareOp::Ne | CompareOp::LooseNe) {
@@ -2102,7 +2229,7 @@ pub(crate) fn lower_unfused(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> 
                     // SSO x SSO are answered inline, which is what keeps a pair of
                     // short runtime strings (`charAt`, `substring`) from
                     // materializing two throwaway heap copies per comparison.
-                    let i32_eq = lower_string_strict_eq_inline(ctx, &l, &r, true, true);
+                    let i32_eq = lower_string_strict_eq_inline(ctx, &l, &r, true, true, false);
                     let blk = ctx.block();
                     let bit = blk.icmp_ne(I32, &i32_eq, "0");
                     let bit_final = if matches!(op, CompareOp::Ne | CompareOp::LooseNe) {
@@ -2162,7 +2289,11 @@ pub(crate) fn lower_unfused(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> 
                     );
                     return Ok(blk.bitcast_i64_to_double(&tagged_i64));
                 }
+                // Two operands of which one is a string only by its declared
+                // type compare by `js_rel_*` below.
                 if both_strings
+                    && crate::type_analysis::string_value_is_runtime_guaranteed(ctx, left)
+                    && crate::type_analysis::string_value_is_runtime_guaranteed(ctx, right)
                     && matches!(
                         op,
                         CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge
@@ -2170,8 +2301,8 @@ pub(crate) fn lower_unfused(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> 
                 {
                     let blk = ctx.block();
                     // Issue #214: SSO-safe unbox.
-                    let l_handle = unbox_str_handle(blk, &l);
-                    let r_handle = unbox_str_handle(blk, &r);
+                    let l_handle = lend_str_handle(blk, &l);
+                    let r_handle = lend_str_handle(blk, &r);
                     let cmp_i32 = blk.call(
                         I32,
                         "js_string_compare",
@@ -2200,10 +2331,10 @@ pub(crate) fn lower_unfused(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> 
                 // above by the typed fast paths.
                 // Between Numbers and `undefined` the facts' compare is exact
                 // for `==` too (`lower_facts_number_compare`).
-                if matches!(op, CompareOp::LooseEq | CompareOp::LooseNe) {
-                    if let Some(v) = lower_facts_number_compare(ctx, *op, left, right, &l, &r)? {
-                        return Ok(v);
-                    }
+                if matches!(op, CompareOp::LooseEq | CompareOp::LooseNe)
+                    && let Some(v) = lower_facts_number_compare(ctx, *op, left, right, &l, &r)?
+                {
+                    return Ok(v);
                 }
                 if matches!(op, CompareOp::LooseEq | CompareOp::LooseNe) {
                     let result_bits = lower_loose_eq_inline_any(ctx, &l, &r);

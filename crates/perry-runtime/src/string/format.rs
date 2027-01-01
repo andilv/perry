@@ -40,6 +40,14 @@ pub(crate) fn number_method_receiver(value: f64) -> f64 {
     if jv.is_number() {
         return value;
     }
+    match crate::object_value_doors::object_door!(NUMBER_RECEIVER, number_object_receiver) {
+        Some(unbox) => unbox(value),
+        None => value,
+    }
+}
+
+/// [`number_method_receiver`] of a value that is not a plain number.
+pub(crate) fn number_object_receiver(value: f64) -> f64 {
     if let Some((class_id, payload)) = crate::builtins::boxed_primitive_payload(value) {
         // 0xFFFF_00D0 == CLASS_ID_BOXED_NUMBER (see formatting::boxed_primitives).
         if class_id == 0xFFFF_00D0 {
@@ -379,24 +387,6 @@ pub(crate) fn test_seed_small_int_cache_root(index: usize, string_ptr: usize) {
     });
 }
 
-#[cfg(test)]
-pub(crate) fn test_small_int_cache_root(index: usize) -> usize {
-    let idx = index % SMALL_INT_CACHE_SIZE;
-    SMALL_INT_CACHE.with(|c| unsafe { (*c.get())[idx] as usize })
-}
-
-#[cfg(test)]
-pub(crate) fn test_clear_small_int_cache_root(index: usize) {
-    let idx = index % SMALL_INT_CACHE_SIZE;
-    SMALL_INT_CACHE.with(|c| unsafe {
-        // GC_STORE_AUDIT(ROOT): test clear writes a non-pointer sentinel into scanned SMALL_INT_CACHE roots.
-        crate::gc::runtime_store_root_raw_mut_ptr_slot(
-            &raw mut (*c.get())[idx],
-            std::ptr::null_mut(),
-        );
-    });
-}
-
 /// Format a number with a fixed number of decimal places (Number.prototype.toFixed).
 ///
 /// Hot path on CSV/log/template-build workloads (`(i * 1.5).toFixed(2)`
@@ -503,10 +493,8 @@ pub extern "C" fn js_number_to_fixed(value: f64, decimals: f64) -> *mut StringHe
         // `2^53` compare in `fmt_fixed_int`, whose sabotage changes digits at
         // dp 16..18.
         let admissible = value.abs() < 1e15 && value.abs() * scale < 9_007_199_254_740_992.0;
-        if admissible {
-            if let Some(n) = fmt_fixed_int(value, dp) {
-                return n;
-            }
+        if admissible && let Some(n) = fmt_fixed_int(value, dp) {
+            return n;
         }
     }
 
@@ -898,11 +886,7 @@ fn exact_fraction_digits(x: f64) -> usize {
     // Normalize `m` to odd: each trailing zero bit is a factor of two that
     // belongs in the exponent. This is what makes `6.0` cost 0 rather than 50.
     let e = e + m.trailing_zeros() as i32;
-    if e >= 0 {
-        0
-    } else {
-        (-e) as usize
-    }
+    if e >= 0 { 0 } else { (-e) as usize }
 }
 
 fn spec_to_fixed(value: f64, dp: usize) -> String {

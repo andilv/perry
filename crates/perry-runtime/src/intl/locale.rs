@@ -19,16 +19,16 @@
 use std::collections::BTreeMap;
 
 use super::{
-    attach_slot_record, bool_value, get_field, get_field_from_raw_handle,
+    KEY_KIND, attach_slot_record, bool_value, get_field, get_field_from_raw_handle,
     get_string_field_from_raw_handle, install_bound_instance_function, install_function,
     locale_instance_tag, object_ptr_from_value, set_builtin_attrs, set_field,
     set_internal_field_from_raw_handle, set_proto_to_string_tag, slot_record,
     string_from_string_value, string_value, throw_range_error, throw_type_error, undefined,
-    value_to_string, KEY_KIND,
+    value_to_string,
 };
 use crate::closure::ClosureHeader;
-use crate::object::{js_object_alloc, ObjectHeader, PropertyAttrs};
-use crate::value::{js_is_truthy, js_nanbox_pointer, JSValue};
+use crate::object::{ObjectHeader, PropertyAttrs, js_object_alloc};
+use crate::value::{JSValue, js_is_truthy, js_nanbox_pointer};
 
 const KIND_LOCALE: &str = "Locale";
 
@@ -815,10 +815,10 @@ fn hour_cycles_of(p: ParsedLocale) -> f64 {
         Some(hc) => vec![hc.clone()],
         None => {
             #[cfg(feature = "intl-full-data")]
-            let preferred = super::icu_dtf::default_hour_cycle(&base_name(&p));
+            let preferred = super::icu_dtf::default_hour_cycle(&base_name(&p)).unwrap_or("h12");
             #[cfg(not(feature = "intl-full-data"))]
-            let preferred: Option<&str> = None;
-            vec![preferred.unwrap_or("h12").to_string()]
+            let preferred = "h12";
+            vec![preferred.to_string()]
         }
     };
     string_array_value(&list)

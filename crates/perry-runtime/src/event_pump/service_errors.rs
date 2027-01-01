@@ -174,6 +174,15 @@ fn kind_code(kind: ErrorKind) -> &'static str {
     }
 }
 
+/// Winsock ends a read with `WSAECONNABORTED` when a send met the reset first;
+/// libuv names it as the other systems do.
+fn as_libuv_names(code: &'static str, syscall: &str) -> &'static str {
+    if cfg!(windows) && code == "ECONNABORTED" && syscall == "read" {
+        return "ECONNRESET";
+    }
+    code
+}
+
 /// Map one turnloop error onto Node's `code`/`errno`/`syscall` triple.
 ///
 /// `syscall` is the operation that failed; it is never inferred, because the
@@ -189,6 +198,7 @@ pub fn map_error(err: Error, syscall: &'static str) -> NodeError {
                 .find_map(|(value, name)| (*value == os).then_some(*name))
         })
         .unwrap_or_else(|| kind_code(err.kind));
+    let code = as_libuv_names(code, syscall);
     NodeError {
         code,
         errno: libuv_errno(code, err.os),
@@ -197,7 +207,7 @@ pub fn map_error(err: Error, syscall: &'static str) -> NodeError {
 }
 
 /// What `perry_net.sock_error` reports for a connect whose name did not
-/// resolve (docs/WASI_P1_OUTPUT.md). It is no WASI errno, so it gets its own
+/// resolve (docs/src/platforms/wasi-preview1-host.md). It is no WASI errno, so it gets its own
 /// arm in [`from_os`]; a name that resolved but could not be reached keeps the
 /// real errno the host reported.
 #[cfg(all(target_os = "wasi", target_env = "p1"))]
@@ -220,6 +230,7 @@ pub fn from_os(os: i32, syscall: &'static str) -> NodeError {
         .iter()
         .find_map(|(value, name)| (*value == os).then_some(*name))
         .unwrap_or("UNKNOWN");
+    let code = as_libuv_names(code, syscall);
     NodeError {
         code,
         errno: libuv_errno(code, (os != 0).then_some(os)),
@@ -256,7 +267,7 @@ pub(crate) fn unsupported(syscall: &'static str) -> NodeError {
 /// is **-4091**, not -10048. Negating the OS code therefore produced a number
 /// no Node program would recognise — `err.errno === -4091` silently never
 /// matched. The committed fixtures cannot see this because they assert only
-/// that `errno` is negative (`test_gap_turnloop_listen_error.ts` prints
+/// that `errno` is negative (`node-suite/http/turnloop-listen-error.ts` prints
 /// `errno<0`), which both the right and the wrong value satisfy.
 ///
 /// Values read from the pinned oracle itself —
@@ -423,6 +434,14 @@ mod tests {
             );
         }
         assert_eq!(os_code_for_name("NOT_A_CODE"), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn an_aborted_read_is_a_reset_as_in_libuv() {
+        let read = from_os(10053, "read");
+        assert_eq!((read.code, read.errno), ("ECONNRESET", -4077));
+        assert_eq!(from_os(10053, "write").code, "ECONNABORTED");
     }
 
     /// #10385: `err.errno` must be libuv's number, not the negated OS one.

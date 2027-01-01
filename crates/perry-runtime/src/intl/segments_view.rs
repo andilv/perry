@@ -109,7 +109,7 @@ fn bump(c: &AtomicU64) {
 
 #[inline(always)]
 fn cursor_ptr(value: f64) -> Option<*mut ObjectHeader> {
-    let obj = unsafe { crate::object::object_ptr_from_value(value) }? as *mut ObjectHeader;
+    let obj = unsafe { crate::object::object_ptr_from_value(value) }?;
     if unsafe { (*obj).class_id } != SEGMENTS_CURSOR_CLASS_ID {
         return None;
     }
@@ -243,7 +243,6 @@ pub extern "C" fn js_segments_view_open(segmenter: f64, input: f64) -> f64 {
         bump(&DECLINE_NOT_SEGMENTER);
         return 0.0;
     };
-    let obj = obj as *mut ObjectHeader;
     if !intl_kind_is_segmenter(obj) {
         bump(&DECLINE_NOT_SEGMENTER);
         return 0.0;
@@ -427,9 +426,7 @@ pub extern "C" fn js_segments_view_segment(cursor: f64) -> f64 {
             crate::string::js_string_from_bytes(seg.as_ptr(), seg.len() as u32)
         });
         match made {
-            Some(ptr) if !ptr.is_null() => {
-                f64::from_bits(JSValue::string_ptr(ptr as *mut StringHeader).bits())
-            }
+            Some(ptr) if !ptr.is_null() => f64::from_bits(JSValue::string_ptr(ptr).bits()),
             _ => undef,
         }
     }
@@ -572,7 +569,7 @@ mod view_mode_tests {
 
     fn js_string(s: &str) -> f64 {
         let ptr = crate::string::js_string_from_bytes(s.as_ptr(), s.len() as u32);
-        f64::from_bits(JSValue::string_ptr(ptr as *mut StringHeader).bits())
+        f64::from_bits(JSValue::string_ptr(ptr).bits())
     }
 
     /// A real `Intl.Segmenter` instance, built by the runtime's own
@@ -737,10 +734,11 @@ mod view_mode_tests {
     /// allocates the cursor while holding the input, so a collection landing in
     /// that window must not leave a dead value in the traced slot. Force a
     /// collection immediately before each `open` and then READ the input back
-    /// through the cursor: with the handle removed (`PERRY_SABOTAGE_SEGVIEW=
-    /// norooting`) this is the test that fails.
+    /// through the cursor: with the handle removed
+    /// this is the test that fails.
     #[test]
     fn open_survives_a_collection_between_its_two_allocations() {
+        crate::pheap::scan::test_force_scan();
         // The window collects before any realm bootstrap: install the runtime's
         // root scanners first, as `main` does, so the shape table's keys edges
         // (which keep every static layout's key list alive) are visited.
@@ -845,10 +843,7 @@ mod view_mode_tests {
         // borrowing cursor cannot, so it declines.
         let wtf8 = crate::string::js_string_from_bytes(b"a\xED\xA0\x80b".as_ptr(), 5);
         assert_eq!(
-            js_segments_view_open(
-                seg,
-                f64::from_bits(JSValue::string_ptr(wtf8 as *mut StringHeader).bits())
-            ),
+            js_segments_view_open(seg, f64::from_bits(JSValue::string_ptr(wtf8).bits())),
             0.0,
             "invalid UTF-8 must decline"
         );
@@ -862,10 +857,10 @@ mod view_mode_tests {
     #[test]
     fn canonicality_proof_walks_once_per_realm_not_once_per_call() {
         if !crate::object::method_site::run_with_fresh_worker_gate(
-        "intl::segments_view::view_mode_tests::canonicality_proof_walks_once_per_realm_not_once_per_call",
-    ) {
-        return;
-    }
+            "intl::segments_view::view_mode_tests::canonicality_proof_walks_once_per_realm_not_once_per_call",
+        ) {
+            return;
+        }
         let cursor = js_segments_view_open(grapheme_segmenter(), js_string("abcdef"));
         assert!(cursor != 0.0);
         let re = crate::regex::js_regexp_construct(js_string("[a-z]"), js_string(""));
@@ -902,10 +897,10 @@ mod view_mode_tests {
     #[test]
     fn regexp_test_matches_the_materialised_call_and_declines_when_stateful() {
         if !crate::object::method_site::run_with_fresh_worker_gate(
-        "intl::segments_view::view_mode_tests::regexp_test_matches_the_materialised_call_and_declines_when_stateful",
-    ) {
-        return;
-    }
+            "intl::segments_view::view_mode_tests::regexp_test_matches_the_materialised_call_and_declines_when_stateful",
+        ) {
+            return;
+        }
         let cursor = js_segments_view_open(grapheme_segmenter(), js_string("a1"));
         assert_eq!(js_segments_view_next(cursor), 1.0);
 
@@ -939,10 +934,10 @@ mod view_mode_tests {
     #[test]
     fn bounded_regex_test_does_not_repeat_entry_pointer_validation() {
         if !crate::object::method_site::run_with_fresh_worker_gate(
-        "intl::segments_view::view_mode_tests::bounded_regex_test_does_not_repeat_entry_pointer_validation",
-    ) {
-        return;
-    }
+            "intl::segments_view::view_mode_tests::bounded_regex_test_does_not_repeat_entry_pointer_validation",
+        ) {
+            return;
+        }
         let cursor = js_segments_view_open(grapheme_segmenter(), js_string("a"));
         assert_eq!(js_segments_view_next(cursor), 1.0);
         let re = crate::regex::js_regexp_construct(js_string("a"), js_string(""));
@@ -995,10 +990,10 @@ mod view_mode_tests {
     #[test]
     fn regexp_view_lookbehind_and_output_are_segment_local() {
         if !crate::object::method_site::run_with_fresh_worker_gate(
-        "intl::segments_view::view_mode_tests::regexp_view_lookbehind_and_output_are_segment_local",
-    ) {
-        return;
-    }
+            "intl::segments_view::view_mode_tests::regexp_view_lookbehind_and_output_are_segment_local",
+        ) {
+            return;
+        }
         let scope = crate::gc::RuntimeHandleScope::new();
         let cursor =
             scope.root_nanbox_f64(js_segments_view_open(grapheme_segmenter(), js_string("ab")));
@@ -1035,10 +1030,10 @@ mod view_mode_tests {
     #[test]
     fn regexp_view_declines_own_exec_and_observable_last_index() {
         if !crate::object::method_site::run_with_fresh_worker_gate(
-        "intl::segments_view::view_mode_tests::regexp_view_declines_own_exec_and_observable_last_index",
-    ) {
-        return;
-    }
+            "intl::segments_view::view_mode_tests::regexp_view_declines_own_exec_and_observable_last_index",
+        ) {
+            return;
+        }
         let scope = crate::gc::RuntimeHandleScope::new();
         let cursor =
             scope.root_nanbox_f64(js_segments_view_open(grapheme_segmenter(), js_string("ab")));

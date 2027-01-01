@@ -22,6 +22,61 @@ fn scale_enabled() -> bool {
     *ON.get_or_init(|| super::switch_on("PERRY_REGION_SCALE"))
 }
 
+/// R-REGION-ADDRESS; `PERRY_REGION_ADDRESS=0` leaves every element address
+/// plain wrapping arithmetic, and so does a target with 32-bit addresses: its
+/// offsets are cut to 32 bits, and low addresses are ordinary memory there.
+pub(super) fn address_enabled(ctx: &FnCtx<'_>) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::switch_on("PERRY_REGION_ADDRESS"))
+        && !crate::target_layout::target_is_ilp32(ctx.target_triple)
+}
+
+/// No 64-bit target allocates in the first page of memory.
+const FIRST_PAGE: u64 = 4096;
+
+/// The bytes of an address's last step, `constant` elements of `1 << shift`
+/// bytes, if the step to the proven element cannot wrap. The element lies at
+/// `end >= FIRST_PAGE` and the step starts at `end - bytes`. A positive step
+/// starts at 0 or above, because it is no longer than that page. A negative
+/// one starts at most a page above an element, far below 2^64. The step is
+/// signed either way, so the mark is `nusw`, not `nuw`.
+fn last_step(constant: i64, shift: u32) -> Option<i64> {
+    let bytes = constant.checked_mul(1 << shift)?;
+    (bytes != 0 && bytes.unsigned_abs() <= FIRST_PAGE).then_some(bytes)
+}
+
+/// Check mode: `idx`, whose address says it does not wrap, is below the
+/// length the entry window tested.
+pub(super) fn witness(ctx: &mut FnCtx<'_>, storage: &Storage, idx: &str) {
+    if !crate::verify_facts::enabled() {
+        return;
+    }
+    let miss = ctx.new_cold_block("indexed.owner.address_miss");
+    let next = ctx.new_block("indexed.owner.address");
+    let (miss_l, next_l) = (ctx.block_label(miss), ctx.block_label(next));
+    crate::verify_facts::tick(ctx);
+    let len = ctx.block().zext(I32, &storage.len, I64);
+    let ok = ctx.block().icmp_ult(I64, idx, &len);
+    ctx.block().cond_br(&ok, &next_l, &miss_l);
+    ctx.current_block = miss;
+    let site = crate::verify_facts::site_arg(
+        ctx,
+        "an element address of a loop region",
+        crate::verify_facts::Fact::MinimumExtent,
+        &[],
+    );
+    let at = ctx.block().sitofp(I64, idx, DOUBLE);
+    let _ = crate::verify_facts::check(
+        ctx,
+        I32,
+        "perry_wpfacts_check_miss",
+        &[(DOUBLE, &at)],
+        &site,
+    );
+    ctx.block().unreachable();
+    ctx.current_block = next;
+}
+
 fn literal(e: &Expr) -> Option<i64> {
     match e {
         Expr::Integer(n) => Some(*n),
@@ -151,6 +206,11 @@ pub(super) fn linear_value(
 /// each read: there the constant joins the invariant step. Address arithmetic
 /// wraps, so the order does not change the address, and the entry window
 /// proves it inside the receiver.
+///
+/// The last step of a counting loop, its constant, says that it does not wrap
+/// (R-REGION-ADDRESS): it ends at the element, which the entry window puts
+/// inside the storage ([`last_step`]). The steps before may lie anywhere and
+/// say nothing. LLVM then vectorizes without testing the addresses.
 pub(super) fn linear_address(
     ctx: &mut FnCtx<'_>,
     p: &Plan,
@@ -162,7 +222,7 @@ pub(super) fn linear_address(
     let mut form = Linear::default();
     form.add(e, 1);
     let (fixed, varying): (Vec<_>, Vec<_>) =
-        form.terms.into_iter().partition(|(t, _)| p.invariant(t));
+        form.terms.drain(..).partition(|(t, _)| p.invariant(t));
     let constant = (form.constant != 0).then(|| form.constant.to_string());
     let fixed = sum_of(ctx, p, &fixed, values, storage);
     let varying = sum_of(ctx, p, &varying, values, storage);
@@ -171,9 +231,39 @@ pub(super) fn linear_address(
     } else {
         [fixed, varying, constant]
     };
+    let marked = address_enabled(ctx) && !p.single_step;
+    if marked {
+        let mut all = steps.iter().flatten().cloned();
+        let first = all.next().unwrap_or_else(|| "0".to_string());
+        let rest: Vec<_> = all.collect();
+        if rest.is_empty() {
+            return address(ctx, receiver, &first);
+        }
+        if crate::verify_facts::enabled() {
+            let mut whole = first;
+            for step in &rest {
+                whole = ctx.block().add(I64, &whole, step);
+            }
+            witness(ctx, receiver, &whole);
+        }
+    }
+    let last = marked
+        .then(|| last_step(form.constant, super::shift(receiver)))
+        .flatten();
     let mut ptr = ctx.block().inttoptr(I64, &receiver.data);
-    for step in steps.into_iter().flatten() {
-        ptr = advance(ctx, receiver, &ptr, &step);
+    for step in steps
+        .iter()
+        .take(if last.is_some() { 2 } else { 3 })
+        .flatten()
+    {
+        ptr = advance(ctx, receiver, &ptr, step);
+    }
+    if let Some(bytes) = last {
+        let end = ctx.block().fresh_reg();
+        ctx.block().emit_raw(format!(
+            "{end} = getelementptr nusw i8, ptr {ptr}, i64 {bytes}"
+        ));
+        return end;
     }
     ptr
 }
@@ -217,6 +307,9 @@ enum Node<'a> {
     Nested(i64),
     /// An invariant local.
     Local(u32),
+    /// `x & m` or `m & x` with an invariant local `m`: in `0..=m` where `m`
+    /// is no negative int32.
+    Masked(u32),
     /// `left + right`, or `left - right` when `minus`.
     Sum {
         left: &'a Expr,
@@ -253,6 +346,15 @@ impl Plan {
                 minus: matches!(op, BinaryOp::Sub),
             }),
             Expr::Binary {
+                op: BinaryOp::BitAnd,
+                left,
+                right,
+                ..
+            } => [right, left].into_iter().find_map(|m| match m.as_ref() {
+                Expr::LocalGet(id) if self.invariant(m) => Some(Node::Masked(*id)),
+                _ => None,
+            }),
+            Expr::Binary {
                 op: BinaryOp::Mul, ..
             }
             | Expr::MathMin(_)
@@ -268,7 +370,7 @@ impl Plan {
         let bits = match self.node(e)? {
             Node::Static(lo, hi) => bits_of(lo).max(bits_of(hi)),
             Node::Scaled(x, c) => self.window(x)? + bits_of(c),
-            Node::Counter | Node::Nested(_) | Node::Local(_) | Node::Opaque => 32,
+            Node::Counter | Node::Nested(_) | Node::Local(_) | Node::Masked(_) | Node::Opaque => 32,
             Node::Sum { left, right, .. } => self.window(left)?.max(self.window(right)?) + 1,
         };
         (bits <= MAX_BITS).then_some(bits)
@@ -308,27 +410,14 @@ impl Windows<'_> {
             Node::Counter => self.counter.clone(),
             Node::Nested(n) => ("0".into(), n.saturating_sub(1).to_string()),
             Node::Local(id) => {
-                if let Some(v) = self.leaves.get(&id) {
-                    return (v.clone(), v.clone());
-                }
-                // R-REGION-INT-REP: a leaf held as an integer is an int32 by
-                // its range, or its i64 is compared with its own low word.
-                let v = if let Some((min, max)) = self.values[&id].integer_range() {
-                    let wide = self.values[&id].wide(ctx);
-                    if min < f64::from(i32::MIN) || max > f64::from(i32::MAX) {
-                        let low = ctx.block().trunc(I64, &wide, I32);
-                        let back = ctx.block().sext(I32, &low, I64);
-                        let exact = ctx.block().icmp_eq(I64, &wide, &back);
-                        branch_guard(ctx, &exact, self.slow);
-                    }
-                    wide
-                } else {
-                    let n = self.values[&id].f64(ctx);
-                    let v = exact_i32(ctx, &n, self.slow);
-                    ctx.block().sext(I32, &v, I64)
-                };
-                self.leaves.insert(id, v.clone());
+                let v = self.leaf(ctx, id);
                 (v.clone(), v)
+            }
+            Node::Masked(id) => {
+                let mask = self.leaf(ctx, id);
+                let ok = ctx.block().icmp_sge(I64, &mask, "0");
+                branch_guard(ctx, &ok, self.slow);
+                ("0".into(), mask)
             }
             Node::Sum { left, right, minus } => {
                 let (ll, lh) = self.interval(ctx, p, left);
@@ -354,6 +443,31 @@ impl Windows<'_> {
         }
     }
 
+    /// The invariant local `id` as i64, tested once to be an int32.
+    fn leaf(&mut self, ctx: &mut FnCtx<'_>, id: u32) -> String {
+        if let Some(v) = self.leaves.get(&id) {
+            return v.clone();
+        }
+        // R-REGION-INT-REP: a leaf held as an integer is an int32 by
+        // its range, or its i64 is compared with its own low word.
+        let v = if let Some((min, max)) = self.values[&id].integer_range() {
+            let wide = self.values[&id].wide(ctx);
+            if min < f64::from(i32::MIN) || max > f64::from(i32::MAX) {
+                let low = ctx.block().trunc(I64, &wide, I32);
+                let back = ctx.block().sext(I32, &low, I64);
+                let exact = ctx.block().icmp_eq(I64, &wide, &back);
+                branch_guard(ctx, &exact, self.slow);
+            }
+            wide
+        } else {
+            let n = self.values[&id].f64(ctx);
+            let v = exact_i32(ctx, &n, self.slow);
+            ctx.block().sext(I32, &v, I64)
+        };
+        self.leaves.insert(id, v.clone());
+        v
+    }
+
     /// Every value of `index`, and the `reach` elements past it, address an
     /// element of a receiver of `len` elements, or the original loop runs.
     pub(super) fn guard(
@@ -368,10 +482,32 @@ impl Windows<'_> {
         if reach != 0 {
             hi = ctx.block().add(I64, &hi, &reach.to_string());
         }
-        let len = ctx.block().zext(I32, len, I64);
+        let mut len = ctx.block().zext(I32, len, I64);
+        // Negative control: the window admits one element too many.
+        if std::env::var("PERRY_FACTS_SABOTAGE").as_deref() == Ok("regionaddress") {
+            len = ctx.block().add(I64, &len, "1");
+        }
         let low = ctx.block().icmp_sge(I64, &lo, "0");
         let high = ctx.block().icmp_slt(I64, &hi, &len);
         let ok = ctx.block().and(I1, &low, &high);
         branch_guard(ctx, &ok, self.slow);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::last_step;
+
+    #[test]
+    fn a_last_step_of_at_most_a_page_does_not_wrap() {
+        assert_eq!(last_step(4, 2), Some(16));
+        assert_eq!(last_step(-1, 3), Some(-8));
+        assert_eq!(last_step(4096, 0), Some(4096));
+        assert_eq!(last_step(-512, 3), Some(-4096));
+        assert_eq!(last_step(513, 3), None);
+        assert_eq!(last_step(-4097, 0), None);
+        assert_eq!(last_step(0, 2), None);
+        assert_eq!(last_step(i64::MAX, 3), None);
+        assert_eq!(last_step(i64::MIN, 0), None);
     }
 }

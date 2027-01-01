@@ -24,41 +24,47 @@
 //! an input ([`WalkSources`]) and uses each one prepared for the settings
 //! and classification it computes itself, preparing the rest as usual.
 
+use perry_parser::reads::{self, AskPath, Evidence};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 
 use super::super::cjs_wrap::{
+    dead_branches::BranchDefines, extract_builtin_name_literals, extract_loader_call_specifiers,
     extract_require_specifiers, is_commonjs_file, wrap_commonjs_with_addon_paths,
 };
+use super::super::package_wildcard::{PackageWildcard, RequirePackages};
 use super::super::{
-    is_declaration_file, is_in_compile_package, is_in_compile_package_dir,
-    is_in_perry_native_package, is_js_file, is_recognized_text_asset, CompilationContext,
+    CompilationContext, DefineValue, is_declaration_file, is_in_compile_package,
+    is_in_compile_package_dir, is_in_perry_native_package, is_js_file, is_recognized_text_asset,
 };
+use super::ModuleWalk;
 use super::import_helpers::collect_js_module_imports;
-use super::import_meta_require::import_meta_require_may_apply;
+use super::import_meta_require::{import_meta_require_may_apply, name_created_requires};
 use super::json_module::synthesize_json_module;
 use super::node_specifier_literals;
 use super::static_require_transform::transform_static_literal_requires_with_bunfs;
+use super::walk_config::WalkConfig;
 use super::wasm_asset::is_wasm_asset;
 
-/// Classification inputs that importers can extend while the walk runs.
+/// Classification inputs of one module. Importers can extend the last two
+/// while the walk runs.
 pub(super) struct RouteInputs<'a> {
     pub(super) bunfs_root: Option<&'a Path>,
-    pub(super) aot_discovered_modules: &'a HashSet<PathBuf>,
     pub(super) compile_packages: &'a HashSet<String>,
-    pub(super) compile_package_dirs: &'a BTreeSet<PathBuf>,
+    pub(super) is_aot_discovered: bool,
+    pub(super) is_in_compile_package_dir: bool,
 }
 
 impl<'a> RouteInputs<'a> {
-    pub(super) fn of(ctx: &'a CompilationContext) -> Self {
+    pub(super) fn of(unit: &ModuleWalk<'a>, canonical: &Path) -> Self {
         Self {
-            bunfs_root: ctx.bunfs_root.as_deref(),
-            aot_discovered_modules: &ctx.aot_discovered_modules,
-            compile_packages: &ctx.compile_packages,
-            compile_package_dirs: &ctx.compile_package_dirs,
+            bunfs_root: unit.config.bunfs_root,
+            compile_packages: unit.config.compile_packages,
+            is_aot_discovered: unit.view.is_aot_discovered(canonical),
+            is_in_compile_package_dir: unit.view.is_in_compile_package_dir(canonical),
         }
     }
 }
@@ -90,11 +96,11 @@ pub(super) fn route(canonical: &Path, inputs: &RouteInputs) -> Route {
         .bunfs_root
         .is_some_and(|root| canonical.starts_with(root));
     let is_in_compiled_pkg = is_in_bunfs_root
-        || inputs.aot_discovered_modules.contains(canonical)
+        || inputs.is_aot_discovered
         || (is_in_node_modules && is_in_compile_package(canonical, inputs.compile_packages))
         // Excludes nested node_modules/ inside the compiled package (e.g.,
         // @solana/web3.js/node_modules/bs58/ is NOT part of @solana/web3.js).
-        || is_in_compile_package_dir(canonical, inputs.compile_package_dirs)
+        || inputs.is_in_compile_package_dir
         // A file whose canonical path resolves to inside a perry.nativeLibrary package
         // but is NOT under any node_modules/ component (i.e., reached via a file: dep
         // that places the package inside the project root, as in #209 "file:./vendor/bloom/")
@@ -125,40 +131,57 @@ pub(super) fn route(canonical: &Path, inputs: &RouteInputs) -> Route {
 
 /// The settings source preparation reads. All are fixed before the walk.
 pub(super) struct PrepInputs<'a> {
+    pub(super) project_root: &'a Path,
     pub(super) target: Option<&'a str>,
     pub(super) compile_packages: &'a HashSet<String>,
+    pub(super) package_wildcard: Option<&'a PackageWildcard>,
     pub(super) native_addon_paths: &'a BTreeMap<PathBuf, String>,
     pub(super) bunfs_root: Option<&'a Path>,
     pub(super) debug_symbols: bool,
     pub(super) cjs_demanded_exports: &'a BTreeMap<PathBuf, BTreeSet<String>>,
     /// R-CJS-FLAT: the program is CommonJS-closed (the first walk's bit).
     pub(super) cjs_wrap_closed: bool,
+    pub(super) cjs_wrap_reloads: bool,
+    /// Defines that decide which `require` branches are dead.
+    pub(super) defines: BranchDefines<'a>,
 }
 
 impl<'a> PrepInputs<'a> {
-    pub(super) fn of(ctx: &'a CompilationContext, target: Option<&'a str>) -> Self {
+    pub(super) fn of(config: &WalkConfig<'a>, target: Option<&'a str>) -> Self {
         Self {
+            project_root: config.project_root,
             target,
-            compile_packages: &ctx.compile_packages,
-            native_addon_paths: &ctx.native_addon_paths,
-            bunfs_root: ctx.bunfs_root.as_deref(),
-            debug_symbols: ctx.debug_symbols,
-            cjs_demanded_exports: &ctx.cjs_demanded_exports,
-            cjs_wrap_closed: ctx.cjs_wrap_closed,
+            compile_packages: config.compile_packages,
+            package_wildcard: config.package_wildcard,
+            native_addon_paths: config.native_addon_paths,
+            bunfs_root: config.bunfs_root,
+            debug_symbols: config.debug_symbols || config.strict_eval || config.checks_stdlib_uses,
+            cjs_demanded_exports: config.cjs_demanded_exports,
+            cjs_wrap_closed: config.cjs_wrap_closed,
+            cjs_wrap_reloads: config.cjs_wrap_reloads,
+            defines: BranchDefines {
+                expressions: Some(config.parsed_defines),
+                literals: Some(config.define),
+            },
         }
     }
 }
 
 /// Owned copy of [`PrepInputs`] for a walk that prepares modules ahead
 /// (never with `--bunfs-root`), taken when the walk starts.
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq)]
 struct PrepConfig {
+    project_root: PathBuf,
     target: Option<String>,
     compile_packages: HashSet<String>,
+    package_wildcard: Option<PackageWildcard>,
     native_addon_paths: BTreeMap<PathBuf, String>,
     debug_symbols: bool,
     cjs_demanded_exports: BTreeMap<PathBuf, BTreeSet<String>>,
     cjs_wrap_closed: bool,
+    cjs_wrap_reloads: bool,
+    expression_defines: perry_parser::defines::Defines,
+    literal_defines: HashMap<String, DefineValue>,
 }
 
 impl PrepConfig {
@@ -167,34 +190,50 @@ impl PrepConfig {
             return None;
         }
         Some(Self {
+            project_root: ctx.project_root.clone(),
             target: target.map(str::to_string),
             compile_packages: ctx.compile_packages.clone(),
+            package_wildcard: ctx.package_wildcard.clone(),
             native_addon_paths: ctx.native_addon_paths.clone(),
-            debug_symbols: ctx.debug_symbols,
+            debug_symbols: ctx.debug_symbols || ctx.strict_eval || ctx.checks_stdlib_uses(),
             cjs_demanded_exports: ctx.cjs_demanded_exports.clone(),
             cjs_wrap_closed: ctx.cjs_wrap_closed,
+            cjs_wrap_reloads: ctx.cjs_wrap_reloads,
+            expression_defines: ctx.parsed_defines.clone(),
+            literal_defines: ctx.define.clone(),
         })
     }
 
     /// Same settings except, possibly, the demanded CommonJS exports, which
-    /// change only the modules they name, and the closed-world bit, which
-    /// changes only the CommonJS-wrapped modules.
+    /// change only the modules they name, and the closed-world and reload bits,
+    /// which change only the CommonJS-wrapped modules.
     fn same_except_demand(&self, other: &Self) -> bool {
-        self.target == other.target
+        self.project_root == other.project_root
+            && self.target == other.target
             && self.compile_packages == other.compile_packages
+            && self.package_wildcard == other.package_wildcard
             && self.native_addon_paths == other.native_addon_paths
             && self.debug_symbols == other.debug_symbols
+            && self.expression_defines == other.expression_defines
+            && self.literal_defines == other.literal_defines
     }
 
     fn inputs(&self) -> PrepInputs<'_> {
         PrepInputs {
+            project_root: &self.project_root,
             target: self.target.as_deref(),
             compile_packages: &self.compile_packages,
+            package_wildcard: self.package_wildcard.as_ref(),
             native_addon_paths: &self.native_addon_paths,
             bunfs_root: None,
             debug_symbols: self.debug_symbols,
             cjs_demanded_exports: &self.cjs_demanded_exports,
             cjs_wrap_closed: self.cjs_wrap_closed,
+            cjs_wrap_reloads: self.cjs_wrap_reloads,
+            defines: BranchDefines {
+                expressions: Some(&self.expression_defines),
+                literals: Some(&self.literal_defines),
+            },
         }
     }
 }
@@ -210,6 +249,15 @@ pub(super) struct PrepClass {
     pub(super) is_text: bool,
     /// The module is the compile-time entry (`require.main`).
     pub(super) is_entry: bool,
+}
+
+impl PrepClass {
+    /// The file's own text is program code. A JSON or text module's text is
+    /// data: `require('./x.node')` or `import.meta.require` in it names
+    /// nothing to load, and it need not parse as a program.
+    pub(super) fn is_code(&self) -> bool {
+        !self.is_json && !self.is_text
+    }
 }
 
 /// A module's source ready for parsing, with the context effects the walk
@@ -230,9 +278,13 @@ pub(super) struct PreparedSource {
     /// The wrapped source under `PERRY_DEBUG_CJS_WRAP`, printed by the walk
     /// last.
     pub(super) wrap_dump: Option<String>,
-    /// Built-in modules named by literal `require()` or `getBuiltinModule`
-    /// sites that need the stdlib, in source order (`node:` stripped).
+    /// Built-in modules named by literal `require()`, `createRequire()()` or
+    /// `getBuiltinModule` sites that need the stdlib, in source order
+    /// (`node:` stripped).
     pub(super) stdlib_modules: Vec<String>,
+    /// The literals that can name a builtin to load: an argument of a
+    /// `createRequire()` function, any builtin's name beside `getBuiltinModule`.
+    pub(super) loader_call_specifiers: Vec<String>,
     /// Lines before the original body in the wrapped source, for debug
     /// locations (`--debug-symbols` on a wrapped module only).
     pub(super) debug_prefix_line_count: Option<u32>,
@@ -259,7 +311,7 @@ pub(super) fn prepare_from_raw(
     canonical: &Path,
     class: PrepClass,
     inputs: &PrepInputs,
-) -> Result<PreparedSource> {
+) -> Result<Box<PreparedSource>> {
     // JSON module import: turn the data file into a native ESM module whose
     // default export is the parsed value.
     let raw_source = if class.is_json {
@@ -279,6 +331,10 @@ pub(super) fn prepare_from_raw(
             )
         })?;
         format!("export default {};\n", literal)
+    } else if let Some(text) = raw_source.strip_prefix('\u{feff}') {
+        // SWC counts its bytes from after the byte order mark; `toString` and
+        // the diagnostics read this text at its spans.
+        text.to_string()
     } else {
         raw_source
     };
@@ -299,6 +355,10 @@ pub(super) fn prepare_from_raw(
             .extension()
             .and_then(|extension| extension.to_str())
             == Some("cjs");
+    // Before the wrap, whose own text uses `createRequire` and names every
+    // builtin module.
+    let mut loader_call_specifiers = extract_loader_call_specifiers(&raw_source);
+    loader_call_specifiers.extend(extract_builtin_name_literals(&raw_source));
     let was_cjs_wrapped = !perry_hir::NATIVE_FRONTEND_HOST
         && class.wrap_eligible
         && (is_cjs_entry || is_commonjs_file(&raw_source, canonical));
@@ -306,6 +366,11 @@ pub(super) fn prepare_from_raw(
         super::worker_url::cjs_filenames(&raw_source, canonical)
     } else {
         Vec::new()
+    };
+    let raw_source = if cfg!(windows) && was_cjs_wrapped {
+        super::super::cjs_wrap::slash_relative_requires(raw_source)
+    } else {
+        raw_source
     };
     let class_family_syntax = Some(super::super::cjs_wrap::family_syntax::analyze_path(
         &raw_source,
@@ -323,12 +388,21 @@ pub(super) fn prepare_from_raw(
         let (wrapped, body_off) = wrap_commonjs_with_addon_paths(
             &raw_source,
             canonical,
-            inputs.target,
-            class.is_entry,
-            Some(inputs.compile_packages),
-            Some(inputs.native_addon_paths),
-            inputs.cjs_demanded_exports.get(canonical),
-            inputs.cjs_wrap_closed,
+            crate::commands::compile::cjs_wrap::WrapOptions {
+                target: inputs.target,
+                is_entry_module: class.is_entry,
+                compile_packages: Some(RequirePackages {
+                    listed: inputs.compile_packages,
+                    wildcard: inputs.package_wildcard,
+                    project_root: Some(inputs.project_root),
+                    bunfs_root: inputs.bunfs_root,
+                }),
+                native_addon_paths: Some(inputs.native_addon_paths),
+                demanded_exports: inputs.cjs_demanded_exports.get(canonical),
+                closed_program: inputs.cjs_wrap_closed,
+                reloads: inputs.cjs_wrap_reloads,
+                defines: inputs.defines,
+            },
             &mut messages,
             Some(&mut computed_require_warnings),
         );
@@ -358,17 +432,22 @@ pub(super) fn prepare_from_raw(
     // delta to the prefix so the wrapped-line → original-line subtraction is
     // computed against the FINAL parsed source.
     let lines_before_transform = source.bytes().filter(|&b| b == b'\n').count();
-    let source = if perry_hir::NATIVE_FRONTEND_HOST {
-        source
+    let (source, required) = if perry_hir::NATIVE_FRONTEND_HOST {
+        (source, HashSet::new())
     } else {
         transform_static_literal_requires_with_bunfs(
             &source,
             inputs.compile_packages,
             canonical.parent().unwrap_or_else(|| Path::new(".")),
-            &canonical,
+            canonical,
             inputs.bunfs_root,
             !was_cjs_wrapped,
         )
+    };
+    let source = if was_cjs_wrapped || required.is_empty() {
+        source
+    } else {
+        name_created_requires(source, canonical, inputs.bunfs_root, &required)
     };
     // #8547: a builtin reached through `require("http")` never appears in the
     // ESM import walk, so `needs_stdlib` stayed false, the link came out
@@ -380,7 +459,10 @@ pub(super) fn prepare_from_raw(
     // sites, which is what `extract_require_specifiers` already finds for CJS
     // wrapping. Dynamic `require(someVar)` stays undetectable and unchanged.
     let mut stdlib_modules = Vec::new();
-    for spec in extract_require_specifiers(&source) {
+    for spec in extract_require_specifiers(&source)
+        .into_iter()
+        .chain(loader_call_specifiers.iter().cloned())
+    {
         if perry_hir::requires_stdlib(&spec) {
             stdlib_modules.push(spec.strip_prefix("node:").unwrap_or(&spec).to_string());
         }
@@ -388,7 +470,8 @@ pub(super) fn prepare_from_raw(
     // #11616: the same for `process.getBuiltinModule(id)` — a module asked for
     // by name was never imported, so auto-optimize stripped it and its methods
     // returned `undefined`. The id is a runtime string; take every quoted
-    // `node:` literal in a module that mentions `getBuiltinModule`.
+    // `node:` literal in a module that mentions `getBuiltinModule`. The names
+    // without the prefix are in the list above.
     if source.contains("getBuiltinModule") {
         for spec in node_specifier_literals(&source) {
             if perry_hir::requires_stdlib(spec) {
@@ -404,7 +487,7 @@ pub(super) fn prepare_from_raw(
         }
         _ => None,
     };
-    Ok(PreparedSource {
+    Ok(Box::new(PreparedSource {
         class_family_syntax,
         source,
         was_cjs_wrapped,
@@ -413,12 +496,14 @@ pub(super) fn prepare_from_raw(
         computed_require_warnings,
         wrap_dump,
         stdlib_modules,
+        loader_call_specifiers,
         debug_prefix_line_count,
-    })
+    }))
 }
 
 /// Whether to keep where each CommonJS module body lands in its wrapped text:
-/// for source locations (`--debug-symbols`), and with the facts dump on, so
+/// for source locations (`--debug-symbols`, `perry.eval = "error"`), for the checks of what a
+/// module calls, and with the facts dump on, so
 /// the ledger maps its wrapped-coordinate sites back to the source
 /// (`W` records of the dump; nothing is emitted without the dump).
 fn capture_wrap_offsets(debug_symbols: bool) -> bool {
@@ -440,7 +525,7 @@ pub(super) enum ReadSource {
         require_specs: Vec<String>,
         /// The relative `require` targets with a `.node` extension, in order.
         node_targets: Vec<PathBuf>,
-        prepared: Result<PreparedSource>,
+        prepared: Result<Box<PreparedSource>>,
     },
 }
 
@@ -452,16 +537,20 @@ pub(super) fn prepare_plain(
     inputs: &PrepInputs,
 ) -> Result<ReadSource> {
     debug_assert!(inputs.bunfs_root.is_none());
-    let raw_source = std::fs::read_to_string(canonical)
+    let raw_source = reads::read_to_string(canonical)
         .map_err(|e| anyhow!("Failed to read {}: {}", canonical.display(), e))?;
-    if import_meta_require_may_apply(&raw_source) {
+    if class.is_code() && import_meta_require_may_apply(&raw_source) {
         return Ok(ReadSource::NeedsWalk(raw_source));
     }
     // CJS wrapping consumes literal `require()` sites and replaces them with
     // generated loader calls. The walk queues native targets before that
     // rewrite so the graph still authenticates and packages the selected
     // `.node` binary.
-    let require_specs = extract_require_specifiers(&raw_source);
+    let require_specs = if class.is_code() {
+        extract_require_specifiers(&raw_source)
+    } else {
+        Vec::new()
+    };
     let node_targets = require_specs
         .iter()
         .filter_map(|specifier| {
@@ -484,6 +573,8 @@ pub(super) struct Prefetched {
     /// The classification the source was prepared for.
     pub(super) class: PrepClass,
     pub(super) read: Result<ReadSource>,
+    /// The file system questions `read` rests on.
+    pub(super) evidence: Evidence,
 }
 
 impl Prefetched {
@@ -491,7 +582,7 @@ impl Prefetched {
         match &self.read {
             Ok(ReadSource::NeedsWalk(raw)) => raw.len(),
             Ok(ReadSource::Prepared { prepared, .. }) => {
-                prepared.as_ref().map_or(0, PreparedSource::bytes)
+                prepared.as_ref().map_or(0, |prepared| prepared.bytes())
             }
             Err(_) => 0,
         }
@@ -522,8 +613,13 @@ pub(super) struct PrepSettings {
     entry_canonical: Option<PathBuf>,
     aot_discovered_modules: HashSet<PathBuf>,
     compile_package_dirs: BTreeSet<PathBuf>,
+    /// The walk is recorded: a result carries what its preparation asked.
+    recorded: bool,
     /// Modules an earlier walk prepared, which this walk takes from there.
     earlier: HashSet<PathBuf>,
+    /// Modules the walk takes over from an earlier build unless their files
+    /// changed, and then it submits them itself: no guess needs one prepared.
+    entered_before: HashSet<PathBuf>,
 }
 
 impl PrepSettings {
@@ -538,10 +634,12 @@ impl PrepSettings {
             entry_canonical: ctx.entry_canonical.clone(),
             aot_discovered_modules: ctx.aot_discovered_modules.clone(),
             compile_package_dirs: ctx.compile_package_dirs.clone(),
+            recorded: ctx.walk_records.is_some(),
             earlier: match sources {
                 WalkSources::Reuse(earlier) => earlier.modules.keys().cloned().collect(),
                 WalkSources::Keep(_) => HashSet::new(),
             },
+            entered_before: super::record::entered_before(ctx),
         })
     }
 
@@ -558,9 +656,12 @@ impl PrepSettings {
             canonical,
             &RouteInputs {
                 bunfs_root: None,
-                aot_discovered_modules: &self.aot_discovered_modules,
                 compile_packages: &self.config.compile_packages,
-                compile_package_dirs: &self.compile_package_dirs,
+                is_aot_discovered: self.aot_discovered_modules.contains(canonical),
+                is_in_compile_package_dir: is_in_compile_package_dir(
+                    canonical,
+                    &self.compile_package_dirs,
+                ),
             },
         );
         if route.should_use_js_runtime {
@@ -572,9 +673,13 @@ impl PrepSettings {
             is_text: is_recognized_text_asset(canonical),
             is_entry: self.entry_canonical.as_deref() == Some(canonical),
         };
+        let (read, evidence) = Evidence::of(self.recorded, || {
+            prepare_plain(canonical, class, &self.config.inputs())
+        });
         Some(Prefetched {
             class,
-            read: prepare_plain(canonical, class, &self.config.inputs()),
+            read,
+            evidence,
         })
     }
 }
@@ -584,7 +689,9 @@ enum KeptSource {
     Prepared {
         class: PrepClass,
         read: KeptRead,
-        prepared: PreparedSource,
+        prepared: Box<PreparedSource>,
+        /// The file system questions the preparation asked.
+        evidence: Evidence,
     },
     // The module's semantic syntax, before context-dependent re-lowering.
     // Its build-time effects have already happened in this compilation.
@@ -630,7 +737,13 @@ impl PreparedSources {
 
     /// Record `read`, prepared for `class` with the settings the walk
     /// started with (see [`WalkSources::start`]).
-    pub(super) fn keep(&mut self, canonical: &Path, class: PrepClass, read: &ReadSource) {
+    pub(super) fn keep(
+        &mut self,
+        canonical: &Path,
+        class: PrepClass,
+        read: &ReadSource,
+        evidence: Evidence,
+    ) {
         if self.config.is_none() {
             return;
         }
@@ -649,6 +762,7 @@ impl PreparedSources {
                         node_targets: node_targets.clone(),
                     },
                     prepared: prepared.clone(),
+                    evidence,
                 },
             );
         }
@@ -662,6 +776,7 @@ impl PreparedSources {
         class: PrepClass,
         raw_source: String,
         prepared: &PreparedSource,
+        evidence: Evidence,
     ) {
         if self.config.is_none() {
             return;
@@ -671,7 +786,8 @@ impl PreparedSources {
             KeptSource::Prepared {
                 class,
                 read: KeptRead::AfterRewrite { raw_source },
-                prepared: prepared.clone(),
+                prepared: Box::new(prepared.clone()),
+                evidence,
             },
         );
     }
@@ -680,7 +796,11 @@ impl PreparedSources {
     /// it was prepared for `class` (the settings were checked when the walk
     /// started). A source prepared after the rewrite stays for
     /// [`Self::take_after_rewrite`].
-    pub(super) fn take(&mut self, canonical: &Path, class: PrepClass) -> Option<ReadSource> {
+    pub(super) fn take(
+        &mut self,
+        canonical: &Path,
+        class: PrepClass,
+    ) -> Option<(ReadSource, Evidence)> {
         if !matches!(
             self.modules.get(canonical)?,
             KeptSource::Prepared {
@@ -698,15 +818,17 @@ impl PreparedSources {
                     node_targets,
                 },
             prepared,
+            evidence,
         } = self.modules.remove(canonical)?
         else {
             unreachable!("checked above");
         };
-        (kept_class == class).then(|| ReadSource::Prepared {
+        let read = ReadSource::Prepared {
             require_specs,
             node_targets,
             prepared: Ok(prepared),
-        })
+        };
+        (kept_class == class).then_some((read, evidence))
     }
 
     /// Take the source the earlier walk prepared for `canonical` after the
@@ -717,7 +839,7 @@ impl PreparedSources {
         canonical: &Path,
         class: PrepClass,
         raw_source: &str,
-    ) -> Option<PreparedSource> {
+    ) -> Option<(Box<PreparedSource>, Evidence)> {
         if matches!(self.modules.get(canonical)?, KeptSource::Normalized { .. }) {
             return None;
         }
@@ -729,7 +851,8 @@ impl PreparedSources {
                         raw_source: kept_raw,
                     },
                 prepared,
-            } if kept_class == class && kept_raw == raw_source => Some(prepared),
+                evidence,
+            } if kept_class == class && kept_raw == raw_source => Some((prepared, evidence)),
             _ => None,
         }
     }
@@ -768,7 +891,10 @@ impl PreparedSources {
             unreachable!("checked above")
         };
         if prepared_source != source {
-            return Err(anyhow!("prepared source of {} changed after macro expansion; build-time effects cannot be repeated", canonical.display()));
+            return Err(anyhow!(
+                "prepared source of {} changed after macro expansion; build-time effects cannot be repeated",
+                canonical.display()
+            ));
         }
         Ok(Some(module))
     }
@@ -805,9 +931,10 @@ impl WalkSources<'_> {
                     (Some(new), Some(old)) if new.same_except_demand(old) => {
                         // Re-prepare only the modules whose demanded exports
                         // changed, and every CommonJS-wrapped one when the
-                        // closed-world bit changed; every other kept source
+                        // closed-world or reload bit changed; every other kept source
                         // still applies.
-                        let bit_changed = new.cjs_wrap_closed != old.cjs_wrap_closed;
+                        let bit_changed = new.cjs_wrap_closed != old.cjs_wrap_closed
+                            || new.cjs_wrap_reloads != old.cjs_wrap_reloads;
                         sources.modules.retain(|path, phase| {
                             matches!(phase, KeptSource::Normalized { .. })
                                 || (new.cjs_demanded_exports.get(path)
@@ -836,6 +963,13 @@ enum Slot {
     Taken,
 }
 
+/// Who asked for a path to be prepared.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AskedBy {
+    Walk,
+    Guess,
+}
+
 #[derive(Default)]
 struct State {
     /// Paths the walk pushed; the last pushed is the walk's next pop.
@@ -847,6 +981,13 @@ struct State {
     slots: HashMap<PathBuf, Slot>,
     ready_bytes: usize,
     finished: bool,
+}
+
+impl State {
+    fn next(&mut self) -> Option<(PathBuf, AskedBy)> {
+        let walk = self.walk_queue.pop().map(|path| (path, AskedBy::Walk));
+        walk.or_else(|| Some((self.guess_queue.pop()?, AskedBy::Guess)))
+    }
 }
 
 /// Modules prepared ahead of one walk. Lives for that walk only.
@@ -933,19 +1074,16 @@ impl SourcePrefetch {
 
     pub(super) fn work(&self, settings: &PrepSettings) {
         loop {
-            let path = {
+            let (path, asked_by) = {
                 let mut state = self.lock();
                 loop {
                     if state.finished {
                         return;
                     }
-                    if state.ready_bytes <= READY_BYTES_LIMIT {
-                        if let Some(path) = state.walk_queue.pop() {
-                            break path;
-                        }
-                        if let Some(path) = state.guess_queue.pop() {
-                            break path;
-                        }
+                    if state.ready_bytes <= READY_BYTES_LIMIT
+                        && let Some(next) = state.next()
+                    {
+                        break next;
                     }
                     state = self
                         .changed
@@ -953,51 +1091,74 @@ impl SourcePrefetch {
                         .unwrap_or_else(|poison| poison.into_inner());
                 }
             };
-            let Ok(canonical) = path.canonicalize() else {
-                continue;
-            };
-            {
-                let mut state = self.lock();
-                if state.slots.contains_key(&canonical) {
-                    continue;
-                }
-                state
-                    .slots
-                    .insert(canonical.clone(), Slot::InFlight { released: false });
-            }
-            // A panic here is the walk's to report: it prepares the module
-            // inline, the same function on the same input.
-            let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                settings.prefetch(&canonical)
-            }))
-            .ok()
-            .flatten();
-            // The module's own relative imports are likely the walk's next
-            // modules. A wrong guess costs only work: results are keyed by
-            // canonical path and are pure functions of it.
-            let guesses = match &value {
-                Some(Prefetched {
-                    read:
-                        Ok(ReadSource::Prepared {
-                            prepared: Ok(prepared),
-                            ..
-                        }),
-                    ..
-                }) => collect_js_module_imports(&canonical, &prepared.source),
-                _ => Vec::new(),
-            };
-            let mut state = self.lock();
-            if let Some(slot) = state.slots.get_mut(&canonical) {
-                if matches!(slot, Slot::InFlight { released: true }) {
-                    *slot = Slot::Taken;
-                } else {
-                    let bytes = value.as_ref().map_or(0, Prefetched::bytes);
-                    *slot = Slot::Ready(value.map(Box::new), bytes);
-                    state.ready_bytes += bytes;
-                }
-            }
-            state.guess_queue.extend(guesses.into_iter().rev());
-            self.changed.notify_all();
+            self.prepare(settings, &path, asked_by);
         }
     }
+
+    fn prepare(&self, settings: &PrepSettings, path: &Path, asked_by: AskedBy) {
+        let Ok(canonical) = path.ask_canonicalize() else {
+            return;
+        };
+        if asked_by == AskedBy::Guess && settings.entered_before.contains(&canonical) {
+            return;
+        }
+        {
+            let mut state = self.lock();
+            if state.slots.contains_key(&canonical) {
+                return;
+            }
+            state
+                .slots
+                .insert(canonical.clone(), Slot::InFlight { released: false });
+        }
+        // A panic here is the walk's to report: it prepares the module
+        // inline, the same function on the same input.
+        let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            settings.prefetch(&canonical)
+        }))
+        .ok()
+        .flatten();
+        // The module's own relative imports are likely the walk's next
+        // modules. A wrong guess costs only work: results are keyed by
+        // canonical path and are pure functions of it.
+        let guesses = match &value {
+            Some(Prefetched {
+                read:
+                    Ok(ReadSource::Prepared {
+                        prepared: Ok(prepared),
+                        ..
+                    }),
+                ..
+            }) => collect_js_module_imports(&canonical, &prepared.source),
+            _ => Vec::new(),
+        };
+        let mut state = self.lock();
+        if let Some(slot) = state.slots.get_mut(&canonical) {
+            if matches!(slot, Slot::InFlight { released: true }) {
+                *slot = Slot::Taken;
+            } else {
+                let bytes = value.as_ref().map_or(0, Prefetched::bytes);
+                *slot = Slot::Ready(value.map(Box::new), bytes);
+                state.ready_bytes += bytes;
+            }
+        }
+        state.guess_queue.extend(guesses.into_iter().rev());
+        self.changed.notify_all();
+    }
+}
+
+/// The files prepared for a walk that submits `submitted` and claims none.
+#[cfg(test)]
+pub(super) fn prepared_from(settings: &PrepSettings, submitted: &[PathBuf]) -> Vec<PathBuf> {
+    let prefetch = SourcePrefetch::default();
+    prefetch.submit(submitted);
+    loop {
+        let next = prefetch.lock().next();
+        let Some((path, asked_by)) = next else {
+            break;
+        };
+        prefetch.prepare(settings, &path, asked_by);
+    }
+    let state = prefetch.lock();
+    state.slots.keys().cloned().collect()
 }

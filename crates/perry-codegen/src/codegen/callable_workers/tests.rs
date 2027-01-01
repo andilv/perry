@@ -15,8 +15,8 @@ fn callable_workers_preserve_fixed_generator_controls() {
     let mut hir =
         perry_hir::lower_module(&ast, "generator-workers", "generator-workers.ts").unwrap();
     perry_transform::transform_generators_without_private_frames(&mut hir);
-    // Four workers split 65 closures into chunks of 17. The wrapper is the
-    // last closure in the first chunk; its resume body starts the next one.
+    // The calling thread lowers up to the wrapper and a helper starts with
+    // its resume body, or the other way round, wherever the two meet.
     assert_eq!(
         perry_hir::emitted_closures::emitted_closures(&hir).len(),
         65
@@ -37,6 +37,9 @@ fn callable_workers_preserve_fixed_generator_controls() {
     assert!(String::from_utf8_lossy(&serial).contains("fptosi double"));
     assert_same(&serial, &compile(4));
     assert_same(&serial, &compile(3));
+    for helped in 44..=52 {
+        assert_same(&serial, &with_helped(helped, || compile(4)));
+    }
 }
 
 fn module() -> perry_hir::Module {
@@ -57,6 +60,10 @@ fn module() -> perry_hir::Module {
              method(x: any) {{ return x.name + this.value; }} \
              static tag() {{ return 'shared'; }} }}\n"
         ));
+    }
+    // A site global of its own in every callback: a declared accessor global.
+    for i in 0..72 {
+        source.push_str(&format!("const now{i} = () => [performance, {i}];\n"));
     }
     source.push_str("console.log(fn0(cb0), new C0(1).method({ name: 'ok' }));");
     let parsed = perry_parser::parse_typescript(&source, "callable-workers.ts").unwrap();
@@ -88,10 +95,106 @@ fn callable_workers_preserve_serial_ir() {
     );
     assert!(
         text.contains("perry_regexp_site_"),
-        "site relocation must be live"
+        "site globals must be live"
     );
     assert!(text.contains(".str."), "literal relocation must be live");
-    assert!(!text.contains("__perry_callable_site_"));
+    // Whatever a site global's family is, it has one definition per name.
+    let mut defined = std::collections::HashSet::new();
+    for name in text
+        .lines()
+        .filter_map(|line| line.strip_prefix('@')?.split_once(" = "))
+        .map(|(name, _)| name)
+    {
+        assert!(defined.insert(name), "@{name} is defined twice");
+    }
+    assert!(
+        defined
+            .iter()
+            .filter(|n| n.starts_with("perry_gacc_site_"))
+            .count()
+            >= 72,
+        "the accessor-global sites must be live"
+    );
+}
+
+/// The bodies of a module's text, by symbol.
+fn bodies(ir: &[u8]) -> std::collections::BTreeMap<String, String> {
+    let text = std::str::from_utf8(ir).unwrap();
+    let mut bodies = std::collections::BTreeMap::new();
+    let mut open: Option<(String, String)> = None;
+    for line in text.lines() {
+        if line.starts_with("define ") {
+            let name = line.split_once('@').unwrap().1;
+            open = Some((name.split('(').next().unwrap().into(), String::new()));
+        }
+        if let Some((_, body)) = &mut open {
+            body.push_str(line);
+            body.push('\n');
+        }
+        if line == "}" {
+            let (name, body) = open.take().expect("a body is open");
+            assert!(bodies.insert(name, body).is_none());
+        }
+    }
+    bodies
+}
+
+/// One more local or one more property read in ONE function leaves the text of
+/// every other function alone, whoever lowers it.
+#[test]
+fn an_edit_changes_the_text_of_its_own_function_only() {
+    let source = |edit: &str| {
+        let mut source = String::new();
+        for i in 0..72 {
+            let edit = if i == 30 { edit } else { "" };
+            source.push_str(&format!(
+                "function fn{i}(x: any, y: any) {{ {edit} const o = {{ name: y }}; \
+                 const cb = (z: any, w: any) => [z.name, w, x, /ok/.test(w), z[w]]; \
+                 x.name = y; return [x.name, x[y], cb(o, x), performance]; }}\n"
+            ));
+        }
+        source.push_str("console.log(");
+        for i in 0..72 {
+            source.push_str(&format!("fn{i}({{ name: 1 }}, 'name'), "));
+        }
+        source.push_str("0);\n");
+        source
+    };
+    let compile = |edit: &str, jobs| {
+        let ast = perry_parser::parse_typescript(&source(edit), "one-edit.ts").unwrap();
+        let hir = perry_hir::lower_module(&ast, "one-edit", "one-edit.ts").unwrap();
+        let ir = with_jobs(jobs, || {
+            crate::compile_module(
+                &hir,
+                crate::CompileOptions {
+                    emit_ir_only: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        });
+        bodies(&ir)
+    };
+    for jobs in [1, 4] {
+        let before = compile("", jobs);
+        for edit in ["const added = y; if (added === 1) return added;", "x.name;"] {
+            let after = compile(edit, jobs);
+            assert!(
+                before.keys().eq(after.keys()),
+                "{edit}: no function is added or renamed"
+            );
+            let changed: Vec<_> = before
+                .iter()
+                .filter(|(name, body)| after[*name] != **body)
+                .map(|(name, _)| name.as_str())
+                .collect();
+            assert!(!changed.is_empty(), "{edit}: the edited function changes");
+            assert!(
+                changed.iter().all(|name| name.contains("__fn30")),
+                "{edit}, {jobs} jobs: {changed:?}"
+            );
+        }
+    }
 }
 
 /// Dead-body removal reads the module's body classifications while each
@@ -209,34 +312,42 @@ fn owned_function_roundtrip_keeps_builder_state() {
     assert_eq!(before, restored.to_ir());
 }
 
+/// Wait until `ready`, at most half a minute.
+fn wait_until(ready: impl Fn() -> bool) {
+    let started = std::time::Instant::now();
+    while !ready() && started.elapsed().as_secs() < 30 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn callable_lowering_uses_multiple_owned_workers() {
     let owners = std::sync::Mutex::new(std::collections::HashSet::new());
     let mut module = LlModule::new("x86_64-unknown-linux-gnu");
     let mut strings = StringPool::new();
     let items: Vec<u32> = (0..72).collect();
+    let lower_item = |module: &mut LlModule, strings: &mut StringPool, id: &u32| {
+        owners.lock().unwrap().insert(std::thread::current().id());
+        // The calling thread is one of the four.
+        wait_until(|| owners.lock().unwrap().len() == 4);
+        let index = strings.intern(&format!("literal{}", id % 7));
+        let global = strings.entry(index).handle_global.clone();
+        let f = module.define_function(format!("f{id}"), crate::types::DOUBLE, vec![]);
+        let block = f.create_block("entry");
+        let value = block.load(crate::types::DOUBLE, &format!("@{global}"));
+        block.ret(crate::types::DOUBLE, &value);
+        Ok(())
+    };
+    // The first two helpers take 18 and 13 items and leave the rest to the
+    // third and the calling thread.
     with_jobs(4, || {
-        lower(
-            &mut module,
-            &mut strings,
-            &items,
-            true,
-            |module, strings, id| {
-                owners.lock().unwrap().insert(std::thread::current().id());
-                let index = strings.intern(&format!("literal{}", id % 7));
-                let global = strings.entry(index).handle_global.clone();
-                let f = module.define_function(format!("f{id}"), crate::types::DOUBLE, vec![]);
-                let block = f.create_block("entry");
-                let value = block.load(crate::types::DOUBLE, &format!("@{global}"));
-                block.ret(crate::types::DOUBLE, &value);
-                Ok(())
-            },
-            |_| {},
-        )
+        with_helped(24, || {
+            lower(&mut module, &mut strings, &items, true, lower_item, |_| {})
+        })
     })
     .unwrap();
     assert_eq!(
-        owners.into_inner().unwrap().len(),
+        owners.lock().unwrap().len(),
         4,
         "parallel path must be live"
     );
@@ -247,42 +358,119 @@ fn callable_lowering_uses_multiple_owned_workers() {
         "group-local literals must coalesce in serial order"
     );
     let ir = module.to_ir();
-    assert!(ir.contains("define double @f71"));
+    let at = |id: u32| ir.find(&format!("define double @f{id}(")).expect("body");
+    assert!((1..72).all(|id| at(id - 1) < at(id)), "source order");
 }
 
+/// The module's IR does not depend on where the calling thread and the
+/// helpers meet, nor on how many helpers there are.
 #[test]
-fn a_failed_worker_still_hands_over_its_unknown_ui_calls() {
-    crate::unknown_ui_calls::begin_module();
+fn callable_workers_preserve_serial_ir_wherever_they_meet() {
+    let hir = module();
+    let compile = |jobs, helped| {
+        with_jobs(jobs, || {
+            with_helped(helped, || {
+                crate::compile_module(
+                    &hir,
+                    crate::CompileOptions {
+                        emit_ir_only: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            })
+        })
+    };
+    let serial = compile(1, 0);
+    for jobs in [2, 4, 8] {
+        for helped in [0, 1, 20, 50, usize::MAX] {
+            assert_same(&serial, &compile(jobs, helped));
+        }
+    }
+}
+
+/// A module that starts while every CPU slot is taken gets a helper when one
+/// becomes free, and never more threads than slots.
+#[test]
+fn a_helper_joins_when_a_slot_becomes_free() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let budget = std::sync::Arc::new(crate::workers::CodegenBudget::new(2, 8 << 30));
+    let _own = budget.acquire(1 << 20);
+    let other = std::sync::Mutex::new(Some(budget.acquire(1 << 20)));
+    let owners = std::sync::Mutex::new(std::collections::HashSet::new());
+    let (running, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let caller = std::thread::current().id();
+    let items: Vec<u32> = (0..256).collect();
     let mut module = LlModule::new("x86_64-unknown-linux-gnu");
     let mut strings = StringPool::new();
-    let items: Vec<u32> = (0..72).collect();
-    let err = with_jobs(4, || {
-        lower(
-            &mut module,
-            &mut strings,
-            &items,
-            true,
-            |_, _, id| match id {
-                0 => {
-                    crate::unknown_ui_calls::record("failedWorkerCall", 0);
-                    anyhow::bail!("argument failed")
-                }
-                71 => {
-                    crate::unknown_ui_calls::record("lastWorkerCall", 0);
-                    Ok(())
-                }
-                _ => Ok(()),
-            },
-            |_| {},
-        )
+    crate::workers::with_budget(&budget, 1 << 20, || {
+        with_jobs(8, || {
+            with_helped(0, || {
+                lower(
+                    &mut module,
+                    &mut strings,
+                    &items,
+                    true,
+                    |_, _, id| {
+                        most.fetch_max(running.fetch_add(1, SeqCst) + 1, SeqCst);
+                        owners.lock().unwrap().insert(std::thread::current().id());
+                        if *id == 10 {
+                            assert_eq!(owners.lock().unwrap().len(), 1, "no slot is free yet");
+                            drop(other.lock().unwrap().take());
+                        }
+                        if *id == 11 && std::thread::current().id() == caller {
+                            wait_until(|| owners.lock().unwrap().len() == 2);
+                        }
+                        running.fetch_sub(1, SeqCst);
+                        Ok(())
+                    },
+                    |_| {},
+                )
+            })
+        })
     })
-    .unwrap_err();
-    assert_eq!(err.to_string(), "argument failed");
-    let msg = crate::unknown_ui_calls::finish_module()
-        .unwrap_err()
-        .to_string();
-    assert!(msg.contains("'failedWorkerCall'"), "{msg}");
-    assert!(msg.contains("'lastWorkerCall'"), "{msg}");
+    .unwrap();
+    assert_eq!(owners.lock().unwrap().len(), 2, "a helper joined");
+    assert!(most.load(SeqCst) <= 2, "one thread per slot");
+}
+
+/// The module's error is the first one in the order of the items, with the
+/// unknown perry/ui calls up to it, whoever lowered them: what the serial
+/// loop reports.
+#[test]
+fn a_failed_helper_reports_what_the_serial_loop_does() {
+    let report = |jobs| {
+        crate::unknown_ui_calls::begin_module();
+        let mut module = LlModule::new("x86_64-unknown-linux-gnu");
+        let mut strings = StringPool::new();
+        let items: Vec<u32> = (0..72).collect();
+        let err = with_jobs(jobs, || {
+            lower(
+                &mut module,
+                &mut strings,
+                &items,
+                true,
+                |_, _, id| match id {
+                    3 | 40 | 71 => {
+                        crate::unknown_ui_calls::record(&format!("call{id}"), 0);
+                        anyhow::ensure!(*id != 71, "last argument failed");
+                        Ok(())
+                    }
+                    41 => anyhow::bail!("argument failed"),
+                    _ => Ok(()),
+                },
+                |_| {},
+            )
+        })
+        .unwrap_err();
+        let calls = crate::unknown_ui_calls::finish_module().unwrap_err();
+        (err.to_string(), calls.to_string())
+    };
+    let serial = report(1);
+    assert_eq!(serial.0, "argument failed");
+    assert!(serial.1.contains("'call3'") && serial.1.contains("'call40'"));
+    assert!(!serial.1.contains("'call71'"));
+    assert_eq!(report(4), serial);
 }
 
 fn assert_same(expected: &[u8], actual: &[u8]) {
@@ -320,7 +508,7 @@ fn callable_preinline_budget_uses_serial_symbol_lengths() {
         assert_eq!(f.estimated_ir_bytes(), 16 * 1024);
         f.defer_self_preinline(usize::MAX);
         f.name = "edge$generic".into();
-        let mut reloc = Relocations::new("m", 0, 0, 0);
+        let mut reloc = Relocations::new(0, 0);
         reloc
             .symbols
             .insert("m_.str.1.handle".into(), format!("m_.str.{suffix}.handle"));
@@ -509,4 +697,88 @@ fn callable_workers_size_index_wrappers_by_the_raw_body() {
         "index wrapper must be live"
     );
     assert_same(&serial, &compile(4));
+}
+
+fn lowered(source: &str) -> perry_hir::Module {
+    let ast = perry_parser::parse_typescript(source, "once.ts").unwrap();
+    perry_hir::lower_module(&ast, "once", "once.ts").unwrap()
+}
+
+fn ir_text(hir: &perry_hir::Module) -> Vec<u8> {
+    let options = crate::CompileOptions {
+        emit_ir_only: true,
+        ..Default::default()
+    };
+    crate::compile_module(hir, options).unwrap()
+}
+
+/// The bodies marked as run once, `main` aside.
+fn run_once_closures(ir: &[u8]) -> usize {
+    String::from_utf8_lossy(ir)
+        .lines()
+        .filter(|l| l.starts_with("define ") && l.contains("perry_closure_"))
+        .filter(|l| l.contains("\"perry-runs-once\""))
+        .count()
+}
+
+/// A worker knows which functions run once.
+#[test]
+fn callable_workers_lower_run_once_functions_as_the_serial_path_does() {
+    let mut source = String::new();
+    for i in 0..72 {
+        source.push_str(&format!("const pad{i} = (x: any) => x;\n"));
+    }
+    source.push_str(
+        "const r = (() => { const o: any = { n: 1, l: [1] }; \
+         const p: any = [o.n, o.l.length]; return p[0] + o.n; })();\nconsole.log(r);\n",
+    );
+    let hir = lowered(&source);
+    let serial = with_jobs(1, || ir_text(&hir));
+    assert_eq!(run_once_closures(&serial), 1);
+    assert_same(&serial, &with_jobs(4, || ir_text(&hir)));
+}
+
+/// Straight code of a function called in place is small. A loop in it keeps its
+/// fast paths, and LLVM optimizes the function.
+#[test]
+fn a_function_called_in_place_is_small_until_it_loops() {
+    let ir = |body: &str| {
+        let source = format!(
+            "const o: any = {{ n: 1, l: [1, 2] }};\n\
+             const r = (() => {{ let t: any = 0; {body} return t; }})();\nconsole.log(r);\n"
+        );
+        ir_text(&lowered(&source))
+    };
+    let (once, looped) = (ir("t += o.n;"), ir("for (let i = 0; i < 9; i++) t += o.n;"));
+    let fast = |ir: &[u8]| {
+        let text = String::from_utf8_lossy(ir);
+        let body = text.split("define ").find(|f| {
+            f.lines()
+                .next()
+                .is_some_and(|l| l.contains("perry_closure_") && !l.contains("$call_entry"))
+        });
+        body.expect("the closure").contains("guarded_add.")
+    };
+    assert_eq!((run_once_closures(&once), fast(&once)), (1, false));
+    assert_eq!((run_once_closures(&looped), fast(&looped)), (0, true));
+}
+
+/// The inliner copies a function literal with its id, so one body can serve a
+/// top-level statement and a loop.
+#[test]
+fn a_literal_that_the_inliner_copied_does_not_run_once() {
+    let mut hir = lowered(
+        "const o: any = { n: 1, l: [1, 2] };\n\
+         function work() { return (() => { const p: any = [o.n, o.l.length]; \
+         const q: any = p[0] + o.n; return q + o.l[1]; })(); }\n\
+         const first = work();\nlet t = 0;\n\
+         for (let i = 0; i < 1e7; i++) t += work();\nconsole.log(first, t);\n",
+    );
+    perry_transform::inline_functions(
+        &mut hir,
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+    );
+    assert_eq!(run_once_closures(&ir_text(&hir)), 0);
 }

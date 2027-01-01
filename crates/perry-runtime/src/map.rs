@@ -58,7 +58,7 @@ pub(crate) fn map_foreach_unwind_to(sp: usize) {
     });
 }
 
-#[cfg(any(test, target_os = "wasi"))]
+#[cfg(any(target_os = "wasi", all(test, not(windows))))]
 pub(crate) fn map_foreach_restore_depth(depth: usize) {
     MAP_FOREACH_STACK.with(|stack| {
         stack.borrow_mut().restore_depth(depth);
@@ -80,8 +80,10 @@ pub(crate) fn map_foreach_depth() -> usize {
 /// which raw indices below the cursor disappeared, so it can move down by
 /// exactly that many.
 enum RemovedSlots {
-    /// `clear()` discarded the whole extent `0..n`.
-    Prefix(u32),
+    /// `clear()` discarded the whole extent. It carries no length: the log
+    /// drops every earlier record, so a cursor can come from a longer extent
+    /// than the one this `clear()` found.
+    All,
     /// Compaction squeezed out these tombstoned raw indices (ascending).
     Indices(Vec<u32>),
 }
@@ -89,7 +91,7 @@ enum RemovedSlots {
 impl RemovedSlots {
     fn count_below(&self, cursor: u32) -> u32 {
         match self {
-            RemovedSlots::Prefix(n) => cursor.min(*n),
+            RemovedSlots::All => cursor,
             RemovedSlots::Indices(v) => v.partition_point(|&i| i < cursor) as u32,
         }
     }
@@ -126,7 +128,7 @@ impl RemovedSlots {
     /// Budget cost of this record.
     fn retained_len(&self) -> usize {
         match self {
-            RemovedSlots::Prefix(_) => 1,
+            RemovedSlots::All => 1,
             RemovedSlots::Indices(v) => v.len(),
         }
     }
@@ -146,7 +148,7 @@ unsafe fn note_map_compaction(map: *mut MapHeader, removed: RemovedSlots) {
                 retained: 0,
             })
         });
-        if matches!(removed, RemovedSlots::Prefix(_)) {
+        if matches!(removed, RemovedSlots::All) {
             // The extent was discarded: every cursor rebases to 0 through
             // this record whatever came before, so older history is dead.
             entry.records.clear();
@@ -277,7 +279,7 @@ static TEST_MAP_SIDE_DEALLOCATED_BYTES: std::sync::atomic::AtomicU64 =
 // test that collects on its own thread can assert exact deltas here while
 // other test threads free Maps in parallel.
 #[cfg(test)]
-std::thread_local! {
+thread_local! {
     static TEST_THREAD_MAP_SIDE_DEALLOCATIONS: std::cell::Cell<(u64, u64)> =
         const { std::cell::Cell::new((0, 0)) };
 }
@@ -315,21 +317,23 @@ pub(crate) fn test_map_side_deallocation_snapshot() -> (u64, u64) {
     )
 }
 
+mod copy;
 mod entry;
+mod index;
 pub(crate) use entry::{js_map_get_proven, js_map_has_proven, js_map_set_proven};
 mod store;
+mod string_index;
 mod string_key;
 
+use index::rebuild_indexes;
 use store::*;
 #[cfg(test)]
 pub(crate) use store::{
     finalize_map_side_allocation_for_gc, test_init_owned_map_store, test_map_index_bytes,
     test_map_side_allocation, test_map_store_word,
 };
-pub(crate) use store::{
-    finalize_owned_store, map_header_moved_for_gc, owned_entry_slot_range,
-    owned_store_moved_for_gc, refresh_entries_alias,
-};
+pub(crate) use store::{finalize_owned_store, owned_entry_slot_range, refresh_entries_alias};
+use string_index::{StringIndex, string_bucket_hash};
 use string_key::StrKey;
 
 #[cfg(test)]
@@ -411,6 +415,7 @@ const DENSE_NUMERIC_MAX_SLOTS: usize = 1 << 20;
 /// The buffer then holds at most 4/3 of the live entries before it doubles.
 pub(crate) const MAP_COMPACT_TOMBSTONE_FRACTION: u32 = 4;
 
+#[derive(Clone)]
 struct DenseNumericIndex {
     base: u32,
     slots: Vec<u32>,
@@ -434,6 +439,7 @@ struct DenseNumericIndex {
 /// admit a wrong one, because `rebuild_dense` copies the real keys), and exact
 /// again after `clear()` and every compaction rebuild. An empty hull is
 /// `int_lo > int_hi`.
+#[derive(Clone)]
 struct NumericIndex {
     hashed: crate::fast_hash::PtrHashMap<NumericKey, u32>,
     dense: Option<DenseNumericIndex>,
@@ -486,16 +492,16 @@ impl NumericIndex {
 
     #[inline]
     fn get(&self, key: &NumericKey) -> Option<u32> {
-        if let (Some(integer), Some(dense)) = (dense_integer_key(*key), self.dense.as_ref()) {
-            if integer >= dense.base {
-                let offset = integer as usize - dense.base as usize;
-                if offset < dense.slots.len() {
-                    // Authoritative for its span: a key inside the range was
-                    // either copied here when the table was (re)built or
-                    // inserted directly, so a miss is a definitive miss.
-                    let entry = dense.slots[offset];
-                    return (entry != DENSE_NUMERIC_EMPTY).then_some(entry);
-                }
+        if let (Some(integer), Some(dense)) = (dense_integer_key(*key), self.dense.as_ref())
+            && integer >= dense.base
+        {
+            let offset = integer as usize - dense.base as usize;
+            if offset < dense.slots.len() {
+                // Authoritative for its span: a key inside the range was
+                // either copied here when the table was (re)built or
+                // inserted directly, so a miss is a definitive miss.
+                let entry = dense.slots[offset];
+                return (entry != DENSE_NUMERIC_EMPTY).then_some(entry);
             }
         }
         self.hashed.get(key).copied()
@@ -513,16 +519,16 @@ impl NumericIndex {
         // table exists for (`entityCommands.set(entityId, …)` per command).
         // `rebuild_dense` carries these dense-only keys into a widened span
         // and `remove` clears them here, so the hash index never needs them.
-        if let (Some(integer), Some(dense)) = (integer, self.dense.as_mut()) {
-            if integer >= dense.base {
-                let offset = integer as usize - dense.base as usize;
-                if offset < dense.slots.len() {
-                    if dense.slots[offset] == DENSE_NUMERIC_EMPTY {
-                        self.dense_key_count += 1;
-                    }
-                    dense.slots[offset] = entry_index;
-                    return;
+        if let (Some(integer), Some(dense)) = (integer, self.dense.as_mut())
+            && integer >= dense.base
+        {
+            let offset = integer as usize - dense.base as usize;
+            if offset < dense.slots.len() {
+                if dense.slots[offset] == DENSE_NUMERIC_EMPTY {
+                    self.dense_key_count += 1;
                 }
+                dense.slots[offset] = entry_index;
+                return;
             }
         }
         let before = hash_index_bytes(&self.hashed);
@@ -548,17 +554,17 @@ impl NumericIndex {
         let before = hash_index_bytes(&self.hashed);
         let mut removed = self.hashed.remove(key);
         note_index_bytes_changed(before, hash_index_bytes(&self.hashed));
-        if let (Some(integer), Some(dense)) = (integer, self.dense.as_mut()) {
-            if integer >= dense.base {
-                let offset = integer as usize - dense.base as usize;
-                if offset < dense.slots.len() {
-                    let entry = dense.slots[offset];
-                    if entry != DENSE_NUMERIC_EMPTY {
-                        dense.slots[offset] = DENSE_NUMERIC_EMPTY;
-                        // A key copied into the span at rebuild time is still
-                        // in the hash index too; count it once either way.
-                        removed = removed.or(Some(entry));
-                    }
+        if let (Some(integer), Some(dense)) = (integer, self.dense.as_mut())
+            && integer >= dense.base
+        {
+            let offset = integer as usize - dense.base as usize;
+            if offset < dense.slots.len() {
+                let entry = dense.slots[offset];
+                if entry != DENSE_NUMERIC_EMPTY {
+                    dense.slots[offset] = DENSE_NUMERIC_EMPTY;
+                    // A key copied into the span at rebuild time is still
+                    // in the hash index too; count it once either way.
+                    removed = removed.or(Some(entry));
                 }
             }
         }
@@ -699,7 +705,7 @@ fn is_safe_numeric_key(bits: u64) -> bool {
     let upper = bits >> 48;
     // STRING_TAG (0x7FFF), POINTER_TAG (0x7FFD), INTERNAL_WORD_TAG (0x7FFE) carry
     // heap pointers or need numeric normalization before reaching here.
-    if upper == 0x7FFF || upper == 0x7FFD || upper == 0x7FFE {
+    if crate::value::is_heap_string_bits(bits) || upper == 0x7FFD || upper == 0x7FFE {
         return false;
     }
     // BIGINT_TAG (0x7FFA) carries a heap pointer AND compares by content
@@ -716,7 +722,7 @@ fn is_safe_numeric_key(bits: u64) -> bool {
     // slot, so an SSO lookup would short-circuit to -1 and skip the
     // linear-scan fallback that calls `jsvalue_eq`. Force SSO keys onto
     // the linear path so content equality kicks in.
-    if upper == (crate::value::SHORT_STRING_TAG >> 48) {
+    if crate::value::is_short_string_bits(bits) {
         return false;
     }
     // A word whose top 16 bits are clear is a Number (a denormal, or +0):
@@ -781,10 +787,7 @@ impl Hash for MapPtrKey {
         if !big.is_null() {
             // Distinct domain tag so bigint content hashes never collide
             // with raw pointer-bit patterns of other key kinds.
-            0xB16_1247u32.hash(state);
-            unsafe {
-                crate::bigint::BigIntHeader::all_limbs(big).hash(state);
-            }
+            state.write_u64(0xB16_1247 ^ unsafe { crate::fast_hash::bigint_hash(big) });
             return;
         }
         bits.hash(state);
@@ -849,7 +852,7 @@ pub(crate) fn test_map_string_index_contains(map: *const MapHeader, key: f64) ->
             .store
             .as_ref()
             .map(|store| &store.strings)
-            .is_some_and(|slot| slot.candidates(hash).next().is_some())
+            .is_some_and(|slot| slot.find(string_bucket_hash(hash), |_| true).is_some())
     }
 }
 
@@ -867,25 +870,15 @@ pub(crate) fn test_map_ptr_index_contains(map: *const MapHeader, key: f64) -> bo
     }
 }
 
-/// Strip NaN-boxing tags from a map pointer (defensive guard).
-/// If the pointer has NaN-boxing tags in the upper 16 bits, strip them.
-/// Returns null for undefined/null NaN-boxing tags.
+/// The address of the receiver word: a pointer value's, or a raw address.
+/// Null for any other value.
 ///
 /// This is *identity* only — it answers "what value did the caller pass?", not
 /// "which `MapHeader` does the operation run on". Use [`clean_map_ptr`] for the
 /// latter; the two differ for a `class X extends Map` instance (#7570).
 #[inline(always)]
 fn map_receiver_identity(map: *const MapHeader) -> *const MapHeader {
-    let bits = map as u64;
-    let top16 = bits >> 48;
-    if top16 >= 0x7FF8 {
-        if top16 == 0x7FFC || (bits & 0x0000_FFFF_FFFF_FFFF) == 0 {
-            return std::ptr::null();
-        }
-        (bits & 0x0000_FFFF_FFFF_FFFF) as *const MapHeader
-    } else {
-        map
-    }
+    crate::value::addr_class::receiver_addr(map as u64) as *const MapHeader
 }
 
 /// Resolve a `Map` receiver to the `MapHeader` the operation must run on.
@@ -1061,7 +1054,9 @@ pub(crate) fn normalize_zero(key: f64) -> f64 {
     }
     if key == 0.0 {
         0.0
-    } else if key.is_nan() && crate::value::JSValue::from_bits(key.to_bits()).is_number() {
+    } else if !key.is_nan() || crate::value::is_heap_string_bits(key.to_bits()) {
+        key
+    } else if crate::value::JSValue::from_bits(key.to_bits()).is_number() {
         // SameValueZero treats every NaN as the same key (23.1.3.x). The
         // bits-keyed side-table and the bit-equality fast path in `jsvalue_eq`
         // would otherwise bucket distinct NaN payloads separately. Canonicalize
@@ -1069,7 +1064,8 @@ pub(crate) fn normalize_zero(key: f64) -> f64 {
         // values (objects/strings/bigints), whose payloads must be preserved.
         f64::NAN
     } else {
-        key
+        // A stored key is never a growing string.
+        crate::value::flat_string_value(key)
     }
 }
 
@@ -1094,15 +1090,8 @@ fn string_view_from_bits(
     bits: u64,
     scratch: &mut [u8; crate::value::SHORT_STRING_MAX_LEN],
 ) -> Option<(*const u8, u32)> {
-    let upper = bits >> 48;
-    if upper == (crate::value::SHORT_STRING_TAG >> 48) {
-        let len = ((bits & crate::value::SHORT_STRING_LEN_MASK)
-            >> crate::value::SHORT_STRING_LEN_SHIFT) as usize;
-        let data = bits & crate::value::SHORT_STRING_DATA_MASK;
-        for (i, slot) in scratch.iter_mut().enumerate().take(len) {
-            *slot = ((data >> (i * 8)) & 0xFF) as u8;
-        }
-        return Some((scratch.as_ptr(), len as u32));
+    if crate::value::is_short_string_bits(bits) {
+        return crate::string::str_bytes_from_jsvalue(f64::from_bits(bits), scratch);
     }
     let ptr = extract_string_ptr_from_value(bits);
     match unsafe { crate::value::addr_class::try_read_gc_header(ptr as usize) } {
@@ -1131,12 +1120,11 @@ fn string_view_from_bits(
 /// to the bit-identity check that JS Set/Map `SameValueZero` semantics call
 /// for on object keys.
 fn is_string_like(bits: u64) -> bool {
-    let upper = bits >> 48;
-    if upper == (crate::value::SHORT_STRING_TAG >> 48) {
+    if crate::value::is_short_string_bits(bits) {
         return true;
     }
     // STRING_TAG always identifies a string pointee — accept without GC check.
-    if upper == 0x7FFF {
+    if crate::value::is_heap_string_bits(bits) {
         return !extract_string_ptr_from_value(bits).is_null();
     }
     let ptr = extract_string_ptr_from_value(bits);
@@ -1295,42 +1283,6 @@ pub extern "C" fn js_map_find_key_index(map_boxed: f64, key: f64) -> f64 {
 #[used(compiler)]
 static KEEP_MAP_FIND_KEY_INDEX: extern "C" fn(f64, f64) -> f64 = js_map_find_key_index;
 
-/// C-ABI, for the `for…of` fast path (`perry-hir`'s
-/// `map_set_delete_safe_for_of`): the next live raw index at or after
-/// `cursor`, after rebasing it through every squeeze since `epoch`, or
-/// `-1.0` when the extent is exhausted. Takes the NaN-boxed collection; the
-/// cursor and epoch are the loop's Number state temps.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_map_cursor_next(map_boxed: f64, cursor: f64, epoch: f64) -> f64 {
-    let map = clean_map_ptr(crate::value::js_nanbox_get_pointer(map_boxed) as *const MapHeader);
-    if map.is_null() {
-        return -1.0;
-    }
-    let cursor = if cursor > 0.0 { cursor as u32 } else { 0 };
-    let epoch = if epoch > 0.0 { epoch as u32 } else { 0 };
-    match unsafe { map_cursor_next_raw(map, cursor, epoch) } {
-        Some(idx) => idx as f64,
-        None => -1.0,
-    }
-}
-#[cfg(feature = "keepalive-anchors")]
-#[used(compiler)]
-static KEEP_MAP_CURSOR_NEXT: extern "C" fn(f64, f64, f64) -> f64 = js_map_cursor_next;
-
-/// C-ABI companion: the header's compaction epoch, which the loop stores
-/// after each step so the next `js_map_cursor_next` knows what it has seen.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_map_compaction_epoch(map_boxed: f64) -> f64 {
-    let map = clean_map_ptr(crate::value::js_nanbox_get_pointer(map_boxed) as *const MapHeader);
-    if map.is_null() {
-        return 0.0;
-    }
-    map_compaction_epoch(map) as f64
-}
-#[cfg(feature = "keepalive-anchors")]
-#[used(compiler)]
-static KEEP_MAP_COMPACTION_EPOCH: extern "C" fn(f64) -> f64 = js_map_compaction_epoch;
-
 /// Live-extent accessor for iteration (`0..used` are the raw entry indices).
 #[inline(always)]
 pub(crate) fn map_used_entries(map: *const MapHeader) -> u32 {
@@ -1363,6 +1315,8 @@ pub(crate) unsafe fn map_entry_value_raw(map: *const MapHeader, idx: u32) -> f64
 unsafe fn compact_map_entries(map: *mut MapHeader) {
     let used = (*map).used as usize;
     let entries = entries_ptr_mut(map);
+    // SATB: live pairs move down over tombstones and `used` shrinks; log the old words first.
+    crate::gc::satb_log_range(entries as *const u64, used * 2);
     let mut out = 0usize;
     // The raw indices squeezed out, for the cursors that were walking them.
     let mut removed: Vec<u32> = Vec::with_capacity(used.saturating_sub((*map).size as usize));
@@ -1383,6 +1337,7 @@ unsafe fn compact_map_entries(map: *mut MapHeader) {
         out += 1;
     }
     debug_assert_eq!(out as u32, (*map).size);
+    crate::gc::clear_vacated_slots(entries.add(out * 2) as *mut u64, (used - out) * 2);
     (*map).used = out as u32;
     (*map).first_live = 0;
     (*(*map).store).used = (*map).used as usize;
@@ -1394,31 +1349,9 @@ unsafe fn compact_map_entries(map: *mut MapHeader) {
             out * 2,
         );
     }
-    // Raw entry indices changed; rebuild the side indexes from the dense
-    // buffer. GC separately refreshes pointer keys when their bits move.
-    if let Some(index) = (*map).store.as_mut().map(|store| &mut store.numeric) {
-        index.clear();
-        for i in 0..out {
-            let bits = ptr::read(entries.add(i * 2)).to_bits();
-            if is_safe_numeric_key(bits) {
-                index.insert(NumericKey(bits), i as u32);
-            }
-        }
-    }
-    if let Some(slot) = (*map).store.as_mut().map(|store| &mut store.strings) {
-        slot.clear();
-        for i in 0..out {
-            let kb = ptr::read(entries.add(i * 2)).to_bits();
-            if is_string_like(kb) {
-                if let Some(h) = string_content_hash(kb) {
-                    slot.insert(h, i as u32);
-                }
-            }
-        }
-    }
-    rebuild_map_ptr_index(map);
-    // Raw indices moved; array tokens did not (#13792).
-    rebuild_array_tokens(map);
+    // Raw entry indices changed. GC separately refreshes pointer keys when
+    // their bits move.
+    rebuild_indexes(map);
     if !removed.is_empty() {
         note_map_compaction(map, RemovedSlots::Indices(removed));
     }
@@ -1461,11 +1394,10 @@ unsafe fn find_key_index_hot(map: *const MapHeader, key: f64) -> Option<i32> {
         return is_plain_nonzero_number_bits(key_bits).then_some(-1);
     }
     if !is_plain_nonzero_number_bits(key_bits) {
-        let tag = key_bits >> 48;
-        if tag == crate::value::SHORT_STRING_TAG >> 48 || tag == crate::value::STRING_TAG >> 48 {
+        if crate::value::is_string_bits(key_bits) {
             // The existing large-Map store owns the string index. Keep this
             // admitted path out of the general numeric/pointer cold frame.
-            return Some(string_key::find_indexed(map, key_bits));
+            return Some(string_key::find_indexed(map, key_bits).entry());
         }
         return None;
     }
@@ -1554,15 +1486,15 @@ unsafe fn find_key_index_cold(map: *const MapHeader, key: f64) -> i32 {
 
     // Numeric-key fast path: bits-stable values (numbers, bools,
     // undefined/null) hash by raw bits — no pointers, immune to GC moves.
-    if is_safe_numeric_key(key_bits) {
-        if let Some(index) = (*map).store.as_ref().map(|store| &store.numeric) {
-            if let Some(i) = index.get(&NumericKey(key_bits)) {
-                if i < used {
-                    return i as i32;
-                }
-            }
-            return -1;
+    if is_safe_numeric_key(key_bits)
+        && let Some(index) = (*map).store.as_ref().map(|store| &store.numeric)
+    {
+        if let Some(i) = index.get(&NumericKey(key_bits))
+            && i < used
+        {
+            return i as i32;
         }
+        return -1;
     }
 
     // String-key fast path: content-hashed side-table bypasses the
@@ -1576,7 +1508,7 @@ unsafe fn find_key_index_cold(map: *const MapHeader, key: f64) -> i32 {
             // candidate by content.
             if let Some(skey) = StrKey::decode(key_bits) {
                 return slot
-                    .find(skey.content_hash(), |i| {
+                    .find(string_bucket_hash(skey.content_hash()), |i| {
                         i < used
                             && skey.matches_indexed(
                                 key_bits,
@@ -1588,16 +1520,11 @@ unsafe fn find_key_index_cold(map: *const MapHeader, key: f64) -> i32 {
             // A pointer-tagged string-like key (a symbol among them) keeps
             // the generic comparison and its symbol guard.
             if let Some(h) = string_content_hash(key_bits) {
-                for cand_idx in slot.candidates(h) {
-                    if cand_idx >= used {
-                        continue;
-                    }
-                    let cand_key = ptr::read(entries.add((cand_idx as usize) * 2));
-                    if jsvalue_eq(cand_key, key) {
-                        return cand_idx as i32;
-                    }
-                }
-                return -1;
+                return slot
+                    .find(string_bucket_hash(h), |i| {
+                        i < used && jsvalue_eq(ptr::read(entries.add(i as usize * 2)), key)
+                    })
+                    .map_or(-1, |i| i as i32);
             }
         }
     } else {
@@ -1609,10 +1536,10 @@ unsafe fn find_key_index_cold(map: *const MapHeader, key: f64) -> i32 {
         // path (`js_map_set`), delete (`rebuild_map_index`), clear, GC
         // move, and GC rewrite keeps the table exact.
         if let Some(store) = (*map).store.as_ref() {
-            if let Some(&i) = store.pointers.get(&MapPtrKey(key)) {
-                if i < used {
-                    return i as i32;
-                }
+            if let Some(&i) = store.pointers.get(&MapPtrKey(key))
+                && i < used
+            {
+                return i as i32;
             }
             // An array key may be stored under its other address (#13792).
             return large_map_array_key_miss(store, map, key_bits);
@@ -1729,10 +1656,10 @@ unsafe fn find_array_alias(map: *const MapHeader, key_bits: u64, probe_forwarded
             find_key_index_cold(map, f64::from_bits(crate::value::POINTER_TAG | live as u64));
         // A forwarded probe that misses is usually about to be inserted as
         // that stub: withdraw the proof that no stored key is one.
-        if found < 0 {
-            if let Some(store) = store.as_mut() {
-                store.array_epoch = 0;
-            }
+        if found < 0
+            && let Some(store) = store.as_mut()
+        {
+            store.array_epoch = 0;
         }
         return found;
     }
@@ -1788,13 +1715,8 @@ unsafe fn find_array_alias(map: *const MapHeader, key_bits: u64, probe_forwarded
 }
 
 /// Index a large map's newest entry by its array identity token (#13792).
-/// At the crossing into the large regime every entry is indexed.
 #[inline(never)]
 unsafe fn index_large_map_array_key(map: *mut MapHeader, key_bits: u64, index: u32) {
-    if index == SIDE_TABLE_THRESHOLD {
-        rebuild_array_tokens(map);
-        return;
-    }
     if !crate::array::is_array_value_bits(key_bits) {
         return;
     }
@@ -1823,13 +1745,13 @@ unsafe fn rebuild_array_tokens(map: *mut MapHeader) {
         let entries = entries_ptr(map);
         for i in 0..used {
             let bits = ptr::read(entries.add(i as usize * 2)).to_bits();
-            if crate::array::is_array_value_bits(bits) {
-                if let Some(token) = crate::array::array_identity_token(bits, true) {
-                    store
-                        .arrays
-                        .get_or_insert_with(|| Box::new(crate::fast_hash::new_ptr_hash_map()))
-                        .insert(token, i);
-                }
+            if crate::array::is_array_value_bits(bits)
+                && let Some(token) = crate::array::array_identity_token(bits, true)
+            {
+                store
+                    .arrays
+                    .get_or_insert_with(|| Box::new(crate::fast_hash::new_ptr_hash_map()))
+                    .insert(token, i);
             }
         }
     }
@@ -1890,7 +1812,7 @@ unsafe fn find_string_key_index(map: *const MapHeader, key: *const StringHeader)
         }
         if let Some(slot) = (*map).store.as_ref().map(|store| &store.strings) {
             return slot
-                .find(skey.content_hash(), |i| {
+                .find(string_bucket_hash(skey.content_hash()), |i| {
                     i < used
                         && skey.matches_indexed(
                             key_bits,
@@ -1978,8 +1900,10 @@ unsafe fn ensure_capacity(map: *mut MapHeader) -> bool {
         (*next).used * 2,
     );
     // GC_STORE_AUDIT(POINTER_FREE): Retired previous Map header entries alias is cleared to null; no new edge is introduced.
+    // SATB: the retired store stops naming its entries here, and the marker reads a store to
+    // `used`. The copy is a birth of the cycle, which is never read: log the entries first.
+    crate::gc::satb_retire_run((*previous).entries as _, &mut (*previous).used, 2);
     (*previous).entries = ptr::null_mut();
-    (*previous).used = 0;
     (*previous).capacity = 0;
     true
 }
@@ -2003,48 +1927,7 @@ unsafe fn map_set_string_key_value(
         return map;
     }
 
-    // See js_map_set: ensure_capacity can fire a MOVING minor; root the key
-    // (a heap string, which CAN move) and value across it and re-derive the
-    // `*const StringHeader` before boxing. gh #6206.
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let key_handle = scope.root_string_ptr(key);
-    let value_handle = scope.root_nanbox_f64(value);
-    let (grew, key) = key_handle.across_const::<StringHeader, _>(|| ensure_capacity(map));
-    let value = value_handle.get_nanbox_f64();
-    let size = (*map).size;
-    let used = (*map).used;
-    let entries = entries_ptr_mut(map);
-    if grew && used > 0 {
-        crate::gc::replay_old_parent_slot_range_barriers(
-            (*map).store as usize,
-            entries as *mut u64,
-            used as usize * 2,
-        );
-    }
-
-    let key_value = boxed_heap_string_key(key);
-    let key_slot = entries.add((used as usize) * 2);
-    let value_slot = entries.add((used as usize) * 2 + 1);
-    // GC_STORE_AUDIT(EXTERNAL_BARRIERED): map append key/value slots use the shared external-slot helper.
-    crate::gc::runtime_store_gc_jsvalue_slot(
-        (*map).store as usize,
-        key_slot as usize,
-        key_value.to_bits(),
-    );
-    crate::gc::runtime_store_gc_jsvalue_slot(
-        (*map).store as usize,
-        value_slot as usize,
-        value.to_bits(),
-    );
-
-    (*map).size = size + 1;
-    (*map).used = used + 1;
-    (*(*map).store).used = (*map).used as usize;
-
-    if let Some(h) = string_content_hash(key_value.to_bits()) {
-        (*(*map).store).strings.insert(h, used);
-    }
-
+    entry::append_resolved(map, boxed_heap_string_key(key), value, None);
     map
 }
 
@@ -2249,11 +2132,8 @@ crate::entry_contracts::kind_entry! {
     js_map_delete__Map, Map, fn(map: *mut MapHeader, key: f64) -> i32 {
         // SAFETY: as `js_map_has__Map`; `js_map_delete`'s plain-receiver arm.
         unsafe {
-            let index = match entry::identical_entry(map, key) {
-                Some(index) => index,
-                None => entry::find_entry_after_identity_miss(map, key),
-            };
-            delete_entry_at_index(map, index)
+            let (index, hash) = entry::find_with_hash(map, key);
+            delete_entry_at_index(map, index, hash)
         }
     }
 }
@@ -2289,7 +2169,7 @@ unsafe fn heal_forwarded_array_value(
     }
     let raw = (bits & crate::value::POINTER_MASK) as usize;
     if raw < crate::gc::GC_HEADER_SIZE
-        || raw % std::mem::align_of::<crate::gc::GcHeader>() != 0
+        || !raw.is_multiple_of(std::mem::align_of::<crate::gc::GcHeader>())
         || !crate::value::addr_class::is_plausible_heap_addr(raw)
     {
         return value;
@@ -2325,7 +2205,7 @@ unsafe fn heal_forwarded_array_value(
 /// structural objects, proxies, subclasses, primitives, and nullish values
 /// retain ordinary `receiver.get(key)` behavior on a brand miss.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn js_declared_map_get(receiver: f64, key: f64) -> f64 {
+pub(crate) unsafe extern "C-unwind" fn js_declared_map_get(receiver: f64, key: f64) -> f64 {
     let receiver_value = crate::value::JSValue::from_bits(receiver.to_bits());
     if receiver_value.is_pointer() {
         let raw = receiver_value.as_pointer::<MapHeader>();
@@ -2410,13 +2290,7 @@ fn map_has_receiver_fallback(map: *const MapHeader, key: f64) -> i32 {
         return 0;
     }
     let key = normalize_zero(key);
-    unsafe {
-        if find_key_index(map, key) >= 0 {
-            1
-        } else {
-            0
-        }
-    }
+    unsafe { if find_key_index(map, key) >= 0 { 1 } else { 0 } }
 }
 
 #[unsafe(no_mangle)]
@@ -2450,7 +2324,7 @@ pub extern "C" fn js_map_delete_string_key(map: *mut MapHeader, key: *const Stri
     }
     unsafe {
         let idx = find_string_key_index(map, key);
-        delete_entry_at_index(map, idx)
+        delete_entry_at_index(map, idx, None)
     }
 }
 
@@ -2554,11 +2428,8 @@ pub extern "C" fn js_map_delete(map: *mut MapHeader, key: f64) -> i32 {
     if let Some(map) = entry::plain_receiver(map as *const MapHeader) {
         let map = map as *mut MapHeader;
         unsafe {
-            let index = match entry::identical_entry(map, key) {
-                Some(index) => index,
-                None => entry::find_entry_after_identity_miss(map, key),
-            };
-            return delete_entry_at_index(map, index);
+            let (index, hash) = entry::find_with_hash(map, key);
+            return delete_entry_at_index(map, index, hash);
         }
     }
     map_delete_receiver_fallback(map, key)
@@ -2573,11 +2444,12 @@ fn map_delete_receiver_fallback(map: *mut MapHeader, key: f64) -> i32 {
     let key = normalize_zero(key);
     unsafe {
         let idx = find_key_index(map, key);
-        delete_entry_at_index(map, idx)
+        delete_entry_at_index(map, idx, None)
     }
 }
 
-unsafe fn delete_entry_at_index(map: *mut MapHeader, idx: i32) -> i32 {
+/// `string_hash` is a string key's bucket hash where the lookup computed it.
+unsafe fn delete_entry_at_index(map: *mut MapHeader, idx: i32, string_hash: Option<u32>) -> i32 {
     if idx < 0 {
         return 0;
     }
@@ -2600,19 +2472,11 @@ unsafe fn delete_entry_at_index(map: *mut MapHeader, idx: i32) -> i32 {
     // overwritten child. Iteration walks raw indices and skips holes;
     // delete-then-re-add still appends at the end. Tombstones are squeezed
     // out when they outnumber the live entries, or on growth.
-    crate::gc::runtime_store_gc_jsvalue_slot(
-        (*map).store as usize,
-        entries.add(idx * 2) as usize,
-        MAP_HOLE_KEY_BITS,
-    );
-    crate::gc::runtime_store_gc_jsvalue_slot(
-        (*map).store as usize,
-        entries.add(idx * 2 + 1) as usize,
-        crate::value::TAG_UNDEFINED,
-    );
+    entry::store_entry_word(map, entries.add(idx * 2), f64::from_bits(MAP_HOLE_KEY_BITS));
+    entry::store_entry_word(map, entries.add(idx * 2 + 1), f64::from_bits(TAG_UNDEFINED));
 
     (*map).size = size - 1;
-    forget_map_index_entry(map, deleted_key, idx as u32);
+    forget_map_index_entry(map, deleted_key, idx as u32, string_hash);
     if idx as u32 == (*map).first_live {
         // R-ITER-FIRST-LIVE: the first live entry died; step over it and
         // the holes behind it. Each raw index is stepped over at most once
@@ -2638,7 +2502,16 @@ unsafe fn delete_entry_at_index(map: *mut MapHeader, idx: i32) -> i32 {
 /// Forget ONE deleted key from whichever side index holds it. Raw entry
 /// indices are stable under tombstoned deletes, so — unlike the pre-tombstone
 /// repair — no surviving offset is touched.
-unsafe fn forget_map_index_entry(map: *mut MapHeader, deleted_key: f64, deleted_idx: u32) {
+unsafe fn forget_map_index_entry(
+    map: *mut MapHeader,
+    deleted_key: f64,
+    deleted_idx: u32,
+    string_hash: Option<u32>,
+) {
+    // A small map has no index (`rebuild_indexes`).
+    if (*map).used <= SIDE_TABLE_THRESHOLD {
+        return;
+    }
     let deleted_bits = deleted_key.to_bits();
 
     if is_safe_numeric_key(deleted_bits) {
@@ -2648,36 +2521,28 @@ unsafe fn forget_map_index_entry(map: *mut MapHeader, deleted_key: f64, deleted_
         return;
     }
     if is_string_like(deleted_bits) {
-        if let Some(h) = string_content_hash(deleted_bits) {
-            if let Some(index) = (*map).store.as_mut().map(|store| &mut store.strings) {
-                index.remove(h, deleted_idx);
-            }
+        let hash =
+            string_hash.or_else(|| string_content_hash(deleted_bits).map(string_bucket_hash));
+        if let (Some(hash), Some(store)) = (hash, (*map).store.as_mut()) {
+            store.strings.remove(hash, deleted_idx);
         }
         return;
     }
-    if is_ptr_index_key(deleted_bits) {
-        if let Some(store) = (*map).store.as_mut() {
-            let before = hash_index_bytes(&store.pointers);
-            store.pointers.remove(&MapPtrKey(deleted_key));
-            note_index_bytes_changed(before, hash_index_bytes(&store.pointers));
-            if let Some(arrays) = store.arrays.as_mut() {
-                if crate::array::is_array_value_bits(deleted_bits) {
-                    if let Some(token) = crate::array::array_identity_token(deleted_bits, false) {
-                        arrays.remove(&token);
-                    }
-                }
-            }
+    if is_ptr_index_key(deleted_bits)
+        && let Some(store) = (*map).store.as_mut()
+    {
+        let before = hash_index_bytes(&store.pointers);
+        store.pointers.remove(&MapPtrKey(deleted_key));
+        note_index_bytes_changed(before, hash_index_bytes(&store.pointers));
+        if let Some(arrays) = store.arrays.as_mut()
+            && crate::array::is_array_value_bits(deleted_bits)
+            && let Some(token) = crate::array::array_identity_token(deleted_bits, false)
+        {
+            arrays.remove(&token);
         }
     }
 }
 
-/// Rebuild ONLY the pointer-key index for `map` from its current entries
-/// buffer. The numeric index (raw bits, no pointers) and string index
-/// (content hash + u32 entry offsets) are stable across GC moves, so the
-/// GC rewrite hook needs to refresh just this table.
-unsafe fn rebuild_map_ptr_index(map: *mut MapHeader) {
-    rebuild_owned_map_ptr_index((*map).store.cast());
-}
 #[cfg(test)]
 pub(crate) fn rebuild_map_ptr_index_for_gc(map: *mut MapHeader) {
     if !map.is_null() {
@@ -2686,6 +2551,10 @@ pub(crate) fn rebuild_map_ptr_index_for_gc(map: *mut MapHeader) {
         }
     }
 }
+/// Rebuild ONLY the pointer-key index from the current entries
+/// buffer. The numeric index (raw bits, no pointers) and string index
+/// (content hash + u32 entry offsets) are stable across GC moves, so the
+/// GC rewrite hook needs to refresh just this table.
 pub(crate) unsafe fn rebuild_owned_map_ptr_index(store: *mut u8) {
     let Some(store) = store.cast::<MapStore>().as_mut() else {
         return;
@@ -2734,7 +2603,7 @@ pub extern "C" fn js_map_clear(map: *mut MapHeader) {
                 (*map).used = 0;
                 (*map).first_live = 0;
                 (*(*map).store).used = (*map).used as usize;
-                note_map_compaction(map, RemovedSlots::Prefix(used));
+                note_map_compaction(map, RemovedSlots::All);
             }
         }
         return;
@@ -2768,10 +2637,11 @@ pub extern "C" fn js_map_clear(map: *mut MapHeader) {
             // visited), so record it as a squeeze of the whole extent.
             // GCCONC slice 3 (SATB): the whole extent leaves the map.
             crate::gc::satb_log_range(entries_ptr_mut(map) as *const u64, used as usize * 2);
+            crate::gc::clear_vacated_slots(entries_ptr_mut(map) as *mut u64, used as usize * 2);
             (*map).used = 0;
             (*map).first_live = 0;
             (*(*map).store).used = (*map).used as usize;
-            note_map_compaction(map, RemovedSlots::Prefix(used));
+            note_map_compaction(map, RemovedSlots::All);
         }
     }
     unsafe {
@@ -2861,9 +2731,8 @@ unsafe fn live_index_to_raw(map: *const MapHeader, idx: u32) -> Option<u32> {
     None
 }
 
-/// RAW twin of `js_map_entry_key_at` for the raw-index walkers (the `for…of`
-/// fast path's `MapEntryKeyAt` lowering): bounded by the raw extent `used`,
-/// never compacts. The index comes from `js_map_cursor_next`, which only
+/// RAW twin of `js_map_entry_key_at` for the raw-index walkers: bounded by the
+/// raw extent `used`, never compacts. The index comes from `map_cursor_next_raw`, which only
 /// ever yields a LIVE raw index, so no hole reaches user code.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_map_entry_key_raw_at(map: *const MapHeader, idx: u32) -> f64 {
@@ -2965,9 +2834,10 @@ pub extern "C" fn js_map_entries(map: *const MapHeader) -> *mut crate::array::Ar
             // Write the NaN-boxed pair pointer directly into the outer
             // array's element slot — no push.
             let pair_boxed = crate::value::js_nanbox_pointer(pair as i64);
-            let result = result_handle.get_raw_mut_ptr::<crate::array::ArrayHeader>();
             // GC_STORE_AUDIT(BARRIERED): outer entries array slot uses the shared array slot-store helper.
-            crate::array::store_array_slot(result, i, pair_boxed.to_bits());
+            result_handle.with_mut_ptr(|result| {
+                crate::array::store_array_slot(result, i, pair_boxed.to_bits())
+            });
         }
         let result = result_handle.get_raw_mut_ptr::<crate::array::ArrayHeader>();
         crate::array::rebuild_array_layout_exact(result);
@@ -3053,29 +2923,9 @@ fn copy_map_into_new(src: *const MapHeader) -> *mut MapHeader {
     if src.is_null() {
         return js_map_alloc(4);
     }
-    unsafe { compact_if_holey(src as *const MapHeader as *mut MapHeader) };
     let src_handle = scope.root_raw_const_ptr(src);
-    let size = unsafe {
-        let s = src_handle.get_raw_const_ptr::<MapHeader>();
-        (*s).size as usize
-    };
-    let map = js_map_alloc(size.max(4) as u32);
-    let map_handle = scope.root_raw_mut_ptr(map);
-    for i in 0..size {
-        let (key, value) = unsafe {
-            let s = src_handle.get_raw_const_ptr::<MapHeader>();
-            if i >= (*s).size as usize {
-                break;
-            }
-            let entries = entries_ptr(s);
-            (
-                ptr::read(entries.add(i * 2)),
-                ptr::read(entries.add(i * 2 + 1)),
-            )
-        };
-        let map = map_handle.get_raw_mut_ptr::<MapHeader>();
-        js_map_set(map, key, value);
-    }
+    let map_handle = scope.root_raw_mut_ptr(js_map_alloc(4));
+    copy::copy_entries(&map_handle, &src_handle);
     map_handle.get_raw_mut_ptr::<MapHeader>()
 }
 
@@ -3123,17 +2973,9 @@ pub extern "C" fn js_map_from_array(arr: *const crate::array::ArrayHeader) -> *m
         let entry_val = crate::array::js_array_get_f64(arr, i);
         let entry_bits = entry_val.to_bits();
         // Extract the inner array pointer (strip NaN-box tag if present).
-        let upper = entry_bits >> 48;
-        let inner_ptr = if upper == 0x7FFD || upper == 0x7FFF || upper == 0x7FFA {
+        let inner_ptr = if crate::value::is_heap_ref_bits(entry_bits) {
             // NaN-boxed pointer
             (entry_bits & 0x0000_FFFF_FFFF_FFFF) as *const crate::array::ArrayHeader
-        } else if upper == 0x0000 {
-            let lower = entry_bits & 0x0000_FFFF_FFFF_FFFF;
-            if lower > 0x10000 {
-                lower as *const crate::array::ArrayHeader
-            } else {
-                continue;
-            }
         } else {
             continue;
         };
@@ -3169,8 +3011,8 @@ pub extern "C" fn js_map_from_array(arr: *const crate::array::ArrayHeader) -> *m
 /// components. A non-object yielded value throws
 /// `TypeError: Iterator value <v> is not an entry object`.
 ///
-/// The `new Map(existingMap)` fast path is preserved via `js_for_of_to_array`
-/// (Maps materialize to their `[k, v]` pair arrays) inside `classify_init`.
+/// `new Map(map)` copies the entries directly while nothing user code can
+/// replace is replaced (`copy::plain_source`).
 #[unsafe(no_mangle)]
 pub extern "C" fn js_map_from_iterable(value: f64) -> *mut MapHeader {
     map_init_iterable(js_map_alloc(4), value)
@@ -3178,7 +3020,7 @@ pub extern "C" fn js_map_from_iterable(value: f64) -> *mut MapHeader {
 
 /// The sole iterable initializer, on the receiver with its final prototype.
 pub(crate) fn map_init_iterable(map: *mut MapHeader, value: f64) -> *mut MapHeader {
-    use crate::collection_iter::{constructor_iter, ConstructorIter};
+    use crate::collection_iter::{ConstructorIter, constructor_iter};
 
     // The constructor returns before Get(map, "set") for a nullish iterable.
     // In particular, a throwing accessor installed on Map.prototype.set must
@@ -3214,12 +3056,19 @@ pub(crate) fn map_init_iterable(map: *mut MapHeader, value: f64) -> *mut MapHead
     let adder = crate::collection_iter::normalize_callable_value(adder);
     let adder_handle = scope.root_nanbox_f64(adder);
 
+    if declared || crate::object::is_builtin_map_set_value(adder) {
+        if let Some(source) = copy::plain_source(value_handle.get_nanbox_f64()) {
+            copy::copy_entries(&map_handle, &scope.root_raw_const_ptr(source));
+            return map_handle.get_raw_mut_ptr::<MapHeader>();
+        }
+    }
+
     fn add_entry(
-        map_handle: crate::gc::RuntimeHandle<'_>,
-        adder_handle: crate::gc::RuntimeHandle<'_>,
+        map_handle: &crate::gc::RuntimeHandle<'_>,
+        adder_handle: &crate::gc::RuntimeHandle<'_>,
         declared: bool,
         entry: f64,
-        iter_to_close: Option<crate::gc::RuntimeHandle<'_>>,
+        iter_to_close: Option<&crate::gc::RuntimeHandle<'_>>,
     ) {
         // The entry's "0" / "1" getters and the adder are user code: every value
         // needed after one of them is read back from its root.
@@ -3263,8 +3112,8 @@ pub(crate) fn map_init_iterable(map: *mut MapHeader, value: f64) -> *mut MapHead
                 as *mut crate::array::ArrayHeader;
             if !arr_ptr.is_null() {
                 let mut i = 0;
-                while let Some(entry) = crate::collection_iter::array_step_value(arr_handle, i) {
-                    add_entry(map_handle, adder_handle, declared, entry, None);
+                while let Some(entry) = crate::collection_iter::array_step_value(&arr_handle, i) {
+                    add_entry(&map_handle, &adder_handle, declared, entry, None);
                     i += 1;
                 }
             }
@@ -3281,7 +3130,13 @@ pub(crate) fn map_init_iterable(map: *mut MapHeader, value: f64) -> *mut MapHead
                 let Some(entry) = next else {
                     break;
                 };
-                add_entry(map_handle, adder_handle, declared, entry, Some(iter_handle));
+                add_entry(
+                    &map_handle,
+                    &adder_handle,
+                    declared,
+                    entry,
+                    Some(&iter_handle),
+                );
             }
             map_handle.get_raw_mut_ptr::<MapHeader>()
         }
@@ -3352,7 +3207,7 @@ fn js_map_foreach_impl(
     // numeric value — is dereferenced as a function pointer and segfaults.
     crate::array::js_validate_array_callback(callback);
     let map = clean_map_ptr(map);
-    if map.is_null() {
+    if map.is_null() || unsafe { (*map).size } == 0 {
         return;
     }
     if !map_foreach_is_active(map) {
@@ -3366,6 +3221,7 @@ fn js_map_foreach_impl(
     // survives a GC triggered inside the callback.
     let has_override = collection_override.to_bits() != crate::value::TAG_UNDEFINED;
     let collection_handle = scope.root_nanbox_f64(collection_override);
+    let direct = crate::closure::DirectCall3::resolve_value(callback, this_arg);
     map_foreach_enter(map);
     // A host heap reports a callback's abrupt completion as a value; choose
     // that calling convention once for the whole walk.
@@ -3405,8 +3261,6 @@ fn js_map_foreach_impl(
             let args = [value, key, map_value];
             let cb = callback_handle.get_nanbox_f64();
             let this_v = crate::closure::JsThis::from_f64(this_handle.get_nanbox_f64());
-            // `thisArg` is the callback's receiver; the value-call path
-            // dispatches the NaN-boxed callback with the full arg vector.
             #[cfg(feature = "native-host-objects")]
             if host_callbacks {
                 if let Err(reason) =
@@ -3425,7 +3279,7 @@ fn js_map_foreach_impl(
                 }
                 continue;
             }
-            let _ = crate::closure::native_call_value_this(cb, this_v, args.as_ptr(), args.len());
+            crate::closure::call_loop_callback(cb, &direct, this_v, args);
         }
     }
     let map = map_handle.get_raw_const_ptr::<MapHeader>();
@@ -3680,11 +3534,6 @@ mod tests {
         assert_eq!(js_map_size(map), 1);
         assert_eq!(js_map_has_number_key(map, 0.0), 1);
         assert_eq!(js_map_get_number_key(map, 0.0), 7.5);
-        assert!(
-            test_map_numeric_index_contains(map, 0.0),
-            "numeric helper should populate the numeric side-table"
-        );
-
         js_map_set_number_key(map, 0.0, 9.25);
         assert_eq!(
             js_map_size(map),
@@ -3702,10 +3551,6 @@ mod tests {
             js_map_get_number_key(map, boxed_string_key),
             13.0,
             "nonnumeric calls to the numeric helper should preserve generic fallback semantics"
-        );
-        assert!(
-            test_map_string_index_contains(map, boxed_string_key),
-            "fallback insertion should still update the string content side-table"
         );
         assert_eq!(js_map_delete_number_key(map, boxed_string_key), 1);
         assert_eq!(js_map_has(map, boxed_string_key), 0);
@@ -3798,11 +3643,11 @@ mod tests {
             assert_eq!(js_map_delete_string_key(map, keys[i]), 1);
         }
         assert_eq!(js_map_size(map), (COUNT / 2) as u32);
-        for i in 0..COUNT {
+        for (i, &key) in keys.iter().enumerate() {
             if i % 2 == 0 {
-                assert_eq!(js_map_has_string_key(map, keys[i]), 0);
+                assert_eq!(js_map_has_string_key(map, key), 0);
             } else {
-                assert_eq!(js_map_get_string_key(map, keys[i]), i as f64);
+                assert_eq!(js_map_get_string_key(map, key), i as f64);
             }
         }
     }
@@ -3995,14 +3840,14 @@ mod tests {
                         bytes.len() as u32,
                     )))
                 })
-                .collect::<Vec<_>>();
+                .collect::<crate::gc::RootedSlice>();
             let pointer_keys = (0..4)
                 .map(|_| {
                     scope.root_nanbox_f64(crate::value::js_nanbox_pointer(
                         crate::object::js_object_alloc(0, 0) as i64,
                     ))
                 })
-                .collect::<Vec<_>>();
+                .collect::<crate::gc::RootedSlice>();
             (string_keys, pointer_keys)
         });
         let pointer_keys = pointer_keys

@@ -29,33 +29,25 @@
 
 use super::*;
 
-crate::perry_thread_local! {
-    /// NaN-boxed class OBJECTS whose constructors are being replayed on this
-    /// thread, innermost last. Pushed by
-    /// `class_constructors::replay_class_object_constructor` around the
-    /// constructor call and popped by [`ActiveClassEvaluation`]'s `Drop`, so an
-    /// unwinding constructor cannot leave a stale frame behind.
-    ///
-    /// These are live heap pointers held across a user constructor body, so the
-    /// class side-table root scanner visits and forwards them
-    /// (`gc_roots::scan_class_side_table_roots_mut`).
-    pub(crate) static ACTIVE_CLASS_EVALUATIONS: RwLock<Vec<u64>> = RwLock::new(Vec::new());
-}
+/// NaN-boxed class OBJECTS whose constructors are being replayed on this
+/// thread, innermost last. Pushed around the constructor call and popped by
+/// [`ActiveClassEvaluation`]'s `Drop`; a JS throw runs no `Drop`, so the
+/// landing pad pops the frames it abandoned
+/// ([`crate::exception::marks::CatchStacks`]).
+///
+/// These are live heap pointers held across a user constructor body, so the
+/// class side-table root scanner visits and forwards them
+/// (`gc_roots::scan_class_side_table_roots_mut`).
+static ACTIVE_CLASS_EVALUATIONS: crate::exception::marks::CatchStackKey<u64> =
+    crate::exception::marks::CatchStackKey::new(|stacks| &stacks.active_class_evaluation);
 
 /// Pops the frame [`push_active_class_evaluation`] pushed.
-pub(crate) struct ActiveClassEvaluation {
-    pushed: bool,
-}
+pub(crate) struct ActiveClassEvaluation(());
 
 impl Drop for ActiveClassEvaluation {
     fn drop(&mut self) {
-        if !self.pushed {
-            return;
-        }
         ACTIVE_CLASS_EVALUATIONS.with(|stack| {
-            if let Ok(mut guard) = stack.write() {
-                guard.pop();
-            }
+            stack.borrow_mut().pop();
         });
     }
 }
@@ -66,20 +58,52 @@ impl Drop for ActiveClassEvaluation {
 /// a template's first evaluation, replayed by class id) pushes an empty frame:
 /// it has no evaluation to distinguish, and an outer evaluation of the same
 /// template must not answer for its constructor.
+///
+/// Inlined, so that the frame mark is the one of the constructing function.
+#[inline(always)]
 pub(crate) fn push_active_class_evaluation(class_value: f64) -> ActiveClassEvaluation {
+    push_active_class_evaluation_at(crate::exception::marks::frame_mark(), class_value);
+    ActiveClassEvaluation(())
+}
+
+/// Does the innermost frame name an evaluation (and not an empty frame)?
+#[inline]
+pub(crate) fn class_evaluation_is_active() -> bool {
+    ACTIVE_CLASS_EVALUATIONS.with(|stack| {
+        let top = stack.borrow().last().copied();
+        top.is_some_and(|bits| bits != crate::value::TAG_UNDEFINED)
+    })
+}
+
+pub(crate) fn push_active_class_evaluation_at(mark: usize, class_value: f64) {
     let bits = if is_class_object_value(class_value) {
         class_value.to_bits()
     } else {
         crate::value::TAG_UNDEFINED
     };
-    let pushed = ACTIVE_CLASS_EVALUATIONS
-        .with(|stack| {
-            stack.write().ok().map(|mut guard| {
-                guard.push(bits);
-            })
-        })
-        .is_some();
-    ActiveClassEvaluation { pushed }
+    ACTIVE_CLASS_EVALUATIONS.with(|stack| stack.borrow_mut().push(mark, bits));
+}
+
+pub(crate) fn active_class_evaluations_unwind_to(sp: usize) {
+    ACTIVE_CLASS_EVALUATIONS.with(|stack| {
+        stack.borrow_mut().unwind_to(sp);
+    });
+}
+
+#[cfg(any(target_os = "wasi", all(test, not(windows))))]
+pub(crate) fn active_class_evaluations_restore_depth(depth: usize) {
+    ACTIVE_CLASS_EVALUATIONS.with(|stack| stack.borrow_mut().restore_depth(depth));
+}
+
+pub(crate) fn active_class_evaluations_check_marks(sp: usize) {
+    ACTIVE_CLASS_EVALUATIONS.with(|stack| {
+        crate::exception::marks::check_marks(stack.borrow().marks(), sp, "active_class_evaluation")
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn active_class_evaluations_depth() -> usize {
+    ACTIVE_CLASS_EVALUATIONS.with(|stack| stack.borrow().len())
 }
 
 /// This evaluation's pinned heritage, when `class_id` is the template of the
@@ -94,14 +118,13 @@ pub(crate) fn active_class_evaluation_parent(class_id: u32) -> Option<f64> {
     if class_id == 0 {
         return None;
     }
-    let bits = ACTIVE_CLASS_EVALUATIONS
-        .with(|stack| stack.read().ok().and_then(|guard| guard.last().copied()))?;
+    let bits = ACTIVE_CLASS_EVALUATIONS.with(|stack| stack.borrow().last().copied())?;
     let class_value = f64::from_bits(bits);
     if !is_class_object_value(class_value) {
         return None;
     }
     let obj = crate::value::JSValue::from_bits(bits).as_pointer::<ObjectHeader>();
-    if obj.is_null() || js_object_get_class_id(obj) != class_id {
+    if obj.is_null() || crate::object::object_member_class_id(obj) != class_id {
         return None;
     }
     class_object_pinned_parent(obj)
@@ -109,21 +132,20 @@ pub(crate) fn active_class_evaluation_parent(class_id: u32) -> Option<f64> {
 
 /// The lexical constructor currently being replayed, rather than its heritage.
 pub(crate) fn active_class_evaluation_value(class_id: u32) -> Option<f64> {
-    let bits = ACTIVE_CLASS_EVALUATIONS
-        .with(|stack| stack.read().ok().and_then(|guard| guard.last().copied()))?;
+    let bits = ACTIVE_CLASS_EVALUATIONS.with(|stack| stack.borrow().last().copied())?;
     let value = f64::from_bits(bits);
+    if !is_class_object_value(value) {
+        return None;
+    }
     let obj = crate::value::JSValue::from_bits(bits).as_pointer::<ObjectHeader>();
-    (is_class_object_value(value) && !obj.is_null() && js_object_get_class_id(obj) == class_id)
-        .then_some(value)
+    (!obj.is_null() && crate::object::object_member_class_id(obj) == class_id).then_some(value)
 }
 
 /// Visit + forward the class objects held by the active replay frames.
 pub(crate) fn scan_active_class_evaluations_mut(visitor: &mut crate::gc::RuntimeRootVisitor<'_>) {
     ACTIVE_CLASS_EVALUATIONS.with(|stack| {
-        if let Ok(mut guard) = stack.write() {
-            for value_bits in guard.iter_mut() {
-                visitor.visit_nanbox_u64_slot(value_bits);
-            }
+        for value_bits in stack.borrow_mut().iter_mut() {
+            visitor.visit_nanbox_u64_slot(value_bits);
         }
     });
 }
@@ -175,32 +197,28 @@ pub(crate) fn is_self_heritage_value(class_id: u32, parent_bits: u64) -> bool {
 pub(crate) static CLASS_OBJECT_HERITAGE_PIN_LATCH: crate::registry_latch::RegistryLatch =
     crate::registry_latch::RegistryLatch::new();
 
-/// Own-property key under which a genuine INSTANCE (constructed via
-/// `new <perEvaluationClassObject>()`) remembers which SPECIFIC evaluation
-/// built it (#10624).
+/// Record on `inst` which SPECIFIC class evaluation is constructing it
+/// (#10624), when `classobj_value` is a per-evaluation class object with a
+/// heritage of its own. A no-op for an ordinary class DECLARATION value and
+/// for a heritage-less class object: the plain class_id registry is already
+/// exact for those.
 ///
 /// `js_class_evaluation_object`'s pin lives on the CLASS OBJECT and answers
-/// "what is MY parent" — `super()`, the prototype chain, and capture
-/// resolution above all already consult it. An INSTANCE carries only its class's
-/// shared TEMPLATE `class_id` (`ObjectHeader.class_id`), identical for every evaluation
-/// of the same factory, and the shared `CLASS_REGISTRY`/`get_parent_class_id` table is
-/// last-write-wins. Without a pin, an instance built from an EARLIER evaluation would
-/// fail `instanceof` against its own true parent once a LATER evaluation of the same
-/// template has run (the later evaluation's parent shadows it in that table).
+/// "what is MY parent". An INSTANCE carries only its class's shared TEMPLATE
+/// `class_id`, identical for every evaluation of the same factory, and the
+/// `CLASS_REGISTRY`/`get_parent_class_id` table is last-write-wins, so a
+/// member lookup on an instance of an EARLIER evaluation must start from the
+/// class object that built it.
 ///
-/// Pinning the constructing class object onto the instance too closes that
-/// gap: `object/instanceof.rs`'s `class_chain_reaches_dynamic` walks from
-/// THIS value, following the exact same per-evaluation pin chain
-/// `pinned_class_object_for_ancestor` already walks for capture resolution,
-/// instead of the shared class_id table.
-pub(crate) const INSTANCE_CONSTRUCTING_CLASS_KEY: &str = "__perry_ctor_class_object";
-
-/// Pin the per-evaluation class OBJECT that is about to construct `inst`
-/// onto `inst` itself (#10624). A no-op when `classobj_value` is not itself
-/// a per-evaluation class object, or carries no heritage of its own to
-/// disambiguate — an ordinary class DECLARATION (or a heritage-less class
-/// expression) has none of the ambiguity this exists to resolve, and the
-/// plain class_id registry is already exact for those.
+/// That record is internal state, never a property. OrdinaryObjectCreate
+/// (ECMA-262 10.1.12) and OrdinaryCreateFromConstructor (10.1.13) give the
+/// new object its internal slots and no own properties, and
+/// ClassDefinitionEvaluation (15.7.14) lets an instance name its evaluation
+/// only through [[Prototype]] and internal state. The record is the
+/// instance's evaluation brand (`shapes::object_evaluation_brand`): the most
+/// derived class object that constructed it, which every construct path
+/// stamps. An own key here would take the instance's first slot and move
+/// every key the constructor stores by one.
 pub(crate) fn pin_instance_constructing_class(inst: *mut ObjectHeader, classobj_value: f64) {
     if inst.is_null() || !is_class_object_value(classobj_value) {
         return;
@@ -212,9 +230,6 @@ pub(crate) fn pin_instance_constructing_class(inst: *mut ObjectHeader, classobj_
     // A derived constructor may replay several fresh ancestors. Keep the
     // first (most derived) class object: later super() legs would otherwise
     // replace it with a deeper ancestor and lose the nearer prototype chain.
-    // An instance on a class evaluation's layout copy already answers here:
-    // its shape brand is the class object it was born from, so it needs no
-    // metadata record.
     if instance_pinned_constructing_class(inst).is_some() {
         return;
     }
@@ -230,9 +245,7 @@ pub(crate) fn pin_instance_constructing_class(inst: *mut ObjectHeader, classobj_
             let (meta, _) =
                 // A1_UNPROVEN: tested by the layout word (is_family_object), not the type byte (kind-A/B question for S0b-S0e).
                 object.across_mut::<ObjectHeader, _>(|| crate::object::object_meta_ensure(crate::meta_obj_runtime_born!(inst), crate::object::MetaReason::EvalBrand));
-            crate::gc::satb_pre_store(
-                std::ptr::addr_of!((*meta).private_evaluation_brand) as *const u64
-            );
+            crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).private_evaluation_brand));
             (*meta).private_evaluation_brand = value.get_nanbox_f64().to_bits();
             crate::gc::runtime_write_barrier_slot(
                 meta as usize,
@@ -241,15 +254,21 @@ pub(crate) fn pin_instance_constructing_class(inst: *mut ObjectHeader, classobj_
             );
             return;
         }
+        // Any other receiver: a brand it already carries is a more derived
+        // evaluation's and stays; one with none (the instance a statically
+        // declared subclass allocated) takes this evaluation's.
+        if crate::object::object_is_shaped(inst)
+            && crate::object::shapes::object_evaluation_brand(inst) == 0
+        {
+            crate::object::shapes::stamp_evaluation_holder(inst, classobj_value.to_bits());
+        }
     }
-    let key_bytes = INSTANCE_CONSTRUCTING_CLASS_KEY.as_bytes();
-    let key = crate::string::js_string_from_bytes(key_bytes.as_ptr(), key_bytes.len() as u32);
-    crate::object::js_object_set_field_by_name(inst, key, classobj_value);
 }
 
-/// Read back the pin [`pin_instance_constructing_class`] wrote, or `None`
-/// when `obj` was never pinned — including the common case where the latch
-/// alone already answers "no" without scanning `obj`'s own fields at all.
+/// The class object [`pin_instance_constructing_class`] recorded for `obj`,
+/// or `None` when `obj` was built by no class evaluation with a heritage —
+/// including the common case where the latch alone already answers "no"
+/// without looking at `obj` at all.
 pub(crate) fn instance_pinned_constructing_class(obj: *const ObjectHeader) -> Option<f64> {
     if CLASS_OBJECT_HERITAGE_PIN_LATCH.is_idle() {
         return None;
@@ -264,8 +283,19 @@ pub(crate) fn instance_pinned_constructing_class(obj: *const ObjectHeader) -> Op
             let brand = crate::object::shapes::object_evaluation_brand(obj);
             return (brand != 0).then(|| f64::from_bits(brand));
         }
+        // Any other instance: its shape's evaluation brand, when that class
+        // object has a heritage. A heritage-less evaluation brands its
+        // instances too and records nothing here.
+        if !crate::object::object_is_shaped(obj) {
+            return None;
+        }
+        let brand = f64::from_bits(crate::object::shapes::object_evaluation_brand(obj));
+        if !is_class_object_value(brand) {
+            return None;
+        }
+        let class = crate::value::js_nanbox_get_pointer(brand) as *const ObjectHeader;
+        class_object_pinned_parent(class).map(|_| brand)
     }
-    class_object_own_field_bytes(obj, INSTANCE_CONSTRUCTING_CLASS_KEY.as_bytes())
 }
 
 #[cfg(test)]

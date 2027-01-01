@@ -18,11 +18,13 @@
 //! invocations, the `.then` invocations, and the resolve-element call counts
 //! are all asserted.
 
-use super::combinators::{combinator_catch_js, combinator_items_caught, CombinatorItems};
+use super::combinators::{CombinatorItems, combinator_catch_js, combinator_items_caught};
 use super::*;
-use crate::array::{js_array_alloc, js_array_get_f64, js_array_set_f64};
+use crate::array::{
+    js_array_alloc, js_array_get_f64, js_array_set_f64, private_slot, set_private_number,
+};
 use crate::closure::{js_closure_alloc, js_closure_get_capture_f64, js_closure_set_capture_f64};
-use crate::value::{js_nanbox_pointer, JSValue};
+use crate::value::{JSValue, js_nanbox_pointer};
 
 const TAG_UNDEFINED: u64 = 0x7FFC_0000_0000_0001;
 
@@ -38,7 +40,7 @@ fn is_undef(v: f64) -> bool {
 
 /// NaN-box a possibly-null raw heap pointer so it can be parked in a
 /// `RuntimeHandleScope` (#7497). NaN-boxed rather than `root_raw_*_ptr` so
-/// `scripts/raw_handle_debt.py` stays where it is — the round trip through
+/// `scripts/check/raw_handle_debt.py` stays where it is — the round trip through
 /// `get_nanbox_f64` is the RE-READ, which is the whole point: no call site below
 /// may keep a pre-collection address nameable.
 #[inline]
@@ -124,10 +126,14 @@ fn is_callable(value: f64) -> bool {
     } else {
         return false;
     };
-    if crate::value::addr_class::is_handle_band(raw) || (raw as u64) >= HEAP_ADDR_CEILING {
+    if (raw as u64) >= HEAP_ADDR_CEILING {
         return false;
     }
-    crate::closure::is_closure_ptr(raw) || crate::proxy_hooks::proxy_is_proxy(value) == 1
+    let is_function =
+        !crate::value::addr_class::is_handle_band(raw) && crate::closure::is_closure_ptr(raw);
+    is_function
+        || (crate::proxy_hooks::proxy_is_proxy(value) == 1
+            && crate::proxy_hooks::proxy_wraps_callable(value))
 }
 
 // ---------------------------------------------------------------------------
@@ -190,14 +196,22 @@ pub(super) fn installed_promise_capability(c: f64) -> Capability {
 
     // Fast path: the intrinsic `Promise` constructor. Build a native capability
     // directly (the generic construct path does not model `new Promise`).
-    if use_standalone_default_fast_path(ctor_h.get_nanbox_f64()) {
+    // A subclass that only runs `Promise` differs in the object around it.
+    let subclass = !use_standalone_default_fast_path(ctor_h.get_nanbox_f64());
+    if !subclass || super::subclass::makes_plain_instances(ctor_h.get_nanbox_f64()) {
         let promise_h = scope.root_nanbox_f64(boxed_ptr(js_promise_new()));
-        // `make_resolving_functions` allocates a guard array and two closures,
+        // `make_resolving_functions` allocates two closures,
         // and their `length` 1 comes with the function kind (#10521).
         let (resolve, reject) =
             super::combinators::make_resolving_functions(unboxed_ptr(promise_h.get_nanbox_f64()));
         let resolve_h = scope.root_nanbox_f64(boxed_ptr(resolve));
         let reject_h = scope.root_nanbox_f64(boxed_ptr(reject));
+        if subclass {
+            promise_h.set_nanbox_f64(super::subclass::instance_over(
+                ctor_h.get_nanbox_f64(),
+                unboxed_ptr(promise_h.get_nanbox_f64()),
+            ));
+        }
         return Capability {
             promise: promise_h.get_nanbox_f64(),
             resolve: resolve_h.get_nanbox_f64(),
@@ -328,10 +342,13 @@ fn take_already_called(guard: *mut crate::array::ArrayHeader) -> bool {
     if guard.is_null() {
         return false;
     }
-    if js_array_get_f64(guard, 0) != 0.0 {
-        return false;
+    // SAFETY: the guard `new_guard` made; only the element functions name it.
+    unsafe {
+        if private_slot(guard, 0) != 0.0 {
+            return false;
+        }
+        set_private_number(guard, 0, 1.0);
     }
-    js_array_set_f64(guard, 0, 1.0);
     true
 }
 
@@ -385,12 +402,22 @@ fn build_element_closure(
     unboxed_ptr(closure_h.get_nanbox_f64())
 }
 
+/// Add `by` to the shared remaining-count and return the new count.
+#[inline]
+fn add_remaining(state: *mut crate::array::ArrayHeader, by: f64) -> f64 {
+    // SAFETY: the call's own state array, made by `perform`; no program value
+    // names it. Every caller holds its current address.
+    unsafe {
+        let remaining = private_slot(state, 0) + by;
+        set_private_number(state, 0, remaining);
+        remaining
+    }
+}
+
 /// Decrement the shared remaining-count; return true if it just hit zero.
 #[inline]
 fn dec_remaining(state: *mut crate::array::ArrayHeader) -> bool {
-    let remaining = js_array_get_f64(state, 0) - 1.0;
-    js_array_set_f64(state, 0, remaining);
-    remaining == 0.0
+    add_remaining(state, -1.0) == 0.0
 }
 
 /// `all_resolve_element_fn`'s info: an anonymous built-in element function —
@@ -604,12 +631,12 @@ crate::perry_thread_local! {
 }
 
 #[inline]
-#[allow(unused_variables)]
 fn note_fast_arm_element(taken: bool) {
     #[cfg(test)]
     if taken {
         FAST_ARM_ELEMENTS.with(|c| c.set(c.get() + 1));
     }
+    let _ = taken;
 }
 
 /// True iff `resolve_fn` is the intrinsic `Promise.resolve` — i.e. the reified
@@ -771,14 +798,7 @@ fn perform(
     let values_h = if kind == CombinatorKind::Race {
         scope.root_nanbox_f64(undef())
     } else {
-        let v = js_array_alloc(count.max(1));
-        unsafe {
-            (*v).length = count;
-        }
-        let v_h = scope.root_nanbox_f64(boxed_ptr(v));
-        for i in 0..count {
-            js_array_set_f64(unboxed_ptr(v_h.get_nanbox_f64()), i, undef());
-        }
+        let v_h = scope.root_nanbox_f64(boxed_ptr(crate::array::undefined_array(count)));
         if kind == CombinatorKind::All {
             js_array_set_f64(
                 unboxed_ptr(state_h.get_nanbox_f64()),
@@ -812,7 +832,10 @@ fn perform(
         let iter = crate::gc::RuntimeHandleScope::new();
         let next = match &record {
             None if i >= count => break,
-            None => js_array_get_f64(unboxed_ptr(elements_h.get_nanbox_f64()), i),
+            // SAFETY: the rooted list's current address.
+            None => unsafe {
+                crate::array::listed_element(unboxed_ptr(elements_h.get_nanbox_f64()), i)
+            },
             // IteratorStepValue: a throw sets [[Done]], so it rejects without
             // IteratorClose.
             Some((iter_h, next_h)) => match crate::exception::catch_js_throw(|| {
@@ -869,8 +892,7 @@ fn perform(
 
             match kind {
                 CombinatorKind::All => {
-                    let state = state_ptr();
-                    js_array_set_f64(state, 0, js_array_get_f64(state, 0) + 1.0);
+                    add_remaining(state_ptr(), 1.0);
 
                     // `attachable_native_promise` is tested after
                     // `js_promise_resolved`: that call may return the element
@@ -940,8 +962,7 @@ fn perform(
                         cap_resolve_h.get_nanbox_f64(),
                         cap_reject_h.get_nanbox_f64(),
                     )));
-                    let state = state_ptr();
-                    js_array_set_f64(state, 0, js_array_get_f64(state, 0) + 1.0);
+                    add_remaining(state_ptr(), 1.0);
                     invoke_then(
                         next_promise_h.get_nanbox_f64(),
                         &[on_ful_h.get_nanbox_f64(), on_rej_h.get_nanbox_f64()],
@@ -958,8 +979,7 @@ fn perform(
                         cap_resolve_h.get_nanbox_f64(),
                         cap_reject_h.get_nanbox_f64(),
                     )));
-                    let state = state_ptr();
-                    js_array_set_f64(state, 0, js_array_get_f64(state, 0) + 1.0);
+                    add_remaining(state_ptr(), 1.0);
                     invoke_then(
                         next_promise_h.get_nanbox_f64(),
                         &[cap_resolve_h.get_nanbox_f64(), on_rej_h.get_nanbox_f64()],
@@ -991,8 +1011,7 @@ fn perform(
     // Iterator exhausted: remainingElementsCount -= 1.
     if kind != CombinatorKind::Race {
         let state = state_ptr();
-        let remaining = js_array_get_f64(state, 0) - 1.0;
-        js_array_set_f64(state, 0, remaining);
+        let remaining = add_remaining(state, -1.0);
         if remaining == 0.0 {
             match kind {
                 CombinatorKind::All | CombinatorKind::AllSettled => {
@@ -1169,6 +1188,10 @@ pub extern "C" fn js_promise_reject_spec(this_ctor: f64, reason: f64) -> f64 {
         let p = crate::promise::js_promise_rejected(reason_h.get_nanbox_f64());
         return js_nanbox_pointer(p as i64);
     }
+    if super::subclass::makes_plain_instances(ctor_h.get_nanbox_f64()) {
+        let p = crate::promise::js_promise_rejected(reason_h.get_nanbox_f64());
+        return super::subclass::instance_over(ctor_h.get_nanbox_f64(), p);
+    }
     let cap = new_promise_capability(ctor_h.get_nanbox_f64());
     let cap_promise_h = scope.root_nanbox_f64(cap.promise);
     if let Err(thrown) = call_with_this(cap.reject, undef(), &[reason_h.get_nanbox_f64()]) {
@@ -1204,17 +1227,25 @@ pub extern "C" fn js_promise_resolve_spec(this_ctor: f64, value: f64) -> f64 {
         let p = crate::promise::js_promise_resolved(value_h.get_nanbox_f64());
         return js_nanbox_pointer(p as i64);
     }
-    if crate::promise::js_value_is_promise(value_h.get_nanbox_f64()) != 0 {
-        let xctor = unsafe {
-            crate::value::js_dynamic_object_get_property(
-                value_h.get_nanbox_f64(),
-                b"constructor".as_ptr() as *const i8,
-                11,
-            )
-        };
+    // IsPromise: an instance of a class that extends Promise is one too.
+    if crate::promise::js_value_is_promise(value_h.get_nanbox_f64()) != 0
+        || super::subclass::own_backing_promise(value_h.get_nanbox_f64()).is_some()
+    {
+        let xctor = super::then::constructor_of(value_h.get_nanbox_f64());
         if xctor.to_bits() == ctor_h.get_nanbox_f64().to_bits() {
             return value_h.get_nanbox_f64();
         }
+    }
+    if super::subclass::makes_plain_instances(ctor_h.get_nanbox_f64()) {
+        let promise_h = scope.root_nanbox_f64(boxed_ptr(js_promise_new()));
+        super::assimilate::promise_resolve_assimilating(
+            unboxed_ptr(promise_h.get_nanbox_f64()),
+            value_h.get_nanbox_f64(),
+        );
+        return super::subclass::instance_over(
+            ctor_h.get_nanbox_f64(),
+            unboxed_ptr(promise_h.get_nanbox_f64()),
+        );
     }
     let cap = new_promise_capability(ctor_h.get_nanbox_f64());
     let cap_promise_h = scope.root_nanbox_f64(cap.promise);
@@ -1275,12 +1306,12 @@ pub extern "C" fn js_promise_try_spec(this_ctor: f64, callback: f64, rest: f64) 
     let cap = new_promise_capability(ctor_h.get_nanbox_f64());
     let cap_promise_h = scope.root_nanbox_f64(cap.promise);
     let rest_v = JSValue::from_bits(rest_h.get_nanbox_f64().to_bits());
-    let args: Vec<f64> = if rest_v.is_pointer() {
+    let args: crate::gc::HeldValues = if rest_v.is_pointer() {
         let arr = rest_v.as_pointer::<crate::array::ArrayHeader>();
         let n = unsafe { (*arr).length };
         (0..n).map(|i| js_array_get_f64(arr, i)).collect()
     } else {
-        Vec::new()
+        crate::gc::HeldValues::new()
     };
     let cap_resolve_h = scope.root_nanbox_f64(cap.resolve);
     let cap_reject_h = scope.root_nanbox_f64(cap.reject);
@@ -1304,7 +1335,7 @@ mod fast_arm_tests {
     use super::*;
     use crate::array::{js_array_alloc, js_array_get_f64, js_array_set_f64};
     use crate::closure::{js_closure_alloc, js_closure_set_capture_f64};
-    use crate::promise::{js_promise_run_microtasks, PromiseState};
+    use crate::promise::{PromiseState, js_promise_run_microtasks};
 
     fn reset() {
         FAST_ARM_ELEMENTS.with(|c| c.set(0));

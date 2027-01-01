@@ -1,5 +1,5 @@
 //! Third-party package stdlib FFI declarations (extracted from stdlib_ffi.rs):
-//! bcrypt/argon2, perry/ads, perry/thread, jsonwebtoken, sharp, cron,
+//! perry/thread, cron,
 //! async_hooks/AsyncLocalStorage, DisposableStack, zlib, Buffer and
 //! child_process.
 
@@ -7,37 +7,11 @@ use crate::module::LlModule;
 use crate::types::{DOUBLE, I32, I64, PTR, VOID};
 
 pub(crate) fn declare_third_party(module: &mut LlModule) {
-    // ========== bcrypt / argon2 ==========
-    module.declare_function("js_argon2_hash", I64, &[I64]);
-    module.declare_function("js_argon2_hash_options", I64, &[I64, I64]);
-    module.declare_function("js_argon2_verify", I64, &[I64, I64]);
-    module.declare_function("js_bcrypt_compare", I64, &[I64, I64]);
-    module.declare_function("js_bcrypt_compare_sync", DOUBLE, &[I64, I64]);
-    module.declare_function("js_bcrypt_gen_salt", I64, &[DOUBLE]);
-    module.declare_function("js_bcrypt_gen_salt_sync", I64, &[DOUBLE]);
-    module.declare_function("js_bcrypt_hash", I64, &[I64, I64]);
-    module.declare_function("js_bcrypt_hash_sync", I64, &[I64, I64]);
-
     // `@perryts/google-auth` is no longer declared centrally — the
     // signatures come from the installed npm package's
     // `perry.nativeLibrary.functions` block (see
     // https://github.com/PerryTS/google-auth) and are added to
     // `ffi_signatures` on demand by the external-nativeLibrary path.
-
-    // ========== perry/ads (issue #867) ==========
-    // Four promise-returning entry points (NR_PTR — i64 return,
-    // NaN-boxed as POINTER) plus two synchronous banner FFI
-    // functions (NR_F64 / NR_VOID). String args lower to
-    // `*const StringHeader` (i64) per the codegen NA_STR
-    // convention; the f64 handle is the NaN-boxable numeric
-    // return for banner_create.
-    module.declare_function("js_ads_interstitial_load", I64, &[I64]);
-    module.declare_function("js_ads_interstitial_show", I64, &[]);
-    module.declare_function("js_ads_rewarded_load", I64, &[I64]);
-    module.declare_function("js_ads_rewarded_show", I64, &[]);
-    module.declare_function("js_ads_banner_create", DOUBLE, &[I64, I64]);
-    module.declare_function("js_ads_banner_destroy", VOID, &[DOUBLE]);
-    module.declare_function("js_ads_request_consent", I64, &[]);
 
     // ========== perry embedded-asset API (#5731) ==========
     // readEmbedded(path) → *mut BufferHeader (returned as I64 pointer).
@@ -66,6 +40,7 @@ pub(crate) fn declare_third_party(module: &mut LlModule) {
     module.declare_function("js_thread_spawn_with_literals", DOUBLE, &[DOUBLE, I64]);
     // Immutable module-global leaves (codegen/global_transfer.rs): publication
     // cell, current-agent cache and canonical slot addresses.
+    module.declare_function("js_thread_agent_slots", VOID, &[I64, I64]);
     module.declare_function("js_thread_global_publish", VOID, &[I64, I64, I64]);
     module.declare_function("js_thread_global_materialize", DOUBLE, &[I64, I64, I64]);
     // `perry/native` checked scalar conversions. Results remain ordinary
@@ -82,37 +57,6 @@ pub(crate) fn declare_third_party(module: &mut LlModule) {
     module.declare_function("js_perry_native_isize", DOUBLE, &[DOUBLE]);
     module.declare_function("js_perry_native_f32", DOUBLE, &[DOUBLE]);
     module.declare_function("js_perry_native_f64", DOUBLE, &[DOUBLE]);
-
-    // ========== node-fetch ==========
-    // #598: body arg is a NaN-boxed f64 (DOUBLE) so the runtime can
-    // distinguish strings from objects via the tag and JSON.stringify
-    // non-string bodies. Pre-fix this was I64 (raw unboxed pointer)
-    // Issue #604 followup — JSON-auto-parsing variant of `.data`. Returns
-    // a NaN-boxed JSValue (parsed object/array/number/bool/null when the
-    // response body is JSON, raw string otherwise) so `r.data.ok` works
-    // ========== sharp / image ==========
-    module.declare_function("js_sharp_auto_orient", I64, &[I64]);
-    module.declare_function("js_sharp_avif", I64, &[I64, DOUBLE]);
-    module.declare_function("js_sharp_blur", I64, &[I64, DOUBLE]);
-    module.declare_function("js_sharp_composite", I64, &[I64, DOUBLE]);
-    module.declare_function("js_sharp_extend", I64, &[I64, DOUBLE]);
-    module.declare_function("js_sharp_extract", I64, &[I64, DOUBLE]);
-    module.declare_function("js_sharp_flip", I64, &[I64]);
-    module.declare_function("js_sharp_flop", I64, &[I64]);
-    module.declare_function("js_sharp_from_buffer", I64, &[I64]);
-    module.declare_function("js_sharp_from_file", I64, &[I64]);
-    module.declare_function("js_sharp_from_input", I64, &[I64]);
-    module.declare_function("js_sharp_grayscale", I64, &[I64]);
-    module.declare_function("js_sharp_metadata", I64, &[I64]);
-    module.declare_function("js_sharp_sharpen", I64, &[I64]);
-    module.declare_function("js_sharp_trim", I64, &[I64]);
-    module.declare_function("js_sharp_negate", I64, &[I64]);
-    module.declare_function("js_sharp_quality", I64, &[I64, DOUBLE]);
-    module.declare_function("js_sharp_resize", I64, &[I64, DOUBLE, DOUBLE]);
-    module.declare_function("js_sharp_rotate", I64, &[I64, DOUBLE]);
-    module.declare_function("js_sharp_to_buffer", I64, &[I64]);
-    module.declare_function("js_sharp_to_file", I64, &[I64, I64]);
-    module.declare_function("js_sharp_to_format", I64, &[I64, I64]);
 
     // ========== cron / scheduler ==========
     // Real npm `cron` source compiles via `perry.compilePackages`; only the two unconditional
@@ -143,7 +87,6 @@ pub(crate) fn declare_third_party(module: &mut LlModule) {
         &[I64, DOUBLE, DOUBLE, I64],
     );
     module.declare_function("js_async_resource_bind", I64, &[I64, DOUBLE, DOUBLE]);
-    module.declare_function("js_async_resource_static_bind", I64, &[I64, DOUBLE]);
     module.declare_function("js_async_local_storage_disable", VOID, &[I64]);
     module.declare_function("js_async_local_storage_enter_with", VOID, &[I64, DOUBLE]);
     // #3092 — callback is passed as a full NaN-boxed value (DOUBLE), not a raw
@@ -229,7 +172,6 @@ pub(crate) fn declare_third_party(module: &mut LlModule) {
 
     // ========== Buffer ==========
     module.declare_function("js_buffer_alloc_unsafe", I64, &[I32]);
-    module.declare_function("js_buffer_byte_length", I32, &[I64]);
     module.declare_function("js_buffer_byte_length_value", I32, &[DOUBLE, DOUBLE]);
     module.declare_function("js_buffer_concat", I64, &[I64]);
     module.declare_function("js_buffer_concat_with_length", I64, &[I64, DOUBLE]);
@@ -238,7 +180,6 @@ pub(crate) fn declare_third_party(module: &mut LlModule) {
     module.declare_function("js_buffer_validate_concat_list", I64, &[DOUBLE]);
     module.declare_function("js_buffer_copy", I32, &[I64, I64, I32, I32, I32]);
     module.declare_function("js_buffer_equals", I32, &[I64, I64]);
-    module.declare_function("js_buffer_fill", I64, &[I64, I32]);
     module.declare_function("js_buffer_from_value", I64, &[I64, I32]);
     module.declare_function("js_buffer_is_ascii", DOUBLE, &[DOUBLE]);
     module.declare_function("js_buffer_is_buffer", I32, &[I64]);
@@ -262,8 +203,8 @@ pub(crate) fn declare_third_party(module: &mut LlModule) {
     // throws on non-zero exit. Returns DOUBLE. #1937/#1938.
     module.declare_function("js_child_process_exec_sync", DOUBLE, &[I64, DOUBLE]);
     // exec(cmd, options?, callback?): cmd string ptr (I64), options + callback
-    // as NaN-boxed f64 in either slot; returns undefined (callback form) or the
-    // stdout string (no-callback form). See `js_child_process_exec`.
+    // as NaN-boxed f64 in either slot; returns the ChildProcess, with or without
+    // a callback. See `js_child_process_exec`.
     module.declare_function("js_child_process_exec", DOUBLE, &[I64, DOUBLE, DOUBLE]);
     module.declare_function("js_child_process_get_process_status", I64, &[DOUBLE]);
     module.declare_function("js_child_process_kill_process", I32, &[DOUBLE]);

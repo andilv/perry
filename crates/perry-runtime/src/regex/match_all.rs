@@ -1,15 +1,16 @@
 //! Lazy RegExp String Iterators. All retained values are ordinary traced
 //! fields; each next call reacquires the original subject and owns its scratch.
+use super::REGEXP_STRING_ITERATOR_CLASS_ID;
 use super::perex_api as api;
 use super::perex_dispatch as dispatch;
 use super::perex_match_search::{advance, scan_flags, subject};
 use super::perex_memory::MemoryBudget;
 use super::perex_runtime::{self as host, EngineError};
-use super::REGEXP_STRING_ITERATOR_CLASS_ID;
 use crate::gc::{RuntimeHandle, RuntimeHandleScope};
 use crate::object::ObjectHeader;
+use crate::regex::perex_runtime::Limits;
 use crate::string::StringHeader;
-use crate::value::{js_nanbox_pointer, js_nanbox_string, JSValue, TAG_NULL, TAG_UNDEFINED};
+use crate::value::{JSValue, TAG_NULL, TAG_UNDEFINED, js_nanbox_pointer, js_nanbox_string};
 use perex::Budget;
 
 const MATCHER: u32 = 0;
@@ -286,8 +287,10 @@ pub(crate) fn next_owned(iter: *mut ObjectHeader, owner: Option<f64>) -> Result<
         &matcher,
         &input,
         true,
-        &mut budget,
-        &memory,
+        Limits {
+            budget: &mut budget,
+            memory: &memory,
+        },
         &mut host::poll,
         None,
         owner.as_ref(),
@@ -305,7 +308,7 @@ pub(crate) fn next_owned(iter: *mut ObjectHeader, owner: Option<f64>) -> Result<
         if text.with_const_ptr::<StringHeader, _>(|s| unsafe { (*s).utf16_len == 0 }) {
             let index = scope.root_nanbox_f64(dispatch::get(&matcher, b"lastIndex")?);
             let index = dispatch::to_length(&index)?;
-            let subject = subject(input)?;
+            let subject = subject(input.dup())?;
             let length =
                 input.with_const_ptr::<StringHeader, _>(|s| unsafe { (*s).utf16_len as usize });
             let index = advance(&subject, index, length, unicode, &mut budget)?;
@@ -315,16 +318,19 @@ pub(crate) fn next_owned(iter: *mut ObjectHeader, owner: Option<f64>) -> Result<
     result(found.get_nanbox_f64(), false)
 }
 
-pub unsafe fn dispatch_regexp_string_iterator_method(iter: *mut ObjectHeader, method: &str) -> f64 {
+pub(crate) unsafe fn dispatch_regexp_string_iterator_method(
+    iter: *mut ObjectHeader,
+    method: &str,
+) -> f64 {
     let scope = RuntimeHandleScope::new();
     let iter = scope.root_raw_mut_ptr(iter);
-    if method == "next" {
-        if let Some(value) = crate::object::call_overridden_iterator_next(
+    if method == "next"
+        && let Some(value) = crate::object::call_overridden_iterator_next(
             iter.get_raw_mut_ptr(),
             REGEXP_STRING_ITERATOR_CLASS_ID,
-        ) {
-            return value;
-        }
+        )
+    {
+        return value;
     }
     dispatch_regexp_string_iterator_method_builtin(iter.get_raw_mut_ptr(), method)
 }

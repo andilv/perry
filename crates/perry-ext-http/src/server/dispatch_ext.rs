@@ -50,6 +50,7 @@
 use std::sync::Once;
 
 use crate::client_dispatch_ext::name_str;
+use crate::server::http2_server;
 
 unsafe extern "C" {
     fn js_register_handle_method_dispatch_extension(
@@ -89,8 +90,14 @@ fn is_http_server_method(name: &str) -> bool {
             | "on"
             | "addListener"
             | "once"
+            | "prependListener"
+            | "prependOnceListener"
+            | "eventNames"
+            | "rawListeners"
             | "listeners"
             | "listenerCount"
+            | "getMaxListeners"
+            | "setMaxListeners"
             | "emit"
             | "setTimeout"
             | "closeAllConnections"
@@ -101,6 +108,12 @@ fn is_http_server_method(name: &str) -> bool {
             | "ref"
             | "unref"
             | "setTicketKeys"
+            | "getTicketKeys"
+            | "_getServerData"
+            | "_setServerData"
+            | "getConnections"
+            | "setSecureContext"
+            | "addContext"
             | "@@__perry_wk_asyncDispose"
     )
 }
@@ -137,6 +150,8 @@ fn is_incoming_message_member(name: &str) -> bool {
         "on" | "addListener"
             | "once"
             | "prependOnceListener"
+            | "removeListener"
+            | "off"
             | "setEncoding"
             | "setTimeout"
             | "pause"
@@ -152,11 +167,11 @@ fn is_incoming_message_member(name: &str) -> bool {
             | "__set_socket"
             | "__set_connection"
             | "@@asyncIterator"
+            | "iterator"
     ) || matches!(
         name,
         "method"
             | "url"
-            | "rawBody"
             | "httpVersion"
             | "httpVersionMajor"
             | "httpVersionMinor"
@@ -171,6 +186,9 @@ fn is_incoming_message_member(name: &str) -> bool {
             | "destroyed"
             | "readable"
             | "readableEnded"
+            | "closed"
+            | "errored"
+            | "@@readableFinished"
             | "writable"
             | "socket"
             | "connection"
@@ -213,6 +231,8 @@ fn is_server_response_member(name: &str) -> bool {
             | "hasHeader"
             | "getHeaders"
             | "getHeaderNames"
+            | "getRawHeaderNames"
+            | "writeInformation"
             | "appendHeader"
             | "setHeaders"
             | "writeHead"
@@ -220,6 +240,7 @@ fn is_server_response_member(name: &str) -> bool {
             | "addTrailers"
             | "end"
             | "flushHeaders"
+            | "_implicitHeader"
             | "cork"
             | "uncork"
             | "destroy"
@@ -278,63 +299,13 @@ fn is_server_response_member(name: &str) -> bool {
     )
 }
 
-fn is_h2_session_member(name: &str) -> bool {
-    matches!(
-        name,
-        "request"
-            | "on"
-            | "addListener"
-            | "close"
-            | "destroy"
-            | "ref"
-            | "unref"
-            | "setTimeout"
-            | "setLocalWindowSize"
-            | "ping"
-            | "settings"
-            | "goaway"
-            | "type"
-            | "encrypted"
-            | "connecting"
-            | "closed"
-            | "destroyed"
-            | "alpnProtocol"
-            | "pendingSettingsAck"
-            | "localSettings"
-            | "remoteSettings"
-            | "state"
-            | "socket"
-    )
-}
-
-fn is_h2_stream_member(name: &str) -> bool {
-    matches!(
-        name,
-        "on" | "addListener"
-            | "setEncoding"
-            | "respond"
-            | "end"
-            | "close"
-            | "setTimeout"
-            | "priority"
-            | "additionalHeaders"
-            | "pushStream"
-            | "respondWithFD"
-            | "respondWithFile"
-            | "sendTrailers"
-            | "id"
-            | "pending"
-            | "closed"
-            | "destroyed"
-            | "aborted"
-            | "rstCode"
-            | "headersSent"
-            | "sentHeaders"
-            | "session"
-            | "state"
-            | "bufferSize"
-            | "endAfterHeaders"
-    )
+/// Run `name` when it is an emitter member of an HTTP/2 object.
+unsafe fn emitter(handle: i64, name: &str, args_ptr: *const f64, args_len: usize) -> Option<f64> {
+    let args = match args_ptr.is_null() {
+        true => &[][..],
+        false => unsafe { std::slice::from_raw_parts(args_ptr, args_len) },
+    };
+    http2_server::emitter::dispatch(handle, name, args)
 }
 
 /// Method-call extension. Claims (returns 1, sets `*out`) ONLY when `handle`
@@ -371,6 +342,8 @@ unsafe extern "C" fn http_server_method_dispatch_ext(
                     ),
                 )
             })
+        } else if let Some(value) = emitter(handle, name, args_ptr, args_len) {
+            Some(value)
         } else if crate::server::handle_dispatch::js_ext_http_server_is_handle(handle) != 0
             && (is_http_server_method(name)
                 || (is_bun_server_method(name) && crate::server::bun_server::is_bun_server(handle)))
@@ -393,22 +366,6 @@ unsafe extern "C" fn http_server_method_dispatch_ext(
         {
             Some(
                 crate::server::handle_dispatch::js_ext_http_server_response_dispatch_method(
-                    handle, method_ptr, method_len, args_ptr, args_len,
-                ),
-            )
-        } else if is_h2_session_member(name)
-            && crate::server::http2_server::dispatch::js_ext_http2_session_is_handle(handle) != 0
-        {
-            Some(
-                crate::server::http2_server::dispatch::js_ext_http2_session_dispatch_method(
-                    handle, method_ptr, method_len, args_ptr, args_len,
-                ),
-            )
-        } else if is_h2_stream_member(name)
-            && crate::server::http2_server::dispatch::js_ext_http2_stream_is_handle(handle) != 0
-        {
-            Some(
-                crate::server::http2_server::dispatch::js_ext_http2_stream_dispatch_method(
                     handle, method_ptr, method_len, args_ptr, args_len,
                 ),
             )
@@ -451,6 +408,15 @@ unsafe extern "C" fn http_server_property_dispatch_ext(
                     property_len,
                 ),
             )
+        } else if let Some(method) = http2_server::emitter::method(handle, name) {
+            Some(crate::server::handle_dispatch::bind_handle_method(
+                handle, method,
+            ))
+        } else if let Some(stream) = (name == "stream")
+            .then_some(handle)
+            .and_then(http2_server::server_stream::of_compat)
+        {
+            Some(stream)
         } else if is_incoming_message_member(name)
             && crate::server::handle_dispatch::js_ext_http_incoming_message_is_handle(handle) != 0
         {
@@ -471,26 +437,12 @@ unsafe extern "C" fn http_server_property_dispatch_ext(
                     property_len,
                 ),
             )
-        } else if is_h2_session_member(name)
-            && crate::server::http2_server::dispatch::js_ext_http2_session_is_handle(handle) != 0
+        } else if name == "@@readableFinished"
+            && perry_ffi::get_handle::<http2_server::Http2StreamHandle>(handle).is_some()
         {
-            Some(
-                crate::server::http2_server::dispatch::js_ext_http2_session_dispatch_property(
-                    handle,
-                    property_ptr,
-                    property_len,
-                ),
-            )
-        } else if is_h2_stream_member(name)
-            && crate::server::http2_server::dispatch::js_ext_http2_stream_is_handle(handle) != 0
-        {
-            Some(
-                crate::server::http2_stream_props::js_ext_http2_stream_dispatch_property(
-                    handle,
-                    property_ptr,
-                    property_len,
-                ),
-            )
+            Some(crate::server::http2_stream_props::stream_property(
+                handle, name,
+            ))
         } else {
             None
         };

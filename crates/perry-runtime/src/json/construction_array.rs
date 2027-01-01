@@ -1,6 +1,6 @@
 //! An unpublished array under the parser's existing GC suppression window.
 //! Aggregate layout facts in native state; install the final facts once.
-use crate::{array::ArrayHeader, JSValue};
+use crate::{JSValue, array::ArrayHeader};
 
 pub(super) struct ConstructionArray {
     ptr: *mut ArrayHeader,
@@ -121,7 +121,8 @@ impl ConstructionArray {
         // finish_layout installs the aggregate before publication or growth.
         slot.write(value);
         let tag = value.bits() & crate::value::TAG_MASK;
-        let pointer = tag == crate::value::POINTER_TAG || tag == crate::value::STRING_TAG;
+        let pointer =
+            tag == crate::value::POINTER_TAG || crate::value::is_heap_string_bits(value.bits());
         self.any_pointer |= pointer;
         self.all_pointers &= pointer;
         self.all_numbers &= value.is_number();
@@ -176,11 +177,11 @@ impl ConstructionArray {
                 crate::array::NumericArrayLayout::RawF64,
             );
         }
-        if self.any_pointer {
-            if let Some(batch) = batch {
-                let slots = crate::array::array_elements_ptr(self.ptr).cast::<u64>();
-                batch.finish_json_slots(self.ptr.cast(), slots, (*self.ptr).length as usize);
-            }
+        if self.any_pointer
+            && let Some(batch) = batch
+        {
+            let slots = crate::array::array_elements_ptr(self.ptr).cast::<u64>();
+            batch.finish_json_slots(self.ptr.cast(), slots, (*self.ptr).length as usize);
         }
     }
 

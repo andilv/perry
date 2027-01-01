@@ -15,7 +15,9 @@ use super::*;
 ))]
 use super::helpers::backend_disabled_msg;
 
-use anyhow::{anyhow, bail, Context, Result};
+use super::dev_session::{self, KeptWalks};
+use anyhow::{Context, Result, anyhow, bail};
+use perry_parser::reads;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,10 +26,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::OutputFormat;
+use crate::compile_line::{self, Event};
 
+mod c_archive;
+mod c_library;
 mod codegen_helpers;
 mod cross_module_types;
-use codegen_helpers::{configured_module_codegen_threads, namespace_local_function_wrapper_symbol};
+pub(super) use codegen_helpers::configured_module_codegen_threads;
+use codegen_helpers::namespace_local_function_wrapper_symbol;
 
 mod dylib_target;
 mod dynamic_imports;
@@ -64,13 +70,18 @@ mod program_shape;
 mod realm_reach;
 mod session_knobs;
 mod static_shapes;
+pub(crate) use dynamic_imports::KeptDynamicImports;
 use explicit_target::{
-    validate_explicit_target, ANDROID_WIDGET_TARGET_NAMES, IOS_WIDGET_TARGET_NAMES,
-    WATCHOS_WIDGET_TARGET_NAMES, WEAROS_TILE_TARGET_NAMES, WEB_LEGACY_TARGET_NAMES,
+    ANDROID_WIDGET_TARGET_NAMES, IOS_WIDGET_TARGET_NAMES, WATCHOS_WIDGET_TARGET_NAMES,
+    WEAROS_TILE_TARGET_NAMES, WEB_LEGACY_TARGET_NAMES, validate_explicit_target,
 };
+pub(crate) use export_tables::KeptTables;
+pub(crate) use link_stage::{AtomCensuses, KeptSymbols};
+pub(crate) use program_layouts::KeptCensus;
+pub(crate) use static_shapes::BirthsPass;
 
 /// What a perry built without `target-wasi` says for `--target web`; it never falls back to the previous backend.
-#[cfg_attr(feature = "target-wasi", allow(dead_code))]
+#[cfg(any(test, not(feature = "target-wasi")))]
 const WEB_NEEDS_WASI: &str = "--target web needs a Perry build with WASI support (the `target-wasi` feature), \
 and this one has none. Install the npm package (`npm install -g @perryts/perry`), or rebuild with \
 `cargo build --release -p perry --features target-wasi`; `--target web-legacy` is the previous backend.";
@@ -96,41 +107,108 @@ pub fn run_with_parse_cache(
     use_color: bool,
     verbose: u8,
 ) -> Result<CompileResult> {
-    // `wasi`, `wasip2`, the WASI triples and `--wasi-preview` name Perry's WASI
-    // targets; fold them first so every later `args.target` read sees one name.
+    run(args, parse_cache, None, format, use_color, verbose)
+}
+
+/// One build of a `perry dev` session.
+pub fn run_in_session(
+    args: CompileArgs,
+    session: &mut DevSession,
+    format: OutputFormat,
+    use_color: bool,
+    verbose: u8,
+) -> Result<CompileResult> {
+    let recorded = !args.type_check && dev_session::is_on();
+    let walks = recorded.then_some(&mut session.walks);
+    let parse_cache = &mut session.parse_cache;
+    let built = run(args, Some(parse_cache), walks, format, use_color, verbose);
+    // A collection that failed did not get to drop them.
+    if recorded && session.walks.has_records() {
+        session.parse_cache.finish_lowering(true);
+    }
+    built
+}
+
+fn run(
+    args: CompileArgs,
+    parse_cache: Option<&mut ParseCache>,
+    walks: Option<&mut KeptWalks>,
+    format: OutputFormat,
+    use_color: bool,
+    verbose: u8,
+) -> Result<CompileResult> {
     let _strip_tmp = super::strip_dedup::StripTmpGuard;
+    perry_wpfacts::forget_disk();
+    let _line = compile_line::show(format, args.quiet, verbose);
     let mut args = args;
+    args.input = crate::commands::run::resolve_entry_file(Some(&args.input))?;
+    let folders = [
+        output_folder(&args).unwrap_or(Path::new(".")).to_path_buf(),
+        std::env::temp_dir(),
+    ];
+    run_with_input(args, parse_cache, walks, format, use_color, verbose)
+        .map_err(|error| disk_space::explain(error, folders.iter().map(PathBuf::as_path)))
+}
+
+fn output_folder(args: &CompileArgs) -> Option<&Path> {
+    let folder = args.output.as_deref()?.parent()?;
+    (!folder.as_os_str().is_empty()).then_some(folder)
+}
+
+fn run_with_input(
+    mut args: CompileArgs,
+    parse_cache: Option<&mut ParseCache>,
+    walks: Option<&mut KeptWalks>,
+    format: OutputFormat,
+    use_color: bool,
+    verbose: u8,
+) -> Result<CompileResult> {
     if let Some(resolved) = args.target.as_deref().and_then(super::web_target::resolve) {
         if let Some(warning) = resolved.warning {
             eprintln!("{warning}");
         }
         args.target = Some(resolved.name.into());
     }
+    // `wasi`, `wasip2`, the WASI triples and `--wasi-preview` name Perry's WASI
+    // targets; fold them first so every later `args.target` read sees one name.
     args.target = super::resolve_wasi_target(args.target.take(), args.wasi_preview.as_deref())?;
     // The flag is folded into `target`; the build-cache key hashes the whole args.
     args.wasi_preview = None;
+    c_library::check_target(&args.output_type, args.target.as_deref())?;
+    super::native_files::check_sanitizer(&args)?;
     super::wasi_flavour::require_support(args.target.as_deref())?;
     // #13717: fail an unrecognized explicit `--target` up-front, before any
     // object is emitted for the host triple.
     validate_explicit_target(args.target.as_deref())?;
     explicit_target::validate_brotli(args.brotli, args.target.as_deref())?;
+    if let Some(folder) = output_folder(&args) {
+        // The linker writes there minutes from now, and creates no folder.
+        fs::create_dir_all(folder)
+            .with_context(|| format!("Cannot create the output folder {}", folder.display()))?;
+    }
     if args.target.as_deref() == Some(explicit_target::WEB_PAGE_TARGET) {
         #[cfg(feature = "target-wasi")]
         return web_runtime::compile(args, parse_cache, format, use_color, verbose);
         #[cfg(not(feature = "target-wasi"))]
         bail!(WEB_NEEDS_WASI);
     }
-    compile_target(args, parse_cache, format, use_color, verbose, None)
+    compile_target(args, parse_cache, walks, format, use_color, verbose, None)
 }
 
 fn compile_target(
     mut args: CompileArgs,
     mut parse_cache: Option<&mut ParseCache>,
+    mut walks: Option<&mut KeptWalks>,
     format: OutputFormat,
     use_color: bool,
     verbose: u8,
-    web_ui: Option<&mut bool>,
+    web_host: Option<&mut explicit_target::WebHost>,
 ) -> Result<CompileResult> {
+    let started = std::time::SystemTime::now();
+    if let Some(walks) = walks.as_deref_mut() {
+        walks.begin_build();
+    }
+    let asked = reads::BuildLog::open();
     #[cfg(feature = "target-wasi")]
     let web_runtime = args.target.as_deref() == Some(explicit_target::WEB_PAGE_TARGET);
     #[cfg(feature = "target-wasi")]
@@ -145,8 +223,7 @@ fn compile_target(
         _unit_objects,
         trace_hir,
         opt_report_format,
-        statepoint_report_format,
-    } = session_knobs::configure(&mut args, format)?;
+    } = session_knobs::configure(&mut args, format, verbose)?;
 
     let context::ProgramContext {
         project_root,
@@ -154,8 +231,14 @@ fn compile_target(
         bunfs_text_modules,
         explain_lowering,
     } = context::create(&args, opt_report_format)?;
-    let build_cache_probe =
-        BuildCacheProbe::new(&args, &project_root, &ctx.cache_root, &ctx.cache_dir);
+    let build_cache_probe = BuildCacheProbe::new(
+        &args,
+        &project_root,
+        &ctx.cache_root,
+        &ctx.cache_dir,
+        started,
+        asked,
+    );
     let build_cache_stats = build_cache_probe.probe();
     if build_cache_stats.hit {
         if let OutputFormat::Json = format {
@@ -173,28 +256,64 @@ fn compile_target(
 
     // Tier 2.x: package.json + perry.toml + i18n + google_auth config
     // loading lifted into compile/host_config.rs::apply_pkg_and_toml_config.
+    let mut collect = |ctx: &mut _| {
+        let _warnings = reads::count_warnings();
+        collect::run(&args, ctx, format, &mut parse_cache, &project_root, verbose)
+    };
     let collect::Collected {
         i18n_config,
         i18n_translations,
         progress,
         bundled_extensions,
-    } = collect::run(
-        &args,
-        &mut ctx,
-        format,
-        &mut parse_cache,
-        &project_root,
-        verbose,
-    )?;
+    } = match (collect_modules::record::Check::requested(), walks) {
+        (None, None) => collect(&mut ctx)?,
+        (None, Some(walks)) => walks.collect(&mut ctx, collect, || {
+            Ok(context::create(&args, opt_report_format)?.ctx)
+        })?,
+        (Some(check), _) => {
+            let mut recorded = |ctx: &mut CompilationContext| {
+                reads::begin_build();
+                ctx.walk_records = Some(Default::default());
+                let (collected, session) = reads::capture(|| collect(ctx));
+                let records = collect_modules::record::take(ctx, session);
+                anyhow::Ok((collected?, records.expect("a recorded program")))
+            };
+            let (collected, first) = recorded(&mut ctx)?;
+            let mut rebuilt = context::create(&args, opt_report_format)?.ctx;
+            let (_, again) = recorded(&mut rebuilt)?;
+            check.report(&ctx, &first, &again)?;
+            collected
+        }
+    };
     if std::env::var("PERRY_COLLECT_ONLY").ok().as_deref() == Some("1") {
         collect_modules::reexport_prune::write_graph(&mut ctx, &args.input.canonicalize()?)?;
         return Ok(CompileResult {
             output_path: ctx.cache_dir.join("audit.json"),
             target: "module-graph".into(),
             bundle_id: None,
-            is_dylib: false,
             codegen_cache_stats: None,
         });
+    }
+
+    // A session whose program is the one it built last has its executable.
+    if let Some(kept) = &ctx.pass_results {
+        let target = args.target.as_deref();
+        if kept
+            .build
+            .ends_here(ctx.walked.as_ref(), &build_cache_probe, target)
+        {
+            let built = build_cache_probe.compile_result_for_hit();
+            if let OutputFormat::Text = format {
+                println!("Program unchanged: {}", built.output_path.display());
+            }
+            return Ok(built);
+        }
+    }
+
+    // A C library is its native files alone: nothing of the regular pipeline
+    // below has a part in it.
+    if let Some(kind) = c_library::Kind::of(&args.output_type) {
+        return c_library::build(kind, &args, &ctx, format, verbose);
     }
 
     // #15750: needs the whole static import graph, and runs before every
@@ -204,7 +323,21 @@ fn compile_target(
     module_tdz::apply(&mut ctx);
     class_tdz::apply(&mut ctx);
 
-    if let Some(result) = tiny_program::try_compile(&args, &ctx, format, verbose)? {
+    compile_line::tell(Event::Program {
+        callables: ctx
+            .native_modules
+            .values()
+            .map(module_codegen_callable_count)
+            .sum(),
+        analysed: perry_wpfacts::enabled(),
+    });
+
+    if let Some(result) =
+        tiny_program::try_compile(&args, &ctx, web_host.is_some(), format, verbose)?
+    {
+        if let Some(host) = web_host {
+            *host = explicit_target::WebHost::Tiny;
+        }
         return Ok(result);
     }
 
@@ -292,6 +425,10 @@ fn compile_target(
         }
     }
 
+    // Every target left links the runtime. Its archives must have the built-ins
+    // of perry's realm tables; codegen reads the tables with the facts on or off.
+    super::runtime_compat::check_archives(&ctx, args.target.as_deref())?;
+
     let i18n_table = hir_finish::run(
         &args,
         &mut ctx,
@@ -334,21 +471,27 @@ fn compile_target(
         exported_classes,
         class_canonical_path,
         exported_var_names,
+        exported_append_names,
+        exported_return_shapes,
+        tables: export_tables,
+    } = export_tables::build(
+        &ctx,
+        &ctx.native_modules,
+        &mut exported_object_literals,
+        object_literal_writes,
+    )?;
+
+    let export_tables::Tables {
+        classes: _,
         exported_func_param_counts,
         exported_func_has_rest,
         exported_func_synthetic_arguments,
         exported_func_rest_and_arguments,
         exported_func_receivers,
         exported_func_return_types,
-        exported_return_shapes,
         all_module_exports,
         all_module_export_origin_names,
-    } = export_tables::build(
-        &ctx,
-        &ctx.native_modules,
-        &mut exported_object_literals,
-        object_literal_writes,
-    );
+    } = &*export_tables;
 
     let target = args.target.clone();
 
@@ -429,7 +572,8 @@ fn compile_target(
         Vec::new()
     };
 
-    let ffi_functions = codegen_inputs::ffi_functions(&ctx);
+    let mut ffi_functions = codegen_inputs::ffi_functions(&ctx);
+    ffi_functions.extend(super::native_files::signatures(&ctx)?);
 
     // #1110 (follow-up): every loaded `perry.nativeLibrary` static
     // archive carries unresolved references to `perry_ffi_promise_new`
@@ -465,20 +609,17 @@ fn compile_target(
     let perry_version = env!("CARGO_PKG_VERSION");
 
     let dynamic_imports::DynamicImportTables {
-        dyn_target_paths,
-        namespace_reexport_targets,
-        deferred_namespace_export_targets,
-        per_module_namespace_entries,
-        cjs_namespace_paths,
+        namespaces,
+        import_call_paths,
         per_module_dyn_import_targets,
         program_may_register_loader_hooks,
     } = dynamic_imports::build(
         &ctx,
         &args,
         &entry_path,
-        &all_module_exports,
+        all_module_exports,
         program_has_worker,
-    );
+    )?;
     // A program that can register a loader hook, or resolve a builtin by a
     // run-time name, can reach `node:crypto` by name.
     ctx.crypto_names_open |= program_may_register_loader_hooks;
@@ -502,6 +643,7 @@ fn compile_target(
         module_start_order,
         module_jobs,
     } = codegen_schedule::plan(&ctx, format);
+    compile_line::tell(Event::Modules(module_memory_estimates.clone()));
     let object_output::ObjectOutput {
         object_staging,
         no_link_destination,
@@ -532,8 +674,10 @@ fn compile_target(
     // are on the link line. A provider-only program (`new SQL()` from "bun",
     // an Effect `Stream`) links stdlib here, so it initializes it too;
     // otherwise its handle dispatchers stay unregistered.
-    let program_providers = perry_codegen::providers::program_providers(
-        ctx.native_modules.values(),
+    let program_providers = perry_codegen::providers::join_providers(
+        ctx.module_pool.read(&ctx.native_modules, |_, module| {
+            perry_codegen::providers::module_providers(module)
+        }),
         &perry_codegen::providers::ProviderInputs {
             routing: &ctx.native_routing,
             entry_install_hooks: &native_provider_installs,
@@ -646,15 +790,9 @@ fn compile_target(
         &target,
         verbose,
     )?;
-    let module_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(module_jobs)
-        .thread_name(|index| format!("perry-module-{index}"))
-        // Large bundled modules can contain deeply nested generated bodies.
-        // Rayon defaults to a small worker stack, which overflowed while
-        // lowering T3 Code's package.js; use the same bounded stack reserved
-        // for LLVM codegen workers below.
-        .stack_size(64 * 1024 * 1024)
-        .build()
+    let module_pool = ctx
+        .module_pool
+        .of_width(module_jobs)
         .map_err(|error| anyhow!("failed to create module codegen pool: {error}"))?;
     // One set for the program; every module's options share it.
     let program_deferred_module_prefixes: std::sync::Arc<std::collections::HashSet<String>> =
@@ -665,49 +803,55 @@ fn compile_target(
                 .map(|(_, m)| sanitize_name(&m.name))
                 .collect(),
         );
+    let modules_reaching_tla = super::init_order::modules_reaching_tla(&ctx);
     // Reuse the exact import-route preparation in both passes. The contract
     // pass releases each module's metadata before visiting the next module;
     // the second pass prepares owned options before releasing the HIR graph.
     let module_options_env = module_options::ModuleOptionsEnv {
-        all_module_export_origin_names: &all_module_export_origin_names,
-        all_module_exports: &all_module_exports,
+        all_module_export_origin_names,
+        all_module_exports,
         all_type_aliases: &all_type_aliases,
         args: &args,
         bundled_extensions: &bundled_extensions,
-        cjs_namespace_paths: &cjs_namespace_paths,
+        cjs_namespace_paths: &namespaces.cjs_namespace_paths,
         class_canonical_path: &class_canonical_path,
         class_proven_this_methods: &class_proven_this_methods,
         class_proven_this_tower_methods: &class_proven_this_tower_methods,
         compiled_features: &compiled_features,
         ctx: &ctx,
-        deferred_namespace_export_targets: &deferred_namespace_export_targets,
+        edges: super::resolve::edges::Edges::new(&ctx),
+        namespace_starts: Default::default(),
+        deferred_namespace_export_targets: &namespaces.deferred_namespace_export_targets,
         deferred_readiness: &deferred_readiness,
         disable_buffer_fast_path,
-        dyn_target_paths: &dyn_target_paths,
+        dyn_target_paths: &namespaces.dyn_target_paths,
+        import_call_paths: &import_call_paths,
         entry_path: &entry_path,
         exported_classes: &exported_classes,
         exported_enums: &exported_enums,
-        exported_func_has_rest: &exported_func_has_rest,
-        exported_func_param_counts: &exported_func_param_counts,
-        exported_func_return_types: &exported_func_return_types,
-        exported_func_synthetic_arguments: &exported_func_synthetic_arguments,
-        exported_func_rest_and_arguments: &exported_func_rest_and_arguments,
-        exported_func_receivers: &exported_func_receivers,
+        exported_func_has_rest,
+        exported_func_param_counts,
+        exported_func_return_types,
+        exported_func_synthetic_arguments,
+        exported_func_rest_and_arguments,
+        exported_func_receivers,
         exported_object_literals: &exported_object_literals,
         exported_return_shapes: &exported_return_shapes,
         exported_var_names: &exported_var_names,
+        exported_append_names: &exported_append_names,
         ffi_functions: &ffi_functions,
         gc_effects: &gc_effects,
         i18n_snapshot: &i18n_snapshot,
         js_module_specifiers: &js_module_specifiers,
-        namespace_reexport_targets: &namespace_reexport_targets,
+        modules_reaching_tla: &modules_reaching_tla,
+        namespace_reexport_targets: &namespaces.namespace_reexport_targets,
         native_module_paths_by_prefix: &native_module_paths_by_prefix,
         native_provider_installs: &native_provider_installs,
         non_entry_module_names: &non_entry_module_names,
         object_literal_method_candidates: &object_literal_method_candidates,
         opt_report_format,
         per_module_dyn_import_targets: &per_module_dyn_import_targets,
-        per_module_namespace_entries: &per_module_namespace_entries,
+        per_module_namespace_entries: &namespaces.per_module_namespace_entries,
         program_deferred_module_prefixes: &program_deferred_module_prefixes,
         program_has_thread_agents,
         program_has_worker,
@@ -717,16 +861,11 @@ fn compile_target(
         thread_literal_module_prefixes: &thread_literal_module_prefixes,
         verify_native_regions,
     };
-    let prepare_module = |path: &PathBuf,
-                          hir_module: &perry_hir::Module,
-                          contracts_only: bool|
-     -> Result<perry_codegen::CompileOptions, String> {
-        module_options::prepare_module(&module_options_env, path, hir_module, contracts_only)
-    };
+    let mut module_options = module_options::PreparedOptions::of(&module_options_env, &module_pool);
     let program_layouts::Layouts {
         constructor_contracts,
         program_layouts,
-    } = program_layouts::compute(&args, &ctx, &prepare_module, program_facts.as_deref())?;
+    } = program_layouts::compute(&args, &ctx, &module_options, program_facts.as_deref())?;
     // Design step 4 (DESIGN 7.2): link-time ShapeIds. Collect the content of
     // every class birth each module's string pool will mint — from codegen's
     // own derivation, run on the options the module's codegen gets — and
@@ -742,10 +881,9 @@ fn compile_target(
         if !codegen_progress_enabled {
             return;
         }
-        let resident = perry_codegen::workers::resident_bytes()
-            .map(|(rss, _)| format!(" (resident {:.0} MiB)", rss as f64 / 1_048_576.0))
-            .unwrap_or_default();
+        let resident = super::host_memory::resident_note();
         match started {
+            None if perry_codegen::phase_lines() => {}
             None => eprintln!("[perry] codegen: {label}{resident}"),
             Some(started) => eprintln!(
                 "[perry] codegen: {label} done in {:.1}s{resident}",
@@ -789,6 +927,13 @@ fn compile_target(
             .map(|s| (s, perry_codegen::DirectAbi::default())),
         }
     };
+    let program_tables = static_shapes::ProgramTables {
+        module_pool: &module_pool,
+        constructor_contracts: &constructor_contracts,
+        program_layouts: &program_layouts,
+        program_facts: &program_facts,
+        accessor_symbol: &accessor_symbol,
+    };
     let layout_bands = super::layout_bands::request(&args)?;
     let static_shapes::StaticShapes {
         module_births,
@@ -799,18 +944,22 @@ fn compile_target(
         desc_rows,
     } = static_shapes::assign(
         &ctx,
-        &module_pool,
-        &prepare_module,
-        &constructor_contracts,
-        &program_layouts,
-        &program_facts,
-        &accessor_symbol,
+        &mut module_options,
+        &program_tables,
         &exported_object_literals,
         &program_step,
-        static_shape_started,
-        args.native_dynamic_layouts,
-        &layout_bands,
-        target.as_deref(),
+        static_shapes::ShapeImage {
+            static_shape_started,
+            dynamic_layouts: args.native_host.native_dynamic_layouts,
+            layout_bands: &layout_bands,
+            executable: args.output_type == "executable",
+            target: target.as_deref(),
+        },
+        // A build that must lower every module takes no births over either.
+        ctx.pass_results
+            .as_deref()
+            .filter(|_| cache_enabled)
+            .map(|kept| &kept.births),
     )?;
     let realm_reach = realm_reach::close(&ctx)?;
     let reach_report = super::reach_report::start(&ctx, args.output_type != "executable")?;
@@ -824,12 +973,27 @@ fn compile_target(
         },
         args.output_type == "executable",
     )?;
+    // Finished LLVM units by the content of their IR, for the module jobs and
+    // for the units the link stage compiles on this thread.
+    let unit_store = (cache_enabled || ctx.unit_names.is_some())
+        .then(|| super::object_cache::unit_store_identity(perry_version))
+        .flatten()
+        .map(|identity| match cache_enabled {
+            true => perry_codegen::unit_cache::UnitStore::open(
+                &ctx.cache_dir,
+                cache_target_dir,
+                identity,
+            ),
+            false => perry_codegen::unit_cache::UnitStore::naming(identity),
+        });
+    let _unit_store = perry_codegen::unit_cache::enter(unit_store.clone());
     // A CTEVAL build compiles every module: the candidate set comes from
-    // each module's codegen, which a cached object would skip.
+    // each module's codegen, which a cached object would skip. So does a build
+    // that checks the unit store.
     let object_cache = ObjectCache::new(
         &ctx.cache_dir,
         cache_target_dir,
-        cache_enabled && cteval.is_none(),
+        cache_enabled && cteval.is_none() && !perry_codegen::unit_cache::check_requested(),
     );
     let mut source_need = super::source_need::start(need, &dropped_source, source_need_seconds)?;
     // fninfer (decision 140): per-function inferred signatures over the
@@ -837,9 +1001,10 @@ fn compile_target(
     super::fn_infer::dump(&ctx.native_modules);
     let static_shape_ids_by_module = static_shapes::by_module(
         &ctx,
-        &prepare_module,
+        &module_options,
         module_births,
         &static_shape_ids,
+        &program_layouts,
         static_shape_started,
     )?;
     // Design step 4: the program's static shape seed set — every seedable
@@ -871,16 +1036,11 @@ fn compile_target(
                 program_class_shape_ids.restricted_to(class_ids.iter().copied());
         }
     };
-    #[cfg_attr(not(feature = "target-wasi"), allow(unused_mut))]
-    let mut prepared_options = module_options::prepare_all(
-        &ctx,
-        &module_pool,
+    let prepared_options = module_options::prepare_all(
+        &module_options_env,
+        &program_tables,
         &codegen_modules,
-        &prepare_module,
-        &constructor_contracts,
-        &program_facts,
-        &accessor_symbol,
-        &program_layouts,
+        module_options,
         &realm_reach,
     );
     program_step("module options", Some(options_started));
@@ -903,6 +1063,13 @@ fn compile_target(
     #[cfg(feature = "target-wasi")]
     if web_runtime && ctx.needs_ui && ctx.native_modules.contains_key(&entry_path) {
         ctx.web_dom_is_closed = optimized_libs::web_dom_is_closed(&ctx);
+    }
+    let mut prepared_options = prepared_options;
+    let direct_calls = super::native_files::direct_calls(&ctx);
+    if !direct_calls.is_empty() {
+        for options in prepared_options.iter_mut().flatten() {
+            (options.import_function_ffi_aliases).extend(direct_calls.iter().cloned());
+        }
     }
     #[cfg(feature = "target-wasi")]
     if web_runtime {
@@ -934,7 +1101,6 @@ fn compile_target(
     release_freed_heap();
     let module_job_env = module_job::ModuleJobEnv {
         args: &args,
-        cache_target_dir,
         codegen_modules_completed: &codegen_modules_completed,
         codegen_modules_started: &codegen_modules_started,
         codegen_progress_enabled,
@@ -949,24 +1115,43 @@ fn compile_target(
         progress: &progress,
         total_codegen_modules,
         typed_feedback: &typed_feedback,
+        unit_store: &unit_store,
     };
     let compile_module_job = |path: &PathBuf,
                               owned_hir: perry_hir::Module,
                               opts: Result<perry_codegen::CompileOptions, String>|
      -> Result<NativeObjectArtifact, String> {
-        module_job::compile_module_job(&module_job_env, path, owned_hir, opts)
+        let result = module_job::compile_module_job(&module_job_env, path, owned_hir, opts);
+        // The summary of all failures waits for the last module; a large
+        // program reaches it long after this one.
+        if let Err(error) = &result
+            && codegen_progress_enabled
+            && total_codegen_modules > 1
+        {
+            eprintln!("[perry] codegen: module {} FAILED: {error}", path.display());
+        }
+        result
     };
     let compile_results = module_job::run_all(
-        &module_pool,
-        module_jobs,
-        &codegen_budget,
-        &module_start_order,
-        &module_memory_estimates,
+        module_job::JobSchedule {
+            module_pool: &module_pool,
+            module_jobs,
+            codegen_budget: &codegen_budget,
+            module_start_order: &module_start_order,
+            module_memory_estimates: &module_memory_estimates,
+        },
         &codegen_modules,
         &module_inputs,
         &slice_shape_ids,
         &compile_module_job,
     );
+    compile_line::tell(Event::Linking);
+    if let Some(kept) = &ctx.pass_results {
+        let entries = &kept.cache_entries;
+        entries.finish("cache entries", |path| {
+            ctx.native_modules.contains_key(path)
+        });
+    }
     if let Some(report) = &mut source_need {
         report.capture(&ctx, &codegen_modules, &compile_results);
     }
@@ -983,15 +1168,31 @@ fn compile_target(
         compile_results,
         &ctx,
         format,
-        &mut obj_cleanup_paths,
-        &mut obj_paths,
-        &object_cache,
-        &parse_cache,
+        artifacts::ObjectOutputs {
+            obj_cleanup_paths: &mut obj_cleanup_paths,
+            obj_paths: &mut obj_paths,
+            object_cache: &object_cache,
+            parse_cache: &parse_cache,
+        },
         verbose,
     )?;
+    if let Some(store) = &unit_store {
+        store.trim();
+        let (reused, compiled) = store.counts();
+        if std::env::var("PERRY_DEV_VERBOSE").as_deref() == Ok("1") && reused + compiled > 0 {
+            eprintln!("  • LLVM units: {reused} reused, {compiled} compiled");
+        }
+    }
 
-    if let Some(ui) = web_ui {
-        *ui = ctx.needs_ui;
+    if let Some(path) =
+        super::native_files::write_object(&ctx, target.as_deref(), &object_output_dir)?
+    {
+        obj_cleanup_paths.push(path.clone());
+        obj_paths.push(path);
+    }
+
+    if let Some(host) = web_host.filter(|_| ctx.needs_ui) {
+        *host = explicit_target::WebHost::Dom;
     }
     link_stage::finish(link_stage::LinkInputs {
         args,
@@ -1033,7 +1234,6 @@ fn compile_target(
         reach_report,
         cteval,
         source_need,
-        statepoint_report_format,
         target,
         typed_feedback,
         use_color,

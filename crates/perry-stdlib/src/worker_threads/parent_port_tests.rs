@@ -21,7 +21,7 @@ fn isolated(test: impl FnOnce() + Send + 'static) {
         perry_runtime::gc::gc_init();
         // A program registers the stdlib port provider at startup; listener
         // changes on a stdlib port reach it through the runtime.
-        unsafe { crate::common::dispatch::js_stdlib_init_dispatch() };
+        crate::common::dispatch::js_stdlib_init_dispatch();
         // A running agent loop: port delivery starts after its first timers phase.
         perry_runtime::timer::js_event_loop_timers_phase();
         // A program using ports installs messaging: MessagePort members live on its prototype chain.
@@ -66,19 +66,23 @@ fn parent_port_once_consumes_its_reference_before_calling_js() {
         ));
         // The listener lives in the port's EventTarget list; the port is the root.
         assert!(roots.contains(&port.get_nanbox_f64().to_bits()));
+        deliver_parent_port_message(SerializedValue::UnreadableMessage(Vec::new()));
+        assert!(message_port::port_is_refed(parent_port::id()));
         deliver_parent_port_message(SerializedValue::Inline(42.0f64.to_bits()));
         deliver_parent_port_message(SerializedValue::Inline(42.0f64.to_bits()));
         assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        MESSAGE_PORTS.with(|ports| assert!(ports.borrow()[&parent_port::id()].pending()));
         assert_eq!(js_worker_threads_channels_has_pending(), 0);
+        super::port_transfer_tests::call(port.get_nanbox_f64(), "start", &[]);
+        assert_eq!(js_worker_threads_channels_has_pending(), 0);
+        assert_eq!(js_worker_threads_channels_process_pending(), 1);
     });
 }
 
 #[test]
 fn parent_port_close_and_unref_use_the_message_port_handle_state() {
     isolated(|| {
-        unsafe {
-            crate::common::dispatch::js_stdlib_init_dispatch();
-        }
+        crate::common::dispatch::js_stdlib_init_dispatch();
         let port = object_value(parent_port::worker_parent_port_object());
         let scope = perry_runtime::gc::RuntimeHandleScope::new();
         let port = scope.root_nanbox_f64(port);
@@ -120,7 +124,7 @@ fn a_worker_does_not_count_its_parents_worker_record_as_its_own_work() {
             thread_name: Arc::from("metadata-test"),
             resource_limits: WorkerResourceLimits::node_default(),
             owner_agent: perry_runtime::agent::PRIMARY_AGENT,
-            sender: WorkerSender::new(tx),
+            sender: WorkerSender::new(tx, false),
             object_bits: JSValue::undefined().bits(),
             listeners: HashMap::new(),
             alive: false,
@@ -176,10 +180,12 @@ fn parent_events_are_counted_per_agent_and_drained_by_their_own_pump() {
         // A retired parent's events are dropped rather than queued for ever.
         worker_pump::purge_parent_events_for_test(other);
         push_parent_event(other, WorkerEvent::Online(0));
-        assert!(!PARENT_EVENTS
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(parent, _)| *parent == other));
+        assert!(
+            !PARENT_EVENTS
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(parent, _)| *parent == other)
+        );
     });
 }

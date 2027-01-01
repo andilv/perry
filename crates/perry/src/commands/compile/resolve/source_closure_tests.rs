@@ -4,6 +4,7 @@
 //! sources, whose `@/utils` alias and unpublished `@supabase/tracing` import
 //! were left unbound.
 
+use super::package_source::any_declaration;
 use super::resolve_package_source_entry;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -116,6 +117,30 @@ fn other_bindings_of_a_package_with_a_const_enum_keep_the_sources() {
     assert_eq!(resolve_package_source_entry(&dir, None), Some(source));
 }
 
+/// `zod`: `v4/core` and `v4/locales` import each other through `../`, so the
+/// same declaration file is reached under ever longer spellings.
+#[test]
+fn declarations_that_import_each_other_across_folders_are_read_once() {
+    let root = tempfile::tempdir().unwrap();
+    let files = 6;
+    for (own, other) in [("core", "locales"), ("locales", "core")] {
+        fs::create_dir_all(root.path().join(own)).unwrap();
+        let imports: String = (0..files)
+            .map(|i| format!("export * from '../{other}/{i}.js';\n"))
+            .collect();
+        for i in 0..files {
+            fs::write(root.path().join(format!("{own}/{i}.d.ts")), &imports).unwrap();
+        }
+    }
+    let mut read = 0;
+    let stopped = any_declaration(root.path().join("core/0.d.ts"), |_| {
+        read += 1;
+        read > 10 * files
+    });
+    assert!(!stopped, "read {read} declarations of {}", 2 * files);
+    assert_eq!(read, 2 * files);
+}
+
 /// #15179: a source reading `import.meta.env` names a define the package's
 /// bundler replaced in its published JavaScript (`@better-auth/core`'s
 /// `BETTER_AUTH_VERSION`). Node runs that JavaScript; Perry keeps it there too,
@@ -162,4 +187,56 @@ fn import_meta_env_in_a_comment_or_string_keeps_the_sources() {
     )
     .unwrap();
     assert_eq!(resolve_package_source_entry(&dir, None), Some(source));
+}
+
+/// `@better-auth/core` ships no maps, and its `src/index.ts` does not reach the
+/// sources that read `import.meta.env`: those that its subpaths (`./context`,
+/// `./env`) mirror count too (#15179).
+#[test]
+fn a_bundler_define_behind_a_mirrored_subpath_keeps_the_package_on_its_javascript() {
+    for (name, text, kept) in [
+        ("env-subpath", "import.meta.env.PACKAGE_VERSION", false),
+        ("plain-subpath", "'1.2.3'", true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, _) = package(root.path(), name, "export const x = 1;\n");
+        fs::remove_file(dir.join("dist/index.js.map")).unwrap();
+        fs::create_dir_all(dir.join("dist/context")).unwrap();
+        fs::create_dir_all(dir.join("src/context")).unwrap();
+        fs::write(
+            dir.join("dist/context/index.mjs"),
+            "export const version = '1.2.3';\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/context/index.ts"),
+            "export { version } from './global';\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/context/global.ts"),
+            format!("export const version = {text};\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package.json"),
+            serde_json::json!({
+                "name": name,
+                "type": "module",
+                "exports": {
+                    ".": "./dist/index.js",
+                    "./context": { "default": "./dist/context/index.mjs" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for subpath in [None, Some("context")] {
+            assert_eq!(
+                resolve_package_source_entry(&dir, subpath).is_some(),
+                kept,
+                "{name} {subpath:?}"
+            );
+        }
+    }
 }

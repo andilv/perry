@@ -2,10 +2,10 @@
 //! Storage cleanup is separate: transferred handles are destroyed first, then
 //! the existing allocation visitor releases the canonical copies.
 use super::reader_types::Types;
-use anyhow::{bail, ensure, Result};
+use anyhow::{Result, bail, ensure};
 use perry_wit::{
-    canonical::{Layout, LayoutKind},
     Type, World,
+    canonical::{Layout, LayoutKind},
 };
 use std::collections::BTreeMap;
 
@@ -121,10 +121,13 @@ impl Disposal {
                     _ => bail!("unexpected disposal tag"),
                 };
                 for (tag, (ty, case)) in values.into_iter().zip(cases).enumerate() {
-                    if let (Some(ty), Some(case)) = (ty, case) {
-                        if self.visit(world, ty, case, types, depth + 1)? {
-                            body += &format!("(if (i32.eq (local.get $n) (i32.const {tag})) (then (call $discard{} (i32.add (local.get $p) (i32.const {payload_offset})))))\n", case.node_id());
-                        }
+                    if let (Some(ty), Some(case)) = (ty, case)
+                        && self.visit(world, ty, case, types, depth + 1)?
+                    {
+                        body += &format!(
+                            "(if (i32.eq (local.get $n) (i32.const {tag})) (then (call $discard{} (i32.add (local.get $p) (i32.const {payload_offset})))))\n",
+                            case.node_id()
+                        );
                     }
                 }
                 if !body.is_empty() {

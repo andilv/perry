@@ -5,10 +5,12 @@
 //! without them.
 
 use super::source_prep::{PrepClass, PreparedSources, ReadSource, WalkSources};
+use super::walk_config::WalkConfig;
 use super::{collect_modules, collect_modules_with_sources};
+use crate::OutputFormat;
 use crate::commands::compile::CompilationContext;
 use crate::commands::progress::VerboseProgress;
-use crate::OutputFormat;
+use perry_parser::reads::Evidence;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -100,30 +102,35 @@ fn fixture_ctx(root: &Path, workers: usize) -> CompilationContext {
 }
 
 fn render(root: &Path, workers: usize) -> String {
+    render_with(root, &mut fixture_ctx(root, workers))
+}
+
+fn render_with(root: &Path, ctx: &mut CompilationContext) -> String {
     let entry = root.join("main.js");
-    let mut ctx = fixture_ctx(root, workers);
     let mut visited = HashSet::new();
-    let mut next_class_id: perry_hir::ClassId = 1;
+    let class_ids = perry_hir::ClassIds::sequential(1);
     let progress = VerboseProgress::new(OutputFormat::Text, 0);
     collect_modules(
         &entry,
-        &mut ctx,
+        ctx,
         &mut visited,
-        OutputFormat::Text,
-        None,
-        &mut next_class_id,
-        false,
-        &progress,
+        super::WalkMode {
+            format: OutputFormat::Text,
+            target: None,
+            class_ids: &class_ids,
+            skip_transforms: false,
+            progress: &progress,
+        },
         None,
     )
     .expect("fixture collects");
-    render_ctx(&ctx, visited, next_class_id)
+    render_ctx(ctx, visited, &class_ids)
 }
 
 fn render_ctx(
     ctx: &CompilationContext,
     visited: HashSet<std::path::PathBuf>,
-    next_class_id: perry_hir::ClassId,
+    class_ids: &perry_hir::ClassIds,
 ) -> String {
     let mut visited: Vec<_> = visited.into_iter().collect();
     visited.sort();
@@ -139,8 +146,9 @@ fn render_ctx(
         })
         .collect();
     debug_sources.sort();
+    let class_ids = class_ids.given_since(0);
     format!(
-        "modules: {:#?}\nvisited: {visited:?}\nnext_class_id: {next_class_id}\n\
+        "modules: {:#?}\nvisited: {visited:?}\nclass_ids: {class_ids:?}\n\
          needs_stdlib: {}\nnative_module_imports: {:?}\njs_modules: {:?}\n\
          debug_sources: {debug_sources:?}\nembedded_assets: {:?}",
         ctx.native_modules,
@@ -168,6 +176,43 @@ fn prepared_ahead_and_serial_walks_collect_identical_modules() {
     assert_eq!(collect(dir.path(), 1), serial);
 }
 
+/// `require` follows `perry.compilePackages` as `import` does: a listed npm
+/// package brings its own code, and Perry's version of it is not linked.
+#[test]
+fn a_required_npm_package_does_not_link_our_version_of_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    write(
+        root,
+        "node_modules/node-pty/package.json",
+        r#"{"name":"node-pty","version":"1.0.0","main":"index.js"}"#,
+    );
+    write(
+        root,
+        "node_modules/node-pty/index.js",
+        "exports.spawn = () => {};",
+    );
+    for source in [
+        "const pty = require('node-pty'); pty.spawn('sh');",
+        "import { createRequire } from 'node:module';\n\
+         createRequire(import.meta.url)('node-pty').spawn('sh');",
+    ] {
+        write(root, "main.js", source);
+        for listed in [false, true] {
+            let mut ctx = fixture_ctx(root, 0);
+            if listed {
+                ctx.compile_packages.insert("node-pty".into());
+            }
+            let rendered = render_with(root, &mut ctx);
+            assert_eq!(
+                rendered.contains("module: \"node-pty\""),
+                !listed,
+                "listed: {listed}, {source}"
+            );
+        }
+    }
+}
+
 /// The fixture walked twice the way a compile walks it
 /// (`rerun_collect_with_class_field_types`: the second walk lowers against
 /// the first walk's class field types, with computed-require diagnostics
@@ -178,22 +223,24 @@ fn collect_twice(root: &Path, workers: usize, reuse: bool) -> (Vec<String>, usiz
     let entry = root.join("main.js");
     let mut ctx = fixture_ctx(root, workers);
     let mut visited = HashSet::new();
-    let mut next_class_id: perry_hir::ClassId = 1;
+    let mut class_ids = perry_hir::ClassIds::sequential(1);
     let progress = VerboseProgress::new(OutputFormat::Text, 0);
     let mut prepared = PreparedSources::default();
     let walk = |ctx: &mut CompilationContext,
                 visited: &mut HashSet<std::path::PathBuf>,
-                next_class_id: &mut perry_hir::ClassId,
+                class_ids: &perry_hir::ClassIds,
                 sources: WalkSources| {
         collect_modules_with_sources(
             &entry,
             ctx,
             visited,
-            OutputFormat::Text,
-            None,
-            next_class_id,
-            false,
-            &progress,
+            super::WalkMode {
+                format: OutputFormat::Text,
+                target: None,
+                class_ids,
+                skip_transforms: false,
+                progress: &progress,
+            },
             None,
             sources,
         )
@@ -202,7 +249,7 @@ fn collect_twice(root: &Path, workers: usize, reuse: bool) -> (Vec<String>, usiz
     walk(
         &mut ctx,
         &mut visited,
-        &mut next_class_id,
+        &class_ids,
         WalkSources::Keep(&mut prepared),
     );
     let kept = prepared.len();
@@ -222,12 +269,12 @@ fn collect_twice(root: &Path, workers: usize, reuse: bool) -> (Vec<String>, usiz
     ctx.native_modules.clear();
     ctx.reexport_pruner = Default::default();
     visited.clear();
-    next_class_id = 1;
+    class_ids = perry_hir::ClassIds::sequential(1);
     if reuse {
         walk(
             &mut ctx,
             &mut visited,
-            &mut next_class_id,
+            &class_ids,
             WalkSources::Reuse(&mut prepared),
         );
     } else {
@@ -235,12 +282,12 @@ fn collect_twice(root: &Path, workers: usize, reuse: bool) -> (Vec<String>, usiz
         walk(
             &mut ctx,
             &mut visited,
-            &mut next_class_id,
+            &class_ids,
             WalkSources::Keep(&mut PreparedSources::default()),
         );
     }
     let left = prepared.len();
-    let mut lines: Vec<String> = render_ctx(&ctx, visited, next_class_id)
+    let mut lines: Vec<String> = render_ctx(&ctx, visited, &class_ids)
         .lines()
         .map(str::to_string)
         .collect();
@@ -280,12 +327,12 @@ fn kept_source_is_reused_only_for_the_same_classification() {
     let read = super::source_prep::prepare_plain(
         &path,
         class,
-        &super::source_prep::PrepInputs::of(&ctx, None),
+        &super::source_prep::PrepInputs::of(&WalkConfig::of(&ctx), None),
     )
     .unwrap();
     let mut prepared = PreparedSources::default();
     WalkSources::Keep(&mut prepared).start(&ctx, None);
-    prepared.keep(&path, class, &read);
+    prepared.keep(&path, class, &read, Evidence::default());
     assert_eq!(prepared.len(), 1);
     // A walk under other settings drops what was kept.
     let mut other = fixture_ctx(dir.path(), 0);
@@ -294,7 +341,7 @@ fn kept_source_is_reused_only_for_the_same_classification() {
     assert_eq!(prepared.len(), 0);
     // Same settings, other classification: taken and not used.
     WalkSources::Keep(&mut prepared).start(&ctx, None);
-    prepared.keep(&path, class, &read);
+    prepared.keep(&path, class, &read, Evidence::default());
     WalkSources::Reuse(&mut prepared).start(&ctx, None);
     let unwrapped = PrepClass {
         wrap_eligible: false,
@@ -303,11 +350,14 @@ fn kept_source_is_reused_only_for_the_same_classification() {
     assert!(prepared.take(&path, unwrapped).is_none());
     assert_eq!(prepared.len(), 0);
     // Same settings and classification: the kept source itself.
-    prepared.keep(&path, class, &read);
-    let Some(ReadSource::Prepared {
-        prepared: Ok(taken),
-        ..
-    }) = prepared.take(&path, class)
+    prepared.keep(&path, class, &read, Evidence::default());
+    let Some((
+        ReadSource::Prepared {
+            prepared: Ok(taken),
+            ..
+        },
+        _,
+    )) = prepared.take(&path, class)
     else {
         panic!("kept source not taken");
     };
@@ -335,22 +385,24 @@ fn source_prepared_after_the_rewrite_is_reused_only_for_the_same_rewrite_output(
     };
     let path = dir.path().join("lib/meta.js").canonicalize().unwrap();
     let raw = std::fs::read_to_string(&path).unwrap();
-    let inputs = super::source_prep::PrepInputs::of(&ctx, None);
+    let inputs = super::source_prep::PrepInputs::of(&WalkConfig::of(&ctx), None);
     let prepared =
         super::source_prep::prepare_from_raw(raw.clone(), &path, class, &inputs).unwrap();
     let mut sources = PreparedSources::default();
     WalkSources::Keep(&mut sources).start(&ctx, None);
-    sources.keep_after_rewrite(&path, class, raw.clone(), &prepared);
+    sources.keep_after_rewrite(&path, class, raw.clone(), &prepared, Evidence::default());
     // Not a source prepared straight from the file: left for the rewrite.
     assert!(sources.take(&path, class).is_none());
     assert_eq!(sources.len(), 1);
     // Another rewrite output: taken and not used.
-    assert!(sources
-        .take_after_rewrite(&path, class, &format!("{raw}\n"))
-        .is_none());
+    assert!(
+        sources
+            .take_after_rewrite(&path, class, &format!("{raw}\n"))
+            .is_none()
+    );
     assert_eq!(sources.len(), 0);
-    sources.keep_after_rewrite(&path, class, raw.clone(), &prepared);
-    let taken = sources
+    sources.keep_after_rewrite(&path, class, raw.clone(), &prepared, Evidence::default());
+    let (taken, _) = sources
         .take_after_rewrite(&path, class, &raw)
         .expect("same rewrite output");
     assert_eq!(taken.source, prepared.source);
@@ -372,7 +424,7 @@ fn explicit_commonjs_entry_gets_bindings_without_source_tokens() {
             "console.log(typeof module, typeof require, typeof exports);".to_string(),
             &path,
             class,
-            &super::source_prep::PrepInputs::of(&ctx, None),
+            &super::source_prep::PrepInputs::of(&WalkConfig::of(&ctx), None),
         )
         .unwrap();
         assert_eq!(prepared.was_cjs_wrapped, wrapped, "{filename}");
@@ -403,11 +455,13 @@ fn commonjs_worker_entries_survive_preparation_and_reuse() {
         &root.join("main.js"),
         &mut ctx,
         &mut HashSet::new(),
-        OutputFormat::Text,
-        None,
-        &mut 1,
-        false,
-        &VerboseProgress::new(OutputFormat::Text, 0),
+        super::WalkMode {
+            format: OutputFormat::Text,
+            target: None,
+            class_ids: &perry_hir::ClassIds::sequential(1),
+            skip_transforms: false,
+            progress: &VerboseProgress::new(OutputFormat::Text, 0),
+        },
         None,
     )
     .unwrap();
@@ -418,15 +472,17 @@ fn commonjs_worker_entries_survive_preparation_and_reuse() {
             "missing {}",
             target.display()
         );
-        assert!(ctx
-            .worker_url_entries
-            .iter()
-            .any(|(_, path)| path == &target));
+        assert!(
+            ctx.worker_url_entries
+                .iter()
+                .any(|(_, path)| path == &target)
+        );
         let module = &ctx.native_modules[&root.join(importer)];
-        assert!(module
-            .imports
-            .iter()
-            .any(|edge| { edge.resolved_path.as_deref() == target.to_str() && edge.is_dynamic }));
+        assert!(
+            module.imports.iter().any(|edge| {
+                edge.resolved_path.as_deref() == target.to_str() && edge.is_dynamic
+            })
+        );
         assert!(format!("{module:?}").contains("NewDynamic"));
     }
     let (fresh, _, _) = collect_twice(&root, 0, false);
@@ -434,5 +490,188 @@ fn commonjs_worker_entries_survive_preparation_and_reuse() {
         let (reused, _, left) = collect_twice(&root, workers, true);
         assert_eq!(reused, fresh);
         assert_eq!(left, 0);
+    }
+}
+
+/// Collect a program twice, as a compile does, with ids named by the classes.
+/// The id of each class, by module file and class name.
+fn named_ids(root: &Path) -> std::collections::BTreeMap<(String, String), u32> {
+    let entry = root.join("main.ts");
+    let mut ctx = CompilationContext::new(root.to_path_buf());
+    ctx.entry_canonical = Some(entry.canonicalize().unwrap());
+    let mut visited = HashSet::new();
+    let progress = VerboseProgress::new(OutputFormat::Text, 0);
+    let first = perry_hir::ClassIds::first_walk("main.ts");
+    let mut walk = |ctx: &mut CompilationContext, class_ids: &perry_hir::ClassIds| {
+        visited.clear();
+        ctx.native_modules.clear();
+        ctx.reexport_pruner = Default::default();
+        collect_modules(
+            &entry,
+            ctx,
+            &mut visited,
+            super::WalkMode {
+                format: OutputFormat::Text,
+                target: None,
+                class_ids,
+                skip_transforms: false,
+                progress: &progress,
+            },
+            None,
+        )
+        .expect("program collects");
+    };
+    walk(&mut ctx, &first);
+    let second = first.plan(None).expect("a first walk can be planned");
+    walk(&mut ctx, &second);
+    let mut ids = std::collections::BTreeMap::new();
+    for (path, module) in &ctx.native_modules {
+        let file = path.file_name().unwrap().to_string_lossy().to_string();
+        for class in &module.classes {
+            ids.insert((file.clone(), class.name.clone()), class.id);
+        }
+    }
+    ids
+}
+
+#[test]
+fn an_added_class_and_a_new_import_order_leave_the_other_named_ids() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    write(
+        root,
+        "one.ts",
+        "export class One { a = 1; }\nexport const p = { u: 1, v: 2 };\n",
+    );
+    write(
+        root,
+        "two.ts",
+        "export class Two { b = 2; }\nexport const make = () => class { c = 3; };\n",
+    );
+    write(
+        root,
+        "main.ts",
+        "import { One, p } from './one';\nimport { Two, make } from './two';\n\
+         console.log(new One().a, new Two().b, p.u, new (make())().c);\n",
+    );
+    let before = named_ids(root);
+    assert!(before.len() >= 4, "{before:?}");
+    assert!(before.values().all(|id| *id != 0 && *id < 1 << 16));
+
+    write(
+        root,
+        "one.ts",
+        "class Added { z = 9; }\nexport const added = new Added();\n\
+         export class One { a = 1; }\nexport const p = { u: 1, v: 2 };\n",
+    );
+    write(
+        root,
+        "main.ts",
+        "import { Two, make } from './two';\nimport { One, p, added } from './one';\n\
+         console.log(new One().a, new Two().b, p.u, new (make())().c, added.z);\n",
+    );
+    let after = named_ids(root);
+    assert_eq!(after.len(), before.len() + 1);
+    for (class, id) in &before {
+        assert_eq!(after.get(class), Some(id), "{class:?}");
+    }
+}
+
+/// The whole preparation of an ES module that loads packages through
+/// `createRequire`: each module is part of the program, and the call names it by
+/// the key it is registered under.
+#[test]
+fn a_created_require_names_the_modules_of_the_program() {
+    // The scans over the text take a quote for the end of a specifier.
+    for (project, mark) in [
+        ("plain", ""),
+        ("it's a project", ""),
+        ("marked", "\u{feff}"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join(project);
+        for (file, text) in [
+            (
+                "listed/package.json",
+                r#"{"exports":{"./x.node":"./index.cjs"}}"#,
+            ),
+            ("listed/index.cjs", "module.exports = 1;"),
+            ("unlisted/package.json", r#"{"main":"index.js"}"#),
+            ("unlisted/index.js", "module.exports = 2;"),
+            ("esm/package.json", r#"{"type":"module","main":"index.js"}"#),
+            ("esm/index.js", "export const a = 1;"),
+            ("events/package.json", r#"{"main":"events.js"}"#),
+            ("events/events.js", "module.exports = 3;"),
+        ] {
+            write(&root, &format!("node_modules/{file}"), text);
+        }
+        write(
+            &root,
+            "main.js",
+            &format!(
+                r#"{mark}import {{ createRequire }} from "node:module";
+const require = createRequire(import.meta.url);
+export const all = [
+  require("listed/x.node"),
+  createRequire(import.meta.url)('unlisted'),
+  require("unlisted/package.json"),
+  require("esm"),
+  createRequire(import.meta.url)("events/"),
+  () => require("events"),
+  () => require("missing"),
+  () => require("node:fs"),
+  () => require.resolve("listed/x.node"),
+  (require) => require("listed/x.node"),
+  () => require(request),
+];
+const request = "listed/x.node";
+"#
+            ),
+        );
+        let mut ctx = CompilationContext::new(root.clone());
+        ctx.compile_packages
+            .extend(["listed", "esm", "events"].map(String::from));
+        let entry = root.join("main.js");
+        ctx.entry_canonical = Some(entry.clone());
+        let raw = std::fs::read_to_string(&entry).unwrap();
+        let class = PrepClass {
+            wrap_eligible: true,
+            is_json: false,
+            is_text: false,
+            is_entry: true,
+        };
+        let inputs = super::source_prep::PrepInputs::of(&WalkConfig::of(&ctx), None);
+        let source = super::source_prep::prepare_from_raw(raw, &entry, class, &inputs)
+            .unwrap()
+            .source;
+        let module = |file: &str| root.join("node_modules").join(file);
+        for (call, file) in [
+            ("  require(", "listed/index.cjs"),
+            ("  createRequire(import.meta.url)(", "unlisted/index.js"),
+            ("  require(", "unlisted/package.json"),
+            ("  createRequire(import.meta.url)(", "events/events.js"),
+        ] {
+            let path = module(file).canonicalize().unwrap();
+            let key = perry_hir::source_remap::baked_path_of(&path).into_owned();
+            let call = format!("{call}{}),\n", serde_json::to_string(&key).unwrap());
+            assert!(source.contains(&call), "{project}: {call} in\n{source}");
+        }
+        for left in [
+            "() => require(\"missing\"),",
+            "() => require(\"node:fs\"),",
+            "() => require(\"events\"),",
+            "() => require.resolve(\"listed/x.node\"),",
+            "(require) => require(\"listed/x.node\"),",
+            // A call before the declaration throws.
+            "() => require(request),",
+        ] {
+            assert!(source.contains(left), "{project}: {left} in\n{source}");
+        }
+
+        render_with(&root, &mut ctx);
+        for file in ["listed/index.cjs", "unlisted/package.json"] {
+            let path = module(file).canonicalize().unwrap();
+            assert!(ctx.native_modules.contains_key(&path), "{project}: {file}");
+        }
     }
 }

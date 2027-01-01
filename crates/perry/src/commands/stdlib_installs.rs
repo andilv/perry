@@ -60,7 +60,13 @@ const INSTALLS: &[(&str, &[&str])] = &[
     ),
     (
         "js_stdlib_install_database_sqlite",
-        &["database", "database-sqlite", "default", "full"],
+        &[
+            "database",
+            "database-sqlite",
+            "default",
+            "full",
+            "sqlite-owner-bench",
+        ],
     ),
     ("js_stdlib_install_crypto", &["crypto", "default", "full"]),
     (
@@ -176,8 +182,10 @@ pub fn installer_callees(installs: &FeatureInstalls) -> Vec<String> {
     }
 }
 
-pub(crate) fn install_bs3_owner(callees: &mut Vec<String>) {
-    callees.push("js_stdlib_install_bs3_owner".into());
+/// `readline.Interface` constructs through a slot that perry-stdlib fills. A
+/// program that does not import the module leaves it out.
+pub(crate) fn install_readline(callees: &mut Vec<String>) {
+    callees.push("js_stdlib_install_readline".into());
 }
 
 /// The crypto install: the name routers of `node:crypto` and WebCrypto and
@@ -252,6 +260,10 @@ pub(crate) const RUNTIME_INSTALLS: &[(&str, &[&str])] = &[
     // uses the hook-gated Unicode tables, `globalThis` member tables and Node
     // modules named in `optimized_libs::auto_optimized_cross_features`.
     ("js_runtime_install_string_normalize", &["string-normalize"]),
+    (
+        "js_runtime_install_intl_collation",
+        &["default", "intl-collation"],
+    ),
     ("js_runtime_install_intl_segmenter", &["intl-segmenter"]),
     ("js_runtime_install_intl_locale", &["intl-locale"]),
     ("js_runtime_install_global_math", &["global-math"]),
@@ -279,6 +291,8 @@ pub(crate) const RUNTIME_INSTALLS: &[(&str, &[&str])] = &[
         "js_runtime_install_collection_dispatch",
         &["collection-dispatch"],
     ),
+    ("js_runtime_install_object_statics", &["object-statics"]),
+    ("js_runtime_install_object_values", &["object-values"]),
     ("js_runtime_install_native_globals", &["native-globals"]),
     ("js_runtime_install_global_reflect", &["global-reflect"]),
     ("js_runtime_install_global_atomics", &["global-atomics"]),
@@ -423,7 +437,7 @@ fn callees_by_fact(
     witnessed: bool,
     mode: FamilyLink,
 ) -> (Vec<String>, u64) {
-    use perry_runtime_manifest::families::{family_bit, install_symbol, RUNTIME_FAMILIES};
+    use perry_runtime_manifest::families::{RUNTIME_FAMILIES, family_bit, install_symbol};
     let detector = runtime_installer_callees(installs);
     let (FeatureInstalls::Selected(_), Some(live), false) = (installs, live, witnessed) else {
         return (detector, 0);
@@ -485,8 +499,8 @@ mod tests {
     /// the fact says is never used; a removed family is the image's claim.
     #[test]
     fn the_fact_removes_the_byte_cell_install() {
-        use perry_runtime_manifest::families::{all_families, family_bit};
         use FamilyLink::{Full, Off, Shrink};
+        use perry_runtime_manifest::families::{all_families, family_bit};
         let bytes = family_bit("typedarray");
         let typedarray = "js_runtime_install_typedarray".to_string();
         let date = "js_runtime_install_date".to_string();
@@ -717,7 +731,6 @@ mod tests {
             "net",
             "tls",
             "perry/websocket",
-            "node-fetch",
             "zlib",
             "events",
             "crypto",
@@ -726,7 +739,6 @@ mod tests {
             "fs/promises",
             "readline",
             "node:sqlite",
-            "better-sqlite3",
         ];
         for module in modules {
             let imports = BTreeSet::from([module.to_string()]);
@@ -754,10 +766,22 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         let callees = installer_callees(&wasi_stdlib_installs(&features));
-        assert!(callees.contains(&"js_stdlib_install_external_zlib_pump".to_string()));
-        assert!(callees.contains(&"js_stdlib_install_web_fetch".to_string()));
-        assert!(!callees.contains(&"js_stdlib_install_compression_gzip".to_string()));
-        assert!(!callees.contains(&"js_stdlib_install_database_sqlite".to_string()));
+        assert!(
+            callees
+                .iter()
+                .any(|i| i == "js_stdlib_install_external_zlib_pump")
+        );
+        assert!(callees.iter().any(|i| i == "js_stdlib_install_web_fetch"));
+        assert!(
+            !callees
+                .iter()
+                .any(|i| i == "js_stdlib_install_compression_gzip")
+        );
+        assert!(
+            !callees
+                .iter()
+                .any(|i| i == "js_stdlib_install_database_sqlite")
+        );
     }
 
     #[test]
@@ -798,7 +822,7 @@ mod tests {
     /// this table's order: one list of install groups.
     #[test]
     fn runtime_families_are_the_runtime_installs() {
-        use perry_runtime_manifest::families::{install_symbol, RUNTIME_FAMILIES};
+        use perry_runtime_manifest::families::{RUNTIME_FAMILIES, install_symbol};
         let families: Vec<String> = RUNTIME_FAMILIES.iter().map(install_symbol).collect();
         let installs: Vec<String> = RUNTIME_INSTALLS
             .iter()

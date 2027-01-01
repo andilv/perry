@@ -1,18 +1,28 @@
-use perry_ffi::native_payload::{self as np, PayloadFamily, PayloadMiss};
 use perry_ffi::TransientRootScope;
-use perry_ffi::{alloc_string, js_array_alloc, js_array_push, ArrayHeader, JsValue, StringHeader};
+use perry_ffi::native_payload::{self as np, PayloadFamily, PayloadMiss};
+use perry_ffi::{ArrayHeader, JsValue, StringHeader, alloc_string, js_array_alloc, js_array_push};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[path = "classes_prototype.rs"]
 mod prototype;
 
 const BLOCK_LIST_ID: u32 = perry_ffi::native_class_ids::NET_BLOCK_LIST;
 const SOCKET_ADDRESS_ID: u32 = perry_ffi::native_class_ids::NET_SOCKET_ADDRESS;
+/// A list of addresses.
+impl perry_ffi::native_stream::Payload for BlockListState {
+    const RELEASE: perry_ffi::native_stream::ReleaseKind =
+        perry_ffi::native_stream::ReleaseKind::Leaf;
+}
 static BLOCK_LIST_VTABLE: perry_ffi::native_stream::PayloadVTable =
     perry_ffi::native_stream::payload_vtable::<BlockListState>(None);
 static BLOCK_LIST: PayloadFamily =
     PayloadFamily::new::<BlockListState>(BLOCK_LIST_ID, "BlockList", false, &BLOCK_LIST_VTABLE)
         .with_constructor_length(0)
         .with_installer(prototype::install_block_list);
+/// An address.
+impl perry_ffi::native_stream::Payload for SocketAddressState {
+    const RELEASE: perry_ffi::native_stream::ReleaseKind =
+        perry_ffi::native_stream::ReleaseKind::Leaf;
+}
 static SOCKET_ADDRESS_VTABLE: perry_ffi::native_stream::PayloadVTable =
     perry_ffi::native_stream::payload_vtable::<SocketAddressState>(None);
 static SOCKET_ADDRESS: PayloadFamily = PayloadFamily::new::<SocketAddressState>(
@@ -130,10 +140,14 @@ fn optional_string(ptr: i64) -> Option<String> {
 }
 
 fn family_name(ip: &IpAddr) -> &'static str {
-    if ip.is_ipv4() {
-        "IPv4"
-    } else {
-        "IPv6"
+    if ip.is_ipv4() { "IPv4" } else { "IPv6" }
+}
+
+/// As in Node, the zone of an IPv6 address (`%lo0`) is no part of it.
+fn parse_address(text: &str) -> Option<IpAddr> {
+    match text.split_once('%') {
+        Some((ip, _)) => ip.parse().ok().map(IpAddr::V6),
+        None => text.parse().ok(),
     }
 }
 
@@ -142,7 +156,7 @@ fn family_matches(ip: &IpAddr, family: Option<&str>) -> bool {
         Some("ipv4") => ip.is_ipv4(),
         Some("ipv6") => ip.is_ipv6(),
         Some(_) => unsafe { js_net_throw_invalid_address() },
-        None => true,
+        None => ip.is_ipv4(),
     }
 }
 
@@ -151,7 +165,7 @@ fn parse_ip(ptr: i64, family_ptr: i64) -> IpAddr {
         unsafe { js_net_throw_invalid_address() }
     };
     let family = optional_string(family_ptr).map(|s| s.to_ascii_lowercase());
-    let Ok(ip) = s.parse::<IpAddr>() else {
+    let Some(ip) = parse_address(&s) else {
         unsafe { js_net_throw_invalid_address() }
     };
     if !family_matches(&ip, family.as_deref()) {
@@ -214,30 +228,47 @@ fn addr_to_u128(ip: IpAddr) -> u128 {
     }
 }
 
-fn same_family(a: IpAddr, b: IpAddr) -> bool {
-    matches!(
-        (a, b),
-        (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_))
-    )
+/// An IPv4 address in its IPv4-mapped IPv6 form, `::ffff:a.b.c.d`.
+fn mapped(ip: IpAddr) -> u128 {
+    match ip {
+        IpAddr::V4(v4) => u128::from(v4.to_ipv6_mapped()),
+        IpAddr::V6(v6) => u128::from(v6),
+    }
+}
+
+/// The order of two addresses. An IPv4 address has none with an IPv6 address
+/// that is not IPv4-mapped.
+fn compare(a: IpAddr, b: IpAddr) -> Option<std::cmp::Ordering> {
+    let unmapped = |ip: IpAddr| matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none());
+    if a.is_ipv4() != b.is_ipv4() && (unmapped(a) || unmapped(b)) {
+        return None;
+    }
+    Some(mapped(a).cmp(&mapped(b)))
 }
 
 fn rule_contains(rule: &BlockRule, ip: IpAddr) -> bool {
     match *rule {
-        BlockRule::Address(addr) => addr == ip,
+        BlockRule::Address(addr) => mapped(addr) == mapped(ip),
         BlockRule::Range(start, end) => {
-            same_family(start, ip)
-                && addr_to_u128(start) <= addr_to_u128(ip)
-                && addr_to_u128(ip) <= addr_to_u128(end)
+            compare(start, ip).is_some_and(|order| order.is_le())
+                && compare(ip, end).is_some_and(|order| order.is_le())
         }
         BlockRule::Subnet(base, prefix) => {
-            if !same_family(base, ip) {
-                return false;
-            }
-            let bits = if base.is_ipv4() { 32 } else { 128 };
-            let shift = bits - prefix as u32;
-            shift == bits || (addr_to_u128(base) >> shift) == (addr_to_u128(ip) >> shift)
+            let prefix = u32::from(prefix) + if base.is_ipv4() { 96 } else { 0 };
+            prefix == 0 || (mapped(base) ^ mapped(ip)) >> (128 - prefix) == 0
         }
     }
+}
+
+fn throw_reversed_range(start: IpAddr) -> ! {
+    let family = if start.is_ipv4() { "ipv4" } else { "ipv6" };
+    perry_ffi::throw_with_code(
+        &format!(
+            "The argument 'start' must come before end. Received SocketAddress {{ address: '{start}', port: 0, family: '{family}', flowlabel: 0 }}"
+        ),
+        "ERR_INVALID_ARG_VALUE",
+        perry_ffi::ErrorKind::TypeError,
+    )
 }
 
 // Node's JSON importer searches these unanchored textual patterns in order;
@@ -246,8 +277,8 @@ fn json_ip_span(text: &str, ipv6: bool) -> Option<usize> {
     if ipv6 {
         let len = text
             .bytes()
-            .take(39)
-            .take_while(|b| b.is_ascii_hexdigit() || *b == b':')
+            .take(45)
+            .take_while(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
             .count();
         return (len > 0).then_some(len);
     }
@@ -344,13 +375,7 @@ fn parse_rule_string(rule: &str) -> Option<BlockRule> {
                     "Range" => {
                         let end = parse(suffix);
                         if addr_to_u128(start) > addr_to_u128(end) {
-                            perry_ffi::throw_with_code(
-                                &format!(
-                                    "The argument 'start' must come before end. Received '{first}'"
-                                ),
-                                "ERR_INVALID_ARG_VALUE",
-                                perry_ffi::ErrorKind::TypeError,
-                            );
+                            throw_reversed_range(start);
                         }
                         BlockRule::Range(start, end)
                     }
@@ -372,7 +397,7 @@ fn parse_ip_string(value: &str, family: Option<&str>) -> Option<IpAddr> {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_net_block_list_new() -> i64 {
+pub(crate) unsafe extern "C" fn js_net_block_list_new() -> i64 {
     handle_from_value(unsafe {
         np::alloc_in(
             &BLOCK_LIST,
@@ -396,7 +421,7 @@ pub extern "C" fn js_net_block_list_is_block_list(value: f64) -> f64 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_net_block_list_add_address(
+pub(crate) unsafe extern "C" fn js_net_block_list_add_address(
     handle: i64,
     address_ptr: i64,
     family_ptr: i64,
@@ -410,7 +435,7 @@ pub unsafe extern "C" fn js_net_block_list_add_address(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_net_block_list_add_range(
+pub(crate) unsafe extern "C" fn js_net_block_list_add_range(
     handle: i64,
     start_ptr: i64,
     end_ptr: i64,
@@ -426,7 +451,7 @@ pub unsafe extern "C" fn js_net_block_list_add_range(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_net_block_list_add_subnet(
+pub(crate) unsafe extern "C" fn js_net_block_list_add_subnet(
     handle: i64,
     address_ptr: i64,
     prefix: f64,
@@ -452,8 +477,8 @@ unsafe fn block_list_insert(handle: i64, rule: BlockRule) -> f64 {
 
 unsafe fn block_list_add_range_ip(handle: i64, start: IpAddr, end: IpAddr) -> f64 {
     unsafe {
-        if !same_family(start, end) {
-            js_net_throw_invalid_address();
+        if compare(start, end).is_some_and(|order| order.is_gt()) {
+            throw_reversed_range(start);
         }
         block_list_insert(handle, BlockRule::Range(start, end))
     }
@@ -481,7 +506,7 @@ unsafe fn socket_address_ip(value: f64) -> Option<IpAddr> {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_net_block_list_check(
+pub(crate) unsafe extern "C" fn js_net_block_list_check(
     handle: i64,
     address_ptr: i64,
     family_ptr: i64,
@@ -492,19 +517,18 @@ pub unsafe extern "C" fn js_net_block_list_check(
         let Some(address) = optional_string(address_ptr) else {
             js_net_throw_invalid_address()
         };
-        let family = optional_string(family_ptr).map(|s| s.to_ascii_lowercase());
-        let ip = match address.parse::<IpAddr>() {
-            Ok(ip) => ip,
-            Err(_) if matches!(family.as_deref(), None | Some("ipv4") | Some("ipv6")) => {
-                return js_bool(false);
-            }
-            Err(_) => js_net_throw_invalid_address(),
-        };
-        if !family_matches(&ip, family.as_deref()) {
-            js_net_throw_invalid_address();
+        let family = optional_string(family_ptr);
+        match checked_ip(&address, family.as_deref().unwrap_or("ipv4")) {
+            Some(ip) => block_list_check_ip(owner.get(), ip),
+            None => js_bool(false),
         }
-        block_list_check_ip(owner.get(), ip)
     }
+}
+
+/// The address `check` is asked about. As in Node, every family but `ipv4`
+/// counts as IPv6.
+fn checked_ip(address: &str, family: &str) -> Option<IpAddr> {
+    parse_address(address).filter(|ip| ip.is_ipv4() == family.eq_ignore_ascii_case("ipv4"))
 }
 
 unsafe fn block_list_check_ip(handle: i64, ip: IpAddr) -> f64 {
@@ -540,17 +564,11 @@ unsafe fn block_list_check_boxed(receiver: f64, address: f64, family: f64) -> f6
                 let Some(family) = crate::jsvalue_to_owned_string(family.get()) else {
                     return js_bool(false);
                 };
-                family.to_ascii_lowercase()
+                family
             };
-            let Ok(ip) = address.parse::<IpAddr>() else {
+            let Some(ip) = checked_ip(&address, &family) else {
                 return js_bool(false);
             };
-            if !matches!(
-                (family.as_str(), ip),
-                ("ipv4", IpAddr::V4(_)) | ("ipv6", IpAddr::V6(_))
-            ) {
-                return js_bool(false);
-            }
             ip
         };
         block_list_check_ip(handle_from_value(receiver.get()).unwrap_or(0), ip)
@@ -568,7 +586,7 @@ pub extern "C" fn js_net_block_list_rules(handle: i64) -> *mut ArrayHeader {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_net_block_list_from_json(handle: i64, value: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_net_block_list_from_json(handle: i64, value: f64) -> f64 {
     unsafe {
         let scope = TransientRootScope::enter();
         let receiver = scope.root_addr(handle);
@@ -612,10 +630,10 @@ pub unsafe extern "C" fn js_net_block_list_from_json(handle: i64, value: f64) ->
         let mut index = 0;
         while index < length() {
             let value = scope.root_nanbox(element(index));
-            if let Some(text) = JsValue::from_bits(value.get().to_bits()).to_owned_string() {
-                if let Some(rule) = parse_rule_string(&text) {
-                    block_list_insert(receiver.get(), rule);
-                }
+            if let Some(text) = JsValue::from_bits(value.get().to_bits()).to_owned_string()
+                && let Some(rule) = parse_rule_string(&text)
+            {
+                block_list_insert(receiver.get(), rule);
             }
             index += 1;
         }
@@ -629,9 +647,12 @@ unsafe fn throw_json_data(value: f64) -> ! {
             .to_owned_string()
             .unwrap_or_default();
         perry_ffi::throw_with_code(
-        &format!("The \"data\" argument must be of type string or an instance of string[]. Received {received}"),
-        "ERR_INVALID_ARG_TYPE", perry_ffi::ErrorKind::TypeError,
-    )
+            &format!(
+                "The \"data\" argument must be of type string or an instance of string[]. Received {received}"
+            ),
+            "ERR_INVALID_ARG_TYPE",
+            perry_ffi::ErrorKind::TypeError,
+        )
     }
 }
 
@@ -652,7 +673,7 @@ fn socket_address_new(address: IpAddr, port: u16, flowlabel: u32) -> f64 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_net_socket_address_new(options: f64) -> i64 {
+pub(crate) unsafe extern "C" fn js_net_socket_address_new(options: f64) -> i64 {
     unsafe {
         let scope = TransientRootScope::enter();
         let options = scope.root_nanbox(options);
@@ -696,7 +717,7 @@ pub unsafe extern "C" fn js_net_socket_address_new(options: f64) -> i64 {
         };
         js_net_validate_listen_port(port);
         let flowlabel = js_net_validate_socket_address_flowlabel(flowlabel.get());
-        let Ok(ip) = address_text.parse::<IpAddr>() else {
+        let Some(ip) = parse_address(&address_text) else {
             js_net_throw_invalid_address()
         };
         if ip.is_ipv6() != ipv6 {
@@ -720,7 +741,7 @@ pub extern "C" fn js_ext_net_is_socket_address_handle(handle: i64) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_net_socket_address_parse(input_ptr: i64) -> f64 {
+pub(crate) unsafe extern "C" fn js_net_socket_address_parse(input_ptr: i64) -> f64 {
     unsafe {
         let Some(input) = string_from_header_i64(input_ptr) else {
             return undefined();
@@ -779,11 +800,7 @@ pub extern "C" fn js_net_socket_address_get_address(handle: i64) -> *mut StringH
 #[unsafe(no_mangle)]
 pub extern "C" fn js_net_socket_address_get_family(handle: i64) -> *mut StringHeader {
     let family = with_socket_address(handle, "ipv4", |s| {
-        if s.address.is_ipv6() {
-            "ipv6"
-        } else {
-            "ipv4"
-        }
+        if s.address.is_ipv6() { "ipv6" } else { "ipv4" }
     });
     alloc_string(family).as_raw()
 }
@@ -799,7 +816,7 @@ pub extern "C" fn js_net_socket_address_get_flowlabel(handle: i64) -> f64 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_net_socket_address_parse_value(input: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_net_socket_address_parse_value(input: f64) -> f64 {
     unsafe {
         unsafe extern "C" {
             fn js_net_validate_socket_address_parse_input(input: f64) -> i64;
@@ -827,7 +844,7 @@ pub extern "C" fn js_net_socket_address_to_json(handle: i64) -> f64 {
         .bits(),
     ));
 
-    let object = scope.root_addr(perry_ffi::runtime_layouts::RECORD_F20_0::alloc_record() as i64);
+    let object = scope.root_addr(perry_ffi::runtime_layouts::RECORD_F20_0.alloc_record() as i64);
     for (i, value) in [
         address.get(),
         state.port as f64,
@@ -846,4 +863,49 @@ pub extern "C" fn js_net_socket_address_to_json(handle: i64) -> f64 {
         }
     }
     boxed_handle(object.get())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BlockRule, rule_contains};
+
+    fn contains(rule: BlockRule, ip: &str) -> bool {
+        rule_contains(&rule, ip.parse().unwrap())
+    }
+
+    #[test]
+    fn a_rule_of_one_family_holds_for_the_mapped_address_of_the_other() {
+        let ip = |text: &str| text.parse().unwrap();
+        for (rule, address, expected) in [
+            (BlockRule::Address(ip("1.2.3.4")), "::ffff:1.2.3.4", true),
+            (BlockRule::Address(ip("::ffff:1.2.3.4")), "1.2.3.4", true),
+            (BlockRule::Address(ip("1.2.3.4")), "::1.2.3.4", false),
+            (BlockRule::Subnet(ip("1.2.3.0"), 24), "::ffff:1.2.3.9", true),
+            (BlockRule::Subnet(ip("0.0.0.0"), 0), "::1", false),
+            (BlockRule::Subnet(ip("::"), 0), "1.2.3.4", true),
+            (
+                BlockRule::Subnet(ip("::ffff:1.2.3.0"), 120),
+                "1.2.4.0",
+                false,
+            ),
+            (
+                BlockRule::Range(ip("1.2.3.4"), ip("1.2.3.9")),
+                "::ffff:1.2.3.5",
+                true,
+            ),
+            (BlockRule::Range(ip("1.2.3.4"), ip("1.2.3.9")), "::1", false),
+            (
+                BlockRule::Range(ip("::1"), ip("2001:db8::")),
+                "1.2.3.4",
+                false,
+            ),
+            (
+                BlockRule::Range(ip("::1"), ip("2001:db8::")),
+                "::ffff:1.2.3.4",
+                true,
+            ),
+        ] {
+            assert_eq!(contains(rule.clone(), address), expected, "{address}");
+        }
+    }
 }

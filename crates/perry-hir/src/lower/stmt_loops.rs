@@ -11,7 +11,7 @@
 //! to `lower_stmt_for_of` / `lower_stmt_for_in`.
 
 use crate::types::{LocalId, Type};
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use swc_common::Spanned;
 use swc_ecma_ast as ast;
 
@@ -24,8 +24,7 @@ pub(crate) mod for_await_targets;
 use for_await_targets::{
     is_filehandle_readlines_for_await_target, is_fs_dir_for_await_target,
     is_fs_promises_glob_for_await_target, is_node_readable_for_await_target,
-    is_readline_interface_for_await_target, is_web_readable_stream_expr,
-    web_readable_stream_values_receiver,
+    is_readline_interface_for_await_target,
 };
 
 fn async_iterator_method_call(iterable: Expr, byte_offset: u32) -> Expr {
@@ -59,7 +58,7 @@ pub(crate) fn lazy_or_index_elem(
     } else {
         Expr::IndexGet {
             element_offset: 0,
-            byte_offset: byte_offset,
+            byte_offset,
             byte_end: 0,
             object: Box::new(Expr::LocalGet(arr_id)),
             index: Box::new(Expr::LocalGet(idx_id)),
@@ -700,13 +699,6 @@ pub(super) fn lower_stmt_for_of_inner(
     module: &mut Module,
     for_of_stmt: &ast::ForOfStmt,
 ) -> Result<()> {
-    // `for (… of m.values()/keys()/entries())` on a statically-proven Map/Set
-    // is the direct-collection loop written another way; rewrite it to that
-    // form so it reaches the delete-safe index fast path instead of building a
-    // `{ value, done }` object per element.
-    let view_rewrite = rewrite_collection_view_for_of(ctx, for_of_stmt);
-    let for_of_stmt = view_rewrite.as_ref().unwrap_or(for_of_stmt);
-
     // --- Iterator protocol path for generators ---
     // Detect: for (const x of genFunc(...)) where genFunc is function*
     let is_generator_call = if let ast::Expr::Call(call) = &*for_of_stmt.right {
@@ -723,26 +715,7 @@ pub(super) fn lower_stmt_for_of_inner(
         false
     };
 
-    // Detect whether the called generator was an `async function*`.
-    // Async generators always return `Promise<{value, done}>` from
-    // `.next()`, so the iterator-protocol loop must `await` each
-    // call before reading `.value` / `.done`. Either the user
-    // wrote `for await (...)` (SWC `is_await`) or the callee was
-    // declared async — both must trigger awaiting.
-    let callee_is_async_gen = if let ast::Expr::Call(call) = &*for_of_stmt.right {
-        if let ast::Callee::Expr(callee_expr) = &call.callee {
-            if let ast::Expr::Ident(ident) = &**callee_expr {
-                ctx.async_generator_func_names.contains(ident.sym.as_ref())
-            } else {
-                false
-            }
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    let needs_await = for_of_stmt.is_await || callee_is_async_gen;
+    let needs_await = for_of_stmt.is_await;
 
     let is_timer_promises_interval_call = for_of_stmt.is_await
         && if let ast::Expr::Call(call) = &*for_of_stmt.right {
@@ -854,12 +827,10 @@ pub(super) fn lower_stmt_for_of_inner(
                 method: "iterator".to_string(),
                 args: vec![],
             }
-        } else if for_of_stmt.is_await && is_generator_call && !callee_is_async_gen {
-            // A sync generator used by `for await` must be adapted through
-            // CreateAsyncFromSyncIterator. Awaiting only its raw `next()`
-            // result does not await `result.value`, and therefore neither
-            // preserves a rejected yielded promise nor closes the generator.
-            Expr::GetAsyncIterator(Box::new(iter_expr))
+        } else if is_generator_call {
+            // `for await` adapts a sync generator with CreateAsyncFromSyncIterator,
+            // which awaits each yielded value and closes the generator.
+            iterator_of_call(ctx, iter_expr, for_of_stmt.is_await)
         } else {
             iter_expr
         };
@@ -962,6 +933,7 @@ pub(super) fn lower_stmt_for_of_inner(
             Some(ast::Pat::Ident(ident)) => {
                 let name = ident.id.sym.to_string();
                 let id = ctx.define_head_binding(head_is_var, &name, Type::Any, ident.id.span);
+                ctx.mark_head_immutable(&for_of_stmt.left, &[(name.clone(), id)]);
                 body_stmts.push(Stmt::Let {
                     lexical: false,
                     byte_offset: for_of_stmt.span.lo.0,
@@ -977,6 +949,7 @@ pub(super) fn lower_stmt_for_of_inner(
                 // reference them, then emit destructuring assignments.
                 let mut var_ids = Vec::new();
                 crate::lower::collect_head_pattern_leaves(ctx, pat, head_is_var, &mut var_ids);
+                ctx.mark_head_immutable(&for_of_stmt.left, &var_ids);
                 let mut var_idx = 0usize;
                 emit_for_of_pattern_binding(
                     ctx,
@@ -1068,193 +1041,6 @@ pub(super) fn lower_stmt_for_of_inner(
         return Ok(());
     }
 
-    // --- #1646: `for await (const c of <Web ReadableStream>)` ---
-    // The WHATWG ReadableStream async-iterator (Node 17+) drains via
-    // getReader()/read(). The DOM lib types don't declare it, so user code
-    // writes `for await (const v of rs as any)`; peel `as T` / `!` / parens
-    // and recognise a Web stream by its native-instance registration OR its
-    // inferred `Named("ReadableStream")` type (a directly-constructed
-    // `new ReadableStream(...)` local carries only the latter). Without this
-    // the loop falls through to the array-index desugar below, reads
-    // `.length` on the numeric stream handle (0) and silently iterates zero
-    // times. Mirrors the function-body path in `lower_decl/body_stmt.rs`.
-    if for_of_stmt.is_await {
-        let stream_source =
-            web_readable_stream_values_receiver(&for_of_stmt.right).unwrap_or(&for_of_stmt.right);
-        let mut iter_inner: &ast::Expr = stream_source;
-        loop {
-            iter_inner = match iter_inner {
-                ast::Expr::TsAs(x) => &x.expr,
-                ast::Expr::TsNonNull(x) => &x.expr,
-                ast::Expr::TsConstAssertion(x) => &x.expr,
-                ast::Expr::Paren(x) => &x.expr,
-                _ => break,
-            };
-        }
-        let is_readable_stream = match iter_inner {
-            ast::Expr::Ident(_) | ast::Expr::New(_) => is_web_readable_stream_expr(ctx, iter_inner),
-            // #1670: `for await (const c of res.body)` — `res.body` is a
-            // `ReadableStream` but arrives as a bare `Member` (Any-typed), so
-            // the Ident arm above misses it. Recognise `<obj>.body` on a
-            // Response/Request and `<ts>.readable` on a TransformStream, the
-            // same native-instance property mapping `var_decl` uses when those
-            // reads are bound to a typed local. Without this the loop falls
-            // through to the array-index desugar and iterates zero times.
-            ast::Expr::Member(member) => {
-                if let (ast::Expr::Ident(obj_ident), ast::MemberProp::Ident(prop_ident)) =
-                    (member.obj.as_ref(), &member.prop)
-                {
-                    let prop = prop_ident.sym.as_ref();
-                    let class = ctx
-                        .lookup_native_instance(obj_ident.sym.as_ref())
-                        .map(|(_, c)| c);
-                    matches!(
-                        (prop, class),
-                        ("body", Some("Response"))
-                            | ("body", Some("Request"))
-                            | ("readable", Some("TransformStream"))
-                    )
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        };
-
-        if is_readable_stream {
-            let for_scope_mark = ctx.push_block_scope();
-            // `as T` etc. are erased by lower_expr; for `rs.values()` lower
-            // the underlying stream receiver because this branch drives the
-            // reader loop directly.
-            let stream_expr = lower_expr(ctx, stream_source)?;
-
-            // const __reader = stream.getReader();
-            let reader_id = ctx.fresh_local();
-            ctx.locals
-                .push((format!("__reader_{}", reader_id), reader_id, Type::Any));
-            ctx.register_native_instance(
-                format!("__reader_{}", reader_id),
-                "readable_stream_reader".to_string(),
-                "ReadableStreamDefaultReader".to_string(),
-            );
-            module.init.push(Stmt::Let {
-                lexical: false,
-                byte_offset: for_of_stmt.span.lo.0,
-                id: reader_id,
-                name: format!("__reader_{}", reader_id),
-                ty: Type::Any,
-                mutable: false,
-                init: Some(Expr::NativeMethodCall {
-                    byte_offset: for_of_stmt.span.lo.0,
-                    module: "readable_stream".to_string(),
-                    class_name: Some("ReadableStream".to_string()),
-                    object: Some(Box::new(stream_expr)),
-                    method: "getReader".to_string(),
-                    args: vec![],
-                }),
-            });
-
-            // let __res = await __reader.read();
-            let read_call = |reader_id: u32| {
-                Expr::Await(
-                    Box::new(Expr::NativeMethodCall {
-                        byte_offset: for_of_stmt.span.lo.0,
-                        module: "readable_stream_reader".to_string(),
-                        class_name: Some("ReadableStreamDefaultReader".to_string()),
-                        object: Some(Box::new(Expr::LocalGet(reader_id))),
-                        method: "read".to_string(),
-                        args: vec![],
-                    }),
-                    for_of_stmt.span.lo.0,
-                )
-            };
-            let res_id = ctx.fresh_local();
-            ctx.locals
-                .push((format!("__res_{}", res_id), res_id, Type::Any));
-            module.init.push(Stmt::Let {
-                lexical: false,
-                byte_offset: for_of_stmt.span.lo.0,
-                id: res_id,
-                name: format!("__res_{}", res_id),
-                ty: Type::Any,
-                mutable: true,
-                init: Some(Expr::Undefined),
-            });
-
-            // Loop variable: const <name> = __res.value;
-            let item_name = if let ast::ForHead::VarDecl(var_decl) = &for_of_stmt.left {
-                var_decl
-                    .decls
-                    .first()
-                    .and_then(|decl| match &decl.name {
-                        ast::Pat::Ident(ident) => Some(ident.id.sym.to_string()),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| "__chunk".to_string())
-            } else {
-                "__chunk".to_string()
-            };
-            let item_id = match &for_of_stmt.left {
-                ast::ForHead::VarDecl(var_decl)
-                    if var_decl.kind == ast::VarDeclKind::Var
-                        && matches!(
-                            var_decl.decls.first().map(|d| &d.name),
-                            Some(ast::Pat::Ident(_))
-                        ) =>
-                {
-                    ctx.var_declarator_target(&item_name, Type::Any)
-                }
-                _ => ctx.define_local(item_name.clone(), Type::Any),
-            };
-
-            let mut body_stmts: Vec<Stmt> = Vec::new();
-            body_stmts.push(Stmt::Let {
-                lexical: false,
-                byte_offset: for_of_stmt.span.lo.0,
-                id: item_id,
-                name: item_name,
-                ty: Type::Any,
-                mutable: ctx.var_hoisted_ids.contains(&item_id),
-                init: Some(Expr::PropertyGet {
-                    byte_end: 0,
-                    byte_offset: for_of_stmt.span.lo.0,
-                    object: Box::new(Expr::LocalGet(res_id)),
-                    property: "value".to_string(),
-                }),
-            });
-            // Lower user body (lower_stmt appends to module.init; drain it).
-            let init_before = module.init.len();
-            if let ast::Stmt::Block(block) = &*for_of_stmt.body {
-                for s in &block.stmts {
-                    lower_stmt(ctx, module, s)?;
-                }
-            } else {
-                lower_stmt(ctx, module, &for_of_stmt.body)?;
-            }
-            let mut user_body: Vec<Stmt> = module.init.drain(init_before..).collect();
-            body_stmts.append(&mut user_body);
-            // while (true) { __res = await read(); if (__res.done) break; body }
-            module.init.push(iter_driver_while_stmt(
-                res_id,
-                read_call(reader_id),
-                body_stmts,
-            ));
-
-            // reader.releaseLock(); — best-effort cleanup.
-            module.init.push(Stmt::Expr(Expr::NativeMethodCall {
-                byte_offset: for_of_stmt.span.lo.0,
-                module: "readable_stream_reader".to_string(),
-                class_name: Some("ReadableStreamDefaultReader".to_string()),
-                object: Some(Box::new(Expr::LocalGet(reader_id))),
-                method: "releaseLock".to_string(),
-                args: vec![],
-            }));
-
-            ctx.pop_block_scope(for_scope_mark);
-            return Ok(());
-        }
-    }
-
     // --- Standard array-based for-of path ---
     // Desugar for-of to a regular for loop:
     // for (const x of arr) { body }
@@ -1267,181 +1053,24 @@ pub(super) fn lower_stmt_for_of_inner(
     // for (const ch of "hello") — each iteration yields a 1-char string via str[i].
     let is_string_iter = is_ast_string_expr(ctx, &for_of_stmt.right);
 
-    // `for (const [k, v] of h)` where h is a Headers handle: WHATWG
-    // Fetch spec says iteration of a Headers object yields `[key,
-    // value]` pairs sorted by key. Without this rewrite, for-of falls
-    // through to the generic array path and reads `.length` on the
-    // raw handle (returns 0 → silent empty loop). Refs #576.
-    let is_headers_iter = match &*for_of_stmt.right {
-        ast::Expr::Ident(ident) => matches!(
-            ctx.lookup_native_instance(ident.sym.as_ref()),
-            Some((_, "Headers"))
-        ),
-        _ => false,
-    };
-
     // Lower the iterable expression (the array)
     let arr_expr = lower_expr(ctx, &for_of_stmt.right)?;
-    let arr_expr = if is_headers_iter {
-        Expr::NativeMethodCall {
-            byte_offset: for_of_stmt.span.lo.0,
-            module: "Headers".to_string(),
-            class_name: Some("Headers".to_string()),
-            object: Some(Box::new(arr_expr)),
-            method: "entries".to_string(),
-            args: vec![],
-        }
-    } else {
-        arr_expr
-    };
 
-    // Issue #302: resolve iterable type from either local var or
-    // class instance field (`this.someMap`), plus #311's plain object
-    // property access — see `for_head::resolve_for_of_iterable_type`,
-    // which both for-of desugars share.
     let iterable_type: Option<Type> = resolve_for_of_iterable_type(ctx, &for_of_stmt.right);
-
-    // If the iterable is a Map, wrap in MapEntries to convert to array
-    // This handles: for (const [k, v] of myMap) { ... } AND
-    // for (const [k, v] of this.classMap) { ... } per #302.
-    let mut map_key_type: Option<Type> = None;
-    let mut map_val_type: Option<Type> = None;
-    // Issue #542/#543: also accept Type::Union containing Map (the
-    // shape produced by `Map<K, V> | undefined` parameters/returns).
-    let type_contains_map =
-        |ty: &Type| -> bool { matches!(ty, Type::Generic { base, .. } if base == "Map") };
-    let is_iterable_map = match &iterable_type {
-        Some(Type::Generic { base, .. }) if base == "Map" => true,
-        Some(Type::Union(variants)) => variants.iter().any(type_contains_map),
-        _ => false,
-    };
-    // Fast path: iterate the Map's flat entries buffer directly instead of
-    // materializing it — see `for_head::map_index_fast_path_head` for the head
-    // shapes it accepts and why the single-ident one is a correctness fix.
-    // Detected here so the iterable expression stays unwrapped and a different
-    // binding/bound shape is emitted below.
-    let map_kv_fastpath =
-        is_iterable_map && map_index_fast_path_head(&for_of_stmt.left, !for_of_stmt.is_await);
-    // Fast path: `for (const x of setExpr)` with a single-Ident
-    // binding. Reads elements directly via `SetValueAt` (→
-    // `js_set_value_at`) instead of materializing the buffer with
-    // `js_set_to_array`. ECS hot paths (changeset.removes, etc.)
-    // iterate Sets repeatedly; this saves an Array alloc per loop.
-    // Issue #542/#543: also accept Type::Union containing Set.
-    let type_contains_set =
-        |ty: &Type| -> bool { matches!(ty, Type::Generic { base, .. } if base == "Set") };
-    let is_iterable_set = match &iterable_type {
-        Some(Type::Generic { base, .. }) if base == "Set" => true,
-        Some(Type::Union(variants)) => variants.iter().any(type_contains_set),
-        _ => false,
-    };
-    let set_fastpath = is_iterable_set
-        && match &for_of_stmt.left {
-            ast::ForHead::VarDecl(var_decl) => match var_decl.decls.first() {
-                Some(decl) => matches!(&decl.name, ast::Pat::Ident(_)),
-                None => false,
-            },
-            _ => false,
-        };
-    // Issue #542/#543: dispatch on `is_iterable_map` / `is_iterable_set`
-    // so the Union-with-Map / Union-with-Set shapes also wrap correctly
-    // (matches the same fix applied to `lower_decl.rs`'s for-of arm).
-    // Extract the Map's K/V type args from whichever variant carries
-    // them (direct Generic or the Union's Map arm).
-    let map_type_args: Option<Vec<Type>> = if is_iterable_map {
-        match &iterable_type {
-            Some(Type::Generic { base, type_args }) if base == "Map" => Some(type_args.clone()),
-            Some(Type::Union(variants)) => variants.iter().find_map(|v| match v {
-                Type::Generic { base, type_args } if base == "Map" => Some(type_args.clone()),
-                _ => None,
-            }),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    // Issue #578: typed-array iterables. Wrap in `Expr::ArrayFrom`
-    // so the holder is a regular Array of materialized element values.
-    // Without this, the generated `for (let i=0; i<__arr.length; ++i)
-    // __item = __arr[i]` loop reads f64s straight off the typed
-    // array's byte-packed storage and yields raw bit reinterpretations.
-    // `js_array_clone` (the runtime backing of `ArrayFrom`) detects the
-    // typed-array tag and materializes through the per-kind accessor.
     let is_iterable_typed_array =
         crate::lower::for_of_guard::is_numeric_typed_array(iterable_type.as_ref());
-    // #321: the for-of desugar reads `__arr.length` / `__arr[i]` and so
-    // assumes the iterable is a plain Array. When the receiver's static
-    // type can NOT be proven to be an Array — an `any`-typed Map/Set
-    // (effect's `for (const [tag, s] of self.unsafeMap)`), an untyped
-    // JS-source value, a `Type::Object` / class instance carrying a
-    // custom `[Symbol.iterator]`, etc. — that assumption silently reads
-    // `.length` off the wrong handle (Map/Set → 0) and iterates zero
-    // times. Detect "the type proves a plain Array" so everything else
-    // routes through the runtime default-iterator (`js_for_of_to_array`).
-    //
-    // We deliberately DON'T wrap the statically-resolved kinds handled
-    // above (Map/Set/typed-array via their own paths, strings via
-    // code-point materialization, Headers via its entries rewrite) nor proven arrays — those keep their existing fast paths.
     let proven_array = match &iterable_type {
         Some(Type::Array(_)) => true,
         Some(Type::Generic { base, .. }) => base == "Array",
         _ => false,
     };
-    let needs_runtime_iterator = !is_string_iter
-        && !is_headers_iter
-        && !is_iterable_map
-        && !is_iterable_set
-        && !is_iterable_typed_array
-        && !proven_array;
+    let needs_runtime_iterator = !is_string_iter && !is_iterable_typed_array && !proven_array;
     if for_of_stmt.is_await && needs_runtime_iterator {
-        // `lower_runtime_for_await_iterator` pushes and pops its own block
-        // scope, so the one opened above (`for_scope_mark`) must be closed
-        // here before delegating — otherwise this early return leaks an
-        // unbalanced `inside_block_scope` increment. That leak persists
-        // across the enclosing function boundary (enter/exit_scope do not
-        // save/restore `inside_block_scope`), so a later module-level
-        // `var X = <expr>` sees `inside_block_scope != 0` and the #1758
-        // pre-registration reuse gate (var_decl.rs) silently allocates a
-        // fresh LocalId instead of reusing the pre-scanned one. A sibling
-        // closure that forward-referenced `X` then binds the orphaned
-        // pre-registration slot (never written) and calling it throws
-        // `value is not a function` (claude-code bundle e8/K8).
         ctx.pop_block_scope(for_scope_mark);
         return lower_runtime_for_await_iterator(ctx, module, for_of_stmt, arr_expr);
     }
-    // #for-of lazy iterator protocol: a generic/untyped iterable (custom
-    // iterator, generator object, any-typed value) must be driven lazily —
-    // pull one element via `__iter.next()` per iteration and run IteratorClose
-    // (`__iter.return()`) on an abrupt completion (break / labeled break /
-    // labeled continue escaping the loop / return). The previous
-    // `ForOfToArray` materialization eagerly drained the iterator up front,
-    // which (a) runs a generator past the point a `break` should have closed
-    // it and (b) made IteratorClose impossible. `is_await` is already handled
-    // by the early return above, so this is always the synchronous path.
-    // Ordinary arrays are a representation of the same synchronous record.
     let use_lazy_iter = needs_runtime_iterator || (proven_array && !for_of_stmt.is_await);
-    let arr_expr = if is_iterable_map {
-        if let Some(args) = map_type_args.as_ref() {
-            if args.len() >= 2 {
-                map_key_type = Some(args[0].clone());
-                map_val_type = Some(args[1].clone());
-            }
-        }
-        if map_kv_fastpath {
-            arr_expr
-        } else {
-            Expr::MapEntries(Box::new(arr_expr))
-        }
-    } else if is_iterable_set {
-        if set_fastpath {
-            arr_expr
-        } else {
-            Expr::SetValues(Box::new(arr_expr))
-        }
-    } else if is_iterable_typed_array {
-        // Iterate a real typed array LIVE, so element writes made by the
-        // loop body are observed (test262 *-mutate.js); any other value is
-        // drained by its iterator (`for_of_guard::admitted_typed_array_holder`).
+    let arr_expr = if is_iterable_typed_array {
         crate::lower::for_of_guard::admitted_typed_array_holder(
             ctx,
             arr_expr,
@@ -1449,32 +1078,16 @@ pub(super) fn lower_stmt_for_of_inner(
             for_of_stmt.span.lo.0,
         )
     } else if use_lazy_iter {
-        // GetIterator(obj): obj[Symbol.iterator](). Drives the lazy loop below.
         arr_expr
     } else if is_string_iter {
-        // #10062: string indexing yields UTF-16 code units, while for-of
-        // yields code points. Materialize with the same WTF-8 conversion as
-        // the runtime string iterator, then index the resulting array.
         Expr::ForOfToArray(Box::new(arr_expr))
     } else {
         arr_expr
     };
 
-    // Determine the array element type: String for strings, Tuple(K, V) for Maps, Any otherwise.
-    // For an identifier iterable like `for (const word of words)` where
-    // `words: string[]`, extract the element type from the local's
-    // declared Array<T> so the synthesized iteration variable gets
-    // the right type (was always Any, breaking `word.length` etc.).
-    // #302: also draws Set + class-field Array element types
-    // from the resolved `iterable_type` above instead of
-    // re-doing the Ident lookup here.
     let elem_type = if is_string_iter {
         Type::String
-    } else if let (Some(k), Some(v)) = (&map_key_type, &map_val_type) {
-        Type::Tuple(vec![k.clone(), v.clone()])
     } else if is_iterable_typed_array {
-        // Issue #578 binds Numbers only for a real typed array; the holder
-        // may be the drained Array of another iterable.
         Type::Any
     } else {
         match &iterable_type {
@@ -1482,35 +1095,12 @@ pub(super) fn lower_stmt_for_of_inner(
             Some(Type::Generic { base, type_args }) if base == "Array" && type_args.len() == 1 => {
                 type_args[0].clone()
             }
-            Some(Type::Generic { base, type_args }) if base == "Set" && !type_args.is_empty() => {
-                type_args[0].clone()
-            }
             _ => Type::Any,
         }
     };
-    // The __arr holder's type: Array<String> for materialized strings, Map for
-    // the Map-fast-path so `__m.size` resolves through `is_map_expr`,
-    // Array otherwise.
     let arr_type = if is_string_iter && !use_lazy_iter {
         Type::Array(Box::new(Type::String))
-    } else if map_kv_fastpath {
-        Type::Generic {
-            base: "Map".to_string(),
-            type_args: vec![
-                map_key_type.clone().unwrap_or(Type::Any),
-                map_val_type.clone().unwrap_or(Type::Any),
-            ],
-        }
-    } else if set_fastpath {
-        Type::Generic {
-            base: "Set".to_string(),
-            type_args: vec![elem_type.clone()],
-        }
-    } else if use_lazy_iter {
-        // Holds the iterator object, not an array.
-        Type::Any
-    } else if is_iterable_typed_array {
-        // A typed array or the Array its admission drained.
+    } else if use_lazy_iter || is_iterable_typed_array {
         Type::Any
     } else {
         Type::Array(Box::new(elem_type.clone()))
@@ -1534,15 +1124,15 @@ pub(super) fn lower_stmt_for_of_inner(
     }
 
     let mut record = use_lazy_iter.then(|| {
-        if crate::destructuring::spread_free_array_literal(&for_of_stmt.right).is_some() {
-            if let Expr::Array(values, _) = &arr_expr {
-                return crate::iterator_record::IteratorRecordPlan::literal(
-                    ctx,
-                    values.clone(),
-                    &mut module.init,
-                    for_of_stmt.span.lo.0,
-                );
-            }
+        if crate::destructuring::spread_free_array_literal(&for_of_stmt.right).is_some()
+            && let Expr::Array(values, _) = &arr_expr
+        {
+            return crate::iterator_record::IteratorRecordPlan::literal(
+                ctx,
+                values.clone(),
+                &mut module.init,
+                for_of_stmt.span.lo.0,
+            );
         }
         crate::iterator_record::IteratorRecordPlan::new_typed(
             ctx,
@@ -1568,7 +1158,11 @@ pub(super) fn lower_stmt_for_of_inner(
         mutable: false,
         init: Some(arr_expr),
     });
-
+    let collection_types = if needs_runtime_iterator {
+        crate::lower::collection_binding_types(ctx, for_of_stmt)
+    } else {
+        Vec::new()
+    };
     // IMPORTANT: Define iteration variables BEFORE lowering the body
     // so the body can reference them
     let item_id = ctx.fresh_local();
@@ -1588,45 +1182,16 @@ pub(super) fn lower_stmt_for_of_inner(
                             elem_type.clone(),
                             ident.id.span,
                         );
-                        if var_decl.kind == ast::VarDeclKind::Const {
-                            // `for (const x of …) { x = 1; }` → TypeError.
-                            ctx.mark_local_immutable(id);
-                        }
                         vec![(name, id)]
                     }
-                    ast::Pat::Array(arr_pat) => {
-                        // Collect ALL leaves — incl. defaults (`[a, b = f()]`),
-                        // rest (`[h, ...t]`), and nested patterns — so the body
-                        // sees every binding. The Tuple [k, v] typing for the
-                        // Map fast path only applies to all-Ident patterns,
-                        // which collect in the same positional order.
+                    ast::Pat::Array(_) => {
                         let mut ids = Vec::new();
-                        if map_kv_fastpath {
-                            for (idx, elem) in arr_pat.elems.iter().enumerate() {
-                                if let Some(ast::Pat::Ident(ident)) = elem {
-                                    let name = ident.id.sym.to_string();
-                                    let var_type = if let Type::Tuple(ref types) = elem_type {
-                                        types.get(idx).cloned().unwrap_or(Type::Any)
-                                    } else {
-                                        Type::Any
-                                    };
-                                    let id = ctx.define_head_binding(
-                                        var_decl.kind == ast::VarDeclKind::Var,
-                                        &name,
-                                        var_type,
-                                        ident.id.span,
-                                    );
-                                    ids.push((name, id));
-                                }
-                            }
-                        } else {
-                            crate::lower::collect_head_pattern_leaves(
-                                ctx,
-                                &decl.name,
-                                var_decl.kind == ast::VarDeclKind::Var,
-                                &mut ids,
-                            );
-                        }
+                        crate::lower::collect_head_pattern_leaves(
+                            ctx,
+                            &decl.name,
+                            var_decl.kind == ast::VarDeclKind::Var,
+                            &mut ids,
+                        );
                         ids
                     }
                     ast::Pat::Object(_) => {
@@ -1657,6 +1222,9 @@ pub(super) fn lower_stmt_for_of_inner(
         ast::ForHead::Pat(_) => Vec::new(),
         _ => return Err(anyhow!("Unsupported for-of left-hand side")),
     };
+    ctx.type_collection_bindings(result_id, &var_ids, collection_types);
+    // `for (const x of …) { x = 1; }` → TypeError.
+    ctx.mark_head_immutable(&for_of_stmt.left, &var_ids);
 
     // `for (<expr-or-pattern> of …)` heads (bare ident, member expr,
     // destructuring assignment): resolve the target before the body so any
@@ -1707,7 +1275,7 @@ pub(super) fn lower_stmt_for_of_inner(
                 // wraps the `__iter.next()` call in `Expr::Await` for
                 // async generators; this brings the array-iteration
                 // path to parity.
-                let item_expr = if use_lazy_iter {
+                let item_expr = if use_lazy_iter || binding_value.is_some() {
                     // Lazy path: the element is `__result.value`.
                     if let Some(id) = binding_value {
                         Expr::LocalGet(id)
@@ -1731,18 +1299,7 @@ pub(super) fn lower_stmt_for_of_inner(
 
                 match &decl.name {
                     ast::Pat::Ident(_) => {
-                        // Simple binding: for (const x of arr)
                         let (name, id) = var_ids[0].clone();
-                        let init = if set_fastpath {
-                            Expr::SetValueAt {
-                                set: Box::new(Expr::LocalGet(arr_id)),
-                                idx: Box::new(Expr::LocalGet(idx_id)),
-                            }
-                        } else if map_kv_fastpath {
-                            map_entry_pair(arr_id, idx_id)
-                        } else {
-                            item_expr
-                        };
                         vec![Stmt::Let {
                             lexical: false,
                             byte_offset: for_of_stmt.span.lo.0,
@@ -1750,73 +1307,21 @@ pub(super) fn lower_stmt_for_of_inner(
                             name,
                             ty: elem_type.clone(),
                             mutable: ctx.var_hoisted_ids.contains(&id),
-                            init: Some(init),
+                            init: Some(item_expr),
                         }]
                     }
-                    ast::Pat::Array(arr_pat) => {
-                        if map_kv_fastpath {
-                            // Map [k, v] / [k] / [, v] fast path: read
-                            // each requested entry slot directly from
-                            // the Map's flat buffer at the loop index.
-                            // No `__item` Array materialization. Skipped
-                            // slots ([,v] etc.) emit no binding.
-                            let key_ty = map_key_type.clone().unwrap_or(Type::Any);
-                            let val_ty = map_val_type.clone().unwrap_or(Type::Any);
-                            let mut stmts: Vec<Stmt> = Vec::new();
-                            let mut var_idx = 0;
-                            for (slot, elem) in arr_pat.elems.iter().enumerate() {
-                                let Some(ast::Pat::Ident(_)) = elem else {
-                                    continue;
-                                };
-                                let (name, id) = var_ids[var_idx].clone();
-                                var_idx += 1;
-                                let (ty, init) = if slot == 0 {
-                                    (
-                                        key_ty.clone(),
-                                        Expr::MapEntryKeyAt {
-                                            map: Box::new(Expr::LocalGet(arr_id)),
-                                            idx: Box::new(Expr::LocalGet(idx_id)),
-                                        },
-                                    )
-                                } else {
-                                    (
-                                        val_ty.clone(),
-                                        Expr::MapEntryValueAt {
-                                            map: Box::new(Expr::LocalGet(arr_id)),
-                                            idx: Box::new(Expr::LocalGet(idx_id)),
-                                        },
-                                    )
-                                };
-                                stmts.push(Stmt::Let {
-                                    lexical: false,
-                                    byte_offset: for_of_stmt.span.lo.0,
-                                    id,
-                                    name,
-                                    ty,
-                                    mutable: ctx.var_hoisted_ids.contains(&id),
-                                    init: Some(init),
-                                });
-                            }
-                            stmts
-                        } else {
-                            // Array destructuring: for (const [a, b] of arr).
-                            // Route through the shared pattern-binding emitter
-                            // so defaults (`[a, b = f()]`), rest elements, and
-                            // nested patterns all bind (the previous inline
-                            // walk silently skipped non-Ident elements —
-                            // test262 for-of scope-* probes).
-                            let mut stmts = Vec::new();
-                            let mut var_idx = 0usize;
-                            emit_for_of_pattern_binding(
-                                ctx,
-                                &decl.name,
-                                item_expr,
-                                &var_ids,
-                                &mut var_idx,
-                                &mut stmts,
-                            )?;
-                            stmts
-                        }
+                    ast::Pat::Array(_) => {
+                        let mut stmts = Vec::new();
+                        let mut var_idx = 0usize;
+                        emit_for_of_pattern_binding(
+                            ctx,
+                            &decl.name,
+                            item_expr,
+                            &var_ids,
+                            &mut var_idx,
+                            &mut stmts,
+                        )?;
+                        stmts
                     }
                     ast::Pat::Object(_) => {
                         // Object destructuring: for (const { a, b } of arr).
@@ -1925,28 +1430,16 @@ pub(super) fn lower_stmt_for_of_inner(
     // Map/Set fast path re-derives the cursor each iteration so a mid-loop
     // `delete` (which compacts the entries array) can't skip an entry (#6075).
     // Array/String/iterator paths keep the plain `idx < length` bound.
-    let condition = if map_kv_fastpath || set_fastpath {
-        let (init_lets, cond, prefix) =
-            map_set_delete_safe_for_of(ctx, arr_id, idx_id, set_fastpath, for_of_stmt.span.lo.0);
-        for s in init_lets {
-            module.init.push(s);
-        }
-        let mut body = prefix;
-        body.append(&mut loop_body);
-        loop_body = body;
-        cond
-    } else {
-        Expr::Compare {
+    let condition = Expr::Compare {
+        byte_offset: for_of_stmt.span.lo.0,
+        op: CompareOp::Lt,
+        left: Box::new(Expr::LocalGet(idx_id)),
+        right: Box::new(Expr::PropertyGet {
+            byte_end: 0,
             byte_offset: for_of_stmt.span.lo.0,
-            op: CompareOp::Lt,
-            left: Box::new(Expr::LocalGet(idx_id)),
-            right: Box::new(Expr::PropertyGet {
-                byte_end: 0,
-                byte_offset: for_of_stmt.span.lo.0,
-                object: Box::new(Expr::LocalGet(arr_id)),
-                property: "length".to_string(),
-            }),
-        }
+            object: Box::new(Expr::LocalGet(arr_id)),
+            property: "length".to_string(),
+        }),
     };
     // Create the for loop:
     // for (let __i = 0; __i < __arr.length; __i++) { ... }

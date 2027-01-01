@@ -159,12 +159,8 @@ pub(crate) fn cell_header(addr: usize) -> Option<&'static crate::gc::GcHeader> {
     if crate::value::addr_class::is_handle_band(addr) {
         return None;
     }
-    let Some(header_addr) = addr.checked_sub(crate::gc::GC_HEADER_SIZE) else {
-        return None;
-    };
-    let Some((_, base, starts)) = crate::arena::classify_heap_space_in_range(header_addr) else {
-        return None;
-    };
+    let header_addr = addr.checked_sub(crate::gc::GC_HEADER_SIZE)?;
+    let (_, base, starts) = crate::arena::classify_heap_space_in_range(header_addr)?;
     if !crate::arena::arena_header_is_object_start(header_addr, base, starts) {
         return None;
     }
@@ -201,7 +197,7 @@ fn is_registered_bool_box_ptr(ptr: *mut BoolBox) -> bool {
 fn compiled_box_cell(addr: usize, kind: u8) -> bool {
     crate::value::addr_class::is_above_handle_band(addr)
         && addr as u64 <= crate::value::POINTER_MASK
-        && addr % std::mem::align_of::<crate::gc::GcHeader>() == 0
+        && addr.is_multiple_of(std::mem::align_of::<crate::gc::GcHeader>())
         && {
             // SAFETY: the compiled-code contract above.
             let header = unsafe { crate::value::addr_class::honest_header(addr) };
@@ -321,7 +317,7 @@ pub extern "C" fn js_capture_cell_assert(bits: i64) {
 static KEEP_JS_CAPTURE_CELL_ASSERT: extern "C" fn(i64) = js_capture_cell_assert;
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_box_get_bits_trusted(ptr: *mut Box) -> i64 {
+pub(crate) unsafe extern "C" fn js_box_get_bits_trusted(ptr: *mut Box) -> i64 {
     unsafe { js_box_get_bits_trusted_named(ptr, f64::from_bits(crate::value::TAG_UNDEFINED)) }
 }
 
@@ -439,7 +435,7 @@ pub extern "C" fn js_box_set_bits(ptr: *mut Box, value_bits: i64) {
             return;
         }
         let bits = value_bits as u64;
-        crate::gc::satb_pre_store(std::ptr::addr_of!((*ptr).value) as *const u64);
+        crate::gc::satb_pre_store(std::ptr::addr_of!((*ptr).value));
         (*ptr).value = bits;
         crate::gc::runtime_write_barrier_slot(ptr as usize, ptr as usize, bits);
     }

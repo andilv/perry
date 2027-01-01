@@ -3,7 +3,7 @@
 //! Negative control: `PERRY_INT_CMP_SABOTAGE=bounds|unsigned` must turn the
 //! first test red.
 use super::body;
-use crate::{compile_module, CompileOptions};
+use crate::{CompileOptions, compile_module};
 use perry_hir::Module;
 
 fn hir(source: &str) -> Module {
@@ -213,7 +213,7 @@ export function descend(data: Uint8Array, children: Int32Array, probe: number, d
 "#;
 
 fn assembly(source: &str, name: &str) -> String {
-    let _roots = crate::codegen::helpers::NativeRootsPin::native();
+    let _roots = crate::codegen::helpers::NativeRootsPin::scan();
     let ir = compile_module(
         &hir(source),
         CompileOptions {

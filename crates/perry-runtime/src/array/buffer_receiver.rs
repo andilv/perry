@@ -88,6 +88,8 @@ pub(crate) fn buffer_receiver_dispatch(
     // #6081 / gh #6206 exactly; `js_array_map` roots its callback for the same
     // reason, and routing through this function must not lose that root.
     let scope = crate::gc::RuntimeHandleScope::new();
+    // SAFETY: the caller's slice outlives this frame.
+    let _buffer = unsafe { scope.hold_buffer(args.as_ptr(), args.len()) };
     let _recv = scope.root_nanbox_f64(f64::from_bits(
         crate::value::JSValue::pointer(addr as *const u8).bits(),
     ));
@@ -101,7 +103,7 @@ pub(crate) fn buffer_receiver_dispatch(
         && crate::buffer::is_node_buffer(addr)
     {
         return Some(unsafe {
-            crate::object::dispatch_buffer_method(addr, method, args.as_ptr(), args.len())
+            crate::object::buffer_dispatch::call_read_buffer_builtin(addr, method, args)
         });
     }
     unsafe {

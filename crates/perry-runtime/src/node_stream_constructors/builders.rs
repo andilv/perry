@@ -113,24 +113,7 @@ fn init_readable(
             f64::from_bits(TAG_TRUE),
         );
     }
-    install_common_lifecycle_callbacks(&this, &opts);
-    // node's `destroy()` calls `this._destroy(err, cb)`: a subclass's own
-    // (IncomingMessage's, a program class's) is the hook when no option
-    // gave one.
-    if how == StreamInit::Subclass
-        && get_hidden_value(t.get_nanbox_f64(), STREAM_DESTROY_KEY).is_none()
-    {
-        if let Some(destroy) =
-            subclass_hook(t.get_nanbox_f64(), crate::runtime_state_key!(b"_destroy"))
-        {
-            let destroy = scope.root_nanbox_f64(destroy);
-            set_hidden_value(
-                t.get_nanbox_f64(),
-                STREAM_DESTROY_KEY,
-                destroy.get_nanbox_f64(),
-            );
-        }
-    }
+    install_common_lifecycle_callbacks(&this, &opts, how);
     invoke_construct_callback(&this, &opts, birth);
     if provided.is_none() && how == StreamInit::Subclass && memo {
         super::birth_memo::finish_existing(t.get_nanbox_f64(), birth, super::birth::Kind::Readable);
@@ -225,8 +208,14 @@ pub(crate) extern "C" fn event_emitter_init(this: f64, options: f64) -> f64 {
     let scope = crate::gc::RuntimeHandleScope::new();
     let this = scope.root_nanbox_f64(this);
     let options = scope.root_nanbox_f64(options);
-    init_event_emitter_state(this.get_nanbox_f64());
-    init_event_emitter_capture(this.get_nanbox_f64(), options.get_nanbox_f64());
+    let no_options = matches!(
+        options.get_nanbox_u64(),
+        crate::value::TAG_UNDEFINED | crate::value::TAG_NULL
+    );
+    if !(no_options && crate::node_stream::init_fresh_emitter(this.get_nanbox_f64())) {
+        init_event_emitter_state(this.get_nanbox_f64());
+        init_event_emitter_capture(this.get_nanbox_f64(), options.get_nanbox_f64());
+    }
     f64::from_bits(crate::value::TAG_UNDEFINED)
 }
 
@@ -257,14 +246,35 @@ pub extern "C" fn js_node_stream_legacy_subclass_init(this: f64) -> f64 {
     ) {
         return this;
     }
-    let obj = raw as *mut ObjectHeader;
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let this = scope.root_nanbox_f64(this);
+    super::event_emitter_new::call_emitter_init(
+        this.get_nanbox_f64(),
+        f64::from_bits(crate::value::TAG_UNDEFINED),
+    );
+    // Node adds no method here: `this` inherits them. An own copy would hide
+    // the subclass prototype's own `pipe`, so only an unlinked `this` gets one.
     let mut methods: Vec<(&str, StubFn)> = emitter_methods().to_vec();
     methods.push((
         "pipe",
         crate::fn_info!(export crate::node_stream::ns_pipe2, 2; with_declared(2)),
     ));
-    install_methods_on_existing_object(obj, this, &methods, &[]);
-    this
+    methods.retain(|(name, _)| {
+        let inherited = unsafe {
+            crate::value::js_get_property(
+                this.get_nanbox_f64(),
+                name.as_ptr() as i64,
+                name.len() as i64,
+            )
+        };
+        !(JSValue::from_bits(inherited.to_bits()).is_pointer()
+            && crate::closure::is_closure_ptr(
+                (inherited.to_bits() & crate::value::POINTER_MASK) as usize,
+            ))
+    });
+    let obj = raw_ptr_from_value(this.get_nanbox_f64()) as *mut ObjectHeader;
+    install_methods_on_existing_object(obj, this.get_nanbox_f64(), &methods, &[]);
+    this.get_nanbox_f64()
 }
 
 /// Initialize a source-compiled subclass of EventEmitterAsyncResource on its
@@ -391,16 +401,15 @@ pub(crate) fn init_writable_in_place(
             hidden_write_key(),
             write.get_nanbox_f64(),
         );
-    } else if how == StreamInit::Subclass {
-        if let Some(write) = subclass_hook(t.get_nanbox_f64(), crate::runtime_state_key!(b"_write"))
-        {
-            let write = scope.root_nanbox_f64(write);
-            set_hidden_value(
-                t.get_nanbox_f64(),
-                hidden_write_key(),
-                write.get_nanbox_f64(),
-            );
-        }
+    } else if how == StreamInit::Subclass
+        && let Some(write) = subclass_hook(t.get_nanbox_f64(), crate::runtime_state_key!(b"_write"))
+    {
+        let write = scope.root_nanbox_f64(write);
+        set_hidden_value(
+            t.get_nanbox_f64(),
+            hidden_write_key(),
+            write.get_nanbox_f64(),
+        );
     }
     if let Some(writev) = writev_callback_from_options(&opts) {
         let writev = scope.root_nanbox_f64(writev);
@@ -414,19 +423,18 @@ pub(crate) fn init_writable_in_place(
             hidden_writev_key(),
             writev.get_nanbox_f64(),
         );
-    } else if how == StreamInit::Subclass {
-        if let Some(writev) =
+    } else if how == StreamInit::Subclass
+        && let Some(writev) =
             subclass_hook(t.get_nanbox_f64(), crate::runtime_state_key!(b"_writev"))
-        {
-            let writev = scope.root_nanbox_f64(writev);
-            set_hidden_value(
-                t.get_nanbox_f64(),
-                hidden_writev_key(),
-                writev.get_nanbox_f64(),
-            );
-        }
+    {
+        let writev = scope.root_nanbox_f64(writev);
+        set_hidden_value(
+            t.get_nanbox_f64(),
+            hidden_writev_key(),
+            writev.get_nanbox_f64(),
+        );
     }
-    install_common_lifecycle_callbacks(&this, &opts);
+    install_common_lifecycle_callbacks(&this, &opts, how);
     install_writable_lifecycle_callbacks(&this, &opts);
     invoke_construct_callback(&this, &opts, birth);
     if provided.is_none() && how == StreamInit::Subclass {
@@ -508,11 +516,11 @@ pub(crate) fn init_duplex_in_place(
     };
     if let Some(read) = read_callback_from_options(&scope, &opts) {
         read.install(t);
-    } else if how == StreamInit::Subclass {
-        if let Some(read) = subclass_hook(t.get_nanbox_f64(), crate::runtime_state_key!(b"_read")) {
-            let read = scope.root_nanbox_f64(read);
-            set_hidden_value(t.get_nanbox_f64(), hidden_read_key(), read.get_nanbox_f64());
-        }
+    } else if how == StreamInit::Subclass
+        && let Some(read) = subclass_hook(t.get_nanbox_f64(), crate::runtime_state_key!(b"_read"))
+    {
+        let read = scope.root_nanbox_f64(read);
+        set_hidden_value(t.get_nanbox_f64(), hidden_read_key(), read.get_nanbox_f64());
     }
     if let Some(write) = write_callback_from_options(&opts) {
         let write = scope.root_nanbox_f64(write);
@@ -527,17 +535,16 @@ pub(crate) fn init_duplex_in_place(
             write.get_nanbox_f64(),
         );
         custom_sink();
-    } else if how == StreamInit::Subclass {
-        if let Some(write) = subclass_hook(t.get_nanbox_f64(), crate::runtime_state_key!(b"_write"))
-        {
-            let write = scope.root_nanbox_f64(write);
-            set_hidden_value(
-                t.get_nanbox_f64(),
-                hidden_write_key(),
-                write.get_nanbox_f64(),
-            );
-            custom_sink();
-        }
+    } else if how == StreamInit::Subclass
+        && let Some(write) = subclass_hook(t.get_nanbox_f64(), crate::runtime_state_key!(b"_write"))
+    {
+        let write = scope.root_nanbox_f64(write);
+        set_hidden_value(
+            t.get_nanbox_f64(),
+            hidden_write_key(),
+            write.get_nanbox_f64(),
+        );
+        custom_sink();
     }
     if let Some(writev) = writev_callback_from_options(&opts) {
         let writev = scope.root_nanbox_f64(writev);
@@ -552,18 +559,17 @@ pub(crate) fn init_duplex_in_place(
             writev.get_nanbox_f64(),
         );
         custom_sink();
-    } else if how == StreamInit::Subclass {
-        if let Some(writev) =
+    } else if how == StreamInit::Subclass
+        && let Some(writev) =
             subclass_hook(t.get_nanbox_f64(), crate::runtime_state_key!(b"_writev"))
-        {
-            let writev = scope.root_nanbox_f64(writev);
-            set_hidden_value(
-                t.get_nanbox_f64(),
-                hidden_writev_key(),
-                writev.get_nanbox_f64(),
-            );
-            custom_sink();
-        }
+    {
+        let writev = scope.root_nanbox_f64(writev);
+        set_hidden_value(
+            t.get_nanbox_f64(),
+            hidden_writev_key(),
+            writev.get_nanbox_f64(),
+        );
+        custom_sink();
     }
     #[cfg(test)]
     if crate::node_stream::native_hooks::stream_sabotage("own_methods") {
@@ -577,7 +583,7 @@ pub(crate) fn init_duplex_in_place(
             install_methods_on_existing_object(obj, t.get_nanbox_f64(), &methods, &["_write"]);
         }
     }
-    install_common_lifecycle_callbacks(&this, &opts);
+    install_common_lifecycle_callbacks(&this, &opts, how);
     install_writable_lifecycle_callbacks(&this, &opts);
     invoke_construct_callback(&this, &opts, birth);
     if provided.is_none() && how == StreamInit::Subclass {
@@ -721,19 +727,15 @@ fn init_transform_kind(
     }
     let subclass_transform = match how {
         StreamInit::Subclass => {
-            match subclass_hook(t.get_nanbox_f64(), crate::runtime_state_key!(b"_transform")) {
-                Some(v) => Some(scope.root_nanbox_f64(v)),
-                None => None,
-            }
+            subclass_hook(t.get_nanbox_f64(), crate::runtime_state_key!(b"_transform"))
+                .map(|v| scope.root_nanbox_f64(v))
         }
         StreamInit::Direct => None,
     };
     let subclass_flush = match how {
         StreamInit::Subclass => {
-            match subclass_hook(t.get_nanbox_f64(), crate::runtime_state_key!(b"_flush")) {
-                Some(v) => Some(scope.root_nanbox_f64(v)),
-                None => None,
-            }
+            subclass_hook(t.get_nanbox_f64(), crate::runtime_state_key!(b"_flush"))
+                .map(|v| scope.root_nanbox_f64(v))
         }
         StreamInit::Direct => None,
     };
@@ -841,7 +843,10 @@ pub fn init_transform_in_place(stream: f64, opts: f64) {
 
 /// First stream use of a LazyTransform. The ordinary stream flags are the
 /// initialization proof; there is no extra latch or native state machine.
+/// Every stream method and accessor starts here, so a replaced
+/// `_readableState` is followed here too.
 pub(crate) fn ensure_lazy_stream(stream: f64) -> f64 {
+    follow_replaced_state(stream);
     if !crate::node_stream::native_hooks::hooks_of(stream).is_some_and(|hooks| hooks.lazy)
         || get_hidden_value(stream, hidden_readable_flag_key()).is_some()
     {
@@ -936,9 +941,19 @@ pub extern "C" fn js_node_stream_readable_from_options(iterable: f64, opts: f64)
     let iterable = scope.root_nanbox_f64(iterable);
     let options = readable_from_options(opts);
     let readable = scope.root_nanbox_f64(js_node_stream_readable_new(options));
+    read_from(readable.get_nanbox_f64(), iterable.get_nanbox_f64());
+    readable.get_nanbox_f64()
+}
+
+/// Make `iterable` the source of the new `readable`: node's `from()` on a
+/// Readable, or on the readable side of a Duplex.
+pub(super) fn read_from(readable: f64, iterable: f64) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let readable = scope.root_nanbox_f64(readable);
+    let iterable = scope.root_nanbox_f64(iterable);
     let read = scope.root_raw_mut_ptr(js_closure_alloc(
         crate::fn_info!(from_read, 1; with_declared(0)),
-        0,
+        super::super::readable_from_iterator::READ_CAPTURES,
     ));
     stream_birth_field!(
         readable.get_nanbox_f64(),
@@ -970,14 +985,18 @@ pub extern "C" fn js_node_stream_readable_from_options(iterable: f64, opts: f64)
         // Armed in a C trampoline frame (#9305); both continuations run
         // after the trap is popped, as before.
         match crate::exception::catch_js_throw(|| {
-            normalize_readable_from_input(iterable.get_nanbox_f64())
+            let item_by_item = readable_encoding_tag(readable.get_nanbox_f64()).is_some()
+                || !readable_object_mode(readable.get_nanbox_f64());
+            super::super::readable_from_iterator::normalize_readable_from_input(
+                iterable.get_nanbox_f64(),
+                item_by_item,
+            )
         }) {
             Ok(normalized) => {
                 let chunks = scope.root_nanbox_f64(normalized.chunks);
-                let source_iterator = match normalized.source_iterator {
-                    Some(source_iterator) => Some(scope.root_nanbox_f64(source_iterator)),
-                    None => None,
-                };
+                let source_iterator = normalized
+                    .source_iterator
+                    .map(|source_iterator| scope.root_nanbox_f64(source_iterator));
                 set_hidden_value(
                     readable.get_nanbox_f64(),
                     hidden_chunks_key(),
@@ -993,10 +1012,10 @@ pub extern "C" fn js_node_stream_readable_from_options(iterable: f64, opts: f64)
                     chunks.get_nanbox_f64(),
                 );
                 if let Some(source_iterator) = source_iterator {
-                    set_hidden_value(
-                        readable.get_nanbox_f64(),
-                        READABLE_SOURCE_ITERATOR_KEY,
+                    super::super::readable_from_iterator::attach(
+                        &readable,
                         source_iterator.get_nanbox_f64(),
+                        normalized.is_async,
                     );
                 }
             }
@@ -1005,7 +1024,6 @@ pub extern "C" fn js_node_stream_readable_from_options(iterable: f64, opts: f64)
             }
         }
     }
-    readable.get_nanbox_f64()
 }
 
 extern "C" fn transform_prefinish(_: *const ClosureHeader, this: crate::closure::JsThis) -> f64 {
@@ -1020,10 +1038,13 @@ extern "C" fn from_read(_: *const ClosureHeader, this: crate::closure::JsThis, _
     let scope = crate::gc::RuntimeHandleScope::new();
     let stream = scope.root_nanbox_f64(this.as_f64());
     if get_hidden_value(stream.get_nanbox_f64(), READABLE_SOURCE_ITERATOR_KEY).is_some() {
-        if !readable_chunks_nonempty(stream.get_nanbox_f64()) {
-            super::super::readable_from_iterator::pull(stream.get_nanbox_f64());
-        }
+        super::super::readable_from_iterator::pull(stream.get_nanbox_f64());
     } else {
+        if readable_chunks_nonempty(stream.get_nanbox_f64()) {
+            // The buffered items answer this read; the read after the last one
+            // finds the end.
+            super::super::read_more::note_push(stream.get_nanbox_f64());
+        }
         // The existing finite-input driver owns EOF for a normalized array.
         set_hidden_value(
             stream.get_nanbox_f64(),
@@ -1038,6 +1059,28 @@ extern "C" fn from_read(_: *const ClosureHeader, this: crate::closure::JsThis, _
     f64::from_bits(TAG_UNDEFINED)
 }
 
+/// Give a `Duplex.from` that only writes the destroy hook of one that reads.
+pub(super) fn set_from_destroy(stream: f64) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let stream = scope.root_nanbox_f64(stream);
+    let destroy = js_closure_alloc(crate::fn_info!(from_destroy, 2), 0);
+    set_hidden_value(
+        stream.get_nanbox_f64(),
+        STREAM_DESTROY_KEY,
+        box_pointer(destroy as *const u8),
+    );
+}
+
+/// Whether [`read_from`] gave `stream` its source.
+pub(crate) fn reads_a_source(stream: f64) -> bool {
+    get_hidden_value(stream, hidden_read_key())
+        .filter(|read| JSValue::from_bits(read.to_bits()).is_pointer())
+        .and_then(|read| {
+            crate::closure::closure_info(raw_ptr_from_value(read) as *const ClosureHeader)
+        })
+        .is_some_and(|info| info.code == from_read as *const u8)
+}
+
 extern "C" fn from_destroy(
     _: *const ClosureHeader,
     this: crate::closure::JsThis,
@@ -1048,7 +1091,12 @@ extern "C" fn from_destroy(
     let stream = scope.root_nanbox_f64(this.as_f64());
     let err = scope.root_nanbox_f64(err);
     let callback = scope.root_nanbox_f64(callback);
-    super::super::async_iterator::call_source_iterator_return(stream.get_nanbox_f64());
+    super::pipeline::destroy_duplex_sink(stream.get_nanbox_f64(), err.get_nanbox_f64());
+    // The iterator of a destroyed source rejects by itself; `return()` would
+    // settle the read that waits for it as the end.
+    if !super::pipeline::destroy_duplex_source(stream.get_nanbox_f64(), err.get_nanbox_f64()) {
+        super::super::async_iterator::call_source_iterator_return(stream.get_nanbox_f64());
+    }
     set_hidden_value(
         stream.get_nanbox_f64(),
         READABLE_SOURCE_ITERATOR_KEY,
@@ -1062,5 +1110,6 @@ extern "C" fn from_destroy(
             1,
         );
     }
+    super::super::async_iterator::note_destroyed(stream.get_nanbox_f64());
     f64::from_bits(TAG_UNDEFINED)
 }

@@ -27,9 +27,10 @@
 //! record holder are within `undefined`); two literal sites of one interface
 //! are two templates and their join rejects.
 use crate::derive::{SiteFacts, TemplateFacts};
-use crate::model::*;
-use crate::pts::{FxHashMap, FxHashSet};
 use crate::r#gen::Gen;
+use crate::model::*;
+use crate::owner_writes::OwnerWrites;
+use crate::pts::{FxHashMap, FxHashSet};
 use std::fmt;
 
 /// The largest record in JSValue words (§8): a fact about the type, in the
@@ -202,15 +203,18 @@ fn sanctioned(p: Protocol) -> bool {
     p.inspect_at().is_some()
         || matches!(
             p,
-            Protocol::ToPrimitive | Protocol::ShallowInspect | Protocol::Json | Protocol::OwnKeys
+            Protocol::ToPrimitive
+                | Protocol::ShallowInspect
+                | Protocol::InspectTag
+                | Protocol::Json
+                | Protocol::JsonValue
+                | Protocol::OwnKeys
         )
 }
 
 /// What one constraint on a node holding a record token allows (§2.1).
 enum Use {
     Allowed,
-    /// Allowed when call `CallId` is a typed program call (`R5UntypedCall`).
-    TypedCall(CallId),
     Reject(RecordReject),
     /// A record-array intrinsic (`RECORD_ARRAY_INTRINSICS`).
     Op,
@@ -220,7 +224,7 @@ enum Use {
 /// holds a token of a candidate record template (B2: no `_` arm).
 fn record_use(c: &Cons, m: &Model, keys: &[Atom]) -> Use {
     use RecordReject::*;
-    use Use::{Allowed, Reject, TypedCall};
+    use Use::{Allowed, Reject};
     let key = |k: &Key| match k {
         Key::Named(a) => m.atoms[*a as usize].clone(),
         Key::Any(_) => "[computed]".to_string(),
@@ -232,11 +236,15 @@ fn record_use(c: &Cons, m: &Model, keys: &[Atom]) -> Use {
         // R-MAP-GET-KEY: a record as a Map key is compared by identity
         // (`Cons::Identity` decides); its fields are not read.
         Cons::MapKeyed { .. } => Allowed,
-        // FB-WALK-SITE: copies nothing; the site edges it makes are edges.
-        Cons::WalkLive => Allowed,
         // The site node of an eval-like source holds the global object only.
         Cons::InterpRuns { .. } => Allowed,
+        // A call binding's positional write of a rest array (R-SPREAD-REST).
+        Cons::RestSpread { .. } => Reject(R2Write("[rest]".to_string())),
         Cons::OwnProp { .. } | Cons::DeleteIdx { .. } | Cons::Meta { .. } => Allowed,
+        // The chain walk of a for-in: the keys are the `Protocol::OwnKeys`
+        // on the value, a record's prototype is Object.prototype, and no
+        // link is a value of the program.
+        Cons::ProtoOf { dst } if m.for_in_links.contains(dst) => Allowed,
         Cons::Identity { route } => match route {
             IdentityRoute::JsonReplacer => Reject(R5Protocol("JsonReplacer".into())),
             r => Reject(R4Identity(r.name().into())),
@@ -256,7 +264,6 @@ fn record_use(c: &Cons, m: &Model, keys: &[Atom]) -> Use {
         Cons::IterSelf { .. } => Reject(R5Load("@@iterator".into())),
         Cons::BirthField { key: k, .. } if layout(k) => Allowed,
         Cons::BirthField { key: k, .. } => Reject(R2Write(key(k))),
-        Cons::ArgInto { call, .. } | Cons::RetInto { call, .. } => TypedCall(*call),
         Cons::CallArgs { .. } | Cons::Call { .. } | Cons::CallThis { .. } => {
             Reject(R5Load("()".into()))
         }
@@ -273,6 +280,7 @@ fn record_use(c: &Cons, m: &Model, keys: &[Atom]) -> Use {
         // Presence: no protocol, no identity.
         Cons::Falsy { .. }
         | Cons::Objects { .. }
+        | Cons::KeySplit { .. }
         | Cons::TypeofObject { .. }
         | Cons::Brand { .. }
         | Cons::NotNullish { .. }
@@ -280,8 +288,10 @@ fn record_use(c: &Cons, m: &Model, keys: &[Atom]) -> Use {
         | Cons::CallableValues { .. }
         | Cons::StackOverride { .. }
         | Cons::NotObjectProto { .. }
+        | Cons::PlainProto { .. }
         | Cons::NotInstance { .. }
         | Cons::MemberOf { .. }
+        | Cons::Meet { .. }
         | Cons::NotRegExp { .. }
         | Cons::NotNull { .. }
  | Cons::RecordEntry { .. }
@@ -291,6 +301,7 @@ fn record_use(c: &Cons, m: &Model, keys: &[Atom]) -> Use {
  | Cons::EventsPart { .. }
  | Cons::SpreadForeign { .. }
         | Cons::TypeIs { .. }
+        | Cons::StrEqual { .. }
         | Cons::NotUndefined { .. }
         | Cons::GreaterThan { .. } | Cons::IntegerEqual { .. } | Cons::PrimEqual { .. } | Cons::PrimNoneOf { .. } | Cons::TypeofValue { .. } | Cons::SameObject { .. } | Cons::ProxyArmTarget { .. }
         | Cons::DeclaredArm { .. }
@@ -300,16 +311,23 @@ fn record_use(c: &Cons, m: &Model, keys: &[Atom]) -> Use {
         | Cons::TopIfTop { .. }
         | Cons::Raise { .. } | Cons::HandRaise { .. }
         // It reads the node's Strings only (rule CONSOLE-PCT).
-        | Cons::ConsoleFormat { .. } => Allowed,
+        | Cons::ConsoleFormat { .. }
+        // It reads the Strings of its nodes only (rule R-HTML-WRAP); the
+        // ToString of an attribute value is its own `Cons::Implicit`.
+        | Cons::TextOp { .. }
+        // It asks whether the value is callable (rule JSON-TOJSON).
+        | Cons::JsonOwn { .. } => Allowed,
         // Arithmetic and coercion: ToPrimitive on the record.
         Cons::Implicit { proto, .. } if sanctioned(*proto) => Allowed,
         Cons::Implicit { proto, .. } => Reject(R5Protocol(proto.name().into())),
-        Cons::Arith { .. } | Cons::Plus { .. } | Cons::CaseMap { .. } | Cons::StrReplace { .. } | Cons::StrIndex { .. } | Cons::StrSubstring { .. } | Cons::ClassReplace { .. } => {
+        Cons::Arith { .. } | Cons::Plus { .. } | Cons::CaseMap { .. } | Cons::StrReplace { .. } | Cons::StrSplit { .. } | Cons::StrIndex { .. } | Cons::StrSubstring { .. } | Cons::StrAt { .. } | Cons::ClassReplace { .. } => {
             Reject(R5Protocol("ToPrimitive".into()))
         }
         // Stores into the record or its layout.
         Cons::Store { key: k, .. } => Reject(R2Write(key(k))),
-        Cons::DeleteKey { key: a, .. } | Cons::DefineKey { key: a, .. } => {
+        Cons::DeleteKey { key: a, .. }
+        | Cons::DefineKey { key: a, .. }
+        | Cons::NoGetter { key: a, .. } => {
             Reject(R2Write(m.atoms[*a as usize].clone()))
         }
         Cons::DefineAll { .. }
@@ -320,7 +338,7 @@ fn record_use(c: &Cons, m: &Model, keys: &[Atom]) -> Use {
         | Cons::UnnamedSet { .. } => Reject(R2Write(c.kind_name().into())),
         Cons::ClassBindingGet { .. } | Cons::ClassBindingSet { .. } => Allowed,
         Cons::RuntimeStore { .. } => Reject(R5StoreHeap("realm".into())),
-        Cons::IndexHole | Cons::IndexHoleIn { .. } | Cons::IndexKept | Cons::LenIndex { .. } | Cons::LenPermuted { .. } | Cons::CopyLen { .. } => {
+        Cons::IndexHole | Cons::IndexHoleIn { .. } | Cons::IndexKept | Cons::LenIndex { .. } | Cons::RestLen { .. } | Cons::LenPermuted { .. } | Cons::CopyLen { .. } => {
             Reject(R2Write("[index]".into()))
         }
         Cons::ArrayLenArg { .. } => Reject(R5StoreHeap("Array(x)".into())),
@@ -343,7 +361,6 @@ fn record_use(c: &Cons, m: &Model, keys: &[Atom]) -> Use {
         | Cons::Hard { .. }
         | Cons::DeleteEnum { .. }
         | Cons::DeleteSym { .. }
-        | Cons::Miss { .. }
         | Cons::BoundCall { .. }
         | Cons::ShareBuffer { .. }
         | Cons::ConvBufferWatch { .. }
@@ -352,63 +369,14 @@ fn record_use(c: &Cons, m: &Model, keys: &[Atom]) -> Use {
         | Cons::RegExpPattern { .. }
         | Cons::ViewedBuffer { .. } => Reject(R5Escape(c.kind_name().into())),
         // Prototype and construction.
-        Cons::ProtoKey { .. }
-        | Cons::Chain { .. }
-        | Cons::EnumChain { .. }
-        | Cons::ForInAcc { .. }
-        | Cons::DescriptorKey { .. }
-        | Cons::ForInMeet { .. }
-        | Cons::ProtoFrom { .. }
-        | Cons::ProtoGiven { .. }
-        | Cons::ProtoObjects { .. }
-        | Cons::ProtoOf { .. }
-        | Cons::ProtoMethods { .. }
-        | Cons::ProtoValues { .. }
-        | Cons::ProtoClosure { .. }
-        | Cons::CreateProto { .. }
-        | Cons::ParentGiven { .. }
-        | Cons::ChainUnion { .. }
-        | Cons::Super { .. }
-        | Cons::SuperFrom { .. }
-        | Cons::ReflectRecv { .. }
-        | Cons::SuperCtor { .. }
-        | Cons::SuperCtorParent { .. }
-        | Cons::NativeParent { .. }
-        | Cons::PlainKey { .. }
-        | Cons::StoreTopProto { .. }
-        | Cons::ChainSet { .. }
-        | Cons::ChainRecv { .. }
-        | Cons::FwdLoad { .. }
-        | Cons::FwdStore { .. }
-        | Cons::DefineOwn { .. }
-        | Cons::HolderStep { .. }
-        | Cons::VisitHolders { .. }
-        | Cons::VisitStop { .. }
-        | Cons::HasInstance { .. }
-        | Cons::New { .. }
-        | Cons::NewNamed { .. }
-        | Cons::NewProgram { .. }
-        | Cons::NewTargetHard { .. }
-        | Cons::ReflectNew { .. }
-        | Cons::ReflectNewTarget { .. }
-        | Cons::ThisFrom { .. }
-        | Cons::ThisTo { .. }
-        | Cons::ThisInst { .. }
-        | Cons::OverrideThis { .. }
-        | Cons::BuiltinCallee
-        | Cons::ProxyCallee { .. } => Reject(R5Proto(c.kind_name().into())),
+        Cons::ProtoKey { .. } | Cons::Chain { .. } | Cons::EnumChain { .. } | Cons::ForInAcc { .. } | Cons::DescriptorKey { .. } | Cons::ForInMeet { .. } | Cons::ProtoFrom { .. } | Cons::ProtoGiven { .. } | Cons::ProtoObjects { .. } | Cons::ProtoOf { .. } | Cons::ProtoMethods { .. } | Cons::ProtoValues { .. } | Cons::ProtoClosure { .. } | Cons::CreateProto { .. } | Cons::ParentGiven { .. } | Cons::ChainUnion { .. } | Cons::Super { .. } | Cons::SuperFrom { .. } | Cons::ReflectRecv { .. } | Cons::SuperCtor { .. } | Cons::SuperCtorParent { .. } | Cons::NativeParent { .. } | Cons::PlainKey { .. } | Cons::StoreTopProto { .. } | Cons::ChainSet { .. } | Cons::ChainRecv { .. } | Cons::FwdLoad { .. } | Cons::FwdStore { .. } | Cons::DefineOwn { .. } | Cons::HolderStep { .. } | Cons::VisitHolders { .. } | Cons::VisitStop { .. } | Cons::HasInstance { .. } | Cons::New { .. } | Cons::NewViewSpecies { .. } | Cons::NewNamed { .. } | Cons::NewProgram { .. } | Cons::NewTargetHard { .. } | Cons::ReflectNew { .. } | Cons::ReflectNewTarget { .. } | Cons::ThisFrom { .. } | Cons::ThisTo { .. } | Cons::ThisInst { .. } | Cons::BuiltinCallee | Cons::ProxyCallee { .. } => Reject(R5Proto(c.kind_name().into())),
         Cons::NativeThis { .. } => Reject(R5Native {
             site: "native".into(),
             slot: "this".into(),
             why: "a record as a native's receiver".into(),
         }),
         // Contracts and units.
-        Cons::HandOver { .. }
-        | Cons::CallerValue { .. }
-        | Cons::OwnOnly { .. }
-        | Cons::ContractThis { .. }
-        | Cons::StoreOut { .. }
-        | Cons::CjsPublish { .. } => Reject(R5Contract(c.kind_name().into())),
+        Cons::CjsPublish { .. } => Reject(R5Contract(c.kind_name().into())),
         // Iteration, spread, enumeration.
         Cons::Spread { .. }
         | Cons::JsonCopy { .. }
@@ -453,6 +421,7 @@ fn array_use(c: &Cons, m: &Model) -> Use {
     match c {
         Cons::Falsy { .. }
         | Cons::Objects { .. }
+        | Cons::KeySplit { .. }
         | Cons::TypeofObject { .. }
         | Cons::Brand { .. }
         | Cons::NotNullish { .. }
@@ -460,8 +429,10 @@ fn array_use(c: &Cons, m: &Model) -> Use {
         | Cons::CallableValues { .. }
         | Cons::StackOverride { .. }
         | Cons::NotObjectProto { .. }
+        | Cons::PlainProto { .. }
         | Cons::NotInstance { .. }
         | Cons::MemberOf { .. }
+        | Cons::Meet { .. }
         | Cons::NotRegExp { .. }
         | Cons::NotNull { .. }
         | Cons::RecordEntry { .. }
@@ -471,6 +442,7 @@ fn array_use(c: &Cons, m: &Model) -> Use {
         | Cons::EventsPart { .. }
         | Cons::SpreadForeign { .. }
         | Cons::TypeIs { .. }
+        | Cons::StrEqual { .. }
         | Cons::NotUndefined { .. }
         | Cons::Guard { .. }
         | Cons::Range { .. }
@@ -478,7 +450,6 @@ fn array_use(c: &Cons, m: &Model) -> Use {
         | Cons::TopIfTop { .. }
         | Cons::Raise { .. }
         | Cons::HandRaise { .. } => Use::Allowed,
-        Cons::ArgInto { call, .. } | Cons::RetInto { call, .. } => Use::TypedCall(*call),
         Cons::MCall { key, .. }
         | Cons::Load { key, .. }
         | Cons::ExportsLoad { key, .. }
@@ -504,7 +475,9 @@ fn array_use(c: &Cons, m: &Model) -> Use {
         // `pop`'s move of the length; a permutation's is rejected at its
         // receiver (`Model::arr_permuted`).
         Cons::LenIndex { .. } => op("pop".into()),
-        Cons::LenPermuted { .. } | Cons::CopyLen { .. } => Use::Reject(R6Store("[index]".into())),
+        Cons::LenPermuted { .. } | Cons::CopyLen { .. } | Cons::RestLen { .. } => {
+            Use::Reject(R6Store("[index]".into()))
+        }
         Cons::TopSink { .. }
         | Cons::TopIfAny { .. }
         | Cons::RequireSpec { .. }
@@ -524,6 +497,7 @@ fn node_at(m: &Model, n: NodeId) -> String {
 /// that is no object literal (it gets no ledger line).
 fn static_rules(
     g: &Gen,
+    w: &OwnerWrites<'_>,
     tf: &TemplateFacts,
     ignore_r2: bool,
 ) -> Option<Result<RecordLayout, Rejected>> {
@@ -541,9 +515,6 @@ fn static_rules(
         _ => return None,
     }
     let r = |why| Some(Err(Rejected::new(why, "")));
-    if m.foreign.contains_key(&tf.id) {
-        return r(R0Foreign);
-    }
     if tf.birth_keys.iter().any(|k| k == "__proto__") || tpl.null_proto {
         return r(R0Kind("__proto__".into()));
     }
@@ -596,7 +567,7 @@ fn static_rules(
         let rep = toks
             .iter()
             .filter_map(|&t| m.fields.get(&(t, atom)).copied())
-            .map(|n| crate::bindings::rep_of_node(g, n))
+            .map(|n| crate::bindings::rep_of_node(g, w, n))
             .reduce(crate::bindings::Rep::join);
         let rep = match rep {
             Some(crate::bindings::Rep::F64) => FieldRep::F64,
@@ -644,8 +615,9 @@ pub(crate) fn derive(
     // S0 negative control `vrwrite` (§10.3): R2 ignored.
     let ignore_r2 = sabotage == Some("vrwrite");
     let mut verdict: FxHashMap<TmplId, Result<RecordLayout, Rejected>> = FxHashMap::default();
+    let writes = OwnerWrites::new(&g.m);
     for tf in templates.iter() {
-        if let Some(v) = static_rules(g, tf, ignore_r2) {
+        if let Some(v) = static_rules(g, &writes, tf, ignore_r2) {
             verdict.insert(tf.id, v);
         }
     }
@@ -690,8 +662,8 @@ pub(crate) fn derive(
         );
         let mut changed = false;
         for (a, why) in arr_rejects {
-            if !arr_rejected.contains_key(&a) {
-                arr_rejected.insert(a, why.clone());
+            if let std::collections::hash_map::Entry::Vacant(e) = arr_rejected.entry(a) {
+                e.insert(why.clone());
                 changed = true;
                 // R6 is a rule of the record template: its array's violation
                 // rejects it.
@@ -704,11 +676,11 @@ pub(crate) fn derive(
         // of the other rejects its copy region leads to, so it comes first.
         rejects.sort_by_key(|(_, r)| !matches!(r.why, RecordReject::R5RetainingHelper { .. }));
         for (tm, why) in rejects {
-            if let Some(v) = verdict.get_mut(&tm) {
-                if v.is_ok() {
-                    *v = Err(why);
-                    changed = true;
-                }
+            if let Some(v) = verdict.get_mut(&tm)
+                && v.is_ok()
+            {
+                *v = Err(why);
+                changed = true;
             }
         }
         // The converse: a rejected record rejects its arrays.
@@ -837,6 +809,20 @@ impl<'a, 'g> Scan<'a, 'g> {
                 arg_of.entry(a).or_default().push((c as CallId, u32::MAX));
             }
             ret_of.entry(cs.ret).or_default().push(c as CallId);
+            // R-FORIN-SELF: the call's whole result is its result too.
+            for &(_, live, _) in cs.own_to.iter().flatten() {
+                for k in m.nodes[live as usize].cons.iter() {
+                    if let Cons::Guard { dst, .. } = k
+                        && m.forin_self_full
+                            .contains(&g.copies.orig(*dst).unwrap_or(*dst))
+                    {
+                        let of = ret_of.entry(*dst).or_default();
+                        if !of.contains(&(c as CallId)) {
+                            of.push(c as CallId);
+                        }
+                    }
+                }
+            }
             regions.insert(cs.region);
         }
         for (n, node) in m.nodes.iter().enumerate() {
@@ -931,13 +917,13 @@ impl<'a, 'g> Scan<'a, 'g> {
             .map(|(i, _)| i as TmplId)
             .collect();
         let mut holders: FxHashMap<TmplId, Vec<NodeId>> = FxHashMap::default();
-        for (n, node) in m.nodes.iter().enumerate() {
+        for (n, node) in m.value_holders() {
             if node.pts.is_empty() {
                 continue;
             }
             for t in node.pts.to_sorted() {
-                if let TokKind::Obj(tm, _) = m.toks[t as usize] {
-                    if matches!(
+                if let TokKind::Obj(tm, _) = m.toks[t as usize]
+                    && matches!(
                         m.tmpls[tm as usize].kind,
                         TmplKind::Lit { .. }
                             | TmplKind::Arr { .. }
@@ -945,11 +931,11 @@ impl<'a, 'g> Scan<'a, 'g> {
                                 literal_shape: true,
                                 ..
                             }
-                    ) {
-                        let v = holders.entry(tm).or_default();
-                        if v.last() != Some(&(n as NodeId)) {
-                            v.push(n as NodeId);
-                        }
+                    )
+                {
+                    let v = holders.entry(tm).or_default();
+                    if v.last() != Some(&(n as NodeId)) {
+                        v.push(n as NodeId);
                     }
                 }
             }
@@ -985,8 +971,9 @@ impl<'a, 'g> Scan<'a, 'g> {
                         mcall_recv.entry(*call).or_insert(n as NodeId);
                     }
                     Cons::New { call }
+                    | Cons::NewViewSpecies { call, .. }
                     | Cons::NewNamed { call, .. }
-                    | Cons::NewProgram { call }
+                    | Cons::NewProgram { call, .. }
                     | Cons::ReflectNew { call, .. } => {
                         new_calls.insert(*call);
                         let shapes = !node.pts.is_empty()
@@ -1110,23 +1097,6 @@ impl<'a, 'g> Scan<'a, 'g> {
             .flatten()
             .find(|c0| self.rec_of.contains_key(c0))
             .copied()
-    }
-
-    /// `source_call` for a binding constraint (`ArgInto`, `RetInto`) of `n`.
-    fn source_any(&self, c: CallId, n: NodeId) -> CallId {
-        if self.rec_of.contains_key(&c) {
-            return c;
-        }
-        let by_node = self.g.copies.orig(n).and_then(|o| {
-            self.arg_of
-                .get(&o)
-                .into_iter()
-                .flatten()
-                .map(|(c0, _)| *c0)
-                .chain(self.ret_of.get(&o).into_iter().flatten().copied())
-                .find(|c0| self.rec_of.contains_key(c0))
-        });
-        by_node.or_else(|| self.source_by_ret(c)).unwrap_or(c)
     }
 
     fn site(&self, c: CallId) -> String {
@@ -1253,14 +1223,14 @@ impl<'a, 'g> Scan<'a, 'g> {
             for e in m.tmpl_toks(tm).into_iter().flat_map(|t| self.elems(t)) {
                 let node = &m.nodes[e as usize];
                 for x in node.pts.to_sorted() {
-                    if let TokKind::Obj(r, _) = m.toks[x as usize] {
-                        if admitted.contains(&r) {
-                            if of.is_some_and(|o| o != r) {
-                                bad = Some("two record templates".into());
-                            }
-                            of = Some(r);
-                            continue;
+                    if let TokKind::Obj(r, _) = m.toks[x as usize]
+                        && admitted.contains(&r)
+                    {
+                        if of.is_some_and(|o| o != r) {
+                            bad = Some("two record templates".into());
                         }
+                        of = Some(r);
+                        continue;
                     }
                     bad.get_or_insert_with(|| "an element that is no record".into());
                 }
@@ -1290,10 +1260,10 @@ impl<'a, 'g> Scan<'a, 'g> {
                 let toks = node.pts.to_sorted();
                 let mut of: Option<TmplId> = None;
                 for &t in &toks {
-                    if let TokKind::Obj(a, _) = m.toks[t as usize] {
-                        if let Some(&r) = linked.get(&a) {
-                            of = Some(r);
-                        }
+                    if let TokKind::Obj(a, _) = m.toks[t as usize]
+                        && let Some(&r) = linked.get(&a)
+                    {
+                        of = Some(r);
                     }
                 }
                 let Some(r) = of else { continue };
@@ -1399,6 +1369,7 @@ impl<'a, 'g> Scan<'a, 'g> {
                                 k,
                                 Cons::Falsy { .. }
                                     | Cons::Objects { .. }
+                                    | Cons::KeySplit { .. }
                                     | Cons::TypeofObject { .. }
                                     | Cons::Brand { .. }
                                     | Cons::NotNullish { .. }
@@ -1406,8 +1377,10 @@ impl<'a, 'g> Scan<'a, 'g> {
                                     | Cons::CallableValues { .. }
                                     | Cons::StackOverride { .. }
                                     | Cons::NotObjectProto { .. }
+                                    | Cons::PlainProto { .. }
                                     | Cons::NotInstance { .. }
                                     | Cons::MemberOf { .. }
+                                    | Cons::Meet { .. }
                                     | Cons::NotRegExp { .. }
                                     | Cons::NotNull { .. }
                                     | Cons::RecordEntry { .. }
@@ -1417,6 +1390,7 @@ impl<'a, 'g> Scan<'a, 'g> {
                                     | Cons::EventsPart { .. }
                                     | Cons::SpreadForeign { .. }
                                     | Cons::TypeIs { .. }
+                                    | Cons::StrEqual { .. }
                                     | Cons::NotUndefined { .. }
                                     | Cons::Guard { .. }
                                     | Cons::Defined { .. }
@@ -1607,37 +1581,19 @@ impl<'a, 'g> Scan<'a, 'g> {
                         let birth = self.ctor_this.get(&n).copied();
                         for &tm in &recs {
                             for c in node.cons.iter() {
-                                if birth == Some(tm) {
-                                    if let Cons::Store {
+                                if birth == Some(tm)
+                                    && let Cons::Store {
                                         key: Key::Named(a), ..
                                     } = c
-                                    {
-                                        if keys[&tm].contains(a) {
-                                            continue;
-                                        }
-                                    }
+                                    && keys[&tm].contains(a)
+                                {
+                                    continue;
                                 }
                                 match record_use(c, m, &keys[&tm]) {
                                     Use::Allowed => {}
                                     Use::Reject(R4Identity(r))
                                         if self.ignored_route == Some(r.as_str()) => {}
                                     Use::Reject(R2Write(_)) if self.ignore_r2 => {}
-                                    Use::TypedCall(call)
-                                        if self.own_array_call(call, &recs, linked) => {}
-                                    Use::TypedCall(call) => {
-                                        let src = self.source_any(call, n);
-                                        match self.typed_target(src) {
-                                            Err(_) if self.ignore_untyped => {}
-                                            Err(e) => why = Some(e),
-                                            Ok(f) => {
-                                                let arg = match c {
-                                                    Cons::ArgInto { i, .. } => Some(*i),
-                                                    _ => None,
-                                                };
-                                                why = self.record_slot(src, f, arg, &region, &recs);
-                                            }
-                                        }
-                                    }
                                     Use::Reject(e) => why = Some(e),
                                     Use::Op => {}
                                 }
@@ -1693,31 +1649,31 @@ impl<'a, 'g> Scan<'a, 'g> {
                         why = Some(R6ArrayHolder(format!("nested {at}")));
                     }
                 }
-                if why.is_none() {
-                    if let Some(&(c, i)) = self.arg_of.get(&n).and_then(|v| v.first()) {
-                        let c = &if i == u32::MAX {
-                            c
-                        } else {
-                            self.source_call(c, n, Some(i))
-                        };
-                        let i = &i;
-                        why = match self.typed_target(*c) {
-                            Ok(_) if *i != u32::MAX => None,
-                            Ok(_) => Some(R6Op("spread".into())),
-                            Err(_) if self.native_call(*c) => {
-                                Some(R6ArrayHolder(format!("native argument {}", self.site(*c))))
-                            }
-                            Err(e) => Some(e),
-                        };
-                    }
-                }
-                if why.is_none() {
-                    if let Some(&c) = self.ret_of.get(&n).and_then(|v| v.first()) {
-                        let c = self.source_call(c, n, None);
-                        if self.new_calls.contains(&c) {
-                        } else if let Err(e) = self.typed_target(c) {
-                            why = Some(e);
+                if why.is_none()
+                    && let Some(&(c, i)) = self.arg_of.get(&n).and_then(|v| v.first())
+                {
+                    let c = &if i == u32::MAX {
+                        c
+                    } else {
+                        self.source_call(c, n, Some(i))
+                    };
+                    let i = &i;
+                    why = match self.typed_target(*c) {
+                        Ok(_) if *i != u32::MAX => None,
+                        Ok(_) => Some(R6Op("spread".into())),
+                        Err(_) if self.native_call(*c) => {
+                            Some(R6ArrayHolder(format!("native argument {}", self.site(*c))))
                         }
+                        Err(e) => Some(e),
+                    };
+                }
+                if why.is_none()
+                    && let Some(&c) = self.ret_of.get(&n).and_then(|v| v.first())
+                {
+                    let c = self.source_call(c, n, None);
+                    if self.new_calls.contains(&c) {
+                    } else if let Err(e) = self.typed_target(c) {
+                        why = Some(e);
                     }
                 }
                 // VR-4b: codegen births a record array for its holder, types
@@ -1726,13 +1682,13 @@ impl<'a, 'g> Scan<'a, 'g> {
                 if why.is_none() && m.arr_permuted.contains(&orig) {
                     why = Some(R6Op("permute".into()));
                 }
-                if why.is_none() {
-                    if let Some(a) = ars.iter().find(|a| !m.arr_birth_holder.contains_key(a)) {
-                        why = Some(R6ArrayHolder(format!(
-                            "birth {}",
-                            m.tmpls[*a as usize].display
-                        )));
-                    }
+                if why.is_none()
+                    && let Some(a) = ars.iter().find(|a| !m.arr_birth_holder.contains_key(a))
+                {
+                    why = Some(R6ArrayHolder(format!(
+                        "birth {}",
+                        m.tmpls[*a as usize].display
+                    )));
                 }
                 if why.is_none() {
                     let f = m.node_fn[n as usize];
@@ -1766,11 +1722,6 @@ impl<'a, 'g> Scan<'a, 'g> {
                     for c in node.cons.iter() {
                         match array_use(c, m) {
                             Use::Allowed => {}
-                            Use::TypedCall(call) => {
-                                if let Err(e) = self.typed_target(self.source_any(call, n)) {
-                                    why = Some(e);
-                                }
-                            }
                             // An operation on a for-of's own bindings is
                             // the boxed program's iteration protocol (the
                             // program names none of them): the arm the
@@ -1962,10 +1913,8 @@ impl<'a, 'g> Scan<'a, 'g> {
                 return reject("retain");
             }
             let c = self.source_call(c, n, Some(i));
-            if self.typed_target(c).is_err() {
-                if !(self.native_call(c) && self.coerced(n)) {
-                    return reject("retain");
-                }
+            if self.typed_target(c).is_err() && !(self.native_call(c) && self.coerced(n)) {
+                return reject("retain");
             }
         }
         if self.ret_of.contains_key(&n) {
@@ -1981,6 +1930,7 @@ impl<'a, 'g> Scan<'a, 'g> {
                 | Cons::IterSelf { .. }
                 | Cons::Falsy { .. }
                 | Cons::Objects { .. }
+                | Cons::KeySplit { .. }
                 | Cons::TypeofObject { .. }
                 | Cons::Brand { .. }
                 | Cons::NotNullish { .. }
@@ -1988,8 +1938,10 @@ impl<'a, 'g> Scan<'a, 'g> {
                 | Cons::CallableValues { .. }
                 | Cons::StackOverride { .. }
                 | Cons::NotObjectProto { .. }
+                | Cons::PlainProto { .. }
                 | Cons::NotInstance { .. }
                 | Cons::MemberOf { .. }
+                | Cons::Meet { .. }
                 | Cons::NotRegExp { .. }
                 | Cons::NotNull { .. }
                 | Cons::RecordEntry { .. }
@@ -1999,6 +1951,7 @@ impl<'a, 'g> Scan<'a, 'g> {
                 | Cons::EventsPart { .. }
                 | Cons::SpreadForeign { .. }
                 | Cons::TypeIs { .. }
+                | Cons::StrEqual { .. }
                 | Cons::NotUndefined { .. }
                 | Cons::Guard { .. }
                 | Cons::Range { .. }
@@ -2006,14 +1959,15 @@ impl<'a, 'g> Scan<'a, 'g> {
                 | Cons::TopIfTop { .. }
                 | Cons::Raise { .. }
                 | Cons::HandRaise { .. }
-                | Cons::ArgInto { .. }
                 | Cons::Arith { .. }
                 | Cons::Plus { .. }
-                | Cons::ConsoleFormat { .. } => continue,
+                | Cons::ConsoleFormat { .. }
+                | Cons::JsonOwn { .. } => continue,
                 Cons::Implicit { proto, .. } if sanctioned(*proto) => continue,
                 Cons::Store { .. }
                 | Cons::DeleteKey { .. }
                 | Cons::DefineKey { .. }
+                | Cons::NoGetter { .. }
                 | Cons::DefineAll { .. }
                 | Cons::DefineDesc { .. }
                 | Cons::AddsKeys
@@ -2023,8 +1977,7 @@ impl<'a, 'g> Scan<'a, 'g> {
                 | Cons::IndexHole
                 | Cons::IndexHoleIn { .. }
                 | Cons::IndexKept => "mutate",
-                Cons::RetInto { .. }
-                | Cons::TopSink { .. }
+                Cons::TopSink { .. }
                 | Cons::TopIfAny { .. }
                 | Cons::RuntimeStore { .. }
                 | Cons::Hard { .. }
@@ -2198,6 +2151,8 @@ fn record_array_of(m: &Model, nodes: &[NodeId]) -> Option<TmplId> {
     of
 }
 
+type PutBinding = Box<dyn FnOnce(&mut crate::bindings::ModuleBindings)>;
+
 /// Fill `ModuleBindings::record_array_*` (VR-4b): the bindings, named reads
 /// and births codegen lowers as a record array.
 pub(crate) fn export(g: &Gen<'_>, bindings: &mut [crate::bindings::ModuleBindings]) {
@@ -2235,21 +2190,20 @@ pub(crate) fn export(g: &Gen<'_>, bindings: &mut [crate::bindings::ModuleBinding
         let Some(h) = m.arr_birth_holder.get(a) else {
             continue;
         };
-        let (mi, put): (u32, Box<dyn FnOnce(&mut crate::bindings::ModuleBindings)>) =
-            match h.clone() {
-                ArrBirth::Local(mi, id) => (
-                    mi,
-                    Box::new(move |mb| mb.record_array_birth_locals.push((id, r))),
-                ),
-                ArrBirth::Store(mi, at) => (
-                    mi,
-                    Box::new(move |mb| mb.record_array_birth_stores.push((at, r))),
-                ),
-                ArrBirth::Field(mi, c, k) => (
-                    mi,
-                    Box::new(move |mb| mb.record_array_birth_fields.push((c, k, r))),
-                ),
-            };
+        let (mi, put): (u32, PutBinding) = match h.clone() {
+            ArrBirth::Local(mi, id) => (
+                mi,
+                Box::new(move |mb| mb.record_array_birth_locals.push((id, r))),
+            ),
+            ArrBirth::Store(mi, at) => (
+                mi,
+                Box::new(move |mb| mb.record_array_birth_stores.push((at, r))),
+            ),
+            ArrBirth::Field(mi, c, k) => (
+                mi,
+                Box::new(move |mb| mb.record_array_birth_fields.push((c, k, r))),
+            ),
+        };
         if let Some(mb) = bindings.get_mut(mi as usize) {
             put(mb);
         }

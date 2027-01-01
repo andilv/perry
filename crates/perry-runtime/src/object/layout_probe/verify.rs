@@ -42,6 +42,22 @@ pub(crate) fn answer(obj: usize, key_bits: u64, v: f64) -> f64 {
     v
 }
 
+/// `probe`'s answer, taken back when [`answer`] held it: a global binding's
+/// read has no slow entry that checks it. What an earlier read left held is
+/// dropped first, so only this read's own answer is taken back.
+#[inline(always)]
+pub(crate) fn unheld(obj: usize, key_bits: u64, probe: impl FnOnce() -> f64) -> f64 {
+    let on = ON.load(Relaxed);
+    if on {
+        HELD.set((0, 0, 0));
+    }
+    let v = probe();
+    if on && v.to_bits() == TAG_HOLE && HELD.get().0 == obj && HELD.get().1 == key_bits {
+        return f64::from_bits(HELD.replace((0, 0, 0)).2);
+    }
+    v
+}
+
 /// The slow entry for `key_bits` on the object at `obj`: check a held
 /// answer for exactly this read.
 #[cold]
@@ -71,7 +87,7 @@ pub(crate) unsafe fn check(obj: usize, key_bits: u64) {
 }
 
 /// The slow entry's accessor for `key_bits` on the object at `obj`
-/// (found by the layout walk, [`probe_accessor_word`]): the getter
+/// (found by the lookup, [`lookup::find`]): the getter
 /// `[[Get]]` would call, by the complete descriptor walk
 /// (`__lookupGetter__`), must be that accessor's.
 #[cold]
@@ -113,12 +129,12 @@ pub(crate) unsafe fn accessor(
     let bad = BAD.fetch_add(1, Relaxed) + 1;
     if bad <= 40 {
         eprintln!(
-                "PROBE_VERIFY_BAD #{bad} (of {n}) key={} accessor get={:#x} raw={:#x} lookup={reference:#x} chain={}",
-                key_text(key_bits),
-                acc.get,
-                acc.raw_get,
-                chain(obj as *const ObjectHeader, key_bits)
-            );
+            "PROBE_VERIFY_BAD #{bad} (of {n}) key={} accessor get={:#x} raw={:#x} lookup={reference:#x} chain={}",
+            key_text(key_bits),
+            acc.get,
+            acc.raw_get,
+            chain(obj as *const ObjectHeader, key_bits)
+        );
     }
 }
 
@@ -157,10 +173,10 @@ pub(crate) unsafe fn slot(obj_bits: u64, key_bits: u64, slot: u32) {
     let bad = BAD.fetch_add(1, Relaxed) + 1;
     if bad <= 40 {
         eprintln!(
-                "PROBE_VERIFY_BAD #{bad} (of {n}) family slot key={} compiled={slot} record={} word={word:#x}",
-                key_text(key_bits),
-                found.map_or("absent".into(), |s| s.to_string())
-            );
+            "PROBE_VERIFY_BAD #{bad} (of {n}) family slot key={} compiled={slot} record={} word={word:#x}",
+            key_text(key_bits),
+            found.map_or("absent".into(), |s| s.to_string())
+        );
     }
 }
 
@@ -199,11 +215,7 @@ unsafe fn chain(obj: *const ObjectHeader, key_bits: u64) -> String {
         // A1_UNPROVEN: record-first: probe receiver before its record (kind-A/B question for S0f).
         let meta = crate::meta_read!(crate::meta_obj_runtime_born!(cur as *mut _));
         let mproto = if meta.is_null() { 0 } else { (*meta).prototype };
-        let mflags = if meta.is_null() {
-            0
-        } else {
-            (*meta).flags as u64
-        };
+        let mflags = if meta.is_null() { 0 } else { (*meta).flags };
         out.push_str(&format!(
                 "[obj={:#x} gctype={:?} class={} word={word:#x} objproto={} meta.proto={mproto:#x} meta.flags={mflags:#x} ",
                 cur as usize,

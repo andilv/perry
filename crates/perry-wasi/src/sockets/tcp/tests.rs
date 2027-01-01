@@ -3,7 +3,7 @@ use crate::WasiCtx;
 use futures_lite::future::block_on;
 use std::{
     io::{Read, Write},
-    sync::{mpsc, Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
 
@@ -239,10 +239,15 @@ fn tcp_accept_inherits_options_and_outlives_listener() {
             assert_eq!(child.keep_alive_count().unwrap(), 3);
             assert!(!child.keep_alive_enabled().unwrap());
             assert_eq!(child.hop_limit().unwrap(), 39);
-            assert_eq!(
-                child.receive_buffer_size().unwrap(),
-                listener.receive_buffer_size().unwrap()
-            );
+            // Darwin grows the receive buffer of a connection on its own, at any
+            // moment after the handshake, so it is a lower bound there.
+            let received = child.receive_buffer_size().unwrap();
+            let inherited = listener.receive_buffer_size().unwrap();
+            if cfg!(target_vendor = "apple") {
+                assert!(received >= inherited, "{received} < {inherited}");
+            } else {
+                assert_eq!(received, inherited);
+            }
             assert_eq!(
                 child.send_buffer_size().unwrap(),
                 listener.send_buffer_size().unwrap()
@@ -354,12 +359,14 @@ fn tcp_pending_accept_cancels_without_retaining_listener_or_capacity() {
         for _ in 0..32 {
             let mut pending = Box::pin(listener.accept());
             use std::future::Future;
-            assert!(pending
-                .as_mut()
-                .poll(&mut std::task::Context::from_waker(
-                    futures_util::task::noop_waker_ref()
-                ))
-                .is_pending());
+            assert!(
+                pending
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(
+                        futures_util::task::noop_waker_ref()
+                    ))
+                    .is_pending()
+            );
             drop(pending);
             // A driver barrier acknowledges queued cancellation before the next
             // attempt; this tests reclamation rather than relying on timing.
@@ -510,12 +517,14 @@ fn tcp_pending_accept_owns_listener_and_uses_current_options() {
         let address = listener.local_address().unwrap();
         let mut accepting = Box::pin(listener.accept());
         use std::future::Future;
-        assert!(accepting
-            .as_mut()
-            .poll(&mut std::task::Context::from_waker(
-                futures_util::task::noop_waker_ref()
-            ))
-            .is_pending());
+        assert!(
+            accepting
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(
+                    futures_util::task::noop_waker_ref()
+                ))
+                .is_pending()
+        );
         block_on(ctx.sockets.submitter.submit(|_| async {}).unwrap()).unwrap();
         listener.set_keep_alive_idle_time(9_000_000_000).unwrap();
         listener.set_hop_limit(44).unwrap();

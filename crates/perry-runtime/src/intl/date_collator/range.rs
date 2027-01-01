@@ -26,12 +26,11 @@ pub(crate) fn date_time_range_clip(method: &str, start: f64, end: f64) -> (f64, 
     if let (Some(cs), Some(ce)) = (
         crate::temporal::temporal_calendar_id(start),
         crate::temporal::temporal_calendar_id(end),
-    ) {
-        if cs != ce {
-            throw_range_error(&format!(
-                "Intl.DateTimeFormat.prototype.{method}: both values must use the same calendar"
-            ));
-        }
+    ) && cs != ce
+    {
+        throw_range_error(&format!(
+            "Intl.DateTimeFormat.prototype.{method}: both values must use the same calendar"
+        ));
     }
     (date_arg_to_clipped_ms(start), date_arg_to_clipped_ms(end))
 }
@@ -59,7 +58,7 @@ mod interval;
 /// both endpoints joined by ICU's separator, else the single date when they
 /// format alike.
 fn range_parts(
-    obj: *const ObjectHeader,
+    obj: &DtfSlots,
     xy: (f64, f64),
     temporal_kind: Option<crate::temporal::TemporalKind>,
     px: Vec<Part>,
@@ -81,7 +80,7 @@ fn range_parts(
 }
 
 fn range_endpoint_parts(
-    obj: *const ObjectHeader,
+    obj: &DtfSlots,
     x: f64,
     y: f64,
     temporal_kind: Option<crate::temporal::TemporalKind>,
@@ -92,8 +91,8 @@ fn range_endpoint_parts(
     )
 }
 
-pub(crate) fn date_time_format_range_value(
-    obj: *const ObjectHeader,
+pub(super) fn date_time_format_range_value(
+    obj: &DtfSlots,
     method: &str,
     start: f64,
     end: f64,
@@ -121,8 +120,8 @@ pub(crate) fn range_parts_to_js_array(parts: &[RangePart]) -> f64 {
     js_nanbox_pointer(arr as i64)
 }
 
-pub(crate) fn date_time_format_range_parts_value(
-    obj: *const ObjectHeader,
+pub(super) fn date_time_format_range_parts_value(
+    obj: &DtfSlots,
     method: &str,
     start: f64,
     end: f64,
@@ -140,7 +139,7 @@ pub(crate) extern "C" fn date_time_format_range_thunk(
     start: f64,
     end: f64,
 ) -> f64 {
-    let obj = this_intl_object(this, "formatRange", KIND_DATE_TIME);
+    let obj = &*dtf_slots(this_intl_object(this, "formatRange", KIND_DATE_TIME));
     if let Some(kind) = crate::temporal::temporal_kind(start) {
         validate_temporal_dtf_overlap(kind, obj);
     }
@@ -153,7 +152,7 @@ pub(crate) extern "C" fn date_time_format_range_to_parts_thunk(
     start: f64,
     end: f64,
 ) -> f64 {
-    let obj = this_intl_object(this, "formatRangeToParts", KIND_DATE_TIME);
+    let obj = &*dtf_slots(this_intl_object(this, "formatRangeToParts", KIND_DATE_TIME));
     if let Some(kind) = crate::temporal::temporal_kind(start) {
         validate_temporal_dtf_overlap(kind, obj);
     }

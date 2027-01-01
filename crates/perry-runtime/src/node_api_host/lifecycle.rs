@@ -81,7 +81,7 @@ fn string_value(env: NapiEnv, value: NapiValue) -> Result<String, NapiStatus> {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_async_init(
+pub(crate) unsafe extern "C" fn napi_async_init(
     env: NapiEnv,
     async_resource: NapiValue,
     async_resource_name: NapiValue,
@@ -122,7 +122,10 @@ pub unsafe extern "C" fn napi_async_init(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_async_destroy(env: NapiEnv, context: NapiAsyncContext) -> NapiStatus {
+pub(crate) unsafe extern "C" fn napi_async_destroy(
+    env: NapiEnv,
+    context: NapiAsyncContext,
+) -> NapiStatus {
     let ids = with_env_mut(env, |env| env.take_async_context(context)).flatten();
     let Some(ids) = ids else {
         return set_status(env, NapiStatus::InvalidArg, "async context is not live");
@@ -136,8 +139,66 @@ pub unsafe extern "C" fn napi_async_destroy(env: NapiEnv, context: NapiAsyncCont
     }
 }
 
+/// The receiver of a callback as an object. `undefined` and `null` are none:
+/// the call ends there, with a `TypeError` pending.
+unsafe fn callback_receiver(env: NapiEnv, recv: NapiValue) -> Result<NapiValue, NapiStatus> {
+    let bits = value_bits(env, recv)
+        .map_err(|status| set_status(env, status, "receiver is not a live handle"))?;
+    if matches!(bits, crate::value::TAG_UNDEFINED | crate::value::TAG_NULL) {
+        napi_throw_type_error(
+            env,
+            std::ptr::null(),
+            c"Cannot convert undefined or null to object".as_ptr(),
+        );
+        return Err(set_status(
+            env,
+            NapiStatus::ObjectExpected,
+            "receiver must be an object",
+        ));
+    }
+    let mut object = std::ptr::null_mut();
+    match napi_coerce_to_object(env, recv, &mut object) {
+        NapiStatus::Ok => Ok(object),
+        status => Err(status),
+    }
+}
+
+/// `napi_make_callback` without a context: async id 0 with the receiver as
+/// its resource, an empty `AsyncLocalStorage` and no before or after hook.
+unsafe fn make_contextless_callback(
+    env: NapiEnv,
+    recv: NapiValue,
+    function: NapiValue,
+    argc: usize,
+    argv: *const NapiValue,
+    result: *mut NapiValue,
+) -> NapiStatus {
+    let resource = match value_bits(env, recv) {
+        Ok(bits) => bits,
+        Err(status) => return set_status(env, status, "receiver is not a live handle"),
+    };
+    let ids = crate::async_hook_slots::AsyncResourceIds {
+        async_id: 0,
+        trigger_async_id: 0,
+    };
+    if let Err(error) = crate::async_hook_slots::try_enter_resource_scope(ids) {
+        return store_pending_exception(env, error.value().to_bits());
+    }
+    crate::async_hook_slots::enter_id_zero(f64::from_bits(resource));
+    let call_status = napi_call_function(env, recv, function, argc, argv, result);
+    crate::async_hook_slots::unwind_execution_scope();
+    let leave = crate::async_hook_slots::try_leave_resource_scope(0);
+    if call_status != NapiStatus::Ok {
+        return call_status;
+    }
+    if let Err(error) = leave {
+        return store_pending_exception(env, error.value().to_bits());
+    }
+    ok(env)
+}
+
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_make_callback(
+pub(crate) unsafe extern "C" fn napi_make_callback(
     env: NapiEnv,
     context: NapiAsyncContext,
     recv: NapiValue,
@@ -146,6 +207,13 @@ pub unsafe extern "C" fn napi_make_callback(
     argv: *const NapiValue,
     result: *mut NapiValue,
 ) -> NapiStatus {
+    let recv = match callback_receiver(env, recv) {
+        Ok(recv) => recv,
+        Err(status) => return status,
+    };
+    if context.is_null() {
+        return make_contextless_callback(env, recv, function, argc, argv, result);
+    }
     let ids = with_env(env, |env| {
         env.async_context(context).map(|record| record.ids)
     })
@@ -168,7 +236,7 @@ pub unsafe extern "C" fn napi_make_callback(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_open_callback_scope(
+pub(crate) unsafe extern "C" fn napi_open_callback_scope(
     env: NapiEnv,
     resource_object: NapiValue,
     context: NapiAsyncContext,
@@ -204,7 +272,7 @@ pub unsafe extern "C" fn napi_open_callback_scope(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_close_callback_scope(
+pub(crate) unsafe extern "C" fn napi_close_callback_scope(
     env: NapiEnv,
     scope: NapiCallbackScope,
 ) -> NapiStatus {
@@ -242,7 +310,7 @@ pub unsafe extern "C" fn napi_close_callback_scope(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_set_instance_data(
+pub(crate) unsafe extern "C" fn napi_set_instance_data(
     env: NapiEnv,
     data: *mut c_void,
     finalize_cb: NapiFinalize,
@@ -262,7 +330,7 @@ pub unsafe extern "C" fn napi_set_instance_data(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_instance_data(
+pub(crate) unsafe extern "C" fn napi_get_instance_data(
     env: NapiEnv,
     result: *mut *mut c_void,
 ) -> NapiStatus {
@@ -278,7 +346,7 @@ pub unsafe extern "C" fn napi_get_instance_data(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_add_env_cleanup_hook(
+pub(crate) unsafe extern "C" fn napi_add_env_cleanup_hook(
     env: NapiEnv,
     callback: NapiCleanupHook,
     argument: *mut c_void,
@@ -302,7 +370,7 @@ pub unsafe extern "C" fn napi_add_env_cleanup_hook(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_remove_env_cleanup_hook(
+pub(crate) unsafe extern "C" fn napi_remove_env_cleanup_hook(
     env: NapiEnv,
     callback: NapiCleanupHook,
     argument: *mut c_void,
@@ -331,7 +399,7 @@ pub unsafe extern "C" fn napi_remove_env_cleanup_hook(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_add_async_cleanup_hook(
+pub(crate) unsafe extern "C" fn napi_add_async_cleanup_hook(
     env: NapiEnv,
     callback: NapiAsyncCleanupHook,
     argument: *mut c_void,
@@ -370,7 +438,7 @@ pub unsafe extern "C" fn napi_add_async_cleanup_hook(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_remove_async_cleanup_hook(
+pub(crate) unsafe extern "C" fn napi_remove_async_cleanup_hook(
     handle: NapiAsyncCleanupHookHandle,
 ) -> NapiStatus {
     let env = current_env();
@@ -391,7 +459,7 @@ pub unsafe extern "C" fn napi_remove_async_cleanup_hook(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_node_version(
+pub(crate) unsafe extern "C" fn napi_get_node_version(
     env: NapiEnv,
     result: *mut *const NapiNodeVersion,
 ) -> NapiStatus {
@@ -403,7 +471,7 @@ pub unsafe extern "C" fn napi_get_node_version(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_uv_event_loop(
+pub(crate) unsafe extern "C" fn napi_get_uv_event_loop(
     env: NapiEnv,
     result: *mut *mut c_void,
 ) -> NapiStatus {
@@ -419,7 +487,7 @@ pub unsafe extern "C" fn napi_get_uv_event_loop(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_fatal_exception(env: NapiEnv, error: NapiValue) -> NapiStatus {
+pub(crate) unsafe extern "C" fn napi_fatal_exception(env: NapiEnv, error: NapiValue) -> NapiStatus {
     let bits = match value_bits(env, error) {
         Ok(bits) => bits,
         Err(status) => return set_status(env, status, "error is not a live handle"),
@@ -490,7 +558,7 @@ pub fn shutdown_current_env() {
     let Some((queue, instance_data)) = state else {
         return;
     };
-    super::async_work::cancel_env_async_work(env_pointer);
+    super::async_work::settle_env_async_work(env_pointer);
     for (_, step) in queue {
         match step {
             CleanupStep::Hook(callback, argument) => {
@@ -516,13 +584,16 @@ pub fn shutdown_current_env() {
     // A closed thread-safe function finalizes once its handle closes, after
     // the whole queue ran (Node closes the handles after draining it).
     super::process_pending();
-    if let Some(instance_data) = instance_data {
-        if let Some(finalizer) = instance_data.finalizer {
-            super::metadata::enqueue_finalizer(finalizer);
-        }
+    if let Some(instance_data) = instance_data
+        && let Some(finalizer) = instance_data.finalizer
+    {
+        super::metadata::enqueue_finalizer(finalizer);
     }
     crate::buffer::enqueue_all_foreign_finalizers();
     super::metadata::enqueue_all_object_finalizers();
     super::process_pending();
+    // A hook or a finalizer may have queued more.
+    super::async_work::settle_env_async_work(env_pointer);
+    super::scopes::forget_foreign_releases(env_pointer);
     super::loader::close_loaded_addons(env_pointer);
 }

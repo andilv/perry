@@ -54,19 +54,23 @@ pub(in crate::stmt::loops) fn match_numeric_bulk_fill_loop(
         _ => return None,
     };
     let (object, index, value) = match body {
-        [Stmt::Expr(perry_hir::Expr::IndexSet {
-            object,
-            index,
-            value,
-            ..
-        })] => (object, index, value),
-        [Stmt::Expr(perry_hir::Expr::PutValueSet {
-            target,
-            key,
-            value,
-            receiver,
-            ..
-        })] if matches!(
+        [
+            Stmt::Expr(perry_hir::Expr::IndexSet {
+                object,
+                index,
+                value,
+                ..
+            }),
+        ] => (object, index, value),
+        [
+            Stmt::Expr(perry_hir::Expr::PutValueSet {
+                target,
+                key,
+                value,
+                receiver,
+                ..
+            }),
+        ] if matches!(
             (target.as_ref(), receiver.as_ref()),
             (perry_hir::Expr::LocalGet(a), perry_hir::Expr::LocalGet(b)) if a == b
         ) =>
@@ -179,7 +183,7 @@ pub(in crate::stmt::loops) fn lower_numeric_bulk_fill_loop(
     }
     if let Some(counter_slot) = ctx.locals.get(&matched.counter_id).cloned() {
         let bound_d = ctx.block().sitofp(I32, &bound_i32, DOUBLE);
-        ctx.block().store(DOUBLE, &bound_d, &counter_slot);
+        crate::expr::int_or_miss::store_number(ctx, matched.counter_id, &bound_d, &counter_slot);
     }
     if let Some(i32_slot) = ctx.i32_counter_slots.get(&matched.counter_id).cloned() {
         ctx.block().store(I32, &bound_i32, &i32_slot);

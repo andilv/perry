@@ -21,9 +21,7 @@
 //! those can trigger a GC that **evacuates** live objects, and a Rust local is
 //! neither a GC root nor a shadow slot.
 //!
-//! The programs run with `PERRY_GC_FORCE_EVACUATE=1` (stress-copies every
-//! marked non-pinned nursery object) and `PERRY_GC_VERIFY_EVACUATION=1` (panics
-//! if a live slot still points at a forwarded object). Stored payloads are heap
+//! The programs run under GC stress (`support/gc_stress.rs`). Stored payloads are heap
 //! objects whose fields are read back **after a further collection**, so a
 //! stale store shows up as a wrong field value rather than passing by luck.
 //!
@@ -54,13 +52,16 @@
 //! arms), `js_object_get_own_property_descriptor` (ordinary / closure /
 //! typed-array / class-object / string-primitive arms),
 //! `js_object_get_own_property_descriptors`, `obj_value_has_own_key`,
-//! `obj_value_attrs`, `reflect_getter_closure_bits`,
+//! `obj_value_attrs`, `reflect_getter`,
 //! `array_length_reflect_define`, `typed_array_own_index`,
 //! `typed_array_define_own_property`, `js_object_from_entries`,
 //! `js_object_has_own`, `js_object_property_is_enumerable`, the
 //! `ordinary_set_with_receiver` class-instance store fast path,
 //! `js_class_register_static_symbol`'s non-symbol arm, and the
 //! `globalThis`-by-name helpers in `error.rs`.
+
+#[path = "support/gc_stress.rs"]
+mod gc_stress;
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -105,8 +106,7 @@ fn compile_and_run_forced_evacuation(dir: &std::path::Path, source: &str) -> Str
 
     let run = Command::new(&output)
         .current_dir(dir)
-        .env("PERRY_GC_FORCE_EVACUATE", "1")
-        .env("PERRY_GC_VERIFY_EVACUATION", "1")
+        .envs(gc_stress::ENV)
         .output()
         .expect("run compiled binary");
     assert!(
@@ -116,6 +116,7 @@ fn compile_and_run_forced_evacuation(dir: &std::path::Path, source: &str) -> Str
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
+    gc_stress::assert_ran(&String::from_utf8_lossy(&run.stderr), "forced evacuation");
     String::from_utf8_lossy(&run.stdout).into_owned()
 }
 
@@ -387,7 +388,7 @@ console.log("failures:", failures);
 /// The `Reflect.*` support predicates plus the remaining string-coerced key
 /// entry points: `obj_value_has_own_key` / `obj_value_attrs` (whose stale
 /// receiver ADDRESS silently misses the descriptor side table rather than
-/// crashing), `array_length_reflect_define`, `reflect_getter_closure_bits`,
+/// crashing), `array_length_reflect_define`, `reflect_getter`,
 /// `Object.fromEntries`, and the own-property predicates.
 #[test]
 fn reflect_and_own_key_paths_survive_forced_evacuation() {
@@ -443,7 +444,7 @@ churnAndCollect();
 check("reflect-array-length-applied", arr.length, 2);
 check("reflect-array-length-head", arr[0], 1);
 
-// --- Reflect.get through an inherited accessor (reflect_getter_closure_bits,
+// --- Reflect.get through an inherited accessor (reflect_getter,
 // which walks the prototype chain with `value`/`key` raw across the coercion).
 const base: any = {};
 Object.defineProperty(base, "acc", {

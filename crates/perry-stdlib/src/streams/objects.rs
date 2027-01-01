@@ -21,7 +21,6 @@ use super::*;
 use perry_runtime::native_class_ids as ids;
 use perry_runtime::native_payload::{self, NativePayloadFamily, PayloadPrototype};
 
-#[allow(improper_ctypes)]
 unsafe extern "C" {
     #[link_name = "js_perry_intrinsic_prototype"]
     fn provider_intrinsic_prototype(name_ptr: *const u8, name_len: usize) -> f64;
@@ -59,17 +58,17 @@ pub(super) mod rs {
     pub(crate) const TEE_BRANCH2: u32 = 11;
     pub(crate) const TEE_SOURCE: u32 = 12;
     pub(crate) const TEE_CANCEL_PROMISE: u32 = 13;
-    /// Readable side of a TransformStream: JS array of parked write promises.
-    pub(crate) const PARKED_WRITES: u32 = 14;
-    /// Readable side of a TransformStream: JS array of deferred write jobs.
-    pub(crate) const BACKPRESSURED_JOBS: u32 = 15;
+    /// The underlying source: `this` of the callbacks above.
+    pub(crate) const SOURCE: u32 = 14;
     /// JS array of outstanding BYOB read(view) entries.
-    pub(crate) const BYOB_PENDING: u32 = 16;
+    pub(crate) const BYOB_PENDING: u32 = 15;
     /// The current ReadableStreamBYOBRequest object.
-    pub(crate) const BYOB_REQUEST: u32 = 17;
+    pub(crate) const BYOB_REQUEST: u32 = 16;
     /// The native producer's pending read promise.
-    pub(crate) const NATIVE_PROMISE: u32 = 18;
-    pub(crate) const BODY_CONSUMER_PROMISE: u32 = 19;
+    pub(crate) const NATIVE_PROMISE: u32 = 17;
+    pub(crate) const BODY_CONSUMER_PROMISE: u32 = 18;
+    /// Tee branch: the reason it was cancelled with.
+    pub(crate) const TEE_CANCEL_REASON: u32 = 19;
     pub(crate) const LEN: u32 = 20;
 }
 
@@ -82,7 +81,8 @@ pub(super) mod ctrl {
 /// ReadableStreamBYOBRequest slots.
 pub(super) mod req {
     pub(crate) const CONTROLLER: u32 = 0;
-    pub(crate) const LEN: u32 = 1;
+    pub(crate) const VIEW: u32 = 1;
+    pub(crate) const LEN: u32 = 2;
 }
 
 /// Default / BYOB reader slots.
@@ -91,7 +91,10 @@ pub(super) mod reader {
     pub(crate) const CLOSED_PROMISE: u32 = 1;
     /// `true` while the reader holds its stream's lock.
     pub(crate) const LOCKED: u32 = 2;
-    pub(crate) const LEN: u32 = 3;
+    /// `true` when an async iterator owns the reader, or the promise of its
+    /// last call once a `return()` waits for a parked read.
+    pub(crate) const ITERATOR: u32 = 3;
+    pub(crate) const LEN: u32 = 4;
 }
 
 fn install_nothing(_: &mut PayloadPrototype) {}
@@ -134,7 +137,10 @@ pub(super) fn alloc_slots_object(class_id: u32, interface: &str, slots: u32) -> 
 /// A ReadableStream owning `payload`, on `proto` (the intrinsic
 /// `ReadableStream.prototype` unless a caller passes another), with its slot
 /// array.
-pub(super) fn alloc_rs_object<T: 'static>(payload: T, external_bytes: usize) -> f64 {
+pub(super) fn alloc_rs_object<T: native_payload::Payload>(
+    payload: T,
+    external_bytes: usize,
+) -> f64 {
     let proto = intrinsic_prototype("ReadableStream");
     let proto_ptr = perry_runtime::value::JSValue::from_bits(proto.to_bits());
     if !proto_ptr.is_pointer() {
@@ -157,7 +163,7 @@ pub(super) fn alloc_rs_object<T: 'static>(payload: T, external_bytes: usize) -> 
 /// Attach a ReadableStream payload and its slot array to an existing object
 /// (a subclass instance's `this`). False when `this` is no object or already
 /// carries a payload or state.
-pub(super) fn attach_rs<T: 'static>(
+pub(super) fn attach_rs<T: native_payload::Payload>(
     this: perry_runtime::gc::RuntimeHandle<'_>,
     payload: T,
     external_bytes: usize,
@@ -331,6 +337,11 @@ mod tests {
     use super::*;
 
     struct Probe(u32);
+    /// A number.
+    impl perry_runtime::native_payload::Payload for Probe {
+        const RELEASE: perry_runtime::native_payload::ReleaseKind =
+            perry_runtime::native_payload::ReleaseKind::Leaf;
+    }
 
     #[test]
     fn readable_object_has_its_family_prototype_payload_and_slots() {

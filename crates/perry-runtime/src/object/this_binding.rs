@@ -51,13 +51,21 @@ pub(crate) fn static_private_owner_current() -> Option<f64> {
     STATIC_PRIVATE_OWNER_STACK.with(|stack| stack.borrow().last().copied().map(f64::from_bits))
 }
 
+/// The owner for a body of `class_id` on `receiver`: a static body has no
+/// instance receiver of its own, so on an instance the owner is of a caller.
+pub(crate) fn static_private_owner_for(receiver: f64, class_id: u32) -> Option<f64> {
+    static_private_owner_current().filter(|_| {
+        !super::class_registry::borrowed_method::inherits_first_evaluation(receiver, class_id)
+    })
+}
+
 pub(crate) fn static_private_owner_unwind_to(sp: usize) {
     STATIC_PRIVATE_OWNER_STACK.with(|stack| {
         stack.borrow_mut().unwind_to(sp);
     });
 }
 
-#[cfg(any(test, target_os = "wasi"))]
+#[cfg(any(target_os = "wasi", all(test, not(windows))))]
 pub(crate) fn static_private_owner_restore_depth(depth: usize) {
     STATIC_PRIVATE_OWNER_STACK.with(|stack| {
         stack.borrow_mut().restore_depth(depth);
@@ -330,7 +338,7 @@ pub(crate) fn new_target_restore_after_throw(bits: u64) {
 /// An explicit Reflect.construct target must win, even if its class differs.
 /// A throw is covered by the bridge's landing-pad restore.
 pub(crate) struct SuperNewTargetScope<'scope> {
-    previous: crate::gc::RuntimeHandle<'scope>,
+    previous: crate::gc::NewTargetSave<'scope>,
 }
 
 impl<'scope> SuperNewTargetScope<'scope> {
@@ -346,7 +354,9 @@ impl<'scope> SuperNewTargetScope<'scope> {
                 if !super::object_is_shaped(obj) || (*obj).class_id == 0 {
                     return None;
                 }
-                Some(super::class_constructor_ref_value((*obj).class_id))
+                Some(super::class_constructor_ref_value(
+                    crate::object::class_registry::member_class_id((*obj).class_id),
+                ))
             });
             if let Some(target) = target {
                 js_new_target_set(target);
@@ -363,7 +373,8 @@ impl Drop for SuperNewTargetScope<'_> {
 }
 
 /// GC mutable-root scanner for the dispatch-binding cells: `new.target`, the
-/// construct callee, the one-shot static-`this` override and the static private-owner stack. Each
+/// construct callee, the one-shot static-`this` override, the static private-owner stack and
+/// the receivers being joined. Each
 /// holds a NaN-boxed heap value (a constructor, a receiver) for the duration
 /// of a call, in plain thread-local storage the collector cannot see, so it
 /// marks them and rewrites them when a moving collection relocates the value
@@ -397,8 +408,10 @@ pub fn scan_dispatch_binding_roots_mut(visitor: &mut crate::gc::RuntimeRootVisit
     DERIVED_SUPER_BINDING_STACK.with(|stack| {
         for entry in stack.borrow_mut().iter_mut() {
             visitor.visit_nanbox_u64_slot(&mut entry.this_bits);
+            visitor.visit_nanbox_u64_slot(&mut entry.bound_bits);
         }
     });
+    crate::array::join_receivers::scan_join_receivers_mut(visitor);
 }
 
 /// One active derived-constructor activation: its `super()` binding cell, the
@@ -410,6 +423,11 @@ pub(crate) struct DerivedSuperBinding {
     /// The receiver the activation constructs (NaN-boxed; a GC root, see
     /// [`scan_dispatch_binding_roots_mut`]).
     this_bits: u64,
+    /// The `this` an arrow function's `super()` bound, which is another object
+    /// when the parent constructor returned one (NaN-boxed, a GC root;
+    /// `undefined` until then). The entry is still found by `this_bits`, which
+    /// is what the arrow functions captured.
+    bound_bits: u64,
     /// The class whose constructor body this is (0 = not known to codegen).
     class_id: u32,
 }
@@ -430,21 +448,25 @@ pub(crate) struct DerivedSuperBinding {
 static DERIVED_SUPER_BINDING_STACK: crate::exception::marks::CatchStackKey<DerivedSuperBinding> =
     crate::exception::marks::CatchStackKey::new(|stacks| &stacks.derived_super_binding);
 
-/// The binding cell of the innermost active activation constructing
+/// The entry of the innermost active activation constructing
 /// `this_bits` as class `class_id` (0 on either side matches any class), or
 /// `None` when that constructor is not running: its binding is then settled
 /// and an arrow written in it reads `this` freely.
-fn derived_binding_slot_for(this_bits: u64, class_id: u32) -> Option<*mut u8> {
+fn with_derived_binding<R>(
+    this_bits: u64,
+    class_id: u32,
+    read: impl FnOnce(&mut DerivedSuperBinding) -> R,
+) -> Option<R> {
     DERIVED_SUPER_BINDING_STACK.with(|stack| {
         stack
-            .borrow()
-            .iter()
+            .borrow_mut()
+            .iter_mut()
             .rev()
             .find(|entry| {
                 entry.this_bits == this_bits
                     && (class_id == 0 || entry.class_id == 0 || entry.class_id == class_id)
             })
-            .map(|entry| entry.slot as *mut u8)
+            .map(read)
     })
 }
 
@@ -462,6 +484,7 @@ pub(crate) fn derived_super_scope_push_at(mark: usize, slot: *mut u8, this: f64,
     let entry = DerivedSuperBinding {
         slot: slot as usize,
         this_bits: this.to_bits(),
+        bound_bits: crate::value::TAG_UNDEFINED,
         class_id,
     };
     DERIVED_SUPER_BINDING_STACK.with(|stack| stack.borrow_mut().push(mark, entry));
@@ -488,7 +511,7 @@ pub(crate) fn derived_super_binding_unwind_to(sp: usize) {
     });
 }
 
-#[cfg(any(test, target_os = "wasi"))]
+#[cfg(any(target_os = "wasi", all(test, not(windows))))]
 pub(crate) fn derived_super_binding_restore_depth(depth: usize) {
     DERIVED_SUPER_BINDING_STACK.with(|stack| {
         stack.borrow_mut().restore_depth(depth);
@@ -502,21 +525,28 @@ pub(crate) fn derived_super_binding_check_marks(sp: usize) {
 }
 
 /// Bind the `this` of the derived constructor an arrow was written in (the
-/// activation constructing `this` as `class_id`) from that arrow's `super()`.
+/// activation constructing `this` as `class_id`) to `bound` from that arrow's
+/// `super()`.
 /// The base constructor has already run when this is called; a duplicate
 /// therefore throws at binding time, as required by EvaluateCall(super()).
 #[unsafe(no_mangle)]
-pub extern "C" fn js_derived_super_bind_current(this: f64, class_id: u32) -> f64 {
-    let Some(slot) = derived_binding_slot_for(this.to_bits(), class_id) else {
-        return f64::from_bits(crate::value::TAG_UNDEFINED);
-    };
-    unsafe {
-        if slot.read() != 0 {
-            return crate::error::js_throw_reference_error_this_before_super();
+pub extern "C" fn js_derived_super_bind_current(this: f64, class_id: u32, bound: f64) -> f64 {
+    let refused = with_derived_binding(this.to_bits(), class_id, |entry| {
+        let slot = entry.slot as *mut u8;
+        unsafe {
+            if slot.read() != 0 {
+                return true;
+            }
+            // GC_STORE_AUDIT(STACK): generated derived-constructor binding cell
+            // stores a pointer-free byte.
+            slot.write(1);
         }
-        // GC_STORE_AUDIT(STACK): generated derived-constructor binding cell
-        // stores a pointer-free byte.
-        slot.write(1);
+        // GC_STORE_AUDIT(ROOT): scanned by `scan_dispatch_binding_roots_mut`.
+        entry.bound_bits = bound.to_bits();
+        false
+    });
+    if refused == Some(true) {
+        return crate::error::js_throw_reference_error_super_called_twice();
     }
     f64::from_bits(crate::value::TAG_UNDEFINED)
 }
@@ -524,18 +554,19 @@ pub extern "C" fn js_derived_super_bind_current(this: f64, class_id: u32) -> f64
 /// Throw when a separately-emitted arrow reads its derived constructor's
 /// lexical `this` (`this`, constructed as `class_id`) before that
 /// constructor's `super()` has initialized it. A constructor that is no
-/// longer running has no entry, and its arrows read `this` freely.
+/// longer running has no entry, and its arrows read `this` freely. Returns the
+/// bound `this`.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_derived_this_check_current(this: f64, class_id: u32) -> f64 {
-    if let Some(slot) = derived_binding_slot_for(this.to_bits(), class_id) {
-        let slot = slot as *const u8;
-        unsafe {
-            if slot.read() == 0 {
-                return crate::error::js_throw_reference_error_this_before_super();
-            }
-        }
+    let entry = with_derived_binding(this.to_bits(), class_id, |entry| {
+        let initialized = unsafe { (entry.slot as *const u8).read() } != 0;
+        (initialized, entry.bound_bits)
+    });
+    match entry {
+        Some((false, _)) => crate::error::js_throw_reference_error_this_before_super(),
+        Some((true, bound)) if bound != crate::value::TAG_UNDEFINED => f64::from_bits(bound),
+        _ => this,
     }
-    f64::from_bits(crate::value::TAG_UNDEFINED)
 }
 
 /// Prologue of a static method's closure-convention entry
@@ -554,7 +585,9 @@ static KEEP_JS_STATIC_METHOD_ENTRY_ENTER: extern "C" fn(u32, u64) = js_static_me
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn js_static_method_entry_enter(class_id: u32, this_bits: u64) {
-    static_method_entry_enter_at(crate::exception::caller_frame_mark(), class_id, this_bits);
+    let mark = crate::exception::caller_frame_mark();
+    super::private_lexical_brand_push_at(mark, f64::from_bits(crate::value::TAG_UNDEFINED));
+    static_method_entry_enter_at(mark, class_id, this_bits);
 }
 
 fn static_method_entry_enter_at(mark: usize, class_id: u32, this_bits: u64) {
@@ -592,9 +625,18 @@ pub extern "C" fn js_static_method_entry_enter_home(class_id: u32, this_bits: u6
     };
     let home = f64::from_bits(home);
     let is_home = super::class_registry::is_class_object_value(home)
-        && super::js_object_get_class_id(
+        && crate::object::object_member_class_id(
             crate::value::JSValue::from_bits(home.to_bits()).as_pointer::<super::ObjectHeader>(),
         ) == class_id;
+    // A private static method of the template's first evaluation has the class
+    // reference as its home; a function object without a home names no evaluation.
+    let brand = if is_home || super::class_ref_id(home) == Some(class_id) {
+        home
+    } else {
+        f64::from_bits(crate::value::TAG_UNDEFINED)
+    };
+    let this = f64::from_bits(this_bits);
+    super::static_lexical_brand_push(mark, brand, this, class_id);
     if !is_home {
         static_method_entry_enter_at(mark, class_id, this_bits);
         return;
@@ -624,36 +666,113 @@ pub extern "C" fn js_class_method_entry_enter_home(
 ) -> i64 {
     // The brand entry belongs to the calling method's frame.
     let mark = crate::exception::caller_frame_mark();
-    let home = if callee == 0 {
+    let this = f64::from_bits(this_bits);
+    let home = method_entry_home(callee);
+    // The evaluation that built an instance is a class object.
+    let own = super::field_get_set::template_evaluated_again()
+        && super::field_get_set::is_built_by_evaluation(this, home)
+        && is_evaluation_of_template(home, class_id);
+    let brand = if own {
+        home
+    } else {
+        let brand = method_entry_brand(class_id, this, home);
+        super::field_get_set::note_borrowed_receiver(this, brand);
+        brand
+    };
+    let depth = derived_super_binding_len();
+    super::private_lexical_brand_push_for(mark, brand, this);
+    depth as i64
+}
+
+#[cfg(feature = "keepalive-anchors")]
+#[used(compiler)]
+static KEEP_JS_CLASS_METHOD_ENTRY_ENTER_CAPTURES: extern "C" fn(u32, u64, i64, i32) -> i64 =
+    js_class_method_entry_enter_captures;
+
+/// [`js_class_method_entry_enter_home`] for a body that reads the class's
+/// captured variables from its receiver: a receiver of another evaluation does
+/// not have them (`class_registry/borrowed_method.rs`). `captures_only` says
+/// that the body reads nothing else of its evaluation: an instance of this
+/// very evaluation then needs no entry, and the depth is -1.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn js_class_method_entry_enter_captures(
+    class_id: u32,
+    this_bits: u64,
+    callee: i64,
+    captures_only: i32,
+) -> i64 {
+    let mark = crate::exception::caller_frame_mark();
+    let this = f64::from_bits(this_bits);
+    let home = method_entry_home(callee);
+    let own = super::field_get_set::is_built_by_evaluation(this, home)
+        && is_evaluation_of_template(home, class_id);
+    if own && captures_only != 0 && super::field_get_set::receiver_answers_without_entry(this) {
+        return -1;
+    }
+    let brand = if own {
+        home
+    } else {
+        method_entry_brand(class_id, this, home)
+    };
+    let depth = derived_super_binding_len();
+    super::private_lexical_brand_push_for(mark, brand, this);
+    if !own {
+        super::field_get_set::note_borrowed_receiver(this, brand);
+        if let Some(evaluation) =
+            super::field_get_set::current_private_lexical_brand_value(class_id)
+        {
+            super::class_registry::borrowed_method::arm_borrowed_method(
+                class_id,
+                Some(evaluation),
+                this,
+            );
+        }
+    }
+    depth as i64
+}
+
+/// The evaluation the method function object `callee` belongs to: its home.
+#[inline(always)]
+fn method_entry_home(callee: i64) -> f64 {
+    f64::from_bits(if callee == 0 {
         crate::value::TAG_UNDEFINED
     } else {
         crate::closure::js_closure_get_capture_bits(
             callee as *const crate::closure::ClosureHeader,
             0,
         )
-    };
-    let home = f64::from_bits(home);
-    let brand = if super::class_registry::is_class_object_value(home)
-        && super::js_object_get_class_id(
-            crate::value::JSValue::from_bits(home.to_bits()).as_pointer::<super::ObjectHeader>(),
-        ) == class_id
+    })
+}
+
+/// Whether the class object `home` is an evaluation of the class `class_id`.
+#[inline(always)]
+fn is_evaluation_of_template(home: f64, class_id: u32) -> bool {
+    let object = crate::value::JSValue::from_bits(home.to_bits()).as_pointer();
+    crate::object::object_member_class_id(object) == class_id
+}
+
+/// The brand of a call on `this` of a method whose home is `home`.
+#[inline(always)]
+fn method_entry_brand(class_id: u32, this: f64, home: f64) -> f64 {
+    if super::class_registry::is_class_object_value(home)
+        && is_evaluation_of_template(home, class_id)
     {
-        home
-    } else {
-        let recorded = super::private_evaluation_brand_value(f64::from_bits(this_bits));
-        match recorded {
-            // A method of the template's first evaluation, called on an
-            // instance another evaluation of the template built: its own
-            // class value is its home, not the receiver's evaluation.
-            Some(_) if super::class_method_home_id(home) == Some(class_id) => {
-                super::class_constructor_ref_value(class_id)
-            }
-            _ => recorded.unwrap_or_else(|| f64::from_bits(crate::value::TAG_UNDEFINED)),
-        }
-    };
-    let depth = derived_super_binding_len();
-    super::private_lexical_brand_push_at(mark, brand);
-    depth as i64
+        return home;
+    }
+    let recorded = super::private_evaluation_brand_value(this);
+    // A method of the template's first evaluation has its own class value for
+    // home, not the receiver's evaluation. Only that evaluation's instances,
+    // which carry no brand, answer for it.
+    if super::class_method_home_id(home) == Some(class_id)
+        && (recorded.is_some()
+            || !super::class_registry::borrowed_method::is_instance_of_first_evaluation(
+                this, class_id,
+            ))
+    {
+        return super::class_constructor_ref_value(class_id);
+    }
+    recorded.unwrap_or_else(|| f64::from_bits(crate::value::TAG_UNDEFINED))
 }
 
 #[cfg(feature = "keepalive-anchors")]
@@ -661,15 +780,18 @@ pub extern "C" fn js_class_method_entry_enter_home(
 static KEEP_JS_CLASS_METHOD_ENTRY_LEAVE: extern "C" fn(i64) = js_class_method_entry_leave;
 
 /// Epilogue of `<method>__eclo`: drops what
-/// [`js_class_method_entry_enter_home`] set up.
+/// [`js_class_method_entry_enter_home`] set up, if it set up anything.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_class_method_entry_leave(depth: i64) {
+    if depth < 0 {
+        return;
+    }
     super::private_lexical_brand_pop();
     derived_super_binding_truncate(depth as usize);
 }
 
-/// Epilogue of a static method's closure-convention entry: pops the owner the
-/// prologue pushed and drops an override the body never consumed.
+/// Epilogue of a static method's closure-convention entry: pops the owner and
+/// the lexical brand the prologue pushed and drops an override the body never consumed.
 // #1561-style force-keep: only generated IR calls this.
 #[cfg(feature = "keepalive-anchors")]
 #[used(compiler)]
@@ -677,6 +799,7 @@ static KEEP_JS_STATIC_METHOD_ENTRY_LEAVE: extern "C" fn() = js_static_method_ent
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_static_method_entry_leave() {
+    super::private_lexical_brand_pop();
     static_private_owner_pop();
     static_this_disarm();
 }
@@ -694,6 +817,32 @@ mod tests {
         _: crate::closure::JsThis,
     ) -> f64 {
         0.0
+    }
+
+    /// The entry keeps both the instance the arrows captured and the object
+    /// `super()` bound across a moving collection.
+    #[test]
+    fn an_arrow_bound_this_survives_a_collection() {
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let object = || {
+            let object = crate::object::js_object_alloc(0, 0);
+            scope.root_nanbox_f64(crate::value::js_nanbox_pointer(object as i64))
+        };
+        let (instance, returned) = (object(), object());
+        let mut called = 0u8;
+        super::js_derived_super_scope_push(&mut called, instance.get_nanbox_f64(), 7);
+        super::js_derived_super_bind_current(
+            instance.get_nanbox_f64(),
+            7,
+            returned.get_nanbox_f64(),
+        );
+        crate::gc::gc_collect_minor();
+        let bound = super::js_derived_this_check_current(instance.get_nanbox_f64(), 7);
+        let other_class = super::js_derived_this_check_current(instance.get_nanbox_f64(), 8);
+        super::js_derived_super_scope_pop();
+        assert_eq!(called, 1);
+        assert_eq!(bound.to_bits(), returned.get_nanbox_f64().to_bits());
+        assert_eq!(other_class.to_bits(), instance.get_nanbox_f64().to_bits());
     }
 
     #[test]

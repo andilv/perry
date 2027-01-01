@@ -1,5 +1,5 @@
 //! Shared Node EventEmitter unhandled-error construction.
-use crate::string::{js_string_from_bytes, StringHeader};
+use crate::string::{StringHeader, js_string_from_bytes};
 
 pub(crate) fn read_event_name(event_ptr: *const StringHeader) -> Option<String> {
     if event_ptr.is_null() {
@@ -31,12 +31,19 @@ unsafe fn read_inspected(value: f64) -> String {
 /// to `undefined`. This replaces the previous behaviour of throwing the raw
 /// first argument (so `emit("error", "boom")` now throws an `ERR_UNHANDLED_ERROR`
 /// `Error` rather than the bare `"boom"` string).
-pub(crate) fn throw_unhandled_error_event(args: &[f64]) -> ! {
+pub fn throw_unhandled_error_event(args: &[f64]) -> ! {
     let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
     let first = args.first().copied().unwrap_or(undefined);
 
     // `arg instanceof Error` → rethrow the original value untouched.
-    if crate::error::is_error_instance(first) {
+    // The test can run a `Symbol.hasInstance` of the program. The scope ends
+    // before the throw, which does not return.
+    let is_error = {
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let first = scope.root_nanbox_f64(first);
+        crate::error::is_error_instance(first.get_nanbox_f64())
+    };
+    if is_error {
         // emit receives program payloads and runtime-built errors; this slice does not map a rest element to its caller.
         crate::exception::throw_open(first);
     }

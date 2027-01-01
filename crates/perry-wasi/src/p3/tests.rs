@@ -90,11 +90,11 @@ fn async_wait_cancellation_releases_capacity_and_preserves_the_store() {
                 .await
                 .unwrap();
             assert!(started.elapsed() >= Duration::from_millis(5));
-            let mut zero = Box::pin(
+            let mut zero = std::pin::pin!(
                 <WasiClocks as monotonic_clock::HostWithStore<State>>::wait_for(&clock, 0),
             );
             assert!(poll_once(zero.as_mut()).await.unwrap().is_ok());
-            let mut past = Box::pin(
+            let mut past = std::pin::pin!(
                 <WasiClocks as monotonic_clock::HostWithStore<State>>::wait_until(&clock, 0),
             );
             assert!(poll_once(past.as_mut()).await.unwrap().is_ok());
@@ -134,9 +134,11 @@ fn random_short_reads_are_bounded_and_the_insecure_seed_is_stable() {
         insecure_random: Box::new(crate::random::Deterministic::new(vec![7])),
         ..Default::default()
     };
-    assert!(random::Host::get_random_bytes(&mut random_ctx, 0)
-        .unwrap()
-        .is_empty());
+    assert!(
+        random::Host::get_random_bytes(&mut random_ctx, 0)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         random::Host::get_random_bytes(&mut random_ctx, u64::MAX)
             .unwrap()
@@ -166,9 +168,11 @@ fn random_short_reads_are_bounded_and_the_insecure_seed_is_stable() {
         (7, 12)
     );
     random_ctx.max_size = 0;
-    assert!(random::Host::get_random_bytes(&mut random_ctx, 0)
-        .unwrap()
-        .is_empty());
+    assert!(
+        random::Host::get_random_bytes(&mut random_ctx, 0)
+            .unwrap()
+            .is_empty()
+    );
     assert!(random::Host::get_random_bytes(&mut random_ctx, 1).is_err());
     assert!(insecure::Host::get_insecure_random_bytes(&mut random_ctx, 1).is_err());
     random_ctx.max_size = u64::MAX;

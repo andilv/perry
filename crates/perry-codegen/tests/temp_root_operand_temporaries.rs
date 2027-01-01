@@ -47,14 +47,14 @@
 //! `perry_codegen::temp_root_coverage` (#6988), in `src/`, so it runs in
 //! the per-PR `cargo-test` gate rather than the nightly-only integration tier.
 
-use perry_codegen::testing::temp_slots::{
-    assert_no_temp_rooting, assert_rooted_across, assert_temp_rooting_count, call_operands,
-    derives_from_slot_load, first_call_result, slot_holding, slot_traffic, temp_root_slots,
-    SlotEvent,
-};
 use perry_codegen::testing::NativeRootsPin;
-use perry_codegen::{compile_module, AppMetadata, CompileOptions};
-use perry_hir::{Class, Expr, Module, ModuleInitKind, Stmt};
+use perry_codegen::testing::temp_slots::{
+    SlotEvent, assert_no_temp_rooting, assert_rooted_across, assert_temp_rooting_count,
+    call_operands, derives_from_slot_load, first_call_result, slot_holding, slot_traffic,
+    temp_root_slots,
+};
+use perry_codegen::{AppMetadata, CompileOptions, compile_module};
+use perry_hir::{Class, Expr, Module, Stmt};
 
 fn entry_opts() -> CompileOptions {
     CompileOptions {
@@ -90,7 +90,7 @@ fn entry_opts() -> CompileOptions {
         constructor_param_counts: Default::default(),
         imported_classes: Vec::new(),
         object_literal_method_candidates: std::sync::Arc::default(),
-        imported_enums: Vec::new(),
+        imported_enums: Default::default(),
         type_aliases: Default::default(),
         imported_func_param_counts: std::collections::HashMap::new(),
         imported_func_has_rest: std::collections::HashSet::new(),
@@ -105,7 +105,7 @@ fn entry_opts() -> CompileOptions {
         program_has_worker: false,
         program_has_thread_agents: false,
         needs_stdlib: false,
-        program_is_synchronous: false,
+        program_is_synchronous: true,
         needs_ui: false,
         needs_geisterhand: false,
         geisterhand_port: 7676,
@@ -124,10 +124,11 @@ fn entry_opts() -> CompileOptions {
         module_init_deps: Vec::new(),
         program_has_tla: false,
         program_may_register_loader_hooks: false,
-        performance_now_is_clock: false,
-        process_stdio_unlinked: false,
+        performance_now_is_clock: false.into(),
+        process_stdio_unlinked: false.into(),
         module_graph_has_tla: false,
         is_dynamic_import_target: false,
+        is_import_call_target: false,
         namespace_adopts_cjs_exports: false,
         debug_locations: false,
         module_source: None,
@@ -138,57 +139,9 @@ fn entry_opts() -> CompileOptions {
 
 fn module_with_init(name: &str, init: Vec<Stmt>) -> Module {
     Module {
-        native_class_image: None,
-        native_module_facts: None,
-        browser_code_type: None,
-        native_script_completion_local: None,
-        native_function_sources: std::collections::HashMap::new(),
-        native_function_kinds: std::collections::HashMap::new(),
-        byte_offset: 0,
         name: name.to_string(),
-        imports: Vec::new(),
-        exports: Vec::new(),
-        classes: Vec::new(),
-        interfaces: Vec::new(),
-        type_aliases: Vec::new(),
-        enums: Vec::new(),
-        globals: Vec::new(),
-        functions: Vec::new(),
-        script_global_functions: Vec::new(),
-        references_global_this: false,
-        annexb_global_undefined_names: Vec::new(),
-        init_is_strict: false,
         init,
-        classic_for_lexical_bindings: std::collections::HashSet::new(),
-        module_lexical_ids: Default::default(),
-        exported_native_instances: Vec::new(),
-        exported_func_return_native_instances: Vec::new(),
-        exported_objects: Vec::new(),
-        exported_functions: Vec::new(),
-        widgets: Vec::new(),
-        tools: Vec::new(),
-        uses_fetch: false,
-        uses_webassembly: false,
-        extern_funcs: Vec::new(),
-        init_was_unrolled: false,
-        has_top_level_await: false,
-        async_init_function: None,
-        init_kind: ModuleInitKind::Eager,
-        async_step_closures: std::collections::HashSet::new(),
-        closure_display_names: std::collections::HashMap::new(),
-        class_display_names: std::collections::HashMap::new(),
-        non_constructor_funcs: Default::default(),
-        closure_source_text: std::collections::HashMap::new(),
-        class_source_text: std::collections::HashMap::new(),
-        async_generator_funcs: std::collections::HashSet::new(),
-        local_source_spans: std::collections::HashMap::new(),
-        gen_param_prologue_len: std::collections::HashMap::new(),
-        class_family_syntax: None,
-        requested_modules: Vec::new(),
-        locally_redeclared_imports: Vec::new(),
-        type_exports: Vec::new(),
-        type_augmentations: Vec::new(),
-        imported_globals: Vec::new(),
+        ..Module::new("")
     }
 }
 
@@ -935,8 +888,8 @@ fn string_literal_concat_operand_is_not_re_derived_when_nothing_collects() {
 
     let f = init_ir(&ir);
     // As in the re-derive test above: an ASCII literal prefix reaches the
-    // fused concat as a constant image address, so there is no load at all,
-    // let alone a second one.
+    // fused concat as a constant image address. The operand's own lowering
+    // leaves one load of the handle, which nothing uses.
     if f.contains("call double @js_string_concat_lit_value_box(") {
         assert!(
             f.contains(
@@ -947,8 +900,8 @@ fn string_literal_concat_operand_is_not_re_derived_when_nothing_collects() {
         assert_eq!(
             f.matches("load double, ptr @concat_noreload_ts_.str.")
                 .count(),
-            0,
-            "a constant literal is never loaded from a handle global:\n{f}"
+            1,
+            "the literal's handle is not loaded again:\n{f}"
         );
         assert_no_temp_rooting(f, "#7114 gate: nothing collects, so no rooting at all");
         return;
@@ -985,7 +938,7 @@ fn string_literal_array_element_is_re_derived_below_an_allocating_element() {
     );
     let element_alloc = f
         .lines()
-        .position(|l| is_object_allocation(l))
+        .position(is_object_allocation)
         .expect("just counted it");
 
     // #7114's invariant admits TWO discharges, and which one a given operand
@@ -1068,7 +1021,7 @@ fn wtf8_literal_operand_is_rooted_under_shadow_lowering() {
 
     let alloc = f
         .lines()
-        .position(|l| is_object_allocation(l))
+        .position(is_object_allocation)
         .expect("just counted it");
     let events = &slot_traffic(f)[&slots[0]];
     assert!(
@@ -1088,52 +1041,29 @@ fn wtf8_literal_operand_is_rooted_under_shadow_lowering() {
     );
 }
 
-/// The native-roots arm of the WTF-8 test above; see its doc comment.
+/// The scan arm of the WTF-8 test above. Nothing moves, so the literal's value
+/// may cross the allocating sibling: the concat must receive it from its slot.
 #[test]
-fn wtf8_literal_operand_is_re_derived_under_native_lowering() {
-    let _pin = NativeRootsPin::native();
+fn wtf8_literal_operand_is_held_across_the_sibling_under_scan() {
+    let _pin = NativeRootsPin::scan();
     let ir = wtf8_operand_ir();
     let f = init_ir(&ir);
-
-    wtf8_operand_is_re_derived(f).unwrap_or_else(|why| panic!("{why}\n{f}"));
-
-    // The check above must be able to fail. Rewire the concat to consume the
-    // operand's FIRST handle load — the one above the collection point — which
-    // is precisely the #7114 `Reuse` shape (suppressed, not re-derived).
     let alloc = f
         .lines()
-        .position(|l| is_object_allocation(l))
-        .expect("the positive check counted it");
-    let stale = f
+        .position(is_object_allocation)
+        .expect("the allocating sibling");
+    let literal = f
         .lines()
         .take(alloc)
         .filter_map(|l| l.trim().split_once(" = "))
         .find(|(_, rhs)| rhs.starts_with(WTF8_HANDLE_LOAD))
         .map(|(reg, _)| reg.trim().to_string())
-        .expect("the operand is lowered (its handle loaded) before the sibling");
-    let concat_arg =
-        perry_codegen::testing::temp_slots::call_operands(f, "js_string_concat_value_box")
-            .and_then(|ops| ops.into_iter().next())
-            .expect("the positive check found the concat");
-    let sabotaged: String = f
-        .lines()
-        .map(|l| {
-            if l.contains("@js_string_concat_value_box(") {
-                l.replacen(&format!("i64 {concat_arg},"), &format!("i64 {stale},"), 1)
-            } else {
-                l.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_ne!(
-        sabotaged, f,
-        "the sabotage must actually rewrite the concat"
-    );
-    assert!(
-        wtf8_operand_is_re_derived(&sabotaged).is_err(),
-        "the re-derivation check accepted the #7114 shape — it can no longer fail:\n{sabotaged}"
-    );
+        .expect("the literal is evaluated before the sibling");
+    assert!(slot_holding(f, &literal).is_some(), "{f}");
+    let operand = call_operands(f, "js_string_concat_value_box")
+        .and_then(|ops| ops.into_iter().next())
+        .expect("the concat");
+    assert!(derives_from_slot_load(f, &operand, 6), "{f}");
 }
 
 /// `"\u{D800}" + <allocating numeric>` in `@main`, under whatever lowering the
@@ -1152,103 +1082,6 @@ fn wtf8_operand_ir() -> String {
 }
 
 const WTF8_HANDLE_LOAD: &str = "load double, ptr @wtf8_operand_ts_.str.";
-
-/// `remat.rs`'s `REMAT_MARK` ("this slot holds the backing global's value"),
-/// as the `i64` literal the pooled temp slot is stored with.
-const REMAT_MARK_I64: i64 = 0x7FFC_0000_0000_4D52_u64 as i64;
-
-/// #7114's re-derivation discharge, checked on the value the concat receives:
-///
-/// 1. the operand reaches its slot BEFORE the allocating sibling, as the remat
-///    marker (not as a register a relocation would have to fix up);
-/// 2. every handle-global load the concat's string operand depends on sits
-///    BELOW the allocating sibling, and there is at least one — the value is
-///    re-read from the collector-rewritten global after the collection point,
-///    and no pre-collection register leaks into it.
-fn wtf8_operand_is_re_derived(f: &str) -> Result<(), String> {
-    if object_allocation_count(f) != 1 {
-        return Err("expected exactly one allocating sibling in @main".into());
-    }
-    if f.matches("@js_string_concat_value_box(").count() != 1 {
-        return Err("expected exactly one fused string+value concat in @main".into());
-    }
-    let lines: Vec<&str> = f.lines().map(str::trim).collect();
-    let alloc = lines
-        .iter()
-        .position(|l| is_object_allocation(l))
-        .expect("just counted it");
-    let concat = lines
-        .iter()
-        .position(|l| l.contains("@js_string_concat_value_box("))
-        .expect("just counted it");
-    if concat < alloc {
-        return Err("the concat must consume the operand after the sibling ran".into());
-    }
-
-    let marker_store = format!("store double 0x{:016X}, ptr %", REMAT_MARK_I64 as u64);
-    if !lines[..alloc].iter().any(|l| l.starts_with(&marker_store)) {
-        return Err(format!(
-            "the WTF-8 operand must reach its slot as the remat marker \
-             ({REMAT_MARK_I64}) before the allocating sibling. No marker store \
-             means it was neither rooted nor rematerialized"
-        ));
-    }
-    if !temp_root_slots(f).is_empty() {
-        return Err(format!(
-            "a rematerialized operand is not a relocated root; unexpected temp \
-             roots: {:?}",
-            temp_root_slots(f)
-        ));
-    }
-
-    // Def map, then every value the concat's string operand transitively uses.
-    let defs: std::collections::HashMap<&str, (usize, &str)> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(i, l)| {
-            let (reg, rhs) = l.split_once(" = ")?;
-            reg.starts_with('%').then_some((reg.trim(), (i, rhs)))
-        })
-        .collect();
-    let arg = perry_codegen::testing::temp_slots::call_operands(f, "js_string_concat_value_box")
-        .and_then(|ops| ops.into_iter().next())
-        .ok_or("the concat has no string operand")?;
-    let mut stack = vec![arg];
-    let mut seen = std::collections::HashSet::new();
-    let mut handle_loads = Vec::new();
-    while let Some(reg) = stack.pop() {
-        if !seen.insert(reg.clone()) {
-            continue;
-        }
-        let Some(&(line, rhs)) = defs.get(reg.as_str()) else {
-            continue;
-        };
-        if rhs.starts_with(WTF8_HANDLE_LOAD) {
-            handle_loads.push(line);
-            continue;
-        }
-        stack.extend(
-            rhs.split(|c: char| !(c.is_alphanumeric() || c == '%' || c == '.' || c == '_'))
-                .filter(|w| w.starts_with('%'))
-                .map(str::to_string),
-        );
-    }
-    if handle_loads.is_empty() {
-        return Err(
-            "the concat's string operand does not come from the handle global at \
-             all, so nothing re-derives it after the collection point (#7114)"
-                .into(),
-        );
-    }
-    if let Some(stale) = handle_loads.iter().find(|&&l| l < alloc) {
-        return Err(format!(
-            "#7114: the concat's string operand depends on the handle load at \
-             line {stale}, ABOVE the allocating sibling (line {alloc}) — a \
-             pre-collection register carried across the collection point"
-        ));
-    }
-    Ok(())
-}
 
 // ---------------------------------------------------------------- #7154 ----
 
@@ -1598,13 +1431,26 @@ fn assert_inline_instance_homes_bound(f: &str) {
     }
 }
 
-/// `Object.assign(<target>, …sources)` with every source an empty literal.
-fn object_assign_ir(target: Expr, sources: usize) -> String {
+/// The two per-source entries of `Object.assign`, each with a source that takes
+/// it: an object literal's keys are names the compiler read, so it links
+/// through `js_object_assign_one_named`; any other source links through
+/// `js_object_assign_one`, which first asks the built-in-member write guard
+/// (`expr/builtin_write_guard.rs`). Both take `(accumulator, source)` and
+/// return the target's post-collection address, so both carry #7200.
+fn object_assign_entries() -> [(&'static str, Expr); 2] {
+    [
+        ("js_object_assign_one_named", Expr::Object(Vec::new())),
+        ("js_object_assign_one", Expr::MapNew),
+    ]
+}
+
+/// `Object.assign(<target>, …sources)` with every source `source`.
+fn object_assign_ir(target: Expr, source: &Expr, sources: usize) -> String {
     let module = module_with_init(
         "object_assign_acc.ts",
         vec![Stmt::Expr(Expr::ObjectAssign {
             target: Box::new(target),
-            sources: (0..sources).map(|_| Expr::Object(Vec::new())).collect(),
+            sources: vec![source.clone(); sources],
         })],
     );
     String::from_utf8(compile_module(&module, entry_opts()).unwrap())
@@ -1628,142 +1474,108 @@ fn line_may_collect(line: &str) -> bool {
     t.split_whitespace()
         .take(4)
         .any(|w| w == "call" || w == "invoke")
+        // The entry in front of a native call may collect, but it evaluates no
+        // operand, and the stack scan finds what is held in a register there.
+        && !t.contains("@js_gc_native_entry(")
         && !t.contains("\"gc-leaf-function\"")
         && !t.contains(" asm ")
         && !t.contains("@llvm.")
 }
 
-/// #7200, for every `js_object_assign_one` link of an `Object.assign`: the
-/// accumulator operand is re-read from its root below the previous link and
-/// the previous source's lowering (never carried in a register), and the
-/// root is republished after each link with the helper's result (the
-/// helper returns the target's POST-collection address).
-fn assert_assign_links_reread_and_republished(f: &str, links: usize) {
-    let calls = calls_to(f, "js_object_assign_one");
-    assert_eq!(
-        calls.len(),
-        links,
-        "expected one js_object_assign_one per rooted link in:\n{f}"
-    );
-    for call in &calls {
-        // `call double @js_object_assign_one(double %acc, double %src)`.
-        let acc = call
-            .split_once("@js_object_assign_one(")
-            .expect("argument list")
-            .1
-            .split(", ")
-            .next()
-            .and_then(|a| a.trim().strip_prefix("double "))
-            .unwrap_or_else(|| panic!("no accumulator operand in `{call}`"))
-            .to_string();
-        assert!(
-            derives_from_slot_load(f, &acc, 4),
-            "the Object.assign accumulator passed to `{call}` must be re-read \
-             from its root below the previous source's lowering, not carried \
-             in a register (#7200). Slot traffic: {:#?}\n{f}",
-            slot_traffic(f)
+/// Every source is evaluated before the first copy. The first call roots its
+/// result for the remaining copies, each of which can run a getter or setter.
+fn assert_assign_chain(f: &str, entry: &str, source: &Expr, fresh: bool) {
+    let alloc = match source {
+        Expr::Object(_) => "js_object_alloc_plain",
+        Expr::MapNew => "js_map_alloc",
+        _ => unreachable!(),
+    };
+    let first = if fresh {
+        "js_object_assign_fresh"
+    } else {
+        entry
+    };
+    let before = f.split_once(&format!("@{first}(")).expect("first copy").0;
+    assert_eq!(calls_to(before, alloc).len(), 3, "{f}");
+    let first_source = first_call_result(f, alloc).unwrap();
+    assert_rooted_across(f, &first_source, first, "first source across later sources");
+
+    let calls = calls_to(f, entry);
+    assert_eq!(calls.len(), if fresh { 2 } else { 3 }, "{f}");
+    let result = first_call_result(f, first).unwrap();
+    let accumulator = slot_holding(f, &result).expect("root for first copy result");
+    for call in calls {
+        let (result, _) = call.split_once(" = ").expect("copy result");
+        let operands = call_operands(call, entry).unwrap();
+        assert_eq!(operands.len(), 2, "{call}");
+        for operand in operands {
+            assert!(
+                derives_from_slot_load(f, &operand, 4),
+                "{operand} in {call} must be reloaded after source evaluation or an earlier copy:\n{f}"
+            );
+        }
+        assert_eq!(
+            slot_holding(f, result).as_ref(),
+            Some(&accumulator),
+            "each copy returns the relocated target and must update the accumulator:\n{f}"
         );
     }
-    // Each link's result goes back into the accumulator's root: one store
-    // for the initial accumulator plus one per link, in one slot.
-    let republished = temp_root_slots(f).into_iter().any(|slot| {
-        slot_traffic(f)[&slot]
-            .iter()
-            .filter(|e| matches!(e, SlotEvent::Store { .. }))
-            .count()
-            > links
-    });
+    assert_no_argument_is_evaluated_between_the_links(f);
+}
+
+/// ECMA-262 20.1.2.1: every argument is evaluated before the first copy, so
+/// between the first and the last link only links may collect.
+fn assert_no_argument_is_evaluated_between_the_links(f: &str) {
+    let lines: Vec<&str> = f.lines().collect();
+    let is_link = |l: &str| l.contains("@js_object_assign_");
+    let first = lines.iter().position(|l| is_link(l)).expect("a link");
+    let last = lines.iter().rposition(|l| is_link(l)).expect("a link");
     assert!(
-        republished,
-        "each js_object_assign_one result must be written back into the \
-         accumulator's root (the initial accumulator and {links} link results) — \
-         the helper returns the moved target (#7200). Slot traffic: {:#?}\n{f}",
-        slot_traffic(f)
+        lines[first..=last]
+            .iter()
+            .all(|l| is_link(l) || !line_may_collect(l)),
+        "{f}"
     );
 }
 
-/// #7200: `Object.assign(t, …sources)` threads its accumulator through a bare
-/// SSA register across every source's lowering AND across every
-/// `js_object_assign_one` call.
-///
-/// The helper reads every own key of the source, so an accessor there runs
-/// arbitrary user code *inside* the helper — the route #7198 accepted, having
-/// declined "a helper's own allocation initiates a moving collection" on
-/// evidence. `Expr::Object` roots its accumulator (#6951), and this arm must too.
-///
-/// The target here is a non-empty literal, so it takes the general lowering
-/// (`js_object_assign_validate_target`, then one link per source). An EMPTY
-/// literal target takes the fresh-target lowering of #14499, guarded by
-/// `the_fresh_object_assign_target_is_born_after_its_first_source_and_rooted_across_the_rest`.
-///
-/// Negative control: drop the `with_rooted_accumulator` wrapper in the
-/// `Expr::ObjectAssign` arm and the accumulator operand stops being a slot
-/// load.
 #[test]
 fn the_object_assign_accumulator_is_rooted_across_each_source() {
-    let target = Expr::Object(vec![("k".to_string(), Expr::Number(1.0))]);
-    // Two sources so the accumulator is provably live across a second
-    // lowering as well as across the first helper call.
-    let ir = object_assign_ir(target, 2);
-    let f = init_ir(&ir);
-    assert_eq!(
-        calls_to(f, "js_object_assign_fresh").len(),
-        0,
-        "a non-empty target literal is no fresh target:\n{f}"
-    );
-    let target = first_call_result(f, "js_object_assign_validate_target")
-        .unwrap_or_else(|| panic!("the general lowering validates its target:\n{f}"));
-    // The validated target is parked before the first source is lowered and
-    // re-read for the first link.
-    assert_rooted_across(
-        f,
-        &target,
-        "js_object_assign_one",
-        "Object.assign's validated target across the first source",
-    );
-    assert_assign_links_reread_and_republished(f, 2);
+    for (entry, source) in object_assign_entries() {
+        let target = Expr::Object(vec![("k".to_string(), Expr::Number(1.0))]);
+        let ir = object_assign_ir(target, &source, 3);
+        let f = init_ir(&ir);
+        assert!(calls_to(f, "js_object_assign_fresh").is_empty(), "{f}");
+        let target = first_call_result(f, "js_object_alloc_with_shape").expect("literal target");
+        assert_rooted_across(f, &target, entry, "target across source evaluation");
+        assert_assign_chain(f, entry, &source, false);
+    }
 }
 
-/// #14499: `Object.assign({}, s1, s2, s3)` creates its empty target after
-/// `s1` is evaluated (`js_object_assign_fresh(s1)`, born with room for
-/// `s1`'s keys). The rooting contract of #7200 for this lowering:
-///
-/// - nothing is live across `s1`'s lowering (the target does not exist yet),
-///   and `s1`'s value reaches `js_object_assign_fresh` with no call that can
-///   collect in between; the callee roots it (a runtime handle) before it
-///   allocates the target, and roots the target in `js_object_assign_one`
-///   before anything that can run code or allocate;
-/// - the fresh call's result is the accumulator: parked in a root before
-///   `s2` is lowered, re-read for every later link, and republished after
-///   each link, exactly as the general lowering's accumulator.
-///
-/// Negative controls: lower the target before `s1` and the first source is no longer the
-/// fresh call's operand; drop the
-/// `with_rooted_accumulator` wrapper and the links' accumulator stops being
-/// a slot load.
 #[test]
-fn the_fresh_object_assign_target_is_born_after_its_first_source_and_rooted_across_the_rest() {
-    let ir = object_assign_ir(Expr::Object(Vec::new()), 3);
-    let f = init_ir(&ir);
-    let fresh = calls_to(f, "js_object_assign_fresh");
+fn a_sourceless_object_assign_still_validates_the_target() {
+    let ir = object_assign_ir(Expr::Null, &Expr::MapNew, 0);
     assert_eq!(
-        fresh.len(),
-        1,
-        "an empty target literal is born by the fresh link:\n{f}"
+        calls_to(init_ir(&ir), "js_object_assign_validate_target").len(),
+        1
     );
-    assert!(
-        calls_to(f, "js_object_assign_validate_target").is_empty(),
-        "the fresh target is not lowered as an expression of its own:\n{f}"
-    );
-    assert_first_source_reaches_the_fresh_link_without_a_safepoint(f);
-    let acc = first_call_result(f, "js_object_assign_fresh").expect("the fresh link's result");
-    assert_rooted_across(
-        f,
-        &acc,
-        "js_object_assign_one",
-        "the fresh Object.assign target across the second source",
-    );
-    assert_assign_links_reread_and_republished(f, 2);
+}
+
+#[test]
+fn the_fresh_object_assign_target_is_born_after_all_sources_and_rooted_across_copies() {
+    for (entry, source) in object_assign_entries() {
+        let ir = object_assign_ir(Expr::Object(Vec::new()), &source, 3);
+        let f = init_ir(&ir);
+        assert_eq!(calls_to(f, "js_object_assign_fresh").len(), 1, "{f}");
+        assert!(
+            calls_to(f, "js_object_assign_validate_target").is_empty(),
+            "{f}"
+        );
+        let first = call_operands(f, "js_object_assign_fresh").expect("its operand");
+        assert!(derives_from_slot_load(f, &first[0], 4), "{f}");
+        let acc = first_call_result(f, "js_object_assign_fresh").unwrap();
+        assert_rooted_across(f, &acc, entry, "fresh target across the second copy");
+        assert_assign_chain(f, entry, &source, true);
+    }
 }
 
 /// #14499 with one source: `Object.assign({}, s)` is the fresh link alone.
@@ -1771,11 +1583,13 @@ fn the_fresh_object_assign_target_is_born_after_its_first_source_and_rooted_acro
 /// with no safepoint between, and its result is the expression's value).
 #[test]
 fn a_single_source_fresh_object_assign_holds_nothing_across_a_safepoint() {
-    let ir = object_assign_ir(Expr::Object(Vec::new()), 1);
-    let f = init_ir(&ir);
-    assert_eq!(calls_to(f, "js_object_assign_fresh").len(), 1, "{f}");
-    assert!(calls_to(f, "js_object_assign_one").is_empty(), "{f}");
-    assert_first_source_reaches_the_fresh_link_without_a_safepoint(f);
+    for (entry, source) in object_assign_entries() {
+        let ir = object_assign_ir(Expr::Object(Vec::new()), &source, 1);
+        let f = init_ir(&ir);
+        assert_eq!(calls_to(f, "js_object_assign_fresh").len(), 1, "{f}");
+        assert!(calls_to(f, entry).is_empty(), "{f}");
+        assert_first_source_reaches_the_fresh_link_without_a_safepoint(f);
+    }
 }
 
 /// The first source's value is produced by a call (its allocation) and

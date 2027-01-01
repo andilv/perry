@@ -28,6 +28,8 @@ mod instructions;
 #[cfg(feature = "analyzer")]
 mod local_key;
 #[cfg(feature = "analyzer")]
+mod native_births;
+#[cfg(feature = "analyzer")]
 mod record_census;
 #[cfg(feature = "analyzer")]
 mod rules;
@@ -39,17 +41,17 @@ pub mod throw_class;
 #[cfg(feature = "analyzer")]
 pub use archive::build_graph;
 #[cfg(feature = "analyzer")]
-pub use graph::{classify, without_indirect_seeds, Classification, Graph, Mode, Node, Stats};
+pub use graph::{Classification, Graph, Mode, Node, Stats, classify, without_indirect_seeds};
 #[cfg(feature = "analyzer")]
-pub use rules::{load_rules, Rule, SEEDS};
+pub use rules::{Rule, SEEDS, load_rules};
 #[cfg(feature = "analyzer")]
 pub use table::shadowed_symbols;
 pub use table::{
-    parse_table, read_table, write_table, Class, Entry, PassSource, Table, ThrowClass,
+    Class, Entry, PassSource, Table, ThrowClass, parse_table, read_table, write_table,
 };
 
 #[cfg(feature = "analyzer")]
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 #[cfg(feature = "analyzer")]
 use std::path::{Path, PathBuf};
 
@@ -67,6 +69,7 @@ pub fn analyze(
 ) -> Result<(Graph, Classification)> {
     let g = build_graph(archives)?;
     let mut res = classify(&g, rules, Some(root))?;
+    native_births::mark(&g, &mut res)?;
     let shadow = shadowed_symbols(root)?;
     for (name, row) in &mut res.table {
         if shadow.contains(name) {

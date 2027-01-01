@@ -48,12 +48,18 @@ pub(crate) extern "C" fn global_this_array_thunk(
     crate::value::js_nanbox_pointer(arr as i64)
 }
 
-pub(crate) extern "C" fn global_this_string_thunk(
+/// `String` as a value. `String()` is `""` and `String(undefined)` is
+/// `"undefined"`, so the body takes its arguments in place.
+pub(crate) unsafe extern "C" fn global_this_string_thunk(
     _closure: *const crate::closure::ClosureHeader,
     _this: crate::closure::JsThis,
-    value: f64,
+    args: *const f64,
+    len: usize,
 ) -> f64 {
-    let string_ptr = crate::builtins::js_string_coerce(value);
+    let string_ptr = match unsafe { super::array_error::native_args(args, len) }.first() {
+        Some(&value) => crate::builtins::js_string_coerce(value),
+        None => crate::string::js_string_from_bytes(b"".as_ptr(), 0),
+    };
     crate::value::js_nanbox_string(string_ptr as i64)
 }
 
@@ -74,22 +80,43 @@ pub(crate) extern "C" fn global_this_object_thunk(
     crate::object::js_object_coerce(value)
 }
 
+/// The first argument, which Node requires: an explicit `undefined` is one,
+/// an absent one throws.
+fn required_argument(args: &[f64], name: &str) -> f64 {
+    let Some(&value) = args.first() else {
+        crate::fs::validate::throw_type_error_with_code(
+            &format!("The \"{name}\" argument must be specified"),
+            "ERR_MISSING_ARGS",
+        )
+    };
+    value
+}
+
 pub(crate) extern "C" fn global_this_structured_clone_thunk(
     _closure: *const crate::closure::ClosureHeader,
     _this: crate::closure::JsThis,
-    value: f64,
-    options: f64,
+    args: *const f64,
+    argc: usize,
 ) -> f64 {
+    let args = unsafe { super::array_error::native_args(args, argc) };
+    // Node passes the whole sentence as the name, so its message holds it twice.
+    let value = required_argument(args, "The value argument must be specified");
+    let undefined = f64::from_bits(crate::value::TAG_UNDEFINED);
     // The direct call's body (`js_structured_clone_with_options`): a value
     // call honours `{ transfer }` exactly as `structuredClone(v, o)` does.
-    crate::thread_hook_slots::structured_clone(value, options)
+    crate::thread_hook_slots::structured_clone(value, args.get(1).copied().unwrap_or(undefined))
 }
 
 pub(crate) extern "C" fn global_this_atob_thunk(
     _closure: *const crate::closure::ClosureHeader,
     _this: crate::closure::JsThis,
-    value: f64,
+    args: *const f64,
+    argc: usize,
 ) -> f64 {
+    let value = required_argument(
+        unsafe { super::array_error::native_args(args, argc) },
+        "input",
+    );
     let decoded = crate::string::js_atob(value);
     crate::value::js_nanbox_string(decoded as i64)
 }
@@ -97,8 +124,13 @@ pub(crate) extern "C" fn global_this_atob_thunk(
 pub(crate) extern "C" fn global_this_btoa_thunk(
     _closure: *const crate::closure::ClosureHeader,
     _this: crate::closure::JsThis,
-    value: f64,
+    args: *const f64,
+    argc: usize,
 ) -> f64 {
+    let value = required_argument(
+        unsafe { super::array_error::native_args(args, argc) },
+        "input",
+    );
     let encoded = crate::string::js_btoa(value);
     crate::value::js_nanbox_string(encoded as i64)
 }
@@ -187,9 +219,9 @@ pub(crate) extern "C" fn math_round_thunk(
 ///     `1.0` in f64, so `floor` yields 1 — but the true value is < 0.5 and must
 ///     round to +0.
 ///   * large odd integers where `x + 0.5 == x` loses the `.5`.
-/// Rounding via `r = floor(x)` then comparing the *exact* fractional part
-/// `x - r` against 0.5 avoids the pre-rounding of the `+ 0.5` add. Half rounds
-/// toward +∞ (the larger integer), and the `[-0.5, -0)` band returns -0.
+///     Rounding via `r = floor(x)` then comparing the *exact* fractional part
+///     `x - r` against 0.5 avoids the pre-rounding of the `+ 0.5` add. Half rounds
+///     toward +∞ (the larger integer), and the `[-0.5, -0)` band returns -0.
 pub(crate) fn js_math_round_value(x: f64) -> f64 {
     if x == 0.0 || x.is_nan() || x.is_infinite() {
         return x;
@@ -283,11 +315,7 @@ fn math_extremum_of(len: usize, value: impl Fn(usize) -> f64, max: bool) -> f64 
             result = n;
         }
     }
-    if saw_nan {
-        f64::NAN
-    } else {
-        result
-    }
+    if saw_nan { f64::NAN } else { result }
 }
 
 /// `Math.min`: takes its arguments in place (`FN_REST_NATIVE_ARGS`).
@@ -432,19 +460,18 @@ pub(crate) extern "C" fn global_this_unescape_thunk(
 // `Object`/`String` already have dedicated thunks above; these mirror the
 // bare-call HIR lowering (`Expr::NumberCoerce` / `Expr::BooleanCoerce`) so
 // `const N = Number; N("42")` and `const B = Boolean; B(0)` match Node.
-pub(crate) extern "C" fn global_this_number_thunk(
+/// `Number()` is 0 and `Number(undefined)` is NaN, so the body takes its
+/// arguments in place.
+pub(crate) unsafe extern "C" fn global_this_number_thunk(
     _closure: *const crate::closure::ClosureHeader,
     _this: crate::closure::JsThis,
-    value: f64,
+    args: *const f64,
+    len: usize,
 ) -> f64 {
-    let jsv = crate::value::JSValue::from_bits(value.to_bits());
-    if jsv.is_undefined() {
-        // `Number()` with no args returns 0; an explicit `undefined` arg → NaN.
-        // The closure-call path zero-fills missing args with TAG_UNDEFINED, so
-        // we can't distinguish — match the common `Number()` → 0 case.
-        return f64::from_bits(crate::value::JSValue::number(0.0).bits());
+    match unsafe { super::array_error::native_args(args, len) }.first() {
+        Some(&value) => crate::builtins::js_number_from_value(value),
+        None => 0.0,
     }
-    crate::builtins::js_number_from_value(value)
 }
 
 pub(crate) extern "C" fn global_this_boolean_thunk(
@@ -481,12 +508,16 @@ pub(crate) extern "C" fn global_this_symbol_thunk(
 }
 
 pub(crate) extern "C" fn global_this_error_capture_stack_trace_thunk(
-    _closure: *const crate::closure::ClosureHeader,
+    closure: *const crate::closure::ClosureHeader,
     _this: crate::closure::JsThis,
     target: f64,
     constructor_opt: f64,
 ) -> f64 {
-    crate::error::js_error_capture_stack_trace(target, constructor_opt)
+    // R-INTERP-NS: called by interpreted code, it writes for that code.
+    crate::dyn_eval_hooks::interp_write_scope(
+        crate::object::builtin_proto::interp_target(closure, target),
+        || crate::error::js_error_capture_stack_trace(target, constructor_opt),
+    )
 }
 
 /// #2904: `Error.isError(value)` thunk — delegates to the runtime duck-check.
@@ -520,13 +551,28 @@ pub extern "C-unwind" fn js_function_ctor_from_strings(
     args_ptr: *const f64,
     args_len: usize,
 ) -> f64 {
-    js_function_ctor_from_strings_impl(args_ptr, args_len)
+    direct_function(args_ptr, args_len)
 }
 
 #[unsafe(no_mangle)]
 #[cfg(panic = "abort")]
 pub extern "C" fn js_function_ctor_from_strings(args_ptr: *const f64, args_len: usize) -> f64 {
-    js_function_ctor_from_strings_impl(args_ptr, args_len)
+    direct_function(args_ptr, args_len)
+}
+
+/// A call that names `Function`: the build judged its text, so a mark on it
+/// (`crate::text_rule`) has done its work.
+fn direct_function(args_ptr: *const f64, args_len: usize) -> f64 {
+    let _ = crate::text_rule::enter();
+    js_function_ctor_from_strings_impl(args_ptr, args_len, None)
+}
+
+/// `Function(...)` or `new Function(...)` through the value, where the text
+/// passes the rule of `perry.permissions`. `args` is a plain copy, and is read
+/// before anything can allocate.
+pub(crate) fn function_from_value(args: &[f64]) -> f64 {
+    let entered = crate::text_rule::enter();
+    js_function_ctor_from_strings_impl(args.as_ptr(), args.len(), Some(entered))
 }
 
 /// #10424: CreateDynamicFunction applies ToString to every argument, left to
@@ -579,7 +625,11 @@ fn function_ctor_arg_strings(args_ptr: *const f64, args_len: usize) -> Vec<Strin
         .collect()
 }
 
-fn js_function_ctor_from_strings_impl(args_ptr: *const f64, args_len: usize) -> f64 {
+fn js_function_ctor_from_strings_impl(
+    args_ptr: *const f64,
+    args_len: usize,
+    entered: Option<crate::text_rule::Entered>,
+) -> f64 {
     let args_vec = function_ctor_arg_strings(args_ptr, args_len);
     let arg_str = |i: usize| -> &str { args_vec.get(i).map(String::as_str).unwrap_or("") };
     // depd `wrapfunction`: `new Function("fn","log","deprecate","message",
@@ -607,6 +657,9 @@ fn js_function_ctor_from_strings_impl(args_ptr: *const f64, args_len: usize) -> 
                 return crate::value::js_nanbox_pointer(closure as i64);
             }
         }
+    }
+    if let Some(entered) = entered {
+        entered.check_function(&args_vec);
     }
     // #6559: unrecognized dynamic-Function shape → the scoped interpreter.
     // The generated source is parsed with perry-parser (the compiler's own
@@ -663,8 +716,7 @@ pub(crate) extern "C" fn global_this_function_call_thunk(
 fn function_call_thunk_impl(rest: f64) -> f64 {
     // A plain copy of the rest array's slots; the impl reads them before
     // anything can allocate, and roots them before running user code.
-    let values = global_this_rest_array_values(rest);
-    js_function_ctor_from_strings_impl(values.as_ptr(), values.len())
+    function_from_value(&global_this_rest_array_values(rest))
 }
 
 fn refuse_dynamic_function(args_len: usize, body: &str) -> ! {
@@ -673,6 +725,12 @@ fn refuse_dynamic_function(args_len: usize, body: &str) -> ! {
         "[perry] dynamic Function refused (AOT, dyn-eval feature off) — {} arg(s); body[..160]={:?}",
         args_len, preview
     );
+    throw_no_dynamic_code()
+}
+
+/// The TypeError of a function constructor that has no interpreter for its
+/// kind of function.
+pub(crate) fn throw_no_dynamic_code() -> ! {
     super::super::object_ops::throw_object_type_error(
         b"Function: dynamic code generation from a runtime string is not supported \
           in an ahead-of-time compiled binary",

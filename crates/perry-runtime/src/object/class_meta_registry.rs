@@ -2,7 +2,7 @@
 //! `extends Error`, `Symbol.hasInstance` / `Symbol.toStringTag` hooks
 //! (split out of `object/mod.rs`, behavior-preserving).
 
-use crate::fast_hash::{new_ptr_hash_map, new_ptr_hash_set, PtrHashMap, PtrHashSet};
+use crate::fast_hash::{PtrHashMap, PtrHashSet, new_ptr_hash_map, new_ptr_hash_set};
 use crate::object::class_image::{self, ImageTable, PARENT_DENSE_CAP};
 use crate::registry_latch::RegistryLatch;
 use std::sync::RwLock;
@@ -303,7 +303,7 @@ static EXTENDS_ERROR_LATCH: RegistryLatch = RegistryLatch::new();
 
 /// Register a class-level `Symbol.hasInstance` hook.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_register_class_has_instance(class_id: u32, func_ptr: i64) {
+pub(crate) unsafe extern "C" fn js_register_class_has_instance(class_id: u32, func_ptr: i64) {
     HAS_INSTANCE_LATCH.arm();
     let mut registry = CLASS_HAS_INSTANCE_REGISTRY.write().unwrap();
     if registry.is_none() {
@@ -317,7 +317,7 @@ pub unsafe extern "C" fn js_register_class_has_instance(class_id: u32, func_ptr:
 
 /// Register a class-level `Symbol.toStringTag` getter hook.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_register_class_to_string_tag(class_id: u32, func_ptr: i64) {
+pub(crate) unsafe extern "C" fn js_register_class_to_string_tag(class_id: u32, func_ptr: i64) {
     TO_STRING_TAG_LATCH.arm();
     let mut registry = CLASS_TO_STRING_TAG_REGISTRY.write().unwrap();
     if registry.is_none() {

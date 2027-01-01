@@ -39,6 +39,9 @@ struct ObjectMetadata {
     external_finalizer: Option<FinalizerRecord>,
     finalizers: Vec<FinalizerRecord>,
     type_tag: Option<NapiTypeTag>,
+    /// The native class whose `[[Construct]]` made the object
+    /// (`NativeCallbackRecord::class`).
+    class: Option<usize>,
 }
 
 mod finalizer_storage {
@@ -118,6 +121,18 @@ fn object_owner(env: NapiEnv, value: NapiValue) -> Result<usize, NapiStatus> {
     owner_from_bits(bits).ok_or(NapiStatus::ObjectExpected)
 }
 
+pub(super) fn set_class(object: u64, class: usize) {
+    if let Some(owner) = owner_from_bits(object) {
+        with_metadata(owner, true, |metadata| metadata.class = Some(class));
+    }
+}
+
+pub(super) fn is_of_class(object: u64, class: usize) -> bool {
+    owner_from_bits(object)
+        .and_then(|owner| with_metadata(owner, false, |metadata| metadata.class == Some(class)))
+        .unwrap_or(false)
+}
+
 pub(crate) fn attach_external_finalizer(
     owner: usize,
     data: *mut c_void,
@@ -136,10 +151,10 @@ pub(crate) fn is_external_owner(owner: usize) -> bool {
 
 fn enqueue_metadata_finalizers(mut metadata: ObjectMetadata) {
     let mut callbacks = Vec::new();
-    if let Some(wrap) = metadata.wrap.take() {
-        if let Some(finalizer) = wrap.finalizer {
-            callbacks.push(finalizer);
-        }
+    if let Some(wrap) = metadata.wrap.take()
+        && let Some(finalizer) = wrap.finalizer
+    {
+        callbacks.push(finalizer);
     }
     if let Some(finalizer) = metadata.external_finalizer.take() {
         callbacks.push(finalizer);
@@ -198,7 +213,7 @@ pub(crate) fn has_pending_finalizers() -> bool {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_wrap(
+pub(crate) unsafe extern "C" fn napi_wrap(
     env: NapiEnv,
     object: NapiValue,
     native_object: *mut c_void,
@@ -233,7 +248,7 @@ pub unsafe extern "C" fn napi_wrap(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_unwrap(
+pub(crate) unsafe extern "C" fn napi_unwrap(
     env: NapiEnv,
     object: NapiValue,
     result: *mut *mut c_void,
@@ -243,7 +258,7 @@ pub unsafe extern "C" fn napi_unwrap(
     }
     let owner = match object_owner(env, object) {
         Ok(owner) => owner,
-        Err(status) => return set_status(env, status, "value must be an object"),
+        Err(_) => return set_status(env, NapiStatus::InvalidArg, "value must be an object"),
     };
     let data = with_metadata(owner, false, |metadata| {
         metadata.wrap.as_ref().map(|wrap| wrap.data)
@@ -257,28 +272,27 @@ pub unsafe extern "C" fn napi_unwrap(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_remove_wrap(
+pub(crate) unsafe extern "C" fn napi_remove_wrap(
     env: NapiEnv,
     object: NapiValue,
     result: *mut *mut c_void,
 ) -> NapiStatus {
-    if result.is_null() {
-        return set_status(env, NapiStatus::InvalidArg, "result must not be null");
-    }
     let owner = match object_owner(env, object) {
         Ok(owner) => owner,
-        Err(status) => return set_status(env, status, "value must be an object"),
+        Err(_) => return set_status(env, NapiStatus::InvalidArg, "value must be an object"),
     };
     let wrap = with_metadata(owner, false, |metadata| metadata.wrap.take()).flatten();
     let Some(wrap) = wrap else {
         return set_status(env, NapiStatus::InvalidArg, "object is not wrapped");
     };
-    *result = wrap.data as *mut c_void;
+    if !result.is_null() {
+        *result = wrap.data as *mut c_void;
+    }
     ok(env)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_add_finalizer(
+pub(crate) unsafe extern "C" fn napi_add_finalizer(
     env: NapiEnv,
     object: NapiValue,
     finalize_data: *mut c_void,
@@ -323,7 +337,7 @@ pub unsafe extern "C" fn napi_add_finalizer(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_get_value_external(
+pub(crate) unsafe extern "C" fn napi_get_value_external(
     env: NapiEnv,
     value: NapiValue,
     result: *mut *mut c_void,
@@ -345,7 +359,7 @@ pub unsafe extern "C" fn napi_get_value_external(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_type_tag_object(
+pub(crate) unsafe extern "C" fn napi_type_tag_object(
     env: NapiEnv,
     value: NapiValue,
     type_tag: *const NapiTypeTag,
@@ -372,7 +386,7 @@ pub unsafe extern "C" fn napi_type_tag_object(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn napi_check_object_type_tag(
+pub(crate) unsafe extern "C" fn napi_check_object_type_tag(
     env: NapiEnv,
     value: NapiValue,
     type_tag: *const NapiTypeTag,

@@ -36,12 +36,6 @@ pub fn module_to_features(module: &str) -> &'static [&'static str] {
         // spellings need the same feature for auto-optimized stdlib builds.
         "streams" | "stream/web" | "stream_web" => &["bundled-streams"],
 
-        // ── Web Fetch compatibility surface ───────────────────────────
-        // Node HTTP/HTTPS/HTTP2 are provided by perry-ext-http and need
-        // no perry-stdlib feature. node-fetch still uses the legacy
-        // umbrella for compatibility.
-        "node-fetch" => &["http-client"],
-
         // ── WebSocket ─────────────────────────────────────────────────
         // perry-ext-ws, Perry's own WebSocket engine (the global
         // `WebSocket` client), under its Perry-owned well-known key. npm
@@ -71,10 +65,6 @@ pub fn module_to_features(module: &str) -> &'static [&'static str] {
         // compiled-from-source package.
         "mysql2" | "mysql2/promise" => &[],
         "pg" => &[],
-        "better-sqlite3" => &["database-sqlite"],
-        // node:sqlite (#3183/#3184) shares the rusqlite-backed
-        // `database-sqlite` feature with better-sqlite3 — DatabaseSync /
-        // StatementSync route to the same `js_sqlite_*` runtime.
         "sqlite" | "bun:sqlite" => &["database-sqlite"],
         // tursodb (#424) lives in the external
         // `PerryTS/tursodb-bindings` repo (`bun add @perryts/tursodb`)
@@ -88,14 +78,6 @@ pub fn module_to_features(module: &str) -> &'static [&'static str] {
         "iroh" => &[],
 
         // ── Crypto ────────────────────────────────────────────────────
-        // bcrypt split off into its own `bundled-bcrypt` feature in
-        // v0.5.537 so the well-known flip can route it to
-        // perry-ext-bcrypt without taking the rest of the crypto
-        // surface offline. The `crypto` umbrella still includes
-        // bundled-bcrypt for backwards compat — programs that import
-        // bcrypt also typically use sha256/jwt/etc., which keeps the
-        // umbrella worthwhile.
-        "bcrypt" => &["bundled-bcrypt"],
         "crypto" => &["crypto"],
         // perry/updater's signature verification routes through
         // js_crypto_ed25519_verify in perry-stdlib::crypto, so importing
@@ -116,24 +98,10 @@ pub fn module_to_features(module: &str) -> &'static [&'static str] {
         // backwards-compat `--features compression` callers.
         "zlib" => &["compression-gzip"],
 
-        // ── Image processing (sharp) ──────────────────────────────────
-        // `image` umbrella retained for backwards-compat;
-        // per-binding gate is `bundled-sharp` (v0.5.551) so the
-        // well-known flip can route to perry-ext-sharp.
-        "sharp" => &["bundled-sharp"],
-
         // ── Scheduler (cron) ──────────────────────────────────────────
         // `scheduler` umbrella retained for backwards-compat;
         // per-binding gate is `bundled-cron` (v0.5.564) so the
         // well-known flip can route to perry-ext-cron. `node-cron`'s own
-        // ── argon2 ────────────────────────────────────────────────────
-        // argon2 split off into `bundled-argon2` (v0.5.537) — same
-        // reason as bcrypt above. Note: NATIVE_MODULES doesn't list
-        // `argon2` in v0.5.532's manifest because perry-stdlib's
-        // existing dispatch routes it through a different code path,
-        // but the feature mapping is still useful for future parity.
-        "argon2" => &["bundled-argon2"],
-
         // ── IDs (uuid / nanoid) ───────────────────────────────────────
         // No entries: the uuid binding (#10701) and the nanoid
         // binding (#10693) are gone, so `import "uuid"` /
@@ -180,7 +148,7 @@ pub fn compute_required_features(
             features.insert(*feat);
         }
     }
-    // Built-in `fetch()` / `node-fetch` and the WHATWG data types
+    // Built-in `fetch()` and the WHATWG data types
     // (`Headers` / `Request` / `Response` / `Blob`) use the Web Fetch
     // feature directly, without enabling Axios.
     if uses_fetch {
@@ -192,10 +160,6 @@ pub fn compute_required_features(
         features.insert("crypto");
     }
     features
-}
-
-pub(crate) fn reaches_bs3_owner(mut imports: impl Iterator<Item = impl AsRef<str>>) -> bool {
-    perry_hir::bs3_owner() && imports.any(|name| name.as_ref() == "better-sqlite3")
 }
 
 #[cfg(test)]
@@ -265,7 +229,6 @@ mod tests {
         assert!(module_to_features("http").is_empty());
         assert!(module_to_features("node:https").is_empty());
         assert!(module_to_features("http2").is_empty());
-        assert_eq!(module_to_features("node-fetch"), &["http-client"]);
     }
 
     #[test]
@@ -282,7 +245,6 @@ mod tests {
         }
         // sqlite is NOT part of that set — rusqlite is not a tokio driver
         // and the bundled module stays.
-        assert_eq!(module_to_features("better-sqlite3"), &["database-sqlite"]);
         assert_eq!(module_to_features("node:sqlite"), &["database-sqlite"]);
     }
 }

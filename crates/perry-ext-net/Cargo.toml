@@ -14,6 +14,8 @@ crate-type = ["rlib"]
 
 [dependencies]
 perry-ffi.workspace = true
+perry-tls-session.workspace = true
+perry-x509.workspace = true
 # No tokio and no tokio-rustls: every socket, listener and TLS session lives
 # on the agent's turnloop loop (`turnloop_io`, `turnloop_tls_io`). A thread
 # that does not own that loop posts its submissions to the thread that does
@@ -24,10 +26,13 @@ perry-ffi.workspace = true
 turnloop-tls.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
-rustls-pemfile.workspace = true
-# The workspace's DER parser, for OpenSSL's rules on a chain. `hazmat` only adds
-# the `Raw` profile, which reads what RFC 5280 forbids but servers present.
-x509-cert = { version = "0.3", default-features = false, features = ["hazmat"] }
+perry-codec.workspace = true
+# The session tickets of servers.
+ring = "0.17"
+# The `pfx` option and keys with a passphrase.
+p12 = "0.6"
+# HMAC-SHA1 is what PBKDF2 uses when an encrypted key names no other.
+pkcs5 = { version = "0.8", features = ["alloc", "pbes2", "sha1-insecure"] }
 
 [target.'cfg(unix)'.dependencies]
 # `dns.ADDRCONFIG` and IPv6 zone names for `connect`'s `lookup` answers.

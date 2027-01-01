@@ -10,6 +10,7 @@ fn param(id: u32, name: &str, ty: Type) -> Param {
         default: None,
         decorators: Vec::new(),
         is_rest: false,
+        optional: false,
         arguments_object: None,
     }
 }
@@ -283,7 +284,7 @@ fn typed_number_remainder_keeps_integer_check_and_ieee_fallback() {
     .unwrap();
     let ir = block.to_ir();
     assert!(
-        ir.contains("call double @perry_checked_number_remainder(double %arg10, double %capture)"),
+        ir.contains("call double @perry_checked_number_remainder(double %arg0, double %capture)"),
         "{ir}"
     );
     assert!(

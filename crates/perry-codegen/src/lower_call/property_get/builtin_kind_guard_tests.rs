@@ -17,9 +17,14 @@ const DISPATCH: &str = "call double @js_typed_feedback_native_call_method_by_id(
 /// (`expr/method_site.rs`), which a plain (non-builtin-named) call now takes.
 const SITE_MISS: &str = "call double @js_method_call_slow";
 
+/// The same miss for a key and argument count some builtin method has.
+const SITE_BUILTIN_MISS: &str = "call double @js_bm_";
+/// The site's lookup, one per emitted site.
+const SITE_PROBE: &str = "call double @perry_probe_get(";
+
 /// Does `ir` reach universal method dispatch, directly or behind a site?
 fn dispatches(ir: &str) -> bool {
-    ir.contains(DISPATCH) || ir.contains(SITE_MISS)
+    ir.contains(DISPATCH) || ir.contains(SITE_MISS) || ir.contains(SITE_BUILTIN_MISS)
 }
 const GET_TIME: &str = "call double @js_date_get_time(";
 
@@ -125,6 +130,29 @@ fn unproven_date_getter_reuses_the_time_value_from_the_check() {
 }
 
 #[test]
+fn a_user_method_of_a_builtin_name_takes_the_ordinary_method_site() {
+    // #10594: the non-builtin arm called the by-name dispatcher, which walks
+    // the receiver's chain by text on every call.
+    for (property, args) in [
+        ("getTime", vec![]),
+        ("toISOString", vec![]),
+        ("setTime", vec![Expr::Number(1.0)]),
+        ("toLocaleString", vec![]),
+        ("toFixed", vec![Expr::Number(2.0)]),
+        ("toSpliced", vec![Expr::Number(1.0)]),
+    ] {
+        let ir = main_ir(
+            "kind_guard_ordinary_site.ts",
+            vec![method_call(any_value(), property, args)],
+        );
+        assert!(
+            ir.matches(SITE_PROBE).count() == 1 && !ir.contains(DISPATCH),
+            "{property} on a receiver of another kind is one ordinary method site:\n{ir}"
+        );
+    }
+}
+
+#[test]
 fn unproven_date_setter_forwards_every_argument_on_both_arms() {
     let ir = main_ir(
         "kind_guard_set_utc_hours.ts",
@@ -222,14 +250,16 @@ fn unproven_flatten_and_splice_methods_keep_the_dense_helpers_behind_the_guard()
         );
     }
     assert_eq!(
-        ir.matches(DISPATCH).count(),
+        ir.matches(SITE_PROBE).count(),
         3,
-        "every call keeps a method-dispatch arm for a user method:\n{ir}"
+        "every call keeps an ordinary method site for a user method:\n{ir}"
     );
+    assert!(!ir.contains(DISPATCH), "{ir}");
 }
 
 #[test]
 fn unproven_reduce_right_with_three_arguments_is_plain_dispatch() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
     // Array.prototype.reduceRight's static lowering rejects three arguments,
     // but a user method may accept them: no guard, no compile error.
     let ir = main_ir(
@@ -382,9 +412,9 @@ fn unproven_date_receiver_asks_the_own_override_test_before_the_builtin() {
         "the guard must load its key from the interned string handle global:\n{ir}"
     );
     assert_eq!(
-        ir.matches(DISPATCH).count(),
+        ir.matches(SITE_PROBE).count(),
         1,
-        "an own getTime and a non-Date receiver share the one dispatch arm:\n{ir}"
+        "an own getTime and a non-Date receiver share the one method site:\n{ir}"
     );
     assert_eq!(
         ir.matches(GET_TIME).count(),
@@ -403,8 +433,8 @@ fn unproven_date_receiver_asks_the_own_override_test_before_the_builtin() {
     crate::testing::temp_slots::assert_rooted_across(
         &ir,
         &recv,
-        "js_typed_feedback_native_call_method_by_id",
-        "the dispatch arm below the own-override test",
+        "js_method_call_slow",
+        "the method site below the own-override test",
     );
 }
 
@@ -414,12 +444,16 @@ fn unproven_date_setter_roots_its_argument_across_the_own_override_test() {
     // call that may collect, so it is rooted, and the builtin reads it from the root.
     let ir = main_ir(
         "kind_guard_own_set_utc_hours.ts",
-        vec![method_call(any_value(), "setUTCHours", vec![any_value()])],
+        vec![method_call(
+            any_value(),
+            "setUTCHours",
+            vec![Expr::Array(vec![Expr::Undefined], Default::default())],
+        )],
     );
     let results = call_results(&ir, MAKE);
-    assert_eq!(results.len(), 2, "receiver and argument:\n{ir}");
+    assert_eq!(results.len(), 1, "the receiver:\n{ir}");
     assert!(
-        crate::testing::temp_slots::temp_root_slot_holding(&ir, &results[1]).is_some(),
+        crate::testing::temp_slots::temp_root_slots(&ir).len() >= 2,
         "the argument must be rooted across the own-override test:\n{ir}"
     );
     assert!(
@@ -432,6 +466,60 @@ fn unproven_date_setter_roots_its_argument_across_the_own_override_test() {
         "js_date_apply_setter",
         "the setter below the own-override test",
     );
+}
+
+#[test]
+fn an_argument_that_runs_code_comes_after_the_read_of_the_method() {
+    let _repeated = crate::testing::RepeatedTopLevel::pin();
+    for method in ["setUTCHours", "toSorted"] {
+        let ir = main_ir(
+            "kind_guard_lookup_first.ts",
+            vec![method_call(any_value(), method, vec![any_value()])],
+        );
+        let argument = ir.rfind(&format!("@{MAKE}(")).expect("the argument");
+        let lookup = ir.find("@js_method_lookup(").expect("the lookup");
+        let call = ir.find("@js_method_call_split(").expect("the call");
+        assert!(lookup < argument && argument < call, "{method}:\n{ir}");
+    }
+}
+
+fn closure(body: Vec<Stmt>) -> Expr {
+    Expr::Closure {
+        type_params: Vec::new(),
+        byte_offset: 0,
+        func_id: 0,
+        params: vec![],
+        return_type: Type::Any,
+        body,
+        captures: vec![],
+        mutable_captures: vec![],
+        captures_this: false,
+        captures_new_target: false,
+        construct_only: false,
+        enclosing_class: None,
+        is_arrow: false,
+        is_async: false,
+        is_generator: false,
+        is_strict: false,
+    }
+}
+
+/// A known array's guard asks before the arguments and its entry reads no
+/// member, so the call needs no lookup.
+#[test]
+fn a_known_array_keeps_its_entry_for_any_argument() {
+    let map = |arg: Expr| {
+        let array = Expr::Array(vec![Expr::Number(1.0)], Default::default());
+        main_ir(
+            "known_array_map.ts",
+            vec![method_call(array, "map", vec![arg])],
+        )
+    };
+    for arg in [closure(vec![Stmt::Expr(any_value())]), any_value()] {
+        let ir = map(arg);
+        assert!(ir.contains("@js_array_map("), "{ir}");
+        assert!(!ir.contains("@js_method_lookup("), "{ir}");
+    }
 }
 
 #[test]

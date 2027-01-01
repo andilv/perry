@@ -306,6 +306,7 @@ fn should_enable_react_automatic_jsx(name: &str, ast_module: &ast::Module) -> bo
         return false;
     }
 
+    let name = name.replace('\\', "/");
     has_react_ecosystem_import
         || name.contains("node_modules/@tanstack/react-")
         || name.contains("node_modules/@tanstack/react-router/")
@@ -342,6 +343,36 @@ fn enable_react_automatic_jsx(module: &mut Module, ctx: &mut LoweringContext) {
 /// value can seed that binding instead of a later var pre-scan creating a
 /// separate, undefined local that shadows it. The statement walker deliberately
 /// descends through blocks/loops/try/switch but not nested functions or classes.
+/// The mutable module local of a function declaration whose binding can hold
+/// another value, seeded with the function at module entry (hoisting).
+fn seed_function_binding(
+    ctx: &mut LoweringContext,
+    module: &mut Module,
+    func_name: &str,
+    func_id: crate::types::FuncId,
+    ident_span: swc_common::Span,
+    byte_offset: u32,
+    var_hoisted: bool,
+) {
+    let local_id = ctx
+        .lookup_local(func_name)
+        .unwrap_or_else(|| ctx.define_local(func_name.to_string(), Type::Any));
+    ctx.record_local_source_span(local_id, ident_span);
+    ctx.function_valued_locals.insert(local_id);
+    if var_hoisted {
+        ctx.var_hoisted_ids.insert(local_id);
+    }
+    module.init.push(Stmt::Let {
+        lexical: false,
+        byte_offset,
+        id: local_id,
+        name: func_name.to_string(),
+        ty: Type::Any,
+        mutable: true,
+        init: Some(Expr::FuncRef(func_id)),
+    });
+}
+
 fn collect_module_var_binding_names(ast_module: &ast::Module) -> HashSet<String> {
     let mut names = Vec::new();
     for item in &ast_module.body {
@@ -350,13 +381,13 @@ fn collect_module_var_binding_names(ast_module: &ast::Module) -> HashSet<String>
                 crate::lower_decl::collect_var_binding_names_from_stmt(stmt, &mut names);
             }
             ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(export_decl)) => {
-                if let ast::Decl::Var(var_decl) = &export_decl.decl {
-                    if var_decl.kind == ast::VarDeclKind::Var {
-                        for decl in &var_decl.decls {
-                            crate::lower_decl::collect_var_binding_names_from_pat(
-                                &decl.name, &mut names,
-                            );
-                        }
+                if let ast::Decl::Var(var_decl) = &export_decl.decl
+                    && var_decl.kind == ast::VarDeclKind::Var
+                {
+                    for decl in &var_decl.decls {
+                        crate::lower_decl::collect_var_binding_names_from_pat(
+                            &decl.name, &mut names,
+                        );
                     }
                 }
             }
@@ -408,42 +439,16 @@ pub fn lower_module_with_class_id_types_and_seed(
     resolved_types: Option<std::collections::HashMap<u32, Type>>,
     imported_class_fields: Option<&crate::ImportedClassFields>,
 ) -> Result<(Module, ClassId)> {
-    lower_module_with_class_id_types_seed_and_entry(
-        ast_module,
-        name,
-        source_file_path,
-        start_class_id,
-        resolved_types,
-        imported_class_fields,
-        None,
-        false,
-    )
-}
-
-/// Issue #444: variant that takes `is_entry_module` so `import.meta.main`
-/// resolves to `true` only inside the user-supplied entry TypeScript file
-/// (matching Node 24+ / Bun semantics). All other lowering callers go
-/// through the wrapper above with `is_entry_module=false`.
-pub fn lower_module_with_class_id_types_seed_and_entry(
-    ast_module: &ast::Module,
-    name: &str,
-    source_file_path: &str,
-    start_class_id: ClassId,
-    resolved_types: Option<std::collections::HashMap<u32, Type>>,
-    imported_class_fields: Option<&crate::ImportedClassFields>,
-    imported_class_accessors: Option<&crate::ImportedClassAccessors>,
-    is_entry_module: bool,
-) -> Result<(Module, ClassId)> {
     lower_module_full(
         ast_module,
         name,
         source_file_path,
         start_class_id,
-        resolved_types,
-        imported_class_fields,
-        imported_class_accessors,
-        is_entry_module,
-        false,
+        LowerOptions {
+            resolved_types,
+            imported_class_fields,
+            ..LowerOptions::default()
+        },
     )
 }
 
@@ -490,90 +495,87 @@ fn decl_init_is_proxy_new(decl: &ast::VarDeclarator) -> bool {
             ast::Expr::TsTypeAssertion(a) => e = &a.expr,
             ast::Expr::TsConstAssertion(a) => e = &a.expr,
             ast::Expr::New(new_expr) => {
-                return matches!(new_expr.callee.as_ref(), ast::Expr::Ident(i) if i.sym.as_ref() == "Proxy")
+                return matches!(new_expr.callee.as_ref(), ast::Expr::Ident(i) if i.sym.as_ref() == "Proxy");
             }
             _ => return false,
         }
     }
 }
 
-/// Issue #668: superset of the `_seed_and_entry` wrapper that also accepts
-/// `is_external_module`. Callers in `crates/perry/src/commands/compile/`
-/// pass `true` when the source file lives under any `node_modules/` segment
-/// so the require-literal compile error in `lower_call.rs` skips library
-/// code (which legitimately uses `require()` for deferred cycle breaks).
+/// What the caller knows about a module beyond its source.
+#[derive(Default)]
+pub struct LowerOptions<'a> {
+    pub resolved_types: Option<std::collections::HashMap<u32, Type>>,
+    pub imported_class_fields: Option<&'a crate::ImportedClassFields>,
+    pub imported_class_accessors: Option<&'a crate::ImportedClassAccessors>,
+    /// `import.meta.main` is `true` only inside the entry file the user
+    /// supplied (Node and Bun semantics).
+    pub is_entry_module: bool,
+    /// The source lives under a `node_modules/` segment: the require-literal
+    /// compile error in `lower_call.rs` skips library code, which legitimately
+    /// uses `require()` for deferred cycle breaks.
+    pub is_external_module: bool,
+    /// Names the selected platform supplies on globalThis. They suppress
+    /// unknown-identifier warnings; lexical shadowing and the runtime lookup
+    /// stay those of an undeclared global.
+    pub platform_globals: &'a [&'a str],
+    pub assign_class_fields: bool,
+    pub browser_code_type: Option<crate::BrowserCodeType>,
+}
+
 pub fn lower_module_full(
     ast_module: &ast::Module,
     name: &str,
     source_file_path: &str,
     start_class_id: ClassId,
-    resolved_types: Option<std::collections::HashMap<u32, Type>>,
-    imported_class_fields: Option<&crate::ImportedClassFields>,
-    imported_class_accessors: Option<&crate::ImportedClassAccessors>,
-    is_entry_module: bool,
-    is_external_module: bool,
+    options: LowerOptions<'_>,
 ) -> Result<(Module, ClassId)> {
-    lower_module_full_with_platform_globals(
-        ast_module,
-        name,
-        source_file_path,
-        start_class_id,
-        resolved_types,
-        imported_class_fields,
-        imported_class_accessors,
-        is_entry_module,
-        is_external_module,
-        &[],
-        false,
-    )
+    let class_ids = crate::ClassIds::sequential(start_class_id);
+    let module =
+        lower_module_full_with_class_ids(ast_module, name, source_file_path, &class_ids, options)?;
+    Ok((module, class_ids.next_sequential()))
 }
 
-/// Lower with names supplied on globalThis by the selected platform (#9745).
-/// These names suppress unknown-identifier warnings while retaining ordinary
-/// lexical shadowing and the same runtime lookup as an undeclared global.
 /// ESM [[RequestedModules]] of a module: static import / re-export
-/// specifiers in source order, type-only declarations excluded.
-fn requested_modules(ast_module: &ast::Module) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+/// requests in source order, type-only declarations excluded.
+fn requested_modules(ast_module: &ast::Module) -> Vec<ModuleRequest> {
+    let mut out: Vec<ModuleRequest> = Vec::new();
     for item in &ast_module.body {
         let ast::ModuleItem::ModuleDecl(decl) = item else {
             continue;
         };
-        let src = match decl {
-            ast::ModuleDecl::Import(import) if !import.type_only => &import.src,
-            ast::ModuleDecl::ExportAll(export) if !export.type_only => &export.src,
+        let (src, deferred) = match decl {
+            ast::ModuleDecl::Import(import) if !import.type_only => {
+                (&import.src, import.phase == ast::ImportPhase::Defer)
+            }
+            ast::ModuleDecl::ExportAll(export) if !export.type_only => (&export.src, false),
             ast::ModuleDecl::ExportNamed(export) if !export.type_only => match &export.src {
-                Some(src) => src,
+                Some(src) => (src, false),
                 None => continue,
             },
             _ => continue,
         };
-        let spec = src.value.as_str().unwrap_or("").to_string();
-        if !out.contains(&spec) {
-            out.push(spec);
+        let request = ModuleRequest {
+            specifier: src.value.as_str().unwrap_or("").to_string(),
+            deferred,
+        };
+        if !out.contains(&request) {
+            out.push(request);
         }
     }
     out
 }
 
-pub fn lower_module_full_with_platform_globals(
+/// Lower one module of a program, whose classes take their ids from the
+/// program's numbering.
+pub fn lower_module_full_with_class_ids(
     ast_module: &ast::Module,
     name: &str,
     source_file_path: &str,
-    start_class_id: ClassId,
-    resolved_types: Option<std::collections::HashMap<u32, Type>>,
-    imported_class_fields: Option<&crate::ImportedClassFields>,
-    imported_class_accessors: Option<&crate::ImportedClassAccessors>,
-    is_entry_module: bool,
-    is_external_module: bool,
-    platform_globals: &[&str],
-    assign_class_fields: bool,
-) -> Result<(Module, ClassId)> {
-    lower_module_full_with_browser_context(
-        ast_module,
-        name,
-        source_file_path,
-        start_class_id,
+    class_ids: &crate::ClassIds,
+    options: LowerOptions<'_>,
+) -> Result<Module> {
+    let LowerOptions {
         resolved_types,
         imported_class_fields,
         imported_class_accessors,
@@ -581,25 +583,11 @@ pub fn lower_module_full_with_platform_globals(
         is_external_module,
         platform_globals,
         assign_class_fields,
-        None,
-    )
-}
-
-pub fn lower_module_full_with_browser_context(
-    ast_module: &ast::Module,
-    name: &str,
-    source_file_path: &str,
-    start_class_id: ClassId,
-    resolved_types: Option<std::collections::HashMap<u32, Type>>,
-    imported_class_fields: Option<&crate::ImportedClassFields>,
-    imported_class_accessors: Option<&crate::ImportedClassAccessors>,
-    is_entry_module: bool,
-    is_external_module: bool,
-    platform_globals: &[&str],
-    assign_class_fields: bool,
-    browser_code_type: Option<crate::BrowserCodeType>,
-) -> Result<(Module, ClassId)> {
+        browser_code_type,
+    } = options;
+    let native_mode = crate::native_mode::check_module(ast_module, source_file_path)?;
     let _destruct_names = crate::lower_patterns::DestructNumbering::begin();
+    crate::patched_builtins::begin_direct_calls(source_file_path);
     #[cfg(feature = "native-frontend-host")]
     let native_facts = super::native_compiled_module::parse(ast_module, source_file_path);
     if browser_code_type.is_some() && !crate::NATIVE_FRONTEND_HOST {
@@ -639,6 +627,8 @@ pub fn lower_module_full_with_browser_context(
     let ast_module = specialized.as_ref().unwrap_or(ast_module);
     let folded = super::builder_fold::fold_builder_sequences(ast_module);
     let ast_module = folded.as_ref().unwrap_or(ast_module);
+    let named_keys = crate::lower_decl::constant_member_keys::name_constant_member_keys(ast_module);
+    let ast_module = named_keys.as_ref().unwrap_or(ast_module);
     let declared_statics = assign_class_fields
         .then(|| crate::lower_decl::class_field_assign::declare_uninitialized_statics(ast_module))
         .flatten();
@@ -651,8 +641,7 @@ pub fn lower_module_full_with_browser_context(
     // #7177: salt on the module NAME (checkout-invariant), not the absolute
     // source path, so the same source compiled from two directories emits the
     // same `__perry_cap_*` symbols.
-    let mut ctx =
-        LoweringContext::with_class_id_start_salted(source_file_path, name, start_class_id);
+    let mut ctx = LoweringContext::with_class_ids_salted(source_file_path, name, class_ids);
     ctx.platform_globals
         .extend(platform_globals.iter().map(|name| (*name).to_string()));
     // Static imports are hoisted. Register `perry/native` type and value
@@ -678,6 +667,7 @@ pub fn lower_module_full_with_browser_context(
     ctx.is_entry_module = is_entry_module;
     ctx.is_external_module = is_external_module;
     ctx.assign_class_fields = assign_class_fields;
+    ctx.is_native_file = native_mode.is_some();
     ctx.browser_code_type = browser_code_type;
     if browser_code_type == Some(crate::BrowserCodeType::Script) {
         ctx.saw_global_this_expr = true;
@@ -702,6 +692,8 @@ pub fn lower_module_full_with_browser_context(
         Some(goal) => goal == crate::BrowserCodeType::Module,
         None => module_has_module_goal(ast_module, source_file_path) || ctx.native_syntactic_module,
     };
+    ctx.commonjs_locals = browser_code_type.is_none()
+        && (!ctx.module_goal_is_module || super::module_strict::is_commonjs_wrap(ast_module));
     ctx.current_strict = ctx.module_strict;
     if let Some(seed) = imported_class_fields {
         ctx.seed_imported_class_fields(seed);
@@ -710,6 +702,7 @@ pub fn lower_module_full_with_browser_context(
         ctx.seed_imported_class_accessors(seed);
     }
     let mut module = Module::new(name);
+    module.native_mode = native_mode;
     module.browser_code_type = browser_code_type;
     module_decl::record_type_augmentations(ast_module, &mut module);
     #[cfg(feature = "native-frontend-host")]
@@ -767,7 +760,16 @@ pub fn lower_module_full_with_browser_context(
     // Class definitions evaluated at most once keep their captured
     // environment with the class (`synthesize_class_captures`).
     ctx.run_once_class_spans = super::run_once::run_once_class_spans(ast_module);
+    (ctx.type_only_names, ctx.type_only_namespaces) = super::type_only_names::find(ast_module);
+    let early = super::early_class_use::spans(ast_module);
+    ctx.run_once_class_spans
+        .retain(|span| !early.contains(span));
+    let (declared, names) = super::class_names_outside::find(ast_module);
+    ctx.class_decls_named_outside = declared;
+    ctx.class_decl_names_any_depth
+        .retain(|name| !names.contains(name));
     ctx.construct_only_fn_spans = super::pre_scan::construct_only_fn_spans(ast_module);
+    ctx.cjs_this_reads = super::top_level_receiver::cjs_this_reads(ast_module);
 
     // Enum IIFEs over a fresh object are born from one image.
     ctx.enum_image_sites = super::enum_image::enum_image_sites(ast_module).sites;
@@ -810,10 +812,10 @@ pub fn lower_module_full_with_browser_context(
             }
             _ => None,
         };
-        if let Some(fn_decl) = fn_decl {
-            if fn_decl.function.body.is_some() {
-                functions_with_bodies.insert(fn_decl.ident.sym.to_string());
-            }
+        if let Some(fn_decl) = fn_decl
+            && fn_decl.function.body.is_some()
+        {
+            functions_with_bodies.insert(fn_decl.ident.sym.to_string());
         }
     }
 
@@ -861,12 +863,18 @@ pub fn lower_module_full_with_browser_context(
                     continue;
                 }
 
+                // A declared global function that the program may rebind
+                // (`declare function gc(): void; globalThis.gc = f`) is the
+                // global binding, not an external symbol: every read and call
+                // resolves it as an undeclared one does.
+                if crate::patched_builtins::global_function_patched(&func_name) {
+                    continue;
+                }
+
                 // No implementation exists - treat as external FFI declaration
                 // Extract parameter types for FFI signature
                 let param_types: Vec<Type> =
-                    perry_parser::function_parameter_patterns(&fn_decl.function)
-                        .map(|pat| extract_param_type_with_ctx(&pat, None))
-                        .collect();
+                    super::ambient::declared_parameter_types(&fn_decl.function);
 
                 // Extract return type
                 let return_type = fn_decl
@@ -895,23 +903,15 @@ pub fn lower_module_full_with_browser_context(
                 // order so duplicate function declarations leave the last
                 // function installed at entry, then let any source-position
                 // `var f = value` overwrite that same slot when it executes.
-                let local_id = ctx
-                    .lookup_local(&func_name)
-                    .unwrap_or_else(|| ctx.define_local(func_name.clone(), Type::Any));
-                ctx.record_local_source_span(local_id, fn_decl.ident.span);
-                ctx.function_valued_locals.insert(local_id);
-                if module_var_binding_names.contains(&func_name) {
-                    ctx.var_hoisted_ids.insert(local_id);
-                }
-                module.init.push(Stmt::Let {
-                    lexical: false,
-                    byte_offset: fn_decl.function.span.lo.0,
-                    id: local_id,
-                    name: func_name.clone(),
-                    ty: Type::Any,
-                    mutable: true,
-                    init: Some(Expr::FuncRef(func_id)),
-                });
+                seed_function_binding(
+                    &mut ctx,
+                    &mut module,
+                    &func_name,
+                    func_id,
+                    fn_decl.ident.span,
+                    fn_decl.function.span.lo.0,
+                    module_var_binding_names.contains(&func_name),
+                );
             }
 
             // Pre-register return type annotation for call-site type inference
@@ -937,16 +937,26 @@ pub fn lower_module_full_with_browser_context(
     for item in &ast_module.body {
         if let ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDefaultDecl(export_default)) =
             item
+            && let ast::DefaultDecl::Fn(fn_expr) = &export_default.decl
+            && let Some(ident) = &fn_expr.ident
+            && fn_expr.function.body.is_some()
         {
-            if let ast::DefaultDecl::Fn(fn_expr) = &export_default.decl {
-                if let Some(ident) = &fn_expr.ident {
-                    if fn_expr.function.body.is_some() {
-                        let func_name = ident.sym.to_string();
-                        if ctx.lookup_func(&func_name).is_none() {
-                            let func_id = ctx.fresh_func();
-                            ctx.register_func(func_name, func_id);
-                        }
-                    }
+            let func_name = ident.sym.to_string();
+            if ctx.lookup_func(&func_name).is_none() {
+                let func_id = ctx.fresh_func();
+                ctx.register_func(func_name.clone(), func_id);
+                // The declaration binds `foo` like any other: an
+                // assigned one lives in a mutable module local.
+                if ctx.assigned_bindings.module.contains(&func_name) {
+                    seed_function_binding(
+                        &mut ctx,
+                        &mut module,
+                        &func_name,
+                        func_id,
+                        ident.span,
+                        fn_expr.function.span.lo.0,
+                        false,
+                    );
                 }
             }
         }
@@ -982,15 +992,22 @@ pub fn lower_module_full_with_browser_context(
                 // Lexical declarations use the same source-position lowering,
                 // but need a slot for pre-declaration references so module
                 // TDZ rewriting can check them (#12007).
-                if decl_init_is_class_expr(decl) {
-                    if var_decl.kind != ast::VarDeclKind::Var {
-                        if let ast::Pat::Ident(ident) = &decl.name {
-                            let name = ident.id.sym.to_string();
-                            if ctx.lookup_local(&name).is_none() {
-                                let id = ctx.define_local(name.clone(), Type::Any);
-                                ctx.module_lexical_ids.insert(id);
-                                ctx.pre_registered_module_vars.insert(name);
-                            }
+                // A `var` whose binding is also read as `undefined` is an
+                // ordinary hoisted variable.
+                let hoisted_class_var = var_decl.kind == ast::VarDeclKind::Var
+                    && decl
+                        .init
+                        .as_ref()
+                        .is_some_and(|init| ctx.assigned_bindings.is_rebound_class(init));
+                if decl_init_is_class_expr(decl) && !hoisted_class_var {
+                    if var_decl.kind != ast::VarDeclKind::Var
+                        && let ast::Pat::Ident(ident) = &decl.name
+                    {
+                        let name = ident.id.sym.to_string();
+                        if ctx.lookup_local(&name).is_none() {
+                            let id = ctx.define_local(name.clone(), Type::Any);
+                            ctx.module_lexical_ids.insert(id);
+                            ctx.pre_registered_module_vars.insert(name);
                         }
                     }
                     // Class-expression bindings also participate in the
@@ -1060,6 +1077,8 @@ pub fn lower_module_full_with_browser_context(
                         if ctx.proxy_locals.contains(&name) && decl_init_is_proxy_new(decl) {
                             ctx.register_proxy_local(pre_id);
                         }
+                        ctx.note_new_map_local(pre_id, decl.init.as_deref());
+                        ctx.record_local_source_span(pre_id, ident.id.span);
                         ctx.pre_registered_module_vars.insert(name);
                         if var_decl.kind == ast::VarDeclKind::Var {
                             // A nested `var` of the name writes this binding
@@ -1112,6 +1131,7 @@ pub fn lower_module_full_with_browser_context(
     // `var_hoisted_ids` so the nested `Stmt::Let` reuses them (see the
     // `is_var_decl` reuse path in destructuring/var_decl.rs) and block-scope
     // pops preserve them.
+    let mut nested_vars = Vec::new();
     for item in &ast_module.body {
         let stmt = match item {
             ast::ModuleItem::Stmt(stmt) => stmt,
@@ -1131,6 +1151,7 @@ pub fn lower_module_full_with_browser_context(
             if ctx.lookup_local(&name).is_none() {
                 let id = ctx.define_local(name.clone(), Type::Any);
                 ctx.var_hoisted_ids.insert(id);
+                nested_vars.push(id);
                 // Emit an explicit undefined-initialised slot at the top of
                 // module init. Codegen creates local storage at the first
                 // `Stmt::Let` it sees for an id; without this, a read
@@ -1274,16 +1295,13 @@ pub fn lower_module_full_with_browser_context(
             // `defaults()` → `{ Minimatch: class Minimatch extends … }`)
             // doesn't hijack its ClassId in `lower_class_from_ast`.
             // Earlier closures and the declaration must share one mutable
-            // binding. Export declarations use the class lexical slot.
-            if matches!(item, ast::ModuleItem::Stmt(_))
-                && ctx.assigned_bindings.module.contains(&name)
-                && ctx.lookup_local(&name).is_none()
-            {
+            // binding, whether or not the declaration is exported.
+            if ctx.assigned_bindings.module.contains(&name) && ctx.lookup_local(&name).is_none() {
                 ctx.define_local(name.clone(), Type::Any);
             }
             ctx.module_class_decl_names.insert(name.clone());
             if ctx.lookup_class(&name).is_none() {
-                let id = ctx.fresh_class();
+                let id = ctx.fresh_class(&name);
                 ctx.register_class(name.clone(), id);
             }
             // Collect static field/method names
@@ -1568,34 +1586,14 @@ pub fn lower_module_full_with_browser_context(
         let mut implicit_globals: Vec<Stmt> = ctx
             .sloppy_implicit_globals
             .iter()
-            .map(|(name, id)| {
-                // #5579: a `with`-set FALLBACK sloppy global (`with (o) { p1 =
-                // 'x1'; }`) must hoist as the HOLE sentinel, NOT `undefined`.
-                // The HOLE routes a later bare read through
-                // `js_with_implicit_read`, which resolves the name against the
-                // global object (so `globalThis.p1` set independently reads
-                // back) and only throws when it is genuinely unresolvable. A
-                // plain `undefined` hoist instead makes the read silently yield
-                // `undefined`. This module-scope hoist is the ONLY declaration
-                // site for the slot when the `with` is nested inside a function
-                // (the in-body HOLE init lands in the callee's own frame), so
-                // without this the function-nested cases regress
-                // (S12.10_A1.2/A1.3/A3.2). Plain sloppy implicit globals
-                // (`undeclared = 1` outside any `with`) keep the `undefined`
-                // hoist.
-                if ctx.with_sloppy_implicit_ids.contains_key(id) {
-                    with_implicit_unset_let(*id, name.clone())
-                } else {
-                    Stmt::Let {
-                        lexical: false,
-                        byte_offset: 0, /*HPOS*/
-                        id: *id,
-                        name: name.clone(),
-                        ty: Type::Any,
-                        mutable: true,
-                        init: Some(Expr::Undefined),
-                    }
-                }
+            .map(|(name, id)| Stmt::Let {
+                lexical: false,
+                byte_offset: 0, /*HPOS*/
+                id: *id,
+                name: name.clone(),
+                ty: Type::Any,
+                mutable: true,
+                init: Some(Expr::Undefined),
             })
             .collect();
         implicit_globals.append(&mut module.init);
@@ -1623,7 +1621,9 @@ pub fn lower_module_full_with_browser_context(
     }
 
     if let Some((id, require_offset)) = ctx.import_meta_require_local {
-        let (url, _, _) = super::expr_misc::import_meta_paths(&ctx);
+        // The path and not the URL: with a source root the path is `/src/main.ts`,
+        // and a file URL without a drive is an error on Windows.
+        let (_, _, filename) = super::expr_misc::import_meta_paths(&ctx);
         // Reuse createRequire's synchronous builtin/compiled-module resolver,
         // rooted in module storage and initialized before source statements.
         module.init.insert(
@@ -1641,7 +1641,7 @@ pub fn lower_module_full_with_browser_context(
                     class_name: None,
                     object: None,
                     method: "createRequire".to_string(),
-                    args: vec![Expr::String(url)],
+                    args: vec![Expr::String(filename)],
                 }),
             },
         );
@@ -1651,17 +1651,23 @@ pub fn lower_module_full_with_browser_context(
     module_decl::register_exported_local_variables(&ctx, &mut module);
 
     // Populate exported_native_instances by matching native_instances with exports
-    for (local_name, module_name, class_name) in &ctx.native_instances {
+    for tag in &ctx.native_instances {
+        if tag.module.is_empty()
+            || tag.owner != ctx.tag_owner(&tag.name)
+            || ctx.holds_mixed_classes(&tag.name)
+        {
+            continue;
+        }
         // Check if this native instance is exported
         for export in &module.exports {
-            if let Export::Named { local, exported } = export {
-                if local == local_name {
-                    module.exported_native_instances.push((
-                        exported.clone(),
-                        module_name.clone(),
-                        class_name.clone(),
-                    ));
-                }
+            if let Export::Named { local, exported } = export
+                && *local == tag.name
+            {
+                module.exported_native_instances.push((
+                    exported.clone(),
+                    tag.module.clone(),
+                    tag.class.clone(),
+                ));
             }
         }
     }
@@ -1682,14 +1688,14 @@ pub fn lower_module_full_with_browser_context(
         } else {
             // Also check named exports (e.g., `export { getRedis }`)
             for export in &module.exports {
-                if let Export::Named { local, exported } = export {
-                    if local == func_name {
-                        module.exported_func_return_native_instances.push((
-                            exported.clone(),
-                            native_module.clone(),
-                            native_class.clone(),
-                        ));
-                    }
+                if let Export::Named { local, exported } = export
+                    && local == func_name
+                {
+                    module.exported_func_return_native_instances.push((
+                        exported.clone(),
+                        native_module.clone(),
+                        native_class.clone(),
+                    ));
                 }
             }
         }
@@ -1706,7 +1712,7 @@ pub fn lower_module_full_with_browser_context(
     // those captures to a one-element array box first — the array is captured by
     // pointer, so all sides share the same `[0]` cell. Runs before the boxing
     // pass so the rewritten capture is seen as a by-reference array.
-    shared_mutable_capture::desugar_shared_mutable_captures(&mut module);
+    let class_cells = shared_mutable_capture::desugar_shared_mutable_captures(&mut module);
 
     // Post-pass: widen `mutable_captures` across sibling closures. When two
     // closures in the same scope share a capture and one of them assigns to
@@ -1714,27 +1720,16 @@ pub fn lower_module_full_with_browser_context(
     // also go through the box so they observe each other's writes. Without
     // this pass, a `get: () => value` sibling of `inc: () => value++` captures
     // the raw initial value instead of the shared boxed binding.
-    widen_mutable_captures_stmts(&mut module.init);
-    for func in &mut module.functions {
-        widen_mutable_captures_stmts(&mut func.body);
-    }
-    for class in &mut module.classes {
-        for method in &mut class.methods {
-            widen_mutable_captures_stmts(&mut method.body);
-        }
-        for (_, getter) in &mut class.getters {
-            widen_mutable_captures_stmts(&mut getter.body);
-        }
-        for (_, setter) in &mut class.setters {
-            widen_mutable_captures_stmts(&mut setter.body);
-        }
-        for static_method in &mut class.static_methods {
-            widen_mutable_captures_stmts(&mut static_method.body);
-        }
-        if let Some(ref mut ctor) = class.constructor {
-            widen_mutable_captures_stmts(&mut ctor.body);
-        }
-    }
+    crate::walker::module_for_each_code_root_mut(&mut module, &mut |root| {
+        widen_mutable_captures_stmts(root.stmts)
+    });
+
+    // A classic `for` head binding that is written after a closure captured it:
+    // one binding per iteration. Reads the prelude ids, so take them now, and
+    // runs after the widening above, which would list the cells as written.
+    module.classic_for_lexical_bindings = std::mem::take(&mut ctx.classic_for_lexical_bindings);
+    loop_head_cells::share_written_head_bindings(&mut module, &class_cells);
+    generator_bindings::drain_generator_calls(&mut module);
 
     // Post-pass: widen declared types lied about by later assignments
     // (`var x = 2; … set foo(v){ x = this; }` must not leave `x: Number`,
@@ -1743,62 +1738,17 @@ pub fn lower_module_full_with_browser_context(
     // the `Stmt::Let` can live in different bodies), then rewrite.
     {
         let mut widening = crate::lower::type_widening::TypeWidening::from_module(&module);
-        widening.collect(&module.init);
-        for func in &module.functions {
-            widening.collect(&func.body);
-        }
-        for class in &module.classes {
-            for method in &class.methods {
-                widening.collect_in_class(&class.name, &method.body);
+        crate::walker::module_for_each_code_root_mut(&mut module, &mut |root| {
+            // Static members bind `this` to the constructor, not an instance:
+            // only instance members get instance-style `this`/`super` facts.
+            match root.instance_class {
+                Some(class) => widening.collect_in_class(class, root.stmts),
+                None => widening.collect(root.stmts),
             }
-            // `getters`/`setters` hold both instance and static accessors
-            // (static ones flagged in `static_accessor_fn_ids`). Static
-            // accessors bind `this` to the constructor, not an instance, so
-            // only instance accessors get instance-style `this`/`super` facts.
-            for (_, getter) in &class.getters {
-                if class.static_accessor_fn_ids.contains(&getter.id) {
-                    widening.collect(&getter.body);
-                } else {
-                    widening.collect_in_class(&class.name, &getter.body);
-                }
-            }
-            for (_, setter) in &class.setters {
-                if class.static_accessor_fn_ids.contains(&setter.id) {
-                    widening.collect(&setter.body);
-                } else {
-                    widening.collect_in_class(&class.name, &setter.body);
-                }
-            }
-            // Static methods bind `this` to the constructor, not an instance,
-            // so instance-member resolution would be wrong — keep it bare.
-            for static_method in &class.static_methods {
-                widening.collect(&static_method.body);
-            }
-            if let Some(ref ctor) = class.constructor {
-                widening.collect_in_class(&class.name, &ctor.body);
-            }
-        }
-        widening.apply(&mut module.init);
-        for func in &mut module.functions {
-            widening.apply(&mut func.body);
-        }
-        for class in &mut module.classes {
-            for method in &mut class.methods {
-                widening.apply(&mut method.body);
-            }
-            for (_, getter) in &mut class.getters {
-                widening.apply(&mut getter.body);
-            }
-            for (_, setter) in &mut class.setters {
-                widening.apply(&mut setter.body);
-            }
-            for static_method in &mut class.static_methods {
-                widening.apply(&mut static_method.body);
-            }
-            if let Some(ref mut ctor) = class.constructor {
-                widening.apply(&mut ctor.body);
-            }
-        }
+        });
+        crate::walker::module_for_each_code_root_mut(&mut module, &mut |root| {
+            widening.apply(root.stmts)
+        });
     }
 
     // Post-pass: infer `extends_name` from `extends_expr` for the bare-factory
@@ -1833,10 +1783,14 @@ pub fn lower_module_full_with_browser_context(
             lexical_ids: &ctx.module_lexical_ids,
             class_positions: &ctx.class_def_positions,
             exports_may_run_early,
+            nested_vars: &nested_vars,
         },
     );
+    super::class_tdz::apply_local(&mut module, &ctx.class_bodies);
 
+    super::collection_items::type_items(&mut module, &ctx.collection_items);
     super::module_decl::static_import_bindings::prune_unused_named_cells(&mut module);
+    super::module_decl::static_import_bindings::init_replaced_default_cells(&mut module);
     if let Some(id) = module.native_script_completion_local {
         // The script completion stands at the script it completes.
         let byte_offset = module.byte_offset;
@@ -1846,8 +1800,8 @@ pub fn lower_module_full_with_browser_context(
     }
 
     module.local_source_spans = std::mem::take(&mut ctx.local_source_spans);
-    module.classic_for_lexical_bindings = std::mem::take(&mut ctx.classic_for_lexical_bindings);
     module.module_lexical_ids = ctx.module_lexical_ids.clone();
+    module.mixed_class_locals = std::mem::take(&mut ctx.mixed_class_locals);
 
-    Ok((module, ctx.next_class_id))
+    Ok(module)
 }

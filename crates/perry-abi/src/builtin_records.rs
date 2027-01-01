@@ -14,16 +14,16 @@
 //! the ones its own construction gives. The driver writes the rows' buckets
 //! into the program's static band facts, so the primary agent that adopts
 //! the band does not enter them a second time.
+use crate::ShapeObjectKind;
 use crate::facts::{
-    facts_finish, facts_fold_scalars, fold, list_identity, PROTO_ID_CLASS, PROTO_ID_DEFAULT,
-    ROOT_NODE,
+    PROTO_ID_CLASS, PROTO_ID_DEFAULT, ROOT_NODE, ScalarFacts, facts_finish, facts_fold_scalars,
+    fold, list_identity,
 };
 use crate::intrinsic_serials::{
     INTRINSIC_SERIAL_ASYNC_FUNCTION, INTRINSIC_SERIAL_ASYNC_GENERATOR_FUNCTION,
     INTRINSIC_SERIAL_CLASS_CONSTRUCTOR_MARKER, INTRINSIC_SERIAL_FUNCTION,
     INTRINSIC_SERIAL_GENERATOR_FUNCTION,
 };
-use crate::ShapeObjectKind;
 
 /// The prototype identity "ask the object" (`shapes::PROTO_ID_UNIQUE`, the
 /// function dictionary's `PROTO_ID_PER_OBJECT`).
@@ -102,17 +102,17 @@ pub const fn builtin_facts(
     summary: u8,
     brand: u32,
 ) -> u64 {
-    let mut h = facts_fold_scalars(
-        list_identity(node, list),
-        count,
-        0,
-        0,
-        kind_code as u64,
-        0,
+    let mut h = facts_fold_scalars(ScalarFacts {
+        list: list_identity(node, list),
+        logical_key_count: count,
+        live_inline_slot_count: 0,
+        semantic_generation: 0,
+        kind_code: kind_code as u64,
+        hole_count: 0,
         proto_id,
         summary,
-        BUILTIN_REP,
-    );
+        rep: BUILTIN_REP,
+    });
     if brand != 0 {
         h = fold_brands(h, &[brand as u64]);
     }

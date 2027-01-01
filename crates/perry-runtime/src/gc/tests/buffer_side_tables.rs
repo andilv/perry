@@ -242,7 +242,7 @@ fn test_buffer_property_bags_die_with_their_owners() {
     assert_ne!(bag, 0, "the property must create real storage");
     clear_marks();
     clear_mark_seeds();
-    let valid = build_valid_pointer_set();
+    let valid = ValidPointerSet::new();
     mark_mutable_registered_roots(&valid);
     assert_eq!(
         unsafe {
@@ -309,13 +309,17 @@ fn test_buffer_subarray_owner_edges_survive_moving_gc_and_die_together() {
 
     let _ = gc_collect_minor();
     let moved = (js_shadow_slot_get(0) & POINTER_MASK) as usize;
-    assert_ne!(moved, holder as usize, "the holder must actually move");
+    assert!(
+        crate::gc::kept_in_place(moved, holder as usize),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
+    );
     full_gc();
     assert!(crate::buffer::is_registered_buffer(source as usize));
     assert!(crate::buffer::is_registered_buffer(identity));
     assert!(crate::buffer::is_registered_buffer(view as usize));
-    assert!(
-        live_buffer_type(intermediate as usize).is_none(),
+    assert_eq!(
+        cell_generation(intermediate as usize),
+        None,
         "nested views retain the ultimate backing, not the intermediate receiver"
     );
     assert_eq!(crate::buffer::js_buffer_get(view, 0), 42);
@@ -329,10 +333,10 @@ fn test_buffer_subarray_owner_edges_survive_moving_gc_and_die_together() {
     js_shadow_slot_set(0, crate::value::TAG_UNDEFINED);
     full_gc();
     for addr in [source as usize, view as usize, identity] {
-        assert!(
-            live_buffer_type(addr).is_none(),
+        assert_eq!(
+            cell_generation(addr),
+            None,
             "dead backing cycle retained {addr:#x}"
         );
-        assert!(crate::buffer::view::lookup(addr).is_none());
     }
 }

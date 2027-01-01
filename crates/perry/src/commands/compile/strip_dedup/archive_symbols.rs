@@ -133,6 +133,13 @@ fn indexed_symbols(archive: &Path, keep: impl Fn(&str) -> bool) -> Option<Member
     indexed.then_some(by_member)
 }
 
+/// Whether the archive's symbol index lists `name`, with or without Mach-O's
+/// leading underscore. `None` without a readable, non-empty index.
+pub(in crate::commands::compile) fn index_defines(archive: &Path, name: &str) -> Option<bool> {
+    let is_name = |symbol: &str| symbol == name || symbol.strip_prefix('_') == Some(name);
+    indexed_symbols(archive, is_name).map(|found| !found.is_empty())
+}
+
 /// Every symbol each member defines, local ones included. `None` when neither
 /// reader can read the archive, so callers can fall back to the legacy
 /// name-pattern path.
@@ -140,7 +147,7 @@ pub(super) fn collect_archive_symbols_by_member(
     llvm_nm: &Path,
     archive: &Path,
 ) -> Option<MemberSymbols> {
-    if let Some(symbols) = member_symbols(archive, true, |s| defines(s)) {
+    if let Some(symbols) = member_symbols(archive, true, defines) {
         return Some(symbols);
     }
     let out = nm_command(llvm_nm)
@@ -345,10 +352,10 @@ fn parse_nm_symbol_line(line: &str) -> &str {
     let mut parts = line.split_whitespace();
     let first = parts.next().unwrap_or(line);
     let second = parts.next();
-    if let Some(value) = second {
-        if is_nm_symbol_type(value) {
-            return parts.next().unwrap_or(line);
-        }
+    if let Some(value) = second
+        && is_nm_symbol_type(value)
+    {
+        return parts.next().unwrap_or(line);
     }
     if is_nm_symbol_type(first) {
         return second.unwrap_or(line);

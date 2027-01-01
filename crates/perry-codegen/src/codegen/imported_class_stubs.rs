@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use perry_hir::Module as HirModule;
 
-use super::{namespace_member_class_key, CompileOptions};
+use super::{CompileOptions, namespace_member_class_key};
 
 /// The imported-class metadata `lower_module` builds before its dispatch
 /// tables, each field named for the local it binds.
@@ -101,25 +101,15 @@ pub(super) fn build_imported_class_stubs(
             // resolve to SchemaAST's `Type`. Record the shadowed import in a
             // side list keyed by source prefix so `resolve_parent`
             // can find it WITHOUT polluting the name-keyed dispatch maps.
-            if !ic.field_names.is_empty() || ic.parent_name.is_some() {
+            if !ic.field_names.is_empty()
+                || !ic.unlisted_fields.is_empty()
+                || ic.parent_name.is_some()
+            {
                 shadowed_parent_stubs.push((
                     effective_name.clone(),
                     ic.source_prefix.clone(),
                     ic.parent_name.clone(),
-                    ic.field_names
-                        .iter()
-                        .map(|name| perry_hir::ClassField {
-                            byte_offset: 0, /*HPOS*/
-                            origin: perry_hir::ClassFieldOrigin::Definition,
-                            name: name.clone(),
-                            key_expr: None,
-                            ty: perry_hir::types::Type::Any,
-                            init: None,
-                            is_private: false,
-                            is_readonly: false,
-                            decorators: Vec::new(),
-                        })
-                        .collect::<Vec<_>>(),
+                    ic.stub_fields(|_| perry_hir::types::Type::Any),
                 ));
             }
             continue;
@@ -138,8 +128,14 @@ pub(super) fn build_imported_class_stubs(
         class_ids.entry(effective_name.clone()).or_insert(class_id);
         // A lexical alias also exposes the canonical binding for legacy
         // source-name lookups. Namespace members do not: `ns.Service` must
-        // never claim the unrelated bare `Service` binding in this module.
-        if ic.namespace.is_none() && ic.local_alias.is_some() && !class_ids.contains_key(&ic.name) {
+        // never claim the unrelated bare `Service` binding in this module. A
+        // built-in class owns its bare name: `extends Readable` finds its
+        // parent's id under it (#17836).
+        if ic.namespace.is_none()
+            && ic.local_alias.is_some()
+            && !perry_hir::analysis::may_name_builtin_class(&ic.name)
+            && !class_ids.contains_key(&ic.name)
+        {
             class_ids.insert(ic.name.clone(), class_id);
         }
 
@@ -208,35 +204,29 @@ pub(super) fn build_imported_class_stubs(
             specialized_from: None,
             type_params: Vec::new(),
             extends: None,
-            extends_name: ic.effective_parent_name(),
+            // A global parent that a local class shadows keeps a name, one no
+            // class has: without it the stub is a base class, and its `new`
+            // skips the parent's own construction.
+            extends_name: ic.effective_parent_name().map(|parent| {
+                if ic.parent_is_global && hir.classes.iter().any(|local| local.name == parent) {
+                    namespace_member_class_key("globalThis", &parent)
+                } else {
+                    parent
+                }
+            }),
             native_extends: None,
             extends_expr: None,
             heritage_lexically_shadowed: false,
-            fields: ic
-                .field_names
-                .iter()
-                .enumerate()
-                .map(|(i, name)| perry_hir::ClassField {
-                    byte_offset: 0, /*HPOS*/
-                    origin: perry_hir::ClassFieldOrigin::Definition,
-                    name: name.clone(),
-                    key_expr: None,
-                    // Use the real declared type when the source-side
-                    // populated `field_types`; fall back to `Any` otherwise.
-                    // Real types let `receiver_class_name`'s `PropertyGet`
-                    // recursion identify chained imported-class field
-                    // dispatch (e.g. `vm.viewport.scroll.scrollTop`).
-                    ty: ic
-                        .field_types
-                        .get(i)
-                        .cloned()
-                        .unwrap_or(perry_hir::types::Type::Any),
-                    init: None,
-                    is_private: false,
-                    is_readonly: false,
-                    decorators: Vec::new(),
-                })
-                .collect(),
+            // Use the real declared type when the source-side populated
+            // `field_types`; fall back to `Any` otherwise. Real types let
+            // `receiver_class_name`'s `PropertyGet` recursion identify chained
+            // imported-class field dispatch (e.g. `vm.viewport.scroll.scrollTop`).
+            fields: ic.stub_fields(|i| {
+                ic.field_types
+                    .get(i)
+                    .cloned()
+                    .unwrap_or(perry_hir::types::Type::Any)
+            }),
             constructor: None,
             methods: ic
                 .method_names
@@ -335,6 +325,7 @@ pub(super) fn build_imported_class_stubs(
                                 default: None,
                                 decorators: Vec::new(),
                                 is_rest: is_user_rest || is_synthetic_rest || is_legacy_rest,
+                                optional: false,
                                 arguments_object: (is_last && last_is_synthetic_arguments).then(
                                     || perry_hir::ArgumentsObjectMeta {
                                         strict: true,

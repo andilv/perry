@@ -9,7 +9,7 @@
 //! the module that created it marked active.
 
 use super::*;
-use std::ffi::{c_char, CString};
+use std::ffi::{CString, c_char};
 use std::path::Path;
 
 /// `NODE_API_DEFAULT_MODULE_API_VERSION`: what Node assumes for an addon that
@@ -77,6 +77,27 @@ pub(crate) fn active_module(env: NapiEnv) -> Option<u32> {
 /// constructors that do not receive an environment.
 pub(crate) fn current_active_module() -> Option<u32> {
     NODE_API_ENV.with(|cell| cell.try_borrow().ok()?.as_deref()?.active_module)
+}
+
+/// What a Windows program exports under each Node-API name that it does not
+/// link (`node_api_host_refusals`). It gives no status back: an addon that
+/// ignored one would go on with unset results.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn perry_node_api_unlinked() -> ! {
+    let addon = NODE_API_ENV.with(|cell| {
+        let env = cell.try_borrow().ok()?;
+        let env = env.as_deref()?;
+        let module = env.modules.get(env.active_module? as usize)?;
+        Some(module.file_url.to_string_lossy().into_owned())
+    });
+    eprintln!(
+        "Perry: the native addon {} called a Node-API function that this program does not contain. \
+         Perry links the functions that an addon imports or names in its file, and this one was \
+         looked up by a name built at run time.",
+        addon.as_deref().unwrap_or("(unknown)")
+    );
+    std::process::exit(1)
 }
 
 /// Run addon code attributed to `module`, restoring the previous attribution
@@ -153,7 +174,7 @@ fn emit_uncaught_callback_deprecation() {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn node_api_get_module_file_name(
+pub(crate) unsafe extern "C" fn node_api_get_module_file_name(
     env: NapiEnv,
     result: *mut *const c_char,
 ) -> NapiStatus {

@@ -3,8 +3,8 @@
 //!
 //! Split out of `header.rs` to keep it under the 2,000-line file gate.
 
-use super::header::*;
 use super::ArrayHeader;
+use super::header::*;
 
 #[cfg(test)]
 thread_local! {
@@ -77,10 +77,7 @@ pub(crate) unsafe fn gc_element_slot_range(
         // Preserve the old corruption fail-closed behavior while admitting
         // legitimate sparse headers: the remaining capacity must fit the
         // tracked allocation, allowing the consumed prefix of a dense queue.
-        let Some(gc_header) = crate::value::addr_class::try_read_tracked_gc_header(arr as usize)
-        else {
-            return None;
-        };
+        let gc_header = crate::value::addr_class::try_read_tracked_gc_header(arr as usize)?;
         if checked_array_allocation_size(super::array_physical_capacity(arr))
             != Some((*gc_header.as_ptr()).size as usize)
         {
@@ -313,6 +310,22 @@ pub(crate) unsafe fn store_array_slot(arr: *mut ArrayHeader, index: usize, value
     crate::gc::runtime_store_jsvalue_slot(arr as usize, slot, index, stored_bits);
 }
 
+/// The barriers a bulk element write owes for the first `count` slots of
+/// `arr`, whatever its layout or length: `count` is at most the capacity, so a
+/// sparse array (`length > capacity`) passes its dense prefix.
+#[inline]
+unsafe fn replay_bulk_write_barriers(arr: *mut ArrayHeader, count: usize) {
+    if crate::gc::image_cells::bulk_store_parent_owes_barriers(arr as usize) {
+        // The range barrier keeps incremental shading and records old→young
+        // edges page by page, hoisting the invariant parent checks.
+        crate::gc::replay_old_parent_slot_range_barriers(
+            arr as usize,
+            array_elements_ptr(arr),
+            count,
+        );
+    }
+}
+
 #[inline]
 pub(crate) unsafe fn rebuild_array_layout(arr: *mut ArrayHeader) {
     if arr.is_null() {
@@ -333,6 +346,8 @@ pub(crate) unsafe fn rebuild_array_layout(arr: *mut ArrayHeader) {
     if length > capacity || length > 16_000_000 {
         clear_array_numeric_layout(arr);
         crate::gc::layout_mark_unknown(arr as *mut u8);
+        // No layout is derived here, but the bulk write still owes its barriers.
+        replay_bulk_write_barriers(arr, length.min(capacity));
         return;
     }
     note_layout_classified_slots(length);
@@ -388,15 +403,7 @@ pub(crate) unsafe fn rebuild_array_layout(arr: *mut ArrayHeader) {
         }
         return;
     }
-    if crate::gc::image_cells::bulk_store_parent_owes_barriers(arr as usize) {
-        // The range barrier keeps incremental shading and records old→young
-        // edges page by page, hoisting the invariant parent checks.
-        crate::gc::replay_old_parent_slot_range_barriers(
-            arr as usize,
-            array_elements_ptr(arr),
-            length,
-        );
-    }
+    replay_bulk_write_barriers(arr, length);
 }
 
 /// Settle GC metadata after a dense in-place element move without rebuilding
@@ -494,6 +501,8 @@ pub(crate) unsafe fn rebuild_array_layout_exact(arr: *mut ArrayHeader) {
     if length > capacity || length > 16_000_000 {
         clear_array_numeric_layout(arr);
         crate::gc::layout_mark_unknown(arr as *mut u8);
+        // No layout is derived here, but the bulk write still owes its barriers.
+        replay_bulk_write_barriers(arr, length.min(capacity));
         return;
     }
     crate::gc::layout_rebuild_from_slots(arr as *mut u8, array_elements_ptr(arr), length);
@@ -522,18 +531,17 @@ pub(crate) unsafe fn replay_array_growth_write_barriers(arr: *mut ArrayHeader) {
     // length here walked beyond intermediate growth allocations and corrupted
     // earlier values once the array became dense (#9371).
     let dense_prefix = ((*arr).length as usize).min((*arr).capacity as usize);
-    if dense_prefix == 0 || dense_prefix > 16_000_000 {
+    if dense_prefix == 0 {
+        return;
+    }
+
+    // The layout says that no element holds a reference: nothing to record.
+    let layout = super::header::array_object_flags_resolved(arr) & crate::gc::GC_LAYOUT_STATE_MASK;
+    if layout == crate::gc::GC_LAYOUT_POINTER_FREE {
         return;
     }
 
     let slots = array_elements_ptr(arr);
-    if crate::gc::layout_visit_pointer_slots_for_user(arr as usize, dense_prefix, |index| {
-        let slot = slots.add(index);
-        crate::gc::runtime_write_barrier_slot(arr as usize, slot as usize, *slot);
-    }) {
-        return;
-    }
-
     // One parent, one contiguous slot run — the loop form of the barrier, whose
     // per-store entry point would re-derive the parent classification `length`
     // times and re-assert a page-granular fact ~512 times per page. See

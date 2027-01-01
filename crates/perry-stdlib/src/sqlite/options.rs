@@ -1,12 +1,12 @@
 use super::*;
 pub(crate) use crate::common::string_from_header_lossy as string_from_header;
 use perry_runtime::{
-    closure::{is_closure_ptr, ClosureHeader},
+    JSValue, ObjectHeader, StringHeader,
+    closure::{ClosureHeader, is_closure_ptr},
     gc::RuntimeHandleScope,
-    js_get_string_pointer_unified, js_object_get_field_by_name, js_string_from_bytes, JSValue,
-    ObjectHeader, StringHeader,
+    js_get_string_pointer_unified, js_object_get_field_by_name, js_string_from_bytes,
 };
-use rusqlite::{ffi, limits::Limit, Connection};
+use rusqlite::{Connection, ffi, limits::Limit};
 use std::ffi::{CStr, CString};
 
 pub(crate) fn undefined_f64() -> f64 {
@@ -169,15 +169,7 @@ pub(crate) unsafe fn object_field(object_value: f64, name: &str) -> JSValue {
 }
 
 pub(crate) fn raw_addr_from_value(value: f64) -> usize {
-    let bits = value.to_bits();
-    let top16 = bits >> 48;
-    if (0x7FF8..=0x7FFF).contains(&top16) {
-        (bits & 0x0000_FFFF_FFFF_FFFF) as usize
-    } else if top16 == 0 && bits >= 0x1000 {
-        bits as usize
-    } else {
-        0
-    }
+    perry_runtime::value::addr_class::object_ref_addr(value)
 }
 
 pub(crate) fn closure_ptr_from_value(value: f64) -> Option<*const ClosureHeader> {

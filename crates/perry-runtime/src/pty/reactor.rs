@@ -8,7 +8,7 @@
 //!     chunks until EOF (macOS) / EIO (Linux, after the child exits), then
 //!     pushes [`PtyEvent::Eof`];
 //!   * a waiter that blocks in `waitpid` and pushes [`PtyEvent::Exited`].
-//! Both call [`js_notify_main_thread`] so the event loop wakes immediately.
+//!     Both call [`js_notify_main_thread`] so the event loop wakes immediately.
 //!
 //! The main-thread [`pty_reactor_pump`] (driven from `js_run_stdlib_pump`)
 //! drains the queue, decodes chunks to JS strings (with UTF-8 carry-over for
@@ -220,7 +220,7 @@ pub(super) fn pty_register_live(ipty: f64, child: native::PtyChild) -> u64 {
                 ipty_bits: ipty.to_bits(),
                 #[cfg(unix)]
                 pid: child.pid,
-                master: child.master.clone(),
+                master: native::share_master(&child.master),
                 #[cfg(unix)]
                 write_tx: pty_spawn_writer(child.master),
                 utf8_carry: Vec::new(),
@@ -236,7 +236,7 @@ pub(super) fn pty_register_live(ipty: f64, child: native::PtyChild) -> u64 {
     crate::stdlib_pump::register_runtime_pump(1, pty_reactor_pump_extern);
     PTY_LIVE_COUNT.fetch_add(1, Ordering::SeqCst);
     PTY_REFED_COUNT.fetch_add(1, Ordering::SeqCst);
-    pty_spawn_reader(handle, child.master.clone());
+    pty_spawn_reader(handle, native::share_master(&child.master));
     #[cfg(unix)]
     pty_spawn_waiter(handle, child.pid);
     #[cfg(windows)]
@@ -288,7 +288,7 @@ pub(crate) fn pty_live_resize(handle: u64, cols: u16, rows: u16) -> bool {
     let master = {
         let guard = pty_live_lock();
         match guard.as_ref().and_then(|m| m.get(&handle)) {
-            Some(lp) if !lp.closed => lp.master.clone(),
+            Some(lp) if !lp.closed => native::share_master(&lp.master),
             _ => return false,
         }
     };
@@ -301,7 +301,7 @@ pub(crate) fn pty_live_set_raw_mode(handle: u64, enabled: bool) -> bool {
     let master = {
         let guard = pty_live_lock();
         match guard.as_ref().and_then(|m| m.get(&handle)) {
-            Some(lp) if !lp.closed => lp.master.clone(),
+            Some(lp) if !lp.closed => native::share_master(&lp.master),
             _ => return false,
         }
     };
@@ -403,7 +403,7 @@ fn pty_decode_utf8(carry: &mut Vec<u8>, bytes: &[u8]) -> String {
 
 /// Drive the reactor one tick: deliver pending `data` and terminal `exit`
 /// for all live ptys. Called from `js_run_stdlib_pump`.
-
+///
 /// `extern "C"` wrapper registered into the armed runtime-pump slots on the
 /// first live pty (see `stdlib_pump::register_runtime_pump`).
 extern "C" fn pty_reactor_pump_extern() {
@@ -476,13 +476,13 @@ fn pty_reactor_pump_inner() {
                         None => None,
                     }
                 };
-                if let Some((ipty_bits, text)) = decoded {
-                    if !text.is_empty() {
-                        let scope = crate::gc::RuntimeHandleScope::new();
-                        let ipty = scope.root_nanbox_f64(f64::from_bits(ipty_bits));
-                        let chunk = crate::child_process::cp_box_string(&text);
-                        super::pty_emit(ipty.get_nanbox_f64(), "data", &[chunk]);
-                    }
+                if let Some((ipty_bits, text)) = decoded
+                    && !text.is_empty()
+                {
+                    let scope = crate::gc::RuntimeHandleScope::new();
+                    let ipty = scope.root_nanbox_f64(f64::from_bits(ipty_bits));
+                    let chunk = crate::child_process::cp_box_string(&text);
+                    super::pty_emit(ipty.get_nanbox_f64(), "data", &[chunk]);
                 }
             }
             PtyEvent::Eof { handle } => {
@@ -495,10 +495,10 @@ fn pty_reactor_pump_inner() {
                 code,
                 signal,
             } => {
-                if let Some(map) = pty_live_lock().as_mut() {
-                    if let Some(lp) = map.get_mut(&handle) {
-                        lp.exited = Some((code, signal));
-                    }
+                if let Some(map) = pty_live_lock().as_mut()
+                    && let Some(lp) = map.get_mut(&handle)
+                {
+                    lp.exited = Some((code, signal));
                 }
             }
         }
@@ -523,19 +523,21 @@ fn pty_reactor_pump_inner() {
                 if !crate::agent::owns(lp.owner) || lp.closed {
                     continue;
                 }
-                if let Some((code, signal)) = lp.exited {
-                    if lp.eof && !lp.paused && lp.pending.is_empty() {
-                        lp.closed = true;
-                        out.push(PtyCloseItem {
-                            handle: *h,
-                            #[cfg(unix)]
-                            master: lp.master.clone(),
-                            tail: std::mem::take(&mut lp.utf8_carry),
-                            code,
-                            signal,
-                            refed: lp.refed,
-                        });
-                    }
+                if let Some((code, signal)) = lp.exited
+                    && lp.eof
+                    && !lp.paused
+                    && lp.pending.is_empty()
+                {
+                    lp.closed = true;
+                    out.push(PtyCloseItem {
+                        handle: *h,
+                        #[cfg(unix)]
+                        master: lp.master,
+                        tail: std::mem::take(&mut lp.utf8_carry),
+                        code,
+                        signal,
+                        refed: lp.refed,
+                    });
                 }
             }
         }

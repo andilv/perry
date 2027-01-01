@@ -11,7 +11,7 @@
 //! cache they can reach for `perry cache clean` rather than digging into a
 //! hidden directory.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use clap::{Args, Subcommand};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,24 +27,23 @@ pub struct CacheArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum CacheCommand {
-    /// Delete the entire Perry cache directory for the current project
-    /// (default `node_modules/.cache/perry`).
+    /// Delete the build cache of this project
     Clean(CleanArgs),
-    /// Show cache location, size, and per-target file counts.
+    /// Show where the build cache is and how big it is
     Info(InfoArgs),
 }
 
 #[derive(Args, Debug)]
 pub struct CleanArgs {
-    /// Project root (defaults to the current working directory).
-    #[arg(long)]
+    /// Project directory (default: the current one)
+    #[arg(long, value_name = "DIR")]
     pub project_root: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
 pub struct InfoArgs {
-    /// Project root (defaults to the current working directory).
-    #[arg(long)]
+    /// Project directory (default: the current one)
+    #[arg(long, value_name = "DIR")]
     pub project_root: Option<PathBuf>,
 }
 
@@ -122,20 +121,19 @@ fn info(args: InfoArgs, format: OutputFormat) -> Result<()> {
         }
         return Ok(());
     }
-    let objects_dir = cache_dir.join("objects");
-    let mut per_target: Vec<(String, usize, u64)> = Vec::new();
-    if objects_dir.exists() {
-        if let Ok(rd) = fs::read_dir(&objects_dir) {
+    let mut per_target: Vec<(&str, String, usize, u64)> = Vec::new();
+    for store in ["objects", "ir-objects"] {
+        if let Ok(rd) = fs::read_dir(cache_dir.join(store)) {
             for entry in rd.flatten() {
                 if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                     let name = entry.file_name().to_string_lossy().to_string();
                     let (files, bytes) = measure_dir(&entry.path());
-                    per_target.push((name, files, bytes));
+                    per_target.push((store, name, files, bytes));
                 }
             }
         }
     }
-    per_target.sort_by(|a, b| a.0.cmp(&b.0));
+    per_target.sort();
     let (total_files, total_bytes) = measure_dir(&cache_dir);
     match format {
         OutputFormat::Text => {
@@ -149,9 +147,10 @@ fn info(args: InfoArgs, format: OutputFormat) -> Result<()> {
             if per_target.is_empty() {
                 println!("  (no object cache entries)");
             } else {
-                for (tgt, files, bytes) in &per_target {
+                for (store, tgt, files, bytes) in &per_target {
                     println!(
-                        "  objects/{}: {} entr{}, {:.1} MB",
+                        "  {}/{}: {} entr{}, {:.1} MB",
+                        store,
                         tgt,
                         files,
                         if *files == 1 { "y" } else { "ies" },
@@ -163,9 +162,9 @@ fn info(args: InfoArgs, format: OutputFormat) -> Result<()> {
         OutputFormat::Json => {
             let targets_json = per_target
                 .iter()
-                .map(|(t, f, b)| {
+                .map(|(s, t, f, b)| {
                     format!(
-                        "{{\"target\":{},\"files\":{},\"bytes\":{}}}",
+                        "{{\"store\":\"{s}\",\"target\":{},\"files\":{},\"bytes\":{}}}",
                         serde_json::to_string(t).unwrap_or_else(|_| "\"?\"".to_string()),
                         f,
                         b

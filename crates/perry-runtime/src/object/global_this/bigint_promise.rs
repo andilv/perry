@@ -216,7 +216,11 @@ pub(crate) extern "C" fn object_define_property_thunk(
     // R-INTERP-NS: called by interpreted code, it writes for that code.
     crate::dyn_eval_hooks::interp_write_scope(
         crate::object::builtin_proto::interp_target(closure, obj),
-        || super::super::js_object_define_property(obj, key, descriptor),
+        || {
+            let [obj, key, descriptor] =
+                crate::builtin_write_guard::checked_call([obj, key, descriptor], None);
+            super::super::js_object_define_property(obj, key, descriptor)
+        },
     )
 }
 
@@ -251,13 +255,13 @@ pub(crate) unsafe extern "C" fn object_assign_thunk(
     let validated =
         scope.root_nanbox_f64(unsafe { super::super::js_object_assign_validate_target(target) });
     for source in roots.iter().skip(1) {
-        let holder = if interp {
-            unsafe {
+        let holder = interp.map_or(0, |mode| {
+            // SAFETY: a rooted operand of the live call.
+            let holder = unsafe {
                 crate::object::builtin_proto::interp_protected_holder(validated.get_nanbox_f64())
-            }
-        } else {
-            0
-        };
+            };
+            crate::dyn_eval_hooks::holder_in_mode(holder, mode)
+        });
         crate::dyn_eval_hooks::interp_write_scope(holder, || unsafe {
             super::super::js_object_assign_one(validated.get_nanbox_f64(), source.get_nanbox_f64())
         });
@@ -327,7 +331,7 @@ pub(crate) extern "C" fn array_from_async_thunk(
     map_fn: f64,
     this_arg: f64,
 ) -> f64 {
-    crate::promise::async_step::array_from_async_full(this.as_f64(), input, map_fn, this_arg)
+    crate::promise::api_hooks::array_from_async()(this.as_f64(), input, map_fn, this_arg)
 }
 
 pub(crate) extern "C" fn number_is_nan_thunk(
@@ -375,17 +379,12 @@ fn bigint_to_bigint_arg(value: f64) -> f64 {
         if crate::typedarray::lookup_typed_array_kind(addr).is_some() {
             return crate::bigint_coerce::to_bigint(value);
         }
-        // Array → ToPrimitive finds no `valueOf` override and falls to
-        // `Array.prototype.toString` = `join(",")`, then ToBigInt on that string
-        // (`[] => "" => 0n`, `[10n] => "10" => 10n`, `[1,2] => "1,2" => throws`).
-        // `js_to_primitive` doesn't apply array join, so handle it first —
-        // mirrors the array arm in `js_number_coerce`. #2378.
-        const TAG_TRUE_BITS: u64 = 0x7FFC_0000_0000_0004;
-        if crate::array::js_array_is_array(value).to_bits() == TAG_TRUE_BITS {
-            let arr_ptr = jv.as_pointer::<crate::array::ArrayHeader>();
-            let comma = crate::string::js_string_from_bytes(b",".as_ptr(), 1);
-            let joined = crate::array::js_array_join(arr_ptr, comma);
-            return bigint_to_bigint_arg(crate::value::js_nanbox_string(joined as i64));
+        // Array → ToPrimitive(number), then ToBigInt (`[] => "" => 0n`,
+        // `[10n] => "10" => 10n`, `[1,2] => "1,2" => throws`). #2378.
+        if let Some(primitive) =
+            unsafe { crate::value::to_string_array::array_to_primitive(value, 1, false) }
+        {
+            return bigint_to_bigint_arg(primitive);
         }
         // Object: ToPrimitive("number") then re-coerce. Try a custom
         // [Symbol.toPrimitive] first, then OrdinaryToPrimitive
@@ -397,10 +396,9 @@ fn bigint_to_bigint_arg(value: f64) -> f64 {
         }
         if let crate::value::OrdinaryToPrimitiveOutcome::Primitive(p) =
             unsafe { crate::value::ordinary_to_primitive_number_for_add(value) }
+            && p.to_bits() != value.to_bits()
         {
-            if p.to_bits() != value.to_bits() {
-                return bigint_to_bigint_arg(p);
-            }
+            return bigint_to_bigint_arg(p);
         }
     }
     crate::bigint_coerce::to_bigint(value)
@@ -429,7 +427,7 @@ pub(crate) fn bigint_as_n_dispatch(bits_arg: f64, value_arg: f64, signed: bool) 
     let value_bigint = bigint_to_bigint_arg(value_arg);
     let jv = JSValue::from_bits(value_bigint.to_bits());
     let bits = bits_int as u32;
-    let ptr = jv.as_bigint_ptr() as *const crate::bigint::BigIntHeader;
+    let ptr = jv.as_bigint_ptr();
     let r = if signed {
         crate::bigint_hooks::js_bigint_as_int_n(bits, ptr)
     } else {
@@ -477,9 +475,7 @@ pub(crate) extern "C" fn json_parse_thunk(
     let text_ptr = crate::value::js_get_string_pointer_unified(text) as *const crate::StringHeader;
     let reviver_value = JSValue::from_bits(reviver.to_bits());
     let parsed = unsafe {
-        if reviver_value.is_pointer()
-            && crate::closure::is_closure_ptr(reviver_value.as_pointer::<u8>() as usize)
-        {
+        if reviver_value.is_pointer() {
             crate::json::js_json_parse_with_reviver(
                 text_ptr,
                 reviver_value.as_pointer::<crate::closure::ClosureHeader>() as i64,
@@ -565,9 +561,17 @@ pub(crate) extern "C" fn reflect_get_thunk(
     _this: crate::closure::JsThis,
     target: f64,
     key: f64,
-    receiver: f64,
+    rest: f64,
 ) -> f64 {
+    let receiver = rest_first(rest).unwrap_or(target);
     crate::proxy::js_reflect_get(target, key, receiver)
+}
+
+/// The argument a rest array starts with: a call that passes `undefined` there
+/// differs from one that passes nothing.
+fn rest_first(rest: f64) -> Option<f64> {
+    let rest = crate::value::js_nanbox_get_pointer(rest) as *const crate::array::ArrayHeader;
+    (crate::array::js_array_length(rest) > 0).then(|| crate::array::js_array_get_f64(rest, 0))
 }
 
 pub(crate) extern "C" fn reflect_set_thunk(
@@ -576,13 +580,23 @@ pub(crate) extern "C" fn reflect_set_thunk(
     target: f64,
     key: f64,
     value: f64,
-    receiver: f64,
+    rest: f64,
 ) -> f64 {
-    // R-INTERP-NS: called by interpreted code, it writes for that code.
-    crate::dyn_eval_hooks::interp_write_scope(
-        crate::object::builtin_proto::interp_target(closure, target),
-        || crate::proxy::js_reflect_set(target, key, value, receiver),
-    )
+    let receiver = rest_first(rest).unwrap_or(target);
+    // R-INTERP-NS: called by interpreted code, it writes for that code; a
+    // receiver beside the target is written indirectly.
+    let mode = if receiver.to_bits() == target.to_bits() {
+        0
+    } else {
+        crate::dyn_eval_hooks::ADDS_ONLY
+    };
+    let holder = crate::object::builtin_proto::interp_target(closure, receiver);
+    let holder = crate::dyn_eval_hooks::holder_in_mode(holder, mode);
+    crate::dyn_eval_hooks::interp_write_scope(holder, || {
+        let [target, key, value, receiver] =
+            crate::builtin_write_guard::checked_reflect_set([target, key, value, receiver]);
+        crate::proxy::js_reflect_set(target, key, value, receiver)
+    })
 }
 
 pub(crate) extern "C" fn reflect_has_thunk(
@@ -603,7 +617,10 @@ pub(crate) extern "C" fn reflect_delete_property_thunk(
     // R-INTERP-NS: called by interpreted code, it writes for that code.
     crate::dyn_eval_hooks::interp_write_scope(
         crate::object::builtin_proto::interp_target(closure, target),
-        || crate::proxy::js_reflect_delete(target, key),
+        || {
+            let [target, key] = crate::builtin_write_guard::checked_call([target, key], None);
+            crate::proxy::js_reflect_delete(target, key)
+        },
     )
 }
 
@@ -617,7 +634,11 @@ pub(crate) extern "C" fn reflect_define_property_thunk(
     // R-INTERP-NS: called by interpreted code, it writes for that code.
     crate::dyn_eval_hooks::interp_write_scope(
         crate::object::builtin_proto::interp_target(closure, target),
-        || crate::proxy::js_reflect_define_property(target, key, descriptor),
+        || {
+            let [target, key, descriptor] =
+                crate::builtin_write_guard::checked_call([target, key, descriptor], None);
+            crate::proxy::js_reflect_define_property(target, key, descriptor)
+        },
     )
 }
 
@@ -876,7 +897,7 @@ pub(crate) extern "C" fn typed_array_from_thunk(
     // `ToLength(length)`, and each element is read when its turn comes. A
     // throwing user iterator/getter propagates (test262 from/arylk-*-error).
     let source_h = scope.root_nanbox_f64(source);
-    use crate::typedarray_hook_slots::{typed_array_from_source, TypedArraySource};
+    use crate::typedarray_hook_slots::{TypedArraySource, typed_array_from_source};
     let (len, listed) = match unsafe { typed_array_from_source(source) } {
         TypedArraySource::Values(raw) => (raw.len(), Some(scope.root_nanbox_f64_slice(&raw))),
         TypedArraySource::ArrayLike(len) => (len as usize, None),
@@ -908,7 +929,7 @@ pub(crate) extern "C" fn typed_array_from_thunk(
     };
     if let Some(kind) = kind_opt {
         let out = crate::typedarray_hook_slots::typed_array_alloc(kind, len as u32);
-        scope.root_raw_mut_ptr(out);
+        let _kept = scope.root_raw_mut_ptr(out);
         for k in 0..len {
             let m = map_at(k);
             unsafe { crate::typedarray_props::species_result_store(out as usize, k, m) };
@@ -1089,6 +1110,15 @@ pub(crate) fn promise_static_function_info(
         "try" => (fn_info!(#[realm(Promise.try)] export crate::object::global_this::bigint_promise::promise_try_static, 2; with_rest(1)), 1),
         _ => return None,
     })
+}
+
+/// Whether `Promise.<name>` is one of the eight statics. Names no thunk, so
+/// that a property read does not link them.
+pub(crate) fn is_promise_static_function(name: &str) -> bool {
+    matches!(
+        name,
+        "resolve" | "reject" | "all" | "race" | "allSettled" | "any" | "withResolvers" | "try"
+    )
 }
 
 pub(crate) fn promise_static_function_spec(name: &str) -> Option<(*const u8, u32, u32, bool)> {

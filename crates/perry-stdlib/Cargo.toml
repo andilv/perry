@@ -26,13 +26,13 @@ default = ["full"]
 #
 # No tokio anywhere: the `async-runtime` feature (tokio's current-thread
 # runtime, `common::tokio_bridge`) was deleted by the final tokio lane, and
-# `full` lost it with it. `scripts/tokio_inventory.py` gates that tokio never
+# `full` lost it with it. `scripts/check/tokio_inventory.py` gates that tokio never
 # comes back into this crate or `Cargo.lock`.
 # `full` also carries the `external-*` adapters for the routed wrappers
 # (perry-ext-net / -http / -ws / -zlib). Each is installed only for a program
 # that links its wrapper (`common::feature_hooks`), so the one prebuilt archive
 # serves routed and unrouted programs alike.
-full = ["http-server", "http-client", "database", "crypto", "compression", "email", "websocket", "image", "scheduler", "ids", "html-parser", "net", "tls", "bundled-events", "bundled-streams", "streams-brotli", "external-ws-pump", "external-net-pump", "external-zlib-pump", "external-http-server-pump", "external-http-client-pump", "external-net-tls", "external-tls-server"]
+full = ["http-client", "database", "crypto", "compression", "websocket", "net", "tls", "bundled-events", "bundled-streams", "streams-brotli", "external-ws-pump", "external-net-pump", "external-zlib-pump", "external-http-server-pump", "external-http-client-pump", "external-net-tls", "external-tls-server"]
 
 # Minimal core - just what's needed for basic programs
 core = []
@@ -41,31 +41,18 @@ core = []
 bundled-events = []
 
 
-# HTTP server (the native framework's own server)
-# Note: dashmap is now always-on (used by core handle registry), no longer listed here.
-# Gates the `framework` module only. The npm `fastify` binding was removed
-# (#466); `import 'fastify'` now compiles the real npm package from source.
-#
-# turnloop: this used to be `dep:hyper` + `dep:hyper-util` + an `async-runtime`
-# (tokio) requirement, for a hyper service in `framework/server.rs`. It is
-# `perry-http-server` now — the shared HTTP/1.1 core on turnloop — and the
-# module needs no async runtime at all, so `async-runtime` is gone from this
-# gate too. The framework module is in `full`, so those were edges every
-# default build of perry-stdlib carried.
-http-server = ["dep:perry-http-server", "dep:bytes"]
-
 # Web Fetch compatibility surface. The well-known flip can strip this
 # when the external binding owns the imported surface.
 # `bundled-streams` rides under the umbrella for backwards-compat
 # with v0.5.571's `--features http-client` callers (which got
 # `pub mod streams` transitively). The well-known flip strips
 # `bundled-streams` directly, and also strips `http-client` when
-# node-fetch / http / https is imported through the well-known
+# http / https is imported through the well-known
 # table — both ends move in lockstep.
 #
 # #5174: `http-client` decomposes into `web-fetch` (the Web Fetch API).
 # Node HTTP is provided only by perry-ext-http.
-turnloop-http-client = ["dep:turnloop-http", "dep:turnloop-tls", "dep:webpki-roots", "dep:perry-tls-session", "dep:url", "dep:http"]
+turnloop-http-client = ["async-bridge", "dep:turnloop-http", "dep:turnloop-tls", "dep:perry-tls-session", "dep:url", "dep:http"]
 # The global `fetch` runs on the turnloop client engine only (tokio lane G
 # removed its reqwest fallback), so it needs only the promise bridge it settles
 # through (`async-bridge`), not tokio (turnloop P8 lane L). `dep:base64` rides
@@ -158,10 +145,9 @@ tls = ["tls-runtime"]
 external-net-tls = ["tls-runtime"]
 tls-runtime = [
     "async-bridge",
+    "dep:perry-ext-net",
     "dep:perry-tls-session",
     "dep:rustls",
-    "dep:rustls-pemfile",
-    "dep:x509-cert",
 ]
 
 # Retains the TLS module/server and TLSSocket dispatch surface when `node:tls`
@@ -169,10 +155,9 @@ tls-runtime = [
 # in because the wrapper owns client sockets and their event pump.
 external-tls-server = [
     "async-bridge",
+    "dep:perry-ext-net",
     "dep:perry-tls-session",
     "dep:rustls",
-    "dep:rustls-pemfile",
-    "dep:x509-cert",
 ]
 
 # Databases
@@ -193,21 +178,12 @@ database = ["database-sqlite"]
 database-sqlite = ["dep:rusqlite"]
 sqlite-owner-bench = ["database-sqlite"]
 
-# Crypto (sha256, md5, bcrypt, jwt, etc.)
-# Implies `async-bridge` (the tokio-free promise pump) because bcrypt/argon2
-# settle through it from turnloop's blocking pool, and the Hash/Hmac stream
-# events drain through it. UUID generation pulls its entropy dependency
-# (`getrandom`) directly; `ids` remains an empty compatibility umbrella. It used
-# to imply `async-runtime` for a
-# `tokio::task::spawn_blocking` that turnloop P4 already replaced.
-# `crypto` stays as the umbrella for backwards-compat; `bundled-bcrypt`
-# and `bundled-argon2` (v0.5.537) split out the two password-hashing
-# bindings so the well-known flip (#466 Phase 4 step 2) can route them
-# to perry-ext-bcrypt / perry-ext-argon2 without taking the rest of
-# the crypto surface offline.
-crypto = ["dep:getrandom", "dep:sha2", "dep:openssl-sys", "dep:sha1", "dep:shake", "dep:sha3_010", "dep:sha3-utils", "dep:md-5", "dep:ripemd", "dep:perry-hex", "dep:hmac", "dep:aes", "dep:cbc", "dep:ecb", "dep:ctr", "dep:scrypt", "dep:pbkdf2", "dep:x25519-dalek", "dep:x448", "dep:ed25519-dalek", "dep:ed448-goldilocks", "dep:aes-gcm", "dep:chacha20poly1305", "dep:chacha20", "dep:poly1305", "dep:ghash", "dep:aes-kw", "dep:hkdf", "dep:p256", "dep:p384", "dep:p521", "dep:k256", "dep:rsa", "dep:pkcs1", "dep:pkcs8", "dep:num-bigint", "dep:x509-cert", "dep:ml-kem", "dep:ml-dsa", "dep:zeroize", "async-bridge", "ids", "bundled-bcrypt", "bundled-argon2"]
-bundled-bcrypt = ["dep:perry-ext-bcrypt", "async-bridge"]
-bundled-argon2 = ["dep:argon2", "async-bridge"]
+# Crypto (sha256, md5, scrypt, argon2, etc.)
+# Implies `async-bridge` (the tokio-free promise pump) because the key
+# derivations settle through it from turnloop's blocking pool, and the Hash/Hmac
+# stream events drain through it. UUID generation pulls its entropy dependency
+# (`getrandom`) directly.
+crypto = ["dep:getrandom", "dep:sha2", "dep:openssl-sys", "dep:sha1", "dep:shake", "dep:sha3", "dep:sha3_010", "dep:sha3-utils", "dep:md-5", "dep:ripemd", "dep:hmac", "dep:aes", "dep:cbc", "dep:des", "dep:ctr", "dep:scrypt", "dep:pbkdf2", "dep:x25519-dalek", "dep:x448", "dep:ed25519-dalek", "dep:curve25519-dalek", "dep:ed448-goldilocks", "dep:aes-gcm", "dep:chacha20poly1305", "dep:chacha20", "dep:poly1305", "dep:ghash", "dep:aes-kw", "dep:hkdf", "dep:p256", "dep:p384", "dep:p521", "dep:k256", "dep:rsa", "dep:pkcs1", "dep:pkcs8", "dep:num-bigint", "dep:x509-cert", "dep:perry-x509", "dep:ml-kem", "dep:ml-dsa", "dep:zeroize", "dep:argon2", "async-bridge"]
 
 # Compression features select the sole ext-zlib provider in default and
 # optimized builds. Codec feature detection retains the existing public
@@ -217,37 +193,11 @@ compression-brotli = ["compression-gzip", "dep:brotli"]
 compression-zstd = ["compression-gzip", "dep:zstd"]
 compression = ["compression-gzip", "compression-brotli", "compression-zstd"]
 
-# Email — the `nodemailer` native binding was removed (bundled copy,
-# `perry-ext-nodemailer` and the turnloop SMTP engine behind both): npm
-# `nodemailer` compiles from source over `net` / `tls`. `email` stays as an
-# empty umbrella, same as `ids`, for backwards compat only.
+# Compatibility names for downstream Cargo builds. The corresponding npm
+# packages compile from source without optional native bindings.
 email = []
-
-# Image processing (sharp) — `image` umbrella stays for
-# backwards-compat; v0.5.551's well-known flip toggles
-# `bundled-sharp` instead. `async-bridge` because the async half
-# (`toFile` / `toBuffer` / `metadata`) runs on turnloop's pool and settles
-# through the bridge; it used to lean on `full`'s tokio (`async-runtime`).
-image = ["bundled-sharp"]
-bundled-sharp = ["dep:image", "async-bridge"]
-
-# HTML parsing — the `cheerio` native binding was removed (bundled copy and
-# `perry-ext-cheerio`, both over `scraper`): npm `cheerio` compiles from
-# source. `html-parser` stays as an empty umbrella, same as `ids`, for
-# backwards compat only.
 html-parser = []
-
-# Scheduler (cron) — the `cron` native binding was removed (real npm
-# `cron` source now compiles via `perry.compilePackages`). `scheduler`
-# stays as an empty umbrella, same as `ids`, for backwards compat only.
 scheduler = []
-
-
-# `ids` is now an empty umbrella kept only for backwards compat:
-# both members are gone — `bundled-uuid` with the uuid binding
-# (#10701) and `bundled-nanoid` with the nanoid binding (#10693).
-# Real `uuid` / `nanoid` now compile from npm source, so nothing
-# needs to be toggled here; enabling `ids` is a harmless no-op.
 ids = []
 
 # The promise bridge — `common::async_bridge`'s main-thread settle queue and
@@ -272,7 +222,8 @@ async-bridge = []
 container = ["dep:perry-container-compose", "async-bridge"]
 
 [dependencies]
-perry-ext-bcrypt = { workspace = true, optional = true }
+# The server TLS configuration `tls` shares with `https` and `http2`.
+perry-ext-net = { workspace = true, optional = true }
 perry-ext-zlib = { workspace = true, optional = true }
 perry-ffi.workspace = true
 perry-runtime = { workspace = true, features = ["stdlib"] }
@@ -298,7 +249,6 @@ serde_json.workspace = true
 # `web-fetch` links none of it.
 turnloop-http = { workspace = true, optional = true }
 turnloop-tls = { workspace = true, optional = true }
-webpki-roots = { version = "1", optional = true }
 # P11: the extracted TLS client session (one copy, shared with the CLI's
 # blocking HTTP client). Follows turnloop-tls's optionality exactly.
 perry-tls-session = { workspace = true, optional = true }
@@ -311,9 +261,6 @@ rand = "0.10"  # crypto.randomBytes / randomInt
 
 # === OPTIONAL DEPENDENCIES ===
 
-# HTTP Server
-perry-http-server = { workspace = true, optional = true }
-bytes = { workspace = true, optional = true }
 # DashMap is used by the always-on handle registry (`common/handle.rs`),
 # so it must NOT be optional — every minimal-stdlib build needs it.
 dashmap.workspace = true
@@ -324,14 +271,13 @@ dashmap.workspace = true
 # sans-I/O session (declared with the turnloop client engines above), not on
 # tokio-rustls (turnloop P8 group H).
 rustls = { workspace = true, optional = true }
-rustls-pemfile = { workspace = true, optional = true }
 
 # Database
 #
 # No sqlx / redis / mongodb / bson here any more (turnloop P8 group H): the
 # bundled copies that needed them were deleted, and the perry-ext-* wrappers
 # carry their own edges. rusqlite stays — it is not a tokio driver.
-rusqlite = { version = "0.43", features = ["bundled", "column_decltype", "limits", "session"], optional = true }
+rusqlite = { version = "0.44", features = ["bundled", "column_decltype", "limits", "session"], optional = true }
 
 # Crypto
 # SHA-384/512 contexts come from OpenSSL's CPU-dispatched fixed contexts
@@ -341,11 +287,11 @@ sha2 = { version = "0.11", optional = true }
 sha1 = { version = "0.11", optional = true }
 # SHAKE128/256 moved out of `sha3`'s root into this crate as of sha3 0.12.
 shake = { version = "0.1", optional = true }
+sha3 = { version = "0.12", optional = true, default-features = false }
 sha3_010 = { package = "sha3", version = "0.10", optional = true, default-features = false }
 sha3-utils = { version = "0.5", optional = true }
 md-5 = { version = "0.11", optional = true }
 ripemd = { version = "0.2", optional = true }
-perry-hex = { workspace = true, optional = true }
 hmac = { version = "0.13", optional = true }
 # Clears native copies of key material on drop (#15740); already in the graph via RustCrypto.
 zeroize = { version = "1.9", optional = true }
@@ -353,9 +299,10 @@ p256 = { version = "0.14", optional = true, default-features = false, features =
 p384 = { version = "0.14", optional = true, default-features = false, features = ["pkcs8", "pem", "ecdsa", "ecdh"] }
 p521 = { version = "0.14", optional = true, default-features = false, features = ["pkcs8", "pem", "ecdsa", "ecdh"] }
 k256 = { version = "0.14", optional = true, default-features = false, features = ["pkcs8", "pem", "ecdsa", "ecdh"] }
-# Named only to switch on `getrandom`, which `rsa`'s re-export of `pkcs8` leaves off and
-# `to_pkcs8_encrypted_pem` needs.
-pkcs8 = { version = "0.11", optional = true, default-features = false, features = ["getrandom", "pem"] }
+# Named to switch on what `rsa`'s re-export of `pkcs8` leaves off: `getrandom` for the
+# salt of an encrypted key, `3des`, and `sha1-insecure`, which only reads a key whose
+# PBKDF2 has HMAC-SHA1, the default of PKCS#5.
+pkcs8 = { version = "0.11", optional = true, default-features = false, features = ["3des", "getrandom", "pem", "sha1-insecure"] }
 # Declared for its `pem` feature: rsa 0.10 has none, and PEM key I/O goes through pkcs1/pkcs8.
 pkcs1 = { version = "0.8", optional = true, default-features = false, features = ["pem"] }
 # JWK, DH and prime-search arithmetic; the `rsa` crate carries its own fixed-width integers.
@@ -365,17 +312,20 @@ rsa = { version = "0.10", optional = true, default-features = false, features = 
 # the direct dependency use DER/SPKI 0.8; jsonwebtoken's current RSA and
 # elliptic-curve dependencies retain their transitive SPKI 0.7 stack.
 x509-cert = { version = "0.3", optional = true, default-features = false, features = ["pem"] }
+perry-x509 = { workspace = true, optional = true }
 aes = { version = "0.9", optional = true }
 cbc = { version = "0.2", optional = true }
-ecb = { version = "0.2", optional = true }
+des = { version = "0.9", optional = true }
 ctr = { version = "0.10", optional = true }
 scrypt = { version = "0.12", optional = true }
 pbkdf2 = { version = "0.13", features = ["hmac"], optional = true }
 argon2 = { version = "0.6", optional = true }
-perry-base64.workspace = true
+perry-codec.workspace = true
 x25519-dalek = { version = "3.0", features = ["static_secrets"], optional = true }
 x448 = { version = "0.14.0-pre.9", features = ["static_secrets"], optional = true }
 ed25519-dalek = { version = "3.0", optional = true }
+# The version of `ed25519-dalek`, for Ed25519ctx (`crypto/ed25519ctx.rs`).
+curve25519-dalek = { version = "5.0", default-features = false, features = ["zeroize"], optional = true }
 ed448-goldilocks = { version = "0.14.0-pre.13", default-features = false, features = ["alloc", "signing"], optional = true }
 aes-gcm = { version = "0.11", optional = true }
 chacha20poly1305 = { version = "0.11", optional = true }
@@ -396,9 +346,6 @@ flate2 = { version = "1.0", optional = true }
 brotli = { version = "9.1.1", optional = true }
 # Zstd codecs — exposed by modern Node alongside gzip/deflate/Brotli.
 zstd = { workspace = true, optional = true }
-
-# Image
-image = { version = "0.25", optional = true }
 
 # Scheduler
 
@@ -430,7 +377,8 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 # Test-only runtime layout definitions (DESIGN 3.2 item 10): these tests
 # link the runtime without a compiled program.
-perry-runtime = { workspace = true, features = ["test-layout-descriptors", "declaration-guard"] }
+# gc-test-hooks: collections that count registered roots and live handles only.
+perry-runtime = { workspace = true, features = ["test-layout-descriptors", "declaration-guard", "gc-test-hooks"] }
 # Property tests for the container FFI bridge (gated behind `container` feature
 # at the test-file level via `#[cfg(feature = "container")]`).
 proptest = "1"

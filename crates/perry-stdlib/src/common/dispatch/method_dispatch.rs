@@ -10,8 +10,12 @@ static RAW_EXTERNAL_HTTP_CLIENT: Hook<RawMethodArm> = Hook::empty();
 static ARM_STREAMS: Hook<MethodArm> = Hook::empty();
 static ARM_NODE_SQLITE: Hook<MethodArm> = Hook::empty();
 static ARM_CRYPTO: Hook<MethodArm> = Hook::empty();
+static ARM_READLINE: Hook<MethodArm> = Hook::empty();
+
+pub(crate) fn install_readline(arm: MethodArm) {
+    ARM_READLINE.set(arm);
+}
 static ARM_TLS: Hook<MethodArm> = Hook::empty();
-static ARM_SQLITE: Hook<MethodArm> = Hook::empty();
 static ARM_HTTP_CLIENT: Hook<MethodArm> = Hook::empty();
 static ARM_HTTP_SERVER: Hook<MethodArm> = Hook::empty();
 static ARM_HTTP_CLIENT_PAUSE_RESUME: Hook<MethodArm> = Hook::empty();
@@ -84,16 +88,40 @@ unsafe fn try_dispatch_external_http_client(
 
     if matches!(
         method_name,
-        "getName" | "destroy" | "keepSocketAlive" | "reuseSocket" | "createConnection"
-    ) && js_ext_http_agent_is_handle(handle) != 0
+        "getName"
+            | "destroy"
+            | "keepSocketAlive"
+            | "reuseSocket"
+            | "createConnection"
+            | "createSocket"
+            | "addRequest"
+            | "removeSocket"
+            | "on"
+            | "once"
+            | "addListener"
+            | "prependListener"
+            | "prependOnceListener"
+            | "emit"
+            | "removeListener"
+            | "off"
+            | "removeAllListeners"
+            | "setMaxListeners"
+            | "getMaxListeners"
+            | "listeners"
+            | "rawListeners"
+            | "listenerCount"
+            | "eventNames"
+    ) && crate::common::wrapper_imports::js_ext_http_agent_is_handle(handle) != 0
     {
-        return Some(js_ext_http_agent_dispatch_method(
-            handle,
-            method_name_ptr,
-            method_name_len,
-            args_ptr,
-            args_len,
-        ));
+        return Some(
+            crate::common::wrapper_imports::js_ext_http_agent_dispatch_method(
+                handle,
+                method_name_ptr,
+                method_name_len,
+                args_ptr,
+                args_len,
+            ),
+        );
     }
 
     let args = if args_len > 0 && !args_ptr.is_null() {
@@ -108,7 +136,7 @@ unsafe fn try_dispatch_external_http_client(
         return None;
     }
 
-    if js_ext_http_client_incoming_message_is_handle(handle) == 0 {
+    if crate::common::wrapper_imports::js_ext_http_client_incoming_message_is_handle(handle) == 0 {
         return None;
     }
 
@@ -117,6 +145,72 @@ unsafe fn try_dispatch_external_http_client(
     }
 
     super::super::dispatch_http::dispatch_client_incoming_method(handle, method_name, args)
+}
+
+/// Does this handle belong to a kind whose every method reads as a function
+/// ([`js_handle_method_missing`]), the name aside that its kind is known to
+/// lack ([`UNIMPLEMENTED_INHERITED`])? One slot per optional feature.
+type KindProbe = unsafe fn(i64, &str) -> bool;
+static KIND_CRYPTO: Hook<KindProbe> = Hook::empty();
+static KIND_HTTP_CLIENT: Hook<KindProbe> = Hook::empty();
+static KIND_FETCH: Hook<KindProbe> = Hook::empty();
+
+/// The methods `Sign` and `Verify` inherit from `EventEmitter` and `Writable`
+/// in Node and Perry does not implement on them. A call of one still answers
+/// `undefined`: a TypeError would stop a program that attaches a listener.
+#[cfg(any(feature = "crypto", test))]
+const UNIMPLEMENTED_INHERITED: &[&str] = &[
+    "addListener",
+    "cork",
+    "destroy",
+    "emit",
+    "eventNames",
+    "getMaxListeners",
+    "listenerCount",
+    "listeners",
+    "off",
+    "on",
+    "once",
+    "pipe",
+    "prependListener",
+    "prependOnceListener",
+    "rawListeners",
+    "removeAllListeners",
+    "removeListener",
+    "setDefaultEncoding",
+    "setMaxListeners",
+    "uncork",
+];
+
+/// Is `name` no method of `handle`? The runtime asks after a call gave
+/// `undefined`, which a method may do too. The kinds answered here (`Agent`,
+/// `Sign`, `Verify`, `ECDH`, `DiffieHellman`, `X509Certificate`, `Request`, `Response`, `Blob`,
+/// `File`, `FormData`, `StringDecoder`) expose every method they dispatch as a
+/// property (`method_names_tests` compares the two), so a name that reads
+/// `undefined` is none (#17631). `0` for any other handle.
+///
+/// # Safety
+/// `name_ptr`/`name_len` describe live bytes.
+pub unsafe extern "C" fn js_handle_method_missing(
+    handle: i64,
+    name_ptr: *const u8,
+    name_len: usize,
+) -> i32 {
+    if name_ptr.is_null() {
+        return 0;
+    }
+    let Ok(name) = std::str::from_utf8(std::slice::from_raw_parts(name_ptr, name_len)) else {
+        return 0;
+    };
+    let known = [&KIND_FETCH, &KIND_HTTP_CLIENT, &KIND_CRYPTO]
+        .iter()
+        .any(|kind| kind.get().is_some_and(|probe| probe(handle, name)))
+        || crate::string_decoder::is_string_decoder_handle(handle);
+    i32::from(
+        known
+            && super::js_handle_property_dispatch(handle, name_ptr, name_len).to_bits()
+                == TAG_UNDEFINED_F64.to_bits(),
+    )
 }
 
 /// Select a GC-stable spelling for known methods in the native stream id band.
@@ -148,9 +242,10 @@ fn static_stream_method_name(handle: i64, name: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Dispatch a method call on a handle-based object.
+/// Dispatch a method call on a handle-based object. `HANDLE_METHOD_NOT_RUN`
+/// when no arm runs the name: an arm answers only for a name its kind has.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_handle_method_dispatch(
+pub(crate) unsafe extern "C" fn js_handle_method_dispatch(
     handle: i64,
     method_name_ptr: *const u8,
     method_name_len: usize,
@@ -235,9 +330,9 @@ pub unsafe extern "C" fn js_handle_method_dispatch(
 
     try_arm!(ARM_CRYPTO, handle, method_name, &args);
 
-    try_arm!(ARM_TLS, handle, method_name, &args);
+    try_arm!(ARM_READLINE, handle, method_name, &args);
 
-    try_arm!(ARM_SQLITE, handle, method_name, &args);
+    try_arm!(ARM_TLS, handle, method_name, &args);
 
     try_arm!(ARM_HTTP_CLIENT, handle, method_name, &args);
 
@@ -249,19 +344,18 @@ pub unsafe extern "C" fn js_handle_method_dispatch(
 
     try_arm!(ARM_FETCH, handle, method_name, &args);
 
-    // Issue #848: StringDecoder write / end. The any-typed receiver path
+    // Issue #848: StringDecoder write / end / text. The any-typed receiver path
     // (`const dec = new StringDecoder("utf8"); dec.write(buf)` where
     // `dec`'s declared type vanishes after TS stripping in libraries that
     // re-export it) lands here. Method-name gated to avoid claiming
     // colliding handle ids whose owners have disjoint method sets.
-    if matches!(method_name, "write" | "end")
+    if matches!(method_name, "write" | "end" | "text")
         && crate::string_decoder::is_string_decoder_handle(handle)
     {
         return crate::string_decoder::dispatch_string_decoder(handle, method_name, &args);
     }
 
-    // Unknown handle type - return undefined
-    TAG_UNDEFINED_F64
+    f64::from_bits(perry_ffi::HANDLE_METHOD_NOT_RUN)
 }
 
 #[cfg(feature = "bundled-streams")]
@@ -272,7 +366,7 @@ unsafe fn arm_streams(handle: i64, method_name: &str, args: &[f64]) -> Option<f6
     // type the codegen lost (`src.pipeThrough(ts).getReader()`, `ts.readable
     // .getReader()`, `const r = rs.getReader(); r.read()`, …).
     let stream = crate::streams::stream_value(handle as usize);
-    if let Some(v) = crate::streams::dispatch_stream_method(stream, method_name, &args) {
+    if let Some(v) = crate::streams::dispatch_stream_method(stream, method_name, args) {
         return Some(v);
     }
     if crate::streams::js_stream_handle_kind(handle as usize) == 0 {
@@ -302,7 +396,7 @@ unsafe fn arm_streams(handle: i64, method_name: &str, args: &[f64]) -> Option<f6
 #[cfg(feature = "database-sqlite")]
 unsafe fn arm_node_sqlite(handle: i64, method_name: &str, args: &[f64]) -> Option<f64> {
     // bun:sqlite `Database` / `Statement` registry handles (also Bun.SQL's
-    // SQLite adapter). Keep these before the better-sqlite3 fallbacks:
+    // SQLite adapter):
     // prepare/exec/close/run/get/all overlap with different semantics.
     // node:sqlite objects never reach this tower: they are ordinary objects
     // whose methods resolve from their prototypes.
@@ -319,13 +413,13 @@ unsafe fn arm_crypto(handle: i64, method_name: &str, args: &[f64]) -> Option<f64
     if matches!(method_name, "update" | "write" | "end" | "sign")
         && with_handle::<crate::crypto::SignHandle, bool, _>(handle, |_| true).unwrap_or(false)
     {
-        return Some(crate::crypto::dispatch_sign(handle, method_name, &args));
+        return Some(crate::crypto::dispatch_sign(handle, method_name, args));
     }
 
     if matches!(method_name, "update" | "write" | "end" | "verify")
         && with_handle::<crate::crypto::VerifyHandle, bool, _>(handle, |_| true).unwrap_or(false)
     {
-        return Some(crate::crypto::dispatch_verify(handle, method_name, &args));
+        return Some(crate::crypto::dispatch_verify(handle, method_name, args));
     }
 
     if matches!(
@@ -340,7 +434,7 @@ unsafe fn arm_crypto(handle: i64, method_name: &str, args: &[f64]) -> Option<f64
             | "dhComputeSecret"
     ) && with_handle::<crate::crypto::EcdhHandle, bool, _>(handle, |_| true).unwrap_or(false)
     {
-        return Some(crate::crypto::dispatch_ecdh(handle, method_name, &args));
+        return Some(crate::crypto::dispatch_ecdh(handle, method_name, args));
     }
 
     if let Some(exists) = crate::crypto::diffie_hellman_method(handle, method_name) {
@@ -355,7 +449,7 @@ unsafe fn arm_crypto(handle: i64, method_name: &str, args: &[f64]) -> Option<f64
         return Some(crate::crypto::dispatch_diffie_hellman(
             handle,
             method_name,
-            &args,
+            args,
         ));
     }
 
@@ -375,19 +469,10 @@ unsafe fn arm_crypto(handle: i64, method_name: &str, args: &[f64]) -> Option<f64
         return Some(crate::crypto::dispatch_x509_method(
             handle,
             method_name,
-            &args,
+            args,
         ));
     }
 
-    // crypto Sign/Verify handle: createSign(alg)/createVerify(alg) followed by
-    // .update(...).sign(key) / .verify(key, sig) — issue #1364. Method-gated
-    // like the Hash/Cipher handles. `sign`/`verify` are distinctive enough to
-    // disambiguate from other registries sharing a handle id.
-    if matches!(method_name, "update" | "write" | "end" | "sign" | "verify")
-        && with_handle::<crate::crypto::SignHandle, bool, _>(handle, |_| true).unwrap_or(false)
-    {
-        return Some(crate::crypto::dispatch_sign(handle, method_name, &args));
-    }
     None
 }
 
@@ -398,63 +483,7 @@ unsafe fn arm_crypto(handle: i64, method_name: &str, args: &[f64]) -> Option<f64
 ))]
 unsafe fn arm_tls(handle: i64, method_name: &str, args: &[f64]) -> Option<f64> {
     if crate::tls::should_dispatch_tls_handle(handle, method_name) {
-        return Some(crate::tls::dispatch_tls_handle(handle, method_name, &args));
-    }
-    None
-}
-
-#[cfg(feature = "database-sqlite")]
-unsafe fn arm_sqlite(handle: i64, method_name: &str, args: &[f64]) -> Option<f64> {
-    // SQLite Statement handle: stmt.raw() / .all() / .get() / .run() —
-    // routes the dynamic-receiver path used by drizzle's
-    // `this.stmt.raw().all(...params)` chain (where `this.stmt` is
-    // any-typed because drizzle's PreparedQuery is a JS file with no
-    // type annotations). Without this, the call falls through to the
-    // generic dispatcher which doesn't know about sqlite stmts and
-    // returns null/undefined sentinels — `(number).all is not a
-    // function` then surfaces deeper down. Refs #643.
-    //
-    // Gated on `database-sqlite` so the dispatch fn (and its extern
-    // refs to `js_sqlite_stmt_*`) are only emitted when sqlite is in
-    // the build; `optimized_libs.rs` keeps the feature even when
-    // `better-sqlite3` routes to perry-ext-better-sqlite3 (the duplicate
-    // `js_sqlite_*` symbols are resolved by the linker to a single impl).
-    // Handle id spaces are not unified, so a `get` on any other handle (a
-    // fetch Response's `headers`, …) reaches this arm too. Claim only handles
-    // the sqlite registry owns: the sqlite entry points throw
-    // "The database connection is not open" for a handle they do not know.
-    unsafe extern "C" {
-        fn js_sqlite_is_stmt_handle(handle: i64) -> i32;
-        fn js_sqlite_is_db_handle(handle: i64) -> i32;
-    }
-    if matches!(method_name, "raw" | "all" | "get" | "run") && js_sqlite_is_stmt_handle(handle) != 0
-    {
-        let result = dispatch_sqlite_stmt(handle, method_name, &args);
-        if result.to_bits() != perry_runtime::JSValue::undefined().bits() {
-            return Some(result);
-        }
-    }
-
-    // SQLite Database handle: db.prepare(sql) / .exec(sql) / .close() —
-    // routes the dynamic-receiver path used by drizzle's
-    // `BetterSQLiteSession.prepareQuery` body, where
-    // `const stmt = this.client.prepare(query.sql)` reads `this.client`
-    // off a class instance field whose declared type is `any`. Pre-fix
-    // the call fell through every dispatcher (the existing sqlite arm
-    // only handles Statement methods, not Database methods) and the
-    // catch-all returned NULL_OBJECT_BYTES — chained `stmt.run(...)` /
-    // `stmt.raw().all(...)` then collapsed to a number receiver and
-    // crashed with `(number).<method> is not a function` (the surface
-    // symptom of #645). The static dispatch-table path (#465) covers
-    // typed receivers; this arm is the runtime fallback for Any-typed
-    // class fields the codegen can't statically resolve. Refs #645 /
-    // #488 / #643. Method-gated to avoid claiming small handles owned
-    // by other registries (SignHandle, FastifyApp, etc.).
-    if matches!(method_name, "prepare" | "exec" | "close") && js_sqlite_is_db_handle(handle) != 0 {
-        let result = dispatch_sqlite_db(handle, method_name, &args);
-        if result.to_bits() != perry_runtime::JSValue::undefined().bits() {
-            return Some(result);
-        }
+        return Some(crate::tls::dispatch_tls_handle(handle, method_name, args));
     }
     None
 }
@@ -462,13 +491,13 @@ unsafe fn arm_sqlite(handle: i64, method_name: &str, args: &[f64]) -> Option<f64
 #[cfg(feature = "external-http-client-pump")]
 unsafe fn arm_http_client(handle: i64, method_name: &str, args: &[f64]) -> Option<f64> {
     if let Some(value) = unsafe {
-        super::super::dispatch_http::dispatch_client_request_method(handle, method_name, &args)
+        super::super::dispatch_http::dispatch_client_request_method(handle, method_name, args)
     } {
         return Some(value);
     }
 
     if let Some(value) = unsafe {
-        super::super::dispatch_http::dispatch_client_incoming_method(handle, method_name, &args)
+        super::super::dispatch_http::dispatch_client_incoming_method(handle, method_name, args)
     } {
         return Some(value);
     }
@@ -505,9 +534,11 @@ unsafe fn arm_http_server(handle: i64, method_name: &str, args: &[f64]) -> Optio
                 | "off"
                 | "@@__perry_wk_asyncDispose"
         );
-        if is_http_server_method && unsafe { js_ext_http_server_is_handle(handle) } != 0 {
+        if is_http_server_method
+            && unsafe { crate::common::wrapper_imports::js_ext_http_server_is_handle(handle) } != 0
+        {
             return Some(unsafe {
-                js_ext_http_server_dispatch_method(
+                crate::common::wrapper_imports::js_ext_http_server_dispatch_method(
                     handle,
                     method_name.as_ptr(),
                     method_name.len(),
@@ -568,10 +599,12 @@ unsafe fn arm_http_server(handle: i64, method_name: &str, args: &[f64]) -> Optio
                 | "__get_remotePort"
         );
         if is_incoming_message_method
-            && unsafe { js_ext_http_incoming_message_is_handle(handle) } != 0
+            && unsafe {
+                crate::common::wrapper_imports::js_ext_http_incoming_message_is_handle(handle)
+            } != 0
         {
             return Some(unsafe {
-                js_ext_http_incoming_message_dispatch_method(
+                crate::common::wrapper_imports::js_ext_http_incoming_message_dispatch_method(
                     handle,
                     method_name.as_ptr(),
                     method_name.len(),
@@ -630,64 +663,12 @@ unsafe fn arm_http_server(handle: i64, method_name: &str, args: &[f64]) -> Optio
                 | "__get_connection"
         );
         if is_server_response_method
-            && unsafe { js_ext_http_server_response_is_handle(handle) } != 0
+            && unsafe {
+                crate::common::wrapper_imports::js_ext_http_server_response_is_handle(handle)
+            } != 0
         {
             return Some(unsafe {
-                js_ext_http_server_response_dispatch_method(
-                    handle,
-                    method_name.as_ptr(),
-                    method_name.len(),
-                    args.as_ptr(),
-                    args.len(),
-                )
-            });
-        }
-
-        let is_h2_session_method = matches!(
-            method_name,
-            "request"
-                | "on"
-                | "addListener"
-                | "close"
-                | "destroy"
-                | "ref"
-                | "unref"
-                | "setTimeout"
-                | "setLocalWindowSize"
-                | "ping"
-                | "settings"
-                | "goaway"
-        );
-        if is_h2_session_method && unsafe { js_ext_http2_session_is_handle(handle) } != 0 {
-            return Some(unsafe {
-                js_ext_http2_session_dispatch_method(
-                    handle,
-                    method_name.as_ptr(),
-                    method_name.len(),
-                    args.as_ptr(),
-                    args.len(),
-                )
-            });
-        }
-
-        let is_h2_stream_method = matches!(
-            method_name,
-            "on" | "addListener"
-                | "setEncoding"
-                | "respond"
-                | "end"
-                | "close"
-                | "setTimeout"
-                | "priority"
-                | "additionalHeaders"
-                | "pushStream"
-                | "respondWithFD"
-                | "respondWithFile"
-                | "sendTrailers"
-        );
-        if is_h2_stream_method && unsafe { js_ext_http2_stream_is_handle(handle) } != 0 {
-            return Some(unsafe {
-                js_ext_http2_stream_dispatch_method(
+                crate::common::wrapper_imports::js_ext_http_server_response_dispatch_method(
                     handle,
                     method_name.as_ptr(),
                     method_name.len(),
@@ -720,7 +701,11 @@ unsafe fn arm_http_client_pause_resume(
     // receiver is the whole fix here.
     {
         if matches!(method_name, "pause" | "resume")
-            && unsafe { js_ext_http_client_incoming_message_is_handle(handle) } != 0
+            && unsafe {
+                crate::common::wrapper_imports::js_ext_http_client_incoming_message_is_handle(
+                    handle,
+                )
+            } != 0
         {
             return Some(nanbox_handle_value(handle));
         }
@@ -738,20 +723,20 @@ unsafe fn arm_external_net(handle: i64, method_name: &str, args: &[f64]) -> Opti
     // the well-known flip strips bundled-net. Same dispatch contract,
     // but routes through extern "C" symbols perry-ext-net provides.
     {
-        if unsafe { js_ext_net_is_socket_handle(handle) } != 0 {
-            return Some(dispatch_external_net_socket(handle, method_name, &args));
+        if unsafe { crate::common::wrapper_imports::js_ext_net_is_socket_handle(handle) } != 0 {
+            return Some(dispatch_external_net_socket(handle, method_name, args));
         }
         if let Some(v) = crate::common::net_method_values::dispatch_external_server_method(
             handle,
             method_name,
-            &args,
+            args,
         ) {
             return Some(v);
         }
         if let Some(v) = crate::common::net_method_values::dispatch_external_block_list_method(
             handle,
             method_name,
-            &args,
+            args,
         ) {
             return Some(v);
         }
@@ -775,20 +760,18 @@ unsafe fn arm_fetch(handle: i64, method_name: &str, args: &[f64]) -> Option<f64>
         // does `raw[key]()` (computed key) on the underlying Request, which loses
         // the static type and lands here. Fetch-family ids are unified, so the
         // registry-membership gate inside distinguishes a Request from a Response.
-        if let Some(v) = crate::fetch::dispatch_request_method(handle as usize, method_name, &args)
+        if let Some(v) = crate::fetch::dispatch_request_method(handle as usize, method_name, args) {
+            return Some(v);
+        }
+        if let Some(v) = crate::fetch::dispatch_response_method(handle as usize, method_name, args)
         {
             return Some(v);
         }
-        if let Some(v) = crate::fetch::dispatch_response_method(handle as usize, method_name, &args)
+        if let Some(v) = crate::fetch::dispatch_form_data_method(handle as usize, method_name, args)
         {
             return Some(v);
         }
-        if let Some(v) =
-            crate::fetch::dispatch_form_data_method(handle as usize, method_name, &args)
-        {
-            return Some(v);
-        }
-        if let Some(v) = crate::fetch::dispatch_blob_method(handle as usize, method_name, &args) {
+        if let Some(v) = crate::fetch::dispatch_blob_method(handle as usize, method_name, args) {
             return Some(v);
         }
     }
@@ -804,11 +787,21 @@ pub(super) fn install_streams() {
 #[cfg(feature = "database-sqlite")]
 pub(super) fn install_sqlite() {
     ARM_NODE_SQLITE.set(arm_node_sqlite);
-    ARM_SQLITE.set(arm_sqlite);
+}
+#[cfg(feature = "crypto")]
+unsafe fn is_crypto_kind(handle: i64, name: &str) -> bool {
+    use crate::crypto::{DiffieHellmanHandle, EcdhHandle, SignHandle, VerifyHandle, X509Handle};
+    let signs = with_handle::<SignHandle, bool, _>(handle, |_| true).unwrap_or(false)
+        || with_handle::<VerifyHandle, bool, _>(handle, |_| true).unwrap_or(false);
+    signs && !UNIMPLEMENTED_INHERITED.contains(&name)
+        || with_handle::<EcdhHandle, bool, _>(handle, |_| true).unwrap_or(false)
+        || with_handle::<DiffieHellmanHandle, bool, _>(handle, |_| true).unwrap_or(false)
+        || with_handle::<X509Handle, bool, _>(handle, |_| true).unwrap_or(false)
 }
 #[cfg(feature = "crypto")]
 pub(super) fn install_crypto() {
     ARM_CRYPTO.set(arm_crypto);
+    KIND_CRYPTO.set(is_crypto_kind);
 }
 #[cfg(all(
     feature = "tls-runtime",
@@ -820,7 +813,12 @@ pub(super) fn install_tls() {
 }
 
 #[cfg(feature = "external-http-client-pump")]
+unsafe fn is_http_agent(handle: i64, _name: &str) -> bool {
+    crate::common::wrapper_imports::js_ext_http_agent_is_handle(handle) != 0
+}
+#[cfg(feature = "external-http-client-pump")]
 pub(super) fn install_external_http_client() {
+    KIND_HTTP_CLIENT.set(is_http_agent);
     RAW_EXTERNAL_HTTP_CLIENT.set(try_dispatch_external_http_client);
     ARM_HTTP_CLIENT.set(arm_http_client);
     ARM_HTTP_CLIENT_PAUSE_RESUME.set(arm_http_client_pause_resume);
@@ -838,9 +836,15 @@ pub(super) fn install_external_net() {
     ARM_EXTERNAL_NET.set(arm_external_net);
 }
 #[cfg(feature = "web-fetch")]
+unsafe fn is_fetch_kind(handle: i64, _name: &str) -> bool {
+    usize::try_from(handle).is_ok_and(|id| crate::fetch::js_fetch_handle_kind(id) != 0)
+}
+#[cfg(feature = "web-fetch")]
 pub(super) fn install_fetch() {
+    KIND_FETCH.set(is_fetch_kind);
     ARM_FETCH.set(arm_fetch);
 }
 
-#[allow(unused_imports)]
-use crate::common::wrapper_imports::*;
+#[cfg(test)]
+#[path = "method_names_tests.rs"]
+mod method_names_tests;

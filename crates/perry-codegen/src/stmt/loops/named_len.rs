@@ -42,12 +42,7 @@ use perry_hir::Expr;
 /// `PERRY_FACTS_NAMED_LENGTHS=0` turns the question off.
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_FACTS_NAMED_LENGTHS").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(perry_hir::fact_flags::named_lengths)
 }
 
 /// What a store through a name the text does not make an alias of the
@@ -198,11 +193,16 @@ pub(super) fn witness(
     };
     let kept = ctx.block().load(DOUBLE, slot);
     let arr_box = lower_expr(ctx, &Expr::LocalGet(arr))?;
-    let live = ctx.block().call(
-        DOUBLE,
-        "js_value_length_property_f64",
-        &[(DOUBLE, &arr_box)],
-    );
+    // In a body whose `arguments` slot carries the call's argument count
+    // (R-ARGC) the slot is the length, not an object to read it from.
+    let live = match crate::codegen::arguments::slot_is_argument_count(ctx, arr) {
+        true => arr_box.clone(),
+        false => ctx.block().call(
+            DOUBLE,
+            "js_value_length_property_f64",
+            &[(DOUBLE, &arr_box)],
+        ),
+    };
     let same = ctx.block().fcmp("oeq", &live, &kept);
     let (miss, next) = match named {
         true => ("namedlen.verify_miss", "namedlen.admitted"),

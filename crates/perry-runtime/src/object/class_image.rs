@@ -44,7 +44,7 @@
 //! * Nothing else. A thread that neither entered nor adopted — a pump running
 //!   JS on the primary heap's behalf (Android's UI thread firing timers via
 //!   `nativePumpTick`), a reactor thread, a libtest thread — reads and writes
-//! the primary image.
+//!   the primary image.
 //!
 //! Why not key by `AgentId` or by thread: `CURRENT_AGENT` defaults to
 //! `PRIMARY_AGENT` and a host's app thread is a plain `std::thread::spawn`
@@ -154,6 +154,9 @@ pub type ConstructorTable = PtrHashMap<u32, (usize, u32, u32)>;
 /// trailing array) for a registered constructor.
 pub type ConstructorFlagTable = PtrHashMap<u32, (bool, bool, Option<u32>)>;
 
+/// A table that the first class to register fills.
+pub type Registered<T> = RwLock<Option<T>>;
+
 /// One compiled image's class metadata: every class-id-keyed table module init
 /// writes. Field docs live on the `static` handles that select them.
 ///
@@ -182,8 +185,8 @@ pub struct ClassImageTables {
     pub(crate) static_methods: RwLock<Option<StaticMethodTable>>,
     pub(crate) static_accessors: RwLock<Option<StaticAccessorTable>>,
     pub(crate) string_member_orders: RwLock<Option<StringMemberOrderTable>>,
-    pub(crate) method_bind_lengths: RwLock<Option<HashMap<(u32, Vec<u8>), u32>>>,
-    pub(crate) static_method_bind_lengths: RwLock<Option<HashMap<(u32, Vec<u8>), u32>>>,
+    pub(crate) method_bind_lengths: Registered<HashMap<(u32, Vec<u8>), u32>>,
+    pub(crate) static_method_bind_lengths: Registered<HashMap<(u32, Vec<u8>), u32>>,
     pub(crate) registered_class_ids: RwLock<Option<PtrHashSet<u32>>>,
     pub(crate) parents: RwLock<Option<PtrHashMap<u32, u32>>>,
     /// `parent + 1` for every registered edge whose child id is
@@ -448,7 +451,7 @@ mod tests {
     #[test]
     fn descriptor_roles_are_image_local_and_adopted_by_workers() {
         use crate::object::class_registry::declarations::{
-            class_declaration, js_register_class_declaration, ClassDeclaration,
+            ClassDeclaration, class_declaration, js_register_class_declaration,
         };
         const CID: u32 = 0x32a0_0005;
         static ANON: ClassDeclaration = ClassDeclaration::anonymous();

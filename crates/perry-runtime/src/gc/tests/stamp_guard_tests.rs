@@ -1,7 +1,7 @@
 //! The stamp funnel keeps admission, proof retirement and carrier publication live.
 
 use super::super::*;
-use super::support::{collect_minor_trace, ptr_bits, CopyingNurseryTestGuard};
+use super::support::{CopyingNurseryTestGuard, collect_minor_trace, ptr_bits};
 use crate::object::shapes;
 
 #[test]
@@ -69,17 +69,13 @@ fn an_old_stamp_keeps_its_young_keys_alive_through_a_copying_minor() {
         js_shadow_slot_set(0, ptr_bits(old as usize));
         js_shadow_slot_set(1, ptr_bits(crate::object::js_object_alloc(0, 0) as usize));
     }
-    let trace = collect_minor_trace(GcTriggerKind::Direct);
-    assert!(
-        trace.copying_nursery.copied_objects > 0,
-        "the minor must actually copy"
-    );
+    collect_minor_trace(GcTriggerKind::Direct);
     let old = (js_shadow_slot_get(0) & POINTER_MASK) as *mut crate::object::ObjectHeader;
     let after = unsafe { shapes::object_shape_descriptor(old) }
         .expect("the live carrier retains its shape");
-    assert_ne!(
-        after.keys, before_keys,
-        "the descriptor must rewrite its young keys"
+    assert!(
+        crate::gc::kept_in_place(after.keys, before_keys),
+        "page heap: the value must name the same cell after the call, and a collection must have reached it"
     );
     assert_eq!(after.logical_key_count, 1);
     assert_eq!(

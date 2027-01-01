@@ -63,8 +63,17 @@ pub(crate) unsafe fn array_object_flags_resolved(arr: *const ArrayHeader) -> u16
 /// `arr` must satisfy [`array_object_flags_resolved`]'s contract.
 #[inline(always)]
 pub(crate) unsafe fn array_has_plain_shape_resolved(arr: *const ArrayHeader) -> bool {
+    array_has_default_prototype_resolved(arr) && (*arr).named.is_null()
+}
+
+/// Is the array's prototype `%Array.prototype%`?
+///
+/// # Safety
+///
+/// `arr` must satisfy [`array_object_flags_resolved`]'s contract.
+#[inline(always)]
+pub(crate) unsafe fn array_has_default_prototype_resolved(arr: *const ArrayHeader) -> bool {
     array_object_flags_resolved(arr) & crate::gc::GC_ARRAY_CUSTOM_PROTO == 0
-        && (*arr).named.is_null()
 }
 
 /// Does the array own any property beyond its elements? Its named layout
@@ -78,6 +87,14 @@ pub(crate) fn array_has_named_layout(arr: *const ArrayHeader) -> bool {
     let live = clean_arr_ptr(arr);
     // SAFETY: `clean_arr_ptr` returned the live head or null.
     !live.is_null() && unsafe { !(*live).named.is_null() }
+}
+
+/// Is `length` past the dense store? The elements out there live in the named
+/// layout, so a walk of `0..length` visits up to 2^32 - 1 absent indices.
+pub(crate) fn array_is_sparse(arr: *const ArrayHeader) -> bool {
+    let live = clean_arr_ptr(arr);
+    // SAFETY: `clean_arr_ptr` returned the live head or null.
+    !live.is_null() && unsafe { (*live).length > (*live).capacity }
 }
 
 /// The element-kind fact of an array's layout (object model step 7): do its
@@ -113,9 +130,30 @@ pub(crate) unsafe fn array_has_element_descriptors_resolved(live: *const ArrayHe
     !named.is_null() && named_layout_holds_element_descriptors(named)
 }
 
+/// May an element of `live` be an accessor? A frozen or sealed array holds
+/// element attributes too, and its slots still hold its values.
+///
+/// # Safety
+/// As for [`array_has_element_descriptors_resolved`].
+pub(crate) unsafe fn array_has_element_accessors_resolved(live: *const ArrayHeader) -> bool {
+    array_has_element_descriptors_resolved(live)
+        && crate::object::key_attrs::object_home_summary((*live).named)
+            & crate::object::key_attrs::SUMMARY_ACCESSOR
+            != 0
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often a named layout was searched for element attributes.
+    pub(super) static ELEMENT_DESCRIPTOR_SEARCHES: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
 unsafe fn named_layout_holds_element_descriptors(
     named: *const crate::object::ObjectHeader,
 ) -> bool {
+    #[cfg(test)]
+    ELEMENT_DESCRIPTOR_SEARCHES.with(|n| n.set(n.get() + 1));
     // Once the holder has an overflow it is the key-order authority (object
     // model step 4): its keys column lists every own key, fixed or not.
     let table = crate::object::overflow::keys_array(named);
@@ -415,11 +453,8 @@ pub(crate) fn clean_arr_ptr(arr: *const ArrayHeader) -> *const ArrayHeader {
         let addr = bits as usize;
         if bits >> 48 == 0
             && crate::value::addr_class::is_above_handle_band(addr)
-            && addr % std::mem::align_of::<crate::gc::GcHeader>() == 0
-            && !matches!(
-                crate::arena::classify_heap_generation(addr),
-                crate::arena::HeapGeneration::Unknown
-            )
+            && addr.is_multiple_of(std::mem::align_of::<crate::gc::GcHeader>())
+            && crate::arena::classify_cell_base(addr).is_some()
         {
             // SAFETY: the address is on an arena page this process owns and
             // is header-aligned; the header word precedes every arena block.
@@ -445,17 +480,8 @@ pub(crate) fn clean_arr_ptr(arr: *const ArrayHeader) -> *const ArrayHeader {
 #[cold]
 #[inline(never)]
 fn clean_arr_ptr_resolve(arr: *const ArrayHeader) -> *const ArrayHeader {
-    let bits = arr as u64;
-    let top16 = bits >> 48;
-    let cleaned = if top16 >= 0x7FF8 {
-        if top16 == 0x7FFC || (bits & 0x0000_FFFF_FFFF_FFFF) == 0 {
-            return std::ptr::null();
-        }
-        let cleaned_bits = bits & 0x0000_FFFF_FFFF_FFFF;
-        cleaned_bits as *const ArrayHeader
-    } else {
-        arr
-    };
+    // Null for a value of any other tag: its payload names no array.
+    let cleaned = crate::value::addr_class::receiver_addr(arr as u64) as *const ArrayHeader;
     // Preserve the permissive window needed by registered Buffer/TypedArray
     // receivers, but centralize its platform policy in addr_class. Actual GC
     // header reads below require allocator ownership as well.
@@ -514,13 +540,11 @@ fn clean_arr_ptr_resolve(arr: *const ArrayHeader) -> *const ArrayHeader {
         // untracked buffer is a process-global SharedArrayBuffer block.
         return std::ptr::null();
     }
-    // Length/capacity sanity: dense arrays have length <= capacity and
-    // length below 100M (800 MB of element payload — well above legitimate
-    // large result sets, far below the 775M / 926M patterns we observed
-    // when a reused arena slot landed ASCII text at offsets 0/4). Sparse
-    // arrays created by far-index writes are the one legal exception:
-    // logical length can be huge while dense capacity stays small and the
-    // far slots live in the array's named properties (`named_props.rs`).
+    // Length/capacity sanity. A dense array has length <= capacity; a sparse
+    // one keeps its far elements in its named properties (`named_props.rs`)
+    // and can have any length. Either way the capacity has to fit the
+    // allocation, which text or another cell in its place does not. A header
+    // that no allocation size vouches for is held to 100M elements.
     unsafe {
         let hdr = &*cleaned;
         if hdr.length > hdr.capacity || hdr.length > 100_000_000 {
@@ -536,15 +560,14 @@ fn clean_arr_ptr_resolve(arr: *const ArrayHeader) -> *const ArrayHeader {
             // Remaining capacity must fit the tracked allocation. A consumed
             // queue prefix accounts for any whole-slot difference from the
             // allocation's physical capacity.
-            let sparse_array_shape = tracked_obj_type == Some(crate::gc_array_type_pat!())
-                && hdr.length > hdr.capacity
+            let fits_allocation = tracked_obj_type == Some(crate::gc_array_type_pat!())
                 && tracked_header.is_some_and(|gc_header| {
                     checked_array_allocation_size(hdr.capacity as usize).is_some_and(|minimum| {
                         let size = (*gc_header.as_ptr()).size as usize;
                         size >= minimum && (size - minimum) % 8 == 0
                     })
                 });
-            if sparse_array_shape {
+            if fits_allocation {
                 return cleaned;
             }
             if crate::buffer::buffer_family_type_owned(addr).is_some()
@@ -691,7 +714,7 @@ pub(crate) fn buffer_receiver_as_uint8_typed_array(
 /// `buffer::is_registered_buffer`) or a `clean_arr_ptr` round trip.
 #[inline]
 pub(crate) fn array_receiver_addr(arr: *mut ArrayHeader) -> usize {
-    crate::typedarray_hook_slots::strip_nanbox(arr as u64)
+    crate::value::addr_class::receiver_addr(arr as u64)
 }
 
 /// #5135: detect a Proxy id arriving where an `ArrayHeader` pointer is
@@ -703,14 +726,9 @@ pub(crate) fn array_receiver_addr(arr: *mut ArrayHeader) -> usize {
 /// re-boxed (`POINTER_TAG`) proxy value when `arr` is a *registered* proxy.
 #[inline]
 pub(crate) fn array_ptr_as_proxy(arr: *const ArrayHeader) -> Option<f64> {
-    let bits = arr as u64;
-    let raw = if (bits >> 48) >= 0x7FF8 {
-        bits & 0x0000_FFFF_FFFF_FFFF
-    } else {
-        bits
-    };
-    if crate::value::addr_class::is_proxy_cell(raw as usize) {
-        return Some(f64::from_bits(crate::value::POINTER_TAG | raw));
+    let raw = crate::value::addr_class::receiver_addr(arr as u64);
+    if crate::value::addr_class::is_proxy_cell(raw) {
+        return Some(f64::from_bits(crate::value::POINTER_TAG | raw as u64));
     }
     None
 }
@@ -730,6 +748,24 @@ pub(crate) fn receiver_may_be_registered_exotic(arr: *const ArrayHeader) -> bool
             None => true,
         }
     }
+}
+
+/// The address of a receiver whose header names another kind than `Array`: the
+/// header read of [`normalize_array_receiver`], for an entry that asks about
+/// byte cells before it. An `Array` costs one load and one compare.
+#[inline(always)]
+pub(crate) fn non_array_receiver_addr(arr: *const ArrayHeader) -> Option<usize> {
+    let addr = crate::value::addr_class::word_payload_addr(arr as u64);
+    if !crate::value::addr_class::is_above_handle_band(addr) {
+        return None;
+    }
+    // SAFETY: as in `normalize_array_receiver`, a payload above the handle band
+    // follows a GC header.
+    let obj_type = unsafe {
+        (*((addr as *const u8).sub(crate::gc::GC_HEADER_SIZE) as *const crate::gc::GcHeader))
+            .obj_type
+    };
+    crate::gc_type_is_not_array!(obj_type).then_some(addr)
 }
 
 /// Normalize an Array.prototype method receiver into a real ArrayHeader.
@@ -769,11 +805,7 @@ pub(crate) fn normalize_array_receiver(arr: *const ArrayHeader) -> *const ArrayH
     // can probe the GC header. Mirrors the tag-strip in clean_arr_ptr /
     // flat_clone's array-like detection.
     let bits = arr as u64;
-    let raw_addr = if (bits >> 48) >= 0x7FF8 {
-        (bits & 0x0000_FFFF_FFFF_FFFF) as usize
-    } else {
-        bits as usize
-    };
+    let raw_addr = crate::value::addr_class::word_payload_addr(bits);
     // Reject the small-handle band (fetch/zlib/proxy/registry ids, #5432)
     // BEFORE any GcHeader deref. A folded `headersHandle.forEach(cb)` can reach
     // here with a fetch Headers handle (0x40000 band) when the static
@@ -820,6 +852,12 @@ pub(crate) fn normalize_array_receiver(arr: *const ArrayHeader) -> *const ArrayH
             // `join`/`indexOf` (which funnel through here) silently saw an empty
             // array. The registry membership IS the liveness check; return the
             // raw address so the caller's typed-array / buffer dispatch fires.
+            //
+            // An `ArrayBuffer`, `SharedArrayBuffer` or `DataView` has neither
+            // elements nor a `length`: an empty array-like.
+            if is_buffer && !crate::buffer::is_uint8_view_buffer(raw_addr) {
+                return crate::array::js_array_alloc(0);
+            }
             if is_typed_array || is_buffer {
                 return raw_addr as *const ArrayHeader;
             }
@@ -872,12 +910,15 @@ pub(crate) unsafe fn canonicalize_array_numeric_store_bits(
     // #6011: the raw-f64-or-holes invariant needs numeric stores canonicalized
     // exactly like the dense layout — an INT32-boxed store left verbatim would
     // read as NaN payload through the guard's raw-f64 loads.
+    // The value first: classifying the array costs far more, and no other
+    // value depends on its layout.
+    let Some(number) = value_bits_to_number(value_bits) else {
+        return value_bits;
+    };
     if array_numeric_layout(arr) == Some(NumericArrayLayout::RawF64)
         || array_has_raw_f64_holes_flag(arr)
     {
-        if let Some(number) = value_bits_to_number(value_bits) {
-            return number.to_bits();
-        }
+        return number.to_bits();
     }
     value_bits
 }
@@ -887,17 +928,17 @@ pub(crate) unsafe fn canonicalize_array_numeric_store_bits(
 #[inline(always)]
 pub(crate) fn canonicalize_array_numeric_store_value_from_flags(flags: u16, value: f64) -> f64 {
     let raw_layout = crate::gc::GC_ARRAY_RAW_F64_LAYOUT | crate::gc::GC_ARRAY_RAW_F64_HOLES;
-    if flags & raw_layout != 0 {
-        if let Some(number) = value_bits_to_number(value.to_bits()) {
-            return number;
-        }
+    if flags & raw_layout != 0
+        && let Some(number) = value_bits_to_number(value.to_bits())
+    {
+        return number;
     }
     value
 }
 
 #[inline]
 unsafe fn array_slot_bits(arr: *const ArrayHeader, index: usize) -> u64 {
-    let slot = crate::array::array_elements_ptr(arr as *const ArrayHeader) as *const u64;
+    let slot = crate::array::array_elements_ptr(arr) as *const u64;
     *slot.add(index)
 }
 
@@ -932,7 +973,7 @@ pub(crate) unsafe fn array_gc_header(arr: *const ArrayHeader) -> Option<*mut cra
 }
 
 #[inline]
-pub(super) unsafe fn array_has_raw_f64_layout_flag(arr: *const ArrayHeader) -> bool {
+pub(crate) unsafe fn array_has_raw_f64_layout_flag(arr: *const ArrayHeader) -> bool {
     array_gc_header(arr)
         .is_some_and(|header| (*header)._reserved & crate::gc::GC_ARRAY_RAW_F64_LAYOUT != 0)
 }
@@ -1467,7 +1508,6 @@ pub(crate) unsafe fn array_numeric_raw_f64_set_inbounds(
 }
 
 #[inline]
-
 /// [`array_numeric_raw_f64_push_inbounds`] for an already-resolved receiver.
 ///
 /// The append chain re-entered `clean_arr_ptr` — allocator-ownership plus
@@ -1554,13 +1594,17 @@ pub extern "C" fn js_array_mark_numeric_f64_layout(arr: *mut ArrayHeader) -> i32
         return 0;
     }
     unsafe {
-        if !array_slots_are_numeric(arr) {
+        // Every caller marks a literal it just filled with ordinary values.
+        debug_assert!(!crate::layout_slot::is_i32_layout(arr));
+        // One pass checks and canonicalizes; as in
+        // `refresh_array_numeric_layout_resolved`, any slot that is not a
+        // number (a hole included) drops both numeric-layout claims.
+        let dense = rebuild_array_numeric_raw_f64(arr);
+        if !dense {
             clear_array_numeric_layout(arr);
-            return 0;
         }
-        rebuild_array_numeric_raw_f64(arr);
+        i32::from(dense)
     }
-    1
 }
 
 #[unsafe(no_mangle)]

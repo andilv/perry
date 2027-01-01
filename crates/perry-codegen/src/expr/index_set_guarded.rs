@@ -42,26 +42,31 @@
 //! hole fill, a pointer or an INT32 box on either side) takes the general
 //! arm below, unchanged. `PERRY_NUMBER_STORE_ARM=0` emits no such arm.
 //!
-//! The slot write itself reuses the store emitters of `lower_index_set_fast`'s
-//! in-bounds arm, and both paths settle the element kind through the same
-//! [`emit_array_store_kind_value`], so the GC layout note,
-//! the write barrier and the F64 -> Any transition are one implementation.
+//! Both this path and `lower_index_set_fast`'s in-bounds arm settle the
+//! element kind through the same [`emit_array_store_kind_value`], so the
+//! F64 -> Any transition is one implementation.
+//!
+//! # The order of the general arm
+//!
+//! Kind note, write barrier, layout note, slot store, length. Every call comes
+//! before the first write to the slot or the length, and the block that writes
+//! holds no call. So the order does not depend on what the runtime's effects
+//! table says about a note or a barrier.
 
+use crate::expr::write_barrier::SlotUpkeep;
 use anyhow::Result;
 
-use crate::types::{DOUBLE, I1, I16, I32, I64, I8};
+use crate::types::{DOUBLE, I1, I8, I16, I32, I64};
 
 use super::index_get::guarded_array::{
-    emit_array_guard_word, ARRAY_STORE_GUARD_EXPECT_I32, ARRAY_STORE_GUARD_MASK_I32,
-    HEAP_POINTER_BAND_BASE_I64, HEAP_POINTER_STORE_BAND_SPAN_I64,
+    ARRAY_STORE_GUARD_EXPECT_I32, ARRAY_STORE_GUARD_MASK_I32, HEAP_POINTER_BAND_BASE_I64,
+    emit_array_guard_word, heap_pointer_store_band_span_i64,
 };
 use super::write_barrier::{
-    emit_jsvalue_slot_store_deferred_layout_note_on_block, emit_layout_note_slot_aware_on_block,
-    emit_layout_pointer_bearing_check,
+    emit_layout_note_slot_aware_on_block, emit_layout_pointer_bearing_check,
 };
 use super::{
-    emit_jsvalue_slot_store_scalar_aware_on_block,
-    emit_write_barrier_slot_value_and_generation_tested, FnCtx,
+    FnCtx, emit_jsvalue_slot_store_on_block, emit_write_barrier_slot_value_and_generation_tested,
 };
 
 /// The canonical element index a DOUBLE key names, as an `i32`, or `-1` when
@@ -157,7 +162,6 @@ pub(super) fn emit_array_store_kind_value(
         v
     };
     ctx.current_block = cold_idx;
-    super::store_census::bump(ctx, super::store_census::ELEM_STORE_F64_COLD);
     let cold_value = {
         // The note (the header write comes first: it clears both F64 bits
         // unless the value is a Number), the kind re-read and the conversion,
@@ -188,12 +192,7 @@ pub(super) fn emit_array_store_kind_value(
 /// number-over-number arm (module docs).
 pub(crate) fn number_arm_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PERRY_NUMBER_STORE_ARM").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        )
-    })
+    *ON.get_or_init(|| perry_hir::fact_flags::switch_on("PERRY_NUMBER_STORE_ARM"))
 }
 
 /// `PERRY_STORE_ARM_DIAG=1`: one stderr line per guarded store that gets the
@@ -210,23 +209,34 @@ fn number_arm_diag(ctx: &FnCtx<'_>, block_prefix: &str, tested: bool) {
     }
 }
 
+/// The lowered operands of a number store.
+#[derive(Clone, Copy)]
+pub(crate) struct NumberStore<'a> {
+    pub(crate) arr_handle: &'a str,
+    pub(crate) element_addr: &'a str,
+    pub(crate) idx_i32: &'a str,
+    pub(crate) old_bits: &'a str,
+    pub(crate) val_double: &'a str,
+}
+
 /// The number-over-number arm of a guarded store (module docs), emitted in
 /// the block that holds the admitted slot: `old_bits` is the word the probe
 /// loaded from `element_addr`, a slot of the live array `arr_handle` below
 /// its capacity. A pair of plain doubles is stored here and leaves for
 /// `merge_label`; the block that is current on return holds every other
 /// pair, with nothing written.
-#[allow(clippy::too_many_arguments)]
 fn number_arm(
     ctx: &mut FnCtx<'_>,
-    arr_handle: &str,
-    element_addr: &str,
-    idx_i32: &str,
-    old_bits: &str,
-    val_double: &str,
+    NumberStore {
+        arr_handle,
+        element_addr,
+        idx_i32,
+        old_bits,
+        val_double,
+    }: NumberStore<'_>,
     block_prefix: &str,
     merge_label: &str,
-) {
+) -> String {
     // A value widened from a native i32 is a plain double, never NaN.
     let int_value = ctx
         .func
@@ -250,7 +260,6 @@ fn number_arm(
         blk.cond_br(&both, &num_label, &general_label);
     }
     ctx.current_block = num_idx;
-    super::store_census::bump(ctx, super::store_census::ELEM_STORE_INBOUNDS);
     let value_bits = {
         let blk = ctx.block();
         let stored = if int_value {
@@ -269,8 +278,20 @@ fn number_arm(
         blk.bitcast_double_to_i64(&stored)
     };
     ctx.note_ek_frontier(arr_handle, idx_i32, &value_bits);
+    // The frontier update can split the number arm before the join.
+    let number_end = ctx.current_block_label();
     ctx.block().br(merge_label);
     ctx.current_block = general_idx;
+    number_end
+}
+
+/// What the store has to keep up to date.
+#[derive(Clone, Copy)]
+pub(crate) struct InboundsStoreMode {
+    pub(crate) layout_note_needed: bool,
+    pub(crate) write_barrier_needed: bool,
+    pub(crate) value_is_numeric: bool,
+    pub(crate) append_grow: AppendGrow,
 }
 
 /// Emit the guarded diamond. `fallback` emits the original slow arm (the
@@ -279,29 +300,32 @@ fn number_arm(
 ///
 /// `idx_i32` must already be materialized in the *entry* block — it is used by
 /// the guard and by the fast arm, and both dominate.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_guarded_inbounds_array_store(
     ctx: &mut FnCtx<'_>,
     arr_box: &str,
     idx_i32: &str,
     val_double: &str,
     block_prefix: &str,
-    layout_note_needed: bool,
-    write_barrier_needed: bool,
-    value_is_numeric: bool,
-    append_grow: AppendGrow,
-    fallback: impl FnOnce(&mut FnCtx<'_>) -> Result<()>,
-) -> Result<()> {
+    InboundsStoreMode {
+        layout_note_needed,
+        write_barrier_needed,
+        value_is_numeric,
+        append_grow,
+    }: InboundsStoreMode,
+    fallback: impl FnOnce(&mut FnCtx<'_>) -> Result<String>,
+) -> Result<String> {
     emit_guarded_inbounds_array_store_keyed(
         ctx,
         arr_box,
         StoreIndex::I32(idx_i32),
         val_double,
         block_prefix,
-        layout_note_needed,
-        write_barrier_needed,
-        value_is_numeric,
-        append_grow,
+        InboundsStoreMode {
+            layout_note_needed,
+            write_barrier_needed,
+            value_is_numeric,
+            append_grow,
+        },
         fallback,
     )
 }
@@ -327,17 +351,22 @@ pub(super) enum AppendGrow {
     /// property, a capture): the exact store has no binding to heal either.
     Forwarded,
     /// Grow, and write the grown head back to local `id` through the exact
-    /// store's chain (`index_set::emit_local_head_writeback`).
+    /// store's chain (`index_set_head::emit_local_head_writeback`).
     Local(u32),
+    /// [`Self::Local`] where the operands may have assigned the local since
+    /// the receiver was read (`index_set_head::may_assign`): the head goes back
+    /// only while the local still holds the receiver.
+    LocalIfHeld(u32),
 }
 
 impl AppendGrow {
     /// The grow for a receiver expression: its binding when it is a local.
-    pub(super) fn for_receiver(object: &perry_hir::Expr) -> Self {
+    pub(super) fn for_receiver(object: &perry_hir::Expr, may_assign: bool) -> Self {
         if !super::array_push::grow_for_push_enabled() {
             return Self::Off;
         }
         match object {
+            perry_hir::Expr::LocalGet(id) if may_assign => Self::LocalIfHeld(*id),
             perry_hir::Expr::LocalGet(id) => Self::Local(*id),
             _ => Self::Forwarded,
         }
@@ -364,28 +393,26 @@ pub(super) enum StoreIndex<'a> {
 }
 
 /// [`emit_guarded_inbounds_array_store`] with a [`StoreIndex`] key.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_guarded_inbounds_array_store_keyed(
     ctx: &mut FnCtx<'_>,
     arr_box: &str,
     index: StoreIndex<'_>,
     val_double: &str,
     block_prefix: &str,
-    layout_note_needed: bool,
-    write_barrier_needed: bool,
-    // The value is statically a Number: the store gets the
-    // number-over-number arm (module docs). The general arm settles the kind
-    // before the store for every value (`emit_array_store_kind_value`).
-    value_is_numeric: bool,
-    append_grow: AppendGrow,
-    fallback: impl FnOnce(&mut FnCtx<'_>) -> Result<()>,
-) -> Result<()> {
+    InboundsStoreMode {
+        layout_note_needed,
+        write_barrier_needed,
+        value_is_numeric,
+        append_grow,
+    }: InboundsStoreMode,
+    fallback: impl FnOnce(&mut FnCtx<'_>) -> Result<String>,
+) -> Result<String> {
     // An operand may have emitted a throw + unreachable. LlBlock drops
     // instructions after a terminator; opening the store diamond would then
     // reference those dropped values from fresh blocks (#11450). Match the
     // local-array fast path and leave the terminated path untouched.
     if ctx.block().is_terminated() {
-        return Ok(());
+        return Ok(val_double.to_owned());
     }
 
     let deref_idx = ctx.new_block(&format!("{}.deref", block_prefix));
@@ -402,12 +429,13 @@ pub(super) fn emit_guarded_inbounds_array_store_keyed(
     // ONE header word is the structural guard (DESIGN arrayread §3): the
     // read's mask plus the integrity bits. The receiver is a heap pointer iff
     // its box, less `POINTER_TAG << 48 | 1 MiB`, lands in the band below
-    // 2^47 - 1 MiB (`is_valid_obj_ptr`'s ceiling, #7396); the handle is then that offset plus 1 MiB.
+    // the target's `is_valid_obj_ptr` ceiling (#7396); the handle is then that offset plus the floor.
     let band_offset = {
+        let store_span = heap_pointer_store_band_span_i64(ctx.target_triple);
         let blk = ctx.block();
         let arr_bits = blk.bitcast_double_to_i64(arr_box);
         let band_offset = blk.sub(I64, &arr_bits, HEAP_POINTER_BAND_BASE_I64);
-        let in_band = blk.icmp_ult(I64, &band_offset, HEAP_POINTER_STORE_BAND_SPAN_I64);
+        let in_band = blk.icmp_ult(I64, &band_offset, &store_span);
         blk.cond_br(&in_band, &deref_label, &slow_label);
         band_offset
     };
@@ -544,6 +572,12 @@ pub(super) fn emit_guarded_inbounds_array_store_keyed(
             blk.cond_br(&can_grow, &call_label, &slow_label);
         }
         ctx.current_block = call_idx;
+        let unchanged = match append_grow {
+            AppendGrow::LocalIfHeld(id) => {
+                Some(super::index_set_head::still_holds(ctx, id, arr_box)?)
+            }
+            _ => None,
+        };
         let grown = {
             let blk = ctx.block();
             let grown = blk.call(
@@ -556,8 +590,13 @@ pub(super) fn emit_guarded_inbounds_array_store_keyed(
             grown
         };
         ctx.current_block = grown_idx;
-        if let AppendGrow::Local(id) = append_grow {
-            super::index_set::emit_local_head_writeback(ctx, id, &grown)?;
+        if let AppendGrow::Local(id) | AppendGrow::LocalIfHeld(id) = append_grow {
+            super::index_set_head::emit_local_head_writeback(
+                ctx,
+                id,
+                unchanged.as_deref(),
+                &grown,
+            )?;
         }
         // The grown head has room, the copied `_reserved` facts and holes in
         // `[length, capacity)`: the in-capacity append below stores into it.
@@ -594,9 +633,10 @@ pub(super) fn emit_guarded_inbounds_array_store_keyed(
         // prototype cannot intercept; the guard word already proved the
         // array extensible with no named layout, so its `length` is
         // writable. An append (`idx == length`) publishes `length = idx + 1`
-        // before the store, which the frontier row below requires. A full
-        // array grows first (`<prefix>.grow`, [`AppendGrow`]) and comes back
-        // here with room.
+        // after the store, at the end of the general arm (a hole is never a
+        // plain number, so an add never takes the number arm). A full array
+        // grows first (`<prefix>.grow`, [`AppendGrow`]) and comes back here
+        // with room.
         let blk = ctx.block();
         let arr_ptr = blk.inttoptr(I64, &live_handle);
         let length = blk.load(I32, &arr_ptr);
@@ -605,44 +645,31 @@ pub(super) fn emit_guarded_inbounds_array_store_keyed(
         let default_chain =
             super::array_proto_guard::emit_array_default_prototype_chain(blk, &reserved);
         let can_add = blk.and(I1, &within_length, &default_chain);
-        let add_idx = ctx.new_block(&format!("{}.add", block_prefix));
-        let append_idx = ctx.new_block(&format!("{}.append", block_prefix));
-        let (add_label, append_label) = (ctx.block_label(add_idx), ctx.block_label(append_idx));
-        ctx.block().cond_br(&can_add, &add_label, &slow_label);
-        ctx.current_block = add_idx;
-        let at_length = ctx.block().icmp_eq(I32, idx_i32, &length);
-        ctx.block().cond_br(&at_length, &append_label, &fast_label);
-        ctx.current_block = append_idx;
-        super::store_census::bump(ctx, super::store_census::ELEM_STORE_APPEND);
-        let blk = ctx.block();
-        let next = blk.add(I32, idx_i32, "1");
-        let arr_ptr = blk.inttoptr(I64, &live_handle);
-        // GC_STORE_AUDIT(POINTER_FREE): the length word is an integer.
-        blk.store(I32, &next, &arr_ptr);
-        blk.br(&fast_label);
+        ctx.block().cond_br(&can_add, &fast_label, &slow_label);
         (element_addr, old)
     };
 
     ctx.current_block = fast_idx;
-    if value_is_numeric && number_arm_enabled() {
-        number_arm(
+    let number_end = if value_is_numeric && number_arm_enabled() {
+        Some(number_arm(
             ctx,
-            &live_handle,
-            &element_addr,
-            idx_i32,
-            &old_bits,
-            val_double,
+            NumberStore {
+                arr_handle: &live_handle,
+                element_addr: &element_addr,
+                idx_i32,
+                old_bits: &old_bits,
+                val_double,
+            },
             block_prefix,
             &merge_label,
-        );
-    }
-    super::store_census::bump(ctx, super::store_census::ELEM_STORE_INBOUNDS);
+        ))
+    } else {
+        None
+    };
     // #7715 B3: the barrier is emitted separately, behind an inline live test
     // of the stored VALUE and then of the parent array's generation, so the
-    // store emitter is told not to emit it. Everything else — the slot write,
-    // the layout note, and their ordering — is unchanged,
-    // and the barrier still lands between the layout note and the
-    // numeric-write note, exactly where it did.
+    // store emitter is told not to emit it. It lands between the kind note and
+    // the layout note.
     //
     // The layout note deliberately stays OUTSIDE the value test even though
     // the class-field emitter puts its own note inside one: `layout_note_slot`
@@ -654,7 +681,7 @@ pub(super) fn emit_guarded_inbounds_array_store_keyed(
     // Number as its canonical double, and anything else clears the F64 bits
     // first (`emit_array_store_kind_value`).
     let stored_value = emit_array_store_kind_value(ctx, &live_handle, val_double, block_prefix);
-    let val_double = stored_value.as_str();
+    let stored = stored_value.as_str();
     // GCCONC slice 3: the barrier runs BEFORE the store so the SATB log reads
     // the word the store drops. `live_handle` is the live head `deref.live`
     // just proved through its own `obj_type == GC_TYPE_ARRAY` /
@@ -663,7 +690,7 @@ pub(super) fn emit_guarded_inbounds_array_store_keyed(
     // value with non-pointer bits by construction still drops the old word:
     // the numeric-only arm.
     {
-        let bits = ctx.block().bitcast_double_to_i64(val_double);
+        let bits = ctx.block().bitcast_double_to_i64(stored);
         if write_barrier_needed {
             emit_write_barrier_slot_value_and_generation_tested(
                 ctx,
@@ -684,46 +711,34 @@ pub(super) fn emit_guarded_inbounds_array_store_keyed(
             );
         }
     }
-    let (arr_handle, element_addr, value_bits, layout_note) = {
-        let reserved = emit_array_reserved(ctx.block(), &live_handle);
+    // The live (possibly forwarded-once) head proved by `deref.live`. The slot's
+    // word is read again: the calls above stand between it and the probe.
+    let arr_handle = live_handle;
+    let (element_ptr, value_bits, old_bits) = {
         let blk = ctx.block();
-        // The live (possibly forwarded-once) head proved by `deref.live`.
-        let arr_handle = live_handle.clone();
         let element_ptr = blk.inttoptr(I64, &element_addr);
-        // Same call, same argument order, as `lower_index_set_fast`'s
-        // in-bounds arm: the guard proved the slot holds a valid value, so the
-        // scalar-aware note can skip the layout hashmap on a
-        // scalar-over-scalar store (#5094).
-        if !layout_note_needed {
-            let value_bits = emit_jsvalue_slot_store_scalar_aware_on_block(
-                blk,
-                &element_ptr,
-                val_double,
-                &arr_handle,
-                idx_i32,
-                false,
-                &arr_handle,
-                &element_addr,
-                false,
-            )
-            .unwrap_or_else(|| blk.bitcast_double_to_i64(val_double));
-            (arr_handle, element_addr, value_bits, None)
+        let value_bits = blk.bitcast_double_to_i64(stored);
+        let old_bits = if layout_note_needed {
+            blk.load(I64, &element_ptr)
         } else {
-            // The scalar-aware note itself, opened up: the runtime
-            // (`layout_note_slot_aware`) returns without acting when the old
-            // and new values share a pointer classification — unless both are
-            // pointers AND the array carries an element-shape proof
-            // (`GC_ARRAY_ELEMENT_SHAPE` in the `_reserved` word `deref.live`
-            // already loaded), which the pointer-over-pointer arm maintains. A
-            // classification change must always reach `layout_note_slot`.
-            // Decide that inline with the exact runtime predicate and call the
-            // note only when it has work: the ECS `ents[id] = arch` store is a
-            // pointer over a pointer into a proof-free array on every iteration.
-            let (value_bits, old_bits) = emit_jsvalue_slot_store_deferred_layout_note_on_block(
-                blk,
-                &element_ptr,
-                val_double,
-            );
+            old_bits
+        };
+        (element_ptr, value_bits, old_bits)
+    };
+    if layout_note_needed {
+        // The scalar-aware note itself, opened up: the runtime
+        // (`layout_note_slot_aware`) returns without acting when the old
+        // and new values share a pointer classification — unless both are
+        // pointers AND the array carries an element-shape proof
+        // (`GC_ARRAY_ELEMENT_SHAPE` in the `_reserved` word `deref.live`
+        // already loaded), which the pointer-over-pointer arm maintains. A
+        // classification change must always reach `layout_note_slot`.
+        // Decide that inline with the exact runtime predicate and call the
+        // note only when it has work: the ECS `ents[id] = arch` store is a
+        // pointer over a pointer into a proof-free array on every iteration.
+        let note_needed = {
+            let reserved = emit_array_reserved(ctx.block(), &arr_handle);
+            let blk = ctx.block();
             // `write_barrier_needed == false` is the caller's proof that the
             // value carries non-pointer bits by construction
             // (`array_store_needs_write_barrier`), so its classification is a
@@ -740,20 +755,8 @@ pub(super) fn emit_guarded_inbounds_array_store_keyed(
             let pointer_over_pointer_noted = blk.and(I1, &new_is_pointer, &has_element_shape);
             // The third reason to note, an ADD into an Array with a claim, is
             // decided below, behind the hole test.
-            let note_needed = blk.or(I1, &classification_changed, &pointer_over_pointer_noted);
-            (
-                arr_handle,
-                element_addr,
-                value_bits,
-                Some((old_bits, note_needed)),
-            )
-        }
-    };
-    // The guard word excluded element descriptors and the slot is below
-    // length (an own value, a hole fill proved below length, or an append
-    // that published its length): the frontier row of EK §3.1.
-    ctx.note_ek_frontier(&arr_handle, idx_i32, &value_bits);
-    if let Some((old_bits, note_needed)) = layout_note {
+            blk.or(I1, &classification_changed, &pointer_over_pointer_noted)
+        };
         let note_idx = ctx.new_block(&format!("{}.laynote", block_prefix));
         let note_done_idx = ctx.new_block(&format!("{}.laynote.done", block_prefix));
         let note_label = ctx.block_label(note_idx);
@@ -784,6 +787,9 @@ pub(super) fn emit_guarded_inbounds_array_store_keyed(
             blk.cond_br(&has_claim, &note_label, &note_done_label);
         }
         ctx.current_block = note_idx;
+        // An append is noted at `idx == length`, the note's append position:
+        // it describes the array with this element in it, and the store and
+        // the length below follow without a call.
         emit_layout_note_slot_aware_on_block(
             ctx.block(),
             &arr_handle,
@@ -794,17 +800,77 @@ pub(super) fn emit_guarded_inbounds_array_store_keyed(
         ctx.block().br(&note_done_label);
         ctx.current_block = note_done_idx;
     }
-    let _ = (&arr_handle, &element_addr, &value_bits);
+    // From here to the length write: no call. Only an add can move the length,
+    // and of the adds only the one at it (the hole arm above admitted no
+    // other key past it).
+    {
+        let add_idx = ctx.new_block(&format!("{}.publish", block_prefix));
+        let append_idx = ctx.new_block(&format!("{}.append", block_prefix));
+        let stored_idx = ctx.new_block(&format!("{}.stored", block_prefix));
+        let add_label = ctx.block_label(add_idx);
+        let append_label = ctx.block_label(append_idx);
+        let stored_label = ctx.block_label(stored_idx);
+        {
+            let blk = ctx.block();
+            // The slot write alone: its bookkeeping ran above.
+            emit_jsvalue_slot_store_on_block(
+                blk,
+                &element_ptr,
+                stored,
+                SlotUpkeep {
+                    layout_parent_bits: &arr_handle,
+                    slot_index: idx_i32,
+                    layout_note_needed: false,
+                    barrier_parent_bits: &arr_handle,
+                    slot_addr: &element_addr,
+                    write_barrier_needed: false,
+                },
+            );
+            let was_hole = blk.icmp_eq(I64, &old_bits, crate::nanbox::TAG_HOLE_I64);
+            blk.cond_br(&was_hole, &add_label, &stored_label);
+        }
+        ctx.current_block = add_idx;
+        {
+            let blk = ctx.block();
+            let arr_ptr = blk.inttoptr(I64, &arr_handle);
+            let length = blk.load(I32, &arr_ptr);
+            let at_length = blk.icmp_eq(I32, idx_i32, &length);
+            blk.cond_br(&at_length, &append_label, &stored_label);
+        }
+        ctx.current_block = append_idx;
+        {
+            let blk = ctx.block();
+            let next = blk.add(I32, idx_i32, "1");
+            let arr_ptr = blk.inttoptr(I64, &arr_handle);
+            // GC_STORE_AUDIT(POINTER_FREE): the length word is an integer.
+            blk.store(I32, &next, &arr_ptr);
+        }
+        ctx.block().br(&stored_label);
+        ctx.current_block = stored_idx;
+    }
+    // The guard word excluded element descriptors and the slot is below
+    // length (an own value, a hole fill proved below length, or an append
+    // that published its length): the frontier row of EK §3.1.
+    ctx.note_ek_frontier(&arr_handle, idx_i32, &value_bits);
+    let fast_end = ctx.current_block_label();
     ctx.block().br(&merge_label);
 
     ctx.current_block = slow_idx;
-    super::store_census::bump(ctx, super::store_census::ELEM_STORE_GUARD_MISS);
-    super::store_census::bump(ctx, super::store_census::ELEM_STORE_FALLBACK);
-    fallback(ctx)?;
-    ctx.block().br(&merge_label);
-
+    let kept = fallback(ctx)?;
+    let slow_end = ctx.current_block_label();
+    let returns = !ctx.block().is_terminated();
+    if returns {
+        ctx.block().br(&merge_label);
+    }
     ctx.current_block = merge_idx;
-    Ok(())
+    if !returns || kept == val_double {
+        return Ok(val_double.to_owned());
+    }
+    let mut incoming = vec![(val_double, fast_end.as_str()), (&kept, slow_end.as_str())];
+    if let Some(label) = &number_end {
+        incoming.push((val_double, label));
+    }
+    Ok(ctx.block().phi(DOUBLE, &incoming))
 }
 
 #[cfg(test)]
@@ -813,7 +879,7 @@ mod append_grow_tests;
 
 #[cfg(test)]
 mod tests {
-    use perry_hir::{types::Type, Expr, Stmt};
+    use perry_hir::{Expr, Stmt, types::Type};
 
     fn abrupt_derived_class() -> perry_hir::Class {
         perry_hir::Class {

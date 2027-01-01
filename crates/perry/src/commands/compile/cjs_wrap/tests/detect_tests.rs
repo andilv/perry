@@ -3,7 +3,7 @@
 //! Split out of `cjs_wrap/tests.rs` to stay under the 2,000-line cap (#10750).
 
 use super::super::detect::is_commonjs_file;
-use super::{is_commonjs, wrap_commonjs, PathBuf};
+use super::{PathBuf, is_commonjs, wrap_commonjs};
 
 #[test]
 fn detects_module_exports_assignment() {
@@ -23,6 +23,36 @@ fn detects_require_without_import() {
 #[test]
 fn does_not_detect_pure_esm() {
     assert!(!is_commonjs("import x from 'foo'; export const y = 1;"));
+}
+
+/// `import(...)` is an expression, so a statement that starts with one says
+/// nothing about the module format; `import` declarations do.
+#[test]
+fn a_statement_that_starts_with_an_import_call_is_no_es_module_syntax() {
+    for call in [
+        "import('./a.mjs')",
+        "import (\n'./a.mjs')",
+        "import\t('./a.mjs')",
+    ] {
+        assert!(
+            is_commonjs(&format!("exports.a = 1;\n{call}.then(f);")),
+            "{call}"
+        );
+        assert!(
+            !is_commonjs(&format!("{call};\nexport const a = 1;")),
+            "{call}"
+        );
+    }
+    for declaration in [
+        "import './a.mjs';",
+        "import{a}from'./a.mjs';",
+        "import * as a from './a.mjs';",
+    ] {
+        assert!(
+            !is_commonjs(&format!("{declaration}\nexports.a = 1;")),
+            "{declaration}"
+        );
+    }
 }
 
 #[test]
@@ -165,12 +195,19 @@ module.exports = inner;
 }
 
 #[test]
-fn issue_851_top_level_dynamic_import_counts_as_esm() {
-    // A bare `import('./x')` at column 0 is a top-level
-    // (dynamic-import) expression — only valid in module scope.
-    // Treating it as ESM is the safe call.
-    let src = "import('./x');\nmodule.exports = 1;\n";
-    assert!(!is_commonjs(src));
+fn a_top_level_import_call_leaves_the_format_to_the_declaration() {
+    let src = "import('./x');\nfunction f(module) { module.exports = 1; }\n";
+    assert!(is_commonjs_file(src, std::path::Path::new("a.cjs")));
+    assert!(!is_commonjs_file(src, std::path::Path::new("a.mjs")));
+    // Undeclared: Node takes a top-level `await` for ES module syntax.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+    let undeclared = dir.path().join("a.js");
+    assert!(is_commonjs_file(src, &undeclared));
+    let awaits = format!("{src}await 1;\n");
+    assert!(!is_commonjs_file(&awaits, &undeclared));
+    let nested = format!("{src}async function g() {{ await 1; }}\n");
+    assert!(is_commonjs_file(&nested, &undeclared));
 }
 
 #[test]
@@ -250,11 +287,59 @@ fn a_value_read_of_exports_or_module_is_commonjs_unless_declared_esm() {
         // An `await` inside a function is not module syntax.
         "var e = exports; e.f = async function () { await 1; }; e.g = async () => { for await (const x of []) x; };",
     ] {
-        assert!(is_commonjs_file(source, &plain.path().join("a.js")), "{source}");
-        assert!(is_commonjs_file(source, &commonjs.path().join("a.js")), "{source}");
-        assert!(is_commonjs_file(source, &esm.path().join("a.cjs")), "{source}");
-        assert!(!is_commonjs_file(source, &esm.path().join("a.js")), "{source}");
-        assert!(!is_commonjs_file(source, &plain.path().join("a.mjs")), "{source}");
+        assert!(
+            is_commonjs_file(source, &plain.path().join("a.js")),
+            "{source}"
+        );
+        assert!(
+            is_commonjs_file(source, &commonjs.path().join("a.js")),
+            "{source}"
+        );
+        assert!(
+            is_commonjs_file(source, &esm.path().join("a.cjs")),
+            "{source}"
+        );
+        assert!(
+            !is_commonjs_file(source, &esm.path().join("a.js")),
+            "{source}"
+        );
+        assert!(
+            !is_commonjs_file(source, &plain.path().join("a.mjs")),
+            "{source}"
+        );
+    }
+}
+
+/// `return` outside a function has a meaning only in a CommonJS body.
+#[test]
+fn a_return_outside_a_function_selects_commonjs() {
+    let plain = package(None);
+    let esm = package(Some("module"));
+    for source in [
+        "console.log(1);\nreturn;\nconsole.log(2);",
+        "if (process.argv.length) { return; }\nconsole.log(1);",
+    ] {
+        assert!(
+            is_commonjs_file(source, &plain.path().join("a.js")),
+            "{source}"
+        );
+        assert!(
+            is_commonjs_file(source, &esm.path().join("a.cjs")),
+            "{source}"
+        );
+        assert!(
+            !is_commonjs_file(source, &esm.path().join("a.js")),
+            "{source}"
+        );
+    }
+    for source in [
+        "function f() { return 1; }\nconsole.log(f());",
+        "const s = \"return\"; console.log(s);",
+    ] {
+        assert!(
+            !is_commonjs_file(source, &plain.path().join("a.js")),
+            "{source}"
+        );
     }
 }
 
@@ -277,4 +362,75 @@ fn module_syntax_and_other_names_do_not_select_commonjs() {
             "{source}"
         );
     }
+}
+
+#[test]
+fn a_top_level_return_is_commonjs_unless_declared_esm() {
+    let plain = package(None);
+    let esm = package(Some("module"));
+    for source in [
+        "var q = 1; if (q) return;",
+        "for (const x of [1]) { try { return x; } finally {} }",
+        "var q = 1; if (q) /'/.test('y'); return;",
+    ] {
+        assert!(
+            is_commonjs_file(source, &plain.path().join("a.js")),
+            "{source}"
+        );
+        assert!(
+            is_commonjs_file(source, &esm.path().join("a.cjs")),
+            "{source}"
+        );
+        assert!(
+            !is_commonjs_file(source, &esm.path().join("a.js")),
+            "{source}"
+        );
+        assert!(
+            !is_commonjs_file(source, &plain.path().join("a.mjs")),
+            "{source}"
+        );
+    }
+    for source in [
+        "function f() { return 1; } class C { m() { return 2; } }",
+        "const f = () => { return 1; }; // return",
+        "export const a = 1; if (a) return;",
+        "return (",
+    ] {
+        assert!(
+            !is_commonjs_file(source, &plain.path().join("a.js")),
+            "{source}"
+        );
+    }
+}
+
+/// A file that is CommonJS only because of its top-level `this`.
+#[test]
+fn a_top_level_this_is_commonjs_in_a_declared_or_installed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = dir.path().join("node_modules/old/index.js");
+    let source = "(function () { this.lib = 1; }).call(this);";
+    assert!(is_commonjs_file(source, &dir.path().join("a.cjs")));
+    assert!(is_commonjs_file(source, &installed));
+    assert!(!is_commonjs_file(source, &dir.path().join("a.js")));
+    assert!(!is_commonjs_file(source, &dir.path().join("a.mjs")));
+    assert!(!is_commonjs_file(
+        "(function () { this.lib = 1; })();",
+        &installed
+    ));
+    // The text searches lose the `export` behind this regular expression.
+    let helpers = "var __assign = (this && this.__assign) || Object.assign;\n\
+                   export function quoted(s) { return s; }\n";
+    let hidden = helpers.replace("export", "if (__assign) /'/.test('x');\nexport");
+    for esm in [helpers, &hidden] {
+        assert!(!is_commonjs_file(esm, &installed), "{esm}");
+    }
+    assert!(!is_commonjs_file("/'/.test(this); await 1;", &installed));
+    assert!(!is_commonjs_file(
+        "/'/.test(this); import.meta.url;",
+        &installed
+    ));
+    assert!(!is_commonjs_file(
+        "export const a = 1; (() => this)();",
+        &installed
+    ));
 }

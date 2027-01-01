@@ -44,34 +44,48 @@ use crate::model::*;
 
 impl Model {
     /// Does the protocol arm of a guarded record never see `t` now?
-    pub(crate) fn record_entry_holds(&self, t: Tok) -> bool {
+    pub(crate) fn record_entry_holds(&self, t: Tok, of: RecordOf) -> bool {
         if t == TOP {
             return false;
+        }
+        if of == RecordOf::Spreadable {
+            return self.index_copy_sabotage != crate::solve::index_copy_sabotage::OFF
+                && (self.concat_spreads(t)
+                    || self.index_copy_sabotage == crate::solve::index_copy_sabotage::SPREADS
+                        && self.is_arr(t));
         }
         let TokKind::Obj(tm, _) = self.toks[t as usize] else {
             return false;
         };
-        if !self.ordinary_arrays.contains(&tm) {
-            return false;
-        }
-        self.iterates_intrinsically(t)
+        self.ordinary_arrays.contains(&tm) && self.iterates_intrinsically(t)
+    }
+
+    /// `born_iteration`, and no write may change the `@@iterator` a builtin
+    /// prototype gives or `%ArrayIteratorPrototype%`'s `next` / `return`
+    /// (`Model::array_proto_iteration_writes`).
+    pub(crate) fn iterates_intrinsically(&self, t: Tok) -> bool {
+        self.born_iteration(t) && self.array_proto_iteration_writes() == (None, None)
     }
 
     /// `t` (an object token) is in no code outside the program (not escaped,
-    /// not HARD), has no own `@@iterator`, keeps the chain it was born with,
-    /// and no write may change the `@@iterator` a builtin prototype gives or
-    /// `%ArrayIteratorPrototype%`'s `next` / `return`
-    /// (`Model::array_proto_iteration_writes`).
-    pub(crate) fn iterates_intrinsically(&self, t: Tok) -> bool {
+    /// not HARD), has no own `@@iterator` (an `arguments` object: none but
+    /// the `%Array.prototype.values%` it is born with, 10.4.4.6 step 7,
+    /// 10.4.4.7 step 20) and keeps the chain it was born with.
+    fn born_iteration(&self, t: Tok) -> bool {
         if self.is_escaped(t) || self.hard.contains_key(&t) {
             return false;
         }
         let wk = self.atom_index.get(crate::builtins::WK_ITERATOR).copied();
         let star = |a: Atom| self.atoms[a as usize] == crate::STAR_KEY;
+        let born = self
+            .tok_index
+            .get(&crate::builtins::ARGUMENTS_VALUES)
+            .copied()
+            .filter(|_| self.is_args(t));
         // A field node a read made holds nothing until a store fills it.
         let filled = |f: NodeId| {
             let nd = &self.nodes[f as usize];
-            nd.prim != 0 || !nd.pts.to_sorted().is_empty()
+            nd.prim != 0 || nd.pts.to_sorted().iter().any(|&v| Some(v) != born)
         };
         if wk.is_some_and(|a| self.fields.get(&(t, a)).is_some_and(|&f| filled(f)))
             || self
@@ -82,11 +96,10 @@ impl Model {
         {
             return false;
         }
-        let born_chain = self.proto_node.get(&t).is_none_or(|&pn| {
+        self.proto_node.get(&t).is_none_or(|&pn| {
             let nd = &self.nodes[pn as usize];
             nd.prim == 0 && nd.pts.to_sorted().iter().all(|&p| self.collapsed_end(t, p))
-        });
-        born_chain && self.array_proto_iteration_writes() == (None, None)
+        })
     }
 
     /// Once the worklist is empty: pass every held token that no longer
@@ -97,9 +110,9 @@ impl Model {
         }
         let held = std::mem::take(&mut self.record_entry_held);
         let mut kept = Vec::with_capacity(held.len());
-        for (t, dst) in held {
-            if self.record_entry_holds(t) {
-                kept.push((t, dst));
+        for (t, dst, of) in held {
+            if self.record_entry_holds(t, of) {
+                kept.push((t, dst, of));
             } else {
                 self.add_tok(dst, t);
             }
@@ -160,8 +173,8 @@ impl Model {
     }
 
     /// Rule RP2-false: may the array arm of a guarded record see `t`
-    /// (`array_record_enter` answer false for it)? ⊤ and markers (values of
-    /// other units) may be Arrays; so may an Array or `arguments` birth, a
+    /// (array_record_enter answers false for it)? TOP may be an Array, as may an
+    /// Array or
     /// builtin value whose kind may be an array (`builtins::bobj_may_be_array`,
     /// `builtins::ns_may_be_array`), an instance of a class whose chain
     /// reaches a native parent or a value parent (`class A extends Array`),
@@ -169,7 +182,7 @@ impl Model {
     /// exotic object, ECMA-262 23.1.3). No function, Proxy, prototype object,
     /// module namespace, ordinary object or plain class instance is.
     pub(crate) fn array_arm_may_see(&self, t: Tok) -> bool {
-        if t == TOP || self.is_marker(t) {
+        if t == TOP {
             return true;
         }
         match &self.toks[t as usize] {
@@ -191,6 +204,42 @@ impl Model {
             | TokKind::BuiltinFn(_)
             | TokKind::ModNs(_)
             | TokKind::NativeProto(..) => false,
+        }
+    }
+
+    /// Is IsArray(`t`) (ECMA-262 7.2.2) false for every value of `t`? A
+    /// function, a class, a module namespace, an `arguments` object (10.4.4),
+    /// an ordinary object. A Proxy answers by its target, a prototype object
+    /// of the realm may be `%Array.prototype%` and a native-born value may be
+    /// an Array: not known.
+    pub(crate) fn no_array(&self, t: Tok) -> bool {
+        match self.toks[t as usize] {
+            TokKind::Obj(..) if self.is_args(t) => true,
+            TokKind::Obj(..) => !self.is_native_value(t) && !self.array_arm_may_see(t),
+            TokKind::Func(..)
+            | TokKind::Bound(_)
+            | TokKind::ClassObj(_)
+            | TokKind::BuiltinFn(_)
+            | TokKind::ModNs(_) => true,
+            _ => false,
+        }
+    }
+
+    /// May `t` be a typed array (a TypedArray exotic object, ECMA-262
+    /// 10.4.5)? ⊤, a view's birth and an instance of a class whose
+    /// chain reaches a native or a value parent may; the kind of any other
+    /// object is fixed at its birth, whatever its [[Prototype]] is later.
+    pub(crate) fn may_be_typed_array(&self, t: Tok) -> bool {
+        if t == TOP {
+            return true;
+        }
+        let TokKind::Obj(tm, _) = self.toks[t as usize] else {
+            return false;
+        };
+        match &self.tmpls[tm as usize].kind {
+            TmplKind::BObj { what, .. } => matches!(*what, "TypedArray" | "Buffer"),
+            TmplKind::Class { .. } => !self.plain_class_chain(tm),
+            _ => false,
         }
     }
 

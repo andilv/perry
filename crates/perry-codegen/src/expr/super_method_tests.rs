@@ -56,8 +56,10 @@ fn proven_super_method_call_is_a_direct_call() {
 
 #[test]
 fn a_dynamic_write_guards_the_super_call_by_the_holder_bits() {
-    let mut census = perry_hir::ProtoCensus::default();
-    census.dynamic_write = true;
+    let census = perry_hir::ProtoCensus {
+        dynamic_write: true,
+        ..Default::default()
+    };
     let ir = crate::proto_constants::with_test_census(census, || emit(SOURCE));
     let bodies = child_bodies(&ir);
     assert!(!bodies.is_empty(), "no Child.m body in\n{ir}");
@@ -164,4 +166,66 @@ console.log(Child.m());",
         );
         assert!(body.contains("@js_object_super_get("), "{body}");
     }
+}
+
+/// A constructor inlined into a static or an instance method reads the home of
+/// its own class, not the one of the method around the `new`.
+#[test]
+fn an_inlined_constructor_reads_its_own_home() {
+    let ir = emit(
+        "class Parent { get g() { return 1; } static get g() { return 2; } }
+class Child extends Parent { x = super.g; }
+class Maker { static s() { return new Child().x; } i() { return new Child().x; } }
+console.log(Maker.s(), new Maker().i());",
+    );
+    let mut bodies = static_bodies(&ir, "Maker", "s");
+    bodies.extend(
+        ir.split("\ndefine ")
+            .filter(|f| f.lines().next().is_some_and(|h| h.contains("__Maker__i("))),
+    );
+    let inlined: Vec<_> = bodies
+        .iter()
+        .filter(|body| body.contains("@js_object_super_get("))
+        .collect();
+    assert!(inlined.len() >= 2, "the constructor is not inlined\n{ir}");
+    for body in inlined {
+        let home = body.lines().find(|l| l.contains("@js_class_method_home("));
+        // An instance home, of the class value and not of a running closure.
+        assert!(home.is_some_and(|l| l.contains("i32 0")), "{body}");
+        assert!(body.contains("@js_class_value("), "{body}");
+        // Evaluated once: no lookup of the evaluation under construction.
+        assert!(!body.contains("@js_class_constructor_home("), "{body}");
+    }
+}
+
+/// The runtime finds a constant `super` key by the identity of its atom, also
+/// when the name is short enough to be an inline string value.
+#[test]
+fn a_constant_super_key_is_the_names_atom() {
+    let ir = emit(
+        "function make() { class Parent { m() { return 1; } get g() { return 2; } }
+         return class extends Parent { m() { return super.m() + super.g; } }; }
+         console.log(new (make())().m(), new (make())().m());",
+    );
+    let mut sites = 0;
+    for body in ir.split("\ndefine ") {
+        for call in body
+            .lines()
+            .filter(|l| l.contains("call double @js_object_super_get("))
+        {
+            sites += 1;
+            let key = call.split("double ").nth(3).unwrap().trim_end_matches(", ");
+            let load = body
+                .lines()
+                .find(|l| l.trim_start().starts_with(&format!("{key} = load double")));
+            assert!(
+                load.is_some_and(|l| l.contains(".handle")),
+                "{call}\n{load:?}"
+            );
+        }
+    }
+    assert!(
+        sites >= 2,
+        "both reads take the general super lookup:\n{ir}"
+    );
 }

@@ -41,24 +41,7 @@ impl Model {
         };
         let mut admits = bits != 0;
         for &t in toks {
-            if self.is_marker(t) && self.beside_values(t) {
-                if self.beside_markers.contains(&t) {
-                    let rule = proxy.map_or(arm, |proxy| Cons::ProxyArmTarget {
-                        owner,
-                        index,
-                        proxy,
-                    });
-                    let wake = GuardWake::Rule(n, rule);
-                    let waiting = self.beside_guard.entry(t).or_default();
-                    if !waiting.contains(&wake) {
-                        waiting.push(wake);
-                    }
-                }
-                continue;
-            }
-            let matches = if t == TOP || self.is_marker(t) {
-                true
-            } else if matches!(kind, Defined | NonNullish | Truthy) {
+            let matches = if t == TOP || matches!(kind, Defined | NonNullish | Truthy) {
                 true
             } else if let TokKind::Proxy(p) = self.toks[t as usize] {
                 if matches!(kind, Callable | OtherDefined | Array | Other) {
@@ -94,10 +77,8 @@ impl Model {
             self.add_s(dst, &[], bits, strs);
             self.cur_range = saved;
         }
-        if admits {
-            if let Some(frame) = self.nodes[owner as usize].cons.take_arm(index) {
-                frame.install(self);
-            }
+        if admits && let Some(frame) = self.nodes[owner as usize].cons.take_arm(index) {
+            frame.install(self);
         }
     }
 
@@ -108,33 +89,12 @@ impl Model {
         toks: Tokens<'_>,
         prim: u16,
     ) {
-        if matches!(
-            c,
-            Cons::GreaterThan { .. }
-                | Cons::IntegerEqual { .. }
-                | Cons::PrimEqual { .. }
-                | Cons::PrimNoneOf { .. }
-                | Cons::TypeofValue { .. }
-                | Cons::SameObject { .. }
-        ) {
-            for &t in toks.iter().filter(|t| self.beside_markers.contains(t)) {
-                let wake = GuardWake::Rule(n, *c);
-                let waiting = self.beside_guard.entry(t).or_default();
-                if !waiting.contains(&wake) {
-                    waiting.push(wake);
-                }
-            }
-        }
         match *c {
             Cons::GreaterThan { left, right, dst } => {
                 let alternatives = |n: NodeId| {
                     let node = &self.nodes[n as usize];
-                    let objects = node
-                        .pts
-                        .to_sorted()
-                        .into_iter()
-                        .any(|t| !self.beside_values(t));
-                    (node.prim, objects, node.range)
+                    let objects = !node.pts.is_empty();
+                    (node.prim, objects, node.range())
                 };
                 let (a, a_objects, ai) = alternatives(left);
                 let (b, b_objects, bi) = alternatives(right);
@@ -200,20 +160,18 @@ impl Model {
             Cons::IntegerEqual { value, dst } => {
                 let mut out = 0;
                 for &t in toks {
-                    if self.beside_values(t) {
-                        continue;
-                    }
-                    out |= if t == TOP || self.is_marker(t) {
-                        prim::BOOL
-                    } else {
-                        prim::FALSE
-                    };
+                    out |= if t == TOP { prim::BOOL } else { prim::FALSE };
                 }
                 if prim & !prim::NUM != 0 {
                     out |= prim::FALSE;
                 }
+                // The decline sentinel of a settled resume is no language
+                // value: nothing says what a compare with it gives.
+                if prim & prim::DECLINED != 0 {
+                    out |= prim::BOOL;
+                }
                 if prim & prim::NUM != 0 {
-                    let iv = self.nodes[n as usize].range;
+                    let iv = self.nodes[n as usize].range();
                     let k = i64::from(value);
                     if !iv.is_empty() {
                         if iv.lo <= k && k <= iv.hi {
@@ -237,13 +195,8 @@ impl Model {
             } => {
                 let a = &self.nodes[left as usize];
                 let b = &self.nodes[right as usize];
-                let concrete = |values: &crate::pts::Pts| {
-                    values
-                        .to_sorted()
-                        .into_iter()
-                        .filter(|&t| !self.beside_values(t))
-                        .collect::<Vec<_>>()
-                };
+                let concrete =
+                    |values: &crate::pts::Pts| values.to_sorted().into_iter().collect::<Vec<_>>();
                 let av = concrete(&a.pts);
                 let bv = concrete(&b.pts);
                 if (a.prim == 0 && av.is_empty()) || (b.prim == 0 && bv.is_empty()) {
@@ -264,13 +217,14 @@ impl Model {
                         out |= prim::TRUE;
                     }
                     if shared & prim::NUM != 0
-                        && a.range.lo <= b.range.hi
-                        && b.range.lo <= a.range.hi
+                        && a.range().lo <= b.range().hi
+                        && b.range().lo <= a.range().hi
                     {
                         out |= prim::TRUE;
                     }
-                    let one_number =
-                        shared == prim::NUM && a.range.lo == a.range.hi && a.range == b.range;
+                    let one_number = shared == prim::NUM
+                        && a.range().lo == a.range().hi
+                        && a.range() == b.range();
                     let one_constant = shared.count_ones() == 1
                         && shared & (prim::UNDEF | prim::NULL | prim::BOOL) != 0;
                     if a.prim != b.prim || !(one_number || one_constant) {
@@ -284,7 +238,7 @@ impl Model {
                     out |= prim::FALSE;
                 }
                 if !av.is_empty() && !bv.is_empty() {
-                    let unknown = |&t: &Tok| t == TOP || self.is_marker(t);
+                    let unknown = |&t: &Tok| t == TOP;
                     let shared = av.iter().any(|&t| b.pts.contains_tok(t));
                     if same_binding || shared || av.iter().any(unknown) || bv.iter().any(unknown) {
                         out |= prim::TRUE;
@@ -309,75 +263,25 @@ impl Model {
                 self.apply_declared_arm(n, owner, index, Some(proxy), toks, 0);
             }
             Cons::Guard { test, from, dst } => {
-                // The intrinsic buffer constructor a failed `instanceof`
-                // narrows by (`Cons::NotBuffer`): any other value admits.
-                let ctor = match test {
-                    guard::NOT_BUFFER_CTOR => {
-                        Some(self.tok(TokKind::Builtin(BuiltinNs::ArrayBuffer)))
-                    }
-                    guard::NOT_SHARED_BUFFER_CTOR => {
-                        Some(self.tok(TokKind::Builtin(BuiltinNs::SharedArrayBuffer)))
-                    }
-                    guard::NOT_OBJECT_CTOR => Some(self.tok(TokKind::Builtin(BuiltinNs::Object))),
-                    guard::NOT_ERROR_CTOR => Some(self.tok(TokKind::Builtin(BuiltinNs::Error))),
-                    guard::NOT_ARRAY_CTOR => Some(self.tok(TokKind::Builtin(BuiltinNs::Array))),
-                    guard::NOT_DATE_CTOR => Some(self.tok(TokKind::Builtin(BuiltinNs::Date))),
-                    _ => None,
-                };
-                // A marker beside its values is no value (DECISIONS 74):
-                // the test waits for them, and fires if the marker leaves
-                // (75). A marker with none beside it holds anything.
-                let admits = prim & guard::prims(test) != 0
-                    || toks.iter().any(|&t| {
-                        t == TOP
-                            || if self.is_marker(t) {
-                                !self.beside_values(t)
-                            } else if let Some(c) = ctor {
-                                t != c
-                            } else if test == guard::NOT_CALLABLE {
-                                !crate::builtins::surely_callable(self, t)
-                            } else if test == guard::ITER_SELF {
-                                !matches!(
-                                    self.toks[t as usize],
-                                    TokKind::Func(..) | TokKind::BuiltinFn(_) | TokKind::Bound(_)
-                                )
-                            } else if matches!(test, guard::TYPEOF_OBJ | guard::NOT_TYPEOF_FN) {
-                                // R-DEAD-REGION (A): any object but a sure
-                                // function may give "object". A Proxy's
-                                // [[Call]] is found during the solve: it
-                                // admits both sides, so no edge waits on a
-                                // fact that may still change.
-                                matches!(self.toks[t as usize], TokKind::Proxy(_))
-                                    || !self.typeof_function_tok(t)
-                            } else if matches!(test, guard::NOT_TYPEOF_OBJ | guard::TYPEOF_FN) {
-                                // Any object but a sure non-callable one
-                                // may give "function".
-                                matches!(self.toks[t as usize], TokKind::Proxy(_))
-                                    || !crate::builtins::never_callable(self, t)
-                            } else {
-                                guard::objects(test)
-                            }
-                    });
-                if admits {
+                // The verdict: `Model::guard_admit` (rule GUARD-ONCE shares
+                // it between the guards of a node, `solve/guard_once.rs`).
+                let by = self.guard_admit(test, toks, prim);
+                if by.is_some() {
+                    // Written after the edge: an application inside it
+                    // does not answer for this one.
+                    let every = self.guard_every_run(from);
                     self.edge(from, dst);
-                } else {
-                    for &t in toks {
-                        if self.beside_markers.contains(&t) {
-                            self.beside_guard
-                                .entry(t)
-                                .or_default()
-                                .push(GuardWake::Edge(from, dst));
-                        }
-                    }
+                    self.guard_fired = every;
                 }
+                self.guard_by = Some(by);
             }
             // Rule RP2: an ordinary Array the runtime takes the array arm
             // for is held back (`solve/record_entry.rs`).
-            Cons::RecordEntry { dst } => {
+            Cons::RecordEntry { dst, of } => {
                 for &t in toks {
-                    if self.record_entry_holds(t) {
-                        if !self.record_entry_held.contains(&(t, dst)) {
-                            self.record_entry_held.push((t, dst));
+                    if self.record_entry_holds(t, of) {
+                        if !self.record_entry_held.contains(&(t, dst, of)) {
+                            self.record_entry_held.push((t, dst, of));
                         }
                     } else {
                         self.add_tok(dst, t);
@@ -443,7 +347,6 @@ impl Model {
                 if part == events_part::OWNED_MAP || part == events_part::MIRROR_LIST {
                     for &t in toks {
                         let pass = t != TOP
-                            && !self.is_marker(t)
                             && match part {
                                 events_part::OWNED_MAP => self.ee_owned_map(t),
                                 _ => self.ee_mirror_list(t),
@@ -457,10 +360,9 @@ impl Model {
                 if part == events_part::OWNER {
                     for &t in toks {
                         let program = t != TOP
-                            && (self.is_marker(t)
-                                || self
-                                    .tmpl_of(t)
-                                    .is_some_and(|tm| self.tmpls[tm as usize].kind.is_fact_unit()));
+                            && (self
+                                .tmpl_of(t)
+                                .is_some_and(|tm| self.tmpls[tm as usize].kind.is_fact_unit()));
                         if program {
                             self.add_tok(dst, t);
                         }
@@ -470,8 +372,6 @@ impl Model {
                 for &t in toks {
                     let pass = if t == TOP {
                         part != events_part::MAP
-                    } else if self.is_marker(t) {
-                        true
                     } else {
                         match part {
                             // Rule EE-REALM: the map an emitter's birth
@@ -525,12 +425,10 @@ impl Model {
                     self.cur_range = saved;
                 }
             }
-            // Rule T6: the primitives of `mask`; ⊤ and markers (values
-            // of other units, which may be of that type) pass, no other
-            // token (an object's typeof is "object" or "function").
-            Cons::TypeIs { mask, dst } => {
+            // TOP can pass any primitive type test. Objects cannot.
+            Cons::TypeIs { mask, unknown, dst } => {
                 for &t in toks {
-                    if t == TOP || self.is_marker(t) {
+                    if unknown && t == TOP {
                         self.add_tok(dst, t);
                     }
                 }
@@ -541,11 +439,12 @@ impl Model {
                     self.cur_range = saved;
                 }
             }
+            Cons::StrEqual { strs, dst } => self.str_equal(n, strs, dst, toks, prim),
             Cons::CallableValues { dst } => {
                 for &t in toks {
                     if let TokKind::Proxy(p) = self.toks[t as usize] {
-                        self.proxy_call(n, c.clone(), p);
-                    } else if self.is_marker(t) || builtins::accessor_callable(self, t) {
+                        self.proxy_call(n, *c, p);
+                    } else if builtins::accessor_callable(self, t) {
                         self.add_tok(dst, t);
                     }
                 }
@@ -560,7 +459,6 @@ impl Model {
                             ..
                         })
                     ) && (t == TOP
-                        || self.is_marker(t)
                         || builtins::accessor_callable(self, t)
                         || matches!(k, TokKind::Proxy(_)))
                     {
@@ -602,15 +500,13 @@ impl Model {
                 }
             }
             // HOSTSURF: the WebIDL brand check of interface type `proto`
-            // (`host::effects::branded`); ⊤ and markers may be one.
+            // (`host::effects::branded`); ⊤ may be one.
             // A program class instance passes once `super()` into an
             // interface's construct made it a platform object
             // (`host::construct::brand_slot`).
             Cons::Brand { proto, dst } => {
                 let (pass, rest): (Vec<Tok>, Vec<Tok>) = toks.iter().copied().partition(|&t| {
-                    t == TOP
-                        || self.is_marker(t)
-                        || crate::host::effects::branded(self, t, &self.atoms[proto as usize])
+                    t == TOP || crate::host::effects::branded(self, t, &self.atoms[proto as usize])
                 });
                 for t in pass {
                     self.add_tok(dst, t);
@@ -636,10 +532,32 @@ impl Model {
                     self.cur_range = saved;
                 }
             }
+            // Rule PROTO-EQ (`solve/plain_proto.rs`): every value but the
+            // ones whose [[Prototype]] is surely not `%Object.prototype%`;
+            // a dropped token is held for `settle_plain_proto`.
+            Cons::PlainProto { ns, dst } => {
+                let intrinsic = self.reads_own_prototype_of(ns);
+                for &t in toks {
+                    if intrinsic && self.plain_proto_drops(t) {
+                        if self.plain_proto_seen.insert((t, ns, dst)) {
+                            self.plain_proto_held.push((t, ns, dst));
+                        }
+                    } else {
+                        self.add_tok(dst, t);
+                    }
+                }
+                if prim != 0 {
+                    let strs = self.nodes[n as usize].strs;
+                    let saved = self.cur_range.replace(self.rg(n));
+                    self.add_sy(dst, &[], prim, strs, self.nodes[n as usize].syms);
+                    self.cur_range = saved;
+                }
+            }
             // Rules NOT-ERROR, NOT-INSTANCE (`solve/not_error.rs`): every
             // value but the ones whose chain surely reaches `%C.prototype%`;
             // a dropped token is held for `settle_not_error`.
             Cons::NotInstance { ns, hook, dst } => {
+                let ns = *ns;
                 for &t in toks {
                     if self.not_instance_drops(t, ns, hook) {
                         if self.not_instance_seen.insert((t, ns, hook, dst)) {
@@ -667,12 +585,11 @@ impl Model {
                 dst,
                 includes,
             } => {
-                use crate::model::{strs_unrestricted, Native, STRS_NONE};
+                use crate::model::{Native, STRS_NONE, strs_unrestricted};
                 let want = match includes {
                     true => "Array.prototype.includes",
                     false => "Array.prototype.indexOf",
                 };
-                let unknown = |s: &Self, t: Tok| t == TOP || s.is_marker(t);
                 // The values that arrived (at any of the four nodes) decide
                 // by the node they are in.
                 let other = toks.iter().any(|&t| {
@@ -681,7 +598,7 @@ impl Model {
                             self.toks[t as usize],
                             TokKind::BuiltinFn(Native::Member { identity, .. }) if identity == want
                         ))
-                        || (unknown(self, t)
+                        || (t == TOP
                             && (self.nodes[elems as usize].pts.contains_tok(t)
                                 || self.nodes[arr as usize].pts.contains_tok(t)))
                 });
@@ -715,10 +632,7 @@ impl Model {
                             | TokKind::Bound(_)
                             | TokKind::Proxy(_)
                     );
-                    if !program
-                        || unknown(self, t)
-                        || self.nodes[elems as usize].pts.contains_tok(t)
-                    {
+                    if !program || t == TOP || self.nodes[elems as usize].pts.contains_tok(t) {
                         self.add_tok(dst, t);
                     }
                 }
@@ -768,6 +682,7 @@ impl Model {
                     }
                 }
             }
+            Cons::Meet { arg, part, dst } => self.meet(n, toks, arg, part, dst),
             Cons::NotRegExp { dst } => {
                 for &t in toks {
                     if !self.is_regexp_tok(t) {
@@ -787,6 +702,82 @@ impl Model {
 }
 
 impl Model {
+    /// `Cons::Meet` at `n` (`arg` or `part`), which `toks` reached. Monotone
+    /// in both: a value of `arg` passes once `part` can hold it.
+    fn meet(&mut self, n: NodeId, toks: Tokens<'_>, arg: NodeId, part: NodeId, dst: NodeId) {
+        use crate::model::{STRS_NONE, strs_unrestricted};
+        let pn = &self.nodes[part as usize];
+        if pn.prim == 0 && pn.pts.is_empty() {
+            return;
+        }
+        if n == part {
+            self.cons(arg, Cons::Meet { arg, part, dst });
+        }
+        if self.retmeet_sabotage {
+            return;
+        }
+        for &t in toks {
+            if t == TOP {
+                if self.nodes[part as usize].pts.contains_tok(t) {
+                    self.edge(arg, dst);
+                }
+                if self.nodes[arg as usize].pts.contains_tok(t) {
+                    self.edge(part, dst);
+                }
+                continue;
+            }
+            // Objects by identity, as `Cons::MemberOf`: a realm object has
+            // more than one token (`native_proto_alias`) and passes.
+            let program = matches!(
+                self.toks[t as usize],
+                TokKind::Obj(..)
+                    | TokKind::Func(..)
+                    | TokKind::ClassObj(_)
+                    | TokKind::Proto(_)
+                    | TokKind::Bound(_)
+                    | TokKind::Proxy(_)
+            );
+            if self.nodes[arg as usize].pts.contains_tok(t)
+                && (!program || self.nodes[part as usize].pts.contains_tok(t))
+            {
+                self.add_tok(dst, t);
+            }
+        }
+        let (ap, pp) = (
+            self.nodes[arg as usize].prim,
+            self.nodes[part as usize].prim,
+        );
+        if ap & !prim::ALL != 0 {
+            self.add_prim(dst, ap & !prim::ALL);
+        }
+        // Primitives by type; a Number keeps the argument's interval.
+        let m = ap & pp & prim::ALL;
+        if m & !prim::STR != 0 {
+            let syms = self.nodes[arg as usize].syms;
+            let saved = self.cur_range.replace(self.rg(arg));
+            self.add_sy(dst, &[], m & !prim::STR, STRS_NONE, syms);
+            self.cur_range = saved;
+        }
+        if m & prim::STR != 0 {
+            let any = |s: crate::model::StrSet| strs_unrestricted(s) || s == STRS_NONE;
+            let (sa, sp) = (
+                self.nodes[arg as usize].strs,
+                self.nodes[part as usize].strs,
+            );
+            let s = if any(sp) {
+                Some(sa)
+            } else if any(sa) {
+                Some(sp)
+            } else {
+                let s = self.strs_meet(sa, sp);
+                (s != STRS_NONE).then_some(s)
+            };
+            if let Some(s) = s {
+                self.add_sy(dst, &[], prim::STR, s, STRS_NONE);
+            }
+        }
+    }
+
     /// Rule EE-STORE: `t` is the runtime map an emitter's birth made
     /// (`[[EventsOwner]]`, `native_protocol::ee_events_birth`).
     pub(crate) fn ee_owned_map(&self, t: Tok) -> bool {
@@ -849,11 +840,7 @@ impl Model {
     /// value (6.1.5.1), so a Symbol whose identity atom (`Node::syms`) is
     /// the literal's is equal, one with another identity atom (another
     /// well-known Symbol, a `Symbol.for` key, a `Symbol()` site) is not,
-    /// and a Symbol of unknown identity gives both. ⊤ and a marker alone
-    /// may be anything: both. A marker beside
-    /// values waits for them (`beside_guard`). Monotone: each value adds
-    /// its own Booleans, and nothing is taken back when more arrive
-    /// (`syms` only grows).
+    /// and a Symbol of unknown identity gives both. TOP admits either outcome.
     pub(in crate::solve::apply) fn prim_equal(
         &mut self,
         n: NodeId,
@@ -887,14 +874,9 @@ impl Model {
     /// The values of node `n` as IsStrictlyEqual (ECMA-262 7.2.15) tells
     /// them apart from a String, Boolean, `null`, `undefined` or
     /// well-known Symbol literal, one call of `f` per value (`PrimVal`).
-    /// A marker beside values waits for them (`beside_guard`) and is no
-    /// value here.
     fn prim_vals(&self, n: NodeId, toks: Tokens<'_>, prim: u16, f: &mut dyn FnMut(PrimVal)) {
         for &t in toks.iter() {
-            if self.beside_values(t) {
-                continue;
-            }
-            f(if t == TOP || self.is_marker(t) {
+            f(if t == TOP {
                 PrimVal::Any
             } else {
                 PrimVal::Object
@@ -980,7 +962,7 @@ impl Model {
     /// Rule R-SWITCH-TOTAL (`Cons::PrimNoneOf`): `dst` gains `undefined`
     /// when a value of `n` may be strictly equal to none of the case
     /// literals (`kinds`, `strs`): for every literal, `v === lit` may be
-    /// `false` (`prim_val_equal`). So the gate opens for ⊤, a marker, an
+    /// `false` (`prim_val_equal`). So the gate opens for ⊤, an
     /// object, a kind no case literal has, any String and a String constant
     /// that is no case literal; a constant that is one of them, and the
     /// one value of a kind a case names, keep it shut. Monotone: a value
@@ -1017,6 +999,70 @@ impl Model {
         if open {
             self.add_prim(dst, prim::UNDEF);
         }
+    }
+
+    /// Rule R-LIT-EQ (`Cons::StrEqual`): `dst` gains each literal of `strs`
+    /// that a value of `n` may be: all of them for ⊤ and for any String, of
+    /// a finite String set the ones it lists or one of its entries may
+    /// stand for (`strs_meet`), none for an object or another primitive.
+    /// Monotone: a value that arrives later only adds literals.
+    fn str_equal(
+        &mut self,
+        n: NodeId,
+        strs: crate::model::StrSet,
+        dst: NodeId,
+        toks: Tokens<'_>,
+        prim: u16,
+    ) {
+        let own = self.nodes[n as usize].strs;
+        let any_str = crate::model::strs_unrestricted(own) || own == crate::model::STRS_NONE;
+        // The decline sentinel is no language value: as `prim_vals`.
+        let any = prim & prim::DECLINED != 0
+            || (prim & prim::STR != 0 && any_str)
+            || toks.iter().any(|&t| t == TOP);
+        let hit = if any {
+            strs
+        } else if prim & prim::STR != 0 {
+            self.strs_meet(strs, own)
+        } else {
+            return;
+        };
+        if hit != crate::model::STRS_NONE {
+            self.add_s(dst, &[], prim::STR, hit);
+        }
+    }
+
+    /// The entries of the finite set `sa` that the finite set `sp` can hold:
+    /// the ones it lists, the ones one of its solver entries may stand for,
+    /// and every solver entry of `sa`. Interned sets do not change, so an
+    /// answer is kept.
+    fn strs_meet(
+        &mut self,
+        sa: crate::model::StrSet,
+        sp: crate::model::StrSet,
+    ) -> crate::model::StrSet {
+        if let Some(&s) = self.strs_met.get(&(sa, sp)) {
+            return s;
+        }
+        let part = self.str_atoms(sp);
+        let marks: Vec<crate::model::Atom> = part
+            .iter()
+            .copied()
+            .filter(|&e| self.atom_is_mark(e))
+            .collect();
+        let out: Vec<crate::model::Atom> = self
+            .str_atoms(sa)
+            .iter()
+            .copied()
+            .filter(|&a| {
+                part.binary_search(&a).is_ok()
+                    || self.atom_is_mark(a)
+                    || marks.iter().any(|&e| self.entry_may_be(e, a))
+            })
+            .collect();
+        let s = self.str_set(&out);
+        self.strs_met.insert((sa, sp), s);
+        s
     }
 
     /// May the solver String entry `x` (an atom spelled with `\u{1}`,
@@ -1059,8 +1105,7 @@ impl Model {
     /// "number", "string", "symbol", "bigint". A Proxy (its [[Call]] is
     /// found during the solve) and an object of unsure callability give
     /// both "object" and "function", the same split as `guard::TYPEOF_OBJ`
-    /// / `TYPEOF_FN`; the runtime has no [[IsHTMLDDA]] object. ⊤ and a
-    /// marker alone give every name; a marker beside values waits for them.
+    /// TYPEOF_FN. TOP gives every name.
     pub(in crate::solve::apply) fn typeof_value(
         &mut self,
         dst: NodeId,
@@ -1101,10 +1146,8 @@ impl Model {
             ALL.into_iter().for_each(&mut push);
         }
         for &t in toks {
-            if t == TOP || (self.is_marker(t) && !self.beside_values(t)) {
+            if t == TOP {
                 ALL.into_iter().for_each(&mut push);
-            } else if self.is_marker(t) {
-                continue;
             } else if matches!(self.toks[t as usize], TokKind::Proxy(_)) {
                 push("object");
                 push("function");
@@ -1137,7 +1180,7 @@ impl Model {
 /// `undefined` or well-known Symbol literal (`Model::prim_vals`).
 #[derive(Clone, Copy)]
 enum PrimVal {
-    /// ⊤, a marker alone or the decline sentinel: anything.
+    /// ⊤, the decline sentinel: anything.
     Any,
     /// An object.
     Object,

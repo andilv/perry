@@ -105,18 +105,19 @@ fn build(dir: &Path, files: &[(&str, &str)], whole: bool) -> Built {
     }
 }
 
-/// The body of the function defined as `@<symbol>(`.
+/// The body of the function defined as `@<symbol>(`, which is in
+/// `@<symbol>$sig(` where `@<symbol>(` only calls that.
 fn body<'a>(ir: &'a str, symbol: &str) -> &'a str {
-    let head = format!("@{symbol}(");
-    let at = ir
-        .match_indices("define ")
-        .map(|(i, _)| i)
-        .find(|&i| {
+    let defined = |head: String| {
+        ir.match_indices("define ").map(|(i, _)| i).find(|&i| {
             ir[i..]
                 .lines()
                 .next()
                 .is_some_and(|line| line.contains(&head))
         })
+    };
+    let at = defined(format!("@{symbol}$sig("))
+        .or_else(|| defined(format!("@{symbol}(")))
         .unwrap_or_else(|| panic!("no function {symbol}"));
     let end = ir[at..].find("\n}\n").map_or(ir.len(), |e| at + e);
     &ir[at..end]
@@ -208,13 +209,11 @@ s.set(null);
 try { s.step(1); } catch (e) { console.log(e instanceof TypeError); }
 console.log(acc);
 "#;
-/// `current` holds Task instances, undefined and ⊤, and nothing else: ⊤
-/// is the only reason for no fact. The ⊤ is a property load from a thrown
-/// value (`e.inner`): ⊤ with no primitive kind beside it, so the primitive
-/// guard does not reject the field first (a thrown value itself is ⊤ of
-/// every primitive kind). Every class has `id` and `run`, so even a class
-/// set grown to every class lowers if ⊤ leaks.
-const TOP: &str = r#"
+/// `current` holds Task instances and a proxy, and nothing else: the proxy is
+/// the only reason for no fact, as no primitive kind is beside it for the
+/// primitive guard to reject the field first. Every class has `id` and `run`,
+/// so even a class set grown to every class lowers if the proxy is lost.
+const PROXY: &str = r#"
 class Task {
   id: number;
   constructor(id: number) { this.id = id; }
@@ -232,7 +231,7 @@ class Sched {
   ok: Task;
   constructor() { this.id = 0; this.current = new Task(1); this.ok = new Task(2); }
   run(n: number): number { return n; }
-  poison(): void { try { throw new Wrap(new Task(40)); } catch (e) { this.current = e.inner; } }
+  poison(): void { this.current = new Proxy(new Task(40), {}); }
   stepOk(n: number): number { return this.ok.run(n) + this.ok.id; }
   step(n: number): number { return this.current.run(n) + this.current.id; }
 }
@@ -280,9 +279,11 @@ class Sched {
   step(n: number): number { return this.current.run(n) + this.current.id; }
 }
 const s = new Sched();
+(globalThis as any).shared = s;
 let acc = 0;
 for (let i = 0; i < 1000; i++) acc += s.step(i);
-console.log(acc + (0, eval)("1 + 1"));
+const text = ["shared.current = { id: 7, run(n) { return n; } }", "1 + 1"].join("; ");
+console.log(acc + (0, eval)(text), s.step(1));
 "#;
 const EARLY: &str = r#"
 class Task {
@@ -353,19 +354,23 @@ console.log(acc);
 #[test]
 fn a_field_of_one_class_is_a_proven_receiver() {
     let (w, _d) = both(&[("main.ts", SINGLE)], "508500");
-    for b in [&w] {
+    {
+        let b = &w;
         assert!(b.field_receiver_elisions("step") > 0, "{}", b.elisions);
         let ir = b.ir("main");
         assert_no_probe(&ir, "perry_method_main_ts__Sched__step");
-        assert!(body(&ir, "perry_method_main_ts__Sched__step")
-            .contains("call double @perry_method_main_ts__Task__run("));
+        assert!(
+            body(&ir, "perry_method_main_ts__Sched__step")
+                .contains("call double @perry_method_main_ts__Task__run(")
+        );
     }
 }
 
 #[test]
 fn a_field_of_a_union_of_classes_switches_over_them() {
     let (w, _d) = both(&[("main.ts", UNION)], "1005997");
-    for b in [&w] {
+    {
+        let b = &w;
         assert!(b.field_receiver_elisions("step") > 0, "{}", b.elisions);
         let ir = b.ir("main");
         let step = body(&ir, "perry_method_main_ts__Sched__step");
@@ -384,7 +389,8 @@ fn a_field_of_a_union_of_classes_switches_over_them() {
 #[test]
 fn a_nullable_field_keeps_the_receiver_test() {
     let (w, _d) = both(&[("main.ts", NULLABLE)], "true\n1498500");
-    for b in [&w] {
+    {
+        let b = &w;
         assert!(
             b.elisions.lines().any(|l| l.contains("__Sched__step")
                 && l.contains("recv=field current ")
@@ -403,15 +409,16 @@ fn a_nullable_field_keeps_the_receiver_test() {
 }
 
 #[test]
-fn a_field_written_top_has_no_fact() {
-    let (w, _d) = both(&[("main.ts", TOP)], "81\n1005000");
-    for b in [&w] {
-        // The guard's input held: the field is ⊤ in the facts.
+fn a_field_with_a_proxy_has_no_fact() {
+    let (w, _d) = both(&[("main.ts", PROXY)], "81\n1005000");
+    {
+        let b = &w;
+        // The guard's input held: a Task and one built-in object.
         assert!(
-            b.facts
-                .lines()
-                .any(|l| l.starts_with("FACT F2 kind ") && l.ends_with(":Sched.current = top")),
-            "Sched.current is not ⊤:\n{}",
+            b.facts.lines().any(|l| l.starts_with("FACT F2 kind ")
+                && l.contains(":Sched.current = obj{")
+                && l.ends_with(":Task}|builtin*1")),
+            "Sched.current is not a Task or a proxy:\n{}",
             b.facts
         );
         // The control: a field only one class is ever stored into.
@@ -424,19 +431,22 @@ fn a_field_written_top_has_no_fact() {
 #[test]
 fn a_function_in_the_field_has_no_fact() {
     let (w, _d) = both(&[("main.ts", FUNC)], "1005015");
-    for b in [&w] {
+    {
+        let b = &w;
         assert!(b.field_elisions("stepOk", "ok") > 0, "{}", b.elisions);
         assert_eq!(b.field_receiver_elisions("step"), 0, "{}", b.elisions);
         assert_probe(&b.ir("main"), "perry_method_main_ts__Sched__step");
     }
 }
 
-/// A negative guard only: with interpreted code no receiver fact exists at
-/// all, so there is no control to prove (the interp sabotage makes it fail).
+/// A negative guard only: a text made at run time writes the field of an object
+/// that the global object holds, and then no receiver fact exists at all.
+/// Without that way to the object the proof stands beside an `eval`.
 #[test]
 fn interpreted_code_leaves_no_fact() {
-    let (w, _d) = both(&[("main.ts", INTERP)], "505502");
-    for b in [&w] {
+    let (w, _d) = both(&[("main.ts", INTERP)], "505502 8");
+    {
+        let b = &w;
         assert_eq!(b.field_receiver_elisions("step"), 0, "{}", b.elisions);
     }
 }
@@ -446,7 +456,8 @@ fn a_declared_field_observed_before_the_constructor_assigns_it_is_nullable() {
     // `current: Task;` is declared: the key exists (undefined) from the
     // start, so a read before the assignment sees undefined: nullable.
     let (w, _d) = both(&[("main.ts", EARLY)], "505500\ntrue");
-    for b in [&w] {
+    {
+        let b = &w;
         assert!(
             b.elisions.lines().any(|l| l.contains("__Sched__step")
                 && l.contains("recv=field current ")
@@ -470,7 +481,8 @@ fn a_reserved_key_gives_no_field_class_fact() {
     // be read unset (reserved: known slot, presence unknown, the read goes on
     // to the prototype chain). No read of it is a proven receiver.
     let (w, _d) = both(&[("main.js", RESERVED)], "505500\ntrue");
-    for b in [&w] {
+    {
+        let b = &w;
         assert!(
             !b.elisions
                 .lines()
@@ -483,20 +495,24 @@ fn a_reserved_key_gives_no_field_class_fact() {
 
 #[test]
 fn another_modules_writer_is_in_the_field_classes() {
+    // `holder.ts` does not import `Other`, so codegen knows only its id there.
     let files = [
         ("main.ts", XMOD_MAIN),
         ("holder.ts", XMOD_HOLDER),
         ("other.ts", XMOD_OTHER),
     ];
     let (w, _d) = both(&files, "4424156");
-    for b in [&w] {
+    {
+        let b = &w;
         assert!(b.field_elisions("stepOk", "ok") > 0, "{}", b.elisions);
     }
-    for b in [&w] {
+    {
+        let b = &w;
         assert!(
             !b.elisions
                 .lines()
-                .any(|l| l.contains("recv=field current ") && !l.contains("Other")),
+                .any(|l| l.contains("recv=field current ")
+                    && !l.contains(r#"classes=["Task", "class#"#)),
             "a field-read receiver proof without the other module's class:\n{}",
             b.elisions
         );

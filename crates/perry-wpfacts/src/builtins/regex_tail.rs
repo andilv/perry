@@ -174,11 +174,11 @@ impl Parser {
                 return Some(A::C(c));
             }
             let e = p.peek()?;
-            if e <= 0x7F {
-                if let Some(k) = class_escape(e as u8) {
-                    p.i += 1;
-                    return Some(A::K(k));
-                }
+            if e <= 0x7F
+                && let Some(k) = class_escape(e as u8)
+            {
+                p.i += 1;
+                return Some(A::K(k));
             }
             p.char_escape(true).map(A::C)
         };
@@ -427,7 +427,7 @@ pub(crate) fn has_group_name(p: &str) -> bool {
                 && c.get(i + 2) == Some(&'<')
                 && !matches!(c.get(i + 3), Some('=') | Some('!')) =>
             {
-                return true
+                return true;
             }
             _ => {}
         }
@@ -448,9 +448,16 @@ impl Model {
             TokKind::Obj(tm, _) => self
                 .regexp_source_of
                 .get(&tm)
-                .map_or(true, |p| has_group_name(p)),
+                .is_none_or(|p| has_group_name(p)),
             _ => true,
         }
+    }
+
+    /// May the regexp object `t` have the `d` flag (22.2.7.2 step 7
+    /// hasIndices)? A regex literal has it only when its flags say so; any
+    /// other object (`new RegExp(p, f)`, an unknown source) may.
+    pub(crate) fn regexp_may_have_indices(&self, t: Tok) -> bool {
+        !matches!(self.toks[t as usize], TokKind::Obj(tm, _) if self.regexp_no_indices.contains(&tm))
     }
 
     /// Rule M7: the pattern node `n` of the `new RegExp(n)` that made `t`.
@@ -602,11 +609,7 @@ enum Pos {
 }
 
 fn kp(p: usize) -> Pos {
-    if p == 0 {
-        Pos::X(0)
-    } else {
-        Pos::K(p)
-    }
+    if p == 0 { Pos::X(0) } else { Pos::K(p) }
 }
 
 /// What the input's head (the part before its known suffix) may be.
@@ -832,20 +835,6 @@ impl Model {
         };
         if node.prim == 0 && node.pts.is_empty() {
             return Vec::new();
-        }
-        if self.finite_fallback {
-            // An unrestricted input may have been a known string in the
-            // precise model. Forgetting its spelling before the regex runs
-            // must still admit its capture of "prototype". Opaque births
-            // keep their P-PROTOKEY premise.
-            if node.strs == STRS_NONE || node.strs == STRS_TOP {
-                return any(&tail);
-            }
-            return tail
-                .derived()
-                .into_iter()
-                .map(|g| (g, prim::STR | prim::UNDEF, crate::model::STRS_ALL))
-                .collect();
         }
         if node.prim != prim::STR || !node.pts.is_empty() || node.strs < STRS_SET0 {
             return any(&tail);

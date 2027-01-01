@@ -91,8 +91,9 @@ fn new_target_restores_the_oldest_abandoned_save() {
         js_new_target_enter, js_new_target_get, js_new_target_leave, js_new_target_set,
     };
     fn save(value: f64) {
+        // An abandoned frame runs no destructor: neither the save's nor the scope's.
         let scope = crate::gc::RuntimeHandleScope::new();
-        scope.root_new_target_save(js_new_target_set(value));
+        std::mem::forget(scope.root_new_target_save(js_new_target_set(value)));
         std::mem::forget(scope);
     }
     let _lock = crate::gc::global_side_table_test_lock();
@@ -125,9 +126,48 @@ fn new_target_restores_the_oldest_abandoned_save() {
     js_new_target_set(original);
 }
 
+/// The receiver an abandoned prototype read armed is gone after the pad, and
+/// the one a read below the handler scope armed stays.
+#[test]
+fn accessor_receiver_of_an_abandoned_read_is_disarmed() {
+    use crate::object::field_get_set::{
+        accessor_receiver_override_armed as armed, accessor_receiver_override_begin as begin,
+        accessor_receiver_override_end as end, accessor_receiver_override_take as take,
+    };
+    let _lock = crate::gc::global_side_table_test_lock();
+    assert!(!armed());
+    let outcome: Result<(), f64> = catch_js_throw(|| {
+        assert_eq!(begin(2.0), None);
+        assert_eq!(begin(3.0), Some(2.0), "the outermost receiver stays");
+        test_throw(31.0)
+    });
+    assert_eq!(outcome, Err(31.0));
+    assert!(!armed(), "the pad disarms the abandoned read");
+
+    let previous = begin(4.0);
+    let outcome: Result<(), f64> = catch_js_throw(|| test_throw(32.0));
+    assert_eq!(outcome, Err(32.0));
+    assert!(armed(), "the read around the catch goes on");
+    let outcome: Result<(), f64> = catch_js_throw(|| {
+        assert_eq!(take(), Some(4.0));
+        begin(5.0);
+        test_throw(33.0)
+    });
+    assert_eq!(outcome, Err(33.0));
+    assert_eq!(
+        take(),
+        Some(4.0),
+        "the catch puts back the receiver it was entered with"
+    );
+    end(previous);
+    assert!(!armed());
+}
+
 /// The runtime-handle stack restores by height (module docs): handles that
 /// abandoned scopes left behind are dropped by the trap shim's pad, at both
 /// nesting levels, and the handles of the frames still live survive.
+// Real handle scopes exist only where the collector does not scan the stack.
+#[cfg(target_arch = "wasm32")]
 #[test]
 fn runtime_handles_restore_to_the_trap_height() {
     fn depth() -> usize {
@@ -234,6 +274,18 @@ pub(super) mod private_lexical_brand {
     }
 }
 
+pub(super) mod active_class_evaluation {
+    pub(in super::super) fn depth() -> usize {
+        crate::object::active_class_evaluations_depth()
+    }
+    pub(in super::super) fn push(_: u32, mark: usize) {
+        crate::object::push_active_class_evaluation_at(
+            mark,
+            f64::from_bits(crate::value::TAG_UNDEFINED),
+        );
+    }
+}
+
 pub(super) mod derived_super_binding {
     pub(in super::super) fn depth() -> usize {
         crate::object::derived_super_binding_len()
@@ -277,12 +329,12 @@ pub(super) mod stringify {
     }
 }
 
-pub(super) mod namespace_override {
+pub(super) mod join_receivers {
     pub(in super::super) fn depth() -> usize {
-        crate::object::namespace_override_depth()
+        crate::array::join_receivers::join_receivers_depth()
     }
-    pub(in super::super) fn push(marker: u32, mark: usize) {
-        crate::object::test_push_catch_namespace_override(marker, mark);
+    pub(in super::super) fn push(_: u32, mark: usize) {
+        crate::array::join_receivers::test_push_catch_join_receiver(mark);
     }
 }
 
@@ -360,10 +412,11 @@ fn each_skipped_unwind_turns_its_witness_red() {
         "static_private_owner",
         "private_lexical_brand",
         "derived_super_binding",
+        "active_class_evaluation",
         "private_member_access_hints",
-        "namespace_override",
         "to_primitive",
         "stringify",
+        "join_receivers",
     ]
     .iter()
     .map(|s| {
@@ -373,6 +426,7 @@ fn each_skipped_unwind_turns_its_witness_red() {
         )
     })
     .collect();
+    #[cfg(target_arch = "wasm32")]
     cases.push((
         "unwind_runtime_handles".into(),
         "exception::marks::tests::runtime_handles_restore_to_the_trap_height".into(),
@@ -453,30 +507,24 @@ fn wasm_checkpoint_restores_the_ui_owner_stack() {
 
 #[test]
 #[cfg(not(windows))]
-fn wasm_checkpoint_restores_new_target_and_shadow_without_an_own_frame() {
+fn wasm_checkpoint_restores_new_target_without_an_own_frame() {
     use crate::exception::wasm::{js_wasm_eh_checkpoint_save, js_wasm_eh_pad_enter};
-    use crate::gc::{js_shadow_frame_push, shadow_stack_depth};
     use crate::object::{js_new_target_enter, js_new_target_get};
     let _lock = crate::gc::global_side_table_test_lock();
     let mut base = perry_abi::WasmEhCheckpoint::default();
     let mut outer = perry_abi::WasmEhCheckpoint::default();
     let original = js_new_target_get().to_bits();
-    let shadow = shadow_stack_depth();
     unsafe {
         js_wasm_eh_checkpoint_save(&mut base);
         js_new_target_enter(7.0);
         js_wasm_eh_checkpoint_save(&mut outer);
         js_new_target_enter(8.0);
         js_new_target_enter(9.0);
-        js_shadow_frame_push(2);
-        js_shadow_frame_push(1);
         js_wasm_eh_pad_enter(&outer);
         assert_eq!(js_new_target_get(), 7.0);
-        assert_eq!(shadow_stack_depth(), shadow);
         js_wasm_eh_pad_enter(&outer);
         js_wasm_eh_pad_enter(&base);
         assert_eq!(js_new_target_get().to_bits(), original);
-        assert_eq!(shadow_stack_depth(), shadow);
     }
 }
 
@@ -486,9 +534,9 @@ fn wasm_checkpoint_restores_new_target_and_shadow_without_an_own_frame() {
 #[cfg(not(windows))]
 fn wasm_checkpoint_restores_nonempty_async_contexts() {
     use crate::async_context::{
-        capture_context, context_guard_depth, enter_context, get_store,
-        js_async_context_als_exit_enter, js_async_context_als_run_enter, push_context_guard,
-        restore_context, set_store, AsyncLocalStoragePayload, ContextGuardAction,
+        AsyncLocalStoragePayload, ContextGuardAction, capture_context, context_guard_depth,
+        enter_context, get_store, js_async_context_als_exit_enter, js_async_context_als_run_enter,
+        push_context_guard, restore_context, set_store,
     };
     use crate::exception::wasm::{js_wasm_eh_checkpoint_save, js_wasm_eh_pad_enter};
     let _lock = crate::gc::global_side_table_test_lock();
@@ -538,7 +586,8 @@ fn wasm_checkpoint_restores_nonempty_async_contexts() {
 #[cfg(not(windows))]
 fn catch_stack_record_reads_each_stack_depth() {
     type Field = fn(&super::CatchStackDepths) -> usize;
-    let stacks: [(&str, fn() -> usize, fn(u32, usize), Field); 12] = [
+    type Stack = (&'static str, fn() -> usize, fn(u32, usize), Field);
+    let stacks: [Stack; 13] = [
         (
             "async_context",
             async_context::depth,
@@ -577,16 +626,16 @@ fn catch_stack_record_reads_each_stack_depth() {
             |d| d.derived_super_binding,
         ),
         (
+            "active_class_evaluation",
+            active_class_evaluation::depth,
+            active_class_evaluation::push,
+            |d| d.active_class_evaluation,
+        ),
+        (
             "private_member_access_hints",
             private_member_access_hints::depth,
             private_member_access_hints::push,
             |d| d.private_member_access_hints,
-        ),
-        (
-            "namespace_override",
-            namespace_override::depth,
-            namespace_override::push,
-            |d| d.namespace_override,
         ),
         (
             "to_primitive",
@@ -597,6 +646,12 @@ fn catch_stack_record_reads_each_stack_depth() {
         ("stringify", stringify::depth, stringify::push, |d| {
             d.stringify
         }),
+        (
+            "join_receivers",
+            join_receivers::depth,
+            join_receivers::push,
+            |d| d.join_receivers,
+        ),
     ];
     let _lock = crate::gc::global_side_table_test_lock();
     let base = super::catch_stack_depths();

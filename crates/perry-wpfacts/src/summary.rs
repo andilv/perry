@@ -12,7 +12,6 @@
 //! The batch planner chooses slices, capture ownership and refusals over
 //! the whole model. The body encoder receives those choices through an
 //! adapter; moving encoding does not make the planner body-local.
-use crate::delta::Tokens;
 use crate::model::*;
 use crate::pts::{FxHashMap, FxHashSet};
 use std::rc::Rc;
@@ -59,6 +58,8 @@ pub enum Maker {
     /// no-context run) of function value `Tok` (`Inst::tok`): its rest array
     /// or `arguments` object is born per (template, function value), a real
     /// join token, never shared with another function value's run.
+    /// Rule R-ARGS-FN: and the run of function value `Tok` in any other
+    /// birth context; the entry's site is then that context (`run_ctx`).
     Run(Tok),
 }
 /// No value chain: the lexical context is the layout's alone (`Inst::vc`).
@@ -88,6 +89,12 @@ pub const MK_SUPER_DERIVED: u8 = 15;
 /// `NewPromiseCapability(C)` when a Promise static runs with a non-`%Promise%`
 /// constructor as `this` (`builtins::namespace_calls::statics`).
 pub const MK_PROMISE_CAP: u8 = 16;
+/// The adder call of a collection constructor run with another new target
+/// (`builtins::new_target_collection_adder`).
+pub const MK_NEW_TARGET_ADDER: u8 = 17;
+/// The construct of a view's species that is no intrinsic typed-array
+/// constructor (`Cons::NewViewSpecies`); aux: the view's token.
+pub const MK_VIEW_SPECIES: u8 = 18;
 /// A closure context key for a closure whose captured cells are its
 /// creator's context's (`CAP_OUTER`): the creator's context id with this
 /// bit. Lexical contexts never set it (kinds stop at 7 << 28).
@@ -98,6 +105,9 @@ const CTX_KEY: u32 = 1 << 31;
 pub const CAP_OWN: u8 = 0;
 pub const CAP_OUTER: u8 = 1;
 pub const CAP_NONE: u8 = 2;
+/// Not a closure the summary creates: the function object that runs it
+/// (`Model::active_fn`).
+pub const CAP_ACTIVE: u8 = 3;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Deferred {
@@ -128,12 +138,15 @@ pub enum Deferred {
 }
 
 /// The receiver a native method runs on: a token's own builtin behaviour,
-/// a prototype's methods with `this` = the origin token, or a primitive's.
+/// a prototype's methods with `this` = the origin token, a primitive's, or
+/// those of the primitive kinds ToString / unboxing makes of a receiver that
+/// is no such primitive (`builtins::converted_method`).
 #[derive(Clone, Copy, Debug)]
 pub enum NativeRecv {
     Own(Tok),
     Proto(Tok, Tok),
     Prim(u16),
+    Converted(u16),
 }
 
 /// Slot, tokens, primitive mask, own-test refutation, and the string
@@ -150,6 +163,8 @@ pub struct Summary {
     pub params: Vec<NodeId>,
     /// The result term (slot, absolute node or `NO_NODE`).
     pub ret: NodeId,
+    /// Rule R-RET-OWN: the two terms of each `FuncInfo::ret_own`, in a row.
+    pub own: Vec<NodeId>,
     /// The `this` term (slot, absolute node or `NO_NODE`: an arrow, or a
     /// `this` a closure captured, keeps the shared node).
     pub this: NodeId,
@@ -257,6 +272,8 @@ pub struct Inst {
     pub lay: u32,
     pub params: Vec<NodeId>,
     pub ret: NodeId,
+    /// The run's nodes of `Summary::own`.
+    pub own: Vec<NodeId>,
     pub this: NodeId,
     /// The run's rest array local (`NO_NODE`: no rest parameter).
     pub rest: NodeId,
@@ -270,28 +287,61 @@ pub struct Inst {
     /// string value is its own lexical context (ECMA-262 10.2.1.1), so
     /// what it makes is per (`lay`, `vc`).
     pub vc: u32,
-    /// The function value its called parameter is bound to, or the string
-    /// constant (atom) its switch parameter is (`Summary::switch`); `NO_VAL`:
-    /// whatever the calls pass.
-    pub val: Tok,
+    /// The value that keys the run (`RunVal`); `RunVal::Any`: whatever the
+    /// calls pass.
+    pub val: RunVal,
+    /// Rule SHARED-SITE-FN: the function value the kind-9 runs below this
+    /// run are keyed by (`Model::shared_ctx`): a run keyed by its function
+    /// value alone (kind 1, `LAY_NONE`) hands its own token, a kind-9 run
+    /// the value its key holds, unchanged; every other run none.
+    pub hands: Option<Tok>,
 }
 
-/// No value keys the run (`Inst::val`, the fourth key component).
-pub const NO_VAL: u32 = u32::MAX;
+/// The value that keys a run beside its (kind, layout, function)
+/// (`Inst::val`, the fourth key component): the one value the run's keyed
+/// parameter holds for the whole call (ECMA-262 10.2.11 binds a parameter
+/// to its argument; a parameter never written is that value throughout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RunVal {
+    /// No value keys the run: its parameters hold whatever the calls pass
+    /// (the run every other call shares).
+    Any,
+    /// The function value the called parameter is bound to
+    /// (`Summary::called`).
+    Func(Tok),
+    /// The String constant (atom) the switch or key parameter is
+    /// (`Summary::switch`), or a Number run's solver spelling
+    /// (`Model::num_run_val`).
+    Atom(u32),
+    /// Rule M1: the run of every primitive value of the switched argument
+    /// that is no String (its `prim` kinds): strictly equal to no
+    /// string-literal case (ECMA-262 7.2.16: another type), it enters the
+    /// default clause and runs on from there (14.12.4), else no clause.
+    /// Rule R-KEY-RUN: the calls that pass such a value as the key.
+    Prim(u16),
+    /// Rule R-KEY-RUN: the calls that pass a key object of this layout
+    /// (`Model::recv_lay`); `LAY_NONE`: an object that keys no run.
+    Layout(u32),
+}
+
+impl RunVal {
+    /// The number the recorder's `I` line prints for the value (`None`:
+    /// the shared run).
+    pub(crate) fn recorder_code(self) -> Option<u32> {
+        match self {
+            RunVal::Any => None,
+            RunVal::Func(t) => Some(t),
+            RunVal::Atom(x) => Some(x),
+            RunVal::Prim(kinds) => Some(0xFFFF_0000 | kinds as u32),
+            RunVal::Layout(lay) => Some(lay),
+        }
+    }
+}
 
 /// Rule PXGET: the key shape of a trap call for an access under any key.
 pub const TRAP_ANY: u32 = u32::MAX;
 
-/// Rule M1: the run of every primitive value of the switched argument
-/// that is no String (`VAL_PRIM | kinds`, the `prim` bits): strictly equal
-/// to no string-literal case (ECMA-262 7.2.16: another type), it enters
-/// the default clause and runs on from there (14.12.4), else no clause.
-pub const VAL_PRIM: u32 = 0xFFFF_0000;
-
-/// Is `v` the run key of the other primitives (`VAL_PRIM`)?
-pub fn is_prim_val(v: u32) -> bool {
-    v != NO_VAL && v & VAL_PRIM == VAL_PRIM
-}
+pub(crate) type SinksOf = (Rc<Summary>, Rc<Vec<SinkCall>>, Rc<Vec<u8>>);
 
 #[derive(Default)]
 pub struct SumState {
@@ -314,22 +364,24 @@ pub struct SumState {
     /// 7 a closure maker's run for one call site (rule C, `closure_maker`:
     /// the call's template, so one run per site of the program text).
     /// 8 a Proxy trap's run for one key shape (rule PXGET: `trap_ctx`).
-    /// 9 a call of a shared run, for the call's template (rule
-    /// SHARED-SITE-RUN, `shared_run_site`): no site run, so its own calls
-    /// are template runs again.
+    /// 9 a call of a shared run, for the call's template and the function
+    /// value the caller's run hands down (rules SHARED-SITE-RUN and
+    /// SHARED-SITE-FN, `shared_run_site`; the pair is interned,
+    /// `shared_ctx`): no site run, so its own calls are template runs again.
     /// The fourth component is the function value a run's called
-    /// parameter is bound to (`Summary::called`), else `NO_VAL`.
+    /// parameter is bound to (`Summary::called`), else `RunVal::Any`.
     /// Nothing in a key is another instance: the count is (sites +
     /// object tokens + layouts) x functions, and the object tokens are the
     /// program's birth sites under their maker contexts (`made_of`).
-    pub inst_key: FxHashMap<(u8, u32, Tok, u32), u32>,
+    /// A text in the fourth component is one older than the solve, or a
+    /// known prefix and suffix of such texts, or keys a body that calls
+    /// nothing, creates nothing and makes no text (R-KEY-PROGTEXT,
+    /// `Model::run_text`): a text a run made never keys a run that makes the
+    /// next one.
+    pub inst_key: FxHashMap<(u8, u32, Tok, RunVal), u32>,
     /// Calls that exist when summaries are built: the program's calls.
     pub n_prog: usize,
-    /// Templates already allocated when summaries begin. A constructor's
-    /// receiver from one of these templates at a text birth is a finite key.
-    pub n_prog_tmpls: usize,
-    /// Atoms that exist when summaries are built: the program's strings
-    /// and keys (`Model::text_key`: a value the program text names).
+    /// Number of atoms at summary construction, before solving generates strings.
     pub n_prog_atoms: usize,
     /// A call an instance made: the summary call (template) it renames.
     pub tmpl_of: FxHashMap<CallId, CallId>,
@@ -357,6 +409,11 @@ pub struct SumState {
     /// key shape), interned (`Model::trap_ctx`).
     pub trap_ctx: Vec<(u32, u32)>,
     pub trap_ctx_of: FxHashMap<(u32, u32), u32>,
+    /// Kind-9 run contexts: id -> (the call's template site, the function
+    /// value the caller's run hands down: `Inst::hands`), interned
+    /// (`Model::shared_ctx`).
+    pub shared_ctx: Vec<(CallId, Option<Tok>)>,
+    pub shared_ctx_of: FxHashMap<(CallId, Option<Tok>), u32>,
     /// A call an instance made -> the instance's lexical context
     /// (`Inst::lay`): what the call births is per (site, context).
     pub call_lay: FxHashMap<CallId, (u32, u32)>,
@@ -364,8 +421,8 @@ pub struct SumState {
     /// interned (`vctx_of`). A closure's runs extend the chain of the run
     /// that made it; a callee's run starts its own. The length is bounded
     /// by the source's closure nesting depth.
-    pub vctx: Vec<(u32, FnIdx, u32)>,
-    pub vctx_of: FxHashMap<(u32, FnIdx, u32), u32>,
+    pub vctx: Vec<(u32, FnIdx, RunVal)>,
+    pub vctx_of: FxHashMap<(u32, FnIdx, RunVal), u32>,
     /// Closure context id -> the value chain it was made under.
     pub ctx_vc: Vec<u32>,
     /// Plain calls (`Cons::Call` on the callee value) at program sites
@@ -374,6 +431,16 @@ pub struct SumState {
     /// Templates that are plain calls (`Cons::Call` on the callee value):
     /// a copy of one in a run is that run's kind-0 site (NESTED-SITE-RUN).
     pub site_tmpls: FxHashSet<CallId>,
+    /// Rule R-KEY-RUN: (function, parameter) pairs that look up or store in a
+    /// Map under the parameter (`key_runs::key_params`).
+    pub key_params: FxHashSet<(FnIdx, u32)>,
+    /// Rule R-KEY-RUN: the splits of key arguments (`Cons::KeySplit`), and
+    /// (argument node, function) -> its split.
+    pub key_splits: Vec<KeySplit>,
+    pub key_split_of: FxHashMap<(NodeId, FnIdx), u32>,
+    /// Rule R-KEY-RUN: layout -> the functions under whose key object runs
+    /// its object was born (`Model::born_under`).
+    pub lay_makers: FxHashMap<u32, Vec<FnIdx>>,
     /// A call an instance made -> that instance.
     pub call_inst: FxHashMap<CallId, u32>,
     /// Instances that are some caller's own context (a site, an object, a
@@ -383,6 +450,9 @@ pub struct SumState {
     /// site. A closure run stands at its maker's site (`Inst::lay`), so the
     /// chain NESTED-SITE-RUN walks holds these functions too.
     pub site_fns: FxHashSet<(u32, FnIdx)>,
+    /// The nested-site runs of each function, and of all (NESTED-SITE-RUN).
+    pub nested_runs: FxHashMap<FnIdx, u32>,
+    pub nested_total: usize,
     /// Calls that belong to a summary: the shared body never runs them.
     pub templates: FxHashSet<CallId>,
     pub stats: String,
@@ -416,7 +486,8 @@ pub struct SumState {
     /// receiver a method made stands for the object its chain of method
     /// calls started from (`maker_key`), so results of results never form
     /// a chain. A site already on the maker chain folds onto the object
-    /// born there.
+    /// born there, and a maker below an object of its own template stands
+    /// for that object (`recursive_maker`).
     /// A per-site run's births are per (birth site, site) the same way
     /// (`Maker::Site`): each run of a closure maker has its own `new Map()`.
     /// The value chain (`Inst::vc`) is the third component: a run keyed
@@ -424,6 +495,8 @@ pub struct SumState {
     pub made_of: FxHashMap<(CallId, Maker, u32), CallId>,
     /// Maker context `BORN - 1 - i` -> (its birth site, its maker).
     pub made: Vec<(CallId, Maker)>,
+    /// The value chain of each maker context (`Inst::vc`).
+    pub made_vc: Vec<u32>,
     /// Rule SINKBIRTH: the instance copies of calls whose result reaches
     /// only nodes every run shares (`sink_calls`), with the operands every
     /// run shares (bit 0 the receiver, bit 1 + i argument i): the object
@@ -432,7 +505,7 @@ pub struct SumState {
     pub sink_calls: FxHashMap<CallId, u32>,
     /// `sink_calls` and `free_births` of each summary, with the summary
     /// they were read from.
-    pub(crate) sink_of: FxHashMap<FnIdx, (Rc<Summary>, Rc<Vec<SinkCall>>, Rc<Vec<u8>>)>,
+    pub(crate) sink_of: FxHashMap<FnIdx, SinksOf>,
 }
 
 /// One `sink_calls` entry: the call's index in `Summary::calls`, whether
@@ -472,7 +545,7 @@ pub(crate) const RUN_FREE_OUTER: u8 = 2;
 /// run-free (8.6.3, 10.4.4.6/10.4.4.7; `call_filled`).
 pub(crate) fn free_births(s: &Summary) -> Vec<u8> {
     let n = s.nslots as usize;
-    let ix = |x: NodeId| (x != NO_NODE && x & SLOT != 0).then(|| (x & !SLOT) as usize);
+    let ix = |x: NodeId| (x != NO_NODE && x & SLOT != 0).then_some((x & !SLOT) as usize);
     let mut outer = vec![false; n];
     for &o in &s.outer {
         outer[o as usize] = true;
@@ -524,7 +597,7 @@ pub(crate) fn free_births(s: &Summary) -> Vec<u8> {
 
 pub(crate) fn sink_calls(s: &Summary) -> Vec<SinkCall> {
     let n = s.nslots as usize;
-    let ix = |x: NodeId| (x != NO_NODE && x & SLOT != 0).then(|| (x & !SLOT) as usize);
+    let ix = |x: NodeId| (x != NO_NODE && x & SLOT != 0).then_some((x & !SLOT) as usize);
     let mut outer = vec![false; n];
     for &o in &s.outer {
         outer[o as usize] = true;
@@ -537,7 +610,12 @@ pub(crate) fn sink_calls(s: &Summary) -> Vec<SinkCall> {
                 used[i] = true;
             }
         };
-        for &p in s.params.iter().chain([&s.ret, &s.this, &s.rest]) {
+        for &p in s
+            .params
+            .iter()
+            .chain(&s.own)
+            .chain([&s.ret, &s.this, &s.rest])
+        {
             mark(p);
         }
         for (h, c) in &s.cons {
@@ -625,6 +703,8 @@ mod bind;
 mod calls;
 mod fill;
 mod for_in;
+mod key_runs;
+pub use key_runs::{KeySabotage, KeySplit};
 mod layout;
 mod this_arg;
 mod vals;
@@ -641,7 +721,6 @@ impl Model {
             let dst = match *c {
                 Cons::TopIfAny { dst, .. }
                 | Cons::TopIfTop { dst, .. }
-                | Cons::Guard { dst, .. }
                 | Cons::Defined { dst }
                 | Cons::NotNullish { dst }
                 | Cons::FieldTruthy { dst, .. }
@@ -652,17 +731,19 @@ impl Model {
                 | Cons::CallableValues { dst }
                 | Cons::StackOverride { dst }
                 | Cons::NotObjectProto { dst }
+                | Cons::PlainProto { dst, .. }
                 | Cons::NotInstance { dst, .. }
                 | Cons::MemberOf { dst, .. }
                 | Cons::NotRegExp { dst }
                 | Cons::NotNull { dst }
- | Cons::RecordEntry { dst }
+ | Cons::RecordEntry { dst, .. }
  | Cons::ArrayRecordEntry { dst }
  | Cons::SpreadOther { dst }
  | Cons::SpreadPosSrc { dst }
  | Cons::EventsPart { dst, .. }
  | Cons::SpreadForeign { dst, .. }
                 | Cons::TypeIs { dst, .. }
+                | Cons::StrEqual { dst, .. }
                 | Cons::Objects { dst }
                 | Cons::TypeofObject { dst, .. }
                 | Cons::PrimEqual { dst, .. }
@@ -697,7 +778,8 @@ impl Model {
             | Cons::CallThis { call, .. }
             | Cons::NativeThis { call, .. }
             | Cons::New { call }
-            | Cons::NewProgram { call }
+            | Cons::NewViewSpecies { call, .. }
+            | Cons::NewProgram { call, .. }
             | Cons::ReflectNew { call, .. }
             | Cons::ReflectNewTarget { call, .. }
             | Cons::NewNamed { call, .. }
@@ -741,13 +823,9 @@ impl Model {
         self.sum.templates.contains(&call)
     }
 
-    /// A compiled function without a summary has one body for every call:
-    /// that body is its run (`FN_RUN | f`), so its parameters' markers are
-    /// tokens there and its result returns them to each call relative to
-    /// it (DECISIONS 44 (b)), not as a crossing marker (MRK). Each
-    /// parameter gets a binding the calls write and nothing in the body
-    /// does; the body's variable takes the binding and the writes (as
-    /// `bind_written_params` does for a summary).
+    /// A function without a summary has one run (FN_RUN | f). Calls write a
+    /// separate binding so assignments in the body cannot flow back into the
+    /// argument.
     fn run_unsummarized(&mut self) {
         let one = |m: &Self, f: FnIdx| {
             f != NO_FN && !m.summarized(f) && m.funcs[f as usize].func_id != u32::MAX
@@ -764,9 +842,11 @@ impl Model {
             }
             let run = FN_RUN | f;
             let ret = self.funcs[f as usize].ret;
-            if ret != NO_NODE {
-                self.nodes[ret as usize].frame = run;
-                self.nodes[ret as usize].set_result(true);
+            for ret in [ret, self.funcs[f as usize].rest_ret()] {
+                if ret != NO_NODE {
+                    self.nodes[ret as usize].frame = run;
+                    self.nodes[ret as usize].set_result(true);
+                }
             }
             for i in 0..self.funcs[f as usize].params.len() {
                 let p = self.funcs[f as usize].params[i];
@@ -776,16 +856,11 @@ impl Model {
                 let b = self.node_l("param-bind");
                 self.set_owner(b, f);
                 self.nodes[b as usize].frame = run;
-                self.nodes[b as usize].set_rel(true);
                 self.nodes[p as usize].frame = run;
                 // The binding stands at the parameter's declaration (the
                 // position generation recorded for the parameter's node).
                 let saved = self.stop_top.as_mut().map(|s| {
-                    let at = s
-                        .node_pos
-                        .get(p as usize)
-                        .copied()
-                        .unwrap_or(crate::topstop::NOPOS);
+                    let at = s.origins.node_pos(p);
                     std::mem::replace(&mut s.gen_pos, at)
                 });
                 self.edge(b, p);
@@ -815,20 +890,6 @@ impl Model {
         let why = |m: &Self| format!("param of escaped function: {}", m.reasons[reason as usize]);
         let terms = self.sum.insts[inst as usize].params.clone();
         let fparams = self.funcs[f as usize].params.clone();
-        let contract = self.contract_fns.contains(&f);
-        // DECISIONS 119: published through its contract only, a parameter
-        // is its marker, which stands for the whole argument (an object,
-        // a function or a primitive): no ⊤ and no primitive kinds beside it.
-        // The reader replays what the body does to it; emitters read it as
-        // ⊤ (`Model::bare_marker`).
-        let contract_only = contract && self.pub_reason == Some(reason);
-        // A closed function's callers are known: what they pass, through
-        // its publication only (decision 19).
-        let closed = if self.closed_pub_reason == Some(reason) {
-            self.closed_params.get(&f).cloned()
-        } else {
-            None
-        };
         for (i, &p) in fparams.iter().enumerate() {
             // A hidden capture parameter holds its class environment slot
             // whoever constructs (DECISIONS 117).
@@ -840,39 +901,22 @@ impl Model {
                 }
                 continue;
             }
-            let mk = contract.then(|| self.param_marker_tok(f, i as u32));
             for d in [terms[i], p] {
                 if d != NO_NODE {
-                    match closed.as_ref().and_then(|c| c.get(i).copied()) {
-                        Some(a) => self.edge(a, d),
-                        None => {
-                            if !contract_only {
-                                let bound = crate::family_reach::param_bound(self, reason);
-                                let sv = self.seed_fn_enter(f);
-                                self.add_top_bounded(d, bound, why);
-                                self.seed_fn_leave(sv);
-                                self.add_prim(d, prim::ALL);
-                            }
-                        }
-                    }
-                    if let Some(mk) = mk {
-                        self.add_tok(d, mk);
-                    }
-                    // DECISIONS 148: what the running units pass, beside it.
-                    if contract_only {
-                        if let Some(&a) = self.method_params.get(&f).and_then(|v| v.get(i)) {
-                            if a != NO_NODE {
-                                self.edge(a, d);
-                            }
-                        }
-                    }
+                    let bound = crate::family_reach::param_bound(self, reason);
+                    let sv = self.seed_fn_enter(f);
+                    self.add_top_bounded(d, bound, why);
+                    self.seed_fn_leave(sv);
+                    self.add_prim(d, prim::ALL);
                 }
             }
         }
         // Unknown arguments are the elements of the run's fresh rest array,
         // never the array itself (as for an unsummarized function).
         let rest = self.sum.insts[inst as usize].rest;
-        if rest != NO_NODE && !contract_only {
+        if rest != NO_NODE {
+            // Rule R-REST-LEN: unknown callers pass any number.
+            self.rest_len_bind(rest, 0, i64::from(u32::MAX));
             let fa = self.field_any_node_of_node(rest);
             let bound = crate::family_reach::param_bound(self, reason);
             self.add_top_bounded(fa, bound, why);
@@ -880,16 +924,7 @@ impl Model {
         }
         let r = self.sum.insts[inst as usize].ret;
         if r != NO_NODE {
-            if contract {
-                // Design §11.2: the result is checked after the solve.
-                self.contract_rets.push((f, r));
-            }
-            // Beyond its publication (an export or a published literal's
-            // field, DECISIONS 210, or known closed callers, DECISIONS 19),
-            // unknown code calls it and retains its result.
-            if self.unknown_caller(f, reason) {
-                self.sink_node(r, reason);
-            }
+            self.sink_node(r, reason);
         }
     }
 
@@ -923,13 +958,15 @@ impl Model {
     pub fn summarize_and_replay(&mut self) {
         let t0 = std::time::Instant::now();
         self.sum.n_prog = self.calls.len();
-        self.sum.n_prog_tmpls = self.tmpls.len();
         self.sum.n_prog_atoms = self.atoms.len();
         // Rule FN-SIBLING-SITE: a callee holder that is an observation node
         // only through R-FN-BIRTH's capture-free function objects (a
         // sibling's call of `verifyColorSpace` in three.js WebGLTextures)
         // is a plain callee holder still: the runs of those functions read
         // nothing of their maker's run, so its calls keep one run per site.
+        // Rule R-GATE-CALLEE: so is a DEADARM gate copy of a plain holder
+        // (a module binding called inside an arm whose test is per run).
+        // Decided here once, from the slices, before any binding.
         let plain_obs = build_summaries(self);
         for n in 0..self.nodes.len() {
             if self.nodes[n].obs && !plain_obs.contains(&(n as NodeId)) {
@@ -953,6 +990,9 @@ impl Model {
         let deferred_pos = std::mem::take(&mut self.sum.deferred_pos);
         let nd = deferred.len();
         for (di, d) in deferred.into_iter().enumerate() {
+            if self.stopped() {
+                break;
+            }
             // The step stands where generation deferred it.
             let p = deferred_pos.get(di).copied();
             let saved = match (self.stop_top.as_mut(), p) {

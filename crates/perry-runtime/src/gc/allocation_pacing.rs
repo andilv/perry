@@ -56,6 +56,26 @@ struct Lead {
     allocated: usize,
 }
 
+impl Debt {
+    /// The large-birth debt at which a burst arm may ask for a full.
+    fn burst_band(&self) -> usize {
+        LARGE_BAND_FLOOR
+            .max(self.live_after_full)
+            .saturating_mul(1 << self.burst_backoff)
+    }
+
+    /// The debt of the burst that total allocation owes. Nursery churn alone is paid
+    /// cheaply by minors, so it takes large births too.
+    fn burst_allocated_owed(&self) -> bool {
+        self.allocated >= self.burst_band() && self.large >= 4 * MIB
+    }
+
+    /// Has a burst arm its debt?
+    fn burst_owed(&self) -> bool {
+        self.burst_allocated_owed() || self.burst >= self.burst_band()
+    }
+}
+
 #[derive(Default)]
 struct Account(Cell<Debt>);
 
@@ -110,6 +130,21 @@ pub(in crate::gc) fn owing_arm(burst_boundary: bool) -> Option<(&'static str, us
     due_arm(pressure, burst_boundary, Lead::default())
 }
 
+/// R-OLD-ROOM: how far the old reading may rise from `old_pressure` before the pacing arm
+/// can be due. It wants mature growth, of which malloc bytes are a part that moves without
+/// the old reading: by less than one batch until their births publish it and retire the
+/// watermark ([`note_allocation`]). Where the growth is there already the arm waits for
+/// debt, which a birth publishes only when it asks: no room.
+pub(super) fn old_room(old_pressure: usize) -> usize {
+    let debt = ACCOUNT.with(|account| account.0.get());
+    let band = LARGE_BAND_FLOOR.max(debt.live_after_full);
+    let threshold = debt
+        .live_after_full
+        .saturating_add(band.saturating_mul(1 << debt.backoff));
+    let mature = old_pressure.saturating_add(super::malloc::malloc_resident_bytes());
+    threshold.saturating_sub(mature.saturating_add(PUBLISH_BYTES))
+}
+
 /// Which arm of the byte-pacing policy asks for a full, if any.
 ///
 /// `pacing` pays total allocation once the mature heap has also grown. The two
@@ -136,18 +171,30 @@ fn due_arm(
     burst_boundary: bool,
     lead: Lead,
 ) -> Option<(&'static str, usize)> {
-    sample_arena();
+    // The arms read `published`, and at a boundary whether a burst is owed.
+    if sample_would_publish() || (burst_boundary && sample_would_owe_a_burst()) {
+        sample_arena();
+    } else if crate::pheap::verifying() {
+        let debt = || ACCOUNT.with(|account| account.0.get());
+        let before = debt().published;
+        sample_arena();
+        assert!(
+            debt().published == before,
+            "pheap verify: (h) a sample that was left out would have published debt"
+        );
+        assert!(
+            !burst_boundary || !debt().burst_owed(),
+            "pheap verify: (h) a sample that was left out would have owed a burst"
+        );
+    }
     ACCOUNT.with(|account| {
         let mut debt = account.0.get();
         debt.allocated = debt.allocated.saturating_add(lead.allocated);
         debt.published = debt.published.saturating_add(lead.allocated);
-        let large_band = LARGE_BAND_FLOOR.max(debt.live_after_full);
+        let burst_band = debt.burst_band();
         let scale = 1usize << debt.backoff;
-        let burst_scale = 1usize << debt.burst_backoff;
         let pacing_owed = debt.published >= (128 * MIB).saturating_mul(scale);
-        let burst_owed = burst_boundary
-            && (debt.allocated >= large_band.saturating_mul(burst_scale)
-                || debt.burst >= large_band.saturating_mul(burst_scale));
+        let burst_owed = burst_boundary && debt.burst_owed();
         if !pacing_owed && !burst_owed {
             return None;
         }
@@ -159,20 +206,12 @@ fn due_arm(
         }
         let headroom =
             |threshold: usize| threshold.saturating_sub(mature.saturating_sub(lead.mature));
-        // OWNER 2026-10-29 (lane GCT): the next full is due when the mature
-        // heap has grown by the live bytes measured at the last full times the
-        // growth factor, and while the young generation is measured retaining
-        // (live data, not garbage) that factor is
-        // `MAJOR_PACING_LIVE_GROWTH_RETAINING_MULTIPLIER`. Only that
-        // live-derived mature-growth term takes the multiplier; the published
-        // (total allocation, nursery garbage included) term stays at twice the
-        // live bytes. The multiplier is read only once the floor is crossed (the band is never
-        // below it), so a program that has not allocated that much pays nothing for it.
+        // The next full is due when the mature heap has grown by the live
+        // bytes measured at the last full; the published term (total
+        // allocation, young garbage included) stays at twice the live bytes.
         if pacing_owed {
-            let growth = super::policy::major_pacing_live_growth_multiplier();
             let band = (128 * MIB).max(debt.live_after_full.saturating_mul(2));
-            let pacing_large_band =
-                LARGE_BAND_FLOOR.max(debt.live_after_full.saturating_mul(growth));
+            let pacing_large_band = LARGE_BAND_FLOOR.max(debt.live_after_full);
             let threshold = debt
                 .live_after_full
                 .saturating_add(pacing_large_band.saturating_mul(scale));
@@ -190,20 +229,20 @@ fn due_arm(
         let burst_threshold = debt
             .live_after_full
             .saturating_sub(debt.burst_unpaid_at_full)
-            .saturating_add(large_band.saturating_mul(burst_scale));
+            .saturating_add(burst_band);
         if mature < burst_threshold {
             return None;
         }
-        if debt.allocated >= large_band.saturating_mul(burst_scale)
-            // Nursery churn alone is paid cheaply by minors. Shared
-            // pressure selects heaps that also grew substantial backing.
-            && debt.large >= 4 * MIB
-            && PROCESS_DEBT.load(Ordering::Relaxed).saturating_add(lead.allocated)
-                >= PROCESS_BYTES * burst_scale
+        // Shared pressure selects heaps that also grew substantial backing.
+        if debt.burst_allocated_owed()
+            && PROCESS_DEBT
+                .load(Ordering::Relaxed)
+                .saturating_add(lead.allocated)
+                >= (PROCESS_BYTES << debt.burst_backoff)
         {
             return Some(("burst-allocated", headroom(burst_threshold)));
         }
-        if debt.burst >= large_band.saturating_mul(burst_scale) {
+        if debt.burst >= burst_band {
             return Some(("burst-large", headroom(burst_threshold)));
         }
         None
@@ -284,6 +323,16 @@ pub(super) fn finish_full(
     });
 }
 
+/// The sweep after a marking cycle released external bytes the full counted live.
+pub(super) fn note_swept_external(bytes: usize) {
+    ACCOUNT.with(|account| {
+        let mut debt = account.0.get();
+        debt.live_after_full = debt.live_after_full.saturating_sub(bytes);
+        debt.park_mature = debt.park_mature.saturating_sub(bytes);
+        account.0.set(debt);
+    });
+}
+
 /// R-ARM-OWNS (TRIGFULL1 v2): the one reading `R` an open old full is paced
 /// and limited by: old reclaimable, live external and malloc-resident bytes.
 pub(in crate::gc) fn mature_resident_bytes() -> usize {
@@ -330,6 +379,7 @@ pub(crate) fn burst_boundary() -> bool {
     // that explicitly invokes a precise poll. Arm the same existing handoff
     // as alloc-point deferral, including the nursery arm's slack base.
     if super::policy::gc_moving_loop_polls_enabled()
+        && !crate::pheap::scan::any_point()
         && !super::policy::GC_SAFEPOINT_PENDING.with(Cell::get)
     {
         super::policy::GC_SAFEPOINT_DEFER_ARENA_BASE
@@ -448,6 +498,17 @@ pub(super) fn test_debt() -> (usize, usize) {
     ACCOUNT.with(|account| (account.0.get().allocated, account.0.get().large))
 }
 
+/// Bytes charged or born on this thread that `published` does not have, read
+/// without a sample.
+#[cfg(test)]
+pub(super) fn test_unpublished() -> usize {
+    let born = crate::arena::allocation_totals().0;
+    ACCOUNT.with(|account| {
+        let debt = account.0.get();
+        debt.allocated - debt.published + (born - debt.seen_arena)
+    })
+}
+
 /// `(allocated, large, burst, live_after_full, process debt)`, for fixture messages.
 #[cfg(test)]
 pub(super) fn test_debt_view() -> (usize, usize, usize, usize, usize) {
@@ -478,6 +539,44 @@ pub(super) fn checkpoint() {
     sample_arena();
 }
 
+/// Could [`sample_arena`] now publish debt? Answered from the page heap's
+/// running count of the bytes it handed out, which is never below the bytes
+/// born: while even that count stays under one batch, neither `published` nor
+/// the process total moves, and the births wait in the count for the next sample.
+///
+/// The bound: after every question that reaches [`due_arm`], and at the entry of a
+/// boundary, `published` is less than one batch
+/// (`PUBLISH_BYTES`) below all bytes this thread ever charged or gave birth to.
+/// It does not add up. External bytes that publish between two questions leave
+/// the unsampled births out, but they stay in the difference tested here, so
+/// the question that finds a batch of them charges them all.
+#[inline]
+fn sample_would_publish() -> bool {
+    let debt = ACCOUNT.with(|account| account.0.get());
+    let owed = debt.allocated.saturating_sub(debt.published);
+    owed.saturating_add(unsampled_at_most(&debt)) >= PUBLISH_BYTES
+}
+
+/// The same bound for the burst arms: could [`sample_arena`] now bring one of them
+/// to its debt? The large births are known exactly.
+#[inline]
+fn sample_would_owe_a_burst() -> bool {
+    let mut debt = ACCOUNT.with(|account| account.0.get());
+    let large = crate::pheap::born_large_bytes().saturating_sub(debt.seen_large);
+    debt.allocated = debt.allocated.saturating_add(unsampled_at_most(&debt));
+    debt.large = debt.large.saturating_add(large);
+    debt.burst = debt.burst.saturating_add(large);
+    debt.burst_owed()
+}
+
+/// The births no sample has charged yet, the open runs whole.
+fn unsampled_at_most(debt: &Debt) -> usize {
+    if crate::pheap::sabotage_unsampled() {
+        return 0;
+    }
+    crate::pheap::handed_out_bytes().saturating_sub(debt.seen_arena)
+}
+
 fn sample_arena() {
     // Runtime helpers and generated code share the Eden offset. Every debt
     // sample must first materialize that offset, including policy questions
@@ -506,7 +605,11 @@ pub(crate) struct BurstBoundaryGuard(bool);
 
 impl BurstBoundaryGuard {
     pub(crate) fn enter() -> Self {
-        checkpoint();
+        // The poll at the boundary may be answered by the trigger watermark, which
+        // only published debt retires.
+        if sample_would_publish() {
+            checkpoint();
+        }
         Self(BURST_BOUNDARY.with(|boundary| boundary.replace(true)))
     }
     /// Whether this thread is inside the outermost pump checkpoint.
@@ -518,6 +621,33 @@ impl BurstBoundaryGuard {
 impl Drop for BurstBoundaryGuard {
     fn drop(&mut self) {
         BURST_BOUNDARY.with(|boundary| boundary.set(self.0));
+    }
+}
+
+/// The legacy JSON output route is justified by a copying nursery's cost.
+/// Large non-moving owners count against the young budget, but cannot stand
+/// in for the moving tree this staged workaround was written for.
+pub(crate) fn moving_young_generation_holds_a_nursery() -> bool {
+    super::policy::young_generation_holds_a_nursery()
+        && crate::arena::moving_from_space_in_use_bytes() >= super::gc_scavenge_nursery_cap_bytes()
+}
+
+/// Installed reporting arm; the collector calls the coarse optional slot.
+pub(super) fn report_burst_boundary(arm: &'static str) {
+    if super::telemetry::gc_log_enabled() {
+        let debt = ACCOUNT.with(|account| account.0.get());
+        eprintln!(
+            "[gc-log] owed arm={arm} pressure={} allocated={} large={} burst={} live_after_full={} unpaid={} backoff={} burst_backoff={}",
+            super::policy::old_gen_reclaimable_pressure_bytes()
+                .saturating_add(super::policy::external_side_live_bytes()),
+            debt.allocated,
+            debt.large,
+            debt.burst,
+            debt.live_after_full,
+            debt.burst_unpaid_at_full,
+            debt.backoff,
+            debt.burst_backoff
+        );
     }
 }
 
@@ -566,68 +696,5 @@ mod tests {
         let _step = CollectorStepGuard::enter();
         drop(_step);
         forbid_throw_in_collection();
-    }
-
-    #[test]
-    fn shared_runtime_bumps_do_not_charge_collector_bytes_to_mutator() {
-        std::thread::spawn(|| {
-            let _triggers =
-                super::super::GcTriggerThresholdTestGuard::suppress_automatic_triggers();
-            crate::arena::js_inline_arena_state();
-            let before = test_debt();
-            for _ in 0..16 {
-                crate::arena::arena_alloc_gc(32, 8, super::super::GC_TYPE_STRING);
-            }
-            let mutator = test_debt();
-            assert_eq!(mutator.0 - before.0, 16 * 40);
-            assert_eq!(mutator.1, before.1);
-            {
-                let _step = CollectorStepGuard::enter();
-                for _ in 0..64 {
-                    crate::arena::arena_alloc_gc(32, 8, super::super::GC_TYPE_STRING);
-                }
-            }
-            assert_eq!(
-                test_debt(),
-                mutator,
-                "collector bumps are not allocation pressure"
-            );
-            crate::arena::arena_alloc_gc(32, 8, super::super::GC_TYPE_STRING);
-            assert_eq!(test_debt().0, mutator.0 + 40);
-        })
-        .join()
-        .unwrap();
-    }
-}
-
-/// Numeric pressure arms the existing poll, without tracing a partially
-/// initialized producer result or consulting the old-large major band.
-pub(crate) fn arm_young_after_large_birth() {
-    if super::policy::young_scavenge_cap_due()
-        && !super::policy::GC_SAFEPOINT_PENDING.with(Cell::get)
-    {
-        super::policy::GC_SAFEPOINT_DEFER_ARENA_BASE
-            .with(|base| base.set(crate::arena::arena_total_bytes()));
-        super::policy::set_safepoint_pending(true);
-    }
-}
-
-/// The legacy JSON output route is justified by a copying nursery's cost.
-/// Large non-moving owners count against the young budget, but cannot stand
-/// in for the moving tree this staged workaround was written for.
-pub(crate) fn moving_young_generation_holds_a_nursery() -> bool {
-    super::policy::young_generation_holds_a_nursery()
-        && crate::arena::moving_from_space_in_use_bytes() >= super::gc_scavenge_nursery_cap_bytes()
-}
-
-/// Installed reporting arm; the collector calls the coarse optional slot.
-pub(super) fn report_burst_boundary(arm: &'static str) {
-    if super::telemetry::gc_log_enabled() {
-        let debt = ACCOUNT.with(|account| account.0.get());
-        eprintln!(
-            "[gc-log] owed arm={arm} pressure={} allocated={} large={} burst={} live_after_full={} unpaid={} backoff={} burst_backoff={}",
-            super::policy::old_gen_reclaimable_pressure_bytes().saturating_add(super::policy::external_side_live_bytes()), debt.allocated, debt.large, debt.burst, debt.live_after_full,
-            debt.burst_unpaid_at_full, debt.backoff, debt.burst_backoff
-        );
     }
 }

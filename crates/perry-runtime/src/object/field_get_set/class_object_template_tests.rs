@@ -41,7 +41,7 @@ unsafe fn slot(obj: *const ObjectHeader, name: &[u8]) -> u64 {
 fn later_evaluations_are_born_in_the_template_shapes() {
     let cid = 0x6E01;
     register(cid);
-    let info = crate::fn_info!(body, 0) as *const crate::closure::JsFunctionInfo as usize;
+    let info = crate::fn_info!(body, 0) as usize;
     unsafe {
         crate::object::js_register_class_name(cid, b"Tpl".as_ptr(), 3);
         crate::object::js_register_class_length(cid, 0);
@@ -78,12 +78,12 @@ fn later_evaluations_are_born_in_the_template_shapes() {
     let cell = cell(64);
     let scope = crate::gc::RuntimeHandleScope::new();
     let before = template_hits();
-    let classes: Vec<_> = (0..3)
+    let classes: crate::gc::RootedSlice<'_> = (0..3)
         .map(|_| {
             scope.root_raw_mut_ptr(js_class_evaluation_object(cid, 6, 0, cell) as *mut ObjectHeader)
         })
         .collect();
-    let protos: Vec<_> = classes
+    let protos: crate::gc::RootedSlice<'_> = classes
         .iter()
         .map(|c| {
             let p = c.with_mut_ptr::<ObjectHeader, _>(|c| unsafe {
@@ -243,7 +243,7 @@ fn every_class_object_names_its_template_cell() {
     }
     let cell = cell(64);
     let scope = crate::gc::RuntimeHandleScope::new();
-    let classes: Vec<_> = (0..2)
+    let classes: crate::gc::RootedSlice<'_> = (0..2)
         .map(|_| {
             scope.root_raw_mut_ptr(js_class_evaluation_object(cid, 6, 0, cell) as *mut ObjectHeader)
         })
@@ -427,7 +427,7 @@ fn s7b_evaluation_chain_miss_does_not_build_a_canonical_holder() {
             0,
             0,
             0,
-            crate::fn_info!(body, 0) as *const crate::closure::JsFunctionInfo as usize as i64,
+            crate::fn_info!(body, 0) as usize as i64,
         );
         // Use already validated null heritage: the evaluation records a real
         // prototype template without materializing a canonical parent holder.

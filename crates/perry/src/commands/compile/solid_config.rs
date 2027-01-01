@@ -1,8 +1,9 @@
 //! Solid universal renderer selection, shared by module collection and resolution.
 
+use perry_parser::reads::{self, AskPath};
 use std::path::Path;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) enum JsxMode {
@@ -19,10 +20,11 @@ impl JsxMode {
             Some("default") => return Ok(Self::Default),
             _ => {}
         }
-        if let Some(runtime) = value.get("runtime").and_then(|v| v.as_str()) {
-            if !runtime.trim().is_empty() && runtime == runtime.trim() {
-                return Ok(Self::Solid(runtime.to_owned()));
-            }
+        if let Some(runtime) = value.get("runtime").and_then(|v| v.as_str())
+            && !runtime.trim().is_empty()
+            && runtime == runtime.trim()
+        {
+            return Ok(Self::Solid(runtime.to_owned()));
         }
         bail!("perry.jsx must be \"solid\", \"default\", or {{ \"runtime\": \"module-name\" }}")
     }
@@ -41,8 +43,8 @@ impl JsxMode {
                     break;
                 }
                 let package = dir.join("package.json");
-                if package.is_file() {
-                    let json = std::fs::read_to_string(package)
+                if package.ask_is_file() {
+                    let json = reads::read_to_string(package)
                         .ok()
                         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
                     if let Some(value) = json

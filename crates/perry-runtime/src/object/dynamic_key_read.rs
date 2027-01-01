@@ -59,12 +59,10 @@ unsafe fn inline_slot(obj: *const ObjectHeader, slot: usize) -> f64 {
 /// `key_bits` is a string value.
 #[inline(always)]
 unsafe fn stub_key_bits(key_bits: u64) -> Option<u64> {
-    if key_bits >> 48 == 0x7FF9 {
+    if crate::value::is_short_string_bits(key_bits) {
         return Some(key_bits);
     }
-    super::read_stub::read_stub_key_bits(
-        (key_bits & crate::value::POINTER_MASK) as *const crate::StringHeader,
-    )
+    super::read_stub::read_stub_key_bits(crate::value::JSValue::from_bits(key_bits).as_string_ptr())
 }
 
 /// The shape answer (module docs, 1 and 2), or `None` for the generic Get.
@@ -85,8 +83,7 @@ pub(crate) unsafe fn shape_answer(obj_box: u64, key_bits: u64) -> Option<f64> {
     if addr < perry_abi::RECEIVER_HANDLE_FLOOR {
         return None;
     }
-    let tag = key_bits >> 48;
-    if tag != 0x7FFF && tag != 0x7FF9 {
+    if !crate::value::is_string_bits(key_bits) {
         return None;
     }
     let obj = addr as *const ObjectHeader;
@@ -114,16 +111,49 @@ pub(crate) unsafe fn positional_slot_answer(
         super::shapes::ordinary_dir_addr(),
         LayoutWord(shape_id),
     ) {
-        if bound > 0 {
-            let words = keys.words();
-            for i in 0..bound {
-                if *words.add(i) == key_bits {
-                    return Some(inline_slot(obj, i));
-                }
+        if bound >= super::KEYS_INDEX_THRESHOLD as usize {
+            return wide_positional_slot_answer(obj, key_bits);
+        }
+        // A record of no keys may have no keys array to take words of.
+        if bound == 0 {
+            return None;
+        }
+        let words = keys.words();
+        for i in 0..bound {
+            if *words.add(i) == key_bits {
+                return Some(inline_slot(obj, i));
             }
         }
     }
     None
+}
+
+/// [`positional_slot_answer`] for a receiver of many keys: its key list's own
+/// index finds the name by its text, so the answer costs the same at every
+/// width and does not need the key to be the very string the list holds.
+///
+/// # Safety
+/// As [`positional_slot_answer`].
+#[inline(never)]
+unsafe fn wide_positional_slot_answer(obj: *const ObjectHeader, key_bits: u64) -> Option<f64> {
+    let (keys, bound) = super::shapes::plain_positional_keys(
+        super::shapes::ordinary_dir_addr(),
+        LayoutWord((*obj).shape_word()),
+    )?;
+    let key = crate::JSValue::from_bits(key_bits);
+    let mut buf = [0u8; crate::value::SHORT_STRING_MAX_LEN];
+    let bytes = crate::string::js_string_key_bytes(key, &mut buf)?;
+    let hash = if key.is_string() && crate::string::is_property_atom(key.as_string_ptr()) {
+        crate::string::property_atom_hash(key.as_string_ptr())
+    } else {
+        super::key_bytes_hash(bytes.as_ptr(), bytes.len())
+    };
+    let position = super::keys_lookup::key_list_position(keys, keys.count(), key_bits, bytes, hash)
+        .filter(|&position| position < bound)?;
+    let value = inline_slot(obj, position as usize);
+    // The generic read resolves what an `undefined` slot may stand for.
+    let bits = value.to_bits();
+    (bits != crate::value::TAG_UNDEFINED && bits != crate::value::TAG_HOLE).then_some(value)
 }
 
 /// What the receiver's shapes answered before the generic Get.
@@ -156,8 +186,8 @@ enum Prepass {
 ///
 /// [`read_stub_token`]: super::read_stub::read_stub_token
 unsafe fn own_or_absent(obj_box: u64, key_bits: u64) -> Prepass {
-    use super::method_site::read_holder::{dynamic_own_or_absent, DynamicKeyVerdict};
-    if obj_box >> 48 != 0x7FFD || key_bits >> 48 != 0x7FFF && key_bits >> 48 != 0x7FF9 {
+    use super::method_site::read_holder::{DynamicKeyVerdict, dynamic_own_or_absent};
+    if obj_box >> 48 != 0x7FFD || !crate::value::is_string_bits(key_bits) {
         return Prepass::Unknown;
     }
     let Some(content) = stub_key_bits(key_bits) else {
@@ -228,10 +258,10 @@ pub extern "C" fn js_typed_feedback_object_get_field_by_key_f64(
     }
     let value =
         crate::typed_feedback::js_typed_feedback_object_get_field_by_value_f64(site_id, obj, key);
-    if let Prepass::Absent(token, content, terminal) = prepass {
-        if value.to_bits() == crate::value::TAG_UNDEFINED {
-            super::read_stub::read_stub_prime_absent(token, content, terminal);
-        }
+    if let Prepass::Absent(token, content, terminal) = prepass
+        && value.to_bits() == crate::value::TAG_UNDEFINED
+    {
+        super::read_stub::read_stub_prime_absent(token, content, terminal);
     }
     value
 }

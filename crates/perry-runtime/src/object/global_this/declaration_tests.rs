@@ -7,8 +7,8 @@ fn builtin_identity_and_lanes_never_branch_on_names() {
         .unwrap()
         .parent()
         .unwrap();
-    let output = std::process::Command::new("python3")
-        .arg(root.join("scripts/check_builtin_declarations.py"))
+    let output = crate::test_support::python_command()
+        .arg(root.join("scripts/check/check_builtin_declarations.py"))
         .arg("--self-test")
         .output()
         .expect("run the whole-module declaration invariant and its negative controls");
@@ -96,12 +96,14 @@ fn objops_instance_identity_is_declared_and_body_checked() {
             ),
         );
         let ordinary_info = crate::closure::closure_info(ordinary).unwrap();
-        assert!(unsafe {
-            super::super::super::global_this_tables::declaration_of_constructor(
-                ordinary,
-                ordinary_info,
-            )
-        }
-        .is_none());
+        assert!(
+            unsafe {
+                super::super::super::global_this_tables::declaration_of_constructor(
+                    ordinary,
+                    ordinary_info,
+                )
+            }
+            .is_none()
+        );
     }
 }

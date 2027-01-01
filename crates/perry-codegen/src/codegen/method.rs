@@ -1,16 +1,22 @@
 //! Class-method and static-method compilation. Split out of
 //! `codegen.rs` (now `codegen/mod.rs`).
 
+use crate::codegen::function::FnTables;
+use crate::codegen::method_trampolines::GuardedReceiver;
+use crate::codegen::param_registers::{
+    array_handle_register, param_position, param_register, raw_index_register,
+};
+use crate::collectors::hir_facts::RegionFactInputs;
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use perry_hir::Function;
 
 use crate::expr::FnCtx;
 use crate::module::LlModule;
 use crate::stmt;
 use crate::strings::StringPool;
-use crate::types::{LlvmType, DOUBLE, I1, I32, I64, PTR};
+use crate::types::{DOUBLE, I1, I32, I64, LlvmType, PTR};
 
 use super::helpers::{node_stream_parent_kind, scoped_static_method_name};
 use super::method_trampolines::{
@@ -23,13 +29,13 @@ use super::opts::CrossModuleCtx;
 mod typed;
 
 #[path = "method_static.rs"]
-mod static_method;
+pub(crate) mod static_method;
 use super::typed_abi::{
-    generic_method_body_name, lower_typed_f64_body, lower_typed_f64_receiver_body,
-    lower_typed_i1_body, lower_typed_i32_body, lower_typed_string_body, typed_f64_method_name,
-    typed_f64_receiver_method_name, typed_i1_method_name, typed_i32_method_name,
-    typed_param_reps_for_params, typed_string_method_name, TypedFunctionTrampolineKind,
-    TypedReceiverMethodInfo,
+    TypedFunctionTrampolineKind, TypedReceiverMethodInfo, generic_method_body_name,
+    lower_typed_f64_body, lower_typed_f64_receiver_body, lower_typed_i1_body, lower_typed_i32_body,
+    lower_typed_string_body, typed_f64_method_name, typed_f64_receiver_method_name,
+    typed_i1_method_name, typed_i32_method_name, typed_param_reps_for_params,
+    typed_string_method_name,
 };
 pub(super) use static_method::compile_static_method;
 pub(super) use typed::{
@@ -40,7 +46,7 @@ pub(super) use typed::{
 struct LoweredFnArtifacts {
     ic_globals: Vec<String>,
     typed_parse_rodata: Vec<String>,
-    ic_end: u32,
+    birth_table_end: u32,
     pending_helpers: Vec<crate::function::LlFunction>,
     pending_declares: Vec<(String, LlvmType, Vec<LlvmType>)>,
     buffer_alias_scopes: crate::module::BufferAliasScopes,
@@ -53,7 +59,7 @@ fn take_lowered_fn_artifacts(ctx: &mut FnCtx<'_>) -> LoweredFnArtifacts {
     LoweredFnArtifacts {
         ic_globals: std::mem::take(&mut ctx.ic_globals),
         typed_parse_rodata: std::mem::take(&mut ctx.typed_parse_rodata),
-        ic_end: ctx.ic_site_counter,
+        birth_table_end: ctx.birth_table_counter,
         pending_helpers: std::mem::take(&mut ctx.pending_helpers),
         pending_declares: std::mem::take(&mut ctx.pending_declares),
         buffer_alias_scopes: std::mem::take(&mut ctx.buffer_alias_scopes),
@@ -63,9 +69,9 @@ fn take_lowered_fn_artifacts(ctx: &mut FnCtx<'_>) -> LoweredFnArtifacts {
 
 /// Publish the module-level artifacts emitted while lowering one function.
 /// Every exit after body lowering must go through this path: the function IR
-/// already references these names even when constructor setup bails out early.
+/// already references these names.
 fn publish_lowered_fn_artifacts(llmod: &mut LlModule, artifacts: LoweredFnArtifacts) {
-    llmod.ic_counter = artifacts.ic_end;
+    llmod.birth_table_counter = artifacts.birth_table_end;
     llmod.commit_buffer_alias_scopes(artifacts.buffer_alias_scopes);
     llmod.publish_native_rep_records(artifacts.native_rep_records);
     for helper in artifacts.pending_helpers {
@@ -75,10 +81,10 @@ fn publish_lowered_fn_artifacts(llmod: &mut LlModule, artifacts: LoweredFnArtifa
         llmod.declare_function(&name, ret, &params);
     }
     for ic_name in artifacts.ic_globals {
-        llmod.add_raw_global(crate::expr::inline_cache_global_definition(&ic_name));
+        llmod.add_site_global(crate::expr::inline_cache_global_definition(&ic_name));
     }
     for raw in artifacts.typed_parse_rodata {
-        llmod.add_raw_global(raw);
+        llmod.add_site_global(raw);
     }
 }
 
@@ -117,12 +123,26 @@ fn synthesized_super_parent(ctx: &FnCtx<'_>, class: &perry_hir::Class) -> Option
         if has_local_body || has_imported_ctor {
             break;
         }
-        if pc.extends_expr.is_some() {
+        if pc.extends_expr.is_some() && !crate::expr::super_constructor::static_parent_edge(ctx, pc)
+        {
             break;
         }
         effective_parent = pc.extends_name.as_deref();
     }
     effective_parent.map(str::to_string)
+}
+
+/// Which of a method's bodies is compiled.
+pub(crate) struct MethodVariant<'a> {
+    pub(crate) typed_public_trampoline: Option<TypedFunctionTrampolineKind>,
+    pub(crate) force_generic_body: bool,
+    pub(crate) proven_this: Option<crate::collectors::PtrShapeLocal>,
+    pub(crate) nonnegative_index_params: Option<&'a [u32]>,
+    pub(crate) fast_array_handle_clone: bool,
+    pub(crate) ptr_array_cache_clone: bool,
+    pub(crate) guarded_undefined_clone: bool,
+    pub(crate) pshape_arg_clone: bool,
+    pub(crate) generator_owner: bool,
 }
 
 /// Compile a class instance method as a top-level LLVM function with the
@@ -134,30 +154,34 @@ pub(super) fn compile_method(
     llmod: &mut LlModule,
     class: &perry_hir::Class,
     method: &Function,
-    func_names: &HashMap<u32, String>,
-    strings: &mut StringPool,
-    classes: &HashMap<String, &perry_hir::Class>,
-    methods: &HashMap<(String, String), String>,
-    module_globals: &HashMap<u32, String>,
-    module_global_types: &HashMap<u32, perry_hir::types::Type>,
-    import_function_prefixes: &HashMap<String, String>,
-    enums: &HashMap<(String, String), perry_hir::EnumValue>,
-    static_field_globals: &HashMap<(String, String), String>,
-    class_ids: &HashMap<String, u32>,
-    func_signatures: &HashMap<u32, (usize, bool, bool)>,
-    func_synthetic_arguments: &std::collections::HashSet<u32>,
-    module_boxed_vars: &std::collections::HashSet<u32>,
-    closure_rest_params: &HashMap<u32, usize>,
-    cross_module: &CrossModuleCtx,
-    typed_public_trampoline: Option<TypedFunctionTrampolineKind>,
-    force_generic_body: bool,
-    proven_this: Option<crate::collectors::PtrShapeLocal>,
-    nonnegative_index_params: Option<&[u32]>,
-    fast_array_handle_clone: bool,
-    ptr_array_cache_clone: bool,
-    guarded_undefined_clone: bool,
-    pshape_arg_clone: bool,
-    generator_owner: bool,
+    FnTables {
+        func_names,
+        strings,
+        classes,
+        methods,
+        module_globals,
+        module_global_types,
+        import_function_prefixes,
+        enums,
+        static_field_globals,
+        class_ids,
+        func_signatures,
+        func_synthetic_arguments,
+        module_boxed_vars,
+        closure_rest_params,
+        cross_module,
+    }: FnTables<'_>,
+    MethodVariant {
+        typed_public_trampoline,
+        force_generic_body,
+        proven_this,
+        nonnegative_index_params,
+        fast_array_handle_clone,
+        ptr_array_cache_clone,
+        guarded_undefined_clone,
+        pshape_arg_clone,
+        generator_owner,
+    }: MethodVariant<'_>,
     sig: Option<&super::signature_entry::TypedMethod>,
 ) -> Result<()> {
     let public_llvm_name = methods
@@ -272,9 +296,7 @@ pub(super) fn compile_method(
             &family_name,
             guarded_undefined_param.expect("undefined clone parameter"),
         )
-    } else if guarded_undefined_param.is_some() {
-        generic_method_body_name(&family_name)
-    } else if guarded_index_family {
+    } else if guarded_undefined_param.is_some() || guarded_index_family {
         generic_method_body_name(&family_name)
     } else if ptr_array_cache_clone || is_pshape_clone || pshape_arg_clone {
         family_name.clone()
@@ -316,18 +338,19 @@ pub(super) fn compile_method(
         params.push((I64, "%generator_owner".into()));
     }
     params.push((DOUBLE, "%this_arg".to_string()));
-    for p in &method.params {
+    for (position, p) in method.params.iter().enumerate() {
         if raw_index_param_ids.contains(&p.id) {
-            params.push((I32, super::index_entry::raw_param_name(p.id)));
+            params.push((I32, raw_index_register(position)));
         } else {
-            params.push((DOUBLE, format!("%arg{}", p.id)));
+            params.push((DOUBLE, param_register(position)));
         }
     }
     for id in &fast_array_param_ids {
-        params.push((I64, format!("%fast_array_handle{id}")));
+        let position = param_position(&method.params, *id);
+        params.push((I64, array_handle_register(position)));
     }
 
-    let ic_base = llmod.ic_counter;
+    let birth_table_base = llmod.birth_table_counter;
     let buffer_alias_scopes = llmod.buffer_alias_scope_allocator();
     let lowered_function_index = llmod.function_count();
     let llvm_name = if raw_index_entry {
@@ -434,6 +457,7 @@ pub(super) fn compile_method(
     let _ = lf.create_block("entry");
     let _verify_body = crate::verify_facts::body_scope(&lf.name);
     crate::verify_facts::raw_body_entry(lf, method.id);
+    let _cold = crate::verify_facts::cold_body(lf, method.id);
 
     let current_closure_slot = if generator_owner {
         lf.reserve_shadow_slot().map(|idx| {
@@ -502,14 +526,14 @@ pub(super) fn compile_method(
             );
         }
         let mut map = HashMap::new();
-        for p in &method.params {
+        for (position, p) in method.params.iter().enumerate() {
             let raw_index = raw_index_param_ids.contains(&p.id);
             let arg_name = if raw_index {
                 // The double view of the raw index: the same Number, in its
                 // canonical (plain double) encoding.
-                blk.sitofp(I32, &super::index_entry::raw_param_name(p.id), DOUBLE)
+                blk.sitofp(I32, &raw_index_register(position), DOUBLE)
             } else {
-                format!("%arg{}", p.id)
+                param_register(position)
             };
             let number =
                 facts_number_params.contains(&p.id) || facts_number_written_params.contains(&p.id);
@@ -535,7 +559,7 @@ pub(super) fn compile_method(
                 // passes an exact int32 double, which the shared
                 // already-guarded conversion reads with one `fptosi`.
                 let raw_i32 = if raw_index {
-                    super::index_entry::raw_param_name(p.id)
+                    raw_index_register(position)
                 } else {
                     super::typed_abi::emit_typed_i32_raw_assuming_guarded(blk, &arg_name)
                 };
@@ -599,19 +623,21 @@ pub(super) fn compile_method(
     let mut native_facts = crate::collectors::collect_native_region_fact_graph(
         method_body,
         &[],
-        &flat_const_ids,
-        &clamp_fn_ids,
-        &cross_module.clamp3_functions,
-        &method_boxed_vars,
-        module_globals,
-        // #6369: declared types of module-scope bindings this body reads through.
-        &local_types,
-        classes,
-        &cross_module.compile_time_constants,
-        &cross_module.module_dispatch,
-        // #9363: a method body reads the same module-scope views.
-        &cross_module.module_global_proven_types,
-        &facts_int32_lets,
+        RegionFactInputs {
+            flat_const_ids: &flat_const_ids,
+            clamp_fn_ids: &clamp_fn_ids,
+            arg_dependent_clamp_fn_ids: &cross_module.clamp3_functions,
+            boxed_vars: &method_boxed_vars,
+            module_globals,
+            // #6369: declared types of module-scope bindings this body reads through.
+            binding_types: &local_types,
+            classes,
+            compile_time_constants: &cross_module.compile_time_constants,
+            module_dispatch: &cross_module.module_dispatch,
+            // #9363: a method body reads the same module-scope views.
+            module_global_proven_types: &cross_module.module_global_proven_types,
+            proven_int32: &facts_int32_lets,
+        },
     );
     crate::collectors::bigint64_locals::refine(
         &mut native_facts,
@@ -715,6 +741,7 @@ pub(super) fn compile_method(
         super::facts_number_locals::facts_number_cells(
             &cross_module.wpfacts,
             method_boxed_vars.iter().copied(),
+            [],
             &method.body,
             &cross_module.defaulted_params,
             module_globals,
@@ -729,7 +756,7 @@ pub(super) fn compile_method(
         for_in: Default::default(),
         numeric_order_functions: cross_module.numeric_order_functions,
         numeric_order_closures: cross_module.numeric_order_closures,
-        numeric_order_ready: Default::default(),
+        initialized_lets: Default::default(),
         program_has_worker: cross_module.program_has_worker,
         program_has_tla: cross_module.program_has_tla,
         program_may_register_loader_hooks: cross_module.program_may_register_loader_hooks,
@@ -801,7 +828,7 @@ pub(super) fn compile_method(
         inline_ctor_return: Vec::new(),
         recv_run: None,
         recv_run_store_member: false,
-        fn_ctor_run: None,
+        this_run: Default::default(),
         new_target_stack: Vec::new(),
         class_stack: vec![class.name.clone()],
         in_static_member: false,
@@ -815,9 +842,10 @@ pub(super) fn compile_method(
         import_function_node_submodule: &cross_module.import_function_node_submodule,
         namespace_node_submodules: &cross_module.namespace_node_submodules,
         namespace_v8_specifiers: &cross_module.namespace_v8_specifiers,
-        closure_captures: HashMap::new(),
+        closure_captures: Default::default(),
         current_closure_ptr: generator_owner.then(|| "%generator_owner".into()),
         current_closure_slot,
+        step_cells: None,
         enums,
         is_async_fn: method.is_async,
         is_strict_fn: true,
@@ -847,11 +875,13 @@ pub(super) fn compile_method(
         loop_pushed_arrays: &cross_module.loop_pushed_arrays,
         pushed_array_birth: 0,
         non_escaping_read_of: None,
+        non_escaping_import: None,
         closure_rest_params,
         local_closure_func_ids: HashMap::new(),
-        guard_free_closure_bindings: std::collections::HashSet::new(),
+        immutable_closure_bindings: None,
         local_closure_param_counts: HashMap::new(),
         resolved_plain_callback_targets: HashMap::new(),
+        entry_callee_slots: HashMap::new(),
         resolved_versioned_loop_callback_targets: HashMap::new(),
         trusted_box_captures: false,
         fixed_generator_state: false,
@@ -903,6 +933,7 @@ pub(super) fn compile_method(
         pending_helpers: Vec::new(),
         array_record_length_local: None,
         array_stack_records: Default::default(),
+        collection_loop: None,
         integer_locals: &index_clone_integer_locals,
         int_valued_i64_locals: native_facts.int_valued_i64_locals(),
         not_bigint_locals: native_facts.not_bigint_locals(),
@@ -949,6 +980,7 @@ pub(super) fn compile_method(
         nopoll_private: None,
         nopoll_resumed_init: None,
         ta_held: Default::default(),
+        ta_resolves: Default::default(),
         ta_hold_regions: Vec::new(),
         ta_int_cmp_off: false,
         nopoll_live: Default::default(),
@@ -1056,9 +1088,13 @@ pub(super) fn compile_method(
         trusted_array_param_handles: fast_array_param_ids
             .iter()
             .copied()
-            .map(|id| (id, format!("%fast_array_handle{id}")))
+            .map(|id| {
+                let position = param_position(&method.params, id);
+                (id, array_handle_register(position))
+            })
             .collect(),
         versioned_indexed_loop_facts: Vec::new(),
+        in_rare_loop_copy: false,
         stable_packed_loop_facts: Vec::new(),
         pshape_tower_routable: &cross_module.pshape_tower_routable,
         proven_this,
@@ -1072,10 +1108,13 @@ pub(super) fn compile_method(
             })
             .unwrap_or_default(),
         typed_i32_methods: &cross_module.typed_i32_methods,
+        typed_f64_receiver_methods: &cross_module.typed_f64_receiver_methods,
         typed_i1_methods: &cross_module.typed_i1_methods,
         typed_string_methods: &cross_module.typed_string_methods,
         typed_i1_method_param_reps: &cross_module.typed_i1_method_param_reps,
         typed_f64_closures: &cross_module.typed_f64_closures,
+        env_free_closures: &cross_module.env_free_closures,
+        closure_object_unread: false,
         closure_signatures: &cross_module.closure_signatures,
         typed_i32_closures: &cross_module.typed_i32_closures,
         typed_i1_closures: &cross_module.typed_i1_closures,
@@ -1083,7 +1122,7 @@ pub(super) fn compile_method(
         typed_string_closures: &cross_module.typed_string_closures,
         typed_closure_capture_reps: &cross_module.typed_closure_capture_reps,
         was_unrolled: method.was_unrolled,
-        ic_site_counter: ic_base,
+        birth_table_counter: birth_table_base,
         ic_globals: Vec::new(),
         born_let: None,
         typed_parse_rodata: Vec::new(),
@@ -1110,6 +1149,7 @@ pub(super) fn compile_method(
         },
         next_loop_proof_scope_id: 0,
         nonnegative_integer_locals: nonnegative_param_ids,
+        nonnegative_integer_starts: HashSet::new(),
         elided_arguments: HashMap::new(),
         native_rep_records: Vec::new(),
         known_noalias_buffer_locals: native_facts.known_noalias_buffer_locals(),
@@ -1136,7 +1176,7 @@ pub(super) fn compile_method(
             continue;
         };
         let source_box = ctx.block().load(DOUBLE, &source_slot);
-        let source_handle = crate::expr::unbox_to_i64(ctx.block(), &source_box);
+        let source_handle = crate::expr::unbox_pointer_or_null(ctx.block(), &source_box);
         let fn_ptr = ctx.block().call(
             PTR,
             "js_closure_resolve_plain_direct_call",
@@ -1179,6 +1219,7 @@ pub(super) fn compile_method(
         &method.params,
         Some(method_body),
         super::arguments::ArgumentsCallee::Undefined,
+        None,
     );
     for p in &method.params {
         crate::expr::int32_shadow::materialize(&mut ctx, p.id)?;
@@ -1262,7 +1303,16 @@ pub(super) fn compile_method(
         } else {
             None
         };
-        if !live_super && dynamic_parent_owner.is_none() && local_parent_ctor.is_none() {
+        // An imported ancestor's symbol installs the fields of its whole chain
+        // too, so the classes below it are the ones left for the tail.
+        let imported_parent_ctor = synthesized_super_parent(&ctx, class)
+            .filter(|_| class.constructor.is_none() && dynamic_parent_owner.is_none())
+            .filter(|parent| ctx.imported_class_ctors.contains_key(parent));
+        if !live_super
+            && dynamic_parent_owner.is_none()
+            && local_parent_ctor.is_none()
+            && imported_parent_ctor.is_none()
+        {
             let init_mode = if class.extends_name.is_some() {
                 crate::lower_call::FieldInitMode::AncestorsOnly
             } else if class.extends_expr.is_some() {
@@ -1304,7 +1354,8 @@ pub(super) fn compile_method(
                 .filter(|p| !perry_hir::cap_fields::is_cap_field_name(&p.name))
                 .map(|p| perry_hir::Expr::LocalGet(p.id))
                 .collect();
-            crate::expr::checked_super::default_call(&mut ctx, class, &forwarded)?;
+            let list = crate::expr::super_constructor::forwarded_list(&ctx, class, &method.params);
+            crate::expr::checked_super::default_call(&mut ctx, class, &forwarded, list)?;
         }
         if class.constructor.is_none()
             && !live_super
@@ -1379,36 +1430,12 @@ pub(super) fn compile_method(
                         {
                             (ctor.symbol, ctor.param_count)
                         } else {
-                            // No callable ctor symbol — bail.
-                            crate::expr::numeric_order::parameters_ready(&mut ctx, &method.params);
-                            super::facts_number_locals::emit_param_witnesses(
-                                &mut ctx,
-                                &facts_number_params,
-                                &facts_number_written_params,
+                            // The walk stops at a class without a constructor
+                            // only at a dynamic edge, which has its own arm.
+                            anyhow::bail!(
+                                "default constructor of '{}' has no parent constructor to call: '{pname_owned}'",
+                                class.name
                             );
-                            super::facts_rep::bind_params(
-                                &mut ctx,
-                                &facts_number_params,
-                                &facts_number_written_params,
-                            );
-                            stmt::lower_stmts(&mut ctx, method_body).with_context(|| {
-                                format!("lowering body of method '{}::{}'", class.name, method.name)
-                            })?;
-                            debug_assert_eq!(
-                                ctx.leaf_checked_copy_depth, 0,
-                                "a checked loop copy was left open"
-                            );
-                            // Fall through to the default ret at end.
-                            if !ctx.block().is_terminated() {
-                                let undef = crate::nanbox::double_literal(f64::from_bits(
-                                    crate::nanbox::TAG_UNDEFINED,
-                                ));
-                                ctx.block().ret(DOUBLE, &undef);
-                            }
-                            let artifacts = take_lowered_fn_artifacts(&mut ctx);
-                            drop(ctx);
-                            publish_lowered_fn_artifacts(llmod, artifacts);
-                            return Ok(());
                         }
                     } else if let Some(ctor) = ctx.imported_class_ctors.get(&pname_owned).cloned() {
                         (ctor.symbol, ctor.param_count)
@@ -1497,7 +1524,7 @@ pub(super) fn compile_method(
                         // Load `this` from the this_stack.
                         let this_slot = ctx.this_stack.last().cloned();
                         let this_box = if let Some(ref slot) = this_slot {
-                            ctx.block().load(DOUBLE, &slot)
+                            ctx.block().load(DOUBLE, slot)
                         } else {
                             undef_lit.clone()
                         };
@@ -1579,80 +1606,78 @@ pub(super) fn compile_method(
             if builtin_parent_runtime.is_none()
                 && dynamic_parent_owner.is_some()
                 && !parent_is_uncallable_builtin
-            {
-                if let Some(cid) = dynamic_parent_owner
+                && let Some(cid) = dynamic_parent_owner
                     .as_deref()
                     .and_then(|owner| ctx.class_ids.get(owner))
                     .copied()
                     .filter(|c| *c != 0)
-                {
-                    let undef_lit =
-                        crate::nanbox::double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
-                    let mut lowered_args: Vec<String> = Vec::with_capacity(method.params.len());
-                    for p in &method.params {
-                        if let Some(slot) = ctx.locals.get(&p.id).cloned() {
-                            lowered_args.push(ctx.block().load(DOUBLE, &slot));
-                        } else {
-                            lowered_args.push(undef_lit.clone());
-                        }
-                    }
-                    let parent_val = ctx.block().call(
-                        DOUBLE,
-                        "js_get_dynamic_parent_value",
-                        &[(crate::types::I32, &cid.to_string())],
-                    );
-                    let (args_ptr, args_len) = if lowered_args.is_empty() {
-                        ("null".to_string(), "0".to_string())
+            {
+                let undef_lit =
+                    crate::nanbox::double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
+                let mut lowered_args: Vec<String> = Vec::with_capacity(method.params.len());
+                for p in &method.params {
+                    if let Some(slot) = ctx.locals.get(&p.id).cloned() {
+                        lowered_args.push(ctx.block().load(DOUBLE, &slot));
                     } else {
-                        let buf_reg = ctx.func.alloca_entry_array(DOUBLE, lowered_args.len());
-                        for (i, a_val) in lowered_args.iter().enumerate() {
-                            let slot =
-                                ctx.block()
-                                    .gep(DOUBLE, &buf_reg, &[(I64, &format!("{}", i))]);
-                            ctx.block().store(DOUBLE, a_val, &slot);
-                        }
-                        let ptr_reg = ctx.block().next_reg();
-                        ctx.block().emit_raw(format!(
-                            "{} = getelementptr [{} x double], ptr {}, i64 0, i64 0",
-                            ptr_reg,
-                            lowered_args.len(),
-                            buf_reg
-                        ));
-                        (ptr_reg, lowered_args.len().to_string())
-                    };
-                    let this_box = match ctx.this_stack.last().cloned() {
-                        Some(slot) => ctx.block().load(DOUBLE, &slot),
-                        None => undef_lit.clone(),
-                    };
-                    let nt_save = crate::rooting::new_target_save_for_super(&mut ctx);
-                    let construct_site = crate::expr::new_dynamic::construct_site(&mut ctx);
-                    let parent_result = ctx.block().call(
+                        lowered_args.push(undef_lit.clone());
+                    }
+                }
+                let parent_val = ctx.block().call(
+                    DOUBLE,
+                    "js_get_dynamic_parent_value",
+                    &[(crate::types::I32, &cid.to_string())],
+                );
+                let (args_ptr, args_len) = if lowered_args.is_empty() {
+                    ("null".to_string(), "0".to_string())
+                } else {
+                    let buf_reg = ctx.func.alloca_entry_array(DOUBLE, lowered_args.len());
+                    for (i, a_val) in lowered_args.iter().enumerate() {
+                        let slot = ctx
+                            .block()
+                            .gep(DOUBLE, &buf_reg, &[(I64, &format!("{}", i))]);
+                        ctx.block().store(DOUBLE, a_val, &slot);
+                    }
+                    let ptr_reg = ctx.block().next_reg();
+                    ctx.block().emit_raw(format!(
+                        "{} = getelementptr [{} x double], ptr {}, i64 0, i64 0",
+                        ptr_reg,
+                        lowered_args.len(),
+                        buf_reg
+                    ));
+                    (ptr_reg, lowered_args.len().to_string())
+                };
+                let this_box = match ctx.this_stack.last().cloned() {
+                    Some(slot) => ctx.block().load(DOUBLE, &slot),
+                    None => undef_lit.clone(),
+                };
+                let nt_save = crate::rooting::new_target_save_for_super(&mut ctx);
+                let construct_site = crate::expr::new_dynamic::construct_site(&mut ctx);
+                let parent_result = ctx.block().call(
+                    DOUBLE,
+                    "js_class_value_super_construct_site",
+                    &[
+                        (DOUBLE, &parent_val),
+                        (DOUBLE, &this_box),
+                        (crate::types::PTR, &args_ptr),
+                        (I64, &args_len),
+                        (crate::types::PTR, &construct_site),
+                    ],
+                );
+                if let Some(save) = nt_save.as_ref() {
+                    crate::rooting::new_target_restore(&mut ctx, save);
+                }
+                if let Some(this_slot) = ctx.this_stack.last().cloned() {
+                    let current_this = ctx.block().load(DOUBLE, &this_slot);
+                    let bound_this = ctx.block().call(
                         DOUBLE,
-                        "js_class_value_super_construct_site",
+                        "js_ctor_return_override",
                         &[
-                            (DOUBLE, &parent_val),
-                            (DOUBLE, &this_box),
-                            (crate::types::PTR, &args_ptr),
-                            (I64, &args_len),
-                            (crate::types::PTR, &construct_site),
+                            (DOUBLE, &current_this),
+                            (DOUBLE, &parent_result),
+                            (crate::types::I32, "0"),
                         ],
                     );
-                    if let Some(save) = nt_save.as_ref() {
-                        crate::rooting::new_target_restore(&mut ctx, save);
-                    }
-                    if let Some(this_slot) = ctx.this_stack.last().cloned() {
-                        let current_this = ctx.block().load(DOUBLE, &this_slot);
-                        let bound_this = ctx.block().call(
-                            DOUBLE,
-                            "js_ctor_return_override",
-                            &[
-                                (DOUBLE, &current_this),
-                                (DOUBLE, &parent_result),
-                                (crate::types::I32, "0"),
-                            ],
-                        );
-                        ctx.block().store(DOUBLE, &bound_this, &this_slot);
-                    }
+                    ctx.block().store(DOUBLE, &bound_this, &this_slot);
                 }
             }
 
@@ -1666,62 +1691,63 @@ pub(super) fn compile_method(
             // `Construct` such as RegExp `split`), and it skipped the base as an
             // uncallable builtin, so those got a plain object with no
             // `[[RegExpMatcher]]` / buffer / typed-array slots.
-            if builtin_parent_runtime.is_none() && local_parent_ctor.is_none() {
-                if let Some(base) = crate::lower_call::exotic_builtin_base_in_chain(&ctx, class) {
-                    let base = base.to_string();
-                    let undef_lit =
-                        crate::nanbox::double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
-                    let mut forwarded: Vec<String> = Vec::with_capacity(method.params.len());
-                    for fp in &method.params {
-                        match ctx.locals.get(&fp.id).cloned() {
-                            Some(slot) => {
-                                let loaded = ctx.block().load(DOUBLE, &slot);
-                                forwarded.push(loaded);
-                            }
-                            None => forwarded.push(undef_lit.clone()),
+            if builtin_parent_runtime.is_none()
+                && local_parent_ctor.is_none()
+                && let Some(base) = crate::lower_call::exotic_builtin_base_in_chain(&ctx, class)
+            {
+                let base = base.to_string();
+                let undef_lit =
+                    crate::nanbox::double_literal(f64::from_bits(crate::nanbox::TAG_UNDEFINED));
+                let mut forwarded: Vec<String> = Vec::with_capacity(method.params.len());
+                for fp in &method.params {
+                    match ctx.locals.get(&fp.id).cloned() {
+                        Some(slot) => {
+                            let loaded = ctx.block().load(DOUBLE, &slot);
+                            forwarded.push(loaded);
                         }
+                        None => forwarded.push(undef_lit.clone()),
                     }
-                    let (args_ptr, args_len) = if forwarded.is_empty() {
-                        ("null".to_string(), "0".to_string())
-                    } else {
-                        let buf = ctx.func.alloca_entry_array(DOUBLE, forwarded.len());
-                        for (index, value) in forwarded.iter().enumerate() {
-                            let slot = ctx.block().gep(DOUBLE, &buf, &[(I64, &index.to_string())]);
-                            ctx.block().store(DOUBLE, value, &slot);
-                        }
-                        let ptr = ctx.block().next_reg();
-                        ctx.block().emit_raw(format!(
-                            "{} = getelementptr [{} x double], ptr {}, i64 0, i64 0",
-                            ptr,
-                            forwarded.len(),
-                            buf
-                        ));
-                        (ptr, forwarded.len().to_string())
-                    };
-                    let class_id = ctx
-                        .class_ids
-                        .get(&class.name)
-                        .copied()
-                        .unwrap_or(0)
-                        .to_string();
-                    let name_idx = ctx.strings.intern(&base);
-                    let entry = ctx.strings.entry(name_idx);
-                    let name_bytes = format!("@{}", entry.bytes_global);
-                    let name_len = entry.byte_len.to_string();
-                    let constructed = ctx.block().call(
-                        DOUBLE,
-                        "js_builtin_subclass_construct",
-                        &[
-                            (crate::types::I32, &class_id),
-                            (crate::types::PTR, &name_bytes),
-                            (I64, &name_len),
-                            (crate::types::PTR, &args_ptr),
-                            (I64, &args_len),
-                        ],
-                    );
-                    if let Some(this_slot) = ctx.this_stack.last().cloned() {
-                        ctx.block().store(DOUBLE, &constructed, &this_slot);
+                }
+                let (args_ptr, args_len) = if forwarded.is_empty() {
+                    ("null".to_string(), "0".to_string())
+                } else {
+                    let buf = ctx.func.alloca_entry_array(DOUBLE, forwarded.len());
+                    for (index, value) in forwarded.iter().enumerate() {
+                        let slot = ctx.block().gep(DOUBLE, &buf, &[(I64, &index.to_string())]);
+                        ctx.block().store(DOUBLE, value, &slot);
                     }
+                    let ptr = ctx.block().next_reg();
+                    ctx.block().emit_raw(format!(
+                        "{} = getelementptr [{} x double], ptr {}, i64 0, i64 0",
+                        ptr,
+                        forwarded.len(),
+                        buf
+                    ));
+                    (ptr, forwarded.len().to_string())
+                };
+                let class_id = ctx
+                    .class_ids
+                    .get(&class.name)
+                    .copied()
+                    .unwrap_or(0)
+                    .to_string();
+                let name_idx = ctx.strings.intern(&base);
+                let entry = ctx.strings.entry(name_idx);
+                let name_bytes = format!("@{}", entry.bytes_global);
+                let name_len = entry.byte_len.to_string();
+                let constructed = ctx.block().call(
+                    DOUBLE,
+                    "js_builtin_subclass_construct",
+                    &[
+                        (crate::types::I32, &class_id),
+                        (crate::types::PTR, &name_bytes),
+                        (I64, &name_len),
+                        (crate::types::PTR, &args_ptr),
+                        (I64, &args_len),
+                    ],
+                );
+                if let Some(this_slot) = ctx.this_stack.last().cloned() {
+                    ctx.block().store(DOUBLE, &constructed, &this_slot);
                 }
             }
 
@@ -1782,7 +1808,7 @@ pub(super) fn compile_method(
             // its implicit `super(...arguments)` path.  Publish that fact to
             // both this standalone function and any arrow closures before
             // evaluating the class's own instance fields.
-            crate::expr::this_super_call::bind_derived_this_after_super(&mut ctx);
+            crate::expr::this_super_call::bind_derived_this_after_super(&mut ctx)?;
 
             // Apply self field initializers AFTER the parent body chain has
             // run, so they can read state set by the parent body (e.g. drizzle's
@@ -1790,13 +1816,17 @@ pub(super) fn compile_method(
             // in Column body via super-chain). Refs #420.
             // #11120: after a LOCAL ancestor's constructor symbol ran, every
             // class below it is still uninstalled — ctor-less intermediates
-            // included, which `SelfOnly` used to skip.
-            let post_init_mode = match (dynamic_parent_owner, local_parent_ctor) {
+            // included.
+            let post_init_mode = match (
+                dynamic_parent_owner,
+                local_parent_ctor.or(imported_parent_ctor),
+            ) {
                 (Some(owner), _) => crate::lower_call::FieldInitMode::FromInclusive(owner),
                 (None, Some(parent)) => {
                     crate::lower_call::FieldInitMode::BetweenExclusiveTo(parent)
                 }
-                (None, None) => crate::lower_call::FieldInitMode::SelfOnly,
+                // No constructor above: only the root's fields are staged.
+                (None, None) => crate::lower_call::FieldInitMode::AfterRoot,
             };
             crate::lower_call::apply_field_initializers_recursive(
                 &mut ctx,
@@ -1820,8 +1850,8 @@ pub(super) fn compile_method(
     // shared `<class>_constructor` symbol instead of inlining. Without this,
     // `class A extends Array { constructor() {} }; new A()` constructs
     // silently instead of throwing. The predicate combination matches the
-    // inline path verbatim (closure-`super()` without a direct `this` use
-    // suppresses; a value-bearing `return` takes the return-override path).
+    // inline path verbatim (closure-`super()` suppresses; a value-bearing
+    // `return` takes the return-override path).
     // Refs class/subclass/builtin-objects/*/super-must-be-called.
     let ctor_no_super_throw = is_constructor_method
         && (class.extends.is_some()
@@ -1830,8 +1860,7 @@ pub(super) fn compile_method(
             || class.extends_expr.is_some())
         && class.constructor.as_ref().is_some_and(|ctor| {
             !crate::lower_call::ctor_body_calls_super(&ctor.body)
-                && !(crate::lower_call::ctor_body_closure_calls_super(&ctor.body)
-                    && !crate::lower_call::ctor_body_uses_this(&ctor.body))
+                && !crate::lower_call::ctor_body_closure_calls_super(&ctor.body)
                 && !crate::lower_call::ctor_body_has_value_return(&ctor.body)
         });
     // Standalone constructor symbols use the same internal completion slot as
@@ -1853,7 +1882,7 @@ pub(super) fn compile_method(
                 || class.extends_name.is_some()
                 || class.native_extends.is_some()
                 || class.extends_expr.is_some(),
-            family_run: None,
+            this_replaced: false,
             bind_watch: None,
         };
         ctx.inline_ctor_return.push(target.clone());
@@ -1865,6 +1894,9 @@ pub(super) fn compile_method(
     crate::expr::numeric_order::parameters_ready(&mut ctx, &method.params);
     let stack_guard_site = crate::expr::stack_guard::emit_stack_guard(&mut ctx);
     crate::expr::agent_ptr::begin_activation(&mut ctx);
+    if !is_constructor_method {
+        super::direct_body::enter(&mut ctx, class, method);
+    }
     super::facts_number_locals::emit_param_witnesses(
         &mut ctx,
         &facts_number_params,
@@ -1922,14 +1954,20 @@ pub(super) fn compile_method(
             ctx.block().br(&target.after_label);
         }
         ctx.current_block = *after_idx;
+        if target.is_derived {
+            crate::expr::this_super_call::load_completed_this(&mut ctx);
+            let raw = ctx.block().load(DOUBLE, &target.result_slot);
+            let binding = ctx.super_called_stack.last().cloned();
+            crate::lower_call::check_derived_completion(&mut ctx, class, binding, &raw);
+        }
         crate::verify_facts::life_measure::ctor_return(&mut ctx, &target.result_slot)?;
     }
 
-    if !ctx.block().is_terminated() {
-        if let Some(r) = ctx.sig_record_return {
-            // A completion without `return` is the absent record.
-            super::record_sig::lower_return(&mut ctx, r, None)?;
-        }
+    if !ctx.block().is_terminated()
+        && let Some(r) = ctx.sig_record_return
+    {
+        // A completion without `return` is the absent record.
+        super::record_sig::lower_return(&mut ctx, r, None)?;
     }
     if !ctx.block().is_terminated() && ctx.sig_return == Some(super::FactsRep::I32) {
         // P2: the facts prove an I32 entry never completes normally.
@@ -1973,6 +2011,7 @@ pub(super) fn compile_method(
     crate::expr::agent_ptr::finish_activation(&mut ctx);
     crate::expr::stack_guard::finish_stack_guard(&mut ctx, stack_guard_site);
     crate::expr::ta_hold::prove_regions(&mut ctx)?;
+    crate::expr::ta_resolve::prove_uses(&mut ctx)?;
     let artifacts = take_lowered_fn_artifacts(&mut ctx);
     drop(ctx);
 
@@ -2068,8 +2107,10 @@ pub(super) fn compile_method(
                     wrapper_name,
                     &llvm_name,
                     params,
-                    expected_class_id,
-                    keys_global,
+                    GuardedReceiver {
+                        expected_class_id,
+                        expected_keys_global: keys_global,
+                    },
                     falsy_default,
                 );
             } else {
@@ -2087,7 +2128,7 @@ mod tests {
     #[test]
     fn lowered_function_artifacts_are_published_as_one_unit() {
         let mut llmod = LlModule::new(crate::codegen::default_target_triple());
-        llmod.ic_counter = 3;
+        llmod.birth_table_counter = 3;
         let mut scopes = llmod.buffer_alias_scope_allocator();
         let first = scopes.allocate();
         let second = scopes.allocate();
@@ -2098,9 +2139,9 @@ mod tests {
             LoweredFnArtifacts {
                 ic_globals: vec!["perry_ic_9890".to_string()],
                 typed_parse_rodata: vec![
-                    "@issue_9890_rodata = private constant i64 9890".to_string()
+                    "@issue_9890_rodata = private constant i64 9890".to_string(),
                 ],
-                ic_end: 11,
+                birth_table_end: 11,
                 pending_helpers: vec![],
                 pending_declares: vec![("js_issue_9890".to_string(), DOUBLE, vec![I64])],
                 buffer_alias_scopes: scopes,
@@ -2108,7 +2149,7 @@ mod tests {
             },
         );
 
-        assert_eq!(llmod.ic_counter, 11);
+        assert_eq!(llmod.birth_table_counter, 11);
         assert_eq!(llmod.buffer_alias_scopes(), &[first, second]);
         assert_eq!(llmod.allocate_metadata_id(), second + 3);
         let ir = llmod.to_ir();

@@ -4,6 +4,7 @@ use std::process::{Command, Stdio};
 
 use crate::value::JSValue;
 
+#[cfg(unix)]
 pub(crate) fn cp_read_uid_gid_option(opts_val: f64, key: &[u8]) -> Option<u32> {
     let value = cp_get_field(opts_val, key);
     let js_value = JSValue::from_bits(value.to_bits());
@@ -63,7 +64,7 @@ pub(crate) fn cp_apply_options(command: &mut Command, opts_val: f64) {
         validate::cp_validate_path_no_null_bytes("options.cwd", &dir);
         if !dir.is_empty() {
             // A relative `cwd` is relative to this agent's directory.
-            command.current_dir(crate::agent_state::os_path_str(&dir).into_owned());
+            command.current_dir(crate::agent_state::os_path_str(&dir));
         }
     }
 
@@ -125,11 +126,6 @@ pub(crate) fn cp_read_abort_signal(opts_val: f64) -> Option<f64> {
         crate::fs::validate::describe_received(signal)
     );
     crate::fs::validate::throw_type_error_with_code(&message, "ERR_INVALID_ARG_TYPE");
-}
-
-pub(crate) fn cp_abort_signal_is_aborted(signal: f64) -> bool {
-    crate::event_target_hook_slots::abort_signal_ptr_from_value(signal)
-        .is_some_and(|ptr| crate::event_target_hook_slots::js_abort_signal_is_aborted(ptr) != 0)
 }
 
 pub(crate) fn cp_spawnargs_argv0(default: &str, opts_val: f64) -> String {
@@ -248,6 +244,21 @@ fn cp_stdio_kind(value: f64, fd_index: usize) -> CpStdio {
     }
 }
 
+/// The indices of the stdio array that are slots: Node skips the empty elements,
+/// so the entry after one takes its number.
+pub(super) fn cp_stdio_entries(arr: *const crate::array::ArrayHeader) -> Vec<u32> {
+    (0..crate::array::js_array_length(arr))
+        // SAFETY: `arr` is the live array the length was read from.
+        .filter(|&i| unsafe { crate::array::array_has_own_index(arr, i) })
+        .collect()
+}
+
+/// The number of stdio slots the options ask for, at least three.
+pub(crate) fn cp_stdio_slots(opts_val: f64) -> usize {
+    cp_array_ptr(cp_get_field(opts_val, b"stdio"))
+        .map_or(3, |arr| cp_stdio_entries(arr).len().max(3))
+}
+
 /// Read the deterministic live-stdio subset: `pipe` (default), `ignore`,
 /// `inherit`, numeric fd entries, and opened fs stream objects backed by a
 /// registered fd.
@@ -259,12 +270,12 @@ pub(crate) fn cp_read_stdio(opts_val: f64, fds: usize) -> Vec<CpStdio> {
 
     let stdio = cp_get_field(opts_val, b"stdio");
     if let Some(arr) = cp_array_ptr(stdio) {
-        let n = crate::array::js_array_length(arr).min(fds as u32);
+        let entries = cp_stdio_entries(arr);
         let scope = crate::gc::RuntimeHandleScope::new();
         let arr = scope.root_raw_const_ptr(arr);
-        for i in 0..n {
+        for (fd, (slot, i)) in out.iter_mut().zip(entries).enumerate() {
             let entry = arr.with_const_ptr(|arr| crate::array::js_array_get_f64(arr, i));
-            out[i as usize] = cp_stdio_kind(entry, i as usize);
+            *slot = cp_stdio_kind(entry, fd);
         }
         return out;
     }
@@ -278,14 +289,6 @@ pub(crate) fn cp_read_stdio(opts_val: f64, fds: usize) -> Vec<CpStdio> {
         return out;
     }
     out
-}
-
-#[cfg(not(unix))]
-pub(crate) fn cp_stdio_js_value(kind: CpStdio, pipe_obj: f64) -> f64 {
-    match kind {
-        CpStdio::Pipe => pipe_obj,
-        CpStdio::Ignore | CpStdio::Inherit | CpStdio::Fd(_) => TAG_NULL_F64,
-    }
 }
 
 /// The parent end of a child's stdio pipe slot.
@@ -335,97 +338,51 @@ pub(crate) fn cp_apply_live_stdio(
 
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::process::CommandExt;
-
         let mut parents = Vec::new();
-        for fd in 0..stdio.len().max(3) {
-            let kind = slot(fd);
-            if fd < 3 {
-                let child_stdio = match kind {
-                    CpStdio::Pipe => {
-                        let (parent, child) = cp_socketpair()?;
-                        parents.push((fd, parent));
-                        Stdio::from(child)
-                    }
-                    CpStdio::Ignore => Stdio::null(),
-                    // `inherit` in an embedded agent is the agent's
-                    // descriptor, not the process's.
-                    CpStdio::Inherit if crate::agent_state::active() => {
-                        crate::agent_state::stdio::clone_fd(fd as i32)
-                            .map_or_else(Stdio::null, Stdio::from)
-                    }
-                    CpStdio::Inherit => Stdio::inherit(),
-                    CpStdio::Fd(source) => cp_stdio_from_fd(source),
-                };
-                match fd {
-                    0 => command.stdin(child_stdio),
-                    1 => command.stdout(child_stdio),
-                    _ => command.stderr(child_stdio),
-                };
-                continue;
-            }
-            // The source descriptor dup2'd onto `fd` in the child. Owned ones
-            // move into the hook, so the parent's copy closes with `command`.
-            let source: Option<(i32, Option<std::os::fd::OwnedFd>)> = match kind {
+        for fd in 0..3 {
+            let child_stdio = match slot(fd) {
                 CpStdio::Pipe => {
                     let (parent, child) = cp_socketpair()?;
                     parents.push((fd, parent));
-                    Some((child.as_raw_fd(), Some(child)))
+                    Stdio::from(child)
                 }
-                CpStdio::Ignore => {
-                    let null = std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open("/dev/null")?;
-                    let null = std::os::fd::OwnedFd::from(null);
-                    Some((null.as_raw_fd(), Some(null)))
-                }
-                CpStdio::Fd(source) => Some((source, None)),
+                CpStdio::Ignore => Stdio::null(),
+                // `inherit` in an embedded agent is the agent's
+                // descriptor, not the process's.
                 CpStdio::Inherit if crate::agent_state::active() => {
-                    match crate::agent_state::stdio::clone_fd(fd as i32) {
-                        Some(file) => {
-                            let owned = std::os::fd::OwnedFd::from(file);
-                            Some((owned.as_raw_fd(), Some(owned)))
-                        }
-                        None => None,
-                    }
+                    crate::agent_state::stdio::clone_fd(fd as i32)
+                        .map_or_else(Stdio::null, Stdio::from)
                 }
-                CpStdio::Inherit => None,
+                CpStdio::Inherit => Stdio::inherit(),
+                CpStdio::Fd(source) => cp_stdio_from_fd(source)?,
             };
-            if let Some((source, owned)) = source {
-                // SAFETY: the hook only calls async-signal-safe dup2/fcntl.
-                unsafe {
-                    command.pre_exec(move || {
-                        let _ = &owned;
-                        if libc::dup2(source, fd as i32) < 0
-                            || libc::fcntl(fd as i32, libc::F_SETFD, 0) < 0
-                        {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        Ok(())
-                    });
-                }
-            }
+            match fd {
+                0 => command.stdin(child_stdio),
+                1 => command.stdout(child_stdio),
+                _ => command.stderr(child_stdio),
+            };
         }
-        return Ok(parents);
+        parents.extend(cp_apply_extra_stdio(command, stdio)?);
+        Ok(parents)
     }
 
     #[cfg(not(unix))]
     {
         // `inherit` in an embedded agent is the agent's descriptor.
-        let to_stdio = |kind: CpStdio, fd: i32| match kind {
-            CpStdio::Pipe => Stdio::piped(),
-            CpStdio::Ignore => Stdio::null(),
-            CpStdio::Inherit if crate::agent_state::active() => {
-                crate::agent_state::stdio::clone_fd(fd).map_or_else(Stdio::null, Stdio::from)
-            }
-            CpStdio::Inherit => Stdio::inherit(),
-            CpStdio::Fd(fd) => cp_stdio_from_fd(fd),
+        let to_stdio = |kind: CpStdio, fd: i32| -> std::io::Result<Stdio> {
+            Ok(match kind {
+                CpStdio::Pipe => Stdio::piped(),
+                CpStdio::Ignore => Stdio::null(),
+                CpStdio::Inherit if crate::agent_state::active() => {
+                    crate::agent_state::stdio::clone_fd(fd).map_or_else(Stdio::null, Stdio::from)
+                }
+                CpStdio::Inherit => Stdio::inherit(),
+                CpStdio::Fd(fd) => return cp_stdio_from_fd(fd),
+            })
         };
-        command.stdin(to_stdio(slot(0), 0));
-        command.stdout(to_stdio(slot(1), 1));
-        command.stderr(to_stdio(slot(2), 2));
+        command.stdin(to_stdio(slot(0), 0)?);
+        command.stdout(to_stdio(slot(1), 1)?);
+        command.stderr(to_stdio(slot(2), 2)?);
     }
 
     #[cfg(not(unix))]
@@ -434,24 +391,130 @@ pub(crate) fn cp_apply_live_stdio(
     }
 }
 
+/// Connects slots 3 and up of `stdio` in the child of `command`, and returns
+/// the parent end of each pipe slot.
 #[cfg(unix)]
-pub(crate) fn cp_stdio_from_fd(fd: i32) -> Stdio {
-    use std::os::fd::FromRawFd;
+pub(super) fn cp_apply_extra_stdio(
+    command: &mut Command,
+    stdio: &[CpStdio],
+) -> std::io::Result<Vec<(usize, std::os::fd::OwnedFd)>> {
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
 
-    if let Some(file) = crate::fs_hook_slots::try_clone_registered_fd(fd) {
-        return Stdio::from(file);
+    let mut parents = Vec::new();
+    if stdio.len() <= 3 {
+        return Ok(parents);
     }
-
-    let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-    if dup_fd < 0 {
-        return Stdio::null();
+    // Before a holder takes the number of a closed one.
+    let mut closed_slots = Vec::new();
+    for (fd, kind) in stdio.iter().enumerate().skip(3) {
+        if let CpStdio::Fd(source) = *kind
+            && let Err(error) = cp_clone_fd(source)
+        {
+            // A closed descriptor in the slot of its own number leaves the slot
+            // closed. Node starts processes with posix_spawn on Apple systems,
+            // which refuses it like any other slot.
+            if !cfg!(target_vendor = "apple")
+                && source == fd as i32
+                && error.raw_os_error() == Some(libc::EBADF)
+            {
+                closed_slots.push(fd);
+            } else {
+                return Err(error);
+            }
+        }
     }
-    unsafe { Stdio::from_raw_fd(dup_fd) }
+    // While these are open no slot's number is free, so neither a source nor
+    // the pipe `Command` reports an exec failure through is what a dup2 replaces.
+    let mut holders = Vec::new();
+    loop {
+        let holder = std::fs::File::open("/dev/null")?;
+        if holder.as_raw_fd() as usize >= stdio.len() {
+            break;
+        }
+        holders.push(holder);
+    }
+    let mut sources: Vec<(i32, Option<OwnedFd>)> = Vec::new();
+    for (fd, kind) in stdio.iter().enumerate().skip(3) {
+        let source = match *kind {
+            CpStdio::Pipe => {
+                let (parent, child) = cp_socketpair()?;
+                parents.push((fd, parent));
+                child
+            }
+            CpStdio::Fd(_) if closed_slots.contains(&fd) => {
+                sources.push((fd as i32, None));
+                continue;
+            }
+            CpStdio::Fd(source) => cp_clone_fd(source)?,
+            CpStdio::Inherit if crate::agent_state::active() => {
+                match crate::agent_state::stdio::clone_fd(fd as i32) {
+                    Some(file) => file.into(),
+                    None => continue,
+                }
+            }
+            // Closed, or the child gets what this process was started with
+            // there. Only slots 0 to 2 read `/dev/null` when ignored.
+            CpStdio::Ignore => {
+                sources.push((fd as i32, None));
+                continue;
+            }
+            CpStdio::Inherit => continue,
+        };
+        sources.push((fd as i32, Some(source)));
+    }
+    // SAFETY: the hook only calls async-signal-safe dup2/fcntl/close. It owns the
+    // sources, so the parent's copies close with `command`.
+    unsafe {
+        command.pre_exec(move || {
+            let _ = &holders;
+            for (fd, source) in &sources {
+                let Some(source) = source else {
+                    libc::close(*fd);
+                    continue;
+                };
+                if libc::dup2(source.as_raw_fd(), *fd) < 0 || libc::fcntl(*fd, libc::F_SETFD, 0) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    Ok(parents)
 }
 
+/// A copy of the descriptor behind `fd`: one of `fs.openSync`, whose number is
+/// Perry's own, or one of the process.
+#[cfg(unix)]
+fn cp_clone_fd(fd: i32) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    if let Some(file) = crate::fs_hook_slots::try_clone_registered_fd(fd) {
+        return Ok(file.into());
+    }
+    // SAFETY: fcntl reports an invalid descriptor; a new one is ours.
+    unsafe {
+        match libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) {
+            -1 => Err(std::io::Error::last_os_error()),
+            copy => Ok(OwnedFd::from_raw_fd(copy)),
+        }
+    }
+}
+
+/// Only a missing standard stream of this process is not an error.
+#[cfg(unix)]
+pub(crate) fn cp_stdio_from_fd(fd: i32) -> std::io::Result<Stdio> {
+    match cp_clone_fd(fd) {
+        Err(_) if fd < 3 => Ok(Stdio::null()),
+        source => source.map(Stdio::from),
+    }
+}
+
+/// Windows refuses a closed descriptor at the launch (`windows_fork::check_sources`).
 #[cfg(not(unix))]
-pub(crate) fn cp_stdio_from_fd(_fd: i32) -> Stdio {
-    Stdio::null()
+pub(crate) fn cp_stdio_from_fd(fd: i32) -> std::io::Result<Stdio> {
+    Ok(crate::fs::try_clone_registered_fd(fd).map_or_else(Stdio::null, Stdio::from))
 }
 
 /// Default shell for `{ shell: true }` (`shell: "<path>"` overrides it).
@@ -481,10 +544,10 @@ fn cp_effective_path(opts_val: f64) -> String {
     if cp_object_ptr(opts_val).is_some() {
         let env_val = cp_get_field(opts_val, b"env");
         if cp_object_ptr(env_val).is_some() {
-            if let Some(p) = cp_value_to_string(cp_get_field(env_val, b"PATH")) {
-                if !p.is_empty() {
-                    return p;
-                }
+            if let Some(p) = cp_value_to_string(cp_get_field(env_val, b"PATH"))
+                && !p.is_empty()
+            {
+                return p;
             }
             return CP_DEFAULT_PATH.to_string();
         }
@@ -597,7 +660,8 @@ fn cp_default_node_interpreter() -> String {
         .unwrap_or_else(|| "node".to_string())
 }
 
-pub(super) fn cp_shell_command(line: &str, opts_val: f64) -> Command {
+/// `<shell> -c line`, and the shell's name as the `shell` option gives it.
+pub(super) fn cp_shell_command(line: &str, opts_val: f64) -> (Command, String) {
     let scope = crate::gc::RuntimeHandleScope::new();
     let opts = scope.root_nanbox_f64(opts_val);
     let shell = cp_get_field(opts_val, b"shell");
@@ -627,7 +691,22 @@ pub(super) fn cp_shell_command(line: &str, opts_val: f64) -> Command {
     }
     #[cfg(not(windows))]
     command.arg("-c").arg(line);
-    command
+    (command, shell_bin)
+}
+
+/// The command of `file` with `args`, and the name of the program it starts: a
+/// truthy `shell` option joins them into a single line for the shell.
+pub(super) fn cp_file_command(file: &str, args: &[String], opts_val: f64) -> (Command, String) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let opts = scope.root_nanbox_f64(opts_val);
+    let shell = cp_get_field(opts_val, b"shell");
+    if crate::value::js_is_truthy(shell) != 0 {
+        let line = cp_file_cmd_display(file, args);
+        return cp_shell_command(&line, opts.get_nanbox_f64());
+    }
+    let mut command = cp_command_for_program(file, opts.get_nanbox_f64());
+    command.args(args);
+    (command, file.to_string())
 }
 
 /// Build a `Command` for `spawn(cmd, args, opts)`, honoring the `shell` option
@@ -636,11 +715,6 @@ pub(super) fn cp_shell_command(line: &str, opts_val: f64) -> Command {
 pub(crate) fn cp_build_command(cmd: &str, args: &[String], opts_val: f64) -> Command {
     let scope = crate::gc::RuntimeHandleScope::new();
     let opts = scope.root_nanbox_f64(opts_val);
-    let shell = if cp_object_ptr(opts_val).is_some() {
-        cp_get_field(opts_val, b"shell")
-    } else {
-        cp_undefined()
-    };
 
     // A compiled Perry program is not a Node CLI, so relaunching itself with
     // `-e` would rerun its AOT entry point. Use the same configurable Node
@@ -651,18 +725,7 @@ pub(crate) fn cp_build_command(cmd: &str, args: &[String], opts_val: f64) -> Com
         cmd.to_string()
     };
 
-    let mut command = if crate::value::js_is_truthy(shell) != 0 {
-        let line = std::iter::once(program.as_str())
-            .chain(args.iter().map(String::as_str))
-            .collect::<Vec<_>>()
-            .join(" ");
-        cp_shell_command(&line, opts.get_nanbox_f64())
-    } else {
-        let mut c = cp_command_for_program(&program, opts.get_nanbox_f64());
-        c.args(args);
-        c
-    };
-
+    let (mut command, _) = cp_file_command(&program, args, opts.get_nanbox_f64());
     cp_apply_argv0(&mut command, opts.get_nanbox_f64());
     cp_apply_options(&mut command, opts.get_nanbox_f64());
     cp_apply_detached(&mut command, opts.get_nanbox_f64());
@@ -714,9 +777,7 @@ mod posix_spawn_tests {
     /// End-to-end: the resolved (absolute-path, no-`pre_exec`) command spawns via
     /// std's `posix_spawn` path and captures output correctly. This is exactly
     /// the shape that deadlocked in dyld when std took the `fork`+`exec` fallback
-    /// on macOS. (Full GC-stress N/N verification uses the compiled repro under
-    /// `PERRY_GC_FORCE_EVACUATE=1`; a raw unit test cannot drive Perry's
-    /// thread-local GC without runtime init.)
+    /// on macOS.
     #[test]
     fn resolved_command_runs_and_captures_output() {
         let mut cmd = cp_command_for_program("sh", cp_undefined());
@@ -740,7 +801,7 @@ mod tests {
 
     #[test]
     fn an_embedded_descriptor_is_ignored_in_every_stdio_slot() {
-        use super::{cp_stdio_kind, CpStdio};
+        use super::{CpStdio, cp_stdio_kind};
         let _global = crate::gc::global_side_table_test_lock();
         const NAME: &[u8] = b"embedded-stdio/asset.txt";
         let path = "$perryfs/embedded-stdio/asset.txt";
@@ -792,7 +853,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn every_pipe_slot_reaches_the_child_as_a_socket() {
-        use super::{cp_apply_live_stdio, CpStdio};
+        use super::{CpStdio, cp_apply_live_stdio};
         use std::io::Read;
         let mut command = std::process::Command::new("/bin/sh");
         command.args([
@@ -813,6 +874,60 @@ mod tests {
         std::fs::File::from(slot3).read_to_string(&mut out).unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(0));
         assert_eq!(out, "ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_extra_slot_cannot_be_duplicated_to_a_different_slot() {
+        use super::{CpStdio, cp_apply_extra_stdio};
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open("/dev/null").unwrap();
+        // Keep the closed number out of the range reused by the test harness.
+        // SAFETY: file is live and F_DUPFD_CLOEXEC returns an owned descriptor.
+        let closed = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
+        assert!(closed >= 64);
+        assert_eq!(unsafe { libc::close(closed) }, 0);
+
+        let mut command = std::process::Command::new("/bin/sh");
+        let mut slots = vec![CpStdio::Ignore; closed as usize + 1];
+        slots[closed as usize] = CpStdio::Fd(closed);
+        let own = cp_apply_extra_stdio(&mut command, &slots);
+        assert_eq!(own.is_err(), cfg!(target_vendor = "apple"));
+        drop(command);
+        slots[closed as usize] = CpStdio::Ignore;
+        slots.push(CpStdio::Fd(closed));
+        let mut command = std::process::Command::new("/bin/sh");
+        let err = cp_apply_extra_stdio(&mut command, &slots).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extra_slots_keep_their_own_sources() {
+        use super::{CpStdio, cp_apply_live_stdio};
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        // The lowest free numbers, so each source could sit on another's slot.
+        let files: Vec<_> = (0..3)
+            .map(|i| {
+                let (read, mut write) = std::io::pipe().unwrap();
+                write!(write, "{i}").unwrap();
+                read
+            })
+            .collect();
+        let fd = |i: usize| CpStdio::Fd(files[i].as_raw_fd());
+        let mut stdio = vec![CpStdio::Ignore, CpStdio::Pipe, CpStdio::Ignore];
+        stdio.extend([fd(2), fd(1), fd(0)]);
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "cat <&3; cat <&4; cat <&5"]);
+        let mut parents = cp_apply_live_stdio(&mut command, &stdio).expect("stdio");
+        let mut child = command.spawn().expect("spawn");
+        drop(command);
+        let mut out = String::new();
+        let mut stdout = std::fs::File::from(parents.remove(0).1);
+        stdout.read_to_string(&mut out).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(0));
+        assert_eq!(out, "210");
     }
 
     #[test]
@@ -979,14 +1094,12 @@ mod environment_tests {
     #[cfg(unix)]
     #[test]
     fn private_worker_default_path_resolves_its_own_executable() {
-        let directory =
-            std::env::temp_dir().join(format!("perry-child-private-path-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let executable = directory.join("perry-private-shell");
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("perry-private-shell");
         std::os::unix::fs::symlink("/bin/sh", &executable).unwrap();
         let state = WorkerProcessState::capture(Some(&[(
             "PATH".into(),
-            directory.to_str().unwrap().into(),
+            directory.path().to_str().unwrap().into(),
         )]));
         std::thread::spawn(move || {
             state.install();

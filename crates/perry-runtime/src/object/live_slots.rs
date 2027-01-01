@@ -3,8 +3,8 @@
 //! `ObjectHeader` carries no `field_count` word: the bound is derived from the object's
 //! immutable ShapeId descriptor. The header is 16 bytes and a two-slot object 40 (#8047).
 
-use super::shapes;
 use super::ObjectHeader;
+use super::shapes;
 
 /// Physical inline capacity, including exact-width declared layout births.
 /// The GC allocation header already owns this fact; no floor or side record.
@@ -59,7 +59,7 @@ pub extern "C" fn perry_object_header_abi_revision() -> u32 {
 /// and a closure, which is most of what `state()` + a small `HashMap<u32, _>`
 /// probe costs, so there is no such memo.
 #[inline(always)]
-pub unsafe fn object_live_slot_count(obj: *const ObjectHeader) -> u32 {
+pub(crate) unsafe fn object_live_slot_count(obj: *const ObjectHeader) -> u32 {
     // Reads the one field through the table's record instead of lifting the
     // whole ~48-byte descriptor to discard all but four bytes of it. This is
     // the bound consulted on essentially every property read and write, and

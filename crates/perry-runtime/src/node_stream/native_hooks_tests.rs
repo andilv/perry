@@ -34,6 +34,10 @@ pub(crate) struct Rot13 {
     final_done: bool,
     reserve: usize,
 }
+/// A fixture codec.
+impl crate::native_payload::Payload for Rot13 {
+    const RELEASE: crate::native_payload::ReleaseKind = crate::native_payload::ReleaseKind::Foreign;
+}
 
 impl Drop for Rot13 {
     fn drop(&mut self) {
@@ -71,13 +75,13 @@ unsafe extern "C" fn rot13_step(payload: *mut std::ffi::c_void, op: &StepIn, out
                 std::slice::from_raw_parts(op.input, op.len)
             };
             let take = (p.step_out / p.expand).max(1).min(input.len());
-            if let Some(bad) = p.fail_byte {
-                if input[..take].contains(&bad) {
-                    out.status = StepStatus::ERROR;
-                    out.code = 7;
-                    out.external_bytes = p.scratch.capacity();
-                    return;
-                }
+            if let Some(bad) = p.fail_byte
+                && input[..take].contains(&bad)
+            {
+                out.status = StepStatus::ERROR;
+                out.code = 7;
+                out.external_bytes = p.scratch.capacity();
+                return;
             }
             p.scratch.extend(rot13_bytes(&input[..take], p.expand));
             out.consumed = take;
@@ -147,12 +151,9 @@ extern "C" fn rot13_proto_transform(
     let mut bytes = Vec::new();
     append_chunk_bytes(chunk, &mut bytes, 0);
     let mut consumed = 0;
-    loop {
-        let Ok(payload) =
-            (unsafe { np::payload_mut_attached::<Rot13>(stream.get_nanbox_f64(), &ROT13_FAMILY) })
-        else {
-            break;
-        };
+    while let Ok(payload) =
+        unsafe { np::payload_mut_attached::<Rot13>(stream.get_nanbox_f64(), &ROT13_FAMILY) }
+    {
         let step_in = StepIn {
             op: StreamOp::WRITE,
             flush_kind: 0,
@@ -348,7 +349,8 @@ fn bytes_of(value: f64) -> Vec<u8> {
 
 fn closure0(info: *const crate::closure::JsFunctionInfo, captures: &[f64]) -> f64 {
     let scope = crate::gc::RuntimeHandleScope::new();
-    let roots: Vec<_> = captures.iter().map(|c| scope.root_nanbox_f64(*c)).collect();
+    let roots: crate::gc::RootedSlice<'_> =
+        captures.iter().map(|c| scope.root_nanbox_f64(*c)).collect();
     let c = js_closure_alloc(info, roots.len() as u32);
     for (i, r) in roots.iter().enumerate() {
         js_closure_set_capture_f64(c, i as u32, r.get_nanbox_f64());
@@ -814,7 +816,11 @@ extern "C" fn destroy_on_first_data(
     log("data");
     if Z4_DESTROYED_IN_DATA.fetch_add(1, Ordering::SeqCst) == 0 {
         let stream = js_closure_get_capture_f64(closure, 0);
-        js_node_stream_method_destroy(handle(stream), f64::from_bits(TAG_UNDEFINED));
+        js_node_stream_method_destroy(
+            handle(stream),
+            f64::from_bits(TAG_UNDEFINED),
+            f64::from_bits(crate::value::TAG_UNDEFINED),
+        );
         // Synchronously after destroy(): the codec is released, before any
         // collection, and no event has been delivered yet.
         let cell = crate::native_payload::stream_hooks_of(stream).map(|(_, cell)| cell);
@@ -1123,24 +1129,70 @@ fn every_stream_sabotage_makes_its_witness_red() {
     }
     let mut table = Vec::new();
     for (fault, witness) in [
-        ("never_park", "node_stream::native_hooks::tests::z1_pipe_backpressure_parks_the_codec_within_hwm_plus_one_step"),
-        ("exhaust_before_park", "node_stream::native_hooks::tests::z2_expanding_input_parks_before_its_input_is_exhausted"),
-        ("pipe_bypass_writing", "node_stream::native_hooks::tests::z3_write_pipe_and_pipeline_give_identical_bytes_and_event_order"),
-        ("release_in_finalizer_only", "node_stream::native_hooks::tests::z4_destroy_in_data_releases_before_gc_and_closes_once_asynchronously"),
-        ("close_sync", "node_stream::native_hooks::tests::z4_destroy_in_data_releases_before_gc_and_closes_once_asynchronously"),
-        ("error_as_end", "node_stream::native_hooks::tests::z5_codec_error_emits_error_then_close_and_fails_the_write"),
-        ("own_methods", "node_stream::native_hooks::tests::z7_payload_stream_owns_only_state_and_its_fields_in_constructor_order"),
-        ("enumerable_state", "node_stream::native_hooks::tests::z7_payload_stream_owns_only_state_and_its_fields_in_constructor_order"),
-        ("hooks_first", "node_stream::native_hooks::tests::z11_subclass_transform_override_wins_and_super_runs_the_codec"),
-        ("skip_release_autodestroy", "gc::tests::native_payload_streams::z8_churn_releases_every_codec_at_completion_and_drops_every_payload"),
-        ("keep_step_closure", "gc::tests::native_payload_streams::z8_churn_releases_every_codec_at_completion_and_drops_every_payload"),
-        // This fault is detected by the from-space poison instrument.
-        #[cfg(perry_gc_instruments)]
-        ("hold_slice_across_push", "gc::tests::native_payload_streams::z9_moving_gc_inside_data_keeps_the_output_correct"),
-        ("drain_after_teardown", "gc::tests::native_payload_streams::z10_worker_exit_with_a_step_queued_runs_no_step"),
-        ("record_trace", "gc::tests::stream_state_record::stream_record_survives_a_moving_collection"),
-        ("record_barrier", "gc::tests::stream_state_record::stream_record_survives_a_moving_collection"),
-        ("record_displaces_alias", "gc::tests::stream_state_record::a_stream_record_and_a_native_this_alias_share_one_word"),
+        (
+            "never_park",
+            "node_stream::native_hooks::tests::z1_pipe_backpressure_parks_the_codec_within_hwm_plus_one_step",
+        ),
+        (
+            "exhaust_before_park",
+            "node_stream::native_hooks::tests::z2_expanding_input_parks_before_its_input_is_exhausted",
+        ),
+        (
+            "pipe_bypass_writing",
+            "node_stream::native_hooks::tests::z3_write_pipe_and_pipeline_give_identical_bytes_and_event_order",
+        ),
+        (
+            "release_in_finalizer_only",
+            "node_stream::native_hooks::tests::z4_destroy_in_data_releases_before_gc_and_closes_once_asynchronously",
+        ),
+        (
+            "close_sync",
+            "node_stream::native_hooks::tests::z4_destroy_in_data_releases_before_gc_and_closes_once_asynchronously",
+        ),
+        (
+            "error_as_end",
+            "node_stream::native_hooks::tests::z5_codec_error_emits_error_then_close_and_fails_the_write",
+        ),
+        (
+            "own_methods",
+            "node_stream::native_hooks::tests::z7_payload_stream_owns_only_state_and_its_fields_in_constructor_order",
+        ),
+        (
+            "enumerable_state",
+            "node_stream::native_hooks::tests::z7_payload_stream_owns_only_state_and_its_fields_in_constructor_order",
+        ),
+        (
+            "hooks_first",
+            "node_stream::native_hooks::tests::z11_subclass_transform_override_wins_and_super_runs_the_codec",
+        ),
+        (
+            "skip_release_autodestroy",
+            "gc::tests::native_payload_streams::z8_churn_releases_every_codec_at_completion_and_drops_every_payload",
+        ),
+        (
+            "keep_step_closure",
+            "gc::tests::native_payload_streams::z8_churn_releases_every_codec_at_completion_and_drops_every_payload",
+        ),
+        (
+            "hold_slice_across_push",
+            "gc::tests::native_payload_streams::z9b_a_chunk_transferred_inside_data_is_read_no_further",
+        ),
+        (
+            "drain_after_teardown",
+            "gc::tests::native_payload_streams::z10_worker_exit_with_a_step_queued_runs_no_step",
+        ),
+        (
+            "record_trace",
+            "gc::tests::stream_state_record::stream_record_survives_a_moving_collection",
+        ),
+        (
+            "record_barrier",
+            "gc::tests::stream_state_record::stream_record_survives_a_moving_collection",
+        ),
+        (
+            "record_displaces_alias",
+            "gc::tests::stream_state_record::a_stream_record_and_a_native_this_alias_share_one_word",
+        ),
     ] {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", witness, "--nocapture", "--test-threads=1"])
@@ -1152,7 +1204,10 @@ fn every_stream_sabotage_makes_its_witness_red() {
             "{witness} must exist"
         );
         let red = !output.status.success();
-        eprintln!("stream sabotage {fault} -> {witness}: {}", if red { "RED" } else { "green" });
+        eprintln!(
+            "stream sabotage {fault} -> {witness}: {}",
+            if red { "RED" } else { "green" }
+        );
         table.push((fault, red));
     }
     let green: Vec<_> = table
@@ -1169,6 +1224,10 @@ fn every_stream_sabotage_makes_its_witness_red() {
 // ─── test seams for the gc witnesses ──────────────────────────────────────
 
 struct LazyCodec;
+/// No state.
+impl crate::native_payload::Payload for LazyCodec {
+    const RELEASE: crate::native_payload::ReleaseKind = crate::native_payload::ReleaseKind::Leaf;
+}
 unsafe extern "C" fn lazy_step(_: *mut std::ffi::c_void, input: &StepIn, output: &mut StepOut) {
     output.consumed = input.len;
     output.status = if input.op == StreamOp::FINAL {

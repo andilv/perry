@@ -1,37 +1,8 @@
 //! Canonical metadata at the generation boundary; no points-to reads.
 use super::*;
 impl Model {
-    fn packet_function(&self, f: FnIdx) -> Identity {
-        let fi = &self.funcs[f as usize];
-        if fi.body_packet.header.identity.0.is_empty() {
-            Identity(fi.module.to_string(), fi.func_id, fi.name.clone())
-        } else {
-            fi.body_packet.header.identity.clone()
-        }
-    }
-
     pub(super) fn packet_rule(&self, rule: &Cons, packet: &BodyPacket) -> String {
         match *rule {
-            Cons::StoreOut {
-                f,
-                dst,
-                reach,
-                via,
-                key,
-                reason,
-                at,
-                to,
-            } => format!(
-                "StoreOut f={:?} dst={:?} reach={:?} via={:?} key={:?} reason={:?} at={:?} to={:?}",
-                self.packet_function(f),
-                dst,
-                reach,
-                via.map(|a| self.atoms[a as usize].clone()),
-                self.packet_key(key),
-                self.reasons.get(reason as usize),
-                self.packet_token(at, packet),
-                self.packet_token(to, packet)
-            ),
             Cons::ProtoKey { key, dst } => format!(
                 "ProtoKey key={:?} dst={:?}",
                 self.atoms[key as usize].clone(),
@@ -41,15 +12,16 @@ impl Model {
                 format!("Load key={:?} dst={:?}", self.packet_key(key), dst)
             }
             Cons::OwnValues { dst, .. } => format!("OwnValues dst={:?}", dst),
+            Cons::JsonOwn { t, .. } => format!("JsonOwn target={:?}", self.packet_token(t, packet)),
             Cons::MapEntryAt { value, dst } => format!("MapEntryAt value={value} dst={dst:?}"),
             Cons::MapKeyed { t, node, get } => format!("MapKeyed t={t} node={node:?} get={get}"),
             Cons::OwnKeys { dst } => format!("OwnKeys dst={:?}", dst),
             Cons::OwnNames { dst } => format!("OwnNames dst={:?}", dst),
             Cons::OwnDescriptor { key, fields } => format!("owndescriptor {key:?} {fields:?}"),
             Cons::OwnDescs { map, rest, dst } => format!("owndescs {map} {rest} {dst}"),
-            Cons::IndexHole => format!("IndexHole"),
+            Cons::IndexHole => "IndexHole".to_string(),
             Cons::IndexHoleIn { key } => format!("IndexHoleIn {key}"),
-            Cons::IndexKept => format!("IndexKept"),
+            Cons::IndexKept => "IndexKept".to_string(),
             Cons::Identity { route } => format!("Identity route={}", route.name()),
             Cons::SameObject {
                 left,
@@ -69,8 +41,7 @@ impl Model {
                 proxy,
             } => format!("ProxyArmTarget {owner} {index} {proxy}"),
             Cons::DeclaredArm { index, kind, dst } => format!("DeclaredArm {index} {kind:?} {dst}"),
-            Cons::Detached => format!("Detached"),
-            Cons::WalkLive => format!("WalkLive"),
+            Cons::Detached => "Detached".to_string(),
             Cons::HasProp { key, idx, dst } => {
                 format!("HasProp key={:?} idx={idx} dst={dst}", self.packet_key(key))
             }
@@ -80,6 +51,7 @@ impl Model {
             Cons::DeleteIdx { idx, reason } => format!("DeleteIdx idx={idx} reason={reason}"),
             Cons::Meta { op, reason } => format!("Meta {op:?} reason={reason}"),
             Cons::LenIndex { lo, hi } => format!("LenIndex {lo} {hi}"),
+            Cons::RestLen { lo, hi } => format!("RestLen {lo} {hi}"),
             Cons::LenPermuted { t } => format!("LenPermuted {t}"),
             Cons::CopyLen { out } => format!("CopyLen {out}"),
             Cons::ClassBindingGet { dst } => format!("ClassBindingGet dst={dst:?}"),
@@ -89,9 +61,7 @@ impl Model {
                 "Store key={:?} src={:?} site={:?}",
                 self.packet_key(key),
                 src,
-                self.stores
-                    .get(site as usize)
-                    .map(|s| (&s.desc, s.birth, s.rooted))
+                self.stores.get(site as usize).map(|s| (&s.desc, s.birth))
             ),
             Cons::Call { call } => format!("Call call={:?}", call),
             Cons::CallThis { call, this } => format!(
@@ -100,7 +70,18 @@ impl Model {
                 self.packet_token(this, packet)
             ),
             Cons::New { call } => format!("New call={:?}", call),
-            Cons::NewProgram { call } => format!("NewProgram call={:?}", call),
+            Cons::NewViewSpecies { call, view } => format!(
+                "NewViewSpecies call={:?} view={:?}",
+                call,
+                self.packet_token(view, packet)
+            ),
+            Cons::NewProgram { call, own: None } => format!("NewProgram call={:?}", call),
+            Cons::NewProgram {
+                call,
+                own: Some(own),
+            } => {
+                format!("NewProgram call={:?} own={:?}", call, own)
+            }
             Cons::FromArrayLike { dst } => format!("FromArrayLike dst={:?}", dst),
             Cons::ReflectNew { call, new_target } => {
                 format!("ReflectNew call={:?} new_target={:?}", call, new_target)
@@ -137,38 +118,6 @@ impl Model {
                 self.reasons.get(reason as usize),
                 self.packet_token(retained, packet)
             ),
-            Cons::HandOver { reason, ctor, arg } => format!(
-                "HandOver reason={:?} ctor={:?} arg={:?}",
-                self.reasons.get(reason as usize),
-                self.packet_token(ctor, packet),
-                arg
-            ),
-            Cons::OwnOnly { f, dst } => {
-                format!("OwnOnly f={:?} dst={:?}", self.packet_function(f), dst)
-            }
-            Cons::CallerValue { dst, reason } => format!(
-                "CallerValue dst={:?} reason={:?}",
-                dst,
-                self.reasons.get(reason as usize)
-            ),
-            Cons::ContractThis {
-                tmpl,
-                reason,
-                statics,
-                this,
-            } => format!(
-                "ContractThis tmpl={:?} reason={:?} statics={:?} this={:?}",
-                self.tmpls[tmpl as usize].display.clone(),
-                self.reasons.get(reason as usize),
-                statics,
-                this
-            ),
-            Cons::OverrideThis { tmpl, key, reason } => format!(
-                "OverrideThis tmpl={:?} key={:?} reason={:?}",
-                self.tmpls[tmpl as usize].display.clone(),
-                self.atoms[key as usize].clone(),
-                self.reasons.get(reason as usize)
-            ),
             Cons::TopIfAny { dst, from, reason } => format!(
                 "TopIfAny dst={:?} from={:?} reason={:?}",
                 dst,
@@ -197,20 +146,34 @@ impl Model {
             Cons::Falsy { dst } => format!("Falsy dst={:?}", dst),
             Cons::NotUndefined { dst } => format!("NotUndefined dst={:?}", dst),
             Cons::NotNull { dst } => format!("NotNull dst={:?}", dst),
-            Cons::RecordEntry { dst } => format!("RecordEntry dst={:?}", dst),
+            Cons::RecordEntry { dst, of } => format!("RecordEntry of={:?} dst={:?}", of, dst),
             Cons::ArrayRecordEntry { dst } => format!("ArrayRecordEntry dst={:?}", dst),
             Cons::SpreadOther { dst } => format!("SpreadOther dst={:?}", dst),
             Cons::SpreadPosSrc { dst } => format!("SpreadPosSrc dst={:?}", dst),
             Cons::EventsPart { part, dst } => format!("EventsPart part={part} dst={:?}", dst),
+            Cons::RestSpread {
+                src,
+                joined,
+                foreign,
+                d,
+                region,
+            } => format!(
+                "RestSpread src={:?} joined={:?} foreign={:?} d={d} region={:?}",
+                src, joined, foreign, region
+            ),
             Cons::SpreadForeign { tm, dst } => {
                 format!("SpreadForeign tm={tm} dst={:?}", dst)
             }
-            Cons::TypeIs { mask, dst } => format!("TypeIs mask={mask:#x} dst={:?}", dst),
+            Cons::StrEqual { strs, dst } => format!("StrEqual {strs} {dst}"),
+            Cons::TypeIs { mask, unknown, dst } => {
+                format!("TypeIs mask={mask:#x} unknown={unknown} dst={:?}", dst)
+            }
             Cons::ProtoObjects { dst } => format!("ProtoObjects dst={:?}", dst),
             Cons::NotRegExp { dst } => format!("NotRegExp dst={:?}", dst),
             Cons::CallableValues { dst } => format!("CallableValues dst={dst:?}"),
             Cons::StackOverride { dst } => format!("StackOverride dst={dst:?}"),
             Cons::NotObjectProto { dst } => format!("NotObjectProto dst={:?}", dst),
+            Cons::PlainProto { ns, dst } => format!("PlainProto ns={ns:?} dst={dst:?}"),
             Cons::MemberOf {
                 src,
                 arr,
@@ -222,6 +185,9 @@ impl Model {
                 "MemberOf src={:?} arr={:?} callee={:?} elems={:?} dst={:?} includes={includes}",
                 src, arr, callee, elems, dst
             ),
+            Cons::Meet { arg, part, dst } => {
+                format!("Meet arg={:?} part={:?} dst={:?}", arg, part, dst)
+            }
             Cons::NotInstance { ns, hook, dst } => {
                 format!("NotInstance ns={ns:?} hook={:?} dst={:?}", hook, dst)
             }
@@ -229,6 +195,7 @@ impl Model {
                 format!("NotBuffer shared={shared} dst={:?}", dst)
             }
             Cons::Objects { dst } => format!("Objects dst={:?}", dst),
+            Cons::KeySplit { split } => format!("KeySplit split={split}"),
             Cons::TypeofObject { function, dst } => {
                 format!("TypeofObject function={function} dst={:?}", dst)
             }
@@ -238,17 +205,27 @@ impl Model {
                 kind,
                 self.reasons.get(reason as usize)
             ),
-            Cons::Miss { key } => format!("Miss key={:?}", self.packet_key(key)),
             Cons::DeleteKey { key, reason } => format!(
                 "DeleteKey key={:?} reason={:?}",
                 self.atoms[key as usize].clone(),
                 self.reasons.get(reason as usize)
             ),
-            Cons::DefineKey { key, data, reason } => format!(
-                "DefineKey key={:?} data={:?} reason={:?}",
+            Cons::NoGetter { key, get } => format!(
+                "NoGetter key={:?} get={:?}",
+                self.atoms[key as usize].clone(),
+                get
+            ),
+            Cons::DefineKey {
+                key,
+                data,
+                reason,
+                en,
+            } => format!(
+                "DefineKey key={:?} data={:?} reason={:?} en={:?}",
                 self.atoms[key as usize].clone(),
                 data,
-                self.reasons.get(reason as usize)
+                self.reasons.get(reason as usize),
+                en
             ),
             Cons::DefineAll {
                 o,
@@ -262,9 +239,7 @@ impl Model {
                 o,
                 descs,
                 value,
-                self.stores
-                    .get(site as usize)
-                    .map(|s| (&s.desc, s.birth, s.rooted)),
+                self.stores.get(site as usize).map(|s| (&s.desc, s.birth)),
                 self.reasons.get(reason as usize)
             ),
             Cons::DefineDesc {
@@ -276,12 +251,10 @@ impl Model {
                 "DefineDesc o={:?} key={:?} site={:?} reason={:?}",
                 o,
                 self.atoms[key as usize].clone(),
-                self.stores
-                    .get(site as usize)
-                    .map(|s| (&s.desc, s.birth, s.rooted)),
+                self.stores.get(site as usize).map(|s| (&s.desc, s.birth)),
                 self.reasons.get(reason as usize)
             ),
-            Cons::AddsKeys => format!("AddsKeys"),
+            Cons::AddsKeys => "AddsKeys".to_string(),
             Cons::Implicit { reason, proto, .. } => format!(
                 "Implicit reason={:?} proto={:?}",
                 self.reasons.get(reason as usize),
@@ -568,11 +541,13 @@ impl Model {
                 o,
                 reason,
                 accessor,
+                en,
             } => format!(
-                "DefineKeyed o={:?} reason={:?} accessor={:?}",
+                "DefineKeyed o={:?} reason={:?} accessor={:?} en={:?}",
                 o,
                 self.reasons.get(reason as usize),
-                accessor
+                accessor,
+                en
             ),
             Cons::DeleteKeyed {
                 o,
@@ -606,9 +581,7 @@ impl Model {
                 "StoreKeyed o={:?} src={:?} site={:?}",
                 o,
                 src,
-                self.stores
-                    .get(site as usize)
-                    .map(|s| (&s.desc, s.birth, s.rooted))
+                self.stores.get(site as usize).map(|s| (&s.desc, s.birth))
             ),
             Cons::StoreIndexed {
                 o,
@@ -620,9 +593,7 @@ impl Model {
                 "StoreIndexed o={:?} src={:?} site={:?} shape={:?}",
                 o,
                 src,
-                self.stores
-                    .get(site as usize)
-                    .map(|s| (&s.desc, s.birth, s.rooted)),
+                self.stores.get(site as usize).map(|s| (&s.desc, s.birth)),
                 self.packet_shape(shape)
             ),
             Cons::DefineAnyKey { o, key, .. } => format!("DefineAnyKey o={:?} key={:?}", o, key),
@@ -646,6 +617,9 @@ impl Model {
             Cons::Plus { str, num, .. } => format!("Plus str={:?} num={:?}", str, num),
             Cons::ArrayLenArg { dst } => format!("ArrayLenArg dst={:?}", dst),
             Cons::CaseMap { dst, upper } => format!("CaseMap dst={:?} upper={upper}", dst),
+            Cons::TextOp { dst, recv, arg, op } => {
+                format!("TextOp dst={dst:?} recv={recv:?} arg={arg:?} op={op:?}")
+            }
             Cons::ConsoleFormat { reason, agg, .. } => {
                 format!("ConsoleFormat reason={reason} agg={:?}", agg)
             }
@@ -666,13 +640,22 @@ impl Model {
                 recv,
                 search,
                 repl,
-            } => format!("StrReplace dst={dst:?} recv={recv:?} search={search:?} repl={repl:?}"),
+                direct,
+            } => format!(
+                "StrReplace dst={dst:?} recv={recv:?} search={search:?} repl={repl:?} direct={direct}"
+            ),
+            Cons::StrSplit { dst, recv, sep } => {
+                format!("StrSplit dst={dst:?} recv={recv:?} sep={sep:?}")
+            }
             Cons::StrIndex {
                 dst,
                 recv,
                 search,
                 last,
             } => format!("StrIndex dst={dst:?} recv={recv:?} search={search:?} last={last}"),
+            Cons::StrAt { dst, recv, key } => {
+                format!("StrAt dst={dst:?} recv={recv:?} key={key:?}")
+            }
             Cons::StrSubstring {
                 dst,
                 recv,
@@ -705,16 +688,10 @@ impl Model {
                 format!("ThisTo origin={:?}", self.packet_token(origin, packet))
             }
             Cons::CallArgs { call } => format!("CallArgs call={:?}", call),
-            Cons::RetInto { call, run } => format!("RetInto call={:?} run={:?}", call, run),
-            Cons::ArgInto { call, run, i } => {
-                format!("ArgInto call={:?} run={:?} i={:?}", call, run, i)
-            }
             Cons::Spread { into, site } => format!(
                 "Spread into={:?} site={:?}",
                 into,
-                self.stores
-                    .get(site as usize)
-                    .map(|s| (&s.desc, s.birth, s.rooted))
+                self.stores.get(site as usize).map(|s| (&s.desc, s.birth))
             ),
             Cons::JsonCopy { dst, site, arr, at } => format!(
                 "JsonCopy dst={dst:?} site={:?} arr={:?} at={at}",
@@ -731,9 +708,7 @@ impl Model {
             Cons::SpreadFrom { src, site, .. } => format!(
                 "SpreadFrom src={:?} site={:?}",
                 self.packet_token(src, packet),
-                self.stores
-                    .get(site as usize)
-                    .map(|s| (&s.desc, s.birth, s.rooted))
+                self.stores.get(site as usize).map(|s| (&s.desc, s.birth))
             ),
             Cons::ThisInst { call, ft } => format!(
                 "ThisInst call={:?} ft={:?}",
@@ -745,7 +720,7 @@ impl Model {
                 call,
                 self.packet_token(f, packet)
             ),
-            Cons::BuiltinCallee => format!("BuiltinCallee"),
+            Cons::BuiltinCallee => "BuiltinCallee".to_string(),
             Cons::ProxyCallee { p } => format!("ProxyCallee p={p}"),
             Cons::HolderStep { key, pass, stop } => format!(
                 "HolderStep key={:?} pass={:?} stop={:?}",

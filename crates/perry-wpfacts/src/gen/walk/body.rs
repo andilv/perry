@@ -18,8 +18,8 @@ impl<'a> Gen<'a> {
         }
         if fn_ctor {
             self.note_fn_phase(fxi, crate::ctor_phase::analyze_fn(f, self.m.ns_pairs));
+            self.note_fn_own(fxi, &f.params, &f.body);
         }
-        self.rooted_stores.extend(crate::rooted::stores(&f.body));
         // DECISIONS 225: a body generation walks once it can run.
         if self.defer_walk(fxi, PendingWalk::Fn(mi, fxi, f, class, ctor_of)) {
             return;
@@ -139,7 +139,7 @@ impl<'a> Gen<'a> {
         } else {
             self.m.raise_of(fxi)
         };
-        let region = std::mem::replace(&mut self.m.gen_region, Some(r));
+        let region = self.m.gen_region.replace(r);
         self.walk_fn_body_inner(mi, fxi, f, class, ctor_of);
         self.m.gen_region = region;
         #[cfg(test)]
@@ -171,13 +171,13 @@ impl<'a> Gen<'a> {
             module: mi,
             f: fxi,
             this: info.this,
-            ret: info.ret,
+            ret: info.rest_ret(),
             class,
             ctor_of,
             new_target: fn_ctor.then_some(fxi),
             fn_ctor,
         };
-        if !f.is_strict && fn_ctor && crate::ctor_phase::body_mentions_this(&f.body) {
+        if !f.is_strict && fn_ctor && crate::ctor_phase::code_reads_this(&f.params, &f.body) {
             // The view belongs to the function's body, like its parameters.
             let prev = std::mem::replace(&mut self.m.cur_fn, fxi);
             fx.this = self.sloppy_this(mi, info.this);
@@ -285,7 +285,19 @@ impl<'a> Gen<'a> {
                 },
             );
         }
+        self.this_views.insert(self.m.cur_fn, view);
         view
+    }
+
+    /// The node whose values `this` has inside function `f`'s own code:
+    /// what OrdinaryCallBindThis bound (ECMA-262 10.2.1.2 steps 5-7). For a
+    /// sloppy function that is `sloppy_this`, not what its callers passed.
+    pub(crate) fn body_this(&self, f: FnIdx) -> NodeId {
+        let passed = self.m.funcs[f as usize].this;
+        match self.this_views.get(&f) {
+            Some(&view) if !self.m.passed_this_sabotage => view,
+            _ => passed,
+        }
     }
 
     pub(crate) fn params(&mut self, fx: &Fx, params: &[perry_hir::Param]) {

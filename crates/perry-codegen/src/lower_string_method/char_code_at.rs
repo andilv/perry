@@ -23,13 +23,13 @@ use crate::lower_string_concat::str_operand_handle_tag_dispatched;
 // `.length` as a single i32 load."
 const STRING_HEADER_UTF16_LEN_OFFSET: &str = "0";
 const STRING_HEADER_BYTE_LEN_OFFSET: &str = "4";
-const STRING_HEADER_SIZE: &str = "20";
+pub(crate) const STRING_HEADER_SIZE: &str = "20";
 /// Bit offset of an SSO string's length byte; must match
 /// `perry-runtime::value::tags::SHORT_STRING_LEN_SHIFT`.
 const SHORT_STRING_LEN_SHIFT: &str = "40";
-/// The high bit of each of an SSO string's five payload bytes. Clear in all
-/// five means the payload is ASCII.
-const SHORT_STRING_HIGH_BITS: &str = "551911719040"; // 0x80_8080_8080
+/// The high bit of each of the five payload bytes, and bit 47, which only a
+/// growing string has. All clear: an inline string whose text is ASCII.
+const SHORT_STRING_HIGH_BITS: &str = "141289400074368"; // 0x8080_8080_8080
 
 /// Inline `s.charCodeAt(i)` for a heap-tagged, all-ASCII receiver.
 ///
@@ -114,9 +114,22 @@ pub(super) fn emit_string_receiver_entry_test(
     recv_box: &str,
     fail_label: &str,
 ) -> String {
+    let (ascii, validated) = emit_heap_string_entry_test(ctx, pre, recv_box, fail_label);
+    ctx.block().and(I1, &ascii, &validated)
+}
+
+/// [`emit_string_receiver_entry_test`] with the header's two answers apart:
+/// `utf16_len == byte_len`, and whether the payload's encoding is validated.
+pub(super) fn emit_heap_string_entry_test(
+    ctx: &mut FnCtx<'_>,
+    pre: &str,
+    recv_box: &str,
+    fail_label: &str,
+) -> (String, String) {
     use crate::nanbox::POINTER_MASK_I64;
     let bits = ctx.block().bitcast_double_to_i64(recv_box);
     let tag = ctx.block().lshr(I64, &bits, "48");
+    // Emitted inline for speed; `value/string_word.rs` is the runtime's copy.
     let is_heap = ctx
         .block()
         .icmp_eq(I64, &tag, crate::nanbox::STRING_TAG_TOP16_I64);
@@ -148,7 +161,7 @@ pub(super) fn emit_string_receiver_entry_test(
     let flags = ctx.block().load(I32, &flags_ptr);
     let validated = ctx.block().and(I32, &flags, "4");
     let validated = ctx.block().icmp_ne(I32, &validated, "0");
-    ctx.block().and(I1, &same_lengths, &validated)
+    (same_lengths, validated)
 }
 
 /// Which character read the inline body answers.
@@ -192,13 +205,14 @@ pub(super) fn lower_char_at_inline_entry(
 
 /// `s[i] === "c"` as an `i1`, for a one-byte `c` ([`Op::IndexIs`]): the guards
 /// of [`lower_char_code_at_inline`], an integral index, and one byte compare.
-/// Everything else reads the property through `js_string_index_get_boxed` and
-/// compares its value.
+/// Everything else reads the property through `entry`
+/// (`index_get::string_index_entry`) and compares its value.
 pub(crate) fn lower_index_is_inline(
     ctx: &mut FnCtx<'_>,
     object: &Expr,
     recv_box: &str,
     idx_d: &str,
+    entry: &str,
     unit: u8,
 ) -> Option<String> {
     debug_assert!(unit.is_ascii());
@@ -207,7 +221,7 @@ pub(crate) fn lower_index_is_inline(
         object,
         recv_box,
         idx_d,
-        Some(("js_string_index_get_boxed", &[idx_d.to_string()], false)),
+        Some((entry, &[idx_d.to_string()], false)),
         Op::IndexIs(unit),
         false,
     )

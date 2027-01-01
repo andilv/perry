@@ -6,10 +6,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::closure::{
-    js_closure_alloc, js_closure_get_capture_f64, js_closure_set_capture_f64, ClosureHeader,
+    ClosureHeader, js_closure_alloc, js_closure_get_capture_f64, js_closure_set_capture_f64,
 };
 
 use super::validate;
+use crate::buffer::bytes::ReadLease;
 
 const TAG_UNDEFINED: u64 = 0x7FFC_0000_0000_0001;
 
@@ -22,8 +23,11 @@ const CAP_MODE: u32 = 4;
 /// What a write's options and source were when it was submitted, which later
 /// changes to those objects do not alter: `SUBMIT_*` bits.
 const CAP_SUBMITTED: u32 = 5;
-const CAPTURE_COUNT: u32 = 6;
-/// The signal, `flush` or `mode` was invalid, or the signal was already
+/// The bytes of a view as they were at the call: a boxed `ReadLease`, or 0.
+/// The caller may transfer or detach the buffer before the turn comes.
+const CAP_HELD: u32 = 6;
+const CAPTURE_COUNT: u32 = 7;
+/// The signal or `mode` was invalid, or the signal was already
 /// aborted: no request was queued. A later abort leaves a submitted request in place.
 const SUBMIT_NONE: u8 = 1;
 /// `flush: true`: the write waits for its open, then fsyncs.
@@ -37,6 +41,10 @@ const MODE_APPEND_CALLBACK: f64 = 2.0;
 const MODE_WRITE_CALLBACK: f64 = 3.0;
 const MODE_UNLINK_PROMISE: f64 = 4.0;
 const MODE_UNLINK_CALLBACK: f64 = 5.0;
+/// The callback forms of a write to a file descriptor, with a `signal` or with
+/// `flush`: node reaches those callbacks from JS, with `this` undefined.
+const MODE_APPEND_CALLBACK_PLAIN: f64 = 6.0;
+const MODE_WRITE_CALLBACK_PLAIN: f64 = 7.0;
 
 crate::perry_thread_local! {
     /// Number of parked writes by decoded path. File-descriptor writes do not
@@ -48,11 +56,23 @@ fn undefined() -> f64 {
     f64::from_bits(TAG_UNDEFINED)
 }
 
-fn is_write_mode(mode: f64) -> bool {
+fn is_append_file_mode(mode: f64) -> bool {
     mode == MODE_APPEND_PROMISE
-        || mode == MODE_WRITE_PROMISE
         || mode == MODE_APPEND_CALLBACK
-        || mode == MODE_WRITE_CALLBACK
+        || mode == MODE_APPEND_CALLBACK_PLAIN
+}
+
+fn is_write_file_mode(mode: f64) -> bool {
+    mode == MODE_WRITE_PROMISE || mode == MODE_WRITE_CALLBACK || mode == MODE_WRITE_CALLBACK_PLAIN
+}
+
+fn is_write_mode(mode: f64) -> bool {
+    is_append_file_mode(mode) || is_write_file_mode(mode)
+}
+
+/// The flag a write opens its path with when the options name none.
+pub(crate) fn default_write_flag(mode: f64) -> &'static str {
+    if is_append_file_mode(mode) { "a" } else { "w" }
 }
 
 fn is_promise_mode(mode: f64) -> bool {
@@ -121,17 +141,17 @@ fn park(path: f64, data: f64, options: f64, sink: f64, mode: f64, provider: &'st
     };
     let options_handle = scope.root_nanbox_f64(options);
     let mut submitted = 0u8;
+    let mut mode = mode;
+    let mut held = 0.0;
     if is_write_mode(mode) {
-        match super::stream::write_file_flush_option(options_handle.get_nanbox_f64()) {
-            Some(true) => submitted |= SUBMIT_FLUSH,
-            Some(false) => {}
-            None => submitted |= SUBMIT_NONE,
+        if super::stream::validate_write_file_options(options_handle.get_nanbox_f64()) {
+            submitted |= SUBMIT_FLUSH;
         }
         if !super::write_mode_option_valid(options_handle.get_nanbox_f64()) {
             submitted |= SUBMIT_NONE;
         }
         if is_promise_mode(mode)
-            && super::stream::is_write_file_iterable_source(data_handle.get_nanbox_f64())
+            && !super::stream::is_direct_write_data(data_handle.get_nanbox_f64())
         {
             submitted |= SUBMIT_ITERABLE;
         }
@@ -139,6 +159,21 @@ fn park(path: f64, data: f64, options: f64, sink: f64, mode: f64, provider: &'st
         if super::stream::write_file_signal_stops_submission(options_handle.get_nanbox_f64()) {
             submitted |= SUBMIT_NONE;
         }
+        if submitted & SUBMIT_FLUSH != 0
+            || super::numeric_fd_value(path_handle.get_nanbox_f64()).is_some()
+            || unsafe { super::options_field_value(options_handle.get_nanbox_f64(), b"signal") }
+                .is_some_and(|signal| !signal.is_undefined())
+        {
+            mode = match mode {
+                MODE_APPEND_CALLBACK => MODE_APPEND_CALLBACK_PLAIN,
+                MODE_WRITE_CALLBACK => MODE_WRITE_CALLBACK_PLAIN,
+                _ => mode,
+            };
+        }
+    }
+    if is_write_mode(mode) {
+        held = super::stream::hold_view_bytes(data_handle.get_nanbox_f64())
+            .map_or(0.0, |bytes| Box::into_raw(Box::new(bytes)) as usize as f64);
     }
     let closure = js_closure_alloc(crate::fn_info!(perform_deferred_fs_op, 0), CAPTURE_COUNT);
     js_closure_set_capture_f64(closure, CAP_PATH, path_handle.get_nanbox_f64());
@@ -147,6 +182,7 @@ fn park(path: f64, data: f64, options: f64, sink: f64, mode: f64, provider: &'st
     js_closure_set_capture_f64(closure, CAP_SINK, sink_handle.get_nanbox_f64());
     js_closure_set_capture_f64(closure, CAP_MODE, mode);
     js_closure_set_capture_f64(closure, CAP_SUBMITTED, f64::from(submitted));
+    js_closure_set_capture_f64(closure, CAP_HELD, held);
     // Zero delay: the operation runs on the next turn of whichever loop is
     // driving — the generated event loop, or the poll loop an `await` spins.
     // A pending callback timer is a live event source, so a program that ends
@@ -226,16 +262,76 @@ fn park_promise(path: f64, data: f64, options: f64, mode: f64) -> f64 {
 
 /// `fs.promises.appendFile(path, data[, options])`.
 pub(crate) fn defer_append_file_promise(path: f64, data: f64, options: f64) -> f64 {
-    validate::validate_path_or_fd("path", path, "write");
-    validate::validate_string_or_object_options("options", options);
-    park_promise(path, data, options, MODE_APPEND_PROMISE)
+    defer_file_write_promise(path, data, options, MODE_APPEND_PROMISE)
 }
 
 /// `fs.promises.writeFile(path, data[, options])`.
 pub(crate) fn defer_write_file_promise(path: f64, data: f64, options: f64) -> f64 {
-    validate::validate_path_or_fd("path", path, "write");
-    validate::validate_string_or_object_options("options", options);
-    park_promise(path, data, options, MODE_WRITE_PROMISE)
+    defer_file_write_promise(path, data, options, MODE_WRITE_PROMISE)
+}
+
+fn defer_file_write_promise(path: f64, data: f64, options: f64, mode: f64) -> f64 {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let path = scope.root_nanbox_f64(path);
+    let data = scope.root_nanbox_f64(data);
+    let options = scope.root_nanbox_f64(options);
+    validate::validate_path_or_fd("path", path.get_nanbox_f64(), "write");
+    options.set_nanbox_f64(validate::validate_string_or_object_options(
+        "options",
+        options.get_nanbox_f64(),
+    ));
+    super::stream::validate_write_file_source(data.get_nanbox_f64());
+    let (path, data, options) = (
+        path.get_nanbox_f64(),
+        data.get_nanbox_f64(),
+        options.get_nanbox_f64(),
+    );
+    // A FileHandle is in use from the call on, so that its `close()` waits.
+    if super::filehandle_object_fd(path).is_some() {
+        return write_file_to_handle(path, data, options);
+    }
+    park_promise(path, data, options, mode)
+}
+
+/// `writeFile` and `appendFile` of a FileHandle: both write at its position.
+/// What an option getter or the iterable throws rejects the promise too.
+pub(crate) fn write_file_to_handle(target: f64, data: f64, options: f64) -> f64 {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let target = scope.root_nanbox_f64(target);
+    let data = scope.root_nanbox_f64(data);
+    let options = scope.root_nanbox_f64(options);
+    let sink = scope.root_nanbox_f64(crate::value::js_nanbox_pointer(
+        crate::promise::js_promise_new() as i64,
+    ));
+    let written = crate::exception::catch_js_throw(|| {
+        let started = super::try_start_deferred_write_file(
+            target.get_nanbox_f64(),
+            data.get_nanbox_f64(),
+            options.get_nanbox_f64(),
+            sink.get_nanbox_f64(),
+            MODE_WRITE_PROMISE,
+            None,
+        )?;
+        if !started {
+            unsafe {
+                super::stream::write_file_path_or_fd(
+                    target.get_nanbox_f64(),
+                    data.get_nanbox_f64(),
+                    options.get_nanbox_f64(),
+                    "a",
+                    None,
+                    true,
+                    false,
+                )?;
+            }
+        }
+        Ok(started)
+    });
+    match written.and_then(|written| written) {
+        Ok(true) => sink.get_nanbox_f64(),
+        Ok(false) => super::promise_undefined_fs(),
+        Err(err) => super::promise_rejected_fs(err),
+    }
 }
 
 /// `fs.promises.unlink(path)` when a write to `path` is already parked.
@@ -252,7 +348,7 @@ pub(crate) fn defer_append_file_callback(
     callback: *const ClosureHeader,
 ) {
     validate::validate_path_or_fd("path", path, "write");
-    validate::validate_string_or_object_options("options", options);
+    let options = validate::validate_string_or_object_options("options", options);
     park(
         path,
         data,
@@ -271,7 +367,7 @@ pub(crate) fn defer_write_file_callback(
     callback: *const ClosureHeader,
 ) {
     validate::validate_path_or_fd("path", path, "write");
-    validate::validate_string_or_object_options("options", options);
+    let options = validate::validate_string_or_object_options("options", options);
     park(
         path,
         data,
@@ -322,6 +418,7 @@ extern "C" fn perform_deferred_fs_op(
     let data_handle = scope.root_nanbox_f64(js_closure_get_capture_f64(closure, CAP_DATA));
     let options_handle = scope.root_nanbox_f64(js_closure_get_capture_f64(closure, CAP_OPTIONS));
     let sink_handle = scope.root_nanbox_f64(js_closure_get_capture_f64(closure, CAP_SINK));
+    let held = take_held(js_closure_get_capture_f64(closure, CAP_HELD));
     let pending_path = if is_write_mode(mode) {
         path_key(path_handle.get_nanbox_f64())
     } else {
@@ -354,19 +451,19 @@ extern "C" fn perform_deferred_fs_op(
         let path = path_handle.get_nanbox_f64();
         let data = data_handle.get_nanbox_f64();
         let options = options_handle.get_nanbox_f64();
-        if mode == MODE_WRITE_PROMISE || mode == MODE_WRITE_CALLBACK {
-            if super::try_start_deferred_write_file(
+        if is_write_mode(mode)
+            && super::try_start_deferred_write_file(
                 path,
                 data,
                 options,
                 sink_handle.get_nanbox_f64(),
                 mode,
                 pending_path.clone(),
-            )? {
-                return Ok(true);
-            }
+            )?
+        {
+            return Ok(true);
         }
-        perform_effect(mode, path, data, options).map(|()| false)
+        perform_effect(mode, path, data, options, held.as_deref(), true).map(|()| false)
     });
     let error = match outcome {
         Ok(Ok(true)) => return undefined(),
@@ -382,16 +479,34 @@ extern "C" fn perform_deferred_fs_op(
     undefined()
 }
 
+fn take_held(ticket: f64) -> Option<Box<ReadLease>> {
+    let held = ticket as usize as *mut ReadLease;
+    // Each parked operation is performed once, on its turn or at exit.
+    (!held.is_null()).then(|| unsafe { Box::from_raw(held) })
+}
+
 /// The operation's effect on the file system, without settling its sink.
-fn perform_effect(mode: f64, path: f64, data: f64, options: f64) -> Result<(), f64> {
-    if mode == MODE_APPEND_PROMISE || mode == MODE_APPEND_CALLBACK {
-        // Append retains its existing error contract; only writeFile owns this consumer.
-        let _ = super::js_fs_append_file_sync_options(path, data, options);
-        Ok(())
-    } else if mode == MODE_UNLINK_PROMISE || mode == MODE_UNLINK_CALLBACK {
-        unsafe { super::js_fs_unlink_result(path).map_err(|error| error.value()) }
-    } else {
-        unsafe { super::write_file_path_or_fd_result(path, data, options) }
+fn perform_effect(
+    mode: f64,
+    path: f64,
+    data: f64,
+    options: f64,
+    held: Option<&ReadLease>,
+    check_signal: bool,
+) -> Result<(), f64> {
+    if mode == MODE_UNLINK_PROMISE || mode == MODE_UNLINK_CALLBACK {
+        return unsafe { super::js_fs_unlink_result(path).map_err(|error| error.value()) };
+    }
+    unsafe {
+        super::stream::write_file_path_or_fd(
+            path,
+            data,
+            options,
+            default_write_flag(mode),
+            held.map(|bytes| &**bytes),
+            check_signal,
+            false,
+        )
     }
 }
 
@@ -420,10 +535,11 @@ static EXIT_DRAIN: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
 fn drain_parked() {
     let scope = crate::gc::RuntimeHandleScope::new();
-    let parked: Vec<_> = crate::timer::take_native_turns(perform_deferred_fs_op as *const u8)
-        .into_iter()
-        .map(|closure| scope.root_raw_const_ptr(closure as *const ClosureHeader))
-        .collect();
+    let parked: crate::gc::RootedSlice<'_> =
+        crate::timer::take_native_turns(perform_deferred_fs_op as *const u8)
+            .into_iter()
+            .map(|closure| scope.root_raw_const_ptr(closure as *const ClosureHeader))
+            .collect();
     // A throw (an options getter) skips only its own operation.
     for handle in &parked {
         let _ = crate::exception::catch_js_throw(|| perform_at_exit(handle));
@@ -445,111 +561,54 @@ fn perform_at_exit(handle: &crate::gc::RuntimeHandle<'_>) -> Result<(), f64> {
             capture(CAP_PATH),
             capture(CAP_DATA),
             capture(CAP_OPTIONS),
+            None,
+            false,
         );
     }
+    let held = take_held(capture(CAP_HELD));
     let submitted = capture(CAP_SUBMITTED) as u8;
     if submitted & SUBMIT_NONE != 0 {
         return Ok(());
     }
     // A file descriptor has no open: node's first request is the write itself.
     let to_fd = super::numeric_fd_value(capture(CAP_PATH)).is_some();
-    let open_only =
-        match super::stream::direct_write_data_len(capture(CAP_DATA), capture(CAP_OPTIONS)) {
-            Some(len) => {
-                !to_fd
-                    && (submitted & SUBMIT_FLUSH != 0
-                        || (is_promise_mode(mode) && len > PROMISE_ONE_REQUEST_BYTES))
-            }
-            // Only the promise form reads an iterable; the callback form rejects it.
-            None if submitted & SUBMIT_ITERABLE != 0 => true,
-            None => return Ok(()),
-        };
+    let len = match &held {
+        Some(bytes) => Some(bytes.len()),
+        None => super::stream::direct_write_data_len(capture(CAP_DATA), capture(CAP_OPTIONS)),
+    };
+    let open_only = match len {
+        Some(len) => {
+            !to_fd
+                && (submitted & SUBMIT_FLUSH != 0
+                    || (is_promise_mode(mode) && len > PROMISE_ONE_REQUEST_BYTES))
+        }
+        // Only the promise form reads an iterable; the callback form rejects it.
+        None if submitted & SUBMIT_ITERABLE != 0 => true,
+        None => return Ok(()),
+    };
     if open_only {
         open_for_write(mode, capture(CAP_PATH), capture(CAP_OPTIONS));
-        Ok(())
-    } else if mode == MODE_WRITE_PROMISE || mode == MODE_WRITE_CALLBACK {
-        unsafe {
-            super::stream::write_file_submitted_at_exit(
-                capture(CAP_PATH),
-                capture(CAP_DATA),
-                capture(CAP_OPTIONS),
-            )
-        }
-    } else {
-        perform_effect(
-            mode,
-            capture(CAP_PATH),
-            capture(CAP_DATA),
-            capture(CAP_OPTIONS),
-        )
+        return Ok(());
     }
+    perform_effect(
+        mode,
+        capture(CAP_PATH),
+        capture(CAP_DATA),
+        capture(CAP_OPTIONS),
+        held.as_deref(),
+        false,
+    )
 }
 
 /// The open a write to a path starts with: `w` truncates, `a` creates.
 fn open_for_write(mode: f64, path: f64, options: f64) {
-    let Some(path) = (unsafe { super::decode_path_value(path) }) else {
-        return;
-    };
-    // The option reads can allocate, and a collection can move `options`.
     let scope = crate::gc::RuntimeHandleScope::new();
     let options = scope.root_nanbox_f64(options);
-    let append = mode == MODE_APPEND_PROMISE || mode == MODE_APPEND_CALLBACK;
-    if let Some(bits) = numeric_open_flags(options.get_nanbox_f64()) {
-        open_with_flag_bits(
-            path.as_path(),
-            bits,
-            super::write_mode_from_options(options.get_nanbox_f64()),
-        );
-        return;
-    }
-    let flag = super::file_options_flag(options.get_nanbox_f64(), if append { "a" } else { "w" });
-    // node's `stringToFlags` aliases; the sync forms open the same way. Only
-    // an open that creates or truncates changes the file: `r`, `r+` and any
-    // other flag leave it as it was.
-    let flag = match flag.as_str() {
-        "a" | "as" | "sa" => "a",
-        "a+" | "as+" | "sa+" => "a+",
-        "ax" | "xa" => "ax",
-        "ax+" | "xa+" => "ax+",
-        "w" => "w",
-        "w+" => "w+",
-        "wx" | "xw" => "wx",
-        "wx+" | "xw+" => "wx+",
-        _ => return,
-    };
-    let file_mode = super::write_mode_from_options(options.get_nanbox_f64());
-    let _ = super::open_file_for_write_flag(&path, flag, file_mode);
-}
-
-/// A numeric `flag` / `flags` option: node passes the bits to `open(2)` as is.
-fn numeric_open_flags(options: f64) -> Option<i32> {
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let options = scope.root_nanbox_f64(options);
-    let field =
-        |name: &[u8]| unsafe { super::options_number_field(options.get_nanbox_f64(), name) };
-    field(b"flag")
-        .or_else(|| field(b"flags"))
-        .map(|bits| bits as i32)
-}
-
-/// The open those bits ask for, closed at once: only `O_CREAT` and `O_TRUNC`
-/// change the file.
-#[cfg(unix)]
-fn open_with_flag_bits(path: &std::path::Path, bits: i32, mode: Option<u32>) {
-    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
-        return;
-    };
-    let mode = mode.unwrap_or(0o666) as libc::c_uint;
-    let fd = unsafe { libc::open(path.as_ptr(), bits | libc::O_CLOEXEC, mode) };
-    if fd >= 0 {
-        unsafe { libc::close(fd) };
+    if let Some(path) = unsafe { super::decode_path_value(path) } {
+        let options = options.get_nanbox_f64();
+        let _ = super::open_file_for_write(&path, options, default_write_flag(mode));
     }
 }
-
-// shortcut: numeric flags at exit are skipped off unix, which never loses
-// data; map them to `OpenOptions` if a Windows exit case needs the open.
-#[cfg(not(unix))]
-fn open_with_flag_bits(_path: &std::path::Path, _bits: i32, _mode: Option<u32>) {}
 
 pub(crate) fn complete_deferred_write(
     sink: f64,
@@ -574,7 +633,13 @@ pub(crate) fn complete_deferred_write(
         }
     } else {
         let callback = callback_from_sink(sink.get_nanbox_f64());
-        if !callback.is_null() {
+        if !callback.is_null() && (mode == MODE_APPEND_CALLBACK || mode == MODE_WRITE_CALLBACK) {
+            let error = error.map(|error| error.get_nanbox_f64());
+            super::callbacks::call_request_cb(
+                callback,
+                error.unwrap_or(f64::from_bits(crate::value::TAG_NULL)),
+            );
+        } else if !callback.is_null() {
             match error {
                 None => super::callbacks::call_cb0(callback),
                 Some(error) => unsafe {

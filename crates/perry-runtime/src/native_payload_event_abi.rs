@@ -74,15 +74,8 @@ unsafe fn emit_span_rooted(
 }
 
 fn event_exception(error: f64) -> f64 {
-    let scope = crate::gc::RuntimeHandleScope::new();
-    let error = scope.root_nanbox_f64(error);
-    match crate::exception::catch_js_throw(|| {
-        crate::os_hook_slots::emit_process_event("uncaughtException", &[error.get_nanbox_f64()])
-    }) {
-        Ok(true) => f64::from_bits(crate::value::TAG_UNDEFINED),
-        Ok(false) => crate::exception::exit_on_uncaught(error.get_nanbox_f64()),
-        Err(error) => crate::exception::exit_on_uncaught(error),
-    }
+    crate::os_hook_slots::emit_process_uncaught_exception(error);
+    f64::from_bits(crate::value::TAG_UNDEFINED)
 }
 
 /// An `'error'` event no listener takes, raised from a native completion:
@@ -103,6 +96,9 @@ pub extern "C" fn js_perry_event_get(owner: f64, key: f64) -> f64 {
 /// [`js_perry_event_get`] with the primitive a throwing getter reads as.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_perry_event_get_or(owner: f64, key: f64, thrown: f64) -> f64 {
+    if let Some(value) = crate::node_stream::own_plain_value(owner, key) {
+        return value;
+    }
     let scope = crate::gc::RuntimeHandleScope::new();
     let owner = scope.root_nanbox_f64(owner);
     let key = scope.root_nanbox_f64(key);
@@ -292,7 +288,7 @@ pub unsafe extern "C" fn js_perry_event_call_in_resource(
     let args = scope.root_nanbox_f64_slice(args);
     let mut values = Vec::with_capacity(args.len());
     match crate::async_hook_slots::owned_provider_scope(resource.get_nanbox_f64(), || {
-        // A before hook may move arguments. Read the rooted slots after it;
+        // Entering the scope may allocate. Read the rooted slots after it;
         // keep the owning Vec outside the JS exception boundary.
         values.extend(args.iter().map(|arg| arg.get_nanbox_f64()));
         crate::closure::native_call_value_this(
@@ -326,4 +322,60 @@ mod keepalive {
     #[used(compiler)]
     static CALL_IN: unsafe extern "C" fn(f64, f64, f64, *const f64, usize) -> f64 =
         js_perry_event_call_in_resource;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "C" fn answer(
+        _: *const crate::closure::ClosureHeader,
+        _: crate::closure::JsThis,
+    ) -> f64 {
+        7.0
+    }
+
+    /// An own value is read directly; a getter, an inherited value and a
+    /// missing one are the general Get's.
+    #[test]
+    fn a_get_of_an_event_callback_answers_as_the_language_does() {
+        crate::gc::initialize_runtime_fixture();
+        let _no_move = crate::gc::GcSuppressScope::new();
+        let name = |text: &[u8]| crate::string::intern_ascii_literal(text);
+        let key = |text: &[u8]| {
+            f64::from_bits(crate::value::JSValue::string_ptr(name(text) as *mut _).bits())
+        };
+        let boxed =
+            |obj: *mut crate::object::ObjectHeader| crate::value::js_nanbox_pointer(obj as i64);
+        let proto = crate::object::js_object_alloc(0, 2);
+        crate::object::js_object_set_field_by_name(proto, name(b"inherited"), 3.0);
+        let owner = crate::object::js_object_create(boxed(proto));
+        let obj = crate::value::js_nanbox_get_pointer(owner) as *mut crate::object::ObjectHeader;
+        crate::object::js_object_set_field_by_name(obj, name(b"own"), 5.0);
+        assert_eq!(
+            crate::node_stream::own_plain_value(owner, key(b"own")),
+            Some(5.0)
+        );
+        assert_eq!(js_perry_event_get(owner, key(b"own")), 5.0);
+        assert_eq!(js_perry_event_get(owner, key(b"inherited")), 3.0);
+        assert_eq!(
+            js_perry_event_get(owner, key(b"missing")).to_bits(),
+            undefined().to_bits()
+        );
+        let getter = crate::closure::js_closure_alloc(crate::fn_info!(answer, 0), 0);
+        crate::object::install_fresh_accessor_property(
+            obj as usize,
+            "getter".into(),
+            crate::object::AccessorDescriptor {
+                get: crate::value::js_nanbox_pointer(getter as i64).to_bits(),
+                set: 0,
+            },
+            crate::object::PropertyAttrs::new(true, true, true),
+        );
+        assert_eq!(
+            crate::node_stream::own_plain_value(owner, key(b"getter")),
+            None
+        );
+        assert_eq!(js_perry_event_get(owner, key(b"getter")), 7.0);
+    }
 }

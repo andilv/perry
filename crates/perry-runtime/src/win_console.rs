@@ -17,10 +17,10 @@ use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Console::{
-    GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle, SetConsoleMode,
     CONSOLE_SCREEN_BUFFER_INFO, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
-    ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_ERROR_HANDLE,
-    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode,
+    GetConsoleScreenBufferInfo, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+    STD_OUTPUT_HANDLE, SetConsoleMode,
 };
 
 /// Saved cooked-mode console mode for the stdin handle. Set on the first
@@ -177,10 +177,10 @@ pub fn window_size(fd: i32) -> Option<(i32, i32)> {
 /// on the console's automatic NL→CRNL return.
 pub fn enable_vt_output() {
     for handle in [stdout_handle(), stderr_handle()].into_iter().flatten() {
-        if let Some(mode) = console_mode(handle) {
-            if mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0 {
-                let _ = set_console_mode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-            }
+        if let Some(mode) = console_mode(handle)
+            && mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0
+        {
+            let _ = set_console_mode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
         }
     }
 }

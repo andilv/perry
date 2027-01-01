@@ -235,8 +235,7 @@ pub(super) unsafe fn array_own_key_present(
     if index >= (*arr).capacity {
         return false;
     }
-    let elements =
-        crate::array::array_elements_ptr(arr as *const crate::array::ArrayHeader) as *const u64;
+    let elements = crate::array::array_elements_ptr(arr) as *const u64;
     std::ptr::read(elements.add(index as usize)) != crate::value::TAG_HOLE
 }
 
@@ -262,7 +261,7 @@ pub(super) unsafe fn buffer_own_key_present(
     let Some(index) = super::canonical_array_index(key_name) else {
         return false;
     };
-    index < crate::buffer::store::raw_length(buf as usize)
+    (index as usize) < crate::buffer::store::length(buf as usize)
 }
 
 #[cfg(test)]

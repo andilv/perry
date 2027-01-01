@@ -30,6 +30,7 @@
 
 use super::*;
 use crate::codegen_abi::LayoutWord;
+use crate::object::native_module::MethodBody;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// How one slot of a template's final class-object shape is filled.
@@ -44,6 +45,9 @@ enum Fill {
     /// closure-convention entry (its `JsFunctionInfo`), at home in the class
     /// object.
     Method(usize),
+    /// The pair of this ClassBody static accessor, its halves at home in the
+    /// class object. Its raw entries are the class's registration.
+    Accessor,
     /// The evaluation's pinned parent (`__perry_parent_class`).
     Parent,
 }
@@ -104,6 +108,7 @@ const TAG_NAME: u64 = 2;
 const TAG_METHOD: u64 = 3;
 const TAG_PARENT: u64 = 4;
 const TAG_CONSTRUCTOR: u64 = 5;
+const TAG_ACCESSOR: u64 = 6;
 
 #[thread_local]
 static THREAD_TOKEN: std::cell::Cell<u64> = std::cell::Cell::new(0);
@@ -125,7 +130,7 @@ impl TemplateCell {
     /// The cell at `ptr`, when it is one: non-null, with a length that holds
     /// its fixed words.
     pub(crate) unsafe fn from_ptr(ptr: *const u64) -> Option<Self> {
-        if ptr.is_null() || (ptr as usize) % std::mem::align_of::<AtomicU64>() != 0 {
+        if ptr.is_null() || !(ptr as usize).is_multiple_of(std::mem::align_of::<AtomicU64>()) {
             return None;
         }
         let cell = TemplateCell(ptr as *const AtomicU64);
@@ -180,6 +185,7 @@ impl TemplateCell {
             TAG_NAME => Fill::Name,
             TAG_METHOD => Fill::Method(value as usize),
             TAG_PARENT => Fill::Parent,
+            TAG_ACCESSOR => Fill::Accessor,
             _ => Fill::Bits(value),
         }
     }
@@ -366,13 +372,13 @@ pub(crate) const CTOR_CAPS_KEY: &[u8] = b"__perry_ctor_caps";
 /// A static method's own function object for one evaluation: it runs the
 /// declaration's closure-convention entry `code`; its one capture, its home
 /// class object, is installed next with [`set_static_method_home`].
-pub(super) unsafe fn static_method_value(code: usize) -> *mut crate::closure::ClosureHeader {
+pub(crate) unsafe fn static_method_value(code: usize) -> *mut crate::closure::ClosureHeader {
     crate::closure::js_closure_alloc(code as *const crate::closure::JsFunctionInfo, 1)
 }
 
 /// Give `f`, fresh from [`static_method_value`] with no allocation since,
 /// its home class object `home` (NaN-boxed).
-pub(super) unsafe fn set_static_method_home(f: *mut crate::closure::ClosureHeader, home: f64) {
+pub(crate) unsafe fn set_static_method_home(f: *mut crate::closure::ClosureHeader, home: f64) {
     crate::closure::closure_install_boxed_captures(f, &[home.to_bits()]);
 }
 
@@ -544,19 +550,19 @@ fn class_evaluation_object_impl(
 ) -> i64 {
     let scope = crate::gc::RuntimeHandleScope::new();
     let parent = scope.root_nanbox_f64(parent);
-    if let (Some(cell), Some((final_shape, fills, has_parent))) = (cell, template) {
-        if has_parent == (parent.get_nanbox_f64().to_bits() != crate::value::TAG_UNDEFINED) {
-            return unsafe {
-                class_object_in_template_shape(
-                    template_class_id,
-                    field_count,
-                    LayoutWord(final_shape),
-                    cell,
-                    fills,
-                    parent.get_nanbox_f64(),
-                )
-            } as i64;
-        }
+    if let (Some(cell), Some((final_shape, fills, has_parent))) = (cell, template)
+        && has_parent == (parent.get_nanbox_f64().to_bits() != crate::value::TAG_UNDEFINED)
+    {
+        return unsafe {
+            class_object_in_template_shape(
+                template_class_id,
+                field_count,
+                LayoutWord(final_shape),
+                cell,
+                fills,
+                parent.get_nanbox_f64(),
+            )
+        } as i64;
     }
     let obj = crate::object::js_object_alloc(template_class_id, field_count);
     // Named while still an ordinary object: an own-key add to a class object
@@ -632,6 +638,13 @@ unsafe fn class_object_in_template_shape(
     crate::object::field_get_set::note_private_template_evaluated(class_id);
     crate::object::class_registry::class_object_value_root_store(class_id, obj);
     let class = scope.root_raw_mut_ptr(obj);
+    let key_name = |slot: usize| {
+        class.with_const_ptr::<ObjectHeader, _>(|class| {
+            let stored = crate::object::object_keys(class).get(slot as u32);
+            let mut short = [0u8; crate::value::SHORT_STRING_MAX_LEN];
+            crate::string::js_string_key_bytes(stored, &mut short).map(|bytes| bytes.to_vec())
+        })
+    };
     for slot in 0..fills {
         let bits = match cell.class_fill(slot) {
             // Written with the allocation above.
@@ -644,15 +657,7 @@ unsafe fn class_object_in_template_shape(
                     crate::value::TAG_UNDEFINED
                 } else {
                     let f = scope.root_raw_mut_ptr(f);
-                    let name = class.with_const_ptr::<ObjectHeader, _>(|class| {
-                        let stored = crate::object::object_keys(class as *const ObjectHeader)
-                            .get(slot as u32);
-                        let mut short = [0u8; crate::value::SHORT_STRING_MAX_LEN];
-                        unsafe {
-                            crate::string::js_string_key_bytes(stored, &mut short)
-                                .map(|bytes| bytes.to_vec())
-                        }
-                    });
+                    let name = key_name(slot);
                     // Home first: the name gives the closure its own-property
                     // bag, ending the fresh pointer-free birth the home install
                     // requires.
@@ -671,6 +676,25 @@ unsafe fn class_object_in_template_shape(
                         crate::value::js_nanbox_pointer(f as i64).to_bits()
                     })
                 }
+            }
+            Fill::Accessor => {
+                use super::super::class_registry as registry;
+                let name = key_name(slot).unwrap_or_default();
+                let home = class.with_const_ptr::<ObjectHeader, _>(|class| {
+                    crate::value::js_nanbox_pointer(class as i64)
+                });
+                // The declaration is the class's for good: a recorded one is
+                // still registered.
+                let pair = registry::evaluation_static_accessor(
+                    home,
+                    &name,
+                    registry::class_registered_static_accessor_ptrs_bytes(class_id, &name)
+                        .unwrap_or_default(),
+                    registry::class_own_setter_length_bytes(class_id, &name, true),
+                    crate::object::accessor_pair::Accessor::default(),
+                );
+                let pair = crate::object::accessor_pair::pair_new(pair);
+                crate::value::js_nanbox_pointer(pair as i64).to_bits()
             }
             Fill::Parent => {
                 // `js_class_evaluation_object`'s ordering rule: arm before
@@ -746,19 +770,19 @@ unsafe fn record_class_object_template(
             saw_parent = true;
             Fill::Parent
         } else if let Some(name) = statics.iter().find(|name| is(name)) {
-            // A static method's own function object (a static accessor of
-            // this name leaves an accessor, which no template records).
-            let Some(code) =
-                super::super::class_registry::parent_static::class_own_static_method_code_bytes(
-                    class_id, name,
-                )
-            else {
-                return;
-            };
-            if !static_method_value_runs(bits, code, obj) {
-                return;
+            // A static method's own function object, or an accessor's pair.
+            match super::super::class_registry::parent_static::class_own_static_method_code_bytes(
+                class_id, name,
+            ) {
+                Some(code) if static_method_value_runs(bits, code, obj) => Fill::Method(code),
+                None if crate::object::key_attrs::object_key_entry(obj, name)
+                    & crate::object::key_attrs::ENTRY_ACCESSOR
+                    != 0 =>
+                {
+                    Fill::Accessor
+                }
+                _ => return,
             }
-            Fill::Method(code)
         } else if (is(b"length") || is(b"name")) && bits == crate::value::TAG_UNDEFINED {
             // The placeholder a static field of this name stores over.
             if static_field_mask == 0 {
@@ -787,6 +811,7 @@ unsafe fn record_class_object_template(
             Fill::Bits(bits) => (TAG_BITS, bits),
             Fill::Name => (TAG_NAME, 0),
             Fill::Method(code) => (TAG_METHOD, code as u64),
+            Fill::Accessor => (TAG_ACCESSOR, 0),
             Fill::Parent => (TAG_PARENT, 0),
         };
         cell.set(W_FILLS + 2 * i, tag);
@@ -951,11 +976,13 @@ pub(crate) unsafe fn evaluation_method_value_bytes(
             crate::object::native_module::class_method_declaration_value_bytes(
                 class,
                 name,
-                decl.code as usize,
-                decl.param_count,
-                decl.has_synthetic_arguments(),
-                decl.has_rest(),
-                0,
+                MethodBody {
+                    body: decl.code as usize,
+                    params: decl.param_count,
+                    synthetic: decl.has_synthetic_arguments(),
+                    rest: decl.has_rest(),
+                    entry: 0,
+                },
                 true,
             ),
         );
@@ -983,9 +1010,9 @@ pub(crate) unsafe fn prototype_from_template<'s>(
 ) -> Option<crate::gc::RuntimeHandle<'s>> {
     let cell = class_object_template_cell(class)?;
     let (field_count, final_shape, fills, proto_id) = cell.proto_template()?;
-    if crate::object::shapes::stable_declared_linked_proto_id(class_id, parent_proto)
-        != Some(proto_id)
-    {
+    // The prototype object is no instance of the class: its link has the
+    // class-less identity.
+    if crate::object::shapes::stable_function_link_identity(parent_proto) != Some(proto_id) {
         return None;
     }
     #[cfg(test)]
@@ -994,7 +1021,10 @@ pub(crate) unsafe fn prototype_from_template<'s>(
     // returned, and a handle cannot outlive the scope that rooted it.
     let class = out.root_raw_mut_ptr(class);
     let parent = out.root_nanbox_u64(parent_proto);
-    let proto = out.root_raw_mut_ptr(crate::object::js_object_alloc(class_id, field_count));
+    let proto = out.root_raw_mut_ptr(crate::object::js_object_alloc(
+        crate::object::class_registry::holder_id(class_id),
+        field_count,
+    ));
     // The links `class_evaluation_prototype_value` makes, written into the
     // prototype's meta record directly: its evaluation (lexical owner) and its
     // [[Prototype]], whose identity the final shape already names.
@@ -1009,14 +1039,14 @@ pub(crate) unsafe fn prototype_from_template<'s>(
     let owner =
         class.with_const_ptr::<ObjectHeader, _>(|c| crate::value::js_nanbox_pointer(c as i64));
     let parent_bits = parent.get_nanbox_u64();
-    crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).private_evaluation_brand) as *const u64);
+    crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).private_evaluation_brand));
     (*meta).private_evaluation_brand = owner.to_bits();
     crate::gc::runtime_write_barrier_slot(
         meta as usize,
         &(*meta).private_evaluation_brand as *const u64 as usize,
         owner.to_bits(),
     );
-    crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).prototype) as *const u64);
+    crate::gc::satb_pre_store(std::ptr::addr_of!((*meta).prototype));
     (*meta).prototype = parent_bits;
     crate::gc::runtime_write_barrier_slot(
         meta as usize,
@@ -1070,9 +1100,7 @@ pub(crate) unsafe fn record_prototype_template(
     if !cell.owned() || cell.get(W_CLASS_SETTLED) == 0 || cell.get(W_PROTO_SHAPE) != 0 {
         return;
     }
-    let Some(proto_id) =
-        crate::object::shapes::stable_declared_linked_proto_id(class_id, parent_proto)
-    else {
+    let Some(proto_id) = crate::object::shapes::stable_function_link_identity(parent_proto) else {
         return;
     };
     let Some(d) = crate::object::shapes::object_shape_descriptor(proto) else {
@@ -1110,8 +1138,12 @@ pub(crate) unsafe fn record_prototype_template(
         let fill = if slot == 0 && is(b"constructor") && bits == owner {
             ProtoFill::Constructor
         } else if let Some(member) = members.iter().find(|m| !m.accessor && is(&m.name)) {
+            // Each evaluation names its computed members, so no other one is
+            // born with this key.
             let Some(code) = member.at.method_index().and_then(|index| {
-                super::super::class_registry::class_method_entry_at(class_id, index)
+                super::super::class_registry::declarations::class_method_decl_at(class_id, index)
+                    .filter(|decl| !decl.name.is_null() && !decl.entry.is_null())
+                    .map(|decl| decl.entry as usize)
             }) else {
                 return;
             };
@@ -1160,7 +1192,7 @@ pub(crate) unsafe fn evaluation_chain_lost_method(
     {
         return false;
     }
-    let class_id = (*obj).class_id;
+    let class_id = crate::object::class_registry::member_class_id((*obj).class_id);
     // The evaluation's class object names the template: `obj`'s own brand
     // (an evaluation prototype, or an instance of one evaluation).
     let template_cell =
@@ -1195,7 +1227,7 @@ pub(crate) unsafe fn evaluation_chain_lost_method(
             let proto = proto.as_pointer::<ObjectHeader>();
             if crate::value::addr_class::try_read_gc_header(proto as usize)
                 .is_some_and(|h| crate::gc_type_is_object!(h.obj_type))
-                && (*proto).class_id == class_id
+                && (*proto).class_id == crate::object::class_registry::holder_id(class_id)
                 && intact(proto)
             {
                 return false;
@@ -1205,18 +1237,16 @@ pub(crate) unsafe fn evaluation_chain_lost_method(
     let Some(name) = crate::string::header_str_checked(key) else {
         return false;
     };
-    if let (Some(cell), Some(facts), Some(template)) = (template_cell, template_facts, template) {
-        if let Some(slot) = crate::object::keys_find_slot_by_bytes_resolved(
+    if let (Some(cell), Some(facts), Some(template)) = (template_cell, template_facts, template)
+        && let Some(slot) = crate::object::keys_find_slot_by_bytes_resolved(
             template.keys_view(),
             template.logical_key_count,
             name.as_bytes(),
-        ) {
-            if (slot as usize) < facts.2
-                && matches!(cell.proto_fill(slot as usize), ProtoFill::Method(_))
-            {
-                return true;
-            }
-        }
+        )
+        && (slot as usize) < facts.2
+        && matches!(cell.proto_fill(slot as usize), ProtoFill::Method(_))
+    {
+        return true;
     }
     // Only an existing canonical holder can prove a template-chain method.
     // Building one would re-evaluate a user superclass prototype getter.
@@ -1324,7 +1354,7 @@ pub(crate) unsafe fn class_object_set_instance_layout(obj: *mut ObjectHeader, co
     class.with_mut_ptr::<ObjectHeader, _>(|obj| {
         class_object_add_internal(obj, key, f64::from_bits(crate::value::TAG_UNDEFINED), cell)
     });
-    class.with_mut_ptr::<ObjectHeader, _>(|obj| store(obj));
+    class.with_mut_ptr::<ObjectHeader, _>(store);
 }
 
 /// The ShapeId class object `obj` (template cell `cell`) names for its

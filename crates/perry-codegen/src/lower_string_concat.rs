@@ -1,7 +1,7 @@
 //! String CONCATENATION and self-append lowering.
 //!
 //! Split out of `lower_string_method.rs` (#7615 slice 8). That file was 1,957
-//! lines against `scripts/check_file_size.sh`'s 2,000-line cap, and the Layer 1
+//! lines against `scripts/check/check_file_size.sh`'s 2,000-line cap, and the Layer 1
 //! rooting migration has to add closure scopes to five of the functions here —
 //! `with_operands_rooted` and `with_rooted_accumulator` both re-indent the body
 //! they own, which is line growth on a file with 43 lines of headroom.
@@ -12,17 +12,19 @@
 //! is `pub(crate)` rather than private because three of the dispatch arms above
 //! call it.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use perry_hir::Expr;
 
 use crate::expr::{
-    current_closure_ptr_value, emit_root_nanbox_store_on_block, lower_expr, nanbox_string_inline,
-    unbox_str_handle, FnCtx,
+    FnCtx, current_closure_ptr_value, emit_root_nanbox_store_on_block, lower_expr,
+    nanbox_string_inline, operand_keeps_string, unbox_str_handle,
 };
-use crate::type_analysis::is_string_expr;
-use crate::types::{DOUBLE, I32, I64};
+use crate::type_analysis::{reads_as_string, string_value_is_runtime_guaranteed};
+use crate::types::{DOUBLE, I1, I32, I64};
 
-use crate::rooting::{operand_may_collect, with_operands_rooted, with_rooted_group, Repr};
+use crate::rooting::{
+    EmittedValue, Repr, RootedGroup, operand_may_collect, with_operands_rooted, with_rooted_group,
+};
 
 /// Storage used by a source-level binding that can own an appendable string.
 ///
@@ -171,7 +173,79 @@ pub(crate) fn lower_string_self_append(
     // that the slot contains a string. Use the same inline tag dispatch for
     // canonical and ordinary boxed locals: this keeps the true-string append
     // arm direct and makes the annotation-lie arm choose the real JS `+`.
-    lower_tag_dispatched_str_self_append(ctx, rhs, &target)
+    lower_tag_dispatched_str_self_append(ctx, local_id, rhs, &target)
+}
+
+/// The length of the heap string in `value`; 0 for any other value.
+fn heap_string_length(ctx: &mut FnCtx<'_>, value: &str) -> String {
+    use crate::nanbox::{POINTER_MASK_I64, STRING_TAG_TOP16_I64};
+    let blk = ctx.block();
+    let bits = blk.bitcast_double_to_i64(value);
+    let tag = blk.lshr(I64, &bits, "48");
+    // Emitted inline for speed; `value/string_word.rs` is the runtime's copy.
+    let is_heap = blk.icmp_eq(I64, &tag, STRING_TAG_TOP16_I64);
+    let handle = blk.and(I64, &bits, POINTER_MASK_I64);
+    let handle = blk.select(I1, &is_heap, I64, &handle, "0");
+    blk.safe_load_i32_from_ptr(&handle)
+}
+
+/// The length of `lhs`, the left side of `s += rhs`, when a part of `rhs` that
+/// `may_run_code` can append to `s` too: `s += (s += "b")`, `s += f()`. That
+/// append grows the string in place, so `lhs` would no longer be the value `s`
+/// had before `rhs`.
+fn length_before_rhs(
+    ctx: &mut FnCtx<'_>,
+    id: u32,
+    lhs: &str,
+    rhs: &[&Expr],
+    may_run_code: fn(&FnCtx<'_>, &Expr) -> bool,
+) -> Option<String> {
+    let may_grow = rhs
+        .iter()
+        .any(|part| may_run_code(ctx, part) && !operand_keeps_string(ctx, part, id));
+    may_grow.then(|| heap_string_length(ctx, lhs))
+}
+
+/// The root of the left side as it was before `rhs`: a string that is longer
+/// than `length` ([`length_before_rhs`]) by now is cut back to it, in a copy.
+fn cut_to_length_before_rhs(
+    ctx: &mut FnCtx<'_>,
+    group: &mut RootedGroup<'_>,
+    lhs_root: EmittedValue,
+    length: &str,
+) -> EmittedValue {
+    let lhs = group.reread_emitted(ctx, lhs_root);
+    let length_now = heap_string_length(ctx, &lhs);
+    let grown = ctx.block().icmp_ne(I32, &length_now, length);
+    let kept_pred = ctx.block().label.clone();
+    let cut_idx = ctx.new_cold_block("strapp.cut");
+    let done_idx = ctx.new_block("strapp.uncut");
+    let cut_label = ctx.block_label(cut_idx);
+    let done_label = ctx.block_label(done_idx);
+    ctx.block().cond_br(&grown, &cut_label, &done_label);
+
+    ctx.current_block = cut_idx;
+    let bits = ctx.block().bitcast_double_to_i64(&lhs);
+    let handle = ctx.block().and(I64, &bits, crate::nanbox::POINTER_MASK_I64);
+    let prefix = ctx.block().call(
+        I64,
+        "js_string_slice",
+        &[(I64, &handle), (I32, "0"), (I32, length)],
+    );
+    let prefix = nanbox_string_inline(ctx.block(), &prefix);
+    let cut_pred = ctx.block().label.clone();
+    ctx.block().br(&done_label);
+
+    ctx.current_block = done_idx;
+    let value = ctx
+        .block()
+        .phi(DOUBLE, &[(&lhs, &kept_pred), (&prefix, &cut_pred)]);
+    group.adopt_emitted(ctx, Repr::Boxed, &value, true)
+}
+
+/// Evaluating `part` of an append chain, or converting its value, can collect.
+fn append_part_may_collect(ctx: &FnCtx<'_>, part: &Expr) -> bool {
+    operand_may_collect(ctx, part) || chain_part_needs_default_primitive(ctx, part)
 }
 
 /// Lower `str = str + a + b + ...` without allocating the `a + b + ...`
@@ -191,16 +265,40 @@ pub(crate) fn lower_string_self_append_chain(
     let lhs = target.load(ctx)?;
     let lhs_collects = suffix_parts
         .iter()
-        .any(|part| operand_may_collect(ctx, part));
+        .any(|part| append_part_may_collect(ctx, part));
+    let mut length = length_before_rhs(ctx, local_id, &lhs, suffix_parts, append_part_may_collect);
+    let converts_lhs = chain_part_needs_default_primitive(ctx, &Expr::LocalGet(local_id));
 
     with_rooted_group(ctx, suffix_parts.len() + 1, |ctx, group| {
-        let lhs_root = group.adopt_emitted(ctx, Repr::Boxed, &lhs, lhs_collects);
+        let mut lhs_root = group.adopt_emitted(ctx, Repr::Boxed, &lhs, lhs_collects);
         let mut suffix_roots = Vec::with_capacity(suffix_parts.len());
         for (index, part) in suffix_parts.iter().enumerate() {
             let later_collects = suffix_parts[index + 1..]
                 .iter()
-                .any(|later| operand_may_collect(ctx, later));
-            suffix_roots.push(group.lower(ctx, part, later_collects)?);
+                .any(|later| append_part_may_collect(ctx, later));
+            let converts = chain_part_needs_default_primitive(ctx, part);
+            let mut value = lower_expr(ctx, part)?;
+            // Each `+` converts its operand before the next one is evaluated.
+            if converts {
+                value = emit_to_primitive_for_add_tested(ctx, &value, true);
+            }
+            let protect = later_collects || length.is_some();
+            let first = index == 0 && converts_lhs;
+            suffix_roots.push(group.adopt(ctx, part, &value, protect || first));
+            // The first `+` converts `s` after it has evaluated its right
+            // operand, which is a string: `s` is not known to be one.
+            if first {
+                if let Some(length) = &length {
+                    lhs_root = cut_to_length_before_rhs(ctx, group, lhs_root, length);
+                }
+                let lhs = group.reread_emitted(ctx, lhs_root);
+                let lhs = emit_to_primitive_for_add_tested(ctx, &lhs, true);
+                lhs_root = group.adopt_emitted(ctx, Repr::Boxed, &lhs, protect);
+                length = length.map(|_| heap_string_length(ctx, &lhs));
+            }
+        }
+        if let Some(length) = &length {
+            lhs_root = cut_to_length_before_rhs(ctx, group, lhs_root, length);
         }
 
         let mut values = Vec::with_capacity(suffix_parts.len() + 1);
@@ -265,10 +363,10 @@ pub(crate) fn str_operand_handle_tag_dispatched(
     use crate::nanbox::POINTER_MASK_I64;
     // A literal: the pool's heap string of its text, whose value may be its
     // inline string (the same text). One load, no call.
-    if let Expr::String(s) = object {
-        if crate::expr::short_string::canonical_literal(s).is_some() {
-            return crate::expr::short_string::literal_pool_handle(ctx, s);
-        }
+    if let Expr::String(s) = object
+        && crate::expr::short_string::canonical_literal(s).is_some()
+    {
+        return crate::expr::short_string::literal_pool_handle(ctx, s);
     }
     if crate::expr::static_string_lowering_enabled() && proven_heap_string_operand(ctx, object) {
         let bits = ctx.block().bitcast_double_to_i64(recv_box);
@@ -327,11 +425,12 @@ pub(crate) fn str_operand_handle_tag_dispatched(
 /// - **both strings, SSO involved**: `js_string_concat_box(box, box)` —
 ///   SSO-aware pairwise concat, assembles ≤5-byte ASCII results inline and
 ///   never mutates in place. No per-op heap materialization of SSO bits
-///   (RFC §4 "short-string values stay by-value").
+///   (`internals/representation.md` §14).
 /// - **anything else** (a lying `string` annotation):
 ///   `js_dynamic_string_or_number_add`, without any prior ToString coercion.
 fn lower_tag_dispatched_str_self_append(
     ctx: &mut FnCtx<'_>,
+    local_id: u32,
     rhs: &Expr,
     target: &StringAppendTarget,
 ) -> Result<String> {
@@ -340,7 +439,7 @@ fn lower_tag_dispatched_str_self_append(
         SHORT_STRING_TAG_TOP16_I64 as TAG_SSO_STR, STRING_TAG_TOP16_I64 as TAG_HEAP_STR,
     };
 
-    if !is_string_expr(ctx, rhs) {
+    if !reads_as_string(ctx, rhs) {
         // Snapshot lhs before evaluating rhs, as compound assignment requires.
         // Test the destination tag (and the rhs object-pointer tag) before any
         // ToString call. A pointer rhs needs Add's default-hint ToPrimitive, so
@@ -348,9 +447,15 @@ fn lower_tag_dispatched_str_self_append(
         // coercion + in-place append sequence.
         let lhs_box = target.load(ctx)?;
         let protect_lhs = operand_may_collect(ctx, rhs);
+        let length = length_before_rhs(ctx, local_id, &lhs_box, &[rhs], operand_may_collect);
         return with_rooted_group(ctx, 0, |ctx, group| {
-            let lhs_root = group.adopt_emitted(ctx, Repr::Boxed, &lhs_box, protect_lhs);
-            let rhs_box = lower_expr(ctx, rhs)?;
+            let mut lhs_root = group.adopt_emitted(ctx, Repr::Boxed, &lhs_box, protect_lhs);
+            let mut rhs_box = lower_expr(ctx, rhs)?;
+            if let Some(length) = &length {
+                let rhs_root = group.adopt_emitted(ctx, Repr::Boxed, &rhs_box, true);
+                lhs_root = cut_to_length_before_rhs(ctx, group, lhs_root, length);
+                rhs_box = group.reread_emitted(ctx, rhs_root);
+            }
             let lhs_box = group.reread_emitted(ctx, lhs_root);
             let bits_d = ctx.block().bitcast_double_to_i64(&lhs_box);
             let tag_d = ctx.block().lshr(I64, &bits_d, "48");
@@ -397,6 +502,8 @@ fn lower_tag_dispatched_str_self_append(
             ctx.block().br(&merge_label);
 
             ctx.current_block = dynamic_idx;
+            // The conversion of an object can run code that appends to `s`.
+            crate::expr::emit_string_addref_if_heap_string(ctx, &lhs_box);
             let box_dynamic = ctx.block().call(
                 DOUBLE,
                 "js_dynamic_string_or_number_add",
@@ -415,7 +522,8 @@ fn lower_tag_dispatched_str_self_append(
         });
     }
 
-    // Proven-string rhs. Compound assignment still snapshots lhs before rhs;
+    // A string rhs, proven or only declared: its tag is tested below.
+    // Compound assignment still snapshots lhs before rhs;
     // a collecting rhs therefore gets a temporary root for that old value.
     //
     // Arm layout — the load-bearing property is that a HEAP destination
@@ -425,15 +533,21 @@ fn lower_tag_dispatched_str_self_append(
     // the whole accumulator every time a ≤5-byte part arrives — O(n²).
     //
     //   dest heap, rhs heap  → append(h, h)                 (hot, no calls)
-    //   dest heap, rhs SSO   → unified(rhs), append(h, h)   (still in-place)
+    //   dest heap, rhs SSO   → append_short(h, bits)        (still in-place)
     //   dest heap, rhs lie   → dynamic `+`                  (cold)
     //   dest other           → js_string_concat_box          (SSO-aware and
     //                          total: lies delegate to dynamic `+`)
     let lhs_box = target.load(ctx)?;
     let protect_lhs = operand_may_collect(ctx, rhs);
+    let length = length_before_rhs(ctx, local_id, &lhs_box, &[rhs], operand_may_collect);
     with_rooted_group(ctx, 0, |ctx, group| {
-        let lhs_root = group.adopt_emitted(ctx, Repr::Boxed, &lhs_box, protect_lhs);
-        let rhs_box = lower_expr(ctx, rhs)?;
+        let mut lhs_root = group.adopt_emitted(ctx, Repr::Boxed, &lhs_box, protect_lhs);
+        let mut rhs_box = lower_expr(ctx, rhs)?;
+        if let Some(length) = &length {
+            let rhs_root = group.adopt_emitted(ctx, Repr::Boxed, &rhs_box, true);
+            lhs_root = cut_to_length_before_rhs(ctx, group, lhs_root, length);
+            rhs_box = group.reread_emitted(ctx, rhs_root);
+        }
         let lhs_box = group.reread_emitted(ctx, lhs_root);
         let bits_d = ctx.block().bitcast_double_to_i64(&lhs_box);
         let bits_r = ctx.block().bitcast_double_to_i64(&rhs_box);
@@ -480,24 +594,21 @@ fn lower_tag_dispatched_str_self_append(
         ctx.block().cond_br(&r_sso, &rsso_label, &dynamic_label);
 
         ctx.current_block = rsso_idx;
-        let r_handle = unbox_str_handle(ctx.block(), &rhs_box);
-        let lhs_after_materialize = if protect_lhs {
-            group.reread_emitted(ctx, lhs_root)
-        } else {
-            target.load(ctx)?
-        };
-        let bits_d_after = ctx.block().bitcast_double_to_i64(&lhs_after_materialize);
-        let h_d_after = ctx.block().and(I64, &bits_d_after, POINTER_MASK_I64);
+        let h_d = ctx.block().and(I64, &bits_d, POINTER_MASK_I64);
         let h_sso = ctx.block().call(
             I64,
-            "js_string_append_known_heap",
-            &[(I64, &h_d_after), (I64, &r_handle)],
+            "js_string_append_short",
+            &[(I64, &h_d), (I64, &bits_r)],
         );
         let box_sso = nanbox_string_inline(ctx.block(), &h_sso);
         let rsso_pred = ctx.block().label.clone();
         ctx.block().br(&merge_label);
 
         ctx.current_block = dynamic_idx;
+        // The conversion of an object can run code that appends to `s`.
+        if !string_value_is_runtime_guaranteed(ctx, rhs) {
+            crate::expr::emit_string_addref_if_heap_string(ctx, &lhs_box);
+        }
         let box_dynamic = ctx.block().call(
             DOUBLE,
             "js_dynamic_string_or_number_add",
@@ -573,7 +684,6 @@ pub(crate) fn lower_string_coerce_concat(
 /// indentation — and so the ONE place that still needs a nested scope (the
 /// both-non-string fallback, whose left coercion has to survive the right
 /// coercion) reads as the exception it is.
-#[allow(clippy::too_many_arguments)]
 fn coerce_concat_body(
     ctx: &mut FnCtx<'_>,
     left: &Expr,
@@ -634,20 +744,21 @@ fn coerce_concat_body(
         // and UTF-16 length go to the runtime as constants, so the call skips
         // the prefix validation, ASCII scan and header reads (JST slice 3).
         // Same answers and the same memo consultation as the fused call below.
-        if let Expr::String(prefix) = left {
-            if !prefix.is_empty() && prefix.is_ascii() && prefix.len() < (1 << 31) {
-                if let Some(literal) = chain_literal_part(ctx, left) {
-                    return Ok(ctx.block().call(
-                        DOUBLE,
-                        "js_string_concat_lit_value_box",
-                        &[
-                            (I64, &literal_address_operand(&literal)),
-                            (I64, &literal_value_meta_operand(&literal)),
-                            (DOUBLE, r_box),
-                        ],
-                    ));
-                }
-            }
+        if let Expr::String(prefix) = left
+            && !prefix.is_empty()
+            && prefix.is_ascii()
+            && prefix.len() < (1 << 31)
+            && let Some(literal) = chain_literal_part(ctx, left)
+        {
+            return Ok(ctx.block().call(
+                DOUBLE,
+                "js_string_concat_lit_value_box",
+                &[
+                    (I64, &literal_address_operand(&literal)),
+                    (I64, &literal_value_meta_operand(&literal)),
+                    (DOUBLE, r_box),
+                ],
+            ));
         }
         // Issue #214: SSO-safe unbox; repsel Phase 3a: inline `bitcast+and`
         // for proven-heap operands (string literals — the `"user_" + i`
@@ -1006,8 +1117,14 @@ fn emit_value_needs_conversion(ctx: &mut FnCtx<'_>, bits: &str) -> String {
 }
 
 /// `js_to_primitive_default_for_add(raw)` behind one inline test of the live
-/// bits: a plain number, heap string or inline string is its own primitive.
-fn emit_to_primitive_for_add_tested(ctx: &mut FnCtx<'_>, raw: &str) -> String {
+/// bits: a plain number, heap string or inline string is its own primitive, and
+/// never a Symbol. `throw_if_symbol`: the `+` ends with this conversion, so a
+/// Symbol throws here.
+fn emit_to_primitive_for_add_tested(
+    ctx: &mut FnCtx<'_>,
+    raw: &str,
+    throw_if_symbol: bool,
+) -> String {
     let bits = ctx.block().bitcast_double_to_i64(raw);
     let needs = emit_value_needs_conversion(ctx, &bits);
     let call_idx = ctx.new_block("cat.prim.call");
@@ -1021,6 +1138,10 @@ fn emit_to_primitive_for_add_tested(ctx: &mut FnCtx<'_>, raw: &str) -> String {
     let converted = ctx
         .block()
         .call(DOUBLE, "js_to_primitive_default_for_add", &[(DOUBLE, raw)]);
+    if throw_if_symbol {
+        ctx.block()
+            .call_void("js_add_throw_if_symbol", &[(DOUBLE, &converted)]);
+    }
     let call_pred = ctx.block().label.clone();
     ctx.block().br(&merge_label);
 
@@ -1102,7 +1223,7 @@ pub(crate) fn lower_string_concat_chain(ctx: &mut FnCtx<'_>, parts: &[&Expr]) ->
                         lower_expr(ctx, parts[i])?
                     };
                     let value = if needs_primitive[i] {
-                        emit_to_primitive_for_add_tested(ctx, &raw)
+                        emit_to_primitive_for_add_tested(ctx, &raw, false)
                     } else {
                         raw
                     };
@@ -1125,11 +1246,11 @@ pub(crate) fn lower_string_concat_chain(ctx: &mut FnCtx<'_>, parts: &[&Expr]) ->
                             emit_symbol_check_tested(ctx, &value);
                         }
                     }
-                } else if i > 1 {
-                    if let (true, Some(root)) = (may_be_symbol[i], converted[i]) {
-                        let value = group.reread_emitted(ctx, root);
-                        emit_symbol_check_tested(ctx, &value);
-                    }
+                } else if i > 1
+                    && let (true, Some(root)) = (may_be_symbol[i], converted[i])
+                {
+                    let value = group.reread_emitted(ctx, root);
+                    emit_symbol_check_tested(ctx, &value);
                 }
             }
             let mut lowered = Vec::with_capacity(parts.len());

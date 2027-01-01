@@ -153,23 +153,6 @@ impl WasmModuleEmitter {
                     .as_ref()
                     .map(|u| self.emit_js_expr(u, locals))
                     .unwrap_or_default();
-                let release = |threw| {
-                    condition
-                        .as_ref()
-                        .and_then(|c| super::stmt::collection_cursor_release(c, threw))
-                };
-                let release =
-                    release(true)
-                        .zip(release(false))
-                        .map(|((_, on_throw), (_, on_exit))| {
-                            (
-                                self.emit_js_expr(&on_throw, locals),
-                                self.emit_js_expr(&on_exit, locals),
-                            )
-                        });
-                if release.is_some() {
-                    out.push_str(&format!("{pad}      try {{\n"));
-                }
                 out.push_str(&format!(
                     "{pad}      {label}for (; toJsValue({cond}); {upd}) {{\n"
                 ));
@@ -177,11 +160,6 @@ impl WasmModuleEmitter {
                     self.emit_js_stmt(out, s, locals, indent + 2);
                 }
                 out.push_str(&format!("{pad}      }}\n"));
-                if let Some((on_throw, on_exit)) = release {
-                    out.push_str(&format!(
-                        "{pad}      }} catch (__e) {{ {on_throw}; throw __e; }} finally {{ {on_exit}; }}\n"
-                    ));
-                }
                 out.push_str(&format!("{pad}    }}\n"));
             }
             Stmt::Try {
@@ -340,7 +318,9 @@ impl WasmModuleEmitter {
                 let mut inner = locals.clone();
                 inner.insert(*id, value_name.clone());
                 let body = self.emit_js_expr(body, &inner);
-                format!("({value_name} = {init}, {result_name} = {body}, {value_name} = undefined, {result_name})")
+                format!(
+                    "({value_name} = {init}, {result_name} = {body}, {value_name} = undefined, {result_name})"
+                )
             }
             // A local the body does not bind is a module-level `let`, promoted to an
             // exported WASM global (`module_let_globals`); no JS binding exists for it.
@@ -551,30 +531,6 @@ impl WasmModuleEmitter {
                                 .unwrap_or_else(|| "u64ToF64(TAG_UNDEFINED)".to_string())
                         )
                     }
-                    // The Set/Map `for...of` cursor calls the bridges the WASM arm calls.
-                    Expr::ExternFuncRef { name, .. }
-                        if matches!(
-                            name.as_str(),
-                            "js_set_cursor_next"
-                                | "js_map_cursor_next"
-                                | "js_set_compaction_epoch"
-                                | "js_map_compaction_epoch"
-                                | "js_collection_cursor_release"
-                        ) =>
-                    {
-                        let bridge = if name.ends_with("cursor_next") {
-                            "collection_cursor_next"
-                        } else if name.ends_with("cursor_release") {
-                            "collection_cursor_release"
-                        } else {
-                            "collection_cursor_epoch"
-                        };
-                        format!(
-                            "fromJsValue(__memDispatch.{}({}))",
-                            bridge,
-                            host_args(&args_js)
-                        )
-                    }
                     Expr::ExternFuncRef { name, .. } => {
                         if let Some(&func_idx) = self.func_name_map.get(name) {
                             call_direct(func_idx)
@@ -720,10 +676,10 @@ impl WasmModuleEmitter {
             Expr::PropertyGet {
                 object, property, ..
             } => {
-                if let Expr::ExternFuncRef { name, .. } = object.as_ref() {
-                    if let Some(member) = self.js_namespace_member(name, property) {
-                        return member;
-                    }
+                if let Expr::ExternFuncRef { name, .. } = object.as_ref()
+                    && let Some(member) = self.js_namespace_member(name, property)
+                {
+                    return member;
                 }
                 let obj = self.emit_js_expr(object, locals);
                 format!(
@@ -898,21 +854,6 @@ impl WasmModuleEmitter {
                     }
                 }
             }
-            Expr::SetValueAt { set: coll, idx }
-            | Expr::MapEntryKeyAt { map: coll, idx }
-            | Expr::MapEntryValueAt { map: coll, idx } => {
-                let bridge = match expr {
-                    Expr::SetValueAt { .. } => "set_value_at",
-                    Expr::MapEntryKeyAt { .. } => "map_entry_key_at",
-                    _ => "map_entry_value_at",
-                };
-                format!(
-                    "fromJsValue(__memDispatch.{}(toJsValue({}), toJsValue({})))",
-                    bridge,
-                    self.emit_js_expr(coll, locals),
-                    self.emit_js_expr(idx, locals)
-                )
-            }
             Expr::ArrayJoin { array, separator } => {
                 let a = self.emit_js_expr(array, locals);
                 let sep = separator
@@ -965,11 +906,18 @@ impl WasmModuleEmitter {
                     self.emit_js_expr(key, locals),
                     self.emit_js_expr(desc, locals),
                 );
-                format!("fromJsValue(__memDispatch.object_define_property(toJsValue({obj}), toJsValue({key}), toJsValue({desc})))")
+                format!(
+                    "fromJsValue(__memDispatch.object_define_property(toJsValue({obj}), toJsValue({key}), toJsValue({desc})))"
+                )
             }
             Expr::ObjectDefineProperties(obj, props) => {
-                let (obj, props) = (self.emit_js_expr(obj, locals), self.emit_js_expr(props, locals));
-                format!("fromJsValue(__memDispatch.object_define_properties(toJsValue({obj}), toJsValue({props})))")
+                let (obj, props) = (
+                    self.emit_js_expr(obj, locals),
+                    self.emit_js_expr(props, locals),
+                );
+                format!(
+                    "fromJsValue(__memDispatch.object_define_properties(toJsValue({obj}), toJsValue({props})))"
+                )
             }
             Expr::ObjectEntries(o) => {
                 let o = self.emit_js_expr(o, locals);
@@ -1023,7 +971,8 @@ impl WasmModuleEmitter {
             Expr::ErrorNewWithOptions {
                 kind,
                 message,
-                options, ..
+                options,
+                ..
             } => {
                 let ctor = match kind {
                     1 => "TypeError",
@@ -1058,7 +1007,8 @@ impl WasmModuleEmitter {
             Expr::AggregateErrorNew {
                 errors,
                 message,
-                options, ..
+                options,
+                ..
             } => {
                 let e_js = self.emit_js_expr(errors, locals);
                 let m_js = self.emit_js_expr(message, locals);
@@ -1099,7 +1049,10 @@ impl WasmModuleEmitter {
             Expr::IndexGet { object, index, .. } | Expr::RegionOut { object, index, .. } => {
                 let obj = self.emit_js_expr(object, locals);
                 let idx = self.emit_js_expr(index, locals);
-                format!("fromJsValue(toJsValue({})[__hostKey(toJsValue({}))])", obj, idx)
+                format!(
+                    "fromJsValue(toJsValue({})[__hostKey(toJsValue({}))])",
+                    obj, idx
+                )
             }
             Expr::IndexSet {
                 object,
@@ -1249,7 +1202,9 @@ impl WasmModuleEmitter {
             }
             Expr::MapNew => self.emit_js_bridge_call("map_new", &[], locals),
             Expr::SetNew => self.emit_js_bridge_call("set_new", &[], locals),
-            Expr::SetNewFromArray(a) => self.emit_js_bridge_call("set_new_from_array", &[a], locals),
+            Expr::SetNewFromArray(a) => {
+                self.emit_js_bridge_call("set_new_from_array", &[a], locals)
+            }
             Expr::MapSize(a) => self.emit_js_bridge_call("map_size", &[a], locals),
             Expr::SetSize(a) => self.emit_js_bridge_call("set_size", &[a], locals),
             Expr::MapEntries(a) => self.emit_js_bridge_call("map_entries", &[a], locals),
@@ -1376,7 +1331,10 @@ impl WasmModuleEmitter {
                     .chain(mutable_captures.iter())
                     .map(|id| match locals.get(id) {
                         Some(cell) if self.js_boxed(*id) => cell.clone(),
-                        _ => format!("toJsValue({})", self.emit_js_expr(&Expr::LocalGet(*id), locals)),
+                        _ => format!(
+                            "toJsValue({})",
+                            self.emit_js_expr(&Expr::LocalGet(*id), locals)
+                        ),
                     })
                     .collect();
                 if this == ClosureThis::Captured {
@@ -1488,7 +1446,9 @@ impl WasmModuleEmitter {
             // The array method nodes `folded_call` does not name.
             Expr::ArrayPop(id) => {
                 let array = self.emit_js_expr(&Expr::LocalGet(*id), locals);
-                format!("fromJsValue(__jsMethodInvoke(__jsMethodGet(toJsValue({array}), \"pop\"), []))")
+                format!(
+                    "fromJsValue(__jsMethodInvoke(__jsMethodGet(toJsValue({array}), \"pop\"), []))"
+                )
             }
             Expr::ArrayLikeMethod {
                 method,
@@ -1497,7 +1457,8 @@ impl WasmModuleEmitter {
                 source,
             } => {
                 let receiver = self.emit_js_expr(receiver, locals);
-                let args_js: Vec<String> = args.iter().map(|a| self.emit_js_expr(a, locals)).collect();
+                let args_js: Vec<String> =
+                    args.iter().map(|a| self.emit_js_expr(a, locals)).collect();
                 let method = js_string_literal(method);
                 let lookup = match source {
                     perry_hir::ir::ArrayLikeSource::Receiver => {
@@ -1507,7 +1468,10 @@ impl WasmModuleEmitter {
                         "{{ r: toJsValue({receiver}), m: {method}, f: Array.prototype[{method}] }}"
                     ),
                 };
-                format!("fromJsValue(__jsMethodInvoke({lookup}, [{}]))", host_args(&args_js))
+                format!(
+                    "fromJsValue(__jsMethodInvoke({lookup}, [{}]))",
+                    host_args(&args_js)
+                )
             }
             _ => {
                 // A folded builtin-method node (`a.map(f)`, `m.get(k)`, ...) is the call
@@ -1519,8 +1483,11 @@ impl WasmModuleEmitter {
                             self.emit_js_expr(&Expr::LocalGet(id), locals)
                         }
                     };
-                    let args_js: Vec<String> =
-                        call.args.iter().map(|a| self.emit_js_expr(a, locals)).collect();
+                    let args_js: Vec<String> = call
+                        .args
+                        .iter()
+                        .map(|a| self.emit_js_expr(a, locals))
+                        .collect();
                     return format!(
                         "fromJsValue(__jsMethodInvoke(__jsMethodGet(toJsValue({}), {}), [{}]))",
                         receiver,
@@ -1571,7 +1538,7 @@ impl WasmModuleEmitter {
                     js(len)
                 )
             ),
-            ("arrayRecordIndex", [value]) => js(value),
+            ("arrayRecordIndex", [value] | [value, Expr::Integer(_)]) => js(value),
             // `(source, payload := ..., source := undefined)`: the payload write is the
             // value, and the clear runs after it.
             ("arrayRecordPayload", [_source, payload, clear]) => {

@@ -9,7 +9,7 @@
 //! #4665, #4800). Runtime code therefore classifies a payload by MAGNITUDE
 //! before any dereference. This module is the single owner of the band
 //! boundaries and the classification predicates; do not re-type the literals
-//! at call sites (the `scripts/addr_class_inventory.py` lint gate enforces
+//! at call sites (the `scripts/check/addr_class_inventory.py` lint gate enforces
 //! this).
 //!
 //! ## Band map (who owns which id range)
@@ -36,7 +36,7 @@
 //! [`HANDLE_BAND_MAX`]; perry-stdlib re-exports these constants and its unit
 //! tests assert the containment.
 
-use crate::gc::{GcHeader, GC_HEADER_SIZE};
+use crate::gc::{GC_HEADER_SIZE, GcHeader};
 
 /// Exclusive upper bound of the small-handle id space. Payloads below this are
 /// registry handles (or null/garbage), never dereferenceable heap pointers.
@@ -113,7 +113,7 @@ pub fn is_above_handle_band(addr: usize) -> bool {
 #[inline(always)]
 pub fn is_proxy_cell(addr: usize) -> bool {
     is_above_handle_band(addr)
-        && addr % std::mem::align_of::<GcHeader>() == 0
+        && addr.is_multiple_of(std::mem::align_of::<GcHeader>())
         && addr as u64 <= crate::value::POINTER_MASK
         // SAFETY: the honest-pointer invariant above.
         && crate::proxy_hooks::is_proxy_header(unsafe { &*((addr - GC_HEADER_SIZE) as *const GcHeader) })
@@ -134,6 +134,17 @@ pub fn is_stream_id_band(id: usize) -> bool {
 }
 const _: () = assert!(UI_STATE_ID_BAND_END == STREAM_ID_BAND_START);
 const _: () = assert!(HANDLE_BAND_MAX == STREAM_ID_BAND_END);
+
+/// The first address no allocation of this target can have: 48 address bits on
+/// Linux and Android AArch64, 47 elsewhere.
+pub(crate) const HEAP_ADDR_END: u64 = if cfg!(all(
+    target_arch = "aarch64",
+    any(target_os = "android", target_os = "linux")
+)) {
+    0x1_0000_0000_0000
+} else {
+    0x8000_0000_0000
+};
 
 /// Check if a pointer is a valid heap object (safe to dereference GcHeader).
 /// Values below `HANDLE_BAND_MAX` (2 MiB) are likely INTERNAL_WORD_TAG extracts, small handles,
@@ -168,7 +179,7 @@ const _: () = assert!(HANDLE_BAND_MAX == STREAM_ID_BAND_END);
 /// (`0x1000`) is BELOW the handle band, so this predicate alone does NOT
 /// reject small handles there — pair it with [`is_handle_band`] (or use
 /// [`try_read_gc_header`], which does both) when the input can carry a
-/// handle id. `scripts/addr_class_inventory.py` ratchets this: the
+/// handle id. `scripts/check/addr_class_inventory.py` ratchets this: the
 /// `lone-valid-obj-ptr` rule fails the build on any NEW unpaired call site.
 ///
 /// #6279 — DO NOT "fix" this by raising `HEAP_MIN` to [`HANDLE_BAND_MAX`].
@@ -178,8 +189,8 @@ const _: () = assert!(HANDLE_BAND_MAX == STREAM_ID_BAND_END);
 /// it answering `true` so they can route the value onward. Raising the floor
 /// was tried and measurably regressed `Object.defineProperty` on native
 /// handles (started throwing TypeError) and the Proxy `apply` trap (lost its
-/// arguments) — caught by `test_gap_handle_band_object_ops` and
-/// `test_gap_proxy_reflect` on Linux. Those dependents must be migrated to an
+/// arguments) — caught by `node-suite/zlib/handle-band-object-ops` and
+/// `language/object/proxy-reflect` on Linux. Those dependents must be migrated to an
 /// explicit band check FIRST; only then can this floor be raised.
 #[inline(always)]
 pub fn is_valid_obj_ptr(ptr: *const u8) -> bool {
@@ -211,17 +222,7 @@ pub fn is_valid_obj_ptr(ptr: *const u8) -> bool {
         target_os = "wasi",
     )))]
     const HEAP_MIN: u64 = 0x200_0000_0000;
-    #[cfg(all(
-        target_arch = "aarch64",
-        any(target_os = "android", target_os = "linux")
-    ))]
-    const HEAP_MAX: u64 = 0x1_0000_0000_0000;
-    #[cfg(not(all(
-        target_arch = "aarch64",
-        any(target_os = "android", target_os = "linux")
-    )))]
-    const HEAP_MAX: u64 = 0x8000_0000_0000;
-    (HEAP_MIN..HEAP_MAX).contains(&addr)
+    (HEAP_MIN..HEAP_ADDR_END).contains(&addr)
 }
 
 /// True when `addr` is outside every id band ([`is_handle_band`]: the handle band
@@ -317,6 +318,18 @@ pub(crate) fn pointer_value_header(bits: u64) -> Option<&'static GcHeader> {
     Some(unsafe { honest_header((bits & crate::value::POINTER_MASK) as usize) })
 }
 
+/// The address a receiver word names: the payload of a `POINTER_TAG` value, or
+/// a raw untagged address. Every other tag, and every other Number, is a value
+/// that names no object: `0`. Says nothing about what lives at the address.
+#[inline(always)]
+pub(crate) fn receiver_addr(bits: u64) -> usize {
+    match bits & crate::value::TAG_MASK {
+        0 => bits as usize,
+        crate::value::POINTER_TAG => (bits & crate::value::POINTER_MASK) as usize,
+        _ => 0,
+    }
+}
+
 /// The GC header of an address that names a GC-headed object by
 /// construction: an honest `POINTER_TAG` payload, or a word a runtime
 /// structure or compiled code allocated itself (a shape's keys array, a
@@ -389,12 +402,27 @@ pub(crate) fn number_receiver_for_dispatch(value: f64) -> f64 {
 /// can still be a handle-band id — so pair it with a registry lookup or
 /// [`try_read_gc_header`] before touching memory.
 #[inline(always)]
-pub(crate) fn object_ref_addr(value: f64) -> usize {
+pub fn object_ref_addr(value: f64) -> usize {
     let bits = value.to_bits();
     if (bits & crate::value::TAG_MASK) == crate::value::POINTER_TAG {
         (bits & crate::value::POINTER_MASK) as usize
     } else {
         0
+    }
+}
+
+/// The address or id an ABI word holds, which is either a raw pointer or a
+/// boxed value. 0 for a Number and for an inline string, which name no cell. For
+/// an argument that is a JS value and never a raw pointer, use
+/// [`object_ref_addr`].
+#[inline(always)]
+pub(crate) const fn word_payload_addr(bits: u64) -> usize {
+    const FIRST: u64 = crate::value::BIGINT_TAG >> 48;
+    const LAST: u64 = crate::value::STRING_TAG >> 48;
+    const HANDLE: u64 = crate::value::HANDLE_TAG >> 48;
+    match bits >> 48 {
+        0 | FIRST..=LAST | HANDLE => (bits & crate::value::POINTER_MASK) as usize,
+        _ => 0,
     }
 }
 
@@ -409,7 +437,7 @@ enum TrackedGcStorage {
 /// The injected lookups keep the safety policy independently testable: a
 /// low-address arena range must win on allocator membership, while every
 /// handle-band value must be rejected before either lookup runs.
-#[inline]
+#[inline(always)]
 fn classify_tracked_gc_header_with(
     addr: usize,
     arena_range_base: impl FnOnce(usize) -> Option<usize>,
@@ -452,12 +480,18 @@ pub(crate) unsafe fn try_read_tracked_arena_header_of_type(
     }
     let header_addr = addr.checked_sub(GC_HEADER_SIZE)?;
     let (_, base, bitmap) = crate::arena::classify_heap_space_in_range(addr)?;
-    if !crate::arena::arena_header_is_object_start(header_addr, base, bitmap) {
+    if header_addr < base || header_addr % std::mem::align_of::<GcHeader>() != 0 {
         return None;
     }
     let header = std::ptr::NonNull::new(header_addr as *mut GcHeader)?;
     let h = header.as_ref();
-    (h.obj_type == kind && h.gc_flags & crate::gc::GC_FLAG_FORWARDED == 0).then_some(header)
+    // The range proof makes these bytes readable. Another kind is the common
+    // answer (a property read asks for a Map and a Set), and only a match needs
+    // the proof that a cell starts here.
+    (h.obj_type == kind
+        && h.gc_flags & crate::gc::GC_FLAG_FORWARDED == 0
+        && crate::arena::arena_header_is_object_start(header_addr, base, bitmap))
+    .then_some(header)
 }
 
 // Test-only count of tracked-resolver probes, so a fast path can pin that
@@ -683,7 +717,7 @@ unsafe fn tracked_gc_header_admitting(
     TRACKED_HEADER_PROBES.with(|probes| probes.set(probes.get() + 1));
     let Some((header_addr, storage)) = classify_tracked_gc_header_with(
         addr,
-        |candidate| crate::arena::classify_heap_space_in_range(candidate).map(|(_, base, _)| base),
+        crate::arena::classify_cell_base,
         crate::gc::gc_malloc_header_is_tracked,
     ) else {
         // Outside every allocator: an immutable image string, or a cell of the
@@ -717,15 +751,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_number_or_inline_string_is_no_address() {
+        let object = crate::object::js_object_alloc(0, 0) as usize;
+        let boxed = crate::value::js_nanbox_pointer(object as i64);
+        assert_eq!(object_ref_addr(boxed), object);
+        assert_eq!(word_payload_addr(boxed.to_bits()), object);
+        assert_eq!(word_payload_addr(object as u64), object);
+        assert_eq!(word_payload_addr(crate::value::HANDLE_TAG | 7), 7);
+        // The low 48 bits of each word below equal the object's address, and
+        // the first is a positive denormal Number.
+        assert_eq!(object_ref_addr(f64::from_bits(object as u64)), 0);
+        let inline_string = crate::value::SHORT_STRING_TAG | object as u64;
+        let number = 1.0f64.to_bits() | object as u64;
+        let negative = (-1.0f64).to_bits() | object as u64;
+        let tiny = 0x8000_0000_0000_0000 | object as u64;
+        for word in [inline_string, number, negative, tiny] {
+            assert_eq!(word_payload_addr(word), 0, "{word:#x}");
+            assert_eq!(object_ref_addr(f64::from_bits(word)), 0, "{word:#x}");
+        }
+    }
+
+    #[test]
     fn band_layout_is_contiguous_and_contained() {
-        assert!(COMMON_HANDLE_BAND_END <= FETCH_HANDLE_BAND_START);
-        assert!(FETCH_HANDLE_BAND_START < FETCH_HANDLE_BAND_END);
-        assert!(FETCH_HANDLE_BAND_END <= UI_WINDOW_ID_BAND_START);
-        assert!(UI_WINDOW_ID_BAND_START < UI_WINDOW_ID_BAND_END);
-        assert!(UI_WINDOW_ID_BAND_END <= UI_STATE_ID_BAND_START);
-        assert!(UI_STATE_ID_BAND_START < UI_STATE_ID_BAND_END);
-        assert!(UI_STATE_ID_BAND_END <= STREAM_ID_BAND_START);
-        assert!(STREAM_ID_BAND_END <= HANDLE_BAND_MAX);
+        const {
+            assert!(COMMON_HANDLE_BAND_END <= FETCH_HANDLE_BAND_START);
+            assert!(FETCH_HANDLE_BAND_START < FETCH_HANDLE_BAND_END);
+            assert!(FETCH_HANDLE_BAND_END <= UI_WINDOW_ID_BAND_START);
+            assert!(UI_WINDOW_ID_BAND_START < UI_WINDOW_ID_BAND_END);
+            assert!(UI_WINDOW_ID_BAND_END <= UI_STATE_ID_BAND_START);
+            assert!(UI_STATE_ID_BAND_START < UI_STATE_ID_BAND_END);
+            assert!(UI_STATE_ID_BAND_END <= STREAM_ID_BAND_START);
+            assert!(STREAM_ID_BAND_END <= HANDLE_BAND_MAX);
+        }
     }
 
     #[test]
@@ -1070,10 +1127,10 @@ pub(crate) unsafe fn try_read_string_header<'a>(
     // boundary. Image admission already checks its complete section extent;
     // malloc admission is exact and its size is allocator-authored.
     let arena_base = if gc.as_ref().gc_flags & crate::gc::GC_FLAG_ARENA != 0 {
-        let (_, base, _) = crate::arena::classify_heap_space_in_range(ptr as usize)?;
+        let base = crate::arena::classify_cell_base(ptr as usize)?;
         let last =
             (ptr as usize).checked_add(std::mem::size_of::<crate::string::StringHeader>() - 1)?;
-        if crate::arena::classify_heap_space_in_range(last).map(|(_, base, _)| base) != Some(base) {
+        if crate::arena::classify_cell_base(last) != Some(base) {
             return None;
         }
         Some(base)
@@ -1090,7 +1147,7 @@ pub(crate) unsafe fn try_read_string_header<'a>(
             .checked_add(std::mem::size_of::<crate::string::StringHeader>())?
             .checked_add(string.capacity as usize)?
             .checked_sub(1)?;
-        if crate::arena::classify_heap_space_in_range(last).map(|(_, base, _)| base) != Some(base) {
+        if crate::arena::classify_cell_base(last) != Some(base) {
             return None;
         }
     }

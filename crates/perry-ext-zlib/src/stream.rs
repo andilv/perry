@@ -2,8 +2,8 @@
 
 use flate2::Compression;
 use perry_ffi::{
-    alloc_string, bytes, native_payload as np, native_stream as ns, ErrorKind, JsThis, JsValue,
-    RawClosureHeader, TransientRootScope,
+    ErrorKind, JsThis, JsValue, RawClosureHeader, TransientRootScope, alloc_string, bytes,
+    native_payload as np, native_stream as ns,
 };
 use std::ffi::c_void;
 use std::io::Read;
@@ -75,12 +75,17 @@ pub(crate) unsafe fn read_input_from_bits(bits: i64) -> Option<Vec<u8>> {
         if let Some(bytes) = bytes::no_gc(|scope| bytes::borrow(value, scope).map(|b| b.to_vec())) {
             return Some(bytes);
         }
+        // A detached view has no bytes left, and it is no string to read.
+        if !value.is_any_string() {
+            return Some(Vec::new());
+        }
         let ptr = js_get_string_pointer_unified(f64::from_bits(bits as u64))
             as *const perry_ffi::StringHeader;
         if ptr.is_null() {
             None
         } else {
-            perry_ffi::read_bytes(perry_ffi::JsString::from_raw(ptr as *mut _)).map(|s| s.to_vec())
+            perry_ffi::read_utf8(perry_ffi::JsString::from_raw(ptr as *mut _))
+                .map(|s| s.into_owned())
         }
     }
 }
@@ -541,6 +546,11 @@ static HOOKS: ns::StreamHooks = ns::StreamHooks {
     release,
     after_step: Some(progress),
 };
+/// Codec memory of its own (zlib, brotli, zstd contexts).
+impl perry_ffi::native_stream::Payload for driver::Payload {
+    const RELEASE: perry_ffi::native_stream::ReleaseKind =
+        perry_ffi::native_stream::ReleaseKind::Leaf;
+}
 static CODEC_VTABLE: ns::PayloadVTable = ns::payload_vtable::<driver::Payload>(Some(&HOOKS));
 
 static GZIP: np::PayloadFamily = np::PayloadFamily::new::<driver::Payload>(
@@ -549,10 +559,19 @@ static GZIP: np::PayloadFamily = np::PayloadFamily::new::<driver::Payload>(
     false,
     &CODEC_VTABLE,
 );
+/// `zlib.createGzip(options)`: a new stream.
+///
+/// # Safety
+/// `opts` is the NaN-boxed bits of a live value of the calling agent.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_create_gzip(opts: f64) -> f64 {
     unsafe { create_stream(Codec::Gzip, &GZIP, opts, None) }
 }
+/// The native part of a stream that `super(options)` constructs on `owner`.
+///
+/// # Safety
+/// `owner` and `opts` are the NaN-boxed bits of live values of the calling
+/// agent, and `owner` is the object under construction, not yet a zlib stream.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_gzip_init(owner: f64, opts: f64) -> f64 {
     unsafe { create_stream(Codec::Gzip, &GZIP, opts, Some(owner)) }
@@ -564,10 +583,19 @@ static GUNZIP: np::PayloadFamily = np::PayloadFamily::new::<driver::Payload>(
     false,
     &CODEC_VTABLE,
 );
+/// `zlib.createGunzip(options)`: a new stream.
+///
+/// # Safety
+/// `opts` is the NaN-boxed bits of a live value of the calling agent.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_create_gunzip(opts: f64) -> f64 {
     unsafe { create_stream(Codec::Gunzip, &GUNZIP, opts, None) }
 }
+/// The native part of a stream that `super(options)` constructs on `owner`.
+///
+/// # Safety
+/// `owner` and `opts` are the NaN-boxed bits of live values of the calling
+/// agent, and `owner` is the object under construction, not yet a zlib stream.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_gunzip_init(owner: f64, opts: f64) -> f64 {
     unsafe { create_stream(Codec::Gunzip, &GUNZIP, opts, Some(owner)) }
@@ -579,10 +607,19 @@ static DEFLATE: np::PayloadFamily = np::PayloadFamily::new::<driver::Payload>(
     false,
     &CODEC_VTABLE,
 );
+/// `zlib.createDeflate(options)`: a new stream.
+///
+/// # Safety
+/// `opts` is the NaN-boxed bits of a live value of the calling agent.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_create_deflate(opts: f64) -> f64 {
     unsafe { create_stream(Codec::Deflate, &DEFLATE, opts, None) }
 }
+/// The native part of a stream that `super(options)` constructs on `owner`.
+///
+/// # Safety
+/// `owner` and `opts` are the NaN-boxed bits of live values of the calling
+/// agent, and `owner` is the object under construction, not yet a zlib stream.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_deflate_init(owner: f64, opts: f64) -> f64 {
     unsafe { create_stream(Codec::Deflate, &DEFLATE, opts, Some(owner)) }
@@ -594,10 +631,19 @@ static INFLATE: np::PayloadFamily = np::PayloadFamily::new::<driver::Payload>(
     false,
     &CODEC_VTABLE,
 );
+/// `zlib.createInflate(options)`: a new stream.
+///
+/// # Safety
+/// `opts` is the NaN-boxed bits of a live value of the calling agent.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_create_inflate(opts: f64) -> f64 {
     unsafe { create_stream(Codec::Inflate, &INFLATE, opts, None) }
 }
+/// The native part of a stream that `super(options)` constructs on `owner`.
+///
+/// # Safety
+/// `owner` and `opts` are the NaN-boxed bits of live values of the calling
+/// agent, and `owner` is the object under construction, not yet a zlib stream.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_inflate_init(owner: f64, opts: f64) -> f64 {
     unsafe { create_stream(Codec::Inflate, &INFLATE, opts, Some(owner)) }
@@ -609,10 +655,19 @@ static DEFLATE_RAW: np::PayloadFamily = np::PayloadFamily::new::<driver::Payload
     false,
     &CODEC_VTABLE,
 );
+/// `zlib.createDeflateRaw(options)`: a new stream.
+///
+/// # Safety
+/// `opts` is the NaN-boxed bits of a live value of the calling agent.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_create_deflate_raw(opts: f64) -> f64 {
     unsafe { create_stream(Codec::DeflateRaw, &DEFLATE_RAW, opts, None) }
 }
+/// The native part of a stream that `super(options)` constructs on `owner`.
+///
+/// # Safety
+/// `owner` and `opts` are the NaN-boxed bits of live values of the calling
+/// agent, and `owner` is the object under construction, not yet a zlib stream.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_deflate_raw_init(owner: f64, opts: f64) -> f64 {
     unsafe { create_stream(Codec::DeflateRaw, &DEFLATE_RAW, opts, Some(owner)) }
@@ -624,10 +679,19 @@ static INFLATE_RAW: np::PayloadFamily = np::PayloadFamily::new::<driver::Payload
     false,
     &CODEC_VTABLE,
 );
+/// `zlib.createInflateRaw(options)`: a new stream.
+///
+/// # Safety
+/// `opts` is the NaN-boxed bits of a live value of the calling agent.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_create_inflate_raw(opts: f64) -> f64 {
     unsafe { create_stream(Codec::InflateRaw, &INFLATE_RAW, opts, None) }
 }
+/// The native part of a stream that `super(options)` constructs on `owner`.
+///
+/// # Safety
+/// `owner` and `opts` are the NaN-boxed bits of live values of the calling
+/// agent, and `owner` is the object under construction, not yet a zlib stream.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_inflate_raw_init(owner: f64, opts: f64) -> f64 {
     unsafe { create_stream(Codec::InflateRaw, &INFLATE_RAW, opts, Some(owner)) }
@@ -639,10 +703,19 @@ static UNZIP: np::PayloadFamily = np::PayloadFamily::new::<driver::Payload>(
     false,
     &CODEC_VTABLE,
 );
+/// `zlib.createUnzip(options)`: a new stream.
+///
+/// # Safety
+/// `opts` is the NaN-boxed bits of a live value of the calling agent.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_create_unzip(opts: f64) -> f64 {
     unsafe { create_stream(Codec::Unzip, &UNZIP, opts, None) }
 }
+/// The native part of a stream that `super(options)` constructs on `owner`.
+///
+/// # Safety
+/// `owner` and `opts` are the NaN-boxed bits of live values of the calling
+/// agent, and `owner` is the object under construction, not yet a zlib stream.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_unzip_init(owner: f64, opts: f64) -> f64 {
     unsafe { create_stream(Codec::Unzip, &UNZIP, opts, Some(owner)) }
@@ -654,10 +727,19 @@ static BROTLI_COMPRESS: np::PayloadFamily = np::PayloadFamily::new::<driver::Pay
     false,
     &CODEC_VTABLE,
 );
+/// `zlib.createBrotliCompress(options)`: a new stream.
+///
+/// # Safety
+/// `opts` is the NaN-boxed bits of a live value of the calling agent.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_create_brotli_compress(opts: f64) -> f64 {
     unsafe { create_stream(Codec::BrotliCompress, &BROTLI_COMPRESS, opts, None) }
 }
+/// The native part of a stream that `super(options)` constructs on `owner`.
+///
+/// # Safety
+/// `owner` and `opts` are the NaN-boxed bits of live values of the calling
+/// agent, and `owner` is the object under construction, not yet a zlib stream.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_brotli_compress_init(owner: f64, opts: f64) -> f64 {
     unsafe { create_stream(Codec::BrotliCompress, &BROTLI_COMPRESS, opts, Some(owner)) }
@@ -669,10 +751,19 @@ static BROTLI_DECOMPRESS: np::PayloadFamily = np::PayloadFamily::new::<driver::P
     false,
     &CODEC_VTABLE,
 );
+/// `zlib.createBrotliDecompress(options)`: a new stream.
+///
+/// # Safety
+/// `opts` is the NaN-boxed bits of a live value of the calling agent.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_create_brotli_decompress(opts: f64) -> f64 {
     unsafe { create_stream(Codec::BrotliDecompress, &BROTLI_DECOMPRESS, opts, None) }
 }
+/// The native part of a stream that `super(options)` constructs on `owner`.
+///
+/// # Safety
+/// `owner` and `opts` are the NaN-boxed bits of live values of the calling
+/// agent, and `owner` is the object under construction, not yet a zlib stream.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_brotli_decompress_init(owner: f64, opts: f64) -> f64 {
     unsafe {
@@ -691,10 +782,19 @@ static ZSTD_COMPRESS: np::PayloadFamily = np::PayloadFamily::new::<driver::Paylo
     false,
     &CODEC_VTABLE,
 );
+/// `zlib.createZstdCompress(options)`: a new stream.
+///
+/// # Safety
+/// `opts` is the NaN-boxed bits of a live value of the calling agent.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_create_zstd_compress(opts: f64) -> f64 {
     unsafe { create_stream(Codec::ZstdCompress, &ZSTD_COMPRESS, opts, None) }
 }
+/// The native part of a stream that `super(options)` constructs on `owner`.
+///
+/// # Safety
+/// `owner` and `opts` are the NaN-boxed bits of live values of the calling
+/// agent, and `owner` is the object under construction, not yet a zlib stream.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_zstd_compress_init(owner: f64, opts: f64) -> f64 {
     unsafe { create_stream(Codec::ZstdCompress, &ZSTD_COMPRESS, opts, Some(owner)) }
@@ -706,10 +806,19 @@ static ZSTD_DECOMPRESS: np::PayloadFamily = np::PayloadFamily::new::<driver::Pay
     false,
     &CODEC_VTABLE,
 );
+/// `zlib.createZstdDecompress(options)`: a new stream.
+///
+/// # Safety
+/// `opts` is the NaN-boxed bits of a live value of the calling agent.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_create_zstd_decompress(opts: f64) -> f64 {
     unsafe { create_stream(Codec::ZstdDecompress, &ZSTD_DECOMPRESS, opts, None) }
 }
+/// The native part of a stream that `super(options)` constructs on `owner`.
+///
+/// # Safety
+/// `owner` and `opts` are the NaN-boxed bits of live values of the calling
+/// agent, and `owner` is the object under construction, not yet a zlib stream.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_zlib_zstd_decompress_init(owner: f64, opts: f64) -> f64 {
     unsafe { create_stream(Codec::ZstdDecompress, &ZSTD_DECOMPRESS, opts, Some(owner)) }
@@ -790,7 +899,7 @@ unsafe fn method(owner: f64, name: &str, args: &[f64]) -> f64 {
 /// Provider imports install constructor metadata before module initialization,
 /// including prototype reads that precede the first factory call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_ext_zlib_nm_install() {
+pub extern "C" fn js_ext_zlib_nm_install() {
     unsafe {
         js_nm_install_zlib();
     }
@@ -936,10 +1045,8 @@ unsafe fn create_stream(
         method(owner.get(), "on", &[event.get(), prefinish.get()]);
         np::own(owner.get(), "bytesWritten", 0.0);
         let handle = roots.root_nanbox(f64::from_bits(
-            JsValue::from_object_ptr(
-                perry_ffi::runtime_layouts::RECORD_PCHECKED031::alloc_record(),
-            )
-            .bits(),
+            JsValue::from_object_ptr(perry_ffi::runtime_layouts::RECORD_PCHECKED031.alloc_record())
+                .bits(),
         ));
         let handle_close = roots.root_nanbox(f64::from_bits(
             JsValue::from_object_ptr(perry_ffi::alloc_closure(

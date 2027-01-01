@@ -6,8 +6,9 @@
 //! reaches for it via `super::rust_target_triple(...)` — keeping it adjacent
 //! to the bundle-id resolution code is the natural fit.
 
-use std::fs;
 use std::path::Path;
+
+use perry_parser::reads::{self, AskPath};
 
 use super::wasi_flavour::Flavour;
 use super::{android_target, is_android_target, is_windows_target, windows_target_arch};
@@ -63,8 +64,8 @@ fn package_bundle_id_from_input(input: &Path) -> Option<String> {
     }
     loop {
         let pkg = dir.join("package.json");
-        if pkg.exists() {
-            let data = fs::read_to_string(&pkg).ok()?;
+        if pkg.ask_exists() {
+            let data = reads::read_to_string(&pkg).ok()?;
             let json: serde_json::Value = serde_json::from_str(&data).ok()?;
             if let Some(bundle_id) = json.get("bundleId").and_then(|v| v.as_str()) {
                 // #999: an explicit `bundleId` is passed to codesign argv; reject obviously-hostile
@@ -85,8 +86,8 @@ fn package_version_from_input(input: &Path) -> Option<String> {
     let mut dir = input.canonicalize().ok()?.parent()?.to_path_buf();
     for _ in 0..5 {
         let package = dir.join("package.json");
-        if package.exists() {
-            let data = fs::read_to_string(package).ok()?;
+        if package.ask_exists() {
+            let data = reads::read_to_string(package).ok()?;
             let json: serde_json::Value = serde_json::from_str(&data).ok()?;
             return json
                 .get("version")
@@ -138,10 +139,9 @@ pub(super) fn read_app_metadata(
         && perry_toml
             .and_then(|doc| toml_string(doc, "project", "version"))
             .is_none_or(|version| version.trim().is_empty())
+        && let Some(version) = package_version_from_input(input)
     {
-        if let Some(version) = package_version_from_input(input) {
-            metadata.version = version;
-        }
+        metadata.version = version;
     }
 
     metadata.bundle_id = cli_bundle_id
@@ -221,6 +221,39 @@ pub(super) fn rust_target_triple(target: Option<&str>) -> Option<&'static str> {
         // Standalone WASI (#11375): the runtime archive is built for this triple.
         Some(t) => Flavour::from_target(t).map(Flavour::triple),
         _ => None,
+    }
+}
+
+/// Source identity belongs to every module; process and provider setup belongs
+/// only to the program entry.
+pub(super) fn for_module(
+    app: &perry_codegen::AppMetadata,
+    path: &std::path::Path,
+    is_entry: bool,
+    output_type: &str,
+    native_provider_installs: &[String],
+    imported_const_owners: Vec<(String, String)>,
+    may_take_uncaught: bool,
+) -> perry_codegen::AppMetadata {
+    perry_codegen::AppMetadata {
+        module_source_path: Some(path.to_string_lossy().into_owned()),
+        entry_source_path: (is_entry && output_type == "executable")
+            .then(|| path.to_string_lossy().into_owned()),
+        entry_declared_esm: is_entry
+            .then(|| {
+                super::cjs_wrap::declared_module_format_is_esm(path)
+                    .or_else(|| super::cjs_wrap::module_syntax_is_esm(path))
+            })
+            .flatten(),
+        native_provider_installs: if is_entry {
+            native_provider_installs.to_vec()
+        } else {
+            Vec::new()
+        },
+        text_rule: app.text_rule.clone().filter(|_| is_entry),
+        imported_const_owners,
+        may_take_uncaught: is_entry && may_take_uncaught,
+        ..app.clone()
     }
 }
 
@@ -457,32 +490,5 @@ app_group = "group.com.example.fallback"
         // Non-Linux target + musl, and unknown libc, are hard errors.
         assert!(apply_libc_to_target(Some("windows".into()), Some("musl")).is_err());
         assert!(apply_libc_to_target(Some("linux".into()), Some("uclibc")).is_err());
-    }
-}
-
-/// Source identity belongs to every module; process and provider setup belongs
-/// only to the program entry.
-pub(super) fn for_module(
-    app: &perry_codegen::AppMetadata,
-    path: &std::path::Path,
-    is_entry: bool,
-    output_type: &str,
-    native_provider_installs: &[String],
-    imported_const_owners: Vec<(String, String)>,
-) -> perry_codegen::AppMetadata {
-    perry_codegen::AppMetadata {
-        module_source_path: Some(path.to_string_lossy().into_owned()),
-        entry_source_path: (is_entry && output_type == "executable")
-            .then(|| path.to_string_lossy().into_owned()),
-        entry_declared_esm: is_entry
-            .then(|| super::cjs_wrap::declared_module_format_is_esm(path))
-            .flatten(),
-        native_provider_installs: if is_entry {
-            native_provider_installs.to_vec()
-        } else {
-            Vec::new()
-        },
-        imported_const_owners,
-        ..app.clone()
     }
 }

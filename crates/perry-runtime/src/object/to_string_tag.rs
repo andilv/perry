@@ -84,7 +84,7 @@ pub fn fetch_handle_property(addr: usize, name: &str, key: &[u8]) -> crate::valu
     }
     let key = crate::string::js_string_from_bytes(key.as_ptr(), key.len() as u32);
     let key = crate::value::js_nanbox_string(key as i64);
-    let receiver = f64::from_bits(crate::value::HANDLE_TAG | addr as u64);
+    let receiver = f64::from_bits(crate::value::JSValue::handle(addr).bits());
     let value = crate::proxy::js_reflect_get_with_explicit_receiver(
         prototype.get_nanbox_f64(),
         key,
@@ -93,9 +93,9 @@ pub fn fetch_handle_property(addr: usize, name: &str, key: &[u8]) -> crate::valu
     crate::value::JSValue::from_bits(value.to_bits())
 }
 
-/// Remaining Web built-ins without a recorded prototype chain. Migrated
+/// Remaining Web and host built-ins without a tag property. Migrated
 /// event and text objects resolve their tags through their real prototypes.
-pub(crate) fn web_builtin_to_string_tag(value: f64) -> Option<&'static str> {
+pub(crate) fn host_builtin_to_string_tag(value: f64) -> Option<&'static str> {
     let bits = value.to_bits();
     let top16 = bits >> 48;
     if top16 != 0x7FFD && top16 != (crate::value::HANDLE_TAG >> 48) {
@@ -127,8 +127,24 @@ pub(crate) fn web_builtin_to_string_tag(value: f64) -> Option<&'static str> {
     if crate::object::url_layout::is_url_object_shape(obj as *mut ObjectHeader) {
         return Some("URL");
     }
+    if crate::node_submodules::blob::is_blob_object(obj) {
+        return Some("Blob");
+    }
     if crate::url_hooks::shape_is_url_search_params(obj) {
         return Some("URLSearchParams");
+    }
+    if std::ptr::eq(obj, crate::object::global_this::thread_realm_global()) {
+        return Some("global");
+    }
+    if unsafe { (*obj).class_id } == crate::object::native_module::NATIVE_MODULE_CLASS_ID {
+        return match unsafe { crate::object::native_module::read_native_module_name(obj) }?.as_str()
+        {
+            "process" => Some("process"),
+            "console" => Some("console"),
+            "crypto.webcrypto" => Some("Crypto"),
+            "crypto.subtle" => Some("SubtleCrypto"),
+            _ => None,
+        };
     }
     None
 }
@@ -187,11 +203,13 @@ unsafe fn object_to_string_tag_property(value: f64) -> Option<String> {
     let scope = crate::gc::RuntimeHandleScope::new();
     let receiver = scope.root_nanbox_f64(value);
     let bits = value.to_bits();
-    if (bits & 0xFFFF_0000_0000_0000) != 0x7FFD_0000_0000_0000 {
+    // A Web Fetch or Web Streams handle.
+    let is_handle = bits >> 48 == crate::value::HANDLE_TAG >> 48;
+    if !is_handle && (bits & 0xFFFF_0000_0000_0000) != 0x7FFD_0000_0000_0000 {
         return None;
     }
     let raw_addr = (bits & 0x0000_FFFF_FFFF_FFFF) as usize;
-    if raw_addr < 0x1000 {
+    if !is_handle && raw_addr < 0x1000 {
         return None;
     }
     let sym = crate::symbol::well_known_symbol("toStringTag");
@@ -202,8 +220,15 @@ unsafe fn object_to_string_tag_property(value: f64) -> Option<String> {
     // Spec §20.1.3.6 step 6: Get(O, @@toStringTag) — own property first, then
     // the explicit prototype chain (set via Object.setPrototypeOf or the
     // runtime's object_set_static_prototype).
-    let tag_value = crate::symbol::own_symbol_property(receiver.get_nanbox_f64(), sym_f64)
-        .or_else(|| crate::symbol::inherited_symbol_property(receiver.get_nanbox_f64(), sym_f64))?;
+    let own = crate::symbol::own_symbol_property(receiver.get_nanbox_f64(), sym_f64);
+    // The callers know the tag a handle inherits.
+    let tag_value = if is_handle {
+        own?
+    } else {
+        own.or_else(|| {
+            crate::symbol::inherited_symbol_property(receiver.get_nanbox_f64(), sym_f64)
+        })?
+    };
     string_value_to_owned(tag_value)
 }
 
@@ -217,17 +242,7 @@ unsafe fn object_to_string_tag_property(value: f64) -> Option<String> {
 /// `js_object_to_string`'s typed-array brand arm and the public
 /// `%TypedArray%.prototype[@@toStringTag]` accessor getter.
 pub(crate) fn typed_array_to_string_tag_name(value: f64) -> Option<&'static str> {
-    use crate::value::JSValue;
-    let bits = value.to_bits();
-    let jsv = JSValue::from_bits(bits);
-    let raw_addr = if jsv.is_pointer() {
-        (bits & 0x0000_FFFF_FFFF_FFFF) as usize
-    } else if bits > 0x1000 && (bits >> 48) == 0 && crate::buffer::header_is_owned(bits as usize) {
-        // #10694: a raw word must be allocator-owned before the brand read.
-        bits as usize
-    } else {
-        return None;
-    };
+    let raw_addr = crate::value::addr_class::object_ref_addr(value);
     if raw_addr < 0x1000 {
         return None;
     }
@@ -237,7 +252,6 @@ pub(crate) fn typed_array_to_string_tag_name(value: f64) -> Option<&'static str>
     // Buffer-backed `Uint8Array` (and Node `Buffer`) — registered as a buffer
     // but still a TypedArray. Exclude the non-TypedArray buffer flavours.
     if crate::buffer::is_registered_buffer(raw_addr)
-        && crate::buffer::crypto_key_meta(raw_addr).is_none()
         && !crate::buffer::is_array_buffer(raw_addr)
         && !crate::buffer::is_shared_array_buffer(raw_addr)
         && !crate::buffer::is_data_view(raw_addr)
@@ -251,19 +265,22 @@ pub(crate) fn typed_array_to_string_tag_name(value: f64) -> Option<&'static str>
 /// `<tag>` is read from the value's class-level `Symbol.toStringTag` getter
 /// if registered, otherwise `Object` (matching Node for plain objects).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_object_to_string(value: f64) -> f64 {
+pub(crate) unsafe extern "C" fn js_object_to_string(value: f64) -> f64 {
     object_prototype_to_string(value)
 }
 
 /// Intrinsic entry for Rust callers whose exception boundary admits throwing
 /// tag getters, without crossing the non-unwinding C export wrapper.
+///
+/// # Safety
+/// `value` must be a live JavaScript value.
 pub unsafe fn object_prototype_to_string(value: f64) -> f64 {
     let scope = crate::gc::RuntimeHandleScope::new();
     let receiver = scope.root_nanbox_f64(value);
     use crate::value::JSValue;
     const POINTER_TAG: u64 = 0x7FFD_0000_0000_0000;
     const POINTER_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
-    const STRING_TAG: u64 = 0x7FFF_0000_0000_0000;
+    use crate::value::STRING_TAG;
     let bits = value.to_bits();
     let jsv = JSValue::from_bits(bits);
     // Spec-defined primitive tags (ramda's `_isString.js` / `_isObject.js`
@@ -297,14 +314,7 @@ pub unsafe fn object_prototype_to_string(value: f64) -> f64 {
         let str_ptr = crate::string::js_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
         return f64::from_bits(STRING_TAG | (str_ptr as u64 & POINTER_MASK));
     }
-    let raw_addr = if jsv.is_pointer() {
-        (bits & POINTER_MASK) as usize
-    } else if bits > 0x1000 && (bits >> 48) == 0 && crate::buffer::header_is_owned(bits as usize) {
-        // #10694: a raw word must be allocator-owned before the brand read.
-        bits as usize
-    } else {
-        0
-    };
+    let raw_addr = crate::value::addr_class::object_ref_addr(value);
     // Proxy receiver (§20.1.3.6). A Proxy cell has no object storage, so it
     // must be handled before the brand blocks below read `raw_addr`.
     // Spec order: (1) IsArray(O) — recurses through the [[ProxyTarget]] chain
@@ -376,9 +386,7 @@ pub unsafe fn object_prototype_to_string(value: f64) -> f64 {
         return f64::from_bits(STRING_TAG | (str_ptr as u64 & POINTER_MASK));
     }
     if raw_addr >= 0x1000 && crate::buffer::is_registered_buffer(raw_addr) {
-        let tag = if crate::buffer::crypto_key_meta(raw_addr).is_some() {
-            "CryptoKey"
-        } else if crate::buffer::is_array_buffer(raw_addr) {
+        let tag = if crate::buffer::is_array_buffer(raw_addr) {
             "ArrayBuffer"
         } else if crate::buffer::is_shared_array_buffer(raw_addr) {
             "SharedArrayBuffer"
@@ -447,18 +455,6 @@ pub unsafe fn object_prototype_to_string(value: f64) -> f64 {
         let str_ptr = crate::string::js_string_from_bytes(b"[object Promise]".as_ptr(), 16);
         return f64::from_bits(STRING_TAG | (str_ptr as u64 & POINTER_MASK));
     }
-    if let Some(tag) = web_stream_to_string_tag(value) {
-        let formatted = format!("[object {}]", tag);
-        let bytes = formatted.as_bytes();
-        let str_ptr = crate::string::js_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
-        return f64::from_bits(STRING_TAG | (str_ptr as u64 & POINTER_MASK));
-    }
-    if let Some(tag) = web_builtin_to_string_tag(value) {
-        let formatted = format!("[object {}]", tag);
-        let bytes = formatted.as_bytes();
-        let str_ptr = crate::string::js_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
-        return f64::from_bits(STRING_TAG | (str_ptr as u64 & POINTER_MASK));
-    }
     if let Some(tag) = crate::builtins::boxed_primitive_to_string_tag(value) {
         let formatted = format!("[object {}]", tag);
         let bytes = formatted.as_bytes();
@@ -472,6 +468,14 @@ pub unsafe fn object_prototype_to_string(value: f64) -> f64 {
         return f64::from_bits(STRING_TAG | (str_ptr as u64 & POINTER_MASK));
     }
     let value = receiver.get_nanbox_f64();
+    // After the property: a tag of the instance's own wins.
+    if let Some(tag) = web_stream_to_string_tag(value).or_else(|| host_builtin_to_string_tag(value))
+    {
+        let formatted = format!("[object {}]", tag);
+        let bytes = formatted.as_bytes();
+        let str_ptr = crate::string::js_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
+        return f64::from_bits(STRING_TAG | (str_ptr as u64 & POINTER_MASK));
+    }
     let bits = value.to_bits();
     let jsv = JSValue::from_bits(bits);
     // Intrinsic primitive-wrapper prototypes carry the corresponding internal
@@ -518,30 +522,12 @@ pub unsafe fn object_prototype_to_string(value: f64) -> f64 {
         let str_ptr = crate::string::js_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
         return f64::from_bits(STRING_TAG | (str_ptr as u64 & POINTER_MASK));
     }
-    // Heap-allocated pointers: discriminate Array / Error from generic
-    // Object via the GC header type byte.
-    //
-    // A handle-band value (`< 0x200000`: Web Fetch `Headers`/`Request`/
-    // `Response`/`Blob` ids, net/http small handles, …) is a registry id, NOT a
-    // heap pointer. It reaches here when the SDK coerces such a handle to a
-    // string — e.g. an implicit `ToString(headers)` while assembling a request —
-    // and the bare id lands in `raw_addr`. The `>= GC_HEADER_SIZE + 0x1000`
-    // floor below only rejects sub-`0x1008` addresses, so a fetch handle
-    // (`0x40000`+) sails through and the `(*gc_header).obj_type` back-read
-    // dereferences `id - 8` (the unmapped `0x3FFFB` in the `claude -p` SIGSEGV).
-    // Treat the whole handle band as a non-heap value so it falls through to the
-    // generic `[object Object]` tag instead of being dereferenced (same
-    // #5559/#5560 family as `string_from_header` / `gc_obj_type`).
-    let raw_ptr = raw_addr as *const u8;
-    if !raw_ptr.is_null()
-        && (raw_ptr as usize) >= crate::gc::GC_HEADER_SIZE + 0x1000
-        && !crate::value::addr_class::is_handle_band(raw_addr)
-    {
+    // A native handle can reach this path as a bare id and has no GC header.
+    if let Some(header) = crate::value::addr_class::try_read_gc_header(raw_addr) {
+        let gc_type = header.obj_type;
         if let Some(tag) = arguments_object_to_string_tag(value) {
             return tag;
         }
-        let gc_header = raw_ptr.sub(crate::gc::GC_HEADER_SIZE) as *const crate::gc::GcHeader;
-        let gc_type = (*gc_header).obj_type;
         if crate::gc_type_is_array!(gc_type) || gc_type == crate::gc::GC_TYPE_LAZY_ARRAY {
             // #3553: a function's `arguments` object is represented as an array
             // carrying the GC_ARRAY_ARGUMENTS_OBJECT flag. Node tags it
@@ -573,7 +559,7 @@ pub unsafe fn object_prototype_to_string(value: f64) -> f64 {
             && (obj_ptr as usize) >= 0x1000
             && !crate::value::addr_class::is_handle_band(obj_ptr as usize)
         {
-            let class_id = (*obj_ptr).class_id;
+            let class_id = crate::object::class_registry::member_class_id((*obj_ptr).class_id);
             if class_id == crate::object::CLASS_ID_COMPRESSION_STREAM {
                 tag_str = Some("CompressionStream".to_string());
             } else if class_id == crate::object::CLASS_ID_DECOMPRESSION_STREAM {
@@ -604,8 +590,8 @@ pub unsafe fn object_prototype_to_string(value: f64) -> f64 {
             if let Some(func_ptr) = lookup_to_string_tag_hook(class_id) {
                 let getter = crate::closure::body_call::js_bare_body_fn!(func_ptr as *const u8; a0);
                 let result_f64 = getter(value);
-                let rbits = result_f64.to_bits();
-                if (rbits & 0xFFFF_0000_0000_0000) == STRING_TAG {
+                let rbits = crate::value::flat_string_bits(result_f64.to_bits());
+                if crate::value::is_heap_string_bits(rbits) {
                     let str_ptr = (rbits & POINTER_MASK) as *const crate::string::StringHeader;
                     if !str_ptr.is_null() {
                         let len = (*str_ptr).byte_len as usize;
@@ -623,15 +609,13 @@ pub unsafe fn object_prototype_to_string(value: f64) -> f64 {
             // class_id), so look them up by module name. Node tags
             // `performance` as "Performance" — wire that up here so
             // `Object.prototype.toString.call(performance)` matches.
-            if tag_str.is_none() && class_id == crate::object::native_module::NATIVE_MODULE_CLASS_ID
-            {
-                if let Some(module_name) =
+            if tag_str.is_none()
+                && class_id == crate::object::native_module::NATIVE_MODULE_CLASS_ID
+                && let Some(module_name) =
                     crate::object::native_module::read_native_module_name(obj_ptr)
-                {
-                    if let Some(tag) = native_module_to_string_tag(&module_name) {
-                        tag_str = Some(tag.to_string());
-                    }
-                }
+                && let Some(tag) = native_module_to_string_tag(&module_name)
+            {
+                tag_str = Some(tag.to_string());
             }
         }
     }
@@ -655,8 +639,6 @@ fn native_module_to_string_tag(module: &str) -> Option<&'static str> {
         // `Object.prototype.toString.call(performance)` is
         // "[object Performance]" in Node.
         "perf_hooks" => Some("Performance"),
-        "crypto.webcrypto" => Some("Crypto"),
-        "crypto.subtle" => Some("SubtleCrypto"),
         _ => None,
     }
 }

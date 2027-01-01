@@ -58,12 +58,16 @@ fn owner_only_dispatch_resolves_bytes_in_another_unit() {
                 ));
             }
         } else {
-            assert!(parts[0]
-                .pre
-                .contains("@m_.str.67.bytes = external hidden constant [8 x i8]"));
-            assert!(parts[1]
-                .pre
-                .contains("@m_.str.67.bytes = hidden unnamed_addr constant [8 x i8]"));
+            assert!(
+                parts[0]
+                    .pre
+                    .contains("@m_.str.67.bytes = external hidden constant [8 x i8]")
+            );
+            assert!(
+                parts[1]
+                    .pre
+                    .contains("@m_.str.67.bytes = hidden unnamed_addr constant [8 x i8]")
+            );
         }
     }
 }
@@ -177,26 +181,38 @@ fn executable_definitions_are_hidden_but_imports_and_library_exports_stay_visibl
             .ret(PTR, "@module_public");
     }
     let library = module.render_codegen_units(2);
-    assert!(library
-        .iter()
-        .any(|unit| unit.contains("@module_public = global i64 7")));
-    assert!(library
-        .iter()
-        .any(|unit| unit.contains("@module_public = external global i64")));
+    assert!(
+        library
+            .iter()
+            .any(|unit| unit.contains("@module_public = global i64 7"))
+    );
+    assert!(
+        library
+            .iter()
+            .any(|unit| unit.contains("@module_public = external global i64"))
+    );
     module.bind_generated_globals_to_image();
     let executable = module.render_codegen_units(2);
-    assert!(executable
-        .iter()
-        .any(|unit| unit.contains("@module_public = hidden global i64 7")));
-    assert!(executable
-        .iter()
-        .any(|unit| unit.contains("@module_public = external hidden global i64")));
-    assert!(executable
-        .iter()
-        .any(|unit| unit.contains("@embedder_data = external global i64")));
-    assert!(!executable
-        .iter()
-        .any(|unit| unit.contains("@embedder_data = external hidden")));
+    assert!(
+        executable
+            .iter()
+            .any(|unit| unit.contains("@module_public = hidden global i64 7"))
+    );
+    assert!(
+        executable
+            .iter()
+            .any(|unit| unit.contains("@module_public = external hidden global i64"))
+    );
+    assert!(
+        executable
+            .iter()
+            .any(|unit| unit.contains("@embedder_data = external global i64"))
+    );
+    assert!(
+        !executable
+            .iter()
+            .any(|unit| unit.contains("@embedder_data = external hidden"))
+    );
 }
 
 #[cfg(all(
@@ -225,7 +241,7 @@ fn split_global_declarations_match_native_and_text_streams() {
         }
         module
     }
-    let _native = crate::codegen::helpers::NativeRootsPin::native();
+    let _native = crate::codegen::helpers::NativeRootsPin::scan();
     let text =
         crate::linker::compile_streamed_units_to_object(fixture().into_codegen_unit_texts(2), None)
             .unwrap();
@@ -309,12 +325,14 @@ fn mach_o_offset_alias_has_one_hidden_owner() {
             .count(),
         1
     );
-    assert!(units
-        .iter()
-        .all(|unit| !unit.contains("@fnname = linkonce_odr")));
+    assert!(
+        units
+            .iter()
+            .all(|unit| !unit.contains("@fnname = linkonce_odr"))
+    );
     #[cfg(all(feature = "llvm-inprocess", target_os = "macos"))]
     {
-        let _native = crate::codegen::helpers::NativeRootsPin::native();
+        let _native = crate::codegen::helpers::NativeRootsPin::scan();
         let object = crate::native_emit::compile_module_units_native(
             &mut fixture(),
             2,
@@ -412,13 +430,16 @@ fn split_shared_helpers_keep_their_owner_without_local_users() {
             .find(|line| line.starts_with("define "))
             .unwrap();
         assert!(header.starts_with("define weak_odr "), "{header}");
-        assert!(!owner
-            .lines()
-            .any(|line| line.trim_start().starts_with("call ")
-                && line.contains(&format!("@{helper}("))));
-        assert!(units.iter().any(|unit| unit
-            .lines()
-            .any(|line| line.starts_with("declare ") && line.contains(&format!("@{helper}(")))));
+        assert!(
+            !owner
+                .lines()
+                .any(|line| line.trim_start().starts_with("call ")
+                    && line.contains(&format!("@{helper}(")))
+        );
+        assert!(units.iter().any(|unit| {
+            unit.lines()
+                .any(|line| line.starts_with("declare ") && line.contains(&format!("@{helper}(")))
+        }));
 
         let mut objects = Vec::new();
         for (i, unit) in units.iter().enumerate() {
@@ -492,5 +513,80 @@ fn quoted_external_declarations_follow_their_users_into_every_unit() {
             unit.contains("@\"\\01section$start$__TEXT$__s\" = external hidden global i8"),
             "{unit}"
         );
+    }
+}
+
+/// A unit that names the retained source text without owning it is the same
+/// text for every length of the source, compressed or not.
+#[test]
+fn a_referring_unit_does_not_state_the_source_length() {
+    for triple in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+        for compressed in [false, true] {
+            let units = |source: &str| {
+                let mut module = LlModule::new(triple);
+                let (text, _) = if compressed {
+                    module.add_compressed_retained_source_constant(source.as_bytes())
+                } else {
+                    module.add_retained_source_constant(source)
+                };
+                for name in ["first", "second"] {
+                    module
+                        .define_function(name, PTR, vec![])
+                        .create_block("entry")
+                        .ret(PTR, &format!("@{text}"));
+                }
+                (text, module.render_codegen_units(2))
+            };
+            let (text, short) = units("function f() {}");
+            let (_, long) = units("function f() { return \"a, section \\\"b\"; }");
+            let declaration = format!("@{text} = external hidden constant [0 x i8]\n");
+            let referring: Vec<usize> = (0..2)
+                .filter(|&u| short[u].contains(&declaration))
+                .collect();
+            assert_eq!(referring.len(), 1, "{triple}: one unit owns the text");
+            let (referring, owner) = (referring[0], 1 - referring[0]);
+            assert_eq!(short[referring], long[referring], "{triple}");
+            assert_ne!(short[owner], long[owner], "{triple}");
+            assert!(short[owner].contains("constant [15 x i8] c\"function f() {}\""));
+        }
+    }
+}
+
+/// The retained source text, its symbols and their positions are in one unit.
+/// Another unit declares the symbols it names and nothing of the text, on
+/// Mach-O too, where ordinary globals are replicated.
+#[test]
+fn only_the_owner_of_an_alias_needs_its_target() {
+    for triple in ["x86_64-unknown-linux-gnu", "arm64-apple-macosx15.0.0"] {
+        let units = |source: &str, second: usize| {
+            let mut module = LlModule::new(triple);
+            let (text, _) = module.add_retained_source_constant(source);
+            for (name, at) in [("first", 0), ("second", second)] {
+                let symbol = format!("{text}${name}");
+                module.add_raw_global(crate::fn_info::source_symbol_definition(&symbol, &text, at));
+                module
+                    .define_function(name, PTR, vec![])
+                    .create_block("entry")
+                    .ret(PTR, &format!("@{symbol}"));
+            }
+            module.render_codegen_units(2)
+        };
+        let before = units("ab", 1);
+        let after = units("aaab", 3);
+        let owner = before
+            .iter()
+            .position(|unit| unit.contains("c\"ab\""))
+            .expect("the text is defined");
+        for unit in [&before, &after] {
+            assert_eq!(unit[owner].matches(" = hidden alias [0 x i8], ").count(), 2);
+            let other = &unit[1 - owner];
+            assert!(
+                other.contains(" = external hidden global [0 x i8]\n"),
+                "{other}"
+            );
+            assert!(!other.contains("@.perry.retained_source ="), "{other}");
+        }
+        assert_eq!(before[1 - owner], after[1 - owner], "{triple}");
+        assert_ne!(before[owner], after[owner], "{triple}");
     }
 }

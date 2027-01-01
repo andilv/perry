@@ -142,9 +142,11 @@ fn array_descriptor_holder_survives_growth_without_rekeying() {
         assert_eq!(crate::array::array_property_bag(grown), bag);
         assert_eq!(super::super::shapes::object_shape_stamp(bag), shape);
         assert!(get_accessor_descriptor(grown as usize, "x").is_some());
-        assert!(!get_property_attrs(grown as usize, "x")
-            .unwrap()
-            .enumerable());
+        assert!(
+            !get_property_attrs(grown as usize, "x")
+                .unwrap()
+                .enumerable()
+        );
         assert!(
             get_accessor_descriptor(array as usize, "x").is_some(),
             "retained growth alias resolves to the same holder"
@@ -208,7 +210,8 @@ fn array_index_descriptors_inside_capacity_do_not_block_holey_dense_growth() {
         assert_eq!(crate::array::js_array_get_f64(grown, 1), 41.0);
         assert!(!get_property_attrs(grown as usize, "0").unwrap().writable());
 
-        // A genuine sparse property still blocks growth across its value.
+        // A far element does not stop the near fill: the dense part grows and
+        // the element past it stays in the named layout.
         let far = (*grown).capacity + 500_000;
         let sparse = crate::array::js_array_set_f64_extend(grown, far, 9.0);
         assert!(crate::array::array_has_sparse_index_properties_resolved(
@@ -216,7 +219,10 @@ fn array_index_descriptors_inside_capacity_do_not_block_holey_dense_growth() {
         ));
         let capacity = (*sparse).capacity;
         let filled = crate::array::js_array_set_f64_extend(sparse, capacity, 43.0);
-        assert_eq!((*filled).capacity, capacity);
+        assert!((*filled).capacity > capacity && (*filled).capacity <= far);
+        assert!(crate::array::array_has_sparse_index_properties_resolved(
+            filled
+        ));
         assert_eq!(crate::array::js_array_get_f64(filled, far), 9.0);
         assert_eq!(crate::array::js_array_get_f64(filled, capacity), 43.0);
     }

@@ -27,15 +27,15 @@ const FAST_BLOCK: &str = "ctor_prologue.fast";
 /// `ctor_prologue.fast` block — the arm is a straight line, so counting to its
 /// terminator is exact.
 fn fast_arm_double_stores(ir: &str) -> usize {
-    if ir.contains("phi i1 [ true, %alloc.fast.") {
-        let start = ir
-            .find("\nalloc.fast.")
-            .expect("complete birth must be live");
+    if let Some(start) = ir.find("\nalloc.cell.") {
         let body = &ir[start..];
         let end = body.find("\n  br ").unwrap();
-        assert!(!body[..end].contains("call "), "{body}");
         // The two-field fixture writes both final values in one vector.
-        return body[..end].matches("insertelement <2 x i64>").count();
+        let lanes = body[..end].matches("insertelement <2 x i64>").count();
+        if lanes != 0 {
+            assert!(!body[..end].contains("call "), "{body}");
+            return lanes;
+        }
     }
     let Some(start) = ir.find(FAST_BLOCK) else {
         return 0;
@@ -167,6 +167,35 @@ fn a_boolean_only_shape_uses_the_allocation_contract_without_gc_mask_profitabili
     assert!(!emit(&module).contains(FAST_BLOCK));
 }
 
+/// A birth that writes its slots at the site has no second form: when the
+/// bump does not fit it takes one cell from the allocator and joins the same
+/// stores. Neither the shared initializer nor an assignment loop is called.
+#[cfg(not(feature = "native-frontend-host"))]
+#[test]
+fn a_complete_birth_that_misses_refills_and_joins_its_own_stores() {
+    let ir = emit(&loop_new_module("Pair", Type::Number, Expr::Integer(2)));
+    assert!(
+        !ir.contains("call preserve_mostcc i64 @perry_birth_class("),
+        "{ir}"
+    );
+    let block = |name: &str| {
+        let start = ir.find(&format!("\n{name}.")).expect(name);
+        let body = &ir[start + 1..];
+        &body[..body.find("\n  br ").unwrap()]
+    };
+    let refill = block("alloc.refill");
+    assert_eq!(refill.matches("call ").count(), 1, "{refill}");
+    assert!(refill.contains("@js_inline_arena_slow_alloc("), "{refill}");
+    let cell = block("alloc.cell");
+    assert!(cell.contains("phi ptr ["), "{cell}");
+    assert!(cell.contains(", %alloc.refill."), "{cell}");
+    assert!(cell.contains(", %alloc.fast."), "{cell}");
+    assert_eq!(
+        ir.matches("\nalloc.cell.").count(),
+        ir.matches("\nalloc.refill.").count()
+    );
+}
+
 /// `class Link { a: number; b: Link | null }` has a non-empty pointer mask.
 /// Its birth ShapeId carries the rep, so the new site can store both fields
 /// directly and skip the constructor call.
@@ -208,12 +237,12 @@ fn a_finite_numeric_param_offset_is_stored_at_the_new_site() {
     };
     match &mut ctor.body[1] {
         Stmt::Expr(Expr::PropertySet { value, .. }) => {
-            *value = Box::new(Expr::Binary {
+            **value = Expr::Binary {
                 byte_offset: 0,
                 op: BinaryOp::Add,
                 left: seed,
                 right: Box::new(Expr::Integer(1)),
-            });
+            };
         }
         other => panic!("unexpected second constructor statement: {other:?}"),
     }

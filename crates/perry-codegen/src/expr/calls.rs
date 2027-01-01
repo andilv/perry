@@ -16,8 +16,8 @@ use crate::nanbox::double_literal;
 use crate::types::DOUBLE;
 
 use super::{
-    emit_string_literal_global, lower_expr, nanbox_pointer_inline, nanbox_string_inline,
-    unbox_ffi_str_arg, unbox_str_handle, FnCtx,
+    FnCtx, emit_string_literal_global, lower_expr, nanbox_pointer_inline, nanbox_string_inline,
+    unbox_ffi_str_arg, unbox_str_handle,
 };
 
 mod crypto_hash;
@@ -52,8 +52,8 @@ pub(crate) use crypto_misc::{
 };
 pub(crate) use fs::{arm_fs, arm_fs_promises};
 pub(crate) use helpers::{
-    emit_call_location_at, emit_validate_crypto_key_arg, emit_validate_integer_arg,
-    emit_validate_string_arg, hash_input_is_buffer,
+    emit_call_location_at, emit_validate_crypto_key_arg, emit_validate_string_arg,
+    hash_input_is_buffer,
 };
 
 pub(crate) fn lower(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
@@ -154,9 +154,12 @@ fn lower_call_expr(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
                     c2.as_ref(),
                     Expr::PropertyGet { property: p2, object: obj2, .. } if p2 == "update" && matches!(
                         obj2.as_ref(),
-                        Expr::Call { callee: c3, .. } | Expr::RegionCall { callee: c3, .. } if matches!(
+                        // The chain evaluates every argument before it creates
+                        // the object, which an HMAC's options can observe.
+                        Expr::Call { callee: c3, args: create_args, .. }
+                        | Expr::RegionCall { callee: c3, args: create_args, .. } if matches!(
                             c3.as_ref(),
-                            Expr::PropertyGet { property: p3, object: obj3, .. } if (p3 == "createHash" || p3 == "Hash" || p3 == "createHmac" || p3 == "Hmac") && matches!(
+                            Expr::PropertyGet { property: p3, object: obj3, .. } if (p3 == "createHash" || p3 == "Hash" || ((p3 == "createHmac" || p3 == "Hmac") && create_args.len() < 3)) && matches!(
                                 obj3.as_ref(),
                                 Expr::NativeModuleRef(n) if n == "crypto"
                             )
@@ -234,10 +237,6 @@ fn lower_call_expr(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
             arm_crypto_diffie_hellman_ctor(ctx, callee.as_ref(), args)
         }
 
-        // Minimal KeyObject-compatible input path:
-        // `createPrivateKey(pem)` returns the PEM surrogate directly, while
-        // `createPublicKey(privateOrPublicPem)` derives a public PEM string.
-        // The asymmetric native helpers accept these PEM surrogates as keys.
         Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. }
             if matches!(
                 callee.as_ref(),
@@ -613,9 +612,7 @@ fn lower_call_expr(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         }
 
         // `crypto.createSecretKey(key, encoding?)` — JWT signing key for
-        // HS* algorithms. Native-side this returns a Uint8Array-marked
-        // BufferHeader; the bridge then materializes a real v8::Uint8Array
-        // when the value crosses into a V8-fallback module (jose). See
+        // HS* algorithms, as a secret KeyObject. See
         // `js_crypto_create_secret_key` for the encoding handling.
         Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. }
             if matches!(
@@ -630,8 +627,7 @@ fn lower_call_expr(ctx: &mut FnCtx<'_>, expr: &Expr) -> Result<String> {
         }
 
         // `crypto.generateKeySync("aes"|"hmac", { length })` — returns a
-        // secret KeyObject-shaped BufferHeader, matching createSecretKey's
-        // property/export/equality surface.
+        // secret KeyObject, as createSecretKey does.
         Expr::Call { callee, args, .. } | Expr::RegionCall { callee, args, .. }
             if matches!(
                 callee.as_ref(),

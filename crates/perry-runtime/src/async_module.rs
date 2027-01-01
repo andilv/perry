@@ -2,8 +2,8 @@
 //! globals; dependency visitors name records directly, without a registry.
 use crate::closure::body_call::js_bare_body_fn;
 use crate::closure::{
-    js_closure_alloc, js_closure_get_capture_f64, js_closure_get_capture_ptr,
-    js_closure_set_capture_f64, js_closure_set_capture_ptr, ClosureHeader, JsFunctionInfo, JsThis,
+    ClosureHeader, JsFunctionInfo, JsThis, js_closure_alloc, js_closure_get_capture_f64,
+    js_closure_get_capture_ptr, js_closure_set_capture_f64, js_closure_set_capture_ptr,
 };
 use crate::promise::{self, Promise};
 use crate::value::{js_nanbox_get_pointer, js_nanbox_pointer};
@@ -38,7 +38,6 @@ struct AsyncModule {
     capability: f64,
     error: f64,
     body_promise: f64,
-    finish: usize,
     reserved: u64,
 }
 const _: () = {
@@ -54,6 +53,13 @@ struct Parent {
     module: *mut AsyncModule,
     next: *mut Parent,
 }
+/// One ModuleRequest of [[RequestedModules]].
+struct Request {
+    module: *mut AsyncModule,
+    /// Requested by `import defer`.
+    deferred: bool,
+}
+type Seen = crate::fast_hash::PtrHashSet<usize>;
 struct Walk {
     stack: Vec<*mut AsyncModule>,
     index: u64,
@@ -80,7 +86,6 @@ pub unsafe extern "C" fn js_async_module_configure(
     visit: i64,
     namespace: i64,
     flags: u64,
-    finish: i64,
 ) {
     let m = addr as *mut AsyncModule;
     if (*m).body != 0 {
@@ -90,7 +95,6 @@ pub unsafe extern "C" fn js_async_module_configure(
     (*m).visit = visit as usize;
     (*m).namespace = namespace as *mut f64;
     (*m).flags = flags;
-    (*m).finish = finish as usize;
     (*m).capability = UNDEFINED;
     (*m).error = UNDEFINED;
     (*m).body_promise = UNDEFINED;
@@ -128,7 +132,7 @@ unsafe fn run_body(m: *mut AsyncModule) -> Result<f64, crate::exception::Caught>
     // continuation is a job row.
     #[cfg(perry_gc_instruments)]
     crate::snap_census::record_enter(m as usize, (*m).body, (*m).reserved as u8);
-    let result = crate::exception::catch_thrown(|| body());
+    let result = crate::exception::catch_thrown(body);
     #[cfg(perry_gc_instruments)]
     crate::snap_census::init_exit(result.is_err());
     result
@@ -168,6 +172,69 @@ unsafe fn execute_async(m: *mut AsyncModule) {
     }
 }
 
+/// One [[RequestedModules]] entry, emitted in source order by codegen.
+/// # Safety
+/// `requests` is the list `requested_modules` passed to the visitor;
+/// `dependency` is an emitted record.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn js_async_module_request(requests: i64, dependency: i64, deferred: i32) {
+    (*(requests as *mut Vec<Request>)).push(Request {
+        module: dependency as *mut AsyncModule,
+        deferred: deferred != 0,
+    });
+}
+
+unsafe fn requested_modules(m: *mut AsyncModule) -> Vec<Request> {
+    let mut requests = Vec::new();
+    let visit: extern "C" fn(i64, i64) = std::mem::transmute((*m).visit);
+    visit(m as i64, ptr::addr_of_mut!(requests) as i64);
+    requests
+}
+
+/// GatherAsynchronousTransitiveDependencies: what an `import defer` of `m`
+/// evaluates with its importer, because a namespace read cannot await it.
+unsafe fn gather_async_dependencies(
+    m: *mut AsyncModule,
+    seen: &mut Seen,
+    found: &mut Vec<*mut AsyncModule>,
+) {
+    // Without the graph flag no request of `m` leads to a top-level await.
+    if (*m).flags & 2 == 0 || !seen.insert(m as usize) {
+        return;
+    }
+    let own_await = (*m).flags & 1 != 0;
+    if cycle_settled(m) && !(own_await && (*m).status == FAILED) {
+        return;
+    }
+    // A module that an evaluation has reached counts as an ordinary import:
+    // the importer waits for its cycle and takes its error.
+    if own_await || (*m).status != NEW {
+        found.push(m);
+        return;
+    }
+    for request in requested_modules(m) {
+        gather_async_dependencies(request.module, seen, found);
+    }
+}
+
+/// InnerModuleEvaluation's evaluationList. It is complete before its first
+/// member runs, so the states it reads are those at the start.
+unsafe fn evaluation_list(m: *mut AsyncModule) -> Vec<*mut AsyncModule> {
+    let mut list = Vec::new();
+    let mut listed = Seen::default();
+    let mut seen = Seen::default();
+    for request in requested_modules(m) {
+        let mut found = Vec::new();
+        if request.deferred {
+            gather_async_dependencies(request.module, &mut seen, &mut found);
+        } else {
+            found.push(request.module);
+        }
+        list.extend(found.into_iter().filter(|&d| listed.insert(d as usize)));
+    }
+    list
+}
+
 unsafe fn inner(w: *mut Walk, m: *mut AsyncModule) {
     if !(*w).failed.is_null() {
         return;
@@ -189,10 +256,11 @@ unsafe fn inner(w: *mut Walk, m: *mut AsyncModule) {
     (*m).ancestor = (*w).index;
     (*w).index += 1;
     (*w).stack.push(m);
-    let visit: extern "C" fn(i64, i64) = std::mem::transmute((*m).visit);
-    visit(w as i64, m as i64);
-    if !(*w).failed.is_null() {
-        return;
+    for dependency in evaluation_list(m) {
+        evaluate_dependency(w, m, dependency);
+        if !(*w).failed.is_null() {
+            return;
+        }
     }
     if (*m).flags & 1 != 0 || (*m).pending != 0 {
         (*m).async_order = ASYNC_ORDER.fetch_add(1, Ordering::Relaxed);
@@ -224,14 +292,8 @@ unsafe fn inner(w: *mut Walk, m: *mut AsyncModule) {
     }
 }
 
-/// One [[RequestedModules]] edge, emitted in source order by codegen.
-/// # Safety
-/// The walk is the live InnerModuleEvaluation stack; both records are emitted.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_async_module_visit(w: i64, parent: i64, dependency: i64) {
-    let w = w as *mut Walk;
-    let parent = parent as *mut AsyncModule;
-    let mut dep = dependency as *mut AsyncModule;
+/// One member of `parent`'s evaluationList.
+unsafe fn evaluate_dependency(w: *mut Walk, parent: *mut AsyncModule, mut dep: *mut AsyncModule) {
     inner(w, dep);
     if !(*w).failed.is_null() {
         return;
@@ -328,13 +390,6 @@ extern "C" fn fulfilled(c: *const ClosureHeader, _this: JsThis, _value: f64) -> 
         if (*m).status == FAILED {
             return UNDEFINED;
         }
-        if (*m).finish != 0 {
-            let finish = js_bare_body_fn!((*m).finish as *const u8;);
-            if let Err(error) = crate::exception::catch_thrown(|| finish()) {
-                fail(m, error.value());
-                return UNDEFINED;
-            }
-        }
         complete(m);
         let mut available = Vec::new();
         gather(m, &mut available);
@@ -378,13 +433,20 @@ extern "C" fn import_job(c: *const ClosureHeader, _this: JsThis, _value: f64) ->
         let result = scope.root_nanbox_f64(js_closure_get_capture_f64(c, 1));
         #[cfg(perry_gc_instruments)]
         let _walk = crate::snap_census::walk_scope(crate::snap_census::WALK_IMPORT, m as usize);
+        let first = (*m).status == NEW;
         let root = evaluate(m);
-        let fulfilled = scope.root_nanbox_f64(js_nanbox_pointer(handler(
-            &IMPORT_FULFILLED,
-            m,
-            result.get_nanbox_f64(),
-        ) as i64));
-        let rejected = handler(&IMPORT_REJECTED, m, result.get_nanbox_f64());
+        let jobs = import_settle_jobs(m as i64, first);
+        let on_settled = |info| {
+            let closure = js_closure_alloc(info, 3);
+            js_closure_set_capture_ptr(closure, 0, m as i64);
+            js_closure_set_capture_f64(closure, 1, result.get_nanbox_f64());
+            // One job less: the reaction itself is one.
+            js_closure_set_capture_f64(closure, 2, f64::from(jobs - 1));
+            closure
+        };
+        let fulfilled =
+            scope.root_nanbox_f64(js_nanbox_pointer(on_settled(&IMPORT_FULFILLED) as i64));
+        let rejected = on_settled(&IMPORT_REJECTED);
         promise::then::js_promise_attach_handlers(
             promise_ptr((*root).capability),
             js_nanbox_get_pointer(fulfilled.get_nanbox_f64()) as *const ClosureHeader,
@@ -396,19 +458,170 @@ extern "C" fn import_job(c: *const ClosureHeader, _this: JsThis, _value: f64) ->
 extern "C" fn import_fulfilled(c: *const ClosureHeader, _this: JsThis, _value: f64) -> f64 {
     unsafe {
         let m = js_closure_get_capture_ptr(c, 0) as *mut AsyncModule;
-        let result = js_closure_get_capture_f64(c, 1);
         let namespace = if (*m).namespace.is_null() {
             UNDEFINED
         } else {
             *(*m).namespace
         };
-        promise::js_promise_resolve(promise_ptr(result), namespace);
+        settle_import(c, Ok(namespace));
     }
     UNDEFINED
 }
 extern "C" fn import_rejected(c: *const ClosureHeader, _this: JsThis, value: f64) -> f64 {
+    settle_import(c, Err(value));
+    UNDEFINED
+}
+fn settle_import(c: *const ClosureHeader, outcome: Result<f64, f64>) {
     let result = js_closure_get_capture_f64(c, 1);
-    promise::js_promise_reject(promise_ptr(result), value);
+    let target = js_closure_get_capture_ptr(c, 0);
+    settle_import_after(
+        js_closure_get_capture_f64(c, 2) as u8,
+        target,
+        result,
+        outcome,
+    );
+}
+
+/// The promise job, counted from the `import()`, that evaluates its target.
+/// This and [`import_settle_jobs`] are the turns of Node's ES module loader: a
+/// program sees them in the order of its own jobs, and in an entry's error
+/// being reported before the `import()` of that entry fails.
+const IMPORT_EVALUATION_JOB: u8 = 5;
+
+crate::perry_thread_local! {
+    /// The targets whose first `import()` has not settled.
+    static FIRST_IMPORTS: std::cell::RefCell<Vec<i64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The promise jobs between the end of an evaluation and the settling of the
+/// `import()`. The first import of a module has more of them in Node, and
+/// another one made meanwhile settles after it.
+pub(crate) fn import_settle_jobs(target: i64, first: bool) -> u8 {
+    FIRST_IMPORTS.with(|open| {
+        let mut open = open.borrow_mut();
+        if first {
+            open.push(target);
+        }
+        if open.contains(&target) { 5 } else { 2 }
+    })
+}
+
+/// Queue `job`, the evaluation of an `import()` target.
+pub(crate) fn queue_import_evaluation(job: *const ClosureHeader) {
+    run_after_jobs(IMPORT_EVALUATION_JOB, job);
+}
+
+/// Settle the promise `result` of an `import()` of `target` in the `jobs`th job
+/// from now.
+pub(crate) fn settle_import_after(jobs: u8, target: i64, result: f64, outcome: Result<f64, f64>) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let result = scope.root_nanbox_f64(result);
+    let (info, value) = match outcome {
+        Ok(namespace) => (&IMPORT_RESOLVE, namespace),
+        Err(error) => (&IMPORT_REJECT, error),
+    };
+    let value = scope.root_nanbox_f64(value);
+    let job = js_closure_alloc(info, 3);
+    js_closure_set_capture_f64(job, 0, value.get_nanbox_f64());
+    js_closure_set_capture_f64(job, 1, result.get_nanbox_f64());
+    js_closure_set_capture_ptr(job, 2, target);
+    run_after_jobs(jobs, job);
+}
+fn first_import_settles(c: *const ClosureHeader) {
+    let target = js_closure_get_capture_ptr(c, 2);
+    FIRST_IMPORTS.with(|open| open.borrow_mut().retain(|&t| t != target));
+}
+extern "C" fn import_resolve(c: *const ClosureHeader, _this: JsThis, _value: f64) -> f64 {
+    first_import_settles(c);
+    // ECMA-262 13.3.10.1.1 ContinueDynamicImport step 6.d calls the
+    // capability's resolve function on the namespace: a module that
+    // exports a callable `then` is a thenable (27.2.1.3.2 steps 9-13).
+    promise::assimilate::promise_resolve_assimilating(
+        promise_ptr(js_closure_get_capture_f64(c, 1)),
+        js_closure_get_capture_f64(c, 0),
+    );
+    UNDEFINED
+}
+extern "C" fn import_reject(c: *const ClosureHeader, _this: JsThis, _value: f64) -> f64 {
+    first_import_settles(c);
+    promise::js_promise_reject(
+        promise_ptr(js_closure_get_capture_f64(c, 1)),
+        js_closure_get_capture_f64(c, 0),
+    );
+    UNDEFINED
+}
+
+/// Run `job` as the `jobs`th promise job from now.
+fn run_after_jobs(jobs: u8, job: *const ClosureHeader) {
+    if jobs <= 1 {
+        crate::builtins::js_queue_microtask(job as i64);
+        return;
+    }
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let job = scope.root_nanbox_f64(js_nanbox_pointer(job as i64));
+    let wait = js_closure_alloc(&WAIT_JOB, 2);
+    js_closure_set_capture_f64(wait, 0, f64::from(jobs - 1));
+    js_closure_set_capture_f64(wait, 1, job.get_nanbox_f64());
+    crate::builtins::js_queue_microtask(wait as i64);
+}
+extern "C" fn wait_job(c: *const ClosureHeader, _this: JsThis, _value: f64) -> f64 {
+    let job = js_nanbox_get_pointer(js_closure_get_capture_f64(c, 1)) as *const ClosureHeader;
+    run_after_jobs(js_closure_get_capture_f64(c, 0) as u8, job);
+    UNDEFINED
+}
+extern "C" fn import_defer_job(c: *const ClosureHeader, _this: JsThis, _value: f64) -> f64 {
+    unsafe {
+        let m = js_closure_get_capture_ptr(c, 0) as *mut AsyncModule;
+        let scope = crate::gc::RuntimeHandleScope::new();
+        let result = scope.root_nanbox_f64(js_closure_get_capture_f64(c, 1));
+        let namespace = scope.root_nanbox_f64(js_closure_get_capture_f64(c, 2));
+        let mut dependencies = Vec::new();
+        gather_async_dependencies(m, &mut Seen::default(), &mut dependencies);
+        if dependencies.is_empty() {
+            promise::js_promise_resolve(
+                promise_ptr(result.get_nanbox_f64()),
+                namespace.get_nanbox_f64(),
+            );
+            return UNDEFINED;
+        }
+        #[cfg(perry_gc_instruments)]
+        let _walk = crate::snap_census::walk_scope(crate::snap_census::WALK_IMPORT, m as usize);
+        // Every dependency starts before the first one is awaited.
+        let mut roots = Vec::with_capacity(dependencies.len());
+        for &dependency in &dependencies {
+            roots.push(evaluate(dependency));
+        }
+        // The one closure counts the evaluations that are still open.
+        let counter = js_closure_alloc(&IMPORT_DEFER_FULFILLED, 3);
+        js_closure_set_capture_f64(counter, 0, roots.len() as f64);
+        js_closure_set_capture_f64(counter, 1, result.get_nanbox_f64());
+        js_closure_set_capture_f64(counter, 2, namespace.get_nanbox_f64());
+        let counter = scope.root_nanbox_f64(js_nanbox_pointer(counter as i64));
+        for root in roots {
+            let rejected = handler(&IMPORT_DEFER_REJECTED, m, result.get_nanbox_f64());
+            promise::then::js_promise_attach_handlers(
+                promise_ptr((*root).capability),
+                js_nanbox_get_pointer(counter.get_nanbox_f64()) as *const ClosureHeader,
+                rejected,
+            );
+        }
+    }
+    UNDEFINED
+}
+extern "C" fn import_defer_rejected(c: *const ClosureHeader, _this: JsThis, value: f64) -> f64 {
+    promise::js_promise_reject(promise_ptr(js_closure_get_capture_f64(c, 1)), value);
+    UNDEFINED
+}
+extern "C" fn import_defer_fulfilled(c: *const ClosureHeader, _this: JsThis, _value: f64) -> f64 {
+    let open = js_closure_get_capture_f64(c, 0) - 1.0;
+    js_closure_set_capture_f64(c.cast_mut(), 0, open);
+    if open == 0.0 {
+        // A deferred namespace has no `then`, so it is never a thenable.
+        promise::js_promise_resolve(
+            promise_ptr(js_closure_get_capture_f64(c, 1)),
+            js_closure_get_capture_f64(c, 2),
+        );
+    }
     UNDEFINED
 }
 macro_rules! callback_info {
@@ -424,6 +637,36 @@ callback_info!(REJECTED, rejected);
 callback_info!(IMPORT_JOB, import_job);
 callback_info!(IMPORT_FULFILLED, import_fulfilled);
 callback_info!(IMPORT_REJECTED, import_rejected);
+callback_info!(IMPORT_RESOLVE, import_resolve);
+callback_info!(IMPORT_REJECT, import_reject);
+callback_info!(WAIT_JOB, wait_job);
+callback_info!(IMPORT_DEFER_JOB, import_defer_job);
+callback_info!(IMPORT_DEFER_FULFILLED, import_defer_fulfilled);
+callback_info!(IMPORT_DEFER_REJECTED, import_defer_rejected);
+callback_info!(ENTRY_REJECTED, entry_rejected);
+callback_info!(ENTRY_ERROR_JOB, entry_error_job);
+
+/// Raise an error of an ES module entry's evaluation as an uncaught exception,
+/// in the `jobs`th promise job from now. Node evaluates the entry inside async
+/// functions, so its report follows the reactions of the four promises between
+/// the evaluation and `triggerUncaughtException`; jobs the program queued
+/// before the throw run first.
+pub(crate) fn report_entry_error(error: f64, jobs: u8) {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let error = scope.root_nanbox_f64(error);
+    let job = js_closure_alloc(&ENTRY_ERROR_JOB, 1);
+    js_closure_set_capture_f64(job, 0, error.get_nanbox_f64());
+    run_after_jobs(jobs, job);
+}
+extern "C" fn entry_error_job(c: *const ClosureHeader, _this: JsThis, _value: f64) -> f64 {
+    crate::os_hook_slots::emit_esm_entry_error(js_closure_get_capture_f64(c, 0));
+    UNDEFINED
+}
+/// The first of the four jobs, for a rejected evaluation capability.
+extern "C" fn entry_rejected(_c: *const ClosureHeader, _this: JsThis, value: f64) -> f64 {
+    report_entry_error(value, 3);
+    UNDEFINED
+}
 
 /// # Safety
 /// `addr` is the target module's emitted record, returned by its accessor.
@@ -436,8 +679,74 @@ pub unsafe extern "C" fn js_async_module_import(addr: i64) -> f64 {
         addr as *mut AsyncModule,
         result.get_nanbox_f64(),
     );
+    queue_import_evaluation(job);
+    result.get_nanbox_f64()
+}
+
+/// `import.defer()`: evaluates the asynchronous dependencies of the target and
+/// answers with its deferred namespace once they are done.
+///
+/// # Safety
+/// `addr` is the target module's emitted record, `namespace` its deferred
+/// namespace.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn js_async_module_import_defer(addr: i64, namespace: f64) -> f64 {
+    let scope = crate::gc::RuntimeHandleScope::new();
+    let namespace = scope.root_nanbox_f64(namespace);
+    let result = scope.root_nanbox_f64(js_nanbox_pointer(promise::js_promise_new() as i64));
+    let job = js_closure_alloc(&IMPORT_DEFER_JOB, 3);
+    js_closure_set_capture_ptr(job, 0, addr);
+    js_closure_set_capture_f64(job, 1, result.get_nanbox_f64());
+    js_closure_set_capture_f64(job, 2, namespace.get_nanbox_f64());
     crate::builtins::js_queue_microtask(job as i64);
     result.get_nanbox_f64()
+}
+
+/// The module and the cycle it belongs to have been evaluated.
+unsafe fn cycle_settled(m: *mut AsyncModule) -> bool {
+    let root = (*m).cycle_root;
+    settled(m) && (root.is_null() || settled(root))
+}
+
+/// ReadyForSyncExecution.
+unsafe fn ready_for_sync_execution(m: *mut AsyncModule, seen: &mut Seen) -> bool {
+    if !seen.insert(m as usize) || cycle_settled(m) {
+        return true;
+    }
+    if (*m).status != NEW || (*m).flags & 1 != 0 {
+        return false;
+    }
+    for request in requested_modules(m) {
+        if !ready_for_sync_execution(request.module, seen) {
+            return false;
+        }
+    }
+    true
+}
+
+/// EnsureDeferredNamespaceEvaluation: evaluates the module now unless that is
+/// done, throws its evaluation error, and answers with its namespace.
+///
+/// # Safety
+/// `addr` is the emitted record of a module that has a namespace.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn js_async_module_deferred_evaluate(addr: i64) -> f64 {
+    let mut m = addr as *mut AsyncModule;
+    let namespace = (*m).namespace;
+    if !cycle_settled(m) {
+        if !ready_for_sync_execution(m, &mut Seen::default()) {
+            return crate::object::deferred_namespace::js_deferred_namespace_not_ready();
+        }
+        #[cfg(perry_gc_instruments)]
+        let _walk = crate::snap_census::walk_scope(crate::snap_census::WALK_REQUIRE, m as usize);
+        m = evaluate(m);
+    } else if !(*m).cycle_root.is_null() {
+        m = (*m).cycle_root;
+    }
+    if (*m).status == FAILED {
+        crate::exception::throw_open((*m).error);
+    }
+    *namespace
 }
 
 unsafe fn settled(m: *mut AsyncModule) -> bool {
@@ -445,10 +754,48 @@ unsafe fn settled(m: *mut AsyncModule) -> bool {
     status == EVALUATED || status == FAILED
 }
 
+/// Evaluates the entry module of a worker. Called again on the same thread it
+/// is `worker.reload()`: the module evaluates once more, and those it imports
+/// stay evaluated.
+///
 /// # Safety
 /// `addr` is the compiled entry module's record.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_async_module_entry(addr: i64) {
+    let entry = addr as *mut AsyncModule;
+    if (*entry).status == EVALUATED {
+        (*entry).status = NEW;
+        (*entry).dfs = 0;
+        (*entry).ancestor = 0;
+        (*entry).async_order = 0;
+        (*entry).cycle_root = ptr::null_mut();
+        // Their wait ended with the evaluation before.
+        (*entry).parents = ptr::null_mut();
+        store_root(ptr::addr_of_mut!((*entry).capability), UNDEFINED);
+        store_root(ptr::addr_of_mut!((*entry).body_promise), UNDEFINED);
+    }
+    let m = evaluate_entry(addr, false);
+    if (*m).status == FAILED {
+        crate::exception::throw_open((*m).error);
+    }
+}
+
+/// `js_async_module_entry` for a program that may take an uncaught error: a
+/// failed evaluation is reported to its listeners, and this returns. A CommonJS
+/// entry (`esm` 0) is in a record because the program loads a module with a
+/// top-level await; its error is a plain exception, reported at once.
+///
+/// # Safety
+/// `addr` is the compiled entry module's record.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn js_async_module_entry_reporting(addr: i64, esm: i32) {
+    let m = evaluate_entry(addr, esm != 0);
+    if esm == 0 && (*m).status == FAILED {
+        crate::os_hook_slots::emit_process_uncaught_exception((*m).error);
+    }
+}
+
+unsafe fn evaluate_entry(addr: i64, reports: bool) -> *mut AsyncModule {
     #[cfg(perry_gc_instruments)]
     let walk = {
         crate::snap_census::entry_record(addr as usize);
@@ -457,32 +804,39 @@ pub unsafe extern "C" fn js_async_module_entry(addr: i64) {
     let m = evaluate(addr as *mut AsyncModule);
     #[cfg(perry_gc_instruments)]
     drop(walk);
+    if reports {
+        let rejected = handler(&ENTRY_REJECTED, m, UNDEFINED);
+        promise::then::js_promise_attach_handlers(
+            promise_ptr((*m).capability),
+            ptr::null(),
+            rejected,
+        );
+    } else {
+        // The caller raises the error itself.
+        promise::js_promise_mark_internally_handled(promise_ptr((*m).capability));
+    }
     // Entry evaluation owns the host's startup await. Dependency traversal
     // has finished before the first checkpoint can resume a suspended body.
-    // Each turn is the one the synchronous `await` loop runs (fs_await.rs):
-    // microtasks, the stdlib pump, then the timers, poll and check phases. A
-    // callback-style native completion (`fs.readdir(path, cb)`) is delivered
-    // only by the poll phase, so a turn without it never settles the body.
+    // Each turn is the generated loop's own. No program frame is suspended on
+    // the stack here, so its checkpoint may report unhandled rejections.
     // The record's status changes only inside the callbacks this loop runs.
     while !settled(m) {
-        crate::event_pump::perry_poll();
-        crate::timer::js_await_loop_tick_timers();
-        if settled(m) {
-            break;
-        }
+        crate::event_pump::js_event_loop_due_phases();
+        // A settled turn still ends with its poll, check and close phases: the
+        // generated loop would run the timers again first.
+        let waits = !settled(m);
         // `perry_has_work` sees timer deadlines but not the check and poll
         // queues; a queued completion callback is live work, as it is for the
         // synchronous `await` loop's liveness test.
-        if crate::event_pump::perry_has_work() == 0
+        if waits
+            && crate::event_pump::perry_has_work() == 0
             && crate::timer::js_callback_timer_has_pending() == 0
         {
             crate::event_pump::js_unsettled_top_level_await_exit();
         }
-        crate::event_pump::js_wait_for_event();
+        crate::event_pump::js_event_loop_poll_phases(i32::from(waits));
     }
-    if (*m).status == FAILED {
-        crate::exception::throw_open((*m).error);
-    }
+    m
 }
 
 /// # Safety

@@ -1,7 +1,14 @@
 //! Lowering a matched object-array write loop to its guarded clone and slow path.
 
 use super::*;
-use crate::types::{DOUBLE, I1, I32, I64, I8};
+use crate::types::{DOUBLE, I1, I8, I32, I64};
+
+/// Slots, array pointer and values of one group.
+type GroupPlan<'a> = (
+    &'a Vec<(String, String)>,
+    &'a String,
+    &'a Vec<ObjectArrayWriteNumber>,
+);
 
 /// Whole-nest versioning for a dense array of same-shape objects.
 ///
@@ -366,11 +373,7 @@ pub(in crate::stmt::loops) fn lower_object_array_write_versioned_for(
     let inner_double = ctx.block().sitofp(I32, &inner, DOUBLE);
     // #6812 (w9): interleave every group's stores in the shared inner body —
     // each group loads ITS array's element and stores its own proven lanes.
-    let group_plans: Vec<(
-        &Vec<(String, String)>,
-        &String,
-        &Vec<ObjectArrayWriteNumber>,
-    )> = {
+    let group_plans: Vec<GroupPlan<'_>> = {
         let mut plans = vec![(&slots, &array_ptr, &matched.values)];
         for ((g_slots, g_ptr), group) in extra_lanes.iter().zip(&matched.extra_groups) {
             plans.push((g_slots, g_ptr, &group.values));
@@ -577,7 +580,7 @@ pub(in crate::stmt::loops) fn lower_object_array_write_versioned_for(
     ] {
         if let Some(slot) = ctx.locals.get(&id).cloned() {
             let value = ctx.block().sitofp(I32, &final_i32, DOUBLE);
-            ctx.block().store(DOUBLE, &value, &slot);
+            crate::expr::int_or_miss::store_number(ctx, id, &value, &slot);
         }
         if let Some(slot) = ctx.i32_counter_slots.get(&id).cloned() {
             ctx.block().store(I32, &final_i32, &slot);

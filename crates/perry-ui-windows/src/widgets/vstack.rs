@@ -3,12 +3,12 @@
 use crate::wide::to_wide;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, FillRect, SetBkMode, COLOR_WINDOW, HBRUSH, HDC, TRANSPARENT,
+    COLOR_WINDOW, CreateSolidBrush, FillRect, HBRUSH, HDC, SetBkMode, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::{register_widget_with_layout, WidgetKind};
+use super::{WidgetKind, register_widget_with_layout};
 
 static VSTACK_CLASS_REGISTERED: std::sync::Once = std::sync::Once::new();
 
@@ -113,7 +113,7 @@ unsafe extern "system" fn container_wnd_proc(
                     let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
                     let hdc = windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
                     crate::widgets::paint_gradient(hwnd, hdc, &rect);
-                    windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+                    let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
                     return LRESULT(0);
                 }
             }
@@ -136,7 +136,7 @@ unsafe extern "system" fn container_wnd_proc(
                     let _ = GetClientRect(hwnd, &mut rect);
                     let _ = FillRect(hdc, &rect, brush);
                     let _ = windows::Win32::Graphics::Gdi::DeleteObject(brush.into());
-                    windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+                    let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
                     return LRESULT(0);
                 }
             }
@@ -150,28 +150,6 @@ unsafe extern "system" fn container_wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
-}
-
-/// Walk the HWND parent chain to find the nearest ancestor with a background brush.
-fn find_ancestor_brush(mut hwnd: HWND) -> Option<HBRUSH> {
-    for _ in 0..10 {
-        // max 10 levels deep
-        if let Ok(parent) = unsafe { GetParent(hwnd) } {
-            if parent.0.is_null() {
-                break;
-            }
-            let parent_handle = super::find_handle_by_hwnd(parent);
-            if parent_handle > 0 {
-                if let Some(brush) = super::get_bg_brush(parent_handle) {
-                    return Some(brush);
-                }
-            }
-            hwnd = parent;
-        } else {
-            break;
-        }
-    }
-    None
 }
 
 /// Create a VStack. Returns widget handle.

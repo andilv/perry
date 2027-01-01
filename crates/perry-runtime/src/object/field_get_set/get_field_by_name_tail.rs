@@ -16,16 +16,13 @@ pub(crate) fn get_field_by_name_object_tail(
     // An elements-backed Array-subclass instance answers its indices and
     // `length` from its store; an absent index falls through to the ordinary
     // lookup, which reaches the prototype chain (the shape has no index keys).
-    if let Some(view) = unsafe { crate::array::subclass_elements::own_elements(obj as usize) } {
-        if let Some(elements_key) = unsafe { crate::array::subclass_elements::key_of_header(key) }
+    if let Some(view) = unsafe { crate::array::subclass_elements::own_elements(obj as usize) }
+        && let Some(elements_key) = unsafe { crate::array::subclass_elements::key_of_header(key) }
             .filter(|k| view.admits(*k))
-        {
-            if let Some(value) =
-                unsafe { crate::array::subclass_elements::get_by_key(view, elements_key) }
-            {
-                return JSValue::from_bits(value.to_bits());
-            }
-        }
+        && let Some(value) =
+            unsafe { crate::array::subclass_elements::get_by_key(view, elements_key) }
+    {
+        return JSValue::from_bits(value.to_bits());
     }
     // Strip NaN-boxing tags if present (defensive: handle POINTER_TAG, UNDEFINED, NULL, etc.)
     // Mutable: a class chain walk that runs a getter rebinds it to the moved receiver
@@ -35,7 +32,7 @@ pub(crate) fn get_field_by_name_object_tail(
         let top16 = bits >> 48;
         if top16 == 0x7FFD || top16 >= 0x7FF8 {
             // NaN-boxed value — extract lower 48 bits as pointer
-            let raw = (bits & 0x0000_FFFF_FFFF_FFFF) as *const ObjectHeader;
+            let raw = crate::value::addr_class::word_payload_addr(bits) as *const ObjectHeader;
             if raw.is_null() || top16 == 0x7FFC {
                 // undefined/null tag or null pointer — return undefined
                 return JSValue::undefined();
@@ -81,14 +78,14 @@ pub(crate) fn get_field_by_name_object_tail(
                             {
                                 return ctor;
                             }
-                            if let Some(dispatch) = handle_property_dispatch() {
-                                let bits = dispatch(raw as i64, key_ptr, key_len);
-                                let value = JSValue::from_bits(bits.to_bits());
-                                if !value.is_undefined() {
-                                    return value;
-                                }
-                            }
-                            return JSValue::from_bits(crate::object::null_stub_value().to_bits());
+                            let dispatched = match handle_property_dispatch() {
+                                Some(dispatch) => dispatch(raw as i64, key_ptr, key_len),
+                                None => f64::from_bits(crate::value::TAG_UNDEFINED),
+                            };
+                            return crate::object::http_handle_prototype::constructor_or_stub(
+                                raw as usize,
+                                dispatched,
+                            );
                         }
                     }
                     if let Some(dispatch) = handle_property_dispatch() {
@@ -143,12 +140,10 @@ pub(crate) fn get_field_by_name_object_tail(
             // A class constructor: its class lookup with this key header.
             if crate::closure::shape::is_class_info(
                 (*(obj as *const crate::closure::ClosureHeader)).info,
-            ) {
-                if let Some(value) =
-                    super::has_property::class_closure_read_by_key(obj as usize, key)
-                {
-                    return JSValue::from_bits(value.to_bits());
-                }
+            ) && let Some(value) =
+                super::has_property::class_closure_read_by_key(obj as usize, key)
+            {
+                return JSValue::from_bits(value.to_bits());
             }
             let key_ptr = (key as *const u8).add(std::mem::size_of::<crate::StringHeader>());
             let key_len = (*key).byte_len as usize;
@@ -299,10 +294,9 @@ pub(crate) fn get_field_by_name_object_tail(
         // 4-byte load instead of the process-global symbol Mutex + SipHash.
         if crate::value::addr_class::is_plausible_heap_addr(obj as usize)
             && crate::symbol::may_be_symbol_header(obj as *const u8)
+            && let Some(value) = super::probe_dispatch::symbol_property_if_registered(obj, key)
         {
-            if let Some(value) = super::probe_dispatch::symbol_property_if_registered(obj, key) {
-                return value;
-            }
+            return value;
         }
 
         // A possible headerless Symbol returned above; every remaining
@@ -330,9 +324,6 @@ pub(crate) fn get_field_by_name_object_tail(
                 let key_ptr = (key as *const u8).add(std::mem::size_of::<crate::StringHeader>());
                 let key_len = (*key).byte_len as usize;
                 let key_bytes = std::slice::from_raw_parts(key_ptr, key_len);
-                if let Some(value) = crypto_key_property_value(obj as usize, key_bytes) {
-                    return value;
-                }
                 if crate::buffer::is_non_indexed_buffer_view(obj as usize) {
                     return super::buffer_own_prop::view_get(obj, key);
                 }
@@ -346,10 +337,6 @@ pub(crate) fn get_field_by_name_object_tail(
                     return v;
                 }
                 if key_bytes == b"constructor" {
-                    if crate::buffer::crypto_key_meta(obj as usize).is_some() {
-                        let ctor = super::super::builtin_constructor_value("CryptoKey");
-                        return JSValue::from_bits(ctor.to_bits());
-                    }
                     if crate::buffer::is_uint8array_buffer(obj as usize) {
                         let ctor = super::super::builtin_constructor_value("Uint8Array");
                         return JSValue::from_bits(ctor.to_bits());
@@ -357,19 +344,6 @@ pub(crate) fn get_field_by_name_object_tail(
                     // A Node `Buffer` inherits `constructor` from its actual
                     // [[Prototype]], so `buf.constructor === Buffer`.
                     return buffer_inherited_field(obj, key);
-                }
-                if crate::buffer::is_secret_key(obj as usize) {
-                    if key_bytes == b"type" {
-                        let s = crate::string::js_string_from_bytes(b"secret".as_ptr(), 6);
-                        return JSValue::from_bits(JSValue::string_ptr(s).bits());
-                    }
-                    if key_bytes == b"symmetricKeySize" {
-                        let b = obj as *const crate::buffer::BufferHeader;
-                        return JSValue::number(crate::buffer::js_buffer_length(b) as f64);
-                    }
-                    if key_bytes == b"asymmetricKeyType" || key_bytes == b"asymmetricKeyDetails" {
-                        return JSValue::undefined();
-                    }
                 }
                 if key_bytes == b"buffer" || key_bytes == b"parent" {
                     let alias = crate::buffer::buffer_backing_array_buffer(obj as usize);
@@ -385,9 +359,7 @@ pub(crate) fn get_field_by_name_object_tail(
                 // inherited: a byte view's read walks its real [[Prototype]]
                 // chain, so `typeof buf.readUInt8` is `"function"` on a Buffer
                 // and the value is the prototype's own function.
-                if !crate::buffer::is_key_cell(obj as usize) {
-                    return buffer_inherited_field(obj, key);
-                }
+                return buffer_inherited_field(obj, key);
             }
             return JSValue::undefined();
         }
@@ -431,9 +403,9 @@ pub(crate) fn get_field_by_name_object_tail(
                         );
                     }
                     b"byteOffset" => {
-                        return JSValue::number(crate::typedarray_view::js_typed_array_byte_offset(
-                            ta,
-                        ) as f64)
+                        return JSValue::number(
+                            crate::typedarray_view::js_typed_array_byte_offset(ta) as f64,
+                        );
                     }
                     b"BYTES_PER_ELEMENT" => return JSValue::number(elem_size as f64),
                     // `ta.constructor` (no own override) resolves through the
@@ -458,10 +430,10 @@ pub(crate) fn get_field_by_name_object_tail(
         // keep the registry authoritative for a genuine Set and for stale
         // address reuse. Route `.size` and prototype method-value reads exactly
         // as before.
-        if gc_type == crate::gc::GC_TYPE_SET {
-            if let Some(value) = super::probe_dispatch::set_property_if_registered(obj, key) {
-                return value;
-            }
+        if gc_type == crate::gc::GC_TYPE_SET
+            && let Some(value) = super::probe_dispatch::set_property_if_registered(obj, key)
+        {
+            return value;
         }
         // Issue #618: closures have their own GC type (GC_TYPE_CLOSURE=4)
         // distinct from GC_TYPE_OBJECT, but support dynamic-property storage
@@ -683,16 +655,17 @@ pub(crate) fn get_field_by_name_object_tail(
                         return JSValue::from_bits(v.to_bits());
                     }
                 }
-                if !crate::error::js_error_has_own_property(
+                let own = crate::error::js_error_has_own_property(
                     err_ptr,
                     std::str::from_utf8(key_bytes).unwrap_or(""),
-                ) {
-                    if let Some(value) = super::super::prototype_chain::resolve_inherited_field(
+                );
+                if !own
+                    && let Some(value) = super::super::prototype_chain::resolve_inherited_field(
                         err_ptr as usize,
                         key,
-                    ) {
-                        return value;
-                    }
+                    )
+                {
+                    return value;
                 }
                 match key_bytes {
                     b"message" => {
@@ -703,7 +676,7 @@ pub(crate) fn get_field_by_name_object_tail(
                         let s = crate::error::js_error_get_name(err_ptr);
                         return JSValue::from_bits(crate::js_nanbox_string(s as i64).to_bits());
                     }
-                    b"stack" => {
+                    b"stack" if own => {
                         let s = crate::error::js_error_get_stack(err_ptr);
                         return JSValue::from_bits(crate::js_nanbox_string(s as i64).to_bits());
                     }
@@ -720,9 +693,7 @@ pub(crate) fn get_field_by_name_object_tail(
                     b"errors" => {
                         // AggregateError.errors — return the errors array
                         // NaN-boxed with POINTER_TAG so callers can index
-                        // into it. (The LLVM backend also has a direct
-                        // `js_error_get_errors` fast path in expr.rs but
-                        // this covers dynamic dispatch on caught errors.)
+                        // into it.
                         let errs = crate::error::js_error_get_errors(err_ptr);
                         if errs.is_null() {
                             return JSValue::undefined();
@@ -826,10 +797,9 @@ pub(crate) fn get_field_by_name_object_tail(
         }
         if (*gc_header)._reserved & crate::gc::OBJ_FLAG_ARGUMENTS != 0
             && super::super::is_arguments_object(obj)
+            && let Some(value) = super::super::arguments_object_get_field(obj, key)
         {
-            if let Some(value) = super::super::arguments_object_get_field(obj, key) {
-                return value;
-            }
+            return value;
         }
 
         // `DisposableStack` and `AsyncDisposableStack` are reserved native
@@ -880,10 +850,9 @@ pub(crate) fn get_field_by_name_object_tail(
         if !key.is_null()
             && ((*obj).class_id == crate::collection_iter_object::MAP_ITERATOR_CLASS_ID
                 || (*obj).class_id == crate::collection_iter_object::SET_ITERATOR_CLASS_ID)
+            && let Some(v) = super::accessors::map_set_iterator_property(obj, key)
         {
-            if let Some(v) = super::accessors::map_set_iterator_property(obj, key) {
-                return v;
-            }
+            return v;
         }
 
         // Issue #649: native-module sub-namespace property access.
@@ -901,12 +870,12 @@ pub(crate) fn get_field_by_name_object_tail(
         // (module, method) tables are reachable only through the vtable.
         // `None` (no module name / vtable uninstalled) falls through to
         // the generic scans below, matching the pre-relocation flow.
-        if (*obj).class_id == NATIVE_MODULE_CLASS_ID && !key.is_null() {
-            if let Some(vt) = super::super::native_module::native_module_vtable() {
-                if let Some(v) = (vt.get_own_field)(obj, key) {
-                    return v;
-                }
-            }
+        if (*obj).class_id == NATIVE_MODULE_CLASS_ID
+            && !key.is_null()
+            && let Some(vt) = super::super::native_module::native_module_vtable()
+            && let Some(v) = (vt.get_own_field)(obj, key)
+        {
+            return v;
         }
 
         // Refs #420 / #618 followup: `instance.constructor` returns the
@@ -932,30 +901,33 @@ pub(crate) fn get_field_by_name_object_tail(
                 if key_bytes == b"prototype" {
                     return super::class_object_props::class_object_prototype_value(obj);
                 }
-                if key_bytes == b"name" {
-                    if let Some(v) = super::class_object_props::class_object_name_value(obj, key) {
-                        return v;
-                    }
+                if key_bytes == b"name"
+                    && !crate::object::key_attrs::object_key_is_accessor(obj, key_bytes)
+                    && let Some(v) = super::class_object_props::class_object_name_value(obj, key)
+                {
+                    return v;
                 }
             }
-            if (*obj).class_id == CLASS_ID_BOXED_STRING {
-                if let Some((_, payload)) = crate::builtins::boxed_primitive_payload(
+            if (*obj).class_id == CLASS_ID_BOXED_STRING
+                && let Some((_, payload)) = crate::builtins::boxed_primitive_payload(
                     f64::from_bits(crate::value::js_nanbox_pointer(obj as i64).to_bits()),
-                ) {
-                    if let Some(value) = string_index_value(payload, key) {
-                        return value;
-                    }
-                }
+                )
+                && let Some(value) = string_index_value(payload, key)
+            {
+                return value;
             }
             if key_bytes == b"constructor"
                 && super::super::prototype_chain::object_static_prototype(obj as usize).is_none()
                 // An own accessor replaces the stored constructor data slot.
                 // Let the ordinary getter path below run before synthesis.
                 && get_accessor_descriptor(obj as usize, "constructor").is_none()
+                // A class object is no instance of its template: it inherits
+                // `constructor` from the class it extends, or from
+                // `%Function.prototype%`.
+                && !super::super::is_class_object_ptr(obj as *const u8)
+                && let Some(v) = super::class_object_props::instance_constructor_value(obj, key)
             {
-                if let Some(v) = super::class_object_props::instance_constructor_value(obj, key) {
-                    return v;
-                }
+                return v;
             }
         }
 
@@ -976,7 +948,7 @@ pub(crate) fn get_field_by_name_object_tail(
             // resolve inherited props/methods. Pre-fix this returned undefined
             // here — BEFORE the `class_id` prototype-walk below — so
             // `Object.create(P).m()` threw `TypeError: m is not a function`.
-            let class_id = (*obj).class_id;
+            let class_id = crate::object::class_registry::member_class_id((*obj).class_id);
             let mut proto_read_miss = 0u64;
             if class_id != 0 {
                 // #11391: not when the recorded chain replaced this walk's.
@@ -984,10 +956,10 @@ pub(crate) fn get_field_by_name_object_tail(
                     let found;
                     (found, obj, key) =
                         class_chain_field_rooted(obj, key, class_id, &mut proto_read_miss);
-                    if let Some(v) = found {
-                        if !super::class_object_template::evaluation_chain_lost_method(obj, key) {
-                            return v;
-                        }
+                    if let Some(v) = found
+                        && !super::class_object_template::evaluation_chain_lost_method(obj, key)
+                    {
+                        return v;
                     }
                 }
                 let key_bytes = std::slice::from_raw_parts(
@@ -998,16 +970,16 @@ pub(crate) fn get_field_by_name_object_tail(
                     // Class accessors are properties of the class prototype
                     // (charter step 3), so keyless receivers need the same
                     // fallback as shaped receivers.
-                    if class_walk && !chain_walked {
-                        if let Some((v, _)) =
+                    if class_walk
+                        && !chain_walked
+                        && let Some((v, _)) =
                             super::super::class_registry::instance_chain_getter_value(
                                 obj,
                                 name,
                                 || super::accessors::class_getter_this(obj),
                             )
-                        {
-                            return v;
-                        }
+                    {
+                        return v;
                     }
                     if class_walk
                         && crate::object::shapes::receiver_has_class_identity(obj)
@@ -1034,21 +1006,20 @@ pub(crate) fn get_field_by_name_object_tail(
                     (key as *const u8).add(std::mem::size_of::<crate::StringHeader>()),
                     (*key).byte_len as usize,
                 );
-                if let Ok(name) = std::str::from_utf8(key_bytes) {
-                    if crate::builtins::is_console_instance_method_name(name) {
-                        let heap_name = {
-                            let layout =
-                                std::alloc::Layout::from_size_align(key_bytes.len().max(1), 1)
-                                    .unwrap();
-                            let ptr = std::alloc::alloc(layout);
-                            std::ptr::copy_nonoverlapping(key_bytes.as_ptr(), ptr, key_bytes.len());
-                            ptr
-                        };
-                        let this_f64 =
-                            f64::from_bits(crate::value::js_nanbox_pointer(obj as i64).to_bits());
-                        let result = js_class_method_bind(this_f64, heap_name, key_bytes.len());
-                        return JSValue::from_bits(result.to_bits());
-                    }
+                if let Ok(name) = std::str::from_utf8(key_bytes)
+                    && crate::builtins::is_console_instance_method_name(name)
+                {
+                    let heap_name = {
+                        let layout =
+                            std::alloc::Layout::from_size_align(key_bytes.len().max(1), 1).unwrap();
+                        let ptr = std::alloc::alloc(layout);
+                        std::ptr::copy_nonoverlapping(key_bytes.as_ptr(), ptr, key_bytes.len());
+                        ptr
+                    };
+                    let this_f64 =
+                        f64::from_bits(crate::value::js_nanbox_pointer(obj as i64).to_bits());
+                    let result = js_class_method_bind(this_f64, heap_name, key_bytes.len());
+                    return JSValue::from_bits(result.to_bits());
                 }
             }
             // #2820: a keyless object (`{}`, `Object.create(...)`) may still
@@ -1060,12 +1031,10 @@ pub(crate) fn get_field_by_name_object_tail(
                         obj,
                         proto_read_miss,
                     )
-                {
-                    if let Some(v) =
+                    && let Some(v) =
                         super::super::prototype_chain::resolve_inherited_field(obj as usize, key)
-                    {
-                        return v;
-                    }
+                {
+                    return v;
                 }
                 if let Some(v) = super::accessors::array_subclass_prototype_field(obj, key) {
                     return v;
@@ -1138,16 +1107,16 @@ pub(crate) fn get_field_by_name_object_tail(
         let key_copy = crate::object::field_get_set::HeapKeyBytes::copy_of_key(key);
         let key_bytes = key_copy.as_bytes();
         let table_owned = super::super::overflow::has_overflow(obj);
-        if table_owned {
-            if let Some(slot) = super::super::overflow::find_bytes(keys.cast(), key_bytes) {
-                if let Some(value) = object_accessor_at_with_live(obj, keys, slot, live_slots) {
-                    return value;
-                }
-                return JSValue::from_bits(
-                    super::super::overflow::get_from(keys.cast(), obj, slot)
-                        .unwrap_or(crate::value::TAG_UNDEFINED),
-                );
+        if table_owned
+            && let Some(slot) = super::super::overflow::find_bytes(keys.cast(), key_bytes)
+        {
+            if let Some(value) = object_accessor_at_with_live(obj, keys, slot, live_slots) {
+                return value;
             }
+            return JSValue::from_bits(
+                super::super::overflow::get_from(keys.cast(), obj, slot)
+                    .unwrap_or(crate::value::TAG_UNDEFINED),
+            );
         }
         let key_hash = {
             let mut h: u32 = 0x811c9dc5;
@@ -1238,14 +1207,14 @@ pub(crate) fn get_field_by_name_object_tail(
         // #5054: wide objects get a validated key→index map so per-key reads
         // stay O(1) instead of O(key_count). A `None` falls through to the
         // linear scan below (the index is an accelerator, not authoritative).
-        if key_count >= WIDE_KEY_INDEX_MIN_KEYS {
-            if let Some(i) = wide_key_index_lookup(keys_id, key_bytes, key, keys_view, key_count) {
-                // A slot holding the hole is an absent key (`key_view`): the
-                // own-key miss below continues the read.
-                let own = object_property_at_with_live(obj, keys, i, live_slots);
-                if own.bits() != crate::value::TAG_HOLE {
-                    return own;
-                }
+        if key_count >= WIDE_KEY_INDEX_MIN_KEYS
+            && let Some(i) = wide_key_index_lookup(keys_id, key_bytes, key, keys_view, key_count)
+        {
+            // A slot holding the hole is an absent key (`key_view`): the
+            // own-key miss below continues the read.
+            let own = object_property_at_with_live(obj, keys, i, live_slots);
+            if own.bits() != crate::value::TAG_HOLE {
+                return own;
             }
         }
 
@@ -1326,20 +1295,19 @@ pub(crate) fn get_field_by_name_object_tail(
 
         // An own-key miss resolves a class accessor from the prototype
         // holder's shape and calls its pair with the original receiver.
-        let class_id = (*obj).class_id;
+        let class_id = crate::object::class_registry::member_class_id((*obj).class_id);
         if class_id != 0 {
             // Class accessors (a base class's included) are accessor
             // properties of the class prototype chain (charter step 3).
-            if class_walk && !chain_walked {
-                if let Ok(name) = std::str::from_utf8(key_bytes) {
-                    if let Some((v, _)) =
-                        super::super::class_registry::instance_chain_getter_value(obj, name, || {
-                            super::accessors::class_getter_this(obj)
-                        })
-                    {
-                        return v;
-                    }
-                }
+            if class_walk
+                && !chain_walked
+                && let Ok(name) = std::str::from_utf8(key_bytes)
+                && let Some((v, _)) =
+                    super::super::class_registry::instance_chain_getter_value(obj, name, || {
+                        super::accessors::class_getter_this(obj)
+                    })
+            {
+                return v;
             }
 
             // Issue #711 part 2: walk the class chain for a registered
@@ -1361,22 +1329,21 @@ pub(crate) fn get_field_by_name_object_tail(
                 }
             }
 
-            if let Ok(name) = std::str::from_utf8(key_bytes) {
-                if class_id == crate::builtins::CONSOLE_INSTANCE_CLASS_ID
-                    && crate::builtins::is_console_instance_method_name(name)
-                {
-                    let heap_name = {
-                        let layout =
-                            std::alloc::Layout::from_size_align(key_bytes.len().max(1), 1).unwrap();
-                        let ptr = std::alloc::alloc(layout);
-                        std::ptr::copy_nonoverlapping(key_bytes.as_ptr(), ptr, key_bytes.len());
-                        ptr
-                    };
-                    let this_f64 =
-                        f64::from_bits(crate::value::js_nanbox_pointer(obj as i64).to_bits());
-                    let result = js_class_method_bind(this_f64, heap_name, key_bytes.len());
-                    return JSValue::from_bits(result.to_bits());
-                }
+            if let Ok(name) = std::str::from_utf8(key_bytes)
+                && class_id == crate::builtins::CONSOLE_INSTANCE_CLASS_ID
+                && crate::builtins::is_console_instance_method_name(name)
+            {
+                let heap_name = {
+                    let layout =
+                        std::alloc::Layout::from_size_align(key_bytes.len().max(1), 1).unwrap();
+                    let ptr = std::alloc::alloc(layout);
+                    std::ptr::copy_nonoverlapping(key_bytes.as_ptr(), ptr, key_bytes.len());
+                    ptr
+                };
+                let this_f64 =
+                    f64::from_bits(crate::value::js_nanbox_pointer(obj as i64).to_bits());
+                let result = js_class_method_bind(this_f64, heap_name, key_bytes.len());
+                return JSValue::from_bits(result.to_bits());
             }
 
             // v0.5.756: method-as-value fallback. If `obj.method` reads via
@@ -1396,28 +1363,27 @@ pub(crate) fn get_field_by_name_object_tail(
             // and `c1.m === c2.m` hold (and an own data property of the same
             // name still shadows it). Actual `obj.method(args)` calls don't flow
             // through here — they lower directly to `js_native_call_method`.
-            if let Ok(name) = std::str::from_utf8(key_bytes) {
-                if class_walk
-                    && crate::object::shapes::receiver_has_class_identity(obj)
-                    && class_method_slot_target(class_id, name).is_some()
-                    && !super::class_object_template::evaluation_chain_lost_method(obj, key)
-                {
-                    // Allocate a fresh i8 buffer for the method name owned
-                    // by the closure. The keys_array's StringHeader bytes
-                    // could in theory be GC'd if the keys_array is not
-                    // pinned for the closure's lifetime.
-                    let heap_name = {
-                        let layout =
-                            std::alloc::Layout::from_size_align(key_bytes.len().max(1), 1).unwrap();
-                        let ptr = std::alloc::alloc(layout);
-                        std::ptr::copy_nonoverlapping(key_bytes.as_ptr(), ptr, key_bytes.len());
-                        ptr
-                    };
-                    let this_f64 =
-                        f64::from_bits(crate::value::js_nanbox_pointer(obj as i64).to_bits());
-                    let result = js_class_method_bind(this_f64, heap_name, key_bytes.len());
-                    return JSValue::from_bits(result.to_bits());
-                }
+            if let Ok(name) = std::str::from_utf8(key_bytes)
+                && class_walk
+                && crate::object::shapes::receiver_has_class_identity(obj)
+                && class_method_slot_target(class_id, name).is_some()
+                && !super::class_object_template::evaluation_chain_lost_method(obj, key)
+            {
+                // Allocate a fresh i8 buffer for the method name owned
+                // by the closure. The keys_array's StringHeader bytes
+                // could in theory be GC'd if the keys_array is not
+                // pinned for the closure's lifetime.
+                let heap_name = {
+                    let layout =
+                        std::alloc::Layout::from_size_align(key_bytes.len().max(1), 1).unwrap();
+                    let ptr = std::alloc::alloc(layout);
+                    std::ptr::copy_nonoverlapping(key_bytes.as_ptr(), ptr, key_bytes.len());
+                    ptr
+                };
+                let this_f64 =
+                    f64::from_bits(crate::value::js_nanbox_pointer(obj as i64).to_bits());
+                let result = js_class_method_bind(this_f64, heap_name, key_bytes.len());
+                return JSValue::from_bits(result.to_bits());
             }
         }
 
@@ -1425,10 +1391,11 @@ pub(crate) fn get_field_by_name_object_tail(
         // Resolve it to the exact shared ESM/callable identity after own-field
         // lookup, preserving ordinary shadowing while avoiding a rebound
         // function value from the generic inherited-accessor path.
-        if (*obj).class_id == crate::process::MODULE_CJS_CLASS_ID && key_bytes == b"constructor" {
-            if let Some(ctor) = crate::object::module_cjs_constructor_via_hook() {
-                return JSValue::from_bits(ctor.to_bits());
-            }
+        if (*obj).class_id == crate::process::MODULE_CJS_CLASS_ID
+            && key_bytes == b"constructor"
+            && let Some(ctor) = crate::object::module_cjs_constructor_via_hook()
+        {
+            return JSValue::from_bits(ctor.to_bits());
         }
 
         // #2820: before giving up, walk an explicit `Object.setPrototypeOf`
@@ -1438,12 +1405,10 @@ pub(crate) fn get_field_by_name_object_tail(
         if !key.is_null() {
             if !chain_walked
                 && !super::prototype_override::static_prototype_already_read(obj, proto_read_miss)
-            {
-                if let Some(v) =
+                && let Some(v) =
                     super::super::prototype_chain::resolve_inherited_field(obj as usize, key)
-                {
-                    return v;
-                }
+            {
+                return v;
             }
             if let Some(v) = super::accessors::array_subclass_prototype_field(obj, key) {
                 return v;
@@ -1458,37 +1423,38 @@ pub(crate) fn get_field_by_name_object_tail(
         // as values) live on the underlying fetch handle, not the JS prototype
         // chain. Forward the read to the handle when this object stashes one
         // and the key isn't the marker field itself. Refs Hono `c.req` body.
-        if !key.is_null() && key_bytes != FETCH_SUBCLASS_HANDLE_FIELD {
-            if let Some(id) = fetch_subclass_handle_id(obj as usize) {
-                // Body methods (`text`/`json`/`arrayBuffer`/`blob`/`bytes`/
-                // `formData`/`clone`) live on the native fetch handle. They must
-                // be READABLE as callable values, not just invocable as a fused
-                // `inst.text()` (handled by the `js_native_call_method`
-                // body-method arm, #4756): codegen lowers `inst.text()` to a
-                // property read + call, and @hono/node-server forwards the body
-                // through `this[getRequestCache]()[k]()` -- a *computed* read of
-                // the native handle method off a `class extends Request`
-                // instance. Forwarding that read to the handle as an object
-                // pointer yields `undefined` -> "text is not a function". Return
-                // a bound method that re-dispatches through
-                // `js_native_call_method`, whose body-method arm forwards to the
-                // handle. Refs Hono `c.req.text()` / `.json()` / `.formData()`.
-                if is_fetch_subclass_body_method(key_bytes) {
-                    let this_f64 = crate::value::js_nanbox_pointer(obj as i64);
-                    let heap_name = {
-                        let layout =
-                            std::alloc::Layout::from_size_align(key_bytes.len().max(1), 1).unwrap();
-                        let ptr = std::alloc::alloc(layout);
-                        std::ptr::copy_nonoverlapping(key_bytes.as_ptr(), ptr, key_bytes.len());
-                        ptr
-                    };
-                    let bound = js_class_method_bind(this_f64, heap_name, key_bytes.len());
-                    return JSValue::from_bits(bound.to_bits());
-                }
-                let v = js_object_get_field_by_name(id as usize as *const ObjectHeader, key);
-                if !v.is_undefined() {
-                    return v;
-                }
+        if !key.is_null()
+            && key_bytes != FETCH_SUBCLASS_HANDLE_FIELD
+            && let Some(id) = fetch_subclass_handle_id(obj as usize)
+        {
+            // Body methods (`text`/`json`/`arrayBuffer`/`blob`/`bytes`/
+            // `formData`/`clone`) live on the native fetch handle. They must
+            // be READABLE as callable values, not just invocable as a fused
+            // `inst.text()` (handled by the `js_native_call_method`
+            // body-method arm, #4756): codegen lowers `inst.text()` to a
+            // property read + call, and @hono/node-server forwards the body
+            // through `this[getRequestCache]()[k]()` -- a *computed* read of
+            // the native handle method off a `class extends Request`
+            // instance. Forwarding that read to the handle as an object
+            // pointer yields `undefined` -> "text is not a function". Return
+            // a bound method that re-dispatches through
+            // `js_native_call_method`, whose body-method arm forwards to the
+            // handle. Refs Hono `c.req.text()` / `.json()` / `.formData()`.
+            if is_fetch_subclass_body_method(key_bytes) {
+                let this_f64 = crate::value::js_nanbox_pointer(obj as i64);
+                let heap_name = {
+                    let layout =
+                        std::alloc::Layout::from_size_align(key_bytes.len().max(1), 1).unwrap();
+                    let ptr = std::alloc::alloc(layout);
+                    std::ptr::copy_nonoverlapping(key_bytes.as_ptr(), ptr, key_bytes.len());
+                    ptr
+                };
+                let bound = js_class_method_bind(this_f64, heap_name, key_bytes.len());
+                return JSValue::from_bits(bound.to_bits());
+            }
+            let v = js_object_get_field_by_name(id as usize as *const ObjectHeader, key);
+            if !v.is_undefined() {
+                return v;
             }
         }
 
@@ -1503,29 +1469,28 @@ pub(crate) fn get_field_by_name_object_tail(
         if !key.is_null()
             && key_bytes != crate::object::TEMPORAL_SUBCLASS_CELL_FIELD
             && key_bytes != FETCH_SUBCLASS_HANDLE_FIELD
+            && let Some(cell) = crate::temporal::hooked::subclass_cell(obj as usize)
         {
-            if let Some(cell) = crate::temporal::hooked::subclass_cell(obj as usize) {
-                let name = String::from_utf8_lossy(key_bytes);
-                if let Some(v) = crate::temporal::hooked::get_property(cell, &name) {
-                    return JSValue::from_bits(v.to_bits());
-                }
-                // A prototype METHOD read as a value (`sub.abs`, not `sub.abs()`):
-                // return a bound method that re-dispatches through
-                // `js_native_call_method` (whose Temporal-subclass arm forwards to
-                // the cell). Only bind genuine method names so an unknown property
-                // still reads as `undefined`. Mirrors the fetch body-method bind.
-                if crate::temporal::hooked::has_method(cell, &name) {
-                    let this_f64 = crate::value::js_nanbox_pointer(obj as i64);
-                    let heap_name = {
-                        let layout =
-                            std::alloc::Layout::from_size_align(key_bytes.len().max(1), 1).unwrap();
-                        let ptr = std::alloc::alloc(layout);
-                        std::ptr::copy_nonoverlapping(key_bytes.as_ptr(), ptr, key_bytes.len());
-                        ptr
-                    };
-                    let bound = js_class_method_bind(this_f64, heap_name, key_bytes.len());
-                    return JSValue::from_bits(bound.to_bits());
-                }
+            let name = String::from_utf8_lossy(key_bytes);
+            if let Some(v) = crate::temporal::hooked::get_property(cell, &name) {
+                return JSValue::from_bits(v.to_bits());
+            }
+            // A prototype METHOD read as a value (`sub.abs`, not `sub.abs()`):
+            // return a bound method that re-dispatches through
+            // `js_native_call_method` (whose Temporal-subclass arm forwards to
+            // the cell). Only bind genuine method names so an unknown property
+            // still reads as `undefined`. Mirrors the fetch body-method bind.
+            if crate::temporal::hooked::has_method(cell, &name) {
+                let this_f64 = crate::value::js_nanbox_pointer(obj as i64);
+                let heap_name = {
+                    let layout =
+                        std::alloc::Layout::from_size_align(key_bytes.len().max(1), 1).unwrap();
+                    let ptr = std::alloc::alloc(layout);
+                    std::ptr::copy_nonoverlapping(key_bytes.as_ptr(), ptr, key_bytes.len());
+                    ptr
+                };
+                let bound = js_class_method_bind(this_f64, heap_name, key_bytes.len());
+                return JSValue::from_bits(bound.to_bits());
             }
         }
 
